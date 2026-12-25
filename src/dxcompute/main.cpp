@@ -163,6 +163,11 @@ void enableDebugLayer() {
     ComPtr<ID3D12Debug> debug;
     DX_CHECK(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)));
     debug->EnableDebugLayer();
+    ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dred;
+    if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dred)))) {
+        dred->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        dred->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+    }
     LOG_INFO("D3D12 debug layer enabled");
 }
 

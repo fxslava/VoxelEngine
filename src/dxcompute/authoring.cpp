@@ -47,11 +47,11 @@ void Authoring::create(ID3D12Device* device, Provider& provider) {
             readback ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COMMON,
             nullptr, IID_PPV_ARGS(&buffer)));
     };
-    stats_.gpuBytes = (FineSlots + Levels - 1) * Stride;
+    stats_.gpuBytes = (Scratch + 7) * Stride;
     make(pool_, stats_.gpuBytes, false);
-    make(readback_, Levels * Stride, true);
+    make(readback_, (Levels+1) * Stride, true);
     result_.resize(Levels * Provider::pageBytes);
-    stats_.stagingBytes = result_.size() + Levels * Stride;
+    stats_.stagingBytes = result_.size() + (Levels+1) * Stride;
 }
 
 void Authoring::refresh(const entt::registry& scene) {
@@ -69,7 +69,7 @@ bool Authoring::enqueue(DensityDab dab) {
         || !std::isfinite(dab.center.x) || !std::isfinite(dab.center.y) || !std::isfinite(dab.center.z))
         return false;
     const double pitch = w.getVoxelSizeX() * 32.0;
-    const double extent = dab.radius + 2.0 * w.getVoxelSizeX();
+    const double extent = dab.radius + (dab.smooth || dab.flatten ? 0.0 : 2.0 * w.getVoxelSizeX());
     auto bounds = [&](double center, double origin, unsigned grid, int& low, int& high) {
         const double a = (center - origin - extent) / pitch;
         const double b = (center - origin + extent) / pitch;
@@ -82,6 +82,13 @@ bool Authoring::enqueue(DensityDab dab) {
     if (!bounds(dab.center.x, w.worldMin.x, w.gridX, job.low.x, job.high.x) ||
         !bounds(dab.center.y, w.worldMin.y, w.gridY, job.low.y, job.high.y) ||
         !bounds(dab.center.z, w.worldMin.z, w.gridZ, job.low.z, job.high.z)) return false;
+    if (dab.smooth) {
+        const auto width = uint64_t(job.high.x-job.low.x+1);
+        if (width * (job.high.z-job.low.z+2) + 1 > 4096) {
+            ++stats_.backpressure;
+            return false;
+        }
+    }
     job.cursor = job.low;
     jobs_.push_back(job);
     return true;
@@ -93,15 +100,16 @@ void Authoring::submit() {
     auto hit = std::find_if(slots_.begin(), slots_.end(), [&](auto& s) {
         return s.touched && s.key == key && s.revision == provider_->revision(key);
     });
-    dab.reuseFine = hit != slots_.end();
-    if (!dab.reuseFine)
+    dab.reuseFine = !dab.smooth && hit != slots_.end();
+    if (hit == slots_.end())
         hit = std::min_element(slots_.begin(), slots_.end(), [](auto a, auto b){return a.touched < b.touched;});
     slot_ = unsigned(hit - slots_.begin());
     std::vector<Page> batch;
+    dependencies_.clear();
     evaluator_.clearStaging();
     const auto generation = provider_->generation();
     for (unsigned l = 0; l < Levels; ++l) {
-        Page p{key.x, key.y, key.z, l, l ? FineSlots + l - 1 : slot_, 0};
+        Page p{key.x, key.y, key.z, l, l ? FineSlots + l - 1 : (dab.smooth ? Scratch : slot_), 0};
         uint64_t revision = 0;
         if (l == 0 && dab.reuseFine) revision = hit->revision;
         else if (!evaluator_.stage(p, revision, false)) return;
@@ -109,13 +117,39 @@ void Authoring::submit() {
         batch.push_back(p);
         key = {l+1, key.x / 2, key.y / 2, key.z / 2};
     }
+    SmoothInput stencil;
+    if (dab.smooth) {
+        const auto& job = jobs_.front();
+        const auto& w = evaluator_.config();
+        const unsigned width = job.high.x-job.low.x+1;
+        const unsigned dx = job.cursor.x-job.low.x, dz = job.cursor.z-job.low.z;
+        frontier_.resize(1 + width*(job.high.z-job.low.z+2));
+        faceIndices_ = {0, 1+dx, 1+width+dz*width+dx};
+        if (dx) stencil.previous[0] = frontier_[faceIndices_[0]].data();
+        if (dz) stencil.previous[1] = frontier_[faceIndices_[1]].data();
+        if (job.cursor.y > job.low.y) stencil.previous[2] = frontier_[faceIndices_[2]].data();
+        stencil.output = slot_;
+        for (unsigned f=0; f<6; ++f) {
+            auto k = job.cursor;
+            (f<2 ? k.x : f<4 ? k.z : k.y) += (f&1) ? 1 : -1;
+            stencil.neighbors[f] = UINT32_MAX;
+            if (!(f&1) && stencil.previous[f/2]) continue;
+            if (unsigned(k.x)>=w.gridX || unsigned(k.y)>=w.gridY || unsigned(k.z)>=w.gridZ) continue;
+            Page peer{k.x,k.y,k.z,0,Scratch+1+f,0};
+            uint64_t revision;
+            if (!evaluator_.stage(peer,revision,false)) return;
+            dependencies_.push_back({k,revision});
+            batch.push_back(peer);
+            stencil.neighbors[f] = peer.slot;
+        }
+    }
     if (generation != provider_->generation()) return;
     if (dab.reuseFine) ++stats_.hits;
     else if (hit->touched) ++stats_.evictions;
     *hit = {}; // uncommitted output must never be treated as a hit
     checkAuthoring(allocator_->Reset());
     checkAuthoring(list_->Reset(allocator_.Get(), nullptr));
-    evaluator_.record(list_.Get(), batch, 0, pool_.Get(), dab);
+    evaluator_.record(list_.Get(), batch, 0, pool_.Get(), dab, dab.smooth ? &stencil : nullptr);
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition = {pool_.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -123,12 +157,13 @@ void Authoring::submit() {
     list_->ResourceBarrier(1, &barrier);
     list_->CopyBufferRegion(readback_.Get(), 0, pool_.Get(), slot_*Stride, Stride);
     list_->CopyBufferRegion(readback_.Get(), Stride, pool_.Get(), FineSlots*Stride, (Levels-1)*Stride);
+    if (dab.smooth) list_->CopyBufferRegion(readback_.Get(),Levels*Stride,pool_.Get(),Scratch*Stride,Stride);
     checkAuthoring(list_->Close());
     ID3D12CommandList* lists[]{list_.Get()};
     queue_->ExecuteCommandLists(1, lists);
     checkAuthoring(queue_->Signal(fence_.Get(), ++serial_));
     inFlight_ = true;
-    stats_.transfers += Levels * Stride;
+    stats_.transfers += (Levels + unsigned(dab.smooth)) * Stride;
 }
 
 void Authoring::publish() {
@@ -149,6 +184,13 @@ void Authoring::publish() {
             if (l) Provider::filterChild(edits_[l-1].key, edits_[l-1].data, dst);
             src += Stride / 4;
         }
+        if (jobs_.front().dab.smooth) {
+            for (unsigned i=0;i<32;++i) for (unsigned j=0;j<32;++j) {
+                nextFaces_[0][i+32*j] = uint8_t(src[31+33*i+1089*j]);
+                nextFaces_[1][i+32*j] = uint8_t(src[i+33*31+1089*j]);
+                nextFaces_[2][i+32*j] = uint8_t(src[i+33*j+1089*31]);
+            }
+        }
         const D3D12_RANGE noWrites{};
         readback_->Unmap(0, &noWrites);
         if (!changed) {
@@ -156,6 +198,12 @@ void Authoring::publish() {
             return;
         }
         staged_ = true;
+    }
+    for (const auto& [key,version] : dependencies_) {
+        if (provider_->revision(key) == version) continue;
+        ++stats_.conflicts;
+        staged_ = inFlight_ = false;
+        return;
     }
     uint64_t revision;
     if (!provider_->commitBatch(edits_.data(), Levels, &revision)) {
@@ -175,6 +223,7 @@ void Authoring::publish() {
 void Authoring::advance() {
     staged_ = inFlight_ = false;
     auto& j = jobs_.front();
+    if (j.dab.smooth) for (int i=0;i<3;++i) frontier_[faceIndices_[i]] = nextFaces_[i];
     if (++j.cursor.x <= j.high.x) return;
     j.cursor.x = j.low.x;
     if (++j.cursor.z <= j.high.z) return;
@@ -220,6 +269,7 @@ AuthoringStats Authoring::stats() const {
     auto result = stats_;
     for (auto& slot : slots_) result.resident += slot.touched != 0;
     result.dirty = inFlight_ ? Levels : 0;
+    result.stagingBytes += frontier_.capacity() * sizeof(Face) + sizeof(nextFaces_);
     result.queued = unsigned(jobs_.size());
     return result;
 }

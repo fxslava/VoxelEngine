@@ -21,6 +21,7 @@
 #include "compute/svo/voxelStreamer.h"
 #include "compute/svo/voxelizer.h"
 #include "scene/camera.h"
+#include "scene/uuid.h"
 #include "core/debugRegistry.h"
 #include "core/debugVariable.h"
 #include "core/engineContext.h"
@@ -788,6 +789,11 @@ namespace editor {
 
         if (!gridChanged && !terrainChanged && !modeChanged && !streamingChanged) return;
 
+        if (gridChanged && edits && edits->generation() && !switchingScene &&
+            !bindEditGrid(edits,next)) {
+            LOG_ERROR("Grid changes require migration of existing edits");
+            return;
+        }
         if (available && (gridChanged || terrainChanged) && brush.isReady() && !prepareEdits()) {
             LOG_ERROR("Cannot change grids while edited data is pending");
             return;
@@ -2164,19 +2170,7 @@ namespace editor {
             if (!layer) continue;
 
             const compute::svo::VoxelLayerDesc& desc = layer->desc();
-            const float sx = config.getVoxelSizeX() * compute::svo::SVO_PAGE_DIM;
-            const float sy = config.getVoxelSizeY() * compute::svo::SVO_PAGE_DIM;
-            const float sz = config.getVoxelSizeZ() * compute::svo::SVO_PAGE_DIM;
-
-            compute::svo::WorldBounds region;
-            region.min = { config.worldMin.x + desc.minCx * sx,
-                           config.worldMin.y + desc.minCy * sy,
-                           config.worldMin.z + desc.minCz * sz };
-            region.max = { config.worldMin.x + (desc.maxCx + 1) * sx,
-                           config.worldMin.y + (desc.maxCy + 1) * sy,
-                           config.worldMin.z + (desc.maxCz + 1) * sz };
-
-            orphaned.push_back({ uuid, region });
+            orphaned.push_back({ uuid, compute::svo::layerFootprintBounds(desc,config) });
         }
 
         for (const Orphan& orphan : orphaned) {
@@ -2191,130 +2185,69 @@ namespace editor {
         }
     }
 
-    std::string EditorVoxelWorld::layerDirectoryFor(const std::string& scenePath) {
-        if (scenePath.empty()) return {};
-
-        const std::filesystem::path scene(scenePath);
-        std::filesystem::path dir = scene.parent_path();
-        dir /= scene.stem().string() + ".layers";
-        return dir.string();
-    }
-
     namespace {
-        std::string layerFilePath(const std::string& dir, uint64_t uuid) {
-            char name[32] = {};
-            std::snprintf(name, sizeof(name), "%016llx.voxel",
-                          static_cast<unsigned long long>(uuid));
-            return (std::filesystem::path(dir) / name).string();
-        }
+        struct PendingLayers {
+            PendingLayers() = default;
+            PendingLayers(PendingLayers&&) noexcept = default;
+            PendingLayers& operator=(PendingLayers&&) noexcept = default;
+            PendingLayers(const PendingLayers&) = delete;
+            PendingLayers& operator=(const PendingLayers&) = delete;
+            std::vector<std::unique_ptr<compute::svo::VoxelLayer>> sources;
+        };
     }
 
-    void EditorVoxelWorld::saveVoxelLayers(entt::registry& registry,
-                                           const std::string& scenePath) {
-        compute::svo::VoxelLayerRegistry* layers = simEngine.getVoxelLayers();
-        if (!layers || layers->empty()) return;
-
-        const std::string dir = layerDirectoryFor(scenePath);
-        if (dir.empty()) return;
-
-        layerDirectory = dir;
-
-        std::vector<uint64_t> claimed;
-        auto view = registry.view<const core::VoxelLayerComponent, const core::UUIDComponent>();
-        for (const entt::entity entity : view) {
-            claimed.push_back(view.get<const core::UUIDComponent>(entity).value);
+    EditorVoxelWorld::LayerWriter EditorVoxelWorld::captureVoxelLayers(const entt::registry& scene) {
+        struct Source {
+            std::filesystem::path file;
+            std::string name;
+            std::shared_ptr<const std::string> lease;
+        };
+        std::vector<Source> files;
+        auto* registry = simEngine.getVoxelLayers();
+        for (auto e : scene.view<const core::VoxelLayerComponent,const core::UUIDComponent>()) {
+            if (scene.get<core::VoxelLayerComponent>(e).source == core::VoxelLayerSource::Canvas) continue;
+            const auto uuid = scene.get<core::UUIDComponent>(e).value;
+            const auto* layer = registry ? registry->find(uuid) : nullptr;
+            if (!layer || !layer->isFileBacked()) return {};
+            files.push_back({layer->filePath(),core::uuidToString(uuid) + ".voxel",layer->retainBake()});
         }
-
-        uint32_t written = 0, failed = 0;
-        for (const auto& layer : layers->layers()) {
-            if (!layer) continue;
-            if (std::find(claimed.begin(), claimed.end(), layer->uuid()) == claimed.end()) continue;
-
-            if (layer->saveTo(layerFilePath(dir, layer->uuid()))) ++written; else ++failed;
-        }
-
-        if (written || failed) {
-            LOG_INFO("[Editor] Voxel layer sidecars for '{}': {} written, {} failed, into '{}'.",
-                     scenePath, written, failed, dir);
-        }
+        if (files.empty()) return {};
+        return [files=std::move(files)](const auto& directory) {
+            for (const auto& src : files) {
+                std::error_code ec;
+                if (!std::filesystem::copy_file(src.file,directory/src.name,ec)) return false;
+            }
+            return true;
+        };
     }
 
-    void EditorVoxelWorld::loadVoxelLayers(entt::registry& registry,
-                                           const std::string& scenePath) {
-        compute::svo::VoxelLayerRegistry* layers = simEngine.getVoxelLayers();
-        compute::svo::SvoManager* svo = simEngine.getSvoManager();
-        if (!layers || !svo) return;
-        if (voxelizeTask.isRunning()) {
-            voxelizeTask.cancelAndJoin();
-            abandonVoxelize("Scene replaced");
+    bool EditorVoxelWorld::stageVoxelLayers(entt::registry& scene, const std::filesystem::path& directory) {
+        // Worker only. openFile initializes CPU metadata, deferring GPU decode
+        // resources to the renderer's first exact request.
+        auto& pending = scene.ctx().emplace<PendingLayers>();
+        const auto w = core::SceneSerializer::voxelSettingsOf(scene);
+        for (auto e : scene.view<core::VoxelLayerComponent,core::UUIDComponent>()) {
+            if (scene.get<core::VoxelLayerComponent>(e).source == core::VoxelLayerSource::Canvas) continue;
+            const auto uuid = scene.get<core::UUIDComponent>(e).value;
+            const auto path = directory / (core::uuidToString(uuid) + ".voxel");
+            auto layer = std::make_unique<compute::svo::VoxelLayer>();
+            if (!layer->openFile(&cuda,path.string(),w.gridX,w.gridY,w.gridZ) || layer->uuid()!=uuid)
+                return false;
+            pending.sources.push_back(std::move(layer));
         }
-        if (edits && !prepareEdits()) {
-            LOG_ERROR("Cannot unload active voxel edits");
-            return;
-        }
+        return true;
+    }
+
+    void EditorVoxelWorld::publishVoxelLayers(entt::registry& scene) {
+        auto* layers = simEngine.getVoxelLayers();
+        auto* pending = scene.ctx().find<PendingLayers>();
+        if (!layers || !pending) return;
+        if (voxelizeTask.isRunning()) voxelizeTask.cancel();
+        switchingScene = true;
         layers->clear();
-
-        const std::string dir = layerDirectoryFor(scenePath);
-        if (dir.empty()) return;
-
-        layerDirectory = dir;
-
-        std::error_code error;
-        if (!std::filesystem::exists(dir, error)) return;
-
-        // A post-load hook can run before the first tick of the new world.
-        // Validate and index the file against the incoming coordinate system.
-        const auto incoming = core::SceneSerializer::voxelSettingsOf(registry);
-        const uint32_t gridX = incoming.gridX;
-        const uint32_t gridY = incoming.gridY;
-        const uint32_t gridZ = incoming.gridZ;
-        const compute::svo::SvoWorldConfig sourceWorld{
-            incoming.worldMin, incoming.worldMax, gridX, gridY, gridZ};
-
-        uint32_t opened = 0, missing = 0;
-
-        auto view = registry.view<const core::VoxelLayerComponent, const core::UUIDComponent>();
-        for (const entt::entity entity : view) {
-            const uint64_t uuid = view.get<const core::UUIDComponent>(entity).value;
-
-            if (view.get<const core::VoxelLayerComponent>(entity).source
-                != core::VoxelLayerSource::Frozen) {
-                continue;
-            }
-
-            if (layers->find(uuid)) continue;
-
-            const std::string path = layerFilePath(dir, uuid);
-            if (!std::filesystem::exists(path, error)) {
-                ++missing;
-                LOG_WARN("[Editor] Voxel layer {:016x} has no '{}'. The entity is in the scene "
-                         "and its density is not; it will composite nothing.", uuid, path);
-                continue;
-            }
-
-            auto owned = std::make_unique<compute::svo::VoxelLayer>();
-            if (!owned->openFile(&cuda, path, gridX, gridY, gridZ)) continue;
-
-            const compute::svo::VoxelLayerDesc desc = owned->desc();
-            if (!layers->add(std::move(owned))) continue;
-            ++opened;
-
-            if (compute::svo::RockModifierSystem* rocks = simEngine.getRockSystem()) {
-                // The same footprint math the bake and the occupancy oracle use. The grid
-                // pitch is uniform in X on every axis, so deriving Y and Z from
-                // getVoxelSizeY/Z here put the region a whole chunk row out.
-                rocks->markDensityDirty(
-                    compute::svo::layerFootprintBounds(desc, sourceWorld));
-            }
-
-            noteVoxelLayersChanged();
-        }
-
-        if (opened || missing) {
-            LOG_INFO("[Editor] Voxel layer sidecars for '{}': {} opened, {} missing, from '{}'. "
-                     "No density has been read -- the streamer faults sectors in by radius.",
-                     scenePath, opened, missing, dir);
-        }
+        for (auto& layer : pending->sources) layers->add(std::move(layer));
+        scene.ctx().erase<PendingLayers>();
+        noteVoxelLayersChanged();
     }
 
     void EditorVoxelWorld::noteVoxelLayersChanged() {
@@ -2695,6 +2628,7 @@ namespace editor {
     }
 
     void EditorVoxelWorld::bindEdits(entt::registry& scene) {
+        switchingScene = false;
         auto current = editsOf(scene);
         if (current == edits) return;
         if (edits) {
@@ -2719,29 +2653,17 @@ namespace editor {
         brush.setLayerRegistry(simEngine.getVoxelLayers());
     }
 
-    bool EditorVoxelWorld::sculpt(DirectX::XMFLOAT3 center, float radius, float strength) {
+    bool EditorVoxelWorld::sculpt(DirectX::XMFLOAT3 center, float radius, float strength, int operation) {
+        if (!bindEditGrid(edits,settings)) return false;
         compute::svo::BrushDab dab;
         dab.centre = center;
         dab.radius = radius;
-        dab.op = strength < 0 ? compute::svo::BrushOp::Subtract : compute::svo::BrushOp::Add;
+        dab.planeOffset = center.y;
+        dab.op = operation == 3 ? compute::svo::BrushOp::Flatten :
+                 operation == 2 ? compute::svo::BrushOp::Smooth :
+                 strength < 0 ? compute::svo::BrushOp::Subtract : compute::svo::BrushOp::Add;
         dab.strength = std::abs(strength);
         return brush.applyDab(dab);
-    }
-
-    void EditorVoxelWorld::captureSculptInto(entt::registry& registry) {
-        if (!available) return;
-
-        compute::svo::SvoManager* svo = simEngine.getSvoManager();
-        compute::svo::TerrainCanvas* canvas = svo ? svo->getTerrainCanvas() : nullptr;
-        if (!canvas) return;
-
-        core::SculptLayerData data;
-        if (!canvas->captureSculpt(data)) {
-            registry.ctx().insert_or_assign(core::SculptLayerData{});
-            return;
-        }
-
-        registry.ctx().insert_or_assign(std::move(data));
     }
 
     void EditorVoxelWorld::replaySculptFrom(entt::registry& registry) {

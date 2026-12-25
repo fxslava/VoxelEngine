@@ -1,6 +1,6 @@
 # Wave 3 · Authoring and render residency
 
-**NO-GO for dual-backend release.** The native DX12 device and shared host checks below pass. CUDA device execution, concurrent compressed voxelization and full visual transition checks are open. The [governing rules](../ARCHITECTURE_ROADMAP.md) apply even where a device test is still outstanding.
+**Historical Wave 3 baseline.** See the [Wave 3.1 assessment](wave3.1.md) for current status. The native DX12 device and shared host checks below pass. CUDA device execution, concurrent compressed voxelization and full visual transition checks are open. The [governing rules](../ARCHITECTURE_ROADMAP.md) apply even where a device test is still outstanding.
 
 ## Before · b6d18c6
 
@@ -122,7 +122,7 @@ ctest --test-dir out/build/wave3 -V --output-on-failure
 
 For the control, omit `--exercise-edits`. The measured build additionally supplied `-C out/deps.cmake` for pre-existing local FetchContent sources. The GPU tests require a D3D12 device. A skip is insufficient for sign-off.
 
-## Release gate
+## Original release gate before Wave 3.1
 
 1. **CUDA execution remains unverified.** Run the CUDA-enabled build, full CTest suite, cross-grid scene replacements, queue saturation and real PageID feedback on NVIDIA hardware. Require zero unauthorized grants, matching density on all LODs, correct partial coverage and no stale GPU accesses. Offline code generation and host parsing do not establish device behavior.
 2. **Layer parity remains incomplete.** The DX12 interactive editor accepts procedural scenes and the edit journal. The native file-based density path also reads RAW layers. Compressed CUDA layer decoding and the full offline voxelization UI are unavailable in native DX12. The compressed camera window currently resolves one matching source per sector. Overlapping compressed sources require further work.

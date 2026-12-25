@@ -111,11 +111,11 @@ namespace editor {
 
         void syncVoxelLayers(entt::registry& registry);
 
-        static std::string layerDirectoryFor(const std::string& scenePath);
-
-        void saveVoxelLayers(entt::registry& registry, const std::string& scenePath);
-
-        void loadVoxelLayers(entt::registry& registry, const std::string& scenePath);
+        using LayerWriter = std::function<bool(const std::filesystem::path&)>;
+        LayerWriter captureVoxelLayers(const entt::registry&);
+        bool stageVoxelLayers(entt::registry&, const std::filesystem::path&);
+        void publishVoxelLayers(entt::registry&);
+        bool snapshotReady() const { return !brush.isReady() || !brush.stats().queueDepth; }
 
         bool voxelizeRunning() const {
             return voxelizeTask.isRunning();
@@ -136,11 +136,9 @@ namespace editor {
 
         uint32_t placedRockCount() const { return static_cast<uint32_t>(placed.size()); }
 
-        bool sculpt(DirectX::XMFLOAT3 center, float radius, float strength);
+        bool sculpt(DirectX::XMFLOAT3 center, float radius, float strength, int operation);
         bool canSculpt() const { return brush.isReady(); }
         bool prepareEdits() { return !brush.isReady() || brush.flushPending(); }
-
-        void captureSculptInto(entt::registry& registry);
 
         std::string dumpDebugDiagnostics();
 
@@ -310,7 +308,6 @@ namespace editor {
 
         uint64_t voxelizingSourceUuid = 0;
 
-        std::string layerDirectory;
 
 
         DirectX::XMFLOAT3 lastEye{ 0.0f, 0.0f, 0.0f };
@@ -327,6 +324,7 @@ namespace editor {
 
         uint32_t voxelizeBakePhases = 0;
 
+        bool switchingScene = false;
         SceneEdits edits;
         compute::svo::AutonomousBrushManager brush;
         void bindEdits(entt::registry& registry);

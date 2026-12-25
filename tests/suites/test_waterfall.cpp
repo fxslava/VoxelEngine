@@ -643,11 +643,13 @@ TEST_F(WaterfallTest, ADamagedPacketOnDiskDoesNotSpinTheReadQueue) {
     const Float3 camera = atPacket(4, 4);
     ASSERT_TRUE(settle(camera, [&] { return pool.stats().corruptReads > 0; }));
 
-    const uint64_t readsAfterFirstFailure = store.readCount();
+    // Only the subject is corrupted. Other packets can still be arriving on
+    // worker threads when the first failure reaches the pool.
+    const uint64_t readsAfterFirstFailure = pool.stats().corruptReads;
     tick(camera, 200);
-    const uint64_t retries = store.readCount() - readsAfterFirstFailure;
+    const uint64_t retries = pool.stats().corruptReads - readsAfterFirstFailure;
 
-    EXPECT_LT(retries, 5u)
+    EXPECT_LE(retries, 1u) // one retry after the 180-tick cooldown
         << "the damaged packet was re-read " << retries << " times in 200 ticks";
     EXPECT_EQ(streamer.stats().illegalTransitions, 0u);
 

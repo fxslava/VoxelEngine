@@ -3,19 +3,45 @@
 #include "compute/svo/csgSpatialIndex.h"
 #include "dxcompute/rawLayer.h"
 #include "compute/svo/voxelDataProvider.h"
+#include <functional>
 #include <d3d12.h>
 #include <wrl/client.h>
 
 namespace dxcompute {
+    // The registry owns the immutable input files. GPU consumers retain a
+    // reference to their current generation, including across asynchronous saves.
+    struct LayerAsset {
+        std::filesystem::path path;
+        std::shared_ptr<RawLayer> source;
+        bool temporary = false;
+        ~LayerAsset();
+    };
+    using LayerSet = std::vector<std::shared_ptr<LayerAsset>>;
+
+    // X, Z and Y negative faces already visited in this dab. Keeping the
+    // input faces prevents an in-place sweep from smearing across page edges.
+    struct SmoothInput {
+        unsigned output = 0;
+        unsigned neighbors[6]{};
+        const uint8_t* previous[3]{};
+    };
     struct DensityDab {
         DirectX::XMFLOAT3 center{};
         float radius = 0, strength = 0;
         bool reuseFine = false;
+        bool flatten = false;
+        bool smooth = false;
     };
 
     class Density {
     public:
         void initialize(ID3D12Device* device, const std::filesystem::path& scene);
+        void initializeBake(ID3D12Device* device, const compute::svo::SvoWorldConfig& world,
+                            compute::svo::CsgTree tree, uint64_t layer);
+        static bool loadLayers(entt::registry&, const std::filesystem::path& directory);
+        using LayerWriter = std::function<bool(const std::filesystem::path&)>;
+        static LayerWriter saveLayers(const entt::registry&);
+        static LayerSet sources(const entt::registry&);
 
         // Live editing consumes the editor's registry. Nothing here owns entities,
         // schedules pages or invalidates residency directly.
@@ -27,13 +53,14 @@ namespace dxcompute {
         void setProvider(compute::svo::VoxelDataProvider* p) { edits_ = p; staged_.clear(); }
         uint64_t revision(const Page& page) const;
         // Stage immutable copies only for jobs funded by the caller.
-        bool stage(const Page& page, uint64_t& revision, bool includeHalo = true);
+        bool stage(const Page& page, uint64_t& revision, bool includeHalo = true, bool wait = false);
         void clearStaging() { staged_.clear(); }
 
         // The caller fences reuse of the upload slot, then orders this UAV
         // before the mesher reads it on the compute queue.
         void record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batch,
-                    unsigned frameIndex, ID3D12Resource* density, DensityDab dab = {});
+                    unsigned frameIndex, ID3D12Resource* density, DensityDab dab = {},
+                    const SmoothInput* smooth = nullptr);
 
         const compute::svo::SvoWorldConfig& config() const { return config_; }
         const core::GlobalVoxelSettings& settings() const { return settings_; }
@@ -41,11 +68,18 @@ namespace dxcompute {
         bool occupied(const Page& page) const;
 
     private:
-        void createPipeline(ID3D12Device* device, bool editable);
+        // Executable code is immutable. No queue, uploads or buffers are shared.
+        struct Program {
+            Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
+            Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+        };
+        std::shared_ptr<Program> program_;
+        void createPipeline(ID3D12Device* device);
         void rebuildIndex();
 
         struct Snapshot {
             std::array<std::vector<uint8_t>, 8> bytes;
+            std::vector<std::array<RawLayer::Snapshot, 8>> sectors;
         };
         std::unordered_map<unsigned, Snapshot> staged_;
         compute::svo::VoxelDataProvider* edits_ = nullptr;
@@ -56,10 +90,10 @@ namespace dxcompute {
         core::GlobalVoxelSettings settings_{};
         compute::svo::SvoWorldConfig config_{};
         compute::svo::WorldBounds live_, bounds_;
-        std::vector<std::unique_ptr<RawLayer>> layers_;
+        LayerSet layers_;
+        uint64_t bakeLayer_ = 0;
+        void updateBounds();
         Microsoft::WRL::ComPtr<ID3D12Device> device_;
-        Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
-        Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_;
         Microsoft::WRL::ComPtr<ID3D12Resource> uploads_[3];
     };
 }

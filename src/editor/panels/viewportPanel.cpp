@@ -243,7 +243,7 @@ namespace editor {
         const ImGuiIO& io = ImGui::GetIO();
 
         ImDrawList* drawList = ImGui::GetWindowDrawList();
-        const ImU32 ringColour = sculptBrush.subtract ? IM_COL32(235, 130, 110, 200)
+        const ImU32 ringColour = sculptBrush.operation == 1 ? IM_COL32(235, 130, 110, 200)
                                                       : IM_COL32(120, 200, 255, 200);
         drawList->AddCircle(io.MousePos, 34.0f, ringColour, 48, 1.6f);
         drawList->AddCircle(io.MousePos, 34.0f * 0.35f, ringColour, 32, 1.0f);
@@ -268,7 +268,8 @@ namespace editor {
         pendingDab.ndcX     = px * 2.0f - 1.0f;
         pendingDab.ndcY     = 1.0f - py * 2.0f;
         pendingDab.radius   = sculptBrush.radius;
-        pendingDab.strength = sculptBrush.subtract ? -sculptBrush.strength
+        pendingDab.operation = sculptBrush.operation;
+        pendingDab.strength = sculptBrush.operation == 1 ? -sculptBrush.strength
                                                    :  sculptBrush.strength;
     }
 
@@ -547,10 +548,9 @@ namespace editor {
                 }
 
                 ImGui::SameLine();
-                if (ImGui::Button(sculptBrush.subtract ? "Subtract" : "Add")) {
-                    sculptBrush.subtract = !sculptBrush.subtract;
-                }
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Add or subtract density");
+                ImGui::SetNextItemWidth(108.0f);
+                ImGui::Combo("##operation",&sculptBrush.operation,"Add\0Subtract\0Smooth\0Flatten\0");
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Flatten targets the horizontal plane through the dab.");
             }
 
 #endif

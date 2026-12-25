@@ -1,5 +1,7 @@
 #include "dxcompute/density.h"
 #include "dxcompute/authoring.h"
+#include "dxcompute/offlineBake.h"
+#include <future>
 #include "dxcompute/residency.h"
 #include <chrono>
 #include <thread>
@@ -58,12 +60,12 @@ namespace {
 
             RawLayer layer(directory / "hybrid.layers/1000000000000002.voxel", grid,
                            0x1000000000000002ull);
-            if (!layer.occupied({0,0,0,0,0,0}))
+            if (!layer.preflight() || !layer.occupied({0,0,0,0,0,0}))
                 throw std::runtime_error("Missed finer surface");
             for (unsigned lod = 1; lod < SVO_MAX_LODS; ++lod) {
                 const Page p{0,0,0,lod,0,0};
-                const auto* stored = layer.data(p, 0);
-                if (!stored || stored[0] != 41 + lod || layer.occupied(p))
+                RawLayer::Snapshot stored;
+                if (layer.readBlocking(p,0,stored) != VoxelRead::Ready || (*stored)[0] != 41 + lod || layer.occupied(p))
                     throw std::runtime_error("RAW cascade indexing or occupancy mismatch");
             }
         }
@@ -113,6 +115,8 @@ namespace {
                 check(allocator->Reset());
                 check(list->Reset(allocator.Get(), nullptr));
             }
+            uint64_t revision;
+            for (auto p : pages) if (!source.stage(p,revision,true,true)) throw std::runtime_error("Read preflight");
             source.record(list.Get(), pages, 0, pool.Get());
             D3D12_RESOURCE_BARRIER barrier{};
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -285,6 +289,38 @@ namespace {
                 throw std::runtime_error("Pressure accounting");
         }
 
+        {
+            entt::registry blank;
+            core::GlobalVoxelSettings w;
+            w.worldMin = {0,0,0};
+            w.worldMax = {64,32,32};
+            w.gridX = 2;
+            w.gridY = w.gridZ = 1;
+            core::SceneSerializer::setVoxelSettings(blank,w);
+            VoxelDataProvider data;
+            if (!data.open(fixture.directory / "smooth")) throw std::runtime_error("Smooth open");
+            constexpr unsigned row = 16*1024+16*32;
+            expected.fill(0);
+            expected[row+31] = 200;
+            if (!data.commit({0,0,0,0},expected.data())) throw std::runtime_error("Seed");
+            Authoring brush;
+            brush.initialize(device,data,blank);
+            DensityDab dab{{31.5f,16,16},1,1};
+            dab.smooth = true;
+            if (!brush.enqueue(dab) || !brush.flush() ||
+                data.readBlocking({0,0,0,0},expected.data()) != VoxelRead::Ready ||
+                expected[row+31] != 50 ||
+                data.readBlocking({0,1,0,0},expected.data()) != VoxelRead::Ready ||
+                expected[row] != 25)
+                throw std::runtime_error("Smooth did not use both original faces");
+            dab.smooth = false;
+            dab.flatten = true;
+            if (!brush.enqueue(dab) || !brush.flush() ||
+                data.readBlocking({0,1,0,0},expected.data()) != VoxelRead::Ready ||
+                expected[row] != 127) throw std::runtime_error("Plane mismatch");
+            std::puts("DX12 smooth across seam 50/25 and horizontal flatten 127 passed");
+        }
+
         // Start empty, then edit the exact ECS types consumed by the editor.
         entt::registry scene;
         core::GlobalVoxelSettings settings;
@@ -367,6 +403,66 @@ namespace {
         scene.clear();
         if (live.refresh(scene).isEmpty() || !live.bounds().isEmpty())
             throw std::runtime_error("Deleting the final live source left stale density");
+        // Compare an isolated compressed bake with simultaneous render evaluation
+        // of the same input. A second compressed source cuts into the shared edge.
+        auto subject = sphere(10,32);
+        auto root = node(11);
+        scene.emplace<core::ProceduralLayerComponent>(root).content = 10;
+        live.refresh(scene);
+        BakeInput input;
+        if (!input.capture(scene,11)) throw std::runtime_error("Offline capture");
+        input.target = 21;
+        input.storage = VoxelStorageMode::Compressed;
+        core::AsyncProgress progress;
+        std::atomic<bool> cancel{true};
+        if (bakeLayer(device,input,cancel,progress)) throw std::runtime_error("Published cancelled layer");
+        cancel = false;
+        auto work = std::async(std::launch::async,bakeLayer,device,input,std::cref(cancel),std::ref(progress));
+        std::vector<std::vector<uint32_t>> reference;
+        for (unsigned l=0; l<SVO_MAX_LODS; ++l) {
+            readPages(live, {{0,0,0,l,0,0}});
+            reference.emplace_back(samples.begin(),samples.begin()+volume);
+        }
+        auto asset = work.get();
+        if (!asset || asset->source->header().storage != VoxelStorageMode::Compressed ||
+            !input.matches(scene)) throw std::runtime_error("Bake validation failed");
+        scene.get<core::VoxelSphereComponent>(subject).radius += 1;
+        if (input.matches(scene)) throw std::runtime_error("Accepted obsolete bake");
+        scene.clear();
+        auto frozen = [&](uint64_t id) {
+            auto e = scene.create();
+            scene.emplace<core::UUIDComponent>(e,core::UUIDComponent{id});
+            scene.emplace<core::VoxelLayerComponent>(e).source = core::VoxelLayerSource::Frozen;
+        };
+        frozen(21);
+        scene.ctx().insert_or_assign(LayerSet{asset});
+        live.refresh(scene);
+        for (unsigned l=0; l<SVO_MAX_LODS; ++l) {
+            readPages(live, {{0,0,0,l,0,0}});
+            for (unsigned y=0;y<32;++y) for (unsigned z=0;z<32;++z) for (unsigned x=0;x<32;++x)
+                expect(0,x,y,z,reference[l][x+33*z+1089*y]);
+        }
+        auto cutter = std::make_shared<LayerAsset>();
+        cutter->path = fixture.directory / "cut.voxel";
+        RawLayerWriter cut(cutter->path,live.config(),22,"Cut");
+        cut.setBlend(core::VoxelBlendMode::Subtract,0,1);
+        cut.setStorage(VoxelStorageMode::Compressed);
+        expected.fill(0);
+        expected[16*1024+16*32] = 254;
+        cut.add({1,0,0,0,0,0},expected.data());
+        cut.finish();
+        cutter->source = std::make_shared<RawLayer>(cutter->path,live.config(),22);
+        if (!cutter->source->preflight()) throw std::runtime_error("Invalid compressed cutter");
+        frozen(22);
+        scene.ctx().insert_or_assign(LayerSet{cutter,asset});
+        if (live.refresh(scene).isEmpty()) throw std::runtime_error("Missing overlap invalidation");
+        readPages(live,pair);
+        expect(0,32,16,16,0);
+        expect(1,0,16,16,0);
+        // The cutter starts at x=32. The previous cell retains the original saturated byte.
+        expect(0,31,16,16,reference.front()[31+33*16+1089*16]);
+        std::puts("DX12 concurrent compressed bake: 360448 reference samples, "
+                  "overlapping subtraction across seam, cancellation and supersession passed");
         std::puts("DX12 procedural GPU density passed (five CSG modes, 5445 face comparisons, "
                   "movement, sparse occupancy, filtered LOD1, deletion)");
     }

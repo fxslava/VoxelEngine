@@ -1,5 +1,7 @@
 # Wave 3 backend audit
 
+This inventory records the Wave 3 baseline. See the [Wave 3.1 corrections](wave3.1.md) and [stream and mesh audit](wave3-mesh.md) for current event, estimate, staging and queue behavior.
+
 Source references use baseline b6d18c6. The release gate includes device traces on both backends. Static inspection alone cannot establish GPU ordering.
 
 | Source | Ownership and exposure | Disposition |

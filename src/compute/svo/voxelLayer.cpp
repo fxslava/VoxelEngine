@@ -211,7 +211,11 @@ namespace compute::svo {
             m_file.close();
             return false;
         }
-        m_ownedBake = path;
+        m_ownedBake.reset(new std::string(path), [](const std::string* name) {
+            std::error_code ec;
+            std::filesystem::remove(*name, ec);
+            delete name;
+        });
         return true;
     }
 
@@ -348,11 +352,7 @@ namespace compute::svo {
         m_store.shutdown();
         m_pool.shutdown();
         m_file.close();
-        if (!m_ownedBake.empty()) {
-            std::error_code ec;
-            std::filesystem::remove(m_ownedBake, ec);
-            m_ownedBake.clear();
-        }
+        m_ownedBake.reset();
         m_faultBytes.clear();
         m_faultBytes.shrink_to_fit();
         m_grid[0] = m_grid[1] = m_grid[2] = 0;

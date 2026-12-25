@@ -34,7 +34,19 @@ camera's coverage. It cannot nominate a key for admission. A stale page retains 
 age and ordinary eligibility for eviction. Refresh requires a current visibility dependency
 and bounded frame work. Never use a dirty list as a visibility list.
 
-See [the ownership diagrams, inventory and release gate](docs/wave3.md).
+A private GPU transaction publishes the fine page and its filtered ancestor chain to
+one versioned provider. On pressure, defer admission or retain the pending result.
+A missing record permits regeneration. A pending or failed read never does.
+Disk snapshots bind the grid, edit revision and immutable layer files in one manifest.
+Only the owning scene thread may activate a validated replacement.
+
+An incomplete source may defer publication. Keep the last complete visible data or
+a ready covering parent. Revalidate asynchronous work against current visibility,
+the exact cascade and its sample dependencies before publishing or evicting.
+A busy staging slot is backpressure. Queue completion confers no residency rights.
+
+See the [ownership diagrams and audit](docs/wave3.md) and
+[Wave 3.1 release assessment](docs/wave3.1.md).
 
 **Storage mode is the caller's, not a global's.** `VoxelStorageMode` carries a compressed path,
 a `Raw` (raw dense, uncompressed) path and `Inherit`. Raw is a first-class request option — for

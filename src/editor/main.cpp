@@ -152,6 +152,7 @@ namespace {
 #ifdef VOXEL_DX12_ONLY
             const std::wstring_view flag = argv[i];
             if (flag == L"--debug-layer") continue;
+            if (flag == L"--exercise-authoring") { options.exerciseAuthoring = true; continue; }
             if (flag == L"--exercise-edits") { options.exerciseEdits = true; continue; }
             if (flag == L"--capture-dir" && i+1 < argc) {
                 options.captureDir = std::filesystem::absolute(argv[++i]).string();
@@ -160,6 +161,7 @@ namespace {
             if (flag != L"--scene" && flag != L"--headless" && flag != L"--headless-size" &&
                 flag != L"--headless-camera" && flag != L"--headless-pitch" &&
                 flag != L"--headless-pivot" && flag != L"--exit-after-frame" &&
+                flag != L"--voxelize-layer" && flag != L"--voxelize-after" &&
                 flag != L"--save-scene" && flag != L"--save-after" &&
                 flag != L"--profile-dump" && flag != L"--profiler" && flag != L"--view-mode")
                 throw std::invalid_argument("Unsupported DX12 editor option: " + narrow(argv[i]));
@@ -337,8 +339,44 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
 
 #ifdef VOXEL_DX12_ONLY
     if (debugQueue) DX_CHECK(app.nativeDevice()->QueryInterface(IID_PPV_ARGS(debugQueue->GetAddressOf())));
-    app.run();
-    return app.failedToBoot() ? 1 : 0;
+    Microsoft::WRL::ComPtr<ID3D12InfoQueue1> diagnostics;
+    DWORD cookie = 0;
+    if (debugQueue && SUCCEEDED(debugQueue->As(&diagnostics))) {
+        DX_CHECK(diagnostics->RegisterMessageCallback(
+            [](D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY severity, D3D12_MESSAGE_ID id,
+               LPCSTR message, void*) {
+                if (severity <= D3D12_MESSAGE_SEVERITY_ERROR)
+                    LOG_ERROR("[D3D12] #{} {}", unsigned(id), message);
+            }, D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr, &cookie));
+    }
+    int result = 0;
+    try {
+        app.run();
+    } catch (const std::exception& e) {
+        LOG_ERROR("Native editor failed: {}",e.what());
+        result = 1;
+    }
+    const HRESULT reason = app.nativeDevice()->GetDeviceRemovedReason();
+    if (FAILED(reason)) {
+        LOG_ERROR("Device removed: {:#x}", unsigned(reason));
+        result = 1;
+        Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedData> dred;
+        if (SUCCEEDED(app.nativeDevice()->QueryInterface(IID_PPV_ARGS(&dred)))) {
+            D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs{};
+            if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&breadcrumbs))) {
+                for (auto* p = breadcrumbs.pHeadAutoBreadcrumbNode; p; p = p->pNext) {
+                    const auto n = *p->pLastBreadcrumbValue;
+                    if (n < p->BreadcrumbCount)
+                        LOG_ERROR("Incomplete list {} of {} next op {}",n,p->BreadcrumbCount,unsigned(p->pCommandHistory[n]));
+                }
+            }
+            D3D12_DRED_PAGE_FAULT_OUTPUT fault{};
+            if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&fault)))
+                LOG_ERROR("Fault address {:#x}",fault.PageFaultVA);
+        }
+    }
+    if (diagnostics) diagnostics->UnregisterMessageCallback(cookie);
+    return app.failedToBoot() ? 1 : result;
 #else
     app.run();
     return app.failedToBoot() ? editor::kCudaBootFailed : 0;

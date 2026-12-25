@@ -16,8 +16,8 @@
 #include "editor/editorPhysics.h"
 #include "editor/editorVoxelWorld.h"
 #include "editor/traceReplay.h"
-#include "editor/voxelizeService.h"
 #endif
+#include "editor/voxelizeService.h"
 #include "input/inputManager.h"
 
 #include <cstdint>
@@ -30,6 +30,7 @@ namespace editor {
         uint64_t exitAfterFrame = 0;
 #ifdef VOXEL_DX12_ONLY
         bool exerciseEdits = false;
+        bool exerciseAuthoring = false;
         std::string captureDir;
 #endif
 
@@ -44,10 +45,7 @@ namespace editor {
 
         uint64_t voxelizeAfterFrame = 120;
 
-        // Save the scene unattended, once nothing is baking. A voxelized layer's `.voxel`
-        // sidecar is written by the post-SAVE hook, so a `--voxelize-layer` run that never
-        // saves produces a layer that exists only in memory -- there was no way to
-        // re-bake a scene's sidecar without a mouse.
+        // Publish the full snapshot once all requested authoring work has committed.
         std::string saveScenePath;
         uint64_t    saveAfterFrame = 0;
 
@@ -373,11 +371,11 @@ namespace editor {
 
         EditorVoxelWorld voxelWorld;
 
-        VoxelizeService voxelizeService;
 
         TraceReplay traceReplay;
 #endif
 
+        VoxelizeService voxelizeService;
         BootTask bootTask;
 
         core::AsyncProgress bootProgress;

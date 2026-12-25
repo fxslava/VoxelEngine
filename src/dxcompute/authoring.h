@@ -18,6 +18,7 @@ namespace dxcompute {
         using Provider = compute::svo::VoxelDataProvider;
         static constexpr unsigned Levels = compute::svo::SVO_MAX_LODS;
         static constexpr unsigned FineSlots = 32, MaxQueued = 64;
+        static constexpr unsigned Scratch = FineSlots + Levels - 1;
         static constexpr size_t Stride = 33 * 33 * 33 * sizeof(uint32_t);
         struct Slot {
             Key key;
@@ -28,6 +29,11 @@ namespace dxcompute {
             Key low, high, cursor;
         };
 
+        using Face = std::array<uint8_t, 32 * 32>;
+        std::vector<Face> frontier_;
+        std::array<unsigned,3> faceIndices_{};
+        std::array<Face,3> nextFaces_{};
+        std::vector<std::pair<Key,uint64_t>> dependencies_;
         Provider* provider_ = nullptr;
         Density evaluator_;
         Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;

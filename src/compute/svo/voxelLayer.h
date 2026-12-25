@@ -232,6 +232,8 @@ namespace compute::svo {
 
         bool isFileBacked() const { return m_file.isOpen(); }
 
+        // Keep a private bake alive while a worker copies its immutable file.
+        auto retainBake() const { return m_ownedBake; }
         const std::string& filePath() const { return m_file.path(); }
 
         // Read-only, for the streamer. It wants the sector INDEX -- offsets and occupancies
@@ -282,7 +284,7 @@ namespace compute::svo {
         uint32_t m_grid[3] = { 0, 0, 0 };
 
         VoxelLayerFile m_file;
-        std::string m_ownedBake;
+        std::shared_ptr<const std::string> m_ownedBake;
         class LayerReads;
         std::unique_ptr<LayerReads> m_reads;
 

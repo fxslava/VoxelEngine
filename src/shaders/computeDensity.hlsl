@@ -3,7 +3,7 @@
 // the adjacent stored page at this cascade, including the edge and corner cases.
 ByteAddressBuffer source : register(t0);
 RWByteAddressBuffer density : register(u0);
-cbuffer Grid : register(b0) { float3 worldMin; float baseStep; float3 center; float radiusDab; float strength; }
+cbuffer Grid : register(b0) { float3 worldMin; float baseStep; float3 center; float radiusDab; float strength; uint flattenDab; uint stencil; uint smoothPass; }
 
 float smoothMin(float a, float b, float k) {
     float result = min(a, b);
@@ -180,10 +180,41 @@ void Generate(uint3 id : SV_DispatchThreadID) {
     float stepSize = asfloat(job.x);
     float band = 2.0f * stepSize;
     uint3 local = uint3(id.x % dim, id.x / (dim*dim), (id.x / dim) % dim);
+    if (smoothPass != 0) {
+        if (any(local >= 32)) return;
+        uint before = density.Load((page.w*count + id.x)*4) & 255;
+        float3 delta = worldMin + float3(asint(page.xyz)*32 + int3(local))*baseStep - center;
+        uint result = before;
+        if (dot(delta,delta) <= radiusDab*radiusDab) {
+            uint total = 2*before;
+            [unroll] for (uint f=0; f<6; ++f) {
+                uint axis = f/2;
+                uint coordinate = axis==0 ? local.x : axis==1 ? local.z : local.y;
+                uint stride = axis==0 ? 1 : axis==1 ? 33 : 1089;
+                bool positive = (f&1)!=0;
+                if (coordinate != (positive ? 31 : 0)) {
+                    total += density.Load((page.w*count + (positive ? id.x+stride : id.x-stride))*4) & 255;
+                    continue;
+                }
+                uint oldFace = source.Load(stencil + (7+axis)*4);
+                uint peer = source.Load(stencil + (1+f)*4);
+                if (!positive && oldFace) {
+                    uint i = axis==0 ? local.z+32*local.y :
+                             axis==1 ? local.x+32*local.y : local.x+32*local.z;
+                    total += (source.Load(oldFace+(i&~3u)) >> (8*(i&3))) & 255;
+                } else if (peer != 0xffffffffu) {
+                    uint j = positive ? id.x-31*stride : id.x+31*stride;
+                    total += density.Load((peer*count+j)*4) & 255;
+                } else total += before;
+            }
+            result = uint(lerp(float(before),float((total+4)>>3),abs(strength))+0.5f);
+        }
+        density.Store((source.Load(stencil)*count+id.x)*4,result | (before!=result ? 256u : 0u));
+        return;
+    }
     uint value = 0;
-    if (job.w == 0xffffffffu) {
+    if (job.z == 1) {
         value = density.Load((page.w * count + id.x) * 4) & 255;
-        job.w = 0;
     }
 #if LIVE_CSG
     if (job.y != 0) {
@@ -196,17 +227,20 @@ void Generate(uint3 id : SV_DispatchThreadID) {
     [loop] for (uint i = 0; i < job.w; ++i) {
         uint address = job.z + i * 40;
         uint offset = source.Load(address + 8 + halo * 4);
-        if (!offset) continue;
+        if (!offset) {
+            if (source.Load(address) == 2) value = 0;
+            continue;
+        }
         uint packed = source.Load(offset + (index & ~3u));
         uint sampleByte = (packed >> ((index & 3) * 8)) & 255;
         uint mode = source.Load(address);
         value = mode == 0xffffffffu ? sampleByte : blend(mode, value, sampleByte, asfloat(source.Load(address + 4)), band);
     }
-    if (radiusDab > 0 && stepSize == baseStep) {
+    if (stencil == 0 && radiusDab > 0 && stepSize == baseStep) {
         float3 pos = worldMin + float3(asint(page.xyz) * 32 + int3(local)) * stepSize;
         float d = distance(center, pos) - radiusDab;
-        if (d <= band) {
-            uint after = strength < 0 ? min(value, quantise(-d, band)) : max(value, quantise(d, band));
+        if (d <= (flattenDab ? 0 : band)) {
+            uint after = flattenDab ? quantise(pos.y-center.y,band) : strength < 0 ? min(value, quantise(-d, band)) : max(value, quantise(d, band));
             uint changed = uint(lerp(float(value), float(after), abs(strength)) + 0.5f);
             // Bit 8 is private to the authoring UAV. A no-op never publishes an override.
             value = changed | (changed != value ? 256u : 0u);

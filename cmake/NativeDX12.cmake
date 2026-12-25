@@ -14,7 +14,7 @@ list(REMOVE_ITEM _native_renderer
     src/renderer/passes/worldPosProbePass.cpp
     src/renderer/passes/pageIdFeedbackPass.cpp)
 file(GLOB _native_compute CONFIGURE_DEPENDS RELATIVE "${CMAKE_SOURCE_DIR}" src/dxcompute/*.cpp)
-list(REMOVE_ITEM _native_compute src/dxcompute/authoring.cpp src/dxcompute/density.cpp src/dxcompute/rawLayer.cpp)
+list(REMOVE_ITEM _native_compute src/dxcompute/offlineBake.cpp src/dxcompute/authoring.cpp src/dxcompute/density.cpp src/dxcompute/rawLayer.cpp)
 add_library(voxel_dx12_shared STATIC
     src/editor/editorCamera.cpp
     src/editor/cameraState.cpp
@@ -36,12 +36,14 @@ target_compile_definitions(voxel_dx12_shared PUBLIC VOXEL_DX12_ONLY)
 
 add_library(voxel_dx12_density STATIC
     src/dxcompute/authoring.cpp
+    src/dxcompute/offlineBake.cpp
+    src/compute/streaming/portableVoxelDecoder.cpp
     src/dxcompute/density.cpp
     src/dxcompute/rawLayer.cpp
     src/compute/svo/voxelLayerFile.cpp
     src/compute/streaming/packetContainer.cpp)
 engine_target_defaults(voxel_dx12_density)
-target_link_libraries(voxel_dx12_density PUBLIC voxel_dx12_shared PRIVATE d3d12 d3dcompiler)
+target_link_libraries(voxel_dx12_density PUBLIC voxel_dx12_shared nlohmann_json::nlohmann_json PRIVATE d3d12 d3dcompiler)
 
 add_library(voxel_dx12_scene STATIC ${SOURCE_ASSETS}
     src/editor/editorScene.cpp src/editor/commands/commandHistory.cpp
@@ -55,7 +57,7 @@ target_link_libraries(voxel_dx12_scene PUBLIC voxel_dx12_density engine_rhi PRIV
 include(src/editor/editorSources.cmake)
 list(REMOVE_ITEM EDITOR_SOURCES
     editorCamera.cpp cameraState.cpp editorPhysics.cpp editorVoxelWorld.cpp
-    voxelizeService.cpp traceReplay.cpp editorScene.cpp
+    traceReplay.cpp editorScene.cpp
     commands/commandHistory.cpp commands/editorCommands.cpp)
 list(TRANSFORM EDITOR_SOURCES PREPEND "src/editor/")
 add_executable(EditorDx12 ${_native_compute} ${_native_renderer} ${EDITOR_SOURCES}
@@ -84,6 +86,7 @@ add_executable(NativeVoxelTests
     tests/dxcompute/editorScene.cpp
     tests/suites/test_dx12_residency.cpp
     tests/suites/test_voxel_data_provider.cpp
+    tests/suites/test_portable_codec.cpp
     src/compute/svo/cascadeBudgetCoordinator.cpp
     src/compute/memory/unifiedPagePool.cpp
     tests/suites/test_page_residency_planner.cpp

@@ -701,7 +701,9 @@ namespace compute::svo {
             for (const auto& n : m_residencyScratch) {
                 if (!inUnitGrid(lod, n[0], n[1], n[2])) continue;
 
-                const PageKey pageKey = makePageKey(n[0], n[1], n[2], lod);
+                // Legacy mip views sample the fine page's mip chain. Only grouped
+                // cascades have an independent density key.
+                const PageKey pageKey = makePageKey(n[0], n[1], n[2], coarseAt(lod) ? lod : 0u);
                 if (!m_densitySeen.insert(pageKey).second) continue;
 
                 m_densityNeeded.push_back(pageKey);
@@ -800,7 +802,7 @@ namespace compute::svo {
             const uint32_t unitIdx = unitIndex(lod, n[0], n[1], n[2]);
             ++m_stats.residencyRequests;
 
-            const PageKey dependency = makePageKey(n[0], n[1], n[2], lod);
+            const PageKey dependency = makePageKey(n[0], n[1], n[2], coarse ? lod : 0u);
             if (m_densityPending.count(dependency)) return false;
             if (!m_densityFilled.insert(dependency).second) continue;
 
@@ -950,22 +952,20 @@ namespace compute::svo {
 
         m_residencyGrants.clear();
 
-        // ⚠️ THE COMPOSER RUNS LAST, AND THE ORDER IS NOT A PREFERENCE. It acquires arena
-        // slots of its own, and an acquire can evict a slot granted earlier in this same
-        // batch. If that happened before the copies landed, a copy would write the previous
-        // chunk's density into a slot the page table had already reassigned -- a corruption
-        // the immediate path cannot produce, because there the copy is already done and an
-        // eviction merely wastes it. Dispatching first restores exactly that property.
-        //
-        // Path B and the unbaked world only; a fully baked streamed scene never enters here,
-        // which is what residencyComposed exists to show.
+        // Compose only against planned slots. Revalidate availability at dispatch,
+        // since a layer's bounded RAM cache can have moved since preflight.
         if (m_pager && !m_residencyComposePending.empty()) {
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "P3: residency compose");
 
             for (const std::array<int32_t, 3>& n : m_residencyComposePending) {
                 uint32_t page = UINT32_MAX;
-                m_pager->makeResident(n[0], n[1], n[2], page, m_stream,
-                                      DensityPager::ResidencyPurpose::BoundarySample);
+                const auto status = m_pager->makeResident(
+                    n[0], n[1], n[2], page, m_stream, DensityPager::ResidencyPurpose::BoundarySample);
+                if (status == ResidencyStatus::Missing || status == ResidencyStatus::ArenaFull
+                    || status == ResidencyStatus::Invalid) {
+                    m_densityPending.insert(makePageKey(n[0], n[1], n[2], 0));
+                    ++m_stats.residencyRefusals;
+                }
                 ++m_stats.residencyComposed;
             }
             m_residencyComposePending.clear();
@@ -1101,19 +1101,31 @@ namespace compute::svo {
         }
         }
 
-        // EVERY GRANT THE COMMIT LOOP MADE, ISSUED ONCE. Nothing above this line touched
-        // the GPU for residency; this is where a frame's worth of 32 KiB copies becomes one
-        // kernel launch and a frame's worth of page-table uploads becomes one per cascade.
-        // It runs on m_stream, ahead of Phase 4's mesh on the same stream, so no consumer
-        // can observe a page between its table entry and its bytes.
+        // Dispatch deferred toroidal copies and composition on the same stream
+        // as the provider uploads, before the table flip and Phase 4 consumption.
         dispatchResidencyBatch();
 
         // A provider commit may race a batch. Keep the existing mesh and any
         // proposed victim until all samples refer to one published revision.
-        if (provider && provider->generation() != snapshot) {
+        const bool changed = provider && provider->generation() != snapshot;
+        if (changed || !m_densityPending.empty()) {
             size_t keep = 0;
             for (size_t i = 0; i < m_batch.size(); ++i) {
-                if (contentRevision(m_batch[i].key) != m_batch[i].contentRevision) {
+                const BatchChunk& chunk = m_batch[i];
+                bool incomplete = changed && contentRevision(chunk.key) != chunk.contentRevision;
+                if (!m_densityPending.empty()) {
+                    // A composition preflight can succeed and the shared RAM sector
+                    // can still leave before dispatch. Withhold all users of that page.
+                    gatherResidencyNeighbourhood(chunk, m_residencyScratch);
+                    const auto lod = coarseAt(chunk.lod) ? chunk.lod : 0u;
+                    for (const auto& n : m_residencyScratch) {
+                        if (m_densityPending.count(makePageKey(n[0], n[1], n[2], lod))) {
+                            incomplete = true;
+                            break;
+                        }
+                    }
+                }
+                if (incomplete) {
                     withhold(m_committed[i]);
                     continue;
                 }

@@ -229,6 +229,9 @@ namespace dxcompute {
         auto layers = sources(scene);
         const bool changed = layers != layers_;
         if (!resized && !changed && candidate.version() == tree_.version() && candidate.rejected().empty()) {
+            // Budget and streaming settings do not participate in the CSG
+            // signature. Accept them without dirtying the density volume.
+            settings_ = settings;
             lastError_.clear();
             return {};
         }
@@ -245,6 +248,7 @@ namespace dxcompute {
             });
         };
         const bool full = resized || changed || hasMask(tree_) || hasMask(candidate);
+        if (resized || changed) resetStreaming();
         tree_ = std::move(candidate);
         bounds_ = live_ = tree_.worldBounds();
         layers_ = std::move(layers);
@@ -418,8 +422,17 @@ namespace dxcompute {
     void Density::record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batch,
                          unsigned frameIndex, ID3D12Resource* density, DensityDab dab,
                          const SmoothInput* smooth) {
+        if (frameIndex >= uploads_.size() || batch.size() > 65535)
+            throw std::invalid_argument("Invalid density batch");
+        auto& upload = uploads_[frameIndex];
+        // Only this upload slot is known to have retired. Drop a previous
+        // world's large layer staging buffer here, even for an empty scene.
+        if (trimOnReuse_[frameIndex]) {
+            if (upload && upload->GetDesc().Width > D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
+                upload.Reset();
+            trimOnReuse_[frameIndex] = false;
+        }
         if (batch.empty()) return;
-        if (frameIndex >= 3 || batch.size() > 65535) throw std::invalid_argument("Invalid density batch");
         std::vector<uint8_t> bytes(sizeof(Job) * batch.size());
         std::unordered_map<const uint8_t*, unsigned> uploaded;
         std::vector<Blend> blends;
@@ -486,7 +499,6 @@ namespace dxcompute {
             stencil = append(bytes,indices,sizeof(indices));
         }
         staged_.clear();
-        auto& upload = uploads_[frameIndex];
         if (!upload || upload->GetDesc().Width < bytes.size()) {
             D3D12_HEAP_PROPERTIES heap{};
             heap.Type = D3D12_HEAP_TYPE_UPLOAD;

@@ -50,7 +50,7 @@ namespace dxcompute {
         void initialize(ID3D12Device* device, const entt::registry& scene);
         compute::svo::WorldBounds refresh(const entt::registry& scene);
 
-        void setProvider(compute::svo::VoxelDataProvider* p) { edits_ = p; staged_.clear(); }
+        void setProvider(compute::svo::VoxelDataProvider* p) { edits_ = p; resetStreaming(); }
         uint64_t revision(const Page& page) const;
         // Stage immutable copies only for jobs funded by the caller.
         bool stage(const Page& page, uint64_t& revision, bool includeHalo = true, bool wait = false);
@@ -82,6 +82,10 @@ namespace dxcompute {
             std::vector<std::array<RawLayer::Snapshot, 8>> sectors;
         };
         std::unordered_map<unsigned, Snapshot> staged_;
+        void resetStreaming() {
+            staged_.clear();
+            trimOnReuse_.fill(true);
+        }
         compute::svo::VoxelDataProvider* edits_ = nullptr;
         entt::registry registry_;
         compute::svo::CsgTree tree_;
@@ -94,6 +98,7 @@ namespace dxcompute {
         uint64_t bakeLayer_ = 0;
         void updateBounds();
         Microsoft::WRL::ComPtr<ID3D12Device> device_;
-        Microsoft::WRL::ComPtr<ID3D12Resource> uploads_[3];
+        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 3> uploads_;
+        std::array<bool, 3> trimOnReuse_{};
     };
 }

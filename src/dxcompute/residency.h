@@ -4,6 +4,7 @@
 #include "compute/svo/virtualGeometryFrame.h"
 
 #include <array>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -33,13 +34,18 @@ public:
     const Counters& counters(unsigned lod) const { return counters_[lod]; }
     const auto& refreshes() const { return refresh_; }
 
-    // Only a new coordinate system retires the old ledger. Content changes
-    // retain physical ownership, including all ancestors and unmodified children.
+    // A provider, coordinate system or mesh pool replacement invalidates every
+    // handle, even if the new world uses identical keys. Retire CPU ownership
+    // immediately. GPU slot reuse stays ordered on the geometry queue.
     void invalidate(const compute::svo::SvoWorldConfig& world,
                     const compute::svo::WorldBounds& dirty, bool resetGrid) {
         using namespace compute::svo;
         if (resetGrid) {
-            reset_ = true;
+            for (const auto& [key, entry] : current_) ++counters_[pageKeyLod(key)].evictions;
+            current_.clear();
+            next_.clear();
+            retire_.clear();
+            refresh_.clear();
             return;
         }
         if (dirty.isEmpty()) return;
@@ -50,7 +56,7 @@ public:
         }
     }
 
-    bool isResident(Key key) const override { return !reset_ && current_.count(key); }
+    bool isResident(Key key) const override { return current_.count(key) != 0; }
     bool drawable(Key key) const {
         auto it = current_.find(key);
         return it != current_.end() && it->second.ready;
@@ -59,7 +65,6 @@ public:
     void collectResidentPages(std::vector<compute::svo::ResidentPageView>& out) const override {
         using namespace compute::svo;
         out.clear();
-        if (reset_) return;
         out.reserve(current_.size());
         std::unordered_map<Key, unsigned> children;
         for (const auto& [key, entry] : current_) ++children[parentKeyOf(key)];
@@ -75,7 +80,11 @@ public:
         using namespace compute::svo;
         frame.phase1(needed, *this);
         std::array<bool, Slots> used{};
-        if (!reset_) for (const auto& [key, entry] : current_) used[entry.slot] = true;
+        for (const auto& [key, entry] : current_) {
+            if (entry.slot >= Slots || used[entry.slot])
+                throw std::logic_error("Invalid density slot ownership");
+            used[entry.slot] = true;
+        }
         std::vector<unsigned> free;
         for (unsigned i = 0; i < Slots; ++i) if (!used[i]) free.push_back(i);
         frame.phase2(free, budget);
@@ -88,7 +97,6 @@ public:
             retire_.push_back(frame.evictions()[i].key);
 
         refresh_.clear();
-        if (reset_) return;
         std::vector<AdditionCandidate> dirty;
         for (const auto& c : needed) {
             const auto it = current_.find(c.key);
@@ -108,11 +116,11 @@ public:
         const auto release = [&](Key key) {
             if (next_.erase(key)) ++counters_[pageKeyLod(key)].evictions;
         };
-        if (reset_) for (const auto& [key, entry] : current_) release(key);
         for (auto key : retire_) release(key);
         for (const auto& op : ops) {
             if (op.evicts()) release(op.evictKey);
-            next_.emplace(op.addKey, Entry{op.slot});
+            if (op.slot >= Slots || !next_.emplace(op.addKey, Entry{op.slot}).second)
+                throw std::logic_error("Invalid density page admission");
             ++counters_[pageKeyLod(op.addKey)].fills;
         }
         for (auto key : refresh_) {
@@ -148,12 +156,10 @@ public:
 
     void flip() {
         current_.swap(next_);
-        reset_ = false;
     }
 
 private:
     Table current_, next_;
-    bool reset_ = false;
     std::vector<Key> retire_, refresh_;
     std::array<Counters, compute::svo::SVO_MAX_LODS> counters_{};
 };

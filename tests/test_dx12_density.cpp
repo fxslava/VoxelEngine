@@ -92,7 +92,35 @@ namespace {
         return resource;
     }
 
+    void validateSceneReset() {
+        Residency ledger;
+        VirtualGeometryFrame frame;
+        const auto key = makePageKey(0,0,0,0);
+        const std::vector<NeededChunk> needed{{key, 0.f, true}};
+        for (unsigned pass = 0; pass < 4; ++pass) {
+            ledger.plan(frame, needed, 1);
+            if (frame.batch().size() != 1 || frame.batch()[0].slot != 0 ||
+                frame.batch()[0].evicts() || !ledger.refreshes().empty())
+                throw std::runtime_error("Old density allocation survived a scene reset");
+            ledger.apply(frame.batch(), pass + 1);
+            ledger.stage(key, 1, true, true);
+            ledger.flip();
+            ledger.markVisible(key, pass + 1);
+            ledger.dirtyIfChanged(key, 2);
+            ledger.plan(frame, needed, 1);
+            if (!ledger.drawable(key) || ledger.refreshes().size() != 1)
+                throw std::runtime_error("Missing live density refresh");
+            ledger.invalidate({}, {}, true);
+            ledger.invalidate({}, {}, true); // provider and pool can both change on one open
+            const auto& counters = ledger.counters(0);
+            if (ledger.drawable(key) || ledger.isResident(key) || !ledger.pages().empty() ||
+                !ledger.refreshes().empty() || counters.fills != pass + 1 || counters.evictions != counters.fills)
+                throw std::runtime_error("Stale density metadata after scene reset");
+        }
+    }
+
     void validate(ID3D12Device* device) {
+        validateSceneReset();
         Fixture fixture;
         Density density;
         density.initialize(device, fixture.scene);
@@ -331,6 +359,27 @@ namespace {
         core::SceneSerializer::setVoxelSettings(scene, settings);
         Density live;
         live.initialize(device, scene);
+        for (auto budget : {768u, 1024u, 768u, 1024u}) {
+            settings.meshCacheBudgetMB = budget;
+            core::SceneSerializer::setVoxelSettings(scene, settings);
+            if (!live.refresh(scene).isEmpty() || live.settings().meshCacheBudgetMB != budget)
+                throw std::runtime_error("Budget-only change did not reach geometry");
+        }
+        settings.streamingEnabled = false;
+        settings.streamingRadius = 96;
+        settings.streamingEvictMargin = 48;
+        core::SceneSerializer::setVoxelSettings(scene, settings);
+        if (!live.refresh(scene).isEmpty() || live.settings().streamingEnabled ||
+            live.settings().streamingRadius != 96 || live.settings().streamingEvictMargin != 48)
+            throw std::runtime_error("Stale streaming settings after refresh");
+        auto rejected = settings;
+        rejected.meshCacheBudgetMB = 768;
+        rejected.gridX = 0;
+        core::SceneSerializer::setVoxelSettings(scene, rejected);
+        if (!live.refresh(scene).isEmpty() || live.settings().meshCacheBudgetMB != settings.meshCacheBudgetMB)
+            throw std::runtime_error("Rejected scene replaced accepted budget");
+        core::SceneSerializer::setVoxelSettings(scene, settings);
+        std::puts("DX12 scene reset, slot accounting and settings-only transitions passed");
         auto node = [&](uint64_t id) {
             auto e = scene.create();
             scene.emplace<core::UUIDComponent>(e, core::UUIDComponent{id});
@@ -461,6 +510,14 @@ namespace {
         expect(1,0,16,16,0);
         // The cutter starts at x=32. The previous cell retains the original saturated byte.
         expect(0,31,16,16,reference.front()[31+33*16+1089*16]);
+        // Replace a layer stack between staging and upload. The new scene
+        // can reuse the same slot without keeping the old snapshot alive.
+        uint64_t revision;
+        if (!live.stage(pair.front(),revision,true,true)) throw std::runtime_error("Layer staging failed");
+        scene.clear();
+        if (live.refresh(scene).isEmpty()) throw std::runtime_error("Layer removal did not invalidate");
+        readPages(live, pair);
+        expect(0,31,16,16,0);
         std::puts("DX12 concurrent compressed bake: 360448 reference samples, "
                   "overlapping subtraction across seam, cancellation and supersession passed");
         std::puts("DX12 procedural GPU density passed (five CSG modes, 5445 face comparisons, "

@@ -1700,12 +1700,17 @@ namespace editor {
 #endif
 
             {
-                if (runOptions.exerciseSculpt && frameCount>=35 && frameCount<=85) {
+                const bool live=!runOptions.liveSculpt.empty();
+                if (runOptions.exerciseSculpt && frameCount>=35 && frameCount<=(live?185:85)) {
+                    if (live && frameCount==35)
+                        terrainPanel.setReplayBrush(runOptions.liveSculpt.find("voxel")!=std::string::npos);
+                    if (live && frameCount==165 && runOptions.liveSculpt.find("cancel-")==0)
+                        terrainPanel.cancelStroke();
                     const auto& viewport=editorUI.viewportControls();
                     auto o=viewport.imageOrigin(), s=viewport.imageExtent();
-                    const float t=std::clamp((float(frameCount)-55.f)/12.f,0.f,1.f);
+                    const float t=std::clamp((float(frameCount)-55.f)/(live?109.f:12.f),0.f,1.f);
                     const ImVec2 point{o.x+s.x*(.47f+t*.06f),o.y+s.y*.5f};
-                    const bool down=frameCount>=55 && frameCount<68;
+                    const bool down=frameCount>=55 && frameCount<(live?165:68);
                     renderer.replayMouse(point,down);
                     LOG_INFO("[SculptInput] {} mouse {:.2f} {:.2f} left {}",frameCount,point.x,point.y,down);
                 }

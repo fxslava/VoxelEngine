@@ -16,6 +16,8 @@ namespace editor {
         bool busy() const;
         void shutdown();
         void requestHistory(bool redo);
+        void setReplayBrush(bool voxel);
+        void cancelStroke();
         void selectImport(const std::string& path);
     private:
         struct Impl;

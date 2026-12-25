@@ -1,3 +1,4 @@
+#include "compute/svo/terrainTiming.h"
 #include "compute/svo/autonomousBrushManager.h"
 #include "compute/svo/rockModifierSystem.h"
 #include "compute/svo/sectorCodec.h"
@@ -520,8 +521,12 @@ struct AutonomousBrushManager::Impl::Sampling {
         } else return false;
         if (rev && !terrain.apply(job.scratch, key.y, job.world.worldMin.y,
                 coarseWorldStep(job.world.getVoxelSizeX(), key.lod), job.stream)) return false;
-        if (cuMemcpyDtoHAsync(job.host, job.scratch, pageBytes, job.stream) != CUDA_SUCCESS ||
-            cuStreamSynchronize(job.stream) != CUDA_SUCCESS) return false;
+        if (cuMemcpyDtoHAsync(job.host, job.scratch, pageBytes, job.stream) != CUDA_SUCCESS) return false;
+        {
+            ++terrainTiming.samples;
+            TerrainStageTimer timer(terrainTiming.sampleWait);
+            if (cuStreamSynchronize(job.stream) != CUDA_SUCCESS) return false;
+        }
         std::memcpy(out, job.host, pageBytes);
         return true;
     }

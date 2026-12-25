@@ -49,6 +49,57 @@ protected:
     }
 };
 
+TEST_F(TerrainHeightTest, DragPreviewsAcrossBoundaryThenCancelOrCommitOnce) {
+    patch(28);
+    const auto generation=store.generation();
+    const auto disk=store.stats().diskBytes;
+    auto& d=stroke.dabs.front();
+    d.center={0,28,0}; d.strength=4; d.radius=5; d.hardness=1;
+    const VoxelChunkKey gained{0,1,2,1};
+    uint64_t stamp=store.revision(gained);
+    for(bool commit:{false,true}) {
+        auto tx=store.begin();
+        ASSERT_NE(tx,nullptr);
+        for(int update=1;update<=3;++update) {
+            ASSERT_TRUE(stageHeight(store,*tx,stroke,progress)) << progress.message;
+            EXPECT_EQ(progress.finePages,4u);
+            EXPECT_EQ(progress.ancestors,10u);
+            uint64_t visible=0;
+            ASSERT_TRUE(tx->preview(&visible));
+            EXPECT_EQ(store.generation(),generation);
+            EXPECT_EQ(store.viewGeneration(),visible);
+            EXPECT_GT(store.revision(gained),stamp);
+            stamp=store.revision(gained);
+            EXPECT_EQ(sample(-1,-1),28+4*update);
+            EXPECT_EQ(sample(0,0),28+4*update);
+            EXPECT_EQ(sample(0,0,1),28+4*update);
+            EXPECT_GT(sample(0,0,10),28);
+            EXPECT_LE(store.stats().ramBytes,4096u);
+        }
+        if(!commit) {
+            // Esc during a later update withdraws all earlier previews.
+            progress.cancel=true;
+            EXPECT_FALSE(stageHeight(store,*tx,stroke,progress));
+            tx.reset();
+            progress.cancel=false;
+            EXPECT_EQ(store.generation(),generation);
+            EXPECT_EQ(store.stats().diskBytes,disk);
+            EXPECT_GT(store.revision(gained),stamp);
+            EXPECT_EQ(sample(0,0),28);
+            EXPECT_EQ(sample(0,0,10),28);
+        } else ASSERT_TRUE(tx->commit());
+    }
+    EXPECT_EQ(store.generation(),generation+1);
+    store.close();
+    ASSERT_TRUE(store.open(directory,4096,1));
+    EXPECT_EQ(sample(0,0),40);
+    ASSERT_TRUE(store.undo());
+    EXPECT_EQ(sample(0,0),28);
+    EXPECT_EQ(sample(0,0,10),28);
+    ASSERT_TRUE(store.redo());
+    EXPECT_EQ(sample(0,0),40);
+}
+
 TEST_F(TerrainHeightTest, VerticalCrossingReversibleAcrossColdRestartWithoutReplacingNeighborOrTunnel) {
     patch(28);
     patch(81,2,60);

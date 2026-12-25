@@ -3,11 +3,11 @@
 
 #include <cctype>
 #include <string>
+#include <stdexcept>
 
 #ifdef VOXEL_DX12_ONLY
 #include "editor/nativeEntry.h"
 #include <filesystem>
-#include <stdexcept>
 #else
 #include "compute/svo/sectorCodec.h"
 #endif
@@ -158,6 +158,15 @@ namespace {
                 for (auto& v : options.headlessEye) v = static_cast<float>(_wtof(argv[++i]));
                 options.headlessPitch = static_cast<float>(_wtof(argv[++i]));
                 options.headlessPivot = static_cast<float>(_wtof(argv[++i]));
+                continue;
+            }
+            if (wcscmp(argv[i], L"--exercise-sculpt-live") == 0) {
+                if (++i>=argc) throw std::invalid_argument("Missing --exercise-sculpt-live mode");
+                const auto mode=narrow(argv[i]);
+                if (mode!="height" && mode!="voxel" && mode!="cancel-height" && mode!="cancel-voxel")
+                    throw std::invalid_argument("Unknown --exercise-sculpt-live mode");
+                options.liveSculpt=mode;
+                options.exerciseSculpt=options.showSculpt=true;
                 continue;
             }
             if (wcscmp(argv[i], L"--exercise-sculpt") == 0) {

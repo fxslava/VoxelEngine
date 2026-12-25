@@ -1,3 +1,4 @@
+#include "compute/svo/terrainTiming.h"
 #include "dxcompute/terrainSampler.h"
 #include "dxcompute/density.h"
 #include <stdexcept>
@@ -62,7 +63,11 @@ namespace {
             ID3D12CommandList* lists[]{list.Get()};
             queue->ExecuteCommandLists(1,lists);
             check(queue->Signal(fence.Get(),++signal));
-            check(fence->SetEventOnCompletion(signal,nullptr));
+            {
+                ++compute::svo::terrainTiming.samples;
+                compute::svo::TerrainStageTimer timer(compute::svo::terrainTiming.sampleWait);
+                check(fence->SetEventOnCompletion(signal,nullptr));
+            }
             if (fence->GetCompletedValue() != signal) throw std::runtime_error("DX12 sampler fence failed");
             void* mapped;
             check(readback->Map(0,nullptr,&mapped));

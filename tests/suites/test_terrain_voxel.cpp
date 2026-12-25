@@ -50,6 +50,47 @@ TEST_F(VirtualVoxelStroke, NearestSurfaceMissAndPending) {
     EXPECT_EQ(raycastTerrain(grid,sample,{0,50,0},{0,0,0},100,h),TerrainRay::Miss);
 }
 
+TEST_F(VirtualVoxelStroke, OverlappingDragPreviewsAreVisibleToQueriesAndReversible) {
+    TerrainDab d{};
+    d.radius=4; d.hardness=1; d.tool=TerrainTool::Subtract;
+    auto query=[&](float x,float expected) {
+        TerrainHit h{};
+        ASSERT_EQ(raycastTerrain(grid,sample,{x,0,0},{0,1,0},30,h),TerrainRay::Hit);
+        EXPECT_NEAR(h.point.y,expected,1e-3);
+    };
+    for(bool commit:{false,true}) {
+        auto tx=store.begin();
+        ASSERT_NE(tx,nullptr);
+        for(int i=-3;i<=3;i+=3) {
+            d.center.x=float(i);
+            ASSERT_TRUE(stageVoxel(store,*tx,{2,100,{d}},sample,progress)) << progress.message;
+            ASSERT_GT(progress.finePages,0u);
+            EXPECT_EQ(progress.ancestors,10);
+            ASSERT_TRUE(tx->preview());
+            EXPECT_EQ(store.generation(),0);
+            query(d.center.x,4);
+            EXPECT_LE(store.stats().ramBytes,65536u);
+        }
+        // Repeating a saturated dab is allowed and produces no new work.
+        ASSERT_TRUE(stageVoxel(store,*tx,{2,100,{d}},sample,progress)) << progress.message;
+        EXPECT_EQ(progress.finePages,0);
+        if(commit) ASSERT_TRUE(tx->commit());
+        else {
+            tx.reset();
+            query(0,10);
+            EXPECT_FALSE(store.occupied({0,1,1,1}));
+        }
+    }
+    EXPECT_EQ(store.generation(),1);
+    ASSERT_TRUE(store.undo());
+    query(0,10);
+    store.close();
+    ASSERT_TRUE(store.open(dir,65536,1));
+    ASSERT_TRUE(store.redo());
+    query(-3,4);
+    query(3,4);
+}
+
 TEST_F(VirtualVoxelStroke, TunnelAcrossEightPagesOneUndoUniqueAncestors) {
     TerrainStroke stroke{2,100,{}};
     TerrainDab d{};

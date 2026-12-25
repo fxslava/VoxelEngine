@@ -62,6 +62,11 @@ struct TerrainHit { TerrainPoint point, normal; float distance=0; };
 enum class TerrainRay { Hit, Miss, Pending };
 TerrainRay raycastTerrain(const VoxelEditGrid&, const TerrainSampler&, TerrainPoint origin,
                           TerrainPoint direction, float farDistance, TerrainHit&);
+// Append one input batch to the worker's open stroke. Rebuild the touched
+// ancestors before exposing any changed samples. A no-op (finePages == 0)
+// is valid during dragging. The caller must abort on the first failure.
+bool stageHeight(TerrainStore&, TerrainStore::Transaction&, const TerrainStroke&, TerrainProgress&);
+bool stageVoxel(TerrainStore&, TerrainStore::Transaction&, const TerrainStroke&, const TerrainSampler&, TerrainProgress&);
 bool sculptHeight(TerrainStore&, const TerrainStroke&, TerrainProgress&);
 bool sculptVoxel(TerrainStore&, const TerrainStroke&, const TerrainSampler&, TerrainProgress&);
 } // namespace compute::svo

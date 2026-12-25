@@ -1,3 +1,4 @@
+#include "compute/svo/terrainTiming.h"
 #include "compute/svo/terrainAuthoring.h"
 #include <cstring>
 #include <mutex>
@@ -112,8 +113,11 @@ struct Worker {
         if(FAILED(list->Close())) return false;
         ID3D12CommandList* batch[]{list.Get()};
         queue->ExecuteCommandLists(1,batch);
-        if(FAILED(queue->Signal(fence.Get(),++signal)) ||
-           FAILED(fence->SetEventOnCompletion(signal,nullptr)) || fence->GetCompletedValue()!=signal) return false;
+        if(FAILED(queue->Signal(fence.Get(),++signal))) return false;
+        {
+            TerrainStageTimer timer(terrainTiming.dispatchWait);
+            if(FAILED(fence->SetEventOnCompletion(signal,nullptr)) || fence->GetCompletedValue()!=signal) return false;
+        }
         D3D12_RANGE read{0,bytesOut};
         if(FAILED(readback->Map(0,&read,&data))) return false;
         std::memcpy(cmd.output,data,bytesOut);
@@ -161,8 +165,11 @@ struct Worker {
         void* args[]={&input,&output,&p};
         if(cuMemcpyHtoDAsync(input,staging,bytesIn,stream)!=CUDA_SUCCESS ||
            cuLaunchKernel(fn,cmd.height?4:128,1,1,256,1,1,0,stream,args,nullptr)!=CUDA_SUCCESS ||
-           cuMemcpyDtoHAsync(host,output,bytesOut,stream)!=CUDA_SUCCESS ||
-           cuStreamSynchronize(stream)!=CUDA_SUCCESS) return false;
+           cuMemcpyDtoHAsync(host,output,bytesOut,stream)!=CUDA_SUCCESS) return false;
+        {
+            TerrainStageTimer timer(terrainTiming.dispatchWait);
+            if(cuStreamSynchronize(stream)!=CUDA_SUCCESS) return false;
+        }
         std::memcpy(cmd.output,host,bytesOut);
         return true;
     }
@@ -170,6 +177,8 @@ struct Worker {
     std::mutex guard;
     bool failed=false;
     bool execute(const TerrainKernelInput& cmd) {
+        ++terrainTiming.dispatches;
+        TerrainStageTimer timer(terrainTiming.dispatch);
         std::lock_guard lock(guard);
         if(failed || !cmd.input || !cmd.output || !(cmd.pitch>0)) return false;
         const auto& d=cmd.dab;

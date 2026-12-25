@@ -1,4 +1,5 @@
 #include "compute/svo/terrainAuthoring.h"
+#include "compute/svo/terrainTiming.h"
 #include <cstring>
 #include <set>
 
@@ -83,7 +84,7 @@ double delta(const TerrainDab& d, double x, double z, int i, int j,
 }
 } // namespace
 
-bool sculptHeight(TerrainStore& store, const TerrainStroke& stroke, TerrainProgress& progress) {
+bool stageHeight(TerrainStore& store, Tx& tx, const TerrainStroke& stroke, TerrainProgress& progress) {
     progress.finePages=progress.ancestors=progress.scratchPeak=0;
     progress.fraction=0;
     auto fail=[&](const char* reason) {
@@ -92,8 +93,6 @@ bool sculptHeight(TerrainStore& store, const TerrainStroke& stroke, TerrainProgr
     };
     if (progress.cancel || !stroke.layer || stroke.dabs.empty())
         return fail("Select an editable height layer and place a stroke");
-    auto tx=store.begin();
-    if (!tx) return fail("Height store unavailable or another writer is busy");
     const auto g=store.grid();
     const double span=double(g.pitch)*32;
     std::set<std::pair<int,int>> dirty;
@@ -117,7 +116,7 @@ bool sculptHeight(TerrainStore& store, const TerrainStroke& stroke, TerrainProgr
             for (int txi=ax;txi<=bx;++txi) {
                 if (progress.cancel) return fail("Cancelled");
                 TerrainPage page;
-                const auto status=tx->lookup(stroke.layer,TerrainKind::Height,{0,txi,0,tz},page);
+                const auto status=tx.lookup(stroke.layer,TerrainKind::Height,{0,txi,0,tz},page);
                 if (status==VoxelRead::Missing) {
                     if (smooth) { stencil.left.fill(TerrainHole); frontier[txi-ax].fill(TerrainHole); }
                     continue;
@@ -128,10 +127,10 @@ bool sculptHeight(TerrainStore& store, const TerrainStroke& stroke, TerrainProgr
                 std::memcpy(src.data(),page.bytes.data(),sizeof(src));
                 if (smooth) {
                     if (tz>az) stencil.up=frontier[txi-ax];
-                    if ((txi==ax && !stencil.load(*tx,stroke.layer,txi-1,tz,stencil.left,31,32)) ||
-                        (tz==az && !stencil.load(*tx,stroke.layer,txi,tz-1,stencil.up,992,1)) ||
-                        !stencil.load(*tx,stroke.layer,txi+1,tz,stencil.right,0,32) ||
-                        !stencil.load(*tx,stroke.layer,txi,tz+1,stencil.down,0,1))
+                    if ((txi==ax && !stencil.load(tx,stroke.layer,txi-1,tz,stencil.left,31,32)) ||
+                        (tz==az && !stencil.load(tx,stroke.layer,txi,tz-1,stencil.up,992,1)) ||
+                        !stencil.load(tx,stroke.layer,txi+1,tz,stencil.right,0,32) ||
+                        !stencil.load(tx,stroke.layer,txi,tz+1,stencil.down,0,1))
                         return fail("Could not read the smoothing halo");
                 }
                 // The backend owns a private upload, scratch and readback. Supply
@@ -184,7 +183,7 @@ bool sculptHeight(TerrainStore& store, const TerrainStroke& stroke, TerrainProgr
                     frontier[txi-ax][i]=src[992+i];
                 }
                 if (!changed) continue;
-                if (!putHeightTile(*tx,g,page)) return fail("Failed to stage height data");
+                if (!putHeightTile(tx,g,page)) return fail("Failed to stage height data");
                 dirty.emplace(txi,tz);
             }
         }
@@ -192,14 +191,27 @@ bool sculptHeight(TerrainStore& store, const TerrainStroke& stroke, TerrainProgr
             return fail("No editable patch at this point. Select its height layer or use voxel mode");
         progress.fraction=.8f*float(++done)/float(stroke.dabs.size());
     }
-    if (dirty.empty()) return fail("No height change. Check strength and sample spacing");
+    if (dirty.empty()) return true;
     std::vector<VoxelChunkKey> keys;
     keys.reserve(dirty.size());
     for (auto [x,z]:dirty) keys.push_back({0,x,0,z});
     progress.finePages=keys.size();
     dirty.clear();
-    if (!filterHeightAncestors(*tx,g,stroke.layer,keys,progress))
+    TerrainStageTimer timer(terrainTiming.filter);
+    if (!filterHeightAncestors(tx,g,stroke.layer,keys,progress))
         return fail("Could not rebuild height levels");
+    return !progress.cancel;
+}
+
+bool sculptHeight(TerrainStore& store, const TerrainStroke& stroke, TerrainProgress& progress) {
+    auto tx=store.begin();
+    if (!tx) { progress.message="Height store unavailable or another writer is busy"; return false; }
+    if (!stageHeight(store,*tx,stroke,progress)) return false;
+    auto fail=[&](const char* reason) {
+        progress.message=progress.cancel.load() ? "Cancelled" : reason;
+        return false;
+    };
+    if (!progress.finePages) return fail("No height change. Check strength and sample spacing");
     if (progress.cancel || !tx->commit()) return fail("Height transaction failed");
     progress.fraction=1;
     progress.message="Height stroke committed";

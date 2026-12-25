@@ -1,4 +1,5 @@
 #include "compute/svo/terrainAuthoring.h"
+#include "compute/svo/terrainTiming.h"
 #include <cstdio>
 #include <cstring>
 #include <set>
@@ -245,13 +246,10 @@ TerrainRay raycastTerrain(const VoxelEditGrid& grid,const TerrainSampler& sample
     return TerrainRay::Miss;
 }
 
-bool sculptVoxel(TerrainStore& store,const TerrainStroke& stroke,const TerrainSampler& sampler,TerrainProgress& progress) {
+bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const TerrainSampler& sampler,TerrainProgress& progress) {
     auto fail=[&](const char* msg) { progress.message=progress.cancel.load()?"Cancelled":msg; return false; };
-    const auto revision=store.generation();
     const auto g=store.grid();
     if(!validGrid(g) || !stroke.layer || !sampler || stroke.dabs.empty()) return fail("Select a voxel layer and a valid surface");
-    auto tx=store.begin(revision);
-    if(!tx) return fail("Terrain busy or changed");
     progress.finePages=progress.ancestors=0;
     progress.fraction=0;
     Samples samples{sampler};
@@ -290,7 +288,7 @@ bool sculptVoxel(TerrainStore& store,const TerrainStroke& stroke,const TerrainSa
         if(smooth) {
 #ifdef _WIN32
             const auto temp=std::filesystem::temp_directory_path() /
-                ("isolith-sweep-"+std::to_string(reinterpret_cast<uintptr_t>(tx.get()))+"-"+std::to_string(_getpid()));
+                ("isolith-sweep-"+std::to_string(reinterpret_cast<uintptr_t>(&tx))+"-"+std::to_string(_getpid()));
             spill.reset(_wfopen(temp.c_str(),L"w+bxTD"));
 #else
             spill.reset(std::tmpfile());
@@ -300,7 +298,7 @@ bool sculptVoxel(TerrainStore& store,const TerrainStroke& stroke,const TerrainSa
         for(int y=lo[1];y<=hi[1];++y) for(int z=lo[2];z<=hi[2];++z) for(int x=lo[0];x<=hi[0];++x) {
             if(progress.cancel.load()) return fail("Cancelled");
             Coord c{x,y,z};
-            if(!resolve(samples,*tx,stroke,keyOf(c),page,(*area)[0]))
+            if(!resolve(samples,tx,stroke,keyOf(c),page,(*area)[0]))
                 return fail("Cannot read composed density or selected voxel layer");
             uint32_t neighbors=0;
             if(smooth) for(int f=0;f<6;++f) {
@@ -309,7 +307,7 @@ bool sculptVoxel(TerrainStore& store,const TerrainStroke& stroke,const TerrainSa
                 n[axis]+=(f&1)?1:-1;
                 if(n[axis]<0 || n[axis]>=count[axis]) continue;
                 neighbors|=1u<<f;
-                if(!resolve(samples,*tx,stroke,keyOf(n),peer,(*area)[f+1]))
+                if(!resolve(samples,tx,stroke,keyOf(n),peer,(*area)[f+1]))
                     return fail("Cannot resolve smoothing halo");
             }
             if(stroke.dispatch) {
@@ -364,7 +362,7 @@ bool sculptVoxel(TerrainStore& store,const TerrainStroke& stroke,const TerrainSa
                 if(std::fwrite(&c,sizeof(c),1,spill.get())!=1 ||
                    std::fwrite(page.bytes.data(),2*N,1,spill.get())!=1) return fail("Cannot write smoothing scratch");
                 ++pending;
-            } else if(!tx->put(page)) return fail("Voxel journal write failed");
+            } else if(!tx.put(page)) return fail("Voxel journal write failed");
         }
         if(pending && std::fseek(spill.get(),0,SEEK_SET)) return fail("Cannot rewind smoothing scratch");
         for(size_t i=0;i<pending;++i) {
@@ -373,14 +371,24 @@ bool sculptVoxel(TerrainStore& store,const TerrainStroke& stroke,const TerrainSa
                 std::fread(page.bytes.data(),2*N,1,spill.get())!=1) return fail("Cannot read smoothing scratch");
             page.desc.key=keyOf(c);
             page.desc.lastY=c[1];
-            if(!tx->put(page)) return fail("Cannot journal smoothed page");
+            if(!tx.put(page)) return fail("Cannot journal smoothed page");
         }
         progress.fraction=.8f*float(++done)/float(stroke.dabs.size());
     }
     progress.finePages=dirty.size();
-    if(dirty.empty()) return fail("No voxel samples changed");
+    if(dirty.empty()) return true;
     area.reset();
-    if(!filter(samples,*tx,stroke,std::move(dirty),progress)) return fail("Cannot filter voxel ancestors");
+    TerrainStageTimer timer(terrainTiming.filter);
+    if(!filter(samples,tx,stroke,std::move(dirty),progress)) return fail("Cannot filter voxel ancestors");
+    return !progress.cancel;
+}
+
+bool sculptVoxel(TerrainStore& store,const TerrainStroke& stroke,const TerrainSampler& sampler,TerrainProgress& progress) {
+    auto tx=store.begin();
+    if(!tx) { progress.message="Terrain busy or changed"; return false; }
+    if(!stageVoxel(store,*tx,stroke,sampler,progress)) return false;
+    auto fail=[&](const char* msg) { progress.message=progress.cancel.load()?"Cancelled":msg; return false; };
+    if(!progress.finePages) return fail("No voxel samples changed");
     if(progress.cancel.load() || !tx->commit()) return fail("Cannot commit voxel stroke");
     progress.fraction=1;
     progress.message="Published";

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "compute/svo/voxelLayerFile.h"
+#include "compute/svo/voxelDataProvider.h"
 #include "dxcompute/page.h"
 
 #include <array>
@@ -18,6 +19,10 @@ namespace dxcompute {
                        const compute::svo::SvoWorldConfig& config,
                        uint64_t uuid, const std::string& name);
         ~RawLayerWriter();
+        void setBlend(core::VoxelBlendMode blend, float radius, int32_t order);
+        void setFootprint(uint32_t x0, uint32_t y0, uint32_t z0,
+                          uint32_t x1, uint32_t y1, uint32_t z1);
+        void setStorage(compute::svo::VoxelStorageMode storage);
         void add(const Page& page, const uint8_t* bytes);
         void finish();
 
@@ -33,27 +38,34 @@ namespace dxcompute {
         uint64_t mask_ = 0;
     };
 
-    // Pointers are valid for the lifetime of the read-only mapping. No layer
-    // payload is copied until the manager has actually granted a page.
+    // Legacy class name. Both RAW and CUDA v2 compressed files are immutable inputs.
+    // read() never touches disk. Keep the snapshot through the upload copy.
     class RawLayer {
     public:
+        using Snapshot = std::shared_ptr<const std::array<uint8_t, 32768>>;
+        static constexpr size_t maxPages = 320, maxPending = 64;
+        struct Stats {
+            size_t resident = 0, pending = 0;
+            uint64_t readBytes = 0, failures = 0, evictions = 0, backpressure = 0;
+        };
         RawLayer(const std::filesystem::path& path, const compute::svo::SvoWorldConfig& config,
                  uint64_t uuid);
+        ~RawLayer();
         const auto& header() const { return file_.header(); }
-        const uint8_t* data(const Page& page, unsigned halo) const;
+        compute::svo::VoxelRead read(const Page& page, unsigned halo, Snapshot& out) const;
+        compute::svo::VoxelRead readBlocking(const Page& page, unsigned halo, Snapshot& out) const;
+        Stats stats() const;
+        // Optional loading-thread validation and sign summary. Never call in a frame.
+        bool preflight();
         bool occupied(const Page& page) const;
 
     private:
-        struct Chunk {
-            const uint8_t* data;
-            // Each entry summarizes one subset of the 32³ page. The high bit of
-            // each sample is precisely the CUDA MC test (density > 127).
-            std::array<uint8_t, 8> sides;
-        };
-        const Chunk* lookup(const Page& page, unsigned halo) const;
+        struct Reader;
+        struct Summary;
+        compute::svo::VoxelRead request(const Page&, unsigned halo, Snapshot&, bool wait) const;
         compute::svo::VoxelLayerFile file_;
         compute::svo::CascadeSectorSpace space_;
-        std::shared_ptr<const uint8_t> mapped_;
-        std::unordered_map<uint32_t, Chunk> chunks_[compute::svo::SVO_MAX_LODS];
+        std::shared_ptr<const Summary> summary_;
+        std::unique_ptr<Reader> reader_;
     };
 }

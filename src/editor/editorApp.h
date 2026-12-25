@@ -39,6 +39,7 @@ namespace editor {
         bool showSculpt = false;
         bool exerciseSculpt = false;
         std::string liveSculpt;
+        bool sculptTravel = false;
 
         std::string startupScene;
         std::string switchScene;

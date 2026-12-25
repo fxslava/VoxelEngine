@@ -198,7 +198,13 @@ namespace compute::svo {
                 m_additions.push_back({chunk.key, chunk.distSq, chunk.guaranteed});
         }
         sortAdditionQueue(m_additions);
-        sortAdditionQueue(m_refreshes);
+        // Each candidate already has coverage. Prioritize camera-near
+        // samples and finer drawn detail without changing admission order.
+        std::sort(m_refreshes.begin(),m_refreshes.end(),[](const auto& a,const auto& b) {
+            if(a.distSq!=b.distSq) return a.distSq<b.distSq;
+            if(pageKeyLod(a.key)!=pageKeyLod(b.key)) return pageKeyLod(a.key)<pageKeyLod(b.key);
+            return a.key<b.key;
+        });
         // Keep only still-demanded work. New revisions coalesce by key. Give
         // the unserved tail first turn even during continuous publication.
         if (!m_waiting.empty()) {

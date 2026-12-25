@@ -60,7 +60,7 @@ public:
         bool eraseLayer(uint64_t layer);
         VoxelRead lookup(uint64_t layer, TerrainKind, VoxelChunkKey, TerrainPage& out) const; // read own writes
         // Publish the current uncommitted tail. Destruction withdraws every preview.
-        bool preview(uint64_t* outRevision=nullptr);
+        bool preview(uint64_t* outRevision=nullptr, const TerrainBounds* samples=nullptr);
         bool commit();
     private:
         friend class TerrainStore;

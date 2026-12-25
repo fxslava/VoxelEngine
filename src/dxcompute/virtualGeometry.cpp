@@ -288,7 +288,9 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
         // slot. A null event blocks only until the previously submitted tick.
         auto* gpu = device_->getNativeDevice();
         if (completed(ready_.Get(), gpu) < next.fence) {
+            const auto startWait=wave41Tracing() ? wave41Micros() : 0;
             DX_CHECK(ready_->SetEventOnCompletion(next.fence, nullptr));
+            if(startWait) tracePage("meshWait",{},0,wave41Micros()-startWait);
             if (completed(ready_.Get(), gpu) < next.fence)
                 throw std::runtime_error("DX12 mesh frame wait returned early");
         }
@@ -426,6 +428,7 @@ void VirtualGeometryManager::flipTables() {
     stats_.admitted = static_cast<unsigned>(plan_.batch().size());
     stats_.fallback = static_cast<unsigned>(fallback.size());
     stats_.uncovered = missing;
+    tracePage("coverage",{},stats_.requested,missing);
     stats_.visible.fill(0);
     for (auto k : visible_) ++stats_.visible[pageKeyLod(k)];
     if (tick_ == 1 || tick_ % 30 == 0) {

@@ -160,6 +160,10 @@ namespace {
                 options.headlessPivot = static_cast<float>(_wtof(argv[++i]));
                 continue;
             }
+            if (wcscmp(argv[i], L"--sculpt-travel") == 0) {
+                options.sculptTravel=true;
+                continue;
+            }
             if (wcscmp(argv[i], L"--exercise-sculpt-live") == 0) {
                 if (++i>=argc) throw std::invalid_argument("Missing --exercise-sculpt-live mode");
                 const auto mode=narrow(argv[i]);

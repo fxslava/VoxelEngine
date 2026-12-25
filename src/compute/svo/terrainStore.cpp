@@ -664,7 +664,7 @@ VoxelRead TerrainStore::Transaction::lookup(uint64_t layer,TerrainKind k,VoxelCh
     if(!l) return VoxelRead::Missing;
     return load(s->file.get(),*l,out) ? VoxelRead::Ready : VoxelRead::Failed;
 }
-bool TerrainStore::Transaction::preview(uint64_t* outRevision) {
+bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBounds* samples) {
     if(!s || s->failed || s->delta.empty()) return false;
     auto& p=*s;
     auto& o=p.owner;
@@ -677,6 +677,8 @@ bool TerrainStore::Transaction::preview(uint64_t* outRevision) {
         // The sparse page delta already includes all filtered ancestors.
         // Project the changed fine support into adjacent transition owners too.
         // Build withdrawal stamps before exposure so cancellation cannot fail.
+        if(samples && (!p.next->invalidate(g,*samples,revision) ||
+                       !restore->invalidate(g,*samples,revision+1))) return false;
         for(size_t i=p.published;i<p.delta.size();++i) {
             const auto& change=p.delta[i];
             for(const auto* l:{&change.before,&change.after}) if(l->offset) {
@@ -684,7 +686,7 @@ bool TerrainStore::Transaction::preview(uint64_t* outRevision) {
                 auto& e=restore->edit(d.key);
                 restore->mark(e,d.key.y,d.lastY,revision+1);
                 if(restore->columns>1048576 || restore->stamps>2097152) return false;
-                if(d.key.lod) continue;
+                if(samples || d.key.lod) continue;
                 const double width=32.*g.pitch;
                 TerrainBounds box{{g.originX+width*d.key.x,g.originY+width*d.key.y,g.originZ+width*d.key.z},
                                   {g.originX+width*(d.key.x+1.),g.originY+width*(d.lastY+1.),g.originZ+width*(d.key.z+1.)}};

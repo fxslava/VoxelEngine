@@ -250,6 +250,7 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
     auto fail=[&](const char* msg) { progress.message=progress.cancel.load()?"Cancelled":msg; return false; };
     const auto g=store.grid();
     if(!validGrid(g) || !stroke.layer || !sampler || stroke.dabs.empty()) return fail("Select a voxel layer and a valid surface");
+    progress.hasBounds=false;
     progress.finePages=progress.ancestors=0;
     progress.fraction=0;
     Samples samples{sampler};
@@ -339,6 +340,8 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
             bool changed=false;
             for(int j=0;j<N;++j) {
                 if((*output)[j]==(*area)[0][j]) continue;
+                progress.include(origin[0]+pitch*(32*x+j%32),origin[1]+pitch*(32*y+j/1024),
+                                 origin[2]+pitch*(32*z+(j/32)%32));
                 page.bytes[j]=(*output)[j];
                 page.bytes[j+N]=255;
                 changed=true;

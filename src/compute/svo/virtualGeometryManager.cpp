@@ -712,6 +712,7 @@ namespace compute::svo {
         }
 
         m_vistaRender.build(m_vista.needed(), *m_resolution, view);
+        tracePage("coverage",{},static_cast<uint32_t>(m_vista.needed().size()),m_vistaRender.stats().holes);
         if (wave41Tracing())
             for (auto key : m_vistaRender.drawKeys()) traceMesh("draw", key, bakedRevision(key));
     }

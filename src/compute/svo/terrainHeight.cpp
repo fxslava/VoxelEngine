@@ -85,6 +85,7 @@ double delta(const TerrainDab& d, double x, double z, int i, int j,
 } // namespace
 
 bool stageHeight(TerrainStore& store, Tx& tx, const TerrainStroke& stroke, TerrainProgress& progress) {
+    progress.hasBounds=false;
     progress.finePages=progress.ancestors=progress.scratchPeak=0;
     progress.fraction=0;
     auto fail=[&](const char* reason) {
@@ -155,16 +156,20 @@ bool stageHeight(TerrainStore& store, Tx& tx, const TerrainStroke& stroke, Terra
                 for (int j=0;j<32;++j) for (int i=0;i<32;++i) {
                     const int index=i+32*j;
                     const float h=src[index];
+                    const double wx=g.originX+(32.*txi+i)*g.pitch;
+                    const double wz=g.originZ+(32.*tz+j)*g.pitch;
                     if (stroke.dispatch) {
                         float next;
                         std::memcpy(&next,page.bytes.data()+4*index,4);
                         if (!std::isfinite(next) || (next==TerrainHole)!=(h==TerrainHole))
                             return fail("Invalid GPU height or changed support mask");
-                        changed |= next!=h;
+                        if(next!=h) {
+                            progress.include(wx,h,wz);
+                            progress.include(wx,next,wz);
+                            changed=true;
+                        }
                     }
                     if (h==TerrainHole) continue;
-                    const double wx=g.originX+(32.*txi+i)*g.pitch;
-                    const double wz=g.originZ+(32.*tz+j)*g.pitch;
                     if (std::abs(wx-d.center.x)<=g.pitch && std::abs(wz-d.center.z)<=g.pitch)
                         supported=true;
                     if (stroke.dispatch) continue;
@@ -175,6 +180,8 @@ bool stageHeight(TerrainStore& store, Tx& tx, const TerrainStroke& stroke, Terra
                         return fail("Height outside the supported numeric range");
                     const float next=float(target);
                     if (next==h) continue;
+                    progress.include(wx,h,wz);
+                    progress.include(wx,next,wz);
                     std::memcpy(page.bytes.data()+4*index,&next,4);
                     changed=true;
                 }

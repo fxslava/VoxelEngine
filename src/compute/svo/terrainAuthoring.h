@@ -12,6 +12,17 @@ struct TerrainProgress {
     std::string message; // read after completion only
     float minimum=0, maximum=0;
     uint64_t scratchPeak=0, finePages=0, ancestors=0;
+    // Private worker accumulator. Union only changed samples within a batch.
+    TerrainBounds changed{};
+    bool hasBounds=false;
+    void include(double x,double y,double z) {
+        const std::array<double,3> point{x,y,z};
+        if(!hasBounds) { changed={point,point}; hasBounds=true; return; }
+        for(int i=0;i<3;++i) {
+            changed.low[i]=std::min(changed.low[i],point[i]);
+            changed.high[i]=std::max(changed.high[i],point[i]);
+        }
+    }
 };
 struct TerrainImport {
     std::filesystem::path path;

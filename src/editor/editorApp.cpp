@@ -570,7 +570,9 @@ namespace editor {
         if (!runOptions.headless) return false;
 
         if (runOptions.headlessCameraSet) {
-            camera.setPose(DirectX::XMFLOAT3{ runOptions.headlessEye[0],
+            const float dx=runOptions.sculptTravel
+                ? 6.f * route::easeInOut((float(frameIndex)-55.f)/109.f) : 0.f;
+            camera.setPose(DirectX::XMFLOAT3{ runOptions.headlessEye[0]+dx,
                                               runOptions.headlessEye[1],
                                               runOptions.headlessEye[2] },
                            0.0f, runOptions.headlessPitch, runOptions.headlessPivot);
@@ -1978,7 +1980,7 @@ namespace editor {
             }
 
             if (runOptions.exitAfterFrame > 0 && frameCount >= runOptions.exitAfterFrame &&
-                !saving && !waitingForBake && runOptions.saveScenePath.empty() && runOptions.terrainScript.empty()) {
+                !saving && !waitingForBake && !terrainPanel.busy() && runOptions.saveScenePath.empty() && runOptions.terrainScript.empty()) {
                 if (runOptions.dumpDiagnosticsOnExit && context.cmdDumpDebugDiagnostics) {
                     context.cmdDumpDebugDiagnostics();
                 }

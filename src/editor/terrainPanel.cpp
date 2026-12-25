@@ -226,7 +226,7 @@ namespace {
                 if(!p.finePages) continue;
                 const auto staged=nowUs();
                 uint64_t revision=0;
-                if(p.cancel || !tx->preview(&revision)) {
+                if(p.cancel || !tx->preview(&revision,p.hasBounds ? &p.changed : nullptr)) {
                     p.message="Terrain preview failed. Stroke rolled back.";
                     return false;
                 }

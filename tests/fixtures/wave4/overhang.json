@@ -1,0 +1,209 @@
+[
+  {
+    "op": "voxel",
+    "dabs": [
+      {
+        "center": [
+          -8,
+          526,
+          0
+        ],
+        "tool": "add",
+        "hardness": 1,
+        "strength": 1,
+        "radius": 3
+      },
+      {
+        "center": [
+          -8,
+          530,
+          0
+        ],
+        "tool": "add",
+        "hardness": 1,
+        "strength": 1,
+        "radius": 3
+      },
+      {
+        "center": [
+          -8,
+          534,
+          0
+        ],
+        "tool": "add",
+        "hardness": 1,
+        "strength": 1,
+        "radius": 3
+      },
+      {
+        "center": [
+          -8,
+          538,
+          0
+        ],
+        "tool": "add",
+        "hardness": 1,
+        "strength": 1,
+        "radius": 3
+      },
+      {
+        "center": [
+          -8,
+          542,
+          0
+        ],
+        "tool": "add",
+        "hardness": 1,
+        "strength": 1,
+        "radius": 3
+      },
+      {
+        "center": [
+          -8,
+          546,
+          0
+        ],
+        "tool": "add",
+        "hardness": 1,
+        "strength": 1,
+        "radius": 3
+      },
+      {
+        "center": [
+          -8,
+          550,
+          0
+        ],
+        "tool": "add",
+        "hardness": 1,
+        "strength": 1,
+        "radius": 3
+      },
+      {
+        "center": [
+          -4,
+          550,
+          0
+        ],
+        "tool": "add",
+        "hardness": 1,
+        "strength": 1,
+        "radius": 3
+      },
+      {
+        "center": [
+          0,
+          550,
+          0
+        ],
+        "tool": "add",
+        "hardness": 1,
+        "strength": 1,
+        "radius": 3
+      },
+      {
+        "center": [
+          4,
+          550,
+          0
+        ],
+        "tool": "add",
+        "hardness": 1,
+        "strength": 1,
+        "radius": 3
+      },
+      {
+        "center": [
+          8,
+          550,
+          0
+        ],
+        "tool": "add",
+        "hardness": 1,
+        "strength": 1,
+        "radius": 3
+      }
+    ]
+  },
+  {
+    "op": "ray",
+    "origin": [
+      0,
+      540,
+      0
+    ],
+    "direction": [
+      0,
+      1,
+      0
+    ],
+    "min": 6.8,
+    "max": 7.2
+  },
+  {
+    "op": "ray",
+    "origin": [
+      0,
+      570,
+      0
+    ],
+    "direction": [
+      0,
+      -1,
+      0
+    ],
+    "min": 16.8,
+    "max": 17.2
+  },
+  {
+    "op": "ray",
+    "origin": [
+      0,
+      540,
+      0
+    ],
+    "direction": [
+      0,
+      -1,
+      0
+    ],
+    "min": 10.7,
+    "max": 11.1
+  },
+  {
+    "op": "undo"
+  },
+  {
+    "op": "ray",
+    "origin": [
+      0,
+      570,
+      0
+    ],
+    "direction": [
+      0,
+      -1,
+      0
+    ],
+    "min": 39,
+    "max": 43
+  },
+  {
+    "op": "redo"
+  },
+  {
+    "op": "ray",
+    "origin": [
+      0,
+      540,
+      0
+    ],
+    "direction": [
+      0,
+      1,
+      0
+    ],
+    "min": 6.8,
+    "max": 7.2
+  }
+]

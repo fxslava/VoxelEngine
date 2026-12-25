@@ -9,6 +9,8 @@ param(
 )
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$false
+$userLocalAppData=$env:LOCALAPPDATA
+$originalTraces=$env:DX12_GEOMETRY_TRACE_DIR
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
     $out=(New-Item -ItemType Directory -Path ('artifacts/ISOLITH/Wave4/run-'+(Get-Date -Format 'yyyyMMdd-HHmmss'))).FullName
@@ -117,6 +119,8 @@ try {
     }
     Invoke-Check build-dx { Invoke-Build dx }
     Invoke-Check build-cu { Invoke-Build cu }
+    # Keep unsaved validation journals alongside this run, outside user recovery.
+    $env:LOCALAPPDATA=(New-Item -ItemType Directory -Path "$out/session").FullName
     Invoke-Check ctest {
         ctest --test-dir out/w4-dx -V *> "$out/dx.txt"
         if ($LASTEXITCODE -or !(Select-String "$out/dx.txt" -Pattern 'Wave4 paired 1537.*all deltas=0') -or
@@ -167,6 +171,10 @@ try {
             if (Select-String "$out/$m-vista.log" -Pattern 'PageID [1-9]|[1-9]\d* chunks from PageID feedback') { throw 'Feedback was active' }
         } "$m-import"
     }
+    Invoke-Check binary32 {
+        python -B tools/check_wave4_import.py "$out/import-source.r32" "$out/dx-live.scene" "$out/cu-live.scene" *> "$out/import-oracle.txt"
+        if ($LASTEXITCODE) { throw 'See import-oracle.txt' }
+    } dx-import,cu-import
     Invoke-Check withdrawn {
         Move-Item -LiteralPath "$out/import-source.r32" -Destination "$out/withdrawn.bin"
         if (Test-Path "$out/import-source.r32") { throw 'Input still available' }
@@ -182,6 +190,11 @@ try {
     } build-dx,build-cu,dx-sculpt
     Invoke-Check portable-dx { Invoke-EditorRoute portable-dx dx assets/scenes/Canyon.scene "$fixture/canyon-check.json" -Package DX12 } package
     Invoke-Check portable-cu { Invoke-EditorRoute portable-cu cu assets/scenes/Canyon.scene "$fixture/canyon-check.json" -Package Portable } package
+    Invoke-Check pressure { & ./tools/validate_wave4_pressure.ps1 -Run $out *> "$out/pressure.txt" } package
     Write-Host "Evidence in $out"
     if ($results.Values | Where-Object { $_ -ne 'PASS' }) { throw 'Failed or incomplete checks. See results.csv.' }
-} finally { Pop-Location }
+} finally {
+    $env:LOCALAPPDATA=$userLocalAppData
+    $env:DX12_GEOMETRY_TRACE_DIR=$originalTraces
+    Pop-Location
+}

@@ -129,8 +129,8 @@ namespace editor {
         void beginOpen(const std::string& path);
         void beginSave(const std::string& path);
         bool pollFileTask(); // true only when a new scene replaced the old one
-        bool canAddNodes(unsigned count, bool primitive) const;
 #endif
+        bool canAddNodes(unsigned count, bool primitive) const;
         const std::string& diagnostic() const { return message; }
         void dismissDiagnostic() { message.clear(); }
 

@@ -7,9 +7,10 @@
 #include "assets/assetManager.h"
 #include "assets/materialLibrary.h"
 #include "compute/svo/csgTree.h"
-#include "compute/svo/svoManager.h"
+#include "compute/svo/svoWorldConfig.h"
 #include "core/engineContext.h"
 #include "editor/commands/editorUndo.h"
+#include "editor/editorCamera.h"
 #include "editor/editorScene.h"
 #include "editor/panels/assetBrowser.h"
 #include "scene/components.h"
@@ -119,6 +120,12 @@ namespace editor {
         scene->refreshCsgTree();
         csgTree = &scene->csgTree();
 
+        if (ImGui::Button("+ Add")) ImGui::OpenPopup("##emptySpaceMenu");
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(kProceduralEditor ? "Add a procedural layer in front of the camera."
+                                                : "Add an object to the scene.");
+        }
+
         drawCsgSection();
 
         const entt::registry& world = scene->registry();
@@ -137,8 +144,8 @@ namespace editor {
         if (count == 0) {
             ImGui::TextDisabled("Scene is empty.");
             ImGui::Spacing();
-            ImGui::TextWrapped("Drag a mesh here from the Content Browser, or double-click one there, "
-                               "to place it in the world.");
+            ImGui::TextWrapped(kProceduralEditor ? "Use + Add to place your first primitive."
+                                                : "Drag a mesh from the Content Browser or double-click it there.");
         }
 
         const ImVec2 remaining = ImGui::GetContentRegionAvail();
@@ -158,12 +165,11 @@ namespace editor {
 
         drawEmptySpaceContextMenu();
 
+        outlinerFocused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
         if (outlinerFocused && scene->hasSelection() && renaming == entt::null &&
             ImGui::IsKeyPressed(ImGuiKey_F2,  false)) {
             beginRename(scene->selection());
         }
-
-        outlinerFocused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
 
         ImGui::End();
 
@@ -228,6 +234,10 @@ namespace editor {
     }
 
     void SceneHierarchy::drawAddObjectMenu() {
+        if (kProceduralEditor) {
+            drawAddCsgMenu();
+            return;
+        }
         if (ImGui::MenuItem("Empty")) {
             const entt::entity created = scene->createEmpty("Empty", { 0.0f, 0.0f, 0.0f });
             scene->select(created);
@@ -251,10 +261,44 @@ namespace editor {
     }
 
     void SceneHierarchy::drawAddCsgMenu() {
+        XMFLOAT3 spawn{};
+        // A new root needs both a shape and a layer.
+        if (!scene->canAddNodes(2, false)) {
+            ImGui::TextDisabled("DX12 CSG node limit reached.");
+            return;
+        }
+        const bool canAddShape = scene->canAddNodes(2, true);
+        if (!canAddShape) ImGui::TextDisabled("DX12 primitive limit reached.");
+
+        if (kProceduralEditor && camera) {
+            const auto eye = camera->getPosition();
+            const auto pivot = camera->getPivot();
+            XMStoreFloat3(&spawn, XMVectorLerp(XMLoadFloat3(&eye), XMLoadFloat3(&pivot), 0.6f));
+            const auto settings = core::SceneSerializer::voxelSettingsOf(scene->registry());
+            const float span = (settings.worldMax.x - settings.worldMin.x) / settings.gridX;
+            const auto inside = [span](float x, float lo, unsigned chunks) {
+                const float extent = span * chunks;
+                const float margin = std::min(10.0f, extent * 0.5f);
+                return lo + std::clamp(x - lo, margin, extent - margin);
+            };
+            spawn.x = inside(spawn.x, settings.worldMin.x, settings.gridX);
+            spawn.y = inside(spawn.y, settings.worldMin.y, settings.gridY);
+            spawn.z = inside(spawn.z, settings.worldMin.z, settings.gridZ);
+        }
+
         const auto createWrapped = [&](entt::entity node, const char* label) {
             if (node == entt::null) return;
 
             const entt::entity layer = scene->wrapInProceduralLayer(node);
+            if (kProceduralEditor && layer != entt::null) {
+                // New cutters need to see the layers already on screen.
+                auto& order = scene->registry().get<core::ProceduralLayerComponent>(layer).layerOrder;
+                for (const auto& current : csgTree->nodes()) {
+                    if (current.isProceduralLayer && current.layerOrder >= order) {
+                        order = current.layerOrder == INT32_MAX ? INT32_MAX : current.layerOrder + 1;
+                    }
+                }
+            }
             scene->select(node);
 
             if (!undo) return;
@@ -267,9 +311,9 @@ namespace editor {
             const auto kind = core::toVoxelPrimitiveKind(index);
             if (kind == core::VoxelPrimitiveKind::Rock) continue;
 
-            if (ImGui::MenuItem(core::kVoxelPrimitiveKindNames[index])) {
+            if (ImGui::MenuItem(core::kVoxelPrimitiveKindNames[index], nullptr, false, canAddShape)) {
                 createWrapped(scene->instantiateCsgPrimitive(
-                                  kind, core::kVoxelPrimitiveKindNames[index], { 0.0f, 0.0f, 0.0f }),
+                                  kind, core::kVoxelPrimitiveKindNames[index], spawn),
                               "Create CSG Primitive");
             }
         }
@@ -298,7 +342,7 @@ namespace editor {
                 const char* label = core::kVoxelBlendModeNames[static_cast<size_t>(entry.mode)];
 
                 if (ImGui::MenuItem(label)) {
-                    createWrapped(scene->instantiateCsgOperator(entry.mode, label, { 0.0f, 0.0f, 0.0f }),
+                    createWrapped(scene->instantiateCsgOperator(entry.mode, label, spawn),
                                   "Create CSG Operator");
                 }
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", entry.tooltip);
@@ -306,10 +350,10 @@ namespace editor {
             ImGui::EndMenu();
         }
 
-        if (ImGui::BeginMenu("Procedural")) {
+        if (ImGui::BeginMenu("Procedural", canAddShape)) {
             if (ImGui::MenuItem("Rock")) {
                 createWrapped(scene->instantiateCsgPrimitive(
-                                  core::VoxelPrimitiveKind::Rock, "Rock", { 0.0f, 0.0f, 0.0f }),
+                                  core::VoxelPrimitiveKind::Rock, "Rock", spawn),
                               "Create Procedural Rock");
             }
             if (ImGui::IsItemHovered()) {
@@ -322,6 +366,10 @@ namespace editor {
 
         ImGui::Separator();
 
+        if (kProceduralEditor) {
+            ImGui::TextDisabled("Terrain and legacy modifiers unavailable.");
+            return;
+        }
         const bool haveCanvas = scene->terrainCanvasNode() != entt::null;
 
         ImGui::BeginDisabled(haveCanvas);
@@ -538,7 +586,7 @@ namespace editor {
 
         const ImGuiStyle& style = ImGui::GetStyle();
 
-        ImGui::PushStyleVar(ImGuiStyleVar_IndentSpacing, style.IndentSpacing * 1.35f);
+        ImGui::PushStyleVar(ImGuiStyleVar_IndentSpacing, kProceduralEditor ? 12.0f : style.IndentSpacing * 1.35f);
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
                             ImVec2(style.ItemSpacing.x, style.ItemSpacing.y + 3.0f));
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
@@ -574,7 +622,7 @@ namespace editor {
     }
 
     void SceneHierarchy::drawCsgNodeIcon(const compute::svo::CsgNode& node) {
-        const float size = ImGui::GetTextLineHeight() * 1.6f;
+        const float size = ImGui::GetTextLineHeight() * (kProceduralEditor ? 1.15f : 1.6f);
 
         const char* uri = nullptr;
 
@@ -796,6 +844,18 @@ namespace editor {
     }
 
     void SceneHierarchy::drawCsgSlotCreateMenu(uint64_t parentUuid, int slot) {
+        const auto* parent = csgTree->find(parentUuid);
+        if (parent && parent->depth + 1 >= core::kMaxCsgDepth) {
+            ImGui::TextDisabled("Maximum CSG depth reached.");
+            return;
+        }
+        if (!scene->canAddNodes(1, false)) {
+            ImGui::TextDisabled("DX12 CSG node limit reached.");
+            return;
+        }
+        const bool canAddShape = scene->canAddNodes(1, true);
+        if (!canAddShape) ImGui::TextDisabled("DX12 primitive limit reached.");
+
         const auto queue = [&](bool isOperator,
                                core::VoxelPrimitiveKind kind,
                                core::VoxelBlendMode mode) {
@@ -811,7 +871,7 @@ namespace editor {
         for (uint32_t index = 0; index < static_cast<uint32_t>(core::VoxelPrimitiveKind::Count); ++index) {
             const auto kind = core::toVoxelPrimitiveKind(index);
 
-            if (ImGui::MenuItem(core::kVoxelPrimitiveKindNames[index])) {
+            if (ImGui::MenuItem(core::kVoxelPrimitiveKindNames[index], nullptr, false, canAddShape)) {
                 queue( false, kind, core::VoxelBlendMode::Union);
             }
         }
@@ -869,14 +929,14 @@ namespace editor {
 
         const bool isRoot = (node.parent == 0);
 
-        ImGui::BeginDisabled(!isRoot);
+        ImGui::BeginDisabled(!isRoot || kProceduralEditor);
         if (ImGui::MenuItem("Voxelize Procedural Layer...")) {
             pendingVoxelize = node.uuid;
         }
         ImGui::EndDisabled();
 
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-            ImGui::SetTooltip(isRoot
+            ImGui::SetTooltip(kProceduralEditor ? "Offline voxelization requires CUDA." : isRoot
                 ? "Converts this layer from live CSG maths into explicit voxel\n"
                   "density, compressed into the L2 sector cache at every LOD.\n\n"
                   "Runs over several seconds while the editor keeps drawing, and\n"
@@ -897,7 +957,7 @@ namespace editor {
             pendingDestroy = node.entity;
         }
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Deletes this node only. Anything in its slots becomes a root.");
+            ImGui::SetTooltip("Deletes this subtree, including its operands.");
         }
 
         ImGui::EndPopup();
@@ -1424,7 +1484,7 @@ namespace editor {
         auto* node = scene->registry().try_get<core::VoxelNodeComponent>(entity);
         if (!node) return;
 
-        if (!ImGui::CollapsingHeader("CSG Node", ImGuiTreeNodeFlags_DefaultOpen)) return;
+        if (!ImGui::CollapsingHeader("CSG Node", kProceduralEditor ? 0 : ImGuiTreeNodeFlags_DefaultOpen)) return;
 
         auto edit = undo->trackComponent(entity, *node, "CSG Node");
         bool edited = false;
@@ -1533,7 +1593,7 @@ namespace editor {
         auto* primitive = scene->registry().try_get<core::VoxelPrimitiveComponent>(entity);
         if (!primitive) return;
 
-        if (!ImGui::CollapsingHeader("CSG Primitive", ImGuiTreeNodeFlags_DefaultOpen)) return;
+        if (!ImGui::CollapsingHeader("CSG Primitive", kProceduralEditor ? 0 : ImGuiTreeNodeFlags_DefaultOpen)) return;
 
         ImGui::TextDisabled("Shape: %s", primitiveKindName(primitive->kind));
         ImGui::TextWrapped("A leaf may be scaled non-uniformly -- stretching a sphere into a "

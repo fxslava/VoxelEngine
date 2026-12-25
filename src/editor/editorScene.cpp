@@ -583,12 +583,18 @@ namespace editor {
         return true;
     }
 
-#ifdef VOXEL_DX12_ONLY
     bool EditorScene::canAddNodes(unsigned count, bool primitive) const {
+#ifdef VOXEL_DX12_ONLY
         return world.view<const core::VoxelNodeComponent>().size() + count <= dxcompute::Density::MaxNodes
             && (!primitive || world.view<const core::VoxelPrimitiveComponent>().size() < dxcompute::Density::MaxPrimitives);
+#else
+        (void)count;
+        (void)primitive;
+        return true;
+#endif
     }
 
+#ifdef VOXEL_DX12_ONLY
     EditorScene::FileResult EditorScene::readProcedural(const std::string& path) {
         auto candidate = std::make_unique<entt::registry>();
         std::string reason;

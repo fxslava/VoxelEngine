@@ -137,6 +137,7 @@ namespace editor {
         uint32_t placedRockCount() const { return static_cast<uint32_t>(placed.size()); }
 
         bool sculpt(DirectX::XMFLOAT3 center, float radius, float strength, int operation);
+        compute::svo::TerrainSampler captureSampler() { return brush.captureSampler(); }
         bool canSculpt() const { return brush.isReady(); }
         bool prepareEdits() { return !brush.isReady() || brush.flushPending(); }
 

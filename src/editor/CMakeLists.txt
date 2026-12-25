@@ -15,7 +15,7 @@
 include(editorSources.cmake)
 
 # WIN32: a GUI subsystem binary (WinMain), so launching it opens no console.
-add_executable(EditorCuda WIN32 ${EDITOR_SOURCES} "${CMAKE_BINARY_DIR}/ISOLITH.rc")
+add_executable(EditorCuda WIN32 ../renderer/frameCapture.cpp ${EDITOR_SOURCES} "${CMAKE_BINARY_DIR}/ISOLITH.rc")
 
 # engine_renderer, engine_compute and engine_physics are linked ahead of the
 # code that uses them: the editor shell needs neither today, but the Viewport is
@@ -25,6 +25,7 @@ add_executable(EditorCuda WIN32 ${EDITOR_SOURCES} "${CMAKE_BINARY_DIR}/ISOLITH.r
 # include path do not propagate through it.
 target_link_libraries(EditorCuda PRIVATE
     engine_core
+    nlohmann_json::nlohmann_json
     engine_rhi
     engine_compute
     engine_renderer
@@ -57,6 +58,7 @@ target_compile_definitions(EditorCuda PRIVATE $<$<NOT:$<CONFIG:Retail>>:ENGINE_E
 
 # Same /W4 and per-configuration optimisation settings as every engine target.
 engine_target_defaults(EditorCuda)
+target_include_directories(EditorCuda PRIVATE ${stb_SOURCE_DIR})
 
 set_property(TARGET EditorCuda PROPERTY FOLDER "App")
 

@@ -153,16 +153,21 @@ namespace {
                 options.noSplash = true;
                 continue;
             }
+            if (wcscmp(argv[i], L"--show-sculpt") == 0) { options.showSculpt = true; continue; }
+            if (wcscmp(argv[i], L"--terrain-script") == 0 && i+1 < argc) {
+                options.terrainScript = std::filesystem::absolute(argv[++i]).string();
+                continue;
+            }
+            if (wcscmp(argv[i], L"--capture-dir") == 0 && i+1 < argc) {
+                options.captureDir = std::filesystem::absolute(argv[++i]).string();
+                continue;
+            }
 #ifdef VOXEL_DX12_ONLY
             const std::wstring_view flag = argv[i];
             if (flag == L"--debug-layer") continue;
             if (flag == L"--exercise-authoring") { options.exerciseAuthoring = true; continue; }
             if (flag == L"--exercise-edits") { options.exerciseEdits = true; continue; }
-            if (flag == L"--capture-dir" && i+1 < argc) {
-                options.captureDir = std::filesystem::absolute(argv[++i]).string();
-                continue;
-            }
-            if (flag != L"--switch-scene" && flag != L"--scene" && flag != L"--headless" && flag != L"--headless-size" &&
+            if (flag != L"--no-feedback" && flag != L"--switch-scene" && flag != L"--scene" && flag != L"--headless" && flag != L"--headless-size" &&
                 flag != L"--headless-camera" && flag != L"--headless-pitch" &&
                 flag != L"--headless-pivot" && flag != L"--exit-after-frame" &&
                 flag != L"--voxelize-layer" && flag != L"--voxelize-after" &&

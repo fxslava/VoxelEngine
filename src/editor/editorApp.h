@@ -8,6 +8,7 @@
 #include "editor/editorRenderer.h"
 #include "editor/editorScene.h"
 #include "editor/editorUI.h"
+#include "editor/terrainPanel.h"
 #include "editor/bootTask.h"
 #include "editor/startupSplash.h"
 #include "editor/panels/loadingOverlay.h"
@@ -32,8 +33,10 @@ namespace editor {
 #ifdef VOXEL_DX12_ONLY
         bool exerciseEdits = false;
         bool exerciseAuthoring = false;
-        std::string captureDir;
 #endif
+        std::string captureDir;
+        std::string terrainScript;
+        bool showSculpt = false;
 
         std::string startupScene;
         std::string switchScene;
@@ -364,6 +367,8 @@ namespace editor {
         EditorCamera camera;
 
         EditorScene scene;
+        TerrainPanel terrainPanel;
+        compute::svo::TerrainSampler terrainSampler();
 
         EditorUndo undoHistory;
 

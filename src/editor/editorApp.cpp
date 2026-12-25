@@ -1,5 +1,8 @@
 #include "editor/headlessRoute.h"
 #include "editor/editorApp.h"
+#ifdef VOXEL_DX12_ONLY
+#include "dxcompute/terrainSampler.h"
+#endif
 
 #include "core/debugRegistry.h"
 #include "core/debugVariable.h"
@@ -67,6 +70,7 @@ namespace editor {
         setCursorConfined(false);
 
         bootTask.join();
+        terrainPanel.shutdown();
         scene.finishFileTask();
 #ifndef VOXEL_DX12_ONLY
         physicsRuntime.shutdown();
@@ -128,7 +132,7 @@ namespace editor {
 
         scene.initialize(renderer.getAssets(), renderer.getMaterials());
         undoHistory.initialize(&scene);
-        scene.setPrepareEditsHook([this] { return voxelWorld.snapshotReady(); });
+        scene.setPrepareEditsHook([this] { return !terrainPanel.busy() && voxelWorld.snapshotReady(); });
 
 #ifndef VOXEL_DX12_ONLY
         // Legacy terrain deltas round-trip in the registry. Current sculpt
@@ -297,7 +301,9 @@ namespace editor {
 
 #ifdef VOXEL_DX12_ONLY
         bootTask.addStep("Preparing DX12 density and Marching Cubes", [this](core::AsyncProgress&) {
-            return voxelWorld.initialize(*renderer.getDevice(), scene.registry());
+            if (!voxelWorld.initialize(*renderer.getDevice(), scene.registry())) return false;
+            voxelWorld.setFeedbackEnabled(!runOptions.disableFeedback);
+            return true;
         });
 #endif
 
@@ -480,49 +486,35 @@ namespace editor {
 
 #endif
 
-    void EditorApp::processSculptInput() {
+    compute::svo::TerrainSampler EditorApp::terrainSampler() {
 #ifdef VOXEL_DX12_ONLY
-        if (scene.fileBusy()) {
-            editorUI.viewportControls().setSculptAvailable(false);
-            SculptDabRequest ignored;
-            editorUI.viewportControls().consumeSculptDab(ignored);
-            return;
-        }
-#endif
-        editorUI.viewportControls().setSculptAvailable(voxelWorld.canSculpt());
-
-        SculptDabRequest dab;
-        if (!editorUI.viewportControls().consumeSculptDab(dab)) return;
-
-        DirectX::XMFLOAT3 origin{};
-        DirectX::XMFLOAT3 direction{};
-        if (!camera.screenPointToRay(dab.ndcX, dab.ndcY, origin, direction)) return;
-
-        // Author on the pivot plane without reading the renderer's depth or pages.
-        using namespace DirectX;
-        const auto pivot = camera.getPivot();
-        const auto ray = XMLoadFloat3(&direction);
-        const auto eye = XMLoadFloat3(&origin);
-        const auto normal = XMVectorSubtract(XMLoadFloat3(&pivot), eye);
-        const float denom = XMVectorGetX(XMVector3Dot(normal, ray));
-        if (!(denom > 1e-6f)) return;
-        const float distance = XMVectorGetX(XMVector3LengthSq(normal)) / denom;
-        XMFLOAT3 center;
-        XMStoreFloat3(&center, XMVectorMultiplyAdd(ray, XMVectorReplicate(distance), eye));
-#ifdef VOXEL_DX12_ONLY
-        const bool accepted = voxelWorld.sculpt(center, dab.radius, dab.strength, scene.registry(), dab.operation);
+        return dxcompute::captureSampler(nativeDevice(), scene.registry(), editsOf(scene.registry()).get());
 #else
-        const bool accepted = voxelWorld.sculpt(center, dab.radius, dab.strength, dab.operation);
+        return voxelWorld.captureSampler();
 #endif
-        if (accepted) scene.markDirty();
-        else LOG_WARN("[Editor] Brush dab outside the world or authoring queue full");
+    }
+
+    void EditorApp::processSculptInput() {
+        auto& viewport = editorUI.viewportControls();
+        if (runOptions.showSculpt) {
+            viewport.setSculptMode(true);
+            runOptions.showSculpt = false;
+        }
+        terrainPanel.draw(scene, camera, viewport, [this] { return terrainSampler(); });
     }
 
     void EditorApp::processEditorActions() {
         EditorShortcuts& keys = editorUI.shortcuts();
 
-        if (keys.consume(EditorAction::Undo)) undoHistory.undo();
-        if (keys.consume(EditorAction::Redo)) undoHistory.redo();
+        const bool sculpt = editorUI.viewportControls().isSculptMode();
+        if (keys.consume(EditorAction::Undo)) {
+            if (sculpt) terrainPanel.requestHistory(false);
+            else undoHistory.undo();
+        }
+        if (keys.consume(EditorAction::Redo)) {
+            if (sculpt) terrainPanel.requestHistory(true);
+            else undoHistory.redo();
+        }
 
         if (keys.consume(EditorAction::DuplicateSelection) && scene.hasSelection()) {
             editorUI.hierarchy().duplicateWithUndo(scene.selection());
@@ -1869,7 +1861,7 @@ namespace editor {
                     : (frameCount >= runOptions.pickAfterFrame);
                 if (due) firePickAtPixel(runOptions.pickPixelX, runOptions.pickPixelY);
             }
-#else
+#endif
             const uint64_t frame = frameCount + 1;
             if (!runOptions.captureDir.empty() &&
                 (frame == 45 || frame == 85 || frame == 125 || frame == 210 ||
@@ -1877,7 +1869,6 @@ namespace editor {
                 renderer.captureNextFrame((std::filesystem::path(runOptions.captureDir)
                     / ("frame-" + std::to_string(frame) + ".png")).string());
             }
-#endif
 
             if (!renderer.render(scene.registry())) {
                 LOG_ERROR("[Editor] Present failed{} â€” shutting down.",
@@ -1924,7 +1915,7 @@ namespace editor {
                 break;
             }
             if (!runOptions.saveScenePath.empty() && frameCount >= runOptions.saveAfterFrame &&
-                !waitingForBake && voxelWorld.snapshotReady() &&
+                !waitingForBake && !terrainPanel.busy() && voxelWorld.snapshotReady() &&
                 !voxelWorld.voxelizeRunning() && !scene.fileBusy() && !saving) {
                 scene.beginSave(runOptions.saveScenePath);
                 saving = true;

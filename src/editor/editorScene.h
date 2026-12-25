@@ -147,6 +147,7 @@ namespace editor {
         void dismissDiagnostic() { message.clear(); }
 
         const std::string& currentPath() const { return scenePath; }
+        uint64_t editVersion() const { return editSerial; }
         bool isDirty() const { return dirty; }
         void markDirty() { dirty = true; ++editSerial; }
 

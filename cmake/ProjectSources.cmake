@@ -238,6 +238,8 @@ set(SOURCE_COMPUTE_SVO
     src/compute/svo/voxelDataProvider.h src/compute/svo/voxelDataProvider.cpp
     src/compute/svo/terrainStore.cpp
     src/compute/svo/terrainImport.cpp
+    src/compute/svo/terrainVoxel.cpp
+    src/compute/svo/terrainHeight.cpp
     # The 4x4x4 unit the codec batches in, at every cascade, plus the key that
     # tells one cascade's sectors from another's. Device-free: this is the
     # arithmetic whose failure mode is geometry in a cell nobody authored.

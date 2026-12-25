@@ -1,5 +1,6 @@
 set(EDITOR_SOURCES
     main.cpp
+    terrainPanel.h terrainPanel.cpp
     editorApp.h         editorApp.cpp
     startupSplash.h     startupSplash.cpp
 

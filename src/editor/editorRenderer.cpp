@@ -1,7 +1,5 @@
 #include "editor/editorRenderer.h"
-#ifdef VOXEL_DX12_ONLY
 #include "renderer/frameCapture.h"
-#endif
 
 #include "renderer/passes/hybridPipeline.h"
 
@@ -351,11 +349,9 @@ namespace editor {
 
         // Before close(), because ResolveQueryData is a command like any other.
         gpuProfiler.endFrame(nativeList);
-#ifdef VOXEL_DX12_ONLY
         renderer::FrameCapture capture;
         if (!capturePath.empty())
             capture.record(device, frameList, sceneTarget, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-#endif
 
         frameList.close();
 
@@ -374,12 +370,10 @@ namespace editor {
         }
 
         rtManager.endFrame();
-#ifdef VOXEL_DX12_ONLY
         if (!capturePath.empty()) {
             capture.save(device, capturePath);
             capturePath.clear();
         }
-#endif
 
         {
             PROFILE_CPU_LANE(core::ProfileLane::Render, "Present");

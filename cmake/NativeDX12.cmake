@@ -11,8 +11,7 @@ set_target_properties(EditorApp PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_editor_d
 set(_native_renderer ${SOURCE_RENDERER_CORE} ${SOURCE_RENDERER_GRAPH}
                      ${SOURCE_RENDERER_PASSES})
 list(REMOVE_ITEM _native_renderer
-    src/renderer/passes/worldPosProbePass.cpp
-    src/renderer/passes/pageIdFeedbackPass.cpp)
+    src/renderer/passes/worldPosProbePass.cpp)
 file(GLOB _native_compute CONFIGURE_DEPENDS RELATIVE "${CMAKE_SOURCE_DIR}" src/dxcompute/*.cpp)
 list(REMOVE_ITEM _native_compute src/dxcompute/terrainSampler.cpp src/dxcompute/offlineBake.cpp src/dxcompute/authoring.cpp src/dxcompute/density.cpp src/dxcompute/rawLayer.cpp)
 add_library(voxel_dx12_shared STATIC
@@ -21,6 +20,8 @@ add_library(voxel_dx12_shared STATIC
     src/compute/svo/voxelDataProvider.cpp
     src/compute/svo/terrainStore.cpp
     src/compute/svo/terrainImport.cpp
+    src/compute/svo/terrainVoxel.cpp
+    src/compute/svo/terrainHeight.cpp
     src/compute/svo/vistaManager.cpp
     src/compute/svo/rockModifier.cpp
     src/compute/svo/sectorSpace.cpp
@@ -93,6 +94,7 @@ add_dependencies(EditorApp EditorDx12 deploy_hlsl_EditorApp)
 # Host contracts shared with CUDA. These tests run without any CUDA installation.
 add_executable(NativeVoxelTests
     tests/suites/test_terrain_contract.cpp
+    tests/suites/test_terrain_voxel.cpp
     tests/suites/test_terrain_import.cpp
     tests/suites/test_terrain_store.cpp
     tests/dxcompute/editorScene.cpp

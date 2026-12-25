@@ -368,9 +368,10 @@ to plan it against.
    compute fence. A pending or superseded dependency withholds its replacement.
    `MeshResolution` tracks camera observation separately from mesh production.
 
-The heightmap purge remains in effect. Legacy heightmap import refuses requests without
-GPU allocation. The voxel brush works in 3D without the retired terrain canvas.
-Earlier performance measurements describe their original fixtures only.
+**Virtual terrain and hybrid sculpting** (under validation). Retired canvas entry points stay
+disabled. A scene provider publishes local height spans and masked voxel bricks through
+a durable journal. Only Vista, feedback and their coverage dependencies admit mirrors.
+See the [contracts](docs/wave4-contract.md) and [Wave 4 release assessment](docs/wave4.md).
 
 5. **The cubic clipmap, and a seam that is provably closed.** *Landed.*
 

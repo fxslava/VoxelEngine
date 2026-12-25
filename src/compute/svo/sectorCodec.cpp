@@ -6,6 +6,7 @@
 #include "compute/streaming/voxelPacket.h"
 #include "core/logger.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +27,43 @@ namespace compute::svo {
         static_assert(static_cast<size_t>(kPagesPerSector) * SVO_PAGE_VOXELS
                           <= kSectorPayloadCapacity,
                       "the bypass lands a full sector of raw pages in the pinned staging buffer");
+
+        // CUDA classifies seeds and volumes with atomic appends. Their order
+        // depends on warp scheduling. The decoder ORs the seeds into a mask
+        // and groups volumes by density, so both lists can be sorted without
+        // moving any of the wavefront-ordered masks or density bytes.
+        template<typename Record, size_t Capacity>
+        bool sortRecords(uint8_t* bytes, size_t count) {
+            if (count > Capacity) return false;
+            if (count < 2) return true;
+            // A volume record may only be two-byte aligned.
+            Record scratch[Capacity];
+            std::memcpy(scratch, bytes, count * sizeof(Record));
+            std::sort(scratch, scratch + count);
+            std::memcpy(bytes, scratch, count * sizeof(Record));
+            return true;
+        }
+
+        bool canonicalizeSector(uint8_t* data, size_t bytes, uint32_t count) {
+            std::vector<streaming::ContainerChunkView> chunks;
+            if (streaming::readContainer(data, bytes, chunks) != streaming::ContainerStatus::Ok ||
+                chunks.size() != count || streaming::containerFormat(data, bytes) != VOXEL_FORMAT_CA)
+                return false;
+
+            for (const auto& chunk : chunks) {
+                auto* base = data + (chunk.data - data);
+                if (!sortRecords<uint16_t, VoxelEncoder::MAX_SEEDS_PER_CHUNK>(base, chunk.seedCount))
+                    return false;
+                if (chunk.volumeCount) {
+                    const size_t offset = (size_t(chunk.seedCount) + chunk.payloadCount) * 2u;
+                    if (chunk.volumeOffset != offset ||
+                        !sortRecords<uint32_t, VoxelEncoder::MAX_VOLUMES_PER_CHUNK>(
+                            base + offset, chunk.volumeCount))
+                        return false;
+                }
+            }
+            return true;
+        }
 
         std::atomic<bool>& bypassFlag() {
             static std::atomic<bool> flag{ std::getenv("DX12_RAW_CODEC") != nullptr };
@@ -214,6 +252,12 @@ namespace compute::svo {
             return Poll::Running;
         }
 
+        if (m_request.canonicalRecords && !canonicalizeSector(m_pinnedPayload, m_payloadBytes, count)) {
+            LOG_ERROR("[SectorEncoder] Invalid CA records in sector {} of LOD{}.",
+                      m_request.sectorIndex, m_request.lod);
+            ++m_failures;
+            return Poll::Failed;
+        }
         ++m_encodes;
         m_chunksEncoded += count;
         return Poll::Completed;

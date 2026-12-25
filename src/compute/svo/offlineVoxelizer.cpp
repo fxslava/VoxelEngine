@@ -214,6 +214,7 @@ namespace compute::svo {
         encode.sectorIndex = sectorIndex;
         encode.cls         = request.cls;
         encode.storage     = storage;
+        encode.canonicalRecords = true;
 
         m_params.clear();
         m_refs.clear();

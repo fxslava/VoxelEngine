@@ -29,6 +29,9 @@ namespace compute::svo {
         BitstreamClass cls = BitstreamClass::Voxelized;
 
         VoxelStorageMode storage = VoxelStorageMode::Compressed;
+
+        // Offline sidecars require byte-identical containers across worker schedules.
+        bool canonicalRecords = false;
     };
 
     class SectorEncoder {

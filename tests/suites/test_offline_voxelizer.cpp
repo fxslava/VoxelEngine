@@ -465,8 +465,7 @@ protected:
     std::vector<uint8_t> composite(uint32_t cx, uint32_t cy, uint32_t cz) {
         uint32_t page = UINT32_MAX;
         const ResidencyStatus st = pager.makeResident(int32_t(cx), int32_t(cy), int32_t(cz),
-                                                      page, stream,
-                                                      DensityPager::ResidencyMode::Forced);
+                                                      page, stream);
         EXPECT_NE(st, ResidencyStatus::ArenaFull);
         EXPECT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
         if (page == UINT32_MAX) return {};
@@ -590,7 +589,7 @@ TEST_F(OfflineVoxelizerTest, ACompositedBakeEqualsTheFieldItWasBakedFrom) {
                     uint32_t scratchPage = UINT32_MAX;
                     const ResidencyStatus st =
                         pager.makeResident(int32_t(cx), int32_t(cy), int32_t(cz), scratchPage,
-                                           stream, DensityPager::ResidencyMode::Forced);
+                                           stream);
                     ASSERT_NE(st, ResidencyStatus::ArenaFull);
 
                     const CUdeviceptr page =

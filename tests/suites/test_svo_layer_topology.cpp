@@ -296,7 +296,7 @@ TEST_F(SvoLayerTopologyTest, TheStampNeverOverwritesALivePage) {
     ASSERT_NE(makeLayer(1, { Chunk{ 4, 5, 6 } }), nullptr);
 
     uint32_t page = UINT32_MAX;
-    ASSERT_NE(pager.makeResident(4, 5, 6, page, stream, DensityPager::ResidencyMode::Forced),
+    ASSERT_NE(pager.makeResident(4, 5, 6, page, stream),
               ResidencyStatus::ArenaFull);
     ASSERT_NE(page, UINT32_MAX);
     ASSERT_TRUE(svoPageIsResident(stateAt(4, 5, 6)));
@@ -442,7 +442,7 @@ TEST_F(SvoLayerTopologyTest, TheWalkUpFindsTheFinestResidentParent) {
     EXPECT_EQ(finestResidentAncestor(svo, 4, 5, 6, 3), 3u);
 
     uint32_t page = UINT32_MAX;
-    ASSERT_NE(pager.makeResident(4, 5, 6, page, stream, DensityPager::ResidencyMode::Forced),
+    ASSERT_NE(pager.makeResident(4, 5, 6, page, stream),
               ResidencyStatus::ArenaFull);
     EXPECT_EQ(finestResidentAncestor(svo, 4, 5, 6, 0), 0u);
 }

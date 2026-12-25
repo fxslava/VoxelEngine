@@ -186,7 +186,7 @@ TEST_F(DensityPagerTest, CoarseLodsAreRebuiltWhenAChunkIsPagedBackIn) {
     expectVoxelsMatch(lod2Before, readPageLod(back, 2, 8), "LOD2 after page-in");
 }
 
-TEST_F(DensityPagerTest, ForcedResidencyStillRefusesPinnedSlots) {
+TEST_F(DensityPagerTest, VisibilityRequestsStillRefusePinnedSlots) {
     bringUp( 2);
 
     stamp(0, 0, 0, patternedChunk(3));
@@ -195,7 +195,7 @@ TEST_F(DensityPagerTest, ForcedResidencyStillRefusesPinnedSlots) {
     ASSERT_TRUE(pager.pin(1, 0, 0));
 
     uint32_t page = UINT32_MAX;
-    EXPECT_EQ(pager.makeResident(2, 0, 0, page, stream, DensityPager::ResidencyMode::Forced),
+    EXPECT_EQ(pager.makeResident(2, 0, 0, page, stream),
               ResidencyStatus::ArenaFull)
         << "a fully pinned arena must refuse even a forced acquire";
 
@@ -557,7 +557,6 @@ TEST_F(DensityPagerAnnounceTest, ABoundarySampleNeverAnnouncesTheChunkAsMeshable
     uint32_t page = UINT32_MAX;
     const ResidencyStatus st = pager.makeResident(
         1, 0, 1, page, stream,
-        DensityPager::ResidencyMode::NonBlocking,
         DensityPager::ResidencyPurpose::BoundarySample);
     ASSERT_NE(st, ResidencyStatus::ArenaFull);
     ASSERT_NE(st, ResidencyStatus::Invalid);
@@ -592,7 +591,6 @@ TEST_F(DensityPagerAnnounceTest, AChunkFirstMetAsANeighbourIsAnnouncedWhenItIsFi
 
     uint32_t page = UINT32_MAX;
     ASSERT_NE(pager.makeResident(1, 0, 1, page, stream,
-                                 DensityPager::ResidencyMode::NonBlocking,
                                  DensityPager::ResidencyPurpose::BoundarySample),
               ResidencyStatus::ArenaFull);
     ASSERT_TRUE(drainAnnounced().empty());
@@ -627,7 +625,6 @@ TEST_F(DensityPagerAnnounceTest, AChunkComingHomeFromCompressedOwesNothingEither
 
     uint32_t back = UINT32_MAX;
     ASSERT_NE(pager.makeResident(0, 0, 0, back, stream,
-                                 DensityPager::ResidencyMode::NonBlocking,
                                  DensityPager::ResidencyPurpose::BoundarySample),
               ResidencyStatus::ArenaFull);
     EXPECT_TRUE(drainAnnounced().empty());

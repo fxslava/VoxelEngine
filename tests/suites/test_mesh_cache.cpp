@@ -1739,7 +1739,6 @@ TEST_F(VoxelizedGeometryTest, AChunkFaultedInFromItsBitstreamAsksToBeMeshed) {
     uint32_t pageIndex = UINT32_MAX;
     const compute::svo::ResidencyStatus st = pager.makeResident(
         cx, cy, cz, pageIndex, cuda->getMainStream(),
-        compute::svo::DensityPager::ResidencyMode::Forced,
         compute::svo::DensityPager::ResidencyPurpose::Requested);
     ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
 
@@ -1785,7 +1784,6 @@ TEST_F(VoxelizedGeometryTest, ABoundarySampleFaultInStillAnnouncesNothing) {
     uint32_t pageIndex = UINT32_MAX;
     const compute::svo::ResidencyStatus st = pager.makeResident(
         cx, cy, cz, pageIndex, cuda->getMainStream(),
-        compute::svo::DensityPager::ResidencyMode::Forced,
         compute::svo::DensityPager::ResidencyPurpose::BoundarySample);
     ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
     ASSERT_EQ(st, compute::svo::ResidencyStatus::Decoded)
@@ -1801,7 +1799,6 @@ TEST_F(VoxelizedGeometryTest, ABoundarySampleFaultInStillAnnouncesNothing) {
 
     const compute::svo::ResidencyStatus again = pager.makeResident(
         cx, cy, cz, pageIndex, cuda->getMainStream(),
-        compute::svo::DensityPager::ResidencyMode::Forced,
         compute::svo::DensityPager::ResidencyPurpose::Requested);
     ASSERT_EQ(again, compute::svo::ResidencyStatus::AlreadyResident);
 

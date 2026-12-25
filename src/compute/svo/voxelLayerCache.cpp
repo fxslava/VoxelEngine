@@ -418,7 +418,12 @@ namespace compute::svo {
 
         if (evicted != UINT32_MAX) ++m_stats.evictions;
 
-        return faultInSector(macroIdx, slot, stream);
+        const CUdeviceptr result = faultInSector(macroIdx, slot, stream);
+        if (!result) {
+            m_arena.releaseSlotFor(macroIdx);
+            m_slotPolicy.onUnbound(macroIdx, slot);
+        }
+        return result;
     }
 
     CUdeviceptr VoxelLayerCache::faultInSector(uint32_t macroIdx, uint32_t slot, CUstream stream) {
@@ -440,41 +445,10 @@ namespace compute::svo {
         if (wantedSlot >= kPagesPerSector) return 0;
         if ((occupancy & (1ull << wantedSlot)) == 0) return 0;
 
-        m_faultSlots.clear();
-        m_faultPages.clear();
-        m_faultMacros.clear();
-
-        uint64_t taken = 0;
-
-        for (uint32_t s = 0; s < kPagesPerSector; ++s) {
-            if ((occupancy & (1ull << s)) == 0) continue;
-
-            const uint32_t sibMacro = m_space->pageAt(sectorIndex, s);
-            if (sibMacro == UINT32_MAX) continue;
-
-            if (s == wantedSlot) {
-                m_faultSlots.push_back(slot);
-                m_faultPages.push_back(m_slotPages[slot]);
-                m_faultMacros.push_back(sibMacro);
-                taken |= (1ull << s);
-                continue;
-            }
-
-            if (m_arena.isResident(sibMacro)) continue;
-
-            uint32_t sibSlot = kInvalidSlot, sibEvicted = UINT32_MAX;
-            const AcquireStatus got = m_arena.acquire(sibMacro, sibSlot, sibEvicted);
-            if (got != AcquireStatus::Acquired) continue;
-
-            if (sibEvicted != UINT32_MAX) ++m_stats.evictions;
-
-            m_faultSlots.push_back(sibSlot);
-            m_faultPages.push_back(m_slotPages[sibSlot]);
-            m_faultMacros.push_back(sibMacro);
-            taken |= (1ull << s);
-        }
-
-        if (m_faultPages.empty() || (taken & (1ull << wantedSlot)) == 0) return 0;
+        // A sector supplies bytes, never demand. Only the exact page being
+        // composited can consume a render decode slot.
+        const uint64_t taken = 1ull << wantedSlot;
+        m_faultPages.assign(1, m_slotPages[slot]);
 
         // TOC INDEX, NOT SECTOR SLOT. `taken` is a set of sector slots; the container packs
         // its chunks densely in slot order, so the chunk for slot s sits at TOC index

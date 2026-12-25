@@ -59,9 +59,8 @@ namespace compute::svo {
 
         bool hasSpaceForOneMore() const;
 
-        // A page the frame reads must have been granted in Phase 1. Only a caller
-        // outside the frame -- an edit, the streamer, an authoring pass -- may still
-        // ask for one on the spot, and every time it does it is counted here.
+        // The frame consumes only planned slots. Standalone visibility consumers
+        // without a geometry pipeline can request a camera page on demand.
         void setDemandGrants(bool allowed) { m_demandGrants = allowed; }
 
         void onPageRevoked(PageKey key, uint32_t pageIndex);

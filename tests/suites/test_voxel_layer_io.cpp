@@ -165,8 +165,7 @@ protected:
         if (!layer) return nullptr;
 
         uint32_t page = UINT32_MAX;
-        const ResidencyStatus st = pager.makeResident(cx, cy, cz, page, stream,
-                                                      DensityPager::ResidencyMode::Forced);
+        const ResidencyStatus st = pager.makeResident(cx, cy, cz, page, stream);
         EXPECT_NE(st, ResidencyStatus::ArenaFull);
         EXPECT_NE(page, UINT32_MAX);
 
@@ -276,8 +275,7 @@ TEST_F(VoxelLayerIoTest, ALayerSurvivesASaveAndAReload) {
     ASSERT_FALSE(pager.arena().isResident(macroOf(1, 0, 0)));
 
     uint32_t page = UINT32_MAX;
-    const ResidencyStatus st = pager.makeResident(1, 0, 0, page, stream,
-                                                  DensityPager::ResidencyMode::Forced);
+    const ResidencyStatus st = pager.makeResident(1, 0, 0, page, stream);
     ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
     ASSERT_NE(st, ResidencyStatus::ArenaFull);
 
@@ -334,7 +332,7 @@ TEST_F(VoxelLayerIoTest, AnEvictedSectorIsStillHeldAndComesBackFromDisk) {
 
     forceOut(1, 0, 0);
     uint32_t page = UINT32_MAX;
-    ASSERT_NE(pager.makeResident(1, 0, 0, page, stream, DensityPager::ResidencyMode::Forced),
+    ASSERT_NE(pager.makeResident(1, 0, 0, page, stream),
               ResidencyStatus::ArenaFull);
     ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
 

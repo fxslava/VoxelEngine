@@ -61,6 +61,7 @@ void CascadeBudgetCoordinator::markVisible(Entry& e, uint32_t lod) {
     if (e.visibleFrame != m_frame) {
         e.visibleFrame = m_frame;
         ++m_stats.visiblePages[lod];
+        ++m_stats.temperatureUpdates;
     }
 }
 
@@ -128,7 +129,8 @@ void CascadeBudgetCoordinator::insertEntry(PageKey key, uint32_t page) {
     Entry entry;
     entry.key          = key;
     entry.pageIndex    = page;
-    entry.visibleFrame = m_frame;
+    // Grants include ghost neighbours and ancestors. Only camera feedback heats a page.
+    entry.visibleFrame = 0;
 
     c.index[key] = static_cast<uint32_t>(c.ring.size());
     c.ring.push_back(entry);
@@ -137,7 +139,6 @@ void CascadeBudgetCoordinator::insertEntry(PageKey key, uint32_t page) {
         if (Entry* parent = find(parentKeyOf(key))) ++parent->residentChildren;
     }
 
-    ++m_stats.visiblePages[lod];
     m_stats.residentPages[lod] = static_cast<uint32_t>(c.ring.size());
 }
 
@@ -233,7 +234,6 @@ uint32_t CascadeBudgetCoordinator::applyOperations(std::vector<PageOperation>& o
         if (op.addKey == kInvalidPageKey || lod >= m_config.maxLod) continue;
 
         if (Entry* resident = find(op.addKey)) {
-            markVisible(*resident, lod);
             op.page    = resident->pageIndex;
             op.granted = true;
             ++m_stats.hits;

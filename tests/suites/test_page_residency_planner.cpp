@@ -15,6 +15,11 @@
 // drift here is a hole in the world or a page handed to two owners.
 
 #include <gtest/gtest.h>
+#include "compute/svo/vistaManager.h"
+#include "compute/svo/voxelDataProvider.h"
+#include <array>
+#include <chrono>
+#include <filesystem>
 
 #include "compute/memory/unifiedPagePool.h"
 #include "compute/svo/cascadeBudgetCoordinator.h"
@@ -118,7 +123,7 @@ namespace {
 
             std::vector<ResidentPageView> residentView;
             for (const ResidentPage& page : resident) {
-                if (!page.ownerAllowsEviction) continue;
+                if (!page.ownerAllowsEviction || page.visibleFrame == co.frame()) continue;
                 residentView.push_back({ page.key, page.pageIndex, page.visibleFrame,
                                          page.residentChildren });
             }
@@ -356,4 +361,95 @@ TEST_F(PlannerTest, EveryInvariantSurvivesAChurnOfPlans) {
 
         ASSERT_TRUE(co.validate()) << "the ledger broke at round " << round;
     }
+}
+
+TEST_F(PlannerTest, GrantsAndHitsDoNotHeatDependencyPages) {
+    bringUp(4, 2);
+    const auto leaf = key(3, 0, 0, 0);
+    const auto parent = parentKeyOf(leaf);
+    ASSERT_NE(makeResident(leaf), kInvalidPage);
+    EXPECT_EQ(co.lastVisibleFrame(leaf), 0u);
+    EXPECT_EQ(co.lastVisibleFrame(parent), 0u);
+    ASSERT_TRUE(co.noteVisible(leaf));
+    ASSERT_TRUE(co.noteVisible(leaf));
+    EXPECT_EQ(co.stats().temperatureUpdates, 1u);
+    const auto stamp = co.lastVisibleFrame(leaf);
+    co.beginFrame();
+    std::vector<PageOperation> repeated(1);
+    repeated[0].addKey = leaf;
+    EXPECT_EQ(co.applyOperations(repeated), 1u);
+    EXPECT_EQ(co.lastVisibleFrame(leaf), stamp);
+    EXPECT_EQ(co.lastVisibleFrame(parent), 0u);
+    EXPECT_EQ(co.stats().temperatureUpdates, 1u);
+    EXPECT_TRUE(co.validate());
+}
+
+TEST_F(PlannerTest, OffScreenAuthoringLeavesEveryCameraDecisionUnchanged) {
+    namespace fs = std::filesystem;
+    using namespace compute::svo;
+    const auto directory = fs::temp_directory_path() /
+        ("wave3-vista-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ASSERT_TRUE(fs::create_directory(directory));
+    VoxelDataProvider edits;
+    ASSERT_TRUE(edits.open(directory, 2, 2));
+    std::array<uint8_t, VoxelDataProvider::pageBytes> bytes{};
+    SvoWorldConfig world{};
+    world.gridX = 256;
+    world.gridY = world.gridZ = 1;
+    world.worldMin = {0, 0, 0};
+    world.worldMax = {4096, 16, 16};
+
+    using Trace = std::vector<std::array<uint64_t, 7>>;
+    const auto replay = [&](bool edit, Trace& trace) {
+        co.reset();
+        bringUp(3, 1);
+        VistaManager vista;
+        VistaConfig config;
+        config.lodMask = 1;
+        config.halfExtentUnits = kVistaMinHalfExtentUnits;
+        ASSERT_TRUE(vista.initialize(world, config));
+        vista.setProvider(&edits);
+        int32_t visibleX = -1;
+        vista.setOccupancy([&](const WorldBounds& box) {
+            return static_cast<int32_t>(box.min.x / 16.0f) == visibleX;
+        });
+        for (int32_t i = 0; i < 48; ++i) {
+            co.beginFrame();
+            if (edit) {
+                bytes.fill(static_cast<uint8_t>(i + 1));
+                ASSERT_TRUE(edits.commitBlocking({0, 160 + i % 11, 0, 0}, bytes.data()));
+            }
+            visibleX = 8 + (i * 19) % 80;
+            vista.update((visibleX + 0.5f) * 16.0f, 8, 8);
+            ASSERT_EQ(vista.needed().size(), 1u);
+            const auto wanted = vista.needed().front().key;
+            ASSERT_EQ(wanted, key(visibleX, 0, 0, 0));
+            std::vector<PageOperation> ops;
+            ASSERT_EQ(plan({wanted}, 1, ops), 1u);
+            ASSERT_TRUE(co.noteVisible(wanted));
+            trace.push_back({wanted, ops.front().evictKey, ops.front().page, co.stats().requests[0],
+                             co.stats().temperatureUpdates, co.stats().evictions[0], pool.stats().acquires});
+            ASSERT_TRUE(co.validate());
+        }
+        EXPECT_EQ(co.stats().evictions[0], 45u);
+        EXPECT_EQ(co.stats().temperatureUpdates, 48u);
+        EXPECT_EQ(pool.stats().acquires, 48u);
+        if (edit) {
+            visibleX = -1;
+            vista.update(160.5f * 16.0f, 8, 8);
+            ASSERT_FALSE(vista.needed().empty());
+            const auto sample = VoxelChunkKey{0, 160, 0, 0};
+            ASSERT_EQ(edits.readBlocking(sample, bytes.data()), VoxelRead::Ready);
+            EXPECT_EQ(bytes.front(), 45u);
+            EXPECT_EQ(bytes.back(), 45u);
+        }
+    };
+    Trace before, after;
+    replay(false, before);
+    replay(true, after);
+    EXPECT_EQ(before, after);
+    EXPECT_EQ(after.size(), 48u);
+    EXPECT_GT(edits.stats().evictions, 0u);
+    EXPECT_TRUE(edits.close());
+    fs::remove_all(directory);
 }

@@ -17,8 +17,8 @@ namespace {
                                   int32_t cx, int32_t cy, int32_t cz,
                                   const DirectX::XMFLOAT3& p) {
         const float sizeX = config.getVoxelSizeX() * SVO_PAGE_DIM;
-        const float sizeY = config.getVoxelSizeY() * SVO_PAGE_DIM;
-        const float sizeZ = config.getVoxelSizeZ() * SVO_PAGE_DIM;
+        const float sizeY = config.getVoxelSizeX() * SVO_PAGE_DIM;
+        const float sizeZ = config.getVoxelSizeX() * SVO_PAGE_DIM;
 
         const float centreX = config.worldMin.x + (cx + 0.5f) * sizeX;
         const float centreY = config.worldMin.y + (cy + 0.5f) * sizeY;
@@ -91,7 +91,6 @@ void VoxelStreamer::reset() {
     m_retired.clear();
     m_stats = {};
 
-    m_pinnedThisTick.clear();
 
     m_lastCamCx = m_lastCamCy = m_lastCamCz = INT32_MIN;
     m_warnedPoolExhausted = false;
@@ -133,8 +132,8 @@ void VoxelStreamer::update(const DirectX::XMFLOAT3& cameraWorldPos) {
 
     const SvoWorldConfig config = m_svo->getWorldConfig();
     const float chunkSizeX = config.getVoxelSizeX() * SVO_PAGE_DIM;
-    const float chunkSizeY = config.getVoxelSizeY() * SVO_PAGE_DIM;
-    const float chunkSizeZ = config.getVoxelSizeZ() * SVO_PAGE_DIM;
+    const float chunkSizeY = config.getVoxelSizeX() * SVO_PAGE_DIM;
+    const float chunkSizeZ = config.getVoxelSizeX() * SVO_PAGE_DIM;
 
     if (!(chunkSizeX > 0.0f) || !(chunkSizeY > 0.0f) || !(chunkSizeZ > 0.0f)) return;
 
@@ -164,7 +163,7 @@ void VoxelStreamer::update(const DirectX::XMFLOAT3& cameraWorldPos) {
         m_lastCamCx = camCx;
         m_lastCamCy = camCy;
         m_lastCamCz = camCz;
-        rebuildDesiredSet(camCx, camCy, camCz);
+        if (!m_pager) rebuildDesiredSet(camCx, camCy, camCz);
     }
 
     uint32_t budget = m_config.maxChunkOpsPerTick;
@@ -178,32 +177,17 @@ void VoxelStreamer::update(const DirectX::XMFLOAT3& cameraWorldPos) {
     uint32_t loaded = 0;
     if (!m_pager) {
         loaded = loadChunks(budget);
-    } else if (m_config.target == StreamTarget::DensityL1) {
-        loaded = loadChunksPaged(m_loadQueue, budget);
     } else {
-        // Two queues, same shape as the vista's two ways in: the radial prefetch says
-        // what the camera could turn towards, PageID feedback says what it is looking at
-        // now. The prefetch takes a divisor's share so a stationary camera cannot starve
-        // it, and whatever it leaves unspent falls through to the visible set.
-        const uint32_t divisor = std::max(1u, m_config.prefetchBudgetDivisor);
-        const uint32_t prefetchBudget = std::max(1u, budget / divisor);
-
-        m_stats.prefetchRequested = static_cast<uint32_t>(m_loadQueue.size());
-        uint32_t prefetchLoaded = 0;
-        { PROFILE_CPU("stream: load prefetch"); prefetchLoaded = loadChunksPaged(m_loadQueue, prefetchBudget); }
-
-        const uint32_t prefetchSpent = std::min(prefetchBudget, prefetchLoaded);
-        { PROFILE_CPU("stream: rebuildVisibleQueue"); rebuildVisibleQueue(); }
-        uint32_t visibleLoaded = 0;
-        { PROFILE_CPU("stream: load visible"); visibleLoaded = loadChunksPaged(m_visibleQueue, budget - prefetchSpent); }
-
-        m_stats.visibleLoaded  = visibleLoaded;
-        m_stats.prefetchLoaded = prefetchLoaded;
-        loaded = prefetchLoaded + visibleLoaded;
-
+        // Camera feedback is the only input to the paged path. Radial candidates,
+        // placement footprints and layer occupancy are not residency requests.
+        rebuildVisibleQueue();
+        loaded = loadChunksPaged(m_visibleQueue, budget);
+        m_stats.visibleLoaded = loaded;
+        m_stats.prefetchRequested = m_stats.prefetchLoaded = 0;
     }
 
-    m_stats.residentChunks  = static_cast<uint32_t>(m_resident.size());
+    m_stats.residentChunks  = m_pager ? m_pager->arena().stats().slotsInUse
+                                      : static_cast<uint32_t>(m_resident.size());
     m_stats.desiredChunks   = static_cast<uint32_t>(m_desired.size());
     m_stats.pendingLoads    = static_cast<uint32_t>(m_loadQueue.size());
     m_stats.pendingEvicts   = static_cast<uint32_t>(m_evictQueue.size());
@@ -234,8 +218,8 @@ void VoxelStreamer::rebuildDesiredSet(int32_t camCx, int32_t camCy, int32_t camC
     if (gridX <= 0 || gridY <= 0 || gridZ <= 0) return;
 
     const float chunkSizeX = config.getVoxelSizeX() * SVO_PAGE_DIM;
-    const float chunkSizeY = config.getVoxelSizeY() * SVO_PAGE_DIM;
-    const float chunkSizeZ = config.getVoxelSizeZ() * SVO_PAGE_DIM;
+    const float chunkSizeY = config.getVoxelSizeX() * SVO_PAGE_DIM;
+    const float chunkSizeZ = config.getVoxelSizeX() * SVO_PAGE_DIM;
 
     const DirectX::XMFLOAT3 anchor{
         config.worldMin.x + (camCx + 0.5f) * chunkSizeX,
@@ -422,18 +406,6 @@ uint32_t VoxelStreamer::loadChunksPaged(std::vector<ChunkRef>& queue, uint32_t b
 
     m_tickChunks.clear();
     m_tickParams.clear();
-    m_pinnedThisTick.clear();
-
-    struct PinScope {
-        VoxelStreamer* self;
-        ~PinScope() {
-            for (const ChunkRef& ref : self->m_pinnedThisTick) {
-                self->m_pager->unpin(ref.cx, ref.cy, ref.cz);
-            }
-            self->m_pinnedThisTick.clear();
-        }
-    } pinScope{ this };
-
     uint32_t served = 0;
     uint32_t deferred = 0;
     uint32_t residentNow = 0;
@@ -443,7 +415,7 @@ uint32_t VoxelStreamer::loadChunksPaged(std::vector<ChunkRef>& queue, uint32_t b
 
         uint32_t pageIndex = UINT32_MAX;
         const ResidencyStatus st = m_pager->makeResident(
-            ref.cx, ref.cy, ref.cz, pageIndex, m_stream, DensityPager::ResidencyMode::NonBlocking);
+            ref.cx, ref.cy, ref.cz, pageIndex, m_stream);
 
         if (st == ResidencyStatus::ArenaFull) {
             deferred = take - i;
@@ -452,58 +424,12 @@ uint32_t VoxelStreamer::loadChunksPaged(std::vector<ChunkRef>& queue, uint32_t b
 
         ++served;
 
-        if (st == ResidencyStatus::Invalid) continue;
-
-        m_pager->pin(ref.cx, ref.cy, ref.cz);
-        m_pinnedThisTick.push_back(ref);
-
-        m_resident.insert(ref.macroIdx);
+        if (st == ResidencyStatus::Invalid || st == ResidencyStatus::Missing) continue;
         ++residentNow;
-
-        if (st != ResidencyStatus::Cleared) continue;
-
-        RockChunkParams params{};
-        params.cx        = static_cast<uint16_t>(ref.cx);
-        params.cy        = static_cast<uint16_t>(ref.cy);
-        params.cz        = static_cast<uint16_t>(ref.cz);
-        params._pad      = 0;
-        params.pageIndex = pageIndex;
-        params._pad2     = 0;
-
-        m_tickParams.push_back(params);
-        m_tickChunks.push_back(ref);
     }
 
     queue.erase(queue.begin(), queue.begin() + served);
     m_stats.deferredThisTick += deferred;
-
-    const uint32_t chunkCount = static_cast<uint32_t>(m_tickParams.size());
-    if (chunkCount == 0) return residentNow;
-    if (!ensureChunkCapacity(chunkCount)) return residentNow;
-
-    {
-        std::vector<uint32_t> order(chunkCount);
-        for (uint32_t i = 0; i < chunkCount; ++i) order[i] = i;
-
-        std::sort(order.begin(), order.end(), [this](uint32_t a, uint32_t b) {
-            return m_tickChunks[a].macroIdx < m_tickChunks[b].macroIdx;
-        });
-
-        std::vector<RockChunkParams> params(chunkCount);
-        std::vector<ChunkRef>        refs(chunkCount);
-        for (uint32_t i = 0; i < chunkCount; ++i) {
-            params[i] = m_tickParams[order[i]];
-            refs[i]   = m_tickChunks[order[i]];
-        }
-        m_tickParams.swap(params);
-        m_tickChunks.swap(refs);
-    }
-
-    CUDA_CHECK(cuMemcpyHtoDAsync(m_dChunkList, m_tickParams.data(),
-                                 (size_t)chunkCount * sizeof(RockChunkParams), m_stream));
-
-    m_modifiers->stampPlacementsInto(m_dChunkList, m_tickParams, m_tickChunks, m_stream);
-
     return residentNow;
 }
 

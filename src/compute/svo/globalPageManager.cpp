@@ -35,6 +35,7 @@ namespace compute::svo {
         m_svo   = nullptr;
         m_pool  = nullptr;
         m_stats = GlobalPageManagerStats{};
+        resetResidencyStats();
     }
 
     bool GlobalPageManager::registerCascade(uint32_t lod, IPageEvictionVeto* veto,
@@ -93,7 +94,7 @@ namespace compute::svo {
         m_residentView.clear();
         m_residentView.reserve(m_resident.size());
         for (const ResidentPage& page : m_resident) {
-            if (!page.ownerAllowsEviction) continue;
+            if (!page.ownerAllowsEviction || page.visibleFrame == m_budget.frame()) continue;
 
             ResidentPageView v;
             v.key              = page.key;

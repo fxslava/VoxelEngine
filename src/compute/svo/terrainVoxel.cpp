@@ -135,9 +135,14 @@ struct Brush {
         const double r=dab.radius;
         const double t=(dab.square ? (std::max)({std::abs(dx),std::abs(dy),std::abs(dz)}) :
             std::sqrt(dx*dx+dy*dy+dz*dz))/r;
-        if(t>1) return before;
+        // A hard CSG boundary must carry the outside half of its distance band.
+        // Clipping at d=0 leaves full solid one sample beyond a tangent and
+        // changes the normal of the shared Marching Cubes triangle.
+        const bool hardCsg=dab.hardness==1 && (dab.tool==TerrainTool::Add ||
+            dab.tool==TerrainTool::Subtract || dab.tool==TerrainTool::Stamp);
+        if(t>1 && (!hardCsg || (t-1)*r>=2*pitch)) return before;
         double w=std::clamp(std::abs(double(dab.strength)),0.,1.);
-        if(t>dab.hardness) w*=std::pow((1-t)/(1-dab.hardness),std::clamp(double(dab.falloff),.01,16.));
+        if(!hardCsg && t>dab.hardness) w*=std::pow((1-t)/(1-dab.hardness),std::clamp(double(dab.falloff),.01,16.));
         double target=before;
         switch(dab.tool) {
         case TerrainTool::Smooth: target+=sign*(smooth-before); break;
@@ -271,8 +276,10 @@ bool sculptVoxel(TerrainStore& store,const TerrainStroke& stroke,const TerrainSa
         for(int i=0;i<3;++i) {
             if(!std::isfinite(center[i])) return fail("Invalid brush center");
             auto cell=[&](double delta) { return std::floor((center[i]+delta-origin[i])/(32*pitch)); };
-            lo[i]=int(std::clamp(cell(-dab.radius),0.,double(count[i])));
-            hi[i]=int(std::clamp(cell(dab.radius),-1.,double(count[i]-1)));
+            const double extent=dab.radius+(dab.hardness==1 && (dab.tool==TerrainTool::Add ||
+                dab.tool==TerrainTool::Subtract || dab.tool==TerrainTool::Stamp)?2*pitch:0.);
+            lo[i]=int(std::clamp(cell(-extent),0.,double(count[i])));
+            hi[i]=int(std::clamp(cell(extent),-1.,double(count[i]-1)));
         }
         // Smooth needs an immutable six-face frontier. Spill the output of one
         // sweep to an auto-deleted file, then install it into the private journal.
@@ -331,6 +338,9 @@ bool sculptVoxel(TerrainStore& store,const TerrainStroke& stroke,const TerrainSa
                 TerrainStack stack;
                 const auto status=store.read(keyOf(c),stack,true);
                 if(status!=VoxelRead::Ready && status!=VoxelRead::Missing) return fail("Cannot inspect target layers");
+                uint64_t payload=8*sizeof(Samples::Slot)+sizeof(*area)+4*N;
+                for(auto& layer:stack) payload+=layer->bytes.size();
+                progress.scratchPeak=(std::max)(progress.scratchPeak,payload);
                 for(auto& layer:stack) {
                     const auto& d=layer->desc;
                     if((d.kind==TerrainKind::Height && d.layer==stroke.layer) ||
@@ -365,4 +375,3 @@ bool sculptVoxel(TerrainStore& store,const TerrainStroke& stroke,const TerrainSa
     return true;
 }
 } // namespace compute::svo
-

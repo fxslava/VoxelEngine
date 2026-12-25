@@ -4,6 +4,7 @@
 #include <DirectXMath.h>
 #include <entt/entt.hpp>
 #include <functional>
+#include <future>
 #include <memory>
 #include <string>
 #include <vector>
@@ -15,6 +16,12 @@ namespace compute::svo {
 }
 
 namespace editor {
+#ifdef VOXEL_DX12_ONLY
+    inline constexpr bool kProceduralEditor = true;
+#else
+    inline constexpr bool kProceduralEditor = false;
+#endif
+
     class EditorScene {
     public:
         EditorScene();
@@ -26,7 +33,7 @@ namespace editor {
 
         void initialize(core::AssetManager* assetManager, core::MaterialLibrary* materialLibrary);
 
-        void refreshCsgTree();
+        void refreshCsgTree() const;
 
         const compute::svo::CsgTree& csgTree() const { return *csgTreeState; }
 
@@ -115,9 +122,21 @@ namespace editor {
         bool saveToFile(const std::string& path);
         bool loadFromFile(const std::string& path);
 
+#ifdef VOXEL_DX12_ONLY
+        // Scene file IO never shares the live registry with a worker. Open swaps
+        // a validated registry. Save writes a private snapshot of the bounded AST.
+        bool fileBusy() const { return fileTask.valid(); }
+        void beginOpen(const std::string& path);
+        void beginSave(const std::string& path);
+        bool pollFileTask(); // true only when a new scene replaced the old one
+        bool canAddNodes(unsigned count, bool primitive) const;
+#endif
+        const std::string& diagnostic() const { return message; }
+        void dismissDiagnostic() { message.clear(); }
+
         const std::string& currentPath() const { return scenePath; }
         bool isDirty() const { return dirty; }
-        void markDirty() { dirty = true; }
+        void markDirty() { dirty = true; ++editSerial; }
 
         void captureSnapshot();
 
@@ -131,6 +150,20 @@ namespace editor {
 
     private:
         void requestReferencedAssets();
+        void finishLoad(const std::string& path);
+
+#ifdef VOXEL_DX12_ONLY
+        struct FileResult {
+            std::string path;
+            std::string error;
+            std::unique_ptr<entt::registry> loaded;
+        };
+        static FileResult readProcedural(const std::string& path);
+        std::future<FileResult> fileTask;
+        uint64_t fileSerial = 0;
+#endif
+        uint64_t editSerial = 0;
+        std::string message;
 
         entt::registry world;
         core::AssetManager* assets = nullptr;

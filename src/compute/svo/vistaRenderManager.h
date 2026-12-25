@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace compute::render {
@@ -137,6 +138,9 @@ namespace compute::render {
             const float* lodMinDist = nullptr;
             const float* lodMaxDist = nullptr;
             uint32_t minimumLod = 0; // camera coverage floor under mesh pressure
+            // A non-null set restricts refinement to the camera's selected
+            // family paths. Keys use the same LOD0 anchors as the Vista roots.
+            const std::unordered_set<svo::PageKey>* feedbackSplits = nullptr;
         };
 
         void configure(uint32_t gridX, uint32_t gridY, uint32_t gridZ,

@@ -23,6 +23,7 @@
 #include <vector>
 
 namespace compute::svo {
+    inline constexpr uint64_t kMeshGovernorPercent = 85;
     struct VirtualGeometryConfig {
         uint32_t maxChunksPerBatch = 64;
 
@@ -306,10 +307,13 @@ namespace compute::svo {
             m_vista.update(x, y, z);
             if (known && m_vista.cameraChunk(nx, ny, nz) && (ox != nx || oy != ny || oz != nz)) {
                 m_vistaRender.clear();
-                // Reassess the new camera footprint, independently of any
-                // previous scene's or viewpoint's pressure signal.
-                m_pendingMinimum = 0;
-                if (m_minimumLod) {
+                // Crossing a cell boundary during a continuous flight must
+                // not discard a valid cover. A camera cut starts a new sweep.
+                const int cut = int(m_vista.config().halfExtentUnits);
+                if (nx-ox > cut || ox-nx > cut || ny-oy > cut || oy-ny > cut ||
+                    nz-oz > cut || oz-nz > cut) {
+                    m_visibleScratch.clear();
+                    m_pendingMinimum = 0;
                     m_minimumLod = 0;
                     m_vista.setLiveLodMask(m_liveLodMask);
                     m_vista.update(x, y, z);
@@ -659,6 +663,8 @@ namespace compute::svo {
         // coverage itself no longer fits. Regroup complete siblings at
         // the next live level, keeping the original hardware mask intact.
         void reconcileMeshPressure();
+        void selectFeedbackSplits();
+        std::unordered_set<PageKey> m_feedbackSplits;
         uint32_t m_minimumLod = 0;
         uint32_t m_pendingMinimum = 0;
         VistaManager m_vista;

@@ -505,3 +505,39 @@ TEST(VistaRenderTest, CameraRetainsSplitSiblingsAndRegroupsUnderCapacityPressure
     ASSERT_EQ(render.plugs().size(),1u);
     EXPECT_EQ(render.plugs().front().key,makePageKey(0,0,0,1));
 }
+
+TEST(VistaRenderTest, UnderPressureOnlyObservedFamiliesRefineAfterEverySiblingIsReady) {
+    auto render = makeRender(VistaRenderMode::SeamlessResidency);
+    MeshResolution cache;
+    publishAt(cache, 0, 0, 0, 2, blockAt(900));
+    publishAt(cache, 4, 0, 0, 2, blockAt(950));
+    const auto bands = Bands::pinnedTo(0);
+    auto view = viewWith(bands);
+    view.minimumLod = 2;
+    std::unordered_set<compute::svo::PageKey> paths;
+    view.feedbackSplits = &paths;
+    const std::vector<NeededChunk> roots{root(2,0,0,0), root(2,1,0,0)};
+    render.build(roots,cache,view);
+    EXPECT_EQ(issuedBlocks(render), (std::vector<uint32_t>{900,950}));
+    EXPECT_TRUE(render.plugs().empty());
+    paths.insert(makePageKey(0,0,0,2));
+    paths.insert(makePageKey(0,0,0,1));
+    for (unsigned i=0;i<8;++i)
+        publishAt(cache, (i&1)*2, (i>>2)*2, i&2, 1, blockAt(100+i));
+    for (unsigned i=0;i<7;++i)
+        publishAt(cache, i&1, i>>2, (i>>1)&1, 0, blockAt(200+i));
+    render.build(roots,cache,view);
+    EXPECT_EQ(render.stats().holes,0u);
+    EXPECT_EQ(issuedBlocks(render), (std::vector<uint32_t>{100,101,102,103,104,105,106,107,950}));
+    ASSERT_EQ(render.plugs().size(),1u);
+    EXPECT_EQ(render.plugs()[0].key,makePageKey(1,1,1,0));
+    publishAt(cache,1,1,1,0,blockAt(207));
+    render.build(roots,cache,view);
+    EXPECT_EQ(render.stats().holes,0u);
+    EXPECT_EQ(issuedBlocks(render), (std::vector<uint32_t>{101,102,103,104,105,106,107,200,201,202,203,204,205,206,207,950}));
+    EXPECT_TRUE(render.plugs().empty());
+    paths.clear();
+    render.build(roots,cache,view);
+    EXPECT_EQ(issuedBlocks(render), (std::vector<uint32_t>{900,950}));
+    EXPECT_TRUE(render.dependencies().empty());
+}

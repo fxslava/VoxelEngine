@@ -577,6 +577,43 @@ namespace compute::svo {
         m_vistaRender.setOccupancy(std::move(fn));
     }
 
+    void VirtualGeometryManager::selectFeedbackSplits() {
+        // Keep the coarse root even for a visible fine hit. The ordinary
+        // traversal requests siblings and descends only after a complete
+        // level is ready. This list has no access to the page allocator.
+        m_feedbackSplits.clear();
+        std::vector<NeededChunk> hits;
+        hits.reserve(m_visibleScratch.size());
+        for (const auto& visible : m_visibleScratch) {
+            if (!bakeableAt(visible.lod)) continue;
+            uint32_t x, y, z;
+            chunkOf(visible.macroIdx,x,y,z);
+            hits.push_back({makePageKey(x,y,z,visible.lod),distSqTo(x,y,z),false});
+        }
+        // GPU dedup order is not deterministic. Resolve ties by spatial key.
+        std::sort(hits.begin(), hits.end(), [](const auto& a, const auto& b) {
+            return a.distSq != b.distSq ? a.distSq < b.distSq : a.key < b.key;
+        });
+
+        // Under pressure limit optional splits to one normal batch of
+        // complete sibling groups. A path is selected root first.
+        const size_t limit = std::max(1u, m_config.maxChunksPerBatch / 8u);
+        for (const auto& hit : hits) {
+            if (m_feedbackSplits.size() >= limit) break;
+            const auto lod = pageKeyLod(hit.key);
+            const auto x = pageKeyX(hit.key), y = pageKeyY(hit.key), z = pageKeyZ(hit.key);
+            for (auto parent = lod+1; parent < SVO_MAX_LODS; ++parent) {
+                if (!m_vista.holdsUnit(parent,x,y,z)) continue;
+                for (auto l = parent; l > lod && m_feedbackSplits.size() < limit; --l) {
+                    if (!bakeableAt(l-1)) break;
+                    const int mask = -int(coarseGroupSpan(l));
+                    m_feedbackSplits.insert(makePageKey(x & mask,y & mask,z & mask,l));
+                }
+                break;
+            }
+        }
+    }
+
     void VirtualGeometryManager::buildVistaRenderList(float camVoxX, float camVoxY, float camVoxZ,
                                                       const float* lodMinDist,
                                                       const float* lodMaxDist) {
@@ -589,6 +626,11 @@ namespace compute::svo {
         view.lodMinDist = lodMinDist;
         view.lodMaxDist = lodMaxDist;
         view.minimumLod = m_minimumLod;
+        if (m_minimumLod && m_feedbackEnabled &&
+            m_vistaRender.mode() == render::VistaRenderMode::SeamlessResidency) {
+            selectFeedbackSplits();
+            view.feedbackSplits = &m_feedbackSplits;
+        }
 
         m_vistaRender.build(m_vista.needed(), *m_resolution, view);
     }
@@ -664,7 +706,7 @@ namespace compute::svo {
         }
 
         if (m_vistaEnabled) for (const auto key : m_vistaRender.dependencies()) {
-            if (pageKeyLod(key) < m_minimumLod || !bakeableAt(pageKeyLod(key))) continue;
+            if (!bakeableAt(pageKeyLod(key))) continue;
             if (want(key, distSqTo(pageKeyX(key), pageKeyY(key), pageKeyZ(key)), false))
                 ++m_stats.vistaChunks;
         }
@@ -717,8 +759,11 @@ namespace compute::svo {
 
         const render::PingPongMeshCacheStats& vtx = m_ping->stats();
 
-        const uint64_t ceiling =
-            ((uint64_t)vtx.capacityVertices * kFreeSlotHeadroomPercent) / 100ull;
+        // The governor trims to its own ceiling. Counting the gap above
+        // that ceiling as free supply repeatedly buys the very detail the
+        // next sweep deletes. Use the existing eligible victim queue there.
+        const auto percent = m_minimumLod ? kMeshGovernorPercent : kFreeSlotHeadroomPercent;
+        const uint64_t ceiling = (uint64_t(vtx.capacityVertices) * percent) / 100ull;
         if (vtx.activeHead >= ceiling) return;
 
         const uint64_t headroom = ceiling - vtx.activeHead;

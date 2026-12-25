@@ -407,7 +407,7 @@ namespace compute::render {
 
         void enforceGeometryBudget(CUstream stream);
 
-        static constexpr uint64_t kBudgetHeadroomPercent = 85;
+        static constexpr uint64_t kBudgetHeadroomPercent = svo::kMeshGovernorPercent;
 
         float m_lastCamVox[3] = {0.0f, 0.0f, 0.0f};
         float m_lastLodMaxDist[svo::SVO_MAX_LODS] = {0.0f};

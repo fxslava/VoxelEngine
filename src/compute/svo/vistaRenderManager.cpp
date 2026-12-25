@@ -273,7 +273,11 @@ namespace compute::render {
 
         const uint32_t desired = std::max(view.minimumLod, desiredLodFor(lod, unitIdx, view));
 
-        const bool wantsFiner = lod > 0 && desired < lod;
+        bool wantsFiner = lod > 0 && desired < lod;
+        if (view.feedbackSplits && lod > 0) {
+            const auto a = svo::coarseGroupAnchor(unitIdx, lod, m_gridX, m_gridY, m_gridZ);
+            wantsFiner = a.valid && view.feedbackSplits->count(svo::makePageKey(a.cx,a.cy,a.cz,lod));
+        }
 
         if (wantsFiner && depthLeft == 0) ++m_stats.depthCapped;
 
@@ -295,8 +299,10 @@ namespace compute::render {
 
             if (split && m_mode == VistaRenderMode::SeamlessResidency) {
                 for (uint32_t i = 0; i < count && split; ++i) {
+                    // A descendant cannot stand in for a missing child if
+                    // the bounded feedback path stops at that child.
                     split = subtreeResident(children[i].lod, children[i].unitIdx, cache,
-                                            depthLeft - 1u);
+                                            view.feedbackSplits ? 0u : depthLeft - 1u);
                 }
                 if (!split) {
                     ++m_stats.heldCoarse;

@@ -242,6 +242,59 @@ namespace {
         EXPECT_EQ(bytes.front(), 17);
     }
 
+    TEST_F(ProceduralEditor, IncompatibleSceneGridCannotReinterpretEditedDensity) {
+        scene.initialize(nullptr, nullptr);
+        auto edits = editor::editsOf(scene.registry());
+        ASSERT_TRUE(edits);
+        std::array<uint8_t, compute::svo::VoxelDataProvider::pageBytes> bytes{};
+        bytes.fill(113);
+        ASSERT_TRUE(edits->commit({}, bytes.data()));
+        ASSERT_TRUE(scene.saveToFile(path)) << scene.diagnostic();
+        const auto first = editor::editDirectory(path);
+        const auto original = core::SceneSerializer::voxelSettingsOf(scene.registry());
+        for (int i = 0; i != 3; ++i) {
+            auto bad = original;
+            if (i == 0) ++bad.gridY;
+            if (i == 1) bad.worldMin.z += 10;
+            if (i == 2) bad.worldMax.x += 10;
+            core::SceneSerializer::setVoxelSettings(scene.registry(), bad);
+            EXPECT_FALSE(scene.saveToFile(path));
+            EXPECT_EQ(editor::editDirectory(path), first);
+            EXPECT_FALSE(scene.diagnostic().empty());
+        }
+        core::SceneSerializer::setVoxelSettings(scene.registry(), original);
+        auto document = nlohmann::json::parse(std::ifstream(path));
+        document["voxelWorld"]["worldMax"][0] = original.worldMax.x + 10;
+        ASSERT_TRUE(core::SceneSerializer::writeJsonFile(path, document.dump()));
+        EXPECT_FALSE(scene.loadFromFile(path));
+        EXPECT_EQ(editor::editsOf(scene.registry()), edits);
+        ASSERT_EQ(edits->readBlocking({}, bytes.data()), compute::svo::VoxelRead::Ready);
+        EXPECT_EQ(bytes.front(), 113);
+    }
+
+    TEST_F(ProceduralEditor, LegacyEditsAdoptSceneCoordinatesOnFirstSave) {
+        auto settings = core::GlobalVoxelSettings{};
+        settings.worldMin.x -= 125;
+        core::SceneSerializer::setVoxelSettings(scene.registry(), settings);
+        ASSERT_TRUE(core::SceneSerializer::saveToFile(scene.registry(), path));
+        auto legacy = editor::openEdits();
+        ASSERT_TRUE(legacy);
+        std::array<uint8_t, compute::svo::VoxelDataProvider::pageBytes> bytes{};
+        bytes.fill(194);
+        ASSERT_TRUE(legacy->commit({}, bytes.data()));
+        ASSERT_TRUE(editor::saveEdits(legacy, path));
+        legacy->markSaved(legacy->generation());
+        ASSERT_TRUE(scene.loadFromFile(path)) << scene.diagnostic();
+        ASSERT_TRUE(scene.saveToFile(path)) << scene.diagnostic();
+        EXPECT_NE(editor::editDirectory(path), editor::layerRoot(path));
+        auto upgraded = editor::openEdits(path);
+        ASSERT_TRUE(upgraded);
+        EXPECT_FALSE(editor::bindEditGrid(upgraded, core::GlobalVoxelSettings{}));
+        ASSERT_TRUE(editor::bindEditGrid(upgraded, settings));
+        ASSERT_EQ(upgraded->readBlocking({}, bytes.data()), compute::svo::VoxelRead::Ready);
+        EXPECT_EQ(bytes.front(), 194);
+    }
+
     TEST_F(ProceduralEditor, CreationAndDuplicationRespectShaderCapacity) {
         entt::entity last = entt::null;
         for (unsigned i = 0; i < dxcompute::Density::MaxPrimitives; ++i) {

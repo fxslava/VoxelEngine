@@ -37,6 +37,54 @@ namespace {
         }
     };
 
+    TEST_F(VoxelProviderTest, TaggedGridSurvivesCompactionAndRejectsDamage) {
+        const VoxelEditGrid grid{128, 16, 128, -1000, -50, -1000, 0.125f};
+        ASSERT_TRUE(store.open(directory));
+        EXPECT_FALSE(store.bindGrid({}));
+        ASSERT_TRUE(store.bindGrid(grid));
+        ASSERT_TRUE(store.commit(fine, a.data()));
+        auto bad = grid;
+        bad.originX++;
+        EXPECT_FALSE(store.bindGrid(bad));
+        ASSERT_TRUE(store.compact());
+        ASSERT_TRUE(store.close());
+        ASSERT_TRUE(store.open(directory));
+        EXPECT_TRUE(store.bindGrid(grid));
+        EXPECT_FALSE(store.bindGrid(bad));
+        bad = grid;
+        bad.y++;
+        EXPECT_FALSE(store.bindGrid(bad));
+        bad = grid;
+        bad.pitch *= 2;
+        EXPECT_FALSE(store.bindGrid(bad));
+        ASSERT_EQ(store.readBlocking(fine, readback.data()), VoxelRead::Ready);
+        EXPECT_EQ(readback, a);
+        ASSERT_TRUE(store.close());
+        std::fstream file(directory / "edits.vxd", std::ios::in | std::ios::out | std::ios::binary);
+        ASSERT_TRUE(file.seekp(4).put(1));
+        file.close();
+        EXPECT_FALSE(store.open(directory));
+    }
+
+    TEST_F(VoxelProviderTest, UnboundLegacyAdoptsSceneGridOnceAndUpgradesOnSave) {
+        const VoxelEditGrid grid{128, 16, 128, -1000, -50, -1000, 0.125f};
+        auto incompatible = grid;
+        incompatible.pitch *= 3;
+        ASSERT_TRUE(store.open(directory));
+        ASSERT_TRUE(store.commit(fine, a.data()));
+        ASSERT_TRUE(store.close());
+        ASSERT_TRUE(store.openSnapshot(directory, directory / "working"));
+        ASSERT_TRUE(store.bindGrid(grid));
+        EXPECT_FALSE(store.bindGrid(incompatible));
+        ASSERT_TRUE(store.saveTo(directory / "snapshot"));
+        ASSERT_TRUE(store.close());
+        ASSERT_TRUE(store.openSnapshot(directory / "snapshot", directory / "working2"));
+        EXPECT_FALSE(store.bindGrid(incompatible));
+        ASSERT_TRUE(store.bindGrid(grid));
+        ASSERT_EQ(store.readBlocking(fine, readback.data()), VoxelRead::Ready);
+        EXPECT_EQ(readback, a);
+    }
+
     TEST_F(VoxelProviderTest, ExactAddressEvictionReadbackAndReopen) {
         ASSERT_TRUE(store.open(directory, 2, 2));
         EXPECT_EQ(store.read(fine, readback.data()), VoxelRead::Missing);

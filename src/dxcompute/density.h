@@ -1,6 +1,6 @@
 #pragma once
 
-#include "compute/svo/csgTree.h"
+#include "compute/svo/csgSpatialIndex.h"
 #include "dxcompute/rawLayer.h"
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -9,6 +9,13 @@ namespace dxcompute {
     class Density {
     public:
         void initialize(ID3D12Device* device, const std::filesystem::path& scene);
+
+        // Live editing consumes the editor's registry. Nothing here owns entities,
+        // schedules pages or invalidates residency directly.
+        static constexpr unsigned MaxPrimitives = 32, MaxNodes = 128;
+        static std::string unsupportedReason(const entt::registry& scene);
+        void initialize(ID3D12Device* device, const entt::registry& scene);
+        compute::svo::WorldBounds refresh(const entt::registry& scene);
 
         // The caller fences reuse of the upload slot, then orders this UAV
         // before the mesher reads it on the compute queue.
@@ -21,8 +28,13 @@ namespace dxcompute {
         bool occupied(const Page& page) const;
 
     private:
+        void createPipeline(ID3D12Device* device, bool editable);
+        void rebuildIndex();
+
         entt::registry registry_;
         compute::svo::CsgTree tree_;
+        compute::svo::CsgSpatialIndex spatial_;
+        std::string lastError_;
         core::GlobalVoxelSettings settings_{};
         compute::svo::SvoWorldConfig config_{};
         compute::svo::WorldBounds live_, bounds_;

@@ -101,9 +101,7 @@ namespace compute::svo {
         bool     residentBefore = false;
         bool     residentAfter  = false;
 
-        // What the page table held BEFORE the probe forced anything. Under a replay this
-        // is the cache the recorded flight left behind, which is the state a bug has to be
-        // reproduced in; pageState below is what forcing residency turned it into.
+        // Before/after retained for diagnostic clients. A probe cannot change residency.
         uint32_t pageStateBefore = 0;
         uint32_t pageState = 0;
         uint32_t pageIndex = UINT32_MAX;
@@ -405,11 +403,7 @@ namespace compute::svo {
         // while `traceHoles` is on, because the batch outcomes are accumulated there.
         void fillTrace(GeometryTraceFrame& out) const;
 
-        // Hands ONE unit to the mesher, in isolation, and reads its density back.
-        //
-        // Forces the page resident first, on the geometry stream, so the answer is about
-        // the CSG rather than about what the streamer happened to have paged in. Debug
-        // only: it allocates, launches and synchronises inline.
+        // Debug-only readback. An absent unit reports missing without a fault.
         bool probeUnit(uint32_t lod, int32_t ux, int32_t uy, int32_t uz,
                        UnitDensityProbe& out);
 

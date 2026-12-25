@@ -1,6 +1,7 @@
 ﻿
 
 #include <gtest/gtest.h>
+#include <array>
 
 #include "compute/memory/meshBlockAllocator.h"
 #include "compute/svo/virtualGeometryManager.h"
@@ -171,6 +172,27 @@ namespace {
         std::vector<compute::render::ReleasedRun> released;
         resolution.publish(pending, released);
     }
+}
+
+TEST(MeshCacheTemperature, OnlyCameraFeedbackHeatsAPublishedRun) {
+    compute::render::MeshResolution resolution;
+    auto pending = emptyPending(42, 0);
+    pending.lod[0] = fakeRun(12);
+    publishInto(resolution, pending);
+    ASSERT_NE(resolution.find(42), nullptr);
+    EXPECT_EQ(resolution.find(42)->lastUsedTick, 0u);
+    std::array<float, compute::svo::SVO_MAX_LODS> minBands{}, maxBands{};
+    maxBands.fill(10000.0f);
+    resolution.buildDrawLists(0, 0, 0, minBands.data(), maxBands.data());
+    EXPECT_EQ(resolution.find(42)->lastUsedTick, 0u);
+    const uint32_t visible[] = {42};
+    resolution.setVisibleChunks(visible, 1);
+    const auto stamp = resolution.find(42)->lastUsedTick;
+    EXPECT_GT(stamp, 0u);
+    resolution.setVisibleChunks(nullptr, 0);
+    resolution.markStale(42);
+    publishInto(resolution, pending);
+    EXPECT_EQ(resolution.find(42)->lastUsedTick, stamp);
 }
 
 TEST(MeshCacheEmptyMemo, AChunkThatBakedToNothingIsRememberedAtItsGeneration) {

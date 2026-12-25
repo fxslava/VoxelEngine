@@ -1316,7 +1316,7 @@ namespace compute::render {
                  probe.originWorld[0], probe.originWorld[1], probe.originWorld[2],
                  probe.voxelStep, probe.spanMetres, probe.bandMetres);
 
-        LOG_INFO("[UnitProbe]   page {} -> {} (state 0x{:08x} before forcing, 0x{:08x} "
+        LOG_INFO("[UnitProbe]   page {} -> {} (state 0x{:08x} before probe, 0x{:08x} "
                  "after, index {}), density read {}",
                  probe.residentBefore ? "resident" : "MISSING",
                  probe.residentAfter ? "resident" : "STILL MISSING",

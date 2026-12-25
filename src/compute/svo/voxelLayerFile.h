@@ -63,6 +63,12 @@ namespace compute::svo {
 
         static bool write(const VoxelLayer& layer, const std::string& path);
 
+        // Both whole-layer saves and streaming imports use the same wire format.
+        static constexpr uint32_t directoryEntryBytes = 32;
+        static std::vector<uint8_t> encodeHeader(const VoxelLayerFileHeader& header,
+                                                 uint32_t sectorCount);
+        static void appendEntry(std::vector<uint8_t>& bytes, const VoxelLayerFileEntry& entry);
+
         bool open(const std::string& path);
         void close();
 

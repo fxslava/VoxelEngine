@@ -1,7 +1,9 @@
 #include "compute/svo/voxelLayerFile.h"
 
 #include "compute/streaming/packetContainer.h"
+#ifndef VOXEL_DX12_ONLY
 #include "compute/svo/voxelLayer.h"
+#endif
 #include "core/logger.h"
 
 #include <algorithm>
@@ -10,7 +12,7 @@
 
 namespace compute::svo {
     namespace {
-        constexpr uint32_t kDirEntryBytes = 4 + 4 + 8 + 8 + 4 + 4;
+        constexpr uint32_t kDirEntryBytes = VoxelLayerFile::directoryEntryBytes;
 
         void putU32(std::vector<uint8_t>& out, uint32_t v) {
             out.push_back(uint8_t(v & 0xFFu));
@@ -80,6 +82,36 @@ namespace compute::svo {
 
     }
 
+    std::vector<uint8_t> VoxelLayerFile::encodeHeader(const VoxelLayerFileHeader& desc,
+                                                      uint32_t sectorCount) {
+        std::vector<uint8_t> head;
+        head.reserve(kFixedHeaderBytes + desc.name.size());
+        putU32(head, kVoxelLayerMagic);
+        putU32(head, kVoxelLayerVersion);
+        putU32(head, voxelLayerFlagsFor(desc.storage));
+        putU64(head, desc.uuid);
+        putI32(head, desc.order);
+        putU32(head, static_cast<uint32_t>(desc.blend));
+        putF32(head, desc.blendRadius);
+        putU32(head, desc.minCx); putU32(head, desc.minCy); putU32(head, desc.minCz);
+        putU32(head, desc.maxCx); putU32(head, desc.maxCy); putU32(head, desc.maxCz);
+        putU32(head, desc.gridX); putU32(head, desc.gridY); putU32(head, desc.gridZ);
+        putU32(head, static_cast<uint32_t>(desc.name.size()));
+        putU32(head, sectorCount);
+        head.insert(head.end(), desc.name.begin(), desc.name.end());
+        return head;
+    }
+
+    void VoxelLayerFile::appendEntry(std::vector<uint8_t>& bytes, const VoxelLayerFileEntry& e) {
+        putU32(bytes, e.lod);
+        putU32(bytes, e.sectorIndex);
+        putU64(bytes, e.occupancy);
+        putU64(bytes, e.offset);
+        putU32(bytes, e.bytes);
+        putU32(bytes, 0u);
+    }
+
+#ifndef VOXEL_DX12_ONLY
     bool VoxelLayerFile::write(const VoxelLayer& layer, const std::string& path) {
         if (!layer.isReady()) {
             LOG_ERROR("[VoxelLayerFile] Refusing to write '{}': the layer never came up, so "
@@ -95,32 +127,18 @@ namespace compute::svo {
 
         std::sort(keys.begin(), keys.end());
 
-        std::vector<uint8_t> head;
-        head.reserve(kFixedHeaderBytes + desc.name.size() + keys.size() * kDirEntryBytes);
-
-        const VoxelStorageMode storage = store.storageMode() == VoxelStorageMode::Inherit
-                                       ? VoxelStorageMode::Compressed
-                                       : store.storageMode();
-
-        putU32(head, kVoxelLayerMagic);
-        putU32(head, kVoxelLayerVersion);
-        putU32(head, voxelLayerFlagsFor(storage));
-        putU64(head, desc.uuid);
-        putI32(head, desc.order);
-        putU32(head, static_cast<uint32_t>(desc.blend));
-        putF32(head, desc.blendRadius);
-        putU32(head, desc.minCx); putU32(head, desc.minCy); putU32(head, desc.minCz);
-        putU32(head, desc.maxCx); putU32(head, desc.maxCy); putU32(head, desc.maxCz);
-
-        uint32_t gridX = 0, gridY = 0, gridZ = 0;
-        layer.authoredGrid(gridX, gridY, gridZ);
-        putU32(head, gridX); putU32(head, gridY); putU32(head, gridZ);
-
-        putU32(head, static_cast<uint32_t>(desc.name.size()));
-        putU32(head, static_cast<uint32_t>(keys.size()));
-
-        head.insert(head.end(), desc.name.begin(), desc.name.end());
-
+        VoxelLayerFileHeader header;
+        header.uuid = desc.uuid;
+        header.name = desc.name;
+        header.blend = desc.blend;
+        header.blendRadius = desc.blendRadius;
+        header.order = desc.order;
+        header.minCx = desc.minCx; header.minCy = desc.minCy; header.minCz = desc.minCz;
+        header.maxCx = desc.maxCx; header.maxCy = desc.maxCy; header.maxCz = desc.maxCz;
+        layer.authoredGrid(header.gridX, header.gridY, header.gridZ);
+        header.storage = store.storageMode() == VoxelStorageMode::Inherit
+                       ? VoxelStorageMode::Compressed : store.storageMode();
+        const auto head = encodeHeader(header, static_cast<uint32_t>(keys.size()));
         const uint64_t dirOffset = uint64_t(head.size());
         const uint64_t payloadOffset = dirOffset + uint64_t(keys.size()) * kDirEntryBytes;
 
@@ -142,13 +160,9 @@ namespace compute::svo {
                 return false;
             }
 
-            putU32(directory, lod);
-            putU32(directory, sectorIndex);
-            putU64(directory, compute::streaming::containerOccupancy(held->data(), held->size()));
-            putU64(directory, payloadOffset + uint64_t(payload.size()));
-            putU32(directory, static_cast<uint32_t>(held->size()));
-            putU32(directory, 0u);
-
+            appendEntry(directory, { lod, sectorIndex,
+                compute::streaming::containerOccupancy(held->data(), held->size()),
+                payloadOffset + uint64_t(payload.size()), static_cast<uint32_t>(held->size()) });
             payload.insert(payload.end(), held->begin(), held->end());
             ++written;
         }
@@ -194,10 +208,12 @@ namespace compute::svo {
 
         LOG_INFO("[VoxelLayerFile] Wrote '{}': {} sector(s), {:.2f} MiB of {} containers, "
                  "layer '{}' (uuid {:016x}).",
-                 path, written, payload.size() / (1024.0 * 1024.0), toString(storage),
+                 path, written, payload.size() / (1024.0 * 1024.0), toString(header.storage),
                  desc.name, desc.uuid);
         return true;
     }
+
+#endif
 
     bool VoxelLayerFile::open(const std::string& path) {
         close();
@@ -297,7 +313,7 @@ namespace compute::svo {
             if (!dir.ok) break;
 
             if (e.lod >= SVO_MAX_LODS || e.bytes == 0
-                || e.offset + e.bytes > fileBytes) {
+                || e.offset > fileBytes || e.bytes > fileBytes - e.offset) {
                 LOG_ERROR("[VoxelLayerFile] '{}' entry {} names LOD{} sector {} at offset {} "
                           "for {} bytes, which does not fit in {} bytes of file.",
                           path, i, e.lod, e.sectorIndex, e.offset, e.bytes, fileBytes);

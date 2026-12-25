@@ -2,6 +2,10 @@
 
 #include "compute/cudaManager.h"
 #include "compute/svo/bitstreamArena.h"
+#include "compute/svo/autonomousBrushManager.h"
+#include "compute/svo/voxelDataProvider.h"
+#include "compute/svo/densityPager.h"
+#include "compute/streaming/packetContainer.h"
 #include "compute/svo/densityCompositor.h"
 #include "compute/svo/voxelGenerationSource.h"
 #include "compute/svo/voxelLayer.h"
@@ -227,10 +231,23 @@ protected:
         ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
     }
 
+    // Probes in the standalone fixture stand in for explicit renderer pulls.
+    // The streamer fixture has a real demand source and strictly reads its cache.
+    bool demandOnProbe = true;
     uint8_t densityAt(float wx, float wy, float wz, uint32_t lod = 0) {
         const VoxelAddress address = addressOf(config, wx, wy, wz);
 
         compute::svo::PageHandle* page = svo.getPage(address.cx, address.cy, address.cz);
+        if (demandOnProbe) {
+            const auto stream = cuda->getMainStream();
+            if (!page) page = svo.allocPage(address.cx, address.cy, address.cz);
+            if (!page) { ADD_FAILURE() << "probe admission failed"; return 0; }
+            EXPECT_EQ(cuStreamSynchronize(cuda->getAsyncStream()), CUDA_SUCCESS);
+            svo.clearPage(page->pageIndex, 0, stream);
+            EXPECT_TRUE(rocks.regenerateChunk(address.cx, address.cy, address.cz, page->pageIndex, stream));
+            svo.flipPageTables(stream);
+            EXPECT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+        }
         if (!page) return 0u;
 
         const uint32_t dim = compute::svo::SVO_LOD_DIM[lod];
@@ -280,12 +297,13 @@ protected:
             auto& xf = view.get<core::transform>(entity);
             xf.currentMatrix = xf.getMatrix();
 
+            const auto before = svo.getTableVersion();
+            const auto pages = svo.pagesInUse();
             ASSERT_TRUE(rocks.apply(key, view.get<core::VoxelRockComponent>(entity),
                                     xf, cuda->getMainStream()));
 
-            svo.flipPageTables(cuda->getMainStream());
-
-            ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
+            EXPECT_EQ(svo.getTableVersion(), before);
+            EXPECT_EQ(svo.pagesInUse(), pages);
             return;
         }
         FAIL() << "no rock entity carries key " << key;
@@ -533,7 +551,7 @@ TEST_F(EmptyVoxelWorldTest, RockWritesDensityWithNoTerrainBeneathIt) {
     EXPECT_FALSE(isSolidAt(centre.x + 20.0f, centre.y, centre.z))
         << "density outside the rock's radius: the chunk was filled, not stamped";
 
-    EXPECT_GT(svo.pageCount(), 0u) << "the edit materialised no page";
+    EXPECT_GT(svo.pageCount(), 0u) << "the explicit probe admitted no page";
 }
 
 class PagedEditTest : public EmptyVoxelWorldTest {
@@ -575,16 +593,13 @@ protected:
         // what a frame would read rather than whatever happened to be left resident.
         pullChunk = [this](int32_t cx, int32_t cy, int32_t cz) {
             uint32_t page = UINT32_MAX;
-            pager.makeResident(cx, cy, cz, page, cuda->getMainStream(),
-                               compute::svo::DensityPager::ResidencyMode::Forced);
+            pager.makeResident(cx, cy, cz, page, cuda->getMainStream());
             EXPECT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
         };
 
-        rocks.setDensityPager(&pager);
     }
 
     void TearDown() override {
-        rocks.setDensityPager(nullptr);
         pager.setRegenerator(nullptr);
         generation.destroy();
         pager.destroy();
@@ -629,8 +644,7 @@ protected:
 
         uint32_t pageIndex = UINT32_MAX;
         const compute::svo::ResidencyStatus st = pager.makeResident(
-            address.cx, address.cy, address.cz, pageIndex, cuda->getMainStream(),
-            compute::svo::DensityPager::ResidencyMode::Forced);
+            address.cx, address.cy, address.cz, pageIndex, cuda->getMainStream());
 
         if (st == compute::svo::ResidencyStatus::ArenaFull ||
             st == compute::svo::ResidencyStatus::Invalid) {
@@ -696,7 +710,7 @@ TEST_F(PagedEditTest, AnEditTakesNoPageAtAll) {
     EXPECT_EQ(pager.residencyStats().onDemandGrants, grantsBefore)
         << "the rock modifier took " << (pager.residencyStats().onDemandGrants - grantsBefore)
         << " page(s) to write an edit into. It is procedural geometry: it updates the AST, "
-           "marks the chunks non-empty and invalidates, and VoxelGenerationSource produces "
+           "publishes changed keys, and VoxelGenerationSource produces "
            "the density when a puller asks for it.";
 
     std::vector<uint32_t> resident;
@@ -711,9 +725,8 @@ TEST_F(PagedEditTest, AnEditTakesNoPageAtAll) {
     const uint32_t macroIdx = static_cast<uint32_t>(cy) * kGridX * kGridZ
                             + static_cast<uint32_t>(cz) * kGridX
                             + static_cast<uint32_t>(cx);
-    EXPECT_EQ(svo.getHostPageTable()[macroIdx], compute::svo::SVO_PAGE_COMPRESSED)
-        << "the edited chunk does not read as non-empty, so nothing downstream has a reason "
-           "to ask for it and the edit is invisible for ever";
+    EXPECT_FALSE(compute::svo::svoPageIsResident(svo.getHostPageTable()[macroIdx]));
+    EXPECT_TRUE(resident.empty());
 
     EXPECT_TRUE(solidViaPager(centre.x, centre.y, centre.z))
         << "and when something finally does ask, the density is not there";
@@ -728,6 +741,100 @@ TEST_F(PagedEditTest, EditsWorkWithAPoolSmallerThanTheWorld) {
            "VoxelGenerationSource is not reading it back";
     EXPECT_FALSE(solidViaPager(centre.x + 20.0f, centre.y, centre.z))
         << "density outside the radius: the chunk was filled, not stamped";
+}
+
+TEST_F(PagedEditTest, BrushCommitsWithoutCameraDemandAcrossBoundariesAndReloads) {
+    using namespace compute::svo;
+    namespace fs = std::filesystem;
+    const auto path = fs::temp_directory_path() /
+        ("VoxelBrush-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    VoxelDataProvider data;
+    ASSERT_TRUE(data.open(path, 5, 6));
+    pager.setProvider(&data);
+    AutonomousBrushManager brush;
+    AutonomousBrushConfig options{};
+    options.maxScratchChunks = 1;
+    options.cascadeCount = 3;
+    options.maxQueuedDabs = 3;
+    ASSERT_TRUE(brush.initialize(cuda, &svo, &rocks, &data, options));
+    brush.setChunksChangedCallback([this](const std::vector<ChunkRef>& changed) {
+        for (auto c : changed) pager.invalidateChunk(c.cx, c.cy, c.cz);
+    });
+    const auto before = pager.pageManager()->residencyStats();
+    const auto version = svo.getTableVersion();
+    BrushDab dab{};
+    dab.centre = {0, 16, 16};
+    dab.radius = 4;
+    ASSERT_TRUE(brush.beginStroke(brush.boxOf(dab)));
+    ASSERT_TRUE(brush.applyDab(dab));
+    brush.cancelStroke();
+    ASSERT_TRUE(brush.flushPending());
+    EXPECT_EQ(data.generation(), 0u);
+
+    // One large dab exceeds both GPU budgets. The overlapping pair is ordered
+    // while prior writes may still be in the provider's persistence queue.
+    BrushDab large{};
+    large.centre = {-64, 16, 0};
+    large.radius = 24;
+    ASSERT_TRUE(brush.applyDab(large));
+    ASSERT_TRUE(brush.applyDab(dab));
+    auto cut = dab;
+    cut.op = BrushOp::Subtract;
+    cut.radius = 1;
+    ASSERT_TRUE(brush.applyDab(cut));
+    EXPECT_FALSE(brush.applyDab(dab)) << "the queue exceeded its budget";
+    ASSERT_TRUE(brush.flushPending());
+    EXPECT_GT(brush.stats().chunksMutated, arenaSlots());
+    EXPECT_EQ(brush.stats().residentChunks, 1u);
+    EXPECT_GT(brush.stats().evictions, 0u);
+    EXPECT_GT(data.stats().evictions, 0u);
+    EXPECT_EQ(data.stats().dirtyChunks, 0u);
+    EXPECT_EQ(svo.getTableVersion(), version);
+    const auto after = pager.pageManager()->residencyStats();
+    EXPECT_EQ(after.requested, before.requested);
+    EXPECT_EQ(after.granted, before.granted);
+    EXPECT_EQ(after.fundedByEviction, before.fundedByEviction);
+    std::vector<uint32_t> resident;
+    pager.arena().collectResident(resident);
+    EXPECT_TRUE(resident.empty());
+
+    ASSERT_TRUE(data.close());
+    ASSERT_TRUE(brush.reset());
+    ASSERT_TRUE(data.open(path, 5, 6));
+    std::vector<uint8_t> fine(SVO_PAGE_BYTES), parent(SVO_PAGE_BYTES), expected(SVO_PAGE_BYTES);
+    for (int32_t cx : {3, 4}) {
+        VoxelChunkKey key{0, cx, 1, 4};
+        ASSERT_EQ(data.readBlocking(key, fine.data()), VoxelRead::Ready);
+        const uint32_t row = 16 * 1024 + 16 * 32;
+        EXPECT_GT(fine[row + (cx == 3 ? 30 : 2)], kIsoValue);
+        if (cx == 4) EXPECT_LT(fine[row], kIsoValue);
+        for (uint32_t level = 1; level < 3; ++level) {
+            VoxelChunkKey next{level, key.x >> 1, key.y >> 1, key.z >> 1};
+            ASSERT_EQ(data.readBlocking(next, parent.data()), VoxelRead::Ready);
+            expected = parent;
+            VoxelDataProvider::filterChild(key, fine.data(), expected.data());
+            EXPECT_EQ(expected, parent);
+            key = next;
+            fine.swap(parent);
+        }
+    }
+
+    ASSERT_EQ(data.readBlocking({0, 4, 1, 4}, fine.data()), VoxelRead::Ready);
+    EXPECT_TRUE(solidViaPager(2, 16, 16));
+    EXPECT_FALSE(solidViaPager(0, 16, 16));
+    const auto admitted = pager.pageManager()->residencyStats().granted;
+    ASSERT_TRUE(brush.applyDab(dab));
+    ASSERT_TRUE(brush.flushPending());
+    EXPECT_EQ(pager.pageManager()->residencyStats().granted, admitted);
+    EXPECT_FALSE(pagedSolidAt(0, 16, 16)) << "a commit wrote into render density";
+    EXPECT_TRUE(solidViaPager(0, 16, 16)) << "a visible pull did not collect the new version";
+    EXPECT_EQ(pager.pageManager()->residencyStats().granted, admitted);
+    pager.setProvider(nullptr);
+    brush.destroy();
+    ASSERT_TRUE(data.close());
+    std::error_code ec;
+    fs::remove_all(path, ec);
+    EXPECT_FALSE(ec);
 }
 
 class RegeneratedEditTest : public PagedEditTest {
@@ -797,17 +904,14 @@ TEST_F(RegeneratedEditTest, ADiscardedChunkIsRebuiltByteForByte) {
 
     evict(cx, cy, cz);
 
-    // Who the victim order picks is the planner's business and has its own suite.
-    // What this test is about is the rebuild, so make the discard explicit if the
-    // pressure above did not happen to take this chunk.
-    const uint32_t macro = static_cast<uint32_t>(cy) * kGridX * kGridZ
-                         + static_cast<uint32_t>(cz) * kGridX
-                         + static_cast<uint32_t>(cx);
-
-    if (pager.arena().isResident(macro)) pager.invalidateChunk(cx, cy, cz);
-
-    ASSERT_FALSE(pager.arena().isResident(macro))
-        << "nothing was discarded, so the rebuild below is not being tested";
+    // Simulate camera pressure using a full set of distinct keys. A content
+    // invalidation is deliberately insufficient to produce an eviction.
+    const uint32_t macro = uint32_t(cy) * kGridX * kGridZ + uint32_t(cz) * kGridX + cx;
+    std::vector<compute::svo::PageKey> demand;
+    for (uint32_t x = 0; x < kGridX; ++x) demand.push_back(compute::svo::makePageKey(x, 0, 0, 0));
+    std::vector<compute::svo::PageOperation> operations;
+    pager.pageManager()->planResidency(demand, kGridX, operations);
+    ASSERT_FALSE(pager.arena().isResident(macro));
     EXPECT_EQ(pager.stats().encodes, encodesBefore)
         << "procedural density was ENCODED -- the whole point is that it costs no bytes";
 
@@ -919,8 +1023,7 @@ protected:
         // what a frame would read rather than whatever happened to be left resident.
         pullChunk = [this](int32_t cx, int32_t cy, int32_t cz) {
             uint32_t page = UINT32_MAX;
-            pager.makeResident(cx, cy, cz, page, cuda->getMainStream(),
-                               compute::svo::DensityPager::ResidencyMode::Forced);
+            pager.makeResident(cx, cy, cz, page, cuda->getMainStream());
             EXPECT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
         };
     }
@@ -979,8 +1082,7 @@ TEST_F(VoxelizedLayerTest, DeletingALayerRepaintsAndTheCompositorPutsItBack) {
     ASSERT_NE(layer, nullptr);
 
     uint32_t page = UINT32_MAX;
-    ASSERT_NE(pager.makeResident(cx, cy, cz, page, cuda->getMainStream(),
-                                 compute::svo::DensityPager::ResidencyMode::Forced),
+    ASSERT_NE(pager.makeResident(cx, cy, cz, page, cuda->getMainStream()),
               compute::svo::ResidencyStatus::ArenaFull);
 
     compute::svo::SectorEncodeRequest request;
@@ -1005,10 +1107,8 @@ TEST_F(VoxelizedLayerTest, DeletingALayerRepaintsAndTheCompositorPutsItBack) {
     rocks.applyCsgEdits(cuda->getMainStream());
     ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
 
-    EXPECT_FALSE(pager.arena().isResident(macroIdx))
-        << "the repaint left the chunk resident. An edit writes no density now -- it updates "
-           "the AST and invalidates -- so the chunk must be gone from the arena and come back "
-           "only when something pulls it.";
+    EXPECT_TRUE(pager.arena().isResident(macroIdx))
+        << "dirty content must retain the renderer's allocation";
 
     EXPECT_TRUE(solidViaPager(layerAt.x, layerAt.y, layerAt.z))
         << "the pull rebuilt the chunk as air. The layer owns its density and "
@@ -1023,6 +1123,69 @@ TEST_F(VoxelizedLayerTest, DeletingALayerRepaintsAndTheCompositorPutsItBack) {
            "supposed to take its geometry with it -- if this fails, the compositor is "
            "putting back something that has no layer behind it";
 
+}
+
+TEST_F(VoxelizedLayerTest, BrushBuildsOnLiveAndBakedDensityWithoutTouchingRenderCaches) {
+    using namespace compute::svo;
+    namespace fs = std::filesystem;
+    const auto path = fs::temp_directory_path() /
+        ("VoxelBrushLayers-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    addCsgSphere({8, 16, 16}, 4.0f);
+    VoxelLayerDesc desc{};
+    desc.uuid = 0xFEED;
+    desc.minCx = desc.maxCx = 4;
+    desc.minCy = desc.maxCy = 1;
+    desc.minCz = desc.maxCz = 4;
+    desc.storage = VoxelStorageMode::Raw;
+    auto created = std::make_unique<VoxelLayer>();
+    ASSERT_TRUE(created->initialize(cuda, desc, kGridX, kGridY, kGridZ));
+    auto* layer = layers.add(std::move(created));
+    ASSERT_NE(layer, nullptr);
+    const auto index = macroOf(4, 1, 4);
+    const auto sector = layer->space().sectorOf(index);
+    const auto row = 16 * 1024 + 16 * 32;
+    std::vector<uint8_t> bytes(SVO_PAGE_BYTES, 0), raw;
+    bytes[row + 16] = 255;
+    compute::streaming::ContainerChunkView view{};
+    view.data = bytes.data();
+    view.bytes = bytes.size();
+    view.payloadCount = uint16_t(view.bytes / 2);
+    view.slot = layer->space().slotOf(index);
+    ASSERT_EQ(compute::streaming::buildContainer({view}, raw, compute::VOXEL_FORMAT_RAW),
+              compute::streaming::ContainerStatus::Ok);
+    ASSERT_TRUE(layer->store().putSector(0, sector, raw.data(), raw.size(), BitstreamClass::Voxelized));
+    VoxelDataProvider data;
+    ASSERT_TRUE(data.open(path));
+    AutonomousBrushManager brush;
+    ASSERT_TRUE(brush.initialize(cuda, &svo, &rocks, &data));
+    brush.setLayerRegistry(&layers);
+    BrushDab dab{};
+    dab.centre = {24, 16, 16};
+    dab.radius = 3;
+    const auto version = svo.getTableVersion();
+    const auto hits = layer->pool().stats().hits;
+    ASSERT_TRUE(brush.applyDab(dab));
+    ASSERT_TRUE(brush.flushPending());
+    EXPECT_EQ(layer->pool().stats().hits, hits);
+    ASSERT_EQ(data.readBlocking({0, 4, 1, 4}, bytes.data()), VoxelRead::Ready);
+    for (auto x : {8, 16, 24}) EXPECT_GT(bytes[row + x], kIsoValue);
+    ASSERT_TRUE(layer->saveTo((path / "base.vxl").string()));
+    ASSERT_TRUE(data.close());
+    ASSERT_TRUE(brush.reset());
+    ASSERT_TRUE(data.open(path / "second"));
+    ASSERT_TRUE(brush.applyDab(dab));
+    ASSERT_TRUE(brush.flushPending());
+    std::vector<uint8_t> second(SVO_PAGE_BYTES);
+    ASSERT_EQ(data.readBlocking({0, 4, 1, 4}, second.data()), VoxelRead::Ready);
+    EXPECT_EQ(bytes, second);
+    EXPECT_EQ(svo.getTableVersion(), version);
+    EXPECT_EQ(layer->stats().sectorFaults, 0u);
+    brush.destroy();
+    ASSERT_TRUE(data.close());
+    layers.clear();
+    std::error_code ec;
+    fs::remove_all(path, ec);
+    EXPECT_FALSE(ec);
 }
 
 TEST_F(EmptyVoxelWorldTest, RemovingARockRestoresTheChunkToAir) {
@@ -1071,27 +1234,21 @@ TEST_F(EmptyVoxelWorldTest, ClearAllEmptiesEveryPlacement) {
     EXPECT_FALSE(isSolidAt(b.x, b.y, b.z));
 }
 
-TEST_F(EmptyVoxelWorldTest, EmptiedChunksAreReturnedToThePagePool) {
-    const DirectX::XMFLOAT3 centre{ 40.0f, 20.0f, -60.0f };
-
-    const uint64_t key = spawnRock(centre,  8.0f,  99);
+TEST_F(EmptyVoxelWorldTest, EditingAndRemovingWithoutAPagerCannotAcquireOrReleasePages) {
+    const DirectX::XMFLOAT3 centre{40.0f, 20.0f, -60.0f};
+    const uint64_t key = spawnRock(centre, 8.0f, 99);
     dispatch(key);
-
-    const uint32_t occupied = svo.pagesInUse();
-    ASSERT_GT(occupied, 0u) << "precondition: the edit materialised at least one page";
-    EXPECT_EQ(svo.pageCount(), occupied) << "the two ways of counting live pages disagree";
-
-    ASSERT_TRUE(rocks.remove(key, cuda->getMainStream()));
-    ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
-
-    EXPECT_EQ(svo.pagesInUse(), 0u) << "the chunks the rock vacated were not returned to the pool";
-    EXPECT_EQ(svo.pageCount(), 0u)  << "pages were freed but the page map still lists them";
-
-    const uint64_t second = spawnRock(centre,  8.0f,  100);
-    dispatch(second);
-
+    EXPECT_EQ(svo.pagesInUse(), 0u);
     EXPECT_TRUE(isSolidAt(centre.x, centre.y, centre.z));
-    EXPECT_LE(svo.pagesInUse(), occupied) << "reusing a freed index should not have grown the pool";
+    const auto version = svo.getTableVersion();
+    ASSERT_EQ(svo.pagesInUse(), 1u);
+    ASSERT_TRUE(rocks.remove(key, cuda->getMainStream()));
+    EXPECT_EQ(svo.getTableVersion(), version);
+    EXPECT_EQ(svo.pagesInUse(), 1u);
+    demandOnProbe = false;
+    EXPECT_TRUE(isSolidAt(centre.x, centre.y, centre.z)) << "author mutated a resident page";
+    demandOnProbe = true;
+    EXPECT_FALSE(isSolidAt(centre.x, centre.y, centre.z));
 }
 
 TEST_F(EmptyVoxelWorldTest, SvoClearAllZeroesEverythingIncludingUnclaimedDensity) {
@@ -1099,6 +1256,7 @@ TEST_F(EmptyVoxelWorldTest, SvoClearAllZeroesEverythingIncludingUnclaimedDensity
     dispatch(spawnRock(centre,  8.0f,  5));
     ASSERT_TRUE(isSolidAt(centre.x, centre.y, centre.z));
 
+    demandOnProbe = false;
     rocks.forgetPlacements();
     ASSERT_EQ(rocks.placementCount(), 0u);
     ASSERT_TRUE(isSolidAt(centre.x, centre.y, centre.z))
@@ -1119,6 +1277,7 @@ TEST_F(EmptyVoxelWorldTest, SvoClearAllZeroesEverythingIncludingUnclaimedDensity
             << "page table entry " << i << " was not reset";
     }
 
+    demandOnProbe = true;
     dispatch(spawnRock(centre,  8.0f,  6));
     EXPECT_TRUE(isSolidAt(centre.x, centre.y, centre.z))
         << "the world could not be rebuilt after being cleared";
@@ -1132,6 +1291,7 @@ protected:
         EmptyVoxelWorldTest::SetUp();
         if (::testing::Test::IsSkipped()) return;
 
+        demandOnProbe = false;
         ASSERT_TRUE(streamer.initialize(cuda, &svo, &rocks));
 
         compute::svo::VoxelStreamingConfig config;
@@ -1267,6 +1427,7 @@ TEST_F(VoxelStreamerTest, DoesNotMaterialisePagesForEmptySpace) {
 TEST_F(VoxelStreamerTest, EvictedChunksComeBackIdentical) {
     const DirectX::XMFLOAT3 rockAt{ 40.0f, 20.0f, -60.0f };
     dispatch(spawnRock(rockAt,  8.0f,  33));
+    tick(rockAt);
 
     ASSERT_TRUE(isSolidAt(rockAt.x, rockAt.y, rockAt.z)) << "precondition: the rock is in the world";
     const uint8_t densityBefore = densityAt(rockAt.x, rockAt.y, rockAt.z);
@@ -1294,6 +1455,7 @@ TEST_F(VoxelStreamerTest, EvictedChunksComeBackIdentical) {
 TEST_F(VoxelStreamerTest, AnEvictedCsgNodeComesBackIdentical) {
     const DirectX::XMFLOAT3 sphereAt{ 40.0f, 20.0f, -60.0f };
     addCsgSphere(sphereAt,  10.0f);
+    tick(sphereAt);
 
     ASSERT_TRUE(isSolidAt(sphereAt.x, sphereAt.y, sphereAt.z))
         << "precondition: the CSG node never reached the density pool";

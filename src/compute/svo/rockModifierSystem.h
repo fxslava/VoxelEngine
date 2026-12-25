@@ -5,7 +5,6 @@
 #include "compute/svo/caveModifier.h"
 #include "compute/svo/rockContracts.h"
 #include "compute/svo/csgEvaluator.h"
-#include "compute/svo/densityPager.h"
 #include "compute/svo/rockModifier.h"
 #include "compute/svo/sphereContracts.h"
 #include "compute/svo/sphereModifier.h"
@@ -59,9 +58,6 @@ namespace compute::svo {
         void setCompositor(DensityCompositor* compositor) { m_compositor = compositor; }
         DensityCompositor* compositor() const { return m_compositor; }
 
-        void setDensityPager(DensityPager* pager) { m_pager = pager; }
-        DensityPager* densityPager() const { return m_pager; }
-
         bool apply(RockKey key, const core::VoxelRockComponent& rock,
                    const core::transform& xf, CUstream stream);
 
@@ -77,6 +73,7 @@ namespace compute::svo {
 
         void forgetPlacements();
 
+        // Called only by the camera-driven generation path with its selected pages.
         void stampPlacementsInto(CUdeviceptr dChunkList,
                                  const std::vector<RockChunkParams>& chunkParams,
                                  const std::vector<ChunkRef>& chunks, CUstream stream,
@@ -148,28 +145,18 @@ namespace compute::svo {
 
         bool applyResolved(RockKey key, Placement&& incoming, CUstream stream);
 
-        bool publishEdit(const std::vector<ChunkRef>& affected, CUstream stream);
+        friend class AutonomousBrushManager;
 
-        bool ensureCapacity(uint32_t count);
+        // Explicit target is required. The brush passes its private storage and
+        // evaluator, the renderer its own. Only the immutable placement data is shared.
+        bool stampSource(CsgEvaluator& evaluator, const CsgEvaluator::CsgFillTarget& target,
+                         CUdeviceptr dChunkList, const std::vector<RockChunkParams>& params,
+                         const std::vector<ChunkRef>& chunks, CUstream stream,
+                         std::vector<size_t>& stackOrder) const;
 
-        size_t materialise(const std::vector<ChunkRef>& chunks, size_t first,
-                           std::vector<RockChunkParams>& outParams,
-                           std::vector<ChunkRef>& outKept,
-                           bool& outAllocatedPages,
-                           CUstream stream);
-
-        bool applyEditBatch(const std::vector<ChunkRef>& affected, size_t first,
-                            size_t& outConsumed, CUstream stream);
-
-        void fenceAgainstPageClears(bool pagesAllocated);
+        bool publishEdit(const std::vector<ChunkRef>& affected);
 
         void regenerateMips(CUdeviceptr dChunkList, uint32_t chunkCount, CUstream stream);
-
-        bool restoreBaseField(uint32_t chunkCount, CUstream stream);
-
-        bool rebuildAndRestamp(const std::vector<ChunkRef>& affected, CUstream stream);
-
-        void releaseEmptiedChunks(const std::vector<ChunkRef>& affected, CUstream stream);
 
         Placement*       findPlacement(RockKey key);
         const Placement* findPlacement(RockKey key) const;
@@ -189,27 +176,17 @@ namespace compute::svo {
 
         ChunksChangedFn              m_onChunksChanged;
 
-        DensityPager* m_pager = nullptr;
+        uint64_t m_contentVersion = 0;
         DensityCompositor*  m_compositor = nullptr;
-
-        std::vector<RockChunkParams> m_chunkParams;
-
-        std::vector<ChunkRef> m_chunkRefs;
 
         std::vector<RockChunkParams> m_regenParams;
         std::vector<ChunkRef>        m_regenChunks;
         CUdeviceptr                  m_dRegenChunk = 0;
-
-        std::vector<ChunkRef>        m_treeCoverage;
 
         CsgEvaluator m_csg;
 
         std::vector<size_t>          m_stackOrder;
 
         uint32_t m_lastChunkCount = 0;
-
-        CUdeviceptr m_dChunkList = 0;
-        uint32_t    m_capacity   = 0;
     };
-
 }

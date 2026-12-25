@@ -15,6 +15,14 @@ namespace compute::svo {
         bool initialize(CudaManager* cuda, SvoManager* svo);
         void destroy();
 
+        // Preallocate private single-page evaluator scratch outside the frame loop.
+        bool reserveSinglePage();
+        size_t allocatedBytes() const {
+            return size_t(m_chunkCapacity) * sizeof(RockChunkParams) + m_programCapacity
+                 + (m_dPieceChunk ? sizeof(RockChunkParams) : 0)
+                 + (m_dPieceProgram ? sizeof(CsgProgram) : 0);
+        }
+
         bool isReady() const { return m_cuda != nullptr && m_svo != nullptr; }
 
         void setTree(const entt::registry& registry, const CsgTreeContext& context);
@@ -57,6 +65,10 @@ namespace compute::svo {
             uint32_t lod = 0;
 
             uint64_t onlyLayerUuid = 0;
+
+            // Borrowed only for synchronous CPU compilation. GPU submissions keep
+            // their evaluator's private program buffers and no scene pointers.
+            const CsgTree* sourceTree = nullptr;
         };
 
         DispatchStats evaluateInto(const std::vector<RockChunkParams>& chunkParams,

@@ -1,0 +1,28 @@
+# Wave 3 brush and modifier audit
+
+References in the inventory are against b6d18c6. The roadmap described a forced brush implementation that had already changed in the code.
+
+| Baseline source | Violation or boundary | Resolution |
+| --- | --- | --- |
+| src/compute/svo/autonomousBrushManager.h 54–77, 120–178, 197–229 | Header-only proposal included resident-page reads, page IDs, render mesh/cache and budget references, injection into fine and coarse pages and legacy mip rebuilds. No runtime implementation existed. | Replaced the proposed API with a private GPU cache, asynchronous queue and versioned provider publication. No render page lookup, direct injection, mesh handoff, eviction selection or pin. |
+| src/compute/svo/rockModifierSystem.cpp 368–384, 812–874 | CSG changes, all placements, moves, removals and clear-all converged on rebuildAndRestamp. | Every mutation updates procedural state and emits content keys through publishEdit. The callback has no render grant or GPU handle. |
+| Same file 286–346, 568–621, 641–721 | Without a pager, materialise acquired render pages, waited on the unrelated clear stream, flushed the render table, cleared and restored density, stamped the page and its mips, composited layers, synchronized and freed emptied pages. | Entire fallback removed. The path is identical with or without a pager. |
+| Same file 623–640 | With a pager, publishEdit still stamped the render page table and flushed it to the GPU. | Removed the table write, flush and pager dependency. Camera-side visibility and the source coverage oracle must discover new data. |
+| Same file 348–366, 386–530, src/compute/svo/voxelGenerationSource.cpp 60–95 | Generation and mip helpers write renderer-selected pages. | Kept exclusively for consumer-initiated rendering. The common stampSource requires an explicit destination. The brush passes only private scratch, chunk list, evaluator and order vector. It borrows the procedural tree for CPU compilation only. |
+| src/compute/svo/bitstreamArena.cpp 296–310 and sectorBitstreamStore.cpp 156–175 | getSector obtains the shared arena view and can update warm eviction order. | In-memory world sources use copyDurable, which rejects warm data. File-backed sources read the indexed extent asynchronously through a separate file handle. The brush owns its decoder, transfer buffer and staging events. |
+| tests/suites/test_editor_rock_world.cpp 230–254, 575–587, 688–718, 797–813, 1005–1014, 1074–1095 | Several tests demanded eager materialization, forced residency, table writes or immediate eviction upon invalidation. | Added explicit renderer probes, retained stale render page checks, ordinary demand and pressure through the planner. Added GPU brush, raw layer and procedural composition tests. |
+
+## Publication and bounded work
+
+The scene thread serializes input and calls update. Open strokes stage dabs until endStroke. Cancellation before end discards the staged commands. A standalone dab is independently submitted. The queue holds at most 128 commands by default, including staged dabs. A brush box is a cursor, so its volume does not set memory use. Refusal leaves the dab with the producer.
+
+One transaction owns a fine page and its ancestor chain. Each exact key comes from an edit-revision-checked GPU LRU hit, provider RAM or asynchronous disk read, or explicit procedural and baked regeneration on a missing record. Pending data never becomes air. GPU copies, layer decoding and mutation run on the brush nonblocking stream. A completion event protects pinned staging. Unchanged bytes skip publication. Each parent receives the box-filtered child octant, preserving the rest. commitBatch publishes every level together. Source-version changes or provider conflicts discard the unpublished result and replay the cursor. Queue pressure keeps the unpublished result until accepted. The dirty notification follows publication.
+
+Defaults reserve 256 GPU LRU pages, up to 11 transaction pages, one layer page, one CSG evaluator, a private decoder with 8 MiB transfer scratch and a 16 MiB pinned ring, and at most one 8 MiB sector file read. At most four complete chunks retire per update. The provider needs at least one full chain of RAM and queue capacity. The GPU LRU only evicts committed copies. The provider owns persistence. Call flushPending at save, reset or shutdown, inspect the return value, and call reset after switching provider worlds. Shutdown cancels an unsubmitted stroke. An unsuccessful save keeps pending work and reports failure. A forced teardown after failure logs cancellation of uncommitted commands.
+
+## Limits and gate
+
+- CUDA supports additive and subtractive density and plane flattening. Smooth and material paint reject submission. The engine's density storage has no material channel. The GPU path is C++ syntax-checked only without a CUDA runtime and board.
+- Commits are atomic per fine chunk plus ancestor chain. A large stroke appears incrementally. Already submitted commands run in order. Cancellation is available before submission.
+- This is a baked override of a composed page. Later procedural changes below a committed override require explicit re-composition to alter that page. Cross-thread edits to scene registries still require serialization on the scene thread. Versioned provider readers may run concurrently.
+- Remaining work includes GPU timing under saturated uploads, runtime validation of the PTX, quality checks for coarse-to-fine transitions and the DX12 authoring integration gate. The GPU fixtures in PagedEditTest and VoxelizedLayerTest are required before release.

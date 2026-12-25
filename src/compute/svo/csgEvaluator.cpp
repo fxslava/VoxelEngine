@@ -12,6 +12,12 @@ bool CsgEvaluator::initialize(CudaManager* cuda, SvoManager* svo) {
     return isReady();
 }
 
+bool CsgEvaluator::reserveSinglePage() {
+    return isReady() && ensureChunkCapacity(1) && ensureProgramCapacity(sizeof(CsgProgram))
+        && (m_dPieceChunk || cuMemAlloc(&m_dPieceChunk, sizeof(RockChunkParams)) == CUDA_SUCCESS)
+        && (m_dPieceProgram || cuMemAlloc(&m_dPieceProgram, sizeof(CsgProgram)) == CUDA_SUCCESS);
+}
+
 void CsgEvaluator::destroy() {
     if (m_dChunkList) {
         CUDA_CHECK(cuMemFree(m_dChunkList));
@@ -144,7 +150,8 @@ CsgEvaluator::DispatchStats CsgEvaluator::evaluateInto(
             ? csgChunkQueryBounds(config, ref.cx, ref.cy, ref.cz)
             : csgCoarseQueryBounds(config, ref.cx, ref.cy, ref.cz, fillLod);
 
-        const CsgProgramBuild build = compileCsgProgram(m_tree, query, target.onlyLayerUuid);
+        const CsgProgramBuild build = compileCsgProgram(
+            target.sourceTree ? *target.sourceTree : m_tree, query, target.onlyLayerUuid);
 
         // An overflow is NOT an empty box -- it is a box too full to describe in one
         // program. It sets isBaseOnly because there is nothing runnable to hand the
@@ -262,7 +269,8 @@ void CsgEvaluator::evaluateSubdivided(const RockChunkParams& params, const Chunk
     page.originWorld[1] = config.worldMin.y + (float)ref.cy * fillDim * fillStep;
     page.originWorld[2] = config.worldMin.z + (float)ref.cz * fillDim * fillStep;
 
-    const uint32_t pieces = compileCsgPageProgram(m_tree, page, target.onlyLayerUuid,
+    const uint32_t pieces = compileCsgPageProgram(
+        target.sourceTree ? *target.sourceTree : m_tree, page, target.onlyLayerUuid,
                                                   kMaxPiecesPerChunk, m_pieces);
     if (pieces == 0) {
         ++stats.skipped;

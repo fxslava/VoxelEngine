@@ -99,3 +99,31 @@ extern "C" __global__ void rock_apply_kernel(
                            params.blendRadius, params.bandMetres);
     }
 }
+
+// One thread owns one density byte. Coordinates use the same integer sample
+// lattice as the CSG kernels, including the first voxel across a chunk edge.
+extern "C" __global__ void brush_density_kernel(
+    uint8_t* page, uint32_t* changed, uint32_t op, uint32_t cx, uint32_t cy, uint32_t cz,
+    float minX, float minY, float minZ, float step, float band,
+    float x, float y, float z, float radius, float strength,
+    float nx, float ny, float nz, float planeOffset)
+{
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 32768u) return;
+    const float wx = minX + float(cx * 32u + (i & 31u)) * step;
+    const float wy = minY + float(cy * 32u + (i >> 10u)) * step;
+    const float wz = minZ + float(cz * 32u + ((i >> 5u) & 31u)) * step;
+    const float dx = wx - x, dy = wy - y, dz = wz - z;
+    const float d = sqrtf(dx * dx + dy * dy + dz * dz) - radius;
+    const uint8_t before = page[i];
+    uint8_t after;
+    if (op == 3u) {
+        if (d > 0) return;
+        after = densityQuantise(nx * wx + ny * wy + nz * wz - planeOffset, band);
+    } else {
+        if (d > band) return;
+        after = densityCsgCombine(before, d, op, 0.0f, band);
+    }
+    page[i] = uint8_t(float(before) + strength * (float(after) - float(before)) + 0.5f);
+    if (page[i] != before) atomicExch(changed, 1u);
+}

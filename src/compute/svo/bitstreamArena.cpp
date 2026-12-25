@@ -310,6 +310,15 @@ const std::vector<uint8_t>* BitstreamArena::get(uint32_t macroIdx) const {
     return &m_view;
 }
 
+bool BitstreamArena::copyDurable(uint32_t key, std::vector<uint8_t>& out) const {
+    const auto it = m_entries.find(key);
+    if (it == m_entries.end() || it->second.cls == BitstreamClass::Warm) return false;
+    const auto& entry = it->second;
+    const auto* start = blockPtr(m_classes[entry.sizeClass], entry.block);
+    out.assign(start, start + entry.bytes);
+    return true;
+}
+
 bool BitstreamArena::has(uint32_t macroIdx) const {
     return m_entries.find(macroIdx) != m_entries.end();
 }

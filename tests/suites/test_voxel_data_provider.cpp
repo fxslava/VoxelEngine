@@ -183,6 +183,22 @@ namespace {
         EXPECT_EQ(readback, a);
     }
 
+
+    TEST_F(VoxelProviderTest, SaveAsRecoversIfOriginalDiskStopsAcceptingWrites) {
+        ASSERT_TRUE(store.open(directory, 2, 1));
+        const auto journal = directory / "edits.vxd";
+        fs::rename(journal, directory / "held");
+        ASSERT_TRUE(store.commit(fine, b.data()));
+        EXPECT_FALSE(store.flush());
+        EXPECT_FALSE(store.saveTo(directory));
+        const auto recovery = directory / "spare";
+        ASSERT_TRUE(store.saveTo(recovery));
+        ASSERT_TRUE(store.close());
+        ASSERT_TRUE(store.open(recovery));
+        ASSERT_EQ(store.readBlocking(fine, readback.data()), VoxelRead::Ready);
+        EXPECT_EQ(readback, b);
+    }
+
     TEST_F(VoxelProviderTest, FilterAllOctantsThenReadEveryCascadeAfterEviction) {
         ASSERT_TRUE(store.open(directory, 1, 2));
         a.fill(0);

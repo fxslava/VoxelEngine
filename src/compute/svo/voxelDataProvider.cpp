@@ -9,6 +9,7 @@
 #include <deque>
 #include <limits>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -178,9 +179,11 @@ namespace compute::svo {
 
         // Reads and writes here are lifecycle operations on worker threads. Keep one
         // page in flight regardless of scene size and never replace a good save on error.
-        bool snapshot(const fs::path& source, const fs::path& target, const Index& index) {
+        template<class Cache>
+        bool snapshot(const fs::path& source, const fs::path& target, const Index& index,
+                      const Cache& cache, bool drained) {
             std::error_code ec;
-            if (fs::equivalent(source, target, ec) && !ec) return true;
+            if (source == target || (fs::equivalent(source, target, ec) && !ec)) return drained;
             fs::create_directories(target.parent_path(), ec);
             if (ec) return false;
             auto tmp = target;
@@ -189,13 +192,18 @@ namespace compute::svo {
             if (ec) return false;
             auto in = openFile(source, false);
             auto out = openFile(tmp, true);
-            if (!in || !out) return false;
+            if (!out) return false;
             Page page;
             for (const auto& pair : index) {
                 const auto& loc = pair.second;
-                if (!load(in.get(), pair.first, loc, page)
-                    || !put(out.get(), Transaction{magic, 1, loc.revision})
-                    || !put(out.get(), Record{pair.first, loc.checksum})
+
+                // A failed journal write leaves the dirty pages resident. Save As
+                // can still recover on a different volume without a successful retry.
+                auto held = cache.find(pair.first);
+                if (held != cache.end()) page = *held->second.page;
+                else if (!load(in.get(), pair.first, loc, page)) return false;
+                if (!put(out.get(), Transaction{magic, 1, loc.revision})
+                    || !put(out.get(), Record{pair.first, checksum(pair.first, loc.revision, page)})
                     || !put(out.get(), page) || !put(out.get(), footer ^ loc.revision)) return false;
             }
             if (!sync(out)) return false;
@@ -221,6 +229,7 @@ namespace compute::svo {
         std::deque<Job> jobs;
         size_t capacity = 0, depth = 0, keyLimit = 0;
         uint64_t version = 0, tick = 0, end = 0;
+        uint64_t recovered = 0, session = 0;
         bool active = false, barrier = false, writeError = false;
         VoxelProviderStats stats;
 
@@ -392,13 +401,19 @@ namespace compute::svo {
     VoxelDataProvider::VoxelDataProvider() : m(std::make_unique<Impl>()) {}
 
     VoxelDataProvider::~VoxelDataProvider() {
-        // Shutdown callers must check close() and keep the provider alive on failure.
-        // Never silently free the only remaining copy if the owner violates that contract.
-        if (!close()) {
-            std::fputs("Voxel data write failed during destruction. Unsaved edits remain in RAM.\n",
-                       stderr);
-            std::terminate();
+
+        if (close()) return;
+        // Last resort when a scene owner destroys a provider after a failed close.
+        // Never silently release the only copy of a dirty page.
+        std::error_code ec;
+        const auto recovery = fs::temp_directory_path(ec)
+            / ("voxel-recovery-" + std::to_string(Clock::now().time_since_epoch().count()));
+        if (!ec && fs::create_directory(recovery, ec) && saveTo(recovery) && close()) {
+            std::fprintf(stderr, "Recovered unsaved voxel edits in %s\n", recovery.string().c_str());
+            return;
         }
+        std::fputs("Voxel data journal and emergency snapshot both failed.\n", stderr);
+        std::terminate();
     }
 
     bool VoxelDataProvider::open(const fs::path& directory, size_t ramChunks,
@@ -424,6 +439,8 @@ namespace compute::svo {
         m->keyLimit = maxKeys;
         m->stats = {};
         m->active = true;
+        ++m->session;
+        m->recovered = 0;
         m->worker = std::thread([this]{ m->run(); });
         return true;
     }
@@ -452,12 +469,12 @@ namespace compute::svo {
         std::lock_guard lifecycle(m->lifecycle);
         std::unique_lock lock(m->mutex);
         if (!m->active || directory.empty()) return false;
-        bool ok = m->drain(lock);
-        if (ok) {
-            lock.unlock();
-            ok = snapshot(m->path, directory / journalName, m->index);
-            lock.lock();
-        }
+
+        const bool drained = m->drain(lock);
+        lock.unlock();
+        const bool ok = snapshot(m->path, directory / journalName, m->index, m->cache, drained);
+        lock.lock();
+        if (ok && !drained) m->recovered = m->version;
         m->resume();
         return ok;
     }
@@ -467,12 +484,16 @@ namespace compute::svo {
         std::unique_lock lock(m->mutex);
         if (!m->active) return true;
         bool ok = m->drain(lock);
+        if (!ok && m->recovered == m->version && m->recovered != 0) ok = true;
         if (ok) m->active = false;
         m->resume();
         if (!ok) return false;
         lock.unlock();
         m->worker.join();
         lock.lock();
+        m->jobs.clear();
+        m->writeError = false;
+        m->stats.dirtyChunks = m->stats.queueDepth = 0;
         m->cache.clear();
         m->index.clear();
         m->version = 0;
@@ -486,7 +507,9 @@ namespace compute::svo {
 
     VoxelRead VoxelDataProvider::readBlocking(VoxelChunkKey key, void* dst, uint64_t* rev) {
         std::unique_lock lock(m->mutex);
+        const auto session = m->session;
         while (true) {
+            if (session != m->session) return VoxelRead::Failed;
             auto result = m->fetch(key, dst, rev);
             if (result != VoxelRead::Pending) return result;
             m->cv.wait(lock);
@@ -514,7 +537,9 @@ namespace compute::svo {
     bool VoxelDataProvider::commitBlocking(VoxelChunkKey key, const void* bytes) {
         std::unique_lock lock(m->mutex);
         const VoxelEdit edit{key, bytes, 0};
+        const auto session = m->session;
         while (true) {
+            if (session != m->session) return false;
             auto result = m->publish(&edit, 1, false);
             if (result != Impl::Admission::Retry) return result == Impl::Admission::Accepted;
             ++m->stats.backpressure;
@@ -567,4 +592,3 @@ namespace compute::svo {
         }
     }
 }
-

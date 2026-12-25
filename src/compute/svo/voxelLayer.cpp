@@ -120,7 +120,7 @@ namespace compute::svo {
 
         VoxelLayer* self = this;
         m_cache.setSectorFaultHandler([self](uint32_t lod, uint32_t sectorIndex) {
-            return self->ensureSectorResident(lod, sectorIndex);
+            return self->requestSectorResident(lod, sectorIndex);
         });
 
         return true;

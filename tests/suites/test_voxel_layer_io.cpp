@@ -9,7 +9,9 @@
 #include "compute/streaming/packetContainer.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -270,6 +272,15 @@ TEST_F(VoxelLayerIoTest, ALayerSurvivesASaveAndAReload) {
 
     reopened->desc().blend = core::VoxelBlendMode::Union;
     ASSERT_NE(layers.add(std::move(reopened)), nullptr);
+
+
+    // The production grant now preflights layer data. Exercise the same read
+    // explicitly in this fixture, which owns a standalone pager.
+    const auto home = macroOf(1, 0, 0);
+    ASSERT_FALSE(layers.requestLayersFor(1, 0, 0, home));
+    for (int i = 0; i < 5000 && !layers.requestLayersFor(1, 0, 0, home); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_TRUE(layers.requestLayersFor(1, 0, 0, home));
 
     forceOut(1, 0, 0);
     ASSERT_FALSE(pager.arena().isResident(macroOf(1, 0, 0)));

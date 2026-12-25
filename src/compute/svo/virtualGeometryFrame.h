@@ -24,6 +24,8 @@ namespace compute::svo {
         float   distSq = 0.0f;
 
         bool guaranteed = false;
+        // The current run stays drawable until its replacement has been published.
+        bool refresh = false;
     };
 
     struct EvictionCandidate {
@@ -52,6 +54,7 @@ namespace compute::svo {
         virtual ~IGeometryLedger() = default;
 
         virtual bool isResident(PageKey key) const = 0;
+        virtual bool needsRefresh(PageKey) const { return false; }
 
         virtual void collectResidentPages(std::vector<ResidentPageView>& out) const = 0;
     };

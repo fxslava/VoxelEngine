@@ -33,10 +33,8 @@ namespace compute::render {
         record.generation = pending.generation;
         record.state      = ChunkMeshState::Resident;
 
-        // As warm as anything drawn this frame. A record published at zero would be the
-        // coldest thing in the pool until the next draw walk, so a bake landing into a full
-        // cache would be swept before it was ever drawn -- publish, evict, re-request.
-        record.lastUsedTick = m_drawEpoch;
+        // Publishing a replacement does not make it warmer. Only a camera draw
+        // advances lastUsedTick, including draws through a coarse fallback.
 
         if (!record.hasGeometry()) {
             m_records.erase(pending.macroIdx);

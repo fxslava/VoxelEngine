@@ -300,6 +300,7 @@ namespace compute::svo {
         void setViewerPosition(float x, float y, float z) {
             m_viewerX = x; m_viewerY = y; m_viewerZ = z;
             m_hasViewer = true;
+            m_vista.setProvider(m_pager ? m_pager->provider() : nullptr);
             m_vista.update(x, y, z);
         }
 
@@ -308,6 +309,7 @@ namespace compute::svo {
 
         void setDensityPager(DensityPager* pager) {
             m_pager = pager;
+            m_vista.setProvider(pager ? pager->provider() : nullptr);
             if (pager && !m_pages) m_pages = pager->pageManager();
         }
         DensityPager* densityPager() const { return m_pager; }
@@ -423,6 +425,7 @@ namespace compute::svo {
         const VirtualGeometryStats& stats() const { return m_stats; }
 
         bool isResident(PageKey key) const override;
+        bool needsRefresh(PageKey key) const override;
 
         void collectResidentPages(std::vector<ResidentPageView>& out) const override;
 
@@ -452,11 +455,16 @@ namespace compute::svo {
             // stamping the publish-time generation would file "measured empty" against
             // content the estimate never saw.
             uint64_t generation = 0;
+            uint64_t contentRevision = 0;
 
             render::PendingMesh pending;
         };
 
         void buildNeeded();
+        uint64_t contentRevision(PageKey key) const;
+        bool changedSinceBake(PageKey key) const;
+        std::unordered_map<PageKey, uint64_t> m_bakedRevisions;
+        std::unordered_set<PageKey> m_densityPending;
 
         void collectFreeSlots();
 
@@ -511,7 +519,7 @@ namespace compute::svo {
         // dispatch runs at the end of applyOperations(), on m_stream, which is the same
         // stream Phase 4 meshes on and is ordered ahead of it -- so no consumer can observe
         // the gap. Anything that wants to read a page SOONER than that must use the
-        // immediate makeResident() instead; probeUnit() does exactly that.
+        // immediate makeResident() instead. Diagnostic probes only inspect current slots.
         // THE HALO gatherResidencyNeighbourhood() ASKS FOR: the 2x2x2 corner block plus the
         // three low faces. It sizes the batch's worst case, so it is spelled once here and
         // the gather is asserted against it rather than the two drifting apart.

@@ -903,3 +903,36 @@ TEST(VirtualGeometryFrameTest, ABlockLargerThanTheCacheStallsAtSupplyRatherThanT
     EXPECT_EQ(cache.admitted.size(), 40u);
     EXPECT_TRUE(cache.evicted.empty());
 }
+
+TEST(VirtualGeometryFrameIsolation, ReplacementIsVisibilityGatedAndNeverBorrowsAVictim) {
+    class RevisionLedger final : public FakeLedger {
+    public:
+        PageKey stale = kInvalidPageKey;
+        bool needsRefresh(PageKey key) const override { return key == stale; }
+    } ledger;
+    const auto visible = key(3, 0, 0, 0);
+    const auto other = key(4, 0, 0, 0);
+    ledger.add(visible, 0);
+    ledger.add(other, 1);
+    VirtualGeometryFrame frame;
+    ledger.stale = other;
+    frame.phase1({{visible, 0.0f}}, ledger);
+    EXPECT_EQ(frame.phase2({}, 1), 0u);
+    EXPECT_TRUE(frame.additions().empty());
+
+    ledger.stale = visible;
+    frame.phase1({{visible, 0.0f}}, ledger);
+    ASSERT_EQ(frame.evictions().size(), 1u);
+    EXPECT_EQ(frame.phase2({}, 0), 0u);
+    ASSERT_EQ(frame.phase2({}, 1), 1u);
+    EXPECT_EQ(frame.batch().front().addKey, visible);
+    EXPECT_FALSE(frame.batch().front().evicts());
+    EXPECT_EQ(frame.batch().front().slot, kInvalidGeometrySlot);
+
+    FakeSink sink;
+    frame.phase3(sink);
+    frame.phase4(sink);
+    ASSERT_EQ(sink.flips, 1);
+    ASSERT_EQ(sink.meshed.size(), 1u);
+    EXPECT_EQ(sink.meshed[0].addKey, visible);
+}

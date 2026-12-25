@@ -92,8 +92,9 @@ namespace compute::svo {
 
         for (const NeededChunk& chunk : needed) {
             if (chunk.key == kInvalidPageKey) continue;
-            if (ledger.isResident(chunk.key)) continue;
-            out.push_back({chunk.key, chunk.distSq, chunk.guaranteed});
+            const bool refresh = ledger.needsRefresh(chunk.key);
+            if (!refresh && ledger.isResident(chunk.key)) continue;
+            out.push_back({chunk.key, chunk.distSq, chunk.guaranteed, refresh});
         }
 
         sortAdditionQueue(out);
@@ -151,28 +152,24 @@ namespace compute::svo {
                        std::vector<GeometryOperation>& out) {
         out.clear();
 
-        const size_t supply = freeSlots.size() + evictions.size();
-        size_t count = std::min(additions.size(), supply);
-        count = std::min<size_t>(count, meshBudget);
-        if (count == 0) return 0;
-
-        out.reserve(count);
-
-        const size_t fromFree = std::min(count, freeSlots.size());
-        for (size_t i = 0; i < fromFree; ++i) {
+        out.reserve(std::min<size_t>(meshBudget, additions.size()));
+        size_t free = 0, victim = 0;
+        for (const AdditionCandidate& addition : additions) {
+            if (out.size() == meshBudget) break;
             GeometryOperation op;
-            op.slot     = freeSlots[i];
-            op.evictKey = kInvalidPageKey;
-            op.addKey   = additions[i].key;
-            out.push_back(op);
-        }
-
-        for (size_t i = fromFree; i < count; ++i) {
-            const EvictionCandidate& victim = evictions[i - fromFree];
-            GeometryOperation op;
-            op.slot     = victim.slot;
-            op.evictKey = victim.key;
-            op.addKey   = additions[i].key;
+            op.addKey = addition.key;
+            // A replacement spends mesh work only. Charging a slot too would turn
+            // an edit to a visible run into an unrelated eviction at capacity.
+            if (!addition.refresh) {
+                if (free < freeSlots.size()) {
+                    op.slot = freeSlots[free++];
+                } else if (victim < evictions.size()) {
+                    op.slot = evictions[victim].slot;
+                    op.evictKey = evictions[victim++].key;
+                } else {
+                    continue;
+                }
+            }
             out.push_back(op);
         }
 
@@ -211,14 +208,12 @@ namespace compute::svo {
 
     size_t VirtualGeometryFrame::phase2(const std::vector<uint32_t>& freeSlots,
                                         uint32_t meshBudget) {
-        const size_t supply = freeSlots.size() + m_evictions.size();
-
         const size_t matched = matchQueues(m_additions, m_evictions, freeSlots, meshBudget, m_batch);
 
         m_stats.matched = static_cast<uint32_t>(matched);
         if (matched == m_additions.size())    m_stats.bound = MatchBound::Additions;
-        else if (matched == supply)           m_stats.bound = MatchBound::Supply;
-        else                                  m_stats.bound = MatchBound::Budget;
+        else if (matched == meshBudget)       m_stats.bound = MatchBound::Budget;
+        else                                  m_stats.bound = MatchBound::Supply;
 
         return matched;
     }

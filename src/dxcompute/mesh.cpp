@@ -2,6 +2,7 @@
 #include "renderer/vertex.h"
 
 #include <d3dcompiler.h>
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
@@ -86,7 +87,8 @@ void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, u
     const DWORD length = GetModuleFileNameW(nullptr, exe, 32768);
     if (!length || length >= 32768) throw std::runtime_error("Cannot locate mesh shaders");
     const auto shader = std::filesystem::path(exe).parent_path() / L"shaders" / L"computeMesh.hlsl";
-    constexpr const char* entries[NumPasses] = { "Count", "ScanPages", "Compact", "Emit", "CopySurvivors" };
+    constexpr const char* entries[NumPasses] = { "Count", "ScanPages", "Compact", "Emit", "CopySurvivors",
+                                                "CountCaps", "EmitCaps" };
     for (unsigned i = 0; i < NumPasses; ++i) {
         const HRESULT compiled = D3DCompileFromFile(shader.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
                                                     entries[i], "cs_5_1", D3DCOMPILE_ENABLE_STRICTNESS,
@@ -105,7 +107,7 @@ void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, u
     }
     for (auto& table : slices_)
         table = buffer(device, slots * 8ull, D3D12_HEAP_TYPE_DEFAULT, L"Mesh handle table");
-    scratch_ = buffer(device, maxBatch * ScratchStride * 4ull, D3D12_HEAP_TYPE_DEFAULT, L"MC scan");
+    scratch_ = buffer(device, (maxBatch * ScratchStride + slots * 257ull) * 4ull, D3D12_HEAP_TYPE_DEFAULT, L"MC scan");
     counters_ = buffer(device, sizeof(MeshStats), D3D12_HEAP_TYPE_DEFAULT, L"Mesh counters");
 }
 
@@ -143,6 +145,9 @@ void Mesh::record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batc
         list->SetPipelineState(pipelines_[pass].Get());
         list->Dispatch(x, y, 1);
     };
+    const auto hasMask = [](const Page& page) { return (page.visible & 1u) && (page.visible & 126u); };
+    const bool caps = std::any_of(batch.begin(), batch.end(), hasMask) ||
+                      std::any_of(survivors.begin(), survivors.end(), hasMask);
     const auto scratchBarrier = orderUav(scratch_.Get());
     if (incoming) {
         const auto generated = orderUav(density);
@@ -152,11 +157,16 @@ void Mesh::record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batc
         dispatch(ScanPages, incoming, 1);
         list->ResourceBarrier(1, &scratchBarrier);
     }
+    if (caps) {
+        dispatch(CountCaps, static_cast<unsigned>(count), 1);
+        list->ResourceBarrier(1, &scratchBarrier);
+    }
     dispatch(Compact, 1, 1);
     const auto published = orderUav(newTable);
     list->ResourceBarrier(1, &published);
     // Head and tail are disjoint by construction. Neither dispatch waits for the other.
     if (incoming) dispatch(Emit, Blocks, incoming);
+    if (caps) dispatch(EmitCaps, static_cast<unsigned>(count), 1);
     if (!survivors.empty()) dispatch(CopySurvivors, static_cast<unsigned>(survivors.size()), 1);
 
     // Copy diagnostics to the frame's readback slot without a CPU or queue wait.

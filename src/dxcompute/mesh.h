@@ -30,7 +30,7 @@ public:
 
 private:
     using Buffer = Microsoft::WRL::ComPtr<ID3D12Resource>;
-    enum Pass { Count, ScanPages, Compact, Emit, CopySurvivors, NumPasses };
+    enum Pass { Count, ScanPages, Compact, Emit, CopySurvivors, CountCaps, EmitCaps, NumPasses };
     static constexpr unsigned Frames = 3;
     unsigned slots_ = 0, batchLimit_ = 0, capacity_ = 0;
     unsigned active_ = 0;

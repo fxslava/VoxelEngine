@@ -100,6 +100,59 @@ void ScanPages(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     if (tid == Blocks) scratch[base + Blocks] = start;
 }
 
+// Each cross-LOD face gets a planar cap on its solid side. The two pages
+// can have different contours (e.g. filtered coarse data). Opposing winding
+// leaves only their exposed difference visible from outside solid matter.
+// A virtual layer of empty samples lets the same MC table close a boundary
+// on every axis, including caves and disconnected face contours.
+bool needsCaps(Page page) {
+    return (page.visible & 1u) && (page.visible & 126u);
+}
+
+uint capBase(uint pageIndex) {
+    // Each live page needs a per-thread offset and the page sum.
+    return batchCount * Stride + pageIndex * (Threads + 1);
+}
+
+uint capCell(Page page, uint face, uint cell, out float d[8], out float3 origin) {
+    uint axis = face >> 1;
+    uint side = face & 1;
+    uint u = cell & 31, v = cell >> 5, w = side * 32;
+    uint3 p = axis == 0 ? uint3(w,u,v) : (axis == 1 ? uint3(u,w,v) : uint3(u,v,w));
+    origin = float3(page.coord * 32 + int3(p));
+    uint cube = 0;
+    [unroll]
+    for (uint k = 0; k < 8; ++k) {
+        uint3 offset = corners[k];
+        bool interior = (axis == 0 ? offset.x : (axis == 1 ? offset.y : offset.z)) != side;
+        offset = offset * uint3(axis != 0, axis != 1, axis != 2);
+        d[k] = interior ? sampleAt(page.slot, p + offset) : 0;
+        if (d[k] > 127) cube |= 1u << k;
+    }
+    return cube;
+}
+
+[numthreads(256,1,1)]
+void CountCaps(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
+    Page page = pages[group.x];
+    if (!needsCaps(page)) return;
+    uint n = 0;
+    [loop]
+    for (uint face = 0; face < 6; ++face) {
+        if (!(page.visible & (2u << face))) continue;
+        for (uint cell = tid; cell < 1024; cell += Threads) {
+            float d[8];
+            float3 origin;
+            uint cube = capCell(page, face, cell, d, origin);
+            n += cases[cube].y >> 28;
+        }
+    }
+    uint base = capBase(group.x);
+    uint start = exclusiveScan(tid, n);
+    scratch[base + tid] = start;
+    if (tid == Threads - 1) scratch[base + Threads] = start + n;
+}
+
 // Same scan drives stable handle resolution, vertex movement and indirect args.
 // The ordered live list is the survivor mask, with the freshly baked head first.
 groupshared uint carry, emitted, overflow, center, visibleVertices, visiblePages;
@@ -112,13 +165,15 @@ void Compact(uint tid : SV_GroupIndex) {
     uint hash = 2166136261u;
     for (uint base = 0; base < liveCount; base += Threads) {
         uint i = base + tid;
-        uint n = 0;
+        uint n = 0, capCount = 0;
         Page page = (Page)0;
         if (i < liveCount) {
             page = pages[i];
             [branch]
             if (i < batchCount) n = scratch[i * Stride + Cells + Blocks];
             else n = oldSlices[page.slot].y;
+            if (needsCaps(page)) capCount = scratch[capBase(i) + Threads];
+            n += capCount;
         }
         uint first = carry + exclusiveScan(tid, n);
         if (i < liveCount) {
@@ -129,8 +184,10 @@ void Compact(uint tid : SV_GroupIndex) {
                 kept = 0;
                 InterlockedAdd(overflow, 1);
             }
-            uint draw = page.visible != 0 ? kept : 0;
-            slices[page.slot] = uint2(kept ? first : 0, kept);
+            uint draw = (page.visible & 1) ? kept : 0;
+            // Faces change with visibility. Only the original MC body survives
+            // compaction. The cap for this frame starts just after that body.
+            slices[page.slot] = uint2(kept ? first : 0xffffffffu, kept ? kept - capCount : 0);
             commands[i] = uint4(draw, 1, draw ? first : 0, 0);
             InterlockedAdd(emitted, kept);
             if (draw) {
@@ -166,6 +223,58 @@ float3 intersection(uint2 edges, uint index, float3 origin, float d[8]) {
     return origin + lerp(float3(corners[pair.x]), float3(corners[pair.y]), t);
 }
 
+void emitCell(uint first, uint cube, float3 origin, float d[8], uint planeAxis) {
+    uint2 edges = cases[cube];
+    [loop]
+    for (uint t = 0; t < (edges.y >> 28); t += 3) {
+        float3 v[3];
+        [unroll]
+        for (uint k = 0; k < 3; ++k) {
+            v[k] = intersection(edges, t + k, origin, d);
+            if (planeAxis == 0) v[k].x = origin.x;
+            if (planeAxis == 1) v[k].y = origin.y;
+            if (planeAxis == 2) v[k].z = origin.z;
+        }
+        float3 n = unitVector(cross(v[1] - v[0], v[2] - v[0]));
+        float3 tangent = float3(1,0,0) - n.x * n;
+        if (dot(tangent,tangent) < 0.01f) tangent = float3(0,1,0) - n.y * n;
+
+        Vertex result;
+        result.color = 1;
+        result.normal = n;
+        result.tangent = unitVector(tangent);
+        float3 a = abs(n);
+        [unroll]
+        for (uint j = 0; j < 3; ++j) {
+            result.position = v[j];
+            result.uv = ((a.x >= a.y && a.x >= a.z) ? v[j].zy :
+                         (a.y >= a.z ? v[j].xz : v[j].xy)) / 32.0f;
+            vertices[first + t + j] = result;
+        }
+    }
+}
+
+[numthreads(256,1,1)]
+void EmitCaps(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
+    Page page = pages[group.x];
+    if (!needsCaps(page)) return;
+    uint2 slice = slices[page.slot];
+    if (slice.x == 0xffffffffu) return;
+    uint first = slice.x + slice.y + scratch[capBase(group.x) + tid];
+    [loop]
+    for (uint face = 0; face < 6; ++face) {
+        if (!(page.visible & (2u << face))) continue;
+        for (uint cell = tid; cell < 1024; cell += Threads) {
+            float d[8];
+            float3 origin;
+            uint cube = capCell(page, face, cell, d, origin);
+            if (cube == 0) continue;
+            emitCell(first, cube, origin, d, face >> 1);
+            first += cases[cube].y >> 28;
+        }
+    }
+}
+
 [numthreads(256,1,1)]
 void Emit(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     uint base = group.y * Stride;
@@ -185,30 +294,7 @@ void Emit(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
         d[i] = sampleAt(page.slot, p + corners[i]);
 
     float3 origin = float3(page.coord * 32 + int3(p));
-    uint2 edges = cases[cube];
-    [loop]
-    for (uint t = 0; t < (edges.y >> 28); t += 3) {
-        float3 v[3];
-        [unroll]
-        for (uint k = 0; k < 3; ++k)
-            v[k] = intersection(edges, t + k, origin, d);
-        float3 n = unitVector(cross(v[1] - v[0], v[2] - v[0]));
-        float3 tangent = float3(1,0,0) - n.x * n;
-        if (dot(tangent,tangent) < 0.01f) tangent = float3(0,1,0) - n.y * n;
-
-        Vertex result;
-        result.color = 1;
-        result.normal = n;
-        result.tangent = unitVector(tangent);
-        float3 a = abs(n);
-        [unroll]
-        for (uint j = 0; j < 3; ++j) {
-            result.position = v[j];
-            result.uv = ((a.x >= a.y && a.x >= a.z) ? v[j].zy :
-                         (a.y >= a.z ? v[j].xz : v[j].xy)) / 32.0f;
-            vertices[first + t + j] = result;
-        }
-    }
+    emitCell(first, cube, origin, d, 3);
 }
 
 [numthreads(256,1,1)]

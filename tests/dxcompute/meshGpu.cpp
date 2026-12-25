@@ -45,7 +45,7 @@ Buffer allocate(ID3D12Device* device, UINT64 bytes, D3D12_HEAP_TYPE type, D3D12_
 // Each case is the first cell of a separate page. Adjacent cells can emit as
 // well, so compare only the ordered first-cell vertices with the CUDA table.
 constexpr unsigned corner[] = {0, 1, 3, 2, 4, 5, 7, 6};
-constexpr unsigned slots = 259; // two individual probes, 256 cases and a plane
+constexpr unsigned slots = 260; // two individual probes, 256 cases, a solid and a plane
 
 void compareCases(const void* data) {
 #ifdef VOXEL_SOURCE_DIR
@@ -109,7 +109,7 @@ void run(ID3D12Device* device) {
     constexpr auto gpu = D3D12_HEAP_TYPE_DEFAULT;
     constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
     // The last page tests the scan carry across a full 256-thread group.
-    constexpr unsigned samples = 33 * 33 * 33, capacity = 16000;
+    constexpr unsigned samples = 33 * 33 * 33, capacity = 44000;
     constexpr auto densityBytes = slots * samples * sizeof(unsigned);
     constexpr auto commandBytes = slots * sizeof(D3D12_DRAW_ARGUMENTS);
     constexpr auto vertexBytes = capacity * sizeof(renderer::vertex);
@@ -121,6 +121,7 @@ void run(ID3D12Device* device) {
     auto result = allocate(device, commandBytes + vertexBytes, D3D12_HEAP_TYPE_READBACK, write);
 
     auto cases = allocate(device, commandBytes + vertexBytes, D3D12_HEAP_TYPE_READBACK, write);
+    auto caps = allocate(device, commandBytes + vertexBytes, D3D12_HEAP_TYPE_READBACK, write);
     void* data = nullptr;
     D3D12_RANGE empty{};
     check(upload->Map(0, &empty, &data));
@@ -128,6 +129,7 @@ void run(ID3D12Device* device) {
     std::memset(p, 0, densityBytes);
     // Two single-corner cases, one entirely on the positive halo.
     p[0] = p[samples - 1] = 255;
+    for (unsigned i = 0; i < samples; ++i) p[(slots - 2) * samples + i] = 255;
     // A plane with 32*32 cells emitting two triangles each. The rest of the
     // word must be ignored and exactly 127 must be outside the surface.
     for (unsigned i = 0; i < samples; ++i)
@@ -164,11 +166,20 @@ void run(ID3D12Device* device) {
     hidden.visible = 0;
     Page moved = initial[1];
     moved.x = -1;
-    mesh.record(list.Get(), {moved}, {hidden, initial[0]}, 1, density.Get(),
+    // Two opposite isolated corners exercise partial face contours. All six
+    // faces on the uniform volume have caps without any MC body underneath.
+    Page corners = initial[0], solid = initial[slots - 2];
+    corners.visible = solid.visible = 127;
+    mesh.record(list.Get(), {moved}, {hidden, corners, solid}, 1, density.Get(),
                 front.Get(), commands.Get(), back.Get());
     transition(back.Get(), srv, uav);
-    transition(front.Get(), uav, srv);
-    mesh.record(list.Get(), {}, {initial[0], moved, initial.back()}, 2, density.Get(),
+    transition(front.Get(), uav, read);
+    transition(commands.Get(), uav, read);
+    list->CopyBufferRegion(caps.Get(), 0, commands.Get(), 0, commandBytes);
+    list->CopyBufferRegion(caps.Get(), commandBytes, front.Get(), 0, vertexBytes);
+    transition(front.Get(), read, srv);
+    transition(commands.Get(), read, uav);
+    mesh.record(list.Get(), {}, {initial[0], moved, initial.back(), initial[slots - 2]}, 2, density.Get(),
                 back.Get(), commands.Get(), front.Get());
     transition(commands.Get(), uav, read);
     transition(back.Get(), uav, read);
@@ -191,11 +202,28 @@ void run(ID3D12Device* device) {
         auto stats = mesh.stats(frame);
         std::printf("frame=%u active=%u vertices=%u visible=%u overflow=%u\n", frame,
                     stats.activePages, stats.emittedVertices, stats.visibleVertices, stats.overflowPages);
-        require(stats.activePages == (frame ? 3u : slots), "live page count");
-        const auto expected = frame == 0 ? 6174u + 9468u : 6174u;
+        require(stats.activePages == (frame ? 4u : slots), "live page count");
+        const auto expected = 6174u + (frame == 0 ? 9468u : frame == 1 ? 36864u + 18u : 0u);
         require(!stats.overflowPages && stats.emittedVertices == expected, "MC vertex count");
-        require(stats.visibleVertices == (frame == 1 ? 30u : expected), "visibility changed residency");
+        require(stats.visibleVertices == (frame == 1 ? expected - 6144u : expected), "visibility changed residency");
     }
+    check(caps->Map(0, nullptr, &data));
+    auto* capped = static_cast<D3D12_DRAW_ARGUMENTS*>(data);
+    auto* faces = reinterpret_cast<renderer::vertex*>(capped + slots);
+    require(capped[2].VertexCountPerInstance == 24, "partial face MC count");
+    require(capped[3].VertexCountPerInstance == 36864, "solid cap count");
+    unsigned faceCounts[6]{};
+    for (unsigned j = 0; j < capped[3].VertexCountPerInstance; ++j) {
+        const auto& v = faces[capped[3].StartVertexLocation + j];
+        float pos[] = {v.position.x, v.position.y, v.position.z};
+        float n[] = {v.normal.x, v.normal.y, v.normal.z};
+        for (unsigned axis = 0; axis < 3; ++axis) {
+            if (n[axis] < -0.99f && pos[axis] == 0.f) ++faceCounts[2*axis];
+            if (n[axis] >  0.99f && pos[axis] == 32.f) ++faceCounts[2*axis+1];
+        }
+    }
+    for (auto count : faceCounts) require(count == 6144, "cap winding or position");
+    caps->Unmap(0, &empty);
     check(result->Map(0, nullptr, &data));
     auto* args = static_cast<D3D12_DRAW_ARGUMENTS*>(data);
     auto* v = reinterpret_cast<renderer::vertex*>(args + slots);

@@ -138,10 +138,13 @@ namespace editor {
 
     class ReparentCsgNodeCommand final : public IEditorCommand {
     public:
+        enum class Placement { KeepWorld, KeepLocal };
+
         static std::unique_ptr<ReparentCsgNodeCommand> capture(EditorScene& scene,
                                                                uint64_t node,
                                                                uint64_t newParent,
-                                                               int newSlot);
+                                                               int newSlot,
+                                                               Placement placement = Placement::KeepWorld);
 
         const char* name() const override { return "Move CSG Node"; }
         uint64_t targetUuid() const override { return movedNode; }

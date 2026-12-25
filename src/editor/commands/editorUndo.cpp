@@ -136,7 +136,10 @@ namespace editor {
         auto lifetime = EntityLifetimeCommand::capture(
             label, EntityLifetimeCommand::Sense::Create, *scene, created);
 
-        auto reparent = ReparentCsgNodeCommand::capture(*scene, uuid, parent, slot);
+        // A new child starts at the operator's origin. Only moving an existing
+        // node should compensate its transform to keep it fixed in the world.
+        auto reparent = ReparentCsgNodeCommand::capture(
+            *scene, uuid, parent, slot, ReparentCsgNodeCommand::Placement::KeepLocal);
 
         if (!reparent) {
             if (lifetime) history.push(std::move(lifetime),  false);

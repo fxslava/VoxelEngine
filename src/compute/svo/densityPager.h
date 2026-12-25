@@ -9,6 +9,7 @@
 #include "compute/svo/gpuBitstreamCache.h"
 #include "compute/svo/rockContracts.h"
 #include "compute/svo/renderPageUploads.h"
+#include "compute/svo/cudaTerrain.h"
 #include "compute/svo/sectorBitstreamStore.h"
 #include "compute/svo/sectorCodec.h"
 #include "compute/svo/voxelLayerCache.h"
@@ -133,6 +134,7 @@ namespace compute::svo {
         void setProceduralCoverage(std::function<bool()> fn) { m_hasProcedural = std::move(fn); }
         void setProvider(VoxelDataProvider* provider) { m_provider = provider; }
         VoxelDataProvider* provider() const { return m_provider; }
+        const CudaTerrainStats& terrainStats() const { return m_terrain.stats(); }
         const RenderUploadStats& uploadStats() const { return m_uploads.stats(); }
 
         enum class ResidencyPurpose : uint8_t {
@@ -326,7 +328,7 @@ namespace compute::svo {
         //
         ResidencyStatus makeResidentComposed(int32_t cx, int32_t cy, int32_t cz,
                                              uint32_t macroIdx, uint32_t& outPageIndex,
-                                             CUstream stream, ResidencyPurpose purpose);
+                                             CUstream stream, ResidencyPurpose purpose, uint64_t terrain);
 
         bool decodeInto(uint32_t macroIdx, uint32_t pageIndex, CUstream stream);
 
@@ -335,13 +337,14 @@ namespace compute::svo {
 
         ResidencyStatus uploadEdit(int32_t cx, int32_t cy, int32_t cz,
                                     uint32_t& page, CUstream stream, ResidencyPurpose purpose,
-                                    uint64_t revision, bool batched);
+                                    uint64_t revision, uint64_t terrain, bool batched);
         bool needsComposition(int32_t x, int32_t y, int32_t z) const;
         bool layersReady(int32_t x, int32_t y, int32_t z);
         VoxelLayerRegistry* m_layers = nullptr;
         std::function<bool()> m_hasProcedural;
         VoxelDataProvider* m_provider = nullptr;
         RenderPageUploads m_uploads;
+        CudaTerrain<> m_terrain;
         std::vector<uint64_t> m_slotRevision;
         std::vector<uint8_t> m_stale;
         Regenerator m_regenerate;

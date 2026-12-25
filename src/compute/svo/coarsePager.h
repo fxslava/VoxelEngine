@@ -8,6 +8,7 @@
 #include "compute/svo/gpuBitstreamCache.h"
 #include "compute/svo/rockContracts.h"
 #include "compute/svo/renderPageUploads.h"
+#include "compute/svo/cudaTerrain.h"
 #include "compute/svo/rockModifier.h"
 #include "compute/svo/sectorBitstreamStore.h"
 #include "compute/svo/sectorCodec.h"
@@ -97,6 +98,7 @@ namespace compute::svo {
         void destroy();
 
         void setProvider(VoxelDataProvider* provider) { m_provider = provider; }
+        const CudaTerrainStats& terrainStats() const { return m_terrain.stats(); }
         const RenderUploadStats& uploadStats() const { return m_uploads.stats(); }
 
         void setCsgTree(const entt::registry& registry, const CsgTreeContext& context);
@@ -276,6 +278,7 @@ namespace compute::svo {
         std::vector<uint64_t> m_pageFillGen;
         std::vector<uint64_t> m_pageRevision;
         RenderPageUploads m_uploads;
+        CudaTerrain<> m_terrain;
         VoxelDataProvider* m_provider = nullptr;
 
         mutable std::vector<PageKey> m_residentScratch;

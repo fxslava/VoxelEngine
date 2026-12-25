@@ -48,6 +48,9 @@ namespace compute::svo {
         // and returns false. Resolve the error and retry before destroying the provider.
         bool open(const std::filesystem::path& directory, size_t ramChunks = 256,
                   size_t queueDepth = 64, size_t maxKeys = 1024 * 1024);
+        bool openSnapshot(const std::filesystem::path& sourceDirectory,
+                          const std::filesystem::path& freshDirectory, size_t ramChunks = 256,
+                          size_t queueDepth = 64, size_t maxKeys = 1024 * 1024);
         bool flush();
         bool saveTo(const std::filesystem::path& directory);
         bool close();
@@ -63,7 +66,7 @@ namespace compute::svo {
         // the child and its filtered ancestors together or leaves every version alone.
         bool commit(VoxelChunkKey key, const void* bytes);
         bool commitIfRevision(VoxelChunkKey key, const void* bytes, uint64_t expectedRevision);
-        bool commitBatch(const VoxelEdit* edits, size_t count);
+        bool commitBatch(const VoxelEdit* edits, size_t count, uint64_t* outRevision = nullptr);
 
         // Only for background authoring jobs. Never wait on a render thread.
         bool commitBlocking(VoxelChunkKey key, const void* bytes);

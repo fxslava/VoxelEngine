@@ -4,6 +4,7 @@
 #include "scene/uuid.h"
 #include <entt/entt.hpp>
 #include <fstream>
+#include <cstdlib>
 #include <nlohmann/json.hpp>
 
 namespace editor {
@@ -46,8 +47,21 @@ namespace editor {
     inline SceneEdits openEditsIn(const std::filesystem::path& source) {
         namespace fs = std::filesystem;
         std::error_code ec;
-        auto work = fs::temp_directory_path(ec) / "VoxelEngine" / core::uuidToString(core::makeUUID());
-        if (ec || !fs::create_directories(work, ec)) return {};
+        // Unsaved generations survive an unsuccessful save and a process
+        // restart. Do not leave the only committed copy in a temp cache.
+        fs::path home;
+#ifdef _WIN32
+        wchar_t* location = nullptr;
+        size_t length = 0;
+        if (_wdupenv_s(&location, &length, L"LOCALAPPDATA") || !location) return {};
+        home = location;
+        std::free(location);
+#else
+        if (const char* user = std::getenv("HOME")) home = fs::path(user) / ".local/share";
+#endif
+        if (!home.is_absolute()) return {};
+        auto work = home / "ISOLITH" / "Recovery" / core::uuidToString(core::makeUUID());
+        if (!fs::create_directories(work, ec) || ec) return {};
         SceneEdits p(new compute::svo::VoxelDataProvider, [work](auto* data) {
             const bool keep = data->hasUnsavedChanges();
             delete data;

@@ -28,6 +28,7 @@ namespace compute::render {
 
     void VistaRenderManager::clear() {
         m_list.clear();
+        m_drawKeys.clear();
         m_plugs.clear();
         m_dependencies.clear();
         m_holes.clear();
@@ -325,7 +326,11 @@ namespace compute::render {
         }
 
         const MeshRun run = runFor(lod, unitIdx, cache);
-        if (run.valid())                    emit(lod, run);
+        if (run.valid()) {
+            const auto a = svo::coarseGroupAnchor(unitIdx, lod, m_gridX, m_gridY, m_gridZ);
+            if (a.valid) m_drawKeys.push_back(svo::makePageKey(a.cx,a.cy,a.cz,lod));
+            emit(lod, run);
+        }
         else if (meshedEmpty(lod, unitIdx)) ++m_stats.meshedEmpty;
         else                                miss(lod, unitIdx, cache);
     }

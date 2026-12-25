@@ -165,6 +165,8 @@ namespace compute::render {
 
         void clear();
 
+        const std::vector<svo::PageKey>& drawKeys() const { return m_drawKeys; }
+
         const std::vector<VistaNode>& list() const { return m_list; }
 
         // A ready sibling is a dependency of the same split as a missing
@@ -195,6 +197,8 @@ namespace compute::render {
         uint32_t anchorMacroOf(uint32_t lod, uint32_t unitIdx) const;
 
     private:
+        std::vector<svo::PageKey> m_drawKeys;
+
         struct Unit {
             uint32_t lod     = 0;
             uint32_t unitIdx = 0;

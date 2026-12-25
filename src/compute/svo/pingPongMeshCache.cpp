@@ -252,6 +252,7 @@ PendingMesh PingPongMeshCache::appendMesh(uint32_t macroIdx, uint32_t lod, uint3
     }
 
     Pending pending;
+    pending.submission         = ++m_submission;
     pending.handle             = handle;
     pending.scratchFirstVertex = m_scratchHead;
     pending.vertexCount        = vertexCount;
@@ -261,6 +262,7 @@ PendingMesh PingPongMeshCache::appendMesh(uint32_t macroIdx, uint32_t lod, uint3
     if (m_scratchHead > m_stats.scratchHighWater) m_stats.scratchHighWater = m_scratchHead;
     ++m_stats.appends;
 
+    out.submission         = pending.submission;
     out.handle             = handle;
     out.writeAddress       = m_dScratch + vertexBytes(pending.scratchFirstVertex);
     out.scratchFirstVertex = pending.scratchFirstVertex;
@@ -383,6 +385,7 @@ PromoteResult PingPongMeshCache::promoteScratch(CUstream stream) {
         block.firstVertex = first;
         block.vertexCount = p.vertexCount;
         block.live        = true;
+        block.submission  = p.submission;
 
         m_liveVertices += p.vertexCount;
         writeTable(p.handle, first, p.vertexCount);
@@ -604,6 +607,9 @@ MeshRun PingPongMeshCache::publishedRun(const PendingMesh& reserved,
     if (reserved.handle == kInvalidMeshHandle) return MeshRun{};
 
     if (handleOf(macroIdx, lod) != reserved.handle) return MeshRun{};
+    // A refused replacement still has a valid live block with this key,
+    // possibly even the same size. Never acknowledge its old contents.
+    if (m_blocks[reserved.handle].submission != reserved.submission) return MeshRun{};
 
     const MeshSlice slice = sliceOf(reserved.handle);
     if (slice.vertexCount == 0) return MeshRun{};

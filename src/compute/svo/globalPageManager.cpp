@@ -1,6 +1,7 @@
 #include "compute/svo/globalPageManager.h"
 
 #include "compute/svo/svoManager.h"
+#include "compute/svo/wave41Trace.h"
 #include "core/logger.h"
 
 namespace compute::svo {
@@ -124,6 +125,13 @@ namespace compute::svo {
         const uint32_t granted = m_budget.applyOperations(out);
 
         for (const PageOperation& op : out) {
+            if (wave41Tracing()) {
+                const auto note = [&](const char* event, PageKey k) {
+                    tracePage(event,{pageKeyLod(k),pageKeyX(k),pageKeyY(k),pageKeyZ(k)},op.page,0);
+                };
+                if (op.evicted) note("densityEvict", op.evictKey);
+                if (op.granted) note("densityAdd", op.addKey);
+            }
             if (!op.granted)     ++m_residency.refused;
             else if (op.evicted) ++m_residency.fundedByEviction;
             else                 ++m_residency.fundedFree;

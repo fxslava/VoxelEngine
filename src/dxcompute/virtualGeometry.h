@@ -25,6 +25,7 @@ namespace dxcompute {
         // Most recently completed diagnostics. Never force a readback for UI.
         MeshStats gpu{};
         uint64_t dirty = 0, refreshed = 0, temperatures = 0, transfers = 0, requests = 0;
+        uint64_t refreshSlotChecks = 0, refreshSlotChanges = 0, refreshDeferred = 0;
         uint64_t densityBytes = 0, planningMicros = 0;
         unsigned vistaRoots = 0, feedbackIds = 0, splits = 0, dependencies = 0;
         std::array<unsigned, compute::svo::SVO_MAX_LODS> demands{};
@@ -66,7 +67,7 @@ namespace dxcompute {
         Density source_;
         compute::svo::VoxelDataProvider* edits_ = nullptr;
         uint64_t generation_ = 0;
-        std::vector<Key> refreshed_;
+        std::vector<std::pair<Key,unsigned>> refreshed_;
         Mesh mesh_;
         rhi::d3d12CommandList list_;
         rhi::d3d12CommandQueue queue_;

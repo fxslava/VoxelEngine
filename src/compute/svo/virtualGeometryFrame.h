@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 namespace compute::svo {
@@ -45,6 +46,8 @@ namespace compute::svo {
         uint32_t slot     = kInvalidGeometrySlot;
         PageKey  evictKey = kInvalidPageKey;
         PageKey  addKey   = kInvalidPageKey;
+
+        bool refresh = false; // reserved run, no allocation or victim
 
         bool evicts() const { return evictKey != kInvalidPageKey; }
     };
@@ -129,6 +132,7 @@ namespace compute::svo {
     struct VirtualGeometryFrameStats {
         uint32_t   neededChunks = 0;
         uint32_t   additions    = 0;
+        uint32_t   refreshes    = 0;
         uint32_t   evictions    = 0;
         uint32_t   matched      = 0;
         MatchBound bound        = MatchBound::Additions;
@@ -138,7 +142,13 @@ namespace compute::svo {
     public:
         void phase1(const std::vector<NeededChunk>& needed, const IGeometryLedger& ledger);
 
-        size_t phase2(const std::vector<uint32_t>& freeSlots, uint32_t meshBudget);
+        // Match admissions first. A sink with independent refresh staging (DX)
+        // consumes takeRefresh() itself. The generic sink appends to the same
+        // dispatch, up to its remaining request capacity.
+        size_t phase2(const std::vector<uint32_t>& freeSlots, uint32_t meshBudget,
+                      uint32_t dispatchCapacity = UINT32_MAX);
+        size_t takeRefresh(size_t limit);
+        const std::vector<AdditionCandidate>& refreshes() const { return m_refreshes; }
 
         void phase3(IGeometryPhaseSink& sink);
 
@@ -153,7 +163,8 @@ namespace compute::svo {
         const VirtualGeometryFrameStats& stats() const { return m_stats; }
 
     private:
-        std::vector<AdditionCandidate> m_additions;
+        std::vector<AdditionCandidate> m_additions, m_refreshes;
+        std::unordered_map<PageKey, size_t> m_waiting;
         std::vector<EvictionCandidate> m_evictions;
         std::vector<GeometryOperation> m_batch;
 

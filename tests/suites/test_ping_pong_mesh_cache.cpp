@@ -595,3 +595,34 @@ TEST_F(PingPongMeshCacheTest, ReleasingAStaleRunCannotRetireTheMeshThatTookItsSl
     EXPECT_TRUE(cache.resolveRun(cache.publishedRun(pendingB, kCoordB, 0)).valid());
     EXPECT_TRUE(cache.validate());
 }
+
+TEST_F(PingPongMeshCacheTest, RefusedRefreshCannotPublishThePreviousRunAsCurrent) {
+    if (!bringUp()) GTEST_SKIP() << "CUDA interop unavailable";
+    const auto count = cache.capacityVertices()/2 + 1;
+    cache.beginFrame();
+    const auto initial = bakePending(10,0,count,1);
+    ASSERT_TRUE(initial.valid());
+    ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted,1u);
+    auto live = cache.publishedRun(initial,10,0);
+    ASSERT_TRUE(live.valid());
+
+    cache.beginFrame();
+    const auto refused = bakePending(10,0,count,2);
+    ASSERT_EQ(refused.handle,initial.handle);
+    ASSERT_EQ(cache.promoteScratch(stream).meshesRefused,1u);
+    EXPECT_FALSE(cache.publishedRun(refused,10,0).valid());
+    EXPECT_TRUE(cache.resolveRun(live).valid());
+    expectMeshOnDevice(initial.handle,1,count);
+
+    for (unsigned size : {96u, 240u, 72u}) {
+        cache.beginFrame();
+        const auto update = bakePending(10,0,size,3);
+        ASSERT_EQ(update.handle,initial.handle);
+        ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted,1u);
+        cache.compactAndSwap(stream);
+        ASSERT_TRUE(cache.publishedRun(update,10,0).valid());
+        EXPECT_FALSE(cache.publishedRun(initial,10,0).valid());
+        expectMeshOnDevice(initial.handle,3,size);
+        EXPECT_TRUE(cache.validate());
+    }
+}

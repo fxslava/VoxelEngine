@@ -92,9 +92,8 @@ namespace compute::svo {
 
         for (const NeededChunk& chunk : needed) {
             if (chunk.key == kInvalidPageKey) continue;
-            const bool refresh = ledger.needsRefresh(chunk.key);
-            if (!refresh && ledger.isResident(chunk.key)) continue;
-            out.push_back({chunk.key, chunk.distSq, chunk.guaranteed, refresh});
+            if (ledger.isResident(chunk.key)) continue;
+            out.push_back({chunk.key, chunk.distSq, chunk.guaranteed});
         }
 
         sortAdditionQueue(out);
@@ -158,17 +157,13 @@ namespace compute::svo {
             if (out.size() == meshBudget) break;
             GeometryOperation op;
             op.addKey = addition.key;
-            // A replacement spends mesh work only. Charging a slot too would turn
-            // an edit to a visible run into an unrelated eviction at capacity.
-            if (!addition.refresh) {
-                if (free < freeSlots.size()) {
-                    op.slot = freeSlots[free++];
-                } else if (victim < evictions.size()) {
-                    op.slot = evictions[victim].slot;
-                    op.evictKey = evictions[victim++].key;
-                } else {
-                    continue;
-                }
+            if (free < freeSlots.size()) {
+                op.slot = freeSlots[free++];
+            } else if (victim < evictions.size()) {
+                op.slot = evictions[victim].slot;
+                op.evictKey = evictions[victim++].key;
+            } else {
+                break;
             }
             out.push_back(op);
         }
@@ -178,6 +173,8 @@ namespace compute::svo {
 
     void VirtualGeometryFrame::reset() {
         m_additions.clear();
+        m_refreshes.clear();
+        m_waiting.clear();
         m_evictions.clear();
         m_batch.clear();
         m_needed.clear();
@@ -191,11 +188,29 @@ namespace compute::svo {
 
         m_needed.clear();
         m_needed.reserve(needed.size());
+        m_additions.clear();
+        m_refreshes.clear();
         for (const NeededChunk& chunk : needed) {
-            if (chunk.key != kInvalidPageKey) m_needed.insert(chunk.key);
+            if (chunk.key == kInvalidPageKey || !m_needed.insert(chunk.key).second) continue;
+            if (ledger.needsRefresh(chunk.key))
+                m_refreshes.push_back({chunk.key, chunk.distSq, chunk.guaranteed, true});
+            else if (!ledger.isResident(chunk.key))
+                m_additions.push_back({chunk.key, chunk.distSq, chunk.guaranteed});
         }
-
-        buildAdditionQueue(needed, ledger, m_additions);
+        sortAdditionQueue(m_additions);
+        sortAdditionQueue(m_refreshes);
+        // Keep only still-demanded work. New revisions coalesce by key. Give
+        // the unserved tail first turn even during continuous publication.
+        if (!m_waiting.empty()) {
+            const auto rank = [this](PageKey key) {
+                auto i = m_waiting.find(key);
+                return i == m_waiting.end() ? SIZE_MAX : i->second;
+            };
+            std::stable_sort(m_refreshes.begin(), m_refreshes.end(),
+                [&](const auto& a, const auto& b) { return rank(a.key) < rank(b.key); });
+            m_waiting.clear();
+        }
+        m_stats.refreshes = static_cast<uint32_t>(m_refreshes.size());
 
         ledger.collectResidentPages(m_resident);
         buildEvictionQueue(m_resident, m_needed, m_evictions);
@@ -206,8 +221,16 @@ namespace compute::svo {
         m_stats.matched      = 0;
     }
 
+    size_t VirtualGeometryFrame::takeRefresh(size_t limit) {
+        const auto count = std::min(limit, m_refreshes.size());
+        m_waiting.clear();
+        for (size_t i = count; i < m_refreshes.size(); ++i)
+            m_waiting.emplace(m_refreshes[i].key, i);
+        return count;
+    }
+
     size_t VirtualGeometryFrame::phase2(const std::vector<uint32_t>& freeSlots,
-                                        uint32_t meshBudget) {
+                                        uint32_t meshBudget, uint32_t dispatchCapacity) {
         const size_t matched = matchQueues(m_additions, m_evictions, freeSlots, meshBudget, m_batch);
 
         m_stats.matched = static_cast<uint32_t>(matched);
@@ -215,7 +238,18 @@ namespace compute::svo {
         else if (matched == meshBudget)       m_stats.bound = MatchBound::Budget;
         else                                  m_stats.bound = MatchBound::Supply;
 
-        return matched;
+        if (dispatchCapacity == UINT32_MAX) dispatchCapacity = meshBudget;
+        if (dispatchCapacity) {
+            const auto count = takeRefresh(dispatchCapacity > matched ? dispatchCapacity - matched : 0);
+            for (size_t i = 0; i < count; ++i) {
+                GeometryOperation op;
+                op.refresh = true;
+                op.addKey = m_refreshes[i].key;
+                m_batch.push_back(op);
+            }
+        }
+        m_stats.matched = static_cast<uint32_t>(m_batch.size());
+        return m_batch.size();
     }
 
     void VirtualGeometryFrame::phase3(IGeometryPhaseSink& sink) {

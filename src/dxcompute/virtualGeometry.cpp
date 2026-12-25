@@ -328,9 +328,17 @@ void VirtualGeometryManager::applyOperations(const Ops& ops) {
         auto& job = jobs[i];
         if (job.ready && raced && job.revision != source_.revision(page(job.key))) job.ready = false;
         residency_.stage(job.key, job.revision, job.ready, job.addition);
-        if (!job.ready) continue;
+        if (!job.ready) {
+            if (!job.addition) ++stats_.refreshDeferred;
+            continue;
+        }
         if (job.revision) ++stats_.transfers;
-        if (!job.addition) refreshed_.push_back(job.key);
+        if (!job.addition) {
+            auto submitted = residency_.pages().at(job.key);
+            refreshed_.emplace_back(job.key, submitted.slot);
+            submitted.revision = job.revision;
+            Residency::trace("refresh", job.key, submitted);
+        }
     }
 }
 
@@ -393,8 +401,13 @@ void VirtualGeometryManager::meshOperations(const Ops& ops) {
         added[op.slot] = true;
         batch_.push_back(page(op.addKey, op.slot, visible_.count(op.addKey) != 0));
     }
-    for (auto k : refreshed_) {
+    for (auto [k, oldSlot] : refreshed_) {
         auto slot = residency_.pages().at(k).slot;
+        ++stats_.refreshSlotChecks;
+        if (slot != oldSlot) {
+            ++stats_.refreshSlotChanges;
+            throw std::logic_error("DX12 refresh lost its density slot");
+        }
         added[slot] = true;
         batch_.push_back(page(k, slot, visible_.count(k) != 0));
     }
@@ -476,6 +489,10 @@ void VirtualGeometryManager::meshOperations(const Ops& ops) {
     f.fence = tick_;
     DX_CHECK(device_->getMainQueue()->getNativeQueue()->Wait(ready_.Get(), tick_));
 
+    if (wave41Tracing()) {
+        for (const auto& r : refreshed_) Residency::trace("publish", r.first, residency_.pages().at(r.first));
+        for (auto k : visible_) Residency::trace("draw", k, residency_.pages().at(k));
+    }
     packet.commands = &f.commands;
     packet.view = {vertices.getGpuAddress(), UINT(capacity_ * sizeof(renderer::vertex)), sizeof(renderer::vertex)};
     packet.ranges.clear();

@@ -38,6 +38,8 @@ namespace compute::render {
         uint32_t    scratchFirstVertex = 0;
         uint32_t    vertexCount        = 0;
 
+        uint64_t submission = 0;
+
         bool valid() const { return handle != kInvalidMeshHandle && vertexCount != 0; }
     };
 
@@ -166,9 +168,11 @@ namespace compute::render {
             uint32_t firstVertex = 0;
             uint32_t vertexCount = 0;
             bool     live        = false;
+            uint64_t submission = 0;
         };
 
         struct Pending {
+            uint64_t submission = 0;
             uint32_t handle             = kInvalidMeshHandle;
             uint32_t scratchFirstVertex = 0;
             uint32_t vertexCount        = 0;
@@ -208,6 +212,7 @@ namespace compute::render {
         std::unordered_map<uint32_t, uint32_t> m_byKey;
 
         std::vector<Pending> m_pending;
+        uint64_t m_submission = 0;
 
         uint32_t m_capacityVertices = 0;
         uint32_t m_head             = 0;

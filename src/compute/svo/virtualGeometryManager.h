@@ -152,6 +152,7 @@ namespace compute::svo {
 
         bool needed     = false;
         bool adding     = false;
+        bool refreshing = false;
         bool evicting   = false;
         bool batching   = false;
         bool guaranteed = false;
@@ -167,6 +168,8 @@ namespace compute::svo {
     struct VirtualGeometryStats {
         uint32_t neededChunks = 0;
         uint32_t additions    = 0;
+        uint32_t refreshes    = 0;
+        uint64_t refreshed = 0, refreshSlotChecks = 0, refreshSlotChanges = 0, refreshDeferred = 0;
         uint32_t evictions    = 0;
         uint32_t matched      = 0;
 
@@ -476,6 +479,7 @@ namespace compute::svo {
             uint64_t generation = 0;
             uint64_t contentRevision = 0;
 
+            std::array<uint32_t, 11> slots{};
             GeometryOperation match;
             render::PendingMesh pending;
         };
@@ -510,6 +514,13 @@ namespace compute::svo {
         void evictOne(const GeometryOperation& op);
 
         void buildDensityNeeded();
+        void traceMesh(const char* event, PageKey key, uint64_t revision) const;
+        uint64_t bakedRevision(PageKey key) const;
+        bool checkRefreshSlots(BatchChunk& chunk, bool snapshot);
+        // Request descriptors only. No change to cell, density, scratch or vertex pools.
+        uint32_t requestCapacity() const {
+            return m_config.maxChunksPerBatch + std::min(8u, m_config.maxChunksPerBatch);
+        }
 
         // ---- THE DEFERRED RESIDENCY BATCH ---------------------------------------------
         //

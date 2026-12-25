@@ -247,6 +247,7 @@ namespace compute::svo {
         case BatchedCoarseResidency::ArenaFull: return CoarseResidency::ArenaFull;
         case BatchedCoarseResidency::Deferred:
             CUDA_CHECK(cuMemcpyDtoDAsync(copy.dst, copy.src, kCoarsePageBytes, stream));
+            m_toroidal->releaseRead(stream);
             break;
         case BatchedCoarseResidency::Uploaded: break;
         }

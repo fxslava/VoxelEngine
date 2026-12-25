@@ -1,4 +1,5 @@
 #include "compute/svo/virtualGeometryManager.h"
+#include "compute/svo/voxelLayerCache.h"
 
 #include "compute/cuda/cudaAlgorithm.h"
 #include "compute/svo/mcContracts.h"
@@ -978,6 +979,12 @@ namespace compute::svo {
             m_stats.residencyPagesCopied += pairs;
         }
 
+        if (pairs) {
+            auto* fine = m_pager ? m_pager->toroidalCache() : nullptr;
+            auto* coarse = m_coarsePager ? m_coarsePager->toroidalCache() : nullptr;
+            if (fine) fine->releaseRead(m_stream);
+            if (coarse && coarse != fine) coarse->releaseRead(m_stream);
+        }
         m_residencyGrants.clear();
 
         // Compose only against planned slots. Revalidate availability at dispatch,

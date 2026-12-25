@@ -563,6 +563,7 @@ namespace compute::streaming {
             request.bytes         = bytes;
         }
 
+        m_pages.beforeOverwrite(m_stream);
         if (!m_decoder.decode(request, m_stream)) {
             m_pages.releaseSector(ref.lod, ref.sx, ref.sy, ref.sz, occupancy);
             ++m_stats.decodesRefused;
@@ -597,6 +598,7 @@ namespace compute::streaming {
         request.count           = static_cast<uint32_t>(m_claimScratch.size());
         request.containerChunks = chunks;
 
+        m_pages.beforeOverwrite(m_stream);
         if (!m_decoder.decode(request, m_stream)) {
             m_pages.releaseSector(ref.lod, ref.sx, ref.sy, ref.sz, occupancy);
             ++m_stats.decodesRefused;

@@ -88,9 +88,8 @@ namespace compute::svo {
     // old cache faulted, which meant the geometry tick could find itself doing a file read,
     // a CSG evaluation and a mip build inside what was nominally a lookup.
     //
-    // NOT the same object as VoxelLayerCache below it. That one is per-layer, round-robin
-    // and demand-faulted, and it is still what the AUTHORING path uses -- an in-memory
-    // layer being voxelized has no window and no camera. This one belongs to the streamer.
+    // VoxelLayerCache below is also renderer-owned. It unpacks only the
+    // contributions required by a demand composition outside this fast path.
     class ToroidalPageCache {
     public:
         bool initialize(CudaManager* cuda, const ToroidalPageCacheConfig& config = {});
@@ -98,6 +97,10 @@ namespace compute::svo {
 
         bool isReady() const { return m_cuda != nullptr && m_pool != 0; }
 
+        // Reader release is separate from the streamer's availability event.
+        // Record immediately after the final DtoD copy, before meshing.
+        void releaseRead(CUstream reader);
+        void beforeOverwrite(CUstream writer);
         uint32_t cascades() const { return m_cascades; }
 
         // PER CASCADE, because a cascade whose world is 2 units across is given 4 slots an
@@ -223,6 +226,8 @@ namespace compute::svo {
         CudaManager* m_cuda = nullptr;
         CUdeviceptr  m_pool = 0;
 
+        CUevent m_readsDone = nullptr;
+        bool m_hasReaders = false;
         ToroidalPageCacheConfig m_config;
         mutable ToroidalPageCacheStats  m_stats;
 
@@ -242,25 +247,7 @@ namespace compute::svo {
     };
 
     struct VoxelLayerCacheConfig {
-        // ⚠️ MUST BE SEVERAL WHOLE SECTORS, AND 64 WAS ONE.
-        //
-        // faultInSector() decodes an ENTIRE sector -- kPagesPerSector == 64 pages -- for a
-        // caller that asked for one of them, betting that the neighbours will be wanted
-        // soon. With 64 slots that bet could never pay: each fault filled the cache exactly
-        // and evicted the whole of the previous one, so 64 pages were decoded and ~1 used,
-        // over and over. Measured on voxelized_rebake.scene: 731 hits against 2110
-        // evictions, 4253 acquires at 0.638 ms each, 22.6 ms a frame -- which was the whole
-        // of Phase 3.
-        //
-        // Sized in SECTORS for that reason. A slot is SVO_PAGE_VOXELS (32 KiB), so this is
-        // sectors * 64 * 32 KiB of VRAM.
-        // 32 is the knee, measured on voxelized_rebake.scene (frame / acquire avg):
-        //   1 sector  2 MiB  49.5 ms / 0.638 ms   <- one sector's decode evicts the last
-        //   16        32     41.3   / 0.237
-        //   32        64     37.8   / 0.167
-        //   64       128     37.6   / 0.076
-        // Past 32 the acquire keeps getting cheaper but the FRAME does not -- 0.2 ms for
-        // another 64 MiB -- because something else has become the bound.
+        // Capacity in individual pages. Sector siblings need separate demand.
         uint32_t slotCount = kPagesPerSector * 32;   // 32 sectors, 64 MiB
 
         // VRAM held for COMPRESSED containers, which is a different currency: a decoded

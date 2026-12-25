@@ -508,6 +508,7 @@ ResidencyStatus DensityPager::makeResidentStreamed(int32_t cx, int32_t cy, int32
     // spent on bytes that were about to be overwritten.
     const CUdeviceptr page0 = m_svo->getVoxelPool(0) + (size_t)slot * SVO_PAGE_VOXELS;
     CUDA_CHECK(cuMemcpyDtoDAsync(page0, source, SVO_PAGE_VOXELS, stream));
+    m_toroidal->releaseRead(stream);
 
     // NO MIP BUILD. The bake writes every cascade, so the pyramid over this chunk arrives
     // from disk as coarse pages rather than being rebuilt from the fine one on arrival --

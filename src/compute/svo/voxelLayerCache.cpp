@@ -68,6 +68,11 @@ namespace compute::svo {
             return false;
         }
 
+        if (cuEventCreate(&m_readsDone, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS) {
+            cuMemFree(m_pool);
+            m_pool = 0;
+            return false;
+        }
         m_cube.resize(m_cascades);
         m_sectorCube.resize(m_cascades);
 
@@ -93,8 +98,29 @@ namespace compute::svo {
         return true;
     }
 
+    void ToroidalPageCache::releaseRead(CUstream reader) {
+        if (!m_readsDone || !reader) return;
+        // A later reader can run concurrently. Its release includes the
+        // earlier reader, so one event covers all prior consumers.
+        if (m_hasReaders) CUDA_CHECK(cuStreamWaitEvent(reader, m_readsDone, 0));
+        CUDA_CHECK(cuEventRecord(m_readsDone, reader));
+        m_hasReaders = true;
+    }
+
+    void ToroidalPageCache::beforeOverwrite(CUstream writer) {
+        if (!m_hasReaders || !writer) return;
+        CUDA_CHECK(cuStreamWaitEvent(writer, m_readsDone, 0));
+        m_hasReaders = false;
+    }
+
     void ToroidalPageCache::destroy() {
-        if (m_cuda && m_cuda->isAvailable()) CUDA_CHECK(cuCtxSynchronize());
+        // StreamingManager has already drained its own writer at shutdown.
+        if (m_readsDone) {
+            if (m_hasReaders) CUDA_CHECK(cuEventSynchronize(m_readsDone));
+            cuEventDestroy(m_readsDone);
+            m_readsDone = nullptr;
+        }
+        m_hasReaders = false;
 
         if (m_pool) { cuMemFree(m_pool); m_pool = 0; }
 

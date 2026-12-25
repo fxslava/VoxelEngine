@@ -559,6 +559,7 @@ namespace compute::svo {
                 // what the caller is holding, so it is not an answer to this decode.
                 m_cache->invalidate(request.cacheKey);
             } else if (resident != 0) {
+                m_cache->waitForAccess(stream);
                 dContainer = resident;
                 ++m_cacheHits;
             }

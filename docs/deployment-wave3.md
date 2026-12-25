@@ -1,6 +1,6 @@
 # ISOLITH Editor 0.3.0 for Windows x64
 
-**NO-GO for installer release.** The executable builds, the real wizard starts, and the portable editor passes the DX12 and authoring checks below. Setup was cancelled before it wrote an installation. No disposable Windows account or VM was available in this non-elevated session. An installation under the active account was not authorized as a substitute.
+**GO for local Windows x64 deployment on the tested configuration.** Interactive and unattended installation, Start menu launch, same-version reinstall, a versioned test upgrade, project preservation and removal all passed. The approved current-account test used redirected editor data and disposable installation paths. No ISOLITH installation remains. Clean-machine compatibility and upgrades from a historical release remain unverified.
 
 ## Local delivery
 
@@ -14,9 +14,9 @@ The build used clean source commit `6ad3017b9c045b763567b6b610af3640739e4495` on
 | Hash list | `C:\VoxelEngine\artifacts\ISOLITH\0.3.0\win-x64\SHA256SUMS.txt` |
 | Build and setup sources | `C:\VoxelEngine\tools\Build-Installer.ps1`, `C:\VoxelEngine\tools\ISOLITH.iss` |
 | Logo master and Windows icon | `C:\VoxelEngine\assets\branding\ISOLITH.png`, `C:\VoxelEngine\assets\branding\ISOLITH.ico` |
-| Setup capture | `C:\VoxelEngine\artifacts\wave3-validation\20261225-184006-066\setup.png` |
-| Startup capture | `C:\VoxelEngine\artifacts\wave3-validation\20261225-184008-765\splash.png` |
-| Foundry editor capture | `C:\VoxelEngine\artifacts\wave3-validation\20261225-184008-765\editor.png` |
+| Setup capture | `C:\VoxelEngine\artifacts\wave3-validation\20261225-185043-201\setup.png` |
+| Startup capture | `C:\VoxelEngine\artifacts\wave3-validation\20261225-185043-201\splash.png` |
+| Foundry editor capture | `C:\VoxelEngine\artifacts\wave3-validation\20261225-185043-201\editor.png` |
 | Icon proof | `C:\VoxelEngine\artifacts\Validation\ISOLITH-icons.png` |
 
 Both Setup and VoxelEditor are **unsigned**. No signing certificate was supplied. The hash list covers all 48 portable files, Setup and the manifest. All 50 entries matched.
@@ -55,7 +55,7 @@ For logo regeneration only, run `.\tools\Extract-EditorIcon.ps1 .\artifacts\wave
 
 ## Install, upgrade and remove
 
-These are operating instructions for a test profile or an intended installation. The installation lifecycle remains unverified. Close the editor first. Run the EXE for interactive setup. The per-user default is `%LOCALAPPDATA%\Programs\ISOLITH` with a Start menu entry and optional desktop icon. The finish-page launch is opt-in and disabled during silent setup. The stable Inno AppId is `ISOLITH.Editor`.
+Close the editor first. Run the EXE for interactive setup. The per-user default is `%LOCALAPPDATA%\Programs\ISOLITH` with a Start menu entry and optional desktop icon. The finish-page launch is opt-in and disabled during silent setup. The stable Inno AppId is `ISOLITH.Editor`.
 
 The following commands use the variables from the verification block. Run the same setup command with the newer EXE to upgrade in place. Omit `/TASKS=desktopicon` to keep the default on fresh installs. Use `/DIR="C:\Path With Spaces\ISOLITH"` to override the install directory.
 
@@ -84,11 +84,11 @@ The version marker selects `%LOCALAPPDATA%\ISOLITH\Editor` before logging starts
 
 ## Acceptance record
 
-The test host was Windows x64 build 26300 with Intel UHD Graphics 630. GPU tests ran sequentially. The setup evidence directory is `C:\VoxelEngine\artifacts\wave3-validation\20261225-184006-066`. All other final logs and captures below are in `C:\VoxelEngine\artifacts\wave3-validation\20261225-184008-765`.
+The test host was Windows x64 build 26300 with Intel UHD Graphics 630. GPU tests ran sequentially. The setup evidence directory is `C:\VoxelEngine\artifacts\wave3-validation\20261225-184006-066`. The portable validation logs and captures are in `C:\VoxelEngine\artifacts\wave3-validation\20261225-184008-765`.
 
 | Check | Result and evidence |
 | --- | --- |
-| Real setup startup | Wizard showed the approved mark and version. `interactive.log` records 64-bit per-user mode, HKCU and no elevation. Cancel returned 2. No installed product or personal shortcuts were created. |
+| Setup preview | Wizard showed the approved mark and version. `interactive.log` records 64-bit per-user mode, HKCU and no elevation. Cancel returned 2. This preview created no installation or shortcuts. The full tests are recorded below. |
 | Native regressions | `LastTest.log` and `w3-contracts.log` show 369 host tests including backend selection plus GPU mesh and density tests passed. |
 | Portable location | Copied all files to `C:\Users\Admin\AppData\Local\Temp\ISOLITH 6ad3017 山é`, with a separate Unicode data root, unrelated working directory, Windows-only PATH and cleared CUDA variables. The copy was retained under `tested-copy` after verification. See `verification.log`, `imports.log` and `wave3-final.log`. |
 | Splash and viewport | `portable.log` records the first presented frame. The harness observed the editor after 5,424 ms. `no-splash.log` and `results.log` confirm startup without a splash. Both returned 0. |
@@ -104,4 +104,31 @@ cmake --build out\build\editor-dx12 --target VoxelTests --parallel 6
 ctest --test-dir out\build\editor-dx12 -R Native --output-on-failure
 ```
 
-**Release gate still open.** In an interactive disposable Windows profile or VM, run `.\tools\Test-Deployment.ps1 -Setup $setup`. This exercises interactive installation to a Unicode path, the registered entry and Start shortcut, an edited scene, silent same-version installation with a desktop shortcut, reopening, and silent removal with file preservation checks. It changes real per-user shell and registry state. None of those installation checks has passed yet. Also pending are a fresh silent install, default directory install, true previous-version upgrade (no prior ISOLITH installer was supplied), clean-machine offline operation without development tools and multi-monitor DPI transitions. The portable tests used a development workstation and did not disconnect its network.
+## Guarded installation results
+
+Testing used the approved current Windows account without elevation. Before each run the harness checked for an existing installation, product registration, shortcuts and user data. The test used a unique installation directory containing spaces and `山é`, with separate editor data, project and working directories. Setup used the real Start menu, desktop and HKCU registration. The installer EXE and distribution are unchanged. Only the validation harness and report changed after the build.
+
+| Test | Result | Evidence directory |
+| --- | --- | --- |
+| Interactive 0.3.0 and silent same-version reinstall | Both returned 0. The installed Start menu shortcut launched Foundry. The splash closed at the first presented frame. Setup created the optional desktop shortcut on reinstall. | `C:\VoxelEngine\artifacts\wave3-validation\20261225-185043-201` |
+| Fresh silent 0.3.0 | Returned 0. All 48 payload files and both shortcuts matched. The editor did not launch automatically. Uninstall returned 0 and removed the temporary application directory. | `C:\VoxelEngine\artifacts\wave3-validation\silent-20261225-185024-698` |
+| Fresh silent 0.2.99 test package followed by silent 0.3.0 | Both returned 0. Setup reused the registered path and updated the Installed Apps version. The installed EXE hash changed from `84440672…` to the verified release hash `27819872…`. | `C:\VoxelEngine\artifacts\wave3-validation\20261225-185207-255` |
+
+The first interactive attempt installed successfully, then the harness misread the Unicode shortcut target through WScript.Shell. The uninstaller ran immediately. The silent run compared both readers and showed WScript replacing `山` with `?`. The harness now uses Shell.Application, verifies the full target, arguments and working directory, and launches the actual Start menu link. The successful interactive rerun supersedes that attempt.
+
+Both full runs saved 38 edits with a voxel sidecar and journal. The editor reopened each project after setup from an unrelated working directory. Frame 300 matched the original PNG byte for byte with the same hash as the portable run. All 14 files in each data snapshot matched their SHA-256 values across setup and again across uninstall. They include the scene, journal, voxel data, layout, assets and log. The uninstaller removed the managed files and preserved the deliberately unregistered `unmanaged.scene` in the test directory. See `results.log`, `before-upgrade.csv`, `before-uninstall.csv`, `upgrade.log` and `uninstall.log` in each full run.
+
+**Cleanup verified.** `C:\VoxelEngine\artifacts\wave3-validation\20261225-185207-255\final-check.log` records the independent recheck of all 28 saved file hashes, absent shortcuts and absent registration in the 32-bit and 64-bit registry views for the current user and local machine. No editor or installer process remained. All 50 release hashes still matched.
+
+### Repeat the tests
+
+Use an interactive disposable Windows account or an explicitly authorized test account. These commands create real per-user entries and uninstall before returning. Run sequentially with the PowerShell variables above. For the upgrade test, supply the older installer next to its matching `portable` directory.
+
+```powershell
+.\tools\Test-Deployment.ps1 -Setup $setup
+.\tools\Test-Deployment.ps1 -Setup $setup -SilentFirst
+$oldSetup = 'C:\VoxelEngine\out\wave3-upgrade-fixture\ISOLITH-Editor-0.2.99-win-x64-Setup.exe'
+.\tools\Test-Deployment.ps1 -Setup $setup -PreviousSetup $oldSetup -SilentFirst
+```
+
+**Limits.** No historical ISOLITH release was supplied. The test-only predecessor used the earlier development binary retained in `win-x64.previous-20261225-183957966`. Its installer version and package marker were set to 0.2.99 with the same Inno script and AppId. Its editor resource still says 0.3.0. This verifies version registration, replacement of a different binary and preservation of an edited project. It cannot establish compatibility with arbitrary historical formats. The default installation directory, a separate clean machine without development tools, disconnected networking and multi-monitor DPI transitions were not tested. Both executables remain unsigned. Nothing was published.

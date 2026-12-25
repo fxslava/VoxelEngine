@@ -4,6 +4,8 @@
 param(
     [Parameter(Mandatory,ParameterSetName='Install')]
     [Parameter(Mandatory,ParameterSetName='Preview')][string]$Setup,
+    [Parameter(ParameterSetName='Install')][string]$PreviousSetup,
+    [Parameter(ParameterSetName='Install')][switch]$SilentFirst,
     [Parameter(Mandatory,ParameterSetName='Preview')][switch]$PreviewOnly,
     [Parameter(Mandatory,ParameterSetName='Portable')][string]$PortableOnly
 )
@@ -15,6 +17,15 @@ if ($PortableOnly) {
     $portable = Join-Path (Split-Path -Parent $Setup) 'portable'
 }
 $version = (Get-Content -LiteralPath "$portable\config\isolith.version" -Raw).Trim()
+$initialSetup = $Setup
+$initialPackage = $portable
+$initialVersion = $version
+if ($PreviousSetup) {
+    $initialSetup = (Resolve-Path -LiteralPath $PreviousSetup).Path
+    $initialPackage = Join-Path (Split-Path -Parent $initialSetup) 'portable'
+    $initialVersion = (Get-Content -LiteralPath "$initialPackage\config\isolith.version" -Raw).Trim()
+    if ([version]$initialVersion -ge [version]$version) { throw 'Expected an older setup and its portable folder.' }
+}
 $reg = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ISOLITH.Editor_is1'
 $start = Join-Path ([Environment]::GetFolderPath('Programs')) 'ISOLITH Editor.lnk'
 $desktop = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'ISOLITH Editor.lnk'
@@ -41,6 +52,7 @@ function Write-Result([string]$Text) {
     $Text | Tee-Object -FilePath "$test\results.log" -Append
 }
 if ($Setup) { Write-Result "Testing $Setup SHA256 $((Get-FileHash -LiteralPath $Setup).Hash)" }
+if ($PreviousSetup) { Write-Result "Upgrading from $initialSetup SHA256 $((Get-FileHash -LiteralPath $initialSetup).Hash)" }
 Write-Result "Destination $app, local data $userDir, working directory $cwd"
 
 # Only send window messages to windows belonging to the processes under test.
@@ -137,7 +149,7 @@ function Confirm-Exit($Process,[string]$Name) {
     if ($Process.ExitCode -ne 0) { throw "$Name failed" }
 }
 function Invoke-Wizard {
-    $setupProcess = Start-Process $Setup "/DIR=""$app"" /LOG=""$test\interactive.log""" -PassThru
+    $setupProcess = Start-Process $initialSetup "/DIR=""$app"" /LOG=""$test\interactive.log""" -PassThru
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $clicks = 0
     $child = $null
@@ -167,25 +179,31 @@ function Invoke-Wizard {
     Confirm-Exit $setupProcess 'Interactive setup'
     if ($clicks -lt 2) { throw 'Expected to navigate the wizard' }
 }
-function Confirm-Installed([bool]$DesktopIcon) {
+function Confirm-Installed([bool]$DesktopIcon, [string]$Package, [string]$ExpectedVersion) {
     $entry = Get-ItemProperty -LiteralPath $reg
-    if ($entry.DisplayName -notlike 'ISOLITH Editor*' -or $entry.DisplayVersion -ne $version -or
+    if ($entry.DisplayName -ne 'ISOLITH Editor' -or $entry.DisplayVersion -ne $ExpectedVersion -or
         $entry.InstallLocation.TrimEnd('\') -ne $app) { throw 'Unexpected Installed Apps entry' }
+    if (Get-Process -Name VoxelEditor -ErrorAction SilentlyContinue) { throw 'Unexpected editor launch' }
     if ((Test-Path -LiteralPath $desktop) -ne $DesktopIcon) { throw 'Unexpected desktop icon state' }
-    $shell = New-Object -ComObject WScript.Shell
+    # WScript.Shell converts some Unicode characters to '?' when reading
+    # TargetPath. Inspect the same Unicode link that Explorer launches.
+    $shell = New-Object -ComObject Shell.Application
     foreach ($link in $start,$desktop) {
         if (!$DesktopIcon -and $link -eq $desktop) { continue }
-        $target = $shell.CreateShortcut($link)
-        if ($target.TargetPath -ne $exe -or $target.Arguments) { throw "Unexpected shortcut $link" }
-        Write-Result "$link -> $($target.TargetPath)"
+        $folder = $shell.Namespace((Split-Path -Parent $link))
+        $target = $folder.ParseName((Split-Path -Leaf $link)).GetLink
+        if ($target.Path -ne $exe -or $target.Arguments -or $target.WorkingDirectory -ne $app) {
+            throw "Unexpected shortcut $link"
+        }
+        Write-Result "$link -> $($target.Path)"
     }
-    foreach ($file in Get-ChildItem -LiteralPath $portable -Recurse -File) {
-        $dest = $app + $file.FullName.Substring($portable.Length)
+    foreach ($file in Get-ChildItem -LiteralPath $Package -Recurse -File) {
+        $dest = $app + $file.FullName.Substring($Package.Length)
         if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath $dest).Hash) {
             throw "Installation differs from portable distribution at $dest"
         }
     }
-    Write-Result "Installed Apps $($entry.DisplayName) $version, payload verified"
+    Write-Result "Installed Apps $($entry.DisplayName) $ExpectedVersion, payload verified, editor SHA256 $((Get-FileHash -LiteralPath $exe).Hash)"
 }
 function Invoke-DeploymentEditor([string]$Name,[string]$Options) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -300,8 +318,13 @@ if ($PreviewOnly) {
 }
 $silent = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
 try {
-    Invoke-Wizard
-    Confirm-Installed $false
+    if ($SilentFirst) {
+        $install = Start-Process $initialSetup "$silent /SP- /DIR=""$app"" /LOG=""$test\silent.log""" -PassThru
+        Confirm-Exit $install 'Fresh silent setup'
+    } else {
+        Invoke-Wizard
+    }
+    Confirm-Installed $false $initialPackage $initialVersion
     Invoke-DeploymentEditor 'shortcut'
     Save-BrushProject
     # Check that the installer owns only its own files, even inside {app}.
@@ -311,8 +334,8 @@ try {
     $before = Get-PreservedFiles
     $before | Export-Csv -LiteralPath "$test\before-upgrade.csv" -NoTypeInformation -Encoding UTF8
     $upgrade = Start-Process $Setup "$silent /SP- /TASKS=desktopicon /LOG=""$test\upgrade.log""" -PassThru
-    Confirm-Exit $upgrade 'Silent in-place reinstall'
-    Confirm-Installed $true
+    Confirm-Exit $upgrade "Silent in-place setup $initialVersion to $version"
+    Confirm-Installed $true $portable $version
     Confirm-PreservedFiles $before
     Confirm-BrushProject
     $before = Get-PreservedFiles

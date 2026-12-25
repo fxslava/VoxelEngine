@@ -185,7 +185,12 @@ struct TerrainPanel::Impl {
     int orders[2]={0,1};
     TerrainImport options;
     char path[1024]{};
-    bool replace=false;
+    bool replace=false, focusImport=false, importTab=false;
+    struct Preset {
+        float radius, strength, spacing, hardness, falloff;
+        bool square=false;
+    };
+    Preset presets[3]={{1,.25f,.25f,.8f,1},{5,1,.25f,.25f,1},{24,1,.25f,0,1}};
     std::vector<Ray> rays;
     Result preview;
     std::string status;
@@ -322,11 +327,13 @@ struct TerrainPanel::Impl {
             ImGui::EndTable();
         }
         if(ImGui::Combo("Preset",&preset,"Detail\0Standard\0Broad\0")) {
-            brush.radius=preset==0?1.f:preset==1?5.f:24.f;
-            brush.strength=preset==0?.25f:1.f;
-            brush.hardness=preset==0?.8f:preset==1?.25f:0.f;
-            spacing=.25f;
-            brush.falloff=1.f;
+            const auto& p=presets[preset];
+            brush.radius=p.radius;
+            brush.strength=p.strength;
+            brush.hardness=p.hardness;
+            brush.falloff=p.falloff;
+            brush.square=p.square;
+            spacing=p.spacing;
         }
         ImGui::DragFloat("Radius (m)",&brush.radius,.1f,.05f,500.f,"%.2f",ImGuiSliderFlags_AlwaysClamp);
         const bool displacement=!voxel && (brush.tool==Tool::Raise || brush.tool==Tool::Lower ||
@@ -344,6 +351,8 @@ struct TerrainPanel::Impl {
             ImGui::InputFloat("Reference Y",&brush.reference);
         if(brush.tool==Tool::Noise || brush.tool==Tool::Terrace)
             ImGui::DragFloat(brush.tool==Tool::Noise?"Frequency":"Step (m)",&brush.frequency,.05f,.001f,100.f,"%.3f",ImGuiSliderFlags_AlwaysClamp);
+        if(ImGui::Button("Update session preset"))
+            presets[preset]={brush.radius,brush.strength,spacing,brush.hardness,brush.falloff,brush.square};
         ImGui::TextWrapped("Drag on the surface. Ctrl inverts, Shift smooths, Esc cancels. Release to publish.");
         if(!voxel) ImGui::TextWrapped("Select an imported height patch. For caves or overhangs use Voxel.");
     }
@@ -465,8 +474,10 @@ struct TerrainPanel::Impl {
             } else if(resolved) ImGui::TextDisabled("No surface hit");
             ImGui::BeginDisabled(busy());
             if(ImGui::BeginTabBar("Terrain")) {
-                if(ImGui::BeginTabItem("Brushes")) { brushes(); ImGui::EndTabItem(); }
-                if(ImGui::BeginTabItem("Gaea import")) {
+                if(ImGui::BeginTabItem("Brushes")) { importTab=false; brushes(); ImGui::EndTabItem(); }
+                if(ImGui::BeginTabItem("Gaea import",nullptr,focusImport ? ImGuiTabItemFlags_SetSelected : 0)) {
+                    focusImport=false;
+                    importTab=true;
                     ImGui::BeginDisabled(task.valid() || !gridReady);
                     importUI(current,factory);
                     ImGui::EndDisabled();
@@ -490,7 +501,7 @@ struct TerrainPanel::Impl {
             }
             return;
         }
-        if(!gridReady) { cancel(); return; }
+        if(!gridReady || importTab || focusImport) { cancel(); return; }
         input(camera,viewport,current,factory);
     }
 };
@@ -502,6 +513,18 @@ void TerrainPanel::shutdown() {
     if(state->task.valid()) state->task.wait();
     state->sampler={};
     state->dispatch={};
+}
+void TerrainPanel::selectImport(const std::string& path) {
+    if(busy()) return;
+    state->replace=false;
+    state->active=false;
+    state->focusImport=true;
+    state->options.unsigned16=std::filesystem::path(path).extension()==".r16";
+    state->status="Check the source dimensions, mapping and target before replacing a layer.";
+    if(path.size()>=sizeof(state->path)) {
+        state->status="Path exceeds the import limit.";
+        state->path[0]=0;
+    } else std::memcpy(state->path,path.c_str(),path.size()+1);
 }
 void TerrainPanel::requestHistory(bool redo) {
     if(!busy()) state->history=redo?1:-1;

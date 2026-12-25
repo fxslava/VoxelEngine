@@ -28,7 +28,7 @@ namespace {
         if (extension == ".png"  || extension == ".jpg"  ||
             extension == ".jpeg" || extension == ".tga"  ||
             extension == ".bmp")                          return editor::AssetKind::Texture;
-        if (extension == ".r32")                          return editor::AssetKind::Heightmap;
+        if (extension == ".r32" || extension == ".r16" || extension == ".raw") return editor::AssetKind::Heightmap;
         return editor::AssetKind::Other;
     }
 
@@ -183,9 +183,8 @@ namespace editor {
             assets->loadTextureAsync(entry.uri);
             break;
         case AssetKind::Heightmap:
-            LOG_WARN("[Editor] '{}' is a raw heightmap, and heightmaps are disabled. The engine "
-                     "builds terrain from the CSG tree alone, which is what lets the vista cull "
-                     "empty space exactly.", entry.relativePath);
+            // The import panel owns validation and the explicit replacement decision.
+            terrainPath = (fs::path(root) / entry.relativePath).string();
             break;
         case AssetKind::Other:
             LOG_WARN("[Editor] No loader for '{}'.", entry.extension);
@@ -409,6 +408,9 @@ namespace editor {
                 if (entry.kind == AssetKind::Mesh) {
                     ImGui::Separator();
                     ImGui::TextDisabled("Double-click to load and place, or drag into the scene.");
+                } else if (entry.kind == AssetKind::Heightmap) {
+                    ImGui::Separator();
+                    ImGui::TextDisabled("Double-click to set placement in Sculpt > Gaea import.");
                 } else if (entry.kind == AssetKind::Material) {
                     ImGui::Separator();
                     ImGui::TextDisabled("Drag onto an entity to use this material.");

@@ -1,4 +1,5 @@
 #include "compute/svo/terrainAuthoring.h"
+#include "../support/terrain_brush_reference.h"
 #include "compute/svo/vistaManager.h"
 #include "core/logger.h"
 #include "dxcompute/offlineBake.h"
@@ -471,6 +472,7 @@ int main() try {
     debug->EnableDebugLayer();
     ComPtr<ID3D12Device> device;
     require(SUCCEEDED(D3D12CreateDevice(nullptr,D3D_FEATURE_LEVEL_11_0,IID_PPV_ARGS(&device))),"D3D12 device unavailable");
+    test_utils::checkTerrainBrushes(fixture.dir,device.Get());
     paired(device.Get(),fixture.dir);
     largeStrokes(device.Get(),fixture.dir);
     ComPtr<ID3D12InfoQueue> info;

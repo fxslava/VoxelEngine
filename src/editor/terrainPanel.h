@@ -16,6 +16,7 @@ namespace editor {
         bool busy() const;
         void shutdown();
         void requestHistory(bool redo);
+        void selectImport(const std::string& path);
     private:
         struct Impl;
         std::unique_ptr<Impl> state;

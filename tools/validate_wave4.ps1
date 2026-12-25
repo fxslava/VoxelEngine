@@ -30,7 +30,7 @@ try {
         }
         $results[$Name]=$status
         [pscustomobject]@{test=$Name;result=$status;detail=$message} |
-            Export-Csv "$out/results.csv" -NoTypeInformation -Append
+            Export-Csv "$out/results.csv" -Append
         Write-Host "$Name $status $message"
     }
     function Invoke-Build([string]$Mode) {
@@ -148,13 +148,16 @@ try {
     Invoke-Check canyon {
         if ((Get-Item -LiteralPath $Canyon).Length -ne 268435456) { throw 'Expected 8192 x 8192 float32' }
         $actions=Get-Content "$fixture/canyon-import.json" -Raw | ConvertFrom-Json
-        $actions[0].path=(Resolve-Path -LiteralPath $Canyon).Path
+        # Only the validation copy is withdrawn. Never rename a user's input.
+        Copy-Item -LiteralPath $Canyon -Destination "$out/import-source.r32"
+        if ((Get-FileHash "$out/import-source.r32").Hash -ne (Get-FileHash $Canyon).Hash) { throw 'Fixture mismatch' }
+        $actions[0].path="$out/import-source.r32"
         ConvertTo-Json -InputObject $actions -Depth 10 | Set-Content "$out/import.json" -Encoding UTF8
         Get-FileHash $Canyon | Format-List | Out-File "$out/source.txt"
     }
     foreach ($m in 'dx','cu') {
         $live="$out/$m-live.scene"
-        Invoke-Check "$m-import" { Invoke-EditorRoute "$m-import" $m "$fixture/canyon.scene" "$out/import.json" $live } "build-$m",canyon
+        Invoke-Check "$m-import" { Invoke-EditorRoute "$m-import" $m "$fixture/canyon.scene" "$out/import.json" $live -Frames 600 } "build-$m",canyon
         Invoke-Check "$m-sculpt" { Invoke-EditorRoute "$m-sculpt" $m $live "$fixture/canyon-sculpt.json" "$out/$m-result.scene" -Frames 600 } "$m-import"
         Invoke-Check "$m-brushes" { Invoke-EditorRoute "$m-brushes" $m $live "$fixture/brushes.json" } "$m-import"
         Invoke-Check "$m-input" { Invoke-EditorRoute "$m-input" $m $live -Extra '--exercise-sculpt' } "$m-import"
@@ -164,8 +167,12 @@ try {
             if (Select-String "$out/$m-vista.log" -Pattern 'PageID [1-9]|[1-9]\d* chunks from PageID feedback') { throw 'Feedback was active' }
         } "$m-import"
     }
-    Invoke-Check dx-reload { Invoke-EditorRoute dx-reload dx "$out/cu-result.scene" "$fixture/canyon-check.json" } build-dx,cu-sculpt
-    Invoke-Check cu-reload { Invoke-EditorRoute cu-reload cu "$out/dx-result.scene" "$fixture/canyon-check.json" -Frames 900 } build-cu,dx-sculpt
+    Invoke-Check withdrawn {
+        Move-Item -LiteralPath "$out/import-source.r32" -Destination "$out/withdrawn.bin"
+        if (Test-Path "$out/import-source.r32") { throw 'Input still available' }
+    } canyon
+    Invoke-Check dx-reload { Invoke-EditorRoute dx-reload dx "$out/cu-result.scene" "$fixture/canyon-check.json" } build-dx,cu-sculpt,withdrawn
+    Invoke-Check cu-reload { Invoke-EditorRoute cu-reload cu "$out/dx-result.scene" "$fixture/canyon-check.json" -Frames 900 } build-cu,dx-sculpt,withdrawn
     Invoke-Check parity {
         python tools/compare_wave4.py "$out/dx-result.scene" "$out/cu-result.scene" *> "$out/parity.txt"
         if ($LASTEXITCODE) { throw 'See parity.txt' }

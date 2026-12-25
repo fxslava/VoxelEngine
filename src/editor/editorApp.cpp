@@ -503,6 +503,13 @@ namespace editor {
 
     void EditorApp::processSculptInput() {
         auto& viewport = editorUI.viewportControls();
+        if (!terrainPanel.busy()) {
+            auto path = editorUI.contentBrowser().takeTerrainPath();
+            if (!path.empty()) {
+                terrainPanel.selectImport(path);
+                runOptions.showSculpt = true;
+            }
+        }
         if (runOptions.showSculpt) {
             viewport.setSculptMode(true);
             runOptions.showSculpt = false;

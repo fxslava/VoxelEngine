@@ -42,6 +42,7 @@ namespace editor {
         void requestLoad(const AssetEntry& entry);
 
         bool consumeSpawnRequest(AssetEntry& out);
+        std::string takeTerrainPath() { std::string out; out.swap(terrainPath); return out; }
 
         const AssetEntry* find(const std::string& uri) const;
         const std::vector<AssetEntry>& entries() const { return catalogue; }
@@ -67,6 +68,7 @@ namespace editor {
 
         float tileSize = 96.0f;
 
+        std::string terrainPath;
         bool spawnPending = false;
         AssetEntry spawnRequest;
 

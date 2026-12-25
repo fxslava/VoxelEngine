@@ -1390,6 +1390,7 @@ TEST_F(OfflineVoxelizerTest, ACascadeTooFullForOneProgramIsSplitRatherThanSkippe
 #include "compute/svo/globalPageManager.h"
 #include "compute/svo/rockModifierSystem.h"
 #include "compute/svo/terrainAuthoring.h"
+#include "support/terrain_brush_reference.h"
 #include "compute/svo/vistaManager.h"
 #include "compute/svo/voxelizer.h"
 #include "core/pageIdFeedback.h"
@@ -1529,6 +1530,7 @@ TEST_F(NativeTerrainIsolation, PairedVirtualTerrain1537) {
         ~Temp(){std::error_code ec;fs::remove_all(dir,ec);}
     } temp;
     ASSERT_TRUE(fs::create_directory(temp.dir));
+    test_utils::checkTerrainBrushes(temp.dir,cuda);
     auto world=smallWorld(16384,1,1);
     world.coarseReservePages=0;
     VoxelDataProvider edits;

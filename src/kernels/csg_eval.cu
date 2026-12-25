@@ -224,7 +224,7 @@ extern "C" __global__ void csg_eval_chunk_kernel(
     uint32_t lodDim,
     float worldMinX, float worldMinY, float worldMinZ,
     float voxelSize,
-    float bandMetres,
+    float bandMetres, uint32_t lod,
     CUtexObject canvasHeight,
     float worldSpanX, float worldSpanZ,
 
@@ -293,10 +293,20 @@ extern "C" __global__ void csg_eval_chunk_kernel(
 
         uint8_t* addr = chunkBase + ly * (lodDim * lodDim) + lz * lodDim + lx;
 
-        const float d = accumulator
-                      ? csgEvalAccumulator(*s_program, wx, wy, wz, canvas)
-                      : csgEvalGeneral(*s_program, wx, wy, wz, canvas);
-
-        *addr = densityQuantise(d, bandMetres);
+        // Match DX12 box quadrature on the final composed, bounded field.
+        // Taps depend on world position and step only, including at a split.
+        const float r = lod ? voxelSize * 0.288675135f : 0.0f;
+        float sum = 0.0f;
+        for (int i = 0; i < (lod ? 4 : 1); ++i) {
+            const float sx = (i & 1) ? 1.f : -1.f;
+            const float sy = (i & 2) ? 1.f : -1.f;
+            const float x = wx + r*sx, y = wy + r*sy, z = wz + r*sx*sy;
+            const float d = accumulator
+                ? csgEvalAccumulator(*s_program, x, y, z, canvas)
+                : csgEvalGeneral(*s_program, x, y, z, canvas);
+            if (!lod) { *addr = densityQuantise(d, bandMetres); break; }
+            sum += fminf(255.f, fmaxf(0.f, 127.f - d / bandMetres * 127.f));
+        }
+        if (lod) *addr = static_cast<uint8_t>(sum * 0.25f + 0.5f);
     }
 }

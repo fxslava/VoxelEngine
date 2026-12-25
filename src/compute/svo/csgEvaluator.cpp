@@ -230,7 +230,7 @@ CsgEvaluator::DispatchStats CsgEvaluator::evaluateInto(
             fillPool, fillDim,
             config.worldMin.x, config.worldMin.y, config.worldMin.z,
             fillStep,
-            bandMetres,
+            bandMetres, target.lod,
             canvasHeight, worldSpanX, worldSpanZ,
             0u, 0u, 0u, fillDim - 1u, fillDim - 1u, fillDim - 1u
         );
@@ -321,7 +321,7 @@ void CsgEvaluator::evaluateSubdivided(const RockChunkParams& params, const Chunk
             fillPool, fillDim,
             config.worldMin.x, config.worldMin.y, config.worldMin.z,
             fillStep,
-            bandMetres,
+            bandMetres, target.lod,
             canvasHeight, worldSpanX, worldSpanZ,
             piece.min[0], piece.min[1], piece.min[2],
             piece.max[0], piece.max[1], piece.max[2]

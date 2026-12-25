@@ -4,6 +4,9 @@
 #include "renderer/vertex.h"
 #include <d3d12sdklayers.h>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <cstring>
 #include <cstdio>
 #include <stdexcept>
@@ -39,6 +42,49 @@ Buffer allocate(ID3D12Device* device, UINT64 bytes, D3D12_HEAP_TYPE type, D3D12_
     return result;
 }
 
+// Each case is the first cell of a separate page. Adjacent cells can emit as
+// well, so compare only the ordered first-cell vertices with the CUDA table.
+constexpr unsigned corner[] = {0, 1, 3, 2, 4, 5, 7, 6};
+constexpr unsigned slots = 259; // two individual probes, 256 cases and a plane
+
+void compareCases(const void* data) {
+#ifdef VOXEL_SOURCE_DIR
+    const auto source = std::filesystem::path(VOXEL_SOURCE_DIR);
+#else
+    const auto source = std::filesystem::absolute(__FILE__).parent_path().parent_path().parent_path();
+#endif
+    std::ifstream cuda(source / "src/kernels/mc.cu");
+    std::string line;
+    while (std::getline(cuda, line) && line.find("triTable[256][16]") == std::string::npos) {}
+    require(cuda.good(), "CUDA Marching Cubes table missing");
+    constexpr unsigned edgeStart[] = {0,1,2,3,4,5,6,7,0,1,2,3};
+    constexpr unsigned edgeEnd[] = {1,2,3,0,5,6,7,4,4,5,6,7};
+    const auto* draws = static_cast<const D3D12_DRAW_ARGUMENTS*>(data);
+    const auto* vertices = reinterpret_cast<const renderer::vertex*>(draws + slots);
+    for (unsigned cube = 0; cube < 256; ++cube) {
+        const auto& draw = draws[cube + 2];
+        require(bool(std::getline(cuda, line)), "truncated CUDA Marching Cubes table");
+        for (auto& ch : line) if (ch == '{' || ch == ',' || ch == '}') ch = ' ';
+        std::istringstream row(line);
+        for (unsigned j = 0; j < 16; ++j) {
+            int edge;
+            require(bool(row >> edge), "invalid CUDA Marching Cubes case");
+            if (edge < 0) break;
+            require(edge < 12 && draw.VertexCountPerInstance > j, "missing triangle");
+            const auto& pos = vertices[draw.StartVertexLocation + j].position;
+            const auto a = edgeStart[edge], b = edgeEnd[edge];
+            const float t = (cube & (1u << a)) ? 128.f / 255.f : 127.f / 255.f;
+            const auto interpolate = [&](unsigned bit) {
+                return ((corner[a] & bit) ? 1.f - t : 0.f) + ((corner[b] & bit) ? t : 0.f);
+            };
+            require(std::abs(pos.x - interpolate(1)) < 1e-5f &&
+                    std::abs(pos.y - interpolate(4)) < 1e-5f &&
+                    std::abs(pos.z - interpolate(2)) < 1e-5f, "CUDA triangle mismatch");
+        }
+    }
+    std::printf("256 GPU Marching Cubes cases match the CUDA table\n");
+}
+
 void run(ID3D12Device* device) {
     ComPtr<ID3D12CommandQueue> queue;
     D3D12_COMMAND_QUEUE_DESC desc{};
@@ -63,7 +109,7 @@ void run(ID3D12Device* device) {
     constexpr auto gpu = D3D12_HEAP_TYPE_DEFAULT;
     constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
     // The last page tests the scan carry across a full 256-thread group.
-    constexpr unsigned slots = 257, samples = 33 * 33 * 33, capacity = 6200;
+    constexpr unsigned samples = 33 * 33 * 33, capacity = 16000;
     constexpr auto densityBytes = slots * samples * sizeof(unsigned);
     constexpr auto commandBytes = slots * sizeof(D3D12_DRAW_ARGUMENTS);
     constexpr auto vertexBytes = capacity * sizeof(renderer::vertex);
@@ -74,6 +120,7 @@ void run(ID3D12Device* device) {
     auto back = allocate(device, vertexBytes, gpu, common);
     auto result = allocate(device, commandBytes + vertexBytes, D3D12_HEAP_TYPE_READBACK, write);
 
+    auto cases = allocate(device, commandBytes + vertexBytes, D3D12_HEAP_TYPE_READBACK, write);
     void* data = nullptr;
     D3D12_RANGE empty{};
     check(upload->Map(0, &empty, &data));
@@ -87,6 +134,13 @@ void run(ID3D12Device* device) {
         p[(slots - 1) * samples + i] = i / (33 * 33) < 16 ? 0xabcd00ff : 0xabcd007f;
     // Eight cells share this interior sample.
     p[samples + samples / 2] = 255;
+    for (unsigned cube = 0; cube < 256; ++cube) {
+        for (unsigned k = 0; k < 8; ++k) {
+            unsigned c = corner[k];
+            unsigned index = (c & 1) + ((c >> 1) & 1) * 33 + (c >> 2) * 33 * 33;
+            if (cube & (1u << k)) p[(cube + 2) * samples + index] = 255;
+        }
+    }
     upload->Unmap(0, nullptr);
     transition(front.Get(), common, srv);
     transition(back.Get(), common, uav);
@@ -97,10 +151,15 @@ void run(ID3D12Device* device) {
     dxcompute::Mesh mesh;
     mesh.initialize(device, slots, slots, capacity);
     std::vector<Page> initial;
-    for (unsigned i = 0; i < slots; ++i) initial.push_back({int(i),0,0,0,i,1});
+    for (unsigned i = 0; i < slots; ++i) initial.push_back({0,0,0,0,i,1});
     mesh.record(list.Get(), initial, {}, 0, density.Get(), back.Get(), commands.Get(), front.Get());
     transition(front.Get(), srv, uav);
-    transition(back.Get(), uav, srv);
+    transition(back.Get(), uav, read);
+    transition(commands.Get(), uav, read);
+    list->CopyBufferRegion(cases.Get(), 0, commands.Get(), 0, commandBytes);
+    list->CopyBufferRegion(cases.Get(), commandBytes, back.Get(), 0, vertexBytes);
+    transition(back.Get(), read, srv);
+    transition(commands.Get(), read, uav);
     Page hidden = initial.back();
     hidden.visible = 0;
     Page moved = initial[1];
@@ -124,13 +183,18 @@ void run(ID3D12Device* device) {
     check(fence->SetEventOnCompletion(1, nullptr));
     check(device->GetDeviceRemovedReason());
 
+    check(cases->Map(0, nullptr, &data));
+    compareCases(data);
+    cases->Unmap(0, &empty);
+
     for (unsigned frame = 0; frame < 3; ++frame) {
         auto stats = mesh.stats(frame);
         std::printf("frame=%u active=%u vertices=%u visible=%u overflow=%u\n", frame,
                     stats.activePages, stats.emittedVertices, stats.visibleVertices, stats.overflowPages);
         require(stats.activePages == (frame ? 3u : slots), "live page count");
-        require(!stats.overflowPages && stats.emittedVertices == 6174, "MC vertex count");
-        require(stats.visibleVertices == (frame == 1 ? 30u : 6174u), "visibility changed residency");
+        const auto expected = frame == 0 ? 6174u + 9468u : 6174u;
+        require(!stats.overflowPages && stats.emittedVertices == expected, "MC vertex count");
+        require(stats.visibleVertices == (frame == 1 ? 30u : expected), "visibility changed residency");
     }
     check(result->Map(0, nullptr, &data));
     auto* args = static_cast<D3D12_DRAW_ARGUMENTS*>(data);

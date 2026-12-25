@@ -3,7 +3,7 @@
 // the adjacent stored page at this cascade, including the edge and corner cases.
 ByteAddressBuffer source : register(t0);
 RWByteAddressBuffer density : register(u0);
-cbuffer Grid : register(b0) { float3 worldMin; float baseStep; }
+cbuffer Grid : register(b0) { float3 worldMin; float baseStep; float3 center; float radiusDab; float strength; }
 
 float smoothMin(float a, float b, float k) {
     float result = min(a, b);
@@ -181,6 +181,10 @@ void Generate(uint3 id : SV_DispatchThreadID) {
     float band = 2.0f * stepSize;
     uint3 local = uint3(id.x % dim, id.x / (dim*dim), (id.x / dim) % dim);
     uint value = 0;
+    if (job.w == 0xffffffffu) {
+        value = density.Load((page.w * count + id.x) * 4) & 255;
+        job.w = 0;
+    }
 #if LIVE_CSG
     if (job.y != 0) {
         float3 position = worldMin + float3(asint(page.xyz) * 32 + int3(local)) * stepSize;
@@ -195,7 +199,18 @@ void Generate(uint3 id : SV_DispatchThreadID) {
         if (!offset) continue;
         uint packed = source.Load(offset + (index & ~3u));
         uint sampleByte = (packed >> ((index & 3) * 8)) & 255;
-        value = blend(source.Load(address), value, sampleByte, asfloat(source.Load(address + 4)), band);
+        uint mode = source.Load(address);
+        value = mode == 0xffffffffu ? sampleByte : blend(mode, value, sampleByte, asfloat(source.Load(address + 4)), band);
+    }
+    if (radiusDab > 0 && stepSize == baseStep) {
+        float3 pos = worldMin + float3(asint(page.xyz) * 32 + int3(local)) * stepSize;
+        float d = distance(center, pos) - radiusDab;
+        if (d <= band) {
+            uint after = strength < 0 ? min(value, quantise(-d, band)) : max(value, quantise(d, band));
+            uint changed = uint(lerp(float(value), float(after), abs(strength)) + 0.5f);
+            // Bit 8 is private to the authoring UAV. A no-op never publishes an override.
+            value = changed | (changed != value ? 256u : 0u);
+        }
     }
     density.Store((page.w * count + id.x) * 4, value);
 }

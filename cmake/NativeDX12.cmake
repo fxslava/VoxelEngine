@@ -14,10 +14,11 @@ list(REMOVE_ITEM _native_renderer
     src/renderer/passes/worldPosProbePass.cpp
     src/renderer/passes/pageIdFeedbackPass.cpp)
 file(GLOB _native_compute CONFIGURE_DEPENDS RELATIVE "${CMAKE_SOURCE_DIR}" src/dxcompute/*.cpp)
-list(REMOVE_ITEM _native_compute src/dxcompute/density.cpp src/dxcompute/rawLayer.cpp)
+list(REMOVE_ITEM _native_compute src/dxcompute/authoring.cpp src/dxcompute/density.cpp src/dxcompute/rawLayer.cpp)
 add_library(voxel_dx12_shared STATIC
     src/editor/editorCamera.cpp
     src/editor/cameraState.cpp
+    src/compute/svo/voxelDataProvider.cpp
     src/compute/svo/vistaManager.cpp
     src/compute/svo/rockModifier.cpp
     src/compute/svo/sectorSpace.cpp
@@ -34,6 +35,7 @@ target_link_libraries(voxel_dx12_shared PUBLIC engine_core)
 target_compile_definitions(voxel_dx12_shared PUBLIC VOXEL_DX12_ONLY)
 
 add_library(voxel_dx12_density STATIC
+    src/dxcompute/authoring.cpp
     src/dxcompute/density.cpp
     src/dxcompute/rawLayer.cpp
     src/compute/svo/voxelLayerFile.cpp
@@ -81,6 +83,11 @@ add_dependencies(EditorApp EditorDx12 deploy_hlsl_EditorApp)
 add_executable(NativeVoxelTests
     tests/dxcompute/editorScene.cpp
     tests/suites/test_dx12_residency.cpp
+    tests/suites/test_voxel_data_provider.cpp
+    src/compute/svo/cascadeBudgetCoordinator.cpp
+    src/compute/memory/unifiedPagePool.cpp
+    tests/suites/test_page_residency_planner.cpp
+    tests/suites/test_cascade_budget_coordinator.cpp
     tests/suites/test_editor_undo.cpp
     tests/suites/test_csg_deletion.cpp
     tests/suites/test_backend_selection.cpp

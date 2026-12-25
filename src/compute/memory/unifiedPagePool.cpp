@@ -5,6 +5,7 @@
 #include <vector>
 
 namespace compute::memory {
+#ifndef VOXEL_DX12_ONLY
 bool UnifiedPagePool::initialize(uint32_t pageCount) {
     destroy();
     if (pageCount == 0) return false;
@@ -30,7 +31,9 @@ bool UnifiedPagePool::initialize(uint32_t pageCount) {
     return true;
 }
 
-void UnifiedPagePool::adopt(CUdeviceptr base, uint32_t pageCount) {
+#endif
+
+void UnifiedPagePool::adopt(uint64_t base, uint32_t pageCount) {
     destroy();
 
     m_base       = base;
@@ -50,7 +53,9 @@ void UnifiedPagePool::adopt(CUdeviceptr base, uint32_t pageCount) {
 }
 
 void UnifiedPagePool::destroy() {
+#ifndef VOXEL_DX12_ONLY
     if (m_ownsMemory && m_base) cuMemFree(m_base);
+#endif
 
     m_base       = 0;
     m_ownsMemory = false;
@@ -118,10 +123,13 @@ bool UnifiedPagePool::release(uint32_t pageIndex) {
     return true;
 }
 
+#ifndef VOXEL_DX12_ONLY
 bool UnifiedPagePool::clearPageAsync(uint32_t pageIndex, CUstream stream) const {
     if (!isHeld(pageIndex) || m_base == 0) return false;
     return cuMemsetD8Async(pageAddress(pageIndex), 0, kPageBytes, stream) == CUDA_SUCCESS;
 }
+
+#endif
 
 bool UnifiedPagePool::validate() const {
     if (m_ring.size() != m_pageCount || m_owner.size() != m_pageCount) return false;

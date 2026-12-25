@@ -1,4 +1,8 @@
 #include "dxcompute/density.h"
+#include "dxcompute/authoring.h"
+#include "dxcompute/residency.h"
+#include <chrono>
+#include <thread>
 #include "compute/svo/rockContracts.h"
 #include "core/logger.h"
 #include "scene/sceneSerializer.h"
@@ -144,10 +148,142 @@ namespace {
         expect(1,13,8,8,189);
         expect(1,1,2,3,164);
         expect(0,16,16,16,42);
-        expect(0,4,4,4,densityFromDistance(-5*scale,4));
+        expect(0,4,4,4,densityFromDistance(-4*scale,4));
         for (int h = 1; h != 8; ++h)
             expect(1, (h&1)?32:0, (h&4)?32:0, (h&2)?32:0, 190+h);
         std::puts("DX12 hybrid density: 14/14 samples passed (CSG, RAW, both LODs, all seven halo regions)");
+
+        // A private queue edits both sides of the positive X seam. No
+        // rendering queue resource is supplied to the authoring instance.
+        VoxelDataProvider edits;
+        if (!edits.open(fixture.directory / "work", 16, 24)) throw std::runtime_error("No journal");
+        std::array<uint8_t, SVO_PAGE_BYTES> expected{};
+        {
+            Authoring brush;
+            brush.initialize(device, edits, fixture.scene);
+            for (int i = 0; i < 2; ++i)
+                if (!brush.enqueue({{32,8,8},3.f,i ? -0.25f : 0.5f})) throw std::runtime_error("Dab rejected");
+            brush.update();
+            readPages(density, {{0,0,0,0,0,1}});
+            expect(0,32,8,8,191); // previous renderer snapshot
+            if (!brush.flush() || brush.stats().commits != 4 || brush.stats().hits != 2)
+                throw std::runtime_error("Overlapping edit transactions");
+            brush.enqueue({{32,8,8},3.f,1.f});
+            brush.update();
+            brush.cancel();
+            if (!brush.flush() || edits.generation() != 4) throw std::runtime_error("Cancel");
+            if (!edits.saveTo(fixture.directory / "saved") || !edits.close())
+                throw std::runtime_error("Snapshot");
+            auto stats = brush.stats();
+            std::printf("DX12 brush GPU %llu B, staging %llu B, %llu B readback, %llu commits, %llu hits\n",
+                        stats.gpuBytes, stats.stagingBytes, stats.transfers, stats.commits, stats.hits);
+        }
+        if (!edits.open(fixture.directory / "saved", 16, 24)) throw std::runtime_error("Reload");
+        density.setProvider(&edits);
+        for (unsigned lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            Page p{0,0,0,lod,0,1};
+            if (edits.readBlocking({lod,0,0,0}, expected.data()) != VoxelRead::Ready)
+                throw std::runtime_error("Lost parent");
+            if (!lod) {
+                std::array<uint8_t,SVO_PAGE_BYTES> rightData{};
+                if (edits.readBlocking({0,1,0,0}, rightData.data()) != VoxelRead::Ready ||
+                    rightData[8*32+8*1024] != 167) throw std::runtime_error("Lost repeated seam edits");
+            }
+            uint64_t revision;
+            if (!density.stage(p, revision) || !revision) throw std::runtime_error("Missing latest version");
+            readPages(density, {p});
+            if (!lod) expect(0,32,8,8,167);
+            for (unsigned y = 0; y < 32; ++y)
+                for (unsigned z = 0; z < 32; ++z)
+                    for (unsigned x = 0; x < 32; ++x)
+                        expect(0,x,y,z,expected[x+32*z+1024*y]);
+        }
+        std::puts("DX12 return to edited region: all 360448 samples match the reloaded journal");
+        density.setProvider(nullptr);
+
+        // Exceed the private GPU LRU, RAM and queue while walking an
+        // otherwise empty world. A returning stroke must fault the first
+        // edited page from disk, even when the render cache has never seen it.
+        {
+            entt::registry blank;
+            core::GlobalVoxelSettings w;
+            w.worldMin = {0,0,0};
+            w.worldMax = {131072,32,32};
+            w.gridX = 4096;
+            w.gridY = w.gridZ = 1;
+            core::SceneSerializer::setVoxelSettings(blank, w);
+            VoxelDataProvider churn;
+            if (!churn.open(fixture.directory / "pressure", 12, 11)) throw std::runtime_error("Pressure open");
+            Authoring brush;
+            brush.initialize(device, churn, blank);
+            // The camera is in the other half of the grid, even at LOD10.
+            // Compare actual ledger operations while private GPU jobs and
+            // writes are in flight. No timing assumption enters the oracle.
+            constexpr unsigned count = Residency::Slots + 1;
+            Residency control, edited;
+            VirtualGeometryFrame a, b;
+            density.setProvider(&churn);
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(3);
+            uint64_t times[2]{};
+            for (unsigned i = 0; i < count; ++i) {
+                while (!brush.enqueue({{16.f + i*32,16,16},4.f,0.5f})) {
+                    brush.update();
+                    if (std::chrono::steady_clock::now() > deadline) throw std::runtime_error("Pressure timeout");
+                    std::this_thread::yield();
+                }
+                brush.update();
+                auto key = makePageKey(3072 + (i*19) % 512,0,0,0);
+                std::vector<NeededChunk> needed{{key, 0.f, true}};
+                expandNeededAncestors(needed, SVO_MAX_LODS);
+                auto replay = [&](Residency& ledger, VirtualGeometryFrame& plan, unsigned run) {
+                    auto start = std::chrono::steady_clock::now();
+                    if (run) for (auto& [k,r] : ledger.pages())
+                        ledger.dirtyIfChanged(k, density.revision({pageKeyX(k),pageKeyY(k),pageKeyZ(k),
+                                                                pageKeyLod(k),r.slot,0}));
+                    ledger.plan(plan, needed, 24);
+                    ledger.apply(plan.batch(), i+1);
+                    ledger.flip();
+                    ledger.markVisible(key, i+1);
+                    times[run] += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now()-start).count();
+                };
+                replay(control,a,0);
+                replay(edited,b,1);
+                if (control.pages().size() != edited.pages().size() || !edited.refreshes().empty())
+                    throw std::runtime_error("Offscreen edits changed residency");
+                for (auto& [k,ref] : control.pages()) {
+                    auto& actual = edited.pages().at(k);
+                    if (actual.slot != ref.slot || actual.lastVisible != ref.lastVisible)
+                        throw std::runtime_error("Offscreen edits changed page history");
+                }
+            }
+            uint64_t fills = 0, evictions = 0, requests = 0, temperatures = 0;
+            for (unsigned l = 0; l < SVO_MAX_LODS; ++l) {
+                auto x = control.counters(l), y = edited.counters(l);
+                if (x.fills != y.fills || x.requests != y.requests || x.evictions != y.evictions ||
+                    x.temperatureUpdates != y.temperatureUpdates) throw std::runtime_error("Ledger mismatch");
+                fills += x.fills;
+                evictions += x.evictions;
+                requests += x.requests;
+                temperatures += x.temperatureUpdates;
+            }
+            density.setProvider(nullptr);
+            std::printf("DX12 paired %u frames: %llu requests, %llu fills, %llu evictions, %llu temperatures, "
+                        "mean planning %.2f / %.2f us\n", count, requests, fills, evictions, temperatures,
+                        times[0]/(1000.*count), times[1]/(1000.*count));
+            if (!brush.flush() || !brush.stats().evictions || !churn.stats().evictions)
+                throw std::runtime_error("Expected GPU and RAM churn");
+            if (!brush.enqueue({{16,16,16},4.f,0.5f}) || !brush.flush() ||
+                churn.readBlocking({0,0,0,0}, expected.data()) != VoxelRead::Ready ||
+                expected[16+16*32+16*1024] != 192 || !churn.stats().readBytes)
+                throw std::runtime_error("Missing latest edited density after tier migration");
+            std::printf("DX12 pressure %llu commits, %llu GPU evictions, %llu RAM evictions, %llu bytes read "
+                        "from disk, %llu written in %llu us, peak queue %zu\n",
+                        brush.stats().commits, brush.stats().evictions, churn.stats().evictions, churn.stats().readBytes,
+                        churn.stats().writtenBytes, churn.stats().writeMicros, churn.stats().peakQueueDepth);
+            if (brush.stats().commits != count + 1 || churn.stats().peakQueueDepth > 11)
+                throw std::runtime_error("Pressure accounting");
+        }
 
         // Start empty, then edit the exact ECS types consumed by the editor.
         entt::registry scene;

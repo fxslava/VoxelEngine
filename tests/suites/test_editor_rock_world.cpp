@@ -4,7 +4,7 @@
 #include "compute/svo/bitstreamArena.h"
 #include "compute/svo/autonomousBrushManager.h"
 #include "compute/svo/voxelDataProvider.h"
-#include "compute/svo/densityPager.h"
+#include "densityPagerFixture.h"
 #include "compute/streaming/packetContainer.h"
 #include "compute/svo/densityCompositor.h"
 #include "compute/svo/voxelGenerationSource.h"
@@ -556,7 +556,7 @@ TEST_F(EmptyVoxelWorldTest, RockWritesDensityWithNoTerrainBeneathIt) {
 
 class PagedEditTest : public EmptyVoxelWorldTest {
 protected:
-    compute::svo::DensityPager pager;
+    compute::svo::FixtureDensityPager pager;
     compute::svo::VoxelGenerationSource generation;
 
     virtual uint32_t arenaSlots() const { return 8; }

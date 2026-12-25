@@ -21,11 +21,33 @@ namespace editor {
             LOG_INFO("[Editor] DX12 Compute | {} | procedural CSG", core::wstringToString(desc.Description));
             geometry = std::make_unique<dxcompute::VirtualGeometryManager>();
             geometry->initialize(device, scene);
+            native = device.getNativeDevice();
+            bindEdits(scene);
             return true;
         } catch (const std::exception& e) {
             LOG_ERROR("[Editor] DX12 initialization failed: {}", e.what());
             return false;
         }
+    }
+
+    void Dx12EditorWorld::bindEdits(const entt::registry& scene) {
+        auto current = editsOf(scene);
+        if (current == edits) return;
+        if (authoring) authoring->cancel();
+        authoring.reset();
+        edits = std::move(current);
+        geometry->setProvider(edits.get());
+        if (edits) {
+            authoring = std::make_unique<dxcompute::Authoring>();
+            authoring->initialize(native, *edits, scene);
+        }
+    }
+
+    void Dx12EditorWorld::destroy() {
+        if (authoring && !authoring->flush()) LOG_ERROR("Failed to finish pending voxel edits");
+        authoring.reset();
+        geometry.reset();
+        edits.reset();
     }
 
     void Dx12EditorWorld::attach(core::EngineContext& ctx, const entt::registry& scene) {
@@ -67,6 +89,8 @@ namespace editor {
 
     uint64_t Dx12EditorWorld::tick(const entt::registry& scene, DirectX::XMFLOAT3 eye) {
         if (!geometry->stats().frame) lastFrame = std::chrono::steady_clock::now();
+        bindEdits(scene);
+        if (authoring && !authoring->idle()) authoring->update();
         geometry->refresh(scene);
         const auto signal = geometry->tick(eye);
         admitted += geometry->stats().admitted;
@@ -91,6 +115,16 @@ namespace editor {
         DXGI_QUERY_VIDEO_MEMORY_INFO local{}, nonlocal{};
         adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local);
         adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonlocal);
+        if (authoring) {
+            const auto gpu = authoring->stats();
+            const auto ram = edits->stats();
+            LOG_INFO("[Authoring] GPU {} B + staging {} B, {} resident {} dirty {} evictions {} queued {} B transferred, "
+                     "RAM {} B {} resident {} dirty {} evictions {} queued, disk {} B in {} us, "
+                     "render {} B {} dirty {} refreshes {} transfers {} us planning",
+                     gpu.gpuBytes, gpu.stagingBytes, gpu.resident, gpu.dirty, gpu.evictions, gpu.queued, gpu.transfers,
+                     ram.allocatedBytes, ram.residentChunks, ram.dirtyChunks, ram.evictions, ram.queueDepth,
+                     ram.writtenBytes, ram.writeMicros, s.densityBytes, s.dirty, s.refreshed, s.transfers, s.planningMicros);
+        }
         const auto metrics = geometry->densityMetrics();
         LOG_INFO("[DX12] {} | mean {:.2f} ms peak {:.2f} ms | working set {} MiB private {} MiB "
                  "DXGI local {} MiB nonlocal {} MiB | fills {} evictions {} broken chains {}",
@@ -100,6 +134,7 @@ namespace editor {
     }
 
     void Dx12EditorWorld::finish() {
+        if (authoring && !authoring->flush()) throw std::runtime_error("Could not flush voxel edits");
         geometry->finish();
         const auto& s = geometry->stats();
         if (s.frame)

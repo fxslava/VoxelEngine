@@ -9,7 +9,6 @@
 #include "compute/svo/densityCompositor.h"
 #include "compute/svo/densityPager.h"
 #include "compute/svo/rockModifierSystem.h"
-#include "compute/svo/svoLayerTopology.h"
 #include "compute/svo/svoManager.h"
 #include "compute/svo/terrainCanvas.h"
 #include "compute/svo/terrainFootprint.h"
@@ -789,6 +788,10 @@ namespace editor {
 
         if (!gridChanged && !terrainChanged && !modeChanged && !streamingChanged) return;
 
+        if (available && (gridChanged || terrainChanged) && brush.isReady() && !prepareEdits()) {
+            LOG_ERROR("Cannot change grids while edited data is pending");
+            return;
+        }
         settings = next;
 
         if (!available) return;
@@ -803,12 +806,28 @@ namespace editor {
 
         if (!gridChanged && !terrainChanged) return;
 
+        if (voxelizeTask.isRunning()) {
+            voxelizeTask.cancelAndJoin();
+            abandonVoxelize("World changed");
+        }
+        if (edits) {
+            brush.destroy();
+            if (auto* r = simEngine.getVoxelRenderer()) r->geometry()->vista().setProvider(nullptr);
+            if (auto* p = simEngine.getDensityPager()) p->setProvider(nullptr);
+            if (auto* p = simEngine.getCoarsePager()) p->setProvider(nullptr);
+            edits.reset();
+        }
         simEngine.waitForVoxelWorkIdle();
 
         releaseTerrain();
 
         if (gridChanged) {
+            shutdownWaterfall();
             if (!simEngine.reconfigureVoxelWorld(makeWorldConfig())) {
+                if (ctx) {
+                    ctx->svoManager = nullptr;
+                    ctx->voxelizer = nullptr;
+                }
                 LOG_ERROR("[Editor] Failed to rebuild the SVO at {}x{}x{}; voxel editing is now "
                           "disabled for this session.", settings.gridX, settings.gridY, settings.gridZ);
                 available = false;
@@ -822,6 +841,7 @@ namespace editor {
         replayPending = true;
 
         if (gridChanged) {
+            applyStreamingConfig();
             bringUpWaterfall();
         } else {
             if (waterfallReady) waterfall.reset();
@@ -1504,6 +1524,18 @@ namespace editor {
                              vs.culledEmpty, vs.culledHole, vs.culledGrid);
                 }
 
+                if (edits && brush.isReady()) {
+                    const auto& gpu = brush.stats();
+                    const auto ram = edits->stats();
+                    LOG_INFO("[Authoring] GPU {} B + pinned {} B, {} resident {} dirty {} evictions "
+                             "{} queued {} uploads {} readbacks, RAM {} B {} resident {} dirty "
+                             "{} evictions {} queued, disk {} B in {} us, {} B read",
+                             gpu.allocatedBytes, gpu.pinnedBytes, gpu.residentChunks, gpu.dirtyChunks,
+                             gpu.evictions, gpu.queueDepth, gpu.uploads, gpu.readbacks,
+                             ram.allocatedBytes, ram.residentChunks, ram.dirtyChunks, ram.evictions,
+                             ram.queueDepth, ram.writtenBytes, ram.writeMicros, ram.readBytes);
+                }
+
                 LOG_INFO("[Editor] Pull sources: {} chunks from PageID feedback, {} from the "
                          "vista. Those are the only two, and a chunk counted once is counted "
                          "for whichever asked first.",
@@ -1518,9 +1550,7 @@ namespace editor {
                         renderManager->geometry()->densityPager()) {
                     const compute::svo::CoordinatorResidencyStats& res = pager->residencyStats();
                     LOG_INFO("[Editor] On-demand density: {} pages granted outside the frame's "
-                             "plan, {} boundary samples refused for want of one. The first "
-                             "number is what the pull-only cache still owes: it must reach 0 "
-                             "when the edit path and the streamer write durable instead.",
+                             "plan, {} boundary samples deferred.",
                              res.onDemandGrants, res.unpredicted);
                 }
             }
@@ -1835,8 +1865,9 @@ namespace editor {
 
         voxelizeTask.cancelAndJoin();
         pendingLayer.reset();
-        drainStage  = VoxelizeDrain::Idle;
-        drainCursor = compute::svo::LayerTopologyStampCursor{};
+        offlineVoxelizer.destroy();
+        if (!prepareEdits()) LOG_ERROR("Could not finish authoring before shutdown");
+        brush.destroy();
         voxelizeComplete = nullptr;
 
         if (ctx) {
@@ -1863,6 +1894,7 @@ namespace editor {
         releaseLayerTextures();
 
         simEngine.destroy();
+        edits.reset();
         cuda.destroy();
 
         available    = false;
@@ -1878,10 +1910,11 @@ namespace editor {
 
         replaySculptFrom(registry);
 
+        bindEdits(registry);
         syncRocks(registry);
 
         syncVoxelLayers(registry);
-
+        brush.update();
         tickVoxelize();
     }
 
@@ -2038,7 +2071,8 @@ namespace editor {
 
         pendingLayer = std::make_unique<compute::svo::VoxelLayer>();
         if (!pendingLayer->initialize(&cuda, pendingLayerDesc,
-                                      svo->getGridX(), svo->getGridY(), svo->getGridZ())) {
+                                      svo->getGridX(), svo->getGridY(), svo->getGridZ(),
+                                      compute::svo::VoxelLayer::fileBackedPoolConfig())) {
             LOG_ERROR("[Editor] Could not create the voxel layer the bake streams into; nothing "
                       "has started and the CSG stack is untouched.");
             pendingLayer.reset();
@@ -2059,7 +2093,7 @@ namespace editor {
         task.maxLod         = compute::svo::SVO_MAX_LODS;
         task.bandMetres     = context.bandMetres;
         task.storage        = storage;
-        task.sink           = compute::svo::sectorStoreSink(pendingLayer->store());
+        task.fileLayer      = pendingLayer.get();
         task.progress       = &voxelizeProgressState;
         task.reservedPhases = 1;
 
@@ -2210,6 +2244,15 @@ namespace editor {
         compute::svo::VoxelLayerRegistry* layers = simEngine.getVoxelLayers();
         compute::svo::SvoManager* svo = simEngine.getSvoManager();
         if (!layers || !svo) return;
+        if (voxelizeTask.isRunning()) {
+            voxelizeTask.cancelAndJoin();
+            abandonVoxelize("Scene replaced");
+        }
+        if (edits && !prepareEdits()) {
+            LOG_ERROR("Cannot unload active voxel edits");
+            return;
+        }
+        layers->clear();
 
         const std::string dir = layerDirectoryFor(scenePath);
         if (dir.empty()) return;
@@ -2219,9 +2262,14 @@ namespace editor {
         std::error_code error;
         if (!std::filesystem::exists(dir, error)) return;
 
-        const uint32_t gridX = svo->getGridX();
-        const uint32_t gridY = svo->getGridY();
-        const uint32_t gridZ = svo->getGridZ();
+        // A post-load hook can run before the first tick of the new world.
+        // Validate and index the file against the incoming coordinate system.
+        const auto incoming = core::SceneSerializer::voxelSettingsOf(registry);
+        const uint32_t gridX = incoming.gridX;
+        const uint32_t gridY = incoming.gridY;
+        const uint32_t gridZ = incoming.gridZ;
+        const compute::svo::SvoWorldConfig sourceWorld{
+            incoming.worldMin, incoming.worldMax, gridX, gridY, gridZ};
 
         uint32_t opened = 0, missing = 0;
 
@@ -2256,33 +2304,10 @@ namespace editor {
                 // pitch is uniform in X on every axis, so deriving Y and Z from
                 // getVoxelSizeY/Z here put the region a whole chunk row out.
                 rocks->markDensityDirty(
-                    compute::svo::layerFootprintBounds(desc, svo->getWorldConfig()));
+                    compute::svo::layerFootprintBounds(desc, sourceWorld));
             }
 
             noteVoxelLayersChanged();
-        }
-
-        if (opened > 0) {
-            const compute::svo::LayerTopologyStamp stamp =
-                compute::svo::stampAllLayerTopology(*svo, *layers);
-
-            LOG_INFO("[Editor] Layer topology merged into the SVO: {} page(s) stamped across "
-                     "cascades 0x{:03x} (placeable 0x{:03x}) from {} sector(s); {} cell(s) were "
-                     "already claimed.",
-                     stamp.totalStamped(), stamp.stampedCascades, stamp.placeableCascades,
-                     stamp.sectorsWalked, stamp.alreadyClaimed);
-
-            const uint32_t gaps = stamp.layerCascades & ~stamp.placeableCascades;
-            if (gaps != 0) {
-                LOG_WARN("[Editor] Cascades 0x{:03x} exist in a layer's file and were not "
-                         "stamped -- those cascades are dormant in this build. The renderer's "
-                         "walk up the tree has nothing to find there.", gaps);
-            }
-
-            if (stamp.unplaceable > 0) {
-                LOG_WARN("[Editor] {} stamped page(s) could not be placed in this world.",
-                         stamp.unplaceable);
-            }
         }
 
         if (opened || missing) {
@@ -2299,13 +2324,7 @@ namespace editor {
     }
 
     void EditorVoxelWorld::cancelVoxelize() {
-        if (!voxelizeTask.isRunning() && drainStage == VoxelizeDrain::Idle) return;
-
-        if (drainStage != VoxelizeDrain::Idle) {
-            LOG_WARN("[Editor] The bake of layer {:016x} is already publishing; cancelling now "
-                     "would leave half its pages stamped. Letting it finish.", voxelizingUuid);
-            return;
-        }
+        if (!voxelizeTask.isRunning()) return;
 
         LOG_INFO("[Editor] Voxelize cancelled at {:.0f}%. Nothing was written to the world; the "
                  "layer the bake was streaming into is dropped whole.",
@@ -2325,8 +2344,6 @@ namespace editor {
         voxelizingUuid       = 0;
         voxelizingSourceUuid = 0;
         voxelizeSourceSignature = 0;
-        drainStage = VoxelizeDrain::Idle;
-        drainCursor = compute::svo::LayerTopologyStampCursor{};
 
         voxelizeProgressState.finish(false, reason);
     }
@@ -2335,7 +2352,7 @@ namespace editor {
         if (voxelizingSourceUuid == 0 || voxelizeSourceSignature == 0) return;
 
         const uint64_t live = sourceSignature(voxelizingSourceUuid);
-        if (live == 0 || live == voxelizeSourceSignature) return;
+        if (live == voxelizeSourceSignature) return;
 
         LOG_WARN("[Editor] The CSG under layer {:016x} changed while it was baking, so the bake "
                  "in flight describes a shape that no longer exists. Cancelling it at {:.0f}% "
@@ -2355,7 +2372,7 @@ namespace editor {
         if (!svo || !layers || !pendingLayer) return false;
 
         const uint64_t live = sourceSignature(voxelizingSourceUuid);
-        if (live != 0 && voxelizeSourceSignature != 0 && live != voxelizeSourceSignature) {
+        if (!live || !voxelizeSourceSignature || live != voxelizeSourceSignature) {
             LOG_WARN("[Editor] The CSG under layer {:016x} changed while it baked; the finished "
                      "layer describes a shape the scene no longer has, so it is discarded "
                      "rather than published.", voxelizingSourceUuid);
@@ -2368,56 +2385,11 @@ namespace editor {
         pendingLayer.reset();
         if (!owned) return false;
 
-        if (!compute::svo::beginLayerTopologyStamp(*svo, *owned, drainCursor)) {
-            LOG_ERROR("[Editor] The baked layer could not be stamped into this world's page "
-                      "tables, so nothing would ever find its density. Unregistering it rather "
-                      "than leaving a layer the compositor walks and the renderer cannot reach.");
-            layers->remove(owned->uuid());
-            return false;
-        }
-
-        drainStats = result.stats;
-        drainTicks = 0;
-        drainStage = VoxelizeDrain::Stamping;
-
+        // Publish the immutable layer as one source change. No page-table
+        // stamping, partial installation or renderer slot allocation.
+        const auto& drainStats = result.stats;
         voxelizeProgressState.beginPhase(voxelizeBakePhases, voxelizeBakePhases + 1,
-                                         "Publishing baked pages");
-        return true;
-    }
-
-    void EditorVoxelWorld::drainVoxelizeStamp() {
-        compute::svo::SvoManager* svo = simEngine.getSvoManager();
-        if (!svo) {
-            abandonVoxelize("The world went away while the bake was publishing");
-            return;
-        }
-
-        compute::svo::stampLayerTopologySlice(*svo, drainCursor, kStampSectorsPerFrame);
-        ++drainTicks;
-
-        voxelizeProgressState.setPhaseFraction(drainCursor.fraction());
-
-        if (!drainCursor.done()) return;
-
-        const compute::svo::LayerTopologyStamp& stamp = drainCursor.stamp;
-
-        LOG_INFO("[Editor] Baked layer topology merged: {} page(s) stamped, {} already claimed, "
-                 "over {} sector(s) -- sliced across {} frame(s) at {} sector(s) per frame, so no "
-                 "frame carried the whole walk.",
-                 stamp.totalStamped(), stamp.alreadyClaimed, stamp.sectorsWalked,
-                 drainTicks, kStampSectorsPerFrame);
-
-        if (const uint32_t gaps = stamp.layerCascades & ~stamp.placeableCascades) {
-            LOG_WARN("[Editor] Cascades 0x{:03x} of the baked layer could not be placed in this "
-                     "world -- those cascades are dormant in this build, and the renderer's walk "
-                     "up the tree has nothing to find there.", gaps);
-        }
-
-        if (stamp.unplaceable > 0) {
-            LOG_WARN("[Editor] {} baked page(s) could not be placed in this world.",
-                     stamp.unplaceable);
-        }
-
+                                         "Publishing baked layer");
         if (compute::svo::RockModifierSystem* rocks = simEngine.getRockSystem()) {
             rocks->markDensityDirty(
                 compute::svo::pageBoxWorldBounds(svo->getWorldConfig(), 0,
@@ -2462,21 +2434,14 @@ namespace editor {
         voxelizingUuid          = 0;
         voxelizingSourceUuid    = 0;
         voxelizeSourceSignature = 0;
-        drainStage  = VoxelizeDrain::Idle;
-        drainCursor = compute::svo::LayerTopologyStampCursor{};
-        drainTicks  = 0;
 
         voxelizeProgressState.finish(true, "Baked");
 
         if (done) done(outcome);
+        return true;
     }
 
     void EditorVoxelWorld::tickVoxelize() {
-        if (drainStage == VoxelizeDrain::Stamping) {
-            drainVoxelizeStamp();
-            return;
-        }
-
         compute::svo::OfflineVoxelizeResult result;
         if (!voxelizeTask.poll(result)) {
             if (voxelizeTask.isRunning()) watchVoxelizeSource();
@@ -2596,7 +2561,7 @@ namespace editor {
         LOG_INFO("[Editor] Voxelising the terrain...");
 
         voxelizer->voxelizeHeightmap(heightmapTex, opts, [this]() {
-            CUDA_CHECK(cuStreamSynchronize(cuda.getAsyncStream()));
+
             replayPending = true;
             terrainReady  = true;
             LOG_INFO("[Editor] Terrain voxelised - voxel editing is live.");
@@ -2729,30 +2694,38 @@ namespace editor {
         return false;
     }
 
-    bool EditorVoxelWorld::canSculpt() const {
-        if (!available) return false;
-        const compute::svo::SvoManager* svo = simEngine.getSvoManager();
-        if (!svo) return false;
-
-        const compute::svo::TerrainCanvas* canvas = svo->getTerrainCanvas();
-        return canvas && canvas->isReady();
+    void EditorVoxelWorld::bindEdits(entt::registry& scene) {
+        auto current = editsOf(scene);
+        if (current == edits) return;
+        if (edits) {
+            if (!prepareEdits()) {
+                LOG_ERROR("Cannot release authoring cache while changes are pending");
+                return;
+            }
+            brush.destroy();
+            simEngine.clearVoxelWorld();
+        }
+        edits = std::move(current);
+        if (auto* pager = simEngine.getDensityPager()) pager->setProvider(edits.get());
+        if (auto* pager = simEngine.getCoarsePager()) pager->setProvider(edits.get());
+        if (auto* renderer = simEngine.getVoxelRenderer()) {
+            if (auto* geometry = renderer->geometry()) geometry->vista().setProvider(edits.get());
+        }
+        if (!edits || !brush.initialize(&cuda, simEngine.getSvoManager(),
+                                        simEngine.getRockSystem(), edits.get())) {
+            LOG_ERROR("Voxel authoring is unavailable");
+            return;
+        }
+        brush.setLayerRegistry(simEngine.getVoxelLayers());
     }
 
-    bool EditorVoxelWorld::sculptAlongRay(const DirectX::XMFLOAT3& origin,
-                                          const DirectX::XMFLOAT3& dir,
-                                          float radius, float strength) {
-        if (!available) return false;
-
-        compute::svo::SvoManager* svo = simEngine.getSvoManager();
-        compute::svo::TerrainCanvas* canvas = svo ? svo->getTerrainCanvas() : nullptr;
-        if (!canvas || !canvas->isReady()) return false;
-
-        DirectX::XMFLOAT3 hit{};
-        if (!canvas->raycast(origin.x, origin.y, origin.z, dir.x, dir.y, dir.z, &hit)) {
-            return false;
-        }
-
-        return canvas->sculpt(hit.x, hit.z, radius, strength, cuda.getMainStream());
+    bool EditorVoxelWorld::sculpt(DirectX::XMFLOAT3 center, float radius, float strength) {
+        compute::svo::BrushDab dab;
+        dab.centre = center;
+        dab.radius = radius;
+        dab.op = strength < 0 ? compute::svo::BrushOp::Subtract : compute::svo::BrushOp::Add;
+        dab.strength = std::abs(strength);
+        return brush.applyDab(dab);
     }
 
     void EditorVoxelWorld::captureSculptInto(entt::registry& registry) {

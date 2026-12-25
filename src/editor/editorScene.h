@@ -107,6 +107,8 @@ namespace editor {
 
         bool hasPendingAssets() const;
 
+        void setPrepareEditsHook(std::function<bool()> hook) { prepareEdits = std::move(hook); }
+
         void setPreSaveHook(std::function<void(entt::registry&)> hook) {
             preSave = std::move(hook);
         }
@@ -174,6 +176,7 @@ namespace editor {
 
         std::unique_ptr<compute::svo::CsgTree> csgTreeState;
 
+        std::function<bool()> prepareEdits;
         std::function<void(entt::registry&)> preSave;
 
         std::string scenePath;

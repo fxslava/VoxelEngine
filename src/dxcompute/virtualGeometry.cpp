@@ -3,6 +3,7 @@
 #include "core/engineContext.h"
 #include <algorithm>
 #include <array>
+#include <chrono>
 
 namespace dxcompute {
 using namespace compute::svo;
@@ -48,7 +49,7 @@ void VirtualGeometryManager::initializeResources(rhi::graphicsDevice& dev) {
         allocate(dev, f.vertices, capacity_ * sizeof(renderer::vertex), "Compacted MC vertices");
         allocate(dev, f.commands, Slots * sizeof(D3D12_DRAW_ARGUMENTS), "Indirect MC draws");
     }
-    mesh_.initialize(gpu, Slots, Batch, capacity_);
+    mesh_.initialize(gpu, Slots, Batch + Refresh, capacity_);
     LOG_INFO("DX12 geometry | {} density slots ({} bytes) | {} vertices per mesh buffer ({} bytes total)",
              Slots, pool_.getSize(), capacity_, Frames * frames_[0].vertices.getSize());
 }
@@ -127,6 +128,15 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye) {
         queue_.waitForFence(next.fence);
         inspect(write, tick_ - Frames);
     }
+    const auto start = std::chrono::steady_clock::now();
+    if (edits_ && generation_ != edits_->generation()) {
+        generation_ = edits_->generation();
+        // Re-run the camera sweep against the current source, never append
+        // edited keys to wanted_. A halo can change without its owner changing.
+        vista_.invalidate();
+        for (auto& [k,e] : residency_.pages())
+            residency_.dirtyIfChanged(k, source_.revision(page(k)));
+    }
     if (vista_.update(eye.x, eye.y, eye.z)) {
         wanted_.clear();
         // Vista keys are anchors in LOD0. The ledger and parentKeyOf work
@@ -141,14 +151,27 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye) {
     }
     auto needed = wanted_;
     expandNeededAncestors(needed, SVO_MAX_LODS);
-    residency_.plan(plan_, needed, Batch);
+    residency_.plan(plan_, needed, Batch, Refresh);
     plan_.phase3(*this);
+    stats_.planningMicros = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - start).count();
     plan_.phase4(*this);
     return tick_;
 }
 
 void VirtualGeometryManager::applyOperations(const Ops& ops) {
     residency_.apply(ops, tick_);
+    refreshed_.clear();
+    const auto prepare = [&](Key k, unsigned slot, bool addition) {
+        uint64_t revision;
+        const bool ok = source_.stage(page(k, slot), revision);
+        residency_.stage(k, revision, ok, addition);
+        if (ok && revision) ++stats_.transfers;
+        return ok;
+    };
+    for (auto& op : ops) prepare(op.addKey, op.slot, true);
+    for (auto k : residency_.refreshes())
+        if (prepare(k, residency_.pages().at(k).slot, false)) refreshed_.push_back(k);
 }
 
 void VirtualGeometryManager::flipTables() {
@@ -161,9 +184,9 @@ void VirtualGeometryManager::flipTables() {
     unsigned missing = 0;
     for (auto& c : wanted_) {
         auto k = c.key;
-        if (residency_.isResident(k)) continue;
-        while (pageKeyLod(k)+1 < SVO_MAX_LODS && !residency_.isResident(k)) k = parentKeyOf(k);
-        if (residency_.isResident(k)) fallback.insert(k);
+        if (residency_.drawable(k)) continue;
+        while (pageKeyLod(k)+1 < SVO_MAX_LODS && !residency_.drawable(k)) k = parentKeyOf(k);
+        if (residency_.drawable(k)) fallback.insert(k);
         else ++missing;
     }
     // A parent covers its entire subtree until the last missing sibling
@@ -174,8 +197,15 @@ void VirtualGeometryManager::flipTables() {
             k = parentKeyOf(k);
             if (fallback.count(k)) chosen = k;
         }
-        if (residency_.isResident(chosen)) visible_.insert(chosen);
+        if (residency_.drawable(chosen)) visible_.insert(chosen);
     }
+    for (auto k : visible_) residency_.markVisible(k, tick_);
+    stats_.dirty = 0;
+    for (auto& [k,e] : residency_.pages()) stats_.dirty += e.dirty;
+    stats_.densityBytes = pool_.getSize();
+    stats_.refreshed += refreshed_.size();
+    stats_.temperatures += visible_.size();
+    stats_.requests += plan_.additions().size();
     stats_.frame = tick_;
     stats_.requested = static_cast<unsigned>(wanted_.size());
     stats_.resident = static_cast<unsigned>(residency_.pages().size());
@@ -190,7 +220,7 @@ void VirtualGeometryManager::flipTables() {
                  tick_,wanted_.size(),stats_.resident,plan_.batch().size(),fallback.size(),missing,
                  counts[0],counts[1],counts[2],counts[3],counts[4],counts[5],counts[6]);
     }
-    if (missing && plan_.batch().empty()) throw std::runtime_error("Unfunded vista coverage");
+    if (missing && plan_.batch().empty() && !stats_.dirty) throw std::runtime_error("Unfunded vista coverage");
 }
 
 void VirtualGeometryManager::meshOperations(const Ops& ops) {
@@ -201,6 +231,11 @@ void VirtualGeometryManager::meshOperations(const Ops& ops) {
     for (auto& op : ops) {
         added[op.slot] = true;
         batch_.push_back(page(op.addKey, op.slot, visible_.count(op.addKey) != 0));
+    }
+    for (auto k : refreshed_) {
+        auto slot = residency_.pages().at(k).slot;
+        added[slot] = true;
+        batch_.push_back(page(k, slot, visible_.count(k) != 0));
     }
     for (auto& [k,e] : residency_.pages())
         if (!added[e.slot]) survivors_.push_back(page(k,e.slot,visible_.count(k) != 0));

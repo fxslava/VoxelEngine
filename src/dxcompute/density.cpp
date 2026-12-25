@@ -99,8 +99,41 @@ namespace dxcompute {
         }
     }
 
+    static VoxelChunkKey haloKey(const Page& p, int h) {
+        return {p.lod, p.x + (h & 1), p.y + ((h >> 2) & 1), p.z + ((h >> 1) & 1)};
+    }
+
+    uint64_t Density::revision(const Page& p) const {
+        uint64_t newest = 0;
+        if (edits_) for (int h = 0; h < 8; ++h)
+            newest = std::max(newest, edits_->revision(haloKey(p,h)));
+        return newest;
+    }
+
+    bool Density::stage(const Page& p, uint64_t& revision, bool includeHalo) {
+        revision = 0;
+        if (!edits_) return true;
+        const auto start = edits_->generation();
+        Snapshot snapshot;
+        bool pending = false;
+        for (int h = 0; h < (includeHalo ? 8 : 1); ++h) {
+            const auto key = haloKey(p,h);
+            if (!edits_->contains(key)) continue;
+            snapshot.bytes[h].resize(SVO_PAGE_BYTES);
+            uint64_t version = 0;
+            if (edits_->read(key, snapshot.bytes[h].data(), &version) != VoxelRead::Ready)
+                pending = true;
+            revision = std::max(revision, version);
+        }
+        // Never mix two commits along a shared edge.
+        if (pending || start != edits_->generation()) return false;
+        if (revision) staged_[p.slot] = std::move(snapshot);
+        return true;
+    }
+
     bool Density::occupied(const Page& p) const {
         if (p.lod >= SVO_MAX_LODS) return false;
+        if (revision(p)) return true;
         const auto query = csgCoarseQueryBounds(config_, p.x, p.y, p.z, p.lod);
         if (boundsOverlap(live_, query)) {
             if (!spatial_.isBuilt()) return true;
@@ -238,7 +271,7 @@ namespace dxcompute {
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
         params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[2].Constants.Num32BitValues = 4;
+        params[2].Constants.Num32BitValues = 9;
         D3D12_ROOT_SIGNATURE_DESC desc{};
         desc.NumParameters = 3;
         desc.pParameters = params;
@@ -253,7 +286,7 @@ namespace dxcompute {
         const auto shader = std::filesystem::path(exe).parent_path() / "shaders" / "computeDensity.hlsl";
         const D3D_SHADER_MACRO flags[] = {
             {"LIVE_CSG", editable || !live_.isEmpty() ? "1" : "0"},
-            {"FILTER_CSG", editable ? "1" : "0"}, {}};
+            {"FILTER_CSG", "1"}, {}};
         hr = D3DCompileFromFile(shader.c_str(), flags, D3D_COMPILE_STANDARD_FILE_INCLUDE,
                                 "Generate", "cs_5_1", D3DCOMPILE_ENABLE_STRICTNESS, 0, &blob, &errors);
         check(hr, "Compile density shader", errors.Get());
@@ -264,7 +297,7 @@ namespace dxcompute {
     }
 
     void Density::record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batch,
-                         unsigned frameIndex, ID3D12Resource* density) {
+                         unsigned frameIndex, ID3D12Resource* density, DensityDab dab) {
         if (batch.empty()) return;
         if (frameIndex >= 3 || batch.size() > 65535) throw std::invalid_argument("Invalid density batch");
         std::vector<uint8_t> bytes(sizeof(Job) * batch.size());
@@ -275,6 +308,11 @@ namespace dxcompute {
             if (p.lod >= SVO_MAX_LODS) throw std::invalid_argument("Invalid density cascade");
             const float step = coarseWorldStep(config_.getVoxelSizeX(), p.lod);
             Job job{p.x, p.y, p.z, p.slot, step, 0, 0, 0};
+            if (dab.reuseFine && p.lod == 0) {
+                job.layerCount = UINT32_MAX;
+                std::memcpy(bytes.data() + n * sizeof(Job), &job, sizeof(job));
+                continue;
+            }
             if (!live_.isEmpty()) {
                 auto program = compileCsgProgram(tree_, csgCoarseQueryBounds(config_, p.x, p.y, p.z, p.lod));
                 if (program.overflowed) throw std::runtime_error("Page exceeds DX12 CSG program limits");
@@ -296,6 +334,14 @@ namespace dxcompute {
                 }
                 if (any) blends.push_back(blend);
             }
+            if (auto it = staged_.find(p.slot); it != staged_.end()) {
+                Blend overridePage{UINT32_MAX, 0, {}};
+                for (unsigned h = 0; h < 8; ++h) {
+                    const auto& data = it->second.bytes[h];
+                    if (!data.empty()) overridePage.pages[h] = append(bytes, data.data(), data.size());
+                }
+                blends.push_back(overridePage);
+            }
             if (!blends.empty()) {
                 job.layers = append(bytes, blends.data(), blends.size() * sizeof(Blend));
                 job.layerCount = static_cast<unsigned>(blends.size());
@@ -303,6 +349,7 @@ namespace dxcompute {
             std::memcpy(bytes.data() + n * sizeof(Job), &job, sizeof(job));
         }
 
+        staged_.clear();
         auto& upload = uploads_[frameIndex];
         if (!upload || upload->GetDesc().Width < bytes.size()) {
             D3D12_HEAP_PROPERTIES heap{};
@@ -327,8 +374,9 @@ namespace dxcompute {
         list->SetPipelineState(pipeline_.Get());
         list->SetComputeRootShaderResourceView(0, upload->GetGPUVirtualAddress());
         list->SetComputeRootUnorderedAccessView(1, density->GetGPUVirtualAddress());
-        const float grid[] = {config_.worldMin.x, config_.worldMin.y, config_.worldMin.z, config_.getVoxelSizeX()};
-        list->SetComputeRoot32BitConstants(2, 4, grid, 0);
+        const float grid[] = {config_.worldMin.x, config_.worldMin.y, config_.worldMin.z, config_.getVoxelSizeX(),
+                              dab.center.x, dab.center.y, dab.center.z, dab.radius, dab.strength};
+        list->SetComputeRoot32BitConstants(2, 9, grid, 0);
         list->Dispatch((33*33*33 + 127) / 128, static_cast<unsigned>(batch.size()), 1);
     }
 }

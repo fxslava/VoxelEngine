@@ -17,115 +17,144 @@ class Residency final : public compute::svo::IGeometryLedger {
 
 public:
     static constexpr unsigned Slots = 1536;
-    struct Entry { unsigned slot; uint64_t lastVisible; };
+    struct Entry {
+        unsigned slot;
+        uint64_t lastVisible = 0;
+        uint64_t revision = 0;
+        bool dirty = false;
+        bool ready = true;
+    };
     using Table = std::unordered_map<Key, Entry>;
-    struct Counters { uint64_t fills = 0, evictions = 0; };
+    struct Counters {
+        uint64_t fills = 0, evictions = 0, requests = 0, temperatureUpdates = 0, refreshes = 0;
+    };
 
     const Table& pages() const { return current_; }
     const Counters& counters(unsigned lod) const { return counters_[lod]; }
+    const auto& refreshes() const { return refresh_; }
 
-    // Only invalidate derived output. The current frame's table and GPU data
-    // stay intact until the next phase 3 and the ordered phase 4 submission.
-    // The same query as compilation covers the halo on either side of a seam.
+    // Only a new coordinate system retires the old ledger. Content changes
+    // retain physical ownership, including all ancestors and unmodified children.
     void invalidate(const compute::svo::SvoWorldConfig& world,
                     const compute::svo::WorldBounds& dirty, bool resetGrid) {
         using namespace compute::svo;
-        if (!resetGrid && dirty.isEmpty()) return;
-        for (const auto& [key, entry] : current_) {
-            if (resetGrid || boundsOverlap(dirty, csgCoarseQueryBounds(
+        if (resetGrid) {
+            reset_ = true;
+            return;
+        }
+        if (dirty.isEmpty()) return;
+        for (auto& [key, entry] : current_) {
+            if (boundsOverlap(dirty, csgCoarseQueryBounds(
                     world, pageKeyX(key), pageKeyY(key), pageKeyZ(key), pageKeyLod(key))))
-                stale_.insert(key);
+                entry.dirty = true;
         }
     }
 
-    bool isResident(Key key) const override {
-        return current_.count(key) && !stale_.count(key);
+    bool isResident(Key key) const override { return !reset_ && current_.count(key); }
+    bool drawable(Key key) const {
+        auto it = current_.find(key);
+        return it != current_.end() && it->second.ready;
     }
 
     void collectResidentPages(std::vector<compute::svo::ResidentPageView>& out) const override {
         using namespace compute::svo;
-        // The frame reuses this vector. An old candidate could name a slot
-        // now owned by a different page and be matched a second time.
         out.clear();
+        if (reset_) return;
         out.reserve(current_.size());
         std::unordered_map<Key, unsigned> children;
         for (const auto& [key, entry] : current_) ++children[parentKeyOf(key)];
-        for (const auto& [key, entry] : current_) {
-            if (!stale_.count(key))
-                out.push_back({key, entry.slot, entry.lastVisible, children[key]});
-        }
+        for (const auto& [key, entry] : current_)
+            out.push_back({key, entry.slot, entry.lastVisible, children[key]});
     }
 
+    // The admission budget never depends on dirty work. A separate bounded
+    // slice of the same mesh dispatch regenerates already-owned slots.
     void plan(compute::svo::VirtualGeometryFrame& frame,
-              const std::vector<compute::svo::NeededChunk>& needed, unsigned budget) {
+              const std::vector<compute::svo::NeededChunk>& needed, unsigned budget,
+              unsigned refreshBudget = 8) {
         using namespace compute::svo;
-        required_.clear();
-        for (const auto& c : needed) required_.insert(c.key);
         frame.phase1(needed, *this);
-
-        // A stale slot is free for this plan, never an eviction candidate.
         std::array<bool, Slots> used{};
-        for (const auto& [key, entry] : current_) {
-            if (!stale_.count(key)) used[entry.slot] = true;
-        }
+        if (!reset_) for (const auto& [key, entry] : current_) used[entry.slot] = true;
         std::vector<unsigned> free;
         for (unsigned i = 0; i < Slots; ++i) if (!used[i]) free.push_back(i);
         frame.phase2(free, budget);
+        for (auto& c : frame.additions()) ++counters_[pageKeyLod(c.key)].requests;
 
-        // Wave 1 retires the other cold, childless leaves as well, so they
-        // cost no survivor vertices. Replacements take priority in the zip.
         retire_.clear();
         size_t replaced = 0;
         for (const auto& op : frame.batch()) if (op.evicts()) ++replaced;
         for (size_t i = replaced; i < frame.evictions().size(); ++i)
             retire_.push_back(frame.evictions()[i].key);
 
-        // An edited parent can cover unchanged siblings. Keep their slots
-        // when this batch regenerates that parent. If the budget stops short,
-        // drop its dependent subtree with it to preserve the strict pyramid.
-        // A finer addition below that cut cannot have been funded first.
-        if (stale_.empty()) return;
-        auto unfunded = stale_;
-        for (const auto& op : frame.batch()) unfunded.erase(op.addKey);
-        if (unfunded.empty()) return;
-        for (const auto& [key, entry] : current_) {
-            if (stale_.count(key)) continue;
-            Key ancestor = key;
-            while (pageKeyLod(ancestor) + 1 < SVO_MAX_LODS) {
-                ancestor = parentKeyOf(ancestor);
-                if (unfunded.count(ancestor)) {
-                    retire_.push_back(key);
-                    break;
-                }
-            }
+        refresh_.clear();
+        if (reset_) return;
+        std::vector<AdditionCandidate> dirty;
+        for (const auto& c : needed) {
+            const auto it = current_.find(c.key);
+            if (it != current_.end() && it->second.dirty)
+                dirty.push_back({c.key, c.distSq, c.guaranteed});
+        }
+        sortAdditionQueue(dirty);
+        for (const auto& c : dirty) {
+            if (refresh_.size() == refreshBudget) break;
+            refresh_.push_back(c.key);
         }
     }
 
-    void apply(const std::vector<compute::svo::GeometryOperation>& ops, uint64_t tick) {
+    void apply(const std::vector<compute::svo::GeometryOperation>& ops, uint64_t) {
         using namespace compute::svo;
         next_ = current_;
         const auto release = [&](Key key) {
             if (next_.erase(key)) ++counters_[pageKeyLod(key)].evictions;
         };
-        for (auto key : stale_) release(key);
+        if (reset_) for (const auto& [key, entry] : current_) release(key);
         for (auto key : retire_) release(key);
         for (const auto& op : ops) {
             if (op.evicts()) release(op.evictKey);
-            next_.emplace(op.addKey, Entry{op.slot, tick});
+            next_.emplace(op.addKey, Entry{op.slot});
             ++counters_[pageKeyLod(op.addKey)].fills;
         }
-        for (auto& [key, entry] : next_) if (required_.count(key)) entry.lastVisible = tick;
+        for (auto key : refresh_) {
+            next_.at(key).dirty = false;
+            ++counters_[pageKeyLod(key)].refreshes;
+        }
+    }
+
+    void dirtyIfChanged(Key key, uint64_t revision) {
+        auto it = current_.find(key);
+        if (it != current_.end() && it->second.revision != revision) it->second.dirty = true;
+    }
+
+    void stage(Key key, uint64_t revision, bool ready, bool addition) {
+        auto& e = next_.at(key);
+        if (ready) e.revision = revision;
+        else {
+            e.dirty = true;
+            if (addition) e.ready = false;
+            else --counters_[compute::svo::pageKeyLod(key)].refreshes;
+        }
+        if (ready) e.ready = true;
+    }
+
+    // Visibility is the actual draw selection, including a covering parent
+    // when it is on screen. Merely protecting an ancestor never heats it.
+    void markVisible(Key key, uint64_t tick) {
+        auto& e = current_.at(key);
+        if (e.lastVisible == tick) return;
+        e.lastVisible = tick;
+        ++counters_[compute::svo::pageKeyLod(key)].temperatureUpdates;
     }
 
     void flip() {
         current_.swap(next_);
-        stale_.clear();
+        reset_ = false;
     }
 
 private:
     Table current_, next_;
-    std::unordered_set<Key> stale_, required_;
-    std::vector<Key> retire_;
+    bool reset_ = false;
+    std::vector<Key> retire_, refresh_;
     std::array<Counters, compute::svo::SVO_MAX_LODS> counters_{};
 };
 

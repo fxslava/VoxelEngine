@@ -432,6 +432,20 @@ namespace compute::render {
         m_cacheEnabled = false;
     }
 
+    bool VoxelRenderManager::suspendGrid() {
+        // Command counts, front tables and the visibility oracle all name this grid.
+        if (m_device) m_device->flush();
+        setPageVisibilitySink({});
+        const bool active = m_cacheEnabled;
+        if (active) tearDownGeometryCache();
+        return active;
+    }
+
+    bool VoxelRenderManager::resumeGrid() {
+        m_cacheRebuildPending = false;
+        return bringUpGeometryCache();
+    }
+
     void VoxelRenderManager::rebuildGeometryCache() {
         m_cacheRebuildPending = false;
         if (!m_device || !m_rtManager) return;

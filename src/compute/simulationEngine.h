@@ -64,6 +64,11 @@ namespace compute {
         std::vector<std::unique_ptr<SimGraph>> m_activeGraphs;
         std::vector<uint32_t>                  m_freeGraphIds;
 
+        void releaseVoxelSources();
+        void bindVoxelSources();
+        uint32_t m_gridMaxChunks = 0, m_gridArenaSlots = 0, m_gridCascades = 0;
+        core::VoxelStreamingSettings m_gridStreaming{};
+
         std::unique_ptr<svo::SvoManager>            m_svoManager;
         std::unique_ptr<svo::Voxelizer>             m_voxelizer;
         std::unique_ptr<svo::MeshBuilder>           m_meshBuilder;
@@ -143,7 +148,7 @@ namespace compute {
         void waitForVoxelWorkIdle();
 
     private:
-        void orderEditAfterStreaming(CUstream stream);
+
 
     public:
         void waitOnSyncFence(uint64_t value, CUstream stream);

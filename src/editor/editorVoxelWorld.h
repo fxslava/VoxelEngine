@@ -11,7 +11,8 @@
 #include "compute/svo/terrainFootprint.h"
 #include "compute/svo/offlineVoxelizer.h"
 #include "compute/svo/voxelizeTask.h"
-#include "compute/svo/svoLayerTopology.h"
+#include "compute/svo/autonomousBrushManager.h"
+#include "editor/sceneEdits.h"
 #include "compute/svo/voxelLayer.h"
 
 
@@ -117,7 +118,7 @@ namespace editor {
         void loadVoxelLayers(entt::registry& registry, const std::string& scenePath);
 
         bool voxelizeRunning() const {
-            return voxelizeTask.isRunning() || drainStage != VoxelizeDrain::Idle;
+            return voxelizeTask.isRunning();
         }
         const core::AsyncProgress& voxelizeProgress() const { return voxelizeProgressState; }
         uint64_t voxelizeLayer() const { return voxelizingUuid; }
@@ -135,11 +136,9 @@ namespace editor {
 
         uint32_t placedRockCount() const { return static_cast<uint32_t>(placed.size()); }
 
-        bool sculptAlongRay(const DirectX::XMFLOAT3& origin,
-                            const DirectX::XMFLOAT3& dir,
-                            float radius, float strength);
-
-        bool canSculpt() const;
+        bool sculpt(DirectX::XMFLOAT3 center, float radius, float strength);
+        bool canSculpt() const { return brush.isReady(); }
+        bool prepareEdits() { return !brush.isReady() || brush.flushPending(); }
 
         void captureSculptInto(entt::registry& registry);
 
@@ -328,25 +327,16 @@ namespace editor {
 
         uint32_t voxelizeBakePhases = 0;
 
-        enum class VoxelizeDrain : uint8_t { Idle = 0, Stamping };
-
-        VoxelizeDrain drainStage = VoxelizeDrain::Idle;
-
-        compute::svo::LayerTopologyStampCursor drainCursor;
-
-        compute::svo::OfflineVoxelizeStats drainStats;
-
-        uint32_t drainTicks = 0;
-
-        static constexpr uint32_t kStampSectorsPerFrame = 64;
-
+        SceneEdits edits;
+        compute::svo::AutonomousBrushManager brush;
+        void bindEdits(entt::registry& registry);
         void tickVoxelize();
 
         void watchVoxelizeSource();
 
         bool settleVoxelize(const compute::svo::OfflineVoxelizeResult& result);
 
-        void drainVoxelizeStamp();
+
 
         void abandonVoxelize(const char* reason);
 

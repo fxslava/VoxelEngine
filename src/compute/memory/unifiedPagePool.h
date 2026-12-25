@@ -41,7 +41,9 @@ namespace compute::memory {
         static_assert(svo::SVO_MAX_LODS < kNoOwner,
                       "the owner tag must be able to name every cascade AND 'free'");
 
+#ifndef VOXEL_DX12_ONLY
         bool initialize(uint32_t pageCount);
+#endif
 
         void adopt(uint64_t base, uint32_t pageCount);
 

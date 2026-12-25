@@ -1,4 +1,5 @@
 #include "editor/editorScene.h"
+#include "editor/sceneEdits.h"
 
 #include "compute/svo/csgTree.h"
 #ifdef VOXEL_DX12_ONLY
@@ -34,6 +35,7 @@ namespace editor {
     }
 
     void EditorScene::initialize(core::AssetManager* assetManager, core::MaterialLibrary* materialLibrary) {
+        if (!editsOf(world)) world.ctx().insert_or_assign(openEdits());
         assets = assetManager;
         materials = materialLibrary;
     }
@@ -449,6 +451,7 @@ namespace editor {
         ++editSerial;
         message.clear();
         world.clear();
+        world.ctx().insert_or_assign(openEdits());
 
         core::SceneSerializer::setVoxelSettings(world, core::GlobalVoxelSettings{});
 
@@ -570,7 +573,15 @@ namespace editor {
     bool EditorScene::saveToFile(const std::string& path) {
         const std::string name = std::filesystem::path(path).stem().string();
 
+        if (prepareEdits && !prepareEdits()) {
+            message = "Finish pending brush work before saving.";
+            return false;
+        }
         if (preSave) preSave(world);
+        if (!saveEdits(editsOf(world), path)) {
+            message = "Failed to persist voxel edits. The working journal was retained.";
+            return false;
+        }
 
         if (!core::SceneSerializer::saveToFile(world, path, name)) {
             return false;
@@ -611,6 +622,9 @@ namespace editor {
             LOG_ERROR("[Editor] Cannot open '{}'. {}", path, reason);
             return {path, reason, nullptr};
         }
+        auto edits = openEdits(path);
+        if (!edits) return {path, "Failed to open the voxel edit journal.", nullptr};
+        candidate->ctx().insert_or_assign(std::move(edits));
         return {path, {}, std::move(candidate)};
     }
 
@@ -626,10 +640,14 @@ namespace editor {
         message = dxcompute::Density::unsupportedReason(world);
         if (!message.empty()) return;
         fileSerial = editSerial;
+        if (prepareEdits && !prepareEdits()) {
+            message = "Finish pending brush work before saving.";
+            return;
+        }
         auto json = core::SceneSerializer::toJson(world, std::filesystem::path(path).stem().string());
-        fileTask = std::async(std::launch::async, [path, json = std::move(json)] {
+        fileTask = std::async(std::launch::async, [path, json = std::move(json), edits = editsOf(world)] {
             FileResult result{path, {}, nullptr};
-            if (!core::SceneSerializer::writeJsonFile(path, json)) {
+            if (!saveEdits(edits, path) || !core::SceneSerializer::writeJsonFile(path, json)) {
                 result.error = "Could not save " + path;
             }
             return result;
@@ -671,9 +689,9 @@ namespace editor {
         }
         world = std::move(*result.loaded);
 #else
-        if (!core::SceneSerializer::loadFromFile(world, path)) {
-            return false;
-        }
+        auto edits = openEdits(path);
+        if (!edits || !core::SceneSerializer::loadFromFile(world, path)) return false;
+        world.ctx().insert_or_assign(std::move(edits));
 #endif
         finishLoad(path);
         return true;

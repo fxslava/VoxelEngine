@@ -1,4 +1,5 @@
 #include "compute/simulationEngine.h"
+#include "compute/svo/voxelDataProvider.h"
 #include "compute/svo/svoManager.h"
 #include "compute/svo/voxelizer.h"
 #include "compute/svo/voxelRenderManager.h"
@@ -108,14 +109,17 @@ namespace compute {
         const bool paging = densityArenaSlots > 0;
         const uint32_t poolPages = paging ? densityArenaSlots : maxPages;
 
-        m_svoManager = std::make_unique<svo::SvoManager>();
+        m_gridMaxChunks = maxChunks;
+        m_gridArenaSlots = densityArenaSlots;
+        m_gridCascades  = cascadeCount;
+        if (!m_svoManager) m_svoManager = std::make_unique<svo::SvoManager>();
         if (!m_svoManager->initialize(m_cuda, poolPages, config)) {
             m_svoManager.reset();
             LOG_ERROR("SimulationEngine: SvoManager init failed");
             return false;
         }
 
-        m_voxelizer = std::make_unique<svo::Voxelizer>();
+        if (!m_voxelizer) m_voxelizer = std::make_unique<svo::Voxelizer>();
         if (!m_voxelizer->initialize(m_cuda, m_svoManager.get(), maxChunks)) {
             m_voxelizer.reset();
             m_svoManager.reset();
@@ -234,9 +238,11 @@ namespace compute {
             }
 
             if (m_rockSystem) {
-                m_rockSystem->setDensityPager(m_densityPager.get());
-
-                m_voxelLayers  = std::make_unique<svo::VoxelLayerRegistry>();
+                if (!m_voxelLayers) m_voxelLayers = std::make_unique<svo::VoxelLayerRegistry>();
+                m_densityPager->setLayerRegistry(m_voxelLayers.get());
+                m_densityPager->setProceduralCoverage([this] {
+                    return m_rockSystem && m_rockSystem->hasGenerativeWork();
+                });
                 m_compositor   = std::make_unique<svo::DensityCompositor>();
 
                 if (m_compositor->initialize(m_cuda, m_svoManager.get(),
@@ -260,6 +266,7 @@ namespace compute {
                               "Falling back to CSG-only regeneration; layers cannot be "
                               "voxelized in this session.");
                     m_compositor.reset();
+                    m_densityPager->setLayerRegistry(nullptr);
                     m_voxelLayers.reset();
 
                     svo::RockModifierSystem* rocks = m_rockSystem.get();
@@ -333,7 +340,7 @@ namespace compute {
                      "Refused -- see initializeSvo().");
         }
 
-        m_voxelRenderer = std::make_unique<render::VoxelRenderManager>();
+        if (!m_voxelRenderer) m_voxelRenderer = std::make_unique<render::VoxelRenderManager>();
 
         return true;
     }
@@ -372,6 +379,7 @@ namespace compute {
             return false;
         }
 
+        m_gridStreaming = settings;
         m_streaming = std::move(manager);
 
         // BOTH PAGERS. The coarse cascades read it exclusively; LOD0 reads it FIRST and
@@ -490,6 +498,11 @@ namespace compute {
             return false;
         }
 
+        bindVoxelSources();
+        return true;
+    }
+
+    void SimulationEngine::bindVoxelSources() {
         m_voxelRenderer->setVoxelLayers(m_voxelLayers.get());
 
         if (m_rockSystem) {
@@ -557,9 +570,16 @@ namespace compute {
 
                 // The render traversal already holds a cascade and a unit index, which is
                 // the index's own key -- so it asks in that address and pays no conversion.
-                geometry->setVistaUnitOccupancy([index, refresh](uint32_t lod, uint32_t unitIdx) {
+                geometry->setVistaUnitOccupancy([this, index, refresh](uint32_t lod, uint32_t unitIdx) {
                     refresh();
-                    return index->mayHoldGeometry(lod, unitIdx);
+                    if (index->mayHoldGeometry(lod, unitIdx)) return true;
+                    auto* edits = m_densityPager ? m_densityPager->provider() : nullptr;
+                    if (!edits || !edits->generation()) return false;
+                    const auto& w = m_svoManager->getWorldConfig();
+                    const auto grid = svo::coarseGridFor(w.gridX,w.gridY,w.gridZ,lod);
+                    if (unitIdx >= grid.cells()) return false;
+                    return edits->contains({lod, int(unitIdx % grid.x),
+                        int(unitIdx / grid.x / grid.z), int((unitIdx / grid.x) % grid.z)});
                 });
 
                 // The layer caches decode on the geometry stream, so their zones belong on
@@ -615,7 +635,6 @@ namespace compute {
                     pager->notePageVisibility(macroIds, count);
                 });
         }
-        return true;
     }
 
     void SimulationEngine::waitForVoxelWorkIdle() {
@@ -654,30 +673,25 @@ namespace compute {
 
         waitForVoxelWorkIdle();
 
-        const uint32_t maxPages = m_svoManager->getMaxPages();
-
+        // Keep the objects held by the editor and graphics pipeline at stable
+        // addresses. Retire consumers before replacing the SVO's unified pool.
+        const auto maxPages = m_svoManager->getMaxPages();
+        const bool streaming = bool(m_streaming);
+        const bool geometry = m_voxelRenderer && m_voxelRenderer->suspendGrid();
+        if (m_voxelLayers) m_voxelLayers->setGpuProfiler(nullptr);
+        releaseVoxelSources();
+        m_voxelizer->invalidateTerrainSource();
         m_svoManager->destroy();
-        if (!m_svoManager->initialize(m_cuda, maxPages, config)) {
-            LOG_ERROR("[SimulationEngine] SVO re-initialisation failed at grid {}x{}x{}; "
-                      "the voxel world is now unusable.", config.gridX, config.gridY, config.gridZ);
+        if (!initializeSvo(config, maxPages, m_gridMaxChunks, m_gridArenaSlots, m_gridCascades))
             return false;
-        }
-
-        if (m_streamer)   m_streamer->reset();
-        if (m_rockSystem) m_rockSystem->forgetPlacements();
-        if (m_voxelizer)  m_voxelizer->invalidateTerrainSource();
-
-        if (m_voxelRenderer) {
+        if (streaming && !bringUpStreaming(m_gridStreaming)) return false;
+        if (geometry && !m_voxelRenderer->resumeGrid()) return false;
+        if (m_meshBuilder) {
+            if (!m_rockSystem) return false;
+            bindVoxelSources();
             m_voxelRenderer->clearAll(m_cuda->getMainStream());
             CUDA_CHECK(cuStreamSynchronize(m_cuda->getMainStream()));
         }
-
-        LOG_INFO("[SimulationEngine] Voxel world reconfigured to {}x{}x{} chunks over "
-                 "[{}, {}] x [{}, {}] x [{}, {}] m.",
-                 config.gridX, config.gridY, config.gridZ,
-                 config.worldMin.x, config.worldMax.x,
-                 config.worldMin.y, config.worldMax.y,
-                 config.worldMin.z, config.worldMax.z);
         return true;
     }
 
@@ -687,8 +701,8 @@ namespace compute {
         return m_sharedFence != nullptr;
     }
 
-    void SimulationEngine::destroy() {
-        waitForVoxelWorkIdle();
+    void SimulationEngine::releaseVoxelSources() {
+        shutdownStreaming();
 
         if (m_densityPager) m_densityPager->setRegenerator(nullptr);
 
@@ -696,15 +710,10 @@ namespace compute {
         if (m_generation) { m_generation->destroy(); m_generation.reset(); }
         if (m_compositor) { m_compositor->destroy(); m_compositor.reset(); }
 
-        if (m_voxelRenderer) m_voxelRenderer->setVoxelLayers(nullptr);
-        m_voxelLayers.reset();
-
-        if (m_voxelRenderer) { m_voxelRenderer->destroy(); m_voxelRenderer.reset(); }
+        m_csgIndex.reset();
 
         if (m_streamer)      { m_streamer->destroy();      m_streamer.reset(); }
         if (m_rockSystem)    { m_rockSystem->destroy();    m_rockSystem.reset(); }
-
-        shutdownStreaming();
 
         if (m_coarsePager)   { m_coarsePager->destroy();   m_coarsePager.reset(); }
         if (m_densityPager)  { m_densityPager->destroy();  m_densityPager.reset(); }
@@ -718,6 +727,20 @@ namespace compute {
         if (m_densityWarmCache) { m_densityWarmCache->shutdown(); m_densityWarmCache.reset(); }
         m_sectorSpace.reset();
         m_pagerOwnedStore = nullptr;
+        m_pageManager.reset();
+    }
+
+    void SimulationEngine::destroy() {
+        waitForVoxelWorkIdle();
+        if (m_voxelLayers) m_voxelLayers->setGpuProfiler(nullptr);
+        if (m_voxelRenderer) {
+            m_voxelRenderer->setVoxelLayers(nullptr);
+            m_voxelRenderer->destroy();
+            m_voxelRenderer.reset();
+        }
+        if (m_meshBuilder) { m_meshBuilder->destroy(); m_meshBuilder.reset(); }
+        releaseVoxelSources();
+        m_voxelLayers.reset();
 
         if (m_voxelizer)     { m_voxelizer->destroy();     m_voxelizer.reset(); }
         if (m_svoManager)    { m_svoManager->destroy();    m_svoManager.reset(); }
@@ -761,25 +784,13 @@ namespace compute {
         cuStreamWaitEvent(m_cuda->getMainStream(), m_extractDoneEvent, 0);
     }
 
-    void SimulationEngine::orderEditAfterStreaming(CUstream stream) {
-        if (m_streamer) m_streamer->fenceAgainst(stream);
-
-        // AND THE SPATIAL STREAMER'S OWN STREAM. It is non-blocking and therefore in
-        // neither half of the frame handshake by construction; a consumer that reads a page
-        // the streamer decoded has to be told, or it reads the clear that preceded it.
-        if (m_streaming) m_streaming->fenceInto(stream);
-    }
-
     bool SimulationEngine::applyRockModifier(uint64_t key,
                                              const core::VoxelRockComponent& rock,
                                              const core::transform& xf) {
         if (!m_rockSystem || !m_cuda || !m_cuda->isAvailable()) return false;
 
         CUstream stream = m_cuda->getMainStream();
-        orderEditAfterStreaming(stream);
         if (!m_rockSystem->apply(key, rock, xf, stream)) return false;
-
-        CUDA_CHECK(cuStreamSynchronize(stream));
         return true;
     }
 
@@ -789,10 +800,7 @@ namespace compute {
         if (!m_rockSystem || !m_cuda || !m_cuda->isAvailable()) return false;
 
         CUstream stream = m_cuda->getMainStream();
-        orderEditAfterStreaming(stream);
         if (!m_rockSystem->apply(key, sphere, xf, stream)) return false;
-
-        CUDA_CHECK(cuStreamSynchronize(stream));
         return true;
     }
 
@@ -802,10 +810,7 @@ namespace compute {
         if (!m_rockSystem || !m_cuda || !m_cuda->isAvailable()) return false;
 
         CUstream stream = m_cuda->getMainStream();
-        orderEditAfterStreaming(stream);
         if (!m_rockSystem->apply(key, cave, xf, stream)) return false;
-
-        CUDA_CHECK(cuStreamSynchronize(stream));
         return true;
     }
 
@@ -813,10 +818,7 @@ namespace compute {
         if (!m_rockSystem || !m_cuda || !m_cuda->isAvailable()) return false;
 
         CUstream stream = m_cuda->getMainStream();
-        orderEditAfterStreaming(stream);
         if (!m_rockSystem->remove(key, stream)) return false;
-
-        CUDA_CHECK(cuStreamSynchronize(stream));
         return true;
     }
 
@@ -824,10 +826,7 @@ namespace compute {
         if (!m_rockSystem || !m_cuda || !m_cuda->isAvailable()) return false;
 
         CUstream stream = m_cuda->getMainStream();
-        orderEditAfterStreaming(stream);
         if (!m_rockSystem->clearAll(stream)) return false;
-
-        CUDA_CHECK(cuStreamSynchronize(stream));
         return true;
     }
 

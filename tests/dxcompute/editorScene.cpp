@@ -1,5 +1,6 @@
 #include "dxcompute/density.h"
 #include "editor/editorScene.h"
+#include "editor/sceneEdits.h"
 #include "scene/sceneSerializer.h"
 #include "scene/transform.h"
 #include "scene/uuid.h"
@@ -19,6 +20,9 @@ namespace {
         void TearDown() override {
             std::error_code ec;
             std::filesystem::remove(path, ec);
+            const auto directory = editor::editDirectory(path);
+            std::filesystem::remove(directory / "edits.vxd", ec);
+            std::filesystem::remove(directory, ec);
         }
 
         bool drainFileTask() {
@@ -70,6 +74,43 @@ namespace {
         EXPECT_FLOAT_EQ(scene.registry().get<core::VoxelSphereComponent>(loaded).radius, 10.0f);
         EXPECT_FALSE(scene.isDirty());
         EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(path).replace_extension(".layers")));
+    }
+
+    TEST_F(ProceduralEditor, MissingProviderCannotOverwriteASceneWithEdits) {
+        auto existing = editor::openEdits();
+        ASSERT_TRUE(existing);
+        std::array<uint8_t, compute::svo::VoxelDataProvider::pageBytes> bytes{};
+        bytes.fill(113);
+        ASSERT_TRUE(existing->commit({0,0,0,0}, bytes.data()));
+        ASSERT_TRUE(editor::saveEdits(existing, path));
+        ASSERT_FALSE(editor::saveEdits({}, path));
+        auto loaded = editor::openEdits(path);
+        ASSERT_TRUE(loaded);
+        bytes.fill(0);
+        ASSERT_EQ(loaded->readBlocking({0,0,0,0}, bytes.data()), compute::svo::VoxelRead::Ready);
+        EXPECT_EQ(bytes.front(), 113);
+    }
+
+    TEST_F(ProceduralEditor, SaveReloadSeparatesLiveOverridesFromSceneSnapshot) {
+        scene.initialize(nullptr, nullptr);
+        auto edits = editor::editsOf(scene.registry());
+        ASSERT_TRUE(edits);
+        std::array<uint8_t, compute::svo::VoxelDataProvider::pageBytes> bytes{};
+        bytes.fill(81);
+        ASSERT_TRUE(edits->commit({0,1,1,1}, bytes.data()));
+        scene.beginSave(path);
+        ASSERT_FALSE(drainFileTask());
+        ASSERT_TRUE(scene.diagnostic().empty());
+        bytes.fill(27);
+        ASSERT_TRUE(edits->commit({0,1,1,1}, bytes.data()));
+        scene.beginOpen(path);
+        ASSERT_TRUE(drainFileTask()) << scene.diagnostic();
+        auto loaded = editor::editsOf(scene.registry());
+        ASSERT_TRUE(loaded && loaded != edits);
+        ASSERT_EQ(loaded->readBlocking({0,1,1,1}, bytes.data()), compute::svo::VoxelRead::Ready);
+        EXPECT_EQ(bytes.front(), 81);
+        ASSERT_EQ(edits->readBlocking({0,1,1,1}, bytes.data()), compute::svo::VoxelRead::Ready);
+        EXPECT_EQ(bytes.front(), 27);
     }
 
     TEST_F(ProceduralEditor, UnsupportedLayerPreservesSelectionAndAuthoredScene) {

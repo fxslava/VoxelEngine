@@ -347,8 +347,8 @@ namespace editor {
 #ifndef VOXEL_DX12_ONLY
         void processAssetRequests();
 
-        void processSculptInput();
 #endif
+        void processSculptInput();
 
         void processEditorActions();
 

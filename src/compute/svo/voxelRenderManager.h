@@ -79,6 +79,8 @@ namespace compute::render {
         void destroy();
 
         void clearAll(CUstream stream);
+        bool suspendGrid();
+        bool resumeGrid();
 
         void extractRenderData(const core::camera& camera, CUstream stream, const VoxelRenderExtractionConfig& config = {});
 

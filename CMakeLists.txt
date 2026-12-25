@@ -423,6 +423,7 @@ add_test(NAME ChunkBoundaryPadding COMMAND CudaAlgoTests --gtest_filter=ChunkBou
 # misses one leaves it dark rather than failing.
 add_test(NAME CascadeBudget COMMAND CudaAlgoTests
          --gtest_filter=PageKeyTest*:CascadeBudgetTest*:UnifiedPagePoolTest*)
+add_test(NAME VoxelDataProvider COMMAND CudaAlgoTests --gtest_filter=VoxelProviderTest*)
 # Device-free: the victim order over the density ledger. The filter names ONE
 # fixture -- PlannerTest -- and a filter that misses it leaves it dark rather
 # than failing.
@@ -436,7 +437,7 @@ add_test(NAME FrameSync COMMAND CudaAlgoTests --gtest_filter=FrameSyncTest*)
 # VirtualGeometryFrameTest -- and a filter that misses one leaves it dark rather
 # than failing.
 add_test(NAME VirtualGeometry COMMAND CudaAlgoTests
-         --gtest_filter=VirtualGeometryQueueTest*:VirtualGeometryMatchTest*:VirtualGeometryFrameTest*)
+         --gtest_filter=VirtualGeometryQueueTest*:VirtualGeometryMatchTest*:VirtualGeometryFrameTest*:VirtualGeometryFrameIsolation*)
 # Device-free spherical-clipmap laws: the achieved-radius hole, rotation invariance and
 # the sparse rule. The fixture is VistaTest -- check this filter against the file (0.5.5).
 add_test(NAME Vista COMMAND CudaAlgoTests --gtest_filter=VistaTest*)

@@ -493,7 +493,7 @@ namespace editor {
                 ImGui::TextUnformatted("Change the layer blend in Details to add or subtract a shape.");
                 ImGui::Separator();
                 ImGui::TextDisabled("This backend accepts procedural CSG scenes only.");
-                ImGui::TextDisabled("Play, asset placement, sculpting, voxelization, picking,");
+                ImGui::TextDisabled("Play, asset placement, voxelization, picking,");
                 ImGui::TextDisabled("trace replay and PageID feedback are unavailable.");
             } else {
                 ImGui::MenuItem("Documentation", nullptr, false, false);

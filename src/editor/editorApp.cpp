@@ -119,6 +119,7 @@ namespace editor {
 
         scene.initialize(renderer.getAssets(), renderer.getMaterials());
         undoHistory.initialize(&scene);
+        scene.setPrepareEditsHook([this] { return voxelWorld.prepareEdits(); });
 
 #ifndef VOXEL_DX12_ONLY
         scene.setPreSaveHook([this](entt::registry& registry) {
@@ -457,7 +458,17 @@ namespace editor {
         }
     }
 
+#endif
+
     void EditorApp::processSculptInput() {
+#ifdef VOXEL_DX12_ONLY
+        if (scene.fileBusy()) {
+            editorUI.viewportControls().setSculptAvailable(false);
+            SculptDabRequest ignored;
+            editorUI.viewportControls().consumeSculptDab(ignored);
+            return;
+        }
+#endif
         editorUI.viewportControls().setSculptAvailable(voxelWorld.canSculpt());
 
         SculptDabRequest dab;
@@ -467,9 +478,25 @@ namespace editor {
         DirectX::XMFLOAT3 direction{};
         if (!camera.screenPointToRay(dab.ndcX, dab.ndcY, origin, direction)) return;
 
-        voxelWorld.sculptAlongRay(origin, direction, dab.radius, dab.strength);
-    }
+        // Author on the pivot plane without reading the renderer's depth or pages.
+        using namespace DirectX;
+        const auto pivot = camera.getPivot();
+        const auto ray = XMLoadFloat3(&direction);
+        const auto eye = XMLoadFloat3(&origin);
+        const auto normal = XMVectorSubtract(XMLoadFloat3(&pivot), eye);
+        const float denom = XMVectorGetX(XMVector3Dot(normal, ray));
+        if (!(denom > 1e-6f)) return;
+        const float distance = XMVectorGetX(XMVector3LengthSq(normal)) / denom;
+        XMFLOAT3 center;
+        XMStoreFloat3(&center, XMVectorMultiplyAdd(ray, XMVectorReplicate(distance), eye));
+#ifdef VOXEL_DX12_ONLY
+        const bool accepted = voxelWorld.sculpt(center, dab.radius, dab.strength, scene.registry());
+#else
+        const bool accepted = voxelWorld.sculpt(center, dab.radius, dab.strength);
 #endif
+        if (accepted) scene.markDirty();
+        else LOG_WARN("[Editor] Brush dab outside the world or authoring queue full");
+    }
 
     void EditorApp::processEditorActions() {
         EditorShortcuts& keys = editorUI.shortcuts();
@@ -1663,9 +1690,8 @@ namespace editor {
                 PROFILE_CPU("Editor actions");
 #ifndef VOXEL_DX12_ONLY
                 processAssetRequests();
-
-                processSculptInput();
 #endif
+                processSculptInput();
 
                 processEditorActions();
             }

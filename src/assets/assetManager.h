@@ -13,7 +13,9 @@
 #include "rhi/resources/gpuResource.h"
 #include "rhi/resources/gpuTexture.h"
 
+#ifndef VOXEL_DX12_ONLY
 #include "compute/svo/voxelizer.h"
+#endif
 
 namespace core {
     enum class AssetState {
@@ -51,12 +53,14 @@ namespace core {
         }
     };
 
+#ifndef VOXEL_DX12_ONLY
     struct VoxelizationRequest {
         std::shared_ptr<AssetHandle>  handle;
         compute::svo::Voxelizer* voxelizer;
         compute::svo::VoxelizeOptions opts;
         CUtexObject                   heightmapTex;
     };
+#endif
 
     struct GPUUploadTask {
         std::shared_ptr<AssetHandle> handle;
@@ -96,8 +100,10 @@ namespace core {
         std::unordered_map<uint64_t, std::shared_ptr<AssetHandle>> assetCache;
         std::mutex cacheMutex;
 
+#ifndef VOXEL_DX12_ONLY
         std::unordered_map<uint64_t, VoxelizationRequest> m_voxelPending;
         std::mutex m_voxelPendingMutex;
+#endif
 
         std::vector<GPUUploadTask> uploadQueue;
         std::mutex uploadMutex;
@@ -148,11 +154,13 @@ namespace core {
 
         std::vector<uint8_t> readRawBytesSync(const std::wstring& path) override;
 
+#ifndef VOXEL_DX12_ONLY
         void requestVoxelization(
             std::shared_ptr<AssetHandle>  handle,
             compute::svo::Voxelizer* voxelizer,
             CUtexObject                   heightmapTex,
             compute::svo::VoxelizeOptions opts
         );
+#endif
     };
 }

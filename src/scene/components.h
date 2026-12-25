@@ -1,7 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <d3d12.h>
-#include <cuda.h>
+#include <vector>
 
 #include "scene/camera.h"
 #include "core/shaderContracts.h"
@@ -125,9 +125,9 @@ namespace core {
     struct CudaParticleRenderComponent {
         rhi::gpuBuffer* renderBuffer  = nullptr;
         uint32_t           srvIndex      = 0;
-        CUexternalMemory   cudaExtMem    = nullptr;
-        CUdeviceptr        cudaRenderBuf = 0;
-        CUdeviceptr        cudaRenderCount = 0;
+        void*              cudaExtMem    = nullptr;
+        uint64_t           cudaRenderBuf = 0;
+        uint64_t           cudaRenderCount = 0;
         uint32_t           maxParticles  = 0;
         float              particleSize  = 0.1f;
     };

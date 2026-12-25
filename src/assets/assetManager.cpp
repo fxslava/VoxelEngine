@@ -1,4 +1,4 @@
-﻿#include "renderer/vertex.h"
+#include "renderer/vertex.h"
 #include "assets/assetManager.h"
 #include "core/hash.h"
 #include <iostream>
@@ -403,6 +403,7 @@ namespace core {
             std::cout << "[AssetManager] Asset Ready: " << task.handle->uri << std::endl;
         }
 
+#ifndef VOXEL_DX12_ONLY
         {
             std::lock_guard<std::mutex> lk(m_voxelPendingMutex);
             for (auto it = m_voxelPending.begin(); it != m_voxelPending.end(); ) {
@@ -420,6 +421,7 @@ namespace core {
                 }
             }
         }
+#endif
     }
 
     AssetLoadProgress AssetManager::loadProgress() const {
@@ -629,6 +631,7 @@ namespace core {
         }
     }
 
+#ifndef VOXEL_DX12_ONLY
     void AssetManager::requestVoxelization(
         std::shared_ptr<AssetHandle>  handle,
         compute::svo::Voxelizer* voxelizer,
@@ -640,4 +643,5 @@ namespace core {
         std::lock_guard<std::mutex> lk(m_voxelPendingMutex);
         m_voxelPending[handle->id] = {handle, voxelizer, opts, heightmapTex};
     }
+#endif
 }

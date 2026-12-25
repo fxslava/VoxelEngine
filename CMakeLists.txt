@@ -1,5 +1,21 @@
 cmake_minimum_required(VERSION 3.15)
-project(DX12App LANGUAGES CXX CUDA)
+project(DX12App LANGUAGES CXX)
+
+# Keep nvcc and all Toolkit imports outside the native D3D12 application.
+# Explicit ON requires a working Toolkit; AUTO also supports a fresh Windows SDK install.
+set(VOXEL_ENABLE_CUDA AUTO CACHE STRING "Build the CUDA editor, PTX and CUDA tests (AUTO, ON, OFF)")
+set_property(CACHE VOXEL_ENABLE_CUDA PROPERTY STRINGS AUTO ON OFF)
+if(VOXEL_ENABLE_CUDA STREQUAL "AUTO")
+    include(CheckLanguage)
+    check_language(CUDA)
+    set(VOXEL_ENABLE_CUDA ${CMAKE_CUDA_COMPILER})
+endif()
+if(VOXEL_ENABLE_CUDA)
+    enable_language(CUDA)
+    find_package(CUDAToolkit REQUIRED)
+else()
+    message(STATUS "Native D3D12 only. CUDA targets disabled.")
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -24,7 +40,9 @@ option(ENABLE_PROFILING "Enable GPU Profiling Markers" ON)
 
 include(Dependencies)
 include(ProjectSources)
-include(CudaPTX)
+if(VOXEL_ENABLE_CUDA)
+    include(CudaPTX)
+endif()
 include(PostBuild)
 
 # Locate DXC (required by setup_runtime_environment in PostBuild.cmake)
@@ -36,7 +54,9 @@ if(DXC_EXE)
 endif()
 
 # Disable the default .cu build rules: kernels are compiled to PTX separately below.
-set_source_files_properties(${CUDA_KERNELS} PROPERTIES HEADER_FILE_ONLY TRUE LANGUAGE "" VS_TOOL_OVERRIDE "None")
+if(VOXEL_ENABLE_CUDA)
+    set_source_files_properties(${CUDA_KERNELS} PROPERTIES HEADER_FILE_ONLY TRUE LANGUAGE "" VS_TOOL_OVERRIDE "None")
+endif()
 
 # Uniform CRT across every target and dependency. googletest is the usual source
 # of an /MT vs /MD split (hence gtest_force_shared_crt in Dependencies.cmake);
@@ -170,12 +190,14 @@ engine_target_defaults(engine_core)
 # Keeping it PRIVATE is what forces physicsEngine.h to be Jolt-free (it holds a
 # pimpl) and confines planetGravity.h to this target's .cpp files.
 # ===========================================================================
+if(VOXEL_ENABLE_CUDA)
 add_library(engine_physics STATIC ${ENGINE_PHYSICS_SOURCES})
 
 target_link_libraries(engine_physics PUBLIC engine_core)
 target_link_libraries(engine_physics PRIVATE Jolt)
 
 engine_target_defaults(engine_physics)
+endif()
 
 # ===========================================================================
 # 3. ENGINE_RHI -- Render Hardware Interface. Owns Direct3D 12.
@@ -207,6 +229,12 @@ if(ENABLE_PROFILING)
 endif()
 
 engine_target_defaults(engine_rhi)
+
+enable_testing()
+include(NativeDX12)
+if(NOT VOXEL_ENABLE_CUDA)
+    return()
+endif()
 
 # ===========================================================================
 # 4. ENGINE_COMPUTE -- CUDA / GPGPU. Owns the CUDA driver API.
@@ -308,6 +336,9 @@ setup_runtime_environment(${PROJECT_NAME}) # Deploy runtime assets
 # and HLSL_SHADER_SOURCES for its own runtime deployment.
 # ===========================================================================
 add_subdirectory(src/editor)
+add_dependencies(EditorApp EditorCuda deploy_ptx_EditorCuda)
+# Existing scripts name these deployment targets explicitly.
+add_custom_target(deploy_ptx_EditorApp DEPENDS deploy_ptx_EditorCuda)
 
 # ===========================================================================
 # 9. UNIT TESTS

@@ -1,4 +1,5 @@
 #include "compute/svo/virtualGeometryManager.h"
+#include "compute/svo/terrainStore.h"
 #include "compute/svo/voxelLayerCache.h"
 
 #include "compute/cuda/cudaAlgorithm.h"
@@ -469,7 +470,7 @@ namespace compute::svo {
 
     uint64_t VirtualGeometryManager::contentRevision(PageKey key) const {
         const auto* provider = m_pager ? m_pager->provider() : nullptr;
-        if (!provider || provider->generation() == 0) return 0;
+        if (!provider || provider->contentGeneration() == 0) return 0;
         const uint32_t lod = pageKeyLod(key);
         if (lod >= SVO_MAX_LODS) return 0;
         const bool coarse = coarseAt(lod);
@@ -477,15 +478,17 @@ namespace compute::svo {
         const int32_t x = pageKeyX(key) / span;
         const int32_t y = pageKeyY(key) / span;
         const int32_t z = pageKeyZ(key) / span;
-        // Revisions are globally monotonic across provider commits. The max changes
-        // iff at least one of the mesher's eleven exact dependencies changed.
-        uint64_t latest = 0;
+        // A smaller revision in one store must not be hidden by a larger
+        // revision in the other. Each maximum advances independently.
+        uint64_t legacy = 0, atlas = 0;
         const auto sample = [&](int32_t gx, int32_t gy, int32_t gz) {
-            if (inUnitGrid(lod, gx, gy, gz))
-                latest = std::max(latest, provider->revision({coarse ? lod : 0u, gx, gy, gz}));
+            if (!inUnitGrid(lod, gx, gy, gz)) return;
+            const VoxelChunkKey q{coarse ? lod : 0u, gx, gy, gz};
+            legacy = std::max(legacy, provider->revision(q));
+            atlas = std::max(atlas, provider->terrain().revision(q));
         };
         visitDensityHalo(x, y, z, false, sample);
-        return latest;
+        return legacy + atlas;
     }
 
     bool VirtualGeometryManager::changedSinceBake(PageKey key) const {
@@ -1012,7 +1015,7 @@ namespace compute::svo {
         m_densityFilled.clear();
         m_densityPending.clear();
         const auto* provider = m_pager ? m_pager->provider() : nullptr;
-        const uint64_t snapshot = provider ? provider->generation() : 0;
+        const uint64_t snapshot = provider ? provider->contentGeneration() : 0;
         m_residencyGrants.clear();
         m_residencyComposePending.clear();
         m_residencyTablesDirty = 0;
@@ -1092,7 +1095,7 @@ namespace compute::svo {
 
         // A provider commit may race a batch. Keep the existing mesh and any
         // proposed victim until all samples refer to one published revision.
-        const bool changed = provider && provider->generation() != snapshot;
+        const bool changed = provider && provider->contentGeneration() != snapshot;
         if (changed || !m_densityPending.empty()) {
             size_t keep = 0;
             for (size_t i = 0; i < m_batch.size(); ++i) {

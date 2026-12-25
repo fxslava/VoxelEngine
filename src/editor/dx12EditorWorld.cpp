@@ -167,7 +167,19 @@ namespace editor {
         if (authoring && !authoring->idle()) authoring->update();
         geometry->refresh(scene);
         const auto signal = geometry->tick(eye, scenePath);
-        admitted += geometry->stats().admitted;
+        const auto& metrics = geometry->stats();
+        if (metrics.frame == 1 || metrics.frame % 30 == 0) {
+            LOG_INFO("[DX12] Mesh budget '{}' requested {} MiB effective {} MiB capacity {} vertices",
+                     scenePath, metrics.requestedBudgetMB, metrics.effectiveBudgetMB, metrics.capacity);
+            if (edits && edits->terrain().generation()) {
+                const auto t = edits->terrain().stats();
+                LOG_INFO("[Terrain] generation {} logical {} RAM {} B peak {} B metadata {} B disk {} B "
+                         "reads {} writes {} evictions {} queue {} peak {} errors {}",
+                         edits->terrain().generation(), t.pages, t.ramBytes, t.peakBytes, t.metadataBytes,
+                         t.diskBytes, t.reads, t.writes, t.evictions, t.queueDepth, t.peakQueue, t.errors);
+            }
+        }
+        admitted += metrics.admitted;
         return signal;
     }
 

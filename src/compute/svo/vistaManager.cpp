@@ -1,7 +1,7 @@
 #include "compute/svo/vistaManager.h"
 
 #include "compute/svo/voxelizeFootprint.h"
-#include "compute/svo/voxelDataProvider.h"
+#include "compute/svo/terrainStore.h"
 #include "core/logger.h"
 
 #include <algorithm>
@@ -64,6 +64,19 @@ namespace compute::svo {
         m_camKnown = false;
         m_dirty   = true;
         m_stats   = VistaStats{};
+    }
+
+    // Both the camera sweep and the render traversal ask about exactly
+    // the same unit. The positive owner on a face, edge or corner can
+    // create a crossing in the last cell of an otherwise empty brick.
+    bool VistaManager::storedOccupancy(const VoxelDataProvider* provider, uint32_t lod, int x, int y, int z) {
+        if (!provider) return false;
+        if (provider->contains({lod,x,y,z})) return true;
+        const auto& terrain = provider->terrain();
+        if (!terrain.generation()) return false;
+        for (int h = 0; h < 8; ++h)
+            if (terrain.occupied({lod,x+(h&1),y+((h>>2)&1),z+((h>>1)&1)})) return true;
+        return false;
     }
 
     void VistaManager::setProvider(const VoxelDataProvider* provider) {
@@ -242,7 +255,7 @@ namespace compute::svo {
                     // Test the edited layer only after camera coverage, cutouts and
                     // grid clipping have selected this exact unit.
                     if (m_occupied && !m_occupied(unitBounds(lod, gx, gy, gz))
-                        && (!m_provider || !m_provider->contains({lod, gx, gy, gz}))) {
+                        && !storedOccupancy(m_provider, lod, gx, gy, gz)) {
                         ++m_stats.culledEmpty;
                         continue;
                     }
@@ -309,7 +322,7 @@ namespace compute::svo {
                                        || camCz != m_camChunk[2];
 
         if (m_provider && m_occupied) {
-            const auto generation = m_provider->generation();
+            const auto generation = m_provider->contentGeneration();
             if (generation != m_providerGeneration) {
                 m_providerGeneration = generation;
                 invalidate();

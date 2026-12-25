@@ -1,5 +1,6 @@
 #include "compute/simulationEngine.h"
 #include "compute/svo/voxelDataProvider.h"
+#include "compute/svo/vistaManager.h"
 #include "compute/svo/svoManager.h"
 #include "compute/svo/voxelizer.h"
 #include "compute/svo/voxelRenderManager.h"
@@ -521,10 +522,8 @@ namespace compute {
                 svo::VoxelLayerRegistry*  layers = m_voxelLayers.get();
                 svo::SvoManager*          svo    = m_svoManager.get();
 
-                // Absolute. With heightmaps gone the AST plus the baked layers are the whole
-                // of the world, so their hull is exact rather than conservative: a unit
-                // outside it holds air, and asking for it spends a batch slot on a chunk that
-                // meshes to nothing.
+                // CSG and baked files use the spatial index. The versioned
+                // provider separately answers camera-local occupancy queries.
                 //
                 // THE AST IS ONLY HALF THE ANSWER. Voxelizing a layer destroys the primitives
                 // it baked, so a world whose every shape has been baked has an EMPTY CSG tree
@@ -574,12 +573,12 @@ namespace compute {
                     refresh();
                     if (index->mayHoldGeometry(lod, unitIdx)) return true;
                     auto* edits = m_densityPager ? m_densityPager->provider() : nullptr;
-                    if (!edits || !edits->generation()) return false;
+                    if (!edits) return false;
                     const auto& w = m_svoManager->getWorldConfig();
                     const auto grid = svo::coarseGridFor(w.gridX,w.gridY,w.gridZ,lod);
                     if (unitIdx >= grid.cells()) return false;
-                    return edits->contains({lod, int(unitIdx % grid.x),
-                        int(unitIdx / grid.x / grid.z), int((unitIdx / grid.x) % grid.z)});
+                    return svo::VistaManager::storedOccupancy(edits, lod, int(unitIdx % grid.x),
+                        int(unitIdx / grid.x / grid.z), int((unitIdx / grid.x) % grid.z));
                 });
 
                 // The layer caches decode on the geometry stream, so their zones belong on

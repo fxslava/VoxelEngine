@@ -242,18 +242,21 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
     next.capacity = capacity_;
     next.allocationResult = stats_.allocationResult;
     const auto start = std::chrono::steady_clock::now();
-    if (edits_ && generation_ != edits_->generation()) {
-        generation_ = edits_->generation();
+    const auto now = edits_ ? edits_->contentGeneration() : 0;
+    const bool published = generation_ != now;
+    if (published) {
+        generation_ = now;
         // Re-run the camera sweep against the current source, never append
         // edited keys to wanted_. A halo can change without its owner changing.
-        vista_.invalidate();
         for (auto& [k,e] : residency_.pages())
             residency_.dirtyIfChanged(k, source_.revision(page(k)));
     }
-    if (vista_.update(eye.x, eye.y, eye.z)) {
-        // A changed vista (including edits) gets another chance to refine.
-        minimumLod_ = 0;
-        wanted_.clear();
+    const bool moved = vista_.update(eye.x, eye.y, eye.z);
+    if (moved || published) {
+        // An unrelated publication must not reset the mesh-pressure
+        // floor. Only the camera or a change to its coverage may do so.
+        std::vector<NeededChunk> covered;
+        covered.reserve(vista_.needed().size());
         // Vista keys are anchors in LOD0. The ledger and parentKeyOf work
         // in cascade coordinates. A positive halo comes from the same
         // immutable sources, never an unprotected adjacent resident slot.
@@ -261,8 +264,12 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
             auto k = c.key;
             unsigned l = pageKeyLod(k);
             c.key = makePageKey(pageKeyX(k)>>l, pageKeyY(k)>>l, pageKeyZ(k)>>l, l);
-            if (source_.occupied(page(c.key))) wanted_.push_back(c);
+            if (source_.occupied(page(c.key))) covered.push_back(c);
         }
+        if (moved || !std::equal(covered.begin(), covered.end(), wanted_.begin(), wanted_.end(),
+                                 [](auto& a, auto& b){ return a.key == b.key; }))
+            minimumLod_ = 0;
+        wanted_.swap(covered);
     }
     auto needed = wanted_;
     expandNeededAncestors(needed, SVO_MAX_LODS);
@@ -284,16 +291,28 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
 void VirtualGeometryManager::applyOperations(const Ops& ops) {
     residency_.apply(ops, tick_);
     refreshed_.clear();
+    struct Job { Key key; uint64_t revision; bool ready, addition; };
+    std::array<Job, Batch + Refresh> jobs{};
+    size_t count = 0;
     const auto prepare = [&](Key k, unsigned slot, bool addition) {
-        uint64_t revision;
-        const bool ok = source_.stage(page(k, slot), revision);
-        residency_.stage(k, revision, ok, addition);
-        if (ok && revision) ++stats_.transfers;
-        return ok;
+        auto& job = jobs.at(count++);
+        job.key = k;
+        job.addition = addition;
+        job.ready = source_.stage(page(k, slot), job.revision);
     };
     for (auto& op : ops) prepare(op.addKey, op.slot, true);
-    for (auto k : residency_.refreshes())
-        if (prepare(k, residency_.pages().at(k).slot, false)) refreshed_.push_back(k);
+    for (auto k : residency_.refreshes()) prepare(k, residency_.pages().at(k).slot, false);
+    // Recheck the whole submitted set. A brush can publish between two
+    // individually valid stage() calls. Only changed dependencies defer.
+    const bool raced = edits_ && edits_->contentGeneration() != generation_;
+    for (size_t i = 0; i < count; ++i) {
+        auto& job = jobs[i];
+        if (job.ready && raced && job.revision != source_.revision(page(job.key))) job.ready = false;
+        residency_.stage(job.key, job.revision, job.ready, job.addition);
+        if (!job.ready) continue;
+        if (job.revision) ++stats_.transfers;
+        if (!job.addition) refreshed_.push_back(job.key);
+    }
 }
 
 void VirtualGeometryManager::flipTables() {

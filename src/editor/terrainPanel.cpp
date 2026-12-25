@@ -10,6 +10,7 @@
 #include <chrono>
 #include <future>
 #include <cstdio>
+#include <cstring>
 
 namespace editor {
 using namespace compute::svo;
@@ -41,6 +42,41 @@ namespace {
     }
     TerrainPoint mid(TerrainPoint a,TerrainPoint b) {
         return {(a.x+b.x)*.5f,(a.y+b.y)*.5f,(a.z+b.z)*.5f};
+    }
+
+    // Nearby cursor rays revisit the same bricks. Retain up to 2 MiB of
+    // private readbacks for this captured revision. One worker uses the
+    // callback at a time; a new scene or edit drops the entire snapshot.
+    TerrainSampler cached(TerrainSampler sample,const SceneEdits& source) {
+        if(!sample) return {};
+        struct Brick {
+            VoxelChunkKey key{};
+            uint64_t use=0;
+            std::unique_ptr<uint8_t[]> payload;
+        };
+        struct Cache {
+            uint64_t clock=0;
+            std::array<Brick,64> bricks{};
+        };
+        return [sample=std::move(sample),source,version=source->contentGeneration(),
+                cache=std::make_shared<Cache>()](VoxelChunkKey key,uint8_t* out) {
+            if(version!=source->contentGeneration()) return false;
+            auto* slot=&cache->bricks[0];
+            for(auto& brick:cache->bricks) {
+                if(brick.use && brick.key==key) {
+                    std::memcpy(out,brick.payload.get(),VoxelDataProvider::pageBytes);
+                    brick.use=++cache->clock;
+                    return true;
+                }
+                if(brick.use<slot->use) slot=&brick;
+            }
+            if(!sample(key,out) || version!=source->contentGeneration()) return false;
+            if(!slot->payload) slot->payload=std::make_unique<uint8_t[]>(VoxelDataProvider::pageBytes);
+            std::memcpy(slot->payload.get(),out,VoxelDataProvider::pageBytes);
+            slot->key=key;
+            slot->use=++cache->clock;
+            return true;
+        };
     }
 
     // Subdivide actual viewport rays. A segment that crosses empty space or a
@@ -135,6 +171,7 @@ namespace {
 
 struct TerrainPanel::Impl {
     std::future<Result> task;
+    std::chrono::steady_clock::time_point started{};
     std::shared_ptr<TerrainProgress> progress;
     std::weak_ptr<VoxelDataProvider> source;
     TerrainSampler sampler;
@@ -169,7 +206,9 @@ struct TerrainPanel::Impl {
                 if (writing) {
                     status=result.message;
                     if(result.changed) scene.markDirty();
-                    LOG_INFO("[Sculpt] {} | {} fine pages, {} ancestors",status,progress->finePages,progress->ancestors);
+                    LOG_INFO("[Sculpt] {} | {} fine pages, {} ancestors, {:.2f} ms",
+                             status,progress->finePages,progress->ancestors,
+                             std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count());
                 } else {
                     preview=std::move(result);
                     resolved=true;
@@ -182,6 +221,7 @@ struct TerrainPanel::Impl {
     template<class Fn> void publish(const SceneEdits& current,Fn fn) {
         source=current;
         progress=std::make_shared<TerrainProgress>();
+        started=std::chrono::steady_clock::now();
         resolved=false;
         task=std::async(std::launch::async,[fn=std::move(fn),p=progress,current]() mutable {
             Result r;
@@ -272,17 +312,21 @@ struct TerrainPanel::Impl {
             brush.falloff=1.f;
         }
         ImGui::DragFloat("Radius (m)",&brush.radius,.1f,.05f,500.f,"%.2f",ImGuiSliderFlags_AlwaysClamp);
-        ImGui::SliderFloat("Strength",&brush.strength,.01f,voxel?1.f:20.f,"%.2f",ImGuiSliderFlags_AlwaysClamp);
+        const bool displacement=!voxel && (brush.tool==Tool::Raise || brush.tool==Tool::Lower ||
+                                              brush.tool==Tool::Noise || brush.tool==Tool::Stamp);
+        if(!displacement) brush.strength=std::min(1.f,brush.strength);
+        ImGui::SliderFloat(displacement?"Strength (m)":"Strength",&brush.strength,.01f,
+                           displacement?20.f:1.f,"%.2f",ImGuiSliderFlags_AlwaysClamp);
         ImGui::SliderFloat("Spacing / R",&spacing,.05f,1.f,"%.2f",ImGuiSliderFlags_AlwaysClamp);
         ImGui::SliderFloat("Hardness",&brush.hardness,0,1,"%.2f",ImGuiSliderFlags_AlwaysClamp);
         ImGui::SliderFloat("Falloff",&brush.falloff,.1f,5.f,"%.2f",ImGuiSliderFlags_AlwaysClamp);
         ImGui::Checkbox(voxel?"Box":"Square",&brush.square);
         ImGui::SameLine();
         ImGui::Checkbox("Invert",&brush.invert);
-        if(brush.tool==Tool::Flatten || brush.tool==Tool::Level || brush.tool==Tool::Terrace)
+        if(brush.tool==Tool::Flatten || brush.tool==Tool::Terrace)
             ImGui::InputFloat("Reference Y",&brush.reference);
-        if(brush.tool==Tool::Noise || brush.tool==Tool::Terrace || brush.tool==Tool::Stamp)
-            ImGui::DragFloat("Frequency",&brush.frequency,.05f,.001f,100.f,"%.3f",ImGuiSliderFlags_AlwaysClamp);
+        if(brush.tool==Tool::Noise || brush.tool==Tool::Terrace)
+            ImGui::DragFloat(brush.tool==Tool::Noise?"Frequency":"Step (m)",&brush.frequency,.05f,.001f,100.f,"%.3f",ImGuiSliderFlags_AlwaysClamp);
         ImGui::TextWrapped("Drag on the surface. Ctrl inverts, Shift smooths, Esc cancels. Release to publish.");
         if(!voxel) ImGui::TextWrapped("Select an imported height patch. For caves or overhangs use Voxel.");
     }
@@ -304,10 +348,11 @@ struct TerrainPanel::Impl {
             if(!camera.screenPointToRay((io.MousePos.x-o.x)*2/s.x-1,1-(io.MousePos.y-o.y)*2/s.y,eye,dir)) return;
             Ray r{{eye.x,eye.y,eye.z},{dir.x,dir.y,dir.z},camera.getFarPlane(),io.KeyCtrl,io.KeyShift};
             if(!sampler && !task.valid()) {
-                try { sampler=factory(); }
+                try { sampler=cached(factory(),current); }
                 catch(const std::exception& e){ status=e.what(); return; }
                 if(!sampler) { status="Waiting for private sampling resources."; return; }
             }
+            if(!sampler) return;
             if(ImGui::IsMouseClicked(0)) {
                 recording=true;
                 rays.clear();
@@ -363,6 +408,9 @@ struct TerrainPanel::Impl {
             return;
         }
         if(source.lock()!=current || edit!=scene.editVersion() || generation!=current->contentGeneration()) {
+            // Never up-label a result from a previous snapshot while its
+            // private query is still draining.
+            if(task.valid() && !writing) { cancel(); sampler={}; resolved=false; return; }
             if(!writing) cancel();
             resolved=false;
             sampler={};
@@ -371,6 +419,7 @@ struct TerrainPanel::Impl {
             generation=current->contentGeneration();
         }
         if(ImGui::IsKeyPressed(ImGuiKey_Escape,false)) cancel();
+        const bool gridReady=bindEditGrid(current,core::SceneSerializer::voxelSettingsOf(scene.registry()));
 
         bool show=true;
         if(auto* details=ImGui::FindWindowByName("Details");details && details->DockId)
@@ -389,6 +438,7 @@ struct TerrainPanel::Impl {
                 if(ImGui::Button("Cancel")) cancel();
                 if(writing) ImGui::ProgressBar(progress->fraction.load());
             }
+            if(!gridReady) ImGui::TextWrapped("Restore the edited grid dimensions, origin and pitch.");
             if(!status.empty()) ImGui::TextWrapped("%s",status.c_str());
             if(task.valid() && !writing) ImGui::TextDisabled("Resolving surface...");
             else if(resolved && preview.ray==TerrainRay::Hit) {
@@ -400,7 +450,7 @@ struct TerrainPanel::Impl {
             if(ImGui::BeginTabBar("Terrain")) {
                 if(ImGui::BeginTabItem("Brushes")) { brushes(); ImGui::EndTabItem(); }
                 if(ImGui::BeginTabItem("Gaea import")) {
-                    ImGui::BeginDisabled(task.valid());
+                    ImGui::BeginDisabled(task.valid() || !gridReady);
                     importUI(current);
                     ImGui::EndDisabled();
                     ImGui::EndTabItem();
@@ -423,10 +473,7 @@ struct TerrainPanel::Impl {
             }
             return;
         }
-        if(!bindEditGrid(current,core::SceneSerializer::voxelSettingsOf(scene.registry()))) {
-            status="The edited grid changed. Restore its original origin and pitch.";
-            return;
-        }
+        if(!gridReady) { cancel(); return; }
         input(camera,viewport,current,factory);
     }
 };

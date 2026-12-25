@@ -17,6 +17,16 @@ namespace {
             throw std::runtime_error(std::string("Cannot allocate ") + name);
         b.setName(name);
     }
+    uint64_t completed(ID3D12Fence* fence, ID3D12Device* device) {
+        const auto value = fence->GetCompletedValue();
+        if (value == UINT64_MAX) {
+            // Device removal marks all fences complete, including values
+            // never signalled. Never map a readback as valid on that path.
+            DX_CHECK(device->GetDeviceRemovedReason());
+            throw std::runtime_error("DX12 fence reported device removal");
+        }
+        return value;
+    }
 }
 
 void VirtualGeometryManager::initialize(rhi::graphicsDevice& dev, const std::filesystem::path& scene) {
@@ -53,7 +63,8 @@ void VirtualGeometryManager::collectRetired() {
     // last survivor copy and after the last indirect draw using this pair.
     while (!retired_.empty()) {
         const auto last = retired_.front().lastUse;
-        if (ready_->GetCompletedValue() < last || device_->getSimFence()->GetCompletedValue() < last)
+        auto* gpu = device_->getNativeDevice();
+        if (completed(ready_.Get(), gpu) < last || completed(device_->getSimFence(), gpu) < last)
             break;
         retired_.pop_front();
     }
@@ -211,7 +222,14 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
     unsigned write = 1 - front_;
     auto& next = frames_[write];
     if (next.fence) {
-        queue_.waitForFence(next.fence);
+        // The compute-to-graphics fence also protects this upload/diagnostic
+        // slot. A null event blocks only until the previously submitted tick.
+        auto* gpu = device_->getNativeDevice();
+        if (completed(ready_.Get(), gpu) < next.fence) {
+            DX_CHECK(ready_->SetEventOnCompletion(next.fence, nullptr));
+            if (completed(ready_.Get(), gpu) < next.fence)
+                throw std::runtime_error("DX12 mesh frame wait returned early");
+        }
         inspect(write, tick_ - Frames);
     }
     next.eye = eye;
@@ -376,8 +394,8 @@ void VirtualGeometryManager::meshOperations(const Ops& ops) {
     auto* compute = queue_.getNativeQueue();
     if (tick_ > Frames) DX_CHECK(compute->Wait(device_->getSimFence(), tick_-Frames));
     queue_.executeCommandList(&list_);
-    f.fence = queue_.signal();
     DX_CHECK(compute->Signal(ready_.Get(), tick_));
+    f.fence = tick_;
     DX_CHECK(device_->getMainQueue()->getNativeQueue()->Wait(ready_.Get(), tick_));
 
     packet.commands = &f.commands;
@@ -408,6 +426,8 @@ void VirtualGeometryManager::inspect(unsigned index, uint64_t frame) {
 
 void VirtualGeometryManager::finish() {
     device_->flush();
+    if (completed(ready_.Get(), device_->getNativeDevice()) < tick_)
+        throw std::runtime_error("DX12 mesh frame incomplete at shutdown");
     collectRetired();
     if (tick_ >= Frames) inspect(1-front_, tick_-1);
     if (tick_) inspect(front_,tick_);

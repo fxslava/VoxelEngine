@@ -743,6 +743,77 @@ TEST_F(PagedEditTest, EditsWorkWithAPoolSmallerThanTheWorld) {
         << "density outside the radius: the chunk was filled, not stamped";
 }
 
+TEST_F(PagedEditTest, SmoothUsesOriginalSixNeighborsAcrossThreeSeamsAndFlattenUsesWorldPlane) {
+    using namespace compute::svo;
+    namespace fs = std::filesystem;
+    const auto path = fs::temp_directory_path() /
+        ("VoxelSmooth-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    VoxelDataProvider data;
+    ASSERT_TRUE(data.open(path, 8, 8));
+    AutonomousBrushManager brush;
+    AutonomousBrushConfig options{};
+    options.maxScratchChunks = 1;
+    options.cascadeCount = 3;
+    ASSERT_TRUE(brush.initialize(cuda, &svo, &rocks, &data, options));
+    std::vector<uint8_t> bytes(SVO_PAGE_BYTES), parent(bytes), expected(bytes);
+    bytes.back() = 248;
+    ASSERT_TRUE(data.commitBlocking({0,3,0,3}, bytes.data())); // sample (-1,-1,-1)
+    const auto before = pager.pageManager()->residencyStats();
+    BrushDab smooth{};
+    smooth.op = BrushOp::Smooth;
+    smooth.centre = {-1,-1,-1};
+    smooth.radius = 1.1f;
+    ASSERT_TRUE(brush.applyDab(smooth));
+    ASSERT_TRUE(brush.flushPending());
+
+    // All three successors must see the original 248, even after the initial
+    // chunk has been committed, evicted from the single GPU slot and persisted.
+    for (auto k : {VoxelChunkKey{0,3,0,3}, VoxelChunkKey{0,4,0,3},
+                   VoxelChunkKey{0,3,1,3}, VoxelChunkKey{0,3,0,4}}) {
+        ASSERT_EQ(data.readBlocking(k, bytes.data()), VoxelRead::Ready);
+        const unsigned delta = (k.x - 3) + 32 * (k.z - 3) + 1024 * k.y;
+        EXPECT_EQ(bytes[32767 - 31 * delta], delta ? 31 : 62);
+        if (!delta) {
+            EXPECT_EQ(bytes[32766], 31);
+            EXPECT_EQ(bytes[32767 - 32], 31);
+            EXPECT_EQ(bytes[32767 - 1024], 31);
+        }
+        for (uint32_t lod = 1; lod < 3; ++lod) {
+            VoxelChunkKey next{lod, k.x / 2, k.y / 2, k.z / 2};
+            ASSERT_EQ(data.readBlocking(next, parent.data()), VoxelRead::Ready);
+            expected = parent;
+            VoxelDataProvider::filterChild(k, bytes.data(), expected.data());
+            EXPECT_EQ(parent, expected);
+            k = next;
+            bytes.swap(parent);
+        }
+    }
+    EXPECT_FALSE(data.contains({0,4,1,4})) << "an untouched diagonal was committed";
+
+    BrushDab plane{};
+    plane.op = BrushOp::Flatten;
+    plane.centre = {8,8,8};
+    plane.radius = 2;
+    plane.planeNormal = {0,3,0};
+    plane.planeOffset = 8;
+    ASSERT_TRUE(brush.applyDab(plane));
+    ASSERT_TRUE(brush.flushPending());
+    ASSERT_EQ(data.readBlocking({0,4,1,4}, bytes.data()), VoxelRead::Ready);
+    const unsigned center = 8 * 1024 + 8 * 32 + 8;
+    EXPECT_GT(bytes[center - 1024], 127);
+    EXPECT_EQ(bytes[center], 127);
+    EXPECT_LT(bytes[center + 1024], 127);
+    const auto after = pager.pageManager()->residencyStats();
+    EXPECT_EQ(after.requested, before.requested);
+    EXPECT_EQ(after.granted, before.granted);
+    EXPECT_EQ(after.fundedByEviction, before.fundedByEviction);
+    brush.destroy();
+    ASSERT_TRUE(data.close());
+    std::error_code ec;
+    fs::remove_all(path, ec);
+    EXPECT_FALSE(ec);
+}
+
 TEST_F(PagedEditTest, BrushCommitsWithoutCameraDemandAcrossBoundariesAndReloads) {
     using namespace compute::svo;
     namespace fs = std::filesystem;

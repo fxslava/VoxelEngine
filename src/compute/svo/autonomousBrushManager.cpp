@@ -19,6 +19,9 @@ namespace {
     using Clock = std::chrono::steady_clock;
     constexpr size_t pageBytes = VoxelDataProvider::pageBytes;
     static_assert(pageBytes == SVO_PAGE_BYTES);
+    constexpr uint32_t faceBytes = SVO_PAGE_DIM * SVO_PAGE_DIM;
+    constexpr uint32_t maxFaces = 4096;
+    constexpr uint32_t neighborCount = 6;
     constexpr size_t maxSectorBytes = 8u << 20;
 
     struct DabCursor {
@@ -69,6 +72,9 @@ struct AutonomousBrushManager::Impl {
     CUevent ready = nullptr;
     CUfunction brush = nullptr, composite = nullptr;
     CUdeviceptr pool = 0, scratch = 0, layerPage = 0, dParams = 0, dChanged = 0;
+    CUdeviceptr adjacent = 0, frontier = 0, pendingFaces = 0;
+    uint32_t outside = 0, prior = 0;
+    std::array<CUdeviceptr, 3> saved{};
     uint8_t* host = nullptr;
     uint32_t* hChanged = nullptr;
     RockChunkParams* hParams = nullptr;
@@ -81,40 +87,40 @@ struct AutonomousBrushManager::Impl {
     std::deque<DabCursor> queue;
     Phase phase = Phase::Fetch;
     uint64_t sourceVersion = 0, treeVersion = 0, layerVersion = 0;
-    uint32_t lod = 0;
+    uint32_t item = 0;
     size_t layerIndex = 0;
-    std::array<VoxelEdit, SVO_MAX_LODS> edits{};
+    std::array<VoxelEdit, SVO_MAX_LODS + neighborCount> edits{};
     std::future<std::vector<uint8_t>> fileJob;
 
     uint8_t* page(uint32_t level) const { return host + pageBytes * level; }
-    CUdeviceptr target() const { return scratch + pageBytes * lod; }
+    CUdeviceptr target() const { return scratch + pageBytes * item; }
     uint64_t layerGeneration() const { return layers ? layers->generation() : 0; }
 
     bool fail() {
-        LOG_ERROR("[Brush] authoring transaction failed at phase {} LOD{}. Last committed revision retained.",
-                  static_cast<unsigned>(phase), lod);
+        LOG_ERROR("[Brush] authoring transaction failed at phase {} work item {}. Last committed revision retained.",
+                  static_cast<unsigned>(phase), item);
         phase = Phase::Failed;
         ++stats.errors;
         return false;
     }
 
     bool generate() {
-        const auto key = edits[lod].key;
+        const auto key = edits[item].key;
         if (cuMemsetD8Async(target(), 0, pageBytes, stream) != CUDA_SUCCESS) return false;
         if (!rocks->hasGenerativeWork()) return true;
-        const auto grid = coarseGridFor(world.gridX, world.gridY, world.gridZ, lod);
+        const auto grid = coarseGridFor(world.gridX, world.gridY, world.gridZ, key.lod);
         const uint32_t index = (key.y * grid.z + key.z) * grid.x + key.x;
         const ChunkRef ref{key.x, key.y, key.z, index};
-        hParams[lod] = RockChunkParams{uint16_t(key.x), uint16_t(key.y), uint16_t(key.z), 0, 0, 0};
-        if (cuMemcpyHtoDAsync(dParams, hParams + lod, sizeof(RockChunkParams), stream)
+        hParams[item] = RockChunkParams{uint16_t(key.x), uint16_t(key.y), uint16_t(key.z), 0, 0, 0};
+        if (cuMemcpyHtoDAsync(dParams, hParams + item, sizeof(RockChunkParams), stream)
                 != CUDA_SUCCESS) return false;
         CsgEvaluator::CsgFillTarget fill{};
         fill.sourceTree = &rocks->csgTree();
         fill.pool = target();
         fill.pageDim = SVO_PAGE_DIM;
-        fill.voxelStep = coarseWorldStep(world.getVoxelSizeX(), lod);
-        fill.lod = lod;
-        return rocks->stampSource(evaluator, fill, dParams, {hParams[lod]}, {ref}, stream, stackOrder);
+        fill.voxelStep = coarseWorldStep(world.getVoxelSizeX(), edits[item].key.lod);
+        fill.lod = key.lod;
+        return rocks->stampSource(evaluator, fill, dParams, {hParams[item]}, {ref}, stream, stackOrder);
     }
 
     bool blend(const VoxelLayer& layer, const std::vector<uint8_t>& bytes, uint32_t slot) {
@@ -137,7 +143,7 @@ struct AutonomousBrushManager::Impl {
         const auto& desc = layer.desc();
         cuda->launchKernel(composite, 1, 1, 1, SVO_PAGE_DIM, SVO_PAGE_DIM, 1, stream,
                            target(), 0u, layerPage, SVO_PAGE_DIM, uint32_t(desc.blend),
-                           desc.blendRadius, kDensityBandVoxels * coarseWorldStep(world.getVoxelSizeX(), lod));
+                           desc.blendRadius, kDensityBandVoxels * coarseWorldStep(world.getVoxelSizeX(), edits[item].key.lod));
         return true;
     }
 
@@ -147,8 +153,8 @@ struct AutonomousBrushManager::Impl {
     bool compositeLayers() {
         while (layers && layerIndex < layers->size()) {
             const auto& layer = *layers->layers()[layerIndex];
-            const auto& key = edits[lod].key;
-            const auto* space = layer.cascades().cascade(lod);
+            const auto& key = edits[item].key;
+            const auto* space = layer.cascades().cascade(key.lod);
             if (!space || !space->isValid()) return fail();
             const auto index = (key.y * space->pageGridZ() + key.z) * space->pageGridX() + key.x;
             const auto sector = space->sectorOf(index);
@@ -162,19 +168,50 @@ struct AutonomousBrushManager::Impl {
             } else if (layer.isFileBacked()) {
                 uint64_t offset = 0, mask = 0;
                 uint32_t bytes = 0;
-                if (layer.file().locate(lod, sector, offset, bytes, mask) && (mask & bit)) {
+                if (layer.file().locate(key.lod, sector, offset, bytes, mask) && (mask & bit)) {
                     if (!bytes || bytes > maxSectorBytes) return fail();
                     fileJob = std::async(std::launch::async, readSector, layer.filePath(), offset, bytes);
                     return false;
                 }
-            } else if (layer.store().occupancyOf(lod, sector) & bit) {
+            } else if (layer.store().occupancyOf(key.lod, sector) & bit) {
                 std::vector<uint8_t> bytes;
-                if (!layer.pool().copyDurable(makeSectorKey(lod, sector), bytes) ||
+                if (!layer.pool().copyDurable(makeSectorKey(key.lod, sector), bytes) ||
                     !blend(layer, bytes, slot)) return fail();
             }
             ++layerIndex;
         }
         return true;
+    }
+
+    bool smoothing() const { return queue.front().dab.op == BrushOp::Smooth; }
+    uint32_t itemCount() const { return config.cascadeCount + (smoothing() ? neighborCount : 0); }
+
+    // X advances first, then Z, then Y. Only three rolling sets of original
+    // high faces are live: the previous chunk, row and sheet. No second world
+    // snapshot and no sampling another chunk after this dab has changed it.
+    void prepareNeighbors(const DabCursor& cursor) {
+        const auto& box = cursor.box;
+        const auto& key = cursor.key;
+        const uint32_t dx = key.x - box.minCx, dz = key.z - box.minCz;
+        saved = {frontier, frontier + (1 + dx) * faceBytes,
+                 frontier + (1 + box.spanX() + dz * box.spanX() + dx) * faceBytes};
+        prior = (dx ? 1u : 0u) | (dz ? 4u : 0u) | (key.y > box.minCy ? 16u : 0u);
+        outside = 0;
+        for (unsigned side = 0; side < neighborCount; ++side) {
+            auto k = key;
+            const int delta = (side & 1) ? 1 : -1;
+            if (side < 2) k.x += delta;
+            else if (side < 4) k.z += delta;
+            else k.y += delta;
+            const auto index = config.cascadeCount + side;
+            edits[index] = {k, page(index), 0};
+            if (uint32_t(k.x) >= world.gridX || uint32_t(k.y) >= world.gridY ||
+                uint32_t(k.z) >= world.gridZ) outside |= 1u << side;
+        }
+    }
+
+    bool skipped(uint32_t i) const {
+        return i >= config.cascadeCount && ((outside | prior) & (1u << (i - config.cascadeCount)));
     }
 
     bool launchDab() {
@@ -184,10 +221,16 @@ struct AutonomousBrushManager::Impl {
         auto& origin = world.worldMin;
         uint32_t op = uint32_t(dab.op);
         float step = world.getVoxelSizeX(), band = kDensityBandVoxels * step;
+        // Layer composition is complete on this stream. Reuse its page as the
+        // immutable center so all warps sample the same pre-dab density.
+        if (smoothing() && cuMemcpyDtoDAsync(layerPage, scratch, pageBytes, stream) != CUDA_SUCCESS)
+            return false;
         void* args[] = {&scratch, &dChanged, &op, &key.x, &key.y, &key.z,
                         &origin.x, &origin.y, &origin.z, &step, &band,
                         &dab.centre.x, &dab.centre.y, &dab.centre.z, &dab.radius, &dab.strength,
-                        &dab.planeNormal.x, &dab.planeNormal.y, &dab.planeNormal.z, &dab.planeOffset};
+                        &dab.planeNormal.x, &dab.planeNormal.y, &dab.planeNormal.z, &dab.planeOffset,
+                        &layerPage, &adjacent, &outside, &prior,
+                        &saved[0], &saved[1], &saved[2], &pendingFaces};
         return cuMemsetD32Async(dChanged, 0, 1, stream) == CUDA_SUCCESS &&
                cuLaunchKernel(brush, SVO_PAGE_BYTES / 256, 1, 1, 256, 1, 1, 0, stream, args, nullptr) == CUDA_SUCCESS &&
                cuMemcpyDtoHAsync(hChanged, dChanged, sizeof(uint32_t), stream) == CUDA_SUCCESS &&
@@ -199,16 +242,20 @@ struct AutonomousBrushManager::Impl {
     // eviction therefore only ever reclaims data with another committed copy.
     bool fetch() {
         auto key = queue.front().key;
-        if (!lod) {
+        if (!item) {
             sourceVersion = rocks->m_contentVersion;
             treeVersion = rocks->csgTree().version();
             layerVersion = layerGeneration();
+            if (smoothing()) prepareNeighbors(queue.front());
         }
-        for (; lod < config.cascadeCount; ++lod) {
-            const VoxelChunkKey unit{lod, key.x >> lod, key.y >> lod, key.z >> lod};
-            auto& e = edits[lod];
-            e = {unit, page(lod), 0};
-            if (!lod) {
+        for (; item < itemCount(); ++item) {
+            if (skipped(item)) continue;
+            const auto unit = item < config.cascadeCount
+                ? VoxelChunkKey{item, key.x >> item, key.y >> item, key.z >> item}
+                : edits[item].key;
+            auto& e = edits[item];
+            e = {unit, page(item), 0};
+            if (!item) {
                 const uint64_t revision = provider->revision(unit);
                 const auto hit = std::find_if(slots.begin(), slots.end(), [&](const Slot& s) {
                     return revision && s.key == unit && s.revision == revision;
@@ -221,15 +268,15 @@ struct AutonomousBrushManager::Impl {
                     continue;
                 }
             }
-            const auto status = provider->read(unit, page(lod), &e.expectedRevision);
+            const auto status = provider->read(unit, page(item), &e.expectedRevision);
             if (status == VoxelRead::Pending) return false;
             if (status == VoxelRead::Failed) return fail();
-            if (status == VoxelRead::Ready && !lod) {
-                if (cuMemcpyHtoDAsync(scratch, host, pageBytes, stream) != CUDA_SUCCESS) return fail();
+            if (status == VoxelRead::Ready && unit.lod == 0) {
+                if (cuMemcpyHtoDAsync(target(), page(item), pageBytes, stream) != CUDA_SUCCESS) return fail();
                 ++stats.uploads;
             }
         }
-        lod = 0;
+        item = 0;
         phase = Phase::Generate;
         return true;
     }
@@ -237,16 +284,27 @@ struct AutonomousBrushManager::Impl {
     bool stale() const {
         if (sourceVersion != rocks->m_contentVersion || treeVersion != rocks->csgTree().version() ||
             layerVersion != layerGeneration()) return true;
-        for (uint32_t i = 0; i < config.cascadeCount; ++i)
-            if (provider->revision(edits[i].key) != edits[i].expectedRevision) return true;
+        for (uint32_t i = 0; i < itemCount(); ++i)
+            if (!skipped(i) && provider->revision(edits[i].key) != edits[i].expectedRevision) return true;
         return false;
     }
 
     void advance() {
+        // Only publish the face frontier after a successful transaction (or
+        // an unchanged page). A stale completion must leave the previous sheet intact.
+        if (smoothing()) {
+            for (unsigned axis = 0; axis < 3; ++axis) {
+                if (cuMemcpyDtoDAsync(saved[axis], pendingFaces + axis * faceBytes,
+                                      faceBytes, stream) != CUDA_SUCCESS) {
+                    fail();
+                    return;
+                }
+            }
+        }
         if (!queue.front().advance()) queue.pop_front();
         stats.queueDepth = static_cast<uint32_t>(queue.size());
         stats.dirtyChunks = 0;
-        lod = 0;
+        item = 0;
         phase = Phase::Fetch;
     }
 
@@ -282,8 +340,8 @@ struct AutonomousBrushManager::Impl {
             phase = Phase::Readback;
         }
         if (phase == Phase::Generate || phase == Phase::Layers) {
-            for (; lod < config.cascadeCount; ++lod) {
-                if (edits[lod].expectedRevision) continue;
+            for (; item < itemCount(); ++item) {
+                if (skipped(item) || edits[item].expectedRevision) continue;
                 if (phase == Phase::Generate) {
                     if (!generate()) return fail();
                     ++stats.regenerated;
@@ -291,8 +349,8 @@ struct AutonomousBrushManager::Impl {
                     phase = Phase::Layers;
                 }
                 if (!compositeLayers()) return false;
-                if (lod) {
-                    if (cuMemcpyDtoHAsync(page(lod), target(), pageBytes, stream) != CUDA_SUCCESS)
+                if (edits[item].key.lod) {
+                    if (cuMemcpyDtoHAsync(page(item), target(), pageBytes, stream) != CUDA_SUCCESS)
                         return fail();
                     ++stats.readbacks;
                 }
@@ -311,7 +369,7 @@ struct AutonomousBrushManager::Impl {
                 ++stats.staleResults;
                 stats.dirtyChunks = 0;
                 phase = Phase::Fetch;
-                lod = 0;
+                item = 0;
                 return false;
             }
             if (!*hChanged) { advance(); return true; }
@@ -326,7 +384,7 @@ struct AutonomousBrushManager::Impl {
                     ++stats.staleResults;
                     stats.dirtyChunks = 0;
                     phase = Phase::Fetch;
-                    lod = 0;
+                    item = 0;
                 } else ++stats.backpressure;
                 return false;
             }
@@ -363,9 +421,11 @@ bool AutonomousBrushManager::initialize(CudaManager* cuda, SvoManager* svo, Rock
     m->brush = cuda->getKernel(cuda->loadFatbin("shaders/rock.ptx"), "brush_density_kernel");
     m->composite = cuda->getKernel(cuda->loadFatbin("shaders/composite.ptx"), "composite_layer_kernel");
 
-    const size_t bytes = pageBytes * (size_t(config.maxScratchChunks) + config.cascadeCount + 1)
+    const auto workingPages = config.cascadeCount + neighborCount;
+    const size_t bytes = pageBytes * (size_t(config.maxScratchChunks) + workingPages + 1)
+                       + (maxFaces + 3) * faceBytes
                        + sizeof(RockChunkParams) + sizeof(uint32_t);
-    const size_t staging = config.cascadeCount * (pageBytes + sizeof(RockChunkParams)) + sizeof(uint32_t);
+    const size_t staging = workingPages * (pageBytes + sizeof(RockChunkParams)) + sizeof(uint32_t);
     if (!m->brush || !m->composite ||
         cuStreamCreate(&m->stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS ||
         cuEventCreate(&m->ready, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS ||
@@ -377,11 +437,14 @@ bool AutonomousBrushManager::initialize(CudaManager* cuda, SvoManager* svo, Rock
         return false;
     }
     m->scratch = m->pool + pageBytes * config.maxScratchChunks;
-    m->layerPage = m->scratch + pageBytes * config.cascadeCount;
-    m->dParams = m->layerPage + pageBytes;
+    m->adjacent = m->scratch + pageBytes * config.cascadeCount;
+    m->layerPage = m->scratch + pageBytes * workingPages;
+    m->frontier = m->layerPage + pageBytes;
+    m->pendingFaces = m->frontier + maxFaces * faceBytes;
+    m->dParams = m->pendingFaces + 3 * faceBytes;
     m->dChanged = m->dParams + sizeof(RockChunkParams);
-    m->hParams = reinterpret_cast<RockChunkParams*>(m->page(config.cascadeCount));
-    m->hChanged = reinterpret_cast<uint32_t*>(m->hParams + config.cascadeCount);
+    m->hParams = reinterpret_cast<RockChunkParams*>(m->page(workingPages));
+    m->hChanged = reinterpret_cast<uint32_t*>(m->hParams + workingPages);
     m->slots.resize(config.maxScratchChunks);
     m->stats.allocatedBytes = bytes + m->evaluator.allocatedBytes() + m->decoder.transferBytes();
     m->stats.pinnedBytes = staging + m->decoder.pinnedBytes();
@@ -415,7 +478,8 @@ BrushChunkBox AutonomousBrushManager::boxOf(const BrushDab& dab) const {
     if (!isReady() || !(dab.radius > 0) || !std::isfinite(dab.radius)) return box;
     const auto& w = m->world;
     const float step = w.getVoxelSizeX();
-    const double extent = double(dab.radius) + (dab.op == BrushOp::Flatten ? 0 : kDensityBandVoxels * step);
+    const double extent = double(dab.radius) + ((dab.op == BrushOp::Flatten ||
+        dab.op == BrushOp::Smooth) ? 0 : kDensityBandVoxels * step);
     auto range = [&](double value, double origin, int32_t count, int32_t& lo, int32_t& hi) {
         if (!std::isfinite(value)) return false;
         const double size = SVO_PAGE_DIM * step;
@@ -439,8 +503,13 @@ bool AutonomousBrushManager::beginStroke(const BrushChunkBox& box) {
 bool AutonomousBrushManager::applyDab(const BrushDab& input) {
     const auto box = boxOf(input);
     if (box.empty() || !(input.strength > 0 && input.strength <= 1) ||
-        (input.op != BrushOp::Add && input.op != BrushOp::Subtract && input.op != BrushOp::Flatten))
+        (input.op != BrushOp::Add && input.op != BrushOp::Subtract && input.op != BrushOp::Smooth && input.op != BrushOp::Flatten))
         return false;
+    if (input.op == BrushOp::Smooth &&
+        uint64_t(box.spanX()) * box.spanZ() + box.spanX() + 1 > maxFaces) {
+        ++m->stats.backpressure;
+        return false;
+    }
     if (m->open && (!m->stroke.contains(box.minCx, box.minCy, box.minCz) ||
                     !m->stroke.contains(box.maxCx, box.maxCy, box.maxCz))) return false;
     if (m->queue.size() + m->staged.size() >= m->config.maxQueuedDabs) {

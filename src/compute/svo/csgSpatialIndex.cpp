@@ -154,7 +154,8 @@ namespace compute::svo {
             if (solid.isEmpty()) continue;
 
             Leaf leaf;
-            leaf.box = boundsDilate(solid, reachOf(i));
+            leaf.reach = reachOf(i);
+            leaf.box = boundsDilate(solid, leaf.reach);
 
             if (const ResolvedTransform* global = tree.globalTransform(node.uuid)) {
                 leaf.shape = makeProceduralPrimitive(node, *global, solid, band);
@@ -296,7 +297,10 @@ namespace compute::svo {
             // A cover box has no field to ask about -- baked density is not a primitive.
             if (!leaf.shape) return true;
 
-            if (!leaf.shape->evaluateAnalyticalLOD(0, box).definitelyOutside()) return true;
+            // Refinement asks the bare primitive. Include the same smooth
+            // reach used to admit it, or a bulge across a page face vanishes.
+            if (!leaf.shape->evaluateAnalyticalLOD(0, boundsDilate(box, leaf.reach)).definitelyOutside())
+                return true;
         }
 
         return false;

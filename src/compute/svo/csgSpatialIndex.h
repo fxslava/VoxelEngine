@@ -120,6 +120,7 @@ namespace compute::svo {
     private:
         struct Leaf {
             WorldBounds box;                              // solid, dilated by the path reach
+            float reach = 0.0f;
             std::unique_ptr<IProceduralPrimitive> shape;  // null for a cover box
         };
 

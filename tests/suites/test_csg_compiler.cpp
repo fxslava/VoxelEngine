@@ -675,6 +675,18 @@ TEST(CsgCompiler, StackDepthNeverExceedsTheBudget) {
     EXPECT_GE(build.program.header.maxStackDepth, 5u) << "16 balanced leaves need ceil(log2)+1";
 }
 
+TEST(CsgLayerStack, IntersectingLayerClearsPagesOutsideItsBoundsUnlessMuted) {
+    TreeFixture world;
+    world.addLayer(VoxelBlendMode::Union, world.addSphere(10, {}), 0);
+    auto mask = world.addLayer(VoxelBlendMode::Intersect, world.addSphere(10, {50,0,0}), 1);
+    CsgTree tree;
+    world.rebuild(tree);
+    EXPECT_TRUE(compileCsgProgram(tree, boxAt({}, 16)).isBaseOnly);
+    world.nodeOf(mask).enabled = false;
+    world.rebuild(tree);
+    EXPECT_FALSE(compileCsgProgram(tree, boxAt({}, 16)).isBaseOnly);
+}
+
 TEST(CsgLayerStack, ASingleSphereCompilesToExactlyOnePush) {
     TreeFixture world;
     world.addLayer(VoxelBlendMode::Union, world.addSphere(4.0f, kHere));

@@ -209,6 +209,21 @@ TEST(CsgSpatialIndexTest, ABlendReachesFurtherThanTheLeafsOwnBounds) {
         << "the volume a SmoothUnion fills between its operands read as empty";
 }
 
+TEST(CsgSpatialIndexTest, AnalyticalRefinementKeepsASmoothBulgeAcrossAFace) {
+    TreeFixture fixture;
+    const auto root = fixture.addOperator(VoxelBlendMode::SmoothUnion, 8.0f);
+    // Both unblended spheres stop at x=30.5. Even the half-metre band
+    // falls short of the page starting at 32, but the join reaches it.
+    fixture.setSlot(root, 0, fixture.addSphere(10.0f, {20.5f, 16, 16}));
+    fixture.setSlot(root, 1, fixture.addSphere(10.0f, {20.5f, 16, 16}));
+    CsgTree tree;
+    fixture.rebuild(tree, 0.5f);
+    CsgSpatialIndex index;
+    index.build(tree, testWorld(), {}, 0);
+    EXPECT_TRUE(index.mayHoldGeometry(0, 1));
+    EXPECT_FALSE(index.mayHoldGeometry(0, 2));
+}
+
 // The coarse cascades are a mip pyramid over LOD0's occupancy. A unit must be occupied
 // whenever ANY chunk inside it is -- the direction that, reversed, loses whole groups.
 TEST(CsgSpatialIndexTest, ACoarseUnitIsOccupiedWheneverAChunkInsideItIs) {

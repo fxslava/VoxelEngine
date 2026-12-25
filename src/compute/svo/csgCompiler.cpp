@@ -319,7 +319,15 @@ namespace {
             const uint32_t compiled = layer->isProceduralLayer
                                     ? compileNode(layer->layerContent)
                                     : compileNode(layerUuid);
-            if (compiled == kNoNode) continue;
+            if (compiled == kNoNode) {
+                // A spatially culled intersection operand contributes empty
+                // space. Skipping it would restore A in every page outside B.
+                if (layer->isProceduralLayer && layer->op == core::VoxelBlendMode::Intersect) {
+                    const auto* content = m_tree.find(layer->layerContent);
+                    if (content && content->effectiveEnabled) accumulator = kNoNode;
+                }
+                continue;
+            }
 
             const core::VoxelBlendMode stackOp =
                 layer->isProceduralLayer ? layer->op : core::VoxelBlendMode::Union;

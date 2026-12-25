@@ -80,6 +80,41 @@ namespace compute::svo {
         uint64_t tableFlips         = 0;
     };
 
+    // ---- what the debug view reads -------------------------------------------------
+    //
+    // COPIES, and copies of the SPATIAL half only. The ring's own records are keyed and
+    // ordered by allocation, which answers "what is in VRAM"; these answer "what does the
+    // window hold, and where", which is the only question a clipmap alignment bug shows up
+    // in. Handing out pointers into m_indirect instead would hand out a table that
+    // compaction flips underneath the reader.
+    struct BitstreamSectorSnapshot {
+        uint32_t lod = 0;
+
+        // SECTOR coordinates at this cascade -- multiply by kSectorEdge for chunks, and
+        // again by (1 << lod) for LOD0 chunks. Getting that second scale wrong is what
+        // makes eleven nested windows draw on top of each other.
+        int32_t sx = 0, sy = 0, sz = 0;
+
+        // The cache key this cell was bound under, and the sector index inside it. TWO
+        // cells holding one sector index is the duplicate a hash-coloured view is for.
+        uint64_t key = 0;
+        uint32_t sectorIndex = 0;
+
+        size_t   bytes = 0;
+        uint32_t chunks = 0;
+    };
+
+    struct BitstreamWindowSnapshot {
+        uint32_t lod = 0;
+
+        // The window's low corner and extent, in SECTORS at this cascade.
+        int32_t  originSx = 0, originSy = 0, originSz = 0;
+        uint32_t dimSectors = 0;
+
+        uint32_t populated = 0;
+        size_t   bytes = 0;
+    };
+
     // COMPRESSED SECTOR CONTAINERS, RESIDENT IN VRAM.
     //
     // The landing pad for DirectStorage. Today the CPU stages a container through pinned
@@ -165,6 +200,21 @@ namespace compute::svo {
 
         bool holdsSector(uint32_t lod, int32_t sx, int32_t sy, int32_t sz) const;
 
+        // EVERY WINDOW AND EVERY POPULATED CELL IN IT, copied out for a debug view.
+        //
+        // O(cascades * dim^3), which at the shipping dimensions is a few hundred cells --
+        // cheap enough to take every frame the panel is open and far too expensive to take
+        // when it is not, so the caller decides.
+        //
+        // THREADING: the toroidal tables belong to the tick thread, and so does the UI that
+        // reads this -- EditorApp runs voxelWorld.update() and renderer.render() back to
+        // back on one thread. The safety here is that the result is a COPY taken between
+        // those two, not a lock; a mutex would suggest a second writer that does not exist
+        // (the I/O pool never touches these tables -- see StreamingManager's threading
+        // note) and would cost the tick a contended acquire per cell.
+        void snapshotWindows(std::vector<BitstreamWindowSnapshot>& outWindows,
+                             std::vector<BitstreamSectorSnapshot>& outSectors) const;
+
         // Upload a container and file it BOTH ways: under `key` for the decoder, and at
         // (lod, sector cell) for the window. Returns the device address, or 0.
         CUdeviceptr bindSector(uint32_t lod, int32_t sx, int32_t sy, int32_t sz,
@@ -218,6 +268,13 @@ namespace compute::svo {
             size_t   bytes = 0;
             uint32_t chunks = 0;
             bool     valid = false;
+
+            // Carried for the debug snapshot ONLY -- nothing in the hot path reads it.
+            // Kept because a slot cannot otherwise say WHICH sector is in it, and "two
+            // cells claiming one sector" is precisely the class of bug a spatial index
+            // fails with: every address involved stays valid and the density is simply
+            // wrong somewhere else.
+            uint64_t key = 0;
         };
 
         // Retires every region the write cursor has now passed, fencing first against any

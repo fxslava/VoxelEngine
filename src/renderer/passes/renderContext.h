@@ -42,6 +42,11 @@ namespace renderer {
 
         CursorBoxSettings cursor;
 
+        // Batched world-space boxes, for the toroidal clipmap view and anything else that
+        // needs more than one. Copied per frame like every other setting here; a few
+        // hundred boxes is ~10 KiB, and a pointer would put a lifetime on a debug view.
+        DebugBoxSettings debugBoxes;
+
         // What the editor wants one texel of GBuffer_WorldPos for. Inactive on almost every
         // frame -- it is set by a click, served once, and the pass matches answers back to
         // it by id.

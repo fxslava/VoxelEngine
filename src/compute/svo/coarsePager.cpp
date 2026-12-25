@@ -253,9 +253,19 @@ namespace compute::svo {
         const int32_t gy = anchor.cy / span;
         const int32_t gz = anchor.cz / span;
 
-        const CUdeviceptr source = m_toroidal->find(lod, gx, gy, gz);
-        if (source == 0) {
+        // ONE READ, AND THE CLASSIFICATION COMES WITH IT. This used to be find() plus a
+        // second lookup through cube()->covers() to recover which kind of miss it was --
+        // the same three modulos twice, and a copy of the reasoning that DensityPager did
+        // not have. Both are now ToroidalPageCache::findChunk's.
+        CUdeviceptr source = 0;
+        const ToroidalPageCache::WindowResidency found =
+            m_toroidal->findChunk(lod, gx, gy, gz, source);
+
+        if (found != ToroidalPageCache::WindowResidency::Page) {
             ++m_stats.streamMisses[lod];
+            if (found == ToroidalPageCache::WindowResidency::Outside) {
+                ++m_stats.streamOutside[lod];
+            }
             return CoarseResidency::Missing;
         }
 
@@ -297,6 +307,85 @@ namespace compute::svo {
 
         ++m_stats.fills[lod];
         return CoarseResidency::Filled;
+    }
+
+    CoarsePager::BatchedCoarseResidency CoarsePager::makeResidentBatched(
+            uint32_t lod, uint32_t groupIndex, uint32_t& outPageIndex,
+            DeferredPageCopy& outCopy) {
+        outPageIndex = UINT32_MAX;
+        outCopy = DeferredPageCopy{};
+
+        if (!isReady() || !handles(lod)) return BatchedCoarseResidency::Invalid;
+
+        const size_t cells = (size_t)m_svo->getCoarseGridX(lod)
+                           * m_svo->getCoarseGridY(lod)
+                           * m_svo->getCoarseGridZ(lod);
+        if (groupIndex >= cells) return BatchedCoarseResidency::Invalid;
+
+        if (!m_toroidal || !m_toroidal->isReady()) {
+            ++m_stats.streamMisses[lod];
+            return BatchedCoarseResidency::Missing;
+        }
+
+        const GroupAnchor anchor = coarseGroupAnchor(groupIndex, lod,
+                                                     m_svo->getGridX(), m_svo->getGridY(),
+                                                     m_svo->getGridZ());
+        if (!anchor.valid) return BatchedCoarseResidency::Invalid;
+
+        // THE CUBE IS INDEXED IN GROUP UNITS, not in chunks -- see makeResident() for what
+        // mixing the two costs.
+        const int32_t span = (int32_t)coarseGroupSpan(lod);
+        const int32_t gx = anchor.cx / span;
+        const int32_t gy = anchor.cy / span;
+        const int32_t gz = anchor.cz / span;
+
+        CUdeviceptr source = 0;
+        const ToroidalPageCache::WindowResidency found =
+            m_toroidal->findChunk(lod, gx, gy, gz, source);
+
+        if (found != ToroidalPageCache::WindowResidency::Page) {
+            ++m_stats.streamMisses[lod];
+            if (found == ToroidalPageCache::WindowResidency::Outside) {
+                ++m_stats.streamOutside[lod];
+            }
+            return BatchedCoarseResidency::Missing;
+        }
+
+        const PageKey key = keyOfGroup(lod, groupIndex);
+        if (key == kInvalidPageKey) return BatchedCoarseResidency::Invalid;
+
+        const bool wasResident = m_pages->isResident(key);
+
+        const uint32_t page = m_pages->pageOf(key);
+        if (page == memory::kInvalidPage) {
+            ++m_stats.arenaFull[lod];
+            return BatchedCoarseResidency::ArenaFull;
+        }
+        if (page >= m_pageFillGen.size()) return BatchedCoarseResidency::Invalid;
+
+        outPageIndex = page;
+
+        // Nothing to redo, and nothing owed. A group's content changes only when the window
+        // refills the cell under it, which is a different page in the cube.
+        if (wasResident && m_pageFillGen[page] == kVoxelizedFillGen) {
+            ++m_stats.hits[lod];
+            return BatchedCoarseResidency::AlreadyResident;
+        }
+
+        outCopy.src = source;
+        outCopy.dst = m_svo->getCoarsePool(lod) + (size_t)page * kCoarsePageBytes;
+
+        m_pageFillGen[page] = kVoxelizedFillGen;
+
+        // The host table is written now; the upload is the caller's, once per cascade
+        // rather than once per group. That collapse is most of what this call is for.
+        m_svo->setCoarsePageIndex(lod, groupIndex, page);
+
+        ++m_stats.streamHits[lod];
+        if (wasResident) ++m_stats.refills[lod];
+        else             ++m_stats.fills[lod];
+
+        return BatchedCoarseResidency::Deferred;
     }
 
     CoarsePager::ContainerSlice CoarsePager::sliceOf(const SectorBitstreamStore& store,

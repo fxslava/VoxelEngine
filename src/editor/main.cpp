@@ -28,6 +28,102 @@ namespace {
         return out;
     }
 
+    // Matched the same way parseViewMode matches: against the panel's own combo labels,
+
+    // case-insensitively with spaces stripped, so the flag and the UI can never name
+
+    // two different sets of modes.
+
+    std::string squash(std::string text) {
+
+        std::string out;
+
+        for (const char c : text) {
+
+            if (c == ' ' || c == '_' || c == '-') continue;
+
+            out += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+        }
+
+        return out;
+
+    }
+
+
+    editor::ToroidalSliceMode parseToroidalSlice(const std::string& name) {
+
+        const std::string wanted = squash(name);
+
+        for (uint32_t i = 0; i < (uint32_t)editor::ToroidalSliceMode::Count; ++i) {
+
+            if (squash(editor::kToroidalSliceModeNames[i]) == wanted) {
+
+                return (editor::ToroidalSliceMode)i;
+
+            }
+
+        }
+
+        LOG_WARN("[Editor] --toroidal-slice '{}' names no slice mode; using 3D.", name);
+
+        return editor::ToroidalSliceMode::Volume;
+
+    }
+
+
+    editor::Toroidal2DPlane parseToroidal2DPlane(const std::string& name) {
+
+
+        const std::string wanted = squash(name);
+
+
+        for (uint32_t i = 0; i < (uint32_t)editor::Toroidal2DPlane::Count; ++i) {
+
+
+            if (squash(editor::kToroidal2DPlaneNames[i]) == wanted) {
+
+
+                return (editor::Toroidal2DPlane)i;
+
+
+            }
+
+
+        }
+
+
+        LOG_WARN("[Editor] --toroidal-2d-plane '{}' names no plane; using XZ.", name);
+
+
+        return editor::Toroidal2DPlane::XZ;
+
+
+    }
+
+
+
+    editor::ToroidalColorMode parseToroidalColor(const std::string& name) {
+
+        const std::string wanted = squash(name);
+
+        for (uint32_t i = 0; i < (uint32_t)editor::ToroidalColorMode::Count; ++i) {
+
+            if (squash(editor::kToroidalColorModeNames[i]) == wanted) {
+
+                return (editor::ToroidalColorMode)i;
+
+            }
+
+        }
+
+        LOG_WARN("[Editor] --toroidal-color '{}' names no colour mode; using LOD Level.", name);
+
+        return editor::ToroidalColorMode::Cascade;
+
+    }
+
+
     renderer::ViewportRenderMode parseViewMode(const std::string& name) {
         const std::string wanted = normalizeModeName(name);
         for (size_t i = 0; i < static_cast<size_t>(renderer::ViewportRenderMode::Count); ++i) {
@@ -70,6 +166,25 @@ namespace {
                 options.headless = true;
             } else if (wcscmp(argv[i], L"--profiler") == 0) {
                 options.showProfiler = true;
+            } else if (wcscmp(argv[i], L"--toroidal-debug") == 0) {
+                options.showToroidal = true;
+            } else if (wcscmp(argv[i], L"--toroidal-2d") == 0) {
+                options.showToroidal2D = true;
+            } else if (wcscmp(argv[i], L"--toroidal-2d-plane") == 0 && i + 1 < argc) {
+                options.showToroidal2D  = true;
+                options.toroidal2DPlane = parseToroidal2DPlane(narrow(argv[++i]));
+            } else if (wcscmp(argv[i], L"--toroidal-slice") == 0 && i + 1 < argc) {
+                options.showToroidal  = true;
+                options.toroidalSlice = parseToroidalSlice(narrow(argv[++i]));
+            } else if (wcscmp(argv[i], L"--toroidal-color") == 0 && i + 1 < argc) {
+                options.showToroidal  = true;
+                options.toroidalColor = parseToroidalColor(narrow(argv[++i]));
+            } else if (wcscmp(argv[i], L"--toroidal-lod") == 0 && i + 1 < argc) {
+                // Cascade only. It is shared by both toroidal views, so it must not decide
+                // WHICH of them opens -- that is what --toroidal-debug and --toroidal-2d
+                // are for, and a flag that silently opens a second window makes a run's
+                // configuration something you have to read the parser to know.
+                options.toroidalLod = _wtoi(argv[++i]);
             } else if (wcscmp(argv[i], L"--profile-dump") == 0 && i + 1 < argc) {
                 options.profileDumpPath = narrow(argv[++i]);
             } else if (wcscmp(argv[i], L"--dump-diagnostics") == 0) {

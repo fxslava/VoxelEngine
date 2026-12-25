@@ -94,6 +94,9 @@ set(EDITOR_SOURCES
     # so retiring a debug view takes its overlay with it rather than leaving a
     # dead branch in the editing surface.
     panels/debugOverlays.h   panels/debugOverlays.cpp
+    panels/toroidalCacheLayout.h panels/toroidalCacheLayout.cpp
+    panels/toroidalCachePanel.h  panels/toroidalCachePanel.cpp
+    panels/toroidal2dInspector.h panels/toroidal2dInspector.cpp
 
     # The loading screen. Reads a core::AsyncProgress a worker publishes into
     # and nothing else -- it never waits on the thing it is reporting on, which

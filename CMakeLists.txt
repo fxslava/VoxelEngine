@@ -536,6 +536,37 @@ add_test(NAME GpuBitstreamCache COMMAND CudaAlgoTests
 # dark. See [[test-filters-can-hide-suites]] in the handoff.
 add_test(NAME ToroidalStreaming COMMAND CudaAlgoTests
          --gtest_filter=ToroidalTableTest*:ToroidalPageCacheTest*:SpatialBitstreamTest*)
+# Device-free: WHERE the clipmap window sits, and the debug view that draws it. THREE
+# fixtures. ToroidalWindowOriginTest is the placement law -- symmetric about the camera,
+# independent of any render bound, one whole sector per step; ToroidalCacheLayoutTest and
+# ToroidalMemoryLayoutTest are the inspector's own arithmetic, which is the one bug a
+# picture of the clipmap cannot show you. The placement half was dark under every filter
+# until 2026-08-30 -- see [[test-filters-can-hide-suites]] in the handoff.
+add_test(NAME ToroidalWindowPlacement COMMAND CudaAlgoTests
+         --gtest_filter=ToroidalWindowOriginTest*:ToroidalCacheLayoutTest*:ToroidalMemoryLayoutTest*:ToroidalOverlayTest*)
+# Device-free: the OTHER half of the same law -- that a window this size contains the box
+# the vista draws plus the mesher's halo. The fixture is ClipWindowContainmentTest, and it
+# lives in the vista's file because it is a statement about the box.
+add_test(NAME ClipWindowContainment COMMAND CudaAlgoTests
+         --gtest_filter=ClipWindowContainmentTest*)
+# Device-free: THE UDC's SECTOR ALLOCATOR AND ITS TWO RADIX KEYS.
+#
+# ⚠️ This suite landed with no add_test() at all and was dark under ctest until now --
+# see [[test-filters-can-hide-suites]] in the handoff. It is the index-stability half:
+# a sector neither added nor evicted keeps its slot, Pending reads as a hole, and a
+# starved addition seats nothing and says so.
+add_test(NAME SectorIndexPool COMMAND CudaAlgoTests --gtest_filter=SectorIndexPoolTest*)
+# Device-free: THE VISTA'S FALLBACK MIP IS ALWAYS THERE, which is two separate claims.
+#
+# ADDRESSABILITY -- a cell's parent is inside the parent cascade's window at every camera
+# residue, under the world clamp and the per-cascade dimension cap. A parent outside its
+# window is unreachable rather than late, and no queue order rescues one.
+#
+# ORDER -- the addition queue builds the trunk before the leaves and the eviction queue
+# trims them in the opposite direction. Carries its own NEGATIVE CONTROL: the distance-first
+# comparator that used to live in sweepDirtyZones() is asserted to BREAK the invariant, so
+# a queue that was accidentally never sorted cannot pass.
+add_test(NAME VistaMipGuarantee COMMAND CudaAlgoTests --gtest_filter=VistaMipGuaranteeTest*)
 # BOTH fixtures, and the pair is not optional. SvoAncestorTest is the device-free
 # algebra; SvoLayerTopologyTest is the stamp and the conservative ancestor closure
 # over it. A filter naming only the second would leave rule 3's arithmetic dark --

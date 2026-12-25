@@ -34,6 +34,7 @@ commits behind, and three describe an architecture that no longer exists.
 11. [10-open-questions.md](10-open-questions.md) — what to decide next
 12. [11-doc-audit.md](11-doc-audit.md) — **which existing docs are still true**, and where each one drifted
 13. [12-sector-io-migration.md](12-sector-io-migration.md) — measured frame baseline, and the proposal that answers Q3
+14. [13-unified-sector-pager.md](13-unified-sector-pager.md) — sector-granularity streaming: the index pool and the two sort keys (landed), the pager merge (proposal)
 
 ## Evidence labels
 
@@ -52,6 +53,10 @@ labelled `[unknown]` rather than guessed at.
 Written against `develop` at `d04448a`, from a full trace of `src/` (≈82 kLOC across
 395 files). Runtime numbers quoted in the source comments are reproduced with their
 attribution and **were not re-measured** for this pack.
+
+**Exception:** [13-unified-sector-pager.md](13-unified-sector-pager.md) is likewise partly
+normative: its Phases 2 and 3 describe code that has landed with tests, its Phase 1 and the
+pager merge describe code that does not exist, and it says which is which per section.
 
 **Exception:** [12-sector-io-migration.md](12-sector-io-migration.md) is measured. Every
 number in its Part 1 comes from a profiler dump taken for it, with the command given. Where

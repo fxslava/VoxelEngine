@@ -15,10 +15,29 @@
 #include <vector>
 
 namespace compute::svo {
+    // ONE GRANTED PAGE'S 32 KiB COPY, RESOLVED BUT NOT ISSUED.
+    //
+    // Both pagers' deferred entry points hand these back instead of calling
+    // cuMemcpyDtoDAsync, and the caller feeds a frame's worth of them to
+    // copy_pages_batched_kernel in one launch. It lives here rather than in either pager
+    // because `src` is always a ToroidalPageCache page and the two pagers must not each
+    // define their own shape for the same pair.
+    //
+    // ⚠️ A PAIR IS A DEBT. Between the grant and the dispatch the destination page holds
+    // whatever the arena slot held before, while the page TABLE already says it holds this
+    // chunk. Anything that samples in that window reads the previous occupant's density --
+    // which is why the dispatch is not optional and not reorderable past a consumer.
+    struct DeferredPageCopy {
+        CUdeviceptr src = 0;
+        CUdeviceptr dst = 0;
+
+        bool pending() const { return src != 0 && dst != 0; }
+    };
+
     struct ToroidalPageCacheConfig {
         uint32_t cascades = SVO_MAX_LODS;
 
-        // ⚠️ IN CHUNKS PER AXIS, AND IT MUST BE A MULTIPLE OF kSectorEdge.
+        // ⚠️ IN UNITS PER AXIS, AND IT MUST BE A MULTIPLE OF kSectorEdge.
         //
         // A decode is a whole SECTOR -- 4x4x4 chunks -- so the 64 destinations have to be
         // an aligned 4^3 block of the torus, and they are exactly that when the dimension
@@ -26,10 +45,20 @@ namespace compute::svo {
         // chunks across the wrap and the decode writes half of them into whatever the
         // opposite face of the cube was holding.
         //
-        // 8 is 2 sectors an axis: 512 slots, 16 MiB of VRAM per cascade, 176 MiB over the
-        // eleven. Each cascade covers twice the world extent of the one below, so the
-        // eleventh reaches 8 * 2^10 = 8192 chunks -- past any world this engine bakes.
-        uint32_t pageCubeDim = 8;
+        // ⚠️ IT MUST ALSO BE AT LEAST cascadeWindowMinDim(halfExtent) -- 16 at the default
+        // half-extent of 4, which is the vista's 10-unit box, the mesher's unit either side
+        // of it, and the worst sector snap. 8 held less than the box and 12 held the box
+        // with nothing to spare, so in both cases the outermost ring of every cascade --
+        // which IS the far field, the interior being the cutout a finer cascade draws --
+        // was never resident. StreamingManager raises it rather than under-covering
+        // silently.
+        uint32_t pageCubeDim = cascadeWindowMinDim(kClipHalfExtentUnits);
+
+        // The world, in CHUNKS. A cascade never needs a window wider than the world it
+        // covers, and above about LOD5 the world is a handful of units across -- so without
+        // this the deep cascades pay a full 12^3 cube to hold one occupied unit. 0 means
+        // "unknown", which allocates the full cube everywhere.
+        uint32_t worldGridX = 0, worldGridY = 0, worldGridZ = 0;
     };
 
     struct ToroidalPageCacheStats {
@@ -70,26 +99,73 @@ namespace compute::svo {
         bool isReady() const { return m_cuda != nullptr && m_pool != 0; }
 
         uint32_t cascades() const { return m_cascades; }
+
+        // PER CASCADE, because a cascade whose world is 2 units across is given 4 slots an
+        // axis and not 12. The requested dimension is the ceiling, never the answer.
+        uint32_t pageCubeDim(uint32_t lod) const {
+            return lod < m_cascades ? m_dim[lod] : 0u;
+        }
         uint32_t pageCubeDim() const { return m_config.pageCubeDim; }
+
+        // The widest any cascade came out. What a side table indexed like this cube -- the
+        // bitstream sector cube, the occupancy mirror -- has to be sized for.
+        uint32_t maxPageCubeDim() const { return m_maxDim; }
+
         CUdeviceptr poolBase() const { return m_pool; }
 
-        size_t vramBytes() const {
-            return (size_t)m_cascades * m_slotsPerCascade * SVO_PAGE_VOXELS;
-        }
+        size_t vramBytes() const { return (size_t)m_slotTotal * SVO_PAGE_VOXELS; }
 
         const compute::streaming::ToroidalTable* cube(uint32_t lod) const {
             return lod < m_cascades ? &m_cube[lod] : nullptr;
         }
 
+        // THE SAME WINDOW AT SECTOR GRANULARITY -- what the sweep enumerates, and the only
+        // table that can answer "has this cell been dealt with at all". The chunk cube
+        // above answers a narrower question: whether one PAGE is resident, which a sparse
+        // container leaves false for every chunk the bake never wrote.
+        const compute::streaming::ToroidalTable* sectorCube(uint32_t lod) const {
+            return lod < m_cascades ? &m_sectorCube[lod] : nullptr;
+        }
+
         // THE O(1) LOOKUP. 0 means "not resident", which the caller must read as a hole and
         // never as empty space -- those are different answers and collapsing them has cost
         // this engine a hole and a re-request loop before.
+        //
+        // Prefer findChunk() below in new code: this one cannot tell a hole from a cell the
+        // window does not reach, and those need opposite responses.
         CUdeviceptr find(uint32_t lod, int32_t cx, int32_t cy, int32_t cz) const;
 
         bool holds(uint32_t lod, int32_t cx, int32_t cy, int32_t cz) const;
 
-        // Move the window, in CHUNK coordinates at that cascade. The origin is snapped down
-        // to a sector boundary so a covered sector is wholly covered.
+        // ---- THE ONE STREAMED READ ----------------------------------------------------
+        //
+        // ⚠️ TWO MISSES, AND ONLY ONE OF THEM IS FIXED BY WAITING. find() collapses them
+        // into the same 0, which is why both pagers grew their own copy of this
+        // classification -- CoarsePager re-derived it from cube()->covers() to feed
+        // streamOutside, and DensityPager simply could not tell them apart and counted
+        // every miss as a hole it was still owed.
+        //
+        //   Page    -- resident. `outSource` is the 32 KiB page, ready to copy out.
+        //   Hole    -- inside the window and not filled yet. The read is in flight or the
+        //              decode is queued; draw a coarser ancestor and ask again next tick.
+        //   Outside -- the window does not reach this cell. NOT late: unreachable. No
+        //              amount of disk bandwidth changes it, and a caller that retries is
+        //              burning a request every tick forever. This is what read 95% of
+        //              coarse requests before the window was sized to the vista's box.
+        //
+        // This is the whole of the streamed read, and it lives here rather than in either
+        // pager because the two were doing the same three modulos and disagreeing about
+        // what the answer meant.
+        enum class WindowResidency : uint8_t { Page = 0, Hole, Outside };
+
+        WindowResidency findChunk(uint32_t lod, int32_t cx, int32_t cy, int32_t cz,
+                                  CUdeviceptr& outSource) const;
+
+        // Move the window, in UNIT coordinates at that cascade. The origin is snapped down
+        // to a sector boundary so a covered sector is wholly covered, and then clamped so
+        // the window still lies over the world -- a cascade whose window is exactly as wide
+        // as the world must sit ON it, not four units to the left of it where every lookup
+        // misses and every sector reads as absent.
         uint32_t setOrigin(uint32_t lod, int32_t ox, int32_t oy, int32_t oz);
 
         // Enumerate the SECTORS the window covers that nothing has answered for yet: the
@@ -134,10 +210,15 @@ namespace compute::svo {
 
     private:
         // The decoder addresses the whole pool with one flat page index, so a cascade's
-        // slots are a contiguous run of it.
+        // slots are a contiguous run of it. The runs are not the same LENGTH any more, so
+        // the base is stored rather than multiplied out.
         uint32_t pageIndexOf(uint32_t lod, uint32_t slot) const {
-            return lod * m_slotsPerCascade + slot;
+            return m_slotBase[lod] + slot;
         }
+
+        // How wide this cascade's window has to be: the requested dimension, capped at the
+        // world rounded up to a whole number of sectors, floored at one sector.
+        uint32_t dimFor(uint32_t lod) const;
 
         CudaManager* m_cuda = nullptr;
         CUdeviceptr  m_pool = 0;
@@ -146,7 +227,11 @@ namespace compute::svo {
         mutable ToroidalPageCacheStats  m_stats;
 
         uint32_t m_cascades = 0;
-        uint32_t m_slotsPerCascade = 0;
+        uint32_t m_maxDim   = 0;
+        uint32_t m_slotTotal = 0;
+
+        std::vector<uint32_t> m_dim;        // units per axis, per cascade
+        std::vector<uint32_t> m_slotBase;   // first flat page index of each cascade
 
         // TWO GRANULARITIES, AND BOTH ARE NEEDED. The chunk cube is what makeResident()
         // reads. The sector cube is what the streamer sweeps: a sparse container may hold
@@ -238,6 +323,10 @@ namespace compute::svo {
 
         const GpuBitstreamCache& bitstreams() const { return m_bitstreams; }
 
+        // PATH B: this layer's containers are RAW, so no bitstream cache was allocated and
+        // none is consulted. See the note at the allocation in initialize().
+        bool bypassesBitstreamCache() const { return m_bypassesBitstreams; }
+
         size_t vramBytes() const {
             return (size_t)m_slotPages.size() * SVO_PAGE_VOXELS + m_bitstreams.capacityBytes();
         }
@@ -298,7 +387,13 @@ namespace compute::svo {
         // Compressed containers, resident in VRAM. The decoder pulls its input from here,
         // so a sector faulted twice is uploaded once -- and so a DirectStorage read has
         // somewhere to land that no consumer has to be told about.
+        //
+        // ⚠️ NOT ALLOCATED ON A RAW LAYER -- isReady() is false and the decoder was never
+        // handed it. vramBytes() below therefore reports 0 for it, which is the honest
+        // number rather than the configured one.
         GpuBitstreamCache m_bitstreams;
+
+        bool m_bypassesBitstreams = false;
 
         CUdeviceptr m_pool = 0;
 

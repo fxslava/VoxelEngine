@@ -271,6 +271,7 @@ namespace editor {
         ctx.currentRtv        = sceneTarget.getRtv().cpuHandle;
         ctx.grid              = gridSettings;
         ctx.cursor            = cursorBox;
+        ctx.debugBoxes        = debugBoxes;
         ctx.worldPosProbe     = worldPosProbe;
         ctx.viewMode          = viewMode;
 

@@ -181,6 +181,64 @@ TEST_F(ToroidalPageCacheTest, ADimensionThatIsNotAWholeNumberOfSectorsIsRoundedD
     EXPECT_EQ(pages.pageCubeDim(), 8u);
 }
 
+TEST_F(ToroidalPageCacheTest, ACascadeIsNeverGivenAWindowWiderThanItsWorld) {
+    // A 64-chunk world is 2 units across at LOD5 and 1 at LOD6. A uniform 12^3 cube there
+    // is 54 MiB apiece to hold a handful of occupied slots, which is what made a window
+    // wide enough to contain the vista's box unaffordable in the first place.
+    ToroidalPageCacheConfig config;
+    config.cascades    = 8;
+    config.pageCubeDim = 12;
+    config.worldGridX  = 64;
+    config.worldGridY  = 64;
+    config.worldGridZ  = 64;
+    ASSERT_TRUE(pages.initialize(cuda, config));
+
+    EXPECT_EQ(pages.pageCubeDim(0), 12u);          // world 64 units, capped by the request
+    EXPECT_EQ(pages.pageCubeDim(1), 12u);          // 32
+    EXPECT_EQ(pages.pageCubeDim(2), 12u);          // 16
+    EXPECT_EQ(pages.pageCubeDim(3), 8u);           // 8 units, rounded to whole sectors
+    EXPECT_EQ(pages.pageCubeDim(4), 4u);           // 4
+    EXPECT_EQ(pages.pageCubeDim(5), 4u);           // 2 -> one sector, the floor
+    EXPECT_EQ(pages.pageCubeDim(7), 4u);           // 1 -> one sector
+
+    EXPECT_EQ(pages.maxPageCubeDim(), 12u);
+
+    // And the pool is the SUM of those, not cascades * max^3.
+    size_t slots = 0;
+    for (uint32_t lod = 0; lod < 8; ++lod) {
+        const size_t d = pages.pageCubeDim(lod);
+        slots += d * d * d;
+    }
+    EXPECT_EQ(pages.vramBytes(), slots * SVO_PAGE_VOXELS);
+    EXPECT_LT(pages.vramBytes(), (size_t)8 * 12 * 12 * 12 * SVO_PAGE_VOXELS);
+}
+
+TEST_F(ToroidalPageCacheTest, ACascadeWindowAsWideAsItsWorldIsParkedOnTheWorldNotBesideIt) {
+    ToroidalPageCacheConfig config;
+    config.cascades    = 1;
+    config.pageCubeDim = 8;
+    config.worldGridX  = 8;
+    config.worldGridY  = 8;
+    config.worldGridZ  = 8;
+    ASSERT_TRUE(pages.initialize(cuda, config));
+
+    // The camera's half-extent puts the corner at -4. Unclamped the window would cover
+    // [-4,4) -- four units of nothing and four of world -- and every sector under the half
+    // that does not exist resolves as absent while half the world is never streamed.
+    pages.setOrigin(0, -4, -4, -4);
+
+    const compute::streaming::ToroidalTable* cube = pages.cube(0);
+    ASSERT_NE(cube, nullptr);
+    EXPECT_EQ(cube->originX(), 0);
+    EXPECT_EQ(cube->originY(), 0);
+    EXPECT_EQ(cube->originZ(), 0);
+    EXPECT_TRUE(cube->covers(7, 7, 7));
+
+    // And it does not run off the far side either.
+    pages.setOrigin(0, 12, 12, 12);
+    EXPECT_EQ(cube->originX(), 0) << "a window as wide as the world has exactly one place";
+}
+
 TEST_F(ToroidalPageCacheTest, ClaimingASectorHandsBackOnePageIndexPerOccupiedSlotInSlotOrder) {
     bringUp(1, 8);
     pages.setOrigin(0, 0, 0, 0);

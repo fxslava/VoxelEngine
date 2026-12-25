@@ -59,6 +59,20 @@ namespace compute::svo {
         // climbing means the CSG evaluator is still being asked for the far field.
         uint64_t streamHits[SVO_MAX_LODS]   = { 0 };
         uint64_t streamMisses[SVO_MAX_LODS] = { 0 };
+
+        // ⚠️ THE MISSES THE STREAMER CAN NEVER ANSWER: the unit is not merely unfilled, it
+        // is outside the window entirely, so no amount of disk bandwidth reaches it. This
+        // is the counter that separates "the read has not landed yet" from "the window is
+        // in the wrong place or too small", and without it the two are one number. It read
+        // 95% of every request before the window was sized to the vista's box, which was
+        // the whole of the missing far field.
+        //
+        // It does NOT go to zero, and should not be read as if it must. What remains is the
+        // boundary-sample halo -- one unit either side of every unit being baked, which
+        // cascadeWindowMinDim() deliberately does not cover -- plus units named by batch
+        // entries the camera has since moved away from. A step CHANGE here is the signal;
+        // the floor is not.
+        uint64_t streamOutside[SVO_MAX_LODS] = { 0 };
     };
 
     enum class CoarseResidency : uint8_t {
@@ -96,6 +110,33 @@ namespace compute::svo {
 
         CoarseResidency makeResident(uint32_t lod, uint32_t groupIndex,
                                      uint32_t& outPageIndex, CUstream stream);
+
+        // ---- THE DEFERRED FORM ---------------------------------------------------------
+        //
+        // The same lookup, the same page-table ledger and the same fill generation as
+        // makeResident() above, with the 32 KiB copy and the coarse table upload HELD BACK.
+        // It takes no CUstream because it issues nothing.
+        //
+        // ⚠️ THE PAGE IS NOT READABLE WHEN THIS RETURNS. `outCopy` is owed to
+        // copy_pages_batched_kernel and this cascade is owed a flushCoarseTableToGPU, both
+        // on the consumer's stream, before anything samples it.
+        //
+        // The coarse half is where the deferral pays best. makeResident() flushes the
+        // cascade's page table PER GROUP, and a frame that seats two hundred groups across
+        // eleven cascades issues two hundred small host-to-device copies where eleven would
+        // do -- the dirty range is per cascade and accumulates, so the count collapses to
+        // the number of cascades touched rather than the number of grants.
+        enum class BatchedCoarseResidency : uint8_t {
+            AlreadyResident = 0,
+            Deferred,       // a page was taken and the table written; `outCopy` is owed
+            Missing,        // a hole, and nothing was taken
+            ArenaFull,
+            Invalid,
+        };
+
+        BatchedCoarseResidency makeResidentBatched(uint32_t lod, uint32_t groupIndex,
+                                                   uint32_t& outPageIndex,
+                                                   DeferredPageCopy& outCopy);
 
         bool pin(uint32_t lod, uint32_t groupIndex);
         bool unpin(uint32_t lod, uint32_t groupIndex);

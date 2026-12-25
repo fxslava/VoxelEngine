@@ -189,6 +189,91 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
     return makeResidentComposed(cx, cy, cz, macroIdx, outPageIndex, stream, purpose);
 }
 
+DensityPager::BatchedResidency DensityPager::makeResidentBatched(
+        int32_t cx, int32_t cy, int32_t cz, uint32_t& outPageIndex,
+        DeferredPageCopy& outCopy, ResidencyPurpose purpose) {
+    outPageIndex = UINT32_MAX;
+    outCopy = DeferredPageCopy{};
+
+    if (!m_cuda || !inGrid(cx, cy, cz)) return BatchedResidency::Invalid;
+
+    // No window at all -- an unbaked world, or a test with no streamer. Nothing here can
+    // be deferred, because there is nothing to copy FROM.
+    if (!streamed()) return BatchedResidency::NeedsComposer;
+
+    const uint32_t macroIdx = macroIndex(cx, cy, cz);
+
+    // ALREADY IN THE ARENA. Same reasoning as the immediate path: the page holds a copy the
+    // streamer handed over, and the window dropping the source does not make that copy
+    // wrong. Nothing is owed, so this costs the batch neither a pair nor a table write.
+    if (m_arena.isResident(macroIdx)) {
+        uint32_t slot = 0, evicted = UINT32_MAX;
+        const AcquireStatus acquired = m_arena.acquire(macroIdx, slot, evicted);
+        if (acquired == AcquireStatus::Full) {
+            ++m_stats.arenaFull;
+            return BatchedResidency::ArenaFull;
+        }
+
+        outPageIndex = slot;
+
+        if (purpose == ResidencyPurpose::Requested && m_slotOwesAnnounce[slot]) {
+            m_slotOwesAnnounce[slot] = 0;
+            m_svo->announceChunkMeshable(cx, cy, cz);
+            ++m_stats.deferredAnnouncements;
+        }
+        return BatchedResidency::AlreadyResident;
+    }
+
+    CUdeviceptr source = 0;
+    const ToroidalPageCache::WindowResidency found =
+        m_toroidal->findChunk(0, cx, cy, cz, source);
+
+    if (found != ToroidalPageCache::WindowResidency::Page) {
+        ++m_stats.streamMisses;
+        if (found == ToroidalPageCache::WindowResidency::Outside) ++m_stats.streamOutside;
+
+        // Inside a baked footprint the window owns the answer and a hole is honest.
+        // Outside it -- a live CSG tree, a scene never baked, a RAW layer on path B --
+        // there is no window to wait for and only the composer can answer.
+        if (m_bakedCoverage && m_bakedCoverage(cx, cy, cz)) return BatchedResidency::Missing;
+        return BatchedResidency::NeedsComposer;
+    }
+
+    uint32_t slot = 0, evictedMacro = UINT32_MAX;
+
+    m_residencyPolicy.setDemandGrants(purpose != ResidencyPurpose::BoundarySample);
+    const AcquireStatus acquired = m_arena.acquire(macroIdx, slot, evictedMacro);
+    m_residencyPolicy.setDemandGrants(true);
+
+    if (acquired == AcquireStatus::Full) {
+        ++m_stats.arenaFull;
+        return BatchedResidency::ArenaFull;
+    }
+
+    outPageIndex = slot;
+    (void)evictedMacro;
+    syncEvictionStats();
+
+    // THE COPY, HANDED BACK RATHER THAN ISSUED. Both ends are resolved here because both
+    // addressings live here: `source` came out of the toroidal window and the destination
+    // is this arena's slot. Nothing downstream has to understand either.
+    outCopy.src = source;
+    outCopy.dst = m_svo->getVoxelPool(0) + (size_t)slot * SVO_PAGE_VOXELS;
+
+    const bool announceNow = purpose == ResidencyPurpose::Requested;
+    m_slotOwesAnnounce[slot] = announceNow ? 0u : 1u;
+    if (!announceNow) ++m_stats.boundarySampleFaults;
+
+    // The host page table is written NOW and uploaded LATER. The dirty range accumulates
+    // across the whole batch, so the caller's single flush covers every grant in it --
+    // which is the second half of what this call defers and the larger half in a frame
+    // where the grants are scattered across the table.
+    m_svo->setPageIndexForChunk(cx, cy, cz, slot, announceNow);
+
+    ++m_stats.streamHits;
+    return BatchedResidency::Deferred;
+}
+
 // THE COMPOSER. Preserved deliberately: a bake cannot contain a live CSG tree or an edit
 // made after it, and this is the only path that can produce either. It is LOD0 only --
 // CoarsePager has no equivalent any more, by design.
@@ -301,9 +386,18 @@ ResidencyStatus DensityPager::makeResidentStreamed(int32_t cx, int32_t cy, int32
     // slot is taken, no page is cleared, and no work is scheduled to change the answer.
     // The streamer is already sweeping for this cell; asking twice would not make the disk
     // faster, and taking a page for it would evict something that IS resident to hold air.
-    const CUdeviceptr source = m_toroidal->find(0, cx, cy, cz);
-    if (source == 0) {
+    //
+    // findChunk rather than find, so the two kinds of miss are separable here as they
+    // already were on the coarse side: a cell the window does not REACH is not waiting on
+    // the disk, and counting it as one hid a mis-sized window behind a healthy-looking
+    // hole count.
+    CUdeviceptr source = 0;
+    const ToroidalPageCache::WindowResidency found =
+        m_toroidal->findChunk(0, cx, cy, cz, source);
+
+    if (found != ToroidalPageCache::WindowResidency::Page) {
         ++m_stats.streamMisses;
+        if (found == ToroidalPageCache::WindowResidency::Outside) ++m_stats.streamOutside;
         return ResidencyStatus::Missing;
     }
 

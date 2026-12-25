@@ -5,6 +5,7 @@
 #include "core/logger.h"
 
 #include <algorithm>
+#include <string>
 
 namespace compute::svo {
     using compute::streaming::kInvalidToroidalSlot;
@@ -16,6 +17,14 @@ namespace compute::svo {
     static int32_t floorToSector(int32_t v) {
         const int32_t e = (int32_t)kSectorEdge;
         return (v >= 0 ? (v / e) : -(((-v) + e - 1) / e)) * e;
+    }
+
+    uint32_t ToroidalPageCache::dimFor(uint32_t lod) const {
+        // The rule itself lives in coarsePageSpace.h beside the placement it has to agree
+        // with, so that a test can assert the two together without a device. This is not a
+        // forward -- it IS the sizing, and there is no second copy of it here.
+        return cascadeWindowDim(m_config.pageCubeDim, m_config.worldGridX,
+                                m_config.worldGridY, m_config.worldGridZ, lod);
     }
 
     bool ToroidalPageCache::initialize(CudaManager* cuda,
@@ -30,34 +39,57 @@ namespace compute::svo {
         dim -= (dim % kSectorEdge);           // a sector must land in an aligned block
         m_config.pageCubeDim = dim;
 
-        m_slotsPerCascade = dim * dim * dim;
-        if (m_cascades == 0 || m_slotsPerCascade == 0) return false;
+        if (m_cascades == 0 || dim == 0) return false;
 
-        const size_t bytes = (size_t)m_cascades * m_slotsPerCascade * SVO_PAGE_VOXELS;
+        // PER CASCADE, and the deep ones are where it pays: a 128-chunk world is 4 units
+        // across at LOD5 and one unit at LOD7, so a uniform 12^3 cube would spend 54 MiB
+        // apiece to hold a handful of occupied slots. Sized here, once, because every table
+        // below and every side table above is indexed off these numbers.
+        m_dim.assign(m_cascades, 0u);
+        m_slotBase.assign(m_cascades, 0u);
+        m_maxDim = 0;
+
+        size_t slots = 0;
+        for (uint32_t lod = 0; lod < m_cascades; ++lod) {
+            m_dim[lod]      = dimFor(lod);
+            m_slotBase[lod] = static_cast<uint32_t>(slots);
+            m_maxDim        = std::max(m_maxDim, m_dim[lod]);
+            slots += (size_t)m_dim[lod] * m_dim[lod] * m_dim[lod];
+        }
+        if (slots == 0 || slots > 0xFFFFFFFFull) return false;
+        m_slotTotal = static_cast<uint32_t>(slots);
+
+        const size_t bytes = (size_t)m_slotTotal * SVO_PAGE_VOXELS;
         if (cuMemAlloc(&m_pool, bytes) != CUDA_SUCCESS) {
             LOG_ERROR("[ToroidalPageCache] Could not take {:.1f} MiB for {} cascade cube(s) of "
-                      "{}^3 pages; nothing can be streamed and every cascade reads as a hole.",
-                      bytes / (1024.0 * 1024.0), m_cascades, dim);
+                      "up to {}^3 pages; nothing can be streamed and every cascade reads as a "
+                      "hole.", bytes / (1024.0 * 1024.0), m_cascades, dim);
             m_pool = 0;
             return false;
         }
 
-        const uint32_t sectorDim = dim / kSectorEdge;
-
         m_cube.resize(m_cascades);
         m_sectorCube.resize(m_cascades);
+
+        std::string shape;
         for (uint32_t lod = 0; lod < m_cascades; ++lod) {
-            m_cube[lod].initialize(dim, dim, dim);
+            const uint32_t d = m_dim[lod];
+            const uint32_t sectorDim = d / kSectorEdge;
+
+            m_cube[lod].initialize(d, d, d);
             m_sectorCube[lod].initialize(sectorDim, sectorDim, sectorDim);
+
+            if (!shape.empty()) shape += " ";
+            shape += "L" + std::to_string(lod) + ":" + std::to_string(d);
         }
 
         m_cuda  = cuda;
         m_stats = ToroidalPageCacheStats{};
 
-        LOG_INFO("[ToroidalPageCache] Ready: {} cascade(s) of {}^3 chunks ({}^3 sectors), "
+        LOG_INFO("[ToroidalPageCache] Ready: {} cascade(s), up to {}^3 units each [{}], "
                  "{:.1f} MiB of decoded density. Addressing is spatial -- there is no LRU "
                  "here and a page leaves only because the camera did.",
-                 m_cascades, dim, sectorDim, bytes / (1024.0 * 1024.0));
+                 m_cascades, dim, shape, bytes / (1024.0 * 1024.0));
         return true;
     }
 
@@ -68,8 +100,11 @@ namespace compute::svo {
 
         m_cube.clear();
         m_sectorCube.clear();
-        m_cascades = 0;
-        m_slotsPerCascade = 0;
+        m_dim.clear();
+        m_slotBase.clear();
+        m_cascades  = 0;
+        m_maxDim    = 0;
+        m_slotTotal = 0;
         m_cuda = nullptr;
     }
 
@@ -84,6 +119,28 @@ namespace compute::svo {
         return m_pool + (size_t)pageIndexOf(lod, slot) * SVO_PAGE_VOXELS;
     }
 
+    ToroidalPageCache::WindowResidency ToroidalPageCache::findChunk(
+            uint32_t lod, int32_t cx, int32_t cy, int32_t cz, CUdeviceptr& outSource) const {
+        outSource = 0;
+
+        if (!isReady() || lod >= m_cascades) return WindowResidency::Outside;
+
+        const compute::streaming::ToroidalTable& cube = m_cube[lod];
+
+        const uint32_t slot = cube.find(cx, cy, cz);
+        if (slot != kInvalidToroidalSlot) {
+            ++m_stats.hits;
+            outSource = m_pool + (size_t)pageIndexOf(lod, slot) * SVO_PAGE_VOXELS;
+            return WindowResidency::Page;
+        }
+
+        ++m_stats.misses;
+
+        // covers() is the window test, and it is the ONLY thing separating "the bytes have
+        // not landed" from "this cascade's window is in the wrong place or too small".
+        return cube.covers(cx, cy, cz) ? WindowResidency::Hole : WindowResidency::Outside;
+    }
+
     bool ToroidalPageCache::holds(uint32_t lod, int32_t cx, int32_t cy, int32_t cz) const {
         return lod < m_cascades && m_cube[lod].holds(cx, cy, cz);
     }
@@ -91,9 +148,28 @@ namespace compute::svo {
     uint32_t ToroidalPageCache::setOrigin(uint32_t lod, int32_t ox, int32_t oy, int32_t oz) {
         if (lod >= m_cascades) return 0;
 
-        const int32_t sx = floorToSector(ox);
-        const int32_t sy = floorToSector(oy);
-        const int32_t sz = floorToSector(oz);
+        // CLAMPED ONTO THE WORLD, and still on a sector boundary. A cascade whose window is
+        // no wider than its world would otherwise be parked wherever the camera's
+        // half-extent put it -- typically four units left of unit 0, covering nothing that
+        // exists, every sector under it resolving as absent. An axis the world is not known
+        // on (0) is snapped and left where it is.
+        // The clamp is cascadeWindowOriginClamped()'s, and it is applied to an origin this
+        // caller has already placed -- so the placement half is passed through unchanged and
+        // only the world bound is imposed here. Both halves live in coarsePageSpace.h; see
+        // the note there on why the parent-addressability proof needs them device-free.
+        const auto clampAxis = [&](int32_t o, uint32_t worldChunks) {
+            const int32_t snapped = floorToSector(o);
+            if (worldChunks == 0) return snapped;
+
+            const uint32_t units = coarseGridFor(worldChunks, worldChunks, worldChunks, lod).x;
+            const int32_t highest = floorToSector(std::max(0, (int32_t)units - (int32_t)m_dim[lod]));
+
+            return std::min(std::max(snapped, 0), highest);
+        };
+
+        const int32_t sx = clampAxis(ox, m_config.worldGridX);
+        const int32_t sy = clampAxis(oy, m_config.worldGridY);
+        const int32_t sz = clampAxis(oz, m_config.worldGridZ);
 
         const uint32_t dropped = m_cube[lod].setOrigin(sx, sy, sz);
 
@@ -206,9 +282,32 @@ namespace compute::svo {
             return false;
         }
 
+        // ---- PATH B: A RAW LAYER GETS NO BITSTREAM CACHE AT ALL ----------------------
+        //
+        // Not an optimisation and not a policy -- the ring could never answer a fault here.
+        // SectorDecoder::decode() routes a RAW container to decodeRaw() BEFORE it consults
+        // the cache, because a RAW container has no table of contents the device decode
+        // kernel can read; the chunks are memcpy'd to their pages one at a time from the
+        // host. So a bitstream cache on a RAW layer is 64 MiB of VRAM that is allocated,
+        // never written and never read.
+        //
+        // The declared mode is what decides, and it is already set: VoxelLayer::bringUp()
+        // calls setStorageMode() before this, from the layer descriptor -- which openFile()
+        // fills in from the .voxel header. `Inherit` means the store has not seen a
+        // container yet and will adopt one on the first put; that case allocates, because
+        // guessing RAW there would leave a compressed layer re-uploading every fault.
+        m_bypassesBitstreams = m_store->storesRaw();
+
+        if (m_bypassesBitstreams) {
+            LOG_INFO("[VoxelLayerCache] RAW storage: no VRAM bitstream cache ({:.1f} MiB not "
+                     "taken). Containers decode straight to pages on the host path, which is "
+                     "the only path a RAW table of contents has.",
+                     m_config.gpuBitstreamCacheBytes / (1024.0 * 1024.0));
+        }
+
         // Not fatal. Without it the decoder falls back to its own transfer buffer and
         // re-uploads a container on every fault -- slower, but every page still decodes.
-        if (m_config.gpuBitstreamCacheBytes > 0) {
+        if (!m_bypassesBitstreams && m_config.gpuBitstreamCacheBytes > 0) {
             GpuBitstreamCacheConfig bitstreamConfig;
             bitstreamConfig.bytes = m_config.gpuBitstreamCacheBytes;
 

@@ -14,12 +14,13 @@ namespace compute::svo {
     // 2*this units per axis; the exact width depends on the alignment snap below, which is
     // what buys exactness at the seam.
     //
-    // Two is the floor, not a taste: the containment proof needs half(i) >= align(i), and
-    // align(i) is the next live cascade's unit size, so anything below 2 lets a coarse box
-    // fail to contain the fine box it is supposed to cut a hole for.
-    inline constexpr uint32_t kVistaHalfExtentUnits = 4;
+    // ⚠️ THE SAME NUMBER SIZES THE STREAMER'S WINDOW. The vista names what is drawn and the
+    // toroidal window holds what is resident, so a half-extent the window is not sized for
+    // is a cascade that asks for units nothing ever streams. It is declared once, in
+    // coarsePageSpace.h beside cascadeWindowOrigin(), and aliased here.
+    inline constexpr uint32_t kVistaHalfExtentUnits = kClipHalfExtentUnits;
 
-    inline constexpr uint32_t kVistaMinHalfExtentUnits = 2;
+    inline constexpr uint32_t kVistaMinHalfExtentUnits = kClipMinHalfExtentUnits;
 
     struct VistaConfig {
         uint32_t halfExtentUnits = kVistaHalfExtentUnits;

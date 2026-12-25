@@ -184,6 +184,27 @@ namespace editor {
             LOG_INFO("[Editor] Performance Profiler open at startup (--profiler).");
         }
 
+        if (runOptions.showToroidal) {
+            editorUI.openToroidalCache(runOptions.toroidalSlice, runOptions.toroidalColor,
+                                       runOptions.toroidalLod);
+            LOG_INFO("[Editor] Toroidal bitstream clipmap view open at startup: slice {}, "
+                     "colour {}, cascade {} (--toroidal-debug).",
+                     kToroidalSliceModeNames[(size_t)runOptions.toroidalSlice],
+                     kToroidalColorModeNames[(size_t)runOptions.toroidalColor],
+                     runOptions.toroidalLod < 0 ? std::string("all")
+                                                : std::to_string(runOptions.toroidalLod));
+        }
+
+        if (runOptions.showToroidal2D) {
+            editorUI.openToroidal2D(runOptions.toroidalLod < 0 ? 0u
+                                                               : (uint32_t)runOptions.toroidalLod,
+                                    runOptions.toroidal2DPlane);
+            LOG_INFO("[Editor] Toroidal 2D memory inspector open at startup: cascade {}, "
+                     "plane {} (--toroidal-2d).",
+                     runOptions.toroidalLod < 0 ? 0 : runOptions.toroidalLod,
+                     kToroidal2DPlaneNames[(size_t)runOptions.toroidal2DPlane]);
+        }
+
         if (runOptions.viewMode != renderer::ViewportRenderMode::Count) {
             editorUI.viewportControls().setRenderMode(runOptions.viewMode);
             LOG_INFO("[Editor] Viewport mode: {} (--view-mode).",
@@ -733,6 +754,7 @@ namespace editor {
                       "  world box t=%.2f..%.2f m, %u chunk(s) crossed",
                       result.tNear, result.tFar, result.chunksCrossed);
         line(buffer);
+        line(std::string("  ") + compute::svo::cascadeFlagLegend());
         line("  t(m)      chunk       macro   csg want got  AABB min                    "
              "AABB max                    face            cascades");
 
@@ -1213,6 +1235,25 @@ namespace editor {
         return live;
     }
 
+    renderer::DebugBoxSettings EditorApp::toroidalBoxesForRenderer() {
+        // NOTHING AT ALL WHILE THE PANEL IS SHUT. The snapshot walks a few hundred cells and
+        // the box build allocates two vectors; neither is expensive, and both are pure
+        // waste on the overwhelming majority of frames.
+        if (!editorUI.wantsToroidalSnapshot()) return renderer::DebugBoxSettings{};
+
+        ToroidalCacheView view;
+        voxelWorld.snapshotToroidalCache(view);
+        editorUI.setToroidalCacheView(std::move(view));
+
+        // The camera EYE, not the pivot: the slice modes cut a plane through where the
+        // viewer is standing, which is the only plane whose contents they can be sure the
+        // viewer is looking at.
+        const DirectX::XMFLOAT3 eye = camera.getPosition();
+
+        return buildToroidalDebugBoxes(editorUI.toroidalCacheView(),
+                                       editorUI.toroidalCacheSettings(), eye);
+    }
+
     void EditorApp::fireUnitProbe(uint64_t frameCount) {
         compute::render::VoxelRenderManager* renderManager = voxelWorld.voxelRenderer();
         if (!renderManager) return;
@@ -1394,6 +1435,7 @@ namespace editor {
             renderer.setCamera(camera.getViewMatrix(), camera.getProjectionMatrix());
             renderer.setGridSettings(editorUI.gridSettings());
             renderer.setCursorBox(cursorBoxForRenderer());
+            renderer.setDebugBoxes(toroidalBoxesForRenderer());
             renderer.setViewMode(editorUI.viewportControls().renderMode());
             return;
         }
@@ -1440,6 +1482,7 @@ namespace editor {
         renderer.setCamera(camera.getViewMatrix(), camera.getProjectionMatrix());
         renderer.setGridSettings(editorUI.gridSettings());
         renderer.setCursorBox(cursorBoxForRenderer());
+        renderer.setDebugBoxes(toroidalBoxesForRenderer());
 
         renderer.setViewMode(editorUI.viewportControls().renderMode());
     }

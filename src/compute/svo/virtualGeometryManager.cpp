@@ -275,6 +275,23 @@ namespace compute::svo {
             "shaders/mc.ptx|mc_batch_generate_kernel"
         });
 
+        // ⚠️ RESOLVED HERE AND HELD, NOT LOOKED UP AT THE CALL SITE. launchKernel() by name
+        // returns silently when a kernel is missing, and the thing this one moves is every
+        // page of density the frame granted -- so a stale deployed svo.ptx would produce a
+        // world of previous occupants' density with no crash, no counter and no log line at
+        // the moment it happened. See [[cuda-ptx-build-staleness]]: this has bitten before,
+        // and the tell was always something OTHER than the launch.
+        //
+        // Null is survivable and is handled: dispatchResidencyBatch() falls back to one
+        // copy per page, which is what this replaced.
+        m_kCopyPagesBatched = m_cuda->getKernel(m_cuda->loadFatbin("shaders/svo.ptx"),
+                                                "copy_pages_batched_kernel");
+        if (!m_kCopyPagesBatched) {
+            LOG_WARN("[VirtualGeometry] copy_pages_batched_kernel is not in the deployed "
+                     "svo.ptx; residency grants will be issued one copy at a time. Correct, "
+                     "and it is the per-grant launch cost this batch exists to remove.");
+        }
+
         LOG_INFO("[VirtualGeometry] Ready: one batch of up to {} chunk-LOD pairs per frame, "
                  "{} vertices per buffer, {} cells of shared mesh arena ({} MiB), "
                  "LOD mask wanted 0x{:X}, live 0x{:X}",
@@ -293,6 +310,7 @@ namespace compute::svo {
         if (m_ping) m_ping->setGpuProfiler(nullptr);
         m_gpuProfiler.destroy();
         freeBatchBuffers();
+        releaseResidencyBatch();
 
         if (m_stream) { cuStreamDestroy(m_stream); m_stream = nullptr; }
         m_mesher.destroy();
@@ -300,6 +318,9 @@ namespace compute::svo {
         m_emptyPairs.clear();
         m_needed.clear();
         m_batch.clear();
+        m_residencyGrants.clear();
+        m_residencyComposePending.clear();
+        m_residencyTablesDirty = 0;
         m_frame.reset();
 
         m_pager = nullptr;
@@ -739,15 +760,41 @@ namespace compute::svo {
             // with a hole that the traversal covers by drawing a coarser ancestor. Treating
             // it as a refusal would stall the whole batch on the slowest disk read in it,
             // which is the blocking behaviour the streaming rewrite exists to delete.
+            //
+            // NOTHING IS ISSUED HERE. The batched form does the bookkeeping and hands back
+            // the copy it would have made; dispatchResidencyBatch() at the end of
+            // applyOperations() issues the whole frame's worth in one launch. See the note
+            // on ResidencyGrant in the header for why that is safe and where it is not.
+            DeferredPageCopy copy;
+
             if (coarse) {
-                const CoarseResidency st = m_coarsePager->makeResident(lod, unitIdx, page, m_stream);
-                refused = (st == CoarseResidency::ArenaFull || st == CoarseResidency::Invalid);
+                const CoarsePager::BatchedCoarseResidency st =
+                    m_coarsePager->makeResidentBatched(lod, unitIdx, page, copy);
+
+                refused = (st == CoarsePager::BatchedCoarseResidency::ArenaFull
+                        || st == CoarsePager::BatchedCoarseResidency::Invalid);
+
+                if (st == CoarsePager::BatchedCoarseResidency::Deferred && copy.pending()) {
+                    m_residencyGrants.push_back({ copy, lod });
+                    m_residencyTablesDirty |= (1u << lod);
+                }
             } else {
-                const ResidencyStatus st = m_pager->makeResident(
-                    n[0], n[1], n[2], page, m_stream,
-                    DensityPager::ResidencyMode::NonBlocking,
+                const DensityPager::BatchedResidency st = m_pager->makeResidentBatched(
+                    n[0], n[1], n[2], page, copy,
                     DensityPager::ResidencyPurpose::BoundarySample);
-                refused = (st == ResidencyStatus::ArenaFull || st == ResidencyStatus::Invalid);
+
+                refused = (st == DensityPager::BatchedResidency::ArenaFull
+                        || st == DensityPager::BatchedResidency::Invalid);
+
+                if (st == DensityPager::BatchedResidency::Deferred && copy.pending()) {
+                    m_residencyGrants.push_back({ copy, 0u });
+                    m_residencyTablesDirty |= 1u;
+                } else if (st == DensityPager::BatchedResidency::NeedsComposer) {
+                    // PATH B, OR A WORLD WITH NO BAKE. The composer needs a stream and runs
+                    // per chunk, so it cannot join the batch -- it is held for the pass
+                    // after the unpacks instead of being interleaved with them.
+                    m_residencyComposePending.push_back({ n[0], n[1], n[2] });
+                }
             }
 
             if (refused) {
@@ -758,6 +805,130 @@ namespace compute::svo {
             ++m_stats.residencyAcquires;
         }
         return true;
+    }
+
+    // ---- THE BATCHED RESIDENCY DISPATCH ---------------------------------------------
+
+    bool VirtualGeometryManager::ensureResidencyBatchCapacity(uint32_t pairs) {
+        if (pairs == 0) return true;
+        if (pairs <= m_residencyPairCapacity && m_dResidencyPairs != 0) return true;
+
+        releaseResidencyBatch();
+
+        // Grown to the worst case rather than to the request, so a frame that peaks does
+        // not re-allocate on the next one. The worst case IS knowable: every chunk in the
+        // batch times its residency neighbourhood.
+        const uint32_t worst = std::max(pairs, m_config.maxChunksPerBatch * kResidencyNeighbours);
+        const size_t bytes = (size_t)worst * sizeof(DeferredPageCopy);
+
+        if (cuMemAllocHost(&m_pinnedResidencyPairs, bytes) != CUDA_SUCCESS) {
+            m_pinnedResidencyPairs = nullptr;
+            LOG_ERROR("[VirtualGeometry] Could not page-lock {} B for the residency batch; "
+                      "grants will be issued one at a time.", bytes);
+            return false;
+        }
+
+        if (cuMemAlloc(&m_dResidencyPairs, bytes) != CUDA_SUCCESS) {
+            cuMemFreeHost(m_pinnedResidencyPairs);
+            m_pinnedResidencyPairs = nullptr;
+            m_dResidencyPairs = 0;
+            LOG_ERROR("[VirtualGeometry] Could not take {} B of VRAM for the residency "
+                      "batch; grants will be issued one at a time.", bytes);
+            return false;
+        }
+
+        m_residencyPairCapacity = worst;
+        return true;
+    }
+
+    void VirtualGeometryManager::releaseResidencyBatch() {
+        if (m_dResidencyPairs) { CUDA_CHECK(cuMemFree(m_dResidencyPairs)); m_dResidencyPairs = 0; }
+        if (m_pinnedResidencyPairs) {
+            CUDA_CHECK(cuMemFreeHost(m_pinnedResidencyPairs));
+            m_pinnedResidencyPairs = nullptr;
+        }
+        m_residencyPairCapacity = 0;
+    }
+
+    void VirtualGeometryManager::dispatchResidencyBatch() {
+        const uint32_t pairs = static_cast<uint32_t>(m_residencyGrants.size());
+
+        if (pairs > 0 && m_kCopyPagesBatched && ensureResidencyBatchCapacity(pairs)) {
+            PROFILE_CPU_LANE(core::ProfileLane::MainThread, "P3: residency dispatch");
+
+            // ONE ARRAY FOR EVERY CASCADE. A page is 32 KiB whatever cascade it belongs to
+            // and both ends are absolute device pointers, so there is nothing for the
+            // kernel to dispatch on -- grouping by LOD would buy a launch per cascade and
+            // no coalescing at all. The grouping that matters is the table flush below,
+            // which genuinely is per cascade.
+            DeferredPageCopy* host = static_cast<DeferredPageCopy*>(m_pinnedResidencyPairs);
+            for (uint32_t i = 0; i < pairs; ++i) host[i] = m_residencyGrants[i].copy;
+
+            CUDA_CHECK(cuMemcpyHtoDAsync(m_dResidencyPairs, host,
+                                         (size_t)pairs * sizeof(DeferredPageCopy), m_stream));
+
+            // One block per page; 256 threads move 32 KiB as 2048 uint4 in eight
+            // coalesced iterations.
+            const uint32_t pageBytes = SVO_PAGE_VOXELS;
+            m_cuda->launchKernel(m_kCopyPagesBatched,
+                                 pairs, 1, 1,
+                                 256, 1, 1,
+                                 m_stream,
+                                 m_dResidencyPairs, pairs, pageBytes);
+
+            m_stats.residencyPagesCopied += pairs;
+            ++m_stats.residencyDispatches;
+        } else if (pairs > 0) {
+            // No kernel, or the batch buffers would not allocate. CORRECTNESS BEFORE
+            // THROUGHPUT: issue the copies one at a time rather than leaving pages whose
+            // table entry already names them holding the previous occupant's density.
+            for (const ResidencyGrant& grant : m_residencyGrants) {
+                CUDA_CHECK(cuMemcpyDtoDAsync(grant.copy.dst, grant.copy.src,
+                                             SVO_PAGE_VOXELS, m_stream));
+            }
+            m_stats.residencyPagesCopied += pairs;
+        }
+
+        m_residencyGrants.clear();
+
+        // ⚠️ THE COMPOSER RUNS LAST, AND THE ORDER IS NOT A PREFERENCE. It acquires arena
+        // slots of its own, and an acquire can evict a slot granted earlier in this same
+        // batch. If that happened before the copies landed, a copy would write the previous
+        // chunk's density into a slot the page table had already reassigned -- a corruption
+        // the immediate path cannot produce, because there the copy is already done and an
+        // eviction merely wastes it. Dispatching first restores exactly that property.
+        //
+        // Path B and the unbaked world only; a fully baked streamed scene never enters here,
+        // which is what residencyComposed exists to show.
+        if (m_pager && !m_residencyComposePending.empty()) {
+            PROFILE_CPU_LANE(core::ProfileLane::MainThread, "P3: residency compose");
+
+            for (const std::array<int32_t, 3>& n : m_residencyComposePending) {
+                uint32_t page = UINT32_MAX;
+                m_pager->makeResident(n[0], n[1], n[2], page, m_stream,
+                                      DensityPager::ResidencyMode::NonBlocking,
+                                      DensityPager::ResidencyPurpose::BoundarySample);
+                ++m_stats.residencyComposed;
+            }
+            m_residencyComposePending.clear();
+        }
+
+
+        // ONE UPLOAD PER CASCADE TOUCHED, in place of one per grant. The dirty range is per
+        // cascade and unions across the whole batch, so this is a pure collapse rather than
+        // a trade: the bytes uploaded are the same or fewer.
+        if (m_residencyTablesDirty != 0 && m_svo) {
+            if (m_residencyTablesDirty & 1u) {
+                m_svo->flushTableToGPU(m_stream);
+                ++m_stats.residencyTableFlushes;
+            }
+            for (uint32_t lod = 1; lod < SVO_MAX_LODS; ++lod) {
+                if ((m_residencyTablesDirty & (1u << lod)) == 0) continue;
+                m_svo->flushCoarseTableToGPU(lod, m_stream);
+                ++m_stats.residencyTableFlushes;
+            }
+            m_residencyTablesDirty = 0;
+        }
     }
 
     void VirtualGeometryManager::evictOne(const GeometryOperation& op) {
@@ -796,6 +967,9 @@ namespace compute::svo {
         if (ops.empty()) return;
 
         m_densityFilled.clear();
+        m_residencyGrants.clear();
+        m_residencyComposePending.clear();
+        m_residencyTablesDirty = 0;
 
         if (m_pages && !m_densityNeeded.empty()) {
             {
@@ -862,6 +1036,13 @@ namespace compute::svo {
             m_committed.push_back(op);
         }
         }
+
+        // EVERY GRANT THE COMMIT LOOP MADE, ISSUED ONCE. Nothing above this line touched
+        // the GPU for residency; this is where a frame's worth of 32 KiB copies becomes one
+        // kernel launch and a frame's worth of page-table uploads becomes one per cascade.
+        // It runs on m_stream, ahead of Phase 4's mesh on the same stream, so no consumer
+        // can observe a page between its table entry and its bytes.
+        dispatchResidencyBatch();
 
         // Unlink every committed victim BEFORE Phase 4 hands any of the additions a mesh
         // slot. The slot a victim gives up cannot be reissued while a record still names it.

@@ -21,7 +21,10 @@
 #include <string>
 #include <vector>
 
+using compute::svo::cascadeWindowMinDim;
+using compute::svo::cascadeWindowOrigin;
 using compute::svo::coarseGroupSpan;
+using compute::svo::kVistaHalfExtentUnits;
 using compute::svo::kVistaMinHalfExtentUnits;
 using compute::svo::NeededChunk;
 using compute::svo::PageKey;
@@ -605,4 +608,187 @@ TEST(VistaTest, HoldsUnitAgreesWithWhatWasActuallyRequested) {
     const VistaBox& outer = vista.boxOf(top);
     EXPECT_FALSE(vista.holdsUnit(top, outer.hi[0] + 1, outer.lo[1], outer.lo[2]))
         << "a chunk outside the outermost box is held";
+}
+
+// ===========================================================================
+// THE WINDOW MUST CONTAIN THE BOX -- AND THE HALO AROUND IT.
+//
+// VistaManager names what is DRAWN at each cascade; ToroidalPageCache holds what is
+// RESIDENT. They are two clipmaps over one world, and they are deliberately NOT the same
+// calculation: the window is placed symmetrically about the camera and knows nothing
+// about the box, while the box is rounded outward to the next live cascade's units and
+// knows nothing about the window. What ties them is a size, checked here.
+//
+// Both directions of getting that size wrong have shipped:
+//
+//   * dim 8 held less than the box. Measured on voxelized_rebake.scene, 95% of every
+//     coarse residency request (L1 388 hit / 8581 miss) named a unit the window did not
+//     cover -- a far field no amount of disk bandwidth could deliver.
+//   * dim 12 held the box exactly and nothing more, so the MESHER'S HALO -- the unit
+//     either side that gatherResidencyNeighbourhood() asks for -- fell outside on the low
+//     face at half the camera residues and the high face at the other half.
+//
+// So the assertion here is over box PLUS halo, and it is checked in this file rather than
+// the streamer's suite because it is a statement about the box; the streamer's half of it
+// is two pure functions and needs no device.
+// ===========================================================================
+namespace {
+    // The vista's own rounding, restated: box.lo/hi in the cascade's units.
+    void vistaBoxUnits(const VistaManager& vista, uint32_t lod, int32_t axis,
+                       int32_t& outLo, int32_t& outHi) {
+        const int32_t span = (int32_t)coarseGroupSpan(lod);
+        outLo = vista.boxOf(lod).lo[axis] / span;
+        outHi = vista.boxOf(lod).hi[axis] / span;
+    }
+
+    // EVERY UNIT A CASCADE CAN ASK FOR, half-open. The vista bakes [lo, hi); the mesher
+    // then asks for one unit either side of each of those, so the residency request set is
+    // [lo - halo, hi + halo). Half-open on both ends because that is how the window's own
+    // covers() reads.
+    void requestedUnits(const VistaManager& vista, uint32_t lod, int32_t axis,
+                        int32_t& outLo, int32_t& outHi) {
+        vistaBoxUnits(vista, lod, axis, outLo, outHi);
+        outLo -= (int32_t)compute::svo::kClipMesherHaloUnits;
+        outHi += (int32_t)compute::svo::kClipMesherHaloUnits;
+    }
+}
+
+class ClipWindowContainmentTest : public ::testing::Test {};
+
+TEST_F(ClipWindowContainmentTest, TheWindowContainsEveryBoxTheVistaBuildsAtEveryCascade) {
+    const SvoWorldConfig cfg = testWorld(512, 512, 512);
+    const float span = chunkSpanOf(cfg);
+
+    VistaManager vista;
+    ASSERT_TRUE(vista.initialize(cfg));
+
+    const uint32_t half = kVistaHalfExtentUnits;
+    const uint32_t dim  = cascadeWindowMinDim(half);
+
+    // Every camera residue that matters. A cascade's box only moves on its own alignment
+    // boundary, so 64 consecutive chunks exercise every phase the first six cascades can
+    // be in, and the deeper ones are the same arithmetic on a longer stride.
+    for (int32_t step = 0; step < 64; ++step) {
+        const float eye = 200.0f * span + (float)step * span + 0.5f * span;
+        vista.update(eye, eye, eye);
+
+        int32_t camCx = 0, camCy = 0, camCz = 0;
+        ASSERT_TRUE(vista.cameraChunk(camCx, camCy, camCz));
+        const int32_t cam[3] = { camCx, camCy, camCz };
+
+        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            if (!vista.live(lod) || vista.boxOf(lod).empty()) continue;
+
+            for (int32_t axis = 0; axis < 3; ++axis) {
+                int32_t lo = 0, hi = 0;
+                requestedUnits(vista, lod, axis, lo, hi);
+
+                const int32_t origin = cascadeWindowOrigin(cam[axis], lod, dim);
+
+                EXPECT_LE(origin, lo)
+                    << "L" << lod << " axis " << axis << " step " << step
+                    << ": the window starts at " << origin << ", inside the requested range ["
+                    << lo << "," << hi << ") -- its low face is never streamed";
+                EXPECT_LE(hi, origin + (int32_t)dim)
+                    << "L" << lod << " axis " << axis << " step " << step
+                    << ": requests [" << lo << "," << hi << ") run past window [" << origin
+                    << "," << origin + (int32_t)dim << ") -- the outer ring of this cascade "
+                       "is the far field, and it would never be resident";
+            }
+        }
+    }
+}
+
+TEST_F(ClipWindowContainmentTest, TheMinimumDimensionIsTightAndOneSectorLessDoesNotCover) {
+    const SvoWorldConfig cfg = testWorld(512, 512, 512);
+    const float span = chunkSpanOf(cfg);
+
+    VistaManager vista;
+    ASSERT_TRUE(vista.initialize(cfg));
+
+    const uint32_t half     = kVistaHalfExtentUnits;
+    const uint32_t tooSmall = cascadeWindowMinDim(half) - 4;   // one sector narrower
+
+    // 8 was the first shipped value and 12 the second, and this is the assertion that
+    // neither could have worked: SOMEWHERE in a sweep of the camera a requested unit runs
+    // off the end of a window one sector narrower than the minimum. Note the origin is
+    // recomputed for the smaller dim -- the window is placed from its own size, so a
+    // narrower one is centred, not merely truncated.
+    bool everFailed = false;
+    for (int32_t step = 0; step < 64 && !everFailed; ++step) {
+        const float eye = 200.0f * span + (float)step * span + 0.5f * span;
+        vista.update(eye, eye, eye);
+
+        int32_t camCx = 0, camCy = 0, camCz = 0;
+        ASSERT_TRUE(vista.cameraChunk(camCx, camCy, camCz));
+
+        for (uint32_t lod = 0; lod < SVO_MAX_LODS && !everFailed; ++lod) {
+            if (!vista.live(lod) || vista.boxOf(lod).empty()) continue;
+
+            int32_t lo = 0, hi = 0;
+            requestedUnits(vista, lod, 0, lo, hi);
+            const int32_t origin = cascadeWindowOrigin(camCx, lod, tooSmall);
+            if (origin > lo || hi > origin + (int32_t)tooSmall) everFailed = true;
+        }
+    }
+    EXPECT_TRUE(everFailed)
+        << "a window " << tooSmall << " units wide covered every request, so "
+        << cascadeWindowMinDim(half) << " is over-sized and the constant should come down";
+}
+
+TEST_F(ClipWindowContainmentTest, TwelveUnitsCoverTheBoxAndNotTheHaloAroundIt) {
+    // THE REGRESSION THIS WHOLE CHANGE IS ABOUT, pinned in both directions. 12 was not an
+    // arbitrary wrong number: it covers what is DRAWN exactly, which is why the far field
+    // looked present and the streamer still reported thousands of units outside the
+    // window. The halo is what it never held.
+    const SvoWorldConfig cfg = testWorld(512, 512, 512);
+    const float span = chunkSpanOf(cfg);
+
+    VistaManager vista;
+    ASSERT_TRUE(vista.initialize(cfg));
+
+    uint32_t boxOutside = 0, haloOutside = 0;
+    for (int32_t step = 0; step < 64; ++step) {
+        const float eye = 200.0f * span + (float)step * span + 0.5f * span;
+        vista.update(eye, eye, eye);
+
+        int32_t camCx = 0, camCy = 0, camCz = 0;
+        ASSERT_TRUE(vista.cameraChunk(camCx, camCy, camCz));
+        const int32_t cam[3] = { camCx, camCy, camCz };
+
+        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            if (!vista.live(lod) || vista.boxOf(lod).empty()) continue;
+
+            for (int32_t axis = 0; axis < 3; ++axis) {
+                int32_t bLo = 0, bHi = 0, rLo = 0, rHi = 0;
+                vistaBoxUnits(vista, lod, axis, bLo, bHi);
+                requestedUnits(vista, lod, axis, rLo, rHi);
+
+                const int32_t o = cascadeWindowOrigin(cam[axis], lod, 12u);
+                if (o > bLo || bHi > o + 12) ++boxOutside;
+                if (o > rLo || rHi > o + 12) ++haloOutside;
+            }
+        }
+    }
+
+    EXPECT_EQ(boxOutside, 0u)
+        << "12 units failed to cover the drawn box itself, so the far field was missing "
+           "for a second reason and the halo is not the whole story";
+    EXPECT_GT(haloOutside, 0u)
+        << "12 units covered box and halo, so cascadeWindowMinDim() is over-sized";
+}
+
+TEST_F(ClipWindowContainmentTest, TheWindowOriginIsAlwaysOnASectorBoundary) {
+    // A decode writes an aligned 4x4x4 block of the torus. An origin off that boundary
+    // scatters one sector's chunks across the wrap and half of them land in whatever the
+    // opposite face was holding -- silently, because every index involved is still valid.
+    const uint32_t dim = cascadeWindowMinDim(kVistaHalfExtentUnits);
+
+    for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
+        for (int32_t cam = -600; cam <= 600; ++cam) {
+            const int32_t origin = cascadeWindowOrigin(cam, lod, dim);
+            EXPECT_EQ(origin % (int32_t)compute::svo::kClipSectorAlign, 0)
+                << "L" << lod << " camera chunk " << cam << " gave origin " << origin;
+        }
+    }
 }

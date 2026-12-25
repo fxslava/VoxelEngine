@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "compute/svo/offlineVoxelizer.h"
+#include "compute/svo/sectorBitstreamStore.h"
 #include "compute/svo/voxelLayer.h"
 #include "core/engineContext.h"
 
@@ -162,4 +163,55 @@ TEST(LayerStorageTest, TheRatioIsStoredOverRawAndSurvivesAnEmptyLayer) {
     const core::EngineContext::VoxelLayerStorageReport empty;
     EXPECT_FALSE(empty.known);
     EXPECT_FLOAT_EQ(empty.ratio(), 0.0f);
+}
+
+// ---------------------------------------------------------------------------------------
+// THE DUAL-PATH ROUTING DECISION, at the level it is actually made.
+//
+// A layer's storage mode is the ONE input that decides which of the two paths its density
+// takes, and three separate places read it: StreamingManager::resolveSector refuses a RAW
+// layer's sectors, VoxelLayerRegistry::anyStreamedCovers excludes it from the window's
+// authority, and VoxelLayerCache::initialize declines to allocate a bitstream cache for it.
+//
+// ⚠️ THOSE THREE MUST AGREE. A RAW layer the streamer skips while the window is still
+// called authoritative over it is a permanent hole: the sweep files no read, the composer
+// never runs, and every chunk of that layer waits forever for bytes nobody will fetch. So
+// what is asserted here is the routing table itself, and in particular the Inherit row --
+// the case where the store has not seen a container yet.
+// ---------------------------------------------------------------------------------------
+
+TEST(LayerStorageTest, TheStorageModeIsWhatRoutesALayerAndInheritRoutesAsCompressed) {
+    using compute::svo::SectorBitstreamStore;
+    using compute::svo::VoxelStorageMode;
+
+    compute::svo::BitstreamArena pool;
+    pool.initialize(compute::svo::VoxelLayer::inMemoryPoolConfig());
+
+    compute::svo::CascadeSectorSpace space;
+    ASSERT_TRUE(space.initialize(16, 16, 16));
+
+    SectorBitstreamStore store;
+    ASSERT_TRUE(store.initialize(&pool, &space));
+
+    // UNDECIDED IS NOT RAW. A store that has seen no container yet adopts a mode on its
+    // first put; routing it to path B on a guess would leave a compressed layer with no
+    // VRAM container cache and re-uploading on every fault, which is the slow-and-correct
+    // failure -- but routing it to path A is free to undo and is what the code does.
+    EXPECT_EQ(store.storageMode(), VoxelStorageMode::Inherit);
+    EXPECT_FALSE(store.storesRaw())
+        << "an undecided store claimed RAW storage, which would strip a layer that turns "
+           "out to be compressed of its bitstream cache";
+
+    store.setStorageMode(VoxelStorageMode::Compressed);
+    EXPECT_FALSE(store.storesRaw());
+
+    store.setStorageMode(VoxelStorageMode::Raw);
+    EXPECT_TRUE(store.storesRaw())
+        << "a RAW store did not declare itself, so the streamer would queue disk reads for "
+           "containers the device decode kernel cannot parse";
+
+    // Back to undecided, which is what setStorageMode(Inherit) means -- the .voxel header
+    // of a file written before the mode was recorded produces exactly this.
+    store.setStorageMode(VoxelStorageMode::Inherit);
+    EXPECT_FALSE(store.storesRaw());
 }

@@ -1,5 +1,6 @@
 #include "compute/svo/gpuBitstreamCache.h"
 
+#include "compute/svo/sectorSpace.h"   // sectorKeyIndex, for the debug snapshot only
 #include "core/logger.h"
 #include "core/profiler.h"
 
@@ -275,6 +276,52 @@ namespace compute::svo {
         return out;
     }
 
+    void GpuBitstreamCache::snapshotWindows(
+            std::vector<BitstreamWindowSnapshot>& outWindows,
+            std::vector<BitstreamSectorSnapshot>& outSectors) const {
+        outWindows.clear();
+        outSectors.clear();
+        if (!spatialReady()) return;
+
+        outWindows.reserve(m_cascades);
+
+        for (uint32_t lod = 0; lod < m_cascades; ++lod) {
+            const ToroidalTable& cube = m_cube[lod];
+
+            BitstreamWindowSnapshot window;
+            window.lod        = lod;
+            window.originSx   = cube.originX();
+            window.originSy   = cube.originY();
+            window.originSz   = cube.originZ();
+            window.dimSectors = cube.dimX();
+
+            // WALKED BY OCCUPANT, not by cell. A slot's occupant is the authority on which
+            // cell is in it; walking the window and asking find() would agree today and
+            // would quietly hide exactly the disagreement -- a slot holding a cell the
+            // window no longer covers -- that this view exists to make visible.
+            cube.forEachOccupied([&](uint32_t slot, uint64_t, int32_t sx, int32_t sy,
+                                     int32_t sz) {
+                const SectorEntry* entry = frontEntry(lod, slot);
+                if (!entry || !entry->valid) return;
+
+                BitstreamSectorSnapshot cell;
+                cell.lod  = lod;
+                cell.sx   = sx; cell.sy = sy; cell.sz = sz;
+                cell.key  = entry->key;
+                cell.sectorIndex = sectorKeyIndex(static_cast<uint32_t>(entry->key & 0xFFFFFFFFull));
+                cell.bytes  = entry->bytes;
+                cell.chunks = entry->chunks;
+
+                outSectors.push_back(cell);
+
+                ++window.populated;
+                window.bytes += entry->bytes;
+            });
+
+            outWindows.push_back(window);
+        }
+    }
+
     // ---- the spatial half -----------------------------------------------------------
 
     uint32_t GpuBitstreamCache::setSectorOrigin(uint32_t lod, int32_t ox, int32_t oy,
@@ -350,6 +397,7 @@ namespace compute::svo {
         entry.bytes     = record.bytes;
         entry.chunks    = record.chunks;
         entry.valid     = true;
+        entry.key       = key;
 
         // BOTH TABLES. A fresh allocation has the same offset in either address space --
         // only a RELOCATED entry differs between them -- so writing both keeps an

@@ -9,6 +9,13 @@
 namespace compute::svo {
     static constexpr uint32_t kSectorEdge = 4;
 
+    // The clipmap window snaps its origin and its dimension to this same number, and it
+    // has to spell it separately because this header includes coarsePageSpace.h. Tied
+    // here so the two cannot drift: an origin aligned to anything but a whole sector
+    // scatters a decode across the wrap.
+    static_assert(kSectorEdge == static_cast<uint32_t>(kClipSectorAlign),
+                  "the window's alignment IS the sector edge");
+
     static constexpr uint32_t kPagesPerSector = kSectorEdge * kSectorEdge * kSectorEdge;
 
     static_assert(kPagesPerSector == 64,

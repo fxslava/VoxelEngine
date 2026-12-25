@@ -17,6 +17,8 @@
 #include "input/inputManager.h"
 
 #include <cstdint>
+#include "editor/panels/toroidalCachePanel.h"
+
 #include <string>
 
 namespace editor {
@@ -49,6 +51,22 @@ namespace editor {
         // the timeline is ImDrawList from end to end and cannot be checked without a
         // window, so this is what lets a headless run at least DRAW it every frame.
         bool showProfiler = false;
+
+        // Opens the toroidal bitstream clipmap view at startup. Same reason as the
+        // profiler flag above: the panel and the boxes it feeds are only reachable through
+        // a menu, so without this nothing unattended can prove the pass is still in the
+        // graph or that the snapshot still walks. `--toroidal-slice` and
+        // `--toroidal-color` pick the modes by their combo names.
+        bool showToroidal = false;
+        ToroidalSliceMode toroidalSlice = ToroidalSliceMode::Volume;
+        ToroidalColorMode toroidalColor = ToroidalColorMode::Cascade;
+        int  toroidalLod = -1;
+
+        // The 2D memory inspector, same reasoning: a grid drawn entirely with ImDrawList
+        // cannot be checked without a window, so this at least makes an unattended run
+        // DRAW it every frame.
+        bool showToroidal2D = false;
+        Toroidal2DPlane toroidal2DPlane = Toroidal2DPlane::XZ;
 
         // Pin the headless camera to one pose instead of flying the route. The route's
         // furthest waypoint is (0,240,-800), which never asks for a cascade above L4, so
@@ -272,6 +290,11 @@ namespace editor {
         // Reads the panel's live Depth Test checkbox on top of whatever the last refresh
         // decided about position and colour.
         renderer::CursorBoxSettings cursorBoxForRenderer() const;
+
+        // Refreshes the toroidal snapshot (only while the panel is open) and turns it into
+        // world-space boxes. Non-const because taking the snapshot pushes it into the UI --
+        // the panel is the owner of what it displays, not a second copy in this class.
+        renderer::DebugBoxSettings toroidalBoxesForRenderer();
 
         // Re-asks every oracle about wherever the cursor now is and pushes the answer to
         // the panel and the viewport box. Cheap: it is one unit, not a walk.

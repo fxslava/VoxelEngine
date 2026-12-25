@@ -37,6 +37,8 @@ namespace rhi      { class graphicsDevice; }
 namespace renderer { class renderTargetManager; }
 
 namespace editor {
+    struct ToroidalCacheView;
+
     class EditorVoxelWorld {
     public:
         bool initializeCompute(core::EngineContext* context, core::AssetManager* assetManager);
@@ -78,6 +80,15 @@ namespace editor {
         void clearVoxelWorld(entt::registry& registry);
 
         void update(entt::registry& registry);
+
+        // THE BITSTREAM CLIPMAP, flattened for the debug panel. Returns false when there is
+        // no streamer, which the panel renders as "not streaming" rather than as an empty
+        // clipmap -- those are different answers.
+        //
+        // Only called while the panel is open: the walk is a few hundred cells and pure
+        // waste otherwise. The world placement travels WITH the snapshot so the panel can
+        // project a cell into world space without an engine pointer.
+        bool snapshotToroidalCache(ToroidalCacheView& out) const;
 
         void clearRocks();
 

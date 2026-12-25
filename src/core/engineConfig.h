@@ -63,9 +63,20 @@ namespace core {
     // with it the second path. What is left is sizing, which is a measurement question and
     // still an open one -- see docs/architecture/10-open-questions.md Q5.
     struct VoxelStreamingSettings {
-        // Chunks per axis in each cascade's window; rounded down to a multiple of 4. VRAM
-        // is cascades * dim^3 * 32 KiB, so 8 over eleven cascades is 176 MiB.
-        uint32_t pageCubeDim = 8;
+        // ⚠️ UNITS per axis in each cascade's window; rounded down to a multiple of 4 and
+        // RAISED to 16 if it is set lower -- see cascadeWindowMinDim(). Two values have
+        // been too small here and both read as a world with no far field:
+        //
+        //   8  under-covered the vista's BOX by two units on every axis, which put 95% of
+        //      coarse residency requests outside the window;
+        //   12 covered the box exactly and left no room for the MESHER'S HALO, the unit
+        //      either side that the boundary sample needs -- so the outermost ring of
+        //      every cascade fell outside on one face at every camera residue.
+        //
+        // VRAM is the sum over cascades of dim^3 * 32 KiB, with each cascade capped at its
+        // own world extent -- so 16 over eleven cascades of a 128-chunk world is ~540 MiB
+        // against 12's ~244, not the 1408 MiB a uniform cube would cost.
+        uint32_t pageCubeDim = 16;
 
         uint32_t bitstreamCacheMB = 128;
 

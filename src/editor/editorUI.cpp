@@ -260,6 +260,8 @@ namespace editor {
         if (showBitstreamCache)   drawBitstreamCache();
         if (showCameraPanel)      cameraPanel.draw(&showCameraPanel);
         if (showPickerPanel)      pickerPanel.draw(&showPickerPanel);
+        toroidalPanel.render();
+        toroidal2d.render();
         if (showProfiler)         profilerPanel.draw(&showProfiler);
         if (showDemoWindow)       ImGui::ShowDemoWindow(&showDemoWindow);
 
@@ -452,6 +454,8 @@ namespace editor {
             ImGui::MenuItem("Density Cache", nullptr, &showDensityCache);
 
             ImGui::MenuItem("Bitstream Cache (L2)", nullptr, &showBitstreamCache);
+            ImGui::MenuItem("Toroidal Bitstream Cache", nullptr, toroidalPanel.openFlag());
+            ImGui::MenuItem("Toroidal 2D Inspector", nullptr, toroidal2d.openFlag());
             ImGui::Separator();
             ImGui::MenuItem("Performance Profiler", nullptr, &showProfiler);
             ImGui::Separator();

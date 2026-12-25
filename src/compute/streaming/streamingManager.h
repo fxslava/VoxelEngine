@@ -2,6 +2,7 @@
 
 #include "compute/cudaManager.h"
 #include "compute/streaming/packetIoThread.h"
+#include "compute/streaming/sectorStreamKeys.h"
 #include "compute/streaming/toroidalTable.h"
 #include "compute/svo/sectorCodec.h"
 #include "compute/svo/sectorSpace.h"
@@ -10,6 +11,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <unordered_set>
 #include <deque>
 #include <mutex>
 #include <string>
@@ -25,9 +27,22 @@ namespace compute::streaming {
     struct StreamingManagerConfig {
         uint32_t cascades = compute::svo::SVO_MAX_LODS;
 
-        // In CHUNKS per axis at each cascade, rounded down to a multiple of kSectorEdge.
-        // See ToroidalPageCacheConfig for what this costs.
-        uint32_t pageCubeDim = 8;
+        // In UNITS per axis at each cascade, rounded down to a multiple of kSectorEdge and
+        // raised to cascadeWindowMinDim(windowHalfExtentUnits) if it is under it. See
+        // ToroidalPageCacheConfig for what it costs, and why 8 and then 12 were not enough.
+        uint32_t pageCubeDim = compute::svo::cascadeWindowMinDim(
+                                   compute::svo::kClipHalfExtentUnits);
+
+        // ⚠️ THE HALF-EXTENT THE VISTA DRAWS WITH, AND IT SIZES THE WINDOW WITHOUT PLACING
+        // IT. The window has to CONTAIN the box the traversal asks about plus the mesher's
+        // halo around it, which is what cascadeWindowMinDim() computes from this number.
+        // Where the window sits is a separate question with a separate answer -- see
+        // cascadeWindowOrigin(), which never sees this.
+        uint32_t windowHalfExtentUnits = compute::svo::kClipHalfExtentUnits;
+
+        // The world in CHUNKS, so a cascade whose world is a few units across is not given
+        // a full cube. 0 leaves every cascade at pageCubeDim.
+        uint32_t worldGridX = 0, worldGridY = 0, worldGridZ = 0;
 
         size_t bitstreamBytes = 128ull * 1024 * 1024;
 
@@ -80,6 +95,12 @@ namespace compute::streaming {
         // Completions held over because the pinned staging ring was full. Never dropped.
         uint64_t stagingDeferrals = 0;
 
+        // Containers that reached the decode declaring themselves RAW. Path B is supposed
+        // to have caught these at resolveSector(), so this reading anything but 0 means a
+        // layer's declared storage mode disagrees with the bytes in its own containers --
+        // the decode still succeeds on the host path, but the routing is lying somewhere.
+        uint64_t rawContainersBypassed = 0;
+
         uint64_t originShifts = 0;
 
         uint32_t dirtySectors = 0;
@@ -87,6 +108,71 @@ namespace compute::streaming {
         uint32_t pendingDecodes = 0;
 
         int32_t cameraChunk[3] = { 0, 0, 0 };
+    };
+
+    // ---- what a debug view reads ----------------------------------------------------
+    //
+    // ONE CELL OF THE STREAMING WINDOW, MERGED ACROSS BOTH CLIPMAPS.
+    //
+    // ⚠️ `hasContainer` IS NOT "HAS THIS SECTOR BEEN STREAMED IN", AND READING IT AS THAT
+    // IS WHY A HEALTHY WINDOW CAN LOOK EMPTY. The compressed container is a CACHE of the
+    // bytes a decode read, and it is absent for three reasons that say nothing whatever
+    // about whether the density is resident:
+    //
+    //   * the pinned staging ring was full when the decode ran, so decodeSector() fed the
+    //     decoder the host pointer and bound nothing (this is stagingDeferrals, and at
+    //     ~850 KiB a container a 32 MiB ring holds under forty of them);
+    //   * the container was RAW, which has no VRAM path at all by construction;
+    //   * the ring's bump allocator lapped the region, which is its ONLY reclaim policy --
+    //     128 MiB against every cascade's window is heavily oversubscribed, so this is the
+    //     steady state rather than an error.
+    //
+    // `residentChunks` is the answer to "is the density there": one bit per chunk of the
+    // sector, set when that page is in the decoded cube right now. `occupancy` is what the
+    // BAKE wrote -- a sparse sector legitimately has bits clear in both, and a cell with
+    // occupancy 0 that is `answered` is a sector proved absent rather than one still owed.
+    struct StreamingCellSnapshot {
+        uint32_t lod = 0;
+
+        // SECTOR coordinates at this cascade. Multiply by kSectorEdge for units, and again
+        // by (1 << lod) for LOD0 chunks.
+        int32_t sx = 0, sy = 0, sz = 0;
+
+        // The sweep has dealt with this cell: decoded it, or proved the bake never wrote
+        // it. A cell inside the window that is NOT answered is the only thing here that
+        // means "streaming still owes you this".
+        bool answered = false;
+
+        bool hasContainer = false;
+
+        uint64_t occupancy      = 0;   // chunks the bake wrote, 1 bit per sector slot
+        uint64_t residentChunks = 0;   // chunks decoded into the page cube right now
+
+        // The ring's record, when it still has one. All zero when it does not.
+        uint64_t key         = 0;
+        uint32_t sectorIndex = 0;
+        size_t   bytes       = 0;
+        uint32_t chunks      = 0;
+    };
+
+    struct StreamingWindowSnapshot {
+        uint32_t lod = 0;
+
+        // The PAGE cube's window, in sectors -- the authority on what is being streamed.
+        // The bitstream cube mirrors it at one shared dimension, so on a cascade whose
+        // world is narrow the two are not the same width and only this one is the truth.
+        int32_t  originSx = 0, originSy = 0, originSz = 0;
+        uint32_t dimSectors = 0;
+
+        uint32_t cells         = 0;   // cells in the window
+        uint32_t answered      = 0;   // ... the sweep has dealt with
+        uint32_t resident      = 0;   // ... with at least one chunk decoded
+        uint32_t withContainer = 0;   // ... whose compressed bytes are still in the ring
+
+        uint32_t residentChunks = 0;  // pages decoded across the whole window
+        uint32_t bakedChunks    = 0;  // pages the bake wrote across the whole window
+
+        size_t bytes = 0;
     };
 
     // THE ONE OWNER OF DISK I/O, BITSTREAM UPLOAD AND DECODE.
@@ -123,9 +209,11 @@ namespace compute::streaming {
         // record and one wait; no host synchronisation on either side.
         void fenceInto(CUstream consumer);
 
-        // Where the window wants to be, in LOD0 CHUNK coordinates. Cascade `lod` derives
-        // its own centre by shifting right, which is what makes the eleven cubes nested
-        // rather than independent.
+        // Where the window wants to be, in LOD0 CHUNK coordinates. Every cascade places its
+        // own window from this through cascadeWindowOrigin(), symmetrically about the
+        // camera in its own unit space -- so the eleven cubes nest concentrically, and a
+        // cascade's margin is the same on the face the camera is walking toward as on the
+        // one behind it.
         void setCameraChunk(int32_t cx, int32_t cy, int32_t cz);
 
         // One tick of the streamer. Drains completions, queues decodes, sweeps the dirty
@@ -143,6 +231,41 @@ namespace compute::streaming {
         const compute::svo::ToroidalPageCache& pages() const { return m_pages; }
 
         const compute::svo::GpuBitstreamCache& bitstreams() const { return m_bitstreams; }
+
+        // THE BITSTREAM WINDOW, COPIED OUT, for the debug view. Deliberately NOT the
+        // decoded page cache: those are two different clipmaps over the same world -- the
+        // page cube holds 32 KiB uncompressed pages addressed by unit, this one holds
+        // variable-length containers addressed by SECTOR -- and a view that mixed them
+        // could not say which of the two was misaligned.
+        //
+        // Costs nothing when nobody calls it, and the caller (a panel that may be closed)
+        // is the only thing that knows whether it is worth taking. See
+        // GpuBitstreamCache::snapshotWindows for the threading.
+        void snapshotBitstreamWindows(
+                std::vector<compute::svo::BitstreamWindowSnapshot>& outWindows,
+                std::vector<compute::svo::BitstreamSectorSnapshot>& outSectors) const {
+            m_bitstreams.snapshotWindows(outWindows, outSectors);
+        }
+
+        // BOTH CLIPMAPS, MERGED, AND THIS IS THE ONE A VIEW SHOULD ASK.
+        //
+        // The call above answers only "what is still in the compressed ring", which is a
+        // cache and drops entries for reasons unrelated to residency -- see
+        // StreamingCellSnapshot. A panel that painted that answer as "streamed in" would
+        // report a window as empty while every page in it was resident and drawing, and
+        // send someone looking for a loop bug in the sweep.
+        //
+        // Walks the PAGE cube's sector window cell by cell and folds the ring's record in
+        // where there is one, so every cell is reported with the reason it looks the way it
+        // does. O(cascades * dim^3 * 64) and taken only while a panel is open.
+        void snapshotStreamingWindows(std::vector<StreamingWindowSnapshot>& outWindows,
+                                      std::vector<StreamingCellSnapshot>& outCells) const;
+
+        // Where the window WANTS to be, so a view can draw the camera cell the eleven
+        // origins are supposed to be derived from. In LOD0 chunks.
+        void cameraChunk(int32_t& cx, int32_t& cy, int32_t& cz) const {
+            cx = m_cameraChunk[0]; cy = m_cameraChunk[1]; cz = m_cameraChunk[2];
+        }
 
         // Drop every binding and start the window again. For a re-bake or a layer added or
         // removed: the cubes hold decoded output, and output whose source changed is wrong
@@ -282,23 +405,49 @@ namespace compute::streaming {
         std::deque<PendingDecode> m_pending;
         std::vector<IoCompletion> m_completions;
 
+        // SECTORS WHOSE BYTES HAVE LANDED AND WHOSE DECODE HAS NOT RUN YET, one set per
+        // cascade, keyed by the sector cell.
+        //
+        // ⚠️ WITHOUT THIS THE SWEEP RE-READS THEM. A cell is marked answered in the sector
+        // cube by claimSector(), which runs at DECODE time -- so between the read
+        // completing and the decode being serviced the cell is still a hole, and
+        // m_io.isInFlight() is already false because the read finished. The sweep then
+        // files a second ticket for bytes that are already sitting in m_pending. It is
+        // invisible in every counter except readsSubmitted, which simply reads high.
+        //
+        // It bites exactly when the decode budget is the bottleneck, which is a cold
+        // window: the sectors arrive over a few ticks at maxSubmitsPerTick and drain at
+        // maxDecodesPerTick, so the backlog is re-proposed on every tick until it clears.
+        // Measured on voxelized_rebake.scene: 330 reads submitted for a 270-sector window.
+        std::vector<std::unordered_set<uint64_t>> m_awaitingDecode;
+
         // Occupancy is carried in the container HEADER, which after the upload lives only
         // in VRAM. Keeping it here is what lets a sector be re-decoded out of the bitstream
         // ring with no disk read: the cube says the bytes are there, and this says which
         // 64 destinations they are for.
         std::vector<ToroidalTable> m_occupancyCube;
         std::vector<uint64_t>      m_occupancy;
-        uint32_t m_occupancySlots = 0;
+
+        // One flat run per cascade, because the cubes are not the same size any more.
+        std::vector<uint32_t> m_occupancyBase;
 
         std::vector<uint32_t> m_claimScratch;
 
-        // Dirty cells collected by the sweep, ordered nearest-first before submission.
+        // THE ADDITION QUEUE. One record per cell the sweep found unanswered, in the order
+        // the sweep found them; `m_additionKeys` is what ORDERS them, and it is the only
+        // thing that does -- see sectorStreamKeys.h.
         struct DirtyCell {
             uint32_t lod = 0;
             int32_t  sx = 0, sy = 0, sz = 0;
-            int32_t  distance = 0;
         };
         std::vector<DirtyCell> m_dirty;
+
+        // makeAdditionKey(lod, sectorDistance(...), index into m_dirty), sorted ascending by
+        // one radix pass. The payload is an INDEX rather than the cell, because a cell is
+        // four numbers and the payload field is 32 bits -- so this is the one array that is
+        // permuted and m_dirty is only ever read through it.
+        std::vector<uint64_t> m_additionKeys;
+        std::vector<uint64_t> m_keyScratch;
 
         int32_t m_cameraChunk[3] = { 0, 0, 0 };
         bool    m_windowDirty = true;

@@ -69,6 +69,7 @@ namespace editor {
 
         void setGridSettings(const renderer::GridSettings& settings) { gridSettings = settings; }
         void setCursorBox(const renderer::CursorBoxSettings& settings) { cursorBox = settings; }
+        void setDebugBoxes(renderer::DebugBoxSettings settings) { debugBoxes = std::move(settings); }
 
         // Asks the probe pass for one texel of GBuffer_WorldPos. Stays set until replaced:
         // the pass serves each id exactly once and ignores it thereafter, so leaving the
@@ -131,6 +132,7 @@ namespace editor {
 
         renderer::GridSettings gridSettings;
         renderer::CursorBoxSettings cursorBox;
+        renderer::DebugBoxSettings debugBoxes;
         renderer::WorldPosProbeRequest worldPosProbe;
         renderer::ViewportRenderMode viewMode = renderer::ViewportRenderMode::Lit;
         DirectX::XMMATRIX viewMatrix = DirectX::XMMatrixIdentity();

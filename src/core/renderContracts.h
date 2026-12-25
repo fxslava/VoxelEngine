@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <vector>
 
 namespace renderer {
     enum class ViewportRenderMode : uint32_t {
@@ -216,9 +217,69 @@ namespace renderer {
         DirectX::XMFLOAT4 params;
     };
 
+    // ---- BATCHED DEBUG BOXES -------------------------------------------------------
+    //
+    // CursorBoxPass draws ONE box from a constant buffer, which is right for a cursor and
+    // useless for a clipmap: eleven nested windows plus every populated cell inside them is
+    // a few hundred boxes that all have to be on screen at once to be comparable. This is
+    // the same twelve-edge stroking, instanced, with the geometry in an array.
+    //
+    // The cap is a cbuffer, not a taste: 1024 boxes at 48 bytes is 48 KiB against D3D12's
+    // 64 KiB constant buffer limit. A view that needs more should become a structured
+    // buffer, not a bigger array.
+    inline constexpr uint32_t kMaxDebugBoxes = 1024;
+
+    inline constexpr uint32_t kDebugBoxFloat4s = 3;   // min, max, colour
+
+    struct alignas(256) DebugBoxData {
+        DirectX::XMMATRIX viewProj;
+
+        // x = half stroke width in pixels, y/z = viewport size, w = unused.
+        DirectX::XMFLOAT4 params;
+
+        // x = wireframe boxes, starting at 0.
+        // y = solid boxes, starting AT x -- one array, two draws, so a cell can be stroked
+        //     and filled without being uploaded twice.
+        DirectX::XMFLOAT4 counts;
+
+        DirectX::XMFLOAT4 boxes[kMaxDebugBoxes * kDebugBoxFloat4s];
+    };
+
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
+
+    // One box as the editor names it. World space already -- projecting a toroidal cell
+    // into world is the caller's job and the one piece of arithmetic in this whole view
+    // that can be wrong in a way that still looks plausible, so it is done once, in
+    // editor code, next to the world config it needs.
+    struct DebugBox {
+        DirectX::XMFLOAT3 min{ 0.0f, 0.0f, 0.0f };
+        DirectX::XMFLOAT3 max{ 0.0f, 0.0f, 0.0f };
+        DirectX::XMFLOAT4 color{ 1.0f, 1.0f, 1.0f, 1.0f };
+    };
+
+    // What the editor asks for; DebugBoxData is what the shader reads. Kept apart for the
+    // same reason the grid and the cursor keep the two apart.
+    struct DebugBoxSettings {
+        bool enabled = false;
+
+        // Stroked outlines -- the window bounds. Drawn thick, always on top of the fills.
+        std::vector<DebugBox> wireframe;
+
+        // Semi-transparent fills -- the populated cells. Alpha comes from each box's own
+        // colour, so a colour mode can fade by size or by age without a second uniform.
+        std::vector<DebugBox> solid;
+
+        float thickness = 2.0f;
+
+        // Depth-tested, the scene occludes what is behind it and the boxes read as sitting
+        // IN the world. Off, the whole clipmap is painted over everything -- which is what
+        // you want when the question is "where is the window", not "what is in front".
+        bool depthTest = true;
+
+        bool empty() const { return wireframe.empty() && solid.empty(); }
+    };
 
     struct GridSettings {
         bool enabled = true;

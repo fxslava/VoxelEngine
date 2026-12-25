@@ -1757,6 +1757,8 @@ namespace compute::render {
                  result.tNear, result.tFar, result.chunksCrossed, result.chunks.size(),
                  m_geometry.hasAstProbe() ? "bound" : "ABSENT (csgPrims will read 0)");
 
+        LOG_INFO("[RayPick] {}", svo::cascadeFlagLegend());
+
         uint32_t lines = 0;
         for (const svo::RayPickChunkReport& report : result.chunks) {
             // Silent chunks are the bulk of any ray. Printing only the ones some oracle

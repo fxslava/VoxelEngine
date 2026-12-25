@@ -8,6 +8,8 @@
 #include "editor/panels/pickerPanel.h"
 #include "editor/panels/profilerPanel.h"
 #include "editor/panels/sceneHierarchy.h"
+#include "editor/panels/toroidal2dInspector.h"
+#include "editor/panels/toroidalCachePanel.h"
 #include "editor/panels/viewportPanel.h"
 #include "editor/treemapLayout.h"
 
@@ -62,6 +64,31 @@ namespace editor {
         }
 
         void setPickCursor(const PickCursorReadout& readout) { pickerPanel.setCursor(readout); }
+
+        // ---- the toroidal clipmap view --------------------------------------------
+        //
+        // PUSH the snapshot, PULL the settings -- the panel holds no streaming manager and
+        // no world config, the same as every other panel here. The shell asks
+        // wantsToroidalSnapshot() first so a closed window costs nothing at all.
+        // EITHER view needs the snapshot; both read the same one, so it is taken once.
+        bool wantsToroidalSnapshot() const {
+            return toroidalPanel.wantsSnapshot() || toroidal2d.wantsSnapshot();
+        }
+
+        void setToroidalCacheView(ToroidalCacheView view) {
+            toroidalPanel.setView(std::move(view));
+
+            // The 2D inspector BORROWS the panel's copy rather than taking its own: two
+            // debug views of one table that could be a frame apart is worse than either
+            // being wrong. Re-pointed every push because the vector behind it moves.
+            toroidal2d.setView(&toroidalPanel.view());
+        }
+
+        const ToroidalCacheView& toroidalCacheView() const { return toroidalPanel.view(); }
+
+        const ToroidalCacheSettings& toroidalCacheSettings() const {
+            return toroidalPanel.state();
+        }
 
         bool pickCursorDepthTest() const { return pickerPanel.cursorDepthTest(); }
 
@@ -148,6 +175,17 @@ namespace editor {
 
         void openProfiler() { showProfiler = true; }
 
+        // For --toroidal-debug. The panel owns its own settings; this reaches in only to
+        // set the ones a command line can name, which is the same thing a click would do.
+        void openToroidalCache(ToroidalSliceMode slice, ToroidalColorMode color, int lod) {
+            toroidalPanel.open(slice, color, lod);
+        }
+
+        void openToroidal2D(uint32_t lod, Toroidal2DPlane plane) {
+            toroidal2d.open(lod, plane);
+            toroidal2d.setView(&toroidalPanel.view());
+        }
+
     private:
         void applyTheme();
         void drawDockHost();
@@ -220,6 +258,8 @@ namespace editor {
         CameraPanel    cameraPanel;
         PickerPanel    pickerPanel;
         ProfilerPanel  profilerPanel;
+        ToroidalCachePanel toroidalPanel;
+        Toroidal2DInspector toroidal2d;
         SceneHierarchy sceneHierarchy;
         ViewportPanel  viewportPanel;
 

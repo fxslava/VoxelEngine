@@ -82,3 +82,40 @@ __global__ void bake_local_to_global_kernel(
         surf2Dwrite(localH, globalCanvas, (int)(x * sizeof(float)), (int)z);
     }
 }
+
+// ---- THE BATCHED RESIDENCY UNPACK ---------------------------------------------------
+//
+// ONE LAUNCH FOR A WHOLE FRAME'S RESIDENCY GRANTS, replacing one cuMemcpyDtoDAsync per
+// granted page. The streamed pagers do not decode anything -- a grant is a 32 KiB copy out
+// of the toroidal window into an SVO arena slot -- and issuing those one at a time spends
+// the driver's per-launch overhead on every neighbour of every chunk in the batch. At the
+// shipping batch size that is up to 64 chunks x 11 neighbours of launch overhead for
+// 22 MiB of copying that the hardware finishes in microseconds.
+//
+// ONE BLOCK PER PAGE, vectorised to uint4. A page is SVO_PAGE_VOXELS (32768 B) = 2048
+// uint4, so a 256-thread block moves it in eight coalesced iterations. Both ends are
+// 32 KiB-strided allocations out of cuMemAlloc pools, so the 16-byte alignment uint4
+// requires is guaranteed by construction rather than assumed.
+//
+// The pairs are DEVICE POINTERS resolved on the host. Deliberately: the window's addressing
+// is toroidal and the arena's is a ledger, and neither is something a kernel should be
+// taught to walk -- see ToroidalPageCache::findChunk, which is where a pair comes from.
+struct alignas(16) PageCopyPair {
+    const uint8_t* src;
+    uint8_t*       dst;
+};
+
+extern "C" __global__ void copy_pages_batched_kernel(
+    const PageCopyPair* pairs,
+    uint32_t pairCount,
+    uint32_t pageBytes)
+{
+    const uint32_t i = blockIdx.x;
+    if (i >= pairCount) return;
+
+    const uint4* src = reinterpret_cast<const uint4*>(pairs[i].src);
+    uint4*       dst = reinterpret_cast<uint4*>(pairs[i].dst);
+
+    const uint32_t vectors = pageBytes >> 4;
+    for (uint32_t k = threadIdx.x; k < vectors; k += blockDim.x) dst[k] = src[k];
+}

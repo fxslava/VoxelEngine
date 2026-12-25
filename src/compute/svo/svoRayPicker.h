@@ -354,6 +354,15 @@ namespace compute::svo {
     // Shared so the panel and the log can never drift into two vocabularies.
     std::string formatCascades(const RayPickChunkReport& report);
 
+    // ONE LINE THAT SAYS WHAT formatCascades() JUST PRINTED. It is not decoration: the
+    // flags are five unlabelled characters, and two of them read as their own opposite to
+    // anyone who has not opened this file. `e` is a POSITIVE measurement -- the mesher ran
+    // and found no surface -- not "unknown" and not "missing"; `o` says the unit is INSIDE
+    // the vista's drawn set, so `[---eo]` is a healthy chunk of air, not a fault. That
+    // exact string has been read as "empty and outside the window" and filed as a
+    // streaming bug.
+    const char* cascadeFlagLegend();
+
     struct RayPickResult {
         PickRay ray;
 

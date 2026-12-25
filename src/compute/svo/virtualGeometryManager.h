@@ -235,6 +235,26 @@ namespace compute::svo {
         uint64_t residencyAcquires = 0;
         uint64_t residencyRefusals = 0;
 
+        // ---- what the batched residency dispatch collapsed --------------------------
+        //
+        // `residencyPagesCopied` is the frame's granted pages and `residencyDispatches` is
+        // the number of kernel launches that moved them. The ratio IS the optimisation:
+        // one launch for the whole frame instead of one cuMemcpyDtoDAsync per grant.
+        // A dispatch count that tracks the page count means something is falling through
+        // to the immediate path -- the composer, most likely.
+        uint64_t residencyPagesCopied = 0;
+        uint64_t residencyDispatches  = 0;
+
+        // Table uploads the frame issued, against the grants that dirtied them. Each pager
+        // used to flush per grant; now it is at most one per cascade touched.
+        uint64_t residencyTableFlushes = 0;
+
+        // Grants the window could not answer and the composer had to, which is path B and
+        // the unbaked world. These are NOT batched -- a CSG evaluation needs a stream --
+        // so in a fully baked scene this should be 0 and a number that climbs here is the
+        // per-frame CSG cost coming back.
+        uint64_t residencyComposed = 0;
+
         // Chunks that entered a Phase 4 batch. Every eviction is one half of a committed
         // operation, so chunksEvicted <= batchedChunks is an invariant and not a tendency.
         uint64_t batchedChunks = 0;
@@ -463,7 +483,53 @@ namespace compute::svo {
 
         void buildDensityNeeded();
 
+        // ---- THE DEFERRED RESIDENCY BATCH ---------------------------------------------
+        //
+        // Phase 3 grants residency for every chunk in the batch AND for the ten-unit halo
+        // around each of them, which at the shipping batch size is up to 704 grants in one
+        // frame. On the streamed path a grant is not a decode -- it is a 32 KiB copy out of
+        // the toroidal window and one page-table entry -- so issuing them as they are
+        // decided spends a driver launch and a table upload per grant on work the hardware
+        // finishes in microseconds.
+        //
+        // So nothing is issued during the commit loop. Grants accumulate here, GROUPED BY
+        // OPERATION AND BY CASCADE, and dispatchResidencyBatch() issues each group once:
+        //
+        //   Unpack   -- the window copy. One HtoD of the pair array, one launch of
+        //               copy_pages_batched_kernel for every cascade at once (a page is
+        //               32 KiB whatever cascade it belongs to, and both ends are absolute
+        //               device pointers, so there is nothing to split on).
+        //   Table    -- one flushTableToGPU plus one flushCoarseTableToGPU per cascade
+        //               touched, in place of one per grant. The dirty range is per cascade
+        //               and unions across the batch, so this is a pure collapse.
+        //   Compose  -- the CSG path. NOT batched: it needs a stream and it is per chunk.
+        //               Collected so it runs after the unpacks rather than interleaved,
+        //               and counted so a baked scene that starts paying for it is visible.
+        //
+        // ⚠️ ORDERING IS THE WHOLE CORRECTNESS ARGUMENT. Between a grant and the dispatch
+        // the page table names a page whose bytes are still the previous occupant's. The
+        // dispatch runs at the end of applyOperations(), on m_stream, which is the same
+        // stream Phase 4 meshes on and is ordered ahead of it -- so no consumer can observe
+        // the gap. Anything that wants to read a page SOONER than that must use the
+        // immediate makeResident() instead; probeUnit() does exactly that.
+        // THE HALO gatherResidencyNeighbourhood() ASKS FOR: the 2x2x2 corner block plus the
+        // three low faces. It sizes the batch's worst case, so it is spelled once here and
+        // the gather is asserted against it rather than the two drifting apart.
+        static constexpr uint32_t kResidencyNeighbours = 11;
+
+        struct ResidencyGrant {
+            DeferredPageCopy copy;
+            uint32_t         lod = 0;
+        };
+
         bool fillResidency(const BatchChunk& chunk);
+
+        // Issue everything accumulated, then clear it. Safe to call with nothing pending.
+        void dispatchResidencyBatch();
+
+        bool ensureResidencyBatchCapacity(uint32_t pairs);
+
+        void releaseResidencyBatch();
 
         void gatherResidencyNeighbourhood(const BatchChunk& chunk,
                                           std::vector<std::array<int32_t, 3>>& out) const;
@@ -669,6 +735,27 @@ namespace compute::svo {
         };
         std::vector<VisibleUnit> m_visibleScratch;
         std::vector<std::array<int32_t, 3>> m_residencyScratch;
+
+        // The deferred batch. `m_residencyGrants` is the accumulation; the two buffers are
+        // the pinned staging and the device array copy_pages_batched_kernel reads.
+        std::vector<ResidencyGrant> m_residencyGrants;
+
+        // Chunks the window could not answer, held for the composer pass after the
+        // unpacks. Coordinates rather than keys, because makeResident() takes coordinates.
+        std::vector<std::array<int32_t, 3>> m_residencyComposePending;
+
+        // One bit per cascade whose page table this frame dirtied. Bit 0 is LOD0's fine
+        // table; bits 1.. are the coarse cascades'.
+        uint32_t m_residencyTablesDirty = 0;
+
+        // Resolved once at bring-up. Null means the deployed svo.ptx predates the kernel,
+        // which the dispatch survives by copying one page at a time -- see the note where
+        // it is resolved for why it must never be looked up by name at the call site.
+        CUfunction m_kCopyPagesBatched = nullptr;
+
+        void*       m_pinnedResidencyPairs = nullptr;
+        CUdeviceptr m_dResidencyPairs      = 0;
+        uint32_t    m_residencyPairCapacity = 0;
 
         std::unordered_map<uint32_t, render::PendingResolution> m_publishing;
         std::vector<uint32_t>                                  m_publishOrder;

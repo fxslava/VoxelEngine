@@ -19,14 +19,9 @@ namespace compute::streaming {
     using compute::svo::VoxelLayerRegistry;
 
     namespace {
-        // A cascade's window centre in that cascade's own units. LOD0 counts chunks, LOD n
-        // counts groups of 2^n chunks -- which is what makes the eleven cubes nested rather
-        // than eleven independent windows over the same chunks.
-        // floorDiv, not a shift: a right shift of a negative is arithmetic here but the
-        // intent is floor division, and packetSpace.h already states it once.
-        int32_t unitOf(int32_t chunk, uint32_t lod) {
-            return floorDiv(chunk, 1 << lod);
-        }
+        // The window's placement rule lives in coarsePageSpace.h beside the vista's, so
+        // that the SIZE relating them can be stated once -- see cascadeWindowOrigin() for
+        // why the placement itself deliberately shares nothing with the box.
 
         uint64_t packSectorRef(uint64_t layerUuid, uint32_t lod, uint32_t sectorIndex) {
             return (layerUuid * 1099511628211ull)
@@ -187,9 +182,27 @@ namespace compute::streaming {
         }
         CUDA_CHECK(cuEventCreate(&m_fence, CU_EVENT_DISABLE_TIMING));
 
+        // ⚠️ THE WINDOW MUST CONTAIN THE BOX THE VISTA DRAWS, and a dimension under
+        // cascadeWindowMinDim() cannot: the box is up to 2*half+4 units wide and this cube
+        // is what holds it. Under-covering is invisible at runtime -- every uncovered unit
+        // reads as an ordinary hole -- so it is caught here instead of measured later.
+        const uint32_t minDim =
+            compute::svo::cascadeWindowMinDim(m_config.windowHalfExtentUnits);
+        if (m_config.pageCubeDim < minDim) {
+            LOG_WARN("[StreamingManager] pageCubeDim {} is under the {} a half-extent of {} "
+                     "units needs; raising it. At {} the outermost ring of every cascade -- "
+                     "which IS the far field -- would never be resident.",
+                     m_config.pageCubeDim, minDim, m_config.windowHalfExtentUnits,
+                     m_config.pageCubeDim);
+            m_config.pageCubeDim = minDim;
+        }
+
         compute::svo::ToroidalPageCacheConfig pageConfig;
         pageConfig.cascades    = m_cascades;
-        pageConfig.pageCubeDim = config.pageCubeDim;
+        pageConfig.pageCubeDim = m_config.pageCubeDim;
+        pageConfig.worldGridX  = m_config.worldGridX;
+        pageConfig.worldGridY  = m_config.worldGridY;
+        pageConfig.worldGridZ  = m_config.worldGridZ;
         if (!m_pages.initialize(cuda, pageConfig)) {
             destroy();
             return false;
@@ -198,8 +211,11 @@ namespace compute::streaming {
         compute::svo::GpuBitstreamCacheConfig bitstreamConfig;
         bitstreamConfig.bytes    = config.bitstreamBytes;
         bitstreamConfig.cascades = m_cascades;
+        // The WIDEST cascade, because one number sizes all eleven of its cubes and a cube
+        // narrower than the page cube it mirrors would drop bindings the pages still hold.
+        // Its cubes are indices, not storage, so over-sizing the shallow ones is free.
         bitstreamConfig.sectorCubeDim =
-            std::max<uint32_t>(1u, m_pages.pageCubeDim() / kSectorEdge);
+            std::max<uint32_t>(1u, m_pages.maxPageCubeDim() / kSectorEdge);
         bitstreamConfig.compactionBudgetBytes = config.compactionBudgetBytes;
 
         if (!m_bitstreams.initialize(cuda, bitstreamConfig)) {
@@ -240,18 +256,29 @@ namespace compute::streaming {
             return false;
         }
 
-        const uint32_t sectorDim = std::max<uint32_t>(1u, m_pages.pageCubeDim() / kSectorEdge);
-        m_occupancySlots = sectorDim * sectorDim * sectorDim;
+        // THE OCCUPANCY MIRROR FOLLOWS THE PAGE CUBE, cascade by cascade. Sizing it off one
+        // shared dimension when the page cubes are not one size is how the two get shifted
+        // apart, and a mirror one cascade wide of the truth serves another cascade's mask.
         m_occupancyCube.resize(m_cascades);
-        for (uint32_t lod = 0; lod < m_cascades; ++lod) {
-            m_occupancyCube[lod].initialize(sectorDim, sectorDim, sectorDim);
-        }
-        m_occupancy.assign((size_t)m_cascades * m_occupancySlots, 0ull);
+        m_occupancyBase.assign(m_cascades, 0u);
+        m_awaitingDecode.assign(m_cascades, {});
 
-        LOG_INFO("[StreamingManager] Ready: {} cascade(s), {}^3-chunk window each, "
+        size_t occupancySlots = 0;
+        for (uint32_t lod = 0; lod < m_cascades; ++lod) {
+            const uint32_t sectorDim =
+                std::max<uint32_t>(1u, m_pages.pageCubeDim(lod) / kSectorEdge);
+
+            m_occupancyCube[lod].initialize(sectorDim, sectorDim, sectorDim);
+            m_occupancyBase[lod] = static_cast<uint32_t>(occupancySlots);
+            occupancySlots += (size_t)sectorDim * sectorDim * sectorDim;
+        }
+        m_occupancy.assign(occupancySlots, 0ull);
+
+        LOG_INFO("[StreamingManager] Ready: {} cascade(s), windows up to {}^3 units centred "
+                 "on the camera, holding a half-extent of {} plus the mesher's halo, "
                  "{:.1f} MiB decoded + {:.1f} MiB compressed, {} I/O thread(s). Disk, upload "
                  "and decode all live here now; the pagers only read.",
-                 m_cascades, m_pages.pageCubeDim(),
+                 m_cascades, m_pages.maxPageCubeDim(), m_config.windowHalfExtentUnits,
                  m_pages.vramBytes() / (1024.0 * 1024.0),
                  m_bitstreams.capacityBytes() / (1024.0 * 1024.0),
                  m_io.threadCount());
@@ -290,10 +317,12 @@ namespace compute::streaming {
         if (m_stream) { cuStreamDestroy(m_stream); m_stream = nullptr; }
 
         m_pending.clear();
+        m_awaitingDecode.clear();
         m_completions.clear();
         m_layerTags.clear();
         m_occupancyCube.clear();
         m_occupancy.clear();
+        m_occupancyBase.clear();
         m_dirty.clear();
         m_layers = nullptr;
         m_cuda   = nullptr;
@@ -311,7 +340,11 @@ namespace compute::streaming {
     void StreamingManager::invalidate() {
         m_pages.invalidate();
         m_bitstreams.clear();
+
+        // The payloads go with the cube they were destined for, so the keys must go too --
+        // otherwise the cells they name stay invisible to the sweep and never refill.
         m_pending.clear();
+        for (std::unordered_set<uint64_t>& landed : m_awaitingDecode) landed.clear();
 
         for (ToroidalTable& cube : m_occupancyCube) cube.clear();
         std::fill(m_occupancy.begin(), m_occupancy.end(), 0ull);
@@ -334,12 +367,21 @@ namespace compute::streaming {
         if (!m_windowDirty) return;
         m_windowDirty = false;
 
-        const int32_t half = (int32_t)m_pages.pageCubeDim() / 2;
-
+        // SYMMETRIC ABOUT THE CAMERA, and placed from nothing else -- see
+        // cascadeWindowOrigin(). The vista's box is not an input here; it is what the
+        // window is SIZED to contain, checked once at bring-up against
+        // cascadeWindowMinDim() rather than tracked per tick.
         for (uint32_t lod = 0; lod < m_cascades; ++lod) {
-            const int32_t ux = unitOf(m_cameraChunk[0], lod) - half;
-            const int32_t uy = unitOf(m_cameraChunk[1], lod) - half;
-            const int32_t uz = unitOf(m_cameraChunk[2], lod) - half;
+            // THIS CASCADE'S OWN DIMENSION, not the configured ceiling. A deep cascade
+            // whose world is four units across is given a four-unit cube, and centring
+            // that on `pageCubeDim` would place it as if it were sixteen -- off the world
+            // entirely, to be dragged back by the clamp in setOrigin() every tick.
+            const uint32_t dim = m_pages.pageCubeDim(lod);
+            if (dim == 0) continue;
+
+            const int32_t ux = compute::svo::cascadeWindowOrigin(m_cameraChunk[0], lod, dim);
+            const int32_t uy = compute::svo::cascadeWindowOrigin(m_cameraChunk[1], lod, dim);
+            const int32_t uz = compute::svo::cascadeWindowOrigin(m_cameraChunk[2], lod, dim);
 
             m_pages.setOrigin(lod, ux, uy, uz);
 
@@ -355,7 +397,7 @@ namespace compute::streaming {
 
             m_bitstreams.setSectorOrigin(lod, sx, sy, sz);
 
-            const uint32_t base = lod * m_occupancySlots;
+            const uint32_t base = m_occupancyBase[lod];
             m_occupancyCube[lod].setOrigin(
                 sx, sy, sz,
                 [&](uint32_t slot, uint64_t, int32_t, int32_t, int32_t) {
@@ -372,7 +414,7 @@ namespace compute::streaming {
         const uint32_t slot = m_occupancyCube[ref.lod].bind(ref.sx, ref.sy, ref.sz);
         if (slot == kInvalidToroidalSlot) return;
 
-        m_occupancy[ref.lod * m_occupancySlots + slot] = occupancy;
+        m_occupancy[m_occupancyBase[ref.lod] + slot] = occupancy;
     }
 
     uint64_t StreamingManager::recallOccupancy(uint32_t lod, int32_t sx, int32_t sy,
@@ -382,7 +424,108 @@ namespace compute::streaming {
         const uint32_t slot = m_occupancyCube[lod].find(sx, sy, sz);
         if (slot == kInvalidToroidalSlot) return 0ull;
 
-        return m_occupancy[lod * m_occupancySlots + slot];
+        return m_occupancy[m_occupancyBase[lod] + slot];
+    }
+
+    // ---- the debug snapshot ---------------------------------------------------------
+
+    void StreamingManager::snapshotStreamingWindows(
+            std::vector<StreamingWindowSnapshot>& outWindows,
+            std::vector<StreamingCellSnapshot>& outCells) const {
+        outWindows.clear();
+        outCells.clear();
+        if (!isReady()) return;
+
+        // THE RING THROUGH ITS OWN SNAPSHOT, not through findSector(). findSector() counts
+        // a spatial hit or miss, and a panel that is open would otherwise write itself into
+        // the hit rate this class reports -- a debug view must not move the numbers it is
+        // there to explain.
+        std::vector<compute::svo::BitstreamWindowSnapshot> ringWindows;
+        std::vector<compute::svo::BitstreamSectorSnapshot> ringCells;
+        m_bitstreams.snapshotWindows(ringWindows, ringCells);
+
+        std::vector<std::unordered_map<uint64_t, const compute::svo::BitstreamSectorSnapshot*>>
+            byLod(m_cascades);
+        for (const compute::svo::BitstreamSectorSnapshot& held : ringCells) {
+            if (held.lod >= m_cascades) continue;
+            byLod[held.lod][compute::streaming::toroidalCellKey(held.sx, held.sy, held.sz)]
+                = &held;
+        }
+
+        const int32_t e = (int32_t)kSectorEdge;
+
+        for (uint32_t lod = 0; lod < m_cascades; ++lod) {
+            const compute::streaming::ToroidalTable* sectors = m_pages.sectorCube(lod);
+            if (!sectors || !sectors->isValid()) continue;
+
+            StreamingWindowSnapshot window;
+            window.lod        = lod;
+            window.originSx   = sectors->originX();
+            window.originSy   = sectors->originY();
+            window.originSz   = sectors->originZ();
+            window.dimSectors = sectors->dimX();
+
+            for (uint32_t ly = 0; ly < sectors->dimY(); ++ly) {
+                for (uint32_t lz = 0; lz < sectors->dimZ(); ++lz) {
+                    for (uint32_t lx = 0; lx < sectors->dimX(); ++lx) {
+                        const int32_t sx = sectors->originX() + (int32_t)lx;
+                        const int32_t sy = sectors->originY() + (int32_t)ly;
+                        const int32_t sz = sectors->originZ() + (int32_t)lz;
+
+                        StreamingCellSnapshot cell;
+                        cell.lod = lod;
+                        cell.sx  = sx; cell.sy = sy; cell.sz = sz;
+
+                        cell.answered  = m_pages.sectorAnswered(lod, sx, sy, sz);
+                        cell.occupancy = recallOccupancy(lod, sx, sy, sz);
+
+                        // ONE BIT PER CHUNK, in the sector own 4x4x4 order -- x fastest,
+                        // then z, then y, matching SectorSpace::pageAt and the order
+                        // claimSector() binds in. Asked of the page cube directly, because
+                        // "the container was decoded" and "the page is resident now" stop
+                        // agreeing the moment the window moves.
+                        for (uint32_t bit = 0; bit < kPagesPerSector; ++bit) {
+                            const int32_t cx = sx * e + (int32_t)(bit % kSectorEdge);
+                            const int32_t cz = sz * e + (int32_t)((bit / kSectorEdge) % kSectorEdge);
+                            const int32_t cy = sy * e + (int32_t)(bit / (kSectorEdge * kSectorEdge));
+
+                            if (m_pages.holds(lod, cx, cy, cz)) {
+                                cell.residentChunks |= (1ull << bit);
+                            }
+                        }
+
+                        const auto it =
+                            byLod[lod].find(compute::streaming::toroidalCellKey(sx, sy, sz));
+                        if (it != byLod[lod].end()) {
+                            cell.hasContainer = true;
+                            cell.key          = it->second->key;
+                            cell.sectorIndex  = it->second->sectorIndex;
+                            cell.bytes        = it->second->bytes;
+                            cell.chunks       = it->second->chunks;
+                        }
+
+                        ++window.cells;
+                        if (cell.answered) ++window.answered;
+                        if (cell.residentChunks != 0) ++window.resident;
+                        if (cell.hasContainer) {
+                            ++window.withContainer;
+                            window.bytes += cell.bytes;
+                        }
+                        window.residentChunks += (uint32_t)popcount64(cell.residentChunks);
+                        window.bakedChunks    += (uint32_t)popcount64(cell.occupancy);
+
+                        // A cell nothing has touched is reported as the ABSENCE of a row.
+                        // Emitting all of them would draw an untouched window as a full one,
+                        // which is the same conflation in the other direction.
+                        if (cell.answered || cell.hasContainer || cell.residentChunks != 0) {
+                            outCells.push_back(cell);
+                        }
+                    }
+                }
+            }
+
+            outWindows.push_back(window);
+        }
     }
 
     // ---- staging --------------------------------------------------------------------
@@ -468,10 +611,13 @@ namespace compute::streaming {
         request.count           = static_cast<uint32_t>(m_claimScratch.size());
         request.containerChunks = chunks;
 
-        // A RAW container is not a bitstream and has no VRAM path -- the decoder reads its
-        // table of contents on the host. Uploading one to the ring would file bytes the
-        // device decode kernel cannot parse under a key that says it can.
+        // THE BACKSTOP, not the routing decision. resolveSector() already refused every
+        // sector of a RAW layer, so nothing should reach here with one -- but the format
+        // lives in the container's own header and a layer whose declared mode disagreed
+        // with its bytes would otherwise file something the device decode kernel cannot
+        // parse under a key that says it can. Sniffed once per decode; it is a header read.
         const bool raw = containerFormat(container, bytes) == compute::VOXEL_FORMAT_RAW;
+        if (raw) ++m_stats.rawContainersBypassed;
 
         CUdeviceptr device = 0;
         if (!raw && m_bitstreams.isReady()) {
@@ -590,12 +736,27 @@ namespace compute::streaming {
                 continue;
             }
 
+            // TAKEN OUT OF THE SWEEP'S REACH HERE, not at decode time. The cell stays a
+            // hole in the sector cube until claimSector() runs, so without this the next
+            // sweep -- later in this same update() -- proposes it again and files a second
+            // read for bytes that are in m_pending.
+            m_awaitingDecode[ref.lod].insert(
+                compute::streaming::toroidalCellKey(ref.sx, ref.sy, ref.sz));
+
             m_pending.push_back({ ref, std::move(completion.payload) });
         }
     }
 
     void StreamingManager::serviceDecodes() {
         uint32_t queued = 0;
+
+        // BOTH WAYS OUT OF THE QUEUE RELEASE THE CELL. A decode that ran answered it in the
+        // sector cube; one dropped as stale did not, and leaving the key behind would hide
+        // the cell from the sweep for as long as the manager lives.
+        const auto release = [&](const SectorRef& ref) {
+            m_awaitingDecode[ref.lod].erase(
+                compute::streaming::toroidalCellKey(ref.sx, ref.sy, ref.sz));
+        };
 
         while (!m_pending.empty() && queued < m_config.maxDecodesPerTick) {
             PendingDecode& next = m_pending.front();
@@ -605,6 +766,7 @@ namespace compute::streaming {
                                        next.ref.sy * (int32_t)kSectorEdge,
                                        next.ref.sz * (int32_t)kSectorEdge)) {
                 ++m_stats.completionsStale;
+                release(next.ref);
                 m_pending.pop_front();
                 continue;
             }
@@ -613,6 +775,7 @@ namespace compute::streaming {
                 ++m_stats.decodesFromDisk;
             }
 
+            release(next.ref);
             m_pending.pop_front();
             ++queued;
         }
@@ -628,6 +791,13 @@ namespace compute::streaming {
         for (const std::unique_ptr<VoxelLayer>& owned : m_layers->layers()) {
             const VoxelLayer* layer = owned.get();
             if (!layer || !layer->isReady()) continue;
+
+            // PATH B IS NOT THIS PATH. A RAW layer is served by VoxelLayerCache, on demand,
+            // through the compositor -- so refusing it here is what makes the sweep mark the
+            // cell absent and stop proposing it, instead of filing a ticket every tick for
+            // bytes that would bypass the ring on arrival anyway. The composer is told the
+            // same thing by anyStreamedCovers(), which is why the cell is not merely dropped.
+            if (!layer->streamsCompressed()) continue;
 
             const SectorSpace* space = layer->cascades().cascade(lod);
             if (!space || !space->isValid()) continue;
@@ -667,41 +837,71 @@ namespace compute::streaming {
 
     void StreamingManager::sweepDirtyZones() {
         m_dirty.clear();
-
-        const int32_t half = (int32_t)(m_pages.pageCubeDim() / kSectorEdge) / 2;
+        m_additionKeys.clear();
 
         for (uint32_t lod = 0; lod < m_cascades; ++lod) {
             const compute::streaming::ToroidalTable* cube = m_pages.cube(lod);
             if (!cube) continue;
 
-            const int32_t cx = floorDiv(cube->originX(), (int32_t)kSectorEdge) + half;
-            const int32_t cy = floorDiv(cube->originY(), (int32_t)kSectorEdge) + half;
-            const int32_t cz = floorDiv(cube->originZ(), (int32_t)kSectorEdge) + half;
+            // THE CAMERA'S OWN SECTOR CELL AT THIS CASCADE, not the window's centre. The
+            // origin snap moves the window down by 0..3 units, so its centre lags the
+            // camera by up to a sector -- which on a one-sector-wide deep cascade is the
+            // whole window, and would rank the cell the camera is standing in as the
+            // furthest one in it.
+            const int32_t span = (int32_t)compute::svo::coarseGroupSpan(lod);
+            const int32_t camSx = floorDiv(compute::svo::clipFloorTo(m_cameraChunk[0], span) / span,
+                                           (int32_t)kSectorEdge);
+            const int32_t camSy = floorDiv(compute::svo::clipFloorTo(m_cameraChunk[1], span) / span,
+                                           (int32_t)kSectorEdge);
+            const int32_t camSz = floorDiv(compute::svo::clipFloorTo(m_cameraChunk[2], span) / span,
+                                           (int32_t)kSectorEdge);
+
+            const std::unordered_set<uint64_t>& landed = m_awaitingDecode[lod];
 
             m_pages.forEachDirtySector(lod, [&](int32_t sx, int32_t sy, int32_t sz) {
-                const int32_t distance = std::max(std::max(std::abs(sx - cx), std::abs(sy - cy)),
-                                                  std::abs(sz - cz));
-                m_dirty.push_back({ lod, sx, sy, sz, distance });
+                // ALREADY OFF THE DISK, waiting on the decode budget rather than on I/O.
+                // Still a hole in the cube, and it must not be read a second time.
+                if (landed.count(compute::streaming::toroidalCellKey(sx, sy, sz))) return;
+
+                // The payload is 32 bits and a cell is four numbers, so the key names the
+                // cell by its INDEX here. m_dirty is never permuted; the keys are.
+                const uint32_t slot = static_cast<uint32_t>(m_dirty.size());
+                m_dirty.push_back({ lod, sx, sy, sz });
+                m_additionKeys.push_back(
+                    makeAdditionKey(lod, sectorDistance(sx, sy, sz, camSx, camSy, camSz),
+                                    slot));
             });
         }
 
         m_stats.dirtySectors = static_cast<uint32_t>(m_dirty.size());
         if (m_dirty.empty()) return;
 
-        // NEAREST FIRST, THEN FINEST. Distance before cascade because a coarse sector two
-        // rings out is still the thing covering a hole the camera is looking at, and a
-        // pure cascade order starves the far field for as long as the near field is cold --
-        // which is the shape the old queue's demand-before-prefetch rule existed to fix.
-        std::sort(m_dirty.begin(), m_dirty.end(),
-                  [](const DirtyCell& a, const DirtyCell& b) {
-                      if (a.distance != b.distance) return a.distance < b.distance;
-                      return a.lod < b.lod;
-                  });
+        // ⚠️ COARSEST FIRST, THEN NEAREST -- AND THIS REVERSES WHAT USED TO BE HERE.
+        //
+        // The old order was distance before cascade, arguing that a coarse sector two rings
+        // out is still covering a hole the camera is looking at and that pure cascade order
+        // starves the far field while the near field is cold. Both halves of that are true
+        // and neither is the binding constraint, because the SVO is a tree and the tree has
+        // a trunk: a LOD0 sector with no resident ancestor is not a detail that arrived
+        // early, it is a chunk the traversal has nothing to fall back to while it waits.
+        // Distance-first produces exactly that -- the near LOD0 shell lands before any of
+        // its parents, and every miss in it is a hole you can see through instead of a
+        // coarser draw.
+        //
+        // Cascade-first answers the same starvation concern from the other side: the far
+        // field is what lands FIRST, all of it, in the first few ticks. It is affordable
+        // because it is coarse -- a deep cascade's window is a handful of sectors, so the
+        // whole of LOD10 is a rounding error against one tick's decode budget.
+        //
+        // The ordering itself is makeAdditionKey's, and it is proved rather than argued:
+        // see VistaMipGuaranteeTest.
+        radixSortStreamKeys(m_additionKeys, m_keyScratch);
 
         uint32_t submitted = 0;
         uint32_t vramDecodes = 0;
 
-        for (const DirtyCell& cell : m_dirty) {
+        for (const uint64_t key : m_additionKeys) {
+            const DirtyCell& cell = m_dirty[streamKeyPayload(key)];
             if (submitted >= m_config.maxSubmitsPerTick) break;
             if (m_inFlight >= m_config.maxReadsInFlight) break;
 
@@ -802,6 +1002,24 @@ namespace compute::streaming {
                      m_stats.decodesRefused, m_stats.completionsStale,
                      m_stats.stagingDeferrals,
                      cube ? cube->filled() : 0);
+
+            // EVERY CASCADE'S WINDOW, not just LOD0's. The far field is eleven independent
+            // windows and the line above describes one of them, so a cascade whose window
+            // sits somewhere the traversal never looks is invisible in it.
+            std::string windows;
+            for (uint32_t lod = 0; lod < m_cascades; ++lod) {
+                const compute::streaming::ToroidalTable* c = m_pages.cube(lod);
+                if (!c) continue;
+                if (!windows.empty()) windows += "  ";
+                windows += "L" + std::to_string(lod) + "["
+                         + std::to_string(c->originX()) + ","
+                         + std::to_string(c->originY()) + ","
+                         + std::to_string(c->originZ()) + ")+"
+                         + std::to_string(m_pages.pageCubeDim(lod)) + " "
+                         + std::to_string(c->filled());
+            }
+            LOG_INFO("[StreamingManager] Windows (origin in that cascade's own units, then "
+                     "pages held): {}", windows);
         }
     }
 

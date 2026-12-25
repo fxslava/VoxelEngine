@@ -409,6 +409,10 @@ set(SOURCE_COMPUTE_STREAMING
     src/compute/streaming/packetStore.h        src/compute/streaming/packetStore.cpp
     src/compute/streaming/packetIoThread.h     src/compute/streaming/packetIoThread.cpp
     src/compute/streaming/toroidalTable.h
+    # The two sort keys the streaming queues are ranked by, and the UDC's sector
+    # allocator. Both are device-free bookkeeping -- see test_sector_index_pool.
+    src/compute/streaming/sectorStreamKeys.h
+    src/compute/streaming/sectorIndexPool.h  src/compute/streaming/sectorIndexPool.cpp
     src/compute/streaming/streamingManager.h   src/compute/streaming/streamingManager.cpp
     src/compute/streaming/ramStagingCache.h    src/compute/streaming/ramStagingCache.cpp
     # DensityPager's IBitstreamStore, over the RAM tier. Sits above the cache
@@ -448,6 +452,7 @@ set(SOURCE_RENDERER_PASSES
     src/renderer/passes/worldPosProbePass.h src/renderer/passes/worldPosProbePass.cpp
     src/renderer/passes/gridPass.h src/renderer/passes/gridPass.cpp
     src/renderer/passes/cursorBoxPass.h src/renderer/passes/cursorBoxPass.cpp
+    src/renderer/passes/debugBoxPass.h src/renderer/passes/debugBoxPass.cpp
     src/renderer/passes/debugViewPass.h src/renderer/passes/debugViewPass.cpp
 )
 
@@ -595,6 +600,13 @@ set(TEST_SUITES
     # Moved out of EditorApp in shift 27; a wrong ray does not fail, it puts the
     # dab somewhere else.
     tests/suites/test_editor_camera_ray.cpp
+    tests/suites/test_toroidal_cache_layout.cpp
+    # Device-free: the UDC's O(1) sector index swap and the two 64-bit radix keys.
+    # Index STABILITY is the claim -- a sector neither added nor evicted keeps its
+    # slot, which is the mesher's whole spatial mapping and cannot be seen in a
+    # picture: a swap that moves one extra sector still draws a plausible world.
+    tests/suites/test_sector_index_pool.cpp
+    tests/suites/test_vista_mip_guarantee.cpp
     tests/suites/test_viewport_resize.cpp
     # Device-free, and the only part of the geometry-cache profiler a machine
     # can check: that a cell's area really is its block's share of the pool.
@@ -721,6 +733,12 @@ set(TEST_EDITOR_SOURCES
     # it makes -- a cascade is a height, cubes are spaced, near faces paint last --
     # are arithmetic, and they are asserted directly.
     src/editor/panels/isoTileLayout.cpp
+    # The toroidal clipmap view's projection and slicing, split off its panel for the
+    # same reason as isoTileLayout above. The picture needs a window; the claim it
+    # makes -- that a cell at cascade L lands at (sectorEdge << L) chunks, so eleven
+    # nested windows nest instead of coinciding -- is arithmetic, and dropping the
+    # "<< L" produces a clipmap that looks entirely plausible and is wrong.
+    src/editor/panels/toroidalCacheLayout.cpp
     # The voxel-layer reconcile's decision. Device-free, registry-free, and the
     # thing that decides whether a freshly voxelized layer is kept or collected
     # -- shift 24 lost a whole pass to it being fed a claim list built from the
@@ -784,6 +802,7 @@ set(HLSL_SHADER_SOURCES
     src/shaders/voxel_tile.hlsl
     src/shaders/grid.hlsl
     src/shaders/cursor_box.hlsl
+    src/shaders/debug_boxes.hlsl
     src/shaders/editor_mesh.hlsl
     src/shaders/debug_view.hlsl
     src/shaders/pageid_feedback.hlsl

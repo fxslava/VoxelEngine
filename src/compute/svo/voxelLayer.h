@@ -159,6 +159,31 @@ namespace compute::svo {
 
         VoxelStorageMode storageMode() const { return m_store.storageMode(); }
 
+        // ---- WHICH OF THE TWO PATHS THIS LAYER'S DENSITY TAKES ------------------------
+        //
+        // ⚠️ THE ONE PLACE THAT DECIDES, and it is asked by both ends of the split. The
+        // streamer asks it to know whether to file an I/O ticket for a sector; the
+        // composer's authority predicate (VoxelLayerRegistry::anyStreamedCovers) asks it
+        // to know whether a LOD0 miss should WAIT for a window or fall through. Those two
+        // answers have to be the same answer or the layer is unreachable from both sides:
+        // a RAW layer the streamer skips while the window is still called authoritative
+        // over it is a permanent hole, not a slow one.
+        //
+        // PATH A -- COMPRESSED. Disk -> GpuBitstreamCache (VRAM containers) -> one batched
+        // sector decode -> the unified density cache. The container is a bitstream the
+        // device decode kernel can parse, so it is worth holding in VRAM: a second decode
+        // of the same sector uploads nothing at all.
+        //
+        // PATH B -- RAW. Straight into VoxelLayerCache, demand-faulted by DensityCompositor,
+        // and it bypasses the bitstream cache COMPLETELY. Not a policy choice: a RAW
+        // container has no table of contents the decode kernel can read
+        // (SectorDecoder::decodeRaw memcpys it chunk by chunk on the host), so bytes filed
+        // in the ring under a key that says "bitstream" could only ever be re-read on the
+        // host anyway. Holding them in VRAM buys nothing and costs the ring.
+        bool streamsCompressed() const {
+            return m_store.storageMode() != VoxelStorageMode::Raw;
+        }
+
         SectorBitstreamStore& store() { return m_store; }
         const SectorBitstreamStore& store() const { return m_store; }
 
@@ -284,6 +309,13 @@ namespace compute::svo {
         void setGpuProfiler(CudaGpuProfiler* profiler);
 
         bool anyCovers(int32_t cx, int32_t cy, int32_t cz) const;
+
+        // COVERED BY A LAYER THE STREAMER ACTUALLY SERVES. This is the predicate the
+        // composer's authority test wants, and anyCovers() is not it: a chunk covered only
+        // by a RAW layer is on path B, so the window will never fill it and a miss there
+        // has to fall through to the composer rather than wait. See
+        // VoxelLayer::streamsCompressed().
+        bool anyStreamedCovers(int32_t cx, int32_t cy, int32_t cz) const;
 
         WorldBounds worldBounds(const SvoWorldConfig& config) const;
 

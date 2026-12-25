@@ -16,6 +16,7 @@
 #include "compute/svo/voxelRenderManager.h"
 #include "compute/cuda/voxelCodec.h"
 #include "compute/streaming/streamingManager.h"
+#include "editor/panels/toroidalCachePanel.h"
 #include "compute/streaming/voxelPacket.h"
 #include "compute/svo/voxelLayer.h"
 #include "compute/svo/voxelStreamer.h"
@@ -1468,6 +1469,19 @@ namespace editor {
                          geo.residencyAcquires, geo.residencyRequests, residencyCollapse,
                          geo.residencyRefusals);
 
+                // WHAT THE BATCH COLLAPSED. `pages per dispatch` is the whole optimisation
+                // -- a grant on the streamed path is a 32 KiB copy, and these used to be one
+                // driver launch each. A ratio near 1 means the batch is not forming;
+                // `composed` climbing on a baked scene means the window is being second
+                // guessed and the per-frame CSG cost is back.
+                const double perDispatch = geo.residencyDispatches
+                    ? (double)geo.residencyPagesCopied / (double)geo.residencyDispatches : 0.0;
+                LOG_INFO("[Editor] Residency batch: {} page(s) copied in {} dispatch(es) "
+                         "({:.1f} per launch), {} table flush(es), {} composed on the "
+                         "immediate path",
+                         geo.residencyPagesCopied, geo.residencyDispatches, perDispatch,
+                         geo.residencyTableFlushes, geo.residencyComposed);
+
                 {
                     const compute::svo::VistaManager& vista =
                         renderManager->geometry()->vistaView();
@@ -1787,12 +1801,19 @@ namespace editor {
                                         * svoManager->getCoarseGridY(lod)
                                         * svoManager->getCoarseGridZ(lod);
 
+                    // STREAM HIT / MISS FIRST, because in a streamed world it is the only
+                    // pair that can move: a miss is the window not covering a unit the
+                    // traversal asked for, and without it printed a missing far field is
+                    // indistinguishable from a far field nobody asked about.
                     LOG_INFO("[Editor] Coarse L{}: {} pages resident of {} groups it can address "
-                             "({} chunks each), under no ceiling of its own | "
-                             "fills {} refills {} hits {} evictions {} full {} | decoded {} "
-                             "blends {} | split {} into {} piece(s), {} truncated",
+                             "({} chunks each), under no ceiling of its own | window {} hit / "
+                             "{} miss ({} of them OUTSIDE the window) | fills {} refills {} "
+                             "hits {} evictions {} full {} | decoded {} blends {} | split {} "
+                             "into {} piece(s), {} truncated",
                              lod, coarse->residentPages(lod), groups,
                              compute::svo::coarseGroupChunks(lod),
+                             cs.streamHits[lod], cs.streamMisses[lod],
+                             cs.streamOutside[lod],
                              cs.fills[lod], cs.refills[lod], cs.hits[lod],
                              cs.evictions[lod], cs.arenaFull[lod],
                              cs.decodes[lod], cs.layerBlends[lod],
@@ -3085,4 +3106,121 @@ namespace editor {
         LOG_INFO("[Diagnostics] Snapshot written to {}", written);
         return written;
     }
+
+    // ---- the toroidal clipmap snapshot -----------------------------------------------
+
+    bool EditorVoxelWorld::snapshotToroidalCache(ToroidalCacheView& out) const {
+        out = ToroidalCacheView{};
+
+        if (!available) return false;
+
+        const compute::streaming::StreamingManager* sm = simEngine.getStreamingManager();
+        const compute::svo::SvoManager* svo = simEngine.getSvoManager();
+        if (!sm || !svo) return false;
+
+        const compute::svo::SvoWorldConfig world = svo->getWorldConfig();
+
+        // X-UNIFORM. getVoxelSizeY is not the grid pitch, and using it here would put every
+        // box a whole chunk row off on Y -- which is exactly the misalignment this view is
+        // meant to detect, manufactured by the view itself. See [[world-grid-is-x-uniform]].
+        const float chunkSpan = world.getVoxelSizeX() * static_cast<float>(compute::svo::SVO_PAGE_DIM);
+        if (!(chunkSpan > 0.0f)) return false;
+
+        out.worldMin   = world.worldMin;
+        out.chunkSpan  = chunkSpan;
+        out.sectorEdge = compute::svo::kSectorEdge;
+
+        sm->cameraChunk(out.cameraChunk[0], out.cameraChunk[1], out.cameraChunk[2]);
+
+        // BOTH CLIPMAPS. Taking the ring's snapshot alone is what made a fully resident
+        // window read as empty: the compressed container is a cache, and it is dropped for
+        // three reasons that say nothing about whether the density is there. See
+        // StreamingManager::snapshotStreamingWindows.
+        std::vector<compute::streaming::StreamingWindowSnapshot> windows;
+        std::vector<compute::streaming::StreamingCellSnapshot>   cells;
+        sm->snapshotStreamingWindows(windows, cells);
+
+        out.cascades = static_cast<uint32_t>(windows.size());
+        out.windows.reserve(windows.size());
+
+        for (const compute::streaming::StreamingWindowSnapshot& window : windows) {
+            ToroidalWindowRow row;
+            row.lod        = window.lod;
+            row.originSx   = window.originSx;
+            row.originSy   = window.originSy;
+            row.originSz   = window.originSz;
+            row.dimSectors = window.dimSectors;
+            row.populated  = window.withContainer;
+            row.bytes      = window.bytes;
+
+            row.cells          = window.cells;
+            row.answered       = window.answered;
+            row.resident       = window.resident;
+            row.withContainer  = window.withContainer;
+            row.residentChunks = window.residentChunks;
+            row.bakedChunks    = window.bakedChunks;
+
+            // The cascade's whole sector grid, so the flat view can draw the window against
+            // everything that exists rather than only against itself. Sectors, rounded UP:
+            // a cascade 5 units across still has the sector that contains unit 4.
+            const compute::svo::CoarseGrid units =
+                compute::svo::coarseGridFor(world.gridX, world.gridY, world.gridZ, window.lod);
+
+            const uint32_t sectorEdge = compute::svo::kSectorEdge;
+            row.sectorGridX = (units.x + sectorEdge - 1u) / sectorEdge;
+            row.sectorGridY = (units.y + sectorEdge - 1u) / sectorEdge;
+            row.sectorGridZ = (units.z + sectorEdge - 1u) / sectorEdge;
+
+            // The camera in THIS cascade's sectors. floorDiv twice, never a shift: the
+            // camera goes negative outside the world and an arithmetic shift would fold
+            // chunk -1 and chunk 0 into one cell, putting the readout half a sector out
+            // exactly where the window is hardest to judge by eye.
+            const int32_t span = static_cast<int32_t>(compute::svo::coarseGroupSpan(window.lod));
+            const int32_t edge = static_cast<int32_t>(compute::svo::kSectorEdge);
+
+            const auto sectorOf = [&](int32_t chunk) {
+                const int32_t unit = compute::svo::clipFloorTo(chunk, span) / span;
+                return compute::svo::clipFloorTo(unit, edge) / edge;
+            };
+            row.cameraSx = sectorOf(out.cameraChunk[0]);
+            row.cameraSy = sectorOf(out.cameraChunk[1]);
+            row.cameraSz = sectorOf(out.cameraChunk[2]);
+
+            out.windows.push_back(row);
+        }
+
+        // BUDGETED, and the overflow is REPORTED. Silently truncating would draw a partial
+        // clipmap that is indistinguishable from a partially filled one -- which is the
+        // single thing this view must never be ambiguous about.
+        const size_t budget = renderer::kMaxDebugBoxes > out.windows.size()
+                            ? renderer::kMaxDebugBoxes - out.windows.size()
+                            : 0;
+
+        out.cells.reserve(std::min(budget, cells.size()));
+
+        for (const compute::streaming::StreamingCellSnapshot& cell : cells) {
+            if (out.cells.size() >= budget) { ++out.droppedCells; continue; }
+
+            ToroidalCellRow row;
+            row.lod         = cell.lod;
+            row.sx          = cell.sx;
+            row.sy          = cell.sy;
+            row.sz          = cell.sz;
+            row.sectorIndex = cell.sectorIndex;
+            row.key         = cell.key;
+            row.bytes       = cell.bytes;
+            row.chunks      = cell.chunks;
+
+            row.answered       = cell.answered;
+            row.hasContainer   = cell.hasContainer;
+            row.occupancy      = cell.occupancy;
+            row.residentChunks = cell.residentChunks;
+
+            out.cells.push_back(row);
+        }
+
+        out.available = true;
+        return true;
+    }
+
 }

@@ -354,6 +354,16 @@ namespace compute {
         config.bitstreamBytes = (size_t)settings.bitstreamCacheMB * 1024 * 1024;
         config.ioThreads      = settings.ioThreads;
 
+        // THE WORLD, so a cascade is not given a window wider than the world it covers. A
+        // 128-chunk world is four units across at LOD5 and one at LOD7; without this every
+        // one of those cascades pays a full cube to hold a handful of occupied slots.
+        if (m_svoManager) {
+            const svo::SvoWorldConfig world = m_svoManager->getWorldConfig();
+            config.worldGridX = world.gridX;
+            config.worldGridY = world.gridY;
+            config.worldGridZ = world.gridZ;
+        }
+
         auto manager = std::make_unique<streaming::StreamingManager>();
         if (!manager->initialize(m_cuda, m_voxelLayers.get(), config)) {
             LOG_ERROR("SimulationEngine: the streamer would not come up. There is no fault "
@@ -374,11 +384,17 @@ namespace compute {
         // owns the answer, so a LOD0 miss there must wait for the read rather than rebuild
         // the chunk from CSG -- that rebuild is the whole of the cost this shift deleted.
         // Outside it there is no window to wait for, and the composer is the only source.
+        //
+        // ⚠️ anyStreamedCovers, NOT anyCovers. A RAW layer is on path B: the streamer skips
+        // its sectors (StreamingManager::resolveSector) and VoxelLayerCache serves them on
+        // demand instead. Calling the window authoritative over a chunk the sweep has been
+        // told to refuse would turn every one of that layer's chunks into a hole that waits
+        // forever for a read nobody will ever file.
         if (m_densityPager) {
             svo::VoxelLayerRegistry* layers = m_voxelLayers.get();
             m_densityPager->setBakedCoverage(
                 [layers](int32_t cx, int32_t cy, int32_t cz) {
-                    return layers->anyCovers(cx, cy, cz);
+                    return layers->anyStreamedCovers(cx, cy, cz);
                 });
         }
 

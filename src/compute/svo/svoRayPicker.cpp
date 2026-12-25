@@ -19,6 +19,13 @@ namespace compute::svo {
         constexpr float kSurfaceNudge = 1e-4f;
     }
 
+    const char* cascadeFlagLegend() {
+        return "cascade flags L<lod>/u<unit>[dSReo:verts] -- "
+               "d density page resident | S a mesh run is stored | R that run resolves "
+               "(drawable now) | e MESHED EMPTY: measured air, not missing | "
+               "o INSIDE the vista's drawn set (not 'outside')";
+    }
+
     std::string formatCascades(const RayPickChunkReport& report) {
         std::string out;
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {

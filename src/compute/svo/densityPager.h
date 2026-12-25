@@ -87,6 +87,16 @@ namespace compute::svo {
         uint64_t streamHits   = 0;
         uint64_t streamMisses = 0;
 
+        // ⚠️ THE MISSES NO DISK BANDWIDTH REACHES, split out of streamMisses above. The
+        // unit is not merely unfilled -- it is outside LOD0's window entirely, so it is
+        // unreachable rather than late and a caller that keeps asking burns a request every
+        // tick forever. CoarsePagerStats has carried this counter since the window was
+        // sized to the vista's box; LOD0 could not tell the two apart at all until
+        // ToroidalPageCache::findChunk made the distinction one answer instead of two
+        // lookups. A step CHANGE here is the signal, not the floor -- the mesher's halo
+        // sits one unit outside every unit being baked by design.
+        uint64_t streamOutside = 0;
+
         // Misses the composer answered rather than reporting as holes: an edit, a banked
         // sector, or live CSG outside every baked footprint. In a fully baked world this
         // should be 0 -- a number that climbs there means the window is being second-
@@ -133,6 +143,51 @@ namespace compute::svo {
                                      uint32_t& outPageIndex, CUstream stream,
                                      ResidencyMode mode = ResidencyMode::NonBlocking,
                                      ResidencyPurpose purpose = ResidencyPurpose::Requested);
+
+        // ---- THE DEFERRED FORM, FOR A CALLER WITH HUNDREDS OF THEM --------------------
+        //
+        // Identical bookkeeping to makeResident() on the streamed path -- the same arena
+        // acquire, the same eviction accounting, the same page-table write and the same
+        // announce -- with exactly two things HELD BACK: the 32 KiB VRAM-to-VRAM copy and
+        // the page-table upload. It takes no CUstream because it issues nothing.
+        //
+        // ⚠️ THE PAGE IS NOT READABLE WHEN THIS RETURNS. The caller owes the returned copy
+        // to copy_pages_batched_kernel and owes SvoManager a flushTableToGPU, in that order
+        // and on the stream the consumer will read from, before anything samples the page.
+        // VirtualGeometryManager::dispatchResidencyBatch() is the one caller and it does
+        // both; makeResident() above remains the immediate form for everyone else --
+        // probeUnit() in particular, which synchronises and reads the page straight back.
+        //
+        // Why this exists: the streamed pagers decode nothing, so a grant IS a copy and a
+        // table write. Issuing them one at a time spends a driver launch and a page-table
+        // upload per neighbour of per chunk, which at 64 chunks x 11 neighbours is the
+        // whole of the residency phase's CPU cost and none of its GPU work.
+        enum class BatchedResidency : uint8_t {
+            // Already in the arena and already filled. Nothing is owed.
+            AlreadyResident = 0,
+
+            // A slot was taken and the page table written; `outCopy` is owed.
+            Deferred,
+
+            // A hole. The window covers this chunk and the bytes have not landed, or it
+            // does not cover it at all -- either way no slot was taken and nothing is owed.
+            Missing,
+
+            // ⚠️ NOT A HOLE. The window is not authoritative here (no baked coverage, or a
+            // RAW layer on path B), so the composer is the only source and it needs a
+            // stream. The caller must fall back to makeResident() for this chunk; batching
+            // cannot swallow a CSG evaluation.
+            NeedsComposer,
+
+            ArenaFull,
+            Invalid,
+        };
+
+        BatchedResidency makeResidentBatched(int32_t cx, int32_t cy, int32_t cz,
+                                             uint32_t& outPageIndex,
+                                             DeferredPageCopy& outCopy,
+                                             ResidencyPurpose purpose
+                                                 = ResidencyPurpose::Requested);
 
         bool slotIsGhostNeighbour(uint32_t slot) const {
             return slot < m_slotOwesAnnounce.size() && m_slotOwesAnnounce[slot] != 0;

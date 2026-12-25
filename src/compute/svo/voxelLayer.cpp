@@ -342,6 +342,13 @@ namespace compute::svo {
         return false;
     }
 
+    bool VoxelLayerRegistry::anyStreamedCovers(int32_t cx, int32_t cy, int32_t cz) const {
+        for (const std::unique_ptr<VoxelLayer>& layer : m_layers) {
+            if (layer && layer->streamsCompressed() && layer->covers(cx, cy, cz)) return true;
+        }
+        return false;
+    }
+
     WorldBounds VoxelLayerRegistry::worldBounds(const SvoWorldConfig& config) const {
         WorldBounds hull;
         for (const std::unique_ptr<VoxelLayer>& layer : m_layers) {

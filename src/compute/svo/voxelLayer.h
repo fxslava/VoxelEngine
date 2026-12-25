@@ -130,8 +130,8 @@ namespace compute::svo {
             return c;
         }
 
-        VoxelLayer() = default;
-        ~VoxelLayer() { destroy(); }
+        VoxelLayer();
+        ~VoxelLayer();
 
         VoxelLayer(const VoxelLayer&) = delete;
         VoxelLayer& operator=(const VoxelLayer&) = delete;
@@ -196,6 +196,10 @@ namespace compute::svo {
 
         bool holds(uint32_t macroIdx) const;
 
+        // Render preflight only. On false, retry on the next demand without a page grant.
+        bool requestSectorResident(uint32_t lod, uint32_t sectorIndex);
+
+        // Blocking utility for explicit authoring/load operations outside frame processing.
         bool ensureSectorResident(uint32_t lod, uint32_t sectorIndex);
 
         // Does this sector exist at all -- held in L2 now, or in the file waiting to be
@@ -268,6 +272,8 @@ namespace compute::svo {
         uint32_t m_grid[3] = { 0, 0, 0 };
 
         VoxelLayerFile m_file;
+        class LayerReads;
+        std::unique_ptr<LayerReads> m_reads;
 
         std::vector<uint8_t> m_faultBytes;
 
@@ -288,7 +294,7 @@ namespace compute::svo {
 
         bool remove(uint64_t uuid);
 
-        void clear() { m_layers.clear(); }
+        void clear() { m_layers.clear(); ++m_generation; }
 
         VoxelLayer* find(uint64_t uuid);
         const VoxelLayer* find(uint64_t uuid) const;
@@ -307,6 +313,8 @@ namespace compute::svo {
         // gets it too. The decode dispatch is the one thing in here with a GPU cost worth
         // its own lane.
         void setGpuProfiler(CudaGpuProfiler* profiler);
+
+        bool requestLayersFor(int32_t cx, int32_t cy, int32_t cz, uint32_t macroIdx) const;
 
         bool anyCovers(int32_t cx, int32_t cy, int32_t cz) const;
 

@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -95,6 +96,7 @@ namespace compute::svo {
 
         std::string m_path;
         std::FILE*  m_file = nullptr;
+        mutable std::mutex m_readMutex;
 
         VoxelLayerFileHeader m_header;
         std::vector<VoxelLayerFileEntry> m_entries;

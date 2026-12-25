@@ -14,7 +14,8 @@ list(REMOVE_ITEM _native_renderer
     src/renderer/passes/debugViewPass.cpp
     src/renderer/passes/worldPosProbePass.cpp
     src/renderer/passes/pageIdFeedbackPass.cpp)
-file(GLOB _native_compute CONFIGURE_DEPENDS src/dxcompute/*.cpp)
+file(GLOB _native_compute CONFIGURE_DEPENDS RELATIVE "${CMAKE_SOURCE_DIR}" src/dxcompute/*.cpp)
+list(REMOVE_ITEM _native_compute src/dxcompute/density.cpp src/dxcompute/rawLayer.cpp)
 add_library(voxel_dx12_shared STATIC
     src/editor/editorCamera.cpp
     src/editor/cameraState.cpp
@@ -31,13 +32,18 @@ engine_target_defaults(voxel_dx12_shared)
 target_link_libraries(voxel_dx12_shared PUBLIC engine_core)
 target_compile_definitions(voxel_dx12_shared PUBLIC VOXEL_DX12_ONLY)
 
-add_executable(EditorDx12
-    ${_native_compute} ${_native_renderer}
+add_library(voxel_dx12_density STATIC
+    src/dxcompute/density.cpp
+    src/dxcompute/rawLayer.cpp
     src/compute/svo/voxelLayerFile.cpp
     src/compute/streaming/packetContainer.cpp)
+engine_target_defaults(voxel_dx12_density)
+target_link_libraries(voxel_dx12_density PUBLIC voxel_dx12_shared PRIVATE d3d12 d3dcompiler)
+
+add_executable(EditorDx12 ${_native_compute} ${_native_renderer})
 engine_target_defaults(EditorDx12)
 target_include_directories(EditorDx12 PRIVATE ${cgltf_SOURCE_DIR} ${stb_SOURCE_DIR})
-target_link_libraries(EditorDx12 PRIVATE voxel_dx12_shared engine_rhi imgui_backends_vendor
+target_link_libraries(EditorDx12 PRIVATE voxel_dx12_density engine_rhi imgui_backends_vendor
     nlohmann_json::nlohmann_json d3dcompiler)
 set_target_properties(EditorDx12 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_editor_dir}")
 
@@ -77,18 +83,26 @@ target_link_libraries(MeshGpuTests PRIVATE d3d12 d3dcompiler)
 # Keep shader-only rebuilds live even when building just the GPU test binary.
 set(_gpu_test_dir "${CMAKE_CURRENT_BINARY_DIR}/tests/$<CONFIG>")
 set_target_properties(MeshGpuTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_gpu_test_dir}")
-add_custom_target(deploy_mesh_test_shaders
+add_custom_target(deploy_gpu_test_shaders
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_gpu_test_dir}/shaders"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_SOURCE_DIR}/src/shaders/computeDensity.hlsl"
         "${CMAKE_SOURCE_DIR}/src/shaders/computeMesh.hlsl"
         "${CMAKE_SOURCE_DIR}/src/shaders/mcCases.hlsli"
         "${_gpu_test_dir}/shaders"
     VERBATIM)
-add_dependencies(MeshGpuTests deploy_mesh_test_shaders)
+add_dependencies(MeshGpuTests deploy_gpu_test_shaders)
 add_test(NAME NativeMeshGPU COMMAND MeshGpuTests)
 set_tests_properties(NativeMeshGPU PROPERTIES SKIP_RETURN_CODE 77)
 
+add_executable(NativeDensityTest tests/test_dx12_density.cpp)
+target_link_libraries(NativeDensityTest PRIVATE voxel_dx12_density)
+set_target_properties(NativeDensityTest PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_gpu_test_dir}")
+add_dependencies(NativeDensityTest deploy_gpu_test_shaders)
+add_test(NAME NativeDensity COMMAND NativeDensityTest)
+set_tests_properties(NativeDensity PROPERTIES SKIP_RETURN_CODE 77)
+
 add_custom_target(VoxelTests)
-add_dependencies(VoxelTests NativeVoxelTests MeshGpuTests)
+add_dependencies(VoxelTests NativeVoxelTests MeshGpuTests NativeDensityTest)
 add_custom_target(VoxelRelease)
 add_dependencies(VoxelRelease VoxelTests EditorApp)

@@ -172,7 +172,7 @@ namespace {
             scene.emplace<core::VoxelSphereComponent>(e).radius = 6;
             return e;
         };
-        sphere(1,28);
+        const auto first = sphere(1,28);
         const auto right = sphere(2,36);
         auto& join = scene.emplace<core::VoxelOperatorComponent>(node(3));
         join.operandA = 1;
@@ -213,6 +213,18 @@ namespace {
         // point sample would return the distance at -6, never -5.
         expect(0,14,8,8,densityFromDistance(-5*scale,4));
         expect(1,23,8,8,densityFromDistance(-5*scale,4));
+
+        // The only remaining leaf's influence starts at x=64.25, strictly
+        // outside the first group. Two of its x=64 filter taps still reach it.
+        scene.get<core::VoxelNodeComponent>(first).enabled = false;
+        scene.get<core::transform>(right).position.x = 72.25f;
+        live.refresh(scene);
+        if (!live.occupied({0,0,0,1,0,0}))
+            throw std::runtime_error("Culled a coarse page reached by a filter tap");
+        readPages(live, {{0,0,0,1,0,0}, {1,0,0,1,1,0}});
+        const auto filteredFace = samples[32 + 8*33 + 8*33*33];
+        if (filteredFace == 0) throw std::runtime_error("Expected a non-empty filtered halo");
+        expect(1,0,8,8,filteredFace);
         scene.clear();
         if (live.refresh(scene).isEmpty() || !live.bounds().isEmpty())
             throw std::runtime_error("Deleting the final live source left stale density");

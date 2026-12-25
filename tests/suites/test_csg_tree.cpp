@@ -664,6 +664,28 @@ TEST(CsgDirtyRects, StructuralEditWithUnchangedBoundsStillDirties) {
         << "changing the operator changed the world and nothing was repainted";
 }
 
+TEST(CsgDirtyRects, RoundingOrMirroringABoxInvalidatesItsUnchangedBounds) {
+    TreeFixture world;
+    const auto id = world.addBox({8, 8, 20});
+    world.transformOf(id).rotation.y = 0.4f;
+    CsgTree tree;
+    world.rebuild(tree);
+    auto signature = tree.subtreeSignature(id);
+    const auto bounds = tree.worldBounds();
+
+    world.registry.get<core::VoxelBoxComponent>(world.entityOf(id)).cornerRadius = 3;
+    world.rebuild(tree);
+    EXPECT_NE(signature, tree.subtreeSignature(id));
+    EXPECT_FALSE(tree.dirtyWorldBox().isEmpty());
+    signature = tree.subtreeSignature(id);
+
+    world.transformOf(id).rotation.y = -0.4f;
+    world.rebuild(tree);
+    EXPECT_FLOAT_EQ(bounds.max.x, tree.worldBounds().max.x);
+    EXPECT_NE(signature, tree.subtreeSignature(id));
+    EXPECT_FALSE(tree.dirtyWorldBox().isEmpty());
+}
+
 TEST(CsgDirtyRects, ADeletedNodeLeavesItsOldBoxDirty) {
     TreeFixture world;
 

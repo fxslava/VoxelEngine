@@ -545,7 +545,7 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
 
         PreviousState state;
         state.influence = m_influence[i];
-        state.signature = structureSignature(node);
+        state.signature = nodeSignature(i);
 
         const auto found = m_previous.find(node.uuid);
         if (found == m_previous.end()) {
@@ -572,7 +572,8 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
     if (changed) ++m_version;
 }
 
-uint64_t CsgTree::structureSignature(const CsgNode& node) {
+uint64_t CsgTree::nodeSignature(size_t index) const {
+    const auto& node = m_nodes[index];
     uint64_t hash = 1469598103934665603ull;
     mix(hash, node.parent);
     mix(hash, static_cast<uint64_t>(node.slot + 1));
@@ -587,6 +588,20 @@ uint64_t CsgTree::structureSignature(const CsgNode& node) {
 
     mix(hash, node.layerContent);
     mix(hash, static_cast<uint64_t>(static_cast<int64_t>(node.layerOrder)));
+
+    // Rounding a box, reseeding a rock and mirroring a rotated primitive
+    // can all change the field while preserving its exact world AABB.
+    if (node.isPrimitive) {
+        const auto& s = node.shape;
+        mix(hash, s.valid);
+        for (float v : s.centre) mix(hash, floatBits(v));
+        for (float v : s.extents) mix(hash, floatBits(v));
+        for (float v : {s.radius, s.height, s.cornerRadius, s.ridgeAmplitude,
+                        s.noiseFrequency, s.warpStrength}) mix(hash, floatBits(v));
+        mix(hash, s.octaves);
+        mix(hash, s.seed);
+        for (float v : m_globals[index].objectToWorld.m) mix(hash, floatBits(v));
+    }
     return hash;
 }
 
@@ -634,7 +649,7 @@ uint64_t CsgTree::subtreeSignature(uint64_t uuid) const {
         if (i > start && m_nodes[i].depth <= rootDepth) break;
 
         mix(hash, m_nodes[i].uuid);
-        mix(hash, structureSignature(m_nodes[i]));
+        mix(hash, nodeSignature(i));
 
         if (i < m_influence.size()) {
             const WorldBounds& influence = m_influence[i];

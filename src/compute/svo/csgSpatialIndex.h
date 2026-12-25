@@ -40,7 +40,7 @@
 #include "compute/svo/coarsePageSpace.h"
 #include "compute/svo/csgTree.h"
 #include "compute/svo/proceduralPrimitive.h"
-#include "compute/svo/svoManager.h"
+#include "compute/svo/svoWorldConfig.h"
 
 #include <cstdint>
 #include <memory>

@@ -168,7 +168,7 @@ namespace compute::svo {
         bool verifyTransformsFromScratch() const;
 
     private:
-        static uint64_t structureSignature(const CsgNode& node);
+        uint64_t nodeSignature(size_t index) const;
 
         std::vector<CsgNode>                     m_nodes;
         std::vector<ResolvedTransform>           m_globals;

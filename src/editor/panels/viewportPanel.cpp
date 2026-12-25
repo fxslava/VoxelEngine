@@ -112,14 +112,14 @@ namespace editor {
                 drawViewportToolbar();
 
 #ifdef ENGINE_EDITOR
-                drawGizmo(view, projection);
+                if (!sculptMode) drawGizmo(view, projection);
 #else
 
                 (void)view;
                 (void)projection;
 #endif
 
-                updateSculptGesture();
+
                 updatePickGesture();
                 drawPickMarker();
                 drawSvoCursor(view, projection);
@@ -224,53 +224,6 @@ namespace editor {
         ImDrawList* drawList = ImGui::GetWindowDrawList();
         drawList->AddCircle(ImVec2(x, y), 9.0f, IM_COL32(255, 80, 80, 235), 24, 2.0f);
         drawList->AddCircleFilled(ImVec2(x, y), 2.5f, IM_COL32(255, 80, 80, 255));
-    }
-
-    bool ViewportPanel::consumeSculptDab(SculptDabRequest& outRequest) {
-        if (!pendingDab.wanted) return false;
-
-        outRequest = pendingDab;
-        pendingDab = SculptDabRequest{};
-        return true;
-    }
-
-    void ViewportPanel::updateSculptGesture() {
-        if (!sculptMode || !sculptAvailable) return;
-        if (!viewportState.hovered) return;
-
-        if (viewportState.gizmoActive) return;
-
-        const ImGuiIO& io = ImGui::GetIO();
-
-        ImDrawList* drawList = ImGui::GetWindowDrawList();
-        const ImU32 ringColour = sculptBrush.operation == 1 ? IM_COL32(235, 130, 110, 200)
-                                                      : IM_COL32(120, 200, 255, 200);
-        drawList->AddCircle(io.MousePos, 34.0f, ringColour, 48, 1.6f);
-        drawList->AddCircle(io.MousePos, 34.0f * 0.35f, ringColour, 32, 1.0f);
-
-        constexpr float kDabInterval = 1.0f / 45.0f;
-
-        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-            sinceLastDab = kDabInterval;
-            return;
-        }
-
-        sinceLastDab += io.DeltaTime;
-        if (sinceLastDab < kDabInterval) return;
-        sinceLastDab = 0.0f;
-
-        if (imageSize.x <= 0.0f || imageSize.y <= 0.0f) return;
-
-        const float px = (io.MousePos.x - imageTopLeft.x) / imageSize.x;
-        const float py = (io.MousePos.y - imageTopLeft.y) / imageSize.y;
-
-        pendingDab.wanted   = true;
-        pendingDab.ndcX     = px * 2.0f - 1.0f;
-        pendingDab.ndcY     = 1.0f - py * 2.0f;
-        pendingDab.radius   = sculptBrush.radius;
-        pendingDab.operation = sculptBrush.operation;
-        pendingDab.strength = sculptBrush.operation == 1 ? -sculptBrush.strength
-                                                   :  sculptBrush.strength;
     }
 
     void ViewportPanel::drawPlaceholder(const ImVec2& topLeft, const ImVec2& size) {
@@ -527,36 +480,15 @@ namespace editor {
 
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip(sculptAvailable
-                    ? "Sculpt voxels on the camera pivot plane. Left-drag to apply."
+                    ? "Open terrain import and sculpt tools. Left-drag on a surface."
                     : "The authoring cache is unavailable.");
-            }
-
-            if (sculptMode && sculptAvailable) {
-                ImGui::SameLine();
-                ImGui::SetNextItemWidth(110.0f);
-                ImGui::DragFloat("##brushRadius", &sculptBrush.radius,
-                                 0.5f, 1.0f, 500.0f, "R %.0f m");
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Brush radius, metres");
-
-                ImGui::SameLine();
-                ImGui::SetNextItemWidth(110.0f);
-                ImGui::DragFloat("##brushStrength", &sculptBrush.strength,
-                                 0.05f, 0.05f, 1.0f, "S %.2f", ImGuiSliderFlags_AlwaysClamp);
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Density strength per dab at the centre. Dabs accumulate "
-                                      "while the button is held.");
-                }
-
-                ImGui::SameLine();
-                ImGui::SetNextItemWidth(108.0f);
-                ImGui::Combo("##operation",&sculptBrush.operation,"Add\0Subtract\0Smooth\0Flatten\0");
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Flatten targets the horizontal plane through the dab.");
             }
 
 #endif
             if (!kProceduralEditor) drawTraceControls();
         }
 
+        if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) viewportState.hovered = false;
         ImGui::EndChild();
         ImGui::PopStyleColor();
     }

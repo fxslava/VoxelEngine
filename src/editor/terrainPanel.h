@@ -1,0 +1,23 @@
+#pragma once
+#include "compute/svo/terrainAuthoring.h"
+#include <memory>
+
+namespace editor {
+    class EditorScene;
+    class EditorCamera;
+    class ViewportPanel;
+
+    class TerrainPanel {
+    public:
+        using Factory = std::function<compute::svo::TerrainSampler()>;
+        TerrainPanel();
+        ~TerrainPanel();
+        void draw(EditorScene&, EditorCamera&, ViewportPanel&, Factory);
+        bool busy() const;
+        void shutdown();
+        void requestHistory(bool redo);
+    private:
+        struct Impl;
+        std::unique_ptr<Impl> state;
+    };
+}

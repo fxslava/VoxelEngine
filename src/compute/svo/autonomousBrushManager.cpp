@@ -2,6 +2,7 @@
 #include "compute/svo/rockModifierSystem.h"
 #include "compute/svo/sectorCodec.h"
 #include "compute/svo/voxelDataProvider.h"
+#include "compute/svo/cudaTerrain.h"
 #include "compute/svo/voxelLayer.h"
 #include "compute/streaming/packetContainer.h"
 
@@ -57,6 +58,8 @@ namespace {
 }
 
 struct AutonomousBrushManager::Impl {
+    struct Sampling;
+    std::shared_ptr<Sampling> sampling;
     CudaManager* cuda = nullptr;
     RockModifierSystem* rocks = nullptr;
     VoxelLayerRegistry* layers = nullptr;
@@ -123,7 +126,7 @@ struct AutonomousBrushManager::Impl {
         return rocks->stampSource(evaluator, fill, dParams, {hParams[item]}, {ref}, stream, stackOrder);
     }
 
-    bool blend(const VoxelLayer& layer, const std::vector<uint8_t>& bytes, uint32_t slot) {
+    bool blend(const VoxelLayerDesc& desc, const std::vector<uint8_t>& bytes, uint32_t slot) {
         std::vector<streaming::ContainerChunkView> views;
         if (bytes.size() > maxSectorBytes ||
             streaming::readContainer(bytes.data(), bytes.size(), views) != streaming::ContainerStatus::Ok)
@@ -140,7 +143,6 @@ struct AutonomousBrushManager::Impl {
         request.count = 1;
         request.chunkMask = 1ull << (found - views.begin());
         if (!decoder.decode(request, stream)) return false;
-        const auto& desc = layer.desc();
         cuda->launchKernel(composite, 1, 1, 1, SVO_PAGE_DIM, SVO_PAGE_DIM, 1, stream,
                            target(), 0u, layerPage, SVO_PAGE_DIM, uint32_t(desc.blend),
                            desc.blendRadius, kDensityBandVoxels * coarseWorldStep(world.getVoxelSizeX(), edits[item].key.lod));
@@ -164,7 +166,7 @@ struct AutonomousBrushManager::Impl {
             if (fileJob.valid()) {
                 if (fileJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
                 const auto data = fileJob.get();
-                if (data.empty() || !blend(layer, data, slot)) return fail();
+                if (data.empty() || !blend(layer.desc(), data, slot)) return fail();
             } else if (layer.isFileBacked()) {
                 uint64_t offset = 0, mask = 0;
                 uint32_t bytes = 0;
@@ -176,7 +178,7 @@ struct AutonomousBrushManager::Impl {
             } else if (layer.store().occupancyOf(key.lod, sector) & bit) {
                 std::vector<uint8_t> bytes;
                 if (!layer.pool().copyDurable(makeSectorKey(key.lod, sector), bytes) ||
-                    !blend(layer, bytes, slot)) return fail();
+                    !blend(layer.desc(), bytes, slot)) return fail();
             }
             ++layerIndex;
         }
@@ -400,6 +402,156 @@ struct AutonomousBrushManager::Impl {
     }
 };
 
+// A ray or a non-destructive voxel stroke reads final density without a
+// render slot. The scene thread snapshots the source only. File I/O, CUDA
+// allocation and synchronous readback run on the authoring worker.
+struct AutonomousBrushManager::Impl::Sampling {
+    struct Layer {
+        VoxelLayerDesc desc;
+        std::string path;
+        std::shared_ptr<const std::string> keep;
+        VoxelLayerFile file;
+    };
+    struct Source {
+        RockModifierSystem rocks;
+        std::vector<std::unique_ptr<Layer>> layers;
+    };
+    std::mutex gate;
+    Impl job;
+    CascadeSectorSpace space;
+    CudaTerrain<TerrainMaxLayers> terrain;
+    bool ready = false, closed = false;
+    std::shared_ptr<Source> snapshot;
+    uint64_t treeVersion = 0, placementVersion = 0, layerVersion = 0;
+
+    TerrainSampler capture(Impl& scene, const std::shared_ptr<Sampling>& self) {
+        const auto& liveRocks = *scene.rocks;
+        if (!snapshot || treeVersion != liveRocks.csgTree().version() ||
+            placementVersion != liveRocks.m_contentVersion || layerVersion != scene.layerGeneration()) {
+            auto next = std::make_shared<Source>();
+            next->rocks.m_cuda = scene.cuda;
+            next->rocks.m_svo = liveRocks.m_svo;
+            next->rocks.m_voxelizer = liveRocks.m_voxelizer;
+            next->rocks.m_placements = liveRocks.m_placements;
+            next->rocks.m_csg.adoptTree(liveRocks.csgTree());
+            if (scene.layers) for (const auto& layer : scene.layers->layers()) {
+                // In-memory test fixtures have no immutable backing to capture.
+                if (!layer || !layer->isFileBacked()) return {};
+                auto entry = std::make_unique<Layer>();
+                entry->path = layer->filePath();
+                entry->desc = layer->desc();
+                entry->keep = layer->retainBake();
+                next->layers.push_back(std::move(entry));
+            }
+            snapshot = std::move(next);
+            treeVersion = liveRocks.csgTree().version();
+            placementVersion = liveRocks.m_contentVersion;
+            layerVersion = scene.layerGeneration();
+        }
+        const auto editVersion = scene.provider->generation();
+        const auto atlas = scene.provider->terrain().generation();
+        return [self, source = snapshot, editVersion, atlas](VoxelChunkKey key, uint8_t* out) {
+            std::lock_guard lock(self->gate);
+            if (!out || self->closed || key.lod >= SVO_MAX_LODS) return false;
+            auto current = [&] {
+                return editVersion == self->job.provider->generation()
+                    && atlas == self->job.provider->terrain().generation();
+            };
+            if (!current() || cuCtxPushCurrent(self->job.cuda->getContext()) != CUDA_SUCCESS)
+                return false;
+            struct Pop { ~Pop() { CUcontext ignored; cuCtxPopCurrent(&ignored); } } pop;
+            const bool ok = self->sample(*source, key, out);
+            if (!ok && self->job.stream) cuStreamSynchronize(self->job.stream);
+            return ok && current();
+        };
+    }
+
+    bool initialize(SvoManager* svo) {
+        if (ready) return true;
+        if (job.stream) return false; // failed initialization, resources held for shutdown
+        const auto& w = job.world;
+        if (!space.initialize(w.gridX,w.gridY,w.gridZ) ||
+            cuStreamCreate(&job.stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS ||
+            cuMemAlloc(&job.scratch, 2 * pageBytes + sizeof(RockChunkParams)) != CUDA_SUCCESS ||
+            cuMemAllocHost(reinterpret_cast<void**>(&job.host), pageBytes + sizeof(RockChunkParams)) != CUDA_SUCCESS ||
+            !job.evaluator.initialize(job.cuda, svo) || !job.evaluator.reserveSinglePage())
+            return false;
+        job.layerPage = job.scratch + pageBytes;
+        job.dParams = job.layerPage + pageBytes;
+        job.hParams = reinterpret_cast<RockChunkParams*>(job.host + pageBytes);
+        ready = true;
+        return true;
+    }
+
+    bool sample(Source& source, VoxelChunkKey key, uint8_t* out) {
+        if (!initialize(source.rocks.m_svo)) return false;
+        const auto* grid = space.cascade(key.lod);
+        if (!grid || !grid->isValid() || uint32_t(key.x) >= grid->pageGridX() ||
+            uint32_t(key.y) >= grid->pageGridY() || uint32_t(key.z) >= grid->pageGridZ())
+            return false;
+        const auto index = (key.y * grid->pageGridZ() + key.z) * grid->pageGridX() + key.x;
+        const auto sector = grid->sectorOf(index);
+        const auto slot = grid->slotOf(index);
+        auto& store = job.provider->terrain();
+        const auto rev = store.revision(key);
+        if (rev && !terrain.prepare(*job.cuda, store, key, rev, true)) return false;
+
+        const auto status = job.provider->readBlocking(key, job.host);
+        if (status == VoxelRead::Ready) {
+            if (cuMemcpyHtoDAsync(job.scratch, job.host, pageBytes, job.stream) != CUDA_SUCCESS)
+                return false;
+        } else if (status == VoxelRead::Missing) {
+            job.edits[0].key = key;
+            job.rocks = &source.rocks;
+            if (!job.generate()) return false;
+            for (auto& layer : source.layers) {
+                if (!layer->file.isOpen() && !layer->file.open(layer->path)) return false;
+                uint64_t offset, mask;
+                uint32_t size;
+                if (!layer->file.locate(key.lod, sector, offset, size, mask) ||
+                    !(mask & (1ull << slot))) continue;
+                if (!size || size > maxSectorBytes) return false;
+                if (!job.decoder.isReady() && (!job.decoder.initialize(job.cuda) ||
+                    !job.decoder.reserveTransfer(maxSectorBytes))) return false;
+                std::vector<uint8_t> bytes;
+                if (!layer->file.readSector(key.lod, sector, bytes) ||
+                    !job.blend(layer->desc, bytes, slot)) return false;
+            }
+        } else return false;
+        if (rev && !terrain.apply(job.scratch, key.y, job.world.worldMin.y,
+                coarseWorldStep(job.world.getVoxelSizeX(), key.lod), job.stream)) return false;
+        if (cuMemcpyDtoHAsync(job.host, job.scratch, pageBytes, job.stream) != CUDA_SUCCESS ||
+            cuStreamSynchronize(job.stream) != CUDA_SUCCESS) return false;
+        std::memcpy(out, job.host, pageBytes);
+        return true;
+    }
+
+    void shutdown() {
+        std::lock_guard lock(gate);
+        closed = true;
+        if (job.stream) cuStreamSynchronize(job.stream);
+        terrain.destroy();
+        job.evaluator.destroy();
+        job.decoder.destroy();
+        if (job.scratch) cuMemFree(job.scratch);
+        if (job.host) cuMemFreeHost(job.host);
+        if (job.stream) cuStreamDestroy(job.stream);
+    }
+};
+
+TerrainSampler AutonomousBrushManager::captureSampler() {
+    if (!isReady() || !m->queue.empty()) return {};
+    if (!m->sampling) {
+        m->sampling = std::make_shared<Impl::Sampling>();
+        auto& job = m->sampling->job;
+        job.cuda = m->cuda;
+        job.world = m->world;
+        job.provider = m->provider;
+        job.composite = m->composite;
+    }
+    return m->sampling->capture(*m, m->sampling);
+}
+
 AutonomousBrushManager::AutonomousBrushManager() : m(std::make_unique<Impl>()) {}
 AutonomousBrushManager::~AutonomousBrushManager() { destroy(); }
 
@@ -457,6 +609,7 @@ void AutonomousBrushManager::destroy() {
     if (!m->queue.empty() && !flushPending())
         LOG_ERROR("[Brush] {} uncommitted dab(s) cancelled on shutdown", m->queue.size());
     if (m->fileJob.valid()) m->fileJob.wait();
+    if (m->sampling) m->sampling->shutdown();
     if (m->stream) CUDA_CHECK(cuStreamSynchronize(m->stream));
     m->evaluator.destroy();
     m->decoder.destroy();

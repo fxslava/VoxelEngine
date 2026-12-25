@@ -3,6 +3,7 @@
 #pragma once
 
 #include <string>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 #include <initializer_list>
@@ -22,6 +23,8 @@ private:
     CUstream mainStream = nullptr;
     CUstream asyncStream = nullptr;
 
+    // Private authoring and render streams may resolve kernels concurrently.
+    std::recursive_mutex m_kernelMutex;
     std::unordered_map<std::string, CUmodule> m_modules;
     std::unordered_map<uint64_t, CUfunction>  m_kernels;
 

@@ -31,6 +31,7 @@
 #include <memory>
 #include <thread>
 #include <functional>
+#include <future>
 #include <vector>
 
 using compute::svo::SVO_PAGE_DIM;
@@ -1756,4 +1757,60 @@ TEST(TerrainCanvasCompositing, DISABLED_APromotedColumnSuppressesItsFallbackTile
 
 TEST(TerrainCanvasCompositing, DISABLED_ChunksBorderingAPromotedColumnArePinnedToLod0) {
     GTEST_SKIP() << "needs a DX12 device to back the canvas";
+}
+
+
+TEST_F(PagedEditTest, PrivateVirtualTerrainWorkerMatchesEveryCascadeWithoutRenderGrants) {
+    using namespace compute::svo;
+    namespace fs = std::filesystem;
+    const auto path = fs::temp_directory_path() /
+        ("IsolithSampler-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    VoxelDataProvider data;
+    ASSERT_TRUE(data.open(path));
+    ASSERT_TRUE(data.bindGrid({kGridX,kGridY,kGridZ,kWorldMinX,kWorldMinY,kWorldMinZ,1}));
+    AutonomousBrushManager brush;
+    ASSERT_TRUE(brush.initialize(cuda, &svo, &rocks, &data));
+    const auto version = svo.getTableVersion();
+    auto& store = data.terrain();
+    {
+        auto tx = store.begin();
+        ASSERT_TRUE(tx);
+        for (unsigned lod = 0; lod < SVO_MAX_LODS; ++lod) {
+            TerrainPage tile{};
+            tile.desc.layer = 1;
+            tile.desc.key.lod = lod;
+            tile.desc.bottom = kWorldMinY;
+            const float h = kWorldMinY + 12.5f * (1u << lod);
+            tile.desc.minimum = tile.desc.maximum = h;
+            tile.bytes.resize(4096);
+            for (int i = 0; i < 1024; ++i)
+                std::memcpy(tile.bytes.data() + i * 4, &h, 4);
+            ASSERT_TRUE(tx->put(tile));
+        }
+        ASSERT_TRUE(tx->commit());
+    }
+    auto sampler = brush.captureSampler();
+    ASSERT_TRUE(sampler);
+    std::vector<uint8_t> density(SVO_PAGE_BYTES);
+    for (unsigned lod = 0; lod < SVO_MAX_LODS; ++lod) {
+        ASSERT_TRUE(std::async(std::launch::async, [&] {
+            return sampler({lod,0,0,0}, density.data());
+        }).get());
+        for (unsigned i = 0; i < density.size(); ++i) {
+            const int expected = std::clamp(int(127.5f - 63.5f * (float(i/1024) - 12.5f)), 0, 255);
+            ASSERT_NEAR(int(density[i]), expected, 1) << lod << "/" << i;
+        }
+    }
+    EXPECT_EQ(svo.getTableVersion(), version);
+    EXPECT_EQ(pager.pageManager()->residencyStats().requested, 0u);
+    EXPECT_EQ(pager.terrainStats().deviceBytes, 0u);
+    ASSERT_TRUE(store.undo());
+    EXPECT_FALSE(sampler({}, density.data()));
+    sampler = brush.captureSampler();
+    brush.destroy();
+    EXPECT_FALSE(sampler({}, density.data()));
+    ASSERT_TRUE(data.close());
+    std::error_code ec;
+    fs::remove_all(path, ec);
+    EXPECT_FALSE(ec);
 }

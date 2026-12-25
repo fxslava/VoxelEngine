@@ -1,6 +1,7 @@
 #pragma once
 
 #include "compute/svo/rockModifier.h"
+#include "compute/svo/terrainAuthoring.h"
 
 #include <cstddef>
 #include <functional>
@@ -85,6 +86,9 @@ namespace compute::svo {
         void destroy();
         bool isReady() const;
         void setLayerRegistry(VoxelLayerRegistry*);
+        // Capture on scene thread. Run on a worker, independently of render residency.
+        // Old callbacks fail closed after teardown or changed backing revisions.
+        TerrainSampler captureSampler();
         void setChunksChangedCallback(ChunksChangedFn);
         BrushChunkBox boxOf(const BrushDab&) const;
 

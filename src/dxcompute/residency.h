@@ -56,6 +56,19 @@ public:
         }
     }
 
+    // Only the just-completed GPU readback establishes which levels of
+    // detail were deferred. Retire by level, not by stale slot number:
+    // meanwhile the next frame may have recycled a slot for another key.
+    void retireBelow(unsigned minimumLod) {
+        for (auto it = current_.begin(); it != current_.end();) {
+            const unsigned lod = compute::svo::pageKeyLod(it->first);
+            if (lod < minimumLod) {
+                ++counters_[lod].evictions;
+                it = current_.erase(it);
+            } else ++it;
+        }
+    }
+
     bool isResident(Key key) const override { return current_.count(key) != 0; }
     bool drawable(Key key) const {
         auto it = current_.find(key);

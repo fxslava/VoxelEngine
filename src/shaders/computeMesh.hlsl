@@ -111,7 +111,7 @@ bool needsCaps(Page page) {
 
 uint capBase(uint pageIndex) {
     // Each live page needs a per-thread offset and the page sum.
-    return batchCount * Stride + pageIndex * (Threads + 1);
+    return batchCount * Stride + pageIndex * (Threads + 2);
 }
 
 uint capCell(Page page, uint face, uint cell, out float d[8], out float3 origin) {
@@ -132,9 +132,7 @@ uint capCell(Page page, uint face, uint cell, out float d[8], out float3 origin)
     return cube;
 }
 
-[numthreads(256,1,1)]
-void CountCaps(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
-    Page page = pages[group.x];
+void countFaces(Page page, uint pageIndex, uint tid) {
     if (!needsCaps(page)) return;
     uint n = 0;
     [loop]
@@ -147,49 +145,179 @@ void CountCaps(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
             n += cases[cube].y >> 28;
         }
     }
-    uint base = capBase(group.x);
+    uint base = capBase(pageIndex);
     uint start = exclusiveScan(tid, n);
     scratch[base + tid] = start;
     if (tid == Threads - 1) scratch[base + Threads] = start + n;
 }
 
-// Same scan drives stable handle resolution, vertex movement and indirect args.
-// The ordered live list is the survivor mask, with the freshly baked head first.
+[numthreads(256,1,1)]
+void CountCaps(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
+    countFaces(pages[group.x], group.x, tid);
+}
+
+// Count every body and cap before touching either the output table or
+// ExecuteIndirect arguments. A single cut across all subtrees preserves
+// the antichain: draw pages above the cut, and substitute each hidden
+// ancestor at the cut exactly once for its selected descendants.
+static const uint LodCount = 11;
+static const uint Deferred = 0xfffffffeu;
+static const uint Empty = 0xffffffffu;
+groupshared uint body[LodCount], totalCaps, firstLevel, lastDraw, available, missingThrough;
+
+uint bodyCount(uint i, Page page) {
+    uint n;
+    [branch]
+    if (i < batchCount) n = scratch[i * Stride + Cells + Blocks];
+    else n = oldSlices[page.slot].y;
+    return n;
+}
+
+[numthreads(256,1,1)]
+void Preflight(uint tid : SV_GroupIndex) {
+    if (tid < LodCount) body[tid] = 0;
+    if (!tid) {
+        firstLevel = LodCount;
+        lastDraw = totalCaps = missingThrough = 0;
+        available = (1u << LodCount) - 1;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    for (uint i = tid; i < liveCount; i += Threads) {
+        Page page = pages[i];
+        InterlockedMin(firstLevel, page.lod);
+        InterlockedAdd(body[page.lod], bodyCount(i, page));
+        if (i >= batchCount && oldSlices[page.slot].x == Deferred)
+            InterlockedMax(missingThrough, page.lod + 1);
+        if (needsCaps(page)) InterlockedAdd(totalCaps, scratch[capBase(i) + Threads]);
+        if (page.visible & 1) {
+            InterlockedMax(lastDraw, page.lod);
+            InterlockedAnd(available, ((2u << page.lod) - 1) | (page.visible >> 8));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (tid != 0) return;
+
+    uint bodies = 0, cut = LodCount, uniformCut = LodCount, retained = 0;
+    for (int lod = LodCount - 1; lod >= 0; --lod) {
+        bodies += body[lod];
+        if (bodies > vertexCapacity || lod < int(missingThrough) || !(available & (1u << lod))) continue;
+        if (lod >= int(lastDraw)) uniformCut = lod;
+        if (lod > int(firstLevel)) {
+            cut = lod;
+            retained = bodies;
+        }
+    }
+    uint required = bodies + totalCaps;
+    if (required <= vertexCapacity && !missingThrough) cut = 0;
+    uint plan = capBase(liveCount);
+    scratch[plan] = cut;
+    scratch[plan + 1] = required;
+    scratch[plan + 2] = retained;
+    scratch[plan + 3] = uniformCut;
+    scratch[plan + 4] = bodies;
+}
+
+bool selected(Page page, uint cut) {
+    return page.lod >= cut && ((page.visible & 1) || (page.lod == cut && (page.visible & 128)));
+}
+
+// Only a pressure frame needs a second cap pass. Compare aligned, half-open
+// boxes in LOD0 coordinates. Require positive overlap on both tangents so
+// that edge/corner contacts never generate a face.
+groupshared uint faces;
+[numthreads(256,1,1)]
+void CountFallbackCaps(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
+    if (!tid) faces = scratch[capBase(liveCount)];
+    GroupMemoryBarrierWithGroupSync();
+    uint cut = faces;
+    GroupMemoryBarrierWithGroupSync();
+    if (!cut || cut == LodCount) return;
+    Page page = pages[group.x];
+    if (!selected(page, cut)) return;
+    int3 lo = page.coord << page.lod, hi = (page.coord + 1) << page.lod;
+    if (!tid) faces = 0;
+    GroupMemoryBarrierWithGroupSync();
+    uint mask = 0;
+    for (uint j = tid; j < liveCount; j += Threads) {
+        Page other = pages[j];
+        if (page.lod == other.lod || !selected(other, cut)) continue;
+        int3 a = other.coord << other.lod, b = (other.coord + 1) << other.lod;
+        bool3 overlap = min(hi, b) > max(lo, a);
+        if (overlap.y && overlap.z) mask |= (lo.x == b.x ? 2 : 0) | (hi.x == a.x ? 4 : 0);
+        if (overlap.x && overlap.z) mask |= (lo.y == b.y ? 8 : 0) | (hi.y == a.y ? 16 : 0);
+        if (overlap.x && overlap.y) mask |= (lo.z == b.z ? 32 : 0) | (hi.z == a.z ? 64 : 0);
+    }
+    InterlockedOr(faces, mask);
+    GroupMemoryBarrierWithGroupSync();
+    page.visible = 1 | faces;
+    GroupMemoryBarrierWithGroupSync();
+    if (!tid) scratch[capBase(group.x) + Threads + 1] = page.visible;
+    countFaces(page, group.x, tid);
+}
+
 groupshared uint carry, emitted, overflow, center, visibleVertices, visiblePages;
+groupshared uint deferred, replaced, fallbackCaps;
+
 [numthreads(256,1,1)]
 void Compact(uint tid : SV_GroupIndex) {
     if (tid == 0) {
         carry = emitted = overflow = center = visibleVertices = visiblePages = 0;
+        deferred = replaced = fallbackCaps = 0;
     }
     GroupMemoryBarrierWithGroupSync();
-    uint hash = 2166136261u;
+    uint plan = capBase(liveCount);
+    uint cut = scratch[plan], required = scratch[plan + 1];
+    bool uniformOnly = false;
+    if (cut && cut < LodCount) {
+        for (uint k = tid; k < liveCount; k += Threads) {
+            if (selected(pages[k], cut) && (scratch[capBase(k) + Threads + 1] & 126))
+                InterlockedAdd(fallbackCaps, scratch[capBase(k) + Threads]);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    // If even the new boundary exceeds the remainder, use a uniform
+    // ancestor level. A uniform cover has no cross-LOD faces.
+    if (cut && scratch[plan + 2] + fallbackCaps > vertexCapacity) {
+        cut = scratch[plan + 3];
+        uniformOnly = true;
+    }
+    bool keepBodies = scratch[plan + 4] + (uniformOnly ? 0 : fallbackCaps) <= vertexCapacity;
     for (uint base = 0; base < liveCount; base += Threads) {
         uint i = base + tid;
-        uint n = 0, capCount = 0;
+        uint n = 0, count = 0;
+        bool defer = false;
         Page page = (Page)0;
         if (i < liveCount) {
             page = pages[i];
-            [branch]
-            if (i < batchCount) n = scratch[i * Stride + Cells + Blocks];
-            else n = oldSlices[page.slot].y;
-            if (needsCaps(page)) capCount = scratch[capBase(i) + Threads];
-            n += capCount;
+            count = bodyCount(i, page);
+            if (cut) {
+                if ((page.visible & 1) && page.lod < cut) InterlockedAdd(replaced, 1);
+                defer = page.lod < cut && (!keepBodies ||
+                        (i >= batchCount && oldSlices[page.slot].x == Deferred));
+                page.visible = selected(page, cut) ?
+                    (uniformOnly ? 1 : scratch[capBase(i) + Threads + 1]) : 0;
+            }
+            scratch[capBase(i) + Threads + 1] = page.visible;
+            if (!defer) n = count;
+            if (needsCaps(page)) n += scratch[capBase(i) + Threads];
         }
-        uint first = carry + exclusiveScan(tid, n);
+        // Capture the carry in every lane before the scan's first barrier.
+        uint start = carry;
+        uint first = start + exclusiveScan(tid, n);
         if (i < liveCount) {
-            // Reject an entire run on overflow. A partial triangle or a surviving
-            // handle into recycled storage must never reach ExecuteIndirect.
-            uint kept = n;
-            if (n > 0 && first + n > vertexCapacity) {
-                kept = 0;
+            // A failed range check after preflight is an invariant violation.
+            if (n > 0 && (first > vertexCapacity || n > vertexCapacity - first)) {
+                n = 0;
+                defer = true;
                 InterlockedAdd(overflow, 1);
             }
-            uint draw = (page.visible & 1) ? kept : 0;
-            // Faces change with visibility. Only the original MC body survives
-            // compaction. The cap for this frame starts just after that body.
-            slices[page.slot] = uint2(kept ? first : 0xffffffffu, kept ? kept - capCount : 0);
+            if (defer) InterlockedAdd(deferred, 1);
+            uint draw = (page.visible & 1) ? n : 0;
+            // Keep the intended body count of a deferred handle until the
+            // CPU retires it. It must never be treated as an empty MC page.
+            slices[page.slot] = uint2(defer ? Deferred : (n ? first : Empty), count);
             commands[i] = uint4(draw, 1, draw ? first : 0, 0);
-            InterlockedAdd(emitted, kept);
+            InterlockedAdd(emitted, n);
             if (draw) {
                 InterlockedAdd(visibleVertices, draw);
                 InterlockedAdd(visiblePages, 1);
@@ -201,15 +329,16 @@ void Compact(uint tid : SV_GroupIndex) {
         GroupMemoryBarrierWithGroupSync();
     }
     if (tid == 0) {
+        uint hash = 2166136261u;
         for (uint j = 0; j < liveCount; ++j) {
             uint d = sampleAt(pages[j].slot, uint3(16,16,16));
             hash = (hash ^ d) * 16777619u;
         }
-        counters.Store4(0, uint4(carry, emitted, overflow, liveCount));
+        counters.Store4(0, uint4(required, emitted, overflow, liveCount));
         counters.Store4(16, uint4(center, visibleVertices, visiblePages, hash));
+        counters.Store4(32, uint4(deferred, replaced, cut, cut == LodCount ? replaced : 0));
     }
 }
-
 float3 unitVector(float3 v) {
     return v * rsqrt(dot(v, v) + 1e-12f);
 }
@@ -257,9 +386,10 @@ void emitCell(uint first, uint cube, float3 origin, float d[8], uint planeAxis) 
 [numthreads(256,1,1)]
 void EmitCaps(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     Page page = pages[group.x];
+    page.visible = scratch[capBase(group.x) + Threads + 1];
     if (!needsCaps(page)) return;
     uint2 slice = slices[page.slot];
-    if (slice.x == 0xffffffffu) return;
+    if (slice.x >= Deferred) return;
     uint first = slice.x + slice.y + scratch[capBase(group.x) + tid];
     [loop]
     for (uint face = 0; face < 6; ++face) {
@@ -284,7 +414,7 @@ void Emit(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     if (cube == 0 || cube == 255) return;
     Page page = pages[group.y];
     uint2 slice = slices[page.slot];
-    if (!slice.y) return;
+    if (!slice.y || slice.x >= Deferred) return;
 
     uint first = slice.x + scratch[base + Cells + group.x] + (packed >> 8);
     uint3 p = cellCoord(id);
@@ -302,6 +432,7 @@ void CopySurvivors(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     uint slot = pages[batchCount + group.x].slot;
     uint2 dst = slices[slot];
     uint src = oldSlices[slot].x;
+    if (dst.x >= Deferred || src >= Deferred) return;
     for (uint i = tid; i < dst.y; i += Threads)
         vertices[dst.x + i] = previous[src + i];
 }

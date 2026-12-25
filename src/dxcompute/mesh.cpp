@@ -87,7 +87,7 @@ void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, u
     const DWORD length = GetModuleFileNameW(nullptr, exe, 32768);
     if (!length || length >= 32768) throw std::runtime_error("Cannot locate mesh shaders");
     const auto shader = std::filesystem::path(exe).parent_path() / L"shaders" / L"computeMesh.hlsl";
-    constexpr const char* entries[NumPasses] = { "Count", "ScanPages", "Compact", "Emit", "CopySurvivors",
+    constexpr const char* entries[NumPasses] = { "Count", "ScanPages", "Preflight", "CountFallbackCaps", "Compact", "Emit", "CopySurvivors",
                                                 "CountCaps", "EmitCaps" };
     for (unsigned i = 0; i < NumPasses; ++i) {
         const HRESULT compiled = D3DCompileFromFile(shader.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
@@ -107,7 +107,7 @@ void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, u
     }
     for (auto& table : slices_)
         table = buffer(device, slots * 8ull, D3D12_HEAP_TYPE_DEFAULT, L"Mesh handle table");
-    scratch_ = buffer(device, (maxBatch * ScratchStride + slots * 257ull) * 4ull, D3D12_HEAP_TYPE_DEFAULT, L"MC scan");
+    scratch_ = buffer(device, (maxBatch * ScratchStride + slots * 258ull + 8) * 4ull, D3D12_HEAP_TYPE_DEFAULT, L"MC scan");
     counters_ = buffer(device, sizeof(MeshStats), D3D12_HEAP_TYPE_DEFAULT, L"Mesh counters");
 }
 
@@ -161,12 +161,20 @@ void Mesh::record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batc
         dispatch(CountCaps, static_cast<unsigned>(count), 1);
         list->ResourceBarrier(1, &scratchBarrier);
     }
+    // Resolve capacity before publishing any slices. On the ordinary path
+    // CountFallbackCaps exits uniformly without touching the density pool.
+    dispatch(Preflight, 1, 1);
+    list->ResourceBarrier(1, &scratchBarrier);
+    if (count) {
+        dispatch(CountFallbackCaps, static_cast<unsigned>(count), 1);
+        list->ResourceBarrier(1, &scratchBarrier);
+    }
     dispatch(Compact, 1, 1);
-    const auto published = orderUav(newTable);
-    list->ResourceBarrier(1, &published);
+    const D3D12_RESOURCE_BARRIER published[] = {orderUav(newTable), scratchBarrier};
+    list->ResourceBarrier(2, published);
     // Head and tail are disjoint by construction. Neither dispatch waits for the other.
     if (incoming) dispatch(Emit, Blocks, incoming);
-    if (caps) dispatch(EmitCaps, static_cast<unsigned>(count), 1);
+    if (count) dispatch(EmitCaps, static_cast<unsigned>(count), 1);
     if (!survivors.empty()) dispatch(CopySurvivors, static_cast<unsigned>(survivors.size()), 1);
 
     // Copy diagnostics to the frame's readback slot without a CPU or queue wait.

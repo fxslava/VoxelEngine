@@ -17,6 +17,7 @@ namespace core {
 namespace dxcompute {
     struct GeometryStats {
         uint64_t frame = 0, gpuFrame = 0;
+        unsigned minimumLod = 0;
         unsigned requestedBudgetMB = 0, effectiveBudgetMB = 0, capacity = 0;
         HRESULT allocationResult = S_OK;
         unsigned requested = 0, resident = 0, admitted = 0, fallback = 0, uncovered = 0;
@@ -58,6 +59,7 @@ namespace dxcompute {
         compute::svo::VistaManager vista_;
         compute::svo::VirtualGeometryFrame plan_;
         Residency residency_;
+        unsigned minimumLod_ = 0;
         GeometryStats stats_;
         Density source_;
         compute::svo::VoxelDataProvider* edits_ = nullptr;

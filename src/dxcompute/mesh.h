@@ -10,8 +10,11 @@ namespace dxcompute {
 struct MeshStats {
     unsigned requiredVertices, emittedVertices, overflowPages, activePages;
     unsigned slot0Center, visibleVertices, visiblePages, densityHash;
+    // Replaced descendants are covered, not rejected. Only uncoveredPages
+    // indicates that even the coarsest available cover could not be funded.
+    unsigned deferredPages, deferredVisiblePages, minimumLod, uncoveredPages;
 };
-static_assert(sizeof(MeshStats) == 32);
+static_assert(sizeof(MeshStats) == 48);
 
 class Mesh {
 public:
@@ -34,7 +37,7 @@ public:
 
 private:
     using Buffer = Microsoft::WRL::ComPtr<ID3D12Resource>;
-    enum Pass { Count, ScanPages, Compact, Emit, CopySurvivors, CountCaps, EmitCaps, NumPasses };
+    enum Pass { Count, ScanPages, Preflight, CountFallbackCaps, Compact, Emit, CopySurvivors, CountCaps, EmitCaps, NumPasses };
     static constexpr unsigned Frames = 3;
     unsigned slots_ = 0, batchLimit_ = 0, capacity_ = 0;
     unsigned active_ = 0;

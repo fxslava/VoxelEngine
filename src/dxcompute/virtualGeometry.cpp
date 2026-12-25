@@ -139,6 +139,7 @@ void VirtualGeometryManager::configureMesh() {
 
 void VirtualGeometryManager::invalidateMesh() {
     firstFrame_ = tick_ + 1;
+    minimumLod_ = stats_.minimumLod = 0;
     stats_.gpuFrame = 0;
     stats_.gpu = {};
     packet.commands = nullptr;
@@ -248,6 +249,8 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
             residency_.dirtyIfChanged(k, source_.revision(page(k)));
     }
     if (vista_.update(eye.x, eye.y, eye.z)) {
+        // A changed vista (including edits) gets another chance to refine.
+        minimumLod_ = 0;
         wanted_.clear();
         // Vista keys are anchors in LOD0. The ledger and parentKeyOf work
         // in cascade coordinates. A positive halo comes from the same
@@ -261,6 +264,13 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
     }
     auto needed = wanted_;
     expandNeededAncestors(needed, SVO_MAX_LODS);
+    stats_.minimumLod = minimumLod_;
+    if (minimumLod_) {
+        // Keep wanted_ intact for coverage checks. Its ancestor expansion
+        // already includes every request at the selected minimum LOD.
+        needed.erase(std::remove_if(needed.begin(), needed.end(),
+            [&](const auto& c) { return pageKeyLod(c.key) < minimumLod_; }), needed.end());
+    }
     residency_.plan(plan_, needed, Batch, Refresh);
     plan_.phase3(*this);
     stats_.planningMicros = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -339,6 +349,7 @@ void VirtualGeometryManager::meshOperations(const Ops& ops) {
     survivors_.clear();
     std::array<bool, Slots> added{};
     for (auto& op : ops) {
+        if (!residency_.drawable(op.addKey)) continue;
         added[op.slot] = true;
         batch_.push_back(page(op.addKey, op.slot, visible_.count(op.addKey) != 0));
     }
@@ -348,12 +359,23 @@ void VirtualGeometryManager::meshOperations(const Ops& ops) {
         batch_.push_back(page(k, slot, visible_.count(k) != 0));
     }
     for (auto& [k,e] : residency_.pages())
-        if (!added[e.slot]) survivors_.push_back(page(k,e.slot,visible_.count(k) != 0));
+        if (e.ready && !added[e.slot]) survivors_.push_back(page(k,e.slot,visible_.count(k) != 0));
     // A cross-cascade interface has two different MC contours. Close
     // their exposed difference, in both directions. Each finer unit finds
     // the coarser one on the far side using the same parent arithmetic.
     std::array<unsigned, Slots> masks{};
+    static_assert(SVO_MAX_LODS == 11); // computeMesh.hlsl::LodCount
     for (auto k : visible_) {
+        // The shader may choose any complete level of this same cover.
+        // A pending upload cannot stand in for a ready descendant.
+        const auto slot = residency_.pages().at(k).slot;
+        for (auto a = k; pageKeyLod(a) + 1 < SVO_MAX_LODS;) {
+            a = parentKeyOf(a);
+            auto it = residency_.pages().find(a);
+            if (it == residency_.pages().end() || !it->second.ready) continue;
+            masks[it->second.slot] |= Page::Cover;
+            masks[slot] |= Page::Available << pageKeyLod(a);
+        }
         for (unsigned face=0; face<6; ++face) {
             const int d = (face & 1) ? 1 : -1;
             const auto axis = face >> 1;
@@ -414,6 +436,21 @@ void VirtualGeometryManager::meshOperations(const Ops& ops) {
 
 void VirtualGeometryManager::inspect(unsigned index, uint64_t frame) {
     auto s = mesh_.stats(index);
+    const auto& f = frames_[index];
+    const bool invalid = s.overflowPages || s.visibleVertices > s.emittedVertices ||
+        s.emittedVertices > f.capacity || s.visiblePages > s.activePages ||
+        (!s.minimumLod && (s.requiredVertices != s.emittedVertices || s.deferredPages));
+    if (invalid || s.minimumLod || (FAILED(f.allocationResult) && frame == firstFrame_)) {
+        LOG_WARN("DX12 mesh pressure | scene '{}' GPU {} eye ({}, {}, {}) | requested {} MiB effective {} MiB "
+                 "allocation {:#010x} capacity {} required {} emitted {} visible {} | deferred {} "
+                 "replaced visible {} rejected visible {} overflow {} minimum LOD {}",
+                 f.scene, frame, f.eye.x, f.eye.y, f.eye.z, f.requestedMB, f.effectiveMB,
+                 uint32_t(f.allocationResult), f.capacity, s.requiredVertices, s.emittedVertices,
+                 s.visibleVertices, s.deferredPages, s.deferredVisiblePages, s.uncoveredPages,
+                 s.overflowPages, s.minimumLod);
+    }
+    if (invalid)
+        throw std::runtime_error("Mesh compaction range invariant failed");
     if (frame < firstFrame_) return;
     stats_.gpuFrame = frame;
     stats_.gpu = s;
@@ -421,7 +458,12 @@ void VirtualGeometryManager::inspect(unsigned index, uint64_t frame) {
         LOG_INFO("GPU {} | pages {} vertices {} drawn {} in {} draws overflow {} density[0] {} hash {:08x}",
                  frame,s.activePages,s.emittedVertices,s.visibleVertices,s.visiblePages,s.overflowPages,
                  s.slot0Center,s.densityHash);
-    if (s.overflowPages) throw std::runtime_error("Mesh capacity exceeded");
+    if (s.minimumLod) {
+        // The GPU deferred whole levels, including the intervening frame
+        // while this readback was in flight. Remove them before admission.
+        residency_.retireBelow(s.minimumLod);
+        minimumLod_ = std::max(minimumLod_, std::min(s.minimumLod, SVO_MAX_LODS - 1));
+    }
 }
 
 void VirtualGeometryManager::finish() {

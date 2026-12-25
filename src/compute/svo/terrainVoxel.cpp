@@ -258,10 +258,11 @@ bool sculptVoxel(TerrainStore& store,const TerrainStroke& stroke,const TerrainSa
     std::set<Coord> dirty;
     auto area=std::make_unique<std::array<Brick,7>>();
     TerrainPage page,peer;
+    auto output=std::make_unique<Brick>();
     const Coord count{int(g.x),int(g.y),int(g.z)};
     const double origin[]={g.originX,g.originY,g.originZ};
     const double pitch=g.pitch;
-    progress.scratchPeak=8*sizeof(Samples::Slot)+sizeof(*area)+4*N;
+    progress.scratchPeak=8*sizeof(Samples::Slot)+sizeof(*area)+5*N;
     size_t done=0;
     for(const auto& dab:stroke.dabs) {
         if(progress.cancel.load()) return fail("Cancelled");
@@ -301,16 +302,24 @@ bool sculptVoxel(TerrainStore& store,const TerrainStroke& stroke,const TerrainSa
             Coord c{x,y,z};
             if(!resolve(samples,*tx,stroke,keyOf(c),page,(*area)[0]))
                 return fail("Cannot read composed density or selected voxel layer");
+            uint32_t neighbors=0;
             if(smooth) for(int f=0;f<6;++f) {
                 Coord n=c;
                 const int axis=f/2;
                 n[axis]+=(f&1)?1:-1;
-                if(n[axis]>=0 && n[axis]<count[axis] &&
-                   !resolve(samples,*tx,stroke,keyOf(n),peer,(*area)[f+1]))
+                if(n[axis]<0 || n[axis]>=count[axis]) continue;
+                neighbors|=1u<<f;
+                if(!resolve(samples,*tx,stroke,keyOf(n),peer,(*area)[f+1]))
                     return fail("Cannot resolve smoothing halo");
             }
-            bool changed=false;
-            for(int j=0;j<N;++j) {
+            if(stroke.dispatch) {
+                TerrainPoint first{float(origin[0]+pitch*32*x),float(origin[1]+pitch*32*y),
+                                   float(origin[2]+pitch*32*z)};
+                static_assert(sizeof(*area)==7*N);
+                if(!stroke.dispatch({dab,first,g.pitch,(*area)[0].data(),output->data(),neighbors}))
+                    return fail("Private GPU voxel brush failed");
+            } else for(int j=0;j<N;++j) { // Reference implementation for device-free tests.
+
                 const Coord local{j%32,j/1024,(j/32)%32};
                 const int before=(*area)[0][j];
                 int filtered=before;
@@ -326,10 +335,13 @@ bool sculptVoxel(TerrainStore& store,const TerrainStroke& stroke,const TerrainSa
                     }
                     filtered=(sum+4)/8;
                 }
-                int after=brush.apply(origin[0]+pitch*(32*x+local[0]),origin[1]+pitch*(32*y+local[1]),
-                                      origin[2]+pitch*(32*z+local[2]),before,filtered);
-                if(after==before) continue;
-                page.bytes[j]=uint8_t(after);
+                (*output)[j]=uint8_t(brush.apply(origin[0]+pitch*(32*x+local[0]),origin[1]+pitch*(32*y+local[1]),
+                                                origin[2]+pitch*(32*z+local[2]),before,filtered));
+            }
+            bool changed=false;
+            for(int j=0;j<N;++j) {
+                if((*output)[j]==(*area)[0][j]) continue;
+                page.bytes[j]=(*output)[j];
                 page.bytes[j+N]=255;
                 changed=true;
             }
@@ -338,7 +350,7 @@ bool sculptVoxel(TerrainStore& store,const TerrainStroke& stroke,const TerrainSa
                 TerrainStack stack;
                 const auto status=store.read(keyOf(c),stack,true);
                 if(status!=VoxelRead::Ready && status!=VoxelRead::Missing) return fail("Cannot inspect target layers");
-                uint64_t payload=8*sizeof(Samples::Slot)+sizeof(*area)+4*N;
+                uint64_t payload=8*sizeof(Samples::Slot)+sizeof(*area)+5*N;
                 for(auto& layer:stack) payload+=layer->bytes.size();
                 progress.scratchPeak=(std::max)(progress.scratchPeak,payload);
                 for(auto& layer:stack) {

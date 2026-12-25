@@ -1,0 +1,139 @@
+#include "compute/svo/terrainStore.h"
+#include <gtest/gtest.h>
+#include <chrono>
+#include <cstring>
+#include <fstream>
+#include <thread>
+
+namespace {
+using namespace compute::svo;
+namespace fs = std::filesystem;
+constexpr VoxelEditGrid grid{128,32,93,-999,-300,-20,0.5f};
+TerrainPage tile(uint64_t layer, int x, int lo, int hi, float value) {
+    TerrainPage p{{layer,{0,x,lo,-8},hi,int32_t(100-layer),TerrainKind::Height,
+                   TerrainOp::Union,-300,value,value},std::vector<uint8_t>(4096)};
+    for(size_t i=0;i<4096;i+=4) std::memcpy(&p.bytes[i],&value,4);
+    return p;
+}
+
+class TerrainStoreTest : public testing::Test {
+protected:
+    TerrainStore store;
+    fs::path dir;
+    void SetUp() override {
+        dir=fs::temp_directory_path()/("vta-test-"+std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+        ASSERT_TRUE(fs::create_directory(dir));
+        ASSERT_TRUE(store.open(dir,8192,1));
+        ASSERT_TRUE(store.bindGrid(grid));
+    }
+    void TearDown() override {
+        store.close();
+        std::error_code ec;
+        fs::remove_all(dir,ec);
+    }
+    VoxelRead poll(VoxelChunkKey q,TerrainStack& stack) {
+        auto until=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+        VoxelRead status;
+        while((status=store.read(q,stack))==VoxelRead::Pending && std::chrono::steady_clock::now()<until)
+            std::this_thread::yield();
+        return status;
+    }
+};
+TEST_F(TerrainStoreTest, SpansRemovalUndoAndDurableMixedStack) {
+    auto low=tile(1,-2,-3,-1,21), high=tile(2,-2,1,2,100);
+    TerrainPage brick{{3,{0,-2,-1,-8},-1,102,TerrainKind::Voxel,TerrainOp::Masked},
+                      std::vector<uint8_t>(65536,255)};
+    auto tx=store.begin(0);
+    ASSERT_TRUE(tx);
+    ASSERT_TRUE(tx->put(low));
+    ASSERT_TRUE(tx->put(high));
+    ASSERT_TRUE(tx->put(brick));
+    TerrainPage scratch;
+    EXPECT_EQ(tx->lookup(1,TerrainKind::Height,high.desc.key,scratch),VoxelRead::Ready);
+    EXPECT_EQ(scratch.bytes,low.bytes);
+    EXPECT_FALSE(store.occupied(low.desc.key));
+    ASSERT_TRUE(tx->commit());
+    EXPECT_FALSE(store.begin(0));
+    EXPECT_EQ(store.stats().ramBytes,0u);
+    EXPECT_FALSE(store.occupied({0,-2,0,-8}));
+    TerrainStack stack;
+    ASSERT_EQ(store.read(brick.desc.key,stack,true),VoxelRead::Ready);
+    ASSERT_EQ(stack.size(),2u);
+    EXPECT_EQ(stack[0]->bytes,low.bytes);
+    EXPECT_EQ(stack[1]->bytes,brick.bytes);
+    tx=store.begin();
+    ASSERT_TRUE(tx->put(tile(1,-2,2,3,200)));
+    ASSERT_TRUE(tx->commit());
+    EXPECT_FALSE(store.occupied(low.desc.key));
+    EXPECT_EQ(store.revision(low.desc.key),2u);
+    EXPECT_EQ(store.revision(high.desc.key),1u);
+    ASSERT_EQ(poll({0,-2,2,-8},stack),VoxelRead::Ready);
+    ASSERT_EQ(stack.size(),2u);
+    EXPECT_EQ(stack.front()->desc.layer,2u);
+    ASSERT_TRUE(store.undo());
+    EXPECT_EQ(store.revision(low.desc.key),3u);
+    EXPECT_TRUE(store.occupied(low.desc.key));
+    ASSERT_TRUE(store.saveTo(dir/"copy",3));
+    store.close();
+    ASSERT_TRUE(store.open(dir/"copy"));
+    auto other=grid; other.originY++;
+    EXPECT_FALSE(store.bindGrid(other));
+    ASSERT_TRUE(store.redo());
+    EXPECT_EQ(store.revision(low.desc.key),4u);
+    EXPECT_FALSE(store.occupied(low.desc.key));
+    tx=store.begin();
+    ASSERT_TRUE(tx->eraseLayer(3));
+    ASSERT_TRUE(tx->commit());
+    EXPECT_FALSE(store.occupied(brick.desc.key));
+    ASSERT_TRUE(store.undo());
+    ASSERT_TRUE(store.occupied(brick.desc.key));
+}
+TEST_F(TerrainStoreTest, BoundCacheRecoverTailAndRejectPayloadDamage) {
+    auto tx=store.begin();
+    for(int i=0;i<96;++i) ASSERT_TRUE(tx->put(tile(1,i,-4,8,float(i))));
+    ASSERT_TRUE(tx->commit());
+    auto end=store.stats().diskBytes;
+    TerrainStack stack;
+    for(int i=0;i<96;++i) {
+        auto expected=tile(1,i,-4,8,float(i));
+        ASSERT_EQ(poll(expected.desc.key,stack),VoxelRead::Ready);
+        ASSERT_EQ(stack.size(),1u);
+        EXPECT_EQ(stack.front()->bytes,expected.bytes);
+    }
+    auto stats=store.stats();
+    EXPECT_LE(stats.peakBytes,8192u);
+    EXPECT_LE(stats.peakQueue,1u);
+    EXPECT_GE(stats.evictions,94u);
+    EXPECT_EQ(stats.pages,96u);
+    tx=store.begin();
+    ASSERT_TRUE(tx->eraseLayer(1));
+    ASSERT_TRUE(tx->commit());
+    store.close();
+    auto path=dir/"terrain.vta";
+    fs::resize_file(path,fs::file_size(path)-1);
+    ASSERT_TRUE(store.open(dir));
+    EXPECT_EQ(store.stats().diskBytes,end);
+    EXPECT_EQ(store.stats().pages,96u);
+    store.close();
+    std::fstream f(path,std::ios::binary|std::ios::in|std::ios::out);
+    ASSERT_TRUE(f.seekp(512).put(1));
+    f.close();
+    ASSERT_TRUE(store.open(dir));
+    EXPECT_TRUE(store.occupied({0,0,0,-8}));
+    EXPECT_EQ(poll({0,0,0,-8},stack),VoxelRead::Failed);
+    EXPECT_FALSE(store.saveTo(dir/"bad"));
+}
+TEST_F(TerrainStoreTest, AbortedAndOverfullStacksNeverPublish) {
+    auto tx=store.begin();
+    ASSERT_TRUE(tx->put(tile(1,1,0,1,3)));
+    tx.reset();
+    EXPECT_EQ(store.generation(),0u);
+    tx=store.begin();
+    for(unsigned i=1;i<=16;++i) ASSERT_TRUE(tx->put(tile(i,1,0,1,3)));
+    EXPECT_FALSE(tx->put(tile(17,1,0,1,4)));
+    EXPECT_FALSE(tx->commit());
+    EXPECT_EQ(store.stats().pages,0u);
+    EXPECT_EQ(fs::file_size(dir/"terrain.vta"),0u);
+}
+}

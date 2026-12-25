@@ -5,6 +5,7 @@
 #include "editor/headlessRoute.h"
 #include <d3d12sdklayers.h>
 #include <filesystem>
+#include <memory>
 #include "dxcompute/virtualGeometry.h"
 #include "assets/assetManager.h"
 #include <imgui.h>
@@ -172,6 +173,15 @@ void enableDebugLayer() {
 }
 
 int wmain(int argc, wchar_t** argv) {
+    // The logger opens logs/engine.log before EditorApp discovers its root.
+    // A portable editor must never truncate the caller's log or need write
+    // access to the caller's directory. Keep source-tree CLI paths unchanged.
+    const fs::path home = core::getAssetFullPath(L"");
+    std::error_code ec;
+    if (fs::is_regular_file(home / "assets/scenes/Foundry.scene", ec)) {
+        fs::current_path(home, ec);
+        if (ec) return 1;
+    }
     core::Logger::init();
     ComPtr<ID3D12InfoQueue> info;
     try {
@@ -189,7 +199,9 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (!mountain) {
             if (debugRequested) enableDebugLayer();
-            const int result = editor::runNativeEditor(debugRequested ? &info : nullptr);
+            // ComPtr overloads operator&. Its proxy would also wrap the null
+            // branch and dereference it when converting back to ComPtr*.
+            const int result = editor::runNativeEditor(debugRequested ? std::addressof(info) : nullptr);
             if (!report(info.Get())) return 2;
             LOG_INFO("DX12 editor finished with status {}", result);
             return result;

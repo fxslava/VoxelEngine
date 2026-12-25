@@ -648,7 +648,7 @@ namespace compute::streaming {
         for (uint32_t lod = 0; lod < m_cascades; ++lod) {
             const auto* sectors = m_pages.sectorCube(lod);
             if (!sectors) continue;
-            sectors->forEachOccupied([&](uint32_t, int32_t x, int32_t y, int32_t z) {
+            sectors->forEachOccupied([&](uint32_t, uint64_t, int32_t x, int32_t y, int32_t z) {
                 SectorRef ref;
                 uint32_t bytes = 0;
                 uint64_t occupancy = 0;

@@ -31,6 +31,7 @@ namespace compute::svo {
         uint64_t commits = 0, evictions = 0, backpressure = 0, conflicts = 0;
         uint64_t readBytes = 0, writtenBytes = 0, writeMicros = 0;
         uint64_t staleCompletions = 0, ioErrors = 0;
+        uint64_t journalBytes = 0, compactions = 0, compactionErrors = 0;
     };
 
     // The edit layer overrides procedural/baked composition, independently at every LOD.
@@ -52,7 +53,15 @@ namespace compute::svo {
                           const std::filesystem::path& freshDirectory, size_t ramChunks = 256,
                           size_t queueDepth = 64, size_t maxKeys = 1024 * 1024);
         bool flush();
-        bool saveTo(const std::filesystem::path& directory);
+        bool saveTo(const std::filesystem::path& directory, uint64_t expectedRevision = UINT64_MAX);
+        void markSaved(uint64_t revision);
+        bool hasUnsavedChanges() const;
+        bool compact();
+
+        // A failed destructor fallback retains dirty RAM in a recovery queue.
+        // Retry on a writable volume before process exit.
+        static size_t pendingRecoveries();
+        static size_t retryRecoveries(const std::filesystem::path& directory);
         bool close();
 
         // Copy into caller-owned storage. Pending and Failed must never fall back to

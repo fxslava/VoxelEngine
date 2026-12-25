@@ -227,4 +227,43 @@ namespace {
             EXPECT_EQ(readback, levels[i]);
         }
     }
+    TEST_F(VoxelProviderTest, CompactionRebasesOffsetsAndRejectsLateSceneSnapshots) {
+        ASSERT_TRUE(store.open(directory, 2, 4));
+        for (int i = 0; i < 60; ++i) {
+            a.fill(uint8_t(i));
+            ASSERT_TRUE(store.commitBlocking(fine, a.data()));
+        }
+        const auto old = store.generation();
+        ASSERT_TRUE(store.commitBlocking(parent, b.data()));
+        ASSERT_FALSE(store.saveTo(directory / "old", old));
+        EXPECT_TRUE(store.hasUnsavedChanges());
+        ASSERT_TRUE(store.compact());
+        EXPECT_GE(store.stats().compactions, 1u);
+        EXPECT_LT(store.stats().journalBytes, 3 * a.size());
+        ASSERT_TRUE(store.saveTo(directory / "saved", store.generation()));
+        store.markSaved(store.generation());
+        EXPECT_FALSE(store.hasUnsavedChanges());
+        ASSERT_TRUE(store.close());
+        ASSERT_TRUE(store.openSnapshot(directory / "saved", directory / "clone", 1, 1));
+        EXPECT_FALSE(store.hasUnsavedChanges());
+        ASSERT_EQ(store.readBlocking(parent, readback.data()), VoxelRead::Ready);
+        EXPECT_EQ(readback, b);
+        ASSERT_EQ(store.readBlocking(fine, readback.data()), VoxelRead::Ready);
+        EXPECT_EQ(readback, a);
+    }
+
+    TEST_F(VoxelProviderTest, ImmutableSnapshotRejectsTornTailAndCorruptPayload) {
+        ASSERT_TRUE(store.open(directory));
+        ASSERT_TRUE(store.commit(fine, a.data()));
+        ASSERT_TRUE(store.close());
+        auto file = directory / "edits.vxd";
+        {
+            std::fstream f(file, std::ios::binary | std::ios::in | std::ios::out);
+            f.seekp(1024);
+            f.put(char(0));
+        }
+        EXPECT_FALSE(store.openSnapshot(directory, directory / "bad"));
+        fs::resize_file(file, fs::file_size(file) - 1);
+        EXPECT_FALSE(store.openSnapshot(directory, directory / "torn"));
+    }
 }

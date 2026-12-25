@@ -109,7 +109,7 @@ namespace compute::svo {
         }
 
         bool scan(const fs::path& path, size_t maxKeys, Index& index,
-                  uint64_t& version, uint64_t& end) {
+                  uint64_t& version, uint64_t& end, bool strict = false) {
             std::error_code ec;
             if (!fs::exists(path, ec)) return !ec && openFile(path, true) != nullptr;
             const uint64_t size = fs::file_size(path, ec);
@@ -132,6 +132,11 @@ namespace compute::svo {
                     auto& loc = index[entry.key];
                     if (index.size() > maxKeys || loc.revision >= t.generation) return false;
                     loc = { t.generation, cursor, entry.checksum };
+                    if (strict) {
+                        Page decoded;
+                        if (!get(in.get(), decoded) || checksum(entry.key, t.generation, decoded) != entry.checksum)
+                            return false;
+                    }
                     cursor += sizeof(Page);
                     if (!seek(in.get(), cursor)) return false;
                 }
@@ -141,6 +146,7 @@ namespace compute::svo {
                 end += bytes;
             }
             in.reset();
+            if (end < size && strict) return false;
             if (end < size) fs::resize_file(path, end, ec);
             return !ec;
         }
@@ -229,7 +235,10 @@ namespace compute::svo {
         std::deque<Job> jobs;
         size_t capacity = 0, depth = 0, keyLimit = 0;
         uint64_t version = 0, tick = 0, end = 0;
-        uint64_t recovered = 0, session = 0;
+        uint64_t recovered = 0, session = 0, saved = 0;
+        bool compacting = false;
+        static inline std::mutex recoveryMutex;
+        static inline std::vector<std::unique_ptr<Impl>> recoveries;
         bool active = false, barrier = false, writeError = false;
         VoxelProviderStats stats;
 
@@ -327,6 +336,40 @@ namespace compute::svo {
             return VoxelRead::Pending;
         }
 
+
+        // Run only under a publication barrier, after the last in-flight operation.
+        // Build and validate the replacement index before replacing the live file.
+        bool rewrite(std::unique_lock<std::mutex>& lock) {
+            auto tmp = path;
+            tmp += ".compact";
+            Index replacement;
+            uint64_t latest = 0, position = 0;
+            lock.unlock();
+            std::error_code ec;
+            bool ok = false;
+            try {
+                ok = snapshot(path, tmp, index, cache, true)
+                  && scan(tmp, keyLimit, replacement, latest, position, true)
+                  && replacement.size() == index.size() && latest == version;
+                if (ok) {
+                    fs::rename(tmp, path, ec);
+                    ok = !ec;
+                }
+            } catch (...) { ok = false; }
+            if (!ok) {
+                fs::remove(tmp, ec);
+                tmp += ".saving";
+                fs::remove(tmp, ec);
+            }
+            lock.lock();
+            if (ok) {
+                index.swap(replacement);
+                end = position;
+                ++stats.compactions;
+            } else ++stats.compactionErrors;
+            return ok;
+        }
+
         void run() {
             std::unique_lock lock(mutex);
             while (true) {
@@ -380,11 +423,18 @@ namespace compute::svo {
                 }
                 stats.queueDepth -= job.changes.size();
                 jobs.pop_front();
+                constexpr uint64_t compactSlack = 32 * sizeof(Page);
+                if (jobs.empty() && !barrier && end > 2 * index.size() * sizeof(Page) + compactSlack) {
+                    compacting = barrier = true;
+                    rewrite(lock);
+                    compacting = barrier = false;
+                }
                 cv.notify_all();
             }
         }
 
         bool drain(std::unique_lock<std::mutex>& lock) {
+            cv.wait(lock, [&]{ return !compacting; });
             barrier = true;
             writeError = false; // retry the same retained write after a prior failure
             cv.notify_all();
@@ -412,8 +462,37 @@ namespace compute::svo {
             std::fprintf(stderr, "Recovered unsaved voxel edits in %s\n", recovery.string().c_str());
             return;
         }
-        std::fputs("Voxel data journal and emergency snapshot both failed.\n", stderr);
-        std::terminate();
+
+        std::fputs("Voxel journal unavailable. Retained unsaved pages for retryRecoveries.\n", stderr);
+        {
+            std::lock_guard lock(m->mutex);
+            m->active = false;
+            m->cv.notify_all();
+        }
+        m->worker.join();
+        std::lock_guard recoveryLock(Impl::recoveryMutex);
+        Impl::recoveries.push_back(std::move(m));
+    }
+
+    size_t VoxelDataProvider::pendingRecoveries() {
+        std::lock_guard lock(Impl::recoveryMutex);
+        return Impl::recoveries.size();
+    }
+
+    size_t VoxelDataProvider::retryRecoveries(const fs::path& directory) {
+        std::lock_guard lock(Impl::recoveryMutex);
+        size_t count = 0;
+        for (auto it = Impl::recoveries.begin(); it != Impl::recoveries.end();) {
+            auto& data = **it;
+            auto folder = directory / ("unsaved-" + std::to_string(Clock::now().time_since_epoch().count()));
+            std::error_code ec;
+            if (fs::create_directories(folder, ec)
+                && snapshot(data.path, folder / journalName, data.index, data.cache, false)) {
+                it = Impl::recoveries.erase(it);
+                ++count;
+            } else ++it;
+        }
+        return count;
     }
 
     bool VoxelDataProvider::open(const fs::path& directory, size_t ramChunks,
@@ -440,7 +519,7 @@ namespace compute::svo {
         m->stats = {};
         m->active = true;
         ++m->session;
-        m->recovered = 0;
+        m->saved = m->recovered = 0;
         m->worker = std::thread([this]{ m->run(); });
         return true;
     }
@@ -453,7 +532,13 @@ namespace compute::svo {
         fs::create_directories(freshDirectory, ec);
         if (ec || !fs::copy_file(sourceDirectory / journalName, freshDirectory / journalName,
                                  fs::copy_options::none, ec)) return false;
-        return open(freshDirectory, ramChunks, queueDepth, maxKeys);
+        Index verified;
+        uint64_t version = 0, end = 0;
+        if (!scan(freshDirectory / journalName, maxKeys, verified, version, end, true)) return false;
+        verified.clear();
+        if (!open(freshDirectory, ramChunks, queueDepth, maxKeys)) return false;
+        markSaved(version);
+        return true;
     }
 
     bool VoxelDataProvider::flush() {
@@ -465,18 +550,42 @@ namespace compute::svo {
         return ok;
     }
 
-    bool VoxelDataProvider::saveTo(const fs::path& directory) {
+    bool VoxelDataProvider::saveTo(const fs::path& directory, uint64_t expectedRevision) {
         std::lock_guard lifecycle(m->lifecycle);
         std::unique_lock lock(m->mutex);
         if (!m->active || directory.empty()) return false;
+        if (expectedRevision != UINT64_MAX && m->version != expectedRevision) return false;
 
         const bool drained = m->drain(lock);
         lock.unlock();
         const bool ok = snapshot(m->path, directory / journalName, m->index, m->cache, drained);
         lock.lock();
-        if (ok && !drained) m->recovered = m->version;
+        if (ok && !drained && expectedRevision == UINT64_MAX) m->recovered = m->version;
         m->resume();
         return ok;
+    }
+
+
+    bool VoxelDataProvider::compact() {
+        std::lock_guard lifecycle(m->lifecycle);
+        std::unique_lock lock(m->mutex);
+        if (!m->active) return false;
+        const bool ok = m->drain(lock) && m->rewrite(lock);
+        m->resume();
+        return ok;
+    }
+
+    void VoxelDataProvider::markSaved(uint64_t revision) {
+        std::lock_guard lock(m->mutex);
+        if (m->version == revision) {
+            m->saved = revision;
+            if (m->writeError) m->recovered = revision;
+        }
+    }
+
+    bool VoxelDataProvider::hasUnsavedChanges() const {
+        std::lock_guard lock(m->mutex);
+        return m->active && m->saved != m->version;
     }
 
     bool VoxelDataProvider::close() {
@@ -564,6 +673,7 @@ namespace compute::svo {
     VoxelProviderStats VoxelDataProvider::stats() const {
         std::lock_guard lock(m->mutex);
         auto out = m->stats;
+        out.journalBytes = m->end;
         out.residentChunks = m->cache.size();
         out.indexedChunks = m->index.size();
         // One immutable payload per outstanding write plus every clean resident.

@@ -11,12 +11,9 @@ namespace rhi {
         }
         isShared = false;
 
-        if (allocation) {
-            allocation.Reset();
-        }
-        if (resource) {
-            resource.Reset();
-        }
+        // Release our reference before D3D12MA can recycle the placed allocation.
+        resource.Reset();
+        allocation.Reset();
         currentState = D3D12_RESOURCE_STATE_COMMON;
     }
 
@@ -45,10 +42,9 @@ namespace rhi {
         }
     }
 
-    bool gpuBuffer::create(D3D12MA::Allocator* allocator, size_t size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES initialState, D3D12_RESOURCE_FLAGS flags, bool createShared) {
-        bufferSize = size;
-        this->isShared = createShared;
-
+    bool gpuBuffer::create(D3D12MA::Allocator* allocator, size_t size, D3D12_HEAP_TYPE heapType,
+                           D3D12_RESOURCE_STATES initialState, D3D12_RESOURCE_FLAGS flags,
+                           bool createShared, HRESULT* result) {
         D3D12_RESOURCE_FLAGS finalFlags = flags;
 
         D3D12_RESOURCE_DESC desc = {};
@@ -78,13 +74,10 @@ namespace rhi {
             IID_PPV_ARGS(&resource)
         );
 
-        if (SUCCEEDED(hr)) {
-            currentState = initialState;
-
-            if (createShared) {
-                Microsoft::WRL::ComPtr<ID3D12Device> device;
-                resource->GetDevice(IID_PPV_ARGS(&device));
-
+        if (SUCCEEDED(hr) && createShared) {
+            Microsoft::WRL::ComPtr<ID3D12Device> device;
+            hr = resource->GetDevice(IID_PPV_ARGS(&device));
+            if (SUCCEEDED(hr)) {
                 hr = device->CreateSharedHandle(
                     resource.Get(),
                     nullptr,
@@ -93,11 +86,17 @@ namespace rhi {
                     &sharedHandle
                 );
 
-                if (FAILED(hr)) return false;
             }
-            return true;
         }
-        return false;
+        if (result) *result = hr;
+        if (FAILED(hr)) {
+            destroy();
+            return false;
+        }
+        bufferSize = size;
+        isShared = createShared;
+        currentState = initialState;
+        return true;
     }
 
     bool gpuBuffer::createWithViews(
@@ -139,6 +138,8 @@ namespace rhi {
         }
         srvIndex.invalidate();
         uavIndex.invalidate();
+        registry = nullptr;
+        bufferSize = 0;
 
         gpuResource::destroy();
     }

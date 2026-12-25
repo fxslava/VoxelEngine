@@ -51,7 +51,9 @@ namespace rhi {
     public:
         ~gpuBuffer() override { destroy(); }
 
-        bool create(D3D12MA::Allocator* allocator, size_t size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES initialState, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE, bool createShared = false);
+        bool create(D3D12MA::Allocator* allocator, size_t size, D3D12_HEAP_TYPE heapType,
+                    D3D12_RESOURCE_STATES initialState, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE,
+                    bool createShared = false, HRESULT* result = nullptr);
 
         bool createWithViews(
             ID3D12Device* device,

@@ -360,7 +360,7 @@ namespace editor {
         frameList.close();
 
         if (waitSimValue > 0) {
-            device.getMainQueue()->getNativeQueue()->Wait(device.getSimFence(), waitSimValue);
+            DX_CHECK(device.getMainQueue()->getNativeQueue()->Wait(device.getSimFence(), waitSimValue));
         }
 
         device.getMainQueue()->executeCommandList(&frameList);

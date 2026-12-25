@@ -238,13 +238,13 @@ namespace renderer {
         mainList.close();
 
         if (waitSimValue > 0) {
-            device.getMainQueue()->getNativeQueue()->Wait(device.getSimFence(), waitSimValue);
+            DX_CHECK(device.getMainQueue()->getNativeQueue()->Wait(device.getSimFence(), waitSimValue));
         }
 
         device.getMainQueue()->executeCommandList(&mainList);
 
         if (signalSimValue > 0) {
-            device.getMainQueue()->getNativeQueue()->Signal(device.getSimFence(), signalSimValue);
+            DX_CHECK(device.getMainQueue()->getNativeQueue()->Signal(device.getSimFence(), signalSimValue));
         }
 
         frameGraph.clear();

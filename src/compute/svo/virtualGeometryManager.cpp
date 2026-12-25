@@ -31,6 +31,10 @@ namespace compute::svo {
     }
 
     void VirtualGeometryManager::setConfig(const VirtualGeometryConfig& config) {
+        if (m_config.lodMask != config.lodMask) {
+            m_visibleScratch.clear();
+            m_vistaRender.clear();
+        }
         m_config = config;
         refreshSampling();
 
@@ -387,7 +391,7 @@ namespace compute::svo {
 
     void VirtualGeometryManager::submitVisible(const uint32_t* packedPageIds, uint32_t count) {
         m_visibleScratch.clear();
-        if (!packedPageIds || !m_svo) return;
+        if (!m_feedbackEnabled || !packedPageIds || !m_svo) return;
 
         m_visibleScratch.reserve(count);
         for (uint32_t i = 0; i < count; ++i) {
@@ -412,70 +416,30 @@ namespace compute::svo {
         }
     }
 
-    void VirtualGeometryManager::forgetEmptyPairs(uint32_t macroIdx) {
-        // The generation advances even when no memo was held: this is the one place that
-        // says "what we measured about this chunk is no longer about this chunk", and a
-        // bake already in flight must not be allowed to publish an empty verdict against
-        // the content that replaced what it measured.
-        bumpGeneration(macroIdx);
-
-        if (m_emptyPairs.empty()) return;
-
-        uint32_t x = 0, y = 0, z = 0;
-        chunkOf(macroIdx, x, y, z);
-        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-            m_emptyPairs.erase(makePageKey((int32_t)x, (int32_t)y, (int32_t)z, lod));
-        }
-    }
-
     void VirtualGeometryManager::expandHalo(int32_t cx, int32_t cy, int32_t cz) {
-        // Only content metadata changes here. Geometry and density remain available
-        // until a camera match refreshes them or normal budget pressure evicts them.
+        if (!inGrid(cx, cy, cz)) return;
         if (m_pager) m_pager->invalidateChunk(cx, cy, cz);
-        for (int32_t dz = -1; dz <= 0; ++dz) {
-            for (int32_t dy = -1; dy <= 0; ++dy) {
-                for (int32_t dx = -1; dx <= 0; ++dx) {
-                    const int32_t nx = cx + dx, ny = cy + dy, nz = cz + dz;
-                    if (!inGrid(nx, ny, nz)) continue;
 
-                    const uint32_t macroIdx = macroIndex(nx, ny, nz);
-
-                    if (dx || dy || dz) ++m_stats.haloChunks;
-
-                    forgetEmptyPairs(macroIdx);
-                    m_resolution->markStale(macroIdx);
-                }
-            }
-        }
-
+        // A disabled cascade may retain drawable runs. Mark its exact samples
+        // stale as well, without touching demand or another LOD at this anchor.
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-            if (!bakeableAt(lod) || !coarseAt(lod)) continue;
+            if (!m_sampling[lod].pool) continue;
+            const bool coarse = coarseAt(lod);
+            const int32_t span = coarse ? int32_t(coarseGroupSpan(lod)) : 1;
+            const int32_t x = cx / span, y = cy / span, z = cz / span;
+            if (!inUnitGrid(lod, x, y, z)) continue;
+            if (coarse) m_coarsePager->invalidateGroupFill(lod, unitIndex(lod, x, y, z));
 
-            const GroupRef home = coarseGroupOf(cx, cy, cz, lod, m_gridX, m_gridY, m_gridZ);
-            if (!home.valid) continue;
-            m_coarsePager->invalidateGroupFill(lod, home.index);
-
-            for (int32_t dz = -1; dz <= 0; ++dz) {
-                for (int32_t dy = -1; dy <= 0; ++dy) {
-                    for (int32_t dx = -1; dx <= 0; ++dx) {
-                        const int32_t gx = (int32_t)home.gx + dx;
-                        const int32_t gy = (int32_t)home.gy + dy;
-                        const int32_t gz = (int32_t)home.gz + dz;
-                        if (!inUnitGrid(lod, gx, gy, gz)) continue;
-
-                        const uint32_t groupIndex = unitIndex(lod, gx, gy, gz);
-                        const GroupAnchor anchor  = coarseGroupAnchor(groupIndex, lod,
-                                                                     m_gridX, m_gridY, m_gridZ);
-                        if (!anchor.valid) continue;
-
-                        const uint32_t anchorIdx = macroIndex(anchor.cx, anchor.cy, anchor.cz);
-                        ++m_stats.haloChunks;
-
-                        forgetEmptyPairs(anchorIdx);
-                        m_resolution->markStale(anchorIdx);
-                    }
-                }
-            }
+            visitDensityHalo(x, y, z, true, [&](int32_t gx, int32_t gy, int32_t gz) {
+                if (!inUnitGrid(lod, gx, gy, gz)) return;
+                const int32_t ax = gx * span, ay = gy * span, az = gz * span;
+                if (!inGrid(ax, ay, az)) return;
+                const auto macro = macroIndex(ax, ay, az);
+                m_chunkGeneration[(uint64_t(lod) << 32) | macro] = ++m_generationCounter;
+                m_emptyPairs.erase(makePageKey(ax, ay, az, lod));
+                m_resolution->markStale(macro, uint16_t(1u << lod));
+                if (gx != x || gy != y || gz != z) ++m_stats.haloChunks;
+            });
         }
     }
 
@@ -488,7 +452,7 @@ namespace compute::svo {
     }
 
     void VirtualGeometryManager::invalidateAll() {
-        if (m_liveLodMask == 0) return;
+        if (!m_resolution) return;
 
         m_emptyPairs.clear();
         m_bakedRevisions.clear();
@@ -520,13 +484,7 @@ namespace compute::svo {
             if (inUnitGrid(lod, gx, gy, gz))
                 latest = std::max(latest, provider->revision({coarse ? lod : 0u, gx, gy, gz}));
         };
-        for (int32_t dz = 0; dz <= 1; ++dz)
-            for (int32_t dy = 0; dy <= 1; ++dy)
-                for (int32_t dx = 0; dx <= 1; ++dx)
-                    sample(x + dx, y + dy, z + dz);
-        sample(x - 1, y, z);
-        sample(x, y - 1, z);
-        sample(x, y, z - 1);
+        visitDensityHalo(x, y, z, false, sample);
         return latest;
     }
 
@@ -541,7 +499,7 @@ namespace compute::svo {
         if (lod >= SVO_MAX_LODS || !inGrid(pageKeyX(key), pageKeyY(key), pageKeyZ(key))) return false;
         const auto* record = m_resolution->find(macroIndex(pageKeyX(key), pageKeyY(key), pageKeyZ(key)));
         if (!record || !record->lod[lod].valid()) return false;
-        return record->state == render::ChunkMeshState::Stale || changedSinceBake(key);
+        return (record->staleMask & (1u << lod)) || changedSinceBake(key);
     }
 
     bool VirtualGeometryManager::isResident(PageKey key) const {
@@ -553,7 +511,8 @@ namespace compute::svo {
 
         const render::ResolutionRecord* record = m_resolution->find(macroIndex(cx, cy, cz));
         if (!record) return false;
-        if (record->state != render::ChunkMeshState::Resident) return false;
+        if (record->state == render::ChunkMeshState::Baking || (record->staleMask & (1u << lod)))
+            return false;
 
         return record->lod[lod].valid();
     }
@@ -685,7 +644,7 @@ namespace compute::svo {
         // wanting a unit to how its absence is drawn -- so in seamless mode a run the
         // budget sweep took was reported as a hole every frame and never re-baked.
         m_stats.plugChunks = 0;
-        for (const render::VistaPlugRequest& plug : m_vistaRender.plugs()) {
+        if (m_vistaEnabled) for (const render::VistaPlugRequest& plug : m_vistaRender.plugs()) {
             if (plug.key == kInvalidPageKey) continue;
             if (!bakeableAt(plug.lod)) continue;
 
@@ -717,7 +676,7 @@ namespace compute::svo {
             chunk.lod = lod;
             chunk.cx  = (uint32_t)cx; chunk.cy = (uint32_t)cy; chunk.cz = (uint32_t)cz;
             chunk.macroIdx = macroIndex(cx, cy, cz);
-            chunk.generation = generationOf(chunk.macroIdx);
+            chunk.generation = generationOf(chunk.macroIdx, chunk.lod);
             resolveUnit(chunk);
 
             gatherResidencyNeighbourhood(chunk, m_residencyScratch);
@@ -797,18 +756,8 @@ namespace compute::svo {
             const BatchChunk& chunk, std::vector<std::array<int32_t, 3>>& out) const {
         out.clear();
 
-        for (int32_t dz = 0; dz <= 1; ++dz) {
-            for (int32_t dy = 0; dy <= 1; ++dy) {
-                for (int32_t dx = 0; dx <= 1; ++dx) {
-                    out.push_back({ (int32_t)chunk.ux + dx, (int32_t)chunk.uy + dy,
-                                    (int32_t)chunk.uz + dz });
-                }
-            }
-        }
-
-        out.push_back({ (int32_t)chunk.ux - 1, (int32_t)chunk.uy,     (int32_t)chunk.uz     });
-        out.push_back({ (int32_t)chunk.ux,     (int32_t)chunk.uy - 1, (int32_t)chunk.uz     });
-        out.push_back({ (int32_t)chunk.ux,     (int32_t)chunk.uy,     (int32_t)chunk.uz - 1 });
+        visitDensityHalo(int32_t(chunk.ux), int32_t(chunk.uy), int32_t(chunk.uz), false,
+                         [&](int32_t x, int32_t y, int32_t z) { out.push_back({x, y, z}); });
     }
 
     bool VirtualGeometryManager::fillResidency(const BatchChunk& chunk) {
@@ -1123,7 +1072,7 @@ namespace compute::svo {
             chunk.macroIdx = macroIndex(cx, cy, cz);
 
             resolveUnit(chunk);
-            chunk.generation = generationOf(chunk.macroIdx);
+            chunk.generation = generationOf(chunk.macroIdx, chunk.lod);
             chunk.contentRevision = contentRevision(chunk.key);
 
             if (chunk.contentRevision > snapshot || !fillResidency(chunk)) {
@@ -1627,7 +1576,7 @@ namespace compute::svo {
         for (size_t i = 0; i < m_batch.size(); ++i) {
             BatchChunk& chunk = m_batch[i];
             if (!estimateStillWanted(chunk.match, m_neededSeen,
-                                     chunk.generation, generationOf(chunk.macroIdx),
+                                     chunk.generation, generationOf(chunk.macroIdx, chunk.lod),
                                      chunk.contentRevision, contentRevision(chunk.key))) {
                 if (chunk.match.evicts()) ++m_stats.evictionsWithheld;
                 ++m_stats.estimateDiscardedChunks;

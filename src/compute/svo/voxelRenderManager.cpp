@@ -355,7 +355,8 @@ namespace compute::render {
             return false;
         }
 
-        svo::VirtualGeometryConfig geometryConfig;
+        // Preserve the live LOD mask across a geometry budget rebuild.
+        svo::VirtualGeometryConfig geometryConfig = m_geometry.config();
 
         geometryConfig.maxChunksPerBatch = chunksPerBatchFor(m_cacheBudget.maxInFlightBakes);
 

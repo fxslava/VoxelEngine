@@ -60,6 +60,20 @@ namespace compute::svo {
             && (!operation.evicts() || needed.count(operation.evictKey) == 0);
     }
 
+    // The sample set is eight corner pages plus three low faces. Reversing
+    // these exact offsets gives all consumers of a modified page.
+    template<class Visit>
+    void visitDensityHalo(int32_t x, int32_t y, int32_t z, bool reverse, Visit visit) {
+        const int32_t step = reverse ? -1 : 1;
+        for (int32_t dz = 0; dz <= 1; ++dz)
+            for (int32_t dy = 0; dy <= 1; ++dy)
+                for (int32_t dx = 0; dx <= 1; ++dx)
+                    visit(x + dx * step, y + dy * step, z + dz * step);
+        visit(x - step, y, z);
+        visit(x, y - step, z);
+        visit(x, y, z - step);
+    }
+
     class IGeometryLedger {
     public:
         virtual ~IGeometryLedger() = default;

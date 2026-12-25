@@ -540,3 +540,20 @@ TEST(GeometryEstimateTest, LateCountsCannotReplaceAVisibleVictimOrPublishAnObsol
     EXPECT_TRUE(estimateStillWanted(refresh, {a, b}, 7, 7, 11, 11));
     EXPECT_FALSE(estimateStillWanted(refresh, {}, 7, 7, 11, 11));
 }
+
+TEST(GeometryEstimateTest, InvalidationReversesAllElevenDependenciesIncludingLowFaces) {
+    using namespace compute::svo;
+    std::unordered_set<PageKey> consumers;
+    visitDensityHalo(2, 3, 4, true, [&](int32_t x, int32_t y, int32_t z) {
+        consumers.insert(makePageKey(x, y, z, 2));
+        int matches = 0;
+        visitDensityHalo(x, y, z, false, [&](int32_t a, int32_t b, int32_t c) {
+            if (a == 2 && b == 3 && c == 4) ++matches;
+        });
+        EXPECT_EQ(matches, 1);
+    });
+    EXPECT_EQ(consumers.size(), 11u);
+    EXPECT_EQ(consumers.count(makePageKey(3, 3, 4, 2)), 1u);
+    EXPECT_EQ(consumers.count(makePageKey(2, 4, 4, 2)), 1u);
+    EXPECT_EQ(consumers.count(makePageKey(2, 3, 5, 2)), 1u);
+}

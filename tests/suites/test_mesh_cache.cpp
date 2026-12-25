@@ -1829,3 +1829,20 @@ TEST_F(VoxelizedGeometryTest, ABoundarySampleFaultInStillAnnouncesNothing) {
         << "the deferred announcement was never paid, so this chunk holds density for "
            "the rest of the session and never grows a mesh";
 }
+
+TEST(MeshCacheTemperature, RefreshingOneCascadeDoesNotCleanAnotherAtTheSameAnchor) {
+    compute::render::MeshResolution resolution;
+    auto pending = emptyPending(42, 0);
+    pending.lod[0] = fakeRun(12);
+    pending.lod[2] = fakeRun(36);
+    publishInto(resolution, pending);
+    resolution.markStale(42);
+    ASSERT_EQ(resolution.find(42)->staleMask, 5u);
+    pending.lodMask = 1u;
+    publishInto(resolution, pending);
+    EXPECT_EQ(resolution.find(42)->staleMask, 4u);
+    EXPECT_EQ(resolution.find(42)->lastUsedTick, 0u);
+    pending.lodMask = 4u;
+    publishInto(resolution, pending);
+    EXPECT_EQ(resolution.find(42)->staleMask, 0u);
+}

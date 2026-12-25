@@ -301,7 +301,11 @@ namespace compute::svo {
             m_viewerX = x; m_viewerY = y; m_viewerZ = z;
             m_hasViewer = true;
             m_vista.setProvider(m_pager ? m_pager->provider() : nullptr);
+            int32_t ox = 0, oy = 0, oz = 0, nx = 0, ny = 0, nz = 0;
+            const bool known = m_vista.cameraChunk(ox, oy, oz);
             m_vista.update(x, y, z);
+            if (known && m_vista.cameraChunk(nx, ny, nz) && (ox != nx || oy != ny || oz != nz))
+                m_vistaRender.clear();
         }
 
         void setPageManager(GlobalPageManager* pages) { m_pages = pages; }
@@ -369,12 +373,16 @@ namespace compute::svo {
         // Debug isolation. With feedback off the vista is the only thing driving the
         // cache, which is what makes the shells' rotation invariance and their empty-space
         // culling visible rather than merely asserted.
-        void setFeedbackEnabled(bool enabled) { m_feedbackEnabled = enabled; }
+        void setFeedbackEnabled(bool enabled) {
+            m_feedbackEnabled = enabled;
+            if (!enabled) m_visibleScratch.clear();
+        }
         bool feedbackEnabled() const { return m_feedbackEnabled; }
 
         void setVistaEnabled(bool enabled) {
             if (m_vistaEnabled == enabled) return;
             m_vistaEnabled = enabled;
+            m_vistaRender.clear();
             m_vista.invalidate();
         }
         bool vistaEnabled() const { return m_vistaEnabled; }
@@ -547,7 +555,6 @@ namespace compute::svo {
 
         void expandHalo(int32_t cx, int32_t cy, int32_t cz);
 
-        void forgetEmptyPairs(uint32_t macroIdx);
 
     public:
         // A chunk's content version. It advances every time the chunk is invalidated, and
@@ -556,18 +563,14 @@ namespace compute::svo {
         //
         // Sparse on purpose: only chunks that have actually been invalidated carry an
         // entry, and the epoch covers invalidateAll() without touching 300k of them.
-        uint64_t generationOf(uint32_t macroIdx) const {
-            const auto it = m_chunkGeneration.find(macroIdx);
+        uint64_t generationOf(uint32_t macroIdx, uint32_t lod = 0) const {
+            const auto it = m_chunkGeneration.find((uint64_t(lod) << 32) | macroIdx);
             const uint64_t own = (it == m_chunkGeneration.end()) ? 0ull : it->second;
             return own > m_generationEpoch ? own : m_generationEpoch;
         }
 
     private:
-        void bumpGeneration(uint32_t macroIdx) {
-            m_chunkGeneration[macroIdx] = ++m_generationCounter;
-        }
-
-        std::unordered_map<uint32_t, uint64_t> m_chunkGeneration;
+        std::unordered_map<uint64_t, uint64_t> m_chunkGeneration;
         uint64_t m_generationCounter = 0;
         uint64_t m_generationEpoch   = 0;
 

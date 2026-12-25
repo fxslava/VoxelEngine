@@ -31,7 +31,8 @@ namespace compute::render {
         record.cy         = pending.cy;
         record.cz         = pending.cz;
         record.generation = pending.generation;
-        record.state      = ChunkMeshState::Resident;
+        record.staleMask &= uint16_t(~pending.lodMask);
+        record.state = record.staleMask ? ChunkMeshState::Stale : ChunkMeshState::Resident;
 
         // Publication preserves the last observed camera visibility epoch.
 
@@ -43,10 +44,15 @@ namespace compute::render {
         }
     }
 
-    void MeshResolution::markStale(uint32_t macroIdx) {
+    void MeshResolution::markStale(uint32_t macroIdx, uint16_t lodMask) {
         const auto it = m_records.find(macroIdx);
         if (it == m_records.end()) return;
-        it->second.state = ChunkMeshState::Stale;
+        auto& record = it->second;
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            if ((lodMask & (1u << lod)) && record.lod[lod].valid())
+                record.staleMask |= uint16_t(1u << lod);
+        }
+        if (record.staleMask) record.state = ChunkMeshState::Stale;
     }
 
     void MeshResolution::evict(uint32_t macroIdx, std::vector<ReleasedRun>& released) {
@@ -148,6 +154,8 @@ namespace compute::render {
             if (run.valid()) {
                 released.push_back({ drop.macroIdx, drop.lod, run });
                 run = MeshRun{};
+                it->second.staleMask &= uint16_t(~(1u << drop.lod));
+                if (!it->second.staleMask) it->second.state = ChunkMeshState::Resident;
             }
 
             if (drop.evictsChunk) m_records.erase(it);

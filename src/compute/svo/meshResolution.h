@@ -40,6 +40,7 @@ namespace compute::render {
         MeshRun  lod[svo::SVO_MAX_LODS];
 
         uint16_t fallbackMask = 0;
+        uint16_t staleMask = 0;
 
         ChunkMeshState state      = ChunkMeshState::Empty;
         uint64_t       generation = 0;
@@ -103,7 +104,7 @@ namespace compute::render {
     public:
         void publish(const PendingResolution& pending, std::vector<ReleasedRun>& released);
 
-        void markStale(uint32_t macroIdx);
+        void markStale(uint32_t macroIdx, uint16_t lodMask = UINT16_MAX);
 
         void evict(uint32_t macroIdx, std::vector<ReleasedRun>& released);
 

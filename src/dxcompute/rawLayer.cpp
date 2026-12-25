@@ -1,7 +1,12 @@
 #include "dxcompute/rawLayer.h"
-#include "compute/streaming/packetContainer.h"
+#include "compute/streaming/portableVoxelDecoder.h"
 
-#include <windows.h>
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <thread>
 #include <cstring>
 #include <stdexcept>
 
@@ -85,6 +90,29 @@ namespace dxcompute {
         fs::remove(temp_, ignored);
     }
 
+    void RawLayerWriter::setBlend(core::VoxelBlendMode blend, float radius, int32_t order) {
+        if (key_ != kInvalidSector || blend >= core::VoxelBlendMode::Count ||
+            !std::isfinite(radius) || radius < 0) throw std::invalid_argument("Invalid blend");
+        header_.blend = blend;
+        header_.blendRadius = radius;
+        header_.order = order;
+    }
+
+    void RawLayerWriter::setFootprint(uint32_t x0, uint32_t y0, uint32_t z0,
+                                      uint32_t x1, uint32_t y1, uint32_t z1) {
+        if (key_ != kInvalidSector || x0 > x1 || y0 > y1 || z0 > z1 ||
+            x1 >= header_.gridX || y1 >= header_.gridY || z1 >= header_.gridZ)
+            throw std::invalid_argument("Invalid layer footprint");
+        header_.minCx = x0; header_.minCy = y0; header_.minCz = z0;
+        header_.maxCx = x1; header_.maxCy = y1; header_.maxCz = z1;
+    }
+
+    void RawLayerWriter::setStorage(VoxelStorageMode storage) {
+        if (key_ != kInvalidSector || storage > VoxelStorageMode::Inherit)
+            throw std::invalid_argument("Invalid storage mode");
+        header_.storage = storage == VoxelStorageMode::Inherit ? VoxelStorageMode::Raw : storage;
+    }
+
     void RawLayerWriter::add(const Page& p, const uint8_t* bytes) {
         const auto* grid = space_.cascade(p.lod);
         if (!grid || !bytes || !file_.is_open()) throw std::runtime_error("Invalid import page");
@@ -105,6 +133,9 @@ namespace dxcompute {
 
     void RawLayerWriter::flushSector() {
         if (!mask_) return;
+        const auto format = header_.storage == VoxelStorageMode::Raw
+                          ? compute::VOXEL_FORMAT_RAW : compute::VOXEL_FORMAT_CA;
+        std::array<std::vector<uint8_t>, kPagesPerSector> encoded;
         std::vector<io::ContainerChunkView> views;
         for (uint32_t slot = 0; slot != kPagesPerSector; ++slot) {
             if (!(mask_ & (1ull << slot))) continue;
@@ -113,11 +144,13 @@ namespace dxcompute {
             view.data = sector_.data() + slot * SVO_PAGE_BYTES;
             view.payloadCount = SVO_PAGE_BYTES / 2;
             view.bytes = SVO_PAGE_BYTES;
+            if (format == compute::VOXEL_FORMAT_CA)
+                view = io::encodeVoxelChunk(slot, view.data, encoded[slot]);
             views.push_back(view);
         }
         std::vector<uint8_t> bytes;
-        if (io::buildContainer(views, bytes, compute::VOXEL_FORMAT_RAW) != io::ContainerStatus::Ok)
-            throw std::runtime_error("Failed to encode raw sector");
+        if (io::buildContainer(views, bytes, format) != io::ContainerStatus::Ok)
+            throw std::runtime_error("Failed to encode voxel sector");
         VoxelLayerFile::appendEntry(directory_, {sectorKeyLod(key_), sectorKeyIndex(key_), mask_,
             static_cast<uint64_t>(file_.tellp()), static_cast<uint32_t>(bytes.size())});
         file_.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
@@ -137,61 +170,239 @@ namespace dxcompute {
         temp_.clear();
     }
 
+    namespace {
+        struct SectorBuffer {
+            uint32_t key = kInvalidSector;
+            std::vector<uint8_t> bytes;
+            std::vector<io::ContainerChunkView> views;
+            uint32_t format = 0;
+
+            bool load(const VoxelLayerFile& file, uint32_t sector) {
+                if (key == sector) return true;
+                key = kInvalidSector;
+                const auto lod = sectorKeyLod(sector), index = sectorKeyIndex(sector);
+                if (!file.readSector(lod, index, bytes)) return false;
+                // The CUDA codec bypass can produce RAW inside a compressed layer.
+                // The container's versioned format tag governs decoding.
+                format = io::containerFormat(bytes.data(), bytes.size());
+                if (!io::parseVoxelSector(bytes, format, file.occupancyOf(lod, index), views))
+                    return false;
+                key = sector;
+                return true;
+            }
+        };
+    }
+
+    // One consumer, FIFO across requests, a single encoded sector of scratch and
+    // fixed decoded RAM per immutable layer. Queue entries reserve a page before
+    // submission. Borrowed snapshots cannot be evicted until their caller releases them.
+    struct RawLayer::Reader {
+        struct Entry {
+            Snapshot snapshot;
+            VoxelRead state = VoxelRead::Pending;
+            uint64_t stamp = 0;
+        };
+        const VoxelLayerFile& file;
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::unordered_map<uint64_t, Entry> entries;
+        std::deque<uint64_t> queue;
+        uint64_t stamp = 0;
+        Stats stats;
+        bool stop = false;
+        std::thread worker;
+
+        explicit Reader(const VoxelLayerFile& source)
+            : file(source), worker([this] { run(); }) {}
+
+        ~Reader() {
+            {
+                std::lock_guard lock(mutex);
+                stop = true;
+            }
+            changed.notify_all();
+            worker.join();
+        }
+
+        bool reserve() {
+            if (entries.size() < maxPages) return true;
+            auto victim = entries.end();
+            for (auto it = entries.begin(); it != entries.end(); ++it) {
+                const auto& entry = it->second;
+                if (entry.state == VoxelRead::Pending || entry.snapshot.use_count() > 1) continue;
+                if (victim == entries.end() || entry.stamp < victim->second.stamp) victim = it;
+            }
+            if (victim == entries.end()) return false;
+            if (victim->second.snapshot) --stats.resident;
+            entries.erase(victim);
+            ++stats.evictions;
+            return true;
+        }
+
+        VoxelRead get(uint64_t id, Snapshot& out, bool wait) {
+            std::unique_lock lock(mutex);
+            while (!stop) {
+                const auto it = entries.find(id);
+                if (it != entries.end()) {
+                    auto& entry = it->second;
+                    entry.stamp = ++stamp;
+                    if (entry.state != VoxelRead::Pending || !wait) {
+                        out = entry.snapshot;
+                        return entry.state;
+                    }
+                } else if (stats.pending == maxPending) {
+                    ++stats.backpressure;
+                    if (!wait) return VoxelRead::Pending;
+                } else if (!reserve()) {
+                    // A blocking caller might itself hold all snapshots.
+                    ++stats.backpressure;
+                    return wait ? VoxelRead::Failed : VoxelRead::Pending;
+                } else {
+                    entries[id].stamp = ++stamp;
+                    queue.push_back(id);
+                    ++stats.pending;
+                    changed.notify_all();
+                    if (!wait) return VoxelRead::Pending;
+                }
+                changed.wait(lock);
+            }
+            return VoxelRead::Failed;
+        }
+
+        void run() {
+            SectorBuffer buffer;
+            std::unique_lock lock(mutex);
+            for (;;) {
+                changed.wait(lock, [&] { return stop || !queue.empty(); });
+                if (stop) return;
+                const uint64_t id = queue.front();
+                queue.pop_front();
+                lock.unlock();
+
+                const auto key = uint32_t(id >> 6), slot = uint32_t(id & 63);
+                const bool newSector = buffer.key != key;
+                Snapshot snapshot;
+                try {
+                    if (buffer.load(file, key)) {
+                        for (const auto& view : buffer.views) {
+                            if (view.slot != slot) continue;
+                            auto page = std::make_shared<io::VoxelPage>();
+                            if (io::decodeVoxelChunk(view, buffer.format, *page))
+                                snapshot = std::move(page);
+                            break;
+                        }
+                    }
+                } catch (...) {
+                    // A failed allocation/read must wake all waiters with Failed.
+                    buffer.key = kInvalidSector;
+                }
+
+                lock.lock();
+                auto& entry = entries.at(id);
+                if (newSector) stats.readBytes += buffer.bytes.size();
+                if (snapshot) ++stats.resident;
+                else ++stats.failures;
+                --stats.pending;
+                entry.state = snapshot ? VoxelRead::Ready : VoxelRead::Failed;
+                entry.snapshot = std::move(snapshot);
+                entry.stamp = ++stamp;
+                changed.notify_all();
+            }
+        }
+    };
+
+    struct RawLayer::Summary {
+        std::unordered_map<uint32_t, std::array<uint8_t, 8>> sides[SVO_MAX_LODS];
+    };
+
     RawLayer::RawLayer(const fs::path& path, const SvoWorldConfig& config, uint64_t uuid) {
         if (!file_.open(path.string())) throw std::runtime_error("Missing or invalid " + path.string());
         const auto& desc = header();
         if (desc.uuid != uuid || desc.gridX != config.gridX || desc.gridY != config.gridY ||
             desc.gridZ != config.gridZ || !space_.initialize(desc.gridX, desc.gridY, desc.gridZ))
             throw std::runtime_error("Wrong grid or layer UUID in " + path.string());
-        if (desc.storage != VoxelStorageMode::Raw)
-            throw std::runtime_error("DX12 requires RAW voxel layers: " + path.string());
+        if (desc.blend >= core::VoxelBlendMode::Count || !std::isfinite(desc.blendRadius))
+            throw std::runtime_error("Invalid blend in " + path.string());
 
-        HANDLE input = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (input == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot open " + path.string());
-        HANDLE map = CreateFileMappingW(input, nullptr, PAGE_READONLY, 0, 0, nullptr);
-        CloseHandle(input);
-        if (!map) throw std::runtime_error("Cannot create layer mapping");
-        const auto* ptr = static_cast<const uint8_t*>(MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0));
-        CloseHandle(map);
-        if (!ptr) throw std::runtime_error("Cannot map " + path.string());
-        mapped_.reset(ptr, [](const uint8_t* p) { UnmapViewOfFile(p); });
-
-        std::vector<io::ContainerChunkView> views;
+        uint64_t minOffset = VoxelLayerFile::encodeHeader(desc, 0).size()
+                           + file_.entries().size() * VoxelLayerFile::directoryEntryBytes;
+        uint32_t previous = 0;
         for (const auto& entry : file_.entries()) {
-            auto* data = ptr + entry.offset;
-            if (io::containerFormat(data, entry.bytes) != compute::VOXEL_FORMAT_RAW ||
-                io::containerOccupancy(data, entry.bytes) != entry.occupancy ||
-                io::readContainer(data, entry.bytes, views) != io::ContainerStatus::Ok)
-                throw std::runtime_error("Malformed raw container in " + path.string());
+            const auto key = makeSectorKey(entry.lod, entry.sectorIndex);
             auto* grid = space_.cascade(entry.lod);
-            for (const auto& view : views) {
+            if (!grid || key == kInvalidSector || key <= previous ||
+                entry.sectorIndex >= grid->sectorCount() || !entry.occupancy ||
+                (entry.occupancy & ~grid->validSlotMask(entry.sectorIndex)) ||
+                entry.offset < minOffset || entry.bytes > 8u * 1024 * 1024)
+                throw std::runtime_error("Invalid layer directory in " + path.string());
+            previous = key;
+            minOffset = entry.offset + entry.bytes;
+        }
+        reader_ = std::make_unique<Reader>(file_);
+    }
+
+    RawLayer::~RawLayer() = default;
+
+    RawLayer::Stats RawLayer::stats() const {
+        std::lock_guard lock(reader_->mutex);
+        return reader_->stats;
+    }
+
+    VoxelRead RawLayer::request(const Page& p, unsigned halo, Snapshot& out, bool wait) const {
+        out.reset();
+        const auto* grid = space_.cascade(p.lod);
+        if (!grid || halo >= 8) return VoxelRead::Failed;
+        const auto index = pageIndex(*grid, p, halo);
+        if (index == UINT32_MAX) return VoxelRead::Missing;
+        const auto sector = grid->sectorOf(index), slot = grid->slotOf(index);
+        if (!(file_.occupancyOf(p.lod, sector) & (1ull << slot))) return VoxelRead::Missing;
+        return reader_->get((uint64_t(makeSectorKey(p.lod, sector)) << 6) | slot, out, wait);
+    }
+
+    VoxelRead RawLayer::read(const Page& p, unsigned halo, Snapshot& out) const {
+        return request(p, halo, out, false);
+    }
+
+    VoxelRead RawLayer::readBlocking(const Page& p, unsigned halo, Snapshot& out) const {
+        return request(p, halo, out, true);
+    }
+
+    bool RawLayer::preflight() {
+        auto summary = std::make_shared<Summary>();
+        SectorBuffer buffer;
+        io::VoxelPage page;
+        for (const auto& entry : file_.entries()) {
+            if (!buffer.load(file_, makeSectorKey(entry.lod, entry.sectorIndex))) return false;
+            const auto* grid = space_.cascade(entry.lod);
+            for (const auto& view : buffer.views) {
+                if (!io::decodeVoxelChunk(view, buffer.format, page)) return false;
                 const auto index = grid->pageAt(entry.sectorIndex, view.slot);
-                if (index == UINT32_MAX || view.bytes != SVO_PAGE_BYTES ||
-                    !chunks_[entry.lod].emplace(index, Chunk{view.data, classify(view.data)}).second)
-                    throw std::runtime_error("Invalid or duplicate raw chunk in " + path.string());
+                summary->sides[entry.lod].emplace(index, classify(page.data()));
             }
         }
-    }
-
-    const RawLayer::Chunk* RawLayer::lookup(const Page& p, unsigned halo) const {
-        const auto index = pageIndex(*space_.cascade(p.lod), p, halo);
-        const auto& chunks = chunks_[p.lod];
-        const auto it = chunks.find(index);
-        return it == chunks.end() ? nullptr : &it->second;
-    }
-
-    const uint8_t* RawLayer::data(const Page& p, unsigned halo) const {
-        const auto* chunk = lookup(p, halo);
-        return chunk ? chunk->data : nullptr;
+        std::shared_ptr<const Summary> complete = std::move(summary);
+        std::atomic_store(&summary_, std::move(complete));
+        return true;
     }
 
     bool RawLayer::occupied(const Page& p) const {
-        unsigned sides = 0;
+        const auto* grid = space_.cascade(p.lod);
+        if (!grid) return false;
+        const auto summary = std::atomic_load(&summary_);
+        unsigned signs = 0;
         for (unsigned h = 0; h != 8; ++h) {
-            const auto* chunk = lookup(p, h);
-            sides |= chunk ? chunk->sides[h] : 1;
-            if (sides == 3) return true;
+            const auto index = pageIndex(*grid, p, h);
+            if (!summary) {
+                // Do not tie residency to async cache completion or eviction.
+                if (index != UINT32_MAX &&
+                    (file_.occupancyOf(p.lod, grid->sectorOf(index)) & (1ull << grid->slotOf(index))))
+                    return true;
+                continue;
+            }
+            const auto& sides = summary->sides[p.lod];
+            const auto it = sides.find(index);
+            signs |= it == sides.end() ? 1 : it->second[h];
+            if (signs == 3) return true;
         }
         return false;
     }

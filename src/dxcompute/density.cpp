@@ -174,9 +174,17 @@ namespace dxcompute {
         settings_ = settings;
         config_ = {settings_.worldMin, settings_.worldMax, settings_.gridX, settings_.gridY, settings_.gridZ};
         const auto oldBounds = live_;
+        // A stack intersection masks earlier layers even outside its own
+        // footprint. Adding, muting or removing it can change that whole stack.
+        const auto hasMask = [](const CsgTree& tree) {
+            return std::any_of(tree.nodes().begin(), tree.nodes().end(), [](const CsgNode& node) {
+                return node.isProceduralLayer && node.op == core::VoxelBlendMode::Intersect;
+            });
+        };
+        const bool full = resized || hasMask(tree_) || hasMask(candidate);
         tree_ = std::move(candidate);
         bounds_ = live_ = tree_.worldBounds();
-        const auto dirty = resized ? boundsHull(oldBounds, live_) : tree_.dirtyWorldBox();
+        const auto dirty = full ? boundsHull(oldBounds, live_) : tree_.dirtyWorldBox();
         tree_.clearDirty();
         rebuildIndex();
         return dirty;

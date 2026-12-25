@@ -1,4 +1,5 @@
 #include "editor/editorScene.h"
+#include "editor/sceneEdits.h"
 
 #include "compute/svo/csgTree.h"
 #ifdef VOXEL_DX12_ONLY
@@ -16,6 +17,10 @@
 #include "scene/uuid.h"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <io.h>
+#include <windows.h>
 #include <filesystem>
 #include <unordered_set>
 #include <vector>
@@ -26,7 +31,7 @@ namespace editor {
     EditorScene::EditorScene()
         : csgTreeState(std::make_unique<compute::svo::CsgTree>()) {}
 
-    EditorScene::~EditorScene() = default;
+    EditorScene::~EditorScene() { finishFileTask(); }
 
     void EditorScene::refreshCsgTree() const {
         const auto settings = core::SceneSerializer::voxelSettingsOf(world);
@@ -34,6 +39,9 @@ namespace editor {
     }
 
     void EditorScene::initialize(core::AssetManager* assetManager, core::MaterialLibrary* materialLibrary) {
+        if (!editsOf(world)) world.ctx().insert_or_assign(openEdits());
+        if (!bindEditGrid(editsOf(world), core::SceneSerializer::voxelSettingsOf(world)))
+            message = "Cannot initialize the edit journal for this grid.";
         assets = assetManager;
         materials = materialLibrary;
     }
@@ -446,11 +454,18 @@ namespace editor {
     }
 
     void EditorScene::clear() {
+        if (fileBusy() || (prepareEdits && !prepareEdits())) {
+            message = "Finish pending file or brush work before creating a scene.";
+            return;
+        }
         ++editSerial;
         message.clear();
-        world.clear();
+        world = entt::registry{};
+        world.ctx().insert_or_assign(openEdits());
 
         core::SceneSerializer::setVoxelSettings(world, core::GlobalVoxelSettings{});
+        if (!bindEditGrid(editsOf(world), core::SceneSerializer::voxelSettingsOf(world)))
+            message = "Cannot initialize the edit journal for this grid.";
 
         selected = entt::null;
         scenePath.clear();
@@ -567,20 +582,137 @@ namespace editor {
         }
     }
 
-    bool EditorScene::saveToFile(const std::string& path) {
-        const std::string name = std::filesystem::path(path).stem().string();
+    namespace {
+        namespace fs = std::filesystem;
+        using Json = nlohmann::json;
 
-        if (preSave) preSave(world);
+        // Only this generation is writable. Existing generations may still be
+        // open in other sessions or referenced by an older reader of the JSON.
+        struct SceneTransaction {
+            fs::path directory, temp;
+            bool ownsDirectory = false;
+            ~SceneTransaction() {
+                std::error_code ec;
+                if (!temp.empty()) fs::remove(temp, ec);
+                if (ownsDirectory) fs::remove_all(directory, ec);
+            }
+        };
 
-        if (!core::SceneSerializer::saveToFile(world, path, name)) {
-            return false;
+        bool syncFile(const fs::path& file) {
+            FILE* handle = nullptr;
+            if (_wfopen_s(&handle, file.c_str(), L"rb+") || !handle) return false;
+            const bool ok = _commit(_fileno(handle)) == 0;
+            return std::fclose(handle) == 0 && ok;
         }
 
-        scenePath = path;
-        dirty = false;
+        bool measure(const fs::path& file, Json& result, const std::atomic<bool>& cancel) {
+            std::ifstream input(file, std::ios::binary);
+            if (!input) return false;
+            std::array<char, 65536> block;
+            uint64_t bytes = 0, hash = 14695981039346656037ull;
+            while (input) {
+                if (cancel.load()) return false;
+                input.read(block.data(), block.size());
+                const auto n = input.gcount();
+                bytes += n;
+                for (std::streamsize i = 0; i < n; ++i)
+                    hash = (hash ^ uint8_t(block[size_t(i)])) * 1099511628211ull;
+            }
+            if (!input.eof() || input.bad() || !bytes) return false;
+            result = Json{{"bytes", bytes}, {"checksum", core::uuidToString(hash)}};
+            return true;
+        }
 
-        if (postSave) postSave(world, path);
-        return true;
+        // Derive the file set from authored nodes, never from untrusted filenames.
+        std::vector<std::string> layerNames(const entt::registry& scene) {
+            std::vector<std::string> names;
+            auto view = scene.view<const core::VoxelLayerComponent>();
+            for (auto entity : view) {
+                if (view.get<const core::VoxelLayerComponent>(entity).source == core::VoxelLayerSource::Canvas)
+                    continue;
+                const auto* id = scene.try_get<core::UUIDComponent>(entity);
+                if (!id || !id->value) throw std::runtime_error("A stored layer has no identity.");
+                names.push_back(core::uuidToString(id->value) + ".voxel");
+            }
+            return names;
+        }
+
+        bool writeScene(const fs::path& path, const std::string& text, const SceneEdits& edits,
+                        uint64_t revision, const EditorScene::LayerWriter& writer,
+                        std::vector<std::string> names, const std::atomic<bool>& cancel) {
+            if (path.empty() || cancel.load()) return false;
+            if (!edits && fs::exists(path)) {
+                const auto old = editDirectory(path);
+                if (old.empty() || fs::exists(old / "edits.vxd")) return false;
+            }
+            if (!edits && fs::exists(layerRoot(path) / "edits.vxd")) return false;
+
+            Json document = Json::parse(text);
+            const auto id = core::uuidToString(core::makeUUID());
+            SceneTransaction stage;
+            stage.directory = layerRoot(path) / id;
+            Json files = Json::object();
+            if (!names.empty() || revision || writer) {
+                fs::create_directories(layerRoot(path));
+                if (!fs::create_directory(stage.directory)) return false;
+                stage.ownsDirectory = true;
+                if (revision) {
+                    if (!edits || !edits->saveTo(stage.directory, revision)) return false;
+                    names.push_back("edits.vxd");
+                }
+                if (cancel.load() || (writer && !writer(stage.directory))) return false;
+                for (const auto& file : names) {
+                    const auto full = stage.directory / file;
+                    if (!syncFile(full) || !measure(full, files[file], cancel)) return false;
+                }
+                if (names.empty()) {
+                    if (!fs::remove(stage.directory)) return false;
+                    stage.ownsDirectory = false;
+                    std::error_code ignored;
+                    fs::remove(layerRoot(path), ignored); // empty directory only
+                }
+            }
+
+            document["voxelSnapshot"] = {{"id", id}, {"revision", revision}, {"files", files}};
+            stage.temp = path;
+            stage.temp += "." + id + ".saving";
+            if (!core::SceneSerializer::writeJsonFile(stage.temp.string(), document.dump(2))
+                || !syncFile(stage.temp) || cancel.load()) return false;
+
+            // The one commit point. Failed replacement leaves the old document
+            // and its entire immutable sidecar set intact.
+            if (!MoveFileExW(stage.temp.c_str(), path.c_str(),
+                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return false;
+            stage.ownsDirectory = false;
+            stage.temp.clear();
+            if (edits) edits->markSaved(revision);
+            return true;
+        }
+
+        bool validateSnapshot(const Json& document, const fs::path& directory,
+                              const entt::registry& scene, const std::atomic<bool>& cancel) {
+            const auto manifest = document.find("voxelSnapshot");
+            if (manifest == document.end()) return true; // legacy files
+            const auto& files = manifest->at("files");
+            if (!files.is_object() || !manifest->at("revision").is_number_unsigned()) return false;
+            auto names = layerNames(scene);
+            if (manifest->at("revision").get<uint64_t>()) names.push_back("edits.vxd");
+            if (names.size() != files.size()) return false;
+            for (const auto& name : names) {
+                Json info;
+                if (!measure(directory / name, info, cancel) || files.at(name) != info) return false;
+            }
+            return files.contains("edits.vxd") == fs::exists(directory / "edits.vxd");
+        }
+    }
+
+    bool EditorScene::saveToFile(const std::string& path) {
+        if (fileBusy()) return false;
+        beginSave(path);
+        if (!fileBusy()) return false;
+        fileTask.wait();
+        pollFileTask();
+        return message.empty();
     }
 
     bool EditorScene::canAddNodes(unsigned count, bool primitive) const {
@@ -594,89 +726,158 @@ namespace editor {
 #endif
     }
 
-#ifdef VOXEL_DX12_ONLY
-    EditorScene::FileResult EditorScene::readProcedural(const std::string& path) {
+    EditorScene::FileResult EditorScene::readProcedural(const std::string& path,
+                                                        const LoadLayers& layers,
+                                                        const std::atomic<bool>& cancel) {
         auto candidate = std::make_unique<entt::registry>();
-        std::string reason;
-        try {
-            if (!core::SceneSerializer::loadFromFile(*candidate, path)) {
-                reason = "Cannot read the scene file.";
-            } else {
-                reason = dxcompute::Density::unsupportedReason(*candidate);
-            }
-        } catch (const std::exception& e) {
-            reason = e.what();
-        }
-        if (!reason.empty()) {
-            LOG_ERROR("[Editor] Cannot open '{}'. {}", path, reason);
-            return {path, reason, nullptr};
-        }
+        std::ifstream input(path, std::ios::binary);
+        if (!input) return {path, "Cannot read the scene file.", nullptr};
+        const auto document = Json::parse(input);
+        const auto directory = editDirectory(path, document);
+        if (directory.empty() || !core::SceneSerializer::fromJson(*candidate, document.dump())
+            || !validateSnapshot(document, directory, *candidate, cancel))
+            return {path, "Invalid scene or incomplete voxel snapshot.", nullptr};
+        if (cancel.load()) return {path, "Open cancelled.", nullptr};
+        auto edits = openEditsIn(directory);
+        if (!edits || (document.contains("voxelSnapshot")
+                    && edits->generation() != document.at("voxelSnapshot").at("revision").get<uint64_t>()))
+            return {path, "Failed to verify the voxel edit journal.", nullptr};
+        if (!bindEditGrid(edits, core::SceneSerializer::voxelSettingsOf(*candidate)))
+            return {path, "Stored voxel edits have incompatible dimensions, origin or pitch.", nullptr};
+        candidate->ctx().insert_or_assign(std::move(edits));
+        if (layers && !layers(*candidate, directory))
+            return {path, "Failed to open a voxel layer.", nullptr};
+#ifdef VOXEL_DX12_ONLY
+        if (!layers && !dxcompute::Density::loadLayers(*candidate, directory))
+            return {path, "Failed to open a DX12 voxel layer.", nullptr};
+        auto reason = dxcompute::Density::unsupportedReason(*candidate);
+        if (!reason.empty()) return {path, std::move(reason), nullptr};
+#else
+        if (!layers && !layerNames(*candidate).empty())
+            return {path, "No voxel layer reader is available.", nullptr};
+#endif
         return {path, {}, std::move(candidate)};
     }
 
     void EditorScene::beginOpen(const std::string& path) {
         if (fileBusy()) return;
         message.clear();
+        if (prepareEdits && !prepareEdits()) {
+            message = "Finish pending brush work before opening a scene.";
+            return;
+        }
         fileSerial = editSerial;
-        fileTask = std::async(std::launch::async, readProcedural, path);
+        auto edits = editsOf(world);
+        fileGeneration = edits ? edits->generation() : 0;
+        cancelFile = std::make_shared<std::atomic<bool>>(false);
+        fileTask = std::async(std::launch::async, [path, layers = loadLayers, cancel = cancelFile] {
+            return readProcedural(path, layers, *cancel);
+        });
     }
 
     void EditorScene::beginSave(const std::string& path) {
         if (fileBusy()) return;
-        message = dxcompute::Density::unsupportedReason(world);
-        if (!message.empty()) return;
-        fileSerial = editSerial;
-        auto json = core::SceneSerializer::toJson(world, std::filesystem::path(path).stem().string());
-        fileTask = std::async(std::launch::async, [path, json = std::move(json)] {
-            FileResult result{path, {}, nullptr};
-            if (!core::SceneSerializer::writeJsonFile(path, json)) {
-                result.error = "Could not save " + path;
+        message.clear();
+        try {
+            if (prepareEdits && !prepareEdits()) {
+                message = "Finish pending brush work before saving.";
+                return;
             }
-            return result;
-        });
+            if (preSave) preSave(world);
+#ifdef VOXEL_DX12_ONLY
+            message = dxcompute::Density::unsupportedReason(world);
+            if (!message.empty()) return;
+#endif
+            const auto edits = editsOf(world);
+            if (edits && !bindEditGrid(edits, core::SceneSerializer::voxelSettingsOf(world))) {
+                message = "The edited grid dimensions, origin or pitch changed. Save cancelled.";
+                return;
+            }
+            fileSerial = editSerial;
+            fileGeneration = edits ? edits->generation() : 0;
+            auto names = layerNames(world);
+            LayerWriter writer;
+            if (captureLayers) writer = captureLayers(world);
+#ifdef VOXEL_DX12_ONLY
+            else if (!names.empty()) writer = dxcompute::Density::saveLayers(world);
+#endif
+            if (!names.empty() && !writer) {
+                message = "Cannot snapshot the required voxel layers.";
+                return;
+            }
+            auto text = core::SceneSerializer::toJson(world, fs::path(path).stem().string());
+            cancelFile = std::make_shared<std::atomic<bool>>(false);
+            fileTask = std::async(std::launch::async, [path, text = std::move(text), edits,
+                revision = fileGeneration, writer = std::move(writer), names = std::move(names),
+                cancel = cancelFile] {
+                FileResult result{path, {}, nullptr};
+                if (!writeScene(path, text, edits, revision, writer, names, *cancel))
+                    result.error = cancel->load() ? "Save cancelled." : "Could not commit " + path;
+                return result;
+            });
+        } catch (const std::exception& e) { message = e.what(); }
+    }
+
+    bool EditorScene::acceptResult(FileResult result) {
+        if (!result.error.empty()) {
+            message = std::move(result.error);
+            return false;
+        }
+        const auto edits = editsOf(world);
+        if (result.loaded) {
+            if (cancelFile->load() || (prepareEdits && !prepareEdits())
+                || fileSerial != editSerial || fileGeneration != (edits ? edits->generation() : 0)) {
+                message = "Open cancelled because the current scene changed during loading.";
+                return false;
+            }
+            auto previous = std::move(world);
+            const auto priorSelection = selected;
+            const auto priorPath = scenePath;
+            const auto priorSerial = editSerial;
+            const auto priorDirty = dirty;
+            world = std::move(*result.loaded);
+            try {
+                finishLoad(result.path);
+            } catch (...) {
+                world = std::move(previous);
+                selected = priorSelection;
+                scenePath = priorPath;
+                editSerial = priorSerial;
+                dirty = priorDirty;
+                throw;
+            }
+            return true;
+        }
+        scenePath = result.path;
+        dirty = fileSerial != editSerial || fileGeneration != (edits ? edits->generation() : 0);
+        if (postSave) postSave(world, result.path);
+        return false;
     }
 
     bool EditorScene::pollFileTask() {
         using namespace std::chrono_literals;
         if (!fileBusy() || fileTask.wait_for(0ms) != std::future_status::ready) return false;
-        try {
-            FileResult result = fileTask.get();
-            if (!result.error.empty()) {
-                message = std::move(result.error);
-            } else if (result.loaded) {
-                if (fileSerial != editSerial) {
-                    message = "Open cancelled because the current scene changed during loading.";
-                    return false;
-                }
-                world = std::move(*result.loaded);
-                finishLoad(result.path);
-                return true;
-            } else {
-                scenePath = result.path;
-                if (fileSerial == editSerial) dirty = false;
-            }
-        } catch (const std::exception& e) {
-            message = e.what();
-        }
+        try { return acceptResult(fileTask.get()); }
+        catch (const std::exception& e) { message = e.what(); }
         return false;
     }
-#endif
+
+    void EditorScene::cancelFileTask() {
+        if (fileBusy()) cancelFile->store(true);
+    }
+
+    void EditorScene::finishFileTask() {
+        if (!fileBusy()) return;
+        try { fileTask.get(); }
+        catch (const std::exception& e) { message = e.what(); }
+    }
 
     bool EditorScene::loadFromFile(const std::string& path) {
-#ifdef VOXEL_DX12_ONLY
-        auto result = readProcedural(path);
-        if (!result.loaded) {
-            message = std::move(result.error);
-            return false;
-        }
-        world = std::move(*result.loaded);
-#else
-        if (!core::SceneSerializer::loadFromFile(world, path)) {
-            return false;
-        }
-#endif
-        finishLoad(path);
-        return true;
+        if (fileBusy()) return false;
+        beginOpen(path);
+        if (!fileBusy()) return false;
+        fileTask.wait();
+        return pollFileTask();
     }
 
     void EditorScene::finishLoad(const std::string& path) {

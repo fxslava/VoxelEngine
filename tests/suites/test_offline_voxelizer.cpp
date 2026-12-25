@@ -465,8 +465,7 @@ protected:
     std::vector<uint8_t> composite(uint32_t cx, uint32_t cy, uint32_t cz) {
         uint32_t page = UINT32_MAX;
         const ResidencyStatus st = pager.makeResident(int32_t(cx), int32_t(cy), int32_t(cz),
-                                                      page, stream,
-                                                      DensityPager::ResidencyMode::Forced);
+                                                      page, stream);
         EXPECT_NE(st, ResidencyStatus::ArenaFull);
         EXPECT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
         if (page == UINT32_MAX) return {};
@@ -590,7 +589,7 @@ TEST_F(OfflineVoxelizerTest, ACompositedBakeEqualsTheFieldItWasBakedFrom) {
                     uint32_t scratchPage = UINT32_MAX;
                     const ResidencyStatus st =
                         pager.makeResident(int32_t(cx), int32_t(cy), int32_t(cz), scratchPage,
-                                           stream, DensityPager::ResidencyMode::Forced);
+                                           stream);
                     ASSERT_NE(st, ResidencyStatus::ArenaFull);
 
                     const CUdeviceptr page =
@@ -833,6 +832,77 @@ TEST_F(OfflineVoxelizerTest, TheBackgroundTaskProducesWhatTheSynchronousCoreDoes
         EXPECT_EQ(streamed.sectors()[i].container,   direct.sectors()[i].container)
             << "sector " << i << " came back with different bytes off the worker thread. The "
                "bake is supposed to be a pure function of the tree and the world";
+    }
+}
+
+TEST_F(OfflineVoxelizerTest, PrivateSidecarCanPublishWhileTheCameraRequestsAnotherChunk) {
+    bringUp();
+
+    BakeScene scene;
+    const uint64_t layer = scene.addLayer(scene.addSphere(7.0f, {80.0f, 48.0f, 112.0f}));
+    const CsgTree tree = scene.build(band());
+    for (auto mode : {VoxelStorageMode::Raw, VoxelStorageMode::Compressed}) {
+        test_utils::SectorCollector reference;
+        auto request = requestFor(tree, layer, reference, SVO_MAX_LODS);
+        request.storage = mode;
+        OfflineVoxelizeResult expected;
+        ASSERT_TRUE(voxelizer.voxelizeLayer(request, expected));
+
+        VoxelLayerDesc desc;
+        desc.uuid = 0xF123;
+        desc.storage = mode;
+        const auto& box = expected.footprint.box[0];
+        desc.minCx = box.minX; desc.minCy = box.minY; desc.minCz = box.minZ;
+        desc.maxCx = box.maxX; desc.maxCy = box.maxY; desc.maxCz = box.maxZ;
+        auto target = std::make_unique<VoxelLayer>();
+        ASSERT_TRUE(target->initialize(cuda, desc, kGrid, kGrid, kGrid,
+                                       VoxelLayer::fileBackedPoolConfig()));
+
+        VoxelizeTaskDesc work;
+        work.bounds = tree.influenceBounds(layer);
+        work.layerUuid = layer;
+        work.storage = mode;
+        work.bandMetres = band();
+        work.fileLayer = target.get();
+        VoxelizeTask task;
+        ASSERT_TRUE(task.start(cuda, &voxelizer, tree, work));
+
+        uint32_t page = UINT32_MAX;
+        pager.makeResident(0, 0, 0, page, stream);
+        ASSERT_NE(page, UINT32_MAX);
+        OfflineVoxelizeResult actual;
+        for (int spin = 0; spin < 20000 && !task.poll(actual); ++spin)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ASSERT_TRUE(actual.ok);
+        ASSERT_TRUE(target->isFileBacked());
+        EXPECT_EQ(target->hostBytes(), 0u);
+        EXPECT_FALSE(target->cache().isReady());
+        EXPECT_EQ(target->cache().vramBytes(), 0u);
+        EXPECT_EQ(target->stats().totalChunks, expected.stats.totalWritten());
+        EXPECT_EQ(target->stats().storedBytes, expected.stats.bytes);
+        EXPECT_EQ(target->file().entries().size(), reference.size());
+        for (const auto& sector : reference.sectors()) {
+            std::vector<uint8_t> bytes;
+            ASSERT_TRUE(target->file().readSector(sector.lod, sector.sectorIndex, bytes));
+            EXPECT_EQ(bytes, sector.container);
+        }
+
+        auto* published = layers.add(std::move(target));
+        ASSERT_TRUE(published);
+        EXPECT_EQ(published->cache().stats().decodes, 0u);
+        EXPECT_EQ(published->cache().vramBytes(), 0u);
+        for (uint32_t i = 0; i < kGrid * kGrid * kGrid; ++i)
+            EXPECT_EQ(pager.arena().isResident(i), i == 0);
+        ASSERT_FALSE(layers.requestLayersFor(2, 1, 3, macroOf(2, 1, 3)));
+        EXPECT_EQ(published->cache().vramBytes(), 0u);
+        for (int spin = 0; spin < 5000 && !layers.requestLayersFor(2, 1, 3, macroOf(2, 1, 3)); ++spin)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        EXPECT_TRUE(layers.requestLayersFor(2, 1, 3, macroOf(2, 1, 3)));
+        EXPECT_GT(published->cache().vramBytes(), 0u);
+        EXPECT_FALSE(pager.arena().isResident(macroOf(2, 1, 3)));
+        const auto beforeClear = layers.generation();
+        layers.clear();
+        EXPECT_GT(layers.generation(), beforeClear);
     }
 }
 

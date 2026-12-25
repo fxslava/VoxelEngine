@@ -26,11 +26,7 @@ namespace compute::svo {
 
         StreamTarget target = StreamTarget::BitstreamL2;
 
-        // The radial prefetch's share of a tick's chunk budget, as a divisor. The rest
-        // goes to what PageID feedback actually asked for. The radial set is the vista's
-        // paradigm at chunk granularity -- a sphere around the camera filtered to what
-        // the AST and the durable layers say is non-empty -- so a camera that spins finds
-        // its geometry already queued.
+        // Retained for old configuration files. Paged mode accepts only feedback.
         uint32_t prefetchBudgetDivisor = 4;
 
         float evictRadius = 640.0f;
@@ -151,7 +147,6 @@ namespace compute::svo {
         std::vector<ChunkRef>        m_tickChunks;
         std::vector<RockChunkParams> m_tickParams;
 
-        std::vector<ChunkRef>        m_pinnedThisTick;
         CUdeviceptr m_dChunkList = 0;
         uint32_t    m_capacity   = 0;
 

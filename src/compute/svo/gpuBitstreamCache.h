@@ -164,9 +164,8 @@ namespace compute::svo {
         CUdeviceptr upload(uint64_t key, const void* src, size_t bytes, uint32_t chunks,
                            CUstream stream);
 
-        // The reader tells the cache which stream it launched on, so a later upload that
-        // recycles this region can fence against that stream instead of racing it. Same
-        // stream is the common case and costs nothing.
+        // Call before and after a queued decode that borrows ring bytes.
+        void waitForAccess(CUstream stream);
         void noteRead(uint64_t key, CUstream stream);
 
         void invalidate(uint64_t key);
@@ -250,7 +249,6 @@ namespace compute::svo {
             size_t   offset = 0;
             size_t   bytes = 0;
             uint32_t chunks = 0;
-            CUstream lastRead = nullptr;
 
             // Set when this region is also filed spatially, so retirement can take the
             // toroidal binding down with the bytes it describes. kInvalidCascade means
@@ -277,9 +275,7 @@ namespace compute::svo {
             uint64_t key = 0;
         };
 
-        // Retires every region the write cursor has now passed, fencing first against any
-        // stream that read one from somewhere other than `writer`.
-        void retirePassed(CUstream writer);
+        void retirePassed();
 
         // Bump the cursor by `need` aligned bytes, padding rather than splitting at the
         // wrap. Returns the offset, or SIZE_MAX when the request cannot fit at all.
@@ -311,12 +307,8 @@ namespace compute::svo {
         // `m_written - record.writtenAt > m_capacity` is an exact liveness test.
         uint64_t m_written = 0;
 
-        // Allocation order, and the authoritative record. A key that is re-uploaded or
-        // invalidated leaves its old record here as a TOMBSTONE -- unreachable through the
-        // map, but still owning ring bytes and still remembering which stream last read
-        // them, which is exactly what the overwrite has to fence against. Forgetting a
-        // tombstone's reader is how a still-running decode gets its input overwritten.
-        //
+        // Tombstones retain their bytes until the cursor passes them. The
+        // cache's release event covers all users including retired entries.
         // A deque because references into it survive push_back and pop_front; the map
         // below points into it.
         std::deque<Record> m_order;
@@ -345,8 +337,9 @@ namespace compute::svo {
         };
         CompactionPass m_compaction;
 
-        // One scratch event is enough: it only ever fences a cross-stream eviction, and it
-        // is waited on before being recorded again.
+        // Recorded while the stream is still live. The handle is used for
+        // identity only. A retired queue is never asked to record a new event.
+        CUstream m_lastStream = nullptr;
         CUevent m_fence = nullptr;
 
         // Mutable so findSector() can stay const for the pagers: a lookup counter is not

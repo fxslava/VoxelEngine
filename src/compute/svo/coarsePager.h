@@ -7,6 +7,7 @@
 #include "compute/svo/globalPageManager.h"
 #include "compute/svo/gpuBitstreamCache.h"
 #include "compute/svo/rockContracts.h"
+#include "compute/svo/renderPageUploads.h"
 #include "compute/svo/rockModifier.h"
 #include "compute/svo/sectorBitstreamStore.h"
 #include "compute/svo/sectorCodec.h"
@@ -95,6 +96,9 @@ namespace compute::svo {
                         const CoarsePagerConfig& config = {});
         void destroy();
 
+        void setProvider(VoxelDataProvider* provider) { m_provider = provider; }
+        const RenderUploadStats& uploadStats() const { return m_uploads.stats(); }
+
         void setCsgTree(const entt::registry& registry, const CsgTreeContext& context);
 
         const CsgTree& csgTree() const { return m_csg.tree(); }
@@ -115,7 +119,7 @@ namespace compute::svo {
         //
         // The same lookup, the same page-table ledger and the same fill generation as
         // makeResident() above, with the 32 KiB copy and the coarse table upload HELD BACK.
-        // It takes no CUstream because it issues nothing.
+        // Provider pages are uploaded directly on the consumer stream.
         //
         // ⚠️ THE PAGE IS NOT READABLE WHEN THIS RETURNS. `outCopy` is owed to
         // copy_pages_batched_kernel and this cascade is owed a flushCoarseTableToGPU, both
@@ -128,6 +132,8 @@ namespace compute::svo {
         // the number of cascades touched rather than the number of grants.
         enum class BatchedCoarseResidency : uint8_t {
             AlreadyResident = 0,
+            Uploaded,       // provider upload ordered on the consumer stream
+            Pending,        // authoritative bytes unavailable, withhold this mesh
             Deferred,       // a page was taken and the table written; `outCopy` is owed
             Missing,        // a hole, and nothing was taken
             ArenaFull,
@@ -136,7 +142,8 @@ namespace compute::svo {
 
         BatchedCoarseResidency makeResidentBatched(uint32_t lod, uint32_t groupIndex,
                                                    uint32_t& outPageIndex,
-                                                   DeferredPageCopy& outCopy);
+                                                   DeferredPageCopy& outCopy,
+                                                   CUstream consumer = nullptr);
 
         bool pin(uint32_t lod, uint32_t groupIndex);
         bool unpin(uint32_t lod, uint32_t groupIndex);
@@ -157,12 +164,8 @@ namespace compute::svo {
             m_sectorSpace = (store && space) ? space : nullptr;
         }
 
-        // WHERE A COARSE GROUP'S DENSITY COMES FROM. The only place, now.
-        //
-        // makeResident() copies one page out of this cascade's toroidal cube or reports a
-        // hole. It does not evaluate CSG, does not decode a container, and does not read a
-        // file: the bake writes all eleven cascades, so a coarse page is streamed exactly
-        // like a fine one. Without a cache attached, every coarse group is Missing.
+        // Fallback for groups without authored density. The window contains already
+        // filtered group-sized pages, indexed by this cascade's exact coordinates.
         void setToroidalCache(ToroidalPageCache* cache) { m_toroidal = cache; }
         ToroidalPageCache* toroidalCache() const { return m_toroidal; }
 
@@ -201,17 +204,8 @@ namespace compute::svo {
     private:
         PageKey keyOfGroup(uint32_t lod, uint32_t groupIndex) const;
 
-        // ⚠️ DORMANT, AND KEPT ON PURPOSE. fillGroup / decodeGroup / blendLayersInto /
-        // sliceOf are the pre-streaming coarse fill: CSG evaluation with box subdivision,
-        // a masked sector decode, and a multi-layer blend with `VoxelBlendMode`. Nothing
-        // calls them -- makeResident() is a lookup and a copy -- and they are not deleted
-        // because they are the only implementation of coarse-cascade CSG the engine has,
-        // and the far field of an UNBAKED world has no other source.
-        //
-        // If you reach for them: `blendLayersInto` reads a layer sector through
-        // `ensureSectorResident`, which is a blocking file read on the tick thread. That is
-        // the bottleneck this shift removed, and it is why they are dormant rather than
-        // wired behind a flag.
+        // The procedural evaluator integrates at this cascade's voxel scale.
+        // Overlapping groups blend the exact stored layer pages after preflight.
         bool fillGroup(uint32_t lod, uint32_t groupIndex, uint32_t pageIndex, CUstream stream);
 
         bool decodeGroup(uint32_t lod, uint32_t groupIndex, uint32_t pageIndex, CUstream stream);
@@ -243,6 +237,8 @@ namespace compute::svo {
         uint32_t layerStoreTag(uint64_t uuid);
 
         std::unordered_map<uint64_t, uint32_t> m_layerTags;
+        uint64_t m_registryGeneration = 0;
+        uint32_t m_nextLayerTag = 1;
 
         // `outWaiting` is set when a covering layer's sector was not in L2 and the demand
         // read could not be taken this tick. The caller must then NOT stamp the page as a
@@ -278,10 +274,11 @@ namespace compute::svo {
         GlobalPageManager* m_pages = nullptr;
 
         std::vector<uint64_t> m_pageFillGen;
+        std::vector<uint64_t> m_pageRevision;
+        RenderPageUploads m_uploads;
+        VoxelDataProvider* m_provider = nullptr;
 
         mutable std::vector<PageKey> m_residentScratch;
-
-        static constexpr uint64_t kVoxelizedFillGen = UINT64_MAX;
 
         uint64_t m_fillGeneration = 1;
 

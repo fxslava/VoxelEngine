@@ -130,8 +130,8 @@ namespace compute::svo {
             return c;
         }
 
-        VoxelLayer() = default;
-        ~VoxelLayer() { destroy(); }
+        VoxelLayer();
+        ~VoxelLayer();
 
         VoxelLayer(const VoxelLayer&) = delete;
         VoxelLayer& operator=(const VoxelLayer&) = delete;
@@ -148,6 +148,9 @@ namespace compute::svo {
 
         bool saveTo(const std::string& path);
 
+        // Only on a private, initialized target before registry publication.
+        bool adoptBake(const std::string& path);
+
         void destroy();
 
         bool isReady() const { return m_cuda != nullptr; }
@@ -156,6 +159,7 @@ namespace compute::svo {
         VoxelLayerDesc& desc() { return m_desc; }
 
         uint64_t uuid() const { return m_desc.uuid; }
+        uint64_t publication() const { return m_publication; }
 
         VoxelStorageMode storageMode() const { return m_store.storageMode(); }
 
@@ -191,11 +195,19 @@ namespace compute::svo {
 
         const BitstreamArena& pool() const { return m_pool; }
 
+        // Called only for a camera-demanded contribution by the renderer.
+        // Registry publication, telemetry and authoring have no GPU side effects.
+        bool prepareDecode();
+
         VoxelLayerCache& cache() { return m_cache; }
         const VoxelLayerCache& cache() const { return m_cache; }
 
         bool holds(uint32_t macroIdx) const;
 
+        // Render preflight only. On false, retry on the next demand without a page grant.
+        bool requestSectorResident(uint32_t lod, uint32_t sectorIndex);
+
+        // Blocking utility for explicit authoring/load operations outside frame processing.
         bool ensureSectorResident(uint32_t lod, uint32_t sectorIndex);
 
         // Does this sector exist at all -- held in L2 now, or in the file waiting to be
@@ -220,6 +232,8 @@ namespace compute::svo {
 
         bool isFileBacked() const { return m_file.isOpen(); }
 
+        // Keep a private bake alive while a worker copies its immutable file.
+        auto retainBake() const { return m_ownedBake; }
         const std::string& filePath() const { return m_file.path(); }
 
         // Read-only, for the streamer. It wants the sector INDEX -- offsets and occupancies
@@ -263,11 +277,16 @@ namespace compute::svo {
 
         CudaManager* m_cuda = nullptr;
 
+        friend class VoxelLayerRegistry;
+        uint64_t m_publication = 0;
         VoxelLayerDesc m_desc;
 
         uint32_t m_grid[3] = { 0, 0, 0 };
 
         VoxelLayerFile m_file;
+        std::shared_ptr<const std::string> m_ownedBake;
+        class LayerReads;
+        std::unique_ptr<LayerReads> m_reads;
 
         std::vector<uint8_t> m_faultBytes;
 
@@ -279,6 +298,7 @@ namespace compute::svo {
         SectorSpace          m_space;
         SectorBitstreamStore m_store;
 
+        VoxelLayerCacheConfig m_cacheConfig;
         VoxelLayerCache m_cache;
     };
 
@@ -288,7 +308,7 @@ namespace compute::svo {
 
         bool remove(uint64_t uuid);
 
-        void clear() { m_layers.clear(); }
+        void clear() { m_layers.clear(); ++m_generation; }
 
         VoxelLayer* find(uint64_t uuid);
         const VoxelLayer* find(uint64_t uuid) const;
@@ -307,6 +327,8 @@ namespace compute::svo {
         // gets it too. The decode dispatch is the one thing in here with a GPU cost worth
         // its own lane.
         void setGpuProfiler(CudaGpuProfiler* profiler);
+
+        bool requestLayersFor(int32_t cx, int32_t cy, int32_t cz, uint32_t macroIdx) const;
 
         bool anyCovers(int32_t cx, int32_t cy, int32_t cz) const;
 

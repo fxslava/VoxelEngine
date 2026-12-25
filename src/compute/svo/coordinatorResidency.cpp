@@ -54,13 +54,7 @@ uint32_t CoordinatorResidency::chooseSlot(uint32_t macroIdx) {
 
     const PageKey key = keyOf(macroIdx);
 
-    if (m_pages->isResident(key)) {
-        ++m_stats.desyncs;
-        LOG_ERROR("[CoordinatorResidency] chunk {} is resident in the ledger and not in the "
-                  "arena -- the two have drifted", macroIdx);
-        return m_pages->pageOf(key);
-    }
-
+    // Phase 3 grants pages in bulk, then the pager binds the selected slots.
     uint32_t page = m_pages->pageOf(key);
 
     if (page == memory::kInvalidPage) {
@@ -96,7 +90,8 @@ bool CoordinatorResidency::mayEvict(PageKey key) const {
     if (!m_arena) return false;
 
     const uint32_t slot = m_arena->slotOf(macroOf(key));
-    return slot != kInvalidSlot && m_arena->mayEvictSlot(slot);
+    // A grant awaiting data has no slot owner yet. Leaving visibility must release it too.
+    return slot == kInvalidSlot || m_arena->mayEvictSlot(slot);
 }
 
 bool CoordinatorResidency::pinPage(PageKey key) {
@@ -115,10 +110,7 @@ void CoordinatorResidency::onPageRevoked(PageKey key, uint32_t pageIndex) {
     (void)pageIndex;
     if (!m_arena) return;
 
-    if (!m_arena->releaseSlotFor(macroOf(key))) {
-        ++m_stats.strayRevokes;
-        return;
-    }
+    if (!m_arena->releaseSlotFor(macroOf(key))) return; // still awaiting data
 
     ++m_stats.evictions;
     ++m_stats.discards;

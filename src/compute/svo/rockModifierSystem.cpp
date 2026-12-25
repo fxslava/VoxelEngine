@@ -192,23 +192,21 @@ bool RockModifierSystem::initialize(CudaManager* cuda, SvoManager* svo, Voxelize
 void RockModifierSystem::destroy() {
     m_csg.destroy();
 
-    if (m_dChunkList) {
-        CUDA_CHECK(cuMemFree(m_dChunkList));
-        m_dChunkList = 0;
-    }
     if (m_dRegenChunk) {
         CUDA_CHECK(cuMemFree(m_dRegenChunk));
         m_dRegenChunk = 0;
     }
-    m_capacity = 0;
     m_placements.clear();
     m_current.clear();
     m_affected.clear();
-    m_chunkParams.clear();
-    m_chunkRefs.clear();
     m_regenParams.clear();
     m_regenChunks.clear();
     m_stackOrder.clear();
+    m_cuda = nullptr;
+    m_svo = nullptr;
+    m_voxelizer = nullptr;
+    m_compositor = nullptr;
+    m_onChunksChanged = {};
     m_lastChunkCount = 0;
 }
 
@@ -261,90 +259,6 @@ bool RockModifierSystem::isReady() const {
     return m_cuda && m_svo && m_voxelizer;
 }
 
-bool RockModifierSystem::ensureCapacity(uint32_t count) {
-    if (count <= m_capacity) return true;
-
-    uint32_t newCapacity = m_capacity ? m_capacity : 64u;
-    while (newCapacity < count) newCapacity *= 2u;
-
-    if (m_dChunkList) {
-        CUDA_CHECK(cuMemFree(m_dChunkList));
-        m_dChunkList = 0;
-    }
-
-    if (cuMemAlloc(&m_dChunkList, (size_t)newCapacity * sizeof(RockChunkParams)) != CUDA_SUCCESS) {
-        LOG_ERROR("[RockModifier] out of VRAM growing the chunk list to {} entries", newCapacity);
-        m_capacity = 0;
-        m_dChunkList = 0;
-        return false;
-    }
-
-    m_capacity = newCapacity;
-    return true;
-}
-
-size_t RockModifierSystem::materialise(const std::vector<ChunkRef>& chunks, size_t first,
-                                       std::vector<RockChunkParams>& outParams,
-                                       std::vector<ChunkRef>& outKept,
-                                       bool& outAllocatedPages,
-                                       CUstream stream) {
-    (void)stream;
-
-    const size_t remaining = first < chunks.size() ? chunks.size() - first : 0;
-
-    outParams.clear();
-    outParams.reserve(remaining);
-    outKept.clear();
-    outKept.reserve(remaining);
-    outAllocatedPages = false;
-
-    uint32_t allocated = 0;
-    uint32_t failed    = 0;
-
-    for (size_t i = first; i < chunks.size(); ++i) {
-        const ChunkRef& ref = chunks[i];
-
-        PageHandle* page = m_svo->getPage(ref.cx, ref.cy, ref.cz);
-        if (!page) {
-            page = m_svo->allocPage(ref.cx, ref.cy, ref.cz);
-            if (page) ++allocated;
-        }
-
-        if (!page) {
-            ++failed;
-            continue;
-        }
-
-        RockChunkParams p{};
-        p.cx        = static_cast<uint16_t>(ref.cx);
-        p.cy        = static_cast<uint16_t>(ref.cy);
-        p.cz        = static_cast<uint16_t>(ref.cz);
-        p._pad      = 0;
-        p.pageIndex = page->pageIndex;
-        p._pad2     = 0;
-        outParams.push_back(p);
-        outKept.push_back(ref);
-    }
-
-    if (failed > 0) {
-        LOG_WARN("[RockModifier] {} of {} chunks could not be materialised and were skipped "
-                 "(page pool exhausted or outside the grid)",
-                 failed, static_cast<uint32_t>(remaining));
-    }
-    if (allocated > 0) {
-        LOG_INFO("[RockModifier] materialised {} new pages", allocated);
-    }
-
-    outAllocatedPages = allocated > 0;
-    return remaining;
-}
-
-void RockModifierSystem::fenceAgainstPageClears(bool pagesAllocated) {
-    if (!pagesAllocated) return;
-
-    CUDA_CHECK(cuStreamSynchronize(m_cuda->getAsyncStream()));
-}
-
 void RockModifierSystem::regenerateMips(CUdeviceptr dChunkList, uint32_t chunkCount, CUstream stream) {
     if (chunkCount == 0 || !dChunkList) return;
 
@@ -378,7 +292,7 @@ uint32_t RockModifierSystem::applyCsgEdits(CUstream stream) {
 
     if (dirty.empty()) return 0;
 
-    if (!rebuildAndRestamp(dirty, stream)) return 0;
+    if (!publishEdit(dirty)) return 0;
 
     return static_cast<uint32_t>(dirty.size());
 }
@@ -387,32 +301,53 @@ void RockModifierSystem::stampPlacementsInto(CUdeviceptr dChunkList,
                                              const std::vector<RockChunkParams>& chunkParams,
                                              const std::vector<ChunkRef>& chunks, CUstream stream,
                                              bool withMips) {
-    const uint32_t chunkCount = static_cast<uint32_t>(chunkParams.size());
-    if (!m_cuda || !m_svo || chunkCount == 0 || !dChunkList) return;
+    if (!isReady()) return;
+    CsgEvaluator::CsgFillTarget target{};
+    target.pool = m_svo->getVoxelPool(0);
+    target.voxelStep = m_svo->getWorldConfig().getVoxelSizeX();
+    if (!stampSource(m_csg, target, dChunkList, chunkParams, chunks, stream, m_stackOrder)) return;
+    if (withMips) regenerateMips(dChunkList, static_cast<uint32_t>(chunks.size()), stream);
+}
 
-    if (chunkParams.size() != chunks.size()) {
-        LOG_ERROR("[RockModifier] stamp refused: {} chunk params against {} chunk refs.",
-                  chunkParams.size(), chunks.size());
-        return;
-    }
+bool RockModifierSystem::stampSource(CsgEvaluator& evaluator,
+                                     const CsgEvaluator::CsgFillTarget& target,
+                                     CUdeviceptr dChunkList,
+                                     const std::vector<RockChunkParams>& chunkParams,
+                                     const std::vector<ChunkRef>& chunks, CUstream stream,
+                                     std::vector<size_t>& stackOrder) const {
+    const uint32_t chunkCount = static_cast<uint32_t>(chunkParams.size());
+    if (!isReady() || !chunkCount || !dChunkList || !target.pool ||
+        chunkParams.size() != chunks.size() || !stream) return false;
 
     const SvoWorldConfig config = m_svo->getWorldConfig();
-    const float voxelSize = config.getVoxelSizeX();
-
-    const float bandMetres = kBandVoxels * voxelSize;
-
-    if (m_csg.hasWork()) {
-        m_csg.evaluateInto(chunkParams, chunks, bandMetres, stream);
+    const float voxelSize = target.voxelStep;
+    if (target.sourceTree ? target.sourceTree->nodeCount() != 0 : evaluator.hasWork()) {
+        const auto result = evaluator.evaluateInto(chunkParams, chunks, kBandVoxels * voxelSize,
+                                                    stream, target);
+        if (&evaluator != &m_csg && (result.chunks != chunkCount || result.truncated ||
+            result.subdivided != result.overflowed ||
+            result.launches < result.programs)) return false;
     }
 
-    m_stackOrder.clear();
-    m_stackOrder.reserve(m_placements.size());
+    stackOrder.clear();
+    stackOrder.reserve(m_placements.size());
 
     for (size_t i = 0; i < m_placements.size(); ++i) {
-        if (m_placements[i].reaches(chunks)) m_stackOrder.push_back(i);
+        if (!target.lod) {
+            if (m_placements[i].reaches(chunks)) stackOrder.push_back(i);
+            continue;
+        }
+        // Coarse coordinates identify a whole group, including non-corner children.
+        for (const auto& fine : m_placements[i].chunks) {
+            const bool hit = std::any_of(chunks.begin(), chunks.end(), [&](const ChunkRef& group) {
+                return (fine.cx >> target.lod) == group.cx && (fine.cy >> target.lod) == group.cy &&
+                       (fine.cz >> target.lod) == group.cz;
+            });
+            if (hit) { stackOrder.push_back(i); break; }
+        }
     }
 
-    std::sort(m_stackOrder.begin(), m_stackOrder.end(),
+    std::sort(stackOrder.begin(), stackOrder.end(),
               [this](size_t a, size_t b) {
                   const Placement& pa = m_placements[a];
                   const Placement& pb = m_placements[b];
@@ -420,7 +355,7 @@ void RockModifierSystem::stampPlacementsInto(CUdeviceptr dChunkList,
                   return pa.key < pb.key;
               });
 
-    for (const size_t index : m_stackOrder) {
+    for (const size_t index : stackOrder) {
         const Placement& placement = m_placements[index];
 
         bool singular = false;
@@ -436,7 +371,7 @@ void RockModifierSystem::stampPlacementsInto(CUdeviceptr dChunkList,
                     SVO_PAGE_DIM, SVO_PAGE_DIM, 1,
                     stream,
                     dChunkList, chunkCount,
-                    m_svo->getVoxelPool(0), SVO_PAGE_DIM,
+                    target.pool, SVO_PAGE_DIM,
                     config.worldMin.x, config.worldMin.y, config.worldMin.z,
                     voxelSize,
                     params
@@ -454,7 +389,7 @@ void RockModifierSystem::stampPlacementsInto(CUdeviceptr dChunkList,
                     SVO_PAGE_DIM, SVO_PAGE_DIM, 1,
                     stream,
                     dChunkList, chunkCount,
-                    m_svo->getVoxelPool(0), SVO_PAGE_DIM,
+                    target.pool, SVO_PAGE_DIM,
                     config.worldMin.x, config.worldMin.y, config.worldMin.z,
                     voxelSize,
                     params
@@ -472,7 +407,7 @@ void RockModifierSystem::stampPlacementsInto(CUdeviceptr dChunkList,
                     SVO_PAGE_DIM, SVO_PAGE_DIM, 1,
                     stream,
                     dChunkList, chunkCount,
-                    m_svo->getVoxelPool(0), SVO_PAGE_DIM,
+                    target.pool, SVO_PAGE_DIM,
                     config.worldMin.x, config.worldMin.y, config.worldMin.z,
                     voxelSize,
                     params
@@ -482,7 +417,7 @@ void RockModifierSystem::stampPlacementsInto(CUdeviceptr dChunkList,
         }
     }
 
-    if (withMips) regenerateMips(dChunkList, chunkCount, stream);
+    return true;
 }
 
 bool RockModifierSystem::regenerateChunk(int32_t cx, int32_t cy, int32_t cz,
@@ -565,159 +500,12 @@ std::vector<ChunkRef> RockModifierSystem::chunksCoveredByPlacements(
     return covered;
 }
 
-bool RockModifierSystem::restoreBaseField(uint32_t chunkCount, CUstream stream) {
-    if (chunkCount == 0) return false;
-
-    // No heightfield base field any more: the CSG stack is the whole of the world, so a
-    // chunk with nothing in it starts as air rather than as ground.
-    const bool treeOwnsTerrain = m_csg.tree().hasCanvasLayer();
-
-    if (!treeOwnsTerrain && m_voxelizer->getTerrainSource().valid) {
-        return m_voxelizer->rebuildChunksFromHeightmap(m_dChunkList, chunkCount, stream);
-    }
-
-    for (const RockChunkParams& chunk : m_chunkParams) {
-        m_svo->clearPage(chunk.pageIndex, 0, stream);
-    }
-    return true;
-}
-
-bool RockModifierSystem::applyEditBatch(const std::vector<ChunkRef>& affected, size_t first,
-                                        size_t& outConsumed, CUstream stream) {
-    outConsumed = 0;
-
-    bool allocatedPages = false;
-    outConsumed = materialise(affected, first, m_chunkParams, m_chunkRefs, allocatedPages, stream);
-    const uint32_t chunkCount = static_cast<uint32_t>(m_chunkParams.size());
-
-    if (chunkCount == 0) return true;
-
-    if (!ensureCapacity(chunkCount)) return false;
-
-    fenceAgainstPageClears(allocatedPages);
-
-    m_svo->flushTableToGPU(stream);
-
-    CUDA_CHECK(cuMemcpyHtoDAsync(m_dChunkList, m_chunkParams.data(),
-                                 (size_t)chunkCount * sizeof(RockChunkParams), stream));
-
-    if (!restoreBaseField(chunkCount, stream)) {
-        LOG_ERROR("[RockModifier] base-field restore failed; aborting to avoid a half-applied edit");
-        return false;
-    }
-
-    const bool composites = m_compositor != nullptr;
-
-    stampPlacementsInto(m_dChunkList, m_chunkParams, m_chunkRefs, stream,
-                         !composites);
-
-    if (composites) {
-        m_compositor->compositeLayers(m_chunkRefs, m_chunkParams, stream);
-        regenerateMips(m_dChunkList, chunkCount, stream);
-    }
-
-    m_lastChunkCount += chunkCount;
-    return true;
-}
-
-bool RockModifierSystem::publishEdit(const std::vector<ChunkRef>& affected, CUstream stream) {
-    uint32_t marked = 0;
-    for (const ChunkRef& ref : affected) {
-        if (m_svo->stampPageTopology(ref.cx, ref.cy, ref.cz, SVO_PAGE_COMPRESSED)) ++marked;
-    }
-
-    if (marked > 0) m_svo->flushTableToGPU(stream);
-
+bool RockModifierSystem::publishEdit(const std::vector<ChunkRef>& affected) {
     m_lastChunkCount = static_cast<uint32_t>(affected.size());
-
-    LOG_TRACE("[RockModifier] {} chunk(s) edited, {} of them newly non-empty. No density was "
-              "written and no page was taken: the AST is the edit, and the puller decides "
-              "when it becomes voxels.", m_lastChunkCount, marked);
-
-    if (m_onChunksChanged) m_onChunksChanged(affected);
-    return true;
-}
-
-bool RockModifierSystem::rebuildAndRestamp(const std::vector<ChunkRef>& affected, CUstream stream) {
-    m_lastChunkCount = 0;
     if (affected.empty()) return false;
-
-    // A paged world does not get its density written here. The placement is already in the
-    // AST; all this owes the engine is a page table that says "something lives here" and an
-    // invalidation. VoxelGenerationSource pulls the rest, through regenerateChunk(), on the
-    // frame that decides to mesh the chunk.
-    if (m_pager) return publishEdit(affected, stream);
-
-    size_t first = 0;
-
-    while (first < affected.size()) {
-        size_t consumed = 0;
-
-        if (!applyEditBatch(affected, first, consumed, stream)) {
-            LOG_ERROR("[RockModifier] aborting the edit after {} of {} chunks; see the failure "
-                      "above. The remainder is deliberately not applied.",
-                      static_cast<uint32_t>(first), static_cast<uint32_t>(affected.size()));
-            break;
-        }
-
-        if (consumed == 0) {
-            LOG_ERROR("[RockModifier] the edit stalled with {} of {} chunks unwritten: every "
-                      "arena slot is pinned by something outside this edit. Raise the arena's "
-                      "slotCount above the bake's residency set.",
-                      static_cast<uint32_t>(affected.size() - first),
-                      static_cast<uint32_t>(affected.size()));
-            break;
-        }
-
-        first += consumed;
-    }
-
-    if (m_lastChunkCount == 0) return false;
-
-    releaseEmptiedChunks(affected, stream);
-
+    ++m_contentVersion;
     if (m_onChunksChanged) m_onChunksChanged(affected);
-
     return true;
-}
-
-void RockModifierSystem::releaseEmptiedChunks(const std::vector<ChunkRef>& affected, CUstream stream) {
-    if (m_voxelizer->getTerrainSource().valid) return;
-
-    if (m_pager) return;
-
-    m_treeCoverage.clear();
-    m_csg.tree().collectCoveredChunks(m_svo->getWorldConfig(), m_treeCoverage);
-
-    CUDA_CHECK(cuStreamSynchronize(stream));
-
-    uint32_t released = 0;
-
-    for (const ChunkRef& chunk : affected) {
-        const auto covered = std::lower_bound(
-            m_treeCoverage.begin(), m_treeCoverage.end(), chunk.macroIdx,
-            [](const ChunkRef& a, uint32_t idx) { return a.macroIdx < idx; });
-
-        if (covered != m_treeCoverage.end() && covered->macroIdx == chunk.macroIdx) continue;
-
-        bool occupied = false;
-        for (const Placement& placement : m_placements) {
-            for (const ChunkRef& owned : placement.chunks) {
-                if (owned.macroIdx == chunk.macroIdx) { occupied = true; break; }
-            }
-            if (occupied) break;
-        }
-        if (occupied) continue;
-
-        if (m_svo->freePage(chunk.cx, chunk.cy, chunk.cz)) ++released;
-    }
-
-    if (released > 0) {
-        m_svo->flushTableToGPU(stream);
-
-        LOG_TRACE("[RockModifier] released {} emptied chunk(s) back to the page pool ({} in use)",
-                  released, m_svo->pagesInUse());
-    }
 }
 
 bool RockModifierSystem::apply(RockKey key,
@@ -835,7 +623,7 @@ bool RockModifierSystem::applyResolved(RockKey key, Placement&& incoming, CUstre
         m_placements.push_back(std::move(incoming));
     }
 
-    if (!m_affected.empty() && !rebuildAndRestamp(m_affected, stream)) return false;
+    if (!m_affected.empty() && !publishEdit(m_affected)) return false;
 
     return !leavesWorld;
 }
@@ -851,7 +639,7 @@ bool RockModifierSystem::remove(RockKey key, CUstream stream) {
 
     if (m_affected.empty()) return false;
 
-    return rebuildAndRestamp(m_affected, stream);
+    return publishEdit(m_affected);
 }
 
 bool RockModifierSystem::clearAll(CUstream stream) {
@@ -868,14 +656,14 @@ bool RockModifierSystem::clearAll(CUstream stream) {
 
     if (m_affected.empty()) return false;
 
-    return rebuildAndRestamp(m_affected, stream);
+    return publishEdit(m_affected);
 }
 
 void RockModifierSystem::forgetPlacements() {
+    ++m_contentVersion;
     m_placements.clear();
     m_affected.clear();
     m_current.clear();
-    m_chunkParams.clear();
     m_lastChunkCount = 0;
 }
 

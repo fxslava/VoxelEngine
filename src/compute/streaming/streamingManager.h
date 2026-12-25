@@ -9,6 +9,7 @@
 #include "compute/svo/svoManager.h"
 #include "compute/svo/voxelLayerCache.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <unordered_set>
@@ -284,53 +285,36 @@ namespace compute::streaming {
             uint64_t layerUuid = 0;
             uint32_t lod = 0;
             uint32_t sectorIndex = compute::svo::kInvalidSector;
+
             int32_t  sx = 0, sy = 0, sz = 0;
+            uint64_t publication = 0;
+            std::string path;
+            uint64_t offset = 0;
+            uint32_t bytes = 0;
         };
 
-        // AN IPacketStore OVER THE LAYER SIDECARS, so PacketIoThreadPool can drive them.
-        //
-        // The pool addresses blobs by a dense uint32 and dedups in-flight reads by it, so a
-        // stable id per (layer, cascade, sector) is what makes sixty-four groups wanting
-        // one sector into one read rather than sixty-four.
-        //
-        // It does NOT call VoxelLayerFile::readSector(): that seeks one shared FILE handle
-        // and would serialise every worker. It asks the file where the bytes are -- which
-        // is pure and safe to ask concurrently -- and reads them through a handle of its
-        // own, one per worker thread.
+        // Only outstanding reads own descriptors, capped by maxReadsInFlight. The
+        // submitter snapshots the file range. A worker never follows a registry pointer.
         class LayerSectorStore final : public IPacketStore {
         public:
-            void attach(compute::svo::VoxelLayerRegistry* layers) { m_layers = layers; }
             void reset();
-
-            // Stable, assigned on first sight, never recycled within a session. A recycled
-            // id would let a completion for one sector be filed as another.
-            uint32_t idFor(const SectorRef& ref);
-            bool resolve(uint32_t packetIndex, SectorRef& out) const;
-
+            uint32_t retain(const SectorRef& ref);
+            bool take(uint32_t packetIndex, SectorRef& out);
             bool read(uint32_t packetIndex, std::vector<uint8_t>& outBlob) override;
             bool write(uint32_t, const uint8_t*, size_t) override { return false; }
             bool exists(uint32_t packetIndex) override;
             bool erase(uint32_t) override { return false; }
-
-            uint64_t bytesRead() const override    { return m_bytesRead; }
+            uint64_t bytesRead() const override    { return m_bytesRead.load(); }
             uint64_t bytesWritten() const override { return 0; }
-            uint64_t readCount() const override    { return m_readCount; }
+            uint64_t readCount() const override    { return m_readCount.load(); }
             uint64_t writeCount() const override   { return 0; }
 
         private:
-            std::FILE* checkout(const std::string& path);
-            void checkin(const std::string& path, std::FILE* handle);
-
-            compute::svo::VoxelLayerRegistry* m_layers = nullptr;
-
-            mutable std::mutex m_mutex;
-            std::unordered_map<uint64_t, uint32_t> m_ids;   // packed ref -> id
-            std::vector<SectorRef> m_refs;                  // id -> ref
-
-            std::unordered_map<std::string, std::vector<std::FILE*>> m_handles;
-
-            uint64_t m_bytesRead = 0;
-            uint64_t m_readCount = 0;
+            std::mutex m_mutex;
+            std::unordered_map<uint32_t, SectorRef> m_refs;
+            uint32_t m_nextId = 0;
+            std::atomic<uint64_t> m_bytesRead{0};
+            std::atomic<uint64_t> m_readCount{0};
         };
 
         // Pinned bytes on the way to VRAM, as a byte ring with an event per live region.
@@ -356,9 +340,11 @@ namespace compute::streaming {
         };
 
         bool claimStaging(size_t bytes, uint8_t*& outHost, uint64_t& outWrittenAt);
-        void retireStaging(bool force);
+        void retireStaging();
 
         void shiftWindows();
+        void refreshLayerSources();
+        bool currentSource(const SectorRef& ref) const;
         void drainCompletions();
         void serviceDecodes();
         void sweepDirtyZones();
@@ -427,6 +413,11 @@ namespace compute::streaming {
         // 64 destinations they are for.
         std::vector<ToroidalTable> m_occupancyCube;
         std::vector<uint64_t>      m_occupancy;
+        struct Source {
+            uint64_t publication = 0, bitstreamKey = 0;
+        };
+        std::vector<Source> m_sources;
+        uint64_t m_seenGeneration = 0, m_epoch = 0;
 
         // One flat run per cascade, because the cubes are not the same size any more.
         std::vector<uint32_t> m_occupancyBase;

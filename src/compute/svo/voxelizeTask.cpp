@@ -15,7 +15,7 @@ namespace compute::svo {
             LOG_ERROR("[VoxelizeTask] Cannot voxelize: no voxelizer.");
             return false;
         }
-        if (!desc.sink) {
+        if (!desc.sink && !desc.fileLayer) {
             LOG_ERROR("[VoxelizeTask] Cannot voxelize layer {:016x}: no sector sink. The bake "
                       "streams into its layer as it encodes and keeps nothing, so a bake with "
                       "nowhere to write would burn the GPU and produce no density.",
@@ -47,12 +47,13 @@ namespace compute::svo {
         m_request = OfflineVoxelizeRequest{};
         m_request.tree       = m_tree.get();
         m_request.sink       = desc.sink;
+        m_request.fileLayer  = desc.fileLayer;
         m_request.layerUuid  = desc.layerUuid;
         m_request.bounds     = desc.bounds;
         m_request.maxLod     = desc.maxLod;
         m_request.bandMetres = desc.bandMetres;
         m_request.cls        = BitstreamClass::Voxelized;
-        m_request.storage    = desc.storage;
+        m_request.storage    = voxelizer->resolveStorage(desc.storage);
 
         m_progress->begin("Preparing the bake");
 
@@ -78,6 +79,7 @@ namespace compute::svo {
 
         m_voxelizer->voxelizeLayer(m_request, m_result, &m_control);
 
+        if (m_control.cancel.load(std::memory_order_relaxed)) m_result.ok = false;
         if (!m_result.ok) {
             m_progress->finish(false, m_control.cancel.load(std::memory_order_relaxed)
                                           ? "Cancelled"
@@ -95,6 +97,7 @@ namespace compute::svo {
         if (m_thread.joinable()) m_thread.join();
 
         out = m_result;
+        if (m_control.cancel.load(std::memory_order_relaxed)) out.ok = false;
         m_result = OfflineVoxelizeResult{};
 
         m_tree.reset();

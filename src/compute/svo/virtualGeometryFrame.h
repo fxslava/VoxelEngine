@@ -24,6 +24,8 @@ namespace compute::svo {
         float   distSq = 0.0f;
 
         bool guaranteed = false;
+        // The current run stays drawable until its replacement has been published.
+        bool refresh = false;
     };
 
     struct EvictionCandidate {
@@ -47,11 +49,37 @@ namespace compute::svo {
         bool evicts() const { return evictKey != kInvalidPageKey; }
     };
 
+    // An estimate can cross a camera move or edit. Recheck both sides of
+    // the match before committing a victim, a run or an empty memo.
+    inline bool estimateStillWanted(const GeometryOperation& operation,
+                                    const std::unordered_set<PageKey>& needed,
+                                    uint64_t generation, uint64_t currentGeneration,
+                                    uint64_t revision, uint64_t currentRevision) {
+        return generation == currentGeneration && revision == currentRevision
+            && needed.count(operation.addKey) != 0
+            && (!operation.evicts() || needed.count(operation.evictKey) == 0);
+    }
+
+    // The sample set is eight corner pages plus three low faces. Reversing
+    // these exact offsets gives all consumers of a modified page.
+    template<class Visit>
+    void visitDensityHalo(int32_t x, int32_t y, int32_t z, bool reverse, Visit visit) {
+        const int32_t step = reverse ? -1 : 1;
+        for (int32_t dz = 0; dz <= 1; ++dz)
+            for (int32_t dy = 0; dy <= 1; ++dy)
+                for (int32_t dx = 0; dx <= 1; ++dx)
+                    visit(x + dx * step, y + dy * step, z + dz * step);
+        visit(x - step, y, z);
+        visit(x, y - step, z);
+        visit(x, y, z - step);
+    }
+
     class IGeometryLedger {
     public:
         virtual ~IGeometryLedger() = default;
 
         virtual bool isResident(PageKey key) const = 0;
+        virtual bool needsRefresh(PageKey) const { return false; }
 
         virtual void collectResidentPages(std::vector<ResidentPageView>& out) const = 0;
     };

@@ -929,7 +929,7 @@ namespace editor {
 
         const bool isRoot = (node.parent == 0);
 
-        ImGui::BeginDisabled(!isRoot || kProceduralEditor);
+        ImGui::BeginDisabled(!isRoot);
         if (ImGui::MenuItem("Voxelize Procedural Layer...")) {
             pendingVoxelize = node.uuid;
         }

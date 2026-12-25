@@ -1,7 +1,7 @@
 #include "support/test_utils.h"
 
 #include "compute/svo/bitstreamArena.h"
-#include "compute/svo/densityPager.h"
+#include "densityPagerFixture.h"
 #include "compute/svo/gpuBitstreamCache.h"
 #include "compute/svo/tieredBitstreamStore.h"
 
@@ -404,7 +404,7 @@ namespace {
 class ForcedEvictionTest : public VoxelCodecTestBase {
 protected:
     SvoManager     svo;
-    DensityPager   pager;
+    FixtureDensityPager pager;
     BitstreamArena l2;
     CUstream       stream = nullptr;
 
@@ -560,7 +560,7 @@ TEST_F(ForcedEvictionTest, AVoxelizedChunkRoundTripsThroughL2ByteForByte) {
 
     bankVoxelizedSector({{0, 0, 0}});
 
-    ASSERT_GT(pager.stats().sectorEncodes, 0u) << "the chunk was never banked";
+    ASSERT_GT(pager.seedStats().sectorEncodes, 0u) << "the chunk was never banked";
     ASSERT_TRUE(sectorHolds(0, 0, 0)) << "...and nothing reached the L2 sector tier";
     EXPECT_TRUE(sectors.validate());
 
@@ -576,7 +576,7 @@ TEST_F(ForcedEvictionTest, AVoxelizedChunkRoundTripsThroughL2ByteForByte) {
 
     EXPECT_LT(l2.totalBytes(), size_t(SVO_PAGE_VOXELS))
         << "the 'compressed' container is no smaller than the raw page";
-    EXPECT_EQ(pager.stats().sectorChunks, 1u);
+    EXPECT_EQ(pager.seedStats().sectorChunks, 1u);
     EXPECT_GT(l2.totalBytes(), 0u);
     EXPECT_TRUE(l2.validate());
 
@@ -623,10 +623,10 @@ TEST_F(ForcedEvictionTest, AProceduralChunkIsDiscardedAndRebuiltInstead) {
     ASSERT_EQ(fault(0, 0, 0, first), ResidencyStatus::Regenerated);
     const std::vector<uint8_t> original = readPage(first);
 
-    EXPECT_EQ(pager.stats().sectorEncodes, 0u)
+    EXPECT_EQ(pager.seedStats().sectorEncodes, 0u)
         << "the encoder ran on density the scene already describes exactly. §0.12.10 "
            "measured that returning 0.09%";
-    EXPECT_EQ(pager.stats().encodes, 0u);
+    EXPECT_EQ(pager.seedStats().encodes, 0u);
     EXPECT_FALSE(sectorHolds(0, 0, 0));
 
     forceOutChunkZero();
@@ -678,11 +678,11 @@ TEST_F(ForcedEvictionTest, OneEncodeCarriesAWholeSectorRatherThanOneChunk) {
 
     bankVoxelizedSector(banked);
 
-    ASSERT_EQ(pager.stats().sectorEncodes, 1u)
-        << "eight chunks of ONE sector took " << pager.stats().sectorEncodes
+    ASSERT_EQ(pager.seedStats().sectorEncodes, 1u)
+        << "eight chunks of ONE sector took " << pager.seedStats().sectorEncodes
         << " encodes. At one encode a tick that is the shift-21 behaviour §0.12.10 "
            "measured losing to eviction by 100x";
-    EXPECT_EQ(pager.stats().sectorChunks, 8u);
+    EXPECT_EQ(pager.seedStats().sectorChunks, 8u);
 
     EXPECT_EQ(l2.stats().entries, 1u);
     for (int32_t x = 0; x < 4; ++x) {
@@ -692,9 +692,9 @@ TEST_F(ForcedEvictionTest, OneEncodeCarriesAWholeSectorRatherThanOneChunk) {
     }
     EXPECT_TRUE(sectors.validate());
 
-    std::cout << "[  L2      ] one encode carried " << pager.stats().sectorChunks
+    std::cout << "[  L2      ] one encode carried " << pager.seedStats().sectorChunks
               << " chunks into " << l2.totalBytes() << " B ("
-              << (l2.totalBytes() / double(pager.stats().sectorChunks))
+              << (l2.totalBytes() / double(pager.seedStats().sectorChunks))
               << " B/chunk against " << SVO_PAGE_VOXELS << " B raw)\n";
 }
 
@@ -710,7 +710,7 @@ TEST_F(ForcedEvictionTest, AFullCacheDropsTheSiblingsItWasNotAskedFor) {
         originals.push_back(readPage(page));
     }
     bankVoxelizedSector(banked);
-    ASSERT_EQ(pager.stats().sectorEncodes, 1u);
+    ASSERT_EQ(pager.seedStats().sectorEncodes, 1u);
 
     for (int32_t y = 1; y <= 2; ++y) {
         for (int32_t x = 0; x < 4; ++x) {
@@ -763,7 +763,7 @@ TEST_F(ForcedEvictionTest, ASculptedChunkGoesToTheSaveAndNotToTheSectorTier) {
     ASSERT_TRUE(pager.writeDurableChunk(1, 0, 0, p1, stream));
     ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
 
-    EXPECT_EQ(pager.stats().encodes, 2u) << "both chunks should have been encoded";
+    EXPECT_EQ(pager.seedStats().encodes, 2u) << "both chunks should have been encoded";
 
     BitstreamClass cls = BitstreamClass::Warm;
     ASSERT_TRUE(l2.classOf(makeSectorKey(0, 0), cls));
@@ -808,7 +808,7 @@ TEST_F(ForcedEvictionTest, LiveCsgDensityNeverEntersTheSave) {
 
     forceOutChunkZero();
 
-    EXPECT_EQ(pager.stats().encodes, 0u)
+    EXPECT_EQ(pager.seedStats().encodes, 0u)
         << "reproducible density reached the save. Nothing writes on the way out any more -- "
            "an eviction is a pure drop, so a byte in the store had to be put there on purpose";
     EXPECT_EQ(l2.stats().durableEntries, 0u)
@@ -901,7 +901,7 @@ TEST_F(PagerBitstreamCacheTest, ASectorFaultedTwiceCrossesTheBusOnce) {
         originals.push_back(readPage(page));
     }
     bankVoxelizedSector(banked);
-    ASSERT_EQ(pager.stats().sectorEncodes, 1u) << "these four chunks are not one container";
+    ASSERT_EQ(pager.seedStats().sectorEncodes, 1u) << "these four chunks are not one container";
 
     evictTheBankedRow();
     poison();

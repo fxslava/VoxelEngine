@@ -10,6 +10,7 @@
 #include <vector>
 
 namespace compute::svo {
+    class VoxelDataProvider;
     // Half-extent in UNITS of the cascade's own grid. A cascade covers a box of roughly
     // 2*this units per axis; the exact width depends on the alignment snap below, which is
     // what buys exactness at the seam.
@@ -98,7 +99,14 @@ namespace compute::svo {
 
         void setOccupancy(OccupancyFn fn) { m_occupied = std::move(fn); invalidate(); }
 
+        void setProvider(const VoxelDataProvider* provider);
         void invalidate() { m_dirty = true; }
+        void resetCoverage() {
+            setProvider(nullptr);
+            m_needed.clear();
+            m_camKnown = false;
+            invalidate();
+        }
 
         bool update(float ex, float ey, float ez);
 
@@ -127,6 +135,9 @@ namespace compute::svo {
         bool holdsUnit(uint32_t lod, int32_t cx, int32_t cy, int32_t cz) const;
 
     private:
+        const VoxelDataProvider* m_provider = nullptr;
+        uint64_t m_providerGeneration = 0;
+
         struct Shell {
             std::vector<uint32_t> anchors;
             VistaBox box;

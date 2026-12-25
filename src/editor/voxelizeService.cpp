@@ -3,7 +3,11 @@
 #include "editor/commands/editorUndo.h"
 #include "editor/editorScene.h"
 #include "editor/editorUI.h"
+#ifdef VOXEL_DX12_ONLY
+#include "editor/dx12EditorWorld.h"
+#else
 #include "editor/editorVoxelWorld.h"
+#endif
 
 #include "core/logger.h"
 #include "scene/uuid.h"
@@ -25,7 +29,7 @@ namespace {
 
 namespace editor {
     void VoxelizeService::initialize(EditorScene* sceneDoc, EditorUndo* undoHistory,
-                                      EditorVoxelWorld* voxelWorld, EditorUI* userInterface,
+                                      VoxelizeWorld* voxelWorld, EditorUI* userInterface,
                                       const VoxelizeAutoStart& autoStartOptions) {
         scene     = sceneDoc;
         history   = undoHistory;
@@ -92,7 +96,7 @@ namespace editor {
         EditorUndo*  undo = history;
 
         world->beginVoxelize(scene->registry(), sourceUuid, voxelizedUuid,
-            [doc, undo](const EditorVoxelWorld::VoxelizeOutcome& outcome) {
+            [doc, undo](const VoxelizeWorld::VoxelizeOutcome& outcome) {
                 entt::registry& registry = doc->registry();
 
                 const entt::entity voxelized = registry.create();

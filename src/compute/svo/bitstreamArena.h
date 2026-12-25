@@ -68,6 +68,10 @@ namespace compute::svo {
 
         const std::vector<uint8_t>* get(uint32_t macroIdx) const override;
 
+        // Copy immutable world data without taking the shared view or touching
+        // cache policy. File-backed Warm entries must be read from their file.
+        bool copyDurable(uint32_t key, std::vector<uint8_t>& out) const;
+
         bool has(uint32_t macroIdx) const override;
 
         size_t totalBytes() const override;

@@ -40,17 +40,15 @@ namespace compute::render {
         MeshRun  lod[svo::SVO_MAX_LODS];
 
         uint16_t fallbackMask = 0;
+        uint16_t staleMask = 0;
 
         ChunkMeshState state      = ChunkMeshState::Empty;
         uint64_t       generation = 0;
         uint32_t       cx = 0, cy = 0, cz = 0;
 
-        // The LRU key, in MeshResolution draw epochs. Stamped by the draw walk on every
-        // record that contributed to the frame -- the one it drew a run from, and the
-        // members a group run stood in for, which are on screen just as much. Mutable
-        // because the walk reads records through const references and "this was drawn" is
-        // an observation about the walk, not a change to the geometry.
-        mutable uint64_t lastUsedTick = 0;
+        // Last visibility feedback epoch. Publication, invalidation and building
+        // draw lists do not imply camera visibility.
+        uint64_t lastUsedTick = 0;
 
         bool hasGeometry() const {
             for (const auto& run : lod) if (run.valid()) return true;
@@ -106,7 +104,7 @@ namespace compute::render {
     public:
         void publish(const PendingResolution& pending, std::vector<ReleasedRun>& released);
 
-        void markStale(uint32_t macroIdx);
+        void markStale(uint32_t macroIdx, uint16_t lodMask = UINT16_MAX);
 
         void evict(uint32_t macroIdx, std::vector<ReleasedRun>& released);
 
@@ -211,7 +209,7 @@ namespace compute::render {
                                              const memory::MeshBudgetCeiling& ceiling,
                                              std::vector<ReleasedRun>& released);
 
-        uint64_t drawEpoch() const { return m_drawEpoch; }
+        uint64_t visibilityEpoch() const { return m_visibilityEpoch; }
 
     private:
         enum class DrawLabel : uint8_t { Procedural = 0, Layer = 1, Fallback = 2 };
@@ -241,9 +239,7 @@ namespace compute::render {
 
         std::unordered_map<uint32_t, ResolutionRecord> m_records;
 
-        // One epoch per buildDrawLists call. Starts at 1 so that a record which has never
-        // been drawn keeps lastUsedTick == 0 and sorts ahead of everything that has.
-        uint64_t m_drawEpoch = 0;
+        uint64_t m_visibilityEpoch = 0;
 
         std::unordered_map<uint32_t, uint64_t> m_emptyChunks;
 

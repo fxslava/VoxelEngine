@@ -18,6 +18,8 @@ namespace dxcompute {
         std::array<unsigned, compute::svo::SVO_MAX_LODS> visible{};
         // Most recently completed diagnostics. Never force a readback for UI.
         MeshStats gpu{};
+        uint64_t dirty = 0, refreshed = 0, temperatures = 0, transfers = 0, requests = 0;
+        uint64_t densityBytes = 0, planningMicros = 0;
     };
 
     // The CUDA manager's allocator and interop resources are CUDA-specific.
@@ -25,7 +27,7 @@ namespace dxcompute {
     class VirtualGeometryManager final : private compute::svo::IGeometryPhaseSink {
         using Key = compute::svo::PageKey;
         using Ops = std::vector<compute::svo::GeometryOperation>;
-        static constexpr unsigned Slots = Residency::Slots, Batch = 24, Frames = 2;
+        static constexpr unsigned Slots = Residency::Slots, Batch = 24, Refresh = 8, Frames = 2;
         struct Frame {
             rhi::gpuBuffer vertices, commands;
             uint64_t fence = 0;
@@ -40,6 +42,9 @@ namespace dxcompute {
         Residency residency_;
         GeometryStats stats_;
         Density source_;
+        compute::svo::VoxelDataProvider* edits_ = nullptr;
+        uint64_t generation_ = 0;
+        std::vector<Key> refreshed_;
         Mesh mesh_;
         rhi::d3d12CommandList list_;
         rhi::d3d12CommandQueue queue_;
@@ -56,6 +61,13 @@ namespace dxcompute {
         compute::render::VoxelRenderManager packet;
         void initialize(rhi::graphicsDevice&, const std::filesystem::path&);
         void initialize(rhi::graphicsDevice&, const entt::registry&);
+        void setProvider(compute::svo::VoxelDataProvider* provider) {
+            edits_ = provider;
+            source_.setProvider(provider);
+            generation_ = 0;
+            residency_.invalidate(packet.world, {}, true);
+            vista_.invalidate();
+        }
         void refresh(const entt::registry&);
         const GeometryStats& stats() const { return stats_; }
         core::DensityArenaMetrics densityMetrics() const;

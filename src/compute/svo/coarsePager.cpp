@@ -1,4 +1,5 @@
 #include "compute/svo/coarsePager.h"
+#include "compute/streaming/windowLayerSource.h"
 
 #include "compute/streaming/packetContainer.h"
 #include "compute/streaming/voxelPacket.h"
@@ -34,7 +35,7 @@ namespace compute::svo {
             return false;
         }
 
-        if (!m_decoder.initialize(cuda)) {
+        if (!m_decoder.initialize(cuda, compute::svo::SectorDecoder::Pressure::Defer)) {
             LOG_ERROR("[CoarsePager] The sector decoder would not initialise; a voxelized "
                       "layer's coarse pages could not be streamed and would come back as air.");
             return false;
@@ -56,6 +57,11 @@ namespace compute::svo {
         (void)stream;
 
         m_pageFillGen.assign(m_svo->mipCapacityPages(), 0ull);
+        m_pageRevision.assign(m_pageFillGen.size(), 0);
+        if (!m_uploads.initialize()) {
+            LOG_ERROR("[CoarsePager] provider staging allocation failed");
+            return false;
+        }
 
         const uint32_t liveCascades = std::min<uint32_t>(m_config.cascadeCount, SVO_MAX_LODS);
         m_config.cascadeCount = liveCascades;
@@ -101,6 +107,9 @@ namespace compute::svo {
     }
 
     void CoarsePager::destroy() {
+        m_uploads.destroy();
+        m_provider = nullptr;
+        m_pageRevision.clear();
         m_pageFillGen.clear();
         m_residentScratch.clear();
         m_pages = nullptr;
@@ -160,7 +169,10 @@ namespace compute::svo {
             m_pages->coordinatorView().collectResident(lod, m_residentScratch);
             for (const PageKey key : m_residentScratch) {
                 const uint32_t page = m_pages->pageOf(key);
-                if (page < m_pageFillGen.size()) m_pageFillGen[page] = 0ull;
+                if (page < m_pageFillGen.size()) {
+                    m_pageFillGen[page] = 0;
+                    m_pageRevision[page] = 0;
+                }
                 m_pages->releasePage(key);
             }
         }
@@ -224,94 +236,28 @@ namespace compute::svo {
 
     CoarseResidency CoarsePager::makeResident(uint32_t lod, uint32_t groupIndex,
                                               uint32_t& outPageIndex, CUstream stream) {
-        outPageIndex = UINT32_MAX;
-        if (!isReady() || !handles(lod)) return CoarseResidency::Invalid;
-
-        const size_t cells = (size_t)m_svo->getCoarseGridX(lod)
-                           * m_svo->getCoarseGridY(lod)
-                           * m_svo->getCoarseGridZ(lod);
-        if (groupIndex >= cells) return CoarseResidency::Invalid;
-
-        // NO WINDOW, NO FAR FIELD. There is no CSG fallback here any more -- see the
-        // dormancy note on fillGroup in the header for why the code for one still exists.
-        if (!m_toroidal || !m_toroidal->isReady()) {
-            ++m_stats.streamMisses[lod];
-            return CoarseResidency::Missing;
+        DeferredPageCopy copy{};
+        const bool wasResident = handles(lod) && groupIndex < m_svo->getCoarsePageCount(lod)
+                              && svoPageIsResident(m_svo->coarsePageState(lod, groupIndex));
+        switch (makeResidentBatched(lod, groupIndex, outPageIndex, copy, stream)) {
+        case BatchedCoarseResidency::AlreadyResident: return CoarseResidency::AlreadyResident;
+        case BatchedCoarseResidency::Missing:
+        case BatchedCoarseResidency::Pending: return CoarseResidency::Missing;
+        case BatchedCoarseResidency::Invalid: return CoarseResidency::Invalid;
+        case BatchedCoarseResidency::ArenaFull: return CoarseResidency::ArenaFull;
+        case BatchedCoarseResidency::Deferred:
+            CUDA_CHECK(cuMemcpyDtoDAsync(copy.dst, copy.src, kCoarsePageBytes, stream));
+            m_toroidal->releaseRead(stream);
+            break;
+        case BatchedCoarseResidency::Uploaded: break;
         }
-
-        const GroupAnchor anchor = coarseGroupAnchor(groupIndex, lod,
-                                                     m_svo->getGridX(), m_svo->getGridY(),
-                                                     m_svo->getGridZ());
-        if (!anchor.valid) return CoarseResidency::Invalid;
-
-        // THE CUBE IS INDEXED IN GROUP UNITS, not in chunks. The anchor is the group's
-        // corner CHUNK, so dividing by the span is what turns it back into the coordinate
-        // the cascade's own window is addressed by -- and mixing the two would read cascade
-        // 7's window at cascade 0's scale, which lands 128 groups away from the truth.
-        const int32_t span = (int32_t)coarseGroupSpan(lod);
-        const int32_t gx = anchor.cx / span;
-        const int32_t gy = anchor.cy / span;
-        const int32_t gz = anchor.cz / span;
-
-        // ONE READ, AND THE CLASSIFICATION COMES WITH IT. This used to be find() plus a
-        // second lookup through cube()->covers() to recover which kind of miss it was --
-        // the same three modulos twice, and a copy of the reasoning that DensityPager did
-        // not have. Both are now ToroidalPageCache::findChunk's.
-        CUdeviceptr source = 0;
-        const ToroidalPageCache::WindowResidency found =
-            m_toroidal->findChunk(lod, gx, gy, gz, source);
-
-        if (found != ToroidalPageCache::WindowResidency::Page) {
-            ++m_stats.streamMisses[lod];
-            if (found == ToroidalPageCache::WindowResidency::Outside) {
-                ++m_stats.streamOutside[lod];
-            }
-            return CoarseResidency::Missing;
-        }
-
-        const PageKey key = keyOfGroup(lod, groupIndex);
-        if (key == kInvalidPageKey) return CoarseResidency::Invalid;
-
-        const bool wasResident = m_pages->isResident(key);
-
-        const uint32_t page = m_pages->pageOf(key);
-        if (page == memory::kInvalidPage) {
-            ++m_stats.arenaFull[lod];
-            return CoarseResidency::ArenaFull;
-        }
-        if (page >= m_pageFillGen.size()) return CoarseResidency::Invalid;
-
-        outPageIndex = page;
-
-        // Nothing to redo. A group's content changes only when the window refills the cell
-        // under it, and that is a different page in the cube rather than a new generation
-        // of this one -- so a resident page whose fill is current is simply current.
-        if (wasResident && m_pageFillGen[page] == kVoxelizedFillGen) {
-            ++m_stats.hits[lod];
-            return CoarseResidency::AlreadyResident;
-        }
-
-        // ONE PAGE COPIED, NO CLEAR FIRST. clearCoarsePage() existed because a CSG fill
-        // writes only where it finds matter; a copy writes all 32 KiB.
-        CUDA_CHECK(cuMemcpyDtoDAsync(m_svo->getCoarsePool(lod)
-                                         + (size_t)page * kCoarsePageBytes,
-                                     source, kCoarsePageBytes, stream));
-
-        m_pageFillGen[page] = kVoxelizedFillGen;
-
-        m_svo->setCoarsePageIndex(lod, groupIndex, page);
         m_svo->flushCoarseTableToGPU(lod, stream);
-
-        ++m_stats.streamHits[lod];
-        if (wasResident) { ++m_stats.refills[lod]; return CoarseResidency::Refilled; }
-
-        ++m_stats.fills[lod];
-        return CoarseResidency::Filled;
+        return wasResident ? CoarseResidency::Refilled : CoarseResidency::Filled;
     }
 
     CoarsePager::BatchedCoarseResidency CoarsePager::makeResidentBatched(
             uint32_t lod, uint32_t groupIndex, uint32_t& outPageIndex,
-            DeferredPageCopy& outCopy) {
+            DeferredPageCopy& outCopy, CUstream consumer) {
         outPageIndex = UINT32_MAX;
         outCopy = DeferredPageCopy{};
 
@@ -322,70 +268,100 @@ namespace compute::svo {
                            * m_svo->getCoarseGridZ(lod);
         if (groupIndex >= cells) return BatchedCoarseResidency::Invalid;
 
-        if (!m_toroidal || !m_toroidal->isReady()) {
-            ++m_stats.streamMisses[lod];
-            return BatchedCoarseResidency::Missing;
-        }
-
-        const GroupAnchor anchor = coarseGroupAnchor(groupIndex, lod,
-                                                     m_svo->getGridX(), m_svo->getGridY(),
-                                                     m_svo->getGridZ());
-        if (!anchor.valid) return BatchedCoarseResidency::Invalid;
-
-        // THE CUBE IS INDEXED IN GROUP UNITS, not in chunks -- see makeResident() for what
-        // mixing the two costs.
-        const int32_t span = (int32_t)coarseGroupSpan(lod);
-        const int32_t gx = anchor.cx / span;
-        const int32_t gy = anchor.cy / span;
-        const int32_t gz = anchor.cz / span;
-
-        CUdeviceptr source = 0;
-        const ToroidalPageCache::WindowResidency found =
-            m_toroidal->findChunk(lod, gx, gy, gz, source);
-
-        if (found != ToroidalPageCache::WindowResidency::Page) {
-            ++m_stats.streamMisses[lod];
-            if (found == ToroidalPageCache::WindowResidency::Outside) {
-                ++m_stats.streamOutside[lod];
-            }
-            return BatchedCoarseResidency::Missing;
-        }
-
         const PageKey key = keyOfGroup(lod, groupIndex);
         if (key == kInvalidPageKey) return BatchedCoarseResidency::Invalid;
-
-        const bool wasResident = m_pages->isResident(key);
-
+        const VoxelChunkKey unit{lod, pageKeyX(key), pageKeyY(key), pageKeyZ(key)};
+        const uint64_t revision = m_provider ? m_provider->revision(unit) : 0;
         const uint32_t page = m_pages->pageOf(key);
+
+        // A ledger grant reserves space. Only a matching table entry proves this group
+        // was filled. A slot reused by another cascade must never inherit its old stamp.
+        const bool filled = page < m_pageFillGen.size()
+                         && m_svo->coarsePageState(lod, groupIndex) == page;
+        if (filled && m_pageFillGen[page] == m_fillGeneration
+                   && m_pageRevision[page] == revision) {
+            outPageIndex = page;
+            ++m_stats.hits[lod];
+            return BatchedCoarseResidency::AlreadyResident;
+        }
+
+        // A single compressed layer can use the toroidal fast path. For RAW,
+        // overlapping layers or procedural composition, preflight every covering
+        // sector before writing the destination. Never install an incomplete blend.
+        bool compose = !revision && m_csg.hasWork();
+        bool stored = false;
+        const auto* cube = m_toroidal ? m_toroidal->cube(lod) : nullptr;
+        if (!revision && m_layers && !m_layers->empty()) {
+            const int32_t span = static_cast<int32_t>(coarseGroupSpan(lod));
+            const auto* source = streaming::windowLayerSource(m_layers->layers(), lod,
+                unit.x / kSectorEdge, unit.y / kSectorEdge, unit.z / kSectorEdge);
+            for (const auto& layer : m_layers->layers()) {
+                if (!layer || !layer->coversGroup(unit.x * span, unit.y * span, unit.z * span, span))
+                    continue;
+                compose = compose || source != layer.get()
+                        || !cube || !cube->covers(unit.x, unit.y, unit.z);
+                const auto* space = layer->cascades().cascade(lod);
+                if (!space || !space->isValid()) continue;
+                const auto sector = space->sectorOf(groupIndex);
+                if (sector == kInvalidSector) continue;
+                const uint32_t bit = space->slotOf(groupIndex);
+                if (bit >= kPagesPerSector) continue;
+                if (!layer->store().hasPage(lod, groupIndex)
+                    && (!layer->isFileBacked() ||
+                        (layer->file().occupancyOf(lod, sector) & (1ull << bit)) == 0)) continue;
+                stored = true;
+                if (compose && !layer->requestSectorResident(lod, sector)) {
+                    ++m_stats.sectorWaits[lod];
+                    return BatchedCoarseResidency::Pending;
+                }
+            }
+        }
+        CUdeviceptr source = 0;
+        if (!revision && !compose) {
+            if (!m_toroidal || !m_toroidal->isReady()) {
+                ++m_stats.streamMisses[lod];
+                return BatchedCoarseResidency::Missing;
+            }
+            const auto found = m_toroidal->findChunk(lod, unit.x, unit.y, unit.z, source);
+            if (found != ToroidalPageCache::WindowResidency::Page) {
+                ++m_stats.streamMisses[lod];
+                if (found == ToroidalPageCache::WindowResidency::Outside)
+                    ++m_stats.streamOutside[lod];
+                return stored ? BatchedCoarseResidency::Pending : BatchedCoarseResidency::Missing;
+            }
+        }
+
         if (page == memory::kInvalidPage) {
             ++m_stats.arenaFull[lod];
             return BatchedCoarseResidency::ArenaFull;
         }
         if (page >= m_pageFillGen.size()) return BatchedCoarseResidency::Invalid;
 
-        outPageIndex = page;
-
-        // Nothing to redo, and nothing owed. A group's content changes only when the window
-        // refills the cell under it, which is a different page in the cube.
-        if (wasResident && m_pageFillGen[page] == kVoxelizedFillGen) {
-            ++m_stats.hits[lod];
-            return BatchedCoarseResidency::AlreadyResident;
+        const auto dst = m_svo->getCoarsePool(lod) + size_t(page) * kCoarsePageBytes;
+        if (revision) {
+            static_assert(VoxelDataProvider::pageBytes == kCoarsePageBytes);
+            if (!consumer || !m_uploads.prepare(*m_provider, unit, revision)
+                          || !m_uploads.upload(dst, consumer))
+                return BatchedCoarseResidency::Pending;
+        } else if (compose) {
+            if (!consumer || !m_dLayerScratch) return BatchedCoarseResidency::Pending;
+            CUDA_CHECK(cuMemsetD8Async(dst, 0, kCoarsePageBytes, consumer));
+            fillGroup(lod, groupIndex, page, consumer);
+            bool waiting = false;
+            blendLayersInto(lod, groupIndex, page, consumer, waiting);
+            if (waiting) return BatchedCoarseResidency::Pending;
+        } else {
+            outCopy.src = source;
+            outCopy.dst = dst;
+            ++m_stats.streamHits[lod];
         }
-
-        outCopy.src = source;
-        outCopy.dst = m_svo->getCoarsePool(lod) + (size_t)page * kCoarsePageBytes;
-
-        m_pageFillGen[page] = kVoxelizedFillGen;
-
-        // The host table is written now; the upload is the caller's, once per cascade
-        // rather than once per group. That collapse is most of what this call is for.
+        outPageIndex = page;
+        m_pageFillGen[page] = m_fillGeneration;
+        m_pageRevision[page] = revision;
         m_svo->setCoarsePageIndex(lod, groupIndex, page);
-
-        ++m_stats.streamHits[lod];
-        if (wasResident) ++m_stats.refills[lod];
-        else             ++m_stats.fills[lod];
-
-        return BatchedCoarseResidency::Deferred;
+        if (filled) ++m_stats.refills[lod];
+        else        ++m_stats.fills[lod];
+        return (revision || compose) ? BatchedCoarseResidency::Uploaded : BatchedCoarseResidency::Deferred;
     }
 
     CoarsePager::ContainerSlice CoarsePager::sliceOf(const SectorBitstreamStore& store,
@@ -456,11 +432,15 @@ namespace compute::svo {
     }
 
     uint32_t CoarsePager::layerStoreTag(uint64_t uuid) {
+        if (m_layers && m_registryGeneration != m_layers->generation()) {
+            m_layerTags.clear();
+            m_registryGeneration = m_layers->generation();
+        }
         const auto it = m_layerTags.find(uuid);
         if (it != m_layerTags.end()) return it->second;
 
         // 0 is the engine's own sector store, so layers start at 1.
-        const uint32_t tag = static_cast<uint32_t>(m_layerTags.size()) + 1u;
+        const uint32_t tag = m_nextLayerTag++;
         m_layerTags.emplace(uuid, tag);
         return tag;
     }
@@ -507,12 +487,7 @@ namespace compute::svo {
             if (sector == kInvalidSector) continue;
 
             if (!layer->store().hasSector(lod, sector)) {
-                // ⚠️ A BLOCKING FILE READ ON THE TICK THREAD. This is the bottleneck the
-                // toroidal window replaced, and it is reachable only from this dormant
-                // path -- SectorStreamQueue, which used to budget and prioritise it, is
-                // gone. Anything that revives coarse CSG fill has to answer for this line.
-                const bool ready = layer->ensureSectorResident(lod, sector);
-
+                const bool ready = layer->requestSectorResident(lod, sector);
                 if (!ready) {
                     // Only a sector that EXISTS and could not be read this tick is a wait.
                     // One the bake never wrote is simply not there -- marking the page
@@ -531,7 +506,7 @@ namespace compute::svo {
             uint32_t packedIn = kInvalidSector;
             const ContainerSlice slice =
                 sliceOf(layer->store(), layer->cascades(), lod, groupIndex, packedIn);
-            if (!slice.valid) continue;
+            if (!slice.valid) { outWaiting = true; continue; }
 
             // ONE PAGE OF SCRATCH, so the destination index is always 0 and the mask keeps
             // exactly the one chunk this group needs -- the other 63 in the container are
@@ -551,7 +526,7 @@ namespace compute::svo {
             request.count           = 1;
             request.containerChunks = slice.containerChunks;
 
-            if (!m_decoder.decode(request, stream)) continue;
+            if (!m_decoder.decode(request, stream)) { outWaiting = true; continue; }
 
             const VoxelLayerDesc& desc = layer->desc();
 

@@ -18,9 +18,9 @@ namespace editor {
     struct SculptBrush {
         float radius = 25.0f;
 
-        float strength = 1.5f;
+        float strength = 0.5f;
 
-        bool subtract = false;
+        int operation = 0;
     };
 
     struct SculptDabRequest {
@@ -30,6 +30,7 @@ namespace editor {
         float radius = 0.0f;
 
         float strength = 0.0f;
+        int operation = 0;
     };
 
     // One trace control press. The panel decides what was asked for; EditorUI decides

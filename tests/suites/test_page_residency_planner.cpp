@@ -15,6 +15,13 @@
 // drift here is a hole in the world or a page handed to two owners.
 
 #include <gtest/gtest.h>
+#include "compute/streaming/stagingRing.h"
+#include "compute/streaming/windowLayerSource.h"
+#include "compute/svo/vistaManager.h"
+#include "compute/svo/voxelDataProvider.h"
+#include <array>
+#include <chrono>
+#include <filesystem>
 
 #include "compute/memory/unifiedPagePool.h"
 #include "compute/svo/cascadeBudgetCoordinator.h"
@@ -118,7 +125,7 @@ namespace {
 
             std::vector<ResidentPageView> residentView;
             for (const ResidentPage& page : resident) {
-                if (!page.ownerAllowsEviction) continue;
+                if (!page.ownerAllowsEviction || page.visibleFrame == co.frame()) continue;
                 residentView.push_back({ page.key, page.pageIndex, page.visibleFrame,
                                          page.residentChildren });
             }
@@ -356,4 +363,197 @@ TEST_F(PlannerTest, EveryInvariantSurvivesAChurnOfPlans) {
 
         ASSERT_TRUE(co.validate()) << "the ledger broke at round " << round;
     }
+}
+
+TEST_F(PlannerTest, GrantsAndHitsDoNotHeatDependencyPages) {
+    bringUp(4, 2);
+    const auto leaf = key(3, 0, 0, 0);
+    const auto parent = parentKeyOf(leaf);
+    ASSERT_NE(makeResident(leaf), kInvalidPage);
+    EXPECT_EQ(co.lastVisibleFrame(leaf), 0u);
+    EXPECT_EQ(co.lastVisibleFrame(parent), 0u);
+    ASSERT_TRUE(co.noteVisible(leaf));
+    ASSERT_TRUE(co.noteVisible(leaf));
+    EXPECT_EQ(co.stats().temperatureUpdates, 1u);
+    const auto stamp = co.lastVisibleFrame(leaf);
+    co.beginFrame();
+    std::vector<PageOperation> repeated(1);
+    repeated[0].addKey = leaf;
+    EXPECT_EQ(co.applyOperations(repeated), 1u);
+    EXPECT_EQ(co.lastVisibleFrame(leaf), stamp);
+    EXPECT_EQ(co.lastVisibleFrame(parent), 0u);
+    EXPECT_EQ(co.stats().temperatureUpdates, 1u);
+    EXPECT_TRUE(co.validate());
+}
+
+TEST_F(PlannerTest, OffScreenAuthoringLeavesEveryCameraDecisionUnchanged) {
+    namespace fs = std::filesystem;
+    using namespace compute::svo;
+    const auto directory = fs::temp_directory_path() /
+        ("wave3-vista-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ASSERT_TRUE(fs::create_directory(directory));
+    VoxelDataProvider edits;
+    ASSERT_TRUE(edits.open(directory, 2, 2));
+    std::array<uint8_t, VoxelDataProvider::pageBytes> bytes{};
+    SvoWorldConfig world{};
+    world.gridX = 256;
+    world.gridY = world.gridZ = 1;
+    world.worldMin = {0, 0, 0};
+    world.worldMax = {4096, 16, 16};
+
+    using Trace = std::vector<std::array<uint64_t, 7>>;
+    const auto replay = [&](bool edit, Trace& trace) {
+        co.reset();
+        bringUp(3, 1);
+        VistaManager vista;
+        VistaConfig config;
+        config.lodMask = 1;
+        config.halfExtentUnits = kVistaMinHalfExtentUnits;
+        ASSERT_TRUE(vista.initialize(world, config));
+        vista.setProvider(&edits);
+        int32_t visibleX = -1;
+        vista.setOccupancy([&](const WorldBounds& box) {
+            return static_cast<int32_t>(box.min.x / 16.0f) == visibleX;
+        });
+        for (int32_t i = 0; i < 48; ++i) {
+            co.beginFrame();
+            if (edit) {
+                bytes.fill(static_cast<uint8_t>(i + 1));
+                ASSERT_TRUE(edits.commitBlocking({0, 160 + i % 11, 0, 0}, bytes.data()));
+            }
+            visibleX = 8 + (i * 19) % 80;
+            vista.update((visibleX + 0.5f) * 16.0f, 8, 8);
+            ASSERT_EQ(vista.needed().size(), 1u);
+            const auto wanted = vista.needed().front().key;
+            ASSERT_EQ(wanted, key(visibleX, 0, 0, 0));
+            std::vector<PageOperation> ops;
+            ASSERT_EQ(plan({wanted}, 1, ops), 1u);
+            ASSERT_TRUE(co.noteVisible(wanted));
+            trace.push_back({wanted, ops.front().evictKey, ops.front().page, co.stats().requests[0],
+                             co.stats().temperatureUpdates, co.stats().evictions[0], pool.stats().acquires});
+            ASSERT_TRUE(co.validate());
+        }
+        EXPECT_EQ(co.stats().evictions[0], 45u);
+        EXPECT_EQ(co.stats().temperatureUpdates, 48u);
+        EXPECT_EQ(pool.stats().acquires, 48u);
+        if (edit) {
+            visibleX = -1;
+            vista.update(160.5f * 16.0f, 8, 8);
+            ASSERT_FALSE(vista.needed().empty());
+            const auto sample = VoxelChunkKey{0, 160, 0, 0};
+            ASSERT_EQ(edits.readBlocking(sample, bytes.data()), VoxelRead::Ready);
+            EXPECT_EQ(bytes.front(), 45u);
+            EXPECT_EQ(bytes.back(), 45u);
+        }
+    };
+    Trace before, after;
+    replay(false, before);
+    replay(true, after);
+    EXPECT_EQ(before, after);
+    EXPECT_EQ(after.size(), 48u);
+    EXPECT_GT(edits.stats().evictions, 0u);
+    EXPECT_TRUE(edits.close());
+    fs::remove_all(directory);
+}
+
+namespace {
+struct WindowLayer {
+    int32_t x = 0;
+    bool compressed = true;
+    core::VoxelBlendMode blend = core::VoxelBlendMode::Union;
+
+    bool isReady() const { return true; }
+    bool streamsCompressed() const { return compressed; }
+    const WindowLayer& desc() const { return *this; }
+    bool coversGroup(int32_t left, int32_t y, int32_t z, uint32_t span) const {
+        return y == 0 && z == 0 && left <= x && x < left + int32_t(span);
+    }
+};
+}
+
+TEST(WindowSourceTest, OverlappingCompressedSourcesBypassTheWindowInEitherOrder) {
+    using compute::streaming::windowLayerSource;
+    std::vector<std::unique_ptr<WindowLayer>> layers;
+    layers.push_back(std::make_unique<WindowLayer>(WindowLayer{3}));
+    EXPECT_EQ(windowLayerSource(layers, 0, 0, 0, 0), layers[0].get());
+    layers.push_back(std::make_unique<WindowLayer>(WindowLayer{3}));
+    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+        EXPECT_EQ(windowLayerSource(layers, lod, 0, 0, 0), nullptr);
+        std::swap(layers[0], layers[1]);
+        EXPECT_EQ(windowLayerSource(layers, lod, 0, 0, 0), nullptr);
+    }
+    layers[1]->x = 0;
+    EXPECT_EQ(windowLayerSource(layers, 0, 0, 0, 0), nullptr);
+    layers[1]->x = 4;
+    EXPECT_EQ(windowLayerSource(layers, 0, 0, 0, 0), layers[0].get());
+    EXPECT_EQ(windowLayerSource(layers, 0, 1, 0, 0), layers[1].get());
+    EXPECT_EQ(windowLayerSource(layers, 1, 0, 0, 0), nullptr);
+    layers.pop_back();
+    EXPECT_EQ(windowLayerSource(layers, 1, 0, 0, 0), layers[0].get());
+}
+
+TEST(WindowSourceTest, RawAndNonAdditiveContributionsRequireTheComposer) {
+    using compute::streaming::windowLayerSource;
+    std::vector<std::unique_ptr<WindowLayer>> layers;
+    layers.push_back(std::make_unique<WindowLayer>(WindowLayer{3, false}));
+    EXPECT_EQ(windowLayerSource(layers, 0, 0, 0, 0), nullptr);
+    layers[0]->compressed = true;
+    layers[0]->blend = core::VoxelBlendMode::Subtract;
+    EXPECT_EQ(windowLayerSource(layers, 0, 0, 0, 0), nullptr);
+    layers[0]->blend = core::VoxelBlendMode::Union;
+    EXPECT_EQ(windowLayerSource(layers, 0, -1, 0, 0), nullptr);
+    EXPECT_EQ(windowLayerSource(layers, 0, 1, 0, 0), nullptr);
+    EXPECT_EQ(windowLayerSource(layers, 0, 0, 0, 0), layers[0].get());
+}
+
+TEST(RenderStagingTest, RepeatedSaturationDoesNotConsumeTheTailOrReuseLiveBytes) {
+    using compute::streaming::tryClaimStaging;
+    uint64_t cursor = 61, start = 0;
+    for (int i = 0; i < 128; ++i) {
+        EXPECT_FALSE(tryClaimStaging(64, 8, true, true, 7, cursor, start));
+        EXPECT_FALSE(tryClaimStaging(64, 8, false, false, 0, cursor, start));
+        EXPECT_EQ(cursor, 61u);
+    }
+    ASSERT_TRUE(tryClaimStaging(64, 8, true, true, 8, cursor, start));
+    EXPECT_EQ(start, 64u);
+    EXPECT_EQ(cursor, 72u);
+    EXPECT_FALSE(tryClaimStaging(64, 65, true, false, 0, cursor, start));
+    ASSERT_TRUE(tryClaimStaging(64, 64, true, false, 0, cursor, start));
+    EXPECT_EQ(start, 128u);
+    EXPECT_EQ(cursor, 192u);
+}
+
+TEST(GeometryEstimateTest, LateCountsCannotReplaceAVisibleVictimOrPublishAnObsoleteHalo) {
+    using namespace compute::svo;
+    const auto a = makePageKey(1, 0, 0, 1);
+    const auto b = makePageKey(2, 0, 0, 1);
+    const auto other = makePageKey(3, 0, 0, 1);
+    const GeometryOperation op{42, b, a};
+    EXPECT_TRUE(estimateStillWanted(op, {a, other}, 7, 7, 11, 11));
+    EXPECT_FALSE(estimateStillWanted(op, {b}, 7, 7, 11, 11));
+    EXPECT_FALSE(estimateStillWanted(op, {a, b}, 7, 7, 11, 11));
+    EXPECT_FALSE(estimateStillWanted(op, {a}, 7, 8, 11, 11));
+    EXPECT_FALSE(estimateStillWanted(op, {a}, 7, 7, 11, 12));
+
+    GeometryOperation refresh;
+    refresh.addKey = a;
+    EXPECT_TRUE(estimateStillWanted(refresh, {a, b}, 7, 7, 11, 11));
+    EXPECT_FALSE(estimateStillWanted(refresh, {}, 7, 7, 11, 11));
+}
+
+TEST(GeometryEstimateTest, InvalidationReversesAllElevenDependenciesIncludingLowFaces) {
+    using namespace compute::svo;
+    std::unordered_set<PageKey> consumers;
+    visitDensityHalo(2, 3, 4, true, [&](int32_t x, int32_t y, int32_t z) {
+        consumers.insert(makePageKey(x, y, z, 2));
+        int matches = 0;
+        visitDensityHalo(x, y, z, false, [&](int32_t a, int32_t b, int32_t c) {
+            if (a == 2 && b == 3 && c == 4) ++matches;
+        });
+        EXPECT_EQ(matches, 1);
+    });
+    EXPECT_EQ(consumers.size(), 11u);
+    EXPECT_EQ(consumers.count(makePageKey(3, 3, 4, 2)), 1u);
+    EXPECT_EQ(consumers.count(makePageKey(2, 4, 4, 2)), 1u);
+    EXPECT_EQ(consumers.count(makePageKey(2, 3, 5, 2)), 1u);
 }

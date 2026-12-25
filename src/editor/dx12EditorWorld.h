@@ -1,7 +1,12 @@
 #pragma once
 #include "core/engineContext.h"
 #include "dxcompute/virtualGeometry.h"
+#include "editor/sceneEdits.h"
+#include "dxcompute/authoring.h"
 #include <chrono>
+#include <future>
+#include "dxcompute/offlineBake.h"
+#include "core/engineConfig.h"
 
 namespace editor {
     class EditorScene;
@@ -13,12 +18,37 @@ namespace editor {
     public:
         bool initialize(rhi::graphicsDevice&, const entt::registry&);
         void attach(core::EngineContext&, const entt::registry&);
-        uint64_t tick(const entt::registry&, DirectX::XMFLOAT3 eye);
+        uint64_t tick(entt::registry&, DirectX::XMFLOAT3 eye);
         void endFrame();
         void finish();
-        void destroy() { geometry.reset(); }
+        void destroy();
+        struct VoxelizeOutcome { uint64_t sourceUuid, voxelizedUuid; };
+        using Completion = std::function<void(const VoxelizeOutcome&)>;
+        bool estimateVoxelize(const entt::registry&, uint64_t source, uint64_t& pages, uint64_t& bytes);
+        bool beginVoxelize(entt::registry&, uint64_t source, uint64_t target, Completion);
+        bool voxelizeRunning() const { return baking.valid(); }
+        uint64_t voxelizeLayer() const { return input.source; }
+        const core::AsyncProgress& voxelizeProgress() const { return progress; }
+        void cancelVoxelize() { cancel.store(true); }
+        bool canSculpt() const { return authoring != nullptr; }
+        bool snapshotReady() const { return prepareEdits(); }
+        bool prepareEdits() const { return !authoring || authoring->idle(); }
+        bool sculpt(DirectX::XMFLOAT3 center, float radius, float strength, const entt::registry& scene,
+                    int operation = 0);
 
     private:
+        void pollBake(entt::registry&);
+        core::VoxelStorageSettings storage;
+        dxcompute::BakeInput input;
+        core::AsyncProgress progress;
+        std::atomic<bool> cancel{false};
+        Completion completed;
+        std::future<std::shared_ptr<dxcompute::LayerAsset>> baking;
+
+        void bindEdits(const entt::registry&);
+        ID3D12Device* native = nullptr;
+        SceneEdits edits;
+        std::unique_ptr<dxcompute::Authoring> authoring;
         std::unique_ptr<dxcompute::VirtualGeometryManager> geometry;
         Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter;
         std::chrono::steady_clock::time_point lastFrame;

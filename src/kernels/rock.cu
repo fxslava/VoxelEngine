@@ -99,3 +99,58 @@ extern "C" __global__ void rock_apply_kernel(
                            params.blendRadius, params.bandMetres);
     }
 }
+
+// One thread owns one density byte. Coordinates use the same integer sample
+// lattice as the CSG kernels, including the first voxel across a chunk edge.
+extern "C" __global__ void brush_density_kernel(
+    uint8_t* page, uint32_t* changed, uint32_t op, uint32_t cx, uint32_t cy, uint32_t cz,
+    float minX, float minY, float minZ, float step, float band,
+    float x, float y, float z, float radius, float strength,
+    float nx, float ny, float nz, float planeOffset,
+    const uint8_t* original, const uint8_t* adjacent, uint32_t outside, uint32_t prior,
+    const uint8_t* faceX, const uint8_t* faceZ, const uint8_t* faceY, uint8_t* pending)
+{
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 32768u) return;
+    const float wx = minX + float(cx * 32u + (i & 31u)) * step;
+    const float wy = minY + float(cy * 32u + (i >> 10u)) * step;
+    const float wz = minZ + float(cz * 32u + ((i >> 5u) & 31u)) * step;
+    const float dx = wx - x, dy = wy - y, dz = wz - z;
+    const float d = sqrtf(dx * dx + dy * dy + dz * dz) - radius;
+    const uint8_t before = page[i];
+    uint8_t after;
+    if (op == 2u) {
+        const uint32_t local[3] = {i & 31u, (i >> 5) & 31u, i >> 10};
+        const uint32_t offset[3] = {i >> 5, (i >> 10) * 32 + local[0], i & 1023u};
+        const uint8_t* faces[3] = {faceX, faceZ, faceY};
+        // Save the original positive faces even for voxels outside the sphere.
+        // On retry these bytes are overwritten, never consumed until commit.
+        #pragma unroll
+        for (unsigned axis = 0; axis < 3; ++axis)
+            if (local[axis] == 31) pending[axis * 1024 + offset[axis]] = before;
+        if (d > 0) return;
+
+        uint32_t sum = 2 * before;
+        #pragma unroll
+        for (unsigned axis = 0; axis < 3; ++axis) {
+            const unsigned stride = 1u << (5 * axis);
+            const unsigned side = 2 * axis;
+            if (local[axis] > 0) sum += original[i - stride];
+            else if (outside & (1u << side)) sum += before;
+            else if (prior & (1u << side)) sum += faces[axis][offset[axis]];
+            else sum += adjacent[side * 32768 + i + 31 * stride];
+            if (local[axis] < 31) sum += original[i + stride];
+            else if (outside & (2u << side)) sum += before;
+            else sum += adjacent[(side + 1) * 32768 + i - 31 * stride];
+        }
+        after = uint8_t((sum + 4) >> 3);
+    } else if (op == 3u) {
+        if (d > 0) return;
+        after = densityQuantise(nx * wx + ny * wy + nz * wz - planeOffset, band);
+    } else {
+        if (d > band) return;
+        after = densityCsgCombine(before, d, op, 0.0f, band);
+    }
+    page[i] = uint8_t(float(before) + strength * (float(after) - float(before)) + 0.5f);
+    if (page[i] != before) atomicExch(changed, 1u);
+}

@@ -1,6 +1,7 @@
 ﻿
 
 #include <gtest/gtest.h>
+#include <array>
 
 #include "compute/memory/meshBlockAllocator.h"
 #include "compute/svo/virtualGeometryManager.h"
@@ -171,6 +172,27 @@ namespace {
         std::vector<compute::render::ReleasedRun> released;
         resolution.publish(pending, released);
     }
+}
+
+TEST(MeshCacheTemperature, OnlyCameraFeedbackHeatsAPublishedRun) {
+    compute::render::MeshResolution resolution;
+    auto pending = emptyPending(42, 0);
+    pending.lod[0] = fakeRun(12);
+    publishInto(resolution, pending);
+    ASSERT_NE(resolution.find(42), nullptr);
+    EXPECT_EQ(resolution.find(42)->lastUsedTick, 0u);
+    std::array<float, compute::svo::SVO_MAX_LODS> minBands{}, maxBands{};
+    maxBands.fill(10000.0f);
+    resolution.buildDrawLists(0, 0, 0, minBands.data(), maxBands.data());
+    EXPECT_EQ(resolution.find(42)->lastUsedTick, 0u);
+    const uint32_t visible[] = {42};
+    resolution.setVisibleChunks(visible, 1);
+    const auto stamp = resolution.find(42)->lastUsedTick;
+    EXPECT_GT(stamp, 0u);
+    resolution.setVisibleChunks(nullptr, 0);
+    resolution.markStale(42);
+    publishInto(resolution, pending);
+    EXPECT_EQ(resolution.find(42)->lastUsedTick, stamp);
 }
 
 TEST(MeshCacheEmptyMemo, AChunkThatBakedToNothingIsRememberedAtItsGeneration) {
@@ -1739,7 +1761,6 @@ TEST_F(VoxelizedGeometryTest, AChunkFaultedInFromItsBitstreamAsksToBeMeshed) {
     uint32_t pageIndex = UINT32_MAX;
     const compute::svo::ResidencyStatus st = pager.makeResident(
         cx, cy, cz, pageIndex, cuda->getMainStream(),
-        compute::svo::DensityPager::ResidencyMode::Forced,
         compute::svo::DensityPager::ResidencyPurpose::Requested);
     ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
 
@@ -1785,7 +1806,6 @@ TEST_F(VoxelizedGeometryTest, ABoundarySampleFaultInStillAnnouncesNothing) {
     uint32_t pageIndex = UINT32_MAX;
     const compute::svo::ResidencyStatus st = pager.makeResident(
         cx, cy, cz, pageIndex, cuda->getMainStream(),
-        compute::svo::DensityPager::ResidencyMode::Forced,
         compute::svo::DensityPager::ResidencyPurpose::BoundarySample);
     ASSERT_EQ(cuStreamSynchronize(cuda->getMainStream()), CUDA_SUCCESS);
     ASSERT_EQ(st, compute::svo::ResidencyStatus::Decoded)
@@ -1801,7 +1821,6 @@ TEST_F(VoxelizedGeometryTest, ABoundarySampleFaultInStillAnnouncesNothing) {
 
     const compute::svo::ResidencyStatus again = pager.makeResident(
         cx, cy, cz, pageIndex, cuda->getMainStream(),
-        compute::svo::DensityPager::ResidencyMode::Forced,
         compute::svo::DensityPager::ResidencyPurpose::Requested);
     ASSERT_EQ(again, compute::svo::ResidencyStatus::AlreadyResident);
 
@@ -1809,4 +1828,21 @@ TEST_F(VoxelizedGeometryTest, ABoundarySampleFaultInStillAnnouncesNothing) {
     EXPECT_NE(std::find(announced.begin(), announced.end(), macroIdx), announced.end())
         << "the deferred announcement was never paid, so this chunk holds density for "
            "the rest of the session and never grows a mesh";
+}
+
+TEST(MeshCacheTemperature, RefreshingOneCascadeDoesNotCleanAnotherAtTheSameAnchor) {
+    compute::render::MeshResolution resolution;
+    auto pending = emptyPending(42, 0);
+    pending.lod[0] = fakeRun(12);
+    pending.lod[2] = fakeRun(36);
+    publishInto(resolution, pending);
+    resolution.markStale(42);
+    ASSERT_EQ(resolution.find(42)->staleMask, 5u);
+    pending.lodMask = 1u;
+    publishInto(resolution, pending);
+    EXPECT_EQ(resolution.find(42)->staleMask, 4u);
+    EXPECT_EQ(resolution.find(42)->lastUsedTick, 0u);
+    pending.lodMask = 4u;
+    publishInto(resolution, pending);
+    EXPECT_EQ(resolution.find(42)->staleMask, 0u);
 }

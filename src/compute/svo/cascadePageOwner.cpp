@@ -74,8 +74,6 @@ namespace compute::svo {
     void CascadePageOwner::onPageRevoked(PageKey key, uint32_t pageIndex) {
         if (!m_svo) return;
 
-        if (m_observeRevoke) m_observeRevoke(key, pageIndex);
-
         if (pageKeyLod(key) != m_lod) {
             LOG_ERROR("[CascadePageOwner] Cascade {} was handed a revoke for a cascade-{} key. "
                       "The wrong page table would be stamped and the real entry would keep "
@@ -96,6 +94,17 @@ namespace compute::svo {
             return;
         }
 
+        // A planned slot awaiting a layer or provider read has no mapping yet.
+        // Never revoke a page which has since been replaced at this coordinate.
+        const auto* fine = m_svo->getHostPageTable();
+        const uint32_t mapped = m_lod ? m_svo->coarsePageState(m_lod, unitIndex)
+                                     : (fine ? fine[unitIndex] : SVO_PAGE_EMPTY);
+        if (svoPageIsResident(mapped) && mapped != pageIndex) {
+            ++m_stats.stampFailures;
+            return;
+        }
+        if (m_observeRevoke) m_observeRevoke(key, pageIndex);
+        if (!svoPageIsResident(mapped)) return;
         const uint32_t state = m_resolveState ? m_resolveState(key) : SVO_PAGE_COMPRESSED;
 
         if (!m_svo->revokePageEntry(m_lod, unitIndex, state)) {

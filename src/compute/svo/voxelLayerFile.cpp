@@ -145,7 +145,7 @@ namespace compute::svo {
         std::vector<uint8_t> directory;
         directory.reserve(keys.size() * kDirEntryBytes);
 
-        std::vector<uint8_t> payload;
+        uint64_t payloadBytes = 0;
 
         uint32_t written = 0;
         for (const uint32_t key : keys) {
@@ -162,8 +162,8 @@ namespace compute::svo {
 
             appendEntry(directory, { lod, sectorIndex,
                 compute::streaming::containerOccupancy(held->data(), held->size()),
-                payloadOffset + uint64_t(payload.size()), static_cast<uint32_t>(held->size()) });
-            payload.insert(payload.end(), held->begin(), held->end());
+                payloadOffset + payloadBytes, static_cast<uint32_t>(held->size()) });
+            payloadBytes += held->size();
             ++written;
         }
 
@@ -182,14 +182,19 @@ namespace compute::svo {
                 return false;
             }
 
-            const bool ok =
-                std::fwrite(head.data(), 1, head.size(), out) == head.size()
-                && (directory.empty()
-                    || std::fwrite(directory.data(), 1, directory.size(), out) == directory.size())
-                && (payload.empty()
-                    || std::fwrite(payload.data(), 1, payload.size(), out) == payload.size());
 
-            std::fclose(out);
+            bool ok = std::fwrite(head.data(), 1, head.size(), out) == head.size()
+                   && (directory.empty() || std::fwrite(directory.data(), 1, directory.size(), out)
+                                             == directory.size());
+            // Revisit immutable payloads in directory order. A layer-sized temporary
+            // byte vector would double peak memory during Save As.
+            for (const auto key : keys) {
+                if (!ok) break;
+                const auto* held = store.getSector(sectorKeyLod(key), sectorKeyIndex(key));
+                ok = held && !held->empty()
+                  && std::fwrite(held->data(), 1, held->size(), out) == held->size();
+            }
+            if (std::fclose(out) != 0) ok = false;
 
             if (!ok) {
                 LOG_ERROR("[VoxelLayerFile] Short write to '{}'; the layer was NOT saved.",
@@ -208,7 +213,7 @@ namespace compute::svo {
 
         LOG_INFO("[VoxelLayerFile] Wrote '{}': {} sector(s), {:.2f} MiB of {} containers, "
                  "layer '{}' (uuid {:016x}).",
-                 path, written, payload.size() / (1024.0 * 1024.0), toString(header.storage),
+                 path, written, payloadBytes / (1024.0 * 1024.0), toString(header.storage),
                  desc.name, desc.uuid);
         return true;
     }
@@ -342,6 +347,8 @@ namespace compute::svo {
             const uint32_t key = makeSectorKey(m_entries[i].lod, m_entries[i].sectorIndex);
             if (key == kInvalidSector) continue;
             m_index.emplace_back(key, i);
+            m_payloadBytes += m_entries[i].bytes;
+            for (auto mask = m_entries[i].occupancy; mask; mask &= mask - 1) ++m_chunks;
         }
         std::sort(m_index.begin(), m_index.end());
 
@@ -355,16 +362,11 @@ namespace compute::svo {
 
     void VoxelLayerFile::close() {
         if (m_file) { std::fclose(m_file); m_file = nullptr; }
+        m_payloadBytes = m_chunks = 0;
         m_path.clear();
         m_header = VoxelLayerFileHeader{};
         m_entries.clear();
         m_index.clear();
-    }
-
-    uint64_t VoxelLayerFile::payloadBytes() const {
-        uint64_t total = 0;
-        for (const VoxelLayerFileEntry& e : m_entries) total += e.bytes;
-        return total;
     }
 
     size_t VoxelLayerFile::findEntry(uint32_t lod, uint32_t sectorIndex) const {
@@ -410,6 +412,7 @@ namespace compute::svo {
 
         const VoxelLayerFileEntry& e = m_entries[at];
 
+        std::lock_guard lock(m_readMutex);
         if (_fseeki64(m_file, static_cast<long long>(e.offset), SEEK_SET) != 0) {
             LOG_ERROR("[VoxelLayerFile] Could not seek to sector {} of LOD{} in '{}'.",
                       sectorIndex, lod, m_path);

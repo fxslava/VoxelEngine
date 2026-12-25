@@ -60,6 +60,7 @@ namespace editor {
         setCursorConfined(false);
 
         bootTask.join();
+        scene.finishFileTask();
 #ifndef VOXEL_DX12_ONLY
         physicsRuntime.shutdown();
 #endif
@@ -119,18 +120,19 @@ namespace editor {
 
         scene.initialize(renderer.getAssets(), renderer.getMaterials());
         undoHistory.initialize(&scene);
+        scene.setPrepareEditsHook([this] { return voxelWorld.snapshotReady(); });
 
 #ifndef VOXEL_DX12_ONLY
-        scene.setPreSaveHook([this](entt::registry& registry) {
-            voxelWorld.captureSculptInto(registry);
+        // Legacy terrain deltas round-trip in the registry. Current sculpt
+        // commands write the edit provider, never the canvas GPU mirror.
+        scene.setLayerSaveHook([this](const entt::registry& r) {
+            return voxelWorld.captureVoxelLayers(r);
         });
-
-        scene.setPostSaveHook([this](entt::registry& registry, const std::string& path) {
-            voxelWorld.saveVoxelLayers(registry, path);
+        scene.setLayerLoadHook([this](entt::registry& r, const std::filesystem::path& dir) {
+            return voxelWorld.stageVoxelLayers(r,dir);
         });
-
-        scene.setPostLoadHook([this](entt::registry& registry, const std::string& path) {
-            voxelWorld.loadVoxelLayers(registry, path);
+        scene.setPostLoadHook([this](entt::registry& r, const std::string&) {
+            voxelWorld.publishVoxelLayers(r);
         });
 #endif
 
@@ -159,17 +161,17 @@ namespace editor {
             }
         }
 
-        voxelizeService.initialize(&scene, &undoHistory, &voxelWorld, &editorUI,
-                             VoxelizeAutoStart{ runOptions.voxelizeOnStartup,
-                                                 runOptions.voxelizeLayer,
-                                                 runOptions.voxelizeAfterFrame });
-
         rayLod = runOptions.rayLod < compute::svo::SVO_MAX_LODS ? runOptions.rayLod : 0u;
         if (rayLod != 0) {
             LOG_INFO("[Editor] Tool B marches L{} (--pick-lod): one cell is {} chunk(s).",
                      rayLod, 1u << rayLod);
         }
 #endif
+
+        voxelizeService.initialize(&scene, &undoHistory, &voxelWorld, &editorUI,
+                             VoxelizeAutoStart{ runOptions.voxelizeOnStartup,
+                                                 runOptions.voxelizeLayer,
+                                                 runOptions.voxelizeAfterFrame });
 
         if (runOptions.showProfiler) {
             editorUI.openProfiler();
@@ -400,7 +402,6 @@ namespace editor {
         loadingOverlay.draw(buildLoadingState());
     }
 
-#ifndef VOXEL_DX12_ONLY
     void EditorApp::drawBakeOverlay() {
         bakeOverlay.setWindowId("##VoxelizeProgress");
 
@@ -420,14 +421,13 @@ namespace editor {
                           static_cast<unsigned long long>(voxelWorld.voxelizeLayer()),
                           progress.status().c_str());
             state.status = label;
-            state.detail = "The editor stays live; the bake runs on its own thread.";
+            state.detail = "The editor stays live while a worker builds the layer.";
         }
 
         bakeOverlay.draw(state);
 
         if (bakeOverlay.consumeCancelRequest()) voxelWorld.cancelVoxelize();
     }
-#endif
 
 #ifdef ENGINE_EDITOR
 
@@ -457,7 +457,17 @@ namespace editor {
         }
     }
 
+#endif
+
     void EditorApp::processSculptInput() {
+#ifdef VOXEL_DX12_ONLY
+        if (scene.fileBusy()) {
+            editorUI.viewportControls().setSculptAvailable(false);
+            SculptDabRequest ignored;
+            editorUI.viewportControls().consumeSculptDab(ignored);
+            return;
+        }
+#endif
         editorUI.viewportControls().setSculptAvailable(voxelWorld.canSculpt());
 
         SculptDabRequest dab;
@@ -467,9 +477,25 @@ namespace editor {
         DirectX::XMFLOAT3 direction{};
         if (!camera.screenPointToRay(dab.ndcX, dab.ndcY, origin, direction)) return;
 
-        voxelWorld.sculptAlongRay(origin, direction, dab.radius, dab.strength);
-    }
+        // Author on the pivot plane without reading the renderer's depth or pages.
+        using namespace DirectX;
+        const auto pivot = camera.getPivot();
+        const auto ray = XMLoadFloat3(&direction);
+        const auto eye = XMLoadFloat3(&origin);
+        const auto normal = XMVectorSubtract(XMLoadFloat3(&pivot), eye);
+        const float denom = XMVectorGetX(XMVector3Dot(normal, ray));
+        if (!(denom > 1e-6f)) return;
+        const float distance = XMVectorGetX(XMVector3LengthSq(normal)) / denom;
+        XMFLOAT3 center;
+        XMStoreFloat3(&center, XMVectorMultiplyAdd(ray, XMVectorReplicate(distance), eye));
+#ifdef VOXEL_DX12_ONLY
+        const bool accepted = voxelWorld.sculpt(center, dab.radius, dab.strength, scene.registry(), dab.operation);
+#else
+        const bool accepted = voxelWorld.sculpt(center, dab.radius, dab.strength, dab.operation);
 #endif
+        if (accepted) scene.markDirty();
+        else LOG_WARN("[Editor] Brush dab outside the world or authoring queue full");
+    }
 
     void EditorApp::processEditorActions() {
         EditorShortcuts& keys = editorUI.shortcuts();
@@ -1580,11 +1606,8 @@ namespace editor {
 
         uint64_t bootFrames = 0;
 
-#ifndef VOXEL_DX12_ONLY
-        // Latched the first frame a bake is actually in flight, so --save-scene can tell
-        // "the bake has not started" from "the bake has finished".
         bool sawVoxelizeStart = false;
-#endif
+        bool saving = false;
 
         while (mainWindow.processMessages()) {
             // Opens the frame's slot in the ring. Everything below is measured against
@@ -1663,9 +1686,8 @@ namespace editor {
                 PROFILE_CPU("Editor actions");
 #ifndef VOXEL_DX12_ONLY
                 processAssetRequests();
-
-                processSculptInput();
 #endif
+                processSculptInput();
 
                 processEditorActions();
             }
@@ -1724,7 +1746,17 @@ namespace editor {
             renderer.setSimFenceValues(sync.drawWait, sync.drawSignal);
 #else
             {
-                PROFILE_CPU("DX12 procedural geometry");
+                PROFILE_CPU("DX12 geometry");
+                voxelizeService.update(frameCount);
+                drawBakeOverlay();
+                if (runOptions.exerciseAuthoring && frameCount >= 12 && frameCount < 164 &&
+                    frameCount % 4 == 0) {
+                    const float x = 5.f + float((frameCount / 4) % 6);
+                    if (!voxelWorld.sculpt({x,26,6},2.5f,(frameCount & 4) ? -0.75f : 0.75f,
+                                           scene.registry()))
+                        throw std::runtime_error("Scripted brush command rejected");
+                    scene.markDirty();
+                }
                 if (runOptions.exerciseEdits)
                     exerciseFoundryEdits(scene, undoHistory, frameCount);
                 const uint64_t signal = voxelWorld.tick(scene.registry(), camera.getPosition());
@@ -1824,45 +1856,36 @@ namespace editor {
 
             ++frameCount;
 
-#ifndef VOXEL_DX12_ONLY
-            // Saving is what writes a voxelized layer's `.voxel` beside the scene, so this
-            // waits for the bake rather than for a frame number: an unattended
-            // --voxelize-layer run that saved too early would write a scene naming a
-            // sidecar that does not exist yet.
+            // Automated saves use the same background transaction as the file menu.
             if (voxelWorld.voxelizeRunning()) sawVoxelizeStart = true;
-
-            // "Not running" is not "finished" when a bake has been asked for and has not
-            // begun yet -- the request is armed a frame or two before the task starts, and
-            // saving in that window writes a scene with no baked layer in it at all.
-            const bool bakePending = runOptions.voxelizeOnStartup && !sawVoxelizeStart;
-
-            if (!runOptions.saveScenePath.empty() && frameCount >= runOptions.saveAfterFrame
-                && !bakePending && !voxelWorld.voxelizeRunning()) {
-#else
-            if (!runOptions.saveScenePath.empty() && frameCount >= runOptions.saveAfterFrame) {
-#endif
-
-                const std::string path = runOptions.saveScenePath;
-                runOptions.saveScenePath.clear();
-
-                if (scene.saveToFile(path)) {
-                    LOG_INFO("[Editor] --save-scene: wrote '{}' at frame {}.", path, frameCount);
-                } else {
-                    LOG_ERROR("[Editor] --save-scene: could not write '{}'.", path);
-                }
-
-                // With no frame limit, the save IS the errand: a bake takes as many frames
-                // as it takes, so there is no number the caller could have passed instead,
-                // and leaving the editor running afterwards means the run only ends when
-                // something outside it gives up.
-                if (runOptions.exitAfterFrame == 0) {
-                    LOG_INFO("[Editor] --save-scene with no --exit-after-frame: shutting down "
-                             "now that the scene is on disk.");
+            const bool waitingForBake = runOptions.voxelizeOnStartup &&
+                (!sawVoxelizeStart || voxelWorld.voxelizeRunning());
+            if (runOptions.voxelizeOnStartup && frameCount > runOptions.voxelizeAfterFrame + 2 &&
+                (!sawVoxelizeStart || voxelWorld.voxelizeProgress().failed())) {
+                LOG_ERROR("[Editor] Automated voxelization did not complete");
+                bootStage = BootStage::Failed;
+                break;
+            }
+            if (!runOptions.saveScenePath.empty() && frameCount >= runOptions.saveAfterFrame &&
+                !waitingForBake && voxelWorld.snapshotReady() &&
+                !voxelWorld.voxelizeRunning() && !scene.fileBusy() && !saving) {
+                scene.beginSave(runOptions.saveScenePath);
+                saving = true;
+            }
+            if (saving && !scene.fileBusy()) {
+                if (!scene.diagnostic().empty() || scene.currentPath() != runOptions.saveScenePath) {
+                    LOG_ERROR("[Editor] Automated save failed: {}", scene.diagnostic());
+                    bootStage = BootStage::Failed;
                     break;
                 }
+                LOG_INFO("[Editor] --save-scene: wrote '{}' at frame {}.",runOptions.saveScenePath,frameCount);
+                saving = false;
+                runOptions.saveScenePath.clear();
+                if (!runOptions.exitAfterFrame) break;
             }
 
-            if (runOptions.exitAfterFrame > 0 && frameCount >= runOptions.exitAfterFrame) {
+            if (runOptions.exitAfterFrame > 0 && frameCount >= runOptions.exitAfterFrame &&
+                !saving && !waitingForBake && runOptions.saveScenePath.empty()) {
                 if (runOptions.dumpDiagnosticsOnExit && context.cmdDumpDebugDiagnostics) {
                     context.cmdDumpDebugDiagnostics();
                 }

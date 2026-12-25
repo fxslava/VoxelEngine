@@ -1,6 +1,7 @@
 #include "compute/svo/vistaManager.h"
 
 #include "compute/svo/voxelizeFootprint.h"
+#include "compute/svo/voxelDataProvider.h"
 #include "core/logger.h"
 
 #include <algorithm>
@@ -56,11 +57,20 @@ namespace compute::svo {
             m_hole[lod]  = VistaBox{};
         }
         m_needed.clear();
+        m_provider = nullptr;
+        m_providerGeneration = 0;
         m_gridX = m_gridY = m_gridZ = 0;
         m_hasEye  = false;
         m_camKnown = false;
         m_dirty   = true;
         m_stats   = VistaStats{};
+    }
+
+    void VistaManager::setProvider(const VoxelDataProvider* provider) {
+        if (m_provider == provider) return;
+        m_provider = provider;
+        m_providerGeneration = 0;
+        invalidate();
     }
 
     void VistaManager::setConfig(const VistaConfig& config) {
@@ -229,7 +239,10 @@ namespace compute::svo {
                         continue;
                     }
 
-                    if (m_occupied && !m_occupied(unitBounds(lod, gx, gy, gz))) {
+                    // Test the edited layer only after camera coverage, cutouts and
+                    // grid clipping have selected this exact unit.
+                    if (m_occupied && !m_occupied(unitBounds(lod, gx, gy, gz))
+                        && (!m_provider || !m_provider->contains({lod, gx, gy, gz}))) {
                         ++m_stats.culledEmpty;
                         continue;
                     }
@@ -295,6 +308,13 @@ namespace compute::svo {
                                        || camCy != m_camChunk[1]
                                        || camCz != m_camChunk[2];
 
+        if (m_provider && m_occupied) {
+            const auto generation = m_provider->generation();
+            if (generation != m_providerGeneration) {
+                m_providerGeneration = generation;
+                invalidate();
+            }
+        }
         if (!moved && !m_dirty) {
             ++m_stats.heldStill;
             return false;

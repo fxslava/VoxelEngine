@@ -40,22 +40,7 @@ public:
     bool rebuildChunksFromHeightmap(CUdeviceptr dChunkList, uint32_t chunkCount, CUstream stream);
 
 private:
-    void voxelizeHeightmapSync(
-        CUtexObject            tex,
-        VoxelizeOptions        opts,
-        std::function<void()>  onComplete
-    );
-
-    CudaManager* m_cuda = nullptr;
-    SvoManager* m_svo  = nullptr;
-
     TerrainSource m_terrainSource;
-
-    CUdeviceptr m_isActiveBuf    = 0;
-    CUdeviceptr m_chunkCountBuf  = 0;
-    CUdeviceptr m_chunkListBuf   = 0;
-
-    uint32_t    m_maxChunks      = 0;
 };
 
 }

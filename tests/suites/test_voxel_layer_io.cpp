@@ -3,13 +3,15 @@
 #include "compute/svo/bitstreamArena.h"
 #include "compute/svo/densityCompositor.h"
 #include "compute/svo/voxelGenerationSource.h"
-#include "compute/svo/densityPager.h"
+#include "densityPagerFixture.h"
 #include "compute/svo/voxelLayer.h"
 #include "compute/svo/voxelLayerFile.h"
 #include "compute/streaming/packetContainer.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -50,7 +52,7 @@ namespace {
 class VoxelLayerIoTest : public VoxelCodecTestBase {
 protected:
     SvoManager     svo;
-    DensityPager   pager;
+    FixtureDensityPager pager;
     BitstreamArena l2;
     CUstream       stream = nullptr;
 
@@ -165,8 +167,7 @@ protected:
         if (!layer) return nullptr;
 
         uint32_t page = UINT32_MAX;
-        const ResidencyStatus st = pager.makeResident(cx, cy, cz, page, stream,
-                                                      DensityPager::ResidencyMode::Forced);
+        const ResidencyStatus st = pager.makeResident(cx, cy, cz, page, stream);
         EXPECT_NE(st, ResidencyStatus::ArenaFull);
         EXPECT_NE(page, UINT32_MAX);
 
@@ -272,12 +273,20 @@ TEST_F(VoxelLayerIoTest, ALayerSurvivesASaveAndAReload) {
     reopened->desc().blend = core::VoxelBlendMode::Union;
     ASSERT_NE(layers.add(std::move(reopened)), nullptr);
 
+
+    // The production grant now preflights layer data. Exercise the same read
+    // explicitly in this fixture, which owns a standalone pager.
+    const auto home = macroOf(1, 0, 0);
+    ASSERT_FALSE(layers.requestLayersFor(1, 0, 0, home));
+    for (int i = 0; i < 5000 && !layers.requestLayersFor(1, 0, 0, home); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_TRUE(layers.requestLayersFor(1, 0, 0, home));
+
     forceOut(1, 0, 0);
     ASSERT_FALSE(pager.arena().isResident(macroOf(1, 0, 0)));
 
     uint32_t page = UINT32_MAX;
-    const ResidencyStatus st = pager.makeResident(1, 0, 0, page, stream,
-                                                  DensityPager::ResidencyMode::Forced);
+    const ResidencyStatus st = pager.makeResident(1, 0, 0, page, stream);
     ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
     ASSERT_NE(st, ResidencyStatus::ArenaFull);
 
@@ -334,7 +343,7 @@ TEST_F(VoxelLayerIoTest, AnEvictedSectorIsStillHeldAndComesBackFromDisk) {
 
     forceOut(1, 0, 0);
     uint32_t page = UINT32_MAX;
-    ASSERT_NE(pager.makeResident(1, 0, 0, page, stream, DensityPager::ResidencyMode::Forced),
+    ASSERT_NE(pager.makeResident(1, 0, 0, page, stream),
               ResidencyStatus::ArenaFull);
     ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
 

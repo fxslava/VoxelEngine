@@ -61,7 +61,8 @@ namespace compute::svo {
     }
 
     void GpuBitstreamCache::destroy() {
-        if (m_cuda && m_cuda->isAvailable()) CUDA_CHECK(cuCtxSynchronize());
+        if (m_lastStream && m_fence) CUDA_CHECK(cuEventSynchronize(m_fence));
+        m_lastStream = nullptr;
 
         if (m_compaction.done) { cuEventDestroy(m_compaction.done); m_compaction.done = nullptr; }
         m_compaction = CompactionPass{};
@@ -96,33 +97,23 @@ namespace compute::svo {
         return m_base + it->second->offset;
     }
 
-    void GpuBitstreamCache::noteRead(uint64_t key, CUstream stream) {
-        const auto it = m_index.find(key);
-        if (it == m_index.end()) return;
-        it->second->lastRead = stream;
+    void GpuBitstreamCache::waitForAccess(CUstream stream) {
+        if (m_lastStream && m_lastStream != stream) {
+            CUDA_CHECK(cuStreamWaitEvent(stream, m_fence, 0));
+            ++m_stats.crossStreamFences;
+        }
     }
 
-    void GpuBitstreamCache::retirePassed(CUstream writer) {
+    void GpuBitstreamCache::noteRead(uint64_t key, CUstream stream) {
+        if (!m_index.count(key)) return;
+        CUDA_CHECK(cuEventRecord(m_fence, stream));
+        m_lastStream = stream;
+    }
+
+    void GpuBitstreamCache::retirePassed() {
         while (!m_order.empty()) {
             Record& front = m_order.front();
-
-            // POSITION DECIDES THIS, NOT REACHABILITY. A tombstone owns its ring bytes
-            // exactly as long as a live record does, and it is the only thing still holding
-            // the reader stream those bytes have to be fenced against. Dropping one the
-            // moment it leaves the map would hand a later upload a region it believes
-            // nobody is reading.
             if ((m_written - front.writtenAt) <= m_capacity) break;
-
-            // A decode that read this region was queued on some stream. If that is the
-            // stream doing the writing, the copy is already ordered behind the kernel and
-            // nothing is needed; if it is not, the two are unordered and the copy could
-            // land underneath a decode that is still running.
-            if (front.lastRead && front.lastRead != writer) {
-                CUDA_CHECK(cuEventSynchronize(m_fence));
-                CUDA_CHECK(cuEventRecord(m_fence, front.lastRead));
-                CUDA_CHECK(cuStreamWaitEvent(writer, m_fence, 0));
-                ++m_stats.crossStreamFences;
-            }
 
             const auto it = m_index.find(front.key);
             if (it != m_index.end() && it->second == &front) {
@@ -194,7 +185,7 @@ namespace compute::svo {
         const size_t offset = allocate(need, writtenAt);
         if (offset == SIZE_MAX) { ++m_stats.refusals; return 0; }
 
-        retirePassed(stream);
+        retirePassed();
 
         Record record;
         record.key       = key;
@@ -202,13 +193,15 @@ namespace compute::svo {
         record.offset    = offset;
         record.bytes     = bytes;
         record.chunks    = chunks;
-        record.lastRead  = nullptr;
 
         m_order.push_back(record);
         m_index[key] = &m_order.back();
 
         const CUdeviceptr dst = m_base + offset;
+        waitForAccess(stream);
         CUDA_CHECK(cuMemcpyHtoDAsync(dst, src, bytes, stream));
+        CUDA_CHECK(cuEventRecord(m_fence, stream));
+        m_lastStream = stream;
 
         ++m_stats.uploads;
         m_stats.uploadedBytes += bytes;
@@ -482,7 +475,7 @@ namespace compute::svo {
             // allocation may add is spent whether or not the entry survives to be copied.
             m_compaction.bytes += need;
 
-            retirePassed(stream);
+            retirePassed();
 
             // The entry may have just been retired out from under us by the wrap padding
             // above -- if so it is gone from the window and there is nothing to rescue.
@@ -496,14 +489,11 @@ namespace compute::svo {
             record.offset    = offset;
             record.bytes     = from.bytes;
             record.chunks    = from.chunks;
-            // The relocation itself is a WRITE on this stream, and lastRead is what a later
-            // overwrite from another stream fences against -- so naming it here is what
-            // keeps a cross-stream upload from landing underneath a copy still running.
-            record.lastRead  = stream;
             record.lod       = c.lod;
             record.cell      = cell;
             m_order.push_back(record);
 
+            if (m_compaction.entries == 0) waitForAccess(stream);
             CUDA_CHECK(cuMemcpyDtoDAsync(m_base + offset, m_base + from.offset, from.bytes,
                                          stream));
 
@@ -523,6 +513,8 @@ namespace compute::svo {
             return false;
         }
 
+        CUDA_CHECK(cuEventRecord(m_fence, stream));
+        m_lastStream = stream;
         CUDA_CHECK(cuEventRecord(m_compaction.done, stream));
         m_compaction.inFlight = true;
         return true;

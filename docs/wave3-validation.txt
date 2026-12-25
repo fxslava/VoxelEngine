@@ -1,0 +1,77 @@
+Wave 3 validation on Windows x64, Release, 25 December 2026
+Source baseline b6d18c6. Build and replay commands are in wave3.md.
+Selected lines from the final verbose CTest run follow.
+
+1: [       OK ] ProceduralEditor.FileWorkerPublishesOnlyIfStillCurrent (78 ms)
+1: [       OK ] ProceduralEditor.MissingProviderCannotOverwriteASceneWithEdits (70 ms)
+1: [       OK ] ProceduralEditor.SaveReloadSeparatesLiveOverridesFromSceneSnapshot (111 ms)
+1: [       OK ] Dx12Residency.ResidentSnapshotOverwritesPreviousVictims (0 ms)
+1: [       OK ] Dx12Residency.EditsCoverBothHalosAndAllAncestorsButRetainDistantSlots (0 ms)
+1: [       OK ] Dx12Residency.UnfundedEditedParentCannotOrphanAnUnchangedChild (0 ms)
+1: [       OK ] Dx12Residency.GridReplacementAndEmptySceneDoNotRecycleStaleHandles (0 ms)
+1: 180 frames per run, requests 10667 fills 4320 evictions 4236 temperatures 1249
+1: [       OK ] Dx12Residency.OffscreenEditingHasIdenticalCameraTraceUnderPressure (26 ms)
+1: [       OK ] VoxelProviderTest.ExactAddressEvictionReadbackAndReopen (569 ms)
+1: [       OK ] VoxelProviderTest.RepeatedWritesRaceReadersAndDrainOnShutdown (332 ms)
+1: [       OK ] VoxelProviderTest.BatchIsAtomicUnderConflictsAndExplicitLimits (17 ms)
+1: [       OK ] VoxelProviderTest.SaveAsSnapshotAndLateReadAreIndependent (102 ms)
+1: [       OK ] VoxelProviderTest.TornBatchRestoresPreviousCommitAndCorruptionIsNeverMissing (198 ms)
+1: [       OK ] VoxelProviderTest.FailedDiskWriteRetainsDirtyDataUntilRetry (33 ms)
+1: [       OK ] VoxelProviderTest.SaveAsRecoversIfOriginalDiskStopsAcceptingWrites (28 ms)
+1: [       OK ] VoxelProviderTest.FilterAllOctantsThenReadEveryCascadeAfterEviction (144 ms)
+1: [       OK ] PlannerTest.OffScreenAuthoringLeavesEveryCameraDecisionUnchanged (260 ms)
+1: [       OK ] VirtualGeometryFrameIsolation.ReplacementIsVisibilityGatedAndNeverBorrowsAVictim (0 ms)
+1: [==========] 344 tests from 46 test suites ran. (41586 ms total)
+1: [  PASSED  ] 344 tests.
+1/3 Test #1: NativeVoxelContracts .............   Passed   41.68 sec
+2: 256 GPU Marching Cubes cases match the CUDA table
+2: frame=0 active=260 vertices=15642 visible=15642 overflow=0
+2: frame=1 active=4 vertices=43056 visible=36912 overflow=0
+2: frame=2 active=4 vertices=6174 visible=6174 overflow=0
+2: DX12 mesh passed (debug layer on)
+2/3 Test #2: NativeMeshGPU ....................   Passed    4.27 sec
+3: DX12 hybrid density: 14/14 samples passed (CSG, RAW, both LODs, all seven halo regions)
+3: DX12 brush GPU 6037416 B, staging 1941676 B, 7906140 B readback, 4 commits, 3 hits
+3: DX12 return to edited region: all 360448 samples match the reloaded journal
+3: DX12 paired 1537 frames: 9401 requests, 9401 fills, 9372 evictions, 1537 temperatures, mean planning 65.97 / 99.20 us
+3: DX12 pressure 1538 commits, 1506 GPU evictions, 3080 RAM evictions, 360448 bytes read from disk, 554369024 written in 14358144 us, peak queue 11
+3: DX12 procedural GPU density passed (five CSG modes, 5445 face comparisons, movement, sparse occupancy, filtered LOD1, deletion)
+3: Debug layer reported no errors
+3/3 Test #3: NativeDensity ....................   Passed   44.09 sec
+100% tests passed, 0 tests failed out of 3
+Total Test time (real) =  90.13 sec
+
+Foundry live editor, control and procedural edit/undo. Same fixed camera route.
+
+control
+[16:25:05] ENGINE: D3D12 debug layer enabled
+[16:25:05] ENGINE: [Editor] DX12 Compute | Intel(R) UHD Graphics 630 | procedural CSG
+[16:25:27] ENGINE: Frame 150 | requested 67 resident 105 new 0 fallback 0 uncovered 0 | L0..6 18 34 15 0 0 0 0
+[16:25:27] ENGINE: [DX12] 150 | mean 18.74 ms peak 46.37 ms | working set 1234 MiB private 1206 MiB DXGI local 1170 MiB nonlocal 0 MiB | fills 105 evictions 0 broken chains 0
+[16:25:27] ENGINE: GPU 150 | pages 105 vertices 509094 drawn 403956 in 42 draws overflow 0 density[0] 0 hash fa3a81bf
+[16:25:27] ENGINE: [DX12] 150 frames | mean 18.74 ms peak 46.37 ms | 105 pages generated
+[16:25:28] ENGINE: DX12 editor finished with status 0
+[16:25:27] ENGINE: [Authoring] GPU 6037416 B + staging 1941676 B, 0 resident 0 dirty 0 evictions 0 queued 0 B transferred, RAM 32768 B 0 resident 0 dirty 0 evictions 0 queued, disk 0 B in 0 us, render 220796928 B 0 dirty 0 refreshes 0 transfers 565 us planning
+
+edit
+[16:25:28] ENGINE: D3D12 debug layer enabled
+[16:25:28] ENGINE: [Editor] DX12 Compute | Intel(R) UHD Graphics 630 | procedural CSG
+[16:25:47] ENGINE: [Editor] Moved Crucible +30 m at frame 46
+[16:25:48] ENGINE: [Editor] Undid Crucible edit at frame 86
+[16:25:49] ENGINE: Frame 150 | requested 67 resident 105 new 0 fallback 0 uncovered 0 | L0..6 18 34 15 0 0 0 0
+[16:25:49] ENGINE: [DX12] 150 | mean 19.73 ms peak 53.90 ms | working set 1234 MiB private 1206 MiB DXGI local 1170 MiB nonlocal 0 MiB | fills 105 evictions 0 broken chains 0
+[16:25:49] ENGINE: GPU 150 | pages 105 vertices 509094 drawn 403956 in 42 draws overflow 0 density[0] 0 hash fa3a81bf
+[16:25:49] ENGINE: [DX12] 150 frames | mean 19.73 ms peak 53.90 ms | 105 pages generated
+[16:25:50] ENGINE: DX12 editor finished with status 0
+[16:25:49] ENGINE: [Authoring] GPU 6037416 B + staging 1941676 B, 0 resident 0 dirty 0 evictions 0 queued 0 B transferred, RAM 32768 B 0 resident 0 dirty 0 evictions 0 queued, disk 0 B in 0 us, render 220796928 B 0 dirty 58 refreshes 0 transfers 797 us planning
+
+CUDA compile checks only
+MSVC /Zs, C++17, CUDA 13.3 headers. Successful checks across these translation units.
+autonomousBrushManager.cpp, coarsePager.cpp, densityCompositor.cpp, densityPager.cpp, editorApp.cpp, editorScene.cpp, editorVoxelWorld.cpp, offlineVoxelizer.cpp, rockModifierSystem.cpp, sectorCodec.cpp, simulationEngine.cpp, streamingManager.cpp, test_density_pager.cpp, test_editor_rock_world.cpp, test_offline_voxelizer.cpp, test_voxel_layer_io.cpp, virtualGeometryManager.cpp, voxelEncoder.cpp, voxelizer.cpp, voxelLayer.cpp, voxelLayerCache.cpp, voxelRenderManager.cpp, voxelStreamer.cpp
+NVCC V13.3.33 generated PTX targeting sm_75 for rock.cu and csg_eval.cu.
+This host used -allow-unsupported-compiler and -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH.
+ptxas assembled both modules. There was no CUDA device execution.
+rock.ptx  212837 bytes
+csg_eval.ptx  438231 bytes
+rock.cubin  209824 bytes
+csg_eval.cubin  401568 bytes

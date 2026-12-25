@@ -1,6 +1,6 @@
 #include "support/test_utils.h"
 
-#include "compute/svo/densityPager.h"
+#include "densityPagerFixture.h"
 
 #include <algorithm>
 #include <unordered_map>
@@ -39,7 +39,7 @@ namespace {
 class DensityPagerTest : public VoxelCodecTestBase {
 protected:
     SvoManager   svo;
-    DensityPager pager;
+    FixtureDensityPager pager;
     CUstream     stream = nullptr;
 
     // `slots` used to be LOD0's per-cascade ceiling. There are no ceilings now, so
@@ -128,7 +128,7 @@ TEST_F(DensityPagerTest, DensitySurvivesBeingPagedOutAndBackIn) {
     const std::vector<uint8_t> original = patternedChunk(1);
     stamp(0, 0, 0, original);
 
-    ASSERT_EQ(pager.stats().encodes, 1u) << "The write-through never reached the encoder.";
+    ASSERT_EQ(pager.seedStats().encodes, 1u) << "The write-through never reached the encoder.";
     ASSERT_TRUE(pager.store()->has(0)) << "...and nothing reached the store.";
 
     uint32_t p1 = 0, p2 = 0;
@@ -186,7 +186,7 @@ TEST_F(DensityPagerTest, CoarseLodsAreRebuiltWhenAChunkIsPagedBackIn) {
     expectVoxelsMatch(lod2Before, readPageLod(back, 2, 8), "LOD2 after page-in");
 }
 
-TEST_F(DensityPagerTest, ForcedResidencyStillRefusesPinnedSlots) {
+TEST_F(DensityPagerTest, VisibilityRequestsStillRefusePinnedSlots) {
     bringUp( 2);
 
     stamp(0, 0, 0, patternedChunk(3));
@@ -195,9 +195,9 @@ TEST_F(DensityPagerTest, ForcedResidencyStillRefusesPinnedSlots) {
     ASSERT_TRUE(pager.pin(1, 0, 0));
 
     uint32_t page = UINT32_MAX;
-    EXPECT_EQ(pager.makeResident(2, 0, 0, page, stream, DensityPager::ResidencyMode::Forced),
+    EXPECT_EQ(pager.makeResident(2, 0, 0, page, stream),
               ResidencyStatus::ArenaFull)
-        << "a fully pinned arena must refuse even a forced acquire";
+        << "a fully pinned arena must refuse an extra request";
 
     EXPECT_TRUE(pager.arena().isResident(0));
     EXPECT_TRUE(pager.arena().isResident(1));
@@ -211,7 +211,7 @@ TEST_F(DensityPagerTest, AFreshChunkArrivesClearedNotStale) {
 
     const std::vector<uint8_t> first = patternedChunk(3);
     stamp(0, 0, 0, first);
-    ASSERT_EQ(pager.stats().encodes, 1u);
+    ASSERT_EQ(pager.seedStats().encodes, 1u);
 
     uint32_t page = UINT32_MAX;
     ASSERT_EQ(pager.makeResident(1, 1, 1, page, stream), ResidencyStatus::Cleared);
@@ -227,7 +227,7 @@ TEST_F(DensityPagerTest, APinnedChunkHoldsItsPageThroughPressure) {
     bringUp( 2);
 
     stamp(0, 0, 0, patternedChunk(1));
-    ASSERT_EQ(pager.stats().encodes, 1u);
+    ASSERT_EQ(pager.seedStats().encodes, 1u);
 
     ASSERT_TRUE(pager.pin(0, 0, 0));
     const uint32_t pinnedPage = pageTableEntry(0, 0, 0);
@@ -302,7 +302,10 @@ TEST_F(DensityPagerTest, ThePageTableRefusesASentinelAsAPageIndex) {
         << "An index beyond the pool resolves to memory that is not a page. The bound is the "
            "whole unified pool, not the LOD0 claim -- a global allocator hands LOD0 pages from "
            "anywhere in it, so a literal here would either pass a real page or go stale.";
-    EXPECT_TRUE(svo.setPageIndexForChunk(0, 0, 0, 0));
+    EXPECT_FALSE(svo.setPageIndexForChunk(0, 0, 0, 0)) << "an unheld page is not a valid grant";
+    uint32_t page = UINT32_MAX;
+    ASSERT_EQ(pager.makeResident(0, 0, 0, page, stream), ResidencyStatus::Cleared);
+    EXPECT_TRUE(svo.setPageIndexForChunk(0, 0, 0, page));
 }
 
 TEST_F(DensityPagerTest, TheOwnerRefusesToStampAbsenceOverALivePage) {
@@ -393,7 +396,7 @@ TEST_F(DensityPagerTest, AnIdleCascadeLendsItsShareToABusyOne) {
     ASSERT_NE(pool, nullptr);
 
     CascadeBudgetConfig budget;
-    budget.maxLod = SVO_MAX_LODS;
+    budget.maxLod = 2; // The tested LOD1 is a root. No hidden charge for ten ancestors.
 
     GlobalPageManager pages;
     ASSERT_TRUE(pages.initialize(&svo, pool, budget));
@@ -427,7 +430,7 @@ TEST_F(DensityPagerTest, APinnedPageIsNotEvictedFromACascadeWithNoArena) {
     ASSERT_NE(pool, nullptr);
 
     CascadeBudgetConfig budget;
-    budget.maxLod = SVO_MAX_LODS;
+    budget.maxLod = 2; // The tested LOD1 is a root. No hidden charge for ten ancestors.
 
     GlobalPageManager pages;
     ASSERT_TRUE(pages.initialize(&svo, pool, budget));
@@ -557,7 +560,6 @@ TEST_F(DensityPagerAnnounceTest, ABoundarySampleNeverAnnouncesTheChunkAsMeshable
     uint32_t page = UINT32_MAX;
     const ResidencyStatus st = pager.makeResident(
         1, 0, 1, page, stream,
-        DensityPager::ResidencyMode::NonBlocking,
         DensityPager::ResidencyPurpose::BoundarySample);
     ASSERT_NE(st, ResidencyStatus::ArenaFull);
     ASSERT_NE(st, ResidencyStatus::Invalid);
@@ -592,7 +594,6 @@ TEST_F(DensityPagerAnnounceTest, AChunkFirstMetAsANeighbourIsAnnouncedWhenItIsFi
 
     uint32_t page = UINT32_MAX;
     ASSERT_NE(pager.makeResident(1, 0, 1, page, stream,
-                                 DensityPager::ResidencyMode::NonBlocking,
                                  DensityPager::ResidencyPurpose::BoundarySample),
               ResidencyStatus::ArenaFull);
     ASSERT_TRUE(drainAnnounced().empty());
@@ -627,7 +628,6 @@ TEST_F(DensityPagerAnnounceTest, AChunkComingHomeFromCompressedOwesNothingEither
 
     uint32_t back = UINT32_MAX;
     ASSERT_NE(pager.makeResident(0, 0, 0, back, stream,
-                                 DensityPager::ResidencyMode::NonBlocking,
                                  DensityPager::ResidencyPurpose::BoundarySample),
               ResidencyStatus::ArenaFull);
     EXPECT_TRUE(drainAnnounced().empty());
@@ -686,9 +686,9 @@ TEST_F(DensityPagerSourceTest, ProceduralDensityIsNeverEncodedOrStored) {
     ASSERT_NE(pager.makeResident(3, 0, 0, page, stream), ResidencyStatus::ArenaFull);
     ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
 
-    EXPECT_EQ(pager.stats().encodes, 0u)
+    EXPECT_EQ(pager.seedStats().encodes, 0u)
         << "the encoder ran on density the scene already describes exactly";
-    EXPECT_EQ(pager.stats().storedBytes, 0u)
+    EXPECT_EQ(pager.seedStats().storedBytes, 0u)
         << "a purely procedural session produced save-file bytes";
     EXPECT_FALSE(pager.store()->has(0));
 }
@@ -772,8 +772,8 @@ TEST_F(DensityPagerSourceTest, AnEditedChunkIsStillEncodedAndSurvivesEviction) {
     stamp(0, 0, 0, sculpted);
     stampProcedural(1, 0, 0, proceduralFor(1));
 
-    EXPECT_EQ(pager.stats().encodes, 1u) << "exactly the edited chunk should have been encoded";
-    EXPECT_GT(pager.stats().storedBytes, 0u);
+    EXPECT_EQ(pager.seedStats().encodes, 1u) << "exactly the edited chunk should have been encoded";
+    EXPECT_GT(pager.seedStats().storedBytes, 0u);
 
     uint32_t page = UINT32_MAX;
     ASSERT_NE(pager.makeResident(2, 0, 0, page, stream), ResidencyStatus::ArenaFull);
@@ -789,3 +789,39 @@ TEST_F(DensityPagerSourceTest, AnEditedChunkIsStillEncodedAndSurvivesEviction) {
     EXPECT_EQ(readPage(back), sculpted) << "the sculpted density did not survive the round trip";
 }
 
+
+TEST_F(DensityPagerTest, ADelayedGrantDoesNotSurviveSceneReset) {
+    bringUp(2);
+    auto* pages = pager.pageManager();
+    const auto key = makePageKey(1, 0, 0, 0);
+    std::vector<PageOperation> ops;
+    ASSERT_EQ(pages->planResidency({key}, 1, ops), 1u);
+    EXPECT_FALSE(pager.arena().isResident(1));
+    EXPECT_EQ(pages->coordinatorView().lastVisibleFrame(key), 0u);
+    pager.resetResidency();
+    EXPECT_FALSE(pages->isResident(key));
+    EXPECT_EQ(svo.unifiedPool()->pagesInUse(), 0u);
+    EXPECT_TRUE(pages->validate());
+}
+
+TEST_F(DensityPagerTest, InvalidationDoesNotChangeTheLedgerOrTouchTemperature) {
+    bringUp(1);
+    auto* pages = pager.pageManager();
+    uint32_t page = UINT32_MAX;
+    ASSERT_EQ(pager.makeResident(1, 0, 0, page, stream), ResidencyStatus::Cleared);
+    const auto before = pages->residencyStats();
+    const auto stats = pages->stats();
+    const auto pool = svo.unifiedPool()->stats();
+    pager.invalidateChunk(1, 0, 0);
+    pager.invalidateChunk(2, 0, 0);
+    EXPECT_EQ(pageTableEntry(1, 0, 0), page);
+    EXPECT_EQ(pages->residencyStats().requested, before.requested);
+    EXPECT_EQ(pages->stats().temperatureUpdates, stats.temperatureUpdates);
+    EXPECT_EQ(svo.unifiedPool()->stats().acquires, pool.acquires);
+    EXPECT_EQ(svo.unifiedPool()->stats().releases, pool.releases);
+    uint32_t refreshed = UINT32_MAX;
+    EXPECT_EQ(pager.makeResident(1, 0, 0, refreshed, stream), ResidencyStatus::Cleared);
+    EXPECT_EQ(refreshed, page);
+    EXPECT_EQ(svo.unifiedPool()->stats().acquires, pool.acquires);
+    EXPECT_TRUE(pages->validate());
+}

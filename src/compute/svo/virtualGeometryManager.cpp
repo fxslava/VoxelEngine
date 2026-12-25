@@ -1,4 +1,5 @@
 #include "compute/svo/virtualGeometryManager.h"
+#include "compute/svo/voxelLayerCache.h"
 
 #include "compute/cuda/cudaAlgorithm.h"
 #include "compute/svo/mcContracts.h"
@@ -30,6 +31,10 @@ namespace compute::svo {
     }
 
     void VirtualGeometryManager::setConfig(const VirtualGeometryConfig& config) {
+        if (m_config.lodMask != config.lodMask) {
+            m_visibleScratch.clear();
+            m_vistaRender.clear();
+        }
         m_config = config;
         refreshSampling();
 
@@ -48,6 +53,7 @@ namespace compute::svo {
     void VirtualGeometryManager::allocateBatchBuffers() {
         const uint32_t entries = std::max(1u, m_config.maxChunksPerBatch);
 
+        CUDA_CHECK(cuEventCreate(&m_residencyCopied, CU_EVENT_DISABLE_TIMING));
         CUDA_CHECK(cuEventCreate(&m_estimateDone, CU_EVENT_DISABLE_TIMING));
         CUDA_CHECK(cuEventCreate(&m_meshBegin, CU_EVENT_DEFAULT));
         CUDA_CHECK(cuEventCreate(&m_meshEnd,   CU_EVENT_DEFAULT));
@@ -122,6 +128,9 @@ namespace compute::svo {
 
         // The stream may still be reading the arrays this is about to free.
         if (m_stream) cuStreamSynchronize(m_stream);
+        m_estimateInFlight = false;
+        m_batch.clear();
+        m_committed.clear();
 
         // The mesher's scan arrays are sized by the arena, so a changed arena is a changed
         // mesher -- resizing one without the other would scan past the counts array.
@@ -162,6 +171,7 @@ namespace compute::svo {
                                 &m_dBatchChunks, &m_dCellBase, &m_dCellCounts, &m_dLodSampling }) {
             if (*p) { cuMemFree(*p); *p = 0; }
         }
+        if (m_residencyCopied) { cuEventDestroy(m_residencyCopied); m_residencyCopied = nullptr; }
         if (m_estimateDone) { cuEventDestroy(m_estimateDone); m_estimateDone = nullptr; }
         if (m_meshBegin)    { cuEventDestroy(m_meshBegin);    m_meshBegin = nullptr; }
         if (m_meshEnd)      { cuEventDestroy(m_meshEnd);      m_meshEnd   = nullptr; }
@@ -230,7 +240,8 @@ namespace compute::svo {
             const GroupAnchor anchor = coarseGroupAnchor(unitIdx, lod, m_gridX, m_gridY, m_gridZ);
             if (!anchor.valid) return false;
 
-            return m_emptyPairs.count(makePageKey(anchor.cx, anchor.cy, anchor.cz, lod)) != 0;
+            const PageKey key = makePageKey(anchor.cx, anchor.cy, anchor.cz, lod);
+            return m_emptyPairs.count(key) != 0 && !changedSinceBake(key);
         });
 
         refreshSampling();
@@ -315,16 +326,35 @@ namespace compute::svo {
         if (m_stream) { cuStreamDestroy(m_stream); m_stream = nullptr; }
         m_mesher.destroy();
 
+        resetWorld();
+        m_pager = nullptr;
+        m_coarsePager = nullptr;
+        m_pages = nullptr;
+        m_cuda = nullptr;
+    }
+
+    void VirtualGeometryManager::resetWorld() {
+        // Revisions and empty measurements are meaningful only within one scene.
+        // Old feedback or plug requests must not reserve pages in its successor.
         m_emptyPairs.clear();
+        m_bakedRevisions.clear();
+        m_chunkGeneration.clear();
+        m_generationEpoch = ++m_generationCounter;
+        m_visibleScratch.clear();
+        m_vista.resetCoverage();
+        m_vistaRender.clear();
+        m_hasViewer = false;
         m_needed.clear();
+        m_estimateInFlight = false;
         m_batch.clear();
+        m_committed.clear();
+        m_densityPending.clear();
+        m_densityNeeded.clear();
         m_residencyGrants.clear();
         m_residencyComposePending.clear();
         m_residencyTablesDirty = 0;
         m_frame.reset();
-
-        m_pager = nullptr;
-        m_cuda  = nullptr;
+        m_journal.clear();
     }
 
     void VirtualGeometryManager::refreshSampling() {
@@ -350,8 +380,8 @@ namespace compute::svo {
 
         const SvoWorldConfig config = m_svo->getWorldConfig();
         const float sizeX = config.getVoxelSizeX() * SVO_PAGE_DIM;
-        const float sizeY = config.getVoxelSizeY() * SVO_PAGE_DIM;
-        const float sizeZ = config.getVoxelSizeZ() * SVO_PAGE_DIM;
+        const float sizeY = config.getVoxelSizeX() * SVO_PAGE_DIM;
+        const float sizeZ = config.getVoxelSizeX() * SVO_PAGE_DIM;
 
         const float dx = config.worldMin.x + (cx + 0.5f) * sizeX - m_viewerX;
         const float dy = config.worldMin.y + (cy + 0.5f) * sizeY - m_viewerY;
@@ -361,7 +391,7 @@ namespace compute::svo {
 
     void VirtualGeometryManager::submitVisible(const uint32_t* packedPageIds, uint32_t count) {
         m_visibleScratch.clear();
-        if (!packedPageIds || !m_svo) return;
+        if (!m_feedbackEnabled || !packedPageIds || !m_svo) return;
 
         m_visibleScratch.reserve(count);
         for (uint32_t i = 0; i < count; ++i) {
@@ -386,66 +416,30 @@ namespace compute::svo {
         }
     }
 
-    void VirtualGeometryManager::forgetEmptyPairs(uint32_t macroIdx) {
-        // The generation advances even when no memo was held: this is the one place that
-        // says "what we measured about this chunk is no longer about this chunk", and a
-        // bake already in flight must not be allowed to publish an empty verdict against
-        // the content that replaced what it measured.
-        bumpGeneration(macroIdx);
-
-        if (m_emptyPairs.empty()) return;
-
-        uint32_t x = 0, y = 0, z = 0;
-        chunkOf(macroIdx, x, y, z);
-        for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-            m_emptyPairs.erase(makePageKey((int32_t)x, (int32_t)y, (int32_t)z, lod));
-        }
-    }
-
     void VirtualGeometryManager::expandHalo(int32_t cx, int32_t cy, int32_t cz) {
-        for (int32_t dz = -1; dz <= 0; ++dz) {
-            for (int32_t dy = -1; dy <= 0; ++dy) {
-                for (int32_t dx = -1; dx <= 0; ++dx) {
-                    const int32_t nx = cx + dx, ny = cy + dy, nz = cz + dz;
-                    if (!inGrid(nx, ny, nz)) continue;
+        if (!inGrid(cx, cy, cz)) return;
+        if (m_pager) m_pager->invalidateChunk(cx, cy, cz);
 
-                    const uint32_t macroIdx = macroIndex(nx, ny, nz);
-
-                    if (dx || dy || dz) ++m_stats.haloChunks;
-
-                    forgetEmptyPairs(macroIdx);
-                    m_resolution->markStale(macroIdx);
-                }
-            }
-        }
-
+        // A disabled cascade may retain drawable runs. Mark its exact samples
+        // stale as well, without touching demand or another LOD at this anchor.
         for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
-            if (!bakeableAt(lod) || !coarseAt(lod)) continue;
+            if (!m_sampling[lod].pool) continue;
+            const bool coarse = coarseAt(lod);
+            const int32_t span = coarse ? int32_t(coarseGroupSpan(lod)) : 1;
+            const int32_t x = cx / span, y = cy / span, z = cz / span;
+            if (!inUnitGrid(lod, x, y, z)) continue;
+            if (coarse) m_coarsePager->invalidateGroupFill(lod, unitIndex(lod, x, y, z));
 
-            const GroupRef home = coarseGroupOf(cx, cy, cz, lod, m_gridX, m_gridY, m_gridZ);
-            if (!home.valid) continue;
-
-            for (int32_t dz = -1; dz <= 0; ++dz) {
-                for (int32_t dy = -1; dy <= 0; ++dy) {
-                    for (int32_t dx = -1; dx <= 0; ++dx) {
-                        const int32_t gx = (int32_t)home.gx + dx;
-                        const int32_t gy = (int32_t)home.gy + dy;
-                        const int32_t gz = (int32_t)home.gz + dz;
-                        if (!inUnitGrid(lod, gx, gy, gz)) continue;
-
-                        const uint32_t groupIndex = unitIndex(lod, gx, gy, gz);
-                        const GroupAnchor anchor  = coarseGroupAnchor(groupIndex, lod,
-                                                                     m_gridX, m_gridY, m_gridZ);
-                        if (!anchor.valid) continue;
-
-                        const uint32_t anchorIdx = macroIndex(anchor.cx, anchor.cy, anchor.cz);
-                        ++m_stats.haloChunks;
-
-                        forgetEmptyPairs(anchorIdx);
-                        m_resolution->markStale(anchorIdx);
-                    }
-                }
-            }
+            visitDensityHalo(x, y, z, true, [&](int32_t gx, int32_t gy, int32_t gz) {
+                if (!inUnitGrid(lod, gx, gy, gz)) return;
+                const int32_t ax = gx * span, ay = gy * span, az = gz * span;
+                if (!inGrid(ax, ay, az)) return;
+                const auto macro = macroIndex(ax, ay, az);
+                m_chunkGeneration[(uint64_t(lod) << 32) | macro] = ++m_generationCounter;
+                m_emptyPairs.erase(makePageKey(ax, ay, az, lod));
+                m_resolution->markStale(macro, uint16_t(1u << lod));
+                if (gx != x || gy != y || gz != z) ++m_stats.haloChunks;
+            });
         }
     }
 
@@ -458,9 +452,11 @@ namespace compute::svo {
     }
 
     void VirtualGeometryManager::invalidateAll() {
-        if (m_liveLodMask == 0) return;
+        if (!m_resolution) return;
 
         m_emptyPairs.clear();
+        m_bakedRevisions.clear();
+        if (m_coarsePager) m_coarsePager->invalidateFills();
 
         m_chunkGeneration.clear();
         m_generationEpoch = ++m_generationCounter;
@@ -469,6 +465,41 @@ namespace compute::svo {
         for (size_t macroIdx = 0; macroIdx < cells; ++macroIdx) {
             m_resolution->markStale(static_cast<uint32_t>(macroIdx));
         }
+    }
+
+    uint64_t VirtualGeometryManager::contentRevision(PageKey key) const {
+        const auto* provider = m_pager ? m_pager->provider() : nullptr;
+        if (!provider || provider->generation() == 0) return 0;
+        const uint32_t lod = pageKeyLod(key);
+        if (lod >= SVO_MAX_LODS) return 0;
+        const bool coarse = coarseAt(lod);
+        const int32_t span = coarse ? static_cast<int32_t>(coarseGroupSpan(lod)) : 1;
+        const int32_t x = pageKeyX(key) / span;
+        const int32_t y = pageKeyY(key) / span;
+        const int32_t z = pageKeyZ(key) / span;
+        // Revisions are globally monotonic across provider commits. The max changes
+        // iff at least one of the mesher's eleven exact dependencies changed.
+        uint64_t latest = 0;
+        const auto sample = [&](int32_t gx, int32_t gy, int32_t gz) {
+            if (inUnitGrid(lod, gx, gy, gz))
+                latest = std::max(latest, provider->revision({coarse ? lod : 0u, gx, gy, gz}));
+        };
+        visitDensityHalo(x, y, z, false, sample);
+        return latest;
+    }
+
+    bool VirtualGeometryManager::changedSinceBake(PageKey key) const {
+        const auto it = m_bakedRevisions.find(key);
+        const uint64_t baked = it == m_bakedRevisions.end() ? 0 : it->second;
+        return baked != contentRevision(key);
+    }
+
+    bool VirtualGeometryManager::needsRefresh(PageKey key) const {
+        const auto lod = pageKeyLod(key);
+        if (lod >= SVO_MAX_LODS || !inGrid(pageKeyX(key), pageKeyY(key), pageKeyZ(key))) return false;
+        const auto* record = m_resolution->find(macroIndex(pageKeyX(key), pageKeyY(key), pageKeyZ(key)));
+        if (!record || !record->lod[lod].valid()) return false;
+        return (record->staleMask & (1u << lod)) || changedSinceBake(key);
     }
 
     bool VirtualGeometryManager::isResident(PageKey key) const {
@@ -480,7 +511,8 @@ namespace compute::svo {
 
         const render::ResolutionRecord* record = m_resolution->find(macroIndex(cx, cy, cz));
         if (!record) return false;
-        if (record->state != render::ChunkMeshState::Resident) return false;
+        if (record->state == render::ChunkMeshState::Baking || (record->staleMask & (1u << lod)))
+            return false;
 
         return record->lod[lod].valid();
     }
@@ -492,7 +524,8 @@ namespace compute::svo {
         out.reserve(records.size());
 
         for (const auto& [macroIdx, record] : records) {
-            if (record.state != render::ChunkMeshState::Resident) continue;
+            // A stale run still occupies its slot and remains evictable off screen.
+            if (record.state == render::ChunkMeshState::Baking) continue;
 
             for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod) {
                 if (!record.lod[lod].valid()) continue;
@@ -501,7 +534,7 @@ namespace compute::svo {
                 view.key              = makePageKey((int32_t)record.cx, (int32_t)record.cy,
                                                     (int32_t)record.cz, lod);
                 view.slot             = macroIdx;
-                view.lastVisibleFrame = 0;
+                view.lastVisibleFrame = record.lastUsedTick;
                 view.residentChildren = (lod > 0 && record.lod[lod - 1].valid()) ? 1u : 0u;
 
                 out.push_back(view);
@@ -562,7 +595,10 @@ namespace compute::svo {
         // There are exactly two ways in. Both go through here, both are deduplicated, and
         // a key that meshed to nothing is not asked for again by either of them.
         const auto want = [this](PageKey key, float distSq, bool guaranteed) {
-            if (m_emptyPairs.count(key) != 0) return false;
+            if (m_emptyPairs.count(key) != 0) {
+                if (!changedSinceBake(key)) return false;
+                m_emptyPairs.erase(key);
+            }
 
             // Deduplicated, but a key the vista also names is promoted rather than
             // dropped: whichever asked first, the guarantee is a property of the chunk.
@@ -608,7 +644,7 @@ namespace compute::svo {
         // wanting a unit to how its absence is drawn -- so in seamless mode a run the
         // budget sweep took was reported as a hole every frame and never re-baked.
         m_stats.plugChunks = 0;
-        for (const render::VistaPlugRequest& plug : m_vistaRender.plugs()) {
+        if (m_vistaEnabled) for (const render::VistaPlugRequest& plug : m_vistaRender.plugs()) {
             if (plug.key == kInvalidPageKey) continue;
             if (!bakeableAt(plug.lod)) continue;
 
@@ -628,12 +664,9 @@ namespace compute::svo {
 
         if (!m_pages) return;
 
-        const std::vector<AdditionCandidate>& additions = m_frame.additions();
-
-        const size_t horizon = std::min<size_t>(additions.size(), m_config.maxChunksPerBatch);
-
-        for (size_t i = 0; i < horizon; ++i) {
-            const PageKey key = additions[i].key;
+        // Only Phase 2 matches may fund density, including refresh dependencies.
+        for (const auto& operation : m_frame.batch()) {
+            const PageKey key = operation.addKey;
 
             const uint32_t lod = pageKeyLod(key);
             const int32_t  cx  = pageKeyX(key), cy = pageKeyY(key), cz = pageKeyZ(key);
@@ -643,7 +676,7 @@ namespace compute::svo {
             chunk.lod = lod;
             chunk.cx  = (uint32_t)cx; chunk.cy = (uint32_t)cy; chunk.cz = (uint32_t)cz;
             chunk.macroIdx = macroIndex(cx, cy, cz);
-            chunk.generation = generationOf(chunk.macroIdx);
+            chunk.generation = generationOf(chunk.macroIdx, chunk.lod);
             resolveUnit(chunk);
 
             gatherResidencyNeighbourhood(chunk, m_residencyScratch);
@@ -651,7 +684,9 @@ namespace compute::svo {
             for (const auto& n : m_residencyScratch) {
                 if (!inUnitGrid(lod, n[0], n[1], n[2])) continue;
 
-                const PageKey pageKey = makePageKey(n[0], n[1], n[2], lod);
+                // Legacy mip views sample the fine page's mip chain. Only grouped
+                // cascades have an independent density key.
+                const PageKey pageKey = makePageKey(n[0], n[1], n[2], coarseAt(lod) ? lod : 0u);
                 if (!m_densitySeen.insert(pageKey).second) continue;
 
                 m_densityNeeded.push_back(pageKey);
@@ -721,18 +756,8 @@ namespace compute::svo {
             const BatchChunk& chunk, std::vector<std::array<int32_t, 3>>& out) const {
         out.clear();
 
-        for (int32_t dz = 0; dz <= 1; ++dz) {
-            for (int32_t dy = 0; dy <= 1; ++dy) {
-                for (int32_t dx = 0; dx <= 1; ++dx) {
-                    out.push_back({ (int32_t)chunk.ux + dx, (int32_t)chunk.uy + dy,
-                                    (int32_t)chunk.uz + dz });
-                }
-            }
-        }
-
-        out.push_back({ (int32_t)chunk.ux - 1, (int32_t)chunk.uy,     (int32_t)chunk.uz     });
-        out.push_back({ (int32_t)chunk.ux,     (int32_t)chunk.uy - 1, (int32_t)chunk.uz     });
-        out.push_back({ (int32_t)chunk.ux,     (int32_t)chunk.uy,     (int32_t)chunk.uz - 1 });
+        visitDensityHalo(int32_t(chunk.ux), int32_t(chunk.uy), int32_t(chunk.uz), false,
+                         [&](int32_t x, int32_t y, int32_t z) { out.push_back({x, y, z}); });
     }
 
     bool VirtualGeometryManager::fillResidency(const BatchChunk& chunk) {
@@ -750,7 +775,9 @@ namespace compute::svo {
             const uint32_t unitIdx = unitIndex(lod, n[0], n[1], n[2]);
             ++m_stats.residencyRequests;
 
-            if (!m_densityFilled.insert(makePageKey(n[0], n[1], n[2], lod)).second) continue;
+            const PageKey dependency = makePageKey(n[0], n[1], n[2], coarse ? lod : 0u);
+            if (m_densityPending.count(dependency)) return false;
+            if (!m_densityFilled.insert(dependency).second) continue;
 
             uint32_t page = UINT32_MAX;
             bool refused = false;
@@ -769,10 +796,13 @@ namespace compute::svo {
 
             if (coarse) {
                 const CoarsePager::BatchedCoarseResidency st =
-                    m_coarsePager->makeResidentBatched(lod, unitIdx, page, copy);
+                    m_coarsePager->makeResidentBatched(lod, unitIdx, page, copy, m_stream);
 
                 refused = (st == CoarsePager::BatchedCoarseResidency::ArenaFull
+                        || st == CoarsePager::BatchedCoarseResidency::Pending
                         || st == CoarsePager::BatchedCoarseResidency::Invalid);
+                if (st == CoarsePager::BatchedCoarseResidency::Uploaded)
+                    m_residencyTablesDirty |= 1u << lod;
 
                 if (st == CoarsePager::BatchedCoarseResidency::Deferred && copy.pending()) {
                     m_residencyGrants.push_back({ copy, lod });
@@ -781,10 +811,13 @@ namespace compute::svo {
             } else {
                 const DensityPager::BatchedResidency st = m_pager->makeResidentBatched(
                     n[0], n[1], n[2], page, copy,
-                    DensityPager::ResidencyPurpose::BoundarySample);
+                    DensityPager::ResidencyPurpose::BoundarySample, m_stream);
 
                 refused = (st == DensityPager::BatchedResidency::ArenaFull
+                        || st == DensityPager::BatchedResidency::Pending
                         || st == DensityPager::BatchedResidency::Invalid);
+                if (st == DensityPager::BatchedResidency::Uploaded)
+                    m_residencyTablesDirty |= 1u;
 
                 if (st == DensityPager::BatchedResidency::Deferred && copy.pending()) {
                     m_residencyGrants.push_back({ copy, 0u });
@@ -798,6 +831,7 @@ namespace compute::svo {
             }
 
             if (refused) {
+                m_densityPending.insert(dependency);
                 ++m_stats.residencyRefusals;
                 return false;
             }
@@ -853,7 +887,11 @@ namespace compute::svo {
     void VirtualGeometryManager::dispatchResidencyBatch() {
         const uint32_t pairs = static_cast<uint32_t>(m_residencyGrants.size());
 
-        if (pairs > 0 && m_kCopyPagesBatched && ensureResidencyBatchCapacity(pairs)) {
+        // A withheld mesh can still have issued copies, so even a frame with
+        // no estimate may own the pinned array. Fall back to ordered DtoD if busy.
+        if (pairs > 0 && m_kCopyPagesBatched && m_residencyCopied
+            && cuEventQuery(m_residencyCopied) == CUDA_SUCCESS
+            && ensureResidencyBatchCapacity(pairs)) {
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "P3: residency dispatch");
 
             // ONE ARRAY FOR EVERY CASCADE. A page is 32 KiB whatever cascade it belongs to
@@ -875,6 +913,7 @@ namespace compute::svo {
                                  256, 1, 1,
                                  m_stream,
                                  m_dResidencyPairs, pairs, pageBytes);
+            CUDA_CHECK(cuEventRecord(m_residencyCopied, m_stream));
 
             m_stats.residencyPagesCopied += pairs;
             ++m_stats.residencyDispatches;
@@ -889,25 +928,28 @@ namespace compute::svo {
             m_stats.residencyPagesCopied += pairs;
         }
 
+        if (pairs) {
+            auto* fine = m_pager ? m_pager->toroidalCache() : nullptr;
+            auto* coarse = m_coarsePager ? m_coarsePager->toroidalCache() : nullptr;
+            if (fine) fine->releaseRead(m_stream);
+            if (coarse && coarse != fine) coarse->releaseRead(m_stream);
+        }
         m_residencyGrants.clear();
 
-        // ⚠️ THE COMPOSER RUNS LAST, AND THE ORDER IS NOT A PREFERENCE. It acquires arena
-        // slots of its own, and an acquire can evict a slot granted earlier in this same
-        // batch. If that happened before the copies landed, a copy would write the previous
-        // chunk's density into a slot the page table had already reassigned -- a corruption
-        // the immediate path cannot produce, because there the copy is already done and an
-        // eviction merely wastes it. Dispatching first restores exactly that property.
-        //
-        // Path B and the unbaked world only; a fully baked streamed scene never enters here,
-        // which is what residencyComposed exists to show.
+        // Compose only against planned slots. Revalidate availability at dispatch,
+        // since a layer's bounded RAM cache can have moved since preflight.
         if (m_pager && !m_residencyComposePending.empty()) {
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "P3: residency compose");
 
             for (const std::array<int32_t, 3>& n : m_residencyComposePending) {
                 uint32_t page = UINT32_MAX;
-                m_pager->makeResident(n[0], n[1], n[2], page, m_stream,
-                                      DensityPager::ResidencyMode::NonBlocking,
-                                      DensityPager::ResidencyPurpose::BoundarySample);
+                const auto status = m_pager->makeResident(
+                    n[0], n[1], n[2], page, m_stream, DensityPager::ResidencyPurpose::BoundarySample);
+                if (status == ResidencyStatus::Missing || status == ResidencyStatus::ArenaFull
+                    || status == ResidencyStatus::Invalid) {
+                    m_densityPending.insert(makePageKey(n[0], n[1], n[2], 0));
+                    ++m_stats.residencyRefusals;
+                }
                 ++m_stats.residencyComposed;
             }
             m_residencyComposePending.clear();
@@ -956,6 +998,7 @@ namespace compute::svo {
             m_ping->releaseRun(stale.macroIdx, stale.lod, stale.run.storageTag);
         }
 
+        m_bakedRevisions.erase(op.evictKey);
         noteJournal(op.evictKey, [](BakeJournalEntry& e) { ++e.evicted; });
 
         ++m_stats.chunksEvicted;
@@ -967,6 +1010,9 @@ namespace compute::svo {
         if (ops.empty()) return;
 
         m_densityFilled.clear();
+        m_densityPending.clear();
+        const auto* provider = m_pager ? m_pager->provider() : nullptr;
+        const uint64_t snapshot = provider ? provider->generation() : 0;
         m_residencyGrants.clear();
         m_residencyComposePending.clear();
         m_residencyTablesDirty = 0;
@@ -1017,6 +1063,7 @@ namespace compute::svo {
             if (lod >= SVO_MAX_LODS || !inGrid(cx, cy, cz)) { withhold(op); continue; }
 
             BatchChunk chunk;
+            chunk.match    = op;
             chunk.key      = op.addKey;
             chunk.lod      = lod;
             chunk.cx       = (uint32_t)cx;
@@ -1025,8 +1072,10 @@ namespace compute::svo {
             chunk.macroIdx = macroIndex(cx, cy, cz);
 
             resolveUnit(chunk);
+            chunk.generation = generationOf(chunk.macroIdx, chunk.lod);
+            chunk.contentRevision = contentRevision(chunk.key);
 
-            if (!fillResidency(chunk)) {
+            if (chunk.contentRevision > snapshot || !fillResidency(chunk)) {
                 noteJournal(op.addKey, [](BakeJournalEntry& e) { ++e.residencyRefused; });
                 withhold(op);
                 continue;
@@ -1037,22 +1086,43 @@ namespace compute::svo {
         }
         }
 
-        // EVERY GRANT THE COMMIT LOOP MADE, ISSUED ONCE. Nothing above this line touched
-        // the GPU for residency; this is where a frame's worth of 32 KiB copies becomes one
-        // kernel launch and a frame's worth of page-table uploads becomes one per cascade.
-        // It runs on m_stream, ahead of Phase 4's mesh on the same stream, so no consumer
-        // can observe a page between its table entry and its bytes.
+        // Dispatch deferred toroidal copies and composition on the same stream
+        // as the provider uploads, before the table flip and Phase 4 consumption.
         dispatchResidencyBatch();
 
-        // Unlink every committed victim BEFORE Phase 4 hands any of the additions a mesh
-        // slot. The slot a victim gives up cannot be reissued while a record still names it.
-        {
-            PROFILE_CPU_LANE(core::ProfileLane::MainThread, "P3: evict committed");
-            for (const GeometryOperation& op : m_committed) {
-                if (op.evicts()) evictOne(op);
+        // A provider commit may race a batch. Keep the existing mesh and any
+        // proposed victim until all samples refer to one published revision.
+        const bool changed = provider && provider->generation() != snapshot;
+        if (changed || !m_densityPending.empty()) {
+            size_t keep = 0;
+            for (size_t i = 0; i < m_batch.size(); ++i) {
+                const BatchChunk& chunk = m_batch[i];
+                bool incomplete = changed && contentRevision(chunk.key) != chunk.contentRevision;
+                if (!m_densityPending.empty()) {
+                    // A composition preflight can succeed and the shared RAM sector
+                    // can still leave before dispatch. Withhold all users of that page.
+                    gatherResidencyNeighbourhood(chunk, m_residencyScratch);
+                    const auto lod = coarseAt(chunk.lod) ? chunk.lod : 0u;
+                    for (const auto& n : m_residencyScratch) {
+                        if (m_densityPending.count(makePageKey(n[0], n[1], n[2], lod))) {
+                            incomplete = true;
+                            break;
+                        }
+                    }
+                }
+                if (incomplete) {
+                    withhold(m_committed[i]);
+                    continue;
+                }
+                m_batch[keep] = m_batch[i];
+                m_committed[keep++] = m_committed[i];
             }
+            m_batch.resize(keep);
+            m_committed.resize(keep);
         }
 
+        // Geometry victims remain drawable until the estimate is ready and the
+        // next camera sample confirms the match. Density already has its own plan.
         std::stable_sort(m_batch.begin(), m_batch.end(),
                          [](const BatchChunk& a, const BatchChunk& b) { return a.lod > b.lod; });
 
@@ -1069,6 +1139,7 @@ namespace compute::svo {
         chunkOf(macroIdx, cx, cy, cz);
         if (!inGrid((int32_t)cx, (int32_t)cy, (int32_t)cz)) return;
 
+        m_bakedRevisions.erase(makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, lod));
         noteJournal(makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, lod),
                     [](BakeJournalEntry& e) { ++e.budgetEvicted; });
     }
@@ -1158,31 +1229,23 @@ namespace compute::svo {
         out.pageState       = out.pageStateBefore;
         out.residentBefore  = svoPageIsResident(out.pageStateBefore);
 
-        // FORCED, not opportunistic. A probe that reported "no density" because the arena
-        // was busy would answer a question nobody asked.
-        uint32_t page = UINT32_MAX;
-        if (out.coarse) {
-            if (m_coarsePager) m_coarsePager->makeResident(lod, out.unitIdx, page, m_stream);
-        } else if (m_pager) {
-            m_pager->makeResident(out.anchorCx, out.anchorCy, out.anchorCz, page, m_stream,
-                                  DensityPager::ResidencyMode::Forced,
-                                  DensityPager::ResidencyPurpose::Requested);
+        // Observation cannot grant a slot, promote a ghost, or trigger streaming.
+        out.residentAfter = out.residentBefore;
+        out.pageIndex = out.residentAfter ? out.pageState : UINT32_MAX;
+        if (!out.residentAfter) {
+            out.valid = true;
+            return true;
         }
-        CUDA_CHECK(cuStreamSynchronize(m_stream));
 
-        out.pageState     = stateNow();
-        out.residentAfter = svoPageIsResident(out.pageState);
-        out.pageIndex     = out.residentAfter ? out.pageState : page;
-
-        refreshSampling();
-        const SvoManager::LodSampling& s = m_sampling[lod];
+        const auto s = m_svo->samplingFor(lod);
 
         std::vector<uint8_t> density;
         if (out.residentAfter && s.pool != 0 && s.dim == kCoarsePageDim) {
             density.resize(kCoarsePageBytes);
             const CUdeviceptr src = s.pool
                                   + static_cast<size_t>(out.pageIndex) * kCoarsePageBytes;
-            out.pageRead = (cuMemcpyDtoH(density.data(), src, kCoarsePageBytes) == CUDA_SUCCESS);
+            out.pageRead = cuMemcpyDtoHAsync(density.data(), src, kCoarsePageBytes, m_stream)
+                               == CUDA_SUCCESS && cuStreamSynchronize(m_stream) == CUDA_SUCCESS;
         }
 
         if (out.pageRead) {
@@ -1321,7 +1384,13 @@ namespace compute::svo {
 
     void VirtualGeometryManager::flipTables() {
         if (meshEnabled()) m_ping->publishTable(m_stream);
-        if (m_svo) m_svo->flipPageTables(m_stream);
+        if (m_svo) {
+            m_svo->flipPageTables(m_stream);
+            // Resolve the new front and its parent pointers before Phase 4 reads it.
+            m_svo->refreshParentChains(m_stream);
+            for (uint32_t lod = 0; lod < SVO_MAX_LODS; ++lod)
+                m_sampling[lod] = m_svo->samplingFor(lod);
+        }
     }
 
     void VirtualGeometryManager::dispatchEstimate() {
@@ -1333,9 +1402,8 @@ namespace compute::svo {
         // ⚠️ BEFORE THE LAUNCH, NOT BEFORE THE MESH. This used to sit in "Issue mesh waves",
         // which runs AFTER the estimate -- fine while only the mesh quartet read the table,
         // and a silent corruption the moment the estimate started reading it too: it would
-        // have sized the arena against whatever the table held last. m_sampling does not
-        // change between here and the mesh (refreshSampling runs on config and setup, not
-        // per frame), so one upload a batch still serves both.
+        // have sized the arena against whatever the table held last. The sampling
+        // views were resolved immediately after this frame’s table flip.
         uploadLodSampling();
 
         {
@@ -1403,16 +1471,6 @@ namespace compute::svo {
                                          entries * sizeof(uint32_t), m_stream));
             CUDA_CHECK(cuEventRecord(m_estimateDone, m_stream));
         }
-    }
-
-    void VirtualGeometryManager::waitForEstimate() {
-        if (m_batch.empty()) return;
-
-        const auto start = std::chrono::steady_clock::now();
-        CUDA_CHECK(cuEventSynchronize(m_estimateDone));
-        m_stats.estimateWaitMicros = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - start).count());
     }
 
     void VirtualGeometryManager::uploadLodSampling() {
@@ -1504,26 +1562,40 @@ namespace compute::svo {
             dispatchEstimate();
         }
 
-        // The one place the frame loop DOES wait on the device. It is measured as a CPU
-        // scope rather than hidden, because "the estimate has not landed" and "the estimate
-        // is slow" are different findings and the bar is the only thing that separates them.
-        {
-            PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Wait: estimate");
-            waitForEstimate();
-        }
+        // This batch retains the sampling table and its pinned request/count
+        // storage until a later update observes the event. No new residency
+        // writes or page-table flips may overtake the continuation.
+        m_estimateInFlight = true;
+    }
 
-        const uint32_t entries = static_cast<uint32_t>(m_batch.size());
-
-        for (uint32_t i = 0; i < entries; ++i) {
+    void VirtualGeometryManager::finishEstimate() {
+        // Consume counts by original index before compacting the surviving
+        // entries. A moving camera may have dropped the addition or regained
+        // its intended victim. A provider commit can supersede individual halos.
+        size_t keep = 0;
+        for (size_t i = 0; i < m_batch.size(); ++i) {
             BatchChunk& chunk = m_batch[i];
+            if (!estimateStillWanted(chunk.match, m_neededSeen,
+                                     chunk.generation, generationOf(chunk.macroIdx, chunk.lod),
+                                     chunk.contentRevision, contentRevision(chunk.key))) {
+                if (chunk.match.evicts()) ++m_stats.evictionsWithheld;
+                ++m_stats.estimateDiscardedChunks;
+                continue;
+            }
+
             chunk.cells    = std::min(m_hostCells[i], m_config.maxCellsPerChunk);
             chunk.vertices = m_hostVertices[i];
-
-            if (chunk.vertices == 0) continue;
-
-            chunk.pending = m_ping->appendMesh(chunk.macroIdx, chunk.lod, chunk.vertices);
-            if (!chunk.pending.valid()) ++m_stats.allocFailures;
+            if (chunk.vertices) {
+                if (chunk.match.evicts()) evictOne(chunk.match);
+                chunk.pending = m_ping->appendMesh(chunk.macroIdx, chunk.lod, chunk.vertices);
+                if (!chunk.pending.valid()) ++m_stats.allocFailures;
+            }
+            if (keep != i) m_batch[keep] = chunk;
+            ++keep;
         }
+        m_batch.resize(keep);
+        if (!keep) return;
+        const uint32_t entries = static_cast<uint32_t>(keep);
 
         // ONE extract, ONE count, ONE scan and ONE generate for the whole batch. Every chunk
         // owns a half-open slice of the shared cell arena sized by the estimate that has just
@@ -1711,6 +1783,8 @@ namespace compute::svo {
                 continue;
             }
 
+            if (chunk.contentRevision) m_bakedRevisions[chunk.key] = chunk.contentRevision;
+            else m_bakedRevisions.erase(chunk.key);
             it->second.lodMask |= bit;
             it->second.lod[chunk.lod] = published;
             if (chunk.plugged) it->second.fallbackMask |= bit;
@@ -1756,14 +1830,37 @@ namespace compute::svo {
 
         const auto tickStart = std::chrono::steady_clock::now();
 
+        uint64_t continuationMicros = 0;
+        if (m_estimateInFlight) {
+            const CUresult state = cuEventQuery(m_estimateDone);
+            if (state != CUDA_SUCCESS) {
+                if (state != CUDA_ERROR_NOT_READY) CUDA_CHECK(state);
+                // One bounded batch in flight. Preserve the previous front and
+                // avoid writing either the pinned block or sampled pages.
+                ++m_stats.estimateDeferredFrames;
+                m_stats.updateCpuMicros = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - tickStart).count());
+                m_gpuProfiler.endFrame();
+                return;
+            }
+        }
         m_ping->beginFrame();
+        if (m_estimateInFlight) {
+            PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Phase 4: finish estimate");
+            m_estimateInFlight = false;
+            buildNeeded();
+            finishEstimate();
+            continuationMicros = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - tickStart).count());
+        }
 
         const auto phase1Start = std::chrono::steady_clock::now();
         {
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Phase 1: build queues");
             buildNeeded();
             m_frame.phase1(m_needed, *this);
-            buildDensityNeeded();
         }
         m_stats.phase1CpuMicros = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1774,6 +1871,7 @@ namespace compute::svo {
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Phase 2: zip the batch");
             collectFreeSlots();
             m_frame.phase2(m_freeSlots, m_config.maxChunksPerBatch);
+            buildDensityNeeded();
         }
         m_stats.phase2CpuMicros = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1793,7 +1891,7 @@ namespace compute::svo {
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Phase 4: mesh");
             m_frame.phase4(*this);
         }
-        m_stats.phase4CpuMicros = static_cast<uint64_t>(
+        m_stats.phase4CpuMicros = continuationMicros + static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - phase4Start).count());
 
@@ -1989,7 +2087,9 @@ namespace compute::svo {
 
         for (uint32_t guard = 0; guard < 4096; ++guard) {
             update();
-            if (m_stats.matched == 0) break;
+            // Explicit tools/tests drain only. Normal updates never wait.
+            if (m_estimateInFlight) CUDA_CHECK(cuEventSynchronize(m_estimateDone));
+            else if (m_stats.matched == 0) break;
         }
 
         cuStreamSynchronize(m_stream);

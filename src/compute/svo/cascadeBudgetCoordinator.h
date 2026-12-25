@@ -83,6 +83,7 @@ namespace compute::svo {
         uint64_t denials[SVO_MAX_LODS]  = { 0 };
 
         uint64_t hits = 0;
+        uint64_t temperatureUpdates = 0;
 
         uint64_t evictions[SVO_MAX_LODS] = { 0 };
 

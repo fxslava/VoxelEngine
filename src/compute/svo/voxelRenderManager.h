@@ -79,6 +79,8 @@ namespace compute::render {
         void destroy();
 
         void clearAll(CUstream stream);
+        bool suspendGrid();
+        bool resumeGrid();
 
         void extractRenderData(const core::camera& camera, CUstream stream, const VoxelRenderExtractionConfig& config = {});
 
@@ -199,7 +201,7 @@ namespace compute::render {
         // density out, which is the only way to tell a mesher that failed from a cascade
         // whose samples the surface passes between.
         //
-        // Not const, and not free: it forces residency and synchronises.
+        // Diagnostic readback synchronizes the geometry stream for resident units only.
         bool probeUnit(uint32_t lod, int32_t gx, int32_t gy, int32_t gz,
                        svo::UnitDensityProbe& out);
 

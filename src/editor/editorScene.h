@@ -3,6 +3,8 @@
 
 #include <DirectXMath.h>
 #include <entt/entt.hpp>
+#include <atomic>
+#include <filesystem>
 #include <functional>
 #include <future>
 #include <memory>
@@ -107,6 +109,17 @@ namespace editor {
 
         bool hasPendingAssets() const;
 
+
+        // Capture runs on the scene owner. File workers only receive immutable
+        // source references or a private candidate registry.
+        using LayerWriter = std::function<bool(const std::filesystem::path&)>;
+        using CaptureLayers = std::function<LayerWriter(const entt::registry&)>;
+        using LoadLayers = std::function<bool(entt::registry&, const std::filesystem::path&)>;
+        void setLayerSaveHook(CaptureLayers hook) { captureLayers = std::move(hook); }
+        void setLayerLoadHook(LoadLayers hook) { loadLayers = std::move(hook); }
+
+        void setPrepareEditsHook(std::function<bool()> hook) { prepareEdits = std::move(hook); }
+
         void setPreSaveHook(std::function<void(entt::registry&)> hook) {
             preSave = std::move(hook);
         }
@@ -122,14 +135,13 @@ namespace editor {
         bool saveToFile(const std::string& path);
         bool loadFromFile(const std::string& path);
 
-#ifdef VOXEL_DX12_ONLY
-        // Scene file IO never shares the live registry with a worker. Open swaps
-        // a validated registry. Save writes a private snapshot of the bounded AST.
+        // Synchronous wrappers and menu actions share one transaction path.
         bool fileBusy() const { return fileTask.valid(); }
         void beginOpen(const std::string& path);
         void beginSave(const std::string& path);
         bool pollFileTask(); // true only when a new scene replaced the old one
-#endif
+        void finishFileTask(); // join at shutdown before releasing backend resources
+        void cancelFileTask();
         bool canAddNodes(unsigned count, bool primitive) const;
         const std::string& diagnostic() const { return message; }
         void dismissDiagnostic() { message.clear(); }
@@ -152,16 +164,20 @@ namespace editor {
         void requestReferencedAssets();
         void finishLoad(const std::string& path);
 
-#ifdef VOXEL_DX12_ONLY
         struct FileResult {
             std::string path;
             std::string error;
             std::unique_ptr<entt::registry> loaded;
         };
-        static FileResult readProcedural(const std::string& path);
+        static FileResult readProcedural(const std::string& path, const LoadLayers& layers,
+                                         const std::atomic<bool>& cancel);
+        bool acceptResult(FileResult result);
+        CaptureLayers captureLayers;
+        LoadLayers loadLayers;
+        std::shared_ptr<std::atomic<bool>> cancelFile;
+        uint64_t fileGeneration = 0;
         std::future<FileResult> fileTask;
         uint64_t fileSerial = 0;
-#endif
         uint64_t editSerial = 0;
         std::string message;
 
@@ -174,6 +190,7 @@ namespace editor {
 
         std::unique_ptr<compute::svo::CsgTree> csgTreeState;
 
+        std::function<bool()> prepareEdits;
         std::function<void(entt::registry&)> preSave;
 
         std::string scenePath;

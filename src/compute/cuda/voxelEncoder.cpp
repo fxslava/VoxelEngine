@@ -100,7 +100,6 @@ void VoxelEncoder::uploadDataForTest(CUdeviceptr , const std::vector<std::vector
     CUDA_CHECK(cuMemcpyHtoDAsync(d_inSeedOffsets, seed_offsets.data(), chunkCount * sizeof(uint32_t), m_activeStream));
 
     cuStreamSynchronize(m_activeStream);
-    cuStreamSynchronize(0);
 }
 
 bool VoxelEncoder::generateSeedsOnGpu(CUdeviceptr d_inputDensities, uint32_t chunkCount) {
@@ -206,9 +205,9 @@ uint32_t VoxelEncoder::getCclFallbackCount(uint32_t chunkCount) {
 uint32_t VoxelEncoder::sumCounters(CUdeviceptr d_counters, uint32_t chunkCount) {
     if (!d_counters || chunkCount == 0) return 0;
 
-    cuStreamSynchronize(m_activeStream);
     std::vector<uint32_t> host(chunkCount, 0);
-    cuMemcpyDtoH(host.data(), d_counters, chunkCount * sizeof(uint32_t));
+    CUDA_CHECK(cuMemcpyDtoHAsync(host.data(), d_counters, chunkCount * sizeof(uint32_t), m_activeStream));
+    CUDA_CHECK(cuStreamSynchronize(m_activeStream));
 
     uint32_t total = 0;
     for (uint32_t v : host) total += v;
@@ -268,9 +267,9 @@ void VoxelEncoder::compressBatchForTest(
 }
 
 uint32_t VoxelEncoder::getCompressedSizeBytes() {
-    cuStreamSynchronize(m_activeStream);
-    VoxelBitstreamHeader h_header;
-    cuMemcpyDtoH(&h_header, d_bitstreamBuffer, sizeof(VoxelBitstreamHeader));
+    VoxelBitstreamHeader h_header{};
+    issueHeaderReadbackAsync(&h_header, m_activeStream);
+    CUDA_CHECK(cuStreamSynchronize(m_activeStream));
     return h_header.totalSizeBytes;
 }
 

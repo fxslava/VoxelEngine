@@ -25,7 +25,8 @@ namespace compute::svo {
 
         bool isReady() const { return m_cuda != nullptr && m_svo != nullptr; }
 
-        uint32_t blendChunk(const ChunkRef& ref, uint32_t pageIndex, CUstream stream);
+        // False withholds the whole output until every contribution can decode.
+        bool blendChunk(const ChunkRef& ref, uint32_t pageIndex, CUstream stream, uint32_t& blended);
 
         void compositeLayers(const std::vector<ChunkRef>& chunks,
                              const std::vector<RockChunkParams>& params,

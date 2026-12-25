@@ -1,7 +1,6 @@
 #pragma once
 
 #include "compute/cuda/voxelDecoder.h"
-#include "compute/cuda/voxelEncoder.h"
 #include "compute/cudaManager.h"
 #include "compute/svo/bitstreamStore.h"
 #include "compute/svo/cascadePageOwner.h"
@@ -9,6 +8,7 @@
 #include "compute/svo/coordinatorResidency.h"
 #include "compute/svo/gpuBitstreamCache.h"
 #include "compute/svo/rockContracts.h"
+#include "compute/svo/renderPageUploads.h"
 #include "compute/svo/sectorBitstreamStore.h"
 #include "compute/svo/sectorCodec.h"
 #include "compute/svo/voxelLayerCache.h"
@@ -21,6 +21,7 @@
 #include <vector>
 
 namespace compute::svo {
+    class VoxelLayerRegistry;
     class HostBitstreamStore final : public IBitstreamStore {
     public:
         void put(uint32_t macroIdx, const uint8_t* data, size_t bytes) override;
@@ -73,7 +74,6 @@ namespace compute::svo {
 
         uint64_t sectorPartials = 0;
 
-        uint64_t forcedEvictions = 0;
         size_t   storedBytes = 0;
 
         uint64_t boundarySampleFaults = 0;
@@ -128,11 +128,12 @@ namespace compute::svo {
 
         bool allowsDiscard() const { return static_cast<bool>(m_regenerate); }
 
-        enum class ResidencyMode : uint8_t {
-            NonBlocking,
-
-            Forced
-        };
+        void setLayerRegistry(VoxelLayerRegistry* layers) { m_layers = layers; }
+        // A live procedural base or overlapping layers require ordered composition.
+        void setProceduralCoverage(std::function<bool()> fn) { m_hasProcedural = std::move(fn); }
+        void setProvider(VoxelDataProvider* provider) { m_provider = provider; }
+        VoxelDataProvider* provider() const { return m_provider; }
+        const RenderUploadStats& uploadStats() const { return m_uploads.stats(); }
 
         enum class ResidencyPurpose : uint8_t {
             Requested = 0,
@@ -141,22 +142,20 @@ namespace compute::svo {
 
         ResidencyStatus makeResident(int32_t cx, int32_t cy, int32_t cz,
                                      uint32_t& outPageIndex, CUstream stream,
-                                     ResidencyMode mode = ResidencyMode::NonBlocking,
                                      ResidencyPurpose purpose = ResidencyPurpose::Requested);
 
         // ---- THE DEFERRED FORM, FOR A CALLER WITH HUNDREDS OF THEM --------------------
         //
         // Identical bookkeeping to makeResident() on the streamed path -- the same arena
         // acquire, the same eviction accounting, the same page-table write and the same
-        // announce -- with exactly two things HELD BACK: the 32 KiB VRAM-to-VRAM copy and
-        // the page-table upload. It takes no CUstream because it issues nothing.
-        //
+        // announce. A provider upload uses the explicit consumer stream. Toroidal copies
+        // remain deferred, with one table flush per affected cascade.
+
         // ⚠️ THE PAGE IS NOT READABLE WHEN THIS RETURNS. The caller owes the returned copy
         // to copy_pages_batched_kernel and owes SvoManager a flushTableToGPU, in that order
         // and on the stream the consumer will read from, before anything samples the page.
         // VirtualGeometryManager::dispatchResidencyBatch() is the one caller and it does
-        // both; makeResident() above remains the immediate form for everyone else --
-        // probeUnit() in particular, which synchronises and reads the page straight back.
+        // both. The immediate form remains available for standalone visibility consumers.
         //
         // Why this exists: the streamed pagers decode nothing, so a grant IS a copy and a
         // table write. Issuing them one at a time spends a driver launch and a page-table
@@ -178,6 +177,8 @@ namespace compute::svo {
             // stream. The caller must fall back to makeResident() for this chunk; batching
             // cannot swallow a CSG evaluation.
             NeedsComposer,
+            Uploaded, // provider upload already ordered on the consumer stream
+            Pending,  // authoritative bytes unavailable, withhold this mesh
 
             ArenaFull,
             Invalid,
@@ -187,7 +188,8 @@ namespace compute::svo {
                                              uint32_t& outPageIndex,
                                              DeferredPageCopy& outCopy,
                                              ResidencyPurpose purpose
-                                                 = ResidencyPurpose::Requested);
+                                                 = ResidencyPurpose::Requested,
+                                             CUstream consumer = nullptr);
 
         bool slotIsGhostNeighbour(uint32_t slot) const {
             return slot < m_slotOwesAnnounce.size() && m_slotOwesAnnounce[slot] != 0;
@@ -220,9 +222,6 @@ namespace compute::svo {
         const std::vector<uint32_t>& lastVisiblePacked() const { return m_lastVisiblePacked; }
 
         DensityInvalidation invalidateChunk(int32_t cx, int32_t cy, int32_t cz);
-
-        bool writeDurableChunk(int32_t cx, int32_t cy, int32_t cz, uint32_t pageIndex,
-                               CUstream stream);
 
         void update(CUstream stream);
 
@@ -263,11 +262,6 @@ namespace compute::svo {
         // so they are read through rather than mirrored into DensityPagerStats where the
         // two could drift.
         const SectorDecoder& decoder() const { return m_decoder; }
-
-        bool encodeSectorNow(const SectorEncodeRequest& request, CUstream stream,
-                             SectorBitstreamStore* destination = nullptr);
-
-        const SectorEncoder& sectorEncoder() const { return m_encoder; }
 
         uint32_t pageForSlot(uint32_t slot) const {
             return slot < m_arena.config().slotCount ? slot : UINT32_MAX;
@@ -320,17 +314,6 @@ namespace compute::svo {
             return cx >= 0 && cy >= 0 && cz >= 0 &&
                    cx < (int32_t)m_gridX && cy < (int32_t)m_gridY && cz < (int32_t)m_gridZ;
         }
-        void macroToCoord(uint32_t macroIdx, int32_t& cx, int32_t& cy, int32_t& cz) const;
-
-        uint32_t sectorKeyOfChunk(uint32_t macroIdx) const {
-            return m_sectorSpace ? m_sectorSpace->keyFor(0, macroIdx)
-                                 : makeSectorKey(0, macroIdx & (kMaxSectorsPerCascade - 1u));
-        }
-
-        uint32_t slotOfChunk(uint32_t macroIdx) const {
-            return m_sectorSpace ? m_sectorSpace->slotFor(0, macroIdx) : 0u;
-        }
-
         // The O(1) half of makeResident(): the window lookup and the copy. Returns Missing
         // when the window does not hold the chunk, and never does any work to change that.
         ResidencyStatus makeResidentStreamed(int32_t cx, int32_t cy, int32_t cz,
@@ -341,11 +324,6 @@ namespace compute::svo {
         // a cleared page if none of them has anything. Reached only when the window cannot
         // answer AND is not authoritative here.
         //
-        // ⚠️ IT ALWAYS TAKES A SLOT, and that is the contract rather than an oversight.
-        // `Cleared` -- a zeroed page nobody filled -- is how an edit gets somewhere to be
-        // written, so a pager with no regenerator and no bitstream must still hand one
-        // back. Gating that on "is there anything to put in it" makes an empty chunk
-        // unwritable; DensityPagerTest asserts the whole set of allowed answers here.
         ResidencyStatus makeResidentComposed(int32_t cx, int32_t cy, int32_t cz,
                                              uint32_t macroIdx, uint32_t& outPageIndex,
                                              CUstream stream, ResidencyPurpose purpose);
@@ -355,6 +333,17 @@ namespace compute::svo {
         bool faultInSector(uint32_t macroIdx, uint32_t slot, uint32_t pageIndex,
                            CUstream stream);
 
+        ResidencyStatus uploadEdit(int32_t cx, int32_t cy, int32_t cz,
+                                    uint32_t& page, CUstream stream, ResidencyPurpose purpose,
+                                    uint64_t revision, bool batched);
+        bool needsComposition(int32_t x, int32_t y, int32_t z) const;
+        bool layersReady(int32_t x, int32_t y, int32_t z);
+        VoxelLayerRegistry* m_layers = nullptr;
+        std::function<bool()> m_hasProcedural;
+        VoxelDataProvider* m_provider = nullptr;
+        RenderPageUploads m_uploads;
+        std::vector<uint64_t> m_slotRevision;
+        std::vector<uint8_t> m_stale;
         Regenerator m_regenerate;
 
         void regenerateMips(uint32_t macroIdx, uint32_t pageIndex, CUstream stream);
@@ -369,7 +358,6 @@ namespace compute::svo {
         CudaManager* m_cuda = nullptr;
         SvoManager*  m_svo  = nullptr;
 
-        SectorEncoder m_encoder;
         SectorDecoder m_decoder;
 
         DensityArena m_arena;
@@ -397,10 +385,6 @@ namespace compute::svo {
 
         CUdeviceptr m_dMipChunk = 0;
         std::vector<RockChunkParams> m_mipParams;
-
-        std::vector<uint32_t> m_faultSlots;
-        std::vector<uint32_t> m_faultPages;
-        std::vector<uint32_t> m_faultMacros;
 
         uint32_t m_gridX = 0, m_gridY = 0, m_gridZ = 0;
 

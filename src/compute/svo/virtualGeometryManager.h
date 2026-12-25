@@ -101,9 +101,7 @@ namespace compute::svo {
         bool     residentBefore = false;
         bool     residentAfter  = false;
 
-        // What the page table held BEFORE the probe forced anything. Under a replay this
-        // is the cache the recorded flight left behind, which is the state a bug has to be
-        // reproduced in; pageState below is what forcing residency turned it into.
+        // Before/after retained for diagnostic clients. A probe cannot change residency.
         uint32_t pageStateBefore = 0;
         uint32_t pageState = 0;
         uint32_t pageIndex = UINT32_MAX;
@@ -224,7 +222,9 @@ namespace compute::svo {
 
         uint64_t updateCpuMicros     = 0;
         uint64_t updateCpuMicrosPeak = 0;
-        uint64_t estimateWaitMicros  = 0;
+        uint64_t estimateWaitMicros  = 0; // retained for telemetry compatibility
+        uint64_t estimateDeferredFrames = 0;
+        uint64_t estimateDiscardedChunks = 0;
 
         uint64_t phase1CpuMicros = 0;
         uint64_t phase2CpuMicros = 0;
@@ -300,7 +300,12 @@ namespace compute::svo {
         void setViewerPosition(float x, float y, float z) {
             m_viewerX = x; m_viewerY = y; m_viewerZ = z;
             m_hasViewer = true;
+            m_vista.setProvider(m_pager ? m_pager->provider() : nullptr);
+            int32_t ox = 0, oy = 0, oz = 0, nx = 0, ny = 0, nz = 0;
+            const bool known = m_vista.cameraChunk(ox, oy, oz);
             m_vista.update(x, y, z);
+            if (known && m_vista.cameraChunk(nx, ny, nz) && (ox != nx || oy != ny || oz != nz))
+                m_vistaRender.clear();
         }
 
         void setPageManager(GlobalPageManager* pages) { m_pages = pages; }
@@ -308,6 +313,7 @@ namespace compute::svo {
 
         void setDensityPager(DensityPager* pager) {
             m_pager = pager;
+            m_vista.setProvider(pager ? pager->provider() : nullptr);
             if (pager && !m_pages) m_pages = pager->pageManager();
         }
         DensityPager* densityPager() const { return m_pager; }
@@ -367,12 +373,16 @@ namespace compute::svo {
         // Debug isolation. With feedback off the vista is the only thing driving the
         // cache, which is what makes the shells' rotation invariance and their empty-space
         // culling visible rather than merely asserted.
-        void setFeedbackEnabled(bool enabled) { m_feedbackEnabled = enabled; }
+        void setFeedbackEnabled(bool enabled) {
+            m_feedbackEnabled = enabled;
+            if (!enabled) m_visibleScratch.clear();
+        }
         bool feedbackEnabled() const { return m_feedbackEnabled; }
 
         void setVistaEnabled(bool enabled) {
             if (m_vistaEnabled == enabled) return;
             m_vistaEnabled = enabled;
+            m_vistaRender.clear();
             m_vista.invalidate();
         }
         bool vistaEnabled() const { return m_vistaEnabled; }
@@ -382,6 +392,8 @@ namespace compute::svo {
         void invalidateChunk(int32_t cx, int32_t cy, int32_t cz);
 
         void invalidateAll();
+        // Lifecycle only, after the world owner has drained the previous scene.
+        void resetWorld();
 
         void update();
 
@@ -403,11 +415,7 @@ namespace compute::svo {
         // while `traceHoles` is on, because the batch outcomes are accumulated there.
         void fillTrace(GeometryTraceFrame& out) const;
 
-        // Hands ONE unit to the mesher, in isolation, and reads its density back.
-        //
-        // Forces the page resident first, on the geometry stream, so the answer is about
-        // the CSG rather than about what the streamer happened to have paged in. Debug
-        // only: it allocates, launches and synchronises inline.
+        // Debug-only readback. An absent unit reports missing without a fault.
         bool probeUnit(uint32_t lod, int32_t ux, int32_t uy, int32_t uz,
                        UnitDensityProbe& out);
 
@@ -423,6 +431,7 @@ namespace compute::svo {
         const VirtualGeometryStats& stats() const { return m_stats; }
 
         bool isResident(PageKey key) const override;
+        bool needsRefresh(PageKey key) const override;
 
         void collectResidentPages(std::vector<ResidentPageView>& out) const override;
 
@@ -452,11 +461,17 @@ namespace compute::svo {
             // stamping the publish-time generation would file "measured empty" against
             // content the estimate never saw.
             uint64_t generation = 0;
+            uint64_t contentRevision = 0;
 
+            GeometryOperation match;
             render::PendingMesh pending;
         };
 
         void buildNeeded();
+        uint64_t contentRevision(PageKey key) const;
+        bool changedSinceBake(PageKey key) const;
+        std::unordered_map<PageKey, uint64_t> m_bakedRevisions;
+        std::unordered_set<PageKey> m_densityPending;
 
         void collectFreeSlots();
 
@@ -466,7 +481,7 @@ namespace compute::svo {
 
         void dispatchEstimate();
 
-        void waitForEstimate();
+        void finishEstimate();
 
         // Meshes everything currently packed into the cell arena and empties it. Called once
         // per batch in the common case, and again per wave whenever a batch's estimates do
@@ -511,7 +526,7 @@ namespace compute::svo {
         // dispatch runs at the end of applyOperations(), on m_stream, which is the same
         // stream Phase 4 meshes on and is ordered ahead of it -- so no consumer can observe
         // the gap. Anything that wants to read a page SOONER than that must use the
-        // immediate makeResident() instead; probeUnit() does exactly that.
+        // immediate makeResident() instead. Diagnostic probes only inspect current slots.
         // THE HALO gatherResidencyNeighbourhood() ASKS FOR: the 2x2x2 corner block plus the
         // three low faces. It sizes the batch's worst case, so it is spelled once here and
         // the gather is asserted against it rather than the two drifting apart.
@@ -540,7 +555,6 @@ namespace compute::svo {
 
         void expandHalo(int32_t cx, int32_t cy, int32_t cz);
 
-        void forgetEmptyPairs(uint32_t macroIdx);
 
     public:
         // A chunk's content version. It advances every time the chunk is invalidated, and
@@ -549,18 +563,14 @@ namespace compute::svo {
         //
         // Sparse on purpose: only chunks that have actually been invalidated carry an
         // entry, and the epoch covers invalidateAll() without touching 300k of them.
-        uint64_t generationOf(uint32_t macroIdx) const {
-            const auto it = m_chunkGeneration.find(macroIdx);
+        uint64_t generationOf(uint32_t macroIdx, uint32_t lod = 0) const {
+            const auto it = m_chunkGeneration.find((uint64_t(lod) << 32) | macroIdx);
             const uint64_t own = (it == m_chunkGeneration.end()) ? 0ull : it->second;
             return own > m_generationEpoch ? own : m_generationEpoch;
         }
 
     private:
-        void bumpGeneration(uint32_t macroIdx) {
-            m_chunkGeneration[macroIdx] = ++m_generationCounter;
-        }
-
-        std::unordered_map<uint32_t, uint64_t> m_chunkGeneration;
+        std::unordered_map<uint64_t, uint64_t> m_chunkGeneration;
         uint64_t m_generationCounter = 0;
         uint64_t m_generationEpoch   = 0;
 
@@ -647,7 +657,9 @@ namespace compute::svo {
         std::unordered_set<PageKey> m_neededSeen;
 
         CUstream m_stream = nullptr;
+        CUevent  m_residencyCopied = nullptr;
         CUevent  m_estimateDone = nullptr;
+        bool     m_estimateInFlight = false;
 
         // The GPU Compute lane's zones, on THIS stream. It lives here rather than beside
         // the frame loop because the geometry stream is the one the mesher runs on, and a

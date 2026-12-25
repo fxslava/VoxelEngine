@@ -1,4 +1,6 @@
 #include "compute/svo/densityPager.h"
+#include "compute/streaming/windowLayerSource.h"
+#include "compute/svo/voxelLayer.h"
 #include "core/profiler.h"
 
 #include "compute/streaming/packetContainer.h"
@@ -45,6 +47,7 @@ bool DensityPager::initialize(CudaManager* cuda, SvoManager* svo,
     m_cuda = cuda;
     m_svo  = svo;
     m_store = store ? store : &m_ownedStore;
+    m_stats = {};
 
     m_gridX = svo->getGridX();
     m_gridY = svo->getGridY();
@@ -100,11 +103,7 @@ bool DensityPager::initialize(CudaManager* cuda, SvoManager* svo,
                   "falling back to the arena's own LRU");
     }
 
-    if (!m_encoder.initialize(cuda)) {
-        LOG_ERROR("[DensityPager] SectorEncoder init failed");
-        return false;
-    }
-    if (!m_decoder.initialize(cuda)) {
+    if (!m_decoder.initialize(cuda, compute::svo::SectorDecoder::Pressure::Defer)) {
         LOG_ERROR("[DensityPager] SectorDecoder init failed");
         return false;
     }
@@ -114,9 +113,12 @@ bool DensityPager::initialize(CudaManager* cuda, SvoManager* svo,
     CUDA_CHECK(cuMemAlloc(&m_dMipChunk, sizeof(RockChunkParams) * kPagesPerSector));
     m_mipParams.reserve(kPagesPerSector);
 
-    m_faultSlots.reserve(kPagesPerSector);
-    m_faultPages.reserve(kPagesPerSector);
-    m_faultMacros.reserve(kPagesPerSector);
+    m_slotRevision.assign(m_arena.config().slotCount, 0);
+    m_stale.assign(m_arena.config().slotCount, 0);
+    if (!m_uploads.initialize()) {
+        LOG_ERROR("[DensityPager] provider staging allocation failed");
+        return false;
+    }
 
     LOG_INFO("[DensityPager] Ready: {} arena slots ({:.1f} MiB of density) against one "
              "unpartitioned pool. The cache holds no truth -- every slot is derived output and "
@@ -127,13 +129,15 @@ bool DensityPager::initialize(CudaManager* cuda, SvoManager* svo,
 }
 
 void DensityPager::destroy() {
-    if (m_cuda && m_cuda->isAvailable()) {
-        CUDA_CHECK(cuCtxSynchronize());
-    }
+    m_uploads.destroy();
+    m_provider = nullptr;
+    m_layers = nullptr;
+    m_hasProcedural = {};
+    m_slotRevision.clear();
+    m_stale.clear();
 
     if (m_dMipChunk)  { cuMemFree(m_dMipChunk);  m_dMipChunk  = 0; }
 
-    m_encoder.destroy();
     m_decoder.destroy();
     m_arena.reset();
     m_slotOwesAnnounce.clear();
@@ -149,22 +153,22 @@ void DensityPager::destroy() {
     m_store = nullptr;
 }
 
-void DensityPager::macroToCoord(uint32_t macroIdx, int32_t& cx, int32_t& cy, int32_t& cz) const {
-    const uint32_t perLayer = m_gridX * m_gridZ;
-    cy = static_cast<int32_t>(macroIdx / perLayer);
-    const uint32_t rem = macroIdx % perLayer;
-    cz = static_cast<int32_t>(rem / m_gridX);
-    cx = static_cast<int32_t>(rem % m_gridX);
+bool DensityPager::needsComposition(int32_t x, int32_t y, int32_t z) const {
+    if (!m_layers || !m_layers->anyCovers(x, y, z)) return false;
+    const auto* cube = streamed() ? m_toroidal->cube(0) : nullptr;
+    return !cube || !cube->covers(x, y, z)
+        || !streaming::windowLayerSource(m_layers->layers(), 0, x / kSectorEdge,
+                                         y / kSectorEdge, z / kSectorEdge)
+        || (m_hasProcedural && m_hasProcedural());
+}
+
+bool DensityPager::layersReady(int32_t x, int32_t y, int32_t z) {
+    return !m_layers || m_layers->requestLayersFor(x, y, z, macroIndex(x, y, z));
 }
 
 ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
                                            uint32_t& outPageIndex, CUstream stream,
-                                           ResidencyMode mode, ResidencyPurpose purpose) {
-    // Forced is a debug affordance (probeUnit) that predates the window and never meant
-    // anything to the composer either; it is kept in the signature so probeUnit still
-    // reads as intent.
-    (void)mode;
-
+                                           ResidencyPurpose purpose) {
     outPageIndex = UINT32_MAX;
     if (!m_cuda || !inGrid(cx, cy, cz)) return ResidencyStatus::Invalid;
 
@@ -172,11 +176,15 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
 
     PROFILE_CPU("pager: makeResident");
 
+    const uint64_t revision = m_provider ? m_provider->revision({0, cx, cy, cz}) : 0;
+    if (revision) return uploadEdit(cx, cy, cz, outPageIndex, stream, purpose, revision, false);
+
+
     // THE WINDOW FIRST, AND ON A HIT NOTHING ELSE RUNS. It answers Missing rather than
     // falling through when the chunk is inside a baked footprint -- there the read is in
     // flight and a hole is the honest answer; rebuilding from CSG would be correct and
     // would put the cost this shift deleted straight back into the frame.
-    if (streamed()) {
+    if (streamed() && !needsComposition(cx, cy, cz)) {
         const ResidencyStatus st =
             makeResidentStreamed(cx, cy, cz, macroIdx, outPageIndex, stream, purpose);
         if (st != ResidencyStatus::Missing) return st;
@@ -186,27 +194,77 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
         if (m_bakedCoverage && m_bakedCoverage(cx, cy, cz)) return ResidencyStatus::Missing;
     }
 
+    if (!layersReady(cx, cy, cz)) return ResidencyStatus::Missing;
     return makeResidentComposed(cx, cy, cz, macroIdx, outPageIndex, stream, purpose);
+}
+
+ResidencyStatus DensityPager::uploadEdit(int32_t cx, int32_t cy, int32_t cz,
+                                         uint32_t& page, CUstream stream,
+                                         ResidencyPurpose purpose, uint64_t revision,
+                                         bool batched) {
+    static_assert(VoxelDataProvider::pageBytes == SVO_PAGE_VOXELS);
+    const uint32_t macro = macroIndex(cx, cy, cz);
+    uint32_t slot = m_arena.slotOf(macro);
+    if (slot != kInvalidSlot && !m_stale[slot] && m_slotRevision[slot] == revision) {
+        if (purpose == ResidencyPurpose::Requested && m_slotOwesAnnounce[slot]) {
+            m_slotOwesAnnounce[slot] = 0;
+            m_svo->announceChunkMeshable(cx, cy, cz);
+            ++m_stats.deferredAnnouncements;
+        }
+        page = slot;
+        return ResidencyStatus::AlreadyResident;
+    }
+    if (!stream || !m_uploads.prepare(*m_provider, {0, cx, cy, cz}, revision))
+        return ResidencyStatus::Missing;
+
+    uint32_t evicted = UINT32_MAX;
+    m_residencyPolicy.setDemandGrants(purpose == ResidencyPurpose::Requested);
+    const auto acquired = m_arena.acquire(macro, slot, evicted);
+    m_residencyPolicy.setDemandGrants(true);
+    if (acquired == AcquireStatus::Full) {
+        ++m_stats.arenaFull;
+        return ResidencyStatus::ArenaFull;
+    }
+    syncEvictionStats();
+    m_stale[slot] = 1;
+    if (!m_uploads.upload(m_svo->getVoxelPool(0) + size_t(slot) * SVO_PAGE_VOXELS, stream))
+        return ResidencyStatus::Missing;
+    regenerateMips(macro, slot, stream);
+    m_slotRevision[slot] = revision;
+    m_stale[slot] = 0;
+    const bool announce = purpose == ResidencyPurpose::Requested;
+    m_slotOwesAnnounce[slot] = announce ? 0u : 1u;
+    m_svo->setPageIndexForChunk(cx, cy, cz, slot, announce);
+    if (!batched) m_svo->flushTableToGPU(stream);
+    page = slot;
+    return ResidencyStatus::Decoded;
 }
 
 DensityPager::BatchedResidency DensityPager::makeResidentBatched(
         int32_t cx, int32_t cy, int32_t cz, uint32_t& outPageIndex,
-        DeferredPageCopy& outCopy, ResidencyPurpose purpose) {
+        DeferredPageCopy& outCopy, ResidencyPurpose purpose, CUstream consumer) {
     outPageIndex = UINT32_MAX;
     outCopy = DeferredPageCopy{};
 
     if (!m_cuda || !inGrid(cx, cy, cz)) return BatchedResidency::Invalid;
 
-    // No window at all -- an unbaked world, or a test with no streamer. Nothing here can
-    // be deferred, because there is nothing to copy FROM.
-    if (!streamed()) return BatchedResidency::NeedsComposer;
+    const uint64_t revision = m_provider ? m_provider->revision({0, cx, cy, cz}) : 0;
+    if (revision) {
+        switch (uploadEdit(cx, cy, cz, outPageIndex, consumer, purpose, revision, true)) {
+        case ResidencyStatus::AlreadyResident: return BatchedResidency::AlreadyResident;
+        case ResidencyStatus::Decoded: return BatchedResidency::Uploaded;
+        case ResidencyStatus::ArenaFull: return BatchedResidency::ArenaFull;
+        default: return BatchedResidency::Pending;
+        }
+    }
 
     const uint32_t macroIdx = macroIndex(cx, cy, cz);
 
     // ALREADY IN THE ARENA. Same reasoning as the immediate path: the page holds a copy the
     // streamer handed over, and the window dropping the source does not make that copy
     // wrong. Nothing is owed, so this costs the batch neither a pair nor a table write.
-    if (m_arena.isResident(macroIdx)) {
+    if (m_arena.isResident(macroIdx) && !m_stale[m_arena.slotOf(macroIdx)]
+        && m_slotRevision[m_arena.slotOf(macroIdx)] == 0) {
         uint32_t slot = 0, evicted = UINT32_MAX;
         const AcquireStatus acquired = m_arena.acquire(macroIdx, slot, evicted);
         if (acquired == AcquireStatus::Full) {
@@ -224,6 +282,10 @@ DensityPager::BatchedResidency DensityPager::makeResidentBatched(
         return BatchedResidency::AlreadyResident;
     }
 
+    if (!streamed() || needsComposition(cx, cy, cz)) {
+        return layersReady(cx, cy, cz) ? BatchedResidency::NeedsComposer : BatchedResidency::Pending;
+    }
+
     CUdeviceptr source = 0;
     const ToroidalPageCache::WindowResidency found =
         m_toroidal->findChunk(0, cx, cy, cz, source);
@@ -235,8 +297,18 @@ DensityPager::BatchedResidency DensityPager::makeResidentBatched(
         // Inside a baked footprint the window owns the answer and a hole is honest.
         // Outside it -- a live CSG tree, a scene never baked, a RAW layer on path B --
         // there is no window to wait for and only the composer can answer.
-        if (m_bakedCoverage && m_bakedCoverage(cx, cy, cz)) return BatchedResidency::Missing;
-        return BatchedResidency::NeedsComposer;
+        if (m_bakedCoverage && m_bakedCoverage(cx, cy, cz)) {
+            // A covered footprint may have holes. Only a group whose exact data
+            // exists is pending. Publishing empty there would suppress all retries.
+            if (m_layers) {
+                for (const auto& layer : m_layers->layers()) {
+                    if (layer && layer->covers(cx, cy, cz) && layer->holds(macroIdx))
+                        return BatchedResidency::Pending;
+                }
+            }
+            return BatchedResidency::Missing;
+        }
+        return layersReady(cx, cy, cz) ? BatchedResidency::NeedsComposer : BatchedResidency::Pending;
     }
 
     uint32_t slot = 0, evictedMacro = UINT32_MAX;
@@ -252,6 +324,8 @@ DensityPager::BatchedResidency DensityPager::makeResidentBatched(
 
     outPageIndex = slot;
     (void)evictedMacro;
+    m_slotRevision[slot] = 0;
+    m_stale[slot] = 0;
     syncEvictionStats();
 
     // THE COPY, HANDED BACK RATHER THAN ISSUED. Both ends are resolved here because both
@@ -294,7 +368,7 @@ ResidencyStatus DensityPager::makeResidentComposed(int32_t cx, int32_t cy, int32
 
     outPageIndex = slot;
 
-    if (acquired == AcquireStatus::AlreadyResident) {
+    if (acquired == AcquireStatus::AlreadyResident && !m_stale[slot] && !m_slotRevision[slot]) {
         if (purpose == ResidencyPurpose::Requested && m_slotOwesAnnounce[slot]) {
             m_slotOwesAnnounce[slot] = 0;
             m_svo->announceChunkMeshable(cx, cy, cz);
@@ -304,27 +378,37 @@ ResidencyStatus DensityPager::makeResidentComposed(int32_t cx, int32_t cy, int32
     }
 
     (void)evictedMacro;
+    m_slotRevision[slot] = 0;
+    m_stale[slot] = 0;
     syncEvictionStats();
 
     CUdeviceptr page0 = m_svo->getVoxelPool(0) + (size_t)outPageIndex * SVO_PAGE_VOXELS;
     CUDA_CHECK(cuMemsetD8Async(page0, 0, SVO_PAGE_VOXELS, stream));
 
+    const auto pending = [&]() {
+        m_stale[slot] = 1;
+        outPageIndex = UINT32_MAX;
+        return ResidencyStatus::Missing;
+    };
     bool decoded = false;
     {
         PROFILE_CPU("pager: decodeInto");
         decoded = decodeInto(macroIdx, outPageIndex, stream);
+        if (!decoded && m_store && m_store->has(macroIdx)) return pending();
     }
 
     if (!decoded && m_sectorStore && m_sectorStore->hasPage(0, macroIdx)) {
         PROFILE_CPU("pager: faultInSector");
         decoded = faultInSector(macroIdx, slot, outPageIndex, stream);
+        if (!decoded) return pending();
     }
 
     bool regenerated = false;
     if (!decoded && m_regenerate) {
         PROFILE_CPU("pager: regenerate");
         regenerated = m_regenerate(cx, cy, cz, outPageIndex, stream);
-        if (regenerated) regenerateMips(macroIdx, outPageIndex, stream);
+        if (!regenerated) return pending();
+        regenerateMips(macroIdx, outPageIndex, stream);
 
     }
 
@@ -364,7 +448,8 @@ ResidencyStatus DensityPager::makeResidentStreamed(int32_t cx, int32_t cy, int32
     // ALREADY IN THE ARENA. The page holds a copy the streamer handed over; the window
     // dropping the source does not make that copy wrong, it makes it the last thing that
     // was true there, and the ledger's own eviction is what retires it.
-    if (m_arena.isResident(macroIdx)) {
+    if (m_arena.isResident(macroIdx) && !m_stale[m_arena.slotOf(macroIdx)]
+        && m_slotRevision[m_arena.slotOf(macroIdx)] == 0) {
         uint32_t slot = 0, evicted = UINT32_MAX;
         const AcquireStatus acquired = m_arena.acquire(macroIdx, slot, evicted);
         if (acquired == AcquireStatus::Full) {
@@ -414,6 +499,8 @@ ResidencyStatus DensityPager::makeResidentStreamed(int32_t cx, int32_t cy, int32
 
     outPageIndex = slot;
     (void)evictedMacro;
+    m_slotRevision[slot] = 0;
+    m_stale[slot] = 0;
     syncEvictionStats();
 
     // ONE 32 KiB VRAM-TO-VRAM COPY, AND THAT IS THE WHOLE FILL. No memset first: the copy
@@ -421,6 +508,7 @@ ResidencyStatus DensityPager::makeResidentStreamed(int32_t cx, int32_t cy, int32
     // spent on bytes that were about to be overwritten.
     const CUdeviceptr page0 = m_svo->getVoxelPool(0) + (size_t)slot * SVO_PAGE_VOXELS;
     CUDA_CHECK(cuMemcpyDtoDAsync(page0, source, SVO_PAGE_VOXELS, stream));
+    m_toroidal->releaseRead(stream);
 
     // NO MIP BUILD. The bake writes every cascade, so the pyramid over this chunk arrives
     // from disk as coarse pages rather than being rebuilt from the fine one on arrival --
@@ -449,13 +537,8 @@ void DensityPager::setRegenerator(Regenerator regenerator) {
 }
 
 bool DensityPager::decodeInto(uint32_t macroIdx, uint32_t pageIndex, CUstream stream) {
-    // UNCACHED ON PURPOSE. This is the per-chunk durable tier, and it is the one store in
-    // the engine that is rewritten IN PLACE: writeDurableChunk() re-encodes an edited
-    // chunk under the same macroIdx, and an edit that happens to compress to the same
-    // length would be indistinguishable in VRAM from the bytes it replaced. It is also the
-    // cold path -- only edited chunks are here, at ~11 KiB each against a sector's ~700 KiB
-    // -- so naming it would buy a few hundred KiB of bus traffic and cost the only tier
-    // where staleness is reachable.
+    // A legacy per-chunk packet can be replaced under the same key. Decode
+    // directly to avoid reusing a stale cache hit for an equal-length packet.
     const std::vector<uint8_t>* blob = m_store ? m_store->get(macroIdx) : nullptr;
     if (!blob || blob->empty()) return false;
 
@@ -482,53 +565,10 @@ bool DensityPager::faultInSector(uint32_t macroIdx, uint32_t slot, uint32_t page
 
     const uint32_t wantedSlot = space->slotOf(macroIdx);
 
-    m_faultSlots.clear();
-    m_faultPages.clear();
-    m_faultMacros.clear();
-
-    uint64_t taken = 0;
-    const uint32_t budget = m_arena.config().sectorPrefetchPages;
-    bool refused = false;
-
-    for (uint32_t s = 0; s < kPagesPerSector; ++s) {
-        if ((occupancy & (1ull << s)) == 0) continue;
-
-        const uint32_t sibMacro = space->pageAt(sectorIndex, s);
-        if (sibMacro == UINT32_MAX) continue;
-
-        if (s == wantedSlot) {
-            m_faultSlots.push_back(slot);
-            m_faultPages.push_back(pageIndex);
-            m_faultMacros.push_back(sibMacro);
-            taken |= (1ull << s);
-            continue;
-        }
-
-        if (m_faultSlots.size() >= budget) { refused = true; continue; }
-
-        if (m_arena.isResident(sibMacro)) continue;
-
-        if (!m_pages || !m_pages->hasHeadroom()) { refused = true; continue; }
-
-        uint32_t sibSlot = 0, evicted = UINT32_MAX;
-        const AcquireStatus got = m_arena.acquire(sibMacro, sibSlot, evicted);
-        if (got == AcquireStatus::Full) { refused = true; continue; }
-        if (got == AcquireStatus::AlreadyResident) continue;
-
-        (void)evicted;
-        syncEvictionStats();
-
-        const uint32_t sibPage = sibSlot;
-        CUDA_CHECK(cuMemsetD8Async(m_svo->getVoxelPool(0) + (size_t)sibPage * SVO_PAGE_VOXELS,
-                                   0, SVO_PAGE_VOXELS, stream));
-
-        m_faultSlots.push_back(sibSlot);
-        m_faultPages.push_back(sibPage);
-        m_faultMacros.push_back(sibMacro);
-        taken |= (1ull << s);
-    }
-
-    if (m_faultSlots.empty() || (taken & (1ull << wantedSlot)) == 0) return false;
+    // A sector is an I/O unit only. Its siblings have no grant in this plan.
+    if (wantedSlot >= kPagesPerSector || !(occupancy & (1ull << wantedSlot))) return false;
+    const uint64_t taken = 1ull << wantedSlot;
+    (void)slot;
 
     const std::vector<uint8_t>* held = m_sectorStore->getSector(0, sectorIndex);
     if (!held || held->empty()) return false;
@@ -555,7 +595,7 @@ bool DensityPager::faultInSector(uint32_t macroIdx, uint32_t slot, uint32_t page
 
     if (taken != containerOccupancy) ++m_stats.sectorPartials;
 
-    const uint32_t count = static_cast<uint32_t>(m_faultPages.size());
+    if (!chunkMask) return false;
 
     SectorDecodeRequest request;
     request.hostContainer   = held->data();
@@ -572,31 +612,17 @@ bool DensityPager::faultInSector(uint32_t macroIdx, uint32_t slot, uint32_t page
                                                     makeSectorKey(0, sectorIndex));
     request.chunkMask       = chunkMask;
     request.poolBase        = m_svo->getVoxelPool(0);
-    request.pageIndices     = m_faultPages.data();
-    request.count           = count;
+    request.pageIndices     = &pageIndex;
+    request.count           = 1;
     request.containerChunks = tocIndex;
 
     if (!m_decoder.decode(request, stream)) {
         return false;
     }
 
-    regenerateMipsBatch(m_faultPages.data(), count, stream);
-
-    for (uint32_t i = 0; i < count; ++i) {
-        if (m_faultMacros[i] == macroIdx) continue;
-
-        int32_t sx = 0, sy = 0, sz = 0;
-        macroToCoord(m_faultMacros[i], sx, sy, sz);
-
-        m_svo->setPageIndexForChunk(sx, sy, sz, m_faultPages[i],  false);
-        m_slotOwesAnnounce[m_faultSlots[i]] = 1u;
-        ++m_stats.boundarySampleFaults;
-    }
-
+    regenerateMips(macroIdx, pageIndex, stream);
     ++m_stats.sectorFaultIns;
-    m_stats.sectorPrefetched += count;
-    m_stats.decodes += (count - 1);
-    (void)refused;
+    ++m_stats.sectorPrefetched; // legacy metric counts the requested page too
     return true;
 }
 
@@ -637,7 +663,18 @@ bool DensityPager::unpin(int32_t cx, int32_t cy, int32_t cz) {
 
 void DensityPager::resetResidency() {
     m_arena.reset();
+    // Geometry can have pre-granted an LOD0 slot whose upload was still
+    // pending. Such grants never reached the arena and must also leave on reset,
+    // otherwise they keep their parent chain alive in the following scene.
+    if (m_pages) {
+        std::vector<PageKey> awaiting;
+        m_pages->coordinatorView().collectResident(0, awaiting);
+        for (const PageKey key : awaiting) m_pages->releasePage(key);
+    }
+    notePageVisibility(nullptr, 0);
 
+    std::fill(m_stale.begin(), m_stale.end(), 0);
+    std::fill(m_slotRevision.begin(), m_slotRevision.end(), 0);
     std::fill(m_slotOwesAnnounce.begin(), m_slotOwesAnnounce.end(), (uint8_t)0);
 }
 
@@ -646,9 +683,9 @@ void DensityPager::notePageVisibility(const uint32_t* packedIds, uint32_t count)
 
     m_visibleWanted.clear();
 
-    m_lastVisiblePacked.assign(packedIds, packedIds + (packedIds ? count : 0u));
-
+    m_lastVisiblePacked.clear();
     if (!packedIds) return;
+    m_lastVisiblePacked.assign(packedIds, packedIds + count);
 
     const uint32_t gridCells = m_gridX * m_gridY * m_gridZ;
     for (uint32_t i = 0; i < count; ++i) {
@@ -658,9 +695,14 @@ void DensityPager::notePageVisibility(const uint32_t* packedIds, uint32_t count)
 
         const uint32_t macroIdx = core::pageIdChunk(packed);
         const uint32_t lod = core::pageIdLod(packed);
-        if (lod < SVO_MAX_LODS) ++m_visibleByLod[lod];
+        if (lod >= SVO_MAX_LODS) continue;
+        ++m_visibleByLod[lod];
 
-        if (lod != 0 && m_coarseKeyed) continue;
+        if (lod != 0 && m_coarseKeyed) {
+            auto* owner = m_pages ? m_pages->owner(lod) : nullptr;
+            if (owner) m_pages->noteVisible(owner->keyOfUnit(macroIdx));
+            continue;
+        }
 
         if (macroIdx >= gridCells) continue;
 
@@ -689,42 +731,6 @@ uint32_t DensityPager::takeVisibilityRequests(std::vector<uint32_t>& outMacroIdx
     return take;
 }
 
-bool DensityPager::writeDurableChunk(int32_t cx, int32_t cy, int32_t cz, uint32_t pageIndex,
-                                    CUstream stream) {
-    if (!m_cuda || !m_store || !inGrid(cx, cy, cz) || pageIndex == UINT32_MAX) return false;
-
-    const uint32_t macroIdx = macroIndex(cx, cy, cz);
-
-    SectorEncodeRequest request;
-    request.poolBase    = m_svo->getVoxelPool(0);
-    request.lod         = 0;
-    request.sectorIndex = sectorKeyIndex(sectorKeyOfChunk(macroIdx));
-    request.pageIndices = { pageIndex };
-    request.occupancy   = 1ull;
-    request.cls         = BitstreamClass::Durable;
-
-    if (!m_encoder.begin(request, stream)) {
-        ++m_stats.encodeFailures;
-        return false;
-    }
-
-    if (m_encoder.drain() != SectorEncoder::Poll::Completed) {
-        m_encoder.finish();
-        ++m_stats.encodeFailures;
-        return false;
-    }
-
-    m_store->put(macroIdx, m_encoder.container(), m_encoder.containerBytes(),
-                 BitstreamClass::Durable);
-    m_encoder.finish();
-
-    if (m_sectorStore) m_sectorStore->erasePage(0, macroIdx);
-
-    ++m_stats.encodes;
-    m_stats.storedBytes = m_store->totalBytes();
-    return true;
-}
-
 DensityInvalidation DensityPager::invalidateChunk(int32_t cx, int32_t cy, int32_t cz) {
     DensityInvalidation out;
     if (!inGrid(cx, cy, cz)) return out;
@@ -732,21 +738,10 @@ DensityInvalidation DensityPager::invalidateChunk(int32_t cx, int32_t cy, int32_
     out.inWorld  = true;
     out.macroIdx = macroIndex(cx, cy, cz);
 
-    if (m_sectorStore) out.erasedSector = m_sectorStore->erasePage(0, out.macroIdx);
-
+    // Content invalidation never changes the ledger, table, eviction eligibility or
+    // authoritative storage. A later camera request refreshes this slot in place.
     const uint32_t slot = m_arena.slotOf(out.macroIdx);
-    if (slot != kInvalidSlot) {
-        if (slot < m_slotOwesAnnounce.size()) m_slotOwesAnnounce[slot] = 0;
-
-        m_arena.releaseSlotFor(out.macroIdx);
-        if (m_pages) m_pages->releasePage(m_residencyPolicy.keyOf(out.macroIdx));
-
-        out.droppedPage = true;
-        syncEvictionStats();
-    }
-
-    if (m_svo) m_svo->revokePageEntry(0, out.macroIdx, SVO_PAGE_COMPRESSED);
-
+    if (slot != kInvalidSlot) m_stale[slot] = 1;
     return out;
 }
 
@@ -757,36 +752,6 @@ void DensityPager::update(CUstream stream) {
     m_arena.tick();
 
     m_residencyPolicy.beginFrame();
-}
-
-bool DensityPager::encodeSectorNow(const SectorEncodeRequest& request, CUstream stream,
-                                   SectorBitstreamStore* destination) {
-    SectorBitstreamStore* store = destination ? destination : m_sectorStore;
-    if (!m_cuda || !store) return false;
-
-    if (!m_encoder.begin(request, stream)) return false;
-
-    const SectorEncoder::Poll state = m_encoder.drain();
-    if (state != SectorEncoder::Poll::Completed) {
-        m_encoder.finish();
-        ++m_stats.encodeFailures;
-        return false;
-    }
-
-    const bool stored = store->putSector(request.lod, request.sectorIndex,
-                                                 m_encoder.container(),
-                                                 m_encoder.containerBytes(),
-                                                 request.cls);
-    m_encoder.finish();
-
-    if (stored) {
-        ++m_stats.sectorEncodes;
-        m_stats.sectorChunks += request.pageIndices.size();
-        m_stats.encodes += request.pageIndices.size();
-    } else {
-        ++m_stats.encodeFailures;
-    }
-    return stored;
 }
 
 }

@@ -1,12 +1,96 @@
 #include "compute/svo/voxelLayer.h"
 
 #include "compute/svo/csgBounds.h"
+#include "compute/streaming/packetIoThread.h"
 #include "core/logger.h"
 
 #include <algorithm>
 #include <filesystem>
 
 namespace compute::svo {
+    // Demand faults outside the compressed camera window (including raw layers).
+    // Only the render owner touches L2. The worker has a single immutable file source.
+    class VoxelLayer::LayerReads final : public streaming::IPacketStore {
+    public:
+        explicit LayerReads(const VoxelLayerFile& file) : source(file) {
+            io.setBlobFormat(streaming::BlobFormat::Raw);
+            io.start(this, 1);
+        }
+        ~LayerReads() override { io.stop(); }
+
+        bool read(uint32_t key, std::vector<uint8_t>& bytes) override {
+            bool ok = source.readSector(sectorKeyLod(key), sectorKeyIndex(key), bytes);
+            if (ok) { ++reads; transferred += bytes.size(); }
+            return ok;
+        }
+        bool exists(uint32_t key) override {
+            return source.occupancyOf(sectorKeyLod(key), sectorKeyIndex(key)) != 0;
+        }
+        bool write(uint32_t, const uint8_t*, size_t) override { return false; }
+        bool erase(uint32_t) override { return false; }
+        uint64_t bytesRead() const override { return transferred.load(); }
+        uint64_t bytesWritten() const override { return 0; }
+        uint64_t readCount() const override { return reads.load(); }
+        uint64_t writeCount() const override { return 0; }
+
+        const VoxelLayerFile& source;
+        std::atomic<uint64_t> transferred{0}, reads{0};
+        streaming::PacketIoThreadPool io;
+        std::vector<streaming::IoCompletion> completed;
+        std::unordered_set<uint32_t> pending;
+    };
+
+    VoxelLayer::VoxelLayer() = default;
+    VoxelLayer::~VoxelLayer() { destroy(); }
+
+    bool VoxelLayer::requestSectorResident(uint32_t lod, uint32_t sectorIndex) {
+        if (!m_store.isReady() || sectorIndex == kInvalidSector) return false;
+        if (m_store.hasSector(lod, sectorIndex)) return true;
+        if (!m_file.isOpen() || !m_file.occupancyOf(lod, sectorIndex)) return false;
+        if (!m_reads) m_reads = std::make_unique<LayerReads>(m_file);
+        auto& queue = *m_reads;
+        queue.io.drainCompletions(queue.completed);
+        for (auto& answer : queue.completed) {
+            const uint32_t key = answer.packetIndex;
+            queue.pending.erase(key);
+            if (answer.ok && !answer.payload.empty()
+                && m_store.putSector(sectorKeyLod(key), sectorKeyIndex(key), answer.payload.data(),
+                                     answer.payload.size(), BitstreamClass::Warm))
+                ++m_counters.sectorFaults;
+            else
+                ++m_counters.sectorMisses;
+        }
+        queue.completed.clear();
+        if (m_store.hasSector(lod, sectorIndex)) return true;
+
+        constexpr size_t maxPendingSectors = 4;
+        const uint32_t key = makeSectorKey(lod, sectorIndex);
+        if (queue.pending.size() < maxPendingSectors && !queue.pending.count(key)
+            && queue.io.submitRead(key, 0) != streaming::kNoTicket) queue.pending.insert(key);
+        return false;
+    }
+
+    bool VoxelLayerRegistry::requestLayersFor(int32_t cx, int32_t cy, int32_t cz,
+                                               uint32_t macroIdx) const {
+        bool ready = true;
+        for (const auto& layer : m_layers) {
+            if (!layer || !layer->covers(cx, cy, cz) || !layer->holds(macroIdx)) continue;
+            if (!layer->requestSectorResident(0, layer->sectorOfChunk(macroIdx))
+                || !layer->prepareDecode()) ready = false;
+        }
+        return ready;
+    }
+
+    bool VoxelLayer::prepareDecode() {
+        if (m_cache.isReady()) return true;
+        if (!isReady() || !m_cache.initialize(m_cuda, &m_store, &m_space, m_cacheConfig))
+            return false;
+        m_cache.setSectorFaultHandler([this](uint32_t lod, uint32_t sectorIndex) {
+            return requestSectorResident(lod, sectorIndex);
+        });
+        return true;
+    }
+
     bool VoxelLayer::bringUp(CudaManager* cuda, const VoxelLayerDesc& desc,
                              uint32_t gridX, uint32_t gridY, uint32_t gridZ,
                              const BitstreamArenaConfig& poolConfig,
@@ -39,18 +123,9 @@ namespace compute::svo {
         SectorBitstreamStore* store = &m_store;
         m_pool.setEvictionCallback([store](uint32_t key) { store->notePoolEvicted(key); });
 
-        if (!m_cache.initialize(cuda, &m_store, &m_space, cacheConfig)) {
-            LOG_ERROR("[VoxelLayer] '{}' could not bring up its unpack cache; it would hold "
-                      "bytes it could never composite.", desc.name);
-            destroy();
-            return false;
-        }
-
-        VoxelLayer* self = this;
-        m_cache.setSectorFaultHandler([self](uint32_t lod, uint32_t sectorIndex) {
-            return self->ensureSectorResident(lod, sectorIndex);
-        });
-
+        // A registered layer describes durable content. Allocating a GPU unpack pool
+        // belongs to the first render demand, even for an in-memory layer.
+        m_cacheConfig = cacheConfig;
         return true;
     }
 
@@ -127,6 +202,23 @@ namespace compute::svo {
         return true;
     }
 
+    bool VoxelLayer::adoptBake(const std::string& path) {
+        if (!isReady() || publication() || m_file.isOpen() || m_pool.totalBytes()) return false;
+        if (!m_file.open(path)) return false;
+        const auto& h = m_file.header();
+        if (h.uuid != uuid() || h.gridX != m_grid[0] || h.gridY != m_grid[1]
+            || h.gridZ != m_grid[2] || h.storage != storageMode()) {
+            m_file.close();
+            return false;
+        }
+        m_ownedBake.reset(new std::string(path), [](const std::string* name) {
+            std::error_code ec;
+            std::filesystem::remove(*name, ec);
+            delete name;
+        });
+        return true;
+    }
+
     bool VoxelLayer::saveTo(const std::string& path) {
         if (!isReady()) return false;
 
@@ -139,21 +231,15 @@ namespace compute::svo {
 
             if (to.has_parent_path()) std::filesystem::create_directories(to.parent_path(), error);
 
-            error.clear();
-            std::filesystem::copy_file(from, to,
-                                       std::filesystem::copy_options::overwrite_existing, error);
-            if (error) {
-                LOG_ERROR("[VoxelLayer] Could not copy '{}' to '{}': {}. The layer is still "
-                          "backed by the original and nothing has been lost.",
-                          from.string(), path, error.message());
-                return false;
-            }
 
-            m_file.close();
-            if (!m_file.open(path)) {
-                LOG_ERROR("[VoxelLayer] Copied '{}' to '{}' and then could not open the copy. "
-                          "The layer has no backing and its resident sectors are now its only "
-                          "copy.", from.string(), path);
+            // Save As takes a snapshot. Existing faults keep using the immutable source.
+            const auto temp = std::filesystem::path(path + ".saving");
+            std::filesystem::copy_file(from, temp,
+                                       std::filesystem::copy_options::overwrite_existing, error);
+            if (!error) std::filesystem::rename(temp, to, error);
+            if (error) {
+                LOG_ERROR("[VoxelLayer] Could not save {} to {}: {}", from.string(), path,
+                          error.message());
                 return false;
             }
             return true;
@@ -258,6 +344,7 @@ namespace compute::svo {
     }
 
     void VoxelLayer::destroy() {
+        m_reads.reset();
         m_cache.setSectorFaultHandler(nullptr);
         m_cache.destroy();
 
@@ -265,6 +352,7 @@ namespace compute::svo {
         m_store.shutdown();
         m_pool.shutdown();
         m_file.close();
+        m_ownedBake.reset();
         m_faultBytes.clear();
         m_faultBytes.shrink_to_fit();
         m_grid[0] = m_grid[1] = m_grid[2] = 0;
@@ -282,6 +370,12 @@ namespace compute::svo {
         out.storedBytes  = m_pool.totalBytes();
         out.fileSectors  = static_cast<uint32_t>(m_file.entries().size());
         out.fileBytes    = m_file.payloadBytes();
+        // These two counters form the compression ratio. A cold layer must report
+        // the size of its authoritative file even when none of it has faulted in.
+        if (m_file.isOpen()) {
+            out.storedBytes = out.fileBytes;
+            out.totalChunks = m_file.chunks();
+        }
         return out;
     }
 
@@ -309,7 +403,7 @@ namespace compute::svo {
         raw->cache().setGpuProfiler(m_gpuProfiler);
         m_layers.push_back(std::move(layer));
         sortByOrder();
-        ++m_generation;
+        raw->m_publication = ++m_generation;
         return raw;
     }
 

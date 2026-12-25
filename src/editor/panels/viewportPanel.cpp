@@ -243,7 +243,7 @@ namespace editor {
         const ImGuiIO& io = ImGui::GetIO();
 
         ImDrawList* drawList = ImGui::GetWindowDrawList();
-        const ImU32 ringColour = sculptBrush.subtract ? IM_COL32(235, 130, 110, 200)
+        const ImU32 ringColour = sculptBrush.operation == 1 ? IM_COL32(235, 130, 110, 200)
                                                       : IM_COL32(120, 200, 255, 200);
         drawList->AddCircle(io.MousePos, 34.0f, ringColour, 48, 1.6f);
         drawList->AddCircle(io.MousePos, 34.0f * 0.35f, ringColour, 32, 1.0f);
@@ -268,7 +268,8 @@ namespace editor {
         pendingDab.ndcX     = px * 2.0f - 1.0f;
         pendingDab.ndcY     = 1.0f - py * 2.0f;
         pendingDab.radius   = sculptBrush.radius;
-        pendingDab.strength = sculptBrush.subtract ? -sculptBrush.strength
+        pendingDab.operation = sculptBrush.operation;
+        pendingDab.strength = sculptBrush.operation == 1 ? -sculptBrush.strength
                                                    :  sculptBrush.strength;
     }
 
@@ -506,28 +507,28 @@ namespace editor {
             ImGui::Checkbox("Snap", &snapping);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Snap to increments  (V)");
 
-#ifndef VOXEL_DX12_ONLY
             ImGui::SameLine();
             ImGui::TextDisabled("|");
             ImGui::SameLine();
 
             ImGui::BeginDisabled(!sculptAvailable);
 
-            if (sculptMode) {
+            const bool activeBrush = sculptMode;
+            if (activeBrush) {
                 ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
             }
             if (ImGui::Button("Sculpt")) {
                 sculptMode = !sculptMode;
                 if (sculptMode) pickMode = false;
             }
-            if (sculptMode) ImGui::PopStyleColor();
+            if (activeBrush) ImGui::PopStyleColor();
 
             ImGui::EndDisabled();
 
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip(sculptAvailable
-                    ? "Sculpt the terrain canvas. Left-drag raises, Subtract digs."
-                    : "No terrain canvas in this world -- nothing to sculpt.");
+                    ? "Sculpt voxels on the camera pivot plane. Left-drag to apply."
+                    : "The authoring cache is unavailable.");
             }
 
             if (sculptMode && sculptAvailable) {
@@ -540,20 +541,18 @@ namespace editor {
                 ImGui::SameLine();
                 ImGui::SetNextItemWidth(110.0f);
                 ImGui::DragFloat("##brushStrength", &sculptBrush.strength,
-                                 0.05f, 0.05f, 40.0f, "S %.2f m");
+                                 0.05f, 0.05f, 1.0f, "S %.2f", ImGuiSliderFlags_AlwaysClamp);
                 if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Metres per dab at the centre. Dabs accumulate "
+                    ImGui::SetTooltip("Density strength per dab at the centre. Dabs accumulate "
                                       "while the button is held.");
                 }
 
                 ImGui::SameLine();
-                if (ImGui::Button(sculptBrush.subtract ? "Subtract" : "Add")) {
-                    sculptBrush.subtract = !sculptBrush.subtract;
-                }
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Raise or lower the ground");
+                ImGui::SetNextItemWidth(108.0f);
+                ImGui::Combo("##operation",&sculptBrush.operation,"Add\0Subtract\0Smooth\0Flatten\0");
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Flatten targets the horizontal plane through the dab.");
             }
 
-#endif
 #endif
             if (!kProceduralEditor) drawTraceControls();
         }

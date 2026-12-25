@@ -233,10 +233,9 @@ set(SOURCE_COMPUTE_SVO
     # The geometry half: two linear buffers plus a scratch, compaction instead of
     # a free list, and an indirection table so a handle survives the compaction.
     src/compute/svo/pingPongMeshCache.h src/compute/svo/pingPongMeshCache.cpp
-    # Raw voxel sculpting on private scratch: allocates no page, evicts nothing,
-    # and injects into whatever is already resident. Header only until the ABM's
-    # read path lands -- see ARCHITECTURE_ROADMAP.md.
-    src/compute/svo/autonomousBrushManager.h
+    # Private authoring LRU and the scene's asynchronous edit provider.
+    src/compute/svo/autonomousBrushManager.h src/compute/svo/autonomousBrushManager.cpp
+    src/compute/svo/voxelDataProvider.h src/compute/svo/voxelDataProvider.cpp
     # The 4x4x4 unit the codec batches in, at every cascade, plus the key that
     # tells one cascade's sectors from another's. Device-free: this is the
     # arithmetic whose failure mode is geometry in a cell nobody authored.
@@ -286,26 +285,13 @@ set(SOURCE_COMPUTE_SVO
     src/compute/svo/voxelLayer.h src/compute/svo/voxelLayer.cpp
     src/compute/svo/voxelLayerCache.h src/compute/svo/voxelLayerCache.cpp
     src/compute/svo/voxelLayerFile.h src/compute/svo/voxelLayerFile.cpp
-    # ...and the merge of a layer's LOCAL SVO into the GLOBAL page tables, which
-    # is what stops a cold-loaded `.voxel` being invisible: an unstamped layer
-    # leaves the table EMPTY, EMPTY means "there was never anything here", and
-    # every reader of the tables treats the whole world as air. Also
-    # holds rule 3's ancestor expansion and rule 4's walk up the tree, because
-    # the two must agree about which group a chunk belongs to.
-    src/compute/svo/svoLayerTopology.h src/compute/svo/svoLayerTopology.cpp
+    # The renderer pulls layer data only for its matched density requests.
     src/compute/svo/densityCompositor.h src/compute/svo/densityCompositor.cpp
-    # The only thing in the engine that writes density into a page: given a chunk
-    # key it walks the source systems in composite order and produces that chunk
-    # from scratch. One evaluation at a time -- CsgEvaluator holds one scratch
-    # buffer and a second driver costs an illegal address.
+    # Compose the base for a renderer-selected page on the requesting stream.
     src/compute/svo/voxelGenerationSource.h src/compute/svo/voxelGenerationSource.cpp
-    # Invalidation is global or it is not invalidation: one call kills a chunk in
-    # the density page table, the L2 sector record, the geometry pool and the
-    # resolution record, in the same act.
+    # Content invalidation retains the old allocation and its camera age.
     src/compute/svo/chunkInvalidation.h src/compute/svo/chunkInvalidation.cpp
-    # The arena's device half: decode a chunk's bitstream into its slot's page,
-    # encode it back out on eviction, and flip the page table between the page
-    # index and SVO_PAGE_COMPRESSED.
+    # Render mirrors are disposable. No encoding or write-back on eviction.
     src/compute/svo/densityPager.h src/compute/svo/densityPager.cpp
     # Where a victim is chosen, and the only place one is. The ledger holds the
     # pages and refuses to search; this plans against the same sorted queues the
@@ -540,6 +526,7 @@ set(TEST_SUITES
     # Device-free: the four-phase frame against fakes. The ordering laws the
     # whole migration rests on, asserted before any of the GPU halves move.
     tests/suites/test_virtual_geometry_frame.cpp
+    tests/suites/test_voxel_data_provider.cpp
     # Device-free: the value schedule on the shared CUDA/D3D12 fence. Pure arithmetic,
     # but it is the arithmetic that decides whether the queue's Wait orders anything --
     # two parties signalling the same value makes every wait satisfiable by its own
@@ -642,6 +629,8 @@ set(TEST_SUITES
     # no device; the stamp half does, because the thing under test is a REAL
     # bake's directory transcribed into a REAL page table. Its headline case
     # reads the tables before and after the stamp -- the before half is the bug.
+    # Historical topology fixture. A production layer cannot stamp render tables.
+    src/compute/svo/svoLayerTopology.h src/compute/svo/svoLayerTopology.cpp
     tests/suites/test_svo_layer_topology.cpp
     # Needs CUDA: rule 4's mesher plug. A chunk whose density is missing, meshed
     # from its resident coarse parent, and every vertex of the result inside the

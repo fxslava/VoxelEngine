@@ -162,8 +162,6 @@ AcquireStatus DensityArena::acquire(uint32_t macroIdx, uint32_t& outSlot,
         s = Slot{};
         s.macroIdx = macroIdx;
         s.state = SlotState::Resident;
-
-        s.lastSeenTick = m_tick;
     }
 
     m_residency[macroIdx] = slot;
@@ -203,8 +201,6 @@ bool DensityArena::pin(uint32_t macroIdx) {
 
     SlotEdit edit(*this, slot);
     ++m_slots[slot].pins;
-
-    m_slots[slot].lastSeenTick = m_tick;
     return true;
 }
 

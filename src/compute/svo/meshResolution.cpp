@@ -31,12 +31,10 @@ namespace compute::render {
         record.cy         = pending.cy;
         record.cz         = pending.cz;
         record.generation = pending.generation;
-        record.state      = ChunkMeshState::Resident;
+        record.staleMask &= uint16_t(~pending.lodMask);
+        record.state = record.staleMask ? ChunkMeshState::Stale : ChunkMeshState::Resident;
 
-        // As warm as anything drawn this frame. A record published at zero would be the
-        // coldest thing in the pool until the next draw walk, so a bake landing into a full
-        // cache would be swept before it was ever drawn -- publish, evict, re-request.
-        record.lastUsedTick = m_drawEpoch;
+        // Publication preserves the last observed camera visibility epoch.
 
         if (!record.hasGeometry()) {
             m_records.erase(pending.macroIdx);
@@ -46,10 +44,15 @@ namespace compute::render {
         }
     }
 
-    void MeshResolution::markStale(uint32_t macroIdx) {
+    void MeshResolution::markStale(uint32_t macroIdx, uint16_t lodMask) {
         const auto it = m_records.find(macroIdx);
         if (it == m_records.end()) return;
-        it->second.state = ChunkMeshState::Stale;
+        auto& record = it->second;
+        for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+            if ((lodMask & (1u << lod)) && record.lod[lod].valid())
+                record.staleMask |= uint16_t(1u << lod);
+        }
+        if (record.staleMask) record.state = ChunkMeshState::Stale;
     }
 
     void MeshResolution::evict(uint32_t macroIdx, std::vector<ReleasedRun>& released) {
@@ -68,6 +71,7 @@ namespace compute::render {
 
     void MeshResolution::clear() {
         m_records.clear();
+        m_visibilityEpoch = 0;
 
         m_emptyChunks.clear();
         m_visibleChunks.clear();
@@ -76,11 +80,16 @@ namespace compute::render {
     }
 
     void MeshResolution::setVisibleChunks(const uint32_t* macroIds, uint32_t count) {
+        ++m_visibilityEpoch;
         m_visibleChunks.clear();
         if (!macroIds) return;
 
         m_visibleChunks.reserve(count);
-        for (uint32_t i = 0; i < count; ++i) m_visibleChunks.insert(macroIds[i]);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!m_visibleChunks.insert(macroIds[i]).second) continue;
+            const auto it = m_records.find(macroIds[i]);
+            if (it != m_records.end()) it->second.lastUsedTick = m_visibilityEpoch;
+        }
     }
 
     const ResolutionRecord* MeshResolution::find(uint32_t macroIdx) const {
@@ -145,6 +154,8 @@ namespace compute::render {
             if (run.valid()) {
                 released.push_back({ drop.macroIdx, drop.lod, run });
                 run = MeshRun{};
+                it->second.staleMask &= uint16_t(~(1u << drop.lod));
+                if (!it->second.staleMask) it->second.state = ChunkMeshState::Resident;
             }
 
             if (drop.evictsChunk) m_records.erase(it);
@@ -229,11 +240,8 @@ namespace compute::render {
                                         const float* lodMinDist, const float* lodMaxDist,
                                         float blendVoxels,
                                         const CoarseDrawGrid& coarseGrid) {
-        // One epoch per built frame. Every record this walk actually leans on is stamped
-        // with it, and that stamp is the whole of what the budget sweep means by "recently
-        // used" -- there is no other clock and no distance ring behind it.
-        ++m_drawEpoch;
-
+        // A draw candidate may be occluded or outside the frustum. PageID feedback
+        // is the sole source of visibility temperature.
         for (auto& list : m_drawLists) list.clear();
         for (auto& v : m_drawnVertices) v = 0;
         for (auto& list : m_fadeOut) list.clear();
@@ -311,7 +319,6 @@ namespace compute::render {
                 }
 
                 noteResolution(record, chosen, desired);
-                record.lastUsedTick = m_drawEpoch;
             } else {
                 (void)noteHole(record, desired);
             }
@@ -422,13 +429,6 @@ namespace compute::render {
                     noteResolution(*anchor, lod, entry.desired);
                 }
 
-                // The anchor drew, and every MEMBER the group run stood in for is on the
-                // screen just as much -- a member left unstamped would read as untouched
-                // for as long as its group holds together, and be swept first the moment
-                // the pool filled up.
-                anchor->lastUsedTick       = m_drawEpoch;
-                entry.record->lastUsedTick = m_drawEpoch;
-
                 covered = true;
                 break;
             }
@@ -452,7 +452,6 @@ namespace compute::render {
             if (ownRun.valid()) {
                 pushLabelled(chosen, ownRun, labelFor(*entry.record, chosen, grid));
                 noteResolution(*entry.record, chosen, entry.desired);
-                entry.record->lastUsedTick = m_drawEpoch;
             } else if (DrawHole* hole = noteHole(*entry.record, entry.desired)) {
                 hole->finestMesh = entry.finestMesh;
 

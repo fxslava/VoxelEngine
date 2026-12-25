@@ -5,7 +5,13 @@ namespace editor {
     class EditorScene;
     class EditorUI;
     class EditorUndo;
+#ifdef VOXEL_DX12_ONLY
+    class Dx12EditorWorld;
+    using VoxelizeWorld = Dx12EditorWorld;
+#else
     class EditorVoxelWorld;
+    using VoxelizeWorld = EditorVoxelWorld;
+#endif
 
     struct VoxelizeAutoStart {
         bool     enabled    = false;
@@ -16,7 +22,7 @@ namespace editor {
     class VoxelizeService {
     public:
         void initialize(EditorScene* scene, EditorUndo* history,
-                        EditorVoxelWorld* world, EditorUI* ui,
+                        VoxelizeWorld* world, EditorUI* ui,
                         const VoxelizeAutoStart& autoStart);
 
         void update(uint64_t frameCount);
@@ -28,7 +34,7 @@ namespace editor {
 
         EditorScene*      scene   = nullptr;
         EditorUndo*       history = nullptr;
-        EditorVoxelWorld* world   = nullptr;
+        VoxelizeWorld* world   = nullptr;
         EditorUI*         ui      = nullptr;
 
         VoxelizeAutoStart autoStart;

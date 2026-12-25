@@ -355,7 +355,8 @@ namespace compute::render {
             return false;
         }
 
-        svo::VirtualGeometryConfig geometryConfig;
+        // Preserve the live LOD mask across a geometry budget rebuild.
+        svo::VirtualGeometryConfig geometryConfig = m_geometry.config();
 
         geometryConfig.maxChunksPerBatch = chunksPerBatchFor(m_cacheBudget.maxInFlightBakes);
 
@@ -432,14 +433,37 @@ namespace compute::render {
         m_cacheEnabled = false;
     }
 
+    bool VoxelRenderManager::suspendGrid() {
+        // Command counts, front tables and the visibility oracle all name this grid.
+        if (m_device) m_device->flush();
+        setPageVisibilitySink({});
+        const bool active = m_cacheEnabled;
+        if (active) tearDownGeometryCache();
+        return active;
+    }
+
+    bool VoxelRenderManager::resumeGrid() {
+        m_cacheRebuildPending = false;
+        return bringUpGeometryCache();
+    }
+
     void VoxelRenderManager::rebuildGeometryCache() {
         m_cacheRebuildPending = false;
         if (!m_device || !m_rtManager) return;
 
         if (!m_cacheEnabled) return;
 
+        // A mesh budget change recreates only geometry resources. Keep the
+        // active world's density dependencies and authoritative provider.
+        auto* const pages = m_geometry.pageManager();
+        auto* const fine = m_geometry.densityPager();
+        auto* const coarse = m_geometry.coarsePager();
         tearDownGeometryCache();
-        bringUpGeometryCache();
+        if (bringUpGeometryCache()) {
+            m_geometry.setPageManager(pages);
+            m_geometry.setDensityPager(fine);
+            m_geometry.setCoarsePager(coarse);
+        }
     }
 
     void VoxelRenderManager::setVoxelMemoryBudget(const core::VoxelMemoryBudget& budget) {
@@ -792,6 +816,7 @@ namespace compute::render {
         }
 
         if (m_cacheEnabled) {
+            m_geometry.resetWorld();
             m_resolution.clear();
             m_pingPong.clear(stream);
 
@@ -1316,7 +1341,7 @@ namespace compute::render {
                  probe.originWorld[0], probe.originWorld[1], probe.originWorld[2],
                  probe.voxelStep, probe.spanMetres, probe.bandMetres);
 
-        LOG_INFO("[UnitProbe]   page {} -> {} (state 0x{:08x} before forcing, 0x{:08x} "
+        LOG_INFO("[UnitProbe]   page {} -> {} (state 0x{:08x} before probe, 0x{:08x} "
                  "after, index {}), density read {}",
                  probe.residentBefore ? "resident" : "MISSING",
                  probe.residentAfter ? "resident" : "STILL MISSING",

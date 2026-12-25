@@ -79,7 +79,8 @@ namespace compute::svo {
         const VoxelLayerFileHeader& header() const { return m_header; }
         const std::vector<VoxelLayerFileEntry>& entries() const { return m_entries; }
 
-        uint64_t payloadBytes() const;
+        uint64_t payloadBytes() const { return m_payloadBytes; }
+        uint64_t chunks() const { return m_chunks; }
 
         uint64_t occupancyOf(uint32_t lod, uint32_t sectorIndex) const;
 
@@ -94,6 +95,7 @@ namespace compute::svo {
     private:
         size_t findEntry(uint32_t lod, uint32_t sectorIndex) const;
 
+        uint64_t m_payloadBytes = 0, m_chunks = 0;
         std::string m_path;
         std::FILE*  m_file = nullptr;
         mutable std::mutex m_readMutex;

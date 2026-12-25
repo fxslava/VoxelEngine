@@ -367,6 +367,12 @@ namespace compute::svo {
         out.storedBytes  = m_pool.totalBytes();
         out.fileSectors  = static_cast<uint32_t>(m_file.entries().size());
         out.fileBytes    = m_file.payloadBytes();
+        // These two counters form the compression ratio. A cold layer must report
+        // the size of its authoritative file even when none of it has faulted in.
+        if (m_file.isOpen()) {
+            out.storedBytes = out.fileBytes;
+            out.totalChunks = m_file.chunks();
+        }
         return out;
     }
 

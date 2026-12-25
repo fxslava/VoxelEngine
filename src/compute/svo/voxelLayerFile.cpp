@@ -347,6 +347,8 @@ namespace compute::svo {
             const uint32_t key = makeSectorKey(m_entries[i].lod, m_entries[i].sectorIndex);
             if (key == kInvalidSector) continue;
             m_index.emplace_back(key, i);
+            m_payloadBytes += m_entries[i].bytes;
+            for (auto mask = m_entries[i].occupancy; mask; mask &= mask - 1) ++m_chunks;
         }
         std::sort(m_index.begin(), m_index.end());
 
@@ -360,16 +362,11 @@ namespace compute::svo {
 
     void VoxelLayerFile::close() {
         if (m_file) { std::fclose(m_file); m_file = nullptr; }
+        m_payloadBytes = m_chunks = 0;
         m_path.clear();
         m_header = VoxelLayerFileHeader{};
         m_entries.clear();
         m_index.clear();
-    }
-
-    uint64_t VoxelLayerFile::payloadBytes() const {
-        uint64_t total = 0;
-        for (const VoxelLayerFileEntry& e : m_entries) total += e.bytes;
-        return total;
     }
 
     size_t VoxelLayerFile::findEntry(uint32_t lod, uint32_t sectorIndex) const {

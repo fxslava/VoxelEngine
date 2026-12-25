@@ -1,6 +1,6 @@
 #include "support/test_utils.h"
 
-#include "compute/svo/densityPager.h"
+#include "densityPagerFixture.h"
 
 #include <algorithm>
 #include <unordered_map>
@@ -39,7 +39,7 @@ namespace {
 class DensityPagerTest : public VoxelCodecTestBase {
 protected:
     SvoManager   svo;
-    DensityPager pager;
+    FixtureDensityPager pager;
     CUstream     stream = nullptr;
 
     // `slots` used to be LOD0's per-cascade ceiling. There are no ceilings now, so
@@ -128,7 +128,7 @@ TEST_F(DensityPagerTest, DensitySurvivesBeingPagedOutAndBackIn) {
     const std::vector<uint8_t> original = patternedChunk(1);
     stamp(0, 0, 0, original);
 
-    ASSERT_EQ(pager.stats().encodes, 1u) << "The write-through never reached the encoder.";
+    ASSERT_EQ(pager.seedStats().encodes, 1u) << "The write-through never reached the encoder.";
     ASSERT_TRUE(pager.store()->has(0)) << "...and nothing reached the store.";
 
     uint32_t p1 = 0, p2 = 0;
@@ -197,7 +197,7 @@ TEST_F(DensityPagerTest, VisibilityRequestsStillRefusePinnedSlots) {
     uint32_t page = UINT32_MAX;
     EXPECT_EQ(pager.makeResident(2, 0, 0, page, stream),
               ResidencyStatus::ArenaFull)
-        << "a fully pinned arena must refuse even a forced acquire";
+        << "a fully pinned arena must refuse an extra request";
 
     EXPECT_TRUE(pager.arena().isResident(0));
     EXPECT_TRUE(pager.arena().isResident(1));
@@ -211,7 +211,7 @@ TEST_F(DensityPagerTest, AFreshChunkArrivesClearedNotStale) {
 
     const std::vector<uint8_t> first = patternedChunk(3);
     stamp(0, 0, 0, first);
-    ASSERT_EQ(pager.stats().encodes, 1u);
+    ASSERT_EQ(pager.seedStats().encodes, 1u);
 
     uint32_t page = UINT32_MAX;
     ASSERT_EQ(pager.makeResident(1, 1, 1, page, stream), ResidencyStatus::Cleared);
@@ -227,7 +227,7 @@ TEST_F(DensityPagerTest, APinnedChunkHoldsItsPageThroughPressure) {
     bringUp( 2);
 
     stamp(0, 0, 0, patternedChunk(1));
-    ASSERT_EQ(pager.stats().encodes, 1u);
+    ASSERT_EQ(pager.seedStats().encodes, 1u);
 
     ASSERT_TRUE(pager.pin(0, 0, 0));
     const uint32_t pinnedPage = pageTableEntry(0, 0, 0);
@@ -683,9 +683,9 @@ TEST_F(DensityPagerSourceTest, ProceduralDensityIsNeverEncodedOrStored) {
     ASSERT_NE(pager.makeResident(3, 0, 0, page, stream), ResidencyStatus::ArenaFull);
     ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
 
-    EXPECT_EQ(pager.stats().encodes, 0u)
+    EXPECT_EQ(pager.seedStats().encodes, 0u)
         << "the encoder ran on density the scene already describes exactly";
-    EXPECT_EQ(pager.stats().storedBytes, 0u)
+    EXPECT_EQ(pager.seedStats().storedBytes, 0u)
         << "a purely procedural session produced save-file bytes";
     EXPECT_FALSE(pager.store()->has(0));
 }
@@ -769,8 +769,8 @@ TEST_F(DensityPagerSourceTest, AnEditedChunkIsStillEncodedAndSurvivesEviction) {
     stamp(0, 0, 0, sculpted);
     stampProcedural(1, 0, 0, proceduralFor(1));
 
-    EXPECT_EQ(pager.stats().encodes, 1u) << "exactly the edited chunk should have been encoded";
-    EXPECT_GT(pager.stats().storedBytes, 0u);
+    EXPECT_EQ(pager.seedStats().encodes, 1u) << "exactly the edited chunk should have been encoded";
+    EXPECT_GT(pager.seedStats().storedBytes, 0u);
 
     uint32_t page = UINT32_MAX;
     ASSERT_NE(pager.makeResident(2, 0, 0, page, stream), ResidencyStatus::ArenaFull);

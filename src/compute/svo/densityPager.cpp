@@ -101,10 +101,6 @@ bool DensityPager::initialize(CudaManager* cuda, SvoManager* svo,
                   "falling back to the arena's own LRU");
     }
 
-    if (!m_encoder.initialize(cuda)) {
-        LOG_ERROR("[DensityPager] SectorEncoder init failed");
-        return false;
-    }
     if (!m_decoder.initialize(cuda)) {
         LOG_ERROR("[DensityPager] SectorDecoder init failed");
         return false;
@@ -140,7 +136,6 @@ void DensityPager::destroy() {
 
     if (m_dMipChunk)  { cuMemFree(m_dMipChunk);  m_dMipChunk  = 0; }
 
-    m_encoder.destroy();
     m_decoder.destroy();
     m_arena.reset();
     m_slotOwesAnnounce.clear();
@@ -154,14 +149,6 @@ void DensityPager::destroy() {
     m_cuda = nullptr;
     m_svo  = nullptr;
     m_store = nullptr;
-}
-
-void DensityPager::macroToCoord(uint32_t macroIdx, int32_t& cx, int32_t& cy, int32_t& cz) const {
-    const uint32_t perLayer = m_gridX * m_gridZ;
-    cy = static_cast<int32_t>(macroIdx / perLayer);
-    const uint32_t rem = macroIdx % perLayer;
-    cz = static_cast<int32_t>(rem / m_gridX);
-    cx = static_cast<int32_t>(rem % m_gridX);
 }
 
 bool DensityPager::needsComposition(int32_t x, int32_t y, int32_t z) const {
@@ -214,6 +201,11 @@ ResidencyStatus DensityPager::uploadEdit(int32_t cx, int32_t cy, int32_t cz,
     const uint32_t macro = macroIndex(cx, cy, cz);
     uint32_t slot = m_arena.slotOf(macro);
     if (slot != kInvalidSlot && !m_stale[slot] && m_slotRevision[slot] == revision) {
+        if (purpose == ResidencyPurpose::Requested && m_slotOwesAnnounce[slot]) {
+            m_slotOwesAnnounce[slot] = 0;
+            m_svo->announceChunkMeshable(cx, cy, cz);
+            ++m_stats.deferredAnnouncements;
+        }
         page = slot;
         return ResidencyStatus::AlreadyResident;
     }
@@ -261,12 +253,6 @@ DensityPager::BatchedResidency DensityPager::makeResidentBatched(
         }
     }
 
-    // No window at all -- an unbaked world, or a test with no streamer. Nothing here can
-    // be deferred, because there is nothing to copy FROM.
-    if (!streamed() || needsComposition(cx, cy, cz)) {
-        return layersReady(cx, cy, cz) ? BatchedResidency::NeedsComposer : BatchedResidency::Pending;
-    }
-
     const uint32_t macroIdx = macroIndex(cx, cy, cz);
 
     // ALREADY IN THE ARENA. Same reasoning as the immediate path: the page holds a copy the
@@ -289,6 +275,10 @@ DensityPager::BatchedResidency DensityPager::makeResidentBatched(
             ++m_stats.deferredAnnouncements;
         }
         return BatchedResidency::AlreadyResident;
+    }
+
+    if (!streamed() || needsComposition(cx, cy, cz)) {
+        return layersReady(cx, cy, cz) ? BatchedResidency::NeedsComposer : BatchedResidency::Pending;
     }
 
     CUdeviceptr source = 0;
@@ -523,13 +513,8 @@ void DensityPager::setRegenerator(Regenerator regenerator) {
 }
 
 bool DensityPager::decodeInto(uint32_t macroIdx, uint32_t pageIndex, CUstream stream) {
-    // UNCACHED ON PURPOSE. This is the per-chunk durable tier, and it is the one store in
-    // the engine that is rewritten IN PLACE: writeDurableChunk() re-encodes an edited
-    // chunk under the same macroIdx, and an edit that happens to compress to the same
-    // length would be indistinguishable in VRAM from the bytes it replaced. It is also the
-    // cold path -- only edited chunks are here, at ~11 KiB each against a sector's ~700 KiB
-    // -- so naming it would buy a few hundred KiB of bus traffic and cost the only tier
-    // where staleness is reachable.
+    // A legacy per-chunk packet can be replaced under the same key. Decode
+    // directly to avoid reusing a stale cache hit for an equal-length packet.
     const std::vector<uint8_t>* blob = m_store ? m_store->get(macroIdx) : nullptr;
     if (!blob || blob->empty()) return false;
 
@@ -712,42 +697,6 @@ uint32_t DensityPager::takeVisibilityRequests(std::vector<uint32_t>& outMacroIdx
     return take;
 }
 
-bool DensityPager::writeDurableChunk(int32_t cx, int32_t cy, int32_t cz, uint32_t pageIndex,
-                                    CUstream stream) {
-    if (!m_cuda || !m_store || !inGrid(cx, cy, cz) || pageIndex == UINT32_MAX) return false;
-
-    const uint32_t macroIdx = macroIndex(cx, cy, cz);
-
-    SectorEncodeRequest request;
-    request.poolBase    = m_svo->getVoxelPool(0);
-    request.lod         = 0;
-    request.sectorIndex = sectorKeyIndex(sectorKeyOfChunk(macroIdx));
-    request.pageIndices = { pageIndex };
-    request.occupancy   = 1ull;
-    request.cls         = BitstreamClass::Durable;
-
-    if (!m_encoder.begin(request, stream)) {
-        ++m_stats.encodeFailures;
-        return false;
-    }
-
-    if (m_encoder.drain() != SectorEncoder::Poll::Completed) {
-        m_encoder.finish();
-        ++m_stats.encodeFailures;
-        return false;
-    }
-
-    m_store->put(macroIdx, m_encoder.container(), m_encoder.containerBytes(),
-                 BitstreamClass::Durable);
-    m_encoder.finish();
-
-    if (m_sectorStore) m_sectorStore->erasePage(0, macroIdx);
-
-    ++m_stats.encodes;
-    m_stats.storedBytes = m_store->totalBytes();
-    return true;
-}
-
 DensityInvalidation DensityPager::invalidateChunk(int32_t cx, int32_t cy, int32_t cz) {
     DensityInvalidation out;
     if (!inGrid(cx, cy, cz)) return out;
@@ -769,36 +718,6 @@ void DensityPager::update(CUstream stream) {
     m_arena.tick();
 
     m_residencyPolicy.beginFrame();
-}
-
-bool DensityPager::encodeSectorNow(const SectorEncodeRequest& request, CUstream stream,
-                                   SectorBitstreamStore* destination) {
-    SectorBitstreamStore* store = destination ? destination : m_sectorStore;
-    if (!m_cuda || !store) return false;
-
-    if (!m_encoder.begin(request, stream)) return false;
-
-    const SectorEncoder::Poll state = m_encoder.drain();
-    if (state != SectorEncoder::Poll::Completed) {
-        m_encoder.finish();
-        ++m_stats.encodeFailures;
-        return false;
-    }
-
-    const bool stored = store->putSector(request.lod, request.sectorIndex,
-                                                 m_encoder.container(),
-                                                 m_encoder.containerBytes(),
-                                                 request.cls);
-    m_encoder.finish();
-
-    if (stored) {
-        ++m_stats.sectorEncodes;
-        m_stats.sectorChunks += request.pageIndices.size();
-        m_stats.encodes += request.pageIndices.size();
-    } else {
-        ++m_stats.encodeFailures;
-    }
-    return stored;
 }
 
 }

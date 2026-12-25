@@ -4,7 +4,7 @@
 
 #include "compute/svo/bitstreamArena.h"
 #include "compute/svo/coarsePageSpace.h"
-#include "compute/svo/densityPager.h"
+#include "densityPagerFixture.h"
 #include "compute/svo/sectorSpace.h"
 #include "compute/svo/svoLayerTopology.h"
 #include "compute/svo/svoManager.h"
@@ -104,7 +104,7 @@ TEST_F(SvoAncestorTest, AChunkOutsideTheGridProducesNoAncestors) {
 class SvoLayerTopologyTest : public VoxelCodecTestBase {
 protected:
     SvoManager     svo;
-    DensityPager   pager;
+    FixtureDensityPager pager;
     BitstreamArena l2;
     CUstream       stream = nullptr;
 

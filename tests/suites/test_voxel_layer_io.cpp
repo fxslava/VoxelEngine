@@ -3,7 +3,7 @@
 #include "compute/svo/bitstreamArena.h"
 #include "compute/svo/densityCompositor.h"
 #include "compute/svo/voxelGenerationSource.h"
-#include "compute/svo/densityPager.h"
+#include "densityPagerFixture.h"
 #include "compute/svo/voxelLayer.h"
 #include "compute/svo/voxelLayerFile.h"
 #include "compute/streaming/packetContainer.h"
@@ -50,7 +50,7 @@ namespace {
 class VoxelLayerIoTest : public VoxelCodecTestBase {
 protected:
     SvoManager     svo;
-    DensityPager   pager;
+    FixtureDensityPager pager;
     BitstreamArena l2;
     CUstream       stream = nullptr;
 

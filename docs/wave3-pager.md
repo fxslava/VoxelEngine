@@ -15,7 +15,7 @@ Neither the provider nor a persistence worker holds a render address.
 | coordinatorResidency.cpp:54–86,94–99 counted planned slots as desync and could never evict a grant awaiting data | Planned grants bind without a second plan. A grant awaiting data can be reclaimed on departure. |
 | voxelStreamer.cpp:179–203,418–511 faulted radial placement and layer candidates, pinned pages and stamped fallback density | Paged mode accepts only bounded PageID feedback. The dormant standalone unpaged camera harness is separate from arena-owned pools. |
 | unifiedPagePool.cpp:34–125 and cascadePageOwner.cpp:39–110 | Passive ownership accounting and exact-unit revocation retained. No author callback added. |
-| densityPager.cpp:692–726,762–795 offered explicit encoding helpers | Legacy fixture helpers remain for codec tests. Neither is called by production authoring or by eviction. |
+| densityPager.cpp:692–726,762–795 offered explicit encoding helpers | Moved synchronous encoding and its resources to tests/suites/densityPagerFixture.h. The production renderer has no encoder. |
 | svoManager.cpp:175–204,599–625,663–691 | Table writes remain on render fills and revokes. Geometry refreshes sampling after each coordinated table flip. |
 
 The render hierarchy reports pool capacity, in-use pages, actual acquires and

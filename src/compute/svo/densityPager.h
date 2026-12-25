@@ -1,7 +1,6 @@
 #pragma once
 
 #include "compute/cuda/voxelDecoder.h"
-#include "compute/cuda/voxelEncoder.h"
 #include "compute/cudaManager.h"
 #include "compute/svo/bitstreamStore.h"
 #include "compute/svo/cascadePageOwner.h"
@@ -75,7 +74,6 @@ namespace compute::svo {
 
         uint64_t sectorPartials = 0;
 
-        uint64_t forcedEvictions = 0;
         size_t   storedBytes = 0;
 
         uint64_t boundarySampleFaults = 0;
@@ -225,9 +223,6 @@ namespace compute::svo {
 
         DensityInvalidation invalidateChunk(int32_t cx, int32_t cy, int32_t cz);
 
-        bool writeDurableChunk(int32_t cx, int32_t cy, int32_t cz, uint32_t pageIndex,
-                               CUstream stream);
-
         void update(CUstream stream);
 
         void resetResidency();
@@ -267,11 +262,6 @@ namespace compute::svo {
         // so they are read through rather than mirrored into DensityPagerStats where the
         // two could drift.
         const SectorDecoder& decoder() const { return m_decoder; }
-
-        bool encodeSectorNow(const SectorEncodeRequest& request, CUstream stream,
-                             SectorBitstreamStore* destination = nullptr);
-
-        const SectorEncoder& sectorEncoder() const { return m_encoder; }
 
         uint32_t pageForSlot(uint32_t slot) const {
             return slot < m_arena.config().slotCount ? slot : UINT32_MAX;
@@ -324,17 +314,6 @@ namespace compute::svo {
             return cx >= 0 && cy >= 0 && cz >= 0 &&
                    cx < (int32_t)m_gridX && cy < (int32_t)m_gridY && cz < (int32_t)m_gridZ;
         }
-        void macroToCoord(uint32_t macroIdx, int32_t& cx, int32_t& cy, int32_t& cz) const;
-
-        uint32_t sectorKeyOfChunk(uint32_t macroIdx) const {
-            return m_sectorSpace ? m_sectorSpace->keyFor(0, macroIdx)
-                                 : makeSectorKey(0, macroIdx & (kMaxSectorsPerCascade - 1u));
-        }
-
-        uint32_t slotOfChunk(uint32_t macroIdx) const {
-            return m_sectorSpace ? m_sectorSpace->slotFor(0, macroIdx) : 0u;
-        }
-
         // The O(1) half of makeResident(): the window lookup and the copy. Returns Missing
         // when the window does not hold the chunk, and never does any work to change that.
         ResidencyStatus makeResidentStreamed(int32_t cx, int32_t cy, int32_t cz,
@@ -379,7 +358,6 @@ namespace compute::svo {
         CudaManager* m_cuda = nullptr;
         SvoManager*  m_svo  = nullptr;
 
-        SectorEncoder m_encoder;
         SectorDecoder m_decoder;
 
         DensityArena m_arena;

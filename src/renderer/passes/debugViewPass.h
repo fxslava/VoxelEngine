@@ -1,7 +1,11 @@
 #pragma once
 #include "renderer/passes/iRenderPass.h"
 #include "rhi/pipeline/pipelineManager.h"
+#ifdef VOXEL_DX12_ONLY
+#include "dxcompute/renderPacket.h"
+#else
 #include "compute/svo/voxelRenderManager.h"
+#endif
 
 namespace renderer {
     class DebugViewPass : public iRenderPass {

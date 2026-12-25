@@ -4,7 +4,13 @@
 #include <cctype>
 #include <string>
 
+#ifdef VOXEL_DX12_ONLY
+#include "editor/nativeEntry.h"
+#include <filesystem>
+#include <stdexcept>
+#else
 #include "compute/svo/sectorCodec.h"
+#endif
 #include "core/logger.h"
 #include "editor/editorApp.h"
 #include "editor/backendSelection.h"
@@ -143,6 +149,21 @@ namespace {
         if (!argv) return options;
 
         for (int i = 1; i < argc; ++i) {
+#ifdef VOXEL_DX12_ONLY
+            const std::wstring_view flag = argv[i];
+            if (flag == L"--debug-layer") continue;
+            if (flag == L"--exercise-edits") { options.exerciseEdits = true; continue; }
+            if (flag == L"--capture-dir" && i+1 < argc) {
+                options.captureDir = std::filesystem::absolute(argv[++i]).string();
+                continue;
+            }
+            if (flag != L"--scene" && flag != L"--headless" && flag != L"--headless-size" &&
+                flag != L"--headless-camera" && flag != L"--headless-pitch" &&
+                flag != L"--headless-pivot" && flag != L"--exit-after-frame" &&
+                flag != L"--save-scene" && flag != L"--save-after" &&
+                flag != L"--profile-dump" && flag != L"--profiler" && flag != L"--view-mode")
+                throw std::invalid_argument("Unsupported DX12 editor option: " + narrow(argv[i]));
+#endif
             if (wcscmp(argv[i], L"--exit-after-frame") == 0 && i + 1 < argc) {
                 options.exitAfterFrame = static_cast<uint64_t>(_wtoi64(argv[++i]));
             } else if (wcscmp(argv[i], L"--scene") == 0 && i + 1 < argc) {
@@ -191,7 +212,9 @@ namespace {
             } else if (wcscmp(argv[i], L"--dump-diagnostics") == 0) {
                 options.dumpDiagnosticsOnExit = true;
             } else if (wcscmp(argv[i], L"--raw-codec") == 0) {
+#ifndef VOXEL_DX12_ONLY
                 compute::svo::setSectorCodecBypass(true);
+#endif
             } else if (wcscmp(argv[i], L"--render-list") == 0) {
                 options.renderListModeSet = true;
 
@@ -268,6 +291,9 @@ namespace {
                              "The names are the ones in the viewport's combo.", name);
                 }
             }
+#ifdef VOXEL_DX12_ONLY
+            else throw std::invalid_argument("Missing value for " + narrow(argv[i]));
+#endif
         }
 
         LocalFree(argv);
@@ -278,10 +304,24 @@ namespace {
     }
 }
 
+#ifdef VOXEL_DX12_ONLY
+int editor::runNativeEditor(Microsoft::WRL::ComPtr<ID3D12InfoQueue>* debugQueue) {
+    auto options = parseCommandLine();
+    if (options.startupScene.empty()) options.startupScene = "assets/scenes/Foundry.scene";
+    if (renderer::isPageFeedbackMode(options.viewMode))
+        throw std::invalid_argument("PageID feedback views require the CUDA editor");
+    if (options.exerciseEdits && (!options.headless || options.exitAfterFrame < 125))
+        throw std::invalid_argument("--exercise-edits requires --exit-after-frame 125 or later");
+    if (!options.headlessWidth || !options.headlessHeight ||
+        options.headlessWidth > 8192 || options.headlessHeight > 8192)
+        throw std::invalid_argument("Invalid viewport");
+    if (!options.captureDir.empty()) std::filesystem::create_directories(options.captureDir);
+#else
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     core::Logger::init();
 
     const editor::EditorRunOptions options = parseCommandLine();
+#endif
     if (options.headless) {
         LOG_INFO("[Editor] Headless: fixed camera route, scene target pinned to {}x{}, "
                  "exiting after {} frame(s).",
@@ -295,6 +335,12 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
         return 1;
     }
 
+#ifdef VOXEL_DX12_ONLY
+    if (debugQueue) DX_CHECK(app.nativeDevice()->QueryInterface(IID_PPV_ARGS(debugQueue->GetAddressOf())));
+    app.run();
+    return app.failedToBoot() ? 1 : 0;
+#else
     app.run();
     return app.failedToBoot() ? editor::kCudaBootFailed : 0;
+#endif
 }

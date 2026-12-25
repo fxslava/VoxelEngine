@@ -1,6 +1,7 @@
 #pragma once
 #include "editor/editorCamera.h"
 #include <algorithm>
+#include <cmath>
 
 namespace editor::route {
     struct CameraWaypoint {
@@ -31,6 +32,19 @@ namespace editor::route {
         while (delta >  DirectX::XM_PI) delta -= DirectX::XM_2PI;
         while (delta < -DirectX::XM_PI) delta += DirectX::XM_2PI;
         return a + delta * t;
+    }
+
+    // Hold the opening shot through edit/undo, approach the gateway
+    // and pull back across the clipmap boundaries. Frame numbers are zero-based.
+    inline void foundry(EditorCamera& camera, uint64_t frame) {
+        const DirectX::XMFLOAT3 start{-109,78,-187}, gate{0,24,-62}, farView{0,138,-370};
+        const auto& from = frame < 210 ? start : gate;
+        const auto& to = frame < 210 ? gate : farView;
+        const float t = easeInOut((static_cast<float>(frame) - (frame < 210 ? 125.f : 210.f)) / 55.f);
+        const DirectX::XMFLOAT3 eye{lerp(from.x,to.x,t),lerp(from.y,to.y,t),lerp(from.z,to.z,t)};
+        const float horizontal = std::hypot(eye.x, eye.z);
+        camera.setPose(eye, std::atan2(-eye.x,-eye.z), std::atan2(eye.y-25.f,horizontal),
+                       std::hypot(horizontal,eye.y-25.f));
     }
 
     inline void apply(EditorCamera& camera, uint64_t frameIndex) {

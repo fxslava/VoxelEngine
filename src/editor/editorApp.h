@@ -5,15 +5,19 @@
 #include "core/window.h"
 #include "editor/commands/editorUndo.h"
 #include "editor/editorCamera.h"
-#include "editor/editorPhysics.h"
 #include "editor/editorRenderer.h"
 #include "editor/editorScene.h"
 #include "editor/editorUI.h"
 #include "editor/bootTask.h"
-#include "editor/editorVoxelWorld.h"
 #include "editor/panels/loadingOverlay.h"
+#ifdef VOXEL_DX12_ONLY
+#include "editor/dx12EditorWorld.h"
+#else
+#include "editor/editorPhysics.h"
+#include "editor/editorVoxelWorld.h"
 #include "editor/traceReplay.h"
 #include "editor/voxelizeService.h"
+#endif
 #include "input/inputManager.h"
 
 #include <cstdint>
@@ -24,6 +28,10 @@
 namespace editor {
     struct EditorRunOptions {
         uint64_t exitAfterFrame = 0;
+#ifdef VOXEL_DX12_ONLY
+        bool exerciseEdits = false;
+        std::string captureDir;
+#endif
 
         std::string startupScene;
 
@@ -184,6 +192,9 @@ namespace editor {
 
         bool initialize();
         void run();
+#ifdef VOXEL_DX12_ONLY
+        ID3D12Device* nativeDevice() { return renderer.getDevice()->getNativeDevice(); }
+#endif
         bool failedToBoot() const { return bootStage == BootStage::Failed; }
 
     private:
@@ -213,6 +224,7 @@ namespace editor {
 
         bool applyHeadlessCamera(uint64_t frameIndex);
 
+#ifndef VOXEL_DX12_ONLY
         // Record and replay are owned by two different things -- the render manager and
         // this class -- so the hooks that join them into one status live here.
         void wireTraceControls();
@@ -328,12 +340,15 @@ namespace editor {
         void updatePlayMode(float deltaTime);
 
         void enterPlayMode();
+#endif
 
 #ifdef ENGINE_EDITOR
 
+#ifndef VOXEL_DX12_ONLY
         void processAssetRequests();
 
         void processSculptInput();
+#endif
 
         void processEditorActions();
 
@@ -351,6 +366,9 @@ namespace editor {
 
         EditorUndo undoHistory;
 
+#ifdef VOXEL_DX12_ONLY
+        Dx12EditorWorld voxelWorld;
+#else
         EditorPhysics physicsRuntime;
 
         EditorVoxelWorld voxelWorld;
@@ -358,6 +376,7 @@ namespace editor {
         VoxelizeService voxelizeService;
 
         TraceReplay traceReplay;
+#endif
 
         BootTask bootTask;
 

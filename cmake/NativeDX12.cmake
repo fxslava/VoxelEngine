@@ -9,9 +9,8 @@ endif()
 set_target_properties(EditorApp PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_editor_dir}")
 
 set(_native_renderer ${SOURCE_RENDERER_CORE} ${SOURCE_RENDERER_GRAPH}
-                     ${SOURCE_RENDERER_PASSES} ${SOURCE_ASSETS})
+                     ${SOURCE_RENDERER_PASSES})
 list(REMOVE_ITEM _native_renderer
-    src/renderer/passes/debugViewPass.cpp
     src/renderer/passes/worldPosProbePass.cpp
     src/renderer/passes/pageIdFeedbackPass.cpp)
 file(GLOB _native_compute CONFIGURE_DEPENDS RELATIVE "${CMAKE_SOURCE_DIR}" src/dxcompute/*.cpp)
@@ -25,6 +24,8 @@ add_library(voxel_dx12_shared STATIC
     src/compute/svo/voxelizeFootprint.cpp
     src/compute/svo/coarsePageSpace.cpp
     src/compute/svo/virtualGeometryFrame.cpp
+    src/compute/svo/csgSpatialIndex.cpp
+    src/compute/svo/proceduralPrimitive.cpp
     src/compute/svo/csgBounds.cpp
     src/compute/svo/csgTree.cpp
     src/compute/svo/csgCompiler.cpp)
@@ -40,10 +41,27 @@ add_library(voxel_dx12_density STATIC
 engine_target_defaults(voxel_dx12_density)
 target_link_libraries(voxel_dx12_density PUBLIC voxel_dx12_shared PRIVATE d3d12 d3dcompiler)
 
-add_executable(EditorDx12 ${_native_compute} ${_native_renderer})
+add_library(voxel_dx12_scene STATIC ${SOURCE_ASSETS}
+    src/editor/editorScene.cpp src/editor/commands/commandHistory.cpp
+    src/editor/commands/editorCommands.cpp)
+engine_target_defaults(voxel_dx12_scene)
+target_include_directories(voxel_dx12_scene PRIVATE ${cgltf_SOURCE_DIR} ${stb_SOURCE_DIR})
+target_link_libraries(voxel_dx12_scene PUBLIC voxel_dx12_density engine_rhi PRIVATE nlohmann_json::nlohmann_json)
+
+# Use the same composition root, panels and commands as EditorCuda. The camera
+# already lives in voxel_dx12_shared for the device-free tests.
+include(src/editor/editorSources.cmake)
+list(REMOVE_ITEM EDITOR_SOURCES
+    editorCamera.cpp cameraState.cpp editorPhysics.cpp editorVoxelWorld.cpp
+    voxelizeService.cpp traceReplay.cpp editorScene.cpp
+    commands/commandHistory.cpp commands/editorCommands.cpp)
+list(TRANSFORM EDITOR_SOURCES PREPEND "src/editor/")
+add_executable(EditorDx12 ${_native_compute} ${_native_renderer} ${EDITOR_SOURCES}
+    src/renderer/frameCapture.cpp src/editor/dx12EditorWorld.cpp)
+target_compile_definitions(EditorDx12 PRIVATE ENGINE_EDITOR)
 engine_target_defaults(EditorDx12)
 target_include_directories(EditorDx12 PRIVATE ${cgltf_SOURCE_DIR} ${stb_SOURCE_DIR})
-target_link_libraries(EditorDx12 PRIVATE voxel_dx12_density engine_rhi imgui_backends_vendor
+target_link_libraries(EditorDx12 PRIVATE voxel_dx12_scene engine_rhi imgui_backends_vendor imguizmo_vendor
     nlohmann_json::nlohmann_json d3dcompiler)
 set_target_properties(EditorDx12 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_editor_dir}")
 
@@ -61,6 +79,10 @@ add_dependencies(EditorApp EditorDx12 deploy_hlsl_EditorApp)
 
 # Host contracts shared with CUDA. These tests run without any CUDA installation.
 add_executable(NativeVoxelTests
+    tests/dxcompute/editorScene.cpp
+    tests/suites/test_dx12_residency.cpp
+    tests/suites/test_editor_undo.cpp
+    tests/suites/test_csg_deletion.cpp
     tests/suites/test_backend_selection.cpp
     tests/suites/test_camera_state.cpp
     tests/suites/test_editor_camera_ray.cpp
@@ -69,11 +91,12 @@ add_executable(NativeVoxelTests
     tests/suites/test_page_id_feedback.cpp
     tests/suites/test_csg_bounds.cpp
     tests/suites/test_csg_compiler.cpp
+    tests/suites/test_csg_spatial_index.cpp
     tests/suites/test_csg_tree.cpp
     tests/suites/test_coarse_page_space.cpp
     tests/suites/test_virtual_geometry_frame.cpp
     tests/suites/test_vista_manager.cpp)
-target_link_libraries(NativeVoxelTests PRIVATE voxel_dx12_shared GTest::gtest)
+target_link_libraries(NativeVoxelTests PRIVATE voxel_dx12_scene GTest::gtest)
 add_test(NAME NativeVoxelContracts COMMAND NativeVoxelTests)
 
 add_executable(MeshGpuTests tests/dxcompute/meshGpu.cpp src/dxcompute/mesh.cpp)

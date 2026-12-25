@@ -62,11 +62,11 @@ namespace {
         scene.beginOpen(path);
         scene.destroyEntityTree(sphere);
         EXPECT_FALSE(drainFileTask());
-        EXPECT_EQ(scene.findByUUID(id), entt::null);
+        EXPECT_EQ(scene.findByUUID(id), static_cast<entt::entity>(entt::null));
         scene.beginOpen(path);
         ASSERT_TRUE(drainFileTask()) << scene.diagnostic();
         const auto loaded = scene.findByUUID(id);
-        ASSERT_NE(loaded, entt::null);
+        ASSERT_NE(loaded, static_cast<entt::entity>(entt::null));
         EXPECT_FLOAT_EQ(scene.registry().get<core::VoxelSphereComponent>(loaded).radius, 10.0f);
         EXPECT_FALSE(scene.isDirty());
         EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(path).replace_extension(".layers")));
@@ -89,11 +89,11 @@ namespace {
         entt::entity last = entt::null;
         for (unsigned i = 0; i < dxcompute::Density::MaxPrimitives; ++i) {
             last = scene.instantiateCsgPrimitive(core::VoxelPrimitiveKind::Cylinder, "Column", {});
-            ASSERT_NE(last, entt::null);
+            ASSERT_NE(last, static_cast<entt::entity>(entt::null));
         }
-        EXPECT_EQ(scene.duplicate(last), entt::null);
-        EXPECT_EQ(scene.instantiateCsgPrimitive(core::VoxelPrimitiveKind::Box, "Excess", {}), entt::null);
+        EXPECT_EQ(scene.duplicate(last), static_cast<entt::entity>(entt::null));
+        EXPECT_EQ(scene.instantiateCsgPrimitive(core::VoxelPrimitiveKind::Box, "Excess", {}), static_cast<entt::entity>(entt::null));
         scene.destroyEntity(last);
-        EXPECT_NE(scene.instantiateCsgPrimitive(core::VoxelPrimitiveKind::Box, "Replacement", {}), entt::null);
+        EXPECT_NE(scene.instantiateCsgPrimitive(core::VoxelPrimitiveKind::Box, "Replacement", {}), static_cast<entt::entity>(entt::null));
     }
 }

@@ -1,8 +1,6 @@
 #pragma once
 #include "renderer/passes/iRenderPipeline.h"
-#ifndef VOXEL_DX12_ONLY
 #include "renderer/passes/debugViewPass.h"
-#endif
 #include "renderer/passes/geometryPass.h"
 #include "renderer/passes/standardPasses.h"
 #include "renderer/passes/indirectVoxelPass.h"
@@ -37,9 +35,7 @@ namespace renderer {
 
             passes.push_back(std::make_unique<LightingPass>());
 
-#ifndef VOXEL_DX12_ONLY
             passes.push_back(std::make_unique<DebugViewPass>(vManager));
-#endif
 
             passes.push_back(std::make_unique<GridPass>());
             passes.push_back(std::make_unique<CursorBoxPass>());

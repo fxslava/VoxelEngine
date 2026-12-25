@@ -90,6 +90,7 @@ namespace editor {
         applyTheme();
 
         if (kProceduralEditor) {
+            grid.enabled = false;
             showContentBrowser = false;
             showConsole = false;
             showWorldSettings = false;

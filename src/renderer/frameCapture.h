@@ -1,0 +1,20 @@
+#pragma once
+#include "rhi/device/graphicsDevice.h"
+#include "rhi/device/d3d12CommandList.h"
+#include "rhi/resources/gpuTexture.h"
+#include <string>
+
+namespace renderer {
+    // Explicit validation captures only. The normal presentation path has
+    // neither a readback allocation nor a capture fence.
+    class FrameCapture {
+    public:
+        void record(rhi::graphicsDevice&, rhi::d3d12CommandList&, rhi::gpuResource&,
+                    D3D12_RESOURCE_STATES restore);
+        void save(rhi::graphicsDevice&, const std::string& path);
+    private:
+        rhi::gpuBuffer capture;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+        UINT64 bytes = 0;
+    };
+}

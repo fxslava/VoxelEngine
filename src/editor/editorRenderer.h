@@ -26,8 +26,6 @@
 namespace editor {
     class EditorRenderer final : public core::iRenderer {
     public:
-        static constexpr float kSceneClearColor[4] = { 0.106f, 0.118f, 0.137f, 1.0f };
-
         void initialize(HWND hwnd, const rhi::graphicsSettings& settings) override;
         void initializePipelines(core::AssetManager* assetManager,
                                  compute::render::VoxelRenderManager* vManager) override;
@@ -37,6 +35,9 @@ namespace editor {
         bool render(entt::registry& registry, uint64_t waitSimValue = 0, uint64_t signalSimValue = 0) override;
 
         bool renderLoadingFrame();
+#ifdef VOXEL_DX12_ONLY
+        void captureNextFrame(const std::string& path) { capturePath = path; }
+#endif
 
         void resize(int width, int height) override;
         void setRenderResolution(int width, int height) override;
@@ -149,5 +150,8 @@ namespace editor {
 
         bool imguiInitialized = false;
         bool deviceLost = false;
+#ifdef VOXEL_DX12_ONLY
+        std::string capturePath;
+#endif
     };
 }

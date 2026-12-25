@@ -271,6 +271,7 @@ namespace renderer {
                 auto* commands = rgCtx.getResource(data.meshChunkCmds[0]);
                 for (const auto& range : voxelManager->ranges) {
                     const uint32_t lod = range.lod;
+                    if (!voxelManager->drawsLod(lod)) continue;
                     const float step = config.getVoxelSizeX() * (1u << lod);
                     auto modelMat = DirectX::XMMatrixScaling(step, step, step) *
                         DirectX::XMMatrixTranslation(config.worldMin.x, config.worldMin.y, config.worldMin.z);
@@ -301,6 +302,8 @@ namespace renderer {
 
 #ifdef VOXEL_DX12_ONLY
                     PushConstants constants = {};
+                    constants.extraData = packVoxelMeshDebug(
+                        static_cast<VoxelMeshDebugMode>(voxelManager->meshDebugMode()), lod, 0);
                     cmdList.pushGraphicsConstants(constants);
                     cmdList.executeIndirect(cmdSigDrawInstanced.Get(), range.count, commands,
                                             UINT64(range.first) * sizeof(D3D12_DRAW_ARGUMENTS));

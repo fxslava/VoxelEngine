@@ -31,10 +31,14 @@ namespace renderer {
             rgResourceHandle pageIds;
         };
 
+#ifdef VOXEL_DX12_ONLY
+        constexpr bool wantsPageIds = false;
+#else
         const bool wantsPageIds = isPageFeedbackMode(ctx.viewMode)
                                && voxelManager != nullptr
                                && voxelManager->isDataReady()
                                && voxelManager->wantsPageVisibility();
+#endif
 
         const uint32_t tilesX = (ctx.renderWidth  + 7) / 8;
         const uint32_t tilesY = (ctx.renderHeight + 7) / 8;

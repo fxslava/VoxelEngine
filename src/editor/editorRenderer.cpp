@@ -1,4 +1,7 @@
 #include "editor/editorRenderer.h"
+#ifdef VOXEL_DX12_ONLY
+#include "renderer/frameCapture.h"
+#endif
 
 #include "renderer/passes/hybridPipeline.h"
 
@@ -158,7 +161,11 @@ namespace editor {
 
         io.ConfigDockingWithShift = false;
 
+#ifdef VOXEL_DX12_ONLY
+        io.IniFilename = "editorLayoutDx12.ini";
+#else
         io.IniFilename = "editorLayout.ini";
+#endif
 
         if (!ImGui_ImplWin32_Init(hwnd)) throw std::runtime_error("ImGui_ImplWin32_Init failed");
 
@@ -206,7 +213,9 @@ namespace editor {
 
         D3D12_CLEAR_VALUE clearValue = {};
         clearValue.Format = kSceneFormat;
-        std::memcpy(clearValue.Color, kSceneClearColor, sizeof(clearValue.Color));
+        // The graph clears imported render targets with its default texture descriptor.
+        const renderer::textureDesc imported{};
+        std::memcpy(clearValue.Color, imported.clearColor, sizeof(clearValue.Color));
 
         const bool created = sceneTarget.createTexture2DWithViews(
             device.getNativeDevice(),
@@ -277,9 +286,8 @@ namespace editor {
 
         activePipeline->addToGraph(frameGraph, ctx);
 
-        if (frameGraph.compile()) {
-            frameGraph.execute(&frameList);
-        }
+        if (!frameGraph.compile()) throw std::runtime_error("Editor render graph compilation failed");
+        frameGraph.execute(&frameList);
 
         frameGraph.clear();
 
@@ -343,6 +351,11 @@ namespace editor {
 
         // Before close(), because ResolveQueryData is a command like any other.
         gpuProfiler.endFrame(nativeList);
+#ifdef VOXEL_DX12_ONLY
+        renderer::FrameCapture capture;
+        if (!capturePath.empty())
+            capture.record(device, frameList, sceneTarget, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+#endif
 
         frameList.close();
 
@@ -357,15 +370,19 @@ namespace editor {
         gpuProfiler.markSubmitted();
 
         if (signalSimValue > 0) {
-            device.getMainQueue()->getNativeQueue()->Signal(device.getSimFence(), signalSimValue);
+            DX_CHECK(device.getMainQueue()->getNativeQueue()->Signal(device.getSimFence(), signalSimValue));
         }
 
         rtManager.endFrame();
+#ifdef VOXEL_DX12_ONLY
+        if (!capturePath.empty()) {
+            capture.save(device, capturePath);
+            capturePath.clear();
+        }
+#endif
 
         {
-            // present() flushes the queue, so this bar is the frame's real wait on the
-            // GPU -- not the swap chain's own latency.
-            PROFILE_CPU_LANE(core::ProfileLane::Render, "Present + flush");
+            PROFILE_CPU_LANE(core::ProfileLane::Render, "Present");
             if (!device.present()) {
                 deviceLost = true;
                 return false;

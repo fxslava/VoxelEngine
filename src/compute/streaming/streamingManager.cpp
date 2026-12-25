@@ -1,4 +1,5 @@
 #include "compute/streaming/streamingManager.h"
+#include "compute/streaming/windowLayerSource.h"
 
 #include "compute/streaming/packetContainer.h"
 #include "compute/svo/voxelLayer.h"
@@ -750,54 +751,45 @@ namespace compute::streaming {
         outOccupancy = 0;
         if (!m_layers || sx < 0 || sy < 0 || sz < 0) return false;
 
-        for (const std::unique_ptr<VoxelLayer>& owned : m_layers->layers()) {
-            const VoxelLayer* layer = owned.get();
-            if (!layer || !layer->isReady()) continue;
+        const auto* layer = windowLayerSource(m_layers->layers(), lod, sx, sy, sz);
+        if (!layer) return false;
 
-            // PATH B IS NOT THIS PATH. A RAW layer is served by VoxelLayerCache, on demand,
-            // through the compositor -- so refusing it here is what makes the sweep mark the
-            // cell absent and stop proposing it, instead of filing a ticket every tick for
-            // bytes that would bypass the ring on arrival anyway. The composer is told the
-            // same thing by anyStreamedCovers(), which is why the cell is not merely dropped.
-            if (!layer->streamsCompressed()) continue;
+        const SectorSpace* space = layer->cascades().cascade(lod);
+        if (!space || !space->isValid()) return false;
 
-            const SectorSpace* space = layer->cascades().cascade(lod);
-            if (!space || !space->isValid()) continue;
+        const compute::svo::SectorGrid grid = space->sectorGrid();
+        if ((uint32_t)sx >= grid.x || (uint32_t)sy >= grid.y || (uint32_t)sz >= grid.z) {
+            return false;
+        }
 
-            const compute::svo::SectorGrid grid = space->sectorGrid();
-            if ((uint32_t)sx >= grid.x || (uint32_t)sy >= grid.y || (uint32_t)sz >= grid.z) {
-                continue;
-            }
+        const uint32_t sectorIndex = (uint32_t)sy * (grid.x * grid.z)
+                                   + (uint32_t)sz * grid.x
+                                   + (uint32_t)sx;
 
-            const uint32_t sectorIndex = (uint32_t)sy * (grid.x * grid.z)
-                                       + (uint32_t)sz * grid.x
-                                       + (uint32_t)sx;
+        uint64_t offset = 0, occupancy = 0;
+        uint32_t bytes = 0;
 
-            uint64_t offset = 0, occupancy = 0;
-            uint32_t bytes = 0;
+        if (layer->isFileBacked()
+            && layer->file().locate(lod, sectorIndex, offset, bytes, occupancy)) {
+            out = SectorRef{ layer->uuid(), lod, sectorIndex, sx, sy, sz };
+            out.publication = layer->publication();
+            out.path = layer->filePath();
+            out.offset = offset;
+            out.bytes = bytes;
+            outBytes = bytes;
+            outOccupancy = occupancy;
+            return true;
+        }
 
-            if (layer->isFileBacked()
-                && layer->file().locate(lod, sectorIndex, offset, bytes, occupancy)) {
-                out = SectorRef{ layer->uuid(), lod, sectorIndex, sx, sy, sz };
-                out.publication = layer->publication();
-                out.path = layer->filePath();
-                out.offset = offset;
-                out.bytes = bytes;
-                outBytes = bytes;
-                outOccupancy = occupancy;
-                return true;
-            }
-
-            // Not saved yet. A layer baked this session lives in host RAM, and the sweep
-            // reads it straight through rather than filing an I/O ticket nobody could
-            // service -- otherwise everything just voxelized would read as holes.
-            if (layer->store().hasSector(lod, sectorIndex)) {
-                out = SectorRef{ layer->uuid(), lod, sectorIndex, sx, sy, sz };
-                out.publication = layer->publication();
-                outBytes = 0;
-                outOccupancy = 0;
-                return true;
-            }
+        // Not saved yet. A layer baked this session lives in host RAM, and the sweep
+        // reads it straight through rather than filing an I/O ticket nobody could
+        // service -- otherwise everything just voxelized would read as holes.
+        if (layer->store().hasSector(lod, sectorIndex)) {
+            out = SectorRef{ layer->uuid(), lod, sectorIndex, sx, sy, sz };
+            out.publication = layer->publication();
+            outBytes = 0;
+            outOccupancy = 0;
+            return true;
         }
         return false;
     }
@@ -882,15 +874,19 @@ namespace compute::streaming {
                 ref.lod = cell.lod;
                 ref.sx = cell.sx; ref.sy = cell.sy; ref.sz = cell.sz;
 
-                if (decodeFromVram(ref)) { ++vramDecodes; continue; }
+                const auto slot = m_occupancyCube[cell.lod].find(cell.sx, cell.sy, cell.sz);
+                if (slot != kInvalidToroidalSlot) {
+                    ref.publication = m_sources[m_occupancyBase[cell.lod] + slot].publication;
+                    if (currentSource(ref) && decodeFromVram(ref)) { ++vramDecodes; continue; }
+                }
             }
 
             SectorRef ref;
             uint32_t bytes = 0;
             uint64_t occupancy = 0;
             if (!resolveSector(cell.lod, cell.sx, cell.sy, cell.sz, ref, bytes, occupancy)) {
-                // NOTHING WAS EVER BAKED HERE, which is an answer. Marking it stops the
-                // sweep proposing it every tick for as long as the window covers it.
+                // Either absent or owned by the demand composer. Neither is
+                // a streaming hole. Registry changes re-evaluate this decision.
                 m_pages.markSectorAbsent(cell.lod, cell.sx, cell.sy, cell.sz);
                 ++m_stats.sectorsAbsent;
                 continue;

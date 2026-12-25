@@ -1,4 +1,5 @@
 #include "compute/svo/coarsePager.h"
+#include "compute/streaming/windowLayerSource.h"
 
 #include "compute/streaming/packetContainer.h"
 #include "compute/streaming/voxelPacket.h"
@@ -291,10 +292,12 @@ namespace compute::svo {
         const auto* cube = m_toroidal ? m_toroidal->cube(lod) : nullptr;
         if (!revision && m_layers && !m_layers->empty()) {
             const int32_t span = static_cast<int32_t>(coarseGroupSpan(lod));
+            const auto* source = streaming::windowLayerSource(m_layers->layers(), lod,
+                unit.x / kSectorEdge, unit.y / kSectorEdge, unit.z / kSectorEdge);
             for (const auto& layer : m_layers->layers()) {
                 if (!layer || !layer->coversGroup(unit.x * span, unit.y * span, unit.z * span, span))
                     continue;
-                compose = compose || !layer->streamsCompressed() || m_layers->size() != 1
+                compose = compose || source != layer.get()
                         || !cube || !cube->covers(unit.x, unit.y, unit.z);
                 const auto* space = layer->cascades().cascade(lod);
                 if (!space || !space->isValid()) continue;

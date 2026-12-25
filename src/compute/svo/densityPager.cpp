@@ -1,4 +1,5 @@
 #include "compute/svo/densityPager.h"
+#include "compute/streaming/windowLayerSource.h"
 #include "compute/svo/voxelLayer.h"
 #include "core/profiler.h"
 
@@ -156,7 +157,8 @@ bool DensityPager::needsComposition(int32_t x, int32_t y, int32_t z) const {
     if (!m_layers || !m_layers->anyCovers(x, y, z)) return false;
     const auto* cube = streamed() ? m_toroidal->cube(0) : nullptr;
     return !cube || !cube->covers(x, y, z)
-        || m_layers->size() != 1 || !m_layers->anyStreamedCovers(x, y, z)
+        || !streaming::windowLayerSource(m_layers->layers(), 0, x / kSectorEdge,
+                                         y / kSectorEdge, z / kSectorEdge)
         || (m_hasProcedural && m_hasProcedural());
 }
 

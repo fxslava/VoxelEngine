@@ -15,6 +15,7 @@
 // drift here is a hole in the world or a page handed to two owners.
 
 #include <gtest/gtest.h>
+#include "compute/streaming/windowLayerSource.h"
 #include "compute/svo/vistaManager.h"
 #include "compute/svo/voxelDataProvider.h"
 #include <array>
@@ -452,4 +453,54 @@ TEST_F(PlannerTest, OffScreenAuthoringLeavesEveryCameraDecisionUnchanged) {
     EXPECT_GT(edits.stats().evictions, 0u);
     EXPECT_TRUE(edits.close());
     fs::remove_all(directory);
+}
+
+namespace {
+struct WindowLayer {
+    int32_t x = 0;
+    bool compressed = true;
+    core::VoxelBlendMode blend = core::VoxelBlendMode::Union;
+
+    bool isReady() const { return true; }
+    bool streamsCompressed() const { return compressed; }
+    const WindowLayer& desc() const { return *this; }
+    bool coversGroup(int32_t left, int32_t y, int32_t z, uint32_t span) const {
+        return y == 0 && z == 0 && left <= x && x < left + int32_t(span);
+    }
+};
+}
+
+TEST(WindowSourceTest, OverlappingCompressedSourcesBypassTheWindowInEitherOrder) {
+    using compute::streaming::windowLayerSource;
+    std::vector<std::unique_ptr<WindowLayer>> layers;
+    layers.push_back(std::make_unique<WindowLayer>(WindowLayer{3}));
+    EXPECT_EQ(windowLayerSource(layers, 0, 0, 0, 0), layers[0].get());
+    layers.push_back(std::make_unique<WindowLayer>(WindowLayer{3}));
+    for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
+        EXPECT_EQ(windowLayerSource(layers, lod, 0, 0, 0), nullptr);
+        std::swap(layers[0], layers[1]);
+        EXPECT_EQ(windowLayerSource(layers, lod, 0, 0, 0), nullptr);
+    }
+    layers[1]->x = 0;
+    EXPECT_EQ(windowLayerSource(layers, 0, 0, 0, 0), nullptr);
+    layers[1]->x = 4;
+    EXPECT_EQ(windowLayerSource(layers, 0, 0, 0, 0), layers[0].get());
+    EXPECT_EQ(windowLayerSource(layers, 0, 1, 0, 0), layers[1].get());
+    EXPECT_EQ(windowLayerSource(layers, 1, 0, 0, 0), nullptr);
+    layers.pop_back();
+    EXPECT_EQ(windowLayerSource(layers, 1, 0, 0, 0), layers[0].get());
+}
+
+TEST(WindowSourceTest, RawAndNonAdditiveContributionsRequireTheComposer) {
+    using compute::streaming::windowLayerSource;
+    std::vector<std::unique_ptr<WindowLayer>> layers;
+    layers.push_back(std::make_unique<WindowLayer>(WindowLayer{3, false}));
+    EXPECT_EQ(windowLayerSource(layers, 0, 0, 0, 0), nullptr);
+    layers[0]->compressed = true;
+    layers[0]->blend = core::VoxelBlendMode::Subtract;
+    EXPECT_EQ(windowLayerSource(layers, 0, 0, 0, 0), nullptr);
+    layers[0]->blend = core::VoxelBlendMode::Union;
+    EXPECT_EQ(windowLayerSource(layers, 0, -1, 0, 0), nullptr);
+    EXPECT_EQ(windowLayerSource(layers, 0, 1, 0, 0), nullptr);
+    EXPECT_EQ(windowLayerSource(layers, 0, 0, 0, 0), layers[0].get());
 }

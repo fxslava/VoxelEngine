@@ -101,12 +101,22 @@ namespace dxcompute {
 
     bool Density::occupied(const Page& p) const {
         if (p.lod >= SVO_MAX_LODS) return false;
-        if (!live_.isEmpty() && boundsOverlap(live_, csgCoarseQueryBounds(config_, p.x, p.y, p.z, p.lod))) {
+        const auto query = csgCoarseQueryBounds(config_, p.x, p.y, p.z, p.lod);
+        if (boundsOverlap(live_, query)) {
             if (!spatial_.isBuilt()) return true;
             const int span = static_cast<int>(coarseGroupSpan(p.lod));
             const auto group = coarseGroupOf(p.x * span, p.y * span, p.z * span, p.lod,
                                               config_.gridX, config_.gridY, config_.gridZ);
             if (group.valid && spatial_.mayHoldGeometry(p.lod, group.index)) return true;
+            // The index aggregates exact cells. Coarse taps straddle their
+            // faces, so a nominally empty cell can still sample a neighbour.
+            // Check the compiler's padded box against at most MaxPrimitives
+            // leaves rather than traversing a coarse cell's entire fine grid.
+            if (p.lod > 0 && group.valid) {
+                for (const auto& node : tree_.nodes())
+                    if (node.isPrimitive && boundsOverlap(tree_.influenceBounds(node.uuid), query))
+                        return true;
+            }
         }
         for (auto& layer : layers_)
             if (layer->occupied(p)) return true;

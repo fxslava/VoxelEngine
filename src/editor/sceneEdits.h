@@ -1,5 +1,5 @@
 #pragma once
-#include "compute/svo/voxelDataProvider.h"
+#include "compute/svo/terrainStore.h"
 #include "scene/sceneComponents.h"
 #include "scene/uuid.h"
 #include <entt/entt.hpp>
@@ -53,11 +53,15 @@ namespace editor {
             delete data;
             if (!keep) {
                 std::error_code ignored;
-                for (auto file : {"edits.vxd", "edits.vxd.compact", "edits.vxd.compact.saving"})
+                for (auto file : {"terrain.vta", "edits.vxd", "edits.vxd.compact", "edits.vxd.compact.saving"})
                     fs::remove(work / file, ignored);
                 fs::remove(work, ignored);
             }
         });
+        if (!source.empty() && fs::exists(source / "terrain.vta", ec)) {
+            if (!fs::copy_file(source / "terrain.vta", work / "terrain.vta", ec)) return {};
+        }
+        if (ec) return {};
         if (!source.empty() && fs::exists(source / "edits.vxd", ec))
             return p->openSnapshot(source, work) ? p : nullptr;
         return !ec && p->open(work) ? p : nullptr;
@@ -79,6 +83,7 @@ namespace editor {
         std::error_code ec;
         auto directory = editDirectory(path);
         if (directory != layerRoot(path)) return false;
+        if (edits && edits->terrain().generation()) return false; // Requires a manifest.
         if ((!edits || !edits->generation()) &&
             !std::filesystem::exists(directory / "edits.vxd", ec)) return !ec;
         return edits && edits->saveTo(directory);

@@ -21,6 +21,7 @@
 #include <unistd.h>
 #endif
 
+#include "terrainStore.h"
 namespace compute::svo {
     namespace {
         namespace fs = std::filesystem;
@@ -507,7 +508,16 @@ namespace compute::svo {
         }
     };
 
-    VoxelDataProvider::VoxelDataProvider() : m(std::make_unique<Impl>()) {}
+    VoxelDataProvider::VoxelDataProvider() : m(std::make_unique<Impl>()), atlas(std::make_unique<TerrainStore>()) {}
+
+    uint64_t VoxelDataProvider::contentGeneration() const {
+        return generation() + atlas->generation();
+    }
+
+    void VoxelDataProvider::markTerrainSaved(uint64_t revision) {
+        std::lock_guard lock(m->mutex);
+        savedTerrain = revision;
+    }
 
     VoxelDataProvider::~VoxelDataProvider() {
 
@@ -572,6 +582,8 @@ namespace compute::svo {
         const auto path = directory / journalName;
         VoxelEditGrid grid;
         if (!scan(path, maxKeys, index, rev, end, false, &grid)) return false;
+        if (!atlas->open(directory)) return false;
+        savedTerrain = atlas->generation();
         std::lock_guard lock(m->mutex);
         m->index = std::move(index);
         m->grid = grid;
@@ -616,10 +628,10 @@ namespace compute::svo {
         if (prior.x && (m->version || m->end))
             return prior.x == grid.x && prior.y == grid.y && prior.z == grid.z
                 && prior.originX == grid.originX && prior.originY == grid.originY
-                && prior.originZ == grid.originZ && prior.pitch == grid.pitch;
+                && prior.originZ == grid.originZ && prior.pitch == grid.pitch && atlas->bindGrid(grid);
         // A VXD1 clone acquires the only known grid from the accompanying scene.
         // Leave the original untouched and emit a tagged header on snapshot/compaction.
-        if (m->barrier || !m->jobs.empty()) return false;
+        if (m->barrier || !m->jobs.empty() || !atlas->bindGrid(grid)) return false;
         m->grid = grid;
         return true;
     }
@@ -673,7 +685,7 @@ namespace compute::svo {
 
     bool VoxelDataProvider::hasUnsavedChanges() const {
         std::lock_guard lock(m->mutex);
-        return m->active && m->saved != m->version;
+        return m->active && (m->saved != m->version || savedTerrain != atlas->generation());
     }
 
     bool VoxelDataProvider::close() {
@@ -687,6 +699,7 @@ namespace compute::svo {
         if (!ok) return false;
         lock.unlock();
         m->worker.join();
+        atlas->close();
         lock.lock();
         m->jobs.clear();
         m->writeError = false;

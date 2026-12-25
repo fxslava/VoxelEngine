@@ -200,6 +200,7 @@ namespace editor {
 #ifdef VOXEL_DX12_ONLY
         ID3D12Device* nativeDevice() { return renderer.getDevice()->getNativeDevice(); }
 #endif
+        bool failedComputeStartup() const { return computeStartupFailed; }
         bool failedToBoot() const { return bootStage == BootStage::Failed; }
 
     private:
@@ -396,6 +397,7 @@ namespace editor {
 
         LoadingOverlay bakeOverlay;
 
+        bool computeStartupFailed = false;
         BootStage bootStage = BootStage::Critical;
 
         EditorMode mode = EditorMode::Edit;

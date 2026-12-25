@@ -292,9 +292,7 @@ namespace editor {
             if (!scene.loadFromFile(runOptions.startupScene)) {
                 LOG_ERROR("[Editor] Could not open the startup scene '{}': {}",
                           runOptions.startupScene, scene.diagnostic());
-#ifdef VOXEL_DX12_ONLY
                 return false;
-#endif
             }
 
             progress.setPhaseFraction(1.0f);
@@ -385,6 +383,11 @@ namespace editor {
         camera.setFlySpeed(42.0f);
 #endif
 
+        if (runOptions.headlessCameraSet && !runOptions.headless) {
+            const auto& eye = runOptions.headlessEye;
+            camera.setPose({eye[0], eye[1], eye[2]}, 0.f, runOptions.headlessPitch, runOptions.headlessPivot);
+            camera.setFlySpeed(42.f);
+        }
         LOG_INFO("[Editor] EditorApp ready ({}x{}).", settings.width, settings.height);
         return true;
     }
@@ -394,6 +397,8 @@ namespace editor {
             if (!bootTask.poll()) return;
 
             if (!bootTask.succeeded()) {
+                // A failed script, scene load or save must never retry on another backend.
+                computeStartupFailed = std::string_view(bootTask.failedStep()) == "Starting the compute device";
                 LOG_ERROR("[Editor] Startup stopped at '{}'.", bootTask.failedStep());
                 bootStage = BootStage::Failed;
                 return;
@@ -1724,7 +1729,7 @@ namespace editor {
                 if (runOptions.terrainScript.empty()) processSculptInput();
                 else if (frameCount >= 12 && !scene.fileBusy() && voxelWorld.snapshotReady()) {
                     try {
-                        if (terrainScript.tick(runOptions.terrainScript,scene,[this] { return terrainSampler(); },brushDispatch))
+                        if (terrainScript.tick(runOptions.terrainScript,frameCount,runOptions.headlessEye,scene,[this] { return terrainSampler(); },brushDispatch))
                             runOptions.terrainScript.clear();
                     } catch (const std::exception& e) {
                         LOG_ERROR("[TerrainScript] {}", e.what());
@@ -1893,7 +1898,7 @@ namespace editor {
             const uint64_t frame = frameCount + 1;
             if (!runOptions.captureDir.empty() &&
                 (frame == 45 || (runOptions.exerciseSculpt && frame == 60) || frame == 85 || frame == 125 || frame == 210 ||
-                 frame == 300 || frame == runOptions.exitAfterFrame)) {
+                 frame == 240 || frame == 300 || frame == 540 || frame == runOptions.exitAfterFrame)) {
                 renderer.captureNextFrame((std::filesystem::path(runOptions.captureDir)
                     / ("frame-" + std::to_string(frame) + ".png")).string());
             }

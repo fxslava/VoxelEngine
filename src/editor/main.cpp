@@ -153,6 +153,13 @@ namespace {
                 options.noSplash = true;
                 continue;
             }
+            if (wcscmp(argv[i], L"--initial-camera") == 0 && i+5 < argc) {
+                options.headlessCameraSet = true;
+                for (auto& v : options.headlessEye) v = static_cast<float>(_wtof(argv[++i]));
+                options.headlessPitch = static_cast<float>(_wtof(argv[++i]));
+                options.headlessPivot = static_cast<float>(_wtof(argv[++i]));
+                continue;
+            }
             if (wcscmp(argv[i], L"--exercise-sculpt") == 0) {
                 options.exerciseSculpt = options.showSculpt = true;
                 continue;
@@ -396,6 +403,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     return app.failedToBoot() ? 1 : result;
 #else
     app.run();
-    return app.failedToBoot() ? editor::kCudaBootFailed : 0;
+    if (app.failedComputeStartup()) return editor::kCudaBootFailed;
+    return app.failedToBoot() ? 1 : 0;
 #endif
 }

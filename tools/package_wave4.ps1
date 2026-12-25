@@ -1,0 +1,78 @@
+[CmdletBinding()]
+param(
+    [string]$Destination = 'artifacts/ISOLITH/Wave4',
+    [string]$Example
+)
+$ErrorActionPreference = 'Stop'
+Push-Location (Split-Path -Parent $PSScriptRoot)
+try {
+    $root = (Get-Location).Path
+    $Destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
+    foreach ($mode in 'dx','cu') {
+        $build = "out/w4-$mode"
+        $runtime = "$build/src/editor"
+        $folder = if ($mode -eq 'dx') { 'DX12' } else { 'Portable' }
+        $dest = Join-Path $Destination $folder
+        if (Test-Path -LiteralPath $dest) { throw "Use a fresh destination. Existing package at $dest" }
+        $cache = Get-Content "$build/CMakeCache.txt"
+        $flag = if ($mode -eq 'dx') { 'OFF' } else { 'ON' }
+        if ($cache -notcontains 'CMAKE_BUILD_TYPE:STRING=Release' -or
+            $cache -notcontains "VOXEL_ENABLE_CUDA:STRING=$flag" -or
+            $cache -notcontains ('CMAKE_HOME_DIRECTORY:INTERNAL=' + $root.Replace('\','/'))) {
+            throw "Unexpected configuration for $build"
+        }
+        $compiler = ($cache -match '^CMAKE_CXX_COMPILER:FILEPATH=')[0]
+        if ($compiler -notmatch '^CMAKE_CXX_COMPILER:FILEPATH=(.*)/VC/Tools/MSVC/[^/]+/bin/') { throw 'Expected MSVC' }
+        $vc = Join-Path $Matches[1] 'VC'
+        $version = (Get-Content "$vc/Auxiliary/Build/Microsoft.VCRedistVersion.default.txt" -Raw).Trim()
+        $crt = @(Get-ChildItem "$vc/Redist/MSVC/$version/x64" -Directory | Where-Object Name -Match '^Microsoft\.VC\d+\.CRT$')
+        if ($crt.Count -ne 1) { throw "Missing or ambiguous x64 runtime" }
+        $files = [ordered]@{}
+        foreach ($file in 'EditorApp.exe','EditorDx12.exe','dxcompiler.dll','dxil.dll','WinPixEventRuntime.dll',
+                            'D3D12/D3D12Core.dll','D3D12/d3d12SDKLayers.dll') {
+            $files[$file] = "$runtime/$file"
+        }
+        foreach ($file in Get-ChildItem $crt[0].FullName -File -Filter '*.dll') { $files[$file.Name]=$file.FullName }
+        foreach ($file in Get-ChildItem src/shaders -File | Where-Object Extension -In '.hlsl','.hlsli') {
+            $path = "shaders/$($file.Name)"
+            if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash "$runtime/$path").Hash) { throw "Stale $path" }
+            $files[$path] = "$runtime/$path"
+        }
+        if ($mode -eq 'cu') {
+            $files['EditorCuda.exe']="$runtime/EditorCuda.exe"
+            foreach ($file in Get-ChildItem "$runtime/shaders/*.ptx" -File) { $files["shaders/$($file.Name)"]=$file.FullName }
+            if (!$files.Contains('shaders/composite.ptx')) { throw 'Missing CUDA terrain kernels' }
+        }
+        foreach ($asset in 'scenes/Foundry.scene','scenes/Big.scene','materials/NewMaterial.mat','DamagedHelmet.gltf',
+                           'DamagedHelmet.bin','Default_albedo.jpg','Default_AO.jpg','Default_emissive.jpg',
+                           'Default_metalRoughness.jpg','Default_normal.jpg','branding/ISOLITH.ico','branding/ISOLITH.png') {
+            $files["assets/$asset"]="assets/$asset"
+        }
+        [void](New-Item -ItemType Directory -Path "$dest/config")
+        $launch = @('@echo off','cd /d "%~dp0"','EditorApp.exe --backend auto --scene assets/scenes/Foundry.scene %*')
+        $launch | Set-Content "$dest/LaunchEditor.cmd" -Encoding ascii
+        if ($Example) {
+            $examplePath = (Resolve-Path -LiteralPath $Example).Path
+            $snapshot = (Get-Content -LiteralPath $examplePath -Raw | ConvertFrom-Json).voxelSnapshot
+            if ($snapshot.id -notmatch '^[0-9a-f]{16}$' -or $snapshot.files.PSObject.Properties.Name -ne 'terrain.vta') {
+                throw 'Expected a terrain-only example'
+            }
+            $files['assets/scenes/Canyon.scene'] = $examplePath
+            $files["assets/scenes/Canyon.layers/$($snapshot.id)/terrain.vta"] =
+                [IO.Path]::ChangeExtension($examplePath, 'layers') + "/$($snapshot.id)/terrain.vta"
+            $launch[2]='EditorApp.exe --backend auto --scene assets/scenes/Canyon.scene --initial-camera 0 556 -48 0.55 54 --show-sculpt %*'
+            $launch | Set-Content "$dest/LaunchCanyon.cmd" -Encoding ascii
+        }
+        $hashes=[ordered]@{}
+        foreach ($name in $files.Keys) {
+            $target=Join-Path $dest $name
+            [void][IO.Directory]::CreateDirectory((Split-Path -Parent ([IO.Path]::GetFullPath($target))))
+            Copy-Item -LiteralPath $files[$name] -Destination $target
+            $hashes[$name]=(Get-FileHash -LiteralPath $target).Hash
+            if ($hashes[$name] -ne (Get-FileHash -LiteralPath $files[$name]).Hash) { throw "Copy failed for $name" }
+        }
+        [ordered]@{ revision=(git rev-parse HEAD); cuda=$flag; configuration='Release'; sha256=$hashes } |
+            ConvertTo-Json -Depth 4 | Set-Content "$dest/config/wave4.json" -Encoding utf8
+        Write-Host "Staged $dest"
+    }
+} finally { Pop-Location }

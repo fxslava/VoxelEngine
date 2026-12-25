@@ -14,6 +14,6 @@ namespace editor {
         bool busy() const { return job.valid(); }
         void shutdown();
         // One asynchronous command at a time. Return true after the last completion.
-        bool tick(const std::string&, EditorScene&, TerrainPanel::Factory, compute::svo::TerrainDispatch);
+        bool tick(const std::string&, uint64_t frame, float (&eye)[3], EditorScene&, TerrainPanel::Factory, compute::svo::TerrainDispatch);
     };
 }

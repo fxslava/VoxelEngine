@@ -85,7 +85,7 @@ void TerrainScript::shutdown() {
     if(progress) progress->cancel=true;
     if(job.valid()) job.wait();
 }
-bool TerrainScript::tick(const std::string& path, EditorScene& scene, TerrainPanel::Factory factory, TerrainDispatch dispatch) {
+bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3], EditorScene& scene, TerrainPanel::Factory factory, TerrainDispatch dispatch) {
     if(!commands) {
         if(std::filesystem::file_size(path)>(8u<<20)) throw std::runtime_error("Script exceeds 8 MiB");
         commands=std::make_shared<Commands>();
@@ -104,6 +104,15 @@ bool TerrainScript::tick(const std::string& path, EditorScene& scene, TerrainPan
     if(index==commands->list.size()) return true;
     const auto& action=commands->list.at(index);
     const auto op=action.at("op").get<std::string>();
+    if (frame < action.value("atFrame", uint64_t(0))) return false;
+    if (op=="teleport") {
+        const auto v=point(action.at("eye"));
+        eye[0]=v.x;
+        eye[1]=v.y;
+        eye[2]=v.z;
+        LOG_INFO("[TerrainScript] {} teleport ok=true frame {} eye {} {} {}",index,frame,v.x,v.y,v.z);
+        return ++index==commands->list.size();
+    }
     TerrainSampler sample;
     if(op=="voxel" || op=="ray" || op=="sample" || op=="projectTop") {
         sample=factory();

@@ -512,8 +512,10 @@ namespace compute::render {
             (static_cast<uint64_t>(m_pingPong.capacityVertices()) * kBudgetHeadroomPercent) / 100u;
 
         m_budgetReleased.clear();
+        const auto* demand = m_geometry.cameraDemand();
+        ceiling.adaptive = demand && m_pingPong.liveVertices() > ceiling.budgetVertices;
         m_lastBudgetPlan = m_resolution.enforceBudget(
-            m_lastCamVox[0], m_lastCamVox[1], m_lastCamVox[2], ceiling, m_budgetReleased);
+            m_lastCamVox[0], m_lastCamVox[1], m_lastCamVox[2], ceiling, m_budgetReleased,demand);
 
         for (const ReleasedRun& dropped : m_budgetReleased) {
             m_pingPong.releaseRun(dropped.macroIdx, dropped.lod, dropped.run.storageTag);

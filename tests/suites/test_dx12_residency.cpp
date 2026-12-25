@@ -259,3 +259,37 @@ TEST(AdaptiveResidency, IdleVisibleLeafIsColdAgainAfterGraceWithoutNewTemperatur
     EXPECT_EQ(ledger.counters(0).temperatureUpdates,1u);
     EXPECT_EQ(ledger.counters(0).evictions,1u);
 }
+
+TEST(AdaptiveResidency, ProjectedThresholdJitterAndPressureAreIndependentOfMeshPopping) {
+    using namespace compute::svo;
+    const auto root=makePageKey(0,0,0,1);
+    const auto child=makePageKey(0,0,0,0);
+    const auto filled=[](PageKey) {return true;};
+    std::vector<NeededChunk> leaves;
+    AdaptiveResidency a;
+    unsigned sharpTransitions=0, stableTransitions=0, fine=0, pressuredFine=0;
+    bool lastSharp=false, lastStable=false;
+    for (unsigned i=0; i<270; ++i) {
+        const bool pressure = i>=60 && i<120;
+        a.update({0,100,pressure ? 100u : 20u,100});
+        // 3.5 pixels for acquisition, then 2.4/2.6 on alternate frames.
+        const float pixels = (i<5 || i>=120) ? 3.5f : (i%2 ? 2.4f : 2.6f);
+        const AdaptiveResidency::View cam{32,32,32+896/pixels,448};
+        a.refine({{root,0,true}},{child},2,2,2,8,cam,filled,leaves);
+        const bool sharp=AdaptiveResidency::errorPixels(root,cam)>2.5f;
+        const bool stable=!a.splits().empty();
+        if (sharp!=lastSharp) ++sharpTransitions;
+        if (stable!=lastStable) ++stableTransitions;
+        fine += stable;
+        pressuredFine += stable && pressure;
+        lastSharp=sharp;
+        lastStable=stable;
+    }
+    printf("270 frames, threshold-only/controlled transitions %u/%u, controlled fine frames %u, under mesh pressure %u/60\n",
+           sharpTransitions,stableTransitions,fine,pressuredFine);
+    EXPECT_LT(stableTransitions,sharpTransitions);
+    EXPECT_EQ(stableTransitions,3u);
+    EXPECT_TRUE(lastStable);
+    EXPECT_LT(pressuredFine,10u);
+    EXPECT_GT(fine,120u);
+}

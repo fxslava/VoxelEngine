@@ -2,6 +2,7 @@
 
 #include "compute/memory/meshBudget.h"
 #include "compute/svo/meshResolution.h"
+#include "compute/svo/cascadeBudgetCoordinator.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -266,4 +267,23 @@ TEST(MeshEvictionGovernorTest, WithinACascadeTheInvisibleChunksGoFirst) {
             << "chunk " << run.macroIdx << " is on screen and was taken while "
                "invisible detail was still resident";
     }
+}
+
+TEST(MeshEvictionGovernorTest, AdaptiveHonoursRealAncestorAtDifferentAnchor) {
+    MeshResolution resolution;
+    publish(resolution,1,0,0,100);
+    publish(resolution,0,0,1,40);
+    publish(resolution,5,0,0,100);
+    const auto visible = macroOf(1,0);
+    resolution.setVisibleChunks(&visible,1);
+    auto cap=ceilingOnly(140);
+    cap.adaptive=true;
+    std::unordered_set<uint64_t> demand{
+        compute::svo::makePageKey(1,0,0,0),compute::svo::makePageKey(5,0,0,0)};
+    std::vector<ReleasedRun> released;
+    auto plan=resolution.enforceBudget(0,0,0,cap,released,&demand);
+    ASSERT_EQ(plan.drops.size(),1u);
+    EXPECT_EQ(plan.drops[0].macroIdx,visible);
+    EXPECT_TRUE(resolution.find(macroOf(5,0))->lod[0].valid());
+    EXPECT_TRUE(resolution.find(macroOf(0,0))->lod[1].valid());
 }

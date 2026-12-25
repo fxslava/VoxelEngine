@@ -3,6 +3,7 @@
 
 #include "compute/svo/coarsePageSpace.h"
 #include "compute/svo/voxelLayer.h"
+#include "compute/svo/cascadeBudgetCoordinator.h"
 
 #include <algorithm>
 #include <cmath>
@@ -115,7 +116,20 @@ namespace compute::render {
     memory::MeshBudgetPlan MeshResolution::enforceBudget(float camVoxX, float camVoxY,
                                                          float camVoxZ,
                                                          const memory::MeshBudgetCeiling& ceiling,
-                                                         std::vector<ReleasedRun>& released) {
+                                                         std::vector<ReleasedRun>& released,
+                                                         const std::unordered_set<uint64_t>* demand) {
+        // Only pay for the spatial index during a capacity sweep. CUDA
+        // stores runs on L0 anchors, including all higher cascades.
+        std::unordered_set<svo::PageKey> available;
+        if (ceiling.adaptive && demand) {
+            for (const auto& pair : m_records) {
+                const auto& r = pair.second;
+                if (r.state == ChunkMeshState::Baking) continue;
+                for (uint32_t l=1; l<svo::SVO_MAX_LODS; ++l)
+                    if (r.lod[l].valid() && !(r.staleMask & (1u<<l)) && resolveRun(r.lod[l]).valid())
+                        available.insert(svo::makePageKey(r.cx,r.cy,r.cz,l));
+            }
+        }
         std::vector<memory::MeshBudgetCandidate> candidates;
         candidates.reserve(m_records.size());
 
@@ -130,6 +144,18 @@ namespace compute::render {
             for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
                 candidate.lodVertices[lod] = record.lod[lod].valid()
                                            ? record.lod[lod].vertexCount : 0u;
+                if (!ceiling.adaptive || !demand || !candidate.lodVertices[lod]) continue;
+                const auto k=svo::makePageKey(record.cx,record.cy,record.cz,lod);
+                if (!demand->count(k)) continue;
+                candidate.demanded |= uint16_t(1u<<lod);
+                for (auto l=lod+1; l<svo::SVO_MAX_LODS; ++l) {
+                    const unsigned mask=~((1u<<l)-1u);
+                    const auto parent=svo::makePageKey(record.cx&mask,record.cy&mask,record.cz&mask,l);
+                    if (available.count(parent)) {
+                        candidate.covered |= uint16_t(1u<<lod);
+                        break;
+                    }
+                }
             }
 
             // ONE distance, to the anchor chunk's own centre, and it is a tiebreak inside

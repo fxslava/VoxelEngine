@@ -450,6 +450,9 @@ namespace compute::svo {
         // outside this class and keeps no history of its own, so without being told, a run
         // swept out of a full pool is indistinguishable here from one that was never baked.
         void noteBudgetEviction(uint32_t macroIdx, uint32_t lod);
+        const std::unordered_set<PageKey>* cameraDemand() const {
+            return adaptiveTraversal() ? &m_neededSeen : nullptr;
+        }
 
         const VirtualGeometryStats& stats() const { return m_stats; }
 

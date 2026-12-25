@@ -1326,7 +1326,10 @@ namespace compute::svo {
         if (!inGrid((int32_t)cx, (int32_t)cy, (int32_t)cz)) return;
 
         const auto key = makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, lod);
-        if (m_vistaEnabled && m_hasViewer && m_neededSeen.count(key)) {
+        // Losing optional detail leaves its parent ready. Raise the
+        // coverage floor only if the mandatory partition itself overflowed.
+        if (m_vistaEnabled && m_hasViewer && m_neededSeen.count(key) &&
+            (!adaptiveTraversal() || m_vista.holdsUnit(lod,cx,cy,cz))) {
             for (uint32_t next = lod+1; next < SVO_MAX_LODS; ++next) {
                 if (!bakeableAt(next) || !coarseAt(next)) continue;
                 m_pendingMinimum = std::max(m_pendingMinimum, next);

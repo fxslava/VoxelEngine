@@ -122,3 +122,24 @@ TEST_F(VirtualVoxelStroke, AllToolsCommitOrRollBackWhenCancelled) {
     EXPECT_EQ(store.generation(),generation);
 }
 } // namespace
+namespace {
+TEST_F(VirtualVoxelStroke, FailedDeviceDispatchDoesNotPublishOrSubstituteHostArithmetic) {
+    TerrainDab d{};
+    d.center={-16,-16,-16};
+    d.tool=TerrainTool::Smooth;
+    int submitted=0;
+    TerrainStroke stroke{4,100,{d}};
+    stroke.dispatch=[&](const TerrainKernelInput& cmd) {
+        ++submitted;
+        EXPECT_EQ(cmd.neighbors,42u);
+        EXPECT_EQ(cmd.pitch,1);
+        EXPECT_EQ(cmd.origin.x,-32);
+        EXPECT_FALSE(cmd.height);
+        return false;
+    };
+    EXPECT_FALSE(sculptVoxel(store,stroke,sample,progress));
+    EXPECT_EQ(submitted,1);
+    EXPECT_EQ(store.generation(),0);
+    EXPECT_EQ(progress.message,"Private GPU voxel brush failed");
+}
+} // namespace

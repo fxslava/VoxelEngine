@@ -1,0 +1,189 @@
+#include "dxcompute/mesh.h"
+#include "renderer/vertex.h"
+
+#include <d3dcompiler.h>
+#include <cstring>
+#include <filesystem>
+#include <stdexcept>
+#include <string>
+
+namespace dxcompute {
+namespace {
+using Microsoft::WRL::ComPtr;
+
+constexpr unsigned Cells = 32 * 32 * 32;
+constexpr unsigned Blocks = Cells / 256;
+constexpr unsigned ScratchStride = Cells + Blocks + 1;
+static_assert(sizeof(Page) == 24 && offsetof(Page, visible) == 20);
+static_assert(sizeof(renderer::vertex) == 60);
+
+void check(HRESULT result, const char* operation, ID3DBlob* diagnostics = nullptr) {
+    if (SUCCEEDED(result)) return;
+    std::string message = std::string(operation) + " failed (" + std::to_string(result) + ")";
+    if (diagnostics)
+        message.append(static_cast<const char*>(diagnostics->GetBufferPointer()), diagnostics->GetBufferSize());
+    throw std::runtime_error(message);
+}
+
+ComPtr<ID3D12Resource> buffer(ID3D12Device* device, UINT64 bytes, D3D12_HEAP_TYPE type,
+                             const wchar_t* name) {
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = type;
+    heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = bytes;
+    desc.Height = desc.SampleDesc.Count = 1;
+    desc.DepthOrArraySize = desc.MipLevels = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (type == D3D12_HEAP_TYPE_DEFAULT) desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const auto state = type == D3D12_HEAP_TYPE_UPLOAD ? D3D12_RESOURCE_STATE_GENERIC_READ :
+                       type == D3D12_HEAP_TYPE_READBACK ? D3D12_RESOURCE_STATE_COPY_DEST :
+                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    ComPtr<ID3D12Resource> resource;
+    check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+                                          IID_PPV_ARGS(&resource)), "Mesh buffer allocation");
+    resource->SetName(name);
+    return resource;
+}
+
+D3D12_RESOURCE_BARRIER orderUav(ID3D12Resource* resource) {
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    barrier.UAV.pResource = resource;
+    return barrier;
+}
+
+} // namespace
+
+void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, unsigned maxVertices) {
+    if (!device || !maxBatch || !maxVertices || !slots || slots > 65535 || maxBatch > 65535)
+        throw std::invalid_argument("Invalid DX12 mesh limits");
+    slots_ = slots;
+    capacity_ = maxVertices;
+    batchLimit_ = maxBatch;
+    active_ = 0;
+
+    D3D12_ROOT_PARAMETER params[10]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants.Num32BitValues = 3;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    for (unsigned i = 0; i < 8; ++i) {
+        params[i + 2].ParameterType = i == 1 ? D3D12_ROOT_PARAMETER_TYPE_SRV : D3D12_ROOT_PARAMETER_TYPE_UAV;
+        params[i + 2].Descriptor.ShaderRegister = i;
+    }
+    D3D12_ROOT_SIGNATURE_DESC signature{};
+    signature.NumParameters = 10;
+    signature.pParameters = params;
+    ComPtr<ID3DBlob> blob, errors;
+    const HRESULT serialized = D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1,
+                                                           &blob, &errors);
+    check(serialized, "Mesh root signature", errors.Get());
+    check(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                      IID_PPV_ARGS(&root_)), "CreateRootSignature");
+
+    wchar_t exe[32768];
+    const DWORD length = GetModuleFileNameW(nullptr, exe, 32768);
+    if (!length || length >= 32768) throw std::runtime_error("Cannot locate mesh shaders");
+    const auto shader = std::filesystem::path(exe).parent_path() / L"shaders" / L"computeMesh.hlsl";
+    constexpr const char* entries[NumPasses] = { "Count", "ScanPages", "Compact", "Emit", "CopySurvivors" };
+    for (unsigned i = 0; i < NumPasses; ++i) {
+        const HRESULT compiled = D3DCompileFromFile(shader.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                                                    entries[i], "cs_5_1", D3DCOMPILE_ENABLE_STRICTNESS,
+                                                    0, &blob, &errors);
+        check(compiled, entries[i], errors.Get());
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+        pso.pRootSignature = root_.Get();
+        pso.CS = {blob->GetBufferPointer(), blob->GetBufferSize()};
+        check(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&pipelines_[i])), entries[i]);
+    }
+
+    for (unsigned i = 0; i < Frames; ++i) {
+        submitted_[i] = false;
+        pages_[i] = buffer(device, slots * sizeof(Page), D3D12_HEAP_TYPE_UPLOAD, L"Mesh pages");
+        readback_[i] = buffer(device, sizeof(MeshStats), D3D12_HEAP_TYPE_READBACK, L"Mesh diagnostics");
+    }
+    for (auto& table : slices_)
+        table = buffer(device, slots * 8ull, D3D12_HEAP_TYPE_DEFAULT, L"Mesh handle table");
+    scratch_ = buffer(device, maxBatch * ScratchStride * 4ull, D3D12_HEAP_TYPE_DEFAULT, L"MC scan");
+    counters_ = buffer(device, sizeof(MeshStats), D3D12_HEAP_TYPE_DEFAULT, L"Mesh counters");
+}
+
+void Mesh::record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batch,
+                  const std::vector<Page>& survivors, unsigned frameIndex,
+                  ID3D12Resource* density, ID3D12Resource* vertices,
+                  ID3D12Resource* commands, ID3D12Resource* prevVertices) {
+    const auto count = batch.size() + survivors.size();
+    if (count > slots_ || batch.size() > batchLimit_ || frameIndex >= Frames || prevVertices == vertices)
+        throw std::invalid_argument("Invalid DX12 mesh frame");
+    auto* const pages = pages_[frameIndex].Get();
+    void* mapped = nullptr;
+    D3D12_RANGE noReads{};
+    check(pages->Map(0, &noReads, &mapped), "Map mesh pages");
+    if (!batch.empty()) std::memcpy(mapped, batch.data(), batch.size() * sizeof(Page));
+    if (!survivors.empty())
+        std::memcpy(static_cast<Page*>(mapped) + batch.size(), survivors.data(), survivors.size() * sizeof(Page));
+    const D3D12_RANGE written{0, count * sizeof(Page)};
+    pages->Unmap(0, &written);
+
+    const unsigned incoming = static_cast<unsigned>(batch.size());
+    const unsigned constants[] = {incoming, static_cast<unsigned>(count), capacity_};
+    auto* const oldTable = slices_[active_].Get();
+    auto* const newTable = slices_[1 - active_].Get();
+    ID3D12Resource* resources[] = {density, prevVertices, vertices, oldTable, newTable,
+                              scratch_.Get(), commands, counters_.Get()};
+    list->SetComputeRootSignature(root_.Get());
+    list->SetComputeRoot32BitConstants(0, 3, constants, 0);
+    list->SetComputeRootShaderResourceView(1, pages->GetGPUVirtualAddress());
+    for (unsigned i = 0; i < 8; ++i)
+        if (i == 1) list->SetComputeRootShaderResourceView(2 + i, resources[i]->GetGPUVirtualAddress());
+        else list->SetComputeRootUnorderedAccessView(2 + i, resources[i]->GetGPUVirtualAddress());
+
+    const auto dispatch = [&](Pass pass, unsigned x, unsigned y) {
+        list->SetPipelineState(pipelines_[pass].Get());
+        list->Dispatch(x, y, 1);
+    };
+    const auto scratchBarrier = orderUav(scratch_.Get());
+    if (incoming) {
+        const auto generated = orderUav(density);
+        list->ResourceBarrier(1, &generated);
+        dispatch(Count, Blocks, incoming);
+        list->ResourceBarrier(1, &scratchBarrier);
+        dispatch(ScanPages, incoming, 1);
+        list->ResourceBarrier(1, &scratchBarrier);
+    }
+    dispatch(Compact, 1, 1);
+    const auto published = orderUav(newTable);
+    list->ResourceBarrier(1, &published);
+    // Head and tail are disjoint by construction. Neither dispatch waits for the other.
+    if (incoming) dispatch(Emit, Blocks, incoming);
+    if (!survivors.empty()) dispatch(CopySurvivors, static_cast<unsigned>(survivors.size()), 1);
+
+    // Copy diagnostics to the frame's readback slot without a CPU or queue wait.
+    D3D12_RESOURCE_BARRIER copy{};
+    copy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    copy.Transition = {counters_.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                       D3D12_RESOURCE_STATE_COPY_SOURCE};
+    list->ResourceBarrier(1, &copy);
+    list->CopyBufferRegion(readback_[frameIndex].Get(), 0, counters_.Get(), 0, sizeof(MeshStats));
+    std::swap(copy.Transition.StateBefore, copy.Transition.StateAfter);
+    const D3D12_RESOURCE_BARRIER finish[] = {copy, orderUav(oldTable), scratchBarrier,
+                                              orderUav(density), orderUav(vertices), orderUav(commands)};
+    list->ResourceBarrier(6, finish);
+    submitted_[frameIndex] = true;
+    active_ = 1 - active_;
+}
+
+MeshStats Mesh::stats(unsigned frameIndex) const {
+    if (frameIndex >= Frames || !submitted_[frameIndex]) return {};
+    auto* const readback = readback_[frameIndex].Get();
+    D3D12_RANGE reads{0, sizeof(MeshStats)}, noWrites{};
+    void* mapped = nullptr;
+    check(readback->Map(0, &reads, &mapped), "Map mesh diagnostics");
+    MeshStats result{};
+    std::memcpy(&result, mapped, sizeof(result));
+    readback->Unmap(0, &noWrites);
+    return result;
+}
+
+} // namespace dxcompute

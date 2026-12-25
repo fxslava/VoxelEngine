@@ -9,7 +9,7 @@
 #include "editor/editorScene.h"
 #include "editor/fileDialog.h"
 
-#include "compute/svo/svoManager.h"
+#include "compute/svo/svoWorldConfig.h"
 
 #include <ImGuizmo.h>
 #include <imgui_internal.h>
@@ -89,9 +89,17 @@ namespace editor {
         installEditorFont();
         applyTheme();
 
-        assetBrowser.initialize(assetManager, materialLibrary, thumbnailCache, contentRoot);
+        if (kProceduralEditor) {
+            showContentBrowser = false;
+            showConsole = false;
+            showWorldSettings = false;
+            showViewportSettings = false;
+            showCameraPanel = false;
+        } else {
+            assetBrowser.initialize(assetManager, materialLibrary, thumbnailCache, contentRoot);
+        }
         sceneHierarchy.initialize(editorScene, undoHistory, assetManager, materialLibrary, ctx,
-                                  thumbnailCache);
+                                  thumbnailCache, viewportCamera);
         viewportPanel.initialize(editorScene, undoHistory);
         cameraPanel.initialize(viewportCamera);
     }
@@ -212,6 +220,9 @@ namespace editor {
     }
 
     void EditorUI::render(const DirectX::XMMATRIX& view, const DirectX::XMMATRIX& projection) {
+#ifdef VOXEL_DX12_ONLY
+        if (scene && scene->pollFileTask() && undo) undo->clear();
+#endif
 #ifdef ENGINE_EDITOR
 
         ImGuizmo::BeginFrame();
@@ -319,7 +330,10 @@ namespace editor {
         if (keyboard.consume(EditorAction::SaveSceneAs)) saveScene( true);
 
 #ifdef ENGINE_EDITOR
-        if (keyboard.consume(EditorAction::TogglePlay)) modeToggleRequested = true;
+        if (keyboard.consume(EditorAction::TogglePlay)) {
+            if (kProceduralEditor) LOG_WARN("[Editor] Play mode requires the CUDA simulation.");
+            else modeToggleRequested = true;
+        }
 
         if (keyboard.consume(EditorAction::GizmoTranslate)) viewportPanel.setOperation(kGizmoTranslate);
         if (keyboard.consume(EditorAction::GizmoRotate))    viewportPanel.setOperation(kGizmoRotate);
@@ -383,9 +397,11 @@ namespace editor {
         ImGui::DockBuilderSetNodeSize(dockspaceId, size);
 
         ImGuiID centre = dockspaceId;
-        ImGuiID rightTop = ImGui::DockBuilderSplitNode(centre, ImGuiDir_Right, 0.22f, nullptr, &centre);
+        ImGuiID rightTop = ImGui::DockBuilderSplitNode(centre, ImGuiDir_Right,
+                                                       kProceduralEditor ? 0.28f : 0.22f, nullptr, &centre);
         const ImGuiID rightBottom = ImGui::DockBuilderSplitNode(rightTop, ImGuiDir_Down, 0.55f, nullptr, &rightTop);
-        const ImGuiID bottom = ImGui::DockBuilderSplitNode(centre, ImGuiDir_Down, 0.28f, nullptr, &centre);
+        const ImGuiID bottom = ImGui::DockBuilderSplitNode(centre, ImGuiDir_Down,
+                                                           kProceduralEditor ? 0.24f : 0.28f, nullptr, &centre);
 
         ImGui::DockBuilderDockWindow("Viewport", centre);
         ImGui::DockBuilderDockWindow("World Outliner", rightTop);
@@ -395,6 +411,7 @@ namespace editor {
         ImGui::DockBuilderDockWindow("Picker", bottom);
         ImGui::DockBuilderDockWindow("Details", rightBottom);
         ImGui::DockBuilderDockWindow("Statistics", rightBottom);
+        if (kProceduralEditor) ImGui::DockBuilderDockWindow("Geometry Cache", bottom);
         ImGui::DockBuilderDockWindow("Content Browser", bottom);
         ImGui::DockBuilderDockWindow("Console", bottom);
         ImGui::DockBuilderDockWindow("Performance Profiler", bottom);
@@ -440,22 +457,22 @@ namespace editor {
         if (ImGui::BeginMenu("Window")) {
             ImGui::MenuItem("World Outliner",    nullptr, &showOutliner);
             ImGui::MenuItem("Details",           nullptr, &showDetails);
-            ImGui::MenuItem("Content Browser",   nullptr, &showContentBrowser);
+            if (!kProceduralEditor) ImGui::MenuItem("Content Browser", nullptr, &showContentBrowser);
             ImGui::MenuItem("Console",           nullptr, &showConsole);
             ImGui::MenuItem("Statistics",        nullptr, &showStatistics);
             ImGui::MenuItem("Viewport Settings", nullptr, &showViewportSettings);
             ImGui::MenuItem("World Settings", nullptr, &showWorldSettings);
             ImGui::MenuItem("Camera Properties", nullptr, &showCameraPanel);
-            ImGui::MenuItem("Picker", nullptr, &showPickerPanel);
-            ImGui::MenuItem("Streaming Metrics", nullptr, &showStreamingMetrics);
             ImGui::MenuItem("Geometry Cache", nullptr, &showGeometryCache);
-
-            ImGui::MenuItem("Geometry Cache Treemap", nullptr, &showCacheTreemap);
             ImGui::MenuItem("Density Cache", nullptr, &showDensityCache);
-
-            ImGui::MenuItem("Bitstream Cache (L2)", nullptr, &showBitstreamCache);
-            ImGui::MenuItem("Toroidal Bitstream Cache", nullptr, toroidalPanel.openFlag());
-            ImGui::MenuItem("Toroidal 2D Inspector", nullptr, toroidal2d.openFlag());
+            if (!kProceduralEditor) {
+                ImGui::MenuItem("Picker", nullptr, &showPickerPanel);
+                ImGui::MenuItem("Streaming Metrics", nullptr, &showStreamingMetrics);
+                ImGui::MenuItem("Geometry Cache Treemap", nullptr, &showCacheTreemap);
+                ImGui::MenuItem("Bitstream Cache (L2)", nullptr, &showBitstreamCache);
+                ImGui::MenuItem("Toroidal Bitstream Cache", nullptr, toroidalPanel.openFlag());
+                ImGui::MenuItem("Toroidal 2D Inspector", nullptr, toroidal2d.openFlag());
+            }
             ImGui::Separator();
             ImGui::MenuItem("Performance Profiler", nullptr, &showProfiler);
             ImGui::Separator();
@@ -466,7 +483,20 @@ namespace editor {
         }
 
         if (ImGui::BeginMenu("Help")) {
-            ImGui::MenuItem("Documentation", nullptr, false, false);
+            if (kProceduralEditor) {
+                ImGui::TextUnformatted("DX12 Compute  /  Procedural editing");
+                ImGui::Separator();
+                ImGui::TextUnformatted("Right drag to look. Hold right and use WASD, Q/E to fly.");
+                ImGui::TextUnformatted("Select a shape in World Outliner. F frames the selection.");
+                ImGui::TextUnformatted("Use + Add for a new layer or click an empty operator slot.");
+                ImGui::TextUnformatted("Change the layer blend in Details to add or subtract a shape.");
+                ImGui::Separator();
+                ImGui::TextDisabled("This backend accepts procedural CSG scenes only.");
+                ImGui::TextDisabled("Play, asset placement, sculpting, voxelization, picking,");
+                ImGui::TextDisabled("trace replay and PageID feedback are unavailable.");
+            } else {
+                ImGui::MenuItem("Documentation", nullptr, false, false);
+            }
             ImGui::Separator();
             ImGui::TextDisabled("Dear ImGui %s", IMGUI_VERSION);
             ImGui::EndMenu();
@@ -496,8 +526,19 @@ namespace editor {
             ImGui::TextDisabled("|");
             ImGui::SameLine();
 
-#ifdef ENGINE_EDITOR
-
+#ifdef VOXEL_DX12_ONLY
+            ImGui::TextUnformatted("DX12 Compute   /   Procedural CSG");
+            if (scene && scene->fileBusy()) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("Working on scene file...");
+            } else if (scene && !scene->diagnostic().empty()) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Dismiss")) scene->dismissDiagnostic();
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(1.0f, 0.69f, 0.32f, 1.0f), "%s", scene->diagnostic().c_str());
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", scene->diagnostic().c_str());
+            }
+#elif defined(ENGINE_EDITOR)
             const bool playing = (currentMode == EditorMode::Play);
             const char* label = playing ? "Stop" : "Play";
 
@@ -546,6 +587,9 @@ namespace editor {
 
     void EditorUI::newScene() {
         if (!scene) return;
+#ifdef VOXEL_DX12_ONLY
+        if (scene->fileBusy()) return;
+#endif
 
         if (currentMode == EditorMode::Play) {
             LOG_WARN("[Editor] Stop the simulation before starting a new scene.");
@@ -561,6 +605,9 @@ namespace editor {
 
     void EditorUI::openScene() {
         if (!scene) return;
+#ifdef VOXEL_DX12_ONLY
+        if (scene->fileBusy()) return;
+#endif
 
         if (currentMode == EditorMode::Play) {
             LOG_WARN("[Editor] Stop the simulation before opening a scene.");
@@ -574,13 +621,18 @@ namespace editor {
 
         if (path.empty()) return;
 
-        if (undo) undo->clear();
-
-        scene->loadFromFile(path);
+#ifdef VOXEL_DX12_ONLY
+        scene->beginOpen(path);
+#else
+        if (scene->loadFromFile(path) && undo) undo->clear();
+#endif
     }
 
     void EditorUI::saveScene(bool forceDialog) {
         if (!scene) return;
+#ifdef VOXEL_DX12_ONLY
+        if (scene->fileBusy()) return;
+#endif
 
         if (currentMode == EditorMode::Play) {
             LOG_WARN("[Editor] Stop the simulation before saving â€” Play mode moves objects, "
@@ -599,7 +651,11 @@ namespace editor {
         }
 
         if (path.empty()) return;
+#ifdef VOXEL_DX12_ONLY
+        scene->beginSave(path);
+#else
         scene->saveToFile(path);
+#endif
     }
 
     void EditorUI::drawStatusBar() {
@@ -678,12 +734,32 @@ namespace editor {
         }
 
         if (!context || !context->queryVoxelSettings) {
-            ImGui::TextDisabled("No voxel world (CUDA unavailable).");
+            ImGui::TextDisabled("No voxel world available.");
             ImGui::End();
             return;
         }
 
         const core::GlobalVoxelSettings live = context->queryVoxelSettings();
+
+        if (kProceduralEditor) {
+            ImGui::SeparatorText("Marching Cubes");
+            ImGui::Text("Chunks   %u x %u x %u", live.gridX, live.gridY, live.gridZ);
+            ImGui::Text("World min   (%.1f, %.1f, %.1f)", live.worldMin.x, live.worldMin.y, live.worldMin.z);
+            ImGui::Text("World max   (%.1f, %.1f, %.1f)", live.worldMax.x, live.worldMax.y, live.worldMax.z);
+            const float chunkSize = (live.worldMax.x - live.worldMin.x) / live.gridX;
+            ImGui::Text("Chunk span   %.3f m", chunkSize);
+            ImGui::Text("LOD0 voxel edge   %.4f m", chunkSize / compute::svo::SVO_PAGE_DIM);
+            ImGui::Text("Cascades   %u", liveCascades());
+            ImGui::TextWrapped("The DX12 editor reads the grid from the scene. The X span sets voxel size on all axes.");
+            if (context->queryStreamingStats) {
+                const auto status = context->queryStreamingStats();
+                ImGui::SeparatorText("Streaming");
+                ImGui::Text("Resident pages   %u / %u", status.pagesInUse, status.maxPages);
+                ImGui::Text("Requested   %u    Pending   %u", status.desiredChunks, status.pendingLoads);
+            }
+            ImGui::End();
+            return;
+        }
 
         if (!worldDraftSeeded || !sameVoxelSettings(worldDraftBase, live)) {
             worldDraft       = live;
@@ -898,7 +974,7 @@ namespace editor {
 
     void EditorUI::drawViewportSettings() {
         if (ImGui::Begin("Viewport Settings", &showViewportSettings)) {
-            drawVoxelSettings();
+            if (!kProceduralEditor) drawVoxelSettings();
 
             ImGui::SeparatorText("Grid");
             ImGui::Checkbox("Show grid", &grid.enabled);
@@ -955,12 +1031,51 @@ namespace editor {
 
         if (!context || !context->queryGeometryCacheMetrics) {
             ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1.0f), "No voxel world.");
-            ImGui::TextWrapped("CUDA is not running, so nothing is cached.");
+            ImGui::TextWrapped("No geometry metrics available.");
             ImGui::End();
             return;
         }
 
         const core::GeometryCacheMetrics m = context->queryGeometryCacheMetrics();
+        if (kProceduralEditor) {
+            if (!m.available) {
+                ImGui::TextDisabled("Waiting for the first geometry frame.");
+            } else if (ImGui::BeginTable("##geometry", 3, ImGuiTableFlags_BordersInnerV
+                                                        | ImGuiTableFlags_ScrollX, ImVec2(0, 0),
+                                        (std::max)(885.0f, ImGui::GetContentRegionAvail().x))) {
+                ImGui::TableSetupColumn("Residency", ImGuiTableColumnFlags_WidthFixed, 205.0f);
+                ImGui::TableSetupColumn("Selection", ImGuiTableColumnFlags_WidthFixed, 275.0f);
+                ImGui::TableSetupColumn("Display", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::SeparatorText("Streaming");
+                ImGui::Text("Requested   %u", m.requestedChunks);
+                ImGui::Text("Resident    %u", m.cachedChunks);
+                ImGui::Text("Admitted    %u", m.matchedBatch);
+                if (ImGui::SmallButton("Density Cache")) showDensityCache = true;
+                ImGui::TableNextColumn();
+                ImGui::SeparatorText("Selected units by LOD");
+                int shown = 0;
+                for (uint32_t lod = 0; lod < core::GeometryCacheMetrics::kCascades; ++lod) {
+                    if (!m.meshCommands[lod]) continue;
+                    if (shown++ % 3 != 0) ImGui::SameLine();
+                    float rgb[3] = {};
+                    core::pageIdCascadeColour(lod, core::GeometryCacheMetrics::kCascades, rgb);
+                    ImGui::TextColored(ImVec4(rgb[0], rgb[1], rgb[2], 1), "L%u", lod);
+                    ImGui::SameLine(0, 4);
+                    ImGui::Text("%u", m.meshCommands[lod]);
+                }
+                if (!shown) ImGui::TextDisabled("No units selected");
+                ImGui::Text("Vertices   %llu / %u", (unsigned long long)m.liveVertices, m.poolVertices);
+                const float fill = m.poolVertices ? static_cast<float>(m.liveVertices) / m.poolVertices : 0.0f;
+                ImGui::ProgressBar(fill, ImVec2(-1, ImGui::GetTextLineHeight()));
+                ImGui::TableNextColumn();
+                drawLodIsolationControls();
+                ImGui::EndTable();
+            }
+            ImGui::End();
+            return;
+        }
         if (!m.available) {
             ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f), "The geometry cache is off.");
             ImGui::TextWrapped("It could not share its pools with CUDA at start-up, so the "
@@ -1091,7 +1206,14 @@ namespace editor {
         // The colouring mode lives here rather than beside the fallback counters: those
         // are gated on the fallback metrics being available, and "colour the world by the
         // cascade drawn" is the first thing anyone reaches for when a seam looks wrong.
-        if (context->queryVoxelMeshDebugMode && context->cmdSetVoxelMeshDebugMode) {
+        if (kProceduralEditor && context->queryVoxelMeshDebugMode && context->cmdSetVoxelMeshDebugMode) {
+            const auto cascade = static_cast<uint32_t>(renderer::VoxelMeshDebugMode::Cascade);
+            bool tint = context->queryVoxelMeshDebugMode() == cascade;
+            if (ImGui::Checkbox("Colour by cascade", &tint)) {
+                context->cmdSetVoxelMeshDebugMode(tint ? cascade : static_cast<uint32_t>(renderer::VoxelMeshDebugMode::Off));
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Tint each surface by its actual LOD.");
+        } else if (context->queryVoxelMeshDebugMode && context->cmdSetVoxelMeshDebugMode) {
             int mode = static_cast<int>(context->queryVoxelMeshDebugMode());
             ImGui::SetNextItemWidth(140.0f);
             if (ImGui::Combo("Colour by", &mode,
@@ -1125,8 +1247,8 @@ namespace editor {
         if (hi < 0) { lo = 0; hi = 0; }
 
         int range[2] = { lo, hi };
-        ImGui::SetNextItemWidth(220.0f);
-        if (ImGui::DragInt2("Band (min/max)", range, 0.1f, 0, static_cast<int>(kCascades) - 1,
+        if (!kProceduralEditor) ImGui::SetNextItemWidth(220.0f);
+        if (!kProceduralEditor && ImGui::DragInt2("Band (min/max)", range, 0.1f, 0, static_cast<int>(kCascades) - 1,
                             "L%d", ImGuiSliderFlags_AlwaysClamp)) {
             if (range[1] < range[0]) std::swap(range[0], range[1]);
 
@@ -1134,7 +1256,7 @@ namespace editor {
             for (int lod = range[0]; lod <= range[1]; ++lod) band |= (1u << lod);
             context->cmdSetVoxelDrawLodMask(band);
         }
-        if (ImGui::IsItemHovered()) {
+        if (!kProceduralEditor && ImGui::IsItemHovered()) {
             ImGui::SetTooltip(
                 "Draw only cascades in this band.\n\n"
                 "Nothing upstream changes: every cascade is still requested, still\n"
@@ -2407,7 +2529,7 @@ namespace editor {
 
         if (!context || !context->queryDensityArenaMetrics) {
             ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1.0f), "No voxel world.");
-            ImGui::TextWrapped("CUDA is not running, so there is no density arena.");
+            ImGui::TextWrapped("No residency metrics available.");
             ImGui::End();
             return;
         }
@@ -2429,7 +2551,7 @@ namespace editor {
         formatBytes(static_cast<uint64_t>(m.slotCount) * m.slotBytes, poolBytes, sizeof(poolBytes));
         ImGui::Text("Unified page pool: %u slots -- %s, %u B each",
                     m.slotCount, poolBytes, m.slotBytes);
-        if (ImGui::IsItemHovered()) {
+        if (!kProceduralEditor && ImGui::IsItemHovered()) {
             ImGui::SetTooltip("ONE flat pool, shared by every level. A LOD2 page covers 4x4x4\n"
                               "chunks of world at a 4x voxel step, and is still 32 KiB -- which\n"
                               "is why one slot serves any level and this pool needs no size\n"
@@ -2446,7 +2568,7 @@ namespace editor {
                  m.slotsInUse, m.slotCount, m.freeSlots);
         ImGui::ProgressBar(used, ImVec2(-FLT_MIN, 0.0f), overlay);
 
-        ImGui::Text("Pinned %u", m.pinnedSlots);
+        if (!kProceduralEditor) ImGui::Text("Pinned %u", m.pinnedSlots);
 
         if (m.mipChainsChecked) {
             ImGui::SameLine();
@@ -2468,7 +2590,9 @@ namespace editor {
         }
 
         const float ghostShare = m.slotsInUse ? (float)m.ghostSlots / (float)m.slotsInUse : 0.0f;
-        if (ghostShare > 0.5f) {
+        if (kProceduralEditor) {
+            ImGui::TextDisabled("Marching Cubes samples the positive halo in the density dispatch.");
+        } else if (ghostShare > 0.5f) {
             ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1.0f),
                                "Ghost neighbours: %u (%.0f%% of what is held)",
                                m.ghostSlots, 100.0f * ghostShare);
@@ -2476,7 +2600,7 @@ namespace editor {
             ImGui::Text("Ghost neighbours: %u (%.0f%% of what is held)",
                         m.ghostSlots, 100.0f * ghostShare);
         }
-        if (ImGui::IsItemHovered()) {
+        if (!kProceduralEditor && ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Slots holding a chunk NOTHING ASKED TO SEE -- faulted in only so\n"
                               "a neighbour's marching cubes could sample one voxel across the\n"
                               "boundary, and deliberately not queued for meshing.\n\n"
@@ -2500,7 +2624,8 @@ namespace editor {
         ImGui::SeparatorText("Slots -- every cascade");
         int colourIdx = static_cast<int>(dv.colour);
         ImGui::SetNextItemWidth(140.0f);
-        if (ImGui::Combo("##densityColour", &colourIdx, kColourNames, IM_ARRAYSIZE(kColourNames))) {
+        const int colourCount = IM_ARRAYSIZE(kColourNames) - (kProceduralEditor ? 1 : 0);
+        if (ImGui::Combo("##densityColour", &colourIdx, kColourNames, colourCount)) {
             dv.colour = static_cast<DensityCacheView::Colour>(colourIdx);
         }
         ImGui::SameLine();
@@ -2711,7 +2836,7 @@ namespace editor {
                           ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 0.95f)), 0.0f, 0, 2.0f);
 
             // MEMORY -> VIEWPORT. A free slot addresses nothing, so it moves nothing.
-            if (s.kind != core::DensitySlotKind::Free
+            if (!kProceduralEditor && s.kind != core::DensitySlotKind::Free
                 && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                 cacheSelection.wanted = true;
                 cacheSelection.lod    = s.lod;
@@ -2753,7 +2878,7 @@ namespace editor {
                         break;
                 }
 
-                ImGui::Text("Pins %u", s.pins);
+                if (!kProceduralEditor) ImGui::Text("Pins %u", s.pins);
                 ImGui::Text("Last used %llu tick(s) ago", (unsigned long long)s.age);
                 if (s.locked) {
                     ImGui::TextDisabled("Working-set locked: on screen too recently to evict.");

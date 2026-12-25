@@ -74,11 +74,23 @@ namespace compute::svo {
                                                uint32_t macroIdx) const {
         bool ready = true;
         for (const auto& layer : m_layers) {
-            if (layer && layer->covers(cx, cy, cz) && layer->holds(macroIdx)
-                && !layer->requestSectorResident(0, layer->sectorOfChunk(macroIdx))) ready = false;
+            if (!layer || !layer->covers(cx, cy, cz) || !layer->holds(macroIdx)) continue;
+            if (!layer->requestSectorResident(0, layer->sectorOfChunk(macroIdx))
+                || !layer->prepareDecode()) ready = false;
         }
         return ready;
     }
+
+    bool VoxelLayer::prepareDecode() {
+        if (m_cache.isReady()) return true;
+        if (!isReady() || !m_cache.initialize(m_cuda, &m_store, &m_space, m_cacheConfig))
+            return false;
+        m_cache.setSectorFaultHandler([this](uint32_t lod, uint32_t sectorIndex) {
+            return requestSectorResident(lod, sectorIndex);
+        });
+        return true;
+    }
+
     bool VoxelLayer::bringUp(CudaManager* cuda, const VoxelLayerDesc& desc,
                              uint32_t gridX, uint32_t gridY, uint32_t gridZ,
                              const BitstreamArenaConfig& poolConfig,
@@ -111,18 +123,9 @@ namespace compute::svo {
         SectorBitstreamStore* store = &m_store;
         m_pool.setEvictionCallback([store](uint32_t key) { store->notePoolEvicted(key); });
 
-        if (!m_cache.initialize(cuda, &m_store, &m_space, cacheConfig)) {
-            LOG_ERROR("[VoxelLayer] '{}' could not bring up its unpack cache; it would hold "
-                      "bytes it could never composite.", desc.name);
-            destroy();
-            return false;
-        }
-
-        VoxelLayer* self = this;
-        m_cache.setSectorFaultHandler([self](uint32_t lod, uint32_t sectorIndex) {
-            return self->requestSectorResident(lod, sectorIndex);
-        });
-
+        // A registered layer describes durable content. Allocating a GPU unpack pool
+        // belongs to the first render demand, even for an in-memory layer.
+        m_cacheConfig = cacheConfig;
         return true;
     }
 

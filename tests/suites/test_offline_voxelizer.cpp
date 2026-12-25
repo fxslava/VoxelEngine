@@ -876,6 +876,8 @@ TEST_F(OfflineVoxelizerTest, PrivateSidecarCanPublishWhileTheCameraRequestsAnoth
         ASSERT_TRUE(actual.ok);
         ASSERT_TRUE(target->isFileBacked());
         EXPECT_EQ(target->hostBytes(), 0u);
+        EXPECT_FALSE(target->cache().isReady());
+        EXPECT_EQ(target->cache().vramBytes(), 0u);
         EXPECT_EQ(target->stats().totalChunks, expected.stats.totalWritten());
         EXPECT_EQ(target->stats().storedBytes, expected.stats.bytes);
         EXPECT_EQ(target->file().entries().size(), reference.size());
@@ -887,12 +889,16 @@ TEST_F(OfflineVoxelizerTest, PrivateSidecarCanPublishWhileTheCameraRequestsAnoth
 
         auto* published = layers.add(std::move(target));
         ASSERT_TRUE(published);
+        EXPECT_EQ(published->cache().stats().decodes, 0u);
+        EXPECT_EQ(published->cache().vramBytes(), 0u);
         for (uint32_t i = 0; i < kGrid * kGrid * kGrid; ++i)
             EXPECT_EQ(pager.arena().isResident(i), i == 0);
         ASSERT_FALSE(layers.requestLayersFor(2, 1, 3, macroOf(2, 1, 3)));
+        EXPECT_EQ(published->cache().vramBytes(), 0u);
         for (int spin = 0; spin < 5000 && !layers.requestLayersFor(2, 1, 3, macroOf(2, 1, 3)); ++spin)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         EXPECT_TRUE(layers.requestLayersFor(2, 1, 3, macroOf(2, 1, 3)));
+        EXPECT_GT(published->cache().vramBytes(), 0u);
         EXPECT_FALSE(pager.arena().isResident(macroOf(2, 1, 3)));
         const auto beforeClear = layers.generation();
         layers.clear();

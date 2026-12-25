@@ -116,7 +116,8 @@ namespace compute::svo {
         CUdeviceptr srcPage = 0;
         {
             PROFILE_CPU("blend: cache acquire");
-            srcPage = layer.cache().acquire(macroIdx, stream);
+            // Standalone composition can bypass the production pager preflight.
+            if (layer.prepareDecode()) srcPage = layer.cache().acquire(macroIdx, stream);
         }
         if (srcPage == 0) {
             ++m_stats.layerRefusals;

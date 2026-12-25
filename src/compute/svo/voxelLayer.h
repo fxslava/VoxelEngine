@@ -195,6 +195,10 @@ namespace compute::svo {
 
         const BitstreamArena& pool() const { return m_pool; }
 
+        // Called only for a camera-demanded contribution by the renderer.
+        // Registry publication, telemetry and authoring have no GPU side effects.
+        bool prepareDecode();
+
         VoxelLayerCache& cache() { return m_cache; }
         const VoxelLayerCache& cache() const { return m_cache; }
 
@@ -292,6 +296,7 @@ namespace compute::svo {
         SectorSpace          m_space;
         SectorBitstreamStore m_store;
 
+        VoxelLayerCacheConfig m_cacheConfig;
         VoxelLayerCache m_cache;
     };
 

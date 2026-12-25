@@ -138,7 +138,7 @@ namespace dxcompute {
         if (!edits_ && layers_.empty()) return true;
         const auto start = edits_ ? edits_->generation() : 0;
         auto* terrain = edits_ && includeTerrain ? &edits_->terrain() : nullptr;
-        const auto startTerrain = terrain ? terrain->generation() : 0;
+        const auto startTerrain = terrain ? terrain->viewGeneration() : 0;
         const int owners = includeHalo ? 8 : 1;
         revision = sampleRevision(edits_, p, owners, includeTerrain);
         Snapshot snapshot;
@@ -183,7 +183,7 @@ namespace dxcompute {
         // Unrelated commits must never starve an otherwise ready page.
         if (pending) return false;
         if (((edits_ && start != edits_->generation()) ||
-             (terrain && startTerrain != terrain->generation())) &&
+             (terrain && startTerrain != terrain->viewGeneration())) &&
             revision != sampleRevision(edits_, p, owners, includeTerrain)) return false;
         if (revision || !layers_.empty()) {
             terrainBytes_ += snapshot.terrainBytes;

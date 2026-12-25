@@ -155,4 +155,66 @@ TEST_F(TerrainStoreTest, AbortedAndOverfullStacksNeverPublish) {
     EXPECT_EQ(store.stats().pages,0u);
     EXPECT_EQ(fs::file_size(dir/"terrain.vta"),0u);
 }
+
+TEST_F(TerrainStoreTest, ClosedWorldBoundsMarkEveryCascadeWithoutLoadingOrCreatingCoverage) {
+    // At x,y,z = 16 m from the origin, all eight L0 owners meet.
+    TerrainBounds box{{-983,-284,-4},{-983,-284,-4}};
+    ASSERT_TRUE(store.invalidateWorld(box));
+    for(int x=0;x<=1;x++) for(int y=0;y<=1;y++) for(int z=0;z<=1;z++) {
+        EXPECT_EQ(store.revision({0,x,y,z}),1u);
+        EXPECT_FALSE(store.occupied({0,x,y,z}));
+    }
+    for(unsigned lod=1;lod<=10;lod++) EXPECT_EQ(store.revision({lod,0,0,0}),1u);
+    EXPECT_EQ(store.revision({0,2,1,1}),0u);
+    EXPECT_EQ(store.generation(),0u);
+    EXPECT_EQ(store.stats().reads,0u);
+    EXPECT_EQ(store.stats().pages,0u);
+    EXPECT_EQ(store.stats().queueDepth,0u);
+    box.low[1]=0;
+    EXPECT_FALSE(store.invalidateWorld(box));
+    EXPECT_EQ(store.viewGeneration(),1u);
+}
+TEST_F(TerrainStoreTest, PreviewWithdrawsAndReusedTailNeverAliasesCachedBytes) {
+    auto a=tile(1,1,0,1,-275);
+    a.desc.key.z=1;
+    auto b=tile(1,1,0,1,-272);
+    b.desc.key.z=1;
+    TerrainStack stack;
+    auto tx=store.begin();
+    ASSERT_TRUE(tx->put(a));
+    uint64_t v=0;
+    ASSERT_TRUE(tx->preview(&v));
+    EXPECT_EQ(v,1u);
+    EXPECT_EQ(store.generation(),0u);
+    EXPECT_EQ(store.revision({1,0,0,0}),v);
+    ASSERT_EQ(poll(a.desc.key,stack),VoxelRead::Ready);
+    ASSERT_EQ(stack.front()->bytes,a.bytes);
+    ASSERT_TRUE(tx->put(b));
+    ASSERT_TRUE(tx->preview(&v));
+    EXPECT_EQ(v,2u);
+    ASSERT_EQ(store.read(a.desc.key,stack,true),VoxelRead::Ready);
+    EXPECT_EQ(stack.front()->bytes,b.bytes);
+    tx.reset();
+    EXPECT_GT(store.revision(a.desc.key),v);
+    EXPECT_FALSE(store.occupied(a.desc.key));
+    EXPECT_EQ(store.generation(),0u);
+    EXPECT_EQ(fs::file_size(dir/"terrain.vta"),0u);
+    tx=store.begin();
+    ASSERT_TRUE(tx->put(b));
+    ASSERT_TRUE(tx->preview());
+    ASSERT_EQ(poll(b.desc.key,stack),VoxelRead::Ready);
+    ASSERT_EQ(stack.front()->bytes,b.bytes);
+    ASSERT_TRUE(tx->put(a));
+    ASSERT_TRUE(tx->preview());
+    ASSERT_TRUE(tx->commit());
+    EXPECT_EQ(store.generation(),1u);
+    ASSERT_TRUE(store.undo());
+    EXPECT_FALSE(store.occupied(a.desc.key));
+    EXPECT_FALSE(store.undo());
+    store.close();
+    ASSERT_TRUE(store.open(dir));
+    ASSERT_TRUE(store.redo());
+    ASSERT_EQ(poll(a.desc.key,stack),VoxelRead::Ready);
+    EXPECT_EQ(stack.front()->bytes,a.bytes);
+}
 }

@@ -28,6 +28,10 @@ struct TerrainStats {
     uint64_t ramBytes=0, peakBytes=0, metadataBytes=0, diskBytes=0, reads=0, writes=0,
              evictions=0, queueDepth=0, peakQueue=0, errors=0, pages=0;
 };
+// Closed world-space bounds, in metres. Clipped separately at every cascade.
+struct TerrainBounds {
+    std::array<double,3> low, high;
+};
 class TerrainStore {
 public:
     TerrainStore();
@@ -38,6 +42,8 @@ public:
     VoxelEditGrid grid() const;
     bool saveTo(const std::filesystem::path& directory, uint64_t expected=UINT64_MAX);
     uint64_t generation() const;
+    uint64_t viewGeneration() const; // includes previews and withdrawals, never a save token
+    bool invalidateWorld(const TerrainBounds&); // logical changes only, no reads or grants
     uint64_t revision(VoxelChunkKey) const; // local, includes removal
     bool occupied(VoxelChunkKey) const;
     // Includes positive sample owners, excludes only proven uniform interiors.
@@ -53,6 +59,8 @@ public:
         bool erase(const TerrainDesc&);
         bool eraseLayer(uint64_t layer);
         VoxelRead lookup(uint64_t layer, TerrainKind, VoxelChunkKey, TerrainPage& out) const; // read own writes
+        // Publish the current uncommitted tail. Destruction withdraws every preview.
+        bool preview(uint64_t* outRevision=nullptr);
         bool commit();
     private:
         friend class TerrainStore;

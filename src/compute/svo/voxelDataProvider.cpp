@@ -511,7 +511,7 @@ namespace compute::svo {
     VoxelDataProvider::VoxelDataProvider() : m(std::make_unique<Impl>()), atlas(std::make_unique<TerrainStore>()) {}
 
     uint64_t VoxelDataProvider::contentGeneration() const {
-        return generation() + atlas->generation();
+        return generation() + atlas->viewGeneration();
     }
 
     void VoxelDataProvider::markTerrainSaved(uint64_t revision) {

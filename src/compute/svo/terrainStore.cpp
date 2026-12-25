@@ -1,4 +1,5 @@
 #include "compute/svo/terrainStore.h"
+#include "wave41Trace.h"
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -122,19 +123,54 @@ struct Index {
         if(auto* e=get(q)) for(auto& l:e->pages) if(matches(l.d,layer,k,q)) return &l;
         return nullptr;
     }
-    bool replace(Location item, uint64_t seq) {
-        const auto& d=item.d;
-        auto& s=shards[slot(d.key)];
+    Entries& edit(VoxelChunkKey key) {
+        auto& s=shards[slot(key)];
         if (!s) s=std::make_shared<Shard>();
         else if (s.use_count()!=1) s=std::make_shared<Shard>(*s);
-        auto [it,created]=s->try_emplace(column(d.key));
+        auto [it,created]=s->try_emplace(column(key));
         columns+=created;
-        Entries& e=it->second;
+        return it->second;
+    }
+    void mark(Entries& e,int32_t lo,int32_t hi,uint64_t seq) {
+        for(auto& stamp:e.stamps) {
+            if(stamp.lo==lo && stamp.hi==hi) { stamp.revision=seq; return; }
+        }
+        e.stamps.push_back({lo,hi,seq});
+        ++stamps;
+    }
+    // Mark sparse XZ columns with Y intervals. Sampling a page subsequently
+    // takes the maximum over its halo owners. Two additional sample widths
+    // cover gradient/transition support on either side at each world level.
+    bool invalidate(const VoxelEditGrid& grid,const TerrainBounds& bounds,uint64_t seq) {
+        const double origin[]={grid.originX,grid.originY,grid.originZ};
+        const uint32_t size[]={grid.x,grid.y,grid.z};
+        for(int i=0;i<3;++i)
+            if(!std::isfinite(bounds.low[i]) || !std::isfinite(bounds.high[i]) ||
+               bounds.low[i]>bounds.high[i]) return false;
+        for(uint32_t lod=0;lod<11;++lod) {
+            double pitch=std::ldexp(double(grid.pitch),int(lod));
+            int64_t lo[3],hi[3];
+            for(int i=0;i<3;++i) {
+                double n=std::ceil(std::ldexp(double(size[i]),-int(lod)));
+                if(n>INT32_MAX) return false;
+                lo[i]=int64_t(std::clamp(std::floor(((bounds.low[i]-origin[i])/pitch-2)/32),0.,n));
+                hi[i]=int64_t(std::clamp(std::floor(((bounds.high[i]-origin[i])/pitch+2)/32),-1.,n-1));
+            }
+            if(hi[1]<lo[1] || hi[0]<lo[0] || hi[2]<lo[2]) continue;
+            if((hi[0]-lo[0]+1)*(hi[2]-lo[2]+1)>1048576) return false;
+            for(auto z=lo[2];z<=hi[2];++z) for(auto x=lo[0];x<=hi[0];++x) {
+                auto& e=edit({lod,int32_t(x),int32_t(lo[1]),int32_t(z)});
+                mark(e,int32_t(lo[1]),int32_t(hi[1]),seq);
+                if(columns>1048576 || stamps>2097152) return false;
+            }
+        }
+        return true;
+    }
+    bool replace(Location item, uint64_t seq) {
+        const auto& d=item.d;
+        auto& e=edit(d.key);
         auto touch=[&](const TerrainDesc& changed) {
-            for(auto& stamp:e.stamps)
-                if (stamp.lo==changed.key.y && stamp.hi==changed.lastY) { stamp.revision=seq; return; }
-            e.stamps.push_back({changed.key.y,changed.lastY,seq});
-            ++stamps;
+            mark(e,changed.key.y,changed.lastY,seq);
         };
         auto old=std::find_if(e.pages.begin(),e.pages.end(),
             [&](const Location& l){ return matches(l.d,d.layer,d.kind,d.key); });
@@ -204,7 +240,8 @@ struct TerrainStore::Impl {
     std::shared_ptr<Index> live;
     History history;
     VoxelEditGrid grid{};
-    uint64_t seq=0,end=0,clock=0;
+    uint64_t seq=0,end=0,clock=0,view=0;
+    size_t tailReaders=0;
     size_t capacity=0,depth=0;
     TerrainStats counts{};
     struct Cached { std::shared_ptr<TerrainPage> page; uint64_t touched; };
@@ -269,6 +306,7 @@ struct TerrainStore::Impl {
         std::lock_guard lock(mutex);
         live.swap(next);
         ++seq;
+        ++view;
         end=pos+sizeof(marker);
         counts.metadataBytes=sizeof(Index)+live->columns*(sizeof(Entries)+64)+live->pages*sizeof(Location)+
             live->stamps*sizeof(Stamp)+history.changes*sizeof(Change);
@@ -279,7 +317,7 @@ struct TerrainStore::Impl {
         std::lock_guard write(writer);
         if(!live) return false;
         auto next=std::make_shared<Index>(*live);
-        if(!history.replay(op,*next,seq+1)) return false;
+        if(!history.replay(op,*next,view+1)) return false;
         auto f=start();
         return f && finish(f.get(),op,end,0,std::move(next),{});
     }
@@ -295,6 +333,7 @@ struct TerrainStore::Impl {
             bool ok=load(f.get(),l,*p);
             lock.lock();
             queue.pop_front();
+            cv.notify_all();
             // The cache identity is an immutable committed offset, never a recycled slot.
             while (!cache.empty() && (cache.size()>=capacity/4096 ||
                    counts.ramBytes+p->bytes.size()>capacity)) {
@@ -335,6 +374,7 @@ bool TerrainStore::open(const fs::path& directory, size_t cacheBytes, size_t que
     if(ec) return false;
     p->counts.metadataBytes=sizeof(Index)+p->live->columns*(sizeof(Entries)+64)
         +p->live->pages*sizeof(Location)+p->live->stamps*sizeof(Stamp)+p->history.changes*sizeof(Change);
+    p->view=p->seq;
     m=std::move(p);
     m->worker=std::thread([this]{m->run();});
     return true;
@@ -353,7 +393,7 @@ void TerrainStore::close() {
     m->cache.clear();
     m->history={};
     m->grid={};
-    m->seq=m->end=0;
+    m->view=m->seq=m->end=0;
     m->counts={};
 }
 bool TerrainStore::bindGrid(VoxelEditGrid g) {
@@ -368,6 +408,17 @@ bool TerrainStore::bindGrid(VoxelEditGrid g) {
 }
 VoxelEditGrid TerrainStore::grid() const { std::lock_guard lock(m->mutex); return m->grid; }
 uint64_t TerrainStore::generation() const { std::lock_guard lock(m->mutex); return m->seq; }
+uint64_t TerrainStore::viewGeneration() const { std::lock_guard lock(m->mutex); return m->view; }
+bool TerrainStore::invalidateWorld(const TerrainBounds& bounds) {
+    std::unique_lock write(m->writer,std::try_to_lock);
+    if(!write || !m->live || !valid(m->grid)) return false;
+    auto next=std::make_shared<Index>(*m->live);
+    if(!next->invalidate(m->grid,bounds,m->view+1)) return false;
+    std::lock_guard lock(m->mutex);
+    m->live.swap(next);
+    ++m->view;
+    return true;
+}
 uint64_t TerrainStore::revision(VoxelChunkKey q) const {
     std::lock_guard lock(m->mutex);
     uint64_t r=0;
@@ -459,7 +510,23 @@ VoxelRead TerrainStore::read(VoxelChunkKey q,TerrainStack& out,bool wait) const 
     });
     TerrainStack ready;
     if(wait) {
+        // A cancelled tail may reuse byte offsets. Hold its lifetime across
+        // unlocked file reads, including failure and exception paths.
         auto path=m->path;
+        bool tail=false;
+        for(size_t i=0;i<n;++i) tail |= batch[i].offset>=m->end;
+        struct Pin {
+            Impl& owner;
+            std::unique_lock<std::mutex>& lock;
+            bool tail;
+            ~Pin() {
+                if(!tail) return;
+                if(!lock.owns_lock()) lock.lock();
+                --owner.tailReaders;
+                owner.cv.notify_all();
+            }
+        } pin{*m,lock,tail};
+        if(tail) ++m->tailReaders;
         lock.unlock();
         auto f=fileAt(path);
         for(size_t i=0;i<n;++i) {
@@ -494,9 +561,10 @@ VoxelRead TerrainStore::lookup(uint64_t layer,TerrainKind k,VoxelChunkKey q,Terr
     if(!hit) return VoxelRead::Missing;
     auto l=*hit;
     auto path=m->path;
-    lock.unlock();
+    const bool tail=l.offset>=m->end;
+    if(!tail) lock.unlock();
     bool ok=load(fileAt(path).get(),l,out);
-    lock.lock();
+    if(!tail) lock.lock();
     if(ok) ++m->counts.reads;
     else ++m->counts.errors;
     return ok ? VoxelRead::Ready : VoxelRead::Failed;
@@ -509,9 +577,28 @@ struct TerrainStore::Transaction::State {
     File file{nullptr,std::fclose};
     uint64_t pos=0,digest=0;
     Delta delta;
+    std::shared_ptr<Index> rollback;
+    size_t published=0;
     bool failed=false;
     explicit State(Impl& p):owner(p),writer(p.writer,std::try_to_lock) {}
     ~State() {
+        if(published && rollback) {
+            std::unique_lock lock(owner.mutex);
+            owner.live.swap(rollback);
+            ++owner.view;
+            tracePage("withdraw",{},0,owner.view);
+            // No new reader can acquire the tail. Drain old reads before
+            // truncation and remove all decoded entries at recycled offsets.
+            owner.cv.wait(lock,[&]{
+                return !owner.tailReaders && std::none_of(owner.queue.begin(),owner.queue.end(),
+                    [&](auto& l){return l.offset>=owner.end;});
+            });
+            for(auto it=owner.cache.begin();it!=owner.cache.end();) {
+                if(it->first<owner.end) { ++it; continue; }
+                if(it->second.page) owner.counts.ramBytes-=it->second.page->bytes.size();
+                it=owner.cache.erase(it);
+            }
+        }
         if(file) {
             file.reset();
             std::error_code ec;
@@ -536,7 +623,7 @@ struct TerrainStore::Transaction::State {
         Header h=header(data ? Put : Remove,owner.seq+1,owner.grid,d,sum,complete);
         Location l{d,data ? pos+sizeof(h) : 0,sum,complete};
         l.d.partial=!complete;
-        if(!apply(*next,delta,l,owner.seq+1) || !seek(file.get(),pos) ||
+        if(!apply(*next,delta,l,owner.view+1) || !seek(file.get(),pos) ||
            std::fwrite(&h,sizeof(h),1,file.get())!=1 ||
            (data && std::fwrite(data->data(),1,data->size(),file.get())!=data->size())) return false;
         pos+=sizeof(h)+(data ? data->size() : 0);
@@ -577,11 +664,52 @@ VoxelRead TerrainStore::Transaction::lookup(uint64_t layer,TerrainKind k,VoxelCh
     if(!l) return VoxelRead::Missing;
     return load(s->file.get(),*l,out) ? VoxelRead::Ready : VoxelRead::Failed;
 }
+bool TerrainStore::Transaction::preview(uint64_t* outRevision) {
+    if(!s || s->failed || s->delta.empty()) return false;
+    auto& p=*s;
+    auto& o=p.owner;
+    if(p.published!=p.delta.size()) {
+        p.failed=true;
+        if(std::fflush(p.file.get())) return false;
+        const auto revision=o.view+1;
+        auto restore=std::make_shared<Index>(p.rollback ? *p.rollback : *o.live);
+        const auto& g=o.grid;
+        // The sparse page delta already includes all filtered ancestors.
+        // Project the changed fine support into adjacent transition owners too.
+        // Build withdrawal stamps before exposure so cancellation cannot fail.
+        for(size_t i=p.published;i<p.delta.size();++i) {
+            const auto& change=p.delta[i];
+            for(const auto* l:{&change.before,&change.after}) if(l->offset) {
+                const auto& d=l->d;
+                auto& e=restore->edit(d.key);
+                restore->mark(e,d.key.y,d.lastY,revision+1);
+                if(restore->columns>1048576 || restore->stamps>2097152) return false;
+                if(d.key.lod) continue;
+                const double width=32.*g.pitch;
+                TerrainBounds box{{g.originX+width*d.key.x,g.originY+width*d.key.y,g.originZ+width*d.key.z},
+                                  {g.originX+width*(d.key.x+1.),g.originY+width*(d.lastY+1.),g.originZ+width*(d.key.z+1.)}};
+                if(!p.next->invalidate(g,box,revision) || !restore->invalidate(g,box,revision+1)) return false;
+            }
+        }
+        auto snapshot=std::make_shared<Index>(*p.next);
+        p.rollback=std::move(restore);
+        p.published=p.delta.size();
+        std::lock_guard lock(o.mutex);
+        o.live.swap(snapshot);
+        o.view=revision;
+        tracePage("preview",{},0,revision);
+        p.failed=false;
+    }
+    if(outRevision) *outRevision=o.view;
+    return true;
+}
 bool TerrainStore::Transaction::commit() {
     auto state=std::move(s);
     if(!state || state->failed || state->delta.empty()) return false;
     auto& p=*state;
-    return p.owner.finish(p.file.get(),Commit,p.pos,p.digest,std::move(p.next),std::move(p.delta));
+    if(!p.owner.finish(p.file.get(),Commit,p.pos,p.digest,std::move(p.next),std::move(p.delta))) return false;
+    p.rollback.reset();
+    return true;
 }
 bool TerrainStore::undo() { return m->moveHistory(Undo); }
 bool TerrainStore::redo() { return m->moveHistory(Redo); }

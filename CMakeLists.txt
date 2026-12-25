@@ -338,7 +338,8 @@ setup_runtime_environment(${PROJECT_NAME}) # Deploy runtime assets
 add_subdirectory(src/editor)
 add_dependencies(EditorApp EditorCuda deploy_ptx_EditorCuda)
 # Existing scripts name these deployment targets explicitly.
-add_custom_target(deploy_ptx_EditorApp DEPENDS deploy_ptx_EditorCuda)
+add_custom_target(deploy_ptx_EditorApp)
+add_dependencies(deploy_ptx_EditorApp deploy_ptx_EditorCuda)
 
 # ===========================================================================
 # 9. UNIT TESTS
@@ -365,6 +366,8 @@ target_link_libraries(CudaAlgoTests PRIVATE engine_renderer GTest::gtest)
 add_dependencies(CudaAlgoTests CompileKernels)
 setup_runtime_environment(CudaAlgoTests) # Deploy the same assets for the tests
 
+add_dependencies(VoxelTests CudaAlgoTests deploy_ptx_CudaAlgoTests deploy_hlsl_CudaAlgoTests)
+add_dependencies(VoxelRelease deploy_ptx_DX12App)
 add_test(NAME CudaAlgorithms COMMAND CudaAlgoTests)
 
 # The suites all live in one binary, so ctest -R can only select them if each

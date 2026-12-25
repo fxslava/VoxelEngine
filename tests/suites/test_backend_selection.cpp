@@ -17,6 +17,16 @@ namespace {
         EXPECT_FALSE(selectBackend(Backend::CUDA, false).has_value());
     }
 
+    TEST(BackendSelection, RetryOnlyStartupFailuresInAuto) {
+        EXPECT_TRUE(retryNative(Backend::Auto, Backend::CUDA, kCudaBootFailed));
+        EXPECT_TRUE(retryNative(Backend::Auto, Backend::CUDA, kDllNotFound));
+        EXPECT_TRUE(retryNative(Backend::Auto, Backend::CUDA, kModuleNotFound));
+        EXPECT_FALSE(retryNative(Backend::Auto, Backend::CUDA, 0));
+        EXPECT_FALSE(retryNative(Backend::Auto, Backend::CUDA, 1));
+        EXPECT_FALSE(retryNative(Backend::Auto, Backend::DX12, kDllNotFound));
+        EXPECT_FALSE(retryNative(Backend::CUDA, Backend::CUDA, kCudaBootFailed));
+    }
+
     TEST(BackendSelection, OnlyKnownCommandLineValuesAreAccepted) {
         EXPECT_EQ(parseBackend(L"auto"), Backend::Auto);
         EXPECT_EQ(parseBackend(L"cuda"), Backend::CUDA);

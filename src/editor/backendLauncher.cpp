@@ -11,6 +11,7 @@ namespace {
     using editor::Backend;
     namespace fs = std::filesystem;
 
+#ifdef VOXEL_HAS_CUDA
     // The CUDA editor imports GPU resources from DXGI adapter 0 into CUDA
     // device 0. Both must identify the same hardware for interop to work.
     bool compatibleDriver(HMODULE driver) {
@@ -33,13 +34,20 @@ namespace {
     }
 
     bool cudaAvailable(const fs::path& dir) {
-        if (!fs::is_regular_file(dir / L"EditorCuda.exe")) return false;
+        std::error_code ec;
+        if (!fs::is_regular_file(dir / L"EditorCuda.exe", ec)) return false;
+        for (const auto* ptx : { L"mc.ptx", L"csg_eval.ptx", L"composite.ptx", L"render.ptx" })
+            if (!fs::is_regular_file(dir / L"shaders" / ptx, ec)) return false;
         HMODULE driver = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!driver) return false;
         const bool compatible = compatibleDriver(driver);
         FreeLibrary(driver);
         return compatible;
     }
+
+#else
+    bool cudaAvailable(const fs::path&) { return false; }
+#endif
 
     DWORD launch(const fs::path& app, const std::wstring& args) {
         std::wstring command = L"\"" + app.wstring() + L"\" " + args;
@@ -100,7 +108,13 @@ int wmain(int argc, wchar_t** argv) {
     const bool cuda = *chosen == Backend::CUDA;
     std::fprintf(stderr, "[Backend] %s%s\n", cuda ? "CUDA" : "DX12 Compute",
                  requested == Backend::Auto ? " (Auto)" : " (forced)");
-    const DWORD status = launch(dir / (cuda ? L"EditorCuda.exe" : L"EditorDx12.exe"), args);
+    // Avoid a blocking Windows loader dialog when the optional editor lacks a DLL.
+    SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS);
+    DWORD status = launch(dir / (cuda ? L"EditorCuda.exe" : L"EditorDx12.exe"), args);
+    if (editor::retryNative(requested, *chosen, status)) {
+        std::fprintf(stderr, "[Backend] CUDA startup failed (0x%08lx), retrying DX12 Compute\n", status);
+        status = launch(dir / L"EditorDx12.exe", args);
+    }
     if (status) std::fprintf(stderr, "Editor failed with code 0x%08lx\n", status);
     return static_cast<int>(status);
 }

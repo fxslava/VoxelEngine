@@ -212,8 +212,8 @@ namespace editor {
             progress.setPhaseFraction(0.1f);
 
             if (!voxelWorld.initializeCompute(&context, renderer.getAssets())) {
-                LOG_WARN("[Editor] The voxel world is unavailable; the editor continues without "
-                         "it. Meshes, materials and physics are unaffected.");
+                LOG_ERROR("[Editor] CUDA voxel world could not be initialized.");
+                return false;
             }
 
             progress.setPhaseFraction(1.0f);
@@ -262,13 +262,15 @@ namespace editor {
     }
 
     bool EditorApp::finalizeBoot() {
+        if (!voxelWorld.isAvailable()) return false;
         voxelWorld.bindCudaContextToThisThread();
 
         renderer.initializePipelines(renderer.getAssets(), voxelWorld.voxelRenderer());
 
-        voxelWorld.initializeRenderer(renderer.getDevice(),
-                                      renderer.getRtManager(),
-                                      renderer.getDevice()->getSimFenceHandle());
+        if (!voxelWorld.initializeRenderer(renderer.getDevice(), renderer.getRtManager(),
+                                           renderer.getDevice()->getSimFenceHandle())) {
+            return false;
+        }
 
         if (voxelWorld.isAvailable()) {
             context.cmdClearVoxelWorld = [this]() {
@@ -1545,6 +1547,7 @@ namespace editor {
 
             if (bootBusy()) {
                 tickBoot();
+                if (failedToBoot()) break;
 
                 renderer.beginFrame();
                 drawLoadingOverlay();

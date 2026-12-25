@@ -2,7 +2,7 @@
 
 #include "compute/svo/coarsePageSpace.h"
 #include "compute/svo/rockModifier.h"
-#include "compute/svo/svoManager.h"
+#include "compute/svo/svoWorldConfig.h"
 #include "compute/svo/virtualGeometryFrame.h"
 
 #include <cstdint>

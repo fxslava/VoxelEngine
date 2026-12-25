@@ -118,6 +118,7 @@ namespace core {
         void workerCreateGrid(std::string uri, std::shared_ptr<AssetHandle> handle, uint32_t sizeX, uint32_t sizeZ, float width, float depth);
 
     public:
+        static std::pair<float,float> normalizeHeightSamples(std::vector<float>& data);
         void initialize(rhi::graphicsDevice* dev, rhi::stagingManager* st, uint32_t fallbackTexIdx);
         void destroy();
 

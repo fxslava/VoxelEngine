@@ -15,6 +15,7 @@ namespace rhi {
 
         uint32_t refreshRateNumerator{ 0 };
         uint32_t refreshRateDenominator{ 0 };
+        bool pipelineFrames{ false };
     };
 
     struct DisplayMode {

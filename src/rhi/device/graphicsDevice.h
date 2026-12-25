@@ -29,6 +29,7 @@ namespace rhi {
         HANDLE simFenceHandle = nullptr;
 
         d3d12CommandQueue directQueue;
+        std::vector<uint64_t> frameFences;
         uint32_t currentFrameIndex{ 0 };
 
         bindlessRegistry globalRegistry;

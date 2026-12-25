@@ -324,9 +324,9 @@ namespace editor {
             if (!bootTask.poll()) return;
 
             if (!bootTask.succeeded()) {
-                LOG_ERROR("[Editor] Startup stopped at '{}'. The editor comes up anyway, with "
-                          "whatever that step was responsible for missing.",
-                          bootTask.failedStep());
+                LOG_ERROR("[Editor] Startup stopped at '{}'.", bootTask.failedStep());
+                bootStage = BootStage::Failed;
+                return;
             }
 
             bootStage = BootStage::Finalizing;

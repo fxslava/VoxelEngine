@@ -19,6 +19,7 @@ namespace rhi {
 
     bool graphicsDevice::initialize(HWND hwnd, const graphicsSettings& initialSettings) {
         settings = initialSettings;
+        frameFences.resize(settings.frameCount);
 
 #if defined(USE_PROFILING)
         if (HMODULE mod = GetModuleHandleA("renderdoc.dll")) {
@@ -115,9 +116,15 @@ namespace rhi {
 
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) return false;
 
-        flush();
-        currentFrameIndex = swapChain->GetCurrentBackBufferIndex();
-        return true;
+        if (settings.pipelineFrames) {
+            frameFences[currentFrameIndex] = directQueue.signal();
+            currentFrameIndex = swapChain->GetCurrentBackBufferIndex();
+            directQueue.waitForFence(frameFences[currentFrameIndex]);
+        } else {
+            flush();
+            currentFrameIndex = swapChain->GetCurrentBackBufferIndex();
+        }
+        return SUCCEEDED(hr);
     }
 
     void graphicsDevice::resize(int width, int height) {

@@ -54,6 +54,7 @@ namespace renderer {
 
         GridSettings gridSettings;
 
+        std::string capturePath;
         void initImGui(HWND hwnd);
 
     public:
@@ -64,6 +65,7 @@ namespace renderer {
         rhi::graphicsDevice* getDevice() { return &device; }
         rhi::stagingManager* getStager() { return &stager; }
 
+        void captureNextFrame(const std::string& path) { capturePath = path; }
         void beginFrame() override;
         bool render(entt::registry& registry, uint64_t waitSimValue = 0, uint64_t signalSimValue = 0) override;
         void resize(int width, int height) override;

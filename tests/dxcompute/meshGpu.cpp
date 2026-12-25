@@ -294,7 +294,7 @@ void run(ID3D12Device* device) {
         unsigned visible = 0, drawCount = 0;
         for (auto n : draws) {
             require(draw->VertexCountPerInstance == n && draw->InstanceCount == 1 &&
-                    !draw->StartInstanceLocation && draw->StartVertexLocation <= emitted - n &&
+                    !draw->StartInstanceLocation && n <= emitted && draw->StartVertexLocation <= emitted - n &&
                     (!n || draw->StartVertexLocation >= visible), "pressure indirect coverage");
             visible += n;
             if (n) ++drawCount;
@@ -339,6 +339,37 @@ void run(ID3D12Device* device) {
     bake(0, {{2,0,0,0,1,childFlags}, {1,0,0,1,0,Page::Cover}, {1,0,0,2,3,1}}, {});
     complete(4);
     verify(0, 33, 15, 1, 1, {0, 9, 6});
+    history->Unmap(0, &empty);
+    // A changed pool limit must take effect on that exact submission.
+    // Rebuild every slot at each boundary, as the editor does on a resize.
+    begin();
+    tiny.setCapacity(27);
+    bake(0, {child, parent}, {});
+    tiny.setCapacity(30);
+    bake(1, {child, parent}, {});
+    tiny.setCapacity(27);
+    bake(2, {child, parent}, {});
+    complete(5);
+    verify(0, 30, 24, 1, 1, {0, 24});
+    verify(1, 30, 30, 0, 0, {6, 0});
+    verify(2, 30, 24, 1, 1, {0, 24});
+    history->Unmap(0, &empty);
+
+    // An unfundable root has no valid substitute. Explicitly signal the
+    // missing cover, publish no partial draw and recover on the next bake.
+    Page root{0,0,0,10,0,1};
+    begin();
+    tiny.setCapacity(3);
+    bake(0, {root}, {});
+    tiny.setCapacity(6);
+    bake(1, {root}, {});
+    complete(6);
+    const auto unavailable = tiny.stats(0);
+    require(unavailable.requiredVertices == 6 && !unavailable.emittedVertices &&
+            unavailable.uncoveredPages == 1 && !unavailable.overflowPages &&
+            !static_cast<const D3D12_DRAW_ARGUMENTS*>(data)->VertexCountPerInstance,
+            "unfundable root was silently accepted");
+    verify(1, 6, 6, 0, 0, {6});
     history->Unmap(0, &empty);
     std::printf("DX12 mesh exact fit, excess triangle, pressure seams and recovery passed\n");
 }

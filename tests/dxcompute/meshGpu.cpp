@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <initializer_list>
 #include <cstring>
 #include <cstdio>
 #include <stdexcept>
@@ -241,6 +242,105 @@ void run(ID3D12Device* device) {
     for (i = 30; i < offset; ++i)
         require(v[i].position.y == 16 && std::abs(v[i].normal.y) > 0.99f, "plane geometry");
     result->Unmap(0, &empty);
+
+    // Exercise both halves of delayed feedback in one submission. Use real
+    // 30-vertex resources, inspect the indirect buffer independently of
+    // MeshStats, and keep the density and MC cases from the first test.
+    constexpr unsigned limit = 30;
+    constexpr auto smallBytes = limit * sizeof(renderer::vertex);
+    constexpr auto argsBytes = 3 * sizeof(D3D12_DRAW_ARGUMENTS);
+    constexpr auto snapshot = argsBytes + smallBytes;
+    auto smallA = allocate(device, smallBytes, gpu, common);
+    auto smallB = allocate(device, smallBytes, gpu, common);
+    auto history = allocate(device, 3 * snapshot, D3D12_HEAP_TYPE_READBACK, write);
+    dxcompute::Mesh tiny;
+    tiny.initialize(device, 4, 3, limit);
+    const auto begin = [&] {
+        check(allocator->Reset());
+        check(list->Reset(allocator.Get(), nullptr));
+        transition(density.Get(), common, uav);
+        transition(commands.Get(), common, uav);
+        transition(smallA.Get(), common, srv);
+        transition(smallB.Get(), common, uav);
+    };
+    const auto bake = [&](unsigned index, const std::vector<Page>& batch, const std::vector<Page>& survivors) {
+        tiny.record(list.Get(), batch, survivors, index, density.Get(), smallB.Get(), commands.Get(), smallA.Get());
+        transition(smallB.Get(), uav, read);
+        transition(commands.Get(), uav, read);
+        list->CopyBufferRegion(history.Get(), index * snapshot, commands.Get(), 0, argsBytes);
+        list->CopyBufferRegion(history.Get(), index * snapshot + argsBytes, smallB.Get(), 0, smallBytes);
+        transition(smallB.Get(), read, srv);
+        transition(commands.Get(), read, uav);
+        transition(smallA.Get(), srv, uav);
+        smallA.Swap(smallB);
+    };
+    const auto complete = [&](UINT64 signal) {
+        check(list->Close());
+        queue->ExecuteCommandLists(1, submit);
+        check(queue->Signal(fence.Get(), signal));
+        check(fence->SetEventOnCompletion(signal, nullptr));
+        check(device->GetDeviceRemovedReason());
+        check(history->Map(0, nullptr, &data));
+    };
+    const auto verify = [&](unsigned index, unsigned required, unsigned emitted,
+                            unsigned deferred, unsigned replaced, std::initializer_list<unsigned> draws) {
+        auto stats = tiny.stats(index);
+        require(!stats.overflowPages && !stats.uncoveredPages && stats.requiredVertices == required &&
+                stats.emittedVertices == emitted && stats.deferredPages == deferred &&
+                stats.deferredVisiblePages == replaced && stats.minimumLod == unsigned(replaced > 0),
+                "pressure preflight counters");
+        auto* raw = static_cast<const unsigned char*>(data) + index * snapshot;
+        const auto* draw = reinterpret_cast<const D3D12_DRAW_ARGUMENTS*>(raw);
+        unsigned visible = 0, drawCount = 0;
+        for (auto n : draws) {
+            require(draw->VertexCountPerInstance == n && draw->InstanceCount == 1 &&
+                    !draw->StartInstanceLocation && draw->StartVertexLocation <= emitted - n &&
+                    (!n || draw->StartVertexLocation >= visible), "pressure indirect coverage");
+            visible += n;
+            if (n) ++drawCount;
+            ++draw;
+        }
+        require(stats.visibleVertices == visible && stats.visiblePages == drawCount &&
+                stats.activePages == draws.size(), "pressure draw counters");
+        return reinterpret_cast<const renderer::vertex*>(raw + argsBytes);
+    };
+    constexpr unsigned childFlags = 1 | (Page::Available << 1);
+    Page child{0,0,0,0,0,childFlags}, parent{0,0,0,1,1,Page::Cover};
+    Page sibling{1,0,0,0,3,childFlags}; // case 1, one extra triangle
+    begin();
+    bake(0, {child, parent}, {});
+    bake(1, {sibling}, {child, parent});
+    bake(2, {}, {child, sibling, parent}); // feedback has not arrived yet
+    complete(2);
+    verify(0, 30, 30, 0, 0, {6, 0});
+    for (unsigned frame : {1u, 2u}) {
+        auto* coarse = verify(frame, 33, 24, 2, 2, {0, 0, 24});
+        for (unsigned j = 0; j < 24; ++j)
+            require(std::abs(coarse[j].position.x - 16.f) < 1.f, "stale parent vertices");
+    }
+    history->Unmap(0, &empty);
+
+    Page cappedChild = child;
+    cappedChild.visible |= 126;
+    begin();
+    bake(0, {child}, {parent}); // re-admit the deferred body
+    bake(1, {}, {cappedChild, parent}); // transient faces alone exceed capacity
+    bake(2, {}, {child, parent}); // no new MC work required to recover
+    complete(3);
+    verify(0, 30, 30, 0, 0, {6, 0});
+    verify(1, 48, 30, 0, 1, {0, 24});
+    auto* recovered = verify(2, 30, 30, 0, 0, {6, 0});
+    require(recovered[0].position.x < 1 && recovered[3].position.x >= 31, "deferred body recovery");
+    history->Unmap(0, &empty);
+
+    // Replacing a child with its parent exposes a new cross-LOD seam.
+    // The aligned boxes touch on X, so each isolated corner adds one cap.
+    begin();
+    bake(0, {{2,0,0,0,1,childFlags}, {1,0,0,1,0,Page::Cover}, {1,0,0,2,3,1}}, {});
+    complete(4);
+    verify(0, 33, 15, 1, 1, {0, 9, 6});
+    history->Unmap(0, &empty);
+    std::printf("DX12 mesh exact fit, excess triangle, pressure seams and recovery passed\n");
 }
 }
 

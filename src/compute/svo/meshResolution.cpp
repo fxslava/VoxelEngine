@@ -65,6 +65,7 @@ namespace compute::render {
 
     void MeshResolution::clear() {
         m_records.clear();
+        m_visibilityEpoch = 0;
 
         m_emptyChunks.clear();
         m_visibleChunks.clear();

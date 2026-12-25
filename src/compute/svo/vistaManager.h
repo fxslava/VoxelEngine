@@ -101,6 +101,12 @@ namespace compute::svo {
 
         void setProvider(const VoxelDataProvider* provider);
         void invalidate() { m_dirty = true; }
+        void resetCoverage() {
+            setProvider(nullptr);
+            m_needed.clear();
+            m_camKnown = false;
+            invalidate();
+        }
 
         bool update(float ex, float ey, float ez);
 

@@ -316,17 +316,34 @@ namespace compute::svo {
         if (m_stream) { cuStreamDestroy(m_stream); m_stream = nullptr; }
         m_mesher.destroy();
 
+        resetWorld();
+        m_pager = nullptr;
+        m_coarsePager = nullptr;
+        m_pages = nullptr;
+        m_cuda = nullptr;
+    }
+
+    void VirtualGeometryManager::resetWorld() {
+        // Revisions and empty measurements are meaningful only within one scene.
+        // Old feedback or plug requests must not reserve pages in its successor.
         m_emptyPairs.clear();
         m_bakedRevisions.clear();
+        m_chunkGeneration.clear();
+        m_generationEpoch = ++m_generationCounter;
+        m_visibleScratch.clear();
+        m_vista.resetCoverage();
+        m_vistaRender.clear();
+        m_hasViewer = false;
         m_needed.clear();
         m_batch.clear();
+        m_committed.clear();
+        m_densityPending.clear();
+        m_densityNeeded.clear();
         m_residencyGrants.clear();
         m_residencyComposePending.clear();
         m_residencyTablesDirty = 0;
         m_frame.reset();
-
-        m_pager = nullptr;
-        m_cuda  = nullptr;
+        m_journal.clear();
     }
 
     void VirtualGeometryManager::refreshSampling() {

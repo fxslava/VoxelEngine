@@ -792,6 +792,7 @@ namespace compute::render {
         }
 
         if (m_cacheEnabled) {
+            m_geometry.resetWorld();
             m_resolution.clear();
             m_pingPong.clear(stream);
 

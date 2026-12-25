@@ -382,6 +382,8 @@ namespace compute::svo {
         void invalidateChunk(int32_t cx, int32_t cy, int32_t cz);
 
         void invalidateAll();
+        // Lifecycle only, after the world owner has drained the previous scene.
+        void resetWorld();
 
         void update();
 

@@ -35,7 +35,7 @@ namespace compute::svo {
             return false;
         }
 
-        if (!m_decoder.initialize(cuda)) {
+        if (!m_decoder.initialize(cuda, compute::svo::SectorDecoder::Pressure::Defer)) {
             LOG_ERROR("[CoarsePager] The sector decoder would not initialise; a voxelized "
                       "layer's coarse pages could not be streamed and would come back as air.");
             return false;
@@ -505,7 +505,7 @@ namespace compute::svo {
             uint32_t packedIn = kInvalidSector;
             const ContainerSlice slice =
                 sliceOf(layer->store(), layer->cascades(), lod, groupIndex, packedIn);
-            if (!slice.valid) continue;
+            if (!slice.valid) { outWaiting = true; continue; }
 
             // ONE PAGE OF SCRATCH, so the destination index is always 0 and the mask keeps
             // exactly the one chunk this group needs -- the other 63 in the container are

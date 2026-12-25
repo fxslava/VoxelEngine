@@ -65,7 +65,8 @@ namespace compute::svo {
         if (m_rocks && m_rocks->isReady() && m_rocks->hasGenerativeWork()) {
             PROFILE_CPU("gen: csg");
             csg = m_rocks->regenerateChunk(cx, cy, cz, pageIndex, stream, false);
-            if (csg) ++m_stats.csgEvaluations;
+            if (!csg) { m_evaluating = false; return false; }
+            ++m_stats.csgEvaluations;
         }
 
         uint32_t blended = 0;
@@ -78,7 +79,10 @@ namespace compute::svo {
                                                  (size_t)cz * config.gridX + cx);
 
             PROFILE_CPU("gen: blendChunk");
-            blended = m_compositor->blendChunk(ref, pageIndex, stream);
+            if (!m_compositor->blendChunk(ref, pageIndex, stream, blended)) {
+                m_evaluating = false;
+                return false;
+            }
             if (blended > 0) {
                 m_stats.layerBlends += blended;
                 if (!csg) ++m_stats.layerOnlyChunks;

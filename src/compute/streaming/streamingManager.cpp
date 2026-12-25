@@ -1,4 +1,5 @@
 #include "compute/streaming/streamingManager.h"
+#include "compute/streaming/stagingRing.h"
 #include "compute/streaming/windowLayerSource.h"
 
 #include "compute/streaming/packetContainer.h"
@@ -141,7 +142,7 @@ namespace compute::streaming {
                      "and decoded once per fill instead of once per window.");
         }
 
-        if (!m_decoder.initialize(cuda)) {
+        if (!m_decoder.initialize(cuda, compute::svo::SectorDecoder::Pressure::Defer)) {
             LOG_ERROR("[StreamingManager] The sector decoder would not initialise; nothing "
                       "could be unpacked and the whole world would read as holes.");
             destroy();
@@ -457,17 +458,11 @@ namespace compute::streaming {
 
     // ---- staging --------------------------------------------------------------------
 
-    void StreamingManager::retireStaging(bool force) {
+    void StreamingManager::retireStaging() {
         while (!m_staging.live.empty()) {
             StagingRing::Region& oldest = m_staging.live.front();
 
-            const CUresult state = cuEventQuery(oldest.done);
-            if (state != CUDA_SUCCESS) {
-                // NEVER WAITS. The caller that cannot fit is refused and its completion is
-                // held over; blocking here would be the stall in a different coat.
-                if (!force) return;
-                CUDA_CHECK(cuEventSynchronize(oldest.done));
-            }
+            if (cuEventQuery(oldest.done) != CUDA_SUCCESS) return;
 
             m_staging.pool.push_back(oldest.done);
             m_staging.live.pop_front();
@@ -480,29 +475,12 @@ namespace compute::streaming {
         outWrittenAt = 0;
         if (bytes == 0 || bytes > m_staging.capacity) return false;
 
-        retireStaging(false);
+        retireStaging();
 
-        size_t offset = static_cast<size_t>(m_staging.written % m_staging.capacity);
-        size_t padded = bytes;
-        if (offset + bytes > m_staging.capacity) {
-            padded += (m_staging.capacity - offset);
-            offset = 0;
-        }
-
-        // Would this claim run over a region whose copies have not drained? The oldest live
-        // region is the one the cursor reaches first, so one compare decides it.
-        if (!m_staging.live.empty()) {
-            const uint64_t oldest = m_staging.live.front().writtenAt;
-            if ((m_staging.written + padded) - oldest > m_staging.capacity) return false;
-        }
-
-        // The region's NAME is where it starts, not where it ends. Naming it by the end
-        // would let the next claim overwrite its head while the copy out of it is still
-        // queued, which is the one corruption a pinned ring can produce.
-        outWrittenAt = m_staging.written + (padded - bytes);
-        m_staging.written += padded;
-
-        outHost = m_staging.base + offset;
+        if (!tryClaimStaging(m_staging.capacity, bytes, true, !m_staging.live.empty(),
+                             m_staging.live.empty() ? 0 : m_staging.live.front().writtenAt,
+                             m_staging.written, outWrittenAt)) return false;
+        outHost = m_staging.base + size_t(outWrittenAt % m_staging.capacity);
         return true;
     }
 
@@ -734,8 +712,14 @@ namespace compute::streaming {
                 continue;
             }
 
+            const auto priorDeferrals = m_decoder.stagingDeferrals();
             if (decodeSector(next.ref, next.payload.data(), next.payload.size())) {
                 ++m_stats.decodesFromDisk;
+            } else if (m_decoder.stagingDeferrals() != priorDeferrals) {
+                // Preserve both the already read payload and its deduplication
+                // key. A busy GPU is no reason to repeat disk I/O.
+                ++m_stats.stagingDeferrals;
+                break;
             }
 
             release(next.ref);

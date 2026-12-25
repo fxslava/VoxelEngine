@@ -56,26 +56,33 @@ namespace compute::svo {
         return m_layers && m_layers->anyCovers(cx, cy, cz);
     }
 
-    uint32_t DensityCompositor::blendChunk(const ChunkRef& ref, uint32_t pageIndex,
-                                           CUstream stream) {
-        if (!isReady() || !m_layers || pageIndex == UINT32_MAX) return 0;
-
-        uint32_t blended = 0;
+    bool DensityCompositor::blendChunk(const ChunkRef& ref, uint32_t pageIndex,
+                                        CUstream stream, uint32_t& blended) {
+        blended = 0;
+        if (!isReady() || pageIndex == UINT32_MAX) return false;
+        if (!m_layers) return true;
+        bool complete = true;
 
         m_pinned.clear();
 
         for (const std::unique_ptr<VoxelLayer>& layer : m_layers->layers()) {
             if (!layer || !layer->covers(ref.cx, ref.cy, ref.cz)) continue;
-            if (blendLayer(*layer, ref.macroIdx, pageIndex, stream)) ++blended;
+            if (!layer->holds(ref.macroIdx)) { ++m_stats.layerMisses; continue; }
+            if (!blendLayer(*layer, ref.macroIdx, pageIndex, stream)) {
+                complete = false;
+                break;
+            }
+            ++blended;
         }
 
         for (const auto& [layer, macro] : m_pinned) layer->cache().unpin(macro);
         m_pinned.clear();
 
+        if (!complete) return false;
         if (blended > 0) m_stats.layerBlends += blended;
 
         ++m_stats.chunksComposited;
-        return blended;
+        return true;
     }
 
     void DensityCompositor::compositeLayers(const std::vector<ChunkRef>& chunks,

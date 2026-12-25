@@ -265,7 +265,7 @@ namespace compute::svo {
 
         if (m_config.slotCount == 0) m_config.slotCount = 1;
 
-        if (!m_decoder.initialize(cuda)) {
+        if (!m_decoder.initialize(cuda, compute::svo::SectorDecoder::Pressure::Defer)) {
             LOG_ERROR("[VoxelLayerCache] The decoder would not initialise; this layer's pages "
                       "could never be unpacked and it would composite as air.");
             m_cuda = nullptr;

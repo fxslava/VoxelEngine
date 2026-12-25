@@ -1,4 +1,5 @@
 #include "compute/svo/sectorCodec.h"
+#include "compute/streaming/stagingRing.h"
 #include "core/profiler.h"
 
 #include "compute/streaming/packetContainer.h"
@@ -274,7 +275,10 @@ namespace compute::svo {
         m_request = SectorEncodeRequest{};
     }
 
-    bool SectorDecoder::initialize(CudaManager* cuda) {
+    bool SectorDecoder::initialize(CudaManager* cuda, Pressure pressure) {
+        m_pressure = pressure;
+        m_stagingWaits = m_stagingDeferrals = 0;
+        m_deferred = false;
         if (!cuda || !cuda->isAvailable()) return false;
 
         m_cuda = cuda;
@@ -321,10 +325,16 @@ namespace compute::svo {
     bool SectorDecoder::reserveTransfer(size_t bytes) {
         if (bytes <= m_containerCapacity) return true;
         if (!m_cuda || bytes > m_stagingCapacity - kPageIndexBytes) return false;
+        if (m_dContainer && m_pressure == Pressure::Defer
+            && cuEventQuery(m_containerDone) != CUDA_SUCCESS) {
+            m_deferred = true;
+            ++m_stagingDeferrals;
+            return false;
+        }
         CUdeviceptr next = 0;
         if (cuMemAlloc(&next, bytes) != CUDA_SUCCESS) return false;
         if (m_dContainer) {
-            CUDA_CHECK(cuEventSynchronize(m_containerDone));
+            if (m_pressure == Pressure::Wait) CUDA_CHECK(cuEventSynchronize(m_containerDone));
             CUDA_CHECK(cuMemFree(m_dContainer));
         }
         m_dContainer = next;
@@ -392,30 +402,22 @@ namespace compute::svo {
         // everything queued a frame ago is long since done.
         while (retireStaging(false)) {}
 
-        size_t offset = static_cast<size_t>(m_stagingWritten % m_stagingCapacity);
-        if (offset + need > m_stagingCapacity) {
-            // Pad to the end rather than splitting the container -- one copy reads it as one
-            // contiguous block. The padding is counted so liveness stays exact.
-            m_stagingWritten += (m_stagingCapacity - offset);
-            offset = 0;
+        uint64_t start = 0;
+        while (!streaming::tryClaimStaging(m_stagingCapacity, need, !m_stagingFree.empty(),
+                    !m_stagingLive.empty(), m_stagingLive.empty() ? 0 : m_stagingLive.front().writtenAt,
+                    m_stagingWritten, start)) {
+            if (m_pressure == Pressure::Defer || !retireStaging(true)) {
+                ++m_stagingDeferrals;
+                m_deferred = true;
+                return claim;
+            }
         }
-
-        // Only now block, and only for as long as the ring actually needs: for a region the
-        // new one would overwrite, or for an event to name it with.
-        while (!m_stagingLive.empty()
-               && ((m_stagingWritten + need) - m_stagingLive.front().writtenAt
-                       > m_stagingCapacity
-                   || m_stagingFree.empty())) {
-            if (!retireStaging(true)) break;
-        }
-
-        if (m_stagingFree.empty()) return claim;
+        const size_t offset = static_cast<size_t>(start % m_stagingCapacity);
 
         const uint32_t event = m_stagingFree.front();
         m_stagingFree.pop_front();
 
-        m_stagingLive.push_back(StagingRegion{ m_stagingWritten, event });
-        m_stagingWritten += need;
+        m_stagingLive.push_back(StagingRegion{ start, event });
 
         claim.host         = m_stagingBase + offset;
         claim.dPageIndices = m_dPageIndices + static_cast<size_t>(event) * kPageIndexBytes;
@@ -467,6 +469,7 @@ namespace compute::svo {
     }
 
     bool SectorDecoder::decode(const SectorDecodeRequest& request, CUstream stream) {
+        m_deferred = false;
         if (!m_cuda) return false;
         if (!stream) stream = m_cuda->getMainStream();
         if (!stream || request.bytes == 0 || !request.pageIndices) return false;
@@ -571,6 +574,7 @@ namespace compute::svo {
 
         const StagingClaim slot = claimStaging(stagingNeed);
         if (!slot.valid) {
+            if (m_deferred) return false;
             LOG_ERROR("[SectorDecoder] Could not stage {} byte(s) in a {} byte pinned ring; "
                       "refusing rather than uploading from pageable memory, which is the "
                       "stall this path exists to remove.", stagingNeed, m_stagingCapacity);

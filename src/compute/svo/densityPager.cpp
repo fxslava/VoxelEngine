@@ -103,7 +103,7 @@ bool DensityPager::initialize(CudaManager* cuda, SvoManager* svo,
                   "falling back to the arena's own LRU");
     }
 
-    if (!m_decoder.initialize(cuda)) {
+    if (!m_decoder.initialize(cuda, compute::svo::SectorDecoder::Pressure::Defer)) {
         LOG_ERROR("[DensityPager] SectorDecoder init failed");
         return false;
     }
@@ -385,22 +385,30 @@ ResidencyStatus DensityPager::makeResidentComposed(int32_t cx, int32_t cy, int32
     CUdeviceptr page0 = m_svo->getVoxelPool(0) + (size_t)outPageIndex * SVO_PAGE_VOXELS;
     CUDA_CHECK(cuMemsetD8Async(page0, 0, SVO_PAGE_VOXELS, stream));
 
+    const auto pending = [&]() {
+        m_stale[slot] = 1;
+        outPageIndex = UINT32_MAX;
+        return ResidencyStatus::Missing;
+    };
     bool decoded = false;
     {
         PROFILE_CPU("pager: decodeInto");
         decoded = decodeInto(macroIdx, outPageIndex, stream);
+        if (!decoded && m_store && m_store->has(macroIdx)) return pending();
     }
 
     if (!decoded && m_sectorStore && m_sectorStore->hasPage(0, macroIdx)) {
         PROFILE_CPU("pager: faultInSector");
         decoded = faultInSector(macroIdx, slot, outPageIndex, stream);
+        if (!decoded) return pending();
     }
 
     bool regenerated = false;
     if (!decoded && m_regenerate) {
         PROFILE_CPU("pager: regenerate");
         regenerated = m_regenerate(cx, cy, cz, outPageIndex, stream);
-        if (regenerated) regenerateMips(macroIdx, outPageIndex, stream);
+        if (!regenerated) return pending();
+        regenerateMips(macroIdx, outPageIndex, stream);
 
     }
 

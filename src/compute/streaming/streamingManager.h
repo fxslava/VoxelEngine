@@ -340,7 +340,7 @@ namespace compute::streaming {
         };
 
         bool claimStaging(size_t bytes, uint8_t*& outHost, uint64_t& outWrittenAt);
-        void retireStaging(bool force);
+        void retireStaging();
 
         void shiftWindows();
         void refreshLayerSources();

@@ -15,6 +15,7 @@
 // drift here is a hole in the world or a page handed to two owners.
 
 #include <gtest/gtest.h>
+#include "compute/streaming/stagingRing.h"
 #include "compute/streaming/windowLayerSource.h"
 #include "compute/svo/vistaManager.h"
 #include "compute/svo/voxelDataProvider.h"
@@ -503,4 +504,21 @@ TEST(WindowSourceTest, RawAndNonAdditiveContributionsRequireTheComposer) {
     EXPECT_EQ(windowLayerSource(layers, 0, -1, 0, 0), nullptr);
     EXPECT_EQ(windowLayerSource(layers, 0, 1, 0, 0), nullptr);
     EXPECT_EQ(windowLayerSource(layers, 0, 0, 0, 0), layers[0].get());
+}
+
+TEST(RenderStagingTest, RepeatedSaturationDoesNotConsumeTheTailOrReuseLiveBytes) {
+    using compute::streaming::tryClaimStaging;
+    uint64_t cursor = 61, start = 0;
+    for (int i = 0; i < 128; ++i) {
+        EXPECT_FALSE(tryClaimStaging(64, 8, true, true, 7, cursor, start));
+        EXPECT_FALSE(tryClaimStaging(64, 8, false, false, 0, cursor, start));
+        EXPECT_EQ(cursor, 61u);
+    }
+    ASSERT_TRUE(tryClaimStaging(64, 8, true, true, 8, cursor, start));
+    EXPECT_EQ(start, 64u);
+    EXPECT_EQ(cursor, 72u);
+    EXPECT_FALSE(tryClaimStaging(64, 65, true, false, 0, cursor, start));
+    ASSERT_TRUE(tryClaimStaging(64, 64, true, false, 0, cursor, start));
+    EXPECT_EQ(start, 128u);
+    EXPECT_EQ(cursor, 192u);
 }

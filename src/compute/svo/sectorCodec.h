@@ -131,7 +131,10 @@ namespace compute::svo {
 
     class SectorDecoder {
     public:
-        bool initialize(CudaManager* cuda);
+        enum class Pressure { Wait, Defer };
+        bool initialize(CudaManager* cuda, Pressure pressure = Pressure::Wait);
+        bool deferred() const { return m_deferred; }
+        uint64_t stagingDeferrals() const { return m_stagingDeferrals; }
         void destroy();
 
         bool isReady() const { return m_cuda != nullptr; }
@@ -221,7 +224,7 @@ namespace compute::svo {
                        CUstream stream);
 
         // Claims `bytes` of the pinned ring plus room for the page indices, retiring drained
-        // regions first and blocking only if the ring genuinely cannot fit the request.
+        // regions first. Render clients retry on a subsequent frame when full.
         StagingClaim claimStaging(size_t bytes);
 
         // Retires regions whose copies have finished. `blocking` waits for the oldest
@@ -265,6 +268,9 @@ namespace compute::svo {
         uint64_t m_uploads = 0;
         uint64_t m_uploadedBytes = 0;
         uint64_t m_stagingWaits = 0;
+        uint64_t m_stagingDeferrals = 0;
+        Pressure m_pressure = Pressure::Wait;
+        bool m_deferred = false;
     };
 
 }

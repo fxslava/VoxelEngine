@@ -7,6 +7,7 @@
 #include "compute/svo/sectorCodec.h"
 #include "core/logger.h"
 #include "editor/editorApp.h"
+#include "editor/backendSelection.h"
 
 namespace {
     std::string narrow(const wchar_t* text) {
@@ -295,5 +296,5 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     }
 
     app.run();
-    return 0;
+    return app.failedToBoot() ? editor::kCudaBootFailed : 0;
 }

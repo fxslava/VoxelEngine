@@ -1,8 +1,52 @@
-﻿#include "compute/cudaManager.h"
+#include "compute/cudaManager.h"
 #include "core/logger.h"
 #include "rhi/dxHelper.h"
 #include <fstream>
 #include <sstream>
+
+namespace core {
+    inline bool getCudaFormatFromDxgi(DXGI_FORMAT format, CUarray_format& outCuFormat, unsigned int& outNumChannels) {
+        switch (format) {
+            case DXGI_FORMAT_R32_FLOAT:
+                outCuFormat = CU_AD_FORMAT_FLOAT;
+                outNumChannels = 1;
+                return true;
+            case DXGI_FORMAT_R32G32_FLOAT:
+                outCuFormat = CU_AD_FORMAT_FLOAT;
+                outNumChannels = 2;
+                return true;
+            case DXGI_FORMAT_R32G32B32A32_FLOAT:
+                outCuFormat = CU_AD_FORMAT_FLOAT;
+                outNumChannels = 4;
+                return true;
+            case DXGI_FORMAT_R16G16_FLOAT:
+                outCuFormat = CU_AD_FORMAT_HALF;
+                outNumChannels = 2;
+                return true;
+            case DXGI_FORMAT_R16G16B16A16_FLOAT:
+                outCuFormat = CU_AD_FORMAT_HALF;
+                outNumChannels = 4;
+                return true;
+            case DXGI_FORMAT_R8_UNORM:
+                outCuFormat = CU_AD_FORMAT_UNSIGNED_INT8;
+                outNumChannels = 1;
+                return true;
+
+            case DXGI_FORMAT_R8G8_UNORM:
+                outCuFormat = CU_AD_FORMAT_UNSIGNED_INT8;
+                outNumChannels = 2;
+                return true;
+            case DXGI_FORMAT_R8G8B8A8_UNORM:
+            case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+                outCuFormat = CU_AD_FORMAT_UNSIGNED_INT8;
+                outNumChannels = 4;
+                return true;
+            default:
+                std::cerr << "[dxHelper] Unsupported DXGI_FORMAT for CUDA interop: " << format << "\n";
+                return false;
+        }
+    }
+}
 
 static bool SafeCuInit() {
     __try {

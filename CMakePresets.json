@@ -57,7 +57,7 @@
     {
       "name": "tests",
       "configurePreset": "release",
-      "targets": [ "CudaAlgoTests" ]
+      "targets": [ "VoxelTests" ]
     },
     {
       "name": "vs",

@@ -174,7 +174,15 @@ GBufferOutput ShadeVoxelSurface(VSOutput input) {
 
     const float3 debugTint = VoxelDebugColour(extraData);
     if (debugTint.x >= 0.0f) output.AlbedoMetallic = float4(debugTint, 0.0f);
-    output.NormalRoughness = float4(input.normal * 0.5f + 0.5f, 0.8f);
+    float3 surfaceNormal = input.normal;
+    if (albedoTexIdx != 0 && normalTexIdx != 0 && debugTint.x < 0.0f) {
+        float2 uv = (input.worldPos.xz - worldMin.xz) / (gridDimensions.xz * voxelPageSize * voxelSize);
+        float3 color = Textures[albedoTexIdx].Sample(texSampler, uv).rgb;
+        output.AlbedoMetallic.rgb = pow(abs(color), 2.2);
+        float3 detail = UnpackNormal(Textures[normalTexIdx].Sample(texSampler, uv).xyz);
+        surfaceNormal = normalize(input.normal + float3(detail.x, detail.z - 1, -detail.y));
+    }
+    output.NormalRoughness = float4(surfaceNormal * 0.5f + 0.5f, 0.8f);
 
     output.EmissiveAO = float4(0.0f, 0.0f, 0.0f, 1.0f);
 

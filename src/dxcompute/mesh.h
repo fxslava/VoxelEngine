@@ -1,0 +1,43 @@
+#pragma once
+
+#include "dxcompute/page.h"
+#include <d3d12.h>
+#include <wrl/client.h>
+#include <vector>
+
+namespace dxcompute {
+
+struct MeshStats {
+    unsigned requiredVertices, emittedVertices, overflowPages, activePages;
+    unsigned slot0Center, visibleVertices, visiblePages, densityHash;
+};
+static_assert(sizeof(MeshStats) == 32);
+
+class Mesh {
+public:
+    void initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, unsigned maxVertices);
+
+    // Ordered on one compute queue. The caller fences each upload frame before reuse,
+    // supplies unique live slots and owns density, vertex and indirect transitions.
+    // prevVertices is a non-pixel SRV. Others are UAVs. Slots are mesh handles.
+    void record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batch,
+                const std::vector<Page>& survivors, unsigned frameIndex,
+                ID3D12Resource* density, ID3D12Resource* vertices,
+                ID3D12Resource* commands, ID3D12Resource* prevVertices);
+
+    // Diagnostic only. Read a completed frame slot before recording its next use.
+    MeshStats stats(unsigned frameIndex) const;
+
+private:
+    using Buffer = Microsoft::WRL::ComPtr<ID3D12Resource>;
+    enum Pass { Count, ScanPages, Compact, Emit, CopySurvivors, CountCaps, EmitCaps, NumPasses };
+    static constexpr unsigned Frames = 3;
+    unsigned slots_ = 0, batchLimit_ = 0, capacity_ = 0;
+    unsigned active_ = 0;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> pipelines_[NumPasses];
+    Buffer pages_[Frames], readback_[Frames], scratch_, slices_[2], counters_;
+    bool submitted_[Frames]{};
+};
+
+} // namespace dxcompute

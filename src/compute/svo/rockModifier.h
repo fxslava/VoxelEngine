@@ -1,6 +1,6 @@
 #pragma once
 
-#include "compute/svo/svoManager.h"
+#include "compute/svo/svoWorldConfig.h"
 #include "scene/sceneComponents.h"
 #include "scene/transform.h"
 

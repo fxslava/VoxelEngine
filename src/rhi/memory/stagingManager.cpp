@@ -213,6 +213,12 @@ namespace rhi {
         uint32_t srcWidth = texture->getWidth();
         uint32_t srcHeight = texture->getHeight();
 
+        // A compute mip generator reads the preceding level as a non-pixel SRV.
+        D3D12_RESOURCE_BARRIER read{};
+        read.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        read.Transition = {texture->getNative(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        commandList->ResourceBarrier(1, &read);
         for (uint32_t i = 1; i < mips; ++i) {
             uint32_t dstWidth = std::max(1u, srcWidth >> 1);
             uint32_t dstHeight = std::max(1u, srcHeight >> 1);
@@ -221,7 +227,7 @@ namespace rhi {
             uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             uavBarrier.Transition.pResource = texture->getNative();
             uavBarrier.Transition.Subresource = i;
-            uavBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            uavBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             uavBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             commandList->ResourceBarrier(1, &uavBarrier);
 
@@ -238,13 +244,15 @@ namespace rhi {
             commandList->Dispatch(groupsX, groupsY, 1);
 
             uavBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            uavBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            uavBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             commandList->ResourceBarrier(1, &uavBarrier);
 
             srcWidth = dstWidth;
             srcHeight = dstHeight;
         }
 
+        std::swap(read.Transition.StateBefore, read.Transition.StateAfter);
+        commandList->ResourceBarrier(1, &read);
     }
 
     uint64_t stagingManager::submit() {

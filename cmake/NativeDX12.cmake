@@ -1,0 +1,108 @@
+# The launcher runs either editor as a separate process, so even a CUDA-enabled
+# distribution remains loadable on machines missing the NVIDIA DLLs.
+set(_editor_dir "${CMAKE_CURRENT_BINARY_DIR}/src/editor")
+add_executable(EditorApp src/editor/backendLauncher.cpp)
+if(VOXEL_ENABLE_CUDA)
+    target_compile_definitions(EditorApp PRIVATE VOXEL_HAS_CUDA)
+    target_link_libraries(EditorApp PRIVATE dxgi)
+endif()
+set_target_properties(EditorApp PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_editor_dir}")
+
+set(_native_renderer ${SOURCE_RENDERER_CORE} ${SOURCE_RENDERER_GRAPH}
+                     ${SOURCE_RENDERER_PASSES} ${SOURCE_ASSETS})
+list(REMOVE_ITEM _native_renderer
+    src/renderer/passes/debugViewPass.cpp
+    src/renderer/passes/worldPosProbePass.cpp
+    src/renderer/passes/pageIdFeedbackPass.cpp)
+file(GLOB _native_compute CONFIGURE_DEPENDS RELATIVE "${CMAKE_SOURCE_DIR}" src/dxcompute/*.cpp)
+list(REMOVE_ITEM _native_compute src/dxcompute/density.cpp src/dxcompute/rawLayer.cpp)
+add_library(voxel_dx12_shared STATIC
+    src/editor/editorCamera.cpp
+    src/editor/cameraState.cpp
+    src/compute/svo/vistaManager.cpp
+    src/compute/svo/rockModifier.cpp
+    src/compute/svo/sectorSpace.cpp
+    src/compute/svo/voxelizeFootprint.cpp
+    src/compute/svo/coarsePageSpace.cpp
+    src/compute/svo/virtualGeometryFrame.cpp
+    src/compute/svo/csgBounds.cpp
+    src/compute/svo/csgTree.cpp
+    src/compute/svo/csgCompiler.cpp)
+engine_target_defaults(voxel_dx12_shared)
+target_link_libraries(voxel_dx12_shared PUBLIC engine_core)
+target_compile_definitions(voxel_dx12_shared PUBLIC VOXEL_DX12_ONLY)
+
+add_library(voxel_dx12_density STATIC
+    src/dxcompute/density.cpp
+    src/dxcompute/rawLayer.cpp
+    src/compute/svo/voxelLayerFile.cpp
+    src/compute/streaming/packetContainer.cpp)
+engine_target_defaults(voxel_dx12_density)
+target_link_libraries(voxel_dx12_density PUBLIC voxel_dx12_shared PRIVATE d3d12 d3dcompiler)
+
+add_executable(EditorDx12 ${_native_compute} ${_native_renderer})
+engine_target_defaults(EditorDx12)
+target_include_directories(EditorDx12 PRIVATE ${cgltf_SOURCE_DIR} ${stb_SOURCE_DIR})
+target_link_libraries(EditorDx12 PRIVATE voxel_dx12_density engine_rhi imgui_backends_vendor
+    nlohmann_json::nlohmann_json d3dcompiler)
+set_target_properties(EditorDx12 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_editor_dir}")
+
+# Both front ends share the editor runtime directory. Copy source and include
+# files on every invocation, even after shader-only changes.
+file(GLOB _native_shaders CONFIGURE_DEPENDS RELATIVE "${CMAKE_SOURCE_DIR}"
+    src/shaders/*.hlsl src/shaders/*.hlsli)
+set(_saved_shaders "${HLSL_SHADER_SOURCES}")
+set(HLSL_SHADER_SOURCES "${_native_shaders}")
+setup_runtime_environment(EditorDx12)
+set(HLSL_SHADER_SOURCES "${_saved_shaders}")
+add_custom_target(deploy_hlsl_EditorApp)
+add_dependencies(deploy_hlsl_EditorApp deploy_hlsl_EditorDx12)
+add_dependencies(EditorApp EditorDx12 deploy_hlsl_EditorApp)
+
+# Host contracts shared with CUDA. These tests run without any CUDA installation.
+add_executable(NativeVoxelTests
+    tests/suites/test_backend_selection.cpp
+    tests/suites/test_camera_state.cpp
+    tests/suites/test_editor_camera_ray.cpp
+    tests/suites/test_frame_sync.cpp
+    tests/suites/test_engine_config.cpp
+    tests/suites/test_page_id_feedback.cpp
+    tests/suites/test_csg_bounds.cpp
+    tests/suites/test_csg_compiler.cpp
+    tests/suites/test_csg_tree.cpp
+    tests/suites/test_coarse_page_space.cpp
+    tests/suites/test_virtual_geometry_frame.cpp
+    tests/suites/test_vista_manager.cpp)
+target_link_libraries(NativeVoxelTests PRIVATE voxel_dx12_shared GTest::gtest)
+add_test(NAME NativeVoxelContracts COMMAND NativeVoxelTests)
+
+add_executable(MeshGpuTests tests/dxcompute/meshGpu.cpp src/dxcompute/mesh.cpp)
+target_include_directories(MeshGpuTests PRIVATE src)
+target_compile_definitions(MeshGpuTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN VOXEL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(MeshGpuTests PRIVATE d3d12 d3dcompiler)
+# Keep shader-only rebuilds live even when building just the GPU test binary.
+set(_gpu_test_dir "${CMAKE_CURRENT_BINARY_DIR}/tests/$<CONFIG>")
+set_target_properties(MeshGpuTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_gpu_test_dir}")
+add_custom_target(deploy_gpu_test_shaders
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_gpu_test_dir}/shaders"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_SOURCE_DIR}/src/shaders/computeDensity.hlsl"
+        "${CMAKE_SOURCE_DIR}/src/shaders/computeMesh.hlsl"
+        "${CMAKE_SOURCE_DIR}/src/shaders/mcCases.hlsli"
+        "${_gpu_test_dir}/shaders"
+    VERBATIM)
+add_dependencies(MeshGpuTests deploy_gpu_test_shaders)
+add_test(NAME NativeMeshGPU COMMAND MeshGpuTests)
+set_tests_properties(NativeMeshGPU PROPERTIES SKIP_RETURN_CODE 77)
+
+add_executable(NativeDensityTest tests/test_dx12_density.cpp)
+target_link_libraries(NativeDensityTest PRIVATE voxel_dx12_density)
+set_target_properties(NativeDensityTest PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_gpu_test_dir}")
+add_dependencies(NativeDensityTest deploy_gpu_test_shaders)
+add_test(NAME NativeDensity COMMAND NativeDensityTest)
+set_tests_properties(NativeDensity PROPERTIES SKIP_RETURN_CODE 77)
+
+add_custom_target(VoxelTests)
+add_dependencies(VoxelTests NativeVoxelTests MeshGpuTests NativeDensityTest)
+add_custom_target(VoxelRelease)
+add_dependencies(VoxelRelease VoxelTests EditorApp)

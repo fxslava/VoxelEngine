@@ -184,6 +184,7 @@ namespace editor {
 
         bool initialize();
         void run();
+        bool failedToBoot() const { return bootStage == BootStage::Failed; }
 
     private:
         bool initializeCritical();

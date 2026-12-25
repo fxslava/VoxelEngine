@@ -2,7 +2,9 @@
 
 #include "compute/svo/coarsePageSpace.h"
 
+#ifndef VOXEL_DX12_ONLY
 #include <cuda.h>
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -41,7 +43,7 @@ namespace compute::memory {
 
         bool initialize(uint32_t pageCount);
 
-        void adopt(CUdeviceptr base, uint32_t pageCount);
+        void adopt(uint64_t base, uint32_t pageCount);
 
         void destroy();
 
@@ -51,9 +53,9 @@ namespace compute::memory {
 
         bool release(uint32_t pageIndex);
 
-        CUdeviceptr base() const { return m_base; }
+        uint64_t base() const { return m_base; }
 
-        CUdeviceptr pageAddress(uint32_t pageIndex) const {
+        uint64_t pageAddress(uint32_t pageIndex) const {
             return m_base + pageOffsetBytes(pageIndex);
         }
 
@@ -74,7 +76,9 @@ namespace compute::memory {
             return pageIndex < m_pageCount ? m_owner[pageIndex] : kNoOwner;
         }
 
+#ifndef VOXEL_DX12_ONLY
         bool clearPageAsync(uint32_t pageIndex, CUstream stream) const;
+#endif
 
         const UnifiedPagePoolStats& stats() const { return m_stats; }
 
@@ -87,7 +91,7 @@ namespace compute::memory {
 
         std::vector<uint8_t> m_owner;
 
-        CUdeviceptr m_base       = 0;
+        uint64_t m_base       = 0;
         bool        m_ownsMemory = false;
         uint32_t    m_pageCount  = 0;
 

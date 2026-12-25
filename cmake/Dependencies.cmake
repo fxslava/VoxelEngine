@@ -1,4 +1,4 @@
-﻿# Silence the timestamp warning for downloaded ZIP archives. Must come first.
+# Silence the timestamp warning for downloaded ZIP archives. Must come first.
 if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()
@@ -146,7 +146,10 @@ if(ENABLE_PROFILING)
 endif()
 
 # Materialize every library. All of them must be declared above this line.
-FetchContent_MakeAvailable(D3D12MemoryAllocator AgilitySDK imgui ImGuizmo entt cgltf stb json spdlog googletest JoltPhysics)
+FetchContent_MakeAvailable(D3D12MemoryAllocator AgilitySDK imgui ImGuizmo entt cgltf stb json spdlog googletest)
+if(VOXEL_ENABLE_CUDA)
+    FetchContent_MakeAvailable(JoltPhysics)
+endif()
 
 # Jolt does not set optimisation flags for configurations it does not know about,
 # and "Retail" is ours. Without this the whole physics library would build at /Od
@@ -186,5 +189,3 @@ set(IMGUI_SOURCES ${IMGUI_CORE_SOURCES} ${IMGUI_BACKEND_SOURCES})
 if(ENABLE_PROFILING)
     FetchContent_MakeAvailable(WinPixEventRuntime)
 endif()
-
-find_package(CUDAToolkit REQUIRED)

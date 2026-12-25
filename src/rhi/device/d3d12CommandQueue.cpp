@@ -3,7 +3,7 @@
 
 namespace rhi {
     d3d12CommandQueue::~d3d12CommandQueue() {
-        flush();
+        if (queue && fence && fenceEvent) flush();
         if (fenceEvent) {
             CloseHandle(fenceEvent);
             fenceEvent = nullptr;

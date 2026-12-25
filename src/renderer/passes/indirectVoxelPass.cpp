@@ -133,8 +133,10 @@ namespace renderer {
     }
 
     void IndirectVoxelPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
+#ifndef VOXEL_DX12_ONLY
         const bool cachedMesh = voxelManager->hasCachedMesh();
 
+#endif
         struct VoxelData {
             rgResourceHandle meshChunkCmds[compute::svo::SVO_MAX_LODS];
             rgResourceHandle tileArgs;
@@ -150,6 +152,11 @@ namespace renderer {
 
         graph.addPass<VoxelData>("Render_Voxel_Shells_And_Tiles",
             [&](rgBuilder& builder, VoxelData& data) {
+#ifdef VOXEL_DX12_ONLY
+                auto* args = voxelManager->commands;
+                data.meshChunkCmds[0] = builder.importResource("MeshCommands", args, args->getState());
+                builder.readIndirect(data.meshChunkCmds[0]);
+#else
                 rhi::gpuBuffer* tileArgsBuf = voxelManager->getDxTileArgs();
                 rhi::gpuBuffer* tileInstBuf = voxelManager->getDxTileInstance();
 
@@ -168,6 +175,7 @@ namespace renderer {
                     }
                 }
 
+#endif
                 data.albedo = builder.getTexture("GBuffer_Albedo");
                 data.normal = builder.getTexture("GBuffer_Normal");
                 data.emissive = builder.getTexture("GBuffer_Emissive");
@@ -182,7 +190,7 @@ namespace renderer {
                 builder.writeRenderTarget(data.velocity, false);
                 builder.writeDepthStencil(data.depth, false);
             },
-            [this, ctx, cachedMesh](const VoxelData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
+            [this, ctx](const VoxelData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
                 cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(rootSignature);
                 cmdList.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
                 cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -196,7 +204,12 @@ namespace renderer {
                 jitteredProj.r[2].m128_f32[0] += jitter.x;
                 jitteredProj.r[2].m128_f32[1] += jitter.y;
 
+#ifdef VOXEL_DX12_ONLY
+                const auto& config = voxelManager->world;
+#else
+                const bool cachedMesh = voxelManager->hasCachedMesh();
                 auto config = voxelManager->getWorldConfig();
+#endif
                 VoxelWorldData voxelData = {};
                 voxelData.gridDimensionsX = config.gridX;
                 voxelData.gridDimensionsY = config.gridY;
@@ -208,6 +221,7 @@ namespace renderer {
 
                 const bool wireframe = isWireframeMode(ctx.viewMode);
 
+#ifndef VOXEL_DX12_ONLY
                 cmdList.setPipelineState(wireframe ? tileWireframePSO.Get() : tilePSO.Get());
 
                 MaterialData tileMat = {};
@@ -238,12 +252,29 @@ namespace renderer {
                 gpuResource* tileArgBuf = rgCtx.getResource(data.tileArgs);
                 cmdList.executeIndirect(cmdSigDrawIndexedInstanced.Get(), 1, tileArgBuf, 0);
 
+#endif
                 MaterialData shellMat = {};
                 shellMat.albedoColor = { 0.8f, 0.8f, 0.8f, 1.0f };
                 shellMat.roughness = 0.8f;
                 shellMat.metallic = 0.0f;
+#ifdef VOXEL_DX12_ONLY
+                shellMat.albedoTexIdx = voxelManager->albedo;
+                shellMat.normalTexIdx = voxelManager->normal;
+#endif
                 ctx.bindMaterialData(cmdList, shellMat);
 
+#ifdef VOXEL_DX12_ONLY
+                auto* list = cmdList.getGraphicsCommandList();
+                list->IASetVertexBuffers(0, 1, &voxelManager->view);
+                list->IASetIndexBuffer(nullptr);
+                cmdList.setPipelineState(wireframe ? shellMeshSolidWireframePSO.Get() : shellMeshSolidPSO.Get());
+                auto* commands = rgCtx.getResource(data.meshChunkCmds[0]);
+                for (const auto& range : voxelManager->ranges) {
+                    const uint32_t lod = range.lod;
+                    const float step = config.getVoxelSizeX() * (1u << lod);
+                    auto modelMat = DirectX::XMMatrixScaling(step, step, step) *
+                        DirectX::XMMatrixTranslation(config.worldMin.x, config.worldMin.y, config.worldMin.z);
+#else
                 const bool drawSmoothMesh = voxelManager->isSmoothMeshEnabled();
 
                 for (uint32_t lod = 0; lod < compute::svo::SVO_MAX_LODS; ++lod) {
@@ -257,6 +288,7 @@ namespace renderer {
 
                     DirectX::XMMATRIX modelMat = voxelManager->getWorldMatrix(lod);
 
+#endif
                     SceneData sceneData = {};
                     sceneData.model = DirectX::XMMatrixTranspose(modelMat);
                     sceneData.view  = DirectX::XMMatrixTranspose(ctx.viewMatrix);
@@ -267,6 +299,12 @@ namespace renderer {
 
                     ctx.bindSceneData(cmdList, sceneData);
 
+#ifdef VOXEL_DX12_ONLY
+                    PushConstants constants = {};
+                    cmdList.pushGraphicsConstants(constants);
+                    cmdList.executeIndirect(cmdSigDrawInstanced.Get(), range.count, commands,
+                                            UINT64(range.first) * sizeof(D3D12_DRAW_ARGUMENTS));
+#else
                     if (drawSmoothMesh && cachedMesh) {
                         const uint32_t cmdCount = voxelManager->getMeshChunkCommandCount(lod);
                         if (cmdCount == 0) continue;
@@ -360,6 +398,7 @@ namespace renderer {
 
                     }
 
+#endif
                 }
             }
         );

@@ -1,8 +1,9 @@
-﻿#include "renderer/vertex.h"
+#include "renderer/vertex.h"
 #include "assets/assetManager.h"
 #include "core/hash.h"
 #include <iostream>
 #include <fstream>
+#include <algorithm>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
@@ -403,6 +404,7 @@ namespace core {
             std::cout << "[AssetManager] Asset Ready: " << task.handle->uri << std::endl;
         }
 
+#ifndef VOXEL_DX12_ONLY
         {
             std::lock_guard<std::mutex> lk(m_voxelPendingMutex);
             for (auto it = m_voxelPending.begin(); it != m_voxelPending.end(); ) {
@@ -420,6 +422,7 @@ namespace core {
                 }
             }
         }
+#endif
     }
 
     AssetLoadProgress AssetManager::loadProgress() const {
@@ -497,6 +500,15 @@ namespace core {
         return handle;
     }
 
+    std::pair<float,float> AssetManager::normalizeHeightSamples(std::vector<float>& data) {
+        if (data.empty()) return {};
+        const auto range = std::minmax_element(data.begin(), data.end());
+        const float low = *range.first, high = *range.second;
+        for (auto& sample : data)
+            sample = high == low ? 0.0f : (sample - low) / (high - low);
+        return {low,high};
+    }
+
     void AssetManager::workerLoadHeightmap(std::string uri, std::shared_ptr<AssetHandle> handle, uint32_t width, uint32_t height) {
         std::string filepath = uri;
         const std::string prefix = "file://";
@@ -513,17 +525,12 @@ namespace core {
         file.seekg(0);
 
         std::vector<float> heightData(width * height);
-        file.read(reinterpret_cast<char*>(heightData.data()), fileSize);
-        file.close();
-
-        float minH = heightData[0], maxH = heightData[0];
-        for (float h : heightData) {
-            if (h < minH) minH = h;
-            if (h > maxH) maxH = h;
+        if (fileSize != heightData.size() * sizeof(float) ||
+            !file.read(reinterpret_cast<char*>(heightData.data()), fileSize)) {
+            handle->state = AssetState::Failed;
+            return;
         }
-        for (float& h : heightData) {
-            h = (h - minH) / (maxH - minH);
-        }
+        const auto [minH,maxH] = normalizeHeightSamples(heightData);
 
         handle->aabbMin = { 0.0f, minH, 0.0f };
         handle->aabbMax = { 0.0f, maxH, 0.0f };
@@ -629,6 +636,7 @@ namespace core {
         }
     }
 
+#ifndef VOXEL_DX12_ONLY
     void AssetManager::requestVoxelization(
         std::shared_ptr<AssetHandle>  handle,
         compute::svo::Voxelizer* voxelizer,
@@ -640,4 +648,5 @@ namespace core {
         std::lock_guard<std::mutex> lk(m_voxelPendingMutex);
         m_voxelPending[handle->id] = {handle, voxelizer, opts, heightmapTex};
     }
+#endif
 }

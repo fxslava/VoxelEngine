@@ -105,7 +105,7 @@ set(EDITOR_SOURCES
 )
 
 # WIN32: a GUI subsystem binary (WinMain), so launching it opens no console.
-add_executable(EditorApp WIN32 ${EDITOR_SOURCES})
+add_executable(EditorCuda WIN32 ${EDITOR_SOURCES})
 
 # engine_renderer, engine_compute and engine_physics are linked ahead of the
 # code that uses them: the editor shell needs neither today, but the Viewport is
@@ -113,7 +113,7 @@ add_executable(EditorApp WIN32 ${EDITOR_SOURCES})
 # when it does. imgui_backends_vendor has to be named explicitly --
 # engine_renderer keeps it PRIVATE, so the Win32/DX12 backend symbols and their
 # include path do not propagate through it.
-target_link_libraries(EditorApp PRIVATE
+target_link_libraries(EditorCuda PRIVATE
     engine_core
     engine_rhi
     engine_compute
@@ -143,19 +143,19 @@ target_link_libraries(EditorApp PRIVATE
 # with different definitions of a shared header -- the components below the
 # editor are identical either way, and this is what keeps that true.
 # ==============================================================================
-target_compile_definitions(EditorApp PRIVATE $<$<NOT:$<CONFIG:Retail>>:ENGINE_EDITOR>)
+target_compile_definitions(EditorCuda PRIVATE $<$<NOT:$<CONFIG:Retail>>:ENGINE_EDITOR>)
 
 # Same /W4 and per-configuration optimisation settings as every engine target.
-engine_target_defaults(EditorApp)
+engine_target_defaults(EditorCuda)
 
-set_property(TARGET EditorApp PROPERTY FOLDER "App")
+set_property(TARGET EditorCuda PROPERTY FOLDER "App")
 
 # Same runtime layout as DX12App. Nothing here is used by the editor shell yet,
 # but the deployment has to already be right for the frame the Viewport will
 # render, and add_custom_command(TARGET ...) only works in the defining
 # directory -- hence the call here rather than in the root CMakeLists.
-add_dependencies(EditorApp CompileKernels)
-setup_runtime_environment(EditorApp)
+add_dependencies(EditorCuda CompileKernels)
+setup_runtime_environment(EditorCuda)
 
 # Mirror the on-disk layout in Solution Explorer, matching cmake/SourceFilters.
 source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}" FILES ${EDITOR_SOURCES})

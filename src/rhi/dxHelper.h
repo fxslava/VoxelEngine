@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl.h>
@@ -8,7 +8,6 @@
 #include <string>
 #include <winerror.h>
 #include <comdef.h>
-#include <cuda.h>
 #include <iostream>
 
 #include "core/logger.h"
@@ -94,47 +93,7 @@ namespace core {
         return { jitterX * 2.0f, jitterY * 2.0f };
     }
 
-    inline bool getCudaFormatFromDxgi(DXGI_FORMAT format, CUarray_format& outCuFormat, unsigned int& outNumChannels) {
-        switch (format) {
-            case DXGI_FORMAT_R32_FLOAT:
-                outCuFormat = CU_AD_FORMAT_FLOAT;
-                outNumChannels = 1;
-                return true;
-            case DXGI_FORMAT_R32G32_FLOAT:
-                outCuFormat = CU_AD_FORMAT_FLOAT;
-                outNumChannels = 2;
-                return true;
-            case DXGI_FORMAT_R32G32B32A32_FLOAT:
-                outCuFormat = CU_AD_FORMAT_FLOAT;
-                outNumChannels = 4;
-                return true;
-            case DXGI_FORMAT_R16G16_FLOAT:
-                outCuFormat = CU_AD_FORMAT_HALF;
-                outNumChannels = 2;
-                return true;
-            case DXGI_FORMAT_R16G16B16A16_FLOAT:
-                outCuFormat = CU_AD_FORMAT_HALF;
-                outNumChannels = 4;
-                return true;
-            case DXGI_FORMAT_R8_UNORM:
-                outCuFormat = CU_AD_FORMAT_UNSIGNED_INT8;
-                outNumChannels = 1;
-                return true;
 
-            case DXGI_FORMAT_R8G8_UNORM:
-                outCuFormat = CU_AD_FORMAT_UNSIGNED_INT8;
-                outNumChannels = 2;
-                return true;
-            case DXGI_FORMAT_R8G8B8A8_UNORM:
-            case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-                outCuFormat = CU_AD_FORMAT_UNSIGNED_INT8;
-                outNumChannels = 4;
-                return true;
-            default:
-                std::cerr << "[dxHelper] Unsupported DXGI_FORMAT for CUDA interop: " << format << "\n";
-                return false;
-        }
-    }
 }
 
 #define DX_CHECK(hr) core::throwIfFailed(hr, __FILE__, __LINE__)

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "compute/svo/coarsePageSpace.h"
-#include "compute/svo/svoManager.h"
+#include "compute/svo/svoWorldConfig.h"
 
 #include <cstddef>
 #include <cstdint>

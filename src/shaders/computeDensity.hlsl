@@ -1,0 +1,180 @@
+// Same byte quantisation, binary operations and XZY page order as density_csg.cuh.
+// Job and Blend are packed by dxcompute::Density. Positive halo samples belong to
+// the adjacent stored page at this cascade, including the edge and corner cases.
+ByteAddressBuffer source : register(t0);
+RWByteAddressBuffer density : register(u0);
+cbuffer Grid : register(b0) { float3 worldMin; }
+
+float smoothMin(float a, float b, float k) {
+    float result = min(a, b);
+    if (k > 0) {
+        float h = max(k - abs(a - b), 0) / k;
+        result -= h * h * k * 0.25f;
+    }
+    return result;
+}
+
+float combine(uint mode, float a, float b, float k) {
+    float result = min(a,b);
+    if (mode == 1) result = max(a, -b);
+    else if (mode == 2) result = max(a, b);
+    else if (mode == 3) result = smoothMin(a, b, k);
+    else if (mode == 4) result = -smoothMin(-a, b, k);
+    return result;
+}
+
+uint quantise(float d, float band) {
+    return uint(clamp(127.0f - d / band * 127.0f + 0.5f, 0.0f, 255.0f));
+}
+
+uint blend(uint mode, uint a, uint b, float k, float band) {
+    uint result = max(a,b);
+    [branch] if (mode != 0) {
+        float da = (127.0f - float(a)) / 127.0f * band;
+        float db = (127.0f - float(b)) / 127.0f * band;
+        uint mixed = quantise(combine(mode, da, db, k), band);
+        result = mode == 2 ? min(a,b) :
+                 mode == 3 ? max(mixed, result) : min(mixed, min(a, quantise(-db, band)));
+    }
+    return result;
+}
+
+#if LIVE_CSG
+// rock_sdf.cuh gradient lattice. Seed and lattice arithmetic intentionally wrap.
+float gradient(int3 q, float3 r, uint seed) {
+    uint3 t = asuint(q) * uint3(73856093,19349663,83492791);
+    uint h = t.x ^ t.y ^ t.z ^ (seed * 0x9e3779b9u);
+    h ^= h >> 16; h *= 0x7feb352du;
+    h ^= h >> 15; h *= 0x846ca68bu;
+    h ^= h >> 16;
+    h &= 15;
+    float a = h < 8 ? r.x : r.y;
+    float b = h < 4 ? r.y : r.z;
+    float result = ((h & 1) ? -a : a) + ((h & 2) ? -b : b);
+    if (h == 12 || h == 14) result = (h == 12 ? r.x : -r.x) + r.y;
+    return result;
+}
+
+float perlin(float3 p, uint seed) {
+    int3 q = int3(floor(p));
+    float3 r = frac(p);
+    float3 a = r*r*r*(r*(r*6.0f - 15.0f) + 10.0f);
+    float x00 = lerp(gradient(q, r, seed),
+                     gradient(q + int3(1,0,0), r - float3(1,0,0), seed), a.x);
+    float x10 = lerp(gradient(q + int3(0,1,0), r - float3(0,1,0), seed),
+                     gradient(q + int3(1,1,0), r - float3(1,1,0), seed), a.x);
+    float x01 = lerp(gradient(q + int3(0,0,1), r - float3(0,0,1), seed),
+                     gradient(q + int3(1,0,1), r - float3(1,0,1), seed), a.x);
+    float x11 = lerp(gradient(q + int3(0,1,1), r - float3(0,1,1), seed),
+                     gradient(q + int3(1,1,1), r - float3(1,1,1), seed), a.x);
+    return lerp(lerp(x00, x10, a.y), lerp(x01, x11, a.y), a.z);
+}
+
+float rock(float3 p, float radius, uint leaf) {
+    float3 noiseParams = asfloat(source.Load3(leaf + 112));
+    uint octaves = source.Load(leaf + 124);
+    uint seed = source.Load(leaf + 128);
+    if (noiseParams.z != 0.0f) {
+        float3 v = p * (noiseParams.y * 0.5f);
+        float3 warp = float3(
+            perlin(v, seed ^ 0x1b873593u),
+            perlin(v + float3(31.416f, -17.29f, 5.813f), seed ^ 0xcc9e2d51u),
+            perlin(v + float3(-7.777f, 42.42f, -23.05f), seed ^ 0x85ebca6bu));
+        p += warp * (noiseParams.z * 0.57735027f);
+    }
+    float total = 0, norm = 0, amplitude = 1;
+    float3 v = p * noiseParams.y;
+    [loop] for (uint i = 0; i < octaves; ++i) {
+        float r = 1 - abs(perlin(v, seed + i * 101u));
+        total += r * r * amplitude;
+        norm += amplitude;
+        amplitude *= 0.5f;
+        v *= 2;
+    }
+    return length(p) - radius - noiseParams.x * radius * (2 * total / norm - 1);
+}
+
+// csgContracts.h CsgLeaf binary layout, shared with the engine CSG compiler.
+float localDistance(uint op, uint leaf, float3 position) {
+    float4 w = float4(position,1);
+    float3 p = float3(dot(asfloat(source.Load4(leaf)), w),
+                      dot(asfloat(source.Load4(leaf + 16)), w),
+                      dot(asfloat(source.Load4(leaf + 32)), w)) - asfloat(source.Load3(leaf + 72));
+    float4 params = asfloat(source.Load4(leaf + 96));
+    float radius = params.x, halfHeight = params.y, corner = params.z;
+    float d = length(p) - radius;
+    [branch] if (op == 3) {
+        d = rock(p, radius, leaf);
+    } else if (op == 4) {
+        float3 q = abs(p) - asfloat(source.Load3(leaf + 84)) + corner;
+        d = length(max(q,0)) + min(max(q.x,max(q.y,q.z)),0) - corner;
+    } else if (op == 5) {
+        float2 q = float2(length(p.xz)-radius, abs(p.y)-halfHeight) + corner;
+        d = length(max(q,0)) + min(max(q.x,q.y),0) - corner;
+    } else if (op == 6) {
+        p.y -= clamp(p.y, -halfHeight, halfHeight);
+        d = length(p) - radius;
+    }
+    return d * params.w;
+}
+
+float shape(uint op, uint leaf, float3 position) {
+    float result = 1e9f;
+    [branch] if (op != 0 && all(position >= asfloat(source.Load3(leaf + 48))) &&
+                 all(position <= asfloat(source.Load3(leaf + 60)))) {
+        result = localDistance(op, leaf, position);
+    }
+    return result;
+}
+
+float evaluate(uint program, float3 position) {
+    float stack[8] = {0,0,0,0,0,0,0,0};
+    uint sp = 0;
+    uint count = source.Load(program) & 65535;
+    [loop] for (uint i = 0; i < count; ++i) {
+        uint word = source.Load(program + 16 + i * 4);
+        uint op = word & 255;
+        uint index = (word >> 8) & 65535;
+        if (op < 16) {
+            stack[sp] = shape(op, program + 1040 + index * 144, position);
+            ++sp;
+        } else {
+            float k = asfloat(source.Load(program + 528 + index * 4));
+            --sp;
+            stack[sp - 1] = combine(op - 16, stack[sp - 1], stack[sp], k);
+        }
+    }
+    return stack[0];
+}
+#endif
+
+[numthreads(128,1,1)]
+void Generate(uint3 id : SV_DispatchThreadID) {
+    const uint dim = 33;
+    const uint count = dim * dim * dim;
+    if (id.x >= count) return;
+
+    uint4 page = source.Load4(id.y * 32);
+    uint4 job = source.Load4(id.y * 32 + 16);
+    float stepSize = asfloat(job.x);
+    float band = 2.0f * stepSize;
+    uint3 local = uint3(id.x % dim, id.x / (dim*dim), (id.x / dim) % dim);
+    uint value = 0;
+#if LIVE_CSG
+    if (job.y != 0) {
+        float3 position = worldMin + float3(asint(page.xyz) * 32 + int3(local)) * stepSize;
+        value = quantise(evaluate(job.y, position), band);
+    }
+#endif
+    uint halo = (local.x >> 5) | ((local.z >> 5) << 1) | ((local.y >> 5) << 2);
+    uint index = (local.x & 31) + (local.z & 31)*32 + (local.y & 31)*1024;
+    [loop] for (uint i = 0; i < job.w; ++i) {
+        uint address = job.z + i * 40;
+        uint offset = source.Load(address + 8 + halo * 4);
+        if (!offset) continue;
+        uint packed = source.Load(offset + (index & ~3u));
+        uint sampleByte = (packed >> ((index & 3) * 8)) & 255;
+        value = blend(source.Load(address), value, sampleByte, asfloat(source.Load(address + 4)), band);
+    }
+    density.Store((page.w * count + id.x) * 4, value);
+}

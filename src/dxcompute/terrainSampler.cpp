@@ -1,0 +1,92 @@
+#include "dxcompute/terrainSampler.h"
+#include "dxcompute/density.h"
+#include <stdexcept>
+
+namespace dxcompute {
+namespace {
+    using Microsoft::WRL::ComPtr;
+    constexpr UINT64 stride = 33 * 33 * 33 * sizeof(uint32_t);
+    void check(HRESULT hr) {
+        if (FAILED(hr)) throw std::runtime_error("DX12 terrain sampler failure " + std::to_string(hr));
+    }
+
+    struct Sampler {
+        Density source;
+        ComPtr<ID3D12CommandQueue> queue;
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> list;
+        ComPtr<ID3D12Fence> fence;
+        ComPtr<ID3D12Resource> scratch, readback;
+        UINT64 signal = 0;
+
+        void initialize(ID3D12Device* device) {
+            D3D12_COMMAND_QUEUE_DESC desc{};
+            desc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            check(device->CreateCommandQueue(&desc,IID_PPV_ARGS(&queue)));
+            check(device->CreateCommandAllocator(desc.Type,IID_PPV_ARGS(&allocator)));
+            check(device->CreateCommandList(0,desc.Type,allocator.Get(),nullptr,IID_PPV_ARGS(&list)));
+            check(list->Close());
+            check(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)));
+            D3D12_HEAP_PROPERTIES heap{};
+            heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC d{};
+            d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            d.Width = stride;
+            d.Height = d.SampleDesc.Count = 1;
+            d.DepthOrArraySize = d.MipLevels = 1;
+            d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            check(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&d,
+                  D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&scratch)));
+            heap.Type = D3D12_HEAP_TYPE_READBACK;
+            d.Flags = D3D12_RESOURCE_FLAG_NONE;
+            check(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&d,
+                  D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&readback)));
+        }
+
+        bool sample(compute::svo::VoxelChunkKey key, uint8_t* dst, bool terrain) {
+            if (!dst || key.lod >= compute::svo::SVO_MAX_LODS) return false;
+            const Page p{key.x,key.y,key.z,key.lod,0,0};
+            uint64_t version;
+            if (!source.stage(p,version,false,true,terrain)) return false;
+            check(allocator->Reset());
+            check(list->Reset(allocator.Get(),nullptr));
+            source.record(list.Get(), {p}, 0, scratch.Get());
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition = {scratch.Get(),0,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                   D3D12_RESOURCE_STATE_COPY_SOURCE};
+            list->ResourceBarrier(1,&barrier);
+            list->CopyResource(readback.Get(),scratch.Get());
+            check(list->Close());
+            ID3D12CommandList* lists[]{list.Get()};
+            queue->ExecuteCommandLists(1,lists);
+            check(queue->Signal(fence.Get(),++signal));
+            check(fence->SetEventOnCompletion(signal,nullptr));
+            if (fence->GetCompletedValue() != signal) throw std::runtime_error("DX12 sampler fence failed");
+            void* mapped;
+            check(readback->Map(0,nullptr,&mapped));
+            auto* src = static_cast<const uint32_t*>(mapped);
+            for (unsigned y=0; y<32; ++y)
+                for (unsigned z=0; z<32; ++z)
+                    for (unsigned x=0; x<32; ++x)
+                        dst[x+32*z+1024*y] = uint8_t(src[x+33*z+1089*y]);
+            const D3D12_RANGE noWrites{};
+            readback->Unmap(0,&noWrites);
+            return true;
+        }
+    };
+}
+
+TerrainSampler captureSampler(ID3D12Device* device, const entt::registry& scene,
+                              compute::svo::VoxelDataProvider* provider, bool includeTerrain) {
+    auto sampler = std::make_shared<Sampler>();
+    sampler->source.initialize(device,scene);
+    sampler->source.setProvider(provider);
+    // Lazy allocation. A cancelled or unused query needs no private queue.
+    return [sampler, gpu=ComPtr<ID3D12Device>(device), includeTerrain](auto key, uint8_t* dst) {
+        if (!sampler->readback) sampler->initialize(gpu.Get());
+        return sampler->sample(key,dst,includeTerrain);
+    };
+}
+}

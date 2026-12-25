@@ -1,5 +1,6 @@
 #include "dxcompute/density.h"
 #include "dxcompute/authoring.h"
+#include "dxcompute/terrainSampler.h"
 #include "dxcompute/offlineBake.h"
 #include <future>
 #include "dxcompute/residency.h"
@@ -184,6 +185,66 @@ namespace {
         for (int h = 1; h != 8; ++h)
             expect(1, (h&1)?32:0, (h&4)?32:0, (h&2)?32:0, 190+h);
         std::puts("DX12 hybrid density: 14/14 samples passed (CSG, RAW, both LODs, all seven halo regions)");
+
+        {
+            entt::registry blank;
+            core::GlobalVoxelSettings w;
+            w.worldMin = {-31,-11,-19};
+            w.worldMax = {33,80,54};
+            w.gridX = w.gridY = w.gridZ = 2;
+            core::SceneSerializer::setVoxelSettings(blank,w);
+            const VoxelEditGrid grid{2,2,2,-31,-11,-19,1};
+            VoxelDataProvider store;
+            const auto directory = fixture.directory / "atlas";
+            if (!store.open(directory) || !store.bindGrid(grid))
+                throw std::runtime_error("Terrain test journal");
+            auto tx = store.terrain().begin();
+            if (!tx) throw std::runtime_error("Terrain test transaction");
+            for (int z=0;z<2;++z) for (int x=0;x<2;++x) {
+                TerrainPage tile;
+                const float h = 20.25f + x + 2*z;
+                tile.desc = {1,{0,x,0,z},1,0,TerrainKind::Height,TerrainOp::Union,-9,h,h};
+                std::array<float,1024> row;
+                row.fill(h);
+                row[9+32*10] = TerrainHole;
+                tile.bytes.resize(sizeof(row));
+                std::memcpy(tile.bytes.data(),row.data(),sizeof(row));
+                if (!tx->put(tile)) throw std::runtime_error("Terrain tile write");
+            }
+            TerrainPage tunnel;
+            tunnel.desc = {2,{0,0,0,0},0,1,TerrainKind::Voxel,TerrainOp::Subtract};
+            tunnel.bytes.resize(65536);
+            tunnel.bytes[5+7*32+6*1024] = tunnel.bytes[32768+5+7*32+6*1024] = 255;
+            if (!tx->put(tunnel) || !tx->commit()) throw std::runtime_error("Terrain tunnel commit");
+            tx.reset();
+            if (!store.close() || !store.open(directory) || !store.bindGrid(grid))
+                throw std::runtime_error("Cold terrain restart");
+            Density atlas;
+            atlas.initialize(device,blank);
+            atlas.setProvider(&store);
+            Page first{0,0,0,0,0,1};
+            if (!atlas.occupied(first) || !atlas.revision(first) || atlas.uploadBytes())
+                throw std::runtime_error("Terrain publication or premature GPU allocation");
+            readPages(atlas,{first,{1,0,0,0,1,1}});
+            if (atlas.terrainStagedBytes() || !atlas.uploadBytes())
+                throw std::runtime_error("Terrain upload lifetime");
+            auto sampler = captureSampler(device,blank,&store);
+            std::array<uint8_t,32768> queried;
+            if (!sampler({0,0,0,0},queried.data())) throw std::runtime_error("Terrain query");
+            for (int y=0;y<33;++y) for (int z=0;z<33;++z) for (int x=0;x<33;++x) {
+                // Independent analytic plane, positive owners and one masked cutter.
+                const double h = 20.25 + (x==32) + 2*(z==32);
+                const bool air = y<2 || (x==9 && z==10) || (x==5 && y==6 && z==7);
+                const unsigned expectedByte = air ? 0u :
+                    unsigned(std::clamp(127.5 + (h-(y-11))*63.5, 0.0, 255.0));
+                expect(0,x,y,z,expectedByte);
+                if (x==32) expect(1,0,y,z,expectedByte);
+                if (x<32 && y<32 && z<32 && queried[x+32*z+1024*y] != expectedByte)
+                    throw std::runtime_error("Private terrain sampler disagreement");
+            }
+            std::printf("DX12 cold virtual terrain: 35937 samples, 1089 shared face, "
+                        "32768 private samples, %llu upload bytes\n",atlas.uploadBytes());
+        }
 
         // A private queue edits both sides of the positive X seam. No
         // rendering queue resource is supplied to the authoring instance.

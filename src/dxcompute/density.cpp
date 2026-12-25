@@ -29,6 +29,15 @@ namespace dxcompute {
             float radius;
             unsigned pages[8];
         };
+        // A virtual row selects one contributor per halo owner. Their
+        // independent sparse stacks may have different orders and kinds.
+        constexpr unsigned VirtualRow = 0xfffffffeu;
+        struct TerrainInput {
+            TerrainKind kind;
+            TerrainOp op;
+            float bottom;
+        };
+        static_assert(sizeof(TerrainInput) == 12 && TerrainMaxLayers == 16);
         static_assert(sizeof(Job) == 32 && sizeof(Blend) == 40);
         static_assert(kDensityIsovalue == 127 && kDensityBandVoxels == 2);
         static_assert(kCsgMaxOps == 128 && kCsgMaxStack == 8);
@@ -106,29 +115,60 @@ namespace dxcompute {
         return {p.lod, p.x + (h & 1), p.y + ((h >> 2) & 1), p.z + ((h >> 1) & 1)};
     }
 
-    uint64_t Density::revision(const Page& p) const {
-        uint64_t newest = 0;
-        if (edits_) for (int h = 0; h < 8; ++h)
-            newest = std::max(newest, edits_->revision(haloKey(p,h)));
-        return newest;
+    static uint64_t sampleRevision(VoxelDataProvider* edits, const Page& p, int owners, bool terrain) {
+        uint64_t legacy = 0, atlas = 0;
+        if (edits) for (int h = 0; h < owners; ++h) {
+            const auto key = haloKey(p,h);
+            legacy = std::max(legacy, edits->revision(key));
+            if (terrain) atlas = std::max(atlas, edits->terrain().revision(key));
+        }
+        return legacy + atlas;
     }
 
-    bool Density::stage(const Page& p, uint64_t& revision, bool includeHalo, bool wait) {
+    uint64_t Density::revision(const Page& p) const {
+        return sampleRevision(edits_, p, 8, true);
+    }
+
+    bool Density::stage(const Page& p, uint64_t& revision, bool includeHalo, bool wait, bool includeTerrain) {
+        if (auto old = staged_.find(p.slot); old != staged_.end()) {
+            terrainBytes_ -= old->second.terrainBytes;
+            staged_.erase(old);
+        }
         revision = 0;
         if (!edits_ && layers_.empty()) return true;
         const auto start = edits_ ? edits_->generation() : 0;
+        auto* terrain = edits_ && includeTerrain ? &edits_->terrain() : nullptr;
+        const auto startTerrain = terrain ? terrain->generation() : 0;
+        const int owners = includeHalo ? 8 : 1;
+        revision = sampleRevision(edits_, p, owners, includeTerrain);
         Snapshot snapshot;
+        snapshot.key = haloKey(p,0);
         snapshot.sectors.resize(layers_.size());
         bool pending = false;
-        for (int h = 0; h < (includeHalo ? 8 : 1); ++h) {
+        for (int h = 0; h < owners; ++h) {
             const auto key = haloKey(p,h);
+            if (terrain) {
+                auto& stack = snapshot.terrain[h];
+                const auto status = terrain->read(key, stack, wait);
+                if (status == VoxelRead::Failed || stack.size() > TerrainMaxLayers)
+                    throw std::runtime_error("Invalid virtual terrain page or layer count");
+                if (status == VoxelRead::Pending) pending = true;
+                for (auto& contribution : stack) {
+                    if (!contribution || contribution->bytes.size() !=
+                        (contribution->desc.kind == TerrainKind::Height ? 4096u : 65536u))
+                        throw std::runtime_error("Invalid virtual terrain payload");
+                    snapshot.terrainBytes += contribution->bytes.size() + sizeof(TerrainInput);
+                }
+                // The largest single job (8 owners x 16 masked bricks)
+                // always fits. Defer subsequent jobs to the next tick.
+                if (terrainBytes_ + snapshot.terrainBytes > TerrainStageLimit) return false;
+            }
             if (edits_ && edits_->contains(key)) {
                 snapshot.bytes[h].resize(SVO_PAGE_BYTES);
                 uint64_t version = 0;
                 const auto status = wait ? edits_->readBlocking(key, snapshot.bytes[h].data(), &version)
                                          : edits_->read(key, snapshot.bytes[h].data(), &version);
                 if (status != VoxelRead::Ready) pending = true;
-                revision = std::max(revision, version);
                 continue;
             }
             // Retain every contributing immutable page until the upload copy.
@@ -141,16 +181,25 @@ namespace dxcompute {
             }
         }
         // Unrelated commits must never starve an otherwise ready page.
-        if (pending || (edits_ && start != edits_->generation() &&
-                        revision != (includeHalo ? this->revision(p) : edits_->revision(haloKey(p,0)))))
-            return false;
-        if (revision || !layers_.empty()) staged_[p.slot] = std::move(snapshot);
+        if (pending) return false;
+        if (((edits_ && start != edits_->generation()) ||
+             (terrain && startTerrain != terrain->generation())) &&
+            revision != sampleRevision(edits_, p, owners, includeTerrain)) return false;
+        if (revision || !layers_.empty()) {
+            terrainBytes_ += snapshot.terrainBytes;
+            staged_[p.slot] = std::move(snapshot);
+        }
         return true;
     }
 
     bool Density::occupied(const Page& p) const {
         if (p.lod >= SVO_MAX_LODS) return false;
-        if (revision(p)) return true;
+        // Revisions include tombstones. Only active contributors can
+        // nominate a cell when Vista asks about its camera coverage.
+        if (edits_) for (int h = 0; h < 8; ++h) {
+            const auto key = haloKey(p,h);
+            if (edits_->contains(key) || edits_->terrain().occupied(key)) return true;
+        }
         const auto query = csgCoarseQueryBounds(config_, p.x, p.y, p.z, p.lod);
         if (boundsOverlap(live_, query)) {
             if (!spatial_.isBuilt()) return true;
@@ -264,7 +313,8 @@ namespace dxcompute {
             throw std::runtime_error("Failed to load " + scene.string());
         const auto directory = editor::editDirectory(scene);
         if (directory.empty()) throw std::runtime_error("Missing scene generation");
-        if (std::filesystem::exists(directory / "edits.vxd")) {
+        if (std::filesystem::exists(directory / "edits.vxd") ||
+            std::filesystem::exists(directory / "terrain.vta")) {
             auto edits = editor::openEditsIn(directory);
             if (!editor::bindEditGrid(edits,core::SceneSerializer::voxelSettingsOf(registry_)))
                 throw std::runtime_error("Invalid edit journal or incompatible grid");
@@ -419,6 +469,12 @@ namespace dxcompute {
         cached = program_;
     }
 
+    uint64_t Density::uploadBytes() const {
+        uint64_t size = 0;
+        for (const auto& upload : uploads_) if (upload) size += upload->GetDesc().Width;
+        return size;
+    }
+
     void Density::record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batch,
                          unsigned frameIndex, ID3D12Resource* density, DensityDab dab,
                          const SmoothInput* smooth) {
@@ -432,7 +488,7 @@ namespace dxcompute {
                 upload.Reset();
             trimOnReuse_[frameIndex] = false;
         }
-        if (batch.empty()) return;
+        if (batch.empty()) { clearStaging(); return; }
         std::vector<uint8_t> bytes(sizeof(Job) * batch.size());
         std::unordered_map<const uint8_t*, unsigned> uploaded;
         std::vector<Blend> blends;
@@ -449,6 +505,8 @@ namespace dxcompute {
                 continue;
             }
             const auto staged = staged_.find(p.slot);
+            if (staged != staged_.end() && !(staged->second.key == haloKey(p,0)))
+                throw std::runtime_error("Stale density staging slot");
             // An authoring job consumes only the 32^3 interior. A committed
             // override already contains the composed base at this cascade.
             const bool replaced = dab.radius > 0 && staged != staged_.end() &&
@@ -482,6 +540,25 @@ namespace dxcompute {
                     if (!data.empty()) overridePage.pages[h] = append(bytes, data.data(), data.size());
                 }
                 blends.push_back(overridePage);
+                const auto& stacks = it->second.terrain;
+                for (size_t layer = 0; layer < TerrainMaxLayers; ++layer) {
+                    Blend row{VirtualRow, 0, {}};
+                    bool any = false;
+                    for (unsigned h = 0; h < 8; ++h) {
+                        if (layer >= stacks[h].size()) continue;
+                        const auto& tile = *stacks[h][layer];
+                        auto [dest, first] = uploaded.try_emplace(tile.bytes.data(), 0);
+                        if (first) {
+                            const TerrainInput header{tile.desc.kind, tile.desc.op, tile.desc.bottom};
+                            dest->second = append(bytes, &header, sizeof(header));
+                            append(bytes, tile.bytes.data(), tile.bytes.size());
+                        }
+                        row.pages[h] = dest->second;
+                        any = true;
+                    }
+                    if (!any) break;
+                    blends.push_back(row);
+                }
             }
             if (!blends.empty()) {
                 job.layers = append(bytes, blends.data(), blends.size() * sizeof(Blend));
@@ -498,7 +575,7 @@ namespace dxcompute {
                 if (smooth->previous[i]) indices[7+i] = append(bytes,smooth->previous[i],1024);
             stencil = append(bytes,indices,sizeof(indices));
         }
-        staged_.clear();
+        clearStaging();
         if (!upload || upload->GetDesc().Width < bytes.size()) {
             D3D12_HEAP_PROPERTIES heap{};
             heap.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -510,7 +587,7 @@ namespace dxcompute {
             desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             check(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload)), "Density upload");
-            upload->SetName(L"CSG programs and RAW voxel pages");
+            upload->SetName(L"CSG, frozen, VXD and virtual terrain staging");
         }
         D3D12_RANGE noReads{};
         void* mapped;

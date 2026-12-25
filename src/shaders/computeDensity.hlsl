@@ -39,6 +39,30 @@ uint blend(uint mode, uint a, uint b, float k, float band) {
     return result;
 }
 
+uint terrainRow(uint offset, uint value, uint index, float worldY, float stepSize) {
+    // TerrainInput followed by 32x32 world heights or by a 32^3
+    // XZY byte brick and an equally sized mask. Outside local support
+    // even intersection is identity. No clip at an internal Y boundary.
+    uint3 header = source.Load3(offset);
+    uint payload = offset + 12;
+    uint b = 0;
+    bool present = false;
+    [branch] if (header.x == 0) {
+        uint bits = source.Load(payload + (index & 1023u)*4);
+        present = bits != 0xff7fffffu && worldY >= asfloat(header.z);
+        if (present) b = quantise(worldY - asfloat(bits), 2.0f*stepSize);
+    } else {
+        uint pos = payload + (index & ~3u);
+        uint shift = (index & 3u) * 8;
+        present = ((source.Load(pos + 32768) >> shift) & 255) != 0;
+        b = (source.Load(pos) >> shift) & 255;
+    }
+    uint result = header.y == 0 ? max(value,b) :
+                  header.y == 1 ? min(value,254u-min(b,254u)) :
+                  header.y == 2 ? min(value,b) : b;
+    return present ? result : value;
+}
+
 #if LIVE_CSG
 // rock_sdf.cuh gradient lattice. Seed and lattice arithmetic intentionally wrap.
 float gradient(int3 q, float3 r, uint seed) {
@@ -231,9 +255,14 @@ void Generate(uint3 id : SV_DispatchThreadID) {
             if (source.Load(address) == 2) value = 0;
             continue;
         }
+        uint mode = source.Load(address);
+        [branch] if (mode == 0xfffffffeu) {
+            precise float y = worldMin.y + float(asint(page.y)*32 + int(local.y))*stepSize;
+            value = terrainRow(offset, value, index, y, stepSize);
+            continue;
+        }
         uint packed = source.Load(offset + (index & ~3u));
         uint sampleByte = (packed >> ((index & 3) * 8)) & 255;
-        uint mode = source.Load(address);
         value = mode == 0xffffffffu ? sampleByte : blend(mode, value, sampleByte, asfloat(source.Load(address + 4)), band);
     }
     if (stencil == 0 && radiusDab > 0 && stepSize == baseStep) {

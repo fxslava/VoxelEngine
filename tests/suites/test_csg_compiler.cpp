@@ -448,6 +448,22 @@ TEST(CsgCompilerBytecode, LeftDeepChainStaysOnTheAccumulatorFastPath) {
     EXPECT_EQ(build.program.header.form, static_cast<uint8_t>(CsgProgramForm::Accumulator));
 }
 
+TEST(CsgCompilerBytecode, RightNestedSubtractionsReserveEveryLeftOperand) {
+    TreeFixture world;
+    auto root = world.addSphere(1.0f, {});
+    for (unsigned depth = 2; depth <= kCsgMaxStack + 1; ++depth) {
+        const auto op = world.addOperator(VoxelBlendMode::Subtract);
+        world.setSlot(op, 0, world.addSphere(float(depth), {}));
+        world.setSlot(op, 1, root);
+        root = op;
+        CsgTree tree;
+        world.rebuild(tree);
+        const auto build = compileCsgProgram(tree, boxAt({}, 16.0f));
+        EXPECT_EQ(build.overflowed, depth > kCsgMaxStack);
+        if (!build.overflowed) EXPECT_EQ(build.program.header.maxStackDepth, depth);
+    }
+}
+
 TEST(CsgCompilerBytecode, ABalancedTreeNeedsTheGeneralStackMachine) {
     TreeFixture world;
 
@@ -657,6 +673,18 @@ TEST(CsgCompiler, StackDepthNeverExceedsTheBudget) {
     EXPECT_EQ(build.leafCount(), 16u);
     EXPECT_LE(build.program.header.maxStackDepth, kCsgMaxStack);
     EXPECT_GE(build.program.header.maxStackDepth, 5u) << "16 balanced leaves need ceil(log2)+1";
+}
+
+TEST(CsgLayerStack, IntersectingLayerClearsPagesOutsideItsBoundsUnlessMuted) {
+    TreeFixture world;
+    world.addLayer(VoxelBlendMode::Union, world.addSphere(10, {}), 0);
+    auto mask = world.addLayer(VoxelBlendMode::Intersect, world.addSphere(10, {50,0,0}), 1);
+    CsgTree tree;
+    world.rebuild(tree);
+    EXPECT_TRUE(compileCsgProgram(tree, boxAt({}, 16)).isBaseOnly);
+    world.nodeOf(mask).enabled = false;
+    world.rebuild(tree);
+    EXPECT_FALSE(compileCsgProgram(tree, boxAt({}, 16)).isBaseOnly);
 }
 
 TEST(CsgLayerStack, ASingleSphereCompilesToExactlyOnePush) {

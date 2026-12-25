@@ -506,6 +506,7 @@ namespace editor {
             ImGui::Checkbox("Snap", &snapping);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Snap to increments  (V)");
 
+#ifndef VOXEL_DX12_ONLY
             ImGui::SameLine();
             ImGui::TextDisabled("|");
             ImGui::SameLine();
@@ -553,7 +554,8 @@ namespace editor {
             }
 
 #endif
-            drawTraceControls();
+#endif
+            if (!kProceduralEditor) drawTraceControls();
         }
 
         ImGui::EndChild();
@@ -803,6 +805,7 @@ namespace editor {
         ImGui::SetNextItemWidth(110.0f);
         if (ImGui::BeginCombo("##viewMode", label)) {
             for (size_t i = 0; i < static_cast<size_t>(renderer::ViewportRenderMode::Count); ++i) {
+                if (kProceduralEditor && renderer::isPageFeedbackMode(static_cast<renderer::ViewportRenderMode>(i))) continue;
                 const bool selected = (i == current);
                 if (ImGui::Selectable(renderer::kViewportRenderModeNames[i], selected)) {
                     viewMode = static_cast<renderer::ViewportRenderMode>(i);

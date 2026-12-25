@@ -1,10 +1,13 @@
 #include "editor/headlessRoute.h"
-﻿#include "editor/editorApp.h"
+#include "editor/editorApp.h"
 
 #include "core/debugRegistry.h"
 #include "core/debugVariable.h"
 #include "core/frameSync.h"
+#ifndef VOXEL_DX12_ONLY
 #include "compute/svo/voxelRenderManager.h"
+#endif
+
 #include "core/logger.h"
 #include "core/profiler.h"
 #include "scene/sceneSerializer.h"
@@ -56,7 +59,10 @@ namespace editor {
     EditorApp::~EditorApp() {
         setCursorConfined(false);
 
+        bootTask.join();
+#ifndef VOXEL_DX12_ONLY
         physicsRuntime.shutdown();
+#endif
         voxelWorld.destroy();
 
         if (rendererLive) renderer.destroy();
@@ -89,7 +95,16 @@ namespace editor {
 
         settings.renderWidth  = 1280;
         settings.renderHeight = 720;
+#ifdef VOXEL_DX12_ONLY
+        settings.pipelineFrames = true;
+        settings.vsync = !runOptions.headless;
+        if (runOptions.headless) {
+            settings.renderWidth = runOptions.headlessWidth;
+            settings.renderHeight = runOptions.headlessHeight;
+        }
+#else
         settings.vsync        = true;
+#endif
         settings.frameCount   = 2;
         settings.fullscreen   = false;
 
@@ -105,6 +120,7 @@ namespace editor {
         scene.initialize(renderer.getAssets(), renderer.getMaterials());
         undoHistory.initialize(&scene);
 
+#ifndef VOXEL_DX12_ONLY
         scene.setPreSaveHook([this](entt::registry& registry) {
             voxelWorld.captureSculptInto(registry);
         });
@@ -116,11 +132,13 @@ namespace editor {
         scene.setPostLoadHook([this](entt::registry& registry, const std::string& path) {
             voxelWorld.loadVoxelLayers(registry, path);
         });
+#endif
 
         editorUI.initialize(&context, &scene, &undoHistory,
                             renderer.getAssets(), renderer.getMaterials(), renderer.getThumbnails(),
                             &camera, contentRoot);
 
+#ifndef VOXEL_DX12_ONLY
         wireTraceControls();
 
         if (!runOptions.replayGeometryPath.empty()) {
@@ -151,12 +169,14 @@ namespace editor {
             LOG_INFO("[Editor] Tool B marches L{} (--pick-lod): one cell is {} chunk(s).",
                      rayLod, 1u << rayLod);
         }
+#endif
 
         if (runOptions.showProfiler) {
             editorUI.openProfiler();
             LOG_INFO("[Editor] Performance Profiler open at startup (--profiler).");
         }
 
+#ifndef VOXEL_DX12_ONLY
         if (runOptions.showToroidal) {
             editorUI.openToroidalCache(runOptions.toroidalSlice, runOptions.toroidalColor,
                                        runOptions.toroidalLod);
@@ -177,6 +197,7 @@ namespace editor {
                      runOptions.toroidalLod < 0 ? 0 : runOptions.toroidalLod,
                      kToroidal2DPlaneNames[(size_t)runOptions.toroidal2DPlane]);
         }
+#endif
 
         if (runOptions.viewMode != renderer::ViewportRenderMode::Count) {
             editorUI.viewportControls().setRenderMode(runOptions.viewMode);
@@ -200,14 +221,15 @@ namespace editor {
 
         bootStage = BootStage::Async;
         if (!bootTask.start(&bootProgress)) {
-            LOG_ERROR("[Editor] The startup worker would not start; finishing startup on this "
-                      "thread instead.");
-            bootStage = BootStage::Finalizing;
+            LOG_ERROR("[Editor] Could not start the boot worker.");
+            bootStage = BootStage::Failed;
+            return false;
         }
         return true;
     }
 
     void EditorApp::queueBootSteps() {
+#ifndef VOXEL_DX12_ONLY
         bootTask.addStep("Starting the compute device", [this](core::AsyncProgress& progress) {
             progress.setPhaseFraction(0.1f);
 
@@ -227,6 +249,7 @@ namespace editor {
             progress.setPhaseFraction(1.0f);
             return true;
         });
+#endif
 
         bootTask.addStep("Loading the scene", [this](core::AsyncProgress& progress) {
             if (runOptions.startupScene.empty()) {
@@ -240,11 +263,20 @@ namespace editor {
             if (!scene.loadFromFile(runOptions.startupScene)) {
                 LOG_ERROR("[Editor] Could not open the startup scene '{}'.",
                           runOptions.startupScene);
+#ifdef VOXEL_DX12_ONLY
+                return false;
+#endif
             }
 
             progress.setPhaseFraction(1.0f);
             return true;
         });
+
+#ifdef VOXEL_DX12_ONLY
+        bootTask.addStep("Preparing DX12 density and Marching Cubes", [this](core::AsyncProgress&) {
+            return voxelWorld.initialize(*renderer.getDevice(), scene.registry());
+        });
+#endif
 
         bootTask.addStep("Streaming assets", [this](core::AsyncProgress& progress) {
             for (uint32_t tick = 0; tick < kBootAssetWaitTicks; ++tick) {
@@ -262,6 +294,7 @@ namespace editor {
     }
 
     bool EditorApp::finalizeBoot() {
+#ifndef VOXEL_DX12_ONLY
         if (!voxelWorld.isAvailable()) return false;
         voxelWorld.bindCudaContextToThisThread();
 
@@ -314,6 +347,12 @@ namespace editor {
 
         playPending = true;
 #endif
+#else
+        voxelWorld.attach(context, scene.registry());
+        renderer.initializePipelines(renderer.getAssets(), context.voxelRenderer);
+        route::foundry(camera, 0);
+        camera.setFlySpeed(42.0f);
+#endif
 
         LOG_INFO("[Editor] EditorApp ready ({}x{}).", settings.width, settings.height);
         return true;
@@ -361,6 +400,7 @@ namespace editor {
         loadingOverlay.draw(buildLoadingState());
     }
 
+#ifndef VOXEL_DX12_ONLY
     void EditorApp::drawBakeOverlay() {
         bakeOverlay.setWindowId("##VoxelizeProgress");
 
@@ -387,9 +427,11 @@ namespace editor {
 
         if (bakeOverlay.consumeCancelRequest()) voxelWorld.cancelVoxelize();
     }
+#endif
 
 #ifdef ENGINE_EDITOR
 
+#ifndef VOXEL_DX12_ONLY
     void EditorApp::processAssetRequests() {
         const DirectX::XMFLOAT3 position = camera.getPivot();
 
@@ -427,6 +469,7 @@ namespace editor {
 
         voxelWorld.sculptAlongRay(origin, direction, dab.radius, dab.strength);
     }
+#endif
 
     void EditorApp::processEditorActions() {
         EditorShortcuts& keys = editorUI.shortcuts();
@@ -481,10 +524,15 @@ namespace editor {
             return true;
         }
 
+#ifdef VOXEL_DX12_ONLY
+        route::foundry(camera, frameIndex);
+#else
         route::apply(camera, frameIndex);
+#endif
         return true;
     }
 
+#ifndef VOXEL_DX12_ONLY
     void EditorApp::wireTraceControls() {
         context.queryGeometryTrace = [this]() {
             core::GeometryTraceStatus status;
@@ -1353,6 +1401,7 @@ namespace editor {
         }
         return true;
     }
+#endif
 
     void EditorApp::updateCamera(uint64_t frameIndex) {
         const ImGuiIO& io = ImGui::GetIO();
@@ -1367,7 +1416,11 @@ namespace editor {
         // Replay first: a trace someone explicitly loaded is a more specific instruction
         // than the headless route, and letting the route win would leave the replay with
         // no way to be exercised unattended at all.
+#ifdef VOXEL_DX12_ONLY
+        constexpr bool replayDriven = false;
+#else
         const bool replayDriven   = applyTraceReplay();
+#endif
         const bool headlessDriven = !replayDriven && applyHeadlessCamera(frameIndex);
 
         editorUI.setCameraDrivenElsewhere(
@@ -1381,8 +1434,10 @@ namespace editor {
             editorUI.viewportControls().setFlySpeed(camera.getFlySpeed());
             renderer.setCamera(camera.getViewMatrix(), camera.getProjectionMatrix());
             renderer.setGridSettings(editorUI.gridSettings());
+#ifndef VOXEL_DX12_ONLY
             renderer.setCursorBox(cursorBoxForRenderer());
             renderer.setDebugBoxes(toroidalBoxesForRenderer());
+#endif
             renderer.setViewMode(editorUI.viewportControls().renderMode());
             return;
         }
@@ -1428,12 +1483,15 @@ namespace editor {
 
         renderer.setCamera(camera.getViewMatrix(), camera.getProjectionMatrix());
         renderer.setGridSettings(editorUI.gridSettings());
+#ifndef VOXEL_DX12_ONLY
         renderer.setCursorBox(cursorBoxForRenderer());
         renderer.setDebugBoxes(toroidalBoxesForRenderer());
+#endif
 
         renderer.setViewMode(editorUI.viewportControls().renderMode());
     }
 
+#ifndef VOXEL_DX12_ONLY
     void EditorApp::updatePlayMode(float deltaTime) {
 #ifdef ENGINE_EDITOR
         if (editorUI.consumeModeToggleRequest()) {
@@ -1478,6 +1536,7 @@ namespace editor {
         LOG_INFO("[Editor] Stopped â€” scene restored as authored.");
     }
 #endif
+#endif
 
     void EditorApp::setCursorConfined(bool enabled) {
         if (enabled == cursorConfined) return;
@@ -1512,16 +1571,20 @@ namespace editor {
     void EditorApp::run() {
         uint64_t frameCount = 0;
 
+#ifndef VOXEL_DX12_ONLY
         // The shared fence's timeline, which is NOT the frame counter. Coupling them made a
         // frame that presented without extracting leave the queue waiting on a value CUDA
         // never produced; this advances only by what was actually signalled.
         uint64_t simTimeline = 0;
+#endif
 
         uint64_t bootFrames = 0;
 
+#ifndef VOXEL_DX12_ONLY
         // Latched the first frame a bake is actually in flight, so --save-scene can tell
         // "the bake has not started" from "the bake has finished".
         bool sawVoxelizeStart = false;
+#endif
 
         while (mainWindow.processMessages()) {
             // Opens the frame's slot in the ring. Everything below is measured against
@@ -1563,10 +1626,9 @@ namespace editor {
                 if (editorUI.wantsExit()) PostQuitMessage(0);
 
                 if (++bootFrames >= kBootFrameCap) {
-                    LOG_ERROR("[Editor] Startup has not finished after {} frames. Giving up on "
-                              "the worker and coming up with whatever it managed.", bootFrames);
-                    bootTask.join();
-                    bootStage = BootStage::Finalizing;
+                    LOG_ERROR("[Editor] Startup timed out after {} frames.", bootFrames);
+                    bootStage = BootStage::Failed;
+                    break;
                 }
                 core::Profiler::get().endFrame();
                 continue;
@@ -1577,10 +1639,12 @@ namespace editor {
                 scene.resolveAssets();
             }
 
+#ifndef VOXEL_DX12_ONLY
             if (playPending && !scene.hasPendingAssets()) {
                 playPending = false;
                 enterPlayMode();
             }
+#endif
 
             {
                 PROFILE_CPU_LANE(core::ProfileLane::Render, "Renderer::beginFrame");
@@ -1597,9 +1661,11 @@ namespace editor {
 #ifdef ENGINE_EDITOR
             {
                 PROFILE_CPU("Editor actions");
+#ifndef VOXEL_DX12_ONLY
                 processAssetRequests();
 
                 processSculptInput();
+#endif
 
                 processEditorActions();
             }
@@ -1607,12 +1673,15 @@ namespace editor {
 
             {
                 PROFILE_CPU("Play mode + camera");
+#ifndef VOXEL_DX12_ONLY
                 updatePlayMode(ImGui::GetIO().DeltaTime);
+#endif
 
                 updateCamera(frameCount);
                 routeInput();
             }
 
+#ifndef VOXEL_DX12_ONLY
             if (voxelWorld.isAvailable()) {
                 voxelWorld.applyWorldSettings(
                     core::SceneSerializer::voxelSettingsOf(scene.registry()));
@@ -1653,6 +1722,16 @@ namespace editor {
             if (!simSignalled) sync = core::withoutSimulation(sync);
 
             renderer.setSimFenceValues(sync.drawWait, sync.drawSignal);
+#else
+            {
+                PROFILE_CPU("DX12 procedural geometry");
+                if (runOptions.exerciseEdits)
+                    exerciseFoundryEdits(scene, undoHistory, frameCount);
+                const uint64_t signal = voxelWorld.tick(scene.registry(), camera.getPosition());
+                // The compute queue already published its ready fence to graphics.
+                renderer.setSimFenceValues(0, signal);
+            }
+#endif
 
 #ifdef ENGINE_EDITOR
             renderer.setSelectedEntity(scene.selection());
@@ -1669,6 +1748,7 @@ namespace editor {
                                || renderer.getSceneHeight() != viewportHeight;
             }
 
+#ifndef VOXEL_DX12_ONLY
             // After the extraction, so the caches answer for the frame the camera is on;
             // before the present, so a --exit-after-frame run cannot leave without it.
             if (runOptions.replayUntilSet && replayPausedAtFrame == UINT64_MAX
@@ -1707,6 +1787,15 @@ namespace editor {
                     : (frameCount >= runOptions.pickAfterFrame);
                 if (due) firePickAtPixel(runOptions.pickPixelX, runOptions.pickPixelY);
             }
+#else
+            const uint64_t frame = frameCount + 1;
+            if (!runOptions.captureDir.empty() &&
+                (frame == 45 || frame == 85 || frame == 125 || frame == 210 ||
+                 frame == 300 || frame == runOptions.exitAfterFrame)) {
+                renderer.captureNextFrame((std::filesystem::path(runOptions.captureDir)
+                    / ("frame-" + std::to_string(frame) + ".png")).string());
+            }
+#endif
 
             if (!renderer.render(scene.registry())) {
                 LOG_ERROR("[Editor] Present failed{} â€” shutting down.",
@@ -1727,10 +1816,15 @@ namespace editor {
                 PostQuitMessage(0);
             }
 
+#ifndef VOXEL_DX12_ONLY
             simTimeline = sync.drawSignal;
+#else
+            voxelWorld.endFrame();
+#endif
 
             ++frameCount;
 
+#ifndef VOXEL_DX12_ONLY
             // Saving is what writes a voxelized layer's `.voxel` beside the scene, so this
             // waits for the bake rather than for a frame number: an unattended
             // --voxelize-layer run that saved too early would write a scene naming a
@@ -1744,14 +1838,15 @@ namespace editor {
 
             if (!runOptions.saveScenePath.empty() && frameCount >= runOptions.saveAfterFrame
                 && !bakePending && !voxelWorld.voxelizeRunning()) {
+#else
+            if (!runOptions.saveScenePath.empty() && frameCount >= runOptions.saveAfterFrame) {
+#endif
 
                 const std::string path = runOptions.saveScenePath;
                 runOptions.saveScenePath.clear();
 
                 if (scene.saveToFile(path)) {
-                    LOG_INFO("[Editor] --save-scene: wrote '{}' at frame {}. Any voxelized "
-                             "layer's .voxel went beside it in the post-save hook.",
-                             path, frameCount);
+                    LOG_INFO("[Editor] --save-scene: wrote '{}' at frame {}.", path, frameCount);
                 } else {
                     LOG_ERROR("[Editor] --save-scene: could not write '{}'.", path);
                 }
@@ -1781,5 +1876,10 @@ namespace editor {
             // its way down.
             core::Profiler::get().endFrame();
         }
+#ifdef VOXEL_DX12_ONLY
+        if (bootStage == BootStage::Ready) voxelWorld.finish();
+        if (runOptions.exitAfterFrame && frameCount < runOptions.exitAfterFrame)
+            bootStage = BootStage::Failed;
+#endif
     }
 }

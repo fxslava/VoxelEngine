@@ -3,7 +3,7 @@
 // the adjacent stored page at this cascade, including the edge and corner cases.
 ByteAddressBuffer source : register(t0);
 RWByteAddressBuffer density : register(u0);
-cbuffer Grid : register(b0) { float3 worldMin; }
+cbuffer Grid : register(b0) { float3 worldMin; float baseStep; }
 
 float smoothMin(float a, float b, float k) {
     float result = min(a, b);
@@ -146,6 +146,27 @@ float evaluate(uint program, float3 position) {
     }
     return stack[0];
 }
+
+uint proceduralDensity(uint program, float3 position, float stepSize, float band) {
+#if FILTER_CSG
+    // Four-point tetrahedral quadrature matches the first two moments
+    // of the voxel box. Integrate the bounded field after CSG, using the
+    // same world-space stencil for a shared sample on either side of a page.
+    // This is an approximate low-pass, not closed-form leaf integration.
+    [branch] if (stepSize > baseStep) {
+        float sum = 0;
+        [loop] for (uint i = 0; i < 4; ++i) {
+            float x = (i & 1) ? 1 : -1;
+            float y = (i & 2) ? 1 : -1;
+            float3 offset = float3(x, y, x*y) * (0.288675135f * stepSize);
+            float d = evaluate(program, position + offset);
+            sum += clamp(127.0f - d / band * 127.0f, 0.0f, 255.0f);
+        }
+        return uint(sum * 0.25f + 0.5f);
+    }
+#endif
+    return quantise(evaluate(program, position), band);
+}
 #endif
 
 [numthreads(128,1,1)]
@@ -163,7 +184,7 @@ void Generate(uint3 id : SV_DispatchThreadID) {
 #if LIVE_CSG
     if (job.y != 0) {
         float3 position = worldMin + float3(asint(page.xyz) * 32 + int3(local)) * stepSize;
-        value = quantise(evaluate(job.y, position), band);
+        value = proceduralDensity(job.y, position, stepSize, band);
     }
 #endif
     uint halo = (local.x >> 5) | ((local.z >> 5) << 1) | ((local.y >> 5) << 2);

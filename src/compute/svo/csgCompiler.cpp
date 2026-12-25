@@ -170,7 +170,10 @@ namespace {
 
         const uint8_t da = (a == kNoNode) ? 1u : m_nodes[a].depth;
         const uint8_t db = (b == kNoNode) ? 1u : m_nodes[b].depth;
-        node.depth = (da == db) ? static_cast<uint8_t>(da + 1u) : std::max(da, db);
+        // emit() puts the deeper branch first only for commutative joins.
+        // For subtraction A must stay live while the whole of B evaluates.
+        node.depth = isCommutative(op) && db > da ? db
+                    : std::max(da, static_cast<uint8_t>(db + 1u));
 
         m_nodes.push_back(node);
         return static_cast<uint32_t>(m_nodes.size() - 1);
@@ -316,7 +319,15 @@ namespace {
             const uint32_t compiled = layer->isProceduralLayer
                                     ? compileNode(layer->layerContent)
                                     : compileNode(layerUuid);
-            if (compiled == kNoNode) continue;
+            if (compiled == kNoNode) {
+                // A spatially culled intersection operand contributes empty
+                // space. Skipping it would restore A in every page outside B.
+                if (layer->isProceduralLayer && layer->op == core::VoxelBlendMode::Intersect) {
+                    const auto* content = m_tree.find(layer->layerContent);
+                    if (content && content->effectiveEnabled) accumulator = kNoNode;
+                }
+                continue;
+            }
 
             const core::VoxelBlendMode stackOp =
                 layer->isProceduralLayer ? layer->op : core::VoxelBlendMode::Union;

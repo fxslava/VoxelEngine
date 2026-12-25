@@ -12,6 +12,8 @@
 #include <thread>
 #include <future>
 
+#include "editor/nativeEntry.h"
+
 namespace fs = std::filesystem;
 using Microsoft::WRL::ComPtr;
 namespace dxcompute {
@@ -157,21 +159,42 @@ void run(core::window& window, renderer::dx12Renderer& renderer, const Options& 
     assets.destroy();
 }
 
+void enableDebugLayer() {
+    ComPtr<ID3D12Debug> debug;
+    DX_CHECK(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)));
+    debug->EnableDebugLayer();
+    LOG_INFO("D3D12 debug layer enabled");
+}
+
 int wmain(int argc, wchar_t** argv) {
     core::Logger::init();
     ComPtr<ID3D12InfoQueue> info;
     try {
+        // Keep the Wave 1 importer and its original route for explicit
+        // Mountain runs. Every procedural scene goes through EditorApp.
+        bool mountain = false, debugRequested = false;
+        for (int i = 1; i < argc; ++i) {
+            const std::wstring_view arg = argv[i];
+            if (arg == L"--import-mountain") mountain = true;
+            if (arg == L"--debug-layer") debugRequested = true;
+            if (arg == L"--scene" && i+1 < argc) {
+                std::error_code ec;
+                mountain |= fs::equivalent(argv[i+1], "assets/scenes/Mountain.scene", ec);
+            }
+        }
+        if (!mountain) {
+            if (debugRequested) enableDebugLayer();
+            const int result = editor::runNativeEditor(debugRequested ? &info : nullptr);
+            if (!report(info.Get())) return 2;
+            LOG_INFO("DX12 editor finished with status {}", result);
+            return result;
+        }
         auto opts = parse(argc,argv);
         auto root = fs::path(core::getAssetFullPath(L"")).parent_path();
         while (!fs::exists(root / "assets/scenes/Mountain.scene") && root != root.root_path())
             root = root.parent_path();
         if (root != root.root_path()) fs::current_path(root);
-        if (opts.debug) {
-            ComPtr<ID3D12Debug> debug;
-            DX_CHECK(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)));
-            debug->EnableDebugLayer();
-            LOG_INFO("D3D12 debug layer enabled");
-        }
+        if (opts.debug) enableDebugLayer();
         core::window window(opts.width, opts.height);
         if (!window.initialize("Voxel Engine  |  DX12 Compute")) throw std::runtime_error("Window setup failed");
         renderer::dx12Renderer renderer;

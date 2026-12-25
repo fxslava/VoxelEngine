@@ -22,6 +22,7 @@ namespace compute::svo {
 }
 
 namespace editor {
+    class EditorCamera;
     class EditorScene;
     class EditorUndo;
     class ThumbnailCache;
@@ -40,13 +41,15 @@ namespace editor {
                         core::AssetManager* assetManager,
                         core::MaterialLibrary* materialLibrary,
                         core::EngineContext* engineContext,
-                        ThumbnailCache* thumbnailCache = nullptr) {
+                        ThumbnailCache* thumbnailCache = nullptr,
+                        EditorCamera* editorCamera = nullptr) {
             scene = editorScene;
             undo = undoHistory;
             assets = assetManager;
             materials = materialLibrary;
             context = engineContext;
             thumbnails = thumbnailCache;
+            camera = editorCamera;
         }
 
         void drawOutliner(bool* open);
@@ -126,6 +129,7 @@ namespace editor {
         bool acceptAssetDrop(bool onWindow);
 
         EditorScene* scene = nullptr;
+        EditorCamera* camera = nullptr;
 
         EditorUndo* undo = nullptr;
 

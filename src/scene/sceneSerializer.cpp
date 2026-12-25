@@ -906,6 +906,10 @@ namespace core {
     bool SceneSerializer::saveToFile(const entt::registry& registry,
                                      const std::string& path,
                                      const std::string& sceneName) {
+        return writeJsonFile(path, toJson(registry, sceneName));
+    }
+
+    bool SceneSerializer::writeJsonFile(const std::string& path, const std::string& text) {
         std::error_code error;
         const std::filesystem::path target(path);
         if (target.has_parent_path()) {
@@ -918,8 +922,8 @@ namespace core {
             return false;
         }
 
-        const std::string text = toJson(registry, sceneName);
         file.write(text.data(), static_cast<std::streamsize>(text.size()));
+        file.close();
 
         if (!file) {
             LOG_ERROR("[Scene] Write to '{}' failed.", path);

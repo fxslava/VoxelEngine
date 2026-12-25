@@ -40,7 +40,7 @@
 #include "compute/svo/coarsePageSpace.h"
 #include "compute/svo/csgTree.h"
 #include "compute/svo/proceduralPrimitive.h"
-#include "compute/svo/svoManager.h"
+#include "compute/svo/svoWorldConfig.h"
 
 #include <cstdint>
 #include <memory>
@@ -120,6 +120,7 @@ namespace compute::svo {
     private:
         struct Leaf {
             WorldBounds box;                              // solid, dilated by the path reach
+            float reach = 0.0f;
             std::unique_ptr<IProceduralPrimitive> shape;  // null for a cover box
         };
 

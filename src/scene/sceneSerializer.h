@@ -25,6 +25,7 @@ namespace core {
         static bool saveToFile(const entt::registry& registry,
                                const std::string& path,
                                const std::string& sceneName = "Untitled");
+        static bool writeJsonFile(const std::string& path, const std::string& text);
         static bool loadFromFile(entt::registry& registry, const std::string& path);
     };
 }

@@ -1,8 +1,8 @@
 #include "dxcompute/virtualGeometry.h"
 #include "renderer/vertex.h"
+#include "core/engineContext.h"
 #include <algorithm>
 #include <array>
-#include <numeric>
 
 namespace dxcompute {
 using namespace compute::svo;
@@ -19,9 +19,19 @@ namespace {
 }
 
 void VirtualGeometryManager::initialize(rhi::graphicsDevice& dev, const std::filesystem::path& scene) {
+    source_.initialize(dev.getNativeDevice(), scene);
+    initializeResources(dev);
+    LOG_INFO("Scene {}", scene.string());
+}
+
+void VirtualGeometryManager::initialize(rhi::graphicsDevice& dev, const entt::registry& registry) {
+    source_.initialize(dev.getNativeDevice(), registry);
+    initializeResources(dev);
+}
+
+void VirtualGeometryManager::initializeResources(rhi::graphicsDevice& dev) {
     auto* gpu = dev.getNativeDevice();
     device_ = &dev;
-    source_.initialize(gpu, scene);
     packet.world = source_.config();
     if (!vista_.initialize(packet.world)) throw std::runtime_error("Invalid vista");
     static_assert(sizeof(renderer::vertex) == 60);
@@ -39,18 +49,74 @@ void VirtualGeometryManager::initialize(rhi::graphicsDevice& dev, const std::fil
         allocate(dev, f.commands, Slots * sizeof(D3D12_DRAW_ARGUMENTS), "Indirect MC draws");
     }
     mesh_.initialize(gpu, Slots, Batch, capacity_);
-    LOG_INFO("Scene {} | {} density slots | {} vertices per mesh buffer", scene.string(), Slots, capacity_);
+    LOG_INFO("DX12 geometry | {} density slots ({} bytes) | {} vertices per mesh buffer ({} bytes total)",
+             Slots, pool_.getSize(), capacity_, Frames * frames_[0].vertices.getSize());
 }
 
-bool VirtualGeometryManager::isResident(Key k) const {
-    return frames_[front_].pages.count(k) != 0;
+void VirtualGeometryManager::refresh(const entt::registry& registry) {
+    const auto dirty = source_.refresh(registry);
+    const auto& a = packet.world;
+    const auto& b = source_.config();
+    const auto equal = [](DirectX::XMFLOAT3 u, DirectX::XMFLOAT3 v) {
+        return u.x == v.x && u.y == v.y && u.z == v.z;
+    };
+    const bool reset = a.gridX != b.gridX || a.gridY != b.gridY || a.gridZ != b.gridZ ||
+                       !equal(a.worldMin, b.worldMin) || !equal(a.worldMax, b.worldMax);
+    if (!reset && dirty.isEmpty()) return;
+    if (reset) {
+        // Keep the boot-time buffer budget and monotonically increasing
+        // fences. No GPU teardown or pool reallocation when opening a world.
+        if (!vista_.initialize(b)) throw std::runtime_error("Invalid editor vista");
+        packet.world = b;
+    }
+    residency_.invalidate(b, dirty, reset);
+    vista_.invalidate(); // also re-test occupied pages while the camera is still
 }
 
-void VirtualGeometryManager::collectResidentPages(std::vector<ResidentPageView>& out) const {
-    const auto& pages = frames_[front_].pages;
-    std::unordered_map<Key, unsigned> children;
-    for (auto& [k, entry] : pages) ++children[parentKeyOf(k)];
-    for (auto& [k, entry] : pages) out.push_back({k, entry.slot, entry.lastVisible, children[k]});
+core::DensityArenaMetrics VirtualGeometryManager::densityMetrics() const {
+    core::DensityArenaMetrics m;
+    if (!device_) return m;
+    static_assert(core::DensityArenaMetrics::kCascades == SVO_MAX_LODS);
+    m.available = true;
+    m.slotCount = Slots;
+    m.slotBytes = static_cast<unsigned>(pool_.getSize() / Slots);
+    m.slotsInUse = static_cast<unsigned>(residency_.pages().size());
+    m.freeSlots = Slots - m.slotsInUse;
+    m.liveCascades = SVO_MAX_LODS;
+    const auto& w = packet.world;
+    for (unsigned lod = 0; lod < SVO_MAX_LODS; ++lod) {
+        auto& c = m.cascade[lod];
+        c.live = true;
+        c.groups = coarseGridFor(w.gridX, w.gridY, w.gridZ, lod).cells();
+        c.chunksPerGroup = coarseGroupChunks(lod);
+        c.fills = residency_.counters(lod).fills;
+        c.evictions = residency_.counters(lod).evictions;
+        m.acquires += c.fills;
+        m.evictions += c.evictions;
+    }
+    m.mipChainsChecked = true;
+    for (const auto& [key, entry] : residency_.pages()) {
+        const auto lod = pageKeyLod(key);
+        ++m.cascade[lod].inUse;
+        if (lod + 1 < SVO_MAX_LODS && !residency_.pages().count(parentKeyOf(key))) ++m.brokenMipChains;
+    }
+    return m;
+}
+
+void VirtualGeometryManager::densitySlots(std::vector<core::DensityArenaSlot>& out) const {
+    out.assign(Slots, core::DensityArenaSlot{});
+    const auto& w = packet.world;
+    for (const auto& [key, entry] : residency_.pages()) {
+        auto& slot = out[entry.slot];
+        slot.kind = core::DensitySlotKind::Resident;
+        slot.lod = static_cast<uint8_t>(pageKeyLod(key));
+        slot.cx = pageKeyX(key);
+        slot.cy = pageKeyY(key);
+        slot.cz = pageKeyZ(key);
+        const auto grid = coarseGridFor(w.gridX, w.gridY, w.gridZ, slot.lod);
+        slot.macroIdx = (slot.cy * grid.z + slot.cz) * grid.x + slot.cx;
+        slot.age = tick_ - entry.lastVisible;
+    }
 }
 
 uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye) {
@@ -75,52 +141,29 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye) {
     }
     auto needed = wanted_;
     expandNeededAncestors(needed, SVO_MAX_LODS);
-    required_.clear();
-    for (auto& c : needed) required_.insert(c.key);
-    plan_.phase1(needed, *this);
-    std::array<bool, Slots> used{};
-    for (auto& [k, e] : frames_[front_].pages) used[e.slot] = true;
-    std::vector<unsigned> free;
-    for (unsigned i=0; i<Slots; ++i) if (!used[i]) free.push_back(i);
-    plan_.phase2(free, Batch);
-    // Retire cold leaves outside the current vista to keep the vertex
-    // budget bounded. Reserve replacements first, never retire a parent
-    // whose last child belongs to this frame's eviction set.
-    retire_.clear();
-    const auto replaced = std::count_if(plan_.batch().begin(), plan_.batch().end(),
-                                        [](auto& op) { return op.evicts(); });
-    for (size_t i = replaced; i < plan_.evictions().size(); ++i)
-        retire_.push_back(plan_.evictions()[i].key);
+    residency_.plan(plan_, needed, Batch);
     plan_.phase3(*this);
     plan_.phase4(*this);
     return tick_;
 }
 
 void VirtualGeometryManager::applyOperations(const Ops& ops) {
-    auto& table = frames_[1-front_].pages;
-    table = frames_[front_].pages;
-    // Do not carry obsolete leaves through a full vertex copy every frame.
-    // These are strictly the cold, childless candidates chosen in phase 1.
-    for (auto k : retire_) table.erase(k);
-    for (auto& op : ops) {
-        if (op.evicts()) table.erase(op.evictKey);
-        table.emplace(op.addKey, Entry{op.slot,tick_});
-    }
-    for (auto& [key, e] : table) if (required_.count(key)) e.lastVisible = tick_;
+    residency_.apply(ops, tick_);
 }
 
 void VirtualGeometryManager::flipTables() {
     // Private phase-4 read set. Only publication of the packet makes this
     // table's results available to graphics, at the compute fence.
     front_ = 1-front_;
+    residency_.flip();
     visible_.clear();
     std::unordered_set<Key> fallback;
     unsigned missing = 0;
     for (auto& c : wanted_) {
         auto k = c.key;
-        if (isResident(k)) continue;
-        while (pageKeyLod(k)+1 < SVO_MAX_LODS && !isResident(k)) k = parentKeyOf(k);
-        if (isResident(k)) fallback.insert(k);
+        if (residency_.isResident(k)) continue;
+        while (pageKeyLod(k)+1 < SVO_MAX_LODS && !residency_.isResident(k)) k = parentKeyOf(k);
+        if (residency_.isResident(k)) fallback.insert(k);
         else ++missing;
     }
     // A parent covers its entire subtree until the last missing sibling
@@ -131,13 +174,20 @@ void VirtualGeometryManager::flipTables() {
             k = parentKeyOf(k);
             if (fallback.count(k)) chosen = k;
         }
-        if (isResident(chosen)) visible_.insert(chosen);
+        if (residency_.isResident(chosen)) visible_.insert(chosen);
     }
+    stats_.frame = tick_;
+    stats_.requested = static_cast<unsigned>(wanted_.size());
+    stats_.resident = static_cast<unsigned>(residency_.pages().size());
+    stats_.admitted = static_cast<unsigned>(plan_.batch().size());
+    stats_.fallback = static_cast<unsigned>(fallback.size());
+    stats_.uncovered = missing;
+    stats_.visible.fill(0);
+    for (auto k : visible_) ++stats_.visible[pageKeyLod(k)];
     if (tick_ == 1 || tick_ % 30 == 0) {
-        std::array<unsigned, SVO_MAX_LODS> counts{};
-        for (auto k : visible_) ++counts[pageKeyLod(k)];
+        const auto& counts = stats_.visible;
         LOG_INFO("Frame {} | requested {} resident {} new {} fallback {} uncovered {} | L0..6 {} {} {} {} {} {} {}",
-                 tick_,wanted_.size(),frames_[front_].pages.size(),plan_.batch().size(),fallback.size(),missing,
+                 tick_,wanted_.size(),stats_.resident,plan_.batch().size(),fallback.size(),missing,
                  counts[0],counts[1],counts[2],counts[3],counts[4],counts[5],counts[6]);
     }
     if (missing && plan_.batch().empty()) throw std::runtime_error("Unfunded vista coverage");
@@ -152,7 +202,7 @@ void VirtualGeometryManager::meshOperations(const Ops& ops) {
         added[op.slot] = true;
         batch_.push_back(page(op.addKey, op.slot, visible_.count(op.addKey) != 0));
     }
-    for (auto& [k,e] : f.pages)
+    for (auto& [k,e] : residency_.pages())
         if (!added[e.slot]) survivors_.push_back(page(k,e.slot,visible_.count(k) != 0));
     // A cross-cascade interface has two different MC contours. Close
     // their exposed difference, in both directions. Each finer unit finds
@@ -169,8 +219,8 @@ void VirtualGeometryManager::meshOperations(const Ops& ops) {
             while (pageKeyLod(n)+1 < SVO_MAX_LODS) {
                 n = parentKeyOf(n);
                 if (!visible_.count(n)) continue;
-                masks[f.pages.at(k).slot] |= 2u << face;
-                masks[f.pages.at(n).slot] |= 2u << (face ^ 1);
+                masks[residency_.pages().at(k).slot] |= 2u << face;
+                masks[residency_.pages().at(n).slot] |= 2u << (face ^ 1);
                 break;
             }
         }
@@ -218,6 +268,8 @@ void VirtualGeometryManager::meshOperations(const Ops& ops) {
 
 void VirtualGeometryManager::inspect(unsigned index, uint64_t frame) {
     auto s = mesh_.stats(index);
+    stats_.gpuFrame = frame;
+    stats_.gpu = s;
     if (frame == 1 || frame % 30 == 0 || s.overflowPages || frame == tick_)
         LOG_INFO("GPU {} | pages {} vertices {} drawn {} in {} draws overflow {} density[0] {} hash {:08x}",
                  frame,s.activePages,s.emittedVertices,s.visibleVertices,s.visiblePages,s.overflowPages,

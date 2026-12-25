@@ -1,0 +1,493 @@
+{
+  "format": "dx12engine.scene",
+  "version": 1,
+  "name": "Foundry",
+  "voxelWorld": {
+    "gridX": 64,
+    "gridY": 16,
+    "gridZ": 64,
+    "worldMin": [-512, -64, -512],
+    "worldMax": [512, 192, 512],
+    "meshCacheBudgetMB": 768,
+    "streamingEnabled": true,
+    "renderMode": 1
+  },
+  "entities": [
+    {
+      "uuid": "0000000000000100",
+      "name": "Heart of the foundry",
+      "transform": {
+        "position": [0, 0, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "proceduralLayer": {
+        "blendMode": 0,
+        "blendRadius": 0,
+        "content": "0000000000000101",
+        "layerOrder": 4
+      }
+    },
+    {
+      "uuid": "0000000000000101",
+      "name": "Crucible",
+      "transform": {
+        "position": [0, 32, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelPrimitive": {
+        "kind": 0
+      },
+      "voxelSphere": {
+        "radius": 15
+      }
+    },
+    {
+      "uuid": "0000000000000200",
+      "name": "Furnace gate",
+      "transform": {
+        "position": [0, 0, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "proceduralLayer": {
+        "blendMode": 0,
+        "blendRadius": 0,
+        "content": "0000000000000201",
+        "layerOrder": 2
+      }
+    },
+    {
+      "uuid": "0000000000000201",
+      "name": "Open the throat",
+      "transform": {
+        "position": [0, 0, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelOperator": {
+        "op": 4,
+        "blendRadius": 3,
+        "operandA": "0000000000000202",
+        "operandB": "0000000000000203"
+      }
+    },
+    {
+      "uuid": "0000000000000202",
+      "name": "Raised front flange",
+      "transform": {
+        "position": [0, 0, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelOperator": {
+        "op": 3,
+        "blendRadius": 3,
+        "operandA": "0000000000000204",
+        "operandB": "0000000000000205"
+      }
+    },
+    {
+      "uuid": "0000000000000204",
+      "name": "Casting",
+      "transform": {
+        "position": [0, 32, 12],
+        "rotation": [1.570796327, 0, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelPrimitive": {
+        "kind": 3
+      },
+      "voxelCylinder": {
+        "radius": 44,
+        "height": 26,
+        "cornerRadius": 5
+      }
+    },
+    {
+      "uuid": "0000000000000205",
+      "name": "Rim",
+      "transform": {
+        "position": [0, 32, -1],
+        "rotation": [1.570796327, 0, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelPrimitive": {
+        "kind": 3
+      },
+      "voxelCylinder": {
+        "radius": 38,
+        "height": 10,
+        "cornerRadius": 3
+      }
+    },
+    {
+      "uuid": "0000000000000203",
+      "name": "Throat",
+      "transform": {
+        "position": [0, 32, 8],
+        "rotation": [1.570796327, 0, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelPrimitive": {
+        "kind": 3
+      },
+      "voxelCylinder": {
+        "radius": 29,
+        "height": 56
+      }
+    },
+    {
+      "uuid": "0000000000000300",
+      "name": "Plinth and spillways",
+      "transform": {
+        "position": [0, 0, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "proceduralLayer": {
+        "blendMode": 0,
+        "blendRadius": 0,
+        "content": "0000000000000301",
+        "layerOrder": 0
+      }
+    },
+    {
+      "uuid": "0000000000000301",
+      "name": "Twin vaulted passages",
+      "transform": {
+        "position": [0, 0, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelOperator": {
+        "op": 1,
+        "blendRadius": 0,
+        "operandA": "0000000000000302",
+        "operandB": "0000000000000303"
+      }
+    },
+    {
+      "uuid": "0000000000000302",
+      "name": "Join platform and dais",
+      "transform": {
+        "position": [0, 0, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelOperator": {
+        "op": 3,
+        "blendRadius": 4,
+        "operandA": "0000000000000304",
+        "operandB": "0000000000000305"
+      }
+    },
+    {
+      "uuid": "0000000000000304",
+      "name": "Platform",
+      "transform": {
+        "position": [0, -5, 9]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelPrimitive": {
+        "kind": 2
+      },
+      "voxelBox": {
+        "extents": [176, 25, 76],
+        "cornerRadius": 6
+      }
+    },
+    {
+      "uuid": "0000000000000305",
+      "name": "Dais",
+      "transform": {
+        "position": [0, 7, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelPrimitive": {
+        "kind": 3
+      },
+      "voxelCylinder": {
+        "radius": 21,
+        "height": 9,
+        "cornerRadius": 3
+      }
+    },
+    {
+      "uuid": "0000000000000303",
+      "name": "Passage cutters",
+      "transform": {
+        "position": [0, 0, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelOperator": {
+        "op": 0,
+        "blendRadius": 0,
+        "operandA": "0000000000000306",
+        "operandB": "0000000000000307"
+      }
+    },
+    {
+      "uuid": "0000000000000306",
+      "name": "West vault",
+      "transform": {
+        "position": [-49, -11, 9],
+        "rotation": [1.570796327, 0, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelPrimitive": {
+        "kind": 3
+      },
+      "voxelCylinder": {
+        "radius": 12,
+        "height": 98
+      }
+    },
+    {
+      "uuid": "0000000000000307",
+      "name": "East vault",
+      "transform": {
+        "position": [49, -11, 9],
+        "rotation": [1.570796327, 0, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelPrimitive": {
+        "kind": 3
+      },
+      "voxelCylinder": {
+        "radius": 12,
+        "height": 98
+      }
+    },
+    {
+      "uuid": "0000000000000400",
+      "name": "Wing towers",
+      "transform": {
+        "position": [0, 0, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "proceduralLayer": {
+        "blendMode": 3,
+        "blendRadius": 3,
+        "content": "0000000000000401",
+        "layerOrder": 1
+      }
+    },
+    {
+      "uuid": "0000000000000401",
+      "name": "Twin chimneys",
+      "transform": {
+        "position": [0, 0, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelOperator": {
+        "op": 0,
+        "blendRadius": 0,
+        "operandA": "0000000000000402",
+        "operandB": "0000000000000403"
+      }
+    },
+    {
+      "uuid": "0000000000000402",
+      "name": "West chimney",
+      "transform": {
+        "position": [0, 0, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelOperator": {
+        "op": 1,
+        "blendRadius": 0,
+        "operandA": "0000000000000410",
+        "operandB": "0000000000000413"
+      }
+    },
+    {
+      "uuid": "0000000000000410",
+      "name": "West bulwark",
+      "transform": {
+        "position": [0, 0, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelOperator": {
+        "op": 3,
+        "blendRadius": 3,
+        "operandA": "0000000000000411",
+        "operandB": "0000000000000412"
+      }
+    },
+    {
+      "uuid": "0000000000000411",
+      "name": "West tower",
+      "transform": {
+        "position": [-65, 28, 21]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelPrimitive": {
+        "kind": 3
+      },
+      "voxelCylinder": {
+        "radius": 15,
+        "height": 58,
+        "cornerRadius": 3
+      }
+    },
+    {
+      "uuid": "0000000000000412",
+      "name": "West lip",
+      "transform": {
+        "position": [-65, 51, 21]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelPrimitive": {
+        "kind": 3
+      },
+      "voxelCylinder": {
+        "radius": 18,
+        "height": 9,
+        "cornerRadius": 2
+      }
+    },
+    {
+      "uuid": "0000000000000413",
+      "name": "West flue",
+      "transform": {
+        "position": [-65, 49, 21]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelPrimitive": {
+        "kind": 4
+      },
+      "voxelCapsule": {
+        "radius": 9,
+        "height": 32
+      }
+    },
+    {
+      "uuid": "0000000000000403",
+      "name": "East chimney",
+      "transform": {
+        "position": [0, 0, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelOperator": {
+        "op": 1,
+        "blendRadius": 0,
+        "operandA": "0000000000000420",
+        "operandB": "0000000000000423"
+      }
+    },
+    {
+      "uuid": "0000000000000420",
+      "name": "East bulwark",
+      "transform": {
+        "position": [0, 0, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelOperator": {
+        "op": 3,
+        "blendRadius": 3,
+        "operandA": "0000000000000421",
+        "operandB": "0000000000000422"
+      }
+    },
+    {
+      "uuid": "0000000000000421",
+      "name": "East tower",
+      "transform": {
+        "position": [65, 28, 21]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelPrimitive": {
+        "kind": 3
+      },
+      "voxelCylinder": {
+        "radius": 15,
+        "height": 58,
+        "cornerRadius": 3
+      }
+    },
+    {
+      "uuid": "0000000000000422",
+      "name": "East lip",
+      "transform": {
+        "position": [65, 51, 21]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelPrimitive": {
+        "kind": 3
+      },
+      "voxelCylinder": {
+        "radius": 18,
+        "height": 9,
+        "cornerRadius": 2
+      }
+    },
+    {
+      "uuid": "0000000000000423",
+      "name": "East flue",
+      "transform": {
+        "position": [65, 49, 21]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelPrimitive": {
+        "kind": 4
+      },
+      "voxelCapsule": {
+        "radius": 9,
+        "height": 32
+      }
+    },
+    {
+      "uuid": "0000000000000500",
+      "name": "Feed channel",
+      "transform": {
+        "position": [0, 0, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "proceduralLayer": {
+        "blendMode": 0,
+        "blendRadius": 0,
+        "content": "0000000000000501",
+        "layerOrder": 3
+      }
+    },
+    {
+      "uuid": "0000000000000501",
+      "name": "Core of the aqueduct",
+      "transform": {
+        "position": [0, 0, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelOperator": {
+        "op": 1,
+        "blendRadius": 0,
+        "operandA": "0000000000000502",
+        "operandB": "0000000000000503"
+      }
+    },
+    {
+      "uuid": "0000000000000502",
+      "name": "Causeway",
+      "transform": {
+        "position": [0, -4, -61]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelPrimitive": {
+        "kind": 2
+      },
+      "voxelBox": {
+        "extents": [32, 21, 88],
+        "cornerRadius": 4
+      }
+    },
+    {
+      "uuid": "0000000000000503",
+      "name": "Trough",
+      "transform": {
+        "position": [0, 9, -65],
+        "rotation": [1.570796327, 0, 0]
+      },
+      "voxelNode": { "enabled": true, "expanded": false },
+      "voxelPrimitive": {
+        "kind": 3
+      },
+      "voxelCylinder": {
+        "radius": 10,
+        "height": 100
+      }
+    }
+  ]
+}

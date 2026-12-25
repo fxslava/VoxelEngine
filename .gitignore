@@ -64,6 +64,7 @@ imgui.ini
 # it changes whenever a panel is dragged and carries nothing another machine
 # wants.
 editorLayout.ini
+editorLayoutDx12.ini
 
 # The persisted VRAM budgets (core::EngineConfig), written beside imgui.ini in
 # the content root. Same class again: it is REGENERATED on save, its values are

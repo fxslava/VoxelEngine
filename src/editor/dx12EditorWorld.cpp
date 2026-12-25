@@ -1,0 +1,128 @@
+#include "editor/dx12EditorWorld.h"
+#include "editor/commands/editorUndo.h"
+#include "core/logger.h"
+#include "renderer/vertex.h"
+#include "rhi/dxHelper.h"
+#include "scene/sceneSerializer.h"
+
+#include <algorithm>
+#include <psapi.h>
+#include <stdexcept>
+
+namespace editor {
+    bool Dx12EditorWorld::initialize(rhi::graphicsDevice& device, const entt::registry& scene) {
+        try {
+            Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
+            DX_CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
+            DX_CHECK(factory->EnumAdapterByLuid(device.getNativeDevice()->GetAdapterLuid(),
+                                                IID_PPV_ARGS(&adapter)));
+            DXGI_ADAPTER_DESC1 desc{};
+            DX_CHECK(adapter->GetDesc1(&desc));
+            LOG_INFO("[Editor] DX12 Compute | {} | procedural CSG", core::wstringToString(desc.Description));
+            geometry = std::make_unique<dxcompute::VirtualGeometryManager>();
+            geometry->initialize(device, scene);
+            return true;
+        } catch (const std::exception& e) {
+            LOG_ERROR("[Editor] DX12 initialization failed: {}", e.what());
+            return false;
+        }
+    }
+
+    void Dx12EditorWorld::attach(core::EngineContext& ctx, const entt::registry& scene) {
+        ctx.voxelRenderer = &geometry->packet;
+        ctx.queryVoxelSettings = [&scene] { return core::SceneSerializer::voxelSettingsOf(scene); };
+        ctx.queryDensityArenaMetrics = [this] { return geometry->densityMetrics(); };
+        ctx.queryDensityArenaSlots = [this](auto& slots) { geometry->densitySlots(slots); };
+        ctx.queryVoxelDrawLodMask = [this] { return geometry->packet.drawLodMask(); };
+        ctx.cmdSetVoxelDrawLodMask = [this](unsigned mask) { geometry->packet.setDrawLodMask(mask); };
+        ctx.queryVoxelMeshDebugMode = [this] { return geometry->packet.meshDebugMode(); };
+        ctx.cmdSetVoxelMeshDebugMode = [this](unsigned mode) { geometry->packet.setMeshDebugMode(mode); };
+        ctx.queryStreamingStats = [this] {
+            const auto& s = geometry->stats();
+            core::VoxelStreamingStatus result;
+            result.residentChunks = result.pagesInUse = s.resident;
+            result.maxPages = dxcompute::Residency::Slots;
+            result.desiredChunks = s.requested;
+            result.pendingLoads = s.uncovered + s.fallback;
+            return result;
+        };
+        ctx.queryGeometryCacheMetrics = [this] {
+            const auto& s = geometry->stats();
+            core::GeometryCacheMetrics m;
+            m.available = s.gpuFrame != 0;
+            m.vertexBytes = sizeof(renderer::vertex);
+            m.poolVertices = geometry->packet.view.SizeInBytes / sizeof(renderer::vertex);
+            m.liveVertices = m.reservedVertices = s.gpu.emittedVertices;
+            m.liveBlocks = s.gpu.activePages;
+            m.cachedChunks = s.resident;
+            m.compactions = s.frame;
+            m.requestedChunks = s.requested;
+            m.matchedBatch = s.admitted;
+            m.chunksBaked = admitted;
+            m.drawingCachedMesh = true;
+            std::copy(s.visible.begin(), s.visible.end(), m.meshCommands);
+            return m;
+        };
+    }
+
+    uint64_t Dx12EditorWorld::tick(const entt::registry& scene, DirectX::XMFLOAT3 eye) {
+        if (!geometry->stats().frame) lastFrame = std::chrono::steady_clock::now();
+        geometry->refresh(scene);
+        const auto signal = geometry->tick(eye);
+        admitted += geometry->stats().admitted;
+        return signal;
+    }
+
+    void Dx12EditorWorld::endFrame() {
+        const auto now = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - lastFrame).count();
+        lastFrame = now;
+        peakMs = std::max(ms, peakMs);
+        wallMs += ms;
+        const auto& s = geometry->stats();
+        if (s.admitted || s.uncovered)
+            LOG_INFO("[Vista] {} | requested {} resident {} new {} fallback {} uncovered {}",
+                     s.frame, s.requested, s.resident, s.admitted, s.fallback, s.uncovered);
+        if (s.frame != 1 && s.frame % 30 != 0) return;
+
+        PROCESS_MEMORY_COUNTERS_EX memory{};
+        GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory),
+                             sizeof(memory));
+        DXGI_QUERY_VIDEO_MEMORY_INFO local{}, nonlocal{};
+        adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local);
+        adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonlocal);
+        const auto metrics = geometry->densityMetrics();
+        LOG_INFO("[DX12] {} | mean {:.2f} ms peak {:.2f} ms | working set {} MiB private {} MiB "
+                 "DXGI local {} MiB nonlocal {} MiB | fills {} evictions {} broken chains {}",
+                 s.frame, wallMs / s.frame, peakMs, memory.WorkingSetSize >> 20, memory.PrivateUsage >> 20,
+                 local.CurrentUsage >> 20, nonlocal.CurrentUsage >> 20, metrics.acquires,
+                 metrics.evictions, metrics.brokenMipChains);
+    }
+
+    void Dx12EditorWorld::finish() {
+        geometry->finish();
+        const auto& s = geometry->stats();
+        if (s.frame)
+            LOG_INFO("[DX12] {} frames | mean {:.2f} ms peak {:.2f} ms | {} pages generated",
+                     s.frame, wallMs / s.frame, peakMs, admitted);
+    }
+
+    void exerciseFoundryEdits(EditorScene& scene, EditorUndo& undo, uint64_t frame) {
+        if (frame == 45) {
+            const auto entity = scene.findByUUID(0x101);
+            if (entity == entt::null || !scene.registry().all_of<core::VoxelSphereComponent>(entity))
+                throw std::runtime_error("--exercise-edits requires the Foundry scene");
+            scene.select(entity);
+            auto& transform = scene.registry().get<core::transform>(entity);
+            const auto before = transform;
+            transform.position.y += 30.f;
+            undo.recordChange(entity, before, transform, "Raise Crucible");
+            scene.markDirty();
+            LOG_INFO("[Editor] Moved Crucible +30 m at frame 46");
+        } else if (frame == 85) {
+            if (!undo.undo()) throw std::runtime_error("Foundry edit undo failed");
+            scene.clearSelection();
+            LOG_INFO("[Editor] Undid Crucible edit at frame 86");
+        }
+    }
+}

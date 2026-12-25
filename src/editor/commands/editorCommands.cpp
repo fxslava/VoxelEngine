@@ -68,7 +68,8 @@ namespace editor {
     std::unique_ptr<ReparentCsgNodeCommand> ReparentCsgNodeCommand::capture(EditorScene& scene,
                                                                             uint64_t node,
                                                                             uint64_t newParent,
-                                                                            int newSlot) {
+                                                                            int newSlot,
+                                                                            Placement placement) {
         if (node == 0 || node == newParent) return nullptr;
         if (newSlot < 0 || newSlot > 1) return nullptr;
 
@@ -159,7 +160,8 @@ namespace editor {
 
         if (command->editCount == 0) return nullptr;
 
-        if (auto* xf = world.try_get<core::transform>(nodeEntity)) {
+        if (auto* xf = world.try_get<core::transform>(nodeEntity);
+            xf && placement == Placement::KeepWorld) {
             scene.refreshCsgTree();
             const compute::svo::CsgTree& tree = scene.csgTree();
 

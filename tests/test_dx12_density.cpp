@@ -206,7 +206,10 @@ namespace {
             !live.occupied({3,0,0,0,0,0}) || !live.occupied({1,0,0,1,0,0}))
             throw std::runtime_error("Incorrect CSG dirty region or sparse cascade occupancy");
         readPages(live, {{1,0,0,0,0,0}, {3,0,0,0,1,0}});
-        expect(0,4,16,16,0);
+        // The cutter has moved away. x=36 is now the positive two-metre
+        // band edge of A, outside the surface but still sampled by the SDF.
+        expect(0,4,16,16,densityFromDistance(reach,2));
+        expect(0,5,16,16,0);
         expect(1,14,16,16,255);
         readPages(live, {{0,0,0,1,0,0}, {1,0,0,1,1,0}});
         // LOD1 quadrature points are a metre from the centre. A single

@@ -304,8 +304,17 @@ namespace compute::svo {
             int32_t ox = 0, oy = 0, oz = 0, nx = 0, ny = 0, nz = 0;
             const bool known = m_vista.cameraChunk(ox, oy, oz);
             m_vista.update(x, y, z);
-            if (known && m_vista.cameraChunk(nx, ny, nz) && (ox != nx || oy != ny || oz != nz))
+            if (known && m_vista.cameraChunk(nx, ny, nz) && (ox != nx || oy != ny || oz != nz)) {
                 m_vistaRender.clear();
+                // Reassess the new camera footprint, independently of any
+                // previous scene's or viewpoint's pressure signal.
+                m_pendingMinimum = 0;
+                if (m_minimumLod) {
+                    m_minimumLod = 0;
+                    m_vista.setLiveLodMask(m_liveLodMask);
+                    m_vista.update(x, y, z);
+                }
+            }
         }
 
         void setPageManager(GlobalPageManager* pages) { m_pages = pages; }
@@ -646,6 +655,12 @@ namespace compute::svo {
 
         VirtualGeometryFrame m_frame;
 
+        // A capacity eviction of a camera dependency indicates the active
+        // coverage itself no longer fits. Regroup complete siblings at
+        // the next live level, keeping the original hardware mask intact.
+        void reconcileMeshPressure();
+        uint32_t m_minimumLod = 0;
+        uint32_t m_pendingMinimum = 0;
         VistaManager m_vista;
         bool         m_vistaEnabled    = true;
         bool         m_feedbackEnabled = true;

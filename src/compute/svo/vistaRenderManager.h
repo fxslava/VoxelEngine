@@ -136,6 +136,7 @@ namespace compute::render {
 
             const float* lodMinDist = nullptr;
             const float* lodMaxDist = nullptr;
+            uint32_t minimumLod = 0; // camera coverage floor under mesh pressure
         };
 
         void configure(uint32_t gridX, uint32_t gridY, uint32_t gridZ,
@@ -161,6 +162,10 @@ namespace compute::render {
         void clear();
 
         const std::vector<VistaNode>& list() const { return m_list; }
+
+        // A ready sibling is a dependency of the same split as a missing
+        // sibling. Protection ends when the traversal stops asking for it.
+        const std::vector<svo::PageKey>& dependencies() const { return m_dependencies; }
 
         const std::vector<VistaPlugRequest>& plugs() const { return m_plugs; }
 
@@ -241,6 +246,7 @@ namespace compute::render {
         std::vector<VistaNode>        m_list;
         std::vector<VistaPlugRequest> m_plugs;
         std::vector<VistaHole>        m_holes;
+        std::vector<svo::PageKey>     m_dependencies;
 
         std::vector<MeshDrawItem> m_draw[svo::SVO_MAX_LODS];
 

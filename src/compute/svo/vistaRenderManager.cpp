@@ -29,6 +29,7 @@ namespace compute::render {
     void VistaRenderManager::clear() {
         m_list.clear();
         m_plugs.clear();
+        m_dependencies.clear();
         m_holes.clear();
         for (auto& list : m_draw) list.clear();
         m_resolvable.clear();
@@ -270,7 +271,7 @@ namespace compute::render {
 
         if (!occupied(lod, unitIdx)) { ++m_stats.culledEmpty; return; }
 
-        const uint32_t desired = desiredLodFor(lod, unitIdx, view);
+        const uint32_t desired = std::max(view.minimumLod, desiredLodFor(lod, unitIdx, view));
 
         const bool wantsFiner = lod > 0 && desired < lod;
 
@@ -279,6 +280,16 @@ namespace compute::render {
         if (wantsFiner && depthLeft > 0) {
             Unit children[8];
             const uint32_t count = childrenOf(lod, unitIdx, children);
+
+            // Capture the complete frontier, including ready siblings.
+            // A missing-only plug list forgets successful bakes immediately,
+            // so the next phase can trade one sibling for another forever.
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto& c = children[i];
+                if (!runFor(c.lod, c.unitIdx, cache).valid()) continue;
+                const auto a = svo::coarseGroupAnchor(c.unitIdx, c.lod, m_gridX, m_gridY, m_gridZ);
+                if (a.valid) m_dependencies.push_back(svo::makePageKey(a.cx,a.cy,a.cz,c.lod));
+            }
 
             bool split = count > 0;
 

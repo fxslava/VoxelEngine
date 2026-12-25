@@ -478,3 +478,30 @@ TEST(VistaRenderTest, TheEdgeOfTheWorldHasFewerThanEightChildren) {
     EXPECT_LE(render.stats().holes, 8u);
     EXPECT_EQ(render.stats().culledEmpty, 0u);
 }
+
+TEST(VistaRenderTest, CameraRetainsSplitSiblingsAndRegroupsUnderCapacityPressure) {
+    auto render = makeRender(VistaRenderMode::SeamlessResidency);
+    MeshResolution cache;
+    publishAt(cache, 0, 0, 0, 1, blockAt(900));
+    publishAt(cache, 1, 0, 0, 0, blockAt(100));
+    const auto bands = Bands::pinnedTo(0);
+    auto view = viewWith(bands);
+    render.build({root(1,0,0,0)}, cache, view);
+    ASSERT_EQ(render.dependencies().size(),1u);
+    EXPECT_EQ(render.dependencies().front(),makePageKey(1,0,0,0));
+    EXPECT_EQ(render.plugs().size(),7u);
+    EXPECT_EQ(render.stats().holes,0u);
+    EXPECT_EQ(issuedBlocks(render), std::vector<uint32_t>{900u});
+    view.minimumLod = 1;
+    render.build({root(1,0,0,0)}, cache, view);
+    EXPECT_EQ(render.stats().holes,0u);
+    EXPECT_TRUE(render.dependencies().empty());
+    EXPECT_TRUE(render.plugs().empty());
+    EXPECT_EQ(issuedBlocks(render), std::vector<uint32_t>{900u});
+    // A genuinely absent parent is still a hole and gets a camera request.
+    MeshResolution empty;
+    render.build({root(1,0,0,0)}, empty, view);
+    EXPECT_EQ(render.stats().holes,1u);
+    ASSERT_EQ(render.plugs().size(),1u);
+    EXPECT_EQ(render.plugs().front().key,makePageKey(0,0,0,1));
+}

@@ -33,6 +33,7 @@ namespace compute::svo {
 
     void VirtualGeometryManager::setConfig(const VirtualGeometryConfig& config) {
         if (m_config.lodMask != config.lodMask) {
+            m_minimumLod = m_pendingMinimum = 0;
             m_visibleScratch.clear();
             m_vistaRender.clear();
         }
@@ -220,6 +221,7 @@ namespace compute::svo {
         m_ping       = cache;
         m_resolution = resolution;
         m_config     = config;
+        m_minimumLod = m_pendingMinimum = 0;
 
         m_gridX = svo->getGridX();
         m_gridY = svo->getGridY();
@@ -342,6 +344,8 @@ namespace compute::svo {
         m_chunkGeneration.clear();
         m_generationEpoch = ++m_generationCounter;
         m_visibleScratch.clear();
+        m_minimumLod = m_pendingMinimum = 0;
+        m_vista.setLiveLodMask(m_liveLodMask);
         m_vista.resetCoverage();
         m_vistaRender.clear();
         m_hasViewer = false;
@@ -372,7 +376,7 @@ namespace compute::svo {
             m_liveLodMask |= (1u << lod);
         }
 
-        m_vista.setLiveLodMask(m_liveLodMask);
+        m_vista.setLiveLodMask(m_liveLodMask & (~0u << m_minimumLod));
         if (m_hasViewer) m_vista.update(m_viewerX, m_viewerY, m_viewerZ);
     }
 
@@ -584,6 +588,7 @@ namespace compute::svo {
         view.camVoxZ    = camVoxZ;
         view.lodMinDist = lodMinDist;
         view.lodMaxDist = lodMaxDist;
+        view.minimumLod = m_minimumLod;
 
         m_vistaRender.build(m_vista.needed(), *m_resolution, view);
     }
@@ -623,12 +628,14 @@ namespace compute::svo {
         m_stats.feedbackChunks = 0;
         if (m_feedbackEnabled) {
             for (const VisibleUnit& unit : m_visibleScratch) {
-                if (!bakeableAt(unit.lod)) continue;
+                const auto lod = std::max(m_minimumLod, unit.lod);
+                if (!bakeableAt(lod)) continue;
 
                 uint32_t cx = 0, cy = 0, cz = 0;
                 chunkOf(unit.macroIdx, cx, cy, cz);
-
-                const PageKey key = makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, unit.lod);
+                const auto mask = ~(coarseGroupSpan(lod) - 1u);
+                if (lod != unit.lod) { cx &= mask; cy &= mask; cz &= mask; }
+                const PageKey key = makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, lod);
                 if (want(key, distSqTo(cx, cy, cz), false)) ++m_stats.feedbackChunks;
             }
         }
@@ -656,6 +663,11 @@ namespace compute::svo {
             if (want(plug.key, distSqTo(cx, cy, cz), false)) ++m_stats.plugChunks;
         }
 
+        if (m_vistaEnabled) for (const auto key : m_vistaRender.dependencies()) {
+            if (pageKeyLod(key) < m_minimumLod || !bakeableAt(pageKeyLod(key))) continue;
+            if (want(key, distSqTo(pageKeyX(key), pageKeyY(key), pageKeyZ(key)), false))
+                ++m_stats.vistaChunks;
+        }
         m_stats.requestedChunks = static_cast<uint32_t>(m_needed.size());
     }
 
@@ -1142,7 +1154,15 @@ namespace compute::svo {
         chunkOf(macroIdx, cx, cy, cz);
         if (!inGrid((int32_t)cx, (int32_t)cy, (int32_t)cz)) return;
 
-        m_bakedRevisions.erase(makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, lod));
+        const auto key = makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, lod);
+        if (m_vistaEnabled && m_hasViewer && m_neededSeen.count(key)) {
+            for (uint32_t next = lod+1; next < SVO_MAX_LODS; ++next) {
+                if (!bakeableAt(next) || !coarseAt(next)) continue;
+                m_pendingMinimum = std::max(m_pendingMinimum, next);
+                break;
+            }
+        }
+        m_bakedRevisions.erase(key);
         noteJournal(makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, lod),
                     [](BakeJournalEntry& e) { ++e.budgetEvicted; });
     }
@@ -1815,6 +1835,23 @@ namespace compute::svo {
         }
     }
 
+    void VirtualGeometryManager::reconcileMeshPressure() {
+        // The governor already made a fine-first capacity decision. Rebuild
+        // the nested cubes as a partition before the next phase 1, so a
+        // missing fine root always has a coarser enclosing request. Never
+        // render a whole parent over a subset of its children.
+        auto floor = std::max(m_minimumLod, m_pendingMinimum);
+        if (!m_pendingMinimum && floor && m_ping &&
+            uint64_t(m_ping->liveVertices()) * 2 < m_ping->capacityVertices()) floor = 0;
+        m_pendingMinimum = 0;
+        if (floor == m_minimumLod) return;
+        m_minimumLod = floor;
+        m_vistaRender.clear();
+        m_vista.setLiveLodMask(m_liveLodMask & (~0u << floor));
+        if (m_hasViewer) m_vista.update(m_viewerX, m_viewerY, m_viewerZ);
+        LOG_INFO("[VirtualGeometry] Camera mesh coverage floor L{} after capacity reconciliation", floor);
+    }
+
     void VirtualGeometryManager::update() {
         if (!isReady()) return;
 
@@ -1848,6 +1885,7 @@ namespace compute::svo {
                 return;
             }
         }
+        reconcileMeshPressure();
         m_ping->beginFrame();
         if (m_estimateInFlight) {
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Phase 4: finish estimate");

@@ -332,6 +332,8 @@ bool TerrainStore::open(const fs::path& directory, size_t cacheBytes, size_t que
     f.reset();
     if(size!=p->end) fs::resize_file(p->path,p->end,ec);
     if(ec) return false;
+    p->counts.metadataBytes=sizeof(Index)+p->live->columns*(sizeof(Entries)+64)
+        +p->live->pages*sizeof(Location)+p->live->stamps*sizeof(Stamp)+p->history.changes*sizeof(Change);
     m=std::move(p);
     m->worker=std::thread([this]{m->run();});
     return true;

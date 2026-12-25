@@ -1680,6 +1680,8 @@ namespace editor {
             }
 
             {
+                if (frameCount == 30 && !runOptions.switchScene.empty())
+                    scene.beginOpen(runOptions.switchScene);
                 PROFILE_CPU("Scene::resolveAssets");
                 scene.resolveAssets();
             }
@@ -1786,6 +1788,11 @@ namespace editor {
                 renderer.setSimFenceValues(0, signal);
 
                 const auto& mesh = voxelWorld.geometryStats();
+                if (!runOptions.switchScene.empty() && frameCount % 10 == 0)
+                    LOG_INFO("[Switch] frame {} scene {} sceneBudget {} requested {} effective {}",
+                             frameCount, scene.currentPath(),
+                             core::SceneSerializer::voxelSettingsOf(scene.registry()).meshCacheBudgetMB,
+                             mesh.requestedBudgetMB, mesh.effectiveBudgetMB);
                 const bool reducedDetail = mesh.minimumLod || mesh.gpu.minimumLod;
                 if (!runOptions.headless && (FAILED(mesh.allocationResult) || reducedDetail)) {
                     const auto* viewport = ImGui::GetMainViewport();

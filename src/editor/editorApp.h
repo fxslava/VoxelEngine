@@ -36,6 +36,7 @@ namespace editor {
 #endif
 
         std::string startupScene;
+        std::string switchScene;
 
         bool autoPlay = false;
 

@@ -236,6 +236,7 @@ set(SOURCE_COMPUTE_SVO
     # Private authoring LRU and the scene's asynchronous edit provider.
     src/compute/svo/autonomousBrushManager.h src/compute/svo/autonomousBrushManager.cpp
     src/compute/svo/voxelDataProvider.h src/compute/svo/voxelDataProvider.cpp
+    src/compute/svo/terrainStore.cpp
     # The 4x4x4 unit the codec batches in, at every cascade, plus the key that
     # tells one cascade's sectors from another's. Device-free: this is the
     # arithmetic whose failure mode is geometry in a cell nobody authored.

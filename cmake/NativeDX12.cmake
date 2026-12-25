@@ -14,11 +14,12 @@ list(REMOVE_ITEM _native_renderer
     src/renderer/passes/worldPosProbePass.cpp
     src/renderer/passes/pageIdFeedbackPass.cpp)
 file(GLOB _native_compute CONFIGURE_DEPENDS RELATIVE "${CMAKE_SOURCE_DIR}" src/dxcompute/*.cpp)
-list(REMOVE_ITEM _native_compute src/dxcompute/offlineBake.cpp src/dxcompute/authoring.cpp src/dxcompute/density.cpp src/dxcompute/rawLayer.cpp)
+list(REMOVE_ITEM _native_compute src/dxcompute/terrainSampler.cpp src/dxcompute/offlineBake.cpp src/dxcompute/authoring.cpp src/dxcompute/density.cpp src/dxcompute/rawLayer.cpp)
 add_library(voxel_dx12_shared STATIC
     src/editor/editorCamera.cpp
     src/editor/cameraState.cpp
     src/compute/svo/voxelDataProvider.cpp
+    src/compute/svo/terrainStore.cpp
     src/compute/svo/vistaManager.cpp
     src/compute/svo/rockModifier.cpp
     src/compute/svo/sectorSpace.cpp
@@ -35,6 +36,7 @@ target_link_libraries(voxel_dx12_shared PUBLIC engine_core)
 target_compile_definitions(voxel_dx12_shared PUBLIC VOXEL_DX12_ONLY)
 
 add_library(voxel_dx12_density STATIC
+    src/dxcompute/terrainSampler.cpp
     src/dxcompute/authoring.cpp
     src/dxcompute/offlineBake.cpp
     src/compute/streaming/portableVoxelDecoder.cpp
@@ -89,6 +91,8 @@ add_dependencies(EditorApp EditorDx12 deploy_hlsl_EditorApp)
 
 # Host contracts shared with CUDA. These tests run without any CUDA installation.
 add_executable(NativeVoxelTests
+    tests/suites/test_terrain_contract.cpp
+    tests/suites/test_terrain_store.cpp
     tests/dxcompute/editorScene.cpp
     tests/suites/test_dx12_residency.cpp
     tests/suites/test_voxel_data_provider.cpp

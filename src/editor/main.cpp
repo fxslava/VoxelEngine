@@ -162,7 +162,7 @@ namespace {
                 options.captureDir = std::filesystem::absolute(argv[++i]).string();
                 continue;
             }
-            if (flag != L"--scene" && flag != L"--headless" && flag != L"--headless-size" &&
+            if (flag != L"--switch-scene" && flag != L"--scene" && flag != L"--headless" && flag != L"--headless-size" &&
                 flag != L"--headless-camera" && flag != L"--headless-pitch" &&
                 flag != L"--headless-pivot" && flag != L"--exit-after-frame" &&
                 flag != L"--voxelize-layer" && flag != L"--voxelize-after" &&
@@ -172,6 +172,8 @@ namespace {
 #endif
             if (wcscmp(argv[i], L"--exit-after-frame") == 0 && i + 1 < argc) {
                 options.exitAfterFrame = static_cast<uint64_t>(_wtoi64(argv[++i]));
+            } else if (wcscmp(argv[i], L"--switch-scene") == 0 && i + 1 < argc) {
+                options.switchScene = narrow(argv[++i]);
             } else if (wcscmp(argv[i], L"--scene") == 0 && i + 1 < argc) {
                 options.startupScene = narrow(argv[++i]);
             } else if (wcscmp(argv[i], L"--play") == 0) {

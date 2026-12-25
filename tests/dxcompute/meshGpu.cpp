@@ -263,8 +263,10 @@ void run(ID3D12Device* device) {
         transition(smallA.Get(), common, srv);
         transition(smallB.Get(), common, uav);
     };
-    const auto bake = [&](unsigned index, const std::vector<Page>& batch, const std::vector<Page>& survivors) {
-        tiny.record(list.Get(), batch, survivors, index, density.Get(), smallB.Get(), commands.Get(), smallA.Get());
+    const auto bake = [&](unsigned index, const std::vector<Page>& batch, const std::vector<Page>& survivors,
+                          bool reuse = false) {
+        tiny.record(list.Get(), batch, survivors, index, density.Get(), smallB.Get(), commands.Get(),
+                    smallA.Get(), reuse);
         transition(smallB.Get(), uav, read);
         transition(commands.Get(), uav, read);
         list->CopyBufferRegion(history.Get(), index * snapshot, commands.Get(), 0, argsBytes);
@@ -370,6 +372,22 @@ void run(ID3D12Device* device) {
             !static_cast<const D3D12_DRAW_ARGUMENTS*>(data)->VertexCountPerInstance,
             "unfundable root was silently accepted");
     verify(1, 6, 6, 0, 0, {6});
+    history->Unmap(0, &empty);
+    // A stationary survivor list can preserve both completed vertex buffers.
+    // Read back the actual body and all six cap faces after skipping writes.
+    tiny.setCapacity(limit);
+    Page stationary{0,0,0,0,0,127};
+    begin();
+    bake(0, {stationary}, {});
+    bake(1, {}, {stationary});
+    bake(2, {}, {stationary}, true);
+    complete(7);
+    auto* original = verify(0, 24, 24, 0, 0, {24});
+    for (unsigned index : {1u, 2u}) {
+        auto* current = verify(index, 24, 24, 0, 0, {24});
+        require(std::memcmp(original, current, 24 * sizeof(renderer::vertex)) == 0,
+                "stationary vertex or cap changed");
+    }
     history->Unmap(0, &empty);
     std::printf("DX12 mesh exact fit, excess triangle, pressure seams and recovery passed\n");
 }

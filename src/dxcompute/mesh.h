@@ -27,10 +27,13 @@ public:
     // Ordered on one compute queue. The caller fences each upload frame before reuse,
     // supplies unique live slots and owns density, vertex and indirect transitions.
     // prevVertices is a non-pixel SRV. Others are UAVs. Slots are mesh handles.
+    // verticesUnchanged requires the same initialized destination layout,
+    // including the transient caps, with no density writes since its last use.
     void record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batch,
                 const std::vector<Page>& survivors, unsigned frameIndex,
                 ID3D12Resource* density, ID3D12Resource* vertices,
-                ID3D12Resource* commands, ID3D12Resource* prevVertices);
+                ID3D12Resource* commands, ID3D12Resource* prevVertices,
+                bool verticesUnchanged = false);
 
     // Diagnostic only. Read a completed frame slot before recording its next use.
     MeshStats stats(unsigned frameIndex) const;

@@ -114,9 +114,11 @@ void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, u
 void Mesh::record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batch,
                   const std::vector<Page>& survivors, unsigned frameIndex,
                   ID3D12Resource* density, ID3D12Resource* vertices,
-                  ID3D12Resource* commands, ID3D12Resource* prevVertices) {
+                  ID3D12Resource* commands, ID3D12Resource* prevVertices,
+                bool verticesUnchanged) {
     const auto count = batch.size() + survivors.size();
-    if (count > slots_ || batch.size() > batchLimit_ || frameIndex >= Frames || prevVertices == vertices)
+    if (count > slots_ || batch.size() > batchLimit_ || frameIndex >= Frames ||
+        prevVertices == vertices || (verticesUnchanged && !batch.empty()))
         throw std::invalid_argument("Invalid DX12 mesh frame");
     auto* const pages = pages_[frameIndex].Get();
     void* mapped = nullptr;
@@ -174,8 +176,10 @@ void Mesh::record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batc
     list->ResourceBarrier(2, published);
     // Head and tail are disjoint by construction. Neither dispatch waits for the other.
     if (incoming) dispatch(Emit, Blocks, incoming);
-    if (count) dispatch(EmitCaps, static_cast<unsigned>(count), 1);
-    if (!survivors.empty()) dispatch(CopySurvivors, static_cast<unsigned>(survivors.size()), 1);
+    if (!verticesUnchanged) {
+        if (count) dispatch(EmitCaps, static_cast<unsigned>(count), 1);
+        if (!survivors.empty()) dispatch(CopySurvivors, static_cast<unsigned>(survivors.size()), 1);
+    }
 
     // Copy diagnostics to the frame's readback slot without a CPU or queue wait.
     D3D12_RESOURCE_BARRIER copy{};

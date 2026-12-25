@@ -71,7 +71,8 @@ namespace dxcompute {
         Microsoft::WRL::ComPtr<ID3D12Fence> ready_;
         std::vector<compute::svo::NeededChunk> wanted_;
         std::unordered_set<Key> visible_;
-        std::vector<Page> batch_, survivors_;
+        std::vector<Page> batch_, survivors_, stableLayout_;
+        unsigned stableFrames_ = 0;
         void initializeResources(rhi::graphicsDevice&);
         HRESULT tryAllocateMesh(unsigned budgetMB);
         void configureMesh();

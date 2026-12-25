@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstring>
 
 namespace dxcompute {
 using namespace compute::svo;
@@ -139,6 +140,7 @@ void VirtualGeometryManager::configureMesh() {
 
 void VirtualGeometryManager::invalidateMesh() {
     firstFrame_ = tick_ + 1;
+    stableFrames_ = 0;
     minimumLod_ = stats_.minimumLod = 0;
     stats_.gpuFrame = 0;
     stats_.gpu = {};
@@ -398,6 +400,22 @@ void VirtualGeometryManager::meshOperations(const Ops& ops) {
         return a.lod != b.lod ? a.lod > b.lod : a.slot < b.slot;
     });
 
+    // Only skip vertex writes once BOTH ping-pong buffers have the exact
+    // same ordered, survivor-only layout. Any bake (including a refresh),
+    // pool change or visibility/cap change restarts the two-frame warmup.
+    // Page is the packed six-word shader record. Compare all of it.
+    static_assert(sizeof(Page) == 6 * sizeof(unsigned));
+    const bool unchanged = batch_.empty() && !survivors_.empty() && stableFrames_ &&
+        stableLayout_.size() == survivors_.size() &&
+        std::memcmp(stableLayout_.data(), survivors_.data(), survivors_.size() * sizeof(Page)) == 0;
+    const bool reuse = unchanged && stableFrames_ == Frames &&
+        stats_.gpuFrame == f.fence && !stats_.gpu.minimumLod;
+    if (!batch_.empty() || survivors_.empty()) stableFrames_ = 0;
+    else if (!unchanged) {
+        stableLayout_ = survivors_;
+        stableFrames_ = 1;
+    } else if (stableFrames_ < Frames) ++stableFrames_;
+
     list_.reset(front_);
     auto* cmd = list_.getGraphicsCommandList();
     // Buffers decay to COMMON between submissions. The previous vertex
@@ -408,7 +426,7 @@ void VirtualGeometryManager::meshOperations(const Ops& ops) {
     list_.transitionBarrier(&vertices,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     source_.record(cmd, batch_, front_, pool_.getNative());
     mesh_.record(cmd,batch_,survivors_,front_,pool_.getNative(),vertices.getNative(),
-                 f.commands.getNative(),vertices_[1-front_].getNative());
+                 f.commands.getNative(),vertices_[1-front_].getNative(),reuse);
     list_.transitionBarrier(&vertices,D3D12_RESOURCE_STATE_COMMON);
     list_.transitionBarrier(&f.commands,D3D12_RESOURCE_STATE_COMMON);
     DX_CHECK(cmd->Close());

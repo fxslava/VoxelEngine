@@ -1,0 +1,194 @@
+#include "compute/svo/terrainAuthoring.h"
+#include <gtest/gtest.h>
+#include <chrono>
+#include <cstring>
+#include <limits>
+
+namespace {
+using namespace compute::svo;
+namespace fs = std::filesystem;
+class TerrainHeightTest : public testing::Test {
+protected:
+    TerrainStore store;
+    TerrainProgress progress;
+    VoxelEditGrid grid{4,5,3,-32,-32,-32,1};
+    fs::path directory;
+    TerrainStroke stroke;
+    void SetUp() override {
+        directory=fs::temp_directory_path()/("vta-sculpt-"+std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+        ASSERT_TRUE(fs::create_directory(directory));
+        ASSERT_TRUE(store.open(directory,4096,1));
+        ASSERT_TRUE(store.bindGrid(grid));
+        stroke.dabs.emplace_back();
+    }
+    void TearDown() override {
+        store.close();
+        std::error_code ec;
+        fs::remove_all(directory,ec);
+    }
+    void patch(float h, uint64_t layer=1, float bottom=-10) {
+        TerrainImport source;
+        source.layer=layer;
+        source.x=source.z=-32;
+        source.extentX=127;
+        source.extentZ=95;
+        source.bottom=bottom;
+        ASSERT_TRUE(importTerrain(store,source,progress,[h](float,float,float& v) {
+            v=h; return true;
+        })) << progress.message;
+    }
+    float sample(int x,int z,uint32_t lod=0,uint64_t layer=1) {
+        const int u=(x+32)>>lod,v=(z+32)>>lod;
+        TerrainPage page;
+        EXPECT_EQ(store.lookup(layer,TerrainKind::Height,{lod,u>>5,0,v>>5},page),VoxelRead::Ready);
+        if (page.bytes.size()!=4096) return TerrainHole;
+        float h;
+        std::memcpy(&h,page.bytes.data()+4*((u&31)+32*(v&31)),4);
+        return h;
+    }
+};
+
+TEST_F(TerrainHeightTest, VerticalCrossingReversibleAcrossColdRestartWithoutReplacingNeighborOrTunnel) {
+    patch(28);
+    patch(81,2,60);
+    auto tx=store.begin();
+    ASSERT_NE(tx,nullptr);
+    TerrainPage cave;
+    cave.desc={3,{0,1,1,1},1,2,TerrainKind::Voxel,TerrainOp::Subtract};
+    cave.bytes.resize(65536,255);
+    ASSERT_TRUE(tx->put(cave));
+    ASSERT_TRUE(tx->commit());
+    const auto revision=store.generation();
+    const VoxelChunkKey gained{0,1,2,1};
+    ASSERT_TRUE(store.occupied(gained)); // The stacked tile already owns Y2.
+    TerrainStack before;
+    ASSERT_EQ(store.read(gained,before,true),VoxelRead::Ready);
+    ASSERT_EQ(before.size(),1u);
+    EXPECT_EQ(before.front()->desc.layer,2u);
+    auto& d=stroke.dabs.front();
+    d.center={0,28,0}; d.strength=4; d.radius=5; d.hardness=1;
+    stroke.dabs.push_back(d);
+    ASSERT_TRUE(sculptHeight(store,stroke,progress)) << progress.message;
+    EXPECT_EQ(progress.finePages,4u);
+    EXPECT_EQ(progress.ancestors,10u);
+    EXPECT_EQ(store.generation(),revision+1);
+    EXPECT_EQ(sample(-1,-1),36);
+    EXPECT_EQ(sample(0,0),36);
+    EXPECT_EQ(sample(0,0,1),36);
+    EXPECT_EQ(sample(6,0),28);
+    EXPECT_EQ(sample(0,0,0,2),81);
+    EXPECT_GT(store.revision(gained),revision);
+    TerrainStack after;
+    ASSERT_EQ(store.read(gained,after,true),VoxelRead::Ready);
+    EXPECT_EQ(after.size(),2u);
+    EXPECT_EQ(store.stats().ramBytes,0u);
+    const auto root=sample(0,0,10);
+    EXPECT_GT(root,28);
+    store.close();
+    ASSERT_TRUE(store.open(directory,4096,1));
+    ASSERT_TRUE(store.undo());
+    EXPECT_EQ(sample(0,0),28);
+    EXPECT_EQ(sample(0,0,10),28);
+    ASSERT_EQ(store.read(gained,after,true),VoxelRead::Ready);
+    ASSERT_EQ(after.size(),1u);
+    EXPECT_EQ(after[0]->desc.layer,2u);
+    ASSERT_TRUE(store.redo());
+    EXPECT_EQ(sample(0,0,10),root);
+    TerrainPage tunnel;
+    ASSERT_EQ(store.lookup(3,TerrainKind::Voxel,cave.desc.key,tunnel),VoxelRead::Ready);
+    EXPECT_EQ(tunnel.bytes,cave.bytes);
+}
+
+TEST_F(TerrainHeightTest, SeamSmoothingUsesSameOriginalImpulseOnAllFourFaces) {
+    patch(10);
+    TerrainDab impulse;
+    impulse.center={-1,10,-1};
+    impulse.radius=.5f;
+    impulse.strength=6;
+    auto smooth=impulse;
+    smooth.radius=4;
+    smooth.hardness=1;
+    smooth.strength=1;
+    smooth.tool=TerrainTool::Smooth;
+    stroke.dabs={impulse,smooth};
+    ASSERT_TRUE(sculptHeight(store,stroke,progress)) << progress.message;
+    EXPECT_EQ(sample(-1,-1),12);
+    EXPECT_EQ(sample(-2,-1),11);
+    EXPECT_EQ(sample(-1,-2),11);
+    EXPECT_EQ(sample(0,-1),11);
+    EXPECT_EQ(sample(-1,0),11);
+    EXPECT_EQ(sample(0,0),10);
+    EXPECT_EQ(sample(-1,-1,1),11);
+    EXPECT_EQ(sample(0,-1,1),10.25f);
+    EXPECT_EQ(sample(-1,0,1),10.25f);
+    EXPECT_EQ(sample(0,0,1),10);
+}
+
+TEST_F(TerrainHeightTest, ToolTargetsShapeInversionAndDeterministicNoise) {
+    patch(9.25f);
+    auto& d=stroke.dabs.front();
+    d.center={0,12,0}; d.radius=4; d.strength=1; d.hardness=1;
+    auto apply=[&](TerrainTool tool) {
+        d.tool=tool;
+        EXPECT_TRUE(sculptHeight(store,stroke,progress)) << progress.message;
+        return sample(0,0);
+    };
+    EXPECT_EQ(apply(TerrainTool::Lower),8.25f);
+    EXPECT_EQ(sample(3,3),9.25f);
+    d.square=true;
+    d.invert=true;
+    EXPECT_EQ(apply(TerrainTool::Lower),9.25f);
+    EXPECT_EQ(sample(3,3),10.25f);
+    d.invert=false;
+    d.reference=5.75f;
+    EXPECT_EQ(apply(TerrainTool::Flatten),5.75f);
+    EXPECT_EQ(apply(TerrainTool::Level),12);
+    d.reference=0; d.frequency=5;
+    EXPECT_EQ(apply(TerrainTool::Terrace),10);
+    EXPECT_EQ(apply(TerrainTool::Stamp),11);
+    EXPECT_FLOAT_EQ(sample(2,0),10.5f);
+    EXPECT_EQ(sample(4,0),10);
+    const auto noise=apply(TerrainTool::Noise);
+    EXPECT_NE(noise,11);
+    ASSERT_TRUE(store.undo());
+    EXPECT_EQ(apply(TerrainTool::Noise),noise);
+}
+
+TEST_F(TerrainHeightTest, InvalidSecondDabAndCancellationNeverPublishPartialStroke) {
+    patch(10);
+    const auto old=store.stats();
+    const auto generation=store.generation();
+    stroke.dabs.emplace_back();
+    stroke.dabs.back().center.x=500;
+    EXPECT_FALSE(sculptHeight(store,stroke,progress));
+    EXPECT_EQ(store.stats().diskBytes,old.diskBytes);
+    stroke.dabs.pop_back();
+    progress.cancel=true;
+    EXPECT_FALSE(sculptHeight(store,stroke,progress));
+    progress.cancel=false;
+    stroke.dabs[0].strength=std::numeric_limits<float>::quiet_NaN();
+    EXPECT_FALSE(sculptHeight(store,stroke,progress));
+    EXPECT_EQ(store.generation(),generation);
+    EXPECT_EQ(sample(0,0),10);
+}
+
+TEST_F(TerrainHeightTest, LargerThanCacheTouchesOneJournalGenerationAndUniqueParents) {
+    patch(10);
+    auto& d=stroke.dabs[0];
+    d.center={30,10,10}; d.radius=100; d.hardness=1;
+    d.strength=1;
+    stroke.dabs.resize(20,d);
+    ASSERT_TRUE(sculptHeight(store,stroke,progress)) << progress.message;
+    EXPECT_EQ(store.generation(),2u);
+    EXPECT_EQ(progress.finePages,12u);
+    EXPECT_EQ(progress.ancestors,13u);
+    EXPECT_EQ(sample(-32,-32),30);
+    EXPECT_EQ(sample(95,63),30);
+    EXPECT_EQ(sample(0,0,10),30);
+    EXPECT_LT(progress.scratchPeak,20*1024u);
+    EXPECT_EQ(store.stats().ramBytes,0u);
+    ASSERT_TRUE(store.undo());
+    EXPECT_EQ(sample(0,0,10),10);
+}
+} // namespace

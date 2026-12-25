@@ -44,6 +44,31 @@ namespace {
         static bool exists(entt::entity entity) { return entity != entt::null; }
     };
 
+    TEST_F(EditorUndoTest, FreshOperandInheritsOperatorFrameWhileDraggedOperandKeepsWorldPose) {
+        using Command = editor::ReparentCsgNodeCommand;
+        const auto group = scene.instantiateCsgOperator(core::VoxelBlendMode::Subtract, "Cut", {40, 0, 0});
+        const auto fresh = scene.instantiateCsgPrimitive(core::VoxelPrimitiveKind::Box, "Solid", {});
+        const auto moved = scene.instantiateCsgPrimitive(core::VoxelPrimitiveKind::Sphere, "Cutter", {42, 0, 0});
+        const auto parent = scene.uuidOf(group);
+        auto created = Command::capture(scene, scene.uuidOf(fresh), parent, 0, Command::Placement::KeepLocal);
+        ASSERT_NE(created, nullptr);
+        history.push(std::move(created), false);
+        EXPECT_FLOAT_EQ(transformOf(fresh).position.x, 0.0f);
+
+        auto dragged = Command::capture(scene, scene.uuidOf(moved), parent, 1);
+        ASSERT_NE(dragged, nullptr);
+        history.push(std::move(dragged), false);
+        EXPECT_FLOAT_EQ(transformOf(moved).position.x, 2.0f);
+        ASSERT_TRUE(history.undo(ctx));
+        EXPECT_FLOAT_EQ(transformOf(moved).position.x, 42.0f);
+        ASSERT_TRUE(history.undo(ctx));
+        EXPECT_EQ(scene.registry().get<core::VoxelOperatorComponent>(group).operandA, 0u);
+        ASSERT_TRUE(history.redo(ctx));
+        ASSERT_TRUE(history.redo(ctx));
+        EXPECT_FLOAT_EQ(transformOf(fresh).position.x, 0.0f);
+        EXPECT_FLOAT_EQ(transformOf(moved).position.x, 2.0f);
+    }
+
     TEST_F(EditorUndoTest, UndoRestoresATransformAndRedoReappliesIt) {
         const entt::entity rock = scene.instantiateRock("Rock", XMFLOAT3{ 10.0f, 0.0f, 0.0f });
         const uint64_t id = scene.uuidOf(rock);

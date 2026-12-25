@@ -305,6 +305,36 @@ namespace {
         EXPECT_EQ(readback, a);
     }
 
+    TEST_F(VoxelProviderTest, FailedCompactionStopsAppendsButRetainsReadsAndSaveAs) {
+        ASSERT_TRUE(store.open(directory, 1, 1));
+        const auto blocked = directory / "edits.vxd.compact";
+        ASSERT_TRUE(fs::create_directories(blocked / "block"));
+        unsigned accepted = 0;
+        for (; accepted < 80; ++accepted) {
+            a.fill(uint8_t(accepted));
+            if (!store.commitBlocking(fine, a.data())) break;
+            store.flush(); // lifecycle barriers must enforce the same bound
+        }
+        EXPECT_GT(accepted, 0u);
+        EXPECT_LT(accepted, 40u);
+        ASSERT_GT(store.stats().compactionErrors, 0u);
+        const auto size = fs::file_size(directory / "edits.vxd");
+        EXPECT_FALSE(store.commitBlocking(parent, b.data()));
+        EXPECT_EQ(fs::file_size(directory / "edits.vxd"), size);
+        ASSERT_EQ(store.readBlocking(fine, readback.data()), VoxelRead::Ready);
+        EXPECT_EQ(readback.front(), accepted - 1);
+        ASSERT_TRUE(store.saveTo(directory / "alternate"));
+        ASSERT_TRUE(fs::remove(blocked / "block"));
+        ASSERT_TRUE(fs::remove(blocked));
+        ASSERT_TRUE(store.compact());
+        ASSERT_TRUE(store.commitBlocking(parent, b.data()));
+        ASSERT_TRUE(store.close());
+        ASSERT_TRUE(store.open(directory / "alternate"));
+        ASSERT_EQ(store.readBlocking(fine, readback.data()), VoxelRead::Ready);
+        EXPECT_EQ(readback.front(), accepted - 1);
+        EXPECT_FALSE(store.contains(parent));
+    }
+
     TEST_F(VoxelProviderTest, ImmutableSnapshotRejectsTornTailAndCorruptPayload) {
         ASSERT_TRUE(store.open(directory));
         ASSERT_TRUE(store.commit(fine, a.data()));

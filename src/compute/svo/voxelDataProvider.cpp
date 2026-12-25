@@ -275,7 +275,12 @@ namespace compute::svo {
         size_t capacity = 0, depth = 0, keyLimit = 0;
         uint64_t version = 0, tick = 0, end = 0;
         uint64_t recovered = 0, session = 0, saved = 0;
-        bool compacting = false, compactPending = false;
+        bool compacting = false, compactPending = false, compactFailed = false;
+
+        bool needsCompaction() const {
+            constexpr uint64_t compactSlack = 32 * sizeof(Page);
+            return end > 2 * index.size() * sizeof(Page) + compactSlack;
+        }
         static inline std::mutex recoveryMutex;
         static inline std::vector<std::unique_ptr<Impl>> recoveries;
         bool active = false, barrier = false, writeError = false;
@@ -316,7 +321,7 @@ namespace compute::svo {
 
         enum class Admission { Accepted, Retry, Rejected };
         Admission publish(const VoxelEdit* edits, size_t count, bool check) {
-            if (!active || writeError || !edits || !count || count > capacity || count > depth
+            if (!active || writeError || compactFailed || !edits || !count || count > capacity || count > depth
                 || version == UINT64_MAX) return Admission::Rejected;
             if (barrier || compactPending || stats.queueDepth + count > depth) return Admission::Retry;
             size_t added = 0, newKeys = 0;
@@ -406,7 +411,13 @@ namespace compute::svo {
                 index.swap(replacement);
                 end = position;
                 ++stats.compactions;
-            } else ++stats.compactionErrors;
+                compactFailed = false;
+            } else {
+                ++stats.compactionErrors;
+                // Keep serving reads and Save As. More appends could otherwise
+                // grow the journal indefinitely on a failed replacement.
+                compactFailed = needsCompaction();
+            }
             return ok;
         }
 
@@ -463,10 +474,10 @@ namespace compute::svo {
                 }
                 stats.queueDepth -= job.changes.size();
                 jobs.pop_front();
-                constexpr uint64_t compactSlack = 32 * sizeof(Page);
+
                 // Stop admitting new work while existing jobs drain. Otherwise an
                 // uninterrupted stroke can prevent an idle-only compaction forever.
-                compactPending = !barrier && end > 2 * index.size() * sizeof(Page) + compactSlack;
+                compactPending = !barrier && !compactFailed && needsCompaction();
                 if (compactPending && jobs.empty()) {
                     compactPending = false;
                     compacting = barrier = true;
@@ -477,13 +488,16 @@ namespace compute::svo {
             }
         }
 
-        bool drain(std::unique_lock<std::mutex>& lock) {
+        bool drain(std::unique_lock<std::mutex>& lock, bool autoCompact = true) {
             cv.wait(lock, [&]{ return !compacting; });
             barrier = true;
             compactPending = false;
             writeError = false; // retry the same retained write after a prior failure
             cv.notify_all();
             cv.wait(lock, [&]{ return jobs.empty() || writeError; });
+            // A flush after every commit can keep the worker under a barrier
+            // continuously. Enforce the same limit on that path as well.
+            if (autoCompact && !writeError && needsCompaction()) rewrite(lock);
             return !writeError;
         }
 
@@ -568,6 +582,7 @@ namespace compute::svo {
         m->capacity = ramChunks;
         m->depth = queueDepth;
         m->keyLimit = maxKeys;
+        m->compactFailed = false;
         m->stats = {};
         m->active = true;
         ++m->session;
@@ -613,7 +628,7 @@ namespace compute::svo {
         std::lock_guard lifecycle(m->lifecycle);
         std::unique_lock lock(m->mutex);
         if (!m->active) return true;
-        bool ok = m->drain(lock);
+        bool ok = m->drain(lock) && !m->compactFailed;
         m->resume();
         return ok;
     }
@@ -643,7 +658,7 @@ namespace compute::svo {
         std::lock_guard lifecycle(m->lifecycle);
         std::unique_lock lock(m->mutex);
         if (!m->active) return false;
-        const bool ok = m->drain(lock) && m->rewrite(lock);
+        const bool ok = m->drain(lock, false) && m->rewrite(lock);
         m->resume();
         return ok;
     }

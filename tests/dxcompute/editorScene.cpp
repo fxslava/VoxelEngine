@@ -1,4 +1,5 @@
 #include "dxcompute/density.h"
+#include "compute/svo/terrainAuthoring.h"
 #include "editor/editorScene.h"
 #include "editor/sceneEdits.h"
 #include "scene/sceneSerializer.h"
@@ -39,6 +40,48 @@ namespace {
             return false;
         }
     };
+
+    TEST_F(ProceduralEditor, VirtualHeightOnlyRoundTripAndCorruption) {
+        using namespace compute::svo;
+        namespace fs = std::filesystem;
+        scene.clear();
+        core::GlobalVoxelSettings settings{};
+        settings.worldMin = {-128,-64,-128};
+        settings.worldMax = {128,64,128};
+        settings.gridX = settings.gridZ = 8;
+        settings.gridY = 4;
+        core::SceneSerializer::setVoxelSettings(scene.registry(), settings);
+        auto session = editor::editsOf(scene.registry());
+        ASSERT_TRUE(editor::bindEditGrid(session,settings));
+        TerrainImport options;
+        options.x = options.z = -16;
+        options.extentX = options.extentZ = 31;
+        options.bottom = -32;
+        TerrainProgress report;
+        ASSERT_TRUE(importTerrain(session->terrain(), options, report, [](float x,float z,float& h) {
+            h = 12.f + .05f*x - .1f*z;
+            return true;
+        })) << report.message;
+        EXPECT_EQ(session->stats().residentChunks,0);
+        ASSERT_TRUE(scene.saveToFile(path)) << scene.diagnostic();
+        ASSERT_TRUE(scene.loadFromFile(path)) << scene.diagnostic();
+        auto clone = editor::editsOf(scene.registry());
+        ASSERT_NE(clone,session);
+        EXPECT_EQ(clone->terrain().stats().ramBytes,0);
+        EXPECT_EQ(clone->terrain().generation(),1);
+        TerrainPage page;
+        ASSERT_EQ(clone->terrain().lookup(1,TerrainKind::Height,{0,4,0,4},page),VoxelRead::Ready);
+        float height;
+        std::memcpy(&height,page.bytes.data(),4);
+        EXPECT_FLOAT_EQ(height,12);
+        ASSERT_TRUE(clone->terrain().undo());
+        EXPECT_FALSE(clone->terrain().occupied({0,4,2,4}));
+        ASSERT_TRUE(clone->terrain().redo());
+        EXPECT_TRUE(clone->terrain().occupied({0,4,2,4}));
+        fs::resize_file(editor::editDirectory(path)/"terrain.vta",123);
+        ASSERT_FALSE(scene.loadFromFile(path));
+        EXPECT_EQ(editor::editsOf(scene.registry()),clone);
+    }
 
     TEST_F(ProceduralEditor, FocusResolvesParentTransformAndCutterBounds) {
         const auto op = scene.instantiateCsgOperator(core::VoxelBlendMode::Subtract, "Cut", {10, 0, 0});

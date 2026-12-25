@@ -20,6 +20,7 @@ add_library(voxel_dx12_shared STATIC
     src/editor/cameraState.cpp
     src/compute/svo/voxelDataProvider.cpp
     src/compute/svo/terrainStore.cpp
+    src/compute/svo/terrainImport.cpp
     src/compute/svo/vistaManager.cpp
     src/compute/svo/rockModifier.cpp
     src/compute/svo/sectorSpace.cpp
@@ -92,6 +93,7 @@ add_dependencies(EditorApp EditorDx12 deploy_hlsl_EditorApp)
 # Host contracts shared with CUDA. These tests run without any CUDA installation.
 add_executable(NativeVoxelTests
     tests/suites/test_terrain_contract.cpp
+    tests/suites/test_terrain_import.cpp
     tests/suites/test_terrain_store.cpp
     tests/dxcompute/editorScene.cpp
     tests/suites/test_dx12_residency.cpp

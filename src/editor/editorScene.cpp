@@ -452,6 +452,10 @@ namespace editor {
     }
 
     void EditorScene::clear() {
+        if (fileBusy() || (prepareEdits && !prepareEdits())) {
+            message = "Finish pending file or brush work before creating a scene.";
+            return;
+        }
         ++editSerial;
         message.clear();
         world = entt::registry{};
@@ -816,8 +820,22 @@ namespace editor {
                 message = "Open cancelled because the current scene changed during loading.";
                 return false;
             }
+            auto previous = std::move(world);
+            const auto priorSelection = selected;
+            const auto priorPath = scenePath;
+            const auto priorSerial = editSerial;
+            const auto priorDirty = dirty;
             world = std::move(*result.loaded);
-            finishLoad(result.path);
+            try {
+                finishLoad(result.path);
+            } catch (...) {
+                world = std::move(previous);
+                selected = priorSelection;
+                scenePath = priorPath;
+                editSerial = priorSerial;
+                dirty = priorDirty;
+                throw;
+            }
             return true;
         }
         scenePath = result.path;

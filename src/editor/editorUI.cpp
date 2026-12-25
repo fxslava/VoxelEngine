@@ -594,6 +594,7 @@ namespace editor {
         }
 
         scene->clear();
+        if (!scene->diagnostic().empty()) return;
 
         if (undo) undo->clear();
 

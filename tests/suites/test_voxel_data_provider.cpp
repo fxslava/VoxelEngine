@@ -233,6 +233,11 @@ namespace {
             a.fill(uint8_t(i));
             ASSERT_TRUE(store.commitBlocking(fine, a.data()));
         }
+        // The entire stroke never waited for idle or requested compaction.
+        // The worker must have made room without unbounded journal growth.
+        ASSERT_TRUE(store.flush());
+        EXPECT_GE(store.stats().compactions, 1u);
+        EXPECT_LT(store.stats().journalBytes, 40 * a.size());
         const auto old = store.generation();
         ASSERT_TRUE(store.commitBlocking(parent, b.data()));
         ASSERT_FALSE(store.saveTo(directory / "old", old));
@@ -265,5 +270,33 @@ namespace {
         EXPECT_FALSE(store.openSnapshot(directory, directory / "bad"));
         fs::resize_file(file, fs::file_size(file) - 1);
         EXPECT_FALSE(store.openSnapshot(directory, directory / "torn"));
+    }
+
+    TEST_F(VoxelProviderTest, BothMediaFailuresRetainDirtyRamForExplicitRecovery) {
+        const auto working = directory / "session";
+        const auto journal = working / "edits.vxd";
+        const auto held = directory / "temporarily-unavailable";
+        const auto prior = VoxelDataProvider::pendingRecoveries();
+        {
+            VoxelDataProvider unavailable;
+            ASSERT_TRUE(unavailable.open(working, 1, 1));
+            ASSERT_TRUE(unavailable.commitBlocking(fine, a.data()));
+            ASSERT_TRUE(unavailable.flush());
+            fs::rename(journal, held);
+            ASSERT_TRUE(unavailable.commitBlocking(parent, b.data()));
+            ASSERT_FALSE(unavailable.close());
+            // With a one-slot cache the first page now only lives on the
+            // unavailable disk. Even a complete emergency snapshot must fail.
+        }
+        EXPECT_EQ(VoxelDataProvider::pendingRecoveries(), prior + 1);
+        fs::rename(held, journal);
+        const auto target = directory / "recovery";
+        ASSERT_EQ(VoxelDataProvider::retryRecoveries(target), 1u);
+        EXPECT_EQ(VoxelDataProvider::pendingRecoveries(), prior);
+        ASSERT_TRUE(store.open(fs::directory_iterator(target)->path()));
+        ASSERT_EQ(store.readBlocking(fine, readback.data()), VoxelRead::Ready);
+        EXPECT_EQ(readback, a);
+        ASSERT_EQ(store.readBlocking(parent, readback.data()), VoxelRead::Ready);
+        EXPECT_EQ(readback, b);
     }
 }

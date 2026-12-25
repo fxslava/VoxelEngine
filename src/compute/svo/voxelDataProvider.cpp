@@ -236,7 +236,7 @@ namespace compute::svo {
         size_t capacity = 0, depth = 0, keyLimit = 0;
         uint64_t version = 0, tick = 0, end = 0;
         uint64_t recovered = 0, session = 0, saved = 0;
-        bool compacting = false;
+        bool compacting = false, compactPending = false;
         static inline std::mutex recoveryMutex;
         static inline std::vector<std::unique_ptr<Impl>> recoveries;
         bool active = false, barrier = false, writeError = false;
@@ -278,7 +278,7 @@ namespace compute::svo {
         Admission publish(const VoxelEdit* edits, size_t count, bool check) {
             if (!active || writeError || !edits || !count || count > capacity || count > depth
                 || version == UINT64_MAX) return Admission::Rejected;
-            if (barrier || stats.queueDepth + count > depth) return Admission::Retry;
+            if (barrier || compactPending || stats.queueDepth + count > depth) return Admission::Retry;
             size_t added = 0, newKeys = 0;
             for (size_t i = 0; i < count; ++i) {
                 const auto& e = edits[i];
@@ -329,7 +329,7 @@ namespace compute::svo {
                 return VoxelRead::Ready;
             }
             if (loc.failed || writeError) return VoxelRead::Failed;
-            if (!loc.pending && !barrier && stats.queueDepth < depth) {
+            if (!loc.pending && !barrier && !compactPending && stats.queueDepth < depth) {
                 loc.pending = true;
                 enqueue({false, {{key, {}, loc}}});
             }
@@ -424,7 +424,11 @@ namespace compute::svo {
                 stats.queueDepth -= job.changes.size();
                 jobs.pop_front();
                 constexpr uint64_t compactSlack = 32 * sizeof(Page);
-                if (jobs.empty() && !barrier && end > 2 * index.size() * sizeof(Page) + compactSlack) {
+                // Stop admitting new work while existing jobs drain. Otherwise an
+                // uninterrupted stroke can prevent an idle-only compaction forever.
+                compactPending = !barrier && end > 2 * index.size() * sizeof(Page) + compactSlack;
+                if (compactPending && jobs.empty()) {
+                    compactPending = false;
                     compacting = barrier = true;
                     rewrite(lock);
                     compacting = barrier = false;
@@ -436,6 +440,7 @@ namespace compute::svo {
         bool drain(std::unique_lock<std::mutex>& lock) {
             cv.wait(lock, [&]{ return !compacting; });
             barrier = true;
+            compactPending = false;
             writeError = false; // retry the same retained write after a prior failure
             cv.notify_all();
             cv.wait(lock, [&]{ return jobs.empty() || writeError; });
@@ -458,9 +463,13 @@ namespace compute::svo {
         std::error_code ec;
         const auto recovery = fs::temp_directory_path(ec)
             / ("voxel-recovery-" + std::to_string(Clock::now().time_since_epoch().count()));
-        if (!ec && fs::create_directory(recovery, ec) && saveTo(recovery) && close()) {
-            std::fprintf(stderr, "Recovered unsaved voxel edits in %s\n", recovery.string().c_str());
-            return;
+        if (!ec && fs::create_directory(recovery, ec)) {
+            if (saveTo(recovery) && close()) {
+                std::fprintf(stderr, "Recovered unsaved voxel edits in %s\n", recovery.string().c_str());
+                return;
+            }
+            fs::remove(recovery / "edits.vxd.saving", ec);
+            fs::remove(recovery, ec);
         }
 
         std::fputs("Voxel journal unavailable. Retained unsaved pages for retryRecoveries.\n", stderr);
@@ -470,6 +479,7 @@ namespace compute::svo {
             m->cv.notify_all();
         }
         m->worker.join();
+        m->jobs.clear(); // only the latest dirty versions need retention
         std::lock_guard recoveryLock(Impl::recoveryMutex);
         Impl::recoveries.push_back(std::move(m));
     }
@@ -558,7 +568,12 @@ namespace compute::svo {
 
         const bool drained = m->drain(lock);
         lock.unlock();
-        const bool ok = snapshot(m->path, directory / journalName, m->index, m->cache, drained);
+        bool ok = false;
+        try {
+            ok = snapshot(m->path, directory / journalName, m->index, m->cache, drained);
+        } catch (...) {
+            // Always release the admission barrier, including exceptional I/O failures.
+        }
         lock.lock();
         if (ok && !drained && expectedRevision == UINT64_MAX) m->recovered = m->version;
         m->resume();

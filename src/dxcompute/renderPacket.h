@@ -1,10 +1,17 @@
 #pragma once
 #include "compute/svo/svoWorldConfig.h"
 #include "rhi/resources/gpuResource.h"
+#include "core/pageIdFeedback.h"
 #include <vector>
 
 namespace compute::render {
-    // The DX12 build publishes an immutable draw packet to the hybrid pipeline.
+    struct PageFeedbackBands {
+        DirectX::XMFLOAT3 cameraPos{};
+        float lodMaxWorld[svo::SVO_MAX_LODS]{};
+        uint32_t coarseCascadeMask = (1u << svo::SVO_MAX_LODS) - 1u;
+    };
+    // The draw packet is read-only to the pipeline. Returned IDs are
+    // observations for the next camera sweep and never refer to GPU slots.
     class VoxelRenderManager {
     public:
         struct Range { unsigned lod, first, count; };
@@ -23,8 +30,33 @@ namespace compute::render {
         void setMeshDebugMode(unsigned mode) { debugMode_ = mode; }
         unsigned meshDebugMode() const { return debugMode_; }
         bool isDataReady() const { return commands && !ranges.empty(); }
+        const auto& getWorldConfig() const { return world; }
+        void resetFeedback() { ++epoch_; ids_.clear(); }
+        uint64_t feedbackEpoch() const { return epoch_; }
+        bool wantsPageVisibility() const { return feedback_; }
+        void enableFeedback(bool on) {
+            if (on != feedback_) { feedback_ = on; resetFeedback(); }
+        }
+        void setFeedbackEye(DirectX::XMFLOAT3 eye) {
+            // Match CUDA's voxel-space extraction bands and uniform pitch.
+            bands_.cameraPos = eye;
+            for (unsigned l=0; l<svo::SVO_MAX_LODS; ++l)
+                bands_.lodMaxWorld[l] = world.getVoxelSizeX() *
+                    (l+1 == svo::SVO_MAX_LODS ? 1.e9f : float(256u << l));
+        }
+        const PageFeedbackBands& pageFeedbackBands() const { return bands_; }
+        void submitPageVisibility(const uint32_t* ids, uint32_t count) {
+            ids_.clear();
+            if (feedback_ && ids && count <= core::kPageIdMaxUnique)
+                ids_.assign(ids, ids+count);
+        }
+        const std::vector<uint32_t>& observations() const { return ids_; }
     private:
         unsigned mask_ = (1u << svo::SVO_MAX_LODS) - 1u;
         unsigned debugMode_ = 0;
+        bool feedback_ = true;
+        uint64_t epoch_ = 1;
+        PageFeedbackBands bands_;
+        std::vector<uint32_t> ids_;
     };
 }

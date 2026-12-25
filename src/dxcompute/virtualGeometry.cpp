@@ -1,4 +1,5 @@
 #include "dxcompute/virtualGeometry.h"
+#include "dxcompute/feedbackCoverage.h"
 #include "renderer/vertex.h"
 #include "core/engineContext.h"
 #include <algorithm>
@@ -144,6 +145,7 @@ void VirtualGeometryManager::invalidateMesh() {
     minimumLod_ = stats_.minimumLod = 0;
     stats_.gpuFrame = 0;
     stats_.gpu = {};
+    packet.resetFeedback();
     packet.commands = nullptr;
     packet.view = {};
     packet.ranges.clear();
@@ -219,6 +221,21 @@ void VirtualGeometryManager::densitySlots(std::vector<core::DensityArenaSlot>& o
     }
 }
 
+void VirtualGeometryManager::refineCoverage(DirectX::XMFLOAT3 eye) {
+    const auto& w = packet.world;
+    const auto old = packet.pageFeedbackBands().cameraPos;
+    const float cut = w.getVoxelSizeX() * SVO_PAGE_DIM * kVistaHalfExtentUnits;
+    if (std::abs(old.x-eye.x) > cut || std::abs(old.y-eye.y) > cut || std::abs(old.z-eye.z) > cut)
+        packet.resetFeedback();
+    packet.setFeedbackEye(eye);
+    stats_.vistaRoots = unsigned(roots_.size());
+    stats_.feedbackIds = unsigned(packet.observations().size());
+    stats_.splits = refineVista(roots_, packet.observations(), w.gridX,w.gridY,w.gridZ, Slots,
+        [&](Key k){ return source_.occupied(page(k)); }, wanted_);
+    stats_.demands.fill(0);
+    for (const auto& c : wanted_) ++stats_.demands[pageKeyLod(c.key)];
+}
+
 uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& scene) {
     collectRetired();
     ++tick_;
@@ -266,13 +283,15 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
             c.key = makePageKey(pageKeyX(k)>>l, pageKeyY(k)>>l, pageKeyZ(k)>>l, l);
             if (source_.occupied(page(c.key))) covered.push_back(c);
         }
-        if (moved || !std::equal(covered.begin(), covered.end(), wanted_.begin(), wanted_.end(),
+        if (moved || !std::equal(covered.begin(), covered.end(), roots_.begin(), roots_.end(),
                                  [](auto& a, auto& b){ return a.key == b.key; }))
             minimumLod_ = 0;
-        wanted_.swap(covered);
+        roots_.swap(covered);
     }
+    refineCoverage(eye);
     auto needed = wanted_;
     expandNeededAncestors(needed, SVO_MAX_LODS);
+    stats_.dependencies = unsigned(needed.size() - wanted_.size());
     stats_.minimumLod = minimumLod_;
     if (minimumLod_) {
         // Keep wanted_ intact for coverage checks. Its ancestor expansion

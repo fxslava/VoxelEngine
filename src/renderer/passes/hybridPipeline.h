@@ -4,8 +4,8 @@
 #include "renderer/passes/geometryPass.h"
 #include "renderer/passes/standardPasses.h"
 #include "renderer/passes/indirectVoxelPass.h"
-#ifndef VOXEL_DX12_ONLY
 #include "renderer/passes/pageIdFeedbackPass.h"
+#ifndef VOXEL_DX12_ONLY
 #include "renderer/passes/worldPosProbePass.h"
 #endif
 #include "renderer/passes/gridPass.h"
@@ -24,8 +24,8 @@ namespace renderer {
 
             passes.push_back(std::make_unique<IndirectVoxelPass>(vManager));
 
-#ifndef VOXEL_DX12_ONLY
             passes.push_back(std::make_unique<PageIdFeedbackPass>(vManager));
+#ifndef VOXEL_DX12_ONLY
 
             // After the geometry pass has written GBuffer_WorldPos and before anything
             // aliases it. It reads one texel and only when asked, so its cost on a frame

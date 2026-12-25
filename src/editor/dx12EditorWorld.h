@@ -20,6 +20,7 @@ namespace editor {
         void attach(core::EngineContext&, const entt::registry&);
         uint64_t tick(entt::registry&, DirectX::XMFLOAT3 eye, const std::string& scenePath);
         const dxcompute::GeometryStats& geometryStats() const { return geometry->stats(); }
+        void setFeedbackEnabled(bool enabled) { geometry->packet.enableFeedback(enabled); }
         void endFrame();
         void finish();
         void destroy();

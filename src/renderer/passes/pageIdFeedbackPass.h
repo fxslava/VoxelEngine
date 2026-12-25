@@ -3,7 +3,11 @@
 #include "renderer/passes/iRenderPass.h"
 #include "rhi/pipeline/pipelineManager.h"
 #include "rhi/resources/gpuResource.h"
+#ifdef VOXEL_DX12_ONLY
+#include "dxcompute/renderPacket.h"
+#else
 #include "compute/svo/voxelRenderManager.h"
+#endif
 
 #include <cstdint>
 #include <memory>
@@ -62,6 +66,9 @@ namespace renderer {
         uint32_t readbackCapacity = 0;
 
         std::vector<bool> ringPrimed;
+#ifdef VOXEL_DX12_ONLY
+        std::vector<uint64_t> epochs;
+#endif
 
         std::vector<uint32_t> scratchIds;
 

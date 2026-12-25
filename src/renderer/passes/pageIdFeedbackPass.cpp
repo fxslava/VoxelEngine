@@ -50,6 +50,9 @@ namespace renderer {
         readbackRing.clear();
         readbackRing.resize(frameCount);
         ringPrimed.assign(frameCount, false);
+#ifdef VOXEL_DX12_ONLY
+        epochs.assign(frameCount, 0);
+#endif
         readbackCapacity = uints;
 
         const size_t bytes = static_cast<size_t>(uints) * sizeof(uint32_t);
@@ -115,8 +118,10 @@ namespace renderer {
         scratchTiles.assign(mapped, mapped + tiles);
         tileRing[index]->unmapAfterRead();
 
+#ifndef VOXEL_DX12_ONLY
         voxelManager->submitPageIdTiles(scratchTiles.data(), tilesX, tilesY, kTileSize,
                                        tileRingW[index], tileRingH[index]);
+#endif
     }
 
     void PageIdFeedbackPass::drainReadback(uint32_t index) {
@@ -174,10 +179,15 @@ namespace renderer {
 
         const uint32_t slot = ctx.frameIndex % frameCount;
 
+#ifdef VOXEL_DX12_ONLY
+        // Only the compact ID list is used by this backend. Never import
+        // a delayed read from a retired grid, camera cut or feedback epoch.
+        if (epochs[slot] == voxelManager->feedbackEpoch()) drainReadback(slot);
+#else
         const bool tileReadbackLive = ensureTileReadback(ctx.device, frameCount, tiles);
-
         drainReadback(slot);
         if (tileReadbackLive) drainTileReadback(slot);
+#endif
 
         struct FeedbackData {
             rgResourceHandle worldPos;
@@ -301,6 +311,9 @@ namespace renderer {
                 cmdList.getGraphicsCommandList()->ResourceBarrier(1, &toCopy);
 
                 ringPrimed[slot] = true;
+#ifdef VOXEL_DX12_ONLY
+                epochs[slot] = voxelManager->feedbackEpoch();
+#endif
 
                 // Tool A. Taken after the dedup has run, so the tile grid copied here is
                 // the same one the frame's unique list was compacted from.

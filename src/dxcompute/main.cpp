@@ -92,6 +92,7 @@ void run(core::window& window, renderer::dx12Renderer& renderer, const Options& 
     core::AssetManager assets;
     assets.initialize(&device,renderer.getStager(),0);
     dxcompute::VirtualGeometryManager geometry;
+    const auto sceneName = opts.scene.string();
     auto load = std::async(std::launch::async,[&] { geometry.initialize(device,opts.scene); });
     bool keepRunning = true;
     while (load.wait_for(std::chrono::milliseconds(8)) != std::future_status::ready)
@@ -149,7 +150,7 @@ void run(core::window& window, renderer::dx12Renderer& renderer, const Options& 
         camera.cam.setPosition(pos.x,pos.y,pos.z);
         camera.cam.lookAt(target.x,target.y,target.z);
         camera.cam.setPerspective(eye.getFovY(),float(opts.width)/opts.height,eye.getNearPlane(),eye.getFarPlane());
-        uint64_t signal = geometry.tick(pos);
+        uint64_t signal = geometry.tick(pos, sceneName);
         if (!opts.capture.empty() && (frame == 240 || frame == 540 || frame == opts.frames)) {
             fs::create_directories(opts.capture);
             renderer.captureNextFrame((opts.capture / ("frame-" + std::to_string(frame) + ".png")).string());

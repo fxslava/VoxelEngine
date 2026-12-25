@@ -205,7 +205,7 @@ void VirtualGeometryManager::densitySlots(std::vector<core::DensityArenaSlot>& o
     }
 }
 
-uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye) {
+uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& scene) {
     collectRetired();
     ++tick_;
     unsigned write = 1 - front_;
@@ -214,6 +214,12 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye) {
         queue_.waitForFence(next.fence);
         inspect(write, tick_ - Frames);
     }
+    next.eye = eye;
+    next.scene = scene;
+    next.requestedMB = stats_.requestedBudgetMB;
+    next.effectiveMB = stats_.effectiveBudgetMB;
+    next.capacity = capacity_;
+    next.allocationResult = stats_.allocationResult;
     const auto start = std::chrono::steady_clock::now();
     if (edits_ && generation_ != edits_->generation()) {
         generation_ = edits_->generation();

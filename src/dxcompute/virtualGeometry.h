@@ -7,6 +7,7 @@
 #include "rhi/device/graphicsDevice.h"
 #include <deque>
 #include <memory>
+#include <string>
 
 namespace core {
     struct DensityArenaMetrics;
@@ -35,6 +36,12 @@ namespace dxcompute {
         struct Frame {
             rhi::gpuBuffer commands;
             uint64_t fence = 0;
+            // Keep readback diagnostics paired with the submission, including
+            // the two frames still in flight across an editor scene change.
+            DirectX::XMFLOAT3 eye{};
+            std::string scene;
+            unsigned requestedMB = 0, effectiveMB = 0, capacity = 0;
+            HRESULT allocationResult = S_OK;
         };
         struct RetiredMesh {
             std::unique_ptr<rhi::gpuBuffer[]> vertices;
@@ -90,7 +97,7 @@ namespace dxcompute {
         void densitySlots(std::vector<core::DensityArenaSlot>& out) const;
         // The renderer must signal this value on the device's sim fence after
         // consuming the packet, even when the draw mask hides every cascade.
-        uint64_t tick(DirectX::XMFLOAT3 eye);
+        uint64_t tick(DirectX::XMFLOAT3 eye, const std::string& scene);
         void finish();
         ~VirtualGeometryManager();
     };

@@ -191,4 +191,46 @@ TEST_F(TerrainHeightTest, LargerThanCacheTouchesOneJournalGenerationAndUniquePar
     ASSERT_TRUE(store.undo());
     EXPECT_EQ(sample(0,0,10),10);
 }
+
+TEST_F(TerrainHeightTest, RefusedDispatchRollsBackInsteadOfSwitchingToScalar) {
+    patch(10);
+    const auto generation=store.generation();
+    auto& d=stroke.dabs.front();
+    d.center={0,10,0};
+    d.tool=TerrainTool::Smooth;
+    int calls=0;
+    stroke.dispatch=[&](const TerrainKernelInput& cmd) {
+        ++calls;
+        EXPECT_TRUE(cmd.height);
+        EXPECT_EQ(cmd.bottom,-10.f);
+        EXPECT_EQ(cmd.pitch,1.f);
+        EXPECT_EQ(cmd.dab.tool,TerrainTool::Smooth);
+        const auto* src=reinterpret_cast<const float*>(cmd.input);
+        EXPECT_EQ(src[0],10.f);
+        if (calls==2) {
+            // Previous page already changed. Its original +X edge is the
+            // pre-dab halo of the next page, including its final sample.
+            EXPECT_EQ(cmd.origin.x,0.f);
+            EXPECT_EQ(src[1024+31],10.f);
+            return false;
+        }
+        std::memcpy(cmd.output,cmd.input,4096);
+        float changed=11;
+        std::memcpy(cmd.output+1023*4,&changed,4);
+        return true;
+    };
+    EXPECT_FALSE(sculptHeight(store,stroke,progress));
+    EXPECT_EQ(calls,2);
+    EXPECT_EQ(store.generation(),generation);
+    EXPECT_EQ(sample(-1,-1),10);
+    EXPECT_NE(progress.message.find("dispatch failed"),std::string::npos);
+    stroke.dispatch=[](const TerrainKernelInput& cmd) {
+        const float hole=TerrainHole;
+        std::memcpy(cmd.output,&hole,4);
+        return true;
+    };
+    EXPECT_FALSE(sculptHeight(store,stroke,progress));
+    EXPECT_EQ(store.generation(),generation);
+    EXPECT_NE(progress.message.find("support mask"),std::string::npos);
+}
 } // namespace

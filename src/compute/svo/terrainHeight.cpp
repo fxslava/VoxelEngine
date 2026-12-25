@@ -134,15 +134,41 @@ bool sculptHeight(TerrainStore& store, const TerrainStroke& stroke, TerrainProgr
                         !stencil.load(*tx,stroke.layer,txi,tz+1,stencil.down,0,1))
                         return fail("Could not read the smoothing halo");
                 }
+                // The backend owns a private upload, scratch and readback. Supply
+                // the same pre-dab halo as the scalar reference and never resume
+                // on the CPU after a refused or failed dispatch.
+                if (stroke.dispatch) {
+                    std::array<float,1152> input;
+                    std::copy(src.begin(),src.end(),input.begin());
+                    auto dst=input.begin()+1024;
+                    for (auto edge:{&stencil.left,&stencil.right,&stencil.up,&stencil.down})
+                        dst=std::copy(edge->begin(),edge->end(),dst);
+                    const TerrainPoint origin{float(g.originX+txi*span),g.originY,float(g.originZ+tz*span)};
+                    if (!std::isfinite(origin.x) || !std::isfinite(origin.z) ||
+                        (d.tool==TerrainTool::Noise &&
+                         (std::max(std::abs(origin.x),std::abs(origin.z))+span)*d.frequency>=INT32_MAX))
+                        return fail("Coordinates exceed GPU range. Reduce noise frequency or move the grid");
+                    if (!stroke.dispatch({d,origin,g.pitch,reinterpret_cast<const uint8_t*>(input.data()),
+                                          page.bytes.data(),0,true,page.desc.bottom}))
+                        return fail("Height brush GPU dispatch failed. No stroke was published");
+                }
                 bool changed=false;
                 for (int j=0;j<32;++j) for (int i=0;i<32;++i) {
                     const int index=i+32*j;
                     const float h=src[index];
+                    if (stroke.dispatch) {
+                        float next;
+                        std::memcpy(&next,page.bytes.data()+4*index,4);
+                        if (!std::isfinite(next) || (next==TerrainHole)!=(h==TerrainHole))
+                            return fail("Invalid GPU height or changed support mask");
+                        changed |= next!=h;
+                    }
                     if (h==TerrainHole) continue;
                     const double wx=g.originX+(32.*txi+i)*g.pitch;
                     const double wz=g.originZ+(32.*tz+j)*g.pitch;
                     if (std::abs(wx-d.center.x)<=g.pitch && std::abs(wz-d.center.z)<=g.pitch)
                         supported=true;
+                    if (stroke.dispatch) continue;
                     const auto shift=delta(d,wx,wz,i,j,src,stencil);
                     if (!shift) continue;
                     const double target=std::max(double(page.desc.bottom),h+shift);

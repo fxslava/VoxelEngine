@@ -32,6 +32,12 @@ namespace {
 
         std::error_code error;
         std::filesystem::path directory = std::filesystem::path(modulePath).parent_path();
+#ifdef VOXEL_DX12_ONLY
+        // The packaged entry point already selected the editable content
+        // directory before opening the log. Never walk into a parent checkout.
+        if (std::filesystem::is_regular_file(directory / "config/isolith.version"))
+            return std::filesystem::current_path().string();
+#endif
 
         for (int depth = 0; depth < 6; ++depth) {
             if (std::filesystem::is_directory(directory / "assets", error)) {
@@ -57,6 +63,7 @@ namespace editor {
     EditorApp::EditorApp() : mainWindow(1600, 900) {}
 
     EditorApp::~EditorApp() {
+        splash.close();
         setCursorConfined(false);
 
         bootTask.join();
@@ -81,7 +88,7 @@ namespace editor {
         }
         LOG_INFO("[Editor] Content root: {}", contentRoot);
 
-        if (!mainWindow.initialize("DX12 Voxel Engine - Editor")) {
+        if (!mainWindow.initialize("ISOLITH Editor", !splash.visible())) {
             LOG_ERROR("[Editor] Failed to create the main window.");
             return false;
         }
@@ -109,6 +116,7 @@ namespace editor {
         settings.frameCount   = 2;
         settings.fullscreen   = false;
 
+        bootProgress.setStatus("Initializing Direct3D 12");
         renderer.initialize(mainWindow.getHandle(), settings);
         rendererLive = true;
 
@@ -136,6 +144,7 @@ namespace editor {
         });
 #endif
 
+        bootProgress.setStatus("Setting up the editor");
         editorUI.initialize(&context, &scene, &undoHistory,
                             renderer.getAssets(), renderer.getMaterials(), renderer.getThumbnails(),
                             &camera, contentRoot);
@@ -217,6 +226,18 @@ namespace editor {
         // Worker lane, which is what a bake or the boot task lands on.
         core::Profiler::get().setThreadLane(core::ProfileLane::MainThread);
 
+        bool automated = runOptions.headless || runOptions.voxelizeOnStartup ||
+            !runOptions.saveScenePath.empty() || !runOptions.profileDumpPath.empty() ||
+            runOptions.dumpDiagnosticsOnExit || !runOptions.replayGeometryPath.empty() ||
+            runOptions.probeRequested || runOptions.pickRequested;
+#ifdef VOXEL_DX12_ONLY
+        automated |= runOptions.exerciseEdits || runOptions.exerciseAuthoring ||
+            !runOptions.captureDir.empty();
+#endif
+        if (!runOptions.noSplash && !automated) {
+            bootProgress.setStatus("Starting the editor");
+            splash.show(bootProgress);
+        }
         if (!initializeCritical()) return false;
 
         queueBootSteps();
@@ -263,8 +284,8 @@ namespace editor {
             progress.setPhaseFraction(0.15f);
 
             if (!scene.loadFromFile(runOptions.startupScene)) {
-                LOG_ERROR("[Editor] Could not open the startup scene '{}'.",
-                          runOptions.startupScene);
+                LOG_ERROR("[Editor] Could not open the startup scene '{}': {}",
+                          runOptions.startupScene, scene.diagnostic());
 #ifdef VOXEL_DX12_ONLY
                 return false;
 #endif
@@ -379,7 +400,7 @@ namespace editor {
         if (bootStage == BootStage::Finalizing) {
             const bool ok = finalizeBoot();
             bootStage = ok ? BootStage::Ready : BootStage::Failed;
-            bootProgress.finish(ok, ok ? "Ready" : "The renderer could not be attached");
+            bootProgress.finish(ok, ok ? "Rendering the first frame" : "The renderer could not be attached");
         }
     }
 
@@ -1641,6 +1662,7 @@ namespace editor {
                 if (!renderer.renderLoadingFrame()) {
                     LOG_ERROR("[Editor] Present failed while loading{} -- shutting down.",
                               renderer.isDeviceLost() ? " (device lost)" : "");
+                    bootStage = BootStage::Failed;
                     break;
                 }
 
@@ -1832,7 +1854,14 @@ namespace editor {
             if (!renderer.render(scene.registry())) {
                 LOG_ERROR("[Editor] Present failed{} â€” shutting down.",
                           renderer.isDeviceLost() ? " (device lost)" : "");
+                if (!frameCount) bootStage = BootStage::Failed;
                 break;
+            }
+
+            if (splash.visible()) {
+                ShowWindow(mainWindow.getHandle(), SW_SHOW);
+                splash.close();
+                LOG_INFO("[Editor] First editor frame presented.");
             }
 
             if (viewportResized) {

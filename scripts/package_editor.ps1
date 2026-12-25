@@ -1,11 +1,17 @@
 [CmdletBinding()]
-param()
+param([string]$StagingDirectory)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $root 'out\build\editor-dx12'
 $runtime = Join-Path $build 'src\editor'
 $artifacts = Join-Path $root 'artifacts'
 $dest = Join-Path $artifacts 'Editor\DX12'
+if ($StagingDirectory) {
+    # Do not publish from a previously used portable tree. It can contain
+    # authored projects, machine settings, stale shaders and log files.
+    $dest = [IO.Path]::GetFullPath($StagingDirectory)
+    if (Test-Path -LiteralPath $dest) { throw "Expected a new staging directory: $dest" }
+}
 $cache = Get-Content -LiteralPath (Join-Path $build 'CMakeCache.txt')
 if ($cache -notcontains 'CMAKE_BUILD_TYPE:STRING=Release' -or
     $cache -notcontains 'VOXEL_ENABLE_CUDA:STRING=OFF' -or
@@ -52,15 +58,19 @@ foreach ($required in 'vcruntime140.dll','msvcp140.dll','shaders\computeDensity.
 # and machine-specific settings always stay with the user.
 foreach ($asset in 'scenes\Foundry.scene','materials\NewMaterial.mat','DamagedHelmet.gltf','DamagedHelmet.bin',
                    'Default_albedo.jpg','Default_AO.jpg','Default_emissive.jpg','Default_metalRoughness.jpg','Default_normal.jpg') {
-    $name = 'assets\' + $asset
-    $files[$name] = Join-Path $root $name
+    $source = Join-Path $root ('assets\' + $asset)
+    $name = if ($StagingDirectory) { 'seed\assets\' + $asset } else { 'assets\' + $asset }
+    $files[$name] = $source
 }
 foreach ($source in $files.Values) {
     if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing package input $source" }
 }
-foreach ($dir in 'Logs','Validation','Editor\CUDA','Editor\DX12\config') {
-    [void][IO.Directory]::CreateDirectory((Join-Path $artifacts $dir))
+if (!$StagingDirectory) {
+    foreach ($dir in 'Logs','Validation','Editor\CUDA') {
+        [void][IO.Directory]::CreateDirectory((Join-Path $artifacts $dir))
+    }
 }
+[void][IO.Directory]::CreateDirectory((Join-Path $dest 'config'))
 $hashes = [ordered]@{}
 foreach ($name in $files.Keys) {
     $file = Join-Path $dest $name

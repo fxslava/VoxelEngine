@@ -37,10 +37,23 @@ struct TerrainDab {
     TerrainTool tool=TerrainTool::Raise;
     bool invert=false, square=false;
 };
+struct TerrainKernelInput {
+    TerrainDab dab;
+    TerrainPoint origin;
+    float pitch;
+    const uint8_t* input;
+    uint8_t* output;
+    uint32_t neighbors;
+    bool height=false;
+    float bottom=0;
+};
+using TerrainDispatch = std::function<bool(const TerrainKernelInput&)>;
+TerrainDispatch makeTerrainDispatch(void* device);
 struct TerrainStroke {
     uint64_t layer=1;
     int32_t order=0;
     std::vector<TerrainDab> dabs;
+    TerrainDispatch dispatch;
 };
 using TerrainSampler = std::function<bool(VoxelChunkKey, uint8_t*)>; // worker, 32^3 final XZY from private GPU
 struct TerrainHit { TerrainPoint point, normal; float distance=0; };

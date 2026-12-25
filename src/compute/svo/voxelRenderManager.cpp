@@ -438,8 +438,17 @@ namespace compute::render {
 
         if (!m_cacheEnabled) return;
 
+        // A mesh budget change recreates only geometry resources. Keep the
+        // active world's density dependencies and authoritative provider.
+        auto* const pages = m_geometry.pageManager();
+        auto* const fine = m_geometry.densityPager();
+        auto* const coarse = m_geometry.coarsePager();
         tearDownGeometryCache();
-        bringUpGeometryCache();
+        if (bringUpGeometryCache()) {
+            m_geometry.setPageManager(pages);
+            m_geometry.setDensityPager(fine);
+            m_geometry.setCoarsePager(coarse);
+        }
     }
 
     void VoxelRenderManager::setVoxelMemoryBudget(const core::VoxelMemoryBudget& budget) {

@@ -366,8 +366,44 @@ namespace compute::render {
 
         m_stats.roots = static_cast<uint32_t>(m_list.size());
 
+        // Crossing a Vista shell can change the root itself. A fine root
+        // with no run yet may have a ready ancestor from the previous
+        // partition. Substitute that ancestor for its entire subtree,
+        // never overdraw a ready sibling. Keep asking for all Vista roots.
+        std::unordered_set<svo::PageKey> covers, drawn;
+        const auto ancestor = [](svo::PageKey k, unsigned lod) {
+            const int mask = -int(svo::coarseGroupSpan(lod));
+            return svo::makePageKey(svo::pageKeyX(k)&mask,svo::pageKeyY(k)&mask,
+                                    svo::pageKeyZ(k)&mask,lod);
+        };
+        const auto indexOf = [&](svo::PageKey k) {
+            return svo::coarseGroupOf(svo::pageKeyX(k),svo::pageKeyY(k),svo::pageKeyZ(k),
+                                      svo::pageKeyLod(k),m_gridX,m_gridY,m_gridZ).index;
+        };
+        if (view.retainCover && m_mode == VistaRenderMode::SeamlessResidency) {
+            for (const auto& root : m_list) {
+                if (runFor(root.lod,root.unitIdx,cache).valid() ||
+                    meshedEmpty(root.lod,root.unitIdx) || !occupied(root.lod,root.unitIdx)) continue;
+                for (auto l=root.lod+1; l<svo::SVO_MAX_LODS; ++l) {
+                    const auto k = ancestor(root.key,l);
+                    if (runFor(l,indexOf(k),cache).valid()) { covers.insert(k); break; }
+                }
+            }
+        }
         for (const VistaNode& root : m_list) {
-            visit(root.lod, root.unitIdx, m_config.maxDescentDepth, cache, view);
+            auto k = root.key;
+            if (!covers.empty()) {
+                for (auto l=root.lod+1; l<svo::SVO_MAX_LODS; ++l) {
+                    const auto a = ancestor(root.key,l);
+                    if (covers.count(a)) k = a;
+                }
+            }
+            if (k == root.key) visit(root.lod, root.unitIdx, m_config.maxDescentDepth, cache, view);
+            else if (drawn.insert(k).second) {
+                ++m_stats.heldCoarse;
+                m_dependencies.push_back(k);
+                emit(svo::pageKeyLod(k),runFor(svo::pageKeyLod(k),indexOf(k),cache));
+            }
         }
 
         m_stats.occupancyCalls  = m_occupancyCalls;

@@ -346,6 +346,9 @@ namespace compute::svo {
         m_generationEpoch = ++m_generationCounter;
         m_visibleScratch.clear();
         m_minimumLod = m_pendingMinimum = 0;
+        m_adaptive.reset();
+        ++m_feedbackEpoch;
+        m_starvedFrames = 0;
         m_vista.setLiveLodMask(m_liveLodMask);
         m_vista.resetCoverage();
         m_vistaRender.clear();
@@ -589,6 +592,66 @@ namespace compute::svo {
         m_vistaRender.setOccupancy(std::move(fn));
     }
 
+    void VirtualGeometryManager::selectAdaptiveSplits(float x, float y, float z) {
+        std::vector<NeededChunk> roots, leaves;
+        std::vector<PageKey> hits;
+        unsigned mandatory = 0;
+        for (auto c : m_vista.needed()) {
+            const auto k = c.key;
+            const auto l = pageKeyLod(k);
+            c.key = makePageKey(pageKeyX(k)>>l,pageKeyY(k)>>l,pageKeyZ(k)>>l,l);
+            roots.push_back(c);
+            if (!m_emptyPairs.count(k)) ++mandatory;
+        }
+        for (const auto& visible : m_visibleScratch) {
+            uint32_t cx,cy,cz;
+            chunkOf(visible.macroIdx,cx,cy,cz);
+            const auto l = visible.lod;
+            if (bakeableAt(l)) hits.push_back(makePageKey(cx>>l,cy>>l,cz>>l,l));
+        }
+        const auto& mesh = m_ping->stats();
+        const auto limit = unsigned(uint64_t(mesh.capacityVertices)*kMeshGovernorPercent/100);
+        unsigned density = 0, free = 0;
+        if (m_pages) {
+            for (unsigned l=0; l<SVO_MAX_LODS; ++l)
+                density += m_pages->coordinatorView().residentPages(l);
+            free = m_pages->coordinatorView().freePages();
+        }
+        const bool densityBlocked = m_pages && !free &&
+            m_pages->residencyStats().lastBound == MatchBound::Supply;
+        // A warm density cache can remain completely full after streaming
+        // has settled. Price only current page demand in the soft control.
+        m_adaptive.update({std::min(density,m_stats.densityNeeded),density+free,
+            mesh.liveVertices,limit,densityBlocked,m_pendingMinimum != 0 || mesh.liveVertices > limit});
+        const auto mean = mesh.liveMeshes ? std::max(1u,mesh.liveVertices/mesh.liveMeshes) :
+                                           kSeedVerticesPerMesh;
+        const unsigned runs = limit/mean;
+        const unsigned optional = runs > mandatory ? runs-mandatory : 0;
+        m_adaptive.refine(roots,hits,m_gridX,m_gridY,m_gridZ,optional,
+            {x,y,z,m_focalPixels},[&](PageKey k) {
+                const auto l = pageKeyLod(k);
+                if (!bakeableAt(l)) return false;
+                const auto grid = coarseGridFor(m_gridX,m_gridY,m_gridZ,l);
+                const auto unit = (pageKeyY(k)*grid.z+pageKeyZ(k))*grid.x+pageKeyX(k);
+                return m_vistaRender.isOccupied(l,unit);
+            },leaves);
+        m_feedbackSplits.clear();
+        for (auto k : m_adaptive.splits()) {
+            const auto l = pageKeyLod(k);
+            m_feedbackSplits.insert(makePageKey(pageKeyX(k)<<l,pageKeyY(k)<<l,pageKeyZ(k)<<l,l));
+        }
+        if (m_stats.updateTicks == 1 || m_stats.updateTicks % 30 == 0) {
+            const auto& d = m_adaptive.decision();
+            const auto* provider = m_pager ? m_pager->provider() : nullptr;
+            const auto t = provider ? provider->terrain().stats() : TerrainStats{};
+            LOG_INFO("[Adaptive] CUDA {} density {}/{} blocked {} mesh {}/{} terrainRAM {} pending {} "
+                     "wavePeakCells {}/{} floor {} bias {:.3f} target {:.3f} splits {} held {} limited {} rejectedPx {:.3f}",
+                     m_stats.updateTicks,density,density+free,densityBlocked,mesh.liveVertices,limit,
+                     t.ramBytes,t.queueDepth,m_stats.meshWaveCells,m_cellArenaCells,m_minimumLod,
+                     m_adaptive.bias(),m_adaptive.target(),d.split,d.retained,d.limited,d.maxRejectedPixels);
+        }
+    }
+
     void VirtualGeometryManager::selectFeedbackSplits() {
         // Keep the coarse root even for a visible fine hit. The ordinary
         // traversal requests siblings and descends only after a complete
@@ -638,7 +701,11 @@ namespace compute::svo {
         view.lodMinDist = lodMinDist;
         view.lodMaxDist = lodMaxDist;
         view.minimumLod = m_minimumLod;
-        if (m_minimumLod && m_feedbackEnabled &&
+        if (adaptiveTraversal()) {
+            selectAdaptiveSplits(camVoxX, camVoxY, camVoxZ);
+            view.feedbackSplits = &m_feedbackSplits;
+            view.retainCover = true;
+        } else if (m_minimumLod && m_feedbackEnabled &&
             m_vistaRender.mode() == render::VistaRenderMode::SeamlessResidency) {
             selectFeedbackSplits();
             view.feedbackSplits = &m_feedbackSplits;
@@ -682,7 +749,10 @@ namespace compute::svo {
         // Turning this off is what isolates the vista: with no feedback the cache holds
         // only the spherical shells, so what they do and do not cover is on screen.
         m_stats.feedbackChunks = 0;
-        if (m_feedbackEnabled) {
+        // In adaptive seamless mode, observations select complete families
+        // in the draw traversal. Re-adding raw hits here would bypass its
+        // pressure policy and request children before their covering root.
+        if (m_feedbackEnabled && !adaptiveTraversal()) {
             for (const VisibleUnit& unit : m_visibleScratch) {
                 const auto lod = std::max(m_minimumLod, unit.lod);
                 if (!bakeableAt(lod)) continue;
@@ -1957,7 +2027,21 @@ namespace compute::svo {
         // missing fine root always has a coarser enclosing request. Never
         // render a whole parent over a subset of its children.
         auto floor = std::max(m_minimumLod, m_pendingMinimum);
-        if (!m_pendingMinimum && floor && m_ping &&
+        if (adaptiveTraversal()) {
+            // The allocator can also saturate without triggering a sweep.
+            // Back off only for sustained, uncovered Vista demand.
+            const bool starved = m_frame.stats().bound == MatchBound::Supply &&
+                m_vistaRender.stats().holes && m_frame.batch().empty();
+            m_starvedFrames = starved ? m_starvedFrames+1 : 0;
+            if (m_starvedFrames >= 8) {
+                for (auto l=floor+1; l<SVO_MAX_LODS; ++l)
+                    if (bakeableAt(l) && coarseAt(l)) { floor=l; break; }
+                m_starvedFrames = 0;
+            } else if (!m_pendingMinimum && floor && m_adaptive.recoverFloor()) {
+                for (auto l=floor; l-- > 0;)
+                    if (bakeableAt(l)) { floor=l; break; }
+            }
+        } else if (!m_pendingMinimum && floor && m_ping &&
             uint64_t(m_ping->liveVertices()) * 2 < m_ping->capacityVertices()) floor = 0;
         m_pendingMinimum = 0;
         if (floor == m_minimumLod) return;

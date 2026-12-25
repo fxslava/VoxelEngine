@@ -19,6 +19,7 @@ namespace compute::render {
         rhi::gpuBuffer* commands = nullptr;
         D3D12_VERTEX_BUFFER_VIEW view{};
         std::vector<Range> ranges;
+        float focalPixels = 0;
         unsigned albedo = 0, normal = 0;
         // Match the CUDA display controls. Hiding a cascade must leave the
         // vista, admission and meshing untouched while inspecting its seams.

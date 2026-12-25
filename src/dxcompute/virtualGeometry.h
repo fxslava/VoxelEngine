@@ -1,5 +1,6 @@
 #pragma once
 #include "compute/svo/vistaManager.h"
+#include "compute/svo/adaptiveResidency.h"
 #include "dxcompute/density.h"
 #include "dxcompute/mesh.h"
 #include "dxcompute/renderPacket.h"
@@ -62,6 +63,7 @@ namespace dxcompute {
         compute::svo::VistaManager vista_;
         compute::svo::VirtualGeometryFrame plan_;
         Residency residency_;
+        compute::svo::AdaptiveResidency adaptive_;
         unsigned minimumLod_ = 0;
         GeometryStats stats_;
         Density source_;

@@ -149,6 +149,7 @@ namespace compute::render {
             return m_resolution.drawResolution();
         }
 
+        uint64_t feedbackEpoch() const { return m_geometry.feedbackEpoch(); }
         const PageFeedbackBands& pageFeedbackBands() const { return m_pageFeedbackBands; }
 
         svo::VirtualGeometryManager* geometry() { return &m_geometry; }

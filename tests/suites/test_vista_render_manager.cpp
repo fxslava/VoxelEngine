@@ -541,3 +541,24 @@ TEST(VistaRenderTest, UnderPressureOnlyObservedFamiliesRefineAfterEverySiblingIs
     EXPECT_EQ(issuedBlocks(render), (std::vector<uint32_t>{900,950}));
     EXPECT_TRUE(render.dependencies().empty());
 }
+
+TEST(VistaRenderTest, ChangedShellUsesOneReadyAncestorUntilFineRootsAreReady) {
+    auto render = makeRender(VistaRenderMode::SeamlessResidency);
+    MeshResolution cache;
+    publishAt(cache, 0, 0, 0, 1, blockAt(900));
+    publishAt(cache, 1, 0, 0, 0, blockAt(100));
+    const auto bands = Bands::pinnedTo(0);
+    auto view = viewWith(bands);
+    view.retainCover = true;
+    const std::vector<NeededChunk> roots{root(0,0,0,0),root(0,1,0,0)};
+    render.build(roots,cache,view);
+    EXPECT_EQ(render.stats().holes,0u);
+    EXPECT_EQ(issuedBlocks(render), std::vector<uint32_t>{900u});
+    ASSERT_EQ(render.dependencies().size(),1u);
+    EXPECT_EQ(render.dependencies()[0],makePageKey(0,0,0,1));
+    publishAt(cache, 0, 0, 0, 0, blockAt(101));
+    render.build(roots,cache,view);
+    EXPECT_EQ(render.stats().holes,0u);
+    EXPECT_EQ(issuedBlocks(render), (std::vector<uint32_t>{100u,101u}));
+    EXPECT_TRUE(render.dependencies().empty());
+}

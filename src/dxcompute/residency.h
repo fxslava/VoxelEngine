@@ -104,7 +104,7 @@ public:
     // slice of the same mesh dispatch regenerates already-owned slots.
     void plan(compute::svo::VirtualGeometryFrame& frame,
               const std::vector<compute::svo::NeededChunk>& needed, unsigned budget,
-              unsigned refreshBudget = 8) {
+              unsigned refreshBudget = 8, uint64_t retainSince = UINT64_MAX) {
         using namespace compute::svo;
         frame.phase1(needed, *this);
         std::array<bool, Slots> used{};
@@ -121,8 +121,14 @@ public:
         retire_.clear();
         size_t replaced = 0;
         for (const auto& op : frame.batch()) if (op.evicts()) ++replaced;
-        for (size_t i = replaced; i < frame.evictions().size(); ++i)
-            retire_.push_back(frame.evictions()[i].key);
+        // A recently drawn eligible leaf can use *idle* capacity. The
+        // normal coldest-leaf match above can always take it immediately.
+        // Holding never renews its visibility epoch, nor requests a fill.
+        for (size_t i = replaced; i < frame.evictions().size(); ++i) {
+            const auto& e = frame.evictions()[i];
+            if (!e.lastVisibleFrame || e.lastVisibleFrame < retainSince)
+                retire_.push_back(e.key);
+        }
 
         refresh_.clear();
         const size_t count = frame.takeRefresh(refreshBudget);

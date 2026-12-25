@@ -1,5 +1,6 @@
 #include "dxcompute/virtualGeometry.h"
 #include "dxcompute/feedbackCoverage.h"
+#include "compute/svo/terrainStore.h"
 #include "renderer/vertex.h"
 #include "core/engineContext.h"
 #include <algorithm>
@@ -140,6 +141,7 @@ void VirtualGeometryManager::configureMesh() {
 }
 
 void VirtualGeometryManager::invalidateMesh() {
+    adaptive_.reset();
     firstFrame_ = tick_ + 1;
     stableFrames_ = 0;
     minimumLod_ = stats_.minimumLod = 0;
@@ -225,13 +227,53 @@ void VirtualGeometryManager::refineCoverage(DirectX::XMFLOAT3 eye) {
     const auto& w = packet.world;
     const auto old = packet.pageFeedbackBands().cameraPos;
     const float cut = w.getVoxelSizeX() * SVO_PAGE_DIM * kVistaHalfExtentUnits;
-    if (std::abs(old.x-eye.x) > cut || std::abs(old.y-eye.y) > cut || std::abs(old.z-eye.z) > cut)
+    if (std::abs(old.x-eye.x) > cut || std::abs(old.y-eye.y) > cut || std::abs(old.z-eye.z) > cut) {
         packet.resetFeedback();
+        adaptive_.reset();
+        minimumLod_ = 0;
+    }
     packet.setFeedbackEye(eye);
     stats_.vistaRoots = unsigned(roots_.size());
     stats_.feedbackIds = unsigned(packet.observations().size());
-    stats_.splits = refineVista(roots_, packet.observations(), w.gridX,w.gridY,w.gridZ, Slots,
-        [&](Key k){ return source_.occupied(page(k)); }, wanted_);
+    const auto occupied = [&](Key k){ return source_.occupied(page(k)); };
+    if (AdaptiveResidency::enabled()) {
+        const auto& gpu = stats_.gpu;
+        adaptive_.update({unsigned(residency_.pages().size()),Slots,gpu.requiredVertices,capacity_,
+                          plan_.stats().bound == MatchBound::Supply, gpu.minimumLod != 0});
+        if (minimumLod_ && adaptive_.recoverFloor()) --minimumLod_;
+        auto expanded = roots_;
+        expandNeededAncestors(expanded, SVO_MAX_LODS);
+        unsigned byLod[SVO_MAX_LODS]{};
+        for (const auto& c : expanded) ++byLod[pageKeyLod(c.key)];
+        size_t used = expanded.size();
+        for (unsigned l=0; l<minimumLod_; ++l) used -= byLod[l];
+        // If even the Vista exceeds physical density, use its existing
+        // disjoint ancestor cover. Preserve the original coverage checks.
+        while (used > Slots && minimumLod_+1 < SVO_MAX_LODS)
+            used -= byLod[minimumLod_++];
+        unsigned limit = Slots;
+        if (gpu.requiredVertices && gpu.activePages && gpu.requiredVertices > capacity_ * .80f) {
+            const auto estimate = uint64_t(capacity_)*gpu.activePages*90 / (100ull*gpu.requiredVertices);
+            limit = unsigned(std::min<uint64_t>(limit,estimate));
+        }
+        std::vector<Key> hits;
+        for (auto id : packet.observations()) {
+            const auto l = core::pageIdLod(id), i = core::pageIdChunk(id);
+            if (l >= SVO_MAX_LODS) continue;
+            const auto g = coarseGridFor(w.gridX,w.gridY,w.gridZ,l);
+            if (i < g.cells()) hits.push_back(makePageKey(i%g.x,i/g.x/g.z,(i/g.x)%g.z,l));
+        }
+        const float pitch = w.getVoxelSizeX();
+        if (!packet.wantsPageVisibility()) adaptive_.reset();
+        adaptive_.refine(roots_, hits, w.gridX,w.gridY,w.gridZ,
+            limit > used ? limit - unsigned(used) : 0u,
+            {(eye.x-w.worldMin.x)/pitch,(eye.y-w.worldMin.y)/pitch,
+             (eye.z-w.worldMin.z)/pitch,packet.focalPixels},occupied,wanted_,minimumLod_);
+        stats_.splits = adaptive_.decision().split;
+    } else {
+        stats_.splits = refineVista(roots_, packet.observations(), w.gridX,w.gridY,w.gridZ,
+                                    Slots, occupied, wanted_);
+    }
     stats_.demands.fill(0);
     for (const auto& c : wanted_) ++stats_.demands[pageKeyLod(c.key)];
 }
@@ -283,8 +325,9 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
             c.key = makePageKey(pageKeyX(k)>>l, pageKeyY(k)>>l, pageKeyZ(k)>>l, l);
             if (source_.occupied(page(c.key))) covered.push_back(c);
         }
-        if (moved || !std::equal(covered.begin(), covered.end(), roots_.begin(), roots_.end(),
-                                 [](auto& a, auto& b){ return a.key == b.key; }))
+        if (!AdaptiveResidency::enabled() && (moved || !std::equal(
+            covered.begin(), covered.end(), roots_.begin(), roots_.end(),
+            [](auto& a, auto& b){ return a.key == b.key; })))
             minimumLod_ = 0;
         roots_.swap(covered);
     }
@@ -299,7 +342,10 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
         needed.erase(std::remove_if(needed.begin(), needed.end(),
             [&](const auto& c) { return pageKeyLod(c.key) < minimumLod_; }), needed.end());
     }
-    residency_.plan(plan_, needed, Batch, Refresh);
+    const bool retain = AdaptiveResidency::enabled() && !needed.empty() &&
+        !minimumLod_ && stats_.gpu.requiredVertices < .80f*capacity_;
+    residency_.plan(plan_, needed, Batch, Refresh,
+                    retain ? tick_-std::min(tick_,uint64_t(24)) : UINT64_MAX);
     plan_.phase3(*this);
     stats_.planningMicros = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - start).count();
@@ -383,6 +429,13 @@ void VirtualGeometryManager::flipTables() {
     stats_.visible.fill(0);
     for (auto k : visible_) ++stats_.visible[pageKeyLod(k)];
     if (tick_ == 1 || tick_ % 30 == 0) {
+        const auto& d = adaptive_.decision();
+        const auto t = edits_ ? edits_->terrain().stats() : TerrainStats{};
+        LOG_INFO("[Adaptive] DX12 {} enabled {} density {}/{} mesh {}/{} terrainRAM {} pending {} "
+                 "staged {}/{} floor {} bias {:.3f} target {:.3f} splits {} held {} limited {} rejectedPx {:.3f}",
+                 tick_,AdaptiveResidency::enabled(),stats_.resident,Slots,stats_.gpu.requiredVertices,
+                 capacity_,t.ramBytes,t.queueDepth,source_.terrainStagedBytes(),Density::TerrainStageLimit,
+                 minimumLod_,adaptive_.bias(),adaptive_.target(),stats_.splits,d.retained,d.limited,d.maxRejectedPixels);
         const auto& counts = stats_.visible;
         LOG_INFO("Frame {} | requested {} resident {} new {} fallback {} uncovered {} | L0..6 {} {} {} {} {} {} {}",
                  tick_,wanted_.size(),stats_.resident,plan_.batch().size(),fallback.size(),missing,

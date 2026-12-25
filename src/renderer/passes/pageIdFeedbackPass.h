@@ -66,9 +66,7 @@ namespace renderer {
         uint32_t readbackCapacity = 0;
 
         std::vector<bool> ringPrimed;
-#ifdef VOXEL_DX12_ONLY
         std::vector<uint64_t> epochs;
-#endif
 
         std::vector<uint32_t> scratchIds;
 

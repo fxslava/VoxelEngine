@@ -141,6 +141,7 @@ namespace compute::render {
             // A non-null set restricts refinement to the camera's selected
             // family paths. Keys use the same LOD0 anchors as the Vista roots.
             const std::unordered_set<svo::PageKey>* feedbackSplits = nullptr;
+            bool retainCover = false;
         };
 
         void configure(uint32_t gridX, uint32_t gridY, uint32_t gridZ,

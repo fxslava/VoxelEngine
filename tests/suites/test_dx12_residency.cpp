@@ -1,3 +1,5 @@
+#include "compute/svo/adaptiveResidency.h"
+#include "dxcompute/feedbackCoverage.h"
 #include "dxcompute/residency.h"
 #include <gtest/gtest.h>
 
@@ -147,3 +149,113 @@ TEST_F(Dx12Residency, OffscreenEditingHasIdenticalCameraTraceUnderPressure) {
 }
 
 } // namespace
+
+TEST(AdaptiveResidency, HaltonDropoutsDoNotChurnCompleteSiblingGroups) {
+    using namespace compute::svo;
+    std::vector<NeededChunk> roots{{makePageKey(0,0,0,1),0.f,true}};
+    std::vector<NeededChunk> expanded=roots, before, after;
+    expandNeededAncestors(expanded,SVO_MAX_LODS);
+    const auto limit = unsigned(expanded.size())+8;
+    const auto occupied = [](PageKey){ return true; };
+    const AdaptiveResidency::View eye{32,32,32,512};
+    AdaptiveResidency adaptive;
+    dxcompute::Residency baseline, candidate;
+    VirtualGeometryFrame frame;
+    unsigned transitions[2]{}, fineFrames[2]{};
+    unsigned last[2]{1,1};
+    for (unsigned tick=1; tick<=180; ++tick) {
+        std::vector<unsigned> ids;
+        std::vector<PageKey> hits;
+        if (tick%3 != 0) {
+            ids.push_back(core::packPageId(0,0));
+            hits.push_back(makePageKey(0,0,0,0));
+        }
+        dxcompute::refineVista(roots,ids,2,2,2,limit,occupied,before);
+        adaptive.refine(roots,hits,2,2,2,8,eye,occupied,after);
+        for (unsigned variant=0; variant<2; ++variant) {
+            auto& ledger = variant ? candidate : baseline;
+            auto needed = variant ? after : before;
+            const auto lod = pageKeyLod(needed.at(0).key);
+            if (lod!=last[variant]) ++transitions[variant];
+            if (!lod) ++fineFrames[variant];
+            last[variant]=lod;
+            ASSERT_EQ(needed.size(),lod ? 1u : 8u);
+            expandNeededAncestors(needed,SVO_MAX_LODS);
+            ASSERT_LE(needed.size(),limit);
+            ledger.plan(frame,needed,24);
+            ledger.apply(frame.batch(),tick);
+            ledger.flip();
+            ASSERT_TRUE(ledger.drawable(roots[0].key));
+            for (const auto& c : needed) ASSERT_TRUE(ledger.drawable(c.key));
+        }
+    }
+    printf("180 frames, %u pages, legacy/adaptive L0 fills %llu/%llu evictions %llu/%llu transitions %u/%u fine frames %u/%u\n",
+           limit,baseline.counters(0).fills,candidate.counters(0).fills,
+           baseline.counters(0).evictions,candidate.counters(0).evictions,
+           transitions[0],transitions[1],fineFrames[0],fineFrames[1]);
+    EXPECT_EQ(candidate.counters(0).fills,8u);
+    EXPECT_EQ(candidate.counters(0).evictions,0u);
+    EXPECT_EQ(transitions[1],1u);
+    EXPECT_GT(fineFrames[1],fineFrames[0]);
+    for (unsigned i=0; i<25; ++i) adaptive.refine(roots,{},2,2,2,8,eye,occupied,after);
+    EXPECT_EQ(after.at(0).key,roots[0].key);
+}
+
+TEST(AdaptiveResidency, ReclaimCostAndPressureRespectWholeFamiliesAndCameraCuts) {
+    using namespace compute::svo;
+    AdaptiveResidency a;
+    const auto nearRoot = makePageKey(0,0,0,1);
+    const auto farRoot = makePageKey(1,0,0,1);
+    const std::vector<NeededChunk> roots{{nearRoot,0,true},{farRoot,1,true}};
+    std::vector<NeededChunk> leaves;
+    std::vector<PageKey> hits{makePageKey(0,0,0,0),makePageKey(2,0,0,0)};
+    // Slightly farther sparse family buys more projected detail per slot.
+    const auto occupied=[](PageKey k) {
+        return pageKeyX(k)<2 || (pageKeyX(k)==2 && !pageKeyY(k) && !pageKeyZ(k));
+    };
+    const auto run=[&](unsigned budget) {
+        a.refine(roots,hits,4,2,2,budget,{32,32,32,512},occupied,leaves);
+    };
+    run(8); run(8);
+    ASSERT_EQ(a.splits().size(),1u);
+    EXPECT_TRUE(a.splits().count(farRoot));
+    EXPECT_EQ(a.decision().limited,1u);
+    EXPECT_GT(a.decision().maxRejectedPixels,0.f);
+    run(0);
+    EXPECT_TRUE(a.splits().empty());
+    a.reset();
+    run(9);
+    EXPECT_TRUE(a.splits().empty());
+    run(9);
+    EXPECT_EQ(a.splits().size(),2u);
+    const float nominal=a.target();
+    for (int i=0;i<8;++i) a.update({100,100,10,100,true,false});
+    const float underPressure=a.target();
+    EXPECT_GT(underPressure,nominal);
+    for (int i=0;i<29;++i) a.update({10,100,10,100});
+    EXPECT_EQ(a.target(),underPressure);
+    EXPECT_FALSE(a.recoverFloor());
+    for (int i=0;i<180;++i) a.update({10,100,10,100});
+    EXPECT_FLOAT_EQ(a.target(),nominal);
+    EXPECT_TRUE(a.recoverFloor());
+    EXPECT_FALSE(a.recoverFloor());
+}
+
+TEST(AdaptiveResidency, IdleVisibleLeafIsColdAgainAfterGraceWithoutNewTemperature) {
+    using namespace compute::svo;
+    dxcompute::Residency ledger;
+    VirtualGeometryFrame frame;
+    const auto key=makePageKey(0,0,0,0);
+    ledger.plan(frame,{{key,0,true}},1);
+    ledger.apply(frame.batch(),100);
+    ledger.flip();
+    ledger.markVisible(key,100);
+    for (uint64_t t=101;t<=125;++t) {
+        ledger.plan(frame,{},1,8,t-24);
+        ledger.apply(frame.batch(),t);
+        ledger.flip();
+        EXPECT_EQ(ledger.isResident(key),t<=124);
+    }
+    EXPECT_EQ(ledger.counters(0).temperatureUpdates,1u);
+    EXPECT_EQ(ledger.counters(0).evictions,1u);
+}

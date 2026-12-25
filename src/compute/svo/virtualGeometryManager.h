@@ -3,6 +3,7 @@
 #include "compute/cuda/cudaGpuProfiler.h"
 #include "compute/cudaManager.h"
 #include "compute/svo/coarsePageSpace.h"
+#include "compute/svo/adaptiveResidency.h"
 #include "compute/svo/coarsePager.h"
 #include "compute/svo/densityPager.h"
 #include "compute/svo/geometryTrace.h"
@@ -301,6 +302,8 @@ namespace compute::svo {
         // in the chain: `consumer` will not begin until this frame's Phase 4 has landed.
         void fenceInto(CUstream consumer);
 
+        void setFocalPixels(float pixels) { m_focalPixels = pixels; }
+
         void setViewerPosition(float x, float y, float z) {
             m_viewerX = x; m_viewerY = y; m_viewerZ = z;
             m_hasViewer = true;
@@ -316,6 +319,8 @@ namespace compute::svo {
                 if (nx-ox > cut || ox-nx > cut || ny-oy > cut || oy-ny > cut ||
                     nz-oz > cut || oz-nz > cut) {
                     m_visibleScratch.clear();
+                    m_adaptive.reset();
+                    ++m_feedbackEpoch;
                     m_pendingMinimum = 0;
                     m_minimumLod = 0;
                     m_vista.setLiveLodMask(m_liveLodMask);
@@ -389,7 +394,9 @@ namespace compute::svo {
         // Debug isolation. With feedback off the vista is the only thing driving the
         // cache, which is what makes the shells' rotation invariance and their empty-space
         // culling visible rather than merely asserted.
+        uint64_t feedbackEpoch() const { return m_feedbackEpoch; }
         void setFeedbackEnabled(bool enabled) {
+            if (enabled != m_feedbackEnabled) { m_adaptive.reset(); ++m_feedbackEpoch; }
             m_feedbackEnabled = enabled;
             if (!enabled) m_visibleScratch.clear();
         }
@@ -675,6 +682,16 @@ namespace compute::svo {
         // the next live level, keeping the original hardware mask intact.
         void reconcileMeshPressure();
         void selectFeedbackSplits();
+        bool adaptiveTraversal() const {
+            return AdaptiveResidency::enabled() && m_focalPixels > 0 && m_hasViewer &&
+                m_vistaEnabled && m_feedbackEnabled && m_vistaRender.isReady() &&
+                m_vistaRender.mode() == render::VistaRenderMode::SeamlessResidency;
+        }
+        void selectAdaptiveSplits(float x, float y, float z);
+        AdaptiveResidency m_adaptive;
+        float m_focalPixels = 0;
+        uint64_t m_feedbackEpoch = 1;
+        unsigned m_starvedFrames = 0;
         std::unordered_set<PageKey> m_feedbackSplits;
         uint32_t m_minimumLod = 0;
         uint32_t m_pendingMinimum = 0;

@@ -168,7 +168,10 @@ namespace compute::svo {
             m_pages->coordinatorView().collectResident(lod, m_residentScratch);
             for (const PageKey key : m_residentScratch) {
                 const uint32_t page = m_pages->pageOf(key);
-                if (page < m_pageFillGen.size()) m_pageFillGen[page] = 0ull;
+                if (page < m_pageFillGen.size()) {
+                    m_pageFillGen[page] = 0;
+                    m_pageRevision[page] = 0;
+                }
                 m_pages->releasePage(key);
             }
         }
@@ -284,19 +287,26 @@ namespace compute::svo {
         // overlapping layers or procedural composition, preflight every covering
         // sector before writing the destination. Never install an incomplete blend.
         bool compose = !revision && m_csg.hasWork();
+        bool stored = false;
+        const auto* cube = m_toroidal ? m_toroidal->cube(lod) : nullptr;
         if (!revision && m_layers && !m_layers->empty()) {
             const int32_t span = static_cast<int32_t>(coarseGroupSpan(lod));
             for (const auto& layer : m_layers->layers()) {
                 if (!layer || !layer->coversGroup(unit.x * span, unit.y * span, unit.z * span, span))
                     continue;
                 compose = compose || !layer->streamsCompressed() || m_layers->size() != 1
-                        || !m_toroidal || !m_toroidal->isReady();
-                if (!compose) continue;
+                        || !cube || !cube->covers(unit.x, unit.y, unit.z);
                 const auto* space = layer->cascades().cascade(lod);
                 if (!space || !space->isValid()) continue;
                 const auto sector = space->sectorOf(groupIndex);
-                if (layer->sectorAvailable(lod, sector)
-                    && !layer->requestSectorResident(lod, sector)) {
+                if (sector == kInvalidSector) continue;
+                const uint32_t bit = space->slotOf(groupIndex);
+                if (bit >= kPagesPerSector) continue;
+                if (!layer->store().hasPage(lod, groupIndex)
+                    && (!layer->isFileBacked() ||
+                        (layer->file().occupancyOf(lod, sector) & (1ull << bit)) == 0)) continue;
+                stored = true;
+                if (compose && !layer->requestSectorResident(lod, sector)) {
                     ++m_stats.sectorWaits[lod];
                     return BatchedCoarseResidency::Pending;
                 }
@@ -313,7 +323,7 @@ namespace compute::svo {
                 ++m_stats.streamMisses[lod];
                 if (found == ToroidalPageCache::WindowResidency::Outside)
                     ++m_stats.streamOutside[lod];
-                return BatchedCoarseResidency::Missing;
+                return stored ? BatchedCoarseResidency::Pending : BatchedCoarseResidency::Missing;
             }
         }
 

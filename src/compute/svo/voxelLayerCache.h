@@ -399,9 +399,7 @@ namespace compute::svo {
 
         std::vector<uint32_t> m_slotPages;
 
-        std::vector<uint32_t> m_faultSlots;
         std::vector<uint32_t> m_faultPages;
-        std::vector<uint32_t> m_faultMacros;
     };
 
 }

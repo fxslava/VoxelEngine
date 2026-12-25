@@ -46,6 +46,7 @@ bool DensityPager::initialize(CudaManager* cuda, SvoManager* svo,
     m_cuda = cuda;
     m_svo  = svo;
     m_store = store ? store : &m_ownedStore;
+    m_stats = {};
 
     m_gridX = svo->getGridX();
     m_gridY = svo->getGridY();
@@ -153,7 +154,9 @@ void DensityPager::destroy() {
 
 bool DensityPager::needsComposition(int32_t x, int32_t y, int32_t z) const {
     if (!m_layers || !m_layers->anyCovers(x, y, z)) return false;
-    return m_layers->size() != 1 || !m_layers->anyStreamedCovers(x, y, z)
+    const auto* cube = streamed() ? m_toroidal->cube(0) : nullptr;
+    return !cube || !cube->covers(x, y, z)
+        || m_layers->size() != 1 || !m_layers->anyStreamedCovers(x, y, z)
         || (m_hasProcedural && m_hasProcedural());
 }
 
@@ -292,7 +295,17 @@ DensityPager::BatchedResidency DensityPager::makeResidentBatched(
         // Inside a baked footprint the window owns the answer and a hole is honest.
         // Outside it -- a live CSG tree, a scene never baked, a RAW layer on path B --
         // there is no window to wait for and only the composer can answer.
-        if (m_bakedCoverage && m_bakedCoverage(cx, cy, cz)) return BatchedResidency::Missing;
+        if (m_bakedCoverage && m_bakedCoverage(cx, cy, cz)) {
+            // A covered footprint may have holes. Only a group whose exact data
+            // exists is pending. Publishing empty there would suppress all retries.
+            if (m_layers) {
+                for (const auto& layer : m_layers->layers()) {
+                    if (layer && layer->covers(cx, cy, cz) && layer->holds(macroIdx))
+                        return BatchedResidency::Pending;
+                }
+            }
+            return BatchedResidency::Missing;
+        }
         return layersReady(cx, cy, cz) ? BatchedResidency::NeedsComposer : BatchedResidency::Pending;
     }
 
@@ -639,6 +652,15 @@ bool DensityPager::unpin(int32_t cx, int32_t cy, int32_t cz) {
 
 void DensityPager::resetResidency() {
     m_arena.reset();
+    // Geometry can have pre-granted an LOD0 slot whose upload was still
+    // pending. Such grants never reached the arena and must also leave on reset,
+    // otherwise they keep their parent chain alive in the following scene.
+    if (m_pages) {
+        std::vector<PageKey> awaiting;
+        m_pages->coordinatorView().collectResident(0, awaiting);
+        for (const PageKey key : awaiting) m_pages->releasePage(key);
+    }
+    notePageVisibility(nullptr, 0);
 
     std::fill(m_stale.begin(), m_stale.end(), 0);
     std::fill(m_slotRevision.begin(), m_slotRevision.end(), 0);
@@ -662,7 +684,8 @@ void DensityPager::notePageVisibility(const uint32_t* packedIds, uint32_t count)
 
         const uint32_t macroIdx = core::pageIdChunk(packed);
         const uint32_t lod = core::pageIdLod(packed);
-        if (lod < SVO_MAX_LODS) ++m_visibleByLod[lod];
+        if (lod >= SVO_MAX_LODS) continue;
+        ++m_visibleByLod[lod];
 
         if (lod != 0 && m_coarseKeyed) {
             auto* owner = m_pages ? m_pages->owner(lod) : nullptr;

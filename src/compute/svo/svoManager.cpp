@@ -666,7 +666,8 @@ namespace compute::svo {
             return false;
         }
 
-        if (!svoPageIsResident(pageIndex) || pageIndex >= m_poolPages) {
+        if (!svoPageIsResident(pageIndex) || pageIndex >= m_poolPages ||
+            (m_poolArenaOwned && (!m_unifiedPool || m_unifiedPool->ownerOf(pageIndex) != 0))) {
             LOG_ERROR("[SvoManager] setPageIndexForChunk({}, {}, {}) refused: {} is not a "
                       "valid page index (pool holds {}).", cx, cy, cz, pageIndex, m_poolPages);
             return false;

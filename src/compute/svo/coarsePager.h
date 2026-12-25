@@ -280,8 +280,6 @@ namespace compute::svo {
 
         mutable std::vector<PageKey> m_residentScratch;
 
-        static constexpr uint64_t kVoxelizedFillGen = UINT64_MAX;
-
         uint64_t m_fillGeneration = 1;
 
         std::vector<RockChunkParams> m_fillParams;

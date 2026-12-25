@@ -368,9 +368,7 @@ namespace compute::svo {
         }
         m_arena.reset();
         m_slotPages.clear();
-        m_faultSlots.clear();
         m_faultPages.clear();
-        m_faultMacros.clear();
         m_store = nullptr;
         m_space = nullptr;
         m_cuda  = nullptr;

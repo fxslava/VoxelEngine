@@ -302,7 +302,10 @@ TEST_F(DensityPagerTest, ThePageTableRefusesASentinelAsAPageIndex) {
         << "An index beyond the pool resolves to memory that is not a page. The bound is the "
            "whole unified pool, not the LOD0 claim -- a global allocator hands LOD0 pages from "
            "anywhere in it, so a literal here would either pass a real page or go stale.";
-    EXPECT_TRUE(svo.setPageIndexForChunk(0, 0, 0, 0));
+    EXPECT_FALSE(svo.setPageIndexForChunk(0, 0, 0, 0)) << "an unheld page is not a valid grant";
+    uint32_t page = UINT32_MAX;
+    ASSERT_EQ(pager.makeResident(0, 0, 0, page, stream), ResidencyStatus::Cleared);
+    EXPECT_TRUE(svo.setPageIndexForChunk(0, 0, 0, page));
 }
 
 TEST_F(DensityPagerTest, TheOwnerRefusesToStampAbsenceOverALivePage) {
@@ -393,7 +396,7 @@ TEST_F(DensityPagerTest, AnIdleCascadeLendsItsShareToABusyOne) {
     ASSERT_NE(pool, nullptr);
 
     CascadeBudgetConfig budget;
-    budget.maxLod = SVO_MAX_LODS;
+    budget.maxLod = 2; // The tested LOD1 is a root. No hidden charge for ten ancestors.
 
     GlobalPageManager pages;
     ASSERT_TRUE(pages.initialize(&svo, pool, budget));
@@ -427,7 +430,7 @@ TEST_F(DensityPagerTest, APinnedPageIsNotEvictedFromACascadeWithNoArena) {
     ASSERT_NE(pool, nullptr);
 
     CascadeBudgetConfig budget;
-    budget.maxLod = SVO_MAX_LODS;
+    budget.maxLod = 2; // The tested LOD1 is a root. No hidden charge for ten ancestors.
 
     GlobalPageManager pages;
     ASSERT_TRUE(pages.initialize(&svo, pool, budget));
@@ -786,3 +789,39 @@ TEST_F(DensityPagerSourceTest, AnEditedChunkIsStillEncodedAndSurvivesEviction) {
     EXPECT_EQ(readPage(back), sculpted) << "the sculpted density did not survive the round trip";
 }
 
+
+TEST_F(DensityPagerTest, ADelayedGrantDoesNotSurviveSceneReset) {
+    bringUp(2);
+    auto* pages = pager.pageManager();
+    const auto key = makePageKey(1, 0, 0, 0);
+    std::vector<PageOperation> ops;
+    ASSERT_EQ(pages->planResidency({key}, 1, ops), 1u);
+    EXPECT_FALSE(pager.arena().isResident(1));
+    EXPECT_EQ(pages->coordinatorView().lastVisibleFrame(key), 0u);
+    pager.resetResidency();
+    EXPECT_FALSE(pages->isResident(key));
+    EXPECT_EQ(svo.unifiedPool()->pagesInUse(), 0u);
+    EXPECT_TRUE(pages->validate());
+}
+
+TEST_F(DensityPagerTest, InvalidationDoesNotChangeTheLedgerOrTouchTemperature) {
+    bringUp(1);
+    auto* pages = pager.pageManager();
+    uint32_t page = UINT32_MAX;
+    ASSERT_EQ(pager.makeResident(1, 0, 0, page, stream), ResidencyStatus::Cleared);
+    const auto before = pages->residencyStats();
+    const auto stats = pages->stats();
+    const auto pool = svo.unifiedPool()->stats();
+    pager.invalidateChunk(1, 0, 0);
+    pager.invalidateChunk(2, 0, 0);
+    EXPECT_EQ(pageTableEntry(1, 0, 0), page);
+    EXPECT_EQ(pages->residencyStats().requested, before.requested);
+    EXPECT_EQ(pages->stats().temperatureUpdates, stats.temperatureUpdates);
+    EXPECT_EQ(svo.unifiedPool()->stats().acquires, pool.acquires);
+    EXPECT_EQ(svo.unifiedPool()->stats().releases, pool.releases);
+    uint32_t refreshed = UINT32_MAX;
+    EXPECT_EQ(pager.makeResident(1, 0, 0, refreshed, stream), ResidencyStatus::Cleared);
+    EXPECT_EQ(refreshed, page);
+    EXPECT_EQ(svo.unifiedPool()->stats().acquires, pool.acquires);
+    EXPECT_TRUE(pages->validate());
+}

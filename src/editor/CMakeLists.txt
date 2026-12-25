@@ -15,7 +15,7 @@
 include(editorSources.cmake)
 
 # WIN32: a GUI subsystem binary (WinMain), so launching it opens no console.
-add_executable(EditorCuda WIN32 ${EDITOR_SOURCES})
+add_executable(EditorCuda WIN32 ${EDITOR_SOURCES} "${CMAKE_BINARY_DIR}/ISOLITH.rc")
 
 # engine_renderer, engine_compute and engine_physics are linked ahead of the
 # code that uses them: the editor shell needs neither today, but the Viewport is

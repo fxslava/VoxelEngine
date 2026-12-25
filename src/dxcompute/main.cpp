@@ -5,6 +5,7 @@
 #include "editor/headlessRoute.h"
 #include <d3d12sdklayers.h>
 #include <filesystem>
+#include <memory>
 #include "dxcompute/virtualGeometry.h"
 #include "assets/assetManager.h"
 #include <imgui.h>
@@ -41,6 +42,7 @@ Options parse(int argc, wchar_t** argv) {
             return argv[i];
         };
         if (arg == L"--scene") opts.scene = next();
+        else if (arg == L"--no-splash") continue;
         else if (arg == L"--headless") opts.headless = true;
         else if (arg == L"--headless-camera") {
             opts.fixedEye = {std::stof(next()),std::stof(next()),std::stof(next())};
@@ -171,7 +173,33 @@ void enableDebugLayer() {
     LOG_INFO("D3D12 debug layer enabled");
 }
 
-int wmain(int argc, wchar_t** argv) {
+namespace {
+void selectContentDirectory() {
+    // Both the logger and the editor resolve writable paths from here.
+    // D3D loads its DLLs and shaders relative to the executable independently.
+    const fs::path home = core::getAssetFullPath(L"");
+    if (fs::is_regular_file(home / "config/isolith.version")) {
+        wchar_t local[32768];
+        const auto size = GetEnvironmentVariableW(L"LOCALAPPDATA", local, ARRAYSIZE(local));
+        if (!size || size >= ARRAYSIZE(local) || !fs::path(local).is_absolute())
+            throw std::runtime_error("LOCALAPPDATA must specify an absolute directory.");
+        const auto data = fs::path(local) / "ISOLITH/Editor";
+        const auto seed = home / "seed/assets";
+        if (!fs::is_regular_file(seed / "scenes/Foundry.scene"))
+            throw std::runtime_error("Missing Foundry sample. Repair the ISOLITH Editor installation.");
+        fs::create_directories(data);
+        fs::copy(seed, data / "assets", fs::copy_options::recursive | fs::copy_options::skip_existing);
+        fs::current_path(data);
+    } else if (fs::is_directory(home / "seed/assets")) {
+        throw std::runtime_error("Missing config/isolith.version. Repair the ISOLITH Editor installation.");
+    } else if (fs::is_regular_file(home / "assets/scenes/Foundry.scene")) {
+        // Original standalone packages keep their local scenes and preferences.
+        fs::current_path(home);
+    }
+}
+
+int runSession(int argc, wchar_t** argv) {
+    selectContentDirectory();
     core::Logger::init();
     ComPtr<ID3D12InfoQueue> info;
     try {
@@ -189,19 +217,23 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (!mountain) {
             if (debugRequested) enableDebugLayer();
-            const int result = editor::runNativeEditor(debugRequested ? &info : nullptr);
+            // ComPtr overloads operator&. Its proxy would also wrap the null
+            // branch and dereference it when converting back to ComPtr*.
+            const int result = editor::runNativeEditor(debugRequested ? std::addressof(info) : nullptr);
             if (!report(info.Get())) return 2;
             LOG_INFO("DX12 editor finished with status {}", result);
             return result;
         }
         auto opts = parse(argc,argv);
         auto root = fs::path(core::getAssetFullPath(L"")).parent_path();
-        while (!fs::exists(root / "assets/scenes/Mountain.scene") && root != root.root_path())
-            root = root.parent_path();
-        if (root != root.root_path()) fs::current_path(root);
+        if (!fs::is_regular_file(root / "config/isolith.version")) {
+            while (!fs::exists(root / "assets/scenes/Mountain.scene") && root != root.root_path())
+                root = root.parent_path();
+            if (root != root.root_path()) fs::current_path(root);
+        }
         if (opts.debug) enableDebugLayer();
         core::window window(opts.width, opts.height);
-        if (!window.initialize("Voxel Engine  |  DX12 Compute")) throw std::runtime_error("Window setup failed");
+        if (!window.initialize("ISOLITH Editor  |  DX12 Compute")) throw std::runtime_error("Window setup failed");
         renderer::dx12Renderer renderer;
         rhi::graphicsSettings settings;
         settings.width = settings.renderWidth = opts.width;
@@ -234,6 +266,34 @@ int wmain(int argc, wchar_t** argv) {
     } catch (const std::exception& e) {
         LOG_ERROR("DX12 session failed: {}",e.what());
         report(info.Get());
-        return 1;
+        throw;
     }
+}
+}
+
+int wmain(int argc, wchar_t** argv) {
+    bool interactive = true;
+    for (int i = 1; i < argc; ++i) {
+        const std::wstring_view arg = argv[i];
+        if (arg.find(L"--headless") == 0 || arg.find(L"--exercise-") == 0 ||
+            arg == L"--exit-after-frame" || arg == L"--import-mountain" ||
+            arg == L"--save-scene" || arg == L"--capture-dir" || arg == L"--profile-dump" ||
+            arg == L"--voxelize-layer")
+            interactive = false;
+    }
+
+    int status = 1;
+    std::wstring message = L"The editor could not complete the DX12 session.";
+    try {
+        status = runSession(argc, argv);
+    } catch (const std::exception& e) {
+        message = core::stringToWstring(e.what());
+        std::fprintf(stderr, "%s\n", e.what());
+    }
+    if (status && interactive) {
+        if (core::Logger::getCoreLogger())
+            message += L"\n\nSee " + (fs::current_path() / "logs/engine.log").wstring();
+        MessageBoxW(nullptr, message.c_str(), L"ISOLITH Editor", MB_OK | MB_ICONERROR);
+    }
+    return status;
 }

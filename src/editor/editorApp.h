@@ -9,6 +9,7 @@
 #include "editor/editorScene.h"
 #include "editor/editorUI.h"
 #include "editor/bootTask.h"
+#include "editor/startupSplash.h"
 #include "editor/panels/loadingOverlay.h"
 #ifdef VOXEL_DX12_ONLY
 #include "editor/dx12EditorWorld.h"
@@ -52,6 +53,7 @@ namespace editor {
         renderer::ViewportRenderMode viewMode = renderer::ViewportRenderMode::Count;
 
         bool headless = false;
+        bool noSplash = false;
 
         // Opens the Performance Profiler panel at startup. Its real purpose is unattended:
         // the timeline is ImDrawList from end to end and cannot be checked without a
@@ -379,6 +381,7 @@ namespace editor {
         BootTask bootTask;
 
         core::AsyncProgress bootProgress;
+        StartupSplash splash;
 
         LoadingOverlay loadingOverlay;
 

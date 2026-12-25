@@ -21,7 +21,7 @@ namespace core
 
     window::~window() {}
 
-    bool window::initialize(LPCSTR title)
+    bool window::initialize(LPCSTR title, bool visible)
     {
         SetProcessDPIAware();
 
@@ -29,6 +29,7 @@ namespace core
         wc.lpfnWndProc = WindowProc;
         wc.hInstance = GetModuleHandle(nullptr);
         wc.lpszClassName = "DX12WindowClass";
+        wc.hIcon = LoadIcon(wc.hInstance, MAKEINTRESOURCE(101));
 
         RegisterClass(&wc);
 
@@ -49,7 +50,7 @@ namespace core
         if (!hwnd) return false;
 
         SetWindowLongPtr(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
-        ShowWindow(hwnd, SW_SHOW);
+        if (visible) ShowWindow(hwnd, SW_SHOW);
         return true;
     }
 

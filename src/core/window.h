@@ -35,7 +35,7 @@ namespace core
         void setInputManager(input::InputManager* im) { inputMgr = im; }
         void setRenderer(iRenderer* r) { renderer = r; }
 
-        bool initialize(LPCSTR title);
+        bool initialize(LPCSTR title, bool visible = true);
         bool processMessages();
 
         HWND getHandle() const { return hwnd; }

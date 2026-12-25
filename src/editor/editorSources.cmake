@@ -1,6 +1,7 @@
 set(EDITOR_SOURCES
     main.cpp
     editorApp.h         editorApp.cpp
+    startupSplash.h     startupSplash.cpp
 
     # Startup, off the main thread. A generic list of labelled steps run on one
     # worker while the frame loop keeps pumping messages and presenting, so the

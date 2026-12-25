@@ -149,6 +149,10 @@ namespace {
         if (!argv) return options;
 
         for (int i = 1; i < argc; ++i) {
+            if (wcscmp(argv[i], L"--no-splash") == 0) {
+                options.noSplash = true;
+                continue;
+            }
 #ifdef VOXEL_DX12_ONLY
             const std::wstring_view flag = argv[i];
             if (flag == L"--debug-layer") continue;

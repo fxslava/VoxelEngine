@@ -40,7 +40,14 @@ namespace editor {
             core::AsyncProgress local;
             core::AsyncProgress& reporter = m_progress ? *m_progress : local;
 
-            const bool ok = m_steps[i].second ? m_steps[i].second(reporter) : true;
+            // Report startup exceptions through the normal failure path so
+            // the UI can close the splash and show the diagnostics.
+            bool ok = false;
+            try {
+                ok = !m_steps[i].second || m_steps[i].second(reporter);
+            } catch (const std::exception& e) {
+                LOG_ERROR("[BootTask] {}: {}", m_steps[i].first, e.what());
+            }
             const auto stepMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                     std::chrono::steady_clock::now() - stepBegan).count();
 

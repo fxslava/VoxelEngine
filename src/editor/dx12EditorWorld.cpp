@@ -159,13 +159,14 @@ namespace editor {
         };
     }
 
-    uint64_t Dx12EditorWorld::tick(entt::registry& scene, DirectX::XMFLOAT3 eye) {
+    uint64_t Dx12EditorWorld::tick(entt::registry& scene, DirectX::XMFLOAT3 eye,
+                                   const std::string& scenePath) {
         if (!geometry->stats().frame) lastFrame = std::chrono::steady_clock::now();
         bindEdits(scene);
         pollBake(scene);
         if (authoring && !authoring->idle()) authoring->update();
         geometry->refresh(scene);
-        const auto signal = geometry->tick(eye);
+        const auto signal = geometry->tick(eye, scenePath);
         admitted += geometry->stats().admitted;
         return signal;
     }

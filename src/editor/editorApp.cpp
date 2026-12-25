@@ -1781,9 +1781,30 @@ namespace editor {
                 }
                 if (runOptions.exerciseEdits)
                     exerciseFoundryEdits(scene, undoHistory, frameCount);
-                const uint64_t signal = voxelWorld.tick(scene.registry(), camera.getPosition());
+                const uint64_t signal = voxelWorld.tick(scene.registry(), camera.getPosition(), scene.currentPath());
                 // The compute queue already published its ready fence to graphics.
                 renderer.setSimFenceValues(0, signal);
+
+                const auto& mesh = voxelWorld.geometryStats();
+                if (!runOptions.headless && (FAILED(mesh.allocationResult) || mesh.minimumLod ||
+                                              mesh.gpu.deferredPages || mesh.gpu.uncoveredPages)) {
+                    const auto* viewport = ImGui::GetMainViewport();
+                    ImGui::SetNextWindowPos({viewport->WorkPos.x + viewport->WorkSize.x * .5f,
+                                             viewport->WorkPos.y + 32.f}, ImGuiCond_Always, {.5f, 0.f});
+                    if (ImGui::Begin("##MeshCapacity", nullptr, ImGuiWindowFlags_AlwaysAutoResize |
+                                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+                                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing)) {
+                        ImGui::TextColored({1.f, .75f, .25f, 1.f}, "Mesh memory limit");
+                        if (FAILED(mesh.allocationResult))
+                            ImGui::Text("Allocation failed for %u MiB. Using %u MiB.",
+                                        mesh.requestedBudgetMB, mesh.effectiveBudgetMB);
+                        if (mesh.gpu.uncoveredPages)
+                            ImGui::TextUnformatted("Scene preview unavailable. Save your work and free GPU memory.");
+                        else if (mesh.minimumLod || mesh.gpu.deferredPages)
+                            ImGui::TextUnformatted("Showing coarser geometry. You can still edit and save.");
+                    }
+                    ImGui::End();
+                }
             }
 #endif
 

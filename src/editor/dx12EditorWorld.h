@@ -18,7 +18,8 @@ namespace editor {
     public:
         bool initialize(rhi::graphicsDevice&, const entt::registry&);
         void attach(core::EngineContext&, const entt::registry&);
-        uint64_t tick(entt::registry&, DirectX::XMFLOAT3 eye);
+        uint64_t tick(entt::registry&, DirectX::XMFLOAT3 eye, const std::string& scenePath);
+        const dxcompute::GeometryStats& geometryStats() const { return geometry->stats(); }
         void endFrame();
         void finish();
         void destroy();

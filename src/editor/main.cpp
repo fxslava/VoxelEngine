@@ -380,6 +380,8 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
         }
     }
     if (diagnostics) diagnostics->UnregisterMessageCallback(cookie);
+    if (FAILED(reason))
+        throw std::runtime_error("The Direct3D 12 device was removed. Check the graphics driver and restart ISOLITH.");
     return app.failedToBoot() ? 1 : result;
 #else
     app.run();

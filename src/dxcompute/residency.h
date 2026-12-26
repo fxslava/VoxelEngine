@@ -104,7 +104,8 @@ public:
     // slice of the same mesh dispatch regenerates already-owned slots.
     void plan(compute::svo::VirtualGeometryFrame& frame,
               const std::vector<compute::svo::NeededChunk>& needed, unsigned budget,
-              unsigned refreshBudget = 8, uint64_t retainSince = UINT64_MAX) {
+              unsigned refreshBudget = 8, uint64_t retainSince = UINT64_MAX,
+              Key focus = compute::svo::kInvalidPageKey) {
         using namespace compute::svo;
         frame.phase1(needed, *this);
         std::array<bool, Slots> used{};
@@ -131,7 +132,7 @@ public:
         }
 
         refresh_.clear();
-        const size_t count = frame.takeRefresh(refreshBudget);
+        const size_t count = frame.takeRefresh(refreshBudget, focus);
         for (size_t i = 0; i < count; ++i)
             refresh_.push_back(frame.refreshes()[i].key);
     }

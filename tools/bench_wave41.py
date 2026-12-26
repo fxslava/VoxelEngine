@@ -37,7 +37,7 @@ if not low.exists():
 def run(case):
     backend,variant,task=case.split("-",2)
     dx=backend=="dx"
-    capture=variant not in ("timed","ssd")
+    capture=variant not in ("timed","ssd","profile")
     before=variant=="before"
     working=args.baseline.resolve() if before else root
     build="w4-dx" if dx else "w4-cu"

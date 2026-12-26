@@ -147,7 +147,7 @@ namespace compute::svo {
         // dispatch, up to its remaining request capacity.
         size_t phase2(const std::vector<uint32_t>& freeSlots, uint32_t meshBudget,
                       uint32_t dispatchCapacity = UINT32_MAX);
-        size_t takeRefresh(size_t limit);
+        size_t takeRefresh(size_t limit, PageKey focus = kInvalidPageKey);
         const std::vector<AdditionCandidate>& refreshes() const { return m_refreshes; }
 
         void phase3(IGeometryPhaseSink& sink);

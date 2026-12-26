@@ -47,6 +47,7 @@ public:
     std::unique_lock<std::mutex> holdPublication() const;
     uint64_t generation() const;
     uint64_t viewGeneration() const; // includes previews and withdrawals, never a save token
+    bool previewFocus(VoxelChunkKey&) const; // advisory ordering of dirty work only
     bool invalidateWorld(const TerrainBounds&); // logical changes only, no reads or grants
     uint64_t revision(VoxelChunkKey) const; // local, includes removal
     bool occupied(VoxelChunkKey) const;
@@ -64,7 +65,8 @@ public:
         bool eraseLayer(uint64_t layer);
         VoxelRead lookup(uint64_t layer, TerrainKind, VoxelChunkKey, TerrainPage& out) const; // read own writes
         // Publish the current uncommitted tail. Destruction withdraws every preview.
-        bool preview(uint64_t* outRevision=nullptr, const TerrainBounds* samples=nullptr);
+        bool preview(uint64_t* outRevision=nullptr, const TerrainBounds* samples=nullptr,
+                     const VoxelChunkKey* focus=nullptr);
         bool commit();
     private:
         friend class TerrainStore;

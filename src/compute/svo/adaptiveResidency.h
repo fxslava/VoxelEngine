@@ -193,4 +193,3 @@ private:
     Decision decision_;
 };
 }
-

@@ -198,11 +198,12 @@ namespace compute::svo {
                 m_additions.push_back({chunk.key, chunk.distSq, chunk.guaranteed});
         }
         sortAdditionQueue(m_additions);
-        // Each candidate already has coverage. Prioritize camera-near
-        // samples and finer drawn detail without changing admission order.
+        // Each candidate already has coverage. Refresh near families first.
+        // An expanded ancestor inherits its closest descendant distance,
+        // so break ties coarse-first and retain its dependency priority.
         std::sort(m_refreshes.begin(),m_refreshes.end(),[](const auto& a,const auto& b) {
             if(a.distSq!=b.distSq) return a.distSq<b.distSq;
-            if(pageKeyLod(a.key)!=pageKeyLod(b.key)) return pageKeyLod(a.key)<pageKeyLod(b.key);
+            if(pageKeyLod(a.key)!=pageKeyLod(b.key)) return pageKeyLod(a.key)>pageKeyLod(b.key);
             return a.key<b.key;
         });
         // Keep only still-demanded work. New revisions coalesce by key. Give
@@ -227,8 +228,21 @@ namespace compute::svo {
         m_stats.matched      = 0;
     }
 
-    size_t VirtualGeometryFrame::takeRefresh(size_t limit) {
+    size_t VirtualGeometryFrame::takeRefresh(size_t limit, PageKey focus) {
         const auto count = std::min(limit, m_refreshes.size());
+        // At most one lane for the latest dab. Search only already-dirty,
+        // retained requests, leaving at least one FIFO lane even on retries.
+        if (focus != kInvalidPageKey && limit > 1 && count < m_refreshes.size()) {
+            auto best = m_refreshes.end();
+            for (auto it = m_refreshes.begin(); it != m_refreshes.end(); ++it) {
+                const auto l = pageKeyLod(it->key);
+                if (best != m_refreshes.end() && l >= pageKeyLod(best->key)) continue;
+                if (makePageKey(pageKeyX(focus)>>l, pageKeyY(focus)>>l, pageKeyZ(focus)>>l, l) == it->key)
+                    best = it;
+            }
+            if (best != m_refreshes.end() && best >= m_refreshes.begin()+count)
+                std::rotate(m_refreshes.begin()+count-1, best, best+1);
+        }
         m_waiting.clear();
         for (size_t i = count; i < m_refreshes.size(); ++i)
             m_waiting.emplace(m_refreshes[i].key, i);

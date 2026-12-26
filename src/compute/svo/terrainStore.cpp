@@ -242,7 +242,8 @@ struct TerrainStore::Impl {
     std::shared_ptr<Index> live;
     History history;
     VoxelEditGrid grid{};
-    uint64_t seq=0,end=0,clock=0,view=0;
+    uint64_t seq=0,end=0,clock=0,view=0,focusView=0;
+    VoxelChunkKey focus{};
     size_t tailReaders=0;
     size_t capacity=0,depth=0;
     TerrainStats counts{};
@@ -396,7 +397,7 @@ void TerrainStore::close() {
     m->cache.clear();
     m->history={};
     m->grid={};
-    m->view=m->seq=m->end=0;
+    m->focusView=m->view=m->seq=m->end=0;
     m->counts={};
 }
 bool TerrainStore::bindGrid(VoxelEditGrid g) {
@@ -415,6 +416,12 @@ std::unique_lock<std::mutex> TerrainStore::holdPublication() const {
 }
 uint64_t TerrainStore::generation() const { std::lock_guard lock(m->mutex); return m->seq; }
 uint64_t TerrainStore::viewGeneration() const { std::lock_guard lock(m->mutex); return m->view; }
+bool TerrainStore::previewFocus(VoxelChunkKey& out) const {
+    std::lock_guard lock(m->mutex);
+    if(!m->focusView || m->view!=m->focusView) return false;
+    out=m->focus;
+    return true;
+}
 bool TerrainStore::invalidateWorld(const TerrainBounds& bounds) {
     std::unique_lock write(m->writer,std::try_to_lock);
     if(!write || !m->live || !valid(m->grid)) return false;
@@ -673,7 +680,8 @@ VoxelRead TerrainStore::Transaction::lookup(uint64_t layer,TerrainKind k,VoxelCh
     if(!l) return VoxelRead::Missing;
     return load(s->file.get(),*l,out) ? VoxelRead::Ready : VoxelRead::Failed;
 }
-bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBounds* samples) {
+bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBounds* samples,
+                                        const VoxelChunkKey* focus) {
     if(!s || s->failed || s->delta.empty()) return false;
     auto& p=*s;
     auto& o=p.owner;
@@ -709,6 +717,10 @@ bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBound
         std::lock_guard lock(o.mutex);
         o.live.swap(snapshot);
         o.view=revision;
+        if(focus) {
+            o.focus=*focus;
+            o.focusView=revision;
+        }
         tracePage("preview",{},0,revision);
         p.failed=false;
     }

@@ -84,6 +84,26 @@ TEST_F(Dx12Residency, UnfundedEditedParentCannotOrphanAnUnchangedChild) {
     EXPECT_TRUE(ledger.isResident(right));
 }
 
+TEST_F(Dx12Residency, PreviewAdvancesOnlyAnExistingRefreshAndPreservesTheOldestWaiter) {
+    step({left,right});
+    const auto slot = ledger.pages().at(right).slot;
+    ledger.invalidate(world, {{0,0,0},{64,32,32}}, false);
+    std::vector<NeededChunk> needed{{left,0.f,true},{right,0.f,true}};
+    expandNeededAncestors(needed, SVO_MAX_LODS);
+    ledger.plan(frame,needed,0,2,UINT64_MAX,right);
+    ASSERT_EQ(ledger.refreshes().size(),2u);
+    EXPECT_EQ(pageKeyLod(ledger.refreshes()[0]),SVO_MAX_LODS-1);
+    EXPECT_EQ(ledger.refreshes()[1],right);
+    ledger.apply(frame.batch(),++tick);
+    ledger.flip();
+    ledger.plan(frame,needed,0,2,UINT64_MAX,farPage);
+    EXPECT_EQ(pageKeyLod(ledger.refreshes()[0]),SVO_MAX_LODS-2);
+    EXPECT_TRUE(frame.batch().empty());
+    EXPECT_FALSE(ledger.isResident(farPage));
+    EXPECT_EQ(ledger.pages().at(right).slot,slot);
+    EXPECT_EQ(ledger.pages().at(right).lastVisible,1u);
+}
+
 TEST_F(Dx12Residency, GridReplacementAndEmptySceneDoNotRecycleStaleHandles) {
     step({left, right, farPage});
     ledger.invalidate(world, {}, true);

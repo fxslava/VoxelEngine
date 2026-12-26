@@ -226,8 +226,16 @@ namespace {
                          : !stageHeight(store,*tx,path.stroke,p)) return false;
                 if(!p.finePages) continue;
                 const auto staged=nowUs();
+                // Record the fine spatial cell under the last dab. A revision
+                // alone would also match halo pages far outside the stroke.
+                const auto& center=path.stroke.dabs.back().center;
+                const auto cell=[pitch=32.*path.grid.pitch](double world,double origin) {
+                    return static_cast<int32_t>(std::floor((world-origin)/pitch));
+                };
+                const VoxelChunkKey focus{0,cell(center.x,path.grid.originX),cell(center.y,path.grid.originY),
+                                          cell(center.z,path.grid.originZ)};
                 uint64_t revision=0;
-                if(p.cancel || !tx->preview(&revision,p.hasBounds ? &p.changed : nullptr)) {
+                if(p.cancel || !tx->preview(&revision,p.hasBounds ? &p.changed : nullptr,&focus)) {
                     p.message="Terrain preview failed. Stroke rolled back.";
                     return false;
                 }
@@ -236,12 +244,6 @@ namespace {
                 fine+=p.finePages;
                 ancestors+=p.ancestors;
                 const auto& t=terrainTiming;
-                // Record the fine spatial cell under the last dab. A revision
-                // alone would also match halo pages far outside the stroke.
-                const auto& center=path.stroke.dabs.back().center;
-                const auto cell=[pitch=32.*path.grid.pitch](double world,double origin) {
-                    return static_cast<int64_t>(std::floor((world-origin)/pitch));
-                };
                 LOG_INFO("[SculptPreview] mode={} revision={} generation={} dabs={} input_us={} published_us={} "
                          "latest_us={} rays={} queue_us={} pick_us={} stage_us={} dispatch_us={} filter_us={} "
                          "preview_us={} sample_wait_us={} dispatch_wait_us={} samples={} dispatches={} fine={} ancestors={} "
@@ -250,7 +252,7 @@ namespace {
                          batch.back().inputUs,batch.size(),started-batch.front().inputUs,picked-started,staged-picked,
                          micros(t.dispatch),micros(t.filter),published-staged,micros(t.sampleWait),micros(t.dispatchWait),
                          t.samples,t.dispatches,p.finePages,p.ancestors,
-                         cell(center.x,path.grid.originX),cell(center.y,path.grid.originY),cell(center.z,path.grid.originZ));
+                         focus.x,focus.y,focus.z);
             }
             if(!updates || p.cancel) { p.message="No samples changed."; return false; }
             const auto start=nowUs();

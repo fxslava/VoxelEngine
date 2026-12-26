@@ -352,8 +352,11 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
     }
     const bool retain = AdaptiveResidency::enabled() && !needed.empty() &&
         !minimumLod_ && stats_.gpu.requiredVertices < .80f*capacity_;
+    VoxelChunkKey tip;
+    const auto focus = edits_ && edits_->terrain().previewFocus(tip)
+        ? makePageKey(tip.x, tip.y, tip.z, 0) : kInvalidPageKey;
     residency_.plan(plan_, needed, Batch, Refresh,
-                    retain ? tick_-std::min(tick_,uint64_t(24)) : UINT64_MAX);
+                    retain ? tick_-std::min(tick_,uint64_t(24)) : UINT64_MAX, focus);
     const auto previousChecks = stats_.refreshSlotChecks;
     const auto previousDeferred = stats_.refreshDeferred;
     // The upload ring has already retired. Order staging and submission

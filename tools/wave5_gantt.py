@@ -326,7 +326,9 @@ def analyze(data, output, label):
     data["selection"]=[summary[k] for k in ("mean_selected","mean_selected_l0","uncovered_frames")]+[
             metric(frames,k) for k in ("preview","refresh")]+[
             metric(frames,k) if label.startswith("cu") else "—" for k in ("d2h","h2d")]
-    windows=[(55,164)] if label.endswith("height") else [(135,164),(250,279)]
+    # Input and script ticks count completed Presents. CSV labels the
+    # closing Present. Keep the older diagnostic windows for reproducibility.
+    windows=[(56,165),(55,164)] if label.endswith(("height","voxel")) else [(136,165),(251,280),(135,164),(250,279)]
     return dict(all=summary,trailing=data["trailing"],alignment_ns=data["alignment_ns"],fence_joins=sum(s["joins"] for s in data["steps"]),
                 nested_calls=sum(s["nested"] for s in data["steps"]),
                 windows={f"{lo}-{hi}":stats([f for f in frames if lo<=f["frame"]<=hi]) for lo,hi in windows})
@@ -336,7 +338,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source",type=Path)
     parser.add_argument("output",type=Path)
-    parser.add_argument("routes",nargs="+",choices=["travel","height"])
+    parser.add_argument("routes",nargs="+",choices=["travel","height","voxel"])
     parser.add_argument("--check",action="store_true")
     args=parser.parse_args()
     args.output.mkdir(exist_ok=True,parents=True)
@@ -354,9 +356,9 @@ def main():
         assert data["cu"]["gpu"]==data["dx"]["gpu"]
         assert data["cu"]["route"]==data["dx"]["route"]
         assert data["cu"]["route"][3:5]==["960","540"]
-        page=page.replace("@@TITLE@@","Camera streaming" if travel else "Continuous height sculpt")
-        page=page.replace("@@ROUTE@@","Camera cuts at frames 135 and 250." if travel else
-                          "Stationary sculpt from frame 55 to 164. Release at 165.")
+        page=page.replace("@@TITLE@@","Camera streaming" if travel else f"Continuous {route} sculpt")
+        page=page.replace("@@ROUTE@@","Camera cuts after Presents 135 and 250." if travel else
+                          "Held inputs 55–164. See intervals ending at Presents 56–165.")
         payload=gzip.compress(json.dumps(data,separators=(",",":")).encode(),mtime=0)
         dest=args.output/(route+".html")
         dest.write_text(page.replace("@@GZIP@@",base64.b64encode(payload).decode()),encoding="utf-8")

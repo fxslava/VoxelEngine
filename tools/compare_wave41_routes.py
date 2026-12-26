@@ -47,20 +47,35 @@ def keys(events):
     return counts
 
 
-def compare(bench):
+def compare(bench, controls=None):
+    controls = controls or bench
     results = {}
     for backend in ("cu", "dx"):
         for control, tasks in (("control", ["height", "voxel"]), ("moving-control", ["moving"])):
-            reference = bench / f"{backend}-final-{control}"
+            reference = controls / f"{backend}-final-{control}"
+            variant = "final"
             if not (reference / "engine.log").exists():
-                continue
+                variant = "profile"
+                reference = controls / f"{backend}-{variant}-{control}"
+                if not (reference / "engine.log").exists():
+                    continue
             base, _ = trace(reference)
             for task in tasks:
-                case = f"{backend}-final-{task}"
+                case = f"{backend}-{variant}-{task}"
                 edits, gaps = trace(bench / case)
                 timed = (base-edits)+(edits-base)
                 net = (keys(base)-keys(edits))+(keys(edits)-keys(base))
+                # Locate each unmatched key in both runs. Two asynchronous
+                # controls can differ before input begins. Keep signed evidence.
+                timelines = []
+                for event, key in sorted(net):
+                    def occurrences(stream):
+                        return sorted(f for (f, e, k), n in stream.items()
+                                      if event == e and key == k for _ in range(n))
+                    timelines.append(dict(event=event, key=key, control=occurrences(base), edit=occurrences(edits)))
                 results[case] = dict(frame_event_key_differences=sum(timed.values()),
+                                     first_timing_delta=min((f for f, _, _ in timed), default=None),
+                                     unmatched=timelines,
                                      before_press=sum(n for (i, _, _), n in timed.items() if i < 55),
                                      unordered_event_key_differences={
                                          kind: sum(n for (e, _), n in net.items() if e == kind)
@@ -71,6 +86,6 @@ def compare(bench):
 
 if __name__ == "__main__":
     root = Path(sys.argv[1])
-    output = json.dumps(compare(root), indent=2)
+    output = json.dumps(compare(root, Path(sys.argv[2]) if len(sys.argv)>2 else None), indent=2)
     (root / "paired.json").write_text(output+"\n")
     print(output)

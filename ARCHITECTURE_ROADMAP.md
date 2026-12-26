@@ -371,9 +371,34 @@ to plan it against.
 **Virtual terrain and hybrid sculpting** (under validation). Retired canvas entry points stay
 disabled. A scene provider publishes local height spans and masked voxel bricks through
 a durable journal. Only Vista, feedback and their coverage dependencies admit mirrors.
-See the [contracts](docs/wave4-contract.md) and [Wave 4 release assessment](docs/wave4.md).
+See the [storage contracts](docs/wave4-contract.md), [Wave 5 ownership diagram](docs/wave5-architecture.md)
+and [release gates](docs/wave5.md).
 
-5. **The cubic clipmap, and a seam that is provably closed.** *Landed.*
+**Shared camera policy and continuous authoring** (partially integrated, release blocked).
+
+- Vista bootstraps the active volume. Uniqued PageIDs refine it at their recorded epoch.
+  Use cascade coordinates at the policy boundary. Heat the selected coverage run in its
+  own cascade. Track positive owners, gradients and ancestors explicitly.
+- Both paths use the shared adaptive controller and geometry queues. Charge both mesh
+  buffers to the scene limit. Admit up to 24 logical meshes and eight retained replacements
+  per step. Physical halos and scratch must be counted separately. Require matched
+  pressure decisions in `Wave5Parity.MatchedDensityDecisions1537` and both original
+  isolation fixtures. Check disposal through the owning pager and stable bindings.
+- Render admissions come exclusively from camera demand. Authoring samples privately,
+  publishes regional revisions and can refresh existing mirrors in place. Continuous input
+  owes one publication for every valid held frame including zero motion. A discrete stamp
+  fires once. Keep the same transaction through commit or withdrawal and preserve history.
+  Fail explicitly on GPU or storage exhaustion. Preserve source representations and use
+  sparse queries throughout. Keep one Sculpt palette and input owner in EditorApp.
+- Enforce payload and journal limits before staging or appending. Prove total storage
+  bounds including metadata, readers and recovery files before declaring storage closed.
+- Gate removal of alternate execution paths on equivalent tests. Require per-frame key,
+  heat, admission, LOD, slot and visibility comparisons plus pixel checks at pressure and
+  after cuts. Resolve divergent floor decisions, missed frame deadlines, the Mountain
+  seam and held-input latency before release. See `tools/validate_wave5.ps1`.
+
+5. **The cubic clipmap and its exact logical partition.** *Landed.* The partition
+   proof covers volume membership. Raster continuity across LODs remains a release gate.
 
    **The spherical shells were unfixable, and here is the arithmetic.** A cascade covered a
    ball of radius R=4 in its OWN units and cut a hole of `ceil(R/2) = 2` units for the

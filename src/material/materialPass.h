@@ -157,10 +157,10 @@ class MaterialPass {
         f.row.overflows=p[1];
         for(U i=0;i<count;++i){
             U v=p[2+i]-1;int l=int(v>>29);
-            float pitch=s.step*float(4<<l);
+            float pitch=(s.step/16.f)*float(4<<l);
             demand.push_back({int(v&1023)-512+int(std::floor((cam.x-s.ox)/pitch)),
                 int((v>>10)&511)-256+int(std::floor((cam.y-s.oy)/pitch)),
-                int((v>>19)&1023)-512+int(std::floor((cam.z-s.oz)/pitch)),l});
+                int((v>>19)&1023)-512+int(std::floor((cam.z-s.oz)/pitch)),l-4});
         }
         f.feedback.unmapAfterRead();
     }
@@ -171,7 +171,7 @@ class MaterialPass {
             U h=hash(k)&131071;
             while(index[h*4+3])h=(h+1)&131071;
             index[h*4]=U(k.x);index[h*4+1]=U(k.y);index[h*4+2]=U(k.z);
-            index[h*4+3]=((slot+1)<<4)|U(k.lod);index[524288+slot]=atlas.preview[slot];
+            index[h*4+3]=((slot+1)<<4)|U(k.lod+4);index[524288+slot]=atlas.preview[slot];
         });
         memcpy(f.table.map(),index.data(),tableBytes);f.table.unmap();
         barrier(cmd,table.getNative(),psRead,copyDst);
@@ -253,7 +253,7 @@ public:
     void bind(LightingData& l,U)const{
         auto& s=wave6::settings;
         l.w6Pool=poolView.index;l.w6Table=tableView.index;
-        l.w6Enabled=s.enabled;l.w6View=U(s.view);l.w6Grid={s.ox,s.oy,s.oz,s.step};
+        l.w6Enabled=s.enabled;l.w6View=U(s.view);l.w6Grid={s.ox,s.oy,s.oz,s.step/16.f};
     }
     void schedule(renderGraph& graph,const RenderContext& ctx){
         auto& s=wave6::settings;

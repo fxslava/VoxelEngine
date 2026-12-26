@@ -148,7 +148,7 @@ public:
             else if(s.decode && need.size()<limit)need.push_back(k);
         }
         for(auto k:need){
-            if(k.lod<0||k.lod>3)continue;
+            if(k.lod<-4||k.lod>3)continue;
             int n=1<<(s.lod-k.lod-2);
             int x=divFloor(k.x,n),y=divFloor(k.y,n),z=divFloor(k.z,n);
             Job j{};j.key=k;j.seed=s.seed;j.latentLod=s.lod;j.components=stride;

@@ -72,6 +72,20 @@ W6_FN int w6Fold(int distanceQ,uint shift) {
     return ((s*s*(1536-s))>>18)-1024;
 }
 
+// Band-limited volumetric grain. Signed world cells remain fixed during
+// refinement. Each octave fades before its cell becomes sub-sample.
+W6_FN float w6Value(int x,int y,int z,uint seed) {
+    return float(w6CellID(x,y,z,seed)&65535u)*(2.f/65535.f)-1.f;
+}
+W6_FN float w6Grain(float x,float y,float z,uint seed) {
+    int i=int(W6_FLOOR(x)), j=int(W6_FLOOR(y)), k=int(W6_FLOOR(z));
+    float u=w6Ease(x-float(i)),v=w6Ease(y-float(j)),w=w6Ease(z-float(k));
+    float a=w6Mix(w6Value(i,j,k,seed),w6Value(i+1,j,k,seed),u);
+    float b=w6Mix(w6Value(i,j+1,k,seed),w6Value(i+1,j+1,k,seed),u);
+    float c=w6Mix(w6Value(i,j,k+1,seed),w6Value(i+1,j,k+1,seed),u);
+    float d=w6Mix(w6Value(i,j+1,k+1,seed),w6Value(i+1,j+1,k+1,seed),u);
+    return w6Mix(w6Mix(a,b,v),w6Mix(c,d,v),w);
+}
 W6_FN W6Out w6Decode(W6In a) {
     // Tilt and compress the cells along the bedding plane normal. Each term
     // has a dyadic scale and is quantized independently, before the shear.
@@ -91,7 +105,7 @@ W6_FN W6Out w6Decode(W6In a) {
 
     // Filter the surficial skin in world units. Its support is finite and
     // does not change with decoder LOD. Deep cuts read only intrinsic rock.
-    float depth=W6_ABS(a.y-a.height);
+    float depth=W6_ABS(a.y-a.height)*(.45f+.55f*w6Sat(a.ny));
     float skin=w6Sat(a.surface)*w6Ease((9.f-depth)/7.5f);
     float upright=w6Ease((a.ny-.52f)*2.5f);
     float foliage=skin*upright*w6Sat(a.grass);
@@ -111,7 +125,18 @@ W6_FN W6Out w6Decode(W6In a) {
     float thin=W6_SIN(2.72f*bed+.7f*lamina);
     float grain=W6_SIN(3.43f*a.x+5.25f*a.y+2.42f*a.z+3.1f*thin)
                *W6_SIN(3.05f*a.z-1.6f*a.x+.5f*bed+lamina);
-    float bands=.18f*ribbon+detail*(.19f*lamina+.10f*thin+.14f*grain);
+    float large=w6Grain(.25f*a.x,.375f*a.y,.25f*a.z,salt);
+    float small=w6Grain(a.x,1.5f*a.y,a.z,salt+7u)*w6Sat(1.35f-a.spacing);
+    float chips=0.f, grit=0.f;
+    if(a.spacing<.45f) {
+        chips=w6Grain(3.f*a.x,5.f*a.y,3.f*a.z,salt+17u)*w6Sat(1.35f-3.f*a.spacing);
+        grit=w6Grain(11.f*a.z,13.f*a.x,10.f*a.y,salt+37u)*w6Sat(1.35f-9.f*a.spacing);
+    }
+    float fracture=w6Sat(1.f-W6_ABS(large+.25f*small+.10f*chips)/(.035f+.15f*a.spacing));
+    fracture=fracture*fracture*w6Sat(1.1f-a.spacing);
+    float bands=.23f*ribbon+detail*(.24f*lamina+.15f*thin+.14f*grain);
+    float flake=.28f*large+.36f*small+.40f*chips+.48f*grit;
+    float fleck=w6Sat(.5f+chips+grit);
     float oxide=w6Ease((ribbon-.42f)*2.f)*(.73f+.27f*lamina);
 
     // Mineralized seams at Voronoi bisectors and dark fissures in the rind.
@@ -127,12 +152,13 @@ W6_FN W6Out w6Decode(W6In a) {
     float soil=foliage*(.57f+.43f*fold);
     float patina=skin*(.5f+.5f*bend)*(.5f+.5f*lamina);
     float strength=1.f-.55f*skin;
-    float tone=1.f+strength*(bands+.57f*value*detail)-.72f*crack-.08f*patina;
+    float tone=w6Sat(.45f+strength*(.5f*bands+.36f*value*detail)+.42f*flake-.54f*crack-.35f*fracture-.04f*patina)*2.f;
     float tint=strength*(.54f*hue*detail+.24f*oxide);
     float red=w6Mix(a.r,a.sr,skin)*tone*(1.f+tint-.12f*soil);
     float green=w6Mix(a.g,a.sg,skin)*tone*(1.f+.16f*soil);
     float blue=w6Mix(a.b,a.sb,skin)*tone*(1.f-.86f*tint-.10f*soil);
     // Warm calcite and pale silica contrast with the surrounding minerals.
+    seam=seam*(1.2f+.8f*fleck)+.16f*fracture*w6Ease(.4f+small+value);
     red+=seam*1.12f+.10f*frost;
     green+=seam*(.83f+.18f*lamina)+.11f*frost;
     blue+=seam*(.55f+.32f*lamina)+.13f*frost;
@@ -148,10 +174,14 @@ W6_FN W6Out w6Decode(W6In a) {
     float nx=ridge*(gx+.125f*gy-.25f*gz)+.11f*bedding;
     float ny=ridge*(1.5f*gy)+bedding;
     float nz=ridge*(gz-.125f*gy+.25f*gx)-.06f*bedding;
-    float height=.5f+relief*(bands+.45f*seam-.75f*crack+.24f*value*detail);
+    float chipSlope=.24f+.4f*relief;
+    nx+=chipSlope*(.48f*chips+.52f*grit+.18f*small);
+    ny+=chipSlope*(.51f*small-.46f*grit+.39f*chips-.32f*fracture);
+    nz+=chipSlope*(.27f*small-.6f*chips+.37f*grit);
+    float height=.5f+.25f*flake+relief*(bands+.45f*seam-.75f*crack+.24f*value*detail);
     float rough=w6Mix(a.rough,a.srough,skin)+.065f*patina+.15f*crack-.35f*seam+.10f*value*detail;
     float metal=w6Mix(a.metal,a.smetal,skin)+.18f*seam;
-    float ao=1.f-.56f*crack-.05f*patina;
+    float ao=1.f-.56f*crack-.05f*patina-.6f*fracture;
     W6Out o;
     o.color=w6Pack(w6Gamma(red*a.gain),w6Gamma(green*a.gain),w6Gamma(blue*a.gain),rough);
     o.relief=w6Pack(.5f*nx+.5f,.5f*ny+.5f,.5f*nz+.5f,height);

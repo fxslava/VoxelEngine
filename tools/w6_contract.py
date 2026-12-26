@@ -1,10 +1,10 @@
 import itertools, math, struct
 assert struct.calcsize("<4i4I12I5f3I")==112
-for l,d in itertools.product((5,6,7),range(4)):
+for l,d in itertools.product((5,6,7),range(-4,4)):
  for brick in range(-130,131):
-  q=brick*4*(1<<d)
+  q=brick*4*(2**d)
   for s in range(4):
-   p=q+s*(1<<d)
+   p=q+s*(2**d)
    assert p//(1<<l)==q//(1<<l)
    assert p/(1<<l)==q//(1<<l)+(p%(1<<l))/(1<<l)
 for dim in (2,3):

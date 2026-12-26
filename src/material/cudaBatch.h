@@ -96,7 +96,7 @@ public:
         if (b.count && (!b.jobs || !compactOutput)) throw std::invalid_argument("Missing CUDA batch storage");
         for (U i=0;i<b.count;++i) {
             const Job& j=b.jobs[i];
-            if (j.key.lod<0 || j.key.lod>3 || j.latentLod<5 || j.latentLod>7 ||
+            if (j.key.lod<-4 || j.key.lod>3 || j.latentLod<5 || j.latentLod>7 ||
                 (j.components!=32 && j.components!=256)) throw std::invalid_argument("Invalid CUDA job");
             const auto capacity=b.halfCapacity/j.components;
             for (auto v:j.surface) if(v>=capacity) throw std::out_of_range("CUDA surface corner");

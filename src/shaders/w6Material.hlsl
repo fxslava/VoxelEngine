@@ -29,9 +29,9 @@ void Decode(uint3 g: SV_GroupID, uint t: SV_GroupIndex) {
     }
     GroupMemoryBarrierWithGroupSync();
     int3 coord=k.xyz*4+int3(t&3,(t>>2)&3,t>>4);
-    float pitch=grid.w*float(1u<<k.w);
+    float pitch=grid.w*(float(1u<<(k.w+4))*(1.0/16.0));
     float3 pos=grid.xyz+float3(coord)*pitch;
-    float3 f=frac(float3(coord)*float(1u<<k.w)/float(1u<<meta.z));
+    float3 f=frac(float3(coord)*(float(1u<<(k.w+4))*(1.0/16.0))/float(1u<<meta.z));
     W6In a;
     a.x=pos.x;a.y=pos.y;a.z=pos.z;a.spacing=pitch;
     a.seed=meta.y;a.layer=tag.y;a.gain=asfloat(tag.x);a.surface=float(tag.z&1);

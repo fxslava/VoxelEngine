@@ -48,9 +48,9 @@ extern "C" __global__ void w6_material(const W6Job* __restrict__ jobs,
     __syncthreads();
     int x=j.k.x*4+int(t&3), y=j.k.y*4+int((t>>2)&3), z=j.k.z*4+int(t>>4);
     // Masking implements the nonnegative remainder even for negative keys.
-    uint n=1u<<(j.latentLod-j.k.w);
+    uint n=1u<<(int(j.latentLod)-j.k.w);
     float fx=float(uint(x)&(n-1))/n, fy=float(uint(y)&(n-1))/n, fz=float(uint(z)&(n-1))/n;
-    float pitch=j.step*float(1u<<j.k.w);
+    float pitch=j.step*(float(1u<<(j.k.w+4))*(1.f/16.f));
     W6In a;
     a.x=j.ox+float(x)*pitch; a.y=j.oy+float(y)*pitch; a.z=j.oz+float(z)*pitch;
     a.spacing=pitch; a.seed=j.seed; a.layer=j.layer; a.surface=float(j.flags&1); a.gain=j.gain;

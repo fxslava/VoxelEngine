@@ -92,7 +92,7 @@ W6In interpolate(const Job& j,Features features,int t) {
 void selfTest() {
     require(halfValue(1)==std::ldexp(1.,-24) && halfValue(0xfc00-1)==-65504.,"FP16 limits");
     int tested=0;
-    for(uint stride:{32u,256u}) for(uint lod:{5u,6u,7u}) for(int decoded=0;decoded<=3;++decoded)
+    for(uint stride:{32u,256u}) for(uint lod:{5u,6u,7u}) for(int decoded=-4;decoded<=3;++decoded)
     for(int key:{-33,-9,-1,0,7,31}) {
         Job j{};
         j.components=stride; j.latentLod=lod; j.key={key,-key-1,key+2,decoded};
@@ -169,7 +169,7 @@ bool compare(const char* path,Matched* kept=nullptr) {
 
     for(uint i=0;i<jobs;++i) {
         const auto& j=batch[i];
-        require(j.key.lod>=0 && j.key.lod<=3 && j.latentLod>=5 && j.latentLod<=7,"invalid LOD");
+        require(j.key.lod>=-4 && j.key.lod<=3 && j.latentLod>=5 && j.latentLod<=7,"invalid LOD");
         require(j.components==32 || j.components==256,"invalid layout");
         require(j.step>0 && std::isfinite(j.gain),"invalid step or gain");
         require(slots.insert(j.slot).second,"same output slot assigned twice");

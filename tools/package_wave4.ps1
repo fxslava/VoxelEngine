@@ -2,11 +2,13 @@
 param(
     [string]$Destination = 'artifacts/ISOLITH/Wave4',
     [string]$Example,
-    [string]$Mountain
+    [string]$Mountain,
+    [switch]$Wave5
 )
 $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
+    $manifest = if ($Wave5) { "wave5" } else { "wave4" }
     $root = (Get-Location).Path
     $Destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
     foreach ($mode in 'dx','cu') {
@@ -90,7 +92,7 @@ try {
             $hashes[$cmd.Name]=(Get-FileHash -LiteralPath $cmd.FullName).Hash
         }
         [ordered]@{ revision=(git rev-parse HEAD); cuda=$flag; configuration='Release'; sha256=$hashes } |
-            ConvertTo-Json -Depth 4 | Set-Content "$dest/config/wave4.json" -Encoding utf8
+            ConvertTo-Json -Depth 4 | Set-Content "$dest/config/$manifest.json" -Encoding utf8
         Write-Host "Staged $dest"
     }
 } finally { Pop-Location }

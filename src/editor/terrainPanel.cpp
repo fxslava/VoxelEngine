@@ -52,7 +52,8 @@ namespace {
     // Nearby cursor rays revisit the same bricks. Retain up to 2 MiB of
     // private readbacks for this captured revision. One worker uses the
     // callback at a time; a new scene or edit drops the entire snapshot.
-    TerrainSampler cached(TerrainSampler sample,const SceneEdits& source) {
+    enum class SampleScope { Visible, StrokeBase };
+    TerrainSampler cached(TerrainSampler sample,const SceneEdits& source,SampleScope scope=SampleScope::Visible) {
         if(!sample) return {};
         struct Brick {
             VoxelChunkKey key{};
@@ -64,13 +65,14 @@ namespace {
             std::array<Brick,64> bricks{};
         };
         return [sample=std::move(sample),source,version=source->generation(),atlas=source->terrain().generation(),
-                cache=std::make_shared<Cache>()](VoxelChunkKey key,uint8_t* out) {
+                scope,cache=std::make_shared<Cache>()](VoxelChunkKey key,uint8_t* out) {
             auto current=[&] { return version==source->generation() && atlas==source->terrain().generation(); };
             if(!current()) return false;
             auto* slot=&cache->bricks[0];
             // Each batch may see the previous preview. A reused sampler must
             // drop stale private bricks even though the stroke is uncommitted.
-            const auto revision=source->terrain().revision(key);
+            auto stamp=[&] { return scope==SampleScope::StrokeBase ? uint64_t{} : source->terrain().revision(key); };
+            const auto revision=stamp();
             for(auto& brick:cache->bricks) {
                 if(brick.use && brick.key==key) {
                     if(brick.revision!=revision) { slot=&brick; break; }
@@ -80,7 +82,7 @@ namespace {
                 }
                 if(brick.use<slot->use) slot=&brick;
             }
-            if(!sample(key,out) || !current() || revision!=source->terrain().revision(key)) return false;
+            if(!sample(key,out) || !current() || revision!=stamp()) return false;
             slot->revision=revision;
             if(!slot->payload) slot->payload=std::make_unique<uint8_t[]>(VoxelDataProvider::pageBytes);
             std::memcpy(slot->payload.get(),out,VoxelDataProvider::pageBytes);
@@ -191,6 +193,11 @@ namespace {
             if(!tx) { p.message="Terrain busy or changed"; return false; }
             uint64_t updates=0, fine=0, ancestors=0;
             const auto mode=voxel?"voxel":"height";
+            // During this single-writer transaction voxel masks can only grow.
+            // stageVoxel resolves every read against tx.lookup, so cached bytes
+            // are used only outside the stroke mask. Picking remains revision-aware.
+            // Destroy the window on rollback or commit, including a failed preview.
+            const auto base=voxel ? cached(path.sample,source,SampleScope::StrokeBase) : TerrainSampler{};
             Ray ray;
             for(;;) {
                 {
@@ -215,7 +222,7 @@ namespace {
                     haveHit=path.havePrevious;
                 }
                 if(path.stroke.dabs.empty()) continue;
-                if(voxel ? !stageVoxel(store,*tx,path.stroke,path.sample,p)
+                if(voxel ? !stageVoxel(store,*tx,path.stroke,base,p)
                          : !stageHeight(store,*tx,path.stroke,p)) return false;
                 // Quantized or already-flat samples still publish their
                 // frame's support, without adding no-op journal records.

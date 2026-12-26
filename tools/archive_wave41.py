@@ -9,15 +9,18 @@ from zipfile import ZipFile, ZIP_DEFLATED
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("release", type=Path)
-    folder = parser.parse_args().release
+    parser.add_argument("--wave5", action="store_true")
+    args = parser.parse_args()
+    folder = args.release
+    version = "5" if args.wave5 else "4.1"
     for name in ("DX12", "Portable"):
         source = folder / name
-        config = "config/wave4.json"
+        config = "config/wave5.json" if args.wave5 else "config/wave4.json"
         manifest = json.loads((source / config).read_text(encoding="utf-8-sig"))
         files = manifest["sha256"]
         if name == "DX12" and any(k.lower().endswith((".ptx", "editorcuda.exe")) for k in files):
             raise ValueError("Unexpected CUDA content")
-        dest = folder / f"ISOLITH-4.1-{name}.zip"
+        dest = folder / f"ISOLITH-{version}-{name}.zip"
         with ZipFile(dest, "x", ZIP_DEFLATED, compresslevel=2) as archive:
             for path in [config, *files]:
                 if not (source / path).resolve().is_relative_to(source.resolve()):

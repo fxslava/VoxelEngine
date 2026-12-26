@@ -547,6 +547,8 @@ namespace compute::svo {
 
         const auto& records = m_resolution->records();
         out.reserve(records.size());
+        std::unordered_map<PageKey, uint32_t> childCounts;
+        childCounts.reserve(records.size());
 
         for (const auto& [macroIdx, record] : records) {
             // A stale run still occupies its slot and remains evictable off screen.
@@ -560,10 +562,18 @@ namespace compute::svo {
                                                     (int32_t)record.cz, lod);
                 view.slot             = macroIdx;
                 view.lastVisibleFrame = record.lastUsedTick;
-                view.residentChildren = (lod > 0 && record.lod[lod - 1].valid()) ? 1u : 0u;
-
+                // Grouped parents can be anchored in any of eight different
+                // child records. Legacy mips keep the original chunk anchor.
+                if (lod+1 < SVO_MAX_LODS) {
+                    const int mask=coarseAt(lod+1) ? -int(coarseGroupSpan(lod+1)) : -1;
+                    ++childCounts[makePageKey(record.cx&mask,record.cy&mask,record.cz&mask,lod+1)];
+                }
                 out.push_back(view);
             }
+        }
+        for (auto& view : out) {
+            const auto children=childCounts.find(view.key);
+            if (children!=childCounts.end()) view.residentChildren=children->second;
         }
     }
 

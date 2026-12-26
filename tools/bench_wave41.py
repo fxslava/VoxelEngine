@@ -16,6 +16,7 @@ parser.add_argument("scene",type=Path,help="Wave 4 Canyon snapshot")
 parser.add_argument("cases",nargs="+")
 parser.add_argument("--baseline",type=Path,help="Instrumented Wave 4 tree")
 parser.add_argument("--packages",type=Path)
+parser.add_argument("--recovery",type=Path,help="Fresh isolated recovery directory per case, optionally on another volume")
 args = parser.parse_args()
 out = args.out.resolve()
 out.mkdir(parents=True,exist_ok=True)
@@ -36,7 +37,7 @@ if not low.exists():
 def run(case):
     backend,variant,task=case.split("-",2)
     dx=backend=="dx"
-    capture=variant!="timed"
+    capture=variant not in ("timed","ssd")
     before=variant=="before"
     working=args.baseline.resolve() if before else root
     build="w4-dx" if dx else "w4-cu"
@@ -69,9 +70,11 @@ def run(case):
         eye=["0","240","-800","--headless-pitch","0.35","--headless-pivot","840"]
     elif task!="control":
         raise ValueError(case)
-    env=dict(os.environ,LOCALAPPDATA=str(d/"session"),ISOLITH_PAGE_TRACE=str(d/"events.csv"),
+    recovery=args.recovery.resolve()/case if args.recovery else d/"session"
+    recovery.mkdir(parents=True)
+    (d/"recovery.txt").write_text(str(recovery))
+    env=dict(os.environ,LOCALAPPDATA=str(recovery),ISOLITH_PAGE_TRACE=str(d/"events.csv"),
              ISOLITH_ADAPTIVE="0" if variant=="fixed" else "1")
-    (d/"session").mkdir()
     cmd=list(map(str,[app,"--backend","dx12" if dx else "cuda","--scene",scene,
         "--headless-size",960,540,"--exit-after-frame",frames,*(["--capture-dir",d] if capture else []),
         "--headless-camera",*eye,*([] if task in ("mountain","legacy") else ["--show-sculpt"]),*extra]))

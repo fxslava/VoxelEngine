@@ -2,6 +2,7 @@
 #include <shellapi.h>
 
 #include <cctype>
+#include <cwchar>
 #include <string>
 #include <stdexcept>
 
@@ -158,6 +159,15 @@ namespace {
                 for (auto& v : options.headlessEye) v = static_cast<float>(_wtof(argv[++i]));
                 options.headlessPitch = static_cast<float>(_wtof(argv[++i]));
                 options.headlessPivot = static_cast<float>(_wtof(argv[++i]));
+                continue;
+            }
+            if (wcscmp(argv[i], L"--sculpt-start") == 0) {
+                if (++i>=argc) throw std::invalid_argument("Missing --sculpt-start tick");
+                wchar_t* end=nullptr;
+                const auto tick=std::wcstoul(argv[i],&end,10);
+                if (*end || tick<20 || tick>100000)
+                    throw std::invalid_argument("--sculpt-start expects a tick from 20 to 100000");
+                options.sculptStart=static_cast<uint32_t>(tick);
                 continue;
             }
             if (wcscmp(argv[i], L"--stationary-sculpt") == 0) {

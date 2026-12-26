@@ -13,7 +13,7 @@ import re
 from analyze_wave41 import analyze, dist, records, table
 
 
-def audit(case, out):
+def audit(case, out, press=55):
     metrics = analyze(case, out)
     log = (case / "engine.log").read_text(encoding="utf-8-sig", errors="replace")
     down = [int(f) for f in re.findall(r"\[SculptInput\] (\d+) mouse .*? left true", log)]
@@ -68,7 +68,7 @@ def audit(case, out):
             inclusive.append(delay)
     table(out / "inputs.csv", rows)
     d = dist(latencies)
-    frame_gate = (down == list(range(55, 165)) and frames == down and
+    frame_gate = (down == list(range(press, press+110)) and frames == down and
                   all(b > a for a, b in zip(revisions, revisions[1:])) and
                   all(int(row["rays"]) == 1 and float(row["seconds"]) > 0 for row in previews)
                   and metrics["events"].get("preview") == len(frames)

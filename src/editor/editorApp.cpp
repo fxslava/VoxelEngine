@@ -574,7 +574,7 @@ namespace editor {
 
         if (runOptions.headlessCameraSet) {
             const float dx=runOptions.sculptTravel
-                ? 6.f * route::easeInOut((float(frameIndex)-55.f)/109.f) : 0.f;
+                ? 6.f * route::easeInOut((float(frameIndex)-float(runOptions.sculptStart))/109.f) : 0.f;
             camera.setPose(DirectX::XMFLOAT3{ runOptions.headlessEye[0]+dx,
                                               runOptions.headlessEye[1],
                                               runOptions.headlessEye[2] },
@@ -1711,16 +1711,18 @@ namespace editor {
 
             {
                 const bool live=!runOptions.liveSculpt.empty();
-                if (runOptions.exerciseSculpt && frameCount>=35 && frameCount<=(live?185:85)) {
-                    if (live && frameCount==35)
+                const auto press=runOptions.sculptStart;
+                const auto release=press+(live?110u:13u);
+                if (runOptions.exerciseSculpt && frameCount>=press-20 && frameCount<=release+(live?20u:17u)) {
+                    if (live && frameCount==press-20)
                         terrainPanel.setReplayBrush(runOptions.liveSculpt.find("voxel")!=std::string::npos);
-                    if (live && frameCount==165 && runOptions.liveSculpt.find("cancel-")==0)
+                    if (live && frameCount==release && runOptions.liveSculpt.find("cancel-")==0)
                         terrainPanel.cancelStroke();
                     const auto& viewport=editorUI.viewportControls();
                     auto o=viewport.imageOrigin(), s=viewport.imageExtent();
-                    const float t=std::clamp((float(frameCount)-55.f)/(live?109.f:12.f),0.f,1.f);
+                    const float t=std::clamp((float(frameCount)-float(press))/(live?109.f:12.f),0.f,1.f);
                     const ImVec2 point{o.x+s.x*(runOptions.stationarySculpt ? .5f : .47f+t*.06f),o.y+s.y*.5f};
-                    const bool down=frameCount>=55 && frameCount<(live?165:68);
+                    const bool down=frameCount>=press && frameCount<release;
                     inputUs=clockUs();
                     renderer.replayMouse(point,down);
                     LOG_INFO("[SculptInput] {} mouse {:.2f} {:.2f} left {}",frameCount,point.x,point.y,down);

@@ -42,6 +42,7 @@ namespace editor {
         std::string liveSculpt;
         bool sculptTravel = false;
         bool stationarySculpt = false;
+        uint32_t sculptStart = 55;
 
         std::string startupScene;
         std::string switchScene;

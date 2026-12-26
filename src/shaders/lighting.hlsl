@@ -52,7 +52,7 @@ float4 PSMain(VSOutput input) : SV_Target {
     float ao = emissiveAo.a;
 
     bool terrain=false;
-    float coat=0, coatRough=.36, transmission=0;
+    float coat=0, coatRough=.36, transmission=0, visibility=1;
     [branch] if(w6Enabled!=0) {
         // Match the exact pixel used for feedback, including silhouettes.
         worldPos=Textures[ld_worldPosTexIdx].Load(int3(input.position.xy,0));
@@ -63,10 +63,10 @@ float4 PSMain(VSOutput input) : SV_Target {
             float level;
             W6Material m=w6Resolve(worldPos.xyz,missing,level);
             normalRough=Textures[ld_normalTexIdx].Load(int3(input.position.xy,0));
-            float3 geo=normalize(2*normalRough.rgb-1);
+            float3 geo=w6SurfaceNormal(input.uv,worldPos.xyz,normalize(2*normalRough.rgb-1),visibility);
             // Remove the normal component so even a vertical excavated face
             // responds to a true tangent-space derivative of the volume.
-            float3 g=2*m.relief.xyz-1;
+            float3 g=1.42*(2*m.relief.xyz-1);
             N=normalize(geo-(g-geo*dot(geo,g)));
             if(w6View!=0) return w6Debug(m,N,worldPos.xyz,missing,level);
             albedo=m.color.rgb;
@@ -84,6 +84,7 @@ float4 PSMain(VSOutput input) : SV_Target {
 
     float3 V = normalize(cameraPos.xyz - worldPos.xyz);
     float3 L = normalize(lightDir.xyz);
+    if(terrain) L=normalize(L*float3(1.33,.75,.72));
     float3 H = normalize(V + L);
 
     float3 F0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
@@ -148,14 +149,22 @@ float4 PSMain(VSOutput input) : SV_Target {
 
     if(terrain) {
         float open=saturate(.5+.5*N.y);
-        float3 bounce=lerp(float3(.12,.094,.079),float3(.28,.37,.52),open);
+        float3 bounce=lerp(float3(.074,.060,.052),float3(.19,.254,.36),open);
         float3 backlight=transmission*albedo*saturate(-dot(N,L))*lightColor.rgb;
-        color=albedo*bounce*ao*(1-metallic)+Lo+emissive+backlight;
+        // Protect the hue of bright mineral seams in the filmic shoulder.
+        float3 reflected=albedo*bounce*ao*visibility*(1-metallic)+Lo+backlight;
+        float luma=dot(reflected,float3(.2126,.7152,.0722));
+        color=max(0,lerp(luma.xxx,reflected,1.11))*.78+emissive;
         float range=length(cameraPos.xyz-worldPos.xyz);
-        float fog=1-exp(-max(range-45,0)*.00044);
+        float fog=1-exp(-max(range-60,0)*.000080);
         float sunward=pow(saturate(dot(-V,L)),6);
-        float3 air=lerp(float3(.36,.52,.73),float3(1,.77,.45),sunward);
+        float3 air=lerp(float3(.20,.29,.45),float3(.68,.53,.34),sunward);
         color=lerp(color,air,fog);
+        // Low ground mist deepens below the foothills and approaches the
+        // sky radiance in the distance. Close terrain stays unobscured.
+        float low=1-smoothstep(4,95,worldPos.y-w6Grid.y);
+        float mist=low*smoothstep(480,980,range);
+        color=lerp(color,w6Sky(input.uv),max(mist,smoothstep(1150,1720,range)));
     }
 
     if (viewMode == 4) return float4(color, 1.0);

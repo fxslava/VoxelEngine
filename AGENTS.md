@@ -1,0 +1,11 @@
+# Local ISOLITH work
+
+Use PowerShell 7.3+ from a project checkout. Inspect git worktree list, ancestry and local changes first. Keep other sessions, older waves and the primary checkout intact. Do not push or merge into develop without authorization.
+
+Use tools/isolith_slot.ps1 status and acquire -Branch wave6/integration -Session <session-id> -Base <verified-commit> for new work. Choose a new integration branch per session. A slot S01 through S04 under E:\ISOLITH\Slots contains integration, workers/<name>, temporary outputs and reports. The sibling .lease.json identifies its user, session, branch and base. Never steal an uncertain lease. Use -Root only for isolated tests. Keep builds, captures, caches and temporary files inside the lease.
+
+Run device measurements serially under benchmark -Slot S01 -Session <session-id> -Run { ... }. All sessions share the adapter lock. Use publish with the same slot and session, -Stage <slot-local-directory> and -Smoke {param($extraction,$zipName) ... }. The script block must actually launch and verify each extracted editor and throw on any failure. Include two root-level ZIPs and relative launchers and reports. The tool verifies staged copies and final hashes under C:\VoxelEngine\artifacts\ISOLITH\Wave6\<full-commit>, then updates latest.json. Keep prior publications.
+
+Only retire an idle merged worker belonging to this session. Use retire -Worker <name> -IdleVerified with slot and session after verifying no other users. Retire requires clean worktrees, no ignored files, retained history, matching branch ownership and no links. Keep pending work and the integration tree under hold through user acceptance. Release requires an empty directory and idle verification.
+
+Run cleanup -Base <successor> to print a read-only JSON proposal. No automatic legacy cleanup is supported. Preserve unique evidence and assets. Require explicit user acceptance of that successor and explicit cleanup scope. Recheck active users, path ownership, retained refs, clean status and all dependencies before any separate removal. Never follow junctions, force removal or discard branches. Use git worktree remove for registered trees. Test with tools/test_isolith_slot.ps1 -FixtureParent <slot-temp-directory>.

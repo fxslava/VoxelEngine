@@ -3,16 +3,19 @@ param(
     [string]$Destination = 'artifacts/ISOLITH/Wave4',
     [string]$Example,
     [string]$Mountain,
-    [switch]$Wave5
+    [switch]$Wave5,
+    [switch]$Wave51,
+    [string]$CudaBuild = 'out/w4-cu',
+    [string]$DxBuild = 'out/w4-dx'
 )
 $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
-    $manifest = if ($Wave5) { "wave5" } else { "wave4" }
+    $manifest = if ($Wave51) { "wave51" } elseif ($Wave5) { "wave5" } else { "wave4" }
     $root = (Get-Location).Path
     $Destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
     foreach ($mode in 'dx','cu') {
-        $build = "out/w4-$mode"
+        $build = if ($mode -eq "dx") { $DxBuild } else { $CudaBuild }
         $runtime = "$build/src/editor"
         $folder = if ($mode -eq 'dx') { 'DX12' } else { 'Portable' }
         $dest = Join-Path $Destination $folder
@@ -23,6 +26,9 @@ try {
             $cache -notcontains "VOXEL_ENABLE_CUDA:STRING=$flag" -or
             $cache -notcontains ('CMAKE_HOME_DIRECTORY:INTERNAL=' + $root.Replace('\','/'))) {
             throw "Unexpected configuration for $build"
+        }
+        if ($Wave51 -and $cache -notcontains 'CMAKE_PROJECT_VERSION:STATIC=0.5.1') {
+            throw "Reconfigure $build for ISOLITH 0.5.1"
         }
         $compiler = ($cache -match '^CMAKE_CXX_COMPILER:FILEPATH=')[0]
         if ($compiler -notmatch '^CMAKE_CXX_COMPILER:FILEPATH=(.*)/VC/Tools/MSVC/[^/]+/bin/') { throw 'Expected MSVC' }
@@ -54,10 +60,20 @@ try {
         [void](New-Item -ItemType Directory -Path "$dest/config")
         $launch = @('@echo off','cd /d "%~dp0"','EditorApp.exe --backend auto --scene assets/scenes/Foundry.scene %*')
         $launch | Set-Content "$dest/LaunchEditor.cmd" -Encoding ascii
+        if ($Wave51) {
+            # Explicit backend buttons are forced even when extra arguments
+            # include a backend. The DX-only launcher rejects CUDA with code 3.
+            foreach ($backend in 'cuda','dx12') {
+                $lines = @('@echo off','cd /d "%~dp0" || exit /b 1',
+                    "EditorApp.exe --scene assets/scenes/Foundry.scene %* --backend $backend",
+                    'exit /b %errorlevel%')
+                $lines | Set-Content "$dest/Launch$($backend.ToUpperInvariant()).cmd" -Encoding ascii
+            }
+        }
         if ($Example) {
             $examplePath = (Resolve-Path -LiteralPath $Example).Path
             $snapshot = (Get-Content -LiteralPath $examplePath -Raw | ConvertFrom-Json).voxelSnapshot
-            if ($snapshot.id -notmatch '^[0-9a-f]{16}$' -or $snapshot.files.PSObject.Properties.Name -ne 'terrain.vta') {
+            if (@($snapshot.files.PSObject.Properties.Name).Count -ne 1 -or $snapshot.id -notmatch '^[0-9a-f]{16}$' -or $snapshot.files.PSObject.Properties.Name -ne 'terrain.vta') {
                 throw 'Expected a terrain-only example'
             }
             $files['assets/scenes/Canyon.scene'] = $examplePath
@@ -80,6 +96,16 @@ try {
             $launch[2]='EditorApp.exe --backend auto --scene assets/scenes/MountainVirtual.scene --initial-camera 0 240 -800 0.35 840 --show-sculpt %*'
             $launch | Set-Content "$dest/LaunchMountain.cmd" -Encoding ascii
         }
+        if ($Wave51) {
+            foreach ($name in 'Canyon','MountainVirtual') {
+                $scene = $files["assets/scenes/$name.scene"]
+                $layer = (Get-Content -LiteralPath $scene -Raw | ConvertFrom-Json).voxelSnapshot
+                $blob = $files["assets/scenes/$name.layers/$($layer.id)/terrain.vta"]
+                if ((Get-Item -LiteralPath $blob).Length -ne $layer.files.'terrain.vta'.bytes) {
+                    throw "Mismatched snapshot for $name"
+                }
+            }
+        }
         $hashes=[ordered]@{}
         foreach ($name in $files.Keys) {
             $target=Join-Path $dest $name
@@ -91,8 +117,9 @@ try {
         foreach ($cmd in Get-ChildItem -LiteralPath $dest -Filter 'Launch*.cmd') {
             $hashes[$cmd.Name]=(Get-FileHash -LiteralPath $cmd.FullName).Hash
         }
-        [ordered]@{ revision=(git rev-parse HEAD); cuda=$flag; configuration='Release'; sha256=$hashes } |
-            ConvertTo-Json -Depth 4 | Set-Content "$dest/config/$manifest.json" -Encoding utf8
+        $receipt = [ordered]@{ revision=(git rev-parse HEAD); cuda=$flag; configuration='Release'; sha256=$hashes }
+        if ($Wave51) { $receipt['version']='0.5.1' }
+        $receipt | ConvertTo-Json -Depth 4 | Set-Content "$dest/config/$manifest.json" -Encoding utf8
         Write-Host "Staged $dest"
     }
 } finally { Pop-Location }

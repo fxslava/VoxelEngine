@@ -69,7 +69,7 @@ W6Material w6Resolve(float3 world,out bool missing,out float level) {
     if(valid && f==0) return a;
     // A partial filter footprint never publishes a mixture of holes and
     // resident taps. Keep a complete neighbor level during turnover.
-    [loop] for(uint coarse=lod+1;coarse<=3;coarse++) {
+    [loop] for(uint coarse=lod+1;coarse<=7;coarse++) {
         if(w6Filter(world,coarse,b)) {
             if(!valid) { level=float(coarse); return b; }
             f=smoothstep(0,1,f);
@@ -117,14 +117,61 @@ float4 w6Debug(W6Material m,float3 normal,float3 world,bool missing,float level)
         return w6Diagnostic(.06+.7*w6Bytes(w6Hash(brick,lod)).rgb);
     }
     if(w6View==14) return w6Diagnostic(normal*.5+.5);
+    level*=3./7.;
     float3 ramp=level<1 ? lerp(float3(.03,.24,.8),float3(.02,.7,.36),level) :
                 level<2 ? lerp(float3(.02,.7,.36),float3(1,.62,.06),level-1) :
                           lerp(float3(1,.62,.06),float3(.75,.08,.04),level-2);
     return w6Diagnostic(ramp);
 }
 
+// Both extractors publish flat triangle normals. Fit small local planes to
+// the visible world-position ring before applying any material gradient.
+// Reject sky, depth gaps, steep creases and degenerate silhouette wedges.
+// Position taps preserve sub-pixel changes as the footprint changes size.
+float3 w6SurfaceNormal(float2 uv,float3 world,float3 center,out float visibility) {
+    visibility=1;
+    float range=max(distance(cameraPos.xyz,world),.01);
+    float span=range/(16*w6Grid.w);
+    float fade=1-smoothstep(1800,3000,span);
+    [branch] if(fade==0 || (w6View!=0 && w6View!=14)) return center;
+    uint width,height;
+    Textures[ld_worldPosTexIdx].GetDimensions(width,height);
+    float radius=clamp(.86*height/span,2.25,22.);
+    float2 stepUV=radius/float2(width,height);
+    float support=range*radius/height;
+    static const float2 fan[8]={
+        float2(1,0),float2(.707,.707),float2(0,1),float2(-.707,.707),
+        float2(-1,0),float2(-.707,-.707),float2(0,-1),float2(.707,-.707)
+    };
+    float3 sum=0;
+    float3 horizon=0;
+    float3 prev=0,first=0;
+    [unroll] for(uint i=0;i<8;i++) {
+        float2 tap=uv+stepUV*fan[i];
+        float4 p=Textures[ld_worldPosTexIdx].SampleLevel(linearSampler,tap,0);
+        float3 delta=p.xyz-world;
+        float len=max(length(delta),1e-5);
+        float3 ray=delta/len;
+        float weight=(p.w>1.999 && all(saturate(tap)==tap)) ?
+            (1-smoothstep(2.4,4.0,len/support)) : 0;
+        horizon+=ray*weight;
+        float3 v=ray*weight*(1-smoothstep(.32,.68,abs(dot(ray,center))));
+        sum+=cross(prev,v);
+        if(i==0) first=v;
+        prev=v;
+    }
+    sum+=cross(prev,first);
+    if(dot(sum,center)<0) sum=-sum;
+    float area=length(sum);
+    float3 fitted=sum/max(area,1e-5);
+    float valid=smoothstep(.5,2.1,area)*smoothstep(.76,.955,dot(center,fitted));
+    float3 n=normalize(lerp(center,fitted,.94*valid*fade));
+    visibility=1-.40*fade*saturate(.6*dot(horizon,n)-.06);
+    return n;
+}
+
 float3 w6Sky(float2 uv) {
-    float h=smoothstep(.02,.68,uv.y);
-    return lerp(float3(.16,.33,.62),float3(.90,.92,.95),h);
+    float h=smoothstep(.0,.56,uv.y);
+    return lerp(float3(.065,.17,.35),float3(.46,.57,.72),h);
 }
 #endif

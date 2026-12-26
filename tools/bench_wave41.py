@@ -62,7 +62,7 @@ def run(case):
         if capture and task in ("height","voxel","cancel-height","cancel-voxel"):
             extra+=["--save-scene",d/"edited.scene","--save-after","210"]
     elif task.startswith("history-"):
-        scene=out/(("cu" if dx else "dx")+"-after-"+task[8:])/"edited.scene"
+        scene=out/(("cu" if dx else "dx")+"-"+variant+"-"+task[8:])/"edited.scene"
         extra=["--terrain-script",out/"history.json","--save-scene",d/"edited.scene","--save-after","240"]
     elif task in ("mountain","legacy"):
         scene=working/"assets/scenes"/("Mountain.scene" if task=="legacy" else "MountainVirtual.scene")

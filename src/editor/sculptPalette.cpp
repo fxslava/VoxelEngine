@@ -6,31 +6,40 @@
 namespace editor {
 namespace {
 using Tool = SculptPalette::Tool;
+using Action = EditorAction;
+constexpr const char* normalModes[] = {
+    "Hit normal", "Averaged surface normal", "View direction", "World X", "World Y", "World Z", "Custom direction"
+};
+constexpr Action brushSlot(int index) {
+    return Action(int(Action::SelectBrush1) + index);
+}
+static_assert(brushSlot(7) == Action::SelectBrush8);
 struct Choice {
     Tool tool;
+    const char* id;
     const char* name;
     const char* hint;
 };
-constexpr Choice smooth{Tool::Smooth, "Smooth", "Soften sharp edges by blending neighbouring samples."};
-constexpr Choice flatten{Tool::Flatten, "Flatten", "Pull the surface towards a fixed world height."};
-constexpr Choice noise{Tool::Noise, "Noise", "Add surface texture. Increase frequency for finer detail."};
+constexpr Choice smooth{Tool::Smooth, "Sculpt.Smooth", "Smooth", "Soften sharp edges by blending neighbouring samples."};
+constexpr Choice flatten{Tool::Flatten, "Sculpt.Flatten", "Flatten", "Pull the surface towards a fixed world height."};
+constexpr Choice noise{Tool::Noise, "Sculpt.Noise", "Noise", "Add surface texture. Increase frequency for finer detail."};
 constexpr Choice tools[2][8] = {
     {
-        {Tool::Raise, "Raise", "Lift the heightfield to build peaks and ridges."},
-        {Tool::Lower, "Lower", "Push the heightfield down to carve channels."},
+        {Tool::Raise, "Sculpt.Raise", "Raise", "Lift the heightfield to build peaks and ridges."},
+        {Tool::Lower, "Sculpt.Lower", "Lower", "Push the heightfield down to carve channels."},
         smooth, flatten,
-        {Tool::Level, "Level", "Match the height under the cursor as you move."},
+        {Tool::Level, "Sculpt.Level", "Level", "Match the height under the cursor as you move."},
         noise,
-        {Tool::Terrace, "Terrace", "Form steps at regular heights above and below Reference Y."},
-        {Tool::Stamp, "Stamp", "Place a single rounded imprint at the press point."}
+        {Tool::Terrace, "Sculpt.Terrace", "Terrace", "Form steps at regular heights above and below Reference Y."},
+        {Tool::Stamp, "Sculpt.Stamp", "Stamp", "Place a single rounded imprint at the press point."}
     }, {
-        {Tool::Add, "Add", "Build solid volume around the hit point."},
-        {Tool::Subtract, "Subtract", "Carve into solid volume to open tunnels and caves."},
+        {Tool::Add, "Sculpt.Add", "Add", "Build solid volume around the hit point."},
+        {Tool::Subtract, "Sculpt.Subtract", "Subtract", "Carve into solid volume to open tunnels and caves."},
         smooth, flatten,
-        {Tool::Inflate, "Inflate", "Expand the existing surface along its boundary."},
-        {Tool::Deflate, "Deflate", "Shrink the existing surface along its boundary."},
+        {Tool::Inflate, "Sculpt.Inflate", "Inflate", "Expand the existing surface along its boundary."},
+        {Tool::Deflate, "Sculpt.Deflate", "Deflate", "Shrink the existing surface along its boundary."},
         noise,
-        {Tool::Stamp, "Stamp", "Place a single textured volume at the press point."}
+        {Tool::Stamp, "Sculpt.Stamp", "Stamp", "Place a single textured volume at the press point."}
     }
 };
 
@@ -120,7 +129,7 @@ void pictogram(Tool tool, ImVec2 origin, float s, bool on) {
     }
 }
 
-bool tile(const Choice& item, float width, bool on) {
+bool tile(const Choice& item, float width, bool on, const char* shortcut) {
     const float s = std::min(ImGui::GetFontSize()/16, width/36);
     const bool caption = width >= ImGui::CalcTextSize("Subtract").x + 6*s;
     const float height = s*36 + (caption ? ImGui::GetTextLineHeight()+3*s : 0);
@@ -138,7 +147,7 @@ bool tile(const Choice& item, float width, bool on) {
     if(caption)
         draw->AddText({std::round(cx-ImGui::CalcTextSize(item.name).x*.5f),a.y+34*s},
                       on ? ImGui::GetColorU32(ember) : ImGui::GetColorU32(ImGuiCol_Text),item.name);
-    ImGui::SetItemTooltip("%s\n%s",item.name,item.hint);
+    ImGui::SetItemTooltip("%s    %s\n%s",item.name,shortcut,item.hint);
     return click;
 }
 
@@ -186,21 +195,47 @@ void SculptPalette::setMode(bool volume) {
     choose(volume,selected[volume]);
 }
 
-void SculptPalette::draw() {
+std::string SculptPalette::toolId() const {
+    return tools[voxel][selected[voxel]].id;
+}
+
+const char* SculptPalette::normalModeName() const { return normalModes[normalMode]; }
+
+void SculptPalette::handleCommands(EditorShortcuts& keys) {
+    if(keys.consume(Action::ToggleRepresentation)) setMode(!voxel);
+    for(int i=0; i<8; ++i)
+        if(keys.consume(brushSlot(i))) choose(voxel,i);
+    if(keys.consume(Action::PreviousBrush)) choose(voxel,(selected[voxel]+7)%8);
+    if(keys.consume(Action::NextBrush)) choose(voxel,(selected[voxel]+1)%8);
+    if(keys.consume(Action::ToggleNormalLock)) lockNormal = !lockNormal;
+    if(keys.consume(Action::CycleNormalMode)) normalMode = (normalMode+1)%IM_ARRAYSIZE(normalModes);
+
+    auto amount = [&](Action action) {
+        const float delta = keys.value(action);
+        return keys.consume(action) ? delta : 0.f;
+    };
+    const float radius = amount(Action::IncreaseRadius) - amount(Action::DecreaseRadius) + amount(Action::WheelRadius);
+    const float strength = amount(Action::IncreaseStrength) - amount(Action::DecreaseStrength) + amount(Action::WheelStrength);
+    if(radius) BrushAdjustment::step(Action::AdjustRadius,brush,voxel,radius);
+    if(strength) BrushAdjustment::step(Action::AdjustStrength,brush,voxel,strength);
+}
+
+void SculptPalette::draw(const EditorShortcuts& keys) {
+    auto label = [&](Action action) { return keys.labelFor(action); };
     const auto gap = ImGui::GetStyle().ItemSpacing.x;
     const float width = ImGui::GetContentRegionAvail().x;
     const float half = std::max(1.f,std::floor((width-gap)/2));
     if(segment("Heightfield", !voxel, half)) setMode(false);
-    ImGui::SetItemTooltip("Edit the top surface of an imported heightfield layer.");
+    ImGui::SetItemTooltip("Edit the top surface of an imported heightfield layer.\nSwitch mode    %s",label(Action::ToggleRepresentation));
     ImGui::SameLine();
     if(segment("Voxel", voxel, -1)) setMode(true);
-    ImGui::SetItemTooltip("Sculpt volumes, overhangs and caves on a separate voxel layer.");
+    ImGui::SetItemTooltip("Sculpt volumes, overhangs and caves on a separate voxel layer.\nSwitch mode    %s",label(Action::ToggleRepresentation));
 
     const int columns = width < ImGui::GetFontSize()*10 ? 2 : 4;
     const float cell = std::max(1.f,std::floor((width-(columns-1)*gap)/columns));
     for(int i=0; i<8; ++i) {
         if(i%columns) ImGui::SameLine();
-        if(tile(tools[voxel][i],cell,i==selected[voxel])) choose(voxel,i);
+        if(tile(tools[voxel][i],cell,i==selected[voxel],label(brushSlot(i)))) choose(voxel,i);
     }
 
     auto& bank = banks[voxel][selected[voxel]];
@@ -228,8 +263,6 @@ void SculptPalette::draw() {
     ImGui::SetItemTooltip("Save current %s settings to %s for this session.",choice.name,presets[bank.selected]);
 
     const bool stamp = brush.tool==Tool::Stamp;
-    const bool metres = !voxel && (brush.tool==Tool::Raise || brush.tool==Tool::Lower ||
-                                   brush.tool==Tool::Noise || stamp);
     const auto flags = ImGuiSliderFlags_AlwaysClamp;
     const float labelWidth = ImGui::CalcTextSize("Reference Y").x + gap;
     auto field = [&](const char* title) {
@@ -239,13 +272,19 @@ void SculptPalette::draw() {
         ImGui::SameLine(x+labelWidth);
         ImGui::SetNextItemWidth(-1);
     };
-    field("Radius");
-    ImGui::DragFloat("##radius",&brush.radius,.1f,.05f,500.f,"%.2f m",flags);
-    ImGui::SetItemTooltip("Drag to adjust the brush radius. Ctrl-click to enter a value.");
-    field("Strength");
-    const char* unit = metres ? (stamp ? "%.2f m" : "%.2f m/s") : (stamp ? "%.2f" : "%.2f /s");
-    ImGui::SliderFloat("##strength",&brush.strength,.01f,metres?20.f:1.f,unit,flags);
-    ImGui::SetItemTooltip("%s",stamp ? "Strength of one imprint." : "Rate of change while the mouse is held.");
+    const auto radius = BrushAdjustment::parameter(Action::AdjustRadius,brush,voxel);
+    const auto strength = BrushAdjustment::parameter(Action::AdjustStrength,brush,voxel);
+    const auto hardness = BrushAdjustment::parameter(Action::AdjustHardness,brush,voxel);
+    field(radius.name);
+    ImGui::DragFloat("##radius",radius.value,.1f,radius.minimum,radius.maximum,"%.2f m",flags);
+    ImGui::SetItemTooltip("Adjust radius    %s\nDecrease    %s    Increase    %s\nScroll    %s",
+        label(Action::AdjustRadius),label(Action::DecreaseRadius),label(Action::IncreaseRadius),label(Action::WheelRadius));
+    field(strength.name);
+    const auto unit = std::string("%.2f") + strength.unit;
+    ImGui::SliderFloat("##strength",strength.value,strength.minimum,strength.maximum,unit.c_str(),flags);
+    ImGui::SetItemTooltip("%s\nAdjust strength    %s\nDecrease    %s    Increase    %s\nScroll    %s",
+        stamp ? "Strength of one imprint." : "Rate of change while the brush is held.",
+        label(Action::AdjustStrength),label(Action::DecreaseStrength),label(Action::IncreaseStrength),label(Action::WheelStrength));
     if(brush.tool==Tool::Flatten || brush.tool==Tool::Terrace) {
         field("Reference Y");
         ImGui::DragFloat("##y",&brush.reference,.1f,0,0,"%.2f m");
@@ -255,9 +294,9 @@ void SculptPalette::draw() {
         field(step ? "Step" : "Frequency");
         ImGui::DragFloat("##frequency",&brush.frequency,.05f,.001f,100.f,step?"%.3f m":"%.3f",flags);
     }
-    field("Hardness");
-    ImGui::SliderFloat("##hardness",&brush.hardness,0,1,"%.2f",flags);
-    ImGui::SetItemTooltip("Fraction of the radius at full strength.");
+    field(hardness.name);
+    ImGui::SliderFloat("##hardness",hardness.value,hardness.minimum,hardness.maximum,"%.2f",flags);
+    ImGui::SetItemTooltip("Fraction of the radius at full strength.\nAdjust hardness    %s",label(Action::AdjustHardness));
     field("Falloff");
     ImGui::SliderFloat("##falloff",&brush.falloff,.1f,5.f,"%.2f",flags);
     ImGui::SetItemTooltip("Higher values fade the outer edge faster.");
@@ -269,6 +308,13 @@ void SculptPalette::draw() {
     ImGui::Checkbox(voxel?"Box":"Square",&brush.square);
     ImGui::SameLine(half);
     ImGui::Checkbox("Invert",&brush.invert);
+    ImGui::SetItemTooltip("Invert for one stroke    %s",label(Action::Invert));
+    field("Normal");
+    ImGui::Combo("##normal",&normalMode,normalModes,IM_ARRAYSIZE(normalModes));
+    ImGui::SetItemTooltip("Cycle normal mode    %s",label(Action::CycleNormalMode));
+    ImGui::Checkbox("Lock normal",&lockNormal);
+    ImGui::SetItemTooltip("Toggle normal lock    %s",label(Action::ToggleNormalLock));
+    ImGui::TextDisabled("These normal settings do not yet affect strokes.");
     field("Layer ID");
     ImGui::InputScalar("##layer",ImGuiDataType_U64,&layers[voxel]);
     ImGui::SetItemTooltip("%s",voxel ? "Target voxel layer." : "Choose an imported heightfield layer.");
@@ -277,7 +323,9 @@ void SculptPalette::draw() {
         ImGui::InputInt("##order",&orders[1]);
     }
     if(!validTarget()) ImGui::TextWrapped("Choose separate nonzero height and voxel layer IDs.");
-    ImGui::TextWrapped("%s  Ctrl inverts. Shift smooths. Esc cancels.",
-                       stamp ? "Click once to stamp." : "Hold to sculpt. Release to commit.");
+    ImGui::TextWrapped("%s %s    %s invert    %s smooth    %s cancel",
+        label(Action::Stroke), stamp ? "stamp" : "sculpt", label(Action::Invert),
+        label(Action::TemporarySmooth), label(Action::Cancel));
+    ImGui::TextDisabled("Previous    %s    Next    %s",label(Action::PreviousBrush),label(Action::NextBrush));
 }
 }

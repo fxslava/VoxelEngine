@@ -25,6 +25,7 @@ namespace core
         RECT windowedRect = {};
 
         bool closeOnEscape = true;
+        bool editorHandlesKeys = false;
 
         static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
 
@@ -43,6 +44,8 @@ namespace core
         int getHeight() const { return height; }
 
         void setFullscreen(bool state);
+        void toggleFullscreen() { setFullscreen(!isFullscreen); }
+        void setEditorHandlesKeys() { editorHandlesKeys = true; }
         void setCloseOnEscape(bool state) { closeOnEscape = state; }
 
         bool getIsResizing() const { return isResizing; }

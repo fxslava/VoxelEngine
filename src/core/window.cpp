@@ -138,6 +138,7 @@ namespace core
             return 0;
 
         case WM_SYSKEYDOWN:
+            if (pThis && pThis->editorHandlesKeys) break;
             if (wParam == VK_RETURN && (lParam & (1 << 29))) {
                 if (pThis) pThis->setFullscreen(!pThis->isFullscreen);
                 return 0;
@@ -145,6 +146,7 @@ namespace core
             break;
 
         case WM_KEYDOWN:
+            if (pThis && pThis->editorHandlesKeys) break;
             if (wParam == VK_F11) {
                 if (pThis) pThis->setFullscreen(!pThis->isFullscreen);
                 return 0;

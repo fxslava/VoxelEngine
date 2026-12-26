@@ -151,6 +151,10 @@ namespace {
         if (!argv) return options;
 
         for (int i = 1; i < argc; ++i) {
+            if (wcscmp(argv[i], L"--exercise-shortcuts") == 0) {
+                options.exerciseShortcuts = true;
+                continue;
+            }
             if (wcscmp(argv[i], L"--no-splash") == 0) {
                 options.noSplash = true;
                 continue;
@@ -355,6 +359,7 @@ namespace {
         LocalFree(argv);
 
         if (options.exitAfterFrame > 0) options.headless = true;
+        if (options.exerciseShortcuts) options.exitAfterFrame = 130;
 
         return options;
     }

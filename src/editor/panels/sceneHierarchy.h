@@ -1,4 +1,5 @@
 #pragma once
+#include "editor/input/editorShortcuts.h"
 #include <entt/entt.hpp>
 
 #include <cstdint>
@@ -36,13 +37,14 @@ namespace editor {
         SceneHierarchy(const SceneHierarchy&) = delete;
         SceneHierarchy& operator=(const SceneHierarchy&) = delete;
 
-        void initialize(EditorScene* editorScene,
+        void initialize(const EditorShortcuts& shortcuts, EditorScene* editorScene,
                         EditorUndo* undoHistory,
                         core::AssetManager* assetManager,
                         core::MaterialLibrary* materialLibrary,
                         core::EngineContext* engineContext,
                         ThumbnailCache* thumbnailCache = nullptr,
                         EditorCamera* editorCamera = nullptr) {
+            keys = &shortcuts;
             scene = editorScene;
             undo = undoHistory;
             assets = assetManager;
@@ -55,6 +57,7 @@ namespace editor {
         void drawOutliner(bool* open);
         void drawInspector(bool* open);
 
+        void renameSelection();
         bool consumeFocusRequest();
 
         bool isOutlinerFocused() const { return outlinerFocused; }
@@ -146,6 +149,7 @@ namespace editor {
         uint64_t pendingVoxelize = 0;
 
     private:
+        const EditorShortcuts* keys = nullptr;
         const compute::svo::CsgTree* csgTree = nullptr;
 
         struct PendingReparent {

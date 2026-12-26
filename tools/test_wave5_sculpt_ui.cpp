@@ -19,6 +19,7 @@ int main() {
     ImGui::GetStyle().FramePadding = {5,3};
     ImGui::GetStyle().ItemSpacing = {4,4};
 
+    editor::EditorShortcuts keys;
     editor::SculptPalette panel;
     auto frame = [&](float x,float y,bool down) {
         io.AddMousePosEvent(x,y);
@@ -27,7 +28,7 @@ int main() {
         ImGui::SetNextWindowPos({0,0});
         ImGui::SetNextWindowSize({352,700});
         ImGui::Begin("Sculpt",nullptr,ImGuiWindowFlags_NoTitleBar);
-        panel.draw();
+        panel.draw(keys);
         ImGui::End();
         ImGui::Render();
         require(ImGui::GetDrawData()->TotalVtxCount>0,"No palette draw data");

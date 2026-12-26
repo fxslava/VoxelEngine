@@ -26,7 +26,7 @@ namespace editor {
         return true;
     }
 
-    void PickerPanel::draw(bool* open) {
+    void PickerPanel::draw(bool* open, const EditorShortcuts& keys) {
         ImGui::SetNextWindowSize(ImVec2(880, 620), ImGuiCond_FirstUseEver);
         if (!ImGui::Begin("Picker", open)) {
             ImGui::End();
@@ -42,7 +42,7 @@ namespace editor {
                                 "every chunk box it crosses. They are independent answers --\n"
                                 "a disagreement between them is the finding.\n\n"
                                 "A pick also drops a 3D cursor on the first chunk the ray\n"
-                                "meets. WASD/QE then flies it through the volume.");
+                                "meets. Use the cursor controls to move through the volume.");
             ImGui::End();
             return;
         }
@@ -66,7 +66,7 @@ namespace editor {
 
         if (ImGui::BeginTabBar("##pickerTabs")) {
             if (ImGui::BeginTabItem("3D cursor")) {
-                drawCursor();
+                drawCursor(keys);
                 ImGui::EndTabItem();
             }
             if (ImGui::BeginTabItem("Tool B  (SVO ray)")) {
@@ -456,7 +456,7 @@ namespace editor {
         ImGui::EndTable();
     }
 
-    void PickerPanel::drawCursor() {
+    void PickerPanel::drawCursor(const EditorShortcuts& keys) {
         ImGui::SeparatorText("Drawing");
 
         ImGui::Checkbox("Depth Test (Z-Test)", &depthTestCursor);
@@ -483,7 +483,7 @@ namespace editor {
         }
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("The cursor is one UNIT of this cascade. A unit at L spans\\n"
-                              "2^L chunks per axis, so the box and the WASD step both grow\\n"
+                              "2^L chunks per axis, so the box and the cursor step both grow\\n"
                               "with the cascade -- the cursor is always exactly one unit.");
         }
 
@@ -532,8 +532,10 @@ namespace editor {
             request.kind = PickerRequest::Kind::Clear;
         }
         ImGui::SameLine();
-        ImGui::TextDisabled("WASD/QE move the cursor while Pick is armed and you are not "
-                            "right-dragging the camera.");
+        ImGui::TextDisabled("Move cursor    %s / %s    %s / %s    %s / %s",
+                            keys.labelFor(EditorAction::CursorForward), keys.labelFor(EditorAction::CursorBack),
+                            keys.labelFor(EditorAction::CursorLeft), keys.labelFor(EditorAction::CursorRight),
+                            keys.labelFor(EditorAction::CursorUp), keys.labelFor(EditorAction::CursorDown));
 
         ImGui::SeparatorText("What is in it");
 

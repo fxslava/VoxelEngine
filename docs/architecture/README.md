@@ -35,6 +35,7 @@ commits behind, and three describe an architecture that no longer exists.
 12. [11-doc-audit.md](11-doc-audit.md) — **which existing docs are still true**, and where each one drifted
 13. [12-sector-io-migration.md](12-sector-io-migration.md) — measured frame baseline, and the proposal that answers Q3
 14. [13-unified-sector-pager.md](13-unified-sector-pager.md) — sector-granularity streaming: the index pool and the two sort keys (landed), the pager merge (proposal)
+15. [14-editor-commands.md](14-editor-commands.md) — editor input, keymap profiles and sculpt interactions
 
 ## Evidence labels
 

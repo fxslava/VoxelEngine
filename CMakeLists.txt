@@ -232,6 +232,20 @@ engine_target_defaults(engine_rhi)
 
 enable_testing()
 include(NativeDX12)
+
+# Device-free tests use the shared editor code in both build configurations.
+add_executable(EditorShortcutTests
+    tests/suites/test_editor_shortcuts.cpp
+    src/editor/input/editorShortcuts.cpp
+    src/editor/input/editorInput.cpp
+    src/editor/input/shortcutProfiles.cpp
+    src/editor/input/shortcutSettings.cpp
+    src/editor/sculptPalette.cpp)
+target_include_directories(EditorShortcutTests PRIVATE src)
+target_compile_definitions(EditorShortcutTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(EditorShortcutTests PRIVATE GTest::gtest_main imgui_core_vendor nlohmann_json::nlohmann_json)
+add_test(NAME EditorShortcuts COMMAND EditorShortcutTests)
+
 if(NOT VOXEL_ENABLE_CUDA)
     return()
 endif()

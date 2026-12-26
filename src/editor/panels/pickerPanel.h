@@ -1,4 +1,5 @@
 #pragma once
+#include "editor/input/editorShortcuts.h"
 
 #include "editor/panels/isoTileLayout.h"
 
@@ -189,7 +190,7 @@ namespace editor {
     // "Picker" -- Tool A and Tool B side by side for one pixel.
     class PickerPanel {
     public:
-        void draw(bool* open);
+        void draw(bool* open, const EditorShortcuts& keys);
 
         void setReadout(const PickReadout& readout) { result = readout; }
 
@@ -211,7 +212,7 @@ namespace editor {
         void drawTileLegend();
         void drawToolB();
         void drawSeams();
-        void drawCursor();
+        void drawCursor(const EditorShortcuts& keys);
         void drawCursorCaches();
 
         PickReadout       result;

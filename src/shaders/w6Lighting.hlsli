@@ -16,7 +16,7 @@ float4 w6Bytes(uint packed) {
 
 uint w6Slot(int3 key,uint lod) {
     uint h=w6Hash(key,lod);
-    [loop] for(uint n=0;n<32;++n) {
+    [loop] for(uint n=0;n<128;++n) {
         uint4 entry=RawBuffers[w6Table].Load4(((h+n)&131071)*16);
         if(!entry.w) break;
         if((entry.w&15)==lod && all(entry.xyz==asuint(key))) return (entry.w>>4)-1;
@@ -69,7 +69,7 @@ W6Material w6Resolve(float3 world,out bool missing,out float level) {
     if(valid && f==0) return a;
     // A partial filter footprint never publishes a mixture of holes and
     // resident taps. Keep a complete neighbor level during turnover.
-    [loop] for(uint coarse=lod+1;coarse<=3;coarse++) {
+    [loop] for(uint coarse=lod+1;coarse<=7;coarse++) {
         if(w6Filter(world,coarse,b)) {
             if(!valid) { level=float(coarse); return b; }
             f=smoothstep(0,1,f);
@@ -117,6 +117,7 @@ float4 w6Debug(W6Material m,float3 normal,float3 world,bool missing,float level)
         return w6Diagnostic(.06+.7*w6Bytes(w6Hash(brick,lod)).rgb);
     }
     if(w6View==14) return w6Diagnostic(normal*.5+.5);
+    level*=3./7.;
     float3 ramp=level<1 ? lerp(float3(.03,.24,.8),float3(.02,.7,.36),level) :
                 level<2 ? lerp(float3(.02,.7,.36),float3(1,.62,.06),level-1) :
                           lerp(float3(1,.62,.06),float3(.75,.08,.04),level-2);
@@ -130,7 +131,7 @@ float4 w6Debug(W6Material m,float3 normal,float3 world,bool missing,float level)
 float3 w6SurfaceNormal(float2 uv,float3 world,float3 center,out float visibility) {
     visibility=1;
     float range=max(distance(cameraPos.xyz,world),.01);
-    float span=range/w6Grid.w;
+    float span=range/(16*w6Grid.w);
     float fade=1-smoothstep(1800,3000,span);
     [branch] if(fade==0 || (w6View!=0 && w6View!=14)) return center;
     uint width,height;

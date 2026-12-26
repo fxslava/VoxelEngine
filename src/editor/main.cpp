@@ -10,6 +10,7 @@
 #include <filesystem>
 #else
 #include "compute/svo/sectorCodec.h"
+#include "editor/contentDirectory.h"
 #endif
 #include "core/logger.h"
 #include "editor/editorApp.h"
@@ -362,6 +363,12 @@ int editor::runNativeEditor(Microsoft::WRL::ComPtr<ID3D12InfoQueue>* debugQueue)
         throw std::invalid_argument("Invalid viewport");
 #else
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+    try {
+        editor::selectContentDirectory();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "%s\n",e.what());
+        return 1;
+    }
     core::Logger::init();
 
     const editor::EditorRunOptions options = parseCommandLine();

@@ -35,12 +35,10 @@ namespace {
 
         std::error_code error;
         std::filesystem::path directory = std::filesystem::path(modulePath).parent_path();
-#ifdef VOXEL_DX12_ONLY
         // The packaged entry point already selected the editable content
         // directory before opening the log. Never walk into a parent checkout.
         if (std::filesystem::is_regular_file(directory / "config/isolith.version"))
             return std::filesystem::current_path().string();
-#endif
 
         for (int depth = 0; depth < 6; ++depth) {
             if (std::filesystem::is_directory(directory / "assets", error)) {

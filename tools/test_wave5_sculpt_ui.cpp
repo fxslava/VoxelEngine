@@ -20,7 +20,9 @@ int main() {
     ImGui::GetStyle().ItemSpacing = {4,4};
 
     editor::EditorShortcuts keys;
-    editor::SculptPalette panel;
+    const auto profile=std::filesystem::absolute("palette-test/presets.json");
+    std::filesystem::remove(profile);
+    editor::SculptPalette panel(profile);
     auto frame = [&](float x,float y,bool down) {
         io.AddMousePosEvent(x,y);
         io.AddMouseButtonEvent(0,down);
@@ -55,12 +57,16 @@ int main() {
         }
     }
 
+    click(135,164);
+    require(panel.brush.tool==Tool::ClayBuild,"Clay Build button");
+    click(303,118);
+    require(panel.brush.tool==Tool::Stamp,"Voxel Stamp button");
     panel.brush.radius = 13;
     panel.brush.invert = true;
-    click(320,164); // Save Voxel Stamp Standard
-    click(48,164);  // Detail
+    click(320,190); // Save Voxel Stamp Standard
+    click(48,190);  // Detail
     require(panel.brush.radius==1 && !panel.brush.invert,"Detail defaults");
-    click(142,164); // Standard
+    click(142,190); // Standard
     require(panel.brush.radius==13 && panel.brush.invert,"Saved settings");
     click(90,19);
     require(!panel.voxel && panel.brush.radius==5 && panel.brush.tool==Tool::Stamp,"Separate height settings");
@@ -68,6 +74,7 @@ int main() {
     require(panel.voxel && panel.brush.radius==13,"Voxel preset retained");
     panel.layers[1]=panel.layers[0];
     require(!panel.validTarget(),"Duplicated layer ID");
+    std::filesystem::remove(profile);
     ImGui::DestroyContext();
-    std::puts("PASS 16 tool selections, 2 modes, save/recall, mode isolation, layer guard");
+    std::puts("PASS 17 tool selections, 2 modes, save/recall, mode isolation, layer guard");
 }

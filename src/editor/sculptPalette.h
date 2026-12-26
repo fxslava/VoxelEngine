@@ -1,5 +1,5 @@
 #pragma once
-#include "compute/svo/terrainAuthoring.h"
+#include "editor/brushAlphas.h"
 #include "editor/input/editorShortcuts.h"
 #include <algorithm>
 #include <cmath>
@@ -27,7 +27,7 @@ public:
         const bool stamp = dab.tool == Tool::Stamp;
         const bool metres = !voxel && (dab.tool == Tool::Raise || dab.tool == Tool::Lower ||
                                         dab.tool == Tool::Noise || stamp);
-        return {&dab.strength, .01f, metres ? 20.f : 1.f, "Strength",
+        return {&dab.strength, .01f, metres ? 20.f : dab.tool == Tool::ClayBuild ? 10.f : 1.f, "Strength",
                 metres ? (stamp ? " m" : " m/s") : (stamp ? "" : " /s")};
     }
 
@@ -67,6 +67,13 @@ public:
     using Dab = compute::svo::TerrainDab;
     using Tool = compute::svo::TerrainTool;
 
+    SculptPalette();
+    explicit SculptPalette(std::filesystem::path profile);
+    bool savePreset();
+    bool importAlpha(const std::filesystem::path& path);
+    bool removeAlpha();
+    const std::string& profileMessage() const { return feedback; }
+
     Dab brush;
     float spacing = .25f;
     bool voxel = false;
@@ -77,14 +84,31 @@ public:
     void handleCommands(EditorShortcuts& keys);
     std::string toolId() const;
     const char* normalModeName() const;
-    bool normalLocked() const { return lockNormal; }
+    bool normalLocked() const { return brush.projection.alignment != Alignment::Live; }
     void setMode(bool volume);
     bool validTarget() const { return layers[voxel] && layers[0] != layers[1]; }
 private:
-    // Independent of the terrain worker. The direction solver will consume
-    // these preferences when it becomes available.
-    bool lockNormal = true;
-    int normalMode = 1;
+    using Alignment = compute::svo::BrushAlignment;
+    Alignment locked = Alignment::Averaged;
+    void setAlignment(Alignment mode);
+    void drawAlphas();
+
+    struct Tile {
+        static constexpr int side = 24;
+        Alpha mask;
+        std::string id;
+        std::array<unsigned char, side*side> thumbnail{};
+        Tile(Alpha mask, std::string id);
+    };
+    std::vector<Tile> alphas;
+    std::filesystem::path profile;
+    std::string feedback;
+    bool readOnly = false;
+    bool persist(const Alpha& removed = {});
+    void restore();
+    void addCustom(const std::filesystem::path& name);
+    static std::string toolKey(bool volume, int index);
+    static int count(bool volume) { return volume ? 9 : 8; }
     struct Settings {
         Dab dab;
         float spacing = .25f;
@@ -93,9 +117,9 @@ private:
         Bank();
         Settings slots[3];
         Settings current;
-        int selected = 1;
+        int selected = 1, saved = -1;
     };
-    Bank banks[2][8];
+    Bank banks[2][9];
     int selected[2] = {};
     void choose(bool volume, int index);
     void load(int slot);

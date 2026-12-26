@@ -13,10 +13,12 @@ if (!(Get-Command cl.exe -ErrorAction SilentlyContinue)) {
 }
 $imgui=(Get-Content "$buildDir/CMakeCache.txt" | Where-Object { $_ -match '^FETCHCONTENT_SOURCE_DIR_IMGUI:' }) -replace '^.*?=',''
 if (!$imgui) { $imgui="$buildDir/_deps/imgui-src" }
+$json=(Get-Content "$buildDir/CMakeCache.txt" | Where-Object { $_ -match '^FETCHCONTENT_SOURCE_DIR_JSON:' }) -replace '^.*?=',''
+if (!$json) { $json="$buildDir/_deps/json-src" }
 $out=New-Item -ItemType Directory -Force "$root/out/test-wave5-ui"
 Push-Location $out.FullName
 try {
-    cl.exe /nologo /std:c++17 /EHsc /MD /DNOMINMAX /DNDEBUG /I"$root/src" /I"$imgui" "$root/src/editor/input/editorInput.cpp" "$root/src/editor/input/editorShortcuts.cpp" "$root/src/editor/sculptPalette.cpp" "$PSScriptRoot/test_wave5_sculpt_ui.cpp" "$buildDir/imgui_core_vendor.lib" user32.lib imm32.lib /Fe:palette.exe
+    cl.exe /nologo /std:c++17 /EHsc /MD /DNOMINMAX /DNDEBUG /I"$root/src" /I"$imgui" /I"$json/include" "$root/src/editor/input/editorInput.cpp" "$root/src/editor/input/editorShortcuts.cpp" "$root/src/editor/input/shortcutProfiles.cpp" "$root/src/editor/brushAlphas.cpp" "$root/src/editor/brushPresets.cpp" "$root/src/editor/sculptPalette.cpp" "$PSScriptRoot/test_wave5_sculpt_ui.cpp" "$buildDir/imgui_core_vendor.lib" user32.lib imm32.lib /Fe:palette.exe
     if ($LASTEXITCODE) { throw 'Sculpt UI test build failed' }
     .\palette.exe
     if ($LASTEXITCODE) { throw 'Sculpt UI test failed' }

@@ -186,7 +186,7 @@ GBufferOutput ShadeVoxelSurface(VSOutput input) {
 
     output.EmissiveAO = float4(0.0f, 0.0f, 0.0f, 1.0f);
 
-    output.WorldPos = float4(input.worldPos, 1.0f);
+    output.WorldPos = float4(input.worldPos, 2.0f);
 
     output.Velocity = CalculateVelocity(input.currPos, input.prevPos);
 

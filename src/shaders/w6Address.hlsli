@@ -1,0 +1,11 @@
+#ifndef W6_ADDRESS
+#define W6_ADDRESS
+uint w6Hash(int3 brick, uint lod) {
+    uint3 bits=asuint(brick);
+    uint v=bits.x*73856093u ^ bits.y*19349663u ^ bits.z*83492791u ^ lod*2654435761u;
+    v^=v>>16;v*=0x7feb352du;v^=v>>15;v*=0x846ca68bu;return v^(v>>16);
+}
+float w6Level(float3 world) {
+    return clamp(log2(max(distance(cameraPos.xyz,world)/(w6Grid.w*100),1.0)),0.0,3.0);
+}
+#endif

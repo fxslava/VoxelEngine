@@ -6,7 +6,7 @@ namespace wave6 {
 using U = uint32_t;
 struct Key {
     int x,y,z,lod; // signed brick coordinates at spacing 2^lod base steps
-    bool operator==(const Key&) const = default;
+    bool operator==(const Key& k) const {return x==k.x && y==k.y && z==k.z && lod==k.lod;}
 };
 struct Job {
     Key key;

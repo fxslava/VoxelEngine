@@ -757,6 +757,7 @@ set(TEST_SOURCES
 
 # --- KERNELS & SHADERS ---
 set(CUDA_KERNELS
+    "src/kernels/w6Material.cu"
     "src/kernels/emitter.cu"
     "src/kernels/extract.cu"
     "src/kernels/kinematics.cu"
@@ -785,6 +786,11 @@ set(CUDA_KERNELS
 )
 
 set(HLSL_SHADER_SOURCES
+    src/shaders/w6Geology.hlsli
+    src/shaders/w6Material.hlsl
+    src/shaders/w6Feedback.hlsl
+    src/shaders/w6Address.hlsli
+    src/shaders/w6Lighting.hlsli
     src/shaders/common.hlsli
     src/shaders/pbr.hlsl
     src/shaders/lighting.hlsl

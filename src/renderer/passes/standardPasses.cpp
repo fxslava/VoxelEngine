@@ -1,4 +1,5 @@
 ﻿#include "renderer/passes/standardPasses.h"
+#include "material/materialPass.h"
 #include "core/debugVariable.h"
 #include "renderer/vertex.h"
 #include "core/renderContracts.h"
@@ -81,6 +82,7 @@ namespace renderer {
         );
 
         pointLightsSrv = device->getRegistry()->allocate();
+        terrain=std::make_shared<MaterialPass>(device,globalRS,pManager);
     }
 
     bool LightingPass::isEnabled(const RenderContext& ctx) const {
@@ -88,6 +90,7 @@ namespace renderer {
     }
 
     void LightingPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
+        terrain->schedule(graph,ctx);
         struct LightGraphData {
             rgResourceHandle albedo;
             rgResourceHandle normal;
@@ -180,6 +183,7 @@ namespace renderer {
                 lightData.pointLightsBufferIdx = pointLightsSrv.index;
                 lightData.pointLightCount = static_cast<uint32_t>(pointLights.size());
 
+                terrain->bind(lightData,ctx.frameIndex);
                 ctx.bindLightingData(cmdList, lightData);
 				cmdList.drawInstanced(3, 1, 0, 0);
             }

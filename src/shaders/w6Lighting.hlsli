@@ -16,7 +16,7 @@ float4 w6Bytes(uint packed) {
 
 uint w6Slot(int3 key,uint lod) {
     uint h=w6Hash(key,lod);
-    [loop] for(uint n=0;n<32;++n) {
+    [loop] for(uint n=0;n<128;++n) {
         uint4 entry=RawBuffers[w6Table].Load4(((h+n)&131071)*16);
         if(!entry.w) break;
         if((entry.w&15)==lod && all(entry.xyz==asuint(key))) return (entry.w>>4)-1;

@@ -88,7 +88,7 @@ GBufferOutput PSMain(VSOutput input) {
     output.AlbedoMetallic  = float4(albedo, 0.0f);
     output.NormalRoughness = float4(input.normal * 0.5f + 0.5f, 0.8f);
     output.EmissiveAO      = float4(0, 0, 0, 1.0f);
-    output.WorldPos        = float4(input.worldPos, 1.0f);
+    output.WorldPos        = float4(input.worldPos, 2.0f);
     output.Velocity        = velocity;
 
     return output;

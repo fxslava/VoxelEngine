@@ -105,6 +105,8 @@ namespace renderer {
 
         uint32_t pointLightsBufferIdx;
         uint32_t pointLightCount;
+        uint32_t w6Pool,w6Table,w6Enabled,w6View;
+        DirectX::XMFLOAT4 w6Grid;
     };
 
     struct alignas(256) MaterialData {

@@ -178,11 +178,15 @@ public:
             const bool seen = paths.count(key) != 0;
             const bool held = selected_.count(key) != 0;
             History h = old == history_.end() ? History{} : old->second;
+            // Sparse Halton edge hits can be 30 ticks apart in a static view.
+            // Extend only an already selected family with observed sparse feedback.
+            // Losing selection, a camera cut or pressure still cancels the bonus.
+            h.sparse = held && (h.sparse || (seen && frame_ - h.last > 4));
             if (seen) {
                 h.observations = frame_ - h.last <= 4 ? std::min(h.observations+1, 2u) : 1;
                 h.last = frame_;
             }
-            if (lod <= minLod || (!seen && (!h.last || frame_-h.last > (held ? 24u : 4u)))) {
+            if (lod <= minLod || (!seen && (!h.last || frame_-h.last > (h.sparse ? 32u : held ? 24u : 4u)))) {
                 leaves.push_back(c);
                 return;
             }
@@ -243,7 +247,7 @@ private:
             return score != rhs.score ? score < rhs.score : parent.key > rhs.parent.key;
         }
     };
-    struct History { uint64_t last = 0; unsigned observations = 0; };
+    struct History { uint64_t last = 0; unsigned observations = 0; bool sparse = false; };
     std::unordered_map<PageKey, History> history_;
     std::unordered_set<PageKey> selected_;
     uint64_t frame_ = 0;

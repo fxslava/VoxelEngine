@@ -221,6 +221,23 @@ TEST(AdaptiveResidency, HaltonDropoutsDoNotChurnCompleteSiblingGroups) {
     EXPECT_EQ(after.at(0).key,roots[0].key);
 }
 
+TEST(AdaptiveResidency, SparseFringeSurvivesThirtyTickFeedbackGapThenExpires) {
+    using namespace compute::svo;
+    AdaptiveResidency adaptive;
+    const auto root=makePageKey(0,0,0,1);
+    const std::vector<NeededChunk> roots{{root,0,true}};
+    std::vector<NeededChunk> leaves;
+    for (unsigned tick=1; tick<=71; ++tick) {
+        std::vector<PageKey> hits;
+        if (tick==1 || tick==2 || tick==8 || tick==38)
+            hits.push_back(makePageKey(0,0,0,0));
+        adaptive.refine(roots,hits,2,2,2,8,{32,32,32,512},
+                        [](PageKey){ return true; },leaves);
+        ASSERT_EQ(leaves.size(), tick==1 || tick==71 ? 1u : 8u) << tick;
+    }
+    EXPECT_EQ(leaves.front().key,root);
+}
+
 TEST(AdaptiveResidency, ReclaimCostAndPressureRespectWholeFamiliesAndCameraCuts) {
     using namespace compute::svo;
     AdaptiveResidency a;

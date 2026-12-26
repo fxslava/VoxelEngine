@@ -21,6 +21,15 @@ inline FILE* wave41Stream() {
     return stream;
 }
 inline bool wave41Tracing() { return wave41Stream()!=nullptr; }
+// Full snapshots are for correctness replays only. They are intentionally
+// excluded from ordinary latency captures and require the event stream.
+inline bool traceDecisions() {
+    static const bool enabled=[] {
+        const char* flag=std::getenv("ISOLITH_DECISIONS");
+        return flag && flag[0]=='1' && !flag[1];
+    }();
+    return enabled && wave41Tracing();
+}
 inline uint64_t wave41Micros() {
     return std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();

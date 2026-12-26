@@ -725,10 +725,32 @@ namespace compute::svo {
             view.feedbackSplits = &m_feedbackSplits;
         }
 
+        if (traceDecisions()) {
+            for (const auto& c : m_vista.needed()) traceMesh("root", c.key, 0);
+            for (const auto& hit : m_visibleScratch) {
+                uint32_t x, y, z;
+                chunkOf(hit.macroIdx,x,y,z);
+                traceMesh("feedback", makePageKey(x,y,z,hit.lod), 0);
+            }
+            if (view.feedbackSplits)
+                for (auto k : *view.feedbackSplits) traceMesh("split", k, 0);
+        }
         m_vistaRender.build(m_vista.needed(), *m_resolution, view);
         tracePage("coverage",{},static_cast<uint32_t>(m_vista.needed().size()),m_vistaRender.stats().holes);
         if (wave41Tracing())
             for (auto key : m_vistaRender.drawKeys()) traceMesh("draw", key, bakedRevision(key));
+        if (traceDecisions() && m_pages && m_ping) {
+            const auto& ledger = m_pages->coordinatorView();
+            std::vector<ResidentPage> pages;
+            ledger.collectResidentPages(pages);
+            tracePage("decision", {}, uint32_t(pages.size()) + ledger.freePages(), ledger.frame());
+            tracePage("vertices", {}, m_ping->capacityVertices(), m_ping->liveVertices());
+            for (const auto& p : pages) {
+                const auto k = p.key;
+                tracePage("resident", {pageKeyLod(k), pageKeyX(k), pageKeyY(k), pageKeyZ(k)},
+                          p.pageIndex, p.visibleFrame);
+            }
+        }
     }
 
     void VirtualGeometryManager::buildNeeded() {
@@ -2142,6 +2164,10 @@ namespace compute::svo {
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Phase 1: build queues");
             buildNeeded();
             m_frame.phase1(m_needed, *this);
+            if (traceDecisions()) {
+                for (const auto& c : m_needed) traceMesh("need", c.key, 0);
+                for (const auto& c : m_frame.additions()) traceMesh("request", c.key, 0);
+            }
         }
         m_stats.phase1CpuMicros = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(

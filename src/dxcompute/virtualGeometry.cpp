@@ -357,6 +357,20 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
         ? makePageKey(tip.x, tip.y, tip.z, 0) : kInvalidPageKey;
     residency_.plan(plan_, needed, Batch, Refresh,
                     retain ? tick_-std::min(tick_,uint64_t(24)) : UINT64_MAX, focus);
+    if (traceDecisions()) {
+        for (const auto& c : roots_) Residency::trace("root", c.key, {});
+        for (auto id : packet.observations()) {
+            const auto l = core::pageIdLod(id), i = core::pageIdChunk(id);
+            if (!core::pageIdIsValid(id) || l >= SVO_MAX_LODS) continue;
+            const auto& w = packet.world;
+            const auto g = coarseGridFor(w.gridX,w.gridY,w.gridZ,l);
+            if (i < g.cells())
+                Residency::trace("feedback", makePageKey(i%g.x,i/g.x/g.z,(i/g.x)%g.z,l), {});
+        }
+        for (auto k : adaptive_.splits()) Residency::trace("split", k, {});
+        for (const auto& c : needed) Residency::trace("need", c.key, {});
+        for (const auto& c : plan_.additions()) Residency::trace("request", c.key, {});
+    }
     const auto previousChecks = stats_.refreshSlotChecks;
     const auto previousDeferred = stats_.refreshDeferred;
     // The upload ring has already retired. Order staging and submission
@@ -451,6 +465,16 @@ void VirtualGeometryManager::flipTables() {
     stats_.fallback = static_cast<unsigned>(fallback.size());
     stats_.uncovered = missing;
     tracePage("coverage",{},stats_.requested,missing);
+    if (traceDecisions()) {
+        tracePage("decision", {}, Slots, tick_);
+        // The vertex count belongs to a completed submission. Tag it with
+        // the producing tick so it is never charged to the current draw.
+        tracePage("vertices", {}, capacity_, stats_.gpu.emittedVertices);
+        tracePage("vertexTick", {}, 0, stats_.gpuFrame);
+        for (const auto& [k,e] : residency_.pages())
+            tracePage("resident", {pageKeyLod(k), pageKeyX(k), pageKeyY(k), pageKeyZ(k)},
+                      e.slot, e.lastVisible);
+    }
     stats_.visible.fill(0);
     for (auto k : visible_) ++stats_.visible[pageKeyLod(k)];
     if (tick_ == 1 || tick_ % 30 == 0) {

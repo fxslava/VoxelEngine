@@ -1,11 +1,17 @@
 ; Compile only against the fresh staging tree built by Build-Installer.ps1.
-#if VER < EncodeVer(6, 3) || VER >= EncodeVer(7, 0)
-  #error Inno Setup 6.3 or later in the 6.x series is required.
+#if VER < EncodeVer(6, 3) || VER >= EncodeVer(8, 0)
+  #error Inno Setup 6.3 or later in the 6.x or 7.x series is required.
 #endif
 
 #define Product "ISOLITH Editor"
 #define ProductId "ISOLITH.Editor"
-#define Editor "VoxelEditor.exe"
+#ifdef DualBackend
+  #define Editor "EditorApp.exe"
+  #define Startup "--backend auto --scene assets/scenes/Foundry.scene"
+#else
+  #define Editor "VoxelEditor.exe"
+  #define Startup ""
+#endif
 
 [Setup]
 AppId={#ProductId}
@@ -36,7 +42,11 @@ RestartApplications=no
 CloseApplications=no
 
 [Messages]
+#ifdef DualBackend
+WelcomeLabel2=This will install [name/ver] for your Windows account.%n%nIncludes CUDA and DirectX 12 editors, Foundry, Canyon and MountainVirtual. The CUDA backend needs a compatible NVIDIA driver.%n%nClose the editor before continuing.
+#else
 WelcomeLabel2=This will install [name/ver] for your Windows account.%n%nThe editor includes the Foundry sample scene and requires a DirectX 12 graphics driver.%n%nClose the editor before continuing.
+#endif
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -46,11 +56,11 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "{#Package}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 
 [Icons]
-Name: "{userprograms}\{#Product}"; Filename: "{app}\{#Editor}"; WorkingDir: "{app}"
-Name: "{userdesktop}\{#Product}"; Filename: "{app}\{#Editor}"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{userprograms}\{#Product}"; Filename: "{app}\{#Editor}"; Parameters: "{#Startup}"; WorkingDir: "{app}"
+Name: "{userdesktop}\{#Product}"; Filename: "{app}\{#Editor}"; Parameters: "{#Startup}"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#Editor}"; Description: "{cm:LaunchProgram,{#Product}}"; WorkingDir: "{app}"; Flags: nowait postinstall unchecked skipifsilent
+Filename: "{app}\{#Editor}"; Parameters: "{#Startup}"; Description: "{cm:LaunchProgram,{#Product}}"; WorkingDir: "{app}"; Flags: nowait postinstall unchecked skipifsilent
 
 [Code]
 function PrepareToInstall(var NeedsRestart: Boolean): String;

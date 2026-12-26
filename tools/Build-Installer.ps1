@@ -4,7 +4,9 @@ param(
     [switch]$Clean,
     [ValidateRange(1,64)][int]$Jobs = 4,
     [string]$DependencyCache,
-    [string]$ISCC
+    [string]$ISCC,
+    [string]$SourcePackage,
+    [string]$InstallerDirectory
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -18,7 +20,7 @@ if (!$ISCC) {
     }
 }
 if (!$ISCC -or !(Test-Path -LiteralPath $ISCC -PathType Leaf)) {
-    throw 'Install Inno Setup 6.3+ (6.x) or specify -ISCC <path to ISCC.exe>.'
+    throw 'Install Inno Setup 6.3+ (6.x or 7.x) or specify -ISCC <path to ISCC.exe>.'
 }
 $ISCC = (Resolve-Path -LiteralPath $ISCC).Path
 $brand = Join-Path $root 'assets\branding'
@@ -63,23 +65,55 @@ if ($LASTEXITCODE -or !$commit) { throw 'Cannot identify the source commit.' }
 $changes = & git -C $root status --porcelain
 if ($LASTEXITCODE) { throw 'Cannot read source status.' }
 
-& "$root\scripts\build_editor.ps1" -Clean:$Clean -Jobs $Jobs -DependencyCache $DependencyCache
-$cache = Get-Content -LiteralPath "$root\out\build\editor-dx12\CMakeCache.txt"
-$version = ($cache -match '^CMAKE_PROJECT_VERSION:STATIC=') -replace '^CMAKE_PROJECT_VERSION:STATIC=', ''
-if (@($version).Count -ne 1 -or $version[0] -notmatch '^\d+\.\d+\.\d+$') {
-    throw 'Expected a three-part project VERSION in the Release CMake cache.'
-}
-$version = $version[0]
-$destination = Join-Path $root "artifacts\ISOLITH\$version"
-$stage = Join-Path $destination ('.stage-' + [guid]::NewGuid().ToString('N'))
-$portable = Join-Path $stage 'portable'
-$artwork = Join-Path $root 'out\build\editor-dx12\installer'
 $utf8 = [Text.UTF8Encoding]::new($false)
-& "$root\scripts\package_editor.ps1" -StagingDirectory $portable
+$defines = @()
+$editor = 'VoxelEditor.exe'
+if ($SourcePackage) {
+    $package = (Resolve-Path -LiteralPath $SourcePackage).Path
+    $receipt = Get-Content -LiteralPath "$package/config/wave51.json" -Raw | ConvertFrom-Json
+    if ($receipt.revision -ne $commit -or $receipt.cuda -ne 'ON' -or $receipt.version -ne '0.5.1') {
+        throw 'Expected a fresh dual-backend Wave 5.1 package from this checkout.'
+    }
+    $version = $receipt.version
+    $stage = (New-Item -ItemType Directory -Path $InstallerDirectory).FullName
+    $portable = Join-Path $stage 'portable'
+    $artwork = Join-Path $root 'out/wave51-wizard'
+    $editor = 'EditorApp.exe'
+    $defines += '/DDualBackend=1'
+    # Setup owns only original seeds. Both backends copy missing user files
+    # to LOCALAPPDATA before scene loading. Never mirror a live runtime tree.
+    $staged = [ordered]@{}
+    foreach ($entry in $receipt.sha256.PSObject.Properties) {
+        $path = $entry.Name
+        if ([IO.Path]::IsPathRooted($path) -or $path.Contains('..')) { throw "Invalid package path $path" }
+        $target = if ($path.StartsWith('assets/')) { "seed/$path" } else { $path }
+        $file = Join-Path $portable $target
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $file))
+        Copy-Item -LiteralPath (Join-Path $package $path) -Destination $file
+        if ((Get-FileHash -LiteralPath $file).Hash -ne $entry.Value) { throw "Installer input changed at $path" }
+        $staged[$target] = $entry.Value
+    }
+    [void][IO.Directory]::CreateDirectory("$portable/config")
+    [ordered]@{version=$version; revision=$commit; runtimeSha256=$staged} |
+        ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$portable/config/package.json" -Encoding UTF8
+} else {
+    & "$root\scripts\build_editor.ps1" -Clean:$Clean -Jobs $Jobs -DependencyCache $DependencyCache
+    $cache = Get-Content -LiteralPath "$root\out\build\editor-dx12\CMakeCache.txt"
+    $version = ($cache -match '^CMAKE_PROJECT_VERSION:STATIC=') -replace '^CMAKE_PROJECT_VERSION:STATIC=', ''
+    if (@($version).Count -ne 1 -or $version[0] -notmatch '^\d+\.\d+\.\d+$') {
+        throw 'Expected a three-part project VERSION in the Release CMake cache.'
+    }
+    $version = $version[0]
+    $destination = Join-Path $root "artifacts\ISOLITH\$version"
+    $stage = Join-Path $destination ('.stage-' + [guid]::NewGuid().ToString('N'))
+    $portable = Join-Path $stage 'portable'
+    $artwork = Join-Path $root 'out\build\editor-dx12\installer'
+    & "$root\scripts\package_editor.ps1" -StagingDirectory $portable
+}
 [IO.File]::WriteAllText("$portable\config\isolith.version", $version, $utf8)
 
 New-WizardArtwork $artwork
-& $ISCC "/DBuildVersion=$version" "/DPackage=$portable" "/DArtwork=$artwork" "/O$stage" "$PSScriptRoot\ISOLITH.iss"
+& $ISCC @defines "/DBuildVersion=$version" "/DPackage=$portable" "/DArtwork=$artwork" "/O$stage" "$PSScriptRoot\ISOLITH.iss"
 $setup = "ISOLITH-Editor-$version-win-x64-Setup.exe"
 if ($LASTEXITCODE -or !(Test-Path -LiteralPath "$stage\$setup")) {
     throw "Inno Setup failed with exit code $LASTEXITCODE. Staging retained at $stage"
@@ -92,12 +126,12 @@ $manifest = [ordered]@{
     dirty = [bool]$changes
     platform = 'win-x64'
     configuration = 'Release'
-    backend = 'DX12 Compute'
-    cuda = $false
+    backend = $(if ($SourcePackage) { 'CUDA + DX12 Compute' } else { 'DX12 Compute' })
+    cuda = [bool]$SourcePackage
     compilerSha256 = (Get-FileHash -LiteralPath $ISCC).Hash
     setup = $setup
     setupSha256 = (Get-FileHash -LiteralPath "$stage\$setup").Hash
-    editorSha256 = (Get-FileHash -LiteralPath "$portable\VoxelEditor.exe").Hash
+    editorSha256 = (Get-FileHash -LiteralPath "$portable\$editor").Hash
     signingStatus = [string](Get-AuthenticodeSignature -LiteralPath "$stage\$setup").Status
 }
 [IO.File]::WriteAllText("$stage\build-manifest.json", ($manifest | ConvertTo-Json), $utf8)
@@ -106,6 +140,11 @@ $checksums = foreach ($file in Get-ChildItem -LiteralPath $stage -File -Recurse 
     '{0}  {1}' -f (Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant(), $relative
 }
 [IO.File]::WriteAllLines("$stage\SHA256SUMS.txt", [string[]]$checksums, $utf8)
+
+if ($SourcePackage) {
+    Write-Host "Compiled $stage\$setup"
+    return
+}
 
 # Never delete an earlier distribution, which may contain local additions.
 $output = Join-Path $destination 'win-x64'

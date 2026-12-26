@@ -10,12 +10,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("release", type=Path)
     parser.add_argument("--wave5", action="store_true")
+    parser.add_argument("--wave51", action="store_true")
     args = parser.parse_args()
     folder = args.release
-    version = "5" if args.wave5 else "4.1"
+    version = "0.5.1" if args.wave51 else "5" if args.wave5 else "4.1"
     for name in ("DX12", "Portable"):
         source = folder / name
-        config = "config/wave5.json" if args.wave5 else "config/wave4.json"
+        config = "config/wave51.json" if args.wave51 else "config/wave5.json" if args.wave5 else "config/wave4.json"
         manifest = json.loads((source / config).read_text(encoding="utf-8-sig"))
         files = manifest["sha256"]
         if name == "DX12" and any(k.lower().endswith((".ptx", "editorcuda.exe")) for k in files):

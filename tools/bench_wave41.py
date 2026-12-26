@@ -36,6 +36,7 @@ if not low.exists():
 def run(case):
     backend,variant,task=case.split("-",2)
     dx=backend=="dx"
+    capture=variant!="timed"
     before=variant=="before"
     working=args.baseline.resolve() if before else root
     build="w4-dx" if dx else "w4-cu"
@@ -57,7 +58,7 @@ def run(case):
         if task!="moving-control":
             extra=["--exercise-sculpt-live",task if task!="moving" else "height"]
         if task in ("moving","moving-control"): extra+=["--sculpt-travel"]
-        if task in ("height","voxel","cancel-height","cancel-voxel"):
+        if capture and task in ("height","voxel","cancel-height","cancel-voxel"):
             extra+=["--save-scene",d/"edited.scene","--save-after","210"]
     elif task.startswith("history-"):
         scene=out/(("cu" if dx else "dx")+"-after-"+task[8:])/"edited.scene"
@@ -72,7 +73,7 @@ def run(case):
              ISOLITH_ADAPTIVE="0" if variant=="fixed" else "1")
     (d/"session").mkdir()
     cmd=list(map(str,[app,"--backend","dx12" if dx else "cuda","--scene",scene,
-        "--headless-size",960,540,"--exit-after-frame",frames,"--capture-dir",d,
+        "--headless-size",960,540,"--exit-after-frame",frames,*(["--capture-dir",d] if capture else []),
         "--headless-camera",*eye,*([] if task in ("mountain","legacy") else ["--show-sculpt"]),*extra]))
     (d/"args.json").write_text(json.dumps(cmd,indent=2))
     t=time.time()
@@ -86,9 +87,10 @@ def run(case):
     selection=(d/"backend.txt").read_text()
     if code or ("DX12 Compute" if dx else "CUDA") not in selection or "retrying" in selection:
         raise RuntimeError(f"Launcher failed {code} {selection}")
-    if not (d/f"frame-{frames}.png").exists() or re.search(r"\[error\]|overflow [1-9]|broken chains [1-9]|ok=false",text):
+    if (capture and not (d/f"frame-{frames}.png").exists()) or re.search(r"\[error\]|overflow [1-9]|broken chains [1-9]|ok=false",text):
         raise RuntimeError("Runtime or capture failure")
-    if task!="legacy" and not (d/"events.csv").exists(): raise RuntimeError("Missing trace")
+    if task!="legacy" and ("Frame limit reached" not in text or not (d/"events.csv").exists()):
+        raise RuntimeError("Missing trace or incomplete run")
     if "--save-scene" in extra and not (d/"edited.scene").exists(): raise RuntimeError("Missing save")
     if "--exercise-sculpt-live" in extra:
         if text.count("[SculptPreview]")<2: raise RuntimeError("Missing incremental previews")
@@ -97,6 +99,14 @@ def run(case):
         elif "[SculptCommit]" not in text:
             raise RuntimeError("Missing commit")
     if "--terrain-script" in extra and text.count("ok=true")<2: raise RuntimeError("Incomplete script")
+    if task.startswith("cancel-"):
+        def snapshot(path):
+            return json.loads(path.read_text(encoding="utf-8-sig"))["voxelSnapshot"]
+        if snapshot(scene)["files"]!=snapshot(d/"edited.scene")["files"]:
+            raise RuntimeError("Cancellation changed durable payload")
+    if task.startswith("history-"):
+        history=[int(x) for x in re.findall(r"TerrainScript\] \d+ (?:undo|redo) ok=true .*?revision (\d+)",text)]
+        if history!=[3,4]: raise RuntimeError(f"History sequence {history}")
     return code
 
 

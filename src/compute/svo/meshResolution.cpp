@@ -121,6 +121,7 @@ namespace compute::render {
         // Only pay for the spatial index during a capacity sweep. CUDA
         // stores runs on L0 anchors, including all higher cascades.
         std::unordered_set<svo::PageKey> available;
+        std::unordered_set<svo::PageKey> backing;
         if (ceiling.adaptive && demand) {
             for (const auto& pair : m_records) {
                 const auto& r = pair.second;
@@ -128,6 +129,16 @@ namespace compute::render {
                 for (uint32_t l=1; l<svo::SVO_MAX_LODS; ++l)
                     if (r.lod[l].valid() && !(r.staleMask & (1u<<l)) && resolveRun(r.lod[l]).valid())
                         available.insert(svo::makePageKey(r.cx,r.cy,r.cz,l));
+            }
+            // The chosen fallback is part of the same sweep. Do not lose
+            // both the child and its last covering ancestor in one pass.
+            for (auto k : *demand) {
+                for (auto l=svo::pageKeyLod(k)+1; l<svo::SVO_MAX_LODS; ++l) {
+                    const int mask=-int(1u<<l);
+                    const auto parent=svo::makePageKey(svo::pageKeyX(k)&mask,svo::pageKeyY(k)&mask,
+                                                       svo::pageKeyZ(k)&mask,l);
+                    if (available.count(parent)) { backing.insert(parent); break; }
+                }
             }
         }
         std::vector<memory::MeshBudgetCandidate> candidates;
@@ -146,12 +157,12 @@ namespace compute::render {
                                            ? record.lod[lod].vertexCount : 0u;
                 if (!ceiling.adaptive || !demand || !candidate.lodVertices[lod]) continue;
                 const auto k=svo::makePageKey(record.cx,record.cy,record.cz,lod);
-                if (!demand->count(k)) continue;
+                if (!demand->count(k) && !backing.count(k)) continue;
                 candidate.demanded |= uint16_t(1u<<lod);
                 for (auto l=lod+1; l<svo::SVO_MAX_LODS; ++l) {
                     const unsigned mask=~((1u<<l)-1u);
                     const auto parent=svo::makePageKey(record.cx&mask,record.cy&mask,record.cz&mask,l);
-                    if (available.count(parent)) {
+                    if (backing.count(parent)) {
                         candidate.covered |= uint16_t(1u<<lod);
                         break;
                     }

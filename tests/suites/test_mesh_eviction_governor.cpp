@@ -287,3 +287,19 @@ TEST(MeshEvictionGovernorTest, AdaptiveHonoursRealAncestorAtDifferentAnchor) {
     EXPECT_TRUE(resolution.find(macroOf(5,0))->lod[0].valid());
     EXPECT_TRUE(resolution.find(macroOf(0,0))->lod[1].valid());
 }
+
+TEST(MeshEvictionGovernorTest, AdaptiveNeverSurrendersChildAndLastAncestorInOneSweep) {
+    MeshResolution resolution;
+    publish(resolution,1,0,0,100);
+    publish(resolution,0,0,1,40);
+    auto cap=ceilingOnly(30);
+    cap.adaptive=true;
+    std::unordered_set<uint64_t> demand{compute::svo::makePageKey(1,0,0,0)};
+    std::vector<ReleasedRun> released;
+    auto plan=resolution.enforceBudget(0,0,0,cap,released,&demand);
+    EXPECT_FALSE(plan.withinBudget);
+    ASSERT_EQ(plan.drops.size(),1u);
+    EXPECT_EQ(plan.verticesAfter,40u);
+    ASSERT_NE(resolution.find(macroOf(0,0)),nullptr);
+    EXPECT_TRUE(resolution.find(macroOf(0,0))->lod[1].valid());
+}

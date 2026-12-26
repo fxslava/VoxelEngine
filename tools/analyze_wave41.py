@@ -255,6 +255,9 @@ def analyze(folder, out):
             frame = len(frames)+1
             counts[event] += 1
             frame_counts[event] += 1
+            if event == "refreshStats":
+                counts["slotChecks"] += slot
+                counts["refreshDeferred"] += v
             if event == "preview":
                 preview[v] = t
             elif event == "evict":

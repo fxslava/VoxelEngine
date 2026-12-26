@@ -110,7 +110,9 @@ MeshBudgetPlan planMeshBudget(const std::vector<MeshBudgetCandidate>& candidates
             });
             for (auto& chunk : working) {
                 if (live <= ceiling.budgetVertices) return;
-                release(chunk,lod);
+                // This is a soft headroom target inside a fixed-size pool.
+                // A failed target is preferable to discarding the last cover.
+                if (tier(chunk)<2) release(chunk,lod);
             }
             return;
         }

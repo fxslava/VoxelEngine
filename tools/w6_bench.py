@@ -18,7 +18,7 @@ VIEWS = "shaded base roughness gradient microheight metallic ao coat coatrough e
 POSES = {"far": [92, 378, -940, .36, 670], "mid": [92, 243, -570, .21, 280],
          "close": [92, 188, -308, .18, 15], "detail": [92, 186, -298, .18, 5]}
 CASES = list(POSES) + VIEWS + "off on cut reopen travel gain freeze lod5 lod6 lod7 height voxel".split()
-FIELDS = "frame requested active hits generated pending misses gpu_us latent_bytes decoded_bytes index_bytes scratch_bytes traffic_bytes".split()
+FIELDS = "frame requested active hits generated pending misses gpu_us latent_bytes decoded_bytes index_bytes scratch_bytes traffic_bytes feedback_overflow".split()
 
 
 def write(path, data):
@@ -76,8 +76,10 @@ def analyze(folder, enabled, frames):
             m = {k: (float(r[k]) if k=="gpu_us" else int(r[k])) for k in FIELDS}
             if not math.isfinite(m["gpu_us"]) or any(v<0 for k,v in m.items() if k!="gpu_us"):
                 raise ValueError("Invalid material counters")
-            if m["frame"]<1 or m["hits"]>m["requested"]:
-                raise ValueError("Invalid frame or cache hits")
+            if (m["frame"]<1 or m["hits"]+m["misses"]!=m["requested"] or
+                    m["generated"]+m["pending"]!=m["misses"] or
+                    m["active"]*1024>m["decoded_bytes"]):
+                raise ValueError("Invalid frame, cache accounting or decoded payload")
             if m["frame"]<=frames:
                 row = g[m["frame"]-1]
                 if "active" in row:
@@ -90,7 +92,7 @@ def analyze(folder, enabled, frames):
         ok = r["selected"] and r["same"] and r["holes"]==0 and not r["churn"]
         if enabled:
             ok = ok and r.get("requested") and r["active"] and not (
-                r["pending"] or r["misses"] or r["generated"]) and r["hits"]==r["requested"]
+                r["pending"] or r["misses"] or r["generated"] or r["feedback_overflow"]) and r["hits"]==r["requested"]
         stable = stable+1 if ok else 0
         r["stable"] = stable
     with (folder/"frames.csv").open("w", newline="") as f:
@@ -102,9 +104,12 @@ def analyze(folder, enabled, frames):
         if not rows:
             return None
         dt = [r["dt"] for r in rows if r["dt"] is not None]
+        first_covered = next((i for i,r in enumerate(rows) if r["holes"]==0 and r["selected"]),None)
         out = dict(first=rows[0]["frame"], last=rows[-1]["frame"], frame_us=stats(dt),
                    missing_coverage=sum(r["holes"] is None for r in rows),
                    hole_frames=sum(bool(r["holes"]) for r in rows),
+                   holes_after_coverage=sum(bool(r["holes"]) for r in rows[first_covered:])
+                       if first_covered is not None else None,
                    lod_transitions=sum(r["transitions"] for r in rows),
                    changed_draw_sets=sum(not r["same"] for r in rows[1:]))
         m = [r for r in rows if "active" in r]
@@ -114,6 +119,8 @@ def analyze(folder, enabled, frames):
             total=sum(r["gpu_us"] for r in timed)
             complete=bool(total and sum(r["generated"] for r in m)==sum(r["generated"] for r in timed))
             out.update(material_frames=len(m), cache_hit_rate=sum(r["hits"] for r in m)/demand if demand else None,
+                       feedback_overflow=sum(r["feedback_overflow"] for r in m),
+                       feedback_overflow_frames=sum(r["feedback_overflow"]>0 for r in m),
                        generated_bricks=sum(r["generated"] for r in m),
                        gpu_decode_us=stats(r["gpu_us"] for r in timed),
                        gpu_bricks_s=round(sum(r["generated"] for r in timed)*1e6/total,2) if complete else None,
@@ -172,6 +179,15 @@ def run(args, arm, case):
     doc=json.loads(src.read_text(encoding="utf-8-sig"))
     layer=src.with_suffix(".layers")/doc["voxelSnapshot"]["id"]/"terrain.vta"
     paths=[app,app.with_name(impl),src,layer]
+    sidecar=src.with_suffix(".w6.json")
+    field=args.field
+    if sidecar.exists():
+        paths.append(sidecar)
+        rel=json.loads(sidecar.read_text(encoding="utf-8-sig")).get("field")
+        if rel and not field:
+            field=src.parent/rel
+    if field:
+        paths.append(field)
     hashes={p.name:digest(p) for p in paths}
     name=case if case in POSES else "close" if case in ("cut","reopen","voxel","height") else "mid"
     x,y,z,pitch,pivot=POSES[name]
@@ -218,6 +234,8 @@ def run(args, arm, case):
         raise RuntimeError(f"Backend failed {result.returncode} {selection}")
     if "Frame limit reached" not in text or re.search(r"\[error\]|overflow [1-9]|broken chains [1-9]|ok=false",text):
         raise RuntimeError("Editor failure, inspect engine.log")
+    if case!="off" and field and not re.search(r"\[Materials\] Scene .*? field '[^']+'",text):
+        raise RuntimeError("Missing material source in editor log")
     if actions and len(re.findall(r"\[TerrainScript\] \d+ \w+ ok=true",text))!=len(actions):
         raise RuntimeError("Incomplete terrain command sequence")
     if any(digest(p)!=hashes[p.name] for p in paths):
@@ -263,6 +281,8 @@ if __name__=="__main__":
         args.release=args.release.resolve()
     else:
         args.source=args.source.resolve()
+    if args.frames<1:
+        p.error("Expected a positive frame count")
     if args.frames<300 and set(args.cases)&{"cut","travel","freeze","height","voxel"}:
         p.error("Stress and cut cases require at least 300 frames")
     metrics={}

@@ -59,6 +59,12 @@ uint64_t pair64(uint32_t low, uint32_t high) { return low | (uint64_t(high) << 3
 // VTA1 little-endian records, encoded as individual 32-bit fields, never native structs.
 // A page carries a payload checksum. The final marker binds the entire operation sequence.
 using Header = std::array<uint32_t, 24>;
+// Never truncate old, larger scenes to enforce a new append limit. Leave
+// room for the durable transaction marker before accepting a new record.
+constexpr uint64_t kJournalLimit = 128ull << 30;
+bool fitsJournal(uint64_t pos, uint64_t bytes) {
+    return pos <= kJournalLimit && bytes <= kJournalLimit-pos;
+}
 enum Code : uint32_t { Put=1, Remove, Commit, Undo, Redo };
 Header header(Code code, uint64_t seq, VoxelEditGrid g, const TerrainDesc& d, uint64_t digest, bool complete=false) {
     Header h{0x31415456, code, uint32_t(seq), uint32_t(seq>>32),
@@ -318,6 +324,7 @@ struct TerrainStore::Impl {
         return f;
     }
     bool finish(FILE* f, Code op, uint64_t pos, uint64_t digest, std::shared_ptr<Index> next, Delta&& delta) {
+        if (!fitsJournal(pos,sizeof(Header))) return false;
         Header marker=header(op,seq+1,grid,{},digest);
         if(!seek(f,pos) || std::fwrite(&marker,sizeof(marker),1,f)!=1 || !syncFile(f)) return false;
         history.publish(op,std::move(delta));
@@ -675,7 +682,8 @@ struct TerrainStore::Transaction::State {
             const auto* old=next->find(d.layer,d.kind,d.key);
             const bool replace=old && old->staged;
             const uint64_t offset=replace ? old->offset : pos+sizeof(Header);
-            if(!replace && previewBytes+data->size()>strokeCapacity) return false;
+            if(!replace && (previewBytes+data->size()>strokeCapacity ||
+                !fitsJournal(pos,2*sizeof(Header)+data->size()))) return false;
             Location l{d,offset,0,complete};
             l.d.partial=!complete;
             l.staged=std::make_shared<TerrainPage>(TerrainPage{l.d,*data});
@@ -694,6 +702,7 @@ struct TerrainStore::Transaction::State {
             failed=false;
             return true;
         }
+        if (!fitsJournal(pos,2*sizeof(Header)+(data ? data->size() : 0))) return false;
         auto sum=data ? hashBytes(data->data(),data->size()) : 0;
         Header h=header(data ? Put : Remove,owner.seq+1,owner.grid,d,sum,complete);
         Location l{d,data ? pos+sizeof(h) : 0,sum,complete};

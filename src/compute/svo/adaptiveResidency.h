@@ -39,6 +39,11 @@ public:
         return active;
     }
 
+    static bool cameraCut(float dx, float dy, float dz, float pitch, unsigned halfExtent) {
+        const float reach=pitch*SVO_PAGE_DIM*halfExtent;
+        return std::abs(dx)>reach || std::abs(dy)>reach || std::abs(dz)>reach;
+    }
+
     void reset() { *this = {}; }
 
     void update(Load load) {

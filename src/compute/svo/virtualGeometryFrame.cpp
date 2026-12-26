@@ -255,7 +255,7 @@ namespace compute::svo {
 
     size_t VirtualGeometryFrame::phase2(const std::vector<uint32_t>& freeSlots,
                                         uint32_t meshBudget, uint32_t dispatchCapacity, PageKey focus,
-                                        uint32_t macroAnchorMask) {
+                                        uint32_t macroAnchorMask, size_t refreshLimit) {
         const size_t matched = matchQueues(m_additions, m_evictions, freeSlots, meshBudget, m_batch);
 
         m_stats.matched = static_cast<uint32_t>(matched);
@@ -265,7 +265,8 @@ namespace compute::svo {
 
         if (dispatchCapacity == UINT32_MAX) dispatchCapacity = meshBudget;
         if (dispatchCapacity) {
-            const auto count = takeRefresh(dispatchCapacity > matched ? dispatchCapacity - matched : 0, focus, macroAnchorMask);
+            const auto remaining=dispatchCapacity > matched ? dispatchCapacity-matched : 0;
+            const auto count = takeRefresh(std::min<size_t>(remaining,refreshLimit), focus, macroAnchorMask);
             for (size_t i = 0; i < count; ++i) {
                 GeometryOperation op;
                 op.refresh = true;

@@ -954,10 +954,11 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
     uint32_t chunkCount = header[0];
     if (chunkIdx >= chunkCount || chunkIdx >= expectedChunkCount) return;
 
-    // Re-asserted rather than assumed: chunkCount comes out of the bitstream, and the
-    // shift below is undefined past bit 63.
-    if (chunkIdx >= compute::kVoxelMaxChunksPerContainer) return;
-    if (((chunk_mask >> chunkIdx) & 1ull) == 0ull) return;
+    // A dense linear decode can span more than one 64-chunk sector.
+    // Only the sparse/scatter interface uses a sector-local mask.
+    const bool linear = !page_indices && chunk_mask == ~0ull;
+    if (!linear && (chunkIdx >= compute::kVoxelMaxChunksPerContainer ||
+                    ((chunk_mask >> chunkIdx) & 1ull) == 0ull)) return;
 
     const uint32_t* toc = (const uint32_t*)(in_bitstream + compute::kVoxelBitstreamHeaderSize + chunkIdx * 20);
     uint32_t data_offset_bytes = toc[3];
@@ -997,7 +998,7 @@ extern "C" __global__ void mega_cellular_decoder_kernel_256(
     // page_indices is dense over the bits the mask KEPT, not over the container's TOC:
     // entry i belongs to the i-th surviving chunk. Indexing it by chunkIdx would read past
     // the end of the caller's array the moment a mask skipped anything below it.
-    const unsigned int keptRank =
+    const unsigned int keptRank = linear ? chunkIdx :
         (unsigned int)__popcll(chunk_mask & ((1ull << chunkIdx) - 1ull));
     const unsigned int destPage = page_indices ? page_indices[keptRank] : chunkIdx;
     const size_t chunk_base_1d = (size_t)destPage * 32768;

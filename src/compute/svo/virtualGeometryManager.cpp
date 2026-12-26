@@ -1890,7 +1890,13 @@ namespace compute::svo {
         // This batch retains the sampling table and its pinned request/count
         // storage until a later update observes the event. No new residency
         // writes or page-table flips may overtake the continuation.
-        m_estimateInFlight = true;
+        if (!m_pages && !m_pager && !m_coarsePager) {
+            // The standalone unpaged bake API owns no residency continuation.
+            // Its caller may replace the source on return. Wait only for this
+            // batch's counts. The streaming editor always uses the event poll.
+            CUDA_CHECK(cuEventSynchronize(m_estimateDone));
+            finishEstimate();
+        } else m_estimateInFlight = true;
     }
 
     void VirtualGeometryManager::finishEstimate() {
@@ -2266,11 +2272,12 @@ namespace compute::svo {
             const auto* provider = m_pager ? m_pager->provider() : nullptr;
             const auto focus = provider && provider->terrain().previewFocus(tip)
                 ? makePageKey(tip.x, tip.y, tip.z, 0) : kInvalidPageKey;
-            uint32_t grouped = 0;
+            uint32_t grouped = m_pages ? 0u : UINT32_MAX;
             if (focus != kInvalidPageKey)
                 for (uint32_t l=0; l<SVO_MAX_LODS; ++l)
                     if (coarseAt(l)) grouped |= 1u << l;
-            m_frame.phase2(m_freeSlots, m_config.maxChunksPerBatch, requestCapacity(), focus, grouped);
+            m_frame.phase2(m_freeSlots, m_config.maxChunksPerBatch, requestCapacity(), focus, grouped,
+                           m_pages ? kRefreshesPerFrame : SIZE_MAX);
             buildDensityNeeded();
         }
         m_stats.phase2CpuMicros = static_cast<uint64_t>(

@@ -308,6 +308,9 @@ namespace compute::svo {
         void setFocalPixels(float pixels) { m_focalPixels = pixels; }
 
         void setViewerPosition(float x, float y, float z) {
+            const bool cut = m_hasViewer && m_svo && AdaptiveResidency::cameraCut(
+                x-m_viewerX,y-m_viewerY,z-m_viewerZ,m_svo->getWorldConfig().getVoxelSizeX(),
+                m_vista.config().halfExtentUnits);
             m_viewerX = x; m_viewerY = y; m_viewerZ = z;
             m_hasViewer = true;
             m_vista.setProvider(m_pager ? m_pager->provider() : nullptr);
@@ -318,9 +321,7 @@ namespace compute::svo {
                 m_vistaRender.clear();
                 // Crossing a cell boundary during a continuous flight must
                 // not discard a valid cover. A camera cut starts a new sweep.
-                const int cut = int(m_vista.config().halfExtentUnits);
-                if (nx-ox > cut || ox-nx > cut || ny-oy > cut || oy-ny > cut ||
-                    nz-oz > cut || oz-nz > cut) {
+                if (cut) {
                     m_visibleScratch.clear();
                     m_adaptive.reset();
                     ++m_feedbackEpoch;
@@ -690,7 +691,7 @@ namespace compute::svo {
         void reconcileMeshPressure();
         void selectFeedbackSplits();
         bool adaptiveTraversal() const {
-            return AdaptiveResidency::enabled() && m_focalPixels > 0 && m_hasViewer &&
+            return AdaptiveResidency::enabled() && (m_pages || m_focalPixels > 0) && m_hasViewer &&
                 m_vistaEnabled && m_feedbackEnabled && m_vistaRender.isReady() &&
                 m_vistaRender.mode() == render::VistaRenderMode::SeamlessResidency;
         }

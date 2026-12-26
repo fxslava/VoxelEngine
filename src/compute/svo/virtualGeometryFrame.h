@@ -8,6 +8,7 @@
 #include <vector>
 
 namespace compute::svo {
+    inline constexpr unsigned kRefreshesPerFrame = 8;
     inline constexpr uint32_t kInvalidGeometrySlot = 0xFFFFFFFFu;
 
     struct NeededChunk {
@@ -153,7 +154,7 @@ namespace compute::svo {
         // dispatch, up to its remaining request capacity.
         size_t phase2(const std::vector<uint32_t>& freeSlots, uint32_t meshBudget,
                       uint32_t dispatchCapacity = UINT32_MAX, PageKey focus = kInvalidPageKey,
-                      uint32_t macroAnchorMask = UINT32_MAX);
+                      uint32_t macroAnchorMask = UINT32_MAX, size_t refreshLimit = SIZE_MAX);
         // UINT32_MAX uses cascade-local keys. Otherwise bits select grouped
         // macro anchors. Unset bits use the original L0 chunk coordinates.
         size_t takeRefresh(size_t limit, PageKey focus = kInvalidPageKey,

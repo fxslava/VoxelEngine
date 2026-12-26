@@ -77,6 +77,7 @@ namespace editor {
 #ifndef VOXEL_DX12_ONLY
         physicsRuntime.shutdown();
 #endif
+        if (rendererLive) renderer.getDevice()->flush();
         voxelWorld.destroy();
 
         if (rendererLive) renderer.destroy();
@@ -109,16 +110,14 @@ namespace editor {
 
         settings.renderWidth  = 1280;
         settings.renderHeight = 720;
-#ifdef VOXEL_DX12_ONLY
+        // CPU reuse waits on the acquired back buffer. Shared geometry has
+        // a separate producer/consumer timeline (frameSyncFor).
         settings.pipelineFrames = true;
         settings.vsync = !runOptions.headless;
         if (runOptions.headless) {
             settings.renderWidth = runOptions.headlessWidth;
             settings.renderHeight = runOptions.headlessHeight;
         }
-#else
-        settings.vsync        = true;
-#endif
         settings.frameCount   = 2;
         settings.fullscreen   = false;
 

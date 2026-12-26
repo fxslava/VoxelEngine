@@ -530,6 +530,8 @@ namespace compute::render {
     }
 
     void VoxelRenderManager::updateGeometryCache() {
+        // Replacement destroys shared handles outside the frame ring.
+        if (m_device && (m_smoothRebuildPending || m_cacheRebuildPending)) m_device->flush();
         if (m_smoothRebuildPending) rebuildSmoothPool();
         if (m_cacheRebuildPending)  rebuildGeometryCache();
 

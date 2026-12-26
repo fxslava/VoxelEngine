@@ -226,8 +226,8 @@ void VirtualGeometryManager::densitySlots(std::vector<core::DensityArenaSlot>& o
 void VirtualGeometryManager::refineCoverage(DirectX::XMFLOAT3 eye) {
     const auto& w = packet.world;
     const auto old = packet.pageFeedbackBands().cameraPos;
-    const float cut = w.getVoxelSizeX() * SVO_PAGE_DIM * kVistaHalfExtentUnits;
-    if (std::abs(old.x-eye.x) > cut || std::abs(old.y-eye.y) > cut || std::abs(old.z-eye.z) > cut) {
+    if (AdaptiveResidency::cameraCut(old.x-eye.x,old.y-eye.y,old.z-eye.z,
+                                     w.getVoxelSizeX(),kVistaHalfExtentUnits)) {
         packet.resetFeedback();
         adaptive_.reset();
         minimumLod_ = 0;

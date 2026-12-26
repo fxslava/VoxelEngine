@@ -245,7 +245,7 @@ namespace compute::svo {
             if (!anchor.valid) return false;
 
             const PageKey key = makePageKey(anchor.cx, anchor.cy, anchor.cz, lod);
-            return m_emptyPairs.count(key) != 0 && !changedSinceBake(key);
+            return m_emptyPairs.count(key) != 0;
         });
 
         refreshSampling();
@@ -519,6 +519,9 @@ namespace compute::svo {
     bool VirtualGeometryManager::needsRefresh(PageKey key) const {
         const auto lod = pageKeyLod(key);
         if (lod >= SVO_MAX_LODS || !inGrid(pageKeyX(key), pageKeyY(key), pageKeyZ(key))) return false;
+        // A measured-empty page can still own density. Re-evaluating that
+        // mirror must not take an addition slot or displace another mesh.
+        if (m_emptyPairs.count(key)) return changedSinceBake(key);
         const auto* record = m_resolution->find(macroIndex(pageKeyX(key), pageKeyY(key), pageKeyZ(key)));
         if (!record || !record->lod[lod].valid()) return false;
         return (record->staleMask & (1u << lod)) || changedSinceBake(key);
@@ -617,7 +620,8 @@ namespace compute::svo {
                 density += m_pages->coordinatorView().residentPages(l);
             free = m_pages->coordinatorView().freePages();
         }
-        const bool densityBlocked = m_pages && !free &&
+        const bool densityBlocked = m_pages && !free && m_stats.densityNeeded &&
+            m_pages->residencyStats().lastAdditions &&
             m_pages->residencyStats().lastBound == MatchBound::Supply;
         // A warm density cache can remain completely full after streaming
         // has settled. Price only current page demand in the soft control.
@@ -729,7 +733,17 @@ namespace compute::svo {
         const auto want = [this](PageKey key, float distSq, bool guaranteed) {
             if (m_emptyPairs.count(key) != 0) {
                 if (!changedSinceBake(key)) return false;
-                m_emptyPairs.erase(key);
+                // Keep the old empty result until promotion, even across a
+                // stale estimate. Only camera demand may restore lost density.
+                const int span = coarseAt(pageKeyLod(key)) ? int(coarseGroupSpan(pageKeyLod(key))) : 1;
+                const auto lod = pageKeyLod(key);
+                bool retained = true;
+                if (m_pages) visitDensityHalo(pageKeyX(key)/span,pageKeyY(key)/span,pageKeyZ(key)/span,false,
+                    [&](int x,int y,int z) {
+                        if (inUnitGrid(lod,x,y,z) && !m_pages->isResident(makePageKey(x,y,z,coarseAt(lod)?lod:0u)))
+                            retained=false;
+                    });
+                if (!retained) m_emptyPairs.erase(key);
             }
 
             // Deduplicated, but a key the vista also names is promoted rather than
@@ -1297,6 +1311,7 @@ namespace compute::svo {
                     }
                 }
                 if (incomplete) {
+                    if (chunk.match.refresh) ++m_stats.refreshDeferred;
                     withhold(m_committed[i]);
                     continue;
                 }
@@ -1774,6 +1789,12 @@ namespace compute::svo {
     }
 
     void VirtualGeometryManager::finishEstimate() {
+        // The estimate event is complete. Order its validation and promotion
+        // against authoring publications. No device completion wait here.
+        const auto* provider = m_pager ? m_pager->provider() : nullptr;
+        const auto start = wave41Tracing() ? wave41Micros() : 0;
+        auto gate = provider ? provider->terrain().holdPublication() : std::unique_lock<std::mutex>{};
+        if (start) tracePage("publicationWait", {}, 0, wave41Micros()-start);
         // Consume counts by original index before compacting the surviving
         // entries. A moving camera may have dropped the addition or regained
         // its intended victim. A provider commit can supersede individual halos.
@@ -1785,6 +1806,7 @@ namespace compute::svo {
                                      chunk.generation, generationOf(chunk.macroIdx, chunk.lod),
                                      chunk.contentRevision, contentRevision(chunk.key))) {
                 if (chunk.match.evicts()) ++m_stats.evictionsWithheld;
+                if (chunk.match.refresh) ++m_stats.refreshDeferred;
                 ++m_stats.estimateDiscardedChunks;
                 continue;
             }
@@ -1987,10 +2009,12 @@ namespace compute::svo {
             // turned into a hole. Leave the record alone and let the next frame ask again.
             if (!published.valid() && chunk.vertices != 0) {
                 noteJournal(chunk.key, [](BakeJournalEntry& e) { ++e.withheld; });
+                if (chunk.match.refresh) ++m_stats.refreshDeferred;
                 ++m_stats.publishesWithheld;
                 continue;
             }
 
+            if (published.valid()) m_emptyPairs.erase(chunk.key);
             if (chunk.match.evicts() && published.valid()) evictOne(chunk.match);
             if (chunk.match.refresh) ++m_stats.refreshed;
             if (wave41Tracing() && (chunk.match.refresh || published.valid()))
@@ -2071,6 +2095,8 @@ namespace compute::svo {
         m_batchOutcome.clear();
 
         ++m_stats.updateTicks;
+        const auto previousChecks = m_stats.refreshSlotChecks;
+        const auto previousDeferred = m_stats.refreshDeferred;
 
         const auto tickStart = std::chrono::steady_clock::now();
 
@@ -2147,6 +2173,9 @@ namespace compute::svo {
         m_stats.evictions    = frame.evictions;
         m_stats.matched      = frame.matched;
         m_stats.bound        = frame.bound;
+        if (previousChecks != m_stats.refreshSlotChecks || previousDeferred != m_stats.refreshDeferred)
+            tracePage("refreshStats", {}, static_cast<uint32_t>(m_stats.refreshSlotChecks - previousChecks),
+                      m_stats.refreshDeferred - previousDeferred);
 
         m_stats.updateCpuMicros = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(

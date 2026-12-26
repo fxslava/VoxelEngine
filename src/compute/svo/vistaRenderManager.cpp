@@ -291,7 +291,9 @@ namespace compute::render {
             // so the next phase can trade one sibling for another forever.
             for (uint32_t i = 0; i < count; ++i) {
                 const auto& c = children[i];
-                if (!runFor(c.lod, c.unitIdx, cache).valid()) continue;
+                // A measured-empty child is camera coverage too. Its revision
+                // can change while a split remains stationary.
+                if (!runFor(c.lod, c.unitIdx, cache).valid() && !meshedEmpty(c.lod,c.unitIdx)) continue;
                 const auto a = svo::coarseGroupAnchor(c.unitIdx, c.lod, m_gridX, m_gridY, m_gridZ);
                 if (a.valid) m_dependencies.push_back(svo::makePageKey(a.cx,a.cy,a.cz,c.lod));
             }
@@ -402,6 +404,7 @@ namespace compute::render {
             else if (drawn.insert(k).second) {
                 ++m_stats.heldCoarse;
                 m_dependencies.push_back(k);
+                m_drawKeys.push_back(k);
                 emit(svo::pageKeyLod(k),runFor(svo::pageKeyLod(k),indexOf(k),cache));
             }
         }

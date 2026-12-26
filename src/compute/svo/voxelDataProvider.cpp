@@ -737,6 +737,7 @@ namespace compute::svo {
     }
 
     bool VoxelDataProvider::commit(VoxelChunkKey key, const void* bytes) {
+        auto gate = atlas->holdPublication();
         std::lock_guard lock(m->mutex);
         const VoxelEdit edit{key, bytes, 0};
         const auto result = m->publish(&edit, 1, false);
@@ -745,6 +746,7 @@ namespace compute::svo {
     }
 
     bool VoxelDataProvider::commitBlocking(VoxelChunkKey key, const void* bytes) {
+        auto gate = atlas->holdPublication();
         std::unique_lock lock(m->mutex);
         const VoxelEdit edit{key, bytes, 0};
         const auto session = m->session;
@@ -753,7 +755,11 @@ namespace compute::svo {
             auto result = m->publish(&edit, 1, false);
             if (result != Impl::Admission::Retry) return result == Impl::Admission::Accepted;
             ++m->stats.backpressure;
+            gate.unlock();
             m->cv.wait(lock);
+            lock.unlock();
+            gate.lock();
+            lock.lock();
         }
     }
 
@@ -764,6 +770,7 @@ namespace compute::svo {
     }
 
     bool VoxelDataProvider::commitBatch(const VoxelEdit* edits, size_t count, uint64_t* outRevision) {
+        auto gate = atlas->holdPublication();
         std::lock_guard lock(m->mutex);
         auto result = m->publish(edits, count, true);
         if (outRevision) *outRevision = result == Impl::Admission::Accepted ? m->version : 0;

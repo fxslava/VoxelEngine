@@ -1,6 +1,7 @@
 #pragma once
 #include "voxelDataProvider.h"
 #include <vector>
+#include <mutex>
 #include <array>
 #include <cfloat>
 #include <cmath>
@@ -41,6 +42,9 @@ public:
     bool bindGrid(VoxelEditGrid);
     VoxelEditGrid grid() const;
     bool saveTo(const std::filesystem::path& directory, uint64_t expected=UINT64_MAX);
+    // Orders a backend's final revision check + packet install against
+    // index swaps. No journal I/O, estimate waits or fence waits under this lock.
+    std::unique_lock<std::mutex> holdPublication() const;
     uint64_t generation() const;
     uint64_t viewGeneration() const; // includes previews and withdrawals, never a save token
     bool invalidateWorld(const TerrainBounds&); // logical changes only, no reads or grants

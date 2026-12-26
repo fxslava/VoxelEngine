@@ -233,7 +233,9 @@ bool apply(Index& index, Delta& delta, Location l, uint64_t seq) {
 } // namespace
 
 struct TerrainStore::Impl {
-    std::mutex writer,mutex;
+    // Lock order: writer (authoring only), publication, then index mutex.
+    // Transfers and readers do not need the publication gate.
+    std::mutex writer,publication,mutex;
     std::condition_variable cv;
     std::thread worker;
     fs::path path;
@@ -303,6 +305,7 @@ struct TerrainStore::Impl {
         Header marker=header(op,seq+1,grid,{},digest);
         if(!seek(f,pos) || std::fwrite(&marker,sizeof(marker),1,f)!=1 || !syncFile(f)) return false;
         history.publish(op,std::move(delta));
+        std::lock_guard gate(publication);
         std::lock_guard lock(mutex);
         live.swap(next);
         ++seq;
@@ -407,6 +410,9 @@ bool TerrainStore::bindGrid(VoxelEditGrid g) {
     return true;
 }
 VoxelEditGrid TerrainStore::grid() const { std::lock_guard lock(m->mutex); return m->grid; }
+std::unique_lock<std::mutex> TerrainStore::holdPublication() const {
+    return std::unique_lock<std::mutex>(m->publication);
+}
 uint64_t TerrainStore::generation() const { std::lock_guard lock(m->mutex); return m->seq; }
 uint64_t TerrainStore::viewGeneration() const { std::lock_guard lock(m->mutex); return m->view; }
 bool TerrainStore::invalidateWorld(const TerrainBounds& bounds) {
@@ -414,6 +420,7 @@ bool TerrainStore::invalidateWorld(const TerrainBounds& bounds) {
     if(!write || !m->live || !valid(m->grid)) return false;
     auto next=std::make_shared<Index>(*m->live);
     if(!next->invalidate(m->grid,bounds,m->view+1)) return false;
+    auto gate=holdPublication();
     std::lock_guard lock(m->mutex);
     m->live.swap(next);
     ++m->view;
@@ -583,10 +590,12 @@ struct TerrainStore::Transaction::State {
     explicit State(Impl& p):owner(p),writer(p.writer,std::try_to_lock) {}
     ~State() {
         if(published && rollback) {
+            std::unique_lock gate(owner.publication);
             std::unique_lock lock(owner.mutex);
             owner.live.swap(rollback);
             ++owner.view;
             tracePage("withdraw",{},0,owner.view);
+            gate.unlock();
             // No new reader can acquire the tail. Drain old reads before
             // truncation and remove all decoded entries at recycled offsets.
             owner.cv.wait(lock,[&]{
@@ -696,6 +705,7 @@ bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBound
         auto snapshot=std::make_shared<Index>(*p.next);
         p.rollback=std::move(restore);
         p.published=p.delta.size();
+        std::lock_guard gate(o.publication);
         std::lock_guard lock(o.mutex);
         o.live.swap(snapshot);
         o.view=revision;

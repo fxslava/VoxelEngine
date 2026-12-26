@@ -264,11 +264,17 @@ void VirtualGeometryManager::refineCoverage(DirectX::XMFLOAT3 eye) {
             if (i < g.cells()) hits.push_back(makePageKey(i%g.x,i/g.x/g.z,(i/g.x)%g.z,l));
         }
         const float pitch = w.getVoxelSizeX();
-        if (!packet.wantsPageVisibility()) adaptive_.reset();
-        adaptive_.refine(roots_, hits, w.gridX,w.gridY,w.gridZ,
-            limit > used ? limit - unsigned(used) : 0u,
-            {(eye.x-w.worldMin.x)/pitch,(eye.y-w.worldMin.y)/pitch,
-             (eye.z-w.worldMin.z)/pitch,packet.focalPixels},occupied,wanted_,minimumLod_);
+        // An empty frontier drops all temporal split history immediately
+        // without resetting the pressure controller on each Vista-only tick.
+        if (!packet.wantsPageVisibility()) {
+            adaptive_.refine({}, {},w.gridX,w.gridY,w.gridZ,0,{},occupied,wanted_);
+            wanted_ = roots_;
+        } else {
+            adaptive_.refine(roots_,hits,w.gridX,w.gridY,w.gridZ,
+                limit > used ? limit - unsigned(used) : 0u,
+                {(eye.x-w.worldMin.x)/pitch,(eye.y-w.worldMin.y)/pitch,
+                 (eye.z-w.worldMin.z)/pitch,packet.focalPixels},occupied,wanted_,minimumLod_);
+        }
         stats_.splits = adaptive_.decision().split;
     } else {
         stats_.splits = refineVista(roots_, packet.observations(), w.gridX,w.gridY,w.gridZ,
@@ -348,10 +354,23 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
         !minimumLod_ && stats_.gpu.requiredVertices < .80f*capacity_;
     residency_.plan(plan_, needed, Batch, Refresh,
                     retain ? tick_-std::min(tick_,uint64_t(24)) : UINT64_MAX);
+    const auto previousChecks = stats_.refreshSlotChecks;
+    const auto previousDeferred = stats_.refreshDeferred;
+    // The upload ring has already retired. Order staging and submission
+    // against index swaps without holding the gate over a CPU fence wait.
+    std::unique_lock<std::mutex> gate;
+    if (edits_ && (!plan_.batch().empty() || !residency_.refreshes().empty())) {
+        const auto startGate = wave41Tracing() ? wave41Micros() : 0;
+        gate = edits_->terrain().holdPublication();
+        if (startGate) tracePage("publicationWait", {}, 0, wave41Micros()-startGate);
+    }
     plan_.phase3(*this);
     stats_.planningMicros = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - start).count();
     plan_.phase4(*this);
+    if (previousChecks != stats_.refreshSlotChecks || previousDeferred != stats_.refreshDeferred)
+        tracePage("refreshStats", {}, static_cast<uint32_t>(stats_.refreshSlotChecks - previousChecks),
+                  stats_.refreshDeferred - previousDeferred);
     return tick_;
 }
 
@@ -462,6 +481,7 @@ void VirtualGeometryManager::meshOperations(const Ops& ops) {
         ++stats_.refreshSlotChecks;
         if (slot != oldSlot) {
             ++stats_.refreshSlotChanges;
+            Residency::trace("slotChange", k, residency_.pages().at(k));
             throw std::logic_error("DX12 refresh lost its density slot");
         }
         added[slot] = true;

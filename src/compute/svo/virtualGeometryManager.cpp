@@ -347,6 +347,8 @@ namespace compute::svo {
         m_visibleScratch.clear();
         m_minimumLod = m_pendingMinimum = 0;
         m_adaptive.reset();
+        m_leaves.clear();
+        m_frontier.clear();
         ++m_feedbackEpoch;
         m_starvedFrames = 0;
         m_vista.setLiveLodMask(m_liveLodMask);
@@ -561,7 +563,7 @@ namespace compute::svo {
                 view.key              = makePageKey((int32_t)record.cx, (int32_t)record.cy,
                                                     (int32_t)record.cz, lod);
                 view.slot             = macroIdx;
-                view.lastVisibleFrame = record.lastUsedTick;
+                view.lastVisibleFrame = record.selectedAt[lod];
                 // Grouped parents can be anchored in any of eight different
                 // child records. Legacy mips keep the original chunk anchor.
                 if (lod+1 < SVO_MAX_LODS) {
@@ -606,15 +608,13 @@ namespace compute::svo {
     }
 
     void VirtualGeometryManager::selectAdaptiveSplits(float x, float y, float z) {
-        std::vector<NeededChunk> roots, leaves;
+        std::vector<NeededChunk> roots;
         std::vector<PageKey> hits;
-        unsigned mandatory = 0;
         for (auto c : m_vista.needed()) {
             const auto k = c.key;
             const auto l = pageKeyLod(k);
             c.key = makePageKey(pageKeyX(k)>>l,pageKeyY(k)>>l,pageKeyZ(k)>>l,l);
             roots.push_back(c);
-            if (!m_emptyPairs.count(k)) ++mandatory;
         }
         for (const auto& visible : m_visibleScratch) {
             uint32_t cx,cy,cz;
@@ -635,12 +635,12 @@ namespace compute::svo {
             m_pages->residencyStats().lastBound == MatchBound::Supply;
         // A warm density cache can remain completely full after streaming
         // has settled. Price only current page demand in the soft control.
-        m_adaptive.update({std::min(density,m_stats.densityNeeded),density+free,
-            mesh.liveVertices,limit,densityBlocked,m_pendingMinimum != 0 || mesh.liveVertices > limit});
-        const auto mean = mesh.liveMeshes ? std::max(1u,mesh.liveVertices/mesh.liveMeshes) :
-                                           kSeedVerticesPerMesh;
-        const unsigned runs = limit/mean;
-        const unsigned optional = runs > mandatory ? runs-mandatory : 0;
+        const AdaptiveResidency::Load load{std::min(density,m_stats.densityNeeded),density+free,
+            mesh.liveVertices,limit,densityBlocked,m_pendingMinimum != 0 || mesh.liveVertices > limit};
+        m_adaptive.update(load);
+        unsigned floor=m_minimumLod;
+        const unsigned optional=AdaptiveResidency::headroom(roots,load,
+            mesh.liveMeshes+unsigned(m_emptyPairs.size()),floor);
         m_adaptive.refine(roots,hits,m_gridX,m_gridY,m_gridZ,optional,
             {x,y,z,m_focalPixels},[&](PageKey k) {
                 const auto l = pageKeyLod(k);
@@ -648,7 +648,11 @@ namespace compute::svo {
                 const auto grid = coarseGridFor(m_gridX,m_gridY,m_gridZ,l);
                 const auto unit = (pageKeyY(k)*grid.z+pageKeyZ(k))*grid.x+pageKeyX(k);
                 return m_vistaRender.isOccupied(l,unit);
-            },leaves);
+            },m_leaves,floor);
+        m_frontier=m_leaves;
+        expandNeededAncestors(m_frontier,SVO_MAX_LODS);
+        m_frontier.erase(std::remove_if(m_frontier.begin(),m_frontier.end(),
+            [&](const auto& c){ return pageKeyLod(c.key)<floor; }),m_frontier.end());
         m_feedbackSplits.clear();
         for (auto k : m_adaptive.splits()) {
             const auto l = pageKeyLod(k);
@@ -716,7 +720,6 @@ namespace compute::svo {
         view.lodMaxDist = lodMaxDist;
         view.minimumLod = m_minimumLod;
         if (adaptiveTraversal()) {
-            selectAdaptiveSplits(camVoxX, camVoxY, camVoxZ);
             view.feedbackSplits = &m_feedbackSplits;
             view.retainCover = true;
         } else if (m_minimumLod && m_feedbackEnabled &&
@@ -735,8 +738,22 @@ namespace compute::svo {
             if (view.feedbackSplits)
                 for (auto k : *view.feedbackSplits) traceMesh("split", k, 0);
         }
-        m_vistaRender.build(m_vista.needed(), *m_resolution, view);
-        tracePage("coverage",{},static_cast<uint32_t>(m_vista.needed().size()),m_vistaRender.stats().holes);
+        if (adaptiveTraversal()) {
+            m_stats.feedbackChunks=uint32_t(m_visibleScratch.size());
+            m_visibleScratch.clear(); // a delayed readback counts as one observation
+            m_vistaRender.buildCover(m_leaves,*m_resolution,m_selected);
+        } else m_vistaRender.build(m_vista.needed(), *m_resolution, view);
+        m_resolution->beginSelection();
+        for (auto k : m_vistaRender.drawKeys()) {
+            const auto l=pageKeyLod(k);
+            const auto macro=macroIndex(pageKeyX(k),pageKeyY(k),pageKeyZ(k));
+            m_resolution->selectRun(macro,l);
+            const unsigned shift=coarseAt(l) ? l : 0;
+            if (m_pages) m_pages->noteVisible(makePageKey(pageKeyX(k)>>shift,pageKeyY(k)>>shift,
+                                                          pageKeyZ(k)>>shift,shift));
+            if (!shift && m_pager) m_pager->selectFine(macro);
+        }
+        tracePage("coverage",{},uint32_t(adaptiveTraversal()?m_leaves.size():m_vista.needed().size()),m_vistaRender.stats().holes);
         if (wave41Tracing())
             for (auto key : m_vistaRender.drawKeys()) traceMesh("draw", key, bakedRevision(key));
         if (traceDecisions() && m_pages && m_ping) {
@@ -795,6 +812,20 @@ namespace compute::svo {
             m_needed.push_back({ key, distSq, guaranteed });
             return true;
         };
+
+        if (adaptiveTraversal()) {
+            m_stats.vistaChunks=unsigned(m_vista.needed().size());
+            m_stats.plugChunks=0;
+            for (auto c : m_frontier) {
+                const auto k=c.key;
+                const auto l=pageKeyLod(k);
+                if (!bakeableAt(l)) continue;
+                want(makePageKey(pageKeyX(k)<<l,pageKeyY(k)<<l,pageKeyZ(k)<<l,l),
+                     c.distSq,c.guaranteed);
+            }
+            m_stats.requestedChunks=unsigned(m_needed.size());
+            return;
+        }
 
         // Turning this off is what isolates the vista: with no feedback the cache holds
         // only the spherical shells, so what they do and do not cover is on screen.
@@ -2151,6 +2182,12 @@ namespace compute::svo {
             }
         }
         reconcileMeshPressure();
+        if (adaptiveTraversal()) {
+            const auto& w=m_svo->getWorldConfig();
+            const auto pitch=w.getVoxelSizeX();
+            selectAdaptiveSplits((m_viewerX-w.worldMin.x)/pitch,(m_viewerY-w.worldMin.y)/pitch,
+                                 (m_viewerZ-w.worldMin.z)/pitch);
+        }
         m_ping->beginFrame();
         if (m_estimateInFlight) {
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Phase 4: finish estimate");

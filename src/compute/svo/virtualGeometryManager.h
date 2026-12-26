@@ -692,6 +692,8 @@ namespace compute::svo {
         }
         void selectAdaptiveSplits(float x, float y, float z);
         AdaptiveResidency m_adaptive;
+        std::vector<NeededChunk> m_leaves, m_frontier;
+        std::unordered_set<PageKey> m_selected;
         float m_focalPixels = 0;
         uint64_t m_feedbackEpoch = 1;
         unsigned m_starvedFrames = 0;

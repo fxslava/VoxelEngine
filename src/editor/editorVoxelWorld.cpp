@@ -590,6 +590,7 @@ namespace editor {
             };
             ctx->cmdApplyVoxelMemoryBudget = [this](const core::VoxelMemoryBudget& budget) {
                 engineConfig.voxelMemory = budget;
+                engineConfig.voxelMemory.meshPoolMB=settings.meshCacheBudgetMB/2;
                 engineConfig.clamp();
 
                 if (compute::render::VoxelRenderManager* renderer = simEngine.getVoxelRenderer()) {
@@ -733,6 +734,9 @@ namespace editor {
 
         targets = rtManager;
 
+        // Scene setting is the total vertex pair, as on DX12. Round down
+        // for the CUDA allocator which takes whole MiB per physical buffer.
+        engineConfig.voxelMemory.meshPoolMB=settings.meshCacheBudgetMB/2;
         if (!simEngine.initializeSvoRenderer(device, rtManager,
                                               256 * 256,
                                               300000,
@@ -787,7 +791,8 @@ namespace editor {
         const bool modeChanged      = settings.renderMode != next.renderMode;
         const bool streamingChanged = !sameStreaming(settings, next);
 
-        if (!gridChanged && !terrainChanged && !modeChanged && !streamingChanged) return;
+        const bool meshChanged = settings.meshCacheBudgetMB != next.meshCacheBudgetMB;
+        if (!gridChanged && !terrainChanged && !modeChanged && !streamingChanged && !meshChanged) return;
 
         if (gridChanged && edits && edits->generation() && !switchingScene &&
             !bindEditGrid(edits,next)) {
@@ -799,6 +804,11 @@ namespace editor {
             return;
         }
         settings = next;
+        if (meshChanged) {
+            engineConfig.voxelMemory.meshPoolMB=settings.meshCacheBudgetMB/2;
+            if (available) if (auto* r=simEngine.getVoxelRenderer())
+                r->setVoxelMemoryBudget(engineConfig.voxelMemory);
+        }
 
         if (!available) return;
 

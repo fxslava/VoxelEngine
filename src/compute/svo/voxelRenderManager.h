@@ -422,7 +422,7 @@ namespace compute::render {
     public:
         const uint64_t* geometryBudgetDropsByLod() const { return m_budgetDropsByLod; }
     private:
-        std::vector<uint32_t> m_visibleScratch;
+
         svo::VirtualGeometryManager m_geometry;
 
         void recordGeometryTrace(const core::camera& camera,

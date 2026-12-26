@@ -144,6 +144,8 @@ namespace compute::render {
             bool retainCover = false;
         };
 
+        void buildCover(const std::vector<svo::NeededChunk>& leaves, const MeshResolution& cache,
+                        std::unordered_set<svo::PageKey>& selected);
         void configure(uint32_t gridX, uint32_t gridY, uint32_t gridZ,
                        const VistaRenderConfig& config = {});
 

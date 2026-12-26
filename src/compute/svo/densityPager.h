@@ -200,7 +200,8 @@ namespace compute::svo {
         bool pin(int32_t cx, int32_t cy, int32_t cz);
         bool unpin(int32_t cx, int32_t cy, int32_t cz);
 
-        void notePageVisibility(const uint32_t* packedIds, uint32_t count);
+        void notePageVisibility(const uint32_t* packedIds, uint32_t count, bool selected = true);
+        void selectFine(uint32_t macro) { m_arena.noteVisible(macro); }
 
         struct VisibilityResidencyConfig {
             bool enabled = true;

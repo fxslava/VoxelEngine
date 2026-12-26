@@ -20,6 +20,7 @@ namespace compute::render {
                 released.push_back({ pending.macroIdx, lod, record.lod[lod] });
             }
 
+            if (!record.lod[lod].valid() || !pending.lod[lod].valid()) record.selectedAt[lod] = 0;
             record.lod[lod] = pending.lod[lod];
 
             const uint16_t bit = static_cast<uint16_t>(1u << lod);
@@ -80,6 +81,13 @@ namespace compute::render {
         for (auto& v : m_drawnVertices) v = 0;
     }
 
+    void MeshResolution::selectRun(uint32_t macro, uint32_t lod) {
+        auto it = m_records.find(macro);
+        if (it == m_records.end() || lod >= svo::SVO_MAX_LODS || !it->second.lod[lod].valid()) return;
+        it->second.selectedAt[lod] = it->second.lastUsedTick = m_visibilityEpoch;
+        m_visibleChunks.insert(macro);
+    }
+
     void MeshResolution::setVisibleChunks(const uint32_t* macroIds, uint32_t count) {
         ++m_visibilityEpoch;
         m_visibleChunks.clear();
@@ -89,7 +97,9 @@ namespace compute::render {
         for (uint32_t i = 0; i < count; ++i) {
             if (!m_visibleChunks.insert(macroIds[i]).second) continue;
             const auto it = m_records.find(macroIds[i]);
-            if (it != m_records.end()) it->second.lastUsedTick = m_visibilityEpoch;
+            if (it != m_records.end())
+                for (uint32_t l = 0; l < svo::SVO_MAX_LODS; ++l)
+                    if (it->second.lod[l].valid()) selectRun(macroIds[i],l);
         }
     }
 
@@ -151,8 +161,12 @@ namespace compute::render {
             candidate.macroIdx     = macroIdx;
             candidate.visible      = m_visibleChunks.count(macroIdx) != 0;
             candidate.lastUsedTick = record.lastUsedTick;
+            candidate.perRun = true;
 
             for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                candidate.selectedAt[lod] = record.selectedAt[lod];
+                if (m_visibilityEpoch && record.selectedAt[lod] == m_visibilityEpoch)
+                    candidate.selectedMask |= uint16_t(1u << lod);
                 candidate.lodVertices[lod] = record.lod[lod].valid()
                                            ? record.lod[lod].vertexCount : 0u;
                 if (!ceiling.adaptive || !demand || !candidate.lodVertices[lod]) continue;
@@ -191,6 +205,7 @@ namespace compute::render {
             if (run.valid()) {
                 released.push_back({ drop.macroIdx, drop.lod, run });
                 run = MeshRun{};
+                it->second.selectedAt[drop.lod] = 0;
                 it->second.staleMask &= uint16_t(~(1u << drop.lod));
                 if (!it->second.staleMask) it->second.state = ChunkMeshState::Resident;
             }

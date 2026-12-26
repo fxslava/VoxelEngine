@@ -238,24 +238,11 @@ void VirtualGeometryManager::refineCoverage(DirectX::XMFLOAT3 eye) {
     const auto occupied = [&](Key k){ return source_.occupied(page(k)); };
     if (AdaptiveResidency::enabled()) {
         const auto& gpu = stats_.gpu;
-        adaptive_.update({unsigned(residency_.pages().size()),Slots,gpu.requiredVertices,capacity_,
-                          plan_.stats().bound == MatchBound::Supply, gpu.minimumLod != 0});
+        const AdaptiveResidency::Load load{unsigned(residency_.pages().size()),Slots,
+            gpu.requiredVertices,capacity_,plan_.stats().bound == MatchBound::Supply, gpu.minimumLod != 0};
+        adaptive_.update(load);
         if (minimumLod_ && adaptive_.recoverFloor()) --minimumLod_;
-        auto expanded = roots_;
-        expandNeededAncestors(expanded, SVO_MAX_LODS);
-        unsigned byLod[SVO_MAX_LODS]{};
-        for (const auto& c : expanded) ++byLod[pageKeyLod(c.key)];
-        size_t used = expanded.size();
-        for (unsigned l=0; l<minimumLod_; ++l) used -= byLod[l];
-        // If even the Vista exceeds physical density, use its existing
-        // disjoint ancestor cover. Preserve the original coverage checks.
-        while (used > Slots && minimumLod_+1 < SVO_MAX_LODS)
-            used -= byLod[minimumLod_++];
-        unsigned limit = Slots;
-        if (gpu.requiredVertices && gpu.activePages && gpu.requiredVertices > capacity_ * .80f) {
-            const auto estimate = uint64_t(capacity_)*gpu.activePages*90 / (100ull*gpu.requiredVertices);
-            limit = unsigned(std::min<uint64_t>(limit,estimate));
-        }
+        const auto optional=AdaptiveResidency::headroom(roots_,load,gpu.activePages,minimumLod_);
         std::vector<Key> hits;
         for (auto id : packet.observations()) {
             const auto l = core::pageIdLod(id), i = core::pageIdChunk(id);
@@ -271,7 +258,7 @@ void VirtualGeometryManager::refineCoverage(DirectX::XMFLOAT3 eye) {
             wanted_ = roots_;
         } else {
             adaptive_.refine(roots_,hits,w.gridX,w.gridY,w.gridZ,
-                limit > used ? limit - unsigned(used) : 0u,
+                optional,
                 {(eye.x-w.worldMin.x)/pitch,(eye.y-w.worldMin.y)/pitch,
                  (eye.z-w.worldMin.z)/pitch,packet.focalPixels},occupied,wanted_,minimumLod_);
         }
@@ -356,7 +343,7 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
     const auto focus = edits_ && edits_->terrain().previewFocus(tip)
         ? makePageKey(tip.x, tip.y, tip.z, 0) : kInvalidPageKey;
     residency_.plan(plan_, needed, Batch, Refresh,
-                    retain ? tick_-std::min(tick_,uint64_t(24)) : UINT64_MAX, focus);
+                    AdaptiveResidency::retainSince(tick_,retain), focus);
     if (traceDecisions()) {
         for (const auto& c : roots_) Residency::trace("root", c.key, {});
         for (auto id : packet.observations()) {
@@ -371,6 +358,7 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
         for (const auto& c : needed) Residency::trace("need", c.key, {});
         for (const auto& c : plan_.additions()) Residency::trace("request", c.key, {});
     }
+    packet.consumeObservations();
     const auto previousChecks = stats_.refreshSlotChecks;
     const auto previousDeferred = stats_.refreshDeferred;
     // The upload ring has already retired. Order staging and submission
@@ -431,26 +419,9 @@ void VirtualGeometryManager::flipTables() {
     // table's results available to graphics, at the compute fence.
     front_ = 1-front_;
     residency_.flip();
-    visible_.clear();
-    std::unordered_set<Key> fallback;
-    unsigned missing = 0;
-    for (auto& c : wanted_) {
-        auto k = c.key;
-        if (residency_.drawable(k)) continue;
-        while (pageKeyLod(k)+1 < SVO_MAX_LODS && !residency_.drawable(k)) k = parentKeyOf(k);
-        if (residency_.drawable(k)) fallback.insert(k);
-        else ++missing;
-    }
-    // A parent covers its entire subtree until the last missing sibling
-    // arrives. Never draw both that parent and a resident descendant.
-    for (auto& c : wanted_) {
-        auto k = c.key, chosen = k;
-        while (pageKeyLod(k)+1 < SVO_MAX_LODS) {
-            k = parentKeyOf(k);
-            if (fallback.count(k)) chosen = k;
-        }
-        if (residency_.drawable(chosen)) visible_.insert(chosen);
-    }
+    const auto ready = [&](Key k){ return residency_.drawable(k); };
+    unsigned held=0;
+    const unsigned missing=AdaptiveResidency::selectCover(wanted_,ready,ready,visible_,held);
     for (auto k : visible_) residency_.markVisible(k, tick_);
     stats_.dirty = 0;
     for (auto& [k,e] : residency_.pages()) stats_.dirty += e.dirty;
@@ -462,7 +433,7 @@ void VirtualGeometryManager::flipTables() {
     stats_.requested = static_cast<unsigned>(wanted_.size());
     stats_.resident = static_cast<unsigned>(residency_.pages().size());
     stats_.admitted = static_cast<unsigned>(plan_.batch().size());
-    stats_.fallback = static_cast<unsigned>(fallback.size());
+    stats_.fallback = held;
     stats_.uncovered = missing;
     tracePage("coverage",{},stats_.requested,missing);
     if (traceDecisions()) {

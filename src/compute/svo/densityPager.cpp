@@ -700,7 +700,7 @@ void DensityPager::resetResidency() {
     std::fill(m_slotOwesAnnounce.begin(), m_slotOwesAnnounce.end(), (uint8_t)0);
 }
 
-void DensityPager::notePageVisibility(const uint32_t* packedIds, uint32_t count) {
+void DensityPager::notePageVisibility(const uint32_t* packedIds, uint32_t count, bool selected) {
     for (uint32_t& n : m_visibleByLod) n = 0;
 
     m_visibleWanted.clear();
@@ -719,6 +719,7 @@ void DensityPager::notePageVisibility(const uint32_t* packedIds, uint32_t count)
         const uint32_t lod = core::pageIdLod(packed);
         if (lod >= SVO_MAX_LODS) continue;
         ++m_visibleByLod[lod];
+        if (!selected) continue;
 
         if (lod != 0 && m_coarseKeyed) {
             auto* owner = m_pages ? m_pages->owner(lod) : nullptr;

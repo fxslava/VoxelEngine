@@ -631,7 +631,7 @@ namespace compute {
             svo::DensityPager* pager = m_densityPager.get();
             m_voxelRenderer->setPageVisibilitySink(
                 [pager](const uint32_t* macroIds, uint32_t count) {
-                    pager->notePageVisibility(macroIds, count);
+                    pager->notePageVisibility(macroIds, count, false);
                 });
         }
     }

@@ -1,4 +1,5 @@
 #include "compute/svo/vistaRenderManager.h"
+#include "compute/svo/adaptiveResidency.h"
 #include <chrono>
 #include "core/profiler.h"
 
@@ -335,6 +336,28 @@ namespace compute::render {
         }
         else if (meshedEmpty(lod, unitIdx)) ++m_stats.meshedEmpty;
         else                                miss(lod, unitIdx, cache);
+    }
+
+    void VistaRenderManager::buildCover(const std::vector<svo::NeededChunk>& leaves,
+                                         const MeshResolution& cache,
+                                         std::unordered_set<svo::PageKey>& selected) {
+        using namespace svo;
+        clear();
+        const auto unit=[&](PageKey k) {
+            const auto g=coarseGridFor(m_gridX,m_gridY,m_gridZ,pageKeyLod(k));
+            return uint32_t((pageKeyY(k)*g.z+pageKeyZ(k))*g.x+pageKeyX(k));
+        };
+        const auto cover=[&](PageKey k){ return runFor(pageKeyLod(k),unit(k),cache).valid(); };
+        const auto ready=[&](PageKey k){ return cover(k) || meshedEmpty(pageKeyLod(k),unit(k)); };
+        m_stats.roots=m_stats.visited=uint32_t(leaves.size());
+        m_stats.holes=AdaptiveResidency::selectCover(leaves,ready,cover,selected,m_stats.heldCoarse);
+        for (auto k : selected) {
+            const auto l=pageKeyLod(k);
+            auto run=runFor(l,unit(k),cache);
+            if (!run.valid()) { ++m_stats.meshedEmpty; continue; }
+            m_drawKeys.push_back(makePageKey(pageKeyX(k)<<l,pageKeyY(k)<<l,pageKeyZ(k)<<l,l));
+            emit(l,run);
+        }
     }
 
     void VistaRenderManager::build(const std::vector<svo::NeededChunk>& vistaNeeded,

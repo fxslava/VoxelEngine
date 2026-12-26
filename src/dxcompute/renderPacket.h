@@ -51,6 +51,7 @@ namespace compute::render {
             if (feedback_ && ids && count <= core::kPageIdMaxUnique)
                 ids_.assign(ids, ids+count);
         }
+        void consumeObservations() { ids_.clear(); }
         const std::vector<uint32_t>& observations() const { return ids_; }
     private:
         unsigned mask_ = (1u << svo::SVO_MAX_LODS) - 1u;

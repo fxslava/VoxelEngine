@@ -855,11 +855,7 @@ namespace editor {
             worldDraft.meshCacheBudgetMB = static_cast<uint32_t>(budgetMB);
         }
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Hard ceiling on cached mesh geometry.\n\n"
-                              "When the LOD rings below are not enough to fit under it,\n"
-                              "whole chunks are evicted furthest-first -- which is a hole\n"
-                              "on the horizon, so the rings are the knob to reach for\n"
-                              "before this one.");
+            ImGui::SetTooltip("Total memory for both mesh buffers. Coarser coverage takes priority under pressure.");
         }
 
         ImGui::SliderFloat("LOD0 distance", &worldDraft.lod0MaxDistance,
@@ -1354,23 +1350,7 @@ namespace editor {
 
         ImGui::BeginDisabled(pending);
 
-        int meshMB = static_cast<int>(cacheBudgetDraft.meshPoolMB);
-        ImGui::BeginDisabled(!meshLive);
-        if (ImGui::SliderInt("Mesh (MB)", &meshMB,
-                             static_cast<int>(core::kVoxelPoolMinMB),
-                             static_cast<int>(core::kVoxelPoolMaxMB),
-                             "%d MB", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic)) {
-            cacheBudgetDraft.meshPoolMB = static_cast<uint32_t>(meshMB);
-        }
-        ImGui::EndDisabled();
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-            ImGui::SetTooltip("VRAM for cached Marching Cubes geometry.\n\n"
-                              "60 bytes per vertex and ~10,000 vertices for a fully detailed\n"
-                              "chunk once its coarser cascades are counted, so roughly 1.7\n"
-                              "chunks per MB.\n"
-                              "This is the number a large sphere runs out of.%s",
-                              meshLive ? "" : "\n\nInactive: the render mode is Cubes.");
-        }
+        ImGui::TextDisabled("Mesh pair  %u MiB  (World settings)", live.meshPoolMB*2);
 
         int cubesMB = static_cast<int>(cacheBudgetDraft.cubesPoolMB);
         ImGui::BeginDisabled(meshLive);

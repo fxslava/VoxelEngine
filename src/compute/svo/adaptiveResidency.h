@@ -72,6 +72,60 @@ public:
     const Decision& decision() const { return decision_; }
     const std::unordered_set<PageKey>& splits() const { return selected_; }
 
+    // Both sinks reserve a complete bootstrap and its dependencies first.
+    // active counts logical pages represented in the measured vertex load.
+    static unsigned headroom(const std::vector<NeededChunk>& roots, Load load,
+                             unsigned active, unsigned& floor) {
+        auto funded = roots;
+        expandNeededAncestors(funded, SVO_MAX_LODS);
+        unsigned byLod[SVO_MAX_LODS]{}, used=0;
+        for (auto c : funded) {
+            const auto l=pageKeyLod(c.key);
+            if (l >= floor) { ++byLod[l]; ++used; }
+        }
+        while (used > load.slots && floor+1 < SVO_MAX_LODS) used -= byLod[floor++];
+        unsigned limit = load.slots;
+        if (load.vertices && active && load.vertices > load.vertexLimit*.80f) {
+            const auto estimate = uint64_t(load.vertexLimit)*active*90 / (100ull*load.vertices);
+            limit = unsigned(std::min<uint64_t>(limit,estimate));
+        }
+        return limit > used ? limit-used : 0;
+    }
+
+    static uint64_t retainSince(uint64_t tick, bool slack) {
+        return enabled() && slack ? tick - std::min<uint64_t>(24,tick) : UINT64_MAX;
+    }
+
+    // One disjoint camera cover. A page may be a measured empty answer.
+    // An empty answer can resolve itself but must never hide missing children.
+    template<class Ready, class Cover>
+    static unsigned selectCover(const std::vector<NeededChunk>& leaves, Ready ready, Cover cover,
+                                std::unordered_set<PageKey>& visible, unsigned& held) {
+        visible.clear();
+        std::unordered_set<PageKey> fallback;
+        unsigned missing=0;
+        for (auto c : leaves) {
+            auto k=c.key;
+            if (ready(k)) continue;
+            while (pageKeyLod(k)+1<SVO_MAX_LODS) {
+                k=parentKeyOf(k);
+                if (cover(k)) break;
+            }
+            if (cover(k)) fallback.insert(k);
+            else ++missing;
+        }
+        for (auto c : leaves) {
+            auto k=c.key, chosen=k;
+            while (!fallback.empty() && pageKeyLod(k)+1<SVO_MAX_LODS) {
+                k=parentKeyOf(k);
+                if (fallback.count(k)) chosen=k;
+            }
+            if (ready(chosen)) visible.insert(chosen);
+        }
+        held=unsigned(fallback.size());
+        return missing;
+    }
+
     // A conservative proxy for the projected size of one voxel at the
     // centre of this parent's block. PageID feedback limits the candidate
     // set to paths sampled on screen. Cap the near-field singularity.

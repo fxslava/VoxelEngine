@@ -241,6 +241,11 @@ bool apply(Index& index, Delta& delta, Location l, uint64_t seq) {
 }
 } // namespace
 
+struct TerrainStore::PreviewFrame {
+    std::shared_ptr<const Index> index;
+    std::shared_ptr<const uint64_t> stroke;
+};
+
 struct TerrainStore::Impl {
     // Lock order: writer (authoring only), publication, then index mutex.
     // Transfers and readers do not need the publication gate.
@@ -249,6 +254,7 @@ struct TerrainStore::Impl {
     std::thread worker;
     fs::path path;
     std::shared_ptr<Index> live;
+    std::shared_ptr<const PreviewFrame> preview;
     History history;
     VoxelEditGrid grid{};
     uint64_t seq=0,end=0,clock=0,view=0,focusView=0;
@@ -318,6 +324,7 @@ struct TerrainStore::Impl {
         std::lock_guard gate(publication);
         std::lock_guard lock(mutex);
         live.swap(next);
+        preview.reset();
         ++seq;
         ++view;
         end=pos+sizeof(marker);
@@ -403,6 +410,7 @@ void TerrainStore::close() {
     if(m->worker.joinable()) m->worker.join();
     std::lock_guard lock(m->mutex);
     m->live.reset();
+    m->preview.reset();
     m->queue.clear();
     m->cache.clear();
     m->history={};
@@ -443,10 +451,16 @@ bool TerrainStore::invalidateWorld(const TerrainBounds& bounds) {
     ++m->view;
     return true;
 }
-uint64_t TerrainStore::revision(VoxelChunkKey q) const {
+std::shared_ptr<const TerrainStore::PreviewFrame> TerrainStore::capturePreview() const {
+    std::lock_guard lock(m->mutex);
+    return m->preview;
+}
+uint64_t TerrainStore::revision(VoxelChunkKey q,const PreviewFrame* frame) const {
     std::lock_guard lock(m->mutex);
     uint64_t r=0;
-    if(auto* e=m->live ? m->live->get(q) : nullptr)
+    const auto* index=frame && m->preview && frame->stroke==m->preview->stroke
+        ? frame->index.get() : m->live.get();
+    if(auto* e=index ? index->get(q) : nullptr)
         for(auto& stamp:e->stamps) if(stamp.lo<=q.y && q.y<=stamp.hi) r=(std::max)(r,stamp.revision);
     return r;
 }
@@ -608,6 +622,7 @@ struct TerrainStore::Transaction::State {
     std::shared_ptr<Index> rollback;
     size_t published=0;
     bool interactive=false;
+    std::shared_ptr<const uint64_t> stroke;
     uint64_t previewBytes=0;
     std::unordered_map<uint64_t,size_t> byOffset;
     std::set<size_t> touched;
@@ -618,6 +633,7 @@ struct TerrainStore::Transaction::State {
             std::unique_lock gate(owner.publication);
             std::unique_lock lock(owner.mutex);
             owner.live.swap(rollback);
+            owner.preview.reset();
             owner.counts.previewBytes=0;
             ++owner.view;
             tracePage("withdraw",{},0,owner.view);
@@ -765,11 +781,17 @@ bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBound
             if(!markChange(p.delta[i])) return false;
         }
         auto snapshot=std::make_shared<Index>(*p.next);
+        std::shared_ptr<const PreviewFrame> frame;
+        if(p.interactive) {
+            if(!p.stroke) p.stroke=std::make_shared<const uint64_t>(revision);
+            frame=std::make_shared<PreviewFrame>(PreviewFrame{snapshot,p.stroke});
+        }
         p.rollback=std::move(restore);
         p.published=p.delta.size();
         std::lock_guard gate(o.publication);
         std::lock_guard lock(o.mutex);
         o.live.swap(snapshot);
+        o.preview=std::move(frame);
         o.counts.previewBytes=p.previewBytes;
         o.counts.peakPreviewBytes=(std::max)(o.counts.peakPreviewBytes,p.previewBytes);
         o.view=revision;

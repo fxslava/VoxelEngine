@@ -146,8 +146,12 @@ namespace compute::svo {
         // consumes takeRefresh() itself. The generic sink appends to the same
         // dispatch, up to its remaining request capacity.
         size_t phase2(const std::vector<uint32_t>& freeSlots, uint32_t meshBudget,
-                      uint32_t dispatchCapacity = UINT32_MAX, PageKey focus = kInvalidPageKey);
-        size_t takeRefresh(size_t limit, PageKey focus = kInvalidPageKey);
+                      uint32_t dispatchCapacity = UINT32_MAX, PageKey focus = kInvalidPageKey,
+                      uint32_t macroAnchorMask = UINT32_MAX);
+        // UINT32_MAX uses cascade-local keys. Otherwise bits select grouped
+        // macro anchors. Unset bits use the original L0 chunk coordinates.
+        size_t takeRefresh(size_t limit, PageKey focus = kInvalidPageKey,
+                           uint32_t macroAnchorMask = UINT32_MAX);
         const std::vector<AdditionCandidate>& refreshes() const { return m_refreshes; }
 
         void phase3(IGeometryPhaseSink& sink);

@@ -13,6 +13,7 @@
 #include "compute/svo/rockModifier.h"
 #include "compute/svo/svoManager.h"
 #include "compute/svo/virtualGeometryFrame.h"
+#include "compute/svo/terrainStore.h"
 #include "compute/svo/vistaManager.h"
 #include "compute/svo/vistaRenderManager.h"
 
@@ -495,7 +496,8 @@ namespace compute::svo {
         };
 
         void buildNeeded();
-        uint64_t contentRevision(PageKey key) const;
+        uint64_t contentRevision(PageKey key, const TerrainStore::PreviewFrame* frame=nullptr) const;
+        std::shared_ptr<const TerrainStore::PreviewFrame> m_refreshFrame;
         bool changedSinceBake(PageKey key) const;
         std::unordered_map<PageKey, uint64_t> m_bakedRevisions;
         std::unordered_set<PageKey> m_densityPending;

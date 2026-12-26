@@ -174,6 +174,31 @@ TEST_F(TerrainStoreTest, ClosedWorldBoundsMarkEveryCascadeWithoutLoadingOrCreati
     EXPECT_FALSE(store.invalidateWorld(box));
     EXPECT_EQ(store.viewGeneration(),1u);
 }
+TEST_F(TerrainStoreTest, CameraPacketsLatchOneFrameAndExpireOnCancelOrCommit) {
+    auto a=tile(1,1,0,1,-275);
+    auto b=tile(1,1,0,1,-272);
+    for(bool commit:{false,true}) {
+        auto tx=store.beginInteractive();
+        ASSERT_TRUE(tx);
+        ASSERT_TRUE(tx->put(a));
+        uint64_t first=0, latest=0;
+        ASSERT_TRUE(tx->preview(&first));
+        const auto packet=store.capturePreview();
+        ASSERT_TRUE(packet);
+        ASSERT_TRUE(tx->put(b));
+        ASSERT_TRUE(tx->preview(&latest));
+        ASSERT_GT(latest,first);
+        EXPECT_EQ(store.revision(a.desc.key,packet.get()),first);
+        EXPECT_EQ(store.revision(a.desc.key),latest);
+        EXPECT_EQ(store.revision(a.desc.key,store.capturePreview().get()),latest);
+        if(commit) ASSERT_TRUE(tx->commit());
+        else tx.reset();
+        EXPECT_FALSE(store.capturePreview());
+        EXPECT_GT(store.revision(a.desc.key,packet.get()),first);
+        EXPECT_EQ(store.revision(a.desc.key,packet.get()),store.revision(a.desc.key));
+    }
+}
+
 TEST_F(TerrainStoreTest, PreviewWithdrawsAndReusedTailNeverAliasesCachedBytes) {
     auto a=tile(1,1,0,1,-275);
     a.desc.key.z=1;

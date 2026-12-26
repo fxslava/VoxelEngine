@@ -50,7 +50,11 @@ public:
     uint64_t viewGeneration() const; // includes previews and withdrawals, never a save token
     bool previewFocus(VoxelChunkKey&) const; // advisory ordering of dirty work only
     bool invalidateWorld(const TerrainBounds&); // logical changes only, no reads or grants
-    uint64_t revision(VoxelChunkKey) const; // local, includes removal
+    // A renderer can retain one immutable preview while a packet executes.
+    // The frame expires on commit, withdrawal or replacement of the stroke.
+    struct PreviewFrame;
+    std::shared_ptr<const PreviewFrame> capturePreview() const;
+    uint64_t revision(VoxelChunkKey, const PreviewFrame* frame=nullptr) const; // local, includes removal
     bool occupied(VoxelChunkKey) const;
     // Includes positive sample owners, excludes only proven uniform interiors.
     bool mayCross(VoxelChunkKey) const;

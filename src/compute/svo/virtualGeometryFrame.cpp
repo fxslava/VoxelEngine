@@ -228,7 +228,7 @@ namespace compute::svo {
         m_stats.matched      = 0;
     }
 
-    size_t VirtualGeometryFrame::takeRefresh(size_t limit, PageKey focus) {
+    size_t VirtualGeometryFrame::takeRefresh(size_t limit, PageKey focus, uint32_t macroAnchorMask) {
         const auto count = std::min(limit, m_refreshes.size());
         // At most one lane for the latest dab. Search only already-dirty,
         // retained requests, leaving at least one FIFO lane even on retries.
@@ -237,7 +237,11 @@ namespace compute::svo {
             for (auto it = m_refreshes.begin(); it != m_refreshes.end(); ++it) {
                 const auto l = pageKeyLod(it->key);
                 if (best != m_refreshes.end() && l >= pageKeyLod(best->key)) continue;
-                if (makePageKey(pageKeyX(focus)>>l, pageKeyY(focus)>>l, pageKeyZ(focus)>>l, l) == it->key)
+                const auto coord = [&](int32_t v) {
+                    if (macroAnchorMask == UINT32_MAX) return v >> l;
+                    return (macroAnchorMask & (1u << l)) ? v & -int32_t(1u << l) : v;
+                };
+                if (makePageKey(coord(pageKeyX(focus)), coord(pageKeyY(focus)), coord(pageKeyZ(focus)), l) == it->key)
                     best = it;
             }
             if (best != m_refreshes.end() && best >= m_refreshes.begin()+count)
@@ -250,7 +254,8 @@ namespace compute::svo {
     }
 
     size_t VirtualGeometryFrame::phase2(const std::vector<uint32_t>& freeSlots,
-                                        uint32_t meshBudget, uint32_t dispatchCapacity, PageKey focus) {
+                                        uint32_t meshBudget, uint32_t dispatchCapacity, PageKey focus,
+                                        uint32_t macroAnchorMask) {
         const size_t matched = matchQueues(m_additions, m_evictions, freeSlots, meshBudget, m_batch);
 
         m_stats.matched = static_cast<uint32_t>(matched);
@@ -260,7 +265,7 @@ namespace compute::svo {
 
         if (dispatchCapacity == UINT32_MAX) dispatchCapacity = meshBudget;
         if (dispatchCapacity) {
-            const auto count = takeRefresh(dispatchCapacity > matched ? dispatchCapacity - matched : 0, focus);
+            const auto count = takeRefresh(dispatchCapacity > matched ? dispatchCapacity - matched : 0, focus, macroAnchorMask);
             for (size_t i = 0; i < count; ++i) {
                 GeometryOperation op;
                 op.refresh = true;

@@ -937,6 +937,28 @@ TEST(VirtualGeometryFrameIsolation, ReplacementIsVisibilityGatedAndNeverBorrowsA
     EXPECT_EQ(sink.meshed[0].addKey, visible);
 }
 
+TEST(VirtualGeometryFrameIsolation, FocusChoosesSameRetainedRegionInBothCoordinateSpaces) {
+    class RevisionLedger final : public FakeLedger {
+    public:
+        bool needsRefresh(PageKey k) const override { return isResident(k); }
+    } ledger;
+    const auto tip=key(11,7,5,0);
+    for(const auto mask:{UINT32_MAX,4u,0u}) {
+        const auto target=mask==UINT32_MAX ? key(2,1,1,2) : mask ? key(8,4,4,2) : key(11,7,5,2);
+        const auto a=key(0,0,0,0), b=key(1,0,0,0);
+        ledger.pages.clear();
+        ledger.add(a,1); ledger.add(b,2); ledger.add(target,3);
+        VirtualGeometryFrame frame;
+        frame.phase1({{a,0},{b,1},{target,2},{target,2}},ledger);
+        ASSERT_EQ(frame.phase2({},0,2,tip,mask),2u);
+        EXPECT_EQ(frame.batch().front().addKey,a);
+        EXPECT_EQ(frame.batch().back().addKey,target);
+        EXPECT_TRUE(frame.batch().back().refresh);
+        EXPECT_FALSE(frame.batch().back().evicts());
+        EXPECT_TRUE(frame.additions().empty());
+    }
+}
+
 TEST(VirtualGeometryFrameIsolation, DirtyQueueIsExclusiveDeduplicatedAndFairUnderRepeatedEdits) {
     class RevisionLedger final : public FakeLedger {
     public:

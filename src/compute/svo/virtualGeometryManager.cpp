@@ -132,6 +132,7 @@ namespace compute::svo {
         // The stream may still be reading the arrays this is about to free.
         if (m_stream) cuStreamSynchronize(m_stream);
         m_estimateInFlight = false;
+        m_refreshFrame.reset();
         m_batch.clear();
         m_committed.clear();
 
@@ -357,6 +358,7 @@ namespace compute::svo {
         m_hasViewer = false;
         m_needed.clear();
         m_estimateInFlight = false;
+        m_refreshFrame.reset();
         m_batch.clear();
         m_committed.clear();
         m_densityPending.clear();
@@ -478,7 +480,7 @@ namespace compute::svo {
         }
     }
 
-    uint64_t VirtualGeometryManager::contentRevision(PageKey key) const {
+    uint64_t VirtualGeometryManager::contentRevision(PageKey key, const TerrainStore::PreviewFrame* frame) const {
         const auto* provider = m_pager ? m_pager->provider() : nullptr;
         if (!provider || provider->contentGeneration() == 0) return 0;
         const uint32_t lod = pageKeyLod(key);
@@ -495,7 +497,7 @@ namespace compute::svo {
             if (!inUnitGrid(lod, gx, gy, gz)) return;
             const VoxelChunkKey q{coarse ? lod : 0u, gx, gy, gz};
             legacy = std::max(legacy, provider->revision(q));
-            atlas = std::max(atlas, provider->terrain().revision(q));
+            atlas = std::max(atlas, provider->terrain().revision(q, frame));
         };
         visitDensityHalo(x, y, z, false, sample);
         return legacy + atlas;
@@ -1275,6 +1277,11 @@ namespace compute::svo {
         m_densityFilled.clear();
         m_densityPending.clear();
         const auto* provider = m_pager ? m_pager->provider() : nullptr;
+        // Latch the most recent complete frame only for retained replacements.
+        // A race during staging still rejects the packet through the live checks
+        // below. The next camera tick takes a fresh root after retiring this one.
+        m_refreshFrame = provider && std::any_of(ops.begin(), ops.end(),
+            [](const auto& op){ return op.refresh; }) ? provider->terrain().capturePreview() : nullptr;
         const uint64_t snapshot = provider ? provider->contentGeneration() : 0;
         m_residencyGrants.clear();
         m_residencyComposePending.clear();
@@ -1861,16 +1868,22 @@ namespace compute::svo {
         const auto start = wave41Tracing() ? wave41Micros() : 0;
         auto gate = provider ? provider->terrain().holdPublication() : std::unique_lock<std::mutex>{};
         if (start) tracePage("publicationWait", {}, 0, wave41Micros()-start);
+        const auto frame = std::move(m_refreshFrame);
         // Consume counts by original index before compacting the surviving
         // entries. A moving camera may have dropped the addition or regained
         // its intended victim. A provider commit can supersede individual halos.
         size_t keep = 0;
         for (size_t i = 0; i < m_batch.size(); ++i) {
             BatchChunk& chunk = m_batch[i];
+            // The density bindings and the retained preview belong to one
+            // camera packet. A later input on the same stroke is already queued
+            // for the next packet. Withdrawal or commit revokes the frame.
+            const auto* sampled = chunk.match.refresh && !chunk.match.evicts() &&
+                bakedRevision(chunk.key) < chunk.contentRevision ? frame.get() : nullptr;
             if ((chunk.match.refresh && (!needsRefresh(chunk.key) || !checkRefreshSlots(chunk, false))) ||
                 !estimateStillWanted(chunk.match, m_neededSeen,
                                      chunk.generation, generationOf(chunk.macroIdx, chunk.lod),
-                                     chunk.contentRevision, contentRevision(chunk.key))) {
+                                     chunk.contentRevision, contentRevision(chunk.key, sampled))) {
                 if (chunk.match.evicts()) ++m_stats.evictionsWithheld;
                 if (chunk.match.refresh) ++m_stats.refreshDeferred;
                 ++m_stats.estimateDiscardedChunks;
@@ -2221,7 +2234,11 @@ namespace compute::svo {
             const auto* provider = m_pager ? m_pager->provider() : nullptr;
             const auto focus = provider && provider->terrain().previewFocus(tip)
                 ? makePageKey(tip.x, tip.y, tip.z, 0) : kInvalidPageKey;
-            m_frame.phase2(m_freeSlots, m_config.maxChunksPerBatch, requestCapacity(), focus);
+            uint32_t grouped = 0;
+            if (focus != kInvalidPageKey)
+                for (uint32_t l=0; l<SVO_MAX_LODS; ++l)
+                    if (coarseAt(l)) grouped |= 1u << l;
+            m_frame.phase2(m_freeSlots, m_config.maxChunksPerBatch, requestCapacity(), focus, grouped);
             buildDensityNeeded();
         }
         m_stats.phase2CpuMicros = static_cast<uint64_t>(

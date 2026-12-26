@@ -70,16 +70,20 @@ $defines = @()
 $editor = 'VoxelEditor.exe'
 if ($SourcePackage) {
     $package = (Resolve-Path -LiteralPath $SourcePackage).Path
-    $receipt = Get-Content -LiteralPath "$package/config/wave51.json" -Raw | ConvertFrom-Json
-    if ($receipt.revision -ne $commit -or $receipt.cuda -ne 'ON' -or $receipt.version -ne '0.5.1') {
-        throw 'Expected a fresh dual-backend Wave 5.1 package from this checkout.'
+    $wave6 = Test-Path -LiteralPath "$package/config/wave6.json" -PathType Leaf
+    $receiptName = if ($wave6) { 'wave6' } else { 'wave51' }
+    $expectedVersion = if ($wave6) { '0.6.0' } else { '0.5.1' }
+    $receipt = Get-Content -LiteralPath "$package/config/$receiptName.json" -Raw | ConvertFrom-Json
+    if ($receipt.revision -ne $commit -or $receipt.cuda -ne 'ON' -or $receipt.version -ne $expectedVersion) {
+        throw "Expected a fresh dual-backend $expectedVersion package from this checkout."
     }
     $version = $receipt.version
     $stage = (New-Item -ItemType Directory -Path $InstallerDirectory).FullName
     $portable = Join-Path $stage 'portable'
-    $artwork = Join-Path $root 'out/wave51-wizard'
+    $artwork = Join-Path $root "out/$receiptName-wizard"
     $editor = 'EditorApp.exe'
     $defines += '/DDualBackend=1'
+    if ($wave6) { $defines += '/DVirtualMaterials=1' }
     # Setup owns only original seeds. Both backends copy missing user files
     # to LOCALAPPDATA before scene loading. Never mirror a live runtime tree.
     $staged = [ordered]@{}

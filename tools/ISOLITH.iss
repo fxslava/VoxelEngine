@@ -42,7 +42,9 @@ RestartApplications=no
 CloseApplications=no
 
 [Messages]
-#ifdef DualBackend
+#ifdef VirtualMaterials
+WelcomeLabel2=This will install [name/ver] for your Windows account.%n%nIncludes CUDA and DirectX 12 editors, Foundry, Canyon, Mountain and the excavated rock section. CUDA requires a compatible NVIDIA driver.%n%nClose the editor before continuing.
+#elif defined(DualBackend)
 WelcomeLabel2=This will install [name/ver] for your Windows account.%n%nIncludes CUDA and DirectX 12 editors, Foundry, Canyon and MountainVirtual. The CUDA backend needs a compatible NVIDIA driver.%n%nClose the editor before continuing.
 #else
 WelcomeLabel2=This will install [name/ver] for your Windows account.%n%nThe editor includes the Foundry sample scene and requires a DirectX 12 graphics driver.%n%nClose the editor before continuing.

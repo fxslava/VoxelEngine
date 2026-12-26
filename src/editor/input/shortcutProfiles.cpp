@@ -1,0 +1,165 @@
+#include "editor/input/editorShortcuts.h"
+
+#include <nlohmann/json.hpp>
+#include <windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <fstream>
+#include <set>
+#include <stdexcept>
+
+namespace editor {
+namespace {
+namespace fs = std::filesystem;
+using Json = nlohmann::json;
+constexpr unsigned profileVersion = 1;
+constexpr size_t maxBytes = 1024 * 1024;
+
+Json readDocument(const fs::path& path) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) throw std::runtime_error("Cannot open the keymap file.");
+    const auto length = in.tellg();
+    if (length <= 0 || length > std::streamoff(maxBytes))
+        throw std::runtime_error("The keymap is empty or larger than 1 MiB.");
+    std::string bytes(static_cast<size_t>(length), '\0');
+    in.seekg(0);
+    if (!in.read(bytes.data(), static_cast<std::streamsize>(bytes.size())))
+        throw std::runtime_error("Cannot read the complete keymap.");
+
+    // The default JSON object parser silently keeps the last duplicate key.
+    // Reject ambiguous profiles instead, before mutating any live shortcuts.
+    std::vector<std::set<std::string>> keys;
+    return Json::parse(bytes, [&](int depth, Json::parse_event_t event, Json& value) {
+        if (depth > 8) throw std::runtime_error("Invalid keymap nesting.");
+        if (event == Json::parse_event_t::object_start) keys.emplace_back();
+        if (event == Json::parse_event_t::object_end) keys.pop_back();
+        if (event == Json::parse_event_t::key && !keys.back().insert(value.get<std::string>()).second)
+            throw std::runtime_error("Duplicate field or command in keymap.");
+        return true;
+    });
+}
+
+// Never truncate a known-good profile. Stage alongside it for a same-volume
+// rename, including when a second editor is writing the same user profile.
+void writeDocument(const fs::path& path, const std::string& bytes) {
+    if (bytes.size() > maxBytes) throw std::runtime_error("The keymap exceeds 1 MiB.");
+    if (!path.parent_path().empty()) fs::create_directories(path.parent_path());
+    static std::atomic<unsigned> sequence{0};
+    auto staged = path;
+    staged += L".tmp-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+              std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(sequence++);
+    const HANDLE file = CreateFileW(staged.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        throw std::runtime_error("Cannot create a temporary keymap in this folder.");
+    DWORD written = 0;
+    const bool complete = WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr)
+                       && written == bytes.size() && FlushFileBuffers(file);
+    const bool closed = CloseHandle(file) != FALSE;
+    if (!complete || !closed || !MoveFileExW(staged.c_str(), path.c_str(),
+                                              MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(staged.c_str());
+        throw std::runtime_error("Cannot replace the keymap. Check access and disk space.");
+    }
+}
+}
+
+std::filesystem::path EditorShortcuts::userProfilePath() {
+    // Use the roaming Windows profile even for portable builds. Never fall
+    // back to the installation directory or the most recently opened project.
+    const DWORD capacity = GetEnvironmentVariableW(L"APPDATA", nullptr, 0);
+    if (!capacity) return {};
+    std::wstring root(capacity, L'\0');
+    const DWORD length = GetEnvironmentVariableW(L"APPDATA", root.data(), capacity);
+    if (!length || length >= capacity) return {};
+    root.resize(length);
+    if (!fs::path(root).is_absolute()) return {};
+    return fs::path(root) / L"ISOLITH" / L"keymap.json";
+}
+
+bool EditorShortcuts::saveProfile(const fs::path& path) {
+    try {
+        if (path.empty()) throw std::runtime_error("User profile folder unavailable.");
+        Json bindings = Json::object();
+        for (const auto& command : commands) {
+            auto& row = bindings[command.id] = Json::array();
+            for (auto chord : command.bindings) row.push_back(label(chord));
+        }
+        const Json doc = {{"version", profileVersion}, {"bindings", std::move(bindings)}};
+        writeDocument(path, doc.dump(2) + "\n");
+        profileStatus = path == userProfilePath() ? "Changes saved" : "Keymap exported";
+        profileError = false;
+        return true;
+    } catch (const std::exception& e) {
+        profileStatus = std::string("Keymap not saved. ") + e.what();
+        profileError = true;
+        return false;
+    }
+}
+
+bool EditorShortcuts::loadProfile(const fs::path& path) {
+    try {
+        if (path.empty()) throw std::runtime_error("User profile folder unavailable.");
+        const Json doc = readDocument(path);
+        if (!doc.contains("version") || !doc.at("version").is_number_integer() ||
+            doc.at("version") != profileVersion)
+            throw std::runtime_error("Unsupported keymap version.");
+        if (!doc.contains("bindings") || !doc.at("bindings").is_object())
+            throw std::runtime_error("Expected a bindings object.");
+        const auto& bindings = doc.at("bindings");
+        std::vector<std::vector<ImGuiKeyChord>> next(commands.size());
+        size_t known = 0, skipped = 0;
+
+        // Presence, including an explicit empty array, means user intent.
+        // Old profiles gain newly registered commands only after their
+        // existing assignments have claimed all overlapping contexts.
+        for (bool explicitRow : {true, false}) {
+            for (size_t i = 0; i < commands.size(); ++i) {
+                const auto& cmd = commands[i];
+                if (bindings.contains(cmd.id) != explicitRow) continue;
+                auto add = [&](ImGuiKeyChord chord) {
+                    if (!validChord(chord) || !canBind(cmd, chord))
+                        throw std::runtime_error("Invalid shortcut for " + cmd.id + ".");
+                    for (size_t j = 0; j < commands.size(); ++j) {
+                        if (i != j && !overlaps(cmd, commands[j])) continue;
+                        const auto& row = next[j];
+                        if (std::find(row.begin(), row.end(), chord) == row.end()) continue;
+                        if (explicitRow)
+                            throw std::runtime_error(label(chord) + " conflicts with " + commands[j].id + ".");
+                        ++skipped;
+                        return;
+                    }
+                    next[i].push_back(chord);
+                };
+                if (explicitRow) {
+                    ++known;
+                    const auto& row = bindings.at(cmd.id);
+                    if (!row.is_array()) throw std::runtime_error("Expected a list for " + cmd.id + ".");
+                    for (const auto& value : row) add(parseLabel(value.get<std::string>()));
+                } else {
+                    for (auto chord : cmd.defaults) add(chord);
+                }
+            }
+        }
+        for (size_t i = 0; i < commands.size(); ++i) {
+            const auto action = commands[i].action;
+            if ((action == EditorAction::ConfirmModal || action == EditorAction::CancelModal) && next[i].empty())
+                throw std::runtime_error("Keep a shortcut for " + commands[i].name + ".");
+        }
+        if (!known && !bindings.empty())
+            throw std::runtime_error("No registered commands found in this keymap.");
+        for (size_t i = 0; i < commands.size(); ++i) commands[i].bindings.swap(next[i]);
+        refreshLabels();
+        clear();
+        profileStatus = skipped ? "Keymap loaded. Some new defaults conflict and were left unassigned."
+                                : "Keymap loaded";
+        profileError = false;
+        return true;
+    } catch (const std::exception& e) {
+        profileStatus = std::string("Keymap unchanged. ") + e.what();
+        profileError = true;
+        return false;
+    }
+}
+}

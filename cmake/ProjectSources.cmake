@@ -528,6 +528,7 @@ set(TEST_SUITES
     # than to a search inside the ledger. Fine before coarse, coldest first, never
     # a page the plan needs, never a parent with resident children.
     tests/suites/test_page_residency_planner.cpp
+    tests/suites/test_wave5_parity.cpp
     # Device-free: the four-phase frame against fakes. The ordering laws the
     # whole migration rests on, asserted before any of the GPU halves move.
     tests/suites/test_virtual_geometry_frame.cpp

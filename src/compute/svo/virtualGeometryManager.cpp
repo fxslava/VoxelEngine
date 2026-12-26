@@ -741,15 +741,18 @@ namespace compute::svo {
             for (auto key : m_vistaRender.drawKeys()) traceMesh("draw", key, bakedRevision(key));
         if (traceDecisions() && m_pages && m_ping) {
             const auto& ledger = m_pages->coordinatorView();
-            std::vector<ResidentPage> pages;
-            ledger.collectResidentPages(pages);
-            tracePage("decision", {}, uint32_t(pages.size()) + ledger.freePages(), ledger.frame());
-            tracePage("vertices", {}, m_ping->capacityVertices(), m_ping->liveVertices());
-            for (const auto& p : pages) {
-                const auto k = p.key;
-                tracePage("resident", {pageKeyLod(k), pageKeyX(k), pageKeyY(k), pageKeyZ(k)},
-                          p.pageIndex, p.visibleFrame);
+            // A census must not call owner veto callbacks or perturb counters.
+            std::vector<PageKey> keys;
+            unsigned capacity = ledger.freePages();
+            for (unsigned l=0; l<ledger.maxLod(); ++l) {
+                ledger.collectResident(l, keys);
+                capacity += uint32_t(keys.size());
+                for (auto k : keys)
+                    tracePage("resident", {pageKeyLod(k), pageKeyX(k), pageKeyY(k), pageKeyZ(k)},
+                              ledger.pageOf(k), ledger.lastVisibleFrame(k));
             }
+            tracePage("decision", {}, capacity, ledger.frame());
+            tracePage("vertices", {}, m_ping->capacityVertices(), m_ping->liveVertices());
         }
     }
 

@@ -77,7 +77,8 @@ namespace {
             // drop stale private bricks even though the stroke is uncommitted.
             auto stamp=[&] { return scope==SampleScope::StrokeBase ? uint64_t{} : source->terrain().revision(key); };
             const auto revision=stamp();
-            // Reserve half the base window for the Clay fractional pages.
+            // Reclaim half the picking window for Clay carry. Keep the
+            // ancestor window intact: a single seam can touch 38 keys.
             for(size_t index=0;index<(clay?32:64);++index) {
                 auto& brick=cache->bricks[index];
                 if(brick.use && brick.key==key) {
@@ -225,7 +226,7 @@ namespace {
             // stageVoxel resolves every read against tx.lookup, so cached bytes
             // are used only outside the stroke mask. Picking remains revision-aware.
             // Destroy the window on rollback or commit, including a failed preview.
-            const auto base=voxel ? cached(path.sample,source,SampleScope::StrokeBase,path.brush.tool==Tool::ClayBuild) : TerrainSampler{};
+            const auto base=voxel ? cached(path.sample,source,SampleScope::StrokeBase) : TerrainSampler{};
             Ray ray;
             for(;;) {
                 {
@@ -386,6 +387,7 @@ struct TerrainPanel::Impl {
     std::shared_ptr<TerrainProgress> progress;
     std::weak_ptr<VoxelDataProvider> source;
     TerrainSampler sampler;
+    bool compactPicking=false;
     TerrainDispatch dispatch;
     uint64_t edit=0, generation=0;
     bool writing=false, recording=false, active=false;
@@ -579,8 +581,11 @@ struct TerrainPanel::Impl {
             }
             Ray r{{eye.x,eye.y,eye.z},{dir.x,dir.y,dir.z},camera.getFarPlane(),
                   keys.active(Action::Invert),keys.active(Action::TemporarySmooth),inputUs,frame,io.DeltaTime};
+            const bool clay=brush.tool==Tool::ClayBuild;
+            if(!drag && !task.valid() && compactPicking!=clay) sampler={};
             if(!sampler && !task.valid()) {
-                try { sampler=cached(factory(),current); }
+                compactPicking=clay;
+                try { sampler=cached(factory(),current,SampleScope::Visible,compactPicking); }
                 catch(const std::exception& e){ status=e.what(); return; }
                 if(!sampler) { status="Waiting for private sampling resources."; return; }
             }

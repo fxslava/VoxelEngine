@@ -47,7 +47,8 @@ Live moving surfaces can change the next hit as the brush builds.
 
 Carry is transient float error keyed by layer and fine brick. It never
 contains pre-stroke geometry. Eight hot pages use 1 MiB taken from the
-Clay stroke's private base cache. Colder errors spill into an auto-deleted
+Clay stroke's revision-aware picking cache. Keeping the separate 64-page
+base cache intact avoids repeated ancestor readbacks at chunk seams. Colder errors spill into an auto-deleted
 scratch file with at most 4096 indexed pages. An I/O error or exhaustion
 aborts the stroke. Preview payload stays capped at 32 MiB. The request
 limits, scene format, history, regional invalidation and render cache

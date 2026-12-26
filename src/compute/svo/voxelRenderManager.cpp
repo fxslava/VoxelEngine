@@ -512,8 +512,10 @@ namespace compute::render {
             (static_cast<uint64_t>(m_pingPong.capacityVertices()) * kBudgetHeadroomPercent) / 100u;
 
         m_budgetReleased.clear();
+        const auto* demand = m_geometry.cameraDemand();
+        ceiling.adaptive = demand && m_pingPong.liveVertices() > ceiling.budgetVertices;
         m_lastBudgetPlan = m_resolution.enforceBudget(
-            m_lastCamVox[0], m_lastCamVox[1], m_lastCamVox[2], ceiling, m_budgetReleased);
+            m_lastCamVox[0], m_lastCamVox[1], m_lastCamVox[2], ceiling, m_budgetReleased,demand);
 
         for (const ReleasedRun& dropped : m_budgetReleased) {
             m_pingPong.releaseRun(dropped.macroIdx, dropped.lod, dropped.run.storageTag);
@@ -528,6 +530,8 @@ namespace compute::render {
     }
 
     void VoxelRenderManager::updateGeometryCache() {
+        // Replacement destroys shared handles outside the frame ring.
+        if (m_device && (m_smoothRebuildPending || m_cacheRebuildPending)) m_device->flush();
         if (m_smoothRebuildPending) rebuildSmoothPool();
         if (m_cacheRebuildPending)  rebuildGeometryCache();
 
@@ -538,7 +542,8 @@ namespace compute::render {
 
         if (m_dataReady) primeCacheFromNewDensity();
 
-        if (m_geometry.stream() && m_resolution.visibleChunkCount() != 0) {
+        if (m_geometry.stream() && uint64_t(m_pingPong.liveVertices()) * 100 >
+            uint64_t(m_pingPong.capacityVertices()) * kBudgetHeadroomPercent) {
             enforceGeometryBudget(m_geometry.stream());
         }
 
@@ -1976,16 +1981,14 @@ namespace compute::render {
                 coarseGrid.coarse[lod] = m_svo->samplingFor(lod).coarse;
             }
 
-            {
+            if (m_geometryTrace.isOpen() || m_geometry.config().traceHoles) {
                 PROFILE_CPU("Resolution::buildDrawLists");
                 m_resolution.buildDrawLists(camVoxX, camVoxY, camVoxZ,
                                            config.lodMinDist, config.lodMaxDist, config.lodBlendVoxels,
                                            coarseGrid);
             }
 
-            // The vista's list is built AFTER the record walk, not instead of it. The
-            // record walk still feeds the budget governor and the draw-resolution
-            // counters; only the draw COMMANDS come from the vista.
+            // Only explicit diagnostics need the second, record-wide traversal.
             {
                 PROFILE_CPU("buildVistaRenderList");
                 m_geometry.buildVistaRenderList(camVoxX, camVoxY, camVoxZ,
@@ -2454,42 +2457,8 @@ namespace compute::render {
 
         if (!m_cacheEnabled) return;
 
+        // Desired IDs drive refinement only. The disjoint draw cover stamps heat.
         m_geometry.submitVisible(macroIds, count);
-
-        m_visibleScratch.clear();
-
-        if (macroIds && m_svo) {
-            const uint32_t gridX = m_svo->getGridX();
-            const uint32_t gridY = m_svo->getGridY();
-            const uint32_t gridZ = m_svo->getGridZ();
-
-            m_visibleScratch.reserve(count);
-
-            for (uint32_t i = 0; i < count; ++i) {
-                const uint32_t packed = macroIds[i];
-                if (!core::pageIdIsValid(packed)) continue;
-
-                const uint32_t lod   = core::pageIdLod(packed);
-                const uint32_t index = core::pageIdChunk(packed);
-
-                if (lod == 0) {
-                    m_visibleScratch.push_back(index);
-                    continue;
-                }
-                if (lod >= svo::SVO_MAX_LODS) continue;
-
-                const svo::GroupAnchor anchor =
-                    svo::coarseGroupAnchor(index, lod, gridX, gridY, gridZ);
-                if (!anchor.valid) continue;
-
-                m_visibleScratch.push_back(static_cast<uint32_t>(anchor.cy) * gridX * gridZ
-                                         + static_cast<uint32_t>(anchor.cz) * gridX
-                                         + static_cast<uint32_t>(anchor.cx));
-            }
-        }
-
-        m_resolution.setVisibleChunks(m_visibleScratch.data(),
-                                     static_cast<uint32_t>(m_visibleScratch.size()));
     }
 
 }

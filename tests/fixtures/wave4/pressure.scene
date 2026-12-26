@@ -1,0 +1,24 @@
+{
+  "format": "dx12engine.scene",
+  "version": 1,
+  "name": "Cache pressure",
+  "voxelWorld": {
+    "gridX": 128,
+    "gridY": 1,
+    "gridZ": 64,
+    "worldMin": [
+      -2048,
+      0,
+      -1024
+    ],
+    "worldMax": [
+      2048,
+      32,
+      1024
+    ],
+    "meshCacheBudgetMB": 768,
+    "streamingEnabled": true,
+    "renderMode": 1
+  },
+  "entities": []
+}

@@ -149,6 +149,7 @@ namespace compute::render {
             return m_resolution.drawResolution();
         }
 
+        uint64_t feedbackEpoch() const { return m_geometry.feedbackEpoch(); }
         const PageFeedbackBands& pageFeedbackBands() const { return m_pageFeedbackBands; }
 
         svo::VirtualGeometryManager* geometry() { return &m_geometry; }
@@ -407,7 +408,7 @@ namespace compute::render {
 
         void enforceGeometryBudget(CUstream stream);
 
-        static constexpr uint64_t kBudgetHeadroomPercent = 85;
+        static constexpr uint64_t kBudgetHeadroomPercent = svo::kMeshGovernorPercent;
 
         float m_lastCamVox[3] = {0.0f, 0.0f, 0.0f};
         float m_lastLodMaxDist[svo::SVO_MAX_LODS] = {0.0f};
@@ -421,7 +422,7 @@ namespace compute::render {
     public:
         const uint64_t* geometryBudgetDropsByLod() const { return m_budgetDropsByLod; }
     private:
-        std::vector<uint32_t> m_visibleScratch;
+
         svo::VirtualGeometryManager m_geometry;
 
         void recordGeometryTrace(const core::camera& camera,

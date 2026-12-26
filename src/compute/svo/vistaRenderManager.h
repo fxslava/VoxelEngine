@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace compute::render {
@@ -136,8 +137,15 @@ namespace compute::render {
 
             const float* lodMinDist = nullptr;
             const float* lodMaxDist = nullptr;
+            uint32_t minimumLod = 0; // camera coverage floor under mesh pressure
+            // A non-null set restricts refinement to the camera's selected
+            // family paths. Keys use the same LOD0 anchors as the Vista roots.
+            const std::unordered_set<svo::PageKey>* feedbackSplits = nullptr;
+            bool retainCover = false;
         };
 
+        void buildCover(const std::vector<svo::NeededChunk>& leaves, const MeshResolution& cache,
+                        std::unordered_set<svo::PageKey>& selected);
         void configure(uint32_t gridX, uint32_t gridY, uint32_t gridZ,
                        const VistaRenderConfig& config = {});
 
@@ -160,7 +168,13 @@ namespace compute::render {
 
         void clear();
 
+        const std::vector<svo::PageKey>& drawKeys() const { return m_drawKeys; }
+
         const std::vector<VistaNode>& list() const { return m_list; }
+
+        // A ready sibling is a dependency of the same split as a missing
+        // sibling. Protection ends when the traversal stops asking for it.
+        const std::vector<svo::PageKey>& dependencies() const { return m_dependencies; }
 
         const std::vector<VistaPlugRequest>& plugs() const { return m_plugs; }
 
@@ -186,6 +200,8 @@ namespace compute::render {
         uint32_t anchorMacroOf(uint32_t lod, uint32_t unitIdx) const;
 
     private:
+        std::vector<svo::PageKey> m_drawKeys;
+
         struct Unit {
             uint32_t lod     = 0;
             uint32_t unitIdx = 0;
@@ -241,6 +257,7 @@ namespace compute::render {
         std::vector<VistaNode>        m_list;
         std::vector<VistaPlugRequest> m_plugs;
         std::vector<VistaHole>        m_holes;
+        std::vector<svo::PageKey>     m_dependencies;
 
         std::vector<MeshDrawItem> m_draw[svo::SVO_MAX_LODS];
 

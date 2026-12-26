@@ -15,24 +15,6 @@ namespace editor {
     inline constexpr int kGizmoRotate    = 120;
     inline constexpr int kGizmoScale     = 896;
 
-    struct SculptBrush {
-        float radius = 25.0f;
-
-        float strength = 0.5f;
-
-        int operation = 0;
-    };
-
-    struct SculptDabRequest {
-        bool  wanted = false;
-        float ndcX = 0.0f;
-        float ndcY = 0.0f;
-        float radius = 0.0f;
-
-        float strength = 0.0f;
-        int operation = 0;
-    };
-
     // One trace control press. The panel decides what was asked for; EditorUI decides
     // which of the two owners -- the render manager for recording, the editor shell for
     // replay -- is told, so the toolbar never has to know either exists.
@@ -106,12 +88,9 @@ namespace editor {
         bool isSculptMode() const { return sculptMode; }
         void setSculptMode(bool enabled) { sculptMode = enabled; }
 
-        SculptBrush&       brush()       { return sculptBrush; }
-        const SculptBrush& brush() const { return sculptBrush; }
-
         void setSculptAvailable(bool available) { sculptAvailable = available; }
-
-        bool consumeSculptDab(SculptDabRequest& outRequest);
+        ImVec2 imageOrigin() const { return imageTopLeft; }
+        ImVec2 imageExtent() const { return imageSize; }
 
         void setOperation(int imGuizmoOperation) { gizmoOperation = imGuizmoOperation; }
         int  operation() const { return gizmoOperation; }
@@ -162,7 +141,7 @@ namespace editor {
         void drawSvoCursor(const DirectX::XMMATRIX& view,
                            const DirectX::XMMATRIX& projection);
 
-        void updateSculptGesture();
+
 
 #ifdef ENGINE_EDITOR
         void drawGizmo(const DirectX::XMMATRIX& view, const DirectX::XMMATRIX& projection);
@@ -203,11 +182,6 @@ namespace editor {
 
         bool sculptMode = false;
         bool sculptAvailable = false;
-        SculptBrush sculptBrush;
-        SculptDabRequest pendingDab;
-
-        float sinceLastDab = 0.0f;
-
         core::GeometryTraceStatus traceStatus;
         TraceUiRequest            traceRequest;
 

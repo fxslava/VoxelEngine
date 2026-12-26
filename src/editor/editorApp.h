@@ -8,6 +8,7 @@
 #include "editor/editorRenderer.h"
 #include "editor/editorScene.h"
 #include "editor/editorUI.h"
+#include "editor/terrainScript.h"
 #include "editor/bootTask.h"
 #include "editor/startupSplash.h"
 #include "editor/panels/loadingOverlay.h"
@@ -32,10 +33,19 @@ namespace editor {
 #ifdef VOXEL_DX12_ONLY
         bool exerciseEdits = false;
         bool exerciseAuthoring = false;
-        std::string captureDir;
 #endif
+        std::string captureDir;
+        std::string terrainScript;
+        bool showSculpt = false;
+        bool startVoxelSculpt = false;
+        bool exerciseSculpt = false;
+        std::string liveSculpt;
+        bool sculptTravel = false;
+        bool stationarySculpt = false;
+        uint32_t sculptStart = 55;
 
         std::string startupScene;
+        std::string switchScene;
 
         bool autoPlay = false;
 
@@ -195,6 +205,7 @@ namespace editor {
 #ifdef VOXEL_DX12_ONLY
         ID3D12Device* nativeDevice() { return renderer.getDevice()->getNativeDevice(); }
 #endif
+        bool failedComputeStartup() const { return computeStartupFailed; }
         bool failedToBoot() const { return bootStage == BootStage::Failed; }
 
     private:
@@ -348,7 +359,7 @@ namespace editor {
         void processAssetRequests();
 
 #endif
-        void processSculptInput();
+        void processSculptInput(uint64_t frame, int64_t inputUs);
 
         void processEditorActions();
 
@@ -363,6 +374,10 @@ namespace editor {
         EditorCamera camera;
 
         EditorScene scene;
+        TerrainPanel terrainPanel;
+        TerrainScript terrainScript;
+        compute::svo::TerrainDispatch brushDispatch;
+        compute::svo::TerrainSampler terrainSampler();
 
         EditorUndo undoHistory;
 
@@ -387,6 +402,7 @@ namespace editor {
 
         LoadingOverlay bakeOverlay;
 
+        bool computeStartupFailed = false;
         BootStage bootStage = BootStage::Critical;
 
         EditorMode mode = EditorMode::Edit;

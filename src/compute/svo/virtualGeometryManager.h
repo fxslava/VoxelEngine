@@ -3,6 +3,7 @@
 #include "compute/cuda/cudaGpuProfiler.h"
 #include "compute/cudaManager.h"
 #include "compute/svo/coarsePageSpace.h"
+#include "compute/svo/adaptiveResidency.h"
 #include "compute/svo/coarsePager.h"
 #include "compute/svo/densityPager.h"
 #include "compute/svo/geometryTrace.h"
@@ -12,6 +13,7 @@
 #include "compute/svo/rockModifier.h"
 #include "compute/svo/svoManager.h"
 #include "compute/svo/virtualGeometryFrame.h"
+#include "compute/svo/terrainStore.h"
 #include "compute/svo/vistaManager.h"
 #include "compute/svo/vistaRenderManager.h"
 
@@ -23,6 +25,7 @@
 #include <vector>
 
 namespace compute::svo {
+    inline constexpr uint64_t kMeshGovernorPercent = 85;
     struct VirtualGeometryConfig {
         uint32_t maxChunksPerBatch = 64;
 
@@ -151,6 +154,7 @@ namespace compute::svo {
 
         bool needed     = false;
         bool adding     = false;
+        bool refreshing = false;
         bool evicting   = false;
         bool batching   = false;
         bool guaranteed = false;
@@ -166,6 +170,8 @@ namespace compute::svo {
     struct VirtualGeometryStats {
         uint32_t neededChunks = 0;
         uint32_t additions    = 0;
+        uint32_t refreshes    = 0;
+        uint64_t refreshed = 0, refreshSlotChecks = 0, refreshSlotChanges = 0, refreshDeferred = 0;
         uint32_t evictions    = 0;
         uint32_t matched      = 0;
 
@@ -182,7 +188,9 @@ namespace compute::svo {
         uint64_t chunksBudgetEvicted = 0;
         uint64_t chunksEmpty   = 0;
         uint64_t allocFailures = 0;
-        uint64_t haloChunks    = 0;
+        uint64_t haloChunks = 0; // L0 cells sharing the positive sample boundary
+        uint64_t gradientHaloChunks = 0; // reverse low-face taps
+        uint64_t cascadeHaloChunks = 0; // all coarser levels
 
         uint64_t bakedAtLod[SVO_MAX_LODS] = {0};
 
@@ -297,15 +305,35 @@ namespace compute::svo {
         // in the chain: `consumer` will not begin until this frame's Phase 4 has landed.
         void fenceInto(CUstream consumer);
 
-        void setViewerPosition(float x, float y, float z) {
+        void setFocalPixels(float pixels) { m_focalPixels = pixels; }
+
+        void setViewerPosition(float x, float y, float z, bool feedbackCamera = false) {
+            // The editor schedules its first Vista before projection feedback.
+            // A standalone pager may supply a position just for queue ordering.
+            m_feedbackCamera = feedbackCamera;
+            const bool cut = m_hasViewer && m_svo && AdaptiveResidency::cameraCut(
+                x-m_viewerX,y-m_viewerY,z-m_viewerZ,m_svo->getWorldConfig().getVoxelSizeX(),
+                m_vista.config().halfExtentUnits);
             m_viewerX = x; m_viewerY = y; m_viewerZ = z;
             m_hasViewer = true;
             m_vista.setProvider(m_pager ? m_pager->provider() : nullptr);
             int32_t ox = 0, oy = 0, oz = 0, nx = 0, ny = 0, nz = 0;
             const bool known = m_vista.cameraChunk(ox, oy, oz);
             m_vista.update(x, y, z);
-            if (known && m_vista.cameraChunk(nx, ny, nz) && (ox != nx || oy != ny || oz != nz))
+            if (known && m_vista.cameraChunk(nx, ny, nz) && (ox != nx || oy != ny || oz != nz)) {
                 m_vistaRender.clear();
+                // Crossing a cell boundary during a continuous flight must
+                // not discard a valid cover. A camera cut starts a new sweep.
+                if (cut) {
+                    m_visibleScratch.clear();
+                    m_adaptive.reset();
+                    ++m_feedbackEpoch;
+                    m_pendingMinimum = 0;
+                    m_minimumLod = 0;
+                    m_vista.setLiveLodMask(m_liveLodMask);
+                    m_vista.update(x, y, z);
+                }
+            }
         }
 
         void setPageManager(GlobalPageManager* pages) { m_pages = pages; }
@@ -373,7 +401,9 @@ namespace compute::svo {
         // Debug isolation. With feedback off the vista is the only thing driving the
         // cache, which is what makes the shells' rotation invariance and their empty-space
         // culling visible rather than merely asserted.
+        uint64_t feedbackEpoch() const { return m_feedbackEpoch; }
         void setFeedbackEnabled(bool enabled) {
+            if (enabled != m_feedbackEnabled) { m_adaptive.reset(); ++m_feedbackEpoch; }
             m_feedbackEnabled = enabled;
             if (!enabled) m_visibleScratch.clear();
         }
@@ -427,6 +457,9 @@ namespace compute::svo {
         // outside this class and keeps no history of its own, so without being told, a run
         // swept out of a full pool is indistinguishable here from one that was never baked.
         void noteBudgetEviction(uint32_t macroIdx, uint32_t lod);
+        const std::unordered_set<PageKey>* cameraDemand() const {
+            return adaptiveTraversal() ? &m_neededSeen : nullptr;
+        }
 
         const VirtualGeometryStats& stats() const { return m_stats; }
 
@@ -463,12 +496,14 @@ namespace compute::svo {
             uint64_t generation = 0;
             uint64_t contentRevision = 0;
 
+            std::array<uint32_t, 11> slots{};
             GeometryOperation match;
             render::PendingMesh pending;
         };
 
         void buildNeeded();
-        uint64_t contentRevision(PageKey key) const;
+        uint64_t contentRevision(PageKey key, const TerrainStore::PreviewFrame* frame=nullptr) const;
+        std::shared_ptr<const TerrainStore::PreviewFrame> m_refreshFrame;
         bool changedSinceBake(PageKey key) const;
         std::unordered_map<PageKey, uint64_t> m_bakedRevisions;
         std::unordered_set<PageKey> m_densityPending;
@@ -497,6 +532,13 @@ namespace compute::svo {
         void evictOne(const GeometryOperation& op);
 
         void buildDensityNeeded();
+        void traceMesh(const char* event, PageKey key, uint64_t revision) const;
+        uint64_t bakedRevision(PageKey key) const;
+        bool checkRefreshSlots(BatchChunk& chunk, bool snapshot);
+        // Request descriptors only. No change to cell, density, scratch or vertex pools.
+        uint32_t requestCapacity() const {
+            return m_config.maxChunksPerBatch + std::min(8u, m_config.maxChunksPerBatch);
+        }
 
         // ---- THE DEFERRED RESIDENCY BATCH ---------------------------------------------
         //
@@ -646,6 +688,26 @@ namespace compute::svo {
 
         VirtualGeometryFrame m_frame;
 
+        // A capacity eviction of a camera dependency indicates the active
+        // coverage itself no longer fits. Regroup complete siblings at
+        // the next live level, keeping the original hardware mask intact.
+        void reconcileMeshPressure();
+        void selectFeedbackSplits();
+        bool adaptiveTraversal() const {
+            return AdaptiveResidency::enabled() && (m_feedbackCamera || m_focalPixels > 0) && m_hasViewer &&
+                m_vistaEnabled && m_feedbackEnabled && m_vistaRender.isReady() &&
+                m_vistaRender.mode() == render::VistaRenderMode::SeamlessResidency;
+        }
+        void selectAdaptiveSplits(float x, float y, float z);
+        AdaptiveResidency m_adaptive;
+        std::vector<NeededChunk> m_leaves, m_frontier;
+        std::unordered_set<PageKey> m_selected;
+        float m_focalPixels = 0;
+        uint64_t m_feedbackEpoch = 1;
+        unsigned m_starvedFrames = 0;
+        std::unordered_set<PageKey> m_feedbackSplits;
+        uint32_t m_minimumLod = 0;
+        uint32_t m_pendingMinimum = 0;
         VistaManager m_vista;
         bool         m_vistaEnabled    = true;
         bool         m_feedbackEnabled = true;
@@ -727,7 +789,7 @@ namespace compute::svo {
         uint32_t m_gridX = 0, m_gridY = 0, m_gridZ = 0;
 
         float m_viewerX = 0.0f, m_viewerY = 0.0f, m_viewerZ = 0.0f;
-        bool  m_hasViewer = false;
+        bool  m_hasViewer = false, m_feedbackCamera = false;
 
         std::unordered_set<PageKey> m_emptyPairs;
 

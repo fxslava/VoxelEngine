@@ -792,3 +792,91 @@ TEST_F(ClipWindowContainmentTest, TheWindowOriginIsAlwaysOnASectorBoundary) {
         }
     }
 }
+
+#include "compute/svo/terrainStore.h"
+#include "dxcompute/feedbackCoverage.h"
+#include <chrono>
+
+TEST(VistaTerrain, StationaryCameraSeesOnlyPublishedSupportWithoutReadingPayloads) {
+    using namespace compute::svo;
+    auto world = testWorld(64,16,32);
+    world.worldMin = {-512,-64,-256};
+    world.worldMax = {512,111,125};
+    const auto dir = std::filesystem::temp_directory_path() / ("vista-atlas-" + std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count()));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
+    VoxelDataProvider data;
+    ASSERT_TRUE(data.open(dir));
+    ASSERT_TRUE(data.bindGrid({64,16,32,-512,-64,-256,0.5f}));
+    VistaManager vista;
+    ASSERT_TRUE(vista.initialize(world));
+    vista.setProvider(&data);
+    vista.setOccupancy([](const WorldBounds&){ return false; });
+    ASSERT_TRUE(vista.update(0,0,0));
+    ASSERT_TRUE(vista.needed().empty());
+
+    TerrainPage tile{{1,{0,32,4,16},4,0,TerrainKind::Height,TerrainOp::Union,0,0,0},
+                     std::vector<uint8_t>(4096)};
+    auto tx = data.terrain().begin();
+    ASSERT_TRUE(tx);
+    ASSERT_TRUE(tx->put(tile));
+    EXPECT_FALSE(vista.update(0,0,0));
+    ASSERT_TRUE(tx->commit());
+    ASSERT_TRUE(vista.update(0,0,0));
+    // The owner and the seven positive halo consumers, never a column.
+    ASSERT_EQ(vista.needed().size(),8u);
+    const auto before = vista.needed();
+    for (auto c : before) {
+        EXPECT_TRUE(c.guaranteed);
+        EXPECT_EQ(pageKeyLod(c.key),0u);
+        EXPECT_TRUE(pageKeyY(c.key)==3 || pageKeyY(c.key)==4);
+    }
+    tx = data.terrain().begin();
+    tile.desc.layer = 2;
+    tile.desc.key.x = 62;
+    ASSERT_TRUE(tx);
+    ASSERT_TRUE(tx->put(tile));
+    ASSERT_TRUE(tx->commit());
+    ASSERT_TRUE(vista.update(0,0,0));
+    ASSERT_EQ(before.size(),vista.needed().size());
+    for (size_t i=0;i<before.size();++i) EXPECT_EQ(before[i].key,vista.needed()[i].key);
+    ASSERT_TRUE(data.terrain().undo());
+    ASSERT_TRUE(data.terrain().undo());
+    ASSERT_TRUE(vista.update(0,0,0));
+    EXPECT_TRUE(vista.needed().empty());
+    ASSERT_TRUE(data.terrain().redo());
+    ASSERT_TRUE(vista.update(0,0,0));
+    EXPECT_EQ(before.size(),vista.needed().size());
+    EXPECT_EQ(data.terrain().stats().reads,0u);
+    EXPECT_EQ(data.terrain().stats().queueDepth,0u);
+    ASSERT_TRUE(data.close());
+    std::error_code ec;
+    std::filesystem::remove_all(dir,ec);
+}
+
+TEST(VistaTerrain, PageIdsRefineDisjointSiblingsAndPreserveParentOnPressure) {
+    using namespace compute::svo;
+    const auto root = makePageKey(1,0,0,2);
+    const std::vector<NeededChunk> roots{{root,4,true}};
+    std::vector<NeededChunk> leaves;
+    const auto full = [](PageKey){ return true; };
+    const auto observed = core::packPageId(5,0);
+    std::vector<uint32_t> ids{observed,observed,core::kPageIdNone,core::packPageId(0,0)};
+    EXPECT_EQ(dxcompute::refineVista(roots,{},8,4,4,100,full,leaves),0u);
+    EXPECT_EQ(dxcompute::refineVista(roots,ids,8,4,4,9,full,leaves),0u);
+    ASSERT_EQ(leaves.size(),1u);
+    EXPECT_EQ(leaves[0].key,root);
+    EXPECT_EQ(dxcompute::refineVista(roots,ids,8,4,4,100,full,leaves),2u);
+    EXPECT_EQ(leaves.size(),15u);
+    unsigned claims[8][4][4]{};
+    for (const auto& c : leaves) {
+        const auto size = 1 << pageKeyLod(c.key);
+        ASSERT_TRUE(c.guaranteed);
+        for (int x=0;x<size;++x) for (int y=0;y<size;++y) for (int z=0;z<size;++z)
+            ++claims[size*pageKeyX(c.key)+x][size*pageKeyY(c.key)+y][size*pageKeyZ(c.key)+z];
+    }
+    for (int x=0;x<8;++x) for (int y=0;y<4;++y) for (int z=0;z<4;++z)
+        EXPECT_EQ(claims[x][y][z],x>=4 ? 1u : 0u);
+    expandNeededAncestors(leaves,SVO_MAX_LODS);
+    EXPECT_EQ(std::count_if(leaves.begin(),leaves.end(),[&](auto c){return c.key==root;}),1);
+}

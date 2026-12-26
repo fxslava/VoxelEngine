@@ -125,6 +125,7 @@ CUstream CudaManager::getMainStream() const { return mainStream; }
 CUstream CudaManager::getAsyncStream() const { return asyncStream; }
 
 CUfunction CudaManager::resolveKernel(compute::KernelID id) {
+    std::lock_guard lock(m_kernelMutex);
     auto it = m_kernels.find(id.hash);
     if (it != m_kernels.end()) {
         return it->second;
@@ -170,6 +171,7 @@ uint32_t CudaManager::getMaxDynamicSmemBytes() const {
 }
 
 bool CudaManager::prepareDynamicSmem(CUfunction kernel, uint32_t bytes) {
+    std::lock_guard lock(m_kernelMutex);
     if (bytes <= compute::kDefaultDynamicSmemLimit) return true;
 
     auto it = m_dynamicSmemOptIn.find(kernel);
@@ -197,6 +199,7 @@ bool CudaManager::prepareDynamicSmem(CUfunction kernel, uint32_t bytes) {
 }
 
 CUmodule CudaManager::loadFatbin(const std::string& filepath) {
+    std::lock_guard lock(m_kernelMutex);
     if (!context) return nullptr;
 
     auto it = m_modules.find(filepath);

@@ -1,9 +1,10 @@
 #pragma once
-#include "compute/svo/voxelDataProvider.h"
+#include "compute/svo/terrainStore.h"
 #include "scene/sceneComponents.h"
 #include "scene/uuid.h"
 #include <entt/entt.hpp>
 #include <fstream>
+#include <cstdlib>
 #include <nlohmann/json.hpp>
 
 namespace editor {
@@ -46,18 +47,35 @@ namespace editor {
     inline SceneEdits openEditsIn(const std::filesystem::path& source) {
         namespace fs = std::filesystem;
         std::error_code ec;
-        auto work = fs::temp_directory_path(ec) / "VoxelEngine" / core::uuidToString(core::makeUUID());
-        if (ec || !fs::create_directories(work, ec)) return {};
+        // Unsaved generations survive an unsuccessful save and a process
+        // restart. Do not leave the only committed copy in a temp cache.
+        fs::path home;
+#ifdef _WIN32
+        wchar_t* location = nullptr;
+        size_t length = 0;
+        if (_wdupenv_s(&location, &length, L"LOCALAPPDATA") || !location) return {};
+        home = location;
+        std::free(location);
+#else
+        if (const char* user = std::getenv("HOME")) home = fs::path(user) / ".local/share";
+#endif
+        if (!home.is_absolute()) return {};
+        auto work = home / "ISOLITH" / "Recovery" / core::uuidToString(core::makeUUID());
+        if (!fs::create_directories(work, ec) || ec) return {};
         SceneEdits p(new compute::svo::VoxelDataProvider, [work](auto* data) {
             const bool keep = data->hasUnsavedChanges();
             delete data;
             if (!keep) {
                 std::error_code ignored;
-                for (auto file : {"edits.vxd", "edits.vxd.compact", "edits.vxd.compact.saving"})
+                for (auto file : {"terrain.vta", "edits.vxd", "edits.vxd.compact", "edits.vxd.compact.saving"})
                     fs::remove(work / file, ignored);
                 fs::remove(work, ignored);
             }
         });
+        if (!source.empty() && fs::exists(source / "terrain.vta", ec)) {
+            if (!fs::copy_file(source / "terrain.vta", work / "terrain.vta", ec)) return {};
+        }
+        if (ec) return {};
         if (!source.empty() && fs::exists(source / "edits.vxd", ec))
             return p->openSnapshot(source, work) ? p : nullptr;
         return !ec && p->open(work) ? p : nullptr;
@@ -79,6 +97,7 @@ namespace editor {
         std::error_code ec;
         auto directory = editDirectory(path);
         if (directory != layerRoot(path)) return false;
+        if (edits && edits->terrain().generation()) return false; // Requires a manifest.
         if ((!edits || !edits->generation()) &&
             !std::filesystem::exists(directory / "edits.vxd", ec)) return !ec;
         return edits && edits->saveTo(directory);

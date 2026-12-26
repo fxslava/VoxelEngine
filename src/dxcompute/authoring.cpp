@@ -112,7 +112,9 @@ void Authoring::submit() {
         Page p{key.x, key.y, key.z, l, l ? FineSlots + l - 1 : (dab.smooth ? Scratch : slot_), 0};
         uint64_t revision = 0;
         if (l == 0 && dab.reuseFine) revision = hit->revision;
-        else if (!evaluator_.stage(p, revision, false)) return;
+        // Legacy VXD replaces the base below the virtual stack. Keep both
+        // its bytes and compare-and-swap revision in the VXD domain.
+        else if (!evaluator_.stage(p, revision, false, false, false)) return;
         edits_[l] = {key, result_.data() + l * Provider::pageBytes, revision};
         batch.push_back(p);
         key = {l+1, key.x / 2, key.y / 2, key.z / 2};
@@ -137,7 +139,7 @@ void Authoring::submit() {
             if (unsigned(k.x)>=w.gridX || unsigned(k.y)>=w.gridY || unsigned(k.z)>=w.gridZ) continue;
             Page peer{k.x,k.y,k.z,0,Scratch+1+f,0};
             uint64_t revision;
-            if (!evaluator_.stage(peer,revision,false)) return;
+            if (!evaluator_.stage(peer,revision,false,false,false)) return;
             dependencies_.push_back({k,revision});
             batch.push_back(peer);
             stencil.neighbors[f] = peer.slot;

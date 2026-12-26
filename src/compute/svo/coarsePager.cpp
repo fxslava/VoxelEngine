@@ -107,6 +107,7 @@ namespace compute::svo {
     }
 
     void CoarsePager::destroy() {
+        m_terrain.destroy();
         m_uploads.destroy();
         m_provider = nullptr;
         m_pageRevision.clear();
@@ -272,6 +273,7 @@ namespace compute::svo {
         if (key == kInvalidPageKey) return BatchedCoarseResidency::Invalid;
         const VoxelChunkKey unit{lod, pageKeyX(key), pageKeyY(key), pageKeyZ(key)};
         const uint64_t revision = m_provider ? m_provider->revision(unit) : 0;
+        const uint64_t terrain = m_provider ? m_provider->terrain().revision(unit) : 0;
         const uint32_t page = m_pages->pageOf(key);
 
         // A ledger grant reserves space. Only a matching table entry proves this group
@@ -279,7 +281,7 @@ namespace compute::svo {
         const bool filled = page < m_pageFillGen.size()
                          && m_svo->coarsePageState(lod, groupIndex) == page;
         if (filled && m_pageFillGen[page] == m_fillGeneration
-                   && m_pageRevision[page] == revision) {
+                   && m_pageRevision[page] == revision + terrain) {
             outPageIndex = page;
             ++m_stats.hits[lod];
             return BatchedCoarseResidency::AlreadyResident;
@@ -288,7 +290,7 @@ namespace compute::svo {
         // A single compressed layer can use the toroidal fast path. For RAW,
         // overlapping layers or procedural composition, preflight every covering
         // sector before writing the destination. Never install an incomplete blend.
-        bool compose = !revision && m_csg.hasWork();
+        bool compose = !revision && (terrain || m_csg.hasWork());
         bool stored = false;
         const auto* cube = m_toroidal ? m_toroidal->cube(lod) : nullptr;
         if (!revision && m_layers && !m_layers->empty()) {
@@ -338,6 +340,8 @@ namespace compute::svo {
         if (page >= m_pageFillGen.size()) return BatchedCoarseResidency::Invalid;
 
         const auto dst = m_svo->getCoarsePool(lod) + size_t(page) * kCoarsePageBytes;
+        if (terrain && (!consumer || !m_terrain.prepare(*m_cuda, m_provider->terrain(), unit, terrain)))
+            return BatchedCoarseResidency::Pending;
         if (revision) {
             static_assert(VoxelDataProvider::pageBytes == kCoarsePageBytes);
             if (!consumer || !m_uploads.prepare(*m_provider, unit, revision)
@@ -355,9 +359,17 @@ namespace compute::svo {
             outCopy.dst = dst;
             ++m_stats.streamHits[lod];
         }
+        if (terrain) {
+            const auto& world = m_svo->getWorldConfig();
+            if (!m_terrain.apply(dst, unit.y, world.worldMin.y,
+                                 coarseWorldStep(world.getVoxelSizeX(), lod), consumer)) {
+                m_pageFillGen[page] = 0;
+                return BatchedCoarseResidency::Pending;
+            }
+        }
         outPageIndex = page;
         m_pageFillGen[page] = m_fillGeneration;
-        m_pageRevision[page] = revision;
+        m_pageRevision[page] = revision + terrain;
         m_svo->setCoarsePageIndex(lod, groupIndex, page);
         if (filled) ++m_stats.refills[lod];
         else        ++m_stats.fills[lod];

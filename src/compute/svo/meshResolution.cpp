@@ -3,6 +3,7 @@
 
 #include "compute/svo/coarsePageSpace.h"
 #include "compute/svo/voxelLayer.h"
+#include "compute/svo/cascadeBudgetCoordinator.h"
 
 #include <algorithm>
 #include <cmath>
@@ -19,6 +20,7 @@ namespace compute::render {
                 released.push_back({ pending.macroIdx, lod, record.lod[lod] });
             }
 
+            if (!record.lod[lod].valid() || !pending.lod[lod].valid()) record.selectedAt[lod] = 0;
             record.lod[lod] = pending.lod[lod];
 
             const uint16_t bit = static_cast<uint16_t>(1u << lod);
@@ -79,6 +81,13 @@ namespace compute::render {
         for (auto& v : m_drawnVertices) v = 0;
     }
 
+    void MeshResolution::selectRun(uint32_t macro, uint32_t lod) {
+        auto it = m_records.find(macro);
+        if (it == m_records.end() || lod >= svo::SVO_MAX_LODS || !it->second.lod[lod].valid()) return;
+        it->second.selectedAt[lod] = it->second.lastUsedTick = m_visibilityEpoch;
+        m_visibleChunks.insert(macro);
+    }
+
     void MeshResolution::setVisibleChunks(const uint32_t* macroIds, uint32_t count) {
         ++m_visibilityEpoch;
         m_visibleChunks.clear();
@@ -88,7 +97,9 @@ namespace compute::render {
         for (uint32_t i = 0; i < count; ++i) {
             if (!m_visibleChunks.insert(macroIds[i]).second) continue;
             const auto it = m_records.find(macroIds[i]);
-            if (it != m_records.end()) it->second.lastUsedTick = m_visibilityEpoch;
+            if (it != m_records.end())
+                for (uint32_t l = 0; l < svo::SVO_MAX_LODS; ++l)
+                    if (it->second.lod[l].valid()) selectRun(macroIds[i],l);
         }
     }
 
@@ -115,7 +126,31 @@ namespace compute::render {
     memory::MeshBudgetPlan MeshResolution::enforceBudget(float camVoxX, float camVoxY,
                                                          float camVoxZ,
                                                          const memory::MeshBudgetCeiling& ceiling,
-                                                         std::vector<ReleasedRun>& released) {
+                                                         std::vector<ReleasedRun>& released,
+                                                         const std::unordered_set<uint64_t>* demand) {
+        // Only pay for the spatial index during a capacity sweep. CUDA
+        // stores runs on L0 anchors, including all higher cascades.
+        std::unordered_set<svo::PageKey> available;
+        std::unordered_set<svo::PageKey> backing;
+        if (ceiling.adaptive && demand) {
+            for (const auto& pair : m_records) {
+                const auto& r = pair.second;
+                if (r.state == ChunkMeshState::Baking) continue;
+                for (uint32_t l=1; l<svo::SVO_MAX_LODS; ++l)
+                    if (r.lod[l].valid() && !(r.staleMask & (1u<<l)) && resolveRun(r.lod[l]).valid())
+                        available.insert(svo::makePageKey(r.cx,r.cy,r.cz,l));
+            }
+            // The chosen fallback is part of the same sweep. Do not lose
+            // both the child and its last covering ancestor in one pass.
+            for (auto k : *demand) {
+                for (auto l=svo::pageKeyLod(k)+1; l<svo::SVO_MAX_LODS; ++l) {
+                    const int mask=-int(1u<<l);
+                    const auto parent=svo::makePageKey(svo::pageKeyX(k)&mask,svo::pageKeyY(k)&mask,
+                                                       svo::pageKeyZ(k)&mask,l);
+                    if (available.count(parent)) { backing.insert(parent); break; }
+                }
+            }
+        }
         std::vector<memory::MeshBudgetCandidate> candidates;
         candidates.reserve(m_records.size());
 
@@ -126,10 +161,26 @@ namespace compute::render {
             candidate.macroIdx     = macroIdx;
             candidate.visible      = m_visibleChunks.count(macroIdx) != 0;
             candidate.lastUsedTick = record.lastUsedTick;
+            candidate.perRun = true;
 
             for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
+                candidate.selectedAt[lod] = record.selectedAt[lod];
+                if (m_visibilityEpoch && record.selectedAt[lod] == m_visibilityEpoch)
+                    candidate.selectedMask |= uint16_t(1u << lod);
                 candidate.lodVertices[lod] = record.lod[lod].valid()
                                            ? record.lod[lod].vertexCount : 0u;
+                if (!ceiling.adaptive || !demand || !candidate.lodVertices[lod]) continue;
+                const auto k=svo::makePageKey(record.cx,record.cy,record.cz,lod);
+                if (!demand->count(k) && !backing.count(k)) continue;
+                candidate.demanded |= uint16_t(1u<<lod);
+                for (auto l=lod+1; l<svo::SVO_MAX_LODS; ++l) {
+                    const unsigned mask=~((1u<<l)-1u);
+                    const auto parent=svo::makePageKey(record.cx&mask,record.cy&mask,record.cz&mask,l);
+                    if (backing.count(parent)) {
+                        candidate.covered |= uint16_t(1u<<lod);
+                        break;
+                    }
+                }
             }
 
             // ONE distance, to the anchor chunk's own centre, and it is a tiebreak inside
@@ -154,6 +205,7 @@ namespace compute::render {
             if (run.valid()) {
                 released.push_back({ drop.macroIdx, drop.lod, run });
                 run = MeshRun{};
+                it->second.selectedAt[drop.lod] = 0;
                 it->second.staleMask &= uint16_t(~(1u << drop.lod));
                 if (!it->second.staleMask) it->second.state = ChunkMeshState::Resident;
             }

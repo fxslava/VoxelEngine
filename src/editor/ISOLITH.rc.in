@@ -15,7 +15,7 @@ BEGIN
             VALUE "FileVersion", "@PROJECT_VERSION@"
             VALUE "ProductName", "ISOLITH Editor"
             VALUE "ProductVersion", "@PROJECT_VERSION@"
-            VALUE "InternalName", "EditorDx12"
+            VALUE "InternalName", "ISOLITH Editor"
         END
     END
     BLOCK "VarFileInfo"

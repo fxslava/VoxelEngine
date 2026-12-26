@@ -1,4 +1,6 @@
 #include "compute/svo/virtualGeometryManager.h"
+#include "compute/svo/terrainStore.h"
+#include "compute/svo/wave41Trace.h"
 #include "compute/svo/voxelLayerCache.h"
 
 #include "compute/cuda/cudaAlgorithm.h"
@@ -32,6 +34,7 @@ namespace compute::svo {
 
     void VirtualGeometryManager::setConfig(const VirtualGeometryConfig& config) {
         if (m_config.lodMask != config.lodMask) {
+            m_minimumLod = m_pendingMinimum = 0;
             m_visibleScratch.clear();
             m_vistaRender.clear();
         }
@@ -51,7 +54,7 @@ namespace compute::svo {
     }
 
     void VirtualGeometryManager::allocateBatchBuffers() {
-        const uint32_t entries = std::max(1u, m_config.maxChunksPerBatch);
+        const uint32_t entries = std::max(1u, requestCapacity());
 
         CUDA_CHECK(cuEventCreate(&m_residencyCopied, CU_EVENT_DISABLE_TIMING));
         CUDA_CHECK(cuEventCreate(&m_estimateDone, CU_EVENT_DISABLE_TIMING));
@@ -121,7 +124,7 @@ namespace compute::svo {
     void VirtualGeometryManager::resizeBatchBuffers() {
         if (!meshEnabled() || !m_dRequests) return;
 
-        const uint32_t entries = std::max(1u, m_config.maxChunksPerBatch);
+        const uint32_t entries = std::max(1u, requestCapacity());
         const uint32_t arena   = cellArenaCells();
 
         if (m_batchCapacity == entries && arena == m_cellArenaCells) return;
@@ -129,6 +132,7 @@ namespace compute::svo {
         // The stream may still be reading the arrays this is about to free.
         if (m_stream) cuStreamSynchronize(m_stream);
         m_estimateInFlight = false;
+        m_refreshFrame.reset();
         m_batch.clear();
         m_committed.clear();
 
@@ -219,6 +223,7 @@ namespace compute::svo {
         m_ping       = cache;
         m_resolution = resolution;
         m_config     = config;
+        m_minimumLod = m_pendingMinimum = 0;
 
         m_gridX = svo->getGridX();
         m_gridY = svo->getGridY();
@@ -241,7 +246,7 @@ namespace compute::svo {
             if (!anchor.valid) return false;
 
             const PageKey key = makePageKey(anchor.cx, anchor.cy, anchor.cz, lod);
-            return m_emptyPairs.count(key) != 0 && !changedSinceBake(key);
+            return m_emptyPairs.count(key) != 0;
         });
 
         refreshSampling();
@@ -341,11 +346,19 @@ namespace compute::svo {
         m_chunkGeneration.clear();
         m_generationEpoch = ++m_generationCounter;
         m_visibleScratch.clear();
+        m_minimumLod = m_pendingMinimum = 0;
+        m_adaptive.reset();
+        m_leaves.clear();
+        m_frontier.clear();
+        ++m_feedbackEpoch;
+        m_starvedFrames = 0;
+        m_vista.setLiveLodMask(m_liveLodMask);
         m_vista.resetCoverage();
         m_vistaRender.clear();
         m_hasViewer = false;
         m_needed.clear();
         m_estimateInFlight = false;
+        m_refreshFrame.reset();
         m_batch.clear();
         m_committed.clear();
         m_densityPending.clear();
@@ -371,7 +384,7 @@ namespace compute::svo {
             m_liveLodMask |= (1u << lod);
         }
 
-        m_vista.setLiveLodMask(m_liveLodMask);
+        m_vista.setLiveLodMask(m_liveLodMask & (~0u << m_minimumLod));
         if (m_hasViewer) m_vista.update(m_viewerX, m_viewerY, m_viewerZ);
     }
 
@@ -438,7 +451,11 @@ namespace compute::svo {
                 m_chunkGeneration[(uint64_t(lod) << 32) | macro] = ++m_generationCounter;
                 m_emptyPairs.erase(makePageKey(ax, ay, az, lod));
                 m_resolution->markStale(macro, uint16_t(1u << lod));
-                if (gx != x || gy != y || gz != z) ++m_stats.haloChunks;
+                if (gx != x || gy != y || gz != z) {
+                    if (lod) ++m_stats.cascadeHaloChunks;
+                    else if (gx>x || gy>y || gz>z) ++m_stats.gradientHaloChunks;
+                    else ++m_stats.haloChunks;
+                }
             });
         }
     }
@@ -467,9 +484,9 @@ namespace compute::svo {
         }
     }
 
-    uint64_t VirtualGeometryManager::contentRevision(PageKey key) const {
+    uint64_t VirtualGeometryManager::contentRevision(PageKey key, const TerrainStore::PreviewFrame* frame) const {
         const auto* provider = m_pager ? m_pager->provider() : nullptr;
-        if (!provider || provider->generation() == 0) return 0;
+        if (!provider || provider->contentGeneration() == 0) return 0;
         const uint32_t lod = pageKeyLod(key);
         if (lod >= SVO_MAX_LODS) return 0;
         const bool coarse = coarseAt(lod);
@@ -477,26 +494,42 @@ namespace compute::svo {
         const int32_t x = pageKeyX(key) / span;
         const int32_t y = pageKeyY(key) / span;
         const int32_t z = pageKeyZ(key) / span;
-        // Revisions are globally monotonic across provider commits. The max changes
-        // iff at least one of the mesher's eleven exact dependencies changed.
-        uint64_t latest = 0;
+        // A smaller revision in one store must not be hidden by a larger
+        // revision in the other. Each maximum advances independently.
+        uint64_t legacy = 0, atlas = 0;
         const auto sample = [&](int32_t gx, int32_t gy, int32_t gz) {
-            if (inUnitGrid(lod, gx, gy, gz))
-                latest = std::max(latest, provider->revision({coarse ? lod : 0u, gx, gy, gz}));
+            if (!inUnitGrid(lod, gx, gy, gz)) return;
+            const VoxelChunkKey q{coarse ? lod : 0u, gx, gy, gz};
+            legacy = std::max(legacy, provider->revision(q));
+            atlas = std::max(atlas, provider->terrain().revision(q, frame));
         };
         visitDensityHalo(x, y, z, false, sample);
-        return latest;
+        return legacy + atlas;
+    }
+
+    void VirtualGeometryManager::traceMesh(const char* event, PageKey key, uint64_t revision) const {
+        const auto lod = pageKeyLod(key);
+        const int span = coarseAt(lod) ? int(coarseGroupSpan(lod)) : 1;
+        VoxelChunkKey q{lod, pageKeyX(key)/span, pageKeyY(key)/span, pageKeyZ(key)/span};
+        const PageKey density = makePageKey(q.x,q.y,q.z,coarseAt(lod) ? lod : 0u);
+        tracePage(event, q, m_pages ? m_pages->pageOf(density) : UINT32_MAX, revision);
+    }
+
+    uint64_t VirtualGeometryManager::bakedRevision(PageKey key) const {
+        const auto it = m_bakedRevisions.find(key);
+        return it == m_bakedRevisions.end() ? 0 : it->second;
     }
 
     bool VirtualGeometryManager::changedSinceBake(PageKey key) const {
-        const auto it = m_bakedRevisions.find(key);
-        const uint64_t baked = it == m_bakedRevisions.end() ? 0 : it->second;
-        return baked != contentRevision(key);
+        return bakedRevision(key) != contentRevision(key);
     }
 
     bool VirtualGeometryManager::needsRefresh(PageKey key) const {
         const auto lod = pageKeyLod(key);
         if (lod >= SVO_MAX_LODS || !inGrid(pageKeyX(key), pageKeyY(key), pageKeyZ(key))) return false;
+        // A measured-empty page can still own density. Re-evaluating that
+        // mirror must not take an addition slot or displace another mesh.
+        if (m_emptyPairs.count(key)) return changedSinceBake(key);
         const auto* record = m_resolution->find(macroIndex(pageKeyX(key), pageKeyY(key), pageKeyZ(key)));
         if (!record || !record->lod[lod].valid()) return false;
         return (record->staleMask & (1u << lod)) || changedSinceBake(key);
@@ -522,6 +555,8 @@ namespace compute::svo {
 
         const auto& records = m_resolution->records();
         out.reserve(records.size());
+        std::unordered_map<PageKey, uint32_t> childCounts;
+        childCounts.reserve(records.size());
 
         for (const auto& [macroIdx, record] : records) {
             // A stale run still occupies its slot and remains evictable off screen.
@@ -534,11 +569,19 @@ namespace compute::svo {
                 view.key              = makePageKey((int32_t)record.cx, (int32_t)record.cy,
                                                     (int32_t)record.cz, lod);
                 view.slot             = macroIdx;
-                view.lastVisibleFrame = record.lastUsedTick;
-                view.residentChildren = (lod > 0 && record.lod[lod - 1].valid()) ? 1u : 0u;
-
+                view.lastVisibleFrame = record.selectedAt[lod];
+                // Grouped parents can be anchored in any of eight different
+                // child records. Legacy mips keep the original chunk anchor.
+                if (lod+1 < SVO_MAX_LODS) {
+                    const int mask=coarseAt(lod+1) ? -int(coarseGroupSpan(lod+1)) : -1;
+                    ++childCounts[makePageKey(record.cx&mask,record.cy&mask,record.cz&mask,lod+1)];
+                }
                 out.push_back(view);
             }
+        }
+        for (auto& view : out) {
+            const auto children=childCounts.find(view.key);
+            if (children!=childCounts.end()) view.residentChildren=children->second;
         }
     }
 
@@ -570,6 +613,106 @@ namespace compute::svo {
         m_vistaRender.setOccupancy(std::move(fn));
     }
 
+    void VirtualGeometryManager::selectAdaptiveSplits(float x, float y, float z) {
+        std::vector<NeededChunk> roots;
+        std::vector<PageKey> hits;
+        for (auto c : m_vista.needed()) {
+            const auto k = c.key;
+            const auto l = pageKeyLod(k);
+            c.key = makePageKey(pageKeyX(k)>>l,pageKeyY(k)>>l,pageKeyZ(k)>>l,l);
+            roots.push_back(c);
+        }
+        for (const auto& visible : m_visibleScratch) {
+            uint32_t cx,cy,cz;
+            chunkOf(visible.macroIdx,cx,cy,cz);
+            const auto l = visible.lod;
+            if (bakeableAt(l)) hits.push_back(makePageKey(cx>>l,cy>>l,cz>>l,l));
+        }
+        const auto& mesh = m_ping->stats();
+        const auto limit = unsigned(uint64_t(mesh.capacityVertices)*kMeshGovernorPercent/100);
+        unsigned density = 0, free = 0;
+        if (m_pages) {
+            for (unsigned l=0; l<SVO_MAX_LODS; ++l)
+                density += m_pages->coordinatorView().residentPages(l);
+            free = m_pages->coordinatorView().freePages();
+        }
+        const bool densityBlocked = m_pages && !free && m_stats.densityNeeded &&
+            m_pages->residencyStats().lastAdditions &&
+            m_pages->residencyStats().lastBound == MatchBound::Supply;
+        // A warm density cache can remain completely full after streaming
+        // has settled. Price only current page demand in the soft control.
+        const AdaptiveResidency::Load load{std::min(density,m_stats.densityNeeded),density+free,
+            mesh.liveVertices,limit,densityBlocked,m_pendingMinimum != 0 || mesh.liveVertices > limit};
+        m_adaptive.update(load);
+        unsigned floor=m_minimumLod;
+        const unsigned optional=AdaptiveResidency::headroom(roots,load,
+            mesh.liveMeshes+unsigned(m_emptyPairs.size()),floor);
+        m_adaptive.refine(roots,hits,m_gridX,m_gridY,m_gridZ,optional,
+            {x,y,z,m_focalPixels},[&](PageKey k) {
+                const auto l = pageKeyLod(k);
+                if (!bakeableAt(l)) return false;
+                const auto grid = coarseGridFor(m_gridX,m_gridY,m_gridZ,l);
+                const auto unit = (pageKeyY(k)*grid.z+pageKeyZ(k))*grid.x+pageKeyX(k);
+                return m_vistaRender.isOccupied(l,unit);
+            },m_leaves,floor);
+        m_frontier=m_leaves;
+        expandNeededAncestors(m_frontier,SVO_MAX_LODS);
+        m_frontier.erase(std::remove_if(m_frontier.begin(),m_frontier.end(),
+            [&](const auto& c){ return pageKeyLod(c.key)<floor; }),m_frontier.end());
+        m_feedbackSplits.clear();
+        for (auto k : m_adaptive.splits()) {
+            const auto l = pageKeyLod(k);
+            m_feedbackSplits.insert(makePageKey(pageKeyX(k)<<l,pageKeyY(k)<<l,pageKeyZ(k)<<l,l));
+        }
+        if (m_stats.updateTicks == 1 || m_stats.updateTicks % 30 == 0) {
+            const auto& d = m_adaptive.decision();
+            const auto* provider = m_pager ? m_pager->provider() : nullptr;
+            const auto t = provider ? provider->terrain().stats() : TerrainStats{};
+            LOG_INFO("[Adaptive] CUDA {} density {}/{} blocked {} mesh {}/{} terrainRAM {} pending {} "
+                     "wavePeakCells {}/{} floor {} bias {:.3f} target {:.3f} splits {} held {} limited {} rejectedPx {:.3f}",
+                     m_stats.updateTicks,density,density+free,densityBlocked,mesh.liveVertices,limit,
+                     t.ramBytes,t.queueDepth,m_stats.meshWaveCells,m_cellArenaCells,m_minimumLod,
+                     m_adaptive.bias(),m_adaptive.target(),d.split,d.retained,d.limited,d.maxRejectedPixels);
+        }
+    }
+
+    void VirtualGeometryManager::selectFeedbackSplits() {
+        // Keep the coarse root even for a visible fine hit. The ordinary
+        // traversal requests siblings and descends only after a complete
+        // level is ready. This list has no access to the page allocator.
+        m_feedbackSplits.clear();
+        std::vector<NeededChunk> hits;
+        hits.reserve(m_visibleScratch.size());
+        for (const auto& visible : m_visibleScratch) {
+            if (!bakeableAt(visible.lod)) continue;
+            uint32_t x, y, z;
+            chunkOf(visible.macroIdx,x,y,z);
+            hits.push_back({makePageKey(x,y,z,visible.lod),distSqTo(x,y,z),false});
+        }
+        // GPU dedup order is not deterministic. Resolve ties by spatial key.
+        std::sort(hits.begin(), hits.end(), [](const auto& a, const auto& b) {
+            return a.distSq != b.distSq ? a.distSq < b.distSq : a.key < b.key;
+        });
+
+        // Under pressure limit optional splits to one normal batch of
+        // complete sibling groups. A path is selected root first.
+        const size_t limit = std::max(1u, m_config.maxChunksPerBatch / 8u);
+        for (const auto& hit : hits) {
+            if (m_feedbackSplits.size() >= limit) break;
+            const auto lod = pageKeyLod(hit.key);
+            const auto x = pageKeyX(hit.key), y = pageKeyY(hit.key), z = pageKeyZ(hit.key);
+            for (auto parent = lod+1; parent < SVO_MAX_LODS; ++parent) {
+                if (!m_vista.holdsUnit(parent,x,y,z)) continue;
+                for (auto l = parent; l > lod && m_feedbackSplits.size() < limit; --l) {
+                    if (!bakeableAt(l-1)) break;
+                    const int mask = -int(coarseGroupSpan(l));
+                    m_feedbackSplits.insert(makePageKey(x & mask,y & mask,z & mask,l));
+                }
+                break;
+            }
+        }
+    }
+
     void VirtualGeometryManager::buildVistaRenderList(float camVoxX, float camVoxY, float camVoxZ,
                                                       const float* lodMinDist,
                                                       const float* lodMaxDist) {
@@ -581,8 +724,59 @@ namespace compute::svo {
         view.camVoxZ    = camVoxZ;
         view.lodMinDist = lodMinDist;
         view.lodMaxDist = lodMaxDist;
+        view.minimumLod = m_minimumLod;
+        if (adaptiveTraversal()) {
+            view.feedbackSplits = &m_feedbackSplits;
+            view.retainCover = true;
+        } else if (m_minimumLod && m_feedbackEnabled &&
+            m_vistaRender.mode() == render::VistaRenderMode::SeamlessResidency) {
+            selectFeedbackSplits();
+            view.feedbackSplits = &m_feedbackSplits;
+        }
 
-        m_vistaRender.build(m_vista.needed(), *m_resolution, view);
+        if (traceDecisions()) {
+            for (const auto& c : m_vista.needed()) traceMesh("root", c.key, 0);
+            for (const auto& hit : m_visibleScratch) {
+                uint32_t x, y, z;
+                chunkOf(hit.macroIdx,x,y,z);
+                traceMesh("feedback", makePageKey(x,y,z,hit.lod), 0);
+            }
+            if (view.feedbackSplits)
+                for (auto k : *view.feedbackSplits) traceMesh("split", k, 0);
+        }
+        if (adaptiveTraversal()) {
+            m_stats.feedbackChunks=uint32_t(m_visibleScratch.size());
+            m_visibleScratch.clear(); // a delayed readback counts as one observation
+            m_vistaRender.buildCover(m_leaves,*m_resolution,m_selected);
+        } else m_vistaRender.build(m_vista.needed(), *m_resolution, view);
+        m_resolution->beginSelection();
+        for (auto k : m_vistaRender.drawKeys()) {
+            const auto l=pageKeyLod(k);
+            const auto macro=macroIndex(pageKeyX(k),pageKeyY(k),pageKeyZ(k));
+            m_resolution->selectRun(macro,l);
+            const unsigned shift=coarseAt(l) ? l : 0;
+            if (m_pages) m_pages->noteVisible(makePageKey(pageKeyX(k)>>shift,pageKeyY(k)>>shift,
+                                                          pageKeyZ(k)>>shift,shift));
+            if (!shift && m_pager) m_pager->selectFine(macro);
+        }
+        tracePage("coverage",{},uint32_t(adaptiveTraversal()?m_leaves.size():m_vista.needed().size()),m_vistaRender.stats().holes);
+        if (wave41Tracing())
+            for (auto key : m_vistaRender.drawKeys()) traceMesh("draw", key, bakedRevision(key));
+        if (traceDecisions() && m_pages && m_ping) {
+            const auto& ledger = m_pages->coordinatorView();
+            // A census must not call owner veto callbacks or perturb counters.
+            std::vector<PageKey> keys;
+            unsigned capacity = ledger.freePages();
+            for (unsigned l=0; l<ledger.maxLod(); ++l) {
+                ledger.collectResident(l, keys);
+                capacity += uint32_t(keys.size());
+                for (auto k : keys)
+                    tracePage("resident", {pageKeyLod(k), pageKeyX(k), pageKeyY(k), pageKeyZ(k)},
+                              ledger.pageOf(k), ledger.lastVisibleFrame(k));
+            }
+            tracePage("decision", {}, capacity, ledger.frame());
+            tracePage("vertices", {}, m_ping->capacityVertices(), m_ping->liveVertices());
+        }
     }
 
     void VirtualGeometryManager::buildNeeded() {
@@ -597,7 +791,17 @@ namespace compute::svo {
         const auto want = [this](PageKey key, float distSq, bool guaranteed) {
             if (m_emptyPairs.count(key) != 0) {
                 if (!changedSinceBake(key)) return false;
-                m_emptyPairs.erase(key);
+                // Keep the old empty result until promotion, even across a
+                // stale estimate. Only camera demand may restore lost density.
+                const int span = coarseAt(pageKeyLod(key)) ? int(coarseGroupSpan(pageKeyLod(key))) : 1;
+                const auto lod = pageKeyLod(key);
+                bool retained = true;
+                if (m_pages) visitDensityHalo(pageKeyX(key)/span,pageKeyY(key)/span,pageKeyZ(key)/span,false,
+                    [&](int x,int y,int z) {
+                        if (inUnitGrid(lod,x,y,z) && !m_pages->isResident(makePageKey(x,y,z,coarseAt(lod)?lod:0u)))
+                            retained=false;
+                    });
+                if (!retained) m_emptyPairs.erase(key);
             }
 
             // Deduplicated, but a key the vista also names is promoted rather than
@@ -615,17 +819,36 @@ namespace compute::svo {
             return true;
         };
 
+        if (adaptiveTraversal()) {
+            m_stats.vistaChunks=unsigned(m_vista.needed().size());
+            m_stats.plugChunks=0;
+            for (auto c : m_frontier) {
+                const auto k=c.key;
+                const auto l=pageKeyLod(k);
+                if (!bakeableAt(l)) continue;
+                want(makePageKey(pageKeyX(k)<<l,pageKeyY(k)<<l,pageKeyZ(k)<<l,l),
+                     c.distSq,c.guaranteed);
+            }
+            m_stats.requestedChunks=unsigned(m_needed.size());
+            return;
+        }
+
         // Turning this off is what isolates the vista: with no feedback the cache holds
         // only the spherical shells, so what they do and do not cover is on screen.
         m_stats.feedbackChunks = 0;
-        if (m_feedbackEnabled) {
+        // In adaptive seamless mode, observations select complete families
+        // in the draw traversal. Re-adding raw hits here would bypass its
+        // pressure policy and request children before their covering root.
+        if (m_feedbackEnabled && !adaptiveTraversal()) {
             for (const VisibleUnit& unit : m_visibleScratch) {
-                if (!bakeableAt(unit.lod)) continue;
+                const auto lod = std::max(m_minimumLod, unit.lod);
+                if (!bakeableAt(lod)) continue;
 
                 uint32_t cx = 0, cy = 0, cz = 0;
                 chunkOf(unit.macroIdx, cx, cy, cz);
-
-                const PageKey key = makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, unit.lod);
+                const auto mask = ~(coarseGroupSpan(lod) - 1u);
+                if (lod != unit.lod) { cx &= mask; cy &= mask; cz &= mask; }
+                const PageKey key = makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, lod);
                 if (want(key, distSqTo(cx, cy, cz), false)) ++m_stats.feedbackChunks;
             }
         }
@@ -653,6 +876,11 @@ namespace compute::svo {
             if (want(plug.key, distSqTo(cx, cy, cz), false)) ++m_stats.plugChunks;
         }
 
+        if (m_vistaEnabled) for (const auto key : m_vistaRender.dependencies()) {
+            if (!bakeableAt(pageKeyLod(key))) continue;
+            if (want(key, distSqTo(pageKeyX(key), pageKeyY(key), pageKeyZ(key)), false))
+                ++m_stats.vistaChunks;
+        }
         m_stats.requestedChunks = static_cast<uint32_t>(m_needed.size());
     }
 
@@ -664,13 +892,12 @@ namespace compute::svo {
 
         if (!m_pages) return;
 
-        // Only Phase 2 matches may fund density, including refresh dependencies.
-        for (const auto& operation : m_frame.batch()) {
-            const PageKey key = operation.addKey;
-
+        // Camera admissions own the density plan. A refresh never contributes
+        // a key, even if a halo was recycled while its mesh was retained.
+        const auto demand = [this](PageKey key) {
             const uint32_t lod = pageKeyLod(key);
             const int32_t  cx  = pageKeyX(key), cy = pageKeyY(key), cz = pageKeyZ(key);
-            if (lod >= SVO_MAX_LODS || !inGrid(cx, cy, cz)) continue;
+            if (lod >= SVO_MAX_LODS || !inGrid(cx, cy, cz)) return;
 
             BatchChunk chunk;
             chunk.lod = lod;
@@ -691,8 +918,33 @@ namespace compute::svo {
 
                 m_densityNeeded.push_back(pageKey);
             }
+        };
+        for (const auto& operation : m_frame.batch())
+            if (!operation.refresh) demand(operation.addKey);
+
+        // A mesh can outlive its density. On an idle admission tick let the
+        // camera restore missing mirrors, protecting the whole visible set
+        // from self-eviction. This sweep is independent of edits and revisions.
+        if (m_densityNeeded.empty() && m_config.maxChunksPerBatch) {
+            for (PageKey key : m_vistaRender.drawKeys())
+                if (m_neededSeen.count(key)) demand(key);
+            if (std::all_of(m_densityNeeded.begin(), m_densityNeeded.end(),
+                            [this](auto k){ return m_pages->isResident(k); }))
+                m_densityNeeded.clear();
         }
 
+        if (adaptiveTraversal()) {
+            // Reserve no pages here. Protect already granted dependencies of
+            // the entire camera partition, even during another batch's fills.
+            // Every level of the frontier is expanded, including empty memos.
+            for (auto c : m_frontier) {
+                const auto k=c.key;
+                const auto l=pageKeyLod(k);
+                visitDensityHalo(pageKeyX(k),pageKeyY(k),pageKeyZ(k),false,[&](int x,int y,int z) {
+                    if (inUnitGrid(l,x,y,z)) m_densitySeen.insert(makePageKey(x,y,z,l));
+                });
+            }
+        }
         m_stats.densityNeeded = static_cast<uint32_t>(m_densityNeeded.size());
     }
 
@@ -702,8 +954,11 @@ namespace compute::svo {
 
         const render::PingPongMeshCacheStats& vtx = m_ping->stats();
 
-        const uint64_t ceiling =
-            ((uint64_t)vtx.capacityVertices * kFreeSlotHeadroomPercent) / 100ull;
+        // The governor trims to its own ceiling. Counting the gap above
+        // that ceiling as free supply repeatedly buys the very detail the
+        // next sweep deletes. Use the existing eligible victim queue there.
+        const auto percent = m_minimumLod ? kMeshGovernorPercent : kFreeSlotHeadroomPercent;
+        const uint64_t ceiling = (uint64_t(vtx.capacityVertices) * percent) / 100ull;
         if (vtx.activeHead >= ceiling) return;
 
         const uint64_t headroom = ceiling - vtx.activeHead;
@@ -758,6 +1013,31 @@ namespace compute::svo {
 
         visitDensityHalo(int32_t(chunk.ux), int32_t(chunk.uy), int32_t(chunk.uz), false,
                          [&](int32_t x, int32_t y, int32_t z) { out.push_back({x, y, z}); });
+    }
+
+    bool VirtualGeometryManager::checkRefreshSlots(BatchChunk& chunk, bool snapshot) {
+        if (!m_pages) return true;
+        gatherResidencyNeighbourhood(chunk, m_residencyScratch);
+        const auto lod = coarseAt(chunk.lod) ? chunk.lod : 0u;
+        size_t i = 0;
+        for (const auto& n : m_residencyScratch) {
+            if (!inUnitGrid(chunk.lod, n[0], n[1], n[2])) continue;
+            const auto key = makePageKey(n[0], n[1], n[2], lod);
+            const auto slot = m_pages->pageOf(key);
+            if (snapshot) {
+                if (chunk.match.refresh && slot == memory::kInvalidPage) return false;
+                chunk.slots.at(i) = slot;
+            } else {
+                if (chunk.match.refresh) ++m_stats.refreshSlotChecks;
+                if (slot != chunk.slots.at(i)) {
+                    if (chunk.match.refresh) ++m_stats.refreshSlotChanges;
+                    tracePage("slotChange", {lod,n[0],n[1],n[2]}, slot, chunk.contentRevision);
+                    return false;
+                }
+            }
+            ++i;
+        }
+        return true;
     }
 
     bool VirtualGeometryManager::fillResidency(const BatchChunk& chunk) {
@@ -998,6 +1278,7 @@ namespace compute::svo {
             m_ping->releaseRun(stale.macroIdx, stale.lod, stale.run.storageTag);
         }
 
+        if (wave41Tracing()) traceMesh("evict", op.evictKey, bakedRevision(op.evictKey));
         m_bakedRevisions.erase(op.evictKey);
         noteJournal(op.evictKey, [](BakeJournalEntry& e) { ++e.evicted; });
 
@@ -1007,12 +1288,31 @@ namespace compute::svo {
     void VirtualGeometryManager::applyOperations(const std::vector<GeometryOperation>& ops) {
         m_batch.clear();
         m_committed.clear();
-        if (ops.empty()) return;
+        if (adaptiveTraversal() && m_pages && !m_frontier.empty()) {
+            const bool slack = !m_minimumLod && m_ping->liveVertices() < .80f*m_ping->capacityVertices();
+            const auto since=AdaptiveResidency::retainSince(m_pages->coordinatorView().frame(),slack);
+            m_pages->retireColdLeaves(m_densitySeen,since);
+            size_t paired=0;
+            for (auto& op : ops) if (op.evicts()) ++paired;
+            for (size_t i=paired; i<m_frame.evictions().size(); ++i) {
+                const auto& e=m_frame.evictions()[i];
+                if (retireCold(e.lastVisibleFrame,AdaptiveResidency::retainSince(m_resolution->selectionTick(),slack))) {
+                    GeometryOperation retire;
+                    retire.evictKey=e.key;
+                    evictOne(retire);
+                }
+            }
+        }
+        if (ops.empty() && m_densityNeeded.empty()) return;
 
         m_densityFilled.clear();
         m_densityPending.clear();
         const auto* provider = m_pager ? m_pager->provider() : nullptr;
-        const uint64_t snapshot = provider ? provider->generation() : 0;
+        // A camera fill into free supply and a retained replacement share
+        // one immutable packet. The live checks below reject staging races.
+        // Never retire a victim against a superseded preview.
+        m_refreshFrame = provider && !ops.empty() ? provider->terrain().capturePreview() : nullptr;
+        const uint64_t snapshot = provider ? provider->contentGeneration() : 0;
         m_residencyGrants.clear();
         m_residencyComposePending.clear();
         m_residencyTablesDirty = 0;
@@ -1020,8 +1320,10 @@ namespace compute::svo {
         if (m_pages && !m_densityNeeded.empty()) {
             {
                 PROFILE_CPU_LANE(core::ProfileLane::MainThread, "P3: planResidency");
-                m_pages->planResidency(m_densityNeeded,
-                                       static_cast<uint32_t>(m_densityNeeded.size()), m_densityOps);
+                const auto budget = std::min(m_stats.densityNeeded,
+                    m_config.maxChunksPerBatch * kResidencyNeighbours);
+                m_pages->planResidency(m_densityNeeded, budget, m_densityOps,
+                    adaptiveTraversal() ? &m_densitySeen : nullptr);
             }
 
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "P3: resident census");
@@ -1075,12 +1377,16 @@ namespace compute::svo {
             chunk.generation = generationOf(chunk.macroIdx, chunk.lod);
             chunk.contentRevision = contentRevision(chunk.key);
 
-            if (chunk.contentRevision > snapshot || !fillResidency(chunk)) {
+            if (chunk.contentRevision > snapshot || (op.refresh && !checkRefreshSlots(chunk, true)) ||
+                !fillResidency(chunk)) {
+                if (op.refresh) ++m_stats.refreshDeferred;
                 noteJournal(op.addKey, [](BakeJournalEntry& e) { ++e.residencyRefused; });
                 withhold(op);
                 continue;
             }
 
+            if (m_refreshFrame && !op.refresh && !op.evicts())
+                checkRefreshSlots(chunk, true);
             m_batch.push_back(chunk);
             m_committed.push_back(op);
         }
@@ -1092,7 +1398,7 @@ namespace compute::svo {
 
         // A provider commit may race a batch. Keep the existing mesh and any
         // proposed victim until all samples refer to one published revision.
-        const bool changed = provider && provider->generation() != snapshot;
+        const bool changed = provider && provider->contentGeneration() != snapshot;
         if (changed || !m_densityPending.empty()) {
             size_t keep = 0;
             for (size_t i = 0; i < m_batch.size(); ++i) {
@@ -1111,6 +1417,7 @@ namespace compute::svo {
                     }
                 }
                 if (incomplete) {
+                    if (chunk.match.refresh) ++m_stats.refreshDeferred;
                     withhold(m_committed[i]);
                     continue;
                 }
@@ -1139,7 +1446,19 @@ namespace compute::svo {
         chunkOf(macroIdx, cx, cy, cz);
         if (!inGrid((int32_t)cx, (int32_t)cy, (int32_t)cz)) return;
 
-        m_bakedRevisions.erase(makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, lod));
+        const auto key = makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, lod);
+        // Losing optional detail leaves its parent ready. Raise the
+        // coverage floor only if the mandatory partition itself overflowed.
+        if (m_vistaEnabled && m_hasViewer && m_neededSeen.count(key) &&
+            (!adaptiveTraversal() || m_vista.holdsUnit(lod,cx,cy,cz))) {
+            for (uint32_t next = lod+1; next < SVO_MAX_LODS; ++next) {
+                if (!bakeableAt(next) || !coarseAt(next)) continue;
+                m_pendingMinimum = std::max(m_pendingMinimum, next);
+                break;
+            }
+        }
+        if (wave41Tracing()) traceMesh("evict", key, bakedRevision(key));
+        m_bakedRevisions.erase(key);
         noteJournal(makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, lod),
                     [](BakeJournalEntry& e) { ++e.budgetEvicted; });
     }
@@ -1170,6 +1489,10 @@ namespace compute::svo {
 
         for (const AdditionCandidate& candidate : m_frame.additions()) {
             if (candidate.key == key) { out.adding = true; break; }
+        }
+
+        for (const auto& candidate : m_frame.refreshes()) {
+            if (candidate.key == key) { out.refreshing = true; break; }
         }
 
         for (const EvictionCandidate& candidate : m_frame.evictions()) {
@@ -1559,36 +1882,66 @@ namespace compute::svo {
 
         {
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Dispatch estimate");
+            if (wave41Tracing())
+                for (const auto& c : m_batch)
+                    if (c.match.refresh) traceMesh("refresh", c.key, c.contentRevision);
             dispatchEstimate();
         }
 
         // This batch retains the sampling table and its pinned request/count
         // storage until a later update observes the event. No new residency
         // writes or page-table flips may overtake the continuation.
-        m_estimateInFlight = true;
+        if (!m_pages && !m_pager && !m_coarsePager) {
+            // The standalone unpaged bake API owns no residency continuation.
+            // Its caller may replace the source on return. Wait only for this
+            // batch's counts. The streaming editor always uses the event poll.
+            CUDA_CHECK(cuEventSynchronize(m_estimateDone));
+            finishEstimate();
+        } else m_estimateInFlight = true;
     }
 
     void VirtualGeometryManager::finishEstimate() {
+        // The estimate event is complete. Order its validation and promotion
+        // against authoring publications. No device completion wait here.
+        const auto* provider = m_pager ? m_pager->provider() : nullptr;
+        const auto start = wave41Tracing() ? wave41Micros() : 0;
+        auto gate = provider ? provider->terrain().holdPublication() : std::unique_lock<std::mutex>{};
+        if (start) tracePage("publicationWait", {}, 0, wave41Micros()-start);
+        const auto frame = std::move(m_refreshFrame);
         // Consume counts by original index before compacting the surviving
         // entries. A moving camera may have dropped the addition or regained
         // its intended victim. A provider commit can supersede individual halos.
         size_t keep = 0;
         for (size_t i = 0; i < m_batch.size(); ++i) {
             BatchChunk& chunk = m_batch[i];
-            if (!estimateStillWanted(chunk.match, m_neededSeen,
+            // The density bindings and the retained preview belong to one
+            // camera packet. A later input on the same stroke is already queued
+            // for the next packet. Withdrawal or commit revokes the frame.
+            const auto* sampled = frame && canLatchPreview(chunk.match, bakedRevision(chunk.key),
+                                                          chunk.contentRevision) ? frame.get() : nullptr;
+            if ((chunk.match.refresh && !needsRefresh(chunk.key)) ||
+                ((chunk.match.refresh || sampled) && !checkRefreshSlots(chunk, false)) ||
+                !estimateStillWanted(chunk.match, m_neededSeen,
                                      chunk.generation, generationOf(chunk.macroIdx, chunk.lod),
-                                     chunk.contentRevision, contentRevision(chunk.key))) {
+                                     chunk.contentRevision, contentRevision(chunk.key, sampled))) {
                 if (chunk.match.evicts()) ++m_stats.evictionsWithheld;
+                if (chunk.match.refresh) ++m_stats.refreshDeferred;
                 ++m_stats.estimateDiscardedChunks;
+                if (traceDecisions()) {
+                    traceMesh("estimateReject", chunk.key, chunk.contentRevision);
+                    traceMesh("estimateCurrent", chunk.key, contentRevision(chunk.key));
+                }
                 continue;
             }
 
             chunk.cells    = std::min(m_hostCells[i], m_config.maxCellsPerChunk);
             chunk.vertices = m_hostVertices[i];
             if (chunk.vertices) {
-                if (chunk.match.evicts()) evictOne(chunk.match);
                 chunk.pending = m_ping->appendMesh(chunk.macroIdx, chunk.lod, chunk.vertices);
-                if (!chunk.pending.valid()) ++m_stats.allocFailures;
+                if (!chunk.pending.valid()) {
+                    ++m_stats.allocFailures;
+                    if (chunk.match.evicts()) ++m_stats.evictionsWithheld;
+                }
             }
             if (keep != i) m_batch[keep] = chunk;
             ++keep;
@@ -1779,10 +2132,16 @@ namespace compute::svo {
             // turned into a hole. Leave the record alone and let the next frame ask again.
             if (!published.valid() && chunk.vertices != 0) {
                 noteJournal(chunk.key, [](BakeJournalEntry& e) { ++e.withheld; });
+                if (chunk.match.refresh) ++m_stats.refreshDeferred;
                 ++m_stats.publishesWithheld;
                 continue;
             }
 
+            if (published.valid()) m_emptyPairs.erase(chunk.key);
+            if (chunk.match.evicts() && published.valid()) evictOne(chunk.match);
+            if (chunk.match.refresh) ++m_stats.refreshed;
+            if (wave41Tracing() && (chunk.match.refresh || published.valid()))
+                traceMesh(chunk.match.refresh ? "publish" : "add", chunk.key, chunk.contentRevision);
             if (chunk.contentRevision) m_bakedRevisions[chunk.key] = chunk.contentRevision;
             else m_bakedRevisions.erase(chunk.key);
             it->second.lodMask |= bit;
@@ -1803,13 +2162,45 @@ namespace compute::svo {
             m_resolution->publish(m_publishing[macroIdx], m_released);
 
             for (const render::ReleasedRun& stale : m_released) {
-                if (m_ping->handleOf(stale.macroIdx, stale.lod) == stale.run.storageTag) continue;
+                const auto& replacement = m_publishing.at(macroIdx).lod[stale.lod];
+                if (replacement.valid() && replacement.storageTag == stale.run.storageTag) continue;
                 m_ping->releaseRun(stale.macroIdx, stale.lod, stale.run.storageTag);
             }
 
             if (m_resolution->find(macroIdx)) ++m_stats.chunksBaked;
             else                              ++m_stats.chunksEmpty;
         }
+    }
+
+    void VirtualGeometryManager::reconcileMeshPressure() {
+        // The governor already made a fine-first capacity decision. Rebuild
+        // the nested cubes as a partition before the next phase 1, so a
+        // missing fine root always has a coarser enclosing request. Never
+        // render a whole parent over a subset of its children.
+        auto floor = std::max(m_minimumLod, m_pendingMinimum);
+        if (adaptiveTraversal()) {
+            // The allocator can also saturate without triggering a sweep.
+            // Back off only for sustained, uncovered Vista demand.
+            const bool starved = m_frame.stats().bound == MatchBound::Supply &&
+                m_vistaRender.stats().holes && m_frame.batch().empty();
+            m_starvedFrames = starved ? m_starvedFrames+1 : 0;
+            if (m_starvedFrames >= 8) {
+                for (auto l=floor+1; l<SVO_MAX_LODS; ++l)
+                    if (bakeableAt(l) && coarseAt(l)) { floor=l; break; }
+                m_starvedFrames = 0;
+            } else if (!m_pendingMinimum && floor && m_adaptive.recoverFloor()) {
+                for (auto l=floor; l-- > 0;)
+                    if (bakeableAt(l)) { floor=l; break; }
+            }
+        } else if (!m_pendingMinimum && floor && m_ping &&
+            uint64_t(m_ping->liveVertices()) * 2 < m_ping->capacityVertices()) floor = 0;
+        m_pendingMinimum = 0;
+        if (floor == m_minimumLod) return;
+        m_minimumLod = floor;
+        m_vistaRender.clear();
+        m_vista.setLiveLodMask(m_liveLodMask & (~0u << floor));
+        if (m_hasViewer) m_vista.update(m_viewerX, m_viewerY, m_viewerZ);
+        LOG_INFO("[VirtualGeometry] Camera mesh coverage floor L{} after capacity reconciliation", floor);
     }
 
     void VirtualGeometryManager::update() {
@@ -1827,6 +2218,8 @@ namespace compute::svo {
         m_batchOutcome.clear();
 
         ++m_stats.updateTicks;
+        const auto previousChecks = m_stats.refreshSlotChecks;
+        const auto previousDeferred = m_stats.refreshDeferred;
 
         const auto tickStart = std::chrono::steady_clock::now();
 
@@ -1845,6 +2238,13 @@ namespace compute::svo {
                 return;
             }
         }
+        reconcileMeshPressure();
+        if (adaptiveTraversal()) {
+            const auto& w=m_svo->getWorldConfig();
+            const auto pitch=w.getVoxelSizeX();
+            selectAdaptiveSplits((m_viewerX-w.worldMin.x)/pitch,(m_viewerY-w.worldMin.y)/pitch,
+                                 (m_viewerZ-w.worldMin.z)/pitch);
+        }
         m_ping->beginFrame();
         if (m_estimateInFlight) {
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Phase 4: finish estimate");
@@ -1861,6 +2261,20 @@ namespace compute::svo {
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Phase 1: build queues");
             buildNeeded();
             m_frame.phase1(m_needed, *this);
+            if (traceDecisions()) {
+                // Include dormant dirty runs and measured-empty pages even
+                // when the camera does not request them. Diagnostic only.
+                std::vector<ResidentPageView> resident;
+                collectResidentPages(resident);
+                for (const auto& r : resident)
+                    if (needsRefresh(r.key)) traceMesh("dirty", r.key, contentRevision(r.key));
+                for (auto k : m_emptyPairs)
+                    if (needsRefresh(k)) traceMesh("dirty", k, contentRevision(k));
+                for (const auto& c : m_frame.refreshes())
+                    traceMesh("dirtyNeed", c.key, contentRevision(c.key));
+                for (const auto& c : m_needed) traceMesh("need", c.key, 0);
+                for (const auto& c : m_frame.additions()) traceMesh("request", c.key, 0);
+            }
         }
         m_stats.phase1CpuMicros = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1870,7 +2284,21 @@ namespace compute::svo {
         {
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Phase 2: zip the batch");
             collectFreeSlots();
-            m_frame.phase2(m_freeSlots, m_config.maxChunksPerBatch);
+            VoxelChunkKey tip;
+            const auto* provider = m_pager ? m_pager->provider() : nullptr;
+            const auto focus = provider && provider->terrain().previewFocus(tip)
+                ? makePageKey(tip.x, tip.y, tip.z, 0) : kInvalidPageKey;
+            uint32_t grouped = m_pages ? 0u : UINT32_MAX;
+            if (focus != kInvalidPageKey)
+                for (uint32_t l=0; l<SVO_MAX_LODS; ++l)
+                    if (coarseAt(l)) grouped |= 1u << l;
+            // One camera admission is a logical mesh. The density adapter
+            // separately acquires the format-specific border dependencies.
+            const auto admissions = adaptiveTraversal()
+                ? std::min(m_config.maxChunksPerBatch, kCameraAdmissionsPerFrame)
+                : m_config.maxChunksPerBatch;
+            m_frame.phase2(m_freeSlots, admissions, requestCapacity(), focus, grouped,
+                           m_pages ? kRefreshesPerFrame : SIZE_MAX, adaptiveTraversal() ? &m_selected : nullptr);
             buildDensityNeeded();
         }
         m_stats.phase2CpuMicros = static_cast<uint64_t>(
@@ -1898,9 +2326,13 @@ namespace compute::svo {
         const VirtualGeometryFrameStats& frame = m_frame.stats();
         m_stats.neededChunks = frame.neededChunks;
         m_stats.additions    = frame.additions;
+        m_stats.refreshes    = frame.refreshes;
         m_stats.evictions    = frame.evictions;
         m_stats.matched      = frame.matched;
         m_stats.bound        = frame.bound;
+        if (previousChecks != m_stats.refreshSlotChecks || previousDeferred != m_stats.refreshDeferred)
+            tracePage("refreshStats", {}, static_cast<uint32_t>(m_stats.refreshSlotChecks - previousChecks),
+                      m_stats.refreshDeferred - previousDeferred);
 
         m_stats.updateCpuMicros = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(

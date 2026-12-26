@@ -49,6 +49,7 @@ namespace compute::render {
         // Last visibility feedback epoch. Publication, invalidation and building
         // draw lists do not imply camera visibility.
         uint64_t lastUsedTick = 0;
+        uint64_t selectedAt[svo::SVO_MAX_LODS]{};
 
         bool hasGeometry() const {
             for (const auto& run : lod) if (run.valid()) return true;
@@ -129,6 +130,9 @@ namespace compute::render {
 
         size_t knownEmptyChunks() const { return m_emptyChunks.size(); }
 
+        uint64_t selectionTick() const { return m_visibilityEpoch; }
+        void beginSelection() { ++m_visibilityEpoch; m_visibleChunks.clear(); }
+        void selectRun(uint32_t macro, uint32_t lod);
         void setVisibleChunks(const uint32_t* macroIds, uint32_t count);
         size_t visibleChunkCount() const { return m_visibleChunks.size(); }
 
@@ -207,7 +211,8 @@ namespace compute::render {
         // breached -- see compute::memory::planMeshBudget.
         memory::MeshBudgetPlan enforceBudget(float camVoxX, float camVoxY, float camVoxZ,
                                              const memory::MeshBudgetCeiling& ceiling,
-                                             std::vector<ReleasedRun>& released);
+                                             std::vector<ReleasedRun>& released,
+                                               const std::unordered_set<uint64_t>* demand = nullptr);
 
         uint64_t visibilityEpoch() const { return m_visibilityEpoch; }
 

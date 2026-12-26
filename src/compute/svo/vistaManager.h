@@ -100,6 +100,7 @@ namespace compute::svo {
         void setOccupancy(OccupancyFn fn) { m_occupied = std::move(fn); invalidate(); }
 
         void setProvider(const VoxelDataProvider* provider);
+        static bool storedOccupancy(const VoxelDataProvider*, uint32_t lod, int x, int y, int z);
         void invalidate() { m_dirty = true; }
         void resetCoverage() {
             setProvider(nullptr);

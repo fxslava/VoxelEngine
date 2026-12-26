@@ -1,0 +1,104 @@
+#pragma once
+#include "voxelDataProvider.h"
+#include <vector>
+#include <mutex>
+#include <array>
+#include <cfloat>
+#include <cmath>
+#include <algorithm>
+namespace compute::svo {
+enum class TerrainKind : uint32_t { Height, Voxel };
+enum class TerrainOp : uint32_t { Union, Subtract, Intersect, Masked };
+constexpr float TerrainHole = -FLT_MAX;
+constexpr unsigned TerrainMaxLayers = 16;
+struct TerrainDesc {
+    uint64_t layer = 0;
+    VoxelChunkKey key{}; // Height identity uses x,z,lod and layer. y is first covered cell.
+    int32_t lastY = 0; // inclusive, equal to key.y for voxel
+    int32_t order = 0;
+    TerrainKind kind = TerrainKind::Height;
+    TerrainOp op = TerrainOp::Union;
+    float bottom = 0, minimum = 0, maximum = 0; // world Y. bottom is support, never an internal clip
+    bool partial = false; // a child has holes even if this filtered page has no missing samples
+};
+// 1024 float32 world heights in XZ order, TerrainHole is outside support.
+// Voxel = 32768 density bytes XZY, then 32768 mask bytes (0 absent, 255 present).
+struct TerrainPage { TerrainDesc desc; std::vector<uint8_t> bytes; };
+using TerrainStack = std::vector<std::shared_ptr<const TerrainPage>>;
+struct TerrainStats {
+    uint64_t previewBytes=0, peakPreviewBytes=0; // latest private stroke view, separate from read cache
+    uint64_t ramBytes=0, peakBytes=0, metadataBytes=0, diskBytes=0, reads=0, writes=0,
+             evictions=0, queueDepth=0, peakQueue=0, errors=0, pages=0;
+};
+// Closed world-space bounds, in metres. Clipped separately at every cascade.
+struct TerrainBounds {
+    std::array<double,3> low, high;
+};
+class TerrainStore {
+public:
+    TerrainStore();
+    ~TerrainStore();
+    bool open(const std::filesystem::path& directory, size_t cacheBytes=16<<20, size_t queue=64);
+    void close();
+    bool bindGrid(VoxelEditGrid);
+    VoxelEditGrid grid() const;
+    bool saveTo(const std::filesystem::path& directory, uint64_t expected=UINT64_MAX);
+    // Orders a backend's final revision check + packet install against
+    // index swaps. No journal I/O, estimate waits or fence waits under this lock.
+    std::unique_lock<std::mutex> holdPublication() const;
+    uint64_t generation() const;
+    uint64_t viewGeneration() const; // includes previews and withdrawals, never a save token
+    bool previewFocus(VoxelChunkKey&) const; // advisory ordering of dirty work only
+    bool invalidateWorld(const TerrainBounds&); // logical changes only, no reads or grants
+    // A renderer can retain one immutable preview while a packet executes.
+    // The frame expires on commit, withdrawal or replacement of the stroke.
+    struct PreviewFrame;
+    std::shared_ptr<const PreviewFrame> capturePreview() const;
+    uint64_t revision(VoxelChunkKey, const PreviewFrame* frame=nullptr) const; // local, includes removal
+    bool occupied(VoxelChunkKey) const;
+    // Includes positive sample owners, excludes only proven uniform interiors.
+    bool mayCross(VoxelChunkKey) const;
+    VoxelRead read(VoxelChunkKey, TerrainStack& out, bool wait=false) const;
+    // Blocking, only on authoring worker. Height ignores y in lookup.
+    VoxelRead lookup(uint64_t layer, TerrainKind, VoxelChunkKey, TerrainPage& out) const;
+    TerrainStats stats() const;
+    class Transaction {
+    public:
+        ~Transaction(); // abort if not committed
+        bool put(const TerrainPage&);
+        bool erase(const TerrainDesc&);
+        bool eraseLayer(uint64_t layer);
+        VoxelRead lookup(uint64_t layer, TerrainKind, VoxelChunkKey, TerrainPage& out) const; // read own writes
+        // Publish the current uncommitted tail. Destruction withdraws every preview.
+        bool preview(uint64_t* outRevision=nullptr, const TerrainBounds* samples=nullptr,
+                     const VoxelChunkKey* focus=nullptr);
+        bool commit();
+    private:
+        friend class TerrainStore;
+        struct State;
+        std::unique_ptr<State> s;
+        Transaction();
+    };
+    std::unique_ptr<Transaction> begin(uint64_t expected=UINT64_MAX);
+    // Put-only editor transaction. Hold one immutable page per touched identity
+    // and append only the final version to the journal. Abort on exhaustion.
+    static constexpr size_t strokeCapacity=32u<<20;
+    std::unique_ptr<Transaction> beginInteractive();
+    bool undo();
+    bool redo();
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m;
+};
+inline uint8_t terrainBlend(uint8_t a, uint8_t b, TerrainOp op) {
+    switch(op) {
+    case TerrainOp::Union: return (std::max)(a,b);
+    case TerrainOp::Subtract: return (std::min)(a,uint8_t(b>=254 ? 0 : 254-b));
+    case TerrainOp::Intersect: return (std::min)(a,b);
+    default: return b;
+    }
+}
+inline uint8_t terrainHeight(float h, float y, float step) {
+    return uint8_t(std::clamp(127.5f - (y-h)/(2.f*step)*127.f,0.f,255.f));
+}
+} // namespace compute::svo

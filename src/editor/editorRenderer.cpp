@@ -1,7 +1,6 @@
+#include "compute/svo/wave41Trace.h"
 #include "editor/editorRenderer.h"
-#ifdef VOXEL_DX12_ONLY
 #include "renderer/frameCapture.h"
-#endif
 
 #include "renderer/passes/hybridPipeline.h"
 
@@ -247,6 +246,14 @@ namespace editor {
     void EditorRenderer::beginFrame() {
         ImGui_ImplDX12_NewFrame();
         ImGui_ImplWin32_NewFrame();
+        if (replay) {
+            // Deterministic validation input stays inside this editor instance.
+            auto& io=ImGui::GetIO();
+            io.ClearEventsQueue();
+            io.AddMousePosEvent(replayPoint.x,replayPoint.y);
+            io.AddMouseButtonEvent(0,replayDown);
+            replay=false;
+        }
         ImGui::NewFrame();
     }
 
@@ -351,11 +358,11 @@ namespace editor {
 
         // Before close(), because ResolveQueryData is a command like any other.
         gpuProfiler.endFrame(nativeList);
-#ifdef VOXEL_DX12_ONLY
-        renderer::FrameCapture capture;
-        if (!capturePath.empty())
+        renderer::FrameCapture capture, uiCapture;
+        if (!capturePath.empty()) {
             capture.record(device, frameList, sceneTarget, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-#endif
+            uiCapture.record(device,frameList,backBuffers[frameIndex],D3D12_RESOURCE_STATE_PRESENT);
+        }
 
         frameList.close();
 
@@ -374,20 +381,21 @@ namespace editor {
         }
 
         rtManager.endFrame();
-#ifdef VOXEL_DX12_ONLY
         if (!capturePath.empty()) {
             capture.save(device, capturePath);
+            uiCapture.save(device, capturePath + ".ui.png");
             capturePath.clear();
         }
-#endif
 
         {
             PROFILE_CPU_LANE(core::ProfileLane::Render, "Present");
+            compute::svo::tracePage("presentBegin");
             if (!device.present()) {
                 deviceLost = true;
                 return false;
             }
         }
+        compute::svo::tracePage("present");
         return true;
     }
 

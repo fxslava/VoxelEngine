@@ -1,0 +1,115 @@
+[
+  {
+    "op": "import",
+    "path": "plane.r32",
+    "replace": true,
+    "x": -2048,
+    "z": -1024,
+    "extentX": 4095,
+    "extentZ": 2047,
+    "scale": 1,
+    "width": 2,
+    "height": 2
+  },
+  {
+    "op": "height",
+    "dabs": [
+      {
+        "center": [
+          0,
+          16,
+          0
+        ],
+        "radius": 2200,
+        "hardness": 1,
+        "square": true,
+        "tool": "raise",
+        "strength": 2
+      }
+    ]
+  },
+  {
+    "op": "ray",
+    "origin": [
+      0,
+      30,
+      0
+    ],
+    "direction": [
+      0,
+      -1,
+      0
+    ],
+    "min": 11.97,
+    "max": 12.03
+  },
+  {
+    "op": "voxel",
+    "dabs": [
+      {
+        "center": [
+          0,
+          16,
+          0
+        ],
+        "radius": 2200,
+        "hardness": 1,
+        "square": true,
+        "tool": "flatten",
+        "reference": 12,
+        "strength": 1
+      }
+    ]
+  },
+  {
+    "op": "ray",
+    "origin": [
+      0,
+      30,
+      0
+    ],
+    "direction": [
+      0,
+      -1,
+      0
+    ],
+    "min": 17.97,
+    "max": 18.03
+  },
+  {
+    "op": "undo"
+  },
+  {
+    "op": "ray",
+    "origin": [
+      0,
+      30,
+      0
+    ],
+    "direction": [
+      0,
+      -1,
+      0
+    ],
+    "min": 11.97,
+    "max": 12.03
+  },
+  {
+    "op": "redo"
+  },
+  {
+    "op": "ray",
+    "origin": [
+      0,
+      30,
+      0
+    ],
+    "direction": [
+      0,
+      -1,
+      0
+    ],
+    "min": 17.97,
+    "max": 18.03
+  }
+]

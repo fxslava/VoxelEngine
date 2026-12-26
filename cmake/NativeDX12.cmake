@@ -11,14 +11,17 @@ set_target_properties(EditorApp PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_editor_d
 set(_native_renderer ${SOURCE_RENDERER_CORE} ${SOURCE_RENDERER_GRAPH}
                      ${SOURCE_RENDERER_PASSES})
 list(REMOVE_ITEM _native_renderer
-    src/renderer/passes/worldPosProbePass.cpp
-    src/renderer/passes/pageIdFeedbackPass.cpp)
+    src/renderer/passes/worldPosProbePass.cpp)
 file(GLOB _native_compute CONFIGURE_DEPENDS RELATIVE "${CMAKE_SOURCE_DIR}" src/dxcompute/*.cpp)
-list(REMOVE_ITEM _native_compute src/dxcompute/offlineBake.cpp src/dxcompute/authoring.cpp src/dxcompute/density.cpp src/dxcompute/rawLayer.cpp)
+list(REMOVE_ITEM _native_compute src/dxcompute/terrainSampler.cpp src/dxcompute/offlineBake.cpp src/dxcompute/authoring.cpp src/dxcompute/density.cpp src/dxcompute/rawLayer.cpp)
 add_library(voxel_dx12_shared STATIC
     src/editor/editorCamera.cpp
     src/editor/cameraState.cpp
     src/compute/svo/voxelDataProvider.cpp
+    src/compute/svo/terrainStore.cpp
+    src/compute/svo/terrainImport.cpp
+    src/compute/svo/terrainVoxel.cpp
+    src/compute/svo/terrainHeight.cpp
     src/compute/svo/vistaManager.cpp
     src/compute/svo/rockModifier.cpp
     src/compute/svo/sectorSpace.cpp
@@ -35,6 +38,8 @@ target_link_libraries(voxel_dx12_shared PUBLIC engine_core)
 target_compile_definitions(voxel_dx12_shared PUBLIC VOXEL_DX12_ONLY)
 
 add_library(voxel_dx12_density STATIC
+    src/dxcompute/terrainSampler.cpp
+    src/compute/svo/terrainDispatch.cpp
     src/dxcompute/authoring.cpp
     src/dxcompute/offlineBake.cpp
     src/compute/streaming/portableVoxelDecoder.cpp
@@ -64,10 +69,19 @@ enable_language(RC)
 configure_file(src/editor/ISOLITH.rc.in ISOLITH.rc @ONLY)
 set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/ISOLITH.rc" PROPERTY
     OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/branding/ISOLITH.ico")
+target_sources(EditorApp PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/ISOLITH.rc")
 add_executable(EditorDx12 WIN32 ${_native_compute} ${_native_renderer} ${EDITOR_SOURCES}
     "${CMAKE_CURRENT_BINARY_DIR}/ISOLITH.rc" src/editor/ISOLITH.manifest
     src/renderer/frameCapture.cpp src/editor/dx12EditorWorld.cpp)
 target_link_options(EditorDx12 PRIVATE /ENTRY:wmainCRTStartup)
+# Emit matching link symbols for both launcher configurations and the
+# stand-alone native editor, including when CUDA targets are disabled.
+if(MSVC)
+    foreach(target EditorApp EditorDx12)
+        target_compile_options(${target} PRIVATE $<$<CONFIG:Release>:/Zi>)
+        target_link_options(${target} PRIVATE $<$<CONFIG:Release>:/DEBUG /OPT:REF /OPT:ICF>)
+    endforeach()
+endif()
 target_compile_definitions(EditorDx12 PRIVATE ENGINE_EDITOR)
 engine_target_defaults(EditorDx12)
 target_include_directories(EditorDx12 PRIVATE ${cgltf_SOURCE_DIR} ${stb_SOURCE_DIR})
@@ -89,6 +103,11 @@ add_dependencies(EditorApp EditorDx12 deploy_hlsl_EditorApp)
 
 # Host contracts shared with CUDA. These tests run without any CUDA installation.
 add_executable(NativeVoxelTests
+    tests/suites/test_terrain_contract.cpp
+    tests/suites/test_terrain_height.cpp
+    tests/suites/test_terrain_voxel.cpp
+    tests/suites/test_terrain_import.cpp
+    tests/suites/test_terrain_store.cpp
     tests/dxcompute/editorScene.cpp
     tests/suites/test_dx12_residency.cpp
     tests/suites/test_voxel_data_provider.cpp
@@ -125,6 +144,8 @@ set_target_properties(MeshGpuTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_gpu_t
 add_custom_target(deploy_gpu_test_shaders
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_gpu_test_dir}/shaders"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_SOURCE_DIR}/src/shaders/terrainHeight.hlsl"
+        "${CMAKE_SOURCE_DIR}/src/shaders/terrainBrush.hlsl"
         "${CMAKE_SOURCE_DIR}/src/shaders/computeDensity.hlsl"
         "${CMAKE_SOURCE_DIR}/src/shaders/computeMesh.hlsl"
         "${CMAKE_SOURCE_DIR}/src/shaders/mcCases.hlsli"
@@ -145,3 +166,10 @@ add_custom_target(VoxelTests)
 add_dependencies(VoxelTests NativeVoxelTests MeshGpuTests NativeDensityTest)
 add_custom_target(VoxelRelease)
 add_dependencies(VoxelRelease VoxelTests EditorApp)
+
+add_executable(NativeTerrainIsolation tests/suites/test_terrain_isolation.cpp)
+target_link_libraries(NativeTerrainIsolation PRIVATE voxel_dx12_density)
+set_target_properties(NativeTerrainIsolation PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_gpu_test_dir}")
+add_dependencies(NativeTerrainIsolation deploy_gpu_test_shaders)
+add_test(NAME NativeTerrainIsolation COMMAND NativeTerrainIsolation)
+add_dependencies(VoxelTests NativeTerrainIsolation)

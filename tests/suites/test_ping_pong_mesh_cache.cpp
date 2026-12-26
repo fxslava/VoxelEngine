@@ -595,3 +595,84 @@ TEST_F(PingPongMeshCacheTest, ReleasingAStaleRunCannotRetireTheMeshThatTookItsSl
     EXPECT_TRUE(cache.resolveRun(cache.publishedRun(pendingB, kCoordB, 0)).valid());
     EXPECT_TRUE(cache.validate());
 }
+
+TEST_F(PingPongMeshCacheTest, RefusedRefreshCannotPublishThePreviousRunAsCurrent) {
+    if (!bringUp()) GTEST_SKIP() << "CUDA interop unavailable";
+    const auto count = cache.capacityVertices()/2 + 1;
+    cache.beginFrame();
+    const auto initial = bakePending(10,0,count,1);
+    ASSERT_TRUE(initial.valid());
+    // Fill the rest so a one-vertex growth really cannot fit even after
+    // reclaiming the original. Same-size replacements now fit exactly.
+    const auto neighbor = bake(11,0,cache.capacityVertices()-count,4);
+    ASSERT_NE(neighbor,kInvalidMeshHandle);
+    ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted,2u);
+    auto live = cache.publishedRun(initial,10,0);
+    ASSERT_TRUE(live.valid());
+
+    cache.beginFrame();
+    const auto refused = bakePending(10,0,count+1,2);
+    ASSERT_EQ(refused.handle,initial.handle);
+    ASSERT_EQ(cache.promoteScratch(stream).meshesRefused,1u);
+    EXPECT_FALSE(cache.publishedRun(refused,10,0).valid());
+    EXPECT_TRUE(cache.resolveRun(live).valid());
+    auto sameSize = refused;
+    sameSize.vertexCount=count;
+    EXPECT_FALSE(cache.publishedRun(sameSize,10,0).valid());
+    expectMeshOnDevice(initial.handle,1,count);
+    expectMeshOnDevice(neighbor,4,cache.capacityVertices()-count);
+
+    for (unsigned size : {96u, 240u, 72u}) {
+        cache.beginFrame();
+        const auto update = bakePending(10,0,size,3);
+        ASSERT_EQ(update.handle,initial.handle);
+        ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted,1u);
+        cache.compactAndSwap(stream);
+        ASSERT_TRUE(cache.publishedRun(update,10,0).valid());
+        EXPECT_FALSE(cache.publishedRun(initial,10,0).valid());
+        expectMeshOnDevice(initial.handle,3,size);
+        EXPECT_TRUE(cache.validate());
+    }
+}
+
+TEST_F(PingPongMeshCacheTest, FullPoolReplacesInPlaceAndUsesShrinkCreditAcrossTheBatch) {
+    if (!bringUp()) GTEST_SKIP() << "CUDA interop unavailable";
+    const auto capacity = cache.capacityVertices();
+    cache.beginFrame();
+    const auto a = bakePending(1,0,300,1);
+    const auto b = bakePending(2,0,500,2);
+    const auto c = bakePending(3,0,capacity-800,3);
+    ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted,3u);
+
+    cache.beginFrame();
+    const auto equal = bakePending(1,0,300,4);
+    ASSERT_EQ(equal.handle,a.handle);
+    ASSERT_EQ(cache.promoteScratch(stream).meshesPromoted,1u);
+    EXPECT_FALSE(cache.publishedRun(a,1,0).valid());
+    EXPECT_TRUE(cache.publishedRun(equal,1,0).valid());
+    expectMeshOnDevice(a.handle,4,300);
+
+    cache.beginFrame();
+    const auto impossible = bakePending(4,0,301,5);
+    const auto grow = bakePending(1,0,600,6);
+    const auto shrink = bakePending(2,0,200,7);
+    ASSERT_TRUE(impossible.valid());
+    ASSERT_EQ(grow.handle,a.handle);
+    ASSERT_EQ(shrink.handle,b.handle);
+    const auto result = cache.promoteScratch(stream);
+    EXPECT_EQ(result.meshesRefused,1u);
+    EXPECT_EQ(result.meshesPromoted,2u);
+    EXPECT_EQ(result.verticesCopied,800u);
+    EXPECT_EQ(cache.handleOf(4,0),kInvalidMeshHandle);
+    EXPECT_EQ(cache.liveVertices(),capacity);
+    EXPECT_EQ(cache.activeHead(),capacity);
+    EXPECT_TRUE(cache.validate());
+    expectMeshOnDevice(a.handle,6,600);
+    expectMeshOnDevice(b.handle,7,200);
+    expectMeshOnDevice(c.handle,3,capacity-800);
+    ASSERT_TRUE(cache.compactAndSwap(stream));
+    expectMeshOnDevice(a.handle,6,600);
+    expectMeshOnDevice(b.handle,7,200);
+    expectMeshOnDevice(c.handle,3,capacity-800);
+    EXPECT_TRUE(cache.validate());
+}

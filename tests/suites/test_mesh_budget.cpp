@@ -484,3 +484,45 @@ TEST(MeshBudgetVisibility, NoVisibilitySignalStillMeetsTheBudget) {
     EXPECT_LE(plan.verticesAfter, budget);
     EXPECT_EQ(plan.visibleEvictions, 0u) << "nothing was marked visible, so nothing can be";
 }
+
+TEST(MeshBudgetCapacity, AdaptiveUsesCameraDemandCoverTemperatureAndBytes) {
+    auto hot = makeChunk(1,100.f,true,false,false);
+    auto cold = makeChunk(2,100.f,true,false,false);
+    hot.demanded = cold.demanded = 1;
+    hot.lastUsedTick=100;
+    cold.lastUsedTick=2;
+    hot.covered=1;
+    auto ceiling=ceilingOf(7700);
+    ceiling.adaptive=true;
+    auto droppedFirst=[&] {
+        const auto plan=planMeshBudget({cold,hot},ceiling);
+        EXPECT_TRUE(plan.withinBudget);
+        return plan.drops.at(0).macroIdx;
+    };
+    EXPECT_EQ(droppedFirst(),1u); // last cover outranks even recent use
+    cold.covered=1;
+    EXPECT_EQ(droppedFirst(),2u);
+    cold.lastUsedTick=100;
+    cold.distance=120.f;
+    EXPECT_EQ(droppedFirst(),2u);
+    hot.lodVertices[0]=15400;
+    EXPECT_EQ(droppedFirst(),1u);
+    cold.demanded=0;
+    EXPECT_EQ(droppedFirst(),2u);
+}
+
+TEST(MeshBudgetCapacity, SameCeilingAdaptiveReclaimsOneCostlyRunInsteadOfTwo) {
+    auto expensive = makeChunk(1,90.f,true,false,false);
+    auto cheapA = makeChunk(2,100.f,true,false,false);
+    auto cheapB = makeChunk(3,110.f,true,false,false);
+    expensive.lodVertices[0]=15400;
+    auto cap=ceilingOf(15400);
+    auto before=planMeshBudget({cheapA,cheapB,expensive},cap);
+    cap.adaptive=true;
+    auto after=planMeshBudget({cheapA,cheapB,expensive},cap);
+    EXPECT_EQ(before.verticesFreed,after.verticesFreed);
+    EXPECT_EQ(before.drops.size(),2u);
+    EXPECT_EQ(after.drops.size(),1u);
+    EXPECT_EQ(after.drops.at(0).macroIdx,1u);
+    EXPECT_LT(1.f/90.f,1.f/100.f+1.f/110.f);
+}

@@ -1,0 +1,400 @@
+#include "compute/svo/terrainAuthoring.h"
+#include "compute/svo/terrainTiming.h"
+#include <cstdio>
+#include <cstring>
+#include <set>
+#ifdef _WIN32
+#include <process.h>
+#endif
+#include <tuple>
+
+namespace compute::svo {
+namespace {
+constexpr int N=32*32*32;
+using Tx=TerrainStore::Transaction;
+using Coord=std::array<int,3>;
+using Brick=std::array<uint8_t,N>;
+bool validGrid(const VoxelEditGrid& g) {
+    return g.x && g.y && g.z && g.x<=65536 && g.y<=65536 && g.z<=65536 &&
+        std::isfinite(g.originX) && std::isfinite(g.originY) && std::isfinite(g.originZ) &&
+        std::isfinite(g.pitch) && g.pitch>0;
+}
+int indexOf(int x,int y,int z) { return x+32*z+1024*y; }
+VoxelChunkKey keyOf(Coord p,unsigned lod=0) { return {lod,p[0],p[1],p[2]}; }
+Coord parent(Coord p) { return {p[0]/2,p[1]/2,p[2]/2}; }
+
+// Fixed private read window. No cache miss is interpreted as air.
+struct Samples {
+    const TerrainSampler& gpu;
+    struct Slot { VoxelChunkKey key{}; uint64_t age=0; Brick data; };
+    std::unique_ptr<Slot[]> slots{new Slot[8]};
+    uint64_t tick=0;
+    const uint8_t* load(VoxelChunkKey k) {
+        auto* oldest=slots.get();
+        for(int i=0;i<8;++i) {
+            auto& s=slots[i];
+            if(s.age && s.key==k) { s.age=++tick; return s.data.data(); }
+            if(s.age<oldest->age) oldest=&s;
+        }
+        oldest->age=0;
+        if(!gpu(k,oldest->data.data())) return nullptr;
+        oldest->key=k;
+        oldest->age=++tick;
+        return oldest->data.data();
+    }
+};
+
+struct Vec {
+    double x,y,z;
+    Vec operator+(Vec b) const { return {x+b.x,y+b.y,z+b.z}; }
+    Vec operator-(Vec b) const { return {x-b.x,y-b.y,z-b.z}; }
+    Vec operator*(double k) const { return {x*k,y*k,z*k}; }
+    double dot(Vec b) const { return x*b.x+y*b.y+z*b.z; }
+    Vec cross(Vec b) const { return {y*b.z-z*b.y,z*b.x-x*b.z,x*b.y-y*b.x}; }
+    TerrainPoint point() const { return {float(x),float(y),float(z)}; }
+};
+Vec vec(TerrainPoint p) { return {p.x,p.y,p.z}; }
+struct uint2 { unsigned x,y; constexpr uint2(unsigned a,unsigned b):x(a),y(b){} };
+#include "shaders/mcCases.hlsli"
+constexpr Vec corners[]={{0,0,0},{1,0,0},{1,0,1},{0,0,1},{0,1,0},{1,1,0},{1,1,1},{0,1,1}};
+constexpr uint2 ends[]={{0,1},{1,2},{2,3},{3,0},{4,5},{5,6},{6,7},{7,4},{0,4},{1,5},{2,6},{3,7}};
+
+bool intersect(Vec origin,Vec dir,Vec a,Vec b,Vec c,double lo,double& hi,Vec& normal) {
+    Vec e=b-a, f=c-a, p=dir.cross(f), delta=origin-a;
+    double det=e.dot(p);
+    if(std::abs(det)<1e-12) return false;
+    double u=delta.dot(p)/det;
+    auto q=delta.cross(e);
+    double v=dir.dot(q)/det,t=f.dot(q)/det;
+    if(u< -1e-8 || v< -1e-8 || u+v>1+1e-8 || t<lo-1e-8 || t>hi+1e-8) return false;
+    hi=std::clamp(t,lo,hi);
+    Vec n=e.cross(f);
+    normal=n*(1/std::sqrt(n.dot(n)));
+    return true;
+}
+
+bool overlay(Tx& tx,const TerrainStroke& stroke,VoxelChunkKey k,TerrainPage& out) {
+    auto state=tx.lookup(stroke.layer,TerrainKind::Voxel,k,out);
+    if(state==VoxelRead::Ready)
+        return out.desc.op==TerrainOp::Masked && out.desc.order==stroke.order && out.bytes.size()==2*N;
+    if(state!=VoxelRead::Missing) return false;
+    out.desc={stroke.layer,k,k.y,stroke.order,TerrainKind::Voxel,TerrainOp::Masked};
+    out.bytes.assign(2*N,0);
+    return true;
+}
+
+// The device supplies committed composition. The private overlay supplies the
+// latest values from earlier dabs in this same uncommitted stroke.
+bool resolve(Samples& input,Tx& tx,const TerrainStroke& stroke,VoxelChunkKey k,
+             TerrainPage& page,Brick& values) {
+    const auto* src=input.load(k);
+    if(!src || !overlay(tx,stroke,k,page)) return false;
+    for(int i=0;i<N;++i) values[i]=page.bytes[i+N]?page.bytes[i]:src[i];
+    return true;
+}
+
+// Rebuild the touched octants only, averaging the eight actual child values.
+// A single marked sample activates its parent mask, never an entire octant.
+bool filter(Samples& samples,Tx& tx,const TerrainStroke& stroke,std::set<Coord> dirty,TerrainProgress& progress) {
+    TerrainPage out,child;
+    auto values=std::make_unique<Brick>();
+    for(unsigned lod=1;lod<=10;++lod) {
+        std::set<Coord> next;
+        for(auto c:dirty) next.insert(parent(c));
+        for(auto p:next) {
+            if(progress.cancel.load() || !overlay(tx,stroke,keyOf(p,lod),out)) return false;
+            for(int j=0;j<8;++j) {
+                Coord c{2*p[0]+(j&1),2*p[1]+((j>>1)&1),2*p[2]+(j>>2)};
+                if(!dirty.count(c)) continue;
+                if(!resolve(samples,tx,stroke,keyOf(c,lod-1),child,*values)) return false;
+                int base=16*indexOf(c[0]&1,c[1]&1,c[2]&1);
+                for(int y=0;y<16;++y) for(int z=0;z<16;++z) for(int x=0;x<16;++x) {
+                    int i=indexOf(x,y,z),sum=0,mask=0;
+                    for(int offset:{0,1,32,33,1024,1025,1056,1057}) {
+                        sum+=(*values)[2*i+offset];
+                        mask|=child.bytes[N+2*i+offset];
+                    }
+                    out.bytes[i+base]=uint8_t((sum+4)/8);
+                    out.bytes[N+i+base]=uint8_t(mask);
+                }
+            }
+            if(!tx.put(out)) return false;
+            ++progress.ancestors;
+        }
+        dirty.swap(next);
+        progress.fraction=.8f+.018f*lod;
+    }
+    return true;
+}
+
+struct Brush {
+    const TerrainDab& dab;
+    double sign;
+    double pitch;
+    int apply(double x,double y,double z,int before,int smooth) const {
+        const auto dx=x-dab.center.x,dy=y-dab.center.y,dz=z-dab.center.z;
+        const double r=dab.radius;
+        const double t=(dab.square ? (std::max)({std::abs(dx),std::abs(dy),std::abs(dz)}) :
+            std::sqrt(dx*dx+dy*dy+dz*dz))/r;
+        // A hard CSG boundary must carry the outside half of its distance band.
+        // Clipping at d=0 leaves full solid one sample beyond a tangent and
+        // changes the normal of the shared Marching Cubes triangle.
+        const bool hardCsg=dab.hardness==1 && (dab.tool==TerrainTool::Add ||
+            dab.tool==TerrainTool::Subtract || dab.tool==TerrainTool::Stamp);
+        if(t>1 && (!hardCsg || (t-1)*r>=2*pitch)) return before;
+        double w=std::clamp(std::abs(double(dab.strength)),0.,1.);
+        if(!hardCsg && t>dab.hardness) w*=std::pow((1-t)/(1-dab.hardness),std::clamp(double(dab.falloff),.01,16.));
+        double target=before;
+        switch(dab.tool) {
+        case TerrainTool::Smooth: target+=sign*(smooth-before); break;
+        case TerrainTool::Flatten: target+=sign*(terrainHeight(dab.reference,float(y),float(pitch))-before); break;
+        case TerrainTool::Inflate:
+        case TerrainTool::Deflate:
+            if(before>0 && before<254) target+=sign*(dab.tool==TerrainTool::Inflate?64:-64);
+            break;
+        case TerrainTool::Noise: {
+            double q=dab.frequency;
+            target+=sign*96*std::sin(x*q+std::sin(z*q))*std::cos(y*q-.37*z*q);
+            break;
+        }
+        case TerrainTool::Add:
+        case TerrainTool::Subtract:
+        case TerrainTool::Stamp: {
+            double d=(t-1)*r;
+            if(dab.tool==TerrainTool::Stamp)
+                d+=r*.24*(1-std::cos(6*dx/r)*std::cos(6*dz/r)*std::cos(6*dy/r));
+            const bool cut=(dab.tool==TerrainTool::Subtract)!=(sign<0);
+            const double b=std::clamp(127.-d*63.5/pitch,0.,254.);
+            target=cut?(std::min)(double(before),254.-b):(std::max)(double(before),b);
+            break;
+        }
+        default: break;
+        }
+        return int(std::clamp(before+(target-before)*w+.5,0.,255.));
+    }
+};
+} // namespace
+
+TerrainRay raycastTerrain(const VoxelEditGrid& grid,const TerrainSampler& sampler,TerrainPoint origin,
+                          TerrainPoint direction,float farDistance,TerrainHit& out) {
+    Vec dir=vec(direction);
+    const double mag=std::sqrt(dir.dot(dir));
+    if(!validGrid(grid) || !sampler || !(mag>0) || !std::isfinite(mag) ||
+       !(farDistance>0) || !std::isfinite(farDistance)) return TerrainRay::Miss;
+    dir=dir*(1./mag);
+    Vec o=(vec(origin)-Vec{grid.originX,grid.originY,grid.originZ})*(1./grid.pitch);
+    Coord size{int(grid.x*32),int(grid.y*32),int(grid.z*32)};
+    double start=0, stop=double(farDistance)/grid.pitch;
+    const double a[]={o.x,o.y,o.z},v[]={dir.x,dir.y,dir.z};
+    for(int i=0;i<3;++i) {
+        if(!std::isfinite(a[i])) return TerrainRay::Miss;
+        if(!v[i]) {
+            if(a[i]<0 || a[i]>size[i]-1) return TerrainRay::Miss;
+            continue;
+        }
+        double nearT=-a[i]/v[i],farT=(size[i]-1-a[i])/v[i];
+        if(nearT>farT) std::swap(nearT,farT);
+        start=(std::max)(start,nearT);
+        stop=(std::min)(stop,farT);
+        if(start>stop) return TerrainRay::Miss;
+    }
+    Coord cell{},step{};
+    double next[3]{},inc[3]{};
+    for(int i=0;i<3;++i) {
+        step[i]=v[i]<0?-1:1;
+        cell[i]=int(std::clamp(std::floor(a[i]+start*v[i]),0.,double(size[i]-2)));
+        next[i]=v[i]?(cell[i]+(step[i]>0)-a[i])/v[i]:DBL_MAX;
+        inc[i]=v[i]?std::abs(1/v[i]):DBL_MAX;
+    }
+    Samples samples{sampler};
+    // DDA in cell order, then closest two-sided triangle in that cell.
+    while(start<=stop) {
+        double end=(std::min)({stop,next[0],next[1],next[2]});
+        unsigned cube=0;
+        double d[8];
+        for(int i=0;i<8;++i) {
+            int x=cell[0]+int(corners[i].x), y=cell[1]+int(corners[i].y), z=cell[2]+int(corners[i].z);
+            auto* p=samples.load({0,x/32,y/32,z/32});
+            if(!p) return TerrainRay::Pending;
+            d[i]=p[indexOf(x%32,y%32,z%32)];
+            if(d[i]>127) cube|=1u<<i;
+        }
+        auto edges=cases[cube];
+        auto vertex=[&](unsigned i) {
+            auto edge=ends[((i<8?edges.x:edges.y)>>(4*(i&7)))&15];
+            double t=std::clamp((127.-d[edge.x])/(d[edge.y]-d[edge.x]+1e-6),0.,1.);
+            return corners[edge.x]+(corners[edge.y]-corners[edge.x])*t;
+        };
+        Vec normal{},local=o-Vec{double(cell[0]),double(cell[1]),double(cell[2])};
+        double nearest=(std::max)(start,end);
+        bool hit=false;
+        for(unsigned j=0;j<(edges.y>>28);j+=3)
+            hit|=intersect(local,dir,vertex(j),vertex(j+1),vertex(j+2),start,nearest,normal);
+        if(hit) {
+            double distance=nearest*grid.pitch;
+            out={(vec(origin)+dir*distance).point(),normal.point(),float(distance)};
+            return TerrainRay::Hit;
+        }
+        if(end>=stop) break;
+        for(int i=0;i<3;++i) if(next[i]<=end) {
+            cell[i]+=step[i];
+            if(cell[i]<0 || cell[i]>=size[i]-1) return TerrainRay::Miss;
+            next[i]+=inc[i];
+        }
+        start=(std::max)(end,start);
+    }
+    return TerrainRay::Miss;
+}
+
+bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const TerrainSampler& sampler,TerrainProgress& progress) {
+    auto fail=[&](const char* msg) { progress.message=progress.cancel.load()?"Cancelled":msg; return false; };
+    const auto g=store.grid();
+    if(!validGrid(g) || !stroke.layer || !sampler || stroke.dabs.empty()) return fail("Select a voxel layer and a valid surface");
+    progress.hasBounds=false;
+    progress.finePages=progress.ancestors=0;
+    progress.fraction=0;
+    Samples samples{sampler};
+    std::set<Coord> dirty;
+    auto area=std::make_unique<std::array<Brick,7>>();
+    TerrainPage page,peer;
+    auto output=std::make_unique<Brick>();
+    const Coord count{int(g.x),int(g.y),int(g.z)};
+    const double origin[]={g.originX,g.originY,g.originZ};
+    const double pitch=g.pitch;
+    progress.scratchPeak=8*sizeof(Samples::Slot)+sizeof(*area)+5*N;
+    size_t done=0;
+    for(const auto& dab:stroke.dabs) {
+        if(progress.cancel.load()) return fail("Cancelled");
+        if(!(dab.radius>0) || !std::isfinite(dab.radius) || !std::isfinite(dab.strength) ||
+            !std::isfinite(dab.reference) || !std::isfinite(dab.falloff) || !std::isfinite(dab.frequency) ||
+            !std::isfinite(dab.hardness) || dab.hardness<0 || dab.hardness>1 ||
+            dab.tool==TerrainTool::Raise || dab.tool==TerrainTool::Lower ||
+            dab.tool==TerrainTool::Level || dab.tool==TerrainTool::Terrace) return fail("Invalid voxel brush");
+        const Brush brush{dab,(dab.invert!=(dab.strength<0))?-1.:1.,pitch};
+        const double center[]={dab.center.x,dab.center.y,dab.center.z};
+        Coord lo{},hi{};
+        for(int i=0;i<3;++i) {
+            if(!std::isfinite(center[i])) return fail("Invalid brush center");
+            auto cell=[&](double delta) { return std::floor((center[i]+delta-origin[i])/(32*pitch)); };
+            const double extent=dab.radius+(dab.hardness==1 && (dab.tool==TerrainTool::Add ||
+                dab.tool==TerrainTool::Subtract || dab.tool==TerrainTool::Stamp)?2*pitch:0.);
+            lo[i]=int(std::clamp(cell(-extent),0.,double(count[i])));
+            hi[i]=int(std::clamp(cell(extent),-1.,double(count[i]-1)));
+        }
+        // Smooth needs an immutable six-face frontier. Spill the output of one
+        // sweep to an auto-deleted file, then install it into the private journal.
+        const bool smooth=dab.tool==TerrainTool::Smooth;
+        std::unique_ptr<FILE,decltype(&std::fclose)> spill(nullptr,std::fclose);
+        size_t pending=0;
+        if(smooth) {
+#ifdef _WIN32
+            const auto temp=std::filesystem::temp_directory_path() /
+                ("isolith-sweep-"+std::to_string(reinterpret_cast<uintptr_t>(&tx))+"-"+std::to_string(_getpid()));
+            spill.reset(_wfopen(temp.c_str(),L"w+bxTD"));
+#else
+            spill.reset(std::tmpfile());
+#endif
+            if(!spill) return fail("Cannot stage smooth sweep on disk");
+        }
+        for(int y=lo[1];y<=hi[1];++y) for(int z=lo[2];z<=hi[2];++z) for(int x=lo[0];x<=hi[0];++x) {
+            if(progress.cancel.load()) return fail("Cancelled");
+            Coord c{x,y,z};
+            if(!resolve(samples,tx,stroke,keyOf(c),page,(*area)[0]))
+                return fail("Cannot read composed density or selected voxel layer");
+            uint32_t neighbors=0;
+            if(smooth) for(int f=0;f<6;++f) {
+                Coord n=c;
+                const int axis=f/2;
+                n[axis]+=(f&1)?1:-1;
+                if(n[axis]<0 || n[axis]>=count[axis]) continue;
+                neighbors|=1u<<f;
+                if(!resolve(samples,tx,stroke,keyOf(n),peer,(*area)[f+1]))
+                    return fail("Cannot resolve smoothing halo");
+            }
+            if(stroke.dispatch) {
+                TerrainPoint first{float(origin[0]+pitch*32*x),float(origin[1]+pitch*32*y),
+                                   float(origin[2]+pitch*32*z)};
+                static_assert(sizeof(*area)==7*N);
+                if(!stroke.dispatch({dab,first,g.pitch,(*area)[0].data(),output->data(),neighbors}))
+                    return fail("Private GPU voxel brush failed");
+            } else for(int j=0;j<N;++j) { // Reference implementation for device-free tests.
+
+                const Coord local{j%32,j/1024,(j/32)%32};
+                const int before=(*area)[0][j];
+                int filtered=before;
+                if(smooth) {
+                    int sum=2*before;
+                    constexpr int stride[]={1,1024,32};
+                    for(int f=0;f<6;++f) {
+                        int axis=f/2, step=(f&1)?1:-1;
+                        int k=local[axis]+step;
+                        if(k>=0 && k<32) sum+=(*area)[0][j+step*stride[axis]];
+                        else if(c[axis]+step<0 || c[axis]+step>=count[axis]) sum+=before;
+                        else sum+=(*area)[f+1][j-31*step*stride[axis]];
+                    }
+                    filtered=(sum+4)/8;
+                }
+                (*output)[j]=uint8_t(brush.apply(origin[0]+pitch*(32*x+local[0]),origin[1]+pitch*(32*y+local[1]),
+                                                origin[2]+pitch*(32*z+local[2]),before,filtered));
+            }
+            bool changed=false;
+            for(int j=0;j<N;++j) {
+                if((*output)[j]==(*area)[0][j]) continue;
+                progress.include(origin[0]+pitch*(32*x+j%32),origin[1]+pitch*(32*y+j/1024),
+                                 origin[2]+pitch*(32*z+(j/32)%32));
+                page.bytes[j]=(*output)[j];
+                page.bytes[j+N]=255;
+                changed=true;
+            }
+            if(!changed) continue;
+            if(dirty.insert(c).second) {
+                TerrainStack stack;
+                const auto status=store.read(keyOf(c),stack,true);
+                if(status!=VoxelRead::Ready && status!=VoxelRead::Missing) return fail("Cannot inspect target layers");
+                uint64_t payload=8*sizeof(Samples::Slot)+sizeof(*area)+5*N;
+                for(auto& layer:stack) payload+=layer->bytes.size();
+                progress.scratchPeak=(std::max)(progress.scratchPeak,payload);
+                for(auto& layer:stack) {
+                    const auto& d=layer->desc;
+                    if((d.kind==TerrainKind::Height && d.layer==stroke.layer) ||
+                       std::tie(d.order,d.layer)>std::tie(stroke.order,stroke.layer))
+                        return fail("Choose a distinct voxel layer above the existing contributors");
+                }
+            }
+            if(smooth) {
+                if(std::fwrite(&c,sizeof(c),1,spill.get())!=1 ||
+                   std::fwrite(page.bytes.data(),2*N,1,spill.get())!=1) return fail("Cannot write smoothing scratch");
+                ++pending;
+            } else if(!tx.put(page)) return fail("Voxel journal write failed");
+        }
+        if(pending && std::fseek(spill.get(),0,SEEK_SET)) return fail("Cannot rewind smoothing scratch");
+        for(size_t i=0;i<pending;++i) {
+            Coord c;
+            if(progress.cancel.load() || std::fread(&c,sizeof(c),1,spill.get())!=1 ||
+                std::fread(page.bytes.data(),2*N,1,spill.get())!=1) return fail("Cannot read smoothing scratch");
+            page.desc.key=keyOf(c);
+            page.desc.lastY=c[1];
+            if(!tx.put(page)) return fail("Cannot journal smoothed page");
+        }
+        progress.fraction=.8f*float(++done)/float(stroke.dabs.size());
+    }
+    progress.finePages=dirty.size();
+    if(dirty.empty()) return true;
+    area.reset();
+    TerrainStageTimer timer(terrainTiming.filter);
+    if(!filter(samples,tx,stroke,std::move(dirty),progress)) return fail("Cannot filter voxel ancestors");
+    return !progress.cancel;
+}
+
+bool sculptVoxel(TerrainStore& store,const TerrainStroke& stroke,const TerrainSampler& sampler,TerrainProgress& progress) {
+    auto tx=store.begin();
+    if(!tx) { progress.message="Terrain busy or changed"; return false; }
+    if(!stageVoxel(store,*tx,stroke,sampler,progress)) return false;
+    auto fail=[&](const char* msg) { progress.message=progress.cancel.load()?"Cancelled":msg; return false; };
+    if(!progress.finePages) return fail("No voxel samples changed");
+    if(progress.cancel.load() || !tx->commit()) return fail("Cannot commit voxel stroke");
+    progress.fraction=1;
+    progress.message="Published";
+    return true;
+}
+} // namespace compute::svo

@@ -8,7 +8,9 @@ namespace {
         uint32_t macroIdx = 0;
         float    distance = 0.0f;
         uint64_t lastUsed = 0;
+        const MeshBudgetCandidate* source = nullptr;
         bool     visible  = false;
+        uint16_t demanded = 0, covered = 0;
         uint32_t remaining[svo::SVO_MAX_LODS] = {};
 
         uint32_t liveBlocks() const {
@@ -29,10 +31,13 @@ MeshBudgetPlan planMeshBudget(const std::vector<MeshBudgetCandidate>& candidates
 
     for (const MeshBudgetCandidate& candidate : candidates) {
         Working entry;
+        entry.source = &candidate;
         entry.macroIdx = candidate.macroIdx;
         entry.distance = candidate.distance;
         entry.lastUsed = candidate.lastUsedTick;
         entry.visible  = candidate.visible;
+        entry.demanded = candidate.demanded;
+        entry.covered = candidate.covered;
 
         for (uint32_t lod = 0; lod < svo::SVO_MAX_LODS; ++lod) {
             entry.remaining[lod] = candidate.lodVertices[lod];
@@ -55,16 +60,6 @@ MeshBudgetPlan planMeshBudget(const std::vector<MeshBudgetCandidate>& candidates
         return plan;
     }
 
-    // LEAST RECENTLY DRAWN FIRST. `lastUsedTick` is stamped by the draw walk, so the head
-    // of this order is whatever has been off the screen longest; distance only separates
-    // records that were last drawn on the same frame, and macroIdx makes the order total so
-    // two runs of the same input plan the same drops.
-    std::sort(working.begin(), working.end(), [](const Working& a, const Working& b) {
-        if (a.lastUsed != b.lastUsed) return a.lastUsed < b.lastUsed;
-        if (a.distance != b.distance) return a.distance > b.distance;
-        return a.macroIdx < b.macroIdx;
-    });
-
     const auto release = [&](Working& chunk, uint32_t lod) {
         const uint32_t vertices = chunk.remaining[lod];
         if (vertices == 0) return;
@@ -86,6 +81,42 @@ MeshBudgetPlan planMeshBudget(const std::vector<MeshBudgetCandidate>& candidates
     };
 
     const auto sweepCascade = [&](uint32_t lod) {
+        for (auto& c : working) if (c.source->perRun) {
+            c.lastUsed = c.source->selectedAt[lod];
+            c.visible = (c.source->selectedMask & (1u<<lod)) != 0;
+        }
+        if (ceiling.adaptive) {
+            // A raw PageID may name a requested child whose drawn parent
+            // received no ID. Respect the complete camera dependency set.
+            // Fine-first means a valid coarser run survives this sweep.
+            const auto tier = [lod](const Working& c) {
+                if (!(c.demanded & (1u<<lod))) return 0;
+                return (c.covered & (1u<<lod)) ? 1 : 2;
+            };
+            std::sort(working.begin(),working.end(),[&](const Working& a,const Working& b) {
+                if (tier(a)!=tier(b)) return tier(a)<tier(b);
+                if (a.visible!=b.visible) return !a.visible;
+                if (a.lastUsed!=b.lastUsed) return a.lastUsed<b.lastUsed;
+                // Within one cascade focal length, pitch and vertex stride
+                // cancel. Maximise reclaimed bytes / projected voxel error.
+                const float floor = float(16u<<lod);
+                const auto va = std::max(floor,a.distance)*a.remaining[lod];
+                const auto vb = std::max(floor,b.distance)*b.remaining[lod];
+                return va!=vb ? va>vb : a.macroIdx<b.macroIdx;
+            });
+            for (auto& chunk : working) {
+                if (live <= ceiling.budgetVertices) return;
+                // This is a soft headroom target inside a fixed-size pool.
+                // A failed target is preferable to discarding the last cover.
+                if (tier(chunk)<2) release(chunk,lod);
+            }
+            return;
+        }
+        std::sort(working.begin(),working.end(),[](auto& a,auto& b){
+            if (a.lastUsed != b.lastUsed) return a.lastUsed < b.lastUsed;
+            if (a.distance != b.distance) return a.distance > b.distance;
+            return a.macroIdx < b.macroIdx;
+        });
         for (int pass = 0; pass < 2; ++pass) {
             const bool visible = (pass != 0);
             for (Working& chunk : working) {

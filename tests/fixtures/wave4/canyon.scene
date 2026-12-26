@@ -1,0 +1,24 @@
+{
+  "format": "dx12engine.scene",
+  "version": 1,
+  "name": "Canyon",
+  "voxelWorld": {
+    "gridX": 256,
+    "gridY": 134,
+    "gridZ": 256,
+    "worldMin": [
+      -2500,
+      0,
+      -2500
+    ],
+    "worldMax": [
+      2500,
+      2600,
+      2500
+    ],
+    "meshCacheBudgetMB": 1024,
+    "streamingEnabled": true,
+    "renderMode": 1
+  },
+  "entities": []
+}

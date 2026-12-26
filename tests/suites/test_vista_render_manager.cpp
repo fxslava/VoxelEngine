@@ -478,3 +478,87 @@ TEST(VistaRenderTest, TheEdgeOfTheWorldHasFewerThanEightChildren) {
     EXPECT_LE(render.stats().holes, 8u);
     EXPECT_EQ(render.stats().culledEmpty, 0u);
 }
+
+TEST(VistaRenderTest, CameraRetainsSplitSiblingsAndRegroupsUnderCapacityPressure) {
+    auto render = makeRender(VistaRenderMode::SeamlessResidency);
+    MeshResolution cache;
+    publishAt(cache, 0, 0, 0, 1, blockAt(900));
+    publishAt(cache, 1, 0, 0, 0, blockAt(100));
+    const auto bands = Bands::pinnedTo(0);
+    auto view = viewWith(bands);
+    render.build({root(1,0,0,0)}, cache, view);
+    ASSERT_EQ(render.dependencies().size(),1u);
+    EXPECT_EQ(render.dependencies().front(),makePageKey(1,0,0,0));
+    EXPECT_EQ(render.plugs().size(),7u);
+    EXPECT_EQ(render.stats().holes,0u);
+    EXPECT_EQ(issuedBlocks(render), std::vector<uint32_t>{900u});
+    view.minimumLod = 1;
+    render.build({root(1,0,0,0)}, cache, view);
+    EXPECT_EQ(render.stats().holes,0u);
+    EXPECT_TRUE(render.dependencies().empty());
+    EXPECT_TRUE(render.plugs().empty());
+    EXPECT_EQ(issuedBlocks(render), std::vector<uint32_t>{900u});
+    // A genuinely absent parent is still a hole and gets a camera request.
+    MeshResolution empty;
+    render.build({root(1,0,0,0)}, empty, view);
+    EXPECT_EQ(render.stats().holes,1u);
+    ASSERT_EQ(render.plugs().size(),1u);
+    EXPECT_EQ(render.plugs().front().key,makePageKey(0,0,0,1));
+}
+
+TEST(VistaRenderTest, UnderPressureOnlyObservedFamiliesRefineAfterEverySiblingIsReady) {
+    auto render = makeRender(VistaRenderMode::SeamlessResidency);
+    MeshResolution cache;
+    publishAt(cache, 0, 0, 0, 2, blockAt(900));
+    publishAt(cache, 4, 0, 0, 2, blockAt(950));
+    const auto bands = Bands::pinnedTo(0);
+    auto view = viewWith(bands);
+    view.minimumLod = 2;
+    std::unordered_set<compute::svo::PageKey> paths;
+    view.feedbackSplits = &paths;
+    const std::vector<NeededChunk> roots{root(2,0,0,0), root(2,1,0,0)};
+    render.build(roots,cache,view);
+    EXPECT_EQ(issuedBlocks(render), (std::vector<uint32_t>{900,950}));
+    EXPECT_TRUE(render.plugs().empty());
+    paths.insert(makePageKey(0,0,0,2));
+    paths.insert(makePageKey(0,0,0,1));
+    for (unsigned i=0;i<8;++i)
+        publishAt(cache, (i&1)*2, (i>>2)*2, i&2, 1, blockAt(100+i));
+    for (unsigned i=0;i<7;++i)
+        publishAt(cache, i&1, i>>2, (i>>1)&1, 0, blockAt(200+i));
+    render.build(roots,cache,view);
+    EXPECT_EQ(render.stats().holes,0u);
+    EXPECT_EQ(issuedBlocks(render), (std::vector<uint32_t>{100,101,102,103,104,105,106,107,950}));
+    ASSERT_EQ(render.plugs().size(),1u);
+    EXPECT_EQ(render.plugs()[0].key,makePageKey(1,1,1,0));
+    publishAt(cache,1,1,1,0,blockAt(207));
+    render.build(roots,cache,view);
+    EXPECT_EQ(render.stats().holes,0u);
+    EXPECT_EQ(issuedBlocks(render), (std::vector<uint32_t>{101,102,103,104,105,106,107,200,201,202,203,204,205,206,207,950}));
+    EXPECT_TRUE(render.plugs().empty());
+    paths.clear();
+    render.build(roots,cache,view);
+    EXPECT_EQ(issuedBlocks(render), (std::vector<uint32_t>{900,950}));
+    EXPECT_TRUE(render.dependencies().empty());
+}
+
+TEST(VistaRenderTest, ChangedShellUsesOneReadyAncestorUntilFineRootsAreReady) {
+    auto render = makeRender(VistaRenderMode::SeamlessResidency);
+    MeshResolution cache;
+    publishAt(cache, 0, 0, 0, 1, blockAt(900));
+    publishAt(cache, 1, 0, 0, 0, blockAt(100));
+    const auto bands = Bands::pinnedTo(0);
+    auto view = viewWith(bands);
+    view.retainCover = true;
+    const std::vector<NeededChunk> roots{root(0,0,0,0),root(0,1,0,0)};
+    render.build(roots,cache,view);
+    EXPECT_EQ(render.stats().holes,0u);
+    EXPECT_EQ(issuedBlocks(render), std::vector<uint32_t>{900u});
+    ASSERT_EQ(render.dependencies().size(),1u);
+    EXPECT_EQ(render.dependencies()[0],makePageKey(0,0,0,1));
+    publishAt(cache, 0, 0, 0, 0, blockAt(101));
+    render.build(roots,cache,view);
+    EXPECT_EQ(render.stats().holes,0u);
+    EXPECT_EQ(issuedBlocks(render), (std::vector<uint32_t>{100u,101u}));
+    EXPECT_TRUE(render.dependencies().empty());
+}

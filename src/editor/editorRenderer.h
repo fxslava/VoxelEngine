@@ -32,12 +32,11 @@ namespace editor {
         void destroy() override;
 
         void beginFrame() override;
+        void replayMouse(ImVec2 point, bool down) { replayPoint=point; replayDown=down; replay=true; }
         bool render(entt::registry& registry, uint64_t waitSimValue = 0, uint64_t signalSimValue = 0) override;
 
         bool renderLoadingFrame();
-#ifdef VOXEL_DX12_ONLY
         void captureNextFrame(const std::string& path) { capturePath = path; }
-#endif
 
         void resize(int width, int height) override;
         void setRenderResolution(int width, int height) override;
@@ -150,8 +149,8 @@ namespace editor {
 
         bool imguiInitialized = false;
         bool deviceLost = false;
-#ifdef VOXEL_DX12_ONLY
         std::string capturePath;
-#endif
+        ImVec2 replayPoint{};
+        bool replay=false, replayDown=false;
     };
 }

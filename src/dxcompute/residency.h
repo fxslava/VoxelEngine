@@ -1,6 +1,7 @@
 #pragma once
 
 #include "compute/svo/csgCompiler.h"
+#include "compute/svo/wave41Trace.h"
 #include "compute/svo/virtualGeometryFrame.h"
 
 #include <array>
@@ -34,6 +35,12 @@ public:
     const Counters& counters(unsigned lod) const { return counters_[lod]; }
     const auto& refreshes() const { return refresh_; }
 
+    static void trace(const char* event, Key key, const Entry& entry) {
+        using namespace compute::svo;
+        tracePage(event, {pageKeyLod(key),pageKeyX(key),pageKeyY(key),pageKeyZ(key)},
+                  entry.slot, entry.revision);
+    }
+
     // A provider, coordinate system or mesh pool replacement invalidates every
     // handle, even if the new world uses identical keys. Retire CPU ownership
     // immediately. GPU slot reuse stays ordered on the geometry queue.
@@ -41,7 +48,10 @@ public:
                     const compute::svo::WorldBounds& dirty, bool resetGrid) {
         using namespace compute::svo;
         if (resetGrid) {
-            for (const auto& [key, entry] : current_) ++counters_[pageKeyLod(key)].evictions;
+            for (const auto& [key, entry] : current_) {
+                trace("evict", key, entry);
+                ++counters_[pageKeyLod(key)].evictions;
+            }
             current_.clear();
             next_.clear();
             retire_.clear();
@@ -63,6 +73,7 @@ public:
         for (auto it = current_.begin(); it != current_.end();) {
             const unsigned lod = compute::svo::pageKeyLod(it->first);
             if (lod < minimumLod) {
+                trace("evict", it->first, it->second);
                 ++counters_[lod].evictions;
                 it = current_.erase(it);
             } else ++it;
@@ -70,6 +81,10 @@ public:
     }
 
     bool isResident(Key key) const override { return current_.count(key) != 0; }
+    bool needsRefresh(Key key) const override {
+        const auto it = current_.find(key);
+        return it != current_.end() && it->second.dirty;
+    }
     bool drawable(Key key) const {
         auto it = current_.find(key);
         return it != current_.end() && it->second.ready;
@@ -89,7 +104,9 @@ public:
     // slice of the same mesh dispatch regenerates already-owned slots.
     void plan(compute::svo::VirtualGeometryFrame& frame,
               const std::vector<compute::svo::NeededChunk>& needed, unsigned budget,
-              unsigned refreshBudget = 8) {
+              unsigned refreshBudget = 8, uint64_t retainSince = UINT64_MAX,
+              Key focus = compute::svo::kInvalidPageKey,
+              const std::unordered_set<Key>* selected = nullptr) {
         using namespace compute::svo;
         frame.phase1(needed, *this);
         std::array<bool, Slots> used{};
@@ -100,34 +117,36 @@ public:
         }
         std::vector<unsigned> free;
         for (unsigned i = 0; i < Slots; ++i) if (!used[i]) free.push_back(i);
-        frame.phase2(free, budget);
+        frame.phase2(free, budget, 0);
         for (auto& c : frame.additions()) ++counters_[pageKeyLod(c.key)].requests;
 
         retire_.clear();
         size_t replaced = 0;
         for (const auto& op : frame.batch()) if (op.evicts()) ++replaced;
-        for (size_t i = replaced; i < frame.evictions().size(); ++i)
-            retire_.push_back(frame.evictions()[i].key);
+        // A recently drawn eligible leaf can use *idle* capacity. The
+        // normal coldest-leaf match above can always take it immediately.
+        // Holding never renews its visibility epoch, nor requests a fill.
+        for (size_t i = replaced; i < frame.evictions().size(); ++i) {
+            const auto& e = frame.evictions()[i];
+            if (retireCold(e.lastVisibleFrame, retainSince))
+                retire_.push_back(e.key);
+        }
 
         refresh_.clear();
-        std::vector<AdditionCandidate> dirty;
-        for (const auto& c : needed) {
-            const auto it = current_.find(c.key);
-            if (it != current_.end() && it->second.dirty)
-                dirty.push_back({c.key, c.distSq, c.guaranteed});
-        }
-        sortAdditionQueue(dirty);
-        for (const auto& c : dirty) {
-            if (refresh_.size() == refreshBudget) break;
-            refresh_.push_back(c.key);
-        }
+        const size_t count = frame.takeRefresh(refreshBudget, focus, UINT32_MAX, selected);
+        for (size_t i = 0; i < count; ++i)
+            refresh_.push_back(frame.refreshes()[i].key);
     }
 
     void apply(const std::vector<compute::svo::GeometryOperation>& ops, uint64_t) {
         using namespace compute::svo;
         next_ = current_;
         const auto release = [&](Key key) {
-            if (next_.erase(key)) ++counters_[pageKeyLod(key)].evictions;
+            if (auto it = next_.find(key); it != next_.end()) {
+                trace("evict", key, it->second);
+                next_.erase(it);
+                ++counters_[pageKeyLod(key)].evictions;
+            }
         };
         for (auto key : retire_) release(key);
         for (const auto& op : ops) {
@@ -135,9 +154,13 @@ public:
             if (op.slot >= Slots || !next_.emplace(op.addKey, Entry{op.slot}).second)
                 throw std::logic_error("Invalid density page admission");
             ++counters_[pageKeyLod(op.addKey)].fills;
+            trace("add", op.addKey, next_.at(op.addKey));
         }
         for (auto key : refresh_) {
-            next_.at(key).dirty = false;
+            auto& e = next_.at(key);
+            if (e.slot != current_.at(key).slot)
+                throw std::logic_error("Refresh changed density ownership");
+            e.dirty = false;
             ++counters_[pageKeyLod(key)].refreshes;
         }
     }

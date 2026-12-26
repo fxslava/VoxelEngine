@@ -1,4 +1,5 @@
 #include "compute/svo/vistaRenderManager.h"
+#include "compute/svo/adaptiveResidency.h"
 #include <chrono>
 #include "core/profiler.h"
 
@@ -28,7 +29,9 @@ namespace compute::render {
 
     void VistaRenderManager::clear() {
         m_list.clear();
+        m_drawKeys.clear();
         m_plugs.clear();
+        m_dependencies.clear();
         m_holes.clear();
         for (auto& list : m_draw) list.clear();
         m_resolvable.clear();
@@ -270,9 +273,13 @@ namespace compute::render {
 
         if (!occupied(lod, unitIdx)) { ++m_stats.culledEmpty; return; }
 
-        const uint32_t desired = desiredLodFor(lod, unitIdx, view);
+        const uint32_t desired = std::max(view.minimumLod, desiredLodFor(lod, unitIdx, view));
 
-        const bool wantsFiner = lod > 0 && desired < lod;
+        bool wantsFiner = lod > 0 && desired < lod;
+        if (view.feedbackSplits && lod > 0) {
+            const auto a = svo::coarseGroupAnchor(unitIdx, lod, m_gridX, m_gridY, m_gridZ);
+            wantsFiner = a.valid && view.feedbackSplits->count(svo::makePageKey(a.cx,a.cy,a.cz,lod));
+        }
 
         if (wantsFiner && depthLeft == 0) ++m_stats.depthCapped;
 
@@ -280,12 +287,26 @@ namespace compute::render {
             Unit children[8];
             const uint32_t count = childrenOf(lod, unitIdx, children);
 
+            // Capture the complete frontier, including ready siblings.
+            // A missing-only plug list forgets successful bakes immediately,
+            // so the next phase can trade one sibling for another forever.
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto& c = children[i];
+                // A measured-empty child is camera coverage too. Its revision
+                // can change while a split remains stationary.
+                if (!runFor(c.lod, c.unitIdx, cache).valid() && !meshedEmpty(c.lod,c.unitIdx)) continue;
+                const auto a = svo::coarseGroupAnchor(c.unitIdx, c.lod, m_gridX, m_gridY, m_gridZ);
+                if (a.valid) m_dependencies.push_back(svo::makePageKey(a.cx,a.cy,a.cz,c.lod));
+            }
+
             bool split = count > 0;
 
             if (split && m_mode == VistaRenderMode::SeamlessResidency) {
                 for (uint32_t i = 0; i < count && split; ++i) {
+                    // A descendant cannot stand in for a missing child if
+                    // the bounded feedback path stops at that child.
                     split = subtreeResident(children[i].lod, children[i].unitIdx, cache,
-                                            depthLeft - 1u);
+                                            view.feedbackSplits ? 0u : depthLeft - 1u);
                 }
                 if (!split) {
                     ++m_stats.heldCoarse;
@@ -308,9 +329,35 @@ namespace compute::render {
         }
 
         const MeshRun run = runFor(lod, unitIdx, cache);
-        if (run.valid())                    emit(lod, run);
+        if (run.valid()) {
+            const auto a = svo::coarseGroupAnchor(unitIdx, lod, m_gridX, m_gridY, m_gridZ);
+            if (a.valid) m_drawKeys.push_back(svo::makePageKey(a.cx,a.cy,a.cz,lod));
+            emit(lod, run);
+        }
         else if (meshedEmpty(lod, unitIdx)) ++m_stats.meshedEmpty;
         else                                miss(lod, unitIdx, cache);
+    }
+
+    void VistaRenderManager::buildCover(const std::vector<svo::NeededChunk>& leaves,
+                                         const MeshResolution& cache,
+                                         std::unordered_set<svo::PageKey>& selected) {
+        using namespace svo;
+        clear();
+        const auto unit=[&](PageKey k) {
+            const auto g=coarseGridFor(m_gridX,m_gridY,m_gridZ,pageKeyLod(k));
+            return uint32_t((pageKeyY(k)*g.z+pageKeyZ(k))*g.x+pageKeyX(k));
+        };
+        const auto cover=[&](PageKey k){ return runFor(pageKeyLod(k),unit(k),cache).valid(); };
+        const auto ready=[&](PageKey k){ return cover(k) || meshedEmpty(pageKeyLod(k),unit(k)); };
+        m_stats.roots=m_stats.visited=uint32_t(leaves.size());
+        m_stats.holes=AdaptiveResidency::selectCover(leaves,ready,cover,selected,m_stats.heldCoarse);
+        for (auto k : selected) {
+            const auto l=pageKeyLod(k);
+            auto run=runFor(l,unit(k),cache);
+            if (!run.valid()) { ++m_stats.meshedEmpty; continue; }
+            m_drawKeys.push_back(makePageKey(pageKeyX(k)<<l,pageKeyY(k)<<l,pageKeyZ(k)<<l,l));
+            emit(l,run);
+        }
     }
 
     void VistaRenderManager::build(const std::vector<svo::NeededChunk>& vistaNeeded,
@@ -344,8 +391,45 @@ namespace compute::render {
 
         m_stats.roots = static_cast<uint32_t>(m_list.size());
 
+        // Crossing a Vista shell can change the root itself. A fine root
+        // with no run yet may have a ready ancestor from the previous
+        // partition. Substitute that ancestor for its entire subtree,
+        // never overdraw a ready sibling. Keep asking for all Vista roots.
+        std::unordered_set<svo::PageKey> covers, drawn;
+        const auto ancestor = [](svo::PageKey k, unsigned lod) {
+            const int mask = -int(svo::coarseGroupSpan(lod));
+            return svo::makePageKey(svo::pageKeyX(k)&mask,svo::pageKeyY(k)&mask,
+                                    svo::pageKeyZ(k)&mask,lod);
+        };
+        const auto indexOf = [&](svo::PageKey k) {
+            return svo::coarseGroupOf(svo::pageKeyX(k),svo::pageKeyY(k),svo::pageKeyZ(k),
+                                      svo::pageKeyLod(k),m_gridX,m_gridY,m_gridZ).index;
+        };
+        if (view.retainCover && m_mode == VistaRenderMode::SeamlessResidency) {
+            for (const auto& root : m_list) {
+                if (runFor(root.lod,root.unitIdx,cache).valid() ||
+                    meshedEmpty(root.lod,root.unitIdx) || !occupied(root.lod,root.unitIdx)) continue;
+                for (auto l=root.lod+1; l<svo::SVO_MAX_LODS; ++l) {
+                    const auto k = ancestor(root.key,l);
+                    if (runFor(l,indexOf(k),cache).valid()) { covers.insert(k); break; }
+                }
+            }
+        }
         for (const VistaNode& root : m_list) {
-            visit(root.lod, root.unitIdx, m_config.maxDescentDepth, cache, view);
+            auto k = root.key;
+            if (!covers.empty()) {
+                for (auto l=root.lod+1; l<svo::SVO_MAX_LODS; ++l) {
+                    const auto a = ancestor(root.key,l);
+                    if (covers.count(a)) k = a;
+                }
+            }
+            if (k == root.key) visit(root.lod, root.unitIdx, m_config.maxDescentDepth, cache, view);
+            else if (drawn.insert(k).second) {
+                ++m_stats.heldCoarse;
+                m_dependencies.push_back(k);
+                m_drawKeys.push_back(k);
+                emit(svo::pageKeyLod(k),runFor(svo::pageKeyLod(k),indexOf(k),cache));
+            }
         }
 
         m_stats.occupancyCalls  = m_occupancyCalls;

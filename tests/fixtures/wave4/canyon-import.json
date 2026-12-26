@@ -1,0 +1,22 @@
+[
+  {
+    "op": "import",
+    "path": "C:/Users/Vladislav/Documents/Gaea/Builds/Canyon/002/Height.r32",
+    "replace": true
+  },
+  {
+    "op": "ray",
+    "origin": [
+      0,
+      570,
+      0
+    ],
+    "direction": [
+      0,
+      -1,
+      0
+    ],
+    "min": 39,
+    "max": 43
+  }
+]

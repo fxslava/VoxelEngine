@@ -638,12 +638,12 @@ namespace editor {
         }
 
         bool writeScene(const fs::path& path, const std::string& text, const SceneEdits& edits,
-                        uint64_t revision, const EditorScene::LayerWriter& writer,
+                        uint64_t revision, uint64_t terrainRevision, const EditorScene::LayerWriter& writer,
                         std::vector<std::string> names, const std::atomic<bool>& cancel) {
             if (path.empty() || cancel.load()) return false;
             if (!edits && fs::exists(path)) {
                 const auto old = editDirectory(path);
-                if (old.empty() || fs::exists(old / "edits.vxd")) return false;
+                if (old.empty() || fs::exists(old / "edits.vxd") || fs::exists(old / "terrain.vta")) return false;
             }
             if (!edits && fs::exists(layerRoot(path) / "edits.vxd")) return false;
 
@@ -652,10 +652,14 @@ namespace editor {
             SceneTransaction stage;
             stage.directory = layerRoot(path) / id;
             Json files = Json::object();
-            if (!names.empty() || revision || writer) {
+            if (!names.empty() || revision || terrainRevision || writer) {
                 fs::create_directories(layerRoot(path));
                 if (!fs::create_directory(stage.directory)) return false;
                 stage.ownsDirectory = true;
+                if (terrainRevision) {
+                    if (!edits || !edits->terrain().saveTo(stage.directory, terrainRevision)) return false;
+                    names.push_back("terrain.vta");
+                }
                 if (revision) {
                     if (!edits || !edits->saveTo(stage.directory, revision)) return false;
                     names.push_back("edits.vxd");
@@ -674,6 +678,7 @@ namespace editor {
             }
 
             document["voxelSnapshot"] = {{"id", id}, {"revision", revision}, {"files", files}};
+            if (terrainRevision) document["voxelSnapshot"]["terrainRevision"] = terrainRevision;
             stage.temp = path;
             stage.temp += "." + id + ".saving";
             if (!core::SceneSerializer::writeJsonFile(stage.temp.string(), document.dump(2))
@@ -685,7 +690,7 @@ namespace editor {
                              MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return false;
             stage.ownsDirectory = false;
             stage.temp.clear();
-            if (edits) edits->markSaved(revision);
+            if (edits) { edits->markSaved(revision); edits->markTerrainSaved(terrainRevision); }
             return true;
         }
 
@@ -697,6 +702,8 @@ namespace editor {
             if (!files.is_object() || !manifest->at("revision").is_number_unsigned()) return false;
             auto names = layerNames(scene);
             if (manifest->at("revision").get<uint64_t>()) names.push_back("edits.vxd");
+            if (manifest->value("terrainRevision", uint64_t{})) names.push_back("terrain.vta");
+            if (files.contains("terrain.vta") != fs::exists(directory / "terrain.vta")) return false;
             if (names.size() != files.size()) return false;
             for (const auto& name : names) {
                 Json info;
@@ -740,7 +747,8 @@ namespace editor {
         if (cancel.load()) return {path, "Open cancelled.", nullptr};
         auto edits = openEditsIn(directory);
         if (!edits || (document.contains("voxelSnapshot")
-                    && edits->generation() != document.at("voxelSnapshot").at("revision").get<uint64_t>()))
+                    && (edits->generation() != document.at("voxelSnapshot").at("revision").get<uint64_t>()
+                       || edits->terrain().generation() != document.at("voxelSnapshot").value("terrainRevision", uint64_t{}))))
             return {path, "Failed to verify the voxel edit journal.", nullptr};
         if (!bindEditGrid(edits, core::SceneSerializer::voxelSettingsOf(*candidate)))
             return {path, "Stored voxel edits have incompatible dimensions, origin or pitch.", nullptr};
@@ -768,7 +776,7 @@ namespace editor {
         }
         fileSerial = editSerial;
         auto edits = editsOf(world);
-        fileGeneration = edits ? edits->generation() : 0;
+        fileGeneration = edits ? edits->contentGeneration() : 0;
         cancelFile = std::make_shared<std::atomic<bool>>(false);
         fileTask = std::async(std::launch::async, [path, layers = loadLayers, cancel = cancelFile] {
             return readProcedural(path, layers, *cancel);
@@ -794,7 +802,7 @@ namespace editor {
                 return;
             }
             fileSerial = editSerial;
-            fileGeneration = edits ? edits->generation() : 0;
+            fileGeneration = edits ? edits->contentGeneration() : 0;
             auto names = layerNames(world);
             LayerWriter writer;
             if (captureLayers) writer = captureLayers(world);
@@ -808,10 +816,11 @@ namespace editor {
             auto text = core::SceneSerializer::toJson(world, fs::path(path).stem().string());
             cancelFile = std::make_shared<std::atomic<bool>>(false);
             fileTask = std::async(std::launch::async, [path, text = std::move(text), edits,
-                revision = fileGeneration, writer = std::move(writer), names = std::move(names),
+                revision = edits ? edits->generation() : 0,
+                terrainRevision = edits ? edits->terrain().generation() : 0, writer = std::move(writer), names = std::move(names),
                 cancel = cancelFile] {
                 FileResult result{path, {}, nullptr};
-                if (!writeScene(path, text, edits, revision, writer, names, *cancel))
+                if (!writeScene(path, text, edits, revision, terrainRevision, writer, names, *cancel))
                     result.error = cancel->load() ? "Save cancelled." : "Could not commit " + path;
                 return result;
             });
@@ -826,7 +835,7 @@ namespace editor {
         const auto edits = editsOf(world);
         if (result.loaded) {
             if (cancelFile->load() || (prepareEdits && !prepareEdits())
-                || fileSerial != editSerial || fileGeneration != (edits ? edits->generation() : 0)) {
+                || fileSerial != editSerial || fileGeneration != (edits ? edits->contentGeneration() : 0)) {
                 message = "Open cancelled because the current scene changed during loading.";
                 return false;
             }
@@ -849,7 +858,7 @@ namespace editor {
             return true;
         }
         scenePath = result.path;
-        dirty = fileSerial != editSerial || fileGeneration != (edits ? edits->generation() : 0);
+        dirty = fileSerial != editSerial || fileGeneration != (edits ? edits->contentGeneration() : 0);
         if (postSave) postSave(world, result.path);
         return false;
     }

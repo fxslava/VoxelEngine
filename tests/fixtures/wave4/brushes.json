@@ -1,0 +1,337 @@
+[
+  {
+    "op": "height",
+    "dabs": [
+      {
+        "tool": "raise",
+        "center": [
+          0,
+          529,
+          0
+        ],
+        "radius": 4,
+        "strength": 1,
+        "frequency": 4,
+        "reference": 532
+      }
+    ]
+  },
+  {
+    "op": "undo"
+  },
+  {
+    "op": "height",
+    "dabs": [
+      {
+        "tool": "lower",
+        "center": [
+          0,
+          529,
+          0
+        ],
+        "radius": 4,
+        "strength": 1,
+        "frequency": 4,
+        "reference": 532
+      }
+    ]
+  },
+  {
+    "op": "undo"
+  },
+  {
+    "op": "height",
+    "dabs": [
+      {
+        "tool": "smooth",
+        "center": [
+          0,
+          529,
+          0
+        ],
+        "radius": 4,
+        "strength": 1,
+        "frequency": 4,
+        "reference": 532
+      }
+    ]
+  },
+  {
+    "op": "undo"
+  },
+  {
+    "op": "height",
+    "dabs": [
+      {
+        "tool": "flatten",
+        "center": [
+          0,
+          529,
+          0
+        ],
+        "radius": 4,
+        "strength": 1,
+        "frequency": 4,
+        "reference": 532
+      }
+    ]
+  },
+  {
+    "op": "undo"
+  },
+  {
+    "op": "height",
+    "dabs": [
+      {
+        "tool": "level",
+        "center": [
+          0,
+          529,
+          0
+        ],
+        "radius": 4,
+        "strength": 1,
+        "frequency": 4,
+        "reference": 532
+      }
+    ]
+  },
+  {
+    "op": "undo"
+  },
+  {
+    "op": "height",
+    "dabs": [
+      {
+        "tool": "noise",
+        "center": [
+          0,
+          529,
+          0
+        ],
+        "radius": 4,
+        "strength": 1,
+        "frequency": 4,
+        "reference": 532
+      }
+    ]
+  },
+  {
+    "op": "undo"
+  },
+  {
+    "op": "height",
+    "dabs": [
+      {
+        "tool": "terrace",
+        "center": [
+          0,
+          529,
+          0
+        ],
+        "radius": 4,
+        "strength": 1,
+        "frequency": 4,
+        "reference": 532
+      }
+    ]
+  },
+  {
+    "op": "undo"
+  },
+  {
+    "op": "height",
+    "dabs": [
+      {
+        "tool": "stamp",
+        "center": [
+          0,
+          529,
+          0
+        ],
+        "radius": 4,
+        "strength": 1,
+        "frequency": 4,
+        "reference": 532
+      }
+    ]
+  },
+  {
+    "op": "undo"
+  },
+  {
+    "op": "voxel",
+    "dabs": [
+      {
+        "tool": "add",
+        "center": [
+          0,
+          529,
+          0
+        ],
+        "radius": 4,
+        "strength": 1,
+        "frequency": 4,
+        "reference": 532
+      }
+    ]
+  },
+  {
+    "op": "undo"
+  },
+  {
+    "op": "voxel",
+    "dabs": [
+      {
+        "tool": "subtract",
+        "center": [
+          0,
+          529,
+          0
+        ],
+        "radius": 4,
+        "strength": 1,
+        "frequency": 4,
+        "reference": 532
+      }
+    ]
+  },
+  {
+    "op": "undo"
+  },
+  {
+    "op": "voxel",
+    "dabs": [
+      {
+        "tool": "smooth",
+        "center": [
+          0,
+          529,
+          0
+        ],
+        "radius": 4,
+        "strength": 1,
+        "frequency": 4,
+        "reference": 532
+      }
+    ]
+  },
+  {
+    "op": "undo"
+  },
+  {
+    "op": "voxel",
+    "dabs": [
+      {
+        "tool": "flatten",
+        "center": [
+          0,
+          529,
+          0
+        ],
+        "radius": 4,
+        "strength": 1,
+        "frequency": 4,
+        "reference": 532
+      }
+    ]
+  },
+  {
+    "op": "undo"
+  },
+  {
+    "op": "voxel",
+    "dabs": [
+      {
+        "tool": "inflate",
+        "center": [
+          0,
+          529,
+          0
+        ],
+        "radius": 4,
+        "strength": 1,
+        "frequency": 4,
+        "reference": 532
+      }
+    ]
+  },
+  {
+    "op": "undo"
+  },
+  {
+    "op": "voxel",
+    "dabs": [
+      {
+        "tool": "deflate",
+        "center": [
+          0,
+          529,
+          0
+        ],
+        "radius": 4,
+        "strength": 1,
+        "frequency": 4,
+        "reference": 532
+      }
+    ]
+  },
+  {
+    "op": "undo"
+  },
+  {
+    "op": "voxel",
+    "dabs": [
+      {
+        "tool": "noise",
+        "center": [
+          0,
+          529,
+          0
+        ],
+        "radius": 4,
+        "strength": 1,
+        "frequency": 4,
+        "reference": 532
+      }
+    ]
+  },
+  {
+    "op": "undo"
+  },
+  {
+    "op": "voxel",
+    "dabs": [
+      {
+        "tool": "stamp",
+        "center": [
+          0,
+          529,
+          0
+        ],
+        "radius": 4,
+        "strength": 1,
+        "frequency": 4,
+        "reference": 532
+      }
+    ]
+  },
+  {
+    "op": "undo"
+  },
+  {
+    "op": "ray",
+    "origin": [
+      0,
+      570,
+      0
+    ],
+    "direction": [
+      0,
+      -1,
+      0
+    ],
+    "min": 39,
+    "max": 43
+  }
+]

@@ -1384,3 +1384,282 @@ TEST_F(OfflineVoxelizerTest, ACascadeTooFullForOneProgramIsSplitRatherThanSkippe
                "that comes back as air, and the ones above it with it";
     }
 }
+
+#include "compute/svo/autonomousBrushManager.h"
+#include "compute/svo/coarsePager.h"
+#include "compute/svo/globalPageManager.h"
+#include "compute/svo/rockModifierSystem.h"
+#include "compute/svo/terrainAuthoring.h"
+#include "support/terrain_brush_reference.h"
+#include "compute/svo/vistaManager.h"
+#include "compute/svo/voxelizer.h"
+#include "core/pageIdFeedback.h"
+#include <fstream>
+#include <future>
+#include <tuple>
+
+namespace {
+struct NativeCameraLane {
+    SvoManager svo;
+    GlobalPageManager pages;
+    DensityPager fine;
+    CoarsePager coarse;
+    VistaManager vista;
+    Voxelizer vox;
+    RockModifierSystem rocks;
+    VoxelLayerRegistry layers;
+    std::vector<PageOperation> ops;
+    std::vector<ResidentPage> residents;
+    CUstream stream{};
+
+    void init(CudaManager* gpu, const SvoWorldConfig& world,
+              BakeScene& scene, VoxelDataProvider* source) {
+        stream=gpu->getMainStream();
+        ASSERT_TRUE(svo.initialize(gpu,256,world));
+        ASSERT_TRUE(pages.initialize(&svo,svo.unifiedPool()));
+        fine.setPageManager(&pages);
+        coarse.setPageManager(&pages);
+        ASSERT_TRUE(fine.initialize(gpu,&svo));
+        ASSERT_TRUE(coarse.initialize(gpu,&svo));
+        ASSERT_TRUE(vox.initialize(gpu,&svo,256));
+        ASSERT_TRUE(rocks.initialize(gpu,&svo,&vox));
+        ASSERT_TRUE(vista.initialize(world));
+        vista.setProvider(source);
+        fine.setProvider(source);
+        coarse.setProvider(source);
+        fine.setLayerRegistry(&layers);
+        coarse.setLayerRegistry(&layers);
+        CsgTreeContext ctx;
+        ctx.bandMetres=2;
+        rocks.setCsgTree(scene.registry,ctx);
+        coarse.setCsgTree(scene.registry,ctx);
+        fine.setRegenerator([this](int x,int y,int z,unsigned page,CUstream s){
+            return rocks.regenerateChunk(x,y,z,page,s,false);
+        });
+    }
+
+    ~NativeCameraLane() {
+        cuStreamSynchronize(stream);
+        layers.clear();
+        rocks.destroy();
+        vox.destroy();
+        fine.destroy();
+        coarse.destroy();
+        pages.destroy();
+        svo.destroy();
+    }
+
+    void step(int x, TerrainStore* store) {
+        fine.update(stream);
+        const float eye=float(x*32+16);
+        vista.setOccupancy([eye](const WorldBounds& b){return b.min.x<=eye && eye<b.max.x;});
+        vista.update(eye,16,16);
+        ASSERT_EQ(vista.needed().size(),1u);
+        const auto key=vista.needed().front().key;
+        ASSERT_EQ(key,makePageKey(x,0,0,0));
+        for(unsigned l=0;l<SVO_MAX_LODS;++l)
+            ASSERT_GT(vista.boxOf(l).lo[0],int(8+(1u<<l)));
+
+        ops.clear();
+        std::vector<PageOperation> batch;
+        for(unsigned round=0; round<SVO_MAX_LODS; ++round) {
+            pages.planResidency({key},24,batch);
+            for(const auto& op:batch) {
+                ops.push_back(op);
+                const auto lod=pageKeyLod(op.addKey);
+                ASSERT_LT(lod,SVO_MAX_LODS);
+                ASSERT_EQ(op.addKey,makePageKey(x>>lod,0,0,lod));
+                ASSERT_TRUE(op.granted);
+                if(store) ASSERT_EQ(store->revision({lod,x>>lod,0,0}),0u);
+                uint32_t slot=UINT32_MAX;
+                if(lod) coarse.makeResident(lod,x>>lod,slot,stream);
+                else fine.makeResident(x,0,0,slot,stream,DensityPager::ResidencyPurpose::BoundarySample);
+                ASSERT_EQ(slot,op.page);
+            }
+            if(pages.isResident(key)) break;
+        }
+        ASSERT_TRUE(pages.isResident(key));
+        svo.flipPageTables(stream);
+        ASSERT_EQ(cuStreamSynchronize(stream),CUDA_SUCCESS);
+        const auto packed=core::packPageId(x,0);
+        fine.notePageVisibility(&packed,1);
+        ASSERT_TRUE(pages.validate());
+        ASSERT_EQ(pages.coordinatorView().brokenMipChains(),0u);
+    }
+
+    void compare(NativeCameraLane& other) {
+        ASSERT_EQ(ops.size(),other.ops.size());
+        for(size_t i=0;i<ops.size();++i) {
+            auto a=ops[i],b=other.ops[i];
+            ASSERT_EQ(std::tie(a.addKey,a.evictKey,a.page,a.granted,a.evicted),
+                      std::tie(b.addKey,b.evictKey,b.page,b.granted,b.evicted));
+        }
+        pages.coordinatorView().collectResidentPages(residents);
+        other.pages.coordinatorView().collectResidentPages(other.residents);
+        ASSERT_EQ(residents.size(),other.residents.size());
+        for(size_t i=0;i<residents.size();++i) {
+            auto a=residents[i],b=other.residents[i];
+            ASSERT_EQ(std::tie(a.key,a.pageIndex,a.visibleFrame,a.residentChildren,a.ownerAllowsEviction),
+                      std::tie(b.key,b.pageIndex,b.visibleFrame,b.residentChildren,b.ownerAllowsEviction));
+        }
+        const auto& a=pages.stats();
+        const auto& b=other.pages.stats();
+        for(unsigned l=0;l<SVO_MAX_LODS;++l)
+            ASSERT_EQ(std::tie(a.requests[l],a.grants[l],a.denials[l],a.evictions[l],a.residentPages[l],a.visiblePages[l]),
+                      std::tie(b.requests[l],b.grants[l],b.denials[l],b.evictions[l],b.residentPages[l],b.visiblePages[l]));
+        ASSERT_EQ(std::tie(a.temperatureUpdates,a.hits,a.orphanRefusals,a.victimRefusals),
+                  std::tie(b.temperatureUpdates,b.hits,b.orphanRefusals,b.victimRefusals));
+        const auto& u=pages.residencyStats();
+        const auto& v=other.pages.residencyStats();
+        ASSERT_EQ(std::tie(u.plans,u.requested,u.granted,u.refused,u.fundedFree,u.fundedByEviction,u.candidates),
+                  std::tie(v.plans,v.requested,v.granted,v.refused,v.fundedFree,v.fundedByEviction,v.candidates));
+        ASSERT_EQ(pages.pinStats().pins,0u);
+        ASSERT_EQ(other.pages.pinStats().pins,0u);
+        ASSERT_EQ(svo.unifiedPool()->stats().acquires,other.svo.unifiedPool()->stats().acquires);
+    }
+};
+}
+
+class NativeTerrainIsolation : public test_utils::VoxelCodecTestBase {};
+
+TEST_F(NativeTerrainIsolation, PairedVirtualTerrain1537) {
+    namespace fs=std::filesystem;
+    using Clock=std::chrono::steady_clock;
+    struct Temp {
+        fs::path dir=fs::temp_directory_path()/("wave4-cuda-"+std::to_string(Clock::now().time_since_epoch().count()));
+        ~Temp(){std::error_code ec;fs::remove_all(dir,ec);}
+    } temp;
+    ASSERT_TRUE(fs::create_directory(temp.dir));
+    test_utils::checkTerrainBrushes(temp.dir,cuda);
+    auto world=smallWorld(16384,1,1);
+    world.coarseReservePages=0;
+    VoxelDataProvider edits;
+    ASSERT_TRUE(edits.open(temp.dir/"work",12,11) && edits.bindGrid({16384,1,1,0,0,0,1}));
+    auto& store=edits.terrain();
+    BakeScene camera,scene;
+    camera.addLayer(camera.addSphere(9000.f,{401408,9016,16}));
+    auto control=std::make_unique<NativeCameraLane>();
+    auto treatment=std::make_unique<NativeCameraLane>();
+    ASSERT_NO_FATAL_FAILURE(control->init(cuda,world,camera,nullptr));
+    ASSERT_NO_FATAL_FAILURE(treatment->init(cuda,world,camera,&edits));
+    auto kernel=makeTerrainDispatch(cuda);
+    ASSERT_TRUE(kernel);
+    AutonomousBrushManager brush;
+    ASSERT_TRUE(brush.initialize(cuda,&treatment->svo,&treatment->rocks,&edits));
+    brush.setLayerRegistry(&treatment->layers);
+    OfflineVoxelizer offline;
+    ASSERT_TRUE(offline.initialize(cuda,&treatment->svo));
+    auto layer=scene.addLayer(scene.addSphere(5.f,{240.f,16,16}));
+    auto tree=scene.build(2);
+    VoxelizeTaskDesc req;
+    req.bounds=tree.influenceBounds(layer);
+    req.layerUuid=layer;
+    req.bandMetres=2;
+    req.storage=VoxelStorageMode::Raw;
+    VoxelizeFootprint footprint;
+    ASSERT_TRUE(computeVoxelizeFootprint(world,SVO_MAX_LODS,req.bounds,footprint));
+    auto& b=footprint.box[0];
+    ASSERT_LE(b.maxX,8u);
+    VoxelLayerDesc desc;
+    desc.uuid=21;
+    desc.storage=req.storage;
+    desc.minCx=b.minX; desc.minCy=b.minY; desc.minCz=b.minZ;
+    desc.maxCx=b.maxX; desc.maxCy=b.maxY; desc.maxCz=b.maxZ;
+    TerrainImport raw;
+    raw.width=raw.height=32;
+    raw.path=temp.dir/"ramp.r32";
+    raw.x=raw.z=0;
+    raw.extentX=raw.extentZ=31;
+    raw.scale=1;
+    std::ofstream out(raw.path,std::ios::binary);
+    for(int z=0;z<32;++z) for(int x=0;x<32;++x) {
+        float v=8.f+(x+3*z)/256.f;
+        out.write(reinterpret_cast<const char*>(&v),4);
+    }
+    out.close();
+    ASSERT_TRUE(out.good());
+    auto projected=raw;
+    projected.layer=2;
+    projected.x=32;
+    auto plane=[](float x,float z,float& h){h=12+x*.0625f-z*.03125f;return true;};
+    int x=0;
+    constexpr unsigned frames=1537;
+    unsigned ops[5]{};
+    for(unsigned i=0;i<frames;++i) {
+        SCOPED_TRACE(i);
+        std::unique_ptr<VoxelLayer> target;
+        VoxelizeTask task;
+        std::future<bool> pending;
+        if(i%5==4) {
+            target=std::make_unique<VoxelLayer>();
+            ASSERT_TRUE(target->initialize(cuda,desc,16384,1,1,VoxelLayer::fileBackedPoolConfig()));
+            req.fileLayer=target.get();
+            ASSERT_TRUE(task.start(cuda,&offline,tree,req));
+        } else {
+            auto sample=i%5==3?brush.captureSampler():TerrainSampler{};
+            pending=std::async(std::launch::async,[&,sample,i]{
+                TerrainProgress p;
+                TerrainDab d;
+                d.center={16,8,16};
+                d.radius=4;
+                d.hardness=1;
+                switch(i%5) {
+                case 0: return importTerrain(store,raw,p);
+                case 1: return importTerrain(store,projected,p,plane);
+                case 2: return sculptHeight(store,{1,0,{d},kernel},p);
+                default:
+                    d.center={112,16,16};
+                    d.tool=(i/5)&1?TerrainTool::Subtract:TerrainTool::Add;
+                    return sculptVoxel(store,{3,10,{d},kernel},sample,p);
+                }
+            });
+        }
+        x=12288+int(i*19%512);
+        ASSERT_NO_FATAL_FAILURE(control->step(x,nullptr));
+        ASSERT_NO_FATAL_FAILURE(treatment->step(x,&store));
+        if(target) {
+            OfflineVoxelizeResult result;
+            auto deadline=Clock::now()+std::chrono::seconds(10);
+            while(!task.poll(result)) {
+                ASSERT_LT(Clock::now(),deadline);
+                std::this_thread::yield();
+            }
+            ASSERT_TRUE(result.ok && target->isFileBacked());
+            ASSERT_EQ(target->cache().vramBytes(),0u);
+            treatment->layers.clear();
+            ASSERT_TRUE(treatment->layers.add(std::move(target)));
+        } else ASSERT_TRUE(pending.get());
+        ++ops[i%5];
+        ASSERT_NO_FATAL_FAILURE(control->compare(*treatment));
+    }
+    auto stats=treatment->pages.residencyStats();
+    ASSERT_GT(stats.fundedByEviction,0u);
+    ASSERT_EQ(treatment->pages.stats().temperatureUpdates,frames);
+    ASSERT_EQ(store.generation(),frames-ops[4]);
+    ASSERT_EQ(treatment->fine.terrainStats().deviceBytes,0u);
+    ASSERT_EQ(treatment->coarse.terrainStats().deviceBytes,0u);
+    std::printf("CUDA paired %u frames synthetic visibility imports=%u projections=%u height=%u voxel=%u "
+                "offline=%u requests=%llu grants=%llu evictions=%llu temperatures=%llu all deltas=0\n",
+                frames,ops[0],ops[1],ops[2],ops[3],ops[4],stats.requested,stats.granted,
+                stats.fundedByEviction,treatment->pages.stats().temperatureUpdates);
+    auto slot=treatment->pages.pageOf(makePageKey(x,0,0,0));
+    raw.x=float(x*32);
+    raw.layer=4;
+    TerrainProgress p;
+    ASSERT_TRUE(importTerrain(store,raw,p));
+    ASSERT_NO_FATAL_FAILURE(control->compare(*treatment));
+    uint32_t after=UINT32_MAX;
+    auto deadline=Clock::now()+std::chrono::seconds(10);
+    while(treatment->fine.makeResident(x,0,0,after,treatment->stream,
+              DensityPager::ResidencyPurpose::BoundarySample)==ResidencyStatus::Missing) {
+        ASSERT_LT(Clock::now(),deadline);
+        std::this_thread::yield();
+    }
+    ASSERT_EQ(cuStreamSynchronize(treatment->stream),CUDA_SUCCESS);
+    ASSERT_EQ(after,slot);
+    ASSERT_GT(treatment->fine.terrainStats().uploads,0u);
+    ASSERT_EQ(treatment->pages.stats().temperatureUpdates,frames);
+    ASSERT_EQ(treatment->pages.residencyStats().granted,stats.granted);
+    brush.destroy();
+    offline.destroy();
+}

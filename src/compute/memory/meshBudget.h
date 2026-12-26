@@ -16,6 +16,7 @@ namespace compute::memory {
     struct MeshBudgetCeiling {
         // Zero means unlimited, which is what a caller with no pool yet reports.
         uint64_t budgetVertices = 0;
+        bool adaptive = false;
     };
 
     struct MeshBudgetCandidate {
@@ -35,6 +36,12 @@ namespace compute::memory {
         uint32_t lodVertices[svo::SVO_MAX_LODS] = {};
 
         bool visible = false;
+        // Anchor-local cascade masks. A measured empty or stale ancestor
+        // is deliberately not a replacement for a visible run.
+        uint16_t demanded = 0, covered = 0;
+        uint16_t selectedMask = 0;
+        uint64_t selectedAt[svo::SVO_MAX_LODS]{};
+        bool perRun = false;
     };
 
     struct MeshBudgetDrop {

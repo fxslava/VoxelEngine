@@ -6,6 +6,7 @@
 #include <memory>
 
 namespace compute::svo {
+    class TerrainStore;
     // Coordinates in units of *this* cascade. Never a LOD0 fallback pointer.
     struct VoxelChunkKey {
         uint32_t lod = 0;
@@ -90,10 +91,16 @@ namespace compute::svo {
         VoxelRead readBlocking(VoxelChunkKey key, void* dst, uint64_t* outRevision = nullptr);
 
         VoxelProviderStats stats() const;
+        TerrainStore& terrain() { return *atlas; }
+        const TerrainStore& terrain() const { return *atlas; }
+        uint64_t contentGeneration() const;
+        void markTerrainSaved(uint64_t revision);
         static void filterChild(VoxelChunkKey child, const void* childData, void* parentData);
 
     private:
         struct Impl;
         std::unique_ptr<Impl> m;
+        std::unique_ptr<TerrainStore> atlas;
+        uint64_t savedTerrain = 0;
     };
 }

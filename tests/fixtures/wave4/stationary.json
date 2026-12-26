@@ -1,0 +1,8 @@
+[
+  {"atFrame":180,"op":"teleport","eye":[1200,680,1080]},
+  {"atFrame":360,"op":"teleport","eye":[0,556,-48]},
+  {"atFrame":540,"op":"remove","layer":1},
+  {"atFrame":640,"op":"ray","origin":[0,570,0],"direction":[0,-1,0],"miss":true},
+  {"atFrame":680,"op":"undo"},
+  {"atFrame":800,"op":"ray","origin":[0,570,0],"direction":[0,-1,0],"min":39,"max":43}
+]

@@ -236,6 +236,11 @@ set(SOURCE_COMPUTE_SVO
     # Private authoring LRU and the scene's asynchronous edit provider.
     src/compute/svo/autonomousBrushManager.h src/compute/svo/autonomousBrushManager.cpp
     src/compute/svo/voxelDataProvider.h src/compute/svo/voxelDataProvider.cpp
+    src/compute/svo/terrainStore.cpp
+    src/compute/svo/terrainImport.cpp
+    src/compute/svo/terrainVoxel.cpp
+    src/compute/svo/terrainHeight.cpp
+    src/compute/svo/terrainDispatch.cpp
     # The 4x4x4 unit the codec batches in, at every cascade, plus the key that
     # tells one cascade's sectors from another's. Device-free: this is the
     # arithmetic whose failure mode is geometry in a cell nobody authored.
@@ -523,6 +528,7 @@ set(TEST_SUITES
     # than to a search inside the ledger. Fine before coarse, coldest first, never
     # a page the plan needs, never a parent with resident children.
     tests/suites/test_page_residency_planner.cpp
+    tests/suites/test_wave5_parity.cpp
     # Device-free: the four-phase frame against fakes. The ordering laws the
     # whole migration rests on, asserted before any of the GPU halves move.
     tests/suites/test_virtual_geometry_frame.cpp

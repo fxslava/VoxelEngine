@@ -3,6 +3,7 @@
 #include "compute/svo/csgSpatialIndex.h"
 #include "dxcompute/rawLayer.h"
 #include "compute/svo/voxelDataProvider.h"
+#include "compute/svo/terrainStore.h"
 #include <functional>
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -53,8 +54,12 @@ namespace dxcompute {
         void setProvider(compute::svo::VoxelDataProvider* p) { edits_ = p; resetStreaming(); }
         uint64_t revision(const Page& page) const;
         // Stage immutable copies only for jobs funded by the caller.
-        bool stage(const Page& page, uint64_t& revision, bool includeHalo = true, bool wait = false);
-        void clearStaging() { staged_.clear(); }
+        bool stage(const Page& page, uint64_t& revision, bool includeHalo = true,
+                   bool wait = false, bool includeTerrain = true);
+        void clearStaging() { staged_.clear(); terrainBytes_ = 0; }
+        static constexpr size_t TerrainStageLimit = 16u << 20;
+        size_t terrainStagedBytes() const { return terrainBytes_; }
+        uint64_t uploadBytes() const;
 
         // The caller fences reuse of the upload slot, then orders this UAV
         // before the mesher reads it on the compute queue.
@@ -78,12 +83,16 @@ namespace dxcompute {
         void rebuildIndex();
 
         struct Snapshot {
+            compute::svo::VoxelChunkKey key;
             std::array<std::vector<uint8_t>, 8> bytes;
             std::vector<std::array<RawLayer::Snapshot, 8>> sectors;
+            std::array<compute::svo::TerrainStack, 8> terrain;
+            size_t terrainBytes = 0;
         };
         std::unordered_map<unsigned, Snapshot> staged_;
+        size_t terrainBytes_ = 0;
         void resetStreaming() {
-            staged_.clear();
+            clearStaging();
             trimOnReuse_.fill(true);
         }
         compute::svo::VoxelDataProvider* edits_ = nullptr;

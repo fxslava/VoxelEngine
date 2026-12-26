@@ -1,0 +1,94 @@
+#pragma once
+#include "terrainStore.h"
+#include <atomic>
+#include <functional>
+#include <string>
+
+namespace compute::svo {
+struct TerrainPoint { float x=0, y=0, z=0; };
+struct TerrainProgress {
+    std::atomic<float> fraction{0};
+    std::atomic<bool> cancel{false};
+    std::string message; // read after completion only
+    float minimum=0, maximum=0;
+    uint64_t scratchPeak=0, finePages=0, ancestors=0;
+    // Private worker accumulator. Union only changed samples within a batch.
+    TerrainBounds changed{};
+    bool hasBounds=false;
+    void include(double x,double y,double z) {
+        const std::array<double,3> point{x,y,z};
+        if(!hasBounds) { changed={point,point}; hasBounds=true; return; }
+        for(int i=0;i<3;++i) {
+            changed.low[i]=std::min(changed.low[i],point[i]);
+            changed.high[i]=std::max(changed.high[i],point[i]);
+        }
+    }
+};
+struct TerrainImport {
+    std::filesystem::path path;
+    uint32_t width=8192, height=8192;
+    bool bigEndian=false, flipX=false, flipZ=false, transpose=false, nearest=false, centers=false;
+    bool unsigned16=false;
+    float x=-2500, z=-2500, extentX=5000, extentZ=5000, bottom=0, offset=0, scale=2600;
+    uint64_t layer=1;
+    int32_t order=0;
+    TerrainOp op=TerrainOp::Union;
+};
+using TerrainProjection = std::function<bool(float x,float z,float& worldHeight)>;
+bool importTerrain(TerrainStore&, const TerrainImport&, TerrainProgress&, TerrainProjection projection={});
+// Build height metadata and ancestors from this transaction's latest consistent children.
+bool putHeightTile(TerrainStore::Transaction&, const VoxelEditGrid&, TerrainPage&);
+bool filterHeightAncestors(TerrainStore::Transaction&, const VoxelEditGrid&, uint64_t layer,
+                           const std::vector<VoxelChunkKey>& dirty, TerrainProgress&);
+enum class TerrainTool { Raise, Lower, Smooth, Flatten, Level, Noise, Terrace, Stamp,
+                         Add, Subtract, Inflate, Deflate };
+struct TerrainDab {
+    TerrainPoint center;
+    float radius=5, strength=1, hardness=0.25f, falloff=1, reference=0, frequency=1;
+    TerrainTool tool=TerrainTool::Raise;
+    bool invert=false, square=false;
+};
+// Interactive tools use metres/s or a response rate in inverse seconds.
+// Scripted dabs and discrete stamps retain their explicit per-dab strength.
+inline float frameStrength(const TerrainDab& d, bool voxel, float seconds) {
+    if(d.tool==TerrainTool::Stamp) return d.strength;
+    const auto amount=d.strength*seconds;
+    const bool linear=voxel ? d.tool==TerrainTool::Inflate || d.tool==TerrainTool::Deflate ||
+                              d.tool==TerrainTool::Noise
+                            : d.tool==TerrainTool::Raise || d.tool==TerrainTool::Lower ||
+                              d.tool==TerrainTool::Noise;
+    return linear ? amount : -std::expm1(-amount);
+}
+struct TerrainKernelInput {
+    TerrainDab dab;
+    TerrainPoint origin;
+    float pitch;
+    const uint8_t* input;
+    uint8_t* output;
+    uint32_t neighbors;
+    bool height=false;
+    float bottom=0;
+};
+using TerrainDispatch = std::function<bool(const TerrainKernelInput&)>;
+TerrainDispatch makeTerrainDispatch(void* device);
+struct TerrainStroke {
+    uint64_t layer=1;
+    int32_t order=0;
+    std::vector<TerrainDab> dabs;
+    TerrainDispatch dispatch;
+};
+using TerrainSampler = std::function<bool(VoxelChunkKey, uint8_t*)>; // worker, 32^3 final XZY from private GPU
+// Explicitly lossy top-surface projection, never selected implicitly.
+bool projectTerrain(TerrainStore&, const TerrainImport&, TerrainProgress&, const TerrainSampler&);
+struct TerrainHit { TerrainPoint point, normal; float distance=0; };
+enum class TerrainRay { Hit, Miss, Pending };
+TerrainRay raycastTerrain(const VoxelEditGrid&, const TerrainSampler&, TerrainPoint origin,
+                          TerrainPoint direction, float farDistance, TerrainHit&);
+// Append one input batch to the worker's open stroke. Rebuild the touched
+// ancestors before exposing any changed samples. A no-op (finePages == 0)
+// is valid during dragging. The caller must abort on the first failure.
+bool stageHeight(TerrainStore&, TerrainStore::Transaction&, const TerrainStroke&, TerrainProgress&);
+bool stageVoxel(TerrainStore&, TerrainStore::Transaction&, const TerrainStroke&, const TerrainSampler&, TerrainProgress&);
+bool sculptHeight(TerrainStore&, const TerrainStroke&, TerrainProgress&);
+bool sculptVoxel(TerrainStore&, const TerrainStroke&, const TerrainSampler&, TerrainProgress&);
+} // namespace compute::svo

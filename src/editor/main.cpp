@@ -2,14 +2,16 @@
 #include <shellapi.h>
 
 #include <cctype>
+#include <cwchar>
 #include <string>
+#include <stdexcept>
 
 #ifdef VOXEL_DX12_ONLY
 #include "editor/nativeEntry.h"
 #include <filesystem>
-#include <stdexcept>
 #else
 #include "compute/svo/sectorCodec.h"
+#include "editor/contentDirectory.h"
 #endif
 #include "core/logger.h"
 #include "editor/editorApp.h"
@@ -153,16 +155,62 @@ namespace {
                 options.noSplash = true;
                 continue;
             }
+            if (wcscmp(argv[i], L"--initial-camera") == 0 && i+5 < argc) {
+                options.headlessCameraSet = true;
+                for (auto& v : options.headlessEye) v = static_cast<float>(_wtof(argv[++i]));
+                options.headlessPitch = static_cast<float>(_wtof(argv[++i]));
+                options.headlessPivot = static_cast<float>(_wtof(argv[++i]));
+                continue;
+            }
+            if (wcscmp(argv[i], L"--sculpt-start") == 0) {
+                if (++i>=argc) throw std::invalid_argument("Missing --sculpt-start tick");
+                wchar_t* end=nullptr;
+                const auto tick=std::wcstoul(argv[i],&end,10);
+                if (*end || tick<20 || tick>100000)
+                    throw std::invalid_argument("--sculpt-start expects a tick from 20 to 100000");
+                options.sculptStart=static_cast<uint32_t>(tick);
+                continue;
+            }
+            if (wcscmp(argv[i], L"--stationary-sculpt") == 0) {
+                options.stationarySculpt=true;
+                continue;
+            }
+            if (wcscmp(argv[i], L"--sculpt-travel") == 0) {
+                options.sculptTravel=true;
+                continue;
+            }
+            if (wcscmp(argv[i], L"--exercise-sculpt-live") == 0) {
+                if (++i>=argc) throw std::invalid_argument("Missing --exercise-sculpt-live mode");
+                const auto mode=narrow(argv[i]);
+                if (mode!="height" && mode!="voxel" && mode!="cancel-height" && mode!="cancel-voxel")
+                    throw std::invalid_argument("Unknown --exercise-sculpt-live mode");
+                options.liveSculpt=mode;
+                options.exerciseSculpt=options.showSculpt=true;
+                continue;
+            }
+            if (wcscmp(argv[i], L"--exercise-sculpt") == 0) {
+                options.exerciseSculpt = options.showSculpt = true;
+                continue;
+            }
+            if (wcscmp(argv[i], L"--show-sculpt") == 0 || wcscmp(argv[i], L"--show-sculpt-voxel") == 0) {
+                options.showSculpt = true;
+                options.startVoxelSculpt = wcscmp(argv[i], L"--show-sculpt-voxel") == 0;
+                continue;
+            }
+            if (wcscmp(argv[i], L"--terrain-script") == 0 && i+1 < argc) {
+                options.terrainScript = std::filesystem::absolute(argv[++i]).string();
+                continue;
+            }
+            if (wcscmp(argv[i], L"--capture-dir") == 0 && i+1 < argc) {
+                options.captureDir = std::filesystem::absolute(argv[++i]).string();
+                continue;
+            }
 #ifdef VOXEL_DX12_ONLY
             const std::wstring_view flag = argv[i];
             if (flag == L"--debug-layer") continue;
             if (flag == L"--exercise-authoring") { options.exerciseAuthoring = true; continue; }
             if (flag == L"--exercise-edits") { options.exerciseEdits = true; continue; }
-            if (flag == L"--capture-dir" && i+1 < argc) {
-                options.captureDir = std::filesystem::absolute(argv[++i]).string();
-                continue;
-            }
-            if (flag != L"--scene" && flag != L"--headless" && flag != L"--headless-size" &&
+            if (flag != L"--no-feedback" && flag != L"--switch-scene" && flag != L"--scene" && flag != L"--headless" && flag != L"--headless-size" &&
                 flag != L"--headless-camera" && flag != L"--headless-pitch" &&
                 flag != L"--headless-pivot" && flag != L"--exit-after-frame" &&
                 flag != L"--voxelize-layer" && flag != L"--voxelize-after" &&
@@ -172,6 +220,8 @@ namespace {
 #endif
             if (wcscmp(argv[i], L"--exit-after-frame") == 0 && i + 1 < argc) {
                 options.exitAfterFrame = static_cast<uint64_t>(_wtoi64(argv[++i]));
+            } else if (wcscmp(argv[i], L"--switch-scene") == 0 && i + 1 < argc) {
+                options.switchScene = narrow(argv[++i]);
             } else if (wcscmp(argv[i], L"--scene") == 0 && i + 1 < argc) {
                 options.startupScene = narrow(argv[++i]);
             } else if (wcscmp(argv[i], L"--play") == 0) {
@@ -321,13 +371,19 @@ int editor::runNativeEditor(Microsoft::WRL::ComPtr<ID3D12InfoQueue>* debugQueue)
     if (!options.headlessWidth || !options.headlessHeight ||
         options.headlessWidth > 8192 || options.headlessHeight > 8192)
         throw std::invalid_argument("Invalid viewport");
-    if (!options.captureDir.empty()) std::filesystem::create_directories(options.captureDir);
 #else
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+    try {
+        editor::selectContentDirectory();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "%s\n",e.what());
+        return 1;
+    }
     core::Logger::init();
 
     const editor::EditorRunOptions options = parseCommandLine();
 #endif
+    if (!options.captureDir.empty()) std::filesystem::create_directories(options.captureDir);
     if (options.headless) {
         LOG_INFO("[Editor] Headless: fixed camera route, scene target pinned to {}x{}, "
                  "exiting after {} frame(s).",
@@ -385,6 +441,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     return app.failedToBoot() ? 1 : result;
 #else
     app.run();
-    return app.failedToBoot() ? editor::kCudaBootFailed : 0;
+    if (app.failedComputeStartup()) return editor::kCudaBootFailed;
+    return app.failedToBoot() ? 1 : 0;
 #endif
 }

@@ -308,6 +308,7 @@ namespace compute::svo {
 
     bool CsgSpatialIndex::mayHoldGeometry(const WorldBounds& box) const {
         if (!m_built || m_worldIsCovered) return true;
+        if (!m_stats.entries) return false;
 
         int32_t x0, y0, z0, x1, y1, z1;
         if (!chunkRangeOf(box, x0, y0, z0, x1, y1, z1)) return false;
@@ -319,11 +320,9 @@ namespace compute::svo {
             for (int32_t cz = z0; cz <= z1; ++cz) {
                 const size_t row = static_cast<size_t>(cy) * gridX * gridZ
                                  + static_cast<size_t>(cz) * gridX;
-                for (int32_t cx = x0; cx <= x1; ++cx) {
-                    const size_t chunk = row + static_cast<size_t>(cx);
-                    if (chunk + 1 >= m_chunkOffset.size()) continue;
-                    if (m_chunkOffset[chunk + 1] != m_chunkOffset[chunk]) return true;
-                }
+                // Monotone CSR offsets test a contiguous X interval in O(1).
+                const auto end=row+static_cast<size_t>(x1)+1;
+                if (end < m_chunkOffset.size() && m_chunkOffset[end]!=m_chunkOffset[row+x0]) return true;
             }
         }
         return false;

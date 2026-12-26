@@ -129,6 +129,7 @@ bool DensityPager::initialize(CudaManager* cuda, SvoManager* svo,
 }
 
 void DensityPager::destroy() {
+    m_terrain.destroy();
     m_uploads.destroy();
     m_provider = nullptr;
     m_layers = nullptr;
@@ -176,15 +177,17 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
 
     PROFILE_CPU("pager: makeResident");
 
-    const uint64_t revision = m_provider ? m_provider->revision({0, cx, cy, cz}) : 0;
-    if (revision) return uploadEdit(cx, cy, cz, outPageIndex, stream, purpose, revision, false);
+    const VoxelChunkKey unit{0, cx, cy, cz};
+    const uint64_t revision = m_provider ? m_provider->revision(unit) : 0;
+    const uint64_t terrain = m_provider ? m_provider->terrain().revision(unit) : 0;
+    if (revision) return uploadEdit(cx, cy, cz, outPageIndex, stream, purpose, revision, terrain, false);
 
 
     // THE WINDOW FIRST, AND ON A HIT NOTHING ELSE RUNS. It answers Missing rather than
     // falling through when the chunk is inside a baked footprint -- there the read is in
     // flight and a hole is the honest answer; rebuilding from CSG would be correct and
     // would put the cost this shift deleted straight back into the frame.
-    if (streamed() && !needsComposition(cx, cy, cz)) {
+    if (!terrain && streamed() && !needsComposition(cx, cy, cz)) {
         const ResidencyStatus st =
             makeResidentStreamed(cx, cy, cz, macroIdx, outPageIndex, stream, purpose);
         if (st != ResidencyStatus::Missing) return st;
@@ -195,17 +198,17 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
     }
 
     if (!layersReady(cx, cy, cz)) return ResidencyStatus::Missing;
-    return makeResidentComposed(cx, cy, cz, macroIdx, outPageIndex, stream, purpose);
+    return makeResidentComposed(cx, cy, cz, macroIdx, outPageIndex, stream, purpose, terrain);
 }
 
 ResidencyStatus DensityPager::uploadEdit(int32_t cx, int32_t cy, int32_t cz,
                                          uint32_t& page, CUstream stream,
-                                         ResidencyPurpose purpose, uint64_t revision,
+                                         ResidencyPurpose purpose, uint64_t revision, uint64_t terrain,
                                          bool batched) {
     static_assert(VoxelDataProvider::pageBytes == SVO_PAGE_VOXELS);
     const uint32_t macro = macroIndex(cx, cy, cz);
     uint32_t slot = m_arena.slotOf(macro);
-    if (slot != kInvalidSlot && !m_stale[slot] && m_slotRevision[slot] == revision) {
+    if (slot != kInvalidSlot && !m_stale[slot] && m_slotRevision[slot] == revision + terrain) {
         if (purpose == ResidencyPurpose::Requested && m_slotOwesAnnounce[slot]) {
             m_slotOwesAnnounce[slot] = 0;
             m_svo->announceChunkMeshable(cx, cy, cz);
@@ -214,6 +217,8 @@ ResidencyStatus DensityPager::uploadEdit(int32_t cx, int32_t cy, int32_t cz,
         page = slot;
         return ResidencyStatus::AlreadyResident;
     }
+    if (terrain && !m_terrain.prepare(*m_cuda, m_provider->terrain(), {0, cx, cy, cz}, terrain))
+        return ResidencyStatus::Missing;
     if (!stream || !m_uploads.prepare(*m_provider, {0, cx, cy, cz}, revision))
         return ResidencyStatus::Missing;
 
@@ -229,8 +234,12 @@ ResidencyStatus DensityPager::uploadEdit(int32_t cx, int32_t cy, int32_t cz,
     m_stale[slot] = 1;
     if (!m_uploads.upload(m_svo->getVoxelPool(0) + size_t(slot) * SVO_PAGE_VOXELS, stream))
         return ResidencyStatus::Missing;
+    const auto& world = m_svo->getWorldConfig();
+    if (terrain && !m_terrain.apply(m_svo->getVoxelPool(0) + size_t(slot) * SVO_PAGE_VOXELS,
+                                   cy, world.worldMin.y, world.getVoxelSizeX(), stream))
+        return ResidencyStatus::Missing;
     regenerateMips(macro, slot, stream);
-    m_slotRevision[slot] = revision;
+    m_slotRevision[slot] = revision + terrain;
     m_stale[slot] = 0;
     const bool announce = purpose == ResidencyPurpose::Requested;
     m_slotOwesAnnounce[slot] = announce ? 0u : 1u;
@@ -248,9 +257,11 @@ DensityPager::BatchedResidency DensityPager::makeResidentBatched(
 
     if (!m_cuda || !inGrid(cx, cy, cz)) return BatchedResidency::Invalid;
 
-    const uint64_t revision = m_provider ? m_provider->revision({0, cx, cy, cz}) : 0;
+    const VoxelChunkKey unit{0, cx, cy, cz};
+    const uint64_t revision = m_provider ? m_provider->revision(unit) : 0;
+    const uint64_t terrain = m_provider ? m_provider->terrain().revision(unit) : 0;
     if (revision) {
-        switch (uploadEdit(cx, cy, cz, outPageIndex, consumer, purpose, revision, true)) {
+        switch (uploadEdit(cx, cy, cz, outPageIndex, consumer, purpose, revision, terrain, true)) {
         case ResidencyStatus::AlreadyResident: return BatchedResidency::AlreadyResident;
         case ResidencyStatus::Decoded: return BatchedResidency::Uploaded;
         case ResidencyStatus::ArenaFull: return BatchedResidency::ArenaFull;
@@ -264,7 +275,7 @@ DensityPager::BatchedResidency DensityPager::makeResidentBatched(
     // streamer handed over, and the window dropping the source does not make that copy
     // wrong. Nothing is owed, so this costs the batch neither a pair nor a table write.
     if (m_arena.isResident(macroIdx) && !m_stale[m_arena.slotOf(macroIdx)]
-        && m_slotRevision[m_arena.slotOf(macroIdx)] == 0) {
+        && m_slotRevision[m_arena.slotOf(macroIdx)] == terrain) {
         uint32_t slot = 0, evicted = UINT32_MAX;
         const AcquireStatus acquired = m_arena.acquire(macroIdx, slot, evicted);
         if (acquired == AcquireStatus::Full) {
@@ -282,7 +293,7 @@ DensityPager::BatchedResidency DensityPager::makeResidentBatched(
         return BatchedResidency::AlreadyResident;
     }
 
-    if (!streamed() || needsComposition(cx, cy, cz)) {
+    if (terrain || !streamed() || needsComposition(cx, cy, cz)) {
         return layersReady(cx, cy, cz) ? BatchedResidency::NeedsComposer : BatchedResidency::Pending;
     }
 
@@ -354,7 +365,11 @@ DensityPager::BatchedResidency DensityPager::makeResidentBatched(
 ResidencyStatus DensityPager::makeResidentComposed(int32_t cx, int32_t cy, int32_t cz,
                                                    uint32_t macroIdx, uint32_t& outPageIndex,
                                                    CUstream stream,
-                                                   ResidencyPurpose purpose) {
+                                                   ResidencyPurpose purpose, uint64_t terrain) {
+    const auto old = m_arena.slotOf(macroIdx);
+    if (terrain && (old == kInvalidSlot || m_stale[old] || m_slotRevision[old] != terrain) &&
+        (!stream || !m_terrain.prepare(*m_cuda, m_provider->terrain(), {0, cx, cy, cz}, terrain)))
+        return ResidencyStatus::Missing;
     uint32_t slot = 0, evictedMacro = UINT32_MAX;
 
     m_residencyPolicy.setDemandGrants(purpose != ResidencyPurpose::BoundarySample);
@@ -368,7 +383,7 @@ ResidencyStatus DensityPager::makeResidentComposed(int32_t cx, int32_t cy, int32
 
     outPageIndex = slot;
 
-    if (acquired == AcquireStatus::AlreadyResident && !m_stale[slot] && !m_slotRevision[slot]) {
+    if (acquired == AcquireStatus::AlreadyResident && !m_stale[slot] && m_slotRevision[slot] == terrain) {
         if (purpose == ResidencyPurpose::Requested && m_slotOwesAnnounce[slot]) {
             m_slotOwesAnnounce[slot] = 0;
             m_svo->announceChunkMeshable(cx, cy, cz);
@@ -408,14 +423,21 @@ ResidencyStatus DensityPager::makeResidentComposed(int32_t cx, int32_t cy, int32
         PROFILE_CPU("pager: regenerate");
         regenerated = m_regenerate(cx, cy, cz, outPageIndex, stream);
         if (!regenerated) return pending();
-        regenerateMips(macroIdx, outPageIndex, stream);
-
     }
+
+    if (terrain) {
+        const auto& world = m_svo->getWorldConfig();
+        if (!m_terrain.apply(page0, cy, world.worldMin.y, world.getVoxelSizeX(), stream))
+            return pending();
+        m_slotRevision[slot] = terrain;
+        regenerated = true;
+    }
+    if (regenerated) regenerateMips(macroIdx, outPageIndex, stream);
 
     const uint32_t* table = m_svo->getHostPageTable();
     const bool gainedDensity = !table || table[macroIdx] != SVO_PAGE_COMPRESSED;
 
-    const bool wantsMesh   = gainedDensity || decoded;
+    const bool wantsMesh   = gainedDensity || decoded || terrain;
     const bool announceNow = wantsMesh && purpose == ResidencyPurpose::Requested;
 
     m_slotOwesAnnounce[slot] = (wantsMesh && !announceNow) ? 1u : 0u;
@@ -678,7 +700,7 @@ void DensityPager::resetResidency() {
     std::fill(m_slotOwesAnnounce.begin(), m_slotOwesAnnounce.end(), (uint8_t)0);
 }
 
-void DensityPager::notePageVisibility(const uint32_t* packedIds, uint32_t count) {
+void DensityPager::notePageVisibility(const uint32_t* packedIds, uint32_t count, bool selected) {
     for (uint32_t& n : m_visibleByLod) n = 0;
 
     m_visibleWanted.clear();
@@ -697,6 +719,7 @@ void DensityPager::notePageVisibility(const uint32_t* packedIds, uint32_t count)
         const uint32_t lod = core::pageIdLod(packed);
         if (lod >= SVO_MAX_LODS) continue;
         ++m_visibleByLod[lod];
+        if (!selected) continue;
 
         if (lod != 0 && m_coarseKeyed) {
             auto* owner = m_pages ? m_pages->owner(lod) : nullptr;

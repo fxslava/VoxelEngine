@@ -936,3 +936,125 @@ TEST(VirtualGeometryFrameIsolation, ReplacementIsVisibilityGatedAndNeverBorrowsA
     ASSERT_EQ(sink.meshed.size(), 1u);
     EXPECT_EQ(sink.meshed[0].addKey, visible);
 }
+
+TEST(VirtualGeometryFrameIsolation, FocusChoosesSameRetainedRegionInBothCoordinateSpaces) {
+    class RevisionLedger final : public FakeLedger {
+    public:
+        bool needsRefresh(PageKey k) const override { return isResident(k); }
+    } ledger;
+    const auto tip=key(11,7,5,0);
+    for(const auto mask:{UINT32_MAX,4u,0u}) {
+        const auto target=mask==UINT32_MAX ? key(2,1,1,2) : mask ? key(8,4,4,2) : key(11,7,5,2);
+        const auto a=key(0,0,0,0), b=key(1,0,0,0);
+        ledger.pages.clear();
+        ledger.add(a,1); ledger.add(b,2); ledger.add(target,3);
+        VirtualGeometryFrame frame;
+        frame.phase1({{a,0},{b,1},{target,2},{target,2}},ledger);
+        ASSERT_EQ(frame.phase2({},0,2,tip,mask),2u);
+        EXPECT_EQ(frame.batch().front().addKey,a);
+        EXPECT_EQ(frame.batch().back().addKey,target);
+        EXPECT_TRUE(frame.batch().back().refresh);
+        EXPECT_FALSE(frame.batch().back().evicts());
+        EXPECT_TRUE(frame.additions().empty());
+    }
+}
+
+TEST(VirtualGeometryFrameIsolation, SelectedCoverAndEveryCascadeProgressWithoutFineResidency) {
+    class RevisionLedger final : public FakeLedger {
+    public:
+        bool needsRefresh(PageKey k) const override { return isResident(k); }
+    };
+    for (const auto mask : {UINT32_MAX, 0x7feu}) for (unsigned first : {0u,2u,4u}) {
+        RevisionLedger ledger;
+        VirtualGeometryFrame frame;
+        std::vector<NeededChunk> wanted;
+        const auto tip=key(128,27,127,0);
+        const auto anchor=[&](unsigned lod) {
+            const auto shift=mask==UINT32_MAX ? 0u : lod;
+            return key((128>>lod)<<shift,(27>>lod)<<shift,(127>>lod)<<shift,lod);
+        };
+        // Input center's L4 ancestor is still covering incomplete children.
+        const std::unordered_set<PageKey> selected{key(8,1,7,4)};
+        auto add=[&](PageKey k) {
+            ledger.add(k,static_cast<uint32_t>(wanted.size()));
+            wanted.push_back({k,static_cast<float>(wanted.size())});
+        };
+        for(unsigned i=0;i<60;++i) add(key(i,5,50,first));
+        for(unsigned l=first;l<=10;++l) add(anchor(l));
+        const auto dormant=key(200,2,20,first);
+        ledger.add(dormant,100);
+        std::unordered_set<PageKey> seen;
+        for(unsigned tick=0;tick<20;++tick) {
+            frame.phase1(wanted,ledger);
+            ASSERT_EQ(frame.phase2({},0,8,tip,mask,8,&selected),8u);
+            std::unordered_set<PageKey> current;
+            for(const auto& op:frame.batch()) {
+                EXPECT_TRUE(op.refresh);
+                EXPECT_FALSE(op.evicts());
+                EXPECT_NE(op.addKey,dormant);
+                EXPECT_TRUE(current.insert(op.addKey).second);
+                seen.insert(op.addKey);
+            }
+            EXPECT_EQ(current.count(anchor(4)),1u);
+            EXPECT_EQ(current.count(anchor(first)),1u);
+        }
+        EXPECT_EQ(seen.size(),wanted.size());
+    }
+}
+
+TEST(VirtualGeometryFrameIsolation, LatchedCameraAdmissionCannotConsumeAVictimOrRegressRevision) {
+    GeometryOperation op;
+    op.addKey=key(9,8,7,2);
+    EXPECT_FALSE(compute::svo::canLatchPreview(op,0,9));
+    op.slot=5;
+    EXPECT_TRUE(compute::svo::canLatchPreview(op,0,9));
+    EXPECT_FALSE(compute::svo::canLatchPreview(op,9,9));
+    EXPECT_FALSE(compute::svo::canLatchPreview(op,10,9));
+    op.evictKey=key(10,8,7,2);
+    EXPECT_FALSE(compute::svo::canLatchPreview(op,0,9));
+    EXPECT_FALSE(compute::svo::estimateStillWanted(op,{op.addKey},8,8,9,10));
+    EXPECT_FALSE(compute::svo::estimateStillWanted(op,{op.addKey,op.evictKey},8,8,9,9));
+}
+
+TEST(VirtualGeometryFrameIsolation, DirtyQueueIsExclusiveDeduplicatedAndFairUnderRepeatedEdits) {
+    class RevisionLedger final : public FakeLedger {
+    public:
+        bool needsRefresh(PageKey k) const override { return isResident(k); }
+    } ledger;
+    std::vector<NeededChunk> wanted;
+    for (int i = 0; i < 10; ++i) {
+        const auto k = key(i,0,0,0);
+        ledger.add(k,i);
+        wanted.push_back({k,float(i)});
+        wanted.push_back({k,float(i)});
+    }
+    const auto incoming = key(20,0,0,0);
+    const auto victim = key(21,0,0,0);
+    ledger.add(victim,10);
+    wanted.push_back({incoming,1});
+    wanted.push_back({incoming,1});
+    VirtualGeometryFrame frame;
+    std::unordered_set<PageKey> served;
+    for (int i = 0; i < 5; ++i) {
+        frame.phase1(wanted, ledger);
+        ASSERT_EQ(frame.refreshes().size(),10u);
+        ASSERT_EQ(frame.additions().size(),1u);
+        ASSERT_EQ(frame.evictions().size(),1u);
+        ASSERT_EQ(frame.phase2({},1,3),3u);
+        EXPECT_EQ(frame.batch()[0].addKey,incoming);
+        EXPECT_EQ(frame.batch()[0].evictKey,victim);
+        EXPECT_FALSE(frame.batch()[0].refresh);
+        for (size_t j=1; j<3; ++j) {
+            const auto& op = frame.batch()[j];
+            EXPECT_TRUE(op.refresh);
+            EXPECT_FALSE(op.evicts());
+            EXPECT_EQ(op.slot,kInvalidGeometrySlot);
+            EXPECT_NE(op.addKey,victim);
+            EXPECT_TRUE(served.insert(op.addKey).second);
+        }
+    }
+    frame.phase1({{victim,0}}, ledger);
+    ASSERT_EQ(frame.refreshes().size(),1u);
+    EXPECT_EQ(frame.refreshes().front().key,victim);
+    EXPECT_EQ(frame.evictions().size(),10u);
+}

@@ -1,5 +1,6 @@
 #pragma once
 #include "compute/svo/vistaManager.h"
+#include "compute/svo/adaptiveResidency.h"
 #include "dxcompute/density.h"
 #include "dxcompute/mesh.h"
 #include "dxcompute/renderPacket.h"
@@ -25,7 +26,10 @@ namespace dxcompute {
         // Most recently completed diagnostics. Never force a readback for UI.
         MeshStats gpu{};
         uint64_t dirty = 0, refreshed = 0, temperatures = 0, transfers = 0, requests = 0;
+        uint64_t refreshSlotChecks = 0, refreshSlotChanges = 0, refreshDeferred = 0;
         uint64_t densityBytes = 0, planningMicros = 0;
+        unsigned vistaRoots = 0, feedbackIds = 0, splits = 0, dependencies = 0;
+        std::array<unsigned, compute::svo::SVO_MAX_LODS> demands{};
     };
 
     // The CUDA manager's allocator and interop resources are CUDA-specific.
@@ -33,7 +37,7 @@ namespace dxcompute {
     class VirtualGeometryManager final : private compute::svo::IGeometryPhaseSink {
         using Key = compute::svo::PageKey;
         using Ops = std::vector<compute::svo::GeometryOperation>;
-        static constexpr unsigned Slots = Residency::Slots, Batch = 24, Refresh = 8, Frames = 2;
+        static constexpr unsigned Slots = Residency::Slots, Batch = compute::svo::kCameraAdmissionsPerFrame, Refresh = compute::svo::kRefreshesPerFrame, Frames = 2;
         struct Frame {
             rhi::gpuBuffer commands;
             uint64_t fence = 0;
@@ -59,17 +63,19 @@ namespace dxcompute {
         compute::svo::VistaManager vista_;
         compute::svo::VirtualGeometryFrame plan_;
         Residency residency_;
+        compute::svo::AdaptiveResidency adaptive_;
         unsigned minimumLod_ = 0;
         GeometryStats stats_;
         Density source_;
         compute::svo::VoxelDataProvider* edits_ = nullptr;
         uint64_t generation_ = 0;
-        std::vector<Key> refreshed_;
+        std::vector<std::pair<Key,unsigned>> refreshed_;
         Mesh mesh_;
         rhi::d3d12CommandList list_;
         rhi::d3d12CommandQueue queue_;
         Microsoft::WRL::ComPtr<ID3D12Fence> ready_;
-        std::vector<compute::svo::NeededChunk> wanted_;
+        std::vector<compute::svo::NeededChunk> roots_, wanted_;
+        void refineCoverage(DirectX::XMFLOAT3 eye);
         std::unordered_set<Key> visible_;
         std::vector<Page> batch_, survivors_, stableLayout_;
         unsigned stableFrames_ = 0;

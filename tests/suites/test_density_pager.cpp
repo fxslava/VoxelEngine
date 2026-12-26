@@ -3,6 +3,8 @@
 #include "densityPagerFixture.h"
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -575,6 +577,24 @@ TEST_F(DensityPagerAnnounceTest, ABoundarySampleNeverAnnouncesTheChunkAsMeshable
     EXPECT_EQ(pager.stats().boundarySampleFaults, 1u);
 }
 
+TEST_F(DensityPagerAnnounceTest, BindingAPageThePlanAlreadyGrantedIsNotADrift) {
+    bringUp( 4);
+    predict(1, 0, 1);
+
+    uint32_t page = UINT32_MAX;
+    ASSERT_NE(pager.makeResident(1, 0, 1, page, stream), ResidencyStatus::ArenaFull);
+    ASSERT_TRUE(pager.arena().isResident(macroOf(1, 0, 1)));
+
+    const CoordinatorResidencyStats& res = pager.residencyStats();
+    EXPECT_EQ(res.planned, 1u) << "the bind did not recognise the page as one the plan named";
+    EXPECT_EQ(res.grants, 1u)  << "a page was handed out and not counted as a grant";
+    EXPECT_EQ(res.onDemandGrants, 0u)
+        << "the plan had already granted this page; allocating a second one behind it is the "
+           "debt the pull-only cache exists to pay off";
+    EXPECT_EQ(res.desyncs, 0u)
+        << "the ledger leading the arena is the design, not a divergence";
+}
+
 TEST_F(DensityPagerAnnounceTest, AChunkSomebodyActuallyWantsIsStillAnnounced) {
     bringUp( 4);
     drainAnnounced();
@@ -824,4 +844,86 @@ TEST_F(DensityPagerTest, InvalidationDoesNotChangeTheLedgerOrTouchTemperature) {
     EXPECT_EQ(refreshed, page);
     EXPECT_EQ(svo.unifiedPool()->stats().acquires, pool.acquires);
     EXPECT_TRUE(pages->validate());
+}
+
+TEST_F(DensityPagerTest, VirtualTerrainIsColdUntilDemandAndRefreshesInPlace) {
+    namespace fs = std::filesystem;
+    bringUp(2);
+    const auto path = fs::temp_directory_path() /
+        ("IsolithCUDA-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    VoxelDataProvider data;
+    ASSERT_TRUE(data.open(path));
+    ASSERT_TRUE(data.bindGrid({4,4,4,0,0,0,1}));
+    pager.setProvider(&data);
+    auto& store = data.terrain();
+    TerrainPage tile{};
+    tile.desc.layer = 11;
+    tile.desc.bottom = 4;
+    tile.desc.minimum = 29;
+    tile.desc.maximum = 44.5f;
+    tile.desc.lastY = 1;
+    tile.bytes.resize(4096);
+    for (unsigned i = 0; i < 1024; ++i) {
+        const float h = (i == 9) ? TerrainHole : 29.f + float(i % 32) * .5f;
+        std::memcpy(tile.bytes.data() + i * 4, &h, 4);
+    }
+    TerrainPage tunnel{};
+    tunnel.desc.layer = 12;
+    tunnel.desc.kind = TerrainKind::Voxel;
+    tunnel.desc.op = TerrainOp::Masked;
+    tunnel.desc.order = 1;
+    tunnel.bytes.resize(65536, 0);
+    const int cut = 12 * 1024 + 97;
+    tunnel.bytes[32768 + cut] = 255;
+
+    const auto version = svo.getTableVersion();
+    {
+        auto tx = store.begin();
+        ASSERT_TRUE(tx && tx->put(tile) && tx->put(tunnel) && tx->commit());
+    }
+    EXPECT_EQ(svo.getTableVersion(), version);
+    EXPECT_EQ(pager.terrainStats().deviceBytes, 0u);
+    EXPECT_EQ(pager.pageManager()->residencyStats().requested, 0u);
+    ASSERT_TRUE(data.close());
+    ASSERT_TRUE(data.open(path));
+    auto pull = [&](int cy, uint32_t& slot) {
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        do {
+            const auto state = pager.makeResident(0, cy, 0, slot, stream);
+            if (state != ResidencyStatus::Missing)
+                return state == ResidencyStatus::Regenerated && cuStreamSynchronize(stream) == CUDA_SUCCESS;
+            std::this_thread::yield();
+        } while (std::chrono::steady_clock::now() < limit);
+        return false;
+    };
+    uint32_t first = UINT32_MAX;
+    for (int cy = 0; cy <= 1; ++cy) {
+        uint32_t slot = UINT32_MAX;
+        ASSERT_TRUE(pull(cy, slot));
+        if (!cy) first = slot;
+        const auto values = readPage(slot);
+        for (int i = 0; i < 32768; ++i) {
+            const float distance = (cy*32 + i/1024) - (29.f + float(i % 32)*.5f);
+            const int expected = ((i % 1024) == 9 || (!cy && (i == cut || i < 4096))) ? 0
+                : std::clamp(int(127.5f - 63.5f * distance), 0, 255);
+            ASSERT_NEAR(int(values[i]), expected, 1) << cy << '/' << i;
+        }
+    }
+    const auto grants = pager.pageManager()->residencyStats().granted;
+    ASSERT_TRUE(store.undo());
+    EXPECT_GT(readPage(first)[cut+1], 127);
+    uint32_t refreshed = UINT32_MAX;
+    ASSERT_TRUE(pull(0, refreshed));
+    ASSERT_EQ(refreshed, first);
+    EXPECT_EQ(readPage(refreshed), std::vector<uint8_t>(32768, 0));
+    ASSERT_TRUE(store.redo());
+    ASSERT_TRUE(pull(0, refreshed));
+    EXPECT_EQ(readPage(refreshed)[cut], 0);
+    EXPECT_GT(readPage(refreshed)[cut+1], 127);
+    EXPECT_EQ(pager.pageManager()->residencyStats().granted, grants);
+    pager.setProvider(nullptr);
+    ASSERT_TRUE(data.close());
+    std::error_code ec;
+    fs::remove_all(path, ec);
+    EXPECT_FALSE(ec);
 }

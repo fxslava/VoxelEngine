@@ -1741,6 +1741,47 @@ protected:
     }
 };
 
+TEST_F(VoxelizedGeometryTest, RetainedRefreshRejectsSupersededEstimateWithoutGrantsOrNewSlots) {
+    geometry.setVistaEnabled(false);
+    const auto macro = findCompressedSurfaceChunk();
+    ASSERT_NE(macro, UINT32_MAX);
+    const int32_t x = macro % kGrid, y = macro / (kGrid*kGrid), z = (macro/kGrid) % kGrid;
+    const auto key = compute::svo::makePageKey(x,y,z,0);
+    pullSet = {core::packPageId(macro,0)};
+    ASSERT_GT(pumpUntilIdle(), 0u);
+    ASSERT_TRUE(hasGeometry(resolution.find(macro)));
+    auto* pages = pager.pageManager();
+    const auto slot = pages->pageOf(key);
+    ASSERT_NE(slot, compute::memory::kInvalidPage);
+    const auto original = resolution.find(macro)->lod[0];
+    const auto visibility = pages->coordinatorView().lastVisibleFrame(key);
+    const auto before = pages->residencyStats();
+
+    for (unsigned i = 0; i < 20; ++i) geometry.invalidateChunk(x,y,z);
+    tick();
+    EXPECT_EQ(geometry.stats().refreshes, 1u);
+    EXPECT_EQ(geometry.stats().additions, 0u);
+    EXPECT_EQ(geometry.stats().matched, 1u);
+    ASSERT_EQ(cuStreamSynchronize(geometry.stream()), CUDA_SUCCESS);
+    geometry.invalidateChunk(x,y,z);
+    tick(); // The previous estimate completed but no longer owns this revision.
+    EXPECT_EQ(geometry.stats().estimateDiscardedChunks, 1u);
+    EXPECT_TRUE(cache.resolveRun(original).valid());
+    EXPECT_EQ(geometry.stats().refreshed, 0u);
+    ASSERT_GT(pumpUntilIdle(), 0u);
+    ASSERT_TRUE(hasGeometry(resolution.find(macro)));
+    EXPECT_EQ(resolution.find(macro)->lod[0].storageTag, original.storageTag);
+    EXPECT_EQ(geometry.stats().refreshed, 1u);
+    EXPECT_GT(geometry.stats().refreshSlotChecks, 0u);
+    EXPECT_EQ(geometry.stats().refreshSlotChanges, 0u);
+    EXPECT_EQ(pages->pageOf(key), slot);
+    EXPECT_EQ(pages->coordinatorView().lastVisibleFrame(key), visibility);
+    EXPECT_EQ(pages->residencyStats().requested, before.requested);
+    EXPECT_EQ(pages->residencyStats().granted, before.granted);
+    EXPECT_EQ(pages->residencyStats().fundedByEviction, before.fundedByEviction);
+    EXPECT_EQ(pages->pinCount(key), 0u);
+}
+
 TEST_F(VoxelizedGeometryTest, AChunkFaultedInFromItsBitstreamAsksToBeMeshed) {
     std::vector<uint32_t> ignored;
     svo.drainChunksWithNewDensity(ignored);

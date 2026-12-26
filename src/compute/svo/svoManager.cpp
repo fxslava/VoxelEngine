@@ -376,9 +376,8 @@ namespace compute::svo {
         for (uint32_t lod = 1; lod < SVO_MAX_LODS; ++lod) {
             if (!m_coarsePool[lod]) continue;
 
-            CUDA_CHECK(cuMemsetD8Async(m_coarsePool[lod], 0,
-                                       static_cast<size_t>(m_coarsePageCount[lod]) * kCoarsePageBytes,
-                                       stream));
+            // Coarse cascades alias m_lodPools[0], already cleared at its
+            // physical capacity above. Their virtual grid can be larger.
             for (uint32_t b = 0; b < 2; ++b) {
                 CUDA_CHECK(cuMemsetD32Async(m_coarseDeviceTable[lod][b], SVO_PAGE_COMPRESSED,
                                             m_coarseTableCells[lod], stream));

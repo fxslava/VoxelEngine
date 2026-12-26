@@ -17,6 +17,10 @@ import subprocess
 def capture(folder, count, cuda):
     db = sqlite3.connect((folder / "cap.sqlite").resolve().as_uri() + "?mode=ro", uri=True)
     args = json.loads((folder / "args.json").read_text())
+    gpu = db.execute("select name from TARGET_INFO_GPU where id=0").fetchone()[0]
+    if "RTX 5070" not in gpu:
+        raise ValueError(f"Unexpected adapter {gpu}")
+    scene = json.loads(Path(args[args.index("--scene")+1]).read_text(encoding="utf-8-sig"))
     route = args[args.index("--scene"):]
     route = [Path(s).name if s.endswith((".scene", ".json")) else s for s in route]
     assert int(args[args.index("--exit-after-frame")+1]) == count
@@ -72,11 +76,12 @@ def capture(folder, count, cuda):
         idx = bisect_right(fence, a)
         fenced = idx and a-fence[idx-1] < 100000
         add(a,b,9,"Frame fence wait" if fenced else "Win32 wait")
-    for a,b,q,c,s in db.execute("""select start,end,commandListType,correlationId,shortContextId
+    for a,b,q,c,s,tid in db.execute("""select start,end,commandListType,correlationId,shortContextId,globalTid
                                  from DX12_WORKLOAD where end>? and start<?""",(base,end)):
-        lane = {0:10, 2:11, 3:18}[q]
+        lane = {0:10, 2:11 if tid==host else 13, 3:18}[q]
         title = {0:"Direct", 2:"Compute", 3:"Copy"}[q]
         add(a,b,lane,title+" queue","DX12 workload","Q"+str(s),("dx",c))
+    geometry_stream = None
     if cuda:
         prefix = "CUPTI_ACTIVITY_KIND_"
         for a,b,tid,name,c in db.execute(f"""select start,end,globalTid,value,correlationId
@@ -90,18 +95,24 @@ def capture(folder, count, cuda):
                 on s.eventSyncId=e.eventSyncId and s.eventId=e.eventId and s.contextId=e.contextId
                 where s.start>? and s.end<=? and s.syncType in (1,2) and e.eventSyncId>0""",(base,end)):
             links["cu",wait] = (("cu",record),generation)
+        # Select the actual MC stream for this run, independent of stream numbering.
+        geometry_stream = db.execute(f"""select streamId from {prefix}KERNEL join StringIds on shortName=id
+                where value='mc_estimate_batched_kernel' and start>? and start<? limit 1""",(base,end)).fetchone()
+        geometry_stream = geometry_stream[0] if geometry_stream else None
         for kind, fields in [("KERNEL","value,0"),("MEMCPY","copyKind,bytes"),("MEMSET","0,bytes")]:
             join = "join StringIds on shortName=id" if kind=="KERNEL" else ""
             for a,b,s,c,k,n in db.execute(f"""select start,end,streamId,correlationId,{fields}
                   from {prefix}{kind} {join} where end>? and start<?""",(base,end)):
                 if kind=="KERNEL":
-                    lane,name = (12 if s==21 else 13), k
+                    lane,name = (12 if s==geometry_stream else 13), k
                 elif kind=="MEMSET":
                     lane,name = 18,"Memset"
                 else:
                     lane,name = {1:(16,"H2D"),2:(17,"D2H"),8:(18,"D2D")}.get(k,(18,"Copy "+str(k)))
                 add(a,b,lane,name,kind,"S"+str(s),("cu",c),n)
     db.close()
+    if not any(e[2]==10 for e in events) or not any(e[2]==(12 if cuda else 11) for e in events):
+        raise ValueError(f"{folder.name} lacks measured rendering or geometry workloads")
     # Group contiguous DXGI Present intervals. Frame 1 has no earlier editor Present.
     steps = []
     events.sort(key=lambda e:(e[0],-e[1]))
@@ -116,7 +127,8 @@ def capture(folder, count, cuda):
             if e[0] >= times[-1]: break
             if e[1] > times[0]: segment.append(e)
         steps.append(schedule(segment,links,times,start+1,quality[start:start+5]))
-    return dict(steps=steps, alignment_ns=jitter, route=route, trailing=len(starts)-count)
+    return dict(steps=steps, alignment_ns=jitter, route=route, trailing=len(starts)-count,
+                geometry_stream=geometry_stream, gpu=gpu), scene
 
 
 def schedule(events, links, times, forward, quality):
@@ -171,7 +183,7 @@ def schedule(events, links, times, forward, quality):
             # fence. Match only a preceding compute submission in the same frame.
             for j in reversed(physical):
                 p=rows[j]
-                if p[2]==11 and p[9] and rows[p[9]][3]==rows[ref][3] and p[1]<=a:
+                if p[2]==11 and p[9] and rows[p[9]][2]==4 and rows[p[9]][3]==rows[ref][3] and p[1]<=a:
                     pred.append(j)
                     note += " · inferred compute fence"
                     break
@@ -181,9 +193,14 @@ def schedule(events, links, times, forward, quality):
             gap = node(ready,a,21 if lane==10 else 22 if lane in (11,12,13) else 23,
                        "Fitted release delay",stream=s,note="Before "+name,parents=pred)
             pred = [gap]
-        n=node(a,b,lane,name,kind,s,ref,size,note,pred)
+        # Charge transfer bytes at the start only, including split-window copies.
+        n=node(a,b,lane,name,kind,s,ref,size if start>=base else 0,note,pred)
         streams[stream]=n
         physical.append(n)
+    host_rows = [r for r in rows.values() if r[2] in (1,3,4,5,6,7,8,9)]
+    for i,r in enumerate(host_rows):
+        if r[2]==1 and i+1<len(host_rows):
+            r[7]=(host_rows[i-1][6] if i else "Window start")+" → "+host_rows[i+1][6]
     if finish(previous)!=wall: raise ValueError("Present sink missing")
     joins = 0
     for w in waits:
@@ -256,7 +273,7 @@ def analyze(data, output, label):
             quality=step["quality"][i]
             sample=Counter({k:quality[k] for k in ("draw","fine","holes","preview","refresh","publish")})
             sample.update({k:0 for k in ("gpu","fit","cpu","path_wait","host_wait","api","graphics","compute",
-                                        "kernel","copies","h2d","d2h","clear","launch","dispatch","map","copy_api")})
+                                        "kernel","copies","h2d","d2h","clear","launch","dispatch","map","copy_api","compact","streamwait_query_gap")})
             sample.update(frame=step["forward"]+i,wall=end-start)
             def clip(a,b):
                 return max(0,min(end,b)-max(start,a))
@@ -270,8 +287,14 @@ def analyze(data, output, label):
                         "cpu" if lane==1 else "path_wait" if lane==9 else "api")
                     sample[bucket]+=duration
                 if kind:
-                    bucket={10:"graphics",11:"compute",12:"kernel",13:"kernel"}.get(lane,"copies")
+                    bucket={10:"graphics",11:"compute",12:"kernel",13:"kernel" if kind=="KERNEL" else "compute"}.get(lane,"copies")
                     sample[bucket]+=duration
+                if lane==1:
+                    # The next host call can follow several interleaved worker operations.
+                    if note=="cuStreamWaitEvent → cuEventQuery":
+                        sample["streamwait_query_gap"]+=duration
+                if kind=="KERNEL" and name=="compact_mesh_blocks_kernel":
+                    sample["compact"]+=duration
                 if start<=a<end:
                     if lane==16: sample["h2d"]+=amount
                     if lane==17: sample["d2h"]+=amount
@@ -291,7 +314,7 @@ def analyze(data, output, label):
         durations=sorted(f["wall"] for f in case)
         return dict(frames=len(case), p_ms=[round(durations[(q*len(case)-1)//100]/1e6,4) for q in (50,95,99)],
                     mean_ms={k:round(mean(case,k)/1e6,5) for k in
-                             ("wall","idle","overlap","graphics","compute","kernel","copies","host_wait")},
+                             ("wall","idle","overlap","graphics","compute","kernel","copies","host_wait","compact","streamwait_query_gap")},
                     mean_path_ms={k:round(mean(case,k)/1e6,5) for k in ("cpu","api","gpu","fit","path_wait")},
                     count={k:metric(case,k) for k in ("preview","refresh","publish","h2d","d2h","clear","launch","dispatch","map","copy_api")},
                     mean_selected=round(mean(case,"draw"),2), mean_selected_l0=round(mean(case,"fine"),2),
@@ -323,13 +346,12 @@ def main():
         travel=route=="travel"
         for arm in ("cu","dx"):
             folder=args.source/(arm+"-nsys-"+route)
-            data[arm]=capture(folder,390 if travel else 300,arm=="cu")
-            scene=json.loads(Path(json.loads((folder/"args.json").read_text())[
-                json.loads((folder/"args.json").read_text()).index("--scene")+1]).read_text(encoding="utf-8-sig"))
+            data[arm],scene=capture(folder,390 if travel else 300,arm=="cu")
             data[arm]["budget"]=str(scene["voxelWorld"]["meshCacheBudgetMB"])+" MiB scene mesh"
             if arm=="cu": first_scene=scene
             else: assert scene==first_scene
             summary[arm]=analyze(data[arm],args.output,arm+"-"+route)
+        assert data["cu"]["gpu"]==data["dx"]["gpu"]
         assert data["cu"]["route"]==data["dx"]["route"]
         assert data["cu"]["route"][3:5]==["960","540"]
         page=page.replace("@@TITLE@@","Camera streaming" if travel else "Continuous height sculpt")

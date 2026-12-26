@@ -359,7 +359,9 @@
           <h2>Matched route · Nsight Systems</h2>
           <p class="hint">
             @@ROUTE@@ Each panel covers consecutive DXGI Present returns. The first editor Present opens the trace.
-            The tables summarize every measured interval. Profiling changes timings.</p>
+            The tables summarize the requested interval, excluding startup and any post-limit frames.
+            Gap, overlap, waits and path values are frame means. DX12 queue workloads do not resolve transfer bytes.
+            Profiling changes timings.</p>
           <div id="comparison" class="overflow"></div>
           <details>
             <summary>How to read this trace</summary>
@@ -481,6 +483,8 @@
         children = {};
         related = {};
         bounds=t.scopes;
+        labels[12]=data[arm].geometry_stream!=null?"CUDA · S"+data[arm].geometry_stream:"CUDA · geometry";
+        labels[13]=arm==="cu"?"CUDA · other":"Worker queues";
         const push = (lane, a, b, title, color, id = 0, l = -1, note = "", refs = []) => {
           const e = { lane, a, b, title, color, id, l, note, refs };
           lanes[lane].push(e);

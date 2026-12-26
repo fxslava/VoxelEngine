@@ -1016,7 +1016,7 @@ namespace compute::svo {
     }
 
     bool VirtualGeometryManager::checkRefreshSlots(BatchChunk& chunk, bool snapshot) {
-        if (!m_pages || !chunk.match.refresh) return true;
+        if (!m_pages) return true;
         gatherResidencyNeighbourhood(chunk, m_residencyScratch);
         const auto lod = coarseAt(chunk.lod) ? chunk.lod : 0u;
         size_t i = 0;
@@ -1025,12 +1025,12 @@ namespace compute::svo {
             const auto key = makePageKey(n[0], n[1], n[2], lod);
             const auto slot = m_pages->pageOf(key);
             if (snapshot) {
-                if (slot == memory::kInvalidPage) return false;
+                if (chunk.match.refresh && slot == memory::kInvalidPage) return false;
                 chunk.slots.at(i) = slot;
             } else {
-                ++m_stats.refreshSlotChecks;
+                if (chunk.match.refresh) ++m_stats.refreshSlotChecks;
                 if (slot != chunk.slots.at(i)) {
-                    ++m_stats.refreshSlotChanges;
+                    if (chunk.match.refresh) ++m_stats.refreshSlotChanges;
                     tracePage("slotChange", {lod,n[0],n[1],n[2]}, slot, chunk.contentRevision);
                     return false;
                 }
@@ -1308,11 +1308,10 @@ namespace compute::svo {
         m_densityFilled.clear();
         m_densityPending.clear();
         const auto* provider = m_pager ? m_pager->provider() : nullptr;
-        // Latch the most recent complete frame only for retained replacements.
-        // A race during staging still rejects the packet through the live checks
-        // below. The next camera tick takes a fresh root after retiring this one.
-        m_refreshFrame = provider && std::any_of(ops.begin(), ops.end(),
-            [](const auto& op){ return op.refresh; }) ? provider->terrain().capturePreview() : nullptr;
+        // A camera fill into free supply and a retained replacement share
+        // one immutable packet. The live checks below reject staging races.
+        // Never retire a victim against a superseded preview.
+        m_refreshFrame = provider && !ops.empty() ? provider->terrain().capturePreview() : nullptr;
         const uint64_t snapshot = provider ? provider->contentGeneration() : 0;
         m_residencyGrants.clear();
         m_residencyComposePending.clear();
@@ -1378,7 +1377,7 @@ namespace compute::svo {
             chunk.generation = generationOf(chunk.macroIdx, chunk.lod);
             chunk.contentRevision = contentRevision(chunk.key);
 
-            if (chunk.contentRevision > snapshot || !checkRefreshSlots(chunk, true) ||
+            if (chunk.contentRevision > snapshot || (op.refresh && !checkRefreshSlots(chunk, true)) ||
                 !fillResidency(chunk)) {
                 if (op.refresh) ++m_stats.refreshDeferred;
                 noteJournal(op.addKey, [](BakeJournalEntry& e) { ++e.residencyRefused; });
@@ -1386,6 +1385,8 @@ namespace compute::svo {
                 continue;
             }
 
+            if (m_refreshFrame && !op.refresh && !op.evicts())
+                checkRefreshSlots(chunk, true);
             m_batch.push_back(chunk);
             m_committed.push_back(op);
         }
@@ -1916,15 +1917,20 @@ namespace compute::svo {
             // The density bindings and the retained preview belong to one
             // camera packet. A later input on the same stroke is already queued
             // for the next packet. Withdrawal or commit revokes the frame.
-            const auto* sampled = chunk.match.refresh && !chunk.match.evicts() &&
-                bakedRevision(chunk.key) < chunk.contentRevision ? frame.get() : nullptr;
-            if ((chunk.match.refresh && (!needsRefresh(chunk.key) || !checkRefreshSlots(chunk, false))) ||
+            const auto* sampled = frame && canLatchPreview(chunk.match, bakedRevision(chunk.key),
+                                                          chunk.contentRevision) ? frame.get() : nullptr;
+            if ((chunk.match.refresh && !needsRefresh(chunk.key)) ||
+                ((chunk.match.refresh || sampled) && !checkRefreshSlots(chunk, false)) ||
                 !estimateStillWanted(chunk.match, m_neededSeen,
                                      chunk.generation, generationOf(chunk.macroIdx, chunk.lod),
                                      chunk.contentRevision, contentRevision(chunk.key, sampled))) {
                 if (chunk.match.evicts()) ++m_stats.evictionsWithheld;
                 if (chunk.match.refresh) ++m_stats.refreshDeferred;
                 ++m_stats.estimateDiscardedChunks;
+                if (traceDecisions()) {
+                    traceMesh("estimateReject", chunk.key, chunk.contentRevision);
+                    traceMesh("estimateCurrent", chunk.key, contentRevision(chunk.key));
+                }
                 continue;
             }
 
@@ -2256,6 +2262,16 @@ namespace compute::svo {
             buildNeeded();
             m_frame.phase1(m_needed, *this);
             if (traceDecisions()) {
+                // Include dormant dirty runs and measured-empty pages even
+                // when the camera does not request them. Diagnostic only.
+                std::vector<ResidentPageView> resident;
+                collectResidentPages(resident);
+                for (const auto& r : resident)
+                    if (needsRefresh(r.key)) traceMesh("dirty", r.key, contentRevision(r.key));
+                for (auto k : m_emptyPairs)
+                    if (needsRefresh(k)) traceMesh("dirty", k, contentRevision(k));
+                for (const auto& c : m_frame.refreshes())
+                    traceMesh("dirtyNeed", c.key, contentRevision(c.key));
                 for (const auto& c : m_needed) traceMesh("need", c.key, 0);
                 for (const auto& c : m_frame.additions()) traceMesh("request", c.key, 0);
             }
@@ -2282,7 +2298,7 @@ namespace compute::svo {
                 ? std::min(m_config.maxChunksPerBatch, kCameraAdmissionsPerFrame)
                 : m_config.maxChunksPerBatch;
             m_frame.phase2(m_freeSlots, admissions, requestCapacity(), focus, grouped,
-                           m_pages ? kRefreshesPerFrame : SIZE_MAX);
+                           m_pages ? kRefreshesPerFrame : SIZE_MAX, adaptiveTraversal() ? &m_selected : nullptr);
             buildDensityNeeded();
         }
         m_stats.phase2CpuMicros = static_cast<uint64_t>(

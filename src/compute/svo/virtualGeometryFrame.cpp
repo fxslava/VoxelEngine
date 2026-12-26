@@ -1,6 +1,7 @@
 #include "compute/svo/virtualGeometryFrame.h"
 
 #include <algorithm>
+#include <array>
 #include <unordered_map>
 
 namespace compute::svo {
@@ -172,6 +173,7 @@ namespace compute::svo {
     }
 
     void VirtualGeometryFrame::reset() {
+        m_nextFocusLod = 0;
         m_additions.clear();
         m_refreshes.clear();
         m_waiting.clear();
@@ -228,24 +230,51 @@ namespace compute::svo {
         m_stats.matched      = 0;
     }
 
-    size_t VirtualGeometryFrame::takeRefresh(size_t limit, PageKey focus, uint32_t macroAnchorMask) {
+    size_t VirtualGeometryFrame::takeRefresh(size_t limit, PageKey focus, uint32_t macroAnchorMask,
+                                             const std::unordered_set<PageKey>* selected) {
         const auto count = std::min(limit, m_refreshes.size());
-        // At most one lane for the latest dab. Search only already-dirty,
-        // retained requests, leaving at least one FIFO lane even on retries.
+        // The finest retained page may be hidden by an incomplete family.
+        // Prefer the actual covering draw, then the finest resident candidate,
+        // then rotate through its ancestors. Always leave a FIFO lane. These
+        // are permutations of the already-dirty camera set, never requests.
         if (focus != kInvalidPageKey && limit > 1 && count < m_refreshes.size()) {
-            auto best = m_refreshes.end();
-            for (auto it = m_refreshes.begin(); it != m_refreshes.end(); ++it) {
-                const auto l = pageKeyLod(it->key);
-                if (best != m_refreshes.end() && l >= pageKeyLod(best->key)) continue;
+            constexpr unsigned levels = 16; // PageKey has a four-bit LOD field.
+            std::array<PageKey, levels> lineage;
+            lineage.fill(kInvalidPageKey);
+            PageKey drawn = kInvalidPageKey, finest = kInvalidPageKey;
+            for (const auto& candidate : m_refreshes) {
+                const auto l = pageKeyLod(candidate.key);
                 const auto coord = [&](int32_t v) {
                     if (macroAnchorMask == UINT32_MAX) return v >> l;
                     return (macroAnchorMask & (1u << l)) ? v & -int32_t(1u << l) : v;
                 };
-                if (makePageKey(coord(pageKeyX(focus)), coord(pageKeyY(focus)), coord(pageKeyZ(focus)), l) == it->key)
-                    best = it;
+                const auto x=pageKeyX(focus), y=pageKeyY(focus), z=pageKeyZ(focus);
+                if (makePageKey(coord(x),coord(y),coord(z),l) != candidate.key) continue;
+                lineage[l] = candidate.key;
+                if (finest == kInvalidPageKey || l < pageKeyLod(finest)) finest = candidate.key;
+                if (selected && selected->count(makePageKey(x>>l,y>>l,z>>l,l))) drawn = candidate.key;
             }
-            if (best != m_refreshes.end() && best >= m_refreshes.begin()+count)
-                std::rotate(m_refreshes.begin()+count-1, best, best+1);
+            size_t reserved = 0;
+            const auto prefer = [&](PageKey k) {
+                if (k == kInvalidPageKey || reserved+1 >= count) return;
+                const auto first = m_refreshes.begin()+reserved;
+                auto it = std::find_if(first,m_refreshes.end(),[k](const auto& c){ return c.key==k; });
+                if (it==m_refreshes.end()) return;
+                std::rotate(first,it,it+1);
+                ++reserved;
+            };
+            prefer(drawn);
+            if (finest != drawn) prefer(finest);
+            for (unsigned i=0; i<levels && reserved+1<count; ++i) {
+                const auto l=(m_nextFocusLod+i)%levels;
+                const auto k=lineage[l];
+                if (k==kInvalidPageKey || k==drawn || k==finest) continue;
+                prefer(k);
+                m_nextFocusLod=(l+1)%levels;
+                break;
+            }
+            // Keep the relative order and precedence of ordinary work.
+            std::rotate(m_refreshes.begin(),m_refreshes.begin()+reserved,m_refreshes.begin()+count);
         }
         m_waiting.clear();
         for (size_t i = count; i < m_refreshes.size(); ++i)
@@ -255,7 +284,8 @@ namespace compute::svo {
 
     size_t VirtualGeometryFrame::phase2(const std::vector<uint32_t>& freeSlots,
                                         uint32_t meshBudget, uint32_t dispatchCapacity, PageKey focus,
-                                        uint32_t macroAnchorMask, size_t refreshLimit) {
+                                        uint32_t macroAnchorMask, size_t refreshLimit,
+                                        const std::unordered_set<PageKey>* selected) {
         const size_t matched = matchQueues(m_additions, m_evictions, freeSlots, meshBudget, m_batch);
 
         m_stats.matched = static_cast<uint32_t>(matched);
@@ -266,7 +296,7 @@ namespace compute::svo {
         if (dispatchCapacity == UINT32_MAX) dispatchCapacity = meshBudget;
         if (dispatchCapacity) {
             const auto remaining=dispatchCapacity > matched ? dispatchCapacity-matched : 0;
-            const auto count = takeRefresh(std::min<size_t>(remaining,refreshLimit), focus, macroAnchorMask);
+            const auto count = takeRefresh(std::min<size_t>(remaining,refreshLimit), focus, macroAnchorMask, selected);
             for (size_t i = 0; i < count; ++i) {
                 GeometryOperation op;
                 op.refresh = true;

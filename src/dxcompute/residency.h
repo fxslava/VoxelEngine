@@ -105,7 +105,8 @@ public:
     void plan(compute::svo::VirtualGeometryFrame& frame,
               const std::vector<compute::svo::NeededChunk>& needed, unsigned budget,
               unsigned refreshBudget = 8, uint64_t retainSince = UINT64_MAX,
-              Key focus = compute::svo::kInvalidPageKey) {
+              Key focus = compute::svo::kInvalidPageKey,
+              const std::unordered_set<Key>* selected = nullptr) {
         using namespace compute::svo;
         frame.phase1(needed, *this);
         std::array<bool, Slots> used{};
@@ -132,7 +133,7 @@ public:
         }
 
         refresh_.clear();
-        const size_t count = frame.takeRefresh(refreshBudget, focus);
+        const size_t count = frame.takeRefresh(refreshBudget, focus, UINT32_MAX, selected);
         for (size_t i = 0; i < count; ++i)
             refresh_.push_back(frame.refreshes()[i].key);
     }

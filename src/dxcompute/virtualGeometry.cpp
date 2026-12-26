@@ -343,8 +343,18 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
     const auto focus = edits_ && edits_->terrain().previewFocus(tip)
         ? makePageKey(tip.x, tip.y, tip.z, 0) : kInvalidPageKey;
     residency_.plan(plan_, needed, Batch, Refresh,
-                    AdaptiveResidency::retainSince(tick_,retain), focus);
+                    AdaptiveResidency::retainSince(tick_,retain), focus, &visible_);
     if (traceDecisions()) {
+        for (const auto& [k,e] : residency_.pages()) if (e.dirty) {
+            auto pending=e;
+            pending.revision=source_.revision(page(k));
+            Residency::trace("dirty", k, pending);
+        }
+        for (const auto& c : plan_.refreshes()) {
+            auto pending=residency_.pages().at(c.key);
+            pending.revision=source_.revision(page(c.key));
+            Residency::trace("dirtyNeed", c.key, pending);
+        }
         for (const auto& c : roots_) Residency::trace("root", c.key, {});
         for (auto id : packet.observations()) {
             const auto l = core::pageIdLod(id), i = core::pageIdChunk(id);

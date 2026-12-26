@@ -1,4 +1,5 @@
 ﻿#include "common.hlsli"
+#include "w6Lighting.hlsli"
 
 struct VSOutput {
     float4 position : SV_POSITION;
@@ -50,6 +51,35 @@ float4 PSMain(VSOutput input) : SV_Target {
     float3 emissive = emissiveAo.rgb;
     float ao = emissiveAo.a;
 
+    bool terrain=false;
+    float coat=0, coatRough=.36, transmission=0;
+    [branch] if(w6Enabled!=0) {
+        // Match the exact pixel used for feedback, including silhouettes.
+        worldPos=Textures[ld_worldPosTexIdx].Load(int3(input.position.xy,0));
+        if(worldPos.w<.5) return float4(w6View==0?w6Sky(input.uv):float3(.009,.013,.018),1);
+        terrain=worldPos.w>1.5;
+        if(terrain) {
+            bool missing;
+            float level;
+            W6Material m=w6Resolve(worldPos.xyz,missing,level);
+            normalRough=Textures[ld_normalTexIdx].Load(int3(input.position.xy,0));
+            float3 geo=normalize(2*normalRough.rgb-1);
+            // Remove the normal component so even a vertical excavated face
+            // responds to a true tangent-space derivative of the volume.
+            float3 g=2*m.relief.xyz-1;
+            N=normalize(geo-(g-geo*dot(geo,g)));
+            if(w6View!=0) return w6Debug(m,N,worldPos.xyz,missing,level);
+            albedo=m.color.rgb;
+            roughness=max(.08,m.color.a);
+            metallic=m.masks.x;
+            ao=m.masks.y;
+            coat=m.masks.z;
+            coatRough=max(.10,m.masks.w);
+            emissive=m.light.rgb;
+            transmission=m.light.a;
+        }
+    }
+
     if (dot(normalRough.rgb, normalRough.rgb) < 0.01) return float4(0.05, 0.05, 0.05, 1.0);
 
     float3 V = normalize(cameraPos.xyz - worldPos.xyz);
@@ -70,7 +100,14 @@ float4 PSMain(VSOutput input) : SV_Target {
         float3 specular = numerator / denominator;
         float3 kD = (float3(1.0, 1.0, 1.0) - F) * (1.0 - metallic);
         float3 radiance = lightColor.rgb * lightDir.w;
-        Lo += (kD * albedo / PI + specular) * radiance * NdotL;
+        float3 reflected=kD*albedo/PI+specular;
+        if(terrain) {
+            float Fc=fresnelSchlick(saturate(dot(H,V)),float3(.04,.04,.04)).x;
+            float varnish=DistributionGGX(N,H,coatRough)*GeometrySmith(N,V,L,coatRough)*Fc/denominator;
+            reflected=reflected*(1-coat*Fc)+coat*varnish;
+            radiance*=float3(1.09,1,.91);
+        }
+        Lo += reflected * radiance * NdotL;
     }
 
     for (uint i = 0; i < pointLightCount; ++i) {
@@ -108,6 +145,18 @@ float4 PSMain(VSOutput input) : SV_Target {
 
     float3 ambient = float3(0.03, 0.03, 0.03) * albedo * ao;
     float3 color = ambient + Lo + emissive;
+
+    if(terrain) {
+        float open=saturate(.5+.5*N.y);
+        float3 bounce=lerp(float3(.12,.094,.079),float3(.28,.37,.52),open);
+        float3 backlight=transmission*albedo*saturate(-dot(N,L))*lightColor.rgb;
+        color=albedo*bounce*ao*(1-metallic)+Lo+emissive+backlight;
+        float range=length(cameraPos.xyz-worldPos.xyz);
+        float fog=1-exp(-max(range-45,0)*.00044);
+        float sunward=pow(saturate(dot(-V,L)),6);
+        float3 air=lerp(float3(.36,.52,.73),float3(1,.77,.45),sunward);
+        color=lerp(color,air,fog);
+    }
 
     if (viewMode == 4) return float4(color, 1.0);
 

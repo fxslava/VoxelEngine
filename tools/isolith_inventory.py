@@ -95,17 +95,22 @@ def scan(root, registration, successor):
     return row
 
 
-def inventory(successor):
+def inventory(successor, parent=Path('E:/')):
     registration = {}
     for entry in git('worktree','list','--porcelain').split('\n\n'):
         fields = dict(line.split(' ',1) if ' ' in line else [line,True] for line in entry.splitlines())
         path = Path(fields.pop('worktree'))
-        if path.drive.upper()=='E:':
+        if parent in path.parents:
             registration[path]=fields
-    roots = [Path('E:/ISOLITH'+suffix) for suffix in ('4','41','5','51')]
+    roots = [parent/('ISOLITH'+suffix) for suffix in ('4','41','5','51')]
     rows, skipped = [], []
     for path in [*roots,*registration]:
-        if not path.exists() or any(reparse(p) for p in (path,*path.parents)):
+        if any(os.path.lexists(p) and reparse(p) for p in reversed((path,*path.parents))):
+            skipped.append(str(path))
+            continue
+        if not path.exists() and path in roots and path not in registration:
+            continue
+        if not path.exists():
             skipped.append(str(path))
             continue
         row = scan(path, registration, successor)
@@ -122,7 +127,7 @@ def inventory(successor):
         legacyLogicalBytes=sum(r['bytes'] for r in rows if r['legacy']),
         legacyPotentialBuildBytes=sum(r['potentialBuildBytes'] for r in rows if r['legacy']),
         note='Logical sizes only. Candidate binary extensions under out/ may include unique evidence or dependencies. '
-             'Rebuild, compare and preserve before considering reclamation. No automated legacy deletion. '
+             'Rebuild, compare and preserve before considering reclamation. No deletion during inventory. '
              'Ignored inputs cover assets, docs and tests. Group keys are first two path components. '
              'Active builds may change during scan. Common repository dependency is '+git('rev-parse','--path-format=absolute','--git-common-dir'))
 

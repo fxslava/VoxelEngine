@@ -1,11 +1,14 @@
 #requires -Version 7.3
 [CmdletBinding()]
 param(
-    [Parameter(Position=0,Mandatory)][ValidateSet('status','acquire','hold','release','cleanup','retire','publish','benchmark')]
+    [Parameter(Position=0,Mandatory)][ValidateSet('status','acquire','hold','release','cleanup','retire','publish','benchmark','operate','close')]
     [string]$Action,
     [ValidatePattern('^S0[1-4]$')][string]$Slot,
     [string]$Session, [string]$Branch, [string]$Base='HEAD',
-    [string]$Stage, [scriptblock]$Smoke, [scriptblock]$Run,
+    [ValidatePattern('^[a-z][a-z0-9-]*$')][string]$Topic,
+    [ValidatePattern('^[0-9]+(\.[0-9]+)*$')][string]$Wave,
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]*$')][string]$Series,
+    [string]$ExpectedCommit, [string]$Stage, [scriptblock]$Smoke, [scriptblock]$Run,
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_-]*$')][string]$Worker,
     [switch]$IdleVerified,
     [string]$Root='E:\ISOLITH\Slots'
@@ -71,12 +74,28 @@ function Publish-Isolith {
     $head=Invoke-ProjectGit -C $checkout rev-parse HEAD
     if ((Invoke-ProjectGit -C $checkout branch --show-current) -ne $lease.branch -or
         (Invoke-ProjectGit -C $checkout status --porcelain)) {throw 'Integration must be clean on leased branch'}
+    if ($ExpectedCommit -and $head -cne $ExpectedCommit) {throw 'Expected commit changed'}
+    if ($lease.topic -and !$Series) {throw 'Specify a review series for topic leases'}
     $packages=@(Get-ChildItem -LiteralPath $inputPath -File -Filter '*.zip')
     if ($packages.Count -ne 2) {throw 'Stage must include exactly two top-level ZIPs'}
+    foreach ($zip in $packages) {
+        if ($zip.BaseName -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*$') {throw 'Unsafe archive name'}
+    }
     $files=Get-FileMap $inputPath
-    if ($files.Contains('wave6-manifest.json')) {throw 'Reserved manifest name'}
-    $dest='C:\VoxelEngine\artifacts\ISOLITH\Wave6'
+    $manifestName=if ($Series) {'manifest.json'} else {'wave6-manifest.json'}
+    if ($files.Contains($manifestName)) {throw 'Reserved manifest name'}
+    if ($Series) {
+        $primary=(Invoke-ProjectGit worktree list --porcelain | Select-Object -First 1).Substring(9)
+        $dest=Join-Path $primary "artifacts/ISOLITH/$Series"
+    } else {
+        # Compatibility with the original Wave 6 review command.
+        $dest='C:\VoxelEngine\artifacts\ISOLITH\Wave6'
+    }
     Assert-PlainPath $dest
+    if ($Series -and ((Test-Path -LiteralPath "$dest/build-manifest.json") -or
+                      (Test-Path -LiteralPath "$dest/SHA256SUMS.txt"))) {
+        throw 'Review series would modify an existing distribution'
+    }
     [void][IO.Directory]::CreateDirectory($dest)
     $published=Join-Path $dest $head
     if (Test-Path -LiteralPath $published) {throw 'Revision already published'}
@@ -88,17 +107,22 @@ function Publish-Isolith {
     foreach ($zip in $packages) {
         $testPath=Join-Path $checks $zip.BaseName
         [IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $staging $zip.Name),$testPath)
-        & $Smoke $testPath $zip.Name
+        $result=@(& $Smoke $testPath $zip.Name)
+        if ($Series -and (!$result.Count -or $result[-1] -isnot [bool] -or !$result[-1])) {
+            throw 'Smoke must explicitly return true on success'
+        }
+        $result
     }
-    Write-AtomicJson "$staging\wave6-manifest.json" ([ordered]@{commit=$head;base=$lease.base;sha256=$files;
+    if ((Invoke-ProjectGit -C $checkout rev-parse HEAD) -ne $head) {throw 'Integration advanced'}
+    Write-AtomicJson "$staging\$manifestName" ([ordered]@{commit=$head;base=$lease.base;sha256=$files;
         packages=$packages.Name;smoke='passed';utc=[datetime]::UtcNow}) $false
-    $files['wave6-manifest.json']=(Get-FileHash -LiteralPath "$staging\wave6-manifest.json").Hash
+    $files[$manifestName]=(Get-FileHash -LiteralPath "$staging\$manifestName").Hash
     [IO.Directory]::Move($staging,$published)
     Assert-Matches $published $files
     $pointer=Join-Path $dest 'latest.json'
     Assert-PlainPath $pointer
-    Write-AtomicJson $pointer @{commit=$head;manifest="$head/wave6-manifest.json";
-        sha256=$files['wave6-manifest.json']} $true
+    Write-AtomicJson $pointer @{commit=$head;manifest="$head/$manifestName";
+        sha256=$files[$manifestName]} $true
     [pscustomobject]@{published=$published;verifiedExtractions=$checks}
 }
 
@@ -128,6 +152,7 @@ if (!$Session) {throw 'Session required'}
 if ($Action -eq 'acquire') {
     if (!$Branch) {throw 'Branch required'}
     [void](Invoke-ProjectGit check-ref-format --branch $Branch)
+    if ($Topic -and (!$Wave -or $Branch -cne "work/$Topic/$Wave/integration")) {throw 'Topic mismatch'}
     $baseId=Invoke-ProjectGit rev-parse --verify --end-of-options "$Base^{commit}"
     [void][IO.Directory]::CreateDirectory($Root)
     foreach ($id in $names) {
@@ -137,6 +162,8 @@ if ($Action -eq 'acquire') {
         Assert-PlainPath $dir
         if ((Test-Path -LiteralPath $record) -or (Test-Path -LiteralPath $dir)) {continue}
         $data=[ordered]@{owner=$env:USERNAME;session=$Session;branch=$Branch;base=$baseId;state='active';utc=[datetime]::UtcNow}
+        $data.repository=Invoke-ProjectGit rev-parse --path-format=absolute --git-common-dir
+        if ($Topic) {$data.topic=$Topic; $data.wave=$Wave}
         $guard="$Root\$id.lock"
         try {
             Invoke-Exclusive $guard {
@@ -160,7 +187,34 @@ Invoke-Exclusive "$Root\$Slot.lock" {
     if ($lease.owner -cne $env:USERNAME -or $lease.session -cne $Session -or $lease.state -notin 'active','held') {
         throw 'Unknown or foreign lease'
     }
+    if ($lease.repository -and $lease.repository -ne (Invoke-ProjectGit rev-parse --path-format=absolute --git-common-dir)) {
+        throw 'Foreign repository'
+    }
+    Assert-PlainPath $homePath
     switch ($Action) {
+        'operate' {
+            if (!$Run -or !$lease.topic) {throw 'Topic lease and operation required'}
+            & $Run $lease $homePath
+        }
+        'close' {
+            if (!$IdleVerified -or !$lease.topic -or $lease.topic -cne $Topic -or $lease.branch -cne "work/$Topic/$($lease.wave)/integration") {
+                throw 'Expected an idle owned topic lease'
+            }
+            $tree=Join-Path $homePath 'integration'
+            $registered=Invoke-ProjectGit worktree list --porcelain
+            if ($registered -notcontains "worktree $($tree.Replace('\','/'))") {throw 'Unregistered integration'}
+            [void](Get-PlainFiles $homePath)
+            $entries=@(Get-ChildItem -LiteralPath $homePath -Force)
+            if ($entries.Count -ne 1 -or $entries[0].FullName -ne $tree) {throw 'Archive outputs and retire workers first'}
+            if ((Invoke-ProjectGit -C $tree branch --show-current) -cne $lease.branch -or
+                (Invoke-ProjectGit -C $tree status --porcelain --ignored -uall)) {throw 'Unexpected branch or local content'}
+            $tip=Invoke-ProjectGit -C $tree rev-parse HEAD
+            Invoke-ProjectGit merge-base --is-ancestor $lease.base $tip
+            Invoke-ProjectGit merge-base --is-ancestor $tip "refs/heads/feature/$Topic"
+            Invoke-ProjectGit worktree remove -- $tree
+            [IO.Directory]::Delete($homePath,$false)
+            [IO.File]::Move($record,"$record.$([guid]::NewGuid()).released")
+        }
         'hold' {
             $lease.state='held'
             Write-AtomicJson $record $lease $true
@@ -189,6 +243,8 @@ Invoke-Exclusive "$Root\$Slot.lock" {
             Invoke-ProjectGit merge-base --is-ancestor $lease.base $tip
             Invoke-ProjectGit merge-base --is-ancestor $tip $lease.branch
             Invoke-ProjectGit worktree remove -- $work
+            $workers=Join-Path $homePath 'workers'
+            if (!(Get-ChildItem -LiteralPath $workers -Force)) {[IO.Directory]::Delete($workers,$false)}
         }
         'benchmark' {
             if (!$Run) {throw 'Supply a Run script block'}

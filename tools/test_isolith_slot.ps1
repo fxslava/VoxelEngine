@@ -59,7 +59,7 @@ try {
     & $retire
     if ((Test-Path -LiteralPath $worker) -or !(Test-Path -LiteralPath "$integration\new")) {throw 'Bad retirement'}
     git worktree remove -- "$integration"
-    [IO.Directory]::Delete("$homeDir\workers",$false)
+    if (Test-Path "$homeDir/workers") {throw 'Expected empty worker root to retire'}
     & $script hold @opts
     if ((& $script status -Root $slots -Slot S01).state -ne 'held') {throw 'Hold failed'}
     & $script release @opts -IdleVerified

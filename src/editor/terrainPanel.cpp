@@ -14,7 +14,7 @@
 #include <future>
 #include <condition_variable>
 #include <mutex>
-#include <deque>
+#include <optional>
 #include <cstdio>
 #include <cstring>
 
@@ -166,19 +166,37 @@ namespace {
     struct Drag {
         std::mutex mutex;
         std::condition_variable changed;
-        std::deque<Ray> pending;
+        std::optional<Ray> pending;
+        bool processing=false;
         size_t received=0;
         bool released=false, stopped=false, haveHit=false;
         TerrainHit hit{};
 
         bool push(const Ray& r) {
             std::lock_guard lock(mutex);
-            if(received>=8192 || released || stopped) return false;
+            if(received>=8192 || released || stopped || processing || pending) return false;
             ++received;
-            pending.push_back(r);
+            pending=r;
             changed.notify_one();
             return true;
         }
+        void awaitPreview() {
+            std::unique_lock lock(mutex);
+            changed.wait(lock,[&]{ return stopped || (!pending && !processing); });
+        }
+        // Wake the renderer on a miss, an exception or an aborted GPU job too.
+        struct SampleDone {
+            Drag& drag;
+            ~SampleDone() {
+                std::lock_guard lock(drag.mutex);
+                drag.processing=false;
+                drag.changed.notify_all();
+            }
+        };
+        struct WorkerDone {
+            Drag& drag;
+            ~WorkerDone() { drag.finish(true); }
+        };
         void finish(bool abort) {
             std::lock_guard lock(mutex);
             released=true;
@@ -202,12 +220,14 @@ namespace {
             for(;;) {
                 {
                     std::unique_lock lock(mutex);
-                    changed.wait(lock,[&]{ return released || !pending.empty(); });
+                    changed.wait(lock,[&]{ return released || pending.has_value(); });
                     if(stopped || p.cancel) return false;
-                    if(pending.empty()) break;
-                    ray=pending.front();
-                    pending.pop_front();
+                    if(!pending) break;
+                    ray=*pending;
+                    pending.reset();
+                    processing=true;
                 }
+                SampleDone completion{*this};
                 terrainTiming={};
                 const auto started=nowUs();
                 TerrainHit tip;
@@ -518,12 +538,11 @@ struct TerrainPanel::Impl {
                 });
             }
         }
-        // A hover ray may still own the private sampler when the user clicks.
-        // Buffer the initial motion until it retires. Do not start a second
-        // consumer or wait for the button to come up.
+        // The worker exclusively owns the sampler until commit or withdrawal.
         if(drag && !task.valid()) {
             publish(current,[current,worker=drag,sample=sampler,kernel=dispatch,b=brush,step=brush.radius*spacing,
                              vol=voxel,id=palette.layers[voxel],order=palette.orders[voxel]](TerrainStore& store,TerrainProgress& p){
+                Drag::WorkerDone signal{*worker};
                 Path path{store.grid(),sample,p,{id,order,{},kernel},b,step};
                 return worker->run(current,path,vol);
             });
@@ -634,12 +653,20 @@ struct TerrainPanel::Impl {
             return;
         }
         if(!gridReady || importTab || focusImport) { cancel(); return; }
+        // Transfer the private sampler from a pending hover to the new stroke.
+        if(!writing && task.valid() && viewport.state().hovered && ImGui::IsMouseClicked(0)) {
+            task.wait();
+            poll(scene,current);
+        }
         input(camera,viewport,current,factory);
     }
 };
 TerrainPanel::TerrainPanel():state(std::make_unique<Impl>()) {}
 TerrainPanel::~TerrainPanel() { shutdown(); }
 bool TerrainPanel::busy() const { return state->busy(); }
+void TerrainPanel::awaitFramePreview() {
+    if(state->recording && state->drag && state->writing) state->drag->awaitPreview();
+}
 void TerrainPanel::shutdown() {
     state->cancel();
     if(state->task.valid()) state->task.wait();

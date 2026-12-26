@@ -1774,6 +1774,11 @@ namespace editor {
                 updateCamera(frameCount);
                 routeInput();
             }
+#ifdef ENGINE_EDITOR
+            // Consume this frame's published region before camera planning.
+            // Hover, release and durable commit have no frame dependency.
+            terrainPanel.awaitFramePreview();
+#endif
 
 #ifndef VOXEL_DX12_ONLY
             if (voxelWorld.isAvailable()) {

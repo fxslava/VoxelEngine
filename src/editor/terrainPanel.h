@@ -15,6 +15,7 @@ namespace editor {
         void draw(EditorScene&, EditorCamera&, ViewportPanel&, Factory, compute::svo::TerrainDispatch,
                   uint64_t frame, int64_t inputUs);
         bool busy() const;
+        void awaitFramePreview();
         void shutdown();
         void requestHistory(bool redo);
         void setReplayBrush(bool voxel);

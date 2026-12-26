@@ -69,10 +69,19 @@ enable_language(RC)
 configure_file(src/editor/ISOLITH.rc.in ISOLITH.rc @ONLY)
 set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/ISOLITH.rc" PROPERTY
     OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/branding/ISOLITH.ico")
+target_sources(EditorApp PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/ISOLITH.rc")
 add_executable(EditorDx12 WIN32 ${_native_compute} ${_native_renderer} ${EDITOR_SOURCES}
     "${CMAKE_CURRENT_BINARY_DIR}/ISOLITH.rc" src/editor/ISOLITH.manifest
     src/renderer/frameCapture.cpp src/editor/dx12EditorWorld.cpp)
 target_link_options(EditorDx12 PRIVATE /ENTRY:wmainCRTStartup)
+# Emit matching link symbols for both launcher configurations and the
+# stand-alone native editor, including when CUDA targets are disabled.
+if(MSVC)
+    foreach(target EditorApp EditorDx12)
+        target_compile_options(${target} PRIVATE $<$<CONFIG:Release>:/Zi>)
+        target_link_options(${target} PRIVATE $<$<CONFIG:Release>:/DEBUG /OPT:REF /OPT:ICF>)
+    endforeach()
+endif()
 target_compile_definitions(EditorDx12 PRIVATE ENGINE_EDITOR)
 engine_target_defaults(EditorDx12)
 target_include_directories(EditorDx12 PRIVATE ${cgltf_SOURCE_DIR} ${stb_SOURCE_DIR})

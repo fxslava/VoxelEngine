@@ -374,6 +374,14 @@ a durable journal. Only Vista, feedback and their coverage dependencies admit mi
 See the [storage contracts](docs/wave4-contract.md), [Wave 5 ownership diagram](docs/wave5-architecture.md)
 and [release gates](docs/wave5.md).
 
+**Wave 5.1 local evaluation** ([audit](docs/wave51-inheritance.md), [replay guide](docs/wave51.md)).
+Both backends now prioritize the selected brush cover and rotate outstanding levels.
+CUDA can finish a victim-free camera estimate during a continuous stroke. Sparse
+edge families survive a 30-tick observation gap within the existing page budget.
+Next, qualify moving-camera admission and edit latency under contention, close legacy
+camera and Mountain image discrepancies, and exercise signed installation and upgrade.
+Keep the production gate closed until these have independent evidence.
+
 **Shared camera policy and continuous authoring** (partially integrated, release blocked).
 
 - Vista bootstraps the active volume. Uniqued PageIDs refine it at their recorded epoch.

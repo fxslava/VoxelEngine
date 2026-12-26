@@ -17,6 +17,10 @@ parser.add_argument("cases",nargs="+")
 parser.add_argument("--baseline",type=Path,help="Instrumented Wave 4 tree")
 parser.add_argument("--packages",type=Path)
 parser.add_argument("--recovery",type=Path,help="Fresh isolated recovery directory per case, optionally on another volume")
+parser.add_argument("--wave5",action="store_true",help="Stationary live input, scene mesh budget and preview gates")
+parser.add_argument("--nsys",type=Path,help="Nsight Systems executable. Capture individual GPU workloads.")
+parser.add_argument("--decisions",action="store_true")
+parser.add_argument("--mesh",type=int,default=384)
 args = parser.parse_args()
 out = args.out.resolve()
 out.mkdir(parents=True,exist_ok=True)
@@ -24,7 +28,7 @@ original=args.scene.resolve()
 low=out/"pressure.scene"
 if not low.exists():
     content=json.loads(original.read_text(encoding="utf-8-sig"))
-    content["voxelWorld"]["meshCacheBudgetMB"]=384
+    content["voxelWorld"]["meshCacheBudgetMB"]=args.mesh
     shutil.copytree(original.with_suffix(".layers"),low.with_suffix(".layers"))
     low.write_text(json.dumps(content))
     (out/"travel.json").write_text(json.dumps([
@@ -34,11 +38,14 @@ if not low.exists():
         dict(op="undo",atFrame=90),dict(op="redo",atFrame=180)]))
 
 
+if json.loads(low.read_text())["voxelWorld"]["meshCacheBudgetMB"]!=args.mesh:
+    raise ValueError("Use a fresh output directory for another budget")
+
 def run(case):
     backend,variant,task=case.split("-",2)
     dx=backend=="dx"
-    capture=variant not in ("timed","ssd","profile")
-    before=variant=="before"
+    capture=variant not in ("timed","ssd","profile","nsys","decisions","baseline")
+    before=variant in ("before","baseline")
     working=args.baseline.resolve() if before else root
     build="w4-dx" if dx else "w4-cu"
     app=working/"out"/build/"src/editor/EditorApp.exe"
@@ -47,11 +54,16 @@ def run(case):
         app=working/"EditorApp.exe"
     d=out/case
     d.mkdir()
-    scene=low if task in ("travel","moving","moving-control") else original
+    scene=low if args.wave5 or task in ("travel","moving","moving-control") else original
     frames=390 if task=="travel" else 300
     extra=[]
     eye=["0","556","-48","--headless-pitch","0.55","--headless-pivot","54"]
-    if task=="travel":
+    if task=="rapid":
+        script=d/"rapid.json"
+        script.write_text(json.dumps([dict(op="teleport",atFrame=70+3*i,
+            eye=[(i*32)%512-256,556,-48]) for i in range(50)]+[dict(op="teleport",atFrame=222,eye=[0,556,-48])]))
+        extra=["--terrain-script",script]
+    elif task=="travel":
         extra=["--terrain-script",out/"travel.json"]
     elif task=="short":
         extra=["--exercise-sculpt"]
@@ -70,6 +82,8 @@ def run(case):
         eye=["0","240","-800","--headless-pitch","0.35","--headless-pivot","840"]
     elif task!="control":
         raise ValueError(case)
+    if args.wave5 and not before and "--exercise-sculpt-live" in extra:
+        extra+=["--stationary-sculpt"]
     recovery=args.recovery.resolve()/case if args.recovery else d/"session"
     recovery.mkdir(parents=True)
     (d/"recovery.txt").write_text(str(recovery))
@@ -78,6 +92,21 @@ def run(case):
     cmd=list(map(str,[app,"--backend","dx12" if dx else "cuda","--scene",scene,
         "--headless-size",960,540,"--exit-after-frame",frames,*(["--capture-dir",d] if capture else []),
         "--headless-camera",*eye,*([] if task in ("mountain","legacy") else ["--show-sculpt"]),*extra]))
+    if args.decisions: env["ISOLITH_DECISIONS"]="1"
+    if args.nsys:
+        impl=app.with_name("EditorDx12.exe" if dx else "EditorCuda.exe")
+        cmd=[str(args.nsys),"profile","--sample=none","--trace=dx12,cuda","--dx12-wait-calls=true",
+             "--export=sqlite","-o",str(d/"cap"),str(impl),*cmd[3:]]
+    if args.wave5 and before:
+        # Keep prior packages and their existing logs intact.
+        working=d/"work"
+        working.mkdir()
+        (working/"engineConfig.json").write_text(json.dumps({"voxelMemory":{"meshPoolMB":args.mesh//2}}))
+        shutil.copytree(root/"assets/branding",working/"assets/branding")
+        # Content discovery begins at the module path. Isolate that too.
+        shutil.copytree(app.parent,working,dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("*.pdb","CMakeFiles","*.cmake"))
+        cmd[0]=str(working/app.name)
     (d/"args.json").write_text(json.dumps(cmd,indent=2))
     t=time.time()
     with (d/"backend.txt").open("w") as err,(d/"stdout.txt").open("w") as stdout:
@@ -88,8 +117,17 @@ def run(case):
     shutil.copyfile(log,d/"engine.log")
     text=(d/"engine.log").read_text(encoding="utf8",errors="replace")
     selection=(d/"backend.txt").read_text()
+    if args.nsys:
+        if not (d/"cap.sqlite").exists() or ("DX12 geometry" if dx else "PingPongMeshCache") not in text:
+            raise RuntimeError("Missing GPU capture or wrong backend")
+        selection="DX12 Compute" if dx else "CUDA"
     if code or ("DX12 Compute" if dx else "CUDA") not in selection or "retrying" in selection:
         raise RuntimeError(f"Launcher failed {code} {selection}")
+    if args.wave5 and task not in ("legacy","mountain"):
+        limits=re.findall(r"DX12 mesh .*?effective (\d+) MiB" if dx else
+                          r"Geometry cache ON: \d+ vertices per buffer at (\d+) MiB",text)
+        if not limits or int(limits[-1])*(1 if dx else 2)!=args.mesh:
+            raise RuntimeError(f"Unmatched mesh allocation {limits}")
     if (capture and not (d/f"frame-{frames}.png").exists()) or re.search(r"\[error\]|overflow [1-9]|broken chains [1-9]|ok=false",text):
         raise RuntimeError("Runtime or capture failure")
     if task!="legacy" and ("Frame limit reached" not in text or not (d/"events.csv").exists()):
@@ -101,6 +139,10 @@ def run(case):
             if "[SculptCommit]" in text or "[Sculpt] Cancelled" not in text: raise RuntimeError("Cancel failed")
         elif "[SculptCommit]" not in text:
             raise RuntimeError("Missing commit")
+        if args.wave5 and not before and task in ("height","voxel"):
+            frames_hit=list(map(int,re.findall(r"SculptPreview\].*?input_frame=(\d+)",text)))
+            if frames_hit!=list(range(55,165)):
+                raise RuntimeError(f"stationary publication frames {len(frames_hit)}/110")
     if "--terrain-script" in extra and text.count("ok=true")<2: raise RuntimeError("Incomplete script")
     if task.startswith("cancel-"):
         def snapshot(path):

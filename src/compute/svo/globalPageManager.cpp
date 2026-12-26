@@ -69,7 +69,8 @@ namespace compute::svo {
     }
 
     uint32_t GlobalPageManager::planResidency(const std::vector<PageKey>& needed, uint32_t budget,
-                                              std::vector<PageOperation>& out) {
+                                              std::vector<PageOperation>& out,
+                                              const std::unordered_set<PageKey>* protectedPages) {
         out.clear();
         if (!m_pool || needed.empty()) return 0;
 
@@ -105,6 +106,7 @@ namespace compute::svo {
             m_residentView.push_back(v);
         }
 
+        if (protectedPages) m_neededSet.insert(protectedPages->begin(),protectedPages->end());
         buildEvictionQueue(m_residentView, m_neededSet, m_evictions);
         m_residency.candidates += m_evictions.size();
 
@@ -139,6 +141,23 @@ namespace compute::svo {
         m_residency.granted += granted;
 
         return granted;
+    }
+
+    void GlobalPageManager::retireColdLeaves(const std::unordered_set<PageKey>& protectedPages,
+                                              uint64_t retainSince) {
+        // One generation of leaves per sweep. Revoke through the registered
+        // owner to invalidate its page table and drop pending slot metadata.
+        std::vector<PageKey> keys;
+        for (auto l=m_budget.maxLod(); l-- > 0;) {
+            m_budget.collectResident(l,keys);
+            for (auto k : keys) {
+                if (protectedPages.count(k) || m_budget.residentChildren(k) ||
+                    !retireCold(m_budget.lastVisibleFrame(k),retainSince)) continue;
+                const auto slot=m_budget.pageOf(k);
+                if (m_budget.retireLeaf(k))
+                    tracePage("densityEvict",{l,pageKeyX(k),pageKeyY(k),pageKeyZ(k)},slot,0);
+            }
+        }
     }
 
     bool GlobalPageManager::releasePage(PageKey key) {

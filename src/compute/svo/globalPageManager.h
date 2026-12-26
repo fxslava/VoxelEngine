@@ -63,7 +63,10 @@ namespace compute::svo {
         void setEvictionStateResolver(uint32_t lod, CascadePageOwner::StateResolver resolver);
 
         uint32_t planResidency(const std::vector<PageKey>& needed, uint32_t budget,
-                               std::vector<PageOperation>& out);
+                               std::vector<PageOperation>& out,
+                               const std::unordered_set<PageKey>* protectedPages = nullptr);
+
+        void retireColdLeaves(const std::unordered_set<PageKey>& protectedPages, uint64_t retainSince);
 
         const PageResidencyStats& residencyStats() const { return m_residency; }
         void resetResidencyStats() { m_residency = PageResidencyStats{}; }

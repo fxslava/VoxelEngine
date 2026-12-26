@@ -319,6 +319,21 @@ namespace editor {
                 for (uint32_t lod = 0; lod < core::DensityArenaMetrics::kCascades; ++lod) {
                     if (m.cascade[lod].live) m.liveCascades = lod + 1u;
                 }
+                if (auto* pages=simEngine.getPageManager()) {
+                    const auto& ledger=pages->coordinatorView();
+                    m.freeSlots=ledger.freePages();
+                    m.slotsInUse=m.slotCount-m.freeSlots;
+                    m.acquires=m.evictions=m.pinnedSlots=0;
+                    for (unsigned l=0; l<ledger.maxLod(); ++l) {
+                        auto& c=m.cascade[l];
+                        c.inUse=ledger.residentPages(l);
+                        c.pinned=pages->pinnedPages(l);
+                        c.evictions=pages->stats().evictions[l];
+                        m.evictions+=c.evictions;
+                        m.acquires+=pages->stats().grants[l];
+                        m.pinnedSlots+=c.pinned;
+                    }
+                }
                 return m;
             };
             ctx->queryDensityArenaSlots = [this](std::vector<core::DensityArenaSlot>& out) {
@@ -327,52 +342,27 @@ namespace editor {
                 compute::svo::SvoManager* svo = simEngine.getSvoManager();
                 if (!pager || !svo) return;
 
-                compute::svo::CoarsePager* coarsePager = simEngine.getCoarsePager();
-
-                for (uint32_t lod = 0; lod < core::DensityArenaMetrics::kCascades; ++lod) {
-                    const bool coarse = lod > 0;
-                    if (coarse && (!coarsePager || !coarsePager->handles(lod))) continue;
-
-                    const uint32_t gridX = coarse ? svo->getCoarseGridX(lod) : svo->getGridX();
-                    const uint32_t gridZ = coarse ? svo->getCoarseGridZ(lod) : svo->getGridZ();
-
-                    uint64_t now = 0;
-                    if (coarse) {
-                        coarsePager->collectSlots(lod, arenaSlotScratch);
-                        if (compute::svo::GlobalPageManager* pages = coarsePager->pageManager()) {
-                            now = pages->coordinatorView().frame();
-                        }
-                    } else {
-                        now = pager->arena().currentTick();
-                        pager->arena().collectSlots(arenaSlotScratch);
-                    }
-                    out.reserve(out.size() + arenaSlotScratch.size());
-
-                    for (uint32_t s = 0; s < arenaSlotScratch.size(); ++s) {
-                        const compute::svo::DensityArena::SlotView& v = arenaSlotScratch[s];
-                        core::DensityArenaSlot cell;
-                        cell.lod = static_cast<uint8_t>(lod);
-
-                        if (v.state == compute::svo::SlotState::Free) {
-                            out.push_back(cell);
-                            continue;
-                        }
-
-                        cell.macroIdx = v.macroIdx;
-                        if (gridX && gridZ) {
-                            cell.cy = v.macroIdx / (gridX * gridZ);
-                            const uint32_t rem = v.macroIdx % (gridX * gridZ);
-                            cell.cz = rem / gridX;
-                            cell.cx = rem % gridX;
-                        }
-                        cell.pins   = v.pins;
-                        cell.locked = false;
-                        cell.age    = now > v.lastSeenTick ? now - v.lastSeenTick : 0;
-
-                        cell.kind = (!coarse && pager->slotIsGhostNeighbour(s))
-                                        ? core::DensitySlotKind::GhostNeighbour
-                                        : core::DensitySlotKind::Resident;
-                        out.push_back(cell);
+                auto* pages=simEngine.getPageManager();
+                if (!pages) return;
+                using namespace compute::svo;
+                const auto& ledger=pages->coordinatorView();
+                out.resize(pager->arena().config().slotCount);
+                std::vector<PageKey> keys;
+                for (unsigned l=0; l<ledger.maxLod(); ++l) {
+                    ledger.collectResident(l,keys);
+                    const auto grid=coarseGridFor(svo->getGridX(),svo->getGridY(),svo->getGridZ(),l);
+                    for (auto k : keys) {
+                        const auto slot=ledger.pageOf(k);
+                        auto& cell=out.at(slot);
+                        cell.lod=uint8_t(l);
+                        cell.cx=pageKeyX(k);
+                        cell.cy=pageKeyY(k);
+                        cell.cz=pageKeyZ(k);
+                        cell.macroIdx=(cell.cy*grid.z+cell.cz)*grid.x+cell.cx;
+                        cell.pins=pages->pinCount(k);
+                        cell.age=ledger.frame()-ledger.lastVisibleFrame(k);
+                        cell.kind=!l && pager->slotIsGhostNeighbour(slot) ?
+                            core::DensitySlotKind::GhostNeighbour : core::DensitySlotKind::Resident;
                     }
                 }
             };

@@ -188,7 +188,9 @@ namespace compute::svo {
         uint64_t chunksBudgetEvicted = 0;
         uint64_t chunksEmpty   = 0;
         uint64_t allocFailures = 0;
-        uint64_t haloChunks    = 0;
+        uint64_t haloChunks = 0; // L0 cells sharing the positive sample boundary
+        uint64_t gradientHaloChunks = 0; // reverse low-face taps
+        uint64_t cascadeHaloChunks = 0; // all coarser levels
 
         uint64_t bakedAtLod[SVO_MAX_LODS] = {0};
 

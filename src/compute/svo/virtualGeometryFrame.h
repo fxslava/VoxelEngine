@@ -35,6 +35,12 @@ namespace compute::svo {
         uint64_t lastVisibleFrame = 0;
     };
 
+    // Unused supply can temporarily retain a recently selected leaf. Never
+    // extend a dependency's age just because an adjacent page sampled it.
+    inline bool retireCold(uint64_t last, uint64_t retainSince) {
+        return !last || last < retainSince;
+    }
+
     struct ResidentPageView {
         PageKey  key              = kInvalidPageKey;
         uint32_t slot             = kInvalidGeometrySlot;

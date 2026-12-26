@@ -130,6 +130,7 @@ namespace compute::render {
 
         size_t knownEmptyChunks() const { return m_emptyChunks.size(); }
 
+        uint64_t selectionTick() const { return m_visibilityEpoch; }
         void beginSelection() { ++m_visibilityEpoch; m_visibleChunks.clear(); }
         void selectRun(uint32_t macro, uint32_t lod);
         void setVisibleChunks(const uint32_t* macroIds, uint32_t count);

@@ -127,7 +127,7 @@ public:
         // Holding never renews its visibility epoch, nor requests a fill.
         for (size_t i = replaced; i < frame.evictions().size(); ++i) {
             const auto& e = frame.evictions()[i];
-            if (!e.lastVisibleFrame || e.lastVisibleFrame < retainSince)
+            if (retireCold(e.lastVisibleFrame, retainSince))
                 retire_.push_back(e.key);
         }
 

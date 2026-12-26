@@ -451,7 +451,11 @@ namespace compute::svo {
                 m_chunkGeneration[(uint64_t(lod) << 32) | macro] = ++m_generationCounter;
                 m_emptyPairs.erase(makePageKey(ax, ay, az, lod));
                 m_resolution->markStale(macro, uint16_t(1u << lod));
-                if (gx != x || gy != y || gz != z) ++m_stats.haloChunks;
+                if (gx != x || gy != y || gz != z) {
+                    if (lod) ++m_stats.cascadeHaloChunks;
+                    else if (gx>x || gy>y || gz>z) ++m_stats.gradientHaloChunks;
+                    else ++m_stats.haloChunks;
+                }
             });
         }
     }
@@ -929,6 +933,18 @@ namespace compute::svo {
                 m_densityNeeded.clear();
         }
 
+        if (adaptiveTraversal()) {
+            // Reserve no pages here. Protect already granted dependencies of
+            // the entire camera partition, even during another batch's fills.
+            // Every level of the frontier is expanded, including empty memos.
+            for (auto c : m_frontier) {
+                const auto k=c.key;
+                const auto l=pageKeyLod(k);
+                visitDensityHalo(pageKeyX(k),pageKeyY(k),pageKeyZ(k),false,[&](int x,int y,int z) {
+                    if (inUnitGrid(l,x,y,z)) m_densitySeen.insert(makePageKey(x,y,z,l));
+                });
+            }
+        }
         m_stats.densityNeeded = static_cast<uint32_t>(m_densityNeeded.size());
     }
 
@@ -1272,6 +1288,21 @@ namespace compute::svo {
     void VirtualGeometryManager::applyOperations(const std::vector<GeometryOperation>& ops) {
         m_batch.clear();
         m_committed.clear();
+        if (adaptiveTraversal() && m_pages && !m_frontier.empty()) {
+            const bool slack = !m_minimumLod && m_ping->liveVertices() < .80f*m_ping->capacityVertices();
+            const auto since=AdaptiveResidency::retainSince(m_pages->coordinatorView().frame(),slack);
+            m_pages->retireColdLeaves(m_densitySeen,since);
+            size_t paired=0;
+            for (auto& op : ops) if (op.evicts()) ++paired;
+            for (size_t i=paired; i<m_frame.evictions().size(); ++i) {
+                const auto& e=m_frame.evictions()[i];
+                if (retireCold(e.lastVisibleFrame,AdaptiveResidency::retainSince(m_resolution->selectionTick(),slack))) {
+                    GeometryOperation retire;
+                    retire.evictKey=e.key;
+                    evictOne(retire);
+                }
+            }
+        }
         if (ops.empty() && m_densityNeeded.empty()) return;
 
         m_densityFilled.clear();
@@ -1292,7 +1323,8 @@ namespace compute::svo {
                 PROFILE_CPU_LANE(core::ProfileLane::MainThread, "P3: planResidency");
                 const auto budget = std::min(m_stats.densityNeeded,
                     m_config.maxChunksPerBatch * kResidencyNeighbours);
-                m_pages->planResidency(m_densityNeeded, budget, m_densityOps);
+                m_pages->planResidency(m_densityNeeded, budget, m_densityOps,
+                    adaptiveTraversal() ? &m_densitySeen : nullptr);
             }
 
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "P3: resident census");

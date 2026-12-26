@@ -458,7 +458,7 @@ void VirtualGeometryManager::flipTables() {
                  minimumLod_,adaptive_.bias(),adaptive_.target(),stats_.splits,d.retained,d.limited,d.maxRejectedPixels);
         const auto& counts = stats_.visible;
         LOG_INFO("Frame {} | requested {} resident {} new {} fallback {} uncovered {} | L0..6 {} {} {} {} {} {} {}",
-                 tick_,wanted_.size(),stats_.resident,plan_.batch().size(),fallback.size(),missing,
+                 tick_,wanted_.size(),stats_.resident,plan_.batch().size(),held,missing,
                  counts[0],counts[1],counts[2],counts[3],counts[4],counts[5],counts[6]);
     }
     if (missing && plan_.batch().empty() && !stats_.dirty) throw std::runtime_error("Unfunded vista coverage");

@@ -296,7 +296,6 @@ namespace editor {
 
         bool available = false;
 
-        std::vector<compute::svo::DensityArena::SlotView> arenaSlotScratch;
 
         std::unique_ptr<compute::svo::VoxelLayer> pendingLayer;
 

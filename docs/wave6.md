@@ -1,0 +1,3 @@
+# Wave 6 workstream boundaries
+Leased E:/ISOLITH/Slots/S01. Only worker-local sources and slot reports/<stream>/ may be written. Use the original D:/Projects/DX12Project/assets inputs read-only. No application or adapter runs except by integrator. Never touch prior waves. Do not edit build files or shared interfaces without coordination. Local commits on your own worker ref only.
+Coordinates are world XYZ in metres, with cell spacing 2000/4096 in Mountain. Verify source registration against tools/migrate_mountain.py and legacy import. Preserve native 2D and local 3D. Feature/packing contract follows source audit.

@@ -17,7 +17,7 @@ ARMS = {"cu": ("Portable", "cuda", "EditorCuda.exe", "CUDA"),
 VIEWS = "shaded base roughness gradient microheight metallic ao coat coatrough emission transmission latent active misses normals lod".split()
 POSES = {"ridge": [28, 406, -564, .62, 395], "overview": [34, 688, -687, .85, 870], "far": [92, 378, -940, .36, 670], "mid": [92, 243, -570, .21, 280],
          "close": [92, 188, -308, .18, 15], "detail": [92, 186, -298, .18, 5]}
-CASES = list(POSES) + VIEWS + "off on cut reopen travel gain freeze lod5 lod6 lod7 height voxel".split()
+CASES = list(POSES) + VIEWS + "off reference on cut reopen travel gain freeze lod5 lod6 lod7 height voxel".split()
 FIELDS = "frame requested active hits generated pending misses gpu_us latent_bytes decoded_bytes index_bytes scratch_bytes traffic_bytes feedback_overflow".split()
 
 
@@ -141,9 +141,7 @@ def analyze(folder, enabled, frames):
 
 def terrain(case):
     if case=="travel":
-        return [dict(op="teleport", atFrame=f, eye=eye)
-                for f,eye in [(80,[92,260,-400]),(120,[92,235,-330]),(160,[-540,180,120]),
-                              (220,[92,235,-330]),(275,POSES["mid"][:3])]]
+        return json.loads(Path(__file__).with_name("w6_route.json").read_text(encoding="utf-8"))
     ray=dict(op="ray",origin=[92,185,-308],direction=[0,0,1],far=40)
     before=dict(ray,min=12,max=18)
     after=dict(ray,min=25,max=33)
@@ -207,11 +205,11 @@ def run(args, arm, case):
         cmd+=["--capture-dir",folder]
     cmd=list(map(str,cmd))
     settings=dict(ISOLITH_ADAPTIVE=1,ISOLITH_DECISIONS=0,ISOLITH_PAGE_TRACE=folder/"events.csv",
-                  ISOLITH_MATERIALS=int(case!="off"),ISOLITH_MATERIAL_TRACE=folder/"materials.csv",
+                  ISOLITH_MATERIALS=int(case not in ("off","reference")),ISOLITH_MATERIAL_TRACE=folder/"materials.csv",
                   ISOLITH_MATERIAL_VIEW=VIEWS.index(case) if case in VIEWS else 0,
                   ISOLITH_MATERIAL_LOD=int(case[-1]) if case in ("lod5","lod6","lod7") else 5,
                   ISOLITH_MATERIAL_GAIN=.6 if case=="gain" else 1.)
-    if args.dump:
+    if args.dump and case not in ("off","reference"):
         settings["ISOLITH_MATERIAL_DUMP"]=folder/"samples.bin"
     if args.field:
         settings["ISOLITH_MATERIAL_FIELD"]=args.field.resolve(strict=True)
@@ -236,7 +234,7 @@ def run(args, arm, case):
         raise RuntimeError(f"Backend failed {result.returncode} {selection}")
     if "Frame limit reached" not in text or re.search(r"\[error\]|overflow [1-9]|broken chains [1-9]|ok=false",text):
         raise RuntimeError("Editor failure, inspect engine.log")
-    if case!="off" and field and not re.search(r"\[Materials\] Scene .*? field '[^']+'",text):
+    if case not in ("off","reference") and field and not re.search(r"\[Materials\] Scene .*? field '[^']+'",text):
         raise RuntimeError("Missing material source in editor log")
     if actions and len(re.findall(r"\[TerrainScript\] \d+ \w+ ok=true",text))!=len(actions):
         raise RuntimeError("Incomplete terrain command sequence")
@@ -244,7 +242,7 @@ def run(args, arm, case):
         raise RuntimeError("Inputs changed")
     if case=="cut" and not (folder/"Section.scene").is_file():
         raise RuntimeError("Missing saved cut")
-    out=analyze(folder,case!="off",n)
+    out=analyze(folder,case not in ("off","reference"),n)
     out.update(capture_overhead=capture,pose=POSES[name])
     if capture:
         final=folder/f"frame-{n}.png"

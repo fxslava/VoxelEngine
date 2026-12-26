@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mountain · ISOLITH Wave 6</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;padding:3.5vw 5vw 8vw;background:#101419;color:#f1eee9;font:16px/1.5 "Segoe UI",sans-serif;max-width:1560px}
+header,nav,.split,footer{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px}
+h1{font-size:clamp(44px,6vw,96px);letter-spacing:-.05em;line-height:1;margin:24px 0 16px;font-weight:520}
+h2{font-size:28px;letter-spacing:-.02em;margin-top:55px;font-weight:500}p{color:#bbcad5;max-width:850px;margin:12px 0 22px}
+header,small,footer{font:13px/1.5 Consolas,monospace;text-transform:uppercase;letter-spacing:.12em;color:#e5b789}
+a{color:#a7d7e8;text-decoration:none}a:hover{text-decoration:underline}nav{justify-content:flex-start;margin:22px 0 15px}
+button,select{background:#1b222a;color:#cddae3;border:1px solid #354450;border-radius:6px;padding:9px 14px;cursor:pointer;font:inherit}
+button[aria-pressed=true]{background:#e5b789;color:#151c21;border-color:#e5b789}img{width:100%;display:block}
+#stage{aspect-ratio:16/9;position:relative;background:#070809;overflow:hidden}#stage img{position:absolute;height:100%;object-fit:contain}
+#top{clip-path:inset(0 50% 0 0)}#divider{position:absolute;top:0;bottom:0;left:50%;border-left:2px solid #fff9}
+input{accent-color:#e5b789;flex:1;cursor:ew-resize}.split{padding-top:12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:15px}
+figure{margin:0}figure img{background:#171d23;object-fit:contain;aspect-ratio:16/9}figcaption{padding:9px 0 16px;color:#bac8d1}footer{margin-top:52px;padding-top:18px;border-top:1px solid #354450}
+</style>
+<header><span>ISOLITH &nbsp; / &nbsp; Wave 06</span><span>Local evaluation &nbsp; · &nbsp; Release NO-GO</span></header>
+<h1>Mountain</h1>
+<p>Explore the summit, the rock face and a fresh excavation. Drag the divider to compare the two editor backends or switch to a before-and-after view. All captures use the same seed.</p>
+<nav id="presets"></nav>
+<div id="stage"><img id="bottom" alt="Right image"><img id="top" alt="Left image"><div id="divider"></div></div>
+<div class="split"><a id="left"></a><input type="range" min="0" max="100" value="50" aria-label="Comparison divider"><a id="right"></a></div>
+<p id="note"></p>
+<h2>Material channels</h2>
+<p>DX12 editor captures at the cliff approach. Metallic response, occlusion, coat and roughness are inferred. Emission and transmission default to zero. The gradient and height views show stored material values.</p>
+<div class="grid" id="channels"></div>
+<h2>Source and reconstruction</h2>
+<p>Registered source previews, the eight-color palette and latent fields. The elevation and normal data constrain the surface layer. The compact field and procedural rock are the only material sources in the running demo.</p>
+<div class="grid" id="sources"></div>
+<footer><span>Seed 7349 · FP16 × 32 · LOD5</span><a href="Reports/measurements.md">Measurements</a><a href="Reports/wave6.md">Architecture</a><a href="README.md">Launch guide</a></footer>
+<script>
+const $=id=>document.getElementById(id);
+const comparisons=[
+['Summit','mid'],['Distant','far'],['Ridge','ridge','Thin sky-colored lines on the CUDA ridge remain a continuity issue.'],['Overview','overview'],['Cliff','close'],['Detail','detail'],['Cut','cut'],['Reopened','reopen'],
+['Excavation','dx-before','The same location before and after the editor subtracts eight overlapping spheres.','dx-cut','Before','After'],
+['Source control','channel-reference','The identical terrain with materials disabled and enabled. The original source albedo is below.','dx-mid','Disabled','Shaded'],
+['Gain','dx-gain','Fixed camera, seed and geometry. Only latent gain changes.','dx-mid','Gain 0.6','Gain 1.0'],
+['LOD5 / 7','dx-lod5','The provider changes from 32 to 128 base steps.','dx-lod7','LOD5','LOD7'],
+['Freeze','dx-mid','Decode stops after warm-up. Existing materials remain resident.','dx-freeze','Normal','Frozen'],
+['Crystal','crystal','The 256-component procedural crystal recipe over the same excavation.'],['Live voxel','voxel','Continuous strokes diverge across the two engines. See measurements for the image error.'],['Editor','editor']];
+function show(i){
+ let [name,a,msg,b,l,r]=comparisons[i];
+ if(!b){b='dx-'+a;a='cu-'+a;l='CUDA';r='DX12 Compute'}
+ $('top').src=$('left').href='Images/'+a+'.png'; $('bottom').src=$('right').href='Images/'+b+'.png';
+ $('left').textContent=l;$('right').textContent=r;
+ $('note').textContent=msg||'Open either label to inspect the full capture. Geometry coverage and material agreement are measured separately.';
+ Array.from($('presets').children).forEach((el,k)=>el.setAttribute('aria-pressed',k===i))
+}
+comparisons.forEach(([label],i)=>{let b=document.createElement('button');b.textContent=label;b.onclick=()=>show(i);$('presets').append(b)});
+let input=document.querySelector('input'); input.oninput=()=>{$('top').style.clipPath='inset(0 '+(100-input.value)+'% 0 0)';$('divider').style.left=input.value+'%'};
+function cards(id,rows){for(const [file,title] of rows){
+ const el=document.createElement('figure');el.innerHTML='<a href="Images/'+file+'.png"><img loading="lazy" src="Images/'+file+'.png" alt="'+title+'"></a><figcaption>'+title+'</figcaption>';$(id).append(el)}}
+cards('channels','base roughness metallic ao gradient microheight coat coatrough emission transmission normals latent active misses lod'.split(' ').map((f,i)=>['channel-'+f,['Base color','Roughness','Metallic','Ambient occlusion','3D microgradient','Microheight','Coat','Coat roughness','Emission','Transmission','Shading normals','Latent color','Active bricks','Misses in red','Decoded spacing'][i]]));
+cards('sources',[['Albedo','Original albedo'],['Norm','Original normal data'],['palette','OKLab palette'],...[5,6,7].flatMap(n=>[['weights-'+n,'Weights · LOD'+n],['parameters-'+n,'Parameters · LOD'+n],['biomes-'+n,'Surface masks · LOD'+n],['normal-'+n,'Normals · LOD'+n],['reconstruction-'+n,'Encoded color · LOD'+n],['dx-lod'+n,'Shaded · LOD'+n]])]);
+show(0)
+</script></html>

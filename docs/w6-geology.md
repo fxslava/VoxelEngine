@@ -10,7 +10,7 @@ Every component of each feature lies in [1 − q, q] with q = 23/32. A point out
 
 ## Coverage and limitations
 
-Only the surface branch uses reconstructed albedo, inferred grass and snow likelihoods, averaged up alignment, and source height. The skin is full to 1.5 m from the original terrain and fades smoothly to zero at 9 m. The range accommodates low-resolution height error. Shallow excavations may retain a rind and highly curved slopes may expose rock due to interpolation error. Deeper rock samples never inherit grass or snow. An open surface within this rind cannot be distinguished from an upward-facing shallow tunnel without additional geometry input.
+Only the surface branch uses reconstructed albedo, inferred grass and snow likelihoods, averaged up alignment, and source height. Separation is absolute elevation error multiplied by 0.45 + 0.55 times the clamped source up component. The skin is full to 1.5 m of weighted separation and fades smoothly to zero at 9 m. The range accommodates low-resolution height error. Shallow excavations may retain a rind and highly curved slopes may expose rock due to interpolation error. Deeper rock samples never inherit grass or snow. An open surface within this rind cannot be distinguished from an upward-facing shallow tunnel without additional geometry input.
 
 Fine bands lose contrast at coarse pitch. Seam widths grow with sample pitch while amplitude falls by the width ratio. This approximates a filtered profile. It does not integrate a pixel footprint exactly. The packed microgradient combines approximate seam derivatives and bedding relief. It omits warp derivatives. Deferred shading projects it onto the geometric tangent plane. Scalar responses are inferred. Emission and transmission remain zero.
 

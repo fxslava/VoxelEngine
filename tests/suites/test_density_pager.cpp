@@ -577,6 +577,24 @@ TEST_F(DensityPagerAnnounceTest, ABoundarySampleNeverAnnouncesTheChunkAsMeshable
     EXPECT_EQ(pager.stats().boundarySampleFaults, 1u);
 }
 
+TEST_F(DensityPagerAnnounceTest, BindingAPageThePlanAlreadyGrantedIsNotADrift) {
+    bringUp( 4);
+    predict(1, 0, 1);
+
+    uint32_t page = UINT32_MAX;
+    ASSERT_NE(pager.makeResident(1, 0, 1, page, stream), ResidencyStatus::ArenaFull);
+    ASSERT_TRUE(pager.arena().isResident(macroOf(1, 0, 1)));
+
+    const CoordinatorResidencyStats& res = pager.residencyStats();
+    EXPECT_EQ(res.planned, 1u) << "the bind did not recognise the page as one the plan named";
+    EXPECT_EQ(res.grants, 1u)  << "a page was handed out and not counted as a grant";
+    EXPECT_EQ(res.onDemandGrants, 0u)
+        << "the plan had already granted this page; allocating a second one behind it is the "
+           "debt the pull-only cache exists to pay off";
+    EXPECT_EQ(res.desyncs, 0u)
+        << "the ledger leading the arena is the design, not a divergence";
+}
+
 TEST_F(DensityPagerAnnounceTest, AChunkSomebodyActuallyWantsIsStillAnnounced) {
     bringUp( 4);
     drainAnnounced();

@@ -1556,8 +1556,8 @@ namespace editor {
                         renderManager->geometry()->densityPager()) {
                     const compute::svo::CoordinatorResidencyStats& res = pager->residencyStats();
                     LOG_INFO("[Editor] On-demand density: {} pages granted outside the frame's "
-                             "plan, {} boundary samples deferred.",
-                             res.onDemandGrants, res.unpredicted);
+                             "plan, {} boundary samples deferred, {} planned binds, {} tenant conflicts.",
+                             res.onDemandGrants, res.unpredicted, res.planned, res.desyncs);
                 }
             }
 

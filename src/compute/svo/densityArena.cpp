@@ -118,6 +118,11 @@ uint32_t DensityArena::slotOf(uint32_t macroIdx) const {
     return it == m_residency.end() ? kInvalidSlot : it->second;
 }
 
+uint32_t DensityArena::macroAt(uint32_t slot) const {
+    if (slot >= m_slots.size() || m_slots[slot].state != SlotState::Resident) return UINT32_MAX;
+    return m_slots[slot].macroIdx;
+}
+
 AcquireStatus DensityArena::acquire(uint32_t macroIdx, uint32_t& outSlot,
                                     uint32_t& outEvictedMacro) {
     outEvictedMacro = UINT32_MAX;

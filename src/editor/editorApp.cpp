@@ -77,7 +77,11 @@ namespace editor {
 #ifndef VOXEL_DX12_ONLY
         physicsRuntime.shutdown();
 #endif
-        if (rendererLive) renderer.getDevice()->flush();
+        if (rendererLive) {
+            renderer.getDevice()->flush();
+            // The material decoder owns resources in the voxel CUDA context.
+            renderer.retirePipeline();
+        }
         voxelWorld.destroy();
 
         if (rendererLive) renderer.destroy();

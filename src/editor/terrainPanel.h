@@ -1,11 +1,13 @@
 #pragma once
 #include "compute/svo/terrainAuthoring.h"
 #include <memory>
+#include <string>
 
 namespace editor {
     class EditorScene;
     class EditorCamera;
     class ViewportPanel;
+    class EditorShortcuts;
 
     class TerrainPanel {
     public:
@@ -13,8 +15,10 @@ namespace editor {
         TerrainPanel();
         ~TerrainPanel();
         void draw(EditorScene&, EditorCamera&, ViewportPanel&, Factory, compute::svo::TerrainDispatch,
-                  uint64_t frame, int64_t inputUs);
+                  uint64_t frame, int64_t inputUs, EditorShortcuts& keys);
         bool busy() const;
+        bool brushReady() const;
+        std::string toolId() const;
         void awaitFramePreview();
         void shutdown();
         void requestHistory(bool redo);

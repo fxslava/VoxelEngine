@@ -8,6 +8,7 @@
 #include <vector>
 
 namespace compute::svo {
+    inline constexpr unsigned kCameraAdmissionsPerFrame = 24;
     inline constexpr unsigned kRefreshesPerFrame = 8;
     inline constexpr uint32_t kInvalidGeometrySlot = 0xFFFFFFFFu;
 

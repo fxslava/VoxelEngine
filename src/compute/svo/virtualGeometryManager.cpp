@@ -2276,7 +2276,12 @@ namespace compute::svo {
             if (focus != kInvalidPageKey)
                 for (uint32_t l=0; l<SVO_MAX_LODS; ++l)
                     if (coarseAt(l)) grouped |= 1u << l;
-            m_frame.phase2(m_freeSlots, m_config.maxChunksPerBatch, requestCapacity(), focus, grouped,
+            // One camera admission is a logical mesh. The density adapter
+            // separately acquires the format-specific border dependencies.
+            const auto admissions = adaptiveTraversal()
+                ? std::min(m_config.maxChunksPerBatch, kCameraAdmissionsPerFrame)
+                : m_config.maxChunksPerBatch;
+            m_frame.phase2(m_freeSlots, admissions, requestCapacity(), focus, grouped,
                            m_pages ? kRefreshesPerFrame : SIZE_MAX);
             buildDensityNeeded();
         }

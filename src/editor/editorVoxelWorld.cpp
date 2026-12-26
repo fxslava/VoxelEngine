@@ -1281,7 +1281,7 @@ namespace editor {
             simEngine.fenceStreamingInto(geometry->stream());
         }
 
-        if (geometry) geometry->setViewerPosition(eye.x, eye.y, eye.z);
+        if (geometry) geometry->setViewerPosition(eye.x, eye.y, eye.z, true);
 
         {
             PROFILE_CPU("updateGeometryCache");

@@ -37,7 +37,7 @@ namespace dxcompute {
     class VirtualGeometryManager final : private compute::svo::IGeometryPhaseSink {
         using Key = compute::svo::PageKey;
         using Ops = std::vector<compute::svo::GeometryOperation>;
-        static constexpr unsigned Slots = Residency::Slots, Batch = 24, Refresh = compute::svo::kRefreshesPerFrame, Frames = 2;
+        static constexpr unsigned Slots = Residency::Slots, Batch = compute::svo::kCameraAdmissionsPerFrame, Refresh = compute::svo::kRefreshesPerFrame, Frames = 2;
         struct Frame {
             rhi::gpuBuffer commands;
             uint64_t fence = 0;

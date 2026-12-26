@@ -307,7 +307,10 @@ namespace compute::svo {
 
         void setFocalPixels(float pixels) { m_focalPixels = pixels; }
 
-        void setViewerPosition(float x, float y, float z) {
+        void setViewerPosition(float x, float y, float z, bool feedbackCamera = false) {
+            // The editor schedules its first Vista before projection feedback.
+            // A standalone pager may supply a position just for queue ordering.
+            m_feedbackCamera = feedbackCamera;
             const bool cut = m_hasViewer && m_svo && AdaptiveResidency::cameraCut(
                 x-m_viewerX,y-m_viewerY,z-m_viewerZ,m_svo->getWorldConfig().getVoxelSizeX(),
                 m_vista.config().halfExtentUnits);
@@ -691,7 +694,7 @@ namespace compute::svo {
         void reconcileMeshPressure();
         void selectFeedbackSplits();
         bool adaptiveTraversal() const {
-            return AdaptiveResidency::enabled() && (m_pages || m_focalPixels > 0) && m_hasViewer &&
+            return AdaptiveResidency::enabled() && (m_feedbackCamera || m_focalPixels > 0) && m_hasViewer &&
                 m_vistaEnabled && m_feedbackEnabled && m_vistaRender.isReady() &&
                 m_vistaRender.mode() == render::VistaRenderMode::SeamlessResidency;
         }
@@ -786,7 +789,7 @@ namespace compute::svo {
         uint32_t m_gridX = 0, m_gridY = 0, m_gridZ = 0;
 
         float m_viewerX = 0.0f, m_viewerY = 0.0f, m_viewerZ = 0.0f;
-        bool  m_hasViewer = false;
+        bool  m_hasViewer = false, m_feedbackCamera = false;
 
         std::unordered_set<PageKey> m_emptyPairs;
 

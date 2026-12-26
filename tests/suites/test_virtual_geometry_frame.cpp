@@ -959,6 +959,63 @@ TEST(VirtualGeometryFrameIsolation, FocusChoosesSameRetainedRegionInBothCoordina
     }
 }
 
+TEST(VirtualGeometryFrameIsolation, SelectedCoverAndEveryCascadeProgressWithoutFineResidency) {
+    class RevisionLedger final : public FakeLedger {
+    public:
+        bool needsRefresh(PageKey k) const override { return isResident(k); }
+    };
+    for (const auto mask : {UINT32_MAX, 0x7feu}) for (unsigned first : {0u,2u,4u}) {
+        RevisionLedger ledger;
+        VirtualGeometryFrame frame;
+        std::vector<NeededChunk> wanted;
+        const auto tip=key(128,27,127,0);
+        const auto anchor=[&](unsigned lod) {
+            const auto shift=mask==UINT32_MAX ? 0u : lod;
+            return key((128>>lod)<<shift,(27>>lod)<<shift,(127>>lod)<<shift,lod);
+        };
+        // Input center's L4 ancestor is still covering incomplete children.
+        const std::unordered_set<PageKey> selected{key(8,1,7,4)};
+        auto add=[&](PageKey k) {
+            ledger.add(k,static_cast<uint32_t>(wanted.size()));
+            wanted.push_back({k,static_cast<float>(wanted.size())});
+        };
+        for(unsigned i=0;i<60;++i) add(key(i,5,50,first));
+        for(unsigned l=first;l<=10;++l) add(anchor(l));
+        const auto dormant=key(200,2,20,first);
+        ledger.add(dormant,100);
+        std::unordered_set<PageKey> seen;
+        for(unsigned tick=0;tick<20;++tick) {
+            frame.phase1(wanted,ledger);
+            ASSERT_EQ(frame.phase2({},0,8,tip,mask,8,&selected),8u);
+            std::unordered_set<PageKey> current;
+            for(const auto& op:frame.batch()) {
+                EXPECT_TRUE(op.refresh);
+                EXPECT_FALSE(op.evicts());
+                EXPECT_NE(op.addKey,dormant);
+                EXPECT_TRUE(current.insert(op.addKey).second);
+                seen.insert(op.addKey);
+            }
+            EXPECT_EQ(current.count(anchor(4)),1u);
+            EXPECT_EQ(current.count(anchor(first)),1u);
+        }
+        EXPECT_EQ(seen.size(),wanted.size());
+    }
+}
+
+TEST(VirtualGeometryFrameIsolation, LatchedCameraAdmissionCannotConsumeAVictimOrRegressRevision) {
+    GeometryOperation op;
+    op.addKey=key(9,8,7,2);
+    EXPECT_FALSE(compute::svo::canLatchPreview(op,0,9));
+    op.slot=5;
+    EXPECT_TRUE(compute::svo::canLatchPreview(op,0,9));
+    EXPECT_FALSE(compute::svo::canLatchPreview(op,9,9));
+    EXPECT_FALSE(compute::svo::canLatchPreview(op,10,9));
+    op.evictKey=key(10,8,7,2);
+    EXPECT_FALSE(compute::svo::canLatchPreview(op,0,9));
+    EXPECT_FALSE(compute::svo::estimateStillWanted(op,{op.addKey},8,8,9,10));
+    EXPECT_FALSE(compute::svo::estimateStillWanted(op,{op.addKey,op.evictKey},8,8,9,9));
+}
+
 TEST(VirtualGeometryFrameIsolation, DirtyQueueIsExclusiveDeduplicatedAndFairUnderRepeatedEdits) {
     class RevisionLedger final : public FakeLedger {
     public:

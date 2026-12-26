@@ -60,6 +60,12 @@ namespace compute::svo {
         bool evicts() const { return evictKey != kInvalidPageKey; }
     };
 
+    // A free camera admission may use the same immutable, version-tagged
+    // stroke packet as a refresh. Victim exchanges require the live revision.
+    inline bool canLatchPreview(const GeometryOperation& op, uint64_t baked, uint64_t sampled) {
+        return !op.evicts() && (op.refresh || op.slot != kInvalidGeometrySlot) && baked < sampled;
+    }
+
     // An estimate can cross a camera move or edit. Recheck both sides of
     // the match before committing a victim, a run or an empty memo.
     inline bool estimateStillWanted(const GeometryOperation& operation,
@@ -155,11 +161,13 @@ namespace compute::svo {
         // dispatch, up to its remaining request capacity.
         size_t phase2(const std::vector<uint32_t>& freeSlots, uint32_t meshBudget,
                       uint32_t dispatchCapacity = UINT32_MAX, PageKey focus = kInvalidPageKey,
-                      uint32_t macroAnchorMask = UINT32_MAX, size_t refreshLimit = SIZE_MAX);
+                      uint32_t macroAnchorMask = UINT32_MAX, size_t refreshLimit = SIZE_MAX,
+                      const std::unordered_set<PageKey>* selected = nullptr);
         // UINT32_MAX uses cascade-local keys. Otherwise bits select grouped
         // macro anchors. Unset bits use the original L0 chunk coordinates.
         size_t takeRefresh(size_t limit, PageKey focus = kInvalidPageKey,
-                           uint32_t macroAnchorMask = UINT32_MAX);
+                           uint32_t macroAnchorMask = UINT32_MAX,
+                           const std::unordered_set<PageKey>* selected = nullptr);
         const std::vector<AdditionCandidate>& refreshes() const { return m_refreshes; }
 
         void phase3(IGeometryPhaseSink& sink);
@@ -177,6 +185,7 @@ namespace compute::svo {
     private:
         std::vector<AdditionCandidate> m_additions, m_refreshes;
         std::unordered_map<PageKey, size_t> m_waiting;
+        uint32_t m_nextFocusLod = 0;
         std::vector<EvictionCandidate> m_evictions;
         std::vector<GeometryOperation> m_batch;
 

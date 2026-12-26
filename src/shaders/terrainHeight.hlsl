@@ -2,13 +2,7 @@
 // of the -X, +X, -Z, +Z faces. All offsets are in floats.
 ByteAddressBuffer heights : register(t0);
 RWByteAddressBuffer result : register(u0);
-cbuffer Brush : register(b0) {
-    float3 origin; float pitch;
-    float3 center; float radius;
-    float strength; float hardness; float falloff; float reference;
-    float frequency; float polarity; uint tool; uint square;
-    uint neighbors; float bottom;
-};
+#include "terrainProjection.hlsli"
 
 float valueAt(int2 site) {
     uint h=asuint(site.x)*0x9e3779b9u ^ asuint(site.y)*0x85ebca6bu ^ 0x452821e6u;
@@ -43,6 +37,7 @@ void terrain_height_brush(uint3 id : SV_DispatchThreadID) {
     }
     float h=asfloat(bits);
     float weight=polarity;
+    [branch] if(maskSize.x!=0) weight*=alphaAt(float3(world.x-center.x,0,world.y-center.z));
     if (t>hardness) weight*=pow(saturate((1.f-t)/(1.f-hardness)),falloff);
     float shift=0.f;
     float target=h;

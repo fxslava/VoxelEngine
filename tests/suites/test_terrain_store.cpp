@@ -174,6 +174,41 @@ TEST_F(TerrainStoreTest, ClosedWorldBoundsMarkEveryCascadeWithoutLoadingOrCreati
     EXPECT_FALSE(store.invalidateWorld(box));
     EXPECT_EQ(store.viewGeneration(),1u);
 }
+TEST_F(TerrainStoreTest, RegionalPublicationReachesCoarseOnlyStackWithoutFaultingFinePages) {
+    auto tx=store.begin();
+    const VoxelChunkKey q{0,41,9,55};
+    for(unsigned l=1;l<=10;++l) {
+        auto page=tile(1,q.x>>l,q.y>>l,q.y>>l,-150.f);
+        page.desc.key.lod=l;
+        page.desc.key.z=q.z>>l;
+        ASSERT_TRUE(tx->put(page));
+    }
+    ASSERT_TRUE(tx->commit());
+    const std::array<double,3> p{grid.originX+16.*q.x+5,grid.originY+16.*q.y+5,grid.originZ+16.*q.z+5};
+    const TerrainBounds box{p,p};
+    tx=store.beginInteractive();
+    uint64_t stamp=store.viewGeneration();
+    for(unsigned i=0;i<110;++i) {
+        uint64_t rev=0;
+        ASSERT_TRUE(tx->preview(&rev,&box,&q));
+        ASSERT_GT(rev,stamp);
+        stamp=rev;
+        ASSERT_FALSE(store.occupied(q));
+        for(unsigned l=1;l<=10;++l) {
+            const VoxelChunkKey ancestor{l,q.x>>l,q.y>>l,q.z>>l};
+            EXPECT_TRUE(store.occupied(ancestor));
+            EXPECT_EQ(store.revision(ancestor),rev);
+        }
+    }
+    tx.reset();
+    EXPECT_FALSE(store.occupied(q));
+    EXPECT_EQ(store.stats().pages,10u);
+    EXPECT_EQ(store.stats().reads,0u);
+    EXPECT_EQ(store.stats().queueDepth,0u);
+    for(unsigned l=1;l<=10;++l)
+        EXPECT_GT(store.revision({l,q.x>>l,q.y>>l,q.z>>l}),stamp);
+}
+
 TEST_F(TerrainStoreTest, CameraPacketsLatchOneFrameAndExpireOnCancelOrCommit) {
     auto a=tile(1,1,0,1,-275);
     auto b=tile(1,1,0,1,-272);

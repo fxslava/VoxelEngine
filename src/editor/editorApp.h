@@ -40,6 +40,7 @@ namespace editor {
         bool exerciseSculpt = false;
         std::string liveSculpt;
         bool sculptTravel = false;
+        bool stationarySculpt = false;
 
         std::string startupScene;
         std::string switchScene;
@@ -356,7 +357,7 @@ namespace editor {
         void processAssetRequests();
 
 #endif
-        void processSculptInput();
+        void processSculptInput(uint64_t frame, int64_t inputUs);
 
         void processEditorActions();
 

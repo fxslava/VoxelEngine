@@ -146,7 +146,7 @@ namespace compute::svo {
         // consumes takeRefresh() itself. The generic sink appends to the same
         // dispatch, up to its remaining request capacity.
         size_t phase2(const std::vector<uint32_t>& freeSlots, uint32_t meshBudget,
-                      uint32_t dispatchCapacity = UINT32_MAX);
+                      uint32_t dispatchCapacity = UINT32_MAX, PageKey focus = kInvalidPageKey);
         size_t takeRefresh(size_t limit, PageKey focus = kInvalidPageKey);
         const std::vector<AdditionCandidate>& refreshes() const { return m_refreshes; }
 

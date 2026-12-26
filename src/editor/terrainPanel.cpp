@@ -40,6 +40,8 @@ namespace {
         float range;
         bool invert, smooth;
         int64_t inputUs=0;
+        uint64_t frame=0;
+        float seconds=0;
     };
     struct Result {
         TerrainHit hit{};
@@ -105,7 +107,6 @@ namespace {
         TerrainStroke stroke;
         TerrainDab brush;
         float step;
-        float carry=0;
         size_t totalDabs=0;
         Ray previous{};
         bool havePrevious=false;
@@ -128,7 +129,7 @@ namespace {
         }
         bool segment(Ray a,TerrainPoint from,Ray b,TerrainPoint to,int depth=0) {
             const float length=distance(from,to);
-            if (length>step*.25f) {
+            if (length>step) {
                 if (depth>=14) return false;
                 Ray m=b;
                 m.direction=mid(a.direction,b.direction);
@@ -139,25 +140,29 @@ namespace {
                 TerrainPoint p;
                 return trace(m,p) && segment(a,from,m,p,depth+1) && segment(m,p,b,to,depth+1);
             }
-            carry+=length;
-            if (carry<step) return true;
-            carry-=step;
             return dab(b,to);
         }
-        bool extend(const std::vector<Ray>& rays,TerrainHit& tip) {
-            // Trace both endpoints on the same revision. The brush may have
-            // displaced the old endpoint, but this is not mouse travel.
+        bool extend(const Ray& r,TerrainHit& tip,bool voxel) {
             stroke.dabs.clear();
-            TerrainPoint a;
-            if(havePrevious && !trace(previous,a)) return false;
-            for(const auto& r:rays) {
-                if(progress.cancel || raycastTerrain(grid,sample,r.origin,r.direction,r.range,tip)!=TerrainRay::Hit)
-                    return false;
-                if(havePrevious ? !segment(previous,a,r,tip.point) : !dab(r,tip.point)) return false;
-                previous=r;
-                a=tip.point;
-                havePrevious=true;
+            const auto status=raycastTerrain(grid,sample,r.origin,r.direction,r.range,tip);
+            if(progress.cancel || status==TerrainRay::Pending) return false;
+            if(status==TerrainRay::Miss) {
+                havePrevious=false; // Never bridge an air gap on re-entry.
+                return true;
             }
+            // Trace endpoints on the same revision. A displaced surface under
+            // an unchanged cursor is not mouse travel. Every frame owns the
+            // endpoint even if the spatial step never fires.
+            TerrainPoint a;
+            const bool moving=havePrevious && (distance(previous.direction,r.direction)>0 ||
+                                                distance(previous.origin,r.origin)>0);
+            if(moving && trace(previous,a)) {
+                if(!segment(previous,a,r,tip.point)) return false;
+            } else if(!dab(r,tip.point)) return false;
+            previous=r;
+            havePrevious=true;
+            const float dt=r.seconds/float(stroke.dabs.size());
+            for(auto& d:stroke.dabs) d.strength=frameStrength(d,voxel,dt);
             return true;
         }
     };
@@ -189,29 +194,25 @@ namespace {
         bool run(const SceneEdits& source,Path& path,bool voxel) {
             auto& p=path.progress;
             auto& store=source->terrain();
+            if(!path.stroke.dispatch) { p.message="Private GPU brush unavailable"; return false; }
             auto tx=store.begin();
             if(!tx) { p.message="Terrain busy or changed"; return false; }
             uint64_t updates=0, fine=0, ancestors=0;
             const auto mode=voxel?"voxel":"height";
-            std::vector<Ray> batch;
+            Ray ray;
             for(;;) {
-                batch.clear();
                 {
                     std::unique_lock lock(mutex);
                     changed.wait(lock,[&]{ return released || !pending.empty(); });
                     if(stopped || p.cancel) return false;
                     if(pending.empty()) break;
-                    // Bound batching under backpressure without skipping rays
-                    // or blocking the next visible update behind a long drag.
-                    while(!pending.empty() && batch.size()<4) {
-                        batch.push_back(pending.front());
-                        pending.pop_front();
-                    }
+                    ray=pending.front();
+                    pending.pop_front();
                 }
                 terrainTiming={};
                 const auto started=nowUs();
                 TerrainHit tip;
-                if(!path.extend(batch,tip)) {
+                if(!path.extend(ray,tip,voxel)) {
                     p.message="No continuous surface hit. Zoom in or use a shorter stroke.";
                     return false;
                 }
@@ -219,7 +220,7 @@ namespace {
                 {
                     std::lock_guard lock(mutex);
                     hit=tip;
-                    haveHit=true;
+                    haveHit=path.havePrevious;
                 }
                 if(path.stroke.dabs.empty()) continue;
                 if(voxel ? !stageVoxel(store,*tx,path.stroke,path.sample,p)
@@ -247,12 +248,12 @@ namespace {
                 LOG_INFO("[SculptPreview] mode={} revision={} generation={} dabs={} input_us={} published_us={} "
                          "latest_us={} rays={} queue_us={} pick_us={} stage_us={} dispatch_us={} filter_us={} "
                          "preview_us={} sample_wait_us={} dispatch_wait_us={} samples={} dispatches={} fine={} ancestors={} "
-                         "center_key={},{},{}",
-                         mode,revision,source->contentGeneration(),path.stroke.dabs.size(),batch.front().inputUs,published,
-                         batch.back().inputUs,batch.size(),started-batch.front().inputUs,picked-started,staged-picked,
+                         "center_key={},{},{} input_frame={} seconds={:.7f}",
+                         mode,revision,source->contentGeneration(),path.stroke.dabs.size(),ray.inputUs,published,
+                         ray.inputUs,1,started-ray.inputUs,picked-started,staged-picked,
                          micros(t.dispatch),micros(t.filter),published-staged,micros(t.sampleWait),micros(t.dispatchWait),
                          t.samples,t.dispatches,p.finePages,p.ancestors,
-                         focus.x,focus.y,focus.z);
+                         focus.x,focus.y,focus.z,ray.frame,ray.seconds);
             }
             if(!updates || p.cancel) { p.message="No samples changed."; return false; }
             const auto start=nowUs();
@@ -326,6 +327,8 @@ struct TerrainPanel::Impl {
     Result preview;
     std::string status;
     Ray last{};
+    uint64_t frame=0;
+    int64_t inputUs=0;
     bool resolved=false;
 
     bool busy() const { return writing || bool(drag); }
@@ -515,7 +518,7 @@ struct TerrainPanel::Impl {
                 if(recording) cancel();
                 return;
             }
-            Ray r{{eye.x,eye.y,eye.z},{dir.x,dir.y,dir.z},camera.getFarPlane(),io.KeyCtrl,io.KeyShift,nowUs()};
+            Ray r{{eye.x,eye.y,eye.z},{dir.x,dir.y,dir.z},camera.getFarPlane(),io.KeyCtrl,io.KeyShift,inputUs,frame,io.DeltaTime};
             if(!sampler && !task.valid()) {
                 try { sampler=cached(factory(),current); }
                 catch(const std::exception& e){ status=e.what(); return; }
@@ -530,7 +533,9 @@ struct TerrainPanel::Impl {
                 status.clear();
             }
             const bool moved=distance(last.direction,r.direction)>1.e-7f || distance(last.origin,r.origin)>1.e-6f;
-            if(recording && (begin || moved)) {
+            if(recording && (begin || (ImGui::IsMouseDown(0) && (brush.tool!=Tool::Stamp || r.smooth)))) {
+                if(!begin && brush.tool!=Tool::Stamp && inputUs>last.inputUs)
+                    r.seconds=float(inputUs-last.inputUs)*1.e-6f;
                 if(!drag->push(r)) {
                     cancel();
                     status="Stroke exceeds the input budget. Use shorter strokes.";
@@ -690,7 +695,10 @@ void TerrainPanel::cancelStroke() {
 void TerrainPanel::requestHistory(bool redo) {
     if(!busy()) state->history=redo?1:-1;
 }
-void TerrainPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& viewport,Factory factory,TerrainDispatch dispatch) {
+void TerrainPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& viewport,Factory factory,TerrainDispatch dispatch,
+                        uint64_t frame,int64_t inputUs) {
+    state->frame=frame;
+    state->inputUs=inputUs;
     state->dispatch=std::move(dispatch);
     state->draw(scene,camera,viewport,factory);
 }

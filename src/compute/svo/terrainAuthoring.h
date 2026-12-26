@@ -48,6 +48,17 @@ struct TerrainDab {
     TerrainTool tool=TerrainTool::Raise;
     bool invert=false, square=false;
 };
+// Interactive tools use metres/s or a response rate in inverse seconds.
+// Scripted dabs and discrete stamps retain their explicit per-dab strength.
+inline float frameStrength(const TerrainDab& d, bool voxel, float seconds) {
+    if(d.tool==TerrainTool::Stamp) return d.strength;
+    const auto amount=d.strength*seconds;
+    const bool linear=voxel ? d.tool==TerrainTool::Inflate || d.tool==TerrainTool::Deflate ||
+                              d.tool==TerrainTool::Noise
+                            : d.tool==TerrainTool::Raise || d.tool==TerrainTool::Lower ||
+                              d.tool==TerrainTool::Noise;
+    return linear ? amount : -std::expm1(-amount);
+}
 struct TerrainKernelInput {
     TerrainDab dab;
     TerrainPoint origin;

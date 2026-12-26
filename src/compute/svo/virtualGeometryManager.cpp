@@ -2177,7 +2177,11 @@ namespace compute::svo {
         {
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Phase 2: zip the batch");
             collectFreeSlots();
-            m_frame.phase2(m_freeSlots, m_config.maxChunksPerBatch, requestCapacity());
+            VoxelChunkKey tip;
+            const auto* provider = m_pager ? m_pager->provider() : nullptr;
+            const auto focus = provider && provider->terrain().previewFocus(tip)
+                ? makePageKey(tip.x, tip.y, tip.z, 0) : kInvalidPageKey;
+            m_frame.phase2(m_freeSlots, m_config.maxChunksPerBatch, requestCapacity(), focus);
             buildDensityNeeded();
         }
         m_stats.phase2CpuMicros = static_cast<uint64_t>(

@@ -501,7 +501,7 @@ namespace editor {
 #endif
     }
 
-    void EditorApp::processSculptInput() {
+    void EditorApp::processSculptInput(uint64_t frame, int64_t inputUs) {
         auto& viewport = editorUI.viewportControls();
         if (!terrainPanel.busy()) {
             auto path = editorUI.contentBrowser().takeTerrainPath();
@@ -514,7 +514,7 @@ namespace editor {
             viewport.setSculptMode(true);
             runOptions.showSculpt = false;
         }
-        terrainPanel.draw(scene, camera, viewport, [this] { return terrainSampler(); },brushDispatch);
+        terrainPanel.draw(scene, camera, viewport, [this] { return terrainSampler(); },brushDispatch,frame,inputUs);
     }
 
     void EditorApp::processEditorActions() {
@@ -1639,6 +1639,11 @@ namespace editor {
         bool saving = false;
 
         while (mainWindow.processMessages()) {
+            const auto clockUs=[] {
+                return std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+            };
+            auto inputUs=clockUs();
             // Opens the frame's slot in the ring. Everything below is measured against
             // this instant, and the GPU halves name this frame index when their results
             // come back two or three frames from now.
@@ -1711,8 +1716,9 @@ namespace editor {
                     const auto& viewport=editorUI.viewportControls();
                     auto o=viewport.imageOrigin(), s=viewport.imageExtent();
                     const float t=std::clamp((float(frameCount)-55.f)/(live?109.f:12.f),0.f,1.f);
-                    const ImVec2 point{o.x+s.x*(.47f+t*.06f),o.y+s.y*.5f};
+                    const ImVec2 point{o.x+s.x*(runOptions.stationarySculpt ? .5f : .47f+t*.06f),o.y+s.y*.5f};
                     const bool down=frameCount>=55 && frameCount<(live?165:68);
+                    inputUs=clockUs();
                     renderer.replayMouse(point,down);
                     LOG_INFO("[SculptInput] {} mouse {:.2f} {:.2f} left {}",frameCount,point.x,point.y,down);
                 }
@@ -1740,7 +1746,7 @@ namespace editor {
                     brushDispatch=compute::svo::makeTerrainDispatch(voxelWorld.cudaManager());
 #endif
                 }
-                if (runOptions.terrainScript.empty()) processSculptInput();
+                if (runOptions.terrainScript.empty()) processSculptInput(frameCount,inputUs);
                 else if (frameCount >= 12 && !scene.fileBusy() && voxelWorld.snapshotReady()) {
                     try {
                         if (terrainScript.tick(runOptions.terrainScript,frameCount,runOptions.headlessEye,scene,[this] { return terrainSampler(); },brushDispatch))

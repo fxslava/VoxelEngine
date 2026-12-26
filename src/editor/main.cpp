@@ -160,6 +160,10 @@ namespace {
                 options.headlessPivot = static_cast<float>(_wtof(argv[++i]));
                 continue;
             }
+            if (wcscmp(argv[i], L"--stationary-sculpt") == 0) {
+                options.stationarySculpt=true;
+                continue;
+            }
             if (wcscmp(argv[i], L"--sculpt-travel") == 0) {
                 options.sculptTravel=true;
                 continue;

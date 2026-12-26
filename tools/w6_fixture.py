@@ -17,7 +17,7 @@ def fixture(mode, args, folder, lod, components, surface):
                ISOLITH_MATERIAL_FIELD=str(args.field.resolve()) if surface else "",
                ISOLITH_MATERIAL_FREEZE=str(args.frames-36), ISOLITH_ADAPTIVE="1")
     cmd=[binary,"--backend",backend,"--scene",src,"--headless-size",960,540,
-         "--headless-camera",0,556,-48,"--headless-pitch",.55,"--headless-pivot",54,
+         "--headless-camera",-90,700,-260,"--headless-pitch",1.20,"--headless-pivot",54,
          "--exit-after-frame",args.frames,"--capture-dir",folder]
     cmd=list(map(str,cmd))
     (folder/"run.json").write_text(json.dumps(dict(command=cmd,env={k:v for k,v in env.items() if k.startswith("ISOLITH_")}),indent=2))
@@ -47,3 +47,4 @@ if __name__=="__main__":
         for lod,components,surface in [(5,32,False),(6,256,True),(7,32,True)]:
             fixture(mode,args,args.out.resolve()/f"{mode}-{lod}",lod,components,surface)
             if args.quick: break
+

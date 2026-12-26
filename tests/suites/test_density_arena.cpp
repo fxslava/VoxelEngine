@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include "compute/svo/densityArena.h"
+#include "compute/svo/coordinatorResidency.h"
 
 #include <vector>
 
@@ -89,6 +90,22 @@ TEST_F(DensityArenaTest, AcquireMakesAChunkResidentAndIsIdempotent) {
     EXPECT_EQ(arena.acquire(100, slot, evicted), AcquireStatus::AlreadyResident);
     EXPECT_EQ(slot, first) << "A resident chunk must not move.";
     EXPECT_EQ(arena.stats().slotsInUse, 1u) << "...nor occupy a second slot.";
+}
+
+TEST_F(DensityArenaTest, ASlotNamesItsTenantSoAPolicyCanSeeItIsAboutToDisplaceOne) {
+    uint32_t slot = 0, evicted = 0;
+    ASSERT_EQ(arena.acquire(100, slot, evicted), AcquireStatus::Acquired);
+
+    EXPECT_EQ(arena.macroAt(slot), 100u);
+    for (uint32_t s = 0; s < 4; ++s) {
+        if (s != slot) EXPECT_EQ(arena.macroAt(s), UINT32_MAX) << "slot " << s << " is free";
+    }
+    EXPECT_EQ(arena.macroAt(4), UINT32_MAX) << "out of range must read as free, not as slot 0";
+
+    ASSERT_TRUE(arena.releaseSlotFor(100));
+    EXPECT_EQ(arena.macroAt(slot), UINT32_MAX)
+        << "a released slot still names its last tenant, so a policy would read a page the "
+           "ledger has already handed on as one it must not touch";
 }
 
 TEST_F(DensityArenaTest, SlotsAreDistinctAndTheArenaLayoutIsTheEncodersInputFormat) {
@@ -266,4 +283,31 @@ TEST_F(DensityArenaTest, ResetLeavesNoStaleIndexBehind) {
             << "a reset arena refused a chunk, so a stale binding outlived the reset";
         EXPECT_FALSE(arena.isResident(i)) << "chunk " << i << " survived the reset";
     }
+}
+
+TEST_F(DensityArenaTest, CoordinatorRefusesConflictingTenantBeforeMutation) {
+    // Simulate a missed revoke by binding the arena under a separate policy.
+    ASSERT_EQ(acquire(3), AcquireStatus::Acquired);
+    ASSERT_EQ(arena.macroAt(0), 3u);
+    compute::memory::UnifiedPagePool pool;
+    pool.adopt(0, 1);
+    SvoManager svo;
+    GlobalPageManager pages;
+    ASSERT_TRUE(pages.initialize(&svo, &pool, {1}));
+    CoordinatorResidency coordinator;
+    ASSERT_TRUE(coordinator.initialize(&arena, &pages, 4, 1, 1));
+    std::vector<PageOperation> ops;
+    ASSERT_EQ(pages.planResidency({makePageKey(1,0,0,0)}, 1, ops), 1u);
+    arena.setResidencyPolicy(&coordinator);
+    EXPECT_EQ(acquire(1), AcquireStatus::Full);
+    EXPECT_EQ(coordinator.stats().desyncs, 1u);
+    EXPECT_EQ(coordinator.stats().refusals, 1u);
+    EXPECT_EQ(coordinator.stats().grants, 0u);
+    EXPECT_EQ(coordinator.stats().planned, 0u);
+    EXPECT_EQ(arena.macroAt(0), 3u);
+    EXPECT_EQ(arena.slotOf(1), kInvalidSlot);
+    EXPECT_EQ(arena.stats().evictions, 0u);
+    arena.setResidencyPolicy(&policy);
+    pages.destroy();
+    pool.destroy();
 }

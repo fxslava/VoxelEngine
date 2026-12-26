@@ -12,7 +12,8 @@ namespace compute::svo {
         uint64_t grants   = 0;
         uint64_t refusals = 0;
 
-        uint64_t desyncs = 0;
+        uint64_t planned = 0; // Successful binds to previously granted ledger pages.
+        uint64_t desyncs = 0; // Conflicting live tenants, refused before arena mutation.
 
         uint64_t evictions = 0;
 

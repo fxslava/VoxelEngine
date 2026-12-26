@@ -57,7 +57,8 @@ uint32_t CoordinatorResidency::chooseSlot(uint32_t macroIdx) {
     // Phase 3 grants pages in bulk, then the pager binds the selected slots.
     uint32_t page = m_pages->pageOf(key);
 
-    if (page == memory::kInvalidPage) {
+    const bool planned = page != memory::kInvalidPage;
+    if (!planned) {
         if (!m_demandGrants) {
             ++m_stats.unpredicted;
             ++m_stats.refusals;
@@ -75,6 +76,17 @@ uint32_t CoordinatorResidency::chooseSlot(uint32_t macroIdx) {
         ++m_stats.onDemandGrants;
     }
 
+    // A real revoke removes the old arena tenant before this bind. Never
+    // let acquire() silently unbind an unrelated owner on a lost revoke.
+    const auto tenant = m_arena->macroAt(page);
+    if (tenant != UINT32_MAX && tenant != macroIdx) {
+        ++m_stats.desyncs;
+        ++m_stats.refusals;
+        LOG_ERROR("[CoordinatorResidency] Refusing page {} for chunk {}, still bound to {}",
+                  page, macroIdx, tenant);
+        return kInvalidSlot;
+    }
+    if (planned) ++m_stats.planned;
     ++m_stats.grants;
     return page;
 }

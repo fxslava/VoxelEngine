@@ -15,16 +15,18 @@ namespace renderer {
         void destroy() override { computeTessPSO.Reset(); }
     };
 
+    class MaterialPass;
     class LightingPass : public iRenderPass {
     private:
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
         ID3D12RootSignature* globalRootSignature = nullptr;
         rhi::bindlessIndex pointLightsSrv;
+        std::shared_ptr<MaterialPass> terrain;
     public:
         LightingPass() : iRenderPass("LightingPass") {}
         void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) override;
         void addToGraph(renderGraph& graph, const RenderContext& ctx) override;
-        void destroy() override { pso.Reset(); }
+        void destroy() override { pso.Reset(); terrain.reset(); }
 
         bool isEnabled(const RenderContext& ctx) const override;
     };

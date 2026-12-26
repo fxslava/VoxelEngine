@@ -69,6 +69,8 @@ cbuffer LightingData : register(b3)
     uint viewMode;
     uint pointLightsBufferIdx;
     uint pointLightCount;
+    uint w6Pool,w6Table,w6Enabled,w6View;
+    float4 w6Grid;
 };
 
 cbuffer VoxelWorldData : register(b4)

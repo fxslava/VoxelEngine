@@ -452,6 +452,14 @@ namespace editor {
         resizeSceneTarget(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
     }
 
+    void EditorRenderer::retirePipeline() {
+        frameGraph.clear();
+        if (activePipeline) {
+            activePipeline->destroy();
+            activePipeline.reset();
+        }
+    }
+
     void EditorRenderer::destroy() {
         device.flush();
 
@@ -463,11 +471,7 @@ namespace editor {
         assets.destroy();
         staging.destroy();
 
-        frameGraph.clear();
-        if (activePipeline) {
-            activePipeline->destroy();
-            activePipeline.reset();
-        }
+        retirePipeline();
 
         rtManager.destroy();
 

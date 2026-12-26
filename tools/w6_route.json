@@ -1,0 +1,47 @@
+[
+  {
+    "op": "teleport",
+    "atFrame": 80,
+    "eye": [
+      92,
+      260,
+      -400
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 120,
+    "eye": [
+      92,
+      235,
+      -330
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 160,
+    "eye": [
+      -540,
+      180,
+      120
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 220,
+    "eye": [
+      92,
+      235,
+      -330
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 275,
+    "eye": [
+      92,
+      243,
+      -570
+    ]
+  }
+]

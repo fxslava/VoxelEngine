@@ -290,6 +290,8 @@ namespace editor {
 
         bool showCacheTreemap    = false;
         bool showDensityCache    = false;
+        bool showMaterials       = false;
+        void drawMaterials();
         bool showBitstreamCache  = false;
 
         bool showDemoWindow      = false;

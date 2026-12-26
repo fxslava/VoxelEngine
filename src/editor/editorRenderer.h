@@ -29,6 +29,7 @@ namespace editor {
         void initialize(HWND hwnd, const rhi::graphicsSettings& settings) override;
         void initializePipelines(core::AssetManager* assetManager,
                                  compute::render::VoxelRenderManager* vManager) override;
+        void retirePipeline();
         void destroy() override;
 
         void beginFrame() override;

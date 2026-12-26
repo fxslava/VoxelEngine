@@ -1,5 +1,7 @@
 #include "editor/headlessRoute.h"
 #include "editor/editorApp.h"
+#include "editor/materialRecipe.h"
+#include "editor/sceneEdits.h"
 #ifdef VOXEL_DX12_ONLY
 #include "dxcompute/terrainSampler.h"
 #endif
@@ -75,7 +77,11 @@ namespace editor {
 #ifndef VOXEL_DX12_ONLY
         physicsRuntime.shutdown();
 #endif
-        if (rendererLive) renderer.getDevice()->flush();
+        if (rendererLive) {
+            renderer.getDevice()->flush();
+            // The material decoder owns resources in the voxel CUDA context.
+            renderer.retirePipeline();
+        }
         voxelWorld.destroy();
 
         if (rendererLive) renderer.destroy();
@@ -142,10 +148,18 @@ namespace editor {
         scene.setLayerLoadHook([this](entt::registry& r, const std::filesystem::path& dir) {
             return voxelWorld.stageVoxelLayers(r,dir);
         });
-        scene.setPostLoadHook([this](entt::registry& r, const std::string&) {
-            voxelWorld.publishVoxelLayers(r);
-        });
 #endif
+        scene.setPostLoadHook([this](entt::registry& r, const std::string& path) {
+#ifndef VOXEL_DX12_ONLY
+            voxelWorld.publishVoxelLayers(r);
+#else
+            (void)r;
+#endif
+            material::load(path);
+        });
+        scene.setPostSaveHook([](entt::registry&, const std::string& path) {
+            if (material::authored || wave6::settings.enabled) material::save(path);
+        });
 
         bootProgress.setStatus("Setting up the editor");
         editorUI.initialize(&context, &scene, &undoHistory,
@@ -279,6 +293,7 @@ namespace editor {
 
         bootTask.addStep("Loading the scene", [this](core::AsyncProgress& progress) {
             if (runOptions.startupScene.empty()) {
+                material::load({});
                 progress.setPhaseFraction(1.0f);
                 return true;
             }
@@ -1779,6 +1794,20 @@ namespace editor {
             // Hover, release and durable commit have no frame dependency.
             terrainPanel.awaitFramePreview();
 #endif
+            {
+                auto& s = wave6::settings;
+                const auto& grid = core::SceneSerializer::voxelSettingsOf(scene.registry());
+                const auto edits = editsOf(scene.registry());
+                const auto revision = edits ? edits->contentGeneration() : 0;
+                const auto pitch = (grid.worldMax.x-grid.worldMin.x)/(32.f*std::max(1u,uint32_t(grid.gridX)));
+                if (revision!=materialGeometryRevision || s.ox!=grid.worldMin.x ||
+                    s.oy!=grid.worldMin.y || s.oz!=grid.worldMin.z || s.step!=pitch) {
+                    materialGeometryRevision = revision;
+                    ++s.geometry;
+                    s.ox=grid.worldMin.x; s.oy=grid.worldMin.y; s.oz=grid.worldMin.z;
+                    s.step=pitch;
+                }
+            }
 
 #ifndef VOXEL_DX12_ONLY
             if (voxelWorld.isAvailable()) {

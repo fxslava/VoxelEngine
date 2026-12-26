@@ -187,7 +187,7 @@ namespace {
             auto& p=path.progress;
             auto& store=source->terrain();
             if(!path.stroke.dispatch) { p.message="Private GPU brush unavailable"; return false; }
-            auto tx=store.begin();
+            auto tx=store.beginInteractive();
             if(!tx) { p.message="Terrain busy or changed"; return false; }
             uint64_t updates=0, fine=0, ancestors=0;
             const auto mode=voxel?"voxel":"height";
@@ -217,7 +217,14 @@ namespace {
                 if(path.stroke.dabs.empty()) continue;
                 if(voxel ? !stageVoxel(store,*tx,path.stroke,path.sample,p)
                          : !stageHeight(store,*tx,path.stroke,p)) return false;
-                if(!p.finePages) continue;
+                // Quantized or already-flat samples still publish their
+                // frame's support, without adding no-op journal records.
+                if(!p.hasBounds) for(const auto& d:path.stroke.dabs) {
+                    const auto& c=d.center;
+                    const float r=d.radius;
+                    p.include(c.x-r,c.y-r,c.z-r);
+                    p.include(c.x+r,c.y+r,c.z+r);
+                }
                 const auto staged=nowUs();
                 // Record the fine spatial cell under the last dab. A revision
                 // alone would also match halo pages far outside the stroke.
@@ -247,7 +254,7 @@ namespace {
                          t.samples,t.dispatches,p.finePages,p.ancestors,
                          focus.x,focus.y,focus.z,ray.frame,ray.seconds);
             }
-            if(!updates || p.cancel) { p.message="No samples changed."; return false; }
+            if(!fine || p.cancel) { p.message="No samples changed."; return false; }
             const auto start=nowUs();
             if(!tx->commit()) { p.message="Terrain commit failed"; return false; }
             p.finePages=fine;

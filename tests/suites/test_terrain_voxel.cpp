@@ -50,6 +50,37 @@ TEST_F(VirtualVoxelStroke, NearestSurfaceMissAndPending) {
     EXPECT_EQ(raycastTerrain(grid,sample,{0,50,0},{0,0,0},100,h),TerrainRay::Miss);
 }
 
+TEST_F(VirtualVoxelStroke, InteractiveNoOpAndWithdrawalKeepHeldSnapshotImmutable) {
+    TerrainDab d{};
+    d.radius=4; d.hardness=1; d.tool=TerrainTool::Subtract;
+    auto tx=store.beginInteractive();
+    ASSERT_TRUE(tx);
+    const VoxelChunkKey q{0,1,1,1};
+    const TerrainBounds box{{-4,-4,-4},{4,4,4}};
+    uint64_t rev=0;
+    ASSERT_TRUE(tx->preview(&rev,&box,&q));
+    EXPECT_GT(rev,0u);
+    EXPECT_FALSE(store.occupied(q));
+    for(int i=0;i<3;++i) {
+        ASSERT_TRUE(stageVoxel(store,*tx,{2,100,{d}},sample,progress)) << progress.message;
+        EXPECT_EQ(progress.finePages,i==0?8u:0u);
+        const auto previous=rev;
+        ASSERT_TRUE(tx->preview(&rev,&box,&q));
+        EXPECT_GT(rev,previous);
+        EXPECT_EQ(store.revision(q),rev);
+        EXPECT_EQ(store.stats().previewBytes,18*65536u);
+    }
+    TerrainStack held;
+    ASSERT_EQ(store.read(q,held),VoxelRead::Ready);
+    ASSERT_EQ(held.size(),1u);
+    tx.reset();
+    EXPECT_FALSE(store.occupied(q));
+    EXPECT_GT(store.revision(q),rev);
+    EXPECT_EQ(store.stats().previewBytes,0u);
+    EXPECT_EQ(store.stats().diskBytes,0u);
+    EXPECT_EQ(held.front()->bytes[0],0);
+}
+
 TEST_F(VirtualVoxelStroke, OverlappingDragPreviewsAreVisibleToQueriesAndReversible) {
     TerrainDab d{};
     d.radius=4; d.hardness=1; d.tool=TerrainTool::Subtract;

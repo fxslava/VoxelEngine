@@ -5,6 +5,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <set>
 #include <mutex>
 #include <thread>
 #include <tuple>
@@ -84,12 +85,20 @@ bool valid(const TerrainDesc& d) {
         std::isfinite(d.maximum) && d.minimum<=d.maximum;
 }
 size_t payload(TerrainKind k) { return k==TerrainKind::Height ? 4096 : 65536; }
-struct Location { TerrainDesc d; uint64_t offset=0, sum=0; bool complete=false; };
+struct Location {
+    TerrainDesc d;
+    uint64_t offset=0, sum=0;
+    bool complete=false;
+    // In a live stroke offset points to a future payload. The immutable
+    // object bypasses offset-keyed caches, even across cancellation or reuse.
+    std::shared_ptr<const TerrainPage> staged;
+};
 bool matches(const TerrainDesc& d, uint64_t layer, TerrainKind k, VoxelChunkKey q) {
     return d.layer==layer && d.kind==k && (k==TerrainKind::Height || q.y==d.key.y);
 }
 bool covers(const TerrainDesc& d, int32_t y) { return d.key.y<=y && y<=d.lastY; }
 bool load(FILE* f, const Location& l, TerrainPage& p) {
+    if(l.staged) { p=*l.staged; return true; }
     if (!f || !seek(f,l.offset)) return false;
     p.desc=l.d;
     p.bytes.resize(payload(l.d.kind));
@@ -312,6 +321,7 @@ struct TerrainStore::Impl {
         ++seq;
         ++view;
         end=pos+sizeof(marker);
+        counts.previewBytes=0;
         counts.metadataBytes=sizeof(Index)+live->columns*(sizeof(Entries)+64)+live->pages*sizeof(Location)+
             live->stamps*sizeof(Stamp)+history.changes*sizeof(Change);
         counts.writes+=op==Commit ? history.past.back().size() : 0;
@@ -528,7 +538,7 @@ VoxelRead TerrainStore::read(VoxelChunkKey q,TerrainStack& out,bool wait) const 
         // unlocked file reads, including failure and exception paths.
         auto path=m->path;
         bool tail=false;
-        for(size_t i=0;i<n;++i) tail |= batch[i].offset>=m->end;
+        for(size_t i=0;i<n;++i) tail |= !batch[i].staged && batch[i].offset>=m->end;
         struct Pin {
             Impl& owner;
             std::unique_lock<std::mutex>& lock;
@@ -542,8 +552,10 @@ VoxelRead TerrainStore::read(VoxelChunkKey q,TerrainStack& out,bool wait) const 
         } pin{*m,lock,tail};
         if(tail) ++m->tailReaders;
         lock.unlock();
-        auto f=fileAt(path);
+        File f{nullptr,std::fclose};
         for(size_t i=0;i<n;++i) {
+            if(batch[i].staged) { ready.push_back(batch[i].staged); continue; }
+            if(!f) f=fileAt(path);
             auto p=std::make_shared<TerrainPage>();
             if(!load(f.get(),batch[i],*p)) return VoxelRead::Failed;
             ready.push_back(p);
@@ -552,6 +564,7 @@ VoxelRead TerrainStore::read(VoxelChunkKey q,TerrainStack& out,bool wait) const 
         m->counts.reads+=n;
     } else for(size_t i=0;i<n;++i) {
         const auto& l=batch[i];
+        if(l.staged) { ready.push_back(l.staged); continue; }
         auto it=m->cache.find(l.offset);
         if(it!=m->cache.end()) {
             if(!it->second.page) return VoxelRead::Failed;
@@ -574,6 +587,7 @@ VoxelRead TerrainStore::lookup(uint64_t layer,TerrainKind k,VoxelChunkKey q,Terr
     auto* hit=m->live->find(layer,k,q);
     if(!hit) return VoxelRead::Missing;
     auto l=*hit;
+    if(l.staged) { out=*l.staged; return VoxelRead::Ready; }
     auto path=m->path;
     const bool tail=l.offset>=m->end;
     if(!tail) lock.unlock();
@@ -593,13 +607,18 @@ struct TerrainStore::Transaction::State {
     Delta delta;
     std::shared_ptr<Index> rollback;
     size_t published=0;
+    bool interactive=false;
+    uint64_t previewBytes=0;
+    std::unordered_map<uint64_t,size_t> byOffset;
+    std::set<size_t> touched;
     bool failed=false;
     explicit State(Impl& p):owner(p),writer(p.writer,std::try_to_lock) {}
     ~State() {
-        if(published && rollback) {
+        if(rollback) {
             std::unique_lock gate(owner.publication);
             std::unique_lock lock(owner.mutex);
             owner.live.swap(rollback);
+            owner.counts.previewBytes=0;
             ++owner.view;
             tracePage("withdraw",{},0,owner.view);
             gate.unlock();
@@ -635,6 +654,30 @@ struct TerrainStore::Transaction::State {
             }
         }
         complete=complete && !d.partial;
+        if(interactive) {
+            if(!data) return false;
+            const auto* old=next->find(d.layer,d.kind,d.key);
+            const bool replace=old && old->staged;
+            const uint64_t offset=replace ? old->offset : pos+sizeof(Header);
+            if(!replace && previewBytes+data->size()>strokeCapacity) return false;
+            Location l{d,offset,0,complete};
+            l.d.partial=!complete;
+            l.staged=std::make_shared<TerrainPage>(TerrainPage{l.d,*data});
+            if(replace) {
+                const auto i=byOffset.at(offset);
+                if(!next->replace(l,owner.view+1)) return false;
+                delta[i].after=std::move(l);
+                touched.insert(i);
+            } else {
+                byOffset.emplace(offset,delta.size());
+                touched.insert(delta.size());
+                if(!apply(*next,delta,l,owner.view+1)) return false;
+                pos=offset+data->size();
+                previewBytes+=data->size();
+            }
+            failed=false;
+            return true;
+        }
         auto sum=data ? hashBytes(data->data(),data->size()) : 0;
         Header h=header(data ? Put : Remove,owner.seq+1,owner.grid,d,sum,complete);
         Location l{d,data ? pos+sizeof(h) : 0,sum,complete};
@@ -660,6 +703,11 @@ std::unique_ptr<TerrainStore::Transaction> TerrainStore::begin(uint64_t expected
     if(!t->s->file) return {};
     return t;
 }
+std::unique_ptr<TerrainStore::Transaction> TerrainStore::beginInteractive() {
+    auto t=begin();
+    if(t) t->s->interactive=true;
+    return t;
+}
 bool TerrainStore::Transaction::put(const TerrainPage& page) { return s && s->append(page.desc,&page.bytes); }
 bool TerrainStore::Transaction::erase(const TerrainDesc& d) {
     if(!s || s->failed) return false;
@@ -682,12 +730,12 @@ VoxelRead TerrainStore::Transaction::lookup(uint64_t layer,TerrainKind k,VoxelCh
 }
 bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBounds* samples,
                                         const VoxelChunkKey* focus) {
-    if(!s || s->failed || s->delta.empty()) return false;
+    if(!s || s->failed || (s->delta.empty() && !(s->interactive && samples))) return false;
     auto& p=*s;
     auto& o=p.owner;
-    if(p.published!=p.delta.size()) {
+    if(p.published!=p.delta.size() || (p.interactive && (samples || !p.touched.empty()))) {
         p.failed=true;
-        if(std::fflush(p.file.get())) return false;
+        if(!p.interactive && std::fflush(p.file.get())) return false;
         const auto revision=o.view+1;
         auto restore=std::make_shared<Index>(p.rollback ? *p.rollback : *o.live);
         const auto& g=o.grid;
@@ -696,8 +744,7 @@ bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBound
         // Build withdrawal stamps before exposure so cancellation cannot fail.
         if(samples && (!p.next->invalidate(g,*samples,revision) ||
                        !restore->invalidate(g,*samples,revision+1))) return false;
-        for(size_t i=p.published;i<p.delta.size();++i) {
-            const auto& change=p.delta[i];
+        auto markChange=[&](const Change& change) {
             for(const auto* l:{&change.before,&change.after}) if(l->offset) {
                 const auto& d=l->d;
                 auto& e=restore->edit(d.key);
@@ -709,6 +756,13 @@ bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBound
                                   {g.originX+width*(d.key.x+1.),g.originY+width*(d.lastY+1.),g.originZ+width*(d.key.z+1.)}};
                 if(!p.next->invalidate(g,box,revision) || !restore->invalidate(g,box,revision+1)) return false;
             }
+            return true;
+        };
+        if(p.interactive) {
+            for(auto i:p.touched) if(!markChange(p.delta[i])) return false;
+            p.touched.clear();
+        } else for(size_t i=p.published;i<p.delta.size();++i) {
+            if(!markChange(p.delta[i])) return false;
         }
         auto snapshot=std::make_shared<Index>(*p.next);
         p.rollback=std::move(restore);
@@ -716,6 +770,8 @@ bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBound
         std::lock_guard gate(o.publication);
         std::lock_guard lock(o.mutex);
         o.live.swap(snapshot);
+        o.counts.previewBytes=p.previewBytes;
+        o.counts.peakPreviewBytes=(std::max)(o.counts.peakPreviewBytes,p.previewBytes);
         o.view=revision;
         if(focus) {
             o.focus=*focus;
@@ -731,6 +787,27 @@ bool TerrainStore::Transaction::commit() {
     auto state=std::move(s);
     if(!state || state->failed || state->delta.empty()) return false;
     auto& p=*state;
+    if(p.interactive) {
+        // The published snapshot stays readable while the worker persists
+        // the compact final delta. No writer or reader can observe half a page.
+        if(!seek(p.file.get(),p.owner.end)) return false;
+        for(auto& change:p.delta) {
+            auto& l=change.after;
+            const auto& bytes=l.staged->bytes;
+            l.sum=hashBytes(bytes.data(),bytes.size());
+            const auto h=header(Put,p.owner.seq+1,p.owner.grid,l.d,l.sum,l.complete);
+            if(std::fwrite(&h,sizeof(h),1,p.file.get())!=1 ||
+               std::fwrite(bytes.data(),1,bytes.size(),p.file.get())!=bytes.size()) return false;
+            p.digest=hashBytes(&h,sizeof(h),p.digest);
+            l.staged.reset();
+            // Only the backing changes. Keep the regional revision and age.
+            auto& entries=p.next->edit(l.d.key);
+            auto it=std::find_if(entries.pages.begin(),entries.pages.end(),
+                [&](const Location& q){return q.offset==l.offset;});
+            if(it==entries.pages.end()) return false;
+            *it=l;
+        }
+    }
     if(!p.owner.finish(p.file.get(),Commit,p.pos,p.digest,std::move(p.next),std::move(p.delta))) return false;
     p.rollback.reset();
     return true;

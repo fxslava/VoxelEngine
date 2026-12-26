@@ -49,6 +49,60 @@ protected:
     }
 };
 
+TEST_F(TerrainHeightTest, StationaryFramesAreLocalImmediateAndDurableOnce) {
+    patch(10);
+    const auto disk=store.stats().diskBytes;
+    const auto writes=store.stats().writes;
+    auto& d=stroke.dabs.front();
+    d.center={4,10,4}; d.strength=frameStrength(d,false,.02f); d.radius=2;
+    auto tx=store.beginInteractive();
+    ASSERT_TRUE(tx);
+    const VoxelChunkKey q{0,1,1,1};
+    uint64_t stamp=store.revision(q);
+    const auto other=store.revision({0,3,1,2});
+    TerrainStack held;
+    for(int i=1;i<=110;++i) {
+        ASSERT_TRUE(stageHeight(store,*tx,stroke,progress)) << progress.message;
+        ASSERT_EQ(progress.finePages,1u);
+        uint64_t rev=0;
+        ASSERT_TRUE(tx->preview(&rev,&progress.changed,&q));
+        ASSERT_GT(rev,stamp);
+        ASSERT_EQ(store.revision(q),rev);
+        EXPECT_EQ(store.revision({0,3,1,2}),other);
+        stamp=rev;
+        EXPECT_NEAR(sample(4,4),10.+i*.02,1.e-4);
+        EXPECT_EQ(fs::file_size(directory/"terrain.vta"),disk);
+        EXPECT_EQ(store.stats().previewBytes,11*4096u);
+        if(i==1) ASSERT_EQ(store.read(q,held),VoxelRead::Ready);
+    }
+    ASSERT_EQ(held.size(),1u);
+    EXPECT_NEAR(held.front()->desc.maximum,10.02,1.e-5);
+    ASSERT_TRUE(tx->commit());
+    EXPECT_EQ(store.stats().writes-writes,11u);
+    EXPECT_EQ(store.stats().previewBytes,0u);
+    store.close();
+    ASSERT_TRUE(store.open(directory));
+    EXPECT_NEAR(sample(4,4),12.2,1.e-4);
+    ASSERT_TRUE(store.undo());
+    EXPECT_EQ(sample(4,4),10.f);
+    ASSERT_TRUE(store.redo());
+    EXPECT_NEAR(sample(4,4),12.2,1.e-4);
+}
+
+TEST(TerrainFrameStrength, ElapsedTimeAndStamp) {
+    TerrainDab d{};
+    for(int n:{30,60,120}) {
+        const float dt=1.f/n;
+        d.tool=TerrainTool::Raise;
+        EXPECT_NEAR(n*frameStrength(d,false,dt),d.strength,1.e-6f);
+        d.tool=TerrainTool::Add;
+        EXPECT_NEAR(std::pow(1.-frameStrength(d,true,dt),n),std::exp(-1.),1.e-6);
+        d.tool=TerrainTool::Stamp;
+        EXPECT_EQ(frameStrength(d,false,dt),d.strength);
+        EXPECT_EQ(frameStrength(d,true,dt),d.strength);
+    }
+}
+
 TEST_F(TerrainHeightTest, DragPreviewsAcrossBoundaryThenCancelOrCommitOnce) {
     patch(28);
     const auto generation=store.generation();

@@ -26,6 +26,7 @@ struct TerrainDesc {
 struct TerrainPage { TerrainDesc desc; std::vector<uint8_t> bytes; };
 using TerrainStack = std::vector<std::shared_ptr<const TerrainPage>>;
 struct TerrainStats {
+    uint64_t previewBytes=0, peakPreviewBytes=0; // latest private stroke view, separate from read cache
     uint64_t ramBytes=0, peakBytes=0, metadataBytes=0, diskBytes=0, reads=0, writes=0,
              evictions=0, queueDepth=0, peakQueue=0, errors=0, pages=0;
 };
@@ -75,6 +76,10 @@ public:
         Transaction();
     };
     std::unique_ptr<Transaction> begin(uint64_t expected=UINT64_MAX);
+    // Put-only editor transaction. Hold one immutable page per touched identity
+    // and append only the final version to the journal. Abort on exhaustion.
+    static constexpr size_t strokeCapacity=32u<<20;
+    std::unique_ptr<Transaction> beginInteractive();
     bool undo();
     bool redo();
 private:

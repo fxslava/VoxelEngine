@@ -68,6 +68,8 @@ TEST_F(VirtualVoxelStroke, InteractiveNoOpAndWithdrawalKeepHeldSnapshotImmutable
         ASSERT_TRUE(tx->preview(&rev,&box,&q));
         EXPECT_GT(rev,previous);
         EXPECT_EQ(store.revision(q),rev);
+        for(unsigned l=1;l<=10;++l)
+            EXPECT_EQ(store.revision({l,q.x>>l,q.y>>l,q.z>>l}),rev) << "cascade " << l;
         EXPECT_EQ(store.stats().previewBytes,18*65536u);
     }
     TerrainStack held;

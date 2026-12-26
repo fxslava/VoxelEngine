@@ -68,6 +68,8 @@ TEST_F(TerrainHeightTest, StationaryFramesAreLocalImmediateAndDurableOnce) {
         ASSERT_TRUE(tx->preview(&rev,&progress.changed,&q));
         ASSERT_GT(rev,stamp);
         ASSERT_EQ(store.revision(q),rev);
+        for(unsigned l=1;l<=10;++l)
+            EXPECT_EQ(store.revision({l,q.x>>l,q.y>>l,q.z>>l}),rev) << "cascade " << l;
         EXPECT_EQ(store.revision({0,3,1,2}),other);
         stamp=rev;
         EXPECT_NEAR(sample(4,4),10.+i*.02,1.e-4);

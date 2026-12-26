@@ -2,18 +2,21 @@
 #include <imgui.h>
 #include <algorithm>
 #include <cmath>
+#include <windows.h>
+#include <commdlg.h>
+#pragma comment(lib, "comdlg32.lib")
 
 namespace editor {
 namespace {
 using Tool = SculptPalette::Tool;
 using Action = EditorAction;
 constexpr const char* normalModes[] = {
-    "Hit normal", "Averaged surface normal", "View direction", "World X", "World Y", "World Z", "Custom direction"
+    "Hit normal", "Averaged normal", "Live normal"
 };
 constexpr Action brushSlot(int index) {
     return Action(int(Action::SelectBrush1) + index);
 }
-static_assert(brushSlot(7) == Action::SelectBrush8);
+static_assert(brushSlot(8) == Action::SelectBrush9);
 struct Choice {
     Tool tool;
     const char* id;
@@ -23,7 +26,7 @@ struct Choice {
 constexpr Choice smooth{Tool::Smooth, "Sculpt.Smooth", "Smooth", "Soften sharp edges by blending neighbouring samples."};
 constexpr Choice flatten{Tool::Flatten, "Sculpt.Flatten", "Flatten", "Pull the surface towards a fixed world height."};
 constexpr Choice noise{Tool::Noise, "Sculpt.Noise", "Noise", "Add surface texture. Increase frequency for finer detail."};
-constexpr Choice tools[2][8] = {
+constexpr Choice tools[2][9] = {
     {
         {Tool::Raise, "Sculpt.Raise", "Raise", "Lift the heightfield to build peaks and ridges."},
         {Tool::Lower, "Sculpt.Lower", "Lower", "Push the heightfield down to carve channels."},
@@ -33,13 +36,14 @@ constexpr Choice tools[2][8] = {
         {Tool::Terrace, "Sculpt.Terrace", "Terrace", "Form steps at regular heights above and below Reference Y."},
         {Tool::Stamp, "Sculpt.Stamp", "Stamp", "Place a single rounded imprint at the press point."}
     }, {
-        {Tool::Add, "Sculpt.Add", "Add", "Build solid volume around the hit point."},
-        {Tool::Subtract, "Sculpt.Subtract", "Subtract", "Carve into solid volume to open tunnels and caves."},
+        {Tool::Add, "Sculpt.Add", "Add", "CSG union. Combine the volume with a solid shape."},
+        {Tool::Subtract, "Sculpt.Subtract", "Subtract", "CSG subtraction. Cut a solid shape out of the volume."},
         smooth, flatten,
         {Tool::Inflate, "Sculpt.Inflate", "Inflate", "Expand the existing surface along its boundary."},
         {Tool::Deflate, "Sculpt.Deflate", "Deflate", "Shrink the existing surface along its boundary."},
         noise,
-        {Tool::Stamp, "Sculpt.Stamp", "Stamp", "Place a single textured volume at the press point."}
+        {Tool::Stamp, "Sculpt.Stamp", "Stamp", "Place a single textured volume at the press point."},
+        {Tool::ClayBuild, "Sculpt.ClayBuild", "Clay Build", "Accumulate density at the hit point. Hold in place to build volume."}
     }
 };
 
@@ -106,6 +110,8 @@ void pictogram(Tool tool, ImVec2 origin, float s, bool on) {
         curve(ink,p(16,2),p(26,2),p(19,8),p(19,13));
         line(ink,{p(19,13),p(26,14),p(28,20),p(4,20),p(6,14),p(13,13)});
         line(cue,{p(5,25),p(27,25)});
+        break;
+    case Tool::ClayBuild: // Full-width selector below the grid.
         break;
     case Tool::Add:
     case Tool::Subtract:
@@ -178,6 +184,7 @@ void SculptPalette::load(int slot) {
     brush = bank.slots[slot].dab;
     brush.tool = tools[voxel][selected[voxel]].tool;
     spacing = bank.slots[slot].spacing;
+    setAlignment(brush.projection.alignment);
 }
 
 void SculptPalette::choose(bool volume, int index) {
@@ -189,6 +196,7 @@ void SculptPalette::choose(bool volume, int index) {
     brush = current.dab;
     brush.tool = tools[volume][index].tool;
     spacing = current.spacing;
+    setAlignment(brush.projection.alignment);
 }
 
 void SculptPalette::setMode(bool volume) {
@@ -199,16 +207,28 @@ std::string SculptPalette::toolId() const {
     return tools[voxel][selected[voxel]].id;
 }
 
-const char* SculptPalette::normalModeName() const { return normalModes[normalMode]; }
+std::string SculptPalette::toolKey(bool volume, int index) {
+    // Smooth, noise and stamp have different settings for each representation.
+    return std::string(volume ? "voxel." : "height.") + tools[volume][index].id;
+}
+
+const char* SculptPalette::normalModeName() const { return normalModes[int(brush.projection.alignment)]; }
+
+void SculptPalette::setAlignment(Alignment mode) {
+    if(mode!=Alignment::Live) locked=mode;
+    brush.projection.alignment=mode;
+}
 
 void SculptPalette::handleCommands(EditorShortcuts& keys) {
     if(keys.consume(Action::ToggleRepresentation)) setMode(!voxel);
-    for(int i=0; i<8; ++i)
+    const int n=count(voxel);
+    for(int i=0; i<n; ++i)
         if(keys.consume(brushSlot(i))) choose(voxel,i);
-    if(keys.consume(Action::PreviousBrush)) choose(voxel,(selected[voxel]+7)%8);
-    if(keys.consume(Action::NextBrush)) choose(voxel,(selected[voxel]+1)%8);
-    if(keys.consume(Action::ToggleNormalLock)) lockNormal = !lockNormal;
-    if(keys.consume(Action::CycleNormalMode)) normalMode = (normalMode+1)%IM_ARRAYSIZE(normalModes);
+    if(keys.consume(Action::PreviousBrush)) choose(voxel,(selected[voxel]+n-1)%n);
+    if(keys.consume(Action::NextBrush)) choose(voxel,(selected[voxel]+1)%n);
+    if(keys.consume(Action::ToggleNormalLock)) setAlignment(normalLocked() ? Alignment::Live : locked);
+    if(keys.consume(Action::CycleNormalMode))
+        setAlignment(Alignment((int(brush.projection.alignment)+1)%IM_ARRAYSIZE(normalModes)));
 
     auto amount = [&](Action action) {
         const float delta = keys.value(action);
@@ -218,6 +238,101 @@ void SculptPalette::handleCommands(EditorShortcuts& keys) {
     const float strength = amount(Action::IncreaseStrength) - amount(Action::DecreaseStrength) + amount(Action::WheelStrength);
     if(radius) BrushAdjustment::step(Action::AdjustRadius,brush,voxel,radius);
     if(strength) BrushAdjustment::step(Action::AdjustStrength,brush,voxel,strength);
+}
+
+SculptPalette::Tile::Tile(Alpha source,std::string key)
+    : mask(std::move(source)), id(std::move(key)) {
+    if(!mask) { thumbnail.fill(255); return; }
+    // Downsample once from the same linear 16-bit samples consumed by both
+    // backends. Averaging rather than decimating keeps thin fractures visible.
+    const int w=int(mask->width), h=int(mask->height);
+    for(int y=0;y<side;++y) for(int x=0;x<side;++x) {
+        const int x0=x*w/side, x1=std::max(x0+1,(x+1)*w/side);
+        const int y0=y*h/side, y1=std::max(y0+1,(y+1)*h/side);
+        uint32_t sum=0;
+        for(int j=y0;j<y1;++j) for(int i=x0;i<x1;++i)
+            sum+=mask->pixels[j*w+i];
+        thumbnail[y*side+x]=static_cast<unsigned char>(sum/((x1-x0)*(y1-y0)*257));
+    }
+}
+
+void SculptPalette::drawAlphas() {
+    auto& p=brush.projection;
+    ImGui::SeparatorText("Alpha");
+    ImGui::TextWrapped("%s",p.alpha ? p.alpha->name.c_str() : "Solid");
+    const auto gap=ImGui::GetStyle().ItemSpacing.x;
+    const auto width=ImGui::GetContentRegionAvail().x;
+    const int cols=std::clamp(int((width+gap)/(2*ImGui::GetFontSize()+gap)),1,5);
+    const float cell=std::max(6.f,std::floor((width+gap)/cols-gap));
+    auto* pen=ImGui::GetWindowDrawList();
+    bool custom=false;
+    for(int i=0;i<int(alphas.size());++i) {
+        if(i%cols) ImGui::SameLine();
+        const auto& tile=alphas[i];
+        ImGui::PushID(i);
+        if(ImGui::InvisibleButton("##alpha",{cell,cell},ImGuiButtonFlags_EnableNav)) {
+            p.alpha=tile.mask;
+            if(!p.alpha) {
+                p.intensity=1;
+                p.inverted=false;
+            }
+        }
+        const bool active=p.alpha==tile.mask;
+        if(active) custom=i>=builtinAlphaCount;
+        const auto a=ImGui::GetItemRectMin();
+        const auto b=ImGui::GetItemRectMax();
+        if(ImGui::IsItemVisible()) {
+            const bool focus=ImGui::IsItemHovered() || ImGui::IsItemFocused();
+            pen->AddRectFilled(a,b,ImGui::GetColorU32(slate),3);
+            // Shared vertices keep the palette small even with custom masks.
+            constexpr int n=Tile::side;
+            pen->PrimReserve((n-1)*(n-1)*6,n*n);
+            auto first=pen->_VtxCurrentIdx;
+            auto uv=ImGui::GetFontTexUvWhitePixel();
+            const auto ink=ImGui::GetColorU32(IM_COL32(0,0,0,255));
+            for(int y=0;y<n;++y) for(int x=0;x<n;++x) {
+                const auto gray=tile.thumbnail[y*n+x];
+                pen->PrimWriteVtx({a.x+3+x*(cell-6)/(n-1),a.y+3+y*(cell-6)/(n-1)},
+                                  uv,ink | IM_COL32(gray,gray,gray,0));
+            }
+            for(int y=0;y<n-1;++y) for(int x=0;x<n-1;++x) {
+                const auto k=first+y*n+x;
+                for(auto offset : {0,1,n+1,0,n+1,n}) pen->PrimWriteIdx(ImDrawIdx(k+offset));
+            }
+            if(active || focus) pen->AddRect(a,b,ImGui::GetColorU32(active ? orange : ember),3,0,active ? 2.f : 1.f);
+        }
+        if(tile.mask) ImGui::SetItemTooltip("%s (%u x %u)",tile.mask->name.c_str(),tile.mask->width,tile.mask->height);
+        else ImGui::SetItemTooltip("Solid. No alpha projection.");
+        ImGui::PopID();
+    }
+    if(ImGui::Button("Import PNG")) {
+        std::wstring name(32768,L'\0');
+        OPENFILENAMEW dialog{};
+        dialog.lStructSize=sizeof(dialog);
+        dialog.hwndOwner=GetActiveWindow();
+        dialog.lpstrTitle=L"Import grayscale alpha";
+        dialog.lpstrFilter=L"Grayscale PNG (*.png)\0*.png\0";
+        dialog.lpstrFile=name.data();
+        dialog.nMaxFile=DWORD(name.size());
+        dialog.Flags=OFN_EXPLORER|OFN_NOCHANGEDIR|OFN_PATHMUSTEXIST|OFN_FILEMUSTEXIST;
+        if(GetOpenFileNameW(&dialog)) importAlpha(name.c_str());
+        else if(CommDlgExtendedError()) feedback="Cannot open file picker.";
+    }
+    ImGui::SetItemTooltip("8-bit or 16-bit grayscale PNG, up to 2048 x 2048. The original file is preserved.");
+    if(custom) {
+        ImGui::SameLine();
+        if(ImGui::Button("Remove")) ImGui::OpenPopup("Remove alpha?");
+        if(ImGui::BeginPopupModal("Remove alpha?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted("Replace this alpha with Solid in all brush presets?");
+            if(ImGui::Button("Remove")) {
+                removeAlpha();
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if(ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+    }
 }
 
 void SculptPalette::draw(const EditorShortcuts& keys) {
@@ -236,6 +351,12 @@ void SculptPalette::draw(const EditorShortcuts& keys) {
     for(int i=0; i<8; ++i) {
         if(i%columns) ImGui::SameLine();
         if(tile(tools[voxel][i],cell,i==selected[voxel],label(brushSlot(i)))) choose(voxel,i);
+    }
+
+    if(voxel) {
+        const auto& clay=tools[1][8];
+        if(segment(clay.name,selected[1]==8,-1)) choose(true,8);
+        ImGui::SetItemTooltip("%s    %s\n%s",clay.name,label(brushSlot(8)),clay.hint);
     }
 
     auto& bank = banks[voxel][selected[voxel]];
@@ -259,8 +380,8 @@ void SculptPalette::draw(const EditorShortcuts& keys) {
             ImGui::SameLine();
         }
     }
-    if(ImGui::Button("Save",{-1,0})) bank.slots[bank.selected] = {brush,spacing};
-    ImGui::SetItemTooltip("Save current %s settings to %s for this session.",choice.name,presets[bank.selected]);
+    if(ImGui::Button("Save",{-1,0})) savePreset();
+    ImGui::SetItemTooltip("Save current %s settings to %s in your user profile.",choice.name,presets[bank.selected]);
 
     const bool stamp = brush.tool==Tool::Stamp;
     const auto flags = ImGuiSliderFlags_AlwaysClamp;
@@ -305,16 +426,44 @@ void SculptPalette::draw(const EditorShortcuts& keys) {
         ImGui::SliderFloat("##spacing",&spacing,.05f,1.f,"%.2f R",flags);
         ImGui::SetItemTooltip("Interpolation distance during motion, in multiples of the radius.");
     }
-    ImGui::Checkbox(voxel?"Box":"Square",&brush.square);
-    ImGui::SameLine(half);
+    auto& p=brush.projection;
+    if(brush.tool!=Tool::ClayBuild) {
+        if(ImGui::Checkbox(voxel?"Box":"Square",&brush.square) && brush.square) p.ellipsoid=false;
+        ImGui::SameLine(half);
+    }
     ImGui::Checkbox("Invert",&brush.invert);
     ImGui::SetItemTooltip("Invert for one stroke    %s",label(Action::Invert));
-    field("Normal");
-    ImGui::Combo("##normal",&normalMode,normalModes,IM_ARRAYSIZE(normalModes));
-    ImGui::SetItemTooltip("Cycle normal mode    %s",label(Action::CycleNormalMode));
-    ImGui::Checkbox("Lock normal",&lockNormal);
-    ImGui::SetItemTooltip("Toggle normal lock    %s",label(Action::ToggleNormalLock));
-    ImGui::TextDisabled("These normal settings do not yet affect strokes.");
+    if(voxel) {
+        if(ImGui::Checkbox("Ellipsoid",&p.ellipsoid) && p.ellipsoid) brush.square=false;
+        ImGui::SetItemTooltip("Set the radius along the normal independently using Depth.");
+    }
+
+    drawAlphas();
+    if(p.alpha) {
+        field("Rotation");
+        ImGui::SliderFloat("##angle",&p.rotation,-180,180,"%.1f deg",flags);
+        field("Scale");
+        ImGui::SliderFloat("##scale",&p.scale,.05f,8,"%.2f x",flags|ImGuiSliderFlags_Logarithmic);
+        field("Intensity");
+        ImGui::SliderFloat("##amount",&p.intensity,0,1,"%.2f",flags);
+        ImGui::Checkbox("Invert alpha",&p.inverted);
+    }
+    if(voxel && p.oriented()) {
+        field("Depth");
+        ImGui::SliderFloat("##depth",&p.depth,.05f,4,"%.2f R",flags);
+        ImGui::SetItemTooltip("Half-depth along the brush normal, in multiples of radius.");
+    }
+    if(voxel && p.oriented()) {
+        field("Normal");
+        int mode=int(p.alignment);
+        if(ImGui::Combo("##normal",&mode,normalModes,IM_ARRAYSIZE(normalModes))) setAlignment(Alignment(mode));
+        ImGui::SetItemTooltip("Hit and averaged normals freeze at stroke start. Live follows the surface.\nCycle    %s",label(Action::CycleNormalMode));
+        bool lock=normalLocked();
+        if(ImGui::Checkbox("Lock normal",&lock)) setAlignment(lock ? locked : Alignment::Live);
+        ImGui::SetItemTooltip("Toggle normal lock    %s",label(Action::ToggleNormalLock));
+    }
+    if(!feedback.empty()) ImGui::TextWrapped("%s",feedback.c_str());
+    ImGui::Separator();
     field("Layer ID");
     ImGui::InputScalar("##layer",ImGuiDataType_U64,&layers[voxel]);
     ImGui::SetItemTooltip("%s",voxel ? "Target voxel layer." : "Choose an imported heightfield layer.");

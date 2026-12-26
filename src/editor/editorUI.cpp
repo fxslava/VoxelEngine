@@ -1,6 +1,7 @@
 ﻿#include "editor/editorUI.h"
 
 #include "core/debugRegistry.h"
+#include "editor/materialRecipe.h"
 #include "core/debugVariable.h"
 #include "core/engineContext.h"
 #include "core/logger.h"
@@ -267,6 +268,7 @@ namespace editor {
         if (showGeometryCache)    drawGeometryCache();
         if (showCacheTreemap)     drawCacheTreemapWindow();
         if (showDensityCache)     drawDensityCache();
+        if (showMaterials)        drawMaterials();
         if (showBitstreamCache)   drawBitstreamCache();
         if (showCameraPanel)      cameraPanel.draw(&showCameraPanel);
         if (showPickerPanel)      pickerPanel.draw(&showPickerPanel);
@@ -464,6 +466,7 @@ namespace editor {
             ImGui::MenuItem("Camera Properties", nullptr, &showCameraPanel);
             ImGui::MenuItem("Geometry Cache", nullptr, &showGeometryCache);
             ImGui::MenuItem("Density Cache", nullptr, &showDensityCache);
+            ImGui::MenuItem("Virtual Materials", nullptr, &showMaterials);
             if (!kProceduralEditor) {
                 ImGui::MenuItem("Picker", nullptr, &showPickerPanel);
                 ImGui::MenuItem("Streaming Metrics", nullptr, &showStreamingMetrics);
@@ -584,6 +587,73 @@ namespace editor {
         return true;
     }
 
+    void EditorUI::drawMaterials() {
+        ImGui::SetNextWindowSize({365.f, 484.f}, ImGuiCond_FirstUseEver);
+        if (!ImGui::Begin("Virtual Materials", &showMaterials)) {
+            ImGui::End();
+            return;
+        }
+        auto& s = wave6::settings;
+        bool changed = ImGui::Checkbox("Enable materials", &s.enabled);
+        ImGui::SameLine();
+        ImGui::Checkbox("Decode misses", &s.decode);
+        if (!s.decode)
+            ImGui::TextDisabled("Frozen cache. Existing bricks remain visible.");
+        ImGui::SeparatorText("Source");
+        ImGui::TextWrapped("%s", s.field.empty() ? "Procedural crystal" : s.field.c_str());
+        if (ImGui::Button("Open field...")) {
+            const auto path = openFileDialog(ImGui::GetMainViewport()->PlatformHandleRaw,
+                "Open latent field", "Wave 6 field\0*.w6f\0");
+            if (!path.empty()) {
+                try {
+                    material::validateField(path);
+                    s.field = std::filesystem::absolute(path).string();
+                    ++s.source;
+                    changed = true;
+                } catch (const std::exception& e) { material::message = e.what(); }
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Use crystal")) {
+            s.field.clear();
+            ++s.source;
+            changed = true;
+        }
+        int level = s.lod-5;
+        if (ImGui::Combo("Latent spacing", &level, "LOD5   32 steps\0LOD6   64 steps\0LOD7   128 steps\0")) {
+            s.lod = level+5;
+            changed = true;
+        }
+        int layout = s.components==256 ? 1 : 0;
+        if (ImGui::Combo("FP16 channels", &layout, "32\0" "256\0")) {
+            s.components = layout ? 256 : 32;
+            changed = true;
+        }
+        changed |= ImGui::InputInt("Seed", &s.seed);
+        changed |= ImGui::SliderFloat("Latent gain", &s.gain, 0.f, 3.f, "%.2f",
+                                      ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SeparatorText("Diagnostics");
+        changed |= ImGui::Combo("View", &s.view, "Shaded\0Base color\0Roughness\0Microgradient\0"
+            "Microheight\0Metallic\0Ambient occlusion\0Coat\0Coat roughness\0Emission\0Transmission\0"
+            "Latent color\0Active bricks\0Misses\0Normals\0Material LOD\0");
+        if (s.enabled) {
+            ImGui::Text("Requested %u    Hits %u", s.requested, s.hits);
+            ImGui::Text("Active %u    New %u    Pending %u", s.active, s.generated, s.pending);
+            ImGui::TextDisabled("Active payload %.2f MiB", float(s.active)/1024.f);
+        }
+        if (changed) {
+            material::authored = true;
+            material::message = "Unsaved recipe";
+        }
+        ImGui::Separator();
+        ImGui::BeginDisabled(!scene || scene->fileBusy() || scene->currentPath().empty());
+        if (ImGui::Button("Save recipe")) material::save(scene->currentPath());
+        ImGui::EndDisabled();
+        if (scene && scene->currentPath().empty()) ImGui::TextDisabled("Save the scene first.");
+        else if (!material::message.empty()) ImGui::TextWrapped("%s", material::message.c_str());
+        ImGui::End();
+    }
+
     void EditorUI::newScene() {
         if (!scene) return;
         if (scene->fileBusy()) return;
@@ -595,6 +665,7 @@ namespace editor {
 
         scene->clear();
         if (!scene->diagnostic().empty()) return;
+        material::load({});
 
         if (undo) undo->clear();
 

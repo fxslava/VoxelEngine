@@ -413,6 +413,7 @@ namespace editor {
 
         rhi::graphicsSettings settings;
         EditorRunOptions runOptions;
+        uint64_t materialGeometryRevision = 0;
 
         bool rendererLive = false;
 

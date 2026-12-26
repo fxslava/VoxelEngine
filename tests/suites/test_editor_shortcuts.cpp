@@ -17,7 +17,7 @@ class Shortcuts : public testing::Test {
 protected:
     EditorShortcuts keys;
     EditorContext c;
-    SculptPalette palette;
+    SculptPalette palette{std::filesystem::path{}};
     const std::filesystem::path file = std::filesystem::path("keymap-test-" + std::to_string(GetCurrentProcessId()) + ".json");
 
     void SetUp() override { c.sculpt = c.viewport = c.hovered = true; }
@@ -40,6 +40,25 @@ protected:
         palette.handleCommands(keys);
     }
 };
+
+TEST_F(Shortcuts, ClayBuildUsesSculptOnlyOverrides) {
+    change(ImGuiKey_9);
+    EXPECT_TRUE(palette.voxel);
+    EXPECT_EQ(palette.brush.tool, compute::svo::TerrainTool::ClayBuild);
+    EXPECT_FALSE(palette.brush.projection.oriented());
+    EXPECT_FLOAT_EQ(palette.brush.falloff, 3.f);
+    EXPECT_FLOAT_EQ(palette.brush.hardness, 0.f);
+    c.navigating = true;
+    press(ImGuiMod_Alt | ImGuiKey_MouseLeft);
+    EXPECT_FALSE(keys.strokeDown());
+    c.navigating = false;
+    for (auto mod : {ImGuiMod_Alt, ImGuiMod_Ctrl}) {
+        press(mod | ImGuiKey_MouseLeft);
+        EXPECT_TRUE(keys.active(A::Invert));
+        keys.dispatch({}, c);
+        EXPECT_FALSE(keys.strokeDown());
+    }
+}
 
 TEST_F(Shortcuts, CompleteRegistryAndUnambiguousDefaults) {
     std::set<std::string> ids;
@@ -175,7 +194,7 @@ TEST_F(Shortcuts, BrushSlotsModesWheelAndRepeat) {
     change(ImGuiKey_N);
     EXPECT_FALSE(palette.normalLocked());
     change(shift | ImGuiKey_N);
-    EXPECT_STREQ(palette.normalModeName(), "View direction");
+    EXPECT_STREQ(palette.normalModeName(), "Hit normal");
     change(ImGuiKey_Comma);
     EXPECT_EQ(palette.toolId(), "Sculpt.Stamp");
     change(ImGuiKey_Period);

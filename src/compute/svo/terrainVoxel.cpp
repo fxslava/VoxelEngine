@@ -3,6 +3,8 @@
 #include <cstdio>
 #include <cstring>
 #include <set>
+#include <map>
+#include "brushInfluence.h"
 #ifdef _WIN32
 #include <process.h>
 #endif
@@ -59,7 +61,7 @@ struct uint2 { unsigned x,y; constexpr uint2(unsigned a,unsigned b):x(a),y(b){} 
 constexpr Vec corners[]={{0,0,0},{1,0,0},{1,0,1},{0,0,1},{0,1,0},{1,1,0},{1,1,1},{0,1,1}};
 constexpr uint2 ends[]={{0,1},{1,2},{2,3},{3,0},{4,5},{5,6},{6,7},{7,4},{0,4},{1,5},{2,6},{3,7}};
 
-bool intersect(Vec origin,Vec dir,Vec a,Vec b,Vec c,double lo,double& hi,Vec& normal) {
+bool intersect(Vec origin,Vec dir,Vec a,Vec b,Vec c,double lo,double& hi,Vec* normal) {
     Vec e=b-a, f=c-a, p=dir.cross(f), delta=origin-a;
     double det=e.dot(p);
     if(std::abs(det)<1e-12) return false;
@@ -68,8 +70,10 @@ bool intersect(Vec origin,Vec dir,Vec a,Vec b,Vec c,double lo,double& hi,Vec& no
     double v=dir.dot(q)/det,t=f.dot(q)/det;
     if(u< -1e-8 || v< -1e-8 || u+v>1+1e-8 || t<lo-1e-8 || t>hi+1e-8) return false;
     hi=std::clamp(t,lo,hi);
-    Vec n=e.cross(f);
-    normal=n*(1/std::sqrt(n.dot(n)));
+    if(normal) {
+        Vec n=e.cross(f);
+        *normal=n*(1/std::sqrt(n.dot(n)));
+    }
     return true;
 }
 
@@ -131,11 +135,27 @@ struct Brush {
     const TerrainDab& dab;
     double sign;
     double pitch;
-    int apply(double x,double y,double z,int before,int smooth) const {
+    int apply(double x,double y,double z,int before,int smooth,float* residual) const {
         const auto dx=x-dab.center.x,dy=y-dab.center.y,dz=z-dab.center.z;
         const double r=dab.radius;
-        const double t=(dab.square ? (std::max)({std::abs(dx),std::abs(dy),std::abs(dz)}) :
-            std::sqrt(dx*dx+dy*dy+dz*dz))/r;
+        const auto& p=dab.projection;
+        double squared=dx*dx+dy*dy+dz*dz;
+        if(p.ellipsoid) {
+            const double h=dx*p.normal.x+dy*p.normal.y+dz*p.normal.z;
+            squared=(std::max)(0.,squared+h*h*(1./(p.depth*p.depth)-1));
+        }
+        if(dab.tool==TerrainTool::ClayBuild) {
+            if(squared>=r*r) return before;
+            const double field=(std::min)(1.,(1.-squared/(r*r))/(std::max)(1.e-6,1.-double(dab.hardness)*dab.hardness));
+            const double weight=std::pow(field,std::clamp(double(dab.falloff),.01,16.));
+            const double amount=sign*127.*std::abs(dab.strength)*weight*alphaWeight(p,dx,dy,dz,r,false);
+            const double offset=std::clamp(*residual+amount,-double(before),255.-before);
+            const int shift=int(std::floor(offset+.5));
+            *residual=float(offset-shift);
+            return before+shift;
+        }
+        const double t=(dab.square && !p.ellipsoid ? (std::max)({std::abs(dx),std::abs(dy),std::abs(dz)}) :
+            std::sqrt(squared))/r;
         // A hard CSG boundary must carry the outside half of its distance band.
         // Clipping at d=0 leaves full solid one sample beyond a tangent and
         // changes the normal of the shared Marching Cubes triangle.
@@ -144,6 +164,7 @@ struct Brush {
         if(t>1 && (!hardCsg || (t-1)*r>=2*pitch)) return before;
         double w=std::clamp(std::abs(double(dab.strength)),0.,1.);
         if(!hardCsg && t>dab.hardness) w*=std::pow((1-t)/(1-dab.hardness),std::clamp(double(dab.falloff),.01,16.));
+        w*=alphaWeight(p,dx,dy,dz,r,false);
         double target=before;
         switch(dab.tool) {
         case TerrainTool::Smooth: target+=sign*(smooth-before); break;
@@ -176,7 +197,7 @@ struct Brush {
 } // namespace
 
 TerrainRay raycastTerrain(const VoxelEditGrid& grid,const TerrainSampler& sampler,TerrainPoint origin,
-                          TerrainPoint direction,float farDistance,TerrainHit& out) {
+                          TerrainPoint direction,float farDistance,TerrainHit& out,bool computeNormal) {
     Vec dir=vec(direction);
     const double mag=std::sqrt(dir.dot(dir));
     if(!validGrid(grid) || !sampler || !(mag>0) || !std::isfinite(mag) ||
@@ -229,7 +250,7 @@ TerrainRay raycastTerrain(const VoxelEditGrid& grid,const TerrainSampler& sample
         double nearest=(std::max)(start,end);
         bool hit=false;
         for(unsigned j=0;j<(edges.y>>28);j+=3)
-            hit|=intersect(local,dir,vertex(j),vertex(j+1),vertex(j+2),start,nearest,normal);
+            hit|=intersect(local,dir,vertex(j),vertex(j+1),vertex(j+2),start,nearest,computeNormal ? &normal : nullptr);
         if(hit) {
             double distance=nearest*grid.pitch;
             out={(vec(origin)+dir*distance).point(),normal.point(),float(distance)};
@@ -245,6 +266,60 @@ TerrainRay raycastTerrain(const VoxelEditGrid& grid,const TerrainSampler& sample
     }
     return TerrainRay::Miss;
 }
+
+// Only the fractional part of a Clay update lives here, never a copy of
+// the geometry. Eight hot pages share the existing private sampling budget.
+// Spill colder pages like the smooth frontier. A failed seek/read/write
+// aborts the transaction instead of losing the sub-byte part of a stroke.
+struct ClayCarry {
+    using Error=std::array<float,N>;
+    static constexpr size_t capacity=8*sizeof(Error);
+    using Key=std::pair<uint64_t,Coord>;
+    struct Slot {
+        std::unique_ptr<Error> data;
+        Key key{};
+        uint64_t age=0;
+    };
+    Slot slots[8];
+    uint64_t clock=0;
+    std::map<Key,long> spilled;
+    std::unique_ptr<FILE,decltype(&std::fclose)> file{nullptr,std::fclose};
+
+    static float* acquire(Tx& tx,uint64_t layer,Coord c) {
+        if(!tx.carry) tx.carry=std::make_shared<ClayCarry>();
+        return tx.carry->load({layer,c});
+    }
+    float* load(Key key) {
+        auto* slot=slots;
+        for(auto& s:slots) {
+            if(s.data && s.key==key) { s.age=++clock; return s.data->data(); }
+            if(s.age<slot->age) slot=&s;
+        }
+        if(!slot->data) slot->data=std::make_unique<Error>();
+        else {
+            if(!file) {
+#ifdef _WIN32
+                const auto temp=std::filesystem::temp_directory_path() /
+                    ("isolith-carry-"+std::to_string(reinterpret_cast<uintptr_t>(this))+"-"+std::to_string(_getpid()));
+                file.reset(_wfopen(temp.c_str(),L"w+bxTD"));
+#else
+                file.reset(std::tmpfile());
+#endif
+                if(!file) return nullptr;
+            }
+            auto where=spilled.emplace(slot->key,long(spilled.size()*sizeof(Error))).first;
+            if(spilled.size()>4096 || std::fseek(file.get(),where->second,SEEK_SET) ||
+               std::fwrite(slot->data.get(),sizeof(Error),1,file.get())!=1) return nullptr;
+            auto in=spilled.find(key);
+            if(in==spilled.end()) slot->data->fill(0);
+            else if(std::fseek(file.get(),in->second,SEEK_SET) ||
+                    std::fread(slot->data.get(),sizeof(Error),1,file.get())!=1) return nullptr;
+        }
+        slot->key=key;
+        slot->age=++clock;
+        return slot->data->data();
+    }
+};
 
 bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const TerrainSampler& sampler,TerrainProgress& progress) {
     auto fail=[&](const char* msg) { progress.message=progress.cancel.load()?"Cancelled":msg; return false; };
@@ -265,7 +340,7 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
     size_t done=0;
     for(const auto& dab:stroke.dabs) {
         if(progress.cancel.load()) return fail("Cancelled");
-        if(!(dab.radius>0) || !std::isfinite(dab.radius) || !std::isfinite(dab.strength) ||
+        if(!validProjection(dab.projection) || !(dab.radius>0) || !std::isfinite(dab.radius) || !std::isfinite(dab.strength) ||
             !std::isfinite(dab.reference) || !std::isfinite(dab.falloff) || !std::isfinite(dab.frequency) ||
             !std::isfinite(dab.hardness) || dab.hardness<0 || dab.hardness>1 ||
             dab.tool==TerrainTool::Raise || dab.tool==TerrainTool::Lower ||
@@ -276,8 +351,12 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
         for(int i=0;i<3;++i) {
             if(!std::isfinite(center[i])) return fail("Invalid brush center");
             auto cell=[&](double delta) { return std::floor((center[i]+delta-origin[i])/(32*pitch)); };
-            const double extent=dab.radius+(dab.hardness==1 && (dab.tool==TerrainTool::Add ||
-                dab.tool==TerrainTool::Subtract || dab.tool==TerrainTool::Stamp)?2*pitch:0.);
+            const auto& projection=dab.projection;
+            const float n[]={projection.normal.x,projection.normal.y,projection.normal.z};
+            const double axis=projection.ellipsoid ?
+                std::sqrt((std::max)(0.,1.+(projection.depth*projection.depth-1.)*n[i]*n[i])) : 1.;
+            const double extent=axis*(dab.radius+(dab.hardness==1 && (dab.tool==TerrainTool::Add ||
+                dab.tool==TerrainTool::Subtract || dab.tool==TerrainTool::Stamp)?2*pitch:0.));
             lo[i]=int(std::clamp(cell(-extent),0.,double(count[i])));
             hi[i]=int(std::clamp(cell(extent),-1.,double(count[i]-1)));
         }
@@ -311,11 +390,18 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
                 if(!resolve(samples,tx,stroke,keyOf(n),peer,(*area)[f+1]))
                     return fail("Cannot resolve smoothing halo");
             }
+            float* residual=nullptr;
+            if(dab.tool==TerrainTool::ClayBuild) {
+                residual=ClayCarry::acquire(tx,stroke.layer,c);
+                if(!residual) return fail("Cannot stage Clay Build precision. Reduce radius or stroke length");
+                progress.scratchPeak=(std::max)(progress.scratchPeak,
+                    uint64_t(8*sizeof(Samples::Slot)+sizeof(*area)+5*N+ClayCarry::capacity));
+            }
             if(stroke.dispatch) {
                 TerrainPoint first{float(origin[0]+pitch*32*x),float(origin[1]+pitch*32*y),
                                    float(origin[2]+pitch*32*z)};
                 static_assert(sizeof(*area)==7*N);
-                if(!stroke.dispatch({dab,first,g.pitch,(*area)[0].data(),output->data(),neighbors}))
+                if(!stroke.dispatch({dab,first,g.pitch,(*area)[0].data(),output->data(),neighbors,false,0,residual}))
                     return fail("Private GPU voxel brush failed");
             } else for(int j=0;j<N;++j) { // Reference implementation for device-free tests.
 
@@ -335,7 +421,7 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
                     filtered=(sum+4)/8;
                 }
                 (*output)[j]=uint8_t(brush.apply(origin[0]+pitch*(32*x+local[0]),origin[1]+pitch*(32*y+local[1]),
-                                                origin[2]+pitch*(32*z+local[2]),before,filtered));
+                                                origin[2]+pitch*(32*z+local[2]),before,filtered,residual?residual+j:nullptr));
             }
             bool changed=false;
             for(int j=0;j<N;++j) {

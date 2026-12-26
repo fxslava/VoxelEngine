@@ -40,6 +40,9 @@ namespace editor {
         bool startVoxelSculpt = false;
         bool exerciseSculpt = false;
         std::string liveSculpt;
+        int clayAlpha = -1;
+        float clayRadius = 0;
+        bool clayCut = false;
         bool sculptTravel = false;
         bool stationarySculpt = false;
         uint32_t sculptStart = 55;

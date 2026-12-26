@@ -221,8 +221,9 @@ void SculptPalette::setAlignment(Alignment mode) {
 
 void SculptPalette::handleCommands(EditorShortcuts& keys) {
     if(keys.consume(Action::ToggleRepresentation)) setMode(!voxel);
+    if(keys.consume(Action::SelectBrush9)) choose(true,8);
     const int n=count(voxel);
-    for(int i=0; i<n; ++i)
+    for(int i=0; i<8; ++i)
         if(keys.consume(brushSlot(i))) choose(voxel,i);
     if(keys.consume(Action::PreviousBrush)) choose(voxel,(selected[voxel]+n-1)%n);
     if(keys.consume(Action::NextBrush)) choose(voxel,(selected[voxel]+1)%n);
@@ -353,10 +354,15 @@ void SculptPalette::draw(const EditorShortcuts& keys) {
         if(tile(tools[voxel][i],cell,i==selected[voxel],label(brushSlot(i)))) choose(voxel,i);
     }
 
+    bool browse=false;
     if(voxel) {
         const auto& clay=tools[1][8];
-        if(segment(clay.name,selected[1]==8,-1)) choose(true,8);
+        if(segment(clay.name,selected[1]==8,half)) choose(true,8);
         ImGui::SetItemTooltip("%s    %s\n%s",clay.name,label(brushSlot(8)),clay.hint);
+        ImGui::SameLine();
+        const auto alpha=std::string("Alpha   ")+(brush.projection.alpha ? brush.projection.alpha->name : "Solid");
+        browse=ImGui::Button(alpha.c_str(),{-1,0});
+        ImGui::SetItemTooltip("Browse masks and projection settings.");
     }
 
     auto& bank = banks[voxel][selected[voxel]];
@@ -438,6 +444,7 @@ void SculptPalette::draw(const EditorShortcuts& keys) {
         ImGui::SetItemTooltip("Set the radius along the normal independently using Depth.");
     }
 
+    if(browse) ImGui::SetScrollHereY(0);
     drawAlphas();
     if(p.alpha) {
         field("Rotation");

@@ -255,6 +255,8 @@ namespace editor {
                 shortcutReplay::enqueue(io, shortcutFrame, replayPoint);
                 shortcutFrame = -1;
             } else {
+                io.AddKeyEvent(ImGuiKey_9,replayClay);
+                io.AddKeyEvent(ImGuiMod_Alt,replayInvert);
                 io.AddMousePosEvent(replayPoint.x,replayPoint.y);
                 io.AddMouseButtonEvent(0,replayDown);
             }

@@ -1,5 +1,6 @@
 #include "editor/headlessRoute.h"
 #include "editor/editorApp.h"
+#include "editor/brushValidation.h"
 #include "editor/input/shortcutReplay.h"
 #include "editor/materialRecipe.h"
 #include "editor/sceneEdits.h"
@@ -1728,7 +1729,11 @@ namespace editor {
                     const ImVec2 point{o.x+s.x*(runOptions.stationarySculpt ? .5f : .47f+t*.06f),o.y+s.y*.5f};
                     const bool down=frameCount>=press && frameCount<release;
                     inputUs=clockUs();
-                    renderer.replayMouse(point,down);
+                    const bool clay=runOptions.clayAlpha>=0;
+                    if (clay && frameCount==press-10)
+                        terrainPanel.configureClayReplay(runOptions.clayAlpha,runOptions.clayRadius,runOptions.captureDir);
+                    renderer.replayMouse(point,down,clay && frameCount==press-14,
+                                         clay && runOptions.clayCut && frameCount>=press-2 && frameCount<release);
                     LOG_INFO("[SculptInput] {} mouse {:.2f} {:.2f} left {}",frameCount,point.x,point.y,down);
                 }
                 PROFILE_CPU_LANE(core::ProfileLane::Render, "Renderer::beginFrame");
@@ -1754,10 +1759,13 @@ namespace editor {
 #endif
                 if (!brushDispatch) {
 #ifdef VOXEL_DX12_ONLY
-                    brushDispatch=compute::svo::makeTerrainDispatch(nativeDevice());
+                    auto* brushDevice=nativeDevice();
 #else
-                    brushDispatch=compute::svo::makeTerrainDispatch(voxelWorld.cudaManager());
+                    auto* brushDevice=voxelWorld.cudaManager();
 #endif
+                    if (std::getenv("ISOLITH_VALIDATE_BRUSHES") && !validateBrushKernels(brushDevice))
+                        throw std::runtime_error("Brush reference validation failed");
+                    brushDispatch=compute::svo::makeTerrainDispatch(brushDevice);
                 }
                 if (runOptions.terrainScript.empty()) processSculptInput(frameCount,inputUs);
                 else if (frameCount >= 12 && !scene.fileBusy() && voxelWorld.snapshotReady()) {

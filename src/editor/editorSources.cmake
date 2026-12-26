@@ -1,5 +1,7 @@
 set(EDITOR_SOURCES
     main.cpp
+    brushPresets.cpp brushAlphas.cpp brushAlphas.h
+    brushValidation.cpp brushValidation.h
     sculptPalette.h sculptPalette.cpp
     terrainPanel.h terrainPanel.cpp terrainScript.h terrainScript.cpp
     editorApp.h         editorApp.cpp

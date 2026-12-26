@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ISOLITH · Clay Build</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:1600px;padding:3vw;background:#121518;color:#e8e7e2;font:15px/1.5 system-ui,sans-serif}
+header,section,nav,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+small,b,button{font-weight:600;letter-spacing:.02em}
+small{font-size:12px;color:#ff9b59;letter-spacing:.14em;text-transform:uppercase}
+h1{font-size:clamp(28px,3vw,50px);letter-spacing:-.04em;margin:4px 0 16px}
+h2{font-size:19px;margin:12px 0}p,span,footer{color:#adb3b6}p{margin:5px 0 12px}
+button{color:#c6cace;background:#202529;border:1px solid #383e44;border-radius:6px;cursor:pointer;padding:9px 14px}
+button:hover{border-color:#e2e2e2}button[aria-pressed=true]{color:white;border-color:#ff9447;background:#3c2b20}
+#library{display:grid;grid-template-columns:repeat(10,1fr);gap:8px;margin-bottom:16px}
+#library button{display:grid;justify-items:center;gap:6px;padding:10px 0}
+canvas{width:clamp(38px,5vw,74px);border-radius:3px}
+main{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+figure{margin:0;min-width:0}figure span{font-size:13px}
+.view{position:relative;overflow:hidden;border-radius:7px;line-height:0;background:#222;aspect-ratio:16/9}
+img{width:100%;height:100%;object-fit:cover;transition:transform .2s}
+.zoom img{transform:scale(1.85)}.after{position:absolute;inset:0;clip-path:inset(0 0 0 var(--cut,0%))}
+.line{background:#ff9b59;position:absolute;inset:0 auto 0 var(--cut,0%);width:2px;display:var(--line,none)}
+footer{border-top:1px solid #363b40;font-size:13px;margin-top:24px;padding-top:12px}
+input{flex:1;accent-color:#ff9b59;cursor:ew-resize}
+#compare{margin:16px 0}#compare span{font-size:13px}
+@media(max-width:900px){#library{grid-template-columns:repeat(5,1fr)}main{grid-template-columns:1fr}#library button{font-size:12px}}
+</style>
+<header><div><small>ISOLITH &nbsp; / &nbsp; Wave 6.1</small><h1>Clay Build</h1></div>
+<nav><button id="cut">Subtract solid</button><button id="fracture">Carve cracks</button><button id="zoom" aria-pressed="false">Zoom in</button></nav></header>
+<div id="library" aria-label="Alpha masks"></div>
+<section><h2 id="title" aria-live="polite"></h2>
+<nav id="time"><button>Before</button><button>1.42 s</button><button>1.83 s</button></nav></section>
+<main>
+<figure><div class="view"></div><section><h2>Mountain</h2><span>Native DX12 &nbsp; / &nbsp; 14 m radius</span></section></figure>
+<figure><div class="view"></div><section><h2>Canyon</h2><span>CUDA &nbsp; / &nbsp; 10 m radius</span></section></figure>
+</main>
+<section id="compare"><span>Edited</span><input aria-label="Reveal original surface" type="range" min="0" max="100" value="0"><span>Original</span></section>
+<p>Choose a mask or a carving example. Drag the slider to reveal the original surface on the left of each view. Click an image to open its full frame.</p>
+<footer>Stationary live raycasts · 110 updates at a simulated 60 Hz · Strength 1.5/s · Cubic falloff
+<span>Editor captures at 960 × 540 · Terrain detail can change as pages stream in.</span></footer>
+<script>
+const data=/*CAPTURES*/null
+const get=id=>document.getElementById(id)
+const select=(b,v)=>b.setAttribute('aria-pressed',String(v))
+let current=9, stage=2
+const views=Array.from(document.querySelectorAll('.view'))
+for(const view of views) view.innerHTML='<a target="_blank" rel="noopener"><img alt="Original terrain"><div class="after"><img alt="Selected frame"></div><div class="line"></div></a>'
+const time=Array.from(get('time').children)
+time.forEach((b,i)=>b.onclick=()=>{stage=i;render()})
+const controls=[]
+data.forEach((item,i)=>{
+ const b=i<10?document.createElement('button'):get(i===10?'cut':'fracture')
+ if(i<10){
+   const tile=document.createElement('canvas'), ctx=tile.getContext('2d')
+   const sample=atob(item.mask), n=Math.sqrt(sample.length)
+   tile.width=tile.height=n
+   const pixels=ctx.createImageData(n,n)
+   for(let j=0;j<sample.length;j++){
+     const w=sample.charCodeAt(j)
+     pixels.data.set([w,w,w,255],4*j)
+   }
+   ctx.putImageData(pixels,0,0)
+   b.append(tile,item.label)
+   get('library').append(b)
+ }
+ controls.push(b)
+ b.onclick=()=>{current=i;stage=2;render()}
+})
+const slider=document.querySelector('input')
+slider.oninput=()=>{
+ document.body.style.setProperty('--cut',slider.value+'%')
+ document.body.style.setProperty('--line',slider.value>0&&slider.value<100?'block':'none')
+}
+get('zoom').onclick=()=>select(get('zoom'),document.body.classList.toggle('zoom'))
+function render(){
+ const item=data[current]
+ get('title').textContent=item.label+'   /   '+(current<10?'Build':'Subtract')
+ controls.forEach((b,i)=>select(b,i===current))
+ time.forEach((b,i)=>select(b,i===stage))
+ slider.value=0;slider.oninput()
+ views.forEach((v,i)=>{
+   const paths=item.scenes[i], imgs=v.querySelectorAll('img')
+   imgs[0].src=paths[0];imgs[1].src=paths[stage];v.querySelector('a').href=paths[stage]
+ })
+}
+render()
+</script></html>

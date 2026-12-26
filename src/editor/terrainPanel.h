@@ -24,6 +24,7 @@ namespace editor {
         void shutdown();
         void requestHistory(bool redo);
         void setReplayBrush(bool voxel);
+        void configureClayReplay(int alpha,float radius,const std::string& captureDir);
         void cancelStroke();
         void selectImport(const std::string& path);
     private:

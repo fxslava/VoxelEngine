@@ -41,19 +41,37 @@ bool putHeightTile(TerrainStore::Transaction&, const VoxelEditGrid&, TerrainPage
 bool filterHeightAncestors(TerrainStore::Transaction&, const VoxelEditGrid&, uint64_t layer,
                            const std::vector<VoxelChunkKey>& dirty, TerrainProgress&);
 enum class TerrainTool { Raise, Lower, Smooth, Flatten, Level, Noise, Terrace, Stamp,
-                         Add, Subtract, Inflate, Deflate };
+                         Add, Subtract, Inflate, Deflate, ClayBuild };
+
+// Immutable, linear UNORM samples. The worker may retain an alpha while the
+// palette switches or removes it. No device handle crosses the editor ABI.
+struct AlphaMask {
+    std::string name;
+    uint32_t width=0, height=0;
+    std::vector<uint16_t> pixels;
+};
+enum class BrushAlignment { Hit, Averaged, Live };
+struct BrushProjection {
+    std::shared_ptr<const AlphaMask> alpha; // null = solid
+    TerrainPoint normal{0,1,0}, tangent{1,0,0}, bitangent{0,0,1};
+    float rotation=0, scale=1, intensity=1, depth=1;
+    bool inverted=false, ellipsoid=false;
+    BrushAlignment alignment=BrushAlignment::Averaged;
+    bool oriented() const { return alpha || ellipsoid; }
+};
 struct TerrainDab {
     TerrainPoint center;
     float radius=5, strength=1, hardness=0.25f, falloff=1, reference=0, frequency=1;
     TerrainTool tool=TerrainTool::Raise;
     bool invert=false, square=false;
+    BrushProjection projection;
 };
 // Interactive tools use metres/s or a response rate in inverse seconds.
 // Scripted dabs and discrete stamps retain their explicit per-dab strength.
 inline float frameStrength(const TerrainDab& d, bool voxel, float seconds) {
     if(d.tool==TerrainTool::Stamp) return d.strength;
     const auto amount=d.strength*seconds;
-    const bool linear=voxel ? d.tool==TerrainTool::Inflate || d.tool==TerrainTool::Deflate ||
+    const bool linear=voxel ? d.tool==TerrainTool::ClayBuild || d.tool==TerrainTool::Inflate || d.tool==TerrainTool::Deflate ||
                               d.tool==TerrainTool::Noise
                             : d.tool==TerrainTool::Raise || d.tool==TerrainTool::Lower ||
                               d.tool==TerrainTool::Noise;
@@ -68,6 +86,7 @@ struct TerrainKernelInput {
     uint32_t neighbors;
     bool height=false;
     float bottom=0;
+    float* residual=nullptr; // transient Clay Build error, in density byte units
 };
 using TerrainDispatch = std::function<bool(const TerrainKernelInput&)>;
 TerrainDispatch makeTerrainDispatch(void* device);
@@ -83,7 +102,7 @@ bool projectTerrain(TerrainStore&, const TerrainImport&, TerrainProgress&, const
 struct TerrainHit { TerrainPoint point, normal; float distance=0; };
 enum class TerrainRay { Hit, Miss, Pending };
 TerrainRay raycastTerrain(const VoxelEditGrid&, const TerrainSampler&, TerrainPoint origin,
-                          TerrainPoint direction, float farDistance, TerrainHit&);
+                          TerrainPoint direction, float farDistance, TerrainHit&, bool computeNormal=true);
 // Append one input batch to the worker's open stroke. Rebuild the touched
 // ancestors before exposing any changed samples. A no-op (finePages == 0)
 // is valid during dragging. The caller must abort on the first failure.

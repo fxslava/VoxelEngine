@@ -37,7 +37,13 @@ namespace editor {
             replayMouse(point, false);
             shortcutFrame = int(frame);
         }
-        void replayMouse(ImVec2 point, bool down) { replayPoint=point; replayDown=down; replay=true; }
+        void replayMouse(ImVec2 point, bool down, bool selectClay=false, bool invert=false) {
+            replayPoint=point;
+            replayDown=down;
+            replayClay=selectClay;
+            replayInvert=invert;
+            replay=true;
+        }
         bool render(entt::registry& registry, uint64_t waitSimValue = 0, uint64_t signalSimValue = 0) override;
 
         bool renderLoadingFrame();
@@ -157,6 +163,6 @@ namespace editor {
         std::string capturePath;
         int shortcutFrame = -1;
         ImVec2 replayPoint{};
-        bool replay=false, replayDown=false;
+        bool replay=false, replayDown=false, replayClay=false, replayInvert=false;
     };
 }

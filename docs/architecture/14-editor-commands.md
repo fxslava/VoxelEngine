@@ -37,13 +37,18 @@ and MMB retain camera look and pan. Escape cancels a stroke in Sculpt and
 clears a scene selection elsewhere. The outliner owns F2 for rename.
 Ctrl+Y remains a second Redo binding alongside Ctrl+Shift+Z.
 
-The brush palette keeps each representation's bank of eight brushes.
-Each numbered slot has a distinct ID from `Sculpt.SelectBrush.1` through
-`Sculpt.SelectBrush.8`. Temporary inversion and smoothing affect the input
-ray for the current sample. The live raycast, undo storage, invalidation and
-normal solver remain separate. N and Shift+N configure session preferences
-for normal locking and mode. The Wave 6 brush worker does not yet consume
-these preferences.
+The original eight slots in each representation keep IDs
+`Sculpt.SelectBrush.1` through `Sculpt.SelectBrush.8`. Press 9 for
+`Sculpt.ClayBuild` from either bank. This command activates the voxel
+representation. Comma and period cycle through nine brushes in Voxel and
+eight in Heightfield. Ctrl+LMB and Alt+LMB both invoke `Sculpt.Invert`
+on a fresh profile. An existing explicit binding list is preserved.
+Alt+LMB is available only for inversion. Camera navigation and UI capture
+take priority. Changing modifiers during a drag affects the next sample.
+
+N toggles between live and frozen alignment. Shift+N cycles Hit, Averaged
+and Live. [Clay and masks](15-clay-and-masks.md) describes the projection
+frame and the separate brush profile.
 
 ## Extending the registry
 

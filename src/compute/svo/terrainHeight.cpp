@@ -1,5 +1,6 @@
 #include "compute/svo/terrainAuthoring.h"
 #include "compute/svo/terrainTiming.h"
+#include "brushInfluence.h"
 #include <cstring>
 #include <set>
 
@@ -10,7 +11,7 @@ using Edge = std::array<float, 32>;
 using Tx = TerrainStore::Transaction;
 
 bool validDab(const TerrainDab& d) {
-    return d.tool <= TerrainTool::Stamp && std::isfinite(d.center.x) && std::isfinite(d.center.y)
+    return validProjection(d.projection) && d.tool <= TerrainTool::Stamp && std::isfinite(d.center.x) && std::isfinite(d.center.y)
         && std::isfinite(d.center.z) && d.radius > 0 && std::isfinite(d.radius)
         && d.strength >= 0 && std::isfinite(d.strength) && d.hardness >= 0 && d.hardness <= 1
         && d.falloff > 0 && std::isfinite(d.falloff) && std::isfinite(d.reference)
@@ -63,7 +64,7 @@ double delta(const TerrainDab& d, double x, double z, int i, int j,
     const double t=(d.square ? std::max(dx,dz) : std::sqrt(dx*dx+dz*dz))/d.radius;
     if (t>1.) return 0;
     const double w=t<=d.hardness ? 1. : std::pow((1.-t)/(1.-d.hardness),d.falloff);
-    const double signedWeight=d.invert ? -w : w;
+    const double signedWeight=(d.invert ? -w : w)*alphaWeight(d.projection,x-d.center.x,0,z-d.center.z,d.radius,true);
     const double h=src[i+32*j];
     double target=h;
     switch (d.tool) {

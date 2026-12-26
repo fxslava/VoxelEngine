@@ -1,0 +1,1032 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ISOLITH · @@TITLE@@</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #f1f4f6;
+        color: #152e43;
+        font:
+          14px/1.45 "Segoe UI",
+          system-ui,
+          sans-serif;
+        font-variant-numeric: tabular-nums;
+      }
+      main {
+        max-width: 1760px;
+        margin: auto;
+        padding: 20px 3vw 48px;
+      }
+      header,
+      .row,
+      .tools,
+      .rail,
+      .key {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      header,
+      .rail {
+        justify-content: space-between;
+      }
+      h1,
+      h2,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: clamp(23px, 2.1vw, 34px);
+        font-weight: 650;
+        letter-spacing: -1.1px;
+      }
+      h2 {
+        font-size: 18px;
+        letter-spacing: -0.3px;
+      }
+      small,
+      .hint {
+        color: #536b7d;
+        font-size: 12px;
+      }
+      .brand {
+        font-size: 11px;
+        font-weight: 750;
+        letter-spacing: 1.55px;
+        color: #086963;
+      }
+      .brand:before {
+        content: "";
+        display: inline-block;
+        width: 19px;
+        height: 10px;
+        margin-right: 8px;
+        background: linear-gradient(
+          90deg,
+          #0b847b 25%,
+          transparent 25% 35%,
+          #0b847b 35% 64%,
+          transparent 64% 74%,
+          #0b847b 74%
+        );
+        transform: skew(-16deg);
+      }
+      button,
+      select {
+        font:
+          600 13px "Segoe UI",
+          sans-serif;
+        border: 1px solid #c9d4db;
+        background: #fff;
+        color: #213e56;
+        border-radius: 6px;
+        padding: 7px 11px;
+        cursor: pointer;
+        min-height: 32px;
+      }
+      button:hover,
+      select:hover {
+        border-color: #268880;
+        background: #ecf8f6;
+      }
+      button:focus-visible,
+      select:focus-visible,
+      canvas:focus-visible {
+        outline: 2px solid #078579;
+      }
+      button.active,
+      button.active:hover {
+        background: #18394c;
+        border-color: #18394c;
+        color: white;
+      }
+      code,
+      .mono {
+        font:
+          12px Consolas,
+          monospace;
+      }
+      code {
+        color: #275065;
+      }
+      .card,
+      .kpi {
+        background: white;
+        border: 1px solid #d5dfe6;
+        border-radius: 10px;
+        overflow: hidden;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(5, 1fr);
+        gap: 10px;
+        margin: 15px 0 10px;
+      }
+      .kpi {
+        padding: 10px 15px;
+        position: relative;
+      }
+      .kpi b {
+        font-size: 23px;
+        display: block;
+        font-weight: 650;
+        letter-spacing: -0.45px;
+      }
+      .kpi small {
+        display: block;
+      }
+      .tools {
+        padding: 10px 13px;
+        border-bottom: 1px solid #dce5eb;
+        gap: 6px;
+      }
+      .tools button {
+        padding: 5px 10px;
+      }
+      .spacer {
+        flex: 1;
+      }
+      .tools label {
+        font-size: 12px;
+      }
+      .rail,
+      .key {
+        padding: 7px 14px;
+        gap: 6px 14px;
+        font-size: 12px;
+      }
+      .key {
+        border-top: 1px solid #e0e8ed;
+      }
+      .key i {
+        width: 12px;
+        height: 9px;
+        display: inline-block;
+        margin-right: 5px;
+        border-radius: 2px;
+      }
+      canvas {
+        display: block;
+        width: 100%;
+        touch-action: none;
+        cursor: crosshair;
+        outline: none;
+      }
+      #tip {
+        position: fixed;
+        z-index: 10;
+        max-width: min(390px, 94vw);
+        pointer-events: none;
+        background: #102e42;
+        color: #fff;
+        box-shadow: 0 6px 28px #14283238;
+        border-radius: 7px;
+        padding: 10px 13px;
+        font-size: 12px;
+      }
+      #tip b {
+        color: #7de3cc;
+        font-size: 13px;
+      }
+      #tip,
+      #inspector {
+        overflow-wrap: anywhere;
+      }
+      #inspector {
+        background: #f5f9fa;
+        padding: 10px 14px;
+        border-top: 1px solid #dce5eb;
+        min-height: 46px;
+        font-size: 13px;
+      }
+      #inspector button {
+        font-size: 12px;
+        margin: 4px 4px 0 0;
+        padding: 4px 8px;
+        min-height: 26px;
+      }
+      .notes {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 10px;
+        margin: 12px 0;
+      }
+      .notes button {
+        text-align: left;
+        padding: 13px 15px;
+        line-height: 1.45;
+        white-space: normal;
+        font-weight: 400;
+      }
+      .notes b {
+        display: block;
+        font-size: 15px;
+        margin-bottom: 4px;
+      }
+      .notes em {
+        display: block;
+        font-size: 12px;
+        color: #04746a;
+        font-style: normal;
+        margin-top: 5px;
+        font-weight: 650;
+      }
+      .section {
+        padding: 16px 18px;
+        margin-top: 12px;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 13px;
+        text-align: right;
+        white-space: nowrap;
+        margin: 10px 0;
+      }
+      th,
+      td {
+        padding: 7px 10px;
+        border-bottom: 1px solid #dfe6ec;
+      }
+      th {
+        font-size: 12px;
+        color: #4b6172;
+      }
+      td:first-child,
+      th:first-child {
+        text-align: left;
+      }
+      tr.chosen {
+        background: #e5f5f2;
+      }
+      .overflow {
+        overflow: auto;
+      }
+      summary {
+        cursor: pointer;
+        font-weight: 600;
+      }
+      p {
+        margin-top: 7px;
+      }
+      #status {
+        padding: 28px;
+      }
+      .group {
+        display: flex;
+        gap: 4px;
+      }
+      .group button {
+        font-size: 13px;
+      }
+      @media (max-width: 890px) {
+        .grid {
+          grid-template-columns: repeat(3, 1fr);
+        }
+        .notes {
+          grid-template-columns: 1fr;
+        }
+        .kpi {
+          padding: 7px;
+        }
+        .kpi b {
+          font-size: 18px;
+        }
+        .spacer {
+          display: none;
+        }
+        main {
+          padding: 12px 1vw;
+        }
+        .section {
+          padding: 12px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <div class="brand">ISOLITH &nbsp; / &nbsp; RTX 5070 &nbsp; · &nbsp; WAVE 5</div>
+          <h1>@@TITLE@@</h1>
+        </div>
+        <div class="row">
+          <div class="group" id="switch"></div>
+          <code id="flags"></code>
+        </div>
+      </header>
+      <div id="status">Opening the embedded trace…</div>
+      <div hidden id="app">
+        <div class="grid" id="metrics"></div>
+        <section class="card">
+          <div class="tools">
+            <select id="step" aria-label="Present window"></select>
+            <button id="full">Full window</button
+            ><button id="prev" title="Previous frame (left arrow)">‹</button>
+            <select id="layer" aria-label="Frame">
+              <option value="-1">All frames</option>
+            </select>
+            <button id="next" title="Next frame (right arrow)">›</button>
+            <span class="spacer"></span><button id="minus" aria-label="Zoom out">−</button
+            ><button id="plus" aria-label="Zoom in">+</button> <button id="fit">Fit</button
+            ><label><input id="focus" type="checkbox" /> Isolate path</label>
+            <label><input id="links" type="checkbox" checked /> Links</label>
+          </div>
+          <div class="rail">
+            <strong id="range"></strong
+            ><span class="hint"
+              >Wheel to zoom · Drag to pan · Shift-drag to zoom · Click to inspect · Esc to clear</span
+            >
+          </div>
+          <canvas
+            id="chart"
+            tabindex="0"
+            aria-label="Frame timeline. Use arrow keys for frames, plus or minus to zoom and Home to reset."
+          ></canvas>
+          <div class="key" id="legend"></div>
+          <div id="inspector"></div>
+        </section>
+        <div class="notes" id="notes"></div>
+        <section class="section card">
+          <h2>Matched route · Nsight Systems</h2>
+          <p class="hint">
+            @@ROUTE@@ Each panel covers consecutive DXGI Present returns. The first editor Present opens the trace.
+            The tables summarize every measured interval. Profiling changes timings.</p>
+          <div id="comparison" class="overflow"></div>
+          <details>
+            <summary>How to read this trace</summary>
+            <p>
+              The initial window is the upper median by wall time for CUDA. Switch backends to keep the same frame numbers.
+              Select a frame on the strip to fit that Present interval. Operations crossing a window boundary are clipped.
+              A GPU command may run in a later interval than the CPU submission. The editor's own Present measurement also
+              includes frame-slot waits after the DXGI call. Neither endpoint certifies scanout.
+            </p>
+            <p>
+              The CPU lane covers elapsed time between selected calls, including untraced work and scheduling.
+              API bars show inclusive time. Nested calls already charged to an outer call are omitted.
+              D3D12 dispatch and copy bars describe recording. Only queue workloads and CUPTI kernels,
+              copies and clears enter the GPU union. Semantic lanes repeat selected work for clarity.
+              Gaps mean no captured application workload. The capture cannot establish whole-device idle or explain every gap.
+            </p>
+            <p>
+              Dashed lines link submission IDs and CUDA event generations. Solid lines show modeled order.
+              The model uses host order, nonoverlapping same-stream order and submission return when it precedes work.
+              A device operation starting during its submit can follow the submit's predecessor.
+              In DX12, graphics waits on this frame's geometry submission when timestamps permit.
+              The model infers a graphics join only when a Win32 wait follows a fence registration
+              within 100 µs and exactly one direct workload finishes inside it. The API contributes only the tail after that join.
+              Fence values and foreign semaphore generations are unavailable. Other CUDA and external waits remain observed API costs.
+            </p>
+            <p>
+              Hatched intervals fit the residual from modeled readiness to observed execution. They may include
+              unmodeled dependencies, pacing and concurrent work. The bottom lane traces a longest Max-Plus path
+              to the final Present in this window. Slack is total float with fixed ordering and fitted delays.
+              Disconnected work has unbounded slack. Wide GPU gaps do not imply equivalent removable time.
+              Selection counts include host fallback and can differ from rasterized pixels.
+            </p>
+          </details>
+        </section>
+      </div>
+    </main>
+    <div id="tip" hidden></div>
+    <script>
+      "use strict";
+      const $ = (id) => document.getElementById(id),
+        cv = $("chart"),
+        ctx = cv.getContext("2d");
+      const us = (n) => (n / 1e3).toFixed(2) + " µs",
+        ms = (n) => (n / 1e6).toFixed(3) + " ms",
+        fmt = (n) => (n >= 1e6 ? ms(n) : us(n));
+      const esc = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+      const avg = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length,
+        sum = (xs, f) => xs.reduce((v, r) => v + f(r), 0);
+      const names = {cu:"CUDA",dx:"DX12 Compute"},
+        colors = {
+          cpu: "#8496a8",
+          api: "#3c71b7",
+          sync: "#8767ac",
+          scope: "#8a60a5",
+          compute: "#338b9a",
+          graph: "#166491",
+          resident: "#13835e",
+          missing: "#ae652c",
+          shared: "#7650a1",
+          route: "#9b598b",
+          cast: "#c0474e",
+          upload: "#e49525",
+          download: "#287ccb",
+          device: "#7189a2",
+          overlap: "#00a986",
+          idle: "#eb7661",
+          gap: "#68798d",
+          chain: "#c12355",
+        };
+      const keys = {cpu:"Host gaps",api:"API",sync:"Wait / signal",compute:"Graphics queue",
+        resident:"Compute / kernel",upload:"H2D",download:"D2H",overlap:"GPU overlap",
+        idle:"No traced GPU work",gap:"Fitted delay ▧",chain:"Winning path"};
+      const labels = ["Frame","Host intervals","Worker API","DXGI Present","Queue submit","CUDA launch",
+        "Copy / other API","Event record","Signal / query","Blocking API","Direct queue","Compute queue",
+        "CUDA · S21","CUDA · other","Density kernels","Mesh kernels","H2D transfers","D2H transfers",
+        "D2D / clear","GPU overlap","GPU gap","Delay · direct","Delay · compute","Delay · copies","Max-Plus path"];
+      let data,
+        arms,
+        arm,
+        t,
+        R,
+        idx,
+        layer = -1,
+        lo,
+        hi,
+        width,
+        height,
+        left,
+        pitch,
+        track,
+        lanes,
+        byId,
+        children,
+        related,
+        stats,
+        bounds,
+        pin,
+        drag,
+        visible = [],
+        hover;
+      const toX = (n) => left + (track * (n - lo)) / (hi - lo),
+        toT = (x) => lo + ((hi - lo) * (x - left)) / track;
+      const rowY = (i) => 34 + i * pitch;
+      function summary(step) {
+        const rows=Object.values(step.rows), time=items=>sum(items,r=>r[1]-r[0]);
+        return {wall:step.wall,idle:time(step.idle),overlap:time(step.overlap),
+                wait:sum(rows.filter(r=>r[2]===9),r=>r[1]-(r[10]||r[0])),
+                work:rows.filter(physical).length,
+                release:time(rows.filter(r=>r[5]&&isGap(r))),
+                gpu:time(rows.filter(r=>r[5]&&physical(r)))};
+      }
+      function isGap(r){return r[2]>=21&&r[2]<=23}
+      function physical(r){return typeof r[11]==="string"}
+      function build() {
+        t = data[arm].steps[idx];
+        R = t.rows;
+        lanes = labels.map(() => []);
+        byId = {};
+        children = {};
+        related = {};
+        bounds=t.scopes;
+        const push = (lane, a, b, title, color, id = 0, l = -1, note = "", refs = []) => {
+          const e = { lane, a, b, title, color, id, l, note, refs };
+          lanes[lane].push(e);
+          if (id && lane !== 24 && !byId[id]) byId[id] = e;
+          return e;
+        };
+        const link = (i, j) => {
+          if (j) {
+            (related[i] ??= []).push(j);
+            (related[j] ??= []).push(i);
+          }
+        };
+        for (const [str, r] of Object.entries(R)) {
+          const id = +str,
+            [a, b, role, l, slack, on, name, stage, s, ref, amount, type, parents] = r;
+          for (const p of parents) (children[p] ??= []).push(id);
+          if(ref) link(id,ref);
+          const title=name;
+          const color=isGap(r)?"gap":role===1?"cpu":role===10?"compute":role===16?"upload":
+            role===17?"download":role===18?"device":physical(r)?"resident":[7,8,9].includes(role)?"sync":"api";
+          const start=role===9&&amount?amount:a;
+          const note=physical(r)&&amount ? amount.toLocaleString("en-US")+" B":"";
+          push(role,start,b,title,color,id,l,note);
+          if(type==="KERNEL") {
+            const density=/terrain|density|brush|height/i.test(name);
+            push(density?14:15,a,b,title,density?"resident":"shared",id,l,note);
+          }
+          if(on)push(24,a,b,title,"chain",id,l,"Winning interval");
+        }
+        bounds.forEach(([a,b],l)=>push(0,a,b,"Frame "+(t.forward+l),"cpu",0,l,
+          (t.quality[l].draw||0)+" selected · "+(t.quality[l].fine||0)+" L0"));
+        for(const [a,b,id] of t.idle)push(20,a,b,"No captured GPU workload","idle",0,-1,
+          id?"Next · "+R[id][6]:"Window end",id?[id]:[]);
+        for(const [a,b,d,k] of t.overlap)push(19,a,b,"Concurrent GPU work","overlap",0,-1,
+          R[d][6]+" + "+R[k][6],[d,k]);
+        for (const lane of lanes) lane.sort((a, b) => a.a - b.a);
+        stats = summary(t);
+      }
+
+      function span(a, b) {
+        const w = Math.min(t.wall, Math.max(800, b - a));
+        lo = Math.max(0, Math.min(t.wall - w, a));
+        hi = lo + w;
+        draw();
+      }
+      function zoom(f, c = (lo + hi) / 2) {
+        span(c - (c - lo) * f, c + (hi - c) * f);
+      }
+      function text(str, x, y, color, font = "12px Segoe UI", align = "left") {
+        ctx.fillStyle = color;
+        ctx.font = font;
+        ctx.textAlign = align;
+        ctx.fillText(str, x, y);
+      }
+      function connect(e, d, color, dashed) {
+        if (!d) return;
+        const x = toX((e.a + e.b) / 2),
+          y = rowY(e.lane) + pitch / 2;
+        const x2 = toX((d.a + d.b) / 2),
+          y2 = rowY(d.lane) + pitch / 2;
+        ctx.beginPath();
+        ctx.setLineDash(dashed ? [4, 3] : []);
+        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = color;
+        ctx.moveTo(x, y);
+        ctx.lineTo(x, y + (y2 - y) / 2);
+        ctx.lineTo(x2, y + (y2 - y) / 2);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.arc(x2, y2, 3.2, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.fill();
+        ctx.lineWidth = 1;
+      }
+      function draw() {
+        if (!t || !hi) return;
+        width = cv.clientWidth;
+        left = width < 620 ? 119 : 160;
+        track = Math.max(20, width - left - 14);
+        pitch = width < 620 ? 19 : Math.max(19, Math.min(25, Math.round(innerHeight * 0.023)));
+        height = rowY(lanes.length) + 8;
+        const scale = Math.min(2, devicePixelRatio || 1);
+        cv.style.height = height + "px";
+        cv.width = width * scale;
+        cv.height = height * scale;
+        ctx.scale(scale, scale);
+        ctx.textBaseline = "middle";
+        visible = lanes.map(() => []);
+        $("range").textContent =
+          ms(lo) +
+          " – " +
+          ms(hi) +
+          "    /    " +
+          fmt(hi - lo) +
+          " visible" +
+          (layer>=0?" · Frame "+(t.forward+layer)+" · "+(t.quality[layer].draw||0)+" selected · "+
+           (t.quality[layer].fine||0)+" L0 · "+(t.quality[layer].holes||0)+" uncovered":"");
+        for (let i = 0; i < lanes.length; i++) {
+          const y = rowY(i);
+          ctx.fillStyle = i === 24 ? "#fceef3" : i % 2 ? "#f7f9fb" : "#fff";
+          ctx.fillRect(0, y, width, pitch);
+          if ([1, 4, 10, 16, 19, 21, 24].includes(i)) {
+            ctx.fillStyle = "#d2dde4";
+            ctx.fillRect(0, y, width, 1);
+          }
+          text(
+            labels[i],
+            10,
+            y + pitch / 2,
+            i === 24 ? colors.chain : "#28485e",
+            (i === 24 ? "bold " : "") + (width < 620 ? "10" : "12") + "px Segoe UI",
+          );
+        }
+        const step = (hi - lo) / (track / 94),
+          base = 10 ** Math.floor(Math.log10(step)),
+          unit = [1, 2, 5, 10].find((v) => v * base >= step) * base;
+        for (let a = Math.ceil(lo / unit) * unit; a < hi; a += unit) {
+          const x = toX(a);
+          ctx.fillStyle = "#dce5eb";
+          ctx.fillRect(x, 27, 1, height - 35);
+          if (x < width - 64)
+            text(
+              unit >= 1e5 ? (a / 1e6).toFixed(2) + " ms" : (a / 1000).toFixed(unit < 1000 ? 2 : 1) + " µs",
+              x + 3,
+              15,
+              "#506c80",
+              "11px Consolas",
+            );
+        }
+        text("WINDOW TIME", 10, 15, "#597286", "bold 10px Segoe UI");
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(left, 27, track, height);
+        ctx.clip();
+        const focus = $("focus").checked;
+        for (let i = 0; i < lanes.length; i++) {
+          const y = rowY(i) + 3,
+            h = pitch - 6;
+          for (const e of lanes[i]) {
+            if (e.b <= lo || e.a >= hi) continue;
+            const r = R[e.id],
+              x = Math.max(left, toX(e.a)),
+              end = Math.min(width - 14, toX(e.b)),
+              w = Math.max(0.85, end - x);
+            visible[i].push(e);
+            ctx.globalAlpha = focus && i !== 0 && i !== 24 && !r?.[5] ? 0.12 : 1;
+            if (layer !== -1 && e.l !== layer && e.l >= 0 && i !== 24 && i !== 20) ctx.globalAlpha *= 0.45;
+            let fill = colors[e.color];
+            if (i === 0) fill = e.l === layer ? "#17394c" : e.l % 2 ? "#d9e7ee" : "#eaf0f4";
+            if (e.color === "gap") fill = "#cbd5df";
+            if (i === 24) {
+              const task = byId[e.id];
+              fill = isGap(r) ? "#994b73" : physical(r) ? "#ae184c" : "#d74868";
+              if (task?.lane === 16) fill = "#a03c21";
+            }
+            ctx.fillStyle = fill;
+            ctx.fillRect(x, y, w, h);
+            if (i === 0 && w > 12)
+              text(
+                t.forward+e.l,
+                x + w / 2,
+                y + h / 2,
+                e.l === layer ? "white" : "#29485e",
+                "bold 10px Segoe UI",
+                "center",
+              );
+            if (e.graph) {
+              ctx.fillStyle = colors.graph;
+              ctx.fillRect(x, y, w, Math.min(3, h));
+            }
+            if (e.color === "gap" || (i === 24 && isGap(r))) {
+              ctx.beginPath();
+              ctx.strokeStyle = i === 24 ? "#f197af" : colors.gap;
+              for (let k = x; k + h < x + w; k += 5) {
+                ctx.moveTo(k, y + h);
+                ctx.lineTo(k + h, y);
+              }
+              ctx.stroke();
+            }
+            if (r?.[5] && i !== 24 && toX(r[0]) < end) {
+              ctx.fillStyle = colors.chain;
+              const start = Math.max(x, toX(r[0]));
+              ctx.fillRect(start, y + h - 2, Math.max(0.7, end - start), 2);
+            }
+            if (i !== 0 && w > 50) {
+              const limit = Math.floor((w - 6) / 6.7);
+              const label = e.title.length > limit ? e.title.slice(0, limit - 1) + "…" : e.title;
+              text(
+                label,
+                x + 3,
+                y + h / 2,
+                ["gap", "upload", "idle"].includes(e.color) ? "#172f41" : "white",
+                "11px Consolas",
+              );
+            }
+          }
+        }
+        ctx.globalAlpha = 1;
+        const chosen = pin || hover;
+        if (chosen) {
+          const e = chosen,
+            r = R[e.id];
+          if ($("links").checked) {
+            for (const p of r?.[12] || []) connect(e, byId[p], "#aa284c", false);
+            for (const j of new Set([...(related[e.id] || []), ...e.refs]))
+              connect(e, byId[j], "#00416d", true);
+          }
+          ctx.strokeStyle = "#112f43";
+          ctx.lineWidth = 2;
+          for (const v of [e, ...(e.id ? [byId[e.id]] : [])])
+            if (v) ctx.strokeRect(toX(v.a), rowY(v.lane) + 2, Math.max(2, toX(v.b) - toX(v.a)), pitch - 4);
+          ctx.lineWidth = 1;
+        }
+        if (layer >= 0 && bounds[layer]) {
+          const a = toX(bounds[layer][0]),
+            b = toX(bounds[layer][1]);
+          ctx.fillStyle = "#192d4a19";
+          if (a > left) ctx.fillRect(left, 28, a - left, height);
+          if (b < width) ctx.fillRect(b, 28, width - b, height);
+        }
+        if (drag?.zoom) {
+          ctx.fillStyle = "#3d80c433";
+          ctx.fillRect(drag.x, 27, drag.last - drag.x, height);
+        }
+        ctx.restore();
+      }
+      function details(e) {
+        const r = R[e.id];
+        const fields = [];
+        if (e.l >= 0) fields.push("Frame " + (t.forward+e.l));
+        if (r?.[8] != null) fields.push(r[8]);
+        if (r?.[7]) fields.push(r[7]);
+        if (r && isGap(r)) {
+          const next = byId[children[e.id]?.[0]];
+          if (e.lane === 24 && next) fields.push("Before " + next.title);
+        }
+        if (e.note) fields.push(e.note);
+        let heading = (e.id ? "#" + e.id + "  " : "") + esc(e.title);
+        let info =
+          "<b>" +
+          heading +
+          "</b> &nbsp; " +
+          esc(fields.join(" · ")) +
+          "<br>" +
+          us(e.a) +
+          " → " +
+          us(e.b) +
+          " &nbsp; · &nbsp; " +
+          fmt(e.b - e.a);
+        if (r) {
+          if (r[2] === 9 && r[10] && e.lane === 24) info += "<br>Full API " + fmt(r[1] - r[10]);
+          if (e.a !== r[0])
+            info += "<br>Modeled " + (r[2] === 9 ? "tail" : "service") + " " + fmt(r[1] - r[0]);
+          info +=
+            " &nbsp; · &nbsp; Slack " +
+            (r[4] == null ? "unbounded" : r[4] + " ns") +
+            (r[5] ? " · On path" : "");
+        } else info += " &nbsp; · &nbsp; No independent slack";
+        return info;
+      }
+      function inspect(e) {
+        pin = e;
+        hover = null;
+        $("tip").hidden = true;
+        const panel = $("inspector");
+        if (!e) {
+          panel.innerHTML =
+            "<strong>Trace inspector</strong> &nbsp; Select an operation to follow submissions, event waits and Max-Plus predecessors. Select a numbered frame to fit its work.";
+          draw();
+          return;
+        }
+        const r = R[e.id];
+        let html =
+          details(e) + ' <button data-nav="fit">Zoom here</button><button data-nav="clear">Clear</button>';
+        function links(title, ids) {
+          if (ids?.length)
+            html +=
+              "<div><strong>" +
+              title +
+              " </strong>" +
+              ids
+                .map(
+                  (i) =>
+                    '<button data-nav="' + i + '">#' + i + " " + esc(byId[i]?.title ?? "") + "</button>",
+                )
+                .join("") +
+              "</div>";
+        }
+        links("Correlated", Array.from(new Set([...(related[e.id] || []), ...e.refs])));
+        links("Predecessors", r?.[12]);
+        links("Successors", children[e.id]);
+        panel.innerHTML = html;
+        draw();
+      }
+      function jump(e, minSpan = 18000) {
+        const center = (e.a + e.b) / 2,
+          w = Math.max(minSpan, (e.b - e.a) * 2.3);
+        span(center - w / 2, center + w / 2);
+        inspect(e);
+      }
+      $("inspector").onclick = (ev) => {
+        const id = ev.target.dataset.nav;
+        if (!id) return;
+        if (id === "clear") inspect(null);
+        else if (id === "fit") jump(pin);
+        else if (byId[id]) jump(byId[id]);
+      };
+      function fit() {
+        let a = 0,
+          b = t.wall;
+        if (layer >= 0) {
+          [a, b] = bounds[layer];
+          const p = (b - a) * 0.02;
+          a -= p;
+          b += p;
+        }
+        span(a, b);
+      }
+      function navigate(l) {
+        layer = Math.max(-1, Math.min(bounds.length-1, l));
+        $("layer").value = layer;
+        pin = hover = null;
+        $("full").classList.toggle("active", layer < 0);
+        $("prev").disabled = layer < 0;
+        $("next").disabled = layer === bounds.length-1;
+        fit();
+        inspect(null);
+        notes();
+      }
+      function coord(ev) {
+        const b = cv.getBoundingClientRect();
+        return [ev.clientX - b.left, ev.clientY - b.top];
+      }
+      function hit(x, y) {
+        if (x < left) return;
+        const i = Math.floor((y - 34) / pitch),
+          target = toT(x),
+          radius = (1.4 * (hi - lo)) / track;
+        const lane = visible[i] || [];
+        return (
+          lane.find((e) => e.a <= target && target < e.b) ||
+          lane.find((e) => e.a <= target + radius && target < e.b + radius)
+        );
+      }
+      cv.onwheel = (ev) => {
+        ev.preventDefault();
+        const x = coord(ev)[0];
+        zoom(Math.exp(Math.sign(ev.deltaY) * 0.27), x < left ? (lo + hi) / 2 : toT(x));
+      };
+      cv.onpointerdown = (ev) => {
+        if (ev.button !== 0) return;
+        const [x] = coord(ev);
+        if (x < left) return;
+        cv.setPointerCapture(ev.pointerId);
+        drag = { x, a: lo, b: hi, last: x, zoom: ev.shiftKey };
+        $("tip").hidden = true;
+      };
+      cv.onpointermove = (ev) => {
+        const [x, y] = coord(ev);
+        if (drag) {
+          drag.last = x;
+          const n = ((drag.x - x) * (drag.b - drag.a)) / track;
+          if (drag.zoom) draw();
+          else span(drag.a + n, drag.b + n);
+          return;
+        }
+        const e = hit(x, y),
+          tip = $("tip");
+        tip.hidden = !e;
+        if (e !== hover) {
+          hover = e;
+          if (!pin) draw();
+        }
+        if (!e) return;
+        tip.innerHTML = details(e);
+        tip.style.left = Math.max(4, Math.min(innerWidth - tip.offsetWidth - 8, ev.clientX + 16)) + "px";
+        tip.style.top =
+          Math.max(
+            4,
+            ev.clientY + tip.offsetHeight + 20 > innerHeight
+              ? ev.clientY - tip.offsetHeight - 16
+              : ev.clientY + 16,
+          ) + "px";
+      };
+      cv.onpointerup = (ev) => {
+        if (!drag) return;
+        const [x, y] = coord(ev),
+          d = drag;
+        drag = null;
+        if (Math.abs(x - d.x) < 4) {
+          const e = hit(x, y);
+          if (e?.lane === 0) navigate(e.l);
+          else inspect(e);
+        } else if (d.zoom) span(toT(Math.min(d.x, x)), toT(Math.max(d.x, x)));
+      };
+      cv.onpointerleave = () => {
+        $("tip").hidden = true;
+        hover = null;
+        if (!drag) draw();
+      };
+      cv.onpointercancel = () => {
+        drag = null;
+        draw();
+      };
+      $("full").onclick = () => navigate(-1);
+      $("prev").onclick = () => navigate(layer - 1);
+      $("next").onclick = () => navigate(layer + 1);
+      $("layer").onchange = (ev) => navigate(+ev.target.value);
+      $("plus").onclick = () => zoom(0.5);
+      $("minus").onclick = () => zoom(2);
+      $("fit").onclick = fit;
+      $("focus").onchange = draw;
+      $("links").onchange = draw;
+      window.onkeydown = (ev) => {
+        if (ev.target.tagName === "SELECT" || !t) return;
+        const action = {
+          ArrowLeft: "prev",
+          ArrowRight: "next",
+          Home: "full",
+          "+": "plus",
+          "=": "plus",
+          "-": "minus",
+        }[ev.key];
+        if (action) {
+          ev.preventDefault();
+          $(action).click();
+        }
+        if (ev.key === "Escape") inspect(null);
+      };
+      window.onresize = draw;
+
+      function notes() {
+        const filtered=lane=>lane.filter(e=>layer<0||e.a<bounds[layer][1]&&e.b>bounds[layer][0]);
+        const panel = $("notes");
+        panel.innerHTML = "";
+        function card(title, body, verb, action) {
+          const btn = document.createElement("button");
+          btn.innerHTML = "<b>" + title + "</b>" + body + "<em>" + verb + " →</em>";
+          btn.onclick = action;
+          panel.appendChild(btn);
+        }
+        for(const [name,ops,hint] of [
+          ["Blocking API",lanes[9],"Inclusive calls on the Present thread"],
+          ["GPU gap",lanes[20],"Time with no captured GPU workload"],
+          ["Fitted delay",lanes[24].filter(e=>isGap(R[e.id])),"Winning path only"]
+        ]){
+          const group=filtered(ops).sort((a,b)=>(b.b-b.a)-(a.b-a.a)),peak=group[0];
+          card(name+" · "+(peak?fmt(peak.b-peak.a):"—"),hint+" overlapping this view.",
+            peak?"Inspect longest interval":"Fit view",()=>peak?jump(peak):fit());
+        }
+      }
+      function table(headers, rows) {
+        return (
+          "<table><thead><tr>" +
+          headers.map((h) => "<th>" + h + "</th>").join("") +
+          "</tr></thead><tbody>" +
+          rows
+            .map(
+              ([key, ...cols]) =>
+                '<tr class="' +
+                (key === arm ? "chosen" : "") +
+                '">' +
+                [names[key] || esc(key), ...cols].map((x) => "<td>" + x + "</td>").join("") +
+                "</tr>",
+            )
+            .join("") +
+          "</tbody></table>"
+        );
+      }
+      function update() {
+        build();
+        $("flags").textContent = "960 × 540 · "+data[arm].budget;
+        $("layer").replaceChildren();
+        $("layer").add(new Option("All frames",-1));
+        bounds.forEach((b,i)=>$("layer").add(new Option("Frame "+(t.forward+i),i)));
+        $("switch").innerHTML = "";
+        for (const a of arms) {
+          const button = document.createElement("button");
+          button.textContent = names[a] || a;
+          button.classList.toggle("active", a === arm);
+          button.onclick = () => {
+            arm = a;
+            update();
+          };
+          $("switch").append(button);
+        }
+        $("step").replaceChildren();
+        const ordered = data[arm].steps.map((s) => s.wall).sort((a, b) => a - b);
+        data[arm].steps.forEach((s, i) =>
+          $("step").add(
+            new Option(
+              "Frames " + s.forward + "–" + (s.forward+s.scopes.length-1) +
+                " · " +
+                ms(s.wall) +
+                (s.wall === ordered[Math.floor(ordered.length / 2)] ? " · median" : ""),
+              i,
+            ),
+          ),
+        );
+        $("step").value = idx;
+        const cards = [
+          ["Window wall",ms(t.wall),bounds.length+" Present intervals"],
+          ["GPU union",ms(t.wall-stats.idle),stats.work+" physical intervals"],
+          ["GPU gap",ms(stats.idle),(100*stats.idle/t.wall).toFixed(1)+"% of window"],
+          ["Host blocking",ms(stats.wait),t.joins+" inferred GPU joins"],
+          ["Path delay",ms(stats.release),ms(stats.gpu)+" GPU service on path"]
+        ];
+        $("metrics").innerHTML = cards
+          .map(
+            ([l, v, h]) =>
+              '<div class="kpi"><small>' + l + "</small><b>" + v + "</b><small>" + h + "</small></div>",
+          )
+          .join("");
+        $("comparison").innerHTML =
+          table(["Profile","Frames","P50","P95","P99","GPU gap","Overlap","Host waits","Path delay","GPU on path"],
+            arms.map(a=>[a,...data[a].timings]))+
+          table(["Selection","Mean keys","Mean L0","Uncovered frames","Previews","Refresh submits","D2H bytes","H2D bytes"],
+            arms.map(a=>[a,...data[a].selection]));
+        navigate(layer);
+      }
+      async function boot() {
+        const buffer = Uint8Array.from(atob("@@GZIP@@"), (c) => c.charCodeAt(0));
+        const decoded = new Blob([buffer]).stream().pipeThrough(new DecompressionStream("gzip"));
+        data = await new Response(decoded).json();
+        arms = Object.keys(data);
+        arm = arms[0];
+        const steps = data[arm].steps;
+        idx = steps.indexOf([...steps].sort((a, b) => a.wall - b.wall)[Math.floor(steps.length / 2)]);
+        $("step").onchange = (ev) => {
+          idx = +ev.target.value;
+          update();
+        };
+        $("legend").innerHTML = Object.entries(keys)
+          .map(([k, v]) => '<span><i style="background:' + colors[k] + '"></i>' + v + "</span>")
+          .join("");
+        $("app").hidden = false;
+        update();
+        $("status").hidden = true;
+      }
+      boot().catch((err) => {
+        $("status").textContent =
+          "Trace failed to load. Use a current offline browser with gzip stream support. " + err.message;
+        console.error(err);
+      });
+    </script>
+  </body>
+</html>

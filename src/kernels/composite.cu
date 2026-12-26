@@ -57,26 +57,58 @@ extern "C" __global__ void terrain_layer_kernel(
     else dst[i] = b;
 }
 
-struct TerrainBrushParams {
-    float ox,oy,oz,pitch,cx,cy,cz,radius,strength,hardness,falloff,reference,frequency,polarity;
-    uint32_t tool,square,neighbors;
-    float bottom;
-};
-static_assert(sizeof(TerrainBrushParams)==72);
+#include "terrainBrushParams.cuh"
+
+// Point texture reads convert UNORM16 to float. Interpolate here to match
+// terrainProjection.hlsli without hardware's reduced precision filter weights.
+__device__ inline float terrainAlpha(const TerrainBrushParams& p,cudaTextureObject_t mask,
+                                     float dx,float dy,float dz) {
+    float x=dx*p.tx+dy*p.ty+dz*p.tz;
+    float y=dx*p.bx+dy*p.by+dz*p.bz;
+    float u=.5f+(x*p.cosScale+y*p.sinScale);
+    float v=.5f+(y*p.cosScale-x*p.sinScale);
+    if(u<0 || v<0 || u>1 || v>1) return 0;
+    u*=p.width-1;
+    v*=p.height-1;
+    float ix=floorf(u),iy=floorf(v),fx=u-ix,fy=v-iy;
+    float a=tex2D<float>(mask,ix+.5f,iy+.5f);
+    float b=tex2D<float>(mask,ix+1.5f,iy+.5f);
+    float c=tex2D<float>(mask,ix+.5f,iy+1.5f);
+    float d=tex2D<float>(mask,ix+1.5f,iy+1.5f);
+    float lo=a+(b-a)*fx,hi=c+(d-c)*fx;
+    return p.bias+p.gain*(lo+(hi-lo)*fy);
+}
 
 extern "C" __global__ void terrain_voxel_brush(
-    const uint8_t* src,uint8_t* dst,TerrainBrushParams p)
+    const uint8_t* src,uint8_t* dst,TerrainBrushParams p,cudaTextureObject_t mask)
 {
     int i=blockDim.x*blockIdx.x+threadIdx.x;
     if(i>=32768) return;
     int x=i%32,y=i/1024,z=i/32%32;
     float wx=p.ox+p.pitch*x, wy=p.oy+p.pitch*y, wz=p.oz+p.pitch*z;
     float dx=wx-p.cx,dy=wy-p.cy,dz=wz-p.cz;
-    float t=(p.square?fmaxf(fabsf(dx),fmaxf(fabsf(dy),fabsf(dz))):sqrtf(dx*dx+dy*dy+dz*dz))/p.radius;
     int before=src[i];
+    float d2=dx*dx+dy*dy+dz*dz;
+    float alpha=1;
+    if(p.width || p.axialWarp!=0) {
+        float h=dx*p.nx+dy*p.ny+dz*p.nz;
+        d2=fmaxf(0.f,d2+h*h*p.axialWarp);
+        if(p.width) alpha=fabsf(h)>p.depth ? 0.f : terrainAlpha(p,mask,dx,dy,dz);
+    }
+    if(p.tool==12) {
+        float t2=__saturatef((1.f-d2*p.invRadiusSq)/fmaxf(1.f-p.hardness*p.hardness,1e-6f));
+        float radial=p.falloff==3 ? t2*t2*t2 : powf(t2,fminf(16.f,fmaxf(.01f,p.falloff)));
+        float old=reinterpret_cast<const float*>(src+32768)[i];
+        float change=fminf(255.f-before,fmaxf(-float(before),old+p.polarity*127.f*p.strength*radial*alpha));
+        float shift=floorf(change+.5f);
+        reinterpret_cast<float*>(dst+32768)[i]=change-shift;
+        dst[i]=uint8_t(before+shift);
+        return;
+    }
+    float t=(p.square?fmaxf(fabsf(dx),fmaxf(fabsf(dy),fabsf(dz))):sqrtf(d2))/p.radius;
     bool hard=p.hardness==1 && p.tool>=7 && p.tool<=9;
     if(t>1 && (!hard || (t-1)*p.radius>=2*p.pitch)) { dst[i]=before; return; }
-    float w=p.strength;
+    float w=p.strength*alpha;
     if(!hard && t>p.hardness) w*=powf((1-t)/(1-p.hardness),fminf(16.f,fmaxf(.01f,p.falloff)));
     float result=before;
     if(p.tool==2) {

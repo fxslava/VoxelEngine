@@ -1,11 +1,4 @@
-// Values in this buffer are bound with SetComputeRoot32BitConstants.
-cbuffer Brush : register(b0) {
-    float3 origin; float pitch;
-    float3 center; float radius;
-    float strength,hardness,falloff,reference;
-    float frequency,polarity; uint tool,square;
-    uint neighbors; float bottom;
-};
+#include "terrainProjection.hlsli"
 ByteAddressBuffer src : register(t0);
 RWByteAddressBuffer dst : register(u0);
 
@@ -16,12 +9,31 @@ uint brush(uint i) {
     uint3 xyz=uint3(i%32,i/1024,(i/32)%32);
     float3 pos=origin+float3(xyz)*pitch;
     float3 delta=pos-center;
-    float3 a=abs(delta);
-    float t=(square!=0?max(a.x,max(a.y,a.z)):length(delta))/radius;
     uint before=sampleByte(i);
+    float d2=dot(delta,delta);
+    float alpha=1;
+    [branch] if(maskSize.x!=0 || axialWarp!=0) {
+        float h=dot(delta,axisN);
+        d2=max(0,d2+h*h*axialWarp);
+        if(maskSize.x!=0) alpha=abs(h)>depth ? 0 : alphaAt(delta);
+    }
+    [branch] if(tool==12) {
+        float t2=saturate((1-d2*invRadiusSq)/max(1-hardness*hardness,1e-6));
+        float radial=falloff==3 ? t2*t2*t2 : pow(t2,clamp(falloff,.01,16.));
+        // Accumulate in byte offsets so a large base value cannot erase small
+        // changes. The transient residual follows the packed density plane.
+        uint address=32768+4*i;
+        float old=asfloat(src.Load(address));
+        float change=clamp(old+polarity*127*strength*radial*alpha,-float(before),255.-float(before));
+        float shift=floor(change+.5);
+        dst.Store(address,asuint(change-shift));
+        return uint(float(before)+shift);
+    }
+    float3 a=abs(delta);
+    float t=(square!=0?max(a.x,max(a.y,a.z)):sqrt(d2))/radius;
     bool hard=hardness==1 && tool>=7 && tool<=9;
     bool outside=t>1 && (!hard || (t-1)*radius>=2*pitch);
-    float w=strength;
+    float w=strength*alpha;
     if(!hard && t>hardness) w*=pow(saturate((1-t)/(1-hardness)),clamp(falloff,.01,16.));
     float result=float(before);
     if(tool==2) {

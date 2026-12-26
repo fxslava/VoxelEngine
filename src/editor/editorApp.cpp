@@ -1,5 +1,6 @@
 #include "editor/headlessRoute.h"
 #include "editor/editorApp.h"
+#include "editor/input/shortcutReplay.h"
 #include "editor/materialRecipe.h"
 #include "editor/sceneEdits.h"
 #ifdef VOXEL_DX12_ONLY
@@ -105,6 +106,9 @@ namespace editor {
         }
 
         mainWindow.setCloseOnEscape(false);
+#ifdef ENGINE_EDITOR
+        mainWindow.setEditorHandlesKeys();
+#endif
 
         inputManager.initialize();
         mainWindow.setInputManager(&inputManager);
@@ -164,7 +168,7 @@ namespace editor {
         bootProgress.setStatus("Setting up the editor");
         editorUI.initialize(&context, &scene, &undoHistory,
                             renderer.getAssets(), renderer.getMaterials(), renderer.getThumbnails(),
-                            &camera, contentRoot);
+                            &camera, contentRoot, !runOptions.exerciseShortcuts && !runOptions.exerciseSculpt);
 
 #ifndef VOXEL_DX12_ONLY
         wireTraceControls();
@@ -530,12 +534,13 @@ namespace editor {
             }
             runOptions.showSculpt = false;
         }
-        terrainPanel.draw(scene, camera, viewport, [this] { return terrainSampler(); },brushDispatch,frame,inputUs);
+        terrainPanel.draw(scene, camera, viewport, [this] { return terrainSampler(); },brushDispatch,frame,inputUs,editorUI.shortcuts());
     }
 
     void EditorApp::processEditorActions() {
         EditorShortcuts& keys = editorUI.shortcuts();
 
+        if (keys.consume(EditorAction::Fullscreen)) mainWindow.toggleFullscreen();
         const bool sculpt = editorUI.viewportControls().isSculptMode();
         if (keys.consume(EditorAction::Undo)) {
             if (sculpt) terrainPanel.requestHistory(false);
@@ -576,7 +581,7 @@ namespace editor {
         const ImGuiIO& io = ImGui::GetIO();
         const ViewportState& viewport = editorUI.viewport();
 
-        sceneInputActive = (viewport.hovered || cameraDrag != CameraDrag::None) && !io.WantTextInput;
+        sceneInputActive = !editorUI.shortcuts().blocksNavigation() && (viewport.hovered || cameraDrag != CameraDrag::None) && !io.WantTextInput;
 
         context.input = sceneInputActive ? &inputManager : nullptr;
         setCursorConfined(cameraDrag != CameraDrag::None);
@@ -1365,21 +1370,10 @@ namespace editor {
         if (!svoCursor.active) return;
         if (!editorUI.viewportControls().isPickMode()) return;
 
-        // The camera owns WASD while the right button is held, and a text field owns
-        // everything while it has the caret.
-        if (cameraDrag != CameraDrag::None) return;
-        if (ImGui::GetIO().WantTextInput) return;
-
-        const ViewportState& viewport = editorUI.viewport();
-        if (!viewport.focused && !viewport.hovered) return;
-
-        int32_t dx = 0, dy = 0, dz = 0;
-        if (ImGui::IsKeyPressed(ImGuiKey_D, true)) ++dx;
-        if (ImGui::IsKeyPressed(ImGuiKey_A, true)) --dx;
-        if (ImGui::IsKeyPressed(ImGuiKey_E, true)) ++dy;
-        if (ImGui::IsKeyPressed(ImGuiKey_Q, true)) --dy;
-        if (ImGui::IsKeyPressed(ImGuiKey_W, true)) ++dz;
-        if (ImGui::IsKeyPressed(ImGuiKey_S, true)) --dz;
+        auto& keys = editorUI.shortcuts();
+        const int dx = int(keys.consume(EditorAction::CursorRight)) - int(keys.consume(EditorAction::CursorLeft));
+        const int dy = int(keys.consume(EditorAction::CursorUp)) - int(keys.consume(EditorAction::CursorDown));
+        const int dz = int(keys.consume(EditorAction::CursorForward)) - int(keys.consume(EditorAction::CursorBack));
 
         if (dx == 0 && dy == 0 && dz == 0) return;
         moveSvoCursor(dx, dy, dz);
@@ -1513,12 +1507,14 @@ namespace editor {
             return;
         }
 
+        const auto& keys = editorUI.shortcuts();
+        if (keys.blocksNavigation()) cameraDrag = CameraDrag::None;
         if ((cameraDrag == CameraDrag::Look && !ImGui::IsMouseDown(ImGuiMouseButton_Right)) ||
             (cameraDrag == CameraDrag::Pan  && !ImGui::IsMouseDown(ImGuiMouseButton_Middle))) {
             cameraDrag = CameraDrag::None;
         }
 
-        if (cameraDrag == CameraDrag::None && viewport.hovered && !viewport.gizmoActive) {
+        if (!keys.blocksNavigation() && cameraDrag == CameraDrag::None && viewport.hovered && !viewport.gizmoActive) {
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
                 cameraDrag = CameraDrag::Look;
             } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) {
@@ -1533,21 +1529,11 @@ namespace editor {
         }
 
         if (cameraDrag == CameraDrag::Look && !io.WantTextInput) {
-            float right = 0.0f;
-            float up = 0.0f;
-            float forward = 0.0f;
-
-            if (ImGui::IsKeyDown(ImGuiKey_W)) forward += 1.0f;
-            if (ImGui::IsKeyDown(ImGuiKey_S)) forward -= 1.0f;
-            if (ImGui::IsKeyDown(ImGuiKey_D)) right   += 1.0f;
-            if (ImGui::IsKeyDown(ImGuiKey_A)) right   -= 1.0f;
-            if (ImGui::IsKeyDown(ImGuiKey_E)) up      += 1.0f;
-            if (ImGui::IsKeyDown(ImGuiKey_Q)) up      -= 1.0f;
-
-            camera.fly(right, up, forward, io.DeltaTime, io.KeyShift);
+            const auto flight = EditorInputManager::flight();
+            camera.fly(flight.right, flight.up, flight.forward, io.DeltaTime, flight.fast);
         }
 
-        if (viewport.hovered && io.MouseWheel != 0.0f) {
+        if (!keys.blocksNavigation() && !keys.wheelConsumed() && viewport.hovered && io.MouseWheel != 0.0f) {
             camera.adjustSpeed(io.MouseWheel);
         }
         editorUI.viewportControls().setFlySpeed(camera.getFlySpeed());
@@ -1723,6 +1709,11 @@ namespace editor {
 #endif
 
             {
+                if (runOptions.exerciseShortcuts) {
+                    const auto& viewport = editorUI.viewportControls();
+                    auto o = viewport.imageOrigin(), s = viewport.imageExtent();
+                    renderer.replayShortcuts({o.x + s.x * .5f, o.y + s.y * .5f}, frameCount);
+                }
                 const bool live=!runOptions.liveSculpt.empty();
                 const auto press=runOptions.sculptStart;
                 const auto release=press+(live?110u:13u);
@@ -1748,7 +1739,11 @@ namespace editor {
 
             {
                 PROFILE_CPU("Editor UI (build)");
-                editorUI.render(camera.getViewMatrix(), camera.getProjectionMatrix());
+                EditorContext input;
+                input.busy = terrainPanel.busy() || terrainScript.busy();
+                input.brushReady = terrainPanel.brushReady();
+                input.tool = terrainPanel.toolId();
+                editorUI.render(camera.getViewMatrix(), camera.getProjectionMatrix(), input);
             }
 
 #ifdef ENGINE_EDITOR
@@ -1777,6 +1772,19 @@ namespace editor {
                 }
 
                 processEditorActions();
+                if (runOptions.exerciseShortcuts && (frameCount == 44 || frameCount == 60 ||
+                    frameCount == 84 || frameCount == 94 || frameCount == 99 || frameCount == 105 || frameCount == 124)) {
+                    const auto& keys = editorUI.shortcuts();
+                    const auto tool = terrainPanel.toolId();
+                    LOG_INFO("[ShortcutReplay] frame={} tool={} modal={} stroke={} invert={} smooth={}", frameCount,
+                             tool, int(keys.modal()), keys.strokeDown(), keys.active(EditorAction::Invert),
+                             keys.active(EditorAction::TemporarySmooth));
+                    if (!shortcutReplay::check(int(frameCount), keys, tool, terrainPanel.busy(), terrainPanel.brush())) {
+                        LOG_ERROR("[ShortcutReplay] Unexpected command state");
+                        bootStage = BootStage::Failed;
+                        break;
+                    }
+                }
             }
 #endif
 
@@ -1954,7 +1962,7 @@ namespace editor {
 #endif
             const uint64_t frame = frameCount + 1;
             if (!runOptions.captureDir.empty() &&
-                (frame == 45 || (runOptions.exerciseSculpt && frame == 60) || frame == 85 || frame == 125 || frame == 210 ||
+                (frame == 45 || ((runOptions.exerciseSculpt || runOptions.exerciseShortcuts) && frame == 60) || frame == 85 || frame == 125 || frame == 210 ||
                  frame == 240 || frame == 300 || frame == 540 || frame == runOptions.exitAfterFrame)) {
                 renderer.captureNextFrame((std::filesystem::path(runOptions.captureDir)
                     / ("frame-" + std::to_string(frame) + ".png")).string());

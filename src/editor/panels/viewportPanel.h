@@ -1,4 +1,5 @@
 ﻿#pragma once
+#include "editor/input/editorShortcuts.h"
 #include "core/engineContext.h"
 #include "core/renderContracts.h"
 
@@ -70,7 +71,8 @@ namespace editor {
 
     class ViewportPanel {
     public:
-        void initialize(EditorScene* editorScene, EditorUndo* undoHistory) {
+        void initialize(const EditorShortcuts& shortcuts, EditorScene* editorScene, EditorUndo* undoHistory) {
+            keys = &shortcuts;
             scene = editorScene;
             undo  = undoHistory;
         }
@@ -85,9 +87,11 @@ namespace editor {
 
         bool consumeAssetDrop(std::string& outUri);
 
+        void pickAtPointer();
         bool isSculptMode() const { return sculptMode; }
-        void setSculptMode(bool enabled) { sculptMode = enabled; }
+        void setSculptMode(bool enabled) { sculptMode = enabled; if (enabled) pickMode = false; }
 
+        bool canSculpt() const { return sculptAvailable; }
         void setSculptAvailable(bool available) { sculptAvailable = available; }
         ImVec2 imageOrigin() const { return imageTopLeft; }
         ImVec2 imageExtent() const { return imageSize; }
@@ -130,6 +134,7 @@ namespace editor {
         bool hasSvoCursor() const { return cursorBox.active; }
 
     private:
+        const EditorShortcuts* keys = nullptr;
         void drawPlaceholder(const ImVec2& topLeft, const ImVec2& size);
         void drawOverlay(const ImVec2& topLeft);
         void drawViewportToolbar();

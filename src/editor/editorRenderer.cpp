@@ -1,5 +1,6 @@
 #include "compute/svo/wave41Trace.h"
 #include "editor/editorRenderer.h"
+#include "editor/input/shortcutReplay.h"
 #include "renderer/frameCapture.h"
 
 #include "renderer/passes/hybridPipeline.h"
@@ -250,8 +251,13 @@ namespace editor {
             // Deterministic validation input stays inside this editor instance.
             auto& io=ImGui::GetIO();
             io.ClearEventsQueue();
-            io.AddMousePosEvent(replayPoint.x,replayPoint.y);
-            io.AddMouseButtonEvent(0,replayDown);
+            if (shortcutFrame >= 0) {
+                shortcutReplay::enqueue(io, shortcutFrame, replayPoint);
+                shortcutFrame = -1;
+            } else {
+                io.AddMousePosEvent(replayPoint.x,replayPoint.y);
+                io.AddMouseButtonEvent(0,replayDown);
+            }
             replay=false;
         }
         ImGui::NewFrame();

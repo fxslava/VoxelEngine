@@ -76,6 +76,8 @@ public:
     void draw(const EditorShortcuts& keys);
     void handleCommands(EditorShortcuts& keys);
     std::string toolId() const;
+    const char* normalModeName() const;
+    bool normalLocked() const { return lockNormal; }
     void setMode(bool volume);
     bool validTarget() const { return layers[voxel] && layers[0] != layers[1]; }
 private:

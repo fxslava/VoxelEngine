@@ -33,6 +33,10 @@ namespace editor {
         void destroy() override;
 
         void beginFrame() override;
+        void replayShortcuts(ImVec2 point, uint64_t frame) {
+            replayMouse(point, false);
+            shortcutFrame = int(frame);
+        }
         void replayMouse(ImVec2 point, bool down) { replayPoint=point; replayDown=down; replay=true; }
         bool render(entt::registry& registry, uint64_t waitSimValue = 0, uint64_t signalSimValue = 0) override;
 
@@ -151,6 +155,7 @@ namespace editor {
         bool imguiInitialized = false;
         bool deviceLost = false;
         std::string capturePath;
+        int shortcutFrame = -1;
         ImVec2 replayPoint{};
         bool replay=false, replayDown=false;
     };

@@ -29,6 +29,13 @@ namespace input {
 
         void processMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             switch (message) {
+                case WM_KILLFOCUS:
+                    for (auto& key : currentKeys) key = false;
+                    rightMouseDown = false;
+                    firstMouseInput = true;
+                    update();
+                    break;
+
                 case WM_KEYDOWN:
                 case WM_SYSKEYDOWN:
                     if (wParam < 256) currentKeys[wParam] = true;

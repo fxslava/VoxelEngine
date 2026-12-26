@@ -333,7 +333,7 @@ namespace {
         auto* window=ImGui::FindWindowByName("Viewport");
         if(!window || !viewport.state().isVisible()) return;
         const auto origin=viewport.imageOrigin(), size=viewport.imageExtent();
-        auto* draw=window->DrawList;
+        auto* draw=ImGui::GetForegroundDrawList(window->Viewport);
         draw->PushClipRect(origin,{origin.x+size.x,origin.y+size.y},true);
         const float line=ImGui::GetTextLineHeight();
         constexpr auto accent=IM_COL32(255,156,80,255);
@@ -382,6 +382,7 @@ struct TerrainPanel::Impl {
     SculptPalette palette;
     BrushAdjustment adjustment;
     ImVec2 anchor{};
+    double noticeUntil=0;
     bool gridReady=false;
     TerrainImport options;
     char path[1024]{};
@@ -409,6 +410,10 @@ struct TerrainPanel::Impl {
         }
         if(keys.modal()==Action::None) {
             adjustment.finish(false);
+            for(auto action : {Action::IncreaseRadius,Action::DecreaseRadius,Action::WheelRadius,
+                               Action::IncreaseStrength,Action::DecreaseStrength,Action::WheelStrength,
+                               Action::CycleNormalMode,Action::ToggleNormalLock,Action::ToggleRepresentation})
+                if(keys.isTriggered(action)) noticeUntil=ImGui::GetTime()+1.6;
             palette.handleCommands(keys);
             return;
         }
@@ -719,7 +724,13 @@ struct TerrainPanel::Impl {
         }
         ImGui::End();
         ImGui::PopStyleColor(6);
-        if(returnToViewport) ImGui::SetWindowFocus("Viewport");
+        if(returnToViewport) {
+            // Keep the new dock tab visible without taking keyboard focus
+            // away from the image that opened it.
+            if(auto* panel=ImGui::FindWindowByName("Sculpt"); panel && panel->DockNode && panel->DockNode->TabBar)
+                panel->DockNode->TabBar->NextSelectedTabId=panel->TabId;
+            ImGui::SetWindowFocus("Viewport");
+        }
         if(!show) { viewport.setSculptMode(false); abortAdjustment(keys); cancel(); return; }
         if(writing && !recording) return;
         if(history) {
@@ -744,12 +755,27 @@ struct TerrainPanel::Impl {
         input(camera,viewport,current,factory,keys,press);
         if(adjustment.active())
             adjustmentOverlay(viewport,keys,adjustment.current(),palette.brush,anchor,resolved && preview.ray==TerrainRay::Hit);
+        else if(ImGui::GetTime()<noticeUntil && viewport.state().hovered) {
+            char summary[196];
+            std::snprintf(summary,sizeof(summary),"%s    Radius %.2f m    Strength %.2f    Normal setting    %s (%s)",
+                          palette.voxel?"Voxel":"Heightfield",palette.brush.radius,palette.brush.strength,
+                          palette.normalModeName(),palette.normalLocked()?"locked":"unlocked");
+            const auto o=viewport.imageOrigin(), s=viewport.imageExtent();
+            const auto size=ImGui::CalcTextSize(summary);
+            const ImVec2 a{o.x+std::max(0.f,(s.x-size.x)*.5f-10),o.y+s.y-size.y-26};
+            auto* draw=ImGui::GetForegroundDrawList();
+            draw->PushClipRect(o,{o.x+s.x,o.y+s.y},true);
+            draw->AddRectFilled(a,{a.x+size.x+20,a.y+size.y+12},IM_COL32(24,27,32,242),5);
+            draw->AddText({a.x+10,a.y+6},IM_COL32_WHITE,summary);
+            draw->PopClipRect();
+        }
     }
 };
 TerrainPanel::TerrainPanel():state(std::make_unique<Impl>()) {}
 TerrainPanel::~TerrainPanel() { shutdown(); }
 bool TerrainPanel::busy() const { return state->busy(); }
 bool TerrainPanel::brushReady() const { return state->brushReady(); }
+const TerrainDab& TerrainPanel::brush() const { return state->palette.brush; }
 std::string TerrainPanel::toolId() const { return state->palette.toolId(); }
 void TerrainPanel::awaitFramePreview() {
     if(state->recording && state->drag && state->writing) state->drag->awaitPreview();

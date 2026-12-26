@@ -18,6 +18,7 @@ namespace editor {
                   uint64_t frame, int64_t inputUs, EditorShortcuts& keys);
         bool busy() const;
         bool brushReady() const;
+        const compute::svo::TerrainDab& brush() const;
         std::string toolId() const;
         void awaitFramePreview();
         void shutdown();

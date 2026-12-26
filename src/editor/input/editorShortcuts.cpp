@@ -1,87 +1,316 @@
 #include "editor/input/editorShortcuts.h"
+#include <algorithm>
+#include <imgui_internal.h>
+#include <stdexcept>
 
 namespace editor {
-    EditorShortcuts::EditorShortcuts() {
-        bindings = {
-            { EditorAction::NewScene,     ImGuiMod_Ctrl | ImGuiKey_N,                   ShortcutScope::Global,   "Ctrl+N" },
-            { EditorAction::OpenScene,    ImGuiMod_Ctrl | ImGuiKey_O,                   ShortcutScope::Global,   "Ctrl+O" },
-            { EditorAction::SaveScene,    ImGuiMod_Ctrl | ImGuiKey_S,                   ShortcutScope::Global,   "Ctrl+S" },
-            { EditorAction::SaveSceneAs,  ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_S,  ShortcutScope::Global,   "Ctrl+Shift+S" },
-            { EditorAction::Undo,         ImGuiMod_Ctrl | ImGuiKey_Z,                   ShortcutScope::Global,   "Ctrl+Z" },
-            { EditorAction::Redo,         ImGuiMod_Ctrl | ImGuiKey_Y,                   ShortcutScope::Global,   "Ctrl+Y" },
-            { EditorAction::Redo,         ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_Z,  ShortcutScope::Global,   "Ctrl+Shift+Z" },
-            { EditorAction::DuplicateSelection, ImGuiMod_Ctrl | ImGuiKey_D,             ShortcutScope::Global,   "Ctrl+D" },
-            { EditorAction::DeleteSelection,    ImGuiKey_Delete,                        ShortcutScope::Global,   "Del" },
-            { EditorAction::FocusSelection,     ImGuiKey_F,                             ShortcutScope::Scene,    "F" },
-            { EditorAction::ClearSelection,     ImGuiKey_Escape,                        ShortcutScope::Scene,    "Esc" },
-            { EditorAction::GizmoTranslate,     ImGuiKey_W,                             ShortcutScope::Viewport, "W" },
-            { EditorAction::GizmoRotate,        ImGuiKey_E,                             ShortcutScope::Viewport, "E" },
-            { EditorAction::GizmoScale,         ImGuiKey_R,                             ShortcutScope::Viewport, "R" },
-            { EditorAction::ToggleGizmoSpace,   ImGuiKey_X,                             ShortcutScope::Viewport, "X" },
-            { EditorAction::ToggleSnap,         ImGuiKey_V,                             ShortcutScope::Viewport, "V" },
-            { EditorAction::TogglePlay,   ImGuiMod_Ctrl | ImGuiKey_P,                   ShortcutScope::Global,   "Ctrl+P" },
-        };
+namespace {
+using A = EditorAction;
+using S = ShortcutScope;
+using I = Interaction;
+using C = EditorContext;
+using Key = ImGuiKeyChord;
+constexpr int ctrl = ImGuiMod_Ctrl, shift = ImGuiMod_Shift;
+bool selection(const C& c) { return c.hasSelection && !c.busy; }
+bool ready(const C& c) { return c.brushReady && !c.busy; }
+bool isStroke(A a) { return a == A::Stroke || a == A::Invert || a == A::TemporarySmooth; }
+}
+
+EditorShortcuts::EditorShortcuts() {
+    auto add = [this](A action, const std::string& id, const std::string& name, const char* category,
+                      S scope, std::vector<Key> bindings, I kind = I::Press,
+                      bool (*allowed)(const C&) = nullptr, const char* tool = "") {
+        if (!allowed) allowed = scope == S::Sculpt ? ready : +[](const C& c) { return !c.busy; };
+        Command cmd{id, name, category, scope, kind, bindings, bindings, allowed,
+                    [this, action](float amount) { emit(action, amount); }, tool, action, {}};
+        if (!registerCommand(std::move(cmd))) throw std::logic_error("Invalid editor command: " + id);
+    };
+    add(A::NewScene, "File.New", "New scene", "File", S::Global, {ctrl | ImGuiKey_N});
+    add(A::OpenScene, "File.Open", "Open scene", "File", S::Global, {ctrl | ImGuiKey_O});
+    add(A::SaveScene, "File.Save", "Save scene", "File", S::Global, {ctrl | ImGuiKey_S});
+    add(A::SaveSceneAs, "File.SaveAs", "Save scene as", "File", S::Global, {ctrl | shift | ImGuiKey_S});
+    add(A::Undo, "Editor.Undo", "Undo", "Edit", S::Global, {ctrl | ImGuiKey_Z}, I::Press,
+        [](const C& c) { return !c.busy && (c.sculpt || c.canUndo); });
+    add(A::Redo, "Editor.Redo", "Redo", "Edit", S::Global, {ctrl | shift | ImGuiKey_Z, ctrl | ImGuiKey_Y}, I::Press,
+        [](const C& c) { return !c.busy && (c.sculpt || c.canRedo); });
+    add(A::DuplicateSelection, "Editor.Duplicate", "Duplicate selection", "Edit", S::Global, {ctrl | ImGuiKey_D}, I::Press, selection);
+    add(A::DeleteSelection, "Editor.Delete", "Delete selection", "Edit", S::Global, {ImGuiKey_Delete}, I::Press, selection);
+    add(A::Rename, "Editor.Rename", "Rename selection", "Edit", S::Outliner, {ImGuiKey_F2}, I::Press, selection);
+    add(A::FocusSelection, "Editor.FocusSelection", "Frame selection", "Viewport", S::Scene, {ImGuiKey_F}, I::Press, selection);
+    add(A::ClearSelection, "Editor.ClearSelection", "Clear selection", "Edit", S::Scene, {ImGuiKey_Escape}, I::Press, selection);
+    add(A::TogglePlay, "Editor.TogglePlay", "Play or stop", "Simulation", S::Global, {ctrl | ImGuiKey_P}, I::Toggle,
+        [](const C& c) { return c.canPlay && !c.busy; });
+    add(A::Settings, "Editor.Settings", "Keyboard shortcuts", "Edit", S::Global, {ctrl | ImGuiKey_Comma});
+    add(A::Fullscreen, "Editor.Fullscreen", "Toggle fullscreen", "Viewport", S::Global,
+        {ImGuiKey_F11, ImGuiMod_Alt | ImGuiKey_Enter}, I::Toggle);
+    auto gizmo = +[](const C& c) { return !c.sculpt && !c.picking && !c.busy; };
+    add(A::GizmoTranslate, "Transform.Translate", "Move", "Transform", S::Viewport, {ImGuiKey_W}, I::Press, gizmo);
+    add(A::GizmoRotate, "Transform.Rotate", "Rotate", "Transform", S::Viewport, {ImGuiKey_E}, I::Press, gizmo);
+    add(A::GizmoScale, "Transform.Scale", "Scale", "Transform", S::Viewport, {ImGuiKey_R}, I::Press, gizmo);
+    add(A::ToggleGizmoSpace, "Transform.ToggleSpace", "Local or world axes", "Transform", S::Viewport, {ImGuiKey_X}, I::Toggle, gizmo);
+    add(A::ToggleSnap, "Transform.ToggleSnap", "Toggle snap", "Transform", S::Viewport, {ImGuiKey_V}, I::Toggle, gizmo);
+
+    auto cursor = [&](A a, const char* direction, Key key) {
+        add(a, std::string("Picker.") + direction, std::string("Move cursor ") + direction,
+            "Picker", S::Tool, {key}, I::Repeat, nullptr, "Picker");
+    };
+    cursor(A::CursorLeft, "Left", ImGuiKey_A);
+    cursor(A::CursorRight, "Right", ImGuiKey_D);
+    cursor(A::CursorUp, "Up", ImGuiKey_E);
+    cursor(A::CursorDown, "Down", ImGuiKey_Q);
+    cursor(A::CursorForward, "Forward", ImGuiKey_W);
+    cursor(A::CursorBack, "Back", ImGuiKey_S);
+
+    add(A::Pick, "Picker.Sample", "Pick surface", "Picker", S::Tool, {ImGuiKey_MouseLeft}, I::Press,
+        [](const C& c) { return c.hovered && !c.busy; }, "Picker");
+
+    add(A::Activate, "Sculpt.Activate", "Activate sculpt", "Sculpt", S::Viewport, {ImGuiKey_B}, I::Press,
+        [](const C& c) { return c.sculptAvailable && !c.busy; });
+    for (int i = 0; i < 8; ++i) {
+        const auto n = std::to_string(i + 1);
+        add(A(int(A::SelectBrush1) + i), "Sculpt.SelectBrush." + n, "Select brush " + n,
+            "Sculpt", S::Sculpt, {ImGuiKey_1 + i});
     }
+    add(A::PreviousBrush, "Sculpt.PreviousBrush", "Previous brush", "Sculpt", S::Sculpt, {ImGuiKey_Comma});
+    add(A::NextBrush, "Sculpt.NextBrush", "Next brush", "Sculpt", S::Sculpt, {ImGuiKey_Period});
+    add(A::AdjustRadius, "Sculpt.AdjustRadius", "Adjust radius", "Sculpt", S::Sculpt, {ImGuiKey_F}, I::Modal);
+    add(A::AdjustStrength, "Sculpt.AdjustStrength", "Adjust strength", "Sculpt", S::Sculpt, {shift | ImGuiKey_F}, I::Modal);
+    add(A::AdjustHardness, "Sculpt.AdjustHardness", "Adjust hardness", "Sculpt", S::Sculpt, {ctrl | ImGuiKey_F}, I::Modal);
+    add(A::DecreaseRadius, "Sculpt.DecreaseRadius", "Decrease radius", "Sculpt", S::Sculpt, {ImGuiKey_LeftBracket}, I::Repeat);
+    add(A::IncreaseRadius, "Sculpt.IncreaseRadius", "Increase radius", "Sculpt", S::Sculpt, {ImGuiKey_RightBracket}, I::Repeat);
+    add(A::DecreaseStrength, "Sculpt.DecreaseStrength", "Decrease strength", "Sculpt", S::Sculpt, {shift | ImGuiKey_LeftBracket}, I::Repeat);
+    add(A::IncreaseStrength, "Sculpt.IncreaseStrength", "Increase strength", "Sculpt", S::Sculpt, {shift | ImGuiKey_RightBracket}, I::Repeat);
+    add(A::WheelRadius, "Sculpt.WheelRadius", "Step radius", "Sculpt", S::Sculpt, {ctrl | ImGuiKey_MouseWheelY});
+    add(A::WheelStrength, "Sculpt.WheelStrength", "Step strength", "Sculpt", S::Sculpt, {shift | ImGuiKey_MouseWheelY});
+    add(A::Stroke, "Sculpt.Stroke", "Apply brush", "Sculpt", S::Sculpt, {ImGuiKey_MouseLeft}, I::Continuous);
+    add(A::Invert, "Sculpt.Invert", "Invert brush", "Sculpt", S::Sculpt, {ctrl | ImGuiKey_MouseLeft}, I::Temporary);
+    add(A::TemporarySmooth, "Sculpt.TemporarySmooth", "Temporary smooth", "Sculpt", S::Sculpt, {shift | ImGuiKey_MouseLeft}, I::Temporary);
+    add(A::ToggleRepresentation, "Sculpt.ToggleRepresentation", "Heightfield or voxel", "Sculpt", S::Sculpt, {ImGuiKey_Tab}, I::Toggle);
+    add(A::ToggleNormalLock, "Sculpt.ToggleNormalLock", "Lock normal", "Sculpt", S::Sculpt, {ImGuiKey_N}, I::Toggle);
+    add(A::CycleNormalMode, "Sculpt.CycleNormalMode", "Cycle normal mode", "Sculpt", S::Sculpt, {shift | ImGuiKey_N});
+    auto always = +[](const C&) { return true; };
+    add(A::Cancel, "Sculpt.Cancel", "Cancel operation", "Sculpt", S::Sculpt, {ImGuiKey_Escape}, I::Press, always);
+    add(A::ConfirmModal, "Modal.Confirm", "Confirm adjustment", "Modal", S::Modal, {ImGuiKey_MouseLeft, ImGuiKey_Enter}, I::Press, always);
+    add(A::CancelModal, "Modal.Cancel", "Cancel adjustment", "Modal", S::Modal, {ImGuiKey_MouseRight, ImGuiKey_Escape}, I::Press, always);
+    refreshLabels();
+}
 
-    void EditorShortcuts::poll(bool viewportFocused, bool outlinerFocused, bool editingEnabled) {
-        triggered.fill(false);
+const Command* CommandRegistry::find(const std::string& id) const {
+    for (const auto& cmd : commands) if (cmd.id == id) return &cmd;
+    return nullptr;
+}
 
-        const ImGuiIO& io = ImGui::GetIO();
-
-        const bool bareKeysLive = !io.WantTextInput
-                               && !ImGui::IsMouseDown(ImGuiMouseButton_Right);
-
-        const bool viewportKeysLive = viewportFocused && bareKeysLive;
-        const bool sceneKeysLive    = (viewportFocused || outlinerFocused) && bareKeysLive;
-
-        for (const ShortcutBinding& binding : bindings) {
-            if (binding.action == EditorAction::None) continue;
-
-            if (!editingEnabled && binding.action != EditorAction::TogglePlay) continue;
-
-            bool fired = false;
-
-            switch (binding.scope) {
-            case ShortcutScope::Global:
-                fired = ImGui::Shortcut(binding.chord, ImGuiInputFlags_RouteGlobal);
-                break;
-
-            case ShortcutScope::Viewport:
-                fired = viewportKeysLive && ImGui::IsKeyChordPressed(binding.chord);
-                break;
-
-            case ShortcutScope::Scene:
-                fired = sceneKeysLive && ImGui::IsKeyChordPressed(binding.chord);
-                break;
-            }
-
-            if (fired) {
-                triggered[static_cast<size_t>(binding.action)] = true;
-            }
-        }
+bool CommandRegistry::registerCommand(Command cmd) {
+    if (cmd.id.empty() || cmd.name.empty() || cmd.category.empty() || !cmd.available || !cmd.execute ||
+        (cmd.scope == S::Tool && cmd.tool.empty())) return false;
+    if (find(cmd.id) || size_t(cmd.action) >= size_t(A::Count)) return false;
+    for (const auto& other : commands) {
+        if (cmd.action != A::None && cmd.action == other.action) return false;
+        if (!overlaps(cmd, other)) continue;
+        for (auto chord : cmd.defaults)
+            if (std::find(other.bindings.begin(), other.bindings.end(), chord) != other.bindings.end()) return false;
     }
+    for (auto chord : cmd.defaults)
+        if (!canBind(cmd, chord) || std::count(cmd.defaults.begin(), cmd.defaults.end(), chord) != 1) return false;
+    cmd.bindings = cmd.defaults;
+    for (auto chord : cmd.bindings) {
+        if (!cmd.display.empty()) cmd.display += " / ";
+        cmd.display += label(chord);
+    }
+    commands.push_back(std::move(cmd));
+    return true;
+}
 
-    bool EditorShortcuts::consume(EditorAction action) {
-        const size_t index = static_cast<size_t>(action);
-        if (index >= triggered.size() || !triggered[index]) return false;
+int ContextResolver::rank(const Command& cmd, const C& c, bool modal) {
+    if (c.captured || c.focusLost) return -1;
+    if (modal) return cmd.scope == S::Modal ? 6 : -1;
+    if (c.navigating || (!c.editing && cmd.action != A::TogglePlay && cmd.action != A::Fullscreen)) return -1;
+    switch (cmd.scope) {
+    case S::Global: return 0;
+    case S::Scene: return c.outliner || c.viewport ? 1 : -1;
+    case S::Outliner: return c.outliner ? 2 : -1;
+    case S::Viewport: return c.viewport ? 3 : -1;
+    case S::Sculpt: return c.viewport && c.sculpt ? 4 : -1;
+    case S::Tool: return c.viewport && c.tool == cmd.tool ? 5 : -1;
+    default: return -1;
+    }
+}
 
-        triggered[index] = false;
+const Command* EditorShortcuts::resolve(Key chord, const C& c) const {
+    const auto key = ImGuiKey(chord & ~ImGuiMod_Mask_);
+    // Mouse bindings apply to the image, never to clicks on UI widgets.
+    if (key >= ImGuiKey_MouseLeft && (!c.hovered || !c.viewport)) return nullptr;
+    if (modalActive()) chord = key; // Fine adjustment and initiating modifiers may still be down.
+    const Command* best = nullptr;
+    int priority = -1;
+    for (auto& cmd : commands) {
+        const int rank = ContextResolver::rank(cmd, c, modalActive());
+        if (rank <= priority || std::find(cmd.bindings.begin(), cmd.bindings.end(), chord) == cmd.bindings.end()) continue;
+        best = &cmd;
+        priority = rank;
+    }
+    // A disabled specific command still owns its gesture. Never fall through to a destructive edit.
+    return best && best->available(c) ? best : nullptr;
+}
+
+bool EditorShortcuts::invoke(A action, const C& context) {
+    for (auto& cmd : commands) {
+        if (action == A::None || cmd.action != action || ContextResolver::rank(cmd, context, modalActive()) < 0 || !cmd.available(context)) continue;
+        cmd.execute(1);
         return true;
     }
+    return false;
+}
 
-    bool EditorShortcuts::isTriggered(EditorAction action) const {
-        const size_t index = static_cast<size_t>(action);
-        return index < triggered.size() && triggered[index];
-    }
+void EditorShortcuts::poll(C context) {
+    auto input = EditorInputManager::sample(context);
+    dispatch(input, context);
+    // ImGui processes tab navigation before widgets are drawn. Reserve the
+    // next event only while a viewport binding actually owns Tab.
+    if (context.viewport && !context.captured && !context.focusLost && (modalActive() || resolve(ImGuiKey_Tab, context)))
+        ImGui::SetKeyOwner(ImGuiKey_Tab, ImGui::GetID("##ViewportShortcuts"));
+}
 
-    const char* EditorShortcuts::labelFor(EditorAction action) const {
-        for (const ShortcutBinding& binding : bindings) {
-            if (binding.action == action) return binding.label;
+void EditorShortcuts::dispatch(const InputFrame& frame, const C& c) {
+    if (finishing) abortModal();
+    triggered.fill(false);
+    heldActions.fill(false);
+    values.fill(0);
+    movement = 0;
+    usedWheel = false;
+    blockCamera = c.captured || c.focusLost || modalActive();
+    const bool lost = !c.viewport || !c.hovered || !c.sculpt || !c.editing ||
+                      c.focusLost || c.captured || !c.brushReady;
+    if (modalActive()) {
+        const auto& owner = commands[modalIndex];
+        auto context = c;
+        context.navigating = false; // RMB belongs to the modal until completion.
+        if (!c.viewport || !c.hovered || ContextResolver::rank(owner, context, false) < 0 ||
+            !owner.available(context)) emit(A::CancelModal, 1);
+        else {
+            movement = frame.movement * ((frame.modifiers & shift) ? .1f : 1.f);
+            if (owner.move && movement != 0) owner.move(movement);
+            for (auto chord : frame.pressed) {
+                if (auto* cmd = resolve(chord, c)) {
+                    cmd->execute(1);
+                    break;
+                }
+            }
         }
-        return "";
+        return;
     }
+    if (strokeDown()) {
+        blockCamera = true;
+        if (lost || c.navigating) emit(A::Cancel, 1);
+        else if (!frame.held(strokeKey)) strokeKey = ImGuiKey_None;
+        else {
+            // Re-evaluate the override on the original physical key. Changing
+            // modifiers during a drag never starts another stroke.
+            const Key current = frame.modifiers | strokeKey;
+            for (const auto& cmd : commands)
+                if (isStroke(cmd.action) && std::find(cmd.bindings.begin(), cmd.bindings.end(), current) != cmd.bindings.end())
+                    heldActions[size_t(cmd.action)] = true;
+        }
+        for (auto chord : frame.pressed)
+            if (auto* cmd = resolve(chord, c); cmd && cmd->action == A::Cancel) cmd->execute(1);
+        return;
+    }
+    held.erase(std::remove_if(held.begin(), held.end(), [&](const Held& h) {
+        const auto& cmd = commands[h.index];
+        if (resolve(h.chord, c) != &cmd) {
+            if (cmd.finish) cmd.finish(false);
+            return true;
+        }
+        if (!frame.held(ImGuiKey(h.chord & ~ImGuiMod_Mask_))) {
+            if (cmd.interaction == I::Release) cmd.execute(1);
+            if (cmd.finish) cmd.finish(true);
+            return true;
+        }
+        if ((h.chord & ImGuiMod_Mask_) != frame.modifiers) {
+            if (cmd.finish) cmd.finish(false);
+            return true;
+        }
+        heldActions[size_t(cmd.action)] = true;
+        if (cmd.interaction == I::Continuous) cmd.execute(1);
+        return false;
+    }), held.end());
+    for (auto chord : frame.repeated)
+        if (auto* cmd = resolve(chord, c); cmd && cmd->interaction == I::Repeat) cmd->execute(1);
 
-    void EditorShortcuts::clear() {
-        triggered.fill(false);
+    for (auto chord : frame.pressed) {
+        const auto* cmd = resolve(chord, c);
+        if (!cmd) continue;
+        const auto key = ImGuiKey(chord & ~ImGuiMod_Mask_);
+        const bool wheel = key == ImGuiKey_MouseWheelY;
+        usedWheel |= wheel;
+        if (isStroke(cmd->action) || cmd->interaction == I::Modal) {
+            if (!c.hovered) continue;
+            endHeld();
+            if (isStroke(cmd->action)) {
+                blockCamera = true;
+                strokeKey = key;
+                heldActions[size_t(cmd->action)] = true;
+            } else {
+                modalIndex = size_t(cmd - commands.data());
+                blockCamera = true;
+            }
+            cmd->execute(1);
+            break;
+        }
+        if (cmd->interaction == I::Continuous || cmd->interaction == I::Temporary || cmd->interaction == I::Release) {
+            held.push_back({size_t(cmd - commands.data()), chord});
+            if (cmd->interaction == I::Release) continue;
+            heldActions[size_t(cmd->action)] = true;
+        }
+        cmd->execute(wheel ? frame.wheel : 1.f);
     }
+}
+
+void EditorShortcuts::emit(A action, float amount) {
+    triggered[size_t(action)] = true;
+    values[size_t(action)] = amount;
+    if (action == A::Cancel) {
+        strokeKey = ImGuiKey_None;
+        for (auto handle : {A::Stroke, A::Invert, A::TemporarySmooth}) heldActions[size_t(handle)] = false;
+    }
+    if (modalActive() && (action == A::CancelModal || action == A::ConfirmModal)) {
+        const auto& owner = commands[modalIndex];
+        finishing = true;
+        if (owner.finish) owner.finish(action == A::ConfirmModal);
+    }
+}
+void EditorShortcuts::abortModal() {
+    if (modalActive() && !finishing && commands[modalIndex].finish) commands[modalIndex].finish(false);
+    modalIndex = size_t(-1);
+    finishing = false;
+    movement = 0;
+}
+void EditorShortcuts::endHeld() {
+    for (const auto& h : held) {
+        const auto& cmd = commands[h.index];
+        if (cmd.finish) cmd.finish(false);
+    }
+    held.clear();
+}
+void EditorShortcuts::clear() {
+    triggered.fill(false);
+    values.fill(0);
+    heldActions.fill(false);
+    usedWheel = blockCamera = false;
+    endHeld();
+    strokeKey = ImGuiKey_None;
+    abortModal();
+}
+bool EditorShortcuts::consume(A a) {
+    if (!isTriggered(a)) return false;
+    triggered[size_t(a)] = false;
+    return true;
+}
+bool EditorShortcuts::isTriggered(A a) const {
+    return size_t(a) < count && triggered[size_t(a)];
+}
+const char* EditorShortcuts::labelFor(A a) const {
+    for (auto& cmd : commands) if (cmd.action == a) return cmd.display.c_str();
+    return "";
+}
 }

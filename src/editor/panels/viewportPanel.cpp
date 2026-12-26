@@ -91,7 +91,7 @@ namespace editor {
                     ImGui::Dummy(imageSize);
                 }
 
-                viewportState.hovered = ImGui::IsItemHovered();
+                viewportState.hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_NoNavOverride);
 
                 if (ImGui::BeginDragDropTarget()) {
                     const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(kAssetDragDropId);
@@ -179,8 +179,11 @@ namespace editor {
                           ImVec2(io.MousePos.x + 12.0f, io.MousePos.y), colour, 1.2f);
         drawList->AddLine(ImVec2(io.MousePos.x, io.MousePos.y - 12.0f),
                           ImVec2(io.MousePos.x, io.MousePos.y + 12.0f), colour, 1.2f);
+    }
 
-        if (!ImGui::IsMouseClicked(ImGuiMouseButton_Left)) return;
+    void ViewportPanel::pickAtPointer() {
+        if (!pickMode || !viewportState.hovered || !viewportState.isVisible()) return;
+        const auto& io = ImGui::GetIO();
 
         // Pixel centre of the pixel under the cursor, matching the CLI path exactly -- a
         // pick that named the pixel corner would fire a different ray to --pick-pixel.
@@ -428,7 +431,7 @@ namespace editor {
             ImGui::TextDisabled("|");
             ImGui::SameLine();
 
-            const auto modeButton = [this](const char* label, int operation, const char* tooltip) {
+            const auto modeButton = [this](const char* label, int operation, const char* tooltip, EditorAction action) {
                 const bool active = (gizmoOperation == operation);
                 if (active) {
                     ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
@@ -438,13 +441,13 @@ namespace editor {
                 }
                 if (active) ImGui::PopStyleColor();
 
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tooltip);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s    %s", tooltip, keys->labelFor(action));
                 ImGui::SameLine();
             };
 
-            modeButton("Move",   kGizmoTranslate, "Translate  (W)");
-            modeButton("Rotate", kGizmoRotate,    "Rotate  (E)");
-            modeButton("Scale",  kGizmoScale,     "Scale  (R)");
+            modeButton("Move",   kGizmoTranslate, "Translate", EditorAction::GizmoTranslate);
+            modeButton("Rotate", kGizmoRotate,    "Rotate", EditorAction::GizmoRotate);
+            modeButton("Scale",  kGizmoScale,     "Scale", EditorAction::GizmoScale);
 
             ImGui::TextDisabled("|");
             ImGui::SameLine();
@@ -454,11 +457,11 @@ namespace editor {
                 localSpace = !localSpace;
             }
             ImGui::EndDisabled();
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Manipulate in local or world axes  (X)");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Manipulate in local or world axes    %s", keys->labelFor(EditorAction::ToggleGizmoSpace));
 
             ImGui::SameLine();
             ImGui::Checkbox("Snap", &snapping);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Snap to increments  (V)");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Snap to increments    %s", keys->labelFor(EditorAction::ToggleSnap));
 
             ImGui::SameLine();
             ImGui::TextDisabled("|");
@@ -482,9 +485,10 @@ namespace editor {
             ImGui::EndDisabled();
 
             if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip(sculptAvailable
-                    ? "Open terrain import and sculpt tools. Left-drag on a surface."
-                    : "The authoring cache is unavailable.");
+                if (sculptAvailable)
+                    ImGui::SetTooltip("Activate sculpt    %s\nApply brush    %s", keys->labelFor(EditorAction::Activate),
+                                      keys->labelFor(EditorAction::Stroke));
+                else ImGui::SetTooltip("The authoring cache is unavailable.");
             }
 
 #endif
@@ -592,10 +596,10 @@ namespace editor {
         if (pickMode) ImGui::PopStyleColor(2);
 
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Click a pixel to fire both pickers at it.\n\n"
+            ImGui::SetTooltip("Pick a pixel    %s\n\n"
                               "Tool A reads the rasterized PageID there; Tool B marches the\n"
                               "SVO along the ray through it and reports every chunk box it\n"
-                              "crosses. Results land in the Picker panel (Window > Picker).");
+                              "crosses. Results land in the Picker panel (Window > Picker).", keys->labelFor(EditorAction::Pick));
         }
 
         drawTracePopup();

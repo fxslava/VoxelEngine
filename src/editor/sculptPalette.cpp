@@ -199,6 +199,8 @@ std::string SculptPalette::toolId() const {
     return tools[voxel][selected[voxel]].id;
 }
 
+const char* SculptPalette::normalModeName() const { return normalModes[normalMode]; }
+
 void SculptPalette::handleCommands(EditorShortcuts& keys) {
     if(keys.consume(Action::ToggleRepresentation)) setMode(!voxel);
     for(int i=0; i<8; ++i)

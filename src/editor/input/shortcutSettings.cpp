@@ -48,10 +48,11 @@ void closeCapture(std::string& id) {
 }
 }
 
-bool EditorShortcuts::drawSettings(bool& open) {
+bool EditorShortcuts::drawSettings(bool& open, const std::filesystem::path& profile) {
     if (!open) return false;
     const float em = ImGui::GetFontSize();
     const ImVec2 area = ImGui::GetMainViewport()->WorkSize;
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_FirstUseEver, {.5f, .5f});
     ImGui::SetNextWindowSize({std::min(area.x, 62 * em), std::min(area.y, 41 * em)}, ImGuiCond_FirstUseEver);
     if (!ImGui::Begin("Editor Settings", &open)) {
         ImGui::End();
@@ -63,7 +64,7 @@ bool EditorShortcuts::drawSettings(bool& open) {
     auto persist = [&] {
         clear();
         refreshLabels();
-        saveProfile(userProfilePath());
+        saveProfile(profile);
         suppress = true;
     };
     auto transfer = [&](bool exporting) {
@@ -78,7 +79,7 @@ bool EditorShortcuts::drawSettings(bool& open) {
                 saveProfile(path);
             } else if (loadProfile(path)) {
                 const auto message = profileStatus;
-                if (saveProfile(userProfilePath())) profileStatus = message;
+                if (saveProfile(profile)) profileStatus = message;
             }
         }
     };
@@ -205,7 +206,7 @@ bool EditorShortcuts::drawSettings(bool& open) {
     }
     ImGui::PopStyleVar();
 
-    const auto location = userProfilePath().u8string();
+    const auto location = profile.u8string();
     ImGui::AlignTextToFramePadding();
     if (profileError) ImGui::TextColored(warning, "%s", profileStatus.c_str());
     else ImGui::TextDisabled("%s", profileStatus.empty() ? "Changes apply immediately to this editor." : profileStatus.c_str());
@@ -259,6 +260,23 @@ bool EditorShortcuts::drawSettings(bool& open) {
                     ImGui::TextColored(warning, "Already assigned to this command.");
                     valid = false;
                 } else inspect(ui.pending);
+            }
+            // Different priority levels may deliberately share a shortcut.
+            // Explain the shadowing so a user does not mistake it for a lost binding.
+            if (valid && !resetting && it->scope != ShortcutScope::Modal) {
+                for (const auto& other : commands) {
+                    if (other.scope == ShortcutScope::Modal || other.scope == it->scope ||
+                        std::find(other.bindings.begin(), other.bindings.end(), ui.pending) == other.bindings.end()) continue;
+                    auto viewportOnly = [](ShortcutScope s) {
+                        return s == ShortcutScope::Viewport || s == ShortcutScope::Sculpt || s == ShortcutScope::Tool;
+                    };
+                    if ((it->scope == ShortcutScope::Outliner && viewportOnly(other.scope)) ||
+                        (other.scope == ShortcutScope::Outliner && viewportOnly(it->scope))) continue;
+                    const auto& winner = it->scope > other.scope ? *it : other;
+                    ImGui::TextDisabled("Also used by %s (%s).", other.name.c_str(), scopeName(other.scope));
+                    ImGui::TextDisabled("%s takes priority in %s.", winner.name.c_str(),
+                                        winner.tool.empty() ? scopeName(winner.scope) : winner.tool.c_str());
+                }
             }
             if (!displaced.empty()) {
                 ImGui::TextColored(warning, "Reassigning removes conflicting shortcuts from");

@@ -41,9 +41,9 @@ namespace editor {
                         core::MaterialLibrary* materialLibrary,
                         ThumbnailCache* thumbnailCache,
                         EditorCamera* viewportCamera,
-                        const std::string& contentRoot);
+                        const std::string& contentRoot, bool useUserKeymap);
 
-        void render(const DirectX::XMMATRIX& view, const DirectX::XMMATRIX& projection);
+        void render(const DirectX::XMMATRIX& view, const DirectX::XMMATRIX& projection, EditorContext input);
 
         // Whatever else is steering the camera this frame -- the trace replay or the
         // headless route -- so the Camera Properties panel greys out instead of fighting
@@ -236,7 +236,7 @@ namespace editor {
         void openScene();
         void saveScene(bool forceDialog);
 
-        void routeShortcuts();
+        void routeShortcuts(EditorContext input);
 
         core::EngineContext* context = nullptr;
         EditorScene* scene = nullptr;
@@ -264,6 +264,9 @@ namespace editor {
         ViewportPanel  viewportPanel;
 
         EditorShortcuts keyboard;
+        std::filesystem::path keymapPath;
+        bool showEditorSettings = false;
+        EditorAction menuHistory = EditorAction::None;
 
         renderer::GridSettings grid;
 

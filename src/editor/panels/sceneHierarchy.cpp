@@ -166,11 +166,6 @@ namespace editor {
         drawEmptySpaceContextMenu();
 
         outlinerFocused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
-        if (outlinerFocused && scene->hasSelection() && renaming == entt::null &&
-            ImGui::IsKeyPressed(ImGuiKey_F2,  false)) {
-            beginRename(scene->selection());
-        }
-
         ImGui::End();
 
         if (pendingDestroy != entt::null) {
@@ -895,11 +890,11 @@ namespace editor {
 
         scene->select(node.entity);
 
-        if (ImGui::MenuItem("Rename", "F2")) {
+        if (ImGui::MenuItem("Rename", keys->labelFor(EditorAction::Rename))) {
             beginRename(node.entity);
         }
 
-        if (ImGui::MenuItem("Duplicate", "Ctrl+D")) {
+        if (ImGui::MenuItem("Duplicate", keys->labelFor(EditorAction::DuplicateSelection))) {
             duplicateWithUndo(node.entity);
         }
         if (ImGui::IsItemHovered()) {
@@ -908,7 +903,7 @@ namespace editor {
                               "be claiming nodes that already have a parent.");
         }
 
-        if (ImGui::MenuItem("Focus", "F")) {
+        if (ImGui::MenuItem("Focus", keys->labelFor(EditorAction::FocusSelection))) {
             focusRequested = true;
         }
 
@@ -953,7 +948,7 @@ namespace editor {
 
         ImGui::Separator();
 
-        if (ImGui::MenuItem("Delete", "Del")) {
+        if (ImGui::MenuItem("Delete", keys->labelFor(EditorAction::DeleteSelection))) {
             pendingDestroy = node.entity;
         }
         if (ImGui::IsItemHovered()) {
@@ -961,6 +956,10 @@ namespace editor {
         }
 
         ImGui::EndPopup();
+    }
+
+    void SceneHierarchy::renameSelection() {
+        if (scene->hasSelection() && renaming == entt::null) beginRename(scene->selection());
     }
 
     void SceneHierarchy::beginRename(entt::entity entity) {
@@ -1052,21 +1051,21 @@ namespace editor {
 
         scene->select(entity);
 
-        if (ImGui::MenuItem("Rename", "F2")) {
+        if (ImGui::MenuItem("Rename", keys->labelFor(EditorAction::Rename))) {
             beginRename(entity);
         }
 
-        if (ImGui::MenuItem("Duplicate")) {
+        if (ImGui::MenuItem("Duplicate", keys->labelFor(EditorAction::DuplicateSelection))) {
             duplicateWithUndo(entity);
         }
 
-        if (ImGui::MenuItem("Focus", "F")) {
+        if (ImGui::MenuItem("Focus", keys->labelFor(EditorAction::FocusSelection))) {
             focusRequested = true;
         }
 
         ImGui::Separator();
 
-        if (ImGui::MenuItem("Delete", "Del")) {
+        if (ImGui::MenuItem("Delete", keys->labelFor(EditorAction::DeleteSelection))) {
             pendingDestroy = entity;
         }
 

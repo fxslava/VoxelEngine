@@ -82,7 +82,7 @@ namespace editor {
                               core::MaterialLibrary* materialLibrary,
                               ThumbnailCache* thumbnailCache,
                               EditorCamera* viewportCamera,
-                              const std::string& contentRoot) {
+                              const std::string& contentRoot, bool useUserKeymap) {
         context = ctx;
         scene   = editorScene;
         undo    = undoHistory;
@@ -100,9 +100,17 @@ namespace editor {
         } else {
             assetBrowser.initialize(assetManager, materialLibrary, thumbnailCache, contentRoot);
         }
-        sceneHierarchy.initialize(editorScene, undoHistory, assetManager, materialLibrary, ctx,
+        // Scripted gesture tests always use the published defaults. They
+        // must never execute a user's remapped file commands or save a profile.
+        if (useUserKeymap) {
+            keymapPath = EditorShortcuts::userProfilePath();
+            std::error_code ec;
+            if ((std::filesystem::exists(keymapPath, ec) || ec) && !keyboard.loadProfile(keymapPath))
+                LOG_WARN("[Editor] {}", keyboard.profileMessage());
+        }
+        sceneHierarchy.initialize(keyboard, editorScene, undoHistory, assetManager, materialLibrary, ctx,
                                   thumbnailCache, viewportCamera);
-        viewportPanel.initialize(editorScene, undoHistory);
+        viewportPanel.initialize(keyboard, editorScene, undoHistory);
         cameraPanel.initialize(viewportCamera);
     }
 
@@ -221,7 +229,7 @@ namespace editor {
         colors[ImGuiCol_ModalWindowDimBg]     = ImVec4(0.0f, 0.0f, 0.0f, 0.55f);
     }
 
-    void EditorUI::render(const DirectX::XMMATRIX& view, const DirectX::XMMATRIX& projection) {
+    void EditorUI::render(const DirectX::XMMATRIX& view, const DirectX::XMMATRIX& projection, EditorContext input) {
         if (scene && scene->pollFileTask() && undo) undo->clear();
 #ifdef ENGINE_EDITOR
 
@@ -271,13 +279,14 @@ namespace editor {
         if (showMaterials)        drawMaterials();
         if (showBitstreamCache)   drawBitstreamCache();
         if (showCameraPanel)      cameraPanel.draw(&showCameraPanel);
-        if (showPickerPanel)      pickerPanel.draw(&showPickerPanel);
+        if (showPickerPanel)      pickerPanel.draw(&showPickerPanel, keyboard);
         toroidalPanel.render();
         toroidal2d.render();
         if (showProfiler)         profilerPanel.draw(&showProfiler);
         if (showDemoWindow)       ImGui::ShowDemoWindow(&showDemoWindow);
 
-        routeShortcuts();
+        input.captured = showEditorSettings && keyboard.drawSettings(showEditorSettings, keymapPath);
+        routeShortcuts(input);
     }
 
     void EditorUI::routeTraceRequests() {
@@ -320,10 +329,33 @@ namespace editor {
         }
     }
 
-    void EditorUI::routeShortcuts() {
-        keyboard.poll(viewportPanel.state().focused,
-                      sceneHierarchy.isOutlinerFocused(),
-                      currentMode == EditorMode::Edit);
+    void EditorUI::routeShortcuts(EditorContext input) {
+        const auto& view = viewportPanel.state();
+        input.viewport = view.focused && view.isVisible();
+        input.hovered = view.hovered;
+        input.outliner = showOutliner && sceneHierarchy.isOutlinerFocused();
+        input.editing = currentMode == EditorMode::Edit;
+        input.sculpt = viewportPanel.isSculptMode();
+        input.sculptAvailable = viewportPanel.canSculpt();
+        input.picking = viewportPanel.isPickMode();
+        if (!input.sculpt) input.tool = input.picking ? "Picker" : "";
+        input.hasSelection = scene && scene->hasSelection();
+        input.canUndo = undo && undo->canUndo();
+        input.canRedo = undo && undo->canRedo();
+        input.canPlay = !kProceduralEditor;
+        input.captured |= view.gizmoActive || (scene && scene->fileBusy());
+        keyboard.poll(input);
+        if (menuHistory != EditorAction::None) {
+            keyboard.invoke(menuHistory, input);
+            menuHistory = EditorAction::None;
+        }
+        if (keyboard.consume(EditorAction::Settings)) {
+            showEditorSettings = true;
+            ImGui::SetWindowFocus("Editor Settings");
+        }
+        if (keyboard.consume(EditorAction::Pick)) viewportPanel.pickAtPointer();
+        if (keyboard.consume(EditorAction::Activate)) viewportPanel.setSculptMode(true);
+        if (keyboard.consume(EditorAction::Rename)) sceneHierarchy.renameSelection();
 
         if (keyboard.consume(EditorAction::NewScene))    newScene();
         if (keyboard.consume(EditorAction::OpenScene))   openScene();
@@ -435,23 +467,21 @@ namespace editor {
 
         if (ImGui::BeginMenu("Edit")) {
             const bool editable = (currentMode == EditorMode::Edit);
-            const char* undoLabel = (undo && undo->undoName()) ? undo->undoName() : nullptr;
-            const char* redoLabel = (undo && undo->redoName()) ? undo->redoName() : nullptr;
-
-            const std::string undoText = undoLabel ? std::string("Undo ") + undoLabel : "Undo";
-            const std::string redoText = redoLabel ? std::string("Redo ") + redoLabel : "Redo";
-
-            if (ImGui::MenuItem(undoText.c_str(), keyboard.labelFor(EditorAction::Undo),
-                                false, editable && undo && undo->canUndo())) {
-                undo->undo();
-            }
-            if (ImGui::MenuItem(redoText.c_str(), keyboard.labelFor(EditorAction::Redo),
-                                false, editable && undo && undo->canRedo())) {
-                undo->redo();
-            }
-
+            const bool terrain = viewportPanel.isSculptMode();
+            const auto item = [&](EditorAction action, const char* label, const char* detail, bool available) {
+                std::string text = label;
+                if (terrain) text += " terrain edit";
+                else if (detail) text += std::string(" ") + detail;
+                if (ImGui::MenuItem(text.c_str(), keyboard.labelFor(action), false, editable && (terrain || available)))
+                    menuHistory = action;
+            };
+            item(EditorAction::Undo, "Undo", undo ? undo->undoName() : nullptr, undo && undo->canUndo());
+            item(EditorAction::Redo, "Redo", undo ? undo->redoName() : nullptr, undo && undo->canRedo());
             ImGui::Separator();
-            ImGui::MenuItem("Preferences...", nullptr, false, false);
+            if (ImGui::MenuItem("Editor Settings...", keyboard.labelFor(EditorAction::Settings), showEditorSettings)) {
+                showEditorSettings = true;
+                ImGui::SetWindowFocus("Editor Settings");
+            }
             ImGui::EndMenu();
         }
 
@@ -489,7 +519,7 @@ namespace editor {
                 ImGui::TextUnformatted("DX12 Compute  /  Procedural editing");
                 ImGui::Separator();
                 ImGui::TextUnformatted("Right drag to look. Hold right and use WASD, Q/E to fly.");
-                ImGui::TextUnformatted("Select a shape in World Outliner. F frames the selection.");
+                ImGui::Text("Frame selection    %s", keyboard.labelFor(EditorAction::FocusSelection));
                 ImGui::TextUnformatted("Use + Add for a new layer or click an empty operator slot.");
                 ImGui::TextUnformatted("Change the layer blend in Details to add or subtract a shape.");
                 ImGui::Separator();
@@ -519,10 +549,13 @@ namespace editor {
 
         if (visible) {
             if (ImGui::Button("New")) newScene();
+            ImGui::SetItemTooltip("New scene    %s", keyboard.labelFor(EditorAction::NewScene));
             ImGui::SameLine();
             if (ImGui::Button("Open")) openScene();
+            ImGui::SetItemTooltip("Open scene    %s", keyboard.labelFor(EditorAction::OpenScene));
             ImGui::SameLine();
             if (ImGui::Button("Save")) saveScene( false);
+            ImGui::SetItemTooltip("Save scene    %s", keyboard.labelFor(EditorAction::SaveScene));
 
             ImGui::SameLine();
             ImGui::TextDisabled("|");
@@ -562,9 +595,9 @@ namespace editor {
             ImGui::PopStyleColor(2);
 
             if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip(playing
+                ImGui::SetTooltip("%s    %s", playing
                     ? "Stop the simulation and restore the scene as authored"
-                    : "Run physics from the current scene state");
+                    : "Run physics from the current scene state", keyboard.labelFor(EditorAction::TogglePlay));
             }
 
             if (playing) {
@@ -3201,7 +3234,7 @@ void EditorUI::drawVoxelizeConfirm() {
     ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.32f, 1.0f), "This cannot be undone by re-authoring.");
     ImGui::TextWrapped(
         "The layer's primitives are destroyed once every page has migrated, and "
-        "density cannot be turned back into an expression. Ctrl+Z restores them. "
+        "density cannot be turned back into an expression. Undo restores them. "
         "The migration runs over several seconds while the editor keeps drawing. "
         "The picture does not change while it does: the density being written is "
         "exactly what the CSG was already producing.");

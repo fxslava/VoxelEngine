@@ -1,0 +1,415 @@
+#include "editor/input/editorShortcuts.h"
+#include "editor/sculptPalette.h"
+#include <gtest/gtest.h>
+#include <fstream>
+#include <imgui_internal.h>
+#include <set>
+#include <windows.h>
+
+namespace editor {
+namespace {
+using A = EditorAction;
+using S = ShortcutScope;
+using K = ImGuiKeyChord;
+constexpr int ctrl = ImGuiMod_Ctrl, shift = ImGuiMod_Shift;
+
+class Shortcuts : public testing::Test {
+protected:
+    EditorShortcuts keys;
+    EditorContext c;
+    SculptPalette palette;
+    const std::filesystem::path file = std::filesystem::path("keymap-test-" + std::to_string(GetCurrentProcessId()) + ".json");
+
+    void SetUp() override { c.sculpt = c.viewport = c.hovered = true; }
+    void TearDown() override { std::filesystem::remove(file); }
+    size_t index(A a) const {
+        for (size_t i = 0; i < keys.table().size(); ++i)
+            if (keys.table()[i].action == a) return i;
+        throw std::logic_error("Missing built-in command");
+    }
+    void press(K key, float wheel = 0) {
+        InputFrame f;
+        f.modifiers = key & ImGuiMod_Mask_;
+        f.pressed.push_back(key);
+        f.down.push_back(ImGuiKey(key & ~ImGuiMod_Mask_));
+        f.wheel = wheel;
+        keys.dispatch(f, c);
+    }
+    void change(K key, float wheel = 0) {
+        press(key, wheel);
+        palette.handleCommands(keys);
+    }
+};
+
+TEST_F(Shortcuts, CompleteRegistryAndUnambiguousDefaults) {
+    std::set<std::string> ids;
+    std::set<A> actions;
+    for (auto& cmd : keys.table()) {
+        EXPECT_TRUE(ids.insert(cmd.id).second);
+        EXPECT_TRUE(actions.insert(cmd.action).second);
+        EXPECT_TRUE(cmd.available && cmd.execute);
+        EXPECT_FALSE(cmd.name.empty());
+        EXPECT_FALSE(cmd.category.empty());
+        for (auto chord : cmd.bindings) {
+            EXPECT_TRUE(keys.conflicts(index(cmd.action), chord).empty()) << cmd.id;
+            EXPECT_EQ(keys.parseLabel(keys.label(chord)), chord);
+        }
+    }
+    EXPECT_EQ(actions.size(), size_t(A::Count) - 1);
+    for (int k = ImGuiKey_Tab; k <= ImGuiKey_MouseWheelY; ++k)
+        if (keys.validChord(k)) EXPECT_EQ(keys.parseLabel(keys.label(ctrl | shift | k)), ctrl | shift | k);
+}
+
+TEST_F(Shortcuts, ViewportFocusCaptureAndContextPriority) {
+    c.viewport = false;
+    press(ImGuiKey_B);
+    EXPECT_FALSE(keys.consume(A::Activate));
+    c.outliner = true;
+    press(ImGuiKey_F);
+    EXPECT_TRUE(keys.consume(A::FocusSelection));
+    EXPECT_FALSE(keys.consume(A::FocusSelection));
+    c.viewport = true;
+    c.outliner = false;
+    c.navigating = true;
+    press(ImGuiKey_F);
+    EXPECT_EQ(keys.modal(), A::None);
+    c.navigating = false;
+    c.captured = true;
+    press(ctrl | ImGuiKey_Z);
+    EXPECT_FALSE(keys.consume(A::Undo));
+    c.captured = false;
+    c.busy = true;
+    press(ImGuiKey_F);
+    EXPECT_FALSE(keys.consume(A::FocusSelection));
+    EXPECT_EQ(keys.modal(), A::None);
+    c.busy = false;
+    press(ImGuiKey_F);
+    EXPECT_FALSE(keys.consume(A::FocusSelection));
+    EXPECT_EQ(keys.modal(), A::AdjustRadius);
+    press(ctrl | ImGuiKey_Z);
+    EXPECT_FALSE(keys.consume(A::Undo));
+    press(ImGuiKey_Escape);
+    EXPECT_TRUE(keys.consume(A::CancelModal));
+    EXPECT_FALSE(keys.consume(A::ClearSelection));
+    EXPECT_FALSE(keys.consume(A::Cancel));
+}
+
+TEST_F(Shortcuts, ToolPriorityReleaseAndContinuousLifecycle) {
+    int calls = 0;
+    Command tool{"Test.Release", "Release", "Testing", S::Tool, Interaction::Release,
+                 {ImGuiKey_F}, {}, [](const EditorContext& ctx){ return !ctx.busy; },
+                 [&](float){ ++calls; }, "Sculpt.Raise"};
+    ASSERT_TRUE(keys.registerCommand(tool));
+    EXPECT_FALSE(keys.registerCommand(tool));
+    c.tool = "Sculpt.Raise";
+    press(ImGuiKey_F);
+    EXPECT_EQ(keys.modal(), A::None);
+    EXPECT_EQ(calls, 0);
+    keys.dispatch({}, c);
+    EXPECT_EQ(calls, 1);
+    press(ImGuiKey_F);
+    c.focusLost = true;
+    keys.dispatch({}, c);
+    EXPECT_EQ(calls, 1);
+    c.focusLost = false;
+    tool.id = "Test.Continuous";
+    tool.interaction = Interaction::Continuous;
+    tool.tool = c.tool = "Sculpt.Add";
+    ASSERT_TRUE(keys.registerCommand(tool));
+    press(ImGuiKey_F);
+    InputFrame held;
+    held.down = {ImGuiKey_F};
+    keys.dispatch(held, c);
+    EXPECT_EQ(calls, 3);
+    c.captured = true;
+    keys.dispatch(held, c);
+    c.captured = false;
+    keys.dispatch(held, c);
+    EXPECT_EQ(calls, 3);
+}
+
+TEST_F(Shortcuts, ModalFineControlAndRollback) {
+    auto& dab = palette.brush;
+    BrushAdjustment edit;
+    press(ImGuiKey_F);
+    edit.begin(keys.modal(), dab, false);
+    InputFrame move;
+    move.movement = 96;
+    keys.dispatch(move, c);
+    edit.move(keys.modalDelta());
+    EXPECT_FLOAT_EQ(dab.radius, 10.f);
+    move.modifiers = shift;
+    keys.dispatch(move, c);
+    EXPECT_FLOAT_EQ(keys.modalDelta(), 9.6f);
+    edit.move(keys.modalDelta());
+    c.focusLost = true;
+    keys.dispatch(move, c);
+    ASSERT_TRUE(keys.consume(A::CancelModal));
+    edit.finish(false);
+    EXPECT_FLOAT_EQ(dab.radius, 5.f);
+    c.focusLost = false;
+    press(ctrl | ImGuiKey_F);
+    edit.begin(keys.modal(), dab, true);
+    edit.move(200);
+    EXPECT_FLOAT_EQ(dab.hardness, 1.f);
+    press(ctrl | ImGuiKey_MouseRight);
+    EXPECT_TRUE(keys.blocksNavigation());
+    ASSERT_TRUE(keys.consume(A::CancelModal));
+    edit.finish(false);
+    EXPECT_FLOAT_EQ(dab.hardness, .25f);
+    press(shift | ImGuiKey_F);
+    edit.begin(keys.modal(), dab, false);
+    edit.move(96);
+    press(shift | ImGuiKey_MouseLeft);
+    EXPECT_FALSE(keys.strokeDown());
+    ASSERT_TRUE(keys.consume(A::ConfirmModal));
+    edit.finish(true);
+    EXPECT_FLOAT_EQ(dab.strength, 2.f);
+    press(ImGuiKey_F);
+    press(ImGuiKey_Enter);
+    EXPECT_TRUE(keys.consume(A::ConfirmModal));
+}
+
+TEST_F(Shortcuts, BrushSlotsModesWheelAndRepeat) {
+    EXPECT_TRUE(palette.normalLocked());
+    change(ImGuiKey_N);
+    EXPECT_FALSE(palette.normalLocked());
+    change(shift | ImGuiKey_N);
+    EXPECT_STREQ(palette.normalModeName(), "View direction");
+    change(ImGuiKey_Comma);
+    EXPECT_EQ(palette.toolId(), "Sculpt.Stamp");
+    change(ImGuiKey_Period);
+    EXPECT_EQ(palette.toolId(), "Sculpt.Raise");
+    change(ImGuiKey_5);
+    EXPECT_EQ(palette.toolId(), "Sculpt.Level");
+    change(ImGuiKey_Tab);
+    change(ImGuiKey_5);
+    EXPECT_EQ(palette.toolId(), "Sculpt.Inflate");
+    change(ctrl | ImGuiKey_MouseWheelY, 2);
+    EXPECT_TRUE(keys.wheelConsumed());
+    EXPECT_GT(palette.brush.radius, 5);
+    change(shift | ImGuiKey_MouseWheelY, -1);
+    EXPECT_LT(palette.brush.strength, 1);
+    change(ImGuiKey_MouseWheelY, 2);
+    EXPECT_FALSE(keys.wheelConsumed());
+    InputFrame repeat;
+    repeat.repeated = {ImGuiKey_RightBracket, ImGuiKey_Tab};
+    keys.dispatch(repeat, c);
+    EXPECT_TRUE(keys.consume(A::IncreaseRadius));
+    EXPECT_FALSE(keys.consume(A::ToggleRepresentation));
+    change(ImGuiKey_Tab);
+    EXPECT_EQ(palette.toolId(), "Sculpt.Level");
+    EXPECT_FLOAT_EQ(palette.brush.radius, 5);
+}
+
+TEST_F(Shortcuts, StrokeOwnershipAndFocusLoss) {
+    press(ctrl | ImGuiKey_MouseLeft);
+    ASSERT_TRUE(keys.consume(A::Invert));
+    EXPECT_TRUE(keys.active(A::Invert));
+    InputFrame held;
+    held.down = {ImGuiKey_MouseLeft};
+    held.modifiers = shift;
+    c.busy = true;
+    keys.dispatch(held, c);
+    EXPECT_TRUE(keys.active(A::TemporarySmooth));
+    EXPECT_FALSE(keys.active(A::Invert));
+    EXPECT_FALSE(keys.consume(A::TemporarySmooth));
+    c.viewport = false;
+    keys.dispatch(held, c);
+    ASSERT_TRUE(keys.consume(A::Cancel));
+    EXPECT_FALSE(keys.strokeDown());
+    c.viewport = true;
+    c.busy = false;
+    keys.dispatch(held, c);
+    EXPECT_FALSE(keys.active(A::TemporarySmooth));
+    EXPECT_FALSE(keys.strokeDown());
+    ASSERT_TRUE(keys.assign(index(A::Invert), ImGuiKey_MouseX1, 0));
+    press(ctrl | ImGuiKey_MouseLeft);
+    EXPECT_FALSE(keys.strokeDown());
+    press(ImGuiKey_MouseX1);
+    EXPECT_TRUE(keys.active(A::Invert));
+    press(ImGuiKey_Escape);
+    EXPECT_TRUE(keys.consume(A::Cancel));
+    EXPECT_FALSE(keys.strokeDown());
+}
+
+TEST_F(Shortcuts, RemapAndReassignWithoutBreakingModalExit) {
+    auto radius = index(A::AdjustRadius);
+    EXPECT_FALSE(keys.assign(radius, ImGuiKey_MouseRight));
+    EXPECT_FALSE(keys.assign(radius, ImGuiKey_N));
+    ASSERT_TRUE(keys.assign(radius, ImGuiKey_N, 0, true));
+    EXPECT_STREQ(keys.labelFor(A::ToggleNormalLock), "");
+    EXPECT_STREQ(keys.labelFor(A::AdjustRadius), "N");
+    press(ImGuiKey_N);
+    EXPECT_EQ(keys.modal(), A::AdjustRadius);
+    keys.clear();
+    auto confirm = index(A::ConfirmModal);
+    ASSERT_TRUE(keys.assign(confirm, ImGuiKey_Escape, -1, true));
+    EXPECT_FALSE(keys.assign(confirm, ImGuiKey_MouseRight, -1, true));
+    EXPECT_TRUE(keys.assign(index(A::Redo), ctrl | ImGuiKey_R));
+    for (K chord : {ctrl | ImGuiKey_Y, ctrl | shift | ImGuiKey_Z, ctrl | ImGuiKey_R}) {
+        press(chord);
+        EXPECT_TRUE(keys.consume(A::Redo));
+    }
+}
+
+TEST_F(Shortcuts, VersionedMigrationAndTransactionalImport) {
+    std::ofstream(file) << R"({"version":1,"bindings":{"Sculpt.AdjustRadius":["N","Alt+R"],"Editor.Redo":[]}})";
+    ASSERT_TRUE(keys.loadProfile(file)) << keys.profileMessage();
+    EXPECT_STREQ(keys.labelFor(A::ToggleNormalLock), "");
+    EXPECT_STREQ(keys.labelFor(A::Redo), "");
+    EXPECT_STREQ(keys.labelFor(A::CycleNormalMode), "Shift+N");
+    ASSERT_TRUE(keys.saveProfile(file));
+    EditorShortcuts second;
+    ASSERT_TRUE(second.loadProfile(file)) << second.profileMessage();
+    EXPECT_STREQ(second.labelFor(A::AdjustRadius), "N / Alt+R");
+    EXPECT_STREQ(second.labelFor(A::Redo), "");
+    for (auto bad : {R"({"version":2,"bindings":{}})", R"({"version":1,"bindings":{"Modal.Cancel":[]}})",
+                     R"({"version":1,"bindings":{"Editor.Redo":["Ctrl+Z"],"Editor.Undo":["Ctrl+Z"]}})",
+                     R"({"version":1,"bindings":{"Editor.Undo":["bad"]}})",
+                     R"({"version":1,"bindings":{"Editor.Undo":[],"Editor.Undo":[]}})", "{"}) {
+        std::ofstream(file) << bad;
+        EXPECT_FALSE(second.loadProfile(file));
+        EXPECT_STREQ(second.labelFor(A::AdjustRadius), "N / Alt+R");
+    }
+}
+
+TEST_F(Shortcuts, SharedBackendContract) {
+    EditorShortcuts native;
+    EditorShortcuts cuda;
+    for (auto chord : std::vector<K>{ImGuiKey_B, ImGuiKey_Tab, ImGuiKey_8, ImGuiKey_N,
+                                     ctrl | ImGuiKey_Z, ctrl | shift | ImGuiKey_Z, ImGuiKey_F, ImGuiKey_Escape}) {
+        InputFrame input;
+        input.pressed = {chord};
+        c.canPlay = false;
+        native.dispatch(input, c);
+        c.canPlay = true;
+        cuda.dispatch(input, c);
+        for (const auto& cmd : keys.table()) {
+            EXPECT_EQ(native.isTriggered(cmd.action), cuda.isTriggered(cmd.action)) << cmd.id;
+            EXPECT_STREQ(native.labelFor(cmd.action), cuda.labelFor(cmd.action));
+        }
+    }
+    c.canPlay = false;
+    EXPECT_FALSE(native.invoke(A::TogglePlay, c));
+}
+TEST_F(Shortcuts, NewToolCanOwnAndCancelItsOwnModal) {
+    float distance = 0;
+    bool cancelled = false;
+    Command tool{"Test.Drag", "Drag", "Testing", S::Tool, Interaction::Modal, {ImGuiKey_D}, {},
+                 [](const EditorContext&){ return true; }, [](float){}, "Paint"};
+    tool.move = [&](float dx) { distance += dx; };
+    tool.finish = [&](bool commit) { cancelled = !commit; };
+    ASSERT_TRUE(keys.registerCommand(tool));
+    c.sculpt = false;
+    c.tool = "Paint";
+    press(ImGuiKey_D);
+    EXPECT_TRUE(keys.modalActive());
+    InputFrame move;
+    move.movement = 12;
+    keys.dispatch(move, c);
+    EXPECT_EQ(distance, 12.f);
+    c.tool = "Transform";
+    keys.dispatch(move, c);
+    EXPECT_TRUE(cancelled);
+    EXPECT_EQ(distance, 12.f);
+}
+
+TEST_F(Shortcuts, RealSettingsCapturePersistsAndSuppressesEditorCommands) {
+    struct UI {
+        UI() { ImGui::CreateContext(); }
+        ~UI() { ImGui::DestroyContext(); }
+    } ui;
+    auto& io = ImGui::GetIO();
+    io.DisplaySize = {1200, 900};
+    io.IniFilename = nullptr;
+    io.Fonts->Build();
+    bool open = true;
+    auto frame = [&] {
+        ImGui::NewFrame();
+        c.captured = keys.drawSettings(open, file);
+        keys.poll(c);
+        ImGui::Render();
+    };
+    auto click = [&](float x, float y) {
+        io.AddMousePosEvent(x, y);
+        frame();
+        io.AddMouseButtonEvent(0, true);
+        frame();
+        io.AddMouseButtonEvent(0, false);
+        frame();
+        frame();
+    };
+    frame();
+    frame();
+    ASSERT_EQ(GImGui->Tables.GetAliveCount(), 1);
+    auto* table = GImGui->Tables.GetByIndex(0);
+    // Click the first binding in the actual table, then capture B, which
+    // normally activates Sculpt. Capture must own the key exclusively.
+    click(table->Columns[2].WorkMinX + 9, table->OuterRect.Min.y + 38);
+    auto* dialog = ImGui::FindWindowByName("Edit shortcut");
+    ASSERT_TRUE(dialog && dialog->WasActive);
+    io.AddKeyEvent(ImGuiKey_B, true);
+    frame();
+    EXPECT_FALSE(keys.consume(A::Activate));
+    EXPECT_TRUE(c.captured);
+    io.AddKeyEvent(ImGuiKey_B, false);
+    frame();
+    frame();
+    click(dialog->Pos.x + 19, dialog->Pos.y + dialog->Size.y - 17);
+    EXPECT_STREQ(keys.labelFor(A::NewScene), "B");
+    EditorShortcuts reopened;
+    ASSERT_TRUE(reopened.loadProfile(file)) << reopened.profileMessage();
+    EXPECT_STREQ(reopened.labelFor(A::NewScene), "B");
+    c.captured = c.viewport = c.hovered = false;
+    press(ImGuiKey_B);
+    EXPECT_TRUE(keys.consume(A::NewScene));
+}
+TEST_F(Shortcuts, ImGuiImageDragSurvivesWindowCaptureAndLosesFocusCleanly) {
+    struct UI {
+        UI() { ImGui::CreateContext(); }
+        ~UI() { ImGui::DestroyContext(); }
+    } ui;
+    auto& io = ImGui::GetIO();
+    io.DisplaySize = {800, 600};
+    io.IniFilename = nullptr;
+    io.Fonts->Build();
+    auto frame = [&] {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos({0, 0});
+        ImGui::SetNextWindowSize({540, 440});
+        ImGui::Begin("Viewport", nullptr, ImGuiWindowFlags_NoMove);
+        ImGui::Dummy({490, 355});
+        c.hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_NoNavOverride);
+        c.viewport = ImGui::IsWindowFocused();
+        ImGui::End();
+        keys.poll(c);
+        ImGui::Render();
+    };
+    io.AddMousePosEvent(210, 160);
+    frame();
+    frame();
+    io.AddMouseButtonEvent(0, true);
+    frame();
+    ASSERT_TRUE(keys.consume(A::Stroke));
+    c.busy = true;
+    for (int i = 0; i < 10; ++i) {
+        frame();
+        EXPECT_TRUE(keys.strokeDown());
+        EXPECT_FALSE(keys.consume(A::Cancel));
+    }
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    frame();
+    EXPECT_TRUE(keys.active(A::Invert));
+    io.AddFocusEvent(false);
+    frame();
+    EXPECT_TRUE(keys.consume(A::Cancel));
+    EXPECT_FALSE(keys.strokeDown());
+    io.AddFocusEvent(true);
+    frame();
+    EXPECT_FALSE(keys.active(A::Invert));
+    EXPECT_FALSE(io.KeyCtrl);
+    EXPECT_FALSE(keys.strokeDown());
+}
+}
+}

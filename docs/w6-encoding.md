@@ -19,3 +19,5 @@ Quality is measured after rereading the FP16 file. Interpolate the encoded color
 | 7 | 69,696 | 4.797 | 32.03 | 62.9% | 84.8% |
 
 Select LOD5 for the showcase. LOD7 saves 93.5% of node bytes but loses more of the rare summit. quality.json contains all metrics and hashes. The weights preview uses false colors from green through warm sediment to blue. Parameters maps roughness, veins and relief to RGB. Biomes maps veins, vegetation and snow to RGB. Normal maps XYZ to RGB. Reconstruction is bilinear linear-light base color.
+
+The provider applies the palette once more when it fills FP16 pages. It mixes 32% of the weighted linear palette with 68% of RGB channels 8–10. The encoder's provider metrics and reconstruction images include this final FP16 conversion. Across LOD5, 6 and 7 respectively this gives 32.77, 32.40 and 31.99 dB PSNR. Summit recall drops to 76.0%, 69.4% and 53.8%. Keep this limitation visible when comparing the unmodified node data in the table with the actual decoder inputs.

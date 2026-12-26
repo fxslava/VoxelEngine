@@ -165,7 +165,8 @@ def main(assets,palette_path,out):
     encoded = b"W6F1"+pal.tobytes()
     for i, block in enumerate(accum):
         encoded += encode(block,pal,height,i+5).tobytes()
-    path.write_bytes(encoded)
+    if not path.exists() or path.read_bytes()!=encoded:
+        path.write_bytes(encoded)
     print("Encoded",path,len(encoded),flush=True)
     report.update(bytes=len(encoded),sha256=hashlib.sha256(encoded).hexdigest())
     with path.open("rb") as f:
@@ -178,8 +179,15 @@ def main(assets,palette_path,out):
                     and np.max(abs(np.linalg.norm(field[:,:,16:19],axis=2)-1))<.001
                     and not field[:,:,21:].any() and np.max(field[:,:,7])>.1):
                 raise ValueError("Invalid latent data")
+            names = ("maeRGB8","psnrDB","summitMAE8","summitRecall","summitPrecision")
+            measurement = dict(zip(names,quality(rgb,field,2<<lod)))
+            # Mirror Atlas::vectorAt's palette mixing and FP16 requantization.
+            mixture = np.zeros_like(field[:,:,8:11])
+            for i in range(8):
+                mixture += field[:,:,i:i+1]*pal[i]
+            field[:,:,8:11] = (.32*mixture+.68*field[:,:,8:11]).astype("<f2")
+            measurement["provider"] = dict(zip(names,quality(rgb,field,2<<lod)))
             preview(out,field,lod)
-            measurement=dict(zip(("maeRGB8","psnrDB","summitMAE8","summitRecall","summitPrecision"),quality(rgb,field,2<<lod)))
             measurement.update(nodes=n*n,bytes=n*n*64,samples=SIDE*SIDE,
                                maxSummitWeight=float(field[:,:,7].max()))
             report["levels"][lod]=measurement

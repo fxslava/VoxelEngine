@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$Destination = 'artifacts/ISOLITH/Wave4',
-    [string]$Example
+    [string]$Example,
+    [string]$Mountain
 )
 $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path -Parent $PSScriptRoot)
@@ -63,6 +64,20 @@ try {
             $launch[2]='EditorApp.exe --backend auto --scene assets/scenes/Canyon.scene --initial-camera 0 556 -48 0.55 54 --show-sculpt %*'
             $launch | Set-Content "$dest/LaunchCanyon.cmd" -Encoding ascii
         }
+        if ($Mountain) {
+            $path = (Resolve-Path -LiteralPath $Mountain).Path
+            $doc = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+            $snap = $doc.voxelSnapshot
+            if ($snap.id -notmatch '^[0-9a-f]{16}$' -or $doc.entities.Count -or
+                @($snap.files.PSObject.Properties.Name).Count -ne 1 -or !$snap.files.'terrain.vta') {
+                throw 'Expected a virtual-only Mountain scene'
+            }
+            $files['assets/scenes/MountainVirtual.scene'] = $path
+            $files["assets/scenes/MountainVirtual.layers/$($snap.id)/terrain.vta"] =
+                [IO.Path]::ChangeExtension($path, 'layers') + "/$($snap.id)/terrain.vta"
+            $launch[2]='EditorApp.exe --backend auto --scene assets/scenes/MountainVirtual.scene --initial-camera 0 240 -800 0.35 840 --show-sculpt %*'
+            $launch | Set-Content "$dest/LaunchMountain.cmd" -Encoding ascii
+        }
         $hashes=[ordered]@{}
         foreach ($name in $files.Keys) {
             $target=Join-Path $dest $name
@@ -70,6 +85,9 @@ try {
             Copy-Item -LiteralPath $files[$name] -Destination $target
             $hashes[$name]=(Get-FileHash -LiteralPath $target).Hash
             if ($hashes[$name] -ne (Get-FileHash -LiteralPath $files[$name]).Hash) { throw "Copy failed for $name" }
+        }
+        foreach ($cmd in Get-ChildItem -LiteralPath $dest -Filter 'Launch*.cmd') {
+            $hashes[$cmd.Name]=(Get-FileHash -LiteralPath $cmd.FullName).Hash
         }
         [ordered]@{ revision=(git rev-parse HEAD); cuda=$flag; configuration='Release'; sha256=$hashes } |
             ConvertTo-Json -Depth 4 | Set-Content "$dest/config/wave4.json" -Encoding utf8

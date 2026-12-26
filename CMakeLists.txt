@@ -240,7 +240,10 @@ add_executable(EditorShortcutTests
     src/editor/input/editorInput.cpp
     src/editor/input/shortcutProfiles.cpp
     src/editor/input/shortcutSettings.cpp
-    src/editor/sculptPalette.cpp)
+    src/editor/sculptPalette.cpp
+    src/editor/brushAlphas.cpp
+    src/editor/brushPresets.cpp
+    tests/suites/test_brush_alphas.cpp)
 target_include_directories(EditorShortcutTests PRIVATE src)
 target_compile_definitions(EditorShortcutTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(EditorShortcutTests PRIVATE GTest::gtest_main imgui_core_vendor nlohmann_json::nlohmann_json)

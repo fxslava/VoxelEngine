@@ -71,6 +71,7 @@ EditorShortcuts::EditorShortcuts() {
         add(A(int(A::SelectBrush1) + i), "Sculpt.SelectBrush." + n, "Select brush " + n,
             "Sculpt", S::Sculpt, {ImGuiKey_1 + i});
     }
+    add(A::SelectBrush9, "Sculpt.ClayBuild", "Clay Build (Voxel)", "Sculpt", S::Sculpt, {ImGuiKey_9});
     add(A::PreviousBrush, "Sculpt.PreviousBrush", "Previous brush", "Sculpt", S::Sculpt, {ImGuiKey_Comma});
     add(A::NextBrush, "Sculpt.NextBrush", "Next brush", "Sculpt", S::Sculpt, {ImGuiKey_Period});
     add(A::AdjustRadius, "Sculpt.AdjustRadius", "Adjust radius", "Sculpt", S::Sculpt, {ImGuiKey_F}, I::Modal);
@@ -83,7 +84,7 @@ EditorShortcuts::EditorShortcuts() {
     add(A::WheelRadius, "Sculpt.WheelRadius", "Step radius", "Sculpt", S::Sculpt, {ctrl | ImGuiKey_MouseWheelY});
     add(A::WheelStrength, "Sculpt.WheelStrength", "Step strength", "Sculpt", S::Sculpt, {shift | ImGuiKey_MouseWheelY});
     add(A::Stroke, "Sculpt.Stroke", "Apply brush", "Sculpt", S::Sculpt, {ImGuiKey_MouseLeft}, I::Continuous);
-    add(A::Invert, "Sculpt.Invert", "Invert brush", "Sculpt", S::Sculpt, {ctrl | ImGuiKey_MouseLeft}, I::Temporary);
+    add(A::Invert, "Sculpt.Invert", "Invert brush", "Sculpt", S::Sculpt, {ctrl | ImGuiKey_MouseLeft, ImGuiMod_Alt | ImGuiKey_MouseLeft}, I::Temporary);
     add(A::TemporarySmooth, "Sculpt.TemporarySmooth", "Temporary smooth", "Sculpt", S::Sculpt, {shift | ImGuiKey_MouseLeft}, I::Temporary);
     add(A::ToggleRepresentation, "Sculpt.ToggleRepresentation", "Heightfield or voxel", "Sculpt", S::Sculpt, {ImGuiKey_Tab}, I::Toggle);
     add(A::ToggleNormalLock, "Sculpt.ToggleNormalLock", "Lock normal", "Sculpt", S::Sculpt, {ImGuiKey_N}, I::Toggle);

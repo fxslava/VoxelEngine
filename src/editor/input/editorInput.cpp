@@ -87,6 +87,7 @@ bool CommandRegistry::canBind(const Command& cmd, Key chord) {
     if (!validChord(chord) || chord == (ImGuiMod_Alt | ImGuiKey_F4)) return false;
     const auto k = chord & ~ImGuiMod_Mask_;
     if (cmd.scope == S::Modal) return !(chord & ImGuiMod_Mask_) && k != ImGuiKey_MouseWheelY;
+    if (cmd.action == EditorAction::Invert && chord == (ImGuiMod_Alt | ImGuiKey_MouseLeft)) return true;
     if (k == ImGuiKey_MouseRight || k == ImGuiKey_MouseMiddle ||
         (k >= ImGuiKey_MouseLeft && (chord & ImGuiMod_Alt))) return false;
     if (k >= ImGuiKey_MouseLeft && cmd.scope == S::Outliner) return false;

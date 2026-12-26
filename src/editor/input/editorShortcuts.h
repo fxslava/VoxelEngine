@@ -13,7 +13,7 @@ enum class EditorAction {
     DeleteSelection, DuplicateSelection, Rename, FocusSelection, ClearSelection,
     GizmoTranslate, GizmoRotate, GizmoScale, ToggleGizmoSpace, ToggleSnap, TogglePlay,
     Activate, SelectBrush1, SelectBrush2, SelectBrush3, SelectBrush4, SelectBrush5,
-    SelectBrush6, SelectBrush7, SelectBrush8, PreviousBrush, NextBrush,
+    SelectBrush6, SelectBrush7, SelectBrush8, SelectBrush9, PreviousBrush, NextBrush,
     AdjustRadius, AdjustStrength, AdjustHardness, IncreaseRadius, DecreaseRadius,
     IncreaseStrength, DecreaseStrength, WheelRadius, WheelStrength, Stroke, Invert,
     TemporarySmooth, ToggleRepresentation, ToggleNormalLock, CycleNormalMode, Cancel,

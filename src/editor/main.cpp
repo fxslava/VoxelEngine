@@ -175,6 +175,23 @@ namespace {
                 options.sculptStart=static_cast<uint32_t>(tick);
                 continue;
             }
+            if (wcscmp(argv[i], L"--exercise-clay") == 0) {
+                if (i+2>=argc) throw std::invalid_argument("Expected alpha index and radius");
+                wchar_t* end=nullptr;
+                const auto index=std::wcstol(argv[++i],&end,10);
+                if (*end || index<0 || index>9) throw std::invalid_argument("Expected built-in alpha 0..9");
+                options.clayAlpha=int(index);
+                options.clayRadius=std::wcstof(argv[++i],&end);
+                if (*end || !(options.clayRadius>=.05f && options.clayRadius<=500))
+                    throw std::invalid_argument("Expected radius between 0.05 and 500 metres");
+                options.exerciseSculpt=options.showSculpt=true;
+                options.liveSculpt="voxel";
+                continue;
+            }
+            if (wcscmp(argv[i], L"--clay-cut") == 0) {
+                options.clayCut=true;
+                continue;
+            }
             if (wcscmp(argv[i], L"--stationary-sculpt") == 0) {
                 options.stationarySculpt=true;
                 continue;

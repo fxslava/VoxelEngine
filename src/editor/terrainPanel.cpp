@@ -1,6 +1,9 @@
 #include "editor/terrainPanel.h"
 #include "editor/sculptPalette.h"
+#include "editor/brushAlphas.h"
+#include <fstream>
 #include "compute/svo/terrainTiming.h"
+#include "compute/svo/brushInfluence.h"
 #include "editor/editorCamera.h"
 #include "editor/editorScene.h"
 #include "editor/fileDialog.h"
@@ -54,7 +57,7 @@ namespace {
     // private readbacks for this captured revision. One worker uses the
     // callback at a time; a new scene or edit drops the entire snapshot.
     enum class SampleScope { Visible, StrokeBase };
-    TerrainSampler cached(TerrainSampler sample,const SceneEdits& source,SampleScope scope=SampleScope::Visible) {
+    TerrainSampler cached(TerrainSampler sample,const SceneEdits& source,SampleScope scope=SampleScope::Visible,bool clay=false) {
         if(!sample) return {};
         struct Brick {
             VoxelChunkKey key{};
@@ -66,7 +69,7 @@ namespace {
             std::array<Brick,64> bricks{};
         };
         return [sample=std::move(sample),source,version=source->generation(),atlas=source->terrain().generation(),
-                scope,cache=std::make_shared<Cache>()](VoxelChunkKey key,uint8_t* out) {
+                scope,clay,cache=std::make_shared<Cache>()](VoxelChunkKey key,uint8_t* out) {
             auto current=[&] { return version==source->generation() && atlas==source->terrain().generation(); };
             if(!current()) return false;
             auto* slot=&cache->bricks[0];
@@ -74,7 +77,10 @@ namespace {
             // drop stale private bricks even though the stroke is uncommitted.
             auto stamp=[&] { return scope==SampleScope::StrokeBase ? uint64_t{} : source->terrain().revision(key); };
             const auto revision=stamp();
-            for(auto& brick:cache->bricks) {
+            // Reclaim half the picking window for Clay carry. Keep the
+            // ancestor window intact: a single seam can touch 38 keys.
+            for(size_t index=0;index<(clay?32:64);++index) {
+                auto& brick=cache->bricks[index];
                 if(brick.use && brick.key==key) {
                     if(brick.revision!=revision) { slot=&brick; break; }
                     std::memcpy(out,brick.payload.get(),VoxelDataProvider::pageBytes);
@@ -106,24 +112,26 @@ namespace {
         Ray previous{};
         bool havePrevious=false;
 
-        bool trace(const Ray& r,TerrainPoint& p) {
-            TerrainHit h{};
-            if (progress.cancel || raycastTerrain(grid,sample,r.origin,r.direction,r.range,h)!=TerrainRay::Hit)
+        BrushFrame frame;
+        bool projected=false;
+        bool computeNormal() const { return projected || brush.tool!=Tool::ClayBuild; }
+        bool trace(const Ray& r,TerrainHit& h) {
+            if (progress.cancel || raycastTerrain(grid,sample,r.origin,r.direction,r.range,h,computeNormal())!=TerrainRay::Hit)
                 return false;
-            p=h.point;
             return true;
         }
-        bool dab(const Ray& r,TerrainPoint p) {
+        bool dab(const Ray& r,const TerrainHit& hit) {
             if (totalDabs++>=65536) return false;
             auto next=brush;
-            next.center=p;
+            next.center=hit.point;
+            if(projected && !frame.align(next.projection,hit,next.radius,grid,sample)) return false;
             next.invert^=r.invert;
             if (r.smooth) next.tool=Tool::Smooth;
             stroke.dabs.push_back(next);
             return true;
         }
-        bool segment(Ray a,TerrainPoint from,Ray b,TerrainPoint to,int depth=0) {
-            const float length=distance(from,to);
+        bool segment(Ray a,TerrainHit from,Ray b,TerrainHit to,int depth=0) {
+            const float length=distance(from.point,to.point);
             if (length>step) {
                 if (depth>=14) return false;
                 Ray m=b;
@@ -132,14 +140,15 @@ namespace {
                 const auto norm=distance(m.direction,{});
                 if (norm<=1.e-6f) return false;
                 m.direction={m.direction.x/norm,m.direction.y/norm,m.direction.z/norm};
-                TerrainPoint p;
+                TerrainHit p;
                 return trace(m,p) && segment(a,from,m,p,depth+1) && segment(m,p,b,to,depth+1);
             }
             return dab(b,to);
         }
         bool extend(const Ray& r,TerrainHit& tip,bool voxel) {
             stroke.dabs.clear();
-            const auto status=raycastTerrain(grid,sample,r.origin,r.direction,r.range,tip);
+            projected=voxel && brush.projection.oriented();
+            const auto status=raycastTerrain(grid,sample,r.origin,r.direction,r.range,tip,computeNormal());
             if(progress.cancel || status==TerrainRay::Pending) return false;
             if(status==TerrainRay::Miss) {
                 havePrevious=false; // Never bridge an air gap on re-entry.
@@ -148,14 +157,15 @@ namespace {
             // Trace endpoints on the same revision. A displaced surface under
             // an unchanged cursor is not mouse travel. Every frame owns the
             // endpoint even if the spatial step never fires.
-            TerrainPoint a;
+            TerrainHit a;
             const bool moving=havePrevious && (distance(previous.direction,r.direction)>0 ||
                                                 distance(previous.origin,r.origin)>0);
             if(moving && trace(previous,a)) {
-                if(!segment(previous,a,r,tip.point)) return false;
-            } else if(!dab(r,tip.point)) return false;
+                if(!segment(previous,a,r,tip)) return false;
+            } else if(!dab(r,tip)) return false;
             previous=r;
             havePrevious=true;
+            if(projected) tip.normal=stroke.dabs.back().projection.normal;
             const float dt=r.seconds/float(stroke.dabs.size());
             for(auto& d:stroke.dabs) d.strength=frameStrength(d,voxel,dt);
             return true;
@@ -249,7 +259,7 @@ namespace {
                 // frame's support, without adding no-op journal records.
                 if(!p.hasBounds) for(const auto& d:path.stroke.dabs) {
                     const auto& c=d.center;
-                    const float r=d.radius;
+                    const float r=d.radius*(d.projection.ellipsoid ? (std::max)(1.f,d.projection.depth) : 1.f);
                     p.include(c.x-r,c.y-r,c.z-r);
                     p.include(c.x+r,c.y+r,c.z+r);
                 }
@@ -303,6 +313,8 @@ namespace {
         auto p=XMVectorSet(hit.point.x,hit.point.y,hit.point.z,1);
         auto n=XMVectorSet(hit.normal.x,hit.normal.y,hit.normal.z,0);
         auto normal=voxel?n:XMVectorSet(0,1,0,0);
+        if(XMVectorGetX(XMVector3LengthSq(normal))<1.e-6f)
+            normal=XMVector3TransformNormal(XMVectorSet(0,0,1,0),XMMatrixTranspose(camera.getViewMatrix()));
         const auto right=XMVector3Normalize(XMVector3Orthogonal(normal));
         const auto up=XMVector3Cross(normal,right);
         auto project=[&](XMVECTOR v) {
@@ -375,6 +387,7 @@ struct TerrainPanel::Impl {
     std::shared_ptr<TerrainProgress> progress;
     std::weak_ptr<VoxelDataProvider> source;
     TerrainSampler sampler;
+    bool compactPicking=false;
     TerrainDispatch dispatch;
     uint64_t edit=0, generation=0;
     bool writing=false, recording=false, active=false;
@@ -393,7 +406,7 @@ struct TerrainPanel::Impl {
     Ray last{};
     uint64_t frame=0;
     int64_t inputUs=0;
-    bool resolved=false;
+    bool resolved=false, clayReplay=false;
 
     bool busy() const { return writing || bool(drag); }
     bool brushReady() const { return gridReady && !importTab && !focusImport && palette.validTarget(); }
@@ -568,8 +581,11 @@ struct TerrainPanel::Impl {
             }
             Ray r{{eye.x,eye.y,eye.z},{dir.x,dir.y,dir.z},camera.getFarPlane(),
                   keys.active(Action::Invert),keys.active(Action::TemporarySmooth),inputUs,frame,io.DeltaTime};
+            const bool clay=brush.tool==Tool::ClayBuild;
+            if(!drag && !task.valid() && compactPicking!=clay) sampler={};
             if(!sampler && !task.valid()) {
-                try { sampler=cached(factory(),current); }
+                compactPicking=clay;
+                try { sampler=cached(factory(),current,SampleScope::Visible,compactPicking); }
                 catch(const std::exception& e){ status=e.what(); return; }
                 if(!sampler) { status="Waiting for private sampling resources."; return; }
             }
@@ -578,6 +594,7 @@ struct TerrainPanel::Impl {
             if(begin) {
                 drag=std::make_shared<Drag>();
                 recording=true;
+                if(clayReplay) LOG_INFO("[ClayGesture] inverted={}",r.invert);
                 LOG_INFO("[SculptGesture] mode={} event=press time_us={}",voxel?"voxel":"height",r.inputUs);
                 status.clear();
             }
@@ -585,6 +602,7 @@ struct TerrainPanel::Impl {
             if(recording && (begin || (keys.strokeDown() && (brush.tool!=Tool::Stamp || r.smooth)))) {
                 if(!begin && brush.tool!=Tool::Stamp && inputUs>last.inputUs)
                     r.seconds=float(inputUs-last.inputUs)*1.e-6f;
+                if(clayReplay) r.seconds=1.f/60; // fixed simulated time for cross-device comparisons
                 if(!drag->push(r)) {
                     cancel();
                     status="Stroke exceeds the input budget. Use shorter strokes.";
@@ -609,9 +627,10 @@ struct TerrainPanel::Impl {
                 footprint(preview.hit,brush,voxel,camera,viewport);
             if(!task.valid() && !drag && (!resolved || moved || preview.ray==TerrainRay::Pending)) {
                 last=r;
-                task=std::async(std::launch::async,[current,sample=sampler,r] {
+                const bool normal=brush.tool!=Tool::ClayBuild || brush.projection.oriented();
+                task=std::async(std::launch::async,[current,sample=sampler,r,normal] {
                     Result ret;
-                    ret.ray=raycastTerrain(current->terrain().grid(),sample,r.origin,r.direction,r.range,ret.hit);
+                    ret.ray=raycastTerrain(current->terrain().grid(),sample,r.origin,r.direction,r.range,ret.hit,normal);
                     return ret;
                 });
             }
@@ -694,7 +713,8 @@ struct TerrainPanel::Impl {
                 else if(resolved && preview.ray==TerrainRay::Hit) {
                     const auto& h=preview.hit;
                     ImGui::Text("Hit    %.2f    %.2f    %.2f m",h.point.x,h.point.y,h.point.z);
-                    ImGui::SetItemTooltip("Normal   %.2f   %.2f   %.2f",h.normal.x,h.normal.y,h.normal.z);
+                    if(distance(h.normal,{})>0)
+                        ImGui::SetItemTooltip("Normal   %.2f   %.2f   %.2f",h.normal.x,h.normal.y,h.normal.z);
                 } else if(resolved) ImGui::TextUnformatted("No surface hit");
                 else ImGui::Text("Invert  %s    Smooth  %s",keys.labelFor(Action::Invert),keys.labelFor(Action::TemporarySmooth));
             }
@@ -803,6 +823,22 @@ void TerrainPanel::setReplayBrush(bool voxel) {
     if(busy()) return;
     state->adjustment.finish(false);
     state->palette.setMode(voxel);
+}
+void TerrainPanel::configureClayReplay(int alpha,float radius,const std::string& captureDir) {
+    auto& d=state->palette.brush;
+    if(busy() || d.tool!=Tool::ClayBuild)
+        throw std::runtime_error("Replay could not select Clay Build via the shortcut manager");
+    state->clayReplay=true;
+    d.radius=radius;
+    d.strength=1.5f;
+    d.projection.alpha=builtinAlpha(alpha);
+    const auto& mask=d.projection.alpha;
+    LOG_INFO("[ClayReplay] alpha={} radius={} rate={}",mask?mask->name:"Solid",radius,d.strength);
+    if(mask && !captureDir.empty()) {
+        std::ofstream out(std::filesystem::path(captureDir)/"alpha.pgm",std::ios::binary);
+        out << "P5\n" << mask->width << " " << mask->height << "\n255\n";
+        for(auto sample:mask->pixels) out.put(char(sample>>8));
+    }
 }
 void TerrainPanel::cancelStroke() {
     if(state->drag) state->cancel();

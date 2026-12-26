@@ -20,7 +20,7 @@ __device__ inline void accumulate(float value,float& sum,int& count) {
 }
 }
 
-extern "C" __global__ void terrain_height_brush(const float* input, float* output, TerrainBrushParams p) {
+extern "C" __global__ void terrain_height_brush(const float* input, float* output, TerrainBrushParams p, cudaTextureObject_t mask) {
     const uint32_t n=blockIdx.x*blockDim.x+threadIdx.x;
     if (n>=1024) return;
     const uint32_t x=n&31, z=n>>5;
@@ -33,6 +33,7 @@ extern "C" __global__ void terrain_height_brush(const float* input, float* outpu
         return;
     }
     float weight=p.polarity;
+    if(p.width) weight*=terrainAlpha(p,mask,wx-p.cx,0.f,wz-p.cz);
     if (t>p.hardness) weight*=powf((1.f-t)/(1.f-p.hardness),p.falloff);
     float shift=0.f, target=h;
     switch (p.tool) {

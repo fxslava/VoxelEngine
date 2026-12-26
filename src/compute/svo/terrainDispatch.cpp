@@ -1,5 +1,7 @@
 #include "compute/svo/terrainTiming.h"
 #include "compute/svo/terrainAuthoring.h"
+#include "kernels/terrainBrushParams.cuh"
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #ifdef VOXEL_DX12_ONLY
@@ -12,16 +14,25 @@
 
 namespace compute::svo {
 namespace {
-constexpr unsigned brick=32768, inputCapacity=7*brick;
-// Matches both cs_5_1 root constants and the PTX by-value argument.
-struct Parameters {
-    float ox,oy,oz,pitch,cx,cy,cz,radius,strength,hardness,falloff,reference,frequency,polarity;
-    uint32_t tool,square,neighbors;
-    float bottom;
-};
-static_assert(sizeof(Parameters)==18*4);
+constexpr unsigned brick=32768, inputCapacity=7*brick, outputCapacity=brick*(1+sizeof(float));
+using Parameters=TerrainBrushParams;
 static_assert(unsigned(TerrainTool::Smooth)==2 && unsigned(TerrainTool::Stamp)==7 &&
-              unsigned(TerrainTool::Add)==8 && unsigned(TerrainTool::Deflate)==11);
+              unsigned(TerrainTool::Add)==8 && unsigned(TerrainTool::Deflate)==11 &&
+              unsigned(TerrainTool::ClayBuild)==12);
+
+void pack(uint8_t* dst,const TerrainKernelInput& cmd,unsigned size) {
+    if(size!=outputCapacity) {
+        std::memcpy(dst,cmd.input,size);
+        return;
+    }
+    std::memcpy(dst,cmd.input,brick);
+    if(cmd.residual) std::memcpy(dst+brick,cmd.residual,brick*sizeof(float));
+    else std::memset(dst+brick,0,brick*sizeof(float));
+}
+void unpack(const TerrainKernelInput& cmd,const uint8_t* src,unsigned size) {
+    if(size==outputCapacity && cmd.residual) std::memcpy(cmd.residual,src+brick,brick*sizeof(float));
+    std::memcpy(cmd.output,src,(std::min)(size,brick));
+}
 
 #ifdef VOXEL_DX12_ONLY
 using Microsoft::WRL::ComPtr;
@@ -34,19 +45,21 @@ struct Worker {
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> program[2];
     ComPtr<ID3D12Resource> input,output,readback;
+    ComPtr<ID3D12DescriptorHeap> heap;
+    ComPtr<ID3D12Resource> texture;
     ComPtr<ID3D12Fence> fence;
     uint64_t signal=0;
     bool buffer(ComPtr<ID3D12Resource>& resource,D3D12_HEAP_TYPE type,unsigned size,
                 D3D12_RESOURCE_STATES state,D3D12_RESOURCE_FLAGS flags=D3D12_RESOURCE_FLAG_NONE) {
-        D3D12_HEAP_PROPERTIES heap{};
-        heap.Type=type;
+        D3D12_HEAP_PROPERTIES properties{};
+        properties.Type=type;
         D3D12_RESOURCE_DESC d{};
         d.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
         d.Width=size;
         d.Height=d.SampleDesc.Count=d.DepthOrArraySize=d.MipLevels=1;
         d.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         d.Flags=flags;
-        return SUCCEEDED(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&d,state,nullptr,
+        return SUCCEEDED(device->CreateCommittedResource(&properties,D3D12_HEAP_FLAG_NONE,&d,state,nullptr,
                                                         IID_PPV_ARGS(&resource)));
     }
     bool init() {
@@ -57,20 +70,72 @@ struct Worker {
            FAILED(device->CreateCommandList(0,desc.Type,allocator.Get(),nullptr,IID_PPV_ARGS(&list))) ||
            FAILED(list->Close()) || FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence))) ||
            !buffer(input,D3D12_HEAP_TYPE_UPLOAD,inputCapacity,D3D12_RESOURCE_STATE_GENERIC_READ) ||
-           !buffer(output,D3D12_HEAP_TYPE_DEFAULT,brick,D3D12_RESOURCE_STATE_COMMON,
+           !buffer(output,D3D12_HEAP_TYPE_DEFAULT,outputCapacity,D3D12_RESOURCE_STATE_COMMON,
                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
-           !buffer(readback,D3D12_HEAP_TYPE_READBACK,brick,D3D12_RESOURCE_STATE_COPY_DEST)) return false;
-        D3D12_ROOT_PARAMETER params[3]{};
+           !buffer(readback,D3D12_HEAP_TYPE_READBACK,outputCapacity,D3D12_RESOURCE_STATE_COPY_DEST)) return false;
+        D3D12_DESCRIPTOR_HEAP_DESC info{};
+        info.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        info.NumDescriptors=1;
+        info.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        if(FAILED(device->CreateDescriptorHeap(&info,IID_PPV_ARGS(&heap)))) return false;
+        bindTexture(); // valid null SRV for an unmasked dispatch
+        D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,1,0,0};
+        D3D12_ROOT_PARAMETER params[4]{};
         params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[0].Constants.Num32BitValues=18;
+        params[0].Constants.Num32BitValues=sizeof(Parameters)/4;
         params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
         params[2].ParameterType=D3D12_ROOT_PARAMETER_TYPE_UAV;
+        params[3].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[3].DescriptorTable={1,&range};
         D3D12_ROOT_SIGNATURE_DESC signature{};
-        signature.NumParameters=3;
+        signature.NumParameters=4;
         signature.pParameters=params;
         ComPtr<ID3DBlob> blob;
         return SUCCEEDED(D3D12SerializeRootSignature(&signature,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr)) &&
                SUCCEEDED(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&root)));
+    }
+    void bindTexture() {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format=DXGI_FORMAT_R16_UNORM;
+        srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture2D.MipLevels=1;
+        device->CreateShaderResourceView(texture.Get(),&srv,heap->GetCPUDescriptorHandleForHeapStart());
+    }
+    bool upload(const AlphaMask& mask,ComPtr<ID3D12Resource>& staging) {
+        texture.Reset();
+        D3D12_HEAP_PROPERTIES properties{};
+        properties.Type=D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.Width=mask.width;
+        d.Height=mask.height;
+        d.SampleDesc.Count=d.DepthOrArraySize=d.MipLevels=1;
+        d.Format=DXGI_FORMAT_R16_UNORM;
+        if(FAILED(device->CreateCommittedResource(&properties,D3D12_HEAP_FLAG_NONE,&d,
+                  D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&texture)))) return false;
+        D3D12_TEXTURE_COPY_LOCATION src{},dst{};
+        src.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        UINT64 bytes=0;
+        device->GetCopyableFootprints(&d,0,1,0,&src.PlacedFootprint,nullptr,nullptr,&bytes);
+        if(!buffer(staging,D3D12_HEAP_TYPE_UPLOAD,unsigned(bytes),D3D12_RESOURCE_STATE_GENERIC_READ)) return false;
+        void* data=nullptr;
+        D3D12_RANGE empty{};
+        if(FAILED(staging->Map(0,&empty,&data))) return false;
+        for(unsigned row=0;row<mask.height;++row)
+            std::memcpy(static_cast<uint8_t*>(data)+row*src.PlacedFootprint.Footprint.RowPitch,
+                        mask.pixels.data()+row*mask.width,mask.width*sizeof(uint16_t));
+        staging->Unmap(0,nullptr);
+        src.pResource=staging.Get();
+        dst.pResource=texture.Get();
+        dst.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition={texture.Get(),0,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        list->ResourceBarrier(1,&barrier);
+        bindTexture();
+        return true;
     }
     bool compile(bool height) {
         wchar_t exe[32768];
@@ -94,12 +159,21 @@ struct Worker {
         void* data=nullptr;
         D3D12_RANGE empty{};
         if(FAILED(input->Map(0,&empty,&data))) return false;
-        std::memcpy(data,cmd.input,bytesIn);
+        pack(static_cast<uint8_t*>(data),cmd,bytesIn);
         D3D12_RANGE written{0,bytesIn};
         input->Unmap(0,&written);
         if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),program[cmd.height].Get()))) return false;
+        ComPtr<ID3D12Resource> staging; // retain upload through the fence below
+        const auto& alpha=cmd.dab.projection.alpha;
+        if(alpha && cached.lock()!=alpha) {
+            if(!upload(*alpha,staging)) return false;
+            cached=alpha;
+        }
+        ID3D12DescriptorHeap* heaps[]={heap.Get()};
+        list->SetDescriptorHeaps(1,heaps);
         list->SetComputeRootSignature(root.Get());
-        list->SetComputeRoot32BitConstants(0,18,&p,0);
+        list->SetComputeRoot32BitConstants(0,sizeof(p)/4,&p,0);
+        list->SetComputeRootDescriptorTable(3,heap->GetGPUDescriptorHandleForHeapStart());
         list->SetComputeRootShaderResourceView(1,input->GetGPUVirtualAddress());
         list->SetComputeRootUnorderedAccessView(2,output->GetGPUVirtualAddress());
         // A buffer decays back to COMMON after completion. This dispatch promotes
@@ -120,7 +194,7 @@ struct Worker {
         }
         D3D12_RANGE read{0,bytesOut};
         if(FAILED(readback->Map(0,&read,&data))) return false;
-        std::memcpy(cmd.output,data,bytesOut);
+        unpack(cmd,static_cast<const uint8_t*>(data),bytesOut);
         readback->Unmap(0,&empty);
         return true;
     }
@@ -136,15 +210,48 @@ struct Worker {
     CUstream stream=nullptr;
     CUfunction kernel[2]{};
     CUdeviceptr input=0;
+    CUarray texture=nullptr;
+    CUtexObject view=0;
     void* staging=nullptr;
     explicit Worker(void* native):manager(static_cast<CudaManager*>(native)),context(manager->getContext()){}
     ~Worker() {
         Current ctx(context);
         if(!ctx.active) return;
         if(stream) cuStreamSynchronize(stream);
+        releaseTexture();
         if(staging) cuMemFreeHost(staging);
         if(input) cuMemFree(input);
         if(stream) cuStreamDestroy(stream);
+    }
+    void releaseTexture() {
+        if(view) cuTexObjectDestroy(view);
+        if(texture) cuArrayDestroy(texture);
+        view=0;
+        texture=nullptr;
+    }
+    bool upload(const AlphaMask& mask) {
+        releaseTexture();
+        CUDA_ARRAY_DESCRIPTOR d{};
+        d.Width=mask.width;
+        d.Height=mask.height;
+        d.Format=CU_AD_FORMAT_UNSIGNED_INT16;
+        d.NumChannels=1;
+        if(cuArrayCreate(&texture,&d)!=CUDA_SUCCESS) return false;
+        CUDA_MEMCPY2D copy{};
+        copy.srcMemoryType=CU_MEMORYTYPE_HOST;
+        copy.srcHost=mask.pixels.data();
+        copy.srcPitch=copy.WidthInBytes=mask.width*sizeof(uint16_t);
+        copy.Height=mask.height;
+        copy.dstMemoryType=CU_MEMORYTYPE_ARRAY;
+        copy.dstArray=texture;
+        if(cuMemcpy2D(&copy)!=CUDA_SUCCESS) return false;
+        CUDA_RESOURCE_DESC resource{};
+        resource.resType=CU_RESOURCE_TYPE_ARRAY;
+        resource.res.array.hArray=texture;
+        CUDA_TEXTURE_DESC sampler{};
+        sampler.addressMode[0]=sampler.addressMode[1]=CU_TR_ADDRESS_MODE_CLAMP;
+        sampler.filterMode=CU_TR_FILTER_MODE_POINT;
+        return cuTexObjectCreate(&view,&resource,&sampler,nullptr)==CUDA_SUCCESS;
     }
     bool run(const TerrainKernelInput& cmd,Parameters p,unsigned bytesIn,unsigned bytesOut) {
         Current ctx(context);
@@ -157,12 +264,17 @@ struct Worker {
             if(!fn) return false;
         }
         if(!stream && (cuStreamCreate(&stream,CU_STREAM_NON_BLOCKING)!=CUDA_SUCCESS ||
-           cuMemAlloc(&input,inputCapacity+brick)!=CUDA_SUCCESS ||
-           cuMemAllocHost(&staging,inputCapacity+brick)!=CUDA_SUCCESS)) return false;
+           cuMemAlloc(&input,inputCapacity+outputCapacity)!=CUDA_SUCCESS ||
+           cuMemAllocHost(&staging,inputCapacity+outputCapacity)!=CUDA_SUCCESS)) return false;
         auto output=input+inputCapacity;
         auto* host=static_cast<uint8_t*>(staging)+inputCapacity;
-        std::memcpy(staging,cmd.input,bytesIn);
-        void* args[]={&input,&output,&p};
+        const auto& alpha=cmd.dab.projection.alpha;
+        if(alpha && cached.lock()!=alpha) {
+            if(!upload(*alpha)) return false;
+            cached=alpha;
+        }
+        pack(static_cast<uint8_t*>(staging),cmd,bytesIn);
+        void* args[]={&input,&output,&p,&view};
         if(cuMemcpyHtoDAsync(input,staging,bytesIn,stream)!=CUDA_SUCCESS ||
            cuLaunchKernel(fn,cmd.height?4:128,1,1,256,1,1,0,stream,args,nullptr)!=CUDA_SUCCESS ||
            cuMemcpyDtoHAsync(host,output,bytesOut,stream)!=CUDA_SUCCESS) return false;
@@ -170,10 +282,13 @@ struct Worker {
             TerrainStageTimer timer(terrainTiming.dispatchWait);
             if(cuStreamSynchronize(stream)!=CUDA_SUCCESS) return false;
         }
-        std::memcpy(cmd.output,host,bytesOut);
+        unpack(cmd,host,bytesOut);
         return true;
     }
 #endif
+    // A worker serializes all dabs and waits on its own queue. One immutable
+    // resident texture is enough, independent of the number of library entries.
+    std::weak_ptr<const AlphaMask> cached;
     std::mutex guard;
     bool failed=false;
     bool execute(const TerrainKernelInput& cmd) {
@@ -183,14 +298,42 @@ struct Worker {
         if(failed || !cmd.input || !cmd.output || !(cmd.pitch>0)) return false;
         const auto& d=cmd.dab;
         const auto& o=cmd.origin;
-        Parameters p{o.x,o.y,o.z,cmd.pitch,d.center.x,d.center.y,d.center.z,d.radius,
-            cmd.height?std::abs(d.strength):(std::min)(1.f,std::abs(d.strength)),
-            d.hardness,d.falloff,d.reference,d.frequency,(d.invert!=(d.strength<0))?-1.f:1.f,
-            uint32_t(d.tool),uint32_t(d.square),cmd.neighbors,cmd.bottom};
+        const auto& a=d.projection;
+        const bool clay=d.tool==TerrainTool::ClayBuild;
+        const bool ellipsoid=!cmd.height && a.ellipsoid;
+        if(!(d.radius>0) || (clay && cmd.height) || ((ellipsoid || a.alpha) && !(a.depth>0))) return false;
+        Parameters p{};
+        p.ox=o.x; p.oy=o.y; p.oz=o.z; p.pitch=cmd.pitch;
+        p.cx=d.center.x; p.cy=d.center.y; p.cz=d.center.z; p.radius=d.radius;
+        p.strength=(cmd.height || clay) ? std::abs(d.strength) : (std::min)(1.f,std::abs(d.strength));
+        p.hardness=d.hardness; p.falloff=d.falloff;
+        p.reference=d.reference; p.frequency=d.frequency;
+        p.polarity=(d.invert!=(d.strength<0))?-1.f:1.f;
+        p.tool=uint32_t(d.tool); p.square=d.square && !ellipsoid;
+        p.neighbors=cmd.neighbors; p.bottom=cmd.bottom;
+        p.invRadiusSq=1.f/(d.radius*d.radius);
+        if(ellipsoid || a.alpha) {
+            p.nx=a.normal.x; p.ny=a.normal.y; p.nz=a.normal.z;
+            p.depth=d.radius*a.depth;
+            if(ellipsoid) p.axialWarp=1.f/(a.depth*a.depth)-1.f;
+        }
+        if(a.alpha) {
+            p.width=a.alpha->width; p.height=a.alpha->height;
+            if(!p.width || !p.height || p.width>2048 || p.height>2048 ||
+               p.width*p.height!=a.alpha->pixels.size() || !(a.scale>0)) return false;
+            float angle=a.rotation*(3.141592653589793f/180.f);
+            float uv=.5f/(a.scale*d.radius);
+            p.cosScale=uv*std::cos(angle); p.sinScale=uv*std::sin(angle);
+            p.tx=a.tangent.x; p.ty=a.tangent.y; p.tz=a.tangent.z;
+            p.bx=a.bitangent.x; p.by=a.bitangent.y; p.bz=a.bitangent.z;
+            p.gain=a.inverted ? -a.intensity : a.intensity;
+            p.bias=a.inverted ? a.intensity : 0.f;
+        }
         // A failed command never switches to a software path or reuses in-flight scratch.
         failed=true;
-        const unsigned bytesIn=cmd.height?1152*4:(d.tool==TerrainTool::Smooth?inputCapacity:brick);
-        if(!run(cmd,p,bytesIn,cmd.height?1024*4:brick)) return false;
+        const unsigned bytesOut=cmd.height?1024*4:(clay?outputCapacity:brick);
+        const unsigned bytesIn=cmd.height?1152*4:(d.tool==TerrainTool::Smooth?inputCapacity:bytesOut);
+        if(!run(cmd,p,bytesIn,bytesOut)) return false;
         failed=false;
         return true;
     }

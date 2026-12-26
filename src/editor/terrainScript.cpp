@@ -1,4 +1,6 @@
 #include "editor/terrainScript.h"
+#include "editor/brushAlphas.h"
+#include "compute/svo/brushInfluence.h"
 #include "editor/editorScene.h"
 #include "editor/sceneEdits.h"
 #include "core/logger.h"
@@ -61,12 +63,16 @@ bool execute(const Json& a, TerrainStore& store, TerrainProgress& p,
     stroke.layer=a.value("layer",volume?uint64_t(2):uint64_t(1));
     stroke.order=a.value("order",volume?1:0);
     static const std::vector<std::string> names={"raise","lower","smooth","flatten","level","noise","terrace",
-                                                  "stamp","add","subtract","inflate","deflate"};
+                                                  "stamp","add","subtract","inflate","deflate","clayBuild"};
     for (const auto& d:a.at("dabs")) {
         TerrainDab b;
         auto it=std::find(names.begin(),names.end(),d.at("tool").get<std::string>());
         if(it==names.end() || stroke.dabs.size()>=65536) throw std::invalid_argument("Invalid brush or stroke length");
         b.tool=TerrainTool(it-names.begin());
+        if(b.tool==TerrainTool::ClayBuild) {
+            b.hardness=0;
+            b.falloff=3;
+        }
         b.center=point(d.at("center"));
         b.radius=d.value("radius",b.radius);
         b.strength=d.value("strength",b.strength);
@@ -76,6 +82,20 @@ bool execute(const Json& a, TerrainStore& store, TerrainProgress& p,
         b.reference=d.value("reference",b.reference);
         b.invert=d.value("invert",false);
         b.square=d.value("square",false);
+        auto& mask=b.projection;
+        mask.alpha=builtinAlpha(d.value("alpha",0));
+        mask.rotation=d.value("rotation",0.f);
+        mask.scale=d.value("scale",1.f);
+        mask.depth=d.value("depth",1.f);
+        mask.intensity=d.value("intensity",1.f);
+        mask.inverted=d.value("invertAlpha",false);
+        mask.ellipsoid=volume && d.value("ellipsoid",false);
+        if(volume && mask.oriented() && d.contains("normal")) {
+            BrushFrame frame;
+            mask.alignment=BrushAlignment::Hit;
+            if(!frame.align(mask,{b.center,point(d.at("normal"))},b.radius,store.grid(),sample))
+                throw std::invalid_argument("Invalid brush normal");
+        }
         stroke.dabs.push_back(b);
     }
     return volume ? sculptVoxel(store,stroke,sample,p) : sculptHeight(store,stroke,p);

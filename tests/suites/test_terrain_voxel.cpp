@@ -1,5 +1,6 @@
 #include "compute/svo/terrainAuthoring.h"
 #include <gtest/gtest.h>
+#include "compute/svo/brushInfluence.h"
 #include <chrono>
 #include <cstring>
 
@@ -38,6 +39,113 @@ struct VirtualVoxelStroke : testing::Test {
         return true;
     };
 };
+
+TEST_F(VirtualVoxelStroke, ClayCrossesSeamsAndAccumulatesAcrossPreviewBatches) {
+    auto tx=store.beginInteractive();
+    ASSERT_TRUE(tx);
+    TerrainDab d{};
+    d.center={0,10,0};
+    d.tool=TerrainTool::ClayBuild;
+    d.hardness=0;
+    d.falloff=3;
+    d.radius=5;
+    d.strength=.2f/127;
+    auto read=[&](int x,int y,int z) {
+        auto bytes=std::make_unique<std::array<uint8_t,count>>();
+        EXPECT_TRUE(sample({0,(x+32)/32,1,(z+32)/32},bytes->data()));
+        return int((*bytes)[idx((x+32)%32,y,(z+32)%32)]);
+    };
+    const auto base=read(0,10,0);
+    const TerrainBounds support{{-5,5,-5},{5,15,5}};
+    for(int i=0;i<5;++i) {
+        ASSERT_TRUE(stageVoxel(store,*tx,{2,100,{d}},sample,progress)) << progress.message;
+        ASSERT_TRUE(tx->preview(nullptr,&support));
+        EXPECT_EQ(read(0,10,0),base+(i>=2));
+    }
+    EXPECT_EQ(read(-1,10,0),base+1);
+    EXPECT_EQ(read(1,10,0),read(0,10,-1));
+    d.strength=1.5f;
+    ASSERT_TRUE(stageVoxel(store,*tx,{2,100,{d}},sample,progress));
+    ASSERT_TRUE(tx->preview());
+    TerrainHit h{};
+    auto pick=[&]() {
+        EXPECT_EQ(raycastTerrain(grid,sample,{0,20,0},{0,-1,0},20,h,false),TerrainRay::Hit);
+        EXPECT_FLOAT_EQ(h.normal.y,0);
+        return h.point.y;
+    };
+    const auto raised=pick();
+    EXPECT_GT(raised,11);
+    ASSERT_TRUE(tx->commit());
+    tx.reset();
+    EXPECT_FLOAT_EQ(pick(),raised);
+    ASSERT_TRUE(store.undo());
+    EXPECT_NEAR(pick(),10,1.e-4);
+    ASSERT_TRUE(store.redo());
+    EXPECT_FLOAT_EQ(pick(),raised);
+
+    tx=store.beginInteractive();
+    d.invert=true;
+    ASSERT_TRUE(stageVoxel(store,*tx,{2,100,{d}},sample,progress));
+    ASSERT_TRUE(tx->preview());
+    EXPECT_LT(pick(),raised);
+    tx.reset();
+    EXPECT_FLOAT_EQ(pick(),raised);
+}
+
+TEST_F(VirtualVoxelStroke, LowStrengthSurvivesFractionalPageEviction) {
+    ASSERT_TRUE(store.bindGrid({3,3,3,-48,-48,-48,1}));
+    auto tx=store.beginInteractive();
+    ASSERT_TRUE(tx);
+    TerrainDab d{};
+    d.tool=TerrainTool::ClayBuild;
+    d.radius=34;
+    d.falloff=3;
+    d.hardness=0;
+    d.strength=.2f/127;
+    auto uniform=[](VoxelChunkKey, uint8_t* out) {
+        std::memset(out,100,count);
+        return true;
+    };
+    for(int i=0;i<3;++i) {
+        ASSERT_TRUE(stageVoxel(store,*tx,{2,100,{d}},uniform,progress)) << progress.message;
+        EXPECT_EQ(progress.finePages,i==2?1u:0u);
+    }
+    TerrainPage center;
+    ASSERT_EQ(tx->lookup(2,TerrainKind::Voxel,{0,1,1,1},center),VoxelRead::Ready);
+    EXPECT_EQ(center.bytes[idx(16,16,16)],101);
+    EXPECT_EQ(center.bytes[idx(16,16,16)+count],255);
+}
+
+TEST_F(VirtualVoxelStroke, LockedAndTransportedFramesOnLiveSurface) {
+    BrushProjection p;
+    BrushFrame frame;
+    TerrainHit hit{{0,10,0},{0,1,0}};
+    ASSERT_TRUE(frame.align(p,{},2,grid,{})); // Solid is independent of normals.
+    p.ellipsoid=true;
+    ASSERT_TRUE(frame.align(p,hit,2,grid,sample));
+    EXPECT_NEAR(p.normal.y,1,1e-4);
+    hit.normal={1,0,0};
+    ASSERT_TRUE(frame.align(p,hit,2,grid,{}));
+    EXPECT_NEAR(p.normal.y,1,1e-4);
+    EXPECT_NEAR(p.tangent.x,1,1e-4);
+    p.alignment=BrushAlignment::Live;
+    auto dot=[](TerrainPoint a,TerrainPoint b) { return a.x*b.x+a.y*b.y+a.z*b.z; };
+    for(int i=0;i<=180;++i) {
+        auto last=p.tangent;
+        float angle=i*.01745329252f;
+        hit.normal={std::sin(angle),std::cos(angle),0};
+        ASSERT_TRUE(frame.align(p,hit,2,grid,{}));
+        EXPECT_NEAR(dot(p.normal,hit.normal),1,1.e-5);
+        EXPECT_NEAR(dot(p.tangent,p.normal),0,1.e-5);
+        EXPECT_NEAR(dot(p.bitangent,p.normal),0,1.e-5);
+        EXPECT_GT(dot(last,p.tangent),.999);
+    }
+    p.alignment=BrushAlignment::Hit;
+    frame={};
+    ASSERT_TRUE(frame.align(p,hit,2,grid,{}));
+    ASSERT_TRUE(frame.align(p,{{},{0,1,0}},2,grid,{}));
+    EXPECT_NEAR(p.normal.y,-1,1.e-5);
+}
 
 TEST_F(VirtualVoxelStroke, NearestSurfaceMissAndPending) {
     TerrainHit h{};

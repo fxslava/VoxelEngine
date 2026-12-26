@@ -124,6 +124,36 @@ float4 w6Debug(W6Material m,float3 normal,float3 world,bool missing,float level)
     return w6Diagnostic(ramp);
 }
 
+// Reconstruct unresolved microfacet slopes from the resident roughness
+// and relief. This only broadens the BRDF, with no projected color map.
+// Fixed world frequencies, blended across the screen-space Nyquist limit.
+float3 w6Facet(int3 p) {
+    uint v=w6Hash(p,13u);
+    return float3(v&1023u,(v>>10)&1023u,(v>>20)&1023u)/511.5-1;
+}
+float3 w6SlopeNoise(float3 p) {
+    int3 i=int3(floor(p));
+    float3 t=frac(p);
+    t=t*t*(3-2*t);
+    float3 a=lerp(w6Facet(i),w6Facet(i+int3(1,0,0)),t.x);
+    float3 b=lerp(w6Facet(i+int3(0,1,0)),w6Facet(i+int3(1,1,0)),t.x);
+    float3 c=lerp(w6Facet(i+int3(0,0,1)),w6Facet(i+int3(1,0,1)),t.x);
+    float3 d=lerp(w6Facet(i+int3(0,1,1)),w6Facet(i+int3(1,1,1)),t.x);
+    return lerp(lerp(a,b,t.y),lerp(c,d,t.y),t.z);
+}
+float3 w6Microfacet(float3 p,W6Material m,float3 geo) {
+    if(m.slot==~0u)return 0;
+    uint width,height;
+    Textures[ld_worldPosTexIdx].GetDimensions(width,height);
+    float3 ray=cameraPos.xyz-p;
+    float pitch=length(ray)/(height*sqrt(max(.15,abs(dot(geo,normalize(ray))))));
+    float band=clamp(log2(max(.02,1.9*pitch)), -6, 3);
+    float3 q=float3(.83*p.x+.54*p.z,p.y+.13*p.x,.83*p.z-.54*p.x)*exp2(-floor(band));
+    float3 detail=lerp(w6SlopeNoise(q),w6SlopeNoise(.5*q),smoothstep(0,1,frac(band)));
+    float amplitude=m.color.a*(.37+.30*abs(m.relief.w-.5)+.2*m.masks.x);
+    return amplitude*(.82-.36*smoothstep(35,230,length(ray)))*(detail+.45*w6SlopeNoise(q*.25)*sin(3.14159265*frac(band)));
+}
+
 // Both extractors publish flat triangle normals. Fit small local planes to
 // the visible world-position ring before applying any material gradient.
 // Reject sky, depth gaps, steep creases and degenerate silhouette wedges.

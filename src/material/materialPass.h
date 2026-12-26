@@ -18,7 +18,6 @@ class MaterialPass {
     using Batch=wave6::Batch;
     static constexpr U capacity=65536, tableBytes=capacity*36, feedbackBytes=(capacity+2)*4;
     static constexpr U batchSize=2048;
-    static constexpr U maxLatent=1024*80*256*2;
     static constexpr auto psRead=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     static constexpr auto csRead=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     static constexpr auto copyDst=D3D12_RESOURCE_STATE_COPY_DEST;
@@ -33,7 +32,8 @@ class MaterialPass {
     };
     struct Ring {
         Buffer feedback, staging, jobs, table, time;
-        rhi::bindlessIndex jobView;
+        rhi::bindlessIndex jobView,oldView;
+        std::unique_ptr<Buffer> retired;
         DirectX::XMFLOAT4 camera{};
         U scene=0,geometry=0;
         Record row;
@@ -46,7 +46,8 @@ class MaterialPass {
     uint64_t frequency=1;
     std::vector<std::unique_ptr<Ring>> frames;
     std::vector<rhi::bindlessIndex> descriptors;
-    Buffer pool,table,latent,dump;
+    Buffer pool,table,dump;
+    std::unique_ptr<Buffer> latent;
     rhi::bindlessIndex poolView, poolWrite, tableView, latentView;
     wave6::Atlas atlas;
     std::vector<Key> demand;
@@ -99,7 +100,6 @@ class MaterialPass {
         U count=device->getSettings().frameCount;
 #ifdef VOXEL_DX12_ONLY
         decode=manager->getComputePSO("W6Decode",{core::getAssetFullPath(L"shaders/w6Material.hlsl"),L"Decode",L"cs_6_2",{}});
-        allocate(latent,maxLatent,local,csRead);latentView=raw(latent);
         D3D12_QUERY_HEAP_DESC q{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,2*count,0};
         core::throwIfFailed(device->getNativeDevice()->CreateQueryHeap(&q,IID_PPV_ARGS(&queries)),__FILE__,__LINE__);
         device->getMainQueue()->getNativeQueue()->GetTimestampFrequency(&frequency);
@@ -125,6 +125,12 @@ class MaterialPass {
         if(auto p=std::getenv("ISOLITH_MATERIAL_FREEZE"))freeze=U(std::atoi(p));
     }
     void finish(Ring& f) {
+        if(f.retired){
+            f.retired.reset();
+            device->getRegistry()->free(f.oldView);
+            descriptors.erase(std::remove_if(descriptors.begin(),descriptors.end(),
+                [&](rhi::bindlessIndex v){return v.index==f.oldView.index;}),descriptors.end());
+        }
         auto& r=f.row;
         if(!r.frame)return;
 #ifdef VOXEL_DX12_ONLY
@@ -139,7 +145,7 @@ class MaterialPass {
         }
         if(trace.is_open()) {
             trace<<r.frame<<','<<r.requested<<','<<r.active<<','<<r.hits<<','<<r.generated<<','<<r.pending<<','
-                 <<r.requested-r.hits<<','<<r.micros<<','<<(latent.isValid()?latent.getSize():atlas.features.size()*2)<<','
+                 <<r.requested-r.hits<<','<<r.micros<<','<<(latent?latent->getSize():atlas.features.size()*2)<<','
                  <<pool.getSize()<<','<<tableBytes<<','<<(scratch+cudaScratch)<<','<<r.traffic<<','<<r.overflows<<'\n';
         }
         r={};
@@ -185,6 +191,13 @@ class MaterialPass {
         for(auto u:atlas.updates)bytes+=2*u.count;
         f.row.traffic+=bytes+b.count*sizeof(wave6::Job);
 #ifdef VOXEL_DX12_ONLY
+        // Layout edits retire the old descriptor and resource on this
+        // frame's graphics fence. The common 32-wide case costs 5 MiB.
+        if(!latent || latent->getSize()!=b.halfCapacity*2){
+            f.retired=std::move(latent); f.oldView=latentView;
+            latent=std::make_unique<Buffer>();
+            allocate(*latent,b.halfCapacity*2,local,csRead);latentView=raw(*latent);
+        }
         if(bytes){
             if(f.staging.getSize()<bytes) {
                 scratch-=f.staging.getSize();f.staging.destroy();
@@ -192,13 +205,13 @@ class MaterialPass {
                 scratch+=f.staging.getSize();
             }
             auto ptr=static_cast<char*>(f.staging.map());U offset=0;
-            barrier(cmd,latent.getNative(),csRead,copyDst);
+            barrier(cmd,latent->getNative(),csRead,copyDst);
             for(auto u:atlas.updates){
                 memcpy(ptr+offset,b.features+u.first,u.count*2);
-                cmd->CopyBufferRegion(latent.getNative(),2*u.first,f.staging.getNative(),offset,2*u.count);
+                cmd->CopyBufferRegion(latent->getNative(),2*u.first,f.staging.getNative(),offset,2*u.count);
                 offset+=2*u.count;
             }
-            f.staging.unmap();barrier(cmd,latent.getNative(),copyDst,csRead);
+            f.staging.unmap();barrier(cmd,latent->getNative(),copyDst,csRead);
         }
         memcpy(f.jobs.map(),b.jobs,b.count*sizeof(wave6::Job));f.jobs.unmap();
         barrier(cmd,pool.getNative(),psRead,write);

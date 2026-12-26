@@ -59,7 +59,7 @@ def model(kind, counts, tiles, backend, channels):
     # Both use the same fixed latent atlas policy and generation batch limits.
     # CUDA scratch allocations use requested lengths. DX buffers are modeled
     # individually at a 64 KiB resource alignment.
-    latent = 1024*80*2*(256 if backend=='dx' else channels)
+    latent = 1024*80*2*channels
     if backend=='dx':
         common = FRAMES*(padded(JOBS*112)+padded(16))
         staging_ceiling = FRAMES*1024*80*2*channels

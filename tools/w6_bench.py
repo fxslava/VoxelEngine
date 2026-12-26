@@ -15,7 +15,7 @@ from PIL import Image, ImageChops, ImageStat
 ARMS = {"cu": ("Portable", "cuda", "EditorCuda.exe", "CUDA"),
         "dx": ("DX12", "dx12", "EditorDx12.exe", "DX12 Compute")}
 VIEWS = "shaded base roughness gradient microheight metallic ao coat coatrough emission transmission latent active misses normals lod".split()
-POSES = {"far": [92, 378, -940, .36, 670], "mid": [92, 243, -570, .21, 280],
+POSES = {"ridge": [28, 406, -564, .62, 395], "overview": [34, 688, -687, .85, 870], "far": [92, 378, -940, .36, 670], "mid": [92, 243, -570, .21, 280],
          "close": [92, 188, -308, .18, 15], "detail": [92, 186, -298, .18, 5]}
 CASES = list(POSES) + VIEWS + "off on cut reopen travel gain freeze lod5 lod6 lod7 height voxel".split()
 FIELDS = "frame requested active hits generated pending misses gpu_us latent_bytes decoded_bytes index_bytes scratch_bytes traffic_bytes feedback_overflow".split()
@@ -211,6 +211,8 @@ def run(args, arm, case):
                   ISOLITH_MATERIAL_VIEW=VIEWS.index(case) if case in VIEWS else 0,
                   ISOLITH_MATERIAL_LOD=int(case[-1]) if case in ("lod5","lod6","lod7") else 5,
                   ISOLITH_MATERIAL_GAIN=.6 if case=="gain" else 1.)
+    if args.dump:
+        settings["ISOLITH_MATERIAL_DUMP"]=folder/"samples.bin"
     if args.field:
         settings["ISOLITH_MATERIAL_FIELD"]=args.field.resolve(strict=True)
     if case=="freeze":
@@ -268,6 +270,7 @@ if __name__=="__main__":
     src=p.add_mutually_exclusive_group(required=True)
     src.add_argument("--release",type=Path)
     src.add_argument("--source",type=Path,help="Local build, absolute or relative scene path")
+    p.add_argument("--dump",action="store_true",help="Include the first GPU job batch and its resident results")
     p.add_argument("--field",type=Path,help="Explicit latent field path")
     p.add_argument("--scene",default="MountainVirtual",help="Packaged scene stem")
     p.add_argument("--arms",choices=ARMS,nargs="+",default=list(ARMS))

@@ -66,7 +66,7 @@ float4 PSMain(VSOutput input) : SV_Target {
             float3 geo=w6SurfaceNormal(input.uv,worldPos.xyz,normalize(2*normalRough.rgb-1),visibility);
             // Remove the normal component so even a vertical excavated face
             // responds to a true tangent-space derivative of the volume.
-            float3 g=1.42*(2*m.relief.xyz-1);
+            float3 g=1.42*(2*m.relief.xyz-1)+w6Microfacet(worldPos.xyz,m,geo);
             N=normalize(geo-(g-geo*dot(geo,g)));
             if(w6View!=0) return w6Debug(m,N,worldPos.xyz,missing,level);
             albedo=m.color.rgb;

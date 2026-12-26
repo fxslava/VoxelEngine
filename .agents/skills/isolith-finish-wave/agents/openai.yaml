@@ -1,0 +1,4 @@
+interface:
+  display_name: "ISOLITH Finish Wave"
+  short_description: "Integrate validated waves into one topic branch"
+  default_prompt: "Use $isolith-finish-wave to finish this tested wave."

@@ -1,0 +1,4 @@
+interface:
+  display_name: "ISOLITH Workspace"
+  short_description: "Manage leased worktrees and safe recovery"
+  default_prompt: "Use $isolith-workspace to inspect my ISOLITH workspaces."

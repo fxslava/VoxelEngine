@@ -1,11 +1,25 @@
-# Local ISOLITH work
+# ISOLITH repository workflow
 
-Use PowerShell 7.3+ from a project checkout. Inspect git worktree list, ancestry and local changes first. Keep other sessions, older waves and the primary checkout intact. Do not push or merge into develop without authorization.
+Automatically use the repository-local Codex skills below whenever the corresponding work begins, including follow-up messages within a wave. Read the indicated SKILL.md before making changes. No explicit skill invocation is needed.
 
-Use tools/isolith_slot.ps1 status and acquire -Branch wave6/integration -Session <session-id> -Base <verified-commit> for new work. Choose a new integration branch per session. A slot S01 through S04 under E:\ISOLITH\Slots contains integration, workers/<name>, temporary outputs and reports. The sibling .lease.json identifies its user, session, branch and base. Never steal an uncertain lease. Use -Root only for isolated tests. Keep builds, captures, caches and temporary files inside the lease.
+- [$isolith-workspace](.agents/skills/isolith-workspace/SKILL.md) owns new or resumed topic work, slot leasing, worktree setup, inventory, evidence recovery and retirement.
+- [$isolith-finish-wave](.agents/skills/isolith-finish-wave/SKILL.md) runs automatically after a wave passes its required checks. Integrate the exact tested commit into the persistent topic branch before reporting completion.
+- [$isolith-promote-feature](.agents/skills/isolith-promote-feature/SKILL.md) plans promotion when requested. A local develop merge always requires explicit user approval for the reviewed feature revision. Approval to finish, review, publish or clean up does not authorize a develop merge. Never push without separate authorization.
 
-Run device measurements serially under benchmark -Slot S01 -Session <session-id> -Run { ... }. All sessions share the adapter lock. Use publish with the same slot and session, -Stage <slot-local-directory> and -Smoke {param($extraction,$zipName) ... }. The script block must actually launch and verify each extracted editor and throw on any failure. Include two root-level ZIPs and relative launchers and reports. The tool verifies staged copies and final hashes under C:\VoxelEngine\artifacts\ISOLITH\Wave6\<full-commit>, then updates latest.json. Keep prior publications.
+## Branches and leases
 
-Only retire an idle merged worker belonging to this session. Use retire -Worker <name> -IdleVerified with slot and session after verifying no other users. Retire requires clean worktrees, no ignored files, retained history, matching branch ownership and no links. Keep pending work and the integration tree under hold through user acceptance. Release requires an empty directory and idle verification.
+Use one long-lived feature/<topic> per development topic across all minor waves. For example, all procedural material follow-ups use feature/procedural-materials. Preserve earlier branch names as historical refs. A wave number belongs in work/<topic>/<wave>/integration and its sibling workers. Resolve the topic from existing branches and project context. Never fork a new feature for a new minor release. Integrate independent feature advances on the wave branch and rerun checks. Do not force updates.
 
-Run cleanup -Base <successor> to print a read-only JSON proposal. No automatic legacy cleanup is supported. Preserve unique evidence and assets. Require explicit user acceptance of that successor and explicit cleanup scope. Recheck active users, path ownership, retained refs, clean status and all dependencies before any separate removal. Never follow junctions, force removal or discard branches. Use git worktree remove for registered trees. Test with tools/test_isolith_slot.ps1 -FixtureParent <slot-temp-directory>.
+Run PowerShell 7.3+ from the verified primary Git checkout. Check git worktree list, ancestry and local modifications first. Preserve unrelated work. Use tools/isolith_workflow.ps1 and tools/isolith_slot.ps1. The repository hosting these tools may be ahead of the target branch. Run the scripts from that checkout and operate on the returned integration path. Do not merge workflow code into an engine wave implicitly.
+
+Reuse E:\ISOLITH\Slots\S01 through S04. Each sibling lease file records its owner, session, repository, branch, base and state. Isolate other agents in workers/<name>. Keep temporary builds, caches and captures inside the slot. Serialize adapter access with the benchmark action. Never steal an uncertain lease. Use -Root overrides only in disposable tests.
+
+## Publication and recovery
+
+Use the verified primary checkout's artifacts/ISOLITH area. Preserve every prior publication. For new per-commit review packages supply -Series to the slot publisher. The old unqualified Wave 6 command preserves the historical C:\VoxelEngine path. Require successful extracted-package smoke tests and final hashes before advancing a pointer. Use the existing packaging drivers. No build, installer execution or publication is implied by workflow-only tasks.
+
+Hold pending work. Retire only merged, idle, verified workers. Close slots after verified evidence recovery. Use the legacy inventory and recovery commands in $isolith-workspace for older directories. Acceptance of a successor and explicit cleanup scope are both required. Check ownership, retained history, dependencies, local files, links and active users again before removal. Preserve published artifacts, unique assets and engineering evidence. Never force-remove, traverse junctions, delete unrelated paths or discard refs. Use Git worktree removal for registered checkouts.
+
+## Workflow regression tests
+
+From the repository root, run tools/test_isolith_slot.ps1 -FixtureParent <temporary-directory>, tools/test_isolith_workflow.ps1 -FixtureParent <temporary-directory>, tools/test_isolith_review.ps1 -FixtureParent <temporary-directory> and python -B tools/test_isolith_legacy.py. All use disposable repositories. These tests require no editor or GPU builds.

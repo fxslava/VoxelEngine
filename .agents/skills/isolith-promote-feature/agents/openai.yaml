@@ -1,0 +1,4 @@
+interface:
+  display_name: "ISOLITH Promote Feature"
+  short_description: "Gate local develop merges on explicit approval"
+  default_prompt: "Use $isolith-promote-feature to review this feature for local promotion."

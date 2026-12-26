@@ -2,8 +2,9 @@
 # Run after both release builds. Never install, rebuild or overwrite an earlier package.
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][string]$Canyon,
-    [Parameter(Mandatory)][string]$Mountain,
+    [Parameter(Mandatory,ParameterSetName='Stage')][string]$Canyon,
+    [Parameter(Mandatory,ParameterSetName='Stage')][string]$Mountain,
+    [Parameter(Mandatory,ParameterSetName='Verify')][switch]$VerifyOnly,
     [string]$CudaBuild='out/w4-cu',
     [string]$DxBuild='out/w4-dx',
     [string]$Destination='artifacts/ISOLITH/0.5.1',
@@ -14,6 +15,29 @@ $root=Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
     $out=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
+    if ($VerifyOnly) {
+        # Verify the original package set, including the exact Inno Setup
+        # input tree. Additional captures or logs do not invalidate a run.
+        $rows=Get-Content -LiteralPath "$out/SHA256SUMS.txt"
+        $paths=@{}
+        foreach ($row in $rows) {
+            $expected,$relative=$row -split '  ',2
+            if ($expected -notmatch '^[0-9a-f]{64}$' -or !$relative -or $paths.ContainsKey($relative) -or
+                [IO.Path]::IsPathRooted($relative) -or $relative.Contains('..')) {
+                throw "Invalid release checksum row $row"
+            }
+            if ((Get-FileHash -LiteralPath "$out/$relative").Hash -ne $expected) {
+                throw "Release checksum mismatch in $relative"
+            }
+            $paths[$relative]=$true
+        }
+        foreach ($file in 'build-manifest.json','Installer/ISOLITH-Editor-0.5.1-win-x64-Setup.exe',
+                          'Installer/portable/config/isolith.version','Portable/config/wave51.json','DX12/config/wave51.json') {
+            if (!$paths.ContainsKey($file)) { throw "Missing $file in checksum list" }
+        }
+        Write-Host "Verified $($paths.Count) distribution files without running Setup."
+        return
+    }
     $commit=git rev-parse --verify HEAD
     if ($LASTEXITCODE -or !$commit) { throw 'Cannot identify source revision' }
     $changes=git status --porcelain
@@ -93,4 +117,3 @@ try {
     [IO.Directory]::Delete($stage,$false)
     Write-Host "Published $out for $commit"
 } finally { Pop-Location }
-

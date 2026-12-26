@@ -181,7 +181,11 @@ namespace {
                 options.exerciseSculpt = options.showSculpt = true;
                 continue;
             }
-            if (wcscmp(argv[i], L"--show-sculpt") == 0) { options.showSculpt = true; continue; }
+            if (wcscmp(argv[i], L"--show-sculpt") == 0 || wcscmp(argv[i], L"--show-sculpt-voxel") == 0) {
+                options.showSculpt = true;
+                options.startVoxelSculpt = wcscmp(argv[i], L"--show-sculpt-voxel") == 0;
+                continue;
+            }
             if (wcscmp(argv[i], L"--terrain-script") == 0 && i+1 < argc) {
                 options.terrainScript = std::filesystem::absolute(argv[++i]).string();
                 continue;

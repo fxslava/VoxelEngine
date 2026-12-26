@@ -1,4 +1,5 @@
 #include "editor/terrainPanel.h"
+#include "editor/sculptPalette.h"
 #include "compute/svo/terrainTiming.h"
 #include "editor/editorCamera.h"
 #include "editor/editorScene.h"
@@ -21,15 +22,6 @@ namespace editor {
 using namespace compute::svo;
 namespace {
     using Tool = TerrainTool;
-    struct Choice { const char* text; Tool tool; };
-    constexpr Choice tools[2][8] = {
-        { { "^ Raise",Tool::Raise }, {"v Lower",Tool::Lower}, {"~ Smooth",Tool::Smooth},
-          {"_ Flatten",Tool::Flatten}, {"= Level",Tool::Level}, {"* Noise",Tool::Noise},
-          {"# Terrace",Tool::Terrace}, {"@ Stamp",Tool::Stamp} },
-        { {"+ Add",Tool::Add}, {"- Subtract",Tool::Subtract}, {"~ Smooth",Tool::Smooth},
-          {"_ Flatten",Tool::Flatten}, {"<> Inflate",Tool::Inflate}, {">< Deflate",Tool::Deflate},
-          {"* Noise",Tool::Noise}, {"@ Stamp",Tool::Stamp} }
-    };
     using Clock = std::chrono::steady_clock;
     int64_t micros(Clock::duration d) {
         return std::chrono::duration_cast<std::chrono::microseconds>(d).count();
@@ -309,20 +301,12 @@ struct TerrainPanel::Impl {
     TerrainSampler sampler;
     TerrainDispatch dispatch;
     uint64_t edit=0, generation=0;
-    bool writing=false, recording=false, active=false, voxel=false;
-    int history=0, preset=1;
-    TerrainDab brush;
-    float spacing=.25f;
-    uint64_t layers[2]={1,2};
-    int orders[2]={0,1};
+    bool writing=false, recording=false, active=false;
+    int history=0;
+    SculptPalette palette;
     TerrainImport options;
     char path[1024]{};
     bool replace=false, focusImport=false, importTab=false;
-    struct Preset {
-        float radius, strength, spacing, hardness, falloff;
-        bool square=false;
-    };
-    Preset presets[3]={{1,.25f,.25f,.8f,1},{5,1,.25f,.25f,1},{24,1,.25f,0,1}};
     std::shared_ptr<Drag> drag;
     Result preview;
     std::string status;
@@ -335,7 +319,7 @@ struct TerrainPanel::Impl {
     void cancel() {
         if(progress) progress->cancel=true;
         if(drag) {
-            if(recording) LOG_INFO("[SculptGesture] mode={} event=cancel time_us={}",voxel?"voxel":"height",nowUs());
+            if(recording) LOG_INFO("[SculptGesture] mode={} event=cancel time_us={}",palette.voxel?"voxel":"height",nowUs());
             drag->finish(true);
         }
         if(!writing) drag.reset();
@@ -419,9 +403,9 @@ struct TerrainPanel::Impl {
         ImGui::BeginDisabled(!replace || !*path || !o.layer || !o.width || !o.height || o.extentX<=0 || o.extentZ<=0);
         if(ImGui::Button("Import heightfield")) {
             o.path=path;
-            layers[0]=o.layer;
-            orders[0]=o.order;
-            voxel=false;
+            palette.layers[0]=o.layer;
+            palette.orders[0]=o.order;
+            palette.setMode(false);
             replace=false;
             publish(current,[in=o](TerrainStore& store,TerrainProgress& p){
                 if(!importTerrain(store,in,p)) return false;
@@ -440,8 +424,8 @@ struct TerrainPanel::Impl {
                 auto src=factory();
                 if(src) {
                     replace=false;
-                    layers[0]=o.layer;
-                    voxel=false;
+                    palette.layers[0]=o.layer;
+                    palette.setMode(false);
                     publish(current,[in=o,src](TerrainStore& store,TerrainProgress& p){
                         return projectTerrain(store,in,p,src);
                     });
@@ -450,56 +434,6 @@ struct TerrainPanel::Impl {
         }
         ImGui::EndDisabled();
     }
-    void brushes() {
-        if(ImGui::RadioButton("Heightfield",!voxel) && voxel) { voxel=false; brush.tool=Tool::Raise; }
-        ImGui::SameLine();
-        if(ImGui::RadioButton("Voxel",voxel) && !voxel) { voxel=true; brush.tool=Tool::Add; }
-        ImGui::InputScalar("Target ID",ImGuiDataType_U64,&layers[voxel]);
-        if(voxel) ImGui::InputInt("Order",&orders[1]);
-        if(!layers[voxel] || layers[0]==layers[1])
-            ImGui::TextWrapped("Choose separate nonzero height and voxel layer IDs.");
-        ImGui::Separator();
-        if(ImGui::BeginTable("Tools",2)) {
-            for(const auto& item:tools[voxel]) {
-                ImGui::TableNextColumn();
-                const bool on=item.tool==brush.tool;
-                if(on) ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(.1f,.46f,.58f,1));
-                if(ImGui::Button(item.text,{-1,0})) brush.tool=item.tool;
-                if(on) ImGui::PopStyleColor();
-            }
-            ImGui::EndTable();
-        }
-        if(ImGui::Combo("Preset",&preset,"Detail\0Standard\0Broad\0")) {
-            const auto& p=presets[preset];
-            brush.radius=p.radius;
-            brush.strength=p.strength;
-            brush.hardness=p.hardness;
-            brush.falloff=p.falloff;
-            brush.square=p.square;
-            spacing=p.spacing;
-        }
-        ImGui::DragFloat("Radius (m)",&brush.radius,.1f,.05f,500.f,"%.2f",ImGuiSliderFlags_AlwaysClamp);
-        const bool displacement=!voxel && (brush.tool==Tool::Raise || brush.tool==Tool::Lower ||
-                                              brush.tool==Tool::Noise || brush.tool==Tool::Stamp);
-        if(!displacement) brush.strength=std::min(1.f,brush.strength);
-        ImGui::SliderFloat(displacement?"Strength (m)":"Strength",&brush.strength,.01f,
-                           displacement?20.f:1.f,"%.2f",ImGuiSliderFlags_AlwaysClamp);
-        ImGui::SliderFloat("Spacing / R",&spacing,.05f,1.f,"%.2f",ImGuiSliderFlags_AlwaysClamp);
-        ImGui::SliderFloat("Hardness",&brush.hardness,0,1,"%.2f",ImGuiSliderFlags_AlwaysClamp);
-        ImGui::SliderFloat("Falloff",&brush.falloff,.1f,5.f,"%.2f",ImGuiSliderFlags_AlwaysClamp);
-        ImGui::Checkbox(voxel?"Box":"Square",&brush.square);
-        ImGui::SameLine();
-        ImGui::Checkbox("Invert",&brush.invert);
-        if(brush.tool==Tool::Flatten || brush.tool==Tool::Terrace)
-            ImGui::InputFloat("Reference Y",&brush.reference);
-        if(brush.tool==Tool::Noise || brush.tool==Tool::Terrace)
-            ImGui::DragFloat(brush.tool==Tool::Noise?"Frequency":"Step (m)",&brush.frequency,.05f,.001f,100.f,"%.3f",ImGuiSliderFlags_AlwaysClamp);
-        if(ImGui::Button("Update session preset"))
-            presets[preset]={brush.radius,brush.strength,spacing,brush.hardness,brush.falloff,brush.square};
-        ImGui::TextWrapped("Drag on the surface. Ctrl inverts, Shift smooths, Esc cancels. Release to commit the preview as one stroke.");
-        if(!voxel) ImGui::TextWrapped("Select an imported height patch. For caves or overhangs use Voxel.");
-    }
-
     void input(EditorCamera& camera,ViewportPanel& viewport,const SceneEdits& current,const Factory& factory) {
         const auto& io=ImGui::GetIO();
         const auto& v=viewport.state();
@@ -511,7 +445,10 @@ struct TerrainPanel::Impl {
             status="Stroke cancelled outside the viewport.";
             return;
         }
-        if(!layers[voxel] || layers[0]==layers[1]) return;
+        if(!palette.validTarget()) return;
+        const auto& brush=palette.brush;
+        const bool voxel=palette.voxel;
+        const float spacing=palette.spacing;
         if(over && (!drag || recording)) {
             DirectX::XMFLOAT3 eye,dir;
             if(!camera.screenPointToRay((io.MousePos.x-o.x)*2/s.x-1,1-(io.MousePos.y-o.y)*2/s.y,eye,dir)) {
@@ -572,7 +509,7 @@ struct TerrainPanel::Impl {
         // consumer or wait for the button to come up.
         if(drag && !task.valid()) {
             publish(current,[current,worker=drag,sample=sampler,kernel=dispatch,b=brush,step=brush.radius*spacing,
-                             vol=voxel,id=layers[voxel],order=orders[voxel]](TerrainStore& store,TerrainProgress& p){
+                             vol=voxel,id=palette.layers[voxel],order=palette.orders[voxel]](TerrainStore& store,TerrainProgress& p){
                 Path path{store.grid(),sample,p,{id,order,{},kernel},b,step};
                 return worker->run(current,path,vol);
             });
@@ -610,29 +547,50 @@ struct TerrainPanel::Impl {
             ImGui::SetNextWindowDockID(details->DockId,ImGuiCond_FirstUseEver);
         if(!active) ImGui::SetNextWindowFocus();
         active=true;
-        ImGui::SetNextWindowSize({340,620},ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize({352,540},ImGuiCond_FirstUseEver);
+        constexpr auto accent=IM_COL32(241,113,30,255);
+        ImGui::PushStyleColor(ImGuiCol_TabSelectedOverline,accent);
+        ImGui::PushStyleColor(ImGuiCol_TabDimmedSelectedOverline,accent);
+        ImGui::PushStyleColor(ImGuiCol_CheckMark,accent);
+        ImGui::PushStyleColor(ImGuiCol_SliderGrab,accent);
+        ImGui::PushStyleColor(ImGuiCol_SliderGrabActive,IM_COL32(255,156,80,255));
+        ImGui::PushStyleColor(ImGuiCol_PlotHistogram,accent);
         if(ImGui::Begin("Sculpt",&show)) {
-            ImGui::BeginDisabled(busy());
-            if(ImGui::Button("Undo terrain")) history=-1;
-            ImGui::SameLine();
-            if(ImGui::Button("Redo terrain")) history=1;
-            ImGui::EndDisabled();
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{5,3});
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{4,4});
+            // Reserve a single stable status row. A hover ray completing must
+            // never move the controls out from under a pointer on its way in.
             if(busy()) {
+                const auto room=ImGui::GetContentRegionAvail().x-ImGui::CalcTextSize("Cancel").x-16;
+                ImGui::ProgressBar(writing ? progress->fraction.load() : 0.f,
+                                   {std::max(1.f,room),0},recording ? "Live stroke" : nullptr);
                 ImGui::SameLine();
                 if(ImGui::Button("Cancel")) cancel();
-                if(writing) ImGui::ProgressBar(progress->fraction.load());
+            } else {
+                ImGui::AlignTextToFramePadding();
+                if(!gridReady) ImGui::TextWrapped("Restore the edited grid dimensions, origin and pitch.");
+                else if(!status.empty()) {
+                    ImGui::TextUnformatted(status.c_str());
+                    ImGui::SetItemTooltip("%s",status.c_str());
+                } else if(task.valid()) ImGui::TextUnformatted("Resolving surface...");
+                else if(resolved && preview.ray==TerrainRay::Hit) {
+                    const auto& h=preview.hit;
+                    ImGui::Text("Hit    %.2f    %.2f    %.2f m",h.point.x,h.point.y,h.point.z);
+                    ImGui::SetItemTooltip("Normal   %.2f   %.2f   %.2f",h.normal.x,h.normal.y,h.normal.z);
+                } else if(resolved) ImGui::TextUnformatted("No surface hit");
+                else ImGui::TextUnformatted("Ctrl   Invert      Shift   Smooth      Esc   Cancel");
             }
-            if(!gridReady) ImGui::TextWrapped("Restore the edited grid dimensions, origin and pitch.");
-            if(!status.empty()) ImGui::TextWrapped("%s",status.c_str());
-            if(task.valid() && !writing) ImGui::TextDisabled("Resolving surface...");
-            else if(resolved && preview.ray==TerrainRay::Hit) {
-                const auto& h=preview.hit;
-                ImGui::Text("Hit %.2f  %.2f  %.2f",h.point.x,h.point.y,h.point.z);
-                ImGui::TextDisabled("Normal %.2f  %.2f  %.2f",h.normal.x,h.normal.y,h.normal.z);
-            } else if(resolved) ImGui::TextDisabled("No surface hit");
             ImGui::BeginDisabled(busy());
             if(ImGui::BeginTabBar("Terrain")) {
-                if(ImGui::BeginTabItem("Brushes")) { importTab=false; brushes(); ImGui::EndTabItem(); }
+                if(ImGui::TabItemButton("Undo",ImGuiTabItemFlags_Trailing)) history=-1;
+                ImGui::SetItemTooltip("Undo terrain edit");
+                if(ImGui::TabItemButton("Redo",ImGuiTabItemFlags_Trailing)) history=1;
+                ImGui::SetItemTooltip("Redo terrain edit");
+                if(ImGui::BeginTabItem("Brushes")) {
+                    importTab=false;
+                    palette.draw();
+                    ImGui::EndTabItem();
+                }
                 if(ImGui::BeginTabItem("Gaea import",nullptr,focusImport ? ImGuiTabItemFlags_SetSelected : 0)) {
                     focusImport=false;
                     importTab=true;
@@ -644,8 +602,10 @@ struct TerrainPanel::Impl {
                 ImGui::EndTabBar();
             }
             ImGui::EndDisabled();
+            ImGui::PopStyleVar(2);
         }
         ImGui::End();
+        ImGui::PopStyleColor(6);
         if(!show) { viewport.setSculptMode(false); cancel(); return; }
         if(writing && !recording) return;
         if(history) {
@@ -686,8 +646,7 @@ void TerrainPanel::selectImport(const std::string& path) {
 }
 void TerrainPanel::setReplayBrush(bool voxel) {
     if(busy()) return;
-    state->voxel=voxel;
-    state->brush.tool=voxel?Tool::Add:Tool::Raise;
+    state->palette.setMode(voxel);
 }
 void TerrainPanel::cancelStroke() {
     if(state->drag) state->cancel();

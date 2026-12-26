@@ -512,6 +512,10 @@ namespace editor {
         }
         if (runOptions.showSculpt) {
             viewport.setSculptMode(true);
+            if (runOptions.startVoxelSculpt) {
+                terrainPanel.setReplayBrush(true);
+                runOptions.startVoxelSculpt = false;
+            }
             runOptions.showSculpt = false;
         }
         terrainPanel.draw(scene, camera, viewport, [this] { return terrainSampler(); },brushDispatch,frame,inputUs);

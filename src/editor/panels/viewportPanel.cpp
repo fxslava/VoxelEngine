@@ -468,13 +468,16 @@ namespace editor {
 
             const bool activeBrush = sculptMode;
             if (activeBrush) {
-                ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+                ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(241,113,30,255));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(255,156,80,255));
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(241,113,30,255));
+                ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(22,20,19,255));
             }
             if (ImGui::Button("Sculpt")) {
                 sculptMode = !sculptMode;
                 if (sculptMode) pickMode = false;
             }
-            if (activeBrush) ImGui::PopStyleColor();
+            if (activeBrush) ImGui::PopStyleColor(4);
 
             ImGui::EndDisabled();
 

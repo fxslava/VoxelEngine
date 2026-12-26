@@ -235,7 +235,7 @@ PendingMesh PingPongMeshCache::appendMesh(uint32_t macroIdx, uint32_t lod, uint3
     PendingMesh out;
     if (!isReady() || vertexCount == 0 || lod >= svo::SVO_MAX_LODS) return out;
 
-    if (m_scratchHead + vertexCount > m_scratchCapacity) {
+    if (vertexCount > m_scratchCapacity - m_scratchHead) {
         ++m_stats.scratchRefusals;
         ++m_stats.scratchRefusalsByLod[lod];
         return out;
@@ -333,39 +333,68 @@ PromoteResult PingPongMeshCache::promoteScratch(CUstream stream) {
     PromoteResult result;
     if (!isReady() || m_pending.empty()) return result;
 
-    if (m_head + m_scratchHead > m_capacityVertices && compactAndSwap(stream)) {
-        result.compacted = true;
-        result.swapped   = true;
-    }
-
     const uint32_t srcAnchor = m_pending.front().scratchFirstVertex;
-    const uint32_t space     = m_capacityVertices - m_head;
+    const uint32_t span = m_scratchHead - srcAnchor;
+    const bool pressure = span > m_capacityVertices - m_head;
+    std::vector<uint32_t> replace;
+    const auto copy = [&](CUdeviceptr dst, uint32_t first, uint32_t count) {
+        const auto res = cuMemcpyDtoDAsync(dst, m_dScratch + vertexBytes(first), vertexBytes(count), stream);
+        if (res != CUDA_SUCCESS) CUDA_CHECK(res);
+        return res == CUDA_SUCCESS;
+    };
+    if (!pressure) {
+        // Ordinary appends are still one contiguous device copy.
+        if (!copy(m_dBuffer[m_active] + vertexBytes(m_head), srcAnchor, span))
+            replace.assign(m_blocks.size(), UINT32_MAX);
+    } else {
+        // Preflight against the *resulting* live set. Count each old run
+        // once, credit shrinking runs first, then fit growth in queue order.
+        // An oversized request must not block a later affordable replacement.
+        replace.assign(m_blocks.size(), UINT32_MAX);
+        for (uint32_t i = 0; i < m_pending.size(); ++i) replace[m_pending[i].handle] = i;
+        uint32_t remaining = m_capacityVertices - m_liveVertices;
+        uint32_t survivors = m_liveVertices;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (uint32_t i = 0; i < m_pending.size(); ++i) {
+                const auto& p = m_pending[i];
+                if (replace[p.handle] != i) continue;
+                const auto& block = m_blocks[p.handle];
+                const uint32_t old = block.live ? block.vertexCount : 0;
+                if ((p.vertexCount > old) != (pass == 1)) continue;
+                if (p.vertexCount > remaining + old) {
+                    replace[p.handle] = UINT32_MAX;
+                    continue;
+                }
+                remaining = remaining + old - p.vertexCount;
+                survivors -= old;
+            }
+        }
 
-    uint32_t copiedVertices = 0;
-    uint32_t accepted       = 0;
-    for (const Pending& p : m_pending) {
-        const uint32_t end = (p.scratchFirstVertex - srcAnchor) + p.vertexCount;
-        if (end > space) break;
-        copiedVertices = end;
-        ++accepted;
-    }
-
-    if (copiedVertices > 0) {
-        const CUresult res = cuMemcpyDtoDAsync(m_dBuffer[m_active] + vertexBytes(m_head),
-                                               m_dScratch + vertexBytes(srcAnchor),
-                                               vertexBytes(copiedVertices), stream);
-        if (res != CUDA_SUCCESS) {
-            CUDA_CHECK(res);
-
-            m_pending.clear();
-            return result;
+        // Stage new runs behind the exact compacted survivor prefix in
+        // the passive buffer. The old active buffer and table remain valid
+        // until every copy and the existing scan can be issued together.
+        uint32_t tail = survivors;
+        bool staged = true;
+        for (uint32_t i = 0; i < m_pending.size(); ++i) {
+            const auto& p = m_pending[i];
+            if (replace[p.handle] != i) continue;
+            staged = copy(m_dBuffer[m_active ^ 1u] + vertexBytes(tail), p.scratchFirstVertex, p.vertexCount);
+            if (!staged) break;
+            tail += p.vertexCount;
+        }
+        if (staged && compactSurvivors(stream, replace)) {
+            m_liveVertices = survivors;
+            result.compacted = result.swapped = true;
+        } else {
+            // Copy or scan setup failed. Leave all old runs intact.
+            std::fill(replace.begin(), replace.end(), UINT32_MAX);
         }
     }
 
     for (uint32_t i = 0; i < m_pending.size(); ++i) {
         const Pending& p = m_pending[i];
 
-        if (i >= accepted) {
+        if (!replace.empty() && replace[p.handle] != i) {
             ++result.meshesRefused;
             ++m_stats.promoteRefusals;
             if (p.handle < m_blocks.size()) {
@@ -373,13 +402,13 @@ PromoteResult PingPongMeshCache::promoteScratch(CUstream stream) {
                 if (lod < svo::SVO_MAX_LODS) ++m_stats.promoteRefusalsByLod[lod];
             }
 
-            if (p.handle < m_blocks.size() && !m_blocks[p.handle].live) freeHandle(p.handle);
+            if (replace[p.handle] == UINT32_MAX && !m_blocks[p.handle].live &&
+                m_blocks[p.handle].key != kInvalidMeshKey) freeHandle(p.handle);
             continue;
         }
 
-        const uint32_t first = m_head + (p.scratchFirstVertex - srcAnchor);
-
-        killBlock(p.handle);
+        const uint32_t first = m_head + result.verticesCopied;
+        if (!pressure) killBlock(p.handle);
 
         Block& block = m_blocks[p.handle];
         block.firstVertex = first;
@@ -394,7 +423,7 @@ PromoteResult PingPongMeshCache::promoteScratch(CUstream stream) {
         result.verticesCopied += p.vertexCount;
     }
 
-    m_head += copiedVertices;
+    m_head += result.verticesCopied;
     m_pending.clear();
 
     ++m_stats.promotions;
@@ -414,6 +443,7 @@ bool PingPongMeshCache::ensureCompactBuffers(uint32_t blockCount) {
         if (*p) { cuMemFree(*p); *p = 0; }
     }
 
+    m_scanCapacity = 0; // A partial allocation cannot satisfy a later retry.
     const size_t bytes = static_cast<size_t>(capacity) * sizeof(uint32_t);
     if (cuMemAlloc(&m_dSrcFirst, bytes) != CUDA_SUCCESS ||
         cuMemAlloc(&m_dCounts,   bytes) != CUDA_SUCCESS ||
@@ -438,11 +468,16 @@ bool PingPongMeshCache::ensureCompactBuffers(uint32_t blockCount) {
 // conditional compaction is a scheduling variable that has to be reasoned about on
 // every frame it does not run; a scan over a few thousand blocks is not.
 bool PingPongMeshCache::compactAndSwap(CUstream stream) {
+    return compactSurvivors(stream, {});
+}
+
+bool PingPongMeshCache::compactSurvivors(CUstream stream, const std::vector<uint32_t>& replace) {
     if (!isReady()) return false;
 
     m_compactOrder.clear();
     for (uint32_t handle = 0; handle < m_blocks.size(); ++handle) {
-        if (m_blocks[handle].live) m_compactOrder.push_back(handle);
+        if (m_blocks[handle].live && (replace.empty() || replace[handle] == UINT32_MAX))
+            m_compactOrder.push_back(handle);
     }
 
     if (m_compactOrder.empty()) {
@@ -477,9 +512,13 @@ bool PingPongMeshCache::compactAndSwap(CUstream stream) {
     }
 
     const size_t bytes = static_cast<size_t>(n) * sizeof(uint32_t);
-    CUDA_CHECK(cuMemcpyHtoDAsync(m_dSrcFirst, m_hostSrcFirst.data(), bytes, stream));
-    CUDA_CHECK(cuMemcpyHtoDAsync(m_dCounts,   m_hostCounts.data(),   bytes, stream));
-    CUDA_CHECK(cuMemcpyHtoDAsync(m_dHandles,  m_hostHandles.data(),  bytes, stream));
+    const auto upload = [&](CUdeviceptr dst, const std::vector<uint32_t>& host) {
+        const auto res = cuMemcpyHtoDAsync(dst, host.data(), bytes, stream);
+        if (res != CUDA_SUCCESS) CUDA_CHECK(res);
+        return res == CUDA_SUCCESS;
+    };
+    if (!upload(m_dSrcFirst, m_hostSrcFirst) || !upload(m_dCounts, m_hostCounts) ||
+        !upload(m_dHandles, m_hostHandles)) return false;
 
     const uint32_t passive = m_active ^ 1u;
 

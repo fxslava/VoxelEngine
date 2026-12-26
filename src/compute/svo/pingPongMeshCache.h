@@ -237,6 +237,7 @@ namespace compute::render {
         CUevent m_compactEnd   = nullptr;
 
         bool ensureCompactBuffers(uint32_t blockCount);
+        bool compactSurvivors(CUstream stream, const std::vector<uint32_t>& replace);
 
         PingPongMeshCacheStats m_stats;
 

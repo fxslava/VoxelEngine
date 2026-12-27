@@ -362,7 +362,8 @@ namespace {
                 // space. Skipping it would restore A in every page outside B.
                 if (layer->isProceduralLayer && layer->op == core::VoxelBlendMode::Intersect) {
                     const auto* content = m_tree.find(layer->layerContent);
-                    if (content && content->effectiveEnabled) {
+                    if (content && content->effectiveEnabled && !content->profileOnly &&
+                        (content->kind!=core::VoxelPrimitiveKind::Spline || content->shape.valid)) {
                         accumulator = kNoNode;
                         if (m_seedDensity) {
                             // A seeded intersection with air must write air.

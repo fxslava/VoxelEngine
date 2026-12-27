@@ -787,7 +787,8 @@ uint64_t CsgTree::computeStackMaskSignature() const {
         if (!layer || !layer->isProceduralLayer || layer->op != core::VoxelBlendMode::Intersect)
             continue;
         const auto* operand = find(layer->layerContent);
-        if (!operand || !operand->effectiveEnabled) continue;
+        if (!operand || !operand->effectiveEnabled || operand->profileOnly ||
+            (operand->kind==core::VoxelPrimitiveKind::Spline && !operand->shape.valid)) continue;
         if (!hash) hash = 1469598103934665603ull;
         mix(hash, uuid);
         mix(hash, static_cast<uint64_t>(static_cast<int64_t>(layer->layerOrder)));

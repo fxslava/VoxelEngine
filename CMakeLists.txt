@@ -190,14 +190,12 @@ engine_target_defaults(engine_core)
 # Keeping it PRIVATE is what forces physicsEngine.h to be Jolt-free (it holds a
 # pimpl) and confines planetGravity.h to this target's .cpp files.
 # ===========================================================================
-if(VOXEL_ENABLE_CUDA)
 add_library(engine_physics STATIC ${ENGINE_PHYSICS_SOURCES})
 
 target_link_libraries(engine_physics PUBLIC engine_core)
 target_link_libraries(engine_physics PRIVATE Jolt)
 
 engine_target_defaults(engine_physics)
-endif()
 
 # ===========================================================================
 # 3. ENGINE_RHI -- Render Hardware Interface. Owns Direct3D 12.
@@ -232,6 +230,11 @@ engine_target_defaults(engine_rhi)
 
 enable_testing()
 include(NativeDX12)
+
+add_executable(TerrainPhysicsTests
+    tests/suites/test_terrain_physics_world.cpp)
+target_link_libraries(TerrainPhysicsTests PRIVATE engine_physics GTest::gtest_main)
+add_test(NAME TerrainPhysics COMMAND TerrainPhysicsTests)
 
 # Device-free tests use the shared editor code in both build configurations.
 add_executable(EditorShortcutTests

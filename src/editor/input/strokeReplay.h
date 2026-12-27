@@ -11,13 +11,13 @@ struct StrokeReplay {
     bool gap() const { return tick >= 73 && tick < 78; }
     bool sky() const {
         return gap() && (route == "mixed" || route == "release" || route == "escape" ||
-                         route == "moving" || route == "height" || route == "cut");
+                         route == "moving" || route=="docked" || route=="live" || route == "height" || route == "cut");
     }
     bool down() const {
         if (route == "idle" || tick < 0) return false;
         if (route == "click" || route=="pending-click") return tick == 0;
         if (route == "double") return tick == 0 || (tick >= 2 && tick < 12);
-        if (route == "release") return tick < 76;
+        if (route == "release" || route=="outside-release") return tick < 76;
         return tick < 110;
     }
     bool smooth() const {

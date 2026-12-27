@@ -133,6 +133,8 @@ namespace editor {
         bootProgress.setStatus("Initializing Direct3D 12");
         renderer.initialize(mainWindow.getHandle(), settings);
         rendererLive = true;
+        // A replay must not inherit or rewrite a user's floating panel positions.
+        if (runOptions.exerciseSculpt || runOptions.exerciseShortcuts) ImGui::GetIO().IniFilename=nullptr;
 
         mainWindow.setRenderer(&renderer);
 
@@ -1724,15 +1726,22 @@ namespace editor {
                     auto o=viewport.imageOrigin(), s=viewport.imageExtent();
                     const auto f=replay.tick;
                     const float t=std::clamp(float(f)/109.f,0.f,1.f);
-                    const bool outside=replay.route=="outside" && replay.gap();
-                    const ImVec2 point{o.x+s.x*(outside ? -0.02f : f < -15 ? .5f : .415f+t*.17f),o.y+s.y*.5f};
+                    const bool outside=(replay.route=="outside" || replay.route=="outside-release") && replay.gap();
+                    const ImVec2 point{o.x+s.x*(outside ? -0.02f : f < -15 ? .5f : .46f+t*.13f),o.y+s.y*.5f};
                     if (f>=-30 && f<=-12)
                         LOG_INFO("[StrokeSetup] tick={} focused={} hovered={} available={} sculpt={} ready={} tool={}",
                                  f,viewport.state().focused,viewport.state().hovered,viewport.canSculpt(),viewport.isSculptMode(),
                                  terrainPanel.brushReady(),terrainPanel.toolId());
+                    if (f==-13 && replay.route!="height" && terrainPanel.toolId()!="Sculpt.ClayBuild") {
+                        LOG_ERROR("[StrokeSetup] Clay Build shortcut failed");
+                        bootStage=BootStage::Failed;
+                        break;
+                    }
                     if (f==-13 && replay.route!="height")
                         terrainPanel.configureClayReplay(runOptions.clayAlpha,runOptions.clayRadius,runOptions.captureDir);
                     // Look away from the terrain, exercising the real picker on empty space.
+                    if (replay.route=="docked" && f==78)
+                        camera.setPose(camera.getPosition(),0.f,runOptions.headlessPitch,camera.getFocusDistance());
                     if (replay.sky())
                         camera.setPose(camera.getPosition(),0.f,-1.45f,camera.getFocusDistance());
                     renderer.replayStroke(point,replay);

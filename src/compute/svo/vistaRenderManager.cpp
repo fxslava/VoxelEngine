@@ -340,7 +340,8 @@ namespace compute::render {
 
     void VistaRenderManager::buildCover(const std::vector<svo::NeededChunk>& leaves,
                                          const MeshResolution& cache,
-                                         std::unordered_set<svo::PageKey>& selected) {
+                                         std::unordered_set<svo::PageKey>& selected,
+                                         const std::function<bool(svo::PageKey,svo::PageKey)>& canReplace) {
         using namespace svo;
         clear();
         const auto unit=[&](PageKey k) {
@@ -350,7 +351,45 @@ namespace compute::render {
         const auto cover=[&](PageKey k){ return runFor(pageKeyLod(k),unit(k),cache).valid(); };
         const auto ready=[&](PageKey k){ return cover(k) || meshedEmpty(pageKeyLod(k),unit(k)); };
         m_stats.roots=m_stats.visited=uint32_t(leaves.size());
-        m_stats.holes=AdaptiveResidency::selectCover(leaves,ready,cover,selected,m_stats.heldCoarse);
+        std::unordered_set<PageKey> proposal;
+        m_stats.holes=AdaptiveResidency::selectCover(leaves,ready,cover,proposal,m_stats.heldCoarse);
+        if (canReplace && !selected.empty()) {
+            // Previous and proposed selections are disjoint cuts. Their
+            // differences are whole parent-to-children handoffs, or the
+            // reverse when a new sibling is still being admitted.
+            const auto regroup = [&](const auto& fine, const auto& coarse, bool splitting) {
+                std::unordered_map<PageKey,std::vector<PageKey>> families;
+                for (auto k : fine) {
+                    if (coarse.count(k)) continue;
+                    auto p=k;
+                    while (pageKeyLod(p)+1<SVO_MAX_LODS) {
+                        p=parentKeyOf(p);
+                        if (!coarse.count(p)) continue;
+                        families[p].push_back(k);
+                        break;
+                    }
+                }
+                for (const auto& [parent, children] : families) {
+                    const bool safe=std::all_of(children.begin(),children.end(),[&](PageKey child) {
+                        return splitting ? canReplace(parent,child) : canReplace(child,parent);
+                    });
+                    if (safe) continue;
+                    // Never suppress the only valid coverage. In particular
+                    // a capacity sweep may already have removed the old run.
+                    if (splitting && ready(parent)) {
+                        for (auto child : children) proposal.erase(child);
+                        proposal.insert(parent);
+                        ++m_stats.heldCoarse;
+                    } else if (!splitting && std::all_of(children.begin(),children.end(),ready)) {
+                        proposal.erase(parent);
+                        proposal.insert(children.begin(),children.end());
+                    }
+                }
+            };
+            regroup(proposal,selected,true);
+            regroup(selected,proposal,false);
+        }
+        selected.swap(proposal);
         for (auto k : selected) {
             const auto l=pageKeyLod(k);
             auto run=runFor(l,unit(k),cache);

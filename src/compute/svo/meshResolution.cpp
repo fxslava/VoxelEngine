@@ -127,7 +127,8 @@ namespace compute::render {
                                                          float camVoxZ,
                                                          const memory::MeshBudgetCeiling& ceiling,
                                                          std::vector<ReleasedRun>& released,
-                                                         const std::unordered_set<uint64_t>* demand) {
+                                                         const std::unordered_set<uint64_t>* demand,
+                                                         const std::unordered_set<uint64_t>* priority) {
         // Only pay for the spatial index during a capacity sweep. CUDA
         // stores runs on L0 anchors, including all higher cascades.
         std::unordered_set<svo::PageKey> available;
@@ -171,6 +172,12 @@ namespace compute::render {
                                            ? record.lod[lod].vertexCount : 0u;
                 if (!ceiling.adaptive || !demand || !candidate.lodVertices[lod]) continue;
                 const auto k=svo::makePageKey(record.cx,record.cy,record.cz,lod);
+                // Treat the feasible explicit pyramid as required coverage
+                // even if an older parent could have drawn in its place.
+                if (priority && priority->count(k)) {
+                    candidate.demanded |= uint16_t(1u<<lod);
+                    continue;
+                }
                 if (!demand->count(k) && !backing.count(k)) continue;
                 candidate.demanded |= uint16_t(1u<<lod);
                 for (auto l=lod+1; l<svo::SVO_MAX_LODS; ++l) {

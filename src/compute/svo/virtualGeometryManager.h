@@ -461,6 +461,9 @@ namespace compute::svo {
             return adaptiveTraversal() ? &m_neededSeen : nullptr;
         }
 
+        const std::unordered_set<PageKey>& priorityAnchors() const { return m_priorityAnchors; }
+        void traceDrawCommands(uint32_t lod, uint32_t count) const;
+
         const VirtualGeometryStats& stats() const { return m_stats; }
 
         bool isResident(PageKey key) const override;
@@ -702,6 +705,8 @@ namespace compute::svo {
         AdaptiveResidency m_adaptive;
         std::vector<NeededChunk> m_leaves, m_frontier;
         std::unordered_set<PageKey> m_selected;
+        std::unordered_set<PageKey> m_priorityAnchors;
+        uint64_t m_interestWatermark = 0;
         float m_focalPixels = 0;
         uint64_t m_feedbackEpoch = 1;
         unsigned m_starvedFrames = 0;
@@ -751,6 +756,16 @@ namespace compute::svo {
         uint32_t m_cellArenaCells = 0;
 
         std::vector<McBatchChunk> m_batchChunks;
+        // Diagnostic metadata only. The existing estimate and mesh events
+        // establish completion without introducing a device wait.
+        struct Submission {
+            VoxelChunkKey key;
+            uint32_t slot;
+            uint64_t revision;
+            bool refresh;
+        };
+        std::vector<Submission> m_waveTrace, m_meshTrace;
+        void traceCompletedMesh();
         std::vector<uint32_t>     m_cellBase;
 
         // The batch the GPU timing about to be read belongs to. The pair is sampled one
@@ -834,6 +849,7 @@ namespace compute::svo {
         std::unordered_map<uint32_t, render::PendingResolution> m_publishing;
         std::vector<uint32_t>                                  m_publishOrder;
 
+        std::unordered_map<PageKey, VistaDemand> m_densityPriorities;
         std::vector<PageKey>       m_densityNeeded;
         std::vector<PageOperation> m_densityOps;
         std::unordered_set<PageKey> m_densitySeen;

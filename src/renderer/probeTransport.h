@@ -51,13 +51,15 @@ class ProbeTransport {
         }
     };
     struct Ring {
-        Buffer table,jobs;
+        Buffer table,jobs,counts;
+        rhi::gpuBuffer readback;
+        bool counted=false;
         std::unique_ptr<Buffer> oldAtlas,oldCells;
     };
     std::vector<std::unique_ptr<Ring>> ring;
     std::unique_ptr<Buffer> atlas,cells;
     ProbeScheduler scheduler;
-    ID3D12PipelineState *voxelize=nullptr,*clear=nullptr,*trace=nullptr;
+    ID3D12PipelineState *voxelize=nullptr,*clear=nullptr,*trace=nullptr,*classify=nullptr;
     ID3D12RootSignature* signature=nullptr;
     static void bind(const RenderContext& ctx,rhi::d3d12CommandList& cmd,const LightingData& d) {
         auto cb=ctx.dynamicBuffers->allocate(ctx.frameIndex,sizeof(d),256);
@@ -77,6 +79,7 @@ public:
                                    layout,{},DXGI_FORMAT_UNKNOWN,state);
         clear=pm->getComputePSO("ClearSurfaces",{path,L"Clear",L"cs_6_2",{}});
         path=core::getAssetFullPath(L"shaders/probeTrace.hlsl");
+        classify=pm->getComputePSO("CountProbes",{path,L"Count",L"cs_6_2",{}});
         trace=pm->getComputePSO("TraceProbes",{path,L"Trace",L"cs_6_2",{}});
     }
     template<class Draw> void capture(const RenderContext& ctx,rhi::d3d12CommandList& cmd,
@@ -84,6 +87,21 @@ public:
         auto& f=*ring[ctx.frameIndex];
         auto& s=gLightingSettings;
         auto& stats=gLightingStats;
+        // The frame allocator fence already retired this ring element.
+        if(f.counted) {
+            auto values=static_cast<const U*>(f.readback.mapForRead(2048*4));
+            if(values) {
+                U good=0,bad=0;
+                for(U i=0;i<2048;++i) {
+                    good+=values[i]&65535;
+                    bad+=values[i]>>16;
+                }
+                stats.classifiedActive=good;
+                stats.classifiedInvalid=bad;
+                f.readback.unmapAfterRead();
+            }
+            f.counted=false;
+        }
         f.oldAtlas.reset();
         f.oldCells.reset();
         U bytes=s.gi ? U(s.probeMemoryMB)<<20 : 0;
@@ -95,6 +113,7 @@ public:
         if(!s.gi) {
             f.oldCells=std::move(cells);
             stats.updates=stats.activeProbes=stats.invalidProbes=stats.residentPages=0;
+            stats.classifiedActive=stats.classifiedInvalid=0;
             stats.convergenceMs=-1;
             return;
         }
@@ -109,6 +128,10 @@ public:
         if(!f.table.data.isValid()) {
             f.table.create(ctx.device,sizeof(scheduler.table),false);
             f.jobs.create(ctx.device,2048*sizeof(ProbeUpdate),false);
+            f.counts.create(ctx.device,2048*4,true);
+            if(!f.readback.create(ctx.device->getAllocator(),2048*4,D3D12_HEAP_TYPE_READBACK,
+                                  D3D12_RESOURCE_STATE_COPY_DEST))
+                throw std::runtime_error("Probe statistics");
         }
         auto inv=DirectX::XMMatrixInverse(nullptr,ctx.viewMatrix);
         DirectX::XMFLOAT3 p,forward;
@@ -125,7 +148,7 @@ public:
         for(auto v:s.skyColor)mix(v);
         for(auto v:gLightingFixture)mix(v);
         for(float v:{s.azimuth,s.elevation,s.sunIntensity,s.skyIntensity,s.shadowDistance,
-                     float(s.shadows),float(s.resolution),float(s.cascades),s.normalBias,s.depthBias})mix(v);
+                     float(s.shadows),float(s.pcf),float(s.resolution),float(s.cascades),s.normalBias,s.depthBias})mix(v);
         for(auto v:s.splits)mix(v);
         scheduler.schedule({p.x,p.y,p.z},{forward.x,forward.y,forward.z},d.spacing,
                            bytes/(64*stride),s.updateBudget,key,ctx.registry);
@@ -134,7 +157,10 @@ public:
         stats.invalidProbes=scheduler.invalidProbes;
         stats.residentPages=scheduler.residentPages;
         stats.convergenceMs=scheduler.convergenceMs;
-        if(!stats.updates)return;
+        if(!stats.updates) {
+            stats.classifiedActive=stats.classifiedInvalid=0;
+            return;
+        }
         f.table.upload(scheduler.table.data(),sizeof(scheduler.table));
         f.jobs.upload(scheduler.updates.data(),stats.updates*sizeof(ProbeUpdate));
         d.cells=cells->uav.index;
@@ -174,8 +200,16 @@ public:
         cmd.setPipelineState(trace);
         bind(ctx,cmd,d);
         cmd.dispatch(U(scheduler.updates.size()),1,1);
-        cmd.transitionBarrier(&atlas->data,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        cmd.transitionBarrier(&atlas->data,D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
         d.atlas=atlas->srv.index;
+        cmd.transitionBarrier(&f.counts.data,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        bind(ctx,cmd,d);
+        cmd.setPipelineState(classify);
+        cmd.pushComputeConstants(std::array<U,4>{f.counts.uav.index,0,0,0});
+        cmd.dispatch(2048,1,1);
+        cmd.transitionBarrier(&f.counts.data,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmd.getGraphicsCommandList()->CopyBufferRegion(f.readback.getNative(),0,f.counts.data.getNative(),0,2048*4);
+        f.counted=true;
     }
 };
 }

@@ -43,7 +43,7 @@ float4 PSMain(VSOutput input) : SV_Target {
     float4 albedoMetal = Textures[ld_albedoTexIdx].SampleLevel(texSampler, input.uv, 0);
     float4 normalRough = Textures[ld_normalTexIdx].SampleLevel(texSampler, input.uv, 0);
     float4 emissiveAo  = Textures[ld_emissiveAoTexIdx].SampleLevel(texSampler, input.uv, 0);
-    float4 worldPos    = Textures[ld_worldPosTexIdx].SampleLevel(texSampler, input.uv, 0);
+    float4 worldPos    = Textures[ld_worldPosTexIdx].Load(int3(input.position.xy,0));
 
     float3 albedo = albedoMetal.rgb;
     float metallic = albedoMetal.a;
@@ -58,8 +58,6 @@ float4 PSMain(VSOutput input) : SV_Target {
     bool terrain=false;
     float coat=0, coatRough=.36, transmission=0, visibility=1;
     [branch] if(w6Enabled!=0) {
-        // Match the exact pixel used for feedback, including silhouettes.
-        worldPos=Textures[ld_worldPosTexIdx].Load(int3(input.position.xy,0));
         if(worldPos.w<.5) return float4(w6View==0?w6Sky(input.uv):float3(.009,.013,.018),1);
         terrain=worldPos.w>1.5;
         if(terrain) {
@@ -86,6 +84,8 @@ float4 PSMain(VSOutput input) : SV_Target {
 
     if (dot(normalRough.rgb, normalRough.rgb) < 0.01) return float4(0.05, 0.05, 0.05, 1.0);
 
+    if(w6Enabled==0 && worldPos.w>1.5 && w6Grid.w>0)
+        N=w6SurfaceNormal(input.uv,worldPos.xyz,normalize(N),visibility);
     float3 V = normalize(cameraPos.xyz - worldPos.xyz);
     float3 L = normalize(lightDir.xyz);
     if(any(fixture.xyz)) {
@@ -173,7 +173,11 @@ float4 PSMain(VSOutput input) : SV_Target {
         probes=gatherLight(worldPos.xyz,N,geom);
         indirect=diffuse*probes.flux.rgb*indirectScale;
         float coverage=1-smoothstep(40,60,length(cameraPos.xyz-worldPos.xyz)/spacing);
-        skylight=lerp(skylight,sky.rgb*sky.w*probes.flux.a,coverage);
+        // Where interpolation has no support, use a measured open column
+        // for the sky term. A missing column contributes no visibility.
+        float open=skyExposure(worldPos.xyz+geom*volume.w*.55);
+        float skyFactor=max(probes.flux.a,open*saturate(.5+.5*N.y)*.65);
+        skylight=lerp(skylight,sky.rgb*sky.w*skyFactor,coverage);
     }
     if(lightingView>=7) return float4(probeDebug(probes),1);
     if(lightingView==6) return float4(indirect,1);

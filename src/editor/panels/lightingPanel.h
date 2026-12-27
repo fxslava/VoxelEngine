@@ -48,7 +48,8 @@ namespace editor::lighting {
 
     inline void drawTelemetry(const LightingStats& s) {
         ImGui::Text("%u pages    %u updates/frame", s.residentPages, s.updates);
-        ImGui::Text("%u active    %u invalid probes", s.activeProbes, s.invalidProbes);
+        ImGui::Text("%u active    %u invalid probes", s.classifiedActive, s.classifiedInvalid);
+        ImGui::Text("%u initialized    %u pending", s.activeProbes, s.invalidProbes);
         ImGui::Text("Atlas %.2f MiB    Shadows %.2f MiB",
                     s.atlasBytes / 1048576., s.shadowBytes / 1048576.);
         const auto time = [](const char* label, float ms) {

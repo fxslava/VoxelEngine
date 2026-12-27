@@ -1,4 +1,20 @@
 #include "probeGrid.hlsli"
+float skyExposure(float3 p) {
+    float3 q=(p-volume.xyz)/volume.w;
+    float2 footprint=q.xz-.5;
+    float2 f=frac(footprint);
+    float result=0;
+    [unroll] for(int i=0;i<4;i++) {
+        int2 delta=int2(i&1,i>>1);
+        int2 c=int2(floor(footprint))+delta;
+        if(all(uint2(c)<256)) {
+            uint top=RawBuffers[cells].Load(columnOffset(c));
+            float2 weight=lerp(1-f,f,float2(delta));
+            if(top) result+=weight.x*weight.y*smoothstep(-.2,.35,q.y-(float(top)-32768)/8);
+        }
+    }
+    return result;
+}
 struct IndirectSample {
     float4 flux;
     float lod;
@@ -80,10 +96,10 @@ IndirectSample gatherLight(float3 p,float3 normal,float3 geo) {
             float3 trilinear=lerp(1-t,t,float3(idx));
             float weight=trilinear.x*trilinear.y*trilinear.z;
             valid+=weight;
-            if(alignment<-.08) continue;
+            if(alignment<-.18) continue;
             float sight=visibilityWeight(address,-dir,distance,step);
-            if(sight<.025 || blocked(samplePos,q)) continue;
-            weight*=sight*saturate(.22+alignment);
+            if(sight<.01 || blocked(samplePos,q)) continue;
+            weight*=sight*smoothstep(-.18,.52,alignment);
             flux+=weight*irradiance(address,normal);
             sum+=weight;
             vis+=weight*sight;

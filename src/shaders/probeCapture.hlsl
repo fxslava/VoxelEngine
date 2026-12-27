@@ -31,7 +31,7 @@ void PS(Projected v) {
     if(!inside(c))return;
     uint3 n=uint3(saturate(v.n*.5+.5)*255+.5);
     float h=dot(v.p-cellCenter(c),v.n)/volume.w;
-    // Keep an oriented subcell plane and prefer the most central sample.
+    // Resolve duplicate samples deterministically by signed plane offset.
     uint bits=n.x|(n.y<<8)|(n.z<<16)|(uint(clamp(round(128+h*127),1,255))<<24);
     RWRawBuffers[cells].InterlockedMax(cellOffset(c),bits);
 }

@@ -38,11 +38,11 @@ Higher resolution costs shadow memory. A wider PCF filter softens edges and take
 
 ## Inspect indirect lighting
 
-In a GI-enabled build, open **Global illumination**, enable GI and use **Indirect only**. Move the sun, then compare the bounce on walls around an opening with **Direct only**. Watch **Probe positions**, **Probe LOD**, **Probe validity**, **Probe irradiance**, **Probe visibility** and **Lighting update age** to distinguish missing coverage from pending work. The direct-lighting evaluation build exposes the controls before the probe pass is available.
+Open **Global illumination**, enable GI and use **Indirect only**. Move the sun, then compare the bounce on walls around an opening with **Direct only**. Watch **Probe positions**, **Probe LOD**, **Probe validity**, **Probe irradiance**, **Probe visibility** and **Lighting update age** to distinguish missing coverage from pending work. The earlier Milestone 1 package includes sunlight and shadows only. Use the full package for this panel.
 
 - **Spacing** and **Density** adjust lighting detail independently of the terrain mesh. Start with 2 m and 1×. Finer spacing helps near openings and leaves less area covered per brick.
 - **Updates** limits the probe work per frame. Lower it if updates compete with editing. Raise it when testing rapid changes.
 - **History** controls temporal smoothing. Reduce it to follow changes more quickly. **Indirect** scales the displayed contribution.
 - **Atlas budget** limits probe storage in MiB. Changing spacing or the atlas budget can rebuild coverage.
 
-Expand **Live counters** for resident pages, active and invalid probes, updates per frame, probe atlas and shadow memory, GPU timings and convergence latency. A dash means no sample is available. These memory counters cover the named resources only. They exclude terrain, material, temporary and driver allocations.
+Expand **Live counters** for resident pages, active and invalid probes, updates per frame, probe atlas and shadow memory, GPU timings and convergence latency. A dash means no sample is available. Active and invalid counts come from a completed frame of GPU classification. Initialized and pending counts track CPU submissions. Convergence is the elapsed time until the last pending replacement is submitted. The displayed memory counters cover the named resources only. They exclude terrain, material, temporary and driver allocations.

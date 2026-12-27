@@ -54,6 +54,7 @@ struct LightingSettings {
 
 struct LightingStats {
     uint32_t residentPages = 0, activeProbes = 0, invalidProbes = 0, updates = 0;
+    uint32_t classifiedActive = 0, classifiedInvalid = 0;
     uint64_t atlasBytes = 0, shadowBytes = 0;
     float shadowMs = -1, giMs = -1, compositionMs = -1, convergenceMs = -1;
 };

@@ -3,6 +3,25 @@
 #include "probeGrid.hlsli"
 #include "sun.hlsli"
 
+// Reduce classification without reading back irradiance or waiting on the CPU.
+groupshared uint accepted;
+[numthreads(64,1,1)]
+void Count(uint3 group:SV_GroupID,uint i:SV_GroupIndex) {
+    uint offset=group.x*32;
+    uint slot=RawBuffers[pages].Load(offset+12);
+    if(i==0) accepted=0;
+    GroupMemoryBarrierWithGroupSync();
+    if(slot) {
+        uint3 m=RawBuffers[pages].Load3(offset+16);
+        if(m[i>>5]&(1u<<(i&31))) {
+            uint2 info=RawBuffers[atlas].Load2(((slot-1)*64+i)*256+208);
+            if(info.x==m.z && info.y!=0) InterlockedAdd(accepted,1);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if(i==0) RWRawBuffers[vbIdx].Store(group.x*4,slot?accepted+((64-accepted)<<16):0);
+}
+
 // One group per probe. Each lane integrates a single geometric ray.
 // RGB stores diffuse radiance and A stores a separate sky visibility term.
 groupshared float4 incident[64];
@@ -33,7 +52,7 @@ float3 bounce(float3 p,float3 n) {
     uint tile;
     float cosine=saturate(dot(n,lightDir.xyz));
     if(cosine<=0) return emission;
-    float sun=sunVisibility(p,n,0,tile);
+    float sun=sunVisibility(p,n,min(pcf,1u),tile);
     return emission+base*lightColor.rgb*(.96/3.14159265)*cosine*sun*lightDir.w;
 }
 // Amanatides-Woo cell traversal. No density value is used as a step length.

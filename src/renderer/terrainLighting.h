@@ -95,7 +95,7 @@ public:
         auto& s=gLightingSettings;
         auto list=cmd.getGraphicsCommandList();
         UINT n=s.resolution;
-        UINT side=s.shadows ? 2*n : 0;
+        UINT side=s.shadows ? (s.cascades==1 ? n : 2*n) : 0;
         if(depth && depth->getWidth()!=side)
             frames[ctx.frameIndex]->retired=std::move(depth);
         captureData.cascadeCount=0;
@@ -132,7 +132,8 @@ public:
                 auto snap=[&](float v){return std::round(v/pitch[i])*pitch[i];};
                 float x=snap(XMVectorGetX(eye)), y=snap(XMVectorGetY(eye));
                 float z=XMVectorGetZ(eye);
-                auto vp=basis*XMMatrixOrthographicOffCenterLH(x-radius,x+radius,y-radius,y+radius,z-8192,z+8192);
+                float span=std::max(8192.f, radius*1.1f);
+                auto vp=basis*XMMatrixOrthographicOffCenterLH(x-radius,x+radius,y-radius,y+radius,z-span,z+span);
                 XMStoreFloat4x4(&captureData.lightVP[i],XMMatrixTranspose(vp));
                 LONG u=(i&1)*n,v=(i>>1)*n;
                 cmd.setViewport({float(u),float(v),float(n),float(n),0,1});

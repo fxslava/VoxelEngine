@@ -432,7 +432,25 @@ namespace renderer {
                             range.count,commands,range.first);
                     }
 #else
-                    if (!cachedMesh) return;
+                    if (!cachedMesh) {
+                        for (uint32_t lod=0; lod<compute::svo::SVO_LEGACY_LODS; ++lod) {
+                            if (!voxelManager->hasSmoothMesh(lod)) continue;
+                            const UINT count=voxelManager->getSmoothMeshIndexCount(lod);
+                            D3D12_VERTEX_BUFFER_VIEW vb{voxelManager->getSmoothMeshVB(lod),
+                                UINT(voxelManager->getSmoothMeshVertexCount(lod)*sizeof(vertex)), sizeof(vertex)};
+                            D3D12_INDEX_BUFFER_VIEW ib{voxelManager->getSmoothMeshIB(lod),
+                                UINT(count*sizeof(uint32_t)), DXGI_FORMAT_R32_UINT};
+                            auto transform=voxelManager->getWorldMatrix(lod);
+                            SceneData scene{};
+                            scene.model=DirectX::XMMatrixTranspose(transform);
+                            scene.mvp=DirectX::XMMatrixTranspose(transform*vp);
+                            ctx.bindSceneData(cmdList,scene);
+                            cmdList.setVertexBuffers(0,1,&vb);
+                            cmdList.setIndexBuffer(&ib);
+                            cmdList.drawIndexedInstanced(count,1,0,0,0);
+                        }
+                        return;
+                    }
                     D3D12_VERTEX_BUFFER_VIEW vb{voxelManager->getCachedMeshVB(),
                         UINT(voxelManager->getCachedMeshPoolVertices()*sizeof(vertex)), sizeof(vertex)};
                     if (!vb.BufferLocation || !vb.SizeInBytes) return;

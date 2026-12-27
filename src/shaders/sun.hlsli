@@ -7,6 +7,10 @@ float sunTile(float3 p,float3 n,uint tile,int radius) {
     float3 q=mul(float4(p,1),lightVP[tile]).xyz;
     float2 uv=q.xy*float2(.5,-.5)+.5;
     int2 origin=int2(tile&1,tile>>1)*shadowSize;
+    if(radius==0) {
+        int2 t=clamp(int2(uv*shadowSize),0,int(shadowSize)-1);
+        return q.z<=Textures[shadowMap].Load(int3(origin+t,0)).r;
+    }
     float2 center=uv*shadowSize-.5;
     int2 base=int2(floor(center));
     float result=0;

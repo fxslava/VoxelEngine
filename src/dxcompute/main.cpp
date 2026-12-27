@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <memory>
 #include "dxcompute/virtualGeometry.h"
+#include "dxcompute/density.h"
 #include "assets/assetManager.h"
 #include <imgui.h>
 #include <chrono>
@@ -208,7 +209,15 @@ int runSession(int argc, wchar_t** argv) {
             history->set_level(spdlog::level::err);
             history->set_pattern("[%Y-%m-%d %T] [pid %P] %v");
             core::Logger::getCoreLogger()->sinks().push_back(history);
-            if (debugRequested || dred) enableDiagnostics(debugRequested,gpuValidation);
+            if (debugRequested || dred) {
+                auto trace = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+                    "logs/dx12-session.log", 8*1024*1024, 2);
+                trace->set_pattern("[%Y-%m-%d %T.%e] [pid %P thread %t] %v");
+                core::Logger::getCoreLogger()->sinks().push_back(trace);
+                core::Logger::getCoreLogger()->flush_on(spdlog::level::info);
+                dxcompute::traceDensityDispatches = true;
+                enableDiagnostics(debugRequested,gpuValidation);
+            }
             // ComPtr overloads operator&. Its proxy would also wrap the null
             // branch and dereference it when converting back to ComPtr*.
             const int result = editor::runNativeEditor(debugRequested ? std::addressof(info) : nullptr);

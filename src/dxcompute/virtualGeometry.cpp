@@ -52,6 +52,8 @@ void VirtualGeometryManager::initializeResources(rhi::graphicsDevice& dev) {
     if (!queue_.initialize(gpu, D3D12_COMMAND_LIST_TYPE_COMPUTE) ||
         !list_.initialize(gpu, D3D12_COMMAND_LIST_TYPE_COMPUTE, Frames))
         throw std::runtime_error("Cannot initialize geometry queue");
+    queue_.getNativeQueue()->SetName(L"Vista streaming");
+    list_.getGraphicsCommandList()->SetName(L"Density and meshing");
     DX_CHECK(gpu->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&ready_)));
     allocate(dev, pool_, Slots * 33ull * 33 * 33 * 4, "Density with positive halo");
     for (auto& f : frames_) {

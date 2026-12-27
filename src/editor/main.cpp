@@ -476,13 +476,17 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
             LOG_ERROR("DRED breadcrumbs hr={:#x} lists={}", unsigned(hr),
                       breadcrumbs.pHeadAutoBreadcrumbNode != nullptr);
             if (SUCCEEDED(hr)) {
+                auto name=[](const char* a, const wchar_t* w) {
+                    return a ? std::string(a) : w ? narrow(w) : std::string("unnamed");
+                };
                 for (auto* p = breadcrumbs.pHeadAutoBreadcrumbNode; p; p = p->pNext) {
                     if (!p->pLastBreadcrumbValue) continue;
                     const auto n = *p->pLastBreadcrumbValue;
                     if (n >= p->BreadcrumbCount) continue;
-                    LOG_ERROR("Incomplete queue={} list={} completed={}/{} next op={}",
-                              p->pCommandQueueDebugNameA ? p->pCommandQueueDebugNameA : "?",
-                              p->pCommandListDebugNameA ? p->pCommandListDebugNameA : "?",
+                    LOG_ERROR("Incomplete queue={} list={} ptr={} completed={}/{} next op={}",
+                              name(p->pCommandQueueDebugNameA,p->pCommandQueueDebugNameW),
+                              name(p->pCommandListDebugNameA,p->pCommandListDebugNameW),
+                              static_cast<const void*>(p->pCommandList),
                               n,p->BreadcrumbCount,p->pCommandHistory ? int(p->pCommandHistory[n]) : -1);
                 }
             }
@@ -493,7 +497,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
                 auto allocations=[](const char* state, const D3D12_DRED_ALLOCATION_NODE* node) {
                     for (; node; node=node->pNext)
                         LOG_ERROR("DRED {} type={} name={}",state,unsigned(node->AllocationType),
-                                  node->ObjectNameA ? node->ObjectNameA : "?");
+                                  node->ObjectNameA ? std::string(node->ObjectNameA) : node->ObjectNameW ? narrow(node->ObjectNameW) : "unnamed");
                 };
                 allocations("live",fault.pHeadExistingAllocationNode);
                 allocations("released",fault.pHeadRecentFreedAllocationNode);

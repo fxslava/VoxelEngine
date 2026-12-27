@@ -509,6 +509,8 @@ namespace dxcompute {
         std::vector<uint8_t> bytes(sizeof(Job) * batch.size());
         std::unordered_map<const uint8_t*, unsigned> uploaded;
         SplineUpload splines;
+        unsigned maxNodes = 0;
+        size_t sweepBytes = 0;
         std::vector<Blend> blends;
         for (size_t n = 0; n != batch.size(); ++n) {
             const auto& p = batch[n];
@@ -535,7 +537,16 @@ namespace dxcompute {
                 if (program.overflowed) throw std::runtime_error("Page exceeds DX12 CSG program limits");
                 if (!program.isBaseOnly && !program.isEmpty) {
                     job.program = append(bytes, &program.program, program.program.header.programBytes);
+                    const auto before = bytes.size();
                     splines.relocate(bytes,job.program,tree_,program.program);
+                    if (traceDensityDispatches) {
+                        sweepBytes += bytes.size()-before;
+                        for (unsigned i=0; i<program.program.header.leafCount; ++i) {
+                            const auto& leaf = program.program.leaves[i];
+                            if (leaf.shapeOp==CSG_OP_PUSH_SPLINE)
+                                maxNodes=std::max(maxNodes,unsigned(tree_.nodes().at(leaf._pad).sweep->nodes().size()));
+                        }
+                    }
                 }
             }
             blends.clear();
@@ -616,6 +627,9 @@ namespace dxcompute {
         std::memcpy(mapped, bytes.data(), bytes.size());
         const D3D12_RANGE written{0, bytes.size()};
         upload->Unmap(0, &written);
+        if (traceDensityDispatches)
+            LOG_INFO("[Density] list={} slot={} pages={} upload={} sweepBytes={} maxNodes={}",
+                     static_cast<void*>(list), frameIndex, batch.size(), bytes.size(), sweepBytes, maxNodes);
         list->SetComputeRootSignature(program_->root.Get());
         list->SetPipelineState(program_->pipeline.Get());
         list->SetComputeRootShaderResourceView(0, upload->GetGPUVirtualAddress());

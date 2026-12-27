@@ -26,6 +26,8 @@ namespace {
             check(device->CreateCommandQueue(&desc,IID_PPV_ARGS(&queue)));
             check(device->CreateCommandAllocator(desc.Type,IID_PPV_ARGS(&allocator)));
             check(device->CreateCommandList(0,desc.Type,allocator.Get(),nullptr,IID_PPV_ARGS(&list)));
+            queue->SetName(L"Private terrain sampler");
+            list->SetName(L"Private terrain density");
             check(list->Close());
             check(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)));
             D3D12_HEAP_PROPERTIES heap{};

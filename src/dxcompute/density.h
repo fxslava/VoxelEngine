@@ -9,6 +9,9 @@
 #include <wrl/client.h>
 
 namespace dxcompute {
+    // Set once before editor startup, before any render or sampler threads.
+    inline bool traceDensityDispatches = false;
+
     // The registry owns the immutable input files. GPU consumers retain a
     // reference to their current generation, including across asynchronous saves.
     struct LayerAsset {

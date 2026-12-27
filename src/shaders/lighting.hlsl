@@ -1,6 +1,7 @@
 #include "common.hlsli"
 #include "w6Lighting.hlsli"
 #include "sun.hlsli"
+#include "probeSample.hlsli"
 
 struct VSOutput {
     float4 position : SV_POSITION;
@@ -167,6 +168,14 @@ float4 PSMain(VSOutput input) : SV_Target {
     float3 skylight=sky.rgb*sky.w*saturate(.5+.5*N.y);
     float3 indirect=0;
     if(lightingView==3) return float4(Lo,1);
+    IndirectSample probes=(IndirectSample)0;
+    if(useProbes) {
+        probes=gatherLight(worldPos.xyz,N,geom);
+        indirect=diffuse*probes.flux.rgb*indirectScale;
+        float coverage=1-smoothstep(40,60,length(cameraPos.xyz-worldPos.xyz)/spacing);
+        skylight=lerp(skylight,sky.rgb*sky.w*probes.flux.a,coverage);
+    }
+    if(lightingView>=7) return float4(probeDebug(probes),1);
     if(lightingView==6) return float4(indirect,1);
     float3 color=Lo+indirect+diffuse*skylight*visibility+emissive;
     float fog=1-exp(-max(distance(cameraPos.xyz,worldPos.xyz)-100,0)*.00008);

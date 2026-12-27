@@ -29,7 +29,7 @@ namespace renderer {
             { "TANGENT",  0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 48, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 }
         };
 
-        lighting->initialize(device, pManager, meshInputLayout);
+        lighting->initialize(device, pManager, meshInputLayout, globalRS);
         std::vector<rhi::ShaderMacro> meshDefines;
         if (rasterLodPath()) meshDefines.push_back({L"ISOLITH_RASTER_LOD", L"1"});
 

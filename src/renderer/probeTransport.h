@@ -1,0 +1,181 @@
+#pragma once
+#include "renderer/probeScheduler.h"
+#include "renderer/passes/renderContext.h"
+#include "core/lightingSettings.h"
+
+namespace renderer {
+// GPU jobs consume an immutable frame-local address table. The atlas and
+// capture volume never leave the graphics queue. No CUDA ownership transfer.
+class ProbeTransport {
+    using U=uint32_t;
+    static constexpr U stride=256, cellBytes=(256*256*256+256*256)*4;
+    struct Buffer {
+        rhi::gpuBuffer data;
+        rhi::bindlessRegistry* registry=nullptr;
+        rhi::bindlessIndex srv,uav;
+        ~Buffer() {
+            if (srv.isValid()) registry->free(srv);
+            if (uav.isValid()) registry->free(uav);
+        }
+        void create(rhi::graphicsDevice* device,U bytes,bool writable) {
+            registry=device->getRegistry();
+            if(!data.create(device->getAllocator(),bytes,
+                            writable?D3D12_HEAP_TYPE_DEFAULT:D3D12_HEAP_TYPE_UPLOAD,
+                            writable?D3D12_RESOURCE_STATE_UNORDERED_ACCESS:D3D12_RESOURCE_STATE_GENERIC_READ,
+                            writable?D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS:D3D12_RESOURCE_FLAG_NONE))
+                throw std::runtime_error("Probe allocation failed");
+            auto* native=device->getNativeDevice();
+            srv=registry->allocate();
+            D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+            d.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;
+            d.Format=DXGI_FORMAT_R32_TYPELESS;
+            d.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            d.Buffer.NumElements=bytes/4;
+            d.Buffer.Flags=D3D12_BUFFER_SRV_FLAG_RAW;
+            native->CreateShaderResourceView(data.getNative(),&d,registry->getCpuHandle(srv));
+            if(writable) {
+                uav=registry->allocate();
+                D3D12_UNORDERED_ACCESS_VIEW_DESC v{};
+                v.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;
+                v.Format=DXGI_FORMAT_R32_TYPELESS;
+                v.Buffer.NumElements=bytes/4;
+                v.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_RAW;
+                native->CreateUnorderedAccessView(data.getNative(),nullptr,&v,registry->getCpuHandle(uav));
+            }
+        }
+        void upload(const void* src,size_t size) {
+            if(size) {
+                std::memcpy(data.map(),src,size);
+                data.unmap();
+            }
+        }
+    };
+    struct Ring {
+        Buffer table,jobs;
+        std::unique_ptr<Buffer> oldAtlas,oldCells;
+    };
+    std::vector<std::unique_ptr<Ring>> ring;
+    std::unique_ptr<Buffer> atlas,cells;
+    ProbeScheduler scheduler;
+    ID3D12PipelineState *voxelize=nullptr,*clear=nullptr,*trace=nullptr;
+    ID3D12RootSignature* signature=nullptr;
+    static void bind(const RenderContext& ctx,rhi::d3d12CommandList& cmd,const LightingData& d) {
+        auto cb=ctx.dynamicBuffers->allocate(ctx.frameIndex,sizeof(d),256);
+        std::memcpy(cb.cpuAddress,&d,sizeof(d));
+        cmd.setComputeRootConstantBufferView(UINT(rhi::GlobalRootSignatureSlot::LightingDataCBV),cb.gpuAddress);
+    }
+public:
+    void initialize(rhi::graphicsDevice* device, rhi::PipelineManager* pm,
+                    const std::vector<D3D12_INPUT_ELEMENT_DESC>& layout, ID3D12RootSignature* rs) {
+        signature=rs;
+        for(U i=0;i<device->getSettings().frameCount;++i)
+            ring.push_back(std::make_unique<Ring>());
+        auto path=core::getAssetFullPath(L"shaders/probeCapture.hlsl");
+        auto state=rhi::RenderStateDesc::NoDepth();
+        state.rasterizer.CullMode=D3D12_CULL_MODE_NONE;
+        voxelize=pm->getGraphicsPSO("CaptureSurfaces",{path,L"VS",L"vs_6_2",{}},{path,L"PS",L"ps_6_2",{}},
+                                   layout,{},DXGI_FORMAT_UNKNOWN,state);
+        clear=pm->getComputePSO("ClearSurfaces",{path,L"Clear",L"cs_6_2",{}});
+        path=core::getAssetFullPath(L"shaders/probeTrace.hlsl");
+        trace=pm->getComputePSO("TraceProbes",{path,L"Trace",L"cs_6_2",{}});
+    }
+    template<class Draw> void capture(const RenderContext& ctx,rhi::d3d12CommandList& cmd,
+                                     LightingData& d,Draw draw) {
+        auto& f=*ring[ctx.frameIndex];
+        auto& s=gLightingSettings;
+        auto& stats=gLightingStats;
+        f.oldAtlas.reset();
+        f.oldCells.reset();
+        U bytes=s.gi ? U(s.probeMemoryMB)<<20 : 0;
+        if(atlas && atlas->data.getSize()!=bytes) {
+            f.oldAtlas=std::move(atlas);
+            scheduler.clear();
+        }
+        stats.atlasBytes=bytes;
+        if(!s.gi) {
+            f.oldCells=std::move(cells);
+            stats.updates=stats.activeProbes=stats.invalidProbes=stats.residentPages=0;
+            stats.convergenceMs=-1;
+            return;
+        }
+        if(!cells) {
+            cells=std::make_unique<Buffer>();
+            cells->create(ctx.device,cellBytes,true);
+        }
+        if(!atlas) {
+            atlas=std::make_unique<Buffer>();
+            atlas->create(ctx.device,bytes,true);
+        }
+        if(!f.table.data.isValid()) {
+            f.table.create(ctx.device,sizeof(scheduler.table),false);
+            f.jobs.create(ctx.device,2048*sizeof(ProbeUpdate),false);
+        }
+        auto inv=DirectX::XMMatrixInverse(nullptr,ctx.viewMatrix);
+        DirectX::XMFLOAT3 p,forward;
+        DirectX::XMStoreFloat3(&p,inv.r[3]);
+        DirectX::XMStoreFloat3(&forward,inv.r[2]);
+        d.spacing=s.probeSpacing/s.probeDensity;
+        // Keep the capture grid locked to the lattice when the camera moves.
+        float h=d.spacing*.5f;
+        auto corner=[&](float a){return (std::floor(a/h)-128.5f)*h;};
+        d.volume={corner(p.x),corner(p.y),corner(p.z),h};
+        uint64_t key=0;
+        auto mix=[&](float v){U u; std::memcpy(&u,&v,4); key=(key^u)*1099511628211ULL;};
+        for(auto v:s.sunRGB())mix(v);
+        for(auto v:s.skyColor)mix(v);
+        for(auto v:gLightingFixture)mix(v);
+        for(float v:{s.azimuth,s.elevation,s.sunIntensity,s.skyIntensity,s.shadowDistance,
+                     float(s.shadows),float(s.resolution),float(s.cascades),s.normalBias,s.depthBias})mix(v);
+        for(auto v:s.splits)mix(v);
+        scheduler.schedule({p.x,p.y,p.z},{forward.x,forward.y,forward.z},d.spacing,
+                           bytes/(64*stride),s.updateBudget,key,ctx.registry);
+        stats.updates=U(scheduler.updates.size());
+        stats.activeProbes=scheduler.activeProbes;
+        stats.invalidProbes=scheduler.invalidProbes;
+        stats.residentPages=scheduler.residentPages;
+        stats.convergenceMs=scheduler.convergenceMs;
+        if(!stats.updates)return;
+        f.table.upload(scheduler.table.data(),sizeof(scheduler.table));
+        f.jobs.upload(scheduler.updates.data(),stats.updates*sizeof(ProbeUpdate));
+        d.cells=cells->uav.index;
+        cmd.transitionBarrier(&cells->data,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        cmd.setComputeRootSignature(signature);
+        cmd.bindComputeBindlessHeaps(ctx.device->getRegistry()->getHeap());
+        cmd.setPipelineState(clear);
+        bind(ctx,cmd,d);
+        cmd.dispatch(257,256,1);
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        b.UAV.pResource=cells->data.getNative();
+        cmd.getGraphicsCommandList()->ResourceBarrier(1,&b);
+        cmd.getGraphicsCommandList()->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
+        cmd.setViewport({0,0,512,512,0,1});
+        cmd.setScissorRect({0,0,512,512});
+        cmd.setPipelineState(voxelize);
+        ctx.bindLightingData(cmd,d);
+        draw(DirectX::XMMatrixIdentity());
+        cmd.transitionBarrier(&cells->data,D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+    }
+    void integrate(const RenderContext& ctx,rhi::d3d12CommandList& cmd,LightingData& d,const LightingData& capture) {
+        if(!gLightingSettings.gi || scheduler.updates.empty()) return;
+        auto& f=*ring[ctx.frameIndex];
+        d.spacing=capture.spacing;
+        d.volume=capture.volume;
+        d.cells=cells->srv.index;
+        d.pages=f.table.srv.index;
+        d.jobs=f.jobs.srv.index;
+        d.atlas=atlas->uav.index;
+        d.history=gLightingSettings.temporal;
+        d.indirectScale=gLightingSettings.indirectIntensity;
+        d.useProbes=1;
+        cmd.transitionBarrier(&atlas->data,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        cmd.setComputeRootSignature(signature);
+        cmd.bindComputeBindlessHeaps(ctx.device->getRegistry()->getHeap());
+        cmd.setPipelineState(trace);
+        bind(ctx,cmd,d);
+        cmd.dispatch(U(scheduler.updates.size()),1,1);
+        cmd.transitionBarrier(&atlas->data,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        d.atlas=atlas->srv.index;
+    }
+};
+}

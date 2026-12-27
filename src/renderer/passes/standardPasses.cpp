@@ -184,7 +184,7 @@ namespace renderer {
                 lightData.pointLightCount = static_cast<uint32_t>(pointLights.size());
 
                 terrain->bind(lightData,ctx.frameIndex);
-                lighting->integrate(ctx,cmdList,lightData,globalRootSignature);
+                lighting->integrate(ctx,cmdList,lightData);
                 cmdList.setPipelineState(pso.Get());
                 ctx.bindLightingData(cmdList, lightData);
 				cmdList.drawInstanced(3, 1, 0, 0);

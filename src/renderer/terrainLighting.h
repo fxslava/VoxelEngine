@@ -3,6 +3,7 @@
 #include "renderer/passes/renderContext.h"
 #include "rhi/pipeline/pipelineManager.h"
 #include "core/logger.h"
+#include "renderer/probeTransport.h"
 
 namespace renderer {
 // One owner per pipeline. Frame-indexed lifetimes follow the direct queue's
@@ -19,22 +20,23 @@ class TerrainLighting {
     std::unique_ptr<rhi::gpuTexture> depth;
     Microsoft::WRL::ComPtr<ID3D12QueryHeap> queries;
     UINT64 frequency = 0, captured = UINT64_MAX;
+    ProbeTransport transport;
     PSO shadow;
     LightingData captureData{};
 
     void stamp(const RenderContext& ctx, rhi::d3d12CommandList& cmd, UINT i) {
-        cmd.getGraphicsCommandList()->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,6*ctx.frameIndex+i);
+        cmd.getGraphicsCommandList()->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,8*ctx.frameIndex+i);
     }
     void begin(const RenderContext& ctx, rhi::d3d12CommandList& cmd) {
         auto& f = *frames[ctx.frameIndex];
         f.retired.reset();
         if (f.resolved) {
-            auto t = static_cast<const UINT64*>(f.timestamps.mapForRead(48));
+            auto t = static_cast<const UINT64*>(f.timestamps.mapForRead(64));
             if (t) {
                 auto ms = [&](int i){ return float(1000.*(t[i+1]-t[i])/frequency); };
                 gLightingStats.shadowMs=ms(0);
-                gLightingStats.giMs=ms(2);
-                gLightingStats.compositionMs=ms(4);
+                gLightingStats.giMs=ms(2)+ms(4);
+                gLightingStats.compositionMs=ms(6);
                 f.timestamps.unmapAfterRead();
             }
             f.resolved=false;
@@ -43,17 +45,18 @@ class TerrainLighting {
     }
 public:
     void initialize(rhi::graphicsDevice* device, rhi::PipelineManager* pm,
-                    const std::vector<D3D12_INPUT_ELEMENT_DESC>& layout) {
+                    const std::vector<D3D12_INPUT_ELEMENT_DESC>& layout, ID3D12RootSignature* rs) {
+        transport.initialize(device,pm,layout,rs);
         auto native=device->getNativeDevice();
         UINT count=device->getSettings().frameCount;
         if(!dsv.initialize(native,D3D12_DESCRIPTOR_HEAP_TYPE_DSV,count+2,false))
             throw std::runtime_error("Shadow DSV pool");
-        D3D12_QUERY_HEAP_DESC desc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,6*count,0};
+        D3D12_QUERY_HEAP_DESC desc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,8*count,0};
         DX_CHECK(native->CreateQueryHeap(&desc,IID_PPV_ARGS(&queries)));
         DX_CHECK(device->getMainQueue()->getNativeQueue()->GetTimestampFrequency(&frequency));
         for(UINT i=0;i<count;++i) {
             auto f=std::make_unique<Frame>();
-            if(!f->timestamps.create(device->getAllocator(),48,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST))
+            if(!f->timestamps.create(device->getAllocator(),64,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST))
                 throw std::runtime_error("Lighting timestamps");
             frames.push_back(std::move(f));
         }
@@ -143,18 +146,22 @@ public:
         }
         stamp(ctx,cmd,1);
         stamp(ctx,cmd,2);
-    }
-    void integrate(const RenderContext& ctx, rhi::d3d12CommandList& cmd, LightingData& d, ID3D12RootSignature* rs) {
-        if (captured!=ctx.absoluteFrameCount) return;
+        transport.capture(ctx,cmd,captureData,draw);
         stamp(ctx,cmd,3);
+    }
+    void integrate(const RenderContext& ctx, rhi::d3d12CommandList& cmd, LightingData& d) {
+        if (captured!=ctx.absoluteFrameCount) return;
         stamp(ctx,cmd,4);
+        transport.integrate(ctx,cmd,d,captureData);
+        stamp(ctx,cmd,5);
+        stamp(ctx,cmd,6);
     }
     void end(const RenderContext& ctx, rhi::d3d12CommandList& cmd) {
         if (captured!=ctx.absoluteFrameCount) return;
-        stamp(ctx,cmd,5);
+        stamp(ctx,cmd,7);
         auto& f=*frames[ctx.frameIndex];
         cmd.getGraphicsCommandList()->ResolveQueryData(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,
-                                                       ctx.frameIndex*6,6,f.timestamps.getNative(),0);
+                                                       ctx.frameIndex*8,8,f.timestamps.getNative(),0);
         f.resolved=true;
         if(ctx.absoluteFrameCount%30==0) {
             auto& t=gLightingStats;

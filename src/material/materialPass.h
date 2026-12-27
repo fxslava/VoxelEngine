@@ -19,7 +19,7 @@ class MaterialPass {
     using Batch=wave6::Batch;
     static constexpr U capacity=65536, tableBytes=capacity*36, feedbackBytes=(capacity+2)*4;
     static constexpr U batchSize=2048;
-    static constexpr auto psRead=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    static constexpr auto psRead=D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE; // Deferred shading and probe radiance hits
     static constexpr auto csRead=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     static constexpr auto copyDst=D3D12_RESOURCE_STATE_COPY_DEST;
     static constexpr auto copySrc=D3D12_RESOURCE_STATE_COPY_SOURCE;

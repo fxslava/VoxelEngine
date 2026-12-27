@@ -240,6 +240,10 @@ add_executable(TerrainPhysicsTests
 target_link_libraries(TerrainPhysicsTests PRIVATE engine_physics voxel_dx12_shared GTest::gtest_main)
 add_test(NAME TerrainPhysics COMMAND TerrainPhysicsTests)
 
+add_executable(ProbeSchedulerTests tests/test_probe_scheduler.cpp)
+target_link_libraries(ProbeSchedulerTests PRIVATE voxel_dx12_shared nlohmann_json::nlohmann_json)
+add_test(NAME ProbeScheduler COMMAND ProbeSchedulerTests)
+
 # Device-free tests use the shared editor code in both build configurations.
 add_executable(EditorShortcutTests
     tests/suites/test_editor_shortcuts.cpp

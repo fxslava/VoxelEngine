@@ -522,7 +522,7 @@ namespace editor {
 
     compute::svo::TerrainSampler EditorApp::terrainSampler(bool live) {
 #ifdef VOXEL_DX12_ONLY
-        return dxcompute::captureSampler(nativeDevice(), scene.registry(), editsOf(scene.registry()).get(), true, live);
+        return voxelWorld.captureSampler(scene.registry(),live);
 #else
         return voxelWorld.captureSampler(live);
 #endif

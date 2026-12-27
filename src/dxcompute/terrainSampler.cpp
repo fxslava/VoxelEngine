@@ -1,16 +1,42 @@
 #include "compute/svo/terrainTiming.h"
 #include "dxcompute/terrainSampler.h"
 #include "dxcompute/density.h"
+#include "core/logger.h"
 #include <stdexcept>
+#include <mutex>
 
 namespace dxcompute {
 namespace {
     using Microsoft::WRL::ComPtr;
     constexpr UINT64 stride = 33 * 33 * 33 * sizeof(uint32_t);
-    void check(HRESULT hr) {
-        if (FAILED(hr)) throw std::runtime_error("DX12 terrain sampler failure " + std::to_string(hr));
+    void check(HRESULT hr, const char* operation) {
+        if (FAILED(hr)) throw std::runtime_error("DX12 terrain sampler failure " + std::to_string(hr) +
+            " at " + operation);
     }
 
+}
+
+class SamplerQueue {
+    std::once_flag created;
+    ComPtr<ID3D12CommandQueue> queue;
+public:
+    ID3D12CommandQueue* get(ID3D12Device* device) {
+        std::call_once(created,[&] {
+            D3D12_COMMAND_QUEUE_DESC desc{};
+            desc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            check(device->CreateCommandQueue(&desc,IID_PPV_ARGS(&queue)),"CreateCommandQueue");
+            queue->SetName(L"Private terrain sampler");
+            LOG_INFO("[DX12] Created terrain sampler queue");
+        });
+        return queue.Get();
+    }
+};
+
+std::shared_ptr<SamplerQueue> makeSamplerQueue() {
+    return std::make_shared<SamplerQueue>();
+}
+
+namespace {
     struct Sampler {
         Density source;
         ComPtr<ID3D12CommandQueue> queue;
@@ -20,16 +46,14 @@ namespace {
         ComPtr<ID3D12Resource> scratch, readback;
         UINT64 signal = 0;
 
-        void initialize(ID3D12Device* device) {
-            D3D12_COMMAND_QUEUE_DESC desc{};
-            desc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
-            check(device->CreateCommandQueue(&desc,IID_PPV_ARGS(&queue)));
-            check(device->CreateCommandAllocator(desc.Type,IID_PPV_ARGS(&allocator)));
-            check(device->CreateCommandList(0,desc.Type,allocator.Get(),nullptr,IID_PPV_ARGS(&list)));
-            queue->SetName(L"Private terrain sampler");
+        void initialize(ID3D12Device* device, SamplerQueue& shared) {
+            queue = shared.get(device);
+            const auto type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            check(device->CreateCommandAllocator(type,IID_PPV_ARGS(&allocator)),"CreateCommandAllocator");
+            check(device->CreateCommandList(0,type,allocator.Get(),nullptr,IID_PPV_ARGS(&list)),"CreateCommandList");
             list->SetName(L"Private terrain density");
-            check(list->Close());
-            check(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)));
+            check(list->Close(),"Close");
+            check(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)),"CreateFence");
             D3D12_HEAP_PROPERTIES heap{};
             heap.Type = D3D12_HEAP_TYPE_DEFAULT;
             D3D12_RESOURCE_DESC d{};
@@ -40,11 +64,11 @@ namespace {
             d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             check(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&d,
-                  D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&scratch)));
+                  D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&scratch)),"CreateCommittedResource");
             heap.Type = D3D12_HEAP_TYPE_READBACK;
             d.Flags = D3D12_RESOURCE_FLAG_NONE;
             check(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&d,
-                  D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&readback)));
+                  D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&readback)),"CreateCommittedResource");
         }
 
         bool sample(compute::svo::VoxelChunkKey key, uint8_t* dst, bool terrain) {
@@ -52,8 +76,8 @@ namespace {
             const Page p{key.x,key.y,key.z,key.lod,0,0};
             uint64_t version;
             if (!source.stage(p,version,false,true,terrain)) return false;
-            check(allocator->Reset());
-            check(list->Reset(allocator.Get(),nullptr));
+            check(allocator->Reset(),"Reset");
+            check(list->Reset(allocator.Get(),nullptr),"Reset");
             source.record(list.Get(), {p}, 0, scratch.Get());
             D3D12_RESOURCE_BARRIER barrier{};
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -61,18 +85,18 @@ namespace {
                                    D3D12_RESOURCE_STATE_COPY_SOURCE};
             list->ResourceBarrier(1,&barrier);
             list->CopyResource(readback.Get(),scratch.Get());
-            check(list->Close());
+            check(list->Close(),"Close");
             ID3D12CommandList* lists[]{list.Get()};
             queue->ExecuteCommandLists(1,lists);
-            check(queue->Signal(fence.Get(),++signal));
+            check(queue->Signal(fence.Get(),++signal),"Signal");
             {
                 ++compute::svo::terrainTiming.samples;
                 compute::svo::TerrainStageTimer timer(compute::svo::terrainTiming.sampleWait);
-                check(fence->SetEventOnCompletion(signal,nullptr));
+                check(fence->SetEventOnCompletion(signal,nullptr),"SetEventOnCompletion");
             }
             if (fence->GetCompletedValue() != signal) throw std::runtime_error("DX12 sampler fence failed");
             void* mapped;
-            check(readback->Map(0,nullptr,&mapped));
+            check(readback->Map(0,nullptr,&mapped),"Map");
             auto* src = static_cast<const uint32_t*>(mapped);
             for (unsigned y=0; y<32; ++y)
                 for (unsigned z=0; z<32; ++z)
@@ -85,17 +109,19 @@ namespace {
     };
 }
 
-TerrainSampler captureSampler(ID3D12Device* device, const entt::registry& scene,
+TerrainSampler captureSampler(const std::shared_ptr<SamplerQueue>& queue, ID3D12Device* device,
+                              const entt::registry& scene,
                               compute::svo::VoxelDataProvider* provider, bool includeTerrain,
                               bool includeProcedural, const compute::svo::CsgTree* bakeTree) {
+    if (!device || !queue) return {};
     auto sampler = std::make_shared<Sampler>();
     sampler->source.initialize(device,scene);
     sampler->source.setProvider(provider);
     sampler->source.setIncludeProcedural(includeProcedural);
     if (bakeTree) sampler->source.setBakeTree(*bakeTree);
     // Lazy allocation. A cancelled or unused query needs no private queue.
-    return [sampler, gpu=ComPtr<ID3D12Device>(device), includeTerrain](auto key, uint8_t* dst) {
-        if (!sampler->readback) sampler->initialize(gpu.Get());
+    return [sampler, queue, gpu=ComPtr<ID3D12Device>(device), includeTerrain](auto key, uint8_t* dst) {
+        if (!sampler->readback) sampler->initialize(gpu.Get(),*queue);
         return sampler->sample(key,dst,includeTerrain);
     };
 }

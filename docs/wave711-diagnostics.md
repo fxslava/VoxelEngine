@@ -14,11 +14,15 @@ Process 27852 reported `DXGI_ERROR_DEVICE_HUNG` (0x887A0006) after a display dri
 
 **The original GPU hang remains unresolved.** The dump supplied no useful DRED breadcrumbs or fault address. The protected kernel dump was unavailable. No natural device removal occurred during this investigation.
 
+## Collision sampling during edits
+
+The original application log also contained ten terrain sampler allocation warnings. Call-level diagnostics reproduced 14 failures at `CreateCommandQueue` (0x8007000E) over a 560-edit run and a gizmo replay. Previously, a new sampled scene revision could allocate a new private compute queue. The editor now shares one lazily created sampler queue per world. Each revision retains its own command recording, fence, upload and readback. Both 560-edit runs after the change, one with GPU validation and one with DRED alone, created one queue each and finished with zero failed or pending collision pages. This allocation failure has not been linked to the driver timeout.
+
 ## DX12 stress checks
 
 GPU validation intermittently reported #942 state mismatches on the graphics list during the edit replay, including the UI target, G-buffer and temporal history. The same test also completed cleanly. Three static Mountain runs and three static Gallery runs were clean. We found no evidence identifying a faulty spline descriptor, upload or collision sampler in the original timeout.
 
-Each editor frame slot now owns a named graphics list and allocator behind its back-buffer fence. Reset, close, signal and wait results are checked. Queue signals are ordered and concurrent waiters no longer share one event. Both spline kernels reject invalid segment indices and non-advancing tree jumps. These changes keep pipelining enabled. Five repeat runs after separating lists and five more with the final fence checks completed all 300 frames with nested collision, 140 edits each and no #942 reports. The native gizmo replay also passed all 21 trials under GPU validation. There is no established link between the validation reports and the user's GPU hang.
+Each editor frame slot now owns a named graphics list and allocator behind its back-buffer fence. Reset, close, signal and wait results are checked. Queue signals are ordered and concurrent waiters no longer share one event. Both spline kernels reject invalid segment indices and non-advancing tree jumps. These changes keep pipelining enabled. Five repeat runs after separating lists and five more with the fence checks completed all 300 frames with nested collision, 140 edits each and no #942 reports. These ten runs preceded the sampler change above. The native gizmo replay also passed all 21 trials under GPU validation. There is no established link between the validation reports and the user's GPU hang.
 
 ## Capture another incident
 

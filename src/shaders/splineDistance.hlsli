@@ -52,12 +52,15 @@ SW_FN float sweepField(SW_BASE data,uint count,uint kind,float radius,float rati
         float reach=SW_MAX(0.f,SW_MIN(band,best));
         if (px<SW_F(node)-reach || py<SW_F(node+4)-reach || pz<SW_F(node+8)-reach ||
             px>SW_F(node+16)+reach || py>SW_F(node+20)+reach || pz>SW_F(node+24)+reach) {
-            i=SW_U(node+12);
+            // Even a stale or truncated node must never spin a GPU wave.
+            uint escapeIndex=SW_U(node+12);
+            if (escapeIndex<=i) break;
+            i=escapeIndex;
             continue;
         }
         ++i;
         uint index=SW_U(node+28);
-        if (index==0xffffffffu) continue;
+        if (index>=(count+1)/2) continue; // includes internal-node sentinel
         uint a=startAddress+index*128;
         float len=SW_F(a+12);
         float z=swPlane(data,a,px,py,pz), t=swClamp(z*SW_F(a+28),1.f);

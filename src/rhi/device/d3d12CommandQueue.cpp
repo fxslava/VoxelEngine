@@ -4,11 +4,7 @@
 
 namespace rhi {
     d3d12CommandQueue::~d3d12CommandQueue() {
-        if (queue && fence && fenceEvent) flush();
-        if (fenceEvent) {
-            CloseHandle(fenceEvent);
-            fenceEvent = nullptr;
-        }
+        if (queue && fence) flush();
     }
 
     bool d3d12CommandQueue::initialize(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type) {
@@ -24,11 +20,6 @@ namespace rhi {
             return false;
         }
 
-        fenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-        if (!fenceEvent) {
-            return false;
-        }
-
         currentFenceValue = 0;
         return true;
     }
@@ -39,26 +30,39 @@ namespace rhi {
     }
 
     uint64_t d3d12CommandQueue::signal() {
-        currentFenceValue++;
-        queue->Signal(fence.Get(), currentFenceValue);
-        return currentFenceValue;
+        // Asset uploads and presentation can signal the same queue. Reserve
+        // and submit as one operation so the queue never sees a lower value.
+        std::lock_guard lock(signalMutex);
+        const auto next = currentFenceValue + 1;
+        DX_CHECK(queue->Signal(fence.Get(), next));
+        return currentFenceValue = next;
     }
 
     bool d3d12CommandQueue::isFenceComplete(uint64_t fenceValue) {
-        return fence->GetCompletedValue() >= fenceValue;
+        const auto completed = fence->GetCompletedValue();
+        return completed != UINT64_MAX && completed >= fenceValue;
     }
 
     void d3d12CommandQueue::waitForFence(uint64_t fenceValue) {
         if (!isFenceComplete(fenceValue)) {
             const auto start = compute::svo::wave41Tracing() ? compute::svo::wave41Micros() : 0;
-            fence->SetEventOnCompletion(fenceValue, fenceEvent);
-            WaitForSingleObject(fenceEvent, INFINITE);
+            // The synchronous form cannot consume another waiter's wakeup.
+            DX_CHECK(fence->SetEventOnCompletion(fenceValue, nullptr));
+            if (!isFenceComplete(fenceValue))
+                throw std::runtime_error("D3D12 fence invalidated while waiting");
             if (start) compute::svo::tracePage("fenceWait", {}, 0, compute::svo::wave41Micros()-start);
         }
     }
 
     void d3d12CommandQueue::flush() {
-        waitForFence(signal());
+        // Destructors also drain queues. A removed device has no work
+        // left to drain and pending writes must not be used as readbacks.
+        if (fence->GetCompletedValue() == UINT64_MAX) return;
+        try {
+            waitForFence(signal());
+        } catch (const std::exception&) {
+            if (fence->GetCompletedValue() != UINT64_MAX) throw;
+        }
     }
 
     ID3D12CommandQueue* d3d12CommandQueue::getNativeQueue() const {

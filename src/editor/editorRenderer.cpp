@@ -77,7 +77,14 @@ namespace editor {
         backBuffers.resize(frameCount);
         attachBackBuffers();
 
-        frameList.initialize(device.getNativeDevice(), D3D12_COMMAND_LIST_TYPE_DIRECT, frameCount);
+        frameLists.resize(frameCount);
+        for (uint32_t i=0; i<frameCount; ++i) {
+            if (!frameLists[i].initialize(device.getNativeDevice(), D3D12_COMMAND_LIST_TYPE_DIRECT, 1))
+                throw std::runtime_error("Cannot initialize editor frame list");
+            const auto name = L"Editor frame slot " + std::to_wstring(i);
+            frameLists[i].getGraphicsCommandList()->SetName(name.c_str());
+        }
+        device.getMainQueue()->getNativeQueue()->SetName(L"Editor graphics");
 
         DX_CHECK(dynamicBuffers.initialize(device.getAllocator(), frameCount, 1024 * 1024) ? S_OK : E_FAIL);
 
@@ -309,7 +316,7 @@ namespace editor {
         activePipeline->addToGraph(frameGraph, ctx);
 
         if (!frameGraph.compile()) throw std::runtime_error("Editor render graph compilation failed");
-        frameGraph.execute(&frameList);
+        frameGraph.execute(&frameLists[frameIndex]);
 
         frameGraph.clear();
 
@@ -335,7 +342,8 @@ namespace editor {
         const uint32_t frameIndex = device.getFrameIndex();
         if (frameIndex >= backBuffers.size()) return false;
 
-        frameList.reset(frameIndex);
+        auto& frameList = frameLists[frameIndex];
+        frameList.reset(0);
         dynamicBuffers.reset(frameIndex);
 
         ID3D12GraphicsCommandList* nativeList = frameList.getGraphicsCommandList();
@@ -420,7 +428,8 @@ namespace editor {
         const uint32_t frameIndex = device.getFrameIndex();
         if (frameIndex >= backBuffers.size()) return false;
 
-        frameList.reset(frameIndex);
+        auto& frameList = frameLists[frameIndex];
+        frameList.reset(0);
         dynamicBuffers.reset(frameIndex);
 
         ID3D12GraphicsCommandList* nativeList = frameList.getGraphicsCommandList();

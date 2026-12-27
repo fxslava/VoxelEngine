@@ -123,7 +123,9 @@ namespace editor {
         std::vector<rhi::gpuTexture> backBuffers;
         rhi::gpuTexture sceneTarget;
 
-        rhi::d3d12CommandList frameList;
+        // Match each recording and its allocator to the acquired buffer's
+        // fence. A pipelined frame never resets the preceding frame's list.
+        std::vector<rhi::d3d12CommandList> frameLists;
 
         // The GPU Graphics lane. Owned here because this is what opens and closes the
         // frame's one command list -- a zone has to be recorded into a list that is open,

@@ -18,7 +18,7 @@ enum class EditorAction {
     IncreaseStrength, DecreaseStrength, WheelRadius, WheelStrength, Stroke, Invert,
     TemporarySmooth, ToggleRepresentation, ToggleNormalLock, CycleNormalMode, Cancel,
     ConfirmModal, CancelModal, CursorLeft, CursorRight, CursorUp, CursorDown,
-    CursorForward, CursorBack, Pick, Settings, Fullscreen,
+    CursorForward, CursorBack, Pick, Settings, Fullscreen, ToggleTerrainContact,
     SelectObject, ToggleObject, CycleObject, Count
 };
 enum class ShortcutScope { Global, Scene, Outliner, Viewport, Sculpt, Tool, Modal };

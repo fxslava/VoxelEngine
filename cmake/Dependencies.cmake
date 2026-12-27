@@ -147,9 +147,7 @@ endif()
 
 # Materialize every library. All of them must be declared above this line.
 FetchContent_MakeAvailable(D3D12MemoryAllocator AgilitySDK imgui ImGuizmo entt cgltf stb json spdlog googletest)
-if(VOXEL_ENABLE_CUDA)
-    FetchContent_MakeAvailable(JoltPhysics)
-endif()
+FetchContent_MakeAvailable(JoltPhysics)
 
 # Jolt does not set optimisation flags for configurations it does not know about,
 # and "Retail" is ours. Without this the whole physics library would build at /Od

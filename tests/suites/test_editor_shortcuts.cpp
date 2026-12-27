@@ -41,6 +41,19 @@ protected:
     }
 };
 
+TEST_F(Shortcuts, TerrainContactRespectsBusyAndCapturedInput) {
+    c.busy = true;
+    press(ImGuiKey_F6);
+    EXPECT_FALSE(keys.consume(A::ToggleTerrainContact));
+    c.busy = false;
+    c.captured = true;
+    press(ImGuiKey_F6);
+    EXPECT_FALSE(keys.consume(A::ToggleTerrainContact));
+    c.captured = false;
+    press(ImGuiKey_F6);
+    EXPECT_TRUE(keys.consume(A::ToggleTerrainContact));
+}
+
 TEST_F(Shortcuts, ClayBuildUsesSculptOnlyOverrides) {
     change(ImGuiKey_9);
     EXPECT_TRUE(palette.voxel);

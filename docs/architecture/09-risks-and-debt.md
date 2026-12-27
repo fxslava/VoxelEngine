@@ -1,5 +1,26 @@
 # 09 — Architectural risks, technical debt, performance
 
+## 0.7.1 modeling and terrain contact
+
+F6 now follows live CSG and editable baked journals. Legacy frozen entity and raw heightmap scenes remain unsupported by contact. Collision capture serializes access to mutable sampling scratch within each snapshot. Fast continuous modeling can still pause movement behind guarded pages. A large bake waits on the private worker. Exact regional bakes exclude global masks and may reject overlapping predecessor boxes conservatively.
+
+The focused integration routes cover a moving procedural blocker, a live tunnel, baking in flight and a wall sweep after a cross-backend reload. Broader physical seam, sculpt, Play and renderer items from 0.7.0 remain open. The isolated DX12 device removal during earlier modeling evaluation has no confirmed cause.
+
+## Wave 7 development checkpoint (0.7.0)
+
+The MountainCaves evaluation covers specific routes on CUDA and DX12. The following work remains open.
+
+- Qualify mixed-LOD physical seams with bidirectional capsule and sphere crossings during page replacement.
+- Verify live sculpting collider updates, including added rock, removed support, stale jobs and sleeping bodies.
+- Integrate terrain contacts into general Play mode. Active CUDA Play bodies currently contribute demand while the capsule and test sphere use a dedicated collision world.
+- Measure CUDA return-flight refinement latency independently of collision residency. See the observations below.
+
+## Wave 7 renderer observations
+
+- After a flight long enough to evict fine levels, CUDA reportedly took tens of seconds to refine on return. Previous detail appeared to linger. DX12 recovered smoothly at approximately 150–300 m/s. CUDA correctly reopened the edited mountain cave scene. These are manual observations. Trace the same returning keys from feedback through admission, bake, publication and first rendered detail on both backends. Record queue priorities, stale feedback, free slots, eligible victims, evictions and handoff before assigning a cause.
+- A separate combined ridge-sculpt run recorded 11 frames of viewport-wide L4 with no physical evictions. Keep this finding separate from the return-flight delay.
+- Render seam continuity still needs verification. Physical seam failures belong to the collision workstream. Lagrangian erosion and unrelated CUDA latency tuning remain deferred.
+
 Ordered by severity within each class. Every entry says what was read, what follows from
 it, and what is *not* established.
 

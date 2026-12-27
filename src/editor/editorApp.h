@@ -5,6 +5,7 @@
 #include "core/window.h"
 #include "editor/commands/editorUndo.h"
 #include "editor/editorCamera.h"
+#include "editor/terrainContact.h"
 #include "editor/editorRenderer.h"
 #include "editor/editorScene.h"
 #include "editor/editorUI.h"
@@ -377,6 +378,7 @@ namespace editor {
         core::EngineContext context;
         EditorUI editorUI;
         EditorCamera camera;
+        TerrainContact contact;
 
         EditorScene scene;
         TerrainPanel terrainPanel;

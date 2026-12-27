@@ -75,6 +75,7 @@ namespace editor {
 
         bootTask.join();
         editorUI.hierarchy().modelQuery.shutdown();
+        contact.shutdown();
         terrainScript.shutdown();
         terrainPanel.shutdown();
         brushDispatch={};
@@ -203,6 +204,9 @@ namespace editor {
 #ifdef ENGINE_EDITOR
         editorUI.hierarchy().modelQuery.capture = [this] { return terrainSampler(true); };
 #endif
+        contact.capture = [this](const compute::svo::CsgTree& tree) {
+            return voxelWorld.captureBakeSampler(scene.registry(),tree);
+        };
         voxelizeService.setSamplerFactory([this](bool live) { return terrainSampler(live); }, &terrainPanel);
 
         if (runOptions.showProfiler) {
@@ -543,6 +547,7 @@ namespace editor {
         EditorShortcuts& keys = editorUI.shortcuts();
 
         if (keys.consume(EditorAction::Fullscreen)) mainWindow.toggleFullscreen();
+        if (keys.consume(EditorAction::ToggleTerrainContact)) contact.toggle();
         const bool sculpt = editorUI.viewportControls().isSculptMode();
         if (keys.consume(EditorAction::Undo)) {
             if (sculpt) terrainPanel.requestHistory(false);
@@ -1472,6 +1477,16 @@ namespace editor {
 
     void EditorApp::updateCamera(uint64_t frameIndex) {
         const ImGuiIO& io = ImGui::GetIO();
+        const auto start = camera.getPosition();
+        auto constrain = [&](bool driven) {
+#ifdef VOXEL_DX12_ONLY
+            contact.update(nativeDevice(), scene, camera, {start.x,start.y,start.z}, io.DeltaTime, driven, {});
+#else
+            contact.update(voxelWorld.cudaManager(), scene, camera, {start.x,start.y,start.z},
+                           io.DeltaTime, driven, contact.active() ? physicsRuntime.collisionDemand()
+                                                                : std::vector<physics::DemandBody>{});
+#endif
+        };
         const ViewportState& viewport = editorUI.viewport();
 
         if (runOptions.headless) {
@@ -1497,6 +1512,7 @@ namespace editor {
                              "viewport's Trace menu to fly manually again.");
 
         if (headlessDriven || replayDriven) {
+            if (!replayDriven) constrain(true);
             cameraDrag = CameraDrag::None;
             editorUI.viewportControls().setFlySpeed(camera.getFlySpeed());
             renderer.setCamera(camera.getViewMatrix(), camera.getProjectionMatrix());
@@ -1538,6 +1554,7 @@ namespace editor {
         if (!keys.blocksNavigation() && !keys.wheelConsumed() && viewport.hovered && io.MouseWheel != 0.0f) {
             camera.adjustSpeed(io.MouseWheel);
         }
+        constrain(false);
         editorUI.viewportControls().setFlySpeed(camera.getFlySpeed());
 
         renderer.setCamera(camera.getViewMatrix(), camera.getProjectionMatrix());

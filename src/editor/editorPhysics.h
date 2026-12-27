@@ -1,5 +1,6 @@
 #pragma once
 #include "physics/physicsEngine.h"
+#include "physics/terrainDemand.h"
 
 #include <entt/entt.hpp>
 #include <unordered_map>
@@ -23,11 +24,13 @@ namespace editor {
         physics::PhysicsEngine& physicsEngine() { return engine; }
 
         uint32_t liveBodyCount() const { return static_cast<uint32_t>(bodies.size()); }
+        std::vector<physics::DemandBody> collisionDemand() const;
 
     private:
         struct BodyBinding {
             physics::BodyHandle body;
             DirectX::XMFLOAT3   localCentre{ 0.0f, 0.0f, 0.0f };
+            double sweepRadius = 0;
         };
 
         bool describeBody(const EditorScene& scene,

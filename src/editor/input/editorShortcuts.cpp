@@ -41,6 +41,8 @@ EditorShortcuts::EditorShortcuts() {
     add(A::TogglePlay, "Editor.TogglePlay", "Play or stop", "Simulation", S::Global, {ctrl | ImGuiKey_P}, I::Toggle,
         [](const C& c) { return c.canPlay && !c.busy; });
     add(A::Settings, "Editor.Settings", "Keyboard shortcuts", "Edit", S::Global, {ctrl | ImGuiKey_Comma});
+    add(A::ToggleTerrainContact, "Physics.TerrainContact", "Terrain capsule", "Simulation",
+        S::Global, {ImGuiKey_F6}, I::Toggle);
     add(A::Fullscreen, "Editor.Fullscreen", "Toggle fullscreen", "Viewport", S::Global,
         {ImGuiKey_F11, ImGuiMod_Alt | ImGuiKey_Enter}, I::Toggle);
     auto gizmo = +[](const C& c) { return !c.sculpt && !c.picking && !c.busy; };

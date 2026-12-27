@@ -141,7 +141,8 @@ namespace editor {
         uint32_t placedRockCount() const { return static_cast<uint32_t>(placed.size()); }
 
         bool sculpt(DirectX::XMFLOAT3 center, float radius, float strength, int operation);
-        compute::svo::TerrainSampler captureBakeSampler(const entt::registry&, const compute::svo::CsgTree& tree) {
+        compute::svo::TerrainSampler captureBakeSampler(const entt::registry& scene, const compute::svo::CsgTree& tree) {
+            if (!edits || edits != editsOf(scene)) return {};
             return brush.captureSampler(true,&tree);
         }
         compute::svo::TerrainSampler captureSampler(bool procedural = true) { return brush.captureSampler(procedural); }

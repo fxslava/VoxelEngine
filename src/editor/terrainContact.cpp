@@ -1,0 +1,599 @@
+#include "editor/terrainContact.h"
+#include "compute/svo/csgTree.h"
+#include "editor/collisionEmitter.h"
+#include "editor/editorCamera.h"
+#include "editor/editorScene.h"
+#include "editor/sceneEdits.h"
+#include "editor/terrainCollisionSource.h"
+#include "physics/terrainPublication.h"
+#include "physics/physicsEngine.h"
+#include "scene/sceneSerializer.h"
+#include "core/logger.h"
+#include <imgui.h>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <numeric>
+#include <string_view>
+#include <thread>
+#include <tuple>
+
+namespace editor {
+using namespace physics;
+namespace {
+using Clock = std::chrono::steady_clock;
+using Occupancy = TerrainOccupancy;
+constexpr Double3 capsule{.35,.90,.35};
+constexpr size_t residentLimit = 96u << 20;
+// Six additional octree splits cost at most 42 leaves, leaving the contact
+// budget available to other bodies. Release distant hints with hysteresis.
+constexpr unsigned maxHints = 6;
+struct Order {
+    bool operator()(ChunkKey a, ChunkKey b) const {
+        return std::tie(a.lod,a.x,a.y,a.z) < std::tie(b.lod,b.x,b.y,b.z);
+    }
+};
+Double3 minus(Double3 a, Double3 b) { return {a.x-b.x,a.y-b.y,a.z-b.z}; }
+Double3 plus(Double3 a, Double3 b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
+Double3 scale(Double3 a,double f) { return {a.x*f,a.y*f,a.z*f}; }
+double length(Double3 a) { return std::hypot(a.x,a.y,a.z); }
+struct Task {
+    SceneEdits source;
+    TerrainTicket ticket;
+    uint64_t rawRevision;
+    compute::svo::TerrainSampler composed;
+    Double3 origin;
+    double step;
+    int probe;
+    Clock::time_point submitted;
+};
+struct Result {
+    TerrainTicket ticket{};
+    Occupancy kind = Occupancy::Missing;
+    std::shared_ptr<const CookedChunk> shape;
+    std::unique_ptr<CollisionSamples> field;
+    bool loss = false;
+    bool tested = false;
+    double ms = 0;
+    Clock::time_point submitted;
+};
+
+// Only the two producer threads may touch these GPU queues or block on I/O.
+// Publication owns all eight tickets, including queued and completed results.
+class Workers {
+    std::mutex lock;
+    std::condition_variable wake;
+    bool stop = false;
+    std::deque<Task> queue;
+    std::deque<Result> ready;
+    std::vector<std::thread> threads;
+
+    static void generate(const Task& t, CollisionEmitter& emitter, Result& r) {
+        const auto key = t.ticket.key;
+        auto samples = std::make_unique<CollisionSamples>();
+        if (!collisionSamples(*t.source,key,t.rawRevision,*samples,t.composed)) return;
+        if (t.probe >= 0) {
+            r.tested = true;
+            if (t.composed) {
+                const auto i=unsigned(t.probe);
+                ChunkKey child{key.x*2+int(i&1),key.y*2+int((i>>1)&1),key.z*2+int(i>>2),key.lod-1};
+                CollisionSamples fine;
+                r.tested=collisionSamples(*t.source,child,collisionRevision(*t.source,child),fine,t.composed);
+                r.loss=r.tested && collisionTopologyLoss(*samples,fine,i,float(t.step*.5));
+            } else r.loss = collisionTopologyLoss(*t.source,key,*samples,unsigned(t.probe));
+        }
+        auto range = std::minmax_element(samples->begin(), samples->end());
+        if (*range.second <= 127) { r.kind = Occupancy::Empty; return; }
+        if (*range.first > 127) { r.kind = Occupancy::Solid; return; }
+        TrianglePositions vertices;
+        if (!emitter.emit(*samples,vertices) || vertices.empty() || vertices.size()%3 ||
+            vertices.size() > 98304) return;
+        for (auto& vertex : vertices)
+            for (float& x : vertex) x *= float(t.step);
+        std::vector<uint32_t> indices(vertices.size());
+        std::iota(indices.begin(),indices.end(),0u);
+        r.shape = VoxelCollisionBridge::cook({vertices.data(),vertices.size(),sizeof(vertices[0]),
+                                             indices.data(),indices.size(),t.origin});
+        if (!r.shape) return;
+        r.kind = Occupancy::Mesh;
+        r.field = std::move(samples);
+    }
+    void run(void* device) {
+        std::unique_ptr<CollisionEmitter> emitter;
+        try { emitter = makeCollisionEmitter(device); }
+        catch (const std::exception& e) { LOG_ERROR("[Contact] {}",e.what()); }
+        if (!emitter) LOG_ERROR("[Contact] Private emitter failed to initialize");
+        for (;;) {
+            Task t;
+            {
+                std::unique_lock guard(lock);
+                wake.wait(guard,[this]{return stop || !queue.empty();});
+                if (stop) return;
+                t = std::move(queue.front());
+                queue.pop_front();
+            }
+            Result r;
+            r.ticket = t.ticket;
+            r.submitted = t.submitted;
+            const auto start = Clock::now();
+            try { if (emitter) generate(t,*emitter,r); }
+            catch (const std::exception& e) { LOG_WARN("[Contact] {}",e.what()); }
+            r.ms = std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+            std::lock_guard guard(lock);
+            ready.push_back(std::move(r));
+        }
+    }
+public:
+    void start(void* device) {
+        for (int i=0;i<2;++i) threads.emplace_back([this,device]{run(device);});
+    }
+    ~Workers() {
+        { std::lock_guard guard(lock); stop = true; }
+        wake.notify_all();
+        for (auto& t : threads) t.join();
+    }
+    void submit(Task task) {
+        { std::lock_guard guard(lock); queue.push_back(std::move(task)); }
+        wake.notify_one();
+    }
+    bool take(Result& result) {
+        std::lock_guard guard(lock);
+        if (ready.empty()) return false;
+        result = std::move(ready.front());
+        ready.pop_front();
+        return true;
+    }
+};
+
+struct Page {
+    uint64_t rawRevision=0, token=0;
+    size_t bytes = 0;
+    uint64_t retryAfter = 0;
+    std::unique_ptr<CollisionSamples> field;
+    uint64_t frame = 0;
+    bool solid(Double3 local) const {
+        if (!field || local.x<0 || local.x>32 || local.y<0 || local.y>32 ||
+            local.z<0 || local.z>32) return false;
+        int x=std::min(31,int(local.x)), y=std::min(31,int(local.y)), z=std::min(31,int(local.z));
+        double value=0;
+        for (int i=0;i<8;i++) {
+            double w=(i&1 ? local.x-x : x+1-local.x)*(i&2 ? local.y-y : y+1-local.y)*
+                     (i&4 ? local.z-z : z+1-local.z);
+            value+=w*(*field)[x+(i&1)+33*(z+(i>>2))+1089*(y+((i>>1)&1))];
+        }
+        return value>127;
+    }
+};
+}
+
+struct TerrainContact::Runtime {
+    PhysicsEngine world;
+    VoxelCollisionBridge bridge;
+    TerrainPublication publication;
+    DemandPolicy policy;
+    DemandGrid grid{};
+    compute::svo::CsgTree model;
+    compute::svo::TerrainSampler composed;
+    uint64_t serial=0, samplerTerrain=0, samplerEdits=0;
+    bool modelChanged=false, globalChange=false;
+    compute::svo::WorldBounds footprint(ChunkKey key) const {
+        Double3 a,b;
+        terrainPageBounds(grid,key,a,b);
+        const float band=float(std::ldexp(grid.pitch,int(key.lod))*2);
+        return compute::svo::boundsDilate({{float(a.x),float(a.y),float(a.z)},
+                                          {float(b.x),float(b.y),float(b.z)}},band);
+    }
+    bool dirty(ChunkKey key) const {
+        if (!modelChanged) return false;
+        if (globalChange) return true;
+        auto box=footprint(key);
+        for (const auto& region:model.dirtyRects())
+            if (compute::svo::boundsOverlap(box,region)) return true;
+        return false;
+    }
+    // A ticket names both a journal footprint and its captured expression.
+    // Replacing a model must invalidate old coverage even when the new tree
+    // is empty. Serial numbers avoid aliasing two independent revisions.
+    void observe(ChunkKey key,Page& page,bool invalidate) {
+        const auto raw=collisionRevision(*source,key);
+        if (!page.token || invalidate || page.rawRevision!=raw) {
+            page.rawRevision=raw;
+            page.token=++serial;
+            page.retryAfter=0;
+            publication.demand(key,page.token);
+        }
+    }
+    void syncModel(const entt::registry& scene,const core::GlobalVoxelSettings& settings,
+                   const TerrainContact::Capture& capture) {
+        auto prior=model.version(), mask=model.stackMaskSignature();
+        model.rebuild(scene,compute::svo::csgContextFromSettings(settings));
+        globalChange=mask!=model.stackMaskSignature();
+        modelChanged=globalChange || prior!=model.version();
+        const auto terrain=source->terrain().generation(), edits=source->generation();
+        if (modelChanged || terrain!=samplerTerrain || edits!=samplerEdits) composed={};
+        if (!composed && !model.layerStack().empty() && capture) {
+            compute::svo::TerrainSampler sampler;
+            try { sampler=capture(model); }
+            catch (const std::exception& e) {
+                if (modelChanged) LOG_WARN("[Contact] Cannot capture model. {}",e.what());
+                return; // Hold the affected pages guarded until capture succeeds.
+            }
+            if (!sampler) return;
+            // Each snapshot owns mutable GPU scratch. Only workers enter this
+            // gate. The editor never waits on the collision readback fence.
+            composed=[sample=std::move(sampler),gate=std::make_shared<std::mutex>()]
+                     (compute::svo::VoxelChunkKey k,uint8_t* out) {
+                std::lock_guard lock(*gate);
+                return sample(k,out);
+            };
+            samplerTerrain=terrain;
+            samplerEdits=edits;
+        }
+    }
+    SceneEdits source;
+    std::map<ChunkKey,Page,Order> pages;
+    std::map<ChunkKey,uint64_t,Order> hints;
+    size_t bytes=0, peak=0, missing=0;
+    uint64_t frame=0, clamps=0, blocks=0, failures=0, tests=0, losses=0, generated=0;
+    uint64_t exhausted=0, bodyClamps=0, meshCount=0, contactSteps=0;
+    uint64_t terrainVersion=0, editVersion=0;
+    double totalMs=0, maxMs=0;
+    Double3 centre{}, route{}, goal{};
+    bool adaptive=false, useRoute=false, probe=false;
+    BodyHandle ball;
+    double accumulator=0, routeSpeed=15;
+    Workers workers; // join and destroy all pending shapes before closing Jolt
+
+    bool init(void* device) {
+        PhysicsEngineDesc config;
+        config.numThreads=1;
+        config.maxBodies=1024;
+        config.createDefaultGroundPlane=false;
+        if (!world.initialize(config) || !bridge.initialize(world,{.6f,0.f,0,32768})) return false;
+        world.setUniformGravity({0,-9.81f,0});
+        if (auto* mode=std::getenv("ISOLITH_CONTACT")) {
+            policy.nested=std::string_view(mode)!="baseline";
+            adaptive=std::string_view(mode)=="adaptive";
+        }
+        if (auto* raw=std::getenv("ISOLITH_CONTACT_RADII")) {
+            auto& a=policy.radii;
+            DemandPolicy check;
+            if (sscanf_s(raw,"%lf,%lf,%lf,%lf",&a[0],&a[1],&a[2],&a[3])!=4) return false;
+            check.radii=a;
+            if (planTerrainDemand({{0,0,0},{1,1,1},1},{},check).status==TerrainDemand::Status::Invalid)
+                return false;
+        }
+        if (auto* raw=std::getenv("ISOLITH_CONTACT_SWEEP")) {
+            useRoute=sscanf_s(raw,"%lf,%lf,%lf",&route.x,&route.y,&route.z)==3 && std::isfinite(length(route));
+        }
+        if (auto* raw=std::getenv("ISOLITH_CONTACT_SPEED")) {
+            if (sscanf_s(raw,"%lf",&routeSpeed)!=1 || !(routeSpeed>0 && routeSpeed<=2000)) return false;
+        }
+        probe=std::getenv("ISOLITH_CONTACT_BODY")!=nullptr;
+        workers.start(device);
+        return true;
+    }
+    void clear() {
+        if (ball.isValid()) world.destroyBody(ball);
+        ball={};
+        for (const auto& entry:pages) bridge.releaseChunk(entry.first);
+        pages.clear();
+        publication.replaceScene();
+        hints.clear();
+        policy.refine.clear();
+        composed={};
+        model=compute::svo::CsgTree{};
+        source.reset();
+        bytes=0;
+        accumulator=0;
+    }
+
+    void publish() {
+        publication.beginStep();
+        Result r;
+        for (unsigned n=0;n<TerrainPublication::maxPerStep && workers.take(r);++n) {
+            const auto key=r.ticket.key;
+            auto p=pages.find(key);
+            // An obsolete job from an earlier scene cannot mutate a new key.
+            auto gate=source->terrain().holdPublication();
+            if (p!=pages.end()) observe(key,p->second,false);
+            const auto status=publication.publish(r.ticket,r.kind,[&](const auto&,Occupancy kind) {
+                if (p==pages.end()) return false;
+                auto& page=p->second;
+                const size_t cost=VoxelCollisionBridge::cookedBytes(r.shape)+(r.field?sizeof(CollisionSamples):0);
+                if (bytes-page.bytes+cost>residentLimit) return false;
+                if (kind==Occupancy::Mesh) {
+                    if (!bridge.install(key,r.shape)) return false;
+                } else bridge.releaseChunk(key);
+                bytes=bytes-page.bytes+cost;
+                peak=std::max(peak,bytes);
+                page.bytes=cost;
+                page.field=std::move(r.field);
+                return true;
+            });
+            if (status==TerrainPublishResult::Failed) {
+                if (p!=pages.end()) p->second.retryAfter=frame+15;
+                if (++failures<=4) LOG_WARN("[Contact] Page failed L{} ({},{},{})",key.lod,key.x,key.y,key.z);
+            }
+            if (status!=TerrainPublishResult::Installed) continue;
+            meshCount+=r.kind==Occupancy::Mesh;
+            tests+=r.tested;
+            losses+=r.loss;
+            if (r.loss && adaptive && hints.size()<maxHints) hints[key]=p->second.rawRevision;
+            ++generated;
+            totalMs+=r.ms;
+            maxMs=std::max(maxMs,r.ms);
+            double latency=std::chrono::duration<double>(Clock::now()-r.submitted).count();
+            policy.readySeconds=std::clamp(std::max(policy.readySeconds*.95,latency),.016,.5);
+        }
+    }
+
+    bool plan(const std::vector<DemandBody>& bodies) {
+        ++frame;
+        const auto terrain=source->terrain().viewGeneration();
+        const auto edits=source->generation();
+        const bool changed=terrain!=terrainVersion || edits!=editVersion;
+        terrainVersion=terrain;
+        editVersion=edits;
+        policy.refine.clear();
+        for (auto it=hints.begin();it!=hints.end();) {
+            Double3 a,b;
+            const bool nearBody=terrainPageBounds(grid,it->first,a,b) &&
+                std::any_of(bodies.begin(),bodies.end(),[&](const DemandBody& body) {
+                    auto p=body.centre;
+                    return length(minus(p,{std::clamp(p.x,a.x,b.x),std::clamp(p.y,a.y,b.y),
+                                           std::clamp(p.z,a.z,b.z)}))<=125+length(body.halfExtent);
+                });
+            if (!adaptive || !policy.nested || !nearBody || dirty(it->first) ||
+                (changed && collisionRevision(*source,it->first)!=it->second))
+                it=hints.erase(it);
+            else { policy.refine.push_back(it->first); ++it; }
+        }
+        const auto wanted=planTerrainDemand(grid,bodies,policy);
+        if (wanted.status==TerrainDemand::Status::Invalid) return false;
+        if (wanted.status==TerrainDemand::Status::Exhausted) ++exhausted;
+        for (const auto& d:wanted.pages) {
+            auto it=pages.find(d.key);
+            if (it!=pages.end()) it->second.frame=frame;
+        }
+        for (auto it=pages.begin();it!=pages.end();) {
+            if (it->second.frame==frame) {++it;continue;}
+            bridge.releaseChunk(it->first);
+            publication.withdraw(it->first);
+            bytes-=it->second.bytes;
+            it=pages.erase(it);
+        }
+        size_t refreshed=0, retained=0;
+        for (const auto& d:wanted.pages) {
+            auto [entry,added]=pages.try_emplace(d.key);
+            const auto prior=entry->second.token;
+            if (added || changed || modelChanged)
+                observe(d.key,entry->second,dirty(d.key));
+            if (!added && modelChanged) {
+                if (prior!=entry->second.token) ++refreshed;
+                else ++retained;
+            }
+        }
+        if (modelChanged && useRoute)
+            LOG_INFO("[Contact] model frame={} refreshed={} retained={} global={}",
+                     frame,refreshed,retained,globalChange);
+        publish();
+        missing=0;
+        for (const auto& d:wanted.pages) {
+            auto state=publication.state(d.key);
+            if (state.guarded || state.stale) ++missing;
+            if (publication.outstanding()==TerrainPublication::maxOutstanding ||
+                pages.at(d.key).retryAfter>frame) continue;
+            const bool live=model.mayAffect(footprint(d.key));
+            if (live && !composed) continue;
+            const auto ticket=publication.request(d.key);
+            if (!ticket) continue;
+            Double3 low, high;
+            terrainPageBounds(grid,d.key,low,high);
+            const double step=std::ldexp(grid.pitch,int(d.key.lod));
+            int child=-1;
+            if (adaptive && policy.nested && d.key.lod>0 && d.key.lod<=4 &&
+                d.distance<=100 && hints.size()<maxHints) {
+                const auto midpoint=plus(low,{16*step,16*step,16*step});
+                auto closest=bodies.front().centre;
+                for (const auto& b:bodies)
+                    if (length(minus(b.centre,midpoint))<length(minus(closest,midpoint))) closest=b.centre;
+                child=(closest.x>=midpoint.x)+2*(closest.y>=midpoint.y)+4*(closest.z>=midpoint.z);
+            }
+            workers.submit({source,*ticket,pages.at(d.key).rawRevision,
+                            live?composed:compute::svo::TerrainSampler{},low,step,child,Clock::now()});
+        }
+        // A distant shortfall cannot veto an independently verified local sweep.
+        return true;
+    }
+
+    // Only authorize travel on the finest contact lattice. Coarse lookahead
+    // and parent surfaces cannot grant passage across a missing child.
+    bool covered(Double3 p, Double3 q, Double3 extent, bool checkEnd=true) const {
+        const auto lo=minus({std::min(p.x,q.x),std::min(p.y,q.y),std::min(p.z,q.z)},extent);
+        const auto hi=plus({std::max(p.x,q.x),std::max(p.y,q.y),std::max(p.z,q.z)},extent);
+        if (lo.x<grid.low.x || lo.y<grid.low.y || lo.z<grid.low.z ||
+            hi.x>grid.high.x || hi.y>grid.high.y || hi.z>grid.high.z) return false;
+        const unsigned level=policy.nested ? 0u : 4u;
+        const double step=std::ldexp(grid.pitch,int(level));
+        const auto a=scale(minus(lo,grid.low),1/(32*step)), b=scale(minus(hi,grid.low),1/(32*step));
+        unsigned checked=0;
+        for (int x=int(a.x);x<=int(b.x);++x)
+            for (int y=int(a.y);y<=int(b.y);++y)
+                for (int z=int(a.z);z<=int(b.z);++z) {
+                    if (++checked>TerrainPublication::maxPages) return false;
+                    const ChunkKey k{x,y,z,level};
+                    auto it=pages.find(k);
+                    if (it==pages.end()) return false;
+                    auto s=publication.state(k);
+                    if (s.guarded || s.installed==Occupancy::Solid || s.installed==Occupancy::Missing ||
+                        s.installedRevision!=it->second.token || it->second.rawRevision!=collisionRevision(*source,k)) return false;
+                    const Double3 origin=plus(grid.low,scale({double(x),double(y),double(z)},32*step));
+                    if (it->second.solid(scale(minus(p,origin),1/step)) ||
+                        (checkEnd && it->second.solid(scale(minus(q,origin),1/step)))) return false;
+                }
+        return true;
+    }
+
+    void tick(Double3 request, double dt, std::vector<DemandBody> bodies) {
+        const auto v=scale(request,1/dt);
+        bodies.insert(bodies.begin(),{centre,v,capsule});
+        BodyState state{};
+        constexpr Double3 extent{2,2,2};
+        if (!probe && ball.isValid()) {world.destroyBody(ball); ball={}; accumulator=0;}
+        if (probe && !ball.isValid()) {
+            contactSteps=bodyClamps=0;
+            BodyDesc sphere;
+            sphere.radius=2;
+            sphere.continuous=true;
+            sphere.position={grid.low.x+.75*(grid.high.x-grid.low.x),grid.high.y-12,
+                             grid.low.z+.75*(grid.high.z-grid.low.z)};
+            ball=world.createBody(sphere);
+        }
+        const bool active=ball.isValid() && world.getBodyState(ball,state);
+        if (active) {
+            const auto vel=state.linearVelocity;
+            bodies.insert(bodies.begin()+1,{state.position,{vel.x,vel.y,vel.z},extent});
+        }
+        if (bodies.size()>32) { bodies.resize(32); ++exhausted; }
+        const bool valid=plan(bodies);
+        // Keep authoring publication outside the query and installation windows.
+        auto gate=source->terrain().holdPublication();
+        if (valid && covered(centre,centre,capsule)) {
+            if (!covered(centre,plus(centre,request),capsule,false)) {
+                double lo=0,hi=1;
+                for (int i=0;i<8;i++) {
+                    const double f=(lo+hi)*.5;
+                    if (covered(centre,plus(centre,scale(request,f)),capsule,false)) lo=f;
+                    else hi=f;
+                }
+                request=scale(request,lo);
+                ++clamps;
+            }
+            const auto move=bridge.moveCapsule(centre,request,.35f,.55f);
+            if (covered(centre,move.position,capsule)) {
+                centre=move.position;
+                if (useRoute && move.blocked && !blocks)
+                    LOG_INFO("[Contact] firstBlock frame={} centre={:.5f},{:.5f},{:.5f}",frame,centre.x,centre.y,centre.z);
+                blocks+=move.blocked;
+            } else ++clamps;
+        } else ++clamps;
+        if (active && valid) {
+            const double fixed=world.getFixedTimeStep();
+            accumulator=std::min(accumulator+dt,4*fixed);
+            while (accumulator>=fixed) {
+                accumulator-=fixed;
+                if (!world.getBodyState(ball,state)) break;
+                const auto vel=state.linearVelocity;
+                auto next=plus(state.position,scale({vel.x,vel.y-9.81*fixed,vel.z},fixed));
+                if (!covered(state.position,next,extent)) { ++bodyClamps; break; }
+                world.step(float(fixed));
+                contactSteps+=bridge.hadTerrainContact(ball);
+            }
+        }
+        gate.unlock();
+        if (frame==1 || frame%20==0) {
+            std::array<unsigned,5> bins{};
+            for (auto& p:pages) if(p.first.lod<5) ++bins[p.first.lod];
+            if (active) world.getBodyState(ball,state);
+            LOG_INFO("[Contact] frame={} mode={} pos={:.5f},{:.5f},{:.5f} pages={} pending={} bins={},{},{},{},{} generated={} meanMs={:.4f} maxMs={:.3f} peak={} tests={} losses={} hints={} clamps={} blocks={} failures={} rejected={} bodyY={:.4f} bodyClamps={} exhausted={} meshes={} bodyVy={:.4f} bodyXZ={:.4f},{:.4f} active={} contactSteps={}",
+                frame,!policy.nested?"baseline":adaptive?"adaptive":"nested",centre.x,centre.y,centre.z,
+                pages.size(),missing,bins[0],bins[1],bins[2],bins[3],bins[4],generated,totalMs/std::max<uint64_t>(1,generated),
+                maxMs,peak,tests,losses,hints.size(),clamps,blocks,failures,publication.rejected(),state.position.y,
+                bodyClamps,exhausted,meshCount,state.linearVelocity.y,state.position.x,state.position.z,state.isActive,contactSteps);
+        }
+    }
+    void panel() {
+        ImGui::SetNextWindowSize(ImVec2(338,0),ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Terrain capsule")) {
+            ImGui::TextColored({.45f,.9f,.8f,1},"Constrained flight | F6 to switch");
+            if (ImGui::Checkbox("Nested refinement",&policy.nested)) hints.clear();
+            if (policy.nested) {
+                if (ImGui::Checkbox("Probe for lost surfaces",&adaptive)) { clear(); }
+                for (int i=0;i<4;i++) {
+                    ImGui::PushID(i);
+                    float r=float(policy.radii[i]);
+                    ImGui::Text("L%d",i); ImGui::SameLine();
+                    if (ImGui::SliderFloat("##distance",&r,i?float(policy.radii[i-1]):0.f,
+                                           i==3?200.f:float(policy.radii[i+1]),"%.1f m",ImGuiSliderFlags_AlwaysClamp))
+                        policy.radii[i]=r;
+                    ImGui::PopID();
+                }
+            }
+            ImGui::Checkbox("Distant test sphere",&probe);
+            BodyState body;
+            if (probe && ball.isValid() && world.getBodyState(ball,body))
+                ImGui::Text("Sphere Y %.2f m | %.2f m/s",body.position.y,body.linearVelocity.y);
+            ImGui::Text("%zu pages | %zu pending | %zu jobs",pages.size(),missing,publication.outstanding());
+            ImGui::Text("Clamps %llu | contacts %llu | failures %llu",
+                (unsigned long long)clamps,(unsigned long long)blocks,(unsigned long long)failures);
+            ImGui::Text("Payload %.2f MiB | %.2f ms/page",bytes/1048576.,totalMs/std::max<uint64_t>(1,generated));
+        }
+        ImGui::End();
+    }
+};
+
+TerrainContact::TerrainContact() {
+    if (auto* mode=std::getenv("ISOLITH_CONTACT"))
+        enabled=std::string_view(mode)=="baseline" || std::string_view(mode)=="nested" ||
+                std::string_view(mode)=="adaptive";
+}
+TerrainContact::~TerrainContact()=default;
+void TerrainContact::shutdown() { runtime.reset(); }
+
+void TerrainContact::update(void* device,EditorScene& scene,EditorCamera& camera,
+                            Double3 start,float dt,bool driven,const std::vector<DemandBody>& bodies) {
+    if (!enabled) {
+        if (running) runtime->clear();
+        running=false;
+        return;
+    }
+    auto& registry=scene.registry();
+    auto edits=editsOf(registry);
+    const auto settings=core::SceneSerializer::voxelSettingsOf(registry);
+    const auto g=edits ? edits->terrain().grid() : compute::svo::VoxelEditGrid{};
+    if (!edits || !(g.pitch>0) ||
+        !registry.view<core::VoxelLayerComponent>().empty() || !settings.heightmapUri.empty()) {
+        LOG_WARN("[Contact] Capsule requires a terrain journal without legacy heightmap or frozen entity layers.");
+        enabled=false;
+        return;
+    }
+    if (!runtime) {
+        auto r=std::make_unique<Runtime>();
+        if (!r->init(device)) {
+            LOG_ERROR("[Contact] Invalid configuration or unavailable physics engine");
+            enabled=false;
+            return;
+        }
+        runtime=std::move(r);
+    }
+    auto& s=*runtime;
+    if (!driven) s.panel();
+    auto eye=camera.getPosition();
+    const Double3 target{eye.x,eye.y,eye.z};
+    if (!running || s.source!=edits || s.grid.pitch!=g.pitch) {
+        s.clear();
+        s.source=edits;
+        const auto hi=settings.worldMax;
+        s.grid={{g.originX,g.originY,g.originZ},{hi.x,hi.y,hi.z},g.pitch};
+        s.centre=driven?target:start;
+        s.goal=plus(s.centre,s.route);
+        running=true;
+    }
+    s.syncModel(registry,settings,capture);
+    auto delta=minus(target,s.centre);
+    if (driven && s.useRoute) {
+        delta=minus(s.goal,s.centre);
+        if (length(delta)>s.routeSpeed/60.) delta=scale(delta,s.routeSpeed/(60.*length(delta)));
+    }
+    s.tick(delta,driven?1./60.:std::clamp(double(dt),.001,.1),bodies);
+    camera.setPose({float(s.centre.x),float(s.centre.y),float(s.centre.z)},
+                   camera.getYaw(),camera.getPitch(),camera.getFocusDistance());
+}
+}

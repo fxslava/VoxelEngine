@@ -34,6 +34,7 @@ namespace editor {
         const core::AsyncProgress& voxelizeProgress() const { return progress; }
         void cancelVoxelize() { cancel.store(true); }
         dxcompute::TerrainSampler captureBakeSampler(const entt::registry& scene, const compute::svo::CsgTree& tree) {
+            if (!edits || edits != editsOf(scene)) return {};
             return dxcompute::captureSampler(native,scene,edits.get(),true,true,&tree);
         }
         bool canSculpt() const { return authoring != nullptr; }

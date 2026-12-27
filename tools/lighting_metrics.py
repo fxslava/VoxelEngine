@@ -128,6 +128,21 @@ def summarize(case):
             report['display_rgb_mae']['route_return']=float(abs(image('Day')-image('Return')).mean())
         if 'Streaming' in frames:
             report['display_rgb_mae']['streaming']=float(abs(image('Streaming')-image('Day')).mean())
+        if 'Underground streaming' in frames:
+            # Distinguish missing geometry (sky shader) from bright bounce.
+            # The implicit sky is black in the lighting isolation modes.
+            height = image('Underground').shape[0]
+            y = np.clip((np.arange(height)+.5)/height/.65,0,1)
+            sky = np.array([.55,.72,1.])*.35*(.6+1.5*y*y*(3-2*y))[:,None]
+            aces = sky*(2.51*sky+.03)/(sky*(2.43*sky+.59)+.14)
+            reference = np.clip(aces,0,1)**(1/2.2)
+            report['underground_sky_test'] = {}
+            for label in ('Underground streaming','Underground'):
+                actual = image(label)
+                bright = actual.max(axis=2) > 110/255
+                sky = abs(actual-reference[:,None]).max(axis=2) <= 2/255
+                report['underground_sky_test'][label] = dict(
+                    bright_pixels=int(bright.sum()), sky_pixels=int((sky & bright).sum()))
         if 'Underground' in frames:
             report['underground_mean_display_rgb']={s:float(image(s).mean()) for s in
                 ('Underground material','Underground direct','Underground bounce','Underground')}

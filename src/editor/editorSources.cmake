@@ -77,6 +77,7 @@ set(EDITOR_SOURCES
     panels/cameraPanel.h     panels/cameraPanel.cpp
     panels/pickerPanel.h     panels/pickerPanel.cpp
     panels/isoTileLayout.h   panels/isoTileLayout.cpp
+    panels/splineEditor.h    panels/splineEditor.cpp
     panels/sceneHierarchy.h  panels/sceneHierarchy.cpp
     panels/viewportPanel.h   panels/viewportPanel.cpp
 

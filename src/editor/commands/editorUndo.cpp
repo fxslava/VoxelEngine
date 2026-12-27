@@ -225,6 +225,8 @@ namespace editor {
             const auto e=copies[i],old=plan.entities[i];
             auto& node=r.get<core::VoxelNodeComponent>(e);
             node.parentGroup=mapped(node.parentGroup);
+            if (auto* spline=r.try_get<core::VoxelSplineComponent>(e))
+                spline->profileUuid=mapped(spline->profileUuid);
             if (auto* op=r.try_get<core::VoxelOperatorComponent>(e)) {
                 const auto& original=r.get<core::VoxelOperatorComponent>(old);
                 op->operandA=mapped(original.operandA);

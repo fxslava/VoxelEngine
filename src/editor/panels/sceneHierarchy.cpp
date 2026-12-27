@@ -623,7 +623,7 @@ namespace editor {
 
         for (auto id:csgTree->roots()) {
             auto* root=csgTree->find(id);
-            if (root && root->isGroup) drawCsgNodeRow(*root);
+            if (root && (root->isGroup || root->profileOnly)) drawCsgNodeRow(*root);
         }
         for (const uint64_t rootUuid : csgTree->layerStack()) {
             const compute::svo::CsgNode* root = csgTree->find(rootUuid);
@@ -690,7 +690,9 @@ namespace editor {
             const auto p = ImGui::GetCursorScreenPos();
             auto* draw = ImGui::GetWindowDrawList();
             const auto color = ImGui::GetColorU32(ImGuiCol_Text);
-            if (node.isPrimitive && node.kind == core::VoxelPrimitiveKind::Torus) {
+            if (node.isPrimitive && node.kind == core::VoxelPrimitiveKind::Spline) {
+                SplineEditor::icon(p, size, color);
+            } else if (node.isPrimitive && node.kind == core::VoxelPrimitiveKind::Torus) {
                 draw->AddCircle({p.x + size*.5f, p.y + size*.5f}, size*.34f, color, 24, size*.19f);
             } else if (node.isPrimitive && (node.kind == core::VoxelPrimitiveKind::Cone ||
                                              node.kind == core::VoxelPrimitiveKind::TruncatedCone)) {
@@ -752,6 +754,8 @@ namespace editor {
         }
 
         label += scene->displayName(node.entity);
+        if (const auto* source=world.try_get<core::VoxelNodeComponent>(node.entity); source && source->profileOnly)
+            label += "  [profile]";
 
         ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow
                                  | ImGuiTreeNodeFlags_SpanAvailWidth
@@ -1237,6 +1241,7 @@ namespace editor {
         drawVoxelCylinderSection(entity);
         drawVoxelCapsuleSection(entity);
         drawVoxelProfileSection(entity);
+        splines.inspector();
         drawMaterialSection(entity);
         drawRigidBodySection(entity);
         ImGui::EndDisabled();
@@ -1567,6 +1572,12 @@ namespace editor {
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Mutes this node and its whole subtree. A muted node compiles\n"
                               "to empty space, so hiding a branch costs nothing at all.");
+        }
+
+        if (!scene->registry().any_of<core::VoxelLayerComponent, core::VoxelSplineComponent>(entity)) {
+            edited |= ImGui::Checkbox("Profile only", &node->profileOnly);
+            edit.track();
+            ImGui::SetItemTooltip("Keep this subtree available for spline slices without adding terrain geometry.");
         }
 
         const uint64_t uuid = scene->uuidOf(entity);

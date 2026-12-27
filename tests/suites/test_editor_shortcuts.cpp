@@ -98,6 +98,31 @@ TEST_F(Shortcuts, ModelSelectionYieldsToNavigationSculptAndPicker) {
     EXPECT_FALSE(keys.consume(A::CycleObject));
 }
 
+TEST_F(Shortcuts, SplineGesturesShadowModelAndDeleteOnlyInPointMode) {
+    c.sculpt = false;
+    c.tool = "Spline";
+    c.viewport = false;
+    press(ImGuiKey_MouseLeft);
+    EXPECT_TRUE(keys.consume(A::SplinePoint));
+    EXPECT_FALSE(keys.consume(A::SelectObject));
+    c.viewport = true;
+    press(shift | ImGuiKey_MouseLeft);
+    EXPECT_TRUE(keys.consume(A::SplineInsert));
+    EXPECT_FALSE(keys.consume(A::CycleObject));
+    press(ctrl | ImGuiKey_MouseLeft);
+    EXPECT_TRUE(keys.consume(A::SplineTogglePoint));
+    press(ImGuiKey_Delete);
+    EXPECT_TRUE(keys.consume(A::SplineDelete));
+    EXPECT_FALSE(keys.consume(A::DeleteSelection));
+    c.navigating = true;
+    press(ImGuiKey_S);
+    EXPECT_FALSE(keys.consume(A::SplineSurface));
+    c.navigating = false;
+    c.tool.clear();
+    press(ImGuiKey_Delete);
+    EXPECT_TRUE(keys.consume(A::DeleteSelection));
+}
+
 TEST_F(Shortcuts, CompleteRegistryAndUnambiguousDefaults) {
     std::set<std::string> ids;
     std::set<A> actions;

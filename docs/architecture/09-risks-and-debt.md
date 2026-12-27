@@ -1,5 +1,11 @@
 # 09 — Architectural risks, technical debt, performance
 
+## Wave 7 renderer observations
+
+- After a flight long enough to evict fine levels, CUDA reportedly took tens of seconds to refine on return. Previous detail appeared to linger. DX12 recovered smoothly at approximately 150–300 m/s. CUDA correctly reopened the edited mountain cave scene. These are manual observations. Trace the same returning keys from feedback through admission, bake, publication and first rendered detail on both backends. Record queue priorities, stale feedback, free slots, eligible victims, evictions and handoff before assigning a cause.
+- A separate combined ridge-sculpt run recorded 11 frames of viewport-wide L4 with no physical evictions. Keep this finding separate from the return-flight delay.
+- Render seam continuity still needs verification. Physical seam failures belong to the collision workstream. Lagrangian erosion and unrelated CUDA latency tuning remain deferred.
+
 Ordered by severity within each class. Every entry says what was read, what follows from
 it, and what is *not* established.
 

@@ -1,5 +1,7 @@
 #include "core/logger.h"
 #include "physics/physicsEngine.h"
+#include "physics/terrainDemand.h"
+#include "physics/terrainPublication.h"
 #include "physics/voxelCollisionBridge.h"
 
 #include <gtest/gtest.h>
@@ -26,15 +28,34 @@ TEST(TerrainPhysicsWorld, SphereRestsOnInstalledTrianglesAndFallsAfterRemoval) {
     // Upward winding and a translated origin exercise the actual mesh transform.
     const float vertices[][3] = {{0, 0, 0}, {0, 0, 8}, {8, 0, 8}, {8, 0, 0}};
     const uint32_t indices[] = {0, 1, 2, 0, 2, 3};
-    const ChunkKey key{3, 0, 2, 4};
+    const DemandGrid grid{{-1000,-50,-1000}, {1000,250,1000}, 2000.0 / 4096};
+    DemandPolicy policy;
+    policy.reach = 0;
+    const DemandBody falling{{-247,0,-495},{0,-10,0},{0.5,0.5,0.5}};
+    const auto plan = planTerrainDemand(grid, {falling}, policy);
+    ASSERT_EQ(plan.status, TerrainDemand::Status::Complete);
+    ASSERT_EQ(plan.pages.size(), 1u);
+    const auto key = plan.pages.front().key;
+    ASSERT_EQ(key, (ChunkKey{3, 0, 2, 4}));
     const ChunkMeshView mesh{vertices, std::size(vertices), sizeof(vertices[0]),
                              indices, std::size(indices), {-250.0, -4.0, -500.0}};
-    ASSERT_TRUE(terrain.setChunkMesh(key, mesh));
+    TerrainPublication pages;
+    pages.beginStep();
+    ASSERT_TRUE(pages.demand(key, 1));
+    auto install = [&](const TerrainTicket& job, TerrainOccupancy occupancy) {
+        if (occupancy == TerrainOccupancy::Mesh) return terrain.setChunkMesh(job.key, mesh);
+        if (occupancy != TerrainOccupancy::Empty) return false;
+        terrain.releaseChunk(job.key);
+        return true;
+    };
+    auto first = pages.request(key);
+    ASSERT_TRUE(first);
+    ASSERT_EQ(pages.publish(*first, TerrainOccupancy::Mesh, install), TerrainPublishResult::Installed);
     ASSERT_EQ(terrain.getStats().trianglesResident, 2u);
 
     BodyDesc sphere;
     sphere.radius = 0.5f;
-    sphere.position = {-247.0, 0.0, -495.0};
+    sphere.position = falling.centre;
     const auto body = world.createBody(sphere);
     ASSERT_TRUE(body.isValid());
     BodyState state;
@@ -43,7 +64,18 @@ TEST(TerrainPhysicsWorld, SphereRestsOnInstalledTrianglesAndFallsAfterRemoval) {
     ASSERT_NEAR(state.position.y, mesh.origin.y + sphere.radius, 0.04);
     EXPECT_NEAR(state.linearVelocity.y, 0.0f, 0.05f);
 
-    terrain.releaseChunk(key);
+    pages.beginStep();
+    ASSERT_TRUE(pages.demand(key, 2, TerrainChange::RemovalOnly));
+    auto cancelled = pages.request(key);
+    ASSERT_TRUE(cancelled);
+    ASSERT_TRUE(pages.demand(key, 3));
+    EXPECT_EQ(pages.publish(*cancelled, TerrainOccupancy::Empty, install),
+              TerrainPublishResult::Obsolete);
+    ASSERT_TRUE(terrain.hasChunk(key));
+    ASSERT_TRUE(pages.state(key).guarded);
+    auto latest = pages.request(key);
+    ASSERT_TRUE(latest);
+    ASSERT_EQ(pages.publish(*latest, TerrainOccupancy::Empty, install), TerrainPublishResult::Installed);
     EXPECT_FALSE(terrain.hasChunk(key));
     EXPECT_EQ(world.getBodyCount(), 1u);
     world.activateBody(body);

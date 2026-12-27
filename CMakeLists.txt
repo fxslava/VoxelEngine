@@ -232,6 +232,8 @@ enable_testing()
 include(NativeDX12)
 
 add_executable(TerrainPhysicsTests
+    tests/suites/test_terrain_demand.cpp
+    tests/suites/test_terrain_publication.cpp
     tests/suites/test_terrain_physics_world.cpp)
 target_link_libraries(TerrainPhysicsTests PRIVATE engine_physics GTest::gtest_main)
 add_test(NAME TerrainPhysics COMMAND TerrainPhysicsTests)

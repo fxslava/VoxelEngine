@@ -360,6 +360,13 @@ namespace physics {
             ++impl->stats.bodiesCreated;
         }
 
+        // Single-body adds can grow a new Jolt root even after distant pages
+        // were removed. Camera-only worlds never step, so periodically reclaim
+        // old nodes here, between queries. Recycled bodies also enter the tree.
+        constexpr uint32_t rebuildInterval = 64;
+        if (++impl->physics->impl->terrainInsertionsSinceRebuild >= rebuildInterval)
+            impl->physics->optimizeBroadPhase();
+
         impl->stats.trianglesResident += triangleCount;
         impl->chunks.emplace(key, entry);
         return true;

@@ -82,3 +82,47 @@ extern "C" __global__ void collide_heightmap_kernel(
         velocities[tid] = vel;
     }
 }
+
+// A collision job owns its input, counter and output. Coordinates stay local
+// to the page. X is the fastest axis, followed by Z and then Y.
+extern "C" __global__ void collision_emit(
+    const unsigned char* density, const uint2* cases, unsigned* total,
+    float3* vertices, unsigned capacity)
+{
+    const unsigned id = blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= 32 * 32 * 32) return;
+    const unsigned x = id & 31, y = id >> 10, z = (id >> 5) & 31;
+    // Match computeMesh.hlsl, including the winding and interpolation rule.
+    constexpr int3 corners[8] = {
+        {0,0,0}, {1,0,0}, {1,0,1}, {0,0,1},
+        {0,1,0}, {1,1,0}, {1,1,1}, {0,1,1}
+    };
+    constexpr uint2 ends[12] = {
+        {0,1}, {1,2}, {2,3}, {3,0}, {4,5}, {5,6},
+        {6,7}, {7,4}, {0,4}, {1,5}, {2,6}, {3,7}
+    };
+    unsigned cube = 0;
+    float d[8];
+    #pragma unroll
+    for (unsigned i = 0; i < 8; ++i) {
+        const int3 c = corners[i];
+        d[i] = density[((y + c.y) * 33 + z + c.z) * 33 + x + c.x];
+        if (d[i] > 127) cube |= 1u << i;
+    }
+    const uint2 table = cases[cube];
+    const unsigned count = table.y >> 28;
+    if (!count) return;
+    // Even on overflow report the true required size. The worker discards the
+    // entire page instead of publishing a prefix with missing triangles.
+    const unsigned first = atomicAdd(total, count);
+    if (first + count > capacity) return;
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned word = i < 8 ? table.x : table.y;
+        const uint2 edge = ends[(word >> (4 * (i & 7))) & 15];
+        const int3 a = corners[edge.x], b = corners[edge.y];
+        const float t = __saturatef((127.f - d[edge.x]) / (d[edge.y] - d[edge.x] + 1e-6f));
+        vertices[first + i] = make_float3(x + (a.x + t * (b.x - a.x)),
+                                          y + (a.y + t * (b.y - a.y)),
+                                          z + (a.z + t * (b.z - a.z)));
+    }
+}

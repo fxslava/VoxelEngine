@@ -1,0 +1,66 @@
+# Modeling with splines in ISOLITH 7.1.1
+
+Extract the evaluation build into a writable folder. Keep each scene beside its matching layers folder and material field. Use **LaunchSplineGallery.cmd** to inspect the examples and **LaunchMountain.cmd** for an unmodified starting point. Use **Save As** before editing a reference scene.
+
+## Draw a road
+
+1. Aim down at the hillside. Exit Sculpt and deselect any spline. Click the curved two-dot icon next to **Move** or focus the viewport and press **P**.
+2. Keep **Surface** checked. Click the first bend and wait for the ground hit. Click the second point to create a live spline and layer. A click on empty space extends the path. On a miss, the editor uses the **No-hit distance** under **World Outliner → + Add**.
+3. In **Details → Spline sweep**, choose **Ribbon** and raise **Thickness** to 2 m. Use **Profile offset** Y to lift it clear of the slope. For a solid embankment try **Trapezoid**, with **Top ratio** set to 0.6. Use **Smooth cubic** for winding roads or clear it for straight runs.
+4. Drag a cyan dot to move the point in a plane facing the camera. Turn the camera and drag again to change depth. For a precise move, enter **Local position**. Shift-click away from the centerline to place the selected points at the cursor. **Surface** controls snapping for placement. Clear it to work in open space and set a distance on the toolbar.
+5. Press **Enter** to return to whole-object transforms. In the Outliner select the parent procedural layer and choose **Blend → Smooth Union**. Adjust smoothing to soften the road edges. Layer order increases from earlier to later operations.
+
+## Carve a tunnel
+
+Select the spline itself and press **P**. Choose **Arch** and enter **Width** and **Height** on each point. Switch off **Surface** to lay out underground points. Choose **Subtract** or **Smooth Subtract** on the parent layer. Extend the first and last points through the hillside to expose the openings. The path has flat end caps. A closed path joins the last point to the first.
+
+A circle uses **Radius**. An ellipse uses **Width** and **Height**. Rectangles can have a corner radius. For ribbons, the actual thickness equals the nominal thickness times the point height divided by 6 m, before profile scaling. Thin features may be lost at the current voxel pitch. Increase thickness before baking.
+
+## Edit a cross-section
+
+A selected point is gold. Drag **T** to set its cubic tangent. **Auto tangent** restores automatic interpolation. The cyan **W** and green **H** handles change dimensions. On a circle both are marked **R** and adjust radius. Drag **Roll** horizontally to bank a turn. **Profile angle**, **Profile scale** and **Profile offset** affect the entire path. Point roll and dimensions vary along it.
+
+For a custom section, create a box and a cylinder and combine them with a CSG operator or group. Select the common root, expand **CSG Node**, then enable **Profile only**. Keep the node enabled so its shape is still available as a reference. Select a spline and choose **Custom → Slice source**. Select the root you just made.
+
+The slice starts in the source's local XY plane. Use **Slice origin** and **Slice angles** to cut through the desired part of the assembly. The editor fits the source bounds into the section before applying point dimensions and profile scale. In point mode the active point displays a gold contour, including holes. Check that the plane actually intersects the geometry. A missing, disabled or circular reference gives an empty section. Source trees containing terrain or splines cannot be chosen. More than one spline can reference the same source. Editing it updates all of them.
+
+## Default controls
+
+Change bindings under **Ctrl+, → Splines**. Click the image to focus the viewport. The point commands apply while editing a spline. Right-button navigation takes priority over modeling keys.
+
+| Gesture | Result |
+| --- | --- |
+| P or curved toolbar icon | Draw a path or edit the selected spline |
+| Left click or drag | Append a point, select a span or drag a handle |
+| Ctrl + click a point | Add or remove it from the selection |
+| Shift + click a span | Insert a point on the span |
+| Shift + click elsewhere | Move the selection to the placement target |
+| S | Toggle surface and free placement |
+| Delete | Remove selected points, keeping two on open paths and three on loops |
+| C | Close or open the path |
+| Shift + R | Reverse direction |
+| Enter or Escape | Finish editing and discard an uncommitted first point |
+| W, E, R | Switch to whole-object move, rotate or scale |
+| F | Frame the selected object |
+| Ctrl + D | Duplicate the selected hierarchy |
+| Ctrl + Z, Ctrl + Y | Undo or redo |
+| Ctrl + S, Ctrl + Shift + S | Save or Save As |
+| F6 | Toggle terrain camera collision |
+
+A span click selects both endpoints. Drag either to move them together. Use **Ctrl + click** to remove a point from a multi-selection or use the **Point** slider for a single point. A drag makes one history entry. Numeric edits apply to the active point. A locked spline must be unlocked in the Outliner before editing.
+
+## Bake, sculpt and revisit
+
+Right-click the procedural layer and choose **Bake to Voxel Layer**. Review the estimate and include any required preceding overlapping operations. Leave global intersection masks live. After baking, use **Voxel Layers → Use for sculpting**, enter Sculpt, then reshape the result. Add another live cutter above the bake to continue modeling. Undo strokes in Sculpt before undoing the bake in object mode. To keep a live reference, save a separate scene before baking.
+
+Press **F6** or use the collision icon and check **Terrain Capsule** before entering a tunnel. Wait for coverage after moving a cutter. A pending indicator does not confirm that the new wall can stop the camera.
+
+## Replay the editing check
+
+Run the editor for either backend with a fixed view and an empty section of air 20 m ahead. The example uses Mountain. Point the scene argument at the extracted scene file. Keep the output directory separate for each backend.
+
+```text
+--no-splash --scene Mountain.scene --headless-camera 92 181 -295 --headless-pitch 0 --headless-size 1280 720 --exercise-splines --capture-dir captures
+```
+
+This opt-in run uses the default bindings and sends events to the editor's ImGui queue. It places three points, drags the middle point, checks undo and redo, closes the loop, reverses direction, reopens it, deletes a point and restores it. It finishes after 135 frames without saving the scene. Check the log for **[SplineReplay] PASS** and inspect the scene and UI captures at frames 45, 60, 85, 96, 125 and 135. The logged times measure input injection to renderer return. Display latency requires separate measurement.

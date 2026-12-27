@@ -212,7 +212,8 @@ namespace compute::render {
         memory::MeshBudgetPlan enforceBudget(float camVoxX, float camVoxY, float camVoxZ,
                                              const memory::MeshBudgetCeiling& ceiling,
                                              std::vector<ReleasedRun>& released,
-                                               const std::unordered_set<uint64_t>* demand = nullptr);
+                                               const std::unordered_set<uint64_t>* demand = nullptr,
+                                               const std::unordered_set<uint64_t>* priority = nullptr);
 
         uint64_t visibilityEpoch() const { return m_visibilityEpoch; }
 

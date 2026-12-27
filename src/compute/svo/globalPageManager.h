@@ -64,7 +64,8 @@ namespace compute::svo {
 
         uint32_t planResidency(const std::vector<PageKey>& needed, uint32_t budget,
                                std::vector<PageOperation>& out,
-                               const std::unordered_set<PageKey>* protectedPages = nullptr);
+                               const std::unordered_set<PageKey>* protectedPages = nullptr,
+                               const std::unordered_map<PageKey, VistaDemand>* priorities = nullptr);
 
         void retireColdLeaves(const std::unordered_set<PageKey>& protectedPages, uint64_t retainSince);
 

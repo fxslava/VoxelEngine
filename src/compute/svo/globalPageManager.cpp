@@ -70,7 +70,8 @@ namespace compute::svo {
 
     uint32_t GlobalPageManager::planResidency(const std::vector<PageKey>& needed, uint32_t budget,
                                               std::vector<PageOperation>& out,
-                                              const std::unordered_set<PageKey>* protectedPages) {
+                                              const std::unordered_set<PageKey>* protectedPages,
+                                              const std::unordered_map<PageKey, VistaDemand>* priorities) {
         out.clear();
         if (!m_pool || needed.empty()) return 0;
 
@@ -79,7 +80,13 @@ namespace compute::svo {
         m_needed.clear();
         m_needed.reserve(needed.size());
         for (const PageKey key : needed) {
-            if (key != kInvalidPageKey) m_needed.push_back({ key, 0.0f });
+            if (key == kInvalidPageKey) continue;
+            NeededChunk chunk{key};
+            if (priorities) {
+                const auto hit = priorities->find(key);
+                if (hit != priorities->end()) chunk.demand = hit->second;
+            }
+            m_needed.push_back(chunk);
         }
 
         expandNeededAncestors(m_needed, m_budget.maxLod());
@@ -113,6 +120,14 @@ namespace compute::svo {
         const size_t matched =
             zipDensity(m_additions, m_evictions, m_budget.freePages(), budget, out);
 
+        if (traceDecisions()) {
+            for (size_t i=0; i<m_additions.size(); ++i) {
+                const auto& c=m_additions[i];
+                const auto k=c.key;
+                tracePage(i<matched ? "densityGrant" : "densityWait",
+                          {pageKeyLod(k),pageKeyX(k),pageKeyY(k),pageKeyZ(k)}, uint32_t(i), c.demand.priority);
+            }
+        }
         m_residency.requested     += m_additions.size();
         m_residency.lastAdditions  = static_cast<uint32_t>(m_additions.size());
         m_residency.lastEvictions  = static_cast<uint32_t>(m_evictions.size());

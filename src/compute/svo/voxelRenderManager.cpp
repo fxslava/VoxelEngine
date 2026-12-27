@@ -515,7 +515,8 @@ namespace compute::render {
         const auto* demand = m_geometry.cameraDemand();
         ceiling.adaptive = demand && m_pingPong.liveVertices() > ceiling.budgetVertices;
         m_lastBudgetPlan = m_resolution.enforceBudget(
-            m_lastCamVox[0], m_lastCamVox[1], m_lastCamVox[2], ceiling, m_budgetReleased,demand);
+            m_lastCamVox[0], m_lastCamVox[1], m_lastCamVox[2], ceiling, m_budgetReleased,demand,
+            &m_geometry.priorityAnchors());
 
         for (const ReleasedRun& dropped : m_budgetReleased) {
             m_pingPong.releaseRun(dropped.macroIdx, dropped.lod, dropped.run.storageTag);
@@ -750,6 +751,7 @@ namespace compute::render {
                                          m_meshCmdStaging.size() * sizeof(renderer::DrawIndirectArgs),
                                          stream));
             m_meshCmdCount[m_frameSlot][lod] = static_cast<uint32_t>(m_meshCmdStaging.size());
+            m_geometry.traceDrawCommands(lod,m_meshCmdCount[m_frameSlot][lod]);
         }
     }
 

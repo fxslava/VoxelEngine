@@ -382,7 +382,7 @@ namespace editor {
         TerrainPanel terrainPanel;
         TerrainScript terrainScript;
         compute::svo::TerrainDispatch brushDispatch;
-        compute::svo::TerrainSampler terrainSampler();
+        compute::svo::TerrainSampler terrainSampler(bool live = true);
 
         EditorUndo undoHistory;
 

@@ -2,6 +2,8 @@
 #include "editor/brushAlphas.h"
 #include "compute/svo/brushInfluence.h"
 #include "editor/editorScene.h"
+#include "editor/commands/editorUndo.h"
+#include "scene/transform.h"
 #include "editor/sceneEdits.h"
 #include "core/logger.h"
 #include <fstream>
@@ -105,7 +107,8 @@ void TerrainScript::shutdown() {
     if(progress) progress->cancel=true;
     if(job.valid()) job.wait();
 }
-bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3], EditorScene& scene, TerrainPanel::Factory factory, TerrainDispatch dispatch) {
+bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3], EditorScene& scene, TerrainPanel::Factory factory,
+                         TerrainDispatch dispatch, const std::function<void(uint64_t)>& bake, EditorUndo& history) {
     if(!commands) {
         if(std::filesystem::file_size(path)>(8u<<20)) throw std::runtime_error("Script exceeds 8 MiB");
         commands=std::make_shared<Commands>();
@@ -125,6 +128,75 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
     const auto& action=commands->list.at(index);
     const auto op=action.at("op").get<std::string>();
     if (frame < action.value("atFrame", uint64_t(0))) return false;
+    // Scene mutations run on the editor thread. Leave a frame between changes
+    // so the world publishes its new CSG snapshot before the next sampler.
+    if (op=="primitive" || op=="move" || op=="delete" || op=="bake" ||
+        op=="sceneUndo" || op=="sceneRedo") {
+        auto& world=scene.registry();
+        const auto name=action.value("name",std::string{});
+        auto root=entt::entity(entt::null);
+        for (auto e:world.view<core::ProceduralLayerComponent,core::NameComponent>()) {
+            if (scene.displayName(e)!=name) continue;
+            if (root!=entt::null) throw std::invalid_argument("Ambiguous layer "+name);
+            root=e;
+        }
+        auto vector=[](const Json& v) {
+            const auto p=point(v);
+            return DirectX::XMFLOAT3{p.x,p.y,p.z};
+        };
+        if (baking) {
+            if (scene.findByUUID(baking)!=entt::null) {
+                if (frame>requestedAt+120) throw std::runtime_error("Bake did not publish");
+                return false;
+            }
+            baking=0;
+        } else if (op=="sceneUndo" || op=="sceneRedo") {
+            if (!(op=="sceneUndo" ? history.undo() : history.redo()))
+                throw std::runtime_error("History operation rejected");
+        } else if (op=="primitive") {
+            if (name.empty() || root!=entt::null) throw std::invalid_argument("Expected a unique layer name");
+            const auto shape=action.at("shape").get<std::string>();
+            auto kind=core::VoxelPrimitiveKind::Count;
+            for (unsigned i=0;i<unsigned(core::VoxelPrimitiveKind::Count);++i)
+                if (shape==core::kVoxelPrimitiveKindNames[i]) kind=core::toVoxelPrimitiveKind(i);
+            if (kind==core::VoxelPrimitiveKind::Count) throw std::invalid_argument("Unknown primitive");
+            auto e=scene.instantiateCsgPrimitive(kind,shape,vector(action.at("center")));
+            if (e==entt::null) throw std::runtime_error("Cannot instantiate "+name);
+            auto& t=world.get<core::transform>(e);
+            if (action.contains("rotation")) t.rotation=vector(action.at("rotation"));
+            if (action.contains("scale")) t.scale=vector(action.at("scale"));
+            t.updateHistory();
+            if (auto* sphere=world.try_get<core::VoxelSphereComponent>(e)) sphere->radius=action.at("radius");
+            if (auto* cylinder=world.try_get<core::VoxelCylinderComponent>(e)) {
+                cylinder->radius=action.at("radius");
+                cylinder->height=action.at("height");
+            }
+            if (auto* box=world.try_get<core::VoxelBoxComponent>(e)) box->extents=vector(action.at("extents"));
+            root=scene.instantiateProceduralLayer(core::toVoxelBlendMode(action.at("blend").get<unsigned>()),name,scene.uuidOf(e));
+            if (root==entt::null) throw std::runtime_error("Cannot wrap "+name);
+            auto& layer=world.get<core::ProceduralLayerComponent>(root);
+            layer.layerOrder=action.value("order",int(index));
+            layer.blendRadius=action.value("smooth",layer.blendRadius);
+            history.recordCreateWrapped(e,root,"Create CSG Primitive");
+        } else if (root==entt::null) throw std::invalid_argument("Missing layer "+name);
+        else if (op=="move") {
+            auto entity=scene.findByUUID(world.get<core::ProceduralLayerComponent>(root).content);
+            auto& t=world.get<core::transform>(entity);
+            const auto old=t;
+            t.position=vector(action.at("center"));
+            t.updateHistory();
+            history.recordChange(entity,old,t,"Move");
+            scene.markDirty();
+        } else if (op=="delete") history.recordDestroyTree(root,"Delete");
+        else {
+            requestedAt=frame;
+            baking=scene.uuidOf(root);
+            bake(baking);
+            return false;
+        }
+        LOG_INFO("[ModelScript] {} {} {} frame {}",index,op,name,frame);
+        return ++index==commands->list.size();
+    }
     if (op=="teleport") {
         const auto v=point(action.at("eye"));
         eye[0]=v.x;
@@ -135,7 +207,7 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
     }
     TerrainSampler sample;
     if(op=="voxel" || op=="ray" || op=="sample" || op=="projectTop") {
-        sample=factory();
+        sample=factory(op!="voxel");
         if(!sample) throw std::runtime_error("Requested backend has no authoring sampler");
     }
     before=session->contentGeneration();

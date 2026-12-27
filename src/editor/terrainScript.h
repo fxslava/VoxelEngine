@@ -3,17 +3,18 @@
 #include <future>
 #include <filesystem>
 namespace editor {
+    class EditorUndo;
     class TerrainScript {
         struct Commands;
         std::shared_ptr<Commands> commands;
         std::future<bool> job;
         std::shared_ptr<compute::svo::TerrainProgress> progress;
-        uint64_t before=0;
+        uint64_t before=0, baking=0, requestedAt=0;
         size_t index=0;
     public:
         bool busy() const { return job.valid(); }
         void shutdown();
         // One asynchronous command at a time. Return true after the last completion.
-        bool tick(const std::string&, uint64_t frame, float (&eye)[3], EditorScene&, TerrainPanel::Factory, compute::svo::TerrainDispatch);
+        bool tick(const std::string&, uint64_t frame, float (&eye)[3], EditorScene&, TerrainPanel::Factory, compute::svo::TerrainDispatch, const std::function<void(uint64_t)>&, EditorUndo&);
     };
 }

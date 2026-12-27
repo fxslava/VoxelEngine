@@ -285,7 +285,7 @@ namespace editor {
             if (node == entt::null) return;
 
             const entt::entity layer = scene->wrapInProceduralLayer(node);
-            if (kProceduralEditor && layer != entt::null) {
+            if (layer != entt::null && csgTree) {
                 // New cutters need to see the layers already on screen.
                 auto& order = scene->registry().get<core::ProceduralLayerComponent>(layer).layerOrder;
                 for (const auto& current : csgTree->nodes()) {

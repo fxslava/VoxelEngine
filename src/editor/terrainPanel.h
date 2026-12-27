@@ -11,7 +11,7 @@ namespace editor {
 
     class TerrainPanel {
     public:
-        using Factory = std::function<compute::svo::TerrainSampler()>;
+        using Factory = std::function<compute::svo::TerrainSampler(bool includeProcedural)>;
         TerrainPanel();
         ~TerrainPanel();
         void draw(EditorScene&, EditorCamera&, ViewportPanel&, Factory, compute::svo::TerrainDispatch,

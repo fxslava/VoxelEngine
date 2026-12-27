@@ -197,6 +197,7 @@ namespace editor {
                              VoxelizeAutoStart{ runOptions.voxelizeOnStartup,
                                                  runOptions.voxelizeLayer,
                                                  runOptions.voxelizeAfterFrame });
+        voxelizeService.setSamplerFactory([this](bool live) { return terrainSampler(live); }, &terrainPanel);
 
         if (runOptions.showProfiler) {
             editorUI.openProfiler();
@@ -504,11 +505,11 @@ namespace editor {
 
 #endif
 
-    compute::svo::TerrainSampler EditorApp::terrainSampler() {
+    compute::svo::TerrainSampler EditorApp::terrainSampler(bool live) {
 #ifdef VOXEL_DX12_ONLY
-        return dxcompute::captureSampler(nativeDevice(), scene.registry(), editsOf(scene.registry()).get());
+        return dxcompute::captureSampler(nativeDevice(), scene.registry(), editsOf(scene.registry()).get(), true, live);
 #else
-        return voxelWorld.captureSampler();
+        return voxelWorld.captureSampler(live);
 #endif
     }
 
@@ -529,7 +530,7 @@ namespace editor {
             }
             runOptions.showSculpt = false;
         }
-        terrainPanel.draw(scene, camera, viewport, [this] { return terrainSampler(); },brushDispatch,frame,inputUs,editorUI.shortcuts());
+        terrainPanel.draw(scene, camera, viewport, [this](bool live) { return terrainSampler(live); },brushDispatch,frame,inputUs,editorUI.shortcuts());
     }
 
     void EditorApp::processEditorActions() {
@@ -1806,7 +1807,8 @@ namespace editor {
                 if (runOptions.terrainScript.empty()) processSculptInput(frameCount,inputUs);
                 else if (frameCount >= 12 && !scene.fileBusy() && voxelWorld.snapshotReady()) {
                     try {
-                        if (terrainScript.tick(runOptions.terrainScript,frameCount,runOptions.headlessEye,scene,[this] { return terrainSampler(); },brushDispatch))
+                        if (terrainScript.tick(runOptions.terrainScript,frameCount,runOptions.headlessEye,scene,[this](bool live) { return terrainSampler(live); },brushDispatch,
+                            [this](uint64_t id) { editorUI.confirmVoxelizeWithoutPrompting(id); }, undoHistory))
                             runOptions.terrainScript.clear();
                     } catch (const std::exception& e) {
                         LOG_ERROR("[TerrainScript] {}", e.what());

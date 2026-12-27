@@ -362,7 +362,7 @@ namespace editor {
     void EditorScene::select(entt::entity entity, bool toggle) {
         if (!toggle) clearSelection();
         if (!world.valid(entity)) return;
-        if (toggle && isSelected(entity)) std::erase(selectionSet,entity);
+        if (toggle && isSelected(entity)) selectionSet.erase(std::remove(selectionSet.begin(),selectionSet.end(),entity),selectionSet.end());
         else selectionSet.push_back(entity);
         selected = selectionSet.empty() ? entt::null : selectionSet.back();
     }
@@ -409,7 +409,7 @@ namespace editor {
     void EditorScene::destroyEntity(entt::entity entity) {
         if (!world.valid(entity)) return;
 
-        std::erase(selectionSet,entity);
+        selectionSet.erase(std::remove(selectionSet.begin(),selectionSet.end(),entity),selectionSet.end());
         if (selected == entity) selected = selectionSet.empty() ? entt::null : selectionSet.back();
         world.destroy(entity);
         markDirty();
@@ -926,6 +926,7 @@ namespace editor {
             }
             auto previous = std::move(world);
             const auto priorSelection = selected;
+            const auto priorSet = selectionSet;
             const auto priorPath = scenePath;
             const auto priorSerial = editSerial;
             const auto priorDirty = dirty;
@@ -936,6 +937,7 @@ namespace editor {
             } catch (...) {
                 world = std::move(previous);
                 selected = priorSelection;
+                selectionSet = priorSet;
                 scenePath = priorPath;
                 editSerial = priorSerial;
                 dirty = priorDirty;

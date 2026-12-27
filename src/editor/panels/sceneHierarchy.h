@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace core {
     class AssetManager;
@@ -148,6 +149,7 @@ namespace editor {
 
     public:
         uint64_t pendingVoxelize = 0;
+        std::vector<uint64_t> pendingBakeRoots;
 
     private:
         const EditorShortcuts* keys = nullptr;

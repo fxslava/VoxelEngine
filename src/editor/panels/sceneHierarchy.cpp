@@ -126,6 +126,15 @@ namespace editor {
                                                 : "Add an object to the scene.");
         }
 
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!scene->hasSelection());
+        if (ImGui::Button("Group") && undo) {
+            if (undo->groupSelection()==entt::null)
+                scene->setDiagnostic("Select unlocked layers, wrapped primitives or groups with geometry.");
+            scene->refreshCsgTree();
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Ctrl-click several shapes to group them without changing CSG order.");
         drawCsgSection();
 
         const entt::registry& world = scene->registry();
@@ -469,6 +478,7 @@ namespace editor {
 
         const auto found = std::find(order.begin(), order.end(), layer);
         if (found == order.end()) return;
+        for (auto id:order) if (scene->locked(scene->findByUUID(id))) return;
 
         const int from = static_cast<int>(std::distance(order.begin(), found));
 
@@ -542,8 +552,11 @@ namespace editor {
                 else if (target->operandB == 0) resolvedSlot = 1;
             }
 
-            const bool haveSlot = target && target->isOperator
-                               && resolvedSlot >= 0 && resolvedSlot <= 1;
+            if (target && (target->isGroup || target->isProceduralLayer)) resolvedSlot=0;
+            const bool haveSlot = target && !scene->locked(target->entity) &&
+                (target->isGroup || (target->isProceduralLayer && !target->layerContent) ||
+                 (target->isOperator && resolvedSlot >= 0 && resolvedSlot <= 1 &&
+                  !(resolvedSlot ? target->operandB : target->operandA)));
 
             const bool alreadyThere = haveSlot
                 && ((resolvedSlot == 0 ? target->operandA : target->operandB) == dragged);
@@ -557,7 +570,7 @@ namespace editor {
 
             if (!legal) {
                 ImGui::BeginTooltip();
-                if (!haveSlot)          ImGui::TextUnformatted("Both operands are full - drop on a slot row to replace one.");
+                if (!haveSlot)          ImGui::TextUnformatted("Drop on an empty slot or an unlocked group.");
                 else if (alreadyThere)  ImGui::TextUnformatted("Already in this slot.");
                 else                    ImGui::TextUnformatted("A node cannot be placed inside its own subtree.");
                 ImGui::EndTooltip();
@@ -589,10 +602,18 @@ namespace editor {
 
         int layerIndex = 0;
 
+        for (auto id:csgTree->roots()) {
+            auto* root=csgTree->find(id);
+            if (root && root->isGroup) drawCsgNodeRow(*root);
+        }
         for (const uint64_t rootUuid : csgTree->layerStack()) {
             const compute::svo::CsgNode* root = csgTree->find(rootUuid);
             if (!root) continue;
 
+            if (root->parent) {
+                if (root->isProceduralLayer) ++layerIndex;
+                continue;
+            }
             if (root->isProceduralLayer) drawLayerReorderGap(layerIndex++);
 
             drawCsgNodeRow(*root);
@@ -680,6 +701,7 @@ namespace editor {
         entt::registry& world = scene->registry();
 
         if (auto* nodeComponent = world.try_get<core::VoxelNodeComponent>(node.entity)) {
+            ImGui::BeginDisabled(scene->locked(node.entity));
             bool enabled = nodeComponent->enabled;
             if (ImGui::Checkbox("##enabled", &enabled)) {
                 const core::VoxelNodeComponent before = *nodeComponent;
@@ -695,6 +717,7 @@ namespace editor {
             ImGui::SameLine();
         }
 
+        if (world.all_of<core::VoxelNodeComponent>(node.entity)) ImGui::EndDisabled();
         drawCsgNodeIcon(node);
 
         std::string label;
@@ -714,9 +737,9 @@ namespace editor {
                                  | ImGuiTreeNodeFlags_SpanAvailWidth
                                  | ImGuiTreeNodeFlags_DefaultOpen;
 
-        if (scene->selection() == node.entity) flags |= ImGuiTreeNodeFlags_Selected;
+        if (scene->isSelected(node.entity)) flags |= ImGuiTreeNodeFlags_Selected;
 
-        const bool hasChildren = node.isOperator || node.isProceduralLayer;
+        const bool hasChildren = node.isGroup || node.isOperator || node.isProceduralLayer;
         if (!hasChildren) flags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
 
         if (!node.effectiveEnabled) ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.5f);
@@ -726,7 +749,7 @@ namespace editor {
         if (!node.effectiveEnabled) ImGui::PopStyleVar();
 
         if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen()) {
-            scene->select(node.entity);
+            scene->select(node.entity,ImGui::GetIO().KeyCtrl);
         }
         if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
             focusRequested = true;
@@ -744,8 +767,9 @@ namespace editor {
 
         {
             std::string tag;
-            if (node.isProceduralLayer) {
-                tag = std::string("layer ") + blendModeGlyph(node.op);
+            if (node.isGroup) tag="group";
+            else if (node.isProceduralLayer) {
+                tag = std::to_string(node.layerOrder)+" "+blendModeGlyph(node.op);
                 if (core::voxelBlendModeIsSmooth(node.op)) {
                     tag += " k=" + std::to_string(node.blendRadius).substr(0, 4);
                 }
@@ -763,6 +787,7 @@ namespace editor {
             }
 
             ImGui::SameLine();
+            if (scene->locked(node.entity)) tag="locked  "+tag;
             const float rightAligned = ImGui::GetContentRegionMax().x - ImGui::CalcTextSize(tag.c_str()).x;
             if (rightAligned > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(rightAligned);
             ImGui::TextDisabled("%s", tag.c_str());
@@ -779,7 +804,11 @@ namespace editor {
             }
         }
 
-        if (open && hasChildren) {
+        if (open && node.isGroup) {
+            for (const auto& member:csgTree->nodes())
+                if (member.parent==node.uuid) drawCsgNodeRow(member);
+            ImGui::TreePop();
+        } else if (open && hasChildren) {
             const int slotCount = node.isOperator ? 2 : 1;
             const uint64_t operands[2] = {
                 node.isOperator ? node.operandA : node.layerContent,
@@ -904,7 +933,15 @@ namespace editor {
     void SceneHierarchy::drawCsgContextMenu(const compute::svo::CsgNode& node) {
         if (!ImGui::BeginPopupContextItem("##csgContext")) return;
 
-        scene->select(node.entity);
+        if (!scene->isSelected(node.entity)) scene->select(node.entity);
+        auto& flags=scene->registry().get<core::VoxelNodeComponent>(node.entity);
+        if (ImGui::MenuItem(flags.locked ? "Unlock" : "Lock")) {
+            const auto prior=flags;
+            flags.locked=!flags.locked;
+            undo->recordChange(node.entity,prior,flags,"Toggle lock");
+            scene->markDirty();
+        }
+        ImGui::BeginDisabled(scene->locked(node.entity));
 
         if (ImGui::MenuItem("Rename", keys->labelFor(EditorAction::Rename))) {
             beginRename(node.entity);
@@ -914,9 +951,7 @@ namespace editor {
             duplicateWithUndo(node.entity);
         }
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Copies this node alone, as a root. Its slots' contents are\n"
-                              "not copied -- they are separate entities, and the copy would\n"
-                              "be claiming nodes that already have a parent.");
+            ImGui::SetTooltip("Copy the hierarchy with independent children.");
         }
 
         if (ImGui::MenuItem("Focus", keys->labelFor(EditorAction::FocusSelection))) {
@@ -938,19 +973,13 @@ namespace editor {
 
         ImGui::Separator();
 
-        const bool isRoot = (node.parent == 0);
-
-        ImGui::BeginDisabled(!isRoot);
+        const auto layers=scene->selectedLayers();
+        ImGui::BeginDisabled(layers.empty());
         if (ImGui::MenuItem("Bake to Voxel Layer...")) {
-            pendingVoxelize = node.uuid;
+            pendingBakeRoots=layers;
+            pendingVoxelize=layers.front();
         }
         ImGui::EndDisabled();
-
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-            ImGui::SetTooltip("%s", isRoot
-                ? "Bake this procedural root into editable density above the current terrain."
-                : "Choose the root to preserve its ordered CSG operations.");
-        }
 
         ImGui::Separator();
 
@@ -960,7 +989,7 @@ namespace editor {
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Deletes this subtree, including its operands.");
         }
-
+        ImGui::EndDisabled();
         ImGui::EndPopup();
     }
 
@@ -969,6 +998,7 @@ namespace editor {
     }
 
     void SceneHierarchy::beginRename(entt::entity entity) {
+        if (scene->locked(entity)) return;
         renaming = entity;
 
         const std::string current = scene->displayName(entity);
@@ -1093,6 +1123,7 @@ namespace editor {
         if (!scene || !scene->registry().valid(entity)) return;
 
         if (undo) {
+            for (auto child:scene->planCsgDeletion(entity).entities) if (scene->locked(child)) return;
             undo->recordDestroyTree(entity, "Delete");
             return;
         }
@@ -1102,6 +1133,7 @@ namespace editor {
     entt::entity SceneHierarchy::duplicateWithUndo(entt::entity entity) {
         if (!scene) return entt::null;
 
+        if (undo && isCsgNode(entity)) return undo->duplicateTree(entity);
         const entt::entity copy = scene->duplicate(entity);
         if (copy == entt::null) return entt::null;
 
@@ -1134,6 +1166,8 @@ namespace editor {
         scene->refreshCsgTree();
         csgTree = &scene->csgTree();
 
+        if (scene->locked(entity)) ImGui::TextDisabled("Locked in the Outliner");
+        ImGui::BeginDisabled(scene->locked(entity));
         {
             auto& name = scene->registry().get_or_emplace<core::NameComponent>(
                 entity, core::NameComponent{ scene->displayName(entity) });
@@ -1178,6 +1212,7 @@ namespace editor {
         drawVoxelProfileSection(entity);
         drawMaterialSection(entity);
         drawRigidBodySection(entity);
+        ImGui::EndDisabled();
 
         ImGui::End();
     }
@@ -1197,8 +1232,13 @@ namespace editor {
             const bool parented = isCsgNode(entity) && csgTree && csgTree->parentOf(
                 scene->uuidOf(entity)) != 0;
 
-            ImGui::TextDisabled(parented ? "Local, in the parent operator's frame"
-                                         : "Local (this node is a root, so local is world)");
+            ImGui::TextDisabled(parented ? "Local to parent" : "World");
+            if (parented) {
+                const auto* resolved=csgTree->globalTransform(scene->uuidOf(entity));
+                DirectX::XMFLOAT3 pos{};
+                DirectX::XMStoreFloat3(&pos,compute::svo::affineToMatrix(resolved->objectToWorld).r[3]);
+                ImGui::TextDisabled("World position   %.2f   %.2f   %.2f",pos.x,pos.y,pos.z);
+            }
         }
 
         auto edit = undo->trackComponent(entity, *tf, "Transform");

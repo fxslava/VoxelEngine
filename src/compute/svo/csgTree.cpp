@@ -310,7 +310,7 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
         members[c.parentGroup].push_back(id);
         parentOfMap[id] = c.parentGroup;
     }
-    std::erase_if(m_roots,[&](auto id){return parentOfMap.count(id)!=0;});
+    m_roots.erase(std::remove_if(m_roots.begin(),m_roots.end(),[&](auto id){return parentOfMap.count(id)!=0;}),m_roots.end());
 
     struct Pending {
         uint64_t uuid;

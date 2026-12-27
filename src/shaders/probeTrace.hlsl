@@ -136,7 +136,17 @@ void Trace(uint3 group:SV_GroupID,uint i:SV_GroupIndex) {
             sum+=incident[j]*saturate(dot(axis,directions[j]));
         float4 value=sum*(4.0/64); // cosine integral divided by pi
         uint dst=address+i*16;
-        if(alpha>0)value=lerp(value,asfloat(RWRawBuffers[atlas].Load4(dst)),alpha);
+        if(alpha>0) {
+            // Geometry revisions can precede their replacement mesh by several
+            // frames. Bound lag on large innovations, including a sealed shaft.
+            float4 old=asfloat(RWRawBuffers[atlas].Load4(dst));
+            float peak=max(old.r,max(old.g,old.b));
+            float fresh=max(value.r,max(value.g,value.b));
+            float change=abs(peak-fresh)/max(.02,max(peak,fresh));
+            float retention=alpha*(1-smoothstep(.55,.98,change));
+            value.rgb=lerp(value.rgb,old.rgb,retention);
+            value.a=lerp(value.a,old.a,alpha*(1-smoothstep(.25,.7,abs(value.a-old.a))));
+        }
         RWRawBuffers[atlas].Store4(dst,asuint(value));
     }
     if(i<24) {

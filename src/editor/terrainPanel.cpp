@@ -3,7 +3,7 @@
 #include "editor/brushAlphas.h"
 #include <fstream>
 #include "compute/svo/terrainTiming.h"
-#include "compute/svo/brushInfluence.h"
+#include "editor/sculptPath.h"
 #include "editor/editorCamera.h"
 #include "editor/editorScene.h"
 #include "editor/fileDialog.h"
@@ -31,28 +31,15 @@ namespace {
         return std::chrono::duration_cast<std::chrono::microseconds>(d).count();
     }
     int64_t nowUs() { return micros(Clock::now().time_since_epoch()); }
-    struct Ray {
-        TerrainPoint origin, direction;
-        float range;
-        bool invert, smooth;
-        int64_t inputUs=0;
-        uint64_t frame=0;
-        float seconds=0;
-    };
+    using sculpt::Ray;
+    using sculpt::Path;
+    using sculpt::distance;
     struct Result {
         TerrainHit hit{};
         TerrainRay ray=TerrainRay::Pending;
         bool changed=false;
         std::string message;
     };
-    float distance(TerrainPoint a,TerrainPoint b) {
-        const float x=a.x-b.x,y=a.y-b.y,z=a.z-b.z;
-        return std::sqrt(x*x+y*y+z*z);
-    }
-    TerrainPoint mid(TerrainPoint a,TerrainPoint b) {
-        return {(a.x+b.x)*.5f,(a.y+b.y)*.5f,(a.z+b.z)*.5f};
-    }
-
     // Nearby cursor rays revisit the same bricks. Retain up to 2 MiB of
     // private readbacks for this captured revision. One worker uses the
     // callback at a time; a new scene or edit drops the entire snapshot.
@@ -98,79 +85,6 @@ namespace {
             return true;
         };
     }
-
-    // Subdivide actual viewport rays. A segment that crosses empty space or a
-    // discontinuity must never stamp the straight chord between its endpoints.
-    struct Path {
-        VoxelEditGrid grid;
-        const TerrainSampler& sample;
-        TerrainProgress& progress;
-        TerrainStroke stroke;
-        TerrainDab brush;
-        float step;
-        size_t totalDabs=0;
-        Ray previous{};
-        bool havePrevious=false;
-
-        BrushFrame frame;
-        bool projected=false;
-        bool computeNormal() const { return projected || brush.tool!=Tool::ClayBuild; }
-        bool trace(const Ray& r,TerrainHit& h) {
-            if (progress.cancel || raycastTerrain(grid,sample,r.origin,r.direction,r.range,h,computeNormal())!=TerrainRay::Hit)
-                return false;
-            return true;
-        }
-        bool dab(const Ray& r,const TerrainHit& hit) {
-            if (totalDabs++>=65536) return false;
-            auto next=brush;
-            next.center=hit.point;
-            if(projected && !frame.align(next.projection,hit,next.radius,grid,sample)) return false;
-            next.invert^=r.invert;
-            if (r.smooth) next.tool=Tool::Smooth;
-            stroke.dabs.push_back(next);
-            return true;
-        }
-        bool segment(Ray a,TerrainHit from,Ray b,TerrainHit to,int depth=0) {
-            const float length=distance(from.point,to.point);
-            if (length>step) {
-                if (depth>=14) return false;
-                Ray m=b;
-                m.direction=mid(a.direction,b.direction);
-                m.origin=mid(a.origin,b.origin);
-                const auto norm=distance(m.direction,{});
-                if (norm<=1.e-6f) return false;
-                m.direction={m.direction.x/norm,m.direction.y/norm,m.direction.z/norm};
-                TerrainHit p;
-                return trace(m,p) && segment(a,from,m,p,depth+1) && segment(m,p,b,to,depth+1);
-            }
-            return dab(b,to);
-        }
-        bool extend(const Ray& r,TerrainHit& tip,bool voxel) {
-            stroke.dabs.clear();
-            projected=voxel && brush.projection.oriented();
-            const auto status=raycastTerrain(grid,sample,r.origin,r.direction,r.range,tip,computeNormal());
-            if(progress.cancel || status==TerrainRay::Pending) return false;
-            if(status==TerrainRay::Miss) {
-                havePrevious=false; // Never bridge an air gap on re-entry.
-                return true;
-            }
-            // Trace endpoints on the same revision. A displaced surface under
-            // an unchanged cursor is not mouse travel. Every frame owns the
-            // endpoint even if the spatial step never fires.
-            TerrainHit a;
-            const bool moving=havePrevious && (distance(previous.direction,r.direction)>0 ||
-                                                distance(previous.origin,r.origin)>0);
-            if(moving && trace(previous,a)) {
-                if(!segment(previous,a,r,tip)) return false;
-            } else if(!dab(r,tip)) return false;
-            previous=r;
-            havePrevious=true;
-            if(projected) tip.normal=stroke.dabs.back().projection.normal;
-            const float dt=r.seconds/float(stroke.dabs.size());
-            for(auto& d:stroke.dabs) d.strength=frameStrength(d,voxel,dt);
-            return true;
-        }
-    };
 
     // Never hold the input lock during GPU work, file access or commit. One
     // worker holds the transaction for the whole drag, including idle frames.

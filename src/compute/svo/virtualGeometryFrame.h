@@ -12,14 +12,27 @@ namespace compute::svo {
     inline constexpr unsigned kRefreshesPerFrame = 8;
     inline constexpr uint32_t kInvalidGeometrySlot = 0xFFFFFFFFu;
 
+    // Priority is inherited only by prerequisites. Camera visibility never
+    // changes this value, and explicit demand never heats a page.
+    struct VistaDemand {
+        unsigned priority = 255, target = 0, effective = 0;
+        uint64_t owner = 0, revision = 0;
+    };
+
+    inline VistaDemand stronger(VistaDemand a, VistaDemand b) {
+        if (a.priority != b.priority) return a.priority < b.priority ? a : b;
+        if (a.target != b.target) return a.target < b.target ? a : b;
+        if (a.effective != b.effective) return a.effective < b.effective ? a : b;
+        if (a.owner != b.owner) return a.owner < b.owner ? a : b;
+        return a.revision >= b.revision ? a : b;
+    }
+
     struct NeededChunk {
         PageKey key    = kInvalidPageKey;
         float   distSq = 0.0f;
 
-        // The vista's baseline. It outranks everything else INSIDE its cascade -- never
-        // across cascades, because the coarse-to-fine order is what keeps an ancestor
-        // ahead of its children and that invariant outranks any priority.
         bool guaranteed = false;
+        VistaDemand demand{};
     };
 
     struct AdditionCandidate {
@@ -29,6 +42,8 @@ namespace compute::svo {
         bool guaranteed = false;
         // The current run stays drawable until its replacement has been published.
         bool refresh = false;
+        VistaDemand demand{};
+        uint64_t batch = 0;
     };
 
     struct EvictionCandidate {
@@ -57,6 +72,7 @@ namespace compute::svo {
 
         bool refresh = false; // reserved run, no allocation or victim
 
+        VistaDemand demand{};
         bool evicts() const { return evictKey != kInvalidPageKey; }
     };
 

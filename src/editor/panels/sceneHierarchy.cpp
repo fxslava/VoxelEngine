@@ -113,6 +113,7 @@ namespace editor {
                                          [this](auto e) { return scene->locked(e); });
             if (id) scene->select(scene->findByUUID(id),toggle);
             else if (!toggle) scene->clearSelection();
+            revealSelection=scene->hasSelection() ? scene->uuidOf(scene->selection()) : 0;
         });
     }
 
@@ -244,6 +245,7 @@ namespace editor {
                         }
                     }
                     scene->select(created);
+                    revealSelection=scene->uuidOf(created);
                 }
             });
             pendingCreate = PendingCreate{};
@@ -313,6 +315,7 @@ namespace editor {
                 }
             }
             scene->select(node);
+            revealSelection=scene->uuidOf(node);
 
             if (!undo) return;
 
@@ -411,17 +414,16 @@ namespace editor {
         ImGui::Separator();
 
         if (ImGui::BeginMenu("Legacy (flat stack)")) {
-            if (ImGui::MenuItem("Procedural Rock")) {
-                const entt::entity created = scene->instantiateRock("Rock", { 0.0f, 0.0f, 0.0f });
-                scene->select(created);
-                if (undo) undo->recordCreate(created, "Create Rock");
-            }
-
-            if (ImGui::MenuItem("Cave (subtractive)")) {
-                const entt::entity created = scene->instantiateCave("Cave", { 0.0f, 0.0f, 0.0f });
-                scene->select(created);
-                if (undo) undo->recordCreate(created, "Create Cave");
-            }
+            const auto legacy=[this](bool cave) {
+                if (camera) modelQuery.begin(*scene,*camera,0,0,[this,cave](const modeling::Ray& ray) {
+                    const auto e=cave ? scene->instantiateCave("Cave",ray.point)
+                                      : scene->instantiateRock("Rock",ray.point);
+                    scene->select(e);
+                    if (undo) undo->recordCreate(e,cave ? "Create Cave" : "Create Rock");
+                });
+            };
+            if (ImGui::MenuItem("Procedural Rock")) legacy(false);
+            if (ImGui::MenuItem("Cave (subtractive)")) legacy(true);
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("Carves a void out of the density beneath it.\n"
                                   "Invisible until dragged into ground -- subtracting\n"
@@ -606,6 +608,7 @@ namespace editor {
         const bool haveNodes = csgTree->nodeCount() != 0 || !csgTree->rejected().empty();
         if (!haveNodes) return;
 
+        if (revealSelection && csgTree->find(revealSelection)) ImGui::SetNextItemOpen(true);
         if (!ImGui::CollapsingHeader("CSG Tree", ImGuiTreeNodeFlags_DefaultOpen)) return;
 
         const ImGuiStyle& style = ImGui::GetStyle();
@@ -636,6 +639,7 @@ namespace editor {
         }
 
         if (layerIndex > 0) drawLayerReorderGap(layerIndex);
+        revealSelection=0;
 
         ImGui::PopStyleVar(3);
 
@@ -760,7 +764,14 @@ namespace editor {
 
         if (!node.effectiveEnabled) ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.5f);
 
+        // Open only the selected ancestry once. Preserve all unrelated folds.
+        if (revealSelection && hasChildren) {
+            for (auto id=csgTree->parentOf(revealSelection);id;id=csgTree->parentOf(id)) {
+                if (id==node.uuid) { ImGui::SetNextItemOpen(true); break; }
+            }
+        }
         const bool open = ImGui::TreeNodeEx("##row", flags, "%s", label.c_str());
+        if (revealSelection==node.uuid && !ImGui::IsItemVisible()) ImGui::SetScrollHereY(.5f);
 
         if (!node.effectiveEnabled) ImGui::PopStyleVar();
 

@@ -321,6 +321,15 @@ namespace editor {
             return;
         }
 
+        // A modified selection click must also work over a coincident axis
+        // handle. Resolve the current bindings before ImGuizmo takes the drag.
+        if (!gizmoWasUsing && viewportState.hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            const auto chord=ImGuiKey_MouseLeft | ImGui::GetIO().KeyMods;
+            for (auto id : {"Model.Toggle","Model.Cycle"}) {
+                const auto* cmd=keys->find(id);
+                if (cmd && std::find(cmd->bindings.begin(),cmd->bindings.end(),chord)!=cmd->bindings.end()) return;
+            }
+        }
         const auto id=scene->uuidOf(scene->selection());
         const auto& tree=scene->csgTree();
         if (const auto* node=tree.find(id); node && (!node->effectiveEnabled || node->isLayer)) {

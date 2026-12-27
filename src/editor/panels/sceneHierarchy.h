@@ -182,6 +182,7 @@ namespace editor {
         };
         PendingCreate pendingCreate;
 
+        uint64_t revealSelection = 0;
         bool focusRequested = false;
         bool outlinerFocused = false;
 

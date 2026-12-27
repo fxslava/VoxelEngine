@@ -6,7 +6,7 @@
 namespace core {
     inline nlohmann::json writeLighting(const LightingSettings& s) {
         return {
-            {"azimuth", s.azimuth}, {"elevation", s.elevation}, {"sunIntensity", s.sunIntensity},
+            {"enabled", s.enabled}, {"azimuth", s.azimuth}, {"elevation", s.elevation}, {"sunIntensity", s.sunIntensity},
             {"temperature", s.temperature}, {"colorOverride", s.colorOverride}, {"sunColor", s.sunColor},
             {"shadows", s.shadows}, {"resolution", s.resolution}, {"cascades", s.cascades},
             {"shadowDistance", s.shadowDistance}, {"splits", s.splits}, {"depthBias", s.depthBias},
@@ -48,6 +48,7 @@ namespace core {
         };
         scalar("azimuth", s.azimuth, 0, 360);
         scalar("elevation", s.elevation, 0, 90);
+        flag("enabled", s.enabled);
         scalar("sunIntensity", s.sunIntensity, 0, 30);
         scalar("temperature", s.temperature, 1500, 12000);
         flag("colorOverride", s.colorOverride);

@@ -78,7 +78,8 @@ namespace editor::lighting {
     inline bool drawControls(LightingSettings& s) {
         constexpr auto clamp = ImGuiSliderFlags_AlwaysClamp;
         constexpr auto logScale = ImGuiSliderFlags_Logarithmic | clamp;
-        bool changed = false;
+        bool changed = ImGui::Checkbox("Enable lighting", &s.enabled);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Disable to inspect unlit materials and skip shadows and GI.");
         ImGui::PushItemWidth(-112);
         const int preset = selectPreset("Light", {"Daylight", "Sunset", "Cave inspection"});
         if (preset >= 0) {
@@ -94,7 +95,7 @@ namespace editor::lighting {
             s.exposure = preset == 2 ? 2.5f : defaults.exposure;
             s.toneMap = defaults.toneMap;
             s.indirectIntensity = defaults.indirectIntensity;
-            s.shadows = s.gi = true;
+            s.enabled = s.shadows = s.gi = true;
             s.view = 0;
             changed = true;
         }

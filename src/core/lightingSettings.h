@@ -6,6 +6,7 @@
 
 // Scene-owned. Distances are in metres, angles in degrees, colors in linear RGB.
 struct LightingSettings {
+    bool enabled = true;
     float azimuth = 35, elevation = 48, sunIntensity = 4, temperature = 5700;
     bool colorOverride = false;
     std::array<float, 3> sunColor{1, 1, 1};

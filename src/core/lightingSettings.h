@@ -1,4 +1,5 @@
 #pragma once
+#include "core/cinematicSettings.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -29,6 +30,8 @@ struct LightingSettings {
     int toneMap = 0; // 0 ACES, 1 Reinhard, 2 linear clamp
     int view = 0; // 0 combined, 1 unlit, 2 normals, 3 direct, 4 shadow, 5 cascades,
                   // 6 indirect, 7 positions, 8 LOD, 9 validity, 10 irradiance, 11 visibility, 12 age
+
+    CinematicSettings cine;
 
     // Unit vector from the receiver to the sun. +X rotates toward +Z.
     std::array<float, 3> sunDirection() const {

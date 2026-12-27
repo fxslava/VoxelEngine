@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <fstream>
 #include <set>
 #include <stdexcept>
@@ -77,6 +78,49 @@ std::filesystem::path EditorShortcuts::userProfilePath() {
     root.resize(length);
     if (!fs::path(root).is_absolute()) return {};
     return fs::path(root) / L"ISOLITH" / L"keymap.json";
+}
+
+fs::path cameraLightProfile() {
+    auto path = EditorShortcuts::userProfilePath();
+    if (!path.empty()) path.replace_filename("camera-light.json");
+    return path;
+}
+
+CameraLightSettings loadCameraLight(const fs::path& path) {
+    CameraLightSettings s;
+    try {
+        if (path.empty() || !fs::exists(path)) return s;
+        const auto j = readDocument(path);
+        if (!j.is_object()) return s;
+        const auto read = [&](const char* key, float fallback, float lo, float hi) {
+            const auto value = j.value(key, fallback);
+            if (!std::isfinite(value)) return fallback;
+            return std::clamp(value, lo, hi);
+        };
+        s.mode = static_cast<int>(read("mode", 0, 0, 3));
+        s.intensity = read("intensity", s.intensity, 0, 10);
+        s.temperature = read("temperature", s.temperature, 1500, 12000);
+        s.radius = read("radius", s.radius, .5f, 200);
+        s.attenuation = read("attenuation", s.attenuation, .1f, 8);
+        s.outerAngle = read("outerAngle", s.outerAngle, 2, 89);
+        s.innerAngle = read("innerAngle", s.innerAngle, 1, s.outerAngle - 1);
+        return s;
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+bool saveCameraLight(const fs::path& path, const CameraLightSettings& s) {
+    if (path.empty()) return false;
+    try {
+        const Json j = {{"mode", s.mode}, {"intensity", s.intensity}, {"temperature", s.temperature},
+                        {"radius", s.radius}, {"attenuation", s.attenuation},
+                        {"innerAngle", s.innerAngle}, {"outerAngle", s.outerAngle}};
+        writeDocument(path, j.dump(2) + "\n");
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 bool loadCameraCollision(const fs::path& path) {

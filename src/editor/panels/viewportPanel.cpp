@@ -5,6 +5,7 @@
 #include "editor/editorScene.h"
 #include "editor/fileDialog.h"
 #include "editor/terrainContact.h"
+#include "editor/input/cameraPreference.h"
 #include "editor/panels/assetBrowser.h"
 #include "scene/transform.h"
 #include "editor/panels/debugOverlays.h"
@@ -462,6 +463,36 @@ namespace editor {
 
 #endif
 
+    static void drawCameraLightButton(const char* shortcut) {
+        const float h = ImGui::GetFrameHeight();
+        const auto origin = ImGui::GetCursorScreenPos();
+        const auto point = [=](float x, float y) {
+            return ImVec2(origin.x + h*x, origin.y + h*y);
+        };
+        if (ImGui::Button("##cameraLight", {1.38f*h,h})) toggleCameraLight();
+        const char* names[] = {"Off", "Camera Fill Light", "Directional Flashlight", "Automatic Cave Light"};
+        const auto mode = gCameraLight.mode;
+        auto* pen = ImGui::GetWindowDrawList();
+        const auto tint = mode ? IM_COL32(255,215,132,255) : IM_COL32(188,196,208,255);
+        pen->AddRectFilled(point(.17f,.36f), point(.57f,.64f), tint, .05f*h);
+        pen->AddQuadFilled(point(.54f,.36f), point(.74f,.22f), point(.74f,.78f), point(.54f,.64f), tint);
+        for (int i = -1; i <= 1; ++i)
+            pen->AddLine(point(.87f,.5f+.13f*i), point(1.19f,.5f+.26f*i), tint, 1.5f);
+        if (!mode) pen->AddLine(point(.27f,.87f), point(1.05f,.13f), tint, 1.6f);
+        ImGui::SetItemTooltip("Camera light    %s\n%s\nRight-click to choose a mode%s",
+            *shortcut ? shortcut : "Unbound", names[mode],
+            cameraLightSaveFailed ? "\nPreference could not be saved." : "");
+        if (ImGui::BeginPopupContextItem("CameraLightMode")) {
+            for (int i=0; i<4; ++i) {
+                if (ImGui::MenuItem(names[i], nullptr, i == mode)) {
+                    gCameraLight.mode = i;
+                    persistCameraLight();
+                }
+            }
+            ImGui::EndPopup();
+        }
+    }
+
     void ViewportPanel::drawViewportToolbar() {
         ImGui::SetCursorScreenPos(ImVec2(imageTopLeft.x + 10.0f, imageTopLeft.y + 40.0f));
 
@@ -477,6 +508,10 @@ namespace editor {
 
         if (open) {
             drawViewModeCombo();
+            if (keys) {
+                ImGui::SameLine();
+                drawCameraLightButton(keys->labelFor(EditorAction::ToggleCameraLight));
+            }
             if (contact) {
                 ImGui::SameLine();
                 contact->drawButton(keys->labelFor(EditorAction::ToggleTerrainContact));

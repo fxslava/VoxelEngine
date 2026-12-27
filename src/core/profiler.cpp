@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <iomanip>
 #include <map>
 #include <tuple>
 
@@ -368,7 +369,33 @@ namespace core {
                 << (row.totalMs / frames) << '\n';
         }
 
-        return true;
+        // Averages lose the GPU frame distribution. Export the same bounded
+        // ring once, on explicit --profile-dump. Never wait for in-flight
+        // timestamps or treat unresolved frames as zero-duration samples.
+        std::ofstream samples(path + ".frames.csv", std::ios::trunc);
+        if (!samples) return false;
+        samples << "frame,lane,depth,scope,start_ms,end_ms,duration_ms\n" << std::setprecision(9);
+        for (const ProfileFrame& frame : m_ring) {
+            if (!frame.valid) continue;
+            samples << frame.index << ",CPU,0,Frame,0," << frame.cpuFrameMs << ',' << frame.cpuFrameMs << '\n';
+            for (const ProfileEvent& event : frame.events) {
+                const auto lane = static_cast<ProfileLane>(event.lane);
+                samples << frame.index << ',' << profileLaneName(lane) << ','
+                        << static_cast<unsigned>(event.depth) << ",\"";
+                if (event.nameId < m_names.size()) {
+                    for (char ch : m_names[event.nameId]) {
+                        if (ch == '"') samples << '"';
+                        samples << ch;
+                    }
+                } else {
+                    samples << '?';
+                }
+                samples << "\"," << event.startMs << ',' << event.endMs << ',' << event.durationMs() << '\n';
+            }
+        }
+        samples.close();
+        out.close();
+        return samples.good() && out.good();
     }
 
     uint64_t Profiler::newestClosedFrame() const {

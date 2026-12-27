@@ -1,13 +1,15 @@
 #pragma once
 #include "core/lightingSettings.h"
 #include "editor/editorScene.h"
+#include "editor/input/cameraPreference.h"
+#include "editor/input/cinematicPresets.h"
 #include "material/contract.h"
 
 #include <imgui.h>
 #include <initializer_list>
 
 namespace editor::lighting {
-    // Map the upper hemisphere to a rectangular pad. At the zenith the
+    // Map the upper hemisphere and twilight band to a rectangular pad. At the zenith the
     // retained azimuth determines which way the sun moves back down.
     inline bool drawSunPad(LightingSettings& s) {
         const ImVec2 origin = ImGui::GetCursorScreenPos();
@@ -17,7 +19,7 @@ namespace editor::lighting {
         if (active) {
             const auto mouse = ImGui::GetMousePos();
             s.azimuth = 360 * std::clamp((mouse.x - origin.x) / size.x, 0.f, 1.f);
-            s.elevation = 90 * std::clamp(1 - (mouse.y - origin.y) / size.y, 0.f, 1.f);
+            s.elevation = -12 + 102 * std::clamp(1 - (mouse.y - origin.y) / size.y, 0.f, 1.f);
         }
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Drag horizontally to rotate and vertically to raise the sun.");
@@ -28,6 +30,7 @@ namespace editor::lighting {
         constexpr auto sky = IM_COL32(23, 45, 70, 255), haze = IM_COL32(97, 105, 117, 255);
         draw->AddRectFilledMultiColor(origin, point(1,1), sky, sky, haze, haze);
         constexpr auto grid = IM_COL32(220, 232, 255, 54);
+        draw->AddLine(point(0,90.f/102), point(1,90.f/102), IM_COL32(255,195,120,165));
         draw->AddLine(point(0,.5f), point(1,.5f), grid);
         const char* labels[] = {"+X", "+Z", "-X", "-Z"};
         for (int i = 0; i < 4; ++i) {
@@ -35,7 +38,7 @@ namespace editor::lighting {
             draw->AddLine(point(x,0), point(x,1), grid);
             draw->AddText(point(x+.015f,.8f), IM_COL32(229, 237, 247, 215), labels[i]);
         }
-        const auto center = point(s.azimuth / 360, 1 - s.elevation / 90);
+        const auto center = point(s.azimuth / 360, 1 - (s.elevation + 12) / 102);
         const auto rgb = s.sunRGB();
         const auto tint = ImGui::ColorConvertFloat4ToU32({rgb[0], rgb[1], rgb[2], 1});
         draw->PushClipRect(origin, point(1,1), true);
@@ -80,35 +83,31 @@ namespace editor::lighting {
         constexpr auto logScale = ImGuiSliderFlags_Logarithmic | clamp;
         bool changed = ImGui::Checkbox("Enable lighting", &s.enabled);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Disable to inspect unlit materials and skip shadows and GI.");
-        ImGui::PushItemWidth(-112);
-        const int preset = selectPreset("Light", {"Daylight", "Sunset", "Cave inspection"});
-        if (preset >= 0) {
-            // Preserve residency budgets, filters and split locations.
-            const LightingSettings defaults;
-            s.azimuth = preset == 1 ? 210.f : defaults.azimuth;
-            s.elevation = preset == 1 ? 8.f : preset == 2 ? 80.f : defaults.elevation;
-            s.sunIntensity = preset == 1 ? 2.5f : defaults.sunIntensity;
-            s.temperature = preset == 1 ? 2650.f : defaults.temperature;
-            s.colorOverride = false;
-            s.skyColor = defaults.skyColor;
-            s.skyIntensity = preset == 1 ? .17f : defaults.skyIntensity;
-            s.exposure = preset == 2 ? 2.5f : defaults.exposure;
-            s.toneMap = defaults.toneMap;
-            s.indirectIntensity = defaults.indirectIntensity;
-            s.enabled = s.shadows = s.gi = true;
-            s.view = 0;
+        ImGui::SameLine();
+        if (ImGui::Button("Reset to Default")) {
+            s = {};
+            gCameraLight.mode = 0;
             changed = true;
         }
-        changed |= ImGui::Combo("View", &s.view,
-            "Combined\0Unlit material\0Surface normals\0Direct only\0Shadow factor\0Shadow cascades\0"
-            "Indirect only\0Probe positions\0Probe LOD\0Probe validity\0Probe irradiance\0"
-            "Probe visibility\0Lighting update age\0");
+        ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * .56f);
+        auto& c = s.cine;
+        if (ImGui::BeginCombo("Artistic look", "Apply preset...")) {
+            for (int i = 0; i < 9; ++i) {
+                if (ImGui::Selectable(looks[i])) {
+                    applyLook(s, gCameraLight, i + 1);
+                    changed = true;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        if (s.view || c.diagnostic)
+            ImGui::TextWrapped("A diagnostic is active. Select Final in Diagnostics for the composite.");
         if (wave6::settings.enabled && wave6::settings.view != 0)
             ImGui::TextWrapped("Set Virtual Materials > View to Shaded to see lighting.");
         if (ImGui::CollapsingHeader("Sun", ImGuiTreeNodeFlags_DefaultOpen)) {
             changed |= drawSunPad(s);
             changed |= ImGui::SliderFloat("Azimuth", &s.azimuth, 0, 360, "%.1f deg", clamp);
-            changed |= ImGui::SliderFloat("Elevation", &s.elevation, 0, 90, "%.1f deg", clamp);
+            changed |= ImGui::SliderFloat("Elevation", &s.elevation, -12, 90, "%.1f deg", clamp);
             changed |= ImGui::SliderFloat("Intensity", &s.sunIntensity, 0, 30, "%.2f", clamp);
             ImGui::BeginDisabled(s.colorOverride);
             changed |= ImGui::SliderFloat("Temperature", &s.temperature, 1500, 12000, "%.0f K", clamp);
@@ -165,13 +164,141 @@ namespace editor::lighting {
             changed |= ImGui::SliderInt("Atlas budget", &s.probeMemoryMB, 1, 32, "%d MiB", clamp);
             ImGui::EndDisabled();
         }
-        if (ImGui::CollapsingHeader("Environment")) {
+        if (ImGui::CollapsingHeader("Atmosphere")) {
+            changed |= ImGui::Checkbox("Physical sky and aerial perspective", &c.atmosphere);
             changed |= ImGui::SliderFloat("Sky intensity", &s.skyIntensity, 0, 8, "%.2f", clamp);
             changed |= ImGui::ColorEdit3("Sky RGB", s.skyColor.data(), ImGuiColorEditFlags_Float);
-            changed |= ImGui::SliderFloat("Exposure", &s.exposure, -8, 8, "%+.2f EV", clamp);
+            ImGui::BeginDisabled(!c.atmosphere);
+            changed |= ImGui::SliderFloat("Rayleigh", &c.rayleigh, 0, 5, "%.2f x", clamp);
+            changed |= ImGui::SliderFloat("Mie", &c.mie, 0, 8, "%.2f x", clamp);
+            changed |= ImGui::SliderFloat("Absorption", &c.absorption, 0, 5, "%.2f x", clamp);
+            changed |= ImGui::SliderFloat("Haze", &c.haze, 0, 8, "%.2f x", clamp);
+            changed |= ImGui::SliderFloat("Sun radius", &c.sunRadius, .05f, 3, "%.2f deg", clamp);
+            changed |= ImGui::SliderFloat("Halo", &c.halo, 0, 5, "%.2f x", clamp);
+            ImGui::EndDisabled();
+        }
+        if (ImGui::CollapsingHeader("Height Fog")) {
+            const auto layer = [&](const char* title, bool& on, float& base, float& density, float& falloff) {
+                ImGui::PushID(title);
+                changed |= ImGui::Checkbox(title, &on);
+                if (on) {
+                    changed |= ImGui::DragFloat("Base altitude", &base, .5f, -100000, 100000, "%.1f m", clamp);
+                    changed |= ImGui::SliderFloat("Density", &density, 0, 1, "%.5f / m", logScale);
+                    changed |= ImGui::SliderFloat("Falloff", &falloff, .00001f, 1, "%.5f / m", logScale);
+                }
+                ImGui::PopID();
+            };
+            layer("Exponential height fog", c.heightFog, c.fogBase, c.fogDensity, c.fogFalloff);
+            layer("Valley mist", c.mist, c.mistBase, c.mistDensity, c.mistFalloff);
+            changed |= ImGui::Checkbox("Local fog sphere", &c.localFog);
+            if (c.localFog) {
+                changed |= ImGui::DragFloat3("Center (m)", c.localCenter.data(), .25f, -100000, 100000, "%.1f", clamp);
+                changed |= ImGui::SliderFloat("Fog radius", &c.localRadius, .1f, 10000, "%.2f m", logScale);
+                changed |= ImGui::SliderFloat("Local density", &c.localDensity, 0, 1, "%.5f / m", logScale);
+            }
+            ImGui::SeparatorText("Layer controls");
+            changed |= ImGui::ColorEdit3("Scattering", c.fogColor.data(), ImGuiColorEditFlags_Float);
+            changed |= ImGui::SliderFloat("Extinction", &c.extinction, 0, 8, "%.2f x", clamp);
+            changed |= ImGui::SliderFloat("Start", &c.fogNear, 0, c.fogDistance - 1, "%.2f m", logScale);
+            changed |= ImGui::SliderFloat("End", &c.fogDistance, c.fogNear + 1, 50000, "%.1f m", logScale);
+            changed |= ImGui::SliderFloat("Noise strength", &c.noiseStrength, 0, 1, "%.2f", clamp);
+            changed |= ImGui::SliderFloat("Noise scale", &c.noiseScale, .1f, 10000, "%.2f m", logScale);
+            changed |= ImGui::SliderFloat("Wind direction", &c.windDirection, 0, 360, "%.1f deg", clamp);
+            changed |= ImGui::SliderFloat("Wind speed", &c.windSpeed, 0, 100, "%.2f m/s", logScale);
+        }
+        if (ImGui::CollapsingHeader("Volumetric Lighting")) {
+            changed |= ImGui::Checkbox("Shadowed sunlight", &c.volumetric);
+            changed |= ImGui::SliderFloat("Anisotropy", &c.anisotropy, -.9f, .93f, "%.2f", clamp);
+            changed |= ImGui::SliderFloat("Shaft strength", &c.volumeStrength, 0, 5, "%.2f x", clamp);
+            if (c.volumetric && !s.shadows) ImGui::TextWrapped("Enable shadows for light shafts.");
+        }
+        if (ImGui::CollapsingHeader("Ambient Occlusion")) {
+            changed |= ImGui::Checkbox("Horizon AO", &c.ao);
+            changed |= ImGui::SliderFloat("AO radius", &c.aoRadius, .01f, 100, "%.2f m", logScale);
+            changed |= ImGui::SliderFloat("AO strength", &c.aoStrength, 0, 3, "%.2f", clamp);
+            changed |= ImGui::SliderFloat("AO falloff", &c.aoFalloff, 0, 1, "%.2f", clamp);
+        }
+        if (ImGui::CollapsingHeader("Bloom")) {
+            changed |= ImGui::Checkbox("HDR bloom", &c.bloom);
+            changed |= ImGui::SliderFloat("Bloom energy", &c.bloomStrength, 0, 1, "%.3f", clamp);
+            changed |= ImGui::SliderFloat("Spread", &c.bloomRadius, 0, 1, "%.2f", clamp);
+            changed |= ImGui::SliderFloat("Anamorphic", &c.anamorphic, .25f, 4, "%.2f x", logScale);
+            changed |= ImGui::Checkbox("Threshold-free", &c.thresholdFree);
+            if (!c.thresholdFree) {
+                changed |= ImGui::SliderFloat("Threshold", &c.bloomThreshold, 0, 32, "%.2f", logScale);
+                changed |= ImGui::SliderFloat("Soft knee", &c.bloomKnee, 0, 1, "%.2f", clamp);
+            }
+        }
+        if (ImGui::CollapsingHeader("Exposure")) {
+            changed |= ImGui::Checkbox("Automatic exposure", &c.autoExposure);
+            if (c.autoExposure) {
+                changed |= ImGui::SliderFloat("Compensation", &c.compensation, -8, 8, "%+.2f EV", clamp);
+                changed |= ImGui::SliderFloat("Minimum", &c.minEV, -8, c.maxEV, "%+.2f EV", clamp);
+                changed |= ImGui::SliderFloat("Maximum", &c.maxEV, c.minEV, 8, "%+.2f EV", clamp);
+                changed |= ImGui::SliderFloat("Low quantile", &c.lowPercentile, 0, c.highPercentile-.01f, "%.2f", clamp);
+                changed |= ImGui::SliderFloat("High quantile", &c.highPercentile, c.lowPercentile+.01f, 1, "%.2f", clamp);
+                changed |= ImGui::SliderFloat("Bright to dark", &c.brightenSpeed, .05f, 12, "%.2f / s", logScale);
+                changed |= ImGui::SliderFloat("Dark to bright", &c.darkenSpeed, .05f, 12, "%.2f / s", logScale);
+            } else changed |= ImGui::SliderFloat("Manual EV", &s.exposure, -8, 8, "%+.2f EV", clamp);
             changed |= ImGui::Combo("Tone mapping", &s.toneMap, "ACES\0Reinhard\0Linear clamp\0");
         }
-        if (ImGui::CollapsingHeader("Live counters")) drawTelemetry(gLightingStats);
+        if (ImGui::CollapsingHeader("Camera Light")) {
+            auto& light = gCameraLight;
+            ImGui::TextWrapped("Editor preference. Choose Off for clean reference captures.");
+            bool save = ImGui::Combo("Mode", &light.mode,
+                "Off\0Camera Fill Light\0Directional Flashlight\0Automatic Cave Light\0");
+            const auto slider = [&](const char* name, float& v, float lo, float hi, const char* fmt) {
+                ImGui::SliderFloat(name, &v, lo, hi, fmt, clamp);
+                save |= ImGui::IsItemDeactivatedAfterEdit();
+            };
+            slider("Light strength", light.intensity, 0, 10, "%.2f");
+            slider("Light color", light.temperature, 1500, 12000, "%.0f K");
+            slider("Light radius", light.radius, .5f, 200, "%.1f m");
+            slider("Attenuation", light.attenuation, .1f, 8, "%.2f");
+            slider("Inner cone", light.innerAngle, 1, light.outerAngle - 1, "%.1f deg");
+            slider("Outer cone", light.outerAngle, light.innerAngle + 1, 89, "%.1f deg");
+            if (ImGui::Button("Reset camera light")) {
+                light = {};
+                save = true;
+            }
+            if (save) persistCameraLight();
+            if (cameraLightSaveFailed) ImGui::TextWrapped("Camera light preference could not be saved.");
+        }
+        if (ImGui::CollapsingHeader("Rendering Quality")) {
+            constexpr const char* names[] = {"Low", "Medium", "High", "Ultra"};
+            if (ImGui::BeginCombo("Base quality", names[c.quality])) {
+                for (int q = 0; q <= 3; ++q) {
+                    if (ImGui::Selectable(names[q], q == c.quality)) {
+                        applyQuality(s, q);
+                        changed = true;
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            changed |= ImGui::SliderInt("Volume steps", &c.volumeSteps, 4, 48, "%d", clamp);
+            changed |= ImGui::Checkbox("Half-resolution AO", &c.aoHalf);
+            changed |= ImGui::SliderInt("AO slices", &c.aoSlices, 1, 6, "%d", clamp);
+            changed |= ImGui::SliderInt("AO steps", &c.aoSteps, 2, 8, "%d", clamp);
+            changed |= ImGui::SliderInt("Bloom levels", &c.bloomLevels, 3, 7, "%d", clamp);
+        }
+        if (ImGui::CollapsingHeader("Diagnostics")) {
+            if (ImGui::Combo("Cinematic", &c.diagnostic, "Final\0Raw scene color\0Depth\0Geometric normals\0"
+                             "Ambient occlusion\0Fog transmittance\0Volumetric scattering\0Bloom\0Exposure histogram\0")) {
+                changed |= s.view != 0;
+                s.view = 0;
+            }
+            if (ImGui::Combo("Lighting", &s.view, "Combined\0Unlit material\0Material normals\0Direct only\0"
+                             "Shadow factor\0Shadow cascades\0Indirect only\0Probe positions\0Probe LOD\0Probe validity\0"
+                             "Probe irradiance\0Probe visibility\0Lighting update age\0")) {
+                c.diagnostic = 0;
+                changed = true;
+            }
+            if (ImGui::Button("Final")) {
+                changed |= s.view != 0;
+                c.diagnostic = s.view = 0;
+            }
+            drawTelemetry(gLightingStats);
+        }
         ImGui::PopItemWidth();
         return changed;
     }
@@ -182,9 +309,11 @@ namespace editor::lighting {
             auto& ctx = scene.registry().ctx();
             auto* stored = ctx.find<LightingSettings>();
             LightingSettings draft = stored ? *stored : LightingSettings{};
-            if (drawControls(draft)) {
+            const auto previousView = draft.cine.diagnostic;
+            const bool authored = drawControls(draft);
+            if (authored || draft.cine.diagnostic != previousView) {
                 ctx.insert_or_assign(draft);
-                scene.markDirty();
+                if (authored) scene.markDirty();
             }
         }
         ImGui::End();

@@ -18,7 +18,7 @@ enum class EditorAction {
     IncreaseStrength, DecreaseStrength, WheelRadius, WheelStrength, Stroke, Invert,
     TemporarySmooth, ToggleRepresentation, ToggleNormalLock, CycleNormalMode, Cancel,
     ConfirmModal, CancelModal, CursorLeft, CursorRight, CursorUp, CursorDown,
-    CursorForward, CursorBack, Pick, Settings, Fullscreen, ToggleTerrainContact,
+    CursorForward, CursorBack, Pick, Settings, Fullscreen, ToggleTerrainContact, ToggleCameraLight,
     SelectObject, ToggleObject, CycleObject,
     SplineEdit, SplinePoint, SplineTogglePoint, SplineInsert, SplineDelete,
     SplineClose, SplineReverse, SplineSurface, SplineFinish, Count

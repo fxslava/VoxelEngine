@@ -2,6 +2,24 @@
 #include "w6Lighting.hlsli"
 #include "sun.hlsli"
 #include "probeSample.hlsli"
+#include "atmosphere.hlsli"
+
+float meterLuma(float3 c) { return dot(max(0,c),float3(.2126,.7152,.0722)); }
+
+float3 editorLight(float3 albedo,float3 N,float3 V,float range) {
+    if(cine[20].w==0 || cine[3].x!=0 || range>=cine[22].x) return 0;
+    float d=range/max(.001,cine[22].x);
+    float falloff=pow(saturate(1-d*d),cine[22].y)/(1+3*d*d);
+    float scale=1;
+    if(cine[20].w==2)
+        scale=smoothstep(cine[22].w,max(cine[22].w+.0001,cine[22].z),dot(-V,cine[0].xyz));
+    if(cine[20].w==3) {
+        scale=0;
+        if(cine[20].z>=0) scale=Textures[uint(cine[20].z)].Load(int3(0,0,0)).g;
+    }
+    return albedo*cine[21].rgb*cine[21].w*scale*falloff*(.15+.85*saturate(dot(N,V)));
+}
+
 
 struct VSOutput {
     float4 position : SV_POSITION;
@@ -53,8 +71,20 @@ float4 PSMain(VSOutput input) : SV_Target {
     float3 emissive = emissiveAo.rgb;
     float ao = emissiveAo.a;
 
-    if(worldPos.w<.5 && w6View==0)
-        return float4(lightingView==0 ? sky.rgb*sky.w*lerp(.6,2.1,smoothstep(0,.65,input.uv.y)) : 0,1);
+    int diag=int(cine[3].x);
+    if(worldPos.w<.5 && w6View==0) {
+        if(lightingView!=0 || diag==1 || diag==3) return 0;
+        if(diag==2 || diag==4) return 1;
+        float3 bg=cine[20].y>0 ? cinematicSky(input.uv) :
+            sky.rgb*sky.w*lerp(.6,2.1,smoothstep(0,.65,input.uv.y));
+        return float4(bg,meterLuma(bg));
+    }
+    if(diag==2) return float4(saturate(log2(1+distance(worldPos.xyz,cameraPos.xyz))/12).xxx,1);
+    if(diag==3) return float4(normalRough.rgb,1);
+    float contact=1;
+    [branch] if(cine[20].x>=0)
+        contact=Textures[uint(cine[20].x)].Load(int3(input.position.xy,0)).r;
+    if(diag==4) return float4(contact.xxx,1);
     bool terrain=false;
     float coat=0, coatRough=.36, transmission=0, visibility=1;
     [branch] if(w6Enabled!=0) {
@@ -179,13 +209,29 @@ float4 PSMain(VSOutput input) : SV_Target {
         float skyFactor=max(probes.flux.a,open*saturate(.5+.5*N.y)*.65);
         skylight=lerp(skylight,sky.rgb*sky.w*skyFactor,coverage);
     }
+    else if(cine[20].y>0 && volume.w>0) {
+        float open=skyExposure(worldPos.xyz+geom*volume.w*.55);
+        skylight*=lerp(open,skyExposure(cameraPos.xyz),smoothstep(80,125,distance(worldPos.xyz,cameraPos.xyz)/volume.w));
+    }
+    else if(cine[20].y>0 && cascadeCount>0) {
+        // With probes disabled a missing depth sample does not certify
+        // exterior skylight. Use only a measured, illuminated receiver.
+        skylight*=shaftVisibility(worldPos.xyz+geom*.08,distance(cameraPos.xyz,worldPos.xyz),0);
+    }
     if(lightingView>=7) return float4(probeDebug(probes),1);
     if(lightingView==6) return float4(indirect,1);
+    // Replace the legacy short-range visibility on skylight only. Probe
+    // interpolation already measures occlusion along its transport paths.
+    if(cine[20].x>=0) visibility=contact;
     float3 color=Lo+indirect+diffuse*skylight*visibility+emissive;
-    float fog=1-exp(-max(distance(cameraPos.xyz,worldPos.xyz)-100,0)*.00008);
-    color=lerp(color,sky.rgb*sky.w*1.7,fog);
-
-    if (viewMode == 4) return float4(color, 1.0);
+    if(diag==1) return float4(color,1);
+    float range=distance(cameraPos.xyz,worldPos.xyz);
+    if(cine[20].y>0) color=cinematicAir(color,worldPos.xyz,input.uv);
+    else {
+        float fog=1-exp(-max(range-100,0)*.00008);
+        color=lerp(color,sky.rgb*sky.w*1.7,fog);
+    }
+    if(viewMode==4) return float4(color+editorLight(diffuse,N,V,range),meterLuma(color));
 
     if (viewMode == 0) return float4(albedo, 1.0);
 

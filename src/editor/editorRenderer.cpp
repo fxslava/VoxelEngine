@@ -68,7 +68,7 @@ namespace editor {
 
         const uint32_t frameCount = settings.frameCount;
 
-        constexpr uint32_t kRtvsPerGraphFrame = 8;
+        constexpr uint32_t kRtvsPerGraphFrame = 36; // Includes AO, exposure tiles and both bloom chains
         const uint32_t rtvCount = frameCount + 1 + ThumbnailCache::kMaxTargets
                                 + renderer::renderTargetManager::suggestedRtvBudget(kRtvsPerGraphFrame);
         rtvHeap.initialize(device.getNativeDevice(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, rtvCount, false);
@@ -395,20 +395,23 @@ namespace editor {
             uiCapture.record(device,frameList,backBuffers[frameIndex],D3D12_RESOURCE_STATE_PRESENT);
         }
 
-        frameList.close();
+        {
+            PROFILE_CPU_LANE(core::ProfileLane::Render, "Queue submission");
+            frameList.close();
 
-        if (waitSimValue > 0) {
-            DX_CHECK(device.getMainQueue()->getNativeQueue()->Wait(device.getSimFence(), waitSimValue));
-        }
+            if (waitSimValue > 0) {
+                DX_CHECK(device.getMainQueue()->getNativeQueue()->Wait(device.getSimFence(), waitSimValue));
+            }
 
-        device.getMainQueue()->executeCommandList(&frameList);
+            device.getMainQueue()->executeCommandList(&frameList);
 
-        // Takes the fence value the readback is guarded by. Without this the block is
-        // resolved on the device and never collected.
-        gpuProfiler.markSubmitted();
+            // Takes the fence value the readback is guarded by. Without this the block is
+            // resolved on the device and never collected.
+            gpuProfiler.markSubmitted();
 
-        if (signalSimValue > 0) {
-            DX_CHECK(device.getMainQueue()->getNativeQueue()->Signal(device.getSimFence(), signalSimValue));
+            if (signalSimValue > 0) {
+                DX_CHECK(device.getMainQueue()->getNativeQueue()->Signal(device.getSimFence(), signalSimValue));
+            }
         }
 
         rtManager.endFrame();

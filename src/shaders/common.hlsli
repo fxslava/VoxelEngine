@@ -80,8 +80,10 @@ cbuffer LightingData : register(b3)
     uint cells, pages, atlas, jobs;
     float spacing, history, indirectScale;
     uint useProbes;
+    float4 cine[24];
 };
 
+#ifndef CUSTOM_FRAME_DATA
 cbuffer VoxelWorldData : register(b4)
 {
     uint3 gridDimensions;
@@ -102,6 +104,7 @@ float LodMaxWorld(uint lod)
     return lodMaxWorldRows[lod >> 2u][lod & 3u];
 }
 
+#endif
 Texture2D<float4> Textures[] : register(t0, space0);
 ByteAddressBuffer RawBuffers[] : register(t0, space1);
 Buffer<uint> IndexBuffers[] : register(t0, space2);

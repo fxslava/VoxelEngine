@@ -166,7 +166,8 @@ namespace core {
         // Aggregates the whole ring by (lane, depth, scope) and writes it as text. This is
         // the unattended face of the panel: a headless run cannot be looked at, and a
         // question like "where did the frame go" should not need a throwaway LOG_INFO
-        // patched in every time it is asked. Returns false if the file could not be opened.
+        // patched in every time it is asked. A .frames.csv sidecar retains individual
+        // timings for percentiles. Returns false if either file could not be written.
         bool writeReport(const std::string& path) const;
 
         // The newest frame endFrame() has closed. 0 when nothing has been recorded.

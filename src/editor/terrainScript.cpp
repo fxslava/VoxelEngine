@@ -6,6 +6,7 @@
 #include "editor/commands/editorUndo.h"
 #include "scene/transform.h"
 #include "scene/lightingJson.h"
+#include "editor/input/cinematicPresets.h"
 #include "editor/sceneEdits.h"
 #include "core/logger.h"
 #include <fstream>
@@ -181,7 +182,13 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
     if (op=="lighting") {
         auto& ctx=scene.registry().ctx();
         const auto* old=ctx.find<LightingSettings>();
-        auto settings=core::readLighting(action,old ? *old : LightingSettings{});
+        auto settings=old ? *old : LightingSettings{};
+        lighting::applyLook(settings,gCameraLight,action.value("preset",-1));
+        lighting::applyQuality(settings,action.value("quality",-1));
+        lighting::applyStage(settings.cine,gCameraLight,action.value("stage",-1));
+        settings=core::readLighting(action,settings);
+        settings.cine.diagnostic=std::clamp(action.value("diagnostic",settings.cine.diagnostic),0,8);
+        gCameraLight.mode=std::clamp(action.value("cameraMode",gCameraLight.mode),0,3);
         ctx.insert_or_assign(settings);
         if (action.contains("fixture"))
             gLightingFixture=action.at("fixture").get<std::array<float,4>>();

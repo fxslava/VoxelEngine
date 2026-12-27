@@ -1,6 +1,8 @@
 #include "editor/input/editorShortcuts.h"
 #include "editor/sculptPalette.h"
 #include "editor/input/cameraPreference.h"
+#include "editor/input/cinematicPresets.h"
+#include "scene/lightingJson.h"
 #include <gtest/gtest.h>
 #include <fstream>
 #include <imgui_internal.h>
@@ -41,6 +43,99 @@ protected:
         palette.handleCommands(keys);
     }
 };
+
+TEST_F(Shortcuts, CameraLightRemapsAndRespectsCapture) {
+    EXPECT_STREQ(keys.labelFor(A::ToggleCameraLight), "L");
+    press(ImGuiKey_L);
+    EXPECT_TRUE(keys.consume(A::ToggleCameraLight));
+    c.captured = true;
+    press(ImGuiKey_L);
+    EXPECT_FALSE(keys.consume(A::ToggleCameraLight));
+    c.captured = false;
+    c.viewport = false;
+    press(ImGuiKey_L);
+    EXPECT_FALSE(keys.consume(A::ToggleCameraLight));
+    c.viewport = true;
+    ASSERT_TRUE(keys.assign(index(A::ToggleCameraLight), ImGuiKey_F8, 0));
+    press(ImGuiKey_L);
+    EXPECT_FALSE(keys.consume(A::ToggleCameraLight));
+    press(ImGuiKey_F8);
+    EXPECT_TRUE(keys.consume(A::ToggleCameraLight));
+    press(ImGuiKey_F6);
+    EXPECT_TRUE(keys.consume(A::ToggleTerrainContact));
+}
+
+TEST_F(Shortcuts, CameraLightHasASeparateBoundedProfile) {
+    EXPECT_EQ(loadCameraLight(file).mode, 0);
+    CameraLightSettings light;
+    light.mode = 2;
+    light.radius = 18;
+    light.innerAngle = 44;
+    light.outerAngle = 33;
+    ASSERT_TRUE(saveCameraLight(file, light));
+    auto loaded = loadCameraLight(file);
+    EXPECT_EQ(loaded.mode, 2);
+    EXPECT_EQ(loaded.radius, 18);
+    EXPECT_EQ(loaded.innerAngle, 32);
+    { std::ofstream corrupt(file); corrupt << R"({"mode":"yes"})"; }
+    EXPECT_EQ(loadCameraLight(file).mode, 0);
+    EXPECT_FALSE(saveCameraLight({}, light));
+}
+
+TEST(CinematicControls, PresetsKeepRendererBudgetsAndRoundTripIndependently) {
+    auto s = core::readLighting({{"azimuth", 37}});
+    EXPECT_FALSE(s.cine.atmosphere || s.cine.ao || s.cine.bloom || s.cine.autoExposure);
+    CameraLightSettings light;
+    for (int q = 0; q <= 3; ++q) {
+        lighting::applyQuality(s, q);
+        const auto budget = s.cine;
+        for (int look = 1; look <= 9; ++look) {
+            lighting::applyLook(s, light, look);
+            EXPECT_EQ(s.cine.quality, q);
+            EXPECT_EQ(s.cine.aoHalf, q != 3);
+            EXPECT_EQ(s.cine.volumeSteps, budget.volumeSteps);
+            EXPECT_EQ(s.cine.bloomLevels, budget.bloomLevels);
+            EXPECT_EQ(s.cine.autoExposure, look == 8);
+            EXPECT_EQ(light.mode, look == 8 ? 3 : 0);
+            s.cine.diagnostic = 7;
+            auto document = core::writeLighting(s);
+            EXPECT_FALSE(document.contains("cameraMode"));
+            EXPECT_FALSE(document.at("cine").contains("diagnostic"));
+            auto loaded = core::readLighting(document);
+            EXPECT_EQ(loaded.cine.diagnostic, 0);
+            EXPECT_EQ(core::writeLighting(loaded), document);
+        }
+    }
+}
+
+TEST(CinematicControls, ScriptStagesAndUntrustedSceneValues) {
+    LightingSettings s;
+    CameraLightSettings light;
+    lighting::applyLook(s, light, 4);
+    for (int i = 0; i <= 7; ++i) {
+        lighting::applyStage(s.cine, light, i);
+        EXPECT_EQ(s.cine.ao, i >= 1);
+        EXPECT_EQ(s.cine.atmosphere, i >= 2);
+        EXPECT_EQ(s.cine.mist && s.cine.heightFog, i >= 3);
+        EXPECT_EQ(s.cine.volumetric, i >= 4);
+        EXPECT_EQ(s.cine.bloom, i >= 5);
+        EXPECT_EQ(s.cine.autoExposure, i == 6);
+    }
+    auto invalid = core::readLighting({
+        {"elevation", -4}, {"cameraMode", 3},
+        {"cine", {{"quality", 1e30}, {"volumeSteps", -1}, {"fogNear", 1e20},
+                  {"fogDistance", 0}, {"lowPercentile", 1}, {"highPercentile", 0},
+                  {"minEV", 5}, {"maxEV", -3}, {"atmosphere", "false"}, {"fogColor", {0, 1}}}}
+    }, s);
+    EXPECT_EQ(invalid.elevation, -4);
+    EXPECT_EQ(invalid.cine.quality, 3);
+    EXPECT_EQ(invalid.cine.volumeSteps, 4);
+    EXPECT_LT(invalid.cine.fogNear, invalid.cine.fogDistance);
+    EXPECT_LT(invalid.cine.lowPercentile, invalid.cine.highPercentile);
+    EXPECT_LE(invalid.cine.minEV, invalid.cine.maxEV);
+    EXPECT_TRUE(invalid.cine.atmosphere);
+    EXPECT_EQ(invalid.cine.fogColor, s.cine.fogColor);
+}
 
 TEST_F(Shortcuts, TerrainContactProfileAndRemapping) {
     EXPECT_TRUE(loadCameraCollision(file));

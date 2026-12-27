@@ -14,7 +14,30 @@ PSInput VSMain(uint vertexID : SV_VertexID) {
 }
 
 float4 PSMain(PSInput input) : SV_Target0 {
-    float3 hdrColor = Textures[vbIdx].SampleLevel(texSampler, input.uv, 0).rgb * asfloat(chunkId);
+    float3 hdrColor=Textures[vbIdx].SampleLevel(texSampler,input.uv,0).rgb;
+    int diag=int(cine[0].w);
+    if(diag==2 || diag==3 || diag==4 || diag==5) return float4(saturate(hdrColor),1);
+    if(cine[0].x>=0) {
+        float3 glare=Textures[uint(cine[0].x)].SampleLevel(texSampler,input.uv,0).rgb;
+        if(diag==7) hdrColor=glare;
+        else if(cine[0].z>0) hdrColor=lerp(hdrColor,glare,saturate(cine[0].y));
+        else hdrColor+=glare*cine[0].y;
+    }
+    float gain=asfloat(chunkId);
+    if(cine[1].x>=0) {
+        uint eye=uint(cine[1].x);
+        float4 state=Textures[eye].Load(int3(0,0,0));
+        if(cine[1].y>0) gain=exp2(state.x);
+        float2 p=(input.uv-float2(.04,.65))/float2(.45,.30);
+        if(diag==8 && all(p>=0) && all(p<1)) {
+            float2 bin=Textures[eye].Load(int3(1+int(64*p.x),0,0)).rg;
+            float3 bar=lerp(float3(.45,.49,.56),float3(.26,.84,.86),bin.y);
+            float3 panel=p.y>1-bin.x ? bar : float3(.04,.06,.10);
+            if(abs(p.x-(state.z+14)/20)<.003) panel=float3(1,.75,.22);
+            return float4(panel,1);
+        }
+    }
+    hdrColor=max(0,hdrColor)*gain;
 
     float a = 2.51f;
     float b = 0.03f;

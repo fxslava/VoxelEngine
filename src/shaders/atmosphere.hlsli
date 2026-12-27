@@ -8,7 +8,7 @@ float airPhase(float mu, float g) {
     return .07957747 * (1 - g*g) * rsqrt(q) / q;
 }
 
-float3 skyRadiance(float3 dir) {
+float3 skyRadiance(float3 dir, bool includeDisk) {
     float mu = clamp(dot(dir,lightDir.xyz),-1,1);
     float h = saturate(dir.y);
     float3 r = cine[4].rgb * rsqrt(h*h+.0008);
@@ -16,14 +16,21 @@ float3 skyRadiance(float3 dir) {
     float3 a = cine[5].rgb * rsqrt(h*h+.007);
     float3 depth = max(.00001,r+m+a);
     float3 opacity = 1-exp(-depth);
-    float3 source = r*(.0596831*(1+mu*mu)) + .9*m*airPhase(mu,.76)*cine[7].w;
+    float phase = .82*airPhase(mu,.72)+.18*airPhase(mu,.93);
+    float3 source = r*(.0596831*(1+mu*mu)) + .9*m*phase*cine[7].w;
     // The upper atmosphere retains a diffuse blue component after the
     // ground's solar irradiance has reddened. Isotropic higher orders use
     // the same diffuse sky incident on surfaces.
+    float lowSun = 1-smoothstep(.04,.44,lightDir.y);
+    float horizon = lowSun*(1-smoothstep(.01,.34,h));
     float3 incident = lerp(cine[7].rgb,cine[6].rgb*cine[14].w,.8*h);
-    float3 direct = source*incident*(lightDir.w*2.7);
-    float3 diffuse = sky.rgb*sky.w*(r+.9*m)*1.25;
+    // A long grazing ray scatters sunlight primarily in the lower layer.
+    float3 redSun = lerp(cine[7].rgb,lightColor.rgb,smoothstep(-.01,.04,lightDir.y));
+    incident = lerp(incident,redSun,.87*horizon);
+    float3 direct = source*incident*(lightDir.w*1.85);
+    float3 diffuse = sky.rgb*sky.w*(r+.9*m)*(.95-.62*horizon);
     float3 result = opacity*(direct+diffuse)/depth;
+    if(!includeDisk) return result;
     uint width,height;
     Textures[ld_worldPosTexIdx].GetDimensions(width,height);
     float pixel = length(cine[2].xyz)*2/max(1u,height);
@@ -47,10 +54,20 @@ float fogNoise(float3 p) {
     return lerp(lerp(v.x,v.y,f.x),lerp(v.z,v.w,f.x),f.y)*2-1;
 }
 
-float fogDensityAt(float3 p) {
-    // Smooth saturation below the base bounds optical depth underground.
-    float2 exponent = (float2(cine[8].x,cine[9].x)-p.y)*float2(cine[8].z,cine[9].z);
-    float2 rho = exp(min(exponent,float2(1.0,1.3)));
+// The primitive of exp(min(x,cap)) is exponential above the layer and
+// linear below saturation. Differencing gives a segment-averaged density,
+// so thin low layers do not disappear between two long integration steps.
+float2 fogPrimitive(float2 x) {
+    const float2 cap = float2(1,1.3);
+    return exp(min(x,cap))*(1+max(x-cap,0));
+}
+float fogDensityAt(float3 p,float y0,float dy) {
+    float2 decay = float2(cine[8].z,cine[9].z);
+    float2 a = (float2(cine[8].x,cine[9].x)-y0)*decay;
+    float2 d = -dy*decay;
+    float2 average = abs(fogPrimitive(a+d)-fogPrimitive(a))/max(abs(d),.001);
+    float2 sampleRho = exp(min(a+d*.5,float2(1,1.3)));
+    float2 rho = lerp(sampleRho,average,smoothstep(.001,.02,abs(d)));
     float density = dot(rho,float2(cine[8].y,cine[9].y));
     float3 q = (p-cine[11].xyz)*cine[11].w;
     float sphere = saturate(1-dot(q,q));
@@ -89,7 +106,7 @@ float3 throughAir(float3 color,float3 dir,float range,float2 uv,bool background)
     float3 horizon = skyLight*1.6;
     if(!background && cine[4].w>0) {
         float3 flatRay = float3(dir.x,0,dir.z);
-        horizon = skyRadiance(flatRay*rsqrt(max(.00001,dot(flatRay,flatRay))));
+        horizon = skyRadiance(flatRay*rsqrt(max(.00001,dot(flatRay,flatRay))),false);
     }
     bool shafts = cine[14].y>0 && cascadeCount>0;
     if(path>0 && (cine[14].z>0 || any(haze>0))) {
@@ -98,7 +115,7 @@ float3 throughAir(float3 color,float3 dir,float range,float2 uv,bool background)
         Textures[ld_worldPosTexIdx].GetDimensions(w,h);
         float2 pixel = floor(uv*float2(w,h));
         float random = frac(52.982*frac(dot(pixel,float2(.06711056,.00583715))));
-        float offset = cine[3].z>0 ? frac(random+cine[3].w*.618034) : .5;
+        float offset = cine[3].z>0 ? frac(random+cine[3].w*.618034) : .3+.4*random;
         float eye = 0;
         [branch] if(useProbes) eye = skyExposure(cameraPos.xyz);
         [loop] for(uint i=0;i<count;++i) {
@@ -106,24 +123,27 @@ float3 throughAir(float3 color,float3 dir,float range,float2 uv,bool background)
             float ds = path*(t1*t1-t0*t0);
             float t = nearLimit+path*t0*t0+offset*ds;
             float3 p = cameraPos.xyz+t*dir;
-            float fog = fogDensityAt(p);
+            float fog = fogDensityAt(p,p.y-offset*ds*dir.y,ds*dir.y);
             float3 sigma = fog+haze;
             float3 opacity = 1-exp(-sigma*ds);
             // Within the captured footprint use measured sky exposure.
             // Outside it, diffuse light fades to a reduced estimate based
             // on the camera column. Missing data cannot admit a full beam.
             float open = 0;
-            float ambient = .52*smoothstep(30,150,t);
+            float blend = 1;
             [branch] if(useProbes) {
                 float2 edge = abs((p.xz-cameraPos.xz)/volume.w);
-                float blend = smoothstep(97,126,max(edge.x,edge.y));
+                blend = smoothstep(97,126,max(edge.x,edge.y));
                 if(blend<1) open = skyExposure(p);
-                ambient = lerp(open,max(.78*eye,ambient),blend);
             }
+            // With GI unavailable a measured lit CSM segment can still
+            // supply weak diffuse fill. Path length is never evidence.
             float sun = 0;
-            [branch] if(shafts) sun = shaftVisibility(p,t,open);
+            [branch] if(shafts || (!useProbes && cascadeCount>0))
+                sun = shaftVisibility(p,t,open);
+            float ambient = lerp(open,max(.78*eye,.42*sun),blend);
             float3 fogLight = cine[12].rgb*(skyLight*ambient+beam*sun);
-            float3 airLight = horizon*ambient + .5*beam*sun;
+            float3 airLight = horizon*ambient + .38*beam*sun;
             float3 source = (fog*fogLight+haze*airLight)/max(1e-8,sigma);
             scatter += T*opacity*source;
             T *= 1-opacity;
@@ -138,7 +158,7 @@ float3 throughAir(float3 color,float3 dir,float range,float2 uv,bool background)
 float3 cinematicSky(float2 uv) {
     float2 ndc = uv*float2(2,-2)+float2(-1,1);
     float3 dir = normalize(cine[0].xyz+ndc.x*cine[1].xyz+ndc.y*cine[2].xyz);
-    float3 radiance = cine[14].x>0 ? skyRadiance(dir) :
+    float3 radiance = cine[14].x>0 ? skyRadiance(dir,true) :
         sky.rgb*sky.w*lerp(.6,2.1,smoothstep(0,.65,uv.y));
     return throughAir(radiance,dir,cine[9].w,uv,true);
 }

@@ -1732,6 +1732,12 @@ namespace editor {
                         LOG_INFO("[StrokeSetup] tick={} focused={} hovered={} available={} sculpt={} ready={} tool={}",
                                  f,viewport.state().focused,viewport.state().hovered,viewport.canSculpt(),viewport.isSculptMode(),
                                  terrainPanel.brushReady(),terrainPanel.toolId());
+                    if (f==-2 && replay.route=="focus") ImGui::SetWindowFocus("Sculpt");
+                    if (f==-8 && replay.route=="direct" && terrainPanel.toolId()!="Sculpt.Smooth") {
+                        LOG_ERROR("[StrokeSetup] Smooth shortcut failed");
+                        bootStage=BootStage::Failed;
+                        break;
+                    }
                     if (f==-8 && replay.route=="direct")
                         terrainPanel.configureClayReplay(runOptions.clayAlpha,runOptions.clayRadius,runOptions.captureDir,true);
                     if (f==-13 && replay.route!="height" && terrainPanel.toolId()!="Sculpt.ClayBuild") {

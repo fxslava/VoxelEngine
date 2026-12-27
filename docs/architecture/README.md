@@ -36,6 +36,8 @@ commits behind, and three describe an architecture that no longer exists.
 13. [12-sector-io-migration.md](12-sector-io-migration.md) — measured frame baseline, and the proposal that answers Q3
 14. [13-unified-sector-pager.md](13-unified-sector-pager.md) — sector-granularity streaming: the index pool and the two sort keys (landed), the pager merge (proposal)
 15. [14-editor-commands.md](14-editor-commands.md) — editor input, keymap profiles and sculpt interactions
+16. [15-clay-and-masks.md](15-clay-and-masks.md) — Clay Build, masks and projection
+17. [16-sculpt-stability.md](16-sculpt-stability.md) — input ownership, smoothing, geometry and evaluation
 
 ## Evidence labels
 

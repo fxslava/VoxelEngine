@@ -358,21 +358,24 @@ namespace editor {
             const auto* owner = GImGui->ActiveIdWindow;
             const bool down = keyboard.strokeDown();
             const bool cancelled = keyboard.isTriggered(EditorAction::Cancel);
+            const char* action = nullptr;
+            for (const auto& cmd : keyboard.table())
+                if (keyboard.isTriggered(cmd.action)) { action=cmd.id.c_str(); break; }
             const char* reason = sampled.focusLost ? "focus" : sampled.captured ? "capture" :
                 keyboard.modalActive() ? "modal" : !sampled.editing ? "mode" :
                 sampled.navigating ? "navigation" : !sampled.hovered ? "outside" :
-                !sampled.sculpt ? "tool" : !sampled.brushReady ? "target" :
-                !held && sampled.busy ? "busy" : cancelled ? "cancel" :
-                down ? "owned" : held ? "released" : "unbound";
+                cancelled ? "cancel" : down ? "owned" : held ? "released" :
+                action ? "command" : !sampled.sculpt ? "tool" : !sampled.brushReady ? "target" :
+                sampled.busy ? "busy" : "unbound";
             if (previous != keyboard.pressId())
                 LOG_INFO("[SculptPress] press={} frame={} time_us={} focus={} hovered={} owner={} active={} "
                          "captured={} modifiers={} lmb={} reason={}",keyboard.pressId(),sampled.frame,
                          std::chrono::duration_cast<std::chrono::microseconds>(timestamp.time_since_epoch()).count(),
                          sampled.viewport,sampled.hovered,owner ? owner->ID : 0,GImGui->ActiveId,
                          sampled.captured,io.KeyMods,io.MouseDown[0],reason);
-            LOG_INFO("[SculptRoute] frame={} held={} down={} invert={} smooth={} reason={}",
+            LOG_INFO("[SculptRoute] frame={} held={} down={} invert={} smooth={} reason={} action={}",
                      sampled.frame,held,down,keyboard.active(EditorAction::Invert),
-                     keyboard.active(EditorAction::TemporarySmooth),reason);
+                     keyboard.active(EditorAction::TemporarySmooth),reason,action ? action : "none");
         }
         if (menuHistory != EditorAction::None) {
             keyboard.invoke(menuHistory, input);

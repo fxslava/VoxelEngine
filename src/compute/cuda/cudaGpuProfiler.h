@@ -1,36 +1,10 @@
 #pragma once
 
-// ============================================================================
-// The GPU COMPUTE lane: CUDA event pairs, harvested without ever stalling.
-//
-// HOW A ZONE IS PLACED ON THE TIMELINE. CUDA events cannot be read against the
-// CPU clock -- cuEventElapsedTime only ever answers "how far apart are these two",
-// so every zone is measured against a per-frame ORIGIN event recorded on the same
-// stream before any of them. The lane's zero is therefore the frame's first launch
-// on that stream, NOT the CPU frame origin. Queue latency ahead of that first
-// launch is not shown and cannot be; the panel says so in the lane tooltip. Within
-// the lane the ordering and the durations are exact, which is what a "why is this
-// batch 80 ms" question is actually made of.
-//
-// A ZONE MUST BRACKET SUBMISSIONS AND NOTHING ELSE.
-// The events are recorded INTO THE STREAM, so a zone measures the distance between two
-// markers on the device timeline -- including any stretch where the device had nothing to
-// do because the host had not enqueued it yet. A zone wrapped around a host function that
-// sorts a vector before it launches can therefore bill the sort as GPU time. Put the zone
-// around the launches, inside the function, or do not put one there at all.
-//
-// The corollary is worth knowing before reading a big bar as an artifact: the compaction's
-// zone was moved inside compactAndSwap for exactly this reason and its number did NOT move
-// (~71 ms/run either way, agreeing with the m_compactBegin/m_compactEnd pair the cache has
-// always recorded). Tight placement is what makes a bar trustworthy -- not small.
-//
-// NON-BLOCKING BY CONSTRUCTION. collect() only ever calls cuEventQuery, never
-// cuEventSynchronize. A block whose last event has not landed is left alone and
-// retried next frame; a block that is older than the ring is recycled and its
-// result dropped. Nothing in here can make the frame loop wait for the device --
-// which is the whole reason the estimate's own cuEventSynchronize is measured as
-// a CPU scope rather than being imitated here.
-// ============================================================================
+// Each frame block has a stream origin. Zone timestamps are event offsets from
+// that origin and exclude queue latency before it. Host submission gaps between
+// the events count toward elapsed time, so bracket submissions after CPU setup.
+// collect() polls closed zones. Pending blocks remain reserved until complete.
+// If all blocks are busy, beginFrame skips capture.
 
 #include "core/profiler.h"
 

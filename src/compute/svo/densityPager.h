@@ -45,10 +45,7 @@ namespace compute::svo {
         ArenaFull,
         Invalid,
 
-        // THE STREAMED ANSWER FOR "NOT HERE YET", and it is not a failure. The toroidal
-        // window covers this chunk but nothing has filled it: the read is in flight, or the
-        // bake wrote nothing there. Phase 3 must treat it as a HOLE and draw the coarser
-        // ancestor -- never as empty space, and never as a reason to refuse the batch.
+        // No usable page this call. This also covers pending uploads and composition.
         Missing,
     };
 
@@ -81,27 +78,14 @@ namespace compute::svo {
 
         uint64_t deferredAnnouncements = 0;
 
-        // The streamed path. `streamHits` is a 32 KiB VRAM-to-VRAM copy out of the toroidal
-        // cube; `streamMisses` is a hole reported to Phase 3. Neither touches the disk, the
-        // CSG evaluator or the mip kernel -- if `decodes` and `regenerations` are climbing
-        // in a streamed world, something is still falling through to the legacy path.
+        // Window copies (including deferred ones) and unsuccessful window lookups.
         uint64_t streamHits   = 0;
         uint64_t streamMisses = 0;
 
-        // ⚠️ THE MISSES NO DISK BANDWIDTH REACHES, split out of streamMisses above. The
-        // unit is not merely unfilled -- it is outside LOD0's window entirely, so it is
-        // unreachable rather than late and a caller that keeps asking burns a request every
-        // tick forever. CoarsePagerStats has carried this counter since the window was
-        // sized to the vista's box; LOD0 could not tell the two apart at all until
-        // ToroidalPageCache::findChunk made the distinction one answer instead of two
-        // lookups. A step CHANGE here is the signal, not the floor -- the mesher's halo
-        // sits one unit outside every unit being baked by design.
+        // Subset of misses outside the current LOD0 window.
         uint64_t streamOutside = 0;
 
-        // Misses the composer answered rather than reporting as holes: an edit, a banked
-        // sector, or live CSG outside every baked footprint. In a fully baked world this
-        // should be 0 -- a number that climbs there means the window is being second-
-        // guessed, and the per-frame CSG cost is back.
+        // Completed decodes or regenerations in makeResidentComposed.
         uint64_t composerFallbacks = 0;
     };
 
@@ -146,38 +130,20 @@ namespace compute::svo {
                                      uint32_t& outPageIndex, CUstream stream,
                                      ResidencyPurpose purpose = ResidencyPurpose::Requested);
 
-        // ---- THE DEFERRED FORM, FOR A CALLER WITH HUNDREDS OF THEM --------------------
-        //
-        // Identical bookkeeping to makeResident() on the streamed path -- the same arena
-        // acquire, the same eviction accounting, the same page-table write and the same
-        // announce. A provider upload uses the explicit consumer stream. Toroidal copies
-        // remain deferred, with one table flush per affected cascade.
-
-        // ⚠️ THE PAGE IS NOT READABLE WHEN THIS RETURNS. The caller owes the returned copy
-        // to copy_pages_batched_kernel and owes SvoManager a flushTableToGPU, in that order
-        // and on the stream the consumer will read from, before anything samples the page.
-        // VirtualGeometryManager::dispatchResidencyBatch() is the one caller and it does
-        // both. The immediate form remains available for standalone visibility consumers.
-        //
-        // Why this exists: the streamed pagers decode nothing, so a grant IS a copy and a
-        // table write. Issuing them one at a time spends a driver launch and a page-table
-        // upload per neighbour of per chunk, which at 64 chunks x 11 neighbours is the
-        // whole of the residency phase's CPU cost and none of its GPU work.
+        // For Deferred, enqueue outCopy and release the window read on the consumer
+        // stream. For both Deferred and Uploaded, flush the fine table on that
+        // stream before sampling. The host mapping can precede device readiness.
         enum class BatchedResidency : uint8_t {
-            // Already in the arena and already filled. Nothing is owed.
+            // An existing fill can be reused in stream order.
             AlreadyResident = 0,
 
-            // A slot was taken and the page table written; `outCopy` is owed.
+            // The host table names a slot that still requires outCopy.
             Deferred,
 
-            // A hole. The window covers this chunk and the bytes have not landed, or it
-            // does not cover it at all -- either way no slot was taken and nothing is owed.
+            // No source page returned for this window lookup.
             Missing,
 
-            // ⚠️ NOT A HOLE. The window is not authoritative here (no baked coverage, or a
-            // RAW layer on path B), so the composer is the only source and it needs a
-            // stream. The caller must fall back to makeResident() for this chunk; batching
-            // cannot swallow a CSG evaluation.
+            // Resolve via makeResident on the consumer stream after deferred copies.
             NeedsComposer,
             Uploaded, // provider upload already ordered on the consumer stream
             Pending,  // authoritative bytes unavailable, withhold this mesh
@@ -243,27 +209,16 @@ namespace compute::svo {
 
         SectorBitstreamStore* sectorStore() const { return m_sectorStore; }
 
-        // WHERE THE COMPRESSED CONTAINERS LIVE IN VRAM. Injected rather than owned: this
-        // pager reads the same SectorBitstreamStore the coarse pager does, and a container
-        // is named by makeSectorKey(lod, sector), so one ring over both cascades has one
-        // budget to tune and one place to invalidate. Optional -- without it the decoder
-        // falls back to its own transfer buffer and re-uploads a sector on every fault,
-        // which is slower and not wrong.
-        //
-        // The stream is not named here on purpose. SectorDecoder uploads on whatever stream
-        // it is decoding on, so the copy is ordered ahead of the kernel that reads it by
-        // construction; the cross-stream case -- this pager is driven from the geometry
-        // frame AND from the voxel streamer's own tick -- is what the cache's `lastRead`
-        // tombstones fence, and it shows up as GpuBitstreamCacheStats::crossStreamFences.
+        // Optional shared compressed-sector cache. Keys include the cascade.
+        // Decode uses the upload stream. The cache fences cross-stream reuse
+        // against the previous reader.
         void setBitstreamCache(GpuBitstreamCache* cache) {
             m_bitstreams = cache;
             m_decoder.setBitstreamCache(cache);
         }
         GpuBitstreamCache* bitstreamCache() const { return m_bitstreams; }
 
-        // The decoder's own counters are the honest source for hits/uploads/chunks skipped,
-        // so they are read through rather than mirrored into DensityPagerStats where the
-        // two could drift.
+        // Read upload and hit counters from the decoder.
         const SectorDecoder& decoder() const { return m_decoder; }
 
         uint32_t pageForSlot(uint32_t slot) const {
@@ -278,30 +233,14 @@ namespace compute::svo {
         GlobalPageManager* pageManager() const { return m_pages; }
 
 
-        // WHERE BAKED DENSITY LIVES. Read FIRST, and on a hit nothing else runs: no file
-        // read, no CSG evaluation, no mip build, no sector fault.
-        //
-        // ⚠️ Unlike CoarsePager, this is not the only source at LOD0. A bake cannot contain
-        // two things -- a live CSG tree, and an edit made since the bake -- so the composer
-        // chain below survives as the fallback. What decides between them is
-        // setBakedCoverage(), NOT the presence of a cache.
+        // Optional toroidal source for pages without edits or composition dependencies.
         void setToroidalCache(ToroidalPageCache* cache) { m_toroidal = cache; }
         ToroidalPageCache* toroidalCache() const { return m_toroidal; }
 
         bool streamed() const { return m_toroidal != nullptr && m_toroidal->isReady(); }
 
-        // IS THIS CHUNK INSIDE A BAKED LAYER'S FOOTPRINT?
-        //
-        // The one question that keeps the composer from undoing the shift. Inside a baked
-        // footprint the window is AUTHORITATIVE: a miss there means the read has not landed
-        // yet, and the answer is a hole the traversal covers with a coarser ancestor.
-        // Rebuilding the chunk from CSG instead would be correct and would also reinstate
-        // the per-frame regeneration cost the toroidal window exists to delete -- measured
-        // at a 49 ms camera-move spike before the shift.
-        //
-        // Outside a baked footprint there is no window to wait for and the composer is the
-        // only source, so it runs. Unset, every miss falls through to the composer, which
-        // is the right default for a world with no layers at all.
+        // On a window miss, baked coverage prevents procedural fallback inside
+        // the footprint. Batched callers distinguish pending stored data from holes.
         void setBakedCoverage(std::function<bool(int32_t, int32_t, int32_t)> fn) {
             m_bakedCoverage = std::move(fn);
         }
@@ -317,16 +256,13 @@ namespace compute::svo {
             return cx >= 0 && cy >= 0 && cz >= 0 &&
                    cx < (int32_t)m_gridX && cy < (int32_t)m_gridY && cz < (int32_t)m_gridZ;
         }
-        // The O(1) half of makeResident(): the window lookup and the copy. Returns Missing
-        // when the window does not hold the chunk, and never does any work to change that.
+        // Reuse a current slot or copy a page from the window.
         ResidencyStatus makeResidentStreamed(int32_t cx, int32_t cy, int32_t cz,
                                              uint32_t macroIdx, uint32_t& outPageIndex,
                                              CUstream stream, ResidencyPurpose purpose);
 
-        // The composer half: durable edit, then banked sector, then CSG + layer blend, and
-        // a cleared page if none of them has anything. Reached only when the window cannot
-        // answer AND is not authoritative here.
-        //
+        // Try a stored packet, then a sector, then regeneration. Apply any terrain
+        // revision to the resulting page before publishing it.
         ResidencyStatus makeResidentComposed(int32_t cx, int32_t cy, int32_t cz,
                                              uint32_t macroIdx, uint32_t& outPageIndex,
                                              CUstream stream, ResidencyPurpose purpose, uint64_t terrain);

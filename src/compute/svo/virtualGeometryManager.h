@@ -31,25 +31,15 @@ namespace compute::svo {
 
         uint32_t maxCellsPerChunk = 32768;
 
-        // Cells the shared arena can hold at once, and so the largest concatenation one
-        // extract/count/scan/generate quartet can cover. A batch that wants more is meshed
-        // in successive waves rather than growing the allocation; it must be at least
-        // maxCellsPerChunk or the largest single chunk could never be placed.
+        // Capacity in cells per mesh wave, clamped to at least one full chunk.
         uint32_t maxBatchCells = 2u * 1024u * 1024u;
 
-        // Chunks one wave may cover; 0 means no cap. Purely empirical, and NOT monotonic --
-        // measured on CraterLandscape (900 frames, total GPU / worst batch):
-        //   uncapped 195 ms / 83 ms, 64 -> 114 / 80, 32 -> 38 / 2.0, 16 -> 128 / 80.
-        // 32 reproduced across three runs and the others across two, so the dip is real, but
-        // its mechanism is not established -- a wider or narrower wave costing 3x more than
-        // this one wants a profiler, not another guess. Treat the value as tuned for one card
-        // and re-measure before trusting it on another.
+        // Zero disables the chunk count limit. The cell arena still bounds each wave.
         uint32_t maxChunksPerWave = 32;
 
         uint32_t lodMask = (1u << SVO_MAX_LODS) - 1u;
 
-        // Records what happened to every chunk that entered a batch, so a hole can be asked
-        // what the estimate said and whether its publish was withheld. Feeds the trace.
+        // Collect per-key bake history and batch outcomes for diagnostics.
         bool traceHoles = false;
     };
 
@@ -63,13 +53,7 @@ namespace compute::svo {
         uint32_t published        = 0;
         uint32_t measuredEmpty    = 0;
 
-        // Runs the CAPACITY SWEEP took, which never went through the coordinator. Counted
-        // apart from `evicted` because the two have different causes and only one of them
-        // is visible in the eviction queue: a unit that is published over and over with
-        // `evicted 0` is being swept out of a full pool, and without this counter that
-        // shows up as a run vanishing with nothing to blame. It can no longer mean "the
-        // camera moved" -- distance deletes nothing now, so a nonzero count here is real
-        // memory pressure and nothing else.
+        // Removals by the vertex budget sweep. Its ceiling can be below physical capacity.
         uint32_t budgetEvicted    = 0;
 
         uint32_t lastCells    = 0;
@@ -78,15 +62,9 @@ namespace compute::svo {
         bool plugged = false;
     };
 
-    // One unit fed to the mesher on its own, with the density the mesher reads dumped
-    // beside the answer it gave.
-    //
-    // THE POINT IS THE ARITHMETIC, not the vertex count. Density is a quantised BAND
-    // around the surface -- densityQuantise() maps a signed distance d to
-    // 127 - (d/band)*127, clamped -- so a page whose largest sample is under 127 has no
-    // matter in it AND says how far away the surface got: (127 - max)/127 * band metres.
-    // That distinguishes "the mesher is broken" from "the surface passes between two
-    // samples of this cascade", which no vertex count can.
+    // Compare interior samples with the GPU estimate, including its boundary reads.
+    // Quantization clamps 127 - (distance / band) * 127. Inverting the maximum
+    // sample estimates the nearest sampled distance within the band.
     struct UnitDensityProbe {
         bool valid = false;
 
@@ -123,10 +101,7 @@ namespace compute::svo {
 
         int32_t maxAt[3] = { -1, -1, -1 };
 
-        // Bounding box of the samples that ARE inside matter, in page-local sample
-        // indices. Where in the page the rock is, without a picture -- which is what says
-        // how much clear space sits between a full page and an empty neighbour. All -1
-        // when nothing is above the isovalue.
+        // Page-local bounds of samples above the isovalue, or all -1 if empty.
         int32_t occupiedMin[3] = { -1, -1, -1 };
         int32_t occupiedMax[3] = { -1, -1, -1 };
 
@@ -139,16 +114,13 @@ namespace compute::svo {
         uint32_t interiorCells    = 0;
         uint32_t crossingCells    = 0;
 
-        // The engine's answer for the same unit, from the same kernel the bake runs --
-        // which also reads the +1 plane out of the three neighbouring pages.
+        // Single-unit GPU estimate including samples across the positive faces.
         bool     kernelRan      = false;
         uint32_t kernelCells    = 0;
         uint32_t kernelVertices = 0;
     };
 
-    // What the queues think of one (unit, cascade) at this instant. "No run" and "no run
-    // AND nobody has asked for one" are different defects: the first is latency, the
-    // second is a stall, and a stored-mask bitmask shows them as the same zero.
+    // Snapshot of demand, scheduled work and bake history for one unit and LOD.
     struct UnitQueueStatus {
         bool valid = false;
 
@@ -183,8 +155,7 @@ namespace compute::svo {
         uint64_t chunksBaked   = 0;
         uint64_t chunksEvicted = 0;
 
-        // Runs the capacity sweep took. Not coordinator evictions: nothing asked for the
-        // slot, the pool was simply full.
+        // Runs removed by the vertex budget sweep, counted separately from evictOne.
         uint64_t chunksBudgetEvicted = 0;
         uint64_t chunksEmpty   = 0;
         uint64_t allocFailures = 0;
@@ -197,35 +168,25 @@ namespace compute::svo {
         uint64_t meshingDispatches = 0;
         uint64_t updateTicks       = 0;
 
-        // What one batch actually costs to ISSUE. A wave is a counts memset, one cell
-        // extract over every chunk, then one count / scan / generate over the concatenation
-        // of their cells -- so `meshLaunches` grows with the number of WAVES, and the
-        // scan's own recursion is counted rather than assumed.
+        // Counts each wave's memset and extract plus the launches reported by the mesher.
         uint64_t meshLaunches      = 0;
 
-        // Quartets actually issued, and the largest concatenation one of them covered. A
-        // batch splits into several waves when it outgrows either maxChunksPerWave or the
-        // shared arena, so waves >= dispatches always and the gap is what the caps cost.
+        // Waves issued and peak cells in one wave. Empty batches can issue no waves.
         uint64_t meshWaves         = 0;
         uint64_t meshWaveCells     = 0;
         uint64_t meshIssueMicros   = 0;
         uint64_t meshIssuePeakMicros = 0;
 
-        // GPU time the mesh pass itself took, sampled one batch late. The extract gives the
-        // device one block per chunk in a single launch and the count/scan/generate span the
-        // whole concatenated cell list, so this measures occupancy over the batch rather
-        // than the sum of n chunks meshed one at a time.
+        // Elapsed time sampled from a completed pair of CUDA events.
         uint64_t meshGpuMicros      = 0;
         uint64_t meshGpuMicrosPeak  = 0;
         uint64_t meshGpuMicrosTotal = 0;
 
-        // What the worst batch was actually made of. Without these the peak is a number with
-        // no shape, and a batch that is slow because it is BIG cannot be told from one that
-        // is slow because every chunk in it is expensive.
+        // Workload associated with the longest sampled interval.
         uint64_t meshGpuPeakChunks  = 0;
         uint64_t meshGpuPeakCells   = 0;
 
-        // Chunks the mesh loop actually launched for, i.e. those with cells to march.
+        // Chunks submitted to mesh waves.
         uint64_t meshedChunks      = 0;
 
         uint64_t updateCpuMicros     = 0;
@@ -243,36 +204,24 @@ namespace compute::svo {
         uint64_t residencyAcquires = 0;
         uint64_t residencyRefusals = 0;
 
-        // ---- what the batched residency dispatch collapsed --------------------------
-        //
-        // `residencyPagesCopied` is the frame's granted pages and `residencyDispatches` is
-        // the number of kernel launches that moved them. The ratio IS the optimisation:
-        // one launch for the whole frame instead of one cuMemcpyDtoDAsync per grant.
-        // A dispatch count that tracks the page count means something is falling through
-        // to the immediate path -- the composer, most likely.
+        // Deferred copies include the per-page fallback. Only kernel dispatches
+        // increment residencyDispatches. Provider uploads use a separate path.
         uint64_t residencyPagesCopied = 0;
         uint64_t residencyDispatches  = 0;
 
-        // Table uploads the frame issued, against the grants that dirtied them. Each pager
-        // used to flush per grant; now it is at most one per cascade touched.
+        // Explicit per-cascade flush calls made by dispatchResidencyBatch.
         uint64_t residencyTableFlushes = 0;
 
-        // Grants the window could not answer and the composer had to, which is path B and
-        // the unbaked world. These are NOT batched -- a CSG evaluation needs a stream --
-        // so in a fully baked scene this should be 0 and a number that climbs here is the
-        // per-frame CSG cost coming back.
+        // Fine-page composer attempts, including refusals.
         uint64_t residencyComposed = 0;
 
-        // Chunks that entered a Phase 4 batch. Every eviction is one half of a committed
-        // operation, so chunksEvicted <= batchedChunks is an invariant and not a tendency.
+        // Chunks admitted to the estimate batch before validation and promotion.
         uint64_t batchedChunks = 0;
 
-        // Evictions the frame proposed and Phase 3 did not carry out, because the addition
-        // they were funding could not run. Growth here is deferred work, not lost work.
+        // Paired victims withheld during admission, validation or reservation.
         uint64_t evictionsWithheld = 0;
 
-        // Meshes the pool refused, whose records were left holding the geometry they
-        // already had rather than being told the chunk is empty.
+        // Nonempty estimates without a published replacement. Keep any existing run.
         uint64_t publishesWithheld = 0;
 
         uint32_t densityNeeded   = 0;
@@ -281,8 +230,7 @@ namespace compute::svo {
         uint32_t vistaChunks   = 0;
         uint32_t feedbackChunks = 0;
 
-        // Mode A's plugs, folded into the needed set by the same want() filter as the
-        // other two ways in.
+        // Plug requests accepted by the non-adaptive demand filter.
         uint32_t plugChunks = 0;
     };
 
@@ -299,10 +247,8 @@ namespace compute::svo {
 
         CUstream stream() const { return m_stream; }
 
-        // Meshing and compaction run on a private CU_STREAM_NON_BLOCKING stream, so nothing
-        // is ordered against them by default -- not the extraction that builds the draw
-        // list, and not the fence the graphics queue waits on. This is what puts them back
-        // in the chain: `consumer` will not begin until this frame's Phase 4 has landed.
+        // Order the consumer after geometry work on the private nonblocking stream.
+        // Call before draw extraction and signaling graphics.
         void fenceInto(CUstream consumer);
 
         void setFocalPixels(float pixels) { m_focalPixels = pixels; }
@@ -361,11 +307,8 @@ namespace compute::svo {
         render::VistaRenderManager&       vistaRender()     { return m_vistaRender; }
         const render::VistaRenderManager& vistaRenderView() const { return m_vistaRender; }
 
-        // A SHARPER occupancy answer than the one the vista culls with, for diagnostics
-        // only. setVistaOccupancy binds a hull test over the whole CSG tree; this counts
-        // the individual primitives whose solid bounds reach a box. Nothing in the frame
-        // reads it -- a second oracle the traversal trusted is how two cascades come to
-        // disagree about the same volume.
+        // Diagnostic count of primitives whose solid bounds intersect a box.
+        // Rendering uses the configured Vista occupancy test.
         using AstProbeFn = std::function<uint32_t(const WorldBounds&)>;
 
         void setAstProbe(AstProbeFn fn) { m_astProbe = std::move(fn); }
@@ -375,32 +318,21 @@ namespace compute::svo {
         }
         bool hasAstProbe() const { return static_cast<bool>(m_astProbe); }
 
-        // Builds the draw list top-down from the vista's own units. Called from the render
-        // side, which is where the camera bands live; the plugs it produces are folded into
-        // the NEXT buildNeeded(), so a hole reported here is asked for rather than merely
-        // counted.
+        // Build the Vista draw list. Non-adaptive demand includes missing units
+        // from the resulting plug requests on the next buildNeeded call.
         void buildVistaRenderList(float camVoxX, float camVoxY, float camVoxZ,
                                   const float* lodMinDist, const float* lodMaxDist);
 
         void setVistaOccupancy(VistaManager::OccupancyFn fn);
 
-        // The render traversal's occupancy, in the address IT holds -- a cascade and a unit
-        // index -- rather than as a world box.
-        //
-        // setVistaOccupancy() adapts the box form for it by rebuilding the unit's bounds on
-        // every call, which is fine for a hull test and wasteful for an index whose key IS
-        // the unit. Installing this replaces that adapter. The vista keeps the box form:
-        // its own sweep walks unit COORDINATES it has not turned into indices yet.
+        // Override the traversal's box adapter with an occupancy lookup by LOD and
+        // unit index. The Vista sweep keeps the box callback.
         void setVistaUnitOccupancy(render::VistaRenderManager::UnitOccupancyFn fn);
 
-        // The GPU Compute lane's block for this stream. Shared with anything else that
-        // submits here -- the mesh cache's compaction, and the layer caches' decodes -- so
-        // their zones land on one timeline rather than three.
+        // CUDA profiler shared by work submitted to this stream.
         CudaGpuProfiler* gpuProfiler() { return &m_gpuProfiler; }
 
-        // Debug isolation. With feedback off the vista is the only thing driving the
-        // cache, which is what makes the shells' rotation invariance and their empty-space
-        // culling visible rather than merely asserted.
+        // Invalidate prior feedback on a scene reset, camera cut or feedback toggle.
         uint64_t feedbackEpoch() const { return m_feedbackEpoch; }
         void setFeedbackEnabled(bool enabled) {
             if (enabled != m_feedbackEnabled) { m_adaptive.reset(); ++m_feedbackEpoch; }
@@ -429,33 +361,25 @@ namespace compute::svo {
 
         void drain();
 
-        // Every hole the last render-list build found, cross-examined against the AST
-        // oracle, the measured-empty set, the addition queue and the bake journal. Returns
-        // the number of lines it logged.
+        // Correlate traversal holes with demand, occupancy and bake history.
         uint32_t auditHoles(uint32_t maxReported = 24) const;
 
-        // The other hole domain: the per-record draw walk, which visits everything resident
-        // rather than only what the vista named. The two counts are not the same number.
+        // Check the separate draw walk over resident records.
         void auditDrawHoles(uint32_t maxReported = 24) const;
 
         const std::unordered_map<PageKey, BakeJournalEntry>& journal() const { return m_journal; }
 
-        // The record half of the record/replay harness: this frame's needed set, both
-        // queues, and what Phase 4 actually did with each chunk it batched. Only populated
-        // while `traceHoles` is on, because the batch outcomes are accumulated there.
+        // Capture current queues and batch outcomes. Outcomes require traceHoles.
         void fillTrace(GeometryTraceFrame& out) const;
 
         // Debug-only readback. An absent unit reports missing without a fault.
         bool probeUnit(uint32_t lod, int32_t ux, int32_t uy, int32_t uz,
                        UnitDensityProbe& out);
 
-        // Read-only, cheap, and keyed the way everything else is: the unit's anchor chunk
-        // plus its cascade.
+        // Resolve diagnostic status by unit anchor and cascade.
         UnitQueueStatus queueStatusOf(uint32_t lod, int32_t ux, int32_t uy, int32_t uz) const;
 
-        // Told by the render side when the capacity sweep takes a run. The sweep lives
-        // outside this class and keeps no history of its own, so without being told, a run
-        // swept out of a full pool is indistinguishable here from one that was never baked.
+        // Record a render-side budget removal and reevaluate the coverage floor.
         void noteBudgetEviction(uint32_t macroIdx, uint32_t lod);
         const std::unordered_set<PageKey>* cameraDemand() const {
             return adaptiveTraversal() ? &m_neededSeen : nullptr;
@@ -489,10 +413,8 @@ namespace compute::svo {
             uint32_t cells    = 0;
             uint32_t vertices = 0;
 
-            // The chunk's generation WHEN THE BAKE WAS BATCHED, not when it is published.
-            // Estimate and mesh are at least a tick apart, so an edit can land in between;
-            // stamping the publish-time generation would file "measured empty" against
-            // content the estimate never saw.
+            // Retain the generation sampled for the estimate. An intervening edit
+            // must not stamp an older result with the new generation.
             uint64_t generation = 0;
             uint64_t contentRevision = 0;
 
@@ -510,17 +432,14 @@ namespace compute::svo {
 
         void collectFreeSlots();
 
-        // Sizes the pinned block that carries one batch's requests up and its two counts
-        // back. Returns false if the host memory could not be page-locked.
+        // Resize the shared pinned block. Return false on allocation failure.
         bool resizePinnedBatch(uint32_t entries);
 
         void dispatchEstimate();
 
         void finishEstimate();
 
-        // Meshes everything currently packed into the cell arena and empties it. Called once
-        // per batch in the common case, and again per wave whenever a batch's estimates do
-        // not all fit at once.
+        // Issue one packed wave. Both the cell arena and chunk limit can split a batch.
         void flushMeshWave();
 
         uint32_t cellArenaCells() const;
@@ -540,38 +459,10 @@ namespace compute::svo {
             return m_config.maxChunksPerBatch + std::min(8u, m_config.maxChunksPerBatch);
         }
 
-        // ---- THE DEFERRED RESIDENCY BATCH ---------------------------------------------
-        //
-        // Phase 3 grants residency for every chunk in the batch AND for the ten-unit halo
-        // around each of them, which at the shipping batch size is up to 704 grants in one
-        // frame. On the streamed path a grant is not a decode -- it is a 32 KiB copy out of
-        // the toroidal window and one page-table entry -- so issuing them as they are
-        // decided spends a driver launch and a table upload per grant on work the hardware
-        // finishes in microseconds.
-        //
-        // So nothing is issued during the commit loop. Grants accumulate here, GROUPED BY
-        // OPERATION AND BY CASCADE, and dispatchResidencyBatch() issues each group once:
-        //
-        //   Unpack   -- the window copy. One HtoD of the pair array, one launch of
-        //               copy_pages_batched_kernel for every cascade at once (a page is
-        //               32 KiB whatever cascade it belongs to, and both ends are absolute
-        //               device pointers, so there is nothing to split on).
-        //   Table    -- one flushTableToGPU plus one flushCoarseTableToGPU per cascade
-        //               touched, in place of one per grant. The dirty range is per cascade
-        //               and unions across the batch, so this is a pure collapse.
-        //   Compose  -- the CSG path. NOT batched: it needs a stream and it is per chunk.
-        //               Collected so it runs after the unpacks rather than interleaved,
-        //               and counted so a baked scene that starts paying for it is visible.
-        //
-        // ⚠️ ORDERING IS THE WHOLE CORRECTNESS ARGUMENT. Between a grant and the dispatch
-        // the page table names a page whose bytes are still the previous occupant's. The
-        // dispatch runs at the end of applyOperations(), on m_stream, which is the same
-        // stream Phase 4 meshes on and is ordered ahead of it -- so no consumer can observe
-        // the gap. Anything that wants to read a page SOONER than that must use the
-        // immediate makeResident() instead. Diagnostic probes only inspect current slots.
-        // THE HALO gatherResidencyNeighbourhood() ASKS FOR: the 2x2x2 corner block plus the
-        // three low faces. It sizes the batch's worst case, so it is spelled once here and
-        // the gather is asserted against it rather than the two drifting apart.
+        // The halo contains a 2x2x2 corner block and three low-face neighbors.
+        // A grant may update the host table before the window copy has run.
+        // Queue deferred copies and composition on m_stream before table publication
+        // and estimation. Provider uploads may already be queued during admission.
         static constexpr uint32_t kResidencyNeighbours = 11;
 
         struct ResidencyGrant {
@@ -599,12 +490,8 @@ namespace compute::svo {
 
 
     public:
-        // A chunk's content version. It advances every time the chunk is invalidated, and
-        // it is what stops a "baked to nothing" memo answering for content it never saw --
-        // MeshResolution::isKnownEmptyAt compares against it.
-        //
-        // Sparse on purpose: only chunks that have actually been invalidated carry an
-        // entry, and the epoch covers invalidateAll() without touching 300k of them.
+        // Sparse per-chunk and LOD invalidations share a global generation floor.
+        // An empty result is reusable only for the generation it measured.
         uint64_t generationOf(uint32_t macroIdx, uint32_t lod = 0) const {
             const auto it = m_chunkGeneration.find((uint64_t(lod) << 32) | macroIdx);
             const uint64_t own = (it == m_chunkGeneration.end()) ? 0ull : it->second;
@@ -688,9 +575,8 @@ namespace compute::svo {
 
         VirtualGeometryFrame m_frame;
 
-        // A capacity eviction of a camera dependency indicates the active
-        // coverage itself no longer fits. Regroup complete siblings at
-        // the next live level, keeping the original hardware mask intact.
+        // Reconcile the coverage floor after budget removals, persistent
+        // supply starvation or recovery. Keep the hardware mask intact.
         void reconcileMeshPressure();
         void selectFeedbackSplits();
         bool adaptiveTraversal() const {
@@ -723,14 +609,10 @@ namespace compute::svo {
         CUevent  m_estimateDone = nullptr;
         bool     m_estimateInFlight = false;
 
-        // The GPU Compute lane's zones, on THIS stream. It lives here rather than beside
-        // the frame loop because the geometry stream is the one the mesher runs on, and a
-        // zone has to open and close on the stream whose work it is measuring.
+        // Open and close each zone on the stream whose work it measures.
         CudaGpuProfiler m_gpuProfiler;
 
-        // Around the per-chunk mesh loop, so the audit has the GPU side of it and not just
-        // the CPU cost of naming the launches. Read one batch late, the way the compaction
-        // timing is: the pair this batch records has certainly not landed yet.
+        // Poll the mesh timing pair before recording the next batch.
         CUevent  m_meshBegin = nullptr;
         CUevent  m_meshEnd   = nullptr;
         CUevent  m_frameDone    = nullptr;
@@ -740,9 +622,8 @@ namespace compute::svo {
         CUdeviceptr m_dVertices = 0;
         CUdeviceptr m_dCellList = 0;
 
-        // The batched mesh pass's tables. `m_dCellCounts` is the only one the GPU writes:
-        // the extract reports how much of each slice it actually filled, and the count and
-        // generate read it back to know where each slice ends.
+        // Extraction writes m_dCellCounts. Both count and generate kernels use
+        // these limits to avoid stale cells beyond the filled portions.
         CUdeviceptr m_dBatchChunks = 0;
         CUdeviceptr m_dCellBase    = 0;
         CUdeviceptr m_dCellCounts  = 0;
@@ -753,32 +634,17 @@ namespace compute::svo {
         std::vector<McBatchChunk> m_batchChunks;
         std::vector<uint32_t>     m_cellBase;
 
-        // The batch the GPU timing about to be read belongs to. The pair is sampled one
-        // batch late, so its composition has to be carried forward to be attributed.
+        // Retain the previous batch's workload until sampling its event pair.
         uint32_t m_prevBatchChunks = 0;
         uint32_t m_prevBatchCells  = 0;
 
-        // ⚠️ PAGE-LOCKED, AND THIS IS THE WHOLE OF WHAT dispatchEstimate() COST.
-        //
-        // cuMemcpyDtoHAsync into an ordinary std::vector is not asynchronous at all: a
-        // PAGEABLE destination forces the driver to finish the copy before it returns,
-        // which means draining every operation already queued on the stream ahead of it.
-        // Measured on voxelized_rebake.scene, that drain was 23.81 ms of a 23.84 ms
-        // dispatchEstimate() -- while the kernel launches it was blamed on cost 0.007 ms
-        // for all of them together.
-        //
-        // One allocation, three views: the requests going up, and the two counts coming
-        // back. `m_batchCapacity` is what m_hostCells.size() used to answer.
+        // One pinned block holds requests, both count arrays and LOD sampling.
+        // The host must leave this storage untouched through the asynchronous estimate.
         uint8_t*        m_pinnedBatch    = nullptr;
         McChunkRequest* m_hostRequests   = nullptr;
         uint32_t*       m_hostCells      = nullptr;
         uint32_t*       m_hostVertices   = nullptr;
 
-        // The sampling table rides in the same pinned block for the same reason. It used to
-        // be uploaded from a stack array, which was harmless where it sat -- after the wait,
-        // with the stream already drained -- and is not harmless now that the estimate reads
-        // the table and the upload happens with a full stream in front of it. A PAGEABLE
-        // source makes cuMemcpyHtoDAsync synchronise the stream before it even starts.
         McLodSampling*  m_hostSampling   = nullptr;
 
         uint32_t        m_batchCapacity  = 0;
@@ -814,17 +680,14 @@ namespace compute::svo {
         // the pinned staging and the device array copy_pages_batched_kernel reads.
         std::vector<ResidencyGrant> m_residencyGrants;
 
-        // Chunks the window could not answer, held for the composer pass after the
-        // unpacks. Coordinates rather than keys, because makeResident() takes coordinates.
+        // Fine-page composition requests to process after deferred copies.
         std::vector<std::array<int32_t, 3>> m_residencyComposePending;
 
         // One bit per cascade whose page table this frame dirtied. Bit 0 is LOD0's fine
         // table; bits 1.. are the coarse cascades'.
         uint32_t m_residencyTablesDirty = 0;
 
-        // Resolved once at bring-up. Null means the deployed svo.ptx predates the kernel,
-        // which the dispatch survives by copying one page at a time -- see the note where
-        // it is resolved for why it must never be looked up by name at the call site.
+        // Optional copy kernel. Null selects stream-ordered per-page copies.
         CUfunction m_kCopyPagesBatched = nullptr;
 
         void*       m_pinnedResidencyPairs = nullptr;

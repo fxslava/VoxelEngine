@@ -31,6 +31,7 @@ public:
         bool ready = true;
         bool refreshedWhileHidden = false;
         uint64_t required = 0; // latest local sample dependency, including the positive halo
+        unsigned deferred = 0;
     };
     using Table = std::unordered_map<Key, Entry>;
     struct Counters {
@@ -265,16 +266,27 @@ public:
         if (it->second.revision != revision) it->second.dirty = true;
     }
 
-    void stage(Key key, uint64_t revision, bool ready, bool addition) {
+    void stage(Key key, uint64_t revision, bool ready, bool addition,
+               compute::svo::VirtualGeometryFrame* frame = nullptr) {
         auto& e = next_.at(key);
         if (ready) e.required = e.revision = revision;
         else {
             e.dirty = true;
             if (addition) e.ready = false;
-            else --counters_[compute::svo::pageKeyLod(key)].refreshes;
+            else {
+                --counters_[compute::svo::pageKeyLod(key)].refreshes;
+                // A cold legacy layer needs a second visit while its 8 halo
+                // owners still fit the bounded CPU cache. Sending each miss
+                // to the tail can thrash forever on a large camera sweep.
+                // Yield after four misses so a slow reader cannot monopolize
+                // the refresh slice. No new demand or slot is introduced.
+                if (frame && ++e.deferred < 4) frame->deferRefresh(key);
+                else e.deferred = 0;
+            }
         }
         if (ready) {
             e.ready = true;
+            e.deferred = 0;
             if (!addition && handoff_.count(key)) e.refreshedWhileHidden = true;
         }
     }

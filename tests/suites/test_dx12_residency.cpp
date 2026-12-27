@@ -111,6 +111,38 @@ TEST_F(Dx12Residency, PreviewAdvancesOnlyAnExistingRefreshAndPreservesTheOldestW
     EXPECT_EQ(ledger.pages().at(right).lastVisible,1u);
 }
 
+TEST_F(Dx12Residency, ColdLayerRetriesBeforeHaloEvictionAndYieldsOnPersistentMisses) {
+    // One refresh grant, enough decoded RAM for one job. Each attempt
+    // starts a read, and only the next tick can consume its owners.
+    step({left,right,farPage});
+    std::vector<NeededChunk> needed{{left,0,true},{right,1,true},{farPage,2,true}};
+    expandNeededAncestors(needed,SVO_MAX_LODS);
+    for (auto k : {left,right,farPage}) ledger.dirtyIfChanged(k,1);
+    auto cached = kInvalidPageKey;
+    auto attempt = [&](PageKey expected, bool stuck = false) {
+        ledger.plan(frame,needed,0,1);
+        ASSERT_TRUE(frame.batch().empty());
+        ASSERT_EQ(ledger.refreshes(),std::vector<PageKey>{expected});
+        ledger.apply(frame.batch(),++tick);
+        ledger.stage(expected,1,!stuck && cached == expected,false,&frame);
+        cached = expected;
+        ledger.flip();
+    };
+    for (auto k : {left,right,farPage}) {
+        attempt(k);
+        ASSERT_TRUE(ledger.needsRefresh(k));
+        attempt(k);
+        ASSERT_FALSE(ledger.needsRefresh(k));
+    }
+    EXPECT_EQ(ledger.counters(0).refreshes,3u);
+    EXPECT_EQ(ledger.counters(0).fills,3u);
+    for (auto k : {left,right}) ledger.dirtyIfChanged(k,2);
+    for (int i=0;i<4;++i) attempt(left,true);
+    attempt(right);
+    ASSERT_TRUE(ledger.needsRefresh(left));
+    ASSERT_EQ(ledger.counters(0).evictions,0u);
+}
+
 TEST_F(Dx12Residency, VistaRetainsChildrenUntilCoarserRunCatchesUp) {
     step({left,right});
     const auto parent=parentKeyOf(left);

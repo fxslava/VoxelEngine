@@ -190,6 +190,17 @@ namespace compute::svo {
                            const std::unordered_set<PageKey>* handoff = nullptr);
         const std::vector<AdditionCandidate>& refreshes() const { return m_refreshes; }
 
+        // A nonblocking source can decline a grant after matching. Preserve
+        // its original FIFO epoch on retry, never its priority or eligibility.
+        // phase1 still drops work no longer present in the camera frontier.
+        void deferRefresh(PageKey key) {
+            for (size_t i = 0; i < m_refreshGranted; ++i) {
+                if (m_refreshes[i].key != key) continue;
+                m_waiting.emplace(key, m_refreshes[i].batch);
+                return;
+            }
+        }
+
         size_t refreshGranted() const { return m_refreshGranted; }
         uint64_t epoch() const { return m_epoch; }
         PageKey progressException() const { return m_progress; }

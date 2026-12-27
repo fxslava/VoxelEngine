@@ -445,7 +445,7 @@ void VirtualGeometryManager::applyOperations(const Ops& ops) {
     for (size_t i = 0; i < count; ++i) {
         auto& job = jobs[i];
         if (job.ready && raced && job.revision != source_.revision(page(job.key))) job.ready = false;
-        residency_.stage(job.key, job.revision, job.ready, job.addition);
+        residency_.stage(job.key, job.revision, job.ready, job.addition, &plan_);
         if (!job.ready) {
             if (traceDecisions())
                 Residency::trace(job.addition ? "deferAdd" : "deferRefresh", job.key, {job.slot,0,job.revision});

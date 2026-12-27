@@ -1536,7 +1536,7 @@ namespace editor {
         }
 
         const auto& keys = editorUI.shortcuts();
-        if (keys.blocksNavigation()) cameraDrag = CameraDrag::None;
+        if (keys.blocksNavigation() || viewport.gizmoActive) cameraDrag = CameraDrag::None;
         if ((cameraDrag == CameraDrag::Look && !ImGui::IsMouseDown(ImGuiMouseButton_Right)) ||
             (cameraDrag == CameraDrag::Pan  && !ImGui::IsMouseDown(ImGuiMouseButton_Middle))) {
             cameraDrag = CameraDrag::None;
@@ -1561,7 +1561,7 @@ namespace editor {
             camera.fly(flight.right, flight.up, flight.forward, io.DeltaTime, flight.fast);
         }
 
-        if (!keys.blocksNavigation() && !keys.wheelConsumed() && viewport.hovered && io.MouseWheel != 0.0f) {
+        if (!viewport.gizmoActive && !keys.blocksNavigation() && !keys.wheelConsumed() && viewport.hovered && io.MouseWheel != 0.0f) {
             camera.adjustSpeed(io.MouseWheel);
         }
         contact.drawPanel(keys.labelFor(EditorAction::ToggleTerrainContact));

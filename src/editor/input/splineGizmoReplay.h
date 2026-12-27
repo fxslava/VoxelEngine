@@ -105,7 +105,8 @@ struct SplineGizmoReplay {
         if (t==4) {
             const auto pivot=XMVectorAdd(center,XMVectorScale(span,multi ? .5f : trial.kind==Step::Tangent ? 1.f/3 : 0));
             const auto p=project(pivot);
-            if (trial.axes) {
+            if (trial.kind==Step::Center) press=p;
+            else if (trial.axes) {
                 const auto basis=trial.local ? XMLoadFloat4x4(&rotation) : XMMatrixIdentity();
                 auto direction=XMVectorZero();
                 for (int i=0;i<3;++i)
@@ -120,6 +121,7 @@ struct SplineGizmoReplay {
                 press=viewport.splineScalarHandle(unsigned(trial.kind-Step::Width));
             }
             motion={press.x-p.x,press.y-p.y};
+            if (trial.kind==Step::Center) motion={70.f,36.f};
             LOG_INFO("[SplineGizmo] trial={} axes={} local={} start=({:.1f},{:.1f}) pivot=({:.1f},{:.1f})",
                 step.index(),trial.axes,trial.local,press.x,press.y,p.x,p.y);
         }
@@ -173,6 +175,8 @@ struct SplineGizmoReplay {
         for (int i=0;i<3;++i)
             if (!std::isfinite(components[i]) || (std::abs(components[i])>.005f)!=bool(trial.axes&(1<<i)))
                 return false;
+        // The fixed oblique view has equal positive forward components.
+        if (trial.kind==Step::Center && std::abs(components[0]+components[1]+components[2])>.005f) return false;
         if (trial.kind==Step::Snap && std::abs(std::remainder(components[0],.25f))>.001f) return false;
         if (trial.kind==Step::Stress) {
             if (std::abs(last-components[0])>.01f) ++samples;

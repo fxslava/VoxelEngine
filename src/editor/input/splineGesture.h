@@ -7,14 +7,14 @@ namespace editor {
 // the normal command registry, ImGuizmo and editor undo stack.
 struct SplineGesture {
     enum Axis { X=1, Y=2, Z=4 };
-    enum Kind { Point, Snap, Cancel, Width, Height, Roll, Tangent, Multi, Stress };
+    enum Kind { Point, Center, Snap, Cancel, Width, Height, Roll, Tangent, Multi, Stress };
     struct Trial { int axes; bool local; Kind kind = Point; };
     static constexpr Trial trials[] = {
         {X,false,Point}, {Y,false,Point}, {Z,false,Point},
         {X|Y,false,Point}, {X|Z,false,Point}, {Y|Z,false,Point},
         {X,true,Point}, {Y,true,Point}, {Z,true,Point},
         {X|Y,true,Point}, {X|Z,true,Point}, {Y|Z,true,Point},
-        {X,false,Snap}, {Y,true,Cancel},
+        {X|Y|Z,false,Center}, {X,false,Snap}, {Y,true,Cancel},
         {0,false,Width}, {0,false,Height}, {0,false,Roll},
         {X,true,Tangent}, {X|Z,false,Multi}, {X,false,Stress}
     };

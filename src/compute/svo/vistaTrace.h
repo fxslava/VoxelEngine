@@ -1,0 +1,37 @@
+#pragma once
+#include "compute/svo/virtualGeometryFrame.h"
+#include "compute/svo/wave41Trace.h"
+
+namespace compute::svo {
+// Decision rows share the page stream's clock. Rank is zero-based in
+// each queue. The upper word is the closed epoch, the lower bytes encode
+// priority, requested level, effective level, then grant/progress bits.
+inline void traceVistaPlan(const VirtualGeometryFrame& plan, unsigned anchorMask=UINT32_MAX) {
+    if (!traceDecisions()) return;
+    unsigned admissions=0;
+    for (const auto& op : plan.batch()) admissions+=!op.refresh;
+    tracePage("vistaPlan",{},unsigned(plan.stats().bound),plan.epoch());
+    const auto unit = [&](PageKey k) {
+        const auto l=pageKeyLod(k);
+        const auto shift=anchorMask!=UINT32_MAX && (anchorMask & (1u<<l)) ? l : 0u;
+        return VoxelChunkKey{l,pageKeyX(k)>>shift,pageKeyY(k)>>shift,pageKeyZ(k)>>shift};
+    };
+    const auto record = [&](const auto& queue, size_t count, const char* name) {
+        unsigned rank=0;
+        for (const auto& c : queue) {
+            const auto& d=c.demand;
+            const auto k=unit(c.key);
+            const auto bits=(c.batch<<32) | (uint64_t(d.priority)<<24) |
+                (d.target<<16) | (d.effective<<8) | (plan.progressException()==c.key ? 2u : 0u) |
+                unsigned(rank<count);
+            tracePage(name,k,rank++,bits);
+            if (d.priority<255) tracePage("vistaOwner",k,d.effective,d.owner);
+        }
+    };
+    record(plan.additions(),admissions,"vistaAdd");
+    record(plan.refreshes(),plan.refreshGranted(),"vistaRefresh");
+    for (const auto& op : plan.batch()) if (op.evicts())
+        tracePage("vistaReplace",unit(op.evictKey),op.slot,op.addKey);
+}
+}
+

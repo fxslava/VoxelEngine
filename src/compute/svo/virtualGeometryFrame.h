@@ -50,6 +50,7 @@ namespace compute::svo {
         PageKey  key              = kInvalidPageKey;
         uint32_t slot             = kInvalidGeometrySlot;
         uint64_t lastVisibleFrame = 0;
+        unsigned retention = 255;
     };
 
     // Unused supply can temporarily retain a recently selected leaf. Never
@@ -63,6 +64,7 @@ namespace compute::svo {
         uint32_t slot             = kInvalidGeometrySlot;
         uint64_t lastVisibleFrame = 0;
         uint32_t residentChildren = 0;
+        unsigned retention = 255;
     };
 
     struct GeometryOperation {

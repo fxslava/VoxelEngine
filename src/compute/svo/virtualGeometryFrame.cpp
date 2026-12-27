@@ -18,23 +18,24 @@ namespace compute::svo {
     void expandNeededAncestors(std::vector<NeededChunk>& needed, uint32_t maxLod) {
         if (maxLod == 0) return;
 
-        struct Entry { float distSq; bool guaranteed; };
+        struct Entry { float distSq; bool guaranteed; VistaDemand demand; };
         std::unordered_map<PageKey, Entry> nearest;
         nearest.reserve(needed.size() * 2);
 
         // A guarantee propagates UP. An ancestor of a guaranteed chunk is what the puller
         // reads while the chunk itself is still baking, so demoting it would make the
         // guarantee depend on the very arrival it is supposed to cover for.
-        const auto note = [&nearest](PageKey key, float distSq, bool guaranteed) {
+        const auto note = [&nearest](PageKey key, float distSq, bool guaranteed, VistaDemand demand) {
             auto it = nearest.find(key);
-            if (it == nearest.end()) { nearest.emplace(key, Entry{ distSq, guaranteed }); return; }
+            if (it == nearest.end()) { nearest.emplace(key, Entry{ distSq, guaranteed, demand }); return; }
+            it->second.demand = stronger(it->second.demand, demand);
             it->second.distSq     = std::min(it->second.distSq, distSq);
             it->second.guaranteed = it->second.guaranteed || guaranteed;
         };
 
         for (const NeededChunk& chunk : needed) {
             if (chunk.key == kInvalidPageKey) continue;
-            note(chunk.key, chunk.distSq, chunk.guaranteed);
+            note(chunk.key, chunk.distSq, chunk.guaranteed, chunk.demand);
         }
 
         for (const NeededChunk& chunk : needed) {
@@ -43,24 +44,22 @@ namespace compute::svo {
             PageKey key = chunk.key;
             while (pageKeyLod(key) + 1u < maxLod) {
                 key = parentKeyOf(key);
-                note(key, chunk.distSq, chunk.guaranteed);
+                note(key, chunk.distSq, chunk.guaranteed, chunk.demand);
             }
         }
 
         needed.clear();
         needed.reserve(nearest.size());
         for (const auto& entry : nearest) {
-            needed.push_back({ entry.first, entry.second.distSq, entry.second.guaranteed });
+            needed.push_back({ entry.first, entry.second.distSq, entry.second.guaranteed, entry.second.demand });
         }
     }
 
     void sortAdditionQueue(std::vector<AdditionCandidate>& queue) {
         std::sort(queue.begin(), queue.end(),
                   [](const AdditionCandidate& a, const AdditionCandidate& b) {
-                      // Cascade first, ALWAYS. The coarse-to-fine order is what keeps an
-                      // ancestor ahead of its children, and a priority that could reorder
-                      // across cascades would trade a guaranteed baseline for a broken
-                      // pyramid.
+                      if (a.demand.priority != b.demand.priority)
+                          return a.demand.priority < b.demand.priority;
                       const uint32_t la = pageKeyLod(a.key);
                       const uint32_t lb = pageKeyLod(b.key);
                       if (la != lb) return la > lb;
@@ -77,9 +76,8 @@ namespace compute::svo {
     void sortEvictionQueue(std::vector<EvictionCandidate>& queue) {
         std::sort(queue.begin(), queue.end(),
                   [](const EvictionCandidate& a, const EvictionCandidate& b) {
-                      const uint32_t la = pageKeyLod(a.key);
-                      const uint32_t lb = pageKeyLod(b.key);
-                      if (la != lb) return la < lb;
+                      // Only independent leaves reach this comparator.
+                      if (a.retention != b.retention) return a.retention > b.retention;
                       if (a.lastVisibleFrame != b.lastVisibleFrame)
                           return a.lastVisibleFrame < b.lastVisibleFrame;
                       return a.key < b.key;
@@ -94,7 +92,7 @@ namespace compute::svo {
         for (const NeededChunk& chunk : needed) {
             if (chunk.key == kInvalidPageKey) continue;
             if (ledger.isResident(chunk.key)) continue;
-            out.push_back({chunk.key, chunk.distSq, chunk.guaranteed});
+            out.push_back({chunk.key, chunk.distSq, chunk.guaranteed, false, chunk.demand});
         }
 
         sortAdditionQueue(out);
@@ -110,7 +108,7 @@ namespace compute::svo {
             if (page.key == kInvalidPageKey) continue;
             if (page.residentChildren != 0) continue;
             if (needed.count(page.key) != 0) continue;
-            out.push_back({page.key, page.slot, page.lastVisibleFrame});
+            out.push_back({page.key, page.slot, page.lastVisibleFrame, page.retention});
         }
 
         sortEvictionQueue(out);
@@ -158,6 +156,7 @@ namespace compute::svo {
             if (out.size() == meshBudget) break;
             GeometryOperation op;
             op.addKey = addition.key;
+            op.demand = addition.demand;
             if (free < freeSlots.size()) {
                 op.slot = freeSlots[free++];
             } else if (victim < evictions.size()) {
@@ -195,9 +194,9 @@ namespace compute::svo {
         for (const NeededChunk& chunk : needed) {
             if (chunk.key == kInvalidPageKey || !m_needed.insert(chunk.key).second) continue;
             if (ledger.needsRefresh(chunk.key))
-                m_refreshes.push_back({chunk.key, chunk.distSq, chunk.guaranteed, true});
+                m_refreshes.push_back({chunk.key, chunk.distSq, chunk.guaranteed, true, chunk.demand});
             else if (!ledger.isResident(chunk.key))
-                m_additions.push_back({chunk.key, chunk.distSq, chunk.guaranteed});
+                m_additions.push_back({chunk.key, chunk.distSq, chunk.guaranteed, false, chunk.demand});
         }
         sortAdditionQueue(m_additions);
         // Each candidate already has coverage. Refresh near families first.

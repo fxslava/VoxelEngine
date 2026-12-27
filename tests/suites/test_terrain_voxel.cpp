@@ -42,6 +42,72 @@ struct VirtualVoxelStroke : testing::Test {
     };
 };
 
+TEST_F(VirtualVoxelStroke, LayerOverridesReorderAndHideWithoutJournalWrites) {
+    store.close();
+    auto edits=std::make_shared<VoxelDataProvider>();
+    ASSERT_TRUE(edits->open(dir,2,1));
+    ASSERT_TRUE(edits->bindGrid(grid));
+    auto& atlas=edits->terrain();
+    auto tx=atlas.begin();
+    ASSERT_TRUE(tx);
+    const VoxelChunkKey k{0,0,0,0};
+    TerrainPage p{{2,k,0,0,TerrainKind::Voxel,TerrainOp::Masked},std::vector<uint8_t>(2*count)};
+    p.bytes[count]=255;
+    p.bytes[0]=71;
+    ASSERT_TRUE(tx->put(p));
+    p.desc.layer=3;
+    p.desc.order=1;
+    p.bytes[0]=153;
+    ASSERT_TRUE(tx->put(p));
+    ASSERT_TRUE(tx->commit());
+    const auto rev=atlas.revision(k);
+    const auto stats=atlas.stats();
+    auto rows=atlas.layerList();
+    ASSERT_EQ(rows.size(),2u);
+    EXPECT_EQ(rows[0].id,3u);
+    EXPECT_EQ(rows[0].pages,1u);
+    EXPECT_EQ(rows[0].payloadBytes,65536u);
+    TerrainLayerSettings props;
+    props.name="Cut";
+    props.baked=true;
+    props.order=-1;
+    ASSERT_TRUE(atlas.configureLayer(3,props));
+    EXPECT_GT(atlas.revision(k),rev);
+    EXPECT_EQ(atlas.revision({0,1,1,1}),0u);
+    EXPECT_EQ(atlas.stats().writes,stats.writes);
+    EXPECT_EQ(atlas.stats().reads,stats.reads);
+    TerrainStack stack;
+    ASSERT_EQ(atlas.read(k,stack,true),VoxelRead::Ready);
+    ASSERT_EQ(stack.size(),2u);
+    EXPECT_EQ(stack.front()->bytes[0],153);
+    EXPECT_EQ(stack.back()->bytes[0],71);
+    props.visible=false;
+    props.locked=true;
+    ASSERT_TRUE(atlas.configureLayer(3,props));
+    nlohmann::json document={{"voxelLayerSettings",editor::captureLayerSettings(edits)}};
+    ASSERT_TRUE(edits->close());
+    ASSERT_TRUE(edits->open(dir,2,1));
+    ASSERT_TRUE(edits->bindGrid(grid));
+    ASSERT_TRUE(editor::loadLayerSettings(edits,document));
+    ASSERT_EQ(atlas.read(k,stack,true),VoxelRead::Ready);
+    ASSERT_EQ(stack.size(),1u);
+    EXPECT_EQ(stack.front()->bytes[0],71);
+    props=atlas.layerSettings(3);
+    EXPECT_EQ(props.name,"Cut");
+    EXPECT_TRUE(props.baked && props.locked && !props.visible);
+    EXPECT_EQ(props.order,-1);
+    props.visible=true;
+    ASSERT_TRUE(atlas.configureLayer(3,props));
+    tx=atlas.begin();
+    ASSERT_TRUE(tx);
+    EXPECT_FALSE(tx->put(p));
+    tx.reset();
+    EXPECT_EQ(atlas.generation(),1u);
+    ASSERT_TRUE(edits->close());
+    std::error_code ec;
+    std::filesystem::remove(dir/"edits.vxd",ec);
+}
+
 TEST_F(VirtualVoxelStroke, SparseBakePublishesOnlyChangedBytesAndPairsHistory) {
     // One unchanged neighbor, plus a changed child and all ten ancestors.
     store.close();

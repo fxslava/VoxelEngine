@@ -98,7 +98,11 @@ if ($env:ISOLITH_SPLINE_INPUTS) {
         @('@echo off','cd /d "%~dp0" || exit /b 1',('call "Portable\'+$entry+'.cmd" %*'),'exit /b %errorlevel%') |
             Set-Content "$root/$entry.cmd" -Encoding ascii
     }
-    foreach ($entry in 'Modeling.md','Architecture.md','Compare.html','comparison') {
+    foreach ($entry in 'LaunchSplineGallery','DiagnoseSplineGallery') {
+        @('@echo off','cd /d "%~dp0" || exit /b 1',('call "DX12\'+$entry+'.cmd" %*'),'exit /b %errorlevel%') |
+            Set-Content "$root/${entry}DX12.cmd" -Encoding ascii
+    }
+    foreach ($entry in 'Modeling.md','Architecture.md','CrashReport.md','Compare.html','comparison') {
         Copy-Item "$root/Portable/$entry" "$root/$entry" -Recurse
     }
 }

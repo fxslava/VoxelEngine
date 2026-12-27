@@ -1,4 +1,5 @@
 #include "compute/svo/coarsePager.h"
+#include "compute/svo/cudaTransferTrace.h"
 #include "compute/streaming/windowLayerSource.h"
 
 #include "compute/streaming/packetContainer.h"
@@ -247,7 +248,7 @@ namespace compute::svo {
         case BatchedCoarseResidency::Invalid: return CoarseResidency::Invalid;
         case BatchedCoarseResidency::ArenaFull: return CoarseResidency::ArenaFull;
         case BatchedCoarseResidency::Deferred:
-            CUDA_CHECK(cuMemcpyDtoDAsync(copy.dst, copy.src, kCoarsePageBytes, stream));
+            CUDA_CHECK(traffic::d2d(traffic::Density, 401, copy.dst, copy.src, kCoarsePageBytes, stream));
             m_toroidal->releaseRead(stream);
             break;
         case BatchedCoarseResidency::Uploaded: break;

@@ -1,4 +1,5 @@
 #include "compute/streaming/streamingManager.h"
+#include "compute/svo/cudaTransferTrace.h"
 #include "compute/streaming/stagingRing.h"
 #include "compute/streaming/windowLayerSource.h"
 
@@ -214,7 +215,7 @@ namespace compute::streaming {
         m_store.reset();
 
         if (m_cuda && m_cuda->isAvailable() && m_stream) {
-            CUDA_CHECK(cuStreamSynchronize(m_stream));
+            CUDA_CHECK(traffic::streamSync(traffic::Staging, 1501, m_stream));
         }
 
         for (StagingRing::Region& region : m_staging.live) {
@@ -256,7 +257,7 @@ namespace compute::streaming {
         if (!m_stream || !consumer || consumer == m_stream) return;
 
         CUDA_CHECK(cuEventRecord(m_fence, m_stream));
-        CUDA_CHECK(cuStreamWaitEvent(consumer, m_fence, 0));
+        CUDA_CHECK(traffic::wait(traffic::Staging, 1502, consumer, m_fence, 0));
     }
 
     void StreamingManager::invalidate() {
@@ -462,7 +463,7 @@ namespace compute::streaming {
         while (!m_staging.live.empty()) {
             StagingRing::Region& oldest = m_staging.live.front();
 
-            if (cuEventQuery(oldest.done) != CUDA_SUCCESS) return;
+            if (traffic::poll(traffic::Staging, 1503, oldest.done) != CUDA_SUCCESS) return;
 
             m_staging.pool.push_back(oldest.done);
             m_staging.live.pop_front();

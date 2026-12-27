@@ -1,4 +1,5 @@
 #include "compute/svo/gpuBitstreamCache.h"
+#include "compute/svo/cudaTransferTrace.h"
 
 #include "compute/svo/sectorSpace.h"   // sectorKeyIndex, for the debug snapshot only
 #include "core/logger.h"
@@ -59,7 +60,7 @@ namespace compute::svo {
     }
 
     void GpuBitstreamCache::destroy() {
-        if (m_lastStream && m_fence) CUDA_CHECK(cuEventSynchronize(m_fence));
+        if (m_lastStream && m_fence) CUDA_CHECK(traffic::eventSync(traffic::Staging, 1101, m_fence));
         m_lastStream = nullptr;
 
         if (m_compaction.done) { cuEventDestroy(m_compaction.done); m_compaction.done = nullptr; }
@@ -97,7 +98,7 @@ namespace compute::svo {
 
     void GpuBitstreamCache::waitForAccess(CUstream stream) {
         if (m_lastStream && m_lastStream != stream) {
-            CUDA_CHECK(cuStreamWaitEvent(stream, m_fence, 0));
+            CUDA_CHECK(traffic::wait(traffic::Staging, 1102, stream, m_fence, 0));
             ++m_stats.crossStreamFences;
         }
     }
@@ -190,7 +191,7 @@ namespace compute::svo {
 
         const CUdeviceptr dst = m_base + offset;
         waitForAccess(stream);
-        CUDA_CHECK(cuMemcpyHtoDAsync(dst, src, bytes, stream));
+        CUDA_CHECK(traffic::h2d(traffic::Staging, 1103, dst, src, bytes, stream));
         CUDA_CHECK(cuEventRecord(m_fence, stream));
         m_lastStream = stream;
 
@@ -468,7 +469,7 @@ namespace compute::svo {
             m_order.push_back(record);
 
             if (m_compaction.entries == 0) waitForAccess(stream);
-            CUDA_CHECK(cuMemcpyDtoDAsync(m_base + offset, m_base + from.offset, from.bytes,
+            CUDA_CHECK(traffic::d2d(traffic::Staging, 1104, m_base + offset, m_base + from.offset, from.bytes,
                                          stream));
 
             SectorEntry moved = from;
@@ -497,7 +498,7 @@ namespace compute::svo {
         if (!m_compaction.inFlight) return false;
 
         // Poll completion before publishing the new offsets.
-        if (cuEventQuery(m_compaction.done) != CUDA_SUCCESS) return false;
+        if (traffic::poll(traffic::Staging, 1105, m_compaction.done) != CUDA_SUCCESS) return false;
 
         m_front = 1 - m_front;
         m_indirect[1 - m_front] = m_indirect[m_front];

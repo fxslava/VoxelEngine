@@ -1,4 +1,5 @@
 #include "compute/svo/densityPager.h"
+#include "compute/svo/cudaTransferTrace.h"
 #include "compute/streaming/windowLayerSource.h"
 #include "compute/svo/voxelLayer.h"
 #include "core/profiler.h"
@@ -500,7 +501,7 @@ ResidencyStatus DensityPager::makeResidentStreamed(int32_t cx, int32_t cy, int32
 
     // The copy overwrites the full page. Release the window read in stream order.
     const CUdeviceptr page0 = m_svo->getVoxelPool(0) + (size_t)slot * SVO_PAGE_VOXELS;
-    CUDA_CHECK(cuMemcpyDtoDAsync(page0, source, SVO_PAGE_VOXELS, stream));
+    CUDA_CHECK(traffic::d2d(traffic::Density, 501, page0, source, SVO_PAGE_VOXELS, stream));
     m_toroidal->releaseRead(stream);
 
     const bool announceNow = purpose == ResidencyPurpose::Requested;
@@ -618,7 +619,7 @@ void DensityPager::regenerateMipsBatch(const uint32_t* pageIndices, uint32_t cou
         m_mipParams.push_back(RockChunkParams{ 0u, 0u, 0u, 0u, pageIndices[i], 0u });
     }
 
-    CUDA_CHECK(cuMemcpyHtoDAsync(m_dMipChunk, m_mipParams.data(),
+    CUDA_CHECK(traffic::h2d(traffic::Density, 502, m_dMipChunk, m_mipParams.data(),
                                  sizeof(RockChunkParams) * count, stream));
 
     m_cuda->launchKernel("shaders/svo.ptx|generate_brick_mip_kernel",

@@ -238,7 +238,8 @@ namespace {
             }
 #ifdef VOXEL_DX12_ONLY
             const std::wstring_view flag = argv[i];
-            if (flag == L"--debug-layer") continue;
+            if (flag == L"--debug-layer" || flag == L"--gpu-validation" || flag == L"--dred") continue;
+            if (flag == L"--exercise-device-removal") { options.exerciseDeviceRemoval = true; continue; }
             if (flag == L"--exercise-authoring") { options.exerciseAuthoring = true; continue; }
             if (flag == L"--exercise-edits") { options.exerciseEdits = true; continue; }
             if (flag != L"--no-feedback" && flag != L"--switch-scene" && flag != L"--scene" && flag != L"--headless" && flag != L"--headless-size" &&
@@ -411,6 +412,8 @@ int editor::runNativeEditor(Microsoft::WRL::ComPtr<ID3D12InfoQueue>* debugQueue)
     if (options.startupScene.empty()) options.startupScene = "assets/scenes/Foundry.scene";
     if (renderer::isPageFeedbackMode(options.viewMode))
         throw std::invalid_argument("PageID feedback views require the CUDA editor");
+    if (options.exerciseDeviceRemoval && (!options.headless || options.exitAfterFrame < 65))
+        throw std::invalid_argument("--exercise-device-removal requires --exit-after-frame 65 or later");
     if (options.exerciseEdits && (!options.headless || options.exitAfterFrame < 125))
         throw std::invalid_argument("--exercise-edits requires --exit-after-frame 125 or later");
     if (!options.headlessWidth || !options.headlessHeight ||
@@ -463,21 +466,38 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     }
     const HRESULT reason = app.nativeDevice()->GetDeviceRemovedReason();
     if (FAILED(reason)) {
-        LOG_ERROR("Device removed: {:#x}", unsigned(reason));
+        LOG_ERROR("Device removed: {:#x} scene={} debug={}", unsigned(reason),
+                  options.startupScene, debugQueue != nullptr);
         result = 1;
         Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedData> dred;
         if (SUCCEEDED(app.nativeDevice()->QueryInterface(IID_PPV_ARGS(&dred)))) {
             D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs{};
-            if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&breadcrumbs))) {
+            const auto hr = dred->GetAutoBreadcrumbsOutput(&breadcrumbs);
+            LOG_ERROR("DRED breadcrumbs hr={:#x} lists={}", unsigned(hr),
+                      breadcrumbs.pHeadAutoBreadcrumbNode != nullptr);
+            if (SUCCEEDED(hr)) {
                 for (auto* p = breadcrumbs.pHeadAutoBreadcrumbNode; p; p = p->pNext) {
+                    if (!p->pLastBreadcrumbValue) continue;
                     const auto n = *p->pLastBreadcrumbValue;
-                    if (n < p->BreadcrumbCount)
-                        LOG_ERROR("Incomplete list {} of {} next op {}",n,p->BreadcrumbCount,unsigned(p->pCommandHistory[n]));
+                    if (n >= p->BreadcrumbCount) continue;
+                    LOG_ERROR("Incomplete queue={} list={} completed={}/{} next op={}",
+                              p->pCommandQueueDebugNameA ? p->pCommandQueueDebugNameA : "?",
+                              p->pCommandListDebugNameA ? p->pCommandListDebugNameA : "?",
+                              n,p->BreadcrumbCount,p->pCommandHistory ? int(p->pCommandHistory[n]) : -1);
                 }
             }
             D3D12_DRED_PAGE_FAULT_OUTPUT fault{};
-            if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&fault)))
-                LOG_ERROR("Fault address {:#x}",fault.PageFaultVA);
+            const auto faultResult = dred->GetPageFaultAllocationOutput(&fault);
+            LOG_ERROR("DRED page fault hr={:#x} address={:#x}", unsigned(faultResult),fault.PageFaultVA);
+            if (SUCCEEDED(faultResult)) {
+                auto allocations=[](const char* state, const D3D12_DRED_ALLOCATION_NODE* node) {
+                    for (; node; node=node->pNext)
+                        LOG_ERROR("DRED {} type={} name={}",state,unsigned(node->AllocationType),
+                                  node->ObjectNameA ? node->ObjectNameA : "?");
+                };
+                allocations("live",fault.pHeadExistingAllocationNode);
+                allocations("released",fault.pHeadRecentFreedAllocationNode);
+            }
         }
     }
     if (diagnostics) diagnostics->UnregisterMessageCallback(cookie);

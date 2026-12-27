@@ -32,6 +32,7 @@ namespace editor {
     struct EditorRunOptions {
         uint64_t exitAfterFrame = 0;
 #ifdef VOXEL_DX12_ONLY
+        bool exerciseDeviceRemoval = false;
         bool exerciseEdits = false;
         bool exerciseAuthoring = false;
 #endif

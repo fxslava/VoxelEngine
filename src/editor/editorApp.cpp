@@ -8,6 +8,7 @@
 #include "editor/sceneEdits.h"
 #ifdef VOXEL_DX12_ONLY
 #include "dxcompute/terrainSampler.h"
+#include "rhi/dxHelper.h"
 #endif
 
 #include "core/debugRegistry.h"
@@ -2102,6 +2103,16 @@ namespace editor {
                 break;
             }
 
+#ifdef VOXEL_DX12_ONLY
+            // Test only this application's D3D device. No adapter reset or TDR.
+            if (runOptions.exerciseDeviceRemoval && frameCount==64) {
+                Microsoft::WRL::ComPtr<ID3D12Device5> testDevice;
+                DX_CHECK(nativeDevice()->QueryInterface(IID_PPV_ARGS(&testDevice)));
+                LOG_INFO("[DeviceTest] Removing editor device after frame {}",frameCount);
+                testDevice->RemoveDevice();
+                break;
+            }
+#endif
             if (runOptions.exerciseSplines && frameCount>=50 && frameCount<=66)
                 LOG_INFO("[SplineReplay] frame={} input_to_render_return_us={}",frameCount,clockUs()-inputUs);
 

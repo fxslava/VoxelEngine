@@ -86,6 +86,9 @@ struct SplineGizmoReplay {
         const auto span=XMVector3TransformNormal(XMLoadFloat3(&initial.points[1].tangent),matrix);
         if (step.frame<Step::begin) {
             const int t=step.frame-Step::setup;
+            // The object gizmo owns shortcuts while hovered. Park away
+            // from its pivot until P has entered spline editing.
+            if (t<=4) return {origin.x+size.x*.21f,origin.y+size.y*.68f};
             // Shift-click the first span, then undo, redo and undo the split.
             return project(t>=8 && t<=12 ? XMVectorSubtract(center,XMVectorScale(span,.5f)) : center);
         }
@@ -133,6 +136,7 @@ struct SplineGizmoReplay {
         if (!path) return false;
         if (step.frame<Step::begin) {
             const int t=step.frame-Step::setup;
+            if (t>=4 && !editing) return false;
             if (t==12 || t==18) return path->points.size()==4 && history.depth()==depth+1;
             if (t==16 || t==22) return path->points.size()==3 && history.depth()==depth;
             return true;
@@ -165,7 +169,7 @@ struct SplineGizmoReplay {
         auto d=XMVector3TransformNormal(endpoint ? tangent : shift,XMLoadFloat4x4(&transform));
         if (trial.local) d=XMVector3TransformNormal(d,XMMatrixTranspose(XMLoadFloat4x4(&rotation)));
         const float components[]={XMVectorGetX(d),XMVectorGetY(d),XMVectorGetZ(d)};
-        if (t==r-1) LOG_INFO("[SplineGizmo] delta=({:.4f},{:.4f},{:.4f})",components[0],components[1],components[2]);
+        if (t==8 || t==r-1) LOG_INFO("[SplineGizmo] delta=({:.4f},{:.4f},{:.4f})",components[0],components[1],components[2]);
         for (int i=0;i<3;++i)
             if (!std::isfinite(components[i]) || (std::abs(components[i])>.005f)!=bool(trial.axes&(1<<i)))
                 return false;

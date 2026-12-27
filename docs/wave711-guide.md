@@ -2,6 +2,14 @@
 
 Extract the evaluation build into a writable folder. Keep each scene beside its matching layers folder and material field. Use **LaunchSplineGallery.cmd** to inspect the examples and **LaunchMountain.cmd** for an unmodified starting point. Use **Save As** before editing a reference scene.
 
+## Explore the gallery
+
+**LaunchSplineGallery.cmd** opens the completed Mountain site. From left to right, the openings are the baked and sculpted **West adit**, **Vault** arch, **Switchback** tunnel, hollow **Aqueduct** and **Karst** cave. The **Causeway** carries an additive deck and subtractive drainage ribbon. Follow **Spillway** down the right slope. Select a child named **/ Path** in World Outliner and press **P**. For the hollow section, edit **Outer casing** or **Clear opening** under **Section / Hollow portal**.
+
+**LaunchMountainCaves.cmd** opens the previous Mountain chamber with its editable formations. **LaunchLongRun.cmd** loads a winding cutter with 161 points spanning 1,600 m along X. In **Compare.html**, drag the divider to compare backends, or choose a before and after view from the menu. **ReplaySplineGallery.cmd** samples density and visits each tunnel. **ReplayLongRun.cmd** moves the middle knot 20 times. Each replay writes local captures.
+
+The capsule icon shows **On** for ready coverage, **Wait** while travel is guarded, **Off** for free flight and **N/A** for unavailable coverage. Right-click it for details. Fresh interactive profiles enable collision. The setting persists across launches. A move or deletion can enclose the camera in solid rock. In that case switch collision off, move to clear space, then enable it again.
+
 ## Draw a road
 
 1. Aim down at the hillside. Exit Sculpt and deselect any spline. Click the curved two-dot icon next to **Move** or focus the viewport and press **P**.
@@ -60,7 +68,7 @@ Press **F6** or use the collision icon and check **Terrain Capsule** before ente
 Run the editor for either backend with a fixed view and an empty section of air 20 m ahead. The example uses Mountain. Point the scene argument at the extracted scene file. Keep the output directory separate for each backend.
 
 ```text
---no-splash --scene Mountain.scene --headless-camera 92 181 -295 --headless-pitch 0 --headless-size 1280 720 --exercise-splines --capture-dir captures
+--no-splash --scene assets/scenes/MountainVirtual.scene --headless-camera 92 185 -344 --headless-pitch 0 --headless-size 1280 720 --exercise-splines --capture-dir captures
 ```
 
 This opt-in run uses the default bindings and sends events to the editor's ImGui queue. It places three points, drags the middle point, checks undo and redo, closes the loop, reverses direction, reopens it, deletes a point and restores it. It finishes after 135 frames without saving the scene. Check the log for **[SplineReplay] PASS** and inspect the scene and UI captures at frames 45, 60, 85, 96, 125 and 135. The logged times measure input injection to renderer return. Display latency requires separate measurement.

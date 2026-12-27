@@ -73,6 +73,10 @@ foreach($name in 'Portable','DX12'){
             $receipt.sha256[$file]=(Get-FileHash "$pkg/$file").Hash
         }
     }
+    if ($env:ISOLITH_SPLINE_INPUTS) {
+        if (!$Section) {throw 'Provide the Mountain caves section for spline review'}
+        & "$PSScriptRoot/package_splines.ps1" -Package $pkg -Inputs $env:ISOLITH_SPLINE_INPUTS -Receipt $receipt
+    }
     $receipt['wave']=6
     $receipt | ConvertTo-Json -Depth 6 | Set-Content "$pkg/config/wave6.json"
     Move-Item -LiteralPath "$pkg/config/wave4.json" -Destination "$root/$name-build-inputs.json"
@@ -88,6 +92,15 @@ foreach($entry in 'LaunchMountain','LaunchMountainDX12'){
 if($Section){
     @('@echo off','cd /d "%~dp0" || exit /b 1','call "Portable\LaunchCut.cmd" %*','exit /b %errorlevel%') |
         Set-Content "$root/LaunchCut.cmd" -Encoding ascii
+}
+if ($env:ISOLITH_SPLINE_INPUTS) {
+    foreach ($entry in 'LaunchSplineGallery','LaunchMountainCaves','LaunchLongRun') {
+        @('@echo off','cd /d "%~dp0" || exit /b 1',('call "Portable\'+$entry+'.cmd" %*'),'exit /b %errorlevel%') |
+            Set-Content "$root/$entry.cmd" -Encoding ascii
+    }
+    foreach ($entry in 'Modeling.md','Architecture.md','Compare.html','comparison') {
+        Copy-Item "$root/Portable/$entry" "$root/$entry" -Recurse
+    }
 }
 Copy-Item "$PSScriptRoot/validate_wave6.ps1" "$root/Validate.ps1"
 @('@echo off','cd /d "%~dp0" || exit /b 1','pwsh -NoProfile -File "%~dp0Validate.ps1"','exit /b %errorlevel%') |

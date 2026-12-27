@@ -1,5 +1,6 @@
 #include "compute/svo/wave41Trace.h"
 #include "compute/svo/svoManager.h"
+#include "compute/svo/cudaTransferTrace.h"
 #include "compute/memory/unifiedPagePool.h"
 #include "compute/svo/coarsePageSpace.h"
 #include "compute/svo/meshBuilder.h"
@@ -189,7 +190,7 @@ namespace compute::svo {
 
         const size_t offsetBytes = m_dirtyBegin[back] * sizeof(uint32_t);
         const size_t spanBytes   = (m_dirtyEnd[back] - m_dirtyBegin[back]) * sizeof(uint32_t);
-        CUDA_CHECK(cuMemcpyHtoDAsync(m_devicePageTable[back] + offsetBytes,
+        CUDA_CHECK(traffic::h2d(traffic::Table, 301, m_devicePageTable[back] + offsetBytes,
                                      m_hostPageTable + m_dirtyBegin[back], spanBytes, stream));
 
         m_dirtyBegin[back] = SIZE_MAX;
@@ -585,7 +586,7 @@ namespace compute::svo {
                 }
             }
 
-            CUDA_CHECK(cuMemcpyHtoDAsync(m_dParentChain[base], chain,
+            CUDA_CHECK(traffic::h2d(traffic::Table, 302, m_dParentChain[base], chain,
                                          sizeof(ParentGpu) * count, stream));
         }
     }
@@ -650,7 +651,7 @@ namespace compute::svo {
         const size_t first     = m_coarseDirtyBegin[lod][back];
         const size_t offsetBytes = first * sizeof(uint32_t);
         const size_t spanBytes   = (m_coarseDirtyEnd[lod][back] - first) * sizeof(uint32_t);
-        CUDA_CHECK(cuMemcpyHtoDAsync(m_coarseDeviceTable[lod][back] + offsetBytes,
+        CUDA_CHECK(traffic::h2d(traffic::Table, 303, m_coarseDeviceTable[lod][back] + offsetBytes,
                                      m_coarseHostTable[lod] + first,
                                      spanBytes, stream));
 

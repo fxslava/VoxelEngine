@@ -1,4 +1,5 @@
 #include "compute/svo/voxelLayerCache.h"
+#include "compute/svo/cudaTransferTrace.h"
 #include "core/profiler.h"
 
 #include "compute/streaming/packetContainer.h"
@@ -94,21 +95,21 @@ namespace compute::svo {
         if (!m_readsDone || !reader) return;
         // A later reader can run concurrently. Its release includes the
         // earlier reader, so one event covers all prior consumers.
-        if (m_hasReaders) CUDA_CHECK(cuStreamWaitEvent(reader, m_readsDone, 0));
+        if (m_hasReaders) CUDA_CHECK(traffic::wait(traffic::Density, 801, reader, m_readsDone, 0));
         CUDA_CHECK(cuEventRecord(m_readsDone, reader));
         m_hasReaders = true;
     }
 
     void ToroidalPageCache::beforeOverwrite(CUstream writer) {
         if (!m_hasReaders || !writer) return;
-        CUDA_CHECK(cuStreamWaitEvent(writer, m_readsDone, 0));
+        CUDA_CHECK(traffic::wait(traffic::Density, 802, writer, m_readsDone, 0));
         m_hasReaders = false;
     }
 
     void ToroidalPageCache::destroy() {
         // StreamingManager has already drained its own writer at shutdown.
         if (m_readsDone) {
-            if (m_hasReaders) CUDA_CHECK(cuEventSynchronize(m_readsDone));
+            if (m_hasReaders) CUDA_CHECK(traffic::eventSync(traffic::Density, 803, m_readsDone));
             cuEventDestroy(m_readsDone);
             m_readsDone = nullptr;
         }

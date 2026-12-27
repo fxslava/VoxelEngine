@@ -1,4 +1,5 @@
 #include "compute/svo/virtualGeometryManager.h"
+#include "compute/svo/cudaTransferTrace.h"
 #include "compute/svo/terrainStore.h"
 #include "compute/svo/wave41Trace.h"
 #include "compute/svo/voxelLayerCache.h"
@@ -120,7 +121,7 @@ namespace compute::svo {
         if (m_batchCapacity == entries && arena == m_cellArenaCells) return;
 
         // The stream may still be reading the arrays this is about to free.
-        if (m_stream) cuStreamSynchronize(m_stream);
+        if (m_stream) traffic::streamSync(traffic::Mesh, 101, m_stream);
         m_estimateInFlight = false;
         m_refreshFrame.reset();
         m_batch.clear();
@@ -183,7 +184,7 @@ namespace compute::svo {
         if (!m_stream || !m_frameDone || !consumer || consumer == m_stream) return;
 
         CUDA_CHECK(cuEventRecord(m_frameDone, m_stream));
-        CUDA_CHECK(cuStreamWaitEvent(consumer, m_frameDone, 0));
+        CUDA_CHECK(traffic::wait(traffic::Mesh, 102, consumer, m_frameDone, 0));
     }
 
     void VirtualGeometryManager::warnIfArenaCannotFeedTheBatch() const {
@@ -299,7 +300,7 @@ namespace compute::svo {
     void VirtualGeometryManager::destroy() {
         if (!m_cuda) return;
 
-        if (m_stream) cuStreamSynchronize(m_stream);
+        if (m_stream) traffic::streamSync(traffic::Mesh, 103, m_stream);
         if (m_ping) m_ping->setGpuProfiler(nullptr);
         m_gpuProfiler.destroy();
         freeBatchBuffers();
@@ -1181,7 +1182,7 @@ namespace compute::svo {
         // A withheld mesh can still have issued copies, so even a frame with
         // no estimate may own the pinned array. Fall back to ordered DtoD if busy.
         if (pairs > 0 && m_kCopyPagesBatched && m_residencyCopied
-            && cuEventQuery(m_residencyCopied) == CUDA_SUCCESS
+            && traffic::poll(traffic::Density, 104, m_residencyCopied) == CUDA_SUCCESS
             && ensureResidencyBatchCapacity(pairs)) {
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "P3: residency dispatch");
 
@@ -1189,7 +1190,7 @@ namespace compute::svo {
             DeferredPageCopy* host = static_cast<DeferredPageCopy*>(m_pinnedResidencyPairs);
             for (uint32_t i = 0; i < pairs; ++i) host[i] = m_residencyGrants[i].copy;
 
-            CUDA_CHECK(cuMemcpyHtoDAsync(m_dResidencyPairs, host,
+            CUDA_CHECK(traffic::h2d(traffic::Staging, 105, m_dResidencyPairs, host,
                                          (size_t)pairs * sizeof(DeferredPageCopy), m_stream));
 
             // One block per page; 256 threads move 32 KiB as 2048 uint4 in eight
@@ -1200,6 +1201,7 @@ namespace compute::svo {
                                  256, 1, 1,
                                  m_stream,
                                  m_dResidencyPairs, pairs, pageBytes);
+            traffic::kernelCopy(traffic::Density, 199, uint64_t(pairs) * pageBytes);
             CUDA_CHECK(cuEventRecord(m_residencyCopied, m_stream));
 
             m_stats.residencyPagesCopied += pairs;
@@ -1207,7 +1209,7 @@ namespace compute::svo {
         } else if (pairs > 0) {
             // When batching is unavailable, order each copy before the table flush.
             for (const ResidencyGrant& grant : m_residencyGrants) {
-                CUDA_CHECK(cuMemcpyDtoDAsync(grant.copy.dst, grant.copy.src,
+                CUDA_CHECK(traffic::d2d(traffic::Density, 106, grant.copy.dst, grant.copy.src,
                                              SVO_PAGE_VOXELS, m_stream));
             }
             m_stats.residencyPagesCopied += pairs;
@@ -1556,8 +1558,8 @@ namespace compute::svo {
             density.resize(kCoarsePageBytes);
             const CUdeviceptr src = s.pool
                                   + static_cast<size_t>(out.pageIndex) * kCoarsePageBytes;
-            out.pageRead = cuMemcpyDtoHAsync(density.data(), src, kCoarsePageBytes, m_stream)
-                               == CUDA_SUCCESS && cuStreamSynchronize(m_stream) == CUDA_SUCCESS;
+            out.pageRead = traffic::d2h(traffic::Density, 107, density.data(), src, kCoarsePageBytes, m_stream)
+                               == CUDA_SUCCESS && traffic::streamSync(traffic::Mesh, 108, m_stream) == CUDA_SUCCESS;
         }
 
         if (out.pageRead) {
@@ -1662,7 +1664,7 @@ namespace compute::svo {
                     static_cast<uint16_t>(uz), static_cast<uint16_t>(lod)
                 };
 
-                CUDA_CHECK(cuMemcpyHtoDAsync(dRequest, &request, sizeof(request), m_stream));
+                CUDA_CHECK(traffic::h2d(traffic::Mesh, 109, dRequest, &request, sizeof(request), m_stream));
                 CUDA_CHECK(cuMemsetD32Async(dCells, 0, 1, m_stream));
                 CUDA_CHECK(cuMemsetD32Async(dVertices, 0, 1, m_stream));
 
@@ -1675,9 +1677,9 @@ namespace compute::svo {
                     dCells, dVertices,
                     s.parents, s.parentCount);
 
-                CUDA_CHECK(cuMemcpyDtoHAsync(&out.kernelCells, dCells, sizeof(uint32_t), m_stream));
-                CUDA_CHECK(cuMemcpyDtoHAsync(&out.kernelVertices, dVertices, sizeof(uint32_t), m_stream));
-                CUDA_CHECK(cuStreamSynchronize(m_stream));
+                CUDA_CHECK(traffic::d2h(traffic::Mesh, 110, &out.kernelCells, dCells, sizeof(uint32_t), m_stream));
+                CUDA_CHECK(traffic::d2h(traffic::Mesh, 111, &out.kernelVertices, dVertices, sizeof(uint32_t), m_stream));
+                CUDA_CHECK(traffic::streamSync(traffic::Mesh, 112, m_stream));
                 out.kernelRan = true;
             }
 
@@ -1726,7 +1728,7 @@ namespace compute::svo {
 
         {
             PROFILE_CPU("est: upload requests");
-            CUDA_CHECK(cuMemcpyHtoDAsync(m_dRequests, m_hostRequests,
+            CUDA_CHECK(traffic::h2d(traffic::Mesh, 113, m_dRequests, m_hostRequests,
                                          entries * sizeof(McChunkRequest), m_stream));
             CUDA_CHECK(cuMemsetD32Async(m_dCells,    0, entries, m_stream));
             CUDA_CHECK(cuMemsetD32Async(m_dVertices, 0, entries, m_stream));
@@ -1753,9 +1755,9 @@ namespace compute::svo {
 
         {
             PROFILE_CPU("est: readback");
-            CUDA_CHECK(cuMemcpyDtoHAsync(m_hostCells,    m_dCells,
+            CUDA_CHECK(traffic::d2h(traffic::Mesh, 114, m_hostCells,    m_dCells,
                                          entries * sizeof(uint32_t), m_stream));
-            CUDA_CHECK(cuMemcpyDtoHAsync(m_hostVertices, m_dVertices,
+            CUDA_CHECK(traffic::d2h(traffic::Mesh, 115, m_hostVertices, m_dVertices,
                                          entries * sizeof(uint32_t), m_stream));
             CUDA_CHECK(cuEventRecord(m_estimateDone, m_stream));
         }
@@ -1776,7 +1778,7 @@ namespace compute::svo {
             m_hostSampling[lod].parentCount = s.parentCount;
         }
 
-        CUDA_CHECK(cuMemcpyHtoDAsync(m_dLodSampling, m_hostSampling,
+        CUDA_CHECK(traffic::h2d(traffic::Mesh, 116, m_dLodSampling, m_hostSampling,
                                      SVO_MAX_LODS * sizeof(McLodSampling), m_stream));
     }
 
@@ -1796,9 +1798,9 @@ namespace compute::svo {
         // Measure one wave after constructing the host offsets.
         PROFILE_GPU_CUDA(&m_gpuProfiler, "MC Wave", m_stream);
 
-        CUDA_CHECK(cuMemcpyHtoDAsync(m_dBatchChunks, m_batchChunks.data(),
+        CUDA_CHECK(traffic::h2d(traffic::Mesh, 117, m_dBatchChunks, m_batchChunks.data(),
                                      (size_t)chunkCount * sizeof(McBatchChunk), m_stream));
-        CUDA_CHECK(cuMemcpyHtoDAsync(m_dCellBase, m_cellBase.data(),
+        CUDA_CHECK(traffic::h2d(traffic::Mesh, 118, m_dCellBase, m_cellBase.data(),
                                      m_cellBase.size() * sizeof(uint32_t), m_stream));
         CUDA_CHECK(cuMemsetD32Async(m_dCellCounts, 0, chunkCount, m_stream));
 
@@ -1851,7 +1853,7 @@ namespace compute::svo {
             // The standalone unpaged bake API owns no residency continuation.
             // Its caller may replace the source on return. Wait only for this
             // batch's counts. The streaming editor always uses the event poll.
-            CUDA_CHECK(cuEventSynchronize(m_estimateDone));
+            CUDA_CHECK(traffic::eventSync(traffic::Mesh, 119, m_estimateDone));
             finishEstimate();
         } else m_estimateInFlight = true;
     }
@@ -1909,7 +1911,7 @@ namespace compute::svo {
         const uint32_t entries = static_cast<uint32_t>(keep);
 
         // Poll the previous batch's events before reusing them.
-        if (m_meshBegin && m_meshEnd && cuEventQuery(m_meshEnd) == CUDA_SUCCESS) {
+        if (m_meshBegin && m_meshEnd && traffic::poll(traffic::Mesh, 120, m_meshEnd) == CUDA_SUCCESS) {
             float ms = 0.0f;
             if (cuEventElapsedTime(&ms, m_meshBegin, m_meshEnd) == CUDA_SUCCESS) {
                 const uint64_t micros = static_cast<uint64_t>(ms * 1000.0f);
@@ -2160,7 +2162,7 @@ namespace compute::svo {
 
         uint64_t continuationMicros = 0;
         if (m_estimateInFlight) {
-            const CUresult state = cuEventQuery(m_estimateDone);
+            const CUresult state = traffic::poll(traffic::Mesh, 121, m_estimateDone);
             if (state != CUDA_SUCCESS) {
                 if (state != CUDA_ERROR_NOT_READY) CUDA_CHECK(state);
                 // One bounded batch in flight. Preserve the previous front and
@@ -2503,11 +2505,11 @@ namespace compute::svo {
         for (uint32_t guard = 0; guard < 4096; ++guard) {
             update();
             // Explicit tools/tests drain only. Normal updates never wait.
-            if (m_estimateInFlight) CUDA_CHECK(cuEventSynchronize(m_estimateDone));
+            if (m_estimateInFlight) CUDA_CHECK(traffic::eventSync(traffic::Mesh, 122, m_estimateDone));
             else if (m_stats.matched == 0) break;
         }
 
-        cuStreamSynchronize(m_stream);
+        traffic::streamSync(traffic::Mesh, 123, m_stream);
     }
 
 }

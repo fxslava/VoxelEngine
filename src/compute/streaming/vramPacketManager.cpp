@@ -1,4 +1,5 @@
 #include "compute/streaming/vramPacketManager.h"
+#include "compute/svo/cudaTransferTrace.h"
 
 #include "core/logger.h"
 
@@ -85,7 +86,7 @@ namespace compute::streaming {
 
     void VramPacketManager::destroy() {
         if (m_stream) {
-            cuStreamSynchronize(m_stream);
+            traffic::streamSync(traffic::Staging, 1401, m_stream);
             for (Transfer& transfer : m_inFlight)
                 if (transfer.event) m_eventPool.push_back(transfer.event);
             m_inFlight.clear();
@@ -186,7 +187,7 @@ namespace compute::streaming {
         }
 
         if (bytes) {
-            CUDA_CHECK(cuMemcpyHtoDAsync(m_dPool + resident.slot.offset,
+            CUDA_CHECK(traffic::h2d(traffic::Staging, 1402, m_dPool + resident.slot.offset,
                                          stagingPtr(stagingSlot), bytes, m_stream));
         }
         CUDA_CHECK(cuEventRecord(event, m_stream));
@@ -236,7 +237,7 @@ namespace compute::streaming {
         }
 
         if (resident.slot.bytes) {
-            CUDA_CHECK(cuMemcpyDtoHAsync(stagingPtr(stagingSlot),
+            CUDA_CHECK(traffic::d2h(traffic::Staging, 1403, stagingPtr(stagingSlot),
                                          m_dPool + resident.slot.offset,
                                          resident.slot.bytes, m_stream));
         }
@@ -282,7 +283,7 @@ namespace compute::streaming {
         for (size_t i = 0; i < m_inFlight.size(); ) {
             Transfer& transfer = m_inFlight[i];
 
-            const CUresult status = cuEventQuery(transfer.event);
+            const CUresult status = traffic::poll(traffic::Staging, 1404, transfer.event);
             if (status == CUDA_ERROR_NOT_READY) {
                 ++i;
                 continue;
@@ -296,14 +297,14 @@ namespace compute::streaming {
     void VramPacketManager::drain(std::vector<VramTransferResult>& out) {
         if (!isReady()) return;
 
-        cuStreamSynchronize(m_stream);
+        traffic::streamSync(traffic::Staging, 1405, m_stream);
         for (Transfer& transfer : m_inFlight)
             completeTransfer(transfer, out);
         m_inFlight.clear();
     }
 
     void VramPacketManager::completeTransfer(Transfer& transfer, std::vector<VramTransferResult>& out) {
-        const CUresult status = cuEventQuery(transfer.event);
+        const CUresult status = traffic::poll(traffic::Staging, 1406, transfer.event);
         const bool ok = (status == CUDA_SUCCESS);
 
         VramTransferResult result;

@@ -1,4 +1,5 @@
 #include "compute/svo/voxelStreamer.h"
+#include "compute/svo/cudaTransferTrace.h"
 #include "core/profiler.h"
 
 #include "compute/svo/coarsePageSpace.h"
@@ -67,11 +68,11 @@ void VoxelStreamer::fenceAgainst(CUstream target) {
     if (!m_stream || !m_tickDoneEvent || target == m_stream) return;
 
     CUDA_CHECK(cuEventRecord(m_tickDoneEvent, m_stream));
-    CUDA_CHECK(cuStreamWaitEvent(target, m_tickDoneEvent, 0));
+    CUDA_CHECK(traffic::wait(traffic::Density, 1201, target, m_tickDoneEvent, 0));
 }
 
 void VoxelStreamer::destroy() {
-    if (m_stream) cuStreamSynchronize(m_stream);
+    if (m_stream) traffic::streamSync(traffic::Density, 1202, m_stream);
 
     if (m_tickDoneEvent)  { cuEventDestroy(m_tickDoneEvent);  m_tickDoneEvent = nullptr; }
     if (m_pageClearEvent) { cuEventDestroy(m_pageClearEvent); m_pageClearEvent = nullptr; }
@@ -384,12 +385,12 @@ uint32_t VoxelStreamer::loadChunks(uint32_t budget) {
 
     if (allocatedAny) {
         CUDA_CHECK(cuEventRecord(m_pageClearEvent, m_cuda->getAsyncStream()));
-        CUDA_CHECK(cuStreamWaitEvent(m_stream, m_pageClearEvent, 0));
+        CUDA_CHECK(traffic::wait(traffic::Density, 1203, m_stream, m_pageClearEvent, 0));
     }
 
     m_svo->flushTableToGPU(m_stream);
 
-    CUDA_CHECK(cuMemcpyHtoDAsync(m_dChunkList, m_tickParams.data(),
+    CUDA_CHECK(traffic::h2d(traffic::Density, 1204, m_dChunkList, m_tickParams.data(),
                                  (size_t)chunkCount * sizeof(RockChunkParams), m_stream));
 
     m_modifiers->stampPlacementsInto(m_dChunkList, m_tickParams, m_tickChunks, m_stream);

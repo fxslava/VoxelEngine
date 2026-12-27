@@ -1,5 +1,6 @@
 #include "compute/svo/wave41Trace.h"
 #include "compute/svo/pingPongMeshCache.h"
+#include "compute/svo/cudaTransferTrace.h"
 
 #include "compute/cuda/cudaAlgorithm.h"
 #include "compute/cudaHelper.h"
@@ -344,7 +345,7 @@ PromoteResult PingPongMeshCache::promoteScratch(CUstream stream) {
     const bool pressure = span > m_capacityVertices - m_head;
     std::vector<uint32_t> replace;
     const auto copy = [&](CUdeviceptr dst, uint32_t first, uint32_t count) {
-        const auto res = cuMemcpyDtoDAsync(dst, m_dScratch + vertexBytes(first), vertexBytes(count), stream);
+        const auto res = traffic::d2d(traffic::Mesh, 201, dst, m_dScratch + vertexBytes(first), vertexBytes(count), stream);
         if (res != CUDA_SUCCESS) CUDA_CHECK(res);
         return res == CUDA_SUCCESS;
     };
@@ -515,7 +516,7 @@ bool PingPongMeshCache::compactSurvivors(CUstream stream, const std::vector<uint
 
     const size_t bytes = static_cast<size_t>(n) * sizeof(uint32_t);
     const auto upload = [&](CUdeviceptr dst, const std::vector<uint32_t>& host) {
-        const auto res = cuMemcpyHtoDAsync(dst, host.data(), bytes, stream);
+        const auto res = traffic::h2d(traffic::Mesh, 202, dst, host.data(), bytes, stream);
         if (res != CUDA_SUCCESS) CUDA_CHECK(res);
         return res == CUDA_SUCCESS;
     };
@@ -562,6 +563,7 @@ bool PingPongMeshCache::compactSurvivors(CUstream stream, const std::vector<uint
         running += block.vertexCount;
     }
 
+    traffic::kernelCopy(traffic::Mesh, 299, vertexBytes(running));
     m_stats.compactedVertices += running;
     m_stats.compactionBlocks  += n;
     ++m_stats.compactions;
@@ -580,7 +582,7 @@ bool PingPongMeshCache::compactSurvivors(CUstream stream, const std::vector<uint
 
 void PingPongMeshCache::sampleCompactTiming() {
     if (!m_compactBegin || !m_compactEnd) return;
-    if (cuEventQuery(m_compactEnd) != CUDA_SUCCESS) return;
+    if (traffic::poll(traffic::Mesh, 203, m_compactEnd) != CUDA_SUCCESS) return;
 
     float ms = 0.0f;
     if (cuEventElapsedTime(&ms, m_compactBegin, m_compactEnd) != CUDA_SUCCESS) return;
@@ -596,7 +598,7 @@ bool PingPongMeshCache::publishTable(CUstream stream) {
     if (m_dirtyLo > m_dirtyHi) return true;
 
     const uint32_t count = m_dirtyHi - m_dirtyLo + 1u;
-    const CUresult res = cuMemcpyHtoDAsync(m_dTable + static_cast<size_t>(m_dirtyLo) * sizeof(MeshSlice),
+    const CUresult res = traffic::h2d(traffic::Table, 204, m_dTable + static_cast<size_t>(m_dirtyLo) * sizeof(MeshSlice),
                                            m_table.data() + m_dirtyLo,
                                            static_cast<size_t>(count) * sizeof(MeshSlice),
                                            stream);

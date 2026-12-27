@@ -1,4 +1,5 @@
 #include "compute/simulationEngine.h"
+#include "compute/svo/cudaTransferTrace.h"
 #include "compute/svo/voxelDataProvider.h"
 #include "compute/svo/vistaManager.h"
 #include "compute/svo/svoManager.h"
@@ -639,7 +640,7 @@ namespace compute {
     void SimulationEngine::waitForVoxelWorkIdle() {
         if (!m_cuda || !m_cuda->isAvailable()) return;
 
-        CUDA_CHECK(cuCtxSynchronize());
+        CUDA_CHECK(traffic::contextSync(traffic::Interop, 1301));
     }
 
     void SimulationEngine::clearVoxelWorld() {
@@ -662,7 +663,7 @@ namespace compute {
         if (m_svoManager)    m_svoManager->clearAll(stream);
         if (m_voxelRenderer) m_voxelRenderer->clearAll(stream);
 
-        CUDA_CHECK(cuStreamSynchronize(stream));
+        CUDA_CHECK(traffic::streamSync(traffic::Interop, 1302, stream));
 
         LOG_INFO("[SimulationEngine] Voxel world cleared.");
     }
@@ -689,7 +690,7 @@ namespace compute {
             if (!m_rockSystem) return false;
             bindVoxelSources();
             m_voxelRenderer->clearAll(m_cuda->getMainStream());
-            CUDA_CHECK(cuStreamSynchronize(m_cuda->getMainStream()));
+            CUDA_CHECK(traffic::streamSync(traffic::Interop, 1303, m_cuda->getMainStream()));
         }
         return true;
     }
@@ -765,7 +766,7 @@ namespace compute {
 
         CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS waitParams = {};
         waitParams.params.fence.value = value;
-        cuWaitExternalSemaphoresAsync(&m_sharedFence, &waitParams, 1, stream);
+        traffic::fence(traffic::Interop, 1304, &m_sharedFence, &waitParams, 1, stream);
     }
 
     void SimulationEngine::signalSyncFence(uint64_t value, CUstream stream) {
@@ -780,7 +781,7 @@ namespace compute {
         if (!m_extractDoneEvent || !m_cuda) return;
 
         cuEventRecord(m_extractDoneEvent, m_cuda->getAsyncStream());
-        cuStreamWaitEvent(m_cuda->getMainStream(), m_extractDoneEvent, 0);
+        traffic::wait(traffic::Interop, 1305, m_cuda->getMainStream(), m_extractDoneEvent, 0);
     }
 
     bool SimulationEngine::applyRockModifier(uint64_t key,
@@ -891,9 +892,9 @@ namespace compute {
         if (m_sharedFence && waitValue > 0) {
             CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS waitParams = {};
             waitParams.params.fence.value = waitValue;
-            cuWaitExternalSemaphoresAsync(&m_sharedFence, &waitParams, 1, stream);
+            traffic::fence(traffic::Interop, 1306, &m_sharedFence, &waitParams, 1, stream);
 
-            cuWaitExternalSemaphoresAsync(&m_sharedFence, &waitParams, 1, m_cuda->getAsyncStream());
+            traffic::fence(traffic::Interop, 1307, &m_sharedFence, &waitParams, 1, m_cuda->getAsyncStream());
         }
 
         auto view = registry.view<scene::LagrangianSimulationComponent>();
@@ -919,14 +920,14 @@ namespace compute {
 
             if (m_simDoneEvent) {
                 cuEventRecord(m_simDoneEvent, stream);
-                cuStreamWaitEvent(extractStream, m_simDoneEvent, 0);
+                traffic::wait(traffic::Interop, 1308, extractStream, m_simDoneEvent, 0);
             }
 
             m_voxelRenderer->extractRenderData(mainCamera.cam, extractStream);
 
             if (m_extractDoneEvent) {
                 cuEventRecord(m_extractDoneEvent, extractStream);
-                cuStreamWaitEvent(stream, m_extractDoneEvent, 0);
+                traffic::wait(traffic::Interop, 1309, stream, m_extractDoneEvent, 0);
             }
         }
 

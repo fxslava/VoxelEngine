@@ -1,4 +1,5 @@
 #pragma once
+#include "compute/svo/cudaTransferTrace.h"
 
 #include "compute/svo/voxelDataProvider.h"
 #include <cuda.h>
@@ -37,7 +38,7 @@ namespace compute::svo {
 
         void destroy() {
             for (auto& slot : m_slots) {
-                if (slot.inFlight) cuEventSynchronize(slot.done);
+                if (slot.inFlight) traffic::eventSync(traffic::Staging, 701, slot.done);
                 if (slot.done) cuEventDestroy(slot.done);
                 slot = {};
             }
@@ -52,7 +53,7 @@ namespace compute::svo {
         bool prepare(VoxelDataProvider& provider, VoxelChunkKey key, uint64_t revision) {
             if (!m_host) { ++m_stats.failures; return false; }
             auto& slot = m_slots[m_cursor];
-            if (slot.inFlight && cuEventQuery(slot.done) != CUDA_SUCCESS) {
+            if (slot.inFlight && traffic::poll(traffic::Staging, 702, slot.done) != CUDA_SUCCESS) {
                 ++m_stats.deferred;
                 return false;
             }
@@ -69,14 +70,14 @@ namespace compute::svo {
 
         bool upload(CUdeviceptr destination, CUstream stream) {
             auto& slot = m_slots[m_cursor];
-            if (!stream || cuMemcpyHtoDAsync(destination, source(), VoxelDataProvider::pageBytes,
+            if (!stream || traffic::h2d(traffic::Staging, 703, destination, source(), VoxelDataProvider::pageBytes,
                                               stream) != CUDA_SUCCESS) {
                 ++m_stats.failures;
                 return false;
             }
             if (cuEventRecord(slot.done, stream) != CUDA_SUCCESS) {
                 // Error recovery only. Never reuse memory still owned by the driver.
-                cuStreamSynchronize(stream);
+                traffic::streamSync(traffic::Staging, 704, stream);
                 ++m_stats.failures;
                 return false;
             }

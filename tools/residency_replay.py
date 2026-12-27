@@ -39,9 +39,9 @@ def snapshot(name, tick):
 
 
 def captures(path, limit):
-    """Use only the normalized replay block for planner state. No timestamp matching."""
+    """Import phase-one dirty membership before the later owner census."""
     seen, block = 0, None
-    context = dict(feedback=[], root=[], interest=[])
+    context = dict(feedback=[], root=[], interest=[], dirtyNeed=[])
     with path.open(newline="", encoding="utf-8-sig") as file:
         for row in csv.DictReader(file):
             event = row["event"]
@@ -56,7 +56,7 @@ def captures(path, limit):
                     raise ValueError("nested replay block")
                 block = snapshot(path.stem, None)
                 block.update(context, reset=seen == 0, frame=rev, admit=slot, recorded=[])
-                context = dict(feedback=[], root=[], interest=[])
+                context = dict(feedback=[], root=[], interest=[], dirtyNeed=[])
             elif block is None:
                 raise ValueError(f"{event} before replayStart")
             elif event == "replayGrouped":
@@ -83,6 +83,14 @@ def captures(path, limit):
             elif event == "replayEnd":
                 if block["tick"] is None or "free" not in block:
                     raise ValueError("missing replayClock or replayFree")
+                # Geometry can change asynchronously between classification and
+                # the census. Only phase-one members were dirty for this decision.
+                demanded = {k for k, _, _ in block["need"]}
+                before = block.pop("dirtyNeed")
+                after = [(k, rev) for k, rev in block["dirty"] if k in demanded]
+                if set(map(tuple, before)) != set(after):
+                    block["laterDirty"] = after
+                block["dirty"] = [d for d in block["dirty"] if d[0] not in demanded] + before
                 yield block
                 seen += 1
                 block = None
@@ -100,7 +108,7 @@ class Oracle:
         self.queue = []
         self.rotation = 0
 
-    def plan(self, p):
+    def plan(self, p, dx_handoff=False):
         if p["reset"]:
             self.__init__()
         need = {k: (d, g) for k, d, g in p["need"]}
@@ -144,6 +152,20 @@ class Oracle:
                 if k is not None and k not in priority and len(priority) < count - 1:
                     priority.append(k)
             reserve(active)
+            if dx_handoff:
+                # The DX snapshot adapter seeds fresh slots. A hidden dirty
+                # child under a selected parent can share a quarter slice.
+                tip = coord(p["focus"])
+                available = count // 4
+                for k in self.queue:
+                    level = (k >> 60) + 1
+                    if not available or level > 10 or k in priority:
+                        continue
+                    parent = ancestor(k, level)
+                    if parent in drawn and all(abs((a >> level) - b) <= 1
+                                               for a, b in zip(tip[:3], coord(parent))):
+                        reserve(k)
+                        available -= 1
             for k in self.queue:
                 if k in drawn:
                     reserve(k)
@@ -285,7 +307,7 @@ def compare(p, expected, actual, keep_idle):
 
 
 def execute(args, stream):
-    oracle = Oracle()
+    oracle, native_oracle = Oracle(), Oracle()
     keep_idle = args.cuda_retirement == "keep"
     summary = dict(frames=0, firstDifference=None, firstPolicyDifference=None,
                    cudaRetirement=args.cuda_retirement, unpairedKeeps=0, firstUnpairedKeep=None,
@@ -308,6 +330,14 @@ def execute(args, stream):
                     raise RuntimeError(f"adapter stopped at input {summary['frames']+1}")
                 actual = json.loads(line)
                 diff = compare(p, expected, actual, keep_idle)
+                native = actual["dx12"]["adapter"] != "DX12 queue only"
+                reference = native_oracle.plan(p, dx_handoff=native)
+                if "laterDirty" in p:
+                    summary["changedDuringCapture"] = summary.get("changedDuringCapture", 0) + 1
+                if diff and diff["backend"] == "dx12" and diff["field"] in ("refresh", "defer"):
+                    if all(actual["dx12"][f] == reference[f] for f in FIELDS):
+                        diff["cause"] = "DX hidden-child focus service and its carried queue order"
+                        summary["verifiedHandoff"] = summary.get("verifiedHandoff", 0) + 1
                 idle = set(actual["dx12"]["retire"]).intersection(actual["cuda"]["retain"])
                 if keep_idle and idle:
                     summary["unpairedKeeps"] += len(idle)
@@ -334,7 +364,7 @@ def execute(args, stream):
                     if any(expected[k] for k in ("requests", "admit", "exchange", "retire", "refresh", "defer")):
                         raise AssertionError("stationary oracle did not converge")
                 log.write(json.dumps(dict(case=p["case"], tick=p["tick"], oracle=expected,
-                                          **actual, difference=diff), separators=(",", ":")) + "\n")
+                                          **actual, dxOracleRefresh=reference["refresh"], difference=diff), separators=(",", ":")) + "\n")
         finally:
             proc.stdin.close()
         if proc.wait() or not summary["frames"]:

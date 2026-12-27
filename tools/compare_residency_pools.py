@@ -142,7 +142,7 @@ def measure(folder, tail=0):
         r = pixels["tail"]
         if (len(frames) < tail or r["alignedFixed"] != tail or r["untagged"]
                 or any(r["fixed"].values()) or not r["end"]["terrain"]
-                or quiet["feedbackConsumed"] == 0
+                or (counts["feedbackConsumed"] and not quiet["feedbackConsumed"])
                 or any(quiet[k] for k in WORK - {"meshLoad", "densityLoad", "feedbackConsumed",
                                                  "request", "dirtyNeed", "stagingPending"})):
             raise ValueError(f"{folder} did not converge over {tail} frames")

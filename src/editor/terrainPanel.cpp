@@ -20,6 +20,7 @@
 #include <optional>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 
 namespace editor {
 using namespace compute::svo;
@@ -31,6 +32,10 @@ namespace {
         return std::chrono::duration_cast<std::chrono::microseconds>(d).count();
     }
     int64_t nowUs() { return micros(Clock::now().time_since_epoch()); }
+    unsigned replayValue(const char* name) {
+        const auto* value=std::getenv(name);
+        return value ? unsigned(std::strtoul(value,nullptr,10)) : 0;
+    }
     using sculpt::Ray;
     using sculpt::Path;
     using sculpt::distance;
@@ -44,7 +49,7 @@ namespace {
     // private readbacks for this captured revision. One worker uses the
     // callback at a time; a new scene or edit drops the entire snapshot.
     enum class SampleScope { Visible, StrokeBase };
-    TerrainSampler cached(TerrainSampler sample,const SceneEdits& source,SampleScope scope=SampleScope::Visible,bool clay=false) {
+    TerrainSampler cached(TerrainSampler sample,const SceneEdits& source,SampleScope scope=SampleScope::Visible,bool compact=false) {
         if(!sample) return {};
         struct Brick {
             VoxelChunkKey key{};
@@ -56,7 +61,7 @@ namespace {
             std::array<Brick,64> bricks{};
         };
         return [sample=std::move(sample),source,version=source->generation(),atlas=source->terrain().generation(),
-                scope,clay,cache=std::make_shared<Cache>()](VoxelChunkKey key,uint8_t* out) {
+                scope,compact,cache=std::make_shared<Cache>()](VoxelChunkKey key,uint8_t* out) {
             auto current=[&] { return version==source->generation() && atlas==source->terrain().generation(); };
             if(!current()) return false;
             auto* slot=&cache->bricks[0];
@@ -64,9 +69,9 @@ namespace {
             // drop stale private bricks even though the stroke is uncommitted.
             auto stamp=[&] { return scope==SampleScope::StrokeBase ? uint64_t{} : source->terrain().revision(key); };
             const auto revision=stamp();
-            // Reclaim half the picking window for Clay carry. Keep the
+            // Reclaim half the picking window for voxel carry. Keep the
             // ancestor window intact: a single seam can touch 38 keys.
-            for(size_t index=0;index<(clay?32:64);++index) {
+            for(size_t index=0;index<(compact?32:64);++index) {
                 auto& brick=cache->bricks[index];
                 if(brick.use && brick.key==key) {
                     if(brick.revision!=revision) { slot=&brick; break; }
@@ -96,6 +101,8 @@ namespace {
         size_t received=0;
         bool released=false, stopped=false, haveHit=false;
         TerrainHit hit{};
+        uint64_t id=0;
+        unsigned delay=0, missAt=0;
 
         bool push(const Ray& r) {
             std::lock_guard lock(mutex);
@@ -156,6 +163,11 @@ namespace {
                 terrainTiming={};
                 const auto started=nowUs();
                 TerrainHit tip;
+                // Replay-only fault injection at the same point where real
+                // picks encounter pending data or lose the surface.
+                if(delay) { --delay; ray.availability=TerrainRay::Pending; }
+                else if(missAt && ray.frame>=missAt && ray.frame-missAt<5)
+                    ray.availability=TerrainRay::Miss;
                 if(!path.extend(ray,tip,voxel)) {
                     p.message="No continuous surface hit. Zoom in or use a shorter stroke.";
                     return false;
@@ -166,7 +178,11 @@ namespace {
                     hit=tip;
                     haveHit=path.havePrevious;
                 }
-                if(path.stroke.dabs.empty()) continue;
+                if(path.stroke.dabs.empty()) {
+                    LOG_INFO("[SculptGap] input_frame={} reason={} stroke={} pick={} state={}",
+                             ray.frame,path.gap,id,ray.frame,updates?"suspended":"pending");
+                    continue;
+                }
                 if(voxel ? !stageVoxel(store,*tx,path.stroke,base,p)
                          : !stageHeight(store,*tx,path.stroke,p)) return false;
                 // Quantized or already-flat samples still publish their
@@ -196,15 +212,20 @@ namespace {
                 fine+=p.finePages;
                 ancestors+=p.ancestors;
                 const auto& t=terrainTiming;
+                const auto& dab=path.stroke.dabs.back();
+                const auto tool=dab.tool==Tool::ClayBuild ? "clay" : dab.tool==Tool::Smooth ? "smooth" : "other";
                 LOG_INFO("[SculptPreview] mode={} revision={} generation={} dabs={} input_us={} published_us={} "
                          "latest_us={} rays={} queue_us={} pick_us={} stage_us={} dispatch_us={} filter_us={} "
                          "preview_us={} sample_wait_us={} dispatch_wait_us={} samples={} dispatches={} fine={} ancestors={} "
-                         "center_key={},{},{} input_frame={} seconds={:.7f}",
+                         "center_key={},{},{} input_frame={} seconds={:.7f} stroke={} pick={} tool={} "
+                         "normal={},{},{} center={},{},{} layer={} strength={} invert={}",
                          mode,revision,source->contentGeneration(),path.stroke.dabs.size(),ray.inputUs,published,
                          ray.inputUs,1,started-ray.inputUs,picked-started,staged-picked,
                          micros(t.dispatch),micros(t.filter),published-staged,micros(t.sampleWait),micros(t.dispatchWait),
                          t.samples,t.dispatches,p.finePages,p.ancestors,
-                         focus.x,focus.y,focus.z,ray.frame,ray.seconds);
+                         focus.x,focus.y,focus.z,ray.frame,ray.seconds,id,ray.frame,tool,
+                         tip.normal.x,tip.normal.y,tip.normal.z,center.x,center.y,center.z,
+                         path.stroke.layer,dab.strength,dab.invert);
             }
             if(!fine || p.cancel) { p.message="No samples changed."; return false; }
             const auto start=nowUs();
@@ -213,8 +234,8 @@ namespace {
             p.ancestors=ancestors;
             p.fraction=1;
             p.message=voxel?"Voxel stroke committed":"Height stroke committed";
-            LOG_INFO("[SculptCommit] mode={} generation={} dabs={} updates={} commit_us={}",
-                     mode,source->contentGeneration(),path.totalDabs,updates,nowUs()-start);
+            LOG_INFO("[SculptCommit] mode={} generation={} dabs={} updates={} commit_us={} stroke={}",
+                     mode,source->contentGeneration(),path.totalDabs,updates,nowUs()-start,id);
             return true;
         }
     };
@@ -306,6 +327,7 @@ struct TerrainPanel::Impl {
     uint64_t edit=0, generation=0;
     bool writing=false, recording=false, active=false;
     int history=0;
+    bool historyWriting=false;
     SculptPalette palette;
     BrushAdjustment adjustment;
     ImVec2 anchor{};
@@ -320,7 +342,10 @@ struct TerrainPanel::Impl {
     Ray last{};
     uint64_t frame=0;
     int64_t inputUs=0;
-    bool resolved=false, clayReplay=false;
+    bool resolved=false, clayReplay=false, replay=false;
+    uint64_t pendingPress=0;
+    unsigned traceBudget=8192;
+    const bool trace=std::getenv("ISOLITH_TRACE_INPUT")!=nullptr;
 
     bool busy() const { return writing || bool(drag); }
     bool brushReady() const { return gridReady && !importTab && !focusImport && palette.validTarget(); }
@@ -354,9 +379,14 @@ struct TerrainPanel::Impl {
         else if(keys.consume(Action::ConfirmModal)) adjustment.finish(true);
     }
     void cancel() {
+        if(pendingPress) {
+            LOG_INFO("[SculptTerminal] stroke={} reason=cancel-before-pick",pendingPress);
+            pendingPress=0;
+        }
         if(progress) progress->cancel=true;
         if(drag) {
-            if(recording) LOG_INFO("[SculptGesture] mode={} event=cancel time_us={}",palette.voxel?"voxel":"height",nowUs());
+            if(recording) LOG_INFO("[SculptGesture] mode={} event=cancel time_us={} stroke={}",
+                                   palette.voxel?"voxel":"height",nowUs(),drag->id);
             drag->finish(true);
         }
         if(!writing) drag.reset();
@@ -367,6 +397,11 @@ struct TerrainPanel::Impl {
         if(!task.valid() || task.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
         try {
             auto result=task.get();
+            if(writing && drag) {
+                const auto reason=result.changed ? "commit" : progress->cancel ? "cancel" :
+                                  result.message=="No samples changed." ? "empty" : "failure";
+                LOG_INFO("[SculptTerminal] stroke={} reason={} detail={}",drag->id,reason,result.message);
+            }
             if(current && current==source.lock()) {
                 if (writing) {
                     status=result.message;
@@ -379,13 +414,17 @@ struct TerrainPanel::Impl {
                     resolved=true;
                 }
             }
-        } catch(const std::exception& e) { status=e.what(); resolved=false; }
+        } catch(const std::exception& e) {
+            status=e.what();
+            resolved=false;
+            if(writing && drag) LOG_INFO("[SculptTerminal] stroke={} reason=exception detail={}",drag->id,status);
+        }
         if(writing && drag) {
             drag.reset();
             sampler={};
             recording=resolved=false;
         }
-        writing=false;
+        writing=historyWriting=false;
         progress.reset();
     }
     template<class Fn> void publish(const SceneEdits& current,Fn fn) {
@@ -477,39 +516,55 @@ struct TerrainPanel::Impl {
         const auto& v=viewport.state();
         const auto o=viewport.imageOrigin(),s=viewport.imageExtent();
         const bool over=(v.hovered || adjustment.active()) && v.isVisible() && !v.gizmoActive && !io.WantTextInput;
-        if(recording && (!over || !v.focused || io.AppFocusLost)) {
-            cancel();
-            status="Stroke cancelled outside the viewport.";
-            return;
+        if(press) pendingPress=keys.pressId();
+        if(!keys.strokeDown()) {
+            if(pendingPress) {
+                LOG_INFO("[SculptTerminal] stroke={} reason=release-before-pick",pendingPress);
+                pendingPress=0;
+            }
+            // A release owns the open transaction even off the image.
+            if(recording) {
+                recording=false;
+                LOG_INFO("[SculptGesture] mode={} event=release time_us={} stroke={}",
+                         palette.voxel?"voxel":"height",inputUs,drag->id);
+                drag->finish(false);
+                return;
+            }
         }
         if(!palette.validTarget()) return;
         const auto& brush=palette.brush;
         const bool voxel=palette.voxel;
         const float spacing=palette.spacing;
-        if(over && (!drag || recording)) {
-            DirectX::XMFLOAT3 eye,dir;
+        if((over && !drag) || recording) {
+            DirectX::XMFLOAT3 eye{},dir{};
             const auto point=adjustment.active() ? anchor : io.MousePos;
-            if(!camera.screenPointToRay((point.x-o.x)*2/s.x-1,1-(point.y-o.y)*2/s.y,eye,dir)) {
-                if(recording) cancel();
-                return;
-            }
+            const bool aiming=over && !io.MouseDown[1] && !io.MouseDown[2] &&
+                camera.screenPointToRay((point.x-o.x)*2/s.x-1,1-(point.y-o.y)*2/s.y,eye,dir);
+            if(!aiming && !recording) return;
             Ray r{{eye.x,eye.y,eye.z},{dir.x,dir.y,dir.z},camera.getFarPlane(),
                   keys.active(Action::Invert),keys.active(Action::TemporarySmooth),inputUs,frame,io.DeltaTime};
-            const bool clay=brush.tool==Tool::ClayBuild;
-            if(!drag && !task.valid() && compactPicking!=clay) sampler={};
+            if(!aiming) r.availability=TerrainRay::Miss;
+            // Shift can switch any voxel gesture into a fractional brush.
+            if(!drag && !task.valid() && compactPicking!=voxel) sampler={};
             if(!sampler && !task.valid()) {
-                compactPicking=clay;
+                compactPicking=voxel;
                 try { sampler=cached(factory(),current,SampleScope::Visible,compactPicking); }
                 catch(const std::exception& e){ status=e.what(); return; }
                 if(!sampler) { status="Waiting for private sampling resources."; return; }
             }
             if(!sampler) return;
-            const bool begin=!drag && press;
+            const bool begin=!drag && pendingPress;
             if(begin) {
                 drag=std::make_shared<Drag>();
+                drag->id=pendingPress;
+                pendingPress=0;
+                if(replay) {
+                    drag->delay=replayValue("ISOLITH_PENDING_PICKS");
+                    drag->missAt=replayValue("ISOLITH_MISS_AT");
+                }
                 recording=true;
                 if(clayReplay) LOG_INFO("[ClayGesture] inverted={}",r.invert);
-                LOG_INFO("[SculptGesture] mode={} event=press time_us={}",voxel?"voxel":"height",r.inputUs);
+                LOG_INFO("[SculptGesture] mode={} event=press time_us={} stroke={}",voxel?"voxel":"height",r.inputUs,drag->id);
                 status.clear();
             }
             const bool moved=distance(last.direction,r.direction)>1.e-7f || distance(last.origin,r.origin)>1.e-6f;
@@ -517,6 +572,13 @@ struct TerrainPanel::Impl {
                 if(!begin && brush.tool!=Tool::Stamp && inputUs>last.inputUs)
                     r.seconds=float(inputUs-last.inputUs)*1.e-6f;
                 if(clayReplay) r.seconds=1.f/60; // fixed simulated time for cross-device comparisons
+                if(trace && traceBudget) {
+                    --traceBudget;
+                    LOG_INFO("[SculptPick] stroke={} pick={} input_frame={} time_us={} scene={} edit={} "
+                             "viewport={},{},{},{} eye={},{},{} direction={},{},{} range={} aiming={}",
+                             drag->id,frame,frame,inputUs,current->contentGeneration(),edit,o.x,o.y,s.x,s.y,
+                             eye.x,eye.y,eye.z,dir.x,dir.y,dir.z,r.range,aiming);
+                }
                 if(!drag->push(r)) {
                     cancel();
                     status="Stroke exceeds the input budget. Use shorter strokes.";
@@ -524,14 +586,10 @@ struct TerrainPanel::Impl {
                 }
                 last=r;
             }
-            if(recording && !keys.strokeDown()) {
-                recording=false;
-                LOG_INFO("[SculptGesture] mode={} event=release time_us={}",voxel?"voxel":"height",r.inputUs);
-                drag->finish(false);
-            }
             if(drag) {
                 std::lock_guard lock(drag->mutex);
-                if(drag->haveHit) {
+                resolved=false;
+                if(aiming && drag->haveHit) {
                     preview.hit=drag->hit;
                     preview.ray=TerrainRay::Hit;
                     resolved=true;
@@ -669,6 +727,7 @@ struct TerrainPanel::Impl {
         if(writing && !recording) return;
         if(history) {
             if(!task.valid() && !busy()) {
+                historyWriting=true;
                 publish(current,[undo=history<0](TerrainStore& s,TerrainProgress& p) {
                     const bool ok=undo?s.undo():s.redo();
                     p.message=ok?(undo?"Undone":"Redone"):"History unavailable or storage error";
@@ -707,6 +766,22 @@ struct TerrainPanel::Impl {
 };
 TerrainPanel::TerrainPanel():state(std::make_unique<Impl>()) {}
 TerrainPanel::~TerrainPanel() { shutdown(); }
+void TerrainPanel::prepareInput(EditorScene& scene,bool replay) {
+    state->replay=replay;
+    if(!state->writing || state->recording) return;
+    // A release or history edit may still be flushing its journal.
+    // Preserve the order of subsequent clicks and remapped shortcuts.
+    // Never wait on an active drag or unrelated import.
+    if(state->drag || state->historyWriting) {
+        for(int k=ImGuiKey_NamedKey_BEGIN;k<=ImGuiKey_MouseX2;++k) {
+            if(CommandRegistry::validChord(k) && ImGui::GetKeyData(ImGuiKey(k))->DownDuration==0.f) {
+                state->task.wait();
+                break;
+            }
+        }
+    }
+    state->poll(scene,editsOf(scene.registry()));
+}
 bool TerrainPanel::busy() const { return state->busy(); }
 bool TerrainPanel::brushReady() const { return state->brushReady(); }
 const TerrainDab& TerrainPanel::brush() const { return state->palette.brush; }
@@ -738,10 +813,14 @@ void TerrainPanel::setReplayBrush(bool voxel) {
     state->adjustment.finish(false);
     state->palette.setMode(voxel);
 }
-void TerrainPanel::configureClayReplay(int alpha,float radius,const std::string& captureDir) {
+void TerrainPanel::configureClayReplay(int alpha,float radius,const std::string& captureDir,bool directSmooth) {
     auto& d=state->palette.brush;
-    if(busy() || d.tool!=Tool::ClayBuild)
-        throw std::runtime_error("Replay could not select Clay Build via the shortcut manager");
+    if(busy() || d.tool!=(directSmooth ? Tool::Smooth : Tool::ClayBuild))
+        throw std::runtime_error("Replay could not select requested brush via the shortcut manager");
+    if(directSmooth) {
+        d.hardness=0;
+        d.falloff=3;
+    }
     state->clayReplay=true;
     d.radius=radius;
     d.strength=1.5f;

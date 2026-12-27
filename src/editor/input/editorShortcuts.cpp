@@ -163,16 +163,20 @@ bool EditorShortcuts::invoke(A action, const C& context) {
     return false;
 }
 
-void EditorShortcuts::poll(C context) {
-    auto input = EditorInputManager::sample(context);
+C EditorShortcuts::poll(C context) {
+    auto input = EditorInputManager::sample(context, strokeDown());
     dispatch(input, context);
     // ImGui processes tab navigation before widgets are drawn. Reserve the
     // next event only while a viewport binding actually owns Tab.
     if (context.viewport && !context.captured && !context.focusLost && (modalActive() || resolve(ImGuiKey_Tab, context)))
         ImGui::SetKeyOwner(ImGuiKey_Tab, ImGui::GetID("##ViewportShortcuts"));
+    return context;
 }
 
 void EditorShortcuts::dispatch(const InputFrame& frame, const C& c) {
+    // Give the physical press an identity before any command can reject it.
+    // ImGui's ordered event queue separates a down/up pair across frames.
+    if (!frame.pressed.empty()) ++lastPress;
     if (finishing) abortModal();
     triggered.fill(false);
     heldActions.fill(false);
@@ -180,7 +184,7 @@ void EditorShortcuts::dispatch(const InputFrame& frame, const C& c) {
     movement = 0;
     usedWheel = false;
     blockCamera = c.captured || c.focusLost || modalActive();
-    const bool lost = !c.viewport || !c.hovered || !c.sculpt || !c.editing ||
+    const bool lost = !c.viewport || !c.sculpt || !c.editing ||
                       c.focusLost || c.captured || !c.brushReady;
     if (modalActive()) {
         const auto& owner = commands[modalIndex];
@@ -201,19 +205,37 @@ void EditorShortcuts::dispatch(const InputFrame& frame, const C& c) {
         return;
     }
     if (strokeDown()) {
-        blockCamera = true;
-        if (lost || c.navigating) emit(A::Cancel, 1);
+        // The image retains its drag while the pointer is outside or the
+        // camera moves. The panel suspends sampling until it can aim again.
+        blockCamera = lost || !c.navigating;
+        if (lost) emit(A::Cancel, 1);
         else if (!frame.held(strokeKey)) strokeKey = ImGuiKey_None;
         else {
             // Re-evaluate the override on the original physical key. Changing
             // modifiers during a drag never starts another stroke.
             const Key current = frame.modifiers | strokeKey;
-            for (const auto& cmd : commands)
-                if (isStroke(cmd.action) && std::find(cmd.bindings.begin(), cmd.bindings.end(), current) != cmd.bindings.end())
+            auto match = [&](Key chord, A filter = A::None) {
+                for (const auto& cmd : commands) {
+                    if (!isStroke(cmd.action) || (filter != A::None && cmd.action != filter)) continue;
+                    if (std::find(cmd.bindings.begin(), cmd.bindings.end(), chord) == cmd.bindings.end()) continue;
                     heldActions[size_t(cmd.action)] = true;
+                    return true;
+                }
+                return false;
+            };
+            // Respect exact remappings. Otherwise Shift can temporarily
+            // smooth an inverted gesture without releasing Ctrl or Alt.
+            if (!match(current) && (frame.modifiers & shift))
+                match(shift | strokeKey, A::TemporarySmooth);
         }
-        for (auto chord : frame.pressed)
-            if (auto* cmd = resolve(chord, c); cmd && cmd->action == A::Cancel) cmd->execute(1);
+        for (auto chord : frame.pressed) {
+            // Esc belongs to the stroke even with Shift held or during a pan.
+            auto context = c;
+            context.navigating = false;
+            auto* cmd = resolve(chord, context);
+            if (!cmd || cmd->action != A::Cancel) cmd = resolve(chord & ~ImGuiMod_Mask_, context);
+            if (cmd && cmd->action == A::Cancel) cmd->execute(1);
+        }
         return;
     }
     held.erase(std::remove_if(held.begin(), held.end(), [&](const Held& h) {
@@ -239,9 +261,18 @@ void EditorShortcuts::dispatch(const InputFrame& frame, const C& c) {
         if (auto* cmd = resolve(chord, c); cmd && cmd->interaction == I::Repeat) cmd->execute(1);
 
     for (auto chord : frame.pressed) {
-        const auto* cmd = resolve(chord, c);
-        if (!cmd) continue;
         const auto key = ImGuiKey(chord & ~ImGuiMod_Mask_);
+        const auto* cmd = resolve(chord, c);
+        // ImGui transfers focus to a clicked image at EndFrame. Permit
+        // this mouse press alone to acquire a sculpt gesture. Keyboard
+        // shortcuts, widgets and other commands keep their normal focus.
+        if (!cmd && !c.viewport && c.sculpt && c.hovered && key == ImGuiKey_MouseLeft) {
+            auto focused = c;
+            focused.viewport = true;
+            cmd = resolve(chord, focused);
+            if (cmd && !isStroke(cmd->action)) continue;
+        }
+        if (!cmd) continue;
         const bool wheel = key == ImGuiKey_MouseWheelY;
         usedWheel |= wheel;
         if (isStroke(cmd->action) || cmd->interaction == I::Modal) {

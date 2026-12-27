@@ -1744,7 +1744,9 @@ namespace editor {
 
             {
                 PROFILE_CPU("Editor UI (build)");
+                terrainPanel.prepareInput(scene,runOptions.exerciseSculpt);
                 EditorContext input;
+                input.frame = frameCount;
                 input.busy = terrainPanel.busy() || terrainScript.busy();
                 input.brushReady = terrainPanel.brushReady();
                 input.tool = terrainPanel.toolId();

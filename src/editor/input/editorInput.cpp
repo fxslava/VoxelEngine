@@ -33,14 +33,14 @@ bool InputFrame::held(ImGuiKey key) const {
     return std::find(down.begin(), down.end(), key) != down.end();
 }
 
-InputFrame EditorInputManager::sample(EditorContext& context) {
+InputFrame EditorInputManager::sample(EditorContext& context, bool dragging) {
     const auto& io = ImGui::GetIO();
     context.focusLost |= io.AppFocusLost;
     // A non-interactive Image receives its window's move ID during a
     // left drag, including in a dock. That ID belongs to the viewport,
     // unlike a slider, text field, gizmo or another window's drag.
     const auto* owner = GImGui->ActiveIdWindow;
-    const bool imageDrag = context.viewport && context.hovered && owner &&
+    const bool imageDrag = context.viewport && (context.hovered || dragging) && owner &&
                            owner == ImGui::FindWindowByName("Viewport") &&
                            GImGui->ActiveId == owner->MoveId;
     context.captured |= io.WantTextInput || (ImGui::IsAnyItemActive() && !imageDrag) ||

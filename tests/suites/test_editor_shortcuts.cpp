@@ -384,6 +384,100 @@ TEST_F(Shortcuts, RealSettingsCapturePersistsAndSuppressesEditorCommands) {
     press(ImGuiKey_B);
     EXPECT_TRUE(keys.consume(A::NewScene));
 }
+TEST_F(Shortcuts, FocusAcquiringClickAndReleaseBetweenFrames) {
+    struct UI {
+        UI() { ImGui::CreateContext(); }
+        ~UI() { ImGui::DestroyContext(); }
+    } ui;
+    auto& io=ImGui::GetIO();
+    io.DisplaySize={900,600};
+    io.IniFilename=nullptr;
+    io.Fonts->Build();
+    auto frame=[&](bool focusPanel=false) {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos({0,0});
+        ImGui::SetNextWindowSize({540,440});
+        ImGui::Begin("Viewport",nullptr,ImGuiWindowFlags_NoMove);
+        ImGui::Dummy({490,355});
+        c.hovered=ImGui::IsItemHovered(ImGuiHoveredFlags_NoNavOverride);
+        c.viewport=ImGui::IsWindowFocused();
+        ImGui::End();
+        ImGui::SetNextWindowPos({580,0});
+        ImGui::SetNextWindowSize({280,440});
+        if(focusPanel) ImGui::SetNextWindowFocus();
+        ImGui::Begin("Sculpt");
+        ImGui::Button("Adjust",{140,120});
+        ImGui::End();
+        keys.poll(c);
+        ImGui::Render();
+    };
+    io.AddMousePosEvent(210,160);
+    frame(true);
+    frame();
+    ASSERT_FALSE(c.viewport);
+    ASSERT_TRUE(c.hovered);
+    io.AddMouseButtonEvent(0,true);
+    io.AddMouseButtonEvent(0,false);
+    frame();
+    EXPECT_TRUE(keys.consume(A::Stroke));
+    EXPECT_TRUE(keys.strokeDown());
+    frame();
+    EXPECT_FALSE(keys.consume(A::Stroke));
+    EXPECT_FALSE(keys.strokeDown());
+    EXPECT_FALSE(keys.consume(A::Cancel));
+    io.AddMousePosEvent(620,60);
+    frame();
+    io.AddMouseButtonEvent(0,true);
+    frame();
+    EXPECT_FALSE(keys.strokeDown());
+    io.AddMousePosEvent(210,160);
+    frame();
+    EXPECT_FALSE(keys.strokeDown());
+}
+
+TEST_F(Shortcuts, HeldNavigationAndHoverLossDoNotCancelOrClaimAFreshPress) {
+    press(ImGuiKey_MouseLeft);
+    ASSERT_TRUE(keys.consume(A::Stroke));
+    InputFrame held;
+    held.down={ImGuiKey_MouseLeft};
+    c.navigating=true;
+    keys.dispatch(held,c);
+    EXPECT_TRUE(keys.strokeDown());
+    EXPECT_FALSE(keys.consume(A::Cancel));
+    c.navigating=false;
+    c.hovered=false;
+    keys.dispatch(held,c);
+    EXPECT_TRUE(keys.strokeDown());
+    EXPECT_FALSE(keys.consume(A::Cancel));
+    c.hovered=true;
+    keys.dispatch(held,c);
+    EXPECT_FALSE(keys.consume(A::Stroke));
+    c.hovered=false;
+    keys.dispatch({},c);
+    EXPECT_FALSE(keys.consume(A::Cancel));
+    EXPECT_FALSE(keys.strokeDown());
+    press(ImGuiKey_MouseLeft);
+    EXPECT_FALSE(keys.strokeDown());
+}
+
+TEST_F(Shortcuts, TemporarySmoothWinsOverHeldInversionAndEscStillCancels) {
+    for(auto mod : {ImGuiMod_Ctrl, ImGuiMod_Alt}) {
+        keys.clear();
+        press(mod | ImGuiKey_MouseLeft);
+        ASSERT_TRUE(keys.consume(A::Invert));
+        InputFrame held;
+        held.down={ImGuiKey_MouseLeft};
+        held.modifiers=mod | shift;
+        keys.dispatch(held,c);
+        EXPECT_TRUE(keys.active(A::TemporarySmooth));
+        EXPECT_FALSE(keys.active(A::Invert));
+        held.pressed={held.modifiers | ImGuiKey_Escape};
+        keys.dispatch(held,c);
+        EXPECT_TRUE(keys.consume(A::Cancel));
+        EXPECT_FALSE(keys.strokeDown());
+    }
+}
+
 TEST_F(Shortcuts, ImGuiImageDragSurvivesWindowCaptureAndLosesFocusCleanly) {
     struct UI {
         UI() { ImGui::CreateContext(); }

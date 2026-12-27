@@ -3,6 +3,8 @@
 
 #include <cctype>
 #include <cwchar>
+#include <vector>
+#include <d3d12sdklayers.h>
 #include <string>
 #include <stdexcept>
 
@@ -236,9 +238,10 @@ namespace {
                 options.captureDir = std::filesystem::absolute(argv[++i]).string();
                 continue;
             }
+            if (wcscmp(argv[i], L"--debug-layer") == 0) { options.debugLayer = true; continue; }
 #ifdef VOXEL_DX12_ONLY
             const std::wstring_view flag = argv[i];
-            if (flag == L"--debug-layer" || flag == L"--gpu-validation" || flag == L"--dred") continue;
+            if (flag == L"--gpu-validation" || flag == L"--dred") continue;
             if (flag == L"--exercise-device-removal") { options.exerciseDeviceRemoval = true; continue; }
             if (flag == L"--exercise-authoring") { options.exerciseAuthoring = true; continue; }
             if (flag == L"--exercise-edits") { options.exerciseEdits = true; continue; }
@@ -430,6 +433,15 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     core::Logger::init();
 
     const editor::EditorRunOptions options = parseCommandLine();
+    if (options.debugLayer) {
+        Microsoft::WRL::ComPtr<ID3D12Debug> debug;
+        if (FAILED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) {
+            LOG_ERROR("D3D12 debug layer unavailable");
+            return 2;
+        }
+        debug->EnableDebugLayer();
+        LOG_INFO("D3D12 debug layer enabled");
+    }
 #endif
     if (!options.captureDir.empty()) std::filesystem::create_directories(options.captureDir);
     if (options.headless) {
@@ -511,6 +523,23 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
 #else
     app.run();
     if (app.failedComputeStartup()) return editor::kCudaBootFailed;
+    if (options.debugLayer) {
+        Microsoft::WRL::ComPtr<ID3D12InfoQueue> info;
+        if (FAILED(app.nativeDevice()->QueryInterface(IID_PPV_ARGS(&info)))) return 2;
+        const auto count = info->GetNumStoredMessages();
+        bool failed = info->GetNumMessagesDiscardedByMessageCountLimit() != 0;
+        for (UINT64 i = 0; i < count; ++i) {
+            SIZE_T bytes = 0;
+            if (FAILED(info->GetMessage(i, nullptr, &bytes))) return 2;
+            std::vector<char> data(bytes);
+            auto* msg = reinterpret_cast<D3D12_MESSAGE*>(data.data());
+            if (FAILED(info->GetMessage(i, msg, &bytes))) return 2;
+            if (msg->Severity <= D3D12_MESSAGE_SEVERITY_WARNING)
+                LOG_WARN("D3D12 #{} {}", unsigned(msg->ID), msg->pDescription);
+            failed |= msg->Severity <= D3D12_MESSAGE_SEVERITY_ERROR;
+        }
+        if (failed) return 2;
+    }
     return app.failedToBoot() ? 1 : 0;
 #endif
 }

@@ -107,6 +107,15 @@ namespace renderer {
         uint32_t pointLightCount;
         uint32_t w6Pool,w6Table,w6Enabled,w6View;
         DirectX::XMFLOAT4 w6Grid;
+        DirectX::XMFLOAT4X4 lightVP[4];
+        DirectX::XMFLOAT4 splitEnds, shadowPitch, sky, fixture;
+        uint32_t shadowMap, cascadeCount, shadowSize, pcf;
+        float depthBias, normalBias;
+        uint32_t lightingView, lightingFrame;
+        DirectX::XMFLOAT4 volume;
+        uint32_t cells, pages, atlas, jobs;
+        float spacing, history, indirectScale;
+        uint32_t useProbes;
     };
 
     struct alignas(256) MaterialData {

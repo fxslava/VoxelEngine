@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(DX12App VERSION 0.7.1.1 LANGUAGES CXX)
+project(DX12App VERSION 0.8.0 LANGUAGES CXX)
 
 # Keep nvcc and all Toolkit imports outside the native D3D12 application.
 # Explicit ON requires a working Toolkit; AUTO also supports a fresh Windows SDK install.
@@ -239,6 +239,10 @@ add_executable(TerrainPhysicsTests
     tests/suites/test_terrain_physics_world.cpp)
 target_link_libraries(TerrainPhysicsTests PRIVATE engine_physics voxel_dx12_shared GTest::gtest_main)
 add_test(NAME TerrainPhysics COMMAND TerrainPhysicsTests)
+
+add_executable(ProbeSchedulerTests tests/test_probe_scheduler.cpp)
+target_link_libraries(ProbeSchedulerTests PRIVATE voxel_dx12_shared nlohmann_json::nlohmann_json)
+add_test(NAME ProbeScheduler COMMAND ProbeSchedulerTests)
 
 # Device-free tests use the shared editor code in both build configurations.
 add_executable(SplineSweepTests tests/spline_sweep.cpp)

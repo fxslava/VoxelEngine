@@ -2087,11 +2087,11 @@ namespace editor {
 #endif
             const uint64_t frame = frameCount + 1;
             if (!runOptions.captureDir.empty() &&
-                ((!runOptions.strokeReplay.empty() && (frame==runOptions.sculptStart-16 || frame==runOptions.sculptStart || frame==runOptions.sculptStart+32 ||
+                (terrainScript.consumeCapture() || (!runOptions.strokeReplay.empty() && (frame==runOptions.sculptStart-16 || frame==runOptions.sculptStart || frame==runOptions.sculptStart+32 ||
                   frame==runOptions.sculptStart+55 || frame==runOptions.sculptStart+153 || frame==runOptions.sculptStart+198)) ||
                  (runOptions.exerciseSplines && (frame == 60 || frame == 96)) ||
                  frame == 45 || ((runOptions.exerciseSculpt || runOptions.exerciseShortcuts) && frame == 60) || frame == 85 || frame == 125 || frame == 210 ||
-                 terrainScript.consumeCapture() || frame == 240 || frame == 300 || frame == 540 || frame == runOptions.exitAfterFrame)) {
+                 frame == 240 || frame == 300 || frame == 540 || frame == runOptions.exitAfterFrame)) {
                 renderer.captureNextFrame((std::filesystem::path(runOptions.captureDir)
                     / ("frame-" + std::to_string(frame) + ".png")).string());
             }

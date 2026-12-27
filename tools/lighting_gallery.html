@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ISOLITH · Lighting evaluation</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:24px 4vw;max-width:1390px;background:#111719;color:#e5eceb;font:15px/1.5 system-ui}
+header,.bar,nav,footer{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{margin-bottom:20px} header b{letter-spacing:.18em;color:#a6e8ca}header span{font-size:13px;color:#a5b2b4}
+a{color:#97dec4;text-underline-offset:4px}header a{margin-left:auto}
+h1{font-size:clamp(24px,3vw,36px);font-weight:550;letter-spacing:-.03em;margin:8px 0}
+p{margin:6px 0;color:#a7b7ba;max-width:100ch}
+button,select{cursor:pointer;background:#20292c;color:inherit;font:inherit;border:1px solid #415152;border-radius:6px;padding:8px 12px}
+button:hover,select:hover{border-color:#95d3c3}button[aria-pressed=true]{color:#102723;background:#a6e8ca;border-color:transparent}
+nav{gap:6px;margin-bottom:12px}.bar{margin:15px 0 10px}.bar label{display:flex;align-items:center;gap:8px}.bar select{max-width:44vw}
+#stage{aspect-ratio:16/9;position:relative;background:black;overflow:hidden;border-radius:8px;isolation:isolate}
+img,#wipe{position:absolute;inset:0;width:100%;height:100%;margin:0}
+#wipe{opacity:0;cursor:ew-resize;z-index:5}#stage:focus-within{outline:2px solid #a6e8ca}
+#mark{height:100%;position:absolute;width:2px;background:#e6fff6;pointer-events:none}
+#mark:after{content:'↔';position:absolute;top:50%;font-size:20px;transform:translate(-50%,-50%);border-radius:50%;padding:4px 10px;color:#162322;background:#e6fff6}
+#stage span{position:absolute;top:12px;background:#0d1414df;padding:5px 10px;border-radius:4px;font-size:13px}#tagA{left:10px}#tagB{right:10px}
+#gpu{color:#a6e8ca;font-variant-numeric:tabular-nums;margin:12px 0}
+footer{padding-top:12px;border-top:1px solid #384743;margin-top:18px;font-size:14px}
+small{color:#a3b6b8}#compare{margin-left:auto}#pairs{max-width:80vw}details{margin-top:14px}summary{cursor:pointer}
+@media(min-width:950px){#stage{max-height:68vh}main{max-width:min(100%,121vh);margin:auto}}
+</style>
+<main>
+<header><b>ISOLITH</b><span>08 &nbsp; / &nbsp; Lighting evaluation</span><a href="metrics.json">Measurements ↗</a></header>
+<nav id="scenes"></nav>
+<h1 id="subject"></h1>
+<p id="note"></p>
+<div class="bar"><select id="pairs" aria-label="Comparison"></select>
+<select id="compare" aria-label="Backend"></select></div>
+<div id="stage"><img id="imageB" alt="B"><img id="imageA" alt="A"><div id="mark"></div>
+<span id="tagA"></span><span id="tagB"></span>
+<input id="wipe" aria-label="Comparison divider" type="range" min="0" max="100" step=".1" value="48"></div>
+<div class="bar"><label>A <select id="left"></select></label><label>B <select id="right"></select></label>
+<button id="flip">Swap</button><button id="solo">Show B</button></div>
+<small>Drag the divider or use the arrow keys to inspect both captures. Camera changes are marked in the menus. On the ceiling test, scrub through recorded indirect frames after each edit.</small>
+<div class="bar" id="progress"><label>Indirect light
+<select id="sequence" aria-label="Transport sequence"><option>After opening</option><option>After closing</option></select></label>
+<input id="step" aria-label="Time after edit" type="range" min="0" max="8" value="0" style="flex:1;accent-color:#a6e8ca">
+<output id="elapsed" style="min-width:9ch">Scrub B</output></div>
+<div id="gpu"></div><p id="measurement"></p>
+<details><summary>How to read these results</summary>
+<p>The two editors run the same scripted camera route. Each image comes directly from a scene render target. Entrance and Canyon use the scene tone mapping. The +4 EV view raises indirect exposure by four stops. No image processing was applied to the PNGs.</p>
+<p>The chamber is cut into a working copy of MountainCaves revision 288. A white overhead sun illuminates an 8 × 8 m floor patch through an opening. Sky intensity is zero. Only the floor material changes from red to neutral. The white wall receives light from the patch. An overhead block is entirely above the camera frustum. Undo removes the block and later restores the roof.</p>
+<p>The reference integrates the floor patch with 96 × 96 Gauss–Legendre samples for each of 49 wall positions. Results use linear RGB after reversing display gamma 2.2. The ideal Lambertian model omits specular loss, marching cubes rounding and shadow filtering. Footprint overlap is intersection over union using a red-channel threshold of 0.5.</p>
+<p>Timings are median GPU timestamps for static frames 90–133 for Canyon and the chamber, and 250–293 for the entrance. They omit scene loading and capture readback. The shadow and probe memory figures cover the depth textures and irradiance atlas alone. The raw traces record initialized and pending probe counts before each scripted frame.</p></details>
+<footer><a id="log">Engine log</a><a id="script">Replay commands</a><a id="run">Launch and hashes</a><a id="profile">GPU profile</a></footer>
+</main>
+<script>
+const [frames,metrics]=/*RECORDS*/;
+const $=id=>document.getElementById(id);
+const layouts={
+chamber:['Excavating a skylight','A controlled room cut into MountainCaves. Open the ceiling, inspect the first bounce, then undo the cut.',[
+ ['Excavate','Closed','Open'],['Sunlight and bounce','Open direct','Open'],['Light transfer','Neutral bounce','Red bounce'],
+ ['Outside the camera','Open direct','Blocked direct'],['Shadow visibility','Closed shadow','Open shadow'],
+ ['Refinement','First bounce','Red bounce'],['Around the corner','Recess direct','Recess bounce'],
+ ['Seal the chamber','Open','Settled'],['Check leakage','Closed indirect','Restore bounce 240'],['Probe coverage','Level','Validity']]],
+entrance:['Inside MountainCaves','Look out from the cave mouth or inspect the original underground chamber. Frames 135 and 483 can show streaming gaps. Compare them with frames 295 and 683 at the same camera locations.',[
+ ['Composition','Sun only','Day'],['Bounce exposure','Indirect','Indirect +4 EV'],['Streaming and settled','Streaming','Day'],['Sun motion','Day','Settled low sun'],
+ ['Shadows','Unshadowed','Sun only'],['Underground streaming','Underground streaming','Underground'],['Dark chamber','Underground material','Underground']]],
+canyon:['Crossing Canyon','Compare the original terrain under a moving sun and inspect the return after camera travel.',[
+ ['Shadows','Unshadowed','Sun only'],['Sun motion','Day','Settled low sun'],['Cascade coverage','Cascades','Shadow'],
+ ['After travel','Day','Return'],['New viewpoint','Travel level','Travel'],['GI and shadows','Sun and sky','All restored']]]
+};
+let scene='chamber',key,choices;
+const options=(id,list)=>$(id).replaceChildren(...list.map(([name,value])=>new Option(name,value)));
+const keys=Object.keys(frames), backends=[...new Set(keys.map(k=>k.split('/')[0]))];
+options('compare',backends.map(b=>[b.toUpperCase(),b]));
+for(const id in layouts){
+ let button=document.createElement('button');button.textContent=({canyon:'Canyon',entrance:'Cave entrance',chamber:'Ceiling test'})[id];
+ button.onclick=()=>{scene=id;refresh()};button.id='btn'+id;$('scenes').append(button)
+}
+function wipe(){
+ let p=+$('wipe').value;
+ $('imageA').style.clipPath='inset(0 '+(100-p)+'% 0 0)';
+ $('mark').style.left=p+'%';$('tagA').hidden=p<20;$('tagB').hidden=p>80;
+ $('solo').textContent=p===0?'Compare':'Show B'
+}
+function render(){
+ for(let [side,id] of [['A','left'],['B','right']]){
+   const label=$(id).value,f=frames[key][label];
+   $('image'+side).src=key+'/frame-'+f+'.png'; $('tag'+side).textContent=label+' · '+f
+ }wipe()
+}
+const progression=[
+ ['First bounce','Second bounce','Early bounce','Bounce 12','Bounce 24','Bounce 48','Bounce 80','Bounce 107','Red bounce'],
+ ['Restore bounce 1','Restore bounce 2','Restore bounce 14','Restore bounce 35','Restored indirect','Restore bounce 160','Restore bounce 240']
+];
+function advance(){
+ const i=$('sequence').selectedIndex, list=progression[i];
+ $('step').max=list.length-1;
+ const label=list[+$('step').value];
+ $('left').value=i?'Red bounce':'Closed indirect';
+ $('right').value=label;
+ $('elapsed').textContent='+'+(frames[key][label]-(i?595:141))+' frames';
+ $('wipe').value=0;
+ render()
+}
+$('step').oninput=advance;
+$('sequence').onchange=()=>{$('step').value=0;advance()};
+function pair(){
+ $('elapsed').textContent='Scrub B';
+ let [name,a,b]=choices[$('pairs').selectedIndex];
+ $('left').value=a;$('right').value=b;$('wipe').value=48;render()
+}
+function refresh(){
+ key=$('compare').value+'/'+scene;
+ $('progress').style.display=scene==='chamber'?'flex':'none';
+ const [name,note,pairs]=layouts[scene];
+ for(let id in layouts)$('btn'+id).setAttribute('aria-pressed',String(scene===id));
+ $('subject').textContent=name;$('note').textContent=note;
+ choices=pairs.filter(p=>p.slice(1).every(s=>s in frames[key]));
+ options('pairs',choices.map((p,i)=>[p[0],i]));
+ for(let id of ['left','right'])options(id,Object.keys(frames[key]).map(s=>[s.startsWith('Travel')||s.startsWith('Underground')||s.startsWith('Recess')?'↗ '+s:s,s]));
+ for(let [id,file] of Object.entries({log:'engine.log',script:'edit.json',run:'run.json',profile:'profile.csv'}))$(id).href=key+'/'+file;
+ const m=metrics[key],g=m.median,c=m.chamber,pc=x=>(100*x).toFixed(1)+'%';
+ $('gpu').textContent='Shadows '+g.shadows_ms.toFixed(2)+' ms  ·  GI '+g.GI_ms.toFixed(2)+' ms  ·  Composition '+g.composition_ms.toFixed(2)+' ms  ·  '+g.pages+' pages  ·  '+g.atlas_B/1048576+' MiB atlas';
+ $('measurement').textContent=c?'Shadow footprint overlap '+pc(c.direct.open_iou)+' with the shaft open and '+pc(c.direct.blocked_iou)+' with the overhead block. Red bounce relative L1 error '+pc(c['Red bounce'].relative_l1)+'.':m.timings?'Enabling shadows and GI added '+m.timings.lighting_overhead_ms.toFixed(2)+' ms across the measured GPU passes.':m.underground_mean_display_rgb?'Mean display value in the sealed chamber '+m.underground_mean_display_rgb.Underground.toFixed(4)+'.':'';
+ pair()
+}
+$('left').onchange=$('right').onchange=render;$('compare').onchange=refresh;$('pairs').onchange=pair;
+$('wipe').oninput=wipe;$('solo').onclick=()=>{$('wipe').value=+$('wipe').value===0?48:0;wipe()};
+$('flip').onclick=()=>{let a=$('left').value;$('left').value=$('right').value;$('right').value=a;render()};
+refresh()
+</script></html>

@@ -23,6 +23,7 @@ namespace renderer {
         rhi::bindlessIndex pointLightsSrv;
         std::shared_ptr<MaterialPass> terrain;
     public:
+        std::shared_ptr<class TerrainLighting> lighting;
         LightingPass() : iRenderPass("LightingPass") {}
         void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) override;
         void addToGraph(renderGraph& graph, const RenderContext& ctx) override;

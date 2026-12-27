@@ -150,6 +150,7 @@ namespace rhi {
 
     graphicsPsoBuilder& graphicsPsoBuilder::setRenderTargetFormats(const std::vector<DXGI_FORMAT>& formats) {
         desc.NumRenderTargets = static_cast<UINT>(formats.size());
+        for (auto& f : desc.RTVFormats) f = DXGI_FORMAT_UNKNOWN;
         for (UINT i = 0; i < desc.NumRenderTargets; i++) {
             desc.RTVFormats[i] = formats[i];
         }

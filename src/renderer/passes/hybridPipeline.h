@@ -22,7 +22,10 @@ namespace renderer {
             passes.push_back(std::make_unique<ComputeTessellationPass>());
             passes.push_back(std::make_unique<GeometryPass>());
 
-            passes.push_back(std::make_unique<IndirectVoxelPass>(vManager));
+            auto voxelPass = std::make_unique<IndirectVoxelPass>(vManager);
+            auto lightingPass = std::make_unique<LightingPass>();
+            lightingPass->lighting = voxelPass->lighting;
+            passes.push_back(std::move(voxelPass));
 
             passes.push_back(std::make_unique<PageIdFeedbackPass>(vManager));
 #ifndef VOXEL_DX12_ONLY
@@ -33,7 +36,7 @@ namespace renderer {
             passes.push_back(std::make_unique<WorldPosProbePass>(vManager));
 #endif
 
-            passes.push_back(std::make_unique<LightingPass>());
+            passes.push_back(std::move(lightingPass));
 
             passes.push_back(std::make_unique<DebugViewPass>(vManager));
 

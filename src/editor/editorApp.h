@@ -71,6 +71,7 @@ namespace editor {
         bool headless = false;
         bool noSplash = false;
         bool exerciseShortcuts = false;
+        bool debugLayer = false;
         bool exerciseSplines = false;
         bool exerciseSplineGizmos = false;
 
@@ -211,9 +212,7 @@ namespace editor {
 
         bool initialize();
         void run();
-#ifdef VOXEL_DX12_ONLY
         ID3D12Device* nativeDevice() { return renderer.getDevice()->getNativeDevice(); }
-#endif
         bool failedComputeStartup() const { return computeStartupFailed; }
         bool failedToBoot() const { return bootStage == BootStage::Failed; }
 

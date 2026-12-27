@@ -8,6 +8,7 @@
 #include "core/pageIdFeedback.h"
 #include "editor/commands/editorUndo.h"
 #include "editor/editorScene.h"
+#include "editor/panels/lightingPanel.h"
 #include "editor/fileDialog.h"
 
 #include "compute/svo/svoWorldConfig.h"
@@ -281,6 +282,7 @@ namespace editor {
         if (showStatistics)       drawStatistics();
         if (showViewportSettings) drawViewportSettings();
         if (showWorldSettings)    drawWorldSettings();
+        if (showLighting && scene) lighting::drawPanel(*scene, showLighting);
         if (showStreamingMetrics) drawStreamingMetrics();
         if (showGeometryCache)    drawGeometryCache();
         if (showCacheTreemap)     drawCacheTreemapWindow();
@@ -492,6 +494,7 @@ namespace editor {
         ImGui::DockBuilderDockWindow("Camera Properties", rightTop);
         ImGui::DockBuilderDockWindow("Picker", bottom);
         ImGui::DockBuilderDockWindow("Details", rightBottom);
+        ImGui::DockBuilderDockWindow("Lighting", rightBottom);
         ImGui::DockBuilderDockWindow("Statistics", rightBottom);
         // Preserve the viewport toolbar on a fresh layout. A floating cache
         // window would cover both the spline and collision controls on CUDA.
@@ -544,6 +547,7 @@ namespace editor {
             ImGui::MenuItem("Statistics",        nullptr, &showStatistics);
             ImGui::MenuItem("Viewport Settings", nullptr, &showViewportSettings);
             ImGui::MenuItem("World Settings", nullptr, &showWorldSettings);
+            ImGui::MenuItem("Lighting", nullptr, &showLighting);
             ImGui::MenuItem("Camera Properties", nullptr, &showCameraPanel);
             ImGui::MenuItem("Geometry Cache", nullptr, &showGeometryCache);
             ImGui::MenuItem("Density Cache", nullptr, &showDensityCache);

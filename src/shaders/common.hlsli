@@ -71,6 +71,15 @@ cbuffer LightingData : register(b3)
     uint pointLightCount;
     uint w6Pool,w6Table,w6Enabled,w6View;
     float4 w6Grid;
+    float4x4 lightVP[4];
+    float4 splitEnds, shadowPitch, sky, fixture;
+    uint shadowMap, cascadeCount, shadowSize, pcf;
+    float depthBias, normalBias;
+    uint lightingView, lightingFrame;
+    float4 volume;
+    uint cells, pages, atlas, jobs;
+    float spacing, history, indirectScale;
+    uint useProbes;
 };
 
 cbuffer VoxelWorldData : register(b4)

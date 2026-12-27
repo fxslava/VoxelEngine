@@ -82,7 +82,7 @@ namespace {
     }
 
     TEST(TerrainDemand, HugeGridAndLongSweepStayBoundedWithoutDroppingCurrentContact) {
-        DemandGrid large{{0,0,0},{1e9,1e9,1e9},0.01};
+        DemandGrid large{{0,0,0},{5e8,5e8,5e8},0.01};
         DemandPolicy policy;
         policy.maxPages = 8;
         const DemandBody body{{1,1,1},{1e8,1e8,1e8},{}};

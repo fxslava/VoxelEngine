@@ -26,6 +26,10 @@ public:
     static void icon(ImVec2 p, float size, ImU32 color);
     bool toolbar();
     void overlay(DirectX::FXMMATRIX viewProjection, ImVec2 origin, ImVec2 size, bool hovered);
+    void translate(const DirectX::XMFLOAT4X4& view, const DirectX::XMFLOAT4X4& projection,
+                   bool hovered, bool local, float snap);
+    ImVec2 tangentHandle() const { return tangentPoint; }
+    ImVec2 scalarHandle(unsigned i) const { return i < 3 ? scalarPoints[i] : ImVec2{}; }
     void inspector();
     void route();
 
@@ -48,8 +52,10 @@ private:
     void erase(Spline& spline);
     void reverse(Spline& spline);
     void insert(Spline& spline, uint32_t span, float t);
-    void endDrag();
+    void endDrag(bool cancel = false);
     void drag(Spline& spline);
+    void applyDrag(Spline& spline, Vec offset, ImVec2 mouse);
+    Vec pivot(const Spline& spline) const;
     void profile(Spline& spline);
     bool selected(uint32_t i) const;
     uint32_t primary() const { return selection.empty() ? 0 : selection.back(); }
@@ -67,6 +73,10 @@ private:
     std::optional<Vec> draft;
     std::vector<uint32_t> selection;
     Handle hit, gesture;
+    bool tangentSelected = false;
+    bool translating = false;
+    Vec dragOrigin{};
+    ImVec2 tangentPoint{}, scalarPoints[3]{};
     ImGuiKey dragKey = ImGuiKey_None;
     std::optional<Spline> before;
     std::weak_ptr<compute::svo::VoxelDataProvider> vistaSource;

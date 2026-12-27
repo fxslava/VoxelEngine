@@ -111,6 +111,8 @@ namespace editor {
         void setFlySpeed(float metresPerSecond) { flySpeed = metresPerSecond; }
 
         void setSplineEditor(SplineEditor* editor) { splines = editor; }
+        ImVec2 splineTangentHandle() const;
+        ImVec2 splineScalarHandle(unsigned index) const;
 
         void setManipulationEnabled(bool enabled) { manipulationEnabled = enabled; }
 

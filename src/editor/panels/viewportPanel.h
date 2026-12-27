@@ -10,6 +10,7 @@
 
 namespace editor {
     class EditorScene;
+    class TerrainContact;
     class EditorUndo;
 
     inline constexpr int kGizmoTranslate = 7;
@@ -71,6 +72,7 @@ namespace editor {
 
     class ViewportPanel {
     public:
+        void setTerrainContact(TerrainContact& value) { contact = &value; }
         void initialize(const EditorShortcuts& shortcuts, EditorScene* editorScene, EditorUndo* undoHistory) {
             keys = &shortcuts;
             scene = editorScene;
@@ -135,6 +137,7 @@ namespace editor {
 
     private:
         const EditorShortcuts* keys = nullptr;
+        TerrainContact* contact = nullptr;
         void drawPlaceholder(const ImVec2& topLeft, const ImVec2& size);
         void drawOverlay(const ImVec2& topLeft);
         void drawViewportToolbar();

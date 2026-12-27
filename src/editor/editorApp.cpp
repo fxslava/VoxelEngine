@@ -204,6 +204,8 @@ namespace editor {
 #ifdef ENGINE_EDITOR
         editorUI.hierarchy().modelQuery.capture = [this] { return terrainSampler(true); };
 #endif
+        contact.configure(runOptions.headless);
+        editorUI.viewportControls().setTerrainContact(contact);
         contact.capture = [this](const compute::svo::CsgTree& tree) {
             return voxelWorld.captureBakeSampler(scene.registry(),tree);
         };
@@ -1512,7 +1514,8 @@ namespace editor {
                              "viewport's Trace menu to fly manually again.");
 
         if (headlessDriven || replayDriven) {
-            if (!replayDriven) constrain(true);
+            if (replayDriven) contact.suspendReplay();
+            else constrain(true);
             cameraDrag = CameraDrag::None;
             editorUI.viewportControls().setFlySpeed(camera.getFlySpeed());
             renderer.setCamera(camera.getViewMatrix(), camera.getProjectionMatrix());
@@ -1554,6 +1557,7 @@ namespace editor {
         if (!keys.blocksNavigation() && !keys.wheelConsumed() && viewport.hovered && io.MouseWheel != 0.0f) {
             camera.adjustSpeed(io.MouseWheel);
         }
+        contact.drawPanel(keys.labelFor(EditorAction::ToggleTerrainContact));
         constrain(false);
         editorUI.viewportControls().setFlySpeed(camera.getFlySpeed());
 
@@ -1831,12 +1835,18 @@ namespace editor {
                 if (runOptions.terrainScript.empty()) processSculptInput(frameCount,inputUs);
                 else if (frameCount >= 12 && !scene.fileBusy() && voxelWorld.snapshotReady()) {
                     try {
+                        auto& eye=runOptions.headlessEye;
+                        const DirectX::XMFLOAT3 prior{eye[0],eye[1],eye[2]};
                         if (terrainScript.tick(runOptions.terrainScript,frameCount,runOptions.headlessEye,scene,[this](bool live) { return terrainSampler(live); },brushDispatch,
                             [this](const std::vector<uint64_t>& ids) {
                                 voxelizeService.setBakeRoots(ids);
                                 editorUI.confirmVoxelizeWithoutPrompting(ids.front());
                             }, undoHistory, editorUI.hierarchy()))
                             runOptions.terrainScript.clear();
+                        // Replay a requested pose through the same controller as viewport
+                        // navigation. Headless runs apply their poses in applyHeadlessCamera.
+                        if (!runOptions.headless && (eye[0]!=prior.x || eye[1]!=prior.y || eye[2]!=prior.z))
+                            camera.setPose({eye[0],eye[1],eye[2]},camera.getYaw(),camera.getPitch(),camera.getFocusDistance());
                     } catch (const std::exception& e) {
                         LOG_ERROR("[TerrainScript] {}", e.what());
                         bootStage=BootStage::Failed;

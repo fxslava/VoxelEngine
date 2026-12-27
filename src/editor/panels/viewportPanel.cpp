@@ -4,6 +4,7 @@
 #include "compute/svo/csgTree.h"
 #include "editor/editorScene.h"
 #include "editor/fileDialog.h"
+#include "editor/terrainContact.h"
 #include "editor/panels/assetBrowser.h"
 #include "scene/transform.h"
 #include "editor/panels/debugOverlays.h"
@@ -453,6 +454,10 @@ namespace editor {
 
         if (open) {
             drawViewModeCombo();
+            if (contact) {
+                ImGui::SameLine();
+                contact->drawButton(keys->labelFor(EditorAction::ToggleTerrainContact));
+            }
 
 #ifdef ENGINE_EDITOR
             ImGui::SameLine();

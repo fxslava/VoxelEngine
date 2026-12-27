@@ -1,5 +1,6 @@
 #include "editor/input/editorShortcuts.h"
 #include "editor/sculptPalette.h"
+#include "editor/input/cameraPreference.h"
 #include <gtest/gtest.h>
 #include <fstream>
 #include <imgui_internal.h>
@@ -40,6 +41,23 @@ protected:
         palette.handleCommands(keys);
     }
 };
+
+TEST_F(Shortcuts, TerrainContactProfileAndRemapping) {
+    EXPECT_TRUE(loadCameraCollision(file));
+    ASSERT_TRUE(saveCameraCollision(file, false));
+    EXPECT_FALSE(loadCameraCollision(file));
+    ASSERT_TRUE(saveCameraCollision(file, true));
+    EXPECT_TRUE(loadCameraCollision(file));
+    { std::ofstream corrupt(file); corrupt << R"({"collision":"false"})"; }
+    EXPECT_TRUE(loadCameraCollision(file));
+    EXPECT_FALSE(saveCameraCollision({}, false));
+    ASSERT_TRUE(keys.assign(index(A::ToggleTerrainContact), ImGuiKey_F8, 0));
+    EXPECT_STREQ(keys.labelFor(A::ToggleTerrainContact), "F8");
+    press(ImGuiKey_F6);
+    EXPECT_FALSE(keys.consume(A::ToggleTerrainContact));
+    press(ImGuiKey_F8);
+    EXPECT_TRUE(keys.consume(A::ToggleTerrainContact));
+}
 
 TEST_F(Shortcuts, TerrainContactRespectsBusyAndCapturedInput) {
     c.busy = true;

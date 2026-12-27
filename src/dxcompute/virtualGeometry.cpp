@@ -1,6 +1,7 @@
 #include "dxcompute/virtualGeometry.h"
 #include "dxcompute/feedbackCoverage.h"
 #include "compute/svo/terrainStore.h"
+#include "compute/svo/vistaTrace.h"
 #include "renderer/vertex.h"
 #include "core/engineContext.h"
 #include <algorithm>
@@ -53,8 +54,12 @@ void VirtualGeometryManager::initializeResources(rhi::graphicsDevice& dev) {
         throw std::runtime_error("Cannot initialize geometry queue");
     DX_CHECK(gpu->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&ready_)));
     allocate(dev, pool_, Slots * 33ull * 33 * 33 * 4, "Density with positive halo");
-    for (auto& f : frames_)
+    for (auto& f : frames_) {
         allocate(dev, f.commands, Slots * sizeof(D3D12_DRAW_ARGUMENTS), "Indirect MC draws");
+        if (traceDecisions() && !f.indirectProof.create(dev.getAllocator(), f.commands.getSize(),
+                D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST))
+            throw std::runtime_error("Cannot allocate indirect draw trace");
+    }
     configureMesh();
     mesh_.initialize(gpu, Slots, Batch + Refresh, capacity_);
     LOG_INFO("DX12 geometry | {} density slots ({} bytes) | {} vertices per mesh buffer ({} bytes total)",
@@ -142,6 +147,10 @@ void VirtualGeometryManager::configureMesh() {
 
 void VirtualGeometryManager::invalidateMesh() {
     adaptive_.reset();
+    plan_.reset();
+    visible_.clear();
+    previous_.clear();
+    pendingRevision_ = 0;
     firstFrame_ = tick_ + 1;
     stableFrames_ = 0;
     minimumLod_ = stats_.minimumLod = 0;
@@ -233,6 +242,10 @@ void VirtualGeometryManager::refineCoverage(DirectX::XMFLOAT3 eye) {
         minimumLod_ = 0;
     }
     packet.setFeedbackEye(eye);
+    const auto interests = edits_ ? edits_->terrain().vistaInterests() : std::vector<SpatialInterest>{};
+    pendingRevision_ = 0;
+    for (const auto& interest : interests)
+        if (interest.pending) pendingRevision_ = std::max(pendingRevision_, interest.revision);
     stats_.vistaRoots = unsigned(roots_.size());
     stats_.feedbackIds = unsigned(packet.observations().size());
     const auto occupied = [&](Key k){ return source_.occupied(page(k)); };
@@ -253,7 +266,7 @@ void VirtualGeometryManager::refineCoverage(DirectX::XMFLOAT3 eye) {
         const float pitch = w.getVoxelSizeX();
         // An empty frontier drops all temporal split history immediately
         // without resetting the pressure controller on each Vista-only tick.
-        if (!packet.wantsPageVisibility()) {
+        if (!packet.wantsPageVisibility() && interests.empty()) {
             adaptive_.refine({}, {},w.gridX,w.gridY,w.gridZ,0,{},occupied,wanted_);
             wanted_ = roots_;
         } else {
@@ -261,7 +274,7 @@ void VirtualGeometryManager::refineCoverage(DirectX::XMFLOAT3 eye) {
             adaptive_.refine(roots_,hits,w.gridX,w.gridY,w.gridZ,
                 optional,
                 {(eye.x-w.worldMin.x)/pitch,(eye.y-w.worldMin.y)/pitch,
-                 (eye.z-w.worldMin.z)/pitch,packet.focalPixels},occupied,wanted_,minimumLod_,interest);
+                 (eye.z-w.worldMin.z)/pitch,packet.focalPixels},occupied,wanted_,minimumLod_,interest,interests);
             if (traceDecisions())
                 for (auto k : adaptive_.pendingInterests())
                     tracePage("interest",{pageKeyLod(k),pageKeyX(k),pageKeyY(k),pageKeyZ(k)},0,interest.revision);
@@ -333,6 +346,7 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
     refineCoverage(eye);
     auto needed = wanted_;
     expandNeededAncestors(needed, SVO_MAX_LODS);
+    if (AdaptiveResidency::enabled()) adaptive_.applyPriorities(needed);
     stats_.dependencies = unsigned(needed.size() - wanted_.size());
     stats_.minimumLod = minimumLod_;
     if (minimumLod_) {
@@ -341,6 +355,10 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
         needed.erase(std::remove_if(needed.begin(), needed.end(),
             [&](const auto& c) { return pageKeyLod(c.key) < minimumLod_; }), needed.end());
     }
+    protected_.clear();
+    for (const auto& c : needed)
+        if (c.demand.priority < 255) protected_.push_back(c.key);
+    if (pendingRevision_) residency_.retainForHandoff(visible_,needed,minimumLod_);
     const bool retain = AdaptiveResidency::enabled() && !needed.empty() &&
         !minimumLod_ && stats_.gpu.requiredVertices < .80f*capacity_;
     VoxelChunkKey tip;
@@ -349,6 +367,8 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
     residency_.plan(plan_, needed, Batch, Refresh,
                     AdaptiveResidency::retainSince(tick_,retain), focus, &visible_);
     if (traceDecisions()) {
+        traceVistaPlan(plan_);
+        tracePage("vistaPending", {}, unsigned(protected_.size()), pendingRevision_);
         for (const auto& [k,e] : residency_.pages()) if (e.dirty) {
             auto pending=e;
             pending.revision=source_.revision(page(k));
@@ -395,18 +415,25 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
 
 void VirtualGeometryManager::applyOperations(const Ops& ops) {
     residency_.apply(ops, tick_);
-    refreshed_.clear();
-    struct Job { Key key; uint64_t revision; bool ready, addition; };
+    submitted_.clear();
+    struct Job { Key key; unsigned slot, priority; uint64_t revision; bool ready, addition; };
     std::array<Job, Batch + Refresh> jobs{};
     size_t count = 0;
-    const auto prepare = [&](Key k, unsigned slot, bool addition) {
-        auto& job = jobs.at(count++);
-        job.key = k;
-        job.addition = addition;
-        job.ready = source_.stage(page(k, slot), job.revision);
-    };
-    for (auto& op : ops) prepare(op.addKey, op.slot, true);
-    for (auto k : residency_.refreshes()) prepare(k, residency_.pages().at(k).slot, false);
+    for (const auto& op : ops)
+        jobs.at(count++) = {op.addKey, op.slot, op.demand.priority, 0, false, true};
+    for (size_t i=0; i<residency_.refreshes().size(); ++i) {
+        const auto k=residency_.refreshes()[i];
+        jobs.at(count++) = {k, residency_.pages().at(k).slot, plan_.refreshes().at(i).demand.priority, 0, false, false};
+    }
+    // Merge the two bounded service lanes before staging. The same order
+    // controls upload bytes, density job indices and MC group indices.
+    std::stable_sort(jobs.begin(), jobs.begin()+count, [](const auto& a, const auto& b) {
+        return a.priority < b.priority;
+    });
+    for (size_t i=0; i<count; ++i) {
+        auto& job=jobs[i];
+        job.ready = source_.stage(page(job.key, job.slot), job.revision);
+    }
     // Recheck the whole submitted set. A brush can publish between two
     // individually valid stage() calls. Only changed dependencies defer.
     const bool raced = edits_ && edits_->contentGeneration() != generation_;
@@ -415,13 +442,16 @@ void VirtualGeometryManager::applyOperations(const Ops& ops) {
         if (job.ready && raced && job.revision != source_.revision(page(job.key))) job.ready = false;
         residency_.stage(job.key, job.revision, job.ready, job.addition);
         if (!job.ready) {
+            if (traceDecisions())
+                Residency::trace(job.addition ? "deferAdd" : "deferRefresh", job.key, {job.slot,0,job.revision});
             if (!job.addition) ++stats_.refreshDeferred;
             continue;
         }
+        submitted_.push_back({job.key,job.slot,!job.addition});
         if (job.revision) ++stats_.transfers;
         if (!job.addition) {
             auto submitted = residency_.pages().at(job.key);
-            refreshed_.emplace_back(job.key, submitted.slot);
+            ++stats_.refreshed;
             submitted.revision = job.revision;
             Residency::trace("refresh", job.key, submitted);
         }
@@ -435,7 +465,9 @@ void VirtualGeometryManager::flipTables() {
     residency_.flip();
     const auto ready = [&](Key k){ return residency_.readyForHandoff(k); };
     unsigned held=0;
+    previous_.swap(visible_);
     const unsigned missing=AdaptiveResidency::selectCover(wanted_,ready,ready,visible_,held);
+    residency_.preserveCover(previous_,visible_);
     adaptive_.retireInterests(wanted_,[&](Key k) {
         return visible_.count(k) && !residency_.needsRefresh(k);
     });
@@ -443,7 +475,6 @@ void VirtualGeometryManager::flipTables() {
     stats_.dirty = 0;
     for (auto& [k,e] : residency_.pages()) stats_.dirty += e.dirty;
     stats_.densityBytes = pool_.getSize();
-    stats_.refreshed += refreshed_.size();
     stats_.temperatures += visible_.size();
     stats_.requests += plan_.additions().size();
     stats_.frame = tick_;
@@ -481,26 +512,21 @@ void VirtualGeometryManager::flipTables() {
     if (missing && plan_.batch().empty() && !stats_.dirty) throw std::runtime_error("Unfunded vista coverage");
 }
 
-void VirtualGeometryManager::meshOperations(const Ops& ops) {
+void VirtualGeometryManager::meshOperations(const Ops&) {
     auto& f = frames_[front_];
     batch_.clear();
     survivors_.clear();
     std::array<bool, Slots> added{};
-    for (auto& op : ops) {
-        if (!residency_.drawable(op.addKey)) continue;
-        added[op.slot] = true;
-        batch_.push_back(page(op.addKey, op.slot, visible_.count(op.addKey) != 0));
-    }
-    for (auto [k, oldSlot] : refreshed_) {
-        auto slot = residency_.pages().at(k).slot;
-        ++stats_.refreshSlotChecks;
-        if (slot != oldSlot) {
+    for (const auto& job : submitted_) {
+        const auto& entry=residency_.pages().at(job.key);
+        if (job.refresh) ++stats_.refreshSlotChecks;
+        if (entry.slot != job.slot || added[entry.slot]) {
             ++stats_.refreshSlotChanges;
-            Residency::trace("slotChange", k, residency_.pages().at(k));
-            throw std::logic_error("DX12 refresh lost its density slot");
+            Residency::trace("slotChange",job.key,entry);
+            throw std::logic_error("DX12 submission lost exclusive density slot ownership");
         }
-        added[slot] = true;
-        batch_.push_back(page(k, slot, visible_.count(k) != 0));
+        added[entry.slot] = true;
+        batch_.push_back(page(job.key, entry.slot, visible_.count(job.key) != 0));
     }
     for (auto& [k,e] : residency_.pages())
         if (e.ready && !added[e.slot]) survivors_.push_back(page(k,e.slot,visible_.count(k) != 0));
@@ -516,7 +542,8 @@ void VirtualGeometryManager::meshOperations(const Ops& ops) {
         for (auto a = k; pageKeyLod(a) + 1 < SVO_MAX_LODS;) {
             a = parentKeyOf(a);
             auto it = residency_.pages().find(a);
-            if (it == residency_.pages().end() || !it->second.ready) continue;
+            if (it == residency_.pages().end() || !it->second.ready ||
+                residency_.wouldRegress(a,residency_.pages().at(k).revision)) continue;
             masks[it->second.slot] |= Page::Cover;
             masks[slot] |= Page::Available << pageKeyLod(a);
         }
@@ -570,6 +597,25 @@ void VirtualGeometryManager::meshOperations(const Ops& ops) {
     mesh_.record(cmd,batch_,survivors_,front_,pool_.getNative(),vertices.getNative(),
                  f.commands.getNative(),vertices_[1-front_].getNative(),reuse);
     list_.transitionBarrier(&vertices,D3D12_RESOURCE_STATE_COMMON);
+    if (traceDecisions()) {
+        f.bindings.clear();
+        f.incoming = batch_.size();
+        for (const auto& job : submitted_) {
+            const auto& e=residency_.pages().at(job.key);
+            f.bindings.push_back({job.key,job.slot,e.revision,job.refresh});
+        }
+        for (const auto& p : survivors_) {
+            const auto k=makePageKey(p.x,p.y,p.z,p.lod);
+            f.bindings.push_back({k,p.slot,residency_.pages().at(k).revision,false});
+        }
+        // Capture the post-compaction indirect arguments, including any
+        // pressure substitutions. Consume only on normal ring retirement.
+        if (!f.bindings.empty()) {
+            list_.transitionBarrier(&f.commands,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            cmd->CopyBufferRegion(f.indirectProof.getNative(),0,f.commands.getNative(),0,
+                                  f.bindings.size()*sizeof(D3D12_DRAW_ARGUMENTS));
+        }
+    }
     list_.transitionBarrier(&f.commands,D3D12_RESOURCE_STATE_COMMON);
     DX_CHECK(cmd->Close());
 
@@ -581,9 +627,23 @@ void VirtualGeometryManager::meshOperations(const Ops& ops) {
     DX_CHECK(device_->getMainQueue()->getNativeQueue()->Wait(ready_.Get(), tick_));
 
     if (wave41Tracing()) {
-        for (const auto& r : refreshed_) Residency::trace("publish", r.first, residency_.pages().at(r.first));
+        if (traceDecisions()) {
+            tracePage("dispatchTick",{},unsigned(submitted_.size()),tick_);
+            for (const auto& job : submitted_)
+                Residency::trace(job.refresh ? "dispatchRefresh" : "dispatchAdd",job.key,residency_.pages().at(job.key));
+        }
+        for (const auto& job : submitted_) if (job.refresh)
+            Residency::trace("publish", job.key, residency_.pages().at(job.key));
         for (auto k : visible_) Residency::trace("draw", k, residency_.pages().at(k));
     }
+    // Keep the published snapshot protected through the normal GPU
+    // retirement point. A newer preview cannot be retired by this frame.
+    f.acknowledge = 0;
+    if (pendingRevision_ && edits_ && !stats_.uncovered &&
+        edits_->contentGeneration()==generation_ &&
+        std::all_of(protected_.begin(),protected_.end(),[&](Key k) {
+            return residency_.drawable(k) && !residency_.needsRefresh(k);
+        })) f.acknowledge=pendingRevision_;
     packet.commands = &f.commands;
     packet.view = {vertices.getGpuAddress(), UINT(capacity_ * sizeof(renderer::vertex)), sizeof(renderer::vertex)};
     packet.ranges.clear();
@@ -615,7 +675,32 @@ void VirtualGeometryManager::inspect(unsigned index, uint64_t frame) {
     }
     if (invalid)
         throw std::runtime_error("Mesh compaction range invariant failed");
+    if (traceDecisions() && !f.bindings.empty()) {
+        tracePage("gpuTick",{},unsigned(f.bindings.size()),frame);
+        auto* readback=frames_[index].indirectProof.getNative();
+        D3D12_RANGE reads{0,f.bindings.size()*sizeof(D3D12_DRAW_ARGUMENTS)}, noWrites{};
+        void* mapped=nullptr;
+        DX_CHECK(readback->Map(0,&reads,&mapped));
+        const auto* args=static_cast<const D3D12_DRAW_ARGUMENTS*>(mapped);
+        for (size_t i=0; i<f.bindings.size(); ++i) {
+            const auto& b=f.bindings[i];
+            const Residency::Entry entry{b.slot,0,b.revision};
+            if (i<f.incoming) {
+                Residency::trace(b.refresh ? "completeRefresh" : "completeAdd",b.key,entry);
+                if (pageKeyLod(b.key)>=s.minimumLod)
+                    Residency::trace(b.refresh ? "installRefresh" : "installAdd",b.key,entry);
+            }
+            if (args[i].VertexCountPerInstance && args[i].InstanceCount)
+                Residency::trace("gpuDraw",b.key,entry);
+        }
+        readback->Unmap(0,&noWrites);
+        frames_[index].bindings.clear();
+    }
     if (frame < firstFrame_) return;
+    if (edits_ && f.acknowledge && !s.uncoveredPages && !s.minimumLod) {
+        edits_->terrain().acknowledgeVista(f.acknowledge);
+        frames_[index].acknowledge=0;
+    }
     stats_.gpuFrame = frame;
     stats_.gpu = s;
     if (frame == firstFrame_ || frame % 30 == 0 || frame == tick_)

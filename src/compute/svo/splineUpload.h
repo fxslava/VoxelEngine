@@ -2,6 +2,7 @@
 #include "compute/svo/csgContracts.h"
 #include "compute/svo/splineField.h"
 #include <cstring>
+#include <stdexcept>
 
 namespace compute::svo {
     // Leaf relocation is relative to the global program, never its shared
@@ -17,9 +18,12 @@ namespace compute::svo {
                 const auto& node=tree.nodes().at(leaf._pad);
                 const auto& path=*node.sweep;
                 const auto& params=path.parameters();
+                // CUDA resolves relative offsets with a signed 32-bit add.
+                if (bytes.size()>INT32_MAX) throw std::length_error("Spline batch exceeds 2 GiB");
                 auto [it,first]=offsets.try_emplace(leaf._pad,uint32_t(bytes.size()));
                 if (first) {
                     auto append=[&](const void* ptr,size_t count) {
+                        if (count>INT32_MAX-bytes.size()) throw std::length_error("Spline payload exceeds 2 GiB");
                         auto b=static_cast<const uint8_t*>(ptr);
                         bytes.insert(bytes.end(),b,b+count);
                     };

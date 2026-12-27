@@ -1,0 +1,205 @@
+[
+  {
+    "op": "capture",
+    "label": "overview",
+    "atFrame": 210
+  },
+  {
+    "op": "sample",
+    "key": [
+      0,
+      70,
+      13,
+      46
+    ],
+    "index": 18663,
+    "min": 0,
+    "max": 4
+  },
+  {
+    "op": "sample",
+    "key": [
+      0,
+      70,
+      14,
+      46
+    ],
+    "index": 5351,
+    "min": 20,
+    "max": 225
+  },
+  {
+    "op": "sample",
+    "key": [
+      0,
+      65,
+      12,
+      46
+    ],
+    "index": 31423,
+    "min": 0,
+    "max": 4
+  },
+  {
+    "op": "sample",
+    "key": [
+      0,
+      71,
+      12,
+      42
+    ],
+    "index": 27162,
+    "min": 0,
+    "max": 4
+  },
+  {
+    "op": "sample",
+    "key": [
+      0,
+      72,
+      12,
+      42
+    ],
+    "index": 27144,
+    "min": 140,
+    "max": 255
+  },
+  {
+    "op": "sample",
+    "key": [
+      0,
+      70,
+      13,
+      45
+    ],
+    "index": 19429,
+    "min": 0,
+    "max": 5
+  },
+  {
+    "op": "sample",
+    "key": [
+      0,
+      70,
+      13,
+      46
+    ],
+    "index": 18437,
+    "min": 0,
+    "max": 5
+  },
+  {
+    "op": "sample",
+    "key": [
+      0,
+      70,
+      13,
+      46
+    ],
+    "index": 18469,
+    "min": 0,
+    "max": 5
+  },
+  {
+    "op": "splinePoint",
+    "name": "Switchback",
+    "index": 2,
+    "position": [
+      -20,
+      0,
+      62
+    ]
+  },
+  {
+    "op": "sample",
+    "key": [
+      0,
+      70,
+      13,
+      46
+    ],
+    "index": 18663,
+    "min": 244,
+    "max": 255
+  },
+  {
+    "op": "sceneUndo"
+  },
+  {
+    "op": "sample",
+    "key": [
+      0,
+      70,
+      13,
+      46
+    ],
+    "index": 18663,
+    "min": 0,
+    "max": 4
+  },
+  {
+    "op": "teleport",
+    "eye": [
+      58,
+      161,
+      -337
+    ]
+  },
+  {
+    "op": "capture",
+    "label": "vault",
+    "atFrame": 380
+  },
+  {
+    "op": "teleport",
+    "eye": [
+      24,
+      155,
+      -321
+    ]
+  },
+  {
+    "op": "capture",
+    "label": "adit",
+    "atFrame": 490
+  },
+  {
+    "op": "teleport",
+    "eye": [
+      126,
+      152,
+      -370
+    ]
+  },
+  {
+    "op": "capture",
+    "label": "portal",
+    "atFrame": 600
+  },
+  {
+    "op": "teleport",
+    "eye": [
+      151,
+      168,
+      -342
+    ]
+  },
+  {
+    "op": "capture",
+    "label": "karst",
+    "atFrame": 710
+  },
+  {
+    "op": "teleport",
+    "eye": [
+      92,
+      162,
+      -313
+    ]
+  },
+  {
+    "op": "capture",
+    "label": "switchback",
+    "atFrame": 820
+  }
+]

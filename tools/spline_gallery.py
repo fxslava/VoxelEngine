@@ -54,15 +54,45 @@ path(30, "Vault", 5, 1, [(58, 158, -335), (58, 158, -291),
 path(40, "Karst", 1, 4, [(151, 164, -353, 14, 14), (150, 164, -315, 26, 19, -24),
     (154, 165, -286, 15, 16, 8), (162, 162, -259, 37, 31, 27),
     (150, 154, -232, 21, 12, -14), (155, 151, -170, 15, 20)], 20, 15, 1.8)
-path(50, "Spillway", 1, 4, [(196, 146, -330), (179, 123, -358),
-    (191, 99, -375), (169, 80, -395), (152, 64, -415), (169, 47, -444),
-    (148, 32, -480)], 14, 12, 1.4)
-path(60, "Causeway", 4, 3, [(3, 104, -401), (32, 111, -381), (67, 128, -364),
-    (86, 144, -341), (92, 148, -312)], 24, 12, 1.5, topRatio=.54)
-path(70, "Road deck", 6, 0, [(3, 110, -401), (32, 117, -381), (67, 134, -364),
-    (86, 150, -341), (92, 154, -312)], 13, 6, thickness=1.5)
+# The imported mountain is steep here. Keep a continuous channel across
+# ridges by sampling the actual VTA1 height pages under each control point.
+import struct
+journal = source.with_suffix(".layers") / doc["voxelSnapshot"]["id"] / "terrain.vta"
+pages = {}
+with journal.open("rb") as stream:
+    while header := stream.read(96):
+        row = struct.unpack("<24I", header)
+        if row[1] != 1:
+            break
+        assert row[12] == 0
+        data = stream.read(4096)
+        if row[6] == 0:
+            pages[row[7], row[9]] = data
+
+
+def ground(x, z):
+    u, v = [round((k+1000)*2.048) for k in (x, z)]
+    return round(struct.unpack_from("<f", pages[u//32, v//32], 4*(u%32+32*(v%32)))[0], 2)
+
+
+channel = []
+for i in range(23):
+    z = -320-7*i
+    x = round(171+16*math.cos(.63*i), 2)
+    channel.append((x, ground(x, z)-1, z, 15+3*math.sin(i)))
+path(50, "Spillway", 1, 4, channel, 16, 16, 1.4)
+# Keep a broad foundation beneath the road crown and the paired ribbons.
+road = [(3, 104, -401), (32, 111, -381), (67, 128, -364),
+        (86, 144, -341), (92, 147, -312), (92, 147, -296)]
+path(55, "Causeway / Foundation", 4, 3,
+     [(x, y-24, z) for x, y, z in road], 42, 49, 2, topRatio=.47)
+path(60, "Causeway", 4, 3, road, 24, 12, 1.5, topRatio=.54)
+path(70, "Road deck", 6, 0, [(x, y+6, z) for x, y, z in road], 13, 6, thickness=1.5)
 path(80, "Drainage channel", 6, 1, [(5, 110, -404), (33, 117, -385),
-    (70, 134, -368), (90, 150, -345), (96, 154, -312)], 1.8, 6, thickness=2)
+    (70, 134, -368), (90, 150, -345), (96, 153, -312), (96, 153, -296)], 1.8, 6, thickness=2)
+for i, (x, z, y) in enumerate([(126, -351, 142), (122, -334, 143)]):
+    path(82+i*2, "Aqueduct / Pier " + str(i+1), 3,
+         0, [(x, ground(x, z)-8, z), (x, y, z)], 14, 8, cornerRadius=1)
 # A reusable hollow, round-corner profile. Its two solids are never rendered by themselves.
 profile = entity(90, "Section / Hollow portal", (120, 157, -335),
                  voxelOperator=dict(op=1, operandA=uid(91), operandB=uid(92)))

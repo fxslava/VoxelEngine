@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -569,6 +570,28 @@ namespace core {
             return false;
         }
 
+        // A bad imported path must not clear the open scene or leave an
+        // empty knot vector for the inspector. Validate before mutation.
+        for (const auto& record : *entitiesIt) {
+            const auto path=record.find("voxelSpline");
+            if (path==record.end()) continue;
+            const auto pts=path->find("points");
+            const auto kind=readInt(*path,"profile",0);
+            if (!path->is_object() || pts==path->end() || !pts->is_array() ||
+                pts->size()<(readBool(*path,"closed",false) ? 3u : 2u) || pts->size()>65536 ||
+                kind<0 || kind>=static_cast<int>(SplineProfile::Count)) return false;
+            for (const auto& knot:*pts) {
+                if (!knot.is_object() || !knot.contains("position")) return false;
+                for (const char* key:{"position","tangent"}) {
+                    const auto v=knot.find(key);
+                    if (v==knot.end()) continue;
+                    if (!v->is_array() || v->size()!=3) return false;
+                    for (const auto& a:*v)
+                        if (!a.is_number() || !std::isfinite(a.get<float>())) return false;
+                }
+            }
+        }
+
         registry.clear();
 
         const auto voxelIt = document.find("voxelWorld");
@@ -893,7 +916,6 @@ namespace core {
                 path.smooth = readBool(*it,"smooth",true);
                 path.closed = readBool(*it,"closed",false);
                 const auto kind = static_cast<uint32_t>(readInt(*it,"profile",0));
-                if (kind >= static_cast<uint32_t>(SplineProfile::Count)) throw std::runtime_error("Invalid spline profile");
                 path.profile = static_cast<SplineProfile>(kind);
                 path.cornerRadius = readFloat(*it,"cornerRadius",1);
                 path.topRatio = readFloat(*it,"topRatio",.6f);
@@ -906,7 +928,6 @@ namespace core {
                 path.sliceRotation = readFloat3(*it,"sliceRotation",{});
                 path.points.clear();
                 const auto& points = it->at("points");
-                if (!points.is_array() || points.size()>65536) throw std::runtime_error("Invalid spline points");
                 for (const auto& value : points) {
                     auto& p = path.points.emplace_back();
                     p.position = readFloat3(value,"position",{});

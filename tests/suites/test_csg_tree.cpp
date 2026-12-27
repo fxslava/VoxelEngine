@@ -1587,3 +1587,13 @@ TEST(CsgSpline, SceneRoundTripPreservesProfileLinksFramesAndPointAttributes) {
     EXPECT_EQ(before.find(id)->sliceKey, after.find(id)->sliceKey);
     EXPECT_EQ(before.find(id)->sweepKey, after.find(id)->sweepKey);
 }
+
+TEST(CsgSpline, BadKnotsLeaveTheOpenSceneIntact) {
+    TreeFixture world;
+    const auto id=world.addSpline({});
+    EXPECT_FALSE(core::SceneSerializer::fromJson(world.registry,
+        R"({"entities":[{"voxelSpline":{"points":[]}}]})"));
+    EXPECT_FALSE(core::SceneSerializer::fromJson(world.registry,
+        R"({"entities":[{"voxelSpline":{"points":[{"position":[0,0,0]},{"position":[0,0,1e100]}]}}]})"));
+    EXPECT_EQ(world.splineOf(id).points.size(),2u);
+}

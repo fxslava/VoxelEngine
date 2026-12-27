@@ -80,7 +80,10 @@ bool CsgEvaluator::ensureProgramCapacity(uint32_t bytes) {
     if (bytes <= m_programCapacity && m_dPrograms) return true;
 
     uint32_t capacity = m_programCapacity ? m_programCapacity : static_cast<uint32_t>(sizeof(CsgProgram));
-    while (capacity < bytes) capacity *= 2u;
+    while (capacity < bytes) {
+        if (capacity > UINT32_MAX/2u) { capacity=bytes; break; }
+        capacity *= 2u;
+    }
 
     if (m_dPrograms) {
         CUDA_CHECK(cuMemFree(m_dPrograms));

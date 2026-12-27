@@ -124,10 +124,14 @@ def landscape(canyon):
                    light(600, 'All restored')]
     else:
         frames += [dict(op='teleport', eye=[-304.6875, -42.1875, -171.875]),
-                   light(320, 'Underground material', 1),
-                   light(321, 'Underground direct', 3),
-                   light(322, 'Underground bounce', 6),
-                   light(323, 'Underground')]
+                   light(320, 'Underground streaming material', 1),
+                   light(321, 'Underground streaming direct', 3),
+                   light(322, 'Underground streaming bounce', 6),
+                   light(323, 'Underground streaming'),
+                   light(520, 'Underground material', 1),
+                   light(521, 'Underground direct', 3),
+                   light(522, 'Underground bounce', 6),
+                   light(523, 'Underground')]
     if not canyon:
         # Keep the original day capture to expose streaming artifacts and
         # wait another 160 frames before the matched isolation comparisons.

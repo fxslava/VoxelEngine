@@ -258,6 +258,28 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
         if (parentOfMap.find(uuid) == parentOfMap.end()) m_roots.push_back(uuid);
     }
 
+    // Groups own transforms and visibility only. Keep the expressions in
+    // stack order even when their Outliner parents are different.
+    std::unordered_map<uint64_t, std::vector<uint64_t>> members;
+    for (auto id : ordered) {
+        const auto& c = registry.get<core::VoxelNodeComponent>(entityByUuid.at(id));
+        if (c.group && (parentOfMap.count(id) || registry.any_of<core::VoxelPrimitiveComponent,
+                core::VoxelOperatorComponent,core::ProceduralLayerComponent,core::VoxelLayerComponent>(entityByUuid.at(id)))) {
+            m_rejected.push_back(id);
+            continue;
+        }
+        if (!c.parentGroup) continue;
+        auto found = entityByUuid.find(c.parentGroup);
+        if (parentOfMap.count(id) || found==entityByUuid.end() ||
+            !registry.get<core::VoxelNodeComponent>(found->second).group) {
+            m_rejected.push_back(id);
+            continue;
+        }
+        members[c.parentGroup].push_back(id);
+        parentOfMap[id] = c.parentGroup;
+    }
+    std::erase_if(m_roots,[&](auto id){return parentOfMap.count(id)!=0;});
+
     struct Pending {
         uint64_t uuid;
         uint64_t parent;
@@ -298,6 +320,7 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
         node.parent    = pending.parent;
         node.slot      = pending.slot;
         node.enabled   = nodeComponent.enabled;
+        node.isGroup   = nodeComponent.group;
         node.depth     = pending.depth;
 
         node.effectiveEnabled = pending.parentEnabled && nodeComponent.enabled;
@@ -331,7 +354,7 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
             if (node.isPrimitive) fillShapeSnapshot(registry, entity, kind, node.shape);
         }
 
-        if (pending.parent != 0) {
+        if (pending.parent != 0 && !registry.get<core::VoxelNodeComponent>(entityByUuid.at(pending.parent)).group) {
             const entt::entity parentEntity = entityByUuid[pending.parent];
 
             if (const auto* parentOp = registry.try_get<core::VoxelOperatorComponent>(parentEntity)) {
@@ -376,7 +399,11 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
         m_globals.push_back(resolved);
         m_locals.push_back(localAffine);
 
-        if (node.isOperator || node.isProceduralLayer) {
+        if (node.isGroup) {
+            const auto& children = members[node.uuid];
+            for (auto it=children.rbegin(); it!=children.rend(); ++it)
+                stack.push_back({*it,node.uuid,-1,pending.depth+1,node.effectiveEnabled});
+        } else if (node.isOperator || node.isProceduralLayer) {
             const auto found = childrenOf.find(node.uuid);
             if (found != childrenOf.end()) {
                 for (int slot = 1; slot >= 0; --slot) {
@@ -414,6 +441,10 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
             continue;
         }
 
+        if (node.isGroup) {
+            for (auto id:members[node.uuid]) m_solid[index]=boundsHull(m_solid[index],solidBounds(id));
+            continue;
+        }
         if (node.isOperator) {
             WorldBounds a, b;
             if (node.operandA != 0) {
@@ -507,7 +538,8 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
         }
     }
 
-    m_layerStack = m_roots;
+    for (const auto& n : m_nodes)
+        if (!n.isGroup && (!n.parent || find(n.parent)->isGroup)) m_layerStack.push_back(n.uuid);
 
     std::stable_sort(m_layerStack.begin(), m_layerStack.end(),
                      [this](uint64_t a, uint64_t b) {
@@ -544,7 +576,7 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
         const CsgNode& node = m_nodes[i];
 
         PreviousState state;
-        state.influence = m_influence[i];
+        state.influence = node.isGroup ? WorldBounds{} : m_influence[i];
         state.signature = nodeSignature(i);
 
         const auto found = m_previous.find(node.uuid);
@@ -705,7 +737,10 @@ bool CsgTree::canParent(uint64_t child, uint64_t parent) const {
     if (indexOf(parent) == kNoIndex) return false;
 
     const CsgNode* parentNode = find(parent);
-    if (!parentNode || !(parentNode->isOperator || parentNode->isProceduralLayer)) return false;
+    if (!parentNode || !(parentNode->isGroup || parentNode->isOperator || parentNode->isProceduralLayer)) return false;
+    const auto* moving = find(child);
+    if (moving->isGroup && !parentNode->isGroup) return false;
+    if (parentNode->isGroup && moving->parent && !find(moving->parent)->isGroup) return false;
 
     for (uint64_t walk = parent; walk != 0; walk = parentOf(walk)) {
         if (walk == child) return false;

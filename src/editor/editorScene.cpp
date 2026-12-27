@@ -342,12 +342,58 @@ namespace editor {
         return copy;
     }
 
+    void EditorScene::select(entt::entity entity, bool toggle) {
+        if (!toggle) clearSelection();
+        if (!world.valid(entity)) return;
+        if (toggle && isSelected(entity)) std::erase(selectionSet,entity);
+        else selectionSet.push_back(entity);
+        selected = selectionSet.empty() ? entt::null : selectionSet.back();
+    }
+
+    bool EditorScene::isSelected(entt::entity entity) const {
+        return world.valid(entity) && std::find(selectionSet.begin(),selectionSet.end(),entity)!=selectionSet.end();
+    }
+
+    std::vector<uint64_t> EditorScene::selectedIds() const {
+        std::vector<uint64_t> result;
+        for (auto e:selectionSet) if (world.valid(e) && uuidOf(e)) result.push_back(uuidOf(e));
+        return result;
+    }
+
+    bool EditorScene::locked(entt::entity entity) const {
+        if (!world.valid(entity)) return false;
+        for (int depth=0;depth<core::kMaxCsgDepth;++depth) {
+            auto* c=world.try_get<core::VoxelNodeComponent>(entity);
+            if (!c || c->locked) return c!=nullptr;
+            const auto* parent=csgTree().find(csgTree().parentOf(uuidOf(entity)));
+            if (!parent || !world.valid(parent->entity)) return false;
+            entity=parent->entity;
+        }
+        return true;
+    }
+
+    std::vector<uint64_t> EditorScene::selectedLayers() const {
+        std::vector<uint64_t> result;
+        const auto& tree=csgTree();
+        for (auto id:tree.layerStack()) {
+            const auto* layer=tree.find(id);
+            if (!layer || layer->isLayer) continue;
+            bool picked=false;
+            for (auto p=layer;p;p=tree.find(p->parent)) picked |= isSelected(p->entity);
+            if (!picked && layer->isProceduralLayer) {
+                auto* content=tree.find(layer->layerContent);
+                picked=content && isSelected(content->entity);
+            }
+            if (picked) result.push_back(id);
+        }
+        return result;
+    }
+
     void EditorScene::destroyEntity(entt::entity entity) {
         if (!world.valid(entity)) return;
 
-        if (selected == entity) {
-            selected = entt::null;
-        }
+        std::erase(selectionSet,entity);
+        if (selected == entity) selected = selectionSet.empty() ? entt::null : selectionSet.back();
         world.destroy(entity);
         markDirty();
     }
@@ -380,6 +426,9 @@ namespace editor {
             if (uuid != 0 && !seen.insert(uuid).second) continue;
 
             plan.entities.push_back(entity);
+            if (const auto* n=world.try_get<core::VoxelNodeComponent>(entity); n && n->group)
+                for (auto child:world.view<core::VoxelNodeComponent>())
+                    if (world.get<core::VoxelNodeComponent>(child).parentGroup==uuid) stack.push_back(child);
 
             uint64_t slots[2] = { 0, 0 };
             if (const auto* op = world.try_get<core::VoxelOperatorComponent>(entity)) {
@@ -468,7 +517,7 @@ namespace editor {
         if (!bindEditGrid(editsOf(world), core::SceneSerializer::voxelSettingsOf(world)))
             message = "Cannot initialize the edit journal for this grid.";
 
-        selected = entt::null;
+        clearSelection();
         scenePath.clear();
         material::load({});
         dirty = false;
@@ -916,7 +965,7 @@ namespace editor {
     void EditorScene::finishLoad(const std::string& path) {
         ++editSerial;
         message.clear();
-        selected = entt::null;
+        clearSelection();
 
         requestReferencedAssets();
 
@@ -941,7 +990,7 @@ namespace editor {
 
         requestReferencedAssets();
 
-        selected = findByUUID(snapshotSelectionUuid);
+        select(findByUUID(snapshotSelectionUuid));
 
         snapshotSelectionUuid = 0;
         snapshot.clear();

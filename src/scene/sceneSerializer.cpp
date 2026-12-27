@@ -195,7 +195,10 @@ namespace core {
             if (const auto* node = registry.try_get<VoxelNodeComponent>(entity)) {
                 record["voxelNode"] = {
                     { "enabled",  node->enabled },
-                    { "expanded", node->expandedInOutliner }
+                    { "expanded", node->expandedInOutliner },
+                    { "locked", node->locked },
+                    { "group", node->group },
+                    { "parentGroup", uuidToString(node->parentGroup) }
                 };
                 wroteAnything = true;
             }
@@ -785,6 +788,9 @@ namespace core {
                 node.enabled            = readBool(*it, "enabled",  node.enabled);
                 node.expandedInOutliner = readBool(*it, "expanded", node.expandedInOutliner);
 
+                node.locked = readBool(*it, "locked", false);
+                node.group = readBool(*it, "group", false);
+                node.parentGroup = uuidFromString(readString(*it, "parentGroup"));
                 registry.emplace<VoxelNodeComponent>(entity, node);
             }
 

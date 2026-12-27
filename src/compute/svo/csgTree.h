@@ -49,6 +49,7 @@ namespace compute::svo {
 
         int slot = -1;
 
+        bool isGroup = false;
         bool isOperator  = false;
 
         bool isLayer     = false;

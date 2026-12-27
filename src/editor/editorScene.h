@@ -44,8 +44,12 @@ namespace editor {
         const entt::registry& registry() const { return world; }
 
         entt::entity selection() const { return selected; }
-        void select(entt::entity entity) { selected = entity; }
-        void clearSelection() { selected = entt::null; }
+        void select(entt::entity entity, bool toggle=false);
+        bool isSelected(entt::entity entity) const;
+        bool locked(entt::entity entity) const;
+        std::vector<uint64_t> selectedIds() const;
+        std::vector<uint64_t> selectedLayers() const;
+        void clearSelection() { selected = entt::null; selectionSet.clear(); }
         bool hasSelection() const { return selected != entt::null && world.valid(selected); }
 
         uint64_t uuidOf(entt::entity entity) const;
@@ -189,6 +193,7 @@ namespace editor {
         core::MaterialLibrary* materials = nullptr;
 
         entt::entity selected = entt::null;
+        std::vector<entt::entity> selectionSet;
 
         std::unique_ptr<compute::svo::CsgTree> csgTreeState;
 

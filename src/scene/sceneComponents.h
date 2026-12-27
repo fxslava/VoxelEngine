@@ -193,6 +193,9 @@ namespace core {
         bool enabled = true;
 
         bool expandedInOutliner = true;
+        bool locked = false;
+        bool group = false;
+        uint64_t parentGroup = 0; // only transform groups and root expressions may opt in
     };
 
     struct ProceduralLayerComponent {

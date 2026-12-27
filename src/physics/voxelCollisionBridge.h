@@ -7,6 +7,13 @@
 
 namespace physics {
     class PhysicsEngine;
+    struct CookedChunk;
+
+    struct CapsuleMove {
+        Double3 position;
+        bool blocked = false;
+        bool overlap = false;
+    };
 
     struct ChunkKey {
         int32_t  x   = 0;
@@ -65,6 +72,16 @@ namespace physics {
         bool isInitialized() const;
 
         bool setChunkMesh(const ChunkKey& key, const ChunkMeshView& mesh);
+
+        // Cook on workers with Jolt initialized. Drain jobs and release results
+        // before shutting down the physics runtime. Only the step owner installs.
+        static std::shared_ptr<const CookedChunk> cook(const ChunkMeshView& mesh);
+        static size_t cookedBytes(const std::shared_ptr<const CookedChunk>& chunk);
+        bool install(const ChunkKey& key, const std::shared_ptr<const CookedChunk>& chunk);
+
+        // Sweep against this bridge's installed terrain between publications.
+        // halfSegment excludes the hemispheres. Zero selects a sphere.
+        CapsuleMove moveCapsule(Double3 centre, Double3 displacement, float radius, float halfSegment) const;
 
         void releaseChunk(const ChunkKey& key);
 

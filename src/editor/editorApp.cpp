@@ -1718,7 +1718,28 @@ namespace editor {
                 const bool live=!runOptions.liveSculpt.empty();
                 const auto press=runOptions.sculptStart;
                 const auto release=press+(live?110u:13u);
-                if (runOptions.exerciseSculpt && frameCount>=press-20 && frameCount<=release+(live?20u:17u)) {
+                if (!runOptions.strokeReplay.empty()) {
+                    const StrokeReplay replay{runOptions.strokeReplay, int(frameCount)-int(press)};
+                    const auto& viewport=editorUI.viewportControls();
+                    auto o=viewport.imageOrigin(), s=viewport.imageExtent();
+                    const auto f=replay.tick;
+                    const float t=std::clamp(float(f)/109.f,0.f,1.f);
+                    const bool outside=replay.route=="outside" && replay.gap();
+                    const ImVec2 point{o.x+s.x*(outside ? -0.02f : .415f+t*.17f),o.y+s.y*.5f};
+                    if (f==-14 && replay.route!="height")
+                        terrainPanel.configureClayReplay(runOptions.clayAlpha,runOptions.clayRadius,runOptions.captureDir);
+                    // Look away from the terrain, exercising the real picker on empty space.
+                    if (replay.sky())
+                        camera.setPose(camera.getPosition(),0.f,-1.45f,camera.getFocusDistance());
+                    renderer.replayStroke(point,replay);
+                    inputUs=clockUs();
+                    if (f>=-28 && f<=238) {
+                        LOG_INFO("[SculptInput] {} mouse {:.2f} {:.2f} left {}",frameCount,point.x,point.y,replay.down());
+                        if (auto edits=editsOf(scene.registry()); edits && (f==-1 || f==153 || f==198 || f==238))
+                            LOG_INFO("[StrokeState] tick={} generation={} pages={} busy={}",f,edits->terrain().generation(),
+                                     edits->terrain().stats().pages,terrainPanel.busy());
+                    }
+                } else if (runOptions.exerciseSculpt && frameCount>=press-20 && frameCount<=release+(live?20u:17u)) {
                     if (live && frameCount==press-20)
                         terrainPanel.setReplayBrush(runOptions.liveSculpt.find("voxel")!=std::string::npos);
                     if (live && frameCount==release && runOptions.liveSculpt.find("cancel-")==0)
@@ -1970,7 +1991,9 @@ namespace editor {
 #endif
             const uint64_t frame = frameCount + 1;
             if (!runOptions.captureDir.empty() &&
-                (frame == 45 || ((runOptions.exerciseSculpt || runOptions.exerciseShortcuts) && frame == 60) || frame == 85 || frame == 125 || frame == 210 ||
+                ((!runOptions.strokeReplay.empty() && (frame==runOptions.sculptStart || frame==runOptions.sculptStart+32 ||
+                  frame==runOptions.sculptStart+55 || frame==runOptions.sculptStart+153 || frame==runOptions.sculptStart+198)) ||
+                 frame == 45 || ((runOptions.exerciseSculpt || runOptions.exerciseShortcuts) && frame == 60) || frame == 85 || frame == 125 || frame == 210 ||
                  frame == 240 || frame == 300 || frame == 540 || frame == runOptions.exitAfterFrame)) {
                 renderer.captureNextFrame((std::filesystem::path(runOptions.captureDir)
                     / ("frame-" + std::to_string(frame) + ".png")).string());

@@ -251,7 +251,10 @@ namespace editor {
             // Deterministic validation input stays inside this editor instance.
             auto& io=ImGui::GetIO();
             io.ClearEventsQueue();
-            if (shortcutFrame >= 0) {
+            if (!strokeReplay.route.empty()) {
+                strokeReplay.enqueue(io,replayPoint);
+                strokeReplay={};
+            } else if (shortcutFrame >= 0) {
                 shortcutReplay::enqueue(io, shortcutFrame, replayPoint);
                 shortcutFrame = -1;
             } else {

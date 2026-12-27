@@ -70,6 +70,9 @@ def run(app, backend, scene, name, folder, index, mode):
     if mode == "measure":
         if f"[BrushValidation] backend={backend} passed=1" not in data:
             raise RuntimeError(f"Missing kernel probe, see {log}")
+        probes = [line for line in data.splitlines() if f"[SmoothValidation] backend={backend} " in line]
+        if len(probes) != 34 or not all("passed=1" in line for line in probes):
+            raise RuntimeError(f"Incomplete Smooth validation in {log}")
         metrics = audit(folder, folder / "analysis", press)
         print(backend, metrics["changed_input_to_center_present_us"], flush=True)
         if not metrics["deadline_gate"] or not metrics["retained_gate"]:

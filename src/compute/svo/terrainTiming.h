@@ -12,6 +12,9 @@ struct TerrainTiming {
     uint64_t samples=0, dispatches=0;
 };
 inline thread_local TerrainTiming terrainTiming;
+// Kernel probes use a separate store on the calling thread. Preserve all
+// their lifecycle events without aliasing the active scene's revisions.
+inline thread_local bool terrainProbeActive=false;
 struct TerrainStageTimer {
     TerrainTiming::Duration& value;
     std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();

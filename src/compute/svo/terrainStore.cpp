@@ -1,5 +1,6 @@
 #include "compute/svo/terrainStore.h"
 #include "wave41Trace.h"
+#include "terrainTiming.h"
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -648,7 +649,7 @@ struct TerrainStore::Transaction::State {
             owner.preview.reset();
             owner.counts.previewBytes=0;
             ++owner.view;
-            tracePage("withdraw",{},0,owner.view);
+            tracePage(terrainProbeActive ? "probeWithdraw" : "withdraw",{},0,owner.view);
             gate.unlock();
             // No new reader can acquire the tail. Drain old reads before
             // truncation and remove all decoded entries at recycled offsets.
@@ -824,7 +825,7 @@ bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBound
             o.focus=*focus;
             o.focusView=revision;
         }
-        tracePage("preview",{},0,revision);
+        tracePage(terrainProbeActive ? "probePreview" : "preview",{},0,revision);
         p.failed=false;
     }
     if(outRevision) *outRevision=o.view;

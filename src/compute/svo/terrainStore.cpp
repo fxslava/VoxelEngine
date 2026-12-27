@@ -2,6 +2,7 @@
 #include "wave41Trace.h"
 #include "terrainTiming.h"
 #include <condition_variable>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -157,7 +158,7 @@ struct Index {
     // Mark sparse XZ columns with Y intervals. Sampling a page subsequently
     // takes the maximum over its halo owners. Two additional sample widths
     // cover gradient/transition support on either side at each world level.
-    bool invalidate(const VoxelEditGrid& grid,const TerrainBounds& bounds,uint64_t seq) {
+    bool invalidate(const VoxelEditGrid& grid,const TerrainBounds& bounds,uint64_t seq,bool audit=false) {
         const double origin[]={grid.originX,grid.originY,grid.originZ};
         const uint32_t size[]={grid.x,grid.y,grid.z};
         for(int i=0;i<3;++i)
@@ -177,6 +178,8 @@ struct Index {
             for(auto z=lo[2];z<=hi[2];++z) for(auto x=lo[0];x<=hi[0];++x) {
                 auto& e=edit({lod,int32_t(x),int32_t(lo[1]),int32_t(z)});
                 mark(e,int32_t(lo[1]),int32_t(hi[1]),seq);
+                if (audit) tracePage("vistaStamp",{lod,int32_t(x),int32_t(lo[1]),int32_t(z)},
+                                     uint32_t(hi[1]),seq);
                 if(columns>1048576 || stamps>2097152) return false;
             }
         }
@@ -254,6 +257,72 @@ struct TerrainStore::PreviewFrame {
     SpatialInterest interest;
 };
 
+namespace {
+// One queue for the current transaction and one for committed tails. A
+// rollback can discard its own footprints without erasing an earlier stroke.
+// Saturation widens the nearest region conservatively, never drops support.
+struct PendingVista {
+    std::array<SpatialInterest,64> entries{};
+    size_t count=0;
+
+    void add(SpatialInterest value) {
+        size_t best=0;
+        double cost=DBL_MAX;
+        value.pending=true;
+        for(size_t i=0;i<count;++i) {
+            const auto& e=entries[i];
+            double growth=0;
+            bool intersects=e.owner==value.owner;
+            for(int d=0;d<3;++d) {
+                intersects &= e.low[d]<=value.high[d] && value.low[d]<=e.high[d];
+                growth+=(std::max)(0.,value.high[d]-e.high[d])+(std::max)(0.,e.low[d]-value.low[d]);
+            }
+            if(intersects) { best=i; cost=0; break; }
+            if(growth<cost) { best=i; cost=growth; }
+        }
+        if(count<entries.size() && (count==0 || cost>0 || entries[best].owner!=value.owner)) {
+            entries[count++]=value;
+            return;
+        }
+        auto& e=entries[best];
+        for(int d=0;d<3;++d) {
+            e.low[d]=(std::min)(e.low[d],value.low[d]);
+            e.high[d]=(std::max)(e.high[d],value.high[d]);
+        }
+        if(value.revision>=e.revision) {
+            e.owner=value.owner;
+            e.revision=value.revision;
+        }
+    }
+
+    void retire(uint64_t revision) {
+        size_t keep=0;
+        for(size_t i=0;i<count;++i)
+            if(entries[i].revision>revision) entries[keep++]=entries[i];
+        count=keep;
+    }
+};
+
+bool convertVista(const VistaRequest& request,const VoxelEditGrid& grid,uint64_t view,SpatialInterest& out) {
+    if(!valid(grid) || !request.owner || request.priority>=255 || request.target>10 ||
+       request.throughRevision>view || (request.resources & ~(VistaRequest::Density | VistaRequest::Geometry)))
+        return false;
+    const double origin[]={grid.originX,grid.originY,grid.originZ};
+    for(int i=0;i<3;++i) {
+        out.low[i]=(request.bounds.low[i]-origin[i])/grid.pitch;
+        out.high[i]=(request.bounds.high[i]-origin[i])/grid.pitch;
+        if(!std::isfinite(out.low[i]) || !std::isfinite(out.high[i]) || out.low[i]>out.high[i]) return false;
+    }
+    out.owner=request.owner;
+    out.priority=request.priority;
+    out.target=request.target;
+    out.resources=request.resources;
+    out.pending=request.throughRevision!=0;
+    out.revision=out.pending ? request.throughRevision : (std::max)(view,uint64_t(1));
+    return true;
+}
+}
+
 struct TerrainStore::Impl {
     // Lock order: writer (authoring only), publication, then index mutex.
     // Transfers and readers do not need the publication gate.
@@ -264,6 +333,12 @@ struct TerrainStore::Impl {
     std::shared_ptr<Index> live;
     std::shared_ptr<const PreviewFrame> preview;
     History history;
+    std::map<VistaHandle,SpatialInterest> interests;
+    PendingVista editing, committed;
+    void clearVista() {
+        interests.clear();
+        editing.count=committed.count=0;
+    }
     VoxelEditGrid grid{};
     uint64_t seq=0,end=0,clock=0,view=0,focusView=0;
     VoxelChunkKey focus{};
@@ -334,6 +409,8 @@ struct TerrainStore::Impl {
         std::lock_guard lock(mutex);
         live.swap(next);
         preview.reset();
+        for(size_t i=0;i<editing.count;++i) committed.add(editing.entries[i]);
+        editing.count=0;
         ++seq;
         ++view;
         end=pos+sizeof(marker);
@@ -420,6 +497,7 @@ void TerrainStore::close() {
     std::lock_guard lock(m->mutex);
     m->live.reset();
     m->preview.reset();
+    m->clearVista();
     m->queue.clear();
     m->cache.clear();
     m->history={};
@@ -434,6 +512,7 @@ bool TerrainStore::bindGrid(VoxelEditGrid g) {
     if(std::memcmp(&m->grid,&g,sizeof(g))==0) return true;
     std::unique_lock write(m->writer,std::try_to_lock);
     if(!write || m->seq) return false;
+    m->clearVista();
     m->grid=g;
     return true;
 }
@@ -452,6 +531,55 @@ bool TerrainStore::previewFocus(VoxelChunkKey& out) const {
 SpatialInterest TerrainStore::previewInterest() const {
     std::lock_guard lock(m->mutex);
     return m->preview ? m->preview->interest : SpatialInterest{};
+}
+VistaHandle TerrainStore::registerVista(const VistaRequest& request) {
+    static std::atomic<VistaHandle> next{1};
+    std::lock_guard lock(m->mutex);
+    SpatialInterest result;
+    if(!m->live || !convertVista(request,m->grid,m->view,result)) return 0;
+    const auto handle=next.fetch_add(1,std::memory_order_relaxed);
+    m->interests.emplace(handle,result);
+    if(traceDecisions()) tracePage("vistaRegister",{},unsigned(handle),request.owner);
+    return handle;
+}
+bool TerrainStore::updateVista(VistaHandle handle,const VistaRequest& request) {
+    std::lock_guard lock(m->mutex);
+    auto it=m->interests.find(handle);
+    SpatialInterest result;
+    if(it==m->interests.end() || it->second.owner!=request.owner ||
+       !convertVista(request,m->grid,m->view,result)) return false;
+    it->second=result;
+    if(traceDecisions()) tracePage("vistaUpdate",{},unsigned(handle),request.owner);
+    return true;
+}
+bool TerrainStore::releaseVista(VistaHandle handle) {
+    std::lock_guard lock(m->mutex);
+    const auto it=m->interests.find(handle);
+    if(it==m->interests.end()) return false;
+    if(traceDecisions()) tracePage("vistaRelease",{},unsigned(handle),it->second.owner);
+    m->interests.erase(it);
+    return true;
+}
+std::vector<SpatialInterest> TerrainStore::vistaInterests() const {
+    std::lock_guard lock(m->mutex);
+    std::vector<SpatialInterest> result;
+    result.reserve(m->interests.size()+m->editing.count+m->committed.count);
+    for(const auto& item:m->interests) result.push_back(item.second);
+    for(const auto* queue:{&m->editing,&m->committed})
+        result.insert(result.end(),queue->entries.begin(),queue->entries.begin()+queue->count);
+    if(traceDecisions()) tracePage("vistaSnapshot",{},unsigned(m->interests.size()),m->editing.count+m->committed.count);
+    return result;
+}
+void TerrainStore::acknowledgeVista(uint64_t revision) const {
+    std::lock_guard lock(m->mutex);
+    if(!revision || revision>m->view) return;
+    m->editing.retire(revision);
+    m->committed.retire(revision);
+    for(auto it=m->interests.begin();it!=m->interests.end();) {
+        if(it->second.pending && it->second.revision<=revision) it=m->interests.erase(it);
+        else ++it;
+    }
+    if(traceDecisions()) tracePage("vistaAck",{},unsigned(m->editing.count+m->committed.count),revision);
 }
 bool TerrainStore::invalidateWorld(const TerrainBounds& bounds) {
     std::unique_lock write(m->writer,std::try_to_lock);
@@ -647,6 +775,7 @@ struct TerrainStore::Transaction::State {
             std::unique_lock lock(owner.mutex);
             owner.live.swap(rollback);
             owner.preview.reset();
+            owner.editing.count=0;
             owner.counts.previewBytes=0;
             ++owner.view;
             tracePage(terrainProbeActive ? "probeWithdraw" : "withdraw",{},0,owner.view);
@@ -760,7 +889,7 @@ VoxelRead TerrainStore::Transaction::lookup(uint64_t layer,TerrainKind k,VoxelCh
     return load(s->file.get(),*l,out) ? VoxelRead::Ready : VoxelRead::Failed;
 }
 bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBounds* samples,
-                                        const VoxelChunkKey* focus) {
+                                        const VoxelChunkKey* focus,uint64_t owner) {
     if(!s || s->failed || (s->delta.empty() && !(s->interactive && samples))) return false;
     auto& p=*s;
     auto& o=p.owner;
@@ -773,7 +902,7 @@ bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBound
         // The sparse page delta already includes all filtered ancestors.
         // Project the changed fine support into adjacent transition owners too.
         // Build withdrawal stamps before exposure so cancellation cannot fail.
-        if(samples && (!p.next->invalidate(g,*samples,revision) ||
+        if(samples && (!p.next->invalidate(g,*samples,revision,traceDecisions() && !terrainProbeActive) ||
                        !restore->invalidate(g,*samples,revision+1))) return false;
         auto markChange=[&](const Change& change) {
             for(const auto* l:{&change.before,&change.after}) if(l->offset) {
@@ -796,6 +925,7 @@ bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBound
             if(samples && !p.touched.empty()) {
                 const double origin[]={g.originX,g.originY,g.originZ};
                 interest.revision=revision;
+                interest.owner=owner ? owner : p.stroke ? *p.stroke : revision;
                 for(int i=0;i<3;++i) {
                     interest.low[i]=(samples->low[i]-origin[i])/g.pitch;
                     interest.high[i]=(samples->high[i]-origin[i])/g.pitch;
@@ -818,6 +948,7 @@ bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBound
         std::lock_guard lock(o.mutex);
         o.live.swap(snapshot);
         o.preview=std::move(frame);
+        if(interest.revision) o.editing.add(interest);
         o.counts.previewBytes=p.previewBytes;
         o.counts.peakPreviewBytes=(std::max)(o.counts.peakPreviewBytes,p.previewBytes);
         o.view=revision;

@@ -562,3 +562,41 @@ TEST(VistaRenderTest, ChangedShellUsesOneReadyAncestorUntilFineRootsAreReady) {
     EXPECT_EQ(issuedBlocks(render), (std::vector<uint32_t>{100u,101u}));
     EXPECT_TRUE(render.dependencies().empty());
 }
+
+TEST(VistaRenderTest, VistaPriorityKeepsBothHandoffsAtomicAcrossAVerticalCrossing) {
+    auto render=makeRender(VistaRenderMode::SeamlessResidency);
+    MeshResolution cache;
+    using compute::svo::PageKey;
+    std::unordered_set<PageKey> selected;
+    const auto parent=makePageKey(1,1,1,1), left=makePageKey(2,2,2,0);
+    const auto right=makePageKey(3,2,2,0), above=makePageKey(2,3,2,0);
+    const auto other=makePageKey(11,2,2,0);
+    publishAt(cache,2,2,2,1,blockAt(900));
+    publishAt(cache,2,2,2,0,blockAt(100));
+    publishAt(cache,3,2,2,0,blockAt(110));
+    publishAt(cache,11,2,2,0,blockAt(700));
+    std::vector<NeededChunk> leaves{{left},{right},{other}};
+    render.buildCover(leaves,cache,selected);
+    EXPECT_EQ(issuedBlocks(render),(std::vector<uint32_t>{100,110,700}));
+
+    // A conservative newly occupied vertical sibling is not ready yet.
+    // The fallback predates one fine sibling. Preserve the prior cut.
+    leaves.push_back({above});
+    render.buildCover(leaves,cache,selected,[&](PageKey before,PageKey after) {
+        return !(before==left && after==parent);
+    });
+    EXPECT_EQ(issuedBlocks(render),(std::vector<uint32_t>{100,110,700}));
+    publishAt(cache,2,2,2,1,blockAt(910));
+    render.buildCover(leaves,cache,selected);
+    EXPECT_EQ(issuedBlocks(render),(std::vector<uint32_t>{700,910}));
+
+    // The reverse handoff cannot expose one stale child either.
+    publishAt(cache,2,3,2,0,blockAt(120));
+    render.buildCover(leaves,cache,selected,[&](PageKey before,PageKey after) {
+        return !(before==parent && after==right);
+    });
+    EXPECT_EQ(issuedBlocks(render),(std::vector<uint32_t>{700,910}));
+    publishAt(cache,3,2,2,0,blockAt(115));
+    render.buildCover(leaves,cache,selected,[](PageKey,PageKey) { return true; });
+    EXPECT_EQ(issuedBlocks(render),(std::vector<uint32_t>{100,115,120,700}));
+}

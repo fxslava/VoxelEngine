@@ -397,7 +397,7 @@ TEST(VirtualGeometryQueueTest, EvictionsBreakTiesByStalenessOldestFirst) {
     EXPECT_EQ(queue[2].lastVisibleFrame, 900u);
 }
 
-TEST(VirtualGeometryQueueTest, TheCascadeKeyOutranksStaleness) {
+TEST(VirtualGeometryQueueTest, StalenessOutranksCascadeForIndependentLeaves) {
     std::vector<EvictionCandidate> queue = {
         {key(0, 0, 0, 0), 0, 999999},
         {key(1, 0, 0, 3), 1, 1},
@@ -405,8 +405,11 @@ TEST(VirtualGeometryQueueTest, TheCascadeKeyOutranksStaleness) {
 
     sortEvictionQueue(queue);
 
+    EXPECT_EQ(pageKeyLod(queue[0].key), 3u);
+    EXPECT_EQ(pageKeyLod(queue[1].key), 0u);
+    queue.front().retention = 1;
+    sortEvictionQueue(queue);
     EXPECT_EQ(pageKeyLod(queue[0].key), 0u);
-    EXPECT_EQ(pageKeyLod(queue[1].key), 3u);
 }
 
 TEST(VirtualGeometryQueueTest, APageWithResidentChildrenNeverEntersTheEvictionQueue) {

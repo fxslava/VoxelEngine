@@ -41,6 +41,98 @@ protected:
         return status;
     }
 };
+TEST_F(TerrainStoreTest, VistaHandlesAndWorldBoundsSurviveMotionWithoutHeatingOrEditing) {
+    const std::array<double,3> point{grid.originX+16.,grid.originY+16.,grid.originZ+16.};
+    VistaRequest brush{1,{point,point},0,0}, other{2,{point,point},8,3};
+    other.resources=VistaRequest::Density;
+    const auto a=store.registerVista(brush), b=store.registerVista(other);
+    ASSERT_NE(a,0u);
+    ASSERT_NE(b,0u);
+    ASSERT_NE(a,b);
+    auto snapshot=store.vistaInterests();
+    ASSERT_EQ(snapshot.size(),2u);
+    EXPECT_TRUE(snapshot[0].overlaps(0,0,0,0));
+    EXPECT_TRUE(snapshot[0].overlaps(1,1,1,0));
+    EXPECT_EQ(snapshot[1].target,3u);
+    EXPECT_EQ(snapshot[1].resources,unsigned(VistaRequest::Density));
+    EXPECT_FALSE(store.updateVista(a,other));
+    brush.bounds.low[0]+=16;
+    brush.bounds.high[0]+=32;
+    ASSERT_TRUE(store.updateVista(a,brush));
+    EXPECT_FALSE(store.vistaInterests()[0].overlaps(0,0,0,0));
+    EXPECT_TRUE(store.vistaInterests()[0].overlaps(3,0,0,0));
+    brush.bounds.high[0]=point[0];
+    EXPECT_FALSE(store.updateVista(a,brush));
+    EXPECT_TRUE(store.releaseVista(a));
+    EXPECT_FALSE(store.releaseVista(a));
+    auto left=store.vistaInterests();
+    ASSERT_EQ(left.size(),1u);
+    EXPECT_EQ(left.front().owner,2u);
+    EXPECT_EQ(store.viewGeneration(),0u);
+    EXPECT_EQ(store.stats().reads,0u);
+    EXPECT_EQ(store.stats().pages,0u);
+    store.close();
+    ASSERT_TRUE(store.open(dir));
+    ASSERT_TRUE(store.bindGrid(grid));
+    ASSERT_NE(store.registerVista(other),b);
+    EXPECT_FALSE(store.releaseVista(b));
+}
+
+TEST_F(TerrainStoreTest, VistaOutstandingEditsSurviveReleaseAndStaleAcknowledgement) {
+    const std::array<double,3> at{grid.originX+16.,grid.originY+16.,grid.originZ+16.};
+    const TerrainBounds bounds{at,at};
+    auto tx=store.beginInteractive();
+    ASSERT_TRUE(tx);
+    auto page=tile(1,1,0,1,-275);
+    page.desc.key.z=1;
+    auto handle=store.registerVista({9,bounds,0,0});
+    ASSERT_NE(handle,0u);
+    uint64_t first=0, latest=0;
+    ASSERT_TRUE(tx->put(page));
+    ASSERT_TRUE(tx->preview(&first,&bounds,nullptr,9));
+    ASSERT_TRUE(tx->put(page));
+    ASSERT_TRUE(tx->preview(&latest,&bounds,nullptr,9));
+    ASSERT_TRUE(tx->commit());
+    ASSERT_TRUE(store.releaseVista(handle));
+    store.acknowledgeVista(first);
+    const auto left=store.vistaInterests();
+    ASSERT_EQ(left.size(),1u);
+    EXPECT_TRUE(left.front().pending);
+    EXPECT_EQ(left.front().revision,latest);
+    const auto timed=store.registerVista({10,bounds,2,2,latest});
+    ASSERT_NE(timed,0u);
+    tx=store.beginInteractive();
+    ASSERT_TRUE(tx);
+    ASSERT_TRUE(tx->put(page));
+    ASSERT_TRUE(tx->preview(nullptr,&bounds,nullptr,11));
+    tx.reset();
+    EXPECT_EQ(store.vistaInterests().size(),2u);
+    store.acknowledgeVista(latest);
+    EXPECT_TRUE(store.vistaInterests().empty());
+    EXPECT_FALSE(store.releaseVista(timed));
+}
+
+TEST_F(TerrainStoreTest, VistaBoundedPendingRegionsNeverLoseUnpublishedSamples) {
+    auto tx=store.beginInteractive();
+    ASSERT_TRUE(tx);
+    auto page=tile(1,0,0,1,-275);
+    page.desc.key.z=1;
+    for(int i=0;i<80;++i) {
+        const std::array<double,3> point{grid.originX+16.*i+1,grid.originY+1.,grid.originZ+17.};
+        const TerrainBounds bounds{point,point};
+        page.desc.key.x=i;
+        ASSERT_TRUE(tx->put(page));
+        ASSERT_TRUE(tx->preview(nullptr,&bounds,nullptr,1));
+    }
+    const auto snapshot=store.vistaInterests();
+    EXPECT_LE(snapshot.size(),64u);
+    for(int i=0;i<80;++i)
+        EXPECT_TRUE(std::any_of(snapshot.begin(),snapshot.end(),
+            [i](const auto& region){return region.overlaps(i,0,1,0);}));
+    tx.reset();
+    EXPECT_TRUE(store.vistaInterests().empty());
+}
+
 TEST_F(TerrainStoreTest, UniformInteriorRequiresFourCompleteHeightOwners) {
     auto tx=store.begin();
     for(int z=-8;z<=-7;++z) for(int x=-2;x<=-1;++x) {

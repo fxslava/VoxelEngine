@@ -12,14 +12,27 @@ namespace compute::svo {
     inline constexpr unsigned kRefreshesPerFrame = 8;
     inline constexpr uint32_t kInvalidGeometrySlot = 0xFFFFFFFFu;
 
+    // Priority is inherited only by prerequisites. Camera visibility never
+    // changes this value, and explicit demand never heats a page.
+    struct VistaDemand {
+        unsigned priority = 255, target = 0, effective = 0;
+        uint64_t owner = 0, revision = 0;
+    };
+
+    inline VistaDemand stronger(VistaDemand a, VistaDemand b) {
+        if (a.priority != b.priority) return a.priority < b.priority ? a : b;
+        if (a.target != b.target) return a.target < b.target ? a : b;
+        if (a.effective != b.effective) return a.effective < b.effective ? a : b;
+        if (a.owner != b.owner) return a.owner < b.owner ? a : b;
+        return a.revision >= b.revision ? a : b;
+    }
+
     struct NeededChunk {
         PageKey key    = kInvalidPageKey;
         float   distSq = 0.0f;
 
-        // The vista's baseline. It outranks everything else INSIDE its cascade -- never
-        // across cascades, because the coarse-to-fine order is what keeps an ancestor
-        // ahead of its children and that invariant outranks any priority.
         bool guaranteed = false;
+        VistaDemand demand{};
     };
 
     struct AdditionCandidate {
@@ -29,12 +42,16 @@ namespace compute::svo {
         bool guaranteed = false;
         // The current run stays drawable until its replacement has been published.
         bool refresh = false;
+        VistaDemand demand{};
+        uint64_t batch = 0;
+        bool drawn = false, handoff = false, fallback = false;
     };
 
     struct EvictionCandidate {
         PageKey  key              = kInvalidPageKey;
         uint32_t slot             = kInvalidGeometrySlot;
         uint64_t lastVisibleFrame = 0;
+        unsigned retention = 255;
     };
 
     // Unused supply can temporarily retain a recently selected leaf. Never
@@ -48,6 +65,7 @@ namespace compute::svo {
         uint32_t slot             = kInvalidGeometrySlot;
         uint64_t lastVisibleFrame = 0;
         uint32_t residentChildren = 0;
+        unsigned retention = 255;
     };
 
     struct GeometryOperation {
@@ -57,6 +75,7 @@ namespace compute::svo {
 
         bool refresh = false; // reserved run, no allocation or victim
 
+        VistaDemand demand{};
         bool evicts() const { return evictKey != kInvalidPageKey; }
     };
 
@@ -171,6 +190,10 @@ namespace compute::svo {
                            const std::unordered_set<PageKey>* handoff = nullptr);
         const std::vector<AdditionCandidate>& refreshes() const { return m_refreshes; }
 
+        size_t refreshGranted() const { return m_refreshGranted; }
+        uint64_t epoch() const { return m_epoch; }
+        PageKey progressException() const { return m_progress; }
+
         void phase3(IGeometryPhaseSink& sink);
 
         void phase4(IGeometryPhaseSink& sink);
@@ -186,6 +209,10 @@ namespace compute::svo {
     private:
         std::vector<AdditionCandidate> m_additions, m_refreshes;
         std::unordered_map<PageKey, size_t> m_waiting;
+        bool m_regional = false;
+        uint64_t m_epoch = 0;
+        size_t m_refreshGranted = 0;
+        PageKey m_progress = kInvalidPageKey;
         uint32_t m_nextFocusLod = 0;
         std::vector<EvictionCandidate> m_evictions;
         std::vector<GeometryOperation> m_batch;

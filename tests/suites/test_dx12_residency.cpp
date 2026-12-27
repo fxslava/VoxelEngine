@@ -77,7 +77,10 @@ TEST_F(Dx12Residency, UnfundedEditedParentCannotOrphanAnUnchangedChild) {
     step({left, right}, 1);
     EXPECT_TRUE(frame.batch().empty());
     ASSERT_EQ(ledger.pages().size(), SVO_MAX_LODS + 1u);
-    EXPECT_EQ(pageKeyLod(ledger.refreshes().front()), SVO_MAX_LODS - 1);
+    ASSERT_FALSE(ledger.refreshes().empty());
+    EXPECT_EQ(ledger.refreshes().front(),left);
+    EXPECT_TRUE(std::is_sorted(ledger.refreshes().begin(), ledger.refreshes().end(),
+        [](PageKey a, PageKey b){ return pageKeyLod(a)<pageKeyLod(b); }));
     EXPECT_EQ(ledger.pages().at(parentKeyOf(left)).lastVisible, 0u);
     for (unsigned i = 0; i < SVO_MAX_LODS; ++i) step({left, right}, 1);
     EXPECT_TRUE(ledger.isResident(left));
@@ -92,16 +95,120 @@ TEST_F(Dx12Residency, PreviewAdvancesOnlyAnExistingRefreshAndPreservesTheOldestW
     expandNeededAncestors(needed, SVO_MAX_LODS);
     ledger.plan(frame,needed,0,2,UINT64_MAX,right);
     ASSERT_EQ(ledger.refreshes().size(),2u);
-    EXPECT_EQ(pageKeyLod(ledger.refreshes()[0]),SVO_MAX_LODS-1);
+    EXPECT_EQ(ledger.refreshes()[0],left);
     EXPECT_EQ(ledger.refreshes()[1],right);
     ledger.apply(frame.batch(),++tick);
     ledger.flip();
     ledger.plan(frame,needed,0,2,UINT64_MAX,farPage);
-    EXPECT_EQ(pageKeyLod(ledger.refreshes()[0]),SVO_MAX_LODS-2);
+    ASSERT_EQ(ledger.refreshes().size(),2u);
+    EXPECT_EQ(ledger.refreshes()[0],parentKeyOf(left));
+    // The compatibility focus lane can advance only the first shared
+    // ancestor already in this queue. X=7 and X=0 first meet at L3.
+    EXPECT_EQ(ledger.refreshes()[1],parentKeyOf(parentKeyOf(parentKeyOf(farPage))));
     EXPECT_TRUE(frame.batch().empty());
     EXPECT_FALSE(ledger.isResident(farPage));
     EXPECT_EQ(ledger.pages().at(right).slot,slot);
     EXPECT_EQ(ledger.pages().at(right).lastVisible,1u);
+}
+
+TEST_F(Dx12Residency, VistaRetainsChildrenUntilCoarserRunCatchesUp) {
+    step({left,right});
+    const auto parent=parentKeyOf(left);
+    ledger.dirtyIfChanged(left,7);
+    ledger.dirtyIfChanged(parent,7);
+    std::vector<NeededChunk> wanted{{left},{right}};
+    expandNeededAncestors(wanted,SVO_MAX_LODS);
+    ledger.plan(frame,wanted,0,1);
+    ASSERT_EQ(ledger.refreshes(),std::vector<PageKey>{left});
+    ledger.apply(frame.batch(),++tick);
+    ledger.stage(left,7,true,false);
+    ledger.flip();
+    const std::unordered_set<PageKey> previous{left,right};
+    std::vector<NeededChunk> contracted{{parent}};
+    expandNeededAncestors(contracted,SVO_MAX_LODS);
+    ledger.retainForHandoff(previous,contracted,0);
+    ledger.plan(frame,contracted,0,0);
+    ledger.apply(frame.batch(),++tick);
+    ledger.flip();
+    std::unordered_set<PageKey> selected{parent};
+    ledger.preserveCover(previous,selected);
+    EXPECT_EQ(selected,previous);
+    EXPECT_TRUE(ledger.wouldRegress(parent,7));
+    ledger.plan(frame,contracted,0,1);
+    ASSERT_EQ(ledger.refreshes(),std::vector<PageKey>{parent});
+    ledger.apply(frame.batch(),++tick);
+    ledger.stage(parent,7,true,false);
+    ledger.flip();
+    selected={parent};
+    ledger.preserveCover(previous,selected);
+    EXPECT_EQ(selected,std::unordered_set<PageKey>{parent});
+    EXPECT_FALSE(ledger.wouldRegress(parent,8)); // unrelated change outside local support
+}
+
+TEST_F(Dx12Residency, VistaHiddenChildRechecksProgressAgainstDrawnGrandparent) {
+    step({left});
+    const auto cover=parentKeyOf(parentKeyOf(left));
+    std::vector<NeededChunk> wanted{{left}};
+    expandNeededAncestors(wanted,SVO_MAX_LODS);
+    std::unordered_set<PageKey> visible{cover};
+    ledger.dirtyIfChanged(left,2);
+    ledger.plan(frame,wanted,0,1,UINT64_MAX,left,&visible);
+    ledger.apply(frame.batch(),++tick);
+    ledger.stage(left,2,true,false);
+    ledger.flip();
+    ASSERT_TRUE(ledger.readyForHandoff(left));
+    ledger.dirtyIfChanged(cover,6);
+    ledger.plan(frame,wanted,0,1,UINT64_MAX,left,&visible);
+    ledger.apply(frame.batch(),++tick);
+    ledger.stage(cover,6,true,false);
+    ledger.flip();
+    // An unrelated update to the grandparent does not block a current child.
+    ASSERT_TRUE(ledger.readyForHandoff(left));
+    ledger.dirtyIfChanged(left,7);
+    ledger.plan(frame,wanted,0,0,UINT64_MAX,left,&visible);
+    ledger.apply(frame.batch(),++tick);
+    ledger.flip();
+    EXPECT_FALSE(ledger.readyForHandoff(left));
+    ledger.plan(frame,wanted,0,1,UINT64_MAX,left,&visible);
+    ledger.apply(frame.batch(),++tick);
+    ledger.stage(left,7,true,false);
+    ledger.flip();
+    EXPECT_TRUE(ledger.readyForHandoff(left));
+}
+
+TEST_F(Dx12Residency, VistaDensityPressureReusesOnlyUnprotectedLeaf) {
+    // All four siblings have the same prerequisites. Fund exactly two.
+    Residency tiny(SVO_MAX_LODS+1);
+    const auto third=makePageKey(0,0,1,0), fourth=makePageKey(1,0,1,0);
+    const auto submit=[&](std::vector<NeededChunk> needed) {
+        expandNeededAncestors(needed,SVO_MAX_LODS);
+        tiny.plan(frame,needed,24);
+        tiny.apply(frame.batch(),++tick);
+        tiny.flip();
+        std::unordered_set<unsigned> slots;
+        for (const auto& [key,entry] : tiny.pages()) {
+            EXPECT_LT(entry.slot,SVO_MAX_LODS+1);
+            EXPECT_TRUE(slots.insert(entry.slot).second);
+            if (pageKeyLod(key)+1<SVO_MAX_LODS) EXPECT_TRUE(tiny.isResident(parentKeyOf(key)));
+        }
+    };
+    const NeededChunk active{left,100,true,{0,0,0,42,1}};
+    submit({active,{right}});
+    ASSERT_TRUE(tiny.drawable(left));
+    const auto retained=tiny.pages().at(left).slot, victim=tiny.pages().at(right).slot;
+    tiny.markVisible(right,1);
+    submit({active,{third}});
+    ASSERT_EQ(frame.batch().size(),1u);
+    EXPECT_EQ(frame.batch()[0].evictKey,right);
+    EXPECT_EQ(tiny.pages().at(left).slot,retained);
+    EXPECT_EQ(tiny.pages().at(third).slot,victim);
+    submit({active,{third},{fourth}});
+    EXPECT_TRUE(frame.batch().empty());
+    EXPECT_EQ(frame.stats().bound,MatchBound::Supply);
+    submit({{third},{fourth}});
+    ASSERT_EQ(frame.batch().size(),1u);
+    EXPECT_EQ(frame.batch()[0].evictKey,left);
+    EXPECT_EQ(tiny.pages().at(fourth).slot,retained);
 }
 
 TEST_F(Dx12Residency, GridReplacementAndEmptySceneDoNotRecycleStaleHandles) {

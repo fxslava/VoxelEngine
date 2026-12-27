@@ -111,6 +111,7 @@ add_executable(NativeVoxelTests
     tests/suites/test_terrain_store.cpp
     tests/dxcompute/editorScene.cpp
     tests/suites/test_dx12_residency.cpp
+    tests/suites/test_vista_priority.cpp
     tests/suites/test_voxel_data_provider.cpp
     tests/suites/test_portable_codec.cpp
     src/compute/svo/cascadeBudgetCoordinator.cpp

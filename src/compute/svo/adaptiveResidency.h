@@ -2,6 +2,7 @@
 #include "compute/svo/virtualGeometryFrame.h"
 #include "compute/svo/spatialInterest.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <queue>
@@ -168,6 +169,26 @@ public:
         return v.focalPixels * pitch / std::max(.5f*edge, std::sqrt(dx*dx+dy*dy+dz*dz));
     }
 
+    // Apply after expansion so a coarse-only interest can mark a
+    // dependency without changing the priority of its finer descendants.
+    void applyPriorities(std::vector<NeededChunk>& frontier) const {
+        if (interests_.empty()) return;
+        std::unordered_map<PageKey,VistaDemand> inherited;
+        for (auto& c : frontier) {
+            c.demand = stronger(c.demand,resolve(c.key,true));
+            if (c.demand.priority==255) continue;
+            auto k=c.key;
+            while (pageKeyLod(k)+1<SVO_MAX_LODS) {
+                k=parentKeyOf(k);
+                auto& d=inherited[k];
+                d=stronger(d,c.demand);
+            }
+        }
+        for (auto& c : frontier)
+            if (auto i=inherited.find(c.key); i!=inherited.end())
+                c.demand=stronger(c.demand,i->second);
+    }
+
     // The caller has reserved all mandatory roots and dependencies already.
     // A family consumes exactly its occupied child count. The parent stays
     // funded while pending, so no reclaimed parent is counted as headroom.
@@ -175,7 +196,10 @@ public:
     void refine(const std::vector<NeededChunk>& roots, const std::vector<PageKey>& hits,
                 unsigned gx, unsigned gy, unsigned gz, unsigned optionalPages,
                 View view, Occupied occupied, std::vector<NeededChunk>& leaves,
-                unsigned minLod = 0, SpatialInterest interest = {}) {
+                unsigned minLod = 0, SpatialInterest interest = {},
+                const std::vector<SpatialInterest>& interests = {}) {
+        interests_=interests;
+        floors_.fill(minLod);
         ++frame_;
         decision_ = {};
         std::unordered_set<PageKey> rootKeys;
@@ -197,6 +221,11 @@ public:
         std::unordered_set<PageKey> accepted, pending;
         leaves.clear();
         const auto visit = [&](NeededChunk c) {
+            // Complete sibling groups inherit the split cost, never the
+            // authority to request another split at that priority.
+            c.demand=stronger(c.demand,resolve(c.key,false));
+            const auto refineDemand=resolve(c.key,false,true);
+            const bool explicitSplit=refineDemand.priority<255;
             const auto key = c.key;
             const auto lod = pageKeyLod(key);
             const auto old = history_.find(key);
@@ -213,9 +242,9 @@ public:
             }
             // A new surface can vanish under coarse filtering. Such a
             // parent produces no pixels to seed its own feedback path.
-            // Admit only intersecting camera families, with exactly the
-            // same occupancy, projection, cost and pressure gates.
-            const bool spatial=pending_.count(key) ||
+            // Explicit demand bypasses the screen-error threshold. Occupancy,
+            // family cost and the physical floor remain authoritative.
+            const bool spatial=explicitSplit || pending_.count(key) ||
                 interest.overlaps(pageKeyX(key),pageKeyY(key),pageKeyZ(key),lod);
             const bool expired=!h.last || frame_-h.last > (h.sparse ? 32u : held ? 24u : 4u);
             if (lod <= minLod || (!spatial && frame_>h.grace && !seen && expired)) {
@@ -225,12 +254,13 @@ public:
             next.emplace(key,h);
             const float pixels = errorPixels(key,view);
             if ((!spatial && !held && (!seen || h.observations < 2)) ||
-                pixels < target() * (held ? .80f : 1.15f)) {
+                (!explicitSplit && pixels < target() * (held ? .80f : 1.15f))) {
                 leaves.push_back(c);
                 return;
             }
             Family f{};
             f.parent = c;
+            f.split=refineDemand;
             f.spatial = spatial;
             f.error = pixels;
             const auto grid = coarseGridFor(gx,gy,gz,lod-1);
@@ -250,36 +280,85 @@ public:
             ready.push(f);
         };
         for (auto c : roots) visit(c);
+        std::vector<Family> group;
         while (!ready.empty()) {
-            const auto f=ready.top();
-            ready.pop();
-            if (f.count > optionalPages) {
-                leaves.push_back(f.parent);
-                ++decision_.limited;
-                decision_.maxRejectedPixels = std::max(decision_.maxRejectedPixels, f.error);
+            // Close each explicit level before spending any of it. If the
+            // entire region cannot fit, keep its complete parent partition.
+            const auto priority=ready.top().split.priority;
+            const auto level=pageKeyLod(ready.top().parent.key);
+            group.clear();
+            size_t cost=0;
+            do {
+                group.push_back(ready.top());
+                cost+=ready.top().count;
+                ready.pop();
+            } while (priority<255 && !ready.empty() && ready.top().split.priority==priority &&
+                     pageKeyLod(ready.top().parent.key)==level);
+            if (cost>optionalPages || level<=floors_[priority]) {
+                if (priority<255) floors_[priority]=std::max(floors_[priority],level);
+                for (auto& f : group) {
+                    leaves.push_back(f.parent);
+                    ++decision_.limited;
+                    decision_.maxRejectedPixels=std::max(decision_.maxRejectedPixels,f.error);
+                }
                 continue;
             }
-            optionalPages -= f.count;
-            accepted.insert(f.parent.key);
-            if (f.spatial) pending.insert(f.parent.key);
-            ++decision_.split;
-            if (selected_.count(f.parent.key)) ++decision_.retained;
-            for (unsigned j=0; j<f.count; ++j)
-                visit({f.children[j], f.parent.distSq, f.parent.guaranteed});
+            optionalPages-=unsigned(cost);
+            for (const auto& f : group) {
+                accepted.insert(f.parent.key);
+                if (f.spatial) pending.insert(f.parent.key);
+                ++decision_.split;
+                if (selected_.count(f.parent.key)) ++decision_.retained;
+                for (unsigned j=0; j<f.count; ++j)
+                    visit({f.children[j], f.parent.distSq, f.parent.guaranteed, f.split});
+            }
         }
+        for (auto& leaf : leaves) if (leaf.demand.priority<255)
+            leaf.demand.effective=std::max(leaf.demand.target,floors_[leaf.demand.priority]);
         history_.swap(next);
         selected_.swap(accepted);
         pending_.swap(pending);
     }
 
 private:
+    std::array<unsigned,256> floors_{};
+    std::vector<SpatialInterest> interests_;
+
+    VistaDemand resolve(PageKey k, bool halo, bool split=false) const {
+        VistaDemand best;
+        const unsigned l=pageKeyLod(k);
+        const int x=pageKeyX(k),y=pageKeyY(k),z=pageKeyZ(k);
+        for (const auto& region : interests_) {
+            if (region.priority>=255) continue;
+            const auto target=std::max(region.target,floors_[region.priority]);
+            if (l<target || (split && l==target)) continue;
+            // Match the two-sample transition margin in Index::invalidate
+            // and the exact eleven owner reads of this consumer.
+            auto support=region;
+            for (int i=0;i<3;++i) {
+                support.low[i]-=2.*(1u<<l);
+                support.high[i]+=2.*(1u<<l);
+            }
+            bool hit=support.overlaps(x,y,z,l);
+            if (!hit && halo) visitDensityHalo(x,y,z,false,[&](int a,int b,int c) {
+                hit=hit || support.overlaps(a,b,c,l);
+            });
+            if (hit) best=stronger(best,{region.priority,region.target,target,region.owner,region.revision});
+        }
+        return best;
+    }
+
     struct Family {
+        VistaDemand split{};
         NeededChunk parent;
         PageKey children[8];
         unsigned count;
         float score, error;
         bool spatial;
         bool operator<(const Family& rhs) const {
+            if (split.priority!=rhs.split.priority) return split.priority>rhs.split.priority;
+            if (split.priority<255 && pageKeyLod(parent.key)!=pageKeyLod(rhs.parent.key))
+                return pageKeyLod(parent.key)<pageKeyLod(rhs.parent.key);
             return score != rhs.score ? score < rhs.score : parent.key > rhs.parent.key;
         }
     };

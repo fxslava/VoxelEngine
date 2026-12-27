@@ -31,10 +31,6 @@ struct TerrainStats {
     uint64_t ramBytes=0, peakBytes=0, metadataBytes=0, diskBytes=0, reads=0, writes=0,
              evictions=0, queueDepth=0, peakQueue=0, errors=0, pages=0;
 };
-// Closed world-space bounds, in metres. Clipped separately at every cascade.
-struct TerrainBounds {
-    std::array<double,3> low, high;
-};
 struct BrushCarry;
 class TerrainStore {
 public:
@@ -52,6 +48,14 @@ public:
     uint64_t viewGeneration() const; // includes previews and withdrawals, never a save token
     bool previewFocus(VoxelChunkKey&) const; // advisory ordering of dirty work only
     SpatialInterest previewInterest() const;
+    // Handles are scene scoped and never recycled on reopen. Zero means
+    // invalid input. Updating a handle cannot transfer it to another owner.
+    VistaHandle registerVista(const VistaRequest&);
+    bool updateVista(VistaHandle, const VistaRequest&);
+    bool releaseVista(VistaHandle);
+    std::vector<SpatialInterest> vistaInterests() const;
+    // Called only for a completed feasible cover, with the observed watermark.
+    void acknowledgeVista(uint64_t revision) const;
     bool invalidateWorld(const TerrainBounds&); // logical changes only, no reads or grants
     // A renderer can retain one immutable preview while a packet executes.
     // The frame expires on commit, withdrawal or replacement of the stroke.
@@ -74,7 +78,7 @@ public:
         VoxelRead lookup(uint64_t layer, TerrainKind, VoxelChunkKey, TerrainPage& out) const; // read own writes
         // Publish the current uncommitted tail. Destruction withdraws every preview.
         bool preview(uint64_t* outRevision=nullptr, const TerrainBounds* samples=nullptr,
-                     const VoxelChunkKey* focus=nullptr);
+                     const VoxelChunkKey* focus=nullptr, uint64_t owner=0);
         bool commit();
     private:
         friend class TerrainStore;

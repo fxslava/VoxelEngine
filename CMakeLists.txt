@@ -841,3 +841,10 @@ endforeach()
 if(TARGET CompileKernels)
     set_property(TARGET CompileKernels PROPERTY FOLDER "Engine")
 endif()
+
+# Device-free CUDA ledger and cover fixtures without the full GPU suite.
+add_executable(VistaPriorityTests EXCLUDE_FROM_ALL
+    tests/suites/test_backend_selection.cpp
+    tests/suites/test_cuda_vista_priority.cpp
+    tests/suites/test_vista_render_manager.cpp)
+target_link_libraries(VistaPriorityTests PRIVATE engine_renderer GTest::gtest)

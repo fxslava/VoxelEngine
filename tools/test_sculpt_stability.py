@@ -101,7 +101,7 @@ def check(folder, case, backend, phase, press, trace):
         elif case!="double":
             require(start["pages"]==undo["pages"] and int(redo["generation"])==int(start["generation"])+3,
                     "single undo restoration and redo")
-    loss = case in ("mixed","release","escape","outside","outside-release","moving","docked","live","hit","height","cut")
+    loss = case in ("vista","mixed","release","escape","outside","outside-release","moving","docked","live","hit","height","cut")
     held = 76 if case in ("release","outside-release") else 75 if case=="escape" else 110
     lost = list(range(73,min(78,held))) if loss else []
     if case=="pending":
@@ -134,6 +134,9 @@ def check(folder, case, backend, phase, press, trace):
         require(changes>0 and len(smooth)==33,"temporary Smooth on new geometry")
     if case in ("direct","shift"):
         require(len(smooth)==110 and changes>0,"effective Smooth")
+    if case=="vista":
+        radii=[float(r["radius"]) for r in previews]
+        require(radii and max(radii)>radii[0] and len(cells)>1,"live radius and motion")
     if case=="ridge":
         require(any(c.split(",")[1]=="25" for c in cells),"new vertical owner")
     if case=="cut":
@@ -152,7 +155,7 @@ def check(folder, case, backend, phase, press, trace):
                     for r in records(data,"SculptPress")), "focus acquisition")
     if case=="live":
         require(report["normals"]>1,"live normal")
-    if case in ("mixed","idle","moving","cut","ridge","far"):
+    if case in ("mixed","idle","moving","cut","ridge","far","vista","direct"):
         if previews and commits==1:
             metrics=audit(folder,folder/"analysis",press)
             report["latency"]=metrics
@@ -205,15 +208,19 @@ def run(args, token):
     cmd = [exe,"--no-splash","--scene",scene,"--headless-size",960,540,"--headless-camera",x,y,z,
            "--headless-pitch",pitch,"--headless-pivot",pivot,"--exercise-clay",mask,radius,
            "--exercise-stroke",case,"--sculpt-start",press,"--exit-after-frame",press+260]
-    if case=="moving":
+    if case in ("moving","vista"):
         cmd.append("--sculpt-travel")
+    if case=="direct" and phase=="warm":
+        cmd.append("--stationary-sculpt")
     if args.save and case in ("mixed","ridge","far","cut"):
         cmd += ["--save-scene",folder/"after.scene","--save-after",press+242]
     if not args.no_capture:
         cmd += ["--capture-dir",folder]
-    trace = args.decisions and case in ("mixed","idle","cut","moving","ridge","far")
+    trace = args.decisions and case in ("vista","direct","mixed","idle","cut","moving","ridge","far")
     settings=dict(APPDATA=str(profile),LOCALAPPDATA=str(profile),ISOLITH_ADAPTIVE="1",
                   ISOLITH_DECISIONS=str(int(trace)),ISOLITH_TRACE_INPUT="1",ISOLITH_PAGE_TRACE=str(folder/"events.csv"))
+    if case=="vista":
+        settings["ISOLITH_VISTA_LOSS_AT"]=str(press+73)
     if case in ("pending","pending-click"):
         settings["ISOLITH_PENDING_PICKS"]="5"
     env={k:v for k,v in os.environ.items() if not k.startswith("ISOLITH_")}

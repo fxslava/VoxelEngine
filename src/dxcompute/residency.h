@@ -20,6 +20,9 @@ class Residency final : public compute::svo::IGeometryLedger {
 
 public:
     static constexpr unsigned Slots = 1536;
+    explicit Residency(unsigned slots = Slots) : limit_(slots) {
+        if (!slots || slots > Slots) throw std::invalid_argument("Invalid density slot limit");
+    }
     struct Entry {
         unsigned slot;
         uint64_t lastVisible = 0;
@@ -27,6 +30,7 @@ public:
         bool dirty = false;
         bool ready = true;
         bool refreshedWhileHidden = false;
+        uint64_t required = 0; // latest local sample dependency, including the positive halo
     };
     using Table = std::unordered_map<Key, Entry>;
     struct Counters {
@@ -76,6 +80,7 @@ public:
         for (auto it = current_.begin(); it != current_.end();) {
             const unsigned lod = compute::svo::pageKeyLod(it->first);
             if (lod < minimumLod) {
+                if (compute::svo::traceDecisions()) trace("evictMeshCut", it->first, it->second);
                 trace("evict", it->first, it->second);
                 ++counters_[lod].evictions;
                 it = current_.erase(it);
@@ -93,12 +98,70 @@ public:
         return it != current_.end() && it->second.ready;
     }
 
-    // Keep an already-selected parent until each dirty hidden child has
-    // had a first refresh. Do not chase every successive preview, or
-    // suppress an old run if its parent is no longer available.
+    // Compare only overlapping runs. A revision elsewhere in a coarser
+    // brick cannot make an already current finer page stale.
+    bool wouldRegress(Key candidate, uint64_t previous) const {
+        const auto& e = current_.at(candidate);
+        return e.dirty && e.revision < std::min(e.required, previous);
+    }
+
     bool readyForHandoff(Key key) const {
-        return drawable(key) && !(handoff_.count(key) && needsRefresh(key) &&
-                                 drawable(compute::svo::parentKeyOf(key)));
+        if (!drawable(key)) return false;
+        const auto it = handoff_.find(key);
+        if (it == handoff_.end() || !needsRefresh(key) || !drawable(it->second)) return true;
+        return current_.at(key).refreshedWhileHidden &&
+               !wouldRegress(key, current_.at(it->second).revision);
+    }
+
+    // If camera refinement contracts while a coarser run is dirty,
+    // keep the prior partition eligible for one more coherent handoff.
+    // These are already allocated pages, never a new family request.
+    void retainForHandoff(const std::unordered_set<Key>& previous,
+                          std::vector<compute::svo::NeededChunk>& needed,
+                          unsigned floor) const {
+        using namespace compute::svo;
+        std::unordered_set<Key> frontier;
+        for (const auto& c : needed) frontier.insert(c.key);
+        std::unordered_set<Key> stillNeeded;
+        for (auto k : previous) {
+            if (!drawable(k) || pageKeyLod(k)<floor || frontier.count(k)) continue;
+            auto a=k;
+            while (pageKeyLod(a)+1<SVO_MAX_LODS && !frontier.count(a)) a=parentKeyOf(a);
+            if (!frontier.count(a) || !needsRefresh(a)) continue;
+            for (auto old=k; old!=a && drawable(old); old=parentKeyOf(old))
+                if (stillNeeded.insert(old).second) needed.push_back({old,0,true});
+        }
+    }
+
+    // A cold sibling may force the camera to request a coarser cover.
+    // If that cover predates an already presented child, leave the prior
+    // partition on screen until the parent refresh or sibling arrives.
+    // Never mix a parent with a subset of its descendants.
+    void preserveCover(const std::unordered_set<Key>& previous,
+                       std::unordered_set<Key>& selected) const {
+        using namespace compute::svo;
+        std::unordered_set<Key> hold, incomplete;
+        for (auto k : previous) {
+            if (selected.count(k)) continue;
+            for (auto a=k; pageKeyLod(a)+1<SVO_MAX_LODS;) {
+                a=parentKeyOf(a);
+                if (!selected.count(a)) continue;
+                if (!drawable(k)) incomplete.insert(a);
+                else if (wouldRegress(a, current_.at(k).revision)) hold.insert(a);
+                break;
+            }
+        }
+        for (auto a : incomplete) hold.erase(a);
+        if (hold.empty()) return;
+        for (auto a : hold) {
+            if (compute::svo::traceDecisions()) trace("holdCover", a, current_.at(a));
+            selected.erase(a);
+        }
+        for (auto k : previous)
+            for (auto a=k; pageKeyLod(a)+1<SVO_MAX_LODS;) {
+                a=parentKeyOf(a);
+                if (hold.count(a)) { selected.insert(k); break; }
+            }
     }
 
     void collectResidentPages(std::vector<compute::svo::ResidentPageView>& out) const override {
@@ -122,12 +185,12 @@ public:
         frame.phase1(needed, *this);
         std::array<bool, Slots> used{};
         for (const auto& [key, entry] : current_) {
-            if (entry.slot >= Slots || used[entry.slot])
+            if (entry.slot >= limit_ || used[entry.slot])
                 throw std::logic_error("Invalid density slot ownership");
             used[entry.slot] = true;
         }
         std::vector<unsigned> free;
-        for (unsigned i = 0; i < Slots; ++i) if (!used[i]) free.push_back(i);
+        for (unsigned i = 0; i < limit_; ++i) if (!used[i]) free.push_back(i);
         frame.phase2(free, budget, 0);
         for (auto& c : frame.additions()) ++counters_[pageKeyLod(c.key)].requests;
 
@@ -148,10 +211,15 @@ public:
         std::unordered_set<Key> nearTip;
         if (selected) for (const auto& c : frame.refreshes()) {
             const auto lod=pageKeyLod(c.key);
-            if (lod+1>=SVO_MAX_LODS || current_.at(c.key).refreshedWhileHidden) continue;
-            const auto parent=parentKeyOf(c.key);
+            if (selected->count(c.key)) continue;
+            auto parent=c.key;
+            while (pageKeyLod(parent)+1<SVO_MAX_LODS) {
+                parent=parentKeyOf(parent);
+                if (selected->count(parent)) break;
+            }
             if (!selected->count(parent)) continue;
-            handoff_.insert(c.key);
+            handoff_.emplace(c.key,parent);
+            if (current_.at(c.key).refreshedWhileHidden || pageKeyLod(parent)!=lod+1) continue;
             if (focus==kInvalidPageKey) continue;
             const auto nearParentAxis=[&](int a,int b) { return std::abs((a>>(lod+1))-b)<=1; };
             if (nearParentAxis(pageKeyX(focus),pageKeyX(parent)) && nearParentAxis(pageKeyY(focus),pageKeyY(parent)) &&
@@ -165,17 +233,18 @@ public:
     void apply(const std::vector<compute::svo::GeometryOperation>& ops, uint64_t) {
         using namespace compute::svo;
         next_ = current_;
-        const auto release = [&](Key key) {
+        const auto release = [&](Key key, const char* reason) {
             if (auto it = next_.find(key); it != next_.end()) {
+                if (compute::svo::traceDecisions()) trace(reason, key, it->second);
                 trace("evict", key, it->second);
                 next_.erase(it);
                 ++counters_[pageKeyLod(key)].evictions;
             }
         };
-        for (auto key : retire_) release(key);
+        for (auto key : retire_) release(key, "evictCold");
         for (const auto& op : ops) {
-            if (op.evicts()) release(op.evictKey);
-            if (op.slot >= Slots || !next_.emplace(op.addKey, Entry{op.slot}).second)
+            if (op.evicts()) release(op.evictKey, "evictExchange");
+            if (op.slot >= limit_ || !next_.emplace(op.addKey, Entry{op.slot}).second)
                 throw std::logic_error("Invalid density page admission");
             ++counters_[pageKeyLod(op.addKey)].fills;
             trace("add", op.addKey, next_.at(op.addKey));
@@ -191,12 +260,14 @@ public:
 
     void dirtyIfChanged(Key key, uint64_t revision) {
         auto it = current_.find(key);
-        if (it != current_.end() && it->second.revision != revision) it->second.dirty = true;
+        if (it == current_.end()) return;
+        it->second.required = revision;
+        if (it->second.revision != revision) it->second.dirty = true;
     }
 
     void stage(Key key, uint64_t revision, bool ready, bool addition) {
         auto& e = next_.at(key);
-        if (ready) e.revision = revision;
+        if (ready) e.required = e.revision = revision;
         else {
             e.dirty = true;
             if (addition) e.ready = false;
@@ -224,7 +295,8 @@ public:
 
 private:
     Table current_, next_;
-    std::unordered_set<Key> handoff_;
+    unsigned limit_;
+    std::unordered_map<Key,Key> handoff_;
     std::vector<Key> retire_, refresh_;
     std::array<Counters, compute::svo::SVO_MAX_LODS> counters_{};
 };

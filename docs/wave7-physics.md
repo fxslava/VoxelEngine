@@ -4,7 +4,11 @@ This work starts from local develop b3a13d6, including the virtual material pers
 
 ## Camera and body coverage
 
-On a scene backed by an authored terrain journal, press F6 to constrain the flying camera. The eye is the centre of a vertical capsule with a 0.35 m radius and 0.55 m cylindrical half-height. Ordinary navigation remains available with F6 off. In the Terrain capsule window, uncheck Nested refinement for the L4 comparison, edit the four radii in metres, enable optional topology probes or drop a distant test sphere. The sphere uses continuous collision detection and gravity, with no default plane.
+In an interactive editor, terrain collision starts enabled for a fresh profile. Click the capsule beside the viewport view mode or press F6 to toggle it. Right-click the capsule to show or hide Terrain capsule. Its checkbox uses the same controller. Assign another shortcut under Editor Settings → Simulation → Terrain capsule. Explicit changes are saved in `%APPDATA%/ISOLITH/camera.json`, independently of scene files and keymap exports.
+
+The green On indicator confirms local coverage. Wait means travel is guarded while collision pages load. N/A means coverage is unavailable. Hover for the reason and configured shortcut. If the camera starts in solid terrain or outside the grid, switch collision off, move into open space and turn it on again. Free flight on unsupported scenes preserves the request and collision resumes when a supported scene opens. Scripted headless playback still opts into contact using the environment controls below.
+
+On a scene backed by an authored terrain journal, the controller constrains the flying camera. The eye is the centre of a vertical capsule with a 0.35 m radius and 0.55 m cylindrical half-height. Ordinary navigation remains available with F6 off. In the Terrain capsule window, uncheck Nested refinement for the L4 comparison, edit the four radii in metres, enable optional topology probes or drop a distant test sphere. The sphere uses continuous collision detection and gravity, with no default plane.
 
 The planner measures minimum distance from each page box to any swept body box. Lookahead uses measured request-to-install latency with a 50 ms margin. The mountain grid starts at (-1000, -50, -1000) m. Each cell edge doubles per level and 32 cells span a page. Splitting a whole parent can extend fine coverage beyond a threshold.
 

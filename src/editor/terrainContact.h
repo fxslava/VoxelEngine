@@ -16,7 +16,11 @@ namespace editor {
         void shutdown();
         using Capture = std::function<compute::svo::TerrainSampler(const compute::svo::CsgTree&)>;
         Capture capture;
-        void toggle() { enabled = !enabled; }
+        void configure(bool headless);
+        void suspendReplay();
+        void toggle();
+        void drawButton(const char* shortcut);
+        void drawPanel(const char* shortcut);
         bool active() const { return enabled; }
         void update(void* device, EditorScene&, EditorCamera&, physics::Double3 start,
                     float dt, bool headless, const std::vector<physics::DemandBody>& bodies);
@@ -24,6 +28,10 @@ namespace editor {
         struct Runtime;
         std::unique_ptr<Runtime> runtime;
         bool enabled = false;
-        bool running = false;
+        bool showPanel = false, saveFailed = false;
+        enum class Status { Off, Pending, Ready, Unsupported, Replay, Outside, Embedded, Failed, Unavailable };
+        Status status = Status::Off;
+        const char* description() const;
+        void suspend(Status reason);
     };
 }

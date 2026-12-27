@@ -1,0 +1,72 @@
+#pragma once
+
+#include "scene/sceneComponents.h"
+#include <imgui.h>
+#include <optional>
+
+namespace editor {
+class EditorScene;
+class EditorUndo;
+class EditorShortcuts;
+class EditorCamera;
+class ModelQuery;
+
+// Session-only tool state. The component and its UUID are the only persistent
+// data. In particular a pending ray never retains an entt component pointer.
+class SplineEditor {
+public:
+    void initialize(EditorScene* scene, EditorUndo* undo, EditorCamera* camera,
+                    ModelQuery& query, EditorShortcuts& shortcuts);
+    bool active() const { return editing; }
+    bool dragging() const { return gesture.part != Part::None; }
+    void finish();
+    static void icon(ImVec2 p, float size, ImU32 color);
+    bool toolbar();
+    void overlay(DirectX::FXMMATRIX viewProjection, ImVec2 origin, ImVec2 size, bool hovered);
+    void inspector();
+    void route();
+
+private:
+    using Spline = core::VoxelSplineComponent;
+    using Vec = DirectX::XMFLOAT3;
+    enum class Part { None, Knot, Span, Tangent, Width, Height, Roll };
+    struct Handle {
+        Part part = Part::None;
+        uint32_t index = 0;
+        float t = .5f;
+        ImVec2 axis{};
+        float depth = 0;
+    };
+    void toggle();
+    Spline* target();
+    void edit(Spline& spline, const Spline& previous, const char* label);
+    void place(Vec point, bool move);
+    void requestPlacement(bool move);
+    void erase(Spline& spline);
+    void reverse(Spline& spline);
+    void insert(Spline& spline, uint32_t span, float t);
+    void endDrag();
+    void drag(Spline& spline);
+    void profile(Spline& spline);
+    bool selected(uint32_t i) const;
+    uint32_t primary() const { return selection.empty() ? 0 : selection.back(); }
+
+    EditorScene* scene = nullptr;
+    EditorUndo* undo = nullptr;
+    EditorCamera* camera = nullptr;
+    EditorShortcuts* keys = nullptr;
+    ModelQuery* query = nullptr;
+    bool editing = false;
+    bool surface = true;
+    uint64_t owner = 0;
+    uint64_t generation = 0;
+    uint64_t draftVersion = 0;
+    std::optional<Vec> draft;
+    std::vector<uint32_t> selection;
+    Handle hit, gesture;
+    ImGuiKey dragKey = ImGuiKey_None;
+    std::optional<Spline> before;
+    ImVec2 origin{}, size{}, press{};
+    DirectX::XMFLOAT4X4 screenToObject{};
+};
+}

@@ -12,6 +12,7 @@ namespace editor {
     class EditorScene;
     class TerrainContact;
     class EditorUndo;
+    class SplineEditor;
 
     inline constexpr int kGizmoTranslate = 7;
     inline constexpr int kGizmoRotate    = 120;
@@ -109,6 +110,8 @@ namespace editor {
 
         void setFlySpeed(float metresPerSecond) { flySpeed = metresPerSecond; }
 
+        void setSplineEditor(SplineEditor* editor) { splines = editor; }
+
         void setManipulationEnabled(bool enabled) { manipulationEnabled = enabled; }
 
         renderer::ViewportRenderMode renderMode() const { return viewMode; }
@@ -158,6 +161,7 @@ namespace editor {
         EditorScene* scene = nullptr;
 
         EditorUndo* undo = nullptr;
+        SplineEditor* splines = nullptr;
 
         bool gizmoWasUsing = false;
 

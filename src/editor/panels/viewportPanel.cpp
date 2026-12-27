@@ -9,6 +9,7 @@
 #include "scene/transform.h"
 #include "editor/panels/debugOverlays.h"
 #include "editor/panels/modelSelection.h"
+#include "editor/panels/splineEditor.h"
 
 #include <ImGuizmo.h>
 
@@ -118,7 +119,12 @@ namespace editor {
                     scene->refreshCsgTree();
                     drawModelSelection(*scene,view*projection,imageTopLeft,imageSize);
                 }
+                if (splines) {
+                    if (sculptMode || pickMode || !manipulationEnabled) splines->finish();
+                    else splines->overlay(view * projection, imageTopLeft, imageSize, viewportState.hovered);
+                }
                 drawGizmo(view, projection);
+                if (splines && splines->dragging()) viewportState.gizmoActive = true;
 #else
 
                 (void)view;
@@ -316,7 +322,7 @@ namespace editor {
             gizmoTargetUuid = 0;
         };
 
-        if (sculptMode || pickMode || !scene || !scene->hasSelection() || !manipulationEnabled ||
+        if (sculptMode || pickMode || (splines && splines->active()) || !scene || !scene->hasSelection() || !manipulationEnabled ||
             scene->fileBusy() || scene->locked(scene->selection())) {
             closeGesture();
             return;
@@ -465,11 +471,12 @@ namespace editor {
             ImGui::SameLine();
 
             const auto modeButton = [this](const char* label, int operation, const char* tooltip, EditorAction action) {
-                const bool active = (gizmoOperation == operation);
+                const bool active = (!splines || !splines->active()) && gizmoOperation == operation;
                 if (active) {
                     ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
                 }
                 if (ImGui::Button(label)) {
+                    if (splines) splines->finish();
                     gizmoOperation = operation;
                 }
                 if (active) ImGui::PopStyleColor();
@@ -478,6 +485,9 @@ namespace editor {
                 ImGui::SameLine();
             };
 
+            if (splines && manipulationEnabled && splines->toolbar()) {
+                sculptMode = pickMode = false;
+            }
             modeButton("Move",   kGizmoTranslate, "Translate", EditorAction::GizmoTranslate);
             modeButton("Rotate", kGizmoRotate,    "Rotate", EditorAction::GizmoRotate);
             modeButton("Scale",  kGizmoScale,     "Scale", EditorAction::GizmoScale);

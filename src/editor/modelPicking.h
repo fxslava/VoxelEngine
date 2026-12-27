@@ -50,6 +50,7 @@ inline float distance(const CsgNode& node, const ResolvedTransform& frame, XMFLO
     using Kind=core::VoxelPrimitiveKind;
     float d=0;
     switch(node.kind) {
+    case Kind::Spline: d=node.splineDistance(p); break;
     case Kind::Sphere: d=std::hypot(radial,p.y)-r; break;
     case Kind::Rock:
         d=rockSdfLocal(p.x,p.y,p.z,r,s.ridgeAmplitude,s.noiseFrequency,s.warpStrength,s.octaves,s.seed);
@@ -93,7 +94,7 @@ uint64_t pick(const CsgTree& tree,const Ray& ray,bool cycle,uint64_t current,Loc
     struct Candidate { uint64_t id; bool visible; float score; };
     std::vector<Candidate> hits;
     for(const auto& n : tree.nodes()) {
-        if(!n.isPrimitive || !n.effectiveEnabled || !n.shape.valid || locked(n.entity)) continue;
+        if(n.profileOnly || !n.isPrimitive || !n.effectiveEnabled || !n.shape.valid || locked(n.entity)) continue;
         const auto* frame=tree.globalTransform(n.uuid);
         if(!frame || frame->singular) continue;
         float tolerance=ray.pitch*.65f;

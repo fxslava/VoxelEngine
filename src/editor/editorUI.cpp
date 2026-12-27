@@ -113,6 +113,8 @@ namespace editor {
         sceneHierarchy.initialize(keyboard, editorScene, undoHistory, assetManager, materialLibrary, ctx,
                                   thumbnailCache, viewportCamera);
         viewportPanel.initialize(keyboard, editorScene, undoHistory);
+        sceneHierarchy.splines.initialize(editorScene, undoHistory, viewportCamera, sceneHierarchy.modelQuery, keyboard);
+        viewportPanel.setSplineEditor(&sceneHierarchy.splines);
         cameraPanel.initialize(viewportCamera);
     }
 
@@ -270,6 +272,10 @@ namespace editor {
 
         if (showOutliner)         sceneHierarchy.drawOutliner(&showOutliner);
         if (showDetails)          sceneHierarchy.drawInspector(&showDetails);
+        if (sceneHierarchy.splines.active()) {
+            viewportPanel.setSculptMode(false);
+            viewportPanel.setPickMode(false);
+        }
         if (showContentBrowser)   assetBrowser.draw(&showContentBrowser);
         if (showConsole)          drawConsole();
         if (showStatistics)       drawStatistics();
@@ -341,7 +347,8 @@ namespace editor {
         input.sculpt = viewportPanel.isSculptMode();
         input.sculptAvailable = viewportPanel.canSculpt();
         input.picking = viewportPanel.isPickMode();
-        if (!input.sculpt) input.tool = input.picking ? "Picker" : "";
+        if (!input.sculpt)
+            input.tool = input.picking ? "Picker" : sceneHierarchy.splines.active() ? "Spline" : "";
         input.hasSelection = scene && scene->hasSelection();
         input.canUndo = undo && undo->canUndo();
         input.canRedo = undo && undo->canRedo();
@@ -386,6 +393,7 @@ namespace editor {
             showEditorSettings = true;
             ImGui::SetWindowFocus("Editor Settings");
         }
+        sceneHierarchy.splines.route();
         const bool toggle = keyboard.consume(EditorAction::ToggleObject);
         const bool cycle = keyboard.consume(EditorAction::CycleObject);
         if (keyboard.consume(EditorAction::SelectObject) || toggle || cycle) {

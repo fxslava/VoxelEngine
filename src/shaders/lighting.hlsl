@@ -1,5 +1,6 @@
-﻿#include "common.hlsli"
+#include "common.hlsli"
 #include "w6Lighting.hlsli"
+#include "sun.hlsli"
 
 struct VSOutput {
     float4 position : SV_POSITION;
@@ -51,6 +52,8 @@ float4 PSMain(VSOutput input) : SV_Target {
     float3 emissive = emissiveAo.rgb;
     float ao = emissiveAo.a;
 
+    if(worldPos.w<.5 && w6View==0)
+        return float4(lightingView==0 ? sky.rgb*sky.w*lerp(.6,2.1,smoothstep(0,.65,input.uv.y)) : 0,1);
     bool terrain=false;
     float coat=0, coatRough=.36, transmission=0, visibility=1;
     [branch] if(w6Enabled!=0) {
@@ -84,7 +87,23 @@ float4 PSMain(VSOutput input) : SV_Target {
 
     float3 V = normalize(cameraPos.xyz - worldPos.xyz);
     float3 L = normalize(lightDir.xyz);
-    if(terrain) L=normalize(L*float3(1.33,.75,.72));
+    if(any(fixture.xyz)) {
+        albedo=fixtureColor(worldPos.xyz);
+        roughness=ao=1;
+        metallic=transmission=coat=0;
+        emissive=0;
+        N=normalize(normalRough.rgb*2-1);
+    }
+    uint cascade;
+    float3 geom=normalize(normalRough.rgb*2-1);
+    float sun=sunVisibility(worldPos.xyz,geom,pcf,cascade);
+    if(lightingView==1) return float4(albedo,1);
+    if(lightingView==2) return float4(.5*N+.5,1);
+    if(lightingView==4) return float4(sun.xxx,1);
+    if(lightingView==5) {
+        const float3 bands[5]={float3(.2,.8,.42),float3(.22,.38,.9),float3(.8,.42,.12),float3(.8,.1,.3),float3(.2,.2,.2)};
+        return float4(bands[cascade]*(.2+.8*sun),1);
+    }
     float3 H = normalize(V + L);
 
     float3 F0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
@@ -106,9 +125,8 @@ float4 PSMain(VSOutput input) : SV_Target {
             float Fc=fresnelSchlick(saturate(dot(H,V)),float3(.04,.04,.04)).x;
             float varnish=DistributionGGX(N,H,coatRough)*GeometrySmith(N,V,L,coatRough)*Fc/denominator;
             reflected=reflected*(1-coat*Fc)+coat*varnish;
-            radiance*=float3(1.09,1,.91);
         }
-        Lo += reflected * radiance * NdotL;
+        Lo += reflected * radiance * NdotL * sun;
     }
 
     for (uint i = 0; i < pointLightCount; ++i) {
@@ -144,28 +162,15 @@ float4 PSMain(VSOutput input) : SV_Target {
         }
     }
 
-    float3 ambient = float3(0.03, 0.03, 0.03) * albedo * ao;
-    float3 color = ambient + Lo + emissive;
-
-    if(terrain) {
-        float open=saturate(.5+.5*N.y);
-        float3 bounce=lerp(float3(.074,.060,.052),float3(.19,.254,.36),open);
-        float3 backlight=transmission*albedo*saturate(-dot(N,L))*lightColor.rgb;
-        // Protect the hue of bright mineral seams in the filmic shoulder.
-        float3 reflected=albedo*bounce*ao*visibility*(1-metallic)+Lo+backlight;
-        float luma=dot(reflected,float3(.2126,.7152,.0722));
-        color=max(0,lerp(luma.xxx,reflected,1.11))*.78+emissive;
-        float range=length(cameraPos.xyz-worldPos.xyz);
-        float fog=1-exp(-max(range-60,0)*.000080);
-        float sunward=pow(saturate(dot(-V,L)),6);
-        float3 air=lerp(float3(.20,.29,.45),float3(.68,.53,.34),sunward);
-        color=lerp(color,air,fog);
-        // Low ground mist deepens below the foothills and approaches the
-        // sky radiance in the distance. Close terrain stays unobscured.
-        float low=1-smoothstep(4,95,worldPos.y-w6Grid.y);
-        float mist=low*smoothstep(480,980,range);
-        color=lerp(color,w6Sky(input.uv),max(mist,smoothstep(1150,1720,range)));
-    }
+    Lo+=transmission*albedo*saturate(-dot(N,L))*lightColor.rgb*sun*lightDir.w/PI;
+    float3 diffuse=albedo*(1-metallic)*ao;
+    float3 skylight=sky.rgb*sky.w*saturate(.5+.5*N.y);
+    float3 indirect=0;
+    if(lightingView==3) return float4(Lo,1);
+    if(lightingView==6) return float4(indirect,1);
+    float3 color=Lo+indirect+diffuse*skylight*visibility+emissive;
+    float fog=1-exp(-max(distance(cameraPos.xyz,worldPos.xyz)-100,0)*.00008);
+    color=lerp(color,sky.rgb*sky.w*1.7,fog);
 
     if (viewMode == 4) return float4(color, 1.0);
 

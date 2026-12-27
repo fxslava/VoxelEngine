@@ -9,6 +9,7 @@
 #include <wrl.h>
 
 namespace renderer {
+    class TerrainLighting;
     class IndirectVoxelPass : public iRenderPass {
     private:
         Microsoft::WRL::ComPtr<ID3D12PipelineState> shellMeshPSO;
@@ -29,6 +30,7 @@ namespace renderer {
         ID3D12RootSignature* rootSignature = nullptr;
 
     public:
+        std::shared_ptr<TerrainLighting> lighting;
         IndirectVoxelPass(compute::render::VoxelRenderManager* voxelRenderer);
 
         bool isEnabled(const RenderContext& ctx) const override;

@@ -1,5 +1,6 @@
 ﻿#include "renderer/passes/standardPasses.h"
 #include "material/materialPass.h"
+#include "renderer/terrainLighting.h"
 #include "core/debugVariable.h"
 #include "renderer/vertex.h"
 #include "core/renderContracts.h"
@@ -170,8 +171,7 @@ namespace renderer {
                 DirectX::XMMATRIX invView = DirectX::XMMatrixInverse(&det, ctx.viewMatrix);
                 DirectX::XMStoreFloat4(&lightData.cameraPos, invView.r[3]);
 
-                lightData.lightDir = { 1.0f, 1.0f, -1.0f, 5.0f };
-                lightData.lightColor = { 1.0f, 0.95f, 0.9f, 1.0f };
+                lighting->configure(ctx,lightData);
 
                 lightData.albedoTexIdx = rgCtx.getSrvIndex(data.albedo);
                 lightData.normalTexIdx = rgCtx.getSrvIndex(data.normal);
@@ -184,8 +184,11 @@ namespace renderer {
                 lightData.pointLightCount = static_cast<uint32_t>(pointLights.size());
 
                 terrain->bind(lightData,ctx.frameIndex);
+                lighting->integrate(ctx,cmdList,lightData,globalRootSignature);
+                cmdList.setPipelineState(pso.Get());
                 ctx.bindLightingData(cmdList, lightData);
 				cmdList.drawInstanced(3, 1, 0, 0);
+                lighting->end(ctx,cmdList);
             }
         );
     }
@@ -391,6 +394,9 @@ namespace renderer {
 
                 PushConstants constants = {};
                 constants.vbIdx = rgCtx.getSrvIndex(data.srcHDR);
+                float gain = std::exp2(gLightingSettings.exposure);
+                std::memcpy(&constants.chunkId,&gain,sizeof(gain));
+                constants.materialId = gLightingSettings.toneMap;
                 cmdList.pushGraphicsConstants(constants);
 
                 cmdList.drawInstanced(3, 1, 0, 0);

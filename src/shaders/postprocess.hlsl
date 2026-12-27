@@ -14,7 +14,7 @@ PSInput VSMain(uint vertexID : SV_VertexID) {
 }
 
 float4 PSMain(PSInput input) : SV_Target0 {
-    float3 hdrColor = Textures[vbIdx].SampleLevel(texSampler, input.uv, 0).rgb;
+    float3 hdrColor = Textures[vbIdx].SampleLevel(texSampler, input.uv, 0).rgb * asfloat(chunkId);
 
     float a = 2.51f;
     float b = 0.03f;
@@ -24,6 +24,8 @@ float4 PSMain(PSInput input) : SV_Target0 {
 
     float3 ldrColor = saturate((hdrColor * (a * hdrColor + b)) / (hdrColor * (c * hdrColor + d) + e));
 
+    if(materialId==1) ldrColor=hdrColor/(1+hdrColor);
+    if(materialId==2) ldrColor=saturate(hdrColor);
     ldrColor = pow(ldrColor, float3(1.0/2.2, 1.0/2.2, 1.0/2.2));
 
     return float4(ldrColor, 1.0f);

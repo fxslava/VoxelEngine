@@ -6,10 +6,11 @@
 #include "rhi/pipeline/commandSignatureBuilder.h"
 #include "core/logger.h"
 
+#include "renderer/terrainLighting.h"
 #include <cstring>
 
 namespace renderer {
-    IndirectVoxelPass::IndirectVoxelPass(compute::render::VoxelRenderManager* voxelRenderer) : iRenderPass("IndirectVoxelPass"), voxelManager(voxelRenderer) {}
+    IndirectVoxelPass::IndirectVoxelPass(compute::render::VoxelRenderManager* voxelRenderer) : iRenderPass("IndirectVoxelPass"), voxelManager(voxelRenderer), lighting(std::make_shared<TerrainLighting>()) {}
 
     bool IndirectVoxelPass::isEnabled(const RenderContext& ) const {
         return voxelManager != nullptr && voxelManager->isDataReady();
@@ -28,6 +29,7 @@ namespace renderer {
             { "TANGENT",  0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 48, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 }
         };
 
+        lighting->initialize(device, pManager, meshInputLayout);
         std::vector<rhi::ShaderMacro> meshDefines;
         if (rasterLodPath()) meshDefines.push_back({L"ISOLITH_RASTER_LOD", L"1"});
 
@@ -408,6 +410,39 @@ namespace renderer {
 
 #endif
                 }
+
+                // Reuse the complete spatial cover, including behind-camera chunks.
+                // No Vista feedback or new residency requests from these draws.
+                lighting->capture(ctx,cmdList,[&](DirectX::XMMATRIX vp) {
+                    auto draw = [&](DirectX::XMMATRIX transform, uint32_t count,
+                                    gpuResource* args, uint32_t first) {
+                        if (!count) return;
+                        SceneData scene{};
+                        scene.model = DirectX::XMMatrixTranspose(transform);
+                        scene.mvp = DirectX::XMMatrixTranspose(transform * vp);
+                        ctx.bindSceneData(cmdList,scene);
+                        cmdList.executeIndirect(cmdSigDrawInstanced.Get(),count,args,
+                            UINT64(first)*sizeof(D3D12_DRAW_ARGUMENTS));
+                    };
+#ifdef VOXEL_DX12_ONLY
+                    for (const auto& range : voxelManager->ranges) {
+                        float s = config.getVoxelSizeX() * (1u << range.lod);
+                        draw(DirectX::XMMatrixScaling(s,s,s) * DirectX::XMMatrixTranslation(
+                            config.worldMin.x, config.worldMin.y, config.worldMin.z),
+                            range.count,commands,range.first);
+                    }
+#else
+                    if (!cachedMesh) return;
+                    D3D12_VERTEX_BUFFER_VIEW vb{voxelManager->getCachedMeshVB(),
+                        UINT(voxelManager->getCachedMeshPoolVertices()*sizeof(vertex)), sizeof(vertex)};
+                    if (!vb.BufferLocation || !vb.SizeInBytes) return;
+                    cmdList.setVertexBuffers(0,1,&vb);
+                    cmdList.setIndexBuffer(nullptr);
+                    for (uint32_t lod=0; lod<compute::svo::SVO_MAX_LODS; ++lod)
+                        draw(voxelManager->getWorldMatrix(lod),voxelManager->getMeshChunkCommandCount(lod),
+                             rgCtx.getResource(data.meshChunkCmds[lod]),0);
+#endif
+                });
             }
         );
     }

@@ -5,6 +5,7 @@
 #include "editor/panels/sceneHierarchy.h"
 #include "editor/commands/editorUndo.h"
 #include "scene/transform.h"
+#include "scene/lightingJson.h"
 #include "editor/sceneEdits.h"
 #include "core/logger.h"
 #include <fstream>
@@ -13,7 +14,7 @@
 namespace editor {
 using namespace compute::svo;
 using Json=nlohmann::json;
-struct TerrainScript::Commands { Json list; };
+struct TerrainScript::Commands { Json list; bool traceLighting=false; };
 namespace {
 TerrainPoint point(const Json& p) {
     auto v=p.get<std::array<float,3>>();
@@ -117,6 +118,13 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         in>>commands->list;
         if(!commands->list.is_array()) throw std::invalid_argument("Expected a terrain command array");
     }
+    if (commands->traceLighting) {
+        // The script runs before render. Stats are the latest completed submission.
+        const auto& s=gLightingStats;
+        LOG_INFO("[LightingStats] {} {} {} {} {} {} {} {} {} {} {}",frame,
+                 s.residentPages,s.activeProbes,s.invalidProbes,s.updates,s.atlasBytes,s.shadowBytes,
+                 s.shadowMs,s.giMs,s.compositionMs,s.convergenceMs);
+    }
     auto session=editsOf(scene.registry());
     if(!session) throw std::runtime_error("No terrain provider");
     if(job.valid()) {
@@ -170,7 +178,18 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         LOG_INFO("[ModelSelection] {} picked {}",index,scene.displayName(parent->entity));
         return ++index==commands->list.size();
     }
-    if (op=="capture") {
+    if (op=="lighting") {
+        auto& ctx=scene.registry().ctx();
+        const auto* old=ctx.find<LightingSettings>();
+        auto settings=core::readLighting(action,old ? *old : LightingSettings{});
+        ctx.insert_or_assign(settings);
+        if (action.contains("fixture"))
+            gLightingFixture=action.at("fixture").get<std::array<float,4>>();
+        commands->traceLighting=true;
+        LOG_INFO("[LightingScript] frame {} {}",frame+1,action.dump());
+        if (!action.contains("label")) return ++index==commands->list.size();
+    }
+    if (op=="capture" || op=="lighting") {
         capture=true;
         LOG_INFO("[ModelCapture] {} frame {}",action.at("label").get<std::string>(),frame+1);
         return ++index==commands->list.size();

@@ -108,7 +108,7 @@ void TerrainScript::shutdown() {
     if(job.valid()) job.wait();
 }
 bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3], EditorScene& scene, TerrainPanel::Factory factory,
-                         TerrainDispatch dispatch, const std::function<void(uint64_t)>& bake, EditorUndo& history) {
+                         TerrainDispatch dispatch, const std::function<void(const std::vector<uint64_t>&)>& bake, EditorUndo& history) {
     if(!commands) {
         if(std::filesystem::file_size(path)>(8u<<20)) throw std::runtime_error("Script exceeds 8 MiB");
         commands=std::make_shared<Commands>();
@@ -125,9 +125,32 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         ++index;
     }
     if(index==commands->list.size()) return true;
-    const auto& action=commands->list.at(index);
+    auto action=commands->list.at(index);
     const auto op=action.at("op").get<std::string>();
     if (frame < action.value("atFrame", uint64_t(0))) return false;
+    if (op=="layer" || (op=="voxel" && action.value("baked",false))) {
+        auto& store=session->terrain();
+        uint64_t layer=0;
+        int order=INT_MIN;
+        for (auto& info:store.layerList()) if (info.settings.baked && info.order>=order) {
+            layer=info.id;
+            order=info.order;
+        }
+        if (!layer) throw std::invalid_argument("No baked layer");
+        if (op=="layer") {
+            auto props=store.layerSettings(layer);
+            props.visible=action.value("visible",props.visible);
+            props.locked=action.value("locked",props.locked);
+            props.name=action.value("label",props.name);
+            if (action.contains("order")) props.order=action.at("order").get<int>();
+            if (!store.configureLayer(layer,props)) throw std::runtime_error("Layer edit failed");
+            scene.markDirty();
+            LOG_INFO("[LayerScript] {} visible {} locked {}",layer,props.visible,props.locked);
+            return ++index==commands->list.size();
+        }
+        action["layer"]=layer;
+        action["order"]=order;
+    }
     if (op=="capture") {
         capture=true;
         LOG_INFO("[ModelCapture] {} frame {}",action.at("label").get<std::string>(),frame+1);
@@ -136,12 +159,16 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
     // Scene mutations run on the editor thread. Leave a frame between changes
     // so the world publishes its new CSG snapshot before the next sampler.
     if (op=="primitive" || op=="move" || op=="delete" || op=="bake" ||
-        op=="sceneUndo" || op=="sceneRedo") {
+        op=="sceneUndo" || op=="sceneRedo" || op=="group" || op=="transform") {
         auto& world=scene.registry();
         const auto name=action.value("name",std::string{});
         auto root=entt::entity(entt::null);
-        for (auto e:world.view<core::ProceduralLayerComponent,core::NameComponent>()) {
-            if (scene.displayName(e)!=name) continue;
+        auto named=[&](entt::entity e,const std::string& label) {
+            return (world.all_of<core::ProceduralLayerComponent>(e) ||
+                    world.get<core::VoxelNodeComponent>(e).group) && scene.displayName(e)==label;
+        };
+        for (auto e:world.view<core::VoxelNodeComponent,core::NameComponent>()) {
+            if (!named(e,name)) continue;
             if (root!=entt::null) throw std::invalid_argument("Ambiguous layer "+name);
             root=e;
         }
@@ -158,6 +185,18 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         } else if (op=="sceneUndo" || op=="sceneRedo") {
             if (!(op=="sceneUndo" ? history.undo() : history.redo()))
                 throw std::runtime_error("History operation rejected");
+        } else if (op=="group") {
+            scene.clearSelection();
+            for (const auto& member:action.at("members")) {
+                bool found=false;
+                for (auto e:world.view<core::VoxelNodeComponent,core::NameComponent>())
+                    if (named(e,member.get<std::string>())) {
+                        scene.select(e,true);
+                        found=true;
+                    }
+                if (!found) throw std::invalid_argument("Missing member "+member.dump());
+            }
+            if (history.groupSelection(name)==entt::null) throw std::runtime_error("Cannot group "+name);
         } else if (op=="primitive") {
             if (name.empty() || root!=entt::null) throw std::invalid_argument("Expected a unique layer name");
             const auto shape=action.at("shape").get<std::string>();
@@ -177,6 +216,15 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
                 cylinder->height=action.at("height");
             }
             if (auto* box=world.try_get<core::VoxelBoxComponent>(e)) box->extents=vector(action.at("extents"));
+            if (auto* cone=world.try_get<core::VoxelConeComponent>(e)) {
+                cone->lowerRadius=action.at("lowerRadius");
+                cone->upperRadius=action.at("upperRadius");
+                cone->height=action.at("height");
+            }
+            if (auto* torus=world.try_get<core::VoxelTorusComponent>(e)) {
+                torus->majorRadius=action.at("majorRadius");
+                torus->minorRadius=action.at("minorRadius");
+            }
             root=scene.instantiateProceduralLayer(core::toVoxelBlendMode(action.at("blend").get<unsigned>()),name,scene.uuidOf(e));
             if (root==entt::null) throw std::runtime_error("Cannot wrap "+name);
             auto& layer=world.get<core::ProceduralLayerComponent>(root);
@@ -184,19 +232,29 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
             layer.blendRadius=action.value("smooth",layer.blendRadius);
             history.recordCreateWrapped(e,root,"Create CSG Primitive");
         } else if (root==entt::null) throw std::invalid_argument("Missing layer "+name);
-        else if (op=="move") {
-            auto entity=scene.findByUUID(world.get<core::ProceduralLayerComponent>(root).content);
+        else if (op=="move" || op=="transform") {
+            auto entity=op=="transform" ? root : scene.findByUUID(world.get<core::ProceduralLayerComponent>(root).content);
             auto& t=world.get<core::transform>(entity);
             const auto old=t;
-            t.position=vector(action.at("center"));
+            if (action.contains("center")) t.position=vector(action.at("center"));
+            if (action.contains("translate")) {
+                auto delta=vector(action.at("translate"));
+                t.position.x+=delta.x; t.position.y+=delta.y; t.position.z+=delta.z;
+            }
+            if (action.contains("scale")) t.scale=vector(action.at("scale"));
+            if (action.contains("rotation")) t.rotation=vector(action.at("rotation"));
             t.updateHistory();
             history.recordChange(entity,old,t,"Move");
             scene.markDirty();
         } else if (op=="delete") history.recordDestroyTree(root,"Delete");
         else {
             requestedAt=frame;
-            baking=scene.uuidOf(root);
-            bake(baking);
+            scene.select(root);
+            scene.refreshCsgTree();
+            const auto ids=scene.selectedLayers();
+            if (ids.empty()) throw std::invalid_argument("Nothing to bake");
+            baking=ids.front();
+            bake(ids);
             return false;
         }
         LOG_INFO("[ModelScript] {} {} {} frame {}",index,op,name,frame);

@@ -1792,6 +1792,7 @@ namespace editor {
                 input.brushReady = terrainPanel.brushReady();
                 input.tool = terrainPanel.toolId();
                 editorUI.render(camera.getViewMatrix(), camera.getProjectionMatrix(), input);
+                if (!runOptions.headless) voxelizeService.drawLayers();
             }
 
 #ifdef ENGINE_EDITOR
@@ -1814,7 +1815,10 @@ namespace editor {
                 else if (frameCount >= 12 && !scene.fileBusy() && voxelWorld.snapshotReady()) {
                     try {
                         if (terrainScript.tick(runOptions.terrainScript,frameCount,runOptions.headlessEye,scene,[this](bool live) { return terrainSampler(live); },brushDispatch,
-                            [this](uint64_t id) { editorUI.confirmVoxelizeWithoutPrompting(id); }, undoHistory))
+                            [this](const std::vector<uint64_t>& ids) {
+                                voxelizeService.setBakeRoots(ids);
+                                editorUI.confirmVoxelizeWithoutPrompting(ids.front());
+                            }, undoHistory))
                             runOptions.terrainScript.clear();
                     } catch (const std::exception& e) {
                         LOG_ERROR("[TerrainScript] {}", e.what());

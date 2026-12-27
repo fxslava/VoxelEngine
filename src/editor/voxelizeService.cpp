@@ -127,8 +127,7 @@ namespace editor {
         }
         ImGui::EndDisabled();
         if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip("Select live objects or groups in the Outliner.
-Include overlapping earlier operations to preserve order.");
+            ImGui::SetTooltip("Select live objects or groups in the Outliner.\nInclude overlapping earlier operations to preserve order.");
         ImGui::SameLine();
         const bool refresh=ImGui::SmallButton("Refresh");
         if(refresh || (!busy && (store.generation()!=cachedGeneration || store.layerRevision()!=cachedRevision))) {
@@ -187,8 +186,7 @@ Include overlapping earlier operations to preserve order.");
                 ImGui::TextDisabled("%llu %s",static_cast<unsigned long long>(pages),
                                     frozen?"stored pages":"modified L0 pages");
                 ImGui::TextDisabled("Payload %.2f MiB   RAM %.2f MiB",payload/1048576.,resident/1048576.);
-                ImGui::SetItemTooltip("Live payload across all levels and resident CPU cache at last refresh.
-Excludes journal history, metadata and GPU resources.");
+                ImGui::SetItemTooltip("Live payload across all levels and resident CPU cache at last refresh.\nExcludes journal history, metadata and GPU resources.");
                 const auto& lo=bounds.low;
                 const auto& hi=bounds.high;
                 ImGui::TextDisabled("Min   %.1f  %.1f  %.1f m",lo[0],lo[1],lo[2]);

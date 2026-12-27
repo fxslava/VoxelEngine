@@ -27,6 +27,7 @@ namespace editor {
         const char* redoName() const { return history.redoName(); }
 
         void clear();
+        void recordApplied(std::unique_ptr<IEditorCommand> command) { history.push(std::move(command)); }
 
         size_t depth() const { return history.undoDepth(); }
 

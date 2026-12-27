@@ -26,5 +26,6 @@ namespace editor {
         virtual bool mergeWith(const IEditorCommand& ) { return false; }
 
         virtual uint64_t targetUuid() const { return 0; }
+        virtual bool retryable() const { return false; }
     };
 }

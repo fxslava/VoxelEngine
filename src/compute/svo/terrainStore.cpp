@@ -213,7 +213,11 @@ struct Index {
     }
 };
 struct Change { Location before,after; };
-using Delta=std::vector<Change>;
+struct Delta : std::vector<Change> {
+    // The corresponding scene command has session lifetime. Journal replay has
+    // no live procedural source to restore, so its deltas start unowned.
+    uint64_t owner=0;
+};
 struct History {
     std::deque<Delta> past,future;
     size_t changes=0;
@@ -420,9 +424,10 @@ struct TerrainStore::Impl {
         counts.writes+=op==Commit ? history.past.back().size() : 0;
         return true;
     }
-    bool moveHistory(Code op) {
+    bool moveHistory(Code op,uint64_t owner) {
         std::lock_guard write(writer);
-        if(!live) return false;
+        const auto& src=op==Undo ? history.past : history.future;
+        if(!live || src.empty() || src.back().owner!=owner) return false;
         auto next=std::make_shared<Index>(*live);
         if(!history.replay(op,*next,view+1)) return false;
         auto f=start();
@@ -962,7 +967,18 @@ bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBound
     if(outRevision) *outRevision=o.view;
     return true;
 }
-bool TerrainStore::Transaction::commit() {
+bool TerrainStore::Transaction::nextLayerOrder(uint64_t newLayer,int32_t& order) const {
+    if(!s || !newLayer || !s->next) return false;
+    order=1;
+    for(const auto& shard:s->next->shards) if(shard) {
+        for(const auto& column:*shard) for(const auto& page:column.second.pages) {
+            if(page.d.layer==newLayer || page.d.order==INT32_MAX) return false;
+            order=std::max(order,page.d.order+1);
+        }
+    }
+    return true;
+}
+bool TerrainStore::Transaction::commit(uint64_t historyOwner) {
     auto state=std::move(s);
     if(!state || state->failed || state->delta.empty()) return false;
     auto& p=*state;
@@ -987,10 +1003,11 @@ bool TerrainStore::Transaction::commit() {
             *it=l;
         }
     }
+    p.delta.owner=historyOwner;
     if(!p.owner.finish(p.file.get(),Commit,p.pos,p.digest,std::move(p.next),std::move(p.delta))) return false;
     p.rollback.reset();
     return true;
 }
-bool TerrainStore::undo() { return m->moveHistory(Undo); }
-bool TerrainStore::redo() { return m->moveHistory(Redo); }
+bool TerrainStore::undo(uint64_t owner) { return m->moveHistory(Undo,owner); }
+bool TerrainStore::redo(uint64_t owner) { return m->moveHistory(Redo,owner); }
 } // namespace compute::svo

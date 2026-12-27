@@ -925,25 +925,15 @@ namespace editor {
         const bool isRoot = (node.parent == 0);
 
         ImGui::BeginDisabled(!isRoot);
-        if (ImGui::MenuItem("Voxelize Procedural Layer...")) {
+        if (ImGui::MenuItem("Bake to Voxel Layer...")) {
             pendingVoxelize = node.uuid;
         }
         ImGui::EndDisabled();
 
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-            ImGui::SetTooltip(kProceduralEditor ? "Offline voxelization requires CUDA." : isRoot
-                ? "Converts this layer from live CSG maths into explicit voxel\n"
-                  "density, compressed into the L2 sector cache at every LOD.\n\n"
-                  "Runs over several seconds while the editor keeps drawing, and\n"
-                  "the picture does not change while it does -- the density it\n"
-                  "writes is exactly what the CSG was already producing.\n\n"
-                  "CANNOT BE UNDONE: the primitives are destroyed at the end, and\n"
-                  "density -> AST is not invertible. You will be shown the RAM\n"
-                  "this will cost before anything runs."
-                : "Only a ROOT layer can be voxelized. Migrating an operand would\n"
-                  "leave its parent composing against a decoded copy of what it\n"
-                  "used to evaluate -- and against nothing at all once the\n"
-                  "primitives are destroyed.");
+            ImGui::SetTooltip("%s", isRoot
+                ? "Bake this procedural root into editable density above the current terrain."
+                : "Choose the root to preserve its ordered CSG operations.");
         }
 
         ImGui::Separator();

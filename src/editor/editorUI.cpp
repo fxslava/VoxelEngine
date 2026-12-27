@@ -3235,46 +3235,14 @@ void EditorUI::drawVoxelizeConfirm() {
 
     if (!ImGui::BeginPopupModal(kTitle, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
 
-    ImGui::TextUnformatted("Convert this layer from live CSG maths into explicit voxel density.");
-    ImGui::Spacing();
+    ImGui::TextUnformatted("Bake composed density into an editable voxel layer.");
     ImGui::Separator();
+    ImGui::Text("Candidate pages  %llu", (unsigned long long)voxelizePrompt.pages);
+    ImGui::Text("Maximum density and mask data  %.1f MiB", voxelizePrompt.bytes / (1024.0 * 1024.0));
     ImGui::Spacing();
-
-    ImGui::Text("Pages to migrate:  %llu", (unsigned long long)voxelizePrompt.pages);
-#ifdef VOXEL_DX12_ONLY
-    ImGui::Text("Uncompressed density: %.1f MiB", voxelizePrompt.bytes / (1024.0 * 1024.0));
-#else
-    ImGui::Text("Estimated L2 RAM:  %.1f MiB",
-                voxelizePrompt.bytes / (1024.0 * 1024.0));
-
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("An ESTIMATE, from a measured 1,970 bytes per chunk of real "
-                          "terrain. A layer over mostly-empty space costs far less "
-                          "(air compresses to about 113 bytes); one over solid rock "
-                          "somewhat more. The engine cannot know until it has encoded it.");
-    }
-#endif
-
+    ImGui::TextUnformatted("Only changed samples will be stored. The editor waits for the bake.\n"
+                           "Undo outside Sculpt mode restores the live source.");
     ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    drawVoxelizeStorage();
-
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.32f, 1.0f), "This cannot be undone by re-authoring.");
-    ImGui::TextWrapped(
-        "The layer's primitives are destroyed once every page has migrated, and "
-        "density cannot be turned back into an expression. Undo restores them. "
-        "The migration runs over several seconds while the editor keeps drawing. "
-        "The picture does not change while it does: the density being written is "
-        "exactly what the CSG was already producing.");
-
-    ImGui::Spacing();
-
     if (ImGui::Button("Voxelize", ImVec2(120, 0))) {
         voxelizeConfirmed = voxelizePrompt.layer;
         voxelizePrompt = VoxelizePrompt{};

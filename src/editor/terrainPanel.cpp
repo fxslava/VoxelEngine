@@ -840,6 +840,11 @@ void TerrainPanel::selectImport(const std::string& path) {
         state->path[0]=0;
     } else std::memcpy(state->path,path.c_str(),path.size()+1);
 }
+void TerrainPanel::selectVoxelLayer(uint64_t layer,int32_t order) {
+    if(busy()) return;
+    state->palette.layers[1]=layer;
+    state->palette.orders[1]=order;
+}
 void TerrainPanel::setReplayBrush(bool voxel) {
     if(busy()) return;
     state->adjustment.finish(false);

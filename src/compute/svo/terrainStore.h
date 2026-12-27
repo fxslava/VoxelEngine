@@ -79,7 +79,10 @@ public:
         // Publish the current uncommitted tail. Destruction withdraws every preview.
         bool preview(uint64_t* outRevision=nullptr, const TerrainBounds* samples=nullptr,
                      const VoxelChunkKey* focus=nullptr, uint64_t owner=0);
-        bool commit();
+        // Find an unused order above all authored layers, without reading any payload.
+        bool nextLayerOrder(uint64_t newLayer, int32_t& order) const;
+        // A nonzero session owner couples a bake to its scene undo command.
+        bool commit(uint64_t historyOwner=0);
     private:
         friend class TerrainStore;
         friend struct BrushCarry;
@@ -93,8 +96,8 @@ public:
     // and append only the final version to the journal. Abort on exhaustion.
     static constexpr size_t strokeCapacity=32u<<20;
     std::unique_ptr<Transaction> beginInteractive();
-    bool undo();
-    bool redo();
+    bool undo(uint64_t historyOwner=0);
+    bool redo(uint64_t historyOwner=0);
 private:
     struct Impl;
     std::unique_ptr<Impl> m;

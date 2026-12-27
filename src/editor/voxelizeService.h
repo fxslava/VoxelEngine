@@ -1,8 +1,10 @@
 #pragma once
+#include "compute/svo/terrainAuthoring.h"
 #include <cstdint>
 
 namespace editor {
     class EditorScene;
+    class TerrainPanel;
     class EditorUI;
     class EditorUndo;
 #ifdef VOXEL_DX12_ONLY
@@ -25,6 +27,13 @@ namespace editor {
                         VoxelizeWorld* world, EditorUI* ui,
                         const VoxelizeAutoStart& autoStart);
 
+        using SamplerFactory = std::function<compute::svo::TerrainSampler(bool)>;
+        void setSamplerFactory(SamplerFactory factory, TerrainPanel* panel=nullptr) {
+            sampler = std::move(factory);
+            terrain = panel;
+        }
+        uint64_t lastBakeLayer() const { return bakedLayer; }
+        int32_t lastBakeOrder() const { return bakedOrder; }
         void update(uint64_t frameCount);
 
     private:
@@ -37,6 +46,10 @@ namespace editor {
         VoxelizeWorld* world   = nullptr;
         EditorUI*         ui      = nullptr;
 
+        SamplerFactory sampler;
+        TerrainPanel* terrain = nullptr;
+        uint64_t bakedLayer = 0;
+        int32_t bakedOrder = 0;
         VoxelizeAutoStart autoStart;
 
         bool autoStartFired = false;

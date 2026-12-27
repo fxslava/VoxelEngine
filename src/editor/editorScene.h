@@ -142,6 +142,7 @@ namespace editor {
         bool canAddNodes(unsigned count, bool primitive) const;
         const std::string& diagnostic() const { return message; }
         void dismissDiagnostic() { message.clear(); }
+        void setDiagnostic(std::string text) { message = std::move(text); }
 
         const std::string& currentPath() const { return scenePath; }
         uint64_t editVersion() const { return editSerial; }

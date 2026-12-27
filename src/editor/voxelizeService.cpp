@@ -3,6 +3,10 @@
 #include "editor/commands/editorUndo.h"
 #include "editor/editorScene.h"
 #include "editor/editorUI.h"
+#include "editor/proceduralBake.h"
+#include "editor/terrainPanel.h"
+
+#include <future>
 #ifdef VOXEL_DX12_ONLY
 #include "editor/dx12EditorWorld.h"
 #else
@@ -15,6 +19,60 @@
 #include <string>
 
 namespace {
+    // A terrain-only undo must not expose both a live expression and its bake.
+    // The transaction's unique layer id pairs these two undo histories in memory.
+    struct BakeCommand final : editor::IEditorCommand {
+        uint64_t layer = 0, source = 0;
+        std::vector<std::unique_ptr<editor::EntityLifetimeCommand>> removals;
+        const char* name() const override { return "Bake to Voxel Layer"; }
+        uint64_t targetUuid() const override { return source; }
+        bool retryable() const override { return true; }
+
+        bool capture(editor::EditorScene& doc,uint64_t root,uint64_t target) {
+            layer = target;
+            source = root;
+            auto plan = doc.planCsgDeletion(doc.findByUUID(root));
+            if (plan.slotHolder != entt::null || plan.entities.empty()) return false;
+            using Lifetime = editor::EntityLifetimeCommand;
+            for (auto e : plan.entities) {
+                auto step = Lifetime::capture(name(),Lifetime::Sense::Destroy,doc,e);
+                if (!step) return false;
+                removals.emplace_back(std::move(step));
+            }
+            return true;
+        }
+
+        void remove(editor::EditorScene& doc) {
+            editor::CommandContext ctx{&doc};
+            for (auto& step : removals) step->apply(ctx);
+        }
+
+        bool apply(editor::CommandContext& ctx) override {
+            auto edits = editor::editsOf(ctx.scene->registry());
+            if (!edits || !edits->terrain().redo(layer)) {
+                ctx.scene->setDiagnostic("Cannot redo bake after a conflicting terrain change.");
+                return false;
+            }
+            remove(*ctx.scene);
+            return true;
+        }
+
+        bool revert(editor::CommandContext& ctx) override {
+            auto edits = editor::editsOf(ctx.scene->registry());
+            if (!edits || !edits->terrain().undo(layer)) {
+                ctx.scene->setDiagnostic("Undo later terrain edits in Sculpt mode before undoing the bake.");
+                return false;
+            }
+            for (auto it=removals.rbegin(); it!=removals.rend(); ++it) {
+                if ((*it)->revert(ctx)) continue;
+                remove(*ctx.scene);
+                edits->terrain().redo(layer);
+                return false;
+            }
+            return true;
+        }
+    };
+
     uint64_t firstProceduralLayer(const entt::registry& registry) {
         uint64_t best = 0;
         const auto view = registry.view<const core::ProceduralLayerComponent,
@@ -71,6 +129,17 @@ namespace editor {
     }
 
     void VoxelizeService::estimateAndConfirm(uint64_t layerUuid) {
+        if (!autoStart.enabled && sampler) {
+            ProceduralBake plan;
+            std::string reason;
+            if (!plan.capture(scene->registry(),layerUuid,reason)) {
+                scene->setDiagnostic(reason);
+                return;
+            }
+            const auto count = plan.footprint.totalPages();
+            ui->openVoxelizeConfirm(layerUuid,count,count*2*compute::svo::VoxelDataProvider::pageBytes);
+            return;
+        }
         uint64_t pages = 0;
         uint64_t bytes = 0;
         if (!world->estimateVoxelize(scene->registry(), layerUuid, pages, bytes)) {
@@ -92,6 +161,42 @@ namespace editor {
     void VoxelizeService::begin(uint64_t sourceUuid) {
         const uint64_t voxelizedUuid = core::makeUUID();
 
+        if (!autoStart.enabled && sampler) {
+            auto refuse = [this](const std::string& reason) {
+                LOG_WARN("[Bake] {}",reason);
+                scene->setDiagnostic(reason);
+            };
+            if (scene->fileBusy() || world->voxelizeRunning() || (terrain && terrain->busy()))
+                return refuse("Finish the current operation before baking.");
+            ProceduralBake plan;
+            std::string reason;
+            if (!plan.capture(scene->registry(),sourceUuid,reason)) return refuse(reason);
+            auto command = std::make_unique<BakeCommand>();
+            if (!command->capture(*scene,sourceUuid,voxelizedUuid))
+                return refuse("Could not preserve the live source for Undo.");
+            compute::svo::TerrainProgress progress;
+            try {
+                auto composed = sampler(true);
+                auto base = sampler(false);
+                // Keep scene commands and file snapshots behind the same barrier.
+                // All GPU readbacks and journal writes run on the private worker.
+                auto worker = std::async(std::launch::async,[&] {
+                    return plan.run(composed,base,voxelizedUuid,progress);
+                });
+                if (!worker.get()) return refuse(progress.message);
+            } catch (const std::exception& e) {
+                return refuse(e.what());
+            }
+            command->remove(*scene);
+            history->recordApplied(std::move(command));
+            bakedLayer = voxelizedUuid;
+            bakedOrder = plan.order;
+            if (terrain) terrain->selectVoxelLayer(bakedLayer,bakedOrder);
+            scene->dismissDiagnostic();
+            LOG_INFO("[Bake] source {} layer {} order {} fine {} ancestors {}",
+                     sourceUuid,bakedLayer,bakedOrder,progress.finePages,progress.ancestors);
+            return;
+        }
         EditorScene* doc = scene;
         EditorUndo*  undo = history;
 

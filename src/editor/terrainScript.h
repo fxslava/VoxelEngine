@@ -11,7 +11,9 @@ namespace editor {
         std::shared_ptr<compute::svo::TerrainProgress> progress;
         uint64_t before=0, baking=0, requestedAt=0;
         size_t index=0;
+        bool capture=false;
     public:
+        bool consumeCapture() { return std::exchange(capture,false); }
         bool busy() const { return job.valid(); }
         void shutdown();
         // One asynchronous command at a time. Return true after the last completion.

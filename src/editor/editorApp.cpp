@@ -59,7 +59,9 @@ namespace {
 
     constexpr uint32_t kBootAssetWaitTicks = 750;
 
-    constexpr uint64_t kBootFrameCap = 36000;
+    // Preflight of a cold file-backed Mountain layer can outlast 36k
+    // headless ticks. Measure the deadline independently of presentation.
+    constexpr auto kBootTimeout = std::chrono::minutes(3);
 
 
 }
@@ -1631,7 +1633,7 @@ namespace editor {
         uint64_t simTimeline = 0;
 #endif
 
-        uint64_t bootFrames = 0;
+        const auto bootDeadline = std::chrono::steady_clock::now() + kBootTimeout;
 
         bool sawVoxelizeStart = false;
         bool saving = false;
@@ -1681,8 +1683,8 @@ namespace editor {
 
                 if (editorUI.wantsExit()) PostQuitMessage(0);
 
-                if (++bootFrames >= kBootFrameCap) {
-                    LOG_ERROR("[Editor] Startup timed out after {} frames.", bootFrames);
+                if (std::chrono::steady_clock::now() >= bootDeadline) {
+                    LOG_ERROR("[Editor] Startup timed out after {} minutes.", kBootTimeout.count());
                     bootStage = BootStage::Failed;
                     break;
                 }
@@ -2011,7 +2013,7 @@ namespace editor {
                 ((!runOptions.strokeReplay.empty() && (frame==runOptions.sculptStart-16 || frame==runOptions.sculptStart || frame==runOptions.sculptStart+32 ||
                   frame==runOptions.sculptStart+55 || frame==runOptions.sculptStart+153 || frame==runOptions.sculptStart+198)) ||
                  frame == 45 || ((runOptions.exerciseSculpt || runOptions.exerciseShortcuts) && frame == 60) || frame == 85 || frame == 125 || frame == 210 ||
-                 frame == 240 || frame == 300 || frame == 540 || frame == runOptions.exitAfterFrame)) {
+                 terrainScript.consumeCapture() || frame == 240 || frame == 300 || frame == 540 || frame == runOptions.exitAfterFrame)) {
                 renderer.captureNextFrame((std::filesystem::path(runOptions.captureDir)
                     / ("frame-" + std::to_string(frame) + ".png")).string());
             }

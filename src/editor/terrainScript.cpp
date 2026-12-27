@@ -128,6 +128,11 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
     const auto& action=commands->list.at(index);
     const auto op=action.at("op").get<std::string>();
     if (frame < action.value("atFrame", uint64_t(0))) return false;
+    if (op=="capture") {
+        capture=true;
+        LOG_INFO("[ModelCapture] {} frame {}",action.at("label").get<std::string>(),frame+1);
+        return ++index==commands->list.size();
+    }
     // Scene mutations run on the editor thread. Leave a frame between changes
     // so the world publishes its new CSG snapshot before the next sampler.
     if (op=="primitive" || op=="move" || op=="delete" || op=="bake" ||

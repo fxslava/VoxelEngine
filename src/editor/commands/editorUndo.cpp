@@ -72,6 +72,7 @@ namespace editor {
     void EditorUndo::recordDestroyTree(entt::entity entity, const char* label) {
         if (!scene) return;
 
+        scene->refreshCsgTree();
         const EditorScene::CsgDeletion plan = scene->planCsgDeletion(entity);
         if (plan.entities.empty()) return;
         for (auto e:plan.entities) if (scene->locked(e)) return;

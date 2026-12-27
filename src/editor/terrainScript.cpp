@@ -2,6 +2,7 @@
 #include "editor/brushAlphas.h"
 #include "compute/svo/brushInfluence.h"
 #include "editor/editorScene.h"
+#include "editor/panels/sceneHierarchy.h"
 #include "editor/commands/editorUndo.h"
 #include "scene/transform.h"
 #include "editor/sceneEdits.h"
@@ -108,7 +109,7 @@ void TerrainScript::shutdown() {
     if(job.valid()) job.wait();
 }
 bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3], EditorScene& scene, TerrainPanel::Factory factory,
-                         TerrainDispatch dispatch, const std::function<void(const std::vector<uint64_t>&)>& bake, EditorUndo& history) {
+                         TerrainDispatch dispatch, const std::function<void(const std::vector<uint64_t>&)>& bake, EditorUndo& history, SceneHierarchy& hierarchy) {
     if(!commands) {
         if(std::filesystem::file_size(path)>(8u<<20)) throw std::runtime_error("Script exceeds 8 MiB");
         commands=std::make_shared<Commands>();
@@ -150,6 +151,24 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         }
         action["layer"]=layer;
         action["order"]=order;
+    }
+    if (op=="selectAt") {
+        if (!picking) {
+            hierarchy.selectAt(action.value("x",0.f),action.value("y",0.f),
+                               action.value("toggle",false),action.value("cycle",false));
+            if (!hierarchy.modelQuery.busy()) throw std::runtime_error("Viewport query rejected");
+            picking=true;
+            return false;
+        }
+        if (hierarchy.modelQuery.busy()) return false;
+        picking=false;
+        if (!scene.hasSelection()) throw std::runtime_error("Expected a visible procedural surface");
+        const auto id=scene.uuidOf(scene.selection());
+        const auto* parent=scene.csgTree().find(scene.csgTree().parentOf(id));
+        if (!parent || scene.displayName(parent->entity)!=action.at("name").get<std::string>())
+            throw std::runtime_error("Wrong selected layer");
+        LOG_INFO("[ModelSelection] {} picked {}",index,scene.displayName(parent->entity));
+        return ++index==commands->list.size();
     }
     if (op=="capture") {
         capture=true;

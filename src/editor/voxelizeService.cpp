@@ -7,6 +7,7 @@
 #include "editor/terrainPanel.h"
 
 #include <future>
+#include <unordered_set>
 #include <imgui_internal.h>
 #include "editor/panels/viewportPanel.h"
 #ifdef VOXEL_DX12_ONLY
@@ -330,6 +331,22 @@ namespace editor {
                     if (scene->locked(scene->findByUUID(child))) return refuse("Unlock the selected group before baking.");
                 if (!command->capture(*scene,id,voxelizedUuid))
                     return refuse("Could not preserve the live source for Undo.");
+            }
+            // Transform groups do not appear in the ordered expression list.
+            // Retire one only if every direct child was consumed. Leave empty
+            // user groups, hidden siblings and partially baked groups intact.
+            std::unordered_set<uint64_t> consumed(plan.roots.begin(),plan.roots.end());
+            std::unordered_set<uint64_t> touched, retained;
+            const auto& nodes=plan.tree.nodes();
+            for(auto it=nodes.rbegin();it!=nodes.rend();++it) {
+                if(it->isGroup && touched.count(it->uuid) && !retained.count(it->uuid)) {
+                    using Lifetime=EntityLifetimeCommand;
+                    auto step=Lifetime::capture(command->name(),Lifetime::Sense::Destroy,*scene,it->entity);
+                    if(!step) return refuse("Could not preserve the group for Undo.");
+                    command->removals.emplace_back(std::move(step));
+                    consumed.insert(it->uuid);
+                }
+                if(it->parent) (consumed.count(it->uuid)?touched:retained).insert(it->parent);
             }
             compute::svo::TerrainProgress progress;
             try {

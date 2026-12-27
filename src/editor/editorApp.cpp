@@ -1818,7 +1818,7 @@ namespace editor {
                             [this](const std::vector<uint64_t>& ids) {
                                 voxelizeService.setBakeRoots(ids);
                                 editorUI.confirmVoxelizeWithoutPrompting(ids.front());
-                            }, undoHistory))
+                            }, undoHistory, editorUI.hierarchy()))
                             runOptions.terrainScript.clear();
                     } catch (const std::exception& e) {
                         LOG_ERROR("[TerrainScript] {}", e.what());

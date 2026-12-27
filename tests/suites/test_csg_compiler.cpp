@@ -774,6 +774,57 @@ TEST(CsgLayerStack, ACarveLayerWithNothingBeneathItCompilesToNothing) {
     EXPECT_FALSE(containsOp(build, CSG_OP_PUSH_SPHERE));
 }
 
+TEST(CsgLayerStack, SeededCutterSurvivesCullingAllAdditiveLayers) {
+    TreeFixture world;
+    world.addLayer(VoxelBlendMode::Union, world.addSphere(3, {100,0,0}), -1);
+    const auto cutter = world.addLayer(VoxelBlendMode::Subtract, world.addSphere(4, {}));
+    CsgTree tree;
+    world.rebuild(tree);
+    const auto query = boxAt({}, 8);
+    const auto build = compileCsgProgram(tree, query, 0, true);
+    EXPECT_FALSE(build.isBaseOnly);
+    EXPECT_FALSE(build.isEmpty);
+    EXPECT_EQ(opcodes(build), (std::vector<uint32_t>{
+        CSG_OP_PUSH_DENSITY, CSG_OP_PUSH_SPHERE, CSG_OP_SUBTRACT}));
+    EXPECT_NE(build.program.header.flags & kCsgFlagReadsDensity, 0u);
+    EXPECT_EQ(build.leafCount(), 1u);
+    EXPECT_FLOAT_EQ(build.program.leaves[0].lipschitz, 1.0f);
+    EXPECT_TRUE(compileCsgProgram(tree, boxAt({-100,0,0}, 8), 0, true).isBaseOnly);
+    // Standalone object export still returns the operand, without consuming terrain.
+    EXPECT_EQ(opcodes(compileCsgProgram(tree, query, cutter)),
+              (std::vector<uint32_t>{CSG_OP_PUSH_SPHERE}));
+}
+
+TEST(CsgLayerStack, SeededStackConsumesTerrainOnceOutsideNestedOperations) {
+    TreeFixture world;
+    const auto group = world.addOperator(VoxelBlendMode::Subtract);
+    world.setSlot(group, 0, world.addBox({8,8,8}, {}));
+    world.setSlot(group, 1, world.addSphere(2, {}));
+    world.addLayer(VoxelBlendMode::SmoothSubtract, group, -1, 0.75f);
+    world.addLayer(VoxelBlendMode::Union, world.addCylinder(2, 8, {}));
+    CsgTree tree;
+    world.rebuild(tree);
+    const auto build = compileCsgProgram(tree, boxAt({}, 8), 0, true);
+    EXPECT_EQ(opcodes(build), (std::vector<uint32_t>{
+        CSG_OP_PUSH_DENSITY, CSG_OP_PUSH_BOX, CSG_OP_PUSH_SPHERE, CSG_OP_SUBTRACT,
+        CSG_OP_SMOOTH_SUBTRACT, CSG_OP_PUSH_CYLINDER, CSG_OP_UNION}));
+    EXPECT_FLOAT_EQ(build.program.kTable[4], 0.75f);
+    EXPECT_EQ(build.program.header.maxStackDepth, 3);
+}
+
+TEST(CsgLayerStack, SeededIntersectionWritesAirOutsideActiveMask) {
+    TreeFixture world;
+    const auto mask = world.addLayer(VoxelBlendMode::Intersect, world.addSphere(4, {100,0,0}));
+    CsgTree tree;
+    world.rebuild(tree);
+    const auto query = boxAt({}, 8);
+    EXPECT_EQ(opcodes(compileCsgProgram(tree, query, 0, true)),
+              (std::vector<uint32_t>{CSG_OP_PUSH_EMPTY}));
+    world.nodeOf(mask).enabled = false;
+    world.rebuild(tree);
+    EXPECT_TRUE(compileCsgProgram(tree, query, 0, true).isBaseOnly);
+}
+
 TEST(CsgLayerStack, LayersCompositeInAuthoredOrder) {
     TreeFixture world;
 
@@ -912,6 +963,21 @@ TEST(CsgPageSplit, AnOverflowingPageIsSplitRatherThanDropped) {
         EXPECT_LE(piece.program.header.maxStackDepth, kCsgMaxStack);
         EXPECT_GT(piece.program.header.opCount, 0u) << "an emitted piece must be runnable";
         EXPECT_FALSE(piece.truncated) << "this fixture is well within the split's reach";
+    }
+}
+
+TEST(CsgPageSplit, EveryCutPieceReadsItsOwnDensity) {
+    TreeFixture world;
+    world.addLayer(VoxelBlendMode::Subtract, sphereField(world, 8, 30, 40).root);
+    CsgTree tree;
+    world.rebuild(tree);
+    std::vector<CsgProgramPiece> pieces;
+    ASSERT_GT(compileCsgPageProgram(tree, pageOver(0, 0, 8, 32), 0, 64, pieces, true), 1u);
+    for (const auto& piece : pieces) {
+        ASSERT_FALSE(piece.truncated);
+        ASSERT_GT(piece.program.header.opCount, 1u);
+        EXPECT_EQ(piece.program.ops[0] & 255u, CSG_OP_PUSH_DENSITY);
+        EXPECT_EQ(piece.program.ops[piece.program.header.opCount-1] & 255u, CSG_OP_SUBTRACT);
     }
 }
 

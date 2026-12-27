@@ -79,6 +79,17 @@ __device__ inline float terrainAlpha(const TerrainBrushParams& p,cudaTextureObje
     return p.bias+p.gain*(lo+(hi-lo)*fy);
 }
 
+// The stencil always reads pre-dab authored bytes. Carry the rounding
+// remainder with the edited voxel, never into its neighbors' inputs.
+__device__ inline void terrainAccumulate(const uint8_t* src,uint8_t* dst,int i,float amount) {
+    float old=reinterpret_cast<const float*>(src+32768)[i];
+    float before=src[i];
+    float change=fminf(255.f-before,fmaxf(-before,old+amount));
+    float shift=floorf(change+.5f);
+    reinterpret_cast<float*>(dst+32768)[i]=change-shift;
+    dst[i]=uint8_t(before+shift);
+}
+
 extern "C" __global__ void terrain_voxel_brush(
     const uint8_t* src,uint8_t* dst,TerrainBrushParams p,cudaTextureObject_t mask)
 {
@@ -98,16 +109,16 @@ extern "C" __global__ void terrain_voxel_brush(
     if(p.tool==12) {
         float t2=__saturatef((1.f-d2*p.invRadiusSq)/fmaxf(1.f-p.hardness*p.hardness,1e-6f));
         float radial=p.falloff==3 ? t2*t2*t2 : powf(t2,fminf(16.f,fmaxf(.01f,p.falloff)));
-        float old=reinterpret_cast<const float*>(src+32768)[i];
-        float change=fminf(255.f-before,fmaxf(-float(before),old+p.polarity*127.f*p.strength*radial*alpha));
-        float shift=floorf(change+.5f);
-        reinterpret_cast<float*>(dst+32768)[i]=change-shift;
-        dst[i]=uint8_t(before+shift);
+        terrainAccumulate(src,dst,i,p.polarity*127.f*p.strength*radial*alpha);
         return;
     }
     float t=(p.square?fmaxf(fabsf(dx),fmaxf(fabsf(dy),fabsf(dz))):sqrtf(d2))/p.radius;
     bool hard=p.hardness==1 && p.tool>=7 && p.tool<=9;
-    if(t>1 && (!hard || (t-1)*p.radius>=2*p.pitch)) { dst[i]=before; return; }
+    if(t>1 && (!hard || (t-1)*p.radius>=2*p.pitch)) {
+        dst[i]=before;
+        if(p.tool==2) reinterpret_cast<float*>(dst+32768)[i]=reinterpret_cast<const float*>(src+32768)[i];
+        return;
+    }
     float w=p.strength*alpha;
     if(!hard && t>p.hardness) w*=powf((1-t)/(1-p.hardness),fminf(16.f,fmaxf(.01f,p.falloff)));
     float result=before;
@@ -119,10 +130,14 @@ extern "C" __global__ void terrain_voxel_brush(
             int coord=axis==0?x:axis==1?y:z;
             int stride=axis==0?1:axis==1?1024:32;
             if(coord+step>=0 && coord+step<32) sum+=src[i+step*stride];
-            else if(p.neighbors&(1u<<f)) sum+=src[32768*(f+1)+i-31*step*stride];
+            else if(p.neighbors&(1u<<f)) {
+                int j=axis==0?z+32*y:axis==1?x+32*z:x+32*y;
+                sum+=src[5*32768+1024*f+j];
+            }
             else sum+=before;
         }
-        result+=p.polarity*((sum+4)/8-before);
+        terrainAccumulate(src,dst,i,p.polarity*(sum*.125f-before)*w);
+        return;
     } else if(p.tool==3) {
         result+=p.polarity*(floorf(fminf(255.f,fmaxf(0.f,127.5f-(wy-p.reference)/(2*p.pitch)*127.f)))-before);
     } else if(p.tool==10 || p.tool==11) {

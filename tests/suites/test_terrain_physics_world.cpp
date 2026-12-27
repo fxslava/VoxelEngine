@@ -31,6 +31,7 @@ TEST(TerrainPhysicsWorld, SphereRestsOnInstalledTrianglesAndFallsAfterRemoval) {
     const uint32_t indices[] = {0, 1, 2, 0, 2, 3};
     const DemandGrid grid{{-1000,-50,-1000}, {1000,250,1000}, 2000.0 / 4096};
     DemandPolicy policy;
+    policy.nested = false;
     policy.reach = 0;
     const DemandBody falling{{-247,0,-495},{0,-10,0},{0.5,0.5,0.5}};
     const auto plan = planTerrainDemand(grid, {falling}, policy);
@@ -119,6 +120,32 @@ namespace {
                                                 indices, std::size(indices), {0, 0, z}});
         }
     };
+
+    TEST_F(TerrainSweep, ContinuousDropHitsFloorBeforeEnteringSolidNeighbour) {
+        const float vertices[][3] = {{0,0,0}, {0,0,8}, {8,0,8}, {8,0,0}};
+        const uint32_t indices[] = {0,1,2, 0,2,3};
+        ASSERT_TRUE(terrain.setChunkMesh({}, {vertices,4,sizeof(vertices[0]),indices,6,{}}));
+        world.setUniformGravity({0,-9.81f,0});
+        BodyDesc sphere;
+        sphere.continuous = true;
+        sphere.radius = 2;
+        sphere.position = {4,2.3,4};
+        sphere.linearVelocity = {0,-62,0};
+        const auto body = world.createBody(sphere);
+        ASSERT_TRUE(body.isValid());
+        BodyState state;
+        bool contact = false;
+        for (int step=0; step<120; ++step) {
+            world.step(world.getFixedTimeStep());
+            contact |= terrain.hadTerrainContact(body);
+            ASSERT_TRUE(world.getBodyState(body,state));
+            ASSERT_GE(state.position.y,1.96);
+        }
+        EXPECT_TRUE(contact);
+        EXPECT_NEAR(state.position.y,2,0.04);
+        EXPECT_NEAR(state.linearVelocity.y,0,0.01);
+        world.destroyBody(body);
+    }
 
     TEST_F(TerrainSweep, CookOnWorkerAndSweepTunnelFromBothDirections) {
         auto job = std::async(std::launch::async, tunnel, 0.0);

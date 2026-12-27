@@ -205,6 +205,13 @@ namespace physics {
                           impl->objectVsBroadPhaseFilter,
                           impl->objectLayerPairFilter);
 
+        // LinearCast is opt-in. Start casting before a fast sphere can sink
+        // into a page boundary between fixed steps (default is 0.75 radii).
+        auto settings = impl->system.GetPhysicsSettings();
+        settings.mLinearCastThreshold = 0.1f;
+        settings.mLinearCastMaxPenetration = 0.01f;
+        impl->system.SetPhysicsSettings(settings);
+
         LOG_INFO("physics: Jolt initialised ({} bodies max, {} worker threads, {:.1f} Hz, {} MB scratch)",
                  desc.maxBodies,
                  resolveThreadCount(desc.numThreads),
@@ -330,6 +337,8 @@ namespace physics {
         settings.mFriction       = desc.friction;
         settings.mRestitution    = desc.restitution;
         settings.mGravityFactor  = desc.gravityFactor;
+        if (desc.continuous && desc.motion == MotionKind::Dynamic)
+            settings.mMotionQuality = JPH::EMotionQuality::LinearCast;
 
         if (desc.mass > 0.0f) {
             settings.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;

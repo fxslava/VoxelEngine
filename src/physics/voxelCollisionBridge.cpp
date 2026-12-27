@@ -391,6 +391,14 @@ namespace physics {
         impl->chunks.erase(it);
     }
 
+    bool VoxelCollisionBridge::hadTerrainContact(BodyHandle body) const {
+        if (!impl || !body.isValid()) return false;
+        const auto& system = impl->physics->impl->system;
+        for (const auto& entry : impl->chunks)
+            if (system.WereBodiesInContact(JPH::BodyID(body.value), entry.second.bodyId)) return true;
+        return false;
+    }
+
     bool VoxelCollisionBridge::hasChunk(const ChunkKey& key) const {
         return impl != nullptr && impl->chunks.find(key) != impl->chunks.end();
     }

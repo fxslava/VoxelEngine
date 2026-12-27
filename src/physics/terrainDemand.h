@@ -19,7 +19,7 @@ namespace physics {
         double marginSeconds = 0.05;
         double reach = 1600;
         bool nested = true; // false selects the L4 through L10 baseline
-        std::array<double, 4> radii{5, 10, 25, 50}; // inclusive L0..3 distances in metres
+        std::array<double, 4> radii{5, 10, 20, 40}; // inclusive L0..3 distances in metres
         size_t maxPages = 512;
         // Exact candidate keys that need one further split for topology.
         // At most 512 hints. Ignored in baseline mode and outside the plan.

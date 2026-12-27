@@ -5,6 +5,8 @@ set(EDITOR_SOURCES
     sculptPalette.h sculptPalette.cpp
     terrainPanel.h terrainPanel.cpp terrainScript.h terrainScript.cpp
     editorApp.h         editorApp.cpp
+    terrainContact.cpp terrainContact.h terrainCollisionSource.cpp terrainCollisionSource.h
+    collisionEmitter.h
     startupSplash.h     startupSplash.cpp
 
     # Startup, off the main thread. A generic list of labelled steps run on one

@@ -86,6 +86,8 @@ namespace physics {
         void releaseChunk(const ChunkKey& key);
 
         bool hasChunk(const ChunkKey& key) const;
+        // Diagnostic for a completed fixed step, before changing residency.
+        bool hadTerrainContact(BodyHandle body) const;
 
         void beginResidencySweep();
         void keepChunk(const ChunkKey& key);

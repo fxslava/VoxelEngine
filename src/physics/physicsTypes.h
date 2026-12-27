@@ -60,6 +60,7 @@ namespace physics {
         float restitution   = 0.0f;
 
         float gravityFactor = 1.0f;
+        bool continuous = false;
     };
 
     struct BodyState {

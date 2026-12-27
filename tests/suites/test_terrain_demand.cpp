@@ -101,7 +101,7 @@ namespace {
     }
 
     TEST(TerrainDemand, NestedRadiiAreConfigurableAndInclusive) {
-        const double defaults[] = {5, 10, 25, 50};
+        const double defaults[] = {5, 10, 20, 40};
         DemandPolicy custom;
         custom.radii = {2, 4, 8, 16};
         for (unsigned lod = 0; lod < 4; ++lod) {

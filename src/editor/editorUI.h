@@ -282,6 +282,7 @@ namespace editor {
         bool showStatistics      = true;
         bool showViewportSettings = true;
         bool showWorldSettings   = true;
+        bool showLighting        = false;
         bool showCameraPanel     = true;
         bool showPickerPanel     = false;
 

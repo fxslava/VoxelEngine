@@ -288,8 +288,7 @@ bool PingPongMeshCache::invalidateMesh(uint32_t macroIdx, uint32_t lod) {
 bool PingPongMeshCache::releaseRun(uint32_t macroIdx, uint32_t lod, uint32_t storageTag) {
     if (lod >= svo::SVO_MAX_LODS || storageTag >= m_blocks.size()) return false;
 
-    // The slot has already been handed to somebody else. Retiring it here would take a LIVE
-    // mesh down on behalf of a record that no longer owns anything.
+    // A recycled handle may already belong to a different mesh.
     if (m_blocks[storageTag].key != meshKey(macroIdx, lod)) return false;
 
     killBlock(storageTag);
@@ -464,9 +463,7 @@ bool PingPongMeshCache::ensureCompactBuffers(uint32_t blockCount) {
     return true;
 }
 
-// Runs EVERY frame, with no dead-fraction threshold and no deferred swap. A
-// conditional compaction is a scheduling variable that has to be reasoned about on
-// every frame it does not run; a scan over a few thousand blocks is not.
+// Compact all live runs. Pressure promotion can also compact a subset.
 bool PingPongMeshCache::compactAndSwap(CUstream stream) {
     return compactSurvivors(stream, {});
 }
@@ -481,9 +478,7 @@ bool PingPongMeshCache::compactSurvivors(CUstream stream, const std::vector<uint
     }
 
     if (m_compactOrder.empty()) {
-        // Nothing to move. The buffers still swap so the caller's mental model -- the
-        // write buffer becomes the read buffer at the phase boundary -- holds on every
-        // frame rather than most of them.
+        // Even with no survivors, the passive buffer may contain staged replacements.
         ++m_stats.compactionSkips;
         m_active       = m_active ^ 1u;
         m_head         = 0;
@@ -529,11 +524,7 @@ bool PingPongMeshCache::compactSurvivors(CUstream stream, const std::vector<uint
     if (m_compactBegin) CUDA_CHECK(cuEventRecord(m_compactBegin, stream));
 
     {
-        // Exactly the span of the event pair around it, and deliberately NOT the whole
-        // call: everything above is host work -- the live scan, the sort and three vectors.
-        // See the rule at the head of cudaGpuProfiler.h. Placing it here did not change the
-        // number (~71 ms/run on CraterLandscape, which is what m_compactBegin/m_compactEnd
-        // have always reported); it is what makes the number defensible.
+        // Time the scan and device kernels after staging the input arrays.
         PROFILE_GPU_CUDA(m_gpuProfiler, "Compact blocks", stream);
 
         algo::exclusiveScan(m_cuda, stream, m_dCounts, m_dDstFirst, n, m_dScanTemp);
@@ -551,10 +542,8 @@ bool PingPongMeshCache::compactSurvivors(CUstream stream, const std::vector<uint
     if (m_compactEnd) CUDA_CHECK(cuEventRecord(m_compactEnd, stream));
 
 
-    // The host mirror moves by the same exclusive prefix sum the device just computed --
-    // the same function of the same counts, so the two cannot disagree. It is kept
-    // because sliceOf() and resolveRun() are read on the host while building the draw
-    // list, and reading it back off the device would be a stall in the middle of Phase 4.
+    // Mirror the device prefix sum in the same order so host draw construction
+    // can resolve slices without reading the device table back.
     uint32_t running = 0;
     for (size_t i = 0; i < m_compactOrder.size(); ++i) {
         Block& block = m_blocks[m_compactOrder[i]];
@@ -573,9 +562,8 @@ bool PingPongMeshCache::compactSurvivors(CUstream stream, const std::vector<uint
 
     refreshStats();
 
-    // The kernel rebuilt the LIVE entries from the scan. Entries killed this frame are not
-    // in the scan at all -- they are host-side invalidations -- so the dirty range still
-    // has to be flushed over the top. The two never name the same handle.
+    // The scan omits invalidated handles. Flush their dirty range from the
+    // updated mirror, which also includes any live entries inside that range.
     publishTable(stream);
     return true;
 }
@@ -623,10 +611,7 @@ MeshSlice PingPongMeshCache::sliceOf(uint32_t handle) const {
     return handle < m_table.size() ? m_table[handle] : MeshSlice{};
 }
 
-// A handle is an index into a pool that recycles. The (chunk, cascade) key it was handed
-// out for is not: it is the mesh's identity. Resolving through the index alone is what let
-// an evicted chunk's record read the vertices of whatever moved into its slot, so both have
-// to agree before this returns anything at all.
+// Resolve a recycled handle only while its live key matches the stored key.
 MeshRun PingPongMeshCache::resolveRun(const MeshRun& stored) const {
     if (stored.storageTag >= m_blocks.size()) return MeshRun{};
 

@@ -83,23 +83,9 @@ __global__ void bake_local_to_global_kernel(
     }
 }
 
-// ---- THE BATCHED RESIDENCY UNPACK ---------------------------------------------------
-//
-// ONE LAUNCH FOR A WHOLE FRAME'S RESIDENCY GRANTS, replacing one cuMemcpyDtoDAsync per
-// granted page. The streamed pagers do not decode anything -- a grant is a 32 KiB copy out
-// of the toroidal window into an SVO arena slot -- and issuing those one at a time spends
-// the driver's per-launch overhead on every neighbour of every chunk in the batch. At the
-// shipping batch size that is up to 64 chunks x 11 neighbours of launch overhead for
-// 22 MiB of copying that the hardware finishes in microseconds.
-//
-// ONE BLOCK PER PAGE, vectorised to uint4. A page is SVO_PAGE_VOXELS (32768 B) = 2048
-// uint4, so a 256-thread block moves it in eight coalesced iterations. Both ends are
-// 32 KiB-strided allocations out of cuMemAlloc pools, so the 16-byte alignment uint4
-// requires is guaranteed by construction rather than assumed.
-//
-// The pairs are DEVICE POINTERS resolved on the host. Deliberately: the window's addressing
-// is toroidal and the arena's is a ledger, and neither is something a kernel should be
-// taught to walk -- see ToroidalPageCache::findChunk, which is where a pair comes from.
+// Each pair holds device pointers resolved by the pager for a deferred window copy.
+// Both addresses and the page size must be 16-byte aligned for uint4 accesses.
+// A block of 256 threads copies a 32 KiB page in eight iterations.
 struct alignas(16) PageCopyPair {
     const uint8_t* src;
     uint8_t*       dst;

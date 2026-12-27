@@ -11,18 +11,13 @@ namespace compute::svo {
     using compute::streaming::kInvalidToroidalSlot;
     using compute::streaming::ToroidalTable;
 
-    // Snap DOWN to a sector boundary, negatives included. A C++ integer division truncates
-    // toward zero, so -1/4 is 0 and the window would sit one sector too high on the low
-    // side of the world -- which is precisely where a camera that walks off the origin goes.
+    // Snap toward negative infinity. Integer division rounds negative values toward zero.
     static int32_t floorToSector(int32_t v) {
         const int32_t e = (int32_t)kSectorEdge;
         return (v >= 0 ? (v / e) : -(((-v) + e - 1) / e)) * e;
     }
 
     uint32_t ToroidalPageCache::dimFor(uint32_t lod) const {
-        // The rule itself lives in coarsePageSpace.h beside the placement it has to agree
-        // with, so that a test can assert the two together without a device. This is not a
-        // forward -- it IS the sizing, and there is no second copy of it here.
         return cascadeWindowDim(m_config.pageCubeDim, m_config.worldGridX,
                                 m_config.worldGridY, m_config.worldGridZ, lod);
     }
@@ -41,10 +36,7 @@ namespace compute::svo {
 
         if (m_cascades == 0 || dim == 0) return false;
 
-        // PER CASCADE, and the deep ones are where it pays: a 128-chunk world is 4 units
-        // across at LOD5 and one unit at LOD7, so a uniform 12^3 cube would spend 54 MiB
-        // apiece to hold a handful of occupied slots. Sized here, once, because every table
-        // below and every side table above is indexed off these numbers.
+        // Compute each cascade's extent and offset in the shared decoded pool.
         m_dim.assign(m_cascades, 0u);
         m_slotBase.assign(m_cascades, 0u);
         m_maxDim = 0;
@@ -162,8 +154,6 @@ namespace compute::svo {
 
         ++m_stats.misses;
 
-        // covers() is the window test, and it is the ONLY thing separating "the bytes have
-        // not landed" from "this cascade's window is in the wrong place or too small".
         return cube.covers(cx, cy, cz) ? WindowResidency::Hole : WindowResidency::Outside;
     }
 
@@ -174,15 +164,7 @@ namespace compute::svo {
     uint32_t ToroidalPageCache::setOrigin(uint32_t lod, int32_t ox, int32_t oy, int32_t oz) {
         if (lod >= m_cascades) return 0;
 
-        // CLAMPED ONTO THE WORLD, and still on a sector boundary. A cascade whose window is
-        // no wider than its world would otherwise be parked wherever the camera's
-        // half-extent put it -- typically four units left of unit 0, covering nothing that
-        // exists, every sector under it resolving as absent. An axis the world is not known
-        // on (0) is snapped and left where it is.
-        // The clamp is cascadeWindowOriginClamped()'s, and it is applied to an origin this
-        // caller has already placed -- so the placement half is passed through unchanged and
-        // only the world bound is imposed here. Both halves live in coarsePageSpace.h; see
-        // the note there on why the parent-addressability proof needs them device-free.
+        // Clamp only axes with known extents. Keep origins on sector boundaries.
         const auto clampAxis = [&](int32_t o, uint32_t worldChunks) {
             const int32_t snapped = floorToSector(o);
             if (worldChunks == 0) return snapped;
@@ -199,9 +181,7 @@ namespace compute::svo {
 
         const uint32_t dropped = m_cube[lod].setOrigin(sx, sy, sz);
 
-        // The sector cube moves WITH it, in sector coordinates. Two tables over one window
-        // can only disagree if they are shifted apart, so they are shifted together here
-        // and nowhere else.
+        // Use the same snapped origin for both page and sector tables.
         m_sectorCube[lod].setOrigin(sx / (int32_t)kSectorEdge,
                                     sy / (int32_t)kSectorEdge,
                                     sz / (int32_t)kSectorEdge);
@@ -221,10 +201,7 @@ namespace compute::svo {
         const int32_t e = (int32_t)kSectorEdge;
         const int32_t bx = sx * e, by = sy * e, bz = sz * e;
 
-        // ASCENDING SLOT ORDER, AND THAT IS A CONTRACT. The container packs its chunks
-        // densely in slot order and the decode kernel ranks its own kept bit to find its
-        // destination, so entry i here must be the i-th SET bit of the occupancy. Filling
-        // this in any other order silently lands every chunk in the wrong page.
+        // Ascending set-bit order matches the decoder's destination rank.
         for (uint32_t slotBit = 0; slotBit < kPagesPerSector; ++slotBit) {
             if ((occupancy & (1ull << slotBit)) == 0) continue;
 
@@ -236,8 +213,7 @@ namespace compute::svo {
 
             const uint32_t slot = m_cube[lod].bind(bx + lx, by + ly, bz + lz);
             if (slot == kInvalidToroidalSlot) {
-                // The window cannot half-cover a sector -- the origin is sector-snapped --
-                // so this is unreachable unless the two cubes have been shifted apart.
+                // Roll back any slots already bound for this sector.
                 releaseSector(lod, sx, sy, sz, occupancy);
                 outPageIndices.clear();
                 return false;
@@ -308,20 +284,8 @@ namespace compute::svo {
             return false;
         }
 
-        // ---- PATH B: A RAW LAYER GETS NO BITSTREAM CACHE AT ALL ----------------------
-        //
-        // Not an optimisation and not a policy -- the ring could never answer a fault here.
-        // SectorDecoder::decode() routes a RAW container to decodeRaw() BEFORE it consults
-        // the cache, because a RAW container has no table of contents the device decode
-        // kernel can read; the chunks are memcpy'd to their pages one at a time from the
-        // host. So a bitstream cache on a RAW layer is 64 MiB of VRAM that is allocated,
-        // never written and never read.
-        //
-        // The declared mode is what decides, and it is already set: VoxelLayer::bringUp()
-        // calls setStorageMode() before this, from the layer descriptor -- which openFile()
-        // fills in from the .voxel header. `Inherit` means the store has not seen a
-        // container yet and will adopt one on the first put; that case allocates, because
-        // guessing RAW there would leave a compressed layer re-uploading every fault.
+        // RAW containers bypass the compressed decoder cache. Undecided
+        // storage modes can still receive compressed input.
         m_bypassesBitstreams = m_store->storesRaw();
 
         if (m_bypassesBitstreams) {
@@ -331,8 +295,7 @@ namespace compute::svo {
                      m_config.gpuBitstreamCacheBytes / (1024.0 * 1024.0));
         }
 
-        // Not fatal. Without it the decoder falls back to its own transfer buffer and
-        // re-uploads a container on every fault -- slower, but every page still decodes.
+        // The decoder can fall back to its transfer buffer.
         if (!m_bypassesBitstreams && m_config.gpuBitstreamCacheBytes > 0) {
             GpuBitstreamCacheConfig bitstreamConfig;
             bitstreamConfig.bytes = m_config.gpuBitstreamCacheBytes;
@@ -457,10 +420,7 @@ namespace compute::svo {
         const std::vector<uint8_t>* held = m_store->getSector(0, sectorIndex);
         if (!held || held->empty()) return 0;
 
-        // THE CONTAINER'S OWN OCCUPANCY, not the store's index of it. The mask built below
-        // is indexed by TOC position, and the TOC is laid out against the header these
-        // bytes carry; if the two ever disagreed, every page in the sector would land in
-        // the wrong slot rather than merely being missing.
+        // Derive the TOC mask from this container's own header.
         const uint64_t occupancy =
             compute::streaming::containerOccupancy(held->data(), held->size());
         if (occupancy == 0) return 0;
@@ -474,16 +434,8 @@ namespace compute::svo {
         const uint64_t taken = 1ull << wantedSlot;
         m_faultPages.assign(1, m_slotPages[slot]);
 
-        // TOC INDEX, NOT SECTOR SLOT. `taken` is a set of sector slots; the container packs
-        // its chunks densely in slot order, so the chunk for slot s sits at TOC index
-        // popcount(occupancy below s). Walking both in one pass keeps the mask, the
-        // container and m_faultPages agreeing by construction -- and m_faultPages is filled
-        // in the same ascending-slot order above, which is what makes the kernel's rank of
-        // a kept bit index it correctly.
-        //
-        // This replaces a CPU rewrite of the container: removeChunk() per unwanted sibling,
-        // each one a full parse-and-rebuild of ~700 KiB. That could never survive the bytes
-        // arriving by DMA straight into VRAM, because there is no host copy to rewrite.
+        // The TOC index is the number of occupied sector slots below the
+        // requested slot. One selected bit maps to destination index zero.
         uint64_t chunkMask = 0;
         uint32_t tocIndex = 0;
         for (uint32_t s = 0; s < kPagesPerSector; ++s) {
@@ -494,16 +446,10 @@ namespace compute::svo {
 
         const uint32_t count = static_cast<uint32_t>(m_faultPages.size());
 
-        // The destinations are NOT cleared here. SectorDecoder::decode() opens with
-        // clearDestinations() over the same pages, on both its compressed and its raw path,
-        // so doing it here as well issued 64 redundant memsets per fault.
-
         SectorDecodeRequest request;
         request.hostContainer   = held->data();
         request.bytes           = held->size();
-        // Names the sector so the second fault into it uploads nothing. Sectors of this
-        // layer only -- the cache belongs to this VoxelLayerCache, so the key needs no
-        // layer in it.
+        // Each layer owns a separate cache, so the sector key is local.
         request.cacheKey        = makeSectorKey(0, sectorIndex);
         request.chunkMask       = chunkMask;
         request.poolBase        = m_pool;

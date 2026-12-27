@@ -116,14 +116,8 @@ extern "C" __global__ void scatter_alive_kernel(
     velocities_back[dst] = velocities_front[i];
 }
 
-// ---------------------------------------------------------------------------
-// Unconditional geometry compaction.
-//
-// One CUDA block per surviving mesh block. The destination offsets are not
-// passed in from the host: they are the exclusive prefix sum of the same
-// vertex counts this kernel copies, so the geometry and the indirection table
-// that points at it cannot disagree about where anything went.
-// ---------------------------------------------------------------------------
+// One block copies each survivor. The copy and table kernels share the
+// exclusive prefix sum of survivor vertex counts as their destination offsets.
 extern "C" __global__ void compact_mesh_blocks_kernel(
     unsigned int*       __restrict__ dst,
     const unsigned int* __restrict__ src,

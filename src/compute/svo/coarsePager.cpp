@@ -276,8 +276,8 @@ namespace compute::svo {
         const uint64_t terrain = m_provider ? m_provider->terrain().revision(unit) : 0;
         const uint32_t page = m_pages->pageOf(key);
 
-        // A ledger grant reserves space. Only a matching table entry proves this group
-        // was filled. A slot reused by another cascade must never inherit its old stamp.
+        // Check that this grant still owns the group's table entry before using
+        // its fill stamp. A physical slot can be reused across cascades.
         const bool filled = page < m_pageFillGen.size()
                          && m_svo->coarsePageState(lod, groupIndex) == page;
         if (filled && m_pageFillGen[page] == m_fillGeneration
@@ -393,17 +393,13 @@ namespace compute::svo {
         const std::vector<uint8_t>* held = store.getSector(lod, sectorIndex);
         if (!held || held->empty()) return out;
 
-        // THE CONTAINER'S OWN OCCUPANCY, not the store's index of it. The TOC is laid out
-        // against the header these bytes carry; if the two ever disagreed, the chunk would
-        // land in the wrong page rather than merely being missing.
+        // Use the occupancy from the same header that defines the table of contents.
         const uint64_t occupancy =
             compute::streaming::containerOccupancy(held->data(), held->size());
         if ((occupancy & (1ull << slot)) == 0) return out;
 
-        // TOC INDEX, NOT SECTOR SLOT. The container packs its chunks densely in slot order,
-        // so the chunk for slot s sits at TOC index popcount(occupancy below s). The kernel
-        // ranks its own kept bit to find its destination, and with one bit kept that rank
-        // is 0 -- which is why a single-entry pageIndices array is the whole request.
+        // Chunks are packed in slot order. The TOC index is the population count
+        // below this slot. A single kept bit always has destination rank zero.
         const uint64_t below = (slot == 0) ? 0ull : (occupancy & ((1ull << slot) - 1ull));
 
         out.bytes           = held->data();
@@ -429,9 +425,7 @@ namespace compute::svo {
         SectorDecodeRequest request;
         request.hostContainer   = slice.bytes;
         request.bytes           = slice.byteCount;
-        // Names the sector in VRAM, so the next group faulted out of the same container
-        // uploads nothing at all. The host pointer stays: it is the source for the first
-        // upload, and it is what routes a RAW-format container down decodeRaw().
+        // Keep the host pointer for initial upload and RAW decoding.
         request.cacheKey        = makeBitstreamCacheKey(kEngineSectorStoreTag,
                                                         makeSectorKey(lod, sectorIndex));
         request.chunkMask       = slice.chunkMask;
@@ -479,14 +473,7 @@ namespace compute::svo {
         for (const std::unique_ptr<VoxelLayer>& owned : m_layers->layers()) {
             VoxelLayer* layer = owned.get();
 
-            // The GROUP, not its corner. A group at this cascade spans coarseGroupSpan(lod)
-            // fine chunks per axis, and strict octree inclusion says it holds matter if ANY
-            // chunk under it does. covers(anchor) asked only about the corner child, so a
-            // layer whose footprint starts mid-group contributed nothing to that group --
-            // and since a group's anchor is gx * span, every cascade coarse enough for
-            // span to exceed the footprint's offset lost the layer entirely. On
-            // Untitled.scene ([57,0,57]..[71,11,71]) that was every group at L7 and above,
-            // which is exactly the far field that showed holes when the camera pulled out.
+            // Test the entire group. A layer may intersect a child away from the anchor.
             if (!layer || !layer->coversGroup(anchor.cx, anchor.cy, anchor.cz,
                                               coarseGroupSpan(lod))) {
                 continue;
@@ -501,10 +488,7 @@ namespace compute::svo {
             if (!layer->store().hasSector(lod, sector)) {
                 const bool ready = layer->requestSectorResident(lod, sector);
                 if (!ready) {
-                    // Only a sector that EXISTS and could not be read this tick is a wait.
-                    // One the bake never wrote is simply not there -- marking the page
-                    // incomplete for that would refill the same air on every request for
-                    // as long as the group stays resident.
+                    // Only an existing sector can become ready on a later tick.
                     if (layer->sectorAvailable(lod, sector)) {
                         ++m_stats.sectorWaits[lod];
                         outWaiting = true;
@@ -520,9 +504,7 @@ namespace compute::svo {
                 sliceOf(layer->store(), layer->cascades(), lod, groupIndex, packedIn);
             if (!slice.valid) { outWaiting = true; continue; }
 
-            // ONE PAGE OF SCRATCH, so the destination index is always 0 and the mask keeps
-            // exactly the one chunk this group needs -- the other 63 in the container are
-            // skipped on the GPU rather than lifted out on the CPU.
+            // Decode just this group's chunk into scratch page zero.
             uint32_t scratchPage = 0;
 
             SectorDecodeRequest request;

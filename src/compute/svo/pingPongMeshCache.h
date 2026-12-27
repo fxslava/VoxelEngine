@@ -103,10 +103,7 @@ namespace compute::render {
 
         bool invalidateMesh(uint32_t macroIdx, uint32_t lod);
 
-        // Retires one PUBLISHED run by the identity it was published under. Unlike
-        // invalidateMesh(), which retires whatever handle the key maps to right now, this
-        // refuses to touch a handle that has already moved on to somebody else -- so a
-        // stale record can never take a live mesh down with it.
+        // Release only when the stored handle still belongs to this key.
         bool releaseRun(uint32_t macroIdx, uint32_t lod, uint32_t storageTag);
 
         uint32_t invalidateChunk(uint32_t macroIdx);
@@ -117,14 +114,10 @@ namespace compute::render {
 
         bool compactAndSwap(CUstream stream);
 
-        // The GPU Compute lane, for the compaction's own kernels. Handed in rather than
-        // reached for: the profiler belongs to the geometry manager, which owns the stream
-        // these run on. Null (the default) records nothing.
+        // Borrow the geometry stream's profiler to time compaction kernels.
         void setGpuProfiler(CudaGpuProfiler* profiler) { m_gpuProfiler = profiler; }
 
-        // Reads the pair of events the last compaction recorded, if they have landed.
-        // Never blocks: a frame whose compaction is still in flight keeps the previous
-        // sample rather than stalling Phase 4 to measure itself.
+        // Poll compaction timing without blocking on the event pair.
         void sampleCompactTiming();
 
         bool publishTable(CUstream stream);

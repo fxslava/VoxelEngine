@@ -81,10 +81,8 @@ namespace compute::svo {
 
         uint32_t slotOf(uint32_t macroIdx) const;
 
-        // The inverse of slotOf, UINT32_MAX for a free or out-of-range slot. It is how a
-        // residency policy can tell that a page it is about to hand out is one the arena
-        // still has a tenant in -- a state the arena would otherwise resolve by evicting
-        // that tenant without anybody noticing.
+        // Return UINT32_MAX for a free or out-of-range slot. Check ownership
+        // before binding a grant to avoid displacing an unrelated tenant.
         uint32_t macroAt(uint32_t slot) const;
 
         bool isResident(uint32_t macroIdx) const { return slotOf(macroIdx) != kInvalidSlot; }

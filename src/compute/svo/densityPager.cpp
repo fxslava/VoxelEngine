@@ -183,17 +183,13 @@ ResidencyStatus DensityPager::makeResident(int32_t cx, int32_t cy, int32_t cz,
     if (revision) return uploadEdit(cx, cy, cz, outPageIndex, stream, purpose, revision, terrain, false);
 
 
-    // THE WINDOW FIRST, AND ON A HIT NOTHING ELSE RUNS. It answers Missing rather than
-    // falling through when the chunk is inside a baked footprint -- there the read is in
-    // flight and a hole is the honest answer; rebuilding from CSG would be correct and
-    // would put the cost this shift deleted straight back into the frame.
+    // Window copies are eligible only after checking edits and composition requirements.
     if (!terrain && streamed() && !needsComposition(cx, cy, cz)) {
         const ResidencyStatus st =
             makeResidentStreamed(cx, cy, cz, macroIdx, outPageIndex, stream, purpose);
         if (st != ResidencyStatus::Missing) return st;
 
-        // Inside a baked footprint the window owns the answer. Outside it -- a live CSG
-        // tree, a scene never baked -- there is no window to wait for.
+        // Do not regenerate a missed window page inside baked coverage.
         if (m_bakedCoverage && m_bakedCoverage(cx, cy, cz)) return ResidencyStatus::Missing;
     }
 
@@ -271,9 +267,7 @@ DensityPager::BatchedResidency DensityPager::makeResidentBatched(
 
     const uint32_t macroIdx = macroIndex(cx, cy, cz);
 
-    // ALREADY IN THE ARENA. Same reasoning as the immediate path: the page holds a copy the
-    // streamer handed over, and the window dropping the source does not make that copy
-    // wrong. Nothing is owed, so this costs the batch neither a pair nor a table write.
+    // A current arena copy can outlive its source in the toroidal window.
     if (m_arena.isResident(macroIdx) && !m_stale[m_arena.slotOf(macroIdx)]
         && m_slotRevision[m_arena.slotOf(macroIdx)] == terrain) {
         uint32_t slot = 0, evicted = UINT32_MAX;
@@ -305,9 +299,6 @@ DensityPager::BatchedResidency DensityPager::makeResidentBatched(
         ++m_stats.streamMisses;
         if (found == ToroidalPageCache::WindowResidency::Outside) ++m_stats.streamOutside;
 
-        // Inside a baked footprint the window owns the answer and a hole is honest.
-        // Outside it -- a live CSG tree, a scene never baked, a RAW layer on path B --
-        // there is no window to wait for and only the composer can answer.
         if (m_bakedCoverage && m_bakedCoverage(cx, cy, cz)) {
             // A covered footprint may have holes. Only a group whose exact data
             // exists is pending. Publishing empty there would suppress all retries.
@@ -339,9 +330,7 @@ DensityPager::BatchedResidency DensityPager::makeResidentBatched(
     m_stale[slot] = 0;
     syncEvictionStats();
 
-    // THE COPY, HANDED BACK RATHER THAN ISSUED. Both ends are resolved here because both
-    // addressings live here: `source` came out of the toroidal window and the destination
-    // is this arena's slot. Nothing downstream has to understand either.
+    // Return absolute addresses for the deferred window-to-arena copy.
     outCopy.src = source;
     outCopy.dst = m_svo->getVoxelPool(0) + (size_t)slot * SVO_PAGE_VOXELS;
 
@@ -349,19 +338,13 @@ DensityPager::BatchedResidency DensityPager::makeResidentBatched(
     m_slotOwesAnnounce[slot] = announceNow ? 0u : 1u;
     if (!announceNow) ++m_stats.boundarySampleFaults;
 
-    // The host page table is written NOW and uploaded LATER. The dirty range accumulates
-    // across the whole batch, so the caller's single flush covers every grant in it --
-    // which is the second half of what this call defers and the larger half in a frame
-    // where the grants are scattered across the table.
+    // Record the host mapping. The caller must order the copy before the table flush.
     m_svo->setPageIndexForChunk(cx, cy, cz, slot, announceNow);
 
     ++m_stats.streamHits;
     return BatchedResidency::Deferred;
 }
 
-// THE COMPOSER. Preserved deliberately: a bake cannot contain a live CSG tree or an edit
-// made after it, and this is the only path that can produce either. It is LOD0 only --
-// CoarsePager has no equivalent any more, by design.
 ResidencyStatus DensityPager::makeResidentComposed(int32_t cx, int32_t cy, int32_t cz,
                                                    uint32_t macroIdx, uint32_t& outPageIndex,
                                                    CUstream stream,
@@ -467,9 +450,7 @@ ResidencyStatus DensityPager::makeResidentStreamed(int32_t cx, int32_t cy, int32
                                                    uint32_t macroIdx,
                                                    uint32_t& outPageIndex, CUstream stream,
                                                    ResidencyPurpose purpose) {
-    // ALREADY IN THE ARENA. The page holds a copy the streamer handed over; the window
-    // dropping the source does not make that copy wrong, it makes it the last thing that
-    // was true there, and the ledger's own eviction is what retires it.
+    // Reuse only an unmodified, current arena copy.
     if (m_arena.isResident(macroIdx) && !m_stale[m_arena.slotOf(macroIdx)]
         && m_slotRevision[m_arena.slotOf(macroIdx)] == 0) {
         uint32_t slot = 0, evicted = UINT32_MAX;
@@ -489,15 +470,7 @@ ResidencyStatus DensityPager::makeResidentStreamed(int32_t cx, int32_t cy, int32
         return ResidencyStatus::AlreadyResident;
     }
 
-    // THE LOOKUP. Three modulos and a compare, and a miss costs exactly that -- no arena
-    // slot is taken, no page is cleared, and no work is scheduled to change the answer.
-    // The streamer is already sweeping for this cell; asking twice would not make the disk
-    // faster, and taking a page for it would evict something that IS resident to hold air.
-    //
-    // findChunk rather than find, so the two kinds of miss are separable here as they
-    // already were on the coarse side: a cell the window does not REACH is not waiting on
-    // the disk, and counting it as one hid a mis-sized window behind a healthy-looking
-    // hole count.
+    // Look up the source before binding a slot. Count outside-window misses separately.
     CUdeviceptr source = 0;
     const ToroidalPageCache::WindowResidency found =
         m_toroidal->findChunk(0, cx, cy, cz, source);
@@ -525,16 +498,10 @@ ResidencyStatus DensityPager::makeResidentStreamed(int32_t cx, int32_t cy, int32
     m_stale[slot] = 0;
     syncEvictionStats();
 
-    // ONE 32 KiB VRAM-TO-VRAM COPY, AND THAT IS THE WHOLE FILL. No memset first: the copy
-    // covers the page exactly, and clearing it beforehand was 32 KiB of write bandwidth
-    // spent on bytes that were about to be overwritten.
+    // The copy overwrites the full page. Release the window read in stream order.
     const CUdeviceptr page0 = m_svo->getVoxelPool(0) + (size_t)slot * SVO_PAGE_VOXELS;
     CUDA_CHECK(cuMemcpyDtoDAsync(page0, source, SVO_PAGE_VOXELS, stream));
     m_toroidal->releaseRead(stream);
-
-    // NO MIP BUILD. The bake writes every cascade, so the pyramid over this chunk arrives
-    // from disk as coarse pages rather than being rebuilt from the fine one on arrival --
-    // two generate_brick_mip_kernel launches per chunk, deleted.
 
     const bool announceNow = purpose == ResidencyPurpose::Requested;
     m_slotOwesAnnounce[slot] = announceNow ? 0u : 1u;
@@ -595,14 +562,8 @@ bool DensityPager::faultInSector(uint32_t macroIdx, uint32_t slot, uint32_t page
     const std::vector<uint8_t>* held = m_sectorStore->getSector(0, sectorIndex);
     if (!held || held->empty()) return false;
 
-    // TOC INDEX, NOT SECTOR SLOT. The container packs its chunks densely in slot order, so
-    // the chunk for slot s sits at TOC index popcount(occupancy below s). One pass builds
-    // the mask against the container's OWN occupancy -- the header these bytes carry is
-    // what the TOC is laid out against, and the store's index of it is not.
-    //
-    // This replaces a rewrite of the container on the CPU, one parse-and-rebuild of the
-    // whole sector per unwanted sibling. The decoder skips those chunks itself now, which
-    // is the only form of the operation that survives the bytes arriving straight in VRAM.
+    // Sector chunks are dense in slot order. Use the occupancy from the container's
+    // own header to count occupied slots below the requested one for its TOC index.
     const uint64_t containerOccupancy =
         compute::streaming::containerOccupancy(held->data(), held->size());
     if (containerOccupancy == 0) return false;
@@ -622,14 +583,8 @@ bool DensityPager::faultInSector(uint32_t macroIdx, uint32_t slot, uint32_t page
     SectorDecodeRequest request;
     request.hostContainer   = held->data();
     request.bytes           = held->size();
-    // NAMES THE SECTOR IN VRAM, and this is the whole of the change: the decoder does the
-    // upload itself, out of its own pinned ring, so the second fault into this sector
-    // crosses the bus with nothing but its page indices. The host pointer stays -- it is
-    // the source for the FIRST upload, and it is also what routes a RAW-format container
-    // down decodeRaw(), which has no cache and needs none.
-    //
-    // The key carries the store as well as the sector: one ring is shared with the coarse
-    // pager, whose containers are named by the same makeSectorKey() numbers at LOD >= 1.
+    // Keep the host pointer for initial upload and RAW decoding. A cache entry
+    // must identify both the store and the sector in the shared ring.
     request.cacheKey        = makeBitstreamCacheKey(kEngineSectorStoreTag,
                                                     makeSectorKey(0, sectorIndex));
     request.chunkMask       = chunkMask;

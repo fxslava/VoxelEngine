@@ -29,7 +29,7 @@ namespace physics {
         }
 
         struct Sweep {
-            Double3 low, high, start;
+            Double3 low, high, start, halfExtent;
         };
 
         double gap(double a, double b, double c, double d) {
@@ -39,19 +39,25 @@ namespace physics {
         struct Candidate {
             ChunkKey key;
             double distance, startDistance;
+            bool outsideCentre;
 
             bool operator<(const Candidate& other) const {
-                // Invert the queue. Prefer current contacts over predicted ones,
-                // descending equal-distance branches before expanding more peers.
+                // First cover each body's centre, then all present contacts,
+                // before allocating pages solely for predicted movement.
                 auto rank = [](const Candidate& n) {
-                    return std::tie(n.distance, n.startDistance, n.key.lod, n.key.x, n.key.y, n.key.z);
+                    return std::tie(n.distance, n.outsideCentre, n.startDistance,
+                                    n.key.lod, n.key.x, n.key.y, n.key.z);
                 };
                 return rank(*this) > rank(other);
             }
         };
     }
 
-    uint32_t terrainDemandLod(double distance) {
+    uint32_t terrainDemandLod(double distance, const DemandPolicy& policy) {
+        if (policy.nested) {
+            for (uint32_t lod = 0; lod < 4; ++lod)
+                if (distance <= policy.radii[lod]) return lod;
+        }
         // Thresholds avoid rounding a point exactly on a ring up one level.
         for (uint32_t lod = 4; lod < 10; ++lod) {
             if (distance <= 200.0 * std::sqrt(double(1u << (lod - 4)))) return lod;
@@ -70,8 +76,15 @@ namespace physics {
         const double seconds = policy.readySeconds + policy.marginSeconds;
         if (!validGrid(grid) || !std::isfinite(seconds) || policy.readySeconds < 0 ||
             policy.marginSeconds < 0 || !std::isfinite(policy.reach) || policy.reach < 0 ||
-            policy.contactLod < 2 || policy.contactLod > 4 || !std::isfinite(policy.contactRadius) ||
-            policy.contactRadius < 0 || policy.maxPages > 512 || bodies.size() > 32) return result;
+            policy.maxPages > 512 || bodies.size() > 32) return result;
+        if (policy.nested) {
+            if (policy.refine.size() > 512) return result;
+            double previous = 0;
+            for (double radius : policy.radii) {
+                if (!std::isfinite(radius) || radius < previous || radius > 200) return result;
+                previous = radius;
+            }
+        }
 
         std::vector<Sweep> sweeps;
         for (const auto& b : bodies) {
@@ -79,7 +92,7 @@ namespace physics {
             const Double3 end{c.x + v.x * seconds, c.y + v.y * seconds, c.z + v.z * seconds};
             if (!finite3(c) || !finite3(h) || !finite3(end) || h.x < 0 || h.y < 0 || h.z < 0) return result;
             Sweep sweep{{std::min(c.x, end.x) - h.x, std::min(c.y, end.y) - h.y, std::min(c.z, end.z) - h.z},
-                        {std::max(c.x, end.x) + h.x, std::max(c.y, end.y) + h.y, std::max(c.z, end.z) + h.z}, c};
+                        {std::max(c.x, end.x) + h.x, std::max(c.y, end.y) + h.y, std::max(c.z, end.z) + h.z}, c, h};
             if (!finite3(sweep.low) || !finite3(sweep.high)) return result;
             sweeps.push_back(sweep);
         }
@@ -97,16 +110,27 @@ namespace physics {
             ++result.nodesTested;
             Double3 lo, hi;
             if (!bounds(grid, key, lo, hi)) return;
-            Candidate candidate{key, INFINITY, INFINITY};
+            Candidate candidate{key, INFINITY, INFINITY, true};
             for (const auto& s : sweeps) {
                 const auto a = s.low, b = s.high, p = s.start;
                 const double distance = std::hypot(gap(a.x,b.x,lo.x,hi.x), gap(a.y,b.y,lo.y,hi.y),
                                                    gap(a.z,b.z,lo.z,hi.z));
                 if (distance > policy.reach || distance > candidate.distance) continue;
-                const double start = std::hypot(gap(p.x,p.x,lo.x,hi.x), gap(p.y,p.y,lo.y,hi.y),
-                                                gap(p.z,p.z,lo.z,hi.z));
-                if (distance < candidate.distance || start < candidate.startDistance)
-                    candidate = {key, distance, start};
+                const auto h = s.halfExtent;
+                const double start = std::hypot(gap(p.x-h.x,p.x+h.x,lo.x,hi.x),
+                                                gap(p.y-h.y,p.y+h.y,lo.y,hi.y),
+                                                gap(p.z-h.z,p.z+h.z,lo.z,hi.z));
+                // A centre on a shared face owns one page for ordering only.
+                // All touching neighbours still participate in the closed sweep.
+                auto inside = [](double x, double low, double high, double limit) {
+                    return x >= low && (x < high || (x == high && high == limit));
+                };
+                const bool owns = inside(p.x,lo.x,hi.x,grid.high.x) &&
+                    inside(p.y,lo.y,hi.y,grid.high.y) && inside(p.z,lo.z,hi.z,grid.high.z);
+                candidate.startDistance = distance < candidate.distance ? start :
+                    std::min(start, candidate.startDistance);
+                candidate.distance = distance;
+                if (owns) candidate.outsideCentre = false;
             }
             if (candidate.distance <= policy.reach) queue.push(candidate);
         };
@@ -117,15 +141,15 @@ namespace physics {
             const auto next = queue.top();
             queue.pop();
             const auto k = next.key;
-            uint32_t target = terrainDemandLod(next.distance);
-            if (policy.contactLod < 4 && next.distance <= policy.contactRadius)
-                target = policy.contactLod;
+            const bool split = k.lod > terrainDemandLod(next.distance, policy) ||
+                (policy.nested && k.lod > 0 &&
+                 std::find(policy.refine.begin(), policy.refine.end(), k) != policy.refine.end());
             if (result.pages.size() == policy.maxPages ||
-                (k.lod > target && result.nodesTested + 8 > nodeLimit)) {
+                (split && result.nodesTested + 8 > nodeLimit)) {
                 result.status = TerrainDemand::Status::Exhausted;
                 break;
             }
-            if (k.lod <= target) {
+            if (!split) {
                 result.pages.push_back({k, next.distance});
                 continue;
             }

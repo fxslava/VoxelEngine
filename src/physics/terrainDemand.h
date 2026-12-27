@@ -1,6 +1,7 @@
 #pragma once
 
 #include "physics/voxelCollisionBridge.h"
+#include <array>
 #include <vector>
 
 namespace physics {
@@ -17,9 +18,12 @@ namespace physics {
         double readySeconds = 0.1; // caller supplies measured end-to-end delay
         double marginSeconds = 0.05;
         double reach = 1600;
-        uint32_t contactLod = 4; // 4 = baseline. 2 and 3 opt in to fine contacts.
-        double contactRadius = 16;
+        bool nested = true; // false selects the L4 through L10 baseline
+        std::array<double, 4> radii{5, 10, 25, 50}; // inclusive L0..3 distances in metres
         size_t maxPages = 512;
+        // Exact candidate keys that need one further split for topology.
+        // At most 512 hints. Ignored in baseline mode and outside the plan.
+        std::vector<ChunkKey> refine;
     };
 
     struct DemandPage {
@@ -34,7 +38,7 @@ namespace physics {
         size_t nodesTested = 0;
     };
 
-    uint32_t terrainDemandLod(double distance);
+    uint32_t terrainDemandLod(double distance, const DemandPolicy& policy = {});
     bool terrainPageBounds(const DemandGrid& grid, ChunkKey key, Double3& low, Double3& high);
 
     // Independent sparse leaves, nearest sweeps first. Exhaustion leaves unknown

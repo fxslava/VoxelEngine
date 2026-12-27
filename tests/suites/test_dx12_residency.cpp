@@ -102,7 +102,9 @@ TEST_F(Dx12Residency, PreviewAdvancesOnlyAnExistingRefreshAndPreservesTheOldestW
     ledger.plan(frame,needed,0,2,UINT64_MAX,farPage);
     ASSERT_EQ(ledger.refreshes().size(),2u);
     EXPECT_EQ(ledger.refreshes()[0],parentKeyOf(left));
-    EXPECT_EQ(ledger.refreshes()[1],parentKeyOf(parentKeyOf(left)));
+    // The compatibility focus lane can advance only the first shared
+    // ancestor already in this queue. X=7 and X=0 first meet at L3.
+    EXPECT_EQ(ledger.refreshes()[1],parentKeyOf(parentKeyOf(parentKeyOf(farPage))));
     EXPECT_TRUE(frame.batch().empty());
     EXPECT_FALSE(ledger.isResident(farPage));
     EXPECT_EQ(ledger.pages().at(right).slot,slot);

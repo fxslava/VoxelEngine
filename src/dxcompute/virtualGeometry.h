@@ -40,6 +40,17 @@ namespace dxcompute {
         static constexpr unsigned Slots = Residency::Slots, Batch = compute::svo::kCameraAdmissionsPerFrame, Refresh = compute::svo::kRefreshesPerFrame, Frames = 2;
         struct Frame {
             rhi::gpuBuffer commands;
+            // Captured at submission, immutable through this frame's fence.
+            struct Binding {
+                Key key;
+                unsigned slot;
+                uint64_t revision;
+                bool refresh;
+            };
+            std::vector<Binding> bindings;
+            size_t incoming = 0;
+            rhi::gpuBuffer indirectProof;
+            uint64_t acknowledge = 0;
             uint64_t fence = 0;
             // Keep readback diagnostics paired with the submission, including
             // the two frames still in flight across an editor scene change.
@@ -69,14 +80,21 @@ namespace dxcompute {
         Density source_;
         compute::svo::VoxelDataProvider* edits_ = nullptr;
         uint64_t generation_ = 0;
-        std::vector<std::pair<Key,unsigned>> refreshed_;
+        uint64_t pendingRevision_ = 0;
+        std::vector<Key> protected_;
+        struct Submitted {
+            Key key;
+            unsigned slot;
+            bool refresh;
+        };
+        std::vector<Submitted> submitted_;
         Mesh mesh_;
         rhi::d3d12CommandList list_;
         rhi::d3d12CommandQueue queue_;
         Microsoft::WRL::ComPtr<ID3D12Fence> ready_;
         std::vector<compute::svo::NeededChunk> roots_, wanted_;
         void refineCoverage(DirectX::XMFLOAT3 eye);
-        std::unordered_set<Key> visible_;
+        std::unordered_set<Key> visible_, previous_;
         std::vector<Page> batch_, survivors_, stableLayout_;
         unsigned stableFrames_ = 0;
         void initializeResources(rhi::graphicsDevice&);

@@ -308,7 +308,9 @@ namespace compute::svo {
 
         bool remove(uint64_t uuid);
 
-        void clear() { m_layers.clear(); ++m_generation; }
+        void clear() { m_layers.clear(); m_hidden.clear(); ++m_generation; }
+        bool configure(uint64_t uuid,bool visible,int32_t order);
+        const auto& hidden() const { return m_hidden; }
 
         VoxelLayer* find(uint64_t uuid);
         const VoxelLayer* find(uint64_t uuid) const;
@@ -347,6 +349,9 @@ namespace compute::svo {
         void sortByOrder();
 
         std::vector<std::unique_ptr<VoxelLayer>> m_layers;
+        // Keep ownership, immutable files and decoder state for Save and Show.
+        // Only active layers participate in demand, staging and composition.
+        std::vector<std::unique_ptr<VoxelLayer>> m_hidden;
 
         uint64_t m_generation = 0;
 

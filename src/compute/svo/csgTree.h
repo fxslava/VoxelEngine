@@ -6,6 +6,7 @@
 
 #include <entt/entt.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
@@ -30,6 +31,7 @@ namespace compute::svo {
 
         float radius       = 0.0f;
         float height       = 0.0f;
+        float upperRadius  = 0.0f; // second radius of a frustum or tube radius of a torus
         float cornerRadius = 0.0f;
 
         float    ridgeAmplitude = 0.0f;
@@ -49,6 +51,7 @@ namespace compute::svo {
 
         int slot = -1;
 
+        bool isGroup = false;
         bool isOperator  = false;
 
         bool isLayer     = false;
@@ -112,6 +115,24 @@ namespace compute::svo {
 
         const std::vector<uint64_t>& layerStack() const { return m_layerStack; }
 
+        // A root intersection masks the entire preceding stack. Its presence
+        // and order have global impact, while moving its shape remains local.
+        uint64_t stackMaskSignature() const { return m_stackMaskSignature; }
+
+        // A mask outside the query still clears the input. All other
+        // operations are identity beyond the conservative influence hull.
+        bool mayAffect(const WorldBounds& query) const {
+            return m_stackMaskSignature || boundsOverlap(m_stackBounds, query);
+        }
+
+        // For private bake samplers only. Keep the resolved world transforms,
+        // nested operands and original order of the selected root expressions.
+        void selectBakeRoots(const std::vector<uint64_t>& roots) {
+            m_layerStack.erase(std::remove_if(m_layerStack.begin(),m_layerStack.end(),[&](uint64_t id) {
+                return std::find(roots.begin(), roots.end(), id)==roots.end();
+            }),m_layerStack.end());
+        }
+
         bool hasCanvasLayer() const { return m_hasCanvasLayer; }
 
         uint32_t indexOf(uint64_t uuid) const;
@@ -169,6 +190,9 @@ namespace compute::svo {
 
     private:
         uint64_t nodeSignature(size_t index) const;
+        uint64_t computeStackMaskSignature() const;
+        uint64_t m_stackMaskSignature = 0;
+        WorldBounds m_stackBounds;
 
         std::vector<CsgNode>                     m_nodes;
         std::vector<ResolvedTransform>           m_globals;

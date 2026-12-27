@@ -16,9 +16,15 @@ namespace compute::svo {
     inline constexpr uint32_t CSG_OP_PUSH_CYLINDER = 5u;
     inline constexpr uint32_t CSG_OP_PUSH_CAPSULE  = 6u;
 
+    // Current composited page, in metres at the active cascade's density band.
+    inline constexpr uint32_t CSG_OP_PUSH_DENSITY  = 9u;
+
     inline constexpr uint32_t CSG_OP_PUSH_LAYER    = 7u;
 
     inline constexpr uint32_t CSG_OP_PUSH_CANVAS   = 8u;
+
+    inline constexpr uint32_t CSG_OP_PUSH_CONE    = 10u;
+    inline constexpr uint32_t CSG_OP_PUSH_TORUS   = 11u;
 
     inline constexpr uint32_t CSG_OP_BINARY_BASE     = 16u;
     inline constexpr uint32_t CSG_OP_UNION           = CSG_OP_BINARY_BASE + 0u;
@@ -74,6 +80,7 @@ namespace compute::svo {
                   "CsgProgramHeader must stay 16 bytes and match csg_eval.cu");
 
     inline constexpr uint16_t kCsgFlagReadsCanvas = 0x1u;
+    inline constexpr uint16_t kCsgFlagReadsDensity = 0x2u;
 
     struct alignas(16) CsgLeaf {
         float worldToLocal[12];
@@ -99,8 +106,10 @@ namespace compute::svo {
 
         uint32_t shapeOp;
 
-        uint32_t _pad[2];
+        float secondaryRadius;
+        uint32_t _pad;
     };
+    static_assert(offsetof(CsgLeaf, secondaryRadius) == 136);
     static_assert(sizeof(CsgLeaf) == 144,
                   "CsgLeaf layout mismatch - must match csg_eval.cu byte for byte");
 

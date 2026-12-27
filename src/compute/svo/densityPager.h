@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 
 #include "compute/cuda/voxelDecoder.h"
 #include "compute/cudaManager.h"
@@ -111,11 +112,15 @@ namespace compute::svo {
 
         void setRegenerator(Regenerator regenerator);
 
+        // Applied after a decoded source, a sculpt override or a regenerated
+        // frozen stack has received all of its virtual terrain rows.
+        void setLiveComposer(Regenerator composer) { m_composeLive = std::move(composer); }
+
         bool allowsDiscard() const { return static_cast<bool>(m_regenerate); }
 
         void setLayerRegistry(VoxelLayerRegistry* layers) { m_layers = layers; }
         // A live procedural base or overlapping layers require ordered composition.
-        void setProceduralCoverage(std::function<bool()> fn) { m_hasProcedural = std::move(fn); }
+        void setProceduralCoverage(std::function<bool(int32_t, int32_t, int32_t)> fn) { m_hasProcedural = std::move(fn); }
         void setProvider(VoxelDataProvider* provider) { m_provider = provider; }
         VoxelDataProvider* provider() const { return m_provider; }
         const CudaTerrainStats& terrainStats() const { return m_terrain.stats(); }
@@ -190,6 +195,8 @@ namespace compute::svo {
 
         const std::vector<uint32_t>& lastVisiblePacked() const { return m_lastVisiblePacked; }
 
+        // Invalidate only held physical slots. No world walk, release or allocation.
+        void invalidateAllFills() { std::fill(m_stale.begin(), m_stale.end(), 1); }
         DensityInvalidation invalidateChunk(int32_t cx, int32_t cy, int32_t cz);
 
         void update(CUstream stream);
@@ -278,13 +285,14 @@ namespace compute::svo {
         bool needsComposition(int32_t x, int32_t y, int32_t z) const;
         bool layersReady(int32_t x, int32_t y, int32_t z);
         VoxelLayerRegistry* m_layers = nullptr;
-        std::function<bool()> m_hasProcedural;
+        std::function<bool(int32_t, int32_t, int32_t)> m_hasProcedural;
         VoxelDataProvider* m_provider = nullptr;
         RenderPageUploads m_uploads;
         CudaTerrain<> m_terrain;
         std::vector<uint64_t> m_slotRevision;
         std::vector<uint8_t> m_stale;
         Regenerator m_regenerate;
+        Regenerator m_composeLive;
 
         void regenerateMips(uint32_t macroIdx, uint32_t pageIndex, CUstream stream);
 

@@ -80,6 +80,13 @@ namespace editor {
             return nullptr;
         }
 
+        scene.refreshCsgTree();
+        const auto& tree=scene.csgTree();
+        if (!tree.canParent(node,newParent) || scene.locked(nodeEntity)) return nullptr;
+        if (auto* parent=tree.find(newParent)) {
+            const auto occupied=parent->isOperator ? (newSlot ? parent->operandB : parent->operandA) : parent->layerContent;
+            if (scene.locked(parent->entity) || occupied || parent->isGroup) return nullptr;
+        }
         auto command = std::make_unique<ReparentCsgNodeCommand>();
         command->movedNode = node;
 
@@ -162,8 +169,7 @@ namespace editor {
 
         if (auto* xf = world.try_get<core::transform>(nodeEntity);
             xf && placement == Placement::KeepWorld) {
-            scene.refreshCsgTree();
-            const compute::svo::CsgTree& tree = scene.csgTree();
+            if (auto* frame=tree.globalTransform(newParent); frame && frame->singular) return nullptr;
 
             const DirectX::XMMATRIX worldMatrix =
                 DirectX::XMMatrixMultiply(xf->getMatrix(), frameOf(tree, oldParent));
@@ -185,7 +191,11 @@ namespace editor {
                 DirectX::XMStoreFloat3(&command->xfAfter.scale, scale);
                 command->xfAfter.setRotationFromQuaternion(rotation);
                 command->xfAfter.currentMatrix = command->xfAfter.getMatrix();
-            }
+                const auto expected=DirectX::XMMatrixMultiply(worldMatrix,newFrameInverse);
+                for (int i=0;i<4;++i)
+                    if (!DirectX::XMVector4NearEqual(expected.r[i],command->xfAfter.currentMatrix.r[i],
+                            DirectX::XMVectorReplicate(.0005f))) return nullptr;
+            } else return nullptr;
         }
 
         CommandContext context{ &scene };

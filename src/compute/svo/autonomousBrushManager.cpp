@@ -108,9 +108,8 @@ struct AutonomousBrushManager::Impl {
         return false;
     }
 
-    bool generate() {
+    bool composeLive() {
         const auto key = edits[item].key;
-        if (cuMemsetD8Async(target(), 0, pageBytes, stream) != CUDA_SUCCESS) return false;
         if (!rocks->hasGenerativeWork()) return true;
         const auto grid = coarseGridFor(world.gridX, world.gridY, world.gridZ, key.lod);
         const uint32_t index = (key.y * grid.z + key.z) * grid.x + key.x;
@@ -120,6 +119,7 @@ struct AutonomousBrushManager::Impl {
                 != CUDA_SUCCESS) return false;
         CsgEvaluator::CsgFillTarget fill{};
         fill.sourceTree = &rocks->csgTree();
+        fill.seedDensity = true;
         fill.pool = target();
         fill.pageDim = SVO_PAGE_DIM;
         fill.voxelStep = coarseWorldStep(world.getVoxelSizeX(), edits[item].key.lod);
@@ -346,12 +346,13 @@ struct AutonomousBrushManager::Impl {
             for (; item < itemCount(); ++item) {
                 if (skipped(item) || edits[item].expectedRevision) continue;
                 if (phase == Phase::Generate) {
-                    if (!generate()) return fail();
+                    if (cuMemsetD8Async(target(), 0, pageBytes, stream) != CUDA_SUCCESS) return fail();
                     ++stats.regenerated;
                     layerIndex = 0;
                     phase = Phase::Layers;
                 }
                 if (!compositeLayers()) return false;
+                if (!composeLive()) return fail();
                 if (edits[item].key.lod) {
                     if (cuMemcpyDtoHAsync(page(item), target(), pageBytes, stream) != CUDA_SUCCESS)
                         return fail();
@@ -425,16 +426,17 @@ struct AutonomousBrushManager::Impl::Sampling {
     std::shared_ptr<Source> snapshot;
     uint64_t treeVersion = 0, placementVersion = 0, layerVersion = 0;
 
-    TerrainSampler capture(Impl& scene, const std::shared_ptr<Sampling>& self) {
+    TerrainSampler capture(Impl& scene, const std::shared_ptr<Sampling>& self, bool includeProcedural, const CsgTree* bakeTree) {
         const auto& liveRocks = *scene.rocks;
-        if (!snapshot || treeVersion != liveRocks.csgTree().version() ||
+        auto selected = snapshot;
+        if (bakeTree || !snapshot || treeVersion != liveRocks.csgTree().version() ||
             placementVersion != liveRocks.m_contentVersion || layerVersion != scene.layerGeneration()) {
             auto next = std::make_shared<Source>();
             next->rocks.m_cuda = scene.cuda;
             next->rocks.m_svo = liveRocks.m_svo;
             next->rocks.m_voxelizer = liveRocks.m_voxelizer;
-            next->rocks.m_placements = liveRocks.m_placements;
-            next->rocks.m_csg.adoptTree(liveRocks.csgTree());
+            if (!bakeTree) next->rocks.m_placements = liveRocks.m_placements;
+            next->rocks.m_csg.adoptTree(bakeTree ? *bakeTree : liveRocks.csgTree());
             if (scene.layers) for (const auto& layer : scene.layers->layers()) {
                 // In-memory test fixtures have no immutable backing to capture.
                 if (!layer || !layer->isFileBacked()) return {};
@@ -444,14 +446,17 @@ struct AutonomousBrushManager::Impl::Sampling {
                 entry->keep = layer->retainBake();
                 next->layers.push_back(std::move(entry));
             }
-            snapshot = std::move(next);
-            treeVersion = liveRocks.csgTree().version();
-            placementVersion = liveRocks.m_contentVersion;
-            layerVersion = scene.layerGeneration();
+            selected = std::move(next);
+            if (!bakeTree) {
+                snapshot = selected;
+                treeVersion = liveRocks.csgTree().version();
+                placementVersion = liveRocks.m_contentVersion;
+                layerVersion = scene.layerGeneration();
+            }
         }
         const auto editVersion = scene.provider->generation();
         const auto atlas = scene.provider->terrain().generation();
-        return [self, source = snapshot, editVersion, atlas](VoxelChunkKey key, uint8_t* out) {
+        return [self, source = std::move(selected), editVersion, atlas, includeProcedural](VoxelChunkKey key, uint8_t* out) {
             std::lock_guard lock(self->gate);
             if (!out || self->closed || key.lod >= SVO_MAX_LODS) return false;
             auto current = [&] {
@@ -461,7 +466,7 @@ struct AutonomousBrushManager::Impl::Sampling {
             if (!current() || cuCtxPushCurrent(self->job.cuda->getContext()) != CUDA_SUCCESS)
                 return false;
             struct Pop { ~Pop() { CUcontext ignored; cuCtxPopCurrent(&ignored); } } pop;
-            const bool ok = self->sample(*source, key, out);
+            const bool ok = self->sample(*source, key, out, includeProcedural);
             if (!ok && self->job.stream) cuStreamSynchronize(self->job.stream);
             return ok && current();
         };
@@ -484,7 +489,7 @@ struct AutonomousBrushManager::Impl::Sampling {
         return true;
     }
 
-    bool sample(Source& source, VoxelChunkKey key, uint8_t* out) {
+    bool sample(Source& source, VoxelChunkKey key, uint8_t* out, bool includeProcedural) {
         if (!initialize(source.rocks.m_svo)) return false;
         const auto* grid = space.cascade(key.lod);
         if (!grid || !grid->isValid() || uint32_t(key.x) >= grid->pageGridX() ||
@@ -497,14 +502,14 @@ struct AutonomousBrushManager::Impl::Sampling {
         const auto rev = store.revision(key);
         if (rev && !terrain.prepare(*job.cuda, store, key, rev, true)) return false;
 
+        job.edits[0].key = key;
+        job.rocks = &source.rocks;
         const auto status = job.provider->readBlocking(key, job.host);
         if (status == VoxelRead::Ready) {
             if (cuMemcpyHtoDAsync(job.scratch, job.host, pageBytes, job.stream) != CUDA_SUCCESS)
                 return false;
         } else if (status == VoxelRead::Missing) {
-            job.edits[0].key = key;
-            job.rocks = &source.rocks;
-            if (!job.generate()) return false;
+            if (cuMemsetD8Async(job.scratch, 0, pageBytes, job.stream) != CUDA_SUCCESS) return false;
             for (auto& layer : source.layers) {
                 if (!layer->file.isOpen() && !layer->file.open(layer->path)) return false;
                 uint64_t offset, mask;
@@ -521,6 +526,7 @@ struct AutonomousBrushManager::Impl::Sampling {
         } else return false;
         if (rev && !terrain.apply(job.scratch, key.y, job.world.worldMin.y,
                 coarseWorldStep(job.world.getVoxelSizeX(), key.lod), job.stream)) return false;
+        if (includeProcedural && !job.composeLive()) return false;
         if (cuMemcpyDtoHAsync(job.host, job.scratch, pageBytes, job.stream) != CUDA_SUCCESS) return false;
         {
             ++terrainTiming.samples;
@@ -544,7 +550,7 @@ struct AutonomousBrushManager::Impl::Sampling {
     }
 };
 
-TerrainSampler AutonomousBrushManager::captureSampler() {
+TerrainSampler AutonomousBrushManager::captureSampler(bool includeProcedural, const CsgTree* bakeTree) {
     if (!isReady() || !m->queue.empty()) return {};
     if (!m->sampling) {
         m->sampling = std::make_shared<Impl::Sampling>();
@@ -554,7 +560,7 @@ TerrainSampler AutonomousBrushManager::captureSampler() {
         job.provider = m->provider;
         job.composite = m->composite;
     }
-    return m->sampling->capture(*m, m->sampling);
+    return m->sampling->capture(*m, m->sampling, includeProcedural, bakeTree);
 }
 
 AutonomousBrushManager::AutonomousBrushManager() : m(std::make_unique<Impl>()) {}

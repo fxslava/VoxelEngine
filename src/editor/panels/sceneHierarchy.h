@@ -1,10 +1,12 @@
 #pragma once
 #include "editor/input/editorShortcuts.h"
+#include "editor/modelQuery.h"
 #include <entt/entt.hpp>
 
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace core {
     class AssetManager;
@@ -57,6 +59,8 @@ namespace editor {
         void drawOutliner(bool* open);
         void drawInspector(bool* open);
 
+        ModelQuery modelQuery;
+        void selectAt(float ndcX,float ndcY,bool toggle,bool cycle);
         void renameSelection();
         bool consumeFocusRequest();
 
@@ -114,6 +118,7 @@ namespace editor {
         void drawVoxelLayerStorage(entt::entity entity);
         void drawVoxelBoxSection(entt::entity entity);
         void drawVoxelCylinderSection(entt::entity entity);
+        void drawVoxelProfileSection(entt::entity entity);
         void drawVoxelCapsuleSection(entt::entity entity);
 
         bool isCsgNode(entt::entity entity) const;
@@ -147,6 +152,7 @@ namespace editor {
 
     public:
         uint64_t pendingVoxelize = 0;
+        std::vector<uint64_t> pendingBakeRoots;
 
     private:
         const EditorShortcuts* keys = nullptr;
@@ -176,6 +182,7 @@ namespace editor {
         };
         PendingCreate pendingCreate;
 
+        uint64_t revealSelection = 0;
         bool focusRequested = false;
         bool outlinerFocused = false;
 

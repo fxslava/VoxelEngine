@@ -34,7 +34,8 @@ namespace editor {
     }
 
     bool collisionSamples(VoxelDataProvider& provider, physics::ChunkKey key,
-                          uint64_t expectedRevision, std::array<uint8_t, 33*33*33>& density) {
+                          uint64_t expectedRevision, std::array<uint8_t, 33*33*33>& density,
+                          const TerrainSampler& composed) {
         auto& store = provider.terrain();
         const auto grid = store.grid();
         if (!validKey(key) || !(grid.pitch > 0) ||
@@ -51,6 +52,20 @@ namespace editor {
         std::array<uint8_t, VoxelDataProvider::pageBytes> legacy;
         for (int h = 0; h < 8; ++h) {
             const auto k = owner(key, h);
+            if (composed) {
+                // Use the owning 32-cubed page even at positive seams. A
+                // neighbour beyond the world contributes the exterior air.
+                if ((uint64_t(k.x) << key.lod) >= grid.x ||
+                    (uint64_t(k.y) << key.lod) >= grid.y ||
+                    (uint64_t(k.z) << key.lod) >= grid.z) legacy.fill(0);
+                else if (!composed(k,legacy.data())) return false;
+                const int x0=(h&1)?32:0, z0=(h&2)?32:0, y0=(h&4)?32:0;
+                for (int y=y0; y<(y0?33:32); ++y)
+                    for (int z=z0; z<(z0?33:32); ++z)
+                        std::memcpy(&density[x0+33*z+1089*y],
+                                    &legacy[(z&31)*32+(y&31)*1024],x0?1:32);
+                continue;
+            }
             const auto status = store.read(k, stack, true);
             if ((status != VoxelRead::Ready && status != VoxelRead::Missing) ||
                 stack.size() > TerrainMaxLayers) return false;

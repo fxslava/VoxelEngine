@@ -42,7 +42,7 @@ namespace dxcompute {
         static bool loadLayers(entt::registry&, const std::filesystem::path& directory);
         using LayerWriter = std::function<bool(const std::filesystem::path&)>;
         static LayerWriter saveLayers(const entt::registry&);
-        static LayerSet sources(const entt::registry&);
+        static LayerSet sources(const entt::registry&,bool visibleOnly=false);
 
         // Live editing consumes the editor's registry. Nothing here owns entities,
         // schedules pages or invalidates residency directly.
@@ -52,6 +52,8 @@ namespace dxcompute {
         compute::svo::WorldBounds refresh(const entt::registry& scene);
 
         void setProvider(compute::svo::VoxelDataProvider* p) { edits_ = p; resetStreaming(); }
+        void setBakeTree(const compute::svo::CsgTree& tree) { tree_ = tree; }
+        void setIncludeProcedural(bool enabled) { includeProcedural_ = enabled; }
         uint64_t revision(const Page& page) const;
         // Stage immutable copies only for jobs funded by the caller.
         bool stage(const Page& page, uint64_t& revision, bool includeHalo = true,
@@ -105,6 +107,7 @@ namespace dxcompute {
         compute::svo::WorldBounds live_, bounds_;
         LayerSet layers_;
         uint64_t bakeLayer_ = 0;
+        bool includeProcedural_ = true;
         void updateBounds();
         Microsoft::WRL::ComPtr<ID3D12Device> device_;
         std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 3> uploads_;

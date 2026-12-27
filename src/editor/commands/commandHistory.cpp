@@ -39,6 +39,10 @@ namespace editor {
         undoStack.pop_back();
 
         if (!command->revert(ctx)) {
+            if (command->retryable()) {
+                undoStack.push_back(std::move(command));
+                return false;
+            }
             LOG_WARN("[Editor] Cannot undo '{}': its target is no longer in the scene.",
                      command->name());
             return false;
@@ -56,6 +60,10 @@ namespace editor {
         redoStack.pop_back();
 
         if (!command->apply(ctx)) {
+            if (command->retryable()) {
+                redoStack.push_back(std::move(command));
+                return false;
+            }
             LOG_WARN("[Editor] Cannot redo '{}': its target is no longer in the scene.",
                      command->name());
             return false;

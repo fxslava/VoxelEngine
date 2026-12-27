@@ -59,7 +59,9 @@ namespace {
 
     constexpr uint32_t kBootAssetWaitTicks = 750;
 
-    constexpr uint64_t kBootFrameCap = 36000;
+    // Preflight of a cold file-backed Mountain layer can outlast 36k
+    // headless ticks. Measure the deadline independently of presentation.
+    constexpr auto kBootTimeout = std::chrono::minutes(3);
 
 
 }
@@ -72,6 +74,7 @@ namespace editor {
         setCursorConfined(false);
 
         bootTask.join();
+        editorUI.hierarchy().modelQuery.shutdown();
         contact.shutdown();
         terrainScript.shutdown();
         terrainPanel.shutdown();
@@ -198,6 +201,13 @@ namespace editor {
                              VoxelizeAutoStart{ runOptions.voxelizeOnStartup,
                                                  runOptions.voxelizeLayer,
                                                  runOptions.voxelizeAfterFrame });
+#ifdef ENGINE_EDITOR
+        editorUI.hierarchy().modelQuery.capture = [this] { return terrainSampler(true); };
+#endif
+        contact.capture = [this](const compute::svo::CsgTree& tree) {
+            return voxelWorld.captureBakeSampler(scene.registry(),tree);
+        };
+        voxelizeService.setSamplerFactory([this](bool live) { return terrainSampler(live); }, &terrainPanel);
 
         if (runOptions.showProfiler) {
             editorUI.openProfiler();
@@ -505,11 +515,11 @@ namespace editor {
 
 #endif
 
-    compute::svo::TerrainSampler EditorApp::terrainSampler() {
+    compute::svo::TerrainSampler EditorApp::terrainSampler(bool live) {
 #ifdef VOXEL_DX12_ONLY
-        return dxcompute::captureSampler(nativeDevice(), scene.registry(), editsOf(scene.registry()).get());
+        return dxcompute::captureSampler(nativeDevice(), scene.registry(), editsOf(scene.registry()).get(), true, live);
 #else
-        return voxelWorld.captureSampler();
+        return voxelWorld.captureSampler(live);
 #endif
     }
 
@@ -530,7 +540,7 @@ namespace editor {
             }
             runOptions.showSculpt = false;
         }
-        terrainPanel.draw(scene, camera, viewport, [this] { return terrainSampler(); },brushDispatch,frame,inputUs,editorUI.shortcuts());
+        terrainPanel.draw(scene, camera, viewport, [this](bool live) { return terrainSampler(live); },brushDispatch,frame,inputUs,editorUI.shortcuts());
     }
 
     void EditorApp::processEditorActions() {
@@ -1644,7 +1654,7 @@ namespace editor {
         uint64_t simTimeline = 0;
 #endif
 
-        uint64_t bootFrames = 0;
+        const auto bootDeadline = std::chrono::steady_clock::now() + kBootTimeout;
 
         bool sawVoxelizeStart = false;
         bool saving = false;
@@ -1694,8 +1704,8 @@ namespace editor {
 
                 if (editorUI.wantsExit()) PostQuitMessage(0);
 
-                if (++bootFrames >= kBootFrameCap) {
-                    LOG_ERROR("[Editor] Startup timed out after {} frames.", bootFrames);
+                if (std::chrono::steady_clock::now() >= bootDeadline) {
+                    LOG_ERROR("[Editor] Startup timed out after {} minutes.", kBootTimeout.count());
                     bootStage = BootStage::Failed;
                     break;
                 }
@@ -1799,6 +1809,7 @@ namespace editor {
                 input.brushReady = terrainPanel.brushReady();
                 input.tool = terrainPanel.toolId();
                 editorUI.render(camera.getViewMatrix(), camera.getProjectionMatrix(), input);
+                if (!runOptions.headless) voxelizeService.drawLayers();
             }
 
 #ifdef ENGINE_EDITOR
@@ -1820,7 +1831,11 @@ namespace editor {
                 if (runOptions.terrainScript.empty()) processSculptInput(frameCount,inputUs);
                 else if (frameCount >= 12 && !scene.fileBusy() && voxelWorld.snapshotReady()) {
                     try {
-                        if (terrainScript.tick(runOptions.terrainScript,frameCount,runOptions.headlessEye,scene,[this] { return terrainSampler(); },brushDispatch))
+                        if (terrainScript.tick(runOptions.terrainScript,frameCount,runOptions.headlessEye,scene,[this](bool live) { return terrainSampler(live); },brushDispatch,
+                            [this](const std::vector<uint64_t>& ids) {
+                                voxelizeService.setBakeRoots(ids);
+                                editorUI.confirmVoxelizeWithoutPrompting(ids.front());
+                            }, undoHistory, editorUI.hierarchy()))
                             runOptions.terrainScript.clear();
                     } catch (const std::exception& e) {
                         LOG_ERROR("[TerrainScript] {}", e.what());
@@ -2023,7 +2038,7 @@ namespace editor {
                 ((!runOptions.strokeReplay.empty() && (frame==runOptions.sculptStart-16 || frame==runOptions.sculptStart || frame==runOptions.sculptStart+32 ||
                   frame==runOptions.sculptStart+55 || frame==runOptions.sculptStart+153 || frame==runOptions.sculptStart+198)) ||
                  frame == 45 || ((runOptions.exerciseSculpt || runOptions.exerciseShortcuts) && frame == 60) || frame == 85 || frame == 125 || frame == 210 ||
-                 frame == 240 || frame == 300 || frame == 540 || frame == runOptions.exitAfterFrame)) {
+                 terrainScript.consumeCapture() || frame == 240 || frame == 300 || frame == 540 || frame == runOptions.exitAfterFrame)) {
                 renderer.captureNextFrame((std::filesystem::path(runOptions.captureDir)
                     / ("frame-" + std::to_string(frame) + ".png")).string());
             }

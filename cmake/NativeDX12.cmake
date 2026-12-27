@@ -134,6 +134,8 @@ add_executable(NativeVoxelTests
     tests/suites/test_coarse_page_space.cpp
     tests/suites/test_virtual_geometry_frame.cpp
     tests/suites/test_vista_manager.cpp)
+target_sources(NativeVoxelTests PRIVATE src/editor/commands/editorUndo.cpp)
+target_include_directories(NativeVoxelTests PRIVATE ${imgui_SOURCE_DIR})
 target_link_libraries(NativeVoxelTests PRIVATE voxel_dx12_scene GTest::gtest)
 add_test(NAME NativeVoxelContracts COMMAND NativeVoxelTests)
 

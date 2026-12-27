@@ -69,6 +69,7 @@ namespace compute::svo {
             // Borrowed only for synchronous CPU compilation. GPU submissions keep
             // their evaluator's private program buffers and no scene pointers.
             const CsgTree* sourceTree = nullptr;
+            bool seedDensity = false;
         };
 
         DispatchStats evaluateInto(const std::vector<RockChunkParams>& chunkParams,

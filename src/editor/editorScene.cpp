@@ -183,6 +183,17 @@ namespace editor {
             world.emplace<core::VoxelCylinderComponent>(entity, core::VoxelCylinderComponent{});
             break;
 
+        case core::VoxelPrimitiveKind::Cone:
+        case core::VoxelPrimitiveKind::TruncatedCone: {
+            auto& cone = world.emplace<core::VoxelConeComponent>(entity);
+            if (kind == core::VoxelPrimitiveKind::TruncatedCone) cone.upperRadius = 2.0f;
+            break;
+        }
+
+        case core::VoxelPrimitiveKind::Torus:
+            world.emplace<core::VoxelTorusComponent>(entity);
+            break;
+
         case core::VoxelPrimitiveKind::Capsule:
             world.emplace<core::VoxelCapsuleComponent>(entity, core::VoxelCapsuleComponent{});
             break;
@@ -334,6 +345,12 @@ namespace editor {
         if (const auto* cylinder = world.try_get<core::VoxelCylinderComponent>(source)) {
             world.emplace<core::VoxelCylinderComponent>(copy, *cylinder);
         }
+        if (const auto* cone = world.try_get<core::VoxelConeComponent>(source)) {
+            world.emplace<core::VoxelConeComponent>(copy, *cone);
+        }
+        if (const auto* torus = world.try_get<core::VoxelTorusComponent>(source)) {
+            world.emplace<core::VoxelTorusComponent>(copy, *torus);
+        }
         if (const auto* capsule = world.try_get<core::VoxelCapsuleComponent>(source)) {
             world.emplace<core::VoxelCapsuleComponent>(copy, *capsule);
         }
@@ -342,12 +359,58 @@ namespace editor {
         return copy;
     }
 
+    void EditorScene::select(entt::entity entity, bool toggle) {
+        if (!toggle) clearSelection();
+        if (!world.valid(entity)) return;
+        if (toggle && isSelected(entity)) selectionSet.erase(std::remove(selectionSet.begin(),selectionSet.end(),entity),selectionSet.end());
+        else selectionSet.push_back(entity);
+        selected = selectionSet.empty() ? entt::null : selectionSet.back();
+    }
+
+    bool EditorScene::isSelected(entt::entity entity) const {
+        return world.valid(entity) && std::find(selectionSet.begin(),selectionSet.end(),entity)!=selectionSet.end();
+    }
+
+    std::vector<uint64_t> EditorScene::selectedIds() const {
+        std::vector<uint64_t> result;
+        for (auto e:selectionSet) if (world.valid(e) && uuidOf(e)) result.push_back(uuidOf(e));
+        return result;
+    }
+
+    bool EditorScene::locked(entt::entity entity) const {
+        if (!world.valid(entity)) return false;
+        for (int depth=0;depth<core::kMaxCsgDepth;++depth) {
+            auto* c=world.try_get<core::VoxelNodeComponent>(entity);
+            if (!c || c->locked) return c!=nullptr;
+            const auto* parent=csgTree().find(csgTree().parentOf(uuidOf(entity)));
+            if (!parent || !world.valid(parent->entity)) return false;
+            entity=parent->entity;
+        }
+        return true;
+    }
+
+    std::vector<uint64_t> EditorScene::selectedLayers() const {
+        std::vector<uint64_t> result;
+        const auto& tree=csgTree();
+        for (auto id:tree.layerStack()) {
+            const auto* layer=tree.find(id);
+            if (!layer || layer->isLayer) continue;
+            bool picked=false;
+            for (auto p=layer;p;p=tree.find(p->parent)) picked |= isSelected(p->entity);
+            if (!picked && layer->isProceduralLayer) {
+                auto* content=tree.find(layer->layerContent);
+                picked=content && isSelected(content->entity);
+            }
+            if (picked) result.push_back(id);
+        }
+        return result;
+    }
+
     void EditorScene::destroyEntity(entt::entity entity) {
         if (!world.valid(entity)) return;
 
-        if (selected == entity) {
-            selected = entt::null;
-        }
+        selectionSet.erase(std::remove(selectionSet.begin(),selectionSet.end(),entity),selectionSet.end());
+        if (selected == entity) selected = selectionSet.empty() ? entt::null : selectionSet.back();
         world.destroy(entity);
         markDirty();
     }
@@ -380,6 +443,9 @@ namespace editor {
             if (uuid != 0 && !seen.insert(uuid).second) continue;
 
             plan.entities.push_back(entity);
+            if (const auto* n=world.try_get<core::VoxelNodeComponent>(entity); n && n->group)
+                for (auto child:world.view<core::VoxelNodeComponent>())
+                    if (world.get<core::VoxelNodeComponent>(child).parentGroup==uuid) stack.push_back(child);
 
             uint64_t slots[2] = { 0, 0 };
             if (const auto* op = world.try_get<core::VoxelOperatorComponent>(entity)) {
@@ -468,7 +534,7 @@ namespace editor {
         if (!bindEditGrid(editsOf(world), core::SceneSerializer::voxelSettingsOf(world)))
             message = "Cannot initialize the edit journal for this grid.";
 
-        selected = entt::null;
+        clearSelection();
         scenePath.clear();
         material::load({});
         dirty = false;
@@ -755,6 +821,8 @@ namespace editor {
             return {path, "Failed to verify the voxel edit journal.", nullptr};
         if (!bindEditGrid(edits, core::SceneSerializer::voxelSettingsOf(*candidate)))
             return {path, "Stored voxel edits have incompatible dimensions, origin or pitch.", nullptr};
+        if (!loadLayerSettings(edits,document))
+            return {path, "Invalid voxel layer properties.", nullptr};
         candidate->ctx().insert_or_assign(std::move(edits));
         if (layers && !layers(*candidate, directory))
             return {path, "Failed to open a voxel layer.", nullptr};
@@ -824,6 +892,12 @@ namespace editor {
                 fs::exists(material::sidecar(path)))
                 recipe = material::capture(path);
             auto text = core::SceneSerializer::toJson(world, fs::path(path).stem().string());
+            auto properties=captureLayerSettings(edits);
+            if (!properties.empty()) {
+                auto document=Json::parse(text);
+                document["voxelLayerSettings"]=std::move(properties);
+                text=document.dump();
+            }
             cancelFile = std::make_shared<std::atomic<bool>>(false);
             fileTask = std::async(std::launch::async, [path, text = std::move(text), edits,
                 recipe = std::move(recipe), revision = edits ? edits->generation() : 0,
@@ -860,6 +934,7 @@ namespace editor {
             }
             auto previous = std::move(world);
             const auto priorSelection = selected;
+            const auto priorSet = selectionSet;
             const auto priorPath = scenePath;
             const auto priorSerial = editSerial;
             const auto priorDirty = dirty;
@@ -870,6 +945,7 @@ namespace editor {
             } catch (...) {
                 world = std::move(previous);
                 selected = priorSelection;
+                selectionSet = priorSet;
                 scenePath = priorPath;
                 editSerial = priorSerial;
                 dirty = priorDirty;
@@ -916,7 +992,7 @@ namespace editor {
     void EditorScene::finishLoad(const std::string& path) {
         ++editSerial;
         message.clear();
-        selected = entt::null;
+        clearSelection();
 
         requestReferencedAssets();
 
@@ -941,7 +1017,7 @@ namespace editor {
 
         requestReferencedAssets();
 
-        selected = findByUUID(snapshotSelectionUuid);
+        select(findByUUID(snapshotSelectionUuid));
 
         snapshotSelectionUuid = 0;
         snapshot.clear();

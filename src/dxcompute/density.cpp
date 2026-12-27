@@ -68,7 +68,8 @@ namespace dxcompute {
             };
             if (unbound(core::VoxelSphereComponent{}) || unbound(core::VoxelRockComponent{}) ||
                 unbound(core::VoxelCaveComponent{}) || unbound(core::VoxelBoxComponent{}) ||
-                unbound(core::VoxelCylinderComponent{}) || unbound(core::VoxelCapsuleComponent{}))
+                unbound(core::VoxelCylinderComponent{}) || unbound(core::VoxelCapsuleComponent{}) ||
+                unbound(core::VoxelConeComponent{}) || unbound(core::VoxelTorusComponent{}))
                 return "A legacy modifier has no CSG node. Convert the scene to procedural layers first";
             return {};
         }
@@ -87,7 +88,7 @@ namespace dxcompute {
                 if (node.operandA && node.operandA == node.operandB)
                     return "A CSG operand cannot occupy both slots";
             }
-            if (compileCsgProgram(tree, tree.worldBounds()).overflowed)
+            if (compileCsgProgram(tree, tree.worldBounds(), 0, true).overflowed)
                 return "CSG expression exceeds the eight-slot evaluation stack. Reduce right-nested subtractions";
             return {};
         }
@@ -250,7 +251,7 @@ namespace dxcompute {
         if (auto reason = checkProgram(tree_); !reason.empty()) throw std::runtime_error(reason);
         bounds_ = live_ = tree_.worldBounds();
         tree_.clearDirty();
-        layers_ = sources(scene);
+        layers_ = sources(scene,true);
         updateBounds();
         rebuildIndex();
         createPipeline(device);
@@ -276,7 +277,7 @@ namespace dxcompute {
         // shader. The previous signatures also make deletions dirty on rebuild.
         auto candidate = tree_;
         candidate.rebuild(scene, csgContextFromSettings(settings));
-        auto layers = sources(scene);
+        auto layers = sources(scene,true);
         const bool changed = layers != layers_;
         if (!resized && !changed && candidate.version() == tree_.version() && candidate.rejected().empty()) {
             // Budget and streaming settings do not participate in the CSG
@@ -290,20 +291,18 @@ namespace dxcompute {
         settings_ = settings;
         config_ = {settings_.worldMin, settings_.worldMax, settings_.gridX, settings_.gridY, settings_.gridZ};
         const auto oldBounds = bounds_;
-        // A stack intersection masks earlier layers even outside its own
-        // footprint. Adding, muting or removing it can change that whole stack.
-        const auto hasMask = [](const CsgTree& tree) {
-            return std::any_of(tree.nodes().begin(), tree.nodes().end(), [](const CsgNode& node) {
-                return node.isProceduralLayer && node.op == core::VoxelBlendMode::Intersect;
-            });
-        };
-        const bool full = resized || changed || hasMask(tree_) || hasMask(candidate);
+        // A root mask also clips sparse provider pages outside the live
+        // and frozen hulls. Only changing the mask stack requires a global
+        // refresh. Moving its shape touches the old and new footprints.
+        const bool maskChanged = tree_.stackMaskSignature() != candidate.stackMaskSignature();
         if (resized || changed) resetStreaming();
         tree_ = std::move(candidate);
         bounds_ = live_ = tree_.worldBounds();
         layers_ = std::move(layers);
         updateBounds();
-        const auto dirty = full ? boundsHull(oldBounds, bounds_) : tree_.dirtyWorldBox();
+        const auto dirty = maskChanged ? WorldBounds{config_.worldMin, config_.worldMax}
+                         : resized || changed ? boundsHull(oldBounds, bounds_)
+                                              : tree_.dirtyWorldBox();
         tree_.clearDirty();
         rebuildIndex();
         return dirty;
@@ -319,6 +318,9 @@ namespace dxcompute {
             auto edits = editor::openEditsIn(directory);
             if (!editor::bindEditGrid(edits,core::SceneSerializer::voxelSettingsOf(registry_)))
                 throw std::runtime_error("Invalid edit journal or incompatible grid");
+            std::ifstream input(scene,std::ios::binary);
+            if(!input || !editor::loadLayerSettings(edits,nlohmann::json::parse(input)))
+                throw std::runtime_error("Invalid voxel layer properties");
             setProvider(edits.get());
             registry_.ctx().insert_or_assign(std::move(edits));
         }
@@ -335,24 +337,30 @@ namespace dxcompute {
         }
     }
 
-    LayerSet Density::sources(const entt::registry& scene) {
+    LayerSet Density::sources(const entt::registry& scene,bool visibleOnly) {
+        const auto edits=visibleOnly ? editor::editsOf(scene) : nullptr;
         LayerSet result;
         if (auto* assets = scene.ctx().find<LayerSet>()) {
             for (const auto& asset : *assets) {
                 for (auto e : scene.view<const core::VoxelLayerComponent,const core::UUIDComponent>()) {
                     if (scene.get<core::VoxelLayerComponent>(e).source == core::VoxelLayerSource::Frozen &&
                         scene.get<core::UUIDComponent>(e).value == asset->source->header().uuid) {
-                        result.push_back(asset);
+                        if(!edits || edits->terrain().layerSettings(asset->source->header().uuid).visible)
+                            result.push_back(asset);
                         break;
                     }
                 }
             }
         }
-        std::sort(result.begin(),result.end(),[](auto& a,auto& b){
-            const auto& x = a->source->header();
-            const auto& y = b->source->header();
-            return std::tie(x.order,x.uuid) < std::tie(y.order,y.uuid);
-        });
+        if(result.size()>1) {
+            auto properties=edits ? edits->terrain().layerOverrides() : std::map<uint64_t,TerrainLayerSettings>{};
+            auto key=[&](const auto& asset) {
+                const auto& h=asset->source->header();
+                auto it=properties.find(h.uuid);
+                return std::make_pair(it==properties.end() ? h.order : it->second.order.value_or(h.order),h.uuid);
+            };
+            std::sort(result.begin(),result.end(),[&](auto& a,auto& b){ return key(a)<key(b); });
+        }
         return result;
     }
 
@@ -512,8 +520,9 @@ namespace dxcompute {
             // override already contains the composed base at this cascade.
             const bool replaced = dab.radius > 0 && staged != staged_.end() &&
                                   !staged->second.bytes[0].empty();
-            if (!replaced && !live_.isEmpty()) {
-                auto program = compileCsgProgram(tree_, csgCoarseQueryBounds(config_, p.x, p.y, p.z, p.lod), bakeLayer_);
+            if (includeProcedural_ && !replaced && (!live_.isEmpty() || tree_.stackMaskSignature())) {
+                auto program = compileCsgProgram(tree_, csgCoarseQueryBounds(config_, p.x, p.y, p.z, p.lod),
+                                                 bakeLayer_, !bakeLayer_);
                 if (program.overflowed) throw std::runtime_error("Page exceeds DX12 CSG program limits");
                 if (!program.isBaseOnly && !program.isEmpty)
                     job.program = append(bytes, &program.program, program.program.header.programBytes);

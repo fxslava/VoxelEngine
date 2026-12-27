@@ -1,6 +1,9 @@
 #pragma once
 #include "physics/terrainDemand.h"
 #include <memory>
+#include "compute/svo/terrainAuthoring.h"
+
+namespace compute::svo { class CsgTree; }
 
 namespace editor {
     class EditorScene;
@@ -11,6 +14,8 @@ namespace editor {
         TerrainContact();
         ~TerrainContact();
         void shutdown();
+        using Capture = std::function<compute::svo::TerrainSampler(const compute::svo::CsgTree&)>;
+        Capture capture;
         void toggle() { enabled = !enabled; }
         bool active() const { return enabled; }
         void update(void* device, EditorScene&, EditorCamera&, physics::Double3 start,

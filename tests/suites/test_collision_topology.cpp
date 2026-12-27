@@ -1,5 +1,6 @@
 #include "editor/terrainCollisionSource.h"
 #include <gtest/gtest.h>
+#include <chrono>
 
 namespace {
     using Samples = std::array<uint8_t, 33*33*33>;
@@ -13,6 +14,38 @@ namespace {
                 for (int x = 0; x <= 32; ++x)
                     result[x + 33*z + 1089*y] = field(x, y, z) ? 254 : 0;
         return result;
+    }
+
+    TEST(CollisionTopology, LiveSnapshotSuppliesEveryPositiveHaloAndRejectsFailedReads) {
+        using namespace compute::svo;
+        const auto dir=std::filesystem::temp_directory_path() /
+            ("contact-halo-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        VoxelDataProvider data;
+        ASSERT_TRUE(data.open(dir,2,1));
+        ASSERT_TRUE(data.bindGrid({2,2,2,0,0,0,1}));
+        Samples field{};
+        const physics::ChunkKey page{0,0,0,0};
+        const auto revision=editor::collisionRevision(data,page);
+        int reads=0;
+        TerrainSampler composed=[&](VoxelChunkKey k,uint8_t* out) {
+            ++reads;
+            for (int i=0;i<32768;++i)
+                out[i]=uint8_t(32*k.x+i%32 + 3*(32*k.z+i/32%32) + 7*(32*k.y+i/1024));
+            return true;
+        };
+        ASSERT_TRUE(editor::collisionSamples(data,page,revision,field,composed));
+        EXPECT_EQ(reads,8);
+        for (int y=0;y<=32;++y) for (int z=0;z<=32;++z) for (int x=0;x<=32;++x)
+            ASSERT_EQ(field[x+33*z+1089*y],uint8_t(x+3*z+7*y));
+        EXPECT_FALSE(editor::collisionSamples(data,page,revision,field,[](auto,auto){return false;}));
+        EXPECT_FALSE(editor::collisionSamples(data,page,revision+1,field,composed));
+        reads=0;
+        ASSERT_TRUE(editor::collisionSamples(data,{1,1,1,0},0,field,composed));
+        EXPECT_EQ(reads,1);
+        EXPECT_EQ(field.back(),0);
+        ASSERT_TRUE(data.close());
+        for (auto file:{"terrain.vta","edits.vxd"}) std::filesystem::remove(dir/file);
+        std::filesystem::remove(dir);
     }
 
     TEST(CollisionTopology, InternalPassageNeedsCapsuleClearance) {

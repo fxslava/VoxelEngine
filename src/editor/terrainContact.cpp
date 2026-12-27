@@ -1,4 +1,5 @@
 #include "editor/terrainContact.h"
+#include "compute/svo/csgTree.h"
 #include "editor/collisionEmitter.h"
 #include "editor/editorCamera.h"
 #include "editor/editorScene.h"
@@ -45,6 +46,8 @@ double length(Double3 a) { return std::hypot(a.x,a.y,a.z); }
 struct Task {
     SceneEdits source;
     TerrainTicket ticket;
+    uint64_t rawRevision;
+    compute::svo::TerrainSampler composed;
     Double3 origin;
     double step;
     int probe;
@@ -74,10 +77,16 @@ class Workers {
     static void generate(const Task& t, CollisionEmitter& emitter, Result& r) {
         const auto key = t.ticket.key;
         auto samples = std::make_unique<CollisionSamples>();
-        if (!collisionSamples(*t.source,key,t.ticket.revision,*samples)) return;
+        if (!collisionSamples(*t.source,key,t.rawRevision,*samples,t.composed)) return;
         if (t.probe >= 0) {
             r.tested = true;
-            r.loss = collisionTopologyLoss(*t.source,key,*samples,unsigned(t.probe));
+            if (t.composed) {
+                const auto i=unsigned(t.probe);
+                ChunkKey child{key.x*2+int(i&1),key.y*2+int((i>>1)&1),key.z*2+int(i>>2),key.lod-1};
+                CollisionSamples fine;
+                r.tested=collisionSamples(*t.source,child,collisionRevision(*t.source,child),fine,t.composed);
+                r.loss=r.tested && collisionTopologyLoss(*samples,fine,i,float(t.step*.5));
+            } else r.loss = collisionTopologyLoss(*t.source,key,*samples,unsigned(t.probe));
         }
         auto range = std::minmax_element(samples->begin(), samples->end());
         if (*range.second <= 127) { r.kind = Occupancy::Empty; return; }
@@ -143,6 +152,7 @@ public:
 };
 
 struct Page {
+    uint64_t rawRevision=0, token=0;
     size_t bytes = 0;
     uint64_t retryAfter = 0;
     std::unique_ptr<CollisionSamples> field;
@@ -168,6 +178,64 @@ struct TerrainContact::Runtime {
     TerrainPublication publication;
     DemandPolicy policy;
     DemandGrid grid{};
+    compute::svo::CsgTree model;
+    compute::svo::TerrainSampler composed;
+    uint64_t serial=0, samplerTerrain=0, samplerEdits=0;
+    bool modelChanged=false, globalChange=false;
+    compute::svo::WorldBounds footprint(ChunkKey key) const {
+        Double3 a,b;
+        terrainPageBounds(grid,key,a,b);
+        const float band=float(std::ldexp(grid.pitch,int(key.lod))*2);
+        return compute::svo::boundsDilate({{float(a.x),float(a.y),float(a.z)},
+                                          {float(b.x),float(b.y),float(b.z)}},band);
+    }
+    bool dirty(ChunkKey key) const {
+        if (!modelChanged) return false;
+        if (globalChange) return true;
+        auto box=footprint(key);
+        for (const auto& region:model.dirtyRects())
+            if (compute::svo::boundsOverlap(box,region)) return true;
+        return false;
+    }
+    // A ticket names both a journal footprint and its captured expression.
+    // Replacing a model must invalidate old coverage even when the new tree
+    // is empty. Serial numbers avoid aliasing two independent revisions.
+    void observe(ChunkKey key,Page& page,bool invalidate) {
+        const auto raw=collisionRevision(*source,key);
+        if (!page.token || invalidate || page.rawRevision!=raw) {
+            page.rawRevision=raw;
+            page.token=++serial;
+            page.retryAfter=0;
+            publication.demand(key,page.token);
+        }
+    }
+    void syncModel(const entt::registry& scene,const core::GlobalVoxelSettings& settings,
+                   const TerrainContact::Capture& capture) {
+        auto prior=model.version(), mask=model.stackMaskSignature();
+        model.rebuild(scene,compute::svo::csgContextFromSettings(settings));
+        globalChange=mask!=model.stackMaskSignature();
+        modelChanged=globalChange || prior!=model.version();
+        const auto terrain=source->terrain().generation(), edits=source->generation();
+        if (modelChanged || terrain!=samplerTerrain || edits!=samplerEdits) composed={};
+        if (!composed && !model.layerStack().empty() && capture) {
+            compute::svo::TerrainSampler sampler;
+            try { sampler=capture(model); }
+            catch (const std::exception& e) {
+                if (modelChanged) LOG_WARN("[Contact] Cannot capture model. {}",e.what());
+                return; // Hold the affected pages guarded until capture succeeds.
+            }
+            if (!sampler) return;
+            // Each snapshot owns mutable GPU scratch. Only workers enter this
+            // gate. The editor never waits on the collision readback fence.
+            composed=[sample=std::move(sampler),gate=std::make_shared<std::mutex>()]
+                     (compute::svo::VoxelChunkKey k,uint8_t* out) {
+                std::lock_guard lock(*gate);
+                return sample(k,out);
+            };
+            samplerTerrain=terrain;
+            samplerEdits=edits;
+        }
+    }
     SceneEdits source;
     std::map<ChunkKey,Page,Order> pages;
     std::map<ChunkKey,uint64_t,Order> hints;
@@ -219,6 +287,8 @@ struct TerrainContact::Runtime {
         publication.replaceScene();
         hints.clear();
         policy.refine.clear();
+        composed={};
+        model=compute::svo::CsgTree{};
         source.reset();
         bytes=0;
         accumulator=0;
@@ -232,7 +302,7 @@ struct TerrainContact::Runtime {
             auto p=pages.find(key);
             // An obsolete job from an earlier scene cannot mutate a new key.
             auto gate=source->terrain().holdPublication();
-            if (p!=pages.end()) publication.demand(key,collisionRevision(*source,key));
+            if (p!=pages.end()) observe(key,p->second,false);
             const auto status=publication.publish(r.ticket,r.kind,[&](const auto&,Occupancy kind) {
                 if (p==pages.end()) return false;
                 auto& page=p->second;
@@ -255,7 +325,7 @@ struct TerrainContact::Runtime {
             meshCount+=r.kind==Occupancy::Mesh;
             tests+=r.tested;
             losses+=r.loss;
-            if (r.loss && adaptive && hints.size()<maxHints) hints[key]=r.ticket.revision;
+            if (r.loss && adaptive && hints.size()<maxHints) hints[key]=p->second.rawRevision;
             ++generated;
             totalMs+=r.ms;
             maxMs=std::max(maxMs,r.ms);
@@ -280,7 +350,7 @@ struct TerrainContact::Runtime {
                     return length(minus(p,{std::clamp(p.x,a.x,b.x),std::clamp(p.y,a.y,b.y),
                                            std::clamp(p.z,a.z,b.z)}))<=125+length(body.halfExtent);
                 });
-            if (!adaptive || !policy.nested || !nearBody ||
+            if (!adaptive || !policy.nested || !nearBody || dirty(it->first) ||
                 (changed && collisionRevision(*source,it->first)!=it->second))
                 it=hints.erase(it);
             else { policy.refine.push_back(it->first); ++it; }
@@ -299,11 +369,20 @@ struct TerrainContact::Runtime {
             bytes-=it->second.bytes;
             it=pages.erase(it);
         }
+        size_t refreshed=0, retained=0;
         for (const auto& d:wanted.pages) {
-            auto entry=pages.try_emplace(d.key);
-            if (entry.second || changed)
-                publication.demand(d.key,collisionRevision(*source,d.key));
+            auto [entry,added]=pages.try_emplace(d.key);
+            const auto prior=entry->second.token;
+            if (added || changed || modelChanged)
+                observe(d.key,entry->second,dirty(d.key));
+            if (!added && modelChanged) {
+                if (prior!=entry->second.token) ++refreshed;
+                else ++retained;
+            }
         }
+        if (modelChanged && useRoute)
+            LOG_INFO("[Contact] model frame={} refreshed={} retained={} global={}",
+                     frame,refreshed,retained,globalChange);
         publish();
         missing=0;
         for (const auto& d:wanted.pages) {
@@ -311,6 +390,8 @@ struct TerrainContact::Runtime {
             if (state.guarded || state.stale) ++missing;
             if (publication.outstanding()==TerrainPublication::maxOutstanding ||
                 pages.at(d.key).retryAfter>frame) continue;
+            const bool live=model.mayAffect(footprint(d.key));
+            if (live && !composed) continue;
             const auto ticket=publication.request(d.key);
             if (!ticket) continue;
             Double3 low, high;
@@ -325,7 +406,8 @@ struct TerrainContact::Runtime {
                     if (length(minus(b.centre,midpoint))<length(minus(closest,midpoint))) closest=b.centre;
                 child=(closest.x>=midpoint.x)+2*(closest.y>=midpoint.y)+4*(closest.z>=midpoint.z);
             }
-            workers.submit({source,*ticket,low,step,child,Clock::now()});
+            workers.submit({source,*ticket,pages.at(d.key).rawRevision,
+                            live?composed:compute::svo::TerrainSampler{},low,step,child,Clock::now()});
         }
         // A distant shortfall cannot veto an independently verified local sweep.
         return true;
@@ -351,7 +433,7 @@ struct TerrainContact::Runtime {
                     if (it==pages.end()) return false;
                     auto s=publication.state(k);
                     if (s.guarded || s.installed==Occupancy::Solid || s.installed==Occupancy::Missing ||
-                        s.installedRevision!=collisionRevision(*source,k)) return false;
+                        s.installedRevision!=it->second.token || it->second.rawRevision!=collisionRevision(*source,k)) return false;
                     const Double3 origin=plus(grid.low,scale({double(x),double(y),double(z)},32*step));
                     if (it->second.solid(scale(minus(p,origin),1/step)) ||
                         (checkEnd && it->second.solid(scale(minus(q,origin),1/step)))) return false;
@@ -476,9 +558,9 @@ void TerrainContact::update(void* device,EditorScene& scene,EditorCamera& camera
     auto edits=editsOf(registry);
     const auto settings=core::SceneSerializer::voxelSettingsOf(registry);
     const auto g=edits ? edits->terrain().grid() : compute::svo::VoxelEditGrid{};
-    if (!edits || !(g.pitch>0) || !registry.view<core::VoxelNodeComponent>().empty() ||
+    if (!edits || !(g.pitch>0) ||
         !registry.view<core::VoxelLayerComponent>().empty() || !settings.heightmapUri.empty()) {
-        LOG_WARN("[Contact] Capsule requires a terrain journal without procedural or baked entity layers.");
+        LOG_WARN("[Contact] Capsule requires a terrain journal without legacy heightmap or frozen entity layers.");
         enabled=false;
         return;
     }
@@ -504,6 +586,7 @@ void TerrainContact::update(void* device,EditorScene& scene,EditorCamera& camera
         s.goal=plus(s.centre,s.route);
         running=true;
     }
+    s.syncModel(registry,settings,capture);
     auto delta=minus(target,s.centre);
     if (driven && s.useRoute) {
         delta=minus(s.goal,s.centre);

@@ -1,4 +1,6 @@
 #include "dxcompute/density.h"
+#include "support/hybrid_reference.h"
+#include "support/profile_reference.h"
 #include "dxcompute/authoring.h"
 #include "dxcompute/terrainSampler.h"
 #include "dxcompute/offlineBake.h"
@@ -120,7 +122,7 @@ namespace {
         }
     }
 
-    void validate(ID3D12Device* device) {
+    void validate(ID3D12Device* device, bool hybridOnly) {
         validateSceneReset();
         Fixture fixture;
         Density density;
@@ -166,6 +168,69 @@ namespace {
             std::memcpy(samples.data(), mapped, bytes);
             result->Unmap(0, nullptr);
         };
+        {
+            namespace ref = hybrid_reference;
+            entt::registry scene;
+            core::GlobalVoxelSettings w;
+            w.worldMin = {-128,-32,-128};
+            w.worldMax = {128,96,128};
+            w.gridX = w.gridZ = 8;
+            w.gridY = 4;
+            core::SceneSerializer::setVoxelSettings(scene,w);
+            VoxelDataProvider data;
+            ref::seed(data,fixture.directory/"subtraction");
+            Density live;
+            live.initialize(device,scene);
+            live.setProvider(&data);
+            for (auto stage : ref::stages) {
+                ref::configure(scene,stage);
+                const auto dirty = live.refresh(scene);
+                if (stage != ref::Before && dirty.isEmpty())
+                    throw std::runtime_error("Missed live edit invalidation");
+                auto sampler = captureSampler(device,scene,&data);
+                for (int row : ref::rows) {
+                    const std::vector<Page> pair{{4,1,row,0,0,1},{5,1,row,0,1,1}};
+                    if (stage == ref::Sphere && !live.occupied(pair.front()))
+                        throw std::runtime_error("Live cavity lost during classification");
+                    readPages(live,pair);
+                    for (int i=0;i<2;++i) {
+                        // Include positive face of left page, then owner.
+                        ref::verify("DX12",stage,row,4+i,i==0 ? 33 : 32,[&](int x,int y,int z) {
+                            return samples[i*volume + x + 33*z + 1089*y];
+                        });
+                        std::array<uint8_t,ref::pageBytes> queried;
+                        if (!sampler({0,4+i,1,row},queried.data()))
+                            throw std::runtime_error("Hybrid sampler failure");
+                        ref::verify("DX12 private",stage,row,4+i,32,[&](int x,int y,int z) {
+                            return queried[x+32*z+1024*y];
+                        });
+                    }
+                }
+                std::printf("Hybrid DX12 %s: 266240 render and 262144 private samples exact "
+                            "(height, solid, masked voxel, edit)\n",ref::names[stage]);
+            }
+        }
+        {
+            entt::registry scene;
+            core::GlobalVoxelSettings w;
+            w.worldMin = {-128,-32,-128};
+            w.worldMax = {128,96,128};
+            w.gridX = w.gridZ = 8;
+            w.gridY = 4;
+            core::SceneSerializer::setVoxelSettings(scene,w);
+            Density live;
+            live.initialize(device,scene);
+            for (auto profile : profile_reference::profiles) {
+                profile_reference::configure(scene,profile);
+                if (live.refresh(scene).isEmpty()) throw std::runtime_error("Missed profile change");
+                readPages(live, {{4,1,4,0,0,1},{5,1,4,0,1,1}});
+                profile_reference::verify("DX12",profile,[&](int page,int x,int y,int z) {
+                    return samples[page*volume + x + 33*z + 1089*y];
+                });
+            }
+            std::puts("DX12 cone, inverted cone, frustum and torus union and subtraction probes passed");
+        }
+        if (hybridOnly) return;
         readPages(density, {{0,0,0,0,1,1}, {0,0,0,1,0,0}});
         auto expect = [&](unsigned slot, int x, int y, int z, unsigned expected) {
             unsigned actual = samples[slot*volume + x + z*33 + y*33*33];
@@ -586,13 +651,13 @@ namespace {
     }
 }
 
-int main() try {
+int main(int argc, char** argv) try {
     core::Logger::init();
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
     ComPtr<ID3D12Device> device;
     if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) return 77;
-    validate(device.Get());
+    validate(device.Get(), argc == 2 && std::strcmp(argv[1],"--hybrid-only") == 0);
     if (debug) {
         ComPtr<ID3D12InfoQueue> info;
         check(device.As(&info));

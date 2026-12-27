@@ -4,6 +4,9 @@
 #include <vector>
 #include <mutex>
 #include <array>
+#include <optional>
+#include <string>
+#include <map>
 #include <cfloat>
 #include <cmath>
 #include <algorithm>
@@ -30,6 +33,18 @@ struct TerrainStats {
     uint64_t previewBytes=0, peakPreviewBytes=0; // latest private stroke view, separate from read cache
     uint64_t ramBytes=0, peakBytes=0, metadataBytes=0, diskBytes=0, reads=0, writes=0,
              evictions=0, queueDepth=0, peakQueue=0, errors=0, pages=0;
+};
+struct TerrainLayerSettings {
+    std::string name;
+    std::optional<int32_t> order;
+    bool visible=true, locked=false, baked=false;
+};
+struct TerrainLayerInfo {
+    uint64_t id=0, pages=0, payloadBytes=0, residentBytes=0;
+    TerrainKind kind=TerrainKind::Height;
+    TerrainLayerSettings settings;
+    int32_t order=0;
+    TerrainBounds bounds{};
 };
 struct BrushCarry;
 class TerrainStore {
@@ -69,6 +84,12 @@ public:
     // Blocking, only on authoring worker. Height ignores y in lookup.
     VoxelRead lookup(uint64_t layer, TerrainKind, VoxelChunkKey, TerrainPage& out) const;
     TerrainStats stats() const;
+    // Layer properties belong to the scene, separate from immutable page bytes.
+    std::vector<TerrainLayerInfo> layerList() const;
+    std::map<uint64_t,TerrainLayerSettings> layerOverrides() const;
+    TerrainLayerSettings layerSettings(uint64_t id) const;
+    bool configureLayer(uint64_t id,const TerrainLayerSettings& settings);
+    uint64_t layerRevision() const;
     class Transaction {
     public:
         ~Transaction(); // abort if not committed
@@ -79,7 +100,10 @@ public:
         // Publish the current uncommitted tail. Destruction withdraws every preview.
         bool preview(uint64_t* outRevision=nullptr, const TerrainBounds* samples=nullptr,
                      const VoxelChunkKey* focus=nullptr, uint64_t owner=0);
-        bool commit();
+        // Find an unused order above all authored layers, without reading any payload.
+        bool nextLayerOrder(uint64_t newLayer, int32_t& order) const;
+        // A nonzero session owner couples a bake to its scene undo command.
+        bool commit(uint64_t historyOwner=0);
     private:
         friend class TerrainStore;
         friend struct BrushCarry;
@@ -93,8 +117,8 @@ public:
     // and append only the final version to the journal. Abort on exhaustion.
     static constexpr size_t strokeCapacity=32u<<20;
     std::unique_ptr<Transaction> beginInteractive();
-    bool undo();
-    bool redo();
+    bool undo(uint64_t historyOwner=0);
+    bool redo(uint64_t historyOwner=0);
 private:
     struct Impl;
     std::unique_ptr<Impl> m;

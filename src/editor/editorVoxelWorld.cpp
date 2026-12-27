@@ -2139,16 +2139,40 @@ namespace editor {
 
     void EditorVoxelWorld::syncVoxelLayers(entt::registry& registry) {
         compute::svo::VoxelLayerRegistry* layers = simEngine.getVoxelLayers();
-        if (!layers || layers->empty()) return;
+        if (!layers || (layers->empty() && layers->hidden().empty())) return;
 
+        const auto provider=editsOf(registry);
         std::vector<uint64_t> claimed;
         auto view = registry.view<const core::VoxelLayerComponent, const core::UUIDComponent>();
         for (const entt::entity entity : view) {
-            claimed.push_back(view.get<const core::UUIDComponent>(entity).value);
+            const auto id=view.get<const core::UUIDComponent>(entity).value;
+            claimed.push_back(id);
+            if(!provider) continue;
+            const auto* layer=layers->find(id);
+            if(!layer) continue;
+            const auto props=provider->terrain().layerSettings(id);
+            if(layers->configure(id,props.visible,props.order.value_or(layer->desc().order))) {
+                // syncRocks has already run. A deferred CSG dirty box would be
+                // discarded on the next tree rebuild. Stamp the sparse provider
+                // footprint now, including halo owners at every cascade.
+                const auto* svo=simEngine.getSvoManager();
+                if (svo) {
+                    const auto box=layer->worldBounds(svo->getWorldConfig());
+                    const compute::svo::TerrainBounds region{{box.min.x,box.min.y,box.min.z},
+                                                            {box.max.x,box.max.y,box.max.z}};
+                    if(!provider->terrain().invalidateWorld(region)) {
+                        // Extremely large file footprints can exceed the
+                        // sparse stamp budget. Invalidate retained slots only.
+                        if(auto* renderer=simEngine.getVoxelRenderer()) renderer->invalidateAllCached();
+                    }
+                }
+                noteVoxelLayersChanged();
+            }
         }
 
         std::vector<uint64_t> registered;
-        registered.reserve(layers->layers().size());
+        registered.reserve(layers->layers().size()+layers->hidden().size());
+        for(const auto& layer:layers->hidden()) registered.push_back(layer->uuid());
         for (const auto& layer : layers->layers()) {
             if (layer) registered.push_back(layer->uuid());
         }

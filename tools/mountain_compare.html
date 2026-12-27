@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ISOLITH · Mountain study</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#111719;color:#f1eee5;font:16px/1.45 system-ui,sans-serif}
+main{width:min(1120px,94%);margin:4vh auto}header,nav,footer,.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header,footer,.row{justify-content:space-between}small{font:600 12px monospace;letter-spacing:2px;color:#edb879}
+h1{font:500 clamp(25px,4vw,48px) Georgia,serif;margin:4px 0 15px}
+button{color:#d5ddde;background:#20282b;border:1px solid #394649;cursor:pointer;font:inherit;border-radius:6px;padding:7px 13px}
+button:hover{border-color:#edb879}button[aria-pressed=true]{background:#edb879;color:#241e18}
+figure{background:#03090b;margin:18px 0 10px;position:relative;aspect-ratio:16/9;overflow:hidden;border-radius:8px}
+img,figure input{position:absolute;width:100%;height:100%;inset:0;margin:0}figure input{opacity:0;cursor:ew-resize}
+figure:focus-within{outline:2px solid #edb879}#left{clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+i{position:absolute;left:var(--split);background:white;top:0;width:2px;height:100%}
+i:after{content:"↔";position:absolute;top:50%;transform:translate(-50%,-50%);background:#fff;color:#111719;border-radius:50%;padding:5px 10px;font:22px system-ui}
+strong{font-size:14px}footer{margin-top:16px;border-top:1px solid #455155;padding-top:12px;color:#a6b1b2;font-size:14px}
+p{color:#edc292}a{color:inherit} @media(max-width:670px){button{font-size:13px;padding:6px}footer{font-size:12px}}
+</style>
+<main><header><div><small>ISOLITH &nbsp; / &nbsp; 07.1 &nbsp; / &nbsp; FIELD STUDY</small><h1>Inside the mountain</h1></div>
+<nav id="gpu" aria-label="Compute backend"></nav></header>
+<nav id="stages" aria-label="Modeling stages"></nav>
+<figure id="view"><img id="right" alt=""><img id="left" alt=""><i></i><input id="split" type="range" min="0" max="100" value="44" aria-label="Before and after divider"></figure>
+<div class="row"><strong id="before"></strong><strong id="after"></strong></div>
+<p id="note" aria-live="polite"></p>
+<footer><span>Drag across the frame or use ← → &nbsp; · &nbsp; Home and End isolate each view</span>
+<span id="source"></span><a href="Guide.md">Manual test guide</a></footer></main>
+<script>
+const el=id=>document.getElementById(id)
+const stages=[
+ ["Entrance",350,465,"Untouched mountainside","Live sphere","The mouth sample fell from 255 to 0. A sample on the rim retained density 113."],
+ ["Bake",465,580,"Live sphere","Baked sphere","The source was removed. The new density layer retained the opening and the fractional rim."],
+ ["Second cut",580,695,"Baked entrance","Second sphere","A new cutter broke through the baked wall. The rim sample fell from 113 to 0."],
+ ["Tunnel",695,830,"Second sphere","Through tunnel","The central cylinder removed material behind the second cut."],
+ ["Restore",580,1420,"Baked entrance","After removing both cutters","Moving and deleting both live cutters left the original baked mouth intact."],
+ ["Restart",580,375,"Baked entrance","Cold restart","After saving and reopening, the mouth and rim measured 0 and 113."],
+ ["Gallery",625,1130,"Hollow chamber","Finished gallery","The group was transformed and baked. The floor was sculpted and smoothed. The side alcove and two young formations remain live."],
+ ["Group bake",780,930,"Live formations","Baked formations","Ten objects became a single editable layer. Both the spire and pendant measured 255."],
+ ["Cross-open",1520,3500,"Authoring backend","Other backend after restart","The other editor opened this scene and moved the live cutter. The exposed wall returned to its pre-cut value of 242."]]
+let backend="cuda",step=6
+function choices(id,items,choose){items.forEach((v,i)=>{let b=document.createElement("button");b.textContent=v;b.onclick=()=>{choose(i);paint()};el(id).append(b)})}
+function paint(){
+ const [,a,b,x,y,n]=stages[step]
+ for(const [id,index] of [["gpu",backend==="cuda"?0:1],["stages",step]])Array.from(el(id).children).forEach((btn,i)=>btn.setAttribute("aria-pressed",i===index))
+ for(const [id,frame,label] of [["left",a,x],["right",b,y]]){el(id).src="frames/"+backend+"-"+frame+".png";el(id).alt=label}
+ el("before").textContent=x;el("after").textContent=y;el("note").textContent=n
+ el("source").textContent=(step<6?"Mountain.scene · gate":"Mountain heightfield · gallery")+" · 960 × 540"
+}
+choices("gpu",["CUDA","DX12"],i=>backend=i?"dx12":"cuda")
+choices("stages",stages.map(s=>s[0]),i=>step=i)
+el("split").oninput=()=>el("view").style.setProperty("--split",el("split").value+"%")
+el("split").oninput();paint()
+</script></html>

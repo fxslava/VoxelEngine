@@ -5,6 +5,8 @@
 #include "compute/svo/autonomousBrushManager.h"
 #include "compute/svo/voxelDataProvider.h"
 #include "densityPagerFixture.h"
+#include "../support/hybrid_reference.h"
+#include "../support/profile_reference.h"
 #include "compute/streaming/packetContainer.h"
 #include "compute/svo/densityCompositor.h"
 #include "compute/svo/voxelGenerationSource.h"
@@ -680,6 +682,71 @@ protected:
         };
     }
 };
+
+TEST_F(PagedEditTest, ExtendedProfiles) {
+    for (auto profile : profile_reference::profiles) {
+        profile_reference::configure(registry,profile);
+        refreshTree();
+        ASSERT_GT(rocks.applyCsgEdits(cuda->getMainStream()),0u);
+        profile_reference::verify("CUDA",profile,[&](int page,int x,int y,int z) {
+            return densityViaPager(float(page*32+x),float(y),float(z));
+        });
+    }
+}
+
+TEST_F(PagedEditTest, HybridSubtraction) {
+    using namespace compute::svo;
+    namespace ref = hybrid_reference;
+    namespace fs = std::filesystem;
+    const auto path = fs::temp_directory_path() /
+        ("IsolithHybrid-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    VoxelDataProvider data;
+    ref::seed(data,path);
+    pager.setProvider(&data);
+    pager.setRegenerator([this](int x,int y,int z,uint32_t slot,CUstream stream) {
+        return generation.generate(x,y,z,slot,stream,true);
+    });
+    pager.setLiveComposer([this](int x,int y,int z,uint32_t slot,CUstream stream) {
+        return generation.composeLive(x,y,z,slot,stream);
+    });
+    const auto stream = cuda->getMainStream();
+    for (auto stage : ref::stages) {
+        SCOPED_TRACE(ref::names[stage]);
+        ref::configure(registry,stage);
+        refreshTree();
+        // Exercise the real edit callback. A stale page cannot pass by
+        // regenerating a new world for each action.
+        const auto dirty = rocks.applyCsgEdits(stream);
+        if (stage != ref::Before) ASSERT_GT(dirty,0u);
+        for (int row : ref::rows) for (int cx : {4,5}) {
+            uint32_t slot = UINT32_MAX;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            ResidencyStatus status;
+            while ((status = pager.makeResident(cx,1,row,slot,stream)) == ResidencyStatus::Missing) {
+                ASSERT_LT(std::chrono::steady_clock::now(),deadline);
+                std::this_thread::yield();
+            }
+            ASSERT_NE(status, ResidencyStatus::ArenaFull);
+            ASSERT_NE(status, ResidencyStatus::Invalid);
+            ASSERT_LT(slot,arenaSlots());
+            ASSERT_EQ(cuStreamSynchronize(stream), CUDA_SUCCESS);
+            std::array<uint8_t,ref::pageBytes> bytes;
+            ASSERT_EQ(cuMemcpyDtoH(bytes.data(),svo.getVoxelPool(0)+size_t(slot)*bytes.size(),
+                                   bytes.size()),CUDA_SUCCESS);
+            ref::verify("CUDA",stage,row,cx,32,[&](int x,int y,int z) {
+                return bytes[x+32*z+1024*y];
+            });
+        }
+        std::printf("Hybrid CUDA %s: 262144 exact samples (height, solid, masked voxel, edit)\n",
+                    ref::names[stage]);
+    }
+    pager.setLiveComposer(nullptr);
+    pager.setProvider(nullptr);
+    ASSERT_TRUE(data.close());
+    std::error_code ec;
+    fs::remove_all(path,ec);
+    EXPECT_FALSE(ec);
+}
 
 TEST_F(PagedEditTest, AnEditLargerThanTheArenaIsAppliedInFull) {
     const DirectX::XMFLOAT3 centre{ 0.0f, 32.0f, 0.0f };

@@ -242,8 +242,10 @@ namespace compute {
             if (m_rockSystem) {
                 if (!m_voxelLayers) m_voxelLayers = std::make_unique<svo::VoxelLayerRegistry>();
                 m_densityPager->setLayerRegistry(m_voxelLayers.get());
-                m_densityPager->setProceduralCoverage([this] {
-                    return m_rockSystem && m_rockSystem->hasGenerativeWork();
+                m_densityPager->setProceduralCoverage([this](int32_t x, int32_t y, int32_t z) {
+                    if (!m_rockSystem || !m_rockSystem->hasGenerativeWork()) return false;
+                    return m_rockSystem->placementCount() || m_rockSystem->csgTree().mayAffect(
+                        svo::csgChunkQueryBounds(m_svoManager->getWorldConfig(), x, y, z));
                 });
                 m_compositor   = std::make_unique<svo::DensityCompositor>();
 
@@ -261,7 +263,12 @@ namespace compute {
                     m_densityPager->setRegenerator(
                         [source](int32_t cx, int32_t cy, int32_t cz,
                                  uint32_t pageIndex, CUstream stream) {
-                            return source->generate(cx, cy, cz, pageIndex, stream);
+                            return source->generate(cx, cy, cz, pageIndex, stream, true);
+                        });
+                    m_densityPager->setLiveComposer(
+                        [source](int32_t cx, int32_t cy, int32_t cz,
+                                 uint32_t pageIndex, CUstream stream) {
+                            return source->composeLive(cx, cy, cz, pageIndex, stream);
                         });
                 } else {
                     LOG_ERROR("SimulationEngine: the density compositor would not initialise. "
@@ -273,9 +280,11 @@ namespace compute {
 
                     svo::RockModifierSystem* rocks = m_rockSystem.get();
                     m_densityPager->setRegenerator(
+                        [](int32_t, int32_t, int32_t, uint32_t, CUstream) { return true; });
+                    m_densityPager->setLiveComposer(
                         [rocks](int32_t cx, int32_t cy, int32_t cz,
                                 uint32_t pageIndex, CUstream stream) {
-                            return rocks->regenerateChunk(cx, cy, cz, pageIndex, stream);
+                            return rocks->regenerateChunk(cx, cy, cz, pageIndex, stream, false, true);
                         });
                 }
             }
@@ -509,6 +518,9 @@ namespace compute {
 
         if (m_rockSystem) {
             render::VoxelRenderManager* renderer = m_voxelRenderer.get();
+            m_rockSystem->setGlobalMaskChangedCallback([renderer] {
+                renderer->invalidateAllCached();
+            });
             m_rockSystem->setChunksChangedCallback(
                 [renderer](const std::vector<svo::ChunkRef>& chunks) {
                     renderer->invalidateCachedChunks(chunks);

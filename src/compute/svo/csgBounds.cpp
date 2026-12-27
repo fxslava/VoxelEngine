@@ -154,18 +154,23 @@ float affineLipschitz(const Affine3x4& objectToWorld) {
     const Affine3x4 worldToObject = affineInverse(objectToWorld, &singular);
     if (singular) return 1.0f;
 
-    float frobeniusSq = 0.0f;
-    for (int row = 0; row < 3; ++row) {
-        for (int col = 0; col < 3; ++col) {
-            const float v = worldToObject.linear(row, col);
-            frobeniusSq += v * v;
+    // Upper-bound ||inverse||^2 by the maximum absolute row sum of
+    // inverse * inverse^T. Exact for orthogonal object axes (including
+    // identity), conservative for shear. A Frobenius bound widened even
+    // an unscaled sphere's density band by sqrt(3), past its culling box.
+    float upper = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        float sum = 0.0f;
+        for (int j = 0; j < 3; ++j) {
+            float dot = 0.0f;
+            for (int k = 0; k < 3; ++k)
+                dot += worldToObject.linear(i, k) * worldToObject.linear(j, k);
+            sum += std::fabs(dot);
         }
+        upper = std::max(upper, sum);
     }
-
-    const float frobenius = std::sqrt(frobeniusSq);
-    if (!usable(frobenius)) return 1.0f;
-
-    return 1.0f / frobenius;
+    const float norm = std::sqrt(upper);
+    return usable(norm) ? 1.0f / norm : 1.0f;
 }
 
 float affineMaxScale(const Affine3x4& objectToWorld) {
@@ -310,6 +315,40 @@ WorldBounds cylinderSolidBounds(const core::VoxelCylinderComponent& cylinder,
     }
 
     return boxFromExtent(centre, extent, band);
+}
+
+WorldBounds coneSolidBounds(const core::VoxelConeComponent& cone,
+                             const Affine3x4& a, float band) {
+    if (!usable(cone.height) || !finite3(cone.centreOffset)
+        || !(cone.lowerRadius >= 0) || !(cone.upperRadius >= 0)
+        || !usable(cone.lowerRadius + cone.upperRadius)) return {};
+    // The volume is the convex hull of its two end discs. Project each
+    // disc onto the world axes, including a zero-radius endpoint.
+    WorldBounds hull;
+    for (int end = 0; end < 2; ++end) {
+        auto center = cone.centreOffset;
+        center.y += (end ? 0.5f : -0.5f) * cone.height;
+        const float radius = end ? cone.upperRadius : cone.lowerRadius;
+        float extent[3];
+        for (int i = 0; i < 3; ++i) {
+            const float x = a.linear(i, 0), z = a.linear(i, 2);
+            extent[i] = radius * std::sqrt(x*x + z*z);
+        }
+        hull = boundsHull(hull, boxFromExtent(affineTransformPoint(a, center), extent, band));
+    }
+    return hull;
+}
+
+WorldBounds torusSolidBounds(const core::VoxelTorusComponent& torus,
+                              const Affine3x4& a, float band) {
+    if (!usable(torus.majorRadius) || !usable(torus.minorRadius)
+        || !finite3(torus.centreOffset)) return {};
+    float extent[3];
+    for (int i = 0; i < 3; ++i) {
+        const float x = a.linear(i, 0), z = a.linear(i, 2);
+        extent[i] = torus.majorRadius * std::sqrt(x*x + z*z) + torus.minorRadius * rowNormL2(a, i);
+    }
+    return boxFromExtent(affineTransformPoint(a, torus.centreOffset), extent, band);
 }
 
 WorldBounds capsuleSolidBounds(const core::VoxelCapsuleComponent& capsule,

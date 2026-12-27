@@ -27,6 +27,7 @@ namespace editor {
         const char* redoName() const { return history.redoName(); }
 
         void clear();
+        void recordApplied(std::unique_ptr<IEditorCommand> command) { history.push(std::move(command)); }
 
         size_t depth() const { return history.undoDepth(); }
 
@@ -66,6 +67,8 @@ namespace editor {
 
         void recordDestroyTree(entt::entity entity, const char* label);
 
+        entt::entity groupSelection(const std::string& name="Group");
+        entt::entity duplicateTree(entt::entity root);
         bool reparentCsgNode(uint64_t node, uint64_t newParent, int newSlot);
 
         void recordCreateInSlot(entt::entity created, uint64_t parent, int slot, const char* label);

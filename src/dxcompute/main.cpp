@@ -181,17 +181,12 @@ int runSession(int argc, wchar_t** argv) {
     core::Logger::init();
     ComPtr<ID3D12InfoQueue> info;
     try {
-        // Keep the Wave 1 importer and its original route for explicit
-        // Mountain runs. Every procedural scene goes through EditorApp.
+        // A scene name must never select the legacy read-only viewer.
         bool mountain = false, debugRequested = false;
         for (int i = 1; i < argc; ++i) {
             const std::wstring_view arg = argv[i];
             if (arg == L"--import-mountain") mountain = true;
             if (arg == L"--debug-layer") debugRequested = true;
-            if (arg == L"--scene" && i+1 < argc) {
-                std::error_code ec;
-                mountain |= fs::equivalent(argv[i+1], "assets/scenes/Mountain.scene", ec);
-            }
         }
         if (!mountain) {
             if (debugRequested) enableDebugLayer();

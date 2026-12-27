@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "compute/svo/csgBounds.h"
+#include "compute/svo/csgProfile.h"
 
 #include <cmath>
 #include <random>
@@ -580,4 +581,37 @@ TEST(CsgOperatorBounds, UnionWithAnEmptyOperandIsTheOther) {
 
     EXPECT_FLOAT_EQ(left.min.x, a.min.x);
     EXPECT_FLOAT_EQ(right.max.x, a.max.x);
+}
+
+TEST(CsgProfiles, ConeCapsSidesAndBothTips) {
+    using compute::svo::sdCappedCone;
+    EXPECT_FLOAT_EQ(sdCappedCone(0,8,8,8,0),0);
+    EXPECT_FLOAT_EQ(sdCappedCone(0,-8,8,0,8),0);
+    EXPECT_FLOAT_EQ(sdCappedCone(0,-9,8,8,0),1);
+    EXPECT_FLOAT_EQ(sdCappedCone(0,9,8,8,0),1);
+    EXPECT_FLOAT_EQ(sdCappedCone(7,-4,8,8,4),0);
+    EXPECT_FLOAT_EQ(sdCappedCone(5,4,8,8,4),0);
+    EXPECT_NEAR(sdCappedCone(5,0,8,8,4),-4.0f/std::sqrt(17.0f),1e-5f);
+    EXPECT_NEAR(sdCappedCone(3,0,8,8,0),-2.0f/std::sqrt(5.0f),1e-5f);
+    EXPECT_FLOAT_EQ(sdCappedCone(0,0,8,2,2),-2);
+    for (int i = -10; i <= 10; ++i)
+        EXPECT_NEAR(sdCappedCone(3,float(i),8,8,0),sdCappedCone(3,float(-i),8,0,8),1e-5f);
+}
+
+TEST(CsgProfiles, TransformedEndDiscsAndRingBoundTheSurface) {
+    using namespace compute::svo;
+    Affine3x4 a;
+    a.m[0] = 0; a.m[1] = -3; a.m[3] = 12;
+    a.m[4] = 2; a.m[5] = 0;
+    const auto cone = coneSolidBounds({4,0,10},a,0.5f);
+    EXPECT_FLOAT_EQ(cone.min.x,-3.5f);
+    EXPECT_FLOAT_EQ(cone.max.x,27.5f);
+    EXPECT_FLOAT_EQ(cone.max.y,8.5f);
+    EXPECT_FLOAT_EQ(cone.max.z,4.5f);
+    EXPECT_TRUE(coneSolidBounds({0,0,10},a,0.5f).isEmpty());
+    EXPECT_TRUE(coneSolidBounds({4,1,0},a,0.5f).isEmpty());
+    const auto ring = torusSolidBounds({6,2},a,0.5f);
+    EXPECT_FLOAT_EQ(ring.min.x,5.5f);
+    EXPECT_FLOAT_EQ(ring.max.y,16.5f);
+    EXPECT_FLOAT_EQ(ring.max.z,8.5f);
 }

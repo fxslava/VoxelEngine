@@ -276,6 +276,36 @@ TEST(SceneIdentity, CsgTreeEdgesSurviveARoundTrip) {
     EXPECT_FLOAT_EQ(restoredCapsule.centreOffset.y, 4.0f);
 }
 
+TEST(SceneIdentity, ConeAndTorusProfilesRoundTrip) {
+    entt::registry authored;
+    using Kind = core::VoxelPrimitiveKind;
+    const auto cone = makeEntity(authored, "Inverted", 42);
+    authored.emplace<core::VoxelNodeComponent>(cone);
+    authored.emplace<core::VoxelPrimitiveComponent>(cone).kind = Kind::TruncatedCone;
+    authored.emplace<core::VoxelConeComponent>(cone, core::VoxelConeComponent{0,3.75f,9,{1,2,-3}});
+    const auto ring = makeEntity(authored, "Ring", 43);
+    authored.emplace<core::VoxelNodeComponent>(ring);
+    authored.emplace<core::VoxelPrimitiveComponent>(ring).kind = Kind::Torus;
+    authored.emplace<core::VoxelTorusComponent>(ring, core::VoxelTorusComponent{6,1.25f,{0,1,0}});
+    entt::registry restored;
+    ASSERT_TRUE(SceneSerializer::fromJson(restored, SceneSerializer::toJson(authored, "test")));
+    const auto a = findByUUID(restored,42), b = findByUUID(restored,43);
+    ASSERT_TRUE(found(a) && found(b));
+    ASSERT_TRUE(restored.all_of<core::VoxelConeComponent>(a));
+    ASSERT_TRUE(restored.all_of<core::VoxelTorusComponent>(b));
+    EXPECT_EQ(restored.get<core::VoxelPrimitiveComponent>(a).kind, Kind::TruncatedCone);
+    EXPECT_EQ(restored.get<core::VoxelPrimitiveComponent>(b).kind, Kind::Torus);
+    const auto& c = restored.get<core::VoxelConeComponent>(a);
+    EXPECT_FLOAT_EQ(c.lowerRadius,0);
+    EXPECT_FLOAT_EQ(c.upperRadius,3.75f);
+    EXPECT_FLOAT_EQ(c.height,9);
+    EXPECT_FLOAT_EQ(c.centreOffset.z,-3);
+    const auto& t = restored.get<core::VoxelTorusComponent>(b);
+    EXPECT_FLOAT_EQ(t.majorRadius,6);
+    EXPECT_FLOAT_EQ(t.minorRadius,1.25f);
+    EXPECT_FLOAT_EQ(t.centreOffset.y,1);
+}
+
 TEST(SceneIdentity, ProceduralLayerRoundTrips) {
     entt::registry authored;
 

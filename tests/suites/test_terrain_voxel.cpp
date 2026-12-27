@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 #include "compute/svo/brushInfluence.h"
 #include "editor/smoothValidation.h"
+#include "editor/proceduralBake.h"
 #include <chrono>
 #include <cstring>
 
@@ -40,6 +41,136 @@ struct VirtualVoxelStroke : testing::Test {
         return true;
     };
 };
+
+TEST_F(VirtualVoxelStroke, LayerOverridesReorderAndHideWithoutJournalWrites) {
+    store.close();
+    auto edits=std::make_shared<VoxelDataProvider>();
+    ASSERT_TRUE(edits->open(dir,2,1));
+    ASSERT_TRUE(edits->bindGrid(grid));
+    auto& atlas=edits->terrain();
+    auto tx=atlas.begin();
+    ASSERT_TRUE(tx);
+    const VoxelChunkKey k{0,0,0,0};
+    TerrainPage p{{2,k,0,0,TerrainKind::Voxel,TerrainOp::Masked},std::vector<uint8_t>(2*count)};
+    p.bytes[count]=255;
+    p.bytes[0]=71;
+    ASSERT_TRUE(tx->put(p));
+    p.desc.layer=3;
+    p.desc.order=1;
+    p.bytes[0]=153;
+    ASSERT_TRUE(tx->put(p));
+    ASSERT_TRUE(tx->commit());
+    const auto rev=atlas.revision(k);
+    const auto stats=atlas.stats();
+    auto rows=atlas.layerList();
+    ASSERT_EQ(rows.size(),2u);
+    EXPECT_EQ(rows[0].id,3u);
+    EXPECT_EQ(rows[0].pages,1u);
+    EXPECT_EQ(rows[0].payloadBytes,65536u);
+    TerrainLayerSettings props;
+    props.name="Cut";
+    props.baked=true;
+    props.order=-1;
+    ASSERT_TRUE(atlas.configureLayer(3,props));
+    EXPECT_GT(atlas.revision(k),rev);
+    EXPECT_EQ(atlas.revision({0,1,1,1}),0u);
+    EXPECT_EQ(atlas.stats().writes,stats.writes);
+    EXPECT_EQ(atlas.stats().reads,stats.reads);
+    TerrainStack stack;
+    ASSERT_EQ(atlas.read(k,stack,true),VoxelRead::Ready);
+    ASSERT_EQ(stack.size(),2u);
+    EXPECT_EQ(stack.front()->bytes[0],153);
+    EXPECT_EQ(stack.back()->bytes[0],71);
+    props.visible=false;
+    props.locked=true;
+    ASSERT_TRUE(atlas.configureLayer(3,props));
+    nlohmann::json document={{"voxelLayerSettings",editor::captureLayerSettings(edits)}};
+    ASSERT_TRUE(edits->close());
+    ASSERT_TRUE(edits->open(dir,2,1));
+    ASSERT_TRUE(edits->bindGrid(grid));
+    ASSERT_TRUE(editor::loadLayerSettings(edits,document));
+    ASSERT_EQ(atlas.read(k,stack,true),VoxelRead::Ready);
+    ASSERT_EQ(stack.size(),1u);
+    EXPECT_EQ(stack.front()->bytes[0],71);
+    props=atlas.layerSettings(3);
+    EXPECT_EQ(props.name,"Cut");
+    EXPECT_TRUE(props.baked && props.locked && !props.visible);
+    EXPECT_EQ(props.order,-1);
+    props.visible=true;
+    ASSERT_TRUE(atlas.configureLayer(3,props));
+    tx=atlas.begin();
+    ASSERT_TRUE(tx);
+    EXPECT_FALSE(tx->put(p));
+    tx.reset();
+    EXPECT_EQ(atlas.generation(),1u);
+    ASSERT_TRUE(edits->close());
+    std::error_code ec;
+    std::filesystem::remove(dir/"edits.vxd",ec);
+}
+
+TEST_F(VirtualVoxelStroke, SparseBakePublishesOnlyChangedBytesAndPairsHistory) {
+    // One unchanged neighbor, plus a changed child and all ten ancestors.
+    store.close();
+    editor::ProceduralBake plan;
+    plan.edits=std::make_shared<VoxelDataProvider>();
+    ASSERT_TRUE(plan.edits->open(dir,2,1));
+    ASSERT_TRUE(plan.edits->bindGrid(grid));
+    auto& atlas=plan.edits->terrain();
+    auto tx=atlas.begin();
+    ASSERT_TRUE(tx);
+    TerrainPage sculpted{{2,{0,0,0,0},0,17,TerrainKind::Voxel,TerrainOp::Masked},
+                         std::vector<uint8_t>(2*count)};
+    sculpted.bytes[0]=201;
+    sculpted.bytes[count]=255;
+    ASSERT_TRUE(tx->put(sculpted));
+    ASSERT_TRUE(tx->commit());
+    plan.terrainGeneration=atlas.generation();
+    plan.footprint.valid=true;
+    for(auto& box:plan.footprint.box) box.empty=false;
+    plan.footprint.box[0].maxX=1;
+    auto base=[](VoxelChunkKey key,uint8_t* page) {
+        std::fill_n(page,count,uint8_t(154));
+        if(!key.lod && !key.x) page[0]=201;
+        return true;
+    };
+    auto live=[&](VoxelChunkKey key,uint8_t* page) {
+        base(key,page);
+        if(!key.x) page[0]=uint8_t(43+key.lod);
+        return true;
+    };
+    TerrainProgress failed;
+    ASSERT_FALSE(plan.run([&](auto key,auto* page){return key.lod!=3 && live(key,page);},
+                          base,9001,failed));
+    EXPECT_EQ(atlas.generation(),plan.terrainGeneration);
+    EXPECT_EQ(atlas.stats().pages,1u);
+    ASSERT_TRUE(plan.run(live,base,9001,progress)) << progress.message;
+    EXPECT_EQ(plan.order,18);
+    EXPECT_EQ(progress.finePages,1u);
+    EXPECT_EQ(progress.ancestors,10u);
+    EXPECT_EQ(atlas.stats().pages,12u);
+    EXPECT_FALSE(atlas.undo());
+    EXPECT_FALSE(atlas.undo(42));
+    ASSERT_TRUE(atlas.undo(9001));
+    EXPECT_EQ(atlas.stats().pages,1u);
+    EXPECT_FALSE(atlas.redo());
+    ASSERT_TRUE(atlas.redo(9001));
+    ASSERT_TRUE(plan.edits->close());
+    ASSERT_TRUE(store.open(dir,65536,1));
+    ASSERT_TRUE(store.bindGrid(grid));
+    TerrainPage page;
+    for(unsigned lod=0;lod<11;++lod) {
+        ASSERT_EQ(store.lookup(9001,TerrainKind::Voxel,{lod,0,0,0},page),VoxelRead::Ready);
+        EXPECT_EQ(page.desc.order,18);
+        EXPECT_EQ(page.bytes[0],43+lod);
+        EXPECT_EQ(page.bytes[count],255);
+        EXPECT_EQ(std::count(page.bytes.begin()+count,page.bytes.end(),0),count-1);
+    }
+    ASSERT_EQ(store.lookup(9001,TerrainKind::Voxel,{0,1,0,0},page),VoxelRead::Missing);
+    ASSERT_EQ(store.lookup(2,TerrainKind::Voxel,{0,0,0,0},page),VoxelRead::Ready);
+    EXPECT_EQ(page.bytes[0],201);
+    std::error_code ec;
+    std::filesystem::remove(dir/"edits.vxd",ec);
+}
 
 TEST_F(VirtualVoxelStroke, ClayCrossesSeamsAndAccumulatesAcrossPreviewBatches) {
     auto tx=store.beginInteractive();

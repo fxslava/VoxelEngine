@@ -7,6 +7,7 @@
 #include "editor/panels/assetBrowser.h"
 #include "scene/transform.h"
 #include "editor/panels/debugOverlays.h"
+#include "editor/panels/modelSelection.h"
 
 #include <ImGuizmo.h>
 
@@ -112,7 +113,11 @@ namespace editor {
                 drawViewportToolbar();
 
 #ifdef ENGINE_EDITOR
-                if (!sculptMode) drawGizmo(view, projection);
+                if (!sculptMode && !pickMode && scene && scene->hasSelection()) {
+                    scene->refreshCsgTree();
+                    drawModelSelection(*scene,view*projection,imageTopLeft,imageSize);
+                }
+                drawGizmo(view, projection);
 #else
 
                 (void)view;
@@ -310,11 +315,28 @@ namespace editor {
             gizmoTargetUuid = 0;
         };
 
-        if (!scene || !scene->hasSelection() || !manipulationEnabled) {
+        if (sculptMode || pickMode || !scene || !scene->hasSelection() || !manipulationEnabled ||
+            scene->fileBusy() || scene->locked(scene->selection())) {
             closeGesture();
             return;
         }
 
+        // A modified selection click must also work over a coincident axis
+        // handle. Resolve the current bindings before ImGuizmo takes the drag.
+        if (!gizmoWasUsing && viewportState.hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            const auto chord=ImGuiKey_MouseLeft | ImGui::GetIO().KeyMods;
+            for (auto id : {"Model.Toggle","Model.Cycle"}) {
+                const auto* cmd=keys->find(id);
+                if (cmd && std::find(cmd->bindings.begin(),cmd->bindings.end(),chord)!=cmd->bindings.end()) return;
+            }
+        }
+        const auto id=scene->uuidOf(scene->selection());
+        const auto& tree=scene->csgTree();
+        if (const auto* node=tree.find(id); node && (!node->effectiveEnabled || node->isLayer)) {
+            closeGesture();
+            return;
+        }
+        if (gizmoWasUsing && id!=gizmoTargetUuid) closeGesture();
         auto* tf = scene->registry().try_get<core::transform>(scene->selection());
         if (!tf) {
             closeGesture();
@@ -332,7 +354,10 @@ namespace editor {
         XMFLOAT4X4 viewMatrix, projectionMatrix, model;
         XMStoreFloat4x4(&viewMatrix, view);
         XMStoreFloat4x4(&projectionMatrix, projection);
-        XMStoreFloat4x4(&model, XMMatrixMultiply(tf->getMatrix(), parentFrame));
+        const auto* resolved=tree.globalTransform(id);
+        const auto world=resolved ? compute::svo::affineToMatrix(resolved->objectToWorld)
+                                  : XMMatrixMultiply(tf->getMatrix(),parentFrame);
+        XMStoreFloat4x4(&model,world);
 
         toRightHanded(viewMatrix, projectionMatrix);
 
@@ -388,7 +413,10 @@ namespace editor {
         const XMMATRIX localMatrix = XMMatrixMultiply(XMLoadFloat4x4(&model), parentInverse);
 
         XMVECTOR scale, rotation, translation;
-        if (!XMMatrixDecompose(&scale, &rotation, &translation, localMatrix)) {
+        if (operation==ImGuizmo::TRANSLATE) {
+            translation=localMatrix.r[3];
+        } else if (!XMMatrixDecompose(&scale, &rotation, &translation, localMatrix)) {
+            scene->setDiagnostic("This transform would require shear. Try rotating the parent or using uniform scale.");
             return;
         }
 

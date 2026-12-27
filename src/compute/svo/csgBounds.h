@@ -58,6 +58,12 @@ namespace compute::svo {
     WorldBounds cylinderSolidBounds(const core::VoxelCylinderComponent& cylinder,
                                     const Affine3x4& objectToWorld, float band);
 
+    WorldBounds coneSolidBounds(const core::VoxelConeComponent& cone,
+                                const Affine3x4& objectToWorld, float band);
+
+    WorldBounds torusSolidBounds(const core::VoxelTorusComponent& torus,
+                                 const Affine3x4& objectToWorld, float band);
+
     WorldBounds capsuleSolidBounds(const core::VoxelCapsuleComponent& capsule,
                                    const Affine3x4& objectToWorld, float band);
 

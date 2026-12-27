@@ -713,11 +713,9 @@ set(TEST_SUITES
 # undo suite needs is cheaper and more honest than carving out a library for
 # them.
 #
-# Deliberately not editorUndo.cpp: it is the only file in the undo stack that
-# includes <imgui.h>, because it is the part that turns a widget's press and
-# release into a transaction. That boundary needs a UI frame to exercise and is
-# out of reach here; everything under it is what these three files hold.
+# Include hierarchy transactions as well as the component undo commands.
 set(TEST_EDITOR_SOURCES
+    src/editor/commands/editorUndo.cpp
     src/editor/editorScene.cpp
     src/editor/commands/commandHistory.cpp
     src/editor/commands/editorCommands.cpp

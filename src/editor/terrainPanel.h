@@ -11,7 +11,7 @@ namespace editor {
 
     class TerrainPanel {
     public:
-        using Factory = std::function<compute::svo::TerrainSampler()>;
+        using Factory = std::function<compute::svo::TerrainSampler(bool includeProcedural)>;
         TerrainPanel();
         ~TerrainPanel();
         void draw(EditorScene&, EditorCamera&, ViewportPanel&, Factory, compute::svo::TerrainDispatch,
@@ -25,6 +25,8 @@ namespace editor {
         void shutdown();
         void requestHistory(bool redo);
         void setReplayBrush(bool voxel);
+        void selectVoxelLayer(uint64_t layer,int32_t order);
+        void selectSculptLayer(bool voxel,uint64_t id,int32_t order);
         void configureClayReplay(int alpha,float radius,const std::string& captureDir, bool directSmooth=false);
         void cancelStroke();
         void selectImport(const std::string& path);

@@ -3,6 +3,7 @@
 #include "dxcompute/virtualGeometry.h"
 #include "editor/sceneEdits.h"
 #include "dxcompute/authoring.h"
+#include "dxcompute/terrainSampler.h"
 #include <chrono>
 #include <future>
 #include "dxcompute/offlineBake.h"
@@ -32,6 +33,10 @@ namespace editor {
         uint64_t voxelizeLayer() const { return input.source; }
         const core::AsyncProgress& voxelizeProgress() const { return progress; }
         void cancelVoxelize() { cancel.store(true); }
+        dxcompute::TerrainSampler captureBakeSampler(const entt::registry& scene, const compute::svo::CsgTree& tree) {
+            if (!edits || edits != editsOf(scene)) return {};
+            return dxcompute::captureSampler(native,scene,edits.get(),true,true,&tree);
+        }
         bool canSculpt() const { return authoring != nullptr; }
         bool snapshotReady() const { return prepareEdits(); }
         bool prepareEdits() const { return !authoring || authoring->idle(); }

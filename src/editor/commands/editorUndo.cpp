@@ -1,6 +1,8 @@
 #include "editor/commands/editorUndo.h"
 
 #include "core/logger.h"
+#include "compute/svo/csgTree.h"
+#include <unordered_map>
 #include "editor/editorScene.h"
 
 namespace editor {
@@ -70,8 +72,10 @@ namespace editor {
     void EditorUndo::recordDestroyTree(entt::entity entity, const char* label) {
         if (!scene) return;
 
+        scene->refreshCsgTree();
         const EditorScene::CsgDeletion plan = scene->planCsgDeletion(entity);
         if (plan.entities.empty()) return;
+        for (auto e:plan.entities) if (scene->locked(e)) return;
 
         const uint64_t primary = scene->uuidOf(entity);
 
@@ -117,9 +121,145 @@ namespace editor {
                       false);
     }
 
+    namespace {
+        using Steps=std::vector<std::unique_ptr<IEditorCommand>>;
+        template<class T>
+        void assign(EditorScene& scene, Steps& steps, entt::entity e, T next, const char* label) {
+            auto& current=scene.registry().get<T>(e);
+            steps.push_back(std::make_unique<ComponentValueCommand<T>>(label,scene.uuidOf(e),current,next));
+            current=next;
+        }
+
+        // A group never consumes an operand slot. Prepare the replacement
+        // transform before touching the document, including the shear test.
+        bool moveToGroup(EditorScene& scene, uint64_t id, uint64_t parent, Steps& steps) {
+            using namespace DirectX;
+            const auto& tree=scene.csgTree();
+            const auto* node=tree.find(id);
+            if (!node || node->isLayer || !tree.canParent(id,parent) || scene.locked(node->entity) ||
+                (parent && (!tree.find(parent)->isGroup || scene.locked(tree.find(parent)->entity))) ||
+                (node->parent && !tree.find(node->parent)->isGroup)) return false;
+            const auto* source=tree.globalTransform(id);
+            const auto* dest=tree.globalTransform(parent);
+            if (!source || source->singular || (dest && dest->singular)) return false;
+            const auto desired=compute::svo::affineToMatrix(source->objectToWorld) *
+                (dest ? compute::svo::affineToMatrix(dest->worldToObject) : XMMatrixIdentity());
+            XMVECTOR scale,rotation,translation;
+            core::transform local;
+            if (!XMMatrixDecompose(&scale,&rotation,&translation,desired)) return false;
+            XMStoreFloat3(&local.position,translation);
+            XMStoreFloat3(&local.scale,scale);
+            local.setRotationFromQuaternion(rotation);
+            local.currentMatrix=local.previousMatrix=local.getMatrix();
+            for (int i=0;i<4;i++) if (!XMVector4NearEqual(local.currentMatrix.r[i],desired.r[i],
+                    XMVectorReplicate(.0005f))) return false;
+            if (node->isOperator && (std::abs(local.scale.x-local.scale.y)>.0001f ||
+                                     std::abs(local.scale.x-local.scale.z)>.0001f)) return false;
+            auto& r=scene.registry();
+            if (!r.all_of<core::transform>(node->entity)) return false;
+            auto c=r.get<core::VoxelNodeComponent>(node->entity);
+            c.parentGroup=parent;
+            assign(scene,steps,node->entity,c,"Change group");
+            assign(scene,steps,node->entity,local,"Preserve world transform");
+            return true;
+        }
+    }
+
+    entt::entity EditorUndo::groupSelection(const std::string& name) {
+        if (!scene || !scene->canAddNodes(1,false)) return entt::null;
+        scene->refreshCsgTree();
+        auto& tree=scene->csgTree();
+        std::vector<uint64_t> ids;
+        compute::svo::WorldBounds bounds;
+        for (auto id:scene->selectedIds()) {
+            auto* n=tree.find(id);
+            if (!n || n->isLayer) continue;
+            const auto* p=tree.find(n->parent);
+            if (p && p->isProceduralLayer) n=p;
+            if (n->parent && !tree.find(n->parent)->isGroup) return entt::null;
+            bool skip=false;
+            for (auto a=tree.find(n->parent);a;a=tree.find(a->parent)) skip|=scene->isSelected(a->entity);
+            if (skip || std::find(ids.begin(),ids.end(),n->uuid)!=ids.end()) continue;
+            if (scene->locked(n->entity) || tree.subtreeHeight(n->uuid)+1>=core::kMaxCsgDepth) return entt::null;
+            ids.push_back(n->uuid);
+            bounds=compute::svo::boundsHull(bounds,tree.solidBounds(n->uuid));
+        }
+        if (ids.empty() || bounds.isEmpty()) return entt::null;
+        auto group=scene->createEmpty(name,{(bounds.min.x+bounds.max.x)*.5f,
+            (bounds.min.y+bounds.max.y)*.5f,(bounds.min.z+bounds.max.z)*.5f});
+        scene->registry().emplace<core::VoxelNodeComponent>(group).group=true;
+        const auto parent=scene->uuidOf(group);
+        scene->refreshCsgTree();
+        Steps steps;
+        steps.push_back(EntityLifetimeCommand::capture("Group",EntityLifetimeCommand::Sense::Create,*scene,group));
+        for (auto id:ids) if (!moveToGroup(*scene,id,parent,steps)) {
+            auto ctx=context();
+            for (auto it=steps.rbegin();it!=steps.rend();++it) (*it)->revert(ctx);
+            return entt::null;
+        }
+        history.push(std::make_unique<CsgCompositeCommand>("Group selection",parent,std::move(steps)));
+        scene->select(group);
+        scene->markDirty();
+        return group;
+    }
+
+    entt::entity EditorUndo::duplicateTree(entt::entity root) {
+        if (!scene || scene->locked(root)) return entt::null;
+        auto plan=scene->planCsgDeletion(root);
+        if (plan.entities.empty() || !scene->canAddNodes(unsigned(plan.entities.size()),false)) return entt::null;
+        std::unordered_map<uint64_t,uint64_t> remap;
+        auto& r=scene->registry();
+        Steps steps;
+        const auto mapped=[&](uint64_t id){return remap.count(id) ? remap.at(id) : id;};
+        std::vector<entt::entity> copies;
+        for (auto original:plan.entities) {
+            const auto e=scene->duplicate(original);
+            if (e==entt::null) {
+                for (auto c:copies) scene->destroyEntity(c);
+                return entt::null;
+            }
+            copies.push_back(e);
+            remap[scene->uuidOf(original)]=scene->uuidOf(e);
+        }
+        for (size_t i=0;i<copies.size();++i) {
+            const auto e=copies[i],old=plan.entities[i];
+            auto& node=r.get<core::VoxelNodeComponent>(e);
+            node.parentGroup=mapped(node.parentGroup);
+            if (auto* op=r.try_get<core::VoxelOperatorComponent>(e)) {
+                const auto& original=r.get<core::VoxelOperatorComponent>(old);
+                op->operandA=mapped(original.operandA);
+                op->operandB=mapped(original.operandB);
+            }
+            if (auto* l=r.try_get<core::ProceduralLayerComponent>(e))
+                l->content=mapped(r.get<core::ProceduralLayerComponent>(old).content);
+            steps.push_back(EntityLifetimeCommand::capture("Duplicate",EntityLifetimeCommand::Sense::Create,*scene,e));
+        }
+        const auto id=mapped(scene->uuidOf(root));
+        history.push(std::make_unique<CsgCompositeCommand>("Duplicate hierarchy",id,std::move(steps)));
+        scene->select(scene->findByUUID(id));
+        return scene->selection();
+    }
+
     bool EditorUndo::reparentCsgNode(uint64_t node, uint64_t newParent, int newSlot) {
         if (!scene) return false;
 
+        scene->refreshCsgTree();
+        const auto& tree=scene->csgTree();
+        const auto* src=tree.find(node);
+        const auto* dst=tree.find(newParent);
+        if (!src || !tree.canParent(node,newParent) || scene->locked(src->entity)
+            || (dst && scene->locked(dst->entity))) return false;
+        const auto* old=tree.find(src->parent);
+        if ((dst && dst->isGroup) || (old && old->isGroup)) {
+            Steps steps;
+            if (!moveToGroup(*scene,node,newParent,steps)) {
+                scene->setDiagnostic("Cannot preserve this transform. Detach first or use uniform group scale.");
+                return false;
+            }
+            history.push(std::make_unique<CsgCompositeCommand>("Change group",node,std::move(steps)));
+            scene->markDirty();
+            return true;
+        }
         auto command = ReparentCsgNodeCommand::capture(*scene, node, newParent, newSlot);
         if (!command) return false;
 

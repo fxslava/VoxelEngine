@@ -261,6 +261,7 @@ namespace editor {
                                          ? context->queryGeometryTrace()
                                          : core::GeometryTraceStatus{});
 
+        if (scene) sceneHierarchy.modelQuery.poll(*scene,currentMode == EditorMode::Edit);
         viewportPanel.draw(sceneTexture, view, projection);
 
         routeTraceRequests();
@@ -384,6 +385,14 @@ namespace editor {
         if (keyboard.consume(EditorAction::Settings)) {
             showEditorSettings = true;
             ImGui::SetWindowFocus("Editor Settings");
+        }
+        const bool toggle = keyboard.consume(EditorAction::ToggleObject);
+        const bool cycle = keyboard.consume(EditorAction::CycleObject);
+        if (keyboard.consume(EditorAction::SelectObject) || toggle || cycle) {
+            const auto point=ImGui::GetIO().MousePos, origin=viewportPanel.imageOrigin();
+            const auto size=viewportPanel.imageExtent();
+            const float x=std::floor(point.x-origin.x)+.5f,y=std::floor(point.y-origin.y)+.5f;
+            sceneHierarchy.selectAt(2*x/size.x-1,1-2*y/size.y,toggle,cycle);
         }
         if (keyboard.consume(EditorAction::Pick)) viewportPanel.pickAtPointer();
         if (keyboard.consume(EditorAction::Activate)) viewportPanel.setSculptMode(true);
@@ -551,6 +560,9 @@ namespace editor {
                 ImGui::TextUnformatted("DX12 Compute  /  Procedural editing");
                 ImGui::Separator();
                 ImGui::TextUnformatted("Right drag to look. Hold right and use WASD, Q/E to fly.");
+                ImGui::Text("Select visible object    %s", keyboard.labelFor(EditorAction::SelectObject));
+                ImGui::Text("Toggle selection    %s", keyboard.labelFor(EditorAction::ToggleObject));
+                ImGui::Text("Cycle overlapping shapes    %s", keyboard.labelFor(EditorAction::CycleObject));
                 ImGui::Text("Frame selection    %s", keyboard.labelFor(EditorAction::FocusSelection));
                 ImGui::TextUnformatted("Use + Add for a new layer or click an empty operator slot.");
                 ImGui::TextUnformatted("Change the layer blend in Details to add or subtract a shape.");
@@ -3235,46 +3247,14 @@ void EditorUI::drawVoxelizeConfirm() {
 
     if (!ImGui::BeginPopupModal(kTitle, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
 
-    ImGui::TextUnformatted("Convert this layer from live CSG maths into explicit voxel density.");
-    ImGui::Spacing();
+    ImGui::TextUnformatted("Bake composed density into an editable voxel layer.");
     ImGui::Separator();
+    ImGui::Text("Candidate pages  %llu", (unsigned long long)voxelizePrompt.pages);
+    ImGui::Text("Maximum density and mask data  %.1f MiB", voxelizePrompt.bytes / (1024.0 * 1024.0));
     ImGui::Spacing();
-
-    ImGui::Text("Pages to migrate:  %llu", (unsigned long long)voxelizePrompt.pages);
-#ifdef VOXEL_DX12_ONLY
-    ImGui::Text("Uncompressed density: %.1f MiB", voxelizePrompt.bytes / (1024.0 * 1024.0));
-#else
-    ImGui::Text("Estimated L2 RAM:  %.1f MiB",
-                voxelizePrompt.bytes / (1024.0 * 1024.0));
-
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("An ESTIMATE, from a measured 1,970 bytes per chunk of real "
-                          "terrain. A layer over mostly-empty space costs far less "
-                          "(air compresses to about 113 bytes); one over solid rock "
-                          "somewhat more. The engine cannot know until it has encoded it.");
-    }
-#endif
-
+    ImGui::TextUnformatted("Only changed samples will be stored. The editor waits for the bake.\n"
+                           "Undo outside Sculpt mode restores the live source.");
     ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    drawVoxelizeStorage();
-
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.32f, 1.0f), "This cannot be undone by re-authoring.");
-    ImGui::TextWrapped(
-        "The layer's primitives are destroyed once every page has migrated, and "
-        "density cannot be turned back into an expression. Undo restores them. "
-        "The migration runs over several seconds while the editor keeps drawing. "
-        "The picture does not change while it does: the density being written is "
-        "exactly what the CSG was already producing.");
-
-    ImGui::Spacing();
-
     if (ImGui::Button("Voxelize", ImVec2(120, 0))) {
         voxelizeConfirmed = voxelizePrompt.layer;
         voxelizePrompt = VoxelizePrompt{};

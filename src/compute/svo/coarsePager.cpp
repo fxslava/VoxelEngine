@@ -134,13 +134,30 @@ namespace compute::svo {
     void CoarsePager::setCsgTree(const entt::registry& registry, const CsgTreeContext& context) {
         if (!isReady()) return;
 
+        const auto oldMask = m_csg.tree().stackMaskSignature();
         m_csg.setTree(registry, context);
-
-        const uint64_t version = m_csg.tree().version();
-        if (version != m_treeVersion) {
-            m_treeVersion = version;
+        auto& tree = m_csg.tree();
+        if (m_treeVersion == tree.version()) return;
+        m_treeVersion = tree.version();
+        if (!m_pages || tree.stackMaskSignature() != oldMask) {
             invalidateFills();
+        } else {
+            // Validate retained density (including disabled cascades) without
+            // invalidating every unrelated compressed page on each drag.
+            const auto dirty = tree.dirtyWorldBox();
+            const auto& world = m_svo->getWorldConfig();
+            for (uint32_t lod = 1; lod < SVO_MAX_LODS; ++lod) {
+                if (!handles(lod)) continue;
+                m_pages->coordinatorView().collectResident(lod, m_residentScratch);
+                for (const auto key : m_residentScratch) {
+                    const auto page = m_pages->pageOf(key);
+                    if (page < m_pageFillGen.size() && boundsOverlap(dirty,
+                            csgCoarseQueryBounds(world, pageKeyX(key), pageKeyY(key), pageKeyZ(key), lod)))
+                        m_pageFillGen[page] = 0;
+                }
+            }
         }
+        tree.clearDirty();
     }
 
     void CoarsePager::invalidateFills() {
@@ -292,7 +309,11 @@ namespace compute::svo {
         // A single compressed layer can use the toroidal fast path. For RAW,
         // overlapping layers or procedural composition, preflight every covering
         // sector before writing the destination. Never install an incomplete blend.
-        bool compose = !revision && (terrain || m_csg.hasWork());
+        const bool procedural = m_csg.hasWork() && m_csg.tree().mayAffect(
+            csgCoarseQueryBounds(m_svo->getWorldConfig(), unit.x, unit.y, unit.z, lod));
+        // A retained but stale page must also be rewritten when the last
+        // live object moved away and its former backing is now empty.
+        bool compose = !revision && (terrain || procedural || filled);
         bool stored = false;
         const auto* cube = m_toroidal ? m_toroidal->cube(lod) : nullptr;
         if (!revision && m_layers && !m_layers->empty()) {
@@ -352,7 +373,6 @@ namespace compute::svo {
         } else if (compose) {
             if (!consumer || !m_dLayerScratch) return BatchedCoarseResidency::Pending;
             CUDA_CHECK(cuMemsetD8Async(dst, 0, kCoarsePageBytes, consumer));
-            fillGroup(lod, groupIndex, page, consumer);
             bool waiting = false;
             blendLayersInto(lod, groupIndex, page, consumer, waiting);
             if (waiting) return BatchedCoarseResidency::Pending;
@@ -368,6 +388,10 @@ namespace compute::svo {
                 m_pageFillGen[page] = 0;
                 return BatchedCoarseResidency::Pending;
             }
+        }
+        if (procedural && !fillGroup(lod, groupIndex, page, consumer)) {
+            m_pageFillGen[page] = 0;
+            return BatchedCoarseResidency::Pending;
         }
         outPageIndex = page;
         m_pageFillGen[page] = m_fillGeneration;
@@ -575,6 +599,7 @@ namespace compute::svo {
         target.pageDim   = fill.pageDim;
         target.voxelStep = fill.voxelStep;
         target.lod       = lod;
+        target.seedDensity = true;
 
         const float bandMetres = kDensityBandVoxels * fill.voxelStep;
 

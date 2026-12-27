@@ -213,7 +213,11 @@ struct Index {
     }
 };
 struct Change { Location before,after; };
-using Delta=std::vector<Change>;
+struct Delta : std::vector<Change> {
+    // The corresponding scene command has session lifetime. Journal replay has
+    // no live procedural source to restore, so its deltas start unowned.
+    uint64_t owner=0;
+};
 struct History {
     std::deque<Delta> past,future;
     size_t changes=0;
@@ -333,6 +337,16 @@ struct TerrainStore::Impl {
     std::shared_ptr<Index> live;
     std::shared_ptr<const PreviewFrame> preview;
     History history;
+    std::map<uint64_t,TerrainLayerSettings> settings;
+    uint64_t layerRevision=0;
+    bool visible(uint64_t id) const {
+        auto i=settings.find(id);
+        return i==settings.end() || i->second.visible;
+    }
+    int32_t order(const TerrainDesc& d) const {
+        auto i=settings.find(d.layer);
+        return i==settings.end() ? d.order : i->second.order.value_or(d.order);
+    }
     std::map<VistaHandle,SpatialInterest> interests;
     PendingVista editing, committed;
     void clearVista() {
@@ -420,9 +434,10 @@ struct TerrainStore::Impl {
         counts.writes+=op==Commit ? history.past.back().size() : 0;
         return true;
     }
-    bool moveHistory(Code op) {
+    bool moveHistory(Code op,uint64_t owner) {
         std::lock_guard write(writer);
-        if(!live) return false;
+        const auto& src=op==Undo ? history.past : history.future;
+        if(!live || src.empty() || src.back().owner!=owner) return false;
         auto next=std::make_shared<Index>(*live);
         if(!history.replay(op,*next,view+1)) return false;
         auto f=start();
@@ -501,6 +516,8 @@ void TerrainStore::close() {
     m->queue.clear();
     m->cache.clear();
     m->history={};
+    m->settings.clear();
+    m->layerRevision=0;
     m->grid={};
     m->focusView=m->view=m->seq=m->end=0;
     m->counts={};
@@ -608,7 +625,7 @@ uint64_t TerrainStore::revision(VoxelChunkKey q,const PreviewFrame* frame) const
 bool TerrainStore::occupied(VoxelChunkKey q) const {
     std::lock_guard lock(m->mutex);
     if(auto* e=m->live ? m->live->get(q) : nullptr)
-        for(auto& l:e->pages) if(covers(l.d,q.y)) return true;
+        for(auto& l:e->pages) if(m->visible(l.d.layer) && covers(l.d,q.y)) return true;
     return false;
 }
 bool TerrainStore::mayCross(VoxelChunkKey q) const {
@@ -624,7 +641,7 @@ bool TerrainStore::mayCross(VoxelChunkKey q) const {
         bool filled=false;
         if(e) for(const auto& l:e->pages) {
             const auto& d=l.d;
-            if(!covers(d,q.y) && !covers(d,q.y+1)) continue;
+            if(!m->visible(d.layer) || (!covers(d,q.y) && !covers(d,q.y+1))) continue;
             any=true;
             // Do not infer air from a missing halo or cull mixed stacks.
             if(!l.complete || d.kind!=TerrainKind::Height || d.op!=TerrainOp::Union ||
@@ -635,6 +652,91 @@ bool TerrainStore::mayCross(VoxelChunkKey q) const {
         solid &= filled;
     }
     return any && !solid;
+}
+uint64_t TerrainStore::layerRevision() const {
+    std::lock_guard lock(m->mutex);
+    return m->layerRevision;
+}
+TerrainLayerSettings TerrainStore::layerSettings(uint64_t id) const {
+    std::lock_guard lock(m->mutex);
+    auto i=m->settings.find(id);
+    return i==m->settings.end() ? TerrainLayerSettings{} : i->second;
+}
+std::map<uint64_t,TerrainLayerSettings> TerrainStore::layerOverrides() const {
+    std::lock_guard lock(m->mutex);
+    return m->settings;
+}
+bool TerrainStore::configureLayer(uint64_t id,const TerrainLayerSettings& settings) {
+    std::unique_lock write(m->writer,std::try_to_lock);
+    if(!write || !id || !m->live || settings.name.size()>512) return false;
+    const auto prior=layerSettings(id);
+    const bool dirty=prior.visible!=settings.visible || prior.order!=settings.order;
+    // Copy only index shards covering the layer. The regional stamps also
+    // survive hiding the last contributor of a cell. No page faults or grants.
+    std::shared_ptr<Index> next;
+    if(dirty) {
+        next=std::make_shared<Index>(*m->live);
+        for(const auto& shard:m->live->shards) if(shard)
+            for(const auto& column:*shard) for(const auto& p:column.second.pages) {
+                if(p.d.layer!=id) continue;
+                next->mark(next->edit(p.d.key),p.d.key.y,p.d.lastY,m->view+1);
+            }
+    }
+    auto gate=holdPublication();
+    std::lock_guard lock(m->mutex);
+    m->settings[id]=settings;
+    ++m->layerRevision;
+    if(next) {
+        m->live.swap(next);
+        ++m->view;
+    }
+    return true;
+}
+std::vector<TerrainLayerInfo> TerrainStore::layerList() const {
+    std::shared_ptr<const Index> index;
+    std::map<uint64_t,TerrainLayerSettings> settings;
+    std::map<uint64_t,uint64_t> resident;
+    VoxelEditGrid g;
+    {
+        std::lock_guard lock(m->mutex);
+        index=m->live;
+        if(!index) return {};
+        g=m->grid;
+        settings=m->settings;
+        for(const auto& item:m->cache) if(const auto& page=item.second.page)
+            resident[page->desc.layer]+=page->bytes.size();
+    }
+    std::map<uint64_t,TerrainLayerInfo> byId;
+    for(const auto& shard:index->shards) if(shard)
+        for(const auto& column:*shard) for(const auto& p:column.second.pages) {
+            const auto& d=p.d;
+            auto& info=byId[d.layer];
+            info.payloadBytes+=payload(d.kind);
+            const double span=std::ldexp(double(g.pitch)*32,int(d.key.lod));
+            const double a[]={g.originX+span*d.key.x,g.originY+span*d.key.y,g.originZ+span*d.key.z};
+            const double b[]={a[0]+span,g.originY+span*(d.lastY+1.),a[2]+span};
+            if(!info.id) {
+                info.id=d.layer;
+                info.kind=d.kind;
+                info.settings=settings[d.layer];
+                info.order=info.settings.order.value_or(d.order);
+                info.residentBytes=resident[d.layer];
+            }
+            if(d.key.lod) continue;
+            for(unsigned axis=0;axis<3;++axis) {
+                auto& lo=info.bounds.low[axis];
+                auto& hi=info.bounds.high[axis];
+                lo=info.pages ? std::min(lo,a[axis]) : a[axis];
+                hi=info.pages ? std::max(hi,b[axis]) : b[axis];
+            }
+            ++info.pages;
+        }
+    std::vector<TerrainLayerInfo> result;
+    for(auto& row:byId) result.push_back(std::move(row.second));
+    std::sort(result.begin(),result.end(),[](const auto& a,const auto& b) {
+        return std::tie(a.order,a.id)>std::tie(b.order,b.id);
+    });
+    return result;
 }
 TerrainStats TerrainStore::stats() const {
     std::lock_guard lock(m->mutex);
@@ -678,14 +780,15 @@ VoxelRead TerrainStore::read(VoxelChunkKey q,TerrainStack& out,bool wait) const 
     if(!e) return VoxelRead::Missing;
     std::array<Location,TerrainMaxLayers> batch;
     size_t n=0,bytes=0;
-    for(auto& l:e->pages) if(covers(l.d,q.y)) {
+    for(auto& l:e->pages) if(m->visible(l.d.layer) && covers(l.d,q.y)) {
         batch[n++]=l;
         bytes+=payload(l.d.kind);
     }
     if(!n) return VoxelRead::Missing;
     if(!wait && bytes>m->capacity) return VoxelRead::Failed;
-    std::sort(batch.begin(),batch.begin()+n,[](auto& a,auto& b){
-        return std::tie(a.d.order,a.d.layer,a.d.kind)<std::tie(b.d.order,b.d.layer,b.d.kind);
+    std::sort(batch.begin(),batch.begin()+n,[&](auto& a,auto& b){
+        return std::make_tuple(m->order(a.d),a.d.layer,a.d.kind)<
+               std::make_tuple(m->order(b.d),b.d.layer,b.d.kind);
     });
     TerrainStack ready;
     if(wait) {
@@ -802,6 +905,8 @@ struct TerrainStore::Transaction::State {
         if(failed) return false;
         failed=true;
         if(!valid(d) || (data && data->size()!=payload(d.kind))) return false;
+        auto policy=owner.settings.find(d.layer);
+        if(policy!=owner.settings.end() && (policy->second.locked || !policy->second.visible)) return false;
         bool complete=data && d.kind==TerrainKind::Height;
         if(complete) {
             for(size_t i=0;i<data->size();i+=4) {
@@ -886,7 +991,9 @@ VoxelRead TerrainStore::Transaction::lookup(uint64_t layer,TerrainKind k,VoxelCh
     if(!s || s->failed) return VoxelRead::Failed;
     auto* l=s->next->find(layer,k,q);
     if(!l) return VoxelRead::Missing;
-    return load(s->file.get(),*l,out) ? VoxelRead::Ready : VoxelRead::Failed;
+    if(!load(s->file.get(),*l,out)) return VoxelRead::Failed;
+    out.desc.order=s->owner.order(l->d);
+    return VoxelRead::Ready;
 }
 bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBounds* samples,
                                         const VoxelChunkKey* focus,uint64_t owner) {
@@ -962,7 +1069,19 @@ bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBound
     if(outRevision) *outRevision=o.view;
     return true;
 }
-bool TerrainStore::Transaction::commit() {
+bool TerrainStore::Transaction::nextLayerOrder(uint64_t newLayer,int32_t& order) const {
+    if(!s || !newLayer || !s->next) return false;
+    order=1;
+    for(const auto& shard:s->next->shards) if(shard) {
+        for(const auto& column:*shard) for(const auto& page:column.second.pages) {
+            const auto prior=s->owner.order(page.d);
+            if(page.d.layer==newLayer || prior==INT32_MAX) return false;
+            order=std::max(order,prior+1);
+        }
+    }
+    return true;
+}
+bool TerrainStore::Transaction::commit(uint64_t historyOwner) {
     auto state=std::move(s);
     if(!state || state->failed || state->delta.empty()) return false;
     auto& p=*state;
@@ -987,10 +1106,11 @@ bool TerrainStore::Transaction::commit() {
             *it=l;
         }
     }
+    p.delta.owner=historyOwner;
     if(!p.owner.finish(p.file.get(),Commit,p.pos,p.digest,std::move(p.next),std::move(p.delta))) return false;
     p.rollback.reset();
     return true;
 }
-bool TerrainStore::undo() { return m->moveHistory(Undo); }
-bool TerrainStore::redo() { return m->moveHistory(Redo); }
+bool TerrainStore::undo(uint64_t owner) { return m->moveHistory(Undo,owner); }
+bool TerrainStore::redo(uint64_t owner) { return m->moveHistory(Redo,owner); }
 } // namespace compute::svo

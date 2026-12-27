@@ -135,7 +135,7 @@ namespace {
             stopped|=abort;
             changed.notify_one();
         }
-        bool run(const SceneEdits& source,Path& path,bool voxel) {
+        bool run(const SceneEdits& source,Path& path,bool voxel,const TerrainSampler& underlying) {
             auto& p=path.progress;
             auto& store=source->terrain();
             if(!path.stroke.dispatch) { p.message="Private GPU brush unavailable"; return false; }
@@ -160,7 +160,7 @@ namespace {
             // stageVoxel resolves every read against tx.lookup, so cached bytes
             // are used only outside the stroke mask. Picking remains revision-aware.
             // Destroy the window on rollback or commit, including a failed preview.
-            const auto base=voxel ? cached(path.sample,source,SampleScope::StrokeBase) : TerrainSampler{};
+            const auto base=voxel ? cached(underlying,source,SampleScope::StrokeBase) : TerrainSampler{};
             Ray ray;
             for(;;) {
                 {
@@ -528,7 +528,7 @@ struct TerrainPanel::Impl {
         ImGui::BeginDisabled(!replace || !o.layer || o.extentX<=0 || o.extentZ<=0);
         if(ImGui::Button("Project top to height layer")) {
             try {
-                auto src=factory();
+                auto src=factory(true);
                 if(src) {
                     replace=false;
                     palette.layers[0]=o.layer;
@@ -580,7 +580,7 @@ struct TerrainPanel::Impl {
             if(!drag && !task.valid() && compactPicking!=voxel) sampler={};
             if(!sampler && !task.valid()) {
                 compactPicking=voxel;
-                try { sampler=cached(factory(),current,SampleScope::Visible,compactPicking); }
+                try { sampler=cached(factory(true),current,SampleScope::Visible,compactPicking); }
                 catch(const std::exception& e){ status=e.what(); return; }
                 if(!sampler) { status="Waiting for private sampling resources."; return; }
             }
@@ -641,11 +641,11 @@ struct TerrainPanel::Impl {
         }
         // The worker exclusively owns the sampler until commit or withdrawal.
         if(drag && !task.valid()) {
-            publish(current,[current,worker=drag,sample=sampler,kernel=dispatch,b=brush,step=brush.radius*spacing,
+            publish(current,[current,worker=drag,sample=sampler,underlying=voxel ? factory(false) : TerrainSampler{},kernel=dispatch,b=brush,step=brush.radius*spacing,
                              vol=voxel,id=palette.layers[voxel],order=palette.orders[voxel]](TerrainStore& store,TerrainProgress& p){
                 Drag::WorkerDone signal{*worker};
                 Path path{store.grid(),sample,p,{id,order,{},kernel},b,step};
-                return worker->run(current,path,vol);
+                return worker->run(current,path,vol,underlying);
             });
         }
     }
@@ -839,6 +839,18 @@ void TerrainPanel::selectImport(const std::string& path) {
         state->status="Path exceeds the import limit.";
         state->path[0]=0;
     } else std::memcpy(state->path,path.c_str(),path.size()+1);
+}
+void TerrainPanel::selectSculptLayer(bool voxel,uint64_t id,int32_t order) {
+    if(busy()) return;
+    state->adjustment.finish(false);
+    state->palette.layers[voxel]=id;
+    state->palette.orders[voxel]=order;
+    state->palette.setMode(voxel);
+}
+void TerrainPanel::selectVoxelLayer(uint64_t layer,int32_t order) {
+    if(busy()) return;
+    state->palette.layers[1]=layer;
+    state->palette.orders[1]=order;
 }
 void TerrainPanel::setReplayBrush(bool voxel) {
     if(busy()) return;

@@ -1,8 +1,11 @@
 #include <gtest/gtest.h>
 
+#include "compute/svo/csgTree.h"
 #include "editor/commands/commandHistory.h"
 #include "editor/commands/editorCommands.h"
+#include "editor/commands/editorUndo.h"
 #include "editor/editorScene.h"
+#include "scene/sceneSerializer.h"
 #include "scene/sceneComponents.h"
 #include "scene/transform.h"
 #include "scene/uuid.h"
@@ -10,8 +13,10 @@
 #include <DirectXMath.h>
 #include <entt/entt.hpp>
 
+#include <algorithm>
 #include <memory>
 #include <string>
+#include <vector>
 
 using DirectX::XMFLOAT3;
 using editor::CommandContext;
@@ -42,7 +47,225 @@ namespace {
         entt::entity byId(uint64_t uuid) const { return scene.findByUUID(uuid); }
 
         static bool exists(entt::entity entity) { return entity != entt::null; }
+
+        struct Hierarchy {
+            editor::EditorUndo undo;
+            uint64_t a{}, b{}, add{}, cut{}, inner{}, outer{};
+            std::vector<uint64_t> order;
+        };
+
+        // Group the selected geometry as the Outliner does. Wrappers must
+        // travel with their contents and retain their original CSG order.
+        void buildHierarchy(Hierarchy& h) {
+            h.undo.initialize(&scene);
+            const auto left = scene.instantiateCsgPrimitive(core::VoxelPrimitiveKind::Sphere, "Left", {-4, 0, 0});
+            const auto right = scene.instantiateCsgPrimitive(core::VoxelPrimitiveKind::Sphere, "Right", {4, 0, 0});
+            h.a = scene.uuidOf(left);
+            h.b = scene.uuidOf(right);
+            const auto add = scene.wrapInProceduralLayer(left);
+            const auto cut = scene.instantiateProceduralLayer(core::VoxelBlendMode::Subtract, "Cut", h.b);
+            ASSERT_TRUE(exists(add));
+            ASSERT_TRUE(exists(cut));
+            scene.registry().get<core::ProceduralLayerComponent>(cut).layerOrder = 1;
+            h.add = scene.uuidOf(add);
+            h.cut = scene.uuidOf(cut);
+            h.order = {h.add, h.cut};
+            scene.refreshCsgTree();
+            ASSERT_EQ(scene.csgTree().layerStack(), h.order);
+
+            scene.select(right);
+            scene.select(left, true);
+            ASSERT_EQ(scene.selectedIds().size(), 2u);
+            const auto inner = h.undo.groupSelection("Inner");
+            ASSERT_TRUE(exists(inner));
+            h.inner = scene.uuidOf(inner);
+            ASSERT_TRUE(scene.isSelected(inner));
+            const auto outer = h.undo.groupSelection("Outer");
+            ASSERT_TRUE(exists(outer));
+            h.outer = scene.uuidOf(outer);
+            scene.refreshCsgTree();
+            const auto& tree = scene.csgTree();
+            ASSERT_TRUE(tree.rejected().empty());
+            ASSERT_EQ(tree.parentOf(h.inner), h.outer);
+            ASSERT_EQ(tree.parentOf(h.add), h.inner);
+            ASSERT_EQ(tree.parentOf(h.cut), h.inner);
+            ASSERT_EQ(tree.parentOf(h.a), h.add);
+            ASSERT_EQ(tree.parentOf(h.b), h.cut);
+            ASSERT_EQ(scene.selectedLayers(), h.order);
+            ASSERT_EQ(h.undo.depth(), 2u);
+        }
+
+        static void expectWorld(const editor::EditorScene& doc, uint64_t id,
+                                const compute::svo::Affine3x4& expected) {
+            const auto* current = doc.csgTree().globalTransform(id);
+            ASSERT_NE(current, nullptr);
+            for (int i = 0; i < 12; ++i)
+                EXPECT_NEAR(current->objectToWorld.m[i], expected.m[i], 1e-4f) << "matrix element " << i;
+        }
     };
+
+    TEST_F(EditorUndoTest, HierarchyInheritsTransformAndPreservesWorldPoseOnReparent) {
+        Hierarchy h;
+        ASSERT_NO_FATAL_FAILURE(buildHierarchy(h));
+        const auto& tree = scene.csgTree();
+        auto& root = scene.registry().get<core::transform>(byId(h.outer));
+        const auto before = root;
+        root.position = {80, 10, -8};
+        root.rotation.z = DirectX::XM_PIDIV2;
+        root.scale = {2, 2, 2};
+        root.updateHistory();
+        h.undo.recordChange(byId(h.outer), before, root, "Transform outer group");
+        scene.refreshCsgTree();
+
+        // Independent expected coordinates for a 90 degree turn about Z.
+        const compute::svo::Affine3x4 left{{0,-2,0,80, 2,0,0,2, 0,0,2,-8}};
+        const compute::svo::Affine3x4 right{{0,-2,0,80, 2,0,0,18, 0,0,2,-8}};
+        expectWorld(scene, h.a, left);
+        expectWorld(scene, h.b, right);
+        EXPECT_TRUE(tree.verifyTransformsFromScratch());
+        EXPECT_TRUE(compute::svo::boundsContains(tree.dirtyWorldBox(), {-4, 0, 0}));
+        EXPECT_TRUE(compute::svo::boundsContains(tree.dirtyWorldBox(), {80, 18, -8}));
+        ASSERT_TRUE(h.undo.undo());
+        scene.refreshCsgTree();
+        ASSERT_NE(tree.globalTransform(h.a), nullptr);
+        EXPECT_NEAR(tree.globalTransform(h.a)->objectToWorld.translation(0), -4, 1e-4f);
+        ASSERT_TRUE(h.undo.redo());
+        scene.refreshCsgTree();
+        expectWorld(scene, h.a, left);
+
+        ASSERT_TRUE(h.undo.reparentCsgNode(h.cut, 0, 0));
+        scene.refreshCsgTree();
+        EXPECT_EQ(tree.parentOf(h.cut), 0u);
+        expectWorld(scene, h.b, right);
+        ASSERT_TRUE(h.undo.undo());
+        scene.refreshCsgTree();
+        EXPECT_EQ(tree.parentOf(h.cut), h.inner);
+        expectWorld(scene, h.b, right);
+        ASSERT_TRUE(h.undo.redo());
+        scene.refreshCsgTree();
+        EXPECT_EQ(tree.parentOf(h.cut), 0u);
+        expectWorld(scene, h.b, right);
+        ASSERT_TRUE(h.undo.reparentCsgNode(h.cut, h.outer, 0));
+        scene.refreshCsgTree();
+        EXPECT_EQ(tree.parentOf(h.cut), h.outer);
+        expectWorld(scene, h.b, right);
+        EXPECT_EQ(tree.layerStack(), h.order);
+        EXPECT_TRUE(tree.verifyTransformsFromScratch());
+    }
+
+    TEST_F(EditorUndoTest, HierarchyRejectsCyclesSlotTheftAndUnrepresentableShearAtomically) {
+        Hierarchy h;
+        ASSERT_NO_FATAL_FAILURE(buildHierarchy(h));
+        const auto& tree = scene.csgTree();
+        EXPECT_FALSE(h.undo.reparentCsgNode(h.outer, h.inner, 0));
+        EXPECT_FALSE(h.undo.reparentCsgNode(h.inner, h.inner, 0));
+        EXPECT_FALSE(h.undo.reparentCsgNode(h.a, h.outer, 0));
+        scene.registry().get<core::transform>(byId(h.outer)).scale = {3, 1, 2};
+        scene.registry().get<core::transform>(byId(h.inner)).rotation.z = DirectX::XM_PIDIV4;
+        scene.refreshCsgTree();
+        ASSERT_NE(tree.globalTransform(h.b), nullptr);
+        const auto world = tree.globalTransform(h.b)->objectToWorld;
+        EXPECT_FALSE(h.undo.reparentCsgNode(h.inner, 0, 0));
+        scene.refreshCsgTree();
+        EXPECT_EQ(h.undo.depth(), 2u);
+        EXPECT_EQ(tree.parentOf(h.outer), 0u);
+        EXPECT_EQ(tree.parentOf(h.inner), h.outer);
+        EXPECT_EQ(tree.parentOf(h.a), h.add);
+        EXPECT_TRUE(tree.rejected().empty());
+        expectWorld(scene, h.b, world);
+    }
+
+    TEST_F(EditorUndoTest, HierarchyLockVisibilityAndTransformsSurviveReload) {
+        Hierarchy h;
+        ASSERT_NO_FATAL_FAILURE(buildHierarchy(h));
+        auto& root = scene.registry().get<core::VoxelNodeComponent>(byId(h.outer));
+        scene.registry().get<core::transform>(byId(h.inner)).position = {2, -3, 7};
+        const auto before = root;
+        root.locked = true;
+        root.enabled = false;
+        h.undo.recordChange(byId(h.outer), before, root, "Hide and lock");
+        scene.refreshCsgTree();
+        ASSERT_TRUE(scene.locked(byId(h.b)));
+        EXPECT_FALSE(h.undo.reparentCsgNode(h.cut, 0, 0));
+        EXPECT_FALSE(exists(h.undo.duplicateTree(byId(h.inner))));
+        h.undo.recordDestroyTree(byId(h.add), "Delete locked subtree");
+        ASSERT_TRUE(exists(byId(h.add)));
+        EXPECT_EQ(h.undo.depth(), 3u);
+
+        editor::EditorScene restored;
+        restored.initialize(nullptr, nullptr);
+        ASSERT_TRUE(core::SceneSerializer::fromJson(restored.registry(),
+            core::SceneSerializer::toJson(scene.registry(), "Nested groups")));
+        restored.refreshCsgTree();
+        const auto& tree = restored.csgTree();
+        ASSERT_TRUE(tree.rejected().empty());
+        ASSERT_NE(tree.find(h.b), nullptr);
+        EXPECT_EQ(tree.parentOf(h.inner), h.outer);
+        EXPECT_EQ(tree.parentOf(h.cut), h.inner);
+        EXPECT_EQ(tree.parentOf(h.b), h.cut);
+        EXPECT_EQ(tree.layerStack(), h.order);
+        EXPECT_EQ(tree.find(h.b)->joinOp, core::VoxelBlendMode::Subtract);
+        EXPECT_FALSE(tree.find(h.b)->effectiveEnabled);
+        EXPECT_TRUE(restored.locked(restored.findByUUID(h.b)));
+        expectWorld(restored, h.b, {{1,0,0,6, 0,1,0,-3, 0,0,1,7}});
+        ASSERT_TRUE(h.undo.undo());
+        scene.refreshCsgTree();
+        EXPECT_FALSE(scene.locked(byId(h.b)));
+        ASSERT_NE(scene.csgTree().find(h.b), nullptr);
+        EXPECT_TRUE(scene.csgTree().find(h.b)->effectiveEnabled);
+        ASSERT_TRUE(h.undo.redo());
+        scene.refreshCsgTree();
+        EXPECT_TRUE(scene.locked(byId(h.b)));
+    }
+
+    TEST_F(EditorUndoTest, HierarchyDuplicateDeleteAndGroupingAreSingleUndoSteps) {
+        Hierarchy h;
+        ASSERT_NO_FATAL_FAILURE(buildHierarchy(h));
+        const auto& tree = scene.csgTree();
+        const auto original = tree.subtree(h.outer);
+        ASSERT_EQ(original.size(), 6u);
+        ASSERT_TRUE(h.undo.undo());
+        scene.refreshCsgTree();
+        EXPECT_FALSE(exists(byId(h.outer)));
+        EXPECT_EQ(tree.parentOf(h.inner), 0u);
+        ASSERT_TRUE(h.undo.redo());
+        scene.refreshCsgTree();
+        EXPECT_EQ(tree.parentOf(h.inner), h.outer);
+        const auto copy = h.undo.duplicateTree(byId(h.outer));
+        ASSERT_TRUE(exists(copy));
+        const auto clone = scene.uuidOf(copy);
+        scene.refreshCsgTree();
+        const auto copies = tree.subtree(clone);
+        ASSERT_EQ(copies.size(), original.size());
+        for (auto id : copies)
+            EXPECT_EQ(std::find(original.begin(), original.end(), id), original.end());
+        EXPECT_TRUE(tree.rejected().empty());
+        EXPECT_EQ(tree.layerStack().size(), 4u);
+        EXPECT_EQ(h.undo.depth(), 3u);
+        ASSERT_TRUE(h.undo.undo());
+        scene.refreshCsgTree();
+        for (auto id : copies) EXPECT_FALSE(exists(byId(id)));
+        EXPECT_EQ(tree.layerStack(), h.order);
+        ASSERT_TRUE(h.undo.redo());
+        scene.refreshCsgTree();
+        EXPECT_EQ(tree.subtree(clone), copies);
+
+        h.undo.recordDestroyTree(byId(h.outer), "Delete hierarchy");
+        scene.refreshCsgTree();
+        for (auto id : original) EXPECT_FALSE(exists(byId(id)));
+        EXPECT_EQ(tree.subtree(clone), copies);
+        EXPECT_EQ(h.undo.depth(), 4u);
+        ASSERT_TRUE(h.undo.undo());
+        scene.refreshCsgTree();
+        EXPECT_EQ(tree.subtree(h.outer), original);
+        EXPECT_EQ(tree.subtree(clone), copies);
+        EXPECT_EQ(tree.parentOf(h.b), h.cut);
+        ASSERT_TRUE(h.undo.redo());
+        scene.refreshCsgTree();
+        EXPECT_TRUE(tree.subtree(h.outer).empty());
+        EXPECT_EQ(tree.subtree(clone), copies);
+        EXPECT_TRUE(tree.rejected().empty());
+    }
 
     TEST_F(EditorUndoTest, FreshOperandInheritsOperatorFrameWhileDraggedOperandKeepsWorldPose) {
         using Command = editor::ReparentCsgNodeCommand;

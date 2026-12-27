@@ -1,5 +1,11 @@
 # 09 — Architectural risks, technical debt, performance
 
+## 0.7.1 modeling and terrain contact
+
+F6 now follows live CSG and editable baked journals. Legacy frozen entity and raw heightmap scenes remain unsupported by contact. Collision capture serializes access to mutable sampling scratch within each snapshot. Fast continuous modeling can still pause movement behind guarded pages. A large bake waits on the private worker. Exact regional bakes exclude global masks and may reject overlapping predecessor boxes conservatively.
+
+The focused integration routes cover a moving procedural blocker, a live tunnel, baking in flight and a wall sweep after a cross-backend reload. Broader physical seam, sculpt, Play and renderer items from 0.7.0 remain open. The isolated DX12 device removal during earlier modeling evaluation has no confirmed cause.
+
 ## Wave 7 development checkpoint (0.7.0)
 
 The MountainCaves evaluation covers specific routes on CUDA and DX12. The following work remains open.

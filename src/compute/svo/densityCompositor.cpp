@@ -29,7 +29,7 @@ namespace compute::svo {
         }
 
         LOG_INFO("[DensityCompositor] Ready. The global density arena is now composited "
-                 "output: substrate, then the CSG stack, then {} voxel layer(s).",
+                 "output: {} durable voxel layer(s) before live CSG.",
                  m_layers ? m_layers->size() : 0);
         return true;
     }

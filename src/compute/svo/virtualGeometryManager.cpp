@@ -433,6 +433,9 @@ namespace compute::svo {
 
     void VirtualGeometryManager::expandHalo(int32_t cx, int32_t cy, int32_t cz) {
         if (!inGrid(cx, cy, cz)) return;
+        // An edit can expose a surface in a previously culled solid or air
+        // cell even while the viewer stands still. Re-test camera occupancy.
+        m_vista.invalidate();
         if (m_pager) m_pager->invalidateChunk(cx, cy, cz);
 
         // A disabled cascade may retain drawable runs. Mark its exact samples
@@ -473,17 +476,19 @@ namespace compute::svo {
     void VirtualGeometryManager::invalidateAll() {
         if (!m_resolution) return;
 
+        m_vista.invalidate();
         m_emptyPairs.clear();
         m_bakedRevisions.clear();
+        if (m_pager) m_pager->invalidateAllFills();
         if (m_coarsePager) m_coarsePager->invalidateFills();
 
         m_chunkGeneration.clear();
         m_generationEpoch = ++m_generationCounter;
 
-        const size_t cells = (size_t)m_gridX * m_gridY * m_gridZ;
-        for (size_t macroIdx = 0; macroIdx < cells; ++macroIdx) {
-            m_resolution->markStale(static_cast<uint32_t>(macroIdx));
-        }
+        // Global masks can affect any resident run, including those outside
+        // the procedural hull. Leave absent cells entirely virtual.
+        for (const auto& entry : m_resolution->records())
+            m_resolution->markStale(entry.first);
     }
 
     uint64_t VirtualGeometryManager::contentRevision(PageKey key, const TerrainStore::PreviewFrame* frame) const {

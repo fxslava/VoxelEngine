@@ -71,6 +71,30 @@ namespace {
             }
             return;
 
+        case core::VoxelPrimitiveKind::Cone:
+        case core::VoxelPrimitiveKind::TruncatedCone:
+            if (const auto* cone = registry.try_get<core::VoxelConeComponent>(entity)) {
+                out.radius = cone->lowerRadius;
+                out.upperRadius = cone->upperRadius;
+                out.height = cone->height;
+                out.centre[0] = cone->centreOffset.x;
+                out.centre[1] = cone->centreOffset.y;
+                out.centre[2] = cone->centreOffset.z;
+                out.valid = true;
+            }
+            return;
+
+        case core::VoxelPrimitiveKind::Torus:
+            if (const auto* torus = registry.try_get<core::VoxelTorusComponent>(entity)) {
+                out.radius = torus->majorRadius;
+                out.upperRadius = torus->minorRadius;
+                out.centre[0] = torus->centreOffset.x;
+                out.centre[1] = torus->centreOffset.y;
+                out.centre[2] = torus->centreOffset.z;
+                out.valid = true;
+            }
+            return;
+
         case core::VoxelPrimitiveKind::Capsule:
             if (const auto* capsule = registry.try_get<core::VoxelCapsuleComponent>(entity)) {
                 out.radius    = capsule->radius;
@@ -119,6 +143,14 @@ namespace {
         }
         if (registry.all_of<core::VoxelCylinderComponent>(entity)) {
             outKind = core::VoxelPrimitiveKind::Cylinder; return true;
+        }
+        if (const auto* cone = registry.try_get<core::VoxelConeComponent>(entity)) {
+            outKind = cone->upperRadius && cone->lowerRadius
+                ? core::VoxelPrimitiveKind::TruncatedCone : core::VoxelPrimitiveKind::Cone;
+            return true;
+        }
+        if (registry.all_of<core::VoxelTorusComponent>(entity)) {
+            outKind = core::VoxelPrimitiveKind::Torus; return true;
         }
         if (registry.all_of<core::VoxelCapsuleComponent>(entity)) {
             outKind = core::VoxelPrimitiveKind::Capsule;  return true;
@@ -258,6 +290,28 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
         if (parentOfMap.find(uuid) == parentOfMap.end()) m_roots.push_back(uuid);
     }
 
+    // Groups own transforms and visibility only. Keep the expressions in
+    // stack order even when their Outliner parents are different.
+    std::unordered_map<uint64_t, std::vector<uint64_t>> members;
+    for (auto id : ordered) {
+        const auto& c = registry.get<core::VoxelNodeComponent>(entityByUuid.at(id));
+        if (c.group && (parentOfMap.count(id) || registry.any_of<core::VoxelPrimitiveComponent,
+                core::VoxelOperatorComponent,core::ProceduralLayerComponent,core::VoxelLayerComponent>(entityByUuid.at(id)))) {
+            m_rejected.push_back(id);
+            continue;
+        }
+        if (!c.parentGroup) continue;
+        auto found = entityByUuid.find(c.parentGroup);
+        if (parentOfMap.count(id) || found==entityByUuid.end() ||
+            !registry.get<core::VoxelNodeComponent>(found->second).group) {
+            m_rejected.push_back(id);
+            continue;
+        }
+        members[c.parentGroup].push_back(id);
+        parentOfMap[id] = c.parentGroup;
+    }
+    m_roots.erase(std::remove_if(m_roots.begin(),m_roots.end(),[&](auto id){return parentOfMap.count(id)!=0;}),m_roots.end());
+
     struct Pending {
         uint64_t uuid;
         uint64_t parent;
@@ -298,6 +352,7 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
         node.parent    = pending.parent;
         node.slot      = pending.slot;
         node.enabled   = nodeComponent.enabled;
+        node.isGroup   = nodeComponent.group;
         node.depth     = pending.depth;
 
         node.effectiveEnabled = pending.parentEnabled && nodeComponent.enabled;
@@ -331,7 +386,7 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
             if (node.isPrimitive) fillShapeSnapshot(registry, entity, kind, node.shape);
         }
 
-        if (pending.parent != 0) {
+        if (pending.parent != 0 && !registry.get<core::VoxelNodeComponent>(entityByUuid.at(pending.parent)).group) {
             const entt::entity parentEntity = entityByUuid[pending.parent];
 
             if (const auto* parentOp = registry.try_get<core::VoxelOperatorComponent>(parentEntity)) {
@@ -376,7 +431,11 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
         m_globals.push_back(resolved);
         m_locals.push_back(localAffine);
 
-        if (node.isOperator || node.isProceduralLayer) {
+        if (node.isGroup) {
+            const auto& children = members[node.uuid];
+            for (auto it=children.rbegin(); it!=children.rend(); ++it)
+                stack.push_back({*it,node.uuid,-1,pending.depth+1,node.effectiveEnabled});
+        } else if (node.isOperator || node.isProceduralLayer) {
             const auto found = childrenOf.find(node.uuid);
             if (found != childrenOf.end()) {
                 for (int slot = 1; slot >= 0; --slot) {
@@ -414,6 +473,10 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
             continue;
         }
 
+        if (node.isGroup) {
+            for (auto id:members[node.uuid]) m_solid[index]=boundsHull(m_solid[index],solidBounds(id));
+            continue;
+        }
         if (node.isOperator) {
             WorldBounds a, b;
             if (node.operandA != 0) {
@@ -484,6 +547,17 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
             }
             break;
 
+        case core::VoxelPrimitiveKind::Cone:
+        case core::VoxelPrimitiveKind::TruncatedCone:
+            if (const auto* cone = registry.try_get<core::VoxelConeComponent>(node.entity))
+                m_solid[index] = coneSolidBounds(*cone, toWorld, band);
+            break;
+
+        case core::VoxelPrimitiveKind::Torus:
+            if (const auto* torus = registry.try_get<core::VoxelTorusComponent>(node.entity))
+                m_solid[index] = torusSolidBounds(*torus, toWorld, band);
+            break;
+
         case core::VoxelPrimitiveKind::Capsule:
             if (const auto* capsule = registry.try_get<core::VoxelCapsuleComponent>(node.entity)) {
                 m_solid[index] = capsuleSolidBounds(*capsule, toWorld, band);
@@ -507,7 +581,8 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
         }
     }
 
-    m_layerStack = m_roots;
+    for (const auto& n : m_nodes)
+        if (!n.isGroup && (!n.parent || find(n.parent)->isGroup)) m_layerStack.push_back(n.uuid);
 
     std::stable_sort(m_layerStack.begin(), m_layerStack.end(),
                      [this](uint64_t a, uint64_t b) {
@@ -544,7 +619,7 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
         const CsgNode& node = m_nodes[i];
 
         PreviousState state;
-        state.influence = m_influence[i];
+        state.influence = node.isGroup ? WorldBounds{} : m_influence[i];
         state.signature = nodeSignature(i);
 
         const auto found = m_previous.find(node.uuid);
@@ -568,8 +643,25 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
         changed = true;
     }
 
+    m_stackMaskSignature = computeStackMaskSignature();
+    m_stackBounds = worldBounds();
     m_previous = std::move(current);
     if (changed) ++m_version;
+}
+
+uint64_t CsgTree::computeStackMaskSignature() const {
+    uint64_t hash = 0;
+    for (const auto uuid : m_layerStack) {
+        const auto* layer = find(uuid);
+        if (!layer || !layer->isProceduralLayer || layer->op != core::VoxelBlendMode::Intersect)
+            continue;
+        const auto* operand = find(layer->layerContent);
+        if (!operand || !operand->effectiveEnabled) continue;
+        if (!hash) hash = 1469598103934665603ull;
+        mix(hash, uuid);
+        mix(hash, static_cast<uint64_t>(static_cast<int64_t>(layer->layerOrder)));
+    }
+    return hash;
 }
 
 uint64_t CsgTree::nodeSignature(size_t index) const {
@@ -596,7 +688,7 @@ uint64_t CsgTree::nodeSignature(size_t index) const {
         mix(hash, s.valid);
         for (float v : s.centre) mix(hash, floatBits(v));
         for (float v : s.extents) mix(hash, floatBits(v));
-        for (float v : {s.radius, s.height, s.cornerRadius, s.ridgeAmplitude,
+        for (float v : {s.radius, s.upperRadius, s.height, s.cornerRadius, s.ridgeAmplitude,
                         s.noiseFrequency, s.warpStrength}) mix(hash, floatBits(v));
         mix(hash, s.octaves);
         mix(hash, s.seed);
@@ -688,7 +780,10 @@ bool CsgTree::canParent(uint64_t child, uint64_t parent) const {
     if (indexOf(parent) == kNoIndex) return false;
 
     const CsgNode* parentNode = find(parent);
-    if (!parentNode || !(parentNode->isOperator || parentNode->isProceduralLayer)) return false;
+    if (!parentNode || !(parentNode->isGroup || parentNode->isOperator || parentNode->isProceduralLayer)) return false;
+    const auto* moving = find(child);
+    if (moving->isGroup && !parentNode->isGroup) return false;
+    if (parentNode->isGroup && moving->parent && !find(moving->parent)->isGroup) return false;
 
     for (uint64_t walk = parent; walk != 0; walk = parentOf(walk)) {
         if (walk == child) return false;

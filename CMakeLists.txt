@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(DX12App VERSION 0.7.0 LANGUAGES CXX)
+project(DX12App VERSION 0.7.1 LANGUAGES CXX)
 
 # Keep nvcc and all Toolkit imports outside the native D3D12 application.
 # Explicit ON requires a working Toolkit; AUTO also supports a fresh Windows SDK install.
@@ -375,7 +375,7 @@ add_executable(CudaAlgoTests ${TEST_SUITES} ${TEST_SUPPORT} ${TEST_REFERENCE} ${
 
 # Lets the suites include "support/..." and "reference/..." rather than reaching
 # across directories with relative paths.
-target_include_directories(CudaAlgoTests PRIVATE tests)
+target_include_directories(CudaAlgoTests PRIVATE tests ${imgui_SOURCE_DIR})
 
 # Where test_cache_replay.cpp looks for a recorded geometry trace. An absent trace
 # skips that suite rather than failing it; DX12_GEOMETRY_TRACE_DIR overrides at runtime.

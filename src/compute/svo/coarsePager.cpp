@@ -151,8 +151,10 @@ namespace compute::svo {
                 m_pages->coordinatorView().collectResident(lod, m_residentScratch);
                 for (const auto key : m_residentScratch) {
                     const auto page = m_pages->pageOf(key);
-                    if (page < m_pageFillGen.size() && boundsOverlap(dirty,
-                            csgCoarseQueryBounds(world, pageKeyX(key), pageKeyY(key), pageKeyZ(key), lod)))
+                    if (page >= m_pageFillGen.size()) continue;
+                    const auto query=csgCoarseQueryBounds(world, pageKeyX(key), pageKeyY(key), pageKeyZ(key), lod);
+                    if (boundsOverlap(dirty,query) && std::any_of(tree.dirtyRects().begin(),tree.dirtyRects().end(),
+                            [&](const auto& region){ return boundsOverlap(region,query); }))
                         m_pageFillGen[page] = 0;
                 }
             }

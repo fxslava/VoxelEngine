@@ -152,6 +152,7 @@ add_custom_target(deploy_gpu_test_shaders
         "${CMAKE_SOURCE_DIR}/src/shaders/terrainHeight.hlsl"
         "${CMAKE_SOURCE_DIR}/src/shaders/terrainBrush.hlsl"
         "${CMAKE_SOURCE_DIR}/src/shaders/terrainProjection.hlsli"
+        "${CMAKE_SOURCE_DIR}/src/shaders/splineDistance.hlsli"
         "${CMAKE_SOURCE_DIR}/src/shaders/computeDensity.hlsl"
         "${CMAKE_SOURCE_DIR}/src/shaders/computeMesh.hlsl"
         "${CMAKE_SOURCE_DIR}/src/shaders/mcCases.hlsli"

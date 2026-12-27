@@ -205,19 +205,23 @@ namespace dxcompute {
         }
         const auto query = csgCoarseQueryBounds(config_, p.x, p.y, p.z, p.lod);
         if (boundsOverlap(live_, query)) {
-            if (!spatial_.isBuilt()) return true;
             const int span = static_cast<int>(coarseGroupSpan(p.lod));
             const auto group = coarseGroupOf(p.x * span, p.y * span, p.z * span, p.lod,
                                               config_.gridX, config_.gridY, config_.gridZ);
-            if (group.valid && spatial_.mayHoldGeometry(p.lod, group.index)) return true;
+            if (group.valid && spatial_.isBuilt() && spatial_.mayHoldGeometry(p.lod, group.index)) return true;
             // The index aggregates exact cells. Coarse taps straddle their
             // faces, so a nominally empty cell can still sample a neighbour.
             // Check the compiler's padded box against at most MaxPrimitives
             // leaves rather than traversing a coarse cell's entire fine grid.
-            if (p.lod > 0 && group.valid) {
-                for (const auto& node : tree_.nodes())
-                    if (node.isPrimitive && boundsOverlap(tree_.influenceBounds(node.uuid), query))
-                        return true;
+            if (!spatial_.isBuilt() || (p.lod > 0 && group.valid)) {
+                if (tree_.hasCanvasLayer()) return true;
+                for (const auto& node : tree_.nodes()) {
+                    if (!spatial_.isBuilt() && node.isPrimitive && !node.profileOnly && !node.sweep)
+                        return true; // preserve the conservative fallback for nested smooth joins
+                    if (!node.isPrimitive || !boundsOverlap(tree_.influenceBounds(node.uuid),query)) continue;
+                    if (!node.sweep || node.sweep->intersects(
+                            mapBox(tree_.globalTransform(node.uuid)->worldToObject,query),node.sweepBand)) return true;
+                }
             }
         }
         for (auto& layer : layers_)
@@ -227,7 +231,7 @@ namespace dxcompute {
 
     void Density::rebuildIndex() {
         // The shared CSR index uses one offset per fine cell. Bound rebuild work
-        // on the editor thread. Larger grids keep the conservative hull oracle.
+        // on the editor thread. Larger grids query the leaves and spline BVHs.
         constexpr size_t maxCells = 128u * 20 * 128;
         const auto cells = size_t(config_.gridX) * config_.gridY * config_.gridZ;
         if (!live_.isEmpty() && cells <= maxCells)
@@ -258,7 +262,8 @@ namespace dxcompute {
         createPipeline(device);
     }
 
-    WorldBounds Density::refresh(const entt::registry& scene) {
+    WorldBounds Density::refresh(const entt::registry& scene, std::vector<WorldBounds>* regions) {
+        if (regions) regions->clear();
         const auto settings = core::SceneSerializer::voxelSettingsOf(scene);
         const auto reject = [this](const std::string& reason) {
             if (reason != lastError_) LOG_WARN("[DX12] Keeping the last valid CSG scene. {}", reason);
@@ -304,6 +309,8 @@ namespace dxcompute {
         const auto dirty = maskChanged ? WorldBounds{config_.worldMin, config_.worldMax}
                          : resized || changed ? boundsHull(oldBounds, bounds_)
                                               : tree_.dirtyWorldBox();
+        if (regions && !maskChanged && !resized && !changed)
+            *regions=tree_.dirtyRects();
         tree_.clearDirty();
         rebuildIndex();
         return dirty;

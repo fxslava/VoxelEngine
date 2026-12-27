@@ -163,7 +163,8 @@ void VirtualGeometryManager::invalidateMesh() {
 }
 
 void VirtualGeometryManager::refresh(const entt::registry& registry) {
-    const auto dirty = source_.refresh(registry);
+    std::vector<compute::svo::WorldBounds> regions;
+    const auto dirty = source_.refresh(registry,&regions);
     const auto& a = packet.world;
     const auto& b = source_.config();
     const auto equal = [](DirectX::XMFLOAT3 u, DirectX::XMFLOAT3 v) {
@@ -182,7 +183,7 @@ void VirtualGeometryManager::refresh(const entt::registry& registry) {
     // Start the new mesh generation with an empty ledger. No survivor can
     // reference a slice of the old pair. Queue and frame fences keep running.
     if (reset || reconfigure) invalidateMesh();
-    residency_.invalidate(b, dirty, reset || reconfigure);
+    residency_.invalidate(b, dirty, reset || reconfigure, regions);
     vista_.invalidate(); // also re-test occupied pages while the camera is still
 }
 

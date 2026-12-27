@@ -49,7 +49,10 @@ namespace dxcompute {
         static constexpr unsigned MaxPrimitives = 32, MaxNodes = 128;
         static std::string unsupportedReason(const entt::registry& scene);
         void initialize(ID3D12Device* device, const entt::registry& scene);
-        compute::svo::WorldBounds refresh(const entt::registry& scene);
+        // The hull is a broad phase only. Render residency can also request
+        // the contributing boxes to preserve slots between disjoint edits.
+        compute::svo::WorldBounds refresh(const entt::registry& scene,
+                                         std::vector<compute::svo::WorldBounds>* regions=nullptr);
 
         void setProvider(compute::svo::VoxelDataProvider* p) { edits_ = p; resetStreaming(); }
         void setBakeTree(const compute::svo::CsgTree& tree) { tree_ = tree; }

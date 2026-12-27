@@ -2,6 +2,7 @@
 
 #include "compute/svo/csgTree.h"
 #include "compute/svo/csgCompiler.h"
+#include "compute/svo/csgSpatialIndex.h"
 #include "compute/svo/splineSweep.h"
 #include "scene/sceneSerializer.h"
 
@@ -1523,6 +1524,34 @@ TEST(CsgSpline, RejectsIndirectAndDirectCyclesAndRecoversAfterRetargeting) {
     world.splineOf(b).profileUuid = 0;
     world.rebuild(tree);
     EXPECT_FALSE(tree.find(b)->shape.valid);
+}
+
+TEST(CsgSpline, ChordIndexOmitsEmptyInteriorAndDefinitionAcrossCascades) {
+    using namespace compute::svo;
+    TreeFixture world;
+    core::VoxelSplineComponent path;
+    path.smooth=false;
+    path.points={{{0,0,0}},{{32,0,0}},{{192,0,0}},{{192,0,192}},{{0,0,192}}};
+    const auto group=world.addGroup();
+    const auto id=world.addSpline(path);
+    world.nodeOf(id).parentGroup=group;
+    world.transformOf(group).position={16,16,16};
+    const auto def=world.addSphere(12,{112,16,112});
+    world.nodeOf(def).profileOnly=true;
+    CsgTree tree;
+    world.rebuild(tree,1);
+    CsgSpatialIndex index;
+    const SvoWorldConfig config{{0,0,0},{256,256,256},8,8,8};
+    index.build(tree,config,{},0);
+    EXPECT_EQ(index.stats().leaves,1u);
+    EXPECT_FALSE(index.mayHoldGeometry(0,3*8+3));
+    EXPECT_FALSE(index.mayHoldGeometry(WorldBounds{{108,12,108},{116,20,116}}));
+    EXPECT_EQ(index.primitivesInChunk(1).count,1u); // two overlapping chords
+    for (uint32_t lod=0;lod<SVO_MAX_LODS;++lod) {
+        const auto unit=coarseGroupOf(6,0,4,lod,8,8,8);
+        ASSERT_TRUE(unit.valid);
+        EXPECT_TRUE(index.mayHoldGeometry(lod,unit.index));
+    }
 }
 
 TEST(CsgSpline, SceneRoundTripPreservesProfileLinksFramesAndPointAttributes) {

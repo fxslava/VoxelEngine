@@ -1,6 +1,6 @@
 # CUDA cache ownership and replay
 
-[Baseline inventory](cuda-residency-audit.md) · [Host replay](../../tests/residency_replay.md)
+[Physical validation](cuda-physical-validation.md) · [Baseline inventory](cuda-residency-audit.md) · [Host replay](../../tests/residency_replay.md)
 
 ## Why repair the physical cache
 

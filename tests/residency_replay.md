@@ -102,3 +102,23 @@ in the editor and assumed absent in the queue model. Publication or completion
 times, real device allocation, compaction, delayed feedback arrival and image
 quality require independent editor traces. The 1,000 stationary fixture frames
 verify absence of queue churn in a fixed three-key workload only.
+
+## Concurrent preview publication
+
+Use the decision stream from startup. The importer takes dirty membership
+for demanded pages from phase one's dirtyNeed rows and preserves the later
+replayDirty census in laterDirty when those observations disagree. A preview
+can publish in between. In one 311-decision ridge trace, update 213 began
+with no dirty queue, then the late census exposed 116 dirty owners. Treating
+them as eligible one update early changed the reconstructed batch and queue
+history. The phase-one import reproduced all recorded CUDA batches.
+
+The independent DX refresh oracle additionally models the existing hidden
+child service for a newly seeded DX ledger. Near a focus it can reserve up
+to a quarter slice for children of selected parents. The replay still records
+the first difference against the common oracle and returns nonzero on any
+policy disagreement. verifiedHandoff counts only differing DX decisions for
+which all fields agree with the separate model. This distinguishes a known
+6.1.1 backend scheduling difference from an unexplained ordering error.
+A zero firstCaptureMismatch concerns the CUDA input recording alone. Use
+the Vista priority tests and audit on 6.2, which owns the new ordering.

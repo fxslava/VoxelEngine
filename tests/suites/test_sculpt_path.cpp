@@ -92,6 +92,47 @@ TEST_F(SculptPath, ProjectionRemainsLockedAcrossSurfaceRevisionAndGap) {
     }
 }
 
+TEST_F(SculptPath, PendingAveragingProbeCannotLockAPartialFrame) {
+    // The center hits within the low X page. One ring probe crosses
+    // into the high page, which is not yet available.
+    auto terrain=sample;
+    bool cold=true;
+    sample=[&](VoxelChunkKey k,uint8_t* out) {
+        if(cold && k.x>0) return false;
+        return terrain(k,out);
+    };
+    path.brush.projection.ellipsoid=true;
+    path.brush.projection.alignment=BrushAlignment::Averaged;
+    ASSERT_TRUE(pick(-1.5f));
+    EXPECT_TRUE(path.stroke.dabs.empty());
+    EXPECT_EQ(path.totalDabs,0);
+    cold=false;
+    slope=true;
+    ASSERT_TRUE(pick(6));
+    ASSERT_EQ(path.stroke.dabs.size(),1);
+    EXPECT_GT(std::abs(tip.normal.x),.5f);
+}
+
+TEST_F(SculptPath, ThinWallOpeningDoesNotPaintABridgeToTheBackWall) {
+    sample=[](VoxelChunkKey k,uint8_t* out) {
+        for(int i=0;i<32768;++i) {
+            const int x=k.x*32+i%32-32, z=k.z*32+i/32%32-32;
+            out[i]=((x==0 && std::abs(z)>2) || x>=9) ? 254 : 0;
+        }
+        return true;
+    };
+    auto through=[&](float z) {
+        return path.extend({{-20,.1f,z},{1,0,0},64,false,false,0,0,.02f},tip,true);
+    };
+    ASSERT_TRUE(through(-6));
+    ASSERT_NEAR(tip.point.x,-.5f,.01f);
+    ASSERT_TRUE(through(0));
+    EXPECT_TRUE(path.stroke.dabs.empty());
+    ASSERT_TRUE(through(.5f));
+    ASSERT_EQ(path.stroke.dabs.size(),1);
+    EXPECT_NEAR(path.stroke.dabs.front().center.x,8.5f,.01f);
+}
+
 TEST_F(SculptPath, SphereUsesLiveHitsWithoutNormals) {
     ASSERT_TRUE(pick(6));
     const auto first=tip.point.y;

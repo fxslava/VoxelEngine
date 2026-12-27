@@ -1435,10 +1435,21 @@ namespace compute::svo {
         if (!inGrid((int32_t)cx, (int32_t)cy, (int32_t)cz)) return;
 
         const auto key = makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, lod);
-        // Request a coarser floor for a lost camera dependency. In adaptive mode
-        // this also requires membership in the Vista partition.
-        if (m_vistaEnabled && m_hasViewer && m_neededSeen.count(key) &&
-            (!adaptiveTraversal() || m_vista.holdsUnit(lod,cx,cy,cz))) {
+        // A camera root can also depend on a hidden ancestor inside the
+        // finer cascade cutout. Losing it to the governor leaves the same
+        // sibling group incomplete, even though holdsUnit excludes it.
+        const auto cameraDependency = [&] {
+            if (!adaptiveTraversal() || m_vista.holdsUnit(lod,cx,cy,cz)) return true;
+            if (!lod) return false;
+            for (const auto& c : m_vista.needed()) {
+                const auto k = c.key;
+                if (pageKeyLod(k) < lod && (pageKeyX(k) >> lod) == (cx >> lod) &&
+                    (pageKeyY(k) >> lod) == (cy >> lod) && (pageKeyZ(k) >> lod) == (cz >> lod))
+                    return true;
+            }
+            return false;
+        };
+        if (m_vistaEnabled && m_hasViewer && m_neededSeen.count(key) && cameraDependency()) {
             for (uint32_t next = lod+1; next < SVO_MAX_LODS; ++next) {
                 if (!bakeableAt(next) || !coarseAt(next)) continue;
                 m_pendingMinimum = std::max(m_pendingMinimum, next);

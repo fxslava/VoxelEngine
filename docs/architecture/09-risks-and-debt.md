@@ -1,5 +1,14 @@
 # 09 — Architectural risks, technical debt, performance
 
+## Wave 7 development checkpoint (0.7.0)
+
+The MountainCaves evaluation covers specific routes on CUDA and DX12. The following work remains open.
+
+- Qualify mixed-LOD physical seams with bidirectional capsule and sphere crossings during page replacement.
+- Verify live sculpting collider updates, including added rock, removed support, stale jobs and sleeping bodies.
+- Integrate terrain contacts into general Play mode. Active CUDA Play bodies currently contribute demand while the capsule and test sphere use a dedicated collision world.
+- Measure CUDA return-flight refinement latency independently of collision residency. See the observations below.
+
 ## Wave 7 renderer observations
 
 - After a flight long enough to evict fine levels, CUDA reportedly took tens of seconds to refine on return. Previous detail appeared to linger. DX12 recovered smoothly at approximately 150–300 m/s. CUDA correctly reopened the edited mountain cave scene. These are manual observations. Trace the same returning keys from feedback through admission, bake, publication and first rendered detail on both backends. Record queue priorities, stale feedback, free slots, eligible victims, evictions and handoff before assigning a cause.

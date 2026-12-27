@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(DX12App VERSION 0.6.3 LANGUAGES CXX)
+project(DX12App VERSION 0.7.0 LANGUAGES CXX)
 
 # Keep nvcc and all Toolkit imports outside the native D3D12 application.
 # Explicit ON requires a working Toolkit; AUTO also supports a fresh Windows SDK install.

@@ -1,4 +1,5 @@
 ﻿#include "renderer/passes/indirectVoxelPass.h"
+#include "renderer/passes/rasterLodTrace.h"
 #include "renderer/vertex.h"
 #include "iRenderPipeline.h"
 #include "core/renderContracts.h"
@@ -27,9 +28,12 @@ namespace renderer {
             { "TANGENT",  0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 48, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 }
         };
 
+        std::vector<rhi::ShaderMacro> meshDefines;
+        if (rasterLodPath()) meshDefines.push_back({L"ISOLITH_RASTER_LOD", L"1"});
+
         shellMeshPSO = pManager->getGraphicsPSO("VoxelShellMeshPSO",
             { shaderPath, L"VSMainMesh", L"vs_6_2", {} },
-            { shaderPath, L"PSMainMesh", L"ps_6_2", {} },
+            { shaderPath, L"PSMainMesh", L"ps_6_2", meshDefines },
             meshInputLayout,
             { DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R16G16_FLOAT },
             device->getDepthFormat()
@@ -72,7 +76,7 @@ namespace renderer {
 
         shellMeshWireframePSO = pManager->getGraphicsPSO("VoxelShellMeshWireframePSO",
             { shaderPath, L"VSMainMesh", L"vs_6_2", {} },
-            { shaderPath, L"PSMainMesh", L"ps_6_2", {} },
+            { shaderPath, L"PSMainMesh", L"ps_6_2", meshDefines },
             meshInputLayout,
             gbufferFormats,
             device->getDepthFormat(),
@@ -81,7 +85,7 @@ namespace renderer {
 
         shellMeshSolidPSO = pManager->getGraphicsPSO("VoxelShellMeshSolidPSO",
             { shaderPath, L"VSMainMesh",      L"vs_6_2", {} },
-            { shaderPath, L"PSMainMeshSolid", L"ps_6_2", {} },
+            { shaderPath, L"PSMainMeshSolid", L"ps_6_2", meshDefines },
             meshInputLayout,
             gbufferFormats,
             device->getDepthFormat()
@@ -89,7 +93,7 @@ namespace renderer {
 
         shellMeshSolidWireframePSO = pManager->getGraphicsPSO("VoxelShellMeshSolidWireframePSO",
             { shaderPath, L"VSMainMesh",      L"vs_6_2", {} },
-            { shaderPath, L"PSMainMeshSolid", L"ps_6_2", {} },
+            { shaderPath, L"PSMainMeshSolid", L"ps_6_2", meshDefines },
             meshInputLayout,
             gbufferFormats,
             device->getDepthFormat(),
@@ -101,7 +105,7 @@ namespace renderer {
 
         shellMeshCoarseFadePSO = pManager->getGraphicsPSO("VoxelShellMeshCoarseFadePSO",
             { shaderPath, L"VSMainMesh", L"vs_6_2", {} },
-            { shaderPath, L"PSMainMesh", L"ps_6_2", {} },
+            { shaderPath, L"PSMainMesh", L"ps_6_2", meshDefines },
             meshInputLayout,
             gbufferFormats,
             device->getDepthFormat(),
@@ -114,7 +118,7 @@ namespace renderer {
 
         shellMeshCoarseFadeWireframePSO = pManager->getGraphicsPSO("VoxelShellMeshCoarseFadeWireframePSO",
             { shaderPath, L"VSMainMesh", L"vs_6_2", {} },
-            { shaderPath, L"PSMainMesh", L"ps_6_2", {} },
+            { shaderPath, L"PSMainMesh", L"ps_6_2", meshDefines },
             meshInputLayout,
             gbufferFormats,
             device->getDepthFormat(),
@@ -395,6 +399,7 @@ namespace renderer {
                         cmdList.getGraphicsCommandList()->IASetIndexBuffer(&ibView);
 
                         PushConstants smoothConstants = {};
+                        if (rasterLodPath()) smoothConstants.extraData = (lod & 15u) << 4;
                         cmdList.pushGraphicsConstants(smoothConstants);
 
                         cmdList.getGraphicsCommandList()->DrawIndexedInstanced(voxelManager->getSmoothMeshIndexCount(lod), 1, 0, 0, 0);

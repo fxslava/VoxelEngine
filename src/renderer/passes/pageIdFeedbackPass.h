@@ -1,6 +1,7 @@
 #pragma once
 
 #include "renderer/passes/iRenderPass.h"
+#include "renderer/passes/rasterLodTrace.h"
 #include "rhi/pipeline/pipelineManager.h"
 #include "rhi/resources/gpuResource.h"
 #ifdef VOXEL_DX12_ONLY
@@ -35,12 +36,15 @@ namespace renderer {
 
         void drainReadback(uint32_t index);
 
-        // Tool A's source. The dedup pass compacts the tile grid into a unique list and
-        // throws the addresses away, so the per-tile buffer -- the only thing that still
-        // knows WHICH PIXEL asked for a page -- has to be copied off before that.
+        // Preserve the spatial tile grid for picking. When tracing, the suffix
+        // stores the packed raster plane separately from the feedback prefix.
         bool ensureTileReadback(graphicsDevice* device, uint32_t frameCount, uint32_t tiles);
 
-        void drainTileReadback(uint32_t index);
+        void drainTileReadback(uint32_t index, bool current);
+
+        RasterLodTrace rasterTrace;
+        std::vector<RasterLodTrace::Source> rasterSources;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> rasterPso;
 
         std::vector<std::unique_ptr<rhi::gpuBuffer>> tileRing;
         std::vector<bool>     tilePrimed;

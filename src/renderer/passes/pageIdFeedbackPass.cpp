@@ -1,4 +1,5 @@
 #include "renderer/passes/pageIdFeedbackPass.h"
+#include "renderer/passes/iRenderPipeline.h"
 
 #include "core/logger.h"
 #include "core/pageIdFeedback.h"
@@ -25,6 +26,12 @@ namespace renderer {
         pso           = pManager->getComputePSO("PageIdFeedbackPSO",      { path, L"CSMain",       L"cs_6_2", {} });
         dedupClearPso = pManager->getComputePSO("PageIdDedupClearPSO",    { path, L"CSDedupClear", L"cs_6_2", {} });
         dedupPso      = pManager->getComputePSO("PageIdDedupPSO",         { path, L"CSDedup",      L"cs_6_2", {} });
+
+        if (rasterLodPath()) {
+            if (!rasterTrace.open())
+                LOG_ERROR("[RasterLOD] Failed to open trace {}", rasterLodPath());
+            rasterPso = pManager->getComputePSO("RasterLodTracePSO", {path, L"CSRastLod", L"cs_6_2", {}});
+        }
 
         LOG_INFO("PageIdFeedbackPass initialized ({}x{} downsample, deduplicated to at most {} "
                  "unique (chunk, LOD) requests per frame).",
@@ -82,6 +89,7 @@ namespace renderer {
         tileRingW.assign(frameCount, 0);
         tileRingH.assign(frameCount, 0);
         tileRing.resize(frameCount);
+        if (rasterPso) rasterSources.resize(frameCount);
         tileCapacity = tiles;
 
         const size_t bytes = static_cast<size_t>(tiles) * sizeof(uint32_t);
@@ -101,7 +109,7 @@ namespace renderer {
         return true;
     }
 
-    void PageIdFeedbackPass::drainTileReadback(uint32_t index) {
+    void PageIdFeedbackPass::drainTileReadback(uint32_t index, bool current) {
         if (index >= tileRing.size() || !tilePrimed[index]) return;
 
         const uint32_t tilesX = tileRingX[index];
@@ -109,16 +117,23 @@ namespace renderer {
         const uint32_t tiles  = tilesX * tilesY;
         if (tiles == 0) return;
 
-        const size_t bytes = static_cast<size_t>(tiles) * sizeof(uint32_t);
+        const size_t words = tiles + (rasterPso ? size_t(tilesX) * tileRingH[index] : 0u);
+        const size_t bytes = words * sizeof(uint32_t);
         const uint32_t* mapped = static_cast<const uint32_t*>(tileRing[index]->mapForRead(bytes));
         if (!mapped) return;
 
-        scratchTiles.assign(mapped, mapped + tiles);
+        if (rasterPso) rasterTrace.record(rasterSources[index], mapped + tiles);
+#ifndef VOXEL_DX12_ONLY
+        if (current) scratchTiles.assign(mapped, mapped + tiles);
+#else
+        (void)current;
+#endif
         tileRing[index]->unmapAfterRead();
 
 #ifndef VOXEL_DX12_ONLY
-        voxelManager->submitPageIdTiles(scratchTiles.data(), tilesX, tilesY, kTileSize,
-                                       tileRingW[index], tileRingH[index]);
+        if (current)
+            voxelManager->submitPageIdTiles(scratchTiles.data(), tilesX, tilesY, kTileSize,
+                                            tileRingW[index], tileRingH[index]);
 #endif
     }
 
@@ -188,10 +203,14 @@ namespace renderer {
         // Never import a delayed read from a retired grid or camera cut.
         const bool current = epochs[slot] == voxelManager->feedbackEpoch();
         if (current) drainReadback(slot);
-#ifndef VOXEL_DX12_ONLY
-        const bool tileReadbackLive = ensureTileReadback(ctx.device, frameCount, tiles);
-        if (tileReadbackLive && current) drainTileReadback(slot);
+        const uint32_t words = tiles + (rasterPso ? tilesX * ctx.renderHeight : 0u);
+#ifdef VOXEL_DX12_ONLY
+        const bool captureTiles = rasterPso.Get() != nullptr;
+#else
+        const bool captureTiles = true;
 #endif
+        if (captureTiles && ensureTileReadback(ctx.device, frameCount, words) && (current || rasterPso))
+            drainTileReadback(slot, current);
 
         struct FeedbackData {
             rgResourceHandle worldPos;
@@ -204,7 +223,7 @@ namespace renderer {
             [&](rgBuilder& builder, FeedbackData& data) {
                 data.worldPos = builder.getTexture("GBuffer_WorldPos");
 
-                bufferDesc desc = bufferDesc::structured(tiles, sizeof(uint32_t),  true);
+                bufferDesc desc = bufferDesc::structured(words, sizeof(uint32_t),  true);
                 data.pageIds = builder.createBuffer("PageIdFeedback", desc);
 
                 data.hashTable = builder.createBuffer("PageIdDedupTable",
@@ -217,7 +236,7 @@ namespace renderer {
                 builder.writeCompute(data.hashTable);
                 builder.writeCompute(data.unique);
             },
-            [this, ctx, tilesX, tilesY, tiles, slot](const FeedbackData& data,
+            [this, ctx, tilesX, tilesY, tiles, words, slot](const FeedbackData& data,
                                                      rgExecutionContext& rgCtx,
                                                      d3d12CommandList& cmdList) {
                 cmdList.setPipelineState(pso.Get());
@@ -260,6 +279,17 @@ namespace renderer {
                     0, sizeof(PushConstants) / 4, &constants, 0);
 
                 cmdList.dispatch((tilesX + 7) / 8, (tilesY + 7) / 8, 1);
+
+                if (rasterPso) {
+                    // Independent, disjoint writes. The existing UAV barrier below
+                    // orders both dispatches before deduplication and readback.
+                    constants.materialId = tiles;
+                    constants.extraData = ctx.renderWidth | (ctx.renderHeight << 16);
+                    cmdList.setPipelineState(rasterPso.Get());
+                    cmdList.getGraphicsCommandList()->SetComputeRoot32BitConstants(
+                        0, sizeof(PushConstants) / 4, &constants, 0);
+                    cmdList.dispatch((tilesX + 7) / 8, (ctx.renderHeight + 7) / 8, 1);
+                }
 
                 gpuResource* hashRes   = rgCtx.getResource(data.hashTable);
                 gpuResource* uniqueRes = rgCtx.getResource(data.unique);
@@ -317,9 +347,7 @@ namespace renderer {
                 ringPrimed[slot] = true;
                 epochs[slot] = voxelManager->feedbackEpoch();
 
-                // Tool A. Taken after the dedup has run, so the tile grid copied here is
-                // the same one the frame's unique list was compacted from.
-                if (slot < tileRing.size() && tileCapacity >= tiles) {
+                if (slot < tileRing.size() && tileCapacity >= words) {
                     D3D12_RESOURCE_BARRIER tileToCopy = toCopy;
                     tileToCopy.Transition.pResource   = tileRes->getNative();
                     tileToCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -329,11 +357,22 @@ namespace renderer {
                     cmdList.getGraphicsCommandList()->CopyBufferRegion(
                         tileRing[slot]->getNative(), 0,
                         tileRes->getNative(), 0,
-                        static_cast<UINT64>(tiles) * sizeof(uint32_t));
+                        static_cast<UINT64>(words) * sizeof(uint32_t));
 
                     std::swap(tileToCopy.Transition.StateBefore, tileToCopy.Transition.StateAfter);
                     cmdList.getGraphicsCommandList()->ResourceBarrier(1, &tileToCopy);
 
+                    if (rasterPso) {
+                        auto& source = rasterSources[slot];
+                        source.frame = ctx.absoluteFrameCount;
+                        source.epoch = epochs[slot];
+                        source.width = ctx.renderWidth;
+                        source.height = ctx.renderHeight;
+                        source.phase = g_taaEnabled.asBool() ? uint32_t(source.frame % 16) : 16u;
+                        static_assert(sizeof(ctx.viewMatrix) == 16 * sizeof(float));
+                        std::memcpy(source.camera.data(), &ctx.viewMatrix, sizeof(ctx.viewMatrix));
+                        std::memcpy(source.camera.data()+16, &ctx.projMatrix, sizeof(ctx.projMatrix));
+                    }
                     tilePrimed[slot] = true;
                     tileRingX[slot]  = tilesX;
                     tileRingY[slot]  = tilesY;
@@ -346,6 +385,8 @@ namespace renderer {
 
     void PageIdFeedbackPass::destroy() {
         pso.Reset();
+        rasterPso.Reset();
+        rasterSources.clear();
         dedupClearPso.Reset();
         dedupPso.Reset();
         readbackRing.clear();

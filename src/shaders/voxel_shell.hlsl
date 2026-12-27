@@ -187,6 +187,11 @@ GBufferOutput ShadeVoxelSurface(VSOutput input) {
     output.EmissiveAO = float4(0.0f, 0.0f, 0.0f, 1.0f);
 
     output.WorldPos = float4(input.worldPos, 2.0f);
+#ifdef ISOLITH_RASTER_LOD
+    // Draw constants carry the submitted cascade. A surviving fragment keeps
+    // the same terrain classification (>1.5) and unchanged world coordinates.
+    output.WorldPos.w += float(1u + ((extraData >> 4) & 15u)) / 16.0f;
+#endif
 
     output.Velocity = CalculateVelocity(input.currPos, input.prevPos);
 

@@ -116,7 +116,10 @@ namespace renderer {
         uint32_t cells, pages, atlas, jobs;
         float spacing, history, indirectScale;
         uint32_t useProbes;
+        DirectX::XMFLOAT4 cine[24];
     };
+
+    static_assert(offsetof(LightingData, cine)==512, "Cinematic shader constants drifted");
 
     struct alignas(256) MaterialData {
         DirectX::XMFLOAT4 albedoColor;

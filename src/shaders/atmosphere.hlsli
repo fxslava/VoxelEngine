@@ -117,7 +117,7 @@ float3 throughAir(float3 color,float3 dir,float range,float2 uv,bool background)
         float random = frac(52.982*frac(dot(pixel,float2(.06711056,.00583715))));
         float offset = cine[3].z>0 ? frac(random+cine[3].w*.618034) : .3+.4*random;
         float eye = 0;
-        [branch] if(useProbes) eye = skyExposure(cameraPos.xyz);
+        [branch] if(volume.w>0) eye = skyExposure(cameraPos.xyz);
         [loop] for(uint i=0;i<count;++i) {
             float t0 = float(i)/count, t1 = float(i+1)/count;
             float ds = path*(t1*t1-t0*t0);
@@ -131,7 +131,7 @@ float3 throughAir(float3 color,float3 dir,float range,float2 uv,bool background)
             // on the camera column. Missing data cannot admit a full beam.
             float open = 0;
             float blend = 1;
-            [branch] if(useProbes) {
+            [branch] if(volume.w>0) {
                 float2 edge = abs((p.xz-cameraPos.xz)/volume.w);
                 blend = smoothstep(97,126,max(edge.x,edge.y));
                 if(blend<1) open = skyExposure(p);
@@ -139,7 +139,7 @@ float3 throughAir(float3 color,float3 dir,float range,float2 uv,bool background)
             // With GI unavailable a measured lit CSM segment can still
             // supply weak diffuse fill. Path length is never evidence.
             float sun = 0;
-            [branch] if(shafts || (!useProbes && cascadeCount>0))
+            [branch] if(shafts || (volume.w<=0 && cascadeCount>0))
                 sun = shaftVisibility(p,t,open);
             float ambient = lerp(open,max(.78*eye,.42*sun),blend);
             float3 fogLight = cine[12].rgb*(skyLight*ambient+beam*sun);

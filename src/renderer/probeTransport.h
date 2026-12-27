@@ -146,6 +146,8 @@ public:
         auto mix=[&](float v){U u; std::memcpy(&u,&v,4); key=(key^u)*1099511628211ULL;};
         for(auto v:s.sunRGB())mix(v);
         for(auto v:s.skyColor)mix(v);
+        mix(float(s.cine.atmosphere));
+        if(s.cine.atmosphere) for(auto v:{s.cine.rayleigh,s.cine.mie,s.cine.absorption}) mix(v);
         for(auto v:gLightingFixture)mix(v);
         for(float v:{s.azimuth,s.elevation,s.sunIntensity,s.skyIntensity,s.shadowDistance,
                      float(s.shadows),float(s.pcf),float(s.resolution),float(s.cascades),s.normalBias,s.depthBias})mix(v);
@@ -159,10 +161,14 @@ public:
         stats.convergenceMs=scheduler.convergenceMs;
         if(!stats.updates) {
             stats.classifiedActive=stats.classifiedInvalid=0;
-            return;
+            // Above the probe domain the vertical column projection can
+            // still see terrain. Keep that evidence for sky and fog only.
+            const auto& c=s.cine;
+            if(!(c.atmosphere||c.mist||c.heightFog||c.localFog||c.volumetric||c.diagnostic==5||c.diagnostic==6)) return;
+        } else {
+            f.table.upload(scheduler.table.data(),sizeof(scheduler.table));
+            f.jobs.upload(scheduler.updates.data(),stats.updates*sizeof(ProbeUpdate));
         }
-        f.table.upload(scheduler.table.data(),sizeof(scheduler.table));
-        f.jobs.upload(scheduler.updates.data(),stats.updates*sizeof(ProbeUpdate));
         d.cells=cells->uav.index;
         cmd.transitionBarrier(&cells->data,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         cmd.setComputeRootSignature(signature);
@@ -183,11 +189,12 @@ public:
         cmd.transitionBarrier(&cells->data,D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
     }
     void integrate(const RenderContext& ctx,rhi::d3d12CommandList& cmd,LightingData& d,const LightingData& capture) {
-        if(!gLightingSettings.gi || scheduler.updates.empty()) return;
+        if(!gLightingSettings.gi || (scheduler.updates.empty() && d.cine[20].y==0)) return;
         auto& f=*ring[ctx.frameIndex];
         d.spacing=capture.spacing;
         d.volume=capture.volume;
         d.cells=cells->srv.index;
+        if(scheduler.updates.empty()) return;
         d.pages=f.table.srv.index;
         d.jobs=f.jobs.srv.index;
         d.atlas=atlas->uav.index;

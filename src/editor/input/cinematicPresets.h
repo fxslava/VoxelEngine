@@ -54,30 +54,31 @@ namespace editor::lighting {
         switch (id) {
         case 1:
             sun(35, 48, 4, 5900, .48f);
-            c.aoStrength = .55f;
+            c.aoStrength = .65f;
             c.bloomStrength = .018f;
             c.haze = .12f;
             break;
         case 2:
-            sun(50, 55, 5, 6000, .37f);
+            sun(310, 55, 5, 6000, .37f);
             c.mie = .46f;
             c.haze = .38f;
             c.bloomStrength = .042f;
             break;
         case 3:
-            sun(133, 13, 6, 4050, .39f);
+            sun(244, 17, 6, 4050, .39f);
             c.heightFog = c.volumetric = true;
             c.fogDensity = .00024f;
             c.anisotropy = .65f;
             break;
         case 4:
-            sun(68, 9, 6, 4800, .50f);
+            sun(68, 7, 6, 4800, .33f);
             c.heightFog = c.mist = c.volumetric = true;
-            c.mistBase = 455;
-            c.mistDensity = .015f;
+            c.aoRadius = 9;
+            c.mistBase = 448;
+            c.mistDensity = .009f;
             c.mistFalloff = .052f;
             c.fogBase = 420;
-            c.fogDensity = .00058f;
+            c.fogDensity = .00039f;
             c.fogFalloff = .008f;
             c.noiseStrength = .48f;
             c.noiseScale = 76;
@@ -118,13 +119,14 @@ namespace editor::lighting {
             c.maxEV = 2.5f;
             break;
         case 9:
-            sun(58, 18, 5, 5150, .38f);
+            sun(61, 16, 5.2f, 4950, .44f);
             c.heightFog = c.mist = c.volumetric = true;
-            c.mistBase = 12;
-            c.mistDensity = .006f;
+            c.aoRadius = 6;
+            c.mistBase = -8;
+            c.mistDensity = .003f;
             c.mistFalloff = .032f;
             c.fogBase = 25;
-            c.fogDensity = .00032f;
+            c.fogDensity = .00022f;
             c.fogFalloff = .005f;
             break;
         }

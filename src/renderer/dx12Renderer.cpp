@@ -89,7 +89,7 @@ namespace renderer {
         uint32_t frameCount = settings.frameCount;
         DX_CHECK(dynamicBuffers.initialize(device.getAllocator(), frameCount, 1024 * 1024) ? S_OK : E_FAIL);
 
-        constexpr uint32_t kRtvsPerFrame = 8;
+        constexpr uint32_t kRtvsPerFrame = 36; // Includes AO, exposure tiles and both bloom chains
         const uint32_t rtvCount = frameCount + renderTargetManager::suggestedRtvBudget(kRtvsPerFrame);
         rtvHeap.initialize(device.getNativeDevice(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, rtvCount, false);
         renderTargets.resize(frameCount);

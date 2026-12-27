@@ -657,10 +657,13 @@ namespace editor {
         if (runOptions.headlessCameraSet) {
             const float dx=runOptions.sculptTravel
                 ? 6.f * route::easeInOut((float(frameIndex)-float(runOptions.sculptStart))/109.f) : 0.f;
+            // Validation-only rapid head turns. Keep the editor controller unchanged.
+            static const bool stress=std::getenv("ISOLITH_CINE_RESIZE_TEST")!=nullptr;
+            float yaw=stress && frameIndex>=65 && frameIndex<85 ? (frameIndex-65)*.31f : 0.f;
             camera.setPose(DirectX::XMFLOAT3{ runOptions.headlessEye[0]+dx,
                                               runOptions.headlessEye[1],
                                               runOptions.headlessEye[2] },
-                           0.0f, runOptions.headlessPitch, runOptions.headlessPivot);
+                           yaw, runOptions.headlessPitch, runOptions.headlessPivot);
             return true;
         }
 
@@ -2089,6 +2092,14 @@ namespace editor {
             if (runOptions.headless) {
                 viewportWidth  = runOptions.headlessWidth;
                 viewportHeight = runOptions.headlessHeight;
+                static const bool stress=std::getenv("ISOLITH_CINE_RESIZE_TEST")!=nullptr;
+                if(stress && frameCount>=35 && frameCount<120) {
+                    bool large=frameCount>=76;
+                    viewportWidth=large ? 1365 : 713;
+                    viewportHeight=large ? 767 : 401;
+                }
+                if(stress && (frameCount==35 || frameCount==76 || frameCount==120))
+                    LOG_INFO("[CineResize] {} x {}",viewportWidth,viewportHeight);
                 viewportResized = renderer.getSceneWidth()  != viewportWidth
                                || renderer.getSceneHeight() != viewportHeight;
             }

@@ -2,6 +2,7 @@
 #include "renderer/passes/iRenderPass.h"
 #include "rhi/pipeline/pipelineManager.h"
 #include "scene/components.h"
+#include "core/lightingSettings.h"
 
 namespace renderer {
     class ComputeTessellationPass : public iRenderPass {
@@ -20,14 +21,24 @@ namespace renderer {
     private:
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
         ID3D12RootSignature* globalRootSignature = nullptr;
-        rhi::bindlessIndex pointLightsSrv;
+        rhi::bindlessRegistry* registry = nullptr;
+        std::vector<rhi::bindlessIndex> pointLightsByFrame;
         std::shared_ptr<MaterialPass> terrain;
+        std::shared_ptr<class CinematicEffects> effects;
+        std::shared_ptr<class ExposureMeter> meter;
     public:
         std::shared_ptr<class TerrainLighting> lighting;
         LightingPass() : iRenderPass("LightingPass") {}
         void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) override;
         void addToGraph(renderGraph& graph, const RenderContext& ctx) override;
-        void destroy() override { pso.Reset(); terrain.reset(); }
+        void destroy() override {
+            for(auto srv:pointLightsByFrame) registry->free(srv);
+            pointLightsByFrame.clear();
+            pso.Reset();
+            terrain.reset();
+            effects.reset();
+            meter.reset();
+        }
 
         bool isEnabled(const RenderContext& ctx) const override;
     };
@@ -51,6 +62,10 @@ namespace renderer {
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
         ID3D12RootSignature* globalRootSignature = nullptr;
     public:
+        uint64_t lastFrame = UINT64_MAX;
+        uint32_t width = 0, height = 0, lastSlot = 0, scene = 0, geometry = 0;
+        LightingSettings previous{};
+        CameraLightSettings previousLamp{};
         TAAPass() : iRenderPass("TAAPass") {}
         void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) override;
         void addToGraph(renderGraph& graph, const RenderContext& ctx) override;

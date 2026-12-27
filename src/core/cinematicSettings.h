@@ -29,7 +29,7 @@ struct CinematicSettings {
 // Editor preference only. Never put this in the scene registry.
 struct CameraLightSettings {
     int mode = 0; // Off, fill, flashlight, automatic
-    float intensity = .7f, temperature = 4900, radius = 15, attenuation = 2;
+    float intensity = .85f, temperature = 4900, radius = 32, attenuation = 2;
     float innerAngle = 17, outerAngle = 34;
 };
 inline CameraLightSettings gCameraLight;

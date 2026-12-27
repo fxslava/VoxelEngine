@@ -314,6 +314,19 @@ namespace renderer {
         retireFreeTextures(kRetentionFrames);
         retireFreeBuffers(kRetentionFrames);
 
+        if (frameCounter % 30 == 0 && allocator) {
+            uint64_t transient=0, persistent=0, histories=0;
+            for (const auto& t:texturePool) {
+                if (!t.texture) continue;
+                auto bytes=t.texture->getAllocationSize();
+                (t.isPersistent ? persistent : transient)+=bytes;
+                if (t.name.rfind("TAA_History_",0)==0 || t.name.rfind("EyeState",0)==0) histories+=bytes;
+            }
+            D3D12MA::Budget local{};
+            allocator->GetBudget(&local,nullptr);
+            LOG_INFO("[GraphMemory] frame {} transient {} persistent {} histories {} local {}",
+                     frameCounter,transient,persistent,histories,local.UsageBytes);
+        }
         ++frameCounter;
 
         flushRetired( false);

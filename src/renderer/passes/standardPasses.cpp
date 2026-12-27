@@ -9,6 +9,9 @@
 #include "rhi/dxHelper.h"
 #include "rhi/pipeline/shaderReflector.h"
 #include <scene/transform.h>
+#include "core/atmosphere.h"
+#include "renderer/cinematicEffects.h"
+#include "renderer/exposureMeter.h"
 
 static core::DebugVariable g_viewMode("r_viewMode",
     core::EnumData{ 4, { "Albedo", "Normals", "Emissive / AO", "Depth (WIP)", "Final Lighting", "Velocity" } },
@@ -18,8 +21,21 @@ static core::DebugVariable g_viewMode("r_viewMode",
 core::DebugVariable g_taaEnabled("r_taa", true, "Enable Temporal Anti-Aliasing");
 
 namespace renderer {
+    static bool cinematic(const RenderContext& ctx) {
+        return !isGBufferDebugMode(ctx.viewMode) && gLightingSettings.enabled &&
+               gLightingSettings.view==0 && g_viewMode.asEnum()==4 &&
+               (!wave6::settings.enabled || wave6::settings.view==0);
+    }
+    static bool bloomActive(const RenderContext& ctx) {
+        const auto& c=gLightingSettings.cine;
+        return cinematic(ctx) && (c.diagnostic==7 || (c.bloom && (!c.diagnostic || c.diagnostic==8)));
+    }
+    static bool meterActive(const RenderContext& ctx) {
+        const auto& c=gLightingSettings.cine;
+        return cinematic(ctx) && (c.diagnostic==8 || (!c.diagnostic && (c.autoExposure || gCameraLight.mode==3)));
+    }
     static bool taaRunsThisFrame(const RenderContext& ctx) {
-        return g_taaEnabled.asBool() && !isGBufferDebugMode(ctx.viewMode);
+        return g_taaEnabled.asBool() && cinematic(ctx) && !gLightingSettings.cine.diagnostic;
     }
 
     void ComputeTessellationPass::initialize(graphicsDevice* , ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
@@ -82,7 +98,13 @@ namespace renderer {
             rhi::RenderStateDesc::NoDepth()
         );
 
-        pointLightsSrv = device->getRegistry()->allocate();
+        effects=std::make_shared<CinematicEffects>();
+        effects->initialize(globalRS,pManager);
+        meter=std::make_shared<ExposureMeter>();
+        meter->initialize(globalRS,pManager);
+        registry=device->getRegistry();
+        for(UINT i=0;i<device->getSettings().frameCount;++i)
+            pointLightsByFrame.push_back(registry->allocate());
         terrain=std::make_shared<MaterialPass>(device,globalRS,pManager);
     }
 
@@ -92,13 +114,16 @@ namespace renderer {
 
     void LightingPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
         terrain->schedule(graph,ctx);
+        const auto& settings=gLightingSettings.cine;
+        bool ao=cinematic(ctx) && (settings.ao || settings.diagnostic==4) && effects->ao(graph,ctx);
+        bool readEye=meterActive(ctx) && meter->historyValid(ctx);
         struct LightGraphData {
             rgResourceHandle albedo;
             rgResourceHandle normal;
             rgResourceHandle emissive;
             rgResourceHandle worldPos;
             rgResourceHandle velocity;
-            rgResourceHandle finalColor;
+            rgResourceHandle finalColor, aoMap, previousEye;
         };
 
         graph.addPass<LightGraphData>("Lighting_Pass",
@@ -112,6 +137,14 @@ namespace renderer {
                 textureDesc finalDesc = textureDesc::renderTarget(ctx.renderWidth, ctx.renderHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, 0,0,0,1);
                 data.finalColor = builder.createTexture("SceneColor", finalDesc);
 
+                if(ao) {
+                    data.aoMap=builder.getTexture("CineAO");
+                    builder.read(data.aoMap);
+                }
+                if(readEye) {
+                    data.previousEye=builder.createPersistentTexture(meterName(ctx.absoluteFrameCount^1),eyeDesc());
+                    builder.read(data.previousEye);
+                }
                 builder.read(data.albedo);
                 builder.read(data.normal);
                 builder.read(data.emissive);
@@ -120,7 +153,7 @@ namespace renderer {
 
                 builder.writeRenderTarget(data.finalColor);
             },
-            [this, ctx](const LightGraphData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
+            [this, ctx, ao, readEye](const LightGraphData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
                 cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(globalRootSignature);
                 cmdList.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
 
@@ -132,6 +165,8 @@ namespace renderer {
                 cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 cmdList.setPipelineState(pso.Get());
 
+                // Do not rewrite an in-flight descriptor on a different allocator slot.
+                auto pointLightsSrv=pointLightsByFrame[ctx.frameIndex];
                 std::vector<core::PointLightGPU> pointLights;
                 auto lightView = ctx.registry->view<core::transform, core::PointLightComponent>();
                 for (auto entity : lightView) {
@@ -172,6 +207,31 @@ namespace renderer {
                 DirectX::XMStoreFloat4(&lightData.cameraPos, invView.r[3]);
 
                 lighting->configure(ctx,lightData);
+                auto& v=lightData.cine;
+                using namespace DirectX;
+                XMStoreFloat4(&v[0],invView.r[2]);
+                XMStoreFloat4(&v[1],invView.r[0]/XMVectorGetX(ctx.projMatrix.r[0]));
+                XMStoreFloat4(&v[2],invView.r[1]/XMVectorGetY(ctx.projMatrix.r[1]));
+                const auto& c=gLightingSettings.cine;
+                if(cinematic(ctx)) {
+                    static const auto epoch=std::chrono::steady_clock::now();
+                    float seconds=std::chrono::duration<float>(std::chrono::steady_clock::now()-epoch).count();
+                    v[3]={float(c.diagnostic),seconds,float(taaRunsThisFrame(ctx)),float(ctx.absoluteFrameCount%4096)};
+                    v[20]={ao?float(rgCtx.getSrvIndex(data.aoMap)):-1.f,
+                           float(c.atmosphere||c.heightFog||c.mist||c.localFog||c.volumetric||c.diagnostic==5||c.diagnostic==6),
+                           readEye?float(rgCtx.getSrvIndex(data.previousEye)):-1.f,float(gCameraLight.mode)};
+                    if(gCameraLight.mode) {
+                        LightingSettings bulb;
+                        bulb.temperature=gCameraLight.temperature;
+                        const auto rgb=bulb.sunRGB();
+                        v[21]={rgb[0],rgb[1],rgb[2],gCameraLight.intensity};
+                        v[22]={gCameraLight.radius,gCameraLight.attenuation,
+                            std::cos(XMConvertToRadians(gCameraLight.innerAngle)),
+                            std::cos(XMConvertToRadians(gCameraLight.outerAngle))};
+                    }
+                } else v[20]={-1,0,-1,0};
+                if(gLightingSettings.enabled) prepareAtmosphere(gLightingSettings,lightData.cameraPos.y,v[3].y,
+                    v,lightData.lightColor,lightData.sky);
 
                 lightData.albedoTexIdx = rgCtx.getSrvIndex(data.albedo);
                 lightData.normalTexIdx = rgCtx.getSrvIndex(data.normal);
@@ -191,6 +251,9 @@ namespace renderer {
                 lighting->end(ctx,cmdList);
             }
         );
+        // Sample before grid, brush, guides and the editor overlay enter the graph.
+        if(meterActive(ctx)) meter->schedule(graph,ctx);
+        if(bloomActive(ctx)) effects->bloom(graph,ctx,"SceneColor");
     }
 
     void TransparentPass::initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
@@ -290,7 +353,27 @@ namespace renderer {
     }
 
     void TAAPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
+        const auto& s=gLightingSettings;
+        const auto& c=s.cine;
+        const auto& old=previous.cine;
+        bool reset=width!=ctx.renderWidth || height!=ctx.renderHeight || cameraCut(ctx) ||
+            lastFrame+1!=ctx.absoluteFrameCount || (lastSlot+1)%ctx.device->getSettings().frameCount!=ctx.frameIndex ||
+            std::abs(previous.azimuth-s.azimuth)>3 || std::abs(previous.elevation-s.elevation)>3 ||
+            std::abs(previous.sunIntensity-s.sunIntensity)>.5f || std::abs(previous.exposure-s.exposure)>.5f ||
+            std::abs(previous.temperature-s.temperature)>500 || previous.shadows!=s.shadows || previous.gi!=s.gi ||
+            old.ao!=c.ao || old.atmosphere!=c.atmosphere || old.mist!=c.mist || old.volumetric!=c.volumetric ||
+            wave6::settings.geometry!=geometry || wave6::settings.scene!=scene ||
+            old.heightFog!=c.heightFog || old.localFog!=c.localFog || previousLamp.mode!=gCameraLight.mode;
+        scene=wave6::settings.scene;
+        geometry=wave6::settings.geometry;
+        previous=s;
+        previousLamp=gCameraLight;
+        width=ctx.renderWidth;
+        height=ctx.renderHeight;
+        lastFrame=ctx.absoluteFrameCount;
+        lastSlot=ctx.frameIndex;
         struct TAAData {
+            rgResourceHandle world;
             rgResourceHandle sceneColor;
             rgResourceHandle velocity;
             rgResourceHandle historyRead;
@@ -316,14 +399,30 @@ namespace renderer {
 
                 builder.readCompute(data.sceneColor);
                 builder.readCompute(data.velocity);
+                data.world=builder.getTexture("GBuffer_WorldPos");
+                builder.readCompute(data.world);
                 builder.readCompute(data.historyRead);
                 builder.writeCompute(data.historyWrite);
             },
-            [this, ctx](const TAAData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
+            [this, ctx, reset](const TAAData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
                 cmdList.setPipelineState(pso.Get());
                 cmdList.setComputeRootSignature(globalRootSignature);
                 cmdList.bindComputeBindlessHeaps(ctx.device->getRegistry()->getHeap());
 
+                using namespace DirectX;
+                struct Reprojection {
+                    XMFLOAT4X4 currentToPrevious;
+                    XMFLOAT4 eye, previousEye;
+                    uint32_t world, reset;
+                } repro{};
+                auto inv=XMMatrixInverse(nullptr,ctx.viewMatrix);
+                XMStoreFloat4x4(&repro.currentToPrevious,XMMatrixInverse(nullptr,ctx.projMatrix)*inv*
+                    ctx.prevViewMatrix*ctx.prevProjMatrix);
+                XMStoreFloat4(&repro.eye,inv.r[3]);
+                XMStoreFloat4(&repro.previousEye,XMMatrixInverse(nullptr,ctx.prevViewMatrix).r[3]);
+                repro.world=rgCtx.getSrvIndex(data.world);
+                repro.reset=reset;
+                ctx.bindComputeVoxelWorldData(cmdList,repro);
                 struct TAAParams {
                     uint32_t colorIdx;
                     uint32_t velocityIdx;
@@ -364,7 +463,7 @@ namespace renderer {
     }
 
     void OutputPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
-        struct TonemapData { rgResourceHandle srcHDR, dstLDR; };
+        struct TonemapData { rgResourceHandle srcHDR, dstLDR, bloom, eye; };
 
         graph.addPass<TonemapData>("Tonemap_Pass",
             [&](rgBuilder& builder, TonemapData& data) {
@@ -377,6 +476,14 @@ namespace renderer {
                 data.dstLDR = builder.importResource("BackBuffer", ctx.currentBackBuffer,
                                                      ctx.currentBackBuffer->getState());
 
+                if(bloomActive(ctx)) {
+                    data.bloom=builder.getTexture("CineBloom");
+                    builder.read(data.bloom);
+                }
+                if(meterActive(ctx)) {
+                    data.eye=builder.getTexture(meterName(ctx.absoluteFrameCount));
+                    builder.read(data.eye);
+                }
                 builder.read(data.srcHDR);
                 builder.writeRenderTarget(data.dstLDR);
             },
@@ -394,6 +501,14 @@ namespace renderer {
 
                 PushConstants constants = {};
                 constants.vbIdx = rgCtx.getSrvIndex(data.srcHDR);
+                LightingData output{};
+                const auto& c=gLightingSettings.cine;
+                int diag=cinematic(ctx)?c.diagnostic:0;
+                output.cine[0]={bloomActive(ctx)?float(rgCtx.getSrvIndex(data.bloom)):-1.f,
+                                c.bloomStrength,float(c.thresholdFree),float(diag)};
+                output.cine[1]={meterActive(ctx)?float(rgCtx.getSrvIndex(data.eye)):-1.f,
+                                float(c.autoExposure),0,0};
+                ctx.bindLightingData(cmdList,output);
                 float gain = std::exp2(gLightingSettings.exposure);
                 std::memcpy(&constants.chunkId,&gain,sizeof(gain));
                 constants.materialId = gLightingSettings.toneMap;

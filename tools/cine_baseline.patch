@@ -1,0 +1,93 @@
+diff --git a/src/core/profiler.cpp b/src/core/profiler.cpp
+index a9d18f8..994506a 100644
+--- a/src/core/profiler.cpp
++++ b/src/core/profiler.cpp
+@@ -6,0 +7 @@
++#include <iomanip>
+@@ -371 +372,27 @@ namespace core {
+-        return true;
++        // Averages lose the GPU frame distribution. Export the same bounded
++        // ring once, on explicit --profile-dump. Never wait for in-flight
++        // timestamps or treat unresolved frames as zero-duration samples.
++        std::ofstream samples(path + ".frames.csv", std::ios::trunc);
++        if (!samples) return false;
++        samples << "frame,lane,depth,scope,start_ms,end_ms,duration_ms\n" << std::setprecision(9);
++        for (const ProfileFrame& frame : m_ring) {
++            if (!frame.valid) continue;
++            samples << frame.index << ",CPU,0,Frame,0," << frame.cpuFrameMs << ',' << frame.cpuFrameMs << '\n';
++            for (const ProfileEvent& event : frame.events) {
++                const auto lane = static_cast<ProfileLane>(event.lane);
++                samples << frame.index << ',' << profileLaneName(lane) << ','
++                        << static_cast<unsigned>(event.depth) << ",\"";
++                if (event.nameId < m_names.size()) {
++                    for (char ch : m_names[event.nameId]) {
++                        if (ch == '"') samples << '"';
++                        samples << ch;
++                    }
++                } else {
++                    samples << '?';
++                }
++                samples << "\"," << event.startMs << ',' << event.endMs << ',' << event.durationMs() << '\n';
++            }
++        }
++        samples.close();
++        out.close();
++        return samples.good() && out.good();
+diff --git a/src/core/profiler.h b/src/core/profiler.h
+index 2e80b55..dba2302 100644
+--- a/src/core/profiler.h
++++ b/src/core/profiler.h
+@@ -169 +169,2 @@ namespace core {
+-        // patched in every time it is asked. Returns false if the file could not be opened.
++        // patched in every time it is asked. A .frames.csv sidecar retains individual
++        // timings for percentiles. Returns false if either file could not be written.
+diff --git a/src/editor/editorRenderer.cpp b/src/editor/editorRenderer.cpp
+index 17a1825..8aa2313 100644
+--- a/src/editor/editorRenderer.cpp
++++ b/src/editor/editorRenderer.cpp
+@@ -398 +398,3 @@ namespace editor {
+-        frameList.close();
++        {
++            PROFILE_CPU_LANE(core::ProfileLane::Render, "Queue submission");
++            frameList.close();
+@@ -400,3 +402,3 @@ namespace editor {
+-        if (waitSimValue > 0) {
+-            DX_CHECK(device.getMainQueue()->getNativeQueue()->Wait(device.getSimFence(), waitSimValue));
+-        }
++            if (waitSimValue > 0) {
++                DX_CHECK(device.getMainQueue()->getNativeQueue()->Wait(device.getSimFence(), waitSimValue));
++            }
+@@ -404 +406 @@ namespace editor {
+-        device.getMainQueue()->executeCommandList(&frameList);
++            device.getMainQueue()->executeCommandList(&frameList);
+@@ -406,3 +408,3 @@ namespace editor {
+-        // Takes the fence value the readback is guarded by. Without this the block is
+-        // resolved on the device and never collected.
+-        gpuProfiler.markSubmitted();
++            // Takes the fence value the readback is guarded by. Without this the block is
++            // resolved on the device and never collected.
++            gpuProfiler.markSubmitted();
+@@ -410,2 +412,3 @@ namespace editor {
+-        if (signalSimValue > 0) {
+-            DX_CHECK(device.getMainQueue()->getNativeQueue()->Signal(device.getSimFence(), signalSimValue));
++            if (signalSimValue > 0) {
++                DX_CHECK(device.getMainQueue()->getNativeQueue()->Signal(device.getSimFence(), signalSimValue));
++            }
+diff --git a/src/rhi/memory/renderTargetManager.cpp b/src/rhi/memory/renderTargetManager.cpp
+index 2adb7a9..93035f5 100644
+--- a/src/rhi/memory/renderTargetManager.cpp
++++ b/src/rhi/memory/renderTargetManager.cpp
+@@ -316,0 +317,13 @@ namespace renderer {
++        if (frameCounter % 30 == 0 && allocator) {
++            uint64_t transient=0, persistent=0, histories=0;
++            for (const auto& t:texturePool) {
++                if (!t.texture) continue;
++                auto bytes=t.texture->getAllocationSize();
++                (t.isPersistent ? persistent : transient)+=bytes;
++                if (t.name.rfind("TAA_History_",0)==0 || t.name.rfind("EyeState",0)==0) histories+=bytes;
++            }
++            D3D12MA::Budget local{};
++            allocator->GetBudget(&local,nullptr);
++            LOG_INFO("[GraphMemory] frame {} transient {} persistent {} histories {} local {}",
++                     frameCounter,transient,persistent,histories,local.UsageBytes);
++        }

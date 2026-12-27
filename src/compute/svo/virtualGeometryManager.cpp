@@ -681,9 +681,17 @@ namespace compute::svo {
         m_frontier.erase(std::remove_if(m_frontier.begin(),m_frontier.end(),
             [&](const auto& c){ return pageKeyLod(c.key)<floor; }),m_frontier.end());
         m_priorityAnchors.clear();
-        for (const auto& c : m_frontier)
-            if (c.demand.priority==0 && bakeableAt(pageKeyLod(c.key)))
-                m_priorityAnchors.insert(meshAnchor(c.key));
+        unsigned explicitKeys=0;
+        for (const auto& c : m_frontier) {
+            const auto k=c.key;
+            if (c.demand.priority>=255 || !bakeableAt(pageKeyLod(k))) continue;
+            if (c.demand.priority==0) m_priorityAnchors.insert(meshAnchor(k));
+            ++explicitKeys;
+            if (traceDecisions())
+                tracePage("vistaProtected",{pageKeyLod(k),pageKeyX(k),pageKeyY(k),pageKeyZ(k)},
+                          c.demand.effective,c.demand.priority);
+        }
+        if (traceDecisions()) tracePage("vistaPending",{},explicitKeys,m_interestWatermark);
         m_feedbackSplits.clear();
         for (auto k : m_adaptive.splits()) {
             const auto l = pageKeyLod(k);
@@ -808,7 +816,6 @@ namespace compute::svo {
                 });
                 if (handed) {
                     m_pager->provider()->terrain().acknowledgeVista(m_interestWatermark);
-                    if (traceDecisions()) tracePage("vistaAck",{},0,m_interestWatermark);
                     m_interestWatermark=0;
                 }
             }
@@ -1033,6 +1040,10 @@ namespace compute::svo {
                 });
             }
         }
+        if (traceDecisions())
+            for (const auto& [k,d] : m_densityPriorities)
+                tracePage("densityProtected",{pageKeyLod(k),pageKeyX(k),pageKeyY(k),pageKeyZ(k)},
+                          d.effective,d.priority);
         m_stats.densityNeeded = static_cast<uint32_t>(m_densityNeeded.size());
     }
 
@@ -1366,6 +1377,8 @@ namespace compute::svo {
             m_ping->releaseRun(stale.macroIdx, stale.lod, stale.run.storageTag);
         }
 
+        if (traceDecisions()) traceMesh(op.addKey==kInvalidPageKey ? "evictCold" : "evictExchange",
+                                         op.evictKey,bakedRevision(op.evictKey));
         if (wave41Tracing()) traceMesh("evict", op.evictKey, bakedRevision(op.evictKey));
         m_bakedRevisions.erase(op.evictKey);
         noteJournal(op.evictKey, [](BakeJournalEntry& e) { ++e.evicted; });
@@ -1545,6 +1558,7 @@ namespace compute::svo {
                 break;
             }
         }
+        if (traceDecisions()) traceMesh("evictBudget",key,bakedRevision(key));
         if (wave41Tracing()) traceMesh("evict", key, bakedRevision(key));
         m_bakedRevisions.erase(key);
         noteJournal(makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, lod),

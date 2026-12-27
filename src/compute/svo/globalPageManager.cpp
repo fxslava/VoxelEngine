@@ -120,11 +120,12 @@ namespace compute::svo {
         const size_t matched =
             zipDensity(m_additions, m_evictions, m_budget.freePages(), budget, out);
 
+        const uint32_t granted = matched ? m_budget.applyOperations(out) : 0;
         if (traceDecisions()) {
             for (size_t i=0; i<m_additions.size(); ++i) {
                 const auto& c=m_additions[i];
                 const auto k=c.key;
-                tracePage(i<matched ? "densityGrant" : "densityWait",
+                tracePage(i>=matched ? "densityWait" : out[i].granted ? "densityGrant" : "densityRefuse",
                           {pageKeyLod(k),pageKeyX(k),pageKeyY(k),pageKeyZ(k)}, uint32_t(i), c.demand.priority);
             }
         }
@@ -139,13 +140,12 @@ namespace compute::svo {
 
         if (matched == 0) return 0;
 
-        const uint32_t granted = m_budget.applyOperations(out);
-
         for (const PageOperation& op : out) {
             if (wave41Tracing()) {
                 const auto note = [&](const char* event, PageKey k) {
                     tracePage(event,{pageKeyLod(k),pageKeyX(k),pageKeyY(k),pageKeyZ(k)},op.page,0);
                 };
+                if (op.evicted && traceDecisions()) note("densityExchange",op.evictKey);
                 if (op.evicted) note("densityEvict", op.evictKey);
                 if (op.granted) note("densityAdd", op.addKey);
             }
@@ -169,8 +169,10 @@ namespace compute::svo {
                 if (protectedPages.count(k) || m_budget.residentChildren(k) ||
                     !retireCold(m_budget.lastVisibleFrame(k),retainSince)) continue;
                 const auto slot=m_budget.pageOf(k);
-                if (m_budget.retireLeaf(k))
+                if (m_budget.retireLeaf(k)) {
+                    if (traceDecisions()) tracePage("densityCold",{l,pageKeyX(k),pageKeyY(k),pageKeyZ(k)},slot,0);
                     tracePage("densityEvict",{l,pageKeyX(k),pageKeyY(k),pageKeyZ(k)},slot,0);
+                }
             }
         }
     }

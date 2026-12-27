@@ -241,6 +241,11 @@ target_link_libraries(TerrainPhysicsTests PRIVATE engine_physics voxel_dx12_shar
 add_test(NAME TerrainPhysics COMMAND TerrainPhysicsTests)
 
 # Device-free tests use the shared editor code in both build configurations.
+add_executable(SplineSweepTests tests/spline_sweep.cpp)
+target_include_directories(SplineSweepTests PRIVATE src)
+target_compile_definitions(SplineSweepTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+add_test(NAME SplineSweep COMMAND SplineSweepTests)
+
 add_executable(EditorShortcutTests
     tests/suites/test_editor_shortcuts.cpp
     src/editor/input/editorShortcuts.cpp

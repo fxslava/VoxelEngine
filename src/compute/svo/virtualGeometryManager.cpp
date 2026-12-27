@@ -1999,11 +1999,9 @@ namespace compute::svo {
         const render::PromoteResult promoted = m_ping->promoteScratch(m_stream);
         m_stats.allocFailures += promoted.meshesRefused;
 
-        // Poll the latest event pair. Promotion can already have issued a compaction.
+        // A live slice keeps its offset until pressure promotion needs the
+        // tail. Reclaim holes there, once the new run sizes are known.
         m_ping->sampleCompactTiming();
-
-        if (!promoted.compacted && m_ping->stats().activeHead > m_ping->liveVertices())
-            m_ping->compactAndSwap(m_stream);
 
         {
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Publish batch");

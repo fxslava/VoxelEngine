@@ -35,7 +35,7 @@ travel and retention defect, not universal stationary instability.
   fragmented tail. After estimation, recheck current demand and actual live
   cost before committing a proposed victim. Only a successful nonempty
   publication can spend that proposal. The existing governor handles residual
-  overshoot. Avoid a second swap when pressure promotion already compacted.
+  overshoot. Only compact when a promotion cannot fit in the contiguous tail.
 * Warm off-camera runs remain resident and reclaimable. The adaptive controller
   prices represented pages of the last camera partition, including only its
   empty measurements. Density admission still expands and deduplicates the

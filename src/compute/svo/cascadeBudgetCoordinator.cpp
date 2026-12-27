@@ -249,8 +249,10 @@ uint32_t CascadeBudgetCoordinator::applyOperations(std::vector<PageOperation>& o
             continue;
         }
 
-        if (op.evicts()) {
-            if (!revoke(op.evictKey)) {
+        // An earlier hit or refusal can leave a free slot that was
+        // assigned to another operation when the queue was zipped.
+        if (op.evicts() && !m_pool->freePages()) {
+            if (isVisible(op.evictKey) || !revoke(op.evictKey)) {
                 ++m_stats.victimRefusals;
                 ++m_stats.denials[lod];
                 continue;

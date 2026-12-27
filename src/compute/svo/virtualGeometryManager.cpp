@@ -612,6 +612,8 @@ namespace compute::svo {
             const auto l = visible.lod;
             if (bakeableAt(l)) hits.push_back(makePageKey(cx>>l,cy>>l,cz>>l,l));
         }
+        if (traceDecisions())
+            for (const auto& c : m_vista.needed()) traceMesh("root", c.key, 0);
         m_stats.feedbackChunks=uint32_t(m_visibleScratch.size());
         tracePage("feedbackConsumed",{},m_stats.feedbackChunks,m_stats.updateTicks);
         if (traceDecisions())
@@ -747,7 +749,7 @@ namespace compute::svo {
         }
 
         if (traceDecisions()) {
-            for (const auto& c : m_vista.needed()) traceMesh("root", c.key, 0);
+            if (!adaptiveTraversal()) for (const auto& c : m_vista.needed()) traceMesh("root", c.key, 0);
             if (!adaptiveTraversal()) for (const auto& hit : m_visibleScratch) {
                 uint32_t x, y, z;
                 chunkOf(hit.macroIdx,x,y,z);
@@ -2250,7 +2252,6 @@ namespace compute::svo {
                 unsigned order=0;
                 for (const auto& op : m_frame.batch())
                     record(op.refresh ? "replayRefresh" : "replayAdmit",op.addKey,order++,0);
-                tracePage("replayEnd");
             }
             buildDensityNeeded();
         }
@@ -2262,6 +2263,15 @@ namespace compute::svo {
         {
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Phase 3: residency");
             m_frame.phase3(*this);
+            // Capture readiness only after the pagers and revision guards
+            // have run. The replay consumes it as input, never as priority.
+            if (traceDecisions()) {
+                for (const auto& op : m_frame.batch())
+                    if (std::none_of(m_committed.begin(),m_committed.end(),
+                                     [&](const auto& ready){ return ready.addKey == op.addKey; }))
+                        traceMesh("replayPending",op.addKey,contentRevision(op.addKey));
+                tracePage("replayEnd");
+            }
         }
         m_stats.phase3CpuMicros = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(

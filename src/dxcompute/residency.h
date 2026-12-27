@@ -153,9 +153,9 @@ public:
             if (!selected->count(parent)) continue;
             handoff_.insert(c.key);
             if (focus==kInvalidPageKey) continue;
-            const auto near=[&](int a,int b) { return std::abs((a>>(lod+1))-b)<=1; };
-            if (near(pageKeyX(focus),pageKeyX(parent)) && near(pageKeyY(focus),pageKeyY(parent)) &&
-                near(pageKeyZ(focus),pageKeyZ(parent))) nearTip.insert(c.key);
+            const auto nearParentAxis=[&](int a,int b) { return std::abs((a>>(lod+1))-b)<=1; };
+            if (nearParentAxis(pageKeyX(focus),pageKeyX(parent)) && nearParentAxis(pageKeyY(focus),pageKeyY(parent)) &&
+                nearParentAxis(pageKeyZ(focus),pageKeyZ(parent))) nearTip.insert(c.key);
         }
         const size_t count = frame.takeRefresh(refreshBudget, focus, UINT32_MAX, selected, &nearTip);
         for (size_t i = 0; i < count; ++i)

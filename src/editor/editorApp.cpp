@@ -1725,8 +1725,12 @@ namespace editor {
                     const auto f=replay.tick;
                     const float t=std::clamp(float(f)/109.f,0.f,1.f);
                     const bool outside=replay.route=="outside" && replay.gap();
-                    const ImVec2 point{o.x+s.x*(outside ? -0.02f : .415f+t*.17f),o.y+s.y*.5f};
-                    if (f==-14 && replay.route!="height")
+                    const ImVec2 point{o.x+s.x*(outside ? -0.02f : f < -15 ? .5f : .415f+t*.17f),o.y+s.y*.5f};
+                    if (f>=-30 && f<=-12)
+                        LOG_INFO("[StrokeSetup] tick={} focused={} hovered={} available={} sculpt={} ready={} tool={}",
+                                 f,viewport.state().focused,viewport.state().hovered,viewport.canSculpt(),viewport.isSculptMode(),
+                                 terrainPanel.brushReady(),terrainPanel.toolId());
+                    if (f==-13 && replay.route!="height")
                         terrainPanel.configureClayReplay(runOptions.clayAlpha,runOptions.clayRadius,runOptions.captureDir);
                     // Look away from the terrain, exercising the real picker on empty space.
                     if (replay.sky())
@@ -1991,7 +1995,7 @@ namespace editor {
 #endif
             const uint64_t frame = frameCount + 1;
             if (!runOptions.captureDir.empty() &&
-                ((!runOptions.strokeReplay.empty() && (frame==runOptions.sculptStart || frame==runOptions.sculptStart+32 ||
+                ((!runOptions.strokeReplay.empty() && (frame==runOptions.sculptStart-16 || frame==runOptions.sculptStart || frame==runOptions.sculptStart+32 ||
                   frame==runOptions.sculptStart+55 || frame==runOptions.sculptStart+153 || frame==runOptions.sculptStart+198)) ||
                  frame == 45 || ((runOptions.exerciseSculpt || runOptions.exerciseShortcuts) && frame == 60) || frame == 85 || frame == 125 || frame == 210 ||
                  frame == 240 || frame == 300 || frame == 540 || frame == runOptions.exitAfterFrame)) {

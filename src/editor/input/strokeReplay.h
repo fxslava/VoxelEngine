@@ -15,7 +15,7 @@ struct StrokeReplay {
     }
     bool down() const {
         if (route == "idle" || tick < 0) return false;
-        if (route == "click") return tick == 0;
+        if (route == "click" || route=="pending-click") return tick == 0;
         if (route == "double") return tick == 0 || (tick >= 2 && tick < 12);
         if (route == "release") return tick < 76;
         return tick < 110;
@@ -27,19 +27,20 @@ struct StrokeReplay {
     }
     void enqueue(ImGuiIO& io, ImVec2 point) const {
         io.AddKeyEvent(ImGuiKey_B, tick == -22);
-        io.AddKeyEvent(ImGuiKey_9, tick == -17 && route != "height");
+        io.AddKeyEvent(ImGuiKey_9, tick == -16 && route != "height");
         io.AddKeyEvent(ImGuiKey_3, tick == -12 && route == "direct");
         io.AddKeyEvent(ImGuiKey_N, tick == -8 && route == "live");
         io.AddKeyEvent(ImGuiKey_Escape, route == "escape" && tick == 75);
         io.AddKeyEvent(ImGuiMod_Alt, route == "cut" && tick >= 55 && tick < 110);
         io.AddKeyEvent(ImGuiMod_Shift, smooth());
-        io.AddKeyEvent(ImGuiMod_Ctrl, tick == 156 || tick == 201);
-        io.AddKeyEvent(ImGuiKey_Z, tick == 156);
-        io.AddKeyEvent(ImGuiKey_Y, tick == 201);
+        const bool history=route!="escape" && route!="idle" && route!="pending-click";
+        io.AddKeyEvent(ImGuiMod_Ctrl, history && (tick == 156 || tick == 201));
+        io.AddKeyEvent(ImGuiKey_Z, history && tick == 156);
+        io.AddKeyEvent(ImGuiKey_Y, history && tick == 201);
         io.AddMousePosEvent(point.x, point.y);
         io.AddMouseButtonEvent(1, route == "navigation" && tick >= -6 && tick <= -3);
         // Initial viewport focus before activating Sculpt.
-        io.AddMouseButtonEvent(0, tick == -27 || down());
+        io.AddMouseButtonEvent(0, tick == -29 || down());
     }
 };
 }

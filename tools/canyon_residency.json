@@ -1,0 +1,434 @@
+[
+  {
+    "op": "teleport",
+    "atFrame": 60,
+    "eye": [
+      0.0,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 62,
+    "eye": [
+      0.9,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 64,
+    "eye": [
+      1.8,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 66,
+    "eye": [
+      2.7,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 68,
+    "eye": [
+      3.6,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 70,
+    "eye": [
+      4.5,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 72,
+    "eye": [
+      5.4,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 74,
+    "eye": [
+      6.3,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 76,
+    "eye": [
+      7.2,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 78,
+    "eye": [
+      8.1,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 80,
+    "eye": [
+      9.0,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 82,
+    "eye": [
+      9.9,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 84,
+    "eye": [
+      10.8,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 86,
+    "eye": [
+      11.7,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 88,
+    "eye": [
+      12.6,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 90,
+    "eye": [
+      13.5,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 92,
+    "eye": [
+      14.4,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 94,
+    "eye": [
+      15.3,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 96,
+    "eye": [
+      16.2,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 98,
+    "eye": [
+      17.1,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 100,
+    "eye": [
+      18.0,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 102,
+    "eye": [
+      18.9,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 104,
+    "eye": [
+      19.8,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 106,
+    "eye": [
+      20.7,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 108,
+    "eye": [
+      21.6,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 110,
+    "eye": [
+      22.5,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 112,
+    "eye": [
+      23.4,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 114,
+    "eye": [
+      24.3,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 116,
+    "eye": [
+      25.2,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 118,
+    "eye": [
+      26.1,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 120,
+    "eye": [
+      27.0,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 122,
+    "eye": [
+      27.9,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 124,
+    "eye": [
+      28.8,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 126,
+    "eye": [
+      29.7,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 128,
+    "eye": [
+      30.6,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 130,
+    "eye": [
+      31.5,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 132,
+    "eye": [
+      32.4,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 134,
+    "eye": [
+      33.3,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 136,
+    "eye": [
+      34.2,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 138,
+    "eye": [
+      35.1,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 140,
+    "eye": [
+      36.0,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 155,
+    "eye": [
+      0,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 190,
+    "eye": [
+      36,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 222,
+    "eye": [
+      0,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 270,
+    "eye": [
+      450,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 320,
+    "eye": [
+      0,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 390,
+    "eye": [
+      450,
+      544,
+      -28
+    ]
+  },
+  {
+    "op": "teleport",
+    "atFrame": 450,
+    "eye": [
+      0,
+      544,
+      -28
+    ]
+  }
+]

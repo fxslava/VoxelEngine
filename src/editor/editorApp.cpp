@@ -2,6 +2,9 @@
 #include "editor/editorApp.h"
 #include "editor/brushValidation.h"
 #include "editor/input/shortcutReplay.h"
+#include "editor/input/cinematicPresets.h"
+#include "editor/input/cameraPreference.h"
+#include <cstdlib>
 #include "editor/input/splineReplay.h"
 #include "editor/input/splineGizmoReplay.h"
 #include "editor/materialRecipe.h"
@@ -415,6 +418,50 @@ namespace editor {
             camera.setPose({eye[0], eye[1], eye[2]}, 0.f, runOptions.headlessPitch, runOptions.headlessPivot);
             camera.setFlySpeed(42.f);
         }
+        // Apply once on the main thread after boot loaded the startup scene.
+        // Subsequent scene opens and interactive changes belong to the editor.
+        const auto option = [](const char* key, int limit) {
+            const char* text = std::getenv(key);
+            if (!text || !*text) return -1;
+            char* end = nullptr;
+            const auto v = std::strtol(text, &end, 10);
+            return *end || v < 0 || v > limit ? -1 : int(v);
+        };
+        const int preset = option("ISOLITH_PRESET", 9);
+        const int quality = option("ISOLITH_QUALITY", 3);
+        const int stage = option("ISOLITH_STAGE", 7);
+        const int diagnostic = option("ISOLITH_DIAGNOSTIC", 8);
+        const int view = option("ISOLITH_VIEW", 12);
+        const int mode = option("ISOLITH_CAMERA_LIGHT", 3);
+        const char* fixedEV = std::getenv("ISOLITH_EV");
+        const bool overrides = preset > 0 || quality >= 0 || stage >= 0 || diagnostic >= 0 ||
+                               view >= 0 || mode >= 0 || fixedEV;
+        if (!runOptions.headless && !overrides && runOptions.terrainScript.empty())
+            gCameraLight = loadCameraLight(cameraLightProfile());
+        else
+            gCameraLight = {};
+        if (overrides) {
+            auto& ctx = scene.registry().ctx();
+            auto* stored = ctx.find<LightingSettings>();
+            auto s = stored ? *stored : LightingSettings{};
+            lighting::applyLook(s, gCameraLight, preset);
+            lighting::applyQuality(s, quality);
+            lighting::applyStage(s.cine, gCameraLight, stage);
+            if (diagnostic >= 0) s.cine.diagnostic = diagnostic;
+            if (view >= 0) s.view = view;
+            if (mode >= 0) gCameraLight.mode = mode;
+            if (fixedEV && *fixedEV) {
+                char* end = nullptr;
+                const auto ev = std::strtof(fixedEV, &end);
+                if (!*end && std::isfinite(ev)) {
+                    s.exposure = std::clamp(ev, -8.f, 8.f);
+                    s.cine.autoExposure = false;
+                }
+            }
+            ctx.insert_or_assign(s);
+            LOG_INFO("[Lighting] look={} stage={} view={} diagnostic={} camera light={}",
+                     preset, stage, s.view, s.cine.diagnostic, gCameraLight.mode);
+        }
         LOG_INFO("[Editor] EditorApp ready ({}x{}).", settings.width, settings.height);
         return true;
     }
@@ -553,6 +600,7 @@ namespace editor {
 
         if (keys.consume(EditorAction::Fullscreen)) mainWindow.toggleFullscreen();
         if (keys.consume(EditorAction::ToggleTerrainContact)) contact.toggle();
+        if (keys.consume(EditorAction::ToggleCameraLight)) toggleCameraLight();
         const bool sculpt = editorUI.viewportControls().isSculptMode();
         if (keys.consume(EditorAction::Undo)) {
             if (sculpt) terrainPanel.requestHistory(false);

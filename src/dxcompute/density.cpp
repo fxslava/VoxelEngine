@@ -87,7 +87,7 @@ namespace dxcompute {
                 if (node.operandA && node.operandA == node.operandB)
                     return "A CSG operand cannot occupy both slots";
             }
-            if (compileCsgProgram(tree, tree.worldBounds()).overflowed)
+            if (compileCsgProgram(tree, tree.worldBounds(), 0, true).overflowed)
                 return "CSG expression exceeds the eight-slot evaluation stack. Reduce right-nested subtractions";
             return {};
         }
@@ -512,8 +512,9 @@ namespace dxcompute {
             // override already contains the composed base at this cascade.
             const bool replaced = dab.radius > 0 && staged != staged_.end() &&
                                   !staged->second.bytes[0].empty();
-            if (!replaced && !live_.isEmpty()) {
-                auto program = compileCsgProgram(tree_, csgCoarseQueryBounds(config_, p.x, p.y, p.z, p.lod), bakeLayer_);
+            if (includeProcedural_ && !replaced && !live_.isEmpty()) {
+                auto program = compileCsgProgram(tree_, csgCoarseQueryBounds(config_, p.x, p.y, p.z, p.lod),
+                                                 bakeLayer_, !bakeLayer_);
                 if (program.overflowed) throw std::runtime_error("Page exceeds DX12 CSG program limits");
                 if (!program.isBaseOnly && !program.isEmpty)
                     job.program = append(bytes, &program.program, program.program.header.programBytes);

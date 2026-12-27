@@ -154,18 +154,23 @@ float affineLipschitz(const Affine3x4& objectToWorld) {
     const Affine3x4 worldToObject = affineInverse(objectToWorld, &singular);
     if (singular) return 1.0f;
 
-    float frobeniusSq = 0.0f;
-    for (int row = 0; row < 3; ++row) {
-        for (int col = 0; col < 3; ++col) {
-            const float v = worldToObject.linear(row, col);
-            frobeniusSq += v * v;
+    // Upper-bound ||inverse||^2 by the maximum absolute row sum of
+    // inverse * inverse^T. Exact for orthogonal object axes (including
+    // identity), conservative for shear. A Frobenius bound widened even
+    // an unscaled sphere's density band by sqrt(3), past its culling box.
+    float upper = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        float sum = 0.0f;
+        for (int j = 0; j < 3; ++j) {
+            float dot = 0.0f;
+            for (int k = 0; k < 3; ++k)
+                dot += worldToObject.linear(i, k) * worldToObject.linear(j, k);
+            sum += std::fabs(dot);
         }
+        upper = std::max(upper, sum);
     }
-
-    const float frobenius = std::sqrt(frobeniusSq);
-    if (!usable(frobenius)) return 1.0f;
-
-    return 1.0f / frobenius;
+    const float norm = std::sqrt(upper);
+    return usable(norm) ? 1.0f / norm : 1.0f;
 }
 
 float affineMaxScale(const Affine3x4& objectToWorld) {

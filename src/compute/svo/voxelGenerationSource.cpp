@@ -17,10 +17,7 @@ namespace compute::svo {
         m_evaluating = false;
         m_stats      = VoxelGenerationStats{};
 
-        LOG_INFO("[VoxelGenerationSource] Ready. Density is produced here and nowhere else: "
-                 "the CSG stack, then every durable layer that covers the chunk, then the "
-                 "mip chain. One evaluation at a time -- CsgEvaluator holds one scratch "
-                 "buffer and is safe for exactly one stream.");
+        LOG_INFO("[VoxelGenerationSource] Ready. Durable layers precede live CSG.");
         return true;
     }
 
@@ -37,8 +34,17 @@ namespace compute::svo {
         return generate(pageKeyX(key), pageKeyY(key), pageKeyZ(key), pageIndex, stream);
     }
 
+    bool VoxelGenerationSource::composeLive(int32_t cx, int32_t cy, int32_t cz, uint32_t pageIndex,
+                                           CUstream stream) {
+        if (!m_rocks || !m_rocks->hasGenerativeWork()) return true;
+        PROFILE_CPU("gen: csg");
+        if (!m_rocks->regenerateChunk(cx, cy, cz, pageIndex, stream, false, true)) return false;
+        ++m_stats.csgEvaluations;
+        return true;
+    }
+
     bool VoxelGenerationSource::generate(int32_t cx, int32_t cy, int32_t cz, uint32_t pageIndex,
-                                         CUstream stream) {
+                                         CUstream stream, bool baseOnly) {
         if (!isReady() || pageIndex == UINT32_MAX) return false;
 
         const SvoWorldConfig config = m_svo->getWorldConfig();
@@ -57,18 +63,6 @@ namespace compute::svo {
         }
         m_evaluating = true;
 
-        // A baked scene has no primitives and no placements, so the stamp would write
-        // nothing. The page arrives zeroed from DensityPager, which is exactly what an
-        // empty CSG stack would have left, so the layer blend below is unaffected --
-        // and skipping keeps layerOnlyChunks meaningful instead of always zero.
-        bool csg = false;
-        if (m_rocks && m_rocks->isReady() && m_rocks->hasGenerativeWork()) {
-            PROFILE_CPU("gen: csg");
-            csg = m_rocks->regenerateChunk(cx, cy, cz, pageIndex, stream, false);
-            if (!csg) { m_evaluating = false; return false; }
-            ++m_stats.csgEvaluations;
-        }
-
         uint32_t blended = 0;
         if (m_compositor && m_compositor->isReady()) {
             ChunkRef ref{};
@@ -85,11 +79,17 @@ namespace compute::svo {
             }
             if (blended > 0) {
                 m_stats.layerBlends += blended;
-                if (!csg) ++m_stats.layerOnlyChunks;
+                if (!m_rocks || !m_rocks->hasGenerativeWork()) ++m_stats.layerOnlyChunks;
             }
         }
 
-        if (m_compositor && m_compositor->isReady()) {
+        // The pager owns virtual rows and the final mip pass. Standalone
+        // callers still receive a complete page from this method.
+        if (!baseOnly && !composeLive(cx, cy, cz, pageIndex, stream)) {
+            m_evaluating = false;
+            return false;
+        }
+        if (!baseOnly && m_compositor && m_compositor->isReady()) {
             PROFILE_CPU("gen: mips");
             m_compositor->regenerateMipsFor(cx, cy, cz, pageIndex, stream);
         }

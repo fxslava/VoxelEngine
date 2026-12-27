@@ -111,6 +111,10 @@ namespace compute::svo {
 
         void setRegenerator(Regenerator regenerator);
 
+        // Applied after a decoded source, a sculpt override or a regenerated
+        // frozen stack has received all of its virtual terrain rows.
+        void setLiveComposer(Regenerator composer) { m_composeLive = std::move(composer); }
+
         bool allowsDiscard() const { return static_cast<bool>(m_regenerate); }
 
         void setLayerRegistry(VoxelLayerRegistry* layers) { m_layers = layers; }
@@ -285,6 +289,7 @@ namespace compute::svo {
         std::vector<uint64_t> m_slotRevision;
         std::vector<uint8_t> m_stale;
         Regenerator m_regenerate;
+        Regenerator m_composeLive;
 
         void regenerateMips(uint32_t macroIdx, uint32_t pageIndex, CUstream stream);
 

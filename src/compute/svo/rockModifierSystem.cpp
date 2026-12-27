@@ -300,10 +300,11 @@ uint32_t RockModifierSystem::applyCsgEdits(CUstream stream) {
 void RockModifierSystem::stampPlacementsInto(CUdeviceptr dChunkList,
                                              const std::vector<RockChunkParams>& chunkParams,
                                              const std::vector<ChunkRef>& chunks, CUstream stream,
-                                             bool withMips) {
+                                             bool withMips, bool seedDensity) {
     if (!isReady()) return;
     CsgEvaluator::CsgFillTarget target{};
     target.pool = m_svo->getVoxelPool(0);
+    target.seedDensity = seedDensity;
     target.voxelStep = m_svo->getWorldConfig().getVoxelSizeX();
     if (!stampSource(m_csg, target, dChunkList, chunkParams, chunks, stream, m_stackOrder)) return;
     if (withMips) regenerateMips(dChunkList, static_cast<uint32_t>(chunks.size()), stream);
@@ -422,7 +423,7 @@ bool RockModifierSystem::stampSource(CsgEvaluator& evaluator,
 
 bool RockModifierSystem::regenerateChunk(int32_t cx, int32_t cy, int32_t cz,
                                          uint32_t pageIndex, CUstream stream,
-                                         bool withMips) {
+                                         bool withMips, bool seedDensity) {
     if (!isReady() || pageIndex == UINT32_MAX) return false;
 
     const SvoWorldConfig config = m_svo->getWorldConfig();
@@ -460,7 +461,7 @@ bool RockModifierSystem::regenerateChunk(int32_t cx, int32_t cy, int32_t cz,
     CUDA_CHECK(cuMemcpyHtoDAsync(m_dRegenChunk, m_regenParams.data(),
                                  sizeof(RockChunkParams), stream));
 
-    stampPlacementsInto(m_dRegenChunk, m_regenParams, m_regenChunks, stream, withMips);
+    stampPlacementsInto(m_dRegenChunk, m_regenParams, m_regenChunks, stream, withMips, seedDensity);
     return true;
 }
 

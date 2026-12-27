@@ -352,7 +352,6 @@ namespace compute::svo {
         } else if (compose) {
             if (!consumer || !m_dLayerScratch) return BatchedCoarseResidency::Pending;
             CUDA_CHECK(cuMemsetD8Async(dst, 0, kCoarsePageBytes, consumer));
-            fillGroup(lod, groupIndex, page, consumer);
             bool waiting = false;
             blendLayersInto(lod, groupIndex, page, consumer, waiting);
             if (waiting) return BatchedCoarseResidency::Pending;
@@ -368,6 +367,10 @@ namespace compute::svo {
                 m_pageFillGen[page] = 0;
                 return BatchedCoarseResidency::Pending;
             }
+        }
+        if (m_csg.hasWork() && !fillGroup(lod, groupIndex, page, consumer)) {
+            m_pageFillGen[page] = 0;
+            return BatchedCoarseResidency::Pending;
         }
         outPageIndex = page;
         m_pageFillGen[page] = m_fillGeneration;
@@ -575,6 +578,7 @@ namespace compute::svo {
         target.pageDim   = fill.pageDim;
         target.voxelStep = fill.voxelStep;
         target.lod       = lod;
+        target.seedDensity = true;
 
         const float bandMetres = kDensityBandVoxels * fill.voxelStep;
 

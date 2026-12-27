@@ -151,7 +151,7 @@ CsgEvaluator::DispatchStats CsgEvaluator::evaluateInto(
             : csgCoarseQueryBounds(config, ref.cx, ref.cy, ref.cz, fillLod);
 
         const CsgProgramBuild build = compileCsgProgram(
-            target.sourceTree ? *target.sourceTree : m_tree, query, target.onlyLayerUuid);
+            target.sourceTree ? *target.sourceTree : m_tree, query, target.onlyLayerUuid, target.seedDensity);
 
         // An overflow is NOT an empty box -- it is a box too full to describe in one
         // program. It sets isBaseOnly because there is nothing runnable to hand the
@@ -271,7 +271,7 @@ void CsgEvaluator::evaluateSubdivided(const RockChunkParams& params, const Chunk
 
     const uint32_t pieces = compileCsgPageProgram(
         target.sourceTree ? *target.sourceTree : m_tree, page, target.onlyLayerUuid,
-                                                  kMaxPiecesPerChunk, m_pieces);
+                                                  kMaxPiecesPerChunk, m_pieces, target.seedDensity);
     if (pieces == 0) {
         ++stats.skipped;
         return;

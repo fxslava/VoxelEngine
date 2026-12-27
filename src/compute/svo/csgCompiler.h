@@ -25,7 +25,7 @@ namespace compute::svo {
     };
 
     CsgProgramBuild compileCsgProgram(const CsgTree& tree, const WorldBounds& chunkQuery,
-                                      uint64_t onlyLayerUuid = 0);
+                                      uint64_t onlyLayerUuid = 0, bool seedDensity = false);
 
     // One page's worth of query, in the terms the fill kernel already works in: the world
     // position of voxel (0,0,0), the step between voxels and how many of them there are.
@@ -67,7 +67,7 @@ namespace compute::svo {
     // Returns the number of pieces written. Zero means the page genuinely holds nothing.
     uint32_t compileCsgPageProgram(const CsgTree& tree, const CsgPageQuery& page,
                                    uint64_t onlyLayerUuid, uint32_t maxPieces,
-                                   std::vector<CsgProgramPiece>& out);
+                                   std::vector<CsgProgramPiece>& out, bool seedDensity = false);
 
     WorldBounds csgChunkQueryBounds(const SvoWorldConfig& config,
                                     int32_t cx, int32_t cy, int32_t cz);

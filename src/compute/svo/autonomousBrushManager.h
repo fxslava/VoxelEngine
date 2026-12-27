@@ -88,7 +88,7 @@ namespace compute::svo {
         void setLayerRegistry(VoxelLayerRegistry*);
         // Capture on scene thread. Run on a worker, independently of render residency.
         // Old callbacks fail closed after teardown or changed backing revisions.
-        TerrainSampler captureSampler();
+        TerrainSampler captureSampler(bool includeProcedural = true);
         void setChunksChangedCallback(ChunksChangedFn);
         BrushChunkBox boxOf(const BrushDab&) const;
 

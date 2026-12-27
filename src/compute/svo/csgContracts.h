@@ -16,6 +16,9 @@ namespace compute::svo {
     inline constexpr uint32_t CSG_OP_PUSH_CYLINDER = 5u;
     inline constexpr uint32_t CSG_OP_PUSH_CAPSULE  = 6u;
 
+    // Current composited page, in metres at the active cascade's density band.
+    inline constexpr uint32_t CSG_OP_PUSH_DENSITY  = 9u;
+
     inline constexpr uint32_t CSG_OP_PUSH_LAYER    = 7u;
 
     inline constexpr uint32_t CSG_OP_PUSH_CANVAS   = 8u;
@@ -74,6 +77,7 @@ namespace compute::svo {
                   "CsgProgramHeader must stay 16 bytes and match csg_eval.cu");
 
     inline constexpr uint16_t kCsgFlagReadsCanvas = 0x1u;
+    inline constexpr uint16_t kCsgFlagReadsDensity = 0x2u;
 
     struct alignas(16) CsgLeaf {
         float worldToLocal[12];

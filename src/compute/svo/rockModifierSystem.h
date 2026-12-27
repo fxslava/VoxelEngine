@@ -77,11 +77,11 @@ namespace compute::svo {
         void stampPlacementsInto(CUdeviceptr dChunkList,
                                  const std::vector<RockChunkParams>& chunkParams,
                                  const std::vector<ChunkRef>& chunks, CUstream stream,
-                                 bool withMips = true);
+                                 bool withMips = true, bool seedDensity = false);
 
         bool regenerateChunk(int32_t cx, int32_t cy, int32_t cz,
                              uint32_t pageIndex, CUstream stream,
-                             bool withMips = true);
+                             bool withMips = true, bool seedDensity = false);
 
         void regenerateMipsFor(CUdeviceptr dChunkList, uint32_t chunkCount, CUstream stream) {
             regenerateMips(dChunkList, chunkCount, stream);

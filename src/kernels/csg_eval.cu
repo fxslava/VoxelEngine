@@ -14,6 +14,8 @@
 #define CSG_OP_PUSH_CYLINDER  5u
 #define CSG_OP_PUSH_CAPSULE   6u
 #define CSG_OP_PUSH_CANVAS    8u
+#define CSG_OP_PUSH_DENSITY   9u
+#define CSG_READS_DENSITY     2u
 
 #define CSG_OP_BINARY_BASE      16u
 #define CSG_OP_UNION            (CSG_OP_BINARY_BASE + 0u)
@@ -34,6 +36,7 @@ struct CsgCanvas {
     CUtexObject height;
     float worldMinX, worldMinZ;
     float worldSpanX, worldSpanZ;
+    float densityDistance;
 };
 
 struct alignas(16) ChunkParams {
@@ -170,7 +173,9 @@ __device__ __forceinline__ float csgEvalAccumulator(const CsgProgram& program,
         const uint32_t idx  = (word >> 8) & 0xFFFFu;
 
         if (op < CSG_OP_BINARY_BASE) {
-            const float value = (op == CSG_OP_PUSH_CANVAS)
+            const float value = op == CSG_OP_PUSH_DENSITY ? canvas.densityDistance
+                              : op == CSG_OP_PUSH_EMPTY ? CSG_FAR_AWAY
+                              : (op == CSG_OP_PUSH_CANVAS)
                               ? csgEvalCanvas(canvas.height, wx, wy, wz,
                                               canvas.worldMinX, canvas.worldMinZ,
                                               canvas.worldSpanX, canvas.worldSpanZ)
@@ -200,7 +205,9 @@ __device__ __forceinline__ float csgEvalGeneral(const CsgProgram& program,
         if (op < CSG_OP_BINARY_BASE) {
             if (sp >= (int)CSG_MAX_STACK) continue;
 
-            stack[sp++] = (op == CSG_OP_PUSH_CANVAS)
+            stack[sp++] = op == CSG_OP_PUSH_DENSITY ? canvas.densityDistance
+                        : op == CSG_OP_PUSH_EMPTY ? CSG_FAR_AWAY
+                        : (op == CSG_OP_PUSH_CANVAS)
                         ? csgEvalCanvas(canvas.height, wx, wy, wz,
                                         canvas.worldMinX, canvas.worldMinZ,
                                         canvas.worldSpanX, canvas.worldSpanZ)
@@ -292,6 +299,11 @@ extern "C" __global__ void csg_eval_chunk_kernel(
         const float wy = worldMinY + (float)gy * voxelSize;
 
         uint8_t* addr = chunkBase + ly * (lodDim * lodDim) + lz * lodDim + lx;
+
+        // Zero is also the empty-page sentinel. Treat it as the identity
+        // for smooth union, never as a phantom surface at +band.
+        const uint8_t input = (s_program->header.flags & CSG_READS_DENSITY) ? *addr : 0;
+        canvas.densityDistance = input ? densityDequantise(input, bandMetres) : CSG_FAR_AWAY;
 
         // Match DX12 box quadrature on the final composed, bounded field.
         // Taps depend on world position and step only, including at a split.

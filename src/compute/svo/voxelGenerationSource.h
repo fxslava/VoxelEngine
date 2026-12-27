@@ -28,7 +28,9 @@ namespace compute::svo {
 
         bool isReady() const { return m_cuda != nullptr && m_svo != nullptr; }
 
-        bool generate(int32_t cx, int32_t cy, int32_t cz, uint32_t pageIndex, CUstream stream);
+        bool generate(int32_t cx, int32_t cy, int32_t cz, uint32_t pageIndex, CUstream stream,
+                      bool baseOnly = false);
+        bool composeLive(int32_t cx, int32_t cy, int32_t cz, uint32_t pageIndex, CUstream stream);
 
         bool generate(PageKey key, uint32_t pageIndex, CUstream stream);
 

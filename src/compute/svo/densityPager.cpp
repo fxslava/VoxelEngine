@@ -150,6 +150,7 @@ void DensityPager::destroy() {
     m_ownedStore.clear();
 
     m_regenerate = nullptr;
+    m_composeLive = nullptr;
 
     m_cuda = nullptr;
     m_svo  = nullptr;
@@ -235,6 +236,8 @@ ResidencyStatus DensityPager::uploadEdit(int32_t cx, int32_t cy, int32_t cz,
     const auto& world = m_svo->getWorldConfig();
     if (terrain && !m_terrain.apply(m_svo->getVoxelPool(0) + size_t(slot) * SVO_PAGE_VOXELS,
                                    cy, world.worldMin.y, world.getVoxelSizeX(), stream))
+        return ResidencyStatus::Missing;
+    if (m_composeLive && !m_composeLive(cx, cy, cz, slot, stream))
         return ResidencyStatus::Missing;
     regenerateMips(macro, slot, stream);
     tracePage("fillEdit",{0,cx,cy,cz},slot,revision+terrain);
@@ -419,7 +422,9 @@ ResidencyStatus DensityPager::makeResidentComposed(int32_t cx, int32_t cy, int32
         m_slotRevision[slot] = terrain;
         regenerated = true;
     }
-    if (regenerated) regenerateMips(macroIdx, outPageIndex, stream);
+    if (m_composeLive && !m_composeLive(cx, cy, cz, outPageIndex, stream))
+        return pending();
+    if (regenerated || (decoded && m_composeLive)) regenerateMips(macroIdx, outPageIndex, stream);
     tracePage(regenerated ? "fillComposed" : "fillDecoded",{0,cx,cy,cz},slot,terrain);
 
     const uint32_t* table = m_svo->getHostPageTable();
@@ -522,6 +527,7 @@ ResidencyStatus DensityPager::makeResidentStreamed(int32_t cx, int32_t cy, int32
 void DensityPager::setRegenerator(Regenerator regenerator) {
     const bool was = allowsDiscard();
     m_regenerate = std::move(regenerator);
+    if (!m_regenerate) m_composeLive = nullptr;
 
     if (was != allowsDiscard()) {
         LOG_INFO("[DensityPager] Procedural density may now be {} on eviction.",

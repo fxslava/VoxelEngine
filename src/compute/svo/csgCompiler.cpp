@@ -51,8 +51,9 @@ namespace {
 
     class Compiler {
     public:
-        Compiler(const CsgTree& tree, const WorldBounds& query, uint64_t onlyLayer)
-            : m_tree(tree), m_query(query), m_onlyLayer(onlyLayer) {}
+        Compiler(const CsgTree& tree, const WorldBounds& query, uint64_t onlyLayer,
+                 bool seedDensity)
+            : m_tree(tree), m_query(query), m_onlyLayer(onlyLayer), m_seedDensity(seedDensity) {}
 
         CsgProgramBuild run();
 
@@ -71,6 +72,7 @@ namespace {
         const WorldBounds m_query;
 
         const uint64_t    m_onlyLayer = 0;
+        const bool        m_seedDensity;
 
         std::vector<LocalNode> m_nodes;
         CsgProgramBuild        m_build;
@@ -310,6 +312,18 @@ namespace {
             touched     = true;
         }
 
+        // Seed the stack, never a grouped operand. A nested A-B still means
+        // exactly A-B. A subtract-only *layer* now cuts the terrain even on
+        // pages where every additive layer was culled. Single-object export
+        // keeps its previous unseeded expression.
+        if (m_seedDensity && !m_onlyLayer) {
+            LocalNode density;
+            density.isLeaf = true;
+            density.pushOp = CSG_OP_PUSH_DENSITY;
+            accumulator = static_cast<uint32_t>(m_nodes.size());
+            m_nodes.push_back(density);
+        }
+
         for (const uint64_t layerUuid : m_tree.layerStack()) {
             if (m_onlyLayer != 0) break;
 
@@ -324,7 +338,18 @@ namespace {
                 // space. Skipping it would restore A in every page outside B.
                 if (layer->isProceduralLayer && layer->op == core::VoxelBlendMode::Intersect) {
                     const auto* content = m_tree.find(layer->layerContent);
-                    if (content && content->effectiveEnabled) accumulator = kNoNode;
+                    if (content && content->effectiveEnabled) {
+                        accumulator = kNoNode;
+                        if (m_seedDensity) {
+                            // A seeded intersection with air must write air.
+                            // Skipping the page would leave the input intact.
+                            LocalNode empty;
+                            empty.isLeaf = true;
+                            accumulator = static_cast<uint32_t>(m_nodes.size());
+                            m_nodes.push_back(empty);
+                            touched = true;
+                        }
+                    }
                 }
                 continue;
             }
@@ -383,6 +408,7 @@ namespace {
                                                                : CsgProgramForm::General);
 
         header.flags         = m_usesCanvas ? kCsgFlagReadsCanvas : 0u;
+        if (m_seedDensity && !m_onlyLayer) header.flags |= kCsgFlagReadsDensity;
         header.programBytes  = csgProgramBytes(m_leafCount);
 
         uint32_t hash = 2166136261u;
@@ -405,8 +431,8 @@ namespace {
 }
 
 CsgProgramBuild compileCsgProgram(const CsgTree& tree, const WorldBounds& chunkQuery,
-                                  uint64_t onlyLayerUuid) {
-    Compiler compiler(tree, chunkQuery, onlyLayerUuid);
+                                  uint64_t onlyLayerUuid, bool seedDensity) {
+    Compiler compiler(tree, chunkQuery, onlyLayerUuid, seedDensity);
     return compiler.run();
 }
 
@@ -436,12 +462,13 @@ namespace {
         uint64_t                      onlyLayer;
         uint32_t                      maxPieces;
         std::vector<CsgProgramPiece>& out;
+        bool                          seedDensity;
 
         void split(const uint32_t (&lo)[3], const uint32_t (&hi)[3]) {
             if (out.size() >= maxPieces) return;
 
             const CsgProgramBuild build =
-                compileCsgProgram(tree, subBoxBounds(page, lo, hi), onlyLayer);
+                compileCsgProgram(tree, subBoxBounds(page, lo, hi), onlyLayer, seedDensity);
 
             if (!build.overflowed) {
                 if (build.isBaseOnly) return;
@@ -492,14 +519,14 @@ namespace {
 
 uint32_t compileCsgPageProgram(const CsgTree& tree, const CsgPageQuery& page,
                                uint64_t onlyLayerUuid, uint32_t maxPieces,
-                               std::vector<CsgProgramPiece>& out) {
+                               std::vector<CsgProgramPiece>& out, bool seedDensity) {
     out.clear();
     if (page.dim == 0 || !(page.voxelStep > 0.0f) || maxPieces == 0) return 0;
 
     const uint32_t lo[3] = { 0u, 0u, 0u };
     const uint32_t hi[3] = { page.dim - 1u, page.dim - 1u, page.dim - 1u };
 
-    PieceSplitter splitter{ tree, page, onlyLayerUuid, maxPieces, out };
+    PieceSplitter splitter{ tree, page, onlyLayerUuid, maxPieces, out, seedDensity };
     splitter.split(lo, hi);
 
     return static_cast<uint32_t>(out.size());

@@ -151,7 +151,7 @@ float shape(uint op, uint leaf, float3 position) {
     return result;
 }
 
-float evaluate(uint program, float3 position) {
+float evaluate(uint program, float3 position, float baseDistance) {
     float stack[8] = {0,0,0,0,0,0,0,0};
     uint sp = 0;
     uint count = source.Load(program) & 65535;
@@ -160,7 +160,9 @@ float evaluate(uint program, float3 position) {
         uint op = word & 255;
         uint index = (word >> 8) & 65535;
         if (op < 16) {
-            stack[sp] = shape(op, program + 1040 + index * 144, position);
+            [branch] if (op == 9) stack[sp] = baseDistance; // CSG_OP_PUSH_DENSITY
+            else if (op == 0) stack[sp] = 1e9f;
+            else stack[sp] = shape(op, program + 1040 + index * 144, position);
             ++sp;
         } else {
             float k = asfloat(source.Load(program + 528 + index * 4));
@@ -171,7 +173,9 @@ float evaluate(uint program, float3 position) {
     return stack[0];
 }
 
-uint proceduralDensity(uint program, float3 position, float stepSize, float band) {
+uint proceduralDensity(uint program, float3 position, float stepSize, float band, uint value) {
+    // Match densityDequantise. Empty air is the smooth union identity.
+    float baseDistance = value ? (127.0f - float(value)) / 127.0f * band : 1e9f;
 #if FILTER_CSG
     // Four-point tetrahedral quadrature matches the first two moments
     // of the voxel box. Integrate the bounded field after CSG, using the
@@ -183,13 +187,13 @@ uint proceduralDensity(uint program, float3 position, float stepSize, float band
             float x = (i & 1) ? 1 : -1;
             float y = (i & 2) ? 1 : -1;
             float3 offset = float3(x, y, x*y) * (0.288675135f * stepSize);
-            float d = evaluate(program, position + offset);
+            float d = evaluate(program, position + offset, baseDistance);
             sum += clamp(127.0f - d / band * 127.0f, 0.0f, 255.0f);
         }
         return uint(sum * 0.25f + 0.5f);
     }
 #endif
-    return quantise(evaluate(program, position), band);
+    return quantise(evaluate(program, position, baseDistance), band);
 }
 #endif
 
@@ -240,12 +244,6 @@ void Generate(uint3 id : SV_DispatchThreadID) {
     if (job.z == 1) {
         value = density.Load((page.w * count + id.x) * 4) & 255;
     }
-#if LIVE_CSG
-    if (job.y != 0) {
-        float3 position = worldMin + float3(asint(page.xyz) * 32 + int3(local)) * stepSize;
-        value = proceduralDensity(job.y, position, stepSize, band);
-    }
-#endif
     uint halo = (local.x >> 5) | ((local.z >> 5) << 1) | ((local.y >> 5) << 2);
     uint index = (local.x & 31) + (local.z & 31)*32 + (local.y & 31)*1024;
     [loop] for (uint i = 0; i < job.w; ++i) {
@@ -265,6 +263,12 @@ void Generate(uint3 id : SV_DispatchThreadID) {
         uint sampleByte = (packed >> ((index & 3) * 8)) & 255;
         value = mode == 0xffffffffu ? sampleByte : blend(mode, value, sampleByte, asfloat(source.Load(address + 4)), band);
     }
+#if LIVE_CSG
+    if (job.y != 0) {
+        float3 position = worldMin + float3(asint(page.xyz) * 32 + int3(local)) * stepSize;
+        value = proceduralDensity(job.y, position, stepSize, band, value);
+    }
+#endif
     if (stencil == 0 && radiusDab > 0 && stepSize == baseStep) {
         float3 pos = worldMin + float3(asint(page.xyz) * 32 + int3(local)) * stepSize;
         float d = distance(center, pos) - radiusDab;

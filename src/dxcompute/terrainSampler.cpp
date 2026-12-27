@@ -84,10 +84,12 @@ namespace {
 }
 
 TerrainSampler captureSampler(ID3D12Device* device, const entt::registry& scene,
-                              compute::svo::VoxelDataProvider* provider, bool includeTerrain) {
+                              compute::svo::VoxelDataProvider* provider, bool includeTerrain,
+                              bool includeProcedural) {
     auto sampler = std::make_shared<Sampler>();
     sampler->source.initialize(device,scene);
     sampler->source.setProvider(provider);
+    sampler->source.setIncludeProcedural(includeProcedural);
     // Lazy allocation. A cancelled or unused query needs no private queue.
     return [sampler, gpu=ComPtr<ID3D12Device>(device), includeTerrain](auto key, uint8_t* dst) {
         if (!sampler->readback) sampler->initialize(gpu.Get());

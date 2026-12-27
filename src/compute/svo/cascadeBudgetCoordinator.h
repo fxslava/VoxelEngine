@@ -112,7 +112,6 @@ namespace compute::svo {
         uint32_t applyOperations(std::vector<PageOperation>& ops);
 
         bool releasePage(PageKey key);
-        bool retireLeaf(PageKey key) { return !isVisible(key) && revoke(key); }
 
         uint32_t pageOf(PageKey key) const;
 

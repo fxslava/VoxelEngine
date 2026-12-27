@@ -4,6 +4,7 @@
 #include "compute/cudaManager.h"
 #include "compute/svo/coarsePageSpace.h"
 #include "compute/svo/adaptiveResidency.h"
+#include "compute/svo/cudaCacheCapacity.h"
 #include "compute/svo/coarsePager.h"
 #include "compute/svo/densityPager.h"
 #include "compute/svo/geometryTrace.h"
@@ -25,7 +26,6 @@
 #include <vector>
 
 namespace compute::svo {
-    inline constexpr uint64_t kMeshGovernorPercent = 85;
     struct VirtualGeometryConfig {
         uint32_t maxChunksPerBatch = 64;
 

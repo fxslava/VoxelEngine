@@ -1507,9 +1507,7 @@ namespace compute::render {
             // Report historical budget removals for a currently unresolved run.
             if (report.journalPublished > 0 && report.journalEvicted == 0
                 && report.journalBudgetEvicted > 0 && !report.cascadeResolved[report.lod]) {
-                LOG_WARN("[UnitPick]   this run was published {} time(s) and swept out of a "
-                         "full mesh pool {} time(s), never evicted. Nothing about the camera "
-                         "can cause that -- the pool cannot hold what the bands want.",
+                LOG_WARN("[UnitPick] Run absent after {} publications and {} budget removals.",
                          report.journalPublished, report.journalBudgetEvicted);
             }
         }

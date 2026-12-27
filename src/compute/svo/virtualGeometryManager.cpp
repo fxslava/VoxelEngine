@@ -16,12 +16,6 @@
 #include <vector>
 
 namespace compute::svo {
-    namespace {
-        constexpr uint32_t kSeedVerticesPerMesh = 4096;
-
-        constexpr uint32_t kFreeSlotHeadroomPercent = 90;
-    }
-
     bool VirtualGeometryManager::meshEnabled() const {
         return m_ping != nullptr && m_ping->isReady();
     }
@@ -386,10 +380,13 @@ namespace compute::svo {
     }
 
     void VirtualGeometryManager::submitVisible(const uint32_t* packedPageIds, uint32_t count) {
-        m_visibleScratch.clear();
+        // Coalesce deferred observations until the adaptive consumer runs.
+        // Never replay one readback as observations on successive ticks.
+        if (!adaptiveTraversal()) m_visibleScratch.clear();
         if (!m_feedbackEnabled || !packedPageIds || !m_svo) return;
 
-        m_visibleScratch.reserve(count);
+        const bool combine = !m_visibleScratch.empty();
+        m_visibleScratch.reserve(m_visibleScratch.size()+count);
         for (uint32_t i = 0; i < count; ++i) {
             const uint32_t packed = packedPageIds[i];
             if (!core::pageIdIsValid(packed)) continue;
@@ -409,6 +406,13 @@ namespace compute::svo {
             if (macroIdx >= cells) continue;
 
             m_visibleScratch.push_back({ macroIdx, lod });
+        }
+        if (combine) {
+            std::sort(m_visibleScratch.begin(),m_visibleScratch.end(),[](auto a,auto b) {
+                return a.lod != b.lod ? a.lod < b.lod : a.macroIdx < b.macroIdx;
+            });
+            m_visibleScratch.erase(std::unique(m_visibleScratch.begin(),m_visibleScratch.end(),
+                [](auto a,auto b){ return a.lod == b.lod && a.macroIdx == b.macroIdx; }),m_visibleScratch.end());
         }
     }
 
@@ -608,6 +612,12 @@ namespace compute::svo {
             const auto l = visible.lod;
             if (bakeableAt(l)) hits.push_back(makePageKey(cx>>l,cy>>l,cz>>l,l));
         }
+        m_stats.feedbackChunks=uint32_t(m_visibleScratch.size());
+        tracePage("feedbackConsumed",{},m_stats.feedbackChunks,m_stats.updateTicks);
+        if (traceDecisions())
+            for (auto k : hits)
+                tracePage("feedback",{pageKeyLod(k),pageKeyX(k),pageKeyY(k),pageKeyZ(k)});
+        m_visibleScratch.clear();
         const auto& mesh = m_ping->stats();
         const auto limit = unsigned(uint64_t(mesh.capacityVertices)*kMeshGovernorPercent/100);
         if (wave41Tracing()) {
@@ -624,14 +634,26 @@ namespace compute::svo {
         const bool densityBlocked = m_pages && !free && m_stats.densityNeeded &&
             m_pages->residencyStats().lastAdditions &&
             m_pages->residencyStats().lastBound == MatchBound::Supply;
-        // A warm density cache can remain completely full after streaming
-        // has settled. Price only current page demand in the soft control.
+        // Warm runs outside the last camera partition are reclaimable.
+        // Count only represented camera pages when pricing optional detail.
+        uint32_t active=0, vertices=0;
+        for (auto c : m_frontier) {
+            const auto k=c.key;
+            const auto l=pageKeyLod(k);
+            const auto x=pageKeyX(k)<<l, y=pageKeyY(k)<<l, z=pageKeyZ(k)<<l;
+            if (!inGrid(x,y,z)) continue;
+            const auto* r=m_resolution->find(macroIndex(x,y,z));
+            if (r && r->lod[l].valid()) {
+                vertices+=r->lod[l].vertexCount;
+                ++active;
+            } else if (m_emptyPairs.count(makePageKey(x,y,z,l))) ++active;
+        }
+        tracePage("meshDemand",{},active,vertices);
         const AdaptiveResidency::Load load{std::min(density,m_stats.densityNeeded),density+free,
-            mesh.liveVertices,limit,densityBlocked,m_pendingMinimum != 0 || mesh.liveVertices > limit};
+            vertices,limit,densityBlocked,m_pendingMinimum != 0 || vertices > limit};
         m_adaptive.update(load);
         unsigned floor=m_minimumLod;
-        const unsigned optional=AdaptiveResidency::headroom(roots,load,
-            mesh.liveMeshes+unsigned(m_emptyPairs.size()),floor);
+        const unsigned optional=AdaptiveResidency::headroom(roots,load,active,floor);
         const auto* source=m_pager ? m_pager->provider() : nullptr;
         const auto interest=source ? source->terrain().previewInterest() : SpatialInterest{};
         m_adaptive.refine(roots,hits,m_gridX,m_gridY,m_gridZ,optional,
@@ -726,7 +748,7 @@ namespace compute::svo {
 
         if (traceDecisions()) {
             for (const auto& c : m_vista.needed()) traceMesh("root", c.key, 0);
-            for (const auto& hit : m_visibleScratch) {
+            if (!adaptiveTraversal()) for (const auto& hit : m_visibleScratch) {
                 uint32_t x, y, z;
                 chunkOf(hit.macroIdx,x,y,z);
                 traceMesh("feedback", makePageKey(x,y,z,hit.lod), 0);
@@ -735,8 +757,6 @@ namespace compute::svo {
                 for (auto k : *view.feedbackSplits) traceMesh("split", k, 0);
         }
         if (adaptiveTraversal()) {
-            m_stats.feedbackChunks=uint32_t(m_visibleScratch.size());
-            m_visibleScratch.clear(); // a delayed readback counts as one observation
             m_vistaRender.buildCover(m_leaves,*m_resolution,m_selected);
             m_adaptive.retireInterests(m_leaves,[&](PageKey k) {
                 const auto l=pageKeyLod(k);
@@ -941,20 +961,10 @@ namespace compute::svo {
 
         const render::PingPongMeshCacheStats& vtx = m_ping->stats();
 
-        // Convert append headroom to a count of estimated mesh grants.
-        // These queue entries do not reserve vertices or scratch space.
-        const auto percent = m_minimumLod ? kMeshGovernorPercent : kFreeSlotHeadroomPercent;
-        const uint64_t ceiling = (uint64_t(vtx.capacityVertices) * percent) / 100ull;
-        if (vtx.activeHead >= ceiling) return;
-
-        const uint64_t headroom = ceiling - vtx.activeHead;
-
-        const uint32_t perMesh = (vtx.liveMeshes != 0 && vtx.liveVertices != 0)
-                                     ? std::max(1u, vtx.liveVertices / vtx.liveMeshes)
-                                     : kSeedVerticesPerMesh;
-
-        const uint64_t slots = std::min<uint64_t>(headroom / perMesh, m_config.maxChunksPerBatch);
-
+        // A fragmented tail is compactable by promoteScratch. The planner
+        // estimates admissions, then publication checks the actual vertex cost.
+        const auto slots = meshAdmissionCount(vtx.capacityVertices,vtx.liveVertices,
+                                              vtx.liveMeshes,m_config.maxChunksPerBatch);
         m_freeSlots.reserve((size_t)slots);
         for (uint64_t i = 0; i < slots; ++i) m_freeSlots.push_back(m_nextSlotId++);
     }
@@ -1255,7 +1265,7 @@ namespace compute::svo {
         }
 
         if (wave41Tracing()) {
-            traceMesh(op.addKey == kInvalidPageKey ? "meshCold" : "meshReplacement",op.evictKey,m_ping->liveVertices());
+            traceMesh("meshReplacement",op.evictKey,m_ping->liveVertices());
             traceMesh("evict", op.evictKey, bakedRevision(op.evictKey));
         }
         m_bakedRevisions.erase(op.evictKey);
@@ -1267,21 +1277,8 @@ namespace compute::svo {
     void VirtualGeometryManager::applyOperations(const std::vector<GeometryOperation>& ops) {
         m_batch.clear();
         m_committed.clear();
-        if (adaptiveTraversal() && m_pages && !m_frontier.empty()) {
-            const bool slack = !m_minimumLod && m_ping->liveVertices() < .80f*m_ping->capacityVertices();
-            const auto since=AdaptiveResidency::retainSince(m_pages->coordinatorView().frame(),slack);
-            m_pages->retireColdLeaves(m_densitySeen,since);
-            size_t paired=0;
-            for (auto& op : ops) if (op.evicts()) ++paired;
-            for (size_t i=paired; i<m_frame.evictions().size(); ++i) {
-                const auto& e=m_frame.evictions()[i];
-                if (retireCold(e.lastVisibleFrame,AdaptiveResidency::retainSince(m_resolution->selectionTick(),slack))) {
-                    GeometryOperation retire;
-                    retire.evictKey=e.key;
-                    evictOne(retire);
-                }
-            }
-        }
+        // Temperature ranks eligible victims. Age alone is not a request
+        // for storage. Density and mesh each fund their own replacements.
         if (ops.empty() && m_densityNeeded.empty()) return;
 
         m_densityFilled.clear();
@@ -1986,7 +1983,8 @@ namespace compute::svo {
         // Poll the latest event pair. Promotion can already have issued a compaction.
         m_ping->sampleCompactTiming();
 
-        m_ping->compactAndSwap(m_stream);
+        if (!promoted.compacted && m_ping->stats().activeHead > m_ping->liveVertices())
+            m_ping->compactAndSwap(m_stream);
 
         {
             PROFILE_CPU_LANE(core::ProfileLane::MainThread, "Publish batch");
@@ -2055,7 +2053,12 @@ namespace compute::svo {
             }
 
             if (published.valid()) m_emptyPairs.erase(chunk.key);
-            if (chunk.match.evicts() && published.valid()) evictOne(chunk.match);
+            // The camera and the physical load can change during the estimate.
+            // A proposed exchange is not authority to revoke a newly needed run.
+            if (chunk.match.evicts() && published.valid() &&
+                requiresMeshVictim(m_ping->capacityVertices(),m_ping->liveVertices(),
+                                   m_neededSeen.count(chunk.match.evictKey) != 0))
+                evictOne(chunk.match);
             if (chunk.match.refresh) ++m_stats.refreshed;
             if (wave41Tracing() && (chunk.match.refresh || published.valid()))
                 traceMesh(chunk.match.refresh ? "publish" : "add", chunk.key, chunk.contentRevision);
@@ -2140,6 +2143,7 @@ namespace compute::svo {
                 if (state != CUDA_ERROR_NOT_READY) CUDA_CHECK(state);
                 // One bounded batch in flight. Preserve the previous front and
                 // avoid writing either the pinned block or sampled pages.
+                tracePage("feedbackDeferred",{},uint32_t(m_visibleScratch.size()),m_stats.updateTicks);
                 ++m_stats.estimateDeferredFrames;
                 m_stats.updateCpuMicros = static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(

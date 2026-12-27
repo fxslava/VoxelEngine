@@ -66,7 +66,6 @@ namespace compute::svo {
                                std::vector<PageOperation>& out,
                                const std::unordered_set<PageKey>* protectedPages = nullptr);
 
-        void retireColdLeaves(const std::unordered_set<PageKey>& protectedPages, uint64_t retainSince);
 
         const PageResidencyStats& residencyStats() const { return m_residency; }
         void resetResidencyStats() { m_residency = PageResidencyStats{}; }

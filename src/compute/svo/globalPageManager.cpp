@@ -131,7 +131,12 @@ namespace compute::svo {
                 const auto note = [&](const char* event, PageKey k) {
                     tracePage(event,{pageKeyLod(k),pageKeyX(k),pageKeyY(k),pageKeyZ(k)},op.page,0);
                 };
-                if (op.evicted) note("densityEvict", op.evictKey);
+                if (op.evicted) {
+                    note("densityReplacement",op.evictKey);
+                    note("densityEvict", op.evictKey);
+                }
+                if (op.granted) note(op.evicted ? "densityReuse" : "densityFree",op.addKey);
+                else note("densityRefused",op.addKey);
                 if (op.granted) note("densityAdd", op.addKey);
             }
             if (!op.granted)     ++m_residency.refused;
@@ -154,8 +159,10 @@ namespace compute::svo {
                 if (protectedPages.count(k) || m_budget.residentChildren(k) ||
                     !retireCold(m_budget.lastVisibleFrame(k),retainSince)) continue;
                 const auto slot=m_budget.pageOf(k);
-                if (m_budget.retireLeaf(k))
+                if (m_budget.retireLeaf(k)) {
+                    tracePage("densityCold",{l,pageKeyX(k),pageKeyY(k),pageKeyZ(k)},slot,m_budget.freePages()-1);
                     tracePage("densityEvict",{l,pageKeyX(k),pageKeyY(k),pageKeyZ(k)},slot,0);
+                }
             }
         }
     }

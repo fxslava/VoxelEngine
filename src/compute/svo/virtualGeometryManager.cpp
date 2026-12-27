@@ -630,12 +630,17 @@ namespace compute::svo {
         }
         const auto& mesh = m_ping->stats();
         const auto limit = unsigned(uint64_t(mesh.capacityVertices)*kMeshGovernorPercent/100);
+        if (wave41Tracing()) {
+            tracePage("meshLoad",{},limit,mesh.liveVertices);
+            tracePage("meshHead",{},mesh.capacityVertices,mesh.activeHead);
+        }
         unsigned density = 0, free = 0;
         if (m_pages) {
             for (unsigned l=0; l<SVO_MAX_LODS; ++l)
                 density += m_pages->coordinatorView().residentPages(l);
             free = m_pages->coordinatorView().freePages();
         }
+        tracePage("densityLoad",{},density+free,density);
         const bool densityBlocked = m_pages && !free && m_stats.densityNeeded &&
             m_pages->residencyStats().lastAdditions &&
             m_pages->residencyStats().lastBound == MatchBound::Supply;
@@ -1084,10 +1089,22 @@ namespace compute::svo {
             // on ResidencyGrant in the header for why that is safe and where it is not.
             DeferredPageCopy copy;
 
+            const auto report = [&](auto st) {
+                if (!wave41Tracing()) return;
+                using State = decltype(st);
+                const char* event = st == State::Uploaded ? "densityUpload" :
+                    st == State::Deferred ? "densityCopy" :
+                    st == State::Pending ? "stagingPending" :
+                    st == State::ArenaFull ? "densityDenied" :
+                    st == State::Invalid ? "cascadeInvalid" :
+                    st == State::Missing ? "providerMissing" : nullptr;
+                if (event) tracePage(event,{pageKeyLod(dependency),n[0],n[1],n[2]},page,chunk.contentRevision);
+            };
             if (coarse) {
                 const CoarsePager::BatchedCoarseResidency st =
                     m_coarsePager->makeResidentBatched(lod, unitIdx, page, copy, m_stream);
 
+                report(st);
                 refused = (st == CoarsePager::BatchedCoarseResidency::ArenaFull
                         || st == CoarsePager::BatchedCoarseResidency::Pending
                         || st == CoarsePager::BatchedCoarseResidency::Invalid);
@@ -1103,6 +1120,7 @@ namespace compute::svo {
                     n[0], n[1], n[2], page, copy,
                     DensityPager::ResidencyPurpose::BoundarySample, m_stream);
 
+                report(st);
                 refused = (st == DensityPager::BatchedResidency::ArenaFull
                         || st == DensityPager::BatchedResidency::Pending
                         || st == DensityPager::BatchedResidency::Invalid);
@@ -1235,6 +1253,7 @@ namespace compute::svo {
                 uint32_t page = UINT32_MAX;
                 const auto status = m_pager->makeResident(
                     n[0], n[1], n[2], page, m_stream, DensityPager::ResidencyPurpose::BoundarySample);
+                if (status == ResidencyStatus::Decoded) tracePage("densityCompose",{0,n[0],n[1],n[2]},page);
                 if (status == ResidencyStatus::Missing || status == ResidencyStatus::ArenaFull
                     || status == ResidencyStatus::Invalid) {
                     m_densityPending.insert(makePageKey(n[0], n[1], n[2], 0));
@@ -1288,7 +1307,10 @@ namespace compute::svo {
             m_ping->releaseRun(stale.macroIdx, stale.lod, stale.run.storageTag);
         }
 
-        if (wave41Tracing()) traceMesh("evict", op.evictKey, bakedRevision(op.evictKey));
+        if (wave41Tracing()) {
+            traceMesh(op.addKey == kInvalidPageKey ? "meshCold" : "meshReplacement",op.evictKey,m_ping->liveVertices());
+            traceMesh("evict", op.evictKey, bakedRevision(op.evictKey));
+        }
         m_bakedRevisions.erase(op.evictKey);
         noteJournal(op.evictKey, [](BakeJournalEntry& e) { ++e.evicted; });
 
@@ -1467,7 +1489,10 @@ namespace compute::svo {
                 break;
             }
         }
-        if (wave41Tracing()) traceMesh("evict", key, bakedRevision(key));
+        if (wave41Tracing()) {
+            traceMesh("meshGovernor",key,m_ping->liveVertices());
+            traceMesh("evict", key, bakedRevision(key));
+        }
         m_bakedRevisions.erase(key);
         noteJournal(makePageKey((int32_t)cx, (int32_t)cy, (int32_t)cz, lod),
                     [](BakeJournalEntry& e) { ++e.budgetEvicted; });
@@ -1948,6 +1973,8 @@ namespace compute::svo {
             chunk.vertices = m_hostVertices[i];
             if (chunk.vertices) {
                 chunk.pending = m_ping->appendMesh(chunk.macroIdx, chunk.lod, chunk.vertices);
+                if (wave41Tracing()) traceMesh(!chunk.pending.valid() ? "scratchDenied" :
+                    chunk.match.refresh ? "scratchRefresh" : "scratchAdd", chunk.key, chunk.vertices);
                 if (!chunk.pending.valid()) {
                     ++m_stats.allocFailures;
                     if (chunk.match.evicts()) ++m_stats.evictionsWithheld;
@@ -2140,6 +2167,8 @@ namespace compute::svo {
             // mask releases whatever run the record already held, so a chunk that failed to
             // re-bake would lose the mesh it was still drawing -- an allocation failure
             // turned into a hole. Leave the record alone and let the next frame ask again.
+            if (wave41Tracing()) traceMesh(published.valid() ? "meshCommit" :
+                !chunk.vertices ? "meshEmpty" : "meshDenied",chunk.key,chunk.vertices);
             if (!published.valid() && chunk.vertices != 0) {
                 noteJournal(chunk.key, [](BakeJournalEntry& e) { ++e.withheld; });
                 if (chunk.match.refresh) ++m_stats.refreshDeferred;
@@ -2309,6 +2338,45 @@ namespace compute::svo {
                 : m_config.maxChunksPerBatch;
             m_frame.phase2(m_freeSlots, admissions, requestCapacity(), focus, grouped,
                            m_pages ? kRefreshesPerFrame : SIZE_MAX, adaptiveTraversal() ? &m_selected : nullptr);
+            if (traceDecisions()) {
+                // Both phases have run, but no ledger mutations have been issued.
+                const auto record = [&](const char* event, PageKey k, uint32_t cost, uint64_t value) {
+                    const auto l = pageKeyLod(k);
+                    const auto shift = coarseAt(l) ? l : 0u;
+                    tracePage(event, {l,pageKeyX(k)>>shift,pageKeyY(k)>>shift,pageKeyZ(k)>>shift},cost,value);
+                };
+                tracePage("replayStart",{},admissions,m_stats.updateTicks);
+                unsigned mask=0;
+                for (unsigned l=0; l<SVO_MAX_LODS; ++l)
+                    if (coarseAt(l)) mask |= 1u << l;
+                tracePage("replayGrouped",{},mask);
+                tracePage("replayFree",{},uint32_t(m_freeSlots.size()),requestCapacity());
+                tracePage("replayClock",{},!m_minimumLod && m_ping->liveVertices() < .80f*m_ping->capacityVertices(),
+                          m_resolution->selectionTick());
+                if (focus != kInvalidPageKey) record("replayFocus",focus,0,0);
+                for (auto c : m_needed) {
+                    uint32_t distance;
+                    std::memcpy(&distance,&c.distSq,sizeof(distance));
+                    record("replayNeed",c.key,c.guaranteed,distance);
+                }
+                std::vector<ResidentPageView> live;
+                collectResidentPages(live);
+                for (const auto& r : live) {
+                    const auto& run = m_resolution->find(r.slot)->lod[pageKeyLod(r.key)];
+                    record("replayLive",r.key,run.vertexCount,r.lastVisibleFrame);
+                    if (needsRefresh(r.key)) record("replayDirty",r.key,0,contentRevision(r.key));
+                }
+                for (auto k : m_emptyPairs) {
+                    record("replayEmpty",k,0,bakedRevision(k));
+                    if (needsRefresh(k)) record("replayDirty",k,0,contentRevision(k));
+                }
+                for (auto k : m_selected)
+                    tracePage("replaySelected",{pageKeyLod(k),pageKeyX(k),pageKeyY(k),pageKeyZ(k)});
+                unsigned order=0;
+                for (const auto& op : m_frame.batch())
+                    record(op.refresh ? "replayRefresh" : "replayAdmit",op.addKey,order++,0);
+                tracePage("replayEnd");
+            }
             buildDensityNeeded();
         }
         m_stats.phase2CpuMicros = static_cast<uint64_t>(

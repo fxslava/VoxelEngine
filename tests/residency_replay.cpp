@@ -1,5 +1,6 @@
 // Host-only queue replay. The captured snapshot, never this test, drives the next tick.
 #include "compute/svo/adaptiveResidency.h"
+#include "compute/svo/cudaCacheCapacity.h"
 #include "dxcompute/residency.h"
 #include <nlohmann/json.hpp>
 #include <iostream>
@@ -9,6 +10,16 @@ using namespace compute::svo;
 using Json = nlohmann::json;
 
 namespace {
+// No append cursor enters this calculation. A compactable 90k cursor
+// and a contiguous 84k cursor expose the same live cost and one grant.
+static_assert(meshAdmissionCount(100000,84000,84,24)==1);
+static_assert(meshAdmissionCount(100000,85000,85,24)==0);
+static_assert(meshAdmissionCount(100000,0,0,3)==3);
+static_assert(meshAdmissionCount(UINT32_MAX,0,0,24)==24);
+static_assert(!requiresMeshVictim(100000,85000,false));
+static_assert(!requiresMeshVictim(100000,85001,true));
+static_assert(requiresMeshVictim(100000,85001,false));
+
 PageKey anchor(PageKey k) {
     auto l = pageKeyLod(k);
     if (l >= SVO_MAX_LODS) throw std::invalid_argument("out-of-range LOD");

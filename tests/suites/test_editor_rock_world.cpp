@@ -6,6 +6,7 @@
 #include "compute/svo/voxelDataProvider.h"
 #include "densityPagerFixture.h"
 #include "../support/hybrid_reference.h"
+#include "../support/profile_reference.h"
 #include "compute/streaming/packetContainer.h"
 #include "compute/svo/densityCompositor.h"
 #include "compute/svo/voxelGenerationSource.h"
@@ -681,6 +682,17 @@ protected:
         };
     }
 };
+
+TEST_F(PagedEditTest, ExtendedProfiles) {
+    for (auto profile : profile_reference::profiles) {
+        profile_reference::configure(registry,profile);
+        refreshTree();
+        ASSERT_GT(rocks.applyCsgEdits(cuda->getMainStream()),0u);
+        profile_reference::verify("CUDA",profile,[&](int page,int x,int y,int z) {
+            return densityViaPager(float(page*32+x),float(y),float(z));
+        });
+    }
+}
 
 TEST_F(PagedEditTest, HybridSubtraction) {
     using namespace compute::svo;

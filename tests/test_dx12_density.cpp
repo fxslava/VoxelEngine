@@ -1,5 +1,6 @@
 #include "dxcompute/density.h"
 #include "support/hybrid_reference.h"
+#include "support/profile_reference.h"
 #include "dxcompute/authoring.h"
 #include "dxcompute/terrainSampler.h"
 #include "dxcompute/offlineBake.h"
@@ -208,6 +209,26 @@ namespace {
                 std::printf("Hybrid DX12 %s: 266240 render and 262144 private samples exact "
                             "(height, solid, masked voxel, edit)\n",ref::names[stage]);
             }
+        }
+        {
+            entt::registry scene;
+            core::GlobalVoxelSettings w;
+            w.worldMin = {-128,-32,-128};
+            w.worldMax = {128,96,128};
+            w.gridX = w.gridZ = 8;
+            w.gridY = 4;
+            core::SceneSerializer::setVoxelSettings(scene,w);
+            Density live;
+            live.initialize(device,scene);
+            for (auto profile : profile_reference::profiles) {
+                profile_reference::configure(scene,profile);
+                if (live.refresh(scene).isEmpty()) throw std::runtime_error("Missed profile change");
+                readPages(live, {{4,1,4,0,0,1},{5,1,4,0,1,1}});
+                profile_reference::verify("DX12",profile,[&](int page,int x,int y,int z) {
+                    return samples[page*volume + x + 33*z + 1089*y];
+                });
+            }
+            std::puts("DX12 cone, inverted cone, frustum and torus union and subtraction probes passed");
         }
         if (hybridOnly) return;
         readPages(density, {{0,0,0,0,1,1}, {0,0,0,1,0,0}});

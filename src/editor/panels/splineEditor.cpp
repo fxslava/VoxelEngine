@@ -3,6 +3,7 @@
 #include "editor/commands/editorUndo.h"
 #include "editor/input/editorShortcuts.h"
 #include "editor/modelQuery.h"
+#include "editor/sceneEdits.h"
 
 #include <algorithm>
 #include <cmath>
@@ -251,6 +252,11 @@ void SplineEditor::insert(Spline& spline, uint32_t span, float t) {
 }
 
 void SplineEditor::endDrag() {
+    if (vistaHandle) {
+        if (auto provider=vistaSource.lock()) provider->terrain().releaseVista(vistaHandle);
+        vistaHandle=0;
+        vistaSource.reset();
+    }
     if (before) {
         const auto entity = scene->findByUUID(owner);
         if (entity != entt::null)
@@ -291,6 +297,23 @@ void SplineEditor::drag(Spline& spline) {
             if (spline.profile==Profile::Circle) p.radius = std::clamp(old.radius*scale,.01f,10000.f);
             else if (gesture.part==Part::Width) p.width = std::clamp(old.width*scale,.01f,10000.f);
             else p.height = std::clamp(old.height*scale,.01f,10000.f);
+        }
+    }
+    // Refine the handle neighbourhood during direct manipulation. Long
+    // curves retain normal streaming outside the edit, including on release.
+    const auto* frame=scene->csgTree().globalTransform(owner);
+    if (auto provider=editsOf(scene->registry()); provider && frame && !frame->singular) {
+        const auto& knot=spline.points[gesture.index];
+        auto p=compute::svo::affineTransformPoint(frame->objectToWorld,knot.position);
+        const float reach=std::max({knot.radius,knot.width*.5f,knot.height*.5f})*
+            std::max(spline.scale.x,spline.scale.y)+std::hypot(spline.offset.x,spline.offset.y);
+        const double r=std::clamp(reach*frame->maxScale+2.f,2.f,48.f);
+        compute::svo::VistaRequest request{owner,{{p.x-r,p.y-r,p.z-r},{p.x+r,p.y+r,p.z+r}},0,0};
+        auto& store=provider->terrain();
+        if (!vistaHandle || !store.updateVista(vistaHandle,request)) {
+            if (auto old=vistaSource.lock()) old->terrain().releaseVista(vistaHandle);
+            vistaSource=provider;
+            vistaHandle=store.registerVista(request);
         }
     }
     scene->markDirty();

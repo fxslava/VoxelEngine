@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "density_csg.cuh"
+using uint = uint32_t;
 #include "../shaders/splineDistance.hlsli"
 #include "compute/svo/csgProfile.h"
 #include "rock_sdf.cuh"

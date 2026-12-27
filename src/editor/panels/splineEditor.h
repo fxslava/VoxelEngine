@@ -3,6 +3,9 @@
 #include "scene/sceneComponents.h"
 #include <imgui.h>
 #include <optional>
+#include <memory>
+
+namespace compute::svo { class VoxelDataProvider; }
 
 namespace editor {
 class EditorScene;
@@ -66,6 +69,8 @@ private:
     Handle hit, gesture;
     ImGuiKey dragKey = ImGuiKey_None;
     std::optional<Spline> before;
+    std::weak_ptr<compute::svo::VoxelDataProvider> vistaSource;
+    uint64_t vistaHandle = 0;
     ImVec2 origin{}, size{}, press{};
     DirectX::XMFLOAT4X4 screenToObject{};
 };

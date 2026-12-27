@@ -45,16 +45,27 @@ carrying signed rounding error into the next update in the same transaction.
 Exact arithmetic at a fixed point is independent of the number of frames.
 Live moving surfaces can change the next hit as the brush builds.
 
-Carry is transient float error keyed by layer and fine brick. It never
+Voxel Smooth uses six face neighbors and the center twice. It blends
+toward that unrounded mean with response 1 − exp(−rate × seconds),
+weighted by falloff and alpha. Each sweep reads the same pre-dab bytes,
+including edits already staged in this transaction. A missing in-grid
+neighbor fails the sweep. Beyond the grid a neighbor repeats the center.
+Heightfield Smooth uses four neighbors, skips holes and sums offsets
+from the center so a flat patch remains bit-exact.
+
+Clay and Smooth share transient float rounding error keyed by layer and
+fine brick. The error carries between operations in the stroke and never
 contains pre-stroke geometry. Eight hot pages use 1 MiB taken from the
-Clay stroke's revision-aware picking cache. Keeping the separate 64-page
+voxel stroke's revision-aware picking cache. Keeping the separate 64-page
 base cache intact avoids repeated ancestor readbacks at chunk seams. Colder errors spill into an auto-deleted
 scratch file with at most 4096 indexed pages. An I/O error or exhaustion
 aborts the stroke. Preview payload stays capped at 32 MiB. The request
 limits, scene format, history, regional invalidation and render cache
 budgets are unchanged. Each brush worker caches one active R16 texture
-(up to 8 MiB), with transient upload staging on DX12. The packed Clay
-dispatch adds a 128 KiB result plane per output and readback buffer.
+(up to 8 MiB), with transient upload staging on DX12. Clay and Smooth
+use the same 128 KiB residual plane per output and readback buffer.
+Voxel Smooth uploads six 1 KiB faces after the 32 KiB density and
+128 KiB error planes. The upload fits the previous seven-brick limit.
 Neither device falls back to software after a failed dispatch.
 
 Unprojected spherical Clay needs no ray normal. For projected dabs Hit
@@ -90,3 +101,11 @@ response against analytic values. Dispatch timings include transfers,
 fence completion and readback. The Wave 5.1 audit matches a revision and
 covering center page through Present return. Report unmatched revisions
 alongside this proxy. It cannot measure pixel visibility or scanout.
+
+The same probe logs 34 `[SmoothValidation]` cases. Run the scalar oracle
+with `out/native/NativeVoxelTests.exe --gtest_filter=TerrainSmooth.*`.
+It checks the response of both domains to an isolated impulse at 30, 60
+and 120 Hz, then translates masked bumps and pits through interior,
+face, edge and voxel corner positions. One path reads the private
+stroke and the other reopens committed data with a one-page read cache.
+The numerical checks are independent of viewport picking and shortcuts.

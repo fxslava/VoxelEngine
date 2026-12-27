@@ -62,3 +62,4 @@ struct LightingStats {
 // the async scene IO tasks, which only operate on private registries.
 inline LightingSettings gLightingSettings;
 inline LightingStats gLightingStats;
+inline std::array<float, 4> gLightingFixture{}; // Offline validation only. Never persisted.

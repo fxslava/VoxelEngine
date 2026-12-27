@@ -121,6 +121,8 @@ namespace physics {
         bool          planetActive = false;
 
         JPH::PhysicsSystem system;
+        // The broad phase outlives scene changes and individual terrain bridges.
+        uint32_t terrainInsertionsSinceRebuild = 0;
 
         JPH::TempAllocatorImpl   tempAllocator;
         JPH::JobSystemThreadPool jobSystem;

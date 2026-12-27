@@ -96,7 +96,8 @@ def summarize(case):
     trace = np.array([list(map(float,row.split())) for row in
                       re.findall(r'\[LightingStats\] ([^\r\n]+)',log)])
     # Ignore startup and isolate the unchanged camera, before any sun motion.
-    stationary = trace[(trace[:,0] >= 90) & (trace[:,0] < 134)]
+    start = 250 if 'Streaming' in frames else 90
+    stationary = trace[(trace[:,0] >= start) & (trace[:,0] < start+44)]
     names = 'frame pages initialized pending updates atlas_B shadows_B shadows_ms GI_ms composition_ms latency_ms'.split()
     if not len(stationary):
         raise ValueError(f'No static GPU timestamps for {case}')
@@ -125,6 +126,8 @@ def summarize(case):
             report['timings'] = dict(off_ms=a, on_ms=b, lighting_overhead_ms=b-a)
         if 'Return' in frames:
             report['display_rgb_mae']['route_return']=float(abs(image('Day')-image('Return')).mean())
+        if 'Streaming' in frames:
+            report['display_rgb_mae']['streaming']=float(abs(image('Streaming')-image('Day')).mean())
         if 'Underground' in frames:
             report['underground_mean_display_rgb']={s:float(image(s).mean()) for s in
                 ('Underground material','Underground direct','Underground bounce','Underground')}

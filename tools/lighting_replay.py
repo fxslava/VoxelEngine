@@ -128,6 +128,13 @@ def landscape(canyon):
                    light(321, 'Underground direct', 3),
                    light(322, 'Underground bounce', 6),
                    light(323, 'Underground')]
+    if not canyon:
+        # Keep the original day capture to expose streaming artifacts and
+        # wait another 160 frames before the matched isolation comparisons.
+        for cmd in frames[1:]:
+            if 'atFrame' in cmd:
+                cmd['atFrame'] += 160
+        frames.insert(1, light(135, 'Streaming'))
     return frames
 
 

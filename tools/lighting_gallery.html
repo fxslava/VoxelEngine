@@ -52,8 +52,8 @@ chamber:['Excavating a skylight','A controlled room cut into MountainCaves. Open
  ['Outside the camera','Open direct','Blocked direct'],['Shadow visibility','Closed shadow','Open shadow'],
  ['Refinement','First bounce','Red bounce'],['Around the corner','Recess direct','Recess bounce'],
  ['Seal the chamber','Open','Settled'],['Check leakage','Closed indirect','Restore bounce 240'],['Probe coverage','Level','Validity']]],
-entrance:['Inside MountainCaves','Look out from the cave mouth or inspect the original underground chamber. The raised exposure applies only to the labeled indirect capture.',[
- ['Composition','Sun only','Day'],['Bounce exposure','Indirect','Indirect +4 EV'],['Sun motion','Day','Settled low sun'],
+entrance:['Inside MountainCaves','Look out from the cave mouth or inspect the original underground chamber. Frame 135 can show visible streaming gaps. The matched daylight series starts at frame 295.',[
+ ['Composition','Sun only','Day'],['Bounce exposure','Indirect','Indirect +4 EV'],['Streaming and settled','Streaming','Day'],['Sun motion','Day','Settled low sun'],
  ['Shadows','Unshadowed','Sun only'],['Dark chamber','Underground material','Underground']]],
 canyon:['Crossing Canyon','Compare the original terrain under a moving sun and inspect the return after camera travel.',[
  ['Shadows','Unshadowed','Sun only'],['Sun motion','Day','Settled low sun'],['Cascade coverage','Cascades','Shadow'],
@@ -94,7 +94,7 @@ function refresh(){
  for(let [id,file] of Object.entries({log:'engine.log',script:'edit.json',run:'run.json',profile:'profile.csv'}))$(id).href=key+'/'+file;
  const m=metrics[key],g=m.median,c=m.chamber,pc=x=>(100*x).toFixed(1)+'%';
  $('gpu').textContent='Shadows '+g.shadows_ms.toFixed(2)+' ms  ·  GI '+g.GI_ms.toFixed(2)+' ms  ·  Composition '+g.composition_ms.toFixed(2)+' ms  ·  '+g.pages+' pages  ·  '+g.atlas_B/1048576+' MiB atlas';
- $('measurement').textContent=c?'Shadow footprint overlap '+pc(c.direct.open_iou)+' with the shaft open and '+pc(c.direct.blocked_iou)+' with the overhead block. Red bounce relative L1 error '+pc(c['Red bounce'].relative_l1)+'.':m.timings?'Enabling shadows and GI added '+m.timings.lighting_overhead_ms.toFixed(2)+' ms across the measured GPU passes.':'Mean display value in the sealed chamber '+m.underground_mean_display_rgb.Underground.toFixed(4)+'.';
+ $('measurement').textContent=c?'Shadow footprint overlap '+pc(c.direct.open_iou)+' with the shaft open and '+pc(c.direct.blocked_iou)+' with the overhead block. Red bounce relative L1 error '+pc(c['Red bounce'].relative_l1)+'.':m.timings?'Enabling shadows and GI added '+m.timings.lighting_overhead_ms.toFixed(2)+' ms across the measured GPU passes.':m.underground_mean_display_rgb?'Mean display value in the sealed chamber '+m.underground_mean_display_rgb.Underground.toFixed(4)+'.':'';
  pair()
 }
 $('left').onchange=$('right').onchange=render;$('compare').onchange=refresh;$('pairs').onchange=pair;

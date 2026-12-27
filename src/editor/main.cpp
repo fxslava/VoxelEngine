@@ -151,6 +151,10 @@ namespace {
         if (!argv) return options;
 
         for (int i = 1; i < argc; ++i) {
+            if (wcscmp(argv[i], L"--exercise-splines") == 0) {
+                options.exerciseSplines = true;
+                continue;
+            }
             if (wcscmp(argv[i], L"--exercise-shortcuts") == 0) {
                 options.exerciseShortcuts = true;
                 continue;
@@ -381,6 +385,13 @@ namespace {
 
         if (options.exitAfterFrame > 0) options.headless = true;
         if (options.exerciseShortcuts) options.exitAfterFrame = 130;
+        if (options.exerciseSplines) {
+            if (!options.headlessCameraSet || options.exerciseShortcuts || options.exerciseSculpt ||
+                !options.terrainScript.empty() || !options.switchScene.empty())
+                throw std::invalid_argument("Spline replay requires a fixed camera and exclusive input.");
+            options.headless = true;
+            options.exitAfterFrame = 135;
+        }
         if (!options.strokeReplay.empty()) {
             if (options.sculptStart<30 || options.clayAlpha<0 || !options.headlessCameraSet)
                 throw std::invalid_argument("Stroke replay requires --exercise-clay, a camera and start >=30");

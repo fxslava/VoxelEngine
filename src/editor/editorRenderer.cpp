@@ -1,6 +1,7 @@
 #include "compute/svo/wave41Trace.h"
 #include "editor/editorRenderer.h"
 #include "editor/input/shortcutReplay.h"
+#include "editor/input/splineReplay.h"
 #include "renderer/frameCapture.h"
 
 #include "renderer/passes/hybridPipeline.h"
@@ -254,6 +255,9 @@ namespace editor {
             if (!strokeReplay.route.empty()) {
                 strokeReplay.enqueue(io,replayPoint);
                 strokeReplay={};
+            } else if (splineFrame >= 0) {
+                SplineReplay::enqueue(io, splineFrame, replayPoint);
+                splineFrame = -1;
             } else if (shortcutFrame >= 0) {
                 shortcutReplay::enqueue(io, shortcutFrame, replayPoint);
                 shortcutFrame = -1;

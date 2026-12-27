@@ -2,6 +2,7 @@
 #include "editor/editorApp.h"
 #include "editor/brushValidation.h"
 #include "editor/input/shortcutReplay.h"
+#include "editor/input/splineReplay.h"
 #include "editor/materialRecipe.h"
 #include "editor/sceneEdits.h"
 #ifdef VOXEL_DX12_ONLY
@@ -138,7 +139,7 @@ namespace editor {
         renderer.initialize(mainWindow.getHandle(), settings);
         rendererLive = true;
         // A replay must not inherit or rewrite a user's floating panel positions.
-        if (runOptions.exerciseSculpt || runOptions.exerciseShortcuts) ImGui::GetIO().IniFilename=nullptr;
+        if (runOptions.exerciseSculpt || runOptions.exerciseShortcuts || runOptions.exerciseSplines) ImGui::GetIO().IniFilename=nullptr;
 
         mainWindow.setRenderer(&renderer);
 
@@ -167,7 +168,7 @@ namespace editor {
         bootProgress.setStatus("Setting up the editor");
         editorUI.initialize(&context, &scene, &undoHistory,
                             renderer.getAssets(), renderer.getMaterials(), renderer.getThumbnails(),
-                            &camera, contentRoot, !runOptions.exerciseShortcuts && !runOptions.exerciseSculpt);
+                            &camera, contentRoot, !runOptions.exerciseShortcuts && !runOptions.exerciseSculpt && !runOptions.exerciseSplines);
 
 #ifndef VOXEL_DX12_ONLY
         wireTraceControls();
@@ -1650,6 +1651,7 @@ namespace editor {
 
     void EditorApp::run() {
         uint64_t frameCount = 0;
+        SplineReplay splineReplay;
 
 #ifndef VOXEL_DX12_ONLY
         // The shared fence's timeline, which is NOT the frame counter. Coupling them made a
@@ -1732,6 +1734,17 @@ namespace editor {
 #endif
 
             {
+                if (runOptions.exerciseSplines) {
+                    auto& viewport = editorUI.viewportControls();
+                    if (frameCount==12) {
+                        scene.clearSelection();
+                        viewport.setSculptMode(false);
+                        ImGui::SetWindowFocus("Viewport");
+                    }
+                    renderer.replaySplines(SplineReplay::cursor(int(frameCount),
+                        viewport.imageOrigin(),viewport.imageExtent()), frameCount);
+                    inputUs = clockUs();
+                }
                 if (runOptions.exerciseShortcuts) {
                     const auto& viewport = editorUI.viewportControls();
                     auto o = viewport.imageOrigin(), s = viewport.imageExtent();
@@ -1855,6 +1868,18 @@ namespace editor {
                 }
 
                 processEditorActions();
+                if (runOptions.exerciseSplines) {
+                    const auto& tool = editorUI.hierarchy().splines;
+                    if (!splineReplay.check(int(frameCount),scene,tool.active(),tool.dragging())) {
+                        LOG_ERROR("[SplineReplay] Input check failed at frame {} active={} dragging={} samples={}",
+                                  frameCount,tool.active(),tool.dragging(),splineReplay.samples);
+                        bootStage = BootStage::Failed;
+                        break;
+                    }
+                    if (frameCount==131)
+                        LOG_INFO("[SplineReplay] PASS placement, drag, undo/redo, loop, reverse, delete. Samples={}",
+                                 splineReplay.samples);
+                }
                 if (runOptions.exerciseShortcuts && (frameCount == 44 || frameCount == 60 ||
                     frameCount == 84 || frameCount == 94 || frameCount == 99 || frameCount == 105 || frameCount == 124)) {
                     const auto& keys = editorUI.shortcuts();
@@ -2047,6 +2072,7 @@ namespace editor {
             if (!runOptions.captureDir.empty() &&
                 ((!runOptions.strokeReplay.empty() && (frame==runOptions.sculptStart-16 || frame==runOptions.sculptStart || frame==runOptions.sculptStart+32 ||
                   frame==runOptions.sculptStart+55 || frame==runOptions.sculptStart+153 || frame==runOptions.sculptStart+198)) ||
+                 (runOptions.exerciseSplines && (frame == 60 || frame == 96)) ||
                  frame == 45 || ((runOptions.exerciseSculpt || runOptions.exerciseShortcuts) && frame == 60) || frame == 85 || frame == 125 || frame == 210 ||
                  terrainScript.consumeCapture() || frame == 240 || frame == 300 || frame == 540 || frame == runOptions.exitAfterFrame)) {
                 renderer.captureNextFrame((std::filesystem::path(runOptions.captureDir)
@@ -2059,6 +2085,9 @@ namespace editor {
                 if (!frameCount) bootStage = BootStage::Failed;
                 break;
             }
+
+            if (runOptions.exerciseSplines && frameCount>=50 && frameCount<=66)
+                LOG_INFO("[SplineReplay] frame={} input_to_render_return_us={}",frameCount,clockUs()-inputUs);
 
             if (splash.visible()) {
                 ShowWindow(mainWindow.getHandle(), SW_SHOW);

@@ -121,6 +121,50 @@ namespace {
         }
     };
 
+    TEST_F(TerrainSweep, CameraOnlyPublicationReclaimsBroadPhaseNodesWithoutStepping) {
+        // Keep a small moving window of tunnel pages. Removing older bodies
+        // leaves empty descendants below Jolt's insertion root until maintenance.
+        // No probe is active, so camera navigation never calls world.step().
+        constexpr int window = 16;
+        constexpr int additions = 8192;
+        for (const uint32_t pool : {0u, 16u}) {
+            SCOPED_TRACE(pool);
+            terrain.shutdown();
+            VoxelCollisionBridgeDesc config;
+            config.maxPooledBodies = pool;
+            ASSERT_TRUE(terrain.initialize(world, config));
+            TerrainPublication pages;
+            for (int i = 0; i < additions; ++i) {
+                pages.beginStep();
+                if (i >= window) {
+                    const ChunkKey old{0, 0, i - window, 1};
+                    terrain.releaseChunk(old);
+                    pages.withdraw(old);
+                }
+                const ChunkKey key{0, 0, i, 1};
+                ASSERT_TRUE(pages.demand(key, 1));
+                const auto ticket = pages.request(key);
+                ASSERT_TRUE(ticket);
+                const auto shape = tunnel(8.0 * i);
+                ASSERT_EQ(pages.publish(*ticket, TerrainOccupancy::Mesh,
+                    [&](const TerrainTicket& job, TerrainOccupancy) {
+                        return terrain.install(job.key, shape);
+                    }), TerrainPublishResult::Installed);
+                if ((i + 1) % window == 0) {
+                    ASSERT_EQ(world.getBodyCount(), window);
+                    const auto floor = terrain.moveCapsule({0, 1.1, 8.0 * i + 4}, {0, -1, 0}, 0.3f, 0.6f);
+                    ASSERT_TRUE(floor.blocked);
+                    ASSERT_NEAR(floor.position.y, 0.9, 0.01);
+                    const Double3 behind{0, 1.1, 8.0 * (i - window) + 4};
+                    ASSERT_FALSE(terrain.moveCapsule(behind, {0, -1, 0}, 0.3f, 0.6f).blocked);
+                }
+            }
+            const auto stats = terrain.getStats();
+            EXPECT_EQ(stats.bodiesCreated, pool ? window : additions);
+            EXPECT_EQ(stats.bodiesRecycled, pool ? additions - window : 0);
+        }
+    }
+
     TEST_F(TerrainSweep, ContinuousDropHitsFloorBeforeEnteringSolidNeighbour) {
         const float vertices[][3] = {{0,0,0}, {0,0,8}, {8,0,8}, {8,0,0}};
         const uint32_t indices[] = {0,1,2, 0,2,3};

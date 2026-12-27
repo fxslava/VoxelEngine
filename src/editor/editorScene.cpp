@@ -190,6 +190,10 @@ namespace editor {
             break;
         }
 
+        case core::VoxelPrimitiveKind::Spline:
+            world.emplace<core::VoxelSplineComponent>(entity);
+            break;
+
         case core::VoxelPrimitiveKind::Torus:
             world.emplace<core::VoxelTorusComponent>(entity);
             break;
@@ -347,6 +351,9 @@ namespace editor {
         }
         if (const auto* cone = world.try_get<core::VoxelConeComponent>(source)) {
             world.emplace<core::VoxelConeComponent>(copy, *cone);
+        }
+        if (const auto* spline = world.try_get<core::VoxelSplineComponent>(source)) {
+            world.emplace<core::VoxelSplineComponent>(copy, *spline);
         }
         if (const auto* torus = world.try_get<core::VoxelTorusComponent>(source)) {
             world.emplace<core::VoxelTorusComponent>(copy, *torus);

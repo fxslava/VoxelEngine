@@ -52,6 +52,7 @@ inline void drawModelSelection(const EditorScene& scene, DirectX::FXMMATRIX view
             if(radius>0) arc([&](float t){return XMFLOAT3{radius*std::cos(t),y,radius*std::sin(t)};});
         };
         const float h=.5f*s.height, r=s.radius;
+        if(n.kind==Kind::Spline) continue; // SplineEditor draws resolved frames and the path.
         if(n.kind==Kind::Box) {
             auto corner=[&](int i) {
                 return XMFLOAT3{s.extents[0]*((i&1)?.5f:-.5f),

@@ -20,7 +20,7 @@ function Test-EditorPackage([string]$Folder,[string]$Mode,[string]$Output,[strin
     $env:ISOLITH_MATERIAL_TRACE="$output/materials.csv"
     $env:ISOLITH_ADAPTIVE='1'
     $env:PATH="$env:SystemRoot\System32;$env:SystemRoot"
-    $pose=if($Stem -eq 'Section'){'92 188 -308 --headless-pitch 0.18 --headless-pivot 15'}else{'92 243 -570 --headless-pitch 0.21 --headless-pivot 280'}
+    $pose=if($Stem -eq 'SplineGallery'){'101 222 -484 --headless-pitch 0.62 --headless-pivot 165'}elseif($Stem -eq 'Section'){'92 188 -308 --headless-pitch 0.18 --headless-pivot 15'}else{'92 243 -570 --headless-pitch 0.21 --headless-pivot 280'}
     $cli="--backend $Mode --scene assets/scenes/$Stem.scene --headless-size 960 540 --headless-camera $pose --exit-after-frame 200 --capture-dir ""$output"""
     $proc=Start-Process -FilePath "$Folder/EditorApp.exe" -WorkingDirectory $Folder -WindowStyle Hidden -ArgumentList $cli -PassThru -Wait -RedirectStandardError "$output/backend.txt"
     Copy-Item -LiteralPath "$Folder/logs/engine.log" -Destination "$output/engine.log"
@@ -43,6 +43,9 @@ try{
     foreach($v in $vars){[Environment]::SetEnvironmentVariable($v.Name,$null)}
     if($Package){
         Test-EditorPackage $Package $Backend $Proof $Scene
+        if ($Scene -eq 'Section' -and (Test-Path "$Package/LaunchSplineGallery.cmd")) {
+            Test-EditorPackage $Package $Backend "$Proof-Splines" 'SplineGallery'
+        }
     }else{
         $proofRoot=Join-Path $env:TEMP "ISOLITH-Wave6-$([guid]::NewGuid())"
         Test-EditorPackage "$PSScriptRoot/Portable" cuda "$proofRoot/CUDA" 'MountainVirtual'

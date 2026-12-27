@@ -7,6 +7,7 @@
 #include <entt/entt.hpp>
 
 #include <algorithm>
+#include <memory>
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
@@ -43,7 +44,17 @@ namespace compute::svo {
         bool valid = false;
     };
 
+    class SplineSweep;
+    struct SplineSlice;
+
     struct CsgNode {
+        bool profileOnly = false;
+        uint64_t sweepKey = 0, sliceKey = 0;
+        std::shared_ptr<const SplineSweep> sweep;
+        std::shared_ptr<const SplineSlice> slice;
+        float splineDistance(DirectX::XMFLOAT3 p) const;
+        float sweepBand = 0;
+
         uint64_t     uuid   = 0;
         entt::entity entity = entt::null;
 
@@ -210,6 +221,9 @@ namespace compute::svo {
         struct PreviousState {
             WorldBounds influence;
             uint64_t    signature = 0;
+            uint64_t sweepKey = 0, sliceKey = 0;
+            std::shared_ptr<const SplineSweep> sweep;
+            std::shared_ptr<const SplineSlice> slice;
         };
         std::unordered_map<uint64_t, PreviousState> m_previous;
 

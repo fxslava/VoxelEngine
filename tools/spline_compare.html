@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ISOLITH · Mountain sections</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:clamp(16px,3vw,44px);max-width:1320px;color:#edeee8;background:#111719;font:16px/1.5 system-ui}
+header,footer,.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{border-bottom:1px solid #465257;padding-bottom:16px}b{letter-spacing:.18em}small,footer{color:#afc4c5}h1{font-size:clamp(28px,4vw,48px);font-weight:550;letter-spacing:-.04em;margin:20px 0}
+nav{display:flex;gap:6px;flex-wrap:wrap}button,select{background:#1b2528;color:#daeceb;border:1px solid #3c5056;border-radius:4px;padding:8px 13px;font:inherit;cursor:pointer}
+button[aria-pressed=true],button:hover{background:#a2e3cc;color:#102624}
+figure{margin:18px 0 10px;position:relative;overflow:hidden;border-radius:6px;background:#1c2426;--split:50%}
+img{width:100%;display:block}#before{position:absolute;inset:0;clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+i{position:absolute;left:var(--split);background:white;top:0;bottom:0;width:2px;box-shadow:0 0 6px black}
+i:after{content:"↔";position:absolute;top:50%;left:0;transform:translate(-50%,-50%);background:white;color:#18252b;font:22px/38px system-ui;width:38px;text-align:center;border-radius:50%}
+input{position:absolute;inset:0;width:100%;height:100%;opacity:0;margin:0;cursor:ew-resize}
+figure:focus-within{outline:2px solid #9decd0}span{position:absolute;top:12px;background:#101719dd;color:white;border-radius:3px;padding:5px 12px;font-size:14px}
+#left{left:12px}#right{right:12px}p{color:#dbe5e1}footer{margin-top:24px;border-top:1px solid #465257;padding-top:12px;font-size:14px}
+a{color:#a2e3cc}
+</style>
+<header><b>ISOLITH</b><small>WAVE 7.1.1 &nbsp; / &nbsp; PROCEDURAL SPLINES</small></header>
+<div class="row"><h1>Mountain sections</h1><select id="mode" aria-label="Comparison">
+<option value="pair">CUDA and DX12</option><option value="dx12">Before and after · DX12</option>
+<option value="cuda">Before and after · CUDA</option></select></div>
+<nav aria-label="Viewpoints"></nav>
+<figure><img id="after" alt="Right view"><img id="before" alt="Left view"><i></i>
+<span id="left"></span><span id="right"></span><input aria-label="Reveal left image" type="range" min="0" max="100" value="50"></figure>
+<div class="row"><strong id="view"></strong><small>Drag the divider or focus it and use the arrow keys.</small></div>
+<p id="caption"></p>
+<footer><div>Open LaunchSplineGallery.cmd to edit the scene. Press P with a path selected.</div>
+<div><a href="Modeling.md">Modeling guide</a> &nbsp; <a href="Architecture.md">Measurements</a></div></footer>
+<script>
+const views=[
+["Overview","wide","The causeway leads to the central bore. A ribbon forms the road surface and a second ribbon cuts the drain. Follow the spillway down the right slope."],
+["West adit","491","This bore was baked into a sparse voxel layer, then sculpted. Select West adit / sculpted floor under Voxel Layers."],
+["Vault","381","An arched cutter leaves a flat floor and vertical walls beneath a curved roof. Change width and height independently."],
+["Switchback","821","The camera is inside a winding, circular tunnel. Change the radius at a bend to widen the passage."],
+["Aqueduct","601","A rounded box minus a smaller box supplies a hollow cross-section. Edit the two children of Section / Hollow portal to change the live sweep."],
+["Karst","711","The ellipse widens and rolls between points. Smooth subtraction softens its intersection with the hillside."],
+["Edit mode","edit","An independent viewport replay places and drags a path in free space over Mountain. The wireframe follows the current edit while density refreshes."],
+["Settled","settled","The replay has completed undo, redo, closing, reversal and point deletion followed by undo. The final path is still editable."]];
+const el=id=>document.getElementById(id), mode=el("mode"), nav=document.querySelector("nav"), slider=document.querySelector("input");
+let selected=0;
+function show(i){
+ selected=i;
+ if(i)mode.value="pair";
+ const [name,file,desc]=views[i], pair=mode.value==="pair";
+ el("before").src="comparison/"+(pair?"cuda-"+file:mode.value+"-base")+".png";
+ el("after").src="comparison/"+(pair?"dx12":mode.value)+"-"+file+".png";
+ el("left").textContent=pair?"CUDA":"Mountain";el("right").textContent=pair?"DX12":"Spline gallery";
+ el("view").textContent=name;el("caption").textContent=desc;
+ Array.from(nav.children).forEach((b,j)=>b.setAttribute("aria-pressed",j===i));
+}
+views.forEach(([name],i)=>{let b=document.createElement("button");b.textContent=name;b.onclick=()=>show(i);nav.append(b)});
+mode.onchange=()=>show(0);slider.oninput=()=>document.querySelector("figure").style.setProperty("--split",slider.value+"%");show(0);
+</script></html>

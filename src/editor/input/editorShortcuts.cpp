@@ -60,6 +60,21 @@ EditorShortcuts::EditorShortcuts() {
     add(A::CycleObject, "Model.Cycle", "Cycle overlapping primitives", "Modeling", S::Viewport,
         {shift | ImGuiKey_MouseLeft}, I::Press, modeling);
 
+    add(A::SplineEdit, "Spline.Edit", "Draw or edit spline", "Splines", S::Viewport,
+        {ImGuiKey_P}, I::Toggle, gizmo);
+    auto spline = [&](A action, const char* id, const char* title, std::vector<Key> bindings) {
+        add(action, std::string("Spline.") + id, title, "Splines", S::Tool, bindings, I::Press,
+            [](const C& c) { return !c.busy && !c.sculpt && !c.picking; }, "Spline");
+    };
+    spline(A::SplinePoint, "Point", "Place point or drag handle", {ImGuiKey_MouseLeft});
+    spline(A::SplineTogglePoint, "TogglePoint", "Toggle point selection", {ctrl | ImGuiKey_MouseLeft});
+    spline(A::SplineInsert, "Insert", "Split span or reposition selection", {shift | ImGuiKey_MouseLeft});
+    spline(A::SplineDelete, "Delete", "Delete selected points", {ImGuiKey_Delete});
+    spline(A::SplineClose, "Close", "Close or open path", {ImGuiKey_C});
+    spline(A::SplineReverse, "Reverse", "Reverse direction", {shift | ImGuiKey_R});
+    spline(A::SplineSurface, "Surface", "Snap placement to surface", {ImGuiKey_S});
+    spline(A::SplineFinish, "Finish", "Finish editing points", {ImGuiKey_Enter, ImGuiKey_Escape});
+
     auto cursor = [&](A a, const char* direction, Key key) {
         add(a, std::string("Picker.") + direction, std::string("Move cursor ") + direction,
             "Picker", S::Tool, {key}, I::Repeat, nullptr, "Picker");
@@ -296,6 +311,12 @@ void EditorShortcuts::dispatch(const InputFrame& frame, const C& c) {
             focused.viewport = true;
             cmd = resolve(chord, focused);
             if (cmd && !isStroke(cmd->action)) continue;
+        }
+        if (!cmd && !c.viewport && c.tool == "Spline" && c.hovered && key == ImGuiKey_MouseLeft) {
+            auto focused = c;
+            focused.viewport = true;
+            cmd = resolve(chord, focused);
+            if (cmd && cmd->tool != "Spline") continue;
         }
         if (!cmd) continue;
         const bool wheel = key == ImGuiKey_MouseWheelY;

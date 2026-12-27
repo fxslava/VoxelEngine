@@ -786,6 +786,7 @@ set(CUDA_KERNELS
 )
 
 set(HLSL_SHADER_SOURCES
+    src/shaders/splineDistance.hlsli
     src/shaders/w6Geology.hlsli
     src/shaders/w6Material.hlsl
     src/shaders/w6Feedback.hlsl

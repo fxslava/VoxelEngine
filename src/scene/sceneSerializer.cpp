@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -198,6 +199,7 @@ namespace core {
                     { "expanded", node->expandedInOutliner },
                     { "locked", node->locked },
                     { "group", node->group },
+                    { "profileOnly", node->profileOnly },
                     { "parentGroup", uuidToString(node->parentGroup) }
                 };
                 wroteAnything = true;
@@ -255,6 +257,23 @@ namespace core {
                     { "upperRadius", cone->upperRadius },
                     { "height", cone->height },
                     { "centreOffset", writeFloat3(cone->centreOffset) }
+                };
+                wroteAnything = true;
+            }
+
+            if (const auto* path = registry.try_get<VoxelSplineComponent>(entity)) {
+                json points = json::array();
+                for (const auto& p : path->points)
+                    points.push_back({{"position",writeFloat3(p.position)}, {"tangent",writeFloat3(p.tangent)},
+                        {"width",p.width}, {"height",p.height}, {"radius",p.radius}, {"roll",p.roll}});
+                record["voxelSpline"] = {
+                    {"points",std::move(points)}, {"smooth",path->smooth}, {"closed",path->closed},
+                    {"profile",static_cast<uint32_t>(path->profile)}, {"cornerRadius",path->cornerRadius},
+                    {"topRatio",path->topRatio}, {"thickness",path->thickness}, {"rotation",path->rotation},
+                    {"scaleX",path->scale.x}, {"scaleY",path->scale.y},
+                    {"offsetX",path->offset.x}, {"offsetY",path->offset.y},
+                    {"profileUuid",uuidToString(path->profileUuid)}, {"sliceOrigin",writeFloat3(path->sliceOrigin)},
+                    {"sliceRotation",writeFloat3(path->sliceRotation)}
                 };
                 wroteAnything = true;
             }
@@ -551,6 +570,28 @@ namespace core {
             return false;
         }
 
+        // A bad imported path must not clear the open scene or leave an
+        // empty knot vector for the inspector. Validate before mutation.
+        for (const auto& record : *entitiesIt) {
+            const auto path=record.find("voxelSpline");
+            if (path==record.end()) continue;
+            const auto pts=path->find("points");
+            const auto kind=readInt(*path,"profile",0);
+            if (!path->is_object() || pts==path->end() || !pts->is_array() ||
+                pts->size()<(readBool(*path,"closed",false) ? 3u : 2u) || pts->size()>65536 ||
+                kind<0 || kind>=static_cast<int>(SplineProfile::Count)) return false;
+            for (const auto& knot:*pts) {
+                if (!knot.is_object() || !knot.contains("position")) return false;
+                for (const char* key:{"position","tangent"}) {
+                    const auto v=knot.find(key);
+                    if (v==knot.end()) continue;
+                    if (!v->is_array() || v->size()!=3) return false;
+                    for (const auto& a:*v)
+                        if (!a.is_number() || !std::isfinite(a.get<float>())) return false;
+                }
+            }
+        }
+
         registry.clear();
 
         const auto voxelIt = document.find("voxelWorld");
@@ -809,6 +850,7 @@ namespace core {
 
                 node.locked = readBool(*it, "locked", false);
                 node.group = readBool(*it, "group", false);
+                node.profileOnly = readBool(*it, "profileOnly", false);
                 node.parentGroup = uuidFromString(readString(*it, "parentGroup"));
                 registry.emplace<VoxelNodeComponent>(entity, node);
             }
@@ -867,6 +909,34 @@ namespace core {
                 cone.upperRadius = readFloat(*it, "upperRadius", cone.upperRadius);
                 cone.height = readFloat(*it, "height", cone.height);
                 cone.centreOffset = readFloat3(*it, "centreOffset", cone.centreOffset);
+            }
+
+            if (const auto it = record.find("voxelSpline"); it != record.end() && it->is_object()) {
+                auto& path = registry.emplace<VoxelSplineComponent>(entity);
+                path.smooth = readBool(*it,"smooth",true);
+                path.closed = readBool(*it,"closed",false);
+                const auto kind = static_cast<uint32_t>(readInt(*it,"profile",0));
+                path.profile = static_cast<SplineProfile>(kind);
+                path.cornerRadius = readFloat(*it,"cornerRadius",1);
+                path.topRatio = readFloat(*it,"topRatio",.6f);
+                path.thickness = readFloat(*it,"thickness",.5f);
+                path.scale = {readFloat(*it,"scaleX",1),readFloat(*it,"scaleY",1)};
+                path.offset = {readFloat(*it,"offsetX",0),readFloat(*it,"offsetY",0)};
+                path.rotation = readFloat(*it,"rotation",0);
+                path.profileUuid = uuidFromString(readString(*it,"profileUuid"));
+                path.sliceOrigin = readFloat3(*it,"sliceOrigin",{});
+                path.sliceRotation = readFloat3(*it,"sliceRotation",{});
+                path.points.clear();
+                const auto& points = it->at("points");
+                for (const auto& value : points) {
+                    auto& p = path.points.emplace_back();
+                    p.position = readFloat3(value,"position",{});
+                    p.tangent = readFloat3(value,"tangent",{});
+                    p.width = readFloat(value,"width",8);
+                    p.height = readFloat(value,"height",6);
+                    p.radius = readFloat(value,"radius",4);
+                    p.roll = readFloat(value,"roll",0);
+                }
             }
 
             if (const auto it = record.find("voxelTorus"); it != record.end() && it->is_object()) {

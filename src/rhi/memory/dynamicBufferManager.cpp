@@ -27,7 +27,8 @@ namespace rhi {
             }
 
             D3D12_RANGE readRange = { 0, 0 };
-            frames[i].resource->Map(0, &readRange, reinterpret_cast<void**>(&frames[i].mappedCpuAddress));
+            if (FAILED(frames[i].resource->Map(0, &readRange,
+                    reinterpret_cast<void**>(&frames[i].mappedCpuAddress)))) return false;
             frames[i].baseGpuAddress = frames[i].resource->GetGPUVirtualAddress();
             frames[i].currentOffset = 0;
         }

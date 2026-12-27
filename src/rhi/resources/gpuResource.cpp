@@ -148,7 +148,7 @@ namespace rhi {
         if (!resource) return nullptr;
         void* mappedData = nullptr;
         D3D12_RANGE readRange = { 0, 0 };
-        resource->Map(0, &readRange, &mappedData);
+        DX_CHECK(resource->Map(0, &readRange, &mappedData));
         return mappedData;
     }
 

@@ -52,7 +52,8 @@ public:
     // handle, even if the new world uses identical keys. Retire CPU ownership
     // immediately. GPU slot reuse stays ordered on the geometry queue.
     void invalidate(const compute::svo::SvoWorldConfig& world,
-                    const compute::svo::WorldBounds& dirty, bool resetGrid) {
+                    const compute::svo::WorldBounds& dirty, bool resetGrid,
+                    const std::vector<compute::svo::WorldBounds>& regions={}) {
         using namespace compute::svo;
         if (resetGrid) {
             for (const auto& [key, entry] : current_) {
@@ -68,8 +69,11 @@ public:
         }
         if (dirty.isEmpty()) return;
         for (auto& [key, entry] : current_) {
-            if (boundsOverlap(dirty, csgCoarseQueryBounds(
-                    world, pageKeyX(key), pageKeyY(key), pageKeyZ(key), pageKeyLod(key))))
+            const auto query=csgCoarseQueryBounds(
+                    world, pageKeyX(key), pageKeyY(key), pageKeyZ(key), pageKeyLod(key));
+            if (boundsOverlap(dirty,query) && (regions.empty() ||
+                    std::any_of(regions.begin(),regions.end(),
+                                [&](const auto& box){ return boundsOverlap(box,query); })))
                 entry.dirty = true;
         }
     }

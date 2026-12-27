@@ -32,6 +32,7 @@ namespace editor {
     struct EditorRunOptions {
         uint64_t exitAfterFrame = 0;
 #ifdef VOXEL_DX12_ONLY
+        bool exerciseDeviceRemoval = false;
         bool exerciseEdits = false;
         bool exerciseAuthoring = false;
 #endif
@@ -70,6 +71,8 @@ namespace editor {
         bool headless = false;
         bool noSplash = false;
         bool exerciseShortcuts = false;
+        bool exerciseSplines = false;
+        bool exerciseSplineGizmos = false;
 
         // Opens the Performance Profiler panel at startup. Its real purpose is unattended:
         // the timeline is ImDrawList from end to end and cannot be checked without a

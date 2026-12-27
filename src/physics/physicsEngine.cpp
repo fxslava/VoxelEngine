@@ -461,6 +461,7 @@ namespace physics {
             return;
         }
         impl->system.OptimizeBroadPhase();
+        impl->terrainInsertionsSinceRebuild = 0;
     }
 
     uint32_t PhysicsEngine::getBodyCount() const {

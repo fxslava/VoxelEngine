@@ -177,13 +177,13 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
     }
     // Scene mutations run on the editor thread. Leave a frame between changes
     // so the world publishes its new CSG snapshot before the next sampler.
-    if (op=="primitive" || op=="move" || op=="delete" || op=="bake" ||
+    if (op=="splinePoint" || op=="primitive" || op=="move" || op=="delete" || op=="bake" ||
         op=="sceneUndo" || op=="sceneRedo" || op=="group" || op=="transform") {
         auto& world=scene.registry();
         const auto name=action.value("name",std::string{});
         auto root=entt::entity(entt::null);
         auto named=[&](entt::entity e,const std::string& label) {
-            return (world.all_of<core::ProceduralLayerComponent>(e) ||
+            return (op=="transform" || world.all_of<core::ProceduralLayerComponent>(e) ||
                     world.get<core::VoxelNodeComponent>(e).group) && scene.displayName(e)==label;
         };
         for (auto e:world.view<core::VoxelNodeComponent,core::NameComponent>()) {
@@ -251,6 +251,21 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
             layer.blendRadius=action.value("smooth",layer.blendRadius);
             history.recordCreateWrapped(e,root,"Create CSG Primitive");
         } else if (root==entt::null) throw std::invalid_argument("Missing layer "+name);
+        else if (op=="splinePoint") {
+            auto entity=scene.findByUUID(world.get<core::ProceduralLayerComponent>(root).content);
+            auto& path=world.get<core::VoxelSplineComponent>(entity);
+            const auto old=path;
+            auto& knot=path.points.at(action.at("index").get<size_t>());
+            if (action.contains("position")) knot.position=vector(action.at("position"));
+            if (action.contains("tangent")) knot.tangent=vector(action.at("tangent"));
+            path.closed=action.value("closed",path.closed) && path.points.size()>=3;
+            knot.radius=action.value("radius",knot.radius);
+            knot.width=action.value("width",knot.width);
+            knot.height=action.value("height",knot.height);
+            knot.roll=action.value("roll",knot.roll);
+            history.recordChange(entity,old,path,"Edit spline point");
+            scene.markDirty();
+        }
         else if (op=="move" || op=="transform") {
             auto entity=op=="transform" ? root : scene.findByUUID(world.get<core::ProceduralLayerComponent>(root).content);
             auto& t=world.get<core::transform>(entity);

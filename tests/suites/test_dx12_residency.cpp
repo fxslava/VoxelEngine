@@ -87,6 +87,23 @@ TEST_F(Dx12Residency, UnfundedEditedParentCannotOrphanAnUnchangedChild) {
     EXPECT_TRUE(ledger.isResident(right));
 }
 
+TEST_F(Dx12Residency, DisjointSplineEditsPreserveInterveningDensitySlots) {
+    step({left,right,farPage});
+    const auto slot=ledger.pages().at(right).slot;
+    const WorldBounds a{{4,4,4},{8,8,8}}, b{{228,4,4},{232,8,8}};
+    ledger.invalidate(world,boundsHull(a,b),false,{a,b});
+    EXPECT_FALSE(ledger.needsRefresh(right));
+    for (auto k : {left,farPage}) {
+        for (unsigned lod=0;lod<SVO_MAX_LODS;++lod) {
+            EXPECT_TRUE(ledger.needsRefresh(k));
+            if (lod+1<SVO_MAX_LODS) k=parentKeyOf(k);
+        }
+    }
+    step({left,right,farPage});
+    EXPECT_EQ(ledger.pages().at(right).slot,slot);
+    EXPECT_EQ(ledger.counters(0).evictions,0u);
+}
+
 TEST_F(Dx12Residency, PreviewAdvancesOnlyAnExistingRefreshAndPreservesTheOldestWaiter) {
     step({left,right});
     const auto slot = ledger.pages().at(right).slot;

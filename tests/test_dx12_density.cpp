@@ -182,12 +182,15 @@ namespace {
             Density live;
             live.initialize(device,scene);
             live.setProvider(&data);
+            auto sampling = makeSamplerQueue();
+            std::vector<dxcompute::TerrainSampler> snapshots;
             for (auto stage : ref::stages) {
                 ref::configure(scene,stage);
                 const auto dirty = live.refresh(scene);
                 if (stage != ref::Before && dirty.isEmpty())
                     throw std::runtime_error("Missed live edit invalidation");
-                auto sampler = captureSampler(device,scene,&data);
+                auto sampler = captureSampler(sampling,device,scene,&data);
+                snapshots.push_back(sampler);
                 for (int row : ref::rows) {
                     const std::vector<Page> pair{{4,1,row,0,0,1},{5,1,row,0,1,1}};
                     if (stage == ref::Sphere && !live.occupied(pair.front()))
@@ -209,6 +212,23 @@ namespace {
                 std::printf("Hybrid DX12 %s: 266240 render and 262144 private samples exact "
                             "(height, solid, masked voxel, edit)\n",ref::names[stage]);
             }
+            // Keep old revisions alive past scene restoration. Two contact
+            // workers may sample different revisions on the same queue.
+            sampling.reset();
+            auto query = [&](ref::Stage stage) {
+                for (int row : ref::rows) {
+                    std::array<uint8_t,ref::pageBytes> page;
+                    if (!snapshots.at(stage)({0,4,1,row},page.data()))
+                        throw std::runtime_error("Retained DX12 sampler failed");
+                    ref::verify("DX12 retained",stage,row,4,32,[&](int x,int y,int z) {
+                        return page[x+32*z+1024*y];
+                    });
+                }
+            };
+            auto previous = std::async(std::launch::async,query,ref::TunnelOnly);
+            query(ref::Restored);
+            previous.get();
+            std::puts("Concurrent DX12 sampler snapshots passed");
         }
         {
             entt::registry scene;

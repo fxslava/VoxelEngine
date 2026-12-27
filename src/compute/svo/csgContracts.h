@@ -24,6 +24,7 @@ namespace compute::svo {
     inline constexpr uint32_t CSG_OP_PUSH_CANVAS   = 8u;
 
     inline constexpr uint32_t CSG_OP_PUSH_CONE    = 10u;
+    inline constexpr uint32_t CSG_OP_PUSH_SPLINE = 12u;
     inline constexpr uint32_t CSG_OP_PUSH_TORUS   = 11u;
 
     inline constexpr uint32_t CSG_OP_BINARY_BASE     = 16u;

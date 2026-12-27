@@ -2,6 +2,8 @@
 #include "compute/svo/csgTree.h"
 #include "editor/collisionEmitter.h"
 #include "editor/editorCamera.h"
+#include "editor/input/cameraPreference.h"
+#include "editor/input/editorShortcuts.h"
 #include "editor/editorScene.h"
 #include "editor/sceneEdits.h"
 #include "editor/terrainCollisionSource.h"
@@ -415,11 +417,15 @@ struct TerrainContact::Runtime {
 
     // Only authorize travel on the finest contact lattice. Coarse lookahead
     // and parent surfaces cannot grant passage across a missing child.
-    bool covered(Double3 p, Double3 q, Double3 extent, bool checkEnd=true) const {
+    bool covered(Double3 p, Double3 q, Double3 extent, bool checkEnd=true, Status* reason=nullptr) const {
+        if (reason) *reason=Status::Pending;
         const auto lo=minus({std::min(p.x,q.x),std::min(p.y,q.y),std::min(p.z,q.z)},extent);
         const auto hi=plus({std::max(p.x,q.x),std::max(p.y,q.y),std::max(p.z,q.z)},extent);
         if (lo.x<grid.low.x || lo.y<grid.low.y || lo.z<grid.low.z ||
-            hi.x>grid.high.x || hi.y>grid.high.y || hi.z>grid.high.z) return false;
+            hi.x>grid.high.x || hi.y>grid.high.y || hi.z>grid.high.z) {
+            if (reason) *reason=Status::Outside;
+            return false;
+        }
         const unsigned level=policy.nested ? 0u : 4u;
         const double step=std::ldexp(grid.pitch,int(level));
         const auto a=scale(minus(lo,grid.low),1/(32*step)), b=scale(minus(hi,grid.low),1/(32*step));
@@ -432,16 +438,23 @@ struct TerrainContact::Runtime {
                     auto it=pages.find(k);
                     if (it==pages.end()) return false;
                     auto s=publication.state(k);
-                    if (s.guarded || s.installed==Occupancy::Solid || s.installed==Occupancy::Missing ||
-                        s.installedRevision!=it->second.token || it->second.rawRevision!=collisionRevision(*source,k)) return false;
+                    if (s.guarded || s.installed==Occupancy::Missing || s.installedRevision!=it->second.token ||
+                        it->second.rawRevision!=collisionRevision(*source,k)) {
+                        if (reason && (it->second.retryAfter>frame || (!composed && model.mayAffect(footprint(k)))))
+                            *reason=Status::Unavailable;
+                        return false;
+                    }
                     const Double3 origin=plus(grid.low,scale({double(x),double(y),double(z)},32*step));
-                    if (it->second.solid(scale(minus(p,origin),1/step)) ||
-                        (checkEnd && it->second.solid(scale(minus(q,origin),1/step)))) return false;
+                    if (s.installed==Occupancy::Solid || it->second.solid(scale(minus(p,origin),1/step)) ||
+                        (checkEnd && it->second.solid(scale(minus(q,origin),1/step)))) {
+                        if (reason) *reason=Status::Embedded;
+                        return false;
+                    }
                 }
         return true;
     }
 
-    void tick(Double3 request, double dt, std::vector<DemandBody> bodies) {
+    Status tick(Double3 request, double dt, std::vector<DemandBody> bodies) {
         const auto v=scale(request,1/dt);
         bodies.insert(bodies.begin(),{centre,v,capsule});
         BodyState state{};
@@ -465,8 +478,12 @@ struct TerrainContact::Runtime {
         const bool valid=plan(bodies);
         // Keep authoring publication outside the query and installation windows.
         auto gate=source->terrain().holdPublication();
-        if (valid && covered(centre,centre,capsule)) {
-            if (!covered(centre,plus(centre,request),capsule,false)) {
+        Status stateAtEye=Status::Unavailable;
+        if (valid && covered(centre,centre,capsule,true,&stateAtEye)) {
+            stateAtEye=Status::Ready;
+            Status ahead;
+            if (!covered(centre,plus(centre,request),capsule,false,&ahead)) {
+                if (ahead==Status::Pending || ahead==Status::Unavailable) stateAtEye=ahead;
                 double lo=0,hi=1;
                 for (int i=0;i<8;i++) {
                     const double f=(lo+hi)*.5;
@@ -508,83 +525,159 @@ struct TerrainContact::Runtime {
                 maxMs,peak,tests,losses,hints.size(),clamps,blocks,failures,publication.rejected(),state.position.y,
                 bodyClamps,exhausted,meshCount,state.linearVelocity.y,state.position.x,state.position.z,state.isActive,contactSteps);
         }
+        return stateAtEye;
     }
-    void panel() {
-        ImGui::SetNextWindowSize(ImVec2(338,0),ImGuiCond_FirstUseEver);
-        if (ImGui::Begin("Terrain capsule")) {
-            ImGui::TextColored({.45f,.9f,.8f,1},"Constrained flight | F6 to switch");
-            if (ImGui::Checkbox("Nested refinement",&policy.nested)) hints.clear();
-            if (policy.nested) {
-                if (ImGui::Checkbox("Probe for lost surfaces",&adaptive)) { clear(); }
-                for (int i=0;i<4;i++) {
-                    ImGui::PushID(i);
-                    float r=float(policy.radii[i]);
-                    ImGui::Text("L%d",i); ImGui::SameLine();
-                    if (ImGui::SliderFloat("##distance",&r,i?float(policy.radii[i-1]):0.f,
-                                           i==3?200.f:float(policy.radii[i+1]),"%.1f m",ImGuiSliderFlags_AlwaysClamp))
-                        policy.radii[i]=r;
-                    ImGui::PopID();
-                }
+    void controls() {
+        if (ImGui::Checkbox("Nested refinement",&policy.nested)) hints.clear();
+        if (policy.nested) {
+            if (ImGui::Checkbox("Probe for lost surfaces",&adaptive)) { clear(); }
+            for (int i=0;i<4;i++) {
+                ImGui::PushID(i);
+                float r=float(policy.radii[i]);
+                ImGui::Text("L%d",i); ImGui::SameLine();
+                if (ImGui::SliderFloat("##distance",&r,i?float(policy.radii[i-1]):0.f,
+                                       i==3?200.f:float(policy.radii[i+1]),"%.1f m",ImGuiSliderFlags_AlwaysClamp))
+                    policy.radii[i]=r;
+                ImGui::PopID();
             }
-            ImGui::Checkbox("Distant test sphere",&probe);
-            BodyState body;
-            if (probe && ball.isValid() && world.getBodyState(ball,body))
-                ImGui::Text("Sphere Y %.2f m | %.2f m/s",body.position.y,body.linearVelocity.y);
-            ImGui::Text("%zu pages | %zu pending | %zu jobs",pages.size(),missing,publication.outstanding());
-            ImGui::Text("Clamps %llu | contacts %llu | failures %llu",
-                (unsigned long long)clamps,(unsigned long long)blocks,(unsigned long long)failures);
-            ImGui::Text("Payload %.2f MiB | %.2f ms/page",bytes/1048576.,totalMs/std::max<uint64_t>(1,generated));
         }
-        ImGui::End();
+        ImGui::Checkbox("Distant test sphere",&probe);
+        BodyState body;
+        if (probe && ball.isValid() && world.getBodyState(ball,body))
+            ImGui::Text("Sphere Y %.2f m | %.2f m/s",body.position.y,body.linearVelocity.y);
+        ImGui::Text("%zu pages | %zu pending | %zu jobs",pages.size(),missing,publication.outstanding());
+        ImGui::Text("Clamps %llu | contacts %llu | failures %llu",
+            (unsigned long long)clamps,(unsigned long long)blocks,(unsigned long long)failures);
+        ImGui::Text("Payload %.2f MiB | %.2f ms/page",bytes/1048576.,totalMs/std::max<uint64_t>(1,generated));
     }
 };
 
-TerrainContact::TerrainContact() {
-    if (auto* mode=std::getenv("ISOLITH_CONTACT"))
-        enabled=std::string_view(mode)=="baseline" || std::string_view(mode)=="nested" ||
-                std::string_view(mode)=="adaptive";
+static std::filesystem::path cameraProfile() {
+    auto path=EditorShortcuts::userProfilePath();
+    if (!path.empty()) path.replace_filename("camera.json");
+    return path;
 }
+
+TerrainContact::TerrainContact()=default;
 TerrainContact::~TerrainContact()=default;
 void TerrainContact::shutdown() { runtime.reset(); }
 
+void TerrainContact::configure(bool headless) {
+    // Preserve deterministic scripted camera playback unless explicitly testing contact.
+    if (auto* mode=std::getenv("ISOLITH_CONTACT"))
+        enabled=std::string_view(mode)=="baseline" || std::string_view(mode)=="nested" ||
+                std::string_view(mode)=="adaptive";
+    else enabled=!headless && loadCameraCollision(cameraProfile());
+    status=enabled ? Status::Pending : Status::Off;
+    LOG_INFO("[Contact] camera collision requested={}",enabled);
+}
+
+void TerrainContact::suspend(Status reason) {
+    if (runtime && runtime->source) runtime->clear();
+    status=reason;
+}
+void TerrainContact::suspendReplay() {
+    if (enabled) suspend(Status::Replay);
+}
+
+void TerrainContact::toggle() {
+    enabled=!enabled;
+    suspend(enabled ? Status::Pending : Status::Off);
+    saveFailed=!saveCameraCollision(cameraProfile(),enabled);
+    LOG_INFO("[Contact] camera collision requested={} saved={}",enabled,!saveFailed);
+    if (saveFailed) LOG_WARN("[Contact] Could not save camera preference");
+}
+
+const char* TerrainContact::description() const {
+    switch (status) {
+    case Status::Off: return "Off. Free flight.";
+    case Status::Ready: return "On. Capsule collision is active.";
+    case Status::Pending: return "On. Waiting for local terrain coverage. Travel is guarded.";
+    case Status::Unsupported: return "Unavailable. This scene needs a terrain journal without legacy heightmaps or frozen layers.";
+    case Status::Replay: return "Unavailable during camera replay.";
+    case Status::Outside: return "Camera outside the terrain grid. Turn collision off to reposition.";
+    case Status::Embedded: return "Capsule inside solid terrain. Turn collision off to reposition.";
+    case Status::Failed: return "Physics initialization failed. Toggle off and on to retry.";
+    default: return "Local terrain coverage unavailable. Movement is guarded.";
+    }
+}
+
+void TerrainContact::drawButton(const char* shortcut) {
+    const bool ready=status==Status::Ready;
+    const bool pending=status==Status::Pending;
+    const ImU32 color=ready ? IM_COL32(105,235,181,255) : pending ? IM_COL32(255,199,80,255) :
+                      enabled ? IM_COL32(255,139,112,255) : IM_COL32(185,190,198,255);
+    const float h=ImGui::GetFrameHeight();
+    const float w=h+ImGui::CalcTextSize("Wait").x+ImGui::GetStyle().FramePadding.x*2;
+    const auto p=ImGui::GetCursorScreenPos();
+    const bool clicked=ImGui::Button("##terrainContact",{w,h});
+    const auto point=[&](float x,float y) { return ImVec2(p.x+x*h,p.y+y*h); };
+    auto* pen=ImGui::GetWindowDrawList();
+    pen->AddRect(point(.36f,.12f),point(.72f,.72f),color,h*.18f,0,1.6f);
+    pen->AddLine(point(.13f,.87f),point(.95f,.87f),color,1.6f);
+    if (!enabled) pen->AddLine(point(.15f,.12f),point(.91f,.8f),color,2.f);
+    pen->AddText({p.x+h+ImGui::GetStyle().FramePadding.x,p.y+ImGui::GetStyle().FramePadding.y},color,
+                 ready ? "On" : pending ? "Wait" : enabled ? "N/A" : "Off");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Terrain camera collision    %s\n%s\nRight-click for Terrain capsule%s",
+            *shortcut ? shortcut : "Unbound",description(),saveFailed ? "\nPreference could not be saved." : "");
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) showPanel=!showPanel;
+    if (clicked) toggle();
+}
+
+void TerrainContact::drawPanel(const char* shortcut) {
+    if (!showPanel) return;
+    ImGui::SetNextWindowSize(ImVec2(338,0),ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("Terrain capsule",&showPanel)) {
+        bool on=enabled;
+        if (ImGui::Checkbox("Camera collision",&on)) toggle();
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s",*shortcut ? shortcut : "Unbound");
+        ImGui::TextWrapped("%s",description());
+        if (saveFailed) ImGui::TextWrapped("Preference could not be saved.");
+        if (runtime && runtime->source) runtime->controls();
+    }
+    ImGui::End();
+}
+
 void TerrainContact::update(void* device,EditorScene& scene,EditorCamera& camera,
                             Double3 start,float dt,bool driven,const std::vector<DemandBody>& bodies) {
-    if (!enabled) {
-        if (running) runtime->clear();
-        running=false;
-        return;
-    }
+    if (!enabled) return;
     auto& registry=scene.registry();
     auto edits=editsOf(registry);
     const auto settings=core::SceneSerializer::voxelSettingsOf(registry);
     const auto g=edits ? edits->terrain().grid() : compute::svo::VoxelEditGrid{};
     if (!edits || !(g.pitch>0) ||
         !registry.view<core::VoxelLayerComponent>().empty() || !settings.heightmapUri.empty()) {
-        LOG_WARN("[Contact] Capsule requires a terrain journal without legacy heightmap or frozen entity layers.");
-        enabled=false;
+        if (status!=Status::Unsupported)
+            LOG_WARN("[Contact] Capsule requires a terrain journal without legacy heightmap or frozen entity layers.");
+        suspend(Status::Unsupported);
         return;
     }
     if (!runtime) {
+        if (status==Status::Failed) return;
         auto r=std::make_unique<Runtime>();
         if (!r->init(device)) {
             LOG_ERROR("[Contact] Invalid configuration or unavailable physics engine");
-            enabled=false;
+            status=Status::Failed;
             return;
         }
         runtime=std::move(r);
     }
     auto& s=*runtime;
-    if (!driven) s.panel();
     auto eye=camera.getPosition();
     const Double3 target{eye.x,eye.y,eye.z};
-    if (!running || s.source!=edits || s.grid.pitch!=g.pitch) {
+    if (s.source!=edits || s.grid.pitch!=g.pitch || s.grid.low.x!=g.originX ||
+        s.grid.low.y!=g.originY || s.grid.low.z!=g.originZ || s.grid.high.x!=settings.worldMax.x ||
+        s.grid.high.y!=settings.worldMax.y || s.grid.high.z!=settings.worldMax.z) {
         s.clear();
         s.source=edits;
         const auto hi=settings.worldMax;
         s.grid={{g.originX,g.originY,g.originZ},{hi.x,hi.y,hi.z},g.pitch};
         s.centre=driven?target:start;
         s.goal=plus(s.centre,s.route);
-        running=true;
+        status=Status::Pending;
+        LOG_INFO("[Contact] binding scene={}",scene.currentPath());
     }
     s.syncModel(registry,settings,capture);
     auto delta=minus(target,s.centre);
@@ -592,7 +685,9 @@ void TerrainContact::update(void* device,EditorScene& scene,EditorCamera& camera
         delta=minus(s.goal,s.centre);
         if (length(delta)>s.routeSpeed/60.) delta=scale(delta,s.routeSpeed/(60.*length(delta)));
     }
-    s.tick(delta,driven?1./60.:std::clamp(double(dt),.001,.1),bodies);
+    const auto previous=status;
+    status=s.tick(delta,driven?1./60.:std::clamp(double(dt),.001,.1),bodies);
+    if (status!=previous && !driven) LOG_INFO("[Contact] {}",description());
     camera.setPose({float(s.centre.x),float(s.centre.y),float(s.centre.z)},
                    camera.getYaw(),camera.getPitch(),camera.getFocusDistance());
 }

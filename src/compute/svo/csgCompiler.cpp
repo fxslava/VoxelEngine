@@ -1,5 +1,6 @@
 #include "compute/svo/csgCompiler.h"
 #include "compute/svo/coarsePageSpace.h"
+#include "compute/svo/splineField.h"
 
 #include <algorithm>
 #include <cmath>
@@ -35,6 +36,7 @@ namespace {
         case core::VoxelPrimitiveKind::Capsule:  return CSG_OP_PUSH_CAPSULE;
         case core::VoxelPrimitiveKind::Cone:
         case core::VoxelPrimitiveKind::TruncatedCone: return CSG_OP_PUSH_CONE;
+        case core::VoxelPrimitiveKind::Spline: return CSG_OP_PUSH_SPLINE;
         case core::VoxelPrimitiveKind::Torus: return CSG_OP_PUSH_TORUS;
         case core::VoxelPrimitiveKind::Count:
         default:                                 return CSG_OP_PUSH_EMPTY;
@@ -93,6 +95,8 @@ namespace {
         const ResolvedTransform* resolved = m_tree.globalTransform(node.uuid);
         if (!resolved || resolved->singular) return kNoNode;
 
+        if (node.sweep && !node.sweep->intersects(mapBox(resolved->worldToObject,m_query),node.sweepBand))
+            return kNoNode;
         CsgLeaf& leaf = m_build.program.leaves[m_leafCount];
         leaf = CsgLeaf{};
 
@@ -108,6 +112,7 @@ namespace {
         if (!fillLeafShape(node, leaf)) return kNoNode;
 
         leaf.shapeOp = pushOpcodeFor(node.kind);
+        leaf._pad = m_tree.indexOf(node.uuid);
         return m_leafCount++;
     }
 
@@ -161,6 +166,9 @@ namespace {
             return leaf.radius >= 0 && leaf.secondaryRadius >= 0
                 && leaf.radius + leaf.secondaryRadius > 0 && leaf.halfHeight > 0;
 
+        case core::VoxelPrimitiveKind::Spline:
+            leaf.radius = node.sweepBand;
+            return node.sweep != nullptr;
         case core::VoxelPrimitiveKind::Torus:
             leaf.radius = shape.radius;
             leaf.secondaryRadius = shape.upperRadius;
@@ -203,7 +211,7 @@ namespace {
         const CsgNode* node = m_tree.find(uuid);
         if (!node) return kNoNode;
 
-        if (!node->effectiveEnabled) return kNoNode;
+        if (node->profileOnly || !node->effectiveEnabled) return kNoNode;
 
         if (node->isProceduralLayer) return compileNode(node->layerContent);
 
@@ -354,7 +362,8 @@ namespace {
                 // space. Skipping it would restore A in every page outside B.
                 if (layer->isProceduralLayer && layer->op == core::VoxelBlendMode::Intersect) {
                     const auto* content = m_tree.find(layer->layerContent);
-                    if (content && content->effectiveEnabled) {
+                    if (content && content->effectiveEnabled && !content->profileOnly &&
+                        (content->kind!=core::VoxelPrimitiveKind::Spline || content->shape.valid)) {
                         accumulator = kNoNode;
                         if (m_seedDensity) {
                             // A seeded intersection with air must write air.

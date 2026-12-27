@@ -1,6 +1,7 @@
 #pragma once
 #include "d3d12CommandList.h"
 #include "rhi/dxHelper.h"
+#include <mutex>
 
 namespace rhi {
     class d3d12CommandQueue {
@@ -8,7 +9,7 @@ namespace rhi {
         Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
         Microsoft::WRL::ComPtr<ID3D12Fence> fence;
 
-        HANDLE fenceEvent{ nullptr };
+        std::mutex signalMutex;
         uint64_t currentFenceValue{ 0 };
 
     public:

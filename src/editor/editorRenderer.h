@@ -38,6 +38,10 @@ namespace editor {
             replayMouse(point, events.down());
             strokeReplay=events;
         }
+        void replaySplines(ImVec2 point, uint64_t frame) {
+            replayMouse(point, false);
+            splineFrame = int(frame);
+        }
         void replayShortcuts(ImVec2 point, uint64_t frame) {
             replayMouse(point, false);
             shortcutFrame = int(frame);
@@ -119,7 +123,9 @@ namespace editor {
         std::vector<rhi::gpuTexture> backBuffers;
         rhi::gpuTexture sceneTarget;
 
-        rhi::d3d12CommandList frameList;
+        // Match each recording and its allocator to the acquired buffer's
+        // fence. A pipelined frame never resets the preceding frame's list.
+        std::vector<rhi::d3d12CommandList> frameLists;
 
         // The GPU Graphics lane. Owned here because this is what opens and closes the
         // frame's one command list -- a zone has to be recorded into a list that is open,
@@ -167,6 +173,7 @@ namespace editor {
         bool deviceLost = false;
         std::string capturePath;
         int shortcutFrame = -1;
+        int splineFrame = -1;
         ImVec2 replayPoint{};
         StrokeReplay strokeReplay;
         bool replay=false, replayDown=false, replayClay=false, replayInvert=false;

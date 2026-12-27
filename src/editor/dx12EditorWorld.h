@@ -33,9 +33,12 @@ namespace editor {
         uint64_t voxelizeLayer() const { return input.source; }
         const core::AsyncProgress& voxelizeProgress() const { return progress; }
         void cancelVoxelize() { cancel.store(true); }
+        dxcompute::TerrainSampler captureSampler(const entt::registry& scene, bool live) {
+            return dxcompute::captureSampler(sampling, native, scene, editsOf(scene).get(), true, live);
+        }
         dxcompute::TerrainSampler captureBakeSampler(const entt::registry& scene, const compute::svo::CsgTree& tree) {
             if (!edits || edits != editsOf(scene)) return {};
-            return dxcompute::captureSampler(native,scene,edits.get(),true,true,&tree);
+            return dxcompute::captureSampler(sampling,native,scene,edits.get(),true,true,&tree);
         }
         bool canSculpt() const { return authoring != nullptr; }
         bool snapshotReady() const { return prepareEdits(); }
@@ -54,6 +57,7 @@ namespace editor {
 
         void bindEdits(const entt::registry&);
         ID3D12Device* native = nullptr;
+        std::shared_ptr<dxcompute::SamplerQueue> sampling;
         SceneEdits edits;
         std::unique_ptr<dxcompute::Authoring> authoring;
         std::unique_ptr<dxcompute::VirtualGeometryManager> geometry;

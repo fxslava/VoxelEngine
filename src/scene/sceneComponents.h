@@ -195,6 +195,7 @@ namespace core {
         bool expandedInOutliner = true;
         bool locked = false;
         bool group = false;
+        bool profileOnly = false;
         uint64_t parentGroup = 0; // only transform groups and root expressions may opt in
     };
 
@@ -226,11 +227,12 @@ namespace core {
         Cone = 5,
         TruncatedCone = 6,
         Torus = 7,
+        Spline = 8,
         Count
     };
 
     inline constexpr const char* kVoxelPrimitiveKindNames[] = {
-        "Sphere", "Rock", "Box", "Cylinder", "Capsule", "Cone", "Truncated Cone", "Torus"
+        "Sphere", "Rock", "Box", "Cylinder", "Capsule", "Cone", "Truncated Cone", "Torus", "Spline"
     };
     static_assert(std::size(kVoxelPrimitiveKindNames) == static_cast<size_t>(VoxelPrimitiveKind::Count),
                   "kVoxelPrimitiveKindNames is out of step with VoxelPrimitiveKind");
@@ -243,6 +245,28 @@ namespace core {
 
     struct VoxelPrimitiveComponent {
         VoxelPrimitiveKind kind = VoxelPrimitiveKind::Sphere;
+    };
+
+    enum class SplineProfile : uint32_t {
+        Circle, Ellipse, Rectangle, RoundedRectangle, Trapezoid, Arch, Ribbon, Custom, Count
+    };
+    inline constexpr const char* kSplineProfileNames[] = {
+        "Circle", "Ellipse", "Rectangle", "Rounded rectangle", "Trapezoid", "Arch", "Ribbon", "Custom"
+    };
+    struct SplinePoint {
+        DirectX::XMFLOAT3 position{};
+        DirectX::XMFLOAT3 tangent{}; // Hermite derivative, zero selects automatic
+        float width = 8, height = 6, radius = 4, roll = 0; // metres and degrees
+    };
+    struct VoxelSplineComponent {
+        std::vector<SplinePoint> points{ {{0,0,-12}}, {{0,0,12}} };
+        bool smooth = true, closed = false;
+        SplineProfile profile = SplineProfile::Circle;
+        float cornerRadius = 1, topRatio = 0.6f, thickness = 0.5f;
+        DirectX::XMFLOAT2 scale{1,1}, offset{};
+        float rotation = 0; // degrees
+        uint64_t profileUuid = 0;
+        DirectX::XMFLOAT3 sliceOrigin{}, sliceRotation{}; // local XYZ, Euler degrees
     };
 
     struct VoxelBoxComponent {

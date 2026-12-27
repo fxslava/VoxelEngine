@@ -234,7 +234,7 @@ namespace compute::svo {
                                              const std::unordered_set<PageKey>* selected) {
         const auto count = std::min(limit, m_refreshes.size());
         // The finest retained page may be hidden by an incomplete family.
-        // Prefer the actual covering draw, then the finest resident candidate,
+        // Prefer dirty draws, then the finest retained focus candidate,
         // then rotate through its ancestors. Always leave a FIFO lane. These
         // are permutations of the already-dirty camera set, never requests.
         if (focus != kInvalidPageKey && limit > 1 && count < m_refreshes.size()) {
@@ -264,6 +264,23 @@ namespace compute::svo {
                 ++reserved;
             };
             prefer(drawn);
+            // A corner belongs to several visible meshes, possibly at
+            // different cascades. Serve the other dirty draws before
+            // hidden ancestors. Preserve waiting order among those draws
+            // and keep one ordinary lane even under continuous editing.
+            if (selected) {
+                for (size_t i=reserved; i<m_refreshes.size() && reserved+1<count; ++i) {
+                    const auto k=m_refreshes[i].key;
+                    const auto l=pageKeyLod(k);
+                    const auto shift=macroAnchorMask==UINT32_MAX ? 0u : l;
+                    const auto unit=makePageKey(pageKeyX(k)>>shift,pageKeyY(k)>>shift,pageKeyZ(k)>>shift,l);
+                    if (selected->count(unit)) {
+                        const auto it=m_refreshes.begin()+i;
+                        std::rotate(m_refreshes.begin()+reserved,it,it+1);
+                        ++reserved;
+                    }
+                }
+            }
             if (finest != drawn) prefer(finest);
             for (unsigned i=0; i<levels && reserved+1<count; ++i) {
                 const auto l=(m_nextFocusLod+i)%levels;

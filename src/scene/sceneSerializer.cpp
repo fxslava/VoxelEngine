@@ -1,4 +1,5 @@
 #include "scene/sceneSerializer.h"
+#include "scene/lightingJson.h"
 
 #include "core/logger.h"
 #include "scene/components.h"
@@ -520,6 +521,9 @@ namespace core {
             { "entities",   std::move(entities) }
         };
 
+        const auto* lighting = registry.ctx().find<LightingSettings>();
+        document["lighting"] = writeLighting(lighting ? *lighting : LightingSettings{});
+
         if (const SculptLayerData* sculpt = registry.ctx().find<SculptLayerData>()) {
             if (!sculpt->isEmpty()) {
                 document["sculptLayer"] = writeSculptLayer(*sculpt);
@@ -555,6 +559,10 @@ namespace core {
 
         const auto voxelIt = document.find("voxelWorld");
         setVoxelSettings(registry, readVoxelWorld(voxelIt != document.end() ? *voxelIt : json{}));
+
+        const auto lightingIt = document.find("lighting");
+        registry.ctx().insert_or_assign(lightingIt != document.end()
+            ? readLighting(*lightingIt) : LightingSettings{});
 
         const auto sculptIt = document.find("sculptLayer");
         registry.ctx().insert_or_assign(

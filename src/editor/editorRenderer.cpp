@@ -7,6 +7,7 @@
 
 #include "assets/systemAssetFactory.h"
 #include "core/logger.h"
+#include "core/lightingSettings.h"
 #include "renderer/vertex.h"
 #include "rhi/dxHelper.h"
 #include "scene/components.h"
@@ -314,6 +315,8 @@ namespace editor {
     }
 
     bool EditorRenderer::render(entt::registry& registry, uint64_t waitValue, uint64_t signalValue) {
+        const auto* lighting = registry.ctx().find<LightingSettings>();
+        gLightingSettings = lighting ? *lighting : LightingSettings{};
         if (waitValue   > 0) waitSimValue   = waitValue;
         if (signalValue > 0) signalSimValue = signalValue;
 

@@ -5,6 +5,7 @@
 #include "editor/modelQuery.h"
 #include "editor/sceneEdits.h"
 
+#include <ImGuizmo.h>
 #include <algorithm>
 #include <cmath>
 
@@ -21,6 +22,7 @@ constexpr ImU32 pink = IM_COL32(248, 119, 190, 255);
 constexpr ImU32 green = IM_COL32(118, 236, 145, 255);
 constexpr auto clamp = ImGuiSliderFlags_AlwaysClamp;
 constexpr size_t limit = 65536;
+constexpr float gizmoPixels = 90.f;
 
 XMFLOAT3 add(XMFLOAT3 a, XMFLOAT3 b, float factor = 1.f) {
     return {a.x + b.x*factor, a.y + b.y*factor, a.z + b.z*factor};
@@ -55,6 +57,7 @@ bool SplineEditor::selected(uint32_t i) const {
 
 void SplineEditor::finish() {
     endDrag();
+    tangentSelected = false;
     editing = false;
     draft.reset();
     ++generation;
@@ -70,12 +73,14 @@ SplineEditor::Spline* SplineEditor::target() {
         owner = id;
         draft.reset();
         selection.clear();
+        tangentSelected = false;
         if (spline && !spline->points.empty()) selection.push_back(0);
         ++generation;
     }
     if (spline)
         selection.erase(std::remove_if(selection.begin(),selection.end(),
             [spline](auto i){ return i >= spline->points.size(); }),selection.end());
+    if (!spline || !spline->smooth || selection.empty()) tangentSelected = false;
     return spline;
 }
 
@@ -130,6 +135,7 @@ void SplineEditor::edit(Spline& spline, const Spline& previous, const char* labe
 }
 
 void SplineEditor::place(Vec point, bool move) {
+    tangentSelected = false;
     auto* spline = target();
     if (!spline) {
         if (move) return;
@@ -212,6 +218,7 @@ void SplineEditor::erase(Spline& spline) {
         if (!std::binary_search(selection.begin(),selection.end(),i))
             spline.points.push_back(previous.points[i]);
     selection = {std::min(selection.front(),uint32_t(spline.points.size()-1))};
+    tangentSelected = false;
     edit(spline,previous,"Delete spline points");
 }
 
@@ -248,10 +255,18 @@ void SplineEditor::insert(Spline& spline, uint32_t span, float t) {
     }
     spline.points.insert(spline.points.begin()+span+1,p);
     selection = {span+1};
+    tangentSelected = false;
     edit(spline,previous,"Insert spline point");
 }
 
-void SplineEditor::endDrag() {
+void SplineEditor::endDrag(bool cancel) {
+    if (translating) {
+        // ImGuizmo owns an internal drag until mouse-up. Release it explicitly
+        // when Escape, loss of focus or a selection change ends the gesture.
+        ImGuizmo::Enable(false);
+        ImGuizmo::Enable(true);
+        translating = false;
+    }
     if (vistaHandle) {
         if (auto provider=vistaSource.lock()) provider->terrain().releaseVista(vistaHandle);
         vistaHandle=0;
@@ -259,9 +274,13 @@ void SplineEditor::endDrag() {
     }
     if (before) {
         const auto entity = scene->findByUUID(owner);
-        if (entity != entt::null)
-            if (const auto* path = scene->registry().try_get<Spline>(entity))
-                undo->recordChangeById(owner,*before,*path,"Drag spline handles");
+        auto* path = entity == entt::null ? nullptr : scene->registry().try_get<Spline>(entity);
+        if (path && cancel) {
+            *path = std::move(*before);
+            scene->markDirty();
+        } else if (path) {
+            undo->recordChangeById(owner,*before,*path,"Drag spline handles");
+        }
     }
     before.reset();
     gesture = {};
@@ -276,15 +295,18 @@ void SplineEditor::drag(Spline& spline) {
     const auto mouse = delta(ImGui::GetIO().MousePos,press);
     if (!before && dot(mouse,mouse)<4.f) return;
     if (before && ImGui::GetIO().MouseDelta.x==0 && ImGui::GetIO().MouseDelta.y==0) return;
-    if (!before) before = spline;
-    if (spline.points.size()!=before->points.size()) { endDrag(); return; }
-
     // At fixed clip W the screen displacement is linear, even with a scaled
     // transform hierarchy. Transform the delta, avoiding far-field subtraction.
     const auto displacement = XMVectorSet(2*mouse.x/size.x,-2*mouse.y/size.y,0,0);
     Vec offset;
     XMStoreFloat3(&offset, XMVector3TransformNormal(XMVectorScale(displacement,gesture.depth),
                                                    XMLoadFloat4x4(&screenToObject)));
+    applyDrag(spline,offset,mouse);
+}
+
+void SplineEditor::applyDrag(Spline& spline, Vec offset, ImVec2 mouse) {
+    if (!before) before = spline;
+    if (spline.points.size()!=before->points.size()) { endDrag(); return; }
     const float scale = 1+dot(mouse,gesture.axis)/std::max(1.f,dot(gesture.axis,gesture.axis));
     for (auto index : selection) {
         const auto& old = before->points[index];
@@ -317,6 +339,99 @@ void SplineEditor::drag(Spline& spline) {
         }
     }
     scene->markDirty();
+}
+
+SplineEditor::Vec SplineEditor::pivot(const Spline& spline) const {
+    if (tangentSelected)
+        return add(spline.points[primary()].position,SplineSweep::tangent(spline,primary()),1.f/3);
+    XMVECTOR sum = XMVectorZero();
+    for (auto index : selection)
+        sum = XMVectorAdd(sum, XMLoadFloat3(&spline.points[index].position));
+    Vec center;
+    XMStoreFloat3(&center,XMVectorScale(sum,1.f/float(selection.size())));
+    return center;
+}
+
+void SplineEditor::translate(const XMFLOAT4X4& view, const XMFLOAT4X4& projection,
+                             bool hovered, bool local, float snap) {
+    if (selection.empty() || (dragging() && !translating) || query->busy()) return;
+    auto* spline = scene->registry().try_get<Spline>(scene->selection());
+    const auto& tree = scene->csgTree();
+    const auto* frame = tree.globalTransform(owner);
+    if (!spline || !frame || frame->singular) {
+        endDrag();
+        return;
+    }
+
+    if (!translating && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        // Respect point toggles, insertion and custom bindings. A click on a
+        // specialized handle still picks that handle when it crosses an axis.
+        const auto chord = ImGuiKey_MouseLeft | ImGui::GetIO().KeyMods;
+        const auto& bindings = keys->find("Spline.Point")->bindings;
+        if (!hovered || std::find(bindings.begin(),bindings.end(),chord)==bindings.end()) return;
+        if (hit.part==Part::Width || hit.part==Part::Height || hit.part==Part::Roll ||
+            (hit.part==Part::Tangent && !tangentSelected) ||
+            (hit.part==Part::Knot && (!selected(hit.index) || tangentSelected))) return;
+    }
+
+    // Keep ImGuizmo's pick ray near zero even kilometres from world origin.
+    // Its translation then represents cumulative world motion from mouse-down.
+    const Vec center = pivot(*spline);
+    if (!translating) dragOrigin = center;
+    const auto object = compute::svo::affineToMatrix(frame->objectToWorld);
+    const auto anchor = XMLoadFloat3(&dragOrigin);
+    auto relativeView = XMLoadFloat4x4(&view);
+    relativeView.r[3] = XMVector3Transform(anchor, object * relativeView);
+    XMFLOAT4X4 cameraView, model;
+    XMStoreFloat4x4(&cameraView,relativeView);
+
+    // The local triad needs orthogonal axes for ImGuizmo's plane picking
+    // and snapping. Compose rotations alone, leaving scale and shear in the
+    // full inverse affine used to convert the resulting displacement.
+    auto axes = XMMatrixIdentity();
+    if (local) {
+        for (auto* node=tree.find(owner); node && !node->isLayer; node=tree.find(node->parent))
+            if (const auto* tf=scene->registry().try_get<core::transform>(node->entity))
+                axes *= XMMatrixRotationQuaternion(tf->getRotationQuaternion());
+    }
+    axes.r[3] = XMVectorSetW(XMVector3TransformNormal(XMLoadFloat3(&center)-anchor,object),1.f);
+    XMStoreFloat4x4(&model,axes);
+    const auto clip = XMVector4Transform(axes.r[3],relativeView * XMLoadFloat4x4(&projection));
+    if (!translating && (XMVectorGetW(clip)<=.01f || XMVectorGetZ(clip)<.001f)) return;
+
+    const float steps[] = {snap,snap,snap};
+    ImGuizmo::PushID("SplineTranslation");
+    ImGuizmo::AllowAxisFlip(false);
+    ImGuizmo::SetGizmoSizeClipSpace(2*gizmoPixels/std::max(size.x,size.y));
+    ImGuizmo::Manipulate(&cameraView._11,&projection._11,ImGuizmo::TRANSLATE,
+                         local ? ImGuizmo::LOCAL : ImGuizmo::WORLD,
+                         &model._11,nullptr,snap>0 ? steps : nullptr);
+    const bool usingNow = ImGuizmo::IsUsing();
+    ImGuizmo::SetGizmoSizeClipSpace(.1f);
+    ImGuizmo::AllowAxisFlip(true);
+    ImGuizmo::PopID();
+
+    if (!translating) {
+        if (usingNow) {
+            gesture = {tangentSelected ? Part::Tangent : Part::Knot,primary()};
+            translating = true;
+        }
+        return;
+    }
+
+    const auto mouse = ImGui::GetIO().MouseDelta;
+    if ((mouse.x || mouse.y) && ImGui::IsMousePosValid()) {
+        const auto displacement = XMLoadFloat4x4(&model).r[3];
+        const auto offset = XMVector3TransformNormal(displacement,
+                            compute::svo::affineToMatrix(frame->worldToObject));
+        if (!XMVector3IsNaN(offset) && !XMVector3IsInfinite(offset) &&
+            (before || !XMVector3Equal(offset,XMVectorZero()))) {
+            Vec move;
+            XMStoreFloat3(&move,offset);
+            applyDrag(*spline,move,{});
+        }
+    }
+    if (!usingNow) endDrag();
 }
 
 void SplineEditor::route() {
@@ -353,16 +468,19 @@ void SplineEditor::route() {
         return;
     }
     if (hit.part==Part::Span) {
+        tangentSelected = false;
         selection = {hit.index,(hit.index+1)%uint32_t(spline->points.size())};
         return;
     }
     if (multiple) {
         if (hit.part!=Part::Knot) return;
+        tangentSelected = false;
         auto at = std::find(selection.begin(),selection.end(),hit.index);
         if (at!=selection.end()) selection.erase(at);
         else selection.push_back(hit.index);
         return;
     }
+    tangentSelected = hit.part==Part::Tangent;
     if (!selected(hit.index)) selection = {hit.index};
     else {
         const auto at = std::find(selection.begin(),selection.end(),hit.index);
@@ -422,13 +540,20 @@ void customOutline(const compute::svo::CsgNode& node, const compute::svo::Spline
 
 void SplineEditor::overlay(FXMMATRIX viewProjection, ImVec2 topLeft, ImVec2 extent, bool hovered) {
     hit = {};
+    tangentPoint = {};
+    for (auto& point : scalarPoints) point = {};
     origin = topLeft;
     size = extent;
     auto* spline = target();
     if (!scene || !undo) return;
     if (editing && spline && scene->locked(scene->selection())) finish();
     if (draft && draftVersion!=scene->editVersion()) draft.reset();
-    if (spline && dragging()) drag(*spline);
+    if (spline && dragging()) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape,false)) endDrag(true);
+        else if (ImGui::GetIO().AppFocusLost || scene->fileBusy() ||
+                 gesture.index>=spline->points.size()) endDrag();
+        else if (!translating) drag(*spline);
+    }
     if (!editing && !scene->hasSelection()) return;
 
     auto* draw = ImGui::GetWindowDrawList();
@@ -514,22 +639,50 @@ void SplineEditor::overlay(FXMMATRIX viewProjection, ImVec2 topLeft, ImVec2 exte
             if (main) {
                 const auto frame = node.sweep->controlFrame(i);
                 const auto center = add(add(frame.center,frame.right,path.offset.x),frame.up,path.offset.y);
+                ImVec2 gizmo = p;
+                project(matrix,pivot(*spline),gizmo);
+                // Give the axes and plane squares room even when a small
+                // profile would put all four grips on top of the gizmo.
+                ImVec2 placed[4];
+                unsigned grips = 0;
+                auto grip = [&](ImVec2 at, ImVec2 fallback) {
+                    auto fits = [&](ImVec2 point) {
+                        if (point.y<origin.y+88 || point.y>origin.y+size.y-46 ||
+                            point.x<origin.x+12 || point.x>origin.x+size.x-36) return false;
+                        for (unsigned j=0;j<grips;++j) {
+                            auto d = delta(point,placed[j]);
+                            if (dot(d,d)<900.f) return false;
+                        }
+                        return true;
+                    };
+                    const auto d = delta(at,gizmo);
+                    constexpr float distance = gizmoPixels + 28.f;
+                    if (dot(d,d)<distance*distance || !fits(at)) {
+                        const float angle = std::atan2(fallback.y,fallback.x);
+                        for (int j=0;j<24;++j) {
+                            const float a = angle + (j%2 ? -1 : 1)*((j+1)/2)*XM_PI/12;
+                            ImVec2 trial{p.x+distance*std::cos(a),p.y+distance*std::sin(a)};
+                            const auto gap = delta(trial,gizmo);
+                            if (dot(gap,gap)>gizmoPixels*gizmoPixels && fits(trial)) {
+                                at = trial;
+                                break;
+                            }
+                        }
+                    }
+                    placed[grips++] = at;
+                    return at;
+                };
                 auto control = [&](Part part, Vec position, ImU32 color, const char* text, ImVec2 fallback) {
                     ImVec2 at,from;
                     const float w = project(matrix,position,at);
                     if (!w || !project(matrix,part==Part::Tangent ? frame.center : center,from)) return;
-                    auto axis = delta(at,from);
-                    // Keep the handle reachable when the projected profile
-                    // crosses the toolbar, the status hint or the image edge.
-                    if (dot(axis,axis)<625.f || at.y<origin.y+88 || at.y>origin.y+size.y-46 ||
-                        at.x<origin.x+12 || at.x>origin.x+size.x-28) {
-                        if (from.y+fallback.y<origin.y+88) fallback.y=std::abs(fallback.y);
-                        if (from.x+fallback.x>origin.x+size.x-28) fallback.x=-std::abs(fallback.x);
-                        axis = fallback;
-                        at = {from.x+axis.x,from.y+axis.y};
-                    }
+                    const auto axis = delta(at,from);
+                    if (part!=Part::Tangent || !tangentSelected)
+                        at = grip(at,dot(axis,axis)<625.f ? fallback : axis);
+                    if (part==Part::Tangent) tangentPoint = at;
+                    else scalarPoints[part==Part::Width ? 0 : 1] = at;
                     draw->AddLine(from,at,color,1.75f);
-                    handle(part,at,w,axis,color,5);
+                    handle(part,at,w,delta(at,from),color,5);
                     draw->AddText({at.x+8,at.y-8},color,text);
                 };
                 if (path.smooth) {
@@ -540,7 +693,8 @@ void SplineEditor::overlay(FXMMATRIX viewProjection, ImVec2 topLeft, ImVec2 exte
                         path.profile==Profile::Circle?"R":"W",{38,0});
                 control(Part::Height,add(center,frame.up,frame.halfHeight),green,
                         path.profile==Profile::Circle?"R":"H",{0,-38});
-                const ImVec2 roll{p.x-32,p.y+32};
+                const ImVec2 roll = grip({p.x-32,p.y+32},{-1,1});
+                scalarPoints[2] = roll;
                 draw->AddLine(p,roll,gold,1.5f);
                 handle(Part::Roll,roll,depth,{},gold,5);
                 draw->AddText({roll.x+8,roll.y-8},gold,"Roll");
@@ -552,7 +706,7 @@ void SplineEditor::overlay(FXMMATRIX viewProjection, ImVec2 topLeft, ImVec2 exte
     if (editing) {
         const auto title = query->busy() ? "Finding surface..." : !spline ?
             (draft ? "Click the next point" : "Click the first point") :
-            "Click to extend   |   Drag a point or handle";
+            dragging() ? "Esc cancels drag" : "Click to extend   |   Select point or T to move";
         const std::string info = std::string(title)+"   |   "+keys->labelFor(Action::SplineInsert)+
             " split or move   |   "+keys->labelFor(Action::SplineFinish)+" finish";
         const ImVec2 a{origin.x+10,origin.y+size.y-38};
@@ -628,7 +782,7 @@ void SplineEditor::inspector() {
     ImGui::SameLine();
     ImGui::TextDisabled("%zu points",spline->points.size());
     if (editing) {
-        ImGui::TextWrapped("%s toggles selection. Drag pink for tangent, cyan for width, green for height or gold for roll.",
+        ImGui::TextWrapped("%s toggles selection. Click a point or pink T for the move gizmo. Drag cyan for width, green for height or gold for roll. Esc cancels a drag.",
                            keys->labelFor(Action::SplineTogglePoint));
     }
     if (ImGui::Checkbox("Smooth cubic",&spline->smooth)) {
@@ -654,7 +808,10 @@ void SplineEditor::inspector() {
 
     ImGui::SeparatorText("Control point");
     int point = int(primary()+1);
-    if (ImGui::SliderInt("Point",&point,1,count,"%d",clamp)) selection = {uint32_t(point-1)};
+    if (ImGui::SliderInt("Point",&point,1,count,"%d",clamp)) {
+        selection = {uint32_t(point-1)};
+        tangentSelected = false;
+    }
     ImGui::BeginDisabled(spline->points.size()>=limit);
     if (ImGui::Button("Insert")) {
         const auto span = !spline->closed && point==count ? point-2 : point-1;

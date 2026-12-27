@@ -141,6 +141,19 @@ namespace {
             if(!path.stroke.dispatch) { p.message="Private GPU brush unavailable"; return false; }
             auto tx=store.beginInteractive();
             if(!tx) { p.message="Terrain busy or changed"; return false; }
+            // Keep the last valid footprint through a suspended pick. The
+            // store tracks unacknowledged edits separately across release.
+            struct Footprint {
+                TerrainStore& store;
+                VistaHandle handle=0;
+                ~Footprint() { if(handle) store.releaseVista(handle); }
+                bool set(const VistaRequest& request) {
+                    if(handle) return store.updateVista(handle,request);
+                    handle=store.registerVista(request);
+                    return handle!=0;
+                }
+            } footprint{store};
+            const float spacing=path.step/path.brush.radius;
             uint64_t updates=0, fine=0, ancestors=0;
             const auto mode=voxel?"voxel":"height";
             // During this single-writer transaction voxel masks can only grow.
@@ -168,6 +181,10 @@ namespace {
                 if(delay) { --delay; ray.availability=TerrainRay::Pending; }
                 else if(missAt && ray.frame>=missAt && ray.frame-missAt<5)
                     ray.availability=TerrainRay::Miss;
+                if(ray.radius>0 && ray.radius!=path.brush.radius) {
+                    path.brush.radius=ray.radius;
+                    path.step=spacing*ray.radius;
+                }
                 if(!path.extend(ray,tip,voxel)) {
                     p.message="No continuous surface hit. Zoom in or use a shorter stroke.";
                     return false;
@@ -183,16 +200,24 @@ namespace {
                              ray.frame,path.gap,id,ray.frame,updates?"suspended":"pending");
                     continue;
                 }
+                TerrainProgress support;
+                for(const auto& d:path.stroke.dabs) {
+                    const auto& c=d.center;
+                    const float r=d.radius*(d.projection.ellipsoid ? (std::max)(1.f,d.projection.depth) : 1.f);
+                    support.include(c.x-r,c.y-r,c.z-r);
+                    support.include(c.x+r,c.y+r,c.z+r);
+                }
+                // Author at L0 regardless of radius. The scheduler alone
+                // selects an effective coarser level under physical pressure.
+                if(!footprint.set({id,support.changed,0,0})) {
+                    p.message="Invalid sculpt footprint";
+                    return false;
+                }
                 if(voxel ? !stageVoxel(store,*tx,path.stroke,base,p)
                          : !stageHeight(store,*tx,path.stroke,p)) return false;
                 // Quantized or already-flat samples still publish their
                 // frame's support, without adding no-op journal records.
-                if(!p.hasBounds) for(const auto& d:path.stroke.dabs) {
-                    const auto& c=d.center;
-                    const float r=d.radius*(d.projection.ellipsoid ? (std::max)(1.f,d.projection.depth) : 1.f);
-                    p.include(c.x-r,c.y-r,c.z-r);
-                    p.include(c.x+r,c.y+r,c.z+r);
-                }
+                if(!p.hasBounds) { p.changed=support.changed; p.hasBounds=true; }
                 const auto staged=nowUs();
                 // Record the fine spatial cell under the last dab. A revision
                 // alone would also match halo pages far outside the stroke.
@@ -203,7 +228,7 @@ namespace {
                 const VoxelChunkKey focus{0,cell(center.x,path.grid.originX),cell(center.y,path.grid.originY),
                                           cell(center.z,path.grid.originZ)};
                 uint64_t revision=0;
-                if(p.cancel || !tx->preview(&revision,p.hasBounds ? &p.changed : nullptr,&focus)) {
+                if(p.cancel || !tx->preview(&revision,&p.changed,&focus,id)) {
                     p.message="Terrain preview failed. Stroke rolled back.";
                     return false;
                 }
@@ -218,14 +243,14 @@ namespace {
                          "latest_us={} rays={} queue_us={} pick_us={} stage_us={} dispatch_us={} filter_us={} "
                          "preview_us={} sample_wait_us={} dispatch_wait_us={} samples={} dispatches={} fine={} ancestors={} "
                          "center_key={},{},{} input_frame={} seconds={:.7f} stroke={} pick={} tool={} "
-                         "normal={},{},{} center={},{},{} layer={} strength={} invert={}",
+                         "normal={},{},{} center={},{},{} layer={} strength={} invert={} radius={}",
                          mode,revision,source->contentGeneration(),path.stroke.dabs.size(),ray.inputUs,published,
                          ray.inputUs,1,started-ray.inputUs,picked-started,staged-picked,
                          micros(t.dispatch),micros(t.filter),published-staged,micros(t.sampleWait),micros(t.dispatchWait),
                          t.samples,t.dispatches,p.finePages,p.ancestors,
                          focus.x,focus.y,focus.z,ray.frame,ray.seconds,id,ray.frame,tool,
                          tip.normal.x,tip.normal.y,tip.normal.z,center.x,center.y,center.z,
-                         path.stroke.layer,dab.strength,dab.invert);
+                         path.stroke.layer,dab.strength,dab.invert,dab.radius);
             }
             if(!fine || p.cancel) { p.message="No samples changed."; return false; }
             const auto start=nowUs();
@@ -356,6 +381,12 @@ struct TerrainPanel::Impl {
     }
     void commands(EditorShortcuts& keys, const ViewportPanel& viewport) {
         if(keys.consume(Action::Cancel)) cancel();
+        if(recording && keys.strokeDown() && brushReady() &&
+           (keys.isTriggered(Action::IncreaseRadius) || keys.isTriggered(Action::DecreaseRadius) ||
+            keys.isTriggered(Action::WheelRadius))) {
+            palette.handleCommands(keys);
+            noticeUntil=ImGui::GetTime()+1.6;
+        }
         if(busy() || !brushReady()) {
             abortAdjustment(keys);
             return;
@@ -543,6 +574,7 @@ struct TerrainPanel::Impl {
             if(!aiming && !recording) return;
             Ray r{{eye.x,eye.y,eye.z},{dir.x,dir.y,dir.z},camera.getFarPlane(),
                   keys.active(Action::Invert),keys.active(Action::TemporarySmooth),inputUs,frame,io.DeltaTime};
+            r.radius=brush.radius;
             if(!aiming) r.availability=TerrainRay::Miss;
             // Shift can switch any voxel gesture into a fractional brush.
             if(!drag && !task.valid() && compactPicking!=voxel) sampler={};

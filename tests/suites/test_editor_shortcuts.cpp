@@ -221,6 +221,23 @@ TEST_F(Shortcuts, BrushSlotsModesWheelAndRepeat) {
     EXPECT_FLOAT_EQ(palette.brush.radius, 5);
 }
 
+TEST_F(Shortcuts, LiveRadiusStepKeepsPhysicalStrokeOwner) {
+    press(ImGuiKey_MouseLeft);
+    ASSERT_TRUE(keys.consume(A::Stroke));
+    InputFrame drag;
+    drag.down={ImGuiKey_MouseLeft};
+    drag.pressed={ImGuiKey_RightBracket, ImGuiKey_3, ImGuiKey_F};
+    c.busy=true;
+    const auto radius=palette.brush.radius;
+    const auto tool=palette.brush.tool;
+    keys.dispatch(drag,c);
+    palette.handleCommands(keys);
+    EXPECT_GT(palette.brush.radius,radius);
+    EXPECT_EQ(palette.brush.tool,tool);
+    EXPECT_TRUE(keys.strokeDown());
+    EXPECT_FALSE(keys.modalActive());
+}
+
 TEST_F(Shortcuts, StrokeOwnershipAndFocusLoss) {
     press(ctrl | ImGuiKey_MouseLeft);
     ASSERT_TRUE(keys.consume(A::Invert));

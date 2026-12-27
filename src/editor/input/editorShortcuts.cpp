@@ -211,6 +211,21 @@ void EditorShortcuts::dispatch(const InputFrame& frame, const C& c) {
         if (lost) emit(A::Cancel, 1);
         else if (!frame.held(strokeKey)) strokeKey = ImGuiKey_None;
         else {
+            // Only step-radius commands may change the live brush. Keep
+            // modal tools, history and the stroke's physical owner isolated.
+            const auto radiusStep=[&](Key chord,bool repeat) {
+                auto context=c;
+                context.busy=false;
+                const auto* cmd=resolve(chord,context);
+                if(!cmd || (repeat && cmd->interaction!=I::Repeat)) return;
+                if(cmd->action!=A::IncreaseRadius && cmd->action!=A::DecreaseRadius &&
+                   cmd->action!=A::WheelRadius) return;
+                const bool wheel=(chord & ~ImGuiMod_Mask_)==ImGuiKey_MouseWheelY;
+                usedWheel|=wheel;
+                cmd->execute(wheel ? frame.wheel : 1.f);
+            };
+            for(auto chord:frame.pressed) radiusStep(chord,false);
+            for(auto chord:frame.repeated) radiusStep(chord,true);
             // Re-evaluate the override on the original physical key. Changing
             // modifiers during a drag never starts another stroke.
             const Key current = frame.modifiers | strokeKey;

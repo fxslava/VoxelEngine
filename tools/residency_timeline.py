@@ -264,7 +264,7 @@ Draw Δ counts set entries and exits from the preceding frame. LOD Δ counts fra
 These selections precede final GPU visibility and differ in how they treat empty pages.</p>
 <p>Repeat counts compare consecutive logged revisions for one key. Density copy, upload and composition use the reported
 consumer revision or default stamp. Matching stamps flag suspected repeated work without establishing identical bytes.
-DX12 reservations do not establish geometry generation. Material pressure has a separate trace.
+DX12 reservations do not establish geometry generation. Material events distinguish surface, solid and decoded pages when tracing is enabled.
 The stationary shortcut selects the final 1,000 frames of eligible fixed-camera runs, including their transition from the preceding frame.</p></details></section>
 <section><h2 id="focus"></h2><div id="facts"></div></section>
 <section><h2>Reuse and resource constraints · full runs</h2><div class="scroll"><table id="reuse"></table></div>
@@ -283,6 +283,7 @@ const metrics={turnover:'Cache turnover',meshReload:'Mesh reloads',densityReload
  drawCount:'Selected draw keys',drawDelta:'Draw set changes',requested:'Requested leaves',holes:'Coverage holes',
  coldWithFree:'Cold retirements with free slots',stagingPending:'Pending staging',scratchDenied:'Scratch denials',
  meshDenied:'Mesh denials',densityDenied:'Density denials',densityRefused:'Refused grants',cascadeInvalid:'Invalid cascade',
+ materialReserve:'Material reservations',materialEvict:'Material evictions',materialPinned:'Material pin refusals',
  feedbackDeferred:'Feedback deferred',feedbackConsumed:'Feedback consumed',densityLoad:'Density slots used (%)',meshLoad:'Mesh target used (%)'};
 const color=n=>colors[names.indexOf(n)%colors.length], fmt=v=>v==null?'—':v.toLocaleString('en-US',{maximumFractionDigits:1});
 const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');

@@ -787,9 +787,22 @@ namespace compute::svo {
             for (unsigned l=0; l<ledger.maxLod(); ++l) {
                 ledger.collectResident(l, keys);
                 capacity += uint32_t(keys.size());
-                for (auto k : keys)
-                    tracePage("resident", {pageKeyLod(k), pageKeyX(k), pageKeyY(k), pageKeyZ(k)},
-                              ledger.pageOf(k), ledger.lastVisibleFrame(k));
+                unsigned mapped=0, deferred=0;
+                for (auto k : keys) {
+                    const VoxelChunkKey q{l,pageKeyX(k),pageKeyY(k),pageKeyZ(k)};
+                    const auto slot=ledger.pageOf(k);
+                    tracePage("resident",q,slot,ledger.lastVisibleFrame(k));
+                    // A grant can precede data. Compare physical mappings only,
+                    // without calling a pager or reading back the GPU table.
+                    if (!inUnitGrid(l,q.x,q.y,q.z) || (l && !coarseAt(l))) continue;
+                    const auto idx=unitIndex(l,q.x,q.y,q.z);
+                    const auto* fine=m_svo->getHostPageTable();
+                    const auto state=l ? m_svo->coarsePageState(l,idx) : fine ? fine[idx] : SVO_PAGE_EMPTY;
+                    if (!svoPageIsResident(state)) ++deferred;
+                    else if (state!=slot) tracePage("tableMismatch",q,slot,state);
+                    else ++mapped;
+                }
+                tracePage("cascadeLoad",{l,0,0,0},mapped,deferred);
             }
             tracePage("decision", {}, capacity, ledger.frame());
             tracePage("vertices", {}, m_ping->capacityVertices(), m_ping->liveVertices());

@@ -3,6 +3,7 @@
 #include "assets/gltfMaterialImport.h"
 #include "scene/sceneComponents.h"
 #include "scene/sceneSerializer.h"
+#include "scene/lightingJson.h"
 #include "scene/transform.h"
 #include "scene/uuid.h"
 
@@ -580,4 +581,59 @@ TEST(SceneIdentity, GltfImportLeavesTheMaterialAloneWhenThereIsNothingToRead) {
 
     EXPECT_EQ(material.roughnessUri, "file://assets/keep-me.png");
     EXPECT_EQ(material.roughnessChannel, core::TextureChannel::A);
+}
+
+TEST(SceneIdentity, LightingRoundTripsWithoutContaminatingOtherScenes) {
+    entt::registry authored, candidate;
+    const auto settings = core::readLighting({
+        {"azimuth", 234}, {"elevation", 10}, {"temperature", 2800},
+        {"sunColor", {.9, .8, .7}}, {"colorOverride", true}, {"sunIntensity", 2},
+        {"shadows", false}, {"resolution", 1024}, {"cascades", 3}, {"splits", {10, 20, 40, 80}},
+        {"shadowDistance", 90}, {"normalBias", .3}, {"depthBias", .1}, {"pcf", 2},
+        {"gi", false}, {"probeSpacing", .75}, {"probeDensity", 2}, {"temporal", .6},
+        {"probeMemoryMB", 3}, {"updateBudget", 42}, {"indirectIntensity", 1.4},
+        {"skyIntensity", .5}, {"skyColor", {.1, .2, .3}}, {"exposure", -1.5},
+        {"toneMap", 2}, {"view", 11}
+    });
+    authored.ctx().insert_or_assign(settings);
+    ASSERT_TRUE(SceneSerializer::fromJson(candidate, SceneSerializer::toJson(authored)));
+    EXPECT_EQ(core::writeLighting(candidate.ctx().get<LightingSettings>()), core::writeLighting(settings));
+    ASSERT_TRUE(SceneSerializer::fromJson(candidate, R"({"entities":[]})"));
+    EXPECT_EQ(core::writeLighting(candidate.ctx().get<LightingSettings>()), core::writeLighting({}));
+    EXPECT_EQ(authored.ctx().get<LightingSettings>().updateBudget, 42);
+    EXPECT_EQ(authored.ctx().get<LightingSettings>().sunRGB(), settings.sunColor);
+}
+
+TEST(SceneIdentity, LightingBoundsUntrustedRequestsAndRejectsBrokenSplits) {
+    const auto s = core::readLighting({
+        {"cascades", -2}, {"resolution", 999}, {"splits", {5, 6, 6, 10}},
+        {"updateBudget", 1e30}, {"probeMemoryMB", -3}, {"probeSpacing", 0},
+        {"exposure", "broken"}, {"skyColor", {0, 1}}, {"gi", "false"}
+    });
+    const LightingSettings defaults;
+    EXPECT_EQ(s.cascades, 1);
+    EXPECT_EQ(s.resolution, 2048);
+    EXPECT_EQ(s.splits, defaults.splits);
+    EXPECT_EQ(s.updateBudget, 2048);
+    EXPECT_EQ(s.probeMemoryMB, 1);
+    EXPECT_EQ(s.probeSpacing, .5f);
+    EXPECT_EQ(s.exposure, defaults.exposure);
+    EXPECT_EQ(s.skyColor, defaults.skyColor);
+    EXPECT_TRUE(s.gi);
+}
+
+TEST(SceneIdentity, SunAnglesAndTemperatureHaveConsistentOrientationAndWhitePoint) {
+    LightingSettings s;
+    s.azimuth = 90;
+    s.elevation = 30;
+    auto d = s.sunDirection();
+    EXPECT_NEAR(d[0], 0, .0001f);
+    EXPECT_NEAR(d[1], .5f, .0001f);
+    EXPECT_NEAR(d[2], .8660254f, .0001f);
+    s.temperature = 6500;
+    EXPECT_EQ(s.sunRGB(), s.sunColor);
+    s.temperature = 2500;
+    EXPECT_GT(s.sunRGB()[0], s.sunRGB()[2]);
+    s.temperature = 11000;
+    EXPECT_LT(s.sunRGB()[0], s.sunRGB()[2]);
 }

@@ -65,7 +65,7 @@ Json densityQueue(const Json& p) {
     return {{"admit", admitted}, {"exchange", exchanged}};
 }
 
-Json replay(const Json& packet, VirtualGeometryFrame& frame, bool cuda) {
+Json replay(const Json& packet, VirtualGeometryFrame& frame, bool cuda, bool keepIdle = false) {
     const auto slots = packet.at("free").get<unsigned>();
     const auto admission = packet.at("admit").get<unsigned>();
     const auto dispatch = packet.at("dispatch").get<unsigned>();
@@ -176,7 +176,10 @@ Json replay(const Json& packet, VirtualGeometryFrame& frame, bool cuda) {
         if (pending.contains(k)) deferred.push_back(k);
     }
     for (auto k : refreshes) if (pending.contains(k)) deferred.push_back(k);
-    for (size_t i=evicted.size(); i<frame.evictions().size(); ++i) {
+    // Paired victims are only proposals until the device estimate completes.
+    // The repaired CUDA sink leaves unpaired runs allocated. DX and the
+    // historical CUDA sink release eligible cold runs at this boundary.
+    for (size_t i=evicted.size(); !keepIdle && i<frame.evictions().size(); ++i) {
         auto& e = frame.evictions()[i];
         auto k = logical(e.key);
         if (native ? !dx.isResident(k) : retireCold(e.lastVisibleFrame, since)) {
@@ -196,13 +199,16 @@ Json replay(const Json& packet, VirtualGeometryFrame& frame, bool cuda) {
 }
 } // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
+    if (argc != 2 || (std::string(argv[1]) != "keep" && std::string(argv[1]) != "cold"))
+        throw std::invalid_argument("specify CUDA idle retirement mode (keep or cold)");
+    const bool keepIdle = std::string(argv[1]) == "keep";
     VirtualGeometryFrame cuda, dx;
     std::string line;
     while (std::getline(std::cin, line)) {
         auto input = Json::parse(line);
         if (input.value("reset", false)) { cuda.reset(); dx.reset(); }
-        Json result = {{"cuda", replay(input,cuda,true)}, {"dx12", replay(input,dx,false)}};
+        Json result = {{"cuda", replay(input,cuda,true,keepIdle)}, {"dx12", replay(input,dx,false)}};
         if (input.contains("density")) result["density"] = densityQueue(input.at("density"));
         std::cout << result.dump() << std::endl;
     }

@@ -29,7 +29,7 @@ another adapter's later inputs.
 
 * The CUDA adapter reconstructs grouped macro anchors and resident child counts,
   calls production `VirtualGeometryFrame::phase1/phase2`, then applies the
-  idle-retirement predicate. Its free IDs are deliberately permuted. The importer
+  selected idle-retirement model. Its free IDs are deliberately permuted. The importer
   compares ordered additions and refreshes with the recorded CUDA batch.
 * The DX12 adapter seeds `dxcompute::Residency` and runs `plan/apply/stage/flip`.
   Unused capacity is occupied by protected unrelated L0 keys to expose the same
@@ -56,6 +56,23 @@ Case totals describe the oracle. The synthetic suite requires one deliberate
 resource difference. With one dispatch place taken by an admission, CUDA has
 no refresh space and DX has independent refresh staging. Policy and recorded
 batch mismatches return a nonzero exit status.
+
+## Pre-commit boundary and idle capacity
+
+The default `--cuda-retirement keep` models the repaired CUDA sink. Use
+`--cuda-retirement cold` for the 6.1.1 sink. Both runs can consume the same
+snapshot bytes. DX applies cold retirement in either mode. The Python oracle
+checks DX and historical CUDA against its cold-leaf list and repaired CUDA
+against all owners except proposed exchanges. `unpairedKeeps` counts page-ticks
+where DX retires a cold key and CUDA keeps the run. `firstUnpairedKeep` locates
+the first such difference separately from policy failures.
+
+`exchange` means a **proposed** pairing from phase 2. `retain` excludes these
+paired keys. Actual CUDA may keep more pages if the estimated vertex count
+fits without replacement or if publication is deferred. Check the physical
+event trace to establish actual evictions. Replay models the documented sink
+choice and compares recorded batch order. It cannot verify the sink's later
+device-side commit from the queue snapshot alone.
 
 ## Input format and limits
 

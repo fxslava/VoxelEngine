@@ -230,7 +230,7 @@ def fixtures():
     yield p
 
 
-def compare(p, expected, actual):
+def compare(p, expected, actual, keep_idle):
     """Diagnose the first differing decision. Physical slot numbers are separate."""
     reason = dict(requests="missing-key classification or Vista/distance ordering",
                   victims="leaf protection or temperature ranking",
@@ -263,6 +263,11 @@ def compare(p, expected, actual):
     for field in FIELDS:
         for backend in ("cuda", "dx12"):
             a, b = expected[field], actual[backend][field]
+            if backend == "cuda" and keep_idle:
+                if field == "retire":
+                    a = []
+                if field == "retain":
+                    a = sorted(expected["retain"] + expected["retire"])
             if a == b:
                 continue
             index = next((i for i in range(min(len(a), len(b))) if a[i] != b[i]), min(len(a), len(b)))
@@ -281,13 +286,15 @@ def compare(p, expected, actual):
 
 def execute(args, stream):
     oracle = Oracle()
+    keep_idle = args.cuda_retirement == "keep"
     summary = dict(frames=0, firstDifference=None, firstPolicyDifference=None,
+                   cudaRetirement=args.cuda_retirement, unpairedKeeps=0, firstUnpairedKeep=None,
                    firstCaptureMismatch=None, physicalOnly=0, queueOnly=0, cases={}, differences=Counter())
     digest = hashlib.sha256()
     env = dict(os.environ, ISOLITH_ADAPTIVE="1", ISOLITH_PAGE_TRACE="")
     with (args.out / "snapshots.jsonl").open("xb") as inputs, \
          (args.out / "decisions.jsonl").open("x", encoding="utf-8", newline="\n") as log, \
-         subprocess.Popen([args.exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as proc:
+         subprocess.Popen([args.exe, args.cuda_retirement], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as proc:
         try:
             for p in stream:
                 expected = oracle.plan(p)
@@ -300,7 +307,14 @@ def execute(args, stream):
                 if not line:
                     raise RuntimeError(f"adapter stopped at input {summary['frames']+1}")
                 actual = json.loads(line)
-                diff = compare(p, expected, actual)
+                diff = compare(p, expected, actual, keep_idle)
+                idle = set(actual["dx12"]["retire"]).intersection(actual["cuda"]["retain"])
+                if keep_idle and idle:
+                    summary["unpairedKeeps"] += len(idle)
+                    if summary["firstUnpairedKeep"] is None:
+                        k = next(k for k in actual["dx12"]["retire"] if k in idle)
+                        summary["firstUnpairedKeep"] = dict(case=p["case"], frame=p.get("frame", p["tick"]),
+                            key=coord(k), cause="DX retires a cold leaf while CUDA keeps the unpaired run")
                 if diff:
                     summary["differences"][diff["kind"]] += 1
                     summary["firstDifference"] = summary["firstDifference"] or diff
@@ -308,7 +322,7 @@ def execute(args, stream):
                         summary["firstCaptureMismatch"] = summary["firstCaptureMismatch"] or diff
                     if diff["kind"] == "policy":
                         summary["firstPolicyDifference"] = summary["firstPolicyDifference"] or diff
-                elif actual["cuda"]["slots"] != actual["dx12"]["slots"]:
+                elif not idle and actual["cuda"]["slots"] != actual["dx12"]["slots"]:
                     summary["physicalOnly"] += 1
                 summary["queueOnly"] += actual["dx12"]["adapter"] == "DX12 queue only"
                 summary["frames"] += 1
@@ -330,6 +344,8 @@ def execute(args, stream):
     (args.out / "summary.json").write_text(result + "\n", encoding="utf-8")
     print(result)
     if not args.trace and not args.input:
+        if bool(summary["unpairedKeeps"]) != keep_idle:
+            raise AssertionError("CUDA idle retirement mode did not affect the cold-leaf fixture")
         first = summary["firstDifference"]
         if not first or first["case"] != "bounded-dispatch" or summary["differences"] != {"resource": 1}:
             raise AssertionError("expected exactly one deliberate dispatch difference")
@@ -340,6 +356,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--cuda-retirement", choices=("keep", "cold"), default="keep",
+                        help="post-queue idle run handling (cold for original 6.1.1)")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--trace", type=Path, help="CUDA ISOLITH_DECISIONS CSV with replay blocks")
     source.add_argument("--input", type=Path, help="lossless snapshots.jsonl from a prior run")

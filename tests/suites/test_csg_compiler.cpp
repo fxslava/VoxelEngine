@@ -789,6 +789,8 @@ TEST(CsgLayerStack, SeededCutterSurvivesCullingAllAdditiveLayers) {
     EXPECT_NE(build.program.header.flags & kCsgFlagReadsDensity, 0u);
     EXPECT_EQ(build.leafCount(), 1u);
     EXPECT_FLOAT_EQ(build.program.leaves[0].lipschitz, 1.0f);
+    EXPECT_TRUE(tree.mayAffect(query));
+    EXPECT_FALSE(tree.mayAffect(boxAt({-100,0,0}, 8)));
     EXPECT_TRUE(compileCsgProgram(tree, boxAt({-100,0,0}, 8), 0, true).isBaseOnly);
     // Standalone object export still returns the operand, without consuming terrain.
     EXPECT_EQ(opcodes(compileCsgProgram(tree, query, cutter)),
@@ -820,8 +822,20 @@ TEST(CsgLayerStack, SeededIntersectionWritesAirOutsideActiveMask) {
     const auto query = boxAt({}, 8);
     EXPECT_EQ(opcodes(compileCsgProgram(tree, query, 0, true)),
               (std::vector<uint32_t>{CSG_OP_PUSH_EMPTY}));
+    const auto signature = tree.stackMaskSignature();
+    EXPECT_NE(signature, 0u);
+    EXPECT_TRUE(tree.mayAffect(query));
+    world.registry.get<core::transform>(world.entityOf(mask)).position.y = 10;
+    world.rebuild(tree);
+    EXPECT_EQ(tree.stackMaskSignature(), signature);
+    EXPECT_FALSE(boundsOverlap(tree.dirtyWorldBox(), query));
+    world.registry.get<core::ProceduralLayerComponent>(world.entityOf(mask)).layerOrder = 5;
+    world.rebuild(tree);
+    EXPECT_NE(tree.stackMaskSignature(), signature);
     world.nodeOf(mask).enabled = false;
     world.rebuild(tree);
+    EXPECT_EQ(tree.stackMaskSignature(), 0u);
+    EXPECT_FALSE(tree.mayAffect(query));
     EXPECT_TRUE(compileCsgProgram(tree, query, 0, true).isBaseOnly);
 }
 

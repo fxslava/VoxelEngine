@@ -15,29 +15,75 @@ namespace editor {
         uint64_t terrainGeneration = 0, editGeneration = 0;
         int32_t order = 0;
 
-        bool capture(const entt::registry& scene, uint64_t source, std::string& reason) {
+        std::vector<uint64_t> roots;
+        compute::svo::CsgTree tree;
+        std::vector<compute::svo::VoxelizeFootprint> regions;
+        uint64_t candidates() const {
+            auto count=footprint.totalPages();
+            for(const auto& region:regions) count+=region.totalPages();
+            return count;
+        }
+
+        bool capture(const entt::registry& scene, const std::vector<uint64_t>& selection, std::string& reason) {
             using namespace compute::svo;
             edits = editsOf(scene);
             if (!edits) { reason = "The scene has no editable density journal."; return false; }
             const auto w = core::SceneSerializer::voxelSettingsOf(scene);
             SvoWorldConfig world{w.worldMin,w.worldMax,w.gridX,w.gridY,w.gridZ};
-            CsgTree tree;
             tree.rebuild(scene,csgContextFromSettings(w));
-            WorldBounds bounds;
-            for (auto root : tree.layerStack()) {
-                const auto* node = tree.find(root);
-                if (!node || !node->effectiveEnabled || node->isLayer) continue;
-                if (root != source) {
-                    reason = "Bake requires a single active procedural root. Another root would affect the result.";
-                    return false;
+            auto reject=[&](const char* text) { reason=text; return false; };
+            if (!tree.rejected().empty() || selection.empty())
+                return reject("Choose valid procedural roots to bake.");
+            std::vector<uint64_t> requested;
+            for (auto id:selection) {
+                auto* node=tree.find(id);
+                if (!node || !node->effectiveEnabled || node->isLayer)
+                    return reject("Choose enabled procedural objects to bake.");
+                auto isRoot=[&](uint64_t root) {
+                    return std::find(tree.layerStack().begin(),tree.layerStack().end(),root)!=tree.layerStack().end();
+                };
+                if (!isRoot(id)) {
+                    const auto* parent=tree.find(node->parent);
+                    if (!parent || !parent->isProceduralLayer || !isRoot(parent->uuid))
+                        return reject("This operand depends on its CSG group. Include the whole group.");
+                    id=parent->uuid;
                 }
-                bounds = tree.influenceBounds(root);
+                if (std::find(requested.begin(),requested.end(),id)==requested.end()) requested.push_back(id);
             }
-            if (!tree.rejected().empty() || bounds.isEmpty() ||
-                !computeVoxelizeFootprint(world,SVO_MAX_LODS,bounds,footprint)) {
-                reason = "Select an active root with a valid footprint in the scene.";
-                return false;
+            // A selected expression can move in front of an unselected
+            // predecessor only when their influence domains cannot intersect.
+            // The fine footprint includes the density and blend support.
+            std::vector<VoxelizeFootprint> skipped;
+            bool mask=false;
+            for (auto root:tree.layerStack()) {
+                const auto* node=tree.find(root);
+                if (!node || !node->effectiveEnabled || node->isLayer) continue;
+                VoxelizeFootprint region;
+                const bool valid=computeVoxelizeFootprint(world,SVO_MAX_LODS,tree.influenceBounds(root),region);
+                const bool global=node->isProceduralLayer && node->op==core::VoxelBlendMode::Intersect;
+                if (std::find(requested.begin(),requested.end(),root)==requested.end()) {
+                    mask |= global;
+                    if (valid) skipped.push_back(region);
+                    continue;
+                }
+                if (!valid) return reject("A selected root has no valid footprint inside this scene.");
+                if (global || mask)
+                    return reject("A global intersection would require baking outside this region. Keep it live.");
+                for (const auto& earlier:skipped) {
+                    const auto& a=earlier.box[0];
+                    const auto& b=region.box[0];
+                    if (!a.empty && !b.empty &&
+                        a.minX<=b.maxX && a.maxX>=b.minX &&
+                        a.minY<=b.maxY && a.maxY>=b.minY &&
+                        a.minZ<=b.maxZ && a.maxZ>=b.minZ)
+                        return reject("Include the overlapping earlier procedural layers to preserve CSG order.");
+                }
+                if (roots.empty()) footprint=region;
+                else regions.push_back(region);
+                roots.push_back(root);
             }
+            if (roots.size()!=requested.size()) return reject("Select complete procedural roots.");
+            tree.selectBakeRoots(roots);
             terrainGeneration = edits->terrain().generation();
             editGeneration = edits->generation();
             return true;
@@ -62,16 +108,23 @@ namespace editor {
             page.bytes.resize(2*bytes);
             progress.scratchPeak = 3*bytes;
             uint64_t done = 0;
-            const auto total = footprint.totalPages();
+            const auto total = candidates();
             // The renderer samples each cascade at its own pitch. Evaluate both
             // sides at the same lattice site to retain the exact live result,
             // including fractional samples. Never mask an unchanged cell.
-            for (unsigned lod=0; lod<SVO_MAX_LODS; ++lod) {
-                const auto& b = footprint.box[lod];
+            auto box=[&](size_t i,unsigned lod) -> const PageBox& {
+                return i ? regions[i-1].box[lod] : footprint.box[lod];
+            };
+            for (size_t r=0; r<=regions.size(); ++r) for (unsigned lod=0; lod<SVO_MAX_LODS; ++lod) {
+                const auto& b = box(r,lod);
                 if (b.empty) continue;
                 for (auto y=b.minY; y<=b.maxY; ++y)
                     for (auto z=b.minZ; z<=b.maxZ; ++z)
                         for (auto x=b.minX; x<=b.maxX; ++x) {
+                            bool covered=false;
+                            for(size_t prev=0;prev<r && !covered;++prev)
+                                covered=box(prev,lod).contains(x,y,z);
+                            if(covered) { ++done; continue; }
                             const VoxelChunkKey k{lod,int(x),int(y),int(z)};
                             if (progress.cancel || !base(k,before.data()) || !composed(k,page.bytes.data()))
                                 return fail("Cannot sample the complete density stack. Bake discarded.");

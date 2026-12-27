@@ -426,16 +426,17 @@ struct AutonomousBrushManager::Impl::Sampling {
     std::shared_ptr<Source> snapshot;
     uint64_t treeVersion = 0, placementVersion = 0, layerVersion = 0;
 
-    TerrainSampler capture(Impl& scene, const std::shared_ptr<Sampling>& self, bool includeProcedural) {
+    TerrainSampler capture(Impl& scene, const std::shared_ptr<Sampling>& self, bool includeProcedural, const CsgTree* bakeTree) {
         const auto& liveRocks = *scene.rocks;
-        if (!snapshot || treeVersion != liveRocks.csgTree().version() ||
+        auto selected = snapshot;
+        if (bakeTree || !snapshot || treeVersion != liveRocks.csgTree().version() ||
             placementVersion != liveRocks.m_contentVersion || layerVersion != scene.layerGeneration()) {
             auto next = std::make_shared<Source>();
             next->rocks.m_cuda = scene.cuda;
             next->rocks.m_svo = liveRocks.m_svo;
             next->rocks.m_voxelizer = liveRocks.m_voxelizer;
-            next->rocks.m_placements = liveRocks.m_placements;
-            next->rocks.m_csg.adoptTree(liveRocks.csgTree());
+            if (!bakeTree) next->rocks.m_placements = liveRocks.m_placements;
+            next->rocks.m_csg.adoptTree(bakeTree ? *bakeTree : liveRocks.csgTree());
             if (scene.layers) for (const auto& layer : scene.layers->layers()) {
                 // In-memory test fixtures have no immutable backing to capture.
                 if (!layer || !layer->isFileBacked()) return {};
@@ -445,14 +446,17 @@ struct AutonomousBrushManager::Impl::Sampling {
                 entry->keep = layer->retainBake();
                 next->layers.push_back(std::move(entry));
             }
-            snapshot = std::move(next);
-            treeVersion = liveRocks.csgTree().version();
-            placementVersion = liveRocks.m_contentVersion;
-            layerVersion = scene.layerGeneration();
+            selected = std::move(next);
+            if (!bakeTree) {
+                snapshot = selected;
+                treeVersion = liveRocks.csgTree().version();
+                placementVersion = liveRocks.m_contentVersion;
+                layerVersion = scene.layerGeneration();
+            }
         }
         const auto editVersion = scene.provider->generation();
         const auto atlas = scene.provider->terrain().generation();
-        return [self, source = snapshot, editVersion, atlas, includeProcedural](VoxelChunkKey key, uint8_t* out) {
+        return [self, source = std::move(selected), editVersion, atlas, includeProcedural](VoxelChunkKey key, uint8_t* out) {
             std::lock_guard lock(self->gate);
             if (!out || self->closed || key.lod >= SVO_MAX_LODS) return false;
             auto current = [&] {
@@ -546,7 +550,7 @@ struct AutonomousBrushManager::Impl::Sampling {
     }
 };
 
-TerrainSampler AutonomousBrushManager::captureSampler(bool includeProcedural) {
+TerrainSampler AutonomousBrushManager::captureSampler(bool includeProcedural, const CsgTree* bakeTree) {
     if (!isReady() || !m->queue.empty()) return {};
     if (!m->sampling) {
         m->sampling = std::make_shared<Impl::Sampling>();
@@ -556,7 +560,7 @@ TerrainSampler AutonomousBrushManager::captureSampler(bool includeProcedural) {
         job.provider = m->provider;
         job.composite = m->composite;
     }
-    return m->sampling->capture(*m, m->sampling, includeProcedural);
+    return m->sampling->capture(*m, m->sampling, includeProcedural, bakeTree);
 }
 
 AutonomousBrushManager::AutonomousBrushManager() : m(std::make_unique<Impl>()) {}

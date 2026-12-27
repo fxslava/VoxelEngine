@@ -251,7 +251,7 @@ namespace dxcompute {
         if (auto reason = checkProgram(tree_); !reason.empty()) throw std::runtime_error(reason);
         bounds_ = live_ = tree_.worldBounds();
         tree_.clearDirty();
-        layers_ = sources(scene);
+        layers_ = sources(scene,true);
         updateBounds();
         rebuildIndex();
         createPipeline(device);
@@ -277,7 +277,7 @@ namespace dxcompute {
         // shader. The previous signatures also make deletions dirty on rebuild.
         auto candidate = tree_;
         candidate.rebuild(scene, csgContextFromSettings(settings));
-        auto layers = sources(scene);
+        auto layers = sources(scene,true);
         const bool changed = layers != layers_;
         if (!resized && !changed && candidate.version() == tree_.version() && candidate.rejected().empty()) {
             // Budget and streaming settings do not participate in the CSG
@@ -318,6 +318,9 @@ namespace dxcompute {
             auto edits = editor::openEditsIn(directory);
             if (!editor::bindEditGrid(edits,core::SceneSerializer::voxelSettingsOf(registry_)))
                 throw std::runtime_error("Invalid edit journal or incompatible grid");
+            std::ifstream input(scene,std::ios::binary);
+            if(!input || !editor::loadLayerSettings(edits,nlohmann::json::parse(input)))
+                throw std::runtime_error("Invalid voxel layer properties");
             setProvider(edits.get());
             registry_.ctx().insert_or_assign(std::move(edits));
         }
@@ -334,24 +337,30 @@ namespace dxcompute {
         }
     }
 
-    LayerSet Density::sources(const entt::registry& scene) {
+    LayerSet Density::sources(const entt::registry& scene,bool visibleOnly) {
+        const auto edits=visibleOnly ? editor::editsOf(scene) : nullptr;
         LayerSet result;
         if (auto* assets = scene.ctx().find<LayerSet>()) {
             for (const auto& asset : *assets) {
                 for (auto e : scene.view<const core::VoxelLayerComponent,const core::UUIDComponent>()) {
                     if (scene.get<core::VoxelLayerComponent>(e).source == core::VoxelLayerSource::Frozen &&
                         scene.get<core::UUIDComponent>(e).value == asset->source->header().uuid) {
-                        result.push_back(asset);
+                        if(!edits || edits->terrain().layerSettings(asset->source->header().uuid).visible)
+                            result.push_back(asset);
                         break;
                     }
                 }
             }
         }
-        std::sort(result.begin(),result.end(),[](auto& a,auto& b){
-            const auto& x = a->source->header();
-            const auto& y = b->source->header();
-            return std::tie(x.order,x.uuid) < std::tie(y.order,y.uuid);
-        });
+        if(result.size()>1) {
+            auto properties=edits ? edits->terrain().layerOverrides() : std::map<uint64_t,TerrainLayerSettings>{};
+            auto key=[&](const auto& asset) {
+                const auto& h=asset->source->header();
+                auto it=properties.find(h.uuid);
+                return std::make_pair(it==properties.end() ? h.order : it->second.order.value_or(h.order),h.uuid);
+            };
+            std::sort(result.begin(),result.end(),[&](auto& a,auto& b){ return key(a)<key(b); });
+        }
         return result;
     }
 

@@ -445,8 +445,9 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
                 progress.scratchPeak=(std::max)(progress.scratchPeak,payload);
                 for(auto& layer:stack) {
                     const auto& d=layer->desc;
+                    const auto order=store.layerSettings(d.layer).order.value_or(d.order);
                     if((d.kind==TerrainKind::Height && d.layer==stroke.layer) ||
-                       std::tie(d.order,d.layer)>std::tie(stroke.order,stroke.layer))
+                       std::tie(order,d.layer)>std::tie(stroke.order,stroke.layer))
                         return fail("Choose a distinct voxel layer above the existing contributors");
                 }
             }

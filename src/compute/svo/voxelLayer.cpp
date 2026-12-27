@@ -407,7 +407,29 @@ namespace compute::svo {
         return raw;
     }
 
+    bool VoxelLayerRegistry::configure(uint64_t uuid,bool visible,int32_t order) {
+        auto* layer=find(uuid);
+        if (!layer) return false;
+        auto& from=visible ? m_hidden : m_layers;
+        auto& to=visible ? m_layers : m_hidden;
+        const auto it=std::find_if(from.begin(),from.end(),[&](const auto& l){return l.get()==layer;});
+        if(it==from.end() && layer->desc().order==order) return false;
+        if(it!=from.end()) {
+            to.push_back(std::move(*it));
+            from.erase(it);
+        }
+        layer->desc().order=order;
+        layer->m_publication=++m_generation;
+        sortByOrder();
+        return true;
+    }
+
     bool VoxelLayerRegistry::remove(uint64_t uuid) {
+        for(auto it=m_hidden.begin();it!=m_hidden.end();++it) if((*it)->uuid()==uuid) {
+            m_hidden.erase(it);
+            ++m_generation;
+            return true;
+        }
         const auto it = std::find_if(m_layers.begin(), m_layers.end(),
                                      [uuid](const std::unique_ptr<VoxelLayer>& l) {
                                          return l && l->uuid() == uuid;
@@ -419,6 +441,7 @@ namespace compute::svo {
     }
 
     VoxelLayer* VoxelLayerRegistry::find(uint64_t uuid) {
+        for (const auto& layer:m_hidden) if (layer->uuid()==uuid) return layer.get();
         for (const std::unique_ptr<VoxelLayer>& layer : m_layers) {
             if (layer && layer->uuid() == uuid) return layer.get();
         }
@@ -456,6 +479,7 @@ namespace compute::svo {
 
     void VoxelLayerRegistry::setGpuProfiler(CudaGpuProfiler* profiler) {
         m_gpuProfiler = profiler;
+        for (const auto& layer:m_hidden) layer->cache().setGpuProfiler(profiler);
         for (const std::unique_ptr<VoxelLayer>& layer : m_layers) {
             if (layer) layer->cache().setGpuProfiler(profiler);
         }
@@ -463,6 +487,7 @@ namespace compute::svo {
 
     size_t VoxelLayerRegistry::hostBytes() const {
         size_t total = 0;
+        for (const auto& layer:m_hidden) total+=layer->hostBytes();
         for (const std::unique_ptr<VoxelLayer>& layer : m_layers) {
             if (layer) total += layer->hostBytes();
         }

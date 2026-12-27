@@ -109,6 +109,10 @@ namespace editor {
         bool beginVoxelize(entt::registry& registry, uint64_t sourceUuid, uint64_t voxelizedUuid,
                            std::function<void(const VoxelizeOutcome&)> onComplete);
 
+        const compute::svo::VoxelLayer* storedLayer(uint64_t id) {
+            auto* layers=simEngine.getVoxelLayers();
+            return layers ? layers->find(id) : nullptr;
+        }
         void syncVoxelLayers(entt::registry& registry);
 
         using LayerWriter = std::function<bool(const std::filesystem::path&)>;
@@ -137,6 +141,9 @@ namespace editor {
         uint32_t placedRockCount() const { return static_cast<uint32_t>(placed.size()); }
 
         bool sculpt(DirectX::XMFLOAT3 center, float radius, float strength, int operation);
+        compute::svo::TerrainSampler captureBakeSampler(const entt::registry&, const compute::svo::CsgTree& tree) {
+            return brush.captureSampler(true,&tree);
+        }
         compute::svo::TerrainSampler captureSampler(bool procedural = true) { return brush.captureSampler(procedural); }
         bool canSculpt() const { return brush.isReady(); }
         bool prepareEdits() { return !brush.isReady() || brush.flushPending(); }

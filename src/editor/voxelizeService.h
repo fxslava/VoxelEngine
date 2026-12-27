@@ -34,6 +34,8 @@ namespace editor {
         }
         uint64_t lastBakeLayer() const { return bakedLayer; }
         int32_t lastBakeOrder() const { return bakedOrder; }
+        void setBakeRoots(std::vector<uint64_t> roots) { selectedRoots=std::move(roots); }
+        void drawLayers();
         void update(uint64_t frameCount);
 
     private:
@@ -46,6 +48,10 @@ namespace editor {
         VoxelizeWorld* world   = nullptr;
         EditorUI*         ui      = nullptr;
 
+        std::weak_ptr<compute::svo::VoxelDataProvider> cachedProvider;
+        std::vector<compute::svo::TerrainLayerInfo> cachedRows;
+        uint64_t selectedLayer=0, cachedGeneration=UINT64_MAX, cachedRevision=0;
+        std::vector<uint64_t> selectedRoots;
         SamplerFactory sampler;
         TerrainPanel* terrain = nullptr;
         uint64_t bakedLayer = 0;

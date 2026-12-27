@@ -6,6 +6,7 @@
 
 #include <entt/entt.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
@@ -122,6 +123,14 @@ namespace compute::svo {
         // operations are identity beyond the conservative influence hull.
         bool mayAffect(const WorldBounds& query) const {
             return m_stackMaskSignature || boundsOverlap(m_stackBounds, query);
+        }
+
+        // For private bake samplers only. Keep the resolved world transforms,
+        // nested operands and original order of the selected root expressions.
+        void selectBakeRoots(const std::vector<uint64_t>& roots) {
+            m_layerStack.erase(std::remove_if(m_layerStack.begin(),m_layerStack.end(),[&](uint64_t id) {
+                return std::find(roots.begin(), roots.end(), id)==roots.end();
+            }),m_layerStack.end());
         }
 
         bool hasCanvasLayer() const { return m_hasCanvasLayer; }

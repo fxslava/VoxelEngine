@@ -2139,16 +2139,28 @@ namespace editor {
 
     void EditorVoxelWorld::syncVoxelLayers(entt::registry& registry) {
         compute::svo::VoxelLayerRegistry* layers = simEngine.getVoxelLayers();
-        if (!layers || layers->empty()) return;
+        if (!layers || (layers->empty() && layers->hidden().empty())) return;
 
+        const auto provider=editsOf(registry);
         std::vector<uint64_t> claimed;
         auto view = registry.view<const core::VoxelLayerComponent, const core::UUIDComponent>();
         for (const entt::entity entity : view) {
-            claimed.push_back(view.get<const core::UUIDComponent>(entity).value);
+            const auto id=view.get<const core::UUIDComponent>(entity).value;
+            claimed.push_back(id);
+            if(!provider) continue;
+            const auto* layer=layers->find(id);
+            if(!layer) continue;
+            const auto props=provider->terrain().layerSettings(id);
+            if(layers->configure(id,props.visible,props.order.value_or(layer->desc().order))) {
+                if(auto* rocks=simEngine.getRockSystem())
+                    if(auto* svo=simEngine.getSvoManager()) rocks->markDensityDirty(layer->worldBounds(svo->getWorldConfig()));
+                noteVoxelLayersChanged();
+            }
         }
 
         std::vector<uint64_t> registered;
-        registered.reserve(layers->layers().size());
+        registered.reserve(layers->layers().size()+layers->hidden().size());
+        for(const auto& layer:layers->hidden()) registered.push_back(layer->uuid());
         for (const auto& layer : layers->layers()) {
             if (layer) registered.push_back(layer->uuid());
         }

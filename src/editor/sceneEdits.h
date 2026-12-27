@@ -92,6 +92,34 @@ namespace editor {
         return p ? *p : nullptr;
     }
 
+    inline nlohmann::json captureLayerSettings(const SceneEdits& edits) {
+        auto result=nlohmann::json::array();
+        if (edits) for (const auto& pair:edits->terrain().layerOverrides()) {
+            const auto& p=pair.second;
+            nlohmann::json entry={{"id",pair.first},{"name",p.name},{"visible",p.visible},
+                                  {"locked",p.locked},{"baked",p.baked}};
+            if(p.order) entry["order"]=*p.order;
+            result.push_back(std::move(entry));
+        }
+        return result;
+    }
+
+    inline bool loadLayerSettings(const SceneEdits& edits,const nlohmann::json& scene) {
+        if(!scene.contains("voxelLayerSettings")) return true;
+        const auto& rows=scene.at("voxelLayerSettings");
+        if(!edits || !rows.is_array()) return false;
+        for(const auto& row:rows) {
+            compute::svo::TerrainLayerSettings p;
+            p.name=row.value("name",std::string{});
+            p.visible=row.value("visible",true);
+            p.locked=row.value("locked",false);
+            p.baked=row.value("baked",false);
+            if(row.contains("order")) p.order=row.at("order").get<int32_t>();
+            if(!edits->terrain().configureLayer(row.at("id").get<uint64_t>(),p)) return false;
+        }
+        return true;
+    }
+
     // Legacy standalone export only. A committed generation is immutable.
     inline bool saveEdits(const SceneEdits& edits, const std::string& path) {
         std::error_code ec;

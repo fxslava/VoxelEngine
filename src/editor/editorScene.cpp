@@ -821,6 +821,8 @@ namespace editor {
             return {path, "Failed to verify the voxel edit journal.", nullptr};
         if (!bindEditGrid(edits, core::SceneSerializer::voxelSettingsOf(*candidate)))
             return {path, "Stored voxel edits have incompatible dimensions, origin or pitch.", nullptr};
+        if (!loadLayerSettings(edits,document))
+            return {path, "Invalid voxel layer properties.", nullptr};
         candidate->ctx().insert_or_assign(std::move(edits));
         if (layers && !layers(*candidate, directory))
             return {path, "Failed to open a voxel layer.", nullptr};
@@ -890,6 +892,12 @@ namespace editor {
                 fs::exists(material::sidecar(path)))
                 recipe = material::capture(path);
             auto text = core::SceneSerializer::toJson(world, fs::path(path).stem().string());
+            auto properties=captureLayerSettings(edits);
+            if (!properties.empty()) {
+                auto document=Json::parse(text);
+                document["voxelLayerSettings"]=std::move(properties);
+                text=document.dump();
+            }
             cancelFile = std::make_shared<std::atomic<bool>>(false);
             fileTask = std::async(std::launch::async, [path, text = std::move(text), edits,
                 recipe = std::move(recipe), revision = edits ? edits->generation() : 0,

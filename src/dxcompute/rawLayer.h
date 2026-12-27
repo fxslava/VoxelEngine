@@ -52,6 +52,8 @@ namespace dxcompute {
                  uint64_t uuid);
         ~RawLayer();
         const auto& header() const { return file_.header(); }
+        uint64_t payloadBytes() const { return file_.payloadBytes(); }
+        uint64_t chunks() const { return file_.chunks(); }
         compute::svo::VoxelRead read(const Page& page, unsigned halo, Snapshot& out) const;
         compute::svo::VoxelRead readBlocking(const Page& page, unsigned halo, Snapshot& out) const;
         Stats stats() const;

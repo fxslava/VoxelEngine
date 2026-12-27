@@ -72,6 +72,13 @@ def oracle(im, frames):
                              relative_l1=float(abs(rgb-ref[k]).sum()/ref[k].sum()))
     result['indirect_max'] = {s:float(im(s).max()) for s in
         ('Closed indirect','Restored indirect','Recess direct','Recess bounce')}
+    result['leakage'] = {}
+    for s in ('Closed indirect','Restore bounce 1','Restore bounce 14','Restore bounce 35',
+              'Restored indirect','Restore bounce 160','Restore bounce 240'):
+        if s in frames:
+            leak = im(s)
+            result['leakage'][s] = dict(mean=float(leak.mean()), peak=float(leak.max()),
+                fraction_over_001=float((leak.max(axis=2) > .001).mean()))
     labels=['First bounce','Second bounce','Early bounce','Bounce 12','Bounce 24','Bounce 48','Bounce 80',
             'Bounce 107','Red bounce','Restore bounce 1','Restore bounce 2','Restore bounce 14','Restore bounce 35','Restored indirect']
     result['wall_red_by_capture'] = {s:float(im(s)[j,i,0].mean()) for s in labels if s in frames}
@@ -90,7 +97,7 @@ def summarize(case):
                       re.findall(r'\[LightingStats\] ([^\r\n]+)',log)])
     # Ignore startup and isolate the unchanged camera, before any sun motion.
     stationary = trace[(trace[:,0] >= 90) & (trace[:,0] < 134)]
-    names = 'frame pages active invalid updates atlas_B shadows_B shadows_ms GI_ms composition_ms latency_ms'.split()
+    names = 'frame pages initialized pending updates atlas_B shadows_B shadows_ms GI_ms composition_ms latency_ms'.split()
     if not len(stationary):
         raise ValueError(f'No static GPU timestamps for {case}')
     report = dict(backend=manifest['backend'],sha256=manifest['sha256'],
@@ -131,4 +138,3 @@ if __name__=='__main__':
     if not results:
         raise SystemExit('No captures found')
     print(json.dumps(results,indent=2,allow_nan=False))
-

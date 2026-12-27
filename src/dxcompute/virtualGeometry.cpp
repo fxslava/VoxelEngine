@@ -429,7 +429,7 @@ void VirtualGeometryManager::flipTables() {
     // table's results available to graphics, at the compute fence.
     front_ = 1-front_;
     residency_.flip();
-    const auto ready = [&](Key k){ return residency_.drawable(k); };
+    const auto ready = [&](Key k){ return residency_.readyForHandoff(k); };
     unsigned held=0;
     const unsigned missing=AdaptiveResidency::selectCover(wanted_,ready,ready,visible_,held);
     for (auto k : visible_) residency_.markVisible(k, tick_);

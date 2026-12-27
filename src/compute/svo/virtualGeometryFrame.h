@@ -167,7 +167,8 @@ namespace compute::svo {
         // macro anchors. Unset bits use the original L0 chunk coordinates.
         size_t takeRefresh(size_t limit, PageKey focus = kInvalidPageKey,
                            uint32_t macroAnchorMask = UINT32_MAX,
-                           const std::unordered_set<PageKey>* selected = nullptr);
+                           const std::unordered_set<PageKey>* selected = nullptr,
+                           const std::unordered_set<PageKey>* handoff = nullptr);
         const std::vector<AdditionCandidate>& refreshes() const { return m_refreshes; }
 
         void phase3(IGeometryPhaseSink& sink);

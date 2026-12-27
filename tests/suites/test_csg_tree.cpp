@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 
 #include "compute/svo/csgTree.h"
+#include "compute/svo/csgCompiler.h"
+#include "compute/svo/splineSweep.h"
+#include "scene/sceneSerializer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -21,6 +24,24 @@ using namespace DirectX;
 namespace {
 class TreeFixture {
 public:
+    uint64_t addSpline(const core::VoxelSplineComponent& spline) {
+        const auto entity = create();
+        registry.emplace<core::VoxelPrimitiveComponent>(
+            entity, core::VoxelPrimitiveComponent{ core::VoxelPrimitiveKind::Spline });
+        registry.emplace<core::VoxelSplineComponent>(entity, spline);
+        return registry.get<core::UUIDComponent>(entity).value;
+    }
+
+    uint64_t addGroup() {
+        const auto entity = create();
+        registry.get<core::VoxelNodeComponent>(entity).group = true;
+        return registry.get<core::UUIDComponent>(entity).value;
+    }
+
+    core::VoxelSplineComponent& splineOf(uint64_t uuid) {
+        return registry.get<core::VoxelSplineComponent>(entityOf(uuid));
+    }
+
     uint64_t addOperator(VoxelBlendMode op, float blendRadius = 0.0f) {
         const entt::entity entity = create();
 
@@ -1385,4 +1406,155 @@ TEST(CsgTreeTest, AnUnknownIdIsTreatedAsAdditive) {
     // Conservative on purpose: a probe that answered "no matter" for an id it did not
     // recognise would under-report, and under-reporting matter is how a hole gets missed.
     EXPECT_TRUE(tree.addsMatter(0x1234567890abcdefull));
+}
+
+TEST(CsgSpline, KilometreEditInvalidatesOnlyNeighbouringSpansAndBlendHalo) {
+    TreeFixture world;
+    core::VoxelSplineComponent path;
+    path.points.clear();
+    for (int i = 0; i <= 128; ++i) path.points.push_back({{0, 0, 8.0f * i}});
+    const auto id = world.addSpline(path);
+    const auto layer = world.addLayer(VoxelBlendMode::SmoothSubtract, id, 1, 2.0f);
+    const auto group = world.addGroup();
+    world.nodeOf(layer).parentGroup = group;
+    world.transformOf(group).position = {31, 0, -512};
+    CsgTree tree;
+    world.rebuild(tree, 1);
+    ASSERT_TRUE(tree.rejected().empty());
+    ASSERT_TRUE(tree.find(id) && tree.find(id)->sweep);
+    EXPECT_FALSE(tree.addsMatter(id));
+    auto oldSweep = tree.find(id)->sweep;
+    tree.clearDirty();
+    world.rebuild(tree, 1);
+    EXPECT_EQ(oldSweep, tree.find(id)->sweep);
+    EXPECT_TRUE(tree.dirtyRects().empty());
+
+    world.splineOf(id).points[64].position.x = 24;
+    world.rebuild(tree, 1);
+    ASSERT_TRUE(tree.find(id)->sweep);
+    EXPECT_LE(tree.find(id)->sweep->rebuiltSpans(), 5u);
+    ASSERT_FALSE(tree.dirtyRects().empty());
+    const auto dirty = tree.dirtyWorldBox();
+    EXPECT_GT(dirty.min.z, -64);
+    EXPECT_LT(dirty.max.z, 64);
+    EXPECT_LE(dirty.min.x, 31 - 4 - 2);
+    EXPECT_GE(dirty.max.x, 31 + 24 + 4 + 2);
+    EXPECT_LT(tree.find(id)->splineDistance({24,0,512}), 0);
+    EXPECT_GT(tree.find(id)->splineDistance({0,0,512}), 0);
+    tree.clearDirty();
+    world.splineOf(id).points[64].position.x = 0;
+    world.rebuild(tree, 1);
+    EXPECT_GE(tree.dirtyWorldBox().max.x, 31 + 24 + 4 + 2);
+    EXPECT_TRUE(tree.find(id)->sweep->changedBounds(*oldSweep).empty());
+}
+
+TEST(CsgSpline, ProfileOnlyGroupSlicesSubtractedHoleAndRefreshesAllConsumers) {
+    TreeFixture world;
+    const auto group = world.addGroup();
+    world.nodeOf(group).profileOnly = true;
+    world.transformOf(group).position = {100, 0, 0};
+    const auto cut = world.addOperator(VoxelBlendMode::Subtract);
+    world.nodeOf(cut).parentGroup = group;
+    const auto outer = world.addBox({8, 8, 8});
+    const auto hole = world.addSphere(1.0f, {});
+    world.setSlot(cut, 0, outer);
+    world.setSlot(cut, 1, hole);
+    core::VoxelSplineComponent path;
+    path.profile = core::SplineProfile::Custom;
+    path.profileUuid = group;
+    const auto a = world.addSpline(path);
+    const auto b = world.addSpline(path);
+    world.transformOf(b).position = {-64, 0, 0};
+    CsgTree tree;
+    world.rebuild(tree);
+    ASSERT_TRUE(tree.rejected().empty());
+    EXPECT_EQ(tree.layerStack().size(), 2u);
+    EXPECT_TRUE(tree.influenceBounds(hole).isEmpty());
+    EXPECT_TRUE(compute::svo::compileCsgProgram(tree, {{95,-5,-5},{105,5,5}}).isBaseOnly);
+    for (auto id : {a, b}) {
+        ASSERT_TRUE(tree.find(id) && tree.find(id)->slice);
+        EXPECT_GT(tree.find(id)->splineDistance({}), 0);
+        EXPECT_LT(tree.find(id)->splineDistance({2,0,0}), 0);
+    }
+    const auto slice = tree.find(a)->slice;
+    tree.clearDirty();
+    world.rebuild(tree);
+    EXPECT_TRUE(tree.dirtyRects().empty());
+    EXPECT_EQ(tree.find(a)->slice, slice);
+    world.transformOf(hole).position.x = 2;
+    world.rebuild(tree);
+    EXPECT_NE(tree.find(a)->slice, slice);
+    for (auto id : {a, b}) {
+        EXPECT_LT(tree.find(id)->splineDistance({}), 0);
+        EXPECT_GT(tree.find(id)->splineDistance({2,0,0}), 0);
+    }
+    EXPECT_LT(tree.dirtyWorldBox().min.x, -64);
+    EXPECT_GT(tree.dirtyWorldBox().max.x, 0);
+    EXPECT_LT(tree.dirtyWorldBox().max.x, 32);
+    world.splineOf(a).sliceOrigin.z = 2.5f;
+    world.rebuild(tree);
+    EXPECT_LT(tree.find(a)->splineDistance({2,0,0}), 0);
+    EXPECT_GT(tree.find(b)->splineDistance({2,0,0}), 0);
+}
+
+TEST(CsgSpline, RejectsIndirectAndDirectCyclesAndRecoversAfterRetargeting) {
+    TreeFixture world;
+    const auto profile = world.addSphere(3, {});
+    world.nodeOf(profile).profileOnly = true;
+    core::VoxelSplineComponent path;
+    path.profile = core::SplineProfile::Custom;
+    const auto group = world.addGroup();
+    const auto a = world.addSpline(path);
+    const auto b = world.addSpline(path);
+    world.nodeOf(a).parentGroup = group;
+    world.splineOf(a).profileUuid = b;
+    world.splineOf(b).profileUuid = group;
+    CsgTree tree;
+    world.rebuild(tree);
+    ASSERT_TRUE(tree.find(a) && tree.find(b));
+    EXPECT_FALSE(tree.find(a)->shape.valid);
+    EXPECT_FALSE(tree.find(b)->shape.valid);
+    world.splineOf(a).profileUuid = a;
+    world.splineOf(b).profileUuid = profile;
+    world.rebuild(tree);
+    EXPECT_FALSE(tree.find(a)->shape.valid);
+    ASSERT_TRUE(tree.find(b)->slice);
+    EXPECT_LT(tree.find(b)->splineDistance({}), 0);
+    world.splineOf(b).profileUuid = 0;
+    world.rebuild(tree);
+    EXPECT_FALSE(tree.find(b)->shape.valid);
+}
+
+TEST(CsgSpline, SceneRoundTripPreservesProfileLinksFramesAndPointAttributes) {
+    TreeFixture world;
+    const auto source = world.addBox({8, 8, 8});
+    world.nodeOf(source).profileOnly = true;
+    core::VoxelSplineComponent path;
+    path.profile = core::SplineProfile::Custom;
+    path.profileUuid = source;
+    path.scale = {1.5f, .8f};
+    path.offset = {-.5f, .75f};
+    path.rotation = 18;
+    path.sliceOrigin = {0, 0, 1};
+    path.sliceRotation = {0, 34, 0};
+    path.points.push_back({{12, 4, 3}, {1, 2, 3}, 8, 12, 4.5f, 35});
+    path.closed = true;
+    const auto id = world.addSpline(path);
+    CsgTree before, after;
+    world.rebuild(before);
+    entt::registry restored;
+    ASSERT_TRUE(core::SceneSerializer::fromJson(restored, core::SceneSerializer::toJson(world.registry)));
+    after.rebuild(restored, {});
+    ASSERT_TRUE(after.find(source) && after.find(source)->profileOnly);
+    ASSERT_TRUE(after.find(id) && after.find(id)->slice && after.find(id)->sweep);
+    const auto& loaded = restored.get<core::VoxelSplineComponent>(after.find(id)->entity);
+    ASSERT_EQ(loaded.points.size(), 3u);
+    EXPECT_EQ(loaded.profileUuid, source);
+    EXPECT_EQ(loaded.points[2].radius, 4.5f);
+    EXPECT_EQ(loaded.points[2].roll, 35);
+    EXPECT_EQ(loaded.points[2].tangent.z, 3);
+    EXPECT_EQ(loaded.sliceRotation.y, 34);
+    EXPECT_TRUE(loaded.closed);
+    EXPECT_EQ(before.find(id)->sliceKey, after.find(id)->sliceKey);
+    EXPECT_EQ(before.find(id)->sweepKey, after.find(id)->sweepKey);
 }

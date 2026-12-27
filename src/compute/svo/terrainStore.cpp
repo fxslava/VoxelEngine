@@ -158,7 +158,7 @@ struct Index {
     // Mark sparse XZ columns with Y intervals. Sampling a page subsequently
     // takes the maximum over its halo owners. Two additional sample widths
     // cover gradient/transition support on either side at each world level.
-    bool invalidate(const VoxelEditGrid& grid,const TerrainBounds& bounds,uint64_t seq) {
+    bool invalidate(const VoxelEditGrid& grid,const TerrainBounds& bounds,uint64_t seq,bool audit=false) {
         const double origin[]={grid.originX,grid.originY,grid.originZ};
         const uint32_t size[]={grid.x,grid.y,grid.z};
         for(int i=0;i<3;++i)
@@ -178,6 +178,8 @@ struct Index {
             for(auto z=lo[2];z<=hi[2];++z) for(auto x=lo[0];x<=hi[0];++x) {
                 auto& e=edit({lod,int32_t(x),int32_t(lo[1]),int32_t(z)});
                 mark(e,int32_t(lo[1]),int32_t(hi[1]),seq);
+                if (audit) tracePage("vistaStamp",{lod,int32_t(x),int32_t(lo[1]),int32_t(z)},
+                                     uint32_t(hi[1]),seq);
                 if(columns>1048576 || stamps>2097152) return false;
             }
         }
@@ -900,7 +902,7 @@ bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBound
         // The sparse page delta already includes all filtered ancestors.
         // Project the changed fine support into adjacent transition owners too.
         // Build withdrawal stamps before exposure so cancellation cannot fail.
-        if(samples && (!p.next->invalidate(g,*samples,revision) ||
+        if(samples && (!p.next->invalidate(g,*samples,revision,traceDecisions() && !terrainProbeActive) ||
                        !restore->invalidate(g,*samples,revision+1))) return false;
         auto markChange=[&](const Change& change) {
             for(const auto* l:{&change.before,&change.after}) if(l->offset) {

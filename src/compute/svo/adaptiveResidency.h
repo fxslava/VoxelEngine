@@ -242,8 +242,8 @@ public:
             }
             // A new surface can vanish under coarse filtering. Such a
             // parent produces no pixels to seed its own feedback path.
-            // Admit only intersecting camera families, with exactly the
-            // same occupancy, projection, cost and pressure gates.
+            // Explicit demand bypasses the screen-error threshold. Occupancy,
+            // family cost and the physical floor remain authoritative.
             const bool spatial=explicitSplit || pending_.count(key) ||
                 interest.overlaps(pageKeyX(key),pageKeyY(key),pageKeyZ(key),lod);
             const bool expired=!h.last || frame_-h.last > (h.sparse ? 32u : held ? 24u : 4u);
@@ -280,12 +280,13 @@ public:
             ready.push(f);
         };
         for (auto c : roots) visit(c);
+        std::vector<Family> group;
         while (!ready.empty()) {
             // Close each explicit level before spending any of it. If the
             // entire region cannot fit, keep its complete parent partition.
             const auto priority=ready.top().split.priority;
             const auto level=pageKeyLod(ready.top().parent.key);
-            std::vector<Family> group;
+            group.clear();
             size_t cost=0;
             do {
                 group.push_back(ready.top());

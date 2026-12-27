@@ -271,6 +271,7 @@ void VirtualGeometryManager::refineCoverage(DirectX::XMFLOAT3 eye) {
             wanted_ = roots_;
         } else {
             const auto interest=edits_ ? edits_->terrain().previewInterest() : SpatialInterest{};
+            replayVistaLoss(hits,tick_);
             adaptive_.refine(roots_,hits,w.gridX,w.gridY,w.gridZ,
                 optional,
                 {(eye.x-w.worldMin.x)/pitch,(eye.y-w.worldMin.y)/pitch,
@@ -357,7 +358,11 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
     }
     protected_.clear();
     for (const auto& c : needed)
-        if (c.demand.priority < 255) protected_.push_back(c.key);
+        if (c.demand.priority < 255) {
+            protected_.push_back(c.key);
+            if (traceDecisions())
+                Residency::trace("vistaProtected",c.key,{c.demand.effective,0,c.demand.priority});
+        }
     if (pendingRevision_) residency_.retainForHandoff(visible_,needed,minimumLod_);
     const bool retain = AdaptiveResidency::enabled() && !needed.empty() &&
         !minimumLod_ && stats_.gpu.requiredVertices < .80f*capacity_;

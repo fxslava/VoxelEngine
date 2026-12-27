@@ -237,9 +237,13 @@ namespace compute::svo {
         // and epoch. Never let a newly dirtied near key jump a waiting peer.
         const auto visible = [&](PageKey k) { return selected && selected->count(drawnKey(k)); };
         const auto pending = [&](PageKey k) { return handoff && handoff->count(k); };
+        for (auto& c : m_refreshes) {
+            c.drawn=visible(c.key);
+            c.handoff=pending(c.key);
+        }
         const auto before = [&](const auto& a, const auto& b) {
-            if (visible(a.key) != visible(b.key)) return visible(a.key);
-            if (pending(a.key) != pending(b.key)) return pending(a.key);
+            if (a.drawn != b.drawn) return a.drawn;
+            if (a.handoff != b.handoff) return a.handoff;
             if (a.distSq != b.distSq) return a.distSq < b.distSq;
             return a.key < b.key;
         };
@@ -255,6 +259,21 @@ namespace compute::svo {
             }
         }
         const bool explicitWork = count && m_refreshes.front().demand.priority < 255;
+        // A visible coarse tip may be the only available surface under a
+        // physical cut. Give it one lane if its finer levels are unavailable.
+        if (explicitWork && focus!=kInvalidPageKey && selected && count>1) {
+            auto cover=std::find_if(m_refreshes.begin(),m_refreshes.end(),[&](const auto& c) {
+                const auto l=pageKeyLod(c.key);
+                const auto k=drawnKey(c.key);
+                return l && c.drawn && c.demand.priority==m_refreshes.front().demand.priority &&
+                    l==c.demand.effective && makePageKey(pageKeyX(focus)>>l,pageKeyY(focus)>>l,
+                                                         pageKeyZ(focus)>>l,l)==k;
+            });
+            if (cover>=m_refreshes.begin()+count && cover!=m_refreshes.end()) {
+                cover->fallback=true;
+                std::rotate(m_refreshes.begin(),cover,cover+1);
+            }
+        }
         if (explicitWork && count < m_refreshes.size() && m_epoch % 8 == 0) {
             // At most one grant every eight ticks goes to an older class
             // that would otherwise starve throughout a continuous hold.

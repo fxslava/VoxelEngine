@@ -1,8 +1,22 @@
 #pragma once
 #include "compute/svo/virtualGeometryFrame.h"
 #include "compute/svo/wave41Trace.h"
+#include <cstring>
 
 namespace compute::svo {
+// Replay-only omission of real delayed observations. No synthetic hits.
+inline void replayVistaLoss(std::vector<PageKey>& hits, uint64_t tick) {
+    if (!traceDecisions()) return;
+    static const auto first=[] {
+        const auto* arg=std::getenv("ISOLITH_VISTA_LOSS_AT");
+        return arg ? std::strtoull(arg,nullptr,10) : 0ull;
+    }();
+    if (first && tick>=first && tick-first<5) {
+        tracePage("feedbackLoss",{},unsigned(hits.size()),tick);
+        hits.clear();
+    }
+}
+
 // Decision rows share the page stream's clock. Rank is zero-based in
 // each queue. The upper word is the closed epoch, the lower bytes encode
 // priority, requested level, effective level, then grant/progress bits.
@@ -23,8 +37,12 @@ inline void traceVistaPlan(const VirtualGeometryFrame& plan, unsigned anchorMask
             const auto k=unit(c.key);
             const auto bits=(c.batch<<32) | (uint64_t(d.priority)<<24) |
                 (d.target<<16) | (d.effective<<8) | (plan.progressException()==c.key ? 2u : 0u) |
+                (c.drawn ? 4u : 0u) | (c.handoff ? 8u : 0u) | (c.guaranteed ? 16u : 0u) | (c.fallback ? 32u : 0u) |
                 unsigned(rank<count);
             tracePage(name,k,rank++,bits);
+            uint32_t distance;
+            std::memcpy(&distance,&c.distSq,sizeof(distance));
+            tracePage("vistaTie",k,distance,d.revision);
             if (d.priority<255) tracePage("vistaOwner",k,d.effective,d.owner);
         }
     };

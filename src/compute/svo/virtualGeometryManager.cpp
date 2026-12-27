@@ -664,6 +664,7 @@ namespace compute::svo {
         m_interestWatermark=0;
         for (const auto& region : interests)
             if (region.pending) m_interestWatermark=std::max(m_interestWatermark, region.revision);
+        replayVistaLoss(hits,m_stats.updateTicks);
         m_adaptive.refine(roots,hits,m_gridX,m_gridY,m_gridZ,optional,
             {x,y,z,m_focalPixels},[&](PageKey k) {
                 const auto l = pageKeyLod(k);

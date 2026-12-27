@@ -242,8 +242,10 @@ namespace compute {
             if (m_rockSystem) {
                 if (!m_voxelLayers) m_voxelLayers = std::make_unique<svo::VoxelLayerRegistry>();
                 m_densityPager->setLayerRegistry(m_voxelLayers.get());
-                m_densityPager->setProceduralCoverage([this] {
-                    return m_rockSystem && m_rockSystem->hasGenerativeWork();
+                m_densityPager->setProceduralCoverage([this](int32_t x, int32_t y, int32_t z) {
+                    if (!m_rockSystem || !m_rockSystem->hasGenerativeWork()) return false;
+                    return m_rockSystem->placementCount() || m_rockSystem->csgTree().mayAffect(
+                        svo::csgChunkQueryBounds(m_svoManager->getWorldConfig(), x, y, z));
                 });
                 m_compositor   = std::make_unique<svo::DensityCompositor>();
 

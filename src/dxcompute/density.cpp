@@ -510,7 +510,7 @@ namespace dxcompute {
             // override already contains the composed base at this cascade.
             const bool replaced = dab.radius > 0 && staged != staged_.end() &&
                                   !staged->second.bytes[0].empty();
-            if (includeProcedural_ && !replaced && !live_.isEmpty()) {
+            if (includeProcedural_ && !replaced && (!live_.isEmpty() || tree_.stackMaskSignature())) {
                 auto program = compileCsgProgram(tree_, csgCoarseQueryBounds(config_, p.x, p.y, p.z, p.lod),
                                                  bakeLayer_, !bakeLayer_);
                 if (program.overflowed) throw std::runtime_error("Page exceeds DX12 CSG program limits");

@@ -158,12 +158,16 @@ void DensityPager::destroy() {
 }
 
 bool DensityPager::needsComposition(int32_t x, int32_t y, int32_t z) const {
+    // After a delete, a stale page can now lie in a hole of the immutable
+    // file. A missing window copy cannot overwrite the previous live bytes.
+    const auto slot = m_arena.slotOf(macroIndex(x, y, z));
+    if (slot != kInvalidSlot && m_stale[slot]) return true;
+    if (m_hasProcedural && m_hasProcedural(x, y, z)) return true;
     if (!m_layers || !m_layers->anyCovers(x, y, z)) return false;
     const auto* cube = streamed() ? m_toroidal->cube(0) : nullptr;
     return !cube || !cube->covers(x, y, z)
         || !streaming::windowLayerSource(m_layers->layers(), 0, x / kSectorEdge,
-                                         y / kSectorEdge, z / kSectorEdge)
-        || (m_hasProcedural && m_hasProcedural());
+                                         y / kSectorEdge, z / kSectorEdge);
 }
 
 bool DensityPager::layersReady(int32_t x, int32_t y, int32_t z) {

@@ -114,7 +114,13 @@ namespace compute::svo {
 
         // A root intersection masks the entire preceding stack. Its presence
         // and order have global impact, while moving its shape remains local.
-        uint64_t stackMaskSignature() const;
+        uint64_t stackMaskSignature() const { return m_stackMaskSignature; }
+
+        // A mask outside the query still clears the input. All other
+        // operations are identity beyond the conservative influence hull.
+        bool mayAffect(const WorldBounds& query) const {
+            return m_stackMaskSignature || boundsOverlap(m_stackBounds, query);
+        }
 
         bool hasCanvasLayer() const { return m_hasCanvasLayer; }
 
@@ -173,6 +179,9 @@ namespace compute::svo {
 
     private:
         uint64_t nodeSignature(size_t index) const;
+        uint64_t computeStackMaskSignature() const;
+        uint64_t m_stackMaskSignature = 0;
+        WorldBounds m_stackBounds;
 
         std::vector<CsgNode>                     m_nodes;
         std::vector<ResolvedTransform>           m_globals;

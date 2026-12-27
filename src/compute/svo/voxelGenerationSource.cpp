@@ -37,6 +37,8 @@ namespace compute::svo {
     bool VoxelGenerationSource::composeLive(int32_t cx, int32_t cy, int32_t cz, uint32_t pageIndex,
                                            CUstream stream) {
         if (!m_rocks || !m_rocks->hasGenerativeWork()) return true;
+        if (!m_rocks->placementCount() && !m_rocks->csgTree().mayAffect(
+                csgChunkQueryBounds(m_svo->getWorldConfig(), cx, cy, cz))) return true;
         PROFILE_CPU("gen: csg");
         if (!m_rocks->regenerateChunk(cx, cy, cz, pageIndex, stream, false, true)) return false;
         ++m_stats.csgEvaluations;

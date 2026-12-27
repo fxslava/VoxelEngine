@@ -120,7 +120,7 @@ namespace compute::svo {
 
         void setLayerRegistry(VoxelLayerRegistry* layers) { m_layers = layers; }
         // A live procedural base or overlapping layers require ordered composition.
-        void setProceduralCoverage(std::function<bool()> fn) { m_hasProcedural = std::move(fn); }
+        void setProceduralCoverage(std::function<bool(int32_t, int32_t, int32_t)> fn) { m_hasProcedural = std::move(fn); }
         void setProvider(VoxelDataProvider* provider) { m_provider = provider; }
         VoxelDataProvider* provider() const { return m_provider; }
         const CudaTerrainStats& terrainStats() const { return m_terrain.stats(); }
@@ -285,7 +285,7 @@ namespace compute::svo {
         bool needsComposition(int32_t x, int32_t y, int32_t z) const;
         bool layersReady(int32_t x, int32_t y, int32_t z);
         VoxelLayerRegistry* m_layers = nullptr;
-        std::function<bool()> m_hasProcedural;
+        std::function<bool(int32_t, int32_t, int32_t)> m_hasProcedural;
         VoxelDataProvider* m_provider = nullptr;
         RenderPageUploads m_uploads;
         CudaTerrain<> m_terrain;

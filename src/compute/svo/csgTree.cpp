@@ -568,11 +568,13 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
         changed = true;
     }
 
+    m_stackMaskSignature = computeStackMaskSignature();
+    m_stackBounds = worldBounds();
     m_previous = std::move(current);
     if (changed) ++m_version;
 }
 
-uint64_t CsgTree::stackMaskSignature() const {
+uint64_t CsgTree::computeStackMaskSignature() const {
     uint64_t hash = 0;
     for (const auto uuid : m_layerStack) {
         const auto* layer = find(uuid);

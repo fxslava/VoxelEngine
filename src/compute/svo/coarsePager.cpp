@@ -1,3 +1,4 @@
+#include "compute/svo/wave41Trace.h"
 #include "compute/svo/coarsePager.h"
 #include "compute/streaming/windowLayerSource.h"
 
@@ -369,6 +370,8 @@ namespace compute::svo {
         }
         outPageIndex = page;
         m_pageFillGen[page] = m_fillGeneration;
+        tracePage(revision ? "fillEdit" : compose ? "fillComposed" : "fillWindow",
+                  unit,page,revision+terrain);
         m_pageRevision[page] = revision + terrain;
         m_svo->setCoarsePageIndex(lod, groupIndex, page);
         if (filled) ++m_stats.refills[lod];

@@ -1,3 +1,4 @@
+#include "compute/svo/wave41Trace.h"
 #include "compute/svo/densityPager.h"
 #include "compute/streaming/windowLayerSource.h"
 #include "compute/svo/voxelLayer.h"
@@ -235,6 +236,7 @@ ResidencyStatus DensityPager::uploadEdit(int32_t cx, int32_t cy, int32_t cz,
                                    cy, world.worldMin.y, world.getVoxelSizeX(), stream))
         return ResidencyStatus::Missing;
     regenerateMips(macro, slot, stream);
+    tracePage("fillEdit",{0,cx,cy,cz},slot,revision+terrain);
     m_slotRevision[slot] = revision + terrain;
     m_stale[slot] = 0;
     const bool announce = purpose == ResidencyPurpose::Requested;
@@ -331,6 +333,7 @@ DensityPager::BatchedResidency DensityPager::makeResidentBatched(
     syncEvictionStats();
 
     // Return absolute addresses for the deferred window-to-arena copy.
+    tracePage("fillWindow",unit,slot,0);
     outCopy.src = source;
     outCopy.dst = m_svo->getVoxelPool(0) + (size_t)slot * SVO_PAGE_VOXELS;
 
@@ -416,6 +419,7 @@ ResidencyStatus DensityPager::makeResidentComposed(int32_t cx, int32_t cy, int32
         regenerated = true;
     }
     if (regenerated) regenerateMips(macroIdx, outPageIndex, stream);
+    tracePage(regenerated ? "fillComposed" : "fillDecoded",{0,cx,cy,cz},slot,terrain);
 
     const uint32_t* table = m_svo->getHostPageTable();
     const bool gainedDensity = !table || table[macroIdx] != SVO_PAGE_COMPRESSED;

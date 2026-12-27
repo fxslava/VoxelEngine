@@ -1967,6 +1967,8 @@ namespace compute::svo {
                 entry.cz  = static_cast<uint16_t>(chunk.uz);
                 entry.lod = static_cast<uint16_t>(chunk.lod);
 
+                if (wave41Tracing())
+                    traceMesh(chunk.match.refresh ? "bakeRefresh" : "bakeAdd",chunk.key,chunk.contentRevision);
                 m_batchChunks.push_back(entry);
                 placed += chunk.cells;
 
@@ -2031,6 +2033,11 @@ namespace compute::svo {
 
             const render::MeshRun published =
                 m_ping->publishedRun(chunk.pending, chunk.macroIdx, chunk.lod);
+            if (wave41Tracing() && published.valid()) {
+                const auto l=chunk.lod;
+                tracePage(chunk.match.refresh ? "runRefresh" : "runAdd",
+                          {l,int(chunk.ux),int(chunk.uy),int(chunk.uz)},published.storageTag,chunk.vertices);
+            }
 
             if (m_config.traceHoles) {
                 TraceBatched outcome;

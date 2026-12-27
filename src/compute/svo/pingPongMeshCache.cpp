@@ -1,3 +1,4 @@
+#include "compute/svo/wave41Trace.h"
 #include "compute/svo/pingPongMeshCache.h"
 
 #include "compute/cuda/cudaAlgorithm.h"
@@ -205,6 +206,12 @@ void PingPongMeshCache::freeHandle(uint32_t handle) {
 void PingPongMeshCache::writeTable(uint32_t handle, uint32_t firstVertex, uint32_t vertexCount) {
     if (handle >= m_table.size()) return;
 
+    if (compute::svo::wave41Tracing()) {
+        const auto old=m_table[handle];
+        if (old.firstVertex!=firstVertex || old.vertexCount!=vertexCount)
+            compute::svo::tracePage(vertexCount ? "meshBind" : "meshClear",{},handle,
+                                    (uint64_t(firstVertex)<<32) | vertexCount);
+    }
     m_table[handle] = MeshSlice{ firstVertex, vertexCount };
     m_dirtyLo = std::min(m_dirtyLo, handle);
     m_dirtyHi = std::max(m_dirtyHi, handle);
@@ -547,6 +554,9 @@ bool PingPongMeshCache::compactSurvivors(CUstream stream, const std::vector<uint
     uint32_t running = 0;
     for (size_t i = 0; i < m_compactOrder.size(); ++i) {
         Block& block = m_blocks[m_compactOrder[i]];
+        if (compute::svo::wave41Tracing() && block.firstVertex!=running)
+            compute::svo::tracePage("meshRelocate",{},m_compactOrder[i],
+                                    (uint64_t(running)<<32) | block.vertexCount);
         block.firstVertex = running;
         m_table[m_compactOrder[i]] = MeshSlice{ running, block.vertexCount };
         running += block.vertexCount;

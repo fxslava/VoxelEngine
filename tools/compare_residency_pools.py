@@ -43,6 +43,7 @@ def measure(folder, tail=0):
     counts, levels, traffic = Counter(), defaultdict(Counter), defaultdict(Counter)
     first, frames = {}, [Counter() for _ in range(expected)]
     seen, released, returns = set(), set(), set()
+    frequency = defaultdict(Counter)
     fills, bakes, owners, handles, grants, mapped = set(), set(), {}, {}, set(), {}
     frame = occupied = capacity = 0
 
@@ -50,6 +51,9 @@ def measure(folder, tail=0):
         counts[name] += 1
         levels[lod][name] += 1
         frames[frame][name] += 1
+        if name in ("repeatRequest", "repeatBake", "repeatFill", "densityEvict", "evict",
+                    "meshGovernor", "returnRows", "slotReassigned"):
+            frequency[name][key] += 1
         if name not in first:
             first[name] = dict(frame=frame + 1, key=key, slot=slot, value=value)
 
@@ -146,7 +150,9 @@ def measure(folder, tail=0):
                 or any(quiet[k] for k in WORK - {"meshLoad", "densityLoad", "feedbackConsumed",
                                                  "request", "dirtyNeed", "stagingPending"})):
             raise ValueError(f"{folder} did not converge over {tail} frames")
-    return dict(run=meta, counts=counts, first=first, perLod=levels, traffic=traffic,
+    peaks = {name: dict(distinct=len(hist), mostFrequent=hist.most_common(5))
+             for name, hist in frequency.items()}
+    return dict(run=meta, counts=counts, first=first, perLod=levels, traffic=traffic, peaks=peaks,
                 raster=pixels, tail=quiet, frames=frames)
 
 
@@ -155,6 +161,8 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("runs", type=Path, nargs="+")
     parser.add_argument("--tail", type=int, default=0, help="require stable final N frames")
+    parser.add_argument("--quiet-range", type=int, nargs=2, metavar=("START", "END"),
+                        help="check 1-based inclusive unedited interval for churn before sculpt")
     args = parser.parse_args()
     runs = {p.name: measure(p, args.tail) for p in args.runs}
     if len(runs) != len(args.runs):
@@ -165,6 +173,15 @@ def main():
     if len({workload(r["run"]) for r in runs.values()}) != 1:
         parser.error("mismatched workload, scene or decision mode")
     args.output.write_text(json.dumps(runs, indent=2), encoding="utf-8")
+    if args.quiet_range:
+        start, end = args.quiet_range
+        for name, run in runs.items():
+            if not 1 <= start <= end <= len(run["frames"]):
+                parser.error("invalid unedited interval")
+            window = sum(run["frames"][start-1:end], Counter())
+            events = "densityAdd densityEvict bakeRefresh bakeAdd evict request dirtyNeed physicalMapping"
+            if any(window[e] for e in events.split()):
+                raise ValueError(f"{name} churn or unresolved work in {start}..{end}: {window}")
     for name, result in runs.items():
         print(name, dict(result.get("counts", {})), result["raster"]["all"]["fixed"])
 

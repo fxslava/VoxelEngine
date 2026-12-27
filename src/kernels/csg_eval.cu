@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "density_csg.cuh"
+#include "../shaders/splineDistance.hlsli"
 #include "compute/svo/csgProfile.h"
 #include "rock_sdf.cuh"
 
@@ -18,6 +19,7 @@
 #define CSG_OP_PUSH_DENSITY   9u
 #define CSG_OP_PUSH_CONE      10u
 #define CSG_OP_PUSH_TORUS     11u
+#define CSG_OP_PUSH_SPLINE    12u
 #define CSG_READS_DENSITY     2u
 
 #define CSG_OP_BINARY_BASE      16u
@@ -36,6 +38,7 @@
 #define CSG_FORM_ACCUMULATOR 0u
 
 struct CsgCanvas {
+    const uint8_t* blob;
     CUtexObject height;
     float worldMinX, worldMinZ;
     float worldSpanX, worldSpanZ;
@@ -85,7 +88,7 @@ struct alignas(16) CsgProgram {
     CsgLeaf  leaves[CSG_MAX_LEAVES];
 };
 
-__device__ __forceinline__ float csgEvalLeaf(const CsgLeaf& leaf, uint32_t op,
+__device__ __forceinline__ float csgEvalLeaf(const uint8_t* blob, const CsgLeaf& leaf, uint32_t op,
                                              float wx, float wy, float wz) {
     if (op == CSG_OP_PUSH_EMPTY) return CSG_FAR_AWAY;
 
@@ -106,6 +109,10 @@ __device__ __forceinline__ float csgEvalLeaf(const CsgLeaf& leaf, uint32_t op,
 
     float dLocal;
     switch (op) {
+    case CSG_OP_PUSH_SPLINE:
+        dLocal = sweepField(blob+int32_t(leaf._pad),leaf.octaves,leaf.seed,leaf.cornerRadius,
+                            leaf.halfHeight,leaf.extents[0],leaf.extents[1],leaf.radius,ox,oy,oz);
+        break;
     case CSG_OP_PUSH_SPHERE:
         dLocal = sdSphere(ox, oy, oz, leaf.radius);
         break;
@@ -194,7 +201,7 @@ __device__ __forceinline__ float csgEvalAccumulator(const CsgProgram& program,
                               ? csgEvalCanvas(canvas.height, wx, wy, wz,
                                               canvas.worldMinX, canvas.worldMinZ,
                                               canvas.worldSpanX, canvas.worldSpanZ)
-                              : csgEvalLeaf(program.leaves[idx], op, wx, wy, wz);
+                              : csgEvalLeaf(canvas.blob, program.leaves[idx], op, wx, wy, wz);
 
             if (sp == 0) slot0 = value; else slot1 = value;
             ++sp;
@@ -226,7 +233,7 @@ __device__ __forceinline__ float csgEvalGeneral(const CsgProgram& program,
                         ? csgEvalCanvas(canvas.height, wx, wy, wz,
                                         canvas.worldMinX, canvas.worldMinZ,
                                         canvas.worldSpanX, canvas.worldSpanZ)
-                        : csgEvalLeaf(program.leaves[idx], op, wx, wy, wz);
+                        : csgEvalLeaf(canvas.blob, program.leaves[idx], op, wx, wy, wz);
         } else {
             if (sp < 2) continue;
 
@@ -238,7 +245,7 @@ __device__ __forceinline__ float csgEvalGeneral(const CsgProgram& program,
     return (sp > 0) ? stack[0] : CSG_FAR_AWAY;
 }
 
-extern "C" __global__ void csg_eval_chunk_kernel(
+extern "C" __global__ void __launch_bounds__(1024) csg_eval_chunk_kernel(
     const ChunkParams* __restrict__ chunkList,
     uint32_t chunkCount,
     const uint8_t* __restrict__ programBlob,
@@ -301,6 +308,7 @@ extern "C" __global__ void csg_eval_chunk_kernel(
     const bool accumulator = (s_program->header.form == CSG_FORM_ACCUMULATOR);
 
     CsgCanvas canvas;
+    canvas.blob = programBlob;
     canvas.height     = canvasHeight;
     canvas.worldMinX  = worldMinX;
     canvas.worldMinZ  = worldMinZ;

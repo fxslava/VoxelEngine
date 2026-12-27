@@ -64,6 +64,7 @@ uint terrainRow(uint offset, uint value, uint index, float worldY, float stepSiz
 }
 
 #if LIVE_CSG
+#include "splineDistance.hlsli"
 // rock_sdf.cuh gradient lattice. Seed and lattice arithmetic intentionally wrap.
 float gradient(int3 q, float3 r, uint seed) {
     uint3 t = asuint(q) * uint3(73856093,19349663,83492791);
@@ -132,7 +133,7 @@ float cappedCone(float2 q, float halfHeight, float lower, float upper) {
 }
 
 // csgContracts.h CsgLeaf binary layout, shared with the engine CSG compiler.
-float localDistance(uint op, uint leaf, float3 position) {
+float localDistance(uint program, uint op, uint leaf, float3 position) {
     float4 w = float4(position,1);
     float3 p = float3(dot(asfloat(source.Load4(leaf)), w),
                       dot(asfloat(source.Load4(leaf + 16)), w),
@@ -140,7 +141,11 @@ float localDistance(uint op, uint leaf, float3 position) {
     float4 params = asfloat(source.Load4(leaf + 96));
     float radius = params.x, halfHeight = params.y, corner = params.z;
     float d = length(p) - radius;
-    [branch] if (op == 3) {
+    [branch] if (op == 12) {
+        d = sweepField(program + source.Load(leaf + 140), source.Load(leaf+124), source.Load(leaf+128),
+                       corner,halfHeight,asfloat(source.Load(leaf+84)),asfloat(source.Load(leaf+88)),
+                       radius,p.x,p.y,p.z);
+    } else if (op == 3) {
         d = rock(p, radius, leaf);
     } else if (op == 4) {
         float3 q = abs(p) - asfloat(source.Load3(leaf + 84)) + corner;
@@ -159,11 +164,11 @@ float localDistance(uint op, uint leaf, float3 position) {
     return d * params.w;
 }
 
-float shape(uint op, uint leaf, float3 position) {
+float shape(uint program, uint op, uint leaf, float3 position) {
     float result = 1e9f;
     [branch] if (op != 0 && all(position >= asfloat(source.Load3(leaf + 48))) &&
                  all(position <= asfloat(source.Load3(leaf + 60)))) {
-        result = localDistance(op, leaf, position);
+        result = localDistance(program, op, leaf, position);
     }
     return result;
 }
@@ -179,7 +184,7 @@ float evaluate(uint program, float3 position, float baseDistance) {
         if (op < 16) {
             [branch] if (op == 9) stack[sp] = baseDistance; // CSG_OP_PUSH_DENSITY
             else if (op == 0) stack[sp] = 1e9f;
-            else stack[sp] = shape(op, program + 1040 + index * 144, position);
+            else stack[sp] = shape(program, op, program + 1040 + index * 144, position);
             ++sp;
         } else {
             float k = asfloat(source.Load(program + 528 + index * 4));

@@ -1,5 +1,6 @@
 #include "dxcompute/density.h"
 #include "compute/svo/csgCompiler.h"
+#include "compute/svo/splineUpload.h"
 #include "compute/svo/rockContracts.h"
 #include "core/logger.h"
 #include "scene/sceneSerializer.h"
@@ -69,7 +70,7 @@ namespace dxcompute {
             if (unbound(core::VoxelSphereComponent{}) || unbound(core::VoxelRockComponent{}) ||
                 unbound(core::VoxelCaveComponent{}) || unbound(core::VoxelBoxComponent{}) ||
                 unbound(core::VoxelCylinderComponent{}) || unbound(core::VoxelCapsuleComponent{}) ||
-                unbound(core::VoxelConeComponent{}) || unbound(core::VoxelTorusComponent{}))
+                unbound(core::VoxelConeComponent{}) || unbound(core::VoxelTorusComponent{}) || unbound(core::VoxelSplineComponent{}))
                 return "A legacy modifier has no CSG node. Convert the scene to procedural layers first";
             return {};
         }
@@ -500,6 +501,7 @@ namespace dxcompute {
         if (batch.empty()) { clearStaging(); return; }
         std::vector<uint8_t> bytes(sizeof(Job) * batch.size());
         std::unordered_map<const uint8_t*, unsigned> uploaded;
+        SplineUpload splines;
         std::vector<Blend> blends;
         for (size_t n = 0; n != batch.size(); ++n) {
             const auto& p = batch[n];
@@ -524,8 +526,10 @@ namespace dxcompute {
                 auto program = compileCsgProgram(tree_, csgCoarseQueryBounds(config_, p.x, p.y, p.z, p.lod),
                                                  bakeLayer_, !bakeLayer_);
                 if (program.overflowed) throw std::runtime_error("Page exceeds DX12 CSG program limits");
-                if (!program.isBaseOnly && !program.isEmpty)
+                if (!program.isBaseOnly && !program.isEmpty) {
                     job.program = append(bytes, &program.program, program.program.header.programBytes);
+                    splines.relocate(bytes,job.program,tree_,program.program);
+                }
             }
             blends.clear();
             for (size_t i = 0; staged != staged_.end() && !replaced && i < staged->second.sectors.size(); ++i) {

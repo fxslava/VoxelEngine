@@ -1,4 +1,7 @@
 #include "compute/svo/csgTree.h"
+#include "compute/svo/primitiveDistance.h"
+#include "compute/svo/csgCompiler.h"
+#include "compute/svo/splineField.h"
 
 #include "compute/svo/rockContracts.h"
 #include "core/logger.h"
@@ -130,8 +133,67 @@ namespace {
         return bits;
     }
 
+    uint64_t pathSignature(const core::VoxelSplineComponent& path) {
+        uint64_t key=1469598103934665603ull;
+        mix(key,path.smooth); mix(key,path.closed); mix(key,uint32_t(path.profile));
+        for (auto v:{path.cornerRadius,path.topRatio,path.thickness,path.rotation,
+                     path.scale.x,path.scale.y,path.offset.x,path.offset.y}) mix(key,floatBits(v));
+        for (auto& p:path.points)
+            for (float v:{p.position.x,p.position.y,p.position.z,p.tangent.x,p.tangent.y,p.tangent.z,
+                          p.width,p.height,p.radius,p.roll}) mix(key,floatBits(v));
+        return key;
+    }
+
+    // Interpret the same ordered postfix expression as the volume kernels.
+    // Reuse the picking oracle, including rock displacement and hierarchy scale.
+    float sectionDistance(const CsgTree& tree,const CsgProgram& program,XMFLOAT3 p) {
+        float stack[kCsgMaxStack]{};
+        unsigned sp=0;
+        for (unsigned i=0;i<program.header.opCount;++i) {
+            const auto code=program.ops[i], op=code&255, arg=code>>8;
+            if (op<CSG_OP_BINARY_BASE) {
+                if (op==CSG_OP_PUSH_EMPTY) { stack[sp++]=kCsgFarAway; continue; }
+                const auto& node=tree.nodes()[program.leaves[arg]._pad];
+                stack[sp++]=primitiveDistance(node,*tree.globalTransform(node.uuid),p);
+            } else {
+                const float b=stack[--sp], a=stack[sp-1], k=program.kTable[arg];
+                const auto smoothMin=[k](float x,float y) {
+                    const float h=std::max(0.f,k-std::abs(x-y));
+                    return std::min(x,y)-(k>0 ? h*h/(4*k) : 0);
+                };
+                stack[sp-1]=op==CSG_OP_INTERSECT ? std::max(a,b)
+                           : op==CSG_OP_SUBTRACT || op==CSG_OP_SMOOTH_SUBTRACT ?
+                             -smoothMin(-a,b) : smoothMin(a,b);
+            }
+        }
+        return sp ? stack[0] : kCsgFarAway;
+    }
+
+    std::shared_ptr<const SplineSlice> sampleSection(const CsgTree& tree,
+            const core::VoxelSplineComponent& path,const CsgProgram& program) {
+        core::transform plane;
+        plane.position=path.sliceOrigin;
+        plane.rotation={XMConvertToRadians(path.sliceRotation.x),XMConvertToRadians(path.sliceRotation.y),
+                        XMConvertToRadians(path.sliceRotation.z)};
+        auto frame=affineCompose(tree.globalTransform(path.profileUuid)->objectToWorld,affineFromTransform(plane));
+        auto box=mapBox(affineInverse(frame),tree.solidBounds(path.profileUuid));
+        if (box.isEmpty()) return {};
+        const float span=1.02f*std::max({.001f,std::abs(box.min.x),std::abs(box.min.y),
+                                             std::abs(box.max.x),std::abs(box.max.y)});
+        auto result=std::make_shared<SplineSlice>();
+        const float inv=1.f/(span*affineLipschitz(frame));
+        for (unsigned y=0;y<SplineSlice::dim;++y) for (unsigned x=0;x<SplineSlice::dim;++x) {
+            auto p=affineTransformPoint(frame,{(x/128.f-1)*span,(y/128.f-1)*span,0});
+            result->values[y*SplineSlice::dim+x]=sectionDistance(tree,program,p)*inv;
+        }
+        return result;
+    }
+
     bool inferPrimitiveKind(const entt::registry& registry, entt::entity entity,
                             core::VoxelPrimitiveKind& outKind) {
+        if (registry.all_of<core::VoxelSplineComponent>(entity)) {
+            outKind = core::VoxelPrimitiveKind::Spline; return true;
+        }
         if (registry.all_of<core::VoxelSphereComponent>(entity)) {
             outKind = core::VoxelPrimitiveKind::Sphere;   return true;
         }
@@ -174,6 +236,12 @@ namespace {
         return true;
     }
 
+}
+
+float CsgNode::splineDistance(XMFLOAT3 p) const {
+    return sweep ? sweep->sdf(p,1e9f,[this](float x,float y) {
+        return slice ? slice->sample(x,y) : kCsgFarAway;
+    }) : kCsgFarAway;
 }
 
 CsgTreeContext csgContextFromSettings(const core::GlobalVoxelSettings& settings) {
@@ -352,6 +420,7 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
         node.parent    = pending.parent;
         node.slot      = pending.slot;
         node.enabled   = nodeComponent.enabled;
+        node.profileOnly = nodeComponent.profileOnly || (pending.parent && find(pending.parent)->profileOnly);
         node.isGroup   = nodeComponent.group;
         node.depth     = pending.depth;
 
@@ -466,7 +535,7 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
     }
 
     for (const uint32_t index : m_postOrder) {
-        const CsgNode& node = m_nodes[index];
+        CsgNode& node = m_nodes[index];
 
         if (!node.effectiveEnabled) {
             m_solid[index] = WorldBounds{};
@@ -518,6 +587,21 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
         const float      band    = m_context.bandMetres;
 
         switch (node.kind) {
+        case core::VoxelPrimitiveKind::Spline:
+            if (auto* path=registry.try_get<core::VoxelSplineComponent>(node.entity)) {
+                const auto it=m_previous.find(node.uuid);
+                auto old=it==m_previous.end() ? nullptr : it->second.sweep;
+                node.sweepKey=pathSignature(*path);
+                node.sweep=old && it->second.sweepKey==node.sweepKey ? old :
+                    std::make_shared<SplineSweep>(*path,1.42f,old.get());
+                float reach=band;
+                for (auto* n=&node; n; n=n->parent ? &m_nodes[indexOf(n->parent)] : nullptr)
+                    reach+=csgInfluenceDilation(n->joinOp,band,n->joinBlendRadius);
+                node.sweepBand=std::max(.0001f,reach/m_globals[index].lipschitz);
+                node.shape.valid=!node.sweep->bounds().isEmpty();
+                m_solid[index]=mapBox(toWorld,boundsDilate(node.sweep->bounds(),node.sweepBand));
+            }
+            break;
         case core::VoxelPrimitiveKind::Sphere:
             if (const auto* sphere = registry.try_get<core::VoxelSphereComponent>(node.entity)) {
                 m_solid[index] = sphereSolidBounds(*sphere, toWorld, band);
@@ -610,6 +694,43 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
         m_influence[i] = boundsDilate(m_solid[i], dilation);
     }
 
+    // Resolve slices only after all global transforms and bounds exist. A
+    // profile may contain ordinary expressions and groups, never a sweep
+    // or a terrain layer, so reference cycles cannot enter the evaluator.
+    for (auto& node:m_nodes) {
+        if (!node.sweep) continue;
+        const auto& path=registry.get<core::VoxelSplineComponent>(node.entity);
+        if (path.profile!=core::SplineProfile::Custom) continue;
+        const auto root=path.profileUuid;
+        const auto* source=find(root);
+        bool valid=source && source->effectiveEnabled && !globalTransform(root)->singular;
+        auto ids=subtree(root);
+        for (auto id:ids) {
+            auto* child=find(id);
+            if (child->isLayer || child->kind==core::VoxelPrimitiveKind::Spline) valid=false;
+        }
+        if (valid) {
+            node.sliceKey=subtreeSignature(root);
+            for (float v:{path.sliceOrigin.x,path.sliceOrigin.y,path.sliceOrigin.z,
+                          path.sliceRotation.x,path.sliceRotation.y,path.sliceRotation.z})
+                mix(node.sliceKey,floatBits(v));
+            auto old=m_previous.find(node.uuid);
+            if (old!=m_previous.end() && node.sliceKey==old->second.sliceKey) node.slice=old->second.slice;
+            else {
+                auto profile=*this;
+                for (auto id:ids) profile.m_nodes[indexOf(id)].profileOnly=false;
+                profile.selectBakeRoots(ids);
+                auto build=compileCsgProgram(profile,solidBounds(root),source->isGroup ? 0 : root);
+                if (!build.overflowed && !build.isBaseOnly && build.program.header.opCount)
+                    node.slice=sampleSection(profile,path,build.program);
+            }
+        }
+        if (!node.slice) node.shape.valid=false;
+    }
+    m_layerStack.erase(std::remove_if(m_layerStack.begin(),m_layerStack.end(),[this](uint64_t id){ return find(id)->profileOnly; }),m_layerStack.end());
+    for (size_t i=0;i<m_nodes.size();++i)
+        if (m_nodes[i].profileOnly) m_influence[i]={};
+
     std::unordered_map<uint64_t, PreviousState> current;
     current.reserve(m_nodes.size());
 
@@ -621,12 +742,22 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
         PreviousState state;
         state.influence = node.isGroup ? WorldBounds{} : m_influence[i];
         state.signature = nodeSignature(i);
+        state.sweepKey=node.sweepKey;
+        state.sliceKey=node.sliceKey;
+        state.sweep=node.sweep;
+        state.slice=node.slice;
 
         const auto found = m_previous.find(node.uuid);
         if (found == m_previous.end()) {
             if (!state.influence.isEmpty()) m_dirtyRects.push_back(state.influence);
             changed = true;
-        } else if (!boundsEqual(found->second.influence, state.influence)
+        } else if (node.sweep && found->second.sweep && found->second.signature==state.signature
+                   && found->second.sweepKey!=state.sweepKey) {
+            if (!node.profileOnly)
+                for (auto box:node.sweep->changedBounds(*found->second.sweep))
+                    m_dirtyRects.push_back(mapBox(m_globals[i].objectToWorld,boundsDilate(box,node.sweepBand)));
+            changed=true;
+        } else if ((!node.isOperator && !node.isProceduralLayer && !boundsEqual(found->second.influence, state.influence))
                    || found->second.signature != state.signature) {
             const WorldBounds hull = boundsHull(found->second.influence, state.influence);
             if (!hull.isEmpty()) m_dirtyRects.push_back(hull);
@@ -668,6 +799,9 @@ uint64_t CsgTree::nodeSignature(size_t index) const {
     const auto& node = m_nodes[index];
     uint64_t hash = 1469598103934665603ull;
     mix(hash, node.parent);
+    mix(hash, node.profileOnly);
+    mix(hash,node.sliceKey);
+    mix(hash,floatBits(node.sweepBand));
     mix(hash, static_cast<uint64_t>(node.slot + 1));
     mix(hash, static_cast<uint64_t>(node.op));
     mix(hash, floatBits(node.blendRadius));
@@ -742,6 +876,7 @@ uint64_t CsgTree::subtreeSignature(uint64_t uuid) const {
 
         mix(hash, m_nodes[i].uuid);
         mix(hash, nodeSignature(i));
+        mix(hash,m_nodes[i].sweepKey);
 
         if (i < m_influence.size()) {
             const WorldBounds& influence = m_influence[i];

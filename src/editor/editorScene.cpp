@@ -183,6 +183,17 @@ namespace editor {
             world.emplace<core::VoxelCylinderComponent>(entity, core::VoxelCylinderComponent{});
             break;
 
+        case core::VoxelPrimitiveKind::Cone:
+        case core::VoxelPrimitiveKind::TruncatedCone: {
+            auto& cone = world.emplace<core::VoxelConeComponent>(entity);
+            if (kind == core::VoxelPrimitiveKind::TruncatedCone) cone.upperRadius = 2.0f;
+            break;
+        }
+
+        case core::VoxelPrimitiveKind::Torus:
+            world.emplace<core::VoxelTorusComponent>(entity);
+            break;
+
         case core::VoxelPrimitiveKind::Capsule:
             world.emplace<core::VoxelCapsuleComponent>(entity, core::VoxelCapsuleComponent{});
             break;
@@ -333,6 +344,12 @@ namespace editor {
         }
         if (const auto* cylinder = world.try_get<core::VoxelCylinderComponent>(source)) {
             world.emplace<core::VoxelCylinderComponent>(copy, *cylinder);
+        }
+        if (const auto* cone = world.try_get<core::VoxelConeComponent>(source)) {
+            world.emplace<core::VoxelConeComponent>(copy, *cone);
+        }
+        if (const auto* torus = world.try_get<core::VoxelTorusComponent>(source)) {
+            world.emplace<core::VoxelTorusComponent>(copy, *torus);
         }
         if (const auto* capsule = world.try_get<core::VoxelCapsuleComponent>(source)) {
             world.emplace<core::VoxelCapsuleComponent>(copy, *capsule);

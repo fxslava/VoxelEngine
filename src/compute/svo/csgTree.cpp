@@ -71,6 +71,30 @@ namespace {
             }
             return;
 
+        case core::VoxelPrimitiveKind::Cone:
+        case core::VoxelPrimitiveKind::TruncatedCone:
+            if (const auto* cone = registry.try_get<core::VoxelConeComponent>(entity)) {
+                out.radius = cone->lowerRadius;
+                out.upperRadius = cone->upperRadius;
+                out.height = cone->height;
+                out.centre[0] = cone->centreOffset.x;
+                out.centre[1] = cone->centreOffset.y;
+                out.centre[2] = cone->centreOffset.z;
+                out.valid = true;
+            }
+            return;
+
+        case core::VoxelPrimitiveKind::Torus:
+            if (const auto* torus = registry.try_get<core::VoxelTorusComponent>(entity)) {
+                out.radius = torus->majorRadius;
+                out.upperRadius = torus->minorRadius;
+                out.centre[0] = torus->centreOffset.x;
+                out.centre[1] = torus->centreOffset.y;
+                out.centre[2] = torus->centreOffset.z;
+                out.valid = true;
+            }
+            return;
+
         case core::VoxelPrimitiveKind::Capsule:
             if (const auto* capsule = registry.try_get<core::VoxelCapsuleComponent>(entity)) {
                 out.radius    = capsule->radius;
@@ -119,6 +143,14 @@ namespace {
         }
         if (registry.all_of<core::VoxelCylinderComponent>(entity)) {
             outKind = core::VoxelPrimitiveKind::Cylinder; return true;
+        }
+        if (const auto* cone = registry.try_get<core::VoxelConeComponent>(entity)) {
+            outKind = cone->upperRadius && cone->lowerRadius
+                ? core::VoxelPrimitiveKind::TruncatedCone : core::VoxelPrimitiveKind::Cone;
+            return true;
+        }
+        if (registry.all_of<core::VoxelTorusComponent>(entity)) {
+            outKind = core::VoxelPrimitiveKind::Torus; return true;
         }
         if (registry.all_of<core::VoxelCapsuleComponent>(entity)) {
             outKind = core::VoxelPrimitiveKind::Capsule;  return true;
@@ -515,6 +547,17 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
             }
             break;
 
+        case core::VoxelPrimitiveKind::Cone:
+        case core::VoxelPrimitiveKind::TruncatedCone:
+            if (const auto* cone = registry.try_get<core::VoxelConeComponent>(node.entity))
+                m_solid[index] = coneSolidBounds(*cone, toWorld, band);
+            break;
+
+        case core::VoxelPrimitiveKind::Torus:
+            if (const auto* torus = registry.try_get<core::VoxelTorusComponent>(node.entity))
+                m_solid[index] = torusSolidBounds(*torus, toWorld, band);
+            break;
+
         case core::VoxelPrimitiveKind::Capsule:
             if (const auto* capsule = registry.try_get<core::VoxelCapsuleComponent>(node.entity)) {
                 m_solid[index] = capsuleSolidBounds(*capsule, toWorld, band);
@@ -645,7 +688,7 @@ uint64_t CsgTree::nodeSignature(size_t index) const {
         mix(hash, s.valid);
         for (float v : s.centre) mix(hash, floatBits(v));
         for (float v : s.extents) mix(hash, floatBits(v));
-        for (float v : {s.radius, s.height, s.cornerRadius, s.ridgeAmplitude,
+        for (float v : {s.radius, s.upperRadius, s.height, s.cornerRadius, s.ridgeAmplitude,
                         s.noiseFrequency, s.warpStrength}) mix(hash, floatBits(v));
         mix(hash, s.octaves);
         mix(hash, s.seed);

@@ -68,7 +68,8 @@ namespace dxcompute {
             };
             if (unbound(core::VoxelSphereComponent{}) || unbound(core::VoxelRockComponent{}) ||
                 unbound(core::VoxelCaveComponent{}) || unbound(core::VoxelBoxComponent{}) ||
-                unbound(core::VoxelCylinderComponent{}) || unbound(core::VoxelCapsuleComponent{}))
+                unbound(core::VoxelCylinderComponent{}) || unbound(core::VoxelCapsuleComponent{}) ||
+                unbound(core::VoxelConeComponent{}) || unbound(core::VoxelTorusComponent{}))
                 return "A legacy modifier has no CSG node. Convert the scene to procedural layers first";
             return {};
         }

@@ -33,6 +33,9 @@ namespace {
         case core::VoxelPrimitiveKind::Box:      return CSG_OP_PUSH_BOX;
         case core::VoxelPrimitiveKind::Cylinder: return CSG_OP_PUSH_CYLINDER;
         case core::VoxelPrimitiveKind::Capsule:  return CSG_OP_PUSH_CAPSULE;
+        case core::VoxelPrimitiveKind::Cone:
+        case core::VoxelPrimitiveKind::TruncatedCone: return CSG_OP_PUSH_CONE;
+        case core::VoxelPrimitiveKind::Torus: return CSG_OP_PUSH_TORUS;
         case core::VoxelPrimitiveKind::Count:
         default:                                 return CSG_OP_PUSH_EMPTY;
         }
@@ -149,6 +152,19 @@ namespace {
                                            std::min(leaf.radius, leaf.halfHeight));
 
             return leaf.radius > 0.0f && leaf.halfHeight > 0.0f;
+
+        case core::VoxelPrimitiveKind::Cone:
+        case core::VoxelPrimitiveKind::TruncatedCone:
+            leaf.radius = shape.radius;
+            leaf.secondaryRadius = shape.upperRadius;
+            leaf.halfHeight = 0.5f * shape.height;
+            return leaf.radius >= 0 && leaf.secondaryRadius >= 0
+                && leaf.radius + leaf.secondaryRadius > 0 && leaf.halfHeight > 0;
+
+        case core::VoxelPrimitiveKind::Torus:
+            leaf.radius = shape.radius;
+            leaf.secondaryRadius = shape.upperRadius;
+            return leaf.radius > 0 && leaf.secondaryRadius > 0;
 
         case core::VoxelPrimitiveKind::Capsule:
             leaf.radius = std::fabs(shape.radius);

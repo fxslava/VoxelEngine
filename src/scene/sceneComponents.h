@@ -223,11 +223,14 @@ namespace core {
         Box      = 2,
         Cylinder = 3,
         Capsule  = 4,
+        Cone = 5,
+        TruncatedCone = 6,
+        Torus = 7,
         Count
     };
 
     inline constexpr const char* kVoxelPrimitiveKindNames[] = {
-        "Sphere", "Rock", "Box", "Cylinder", "Capsule"
+        "Sphere", "Rock", "Box", "Cylinder", "Capsule", "Cone", "Truncated Cone", "Torus"
     };
     static_assert(std::size(kVoxelPrimitiveKindNames) == static_cast<size_t>(VoxelPrimitiveKind::Count),
                   "kVoxelPrimitiveKindNames is out of step with VoxelPrimitiveKind");
@@ -258,6 +261,20 @@ namespace core {
         float cornerRadius = 0.0f;
 
         DirectX::XMFLOAT3 centreOffset{ 0.0f, 0.0f, 0.0f };
+    };
+
+    // Radii at the two local Y end planes. Either end can be a point.
+    struct VoxelConeComponent {
+        float lowerRadius = 4.0f;
+        float upperRadius = 0.0f;
+        float height = 12.0f;
+        DirectX::XMFLOAT3 centreOffset{};
+    };
+
+    struct VoxelTorusComponent {
+        float majorRadius = 6.0f;
+        float minorRadius = 1.5f;
+        DirectX::XMFLOAT3 centreOffset{};
     };
 
     struct VoxelCapsuleComponent {

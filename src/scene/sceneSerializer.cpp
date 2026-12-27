@@ -249,6 +249,25 @@ namespace core {
                 wroteAnything = true;
             }
 
+            if (const auto* cone = registry.try_get<VoxelConeComponent>(entity)) {
+                record["voxelCone"] = {
+                    { "lowerRadius", cone->lowerRadius },
+                    { "upperRadius", cone->upperRadius },
+                    { "height", cone->height },
+                    { "centreOffset", writeFloat3(cone->centreOffset) }
+                };
+                wroteAnything = true;
+            }
+
+            if (const auto* torus = registry.try_get<VoxelTorusComponent>(entity)) {
+                record["voxelTorus"] = {
+                    { "majorRadius", torus->majorRadius },
+                    { "minorRadius", torus->minorRadius },
+                    { "centreOffset", writeFloat3(torus->centreOffset) }
+                };
+                wroteAnything = true;
+            }
+
             if (const auto* capsule = registry.try_get<VoxelCapsuleComponent>(entity)) {
                 record["voxelCapsule"] = {
                     { "radius",       capsule->radius },
@@ -840,6 +859,21 @@ namespace core {
                 cylinder.cornerRadius = readFloat (*it, "cornerRadius", cylinder.cornerRadius);
                 cylinder.centreOffset = readFloat3(*it, "centreOffset", cylinder.centreOffset);
                 registry.emplace<VoxelCylinderComponent>(entity, cylinder);
+            }
+
+            if (const auto it = record.find("voxelCone"); it != record.end() && it->is_object()) {
+                auto& cone = registry.emplace<VoxelConeComponent>(entity);
+                cone.lowerRadius = readFloat(*it, "lowerRadius", cone.lowerRadius);
+                cone.upperRadius = readFloat(*it, "upperRadius", cone.upperRadius);
+                cone.height = readFloat(*it, "height", cone.height);
+                cone.centreOffset = readFloat3(*it, "centreOffset", cone.centreOffset);
+            }
+
+            if (const auto it = record.find("voxelTorus"); it != record.end() && it->is_object()) {
+                auto& torus = registry.emplace<VoxelTorusComponent>(entity);
+                torus.majorRadius = readFloat(*it, "majorRadius", torus.majorRadius);
+                torus.minorRadius = readFloat(*it, "minorRadius", torus.minorRadius);
+                torus.centreOffset = readFloat3(*it, "centreOffset", torus.centreOffset);
             }
 
             if (const auto it = record.find("voxelCapsule"); it != record.end() && it->is_object()) {

@@ -317,6 +317,40 @@ WorldBounds cylinderSolidBounds(const core::VoxelCylinderComponent& cylinder,
     return boxFromExtent(centre, extent, band);
 }
 
+WorldBounds coneSolidBounds(const core::VoxelConeComponent& cone,
+                             const Affine3x4& a, float band) {
+    if (!usable(cone.height) || !finite3(cone.centreOffset)
+        || !(cone.lowerRadius >= 0) || !(cone.upperRadius >= 0)
+        || !usable(cone.lowerRadius + cone.upperRadius)) return {};
+    // The volume is the convex hull of its two end discs. Project each
+    // disc onto the world axes, including a zero-radius endpoint.
+    WorldBounds hull;
+    for (int end = 0; end < 2; ++end) {
+        auto center = cone.centreOffset;
+        center.y += (end ? 0.5f : -0.5f) * cone.height;
+        const float radius = end ? cone.upperRadius : cone.lowerRadius;
+        float extent[3];
+        for (int i = 0; i < 3; ++i) {
+            const float x = a.linear(i, 0), z = a.linear(i, 2);
+            extent[i] = radius * std::sqrt(x*x + z*z);
+        }
+        hull = boundsHull(hull, boxFromExtent(affineTransformPoint(a, center), extent, band));
+    }
+    return hull;
+}
+
+WorldBounds torusSolidBounds(const core::VoxelTorusComponent& torus,
+                              const Affine3x4& a, float band) {
+    if (!usable(torus.majorRadius) || !usable(torus.minorRadius)
+        || !finite3(torus.centreOffset)) return {};
+    float extent[3];
+    for (int i = 0; i < 3; ++i) {
+        const float x = a.linear(i, 0), z = a.linear(i, 2);
+        extent[i] = torus.majorRadius * std::sqrt(x*x + z*z) + torus.minorRadius * rowNormL2(a, i);
+    }
+    return boxFromExtent(affineTransformPoint(a, torus.centreOffset), extent, band);
+}
+
 WorldBounds capsuleSolidBounds(const core::VoxelCapsuleComponent& capsule,
                                const Affine3x4& objectToWorld, float band) {
     const float radius = std::fabs(capsule.radius);

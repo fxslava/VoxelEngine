@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "density_csg.cuh"
+#include "compute/svo/csgProfile.h"
 #include "rock_sdf.cuh"
 
 #define CSG_OP_PUSH_EMPTY     0u
@@ -15,6 +16,8 @@
 #define CSG_OP_PUSH_CAPSULE   6u
 #define CSG_OP_PUSH_CANVAS    8u
 #define CSG_OP_PUSH_DENSITY   9u
+#define CSG_OP_PUSH_CONE      10u
+#define CSG_OP_PUSH_TORUS     11u
 #define CSG_READS_DENSITY     2u
 
 #define CSG_OP_BINARY_BASE      16u
@@ -71,7 +74,8 @@ struct alignas(16) CsgLeaf {
     uint32_t octaves;
     uint32_t seed;
     uint32_t shapeOp;
-    uint32_t _pad[2];
+    float secondaryRadius;
+    uint32_t _pad;
 };
 
 struct alignas(16) CsgProgram {
@@ -118,6 +122,17 @@ __device__ __forceinline__ float csgEvalLeaf(const CsgLeaf& leaf, uint32_t op,
                ? sdRoundCylinder(ox, oy, oz, leaf.radius, leaf.halfHeight, leaf.cornerRadius)
                : sdCylinder(ox, oy, oz, leaf.radius, leaf.halfHeight);
         break;
+
+    case CSG_OP_PUSH_CONE:
+        dLocal = compute::svo::sdCappedCone(sqrtf(ox*ox + oz*oz), oy, leaf.halfHeight,
+                                            leaf.radius, leaf.secondaryRadius);
+        break;
+
+    case CSG_OP_PUSH_TORUS: {
+        const float dr = sqrtf(ox*ox + oz*oz) - leaf.radius;
+        dLocal = sqrtf(dr*dr + oy*oy) - leaf.secondaryRadius;
+        break;
+    }
 
     case CSG_OP_PUSH_CAPSULE:
         dLocal = sdCapsule(ox, oy, oz, leaf.radius, leaf.halfHeight);

@@ -23,6 +23,9 @@ namespace compute::svo {
 
     inline constexpr uint32_t CSG_OP_PUSH_CANVAS   = 8u;
 
+    inline constexpr uint32_t CSG_OP_PUSH_CONE    = 10u;
+    inline constexpr uint32_t CSG_OP_PUSH_TORUS   = 11u;
+
     inline constexpr uint32_t CSG_OP_BINARY_BASE     = 16u;
     inline constexpr uint32_t CSG_OP_UNION           = CSG_OP_BINARY_BASE + 0u;
     inline constexpr uint32_t CSG_OP_SUBTRACT        = CSG_OP_BINARY_BASE + 1u;
@@ -103,8 +106,10 @@ namespace compute::svo {
 
         uint32_t shapeOp;
 
-        uint32_t _pad[2];
+        float secondaryRadius;
+        uint32_t _pad;
     };
+    static_assert(offsetof(CsgLeaf, secondaryRadius) == 136);
     static_assert(sizeof(CsgLeaf) == 144,
                   "CsgLeaf layout mismatch - must match csg_eval.cu byte for byte");
 

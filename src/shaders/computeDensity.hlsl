@@ -118,6 +118,19 @@ float rock(float3 p, float radius, uint leaf) {
     return length(p) - radius - noiseParams.x * radius * (2 * total / norm - 1);
 }
 
+// Match compute/svo/csgProfile.h. Project onto the sloping segment and
+// both cap discs. No division by a radius, even for an inverted point.
+float cappedCone(float2 q, float halfHeight, float lower, float upper) {
+    float2 side = float2(upper - lower, 2 * halfHeight);
+    float2 u = q - float2(lower, -halfHeight);
+    float2 v = q - float2(upper, halfHeight);
+    float2 delta = u - side * saturate(dot(u, side) / dot(side, side));
+    float cap2 = min(max(u.x, 0) * max(u.x, 0) + u.y*u.y,
+                     max(v.x, 0) * max(v.x, 0) + v.y*v.y);
+    float d = sqrt(min(cap2, dot(delta, delta)));
+    return abs(q.y) <= halfHeight && u.x * side.y <= u.y * side.x ? -d : d;
+}
+
 // csgContracts.h CsgLeaf binary layout, shared with the engine CSG compiler.
 float localDistance(uint op, uint leaf, float3 position) {
     float4 w = float4(position,1);
@@ -138,6 +151,10 @@ float localDistance(uint op, uint leaf, float3 position) {
     } else if (op == 6) {
         p.y -= clamp(p.y, -halfHeight, halfHeight);
         d = length(p) - radius;
+    } else if (op == 10) {
+        d = cappedCone(float2(length(p.xz), p.y), halfHeight, radius, asfloat(source.Load(leaf + 136)));
+    } else if (op == 11) {
+        d = length(float2(length(p.xz) - radius, p.y)) - asfloat(source.Load(leaf + 136));
     }
     return d * params.w;
 }

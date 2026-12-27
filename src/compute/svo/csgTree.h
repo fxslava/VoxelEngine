@@ -30,6 +30,7 @@ namespace compute::svo {
 
         float radius       = 0.0f;
         float height       = 0.0f;
+        float upperRadius  = 0.0f; // second radius of a frustum or tube radius of a torus
         float cornerRadius = 0.0f;
 
         float    ridgeAmplitude = 0.0f;

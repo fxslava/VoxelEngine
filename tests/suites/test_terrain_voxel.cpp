@@ -325,3 +325,13 @@ TEST_F(VirtualVoxelStroke, FailedDeviceDispatchDoesNotPublishOrSubstituteHostAri
     EXPECT_EQ(progress.message,"Private GPU voxel brush failed");
 }
 } // namespace
+
+#include "editor/smoothValidation.h"
+
+TEST(TerrainSmooth, ImpulsesMatchContiguousReferenceBeforeAndAfterColdRestart) {
+    EXPECT_TRUE(editor::smooth_validation::run({},[](const auto& r,bool ok) {
+        EXPECT_TRUE(ok) << "voxel=" << r.voxel << " cold=" << r.cold << " sign=" << r.sign
+                        << " fps=" << r.fps << " borders=" << r.borders << " center=" << r.center
+                        << " expected=" << r.expected << " max_error=" << r.maxError << " drift=" << r.drift;
+    }));
+}

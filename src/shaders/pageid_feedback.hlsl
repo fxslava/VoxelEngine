@@ -43,9 +43,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
 
     const float4 worldPos = Textures[vbIdx][pixel];
 
-    // Sky. Alpha is written as 1.0 by every geometry shader and the render target clears
-    // to 0.0 (core::kWorldPosNoGeometry) -- if that clear ever goes back to 1.0 this test
-    // is dead and every sky tile requests the chunk holding the world origin.
+    // The target clears to zero. Geometry writes a positive coverage marker.
     if (worldPos.w <= 0.0f)
     {
         RWUintBuffers[chunkId][outIndex] = kNoPage;
@@ -134,4 +132,26 @@ void CSDedup(uint3 tid : SV_DispatchThreadID)
         slot = (slot + 1u) & (kPageIdHashSlots - 1u);
     }
 
+}
+
+// Diagnostic only. Pack every depth-tested pixel at its fixed screen address
+// in a suffix outside the PageID array. CSDedup reads only the prefix.
+[numthreads(8, 8, 1)]
+void CSRastLod(uint3 tid : SV_DispatchThreadID)
+{
+    const uint width = extraData & 65535u;
+    const uint height = extraData >> 16;
+    const uint pitch = (width + 7u) / 8u;
+    if (tid.x >= pitch || tid.y >= height) return;
+
+    uint packed = 0;
+    [unroll] for (uint lane = 0; lane < 8u; ++lane) {
+        const uint x = tid.x * 8u + lane;
+        if (x >= width) continue;
+        const float marker = Textures[vbIdx].Load(int3(x, tid.y, 0)).w;
+        if (marker <= 1.5f) continue;
+        const uint tag = uint(round(max(0.0f, marker - 2.0f) * 16.0f));
+        packed |= ((tag >= 1u && tag <= 11u) ? tag : 15u) << (lane * 4u);
+    }
+    RWUintBuffers[chunkId][materialId + tid.y * pitch + tid.x] = packed;
 }

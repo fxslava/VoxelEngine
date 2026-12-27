@@ -2152,8 +2152,20 @@ namespace editor {
             if(!layer) continue;
             const auto props=provider->terrain().layerSettings(id);
             if(layers->configure(id,props.visible,props.order.value_or(layer->desc().order))) {
-                if(auto* rocks=simEngine.getRockSystem())
-                    if(auto* svo=simEngine.getSvoManager()) rocks->markDensityDirty(layer->worldBounds(svo->getWorldConfig()));
+                // syncRocks has already run. A deferred CSG dirty box would be
+                // discarded on the next tree rebuild. Stamp the sparse provider
+                // footprint now, including halo owners at every cascade.
+                const auto* svo=simEngine.getSvoManager();
+                if (svo) {
+                    const auto box=layer->worldBounds(svo->getWorldConfig());
+                    const compute::svo::TerrainBounds region{{box.min.x,box.min.y,box.min.z},
+                                                            {box.max.x,box.max.y,box.max.z}};
+                    if(!provider->terrain().invalidateWorld(region)) {
+                        // Extremely large file footprints can exceed the
+                        // sparse stamp budget. Invalidate retained slots only.
+                        if(auto* renderer=simEngine.getVoxelRenderer()) renderer->invalidateAllCached();
+                    }
+                }
                 noteVoxelLayersChanged();
             }
         }

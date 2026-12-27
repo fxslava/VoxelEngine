@@ -1225,6 +1225,7 @@ namespace editor {
         }
         ImGui::Separator();
 
+        splines.inspector();
         drawTransformSection(entity);
         drawMeshSection(entity);
 
@@ -1241,7 +1242,6 @@ namespace editor {
         drawVoxelCylinderSection(entity);
         drawVoxelCapsuleSection(entity);
         drawVoxelProfileSection(entity);
-        splines.inspector();
         drawMaterialSection(entity);
         drawRigidBodySection(entity);
         ImGui::EndDisabled();

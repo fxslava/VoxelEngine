@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ISOLITH · Cinematic rendering</title>
+<style>
+:root{color-scheme:dark;--bg:#101315;--ink:#f3f1ea;--mute:#a3adb0;--line:#31373b;--active:#f2bd78;--pad:clamp(12px,2.4vw,48px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.4 "Segoe UI",sans-serif}
+button,select,a{font:inherit;color:inherit;text-decoration:none;background:#1a1f22;border:1px solid var(--line);border-radius:6px;cursor:pointer}
+button,select,a,.control{display:inline-flex;align-items:center;justify-content:center;gap:8px;white-space:nowrap;min-height:34px;padding:5px 11px}
+button:hover,a:hover,select:hover{background:#282f32}
+:focus-visible{outline:2px solid var(--active);outline-offset:2px}
+button:disabled{opacity:.5;cursor:default}
+button[aria-pressed=true]{color:var(--active);background:#372d21;border-color:#805f36}
+svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;flex:none}
+header,.row,nav,.actions{display:flex;align-items:center;gap:9px}
+header{padding:10px var(--pad);border-bottom:1px solid var(--line);gap:clamp(10px,2vw,40px)}
+.brand{display:flex;gap:12px;align-items:center;font-size:16px;letter-spacing:.22em;font-weight:650}
+.brand svg{height:27px;width:33px;color:var(--active)}
+.brand small,.number,.status,summary{font:12px "Cascadia Mono",Consolas,monospace;color:var(--mute);letter-spacing:.06em}
+.brand small{border-left:1px solid var(--line);padding-left:12px}
+nav{flex:1;overflow:auto;gap:4px;scrollbar-width:thin;padding:3px}
+nav button{background:transparent;color:var(--mute);border-color:transparent;font-weight:550}
+nav button[aria-pressed=true]{background:#272c2f;color:var(--ink);border-color:#3c4347}
+main{width:100%;padding:0 var(--pad) 3px}
+.row{padding:10px 0}
+.actions{margin-left:auto;gap:6px}
+.picker{display:flex;align-items:center;gap:7px;min-width:0;max-width:29vw}
+.picker span,.tag b{color:var(--active);font:600 13px Consolas,monospace}
+select{min-width:0;text-overflow:ellipsis;max-width:100%;font-size:13px}
+#stage{display:grid;place-items:center;height:clamp(270px,calc(100dvh - 270px - clamp(68px,5.46vw,92px)),100dvh);background:#080a0b;border:1px solid #252b2e;border-radius:8px;overflow:hidden}
+#stage:fullscreen{height:100vh;width:100vw;border:none;border-radius:0}
+#frame{position:relative;overflow:hidden;--wipe:50%;isolation:isolate}
+#frame img{display:block;position:absolute;inset:0;width:100%;height:100%;object-fit:contain;pointer-events:none;user-select:none;background:#080a0b}
+#leftImg{clip-path:inset(0 calc(100% - var(--wipe)) 0 0)}
+#wipe{position:absolute;inset:0;margin:0;width:100%;height:100%;opacity:0;cursor:ew-resize;touch-action:pan-y}
+#wipe::-webkit-slider-thumb{appearance:none;width:1px;height:1px}
+#wipe:focus-visible~.guide i{outline:2px solid var(--active);outline-offset:4px}
+.guide{position:absolute;inset:0 auto 0 var(--wipe);width:2px;background:#fff;box-shadow:0 0 6px #0008;pointer-events:none;transform:translateX(-1px)}
+.guide i{display:grid;place-items:center;width:34px;height:34px;position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);border-radius:50%;background:#121619e6;border:1px solid white;color:white}
+.tag{position:absolute;top:14px;left:14px;max-width:42%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:6px 11px;background:#0a0c0ebd;border:1px solid #ffffff3b;border-radius:5px;font-weight:550;font-size:13px;pointer-events:none}
+.tag.right{left:auto;right:14px}
+.tag b{margin-right:8px}
+body.single .splitOnly{display:none!important}
+#info{display:flex;align-items:center;gap:22px;padding:9px 0;min-height:69px}
+#info article{flex:1;min-width:0}
+h1{font-size:clamp(18px,1.35vw,25px);line-height:1.25;margin:0 0 4px;font-weight:600;letter-spacing:-.02em}
+#caption{margin:0;color:#b8c2c6;line-height:1.45}
+.number{color:var(--active);font-size:14px;white-space:nowrap}
+#play{min-width:91px}
+#strip{display:flex;overflow:auto;gap:10px;padding:4px;scroll-snap-type:x proximity;scrollbar-width:thin;scrollbar-color:#404749 transparent}
+#strip button{display:grid;padding:0;gap:0;flex:0 0 clamp(119px,9.7vw,162px);scroll-snap-align:start;overflow:hidden;min-width:0;text-align:left;justify-content:stretch;position:relative}
+#strip img{width:100%;aspect-ratio:16/9;object-fit:contain;background:#080a0b}
+#strip span{padding:6px 9px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px}
+#strip [aria-pressed=true]{outline:1px solid var(--active);border-color:var(--active)}
+#strip .pinned::before{content:"A";position:absolute;top:6px;left:6px;color:var(--active);padding:2px 6px;background:#111b;border-radius:4px;font:600 12px Consolas,monospace}
+footer{display:flex;justify-content:space-between;color:var(--mute);font-size:12px;padding:4px 3px}
+#original{background:transparent;border:none;padding:0;min-height:auto;color:var(--active)}
+#error{position:absolute;top:42%;width:100%;text-align:center;background:#101315dd;padding:12px}
+
+@media(max-width:980px){.status,.brand small,.optional{display:none}.picker{max-width:28vw}.actions{gap:4px}#info{gap:12px}}
+@media(max-width:760px){header,.row,#info{flex-wrap:wrap;gap:7px}nav{width:100%;flex:auto}.actions{margin:0}.picker{max-width:42%;flex:1}#info article{flex-basis:100%}#info .actions{margin-left:auto}#stage{height:clamp(190px,52vw,62dvh)}.tag{top:6px;left:6px;font-size:11px;padding:3px 6px}.tag.right{right:6px}.row .actions{width:100%}#strip button{flex-basis:125px}}
+</style>
+<body class="single">
+<header>
+  <div class="brand"><svg viewBox="0 0 36 28" aria-hidden="true"><path d="M2 23 14 4l5 8 4-6 11 17H2Zm6 0 6-10 3 5 2-6m0 11 5-8 5 8"/></svg>ISOLITH<small>8.1</small></div>
+  <nav id="groups" aria-label="Collections"></nav>
+  <div class="status" id="total"></div>
+</header>
+<main>
+  <div class="row">
+    <label class="picker splitOnly"><span>A</span><select id="a" aria-label="Left capture"></select></label>
+    <button class="splitOnly" id="swap" title="Swap captures (X)" aria-label="Swap captures"><svg viewBox="0 0 24 24"><path d="M4 8h16l-4-4M20 16H4l4 4"/></svg></button>
+    <label class="picker"><span class="splitOnly">B</span><select id="b" aria-label="Selected capture"></select></label>
+    <div class="actions">
+      <button id="compare" title="Toggle comparison (C)"><svg viewBox="0 0 24 24"><path d="M10 4H4v16h6M14 4h6v16h-6M12 2v20"/></svg>Compare</button>
+      <button id="fullscreen" title="Full screen (F)" aria-label="Full screen"><svg viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></svg><span class="optional">Full screen</span></button>
+    </div>
+  </div>
+  <section id="stage" aria-label="Engine capture">
+    <div id="frame">
+      <img id="rightImg" alt=""><img id="leftImg" class="splitOnly" alt="">
+      <div class="tag splitOnly"><b>A</b><span id="leftTitle"></span></div>
+      <div class="tag right splitOnly"><b>B</b><span id="rightTitle"></span></div>
+      <input id="wipe" class="splitOnly" type="range" min="0" max="1000" value="500" aria-label="Comparison split">
+      <div class="guide splitOnly"><i><svg viewBox="0 0 24 24"><path d="M8 7l-5 5 5 5m8-10 5 5-5 5"/></svg></i></div>
+      <div id="error" hidden>Capture unavailable. Keep the image folders beside this page.</div>
+    </div>
+  </section>
+  <section id="info">
+    <article aria-live="polite"><h1 id="title"></h1><p id="caption"></p></article>
+    <span class="number" id="counter"></span>
+    <div class="actions">
+      <button id="prev" title="Previous capture (←)" aria-label="Previous capture"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
+      <button id="play" title="Play collection (Space)"></button>
+      <button id="next" title="Next capture (→)" aria-label="Next capture"><svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></button>
+      <select id="speed" aria-label="Seconds per capture" title="Seconds per capture"><option>1 s</option><option>2 s</option><option selected>4 s</option><option>8 s</option></select>
+    </div>
+  </section>
+  <div id="strip" aria-label="Filmstrip"></div>
+  <footer>
+    <span class="optional">← → Step &nbsp; · &nbsp; Space Play &nbsp; · &nbsp; C Compare &nbsp; · &nbsp; Shift + click sets A &nbsp; · &nbsp; F Full screen</span>
+    <a id="original" target="_blank" rel="noopener"></a>
+  </footer>
+</main>
+<script>
+'use strict';
+const frames = /*FRAMES*/[];
+const $ = id => document.getElementById(id);
+const groups = new Map();
+for(const [i,frame] of frames.entries()){
+  if(!groups.has(frame.group)) groups.set(frame.group,[]);
+  groups.get(frame.group).push(i);
+}
+let current, list=[], a=0, b=0, split=false, timer=null;
+const buttons=new Map();
+const pad=n=>String(n).padStart(2,'0');
+const pressed=(button,on)=>button.setAttribute('aria-pressed',String(on));
+
+function reveal(el){
+  const rail=el.parentElement;
+  const r=el.getBoundingClientRect(), p=rail.getBoundingClientRect();
+  if(r.left<p.left || r.right>p.right)
+    rail.scrollLeft+=r.left-p.left-(p.width-r.width)/2;
+}
+
+function fit(){
+  const target=$('stage'), image=frames[b];
+  const s=Math.min(target.clientWidth/image.width,target.clientHeight/image.height);
+  $('frame').style.width=Math.floor(image.width*s)+'px';
+  $('frame').style.height=Math.floor(image.height*s)+'px';
+}
+
+function render(){
+  const left=frames[a], right=frames[b];
+  if(current!==right.group){
+    current=right.group;
+    list=groups.get(current);
+    for(const [name,btn] of buttons) pressed(btn,name===current);
+    reveal(buttons.get(current));
+    $('strip').replaceChildren(...list.map(i=>{
+      const btn=document.createElement('button'), img=new Image(), label=document.createElement('span');
+      img.alt='';
+      img.loading='lazy';
+      img.src=frames[i].file;
+      label.textContent=frames[i].title;
+      btn.title=frames[i].title;
+      btn.append(img,label);
+      btn.onclick=event=>{
+        pause();
+        if(event.shiftKey){ a=i; split=true; }
+        else b=i;
+        render();
+      };
+      return btn;
+    }));
+  }
+  $('error').hidden=true;
+  document.body.classList.toggle('single',!split);
+  pressed($('compare'),split);
+  $('a').value=a;
+  $('b').value=b;
+  for(const [id,frame] of [['left',left],['right',right]]){
+    const img=$(id+'Img');
+    if(img.getAttribute('src')!==frame.file) img.src=frame.file;
+    img.alt=frame.title;
+    $(id+'Title').textContent=frame.title;
+  }
+  $('title').textContent=right.title;
+  $('caption').textContent=right.caption;
+  $('original').href=right.file;
+  $('original').textContent='Open original  ·  '+right.width+' × '+right.height+'  ↗';
+  $('counter').textContent=pad(list.indexOf(b)+1)+' / '+pad(list.length);
+  for(const id of ['prev','next','play']) $(id).disabled=list.length<2;
+  for(const [j,btn] of Array.from($('strip').children).entries()){
+    pressed(btn,list[j]===b);
+    btn.classList.toggle('pinned',split && list[j]===a);
+  }
+  fit();
+  reveal($('strip').children[list.indexOf(b)]);
+}
+
+function group(name){
+  pause();
+  const ids=groups.get(name);
+  split=ids.length>1 && !/demo|shot|sequence|preset|diagnostic|tour|replay/i.test(name);
+  a=ids[0];
+  b=split?ids.at(-1):ids[0];
+  $('wipe').value=500;
+  $('wipe').oninput();
+  render();
+}
+
+function pause(){
+  clearInterval(timer);
+  timer=null;
+  $('play').textContent='▶  Play';
+  pressed($('play'),false);
+}
+
+function step(n){
+  b=list[(list.indexOf(b)+n+list.length)%list.length];
+  render();
+}
+
+function play(){
+  if(timer!==null){ pause(); return; }
+  if(list.length<2) return;
+  if(b===list.at(-1)) b=list[0];
+  split=false;
+  render();
+  $('play').textContent='Ⅱ  Pause';
+  pressed($('play'),true);
+  timer=setInterval(()=>{
+    step(1);
+    if(b===list.at(-1)) pause();
+  },parseInt($('speed').value,10)*1000);
+}
+for(const [name,ids] of groups){
+  const button=document.createElement('button');
+  button.textContent=name;
+  button.onclick=()=>group(name);
+  buttons.set(name,button);
+  $('groups').append(button);
+  for(const id of ['a','b']){
+    const opt=document.createElement('optgroup');
+    opt.label=name;
+    for(const i of ids) opt.append(new Option(frames[i].title,i));
+    $(id).append(opt);
+  }
+}
+$('total').textContent=pad(frames.length)+' FRAMES';
+$('wipe').oninput=()=>{
+  const percent=Number($('wipe').value)/10;
+  $('frame').style.setProperty('--wipe',percent+'%');
+  $('leftTitle').parentElement.hidden=percent<13;
+  $('rightTitle').parentElement.hidden=percent>87;
+};
+$('a').onchange=()=>{ pause(); a=Number($('a').value); render(); };
+$('b').onchange=()=>{ pause(); b=Number($('b').value); render(); };
+$('compare').onclick=()=>{
+  pause();
+  split=!split;
+  if(split && a===b) a=(b+frames.length-1)%frames.length;
+  render();
+};
+$('swap').onclick=()=>{ pause(); [a,b]=[b,a]; render(); };
+$('prev').onclick=()=>{ pause(); step(-1); };
+$('next').onclick=()=>{ pause(); step(1); };
+$('speed').onchange=()=>{ if(timer!==null){ pause(); play(); } };
+$('play').onclick=play;
+$('fullscreen').onclick=async()=>{
+  if(document.fullscreenElement) await document.exitFullscreen();
+  else await $('stage').requestFullscreen();
+};
+for(const id of ['leftImg','rightImg']) $(id).onerror=()=>$('error').hidden=false;
+document.addEventListener('keydown',e=>{
+  if(e.ctrlKey||e.altKey||e.metaKey||e.target.tagName==='SELECT') return;
+  if(e.target===$('wipe') && e.key.startsWith('Arrow')) return;
+  const key=e.key.toLowerCase();
+  if(key==='x'&&!split) return;
+  const id={arrowleft:'prev',arrowright:'next',' ':'play',f:'fullscreen',c:'compare',x:'swap'}[key];
+  if(id){ e.preventDefault(); $(id).click(); }
+});
+new ResizeObserver(fit).observe($('stage'));
+group(groups.keys().next().value);
+</script>
+</body>
+</html>

@@ -493,7 +493,9 @@ namespace editor {
         ImGui::DockBuilderDockWindow("Picker", bottom);
         ImGui::DockBuilderDockWindow("Details", rightBottom);
         ImGui::DockBuilderDockWindow("Statistics", rightBottom);
-        if (kProceduralEditor) ImGui::DockBuilderDockWindow("Geometry Cache", bottom);
+        // Preserve the viewport toolbar on a fresh layout. A floating cache
+        // window would cover both the spline and collision controls on CUDA.
+        ImGui::DockBuilderDockWindow("Geometry Cache", bottom);
         ImGui::DockBuilderDockWindow("Content Browser", bottom);
         ImGui::DockBuilderDockWindow("Console", bottom);
         ImGui::DockBuilderDockWindow("Performance Profiler", bottom);

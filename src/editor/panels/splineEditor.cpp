@@ -519,7 +519,12 @@ void SplineEditor::overlay(FXMMATRIX viewProjection, ImVec2 topLeft, ImVec2 exte
                     const float w = project(matrix,position,at);
                     if (!w || !project(matrix,part==Part::Tangent ? frame.center : center,from)) return;
                     auto axis = delta(at,from);
-                    if (dot(axis,axis)<625.f) {
+                    // Keep the handle reachable when the projected profile
+                    // crosses the toolbar, the status hint or the image edge.
+                    if (dot(axis,axis)<625.f || at.y<origin.y+88 || at.y>origin.y+size.y-46 ||
+                        at.x<origin.x+12 || at.x>origin.x+size.x-28) {
+                        if (from.y+fallback.y<origin.y+88) fallback.y=std::abs(fallback.y);
+                        if (from.x+fallback.x>origin.x+size.x-28) fallback.x=-std::abs(fallback.x);
                         axis = fallback;
                         at = {from.x+axis.x,from.y+axis.y};
                     }

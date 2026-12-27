@@ -20,6 +20,7 @@
 #include <DirectXMath.h>
 #include <entt/entt.hpp>
 #include <imgui.h>
+#include "editor/input/strokeReplay.h"
 #include <memory>
 #include <vector>
 
@@ -33,6 +34,10 @@ namespace editor {
         void destroy() override;
 
         void beginFrame() override;
+        void replayStroke(ImVec2 point, StrokeReplay events) {
+            replayMouse(point, events.down());
+            strokeReplay=events;
+        }
         void replayShortcuts(ImVec2 point, uint64_t frame) {
             replayMouse(point, false);
             shortcutFrame = int(frame);
@@ -163,6 +168,7 @@ namespace editor {
         std::string capturePath;
         int shortcutFrame = -1;
         ImVec2 replayPoint{};
+        StrokeReplay strokeReplay;
         bool replay=false, replayDown=false, replayClay=false, replayInvert=false;
     };
 }

@@ -175,6 +175,10 @@ namespace {
                 options.sculptStart=static_cast<uint32_t>(tick);
                 continue;
             }
+            if (wcscmp(argv[i], L"--exercise-stroke") == 0 && i+1 < argc) {
+                options.strokeReplay=narrow(argv[++i]);
+                continue;
+            }
             if (wcscmp(argv[i], L"--exercise-clay") == 0) {
                 if (i+2>=argc) throw std::invalid_argument("Expected alpha index and radius");
                 wchar_t* end=nullptr;
@@ -377,6 +381,12 @@ namespace {
 
         if (options.exitAfterFrame > 0) options.headless = true;
         if (options.exerciseShortcuts) options.exitAfterFrame = 130;
+        if (!options.strokeReplay.empty()) {
+            if (options.sculptStart<30 || options.clayAlpha<0 || !options.headlessCameraSet)
+                throw std::invalid_argument("Stroke replay requires --exercise-clay, a camera and start >=30");
+            options.showSculpt=false;
+            if (options.strokeReplay=="docked") options.headless=false;
+        }
 
         return options;
     }

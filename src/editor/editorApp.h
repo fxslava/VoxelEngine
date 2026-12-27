@@ -43,6 +43,7 @@ namespace editor {
         int clayAlpha = -1;
         float clayRadius = 0;
         bool clayCut = false;
+        std::string strokeReplay;
         bool sculptTravel = false;
         bool stationarySculpt = false;
         uint32_t sculptStart = 55;

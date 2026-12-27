@@ -135,7 +135,13 @@ struct Brush {
     const TerrainDab& dab;
     double sign;
     double pitch;
-    int apply(double x,double y,double z,int before,int smooth,float* residual) const {
+    static int accumulate(int before,double amount,float& residual) {
+        const double offset=std::clamp(residual+amount,-double(before),255.-before);
+        const int shift=int(std::floor(offset+.5));
+        residual=float(offset-shift);
+        return before+shift;
+    }
+    int apply(double x,double y,double z,int before,double smooth,float* residual) const {
         const auto dx=x-dab.center.x,dy=y-dab.center.y,dz=z-dab.center.z;
         const double r=dab.radius;
         const auto& p=dab.projection;
@@ -149,10 +155,7 @@ struct Brush {
             const double field=(std::min)(1.,(1.-squared/(r*r))/(std::max)(1.e-6,1.-double(dab.hardness)*dab.hardness));
             const double weight=std::pow(field,std::clamp(double(dab.falloff),.01,16.));
             const double amount=sign*127.*std::abs(dab.strength)*weight*alphaWeight(p,dx,dy,dz,r,false);
-            const double offset=std::clamp(*residual+amount,-double(before),255.-before);
-            const int shift=int(std::floor(offset+.5));
-            *residual=float(offset-shift);
-            return before+shift;
+            return accumulate(before,amount,*residual);
         }
         const double t=(dab.square && !p.ellipsoid ? (std::max)({std::abs(dx),std::abs(dy),std::abs(dz)}) :
             std::sqrt(squared))/r;
@@ -167,7 +170,7 @@ struct Brush {
         w*=alphaWeight(p,dx,dy,dz,r,false);
         double target=before;
         switch(dab.tool) {
-        case TerrainTool::Smooth: target+=sign*(smooth-before); break;
+        case TerrainTool::Smooth: return accumulate(before,sign*(smooth-before)*w,*residual);
         case TerrainTool::Flatten: target+=sign*(terrainHeight(dab.reference,float(y),float(pitch))-before); break;
         case TerrainTool::Inflate:
         case TerrainTool::Deflate:
@@ -267,11 +270,11 @@ TerrainRay raycastTerrain(const VoxelEditGrid& grid,const TerrainSampler& sample
     return TerrainRay::Miss;
 }
 
-// Only the fractional part of a Clay update lives here, never a copy of
+// Only fractional Clay and Smooth offsets live here, never a copy of
 // the geometry. Eight hot pages share the existing private sampling budget.
 // Spill colder pages like the smooth frontier. A failed seek/read/write
 // aborts the transaction instead of losing the sub-byte part of a stroke.
-struct ClayCarry {
+struct BrushCarry {
     using Error=std::array<float,N>;
     static constexpr size_t capacity=8*sizeof(Error);
     using Key=std::pair<uint64_t,Coord>;
@@ -286,7 +289,7 @@ struct ClayCarry {
     std::unique_ptr<FILE,decltype(&std::fclose)> file{nullptr,std::fclose};
 
     static float* acquire(Tx& tx,uint64_t layer,Coord c) {
-        if(!tx.carry) tx.carry=std::make_shared<ClayCarry>();
+        if(!tx.carry) tx.carry=std::make_shared<BrushCarry>();
         return tx.carry->load({layer,c});
     }
     float* load(Key key) {
@@ -391,11 +394,11 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
                     return fail("Cannot resolve smoothing halo");
             }
             float* residual=nullptr;
-            if(dab.tool==TerrainTool::ClayBuild) {
-                residual=ClayCarry::acquire(tx,stroke.layer,c);
-                if(!residual) return fail("Cannot stage Clay Build precision. Reduce radius or stroke length");
+            if(dab.tool==TerrainTool::ClayBuild || smooth) {
+                residual=BrushCarry::acquire(tx,stroke.layer,c);
+                if(!residual) return fail("Cannot stage fractional brush changes. Reduce radius or stroke length");
                 progress.scratchPeak=(std::max)(progress.scratchPeak,
-                    uint64_t(8*sizeof(Samples::Slot)+sizeof(*area)+5*N+ClayCarry::capacity));
+                    uint64_t(8*sizeof(Samples::Slot)+sizeof(*area)+5*N+BrushCarry::capacity));
             }
             if(stroke.dispatch) {
                 TerrainPoint first{float(origin[0]+pitch*32*x),float(origin[1]+pitch*32*y),
@@ -407,7 +410,7 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
 
                 const Coord local{j%32,j/1024,(j/32)%32};
                 const int before=(*area)[0][j];
-                int filtered=before;
+                double filtered=before;
                 if(smooth) {
                     int sum=2*before;
                     constexpr int stride[]={1,1024,32};
@@ -418,7 +421,7 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
                         else if(c[axis]+step<0 || c[axis]+step>=count[axis]) sum+=before;
                         else sum+=(*area)[f+1][j-31*step*stride[axis]];
                     }
-                    filtered=(sum+4)/8;
+                    filtered=sum/8.;
                 }
                 (*output)[j]=uint8_t(brush.apply(origin[0]+pitch*(32*x+local[0]),origin[1]+pitch*(32*y+local[1]),
                                                 origin[2]+pitch*(32*z+local[2]),before,filtered,residual?residual+j:nullptr));

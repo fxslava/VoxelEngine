@@ -34,7 +34,7 @@ struct TerrainStats {
 struct TerrainBounds {
     std::array<double,3> low, high;
 };
-struct ClayCarry;
+struct BrushCarry;
 class TerrainStore {
 public:
     TerrainStore();
@@ -76,8 +76,8 @@ public:
         bool commit();
     private:
         friend class TerrainStore;
-        friend struct ClayCarry;
-        std::shared_ptr<ClayCarry> carry; // private rounding error, never journaled or published
+        friend struct BrushCarry;
+        std::shared_ptr<BrushCarry> carry; // private rounding error, never journaled or published
         struct State;
         std::unique_ptr<State> s;
         Transaction();

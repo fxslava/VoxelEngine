@@ -672,6 +672,7 @@ namespace editor {
             if (!path.empty()) {
                 try {
                     material::validateField(path);
+                    material::unresolved = false;
                     s.field = std::filesystem::absolute(path).string();
                     ++s.source;
                     changed = true;
@@ -681,6 +682,7 @@ namespace editor {
         ImGui::SameLine();
         if (ImGui::Button("Use crystal")) {
             s.field.clear();
+            material::unresolved = false;
             ++s.source;
             changed = true;
         }
@@ -707,8 +709,9 @@ namespace editor {
             ImGui::TextDisabled("Active payload %.2f MiB", float(s.active)/1024.f);
         }
         if (changed) {
+            if (scene) scene->markDirty();
             material::authored = true;
-            material::message = "Unsaved recipe";
+            if (!material::unresolved) material::message = "Unsaved recipe";
         }
         ImGui::Separator();
         ImGui::BeginDisabled(!scene || scene->fileBusy() || scene->currentPath().empty());
@@ -730,7 +733,6 @@ namespace editor {
 
         scene->clear();
         if (!scene->diagnostic().empty()) return;
-        material::load({});
 
         if (undo) undo->clear();
 

@@ -43,6 +43,36 @@ foreach($name in 'Portable','DX12'){
             $receipt.sha256[$file]=(Get-FileHash "$pkg/$file").Hash
         }
     }
+    # Save As can embed a path relative to the author's working directory.
+    # Rebase only staged copies and account for both documents in the receipt.
+    foreach ($stem in 'MountainVirtual','Section') {
+        $scenePath="$scenes/$stem.scene"
+        if (!(Test-Path -LiteralPath $scenePath)) { continue }
+        $sceneDoc=[System.Text.Json.Nodes.JsonNode]::Parse([IO.File]::ReadAllText($scenePath))
+        $recipe=$sceneDoc['virtualMaterial']
+        $source=if ($stem -eq 'Section') { $Section } else { $Mountain }
+        $sidecar=[IO.Path]::ChangeExtension((Resolve-Path -LiteralPath $source).Path,'w6.json')
+        if (Test-Path -LiteralPath $sidecar) {
+            $saved=[System.Text.Json.Nodes.JsonNode]::Parse([IO.File]::ReadAllText($sidecar))
+            if ($null -eq $recipe -or ($saved['overrideSnapshot'] -and
+                    [string]$saved['overrideSnapshot'] -ceq [string]$sceneDoc['voxelSnapshot']['id'])) {
+                [void]$saved.Remove('overrideSnapshot')
+                $recipe=$saved
+                if ($null -ne $sceneDoc['virtualMaterial']) { $sceneDoc['virtualMaterial']=$recipe }
+            }
+        }
+        if ($null -eq $recipe) { continue } # Legacy geometry-only sample uses the package default.
+        if ([string]$recipe['field']) {
+            $recipe['field']=[System.Text.Json.Nodes.JsonValue]::Create('Mountain.w6f')
+        }
+        if ($null -ne $sceneDoc['virtualMaterial']) {
+            [IO.File]::WriteAllText($scenePath,$sceneDoc.ToJsonString())
+        }
+        [IO.File]::WriteAllText("$scenes/$stem.w6.json",$recipe.ToJsonString())
+        foreach ($file in "assets/scenes/$stem.scene","assets/scenes/$stem.w6.json") {
+            $receipt.sha256[$file]=(Get-FileHash "$pkg/$file").Hash
+        }
+    }
     $receipt['wave']=6
     $receipt | ConvertTo-Json -Depth 6 | Set-Content "$pkg/config/wave6.json"
     Move-Item -LiteralPath "$pkg/config/wave4.json" -Destination "$root/$name-build-inputs.json"

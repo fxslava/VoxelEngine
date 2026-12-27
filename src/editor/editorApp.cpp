@@ -155,18 +155,10 @@ namespace editor {
         scene.setLayerLoadHook([this](entt::registry& r, const std::filesystem::path& dir) {
             return voxelWorld.stageVoxelLayers(r,dir);
         });
-#endif
-        scene.setPostLoadHook([this](entt::registry& r, const std::string& path) {
-#ifndef VOXEL_DX12_ONLY
+        scene.setPostLoadHook([this](entt::registry& r, const std::string&) {
             voxelWorld.publishVoxelLayers(r);
-#else
-            (void)r;
+        });
 #endif
-            material::load(path);
-        });
-        scene.setPostSaveHook([](entt::registry&, const std::string& path) {
-            if (material::authored || wave6::settings.enabled) material::save(path);
-        });
 
         bootProgress.setStatus("Setting up the editor");
         editorUI.initialize(&context, &scene, &undoHistory,

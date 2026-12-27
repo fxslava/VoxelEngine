@@ -3,6 +3,7 @@
 
 #include <DirectXMath.h>
 #include <entt/entt.hpp>
+#include <nlohmann/json.hpp>
 #include <atomic>
 #include <filesystem>
 #include <functional>
@@ -124,10 +125,6 @@ namespace editor {
             preSave = std::move(hook);
         }
 
-        void setPostSaveHook(std::function<void(entt::registry&, const std::string&)> hook) {
-            postSave = std::move(hook);
-        }
-
         void setPostLoadHook(std::function<void(entt::registry&, const std::string&)> hook) {
             postLoad = std::move(hook);
         }
@@ -169,6 +166,9 @@ namespace editor {
             std::string path;
             std::string error;
             std::unique_ptr<entt::registry> loaded;
+            nlohmann::json recipe = nullptr;
+            std::string snapshot;
+            std::string warning;
         };
         static FileResult readProcedural(const std::string& path, const LoadLayers& layers,
                                          const std::atomic<bool>& cancel);
@@ -196,7 +196,6 @@ namespace editor {
 
         std::string scenePath;
 
-        std::function<void(entt::registry&, const std::string&)> postSave;
         std::function<void(entt::registry&, const std::string&)> postLoad;
         std::string snapshot;
 

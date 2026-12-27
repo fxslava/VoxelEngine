@@ -1,4 +1,5 @@
 #include "editor/editorScene.h"
+#include "editor/materialRecipe.h"
 #include "editor/sceneEdits.h"
 
 #include "compute/svo/csgTree.h"
@@ -469,6 +470,7 @@ namespace editor {
 
         selected = entt::null;
         scenePath.clear();
+        material::load({});
         dirty = false;
     }
 
@@ -637,7 +639,7 @@ namespace editor {
             return names;
         }
 
-        bool writeScene(const fs::path& path, const std::string& text, const SceneEdits& edits,
+        bool writeScene(const fs::path& path, const std::string& text, const Json& recipe, const SceneEdits& edits,
                         uint64_t revision, uint64_t terrainRevision, const EditorScene::LayerWriter& writer,
                         std::vector<std::string> names, const std::atomic<bool>& cancel) {
             if (path.empty() || cancel.load()) return false;
@@ -648,6 +650,7 @@ namespace editor {
             if (!edits && fs::exists(layerRoot(path) / "edits.vxd")) return false;
 
             Json document = Json::parse(text);
+            if (!recipe.is_null()) document["virtualMaterial"] = recipe;
             const auto id = core::uuidToString(core::makeUUID());
             SceneTransaction stage;
             stage.directory = layerRoot(path) / id;
@@ -764,7 +767,8 @@ namespace editor {
         if (!layers && !layerNames(*candidate).empty())
             return {path, "No voxel layer reader is available.", nullptr};
 #endif
-        return {path, {}, std::move(candidate)};
+        return {path, {}, std::move(candidate), document.value("virtualMaterial", Json()),
+                document.contains("voxelSnapshot") ? document.at("voxelSnapshot").at("id").get<std::string>() : ""};
     }
 
     void EditorScene::beginOpen(const std::string& path) {
@@ -813,15 +817,30 @@ namespace editor {
                 message = "Cannot snapshot the required voxel layers.";
                 return;
             }
+            // Snapshot material and geometry together, including Save As over a
+            // previously materialized scene. Explicitly disable its stale recipe.
+            Json recipe;
+            if (material::authored || material::unresolved || wave6::settings.enabled ||
+                fs::exists(material::sidecar(path)))
+                recipe = material::capture(path);
             auto text = core::SceneSerializer::toJson(world, fs::path(path).stem().string());
             cancelFile = std::make_shared<std::atomic<bool>>(false);
             fileTask = std::async(std::launch::async, [path, text = std::move(text), edits,
-                revision = edits ? edits->generation() : 0,
+                recipe = std::move(recipe), revision = edits ? edits->generation() : 0,
                 terrainRevision = edits ? edits->terrain().generation() : 0, writer = std::move(writer), names = std::move(names),
                 cancel = cancelFile] {
                 FileResult result{path, {}, nullptr};
-                if (!writeScene(path, text, edits, revision, terrainRevision, writer, names, *cancel))
+                if (!writeScene(path, text, recipe, edits, revision, terrainRevision, writer, names, *cancel)) {
                     result.error = cancel->load() ? "Save cancelled." : "Could not commit " + path;
+                } else if (!recipe.is_null()) {
+                    // Older editors need this mirror. The committed scene already
+                    // contains the full recipe even if the mirror is unwritable.
+                    try { material::writeSidecar(path, recipe); }
+                    catch (const std::exception& e) {
+                        result.warning = std::string("Scene saved. Legacy material sidecar failed. ") + e.what();
+                        LOG_WARN("[Materials] {} {}", path, result.warning);
+                    }
+                }
                 return result;
             });
         } catch (const std::exception& e) { message = e.what(); }
@@ -847,6 +866,7 @@ namespace editor {
             world = std::move(*result.loaded);
             try {
                 finishLoad(result.path);
+                material::load(result.path, result.recipe, result.snapshot);
             } catch (...) {
                 world = std::move(previous);
                 selected = priorSelection;
@@ -859,7 +879,8 @@ namespace editor {
         }
         scenePath = result.path;
         dirty = fileSerial != editSerial || fileGeneration != (edits ? edits->contentGeneration() : 0);
-        if (postSave) postSave(world, result.path);
+        if (!result.warning.empty()) material::message = std::move(result.warning);
+        else if (!dirty && material::authored) material::message = "Recipe saved";
         return false;
     }
 
@@ -877,7 +898,10 @@ namespace editor {
 
     void EditorScene::finishFileTask() {
         if (!fileBusy()) return;
-        try { fileTask.get(); }
+        try {
+            auto result = fileTask.get();
+            if (!result.error.empty()) message = std::move(result.error);
+        }
         catch (const std::exception& e) { message = e.what(); }
     }
 

@@ -24,6 +24,7 @@ REASONS = {
 ADDS = {'add': 'mesh', 'densityAdd': 'density'}
 EVICTS = {'evict': 'mesh', 'densityEvict': 'density'}
 FILLS = {'densityUpload', 'densityCopy', 'densityCompose'}
+PHYSICAL = 'physicalMapping meshRelocate meshBind meshClear fillOwners bakeSubmitted compactBytes'.split()
 METRICS = (
     'add evict densityAdd densityEvict refresh publish meshReload densityReload '
     'meshRepeat densityFill densityRepeat turnover drawCount drawDelta lodDelta '
@@ -31,7 +32,7 @@ METRICS = (
     'densityDenied densityRefused cascadeInvalid providerMissing meshEmpty '
     'densityCold densityReplacement meshCold meshReplacement meshGovernor '
     'feedbackDeferred feedbackConsumed materialReserve materialEvict materialPinned materialReset'
-).split()
+).split() + PHYSICAL
 
 
 def distribution(histogram):
@@ -125,6 +126,12 @@ def analyze(folder):
                 continue
             frame = len(frames) + 1
             key = (lod, x, y, z)
+            if event in ('fillComposed', 'fillEdit', 'fillWindow', 'fillDecoded'):
+                counts['fillOwners'] += 1
+            if event in ('bakeRefresh', 'bakeAdd'):
+                counts['bakeSubmitted'] += 1
+            if event == 'cudaKernelD2D' and slot == '2':
+                counts['compactBytes'] += int(revision)
             if event == 'coverage':
                 counts['requested'], counts['holes'] = int(slot), int(revision)
             elif event in ('meshHead', 'meshLoad', 'densityLoad', 'meshDemand'):
@@ -193,6 +200,30 @@ def analyze(folder):
     backend = backend.group(1) if backend else 'unknown'
     totals = summary(frames, detailed, backend)
     tail = summary(frames[-1000:], detailed, backend) if stationary else None
+    if not events['physicalMapping'] and not events['cudaH2D']:
+        for metric in PHYSICAL:
+            totals[metric] = None
+            if tail:
+                tail[metric] = None
+    samples = folder / 'raster.csv'
+    if samples.exists():
+        with samples.open(newline='') as stream:
+            for sample in csv.DictReader(stream):
+                # CSV frame zero is the first presented view. The deferred
+                # ring can leave missing samples at cuts and shutdown.
+                row = frames[int(sample['frame'])]
+                row['rasterAdjacent'] = max(-1, int(sample['adjacentChanged']))
+                if sample['sameView'] == '1':
+                    row['rasterFixed'] = int(sample['changed'])
+                row['finePixels'] = int(sample['lod0'])
+    for metric in ('rasterAdjacent', 'rasterFixed', 'finePixels'):
+        for row in frames:
+            if row.get(metric, -1) < 0:
+                row[metric] = None
+        for result, interval in ((totals, frames), (tail, frames[-1000:])):
+            if result:
+                values = [row[metric] for row in interval if row[metric] is not None]
+                result[metric] = sum(values) if values else None
     for metric in METRICS:
         if totals[metric] is None:
             for row in frames:
@@ -262,6 +293,10 @@ Separate density columns apply to CUDA. Turnover counts recorded additions plus 
 Compare within one backend. A dash means unavailable. A reload follows an observed eviction of the same virtual key.
 Draw Δ counts set entries and exits from the preceding frame. LOD Δ counts frames with a changed selected-level histogram.
 These selections precede final GPU visibility and differ in how they treat empty pages.</p>
+<p>Rendered LOD compares depth-tested terrain at the same pixel. Adjacent frames include jitter and camera motion.
+Fixed views match projection phase and camera. Background transitions are excluded. Gaps indicate missing or
+incomparable samples. Mesh offset changes exclude unchanged offsets on a buffer swap.
+Compaction payload measures logical copy bytes requested by CUDA kernels.</p>
 <p>Repeat counts compare consecutive logged revisions for one key. Density copy, upload and composition use the reported
 consumer revision or default stamp. Matching stamps flag suspected repeated work without establishing identical bytes.
 DX12 reservations do not establish geometry generation. Material events distinguish surface, solid and decoded pages when tracing is enabled.
@@ -278,7 +313,11 @@ const runs=JSON.parse(document.getElementById('payload').textContent), names=Obj
 const colors=['#5ee1c2','#ffb46d','#82adff','#ef8eba','#d6d86e','#b8a1ff','#5ccce5','#fa8b7b'];
 const metrics={turnover:'Cache turnover',meshReload:'Mesh reloads',densityReload:'Density reloads',
  add:'Mesh adds',evict:'Mesh evictions',densityAdd:'Density grants',densityEvict:'Density evictions',
- densityFill:'Density fills',densityRepeat:'Repeated density fills',meshRepeat:'Repeated mesh stamps',
+ rasterFixed:'Rendered LOD changes · fixed view, matched phase (pixels)',rasterAdjacent:'Rendered LOD changes · adjacent (pixels)',
+ finePixels:'Rendered L0 pixels',physicalMapping:'Physical table changes',meshRelocate:'Mesh offset changes',
+ meshBind:'Mesh slice bindings',meshClear:'Mesh slice clears',fillOwners:'Density owner fills',
+ bakeSubmitted:'Submitted geometry bakes',compactBytes:'Compaction payload (bytes)',
+ densityFill:'Density consumer fills',densityRepeat:'Repeated density fills',meshRepeat:'Repeated mesh stamps',
  refresh:'Refresh requests issued',publish:'Refresh publications',meshEmpty:'Measured empty',
  drawCount:'Selected draw keys',drawDelta:'Draw set changes',requested:'Requested leaves',holes:'Coverage holes',
  coldWithFree:'Cold retirements with free slots',stagingPending:'Pending staging',scratchDenied:'Scratch denials',

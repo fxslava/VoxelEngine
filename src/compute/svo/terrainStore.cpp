@@ -250,6 +250,7 @@ bool apply(Index& index, Delta& delta, Location l, uint64_t seq) {
 struct TerrainStore::PreviewFrame {
     std::shared_ptr<const Index> index;
     std::shared_ptr<const uint64_t> stroke;
+    SpatialInterest interest;
 };
 
 struct TerrainStore::Impl {
@@ -446,6 +447,10 @@ bool TerrainStore::previewFocus(VoxelChunkKey& out) const {
     if(!m->focusView || m->view!=m->focusView) return false;
     out=m->focus;
     return true;
+}
+SpatialInterest TerrainStore::previewInterest() const {
+    std::lock_guard lock(m->mutex);
+    return m->preview ? m->preview->interest : SpatialInterest{};
 }
 bool TerrainStore::invalidateWorld(const TerrainBounds& bounds) {
     std::unique_lock write(m->writer,std::try_to_lock);
@@ -783,7 +788,18 @@ bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBound
             }
             return true;
         };
+        SpatialInterest interest;
         if(p.interactive) {
+            // Quantized no-ops still stamp their support, but cannot
+            // create a surface and should not start new refinement.
+            if(samples && !p.touched.empty()) {
+                const double origin[]={g.originX,g.originY,g.originZ};
+                interest.revision=revision;
+                for(int i=0;i<3;++i) {
+                    interest.low[i]=(samples->low[i]-origin[i])/g.pitch;
+                    interest.high[i]=(samples->high[i]-origin[i])/g.pitch;
+                }
+            }
             for(auto i:p.touched) if(!markChange(p.delta[i])) return false;
             p.touched.clear();
         } else for(size_t i=p.published;i<p.delta.size();++i) {
@@ -793,7 +809,7 @@ bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBound
         std::shared_ptr<const PreviewFrame> frame;
         if(p.interactive) {
             if(!p.stroke) p.stroke=std::make_shared<const uint64_t>(revision);
-            frame=std::make_shared<PreviewFrame>(PreviewFrame{snapshot,p.stroke});
+            frame=std::make_shared<PreviewFrame>(PreviewFrame{snapshot,p.stroke,interest});
         }
         p.rollback=std::move(restore);
         p.published=p.delta.size();

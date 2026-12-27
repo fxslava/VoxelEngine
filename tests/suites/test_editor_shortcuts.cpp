@@ -60,6 +60,31 @@ TEST_F(Shortcuts, ClayBuildUsesSculptOnlyOverrides) {
     }
 }
 
+TEST_F(Shortcuts, ModelSelectionYieldsToNavigationSculptAndPicker) {
+    c.sculpt=false;
+    press(ImGuiKey_MouseLeft);
+    EXPECT_TRUE(keys.consume(A::SelectObject));
+    press(ctrl|ImGuiKey_MouseLeft);
+    EXPECT_TRUE(keys.consume(A::ToggleObject));
+    press(shift|ImGuiKey_MouseLeft);
+    EXPECT_TRUE(keys.consume(A::CycleObject));
+    c.navigating=true;
+    press(ImGuiKey_MouseLeft);
+    EXPECT_FALSE(keys.consume(A::SelectObject));
+    c.navigating=false;
+    c.picking=true;
+    c.tool="Picker";
+    press(ImGuiKey_MouseLeft);
+    EXPECT_TRUE(keys.consume(A::Pick));
+    EXPECT_FALSE(keys.consume(A::SelectObject));
+    c.picking=false;
+    c.tool.clear();
+    c.sculpt=true;
+    press(shift|ImGuiKey_MouseLeft);
+    EXPECT_TRUE(keys.active(A::TemporarySmooth));
+    EXPECT_FALSE(keys.consume(A::CycleObject));
+}
+
 TEST_F(Shortcuts, CompleteRegistryAndUnambiguousDefaults) {
     std::set<std::string> ids;
     std::set<A> actions;

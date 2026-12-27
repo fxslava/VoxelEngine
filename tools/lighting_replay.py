@@ -92,7 +92,10 @@ def chamber():
         light(684, 'Restored indirect', 6),
         light(685, 'Restored direct', 3),
         light(686, 'Restored shadow', 4),
-        light(687, 'Restored')
+        light(687, 'Restored'),
+        light(755, 'Restore bounce 160', 6),
+        light(835, 'Restore bounce 240', 6),
+        light(836, 'Settled')
     ]
 
 

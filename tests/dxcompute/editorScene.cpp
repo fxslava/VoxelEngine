@@ -1,6 +1,7 @@
 #include "dxcompute/density.h"
 #include "compute/svo/terrainAuthoring.h"
 #include "editor/editorScene.h"
+#include "editor/materialRecipe.h"
 #include "editor/sceneEdits.h"
 #include "scene/sceneSerializer.h"
 #include "scene/transform.h"
@@ -40,6 +41,125 @@ namespace {
             return false;
         }
     };
+
+    class MaterialPersistence : public ProceduralEditor {
+    protected:
+        const std::filesystem::path root = path + ".material-tests";
+        const std::string original = (root / "MountainVirtual.scene").string();
+        const std::string copy = (root / "edited" / "MountainCaves.scene").string();
+        const std::filesystem::path field = root / "Mountain.w6f";
+        bool ownsRoot = false;
+
+        void SetUp() override {
+            ownsRoot = std::filesystem::create_directory(root);
+            ASSERT_TRUE(ownsRoot);
+            ASSERT_TRUE(std::filesystem::create_directory(root / "edited"));
+            std::ofstream(field, std::ios::binary) << "W6F1";
+            std::filesystem::resize_file(field, 1405220);
+            scene.clear();
+            ASSERT_TRUE(scene.saveToFile(original)) << scene.diagnostic();
+            std::ofstream(editor::material::sidecar(original))
+                << R"({"version":1,"field":"Mountain.w6f","enabled":true,"seed":21,"components":256,"lod":6,"gain":1.5,"view":2})";
+            ASSERT_TRUE(scene.loadFromFile(original)) << scene.diagnostic();
+            ASSERT_TRUE(wave6::settings.enabled);
+        }
+
+        void TearDown() override {
+            ProceduralEditor::TearDown();
+            editor::material::load({});
+            if (ownsRoot) std::filesystem::remove_all(root);
+        }
+    };
+
+    TEST_F(MaterialPersistence, SaveAsThenShutdownCapturesRecipeWithVoxelGeneration) {
+        namespace fs = std::filesystem;
+        using namespace editor::material;
+        auto& current = wave6::settings;
+        ASSERT_TRUE(fs::equivalent(current.field, field));
+        std::array<uint8_t, compute::svo::VoxelDataProvider::pageBytes> bytes{};
+        bytes.fill(37);
+        ASSERT_TRUE(editor::editsOf(scene.registry())->commit({}, bytes.data()));
+        scene.beginSave(copy);
+        ASSERT_TRUE(scene.fileBusy()) << scene.diagnostic();
+        current.seed = 999;
+        current.enabled = false;
+        scene.finishFileTask(); // No UI poll or post-save callback at shutdown.
+        ASSERT_TRUE(scene.diagnostic().empty()) << scene.diagnostic();
+        const auto doc = nlohmann::json::parse(std::ifstream(copy));
+        EXPECT_EQ(doc.at("virtualMaterial").at("field"), "../Mountain.w6f");
+        EXPECT_EQ(doc.at("virtualMaterial"), nlohmann::json::parse(std::ifstream(sidecar(copy))));
+        ASSERT_TRUE(fs::remove(sidecar(copy)));
+        const auto priorScene = current.scene, priorSource = current.source;
+        current.decode = false;
+        ASSERT_TRUE(scene.loadFromFile(copy)) << scene.diagnostic();
+        EXPECT_TRUE(current.enabled);
+        EXPECT_TRUE(current.decode);
+        EXPECT_GT(current.source, priorSource);
+        EXPECT_GT(current.scene, priorScene);
+        EXPECT_TRUE(fs::equivalent(current.field, field));
+        EXPECT_EQ(current.seed, 21);
+        EXPECT_EQ(current.components, 256);
+        EXPECT_EQ(current.lod, 6);
+        EXPECT_EQ(current.view, 2);
+        EXPECT_FLOAT_EQ(current.gain, 1.5f);
+        bytes.fill(0);
+        ASSERT_EQ(editor::editsOf(scene.registry())->readBlocking({}, bytes.data()), compute::svo::VoxelRead::Ready);
+        EXPECT_EQ(bytes.front(), 37);
+    }
+
+    TEST_F(MaterialPersistence, SaveRespectsExplicitRecipeAndIgnoresStaleOverride) {
+        using namespace editor::material;
+        auto& current = wave6::settings;
+        ASSERT_TRUE(scene.saveToFile(original)) << scene.diagnostic();
+        current.seed = 77;
+        ASSERT_TRUE(save(original)) << message;
+        const auto previous = nlohmann::json::parse(std::ifstream(sidecar(original)));
+        ASSERT_TRUE(scene.loadFromFile(original));
+        EXPECT_EQ(current.seed, 77);
+        current.seed = 88;
+        current.enabled = false;
+        ASSERT_TRUE(scene.saveToFile(original)) << scene.diagnostic();
+        std::ofstream(sidecar(original)) << previous;
+        ASSERT_TRUE(scene.loadFromFile(original));
+        EXPECT_FALSE(current.enabled);
+        EXPECT_EQ(current.seed, 88);
+        EXPECT_TRUE(std::filesystem::equivalent(current.field, field));
+        scene.clear();
+        ASSERT_TRUE(scene.saveToFile(original)) << scene.diagnostic();
+        ASSERT_TRUE(scene.loadFromFile(original));
+        EXPECT_FALSE(current.enabled);
+        EXPECT_TRUE(current.field.empty());
+    }
+
+    TEST_F(MaterialPersistence, BlockedLegacyMirrorStillLoadsEmbeddedRecipe) {
+        using namespace editor::material;
+        auto pending = sidecar(original);
+        pending += ".saving";
+        std::ofstream(pending) << "pending";
+        wave6::settings.seed = 123;
+        ASSERT_TRUE(scene.saveToFile(original)) << scene.diagnostic();
+        EXPECT_NE(message.find("sidecar failed"), std::string::npos);
+        EXPECT_EQ(std::filesystem::file_size(pending), 7u);
+        EXPECT_EQ(nlohmann::json::parse(std::ifstream(sidecar(original))).at("seed"), 21);
+        wave6::settings.seed = 0;
+        ASSERT_TRUE(scene.loadFromFile(original)) << scene.diagnostic();
+        EXPECT_TRUE(wave6::settings.enabled);
+        EXPECT_EQ(wave6::settings.seed, 123);
+        EXPECT_TRUE(std::filesystem::equivalent(wave6::settings.field, field));
+    }
+
+    TEST_F(MaterialPersistence, MissingFieldPreservesPreviouslyCommittedRecipe) {
+        using namespace editor::material;
+        ASSERT_TRUE(scene.saveToFile(original)) << scene.diagnostic();
+        const auto previous = nlohmann::json::parse(std::ifstream(original));
+        ASSERT_TRUE(std::filesystem::remove(field));
+        EXPECT_FALSE(scene.saveToFile(original));
+        ASSERT_TRUE(scene.loadFromFile(original));
+        EXPECT_FALSE(wave6::settings.enabled);
+        EXPECT_TRUE(unresolved);
+        EXPECT_FALSE(scene.saveToFile(original));
+        EXPECT_EQ(previous, nlohmann::json::parse(std::ifstream(original)));
+    }
 
     TEST_F(ProceduralEditor, VirtualHeightOnlyRoundTripAndCorruption) {
         using namespace compute::svo;

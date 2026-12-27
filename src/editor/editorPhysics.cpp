@@ -132,7 +132,13 @@ namespace editor {
             const physics::BodyHandle body = engine.createBody(desc);
             if (!body.isValid()) continue;
 
-            bodies.emplace(entity, BodyBinding{ body, localCentre });
+            double radius = 0;
+            if (desc.motion == physics::MotionKind::Dynamic) {
+                const auto e = desc.halfExtents;
+                radius = desc.shape == physics::ShapeKind::Box ? std::hypot(e.x,e.y,e.z) :
+                    desc.radius + (desc.shape == physics::ShapeKind::Capsule ? desc.halfHeight : 0);
+            }
+            bodies.emplace(entity, BodyBinding{ body, localCentre, radius });
             ++created;
         }
 
@@ -143,6 +149,20 @@ namespace editor {
                  engine.getDefaultGroundPlane().isValid() ? "the default ground plane"
                                                           : "the loaded collision geometry");
         return created;
+    }
+
+    std::vector<physics::DemandBody> EditorPhysics::collisionDemand() const {
+        std::vector<physics::DemandBody> active;
+        for (const auto& entry : bodies) {
+            const auto& binding = entry.second;
+            physics::BodyState s;
+            const double r = binding.sweepRadius;
+            if (r <= 0 || !engine.getBodyState(binding.body, s) || !s.isActive) continue;
+            const auto v = s.linearVelocity;
+            active.push_back({s.position, {v.x,v.y,v.z}, {r,r,r}});
+            if (active.size() == 32) break;
+        }
+        return active;
     }
 
     void EditorPhysics::endPlay() {

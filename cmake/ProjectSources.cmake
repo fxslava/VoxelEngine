@@ -105,6 +105,8 @@ set(ENGINE_PHYSICS_SOURCES
     src/physics/physicsInternal.h
     src/physics/planetGravity.h src/physics/planetGravity.cpp
     src/physics/voxelCollisionBridge.h src/physics/voxelCollisionBridge.cpp
+    src/physics/terrainDemand.h src/physics/terrainDemand.cpp
+    src/physics/terrainPublication.h
     src/physics/characterController.h src/physics/characterController.cpp
 )
 

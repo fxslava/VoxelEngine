@@ -11,7 +11,7 @@ struct StrokeReplay {
     bool gap() const { return tick >= 73 && tick < 78; }
     bool sky() const {
         return gap() && (route == "mixed" || route == "release" || route == "escape" ||
-                         route == "moving" || route=="docked" || route=="live" || route=="hit" || route == "height" || route == "cut");
+                         route == "moving" || route=="vista" || route=="docked" || route=="live" || route=="hit" || route == "height" || route == "cut");
     }
     bool down() const {
         if (route == "idle" || tick < 0) return false;
@@ -22,10 +22,11 @@ struct StrokeReplay {
     }
     bool smooth() const {
         if (route == "shift") return tick >= -2 && tick < 110;
-        if (route == "direct" || route == "click" || route == "double") return false;
+        if (route == "vista" || route == "direct" || route == "click" || route == "double") return false;
         return (tick >= 32 && tick < 55) || (tick >= 85 && tick < 95);
     }
     void enqueue(ImGuiIO& io, ImVec2 point) const {
+        if(route=="vista") io.AddKeyEvent(ImGuiKey_RightBracket, tick==35);
         io.AddKeyEvent(ImGuiKey_B, tick == -22);
         io.AddKeyEvent(ImGuiKey_9, tick == -16 && route != "height");
         io.AddKeyEvent(ImGuiKey_3, tick == -12 && route == "direct");

@@ -12,6 +12,7 @@ namespace editor::sculpt {
         uint64_t frame=0;
         float seconds=0;
         TerrainRay availability=TerrainRay::Hit;
+        float radius=0;
     };
     inline float distance(TerrainPoint a,TerrainPoint b) {
         const float x=a.x-b.x,y=a.y-b.y,z=a.z-b.z;

@@ -16,6 +16,7 @@ namespace editor {
         ~TerrainPanel();
         void draw(EditorScene&, EditorCamera&, ViewportPanel&, Factory, compute::svo::TerrainDispatch,
                   uint64_t frame, int64_t inputUs, EditorShortcuts& keys);
+        void prepareInput(EditorScene&,bool replay);
         bool busy() const;
         bool brushReady() const;
         const compute::svo::TerrainDab& brush() const;
@@ -24,7 +25,7 @@ namespace editor {
         void shutdown();
         void requestHistory(bool redo);
         void setReplayBrush(bool voxel);
-        void configureClayReplay(int alpha,float radius,const std::string& captureDir);
+        void configureClayReplay(int alpha,float radius,const std::string& captureDir, bool directSmooth=false);
         void cancelStroke();
         void selectImport(const std::string& path);
     private:

@@ -18,6 +18,8 @@
 #include <windows.h>
 #include <algorithm>
 #include <cstdio>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -344,7 +346,34 @@ namespace editor {
         input.canRedo = undo && undo->canRedo();
         input.canPlay = !kProceduralEditor;
         input.captured |= view.gizmoActive || (scene && scene->fileBusy());
-        keyboard.poll(input);
+        static const bool trace = std::getenv("ISOLITH_TRACE_INPUT") != nullptr;
+        static unsigned traceBudget = 16384;
+        const auto previous = keyboard.pressId();
+        const bool held = keyboard.strokeDown();
+        const auto timestamp = std::chrono::steady_clock::now();
+        const auto sampled = keyboard.poll(input);
+        if (trace && traceBudget && (previous != keyboard.pressId() || held)) {
+            --traceBudget;
+            const auto& io = ImGui::GetIO();
+            const auto* owner = GImGui->ActiveIdWindow;
+            const bool down = keyboard.strokeDown();
+            const bool cancelled = keyboard.isTriggered(EditorAction::Cancel);
+            const char* reason = sampled.focusLost ? "focus" : sampled.captured ? "capture" :
+                keyboard.modalActive() ? "modal" : !sampled.editing ? "mode" :
+                sampled.navigating ? "navigation" : !sampled.hovered ? "outside" :
+                !sampled.sculpt ? "tool" : !sampled.brushReady ? "target" :
+                !held && sampled.busy ? "busy" : cancelled ? "cancel" :
+                down ? "owned" : held ? "released" : "unbound";
+            if (previous != keyboard.pressId())
+                LOG_INFO("[SculptPress] press={} frame={} time_us={} focus={} hovered={} owner={} active={} "
+                         "captured={} modifiers={} lmb={} reason={}",keyboard.pressId(),sampled.frame,
+                         std::chrono::duration_cast<std::chrono::microseconds>(timestamp.time_since_epoch()).count(),
+                         sampled.viewport,sampled.hovered,owner ? owner->ID : 0,GImGui->ActiveId,
+                         sampled.captured,io.KeyMods,io.MouseDown[0],reason);
+            LOG_INFO("[SculptRoute] frame={} held={} down={} invert={} smooth={} reason={}",
+                     sampled.frame,held,down,keyboard.active(EditorAction::Invert),
+                     keyboard.active(EditorAction::TemporarySmooth),reason);
+        }
         if (menuHistory != EditorAction::None) {
             keyboard.invoke(menuHistory, input);
             menuHistory = EditorAction::None;

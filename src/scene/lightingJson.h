@@ -4,8 +4,101 @@
 #include <nlohmann/json.hpp>
 
 namespace core {
+    // One field list covers both JSON directions, including sparse script
+    // overrides. Session diagnostics and editor lighting are deliberately absent.
+    template<class Settings, class Visitor>
+    void cinematicFields(Settings& c, Visitor field) {
+        field("atmosphere", c.atmosphere, 0, 1);
+        field("heightFog", c.heightFog, 0, 1);
+        field("mist", c.mist, 0, 1);
+        field("localFog", c.localFog, 0, 1);
+        field("volumetric", c.volumetric, 0, 1);
+        field("ao", c.ao, 0, 1);
+        field("bloom", c.bloom, 0, 1);
+        field("autoExposure", c.autoExposure, 0, 1);
+        field("quality", c.quality, 0, 3);
+        field("volumeSteps", c.volumeSteps, 4, 48);
+        field("aoSlices", c.aoSlices, 1, 6);
+        field("aoSteps", c.aoSteps, 2, 8);
+        field("bloomLevels", c.bloomLevels, 3, 7);
+        field("aoHalf", c.aoHalf, 0, 1);
+        field("thresholdFree", c.thresholdFree, 0, 1);
+        field("rayleigh", c.rayleigh, 0, 5);
+        field("mie", c.mie, 0, 8);
+        field("absorption", c.absorption, 0, 5);
+        field("haze", c.haze, 0, 8);
+        field("sunRadius", c.sunRadius, .05, 3);
+        field("halo", c.halo, 0, 5);
+        field("fogBase", c.fogBase, -100000, 100000);
+        field("fogDensity", c.fogDensity, 0, 1);
+        field("fogFalloff", c.fogFalloff, .00001, 1);
+        field("mistBase", c.mistBase, -100000, 100000);
+        field("mistDensity", c.mistDensity, 0, 1);
+        field("mistFalloff", c.mistFalloff, .00001, 1);
+        field("localCenter", c.localCenter, -100000, 100000);
+        field("localRadius", c.localRadius, .1, 10000);
+        field("localDensity", c.localDensity, 0, 1);
+        field("extinction", c.extinction, 0, 8);
+        field("anisotropy", c.anisotropy, -.9, .93);
+        field("fogDistance", c.fogDistance, 1, 50000);
+        field("fogNear", c.fogNear, 0, 49999);
+        field("fogColor", c.fogColor, 0, 1);
+        field("noiseStrength", c.noiseStrength, 0, 1);
+        field("noiseScale", c.noiseScale, .1, 10000);
+        field("windDirection", c.windDirection, 0, 360);
+        field("windSpeed", c.windSpeed, 0, 100);
+        field("volumeStrength", c.volumeStrength, 0, 5);
+        field("aoRadius", c.aoRadius, .01, 100);
+        field("aoStrength", c.aoStrength, 0, 3);
+        field("aoFalloff", c.aoFalloff, 0, 1);
+        field("bloomStrength", c.bloomStrength, 0, 1);
+        field("bloomRadius", c.bloomRadius, 0, 1);
+        field("bloomThreshold", c.bloomThreshold, 0, 32);
+        field("bloomKnee", c.bloomKnee, 0, 1);
+        field("anamorphic", c.anamorphic, .25, 4);
+        field("compensation", c.compensation, -8, 8);
+        field("minEV", c.minEV, -8, 8);
+        field("maxEV", c.maxEV, -8, 8);
+        field("lowPercentile", c.lowPercentile, 0, .99);
+        field("highPercentile", c.highPercentile, .01, 1);
+        field("brightenSpeed", c.brightenSpeed, .05, 12);
+        field("darkenSpeed", c.darkenSpeed, .05, 12);
+    }
+
+    inline void readCinematic(const nlohmann::json& j, CinematicSettings& c) {
+        if (!j.is_object()) return;
+        cinematicFields(c, [&](const char* key, auto& value, double lo, double hi) {
+            using T = std::decay_t<decltype(value)>;
+            auto it = j.find(key);
+            if (it == j.end()) return;
+            if constexpr (std::is_same_v<T, bool>) {
+                if (it->is_boolean()) value = it->get<bool>();
+            } else if constexpr (std::is_arithmetic_v<T>) {
+                if (!it->is_number()) return;
+                const auto n = it->get<double>();
+                if (std::isfinite(n)) value = static_cast<T>(std::clamp(n, lo, hi));
+            } else {
+                if (!it->is_array() || it->size() != value.size()) return;
+                auto next = value;
+                for (size_t i = 0; i < next.size(); ++i) {
+                    if (!(*it)[i].is_number()) return;
+                    const auto n = (*it)[i].get<double>();
+                    if (!std::isfinite(n)) return;
+                    next[i] = static_cast<float>(std::clamp(n, lo, hi));
+                }
+                value = next;
+            }
+        });
+        c.fogNear = (std::min)(c.fogNear, c.fogDistance - 1);
+        c.minEV = (std::min)(c.minEV, c.maxEV);
+        c.lowPercentile = (std::min)(c.lowPercentile, c.highPercentile - .01f);
+    }
+
     inline nlohmann::json writeLighting(const LightingSettings& s) {
+        nlohmann::json cine;
+        cinematicFields(s.cine, [&](const char* key, const auto& value, double, double) { cine[key] = value; });
         return {
+            {"cine", std::move(cine)},
             {"enabled", s.enabled}, {"azimuth", s.azimuth}, {"elevation", s.elevation}, {"sunIntensity", s.sunIntensity},
             {"temperature", s.temperature}, {"colorOverride", s.colorOverride}, {"sunColor", s.sunColor},
             {"shadows", s.shadows}, {"resolution", s.resolution}, {"cascades", s.cascades},
@@ -47,7 +140,8 @@ namespace core {
             values = next;
         };
         scalar("azimuth", s.azimuth, 0, 360);
-        scalar("elevation", s.elevation, 0, 90);
+        scalar("elevation", s.elevation, -12, 90);
+        if (auto cine = j.find("cine"); cine != j.end()) readCinematic(*cine, s.cine);
         flag("enabled", s.enabled);
         scalar("sunIntensity", s.sunIntensity, 0, 30);
         scalar("temperature", s.temperature, 1500, 12000);

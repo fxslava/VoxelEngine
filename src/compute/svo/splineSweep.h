@@ -132,16 +132,26 @@ namespace compute::svo {
             std::vector<WorldBounds> dirty;
             const auto& old=previous.segments_;
             const bool same = compatible(previous);
+            const auto stable=[&](size_t i,size_t j) {
+                const auto& s=old[i];
+                if (std::memcmp(&s,&segments_[j],sizeof(SplineSegment))) return false;
+                if (s.first && (!equal(old.front().start,segments_.front().start) ||
+                                !equal(old.front().dir,segments_.front().dir))) return false;
+                if (s.last && (!equal(old.back().start,segments_.back().start) ||
+                               !equal(old.back().dir,segments_.back().dir) ||
+                               old.back().length!=segments_.back().length)) return false;
+                return true;
+            };
             auto emit = [&](const SplineSegment& s){ dirty.push_back({s.lo,s.hi}); };
             size_t a=old.size(), b=segments_.size();
             if (same) {
-                while (a && b && !std::memcmp(&old[a-1],&segments_[b-1],sizeof(SplineSegment))) {
+                while (a && b && stable(a-1,b-1)) {
                     --a;
                     --b;
                 }
             }
             for (size_t i=0; i<std::max(a,b); ++i) {
-                if (same && i<a && i<b && !std::memcmp(&old[i],&segments_[i],sizeof(SplineSegment))) continue;
+                if (same && i<a && i<b && stable(i,i)) continue;
                 if (i<a) emit(old[i]);
                 if (i<b) emit(segments_[i]);
             }
@@ -239,8 +249,14 @@ namespace compute::svo {
             // capsule for a round profile. Only actual path ends cut a plane.
             const float axial=std::max(-z,z-s.length);
             if (axial>0) d+=std::sqrt(x*x+y*y+axial*axial)-hypot2(x,y);
-            if (s.first) d=std::max(d,-z);
-            if (s.last) d=std::max(d,z-s.length);
+            if (s.first) {
+                const auto& cap=segments_.front();
+                d=std::max(d,-dot(sub(p,cap.start),cap.dir));
+            }
+            if (s.last) {
+                const auto& cap=segments_.back();
+                d=std::max(d,dot(sub(p,cap.start),cap.dir)-cap.length);
+            }
             return d;
         }
         // Double reflection in the old/new tangent bisector realizes shortest
@@ -431,8 +447,27 @@ namespace compute::svo {
                 start={end.dir,span.endRight};
             }
             if (segments_.empty()) return;
+            // A joint can lie much closer to the end than the profile radius.
+            // Clip nearby chords to the same cap plane until the first span
+            // that clears it. Don't cut through later loops of the path.
             for (auto& s:segments_) s.first=s.last=0;
-            if (!loop) segments_.front().first=segments_.back().last=1;
+            if (!loop) {
+                const auto clips=[](const SplineSegment& s,V p,V dir) {
+                    const V nearPoint{dir.x<0?s.hi.x:s.lo.x,dir.y<0?s.hi.y:s.lo.y,dir.z<0?s.hi.z:s.lo.z};
+                    return dot(sub(nearPoint,p),dir)<=0;
+                };
+                const auto& firstSegment=segments_.front();
+                for (auto& s:segments_) {
+                    if (dot(s.dir,firstSegment.dir)<=0 || !clips(s,firstSegment.start,firstSegment.dir)) break;
+                    s.first=1;
+                }
+                const auto& last=segments_.back();
+                const auto endpoint=add(last.start,mul(last.dir,last.length));
+                for (auto it=segments_.rbegin(); it!=segments_.rend(); ++it) {
+                    if (dot(it->dir,last.dir)<=0 || !clips(*it,endpoint,mul(last.dir,-1))) break;
+                    it->last=1;
+                }
+            }
             nodes_.reserve(2*segments_.size()-1);
             index(0,uint32_t(segments_.size()));
         }

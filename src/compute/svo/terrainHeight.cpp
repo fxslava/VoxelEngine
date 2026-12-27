@@ -46,13 +46,13 @@ struct Stencil {
             std::memcpy(&edge[i],peer.bytes.data()+4*(first+stride*i),4);
         return true;
     }
-    double mean(const Tile& src,int i,int j) const {
+    double meanOffset(const Tile& src,int i,int j) const {
         const int n=i+32*j;
-        double sum=src[n]*2.;
+        double sum=0;
         int count=2;
         for (float v : {i ? src[n-1] : left[j], i<31 ? src[n+1] : right[j],
                         j ? src[n-32] : up[i], j<31 ? src[n+32] : down[i]})
-            if (v!=TerrainHole) { sum+=v; ++count; }
+            if (v!=TerrainHole) { sum+=double(v)-src[n]; ++count; }
         return sum/count;
     }
 };
@@ -70,7 +70,7 @@ double delta(const TerrainDab& d, double x, double z, int i, int j,
     switch (d.tool) {
     case TerrainTool::Raise: return signedWeight*d.strength;
     case TerrainTool::Lower: return -signedWeight*d.strength;
-    case TerrainTool::Smooth: target=stencil.mean(src,i,j); break;
+    case TerrainTool::Smooth: return signedWeight*std::min(1.f,d.strength)*stencil.meanOffset(src,i,j);
     case TerrainTool::Flatten: target=d.reference; break;
     case TerrainTool::Level: target=d.center.y; break;
     case TerrainTool::Noise: return signedWeight*d.strength*noise(x*d.frequency,z*d.frequency);

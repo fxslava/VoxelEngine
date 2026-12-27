@@ -80,7 +80,7 @@ public:
         for (auto it = current_.begin(); it != current_.end();) {
             const unsigned lod = compute::svo::pageKeyLod(it->first);
             if (lod < minimumLod) {
-                if (traceDecisions()) trace("evictMeshCut", it->first, it->second);
+                if (compute::svo::traceDecisions()) trace("evictMeshCut", it->first, it->second);
                 trace("evict", it->first, it->second);
                 ++counters_[lod].evictions;
                 it = current_.erase(it);
@@ -154,7 +154,7 @@ public:
         for (auto a : incomplete) hold.erase(a);
         if (hold.empty()) return;
         for (auto a : hold) {
-            if (traceDecisions()) trace("holdCover", a, current_.at(a));
+            if (compute::svo::traceDecisions()) trace("holdCover", a, current_.at(a));
             selected.erase(a);
         }
         for (auto k : previous)
@@ -235,7 +235,7 @@ public:
         next_ = current_;
         const auto release = [&](Key key, const char* reason) {
             if (auto it = next_.find(key); it != next_.end()) {
-                if (traceDecisions()) trace(reason, key, it->second);
+                if (compute::svo::traceDecisions()) trace(reason, key, it->second);
                 trace("evict", key, it->second);
                 next_.erase(it);
                 ++counters_[pageKeyLod(key)].evictions;

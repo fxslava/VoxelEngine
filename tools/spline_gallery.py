@@ -2,6 +2,7 @@
 import json
 import math
 import shutil
+import struct
 import sys
 from pathlib import Path
 
@@ -56,7 +57,6 @@ path(40, "Karst", 1, 4, [(151, 164, -353, 14, 14), (150, 164, -315, 26, 19, -24)
     (150, 154, -232, 21, 12, -14), (155, 151, -170, 15, 20)], 20, 15, 1.8)
 # The imported mountain is steep here. Keep a continuous channel across
 # ridges by sampling the actual VTA1 height pages under each control point.
-import struct
 journal = source.with_suffix(".layers") / doc["voxelSnapshot"]["id"] / "terrain.vta"
 pages = {}
 with journal.open("rb") as stream:

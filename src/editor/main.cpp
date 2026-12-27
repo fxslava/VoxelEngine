@@ -15,6 +15,7 @@
 #endif
 #include "core/logger.h"
 #include "editor/editorApp.h"
+#include "editor/input/splineGesture.h"
 #include "editor/backendSelection.h"
 
 namespace {
@@ -151,7 +152,8 @@ namespace {
         if (!argv) return options;
 
         for (int i = 1; i < argc; ++i) {
-            if (wcscmp(argv[i], L"--exercise-splines") == 0) {
+            if (wcscmp(argv[i], L"--exercise-splines") == 0 || wcscmp(argv[i], L"--exercise-spline-gizmos") == 0) {
+                options.exerciseSplineGizmos |= wcscmp(argv[i], L"--exercise-spline-gizmos") == 0;
                 options.exerciseSplines = true;
                 continue;
             }
@@ -390,7 +392,7 @@ namespace {
                 !options.terrainScript.empty() || !options.switchScene.empty())
                 throw std::invalid_argument("Spline replay requires a fixed camera and exclusive input.");
             options.headless = true;
-            options.exitAfterFrame = 135;
+            options.exitAfterFrame = options.exerciseSplineGizmos ? editor::SplineGesture::end : 135;
         }
         if (!options.strokeReplay.empty()) {
             if (options.sculptStart<30 || options.clayAlpha<0 || !options.headlessCameraSet)

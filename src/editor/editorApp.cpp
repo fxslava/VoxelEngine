@@ -3,6 +3,7 @@
 #include "editor/brushValidation.h"
 #include "editor/input/shortcutReplay.h"
 #include "editor/input/splineReplay.h"
+#include "editor/input/splineGizmoReplay.h"
 #include "editor/materialRecipe.h"
 #include "editor/sceneEdits.h"
 #ifdef VOXEL_DX12_ONLY
@@ -600,6 +601,10 @@ namespace editor {
     bool EditorApp::applyHeadlessCamera(uint64_t frameIndex) {
         if (!runOptions.headless) return false;
 
+        if (runOptions.exerciseSplineGizmos && frameIndex>=SplineGesture::setup) {
+            SplineGizmoReplay::aim(camera);
+            return true;
+        }
         if (runOptions.headlessCameraSet) {
             const float dx=runOptions.sculptTravel
                 ? 6.f * route::easeInOut((float(frameIndex)-float(runOptions.sculptStart))/109.f) : 0.f;
@@ -1652,6 +1657,7 @@ namespace editor {
     void EditorApp::run() {
         uint64_t frameCount = 0;
         SplineReplay splineReplay;
+        SplineGizmoReplay gizmoReplay;
 
 #ifndef VOXEL_DX12_ONLY
         // The shared fence's timeline, which is NOT the frame counter. Coupling them made a
@@ -1741,8 +1747,11 @@ namespace editor {
                         viewport.setSculptMode(false);
                         ImGui::SetWindowFocus("Viewport");
                     }
-                    renderer.replaySplines(SplineReplay::cursor(int(frameCount),
-                        viewport.imageOrigin(),viewport.imageExtent()), frameCount);
+                    const SplineGesture gesture{int(frameCount)};
+                    const auto point = runOptions.exerciseSplineGizmos && frameCount>=SplineGesture::setup
+                        ? gizmoReplay.cursor(gesture,scene,undoHistory,camera,viewport)
+                        : SplineReplay::cursor(int(frameCount),viewport.imageOrigin(),viewport.imageExtent());
+                    renderer.replaySplines(point,frameCount);
                     inputUs = clockUs();
                 }
                 if (runOptions.exerciseShortcuts) {
@@ -1870,12 +1879,19 @@ namespace editor {
                 processEditorActions();
                 if (runOptions.exerciseSplines) {
                     const auto& tool = editorUI.hierarchy().splines;
-                    if (!splineReplay.check(int(frameCount),scene,tool.active(),tool.dragging())) {
+                    const bool extended = runOptions.exerciseSplineGizmos && frameCount>=SplineGesture::setup;
+                    const bool passed = extended
+                        ? gizmoReplay.check({int(frameCount)},scene,undoHistory,tool.active(),tool.dragging())
+                        : splineReplay.check(int(frameCount),scene,tool.active(),tool.dragging());
+                    if (!passed) {
                         LOG_ERROR("[SplineReplay] Input check failed at frame {} active={} dragging={} samples={}",
                                   frameCount,tool.active(),tool.dragging(),splineReplay.samples);
                         bootStage = BootStage::Failed;
                         break;
                     }
+                    if (extended && frameCount+1==SplineGesture::end)
+                        LOG_INFO("[SplineGizmo] PASS {} trials. Stress samples={} contact={}",
+                                 SplineGesture::count,gizmoReplay.samples,contact.active());
                     if (frameCount==131)
                         LOG_INFO("[SplineReplay] PASS placement, drag, undo/redo, loop, reverse, delete. Samples={}",
                                  splineReplay.samples);

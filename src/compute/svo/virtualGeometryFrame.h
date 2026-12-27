@@ -189,6 +189,10 @@ namespace compute::svo {
                            const std::unordered_set<PageKey>* handoff = nullptr);
         const std::vector<AdditionCandidate>& refreshes() const { return m_refreshes; }
 
+        size_t refreshGranted() const { return m_refreshGranted; }
+        uint64_t epoch() const { return m_epoch; }
+        PageKey progressException() const { return m_progress; }
+
         void phase3(IGeometryPhaseSink& sink);
 
         void phase4(IGeometryPhaseSink& sink);
@@ -204,6 +208,9 @@ namespace compute::svo {
     private:
         std::vector<AdditionCandidate> m_additions, m_refreshes;
         std::unordered_map<PageKey, size_t> m_waiting;
+        uint64_t m_epoch = 0;
+        size_t m_refreshGranted = 0;
+        PageKey m_progress = kInvalidPageKey;
         uint32_t m_nextFocusLod = 0;
         std::vector<EvictionCandidate> m_evictions;
         std::vector<GeometryOperation> m_batch;

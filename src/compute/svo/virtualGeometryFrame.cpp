@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <map>
 #include <unordered_map>
 
 namespace compute::svo {
@@ -172,6 +173,8 @@ namespace compute::svo {
     }
 
     void VirtualGeometryFrame::reset() {
+        m_epoch = m_refreshGranted = 0;
+        m_progress = kInvalidPageKey;
         m_nextFocusLod = 0;
         m_additions.clear();
         m_refreshes.clear();
@@ -199,25 +202,16 @@ namespace compute::svo {
                 m_additions.push_back({chunk.key, chunk.distSq, chunk.guaranteed, false, chunk.demand});
         }
         sortAdditionQueue(m_additions);
-        // Each candidate already has coverage. Refresh near families first.
-        // An expanded ancestor inherits its closest descendant distance,
-        // so break ties coarse-first and retain its dependency priority.
-        std::sort(m_refreshes.begin(),m_refreshes.end(),[](const auto& a,const auto& b) {
-            if(a.distSq!=b.distSq) return a.distSq<b.distSq;
-            if(pageKeyLod(a.key)!=pageKeyLod(b.key)) return pageKeyLod(a.key)>pageKeyLod(b.key);
-            return a.key<b.key;
-        });
-        // Keep only still-demanded work. New revisions coalesce by key. Give
-        // the unserved tail first turn even during continuous publication.
-        if (!m_waiting.empty()) {
-            const auto rank = [this](PageKey key) {
-                auto i = m_waiting.find(key);
-                return i == m_waiting.end() ? SIZE_MAX : i->second;
-            };
-            std::stable_sort(m_refreshes.begin(), m_refreshes.end(),
-                [&](const auto& a, const auto& b) { return rank(a.key) < rank(b.key); });
-            m_waiting.clear();
+        ++m_epoch;
+        m_refreshGranted = 0;
+        m_progress = kInvalidPageKey;
+        // A dirty key keeps its first nomination while waiting. Newer edits
+        // change its sampled revision but cannot restart the closed region.
+        for (auto& c : m_refreshes) {
+            const auto prior = m_waiting.find(c.key);
+            c.batch = prior == m_waiting.end() ? m_epoch : prior->second;
         }
+        m_waiting.clear();
         m_stats.refreshes = static_cast<uint32_t>(m_refreshes.size());
 
         ledger.collectResidentPages(m_resident);
@@ -233,11 +227,53 @@ namespace compute::svo {
                                              const std::unordered_set<PageKey>* selected,
                                              const std::unordered_set<PageKey>* handoff) {
         const auto count = std::min(limit, m_refreshes.size());
+        m_refreshGranted = count;
+        const auto drawnKey = [&](PageKey k) {
+            const auto l = pageKeyLod(k);
+            const auto shift = macroAnchorMask != UINT32_MAX && (macroAnchorMask & (1u<<l)) ? l : 0u;
+            return makePageKey(pageKeyX(k)>>shift,pageKeyY(k)>>shift,pageKeyZ(k)>>shift,l);
+        };
+        // Bounded buckets for the eleven cascades, scoped to priority
+        // and epoch. Never let a newly dirtied near key jump a waiting peer.
+        const auto visible = [&](PageKey k) { return selected && selected->count(drawnKey(k)); };
+        const auto pending = [&](PageKey k) { return handoff && handoff->count(k); };
+        const auto before = [&](const auto& a, const auto& b) {
+            if (visible(a.key) != visible(b.key)) return visible(a.key);
+            if (pending(a.key) != pending(b.key)) return pending(a.key);
+            if (a.distSq != b.distSq) return a.distSq < b.distSq;
+            return a.key < b.key;
+        };
+        if (m_refreshes.size()>1) {
+            using Levels = std::array<std::vector<AdditionCandidate>,16>;
+            std::map<std::pair<unsigned,uint64_t>,Levels> closed;
+            for (const auto& c : m_refreshes)
+                closed[{c.demand.priority,c.batch}][pageKeyLod(c.key)].push_back(c);
+            m_refreshes.clear();
+            for (auto& region : closed) for (auto& level : region.second) {
+                std::sort(level.begin(),level.end(),before);
+                m_refreshes.insert(m_refreshes.end(),level.begin(),level.end());
+            }
+        }
+        const bool explicitWork = count && m_refreshes.front().demand.priority < 255;
+        if (explicitWork && count < m_refreshes.size() && m_epoch % 8 == 0) {
+            // At most one grant every eight ticks goes to an older class
+            // that would otherwise starve throughout a continuous hold.
+            auto last = m_refreshes.begin()+count-1;
+            auto oldest = m_refreshes.end();
+            for (auto it=last+1; it!=m_refreshes.end(); ++it)
+                if (it->demand.priority > last->demand.priority && m_epoch-it->batch >= 8 &&
+                    (oldest==m_refreshes.end() || it->batch < oldest->batch)) oldest=it;
+            if (oldest != m_refreshes.end()) {
+                m_progress = oldest->key;
+                std::rotate(last,oldest,oldest+1);
+            }
+        }
+        // Compatibility path for callers without registered interests.
         // The finest retained page may be hidden by an incomplete family.
         // Prefer dirty draws, then the finest retained focus candidate,
         // then rotate through its ancestors. Always leave a FIFO lane. These
         // are permutations of the already-dirty camera set, never requests.
-        if (focus != kInvalidPageKey && limit > 1 && count < m_refreshes.size()) {
+        if (!explicitWork && focus != kInvalidPageKey && limit > 1 && count < m_refreshes.size()) {
             constexpr unsigned levels = 16; // PageKey has a four-bit LOD field.
             std::array<PageKey, levels> lineage;
             lineage.fill(kInvalidPageKey);
@@ -305,7 +341,7 @@ namespace compute::svo {
         }
         m_waiting.clear();
         for (size_t i = count; i < m_refreshes.size(); ++i)
-            m_waiting.emplace(m_refreshes[i].key, i);
+            m_waiting.emplace(m_refreshes[i].key, m_refreshes[i].batch);
         return count;
     }
 
@@ -328,9 +364,15 @@ namespace compute::svo {
                 GeometryOperation op;
                 op.refresh = true;
                 op.addKey = m_refreshes[i].key;
+                op.demand = m_refreshes[i].demand;
                 m_batch.push_back(op);
             }
         }
+        // Independent limits still apply. Physical submission must not
+        // put lower priority admissions ahead of granted P0 refreshes.
+        std::stable_sort(m_batch.begin(),m_batch.end(),[](const auto& a,const auto& b) {
+            return a.demand.priority < b.demand.priority;
+        });
         m_stats.matched = static_cast<uint32_t>(m_batch.size());
         return m_batch.size();
     }

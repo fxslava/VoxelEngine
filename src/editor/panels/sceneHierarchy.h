@@ -114,6 +114,7 @@ namespace editor {
         void drawVoxelLayerStorage(entt::entity entity);
         void drawVoxelBoxSection(entt::entity entity);
         void drawVoxelCylinderSection(entt::entity entity);
+        void drawVoxelProfileSection(entt::entity entity);
         void drawVoxelCapsuleSection(entt::entity entity);
 
         bool isCsgNode(entt::entity entity) const;

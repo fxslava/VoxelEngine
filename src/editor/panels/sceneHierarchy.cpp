@@ -645,7 +645,23 @@ namespace editor {
         const float textOffset = (size - ImGui::GetTextLineHeight()) * 0.5f;
 
         if (icon) ImGui::Image(icon, ImVec2(size, size));
-        else      ImGui::Dummy(ImVec2(size, size));
+        else {
+            const auto p = ImGui::GetCursorScreenPos();
+            auto* draw = ImGui::GetWindowDrawList();
+            const auto color = ImGui::GetColorU32(ImGuiCol_Text);
+            if (node.isPrimitive && node.kind == core::VoxelPrimitiveKind::Torus) {
+                draw->AddCircle({p.x + size*.5f, p.y + size*.5f}, size*.34f, color, 24, size*.19f);
+            } else if (node.isPrimitive && (node.kind == core::VoxelPrimitiveKind::Cone ||
+                                             node.kind == core::VoxelPrimitiveKind::TruncatedCone)) {
+                const float scale = std::max({.001f, node.shape.radius, node.shape.upperRadius});
+                const float lo = .43f * size * node.shape.radius / scale;
+                const float hi = .43f * size * node.shape.upperRadius / scale;
+                const float x = p.x + size*.5f;
+                draw->AddQuad({x-lo,p.y+size*.9f}, {x+lo,p.y+size*.9f},
+                              {x+hi,p.y+size*.1f}, {x-hi,p.y+size*.1f}, color, 1.5f);
+            }
+            ImGui::Dummy(ImVec2(size, size));
+        }
 
         ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
         if (textOffset > 0.0f) {
@@ -1159,6 +1175,7 @@ namespace editor {
         drawVoxelBoxSection(entity);
         drawVoxelCylinderSection(entity);
         drawVoxelCapsuleSection(entity);
+        drawVoxelProfileSection(entity);
         drawMaterialSection(entity);
         drawRigidBodySection(entity);
 
@@ -1776,17 +1793,14 @@ namespace editor {
                                     core::kBoxExtentMin, core::kBoxExtentMax, "%.3f m", kClamp);
         edit.track();
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Half the box's span on each axis, in local metres before the\n"
-                              "entity's scale. The box is twice this in each direction.");
+            ImGui::SetTooltip("Full dimensions in local metres before scaling.");
         }
 
         edited |= ImGui::SliderFloat("Corner Radius", &box->cornerRadius,
                                      core::kBoxCornerMin, core::kBoxCornerMax, "%.2f m", kClamp);
         edit.track();
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Rounds the corners and the edges. Note it INFLATES the box\n"
-                              "rather than chamfering it, so the shape grows by this much\n"
-                              "in every direction.");
+            ImGui::SetTooltip("Rounds the edges inside the specified dimensions.");
         }
 
         edited |= ImGui::DragFloat3("Centre Offset", &box->centreOffset.x, 0.01f,
@@ -1817,8 +1831,7 @@ namespace editor {
                                      "%.3f m", kClamp | ImGuiSliderFlags_Logarithmic);
         edit.track();
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Half the span along the entity's local +Y, which is the\n"
-                              "engine's up axis. Rotate the entity to lay it on its side.");
+            ImGui::SetTooltip("Full length along local Y. Rotate the entity to lay it on its side.");
         }
 
         edited |= ImGui::SliderFloat("Corner Radius", &cylinder->cornerRadius, 0.0f, 25.0f,
@@ -1833,6 +1846,47 @@ namespace editor {
                                     "%.3f m", kClamp);
         edit.track();
 
+        if (edited) scene->markDirty();
+    }
+
+    void SceneHierarchy::drawVoxelProfileSection(entt::entity entity) {
+        auto& world = scene->registry();
+        constexpr auto clamp = ImGuiSliderFlags_AlwaysClamp;
+        bool edited = false;
+        if (auto* cone = world.try_get<core::VoxelConeComponent>(entity)) {
+            if (!ImGui::CollapsingHeader("Cone profile", ImGuiTreeNodeFlags_DefaultOpen)) return;
+            auto edit = undo->trackComponent(entity, *cone, "Cone profile");
+            ImGui::TextWrapped("Radii at the two ends of the local Y axis. Set either end to zero for a point.");
+            edited |= ImGui::DragFloat("Lower radius", &cone->lowerRadius, .025f,
+                cone->upperRadius > 0 ? 0.f : core::kCylinderRadiusMin, core::kCylinderRadiusMax, "%.3f m", clamp);
+            edit.track();
+            edited |= ImGui::DragFloat("Upper radius", &cone->upperRadius, .025f,
+                cone->lowerRadius > 0 ? 0.f : core::kCylinderRadiusMin, core::kCylinderRadiusMax, "%.3f m", clamp);
+            edit.track();
+            edited |= ImGui::DragFloat("Height", &cone->height, .05f,
+                core::kCylinderHeightMin, core::kCylinderHeightMax, "%.3f m", clamp);
+            edit.track();
+            if (ImGui::Button("Swap ends") && cone->lowerRadius != cone->upperRadius) {
+                std::swap(cone->lowerRadius, cone->upperRadius);
+                edit.commitNow();
+                edited = true;
+            }
+            edited |= ImGui::DragFloat3("Centre offset", &cone->centreOffset.x, .01f,
+                -core::kPrimitiveOffsetLimit, core::kPrimitiveOffsetLimit, "%.3f m", clamp);
+            edit.track();
+        } else if (auto* torus = world.try_get<core::VoxelTorusComponent>(entity)) {
+            if (!ImGui::CollapsingHeader("Torus profile", ImGuiTreeNodeFlags_DefaultOpen)) return;
+            auto edit = undo->trackComponent(entity, *torus, "Torus profile");
+            edited |= ImGui::DragFloat("Ring radius", &torus->majorRadius, .05f,
+                torus->minorRadius + .01f, core::kCylinderRadiusMax, "%.3f m", clamp);
+            edit.track();
+            edited |= ImGui::DragFloat("Tube radius", &torus->minorRadius, .025f,
+                core::kCylinderRadiusMin, torus->majorRadius - .01f, "%.3f m", clamp);
+            edit.track();
+            edited |= ImGui::DragFloat3("Centre offset", &torus->centreOffset.x, .01f,
+                -core::kPrimitiveOffsetLimit, core::kPrimitiveOffsetLimit, "%.3f m", clamp);
+            edit.track();
+        }
         if (edited) scene->markDirty();
     }
 
@@ -1856,9 +1910,7 @@ namespace editor {
                                      "%.3f m", kClamp);
         edit.track();
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Half the SEGMENT length, not counting the caps -- so the whole\n"
-                              "capsule is 2 x (this + radius) long, and a half height of zero\n"
-                              "is a sphere rather than a degenerate shape.");
+            ImGui::SetTooltip("Length between cap centres. Zero produces a sphere.");
         }
 
         edited |= ImGui::DragFloat3("Centre Offset", &capsule->centreOffset.x, 0.01f,

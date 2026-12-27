@@ -1730,6 +1730,8 @@ namespace editor {
                         LOG_INFO("[StrokeSetup] tick={} focused={} hovered={} available={} sculpt={} ready={} tool={}",
                                  f,viewport.state().focused,viewport.state().hovered,viewport.canSculpt(),viewport.isSculptMode(),
                                  terrainPanel.brushReady(),terrainPanel.toolId());
+                    if (f==-8 && replay.route=="direct")
+                        terrainPanel.configureClayReplay(runOptions.clayAlpha,runOptions.clayRadius,runOptions.captureDir,true);
                     if (f==-13 && replay.route!="height")
                         terrainPanel.configureClayReplay(runOptions.clayAlpha,runOptions.clayRadius,runOptions.captureDir);
                     // Look away from the terrain, exercising the real picker on empty space.

@@ -330,3 +330,143 @@ TEST(AdaptiveResidency, ProjectedThresholdJitterAndPressureAreIndependentOfMeshP
     EXPECT_LT(pressuredFine,10u);
     EXPECT_GT(fine,120u);
 }
+
+TEST(AdaptiveResidency, SpatialInterestUsesOnlyFundedCameraFamiliesAndOrdinaryAdmissions) {
+    using namespace compute::svo;
+    AdaptiveResidency policy;
+    const auto edited=makePageKey(0,0,0,1), other=makePageKey(1,0,0,1);
+    const SpatialInterest interest{{16,16,16},{17,17,17},9};
+    std::vector<NeededChunk> leaves;
+    const auto run=[&](std::vector<NeededChunk> roots,unsigned budget) {
+        policy.refine(roots,{},4,2,2,budget,{32,32,32,512},[](PageKey){return true;},
+                      leaves,0,interest);
+    };
+    run({{other,1,true}},8);
+    ASSERT_EQ(leaves.size(),1u);
+    EXPECT_EQ(leaves.front().key,other);
+    EXPECT_TRUE(policy.pendingInterests().empty());
+    const std::vector<NeededChunk> both{{other,1,true},{edited,2,true}};
+    run(both,7);
+    EXPECT_TRUE(policy.splits().empty());
+    run(both,8);
+    ASSERT_EQ(leaves.size(),9u);
+    EXPECT_TRUE(policy.splits().count(edited));
+    EXPECT_FALSE(policy.splits().count(other));
+    // Admission follows the original coarse-first queue. Limited
+    // supply holds the entire family under its parent until ready.
+    auto needed=leaves;
+    expandNeededAncestors(needed,SVO_MAX_LODS);
+    dxcompute::Residency ledger;
+    VirtualGeometryFrame frame;
+    for (unsigned tick=1;tick<=2;++tick) {
+        ledger.plan(frame,needed,tick==1 ? unsigned(needed.size())-1 : 1);
+        ASSERT_EQ(frame.batch().size(),tick==1 ? needed.size()-1 : 1);
+        ledger.apply(frame.batch(),tick);
+        ledger.flip();
+        std::unordered_set<PageKey> visible;
+        const auto ready=[&](PageKey k){return ledger.drawable(k);};
+        unsigned held=0;
+        EXPECT_EQ(AdaptiveResidency::selectCover(leaves,ready,ready,visible,held),0u);
+        EXPECT_TRUE(visible.count(other));
+        EXPECT_EQ(visible.count(edited),tick==1);
+        EXPECT_EQ(visible.size(),tick==1 ? 2u : 9u);
+        policy.retireInterests(leaves,[&](PageKey k) {return visible.count(k)!=0;});
+        EXPECT_EQ(policy.pendingInterests().size(),tick==1 ? 1u : 0u);
+    }
+    run({},8);
+    EXPECT_TRUE(leaves.empty());
+    EXPECT_TRUE(policy.pendingInterests().empty());
+}
+
+TEST(AdaptiveResidency, ColdHandoffCannotReExposeTheUneditedChildren) {
+    using namespace compute::svo;
+    // DX Mountain, packets 104-106. A coarse run caught every preview while
+    // two dirty owners were hidden by their last unready sibling.
+    const auto a=makePageKey(69,14,44,0), b=makePageKey(68,14,45,0);
+    const auto last=makePageKey(69,15,45,0), parent=parentKeyOf(a);
+    const std::vector<NeededChunk> leaves{{a},{b},{last}};
+    std::unordered_set<PageKey> visible;
+    unsigned held=0;
+    bool complete=false, keepParent=true;
+    dxcompute::Residency ledger;
+    VirtualGeometryFrame frame;
+    auto needed=leaves;
+    expandNeededAncestors(needed,SVO_MAX_LODS);
+    ledger.plan(frame,needed,24);
+    ledger.apply(frame.batch(),1);
+    for (auto op : frame.batch()) ledger.stage(op.addKey,1,true,true);
+    ledger.flip();
+    const auto ready=[&](PageKey k) {
+        return k==last ? complete : ledger.readyForHandoff(k);
+    };
+    unsigned tick=50;
+    const auto select=[&](unsigned budget=0) {
+        ledger.dirtyIfChanged(a,tick);
+        ledger.dirtyIfChanged(b,tick);
+        ledger.plan(frame,needed,0,budget,UINT64_MAX,a,&visible);
+        ledger.apply(frame.batch(),tick);
+        if (!keepParent) ledger.stage(parent,tick,false,true);
+        for (auto k : ledger.refreshes()) ledger.stage(k,tick,true,false);
+        ledger.flip();
+        EXPECT_EQ(AdaptiveResidency::selectCover(leaves,ready,ready,visible,held),0u);
+        for (auto k : visible) ledger.markVisible(k,tick);
+        ++tick;
+        EXPECT_TRUE((visible.size()==1 && visible.count(parent)) ||
+                    (visible.size()==3 && visible.count(a) && visible.count(b) && visible.count(last)));
+    };
+    select();
+    EXPECT_TRUE(visible.count(parent));
+    complete=true;
+    select();
+    EXPECT_TRUE(visible.count(parent));
+    // Updates need not land together, and continuous previews can keep
+    // changing all three owners. Do not wait for a perfectly clean packet.
+    select(1);
+    EXPECT_TRUE(visible.count(parent));
+    select(1);
+    EXPECT_FALSE(visible.count(parent));
+    select();
+    EXPECT_FALSE(visible.count(parent));
+    complete=false;
+    select();
+    ASSERT_TRUE(visible.count(parent));
+    complete=true;
+    keepParent=false;
+    select();
+    EXPECT_EQ(visible.size(),3u);
+}
+
+TEST_F(Dx12Residency, ColdHandoffMakesProgressDuringBusySculptRefreshes) {
+    // A cold fill that did not stage must retry in its existing slot. In
+    // Canyon this owner's first retry came 140 frames after admission.
+    const auto parent=parentKeyOf(left);
+    std::unordered_set<PageKey> selected{parent};
+    std::vector<NeededChunk> needed{{left,1000.f},{right,1000.f}};
+    for (int i=0;i<32;++i) {
+        const auto k=makePageKey(i+8,0,0,0);
+        selected.insert(k);
+        needed.push_back({k,1.f});
+    }
+    expandNeededAncestors(needed,SVO_MAX_LODS);
+    ledger.plan(frame,needed,static_cast<unsigned>(needed.size()));
+    ledger.apply(frame.batch(),++tick);
+    for (auto op : frame.batch()) ledger.stage(op.addKey,1,op.addKey!=right,true);
+    ledger.flip();
+    ASSERT_FALSE(ledger.drawable(right));
+    const auto slot=ledger.pages().at(right).slot;
+    for (unsigned i=0; i<4; ++i) {
+        for (auto c : needed) ledger.dirtyIfChanged(c.key,tick+1);
+        ledger.plan(frame,needed,24,8,UINT64_MAX,left,&selected);
+        ASSERT_TRUE(frame.batch().empty());
+        auto& work=ledger.refreshes();
+        ASSERT_EQ(work.size(),8u);
+        EXPECT_NE(std::find(work.begin(),work.end(),parent),work.end());
+        ledger.apply(frame.batch(),++tick);
+        for (auto k : work) ledger.stage(k,tick,true,false);
+        ledger.flip();
+        if (ledger.drawable(right) && ledger.pages().at(left).revision>1) break;
+    }
+    EXPECT_TRUE(ledger.drawable(right));
+    EXPECT_EQ(ledger.pages().at(right).slot,slot);
+    EXPECT_GT(ledger.pages().at(left).revision,1u);
+}

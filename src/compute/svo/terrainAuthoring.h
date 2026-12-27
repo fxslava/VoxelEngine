@@ -86,7 +86,7 @@ struct TerrainKernelInput {
     uint32_t neighbors;
     bool height=false;
     float bottom=0;
-    float* residual=nullptr; // transient Clay Build error, in density byte units
+    float* residual=nullptr; // transient Clay Build and Smooth error, in density byte units
 };
 using TerrainDispatch = std::function<bool(const TerrainKernelInput&)>;
 TerrainDispatch makeTerrainDispatch(void* device);

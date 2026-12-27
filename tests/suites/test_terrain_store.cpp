@@ -1,3 +1,4 @@
+#include "compute/svo/adaptiveResidency.h"
 #include "compute/svo/terrainStore.h"
 #include <gtest/gtest.h>
 #include <chrono>
@@ -276,5 +277,65 @@ TEST_F(TerrainStoreTest, PreviewWithdrawsAndReusedTailNeverAliasesCachedBytes) {
     ASSERT_TRUE(store.redo());
     ASSERT_EQ(poll(a.desc.key,stack),VoxelRead::Ready);
     EXPECT_EQ(stack.front()->bytes,a.bytes);
+}
+
+TEST_F(TerrainStoreTest, NewlySolidCornerCanEnterCameraPlanWithoutPageIdFeedback) {
+    // One new solid sample at a corner creates triangles in eight L0
+    // chunks. The first box-filtered value is only 32, so no L1 pixel
+    // can report these children to the feedback pass.
+    const VoxelChunkKey q{0,2,2,2};
+    const std::array<double,3> point{grid.originX+32.,grid.originY+32.,grid.originZ+32.};
+    const TerrainBounds box{point,point};
+    auto tx=store.beginInteractive();
+    for(unsigned l=0;l<=1;++l) {
+        const int c=2>>l;
+        TerrainPage page{{7,{l,c,c,c},c,1,TerrainKind::Voxel,TerrainOp::Masked},
+                         std::vector<uint8_t>(65536)};
+        page.bytes[0]=l ? 32 : 255;
+        page.bytes[32768]=255;
+        ASSERT_TRUE(tx->put(page));
+    }
+    ASSERT_TRUE(tx->preview(nullptr,&box,&q));
+    const auto occupied=[&](PageKey k) {
+        return store.mayCross({pageKeyLod(k),pageKeyX(k),pageKeyY(k),pageKeyZ(k)});
+    };
+    std::vector<NeededChunk> roots, leaves;
+    std::unordered_set<PageKey> expected;
+    for(int x=0;x<=1;++x) for(int y=0;y<=1;++y) for(int z=0;z<=1;++z) {
+        const auto root=makePageKey(x,y,z,1);
+        ASSERT_TRUE(occupied(root));
+        roots.push_back({root,0,true});
+        expected.insert(makePageKey(1+x,1+y,1+z,0));
+    }
+    AdaptiveResidency policy;
+    const auto refine=[&](unsigned budget,unsigned floor) {
+        policy.refine(roots,{},grid.x,grid.y,grid.z,budget,{64,64,200,600},occupied,
+                      leaves,floor,store.previewInterest());
+    };
+    refine(0,0);
+    EXPECT_TRUE(policy.splits().empty());
+    refine(8,1);
+    EXPECT_TRUE(policy.splits().empty());
+    for(int i=0;i<5;++i) refine(8,0);
+    ASSERT_EQ(leaves.size(),8u);
+    for(const auto& leaf : leaves) EXPECT_EQ(expected.erase(leaf.key),1u);
+    EXPECT_TRUE(expected.empty());
+    EXPECT_EQ(store.stats().reads,0u);
+    EXPECT_EQ(policy.pendingInterests().size(),8u);
+    ASSERT_TRUE(tx->commit());
+    EXPECT_FALSE(store.previewInterest().revision);
+    // One sibling awaits a cold read beyond the feedback grace period.
+    const auto cold=makePageKey(1,1,1,0);
+    for(int i=0;i<10;++i) {
+        policy.retireInterests(leaves,[&](PageKey k){return k!=cold;});
+        refine(8,0);
+        ASSERT_EQ(policy.pendingInterests().size(),1u);
+    }
+    policy.retireInterests(leaves,[](PageKey){return true;});
+    EXPECT_TRUE(policy.pendingInterests().empty());
+    for(int i=0;i<5;++i) refine(8,0);
+    EXPECT_TRUE(policy.splits().empty());
+    ASSERT_TRUE(store.undo());
+    for (auto root : roots) EXPECT_FALSE(occupied(root.key));
 }
 }

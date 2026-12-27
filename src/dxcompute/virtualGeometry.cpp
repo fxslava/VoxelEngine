@@ -257,10 +257,14 @@ void VirtualGeometryManager::refineCoverage(DirectX::XMFLOAT3 eye) {
             adaptive_.refine({}, {},w.gridX,w.gridY,w.gridZ,0,{},occupied,wanted_);
             wanted_ = roots_;
         } else {
+            const auto interest=edits_ ? edits_->terrain().previewInterest() : SpatialInterest{};
             adaptive_.refine(roots_,hits,w.gridX,w.gridY,w.gridZ,
                 optional,
                 {(eye.x-w.worldMin.x)/pitch,(eye.y-w.worldMin.y)/pitch,
-                 (eye.z-w.worldMin.z)/pitch,packet.focalPixels},occupied,wanted_,minimumLod_);
+                 (eye.z-w.worldMin.z)/pitch,packet.focalPixels},occupied,wanted_,minimumLod_,interest);
+            if (traceDecisions())
+                for (auto k : adaptive_.pendingInterests())
+                    tracePage("interest",{pageKeyLod(k),pageKeyX(k),pageKeyY(k),pageKeyZ(k)},0,interest.revision);
         }
         stats_.splits = adaptive_.decision().split;
     } else {
@@ -429,9 +433,12 @@ void VirtualGeometryManager::flipTables() {
     // table's results available to graphics, at the compute fence.
     front_ = 1-front_;
     residency_.flip();
-    const auto ready = [&](Key k){ return residency_.drawable(k); };
+    const auto ready = [&](Key k){ return residency_.readyForHandoff(k); };
     unsigned held=0;
     const unsigned missing=AdaptiveResidency::selectCover(wanted_,ready,ready,visible_,held);
+    adaptive_.retireInterests(wanted_,[&](Key k) {
+        return visible_.count(k) && !residency_.needsRefresh(k);
+    });
     for (auto k : visible_) residency_.markVisible(k, tick_);
     stats_.dirty = 0;
     for (auto& [k,e] : residency_.pages()) stats_.dirty += e.dirty;

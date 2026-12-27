@@ -5,6 +5,7 @@
 #include "compute/svo/virtualGeometryFrame.h"
 
 #include <array>
+#include <cstdlib>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -25,6 +26,7 @@ public:
         uint64_t revision = 0;
         bool dirty = false;
         bool ready = true;
+        bool refreshedWhileHidden = false;
     };
     using Table = std::unordered_map<Key, Entry>;
     struct Counters {
@@ -53,6 +55,7 @@ public:
                 ++counters_[pageKeyLod(key)].evictions;
             }
             current_.clear();
+            handoff_.clear();
             next_.clear();
             retire_.clear();
             refresh_.clear();
@@ -88,6 +91,14 @@ public:
     bool drawable(Key key) const {
         auto it = current_.find(key);
         return it != current_.end() && it->second.ready;
+    }
+
+    // Keep an already-selected parent until each dirty hidden child has
+    // had a first refresh. Do not chase every successive preview, or
+    // suppress an old run if its parent is no longer available.
+    bool readyForHandoff(Key key) const {
+        return drawable(key) && !(handoff_.count(key) && needsRefresh(key) &&
+                                 drawable(compute::svo::parentKeyOf(key)));
     }
 
     void collectResidentPages(std::vector<compute::svo::ResidentPageView>& out) const override {
@@ -133,7 +144,20 @@ public:
         }
 
         refresh_.clear();
-        const size_t count = frame.takeRefresh(refreshBudget, focus, UINT32_MAX, selected);
+        handoff_.clear();
+        std::unordered_set<Key> nearTip;
+        if (selected) for (const auto& c : frame.refreshes()) {
+            const auto lod=pageKeyLod(c.key);
+            if (lod+1>=SVO_MAX_LODS || current_.at(c.key).refreshedWhileHidden) continue;
+            const auto parent=parentKeyOf(c.key);
+            if (!selected->count(parent)) continue;
+            handoff_.insert(c.key);
+            if (focus==kInvalidPageKey) continue;
+            const auto nearParentAxis=[&](int a,int b) { return std::abs((a>>(lod+1))-b)<=1; };
+            if (nearParentAxis(pageKeyX(focus),pageKeyX(parent)) && nearParentAxis(pageKeyY(focus),pageKeyY(parent)) &&
+                nearParentAxis(pageKeyZ(focus),pageKeyZ(parent))) nearTip.insert(c.key);
+        }
+        const size_t count = frame.takeRefresh(refreshBudget, focus, UINT32_MAX, selected, &nearTip);
         for (size_t i = 0; i < count; ++i)
             refresh_.push_back(frame.refreshes()[i].key);
     }
@@ -178,13 +202,17 @@ public:
             if (addition) e.ready = false;
             else --counters_[compute::svo::pageKeyLod(key)].refreshes;
         }
-        if (ready) e.ready = true;
+        if (ready) {
+            e.ready = true;
+            if (!addition && handoff_.count(key)) e.refreshedWhileHidden = true;
+        }
     }
 
     // Visibility is the actual draw selection, including a covering parent
     // when it is on screen. Merely protecting an ancestor never heats it.
     void markVisible(Key key, uint64_t tick) {
         auto& e = current_.at(key);
+        e.refreshedWhileHidden = false;
         if (e.lastVisible == tick) return;
         e.lastVisible = tick;
         ++counters_[compute::svo::pageKeyLod(key)].temperatureUpdates;
@@ -196,6 +224,7 @@ public:
 
 private:
     Table current_, next_;
+    std::unordered_set<Key> handoff_;
     std::vector<Key> retire_, refresh_;
     std::array<Counters, compute::svo::SVO_MAX_LODS> counters_{};
 };

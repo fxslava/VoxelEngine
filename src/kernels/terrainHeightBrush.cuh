@@ -15,8 +15,8 @@ __device__ inline float noise(float x,float z) {
     float b=(1.f-tx)*valueAt(u,v+1)+tx*valueAt(u+1,v+1);
     return (1.f-tz)*a+tz*b;
 }
-__device__ inline void accumulate(float value,float& sum,int& count) {
-    if (__float_as_uint(value)!=0xff7fffffu) { sum+=value; ++count; }
+__device__ inline void accumulate(float value,float h,float& sum,int& count) {
+    if (__float_as_uint(value)!=0xff7fffffu) { sum+=value-h; ++count; }
 }
 }
 
@@ -40,13 +40,14 @@ extern "C" __global__ void terrain_height_brush(const float* input, float* outpu
         case 0: shift=p.strength; break;
         case 1: shift=-p.strength; break;
         case 2: {
-            float sum=h*2.f;
+            // Sum local differences to leave a constant patch bit-exact.
+            float sum=0;
             int count=2;
-            terrain_height::accumulate(input[x==0 ? 1024+z : n-1],sum,count);
-            terrain_height::accumulate(input[x==31 ? 1056+z : n+1],sum,count);
-            terrain_height::accumulate(input[z==0 ? 1088+x : n-32],sum,count);
-            terrain_height::accumulate(input[z==31 ? 1120+x : n+32],sum,count);
-            target=sum/count;
+            terrain_height::accumulate(input[x==0 ? 1024+z : n-1],h,sum,count);
+            terrain_height::accumulate(input[x==31 ? 1056+z : n+1],h,sum,count);
+            terrain_height::accumulate(input[z==0 ? 1088+x : n-32],h,sum,count);
+            terrain_height::accumulate(input[z==31 ? 1120+x : n+32],h,sum,count);
+            shift=fminf(1.f,p.strength)*(sum/count);
             break;
         }
         case 3: target=p.reference; break;

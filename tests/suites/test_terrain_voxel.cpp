@@ -1,6 +1,7 @@
 #include "compute/svo/terrainAuthoring.h"
 #include <gtest/gtest.h>
 #include "compute/svo/brushInfluence.h"
+#include "editor/smoothValidation.h"
 #include <chrono>
 #include <cstring>
 
@@ -325,3 +326,58 @@ TEST_F(VirtualVoxelStroke, FailedDeviceDispatchDoesNotPublishOrSubstituteHostAri
     EXPECT_EQ(progress.message,"Private GPU voxel brush failed");
 }
 } // namespace
+
+TEST(TerrainSmooth, ImpulsesMatchContiguousReferenceBeforeAndAfterColdRestart) {
+    editor::smooth_validation::run({},[](const auto& r,bool ok) {
+        EXPECT_TRUE(ok) << "voxel=" << r.voxel << " cold=" << r.cold << " sign=" << r.sign
+                        << " fps=" << r.fps << " borders=" << r.borders << " center=" << r.center
+                        << " expected=" << r.expected << " max_error=" << r.maxError << " drift=" << r.drift;
+    });
+}
+
+TEST_F(VirtualVoxelStroke, ClayAndSmoothShareRoundingAcrossReversiblePreviews) {
+    auto tx=store.beginInteractive();
+    ASSERT_TRUE(tx);
+    auto base=[](VoxelChunkKey,uint8_t* out) { std::memset(out,120,count); return true; };
+    const VoxelChunkKey q{0,0,1,1};
+    const TerrainBounds support{{-2,4,8},{0,6,10}};
+    auto apply=[&](TerrainTool tool,float strength,int expected) {
+        TerrainDab d{};
+        d.tool=tool;
+        d.center={-1,5,9};
+        d.radius=.5f;
+        d.strength=strength;
+        ASSERT_TRUE(stageVoxel(store,*tx,{2,100,{d}},base,progress)) << progress.message;
+        ASSERT_TRUE(tx->preview(nullptr,&support,&q));
+        TerrainPage page;
+        ASSERT_EQ(store.lookup(2,TerrainKind::Voxel,q,page),VoxelRead::Ready);
+        EXPECT_EQ(page.bytes[idx(31,5,9)],expected);
+    };
+    apply(TerrainTool::ClayBuild,24.25f/127,144);
+    // Delta is -18 / 45 per dab. After two samples 144.25 becomes 143.45.
+    apply(TerrainTool::Smooth,1.f/45,144);
+    apply(TerrainTool::Smooth,1.f/45,143);
+    apply(TerrainTool::ClayBuild,.2f/127,144);
+    ASSERT_TRUE(tx->commit());
+    tx.reset();
+    ASSERT_EQ(store.generation(),1);
+    ASSERT_TRUE(store.undo());
+    EXPECT_FALSE(store.occupied(q));
+}
+
+TEST_F(VirtualVoxelStroke, UnavailableSmoothNeighborIsNeverSampledAsAir) {
+    TerrainDab d{};
+    d.tool=TerrainTool::Smooth;
+    d.center={-1,5,9};
+    d.radius=.5f;
+    bool requested=false;
+    auto missing=[&](VoxelChunkKey key,uint8_t* out) {
+        if(key==VoxelChunkKey{0,1,1,1}) { requested=true; return false; }
+        std::memset(out,120,count);
+        return true;
+    };
+    EXPECT_FALSE(sculptVoxel(store,{2,100,{d}},missing,progress));
+    EXPECT_TRUE(requested);
+    EXPECT_EQ(progress.message,"Cannot resolve smoothing halo");
+    EXPECT_EQ(store.generation(),0);
+}

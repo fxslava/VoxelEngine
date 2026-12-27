@@ -1058,3 +1058,48 @@ TEST(VirtualGeometryFrameIsolation, DirtyQueueIsExclusiveDeduplicatedAndFairUnde
     EXPECT_EQ(frame.refreshes().front().key,victim);
     EXPECT_EQ(frame.evictions().size(),10u);
 }
+
+TEST(VirtualGeometryFrameIsolation, DrawnSeamNeighboursRefreshBeforeHiddenDependencies) {
+    class RevisionLedger final : public FakeLedger {
+    public:
+        bool needsRefresh(PageKey k) const override { return isResident(k); }
+    };
+    // A held brush crosses the X/Z corner of an L2 tile. The two
+    // neighbours on its -X side are still covered by one L3 draw.
+    for (auto mask : {UINT32_MAX, 0x7feu}) {
+        RevisionLedger ledger;
+        VirtualGeometryFrame frame;
+        std::vector<NeededChunk> wanted;
+        const auto tip=key(32,16,20,0);
+        const auto anchor=[&](int x,int y,int z,unsigned lod) {
+            const int scale=mask==UINT32_MAX ? 1 : 1<<lod;
+            return key(x*scale,y*scale,z*scale,lod);
+        };
+        const auto add=[&](PageKey k) {
+            ledger.add(k,static_cast<uint32_t>(wanted.size()));
+            wanted.push_back({k,static_cast<float>(wanted.size())});
+        };
+        // Other pending refreshes currently have lower camera distances.
+        for(int i=0;i<32;++i) add(anchor(i,2,2,1));
+        for(unsigned l=2;l<=10;++l) add(anchor(32>>l,16>>l,20>>l,l));
+        add(anchor(8,4,4,2));
+        add(anchor(3,2,2,3));
+        const std::unordered_set<PageKey> selected{key(8,4,5,2),key(8,4,4,2),key(3,2,2,3)};
+        std::unordered_set<PageKey> served;
+        for(int i=0;i<16;++i) {
+            frame.phase1(wanted,ledger);
+            ASSERT_EQ(frame.phase2({},0,8,tip,mask,8,&selected),8u);
+            std::unordered_set<PageKey> batch;
+            for(const auto& op : frame.batch()) {
+                EXPECT_TRUE(op.refresh);
+                EXPECT_FALSE(op.evicts());
+                EXPECT_TRUE(batch.insert(op.addKey).second);
+                served.insert(op.addKey);
+            }
+            ASSERT_TRUE(batch.count(anchor(8,4,5,2)));
+            EXPECT_TRUE(batch.count(anchor(8,4,4,2))) << "missing L2 seam draw, frame " << i;
+            EXPECT_TRUE(batch.count(anchor(3,2,2,3))) << "missing L3 seam draw, frame " << i;
+        }
+        EXPECT_EQ(served.size(),wanted.size());
+    }
+}

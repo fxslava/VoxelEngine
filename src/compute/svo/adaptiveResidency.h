@@ -1,5 +1,6 @@
 #pragma once
 #include "compute/svo/virtualGeometryFrame.h"
+#include "compute/svo/spatialInterest.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -131,9 +132,33 @@ public:
         return missing;
     }
 
+    // Retain a selected split while its camera packet is incomplete.
+    // Once it resolves, allow normal delayed feedback to arrive. No
+    // pending key survives loss of its camera root or a budget veto.
+    const auto& pendingInterests() const { return pending_; }
+    template<class Current>
+    void retireInterests(const std::vector<NeededChunk>& leaves, Current current) {
+        if (pending_.empty()) return;
+        std::unordered_set<PageKey> waiting;
+        for (auto leaf : leaves) {
+            auto k=leaf.key;
+            bool deferred=false;
+            while (pageKeyLod(k)+1<SVO_MAX_LODS) {
+                k=parentKeyOf(k);
+                if (!selected_.count(k)) break;
+                if (!pending_.count(k)) continue;
+                if (!deferred && current(leaf.key)) break;
+                deferred=true;
+                waiting.insert(k);
+            }
+        }
+        for (auto k : pending_)
+            if (!waiting.count(k)) history_.at(k).grace=frame_+4;
+        pending_.swap(waiting);
+    }
+
     // A conservative proxy for the projected size of one voxel at the
-    // centre of this parent's block. PageID feedback limits the candidate
-    // set to paths sampled on screen. Cap the near-field singularity.
+    // centre of this parent's block. Cap the near-field singularity.
     static float errorPixels(PageKey k, View v) {
         const float pitch = float(1u << pageKeyLod(k));
         const float edge = SVO_PAGE_DIM * pitch;
@@ -150,7 +175,7 @@ public:
     void refine(const std::vector<NeededChunk>& roots, const std::vector<PageKey>& hits,
                 unsigned gx, unsigned gy, unsigned gz, unsigned optionalPages,
                 View view, Occupied occupied, std::vector<NeededChunk>& leaves,
-                unsigned minLod = 0) {
+                unsigned minLod = 0, SpatialInterest interest = {}) {
         ++frame_;
         decision_ = {};
         std::unordered_set<PageKey> rootKeys;
@@ -169,7 +194,7 @@ public:
         // the Halton sequence cannot evict an otherwise stable family.
         std::unordered_map<PageKey, History> next;
         std::priority_queue<Family> ready;
-        std::unordered_set<PageKey> accepted;
+        std::unordered_set<PageKey> accepted, pending;
         leaves.clear();
         const auto visit = [&](NeededChunk c) {
             const auto key = c.key;
@@ -186,19 +211,27 @@ public:
                 h.observations = frame_ - h.last <= 4 ? std::min(h.observations+1, 2u) : 1;
                 h.last = frame_;
             }
-            if (lod <= minLod || (!seen && (!h.last || frame_-h.last > (h.sparse ? 32u : held ? 24u : 4u)))) {
+            // A new surface can vanish under coarse filtering. Such a
+            // parent produces no pixels to seed its own feedback path.
+            // Admit only intersecting camera families, with exactly the
+            // same occupancy, projection, cost and pressure gates.
+            const bool spatial=pending_.count(key) ||
+                interest.overlaps(pageKeyX(key),pageKeyY(key),pageKeyZ(key),lod);
+            const bool expired=!h.last || frame_-h.last > (h.sparse ? 32u : held ? 24u : 4u);
+            if (lod <= minLod || (!spatial && frame_>h.grace && !seen && expired)) {
                 leaves.push_back(c);
                 return;
             }
             next.emplace(key,h);
             const float pixels = errorPixels(key,view);
-            if ((!held && (!seen || h.observations < 2)) ||
+            if ((!spatial && !held && (!seen || h.observations < 2)) ||
                 pixels < target() * (held ? .80f : 1.15f)) {
                 leaves.push_back(c);
                 return;
             }
             Family f{};
             f.parent = c;
+            f.spatial = spatial;
             f.error = pixels;
             const auto grid = coarseGridFor(gx,gy,gz,lod-1);
             for (unsigned i=0; i<8; ++i) {
@@ -228,6 +261,7 @@ public:
             }
             optionalPages -= f.count;
             accepted.insert(f.parent.key);
+            if (f.spatial) pending.insert(f.parent.key);
             ++decision_.split;
             if (selected_.count(f.parent.key)) ++decision_.retained;
             for (unsigned j=0; j<f.count; ++j)
@@ -235,6 +269,7 @@ public:
         }
         history_.swap(next);
         selected_.swap(accepted);
+        pending_.swap(pending);
     }
 
 private:
@@ -243,13 +278,14 @@ private:
         PageKey children[8];
         unsigned count;
         float score, error;
+        bool spatial;
         bool operator<(const Family& rhs) const {
             return score != rhs.score ? score < rhs.score : parent.key > rhs.parent.key;
         }
     };
-    struct History { uint64_t last = 0; unsigned observations = 0; bool sparse = false; };
+    struct History { uint64_t last = 0, grace = 0; unsigned observations = 0; bool sparse = false; };
     std::unordered_map<PageKey, History> history_;
-    std::unordered_set<PageKey> selected_;
+    std::unordered_set<PageKey> selected_, pending_;
     uint64_t frame_ = 0;
     unsigned slack_ = 0, floorSlack_ = 0;
     float bias_ = 0;

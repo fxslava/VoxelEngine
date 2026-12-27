@@ -14,20 +14,38 @@
 
 namespace compute::svo {
 namespace {
-constexpr unsigned brick=32768, inputCapacity=7*brick, outputCapacity=brick*(1+sizeof(float));
+constexpr unsigned brick=32768, outputCapacity=brick*(1+sizeof(float));
+// A one-cell stencil reads six faces, not six complete neighbors. Keep
+// Clay's byte and residual layout and append XZY-ordered faces for Smooth.
+constexpr unsigned face=32*32, inputCapacity=outputCapacity+6*face;
+static_assert(inputCapacity<=7*brick);
 using Parameters=TerrainBrushParams;
 static_assert(unsigned(TerrainTool::Smooth)==2 && unsigned(TerrainTool::Stamp)==7 &&
               unsigned(TerrainTool::Add)==8 && unsigned(TerrainTool::Deflate)==11 &&
               unsigned(TerrainTool::ClayBuild)==12);
 
 void pack(uint8_t* dst,const TerrainKernelInput& cmd,unsigned size) {
-    if(size!=outputCapacity) {
+    if(size<outputCapacity) {
         std::memcpy(dst,cmd.input,size);
         return;
     }
     std::memcpy(dst,cmd.input,brick);
     if(cmd.residual) std::memcpy(dst+brick,cmd.residual,brick*sizeof(float));
     else std::memset(dst+brick,0,brick*sizeof(float));
+    if(size==inputCapacity) for(unsigned f=0;f<6;++f) {
+        auto* halo=dst+outputCapacity+face*f;
+        if(!(cmd.neighbors&(1u<<f))) {
+            std::memset(halo,0,face);
+            continue;
+        }
+        const auto* neighbor=cmd.input+brick*(1+f);
+        const unsigned edge=(f&1)?0:31;
+        for(unsigned j=0;j<face;++j) {
+            const unsigned index=f<2 ? edge+32*j : f<4 ? j+1024*edge :
+                j%32+32*edge+1024*(j/32);
+            halo[j]=neighbor[index];
+        }
+    }
 }
 void unpack(const TerrainKernelInput& cmd,const uint8_t* src,unsigned size) {
     if(size==outputCapacity && cmd.residual) std::memcpy(cmd.residual,src+brick,brick*sizeof(float));
@@ -331,8 +349,9 @@ struct Worker {
         }
         // A failed command never switches to a software path or reuses in-flight scratch.
         failed=true;
-        const unsigned bytesOut=cmd.height?1024*4:(clay?outputCapacity:brick);
-        const unsigned bytesIn=cmd.height?1152*4:(d.tool==TerrainTool::Smooth?inputCapacity:bytesOut);
+        const bool smooth=d.tool==TerrainTool::Smooth;
+        const unsigned bytesOut=cmd.height?1024*4:((clay || smooth)?outputCapacity:brick);
+        const unsigned bytesIn=cmd.height?1152*4:(smooth?inputCapacity:bytesOut);
         if(!run(cmd,p,bytesIn,bytesOut)) return false;
         failed=false;
         return true;

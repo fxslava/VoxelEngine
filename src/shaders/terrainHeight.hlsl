@@ -17,9 +17,9 @@ float worldNoise(float2 p) {
     float b=lerp(valueAt(cell+int2(0,1)),valueAt(cell+int2(1,1)),t.x);
     return lerp(a,b,t.y);
 }
-void accumulate(uint index,inout float sum,inout uint count) {
+void accumulate(uint index,float h,inout float sum,inout uint count) {
     uint bits=heights.Load(4*index);
-    if (bits!=0xff7fffffu) { sum+=asfloat(bits); ++count; }
+    if (bits!=0xff7fffffu) { sum+=asfloat(bits)-h; ++count; }
 }
 
 [numthreads(256,1,1)]
@@ -45,13 +45,14 @@ void terrain_height_brush(uint3 id : SV_DispatchThreadID) {
         case 0: shift=strength; break;
         case 1: shift=-strength; break;
         case 2: {
-            float sum=h*2.f;
+            // Sum local differences to leave a constant patch bit-exact.
+            precise float sum=0;
             uint count=2;
-            accumulate(x==0 ? 1024+z : n-1,sum,count);
-            accumulate(x==31 ? 1056+z : n+1,sum,count);
-            accumulate(z==0 ? 1088+x : n-32,sum,count);
-            accumulate(z==31 ? 1120+x : n+32,sum,count);
-            target=sum/count;
+            accumulate(x==0 ? 1024+z : n-1,h,sum,count);
+            accumulate(x==31 ? 1056+z : n+1,h,sum,count);
+            accumulate(z==0 ? 1088+x : n-32,h,sum,count);
+            accumulate(z==31 ? 1120+x : n+32,h,sum,count);
+            shift=min(1.f,strength)*(sum/count);
             break;
         }
         case 3: target=reference; break;

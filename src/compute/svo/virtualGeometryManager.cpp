@@ -647,6 +647,8 @@ namespace compute::svo {
         unsigned floor=m_minimumLod;
         const unsigned optional=AdaptiveResidency::headroom(roots,load,
             mesh.liveMeshes+unsigned(m_emptyPairs.size()),floor);
+        const auto* source=m_pager ? m_pager->provider() : nullptr;
+        const auto interest=source ? source->terrain().previewInterest() : SpatialInterest{};
         m_adaptive.refine(roots,hits,m_gridX,m_gridY,m_gridZ,optional,
             {x,y,z,m_focalPixels},[&](PageKey k) {
                 const auto l = pageKeyLod(k);
@@ -654,7 +656,10 @@ namespace compute::svo {
                 const auto grid = coarseGridFor(m_gridX,m_gridY,m_gridZ,l);
                 const auto unit = (pageKeyY(k)*grid.z+pageKeyZ(k))*grid.x+pageKeyX(k);
                 return m_vistaRender.isOccupied(l,unit);
-            },m_leaves,floor);
+            },m_leaves,floor,interest);
+        if (traceDecisions())
+            for (auto k : m_adaptive.pendingInterests())
+                tracePage("interest",{pageKeyLod(k),pageKeyX(k),pageKeyY(k),pageKeyZ(k)},0,interest.revision);
         m_frontier=m_leaves;
         expandNeededAncestors(m_frontier,SVO_MAX_LODS);
         m_frontier.erase(std::remove_if(m_frontier.begin(),m_frontier.end(),
@@ -748,6 +753,11 @@ namespace compute::svo {
             m_stats.feedbackChunks=uint32_t(m_visibleScratch.size());
             m_visibleScratch.clear(); // a delayed readback counts as one observation
             m_vistaRender.buildCover(m_leaves,*m_resolution,m_selected);
+            m_adaptive.retireInterests(m_leaves,[&](PageKey k) {
+                const auto l=pageKeyLod(k);
+                const auto anchor=makePageKey(pageKeyX(k)<<l,pageKeyY(k)<<l,pageKeyZ(k)<<l,l);
+                return m_selected.count(k) && !needsRefresh(anchor);
+            });
         } else m_vistaRender.build(m_vista.needed(), *m_resolution, view);
         m_resolution->beginSelection();
         for (auto k : m_vistaRender.drawKeys()) {

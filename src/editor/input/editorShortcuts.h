@@ -29,6 +29,7 @@ struct EditorContext {
     bool hasSelection = true, canUndo = true, canRedo = true, canPlay = true;
     bool captured = false, navigating = false, focusLost = false, picking = false;
     std::string tool;
+    uint64_t frame = 0;
 };
 
 struct InputFrame {
@@ -39,7 +40,7 @@ struct InputFrame {
     bool held(ImGuiKey key) const;
 };
 struct EditorInputManager {
-    static InputFrame sample(EditorContext& context);
+    static InputFrame sample(EditorContext& context, bool dragging = false);
     struct Flight { float right, up, forward; bool fast; };
     static Flight flight();
 };
@@ -85,7 +86,8 @@ public:
     EditorShortcuts(const EditorShortcuts&) = delete;
     EditorShortcuts& operator=(const EditorShortcuts&) = delete;
     bool invoke(EditorAction, const EditorContext&);
-    void poll(EditorContext context);
+    EditorContext poll(EditorContext context);
+    uint64_t pressId() const { return lastPress; }
     void dispatch(const InputFrame&, const EditorContext&);
     bool consume(EditorAction);
     bool isTriggered(EditorAction) const;
@@ -123,6 +125,7 @@ private:
     std::array<float, count> values{};
     struct Held { size_t index; ImGuiKeyChord chord; };
     std::vector<Held> held;
+    uint64_t lastPress = 0;
     ImGuiKey strokeKey = ImGuiKey_None;
     void endHeld();
     size_t modalIndex = size_t(-1);

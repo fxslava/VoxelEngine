@@ -1,11 +1,12 @@
 #requires -Version 7.3
 param([Parameter(Mandatory)][string]$Destination,[Parameter(Mandatory)][string]$Mountain,
-      [Parameter(Mandatory)][string]$Field,[string]$Section,[switch]$Archive)
+      [Parameter(Mandatory)][string]$Field,[string]$Section,[switch]$Archive,
+      [string]$Example,[string]$CudaBuild='out/w4-cu',[string]$DxBuild='out/w4-dx')
 $ErrorActionPreference='Stop'
 $root=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
 $head=git rev-parse HEAD
 if(Test-Path $root){throw "Existing destination $root"}
-& "$PSScriptRoot/package_wave4.ps1" -Destination $root -Mountain $Mountain
+& "$PSScriptRoot/package_wave4.ps1" -Destination $root -Mountain $Mountain -Example $Example -CudaBuild $CudaBuild -DxBuild $DxBuild
 foreach($name in 'Portable','DX12'){
     $pkg="$root/$name"
     $scenes="$pkg/assets/scenes"

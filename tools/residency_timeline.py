@@ -30,7 +30,7 @@ METRICS = (
     'holes requested coldWithFree scratchDenied meshDenied stagingPending '
     'densityDenied densityRefused cascadeInvalid providerMissing meshEmpty '
     'densityCold densityReplacement meshCold meshReplacement meshGovernor '
-    'feedbackDeferred feedbackConsumed'
+    'feedbackDeferred feedbackConsumed materialReserve materialEvict materialPinned materialReset'
 ).split()
 
 
@@ -153,6 +153,9 @@ def analyze(folder):
                 loads, drawn, samples = {}, set(), []
                 counts, reasons, lod_events = Counter(), Counter(), Counter()
                 continue
+            elif event.startswith('material.'):
+                reasons[event] += 1
+                counts['material' + event.split('.')[-1].capitalize()] += 1
             elif event in REASONS:
                 reasons[event] += 1
                 if event == 'densityCold' and int(revision) > 0:

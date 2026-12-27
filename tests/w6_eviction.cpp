@@ -17,6 +17,8 @@ bool ready(const Cache& cache,Key key) {
 }
 void tickets() {
     Cache cache(1);
+    static std::vector<std::string> observations;
+    cache.observe=[](const char* action,Key,U,U){ observations.emplace_back(action); };
     auto old=cache.reserve(a,1);
     check(!ready(cache,a),"unpublished slot visible");
     check(cache.reserve(b,1).slot==~0u,"reused pinned slot");
@@ -26,6 +28,8 @@ void tickets() {
     check(cache.publish(next) && ready(cache,b),"publish");
     cache.clear();
     check(!cache.publish(next) && !ready(cache,b),"late publish after withdrawal");
+    check(observations==std::vector<std::string>{"reserve","pinned","evict","reserve","reset"},
+          "material ownership trace");
     std::cout<<"PASS generation guards on reuse, pin and withdrawal\n";
 }
 void eviction() {

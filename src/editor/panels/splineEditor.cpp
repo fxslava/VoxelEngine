@@ -402,11 +402,19 @@ void SplineEditor::translate(const XMFLOAT4X4& view, const XMFLOAT4X4& projectio
     const float steps[] = {snap,snap,snap};
     ImGuizmo::PushID("SplineTranslation");
     ImGuizmo::AllowAxisFlip(false);
-    ImGuizmo::SetGizmoSizeClipSpace(2*gizmoPixels/std::max(size.x,size.y));
+    const float extent = 2*gizmoPixels/std::max(size.x,size.y);
+    ImGuizmo::SetGizmoSizeClipSpace(extent);
+    // ImGuizmo 1.9 compares projected plane area to AxisLimit and axis
+    // length to PlaneLimit. Scale both with the fixed-pixel gizmo so its
+    // planes stay visible on 4K viewports, then restore library defaults.
+    ImGuizmo::SetAxisLimit(.2f*extent*extent);
+    ImGuizmo::SetPlaneLimit(.2f*extent);
     ImGuizmo::Manipulate(&cameraView._11,&projection._11,ImGuizmo::TRANSLATE,
                          local ? ImGuizmo::LOCAL : ImGuizmo::WORLD,
                          &model._11,nullptr,snap>0 ? steps : nullptr);
     const bool usingNow = ImGuizmo::IsUsing();
+    ImGuizmo::SetAxisLimit(.0025f);
+    ImGuizmo::SetPlaneLimit(.02f);
     ImGuizmo::SetGizmoSizeClipSpace(.1f);
     ImGuizmo::AllowAxisFlip(true);
     ImGuizmo::PopID();

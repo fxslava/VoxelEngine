@@ -312,8 +312,6 @@ namespace editor {
                           IM_COL32(245, 245, 245, 255), badge);
     }
 
-#ifdef ENGINE_EDITOR
-
     ImVec2 ViewportPanel::splineTangentHandle() const {
         return splines ? splines->tangentHandle() : ImVec2{};
     }
@@ -321,6 +319,8 @@ namespace editor {
     ImVec2 ViewportPanel::splineScalarHandle(unsigned index) const {
         return splines ? splines->scalarHandle(index) : ImVec2{};
     }
+
+#ifdef ENGINE_EDITOR
 
     void ViewportPanel::drawGizmo(const XMMATRIX& view, const XMMATRIX& projection) {
         const auto closeGesture = [this]() {

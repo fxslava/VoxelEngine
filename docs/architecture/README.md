@@ -4,6 +4,8 @@ A description of the engine **as implemented**, written so a future session can 
 about it without re-reading the tree. Traced from entry points through actual call and
 data flow, not from names or directory layout.
 
+[0.6.3 Vista ordering, CUDA residency and known viewport fallback](17-vista-and-cuda-residency.md)
+
 ## Relationship to the other documents
 
 | document | what it is |

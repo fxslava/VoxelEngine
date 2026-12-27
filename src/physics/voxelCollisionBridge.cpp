@@ -3,17 +3,29 @@
 #include "physics/physicsInternal.h"
 
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
+#include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 
 #include "core/logger.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <unordered_map>
 #include <vector>
 
 namespace physics {
     using namespace internal;
+
+    struct CookedChunk {
+        JPH::ShapeRefC shape;
+        Double3 origin;
+        size_t bytes;
+        uint32_t triangles;
+    };
 
     namespace {
         struct ChunkKeyHash {
@@ -56,16 +68,92 @@ namespace physics {
     };
 
     namespace {
-        JPH::ShapeRefC buildMeshShape(const ChunkMeshView& mesh,
-                                      uint32_t maxTriangles,
-                                      uint32_t& outTriangleCount) {
-            outTriangleCount = 0;
+        bool finitePosition(Double3 p) {
+            return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+        }
+
+        struct TerrainFilter final : JPH::BodyFilter {
+            explicit TerrainFilter(const void* owner) : tag(reinterpret_cast<uintptr_t>(owner)) {}
+            bool ShouldCollideLocked(const JPH::Body& body) const override {
+                return body.GetUserData() == tag;
+            }
+            uintptr_t tag;
+        };
+
+        // A tangent or separating hit at t=0 must not hide a later impact.
+        struct ApproachHit final : JPH::ClosestHitCollisionCollector<JPH::CastShapeCollector> {
+            explicit ApproachHit(JPH::Vec3Arg motion) : direction(motion) {}
+            void AddHit(const JPH::ShapeCastResult& result) override {
+                if (result.mFraction == 0 && result.mPenetrationAxis.Dot(direction) <= 0) return;
+                ClosestHitCollisionCollector::AddHit(result);
+            }
+            JPH::Vec3 direction;
+        };
+
+        CapsuleMove sweepTerrain(const JPH::NarrowPhaseQuery& query, const TerrainFilter& filter,
+                                 const JPH::Shape& shape, JPH::RVec3 position, JPH::Vec3 displacement) {
+            using namespace JPH;
+            const SpecifiedBroadPhaseLayerFilter layer(BroadPhaseLayers::kNonMoving);
+            const auto scale = Vec3::sReplicate(1.0f);
+            constexpr float skin = 0.002f;
+            CapsuleMove result{toDouble3(position)};
+
+            // A newly installed surface may cut into a stationary camera.
+            // Resolve one deepest constraint at a time, with a fixed query cap.
+            CollideShapeSettings contacts;
+            contacts.mBackFaceMode = EBackFaceMode::CollideWithBackFaces;
+            for (int attempt = 0; ; ++attempt) {
+                ClosestHitCollisionCollector<CollideShapeCollector> overlap;
+                query.CollideShape(&shape, scale, RMat44::sTranslation(position), contacts,
+                                   position, overlap, layer, {}, filter);
+                if (!overlap.HadHit() || overlap.mHit.mPenetrationDepth <= 0.0001f) break;
+                result.overlap = true;
+                const Vec3 axis = overlap.mHit.mPenetrationAxis;
+                if (attempt == 6 || axis.IsNearZero()) return {result.position, true, true};
+                position -= axis.Normalized() * (overlap.mHit.mPenetrationDepth + skin);
+            }
+
+            ShapeCastSettings settings;
+            settings.mBackFaceModeTriangles = EBackFaceMode::CollideWithBackFaces;
+            settings.mUseShrunkenShapeAndConvexRadius = true;
+            // Even when the substep count saturates, sweep the full distance.
+            const int steps = int(std::clamp(std::ceil(displacement.Length()), 1.0f, 8.0f));
+            const Vec3 delta = displacement / float(steps);
+            for (int step = 0; step < steps; ++step) {
+                Vec3 remaining = delta;
+                for (int slide = 0; slide < 4 && remaining.LengthSq() > 1e-12f; ++slide) {
+                    settings.mActiveEdgeMovementDirection = remaining;
+                    ApproachHit hit(remaining);
+                    query.CastShape(RShapeCast(&shape, scale, RMat44::sTranslation(position), remaining),
+                                    settings, position, hit, layer, {}, filter);
+                    if (!hit.HadHit()) {
+                        position += remaining;
+                        break;
+                    }
+                    result.blocked = true;
+                    const Vec3 axis = hit.mHit.mPenetrationAxis;
+                    if (axis.IsNearZero()) return {toDouble3(position), true, result.overlap};
+                    const Vec3 normal = -axis.Normalized();
+                    const float approach = -normal.Dot(remaining);
+                    if (approach <= 0) break;
+                    const float fraction = std::max(0.0f, hit.mHit.mFraction - skin / approach);
+                    position += remaining * fraction;
+                    remaining = (remaining + normal * approach) * (1.0f - fraction);
+                }
+            }
+            result.position = toDouble3(position);
+            return result;
+        }
+
+        std::shared_ptr<const CookedChunk> cookMesh(const ChunkMeshView& mesh,
+                                                    uint32_t maxTriangles) {
 
             if (mesh.positions == nullptr || mesh.indices == nullptr) {
                 LOG_ERROR("voxelCollision: mesh view has a null buffer");
                 return {};
             }
-            if (mesh.vertexCount == 0 || mesh.indexCount == 0) {
+            if (mesh.vertexCount == 0 || mesh.vertexCount > UINT32_MAX || mesh.indexCount == 0 ||
+                mesh.positionStride > SIZE_MAX / mesh.vertexCount || !finitePosition(mesh.origin)) {
                 return {};
             }
             if (mesh.indexCount % 3 != 0) {
@@ -90,6 +178,8 @@ namespace physics {
             for (size_t i = 0; i < mesh.vertexCount; ++i) {
                 float position[3];
                 std::memcpy(position, base + i * mesh.positionStride, sizeof(position));
+                if (!std::isfinite(position[0]) || !std::isfinite(position[1]) || !std::isfinite(position[2]))
+                    return {};
                 vertices[i] = JPH::Float3(position[0], position[1], position[2]);
             }
 
@@ -121,8 +211,11 @@ namespace physics {
                 return {};
             }
 
-            outTriangleCount = static_cast<uint32_t>(triangleCount);
-            return result.Get();
+            // Jolt walks the BVH for GetStats. Keep that traversal on the worker.
+            const auto stats = result.Get()->GetStats();
+            if (!stats.mNumTriangles) return {};
+            return std::make_shared<CookedChunk>(CookedChunk{
+                result.Get(), mesh.origin, sizeof(CookedChunk) + stats.mSizeBytes, stats.mNumTriangles});
         }
 
     }
@@ -172,22 +265,51 @@ namespace physics {
         return impl != nullptr;
     }
 
-    bool VoxelCollisionBridge::setChunkMesh(const ChunkKey& key, const ChunkMeshView& mesh) {
-        if (!impl) {
-            return false;
-        }
+    CapsuleMove VoxelCollisionBridge::moveCapsule(Double3 centre, Double3 displacement,
+                                                   float radius, float halfSegment) const {
+        if (!impl || !impl->physics->isInitialized() || !finitePosition(centre) ||
+            !finitePosition(displacement) || !(radius > 0) || !(halfSegment >= 0) ||
+            !std::isfinite(radius + halfSegment)) return {centre, true};
 
-        uint32_t triangleCount = 0;
-        const JPH::ShapeRefC shape = buildMeshShape(mesh, impl->desc.maxTrianglesPerChunk, triangleCount);
-        if (shape == nullptr) {
+        const auto& query = impl->physics->impl->system.GetNarrowPhaseQuery();
+        const TerrainFilter filter(impl.get());
+        const JPH::Vec3 delta(toJolt(displacement));
+        if (!std::isfinite(delta.LengthSq())) return {centre, true};
+        if (halfSegment == 0) {
+            JPH::SphereShape sphere(radius);
+            sphere.SetEmbedded();
+            return sweepTerrain(query, filter, sphere, toJolt(centre), delta);
+        }
+        JPH::CapsuleShape capsule(halfSegment, radius);
+        capsule.SetEmbedded();
+        return sweepTerrain(query, filter, capsule, toJolt(centre), delta);
+    }
+
+    bool VoxelCollisionBridge::setChunkMesh(const ChunkKey& key, const ChunkMeshView& mesh) {
+        return impl && install(key, cookMesh(mesh, impl->desc.maxTrianglesPerChunk));
+    }
+
+    std::shared_ptr<const CookedChunk> VoxelCollisionBridge::cook(const ChunkMeshView& mesh) {
+        return cookMesh(mesh, VoxelCollisionBridgeDesc{}.maxTrianglesPerChunk);
+    }
+
+    size_t VoxelCollisionBridge::cookedBytes(const std::shared_ptr<const CookedChunk>& chunk) {
+        return chunk ? chunk->bytes : 0;
+    }
+
+    bool VoxelCollisionBridge::install(const ChunkKey& key, const std::shared_ptr<const CookedChunk>& chunk) {
+        if (!impl) return false;
+        if (!chunk || chunk->triangles > impl->desc.maxTrianglesPerChunk) {
             ++impl->stats.meshBuildFailures;
             return false;
         }
 
+        const auto& shape = chunk->shape;
+        const uint32_t triangleCount = chunk->triangles;
         impl->physics->removeDefaultGroundPlane();
 
         JPH::BodyInterface& bodyInterface = impl->bodyInterface();
-        const JPH::RVec3 origin = toJolt(mesh.origin);
+        const JPH::RVec3 origin = toJolt(chunk->origin);
 
         const auto existing = impl->chunks.find(key);
         if (existing != impl->chunks.end()) {
@@ -226,6 +348,7 @@ namespace physics {
                                                ObjectLayers::kNonMoving);
             settings.mFriction = impl->desc.friction;
             settings.mRestitution = impl->desc.restitution;
+            settings.mUserData = reinterpret_cast<uintptr_t>(impl.get());
 
             entry.bodyId = bodyInterface.CreateAndAddBody(settings, JPH::EActivation::DontActivate);
             if (entry.bodyId.IsInvalid()) {

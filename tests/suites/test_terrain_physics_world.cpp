@@ -5,6 +5,7 @@
 #include "physics/voxelCollisionBridge.h"
 
 #include <gtest/gtest.h>
+#include <future>
 #include <iterator>
 
 TEST(TerrainPhysicsWorld, SphereRestsOnInstalledTrianglesAndFallsAfterRemoval) {
@@ -84,4 +85,87 @@ TEST(TerrainPhysicsWorld, SphereRestsOnInstalledTrianglesAndFallsAfterRemoval) {
     EXPECT_LT(state.position.y, mesh.origin.y);
     world.destroyBody(body);
     EXPECT_EQ(world.getBodyCount(), 0u);
+}
+
+namespace {
+    using namespace physics;
+
+    class TerrainSweep : public testing::Test {
+    protected:
+        PhysicsEngine world;
+        VoxelCollisionBridge terrain;
+
+        void SetUp() override {
+            if (!core::Logger::getCoreLogger()) core::Logger::init();
+            PhysicsEngineDesc config;
+            config.createDefaultGroundPlane = false;
+            config.maxBodies = 64;
+            config.numThreads = 1;
+            ASSERT_TRUE(world.initialize(config));
+            ASSERT_TRUE(terrain.initialize(world));
+        }
+
+        // A three-metre-wide tunnel with a 2.2 m ceiling and open ends.
+        static std::shared_ptr<const CookedChunk> tunnel(double z) {
+            const float vertices[][3] = {
+                {-1.5f, 0, 0}, {-1.5f, 0, 8}, {1.5f, 0, 8}, {1.5f, 0, 0},
+                {-1.5f, 2.2f, 0}, {-1.5f, 2.2f, 8}, {1.5f, 2.2f, 8}, {1.5f, 2.2f, 0}
+            };
+            const uint32_t indices[] = {
+                0,1,2, 0,2,3,  4,6,5, 4,7,6,
+                0,4,5, 0,5,1,  3,2,6, 3,6,7
+            };
+            return VoxelCollisionBridge::cook({vertices, std::size(vertices), sizeof(vertices[0]),
+                                                indices, std::size(indices), {0, 0, z}});
+        }
+    };
+
+    TEST_F(TerrainSweep, CookOnWorkerAndSweepTunnelFromBothDirections) {
+        auto job = std::async(std::launch::async, tunnel, 0.0);
+        auto shape = job.get();
+        ASSERT_GT(VoxelCollisionBridge::cookedBytes(shape), 0u);
+        ASSERT_EQ(world.getBodyCount(), 0u);
+        ASSERT_TRUE(terrain.install({}, shape));
+        shape.reset(); // The installed body retains its own shape reference.
+        const Double3 start{0, 1.1, 4};
+        const auto floor = terrain.moveCapsule(start, {0, -50, 0}, 0.3f, 0.6f);
+        ASSERT_TRUE(floor.blocked);
+        EXPECT_NEAR(floor.position.y, 0.9, 0.01);
+        const auto roof = terrain.moveCapsule(start, {0, 50, 0}, 0.3f, 0.6f);
+        ASSERT_TRUE(roof.blocked);
+        EXPECT_NEAR(roof.position.y, 1.3, 0.01);
+        const auto slide = terrain.moveCapsule(start, {6, 0, 3}, 0.3f, 0.6f);
+        ASSERT_TRUE(slide.blocked);
+        EXPECT_NEAR(slide.position.x, 1.2, 0.01);
+        EXPECT_NEAR(slide.position.z, 7.0, 0.02);
+        const auto reverse = terrain.moveCapsule(slide.position, {-30, 0, 0}, 0.3f, 0.6f);
+        EXPECT_TRUE(reverse.blocked);
+        EXPECT_NEAR(reverse.position.x, -1.2, 0.01);
+        const auto recovery = terrain.moveCapsule({0, 0.8, 4}, {}, 0.3f, 0.6f);
+        EXPECT_TRUE(recovery.overlap);
+        EXPECT_NEAR(recovery.position.y, 0.9, 0.01);
+        EXPECT_FALSE(terrain.moveCapsule(recovery.position, {}, 0.3f, 0.6f).overlap);
+    }
+
+    TEST_F(TerrainSweep, CrossSharedBoundaryAndFallThroughRealGap) {
+        ASSERT_TRUE(terrain.install({0,0,0,3}, tunnel(0)));
+        ASSERT_TRUE(terrain.install({0,0,1,3}, tunnel(8)));
+        for (const float halfSegment : {0.0f, 0.6f}) {
+            const Double3 start{0, halfSegment + 0.302, 1};
+            const auto forward = terrain.moveCapsule(start, {0,0,14}, 0.3f, halfSegment);
+            EXPECT_FALSE(forward.blocked);
+            EXPECT_NEAR(forward.position.z, 15, 0.01);
+            const auto reverse = terrain.moveCapsule(forward.position, {0,0,-14}, 0.3f, halfSegment);
+            EXPECT_FALSE(reverse.blocked);
+            EXPECT_NEAR(reverse.position.z, 1, 0.01);
+            const auto seam = terrain.moveCapsule({0,1,8}, {0,-10,0}, 0.3f, halfSegment);
+            EXPECT_TRUE(seam.blocked);
+            EXPECT_NEAR(seam.position.y, halfSegment + 0.3, 0.01);
+        }
+        terrain.releaseChunk({0,0,1,3});
+        ASSERT_TRUE(terrain.install({0,0,2,3}, tunnel(16)));
+        const auto gap = terrain.moveCapsule({0,1,12}, {0,-10,0}, 0.3f, 0.6f);
+        EXPECT_FALSE(gap.blocked);
+        EXPECT_NEAR(gap.position.y, -9, 0.01);
+    }
 }

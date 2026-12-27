@@ -103,6 +103,19 @@ namespace editor {
 
     SceneHierarchy::~SceneHierarchy() = default;
 
+    void SceneHierarchy::selectAt(float x,float y,bool toggle,bool cycle) {
+        if (!scene || !camera) return;
+        const auto initial=scene->selection();
+        modelQuery.begin(*scene,*camera,x,y,[this,toggle,cycle,initial](const modeling::Ray& ray) {
+            if (initial!=scene->selection()) return;
+            const auto active=scene->hasSelection() ? scene->uuidOf(initial) : 0;
+            const auto id=modeling::pick(scene->csgTree(),ray,cycle,active,
+                                         [this](auto e) { return scene->locked(e); });
+            if (id) scene->select(scene->findByUUID(id),toggle);
+            else if (!toggle) scene->clearSelection();
+        });
+    }
+
     void SceneHierarchy::drawOutliner(bool* open) {
         outlinerFocused = false;
 
@@ -120,7 +133,10 @@ namespace editor {
         scene->refreshCsgTree();
         csgTree = &scene->csgTree();
 
+        ImGui::BeginDisabled(modelQuery.busy());
         if (ImGui::Button("+ Add")) ImGui::OpenPopup("##emptySpaceMenu");
+        ImGui::EndDisabled();
+        if (modelQuery.busy()) { ImGui::SameLine(); ImGui::TextDisabled("Finding surface..."); }
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip(kProceduralEditor ? "Add a procedural layer in front of the camera."
                                                 : "Add an object to the scene.");
@@ -196,35 +212,40 @@ namespace editor {
             pendingReorder = PendingReorder{};
         }
 
-        if (pendingCreate.active) {
-            const entt::entity created = pendingCreate.isOperator
-                ? scene->instantiateCsgOperator(
-                      pendingCreate.operatorMode,
-                      core::kVoxelBlendModeNames[static_cast<size_t>(pendingCreate.operatorMode)],
-                      { 0.0f, 0.0f, 0.0f })
-                : scene->instantiateCsgPrimitive(
-                      pendingCreate.primitiveKind,
-                      core::kVoxelPrimitiveKindNames[static_cast<size_t>(pendingCreate.primitiveKind)],
-                      { 0.0f, 0.0f, 0.0f });
+        if (pendingCreate.active && camera) {
+            const auto request=pendingCreate;
+            modelQuery.begin(*scene,*camera,0,0,[this,request](const modeling::Ray& ray) {
+                const auto* frame=scene->csgTree().globalTransform(request.parent);
+                if (!frame || frame->singular || scene->locked(scene->findByUUID(request.parent))) return;
+                const auto local=compute::svo::affineTransformPoint(frame->worldToObject,ray.point);
+                const entt::entity created = request.isOperator
+                    ? scene->instantiateCsgOperator(
+                          request.operatorMode,
+                          core::kVoxelBlendModeNames[static_cast<size_t>(request.operatorMode)],
+                          local)
+                    : scene->instantiateCsgPrimitive(
+                          request.primitiveKind,
+                          core::kVoxelPrimitiveKindNames[static_cast<size_t>(request.primitiveKind)],
+                          local);
 
-            if (created != entt::null) {
-                if (undo) {
-                    undo->recordCreateInSlot(created, pendingCreate.parent, pendingCreate.slot,
-                                             "Create CSG Node");
-                } else {
-                    const entt::entity parent = scene->findByUUID(pendingCreate.parent);
-                    entt::registry& registry = scene->registry();
+                if (created != entt::null) {
+                    if (undo) {
+                        undo->recordCreateInSlot(created, request.parent, request.slot,
+                                                 "Create CSG Node");
+                    } else {
+                        const entt::entity parent = scene->findByUUID(request.parent);
+                        entt::registry& registry = scene->registry();
 
-                    if (parent != entt::null && registry.valid(parent)) {
-                        if (auto* op = registry.try_get<core::VoxelOperatorComponent>(parent)) {
-                            const uint64_t uuid = scene->uuidOf(created);
-                            (pendingCreate.slot == 0 ? op->operandA : op->operandB) = uuid;
+                        if (parent != entt::null && registry.valid(parent)) {
+                            if (auto* op = registry.try_get<core::VoxelOperatorComponent>(parent)) {
+                                const uint64_t uuid = scene->uuidOf(created);
+                                (request.slot == 0 ? op->operandA : op->operandB) = uuid;
+                            }
                         }
                     }
+                    scene->select(created);
                 }
-                scene->select(created);
-            }
-
+            });
             pendingCreate = PendingCreate{};
         }
     }
@@ -265,7 +286,6 @@ namespace editor {
     }
 
     void SceneHierarchy::drawAddCsgMenu() {
-        XMFLOAT3 spawn{};
         // A new root needs both a shape and a layer.
         if (!scene->canAddNodes(2, false)) {
             ImGui::TextDisabled("DX12 CSG node limit reached.");
@@ -274,23 +294,12 @@ namespace editor {
         const bool canAddShape = scene->canAddNodes(2, true);
         if (!canAddShape) ImGui::TextDisabled("DX12 primitive limit reached.");
 
-        if (kProceduralEditor && camera) {
-            const auto eye = camera->getPosition();
-            const auto pivot = camera->getPivot();
-            XMStoreFloat3(&spawn, XMVectorLerp(XMLoadFloat3(&eye), XMLoadFloat3(&pivot), 0.6f));
-            const auto settings = core::SceneSerializer::voxelSettingsOf(scene->registry());
-            const float span = (settings.worldMax.x - settings.worldMin.x) / settings.gridX;
-            const auto inside = [span](float x, float lo, unsigned chunks) {
-                const float extent = span * chunks;
-                const float margin = std::min(10.0f, extent * 0.5f);
-                return lo + std::clamp(x - lo, margin, extent - margin);
-            };
-            spawn.x = inside(spawn.x, settings.worldMin.x, settings.gridX);
-            spawn.y = inside(spawn.y, settings.worldMin.y, settings.gridY);
-            spawn.z = inside(spawn.z, settings.worldMin.z, settings.gridZ);
-        }
+        ImGui::SetNextItemWidth(112.f);
+        ImGui::DragFloat("No-hit distance", &modelQuery.fallbackMetres,.25f,.1f,10000.f,"%.1f m",ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SetItemTooltip("Place at the nearest surface under the viewport centre. Use this distance from the eye on a miss.");
+        ImGui::Separator();
 
-        const auto createWrapped = [&](entt::entity node, const char* label) {
+        const auto createWrapped = [this](entt::entity node, const char* label) {
             if (node == entt::null) return;
 
             const entt::entity layer = scene->wrapInProceduralLayer(node);
@@ -311,14 +320,20 @@ namespace editor {
             else                     undo->recordCreateWrapped(node, layer, label);
         };
 
+        auto spawnPrimitive=[this,createWrapped](core::VoxelPrimitiveKind kind) {
+            if (!camera) return;
+            modelQuery.begin(*scene,*camera,0,0,[this,kind,createWrapped](const modeling::Ray& ray) {
+                createWrapped(scene->instantiateCsgPrimitive(kind,primitiveKindName(kind),ray.point),
+                              "Create CSG Primitive");
+            });
+        };
+
         for (uint32_t index = 0; index < static_cast<uint32_t>(core::VoxelPrimitiveKind::Count); ++index) {
             const auto kind = core::toVoxelPrimitiveKind(index);
             if (kind == core::VoxelPrimitiveKind::Rock) continue;
 
             if (ImGui::MenuItem(core::kVoxelPrimitiveKindNames[index], nullptr, false, canAddShape)) {
-                createWrapped(scene->instantiateCsgPrimitive(
-                                  kind, core::kVoxelPrimitiveKindNames[index], spawn),
-                              "Create CSG Primitive");
+                spawnPrimitive(kind);
             }
         }
 
@@ -346,8 +361,11 @@ namespace editor {
                 const char* label = core::kVoxelBlendModeNames[static_cast<size_t>(entry.mode)];
 
                 if (ImGui::MenuItem(label)) {
-                    createWrapped(scene->instantiateCsgOperator(entry.mode, label, spawn),
-                                  "Create CSG Operator");
+                    if (camera) modelQuery.begin(*scene,*camera,0,0,
+                        [this,mode=entry.mode,label,createWrapped](const modeling::Ray& ray) {
+                            createWrapped(scene->instantiateCsgOperator(mode,label,ray.point),
+                                          "Create CSG Operator");
+                        });
                 }
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", entry.tooltip);
             }
@@ -356,9 +374,7 @@ namespace editor {
 
         if (ImGui::BeginMenu("Procedural", canAddShape)) {
             if (ImGui::MenuItem("Rock")) {
-                createWrapped(scene->instantiateCsgPrimitive(
-                                  core::VoxelPrimitiveKind::Rock, "Rock", spawn),
-                              "Create Procedural Rock");
+                spawnPrimitive(core::VoxelPrimitiveKind::Rock);
             }
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("A sphere displaced by ridged multi-fractal noise.\n"
@@ -371,7 +387,7 @@ namespace editor {
         ImGui::Separator();
 
         if (kProceduralEditor) {
-            ImGui::TextDisabled("Terrain and legacy modifiers unavailable.");
+            ImGui::TextDisabled("Use Sculpt for voxel edits.");
             return;
         }
         const bool haveCanvas = scene->terrainCanvasNode() != entt::null;

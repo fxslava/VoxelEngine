@@ -50,6 +50,14 @@ EditorShortcuts::EditorShortcuts() {
     add(A::ToggleGizmoSpace, "Transform.ToggleSpace", "Local or world axes", "Transform", S::Viewport, {ImGuiKey_X}, I::Toggle, gizmo);
     add(A::ToggleSnap, "Transform.ToggleSnap", "Toggle snap", "Transform", S::Viewport, {ImGuiKey_V}, I::Toggle, gizmo);
 
+    auto modeling = +[](const C& c) { return c.hovered && !c.sculpt && !c.picking && !c.busy; };
+    add(A::SelectObject, "Model.Select", "Select visible surface", "Modeling", S::Viewport,
+        {ImGuiKey_MouseLeft}, I::Press, modeling);
+    add(A::ToggleObject, "Model.Toggle", "Add or remove from selection", "Modeling", S::Viewport,
+        {ctrl | ImGuiKey_MouseLeft}, I::Press, modeling);
+    add(A::CycleObject, "Model.Cycle", "Cycle overlapping primitives", "Modeling", S::Viewport,
+        {shift | ImGuiKey_MouseLeft}, I::Press, modeling);
+
     auto cursor = [&](A a, const char* direction, Key key) {
         add(a, std::string("Picker.") + direction, std::string("Move cursor ") + direction,
             "Picker", S::Tool, {key}, I::Repeat, nullptr, "Picker");

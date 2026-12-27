@@ -2,20 +2,29 @@
 #define ROCK_SDF_CUH
 
 #include <stdint.h>
+#ifdef __CUDACC__
+#define ROCK_INLINE __device__ __forceinline__
+#define ROCK_FN __device__
+#else
+#include <cmath>
+namespace compute::svo {
+#define ROCK_INLINE inline
+#define ROCK_FN inline
+#endif
 
-__device__ __forceinline__ uint32_t hashU32(uint32_t x) {
+ROCK_INLINE uint32_t hashU32(uint32_t x) {
     x ^= x >> 16; x *= 0x7feb352du;
     x ^= x >> 15; x *= 0x846ca68bu;
     x ^= x >> 16;
     return x;
 }
 
-__device__ __forceinline__ uint32_t hashLattice(int ix, int iy, int iz, uint32_t seed) {
-    uint32_t h = (uint32_t)(ix * 73856093) ^ (uint32_t)(iy * 19349663) ^ (uint32_t)(iz * 83492791);
+ROCK_INLINE uint32_t hashLattice(int ix, int iy, int iz, uint32_t seed) {
+    uint32_t h = uint32_t(ix) * 73856093u ^ uint32_t(iy) * 19349663u ^ uint32_t(iz) * 83492791u;
     return hashU32(h ^ (seed * 0x9e3779b9u));
 }
 
-__device__ __forceinline__ float gradDot(uint32_t h, float x, float y, float z) {
+ROCK_INLINE float gradDot(uint32_t h, float x, float y, float z) {
     switch (h & 15u) {
         case  0: return  x + y;
         case  1: return -x + y;
@@ -36,11 +45,11 @@ __device__ __forceinline__ float gradDot(uint32_t h, float x, float y, float z) 
     }
 }
 
-__device__ __forceinline__ float fade(float t) {
+ROCK_INLINE float fade(float t) {
     return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
 }
 
-__device__ float perlin3(float x, float y, float z, uint32_t seed) {
+ROCK_FN float perlin3(float x, float y, float z, uint32_t seed) {
     const float fx = floorf(x), fy = floorf(y), fz = floorf(z);
     const int ix = (int)fx, iy = (int)fy, iz = (int)fz;
 
@@ -67,7 +76,7 @@ __device__ float perlin3(float x, float y, float z, uint32_t seed) {
     return y0 + w * (y1 - y0);
 }
 
-__device__ float ridgedFbm(float x, float y, float z, uint32_t octaves, uint32_t seed) {
+ROCK_FN float ridgedFbm(float x, float y, float z, uint32_t octaves, uint32_t seed) {
     float sum = 0.0f, norm = 0.0f;
     float amp = 1.0f, freq = 1.0f;
 
@@ -89,7 +98,7 @@ __device__ float ridgedFbm(float x, float y, float z, uint32_t octaves, uint32_t
     return (norm > 0.0f) ? (sum / norm) : 0.0f;
 }
 
-__device__ __forceinline__ void warpPoint(float& x, float& y, float& z,
+ROCK_INLINE void warpPoint(float& x, float& y, float& z,
                                           float strength, float freq, uint32_t seed) {
     if (strength == 0.0f) return;
 
@@ -103,7 +112,7 @@ __device__ __forceinline__ void warpPoint(float& x, float& y, float& z,
     z += wz * s;
 }
 
-__device__ __forceinline__ float rockSdfLocal(float px, float py, float pz,
+ROCK_INLINE float rockSdfLocal(float px, float py, float pz,
                                               float radius, float ridgeAmplitude,
                                               float noiseFrequency, float warpStrength,
                                               uint32_t octaves, uint32_t seed) {
@@ -120,4 +129,9 @@ __device__ __forceinline__ float rockSdfLocal(float px, float py, float pz,
     return len - radius - displacement;
 }
 
+#undef ROCK_INLINE
+#undef ROCK_FN
+#ifndef __CUDACC__
+}
+#endif
 #endif

@@ -1,5 +1,6 @@
 #pragma once
 #include "editor/input/editorShortcuts.h"
+#include "editor/modelQuery.h"
 #include <entt/entt.hpp>
 
 #include <cstdint>
@@ -58,6 +59,8 @@ namespace editor {
         void drawOutliner(bool* open);
         void drawInspector(bool* open);
 
+        ModelQuery modelQuery;
+        void selectAt(float ndcX,float ndcY,bool toggle,bool cycle);
         void renameSelection();
         bool consumeFocusRequest();
 

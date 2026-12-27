@@ -261,6 +261,7 @@ namespace editor {
                                          ? context->queryGeometryTrace()
                                          : core::GeometryTraceStatus{});
 
+        if (scene) sceneHierarchy.modelQuery.poll(*scene,currentMode == EditorMode::Edit);
         viewportPanel.draw(sceneTexture, view, projection);
 
         routeTraceRequests();
@@ -384,6 +385,14 @@ namespace editor {
         if (keyboard.consume(EditorAction::Settings)) {
             showEditorSettings = true;
             ImGui::SetWindowFocus("Editor Settings");
+        }
+        const bool toggle = keyboard.consume(EditorAction::ToggleObject);
+        const bool cycle = keyboard.consume(EditorAction::CycleObject);
+        if (keyboard.consume(EditorAction::SelectObject) || toggle || cycle) {
+            const auto point=ImGui::GetIO().MousePos, origin=viewportPanel.imageOrigin();
+            const auto size=viewportPanel.imageExtent();
+            const float x=std::floor(point.x-origin.x)+.5f,y=std::floor(point.y-origin.y)+.5f;
+            sceneHierarchy.selectAt(2*x/size.x-1,1-2*y/size.y,toggle,cycle);
         }
         if (keyboard.consume(EditorAction::Pick)) viewportPanel.pickAtPointer();
         if (keyboard.consume(EditorAction::Activate)) viewportPanel.setSculptMode(true);
@@ -551,6 +560,9 @@ namespace editor {
                 ImGui::TextUnformatted("DX12 Compute  /  Procedural editing");
                 ImGui::Separator();
                 ImGui::TextUnformatted("Right drag to look. Hold right and use WASD, Q/E to fly.");
+                ImGui::Text("Select visible object    %s", keyboard.labelFor(EditorAction::SelectObject));
+                ImGui::Text("Toggle selection    %s", keyboard.labelFor(EditorAction::ToggleObject));
+                ImGui::Text("Cycle overlapping shapes    %s", keyboard.labelFor(EditorAction::CycleObject));
                 ImGui::Text("Frame selection    %s", keyboard.labelFor(EditorAction::FocusSelection));
                 ImGui::TextUnformatted("Use + Add for a new layer or click an empty operator slot.");
                 ImGui::TextUnformatted("Change the layer blend in Details to add or subtract a shape.");

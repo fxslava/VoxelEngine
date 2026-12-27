@@ -74,6 +74,7 @@ namespace editor {
         setCursorConfined(false);
 
         bootTask.join();
+        editorUI.hierarchy().modelQuery.shutdown();
         terrainScript.shutdown();
         terrainPanel.shutdown();
         brushDispatch={};
@@ -199,6 +200,9 @@ namespace editor {
                              VoxelizeAutoStart{ runOptions.voxelizeOnStartup,
                                                  runOptions.voxelizeLayer,
                                                  runOptions.voxelizeAfterFrame });
+#ifdef ENGINE_EDITOR
+        editorUI.hierarchy().modelQuery.capture = [this] { return terrainSampler(true); };
+#endif
         voxelizeService.setSamplerFactory([this](bool live) { return terrainSampler(live); }, &terrainPanel);
 
         if (runOptions.showProfiler) {

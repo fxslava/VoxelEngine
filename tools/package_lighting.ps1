@@ -36,6 +36,17 @@ foreach($name in 'Portable','DX12'){
                 Set-Content "$root/$entry" -Encoding ascii
         }
     }
+    Copy-Item "$PSScriptRoot/../docs/wave8-lighting-guide.md" "$pkg/Lighting.md"
+    python -B -c "import json,sys;sys.path.insert(0,'tools');from lighting_replay import chamber;print(json.dumps(chamber(),indent=2))" |
+        Set-Content "$pkg/config/chamber.json" -Encoding ascii
+    if($LASTEXITCODE){throw 'Could not generate chamber replay'}
+    @('@echo off','cd /d "%~dp0" || exit /b 1','setlocal','set ISOLITH_ADAPTIVE=1',
+        'if not exist "captures" mkdir "captures"',
+        "EditorApp.exe --backend $backend --no-splash --scene assets/scenes/MountainCaves.scene --headless-size 960 540 --headless-camera 92 162 -275 --headless-pitch 0.08 --headless-pivot 12 --terrain-script config/chamber.json --exit-after-frame 841 --capture-dir captures",
+        'exit /b %errorlevel%') | Set-Content "$pkg/ReplayLightingChamber.cmd" -Encoding ascii
+    foreach($file in 'Lighting.md','ReplayLightingChamber.cmd','config/chamber.json'){
+        $receipt.sha256[$file]=(Get-FileHash "$pkg/$file").Hash
+    }
     Move-Item "$pkg/config/wave4.json" "$root/$name-build-inputs.json"
     $receipt | ConvertTo-Json -Depth 6 | Set-Content "$pkg/config/lighting.json"
     if($Archive){[IO.Compression.ZipFile]::CreateFromDirectory($pkg,"$root/ISOLITH-Lighting-$name.zip")}

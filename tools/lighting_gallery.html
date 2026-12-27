@@ -34,13 +34,17 @@ small{color:#a3b6b8}#compare{margin-left:auto}#pairs{max-width:80vw}details{marg
 <input id="wipe" aria-label="Comparison divider" type="range" min="0" max="100" step=".1" value="48"></div>
 <div class="bar"><label>A <select id="left"></select></label><label>B <select id="right"></select></label>
 <button id="flip">Swap</button><button id="solo">Show B</button></div>
-<small>Drag the divider or use the arrow keys to inspect both captures. Camera changes are marked in the menus.</small>
+<small>Drag the divider or use the arrow keys to inspect both captures. Camera changes are marked in the menus. On the ceiling test, scrub through recorded indirect frames after each edit.</small>
+<div class="bar" id="progress"><label>Indirect light
+<select id="sequence" aria-label="Transport sequence"><option>After opening</option><option>After closing</option></select></label>
+<input id="step" aria-label="Time after edit" type="range" min="0" max="8" value="0" style="flex:1;accent-color:#a6e8ca">
+<output id="elapsed" style="min-width:9ch">Scrub B</output></div>
 <div id="gpu"></div><p id="measurement"></p>
 <details><summary>How to read these results</summary>
 <p>The two editors run the same scripted camera route. Each image comes directly from a scene render target. Entrance and Canyon use the scene tone mapping. The +4 EV view raises indirect exposure by four stops. No image processing was applied to the PNGs.</p>
 <p>The chamber is cut into a working copy of MountainCaves revision 288. A white overhead sun illuminates an 8 × 8 m floor patch through an opening. Sky intensity is zero. Only the floor material changes from red to neutral. The white wall receives light from the patch. An overhead block is entirely above the camera frustum. Undo removes the block and later restores the roof.</p>
 <p>The reference integrates the floor patch with 96 × 96 Gauss–Legendre samples for each of 49 wall positions. Results use linear RGB after reversing display gamma 2.2. The ideal Lambertian model omits specular loss, marching cubes rounding and shadow filtering. Footprint overlap is intersection over union using a red-channel threshold of 0.5.</p>
-<p>Timings are median GPU timestamps for static frames 90–133. They omit scene loading and capture readback. The shadow and probe memory figures cover the depth textures and irradiance atlas alone. The raw traces record initialized and pending probe counts before each scripted frame.</p></details>
+<p>Timings are median GPU timestamps for static frames 90–133 for Canyon and the chamber, and 250–293 for the entrance. They omit scene loading and capture readback. The shadow and probe memory figures cover the depth textures and irradiance atlas alone. The raw traces record initialized and pending probe counts before each scripted frame.</p></details>
 <footer><a id="log">Engine log</a><a id="script">Replay commands</a><a id="run">Launch and hashes</a><a id="profile">GPU profile</a></footer>
 </main>
 <script>
@@ -79,12 +83,30 @@ function render(){
    $('image'+side).src=key+'/frame-'+f+'.png'; $('tag'+side).textContent=label+' · '+f
  }wipe()
 }
+const progression=[
+ ['First bounce','Second bounce','Early bounce','Bounce 12','Bounce 24','Bounce 48','Bounce 80','Bounce 107','Red bounce'],
+ ['Restore bounce 1','Restore bounce 2','Restore bounce 14','Restore bounce 35','Restored indirect','Restore bounce 160','Restore bounce 240']
+];
+function advance(){
+ const i=$('sequence').selectedIndex, list=progression[i];
+ $('step').max=list.length-1;
+ const label=list[+$('step').value];
+ $('left').value=i?'Red bounce':'Closed indirect';
+ $('right').value=label;
+ $('elapsed').textContent='+'+(frames[key][label]-(i?595:141))+' frames';
+ $('wipe').value=0;
+ render()
+}
+$('step').oninput=advance;
+$('sequence').onchange=()=>{$('step').value=0;advance()};
 function pair(){
+ $('elapsed').textContent='Scrub B';
  let [name,a,b]=choices[$('pairs').selectedIndex];
  $('left').value=a;$('right').value=b;$('wipe').value=48;render()
 }
 function refresh(){
  key=$('compare').value+'/'+scene;
+ $('progress').style.display=scene==='chamber'?'flex':'none';
  const [name,note,pairs]=layouts[scene];
  for(let id in layouts)$('btn'+id).setAttribute('aria-pressed',String(scene===id));
  $('subject').textContent=name;$('note').textContent=note;

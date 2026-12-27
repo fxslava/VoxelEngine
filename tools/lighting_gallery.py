@@ -30,4 +30,3 @@ if not metrics:
 page = Path(__file__).with_suffix('.html').read_text(encoding='utf-8')
 page = page.replace('/*RECORDS*/',json.dumps([items,metrics],allow_nan=False))
 (dest/'index.html').write_text(page,encoding='utf-8')
-

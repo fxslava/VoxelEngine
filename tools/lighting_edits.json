@@ -1,0 +1,20 @@
+[
+  {"op":"lighting","updateBudget":96,"probeMemoryMB":4,"resolution":1024,"azimuth":120,"elevation":68,"atFrame":12},
+  {"op":"capture","label":"Original","atFrame":165},
+  {"op":"height","layer":1,"order":0,"dabs":[{"tool":"raise","center":[0,520,4],"radius":12,"strength":3}]},
+  {"op":"voxel","layer":897,"order":221,"dabs":[{"tool":"subtract","center":[0,520,4],"radius":9,"strength":1}]},
+  {"op":"undo"},
+  {"op":"redo"},
+  {"op":"lighting","probeMemoryMB":1,"resolution":512,"cascades":1,"pcf":0,"atFrame":189},
+  {"op":"primitive","shape":"Sphere","name":"Lighting test","center":[0,520,4],"radius":12,"blend":1,"atFrame":192},
+  {"op":"lighting","shadows":false,"gi":false,"atFrame":202},
+  {"op":"lighting","shadows":true,"gi":true,"resolution":2048,"cascades":4,"probeMemoryMB":16,"pcf":2,"atFrame":205},
+  {"op":"capture","label":"Live cut","atFrame":251},
+  {"op":"bake","name":"Lighting test"},
+  {"op":"capture","label":"Baked cut","atFrame":328},
+  {"op":"layer","visible":false},
+  {"op":"capture","label":"Hidden","atFrame":405},
+  {"op":"layer","visible":true},
+  {"op":"lighting","updateBudget":256,"probeDensity":1.5,"exposure":0.5,"toneMap":1,"atFrame":421},
+  {"op":"capture","label":"Revealed","atFrame":531}
+]

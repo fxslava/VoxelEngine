@@ -4,6 +4,12 @@ Open **Window > Lighting** in either editor. Select **Lit** on the viewport tool
 
 The panel edits the open scene. **File > Save Scene As** preserves a separate copy of the original. The scene stores lighting controls and the selected diagnostic view, so return to **Combined** before saving a scene for normal use. Older scenes start with daylight settings. GPU caches and counters stay out of the scene file.
 
+## Replay the excavation
+
+Use LaunchLightingCanyon.cmd or LaunchLightingCaves.cmd for interactive exploration. The Portable launchers select native CUDA. The DX12 folder runs independently of the NVIDIA toolkit. Allow the terrain and material pages to settle after a long move.
+
+ReplayLightingChamber.cmd runs a scripted 960 × 540 session in the local MountainCaves copy. The script creates a dark room, opens its roof, tests an overhead blocker, changes the fixture floor and undoes the cut. It writes frames in captures. Look at frames 140, 263 and 836 for the sealed, open and restored states. Frames 260 and 448 show red and neutral bounce. No edits are saved to the scene by the replay. The offline gallery includes a time slider for stepping through those changes.
+
 ## Start with a preset
 
 Use the **Light** menu to apply a starting point. Each preset restores Combined view, ACES, sunlight, sky, shadows and GI. Your chosen cascade quality, probe spacing and work budgets stay in place.

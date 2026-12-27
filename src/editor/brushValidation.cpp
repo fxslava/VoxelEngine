@@ -1,4 +1,5 @@
 #include "editor/brushValidation.h"
+#include "editor/smoothValidation.h"
 #include "compute/svo/terrainAuthoring.h"
 #include "compute/svo/terrainTiming.h"
 #include "core/logger.h"
@@ -278,7 +279,12 @@ struct Probe {
 
 bool validateBrushKernels(void* device) {
     const auto previous = terrainTiming;
-    const bool passed = device && Probe(device).test();
+    const bool clay = device && Probe(device).test();
+    const bool smooth = device && smooth_validation::run(makeTerrainDispatch(device),[](const auto& r,bool ok) {
+        LOG_INFO("[SmoothValidation] backend={} voxel={} cold={} sign={} fps={} borders={} center={} expected={} max_error={} drift={} passed={}",
+                 backend,r.voxel,r.cold,r.sign,r.fps,r.borders,r.center,r.expected,r.maxError,r.drift,int(ok));
+    });
+    const bool passed = clay && smooth;
     terrainTiming = previous;
     LOG_INFO("[BrushValidation] backend={} passed={}",backend,int(passed));
     return passed;

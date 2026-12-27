@@ -102,7 +102,7 @@ bool CoordinatorResidency::mayEvict(PageKey key) const {
     if (!m_arena) return false;
 
     const uint32_t slot = m_arena->slotOf(macroOf(key));
-    // A grant awaiting data has no slot owner yet. Leaving visibility must release it too.
+    // An unbound grant can be returned without consulting the arena's pins.
     return slot == kInvalidSlot || m_arena->mayEvictSlot(slot);
 }
 

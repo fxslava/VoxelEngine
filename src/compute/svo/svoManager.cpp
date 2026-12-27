@@ -1,4 +1,6 @@
+#include "compute/svo/wave41Trace.h"
 #include "compute/svo/svoManager.h"
+#include "compute/svo/cudaTransferTrace.h"
 #include "compute/memory/unifiedPagePool.h"
 #include "compute/svo/coarsePageSpace.h"
 #include "compute/svo/meshBuilder.h"
@@ -10,6 +12,12 @@
 #include <cmath>
 
 namespace compute::svo {
+    static void tracePhysicalMapping(uint32_t lod, uint32_t index, uint32_t before, uint32_t after) {
+        if (before == after || (!svoPageIsResident(before) && !svoPageIsResident(after))) return;
+        // Flat table indices stay in their cascade namespace, including the
+        // full unsigned page state for transitions to a sentinel.
+        tracePage("physicalMapping",{lod,int(index),0,0},before,after);
+    }
     SvoManager::SvoManager() = default;
     SvoManager::~SvoManager()
     {
@@ -163,6 +171,7 @@ namespace compute::svo {
         if (cx >= 0 && cx < (int)m_gridX && cy >= 0 && cy < (int)m_gridY && cz >= 0 && cz < (int)m_gridZ) {
             uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;
 
+            if (wave41Tracing()) tracePhysicalMapping(0,macroIdx,m_hostPageTable[macroIdx],pageIndex);
             m_hostPageTable[macroIdx] = pageIndex;
             markTableEntryDirty(macroIdx);
             noteChunkGainedDensity(macroIdx);
@@ -181,7 +190,7 @@ namespace compute::svo {
 
         const size_t offsetBytes = m_dirtyBegin[back] * sizeof(uint32_t);
         const size_t spanBytes   = (m_dirtyEnd[back] - m_dirtyBegin[back]) * sizeof(uint32_t);
-        CUDA_CHECK(cuMemcpyHtoDAsync(m_devicePageTable[back] + offsetBytes,
+        CUDA_CHECK(traffic::h2d(traffic::Table, 301, m_devicePageTable[back] + offsetBytes,
                                      m_hostPageTable + m_dirtyBegin[back], spanBytes, stream));
 
         m_dirtyBegin[back] = SIZE_MAX;
@@ -246,6 +255,7 @@ namespace compute::svo {
 
         if (cx >= 0 && cx < (int)m_gridX && cy >= 0 && cy < (int)m_gridY && cz >= 0 && cz < (int)m_gridZ) {
             const uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;
+            if (wave41Tracing()) tracePhysicalMapping(0,macroIdx,m_hostPageTable[macroIdx],SVO_PAGE_EMPTY);
             m_hostPageTable[macroIdx] = SVO_PAGE_EMPTY;
             markTableEntryDirty(macroIdx);
             ++m_tableVersion;
@@ -272,6 +282,7 @@ namespace compute::svo {
 
         if (cx >= 0 && cx < (int)m_gridX && cy >= 0 && cy < (int)m_gridY && cz >= 0 && cz < (int)m_gridZ) {
             const uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;
+            if (wave41Tracing()) tracePhysicalMapping(0,macroIdx,m_hostPageTable[macroIdx],SVO_PAGE_EMPTY);
             m_hostPageTable[macroIdx] = SVO_PAGE_EMPTY;
             markTableEntryDirty(macroIdx);
             ++m_tableVersion;
@@ -404,6 +415,7 @@ namespace compute::svo {
     void SvoManager::markPageSolid(int32_t cx, int32_t cy, int32_t cz) const {
         if (cx >= 0 && cx < (int)m_gridX && cy >= 0 && cy < (int)m_gridY && cz >= 0 && cz < (int)m_gridZ) {
             uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;
+            if (wave41Tracing()) tracePhysicalMapping(0,macroIdx,m_hostPageTable[macroIdx],SVO_PAGE_SOLID);
             m_hostPageTable[macroIdx] = SVO_PAGE_SOLID;
             markTableEntryDirty(macroIdx);
             noteChunkGainedDensity(macroIdx);
@@ -414,6 +426,7 @@ namespace compute::svo {
     void SvoManager::markPageFallback(int32_t cx, int32_t cy, int32_t cz) const {
         if (cx >= 0 && cx < (int)m_gridX && cy >= 0 && cy < (int)m_gridY && cz >= 0 && cz < (int)m_gridZ) {
             uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;
+            if (wave41Tracing()) tracePhysicalMapping(0,macroIdx,m_hostPageTable[macroIdx],SVO_PAGE_FALLBACK);
             m_hostPageTable[macroIdx] = SVO_PAGE_FALLBACK;
             markTableEntryDirty(macroIdx);
             ++m_tableVersion;
@@ -573,7 +586,7 @@ namespace compute::svo {
                 }
             }
 
-            CUDA_CHECK(cuMemcpyHtoDAsync(m_dParentChain[base], chain,
+            CUDA_CHECK(traffic::h2d(traffic::Table, 302, m_dParentChain[base], chain,
                                          sizeof(ParentGpu) * count, stream));
         }
     }
@@ -608,6 +621,7 @@ namespace compute::svo {
             return false;
         }
 
+        if (wave41Tracing()) tracePhysicalMapping(lod,groupIndex,m_coarseHostTable[lod][groupIndex],pageIndex);
         m_coarseHostTable[lod][groupIndex] = pageIndex;
         markCoarseEntryDirty(lod, groupIndex);
         return true;
@@ -617,6 +631,7 @@ namespace compute::svo {
         if (!coarseCascadeReady(lod)) return;
         if (groupIndex >= m_coarseTableCells[lod]) return;
 
+        if (wave41Tracing()) tracePhysicalMapping(lod,groupIndex,m_coarseHostTable[lod][groupIndex],SVO_PAGE_COMPRESSED);
         m_coarseHostTable[lod][groupIndex] = SVO_PAGE_COMPRESSED;
         markCoarseEntryDirty(lod, groupIndex);
     }
@@ -636,7 +651,7 @@ namespace compute::svo {
         const size_t first     = m_coarseDirtyBegin[lod][back];
         const size_t offsetBytes = first * sizeof(uint32_t);
         const size_t spanBytes   = (m_coarseDirtyEnd[lod][back] - first) * sizeof(uint32_t);
-        CUDA_CHECK(cuMemcpyHtoDAsync(m_coarseDeviceTable[lod][back] + offsetBytes,
+        CUDA_CHECK(traffic::h2d(traffic::Table, 303, m_coarseDeviceTable[lod][back] + offsetBytes,
                                      m_coarseHostTable[lod] + first,
                                      spanBytes, stream));
 
@@ -674,6 +689,7 @@ namespace compute::svo {
 
         const uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;
         const uint32_t previous = m_hostPageTable[macroIdx];
+        if (wave41Tracing()) tracePhysicalMapping(0,macroIdx,m_hostPageTable[macroIdx],pageIndex);
         m_hostPageTable[macroIdx] = pageIndex;
         markTableEntryDirty(macroIdx);
 
@@ -696,6 +712,7 @@ namespace compute::svo {
     void SvoManager::markPageCompressed(int32_t cx, int32_t cy, int32_t cz) const {
         if (cx >= 0 && cx < (int)m_gridX && cy >= 0 && cy < (int)m_gridY && cz >= 0 && cz < (int)m_gridZ) {
             uint32_t macroIdx = (cy * m_gridX * m_gridZ) + (cz * m_gridX) + cx;
+            if (wave41Tracing()) tracePhysicalMapping(0,macroIdx,m_hostPageTable[macroIdx],SVO_PAGE_COMPRESSED);
             m_hostPageTable[macroIdx] = SVO_PAGE_COMPRESSED;
             markTableEntryDirty(macroIdx);
             ++m_tableVersion;
@@ -715,6 +732,7 @@ namespace compute::svo {
         const uint32_t previous = m_hostPageTable[macroIdx];
         if (previous != SVO_PAGE_EMPTY && previous != SVO_PAGE_FALLBACK) return false;
 
+        if (wave41Tracing()) tracePhysicalMapping(0,macroIdx,m_hostPageTable[macroIdx],state);
         m_hostPageTable[macroIdx] = state;
         markTableEntryDirty(macroIdx);
         ++m_tableVersion;
@@ -773,6 +791,7 @@ namespace compute::svo {
         if (previous == state) return false;
         if (previous != SVO_PAGE_COMPRESSED && previous != SVO_PAGE_EMPTY) return false;
 
+        if (wave41Tracing()) tracePhysicalMapping(lod,groupIndex,m_coarseHostTable[lod][groupIndex],state);
         m_coarseHostTable[lod][groupIndex] = state;
         markCoarseEntryDirty(lod, groupIndex);
         return true;
@@ -793,6 +812,7 @@ namespace compute::svo {
 
             if (!svoPageIsResident(m_hostPageTable[unitIndex])) return false;
 
+            if (wave41Tracing()) tracePhysicalMapping(0,unitIndex,m_hostPageTable[unitIndex],state);
             m_hostPageTable[unitIndex] = state;
             markTableEntryDirty(unitIndex);
             ++m_tableVersion;
@@ -804,6 +824,7 @@ namespace compute::svo {
 
         if (!svoPageIsResident(m_coarseHostTable[lod][unitIndex])) return false;
 
+        if (wave41Tracing()) tracePhysicalMapping(lod,unitIndex,m_coarseHostTable[lod][unitIndex],state);
         m_coarseHostTable[lod][unitIndex] = state;
         markCoarseEntryDirty(lod, unitIndex);
         ++m_tableVersion;

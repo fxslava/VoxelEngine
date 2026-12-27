@@ -280,6 +280,36 @@ TEST_F(CascadeBudgetTest, AnAncestorCannotBeTakenOutFromUnderAResidentChild) {
     EXPECT_EQ(co.brokenMipChains(), 0u);
 }
 
+TEST_F(CascadeBudgetTest, StalePairUsesFreeSupplyAndRechecksHeatAtCommit) {
+    bringUp(2, 1);
+    const auto a = makePageKey(1,0,0,0);
+    const auto b = makePageKey(2,0,0,0);
+    const auto c = makePageKey(3,0,0,0);
+    const auto original = request(a);
+    ASSERT_NE(original,kInvalidPage);
+    std::vector<PageOperation> ops(2);
+    ops[0].addKey = a;  // already granted by another plan
+    ops[1].addKey = b;
+    ops[1].evictKey = a;
+    ASSERT_EQ(co.applyOperations(ops),2u);
+    EXPECT_FALSE(ops[1].evicted);
+    EXPECT_EQ(co.pageOf(a),original);
+    ASSERT_EQ(co.freePages(),0u);
+    ops.resize(1);
+    ops[0].addKey = c;
+    ops[0].evictKey = a;
+    co.beginFrame();
+    ASSERT_TRUE(co.noteVisible(a));
+    EXPECT_EQ(co.applyOperations(ops),0u);
+    EXPECT_TRUE(owner[0].revoked.empty());
+    co.beginFrame();
+    ASSERT_EQ(co.applyOperations(ops),1u);
+    EXPECT_TRUE(ops[0].evicted);
+    EXPECT_EQ(co.pageOf(c),original);
+    EXPECT_EQ(owner[0].revoked,std::vector<PageKey>{a});
+    EXPECT_TRUE(pool.validate());
+}
+
 TEST(UnifiedPagePoolTest, HandsOutPagesFifoAndWrapsItsRing) {
     UnifiedPagePool pool;
     pool.adopt(0, 8);

@@ -1,5 +1,6 @@
 #pragma once
 #include "material/atlas.h"
+#include "compute/svo/wave41Trace.h"
 #include "renderer/passes/iRenderPass.h"
 #include "rhi/dxHelper.h"
 #ifndef VOXEL_DX12_ONLY
@@ -89,7 +90,19 @@ class MaterialPass {
         r.Transition={b,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,from,to};
         cmd->ResourceBarrier(1,&r);
     }
+    template<int Plane>
+    static void traceMaterial(const char* event,Key k,U slot,U generation) {
+        // Keep the signed brick level and the three physical namespaces distinct.
+        using namespace compute::svo;
+        if (auto* f=wave41Stream())
+            std::fprintf(f,"%llu,material.%s.%s,%d,%d,%d,%d,%u,%u\n",
+                static_cast<unsigned long long>(wave41Micros()),
+                Plane==0 ? "surface" : Plane==1 ? "solid" : "decoded",
+                event,k.lod,k.x,k.y,k.z,slot,generation);
+    }
     void initialize(){
+        if (compute::svo::wave41Tracing())
+            atlas.observeResidency(traceMaterial<0>,traceMaterial<1>,traceMaterial<2>);
         auto path=core::getAssetFullPath(L"shaders/w6Feedback.hlsl");
         clear=manager->getComputePSO("W6Clear",{path,L"Clear",L"cs_6_2",{}});
         gather=manager->getComputePSO("W6Gather",{path,L"Gather",L"cs_6_2",{}});

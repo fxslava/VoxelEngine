@@ -86,8 +86,7 @@ namespace compute {
             return;
         }
 
-        // Every block is still on the device. Skipping this frame's capture is the right
-        // answer -- the alternative is waiting on the device from the frame loop.
+        // Skip capture while all blocks are busy.
     }
 
     void CudaGpuProfiler::endFrame() {
@@ -118,8 +117,7 @@ namespace compute {
 
         CUDA_CHECK(cuEventRecord(zone.begin, stream));
 
-        // The token carries the block so a zone opened before a frame flip cannot close
-        // against whatever block replaced it.
+        // The token encodes both the block and the slot.
         return static_cast<int32_t>((static_cast<uint32_t>(m_openBlock) << 16) | slot);
     }
 
@@ -149,9 +147,7 @@ namespace compute {
         for (Block& block : m_blocks) {
             if (!block.pending) continue;
 
-            // The last event recorded is the last one to land, so one query settles the
-            // whole block. cuEventQuery never blocks -- that is the contract this class
-            // is built on.
+            // Check every closed zone. Nested zones may close in reverse allocation order.
             bool complete = true;
             for (uint32_t i = 0; i < block.used; ++i) {
                 const Zone& zone = block.zones[i];

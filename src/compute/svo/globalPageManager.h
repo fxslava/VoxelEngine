@@ -67,7 +67,6 @@ namespace compute::svo {
                                const std::unordered_set<PageKey>* protectedPages = nullptr,
                                const std::unordered_map<PageKey, VistaDemand>* priorities = nullptr);
 
-        void retireColdLeaves(const std::unordered_set<PageKey>& protectedPages, uint64_t retainSince);
 
         const PageResidencyStats& residencyStats() const { return m_residency; }
         void resetResidencyStats() { m_residency = PageResidencyStats{}; }

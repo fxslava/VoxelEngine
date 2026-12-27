@@ -1,4 +1,5 @@
 #include "compute/svo/sectorCodec.h"
+#include "compute/svo/cudaTransferTrace.h"
 #include "compute/streaming/stagingRing.h"
 #include "core/profiler.h"
 
@@ -116,7 +117,7 @@ namespace compute::svo {
     void SectorEncoder::destroy() {
         if (m_cuda && m_cuda->isAvailable()) {
             if (m_stage != Stage::Idle) drain();
-            if (m_event) CUDA_CHECK(cuEventSynchronize(m_event));
+            if (m_event) CUDA_CHECK(traffic::eventSync(traffic::Staging, 1001, m_event));
         }
 
         if (m_event) { cuEventDestroy(m_event); m_event = nullptr; }
@@ -138,7 +139,7 @@ namespace compute::svo {
         if (!stream) stream = m_cuda->getMainStream();
         if (!stream || !m_event) return false;
         // A cancelled or failed gather may still own the encoder's input.
-        CUDA_CHECK(cuStreamWaitEvent(stream, m_event, 0));
+        CUDA_CHECK(traffic::wait(traffic::Staging, 1002, stream, m_event, 0));
 
         const uint32_t count = static_cast<uint32_t>(request.pageIndices.size());
         if (count == 0 || count > kPagesPerSector) return false;
@@ -157,14 +158,14 @@ namespace compute::svo {
             const CUdeviceptr src =
                 request.poolBase + static_cast<size_t>(request.pageIndices[i]) * SVO_PAGE_VOXELS;
             const CUdeviceptr dst = m_dGather + static_cast<size_t>(i) * SVO_PAGE_VOXELS;
-            CUDA_CHECK(cuMemcpyDtoDAsync(dst, src, SVO_PAGE_VOXELS, stream));
+            CUDA_CHECK(traffic::d2d(traffic::Staging, 1003, dst, src, SVO_PAGE_VOXELS, stream));
         }
 
         m_raw = (request.storage == VoxelStorageMode::Raw || sectorCodecBypassed())
              && request.cls == BitstreamClass::Voxelized;
 
         if (m_raw) {
-            CUDA_CHECK(cuMemcpyDtoHAsync(m_pinnedPayload, m_dGather,
+            CUDA_CHECK(traffic::d2h(traffic::Staging, 1004, m_pinnedPayload, m_dGather,
                                          static_cast<size_t>(count) * SVO_PAGE_VOXELS, stream));
             CUDA_CHECK(cuEventRecord(m_event, stream));
 
@@ -200,7 +201,7 @@ namespace compute::svo {
     SectorEncoder::Poll SectorEncoder::poll() {
         if (m_stage == Stage::Idle) return Poll::Idle;
 
-        const CUresult ready = cuEventQuery(m_event);
+        const CUresult ready = traffic::poll(traffic::Staging, 1005, m_event);
         if (ready == CUDA_ERROR_NOT_READY) return Poll::Running;
         if (ready != CUDA_SUCCESS) {
             LOG_ERROR("[SectorEncoder] Event query failed for sector {} of LOD{}; abandoning.",
@@ -268,7 +269,7 @@ namespace compute::svo {
         while (m_stage != Stage::Idle) {
             result = poll();
             if (result == Poll::Completed || result == Poll::Failed) return result;
-            if (cuEventSynchronize(m_event) != CUDA_SUCCESS) return Poll::Failed;
+            if (traffic::eventSync(traffic::Staging, 1006, m_event) != CUDA_SUCCESS) return Poll::Failed;
         }
         return result;
     }
@@ -370,7 +371,7 @@ namespace compute::svo {
         if (bytes <= m_containerCapacity) return true;
         if (!m_cuda || bytes > m_stagingCapacity - kPageIndexBytes) return false;
         if (m_dContainer && m_pressure == Pressure::Defer
-            && cuEventQuery(m_containerDone) != CUDA_SUCCESS) {
+            && traffic::poll(traffic::Staging, 1007, m_containerDone) != CUDA_SUCCESS) {
             m_deferred = true;
             ++m_stagingDeferrals;
             return false;
@@ -378,7 +379,7 @@ namespace compute::svo {
         CUdeviceptr next = 0;
         if (cuMemAlloc(&next, bytes) != CUDA_SUCCESS) return false;
         if (m_dContainer) {
-            if (m_pressure == Pressure::Wait) CUDA_CHECK(cuEventSynchronize(m_containerDone));
+            if (m_pressure == Pressure::Wait) CUDA_CHECK(traffic::eventSync(traffic::Staging, 1008, m_containerDone));
             CUDA_CHECK(cuMemFree(m_dContainer));
         }
         m_dContainer = next;
@@ -418,7 +419,7 @@ namespace compute::svo {
         const StagingRegion& oldest = m_stagingLive.front();
         CUevent done = m_stagingEvents[oldest.event];
 
-        if (cuEventQuery(done) == CUDA_ERROR_NOT_READY) {
+        if (traffic::poll(traffic::Staging, 1009, done) == CUDA_ERROR_NOT_READY) {
             if (!blocking) return false;
 
             // The host has run further ahead of the stream than the ring is deep. Waiting
@@ -426,7 +427,7 @@ namespace compute::svo {
             // stagingWaits means the ring is too small for the queue, not that the copies
             // are slow.
             PROFILE_CPU("codec: staging wait");
-            CUDA_CHECK(cuEventSynchronize(done));
+            CUDA_CHECK(traffic::eventSync(traffic::Staging, 1010, done));
             ++m_stagingWaits;
         }
 
@@ -642,13 +643,13 @@ namespace compute::svo {
                 // Reusing the decoder's one scratch container across queues needs an
                 // ordering edge even when their pinned input regions are disjoint.
                 if (m_containerStream && m_containerStream != stream)
-                    CUDA_CHECK(cuStreamWaitEvent(stream, m_containerDone, 0));
+                    CUDA_CHECK(traffic::wait(traffic::Staging, 1011, stream, m_containerDone, 0));
                 if (m_containerCapacity < request.bytes) {
                     PROFILE_CPU("codec: grow staging");
                     if (!reserveTransfer(request.bytes)) return false;
                 }
 
-                CUDA_CHECK(cuMemcpyHtoDAsync(m_dContainer, slot.host, request.bytes, stream));
+                CUDA_CHECK(traffic::h2d(traffic::Staging, 1012, m_dContainer, slot.host, request.bytes, stream));
                 dContainer = m_dContainer;
             }
 
@@ -662,7 +663,7 @@ namespace compute::svo {
 
         std::memcpy(pinnedPages, request.pageIndices,
                     static_cast<size_t>(kept) * sizeof(uint32_t));
-        CUDA_CHECK(cuMemcpyHtoDAsync(slot.dPageIndices, pinnedPages,
+        CUDA_CHECK(traffic::h2d(traffic::Staging, 1013, slot.dPageIndices, pinnedPages,
                                      static_cast<size_t>(kept) * sizeof(uint32_t), stream));
 
         {
@@ -721,7 +722,7 @@ namespace compute::svo {
             const auto slot = claimStaging(SVO_PAGE_VOXELS);
             if (!slot.valid) return false;
             std::memcpy(slot.host, views[i].data, SVO_PAGE_VOXELS);
-            const auto copied = cuMemcpyHtoDAsync(
+            const auto copied = traffic::h2d(traffic::Staging, 1014,
                 poolBase + static_cast<size_t>(pageIndices[written]) * SVO_PAGE_VOXELS,
                 slot.host, SVO_PAGE_VOXELS, stream);
             if (cuEventRecord(slot.done, stream) != CUDA_SUCCESS || copied != CUDA_SUCCESS)

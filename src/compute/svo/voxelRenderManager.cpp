@@ -500,13 +500,8 @@ namespace compute::render {
     void VoxelRenderManager::enforceGeometryBudget(CUstream stream) {
         if (!m_cacheEnabled || !m_pingPong.isReady()) return;
 
-        // CAPACITY IS THE WHOLE INPUT. This used to hand the planner the engine's band
-        // table as well, and the planner used it to delete any run whose unit had fallen
-        // behind its cascade's ring -- the treadmill. The bands still decide what is
-        // REQUESTED, upstream of here; what is DELETED is now decided by this one number
-        // and the pool's own occupancy. The `m_bandsKnown` gate went with the bands: the
-        // pool can overflow before the first band table arrives, and refusing to sweep
-        // until it does was a hole waiting for a config.
+        // The live vertex count triggers the sweep at the configured ceiling.
+        // The planner also receives camera coordinates and any adaptive demand.
         memory::MeshBudgetCeiling ceiling;
         ceiling.budgetVertices =
             (static_cast<uint64_t>(m_pingPong.capacityVertices()) * kBudgetHeadroomPercent) / 100u;
@@ -522,9 +517,7 @@ namespace compute::render {
             m_pingPong.releaseRun(dropped.macroIdx, dropped.lod, dropped.run.storageTag);
             if (dropped.lod < svo::SVO_MAX_LODS) ++m_budgetDropsByLod[dropped.lod];
 
-            // The sweep takes runs the coordinator never agreed to give up, so it has to
-            // say so: otherwise the bake journal shows a run published and then simply
-            // absent, with `evicted 0`, and the only remover in the engine leaves no mark.
+            // Account for budget removals outside the normal geometry queue.
             m_geometry.noteBudgetEviction(dropped.macroIdx, dropped.lod);
         }
         if (!m_budgetReleased.empty()) m_pingPong.publishTable(stream);
@@ -600,9 +593,7 @@ namespace compute::render {
         m_geometry.invalidateChunk(cx, cy, cz);
     }
 
-    // The cache is the only draw path there is. This is a CAPABILITY, not a preference:
-    // it is false only when bringUpGeometryCache() could not share its pools with CUDA at
-    // any budget, which cannot be changed without a restart.
+    // Report whether the shared geometry cache is enabled.
     bool VoxelRenderManager::isCachedGeometryPreferred() const {
         return m_cacheEnabled;
     }
@@ -876,8 +867,7 @@ namespace compute::render {
     bool VoxelRenderManager::beginGeometryTrace(const std::string& path) {
         if (!m_svo) return false;
 
-        // The forensics the replay reads are accumulated under traceHoles; a trace taken
-        // without it would carry empty batch outcomes and record no reason for any hole.
+        // Enable per-key history and batch outcomes for replay.
         svo::VirtualGeometryConfig geometryConfig = m_geometry.config();
         if (!geometryConfig.traceHoles) {
             geometryConfig.traceHoles = true;
@@ -898,8 +888,7 @@ namespace compute::render {
         m_pageIdTilesY    = tilesY;
         m_pageIdTileSize  = tileSize;
 
-        // The TRUE render size, not tilesX * tileSize: the tile grid rounds up, so
-        // reconstructing the height from it lands a pick a few rows off the pixel asked for.
+        // Use the actual render extent because the last tile may be partial.
         m_pageIdWidth  = renderWidth;
         m_pageIdHeight = renderHeight;
         ++m_pageIdTileFrame;
@@ -910,9 +899,7 @@ namespace compute::render {
 
         if (m_pageIdTiles.empty() || m_pageIdTilesX == 0 || m_pageIdTilesY == 0) return false;
 
-        // The tile grid is the authority on the render size: tilesX = ceil(width/tile), so
-        // this reconstructs the pixel the pick refers to without the caller having to know
-        // the scene target's dimensions.
+        // Fall back to the padded grid extent only if the render size is unavailable.
         const uint32_t width  = m_pageIdWidth  ? m_pageIdWidth  : m_pageIdTilesX * m_pageIdTileSize;
         const uint32_t height = m_pageIdHeight ? m_pageIdHeight : m_pageIdTilesY * m_pageIdTileSize;
 
@@ -939,10 +926,7 @@ namespace compute::render {
         out.isGeometry = true;
         out.lod        = core::pageIdLod(out.packed);
 
-        // THE PACKED FIELD IS NOT ALWAYS A CHUNK. pageid_feedback.hlsl packs a GROUP index
-        // whenever the cascade is grouped, and a macro chunk index only when it is not --
-        // reading it as a chunk at a grouped cascade names a real but unrelated chunk, so
-        // it is wrong without ever looking wrong.
+        // Grouped cascades encode a group index. Other cascades encode a macro index.
         const uint32_t packedIndex = core::pageIdChunk(out.packed);
 
         if (!m_svo) return true;
@@ -1221,10 +1205,8 @@ namespace compute::render {
             }
         }
 
-        // EVERY cascade over this volume, each asked at ITS OWN anchor. A coarser cascade
-        // is filed under a different chunk, so reading them all off this unit's record --
-        // which the storedMask above does -- answers for the wrong addresses and makes a
-        // cascade that holds geometry look empty.
+        // Resolve each cascade at its own group anchor. A single record's stored
+        // mask may omit coarser runs anchored in another record.
         for (uint32_t level = 0; level < svo::SVO_MAX_LODS; ++level) {
             const svo::GroupRef group =
                 svo::coarseGroupOf(out.anchorCx, out.anchorCy, out.anchorCz, level,
@@ -1250,8 +1232,6 @@ namespace compute::render {
             out.cascadeVertices[level] = resolved.vertexCount;
         }
 
-        // And what the queues are doing about it, which is what separates "late" from
-        // "stalled" when a cascade the bands want holds nothing.
         const svo::UnitQueueStatus queue = m_geometry.queueStatusOf(lod, gx, gy, gz);
         if (queue.valid) {
             out.queueNeeded     = queue.needed;
@@ -1425,10 +1405,7 @@ namespace compute::render {
         for (uint32_t finer = lod; finer-- > finestLod; ) {
             const uint32_t ratio = 1u << (lod - finer);
 
-            // `read` is counted apart from `resident` deliberately: a page the arena
-            // refused holds no samples, and folding it in with the empty ones would let
-            // "not read" masquerade as "nothing here" -- which is the exact confusion this
-            // probe exists to end.
+            // An unread page provides no evidence of an empty sample set.
             uint32_t units = 0, resident = 0, read = 0, withMatter = 0, withCrossing = 0;
             uint32_t vertices = 0, cells = 0;
             uint8_t  bestDensity = 0;
@@ -1486,10 +1463,7 @@ namespace compute::render {
     void VoxelRenderManager::logUnitCaches(const svo::SvoUnitReport& report) const {
         if (!report.valid) return;
 
-        // Every cascade over this volume on one line: what the geometry cache holds, what
-        // the density cache holds, and what the mesher already measured. A stall is a
-        // cascade the bands want that is blank while a coarser one is full, and that shape
-        // is invisible in a stored-mask hex dump.
+        // Report geometry, density and measured emptiness independently at each level.
         std::string line;
         for (uint32_t level = 0; level < svo::SVO_MAX_LODS; ++level) {
             if (!report.cascadeStored[level] && !report.cascadeDensity[level]
@@ -1532,20 +1506,14 @@ namespace compute::render {
                      report.journalEvicted, report.journalBudgetEvicted, report.journalWithheld,
                      report.journalAllocFail, report.journalRefused, report.journalVertices);
 
-            // Published, still gone, and no coordinator eviction: the capacity sweep is the
-            // only other remover in the engine, and it takes runs the coordinator never
-            // agreed to. Since distance stopped deleting anything this can only mean the
-            // pool is too small for what the bands are asking for.
+            // Report historical budget removals for a currently unresolved run.
             if (report.journalPublished > 0 && report.journalEvicted == 0
                 && report.journalBudgetEvicted > 0 && !report.cascadeResolved[report.lod]) {
-                LOG_WARN("[UnitPick]   this run was published {} time(s) and swept out of a "
-                         "full mesh pool {} time(s), never evicted. Nothing about the camera "
-                         "can cause that -- the pool cannot hold what the bands want.",
+                LOG_WARN("[UnitPick] Run absent after {} publications and {} budget removals.",
                          report.journalPublished, report.journalBudgetEvicted);
             }
         }
 
-        // THE STALL TEST, stated rather than left to be inferred from three other lines.
         const bool wantedHere = report.desiredLod == report.lod;
         if (wantedHere && !report.cascadeResolved[report.lod] && !report.meshedEmpty
             && !report.queueNeeded && !report.queueAdding && !report.queueBatching) {
@@ -2459,7 +2427,7 @@ namespace compute::render {
 
         if (!m_cacheEnabled) return;
 
-        // Desired IDs drive refinement only. The disjoint draw cover stamps heat.
+        // Adaptive refinement consumes desired IDs separately from draw coverage.
         m_geometry.submitVisible(macroIds, count);
     }
 

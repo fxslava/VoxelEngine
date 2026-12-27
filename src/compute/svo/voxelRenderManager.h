@@ -132,11 +132,7 @@ namespace compute::render {
         void setMeshDebugMode(uint32_t mode) { m_meshDebugMode = mode; }
         uint32_t meshDebugMode() const { return m_meshDebugMode; }
 
-        // Which cascades reach the SCREEN. A pure display filter: the vista still asks for
-        // every cascade, the cache still holds them and the mesher still bakes them, so
-        // masking one off shows exactly what that cascade covers -- its extent, its seams
-        // and its overlap with the ones around it -- without changing what is resident and
-        // therefore without changing the thing being inspected.
+        // Display mask applied to the draw path.
         void setDrawLodMask(uint32_t mask) { m_drawLodMask = mask; }
         uint32_t drawLodMask() const { return m_drawLodMask; }
         bool drawsLod(uint32_t lod) const {
@@ -161,10 +157,7 @@ namespace compute::render {
             return m_geometry.vistaRenderView().stats();
         }
 
-        // Record half of the record/replay harness. Every frame writes the camera, the
-        // needed set, both queues and the batch outcomes; the record table and the draw
-        // holes ride along only on frames that reported a hole, because that table is the
-        // bulk of the file and only holed frames have to be reconstructed.
+        // Capture camera, queues and batch outcomes for geometry replay.
         bool beginGeometryTrace(const std::string& path);
         void endGeometryTrace() { m_geometryTrace.close(); }
         bool isGeometryTracing() const { return m_geometryTrace.isOpen(); }
@@ -172,52 +165,37 @@ namespace compute::render {
         uint64_t geometryTraceFrames() const { return m_geometryTrace.framesWritten(); }
         const std::string& geometryTracePath() const { return m_geometryTrace.path(); }
 
-        // Tool B. Marches a world ray through the macro chunk grid and asks every oracle
-        // in the engine about each chunk it crosses, separately. It reads state and
-        // changes none, so it is safe to call from a paused replay.
-        // `lod` selects the GRID the ray is marched on, not a filter over the answers: at
-        // L the DDA steps 2^L chunks per cell, and every coordinate, anchor and box in the
-        // result is that cascade's. L0 marches the chunk grid exactly as before.
+        // March the selected cascade grid and inspect each unit at its anchor.
+        // A level L unit spans 2^L base chunks along each axis.
         void describeRay(const svo::PickRay& ray, uint32_t maxChunks,
                          svo::RayPickResult& out, uint32_t lod = 0) const;
 
         // Prints a describeRay result as [RayPick] lines, the same shape as [HoleAudit].
         void logRayPick(const svo::RayPickResult& result, uint32_t maxLines) const;
 
-        // The 3D cursor's query: one UNIT at one cascade, addressed directly rather than
-        // arrived at by crossing it. Same oracles describeRay asks, so a cursor parked on
-        // a chunk the ray crossed reports the same thing the table row does.
+        // Inspect one unit in the specified cascade.
         void describeUnit(uint32_t lod, int32_t gx, int32_t gy, int32_t gz,
                           svo::SvoUnitReport& out) const;
 
         void logUnitPick(const svo::SvoUnitReport& report) const;
 
-        // The cache half of the cursor readout: what every cascade over this volume holds,
-        // what the queues are doing about it, and whether the two together add up to a
-        // stall. Split out so the Picker panel and the log say the same thing.
+        // Report cached runs and queue status at the selected volume.
         void logUnitCaches(const svo::SvoUnitReport& report) const;
 
-        // The other half of the cursor's question. describeUnit asks the bookkeeping what
-        // it REMEMBERS about a unit; this hands the unit back to the mesher and reads the
-        // density out, which is the only way to tell a mesher that failed from a cascade
-        // whose samples the surface passes between.
-        //
-        // Diagnostic readback synchronizes the geometry stream for resident units only.
+        // Probe density and run the estimate. Diagnostic readback synchronizes
+        // the geometry stream for resident units.
         bool probeUnit(uint32_t lod, int32_t gx, int32_t gy, int32_t gz,
                        svo::UnitDensityProbe& out);
 
         void logUnitProbe(const svo::UnitDensityProbe& probe) const;
 
-        // The same probe over every cascade from `lod` down to 0, covering exactly the same
-        // world box: at L the box is one unit, at L-1 it is eight, at 0 it is 8^L chunks.
-        // A cascade that finds the surface where a coarser one found nothing IS the
-        // decimation answer, measured rather than argued.
+        // Probe the same box at finer levels. Subdivision yields up to eight
+        // children per level, clipped to world bounds.
         void probeUnitCascades(uint32_t lod, int32_t gx, int32_t gy, int32_t gz,
                                uint32_t finestLod = 0);
 
-        // Tool A. The PageID feedback pass hands its per-tile grid over here each frame
-        // once the readback lands; without it the dedup keeps only the unique list, which
-        // has thrown away which pixel asked for what.
+        // Preserve spatial IDs for picking. The deduplicated visibility list
+        // does not retain tile positions.
         void submitPageIdTiles(const uint32_t* ids, uint32_t tilesX, uint32_t tilesY,
                                uint32_t tileSize, uint32_t renderWidth,
                                uint32_t renderHeight);
@@ -225,8 +203,7 @@ namespace compute::render {
         struct PageIdPick {
             bool available = false;
 
-            // How stale the snapshot is. The read is 8x8-downsampled and Halton-jittered,
-            // so the tile answers for ONE pixel of its 64, and that pixel moves each frame.
+            // Sequence number of the submitted tile snapshot.
             uint64_t sampledFrame = 0;
             uint32_t tileSize = 0;
             uint32_t tileX = 0, tileY = 0;
@@ -234,8 +211,7 @@ namespace compute::render {
 
             uint32_t packed = 0;
 
-            // False when the tile decoded to the no-page sentinel, which the shader writes
-            // for sky -- so this is "the rasterizer saw no surface here", not "no data".
+            // False if this tile has no valid page ID.
             bool isGeometry = false;
 
             uint32_t macroIdx = 0;
@@ -260,26 +236,17 @@ namespace compute::render {
 
         void logPageIdPick(const PageIdPick& pick) const;
 
-        // An ASCII map of the tiles around a pick: '.' is the no-page sentinel (the
-        // rasterizer saw sky), a digit is the cascade the covering surface asked for.
-        // This is what tells a HOLE from an unlit surface without a screenshot -- a hole
-        // is sky-through-the-world and reads '.', a dark surface still reads a digit.
+        // Tile map around the pick. A dot denotes the no-page sentinel.
         void logPageIdNeighbourhood(const PageIdPick& pick, uint32_t radiusTiles) const;
 
-        // The same two things the log prints, returned instead. The Picker panel and the
-        // [PagePick] lines share these so the two can never describe a pick differently.
+        // Share the tile snapshot between the panel and diagnostic log.
         std::string describePageIdPick(const PageIdPick& pick) const;
 
         void buildPageIdNeighbourhood(const PageIdPick& pick, uint32_t radiusTiles,
                                       std::vector<std::string>& outRows,
                                       uint32_t& outCovered, uint32_t& outTotal) const;
 
-        // The same neighbourhood as a GRID OF FACTS rather than a row of characters.
-        //
-        // The ASCII map collapses a tile to one glyph, which is all a log line can carry.
-        // A drawn view wants the cascade as a NUMBER -- it is the height axis -- and it
-        // wants to tell "outside the tile grid" from "sky", which '.' and ' ' can only
-        // hint at. Both readouts come off the same snapshot so they cannot disagree.
+        // Distinguish out-of-grid offsets, invalid IDs and sampled LODs.
         struct PageIdTileCell {
             // Offset from the picked tile, so the consumer needs no absolute geometry.
             int32_t dx = 0, dy = 0;
@@ -299,11 +266,7 @@ namespace compute::render {
 
         bool hasPageIdSnapshot() const { return !m_pageIdTiles.empty(); }
 
-        // --- O(1) cursor placement: the exact world point behind one pixel ---
-        //
-        // The probe pass hands the texel over here the frame its copy lands. It is kept as
-        // the LATEST ANSWER rather than a queue: a click supersedes the one before it, and
-        // an editor asking "where did I click" wants the most recent answer or none.
+        // Store the latest completed pixel probe for cursor placement.
         void submitWorldPosProbe(const renderer::WorldPosProbeResult& result) {
             m_worldPosProbe = result;
         }

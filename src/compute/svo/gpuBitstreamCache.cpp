@@ -1,4 +1,5 @@
 #include "compute/svo/gpuBitstreamCache.h"
+#include "compute/svo/cudaTransferTrace.h"
 
 #include "compute/svo/sectorSpace.h"   // sectorKeyIndex, for the debug snapshot only
 #include "core/logger.h"
@@ -34,9 +35,7 @@ namespace compute::svo {
         m_written = 0;
         m_stats   = GpuBitstreamCacheStats{};
 
-        // The spatial half is optional in the sense that a zero-dimension cube simply
-        // leaves findSector() answering "not resident" forever -- the key path is
-        // untouched, which is what a test fixture that only exercises the ring gets.
+        // A zero-sized spatial window still permits key-based access.
         m_cascades        = std::min<uint32_t>(m_config.cascades, SVO_MAX_LODS);
         const uint32_t d  = m_config.sectorCubeDim;
         m_slotsPerCascade = d * d * d;
@@ -61,7 +60,7 @@ namespace compute::svo {
     }
 
     void GpuBitstreamCache::destroy() {
-        if (m_lastStream && m_fence) CUDA_CHECK(cuEventSynchronize(m_fence));
+        if (m_lastStream && m_fence) CUDA_CHECK(traffic::eventSync(traffic::Staging, 1101, m_fence));
         m_lastStream = nullptr;
 
         if (m_compaction.done) { cuEventDestroy(m_compaction.done); m_compaction.done = nullptr; }
@@ -99,7 +98,7 @@ namespace compute::svo {
 
     void GpuBitstreamCache::waitForAccess(CUstream stream) {
         if (m_lastStream && m_lastStream != stream) {
-            CUDA_CHECK(cuStreamWaitEvent(stream, m_fence, 0));
+            CUDA_CHECK(traffic::wait(traffic::Staging, 1102, stream, m_fence, 0));
             ++m_stats.crossStreamFences;
         }
     }
@@ -121,11 +120,8 @@ namespace compute::svo {
                 ++m_stats.evictions;
             }
 
-            // AND THE SPATIAL BINDING, when this record is the one it names. The writtenAt
-            // compare is what makes a relocation safe: after a compaction flip the entry
-            // names the NEW record, so retiring the old one leaves the window alone. Before
-            // the flip the entry still names this record -- which is exactly why a pass may
-            // only evacuate regions the cursor cannot reach before it lands.
+            // Retire only a binding to this allocation. After a table flip,
+            // a relocated binding has a different writtenAt stamp.
             if (front.lod < m_cascades && front.cell != 0ull) {
                 int32_t sx = 0, sy = 0, sz = 0;
                 ToroidalTable::unpack(front.cell, sx, sy, sz);
@@ -150,8 +146,7 @@ namespace compute::svo {
 
         size_t offset = static_cast<size_t>(m_written % m_capacity);
         if (offset + need > m_capacity) {
-            // Pad to the end rather than splitting the container -- a decode reads it as one
-            // contiguous block. The padding is counted so liveness stays exact.
+            // Keep each container contiguous. Include wrap padding in cursor age.
             m_written += (m_capacity - offset);
             offset = 0;
             ++m_stats.wraps;
@@ -168,8 +163,6 @@ namespace compute::svo {
 
         const size_t need = align(bytes);
         if (need > m_capacity) {
-            // Nothing can be done with a container larger than the whole ring, and pretending
-            // otherwise would scribble past the end of it.
             ++m_stats.refusals;
             LOG_ERROR("[GpuBitstreamCache] A {:.2f} MiB container does not fit a {:.1f} MiB "
                       "ring; refusing rather than truncating it.",
@@ -177,8 +170,7 @@ namespace compute::svo {
             return 0;
         }
 
-        // A key re-uploaded gets a new region. The old record stays in the order deque as
-        // a tombstone -- it still owns its bytes and still knows its reader.
+        // Replace the key binding. Old bytes remain in allocation order until retirement.
         m_index.erase(key);
 
         uint64_t writtenAt = 0;
@@ -199,17 +191,15 @@ namespace compute::svo {
 
         const CUdeviceptr dst = m_base + offset;
         waitForAccess(stream);
-        CUDA_CHECK(cuMemcpyHtoDAsync(dst, src, bytes, stream));
+        CUDA_CHECK(traffic::h2d(traffic::Staging, 1103, dst, src, bytes, stream));
         CUDA_CHECK(cuEventRecord(m_fence, stream));
         m_lastStream = stream;
 
         ++m_stats.uploads;
         m_stats.uploadedBytes += bytes;
 
-        // ORDINARY UPLOADS EAT A PASS'S SAFETY MARGIN. A pass only evacuates regions that
-        // stand at least `budget` bytes clear of the cursor; every byte allocated while it
-        // is in flight closes that gap, so once the gap is gone the pass is abandoned
-        // rather than allowed to have its sources lapped underneath it.
+        // Cursor advance includes relocations, uploads and wrap padding. Discard
+        // the staged table when that advance exceeds the pass budget.
         if (m_compaction.inFlight
             && (m_written - m_compaction.startedAtWritten) > m_compaction.budget) {
             abortCompaction();
@@ -218,16 +208,12 @@ namespace compute::svo {
     }
 
     void GpuBitstreamCache::invalidate(uint64_t key) {
-        // The record stays in the deque as a tombstone; retirement will drop it when the
-        // cursor reaches its bytes. Cutting it out of the middle would cost a scan and buy
-        // nothing -- the region is not reusable before then either way -- and would throw
-        // away the reader the overwrite still has to fence against.
+        // Retain allocation order until cursor retirement. The release event
+        // still protects outstanding readers.
         const auto it = m_index.find(key);
         if (it == m_index.end()) return;
 
-        // The spatial entry has to go with it. This is the re-bake / edit path: the bytes
-        // under this key changed, and a window that kept pointing at the old ones would
-        // decode last week's terrain out of VRAM with nothing logged.
+        // Clear a matching spatial binding from both tables to prevent stale reads.
         Record* record = it->second;
         if (record->lod < m_cascades && record->cell != 0ull) {
             int32_t sx = 0, sy = 0, sz = 0;
@@ -288,10 +274,7 @@ namespace compute::svo {
             window.originSz   = cube.originZ();
             window.dimSectors = cube.dimX();
 
-            // WALKED BY OCCUPANT, not by cell. A slot's occupant is the authority on which
-            // cell is in it; walking the window and asking find() would agree today and
-            // would quietly hide exactly the disagreement -- a slot holding a cell the
-            // window no longer covers -- that this view exists to make visible.
+            // Walk actual occupants so an out-of-window binding remains visible.
             cube.forEachOccupied([&](uint32_t slot, uint64_t, int32_t sx, int32_t sy,
                                      int32_t sz) {
                 const SectorEntry* entry = frontEntry(lod, slot);
@@ -324,10 +307,8 @@ namespace compute::svo {
         const uint32_t dropped = m_cube[lod].setOrigin(
             ox, oy, oz,
             [&](uint32_t slot, uint64_t, int32_t, int32_t, int32_t) {
-                // The ring bytes are NOT reclaimed here. A bump allocator reclaims by
-                // position and nothing else, so cutting a region out early would only cost
-                // a scan; what has to go is the indirection, and it goes from both tables
-                // so a compaction flip cannot bring the dropped sector back.
+                // Clear both bindings so a later table flip cannot restore a dropped sector.
+                // Its bytes remain allocated until cursor retirement.
                 m_indirect[0][entryIndexOf(lod, slot)] = SectorEntry{};
                 m_indirect[1][entryIndexOf(lod, slot)] = SectorEntry{};
             });
@@ -392,9 +373,7 @@ namespace compute::svo {
         entry.valid     = true;
         entry.key       = key;
 
-        // BOTH TABLES. A fresh allocation has the same offset in either address space --
-        // only a RELOCATED entry differs between them -- so writing both keeps an
-        // in-flight compaction from losing an upload that landed during its pass.
+        // Publish new allocations in both tables to survive a compaction flip.
         writeBothTables(lod, slot, entry);
         return dst;
     }
@@ -404,8 +383,7 @@ namespace compute::svo {
     void GpuBitstreamCache::abortCompaction() {
         if (!m_compaction.inFlight) return;
 
-        // The front table was never touched, so abandoning is free: the relocated copies
-        // become ordinary dead ring bytes that the cursor reclaims like any other.
+        // Leave the front table active. Abandoned copies retire with the ring.
         m_indirect[1 - m_front] = m_indirect[m_front];
 
         m_compaction.inFlight = false;
@@ -420,10 +398,8 @@ namespace compute::svo {
         const size_t budget = m_config.compactionBudgetBytes;
         if (budget == 0 || budget * 2 >= m_capacity) return false;
 
-        // THE BAND. An entry is worth evacuating once the cursor is within two budgets of
-        // lapping it, and it is SAFE to evacuate while the cursor is more than one budget
-        // away -- because a pass allocates at most one budget. Everything outside that band
-        // is either too young to bother with or too old to rescue.
+        // Select entries with at least one and less than two relocation budgets
+        // of cursor travel remaining before overwrite.
         const uint64_t rescueAge = m_capacity - 2 * budget;
         const uint64_t safeAge   = m_capacity - budget;
 
@@ -471,14 +447,13 @@ namespace compute::svo {
             const size_t offset = allocate(need, writtenAt);
             if (offset == SIZE_MAX) break;
 
-            // Charged before the retirement below, not after: the wrap padding an
-            // allocation may add is spent whether or not the entry survives to be copied.
+            // Charge the aligned allocation even if its source retires below.
+            // The cursor also accounts for wrap padding.
             m_compaction.bytes += need;
 
             retirePassed();
 
-            // The entry may have just been retired out from under us by the wrap padding
-            // above -- if so it is gone from the window and there is nothing to rescue.
+            // Wrap padding may have retired this candidate during allocation.
             if (!m_indirect[m_front][entryIndexOf(c.lod, c.slot)].valid) continue;
 
             const uint64_t cell = m_cube[c.lod].occupantOf(c.slot);
@@ -494,15 +469,14 @@ namespace compute::svo {
             m_order.push_back(record);
 
             if (m_compaction.entries == 0) waitForAccess(stream);
-            CUDA_CHECK(cuMemcpyDtoDAsync(m_base + offset, m_base + from.offset, from.bytes,
+            CUDA_CHECK(traffic::d2d(traffic::Staging, 1104, m_base + offset, m_base + from.offset, from.bytes,
                                          stream));
 
             SectorEntry moved = from;
             moved.writtenAt = writtenAt;
             moved.offset    = offset;
 
-            // BACK ONLY. This is the whole point of the second table: every reader stays on
-            // the front until the copies have actually landed.
+            // Stage the new offset until the copy event completes.
             m_indirect[1 - m_front][entryIndexOf(c.lod, c.slot)] = moved;
 
             ++m_compaction.entries;
@@ -523,9 +497,8 @@ namespace compute::svo {
     bool GpuBitstreamCache::pollCompaction() {
         if (!m_compaction.inFlight) return false;
 
-        // NEVER A SYNCHRONIZE. The tick that calls this is the geometry tick; a pass that
-        // has not landed simply stays in flight for another tick.
-        if (cuEventQuery(m_compaction.done) != CUDA_SUCCESS) return false;
+        // Poll completion before publishing the new offsets.
+        if (traffic::poll(traffic::Staging, 1105, m_compaction.done) != CUDA_SUCCESS) return false;
 
         m_front = 1 - m_front;
         m_indirect[1 - m_front] = m_indirect[m_front];

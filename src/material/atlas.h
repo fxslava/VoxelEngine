@@ -23,10 +23,14 @@ class Cache {
     std::vector<std::list<U>::iterator> links;
     std::unordered_map<Key,U,Hash> map;
 public:
+    // Diagnostics observe ownership only. An allocation still needs publish().
+    using Observer = void(*)(const char*, Key, U, U);
+    Observer observe = nullptr;
     explicit Cache(U capacity):nodes(capacity),links(capacity){ clear(); }
     void clear(){
         map.clear(); lru.clear();
         for(U i=0;i<nodes.size();++i) {
+            if(observe && nodes[i].use) observe("reset",nodes[i].key,i,nodes[i].gen);
             ++nodes[i].gen; nodes[i].use=0; nodes[i].ready=false;
             links[i]=lru.insert(lru.end(),i);
         }
@@ -45,9 +49,16 @@ public:
         // Only the oldest unpinned slot can be reused. GPU consumers retire
         // in direct queue order, host input is copied to a fenced frame ring.
         U s=lru.front(); auto& n=nodes[s];
-        if(n.use==epoch) return {~0u,0};
-        if(n.use) map.erase(n.key);
+        if(n.use==epoch) {
+            if(observe) observe("pinned",k,s,n.gen);
+            return {~0u,0};
+        }
+        if(n.use) {
+            if(observe) observe("evict",n.key,s,n.gen);
+            map.erase(n.key);
+        }
         n={k,n.gen+1,epoch,false}; map[k]=s;
+        if(observe) observe("reserve",k,s,n.gen);
         return find(k,epoch);
     }
     bool publish(Ticket t) {
@@ -123,6 +134,11 @@ public:
     std::vector<uint16_t> features;
     std::vector<U> preview;
     explicit Atlas(U bricks=65536,U pages=1024):surface(pages),solid(pages),decoded(bricks),preview(bricks){}
+    void observeResidency(Cache::Observer surfaceEvents, Cache::Observer solidEvents, Cache::Observer decodedEvents) {
+        surface.observe=surfaceEvents;
+        solid.observe=solidEvents;
+        decoded.observe=decodedEvents;
+    }
     bool configure(const Settings& s) {
         if(s.lod<5||s.lod>7||(s.components!=32&&s.components!=256)||!(s.step>0))throw std::invalid_argument("Wave6 layout");
         bool changed=!stride || std::tie(s.scene,s.source,s.field,s.lod,s.components,s.seed,s.ox,s.oy,s.oz,s.step)!=

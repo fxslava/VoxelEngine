@@ -1,4 +1,5 @@
 #include "compute/svo/densityCompositor.h"
+#include "compute/svo/cudaTransferTrace.h"
 #include "core/profiler.h"
 
 #include "core/logger.h"
@@ -161,7 +162,7 @@ namespace compute::svo {
         m_mipParams.pageIndex = pageIndex;
         m_mipParams._pad2     = 0;
 
-        CUDA_CHECK(cuMemcpyHtoDAsync(m_dMipChunk, &m_mipParams, sizeof(m_mipParams), stream));
+        CUDA_CHECK(traffic::h2d(traffic::Density, 901, m_dMipChunk, &m_mipParams, sizeof(m_mipParams), stream));
         m_rocks->regenerateMipsFor(m_dMipChunk, 1, stream);
     }
 

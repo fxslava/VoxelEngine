@@ -112,7 +112,6 @@ namespace compute::svo {
         uint32_t applyOperations(std::vector<PageOperation>& ops);
 
         bool releasePage(PageKey key);
-        bool retireLeaf(PageKey key) { return !isVisible(key) && revoke(key); }
 
         uint32_t pageOf(PageKey key) const;
 
@@ -120,12 +119,8 @@ namespace compute::svo {
 
         uint32_t residentChildren(PageKey key) const;
 
-        // Resident pages whose PARENT is absent -- the mirror of residentChildren, and the
-        // thing that breaks the fallback walk: a puller that cannot find a chunk climbs to
-        // its ancestors, and a gap in that chain is a hole no cascade above it will fill.
-        // Coarse-to-fine addition order and the eviction queue's refusal to take a page
-        // with resident children are what make this zero; it is counted, not assumed.
-        // O(resident pages) -- for telemetry, not for the frame.
+        // Count non-root entries without a resident parent. This diagnostic
+        // scan costs O(resident pages).
         uint32_t brokenMipChains() const;
 
         uint64_t lastVisibleFrame(PageKey key) const;

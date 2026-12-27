@@ -1,4 +1,6 @@
+#include "compute/svo/wave41Trace.h"
 #include "compute/svo/pingPongMeshCache.h"
+#include "compute/svo/cudaTransferTrace.h"
 
 #include "compute/cuda/cudaAlgorithm.h"
 #include "compute/cudaHelper.h"
@@ -205,6 +207,12 @@ void PingPongMeshCache::freeHandle(uint32_t handle) {
 void PingPongMeshCache::writeTable(uint32_t handle, uint32_t firstVertex, uint32_t vertexCount) {
     if (handle >= m_table.size()) return;
 
+    if (compute::svo::wave41Tracing()) {
+        const auto old=m_table[handle];
+        if (old.firstVertex!=firstVertex || old.vertexCount!=vertexCount)
+            compute::svo::tracePage(vertexCount ? "meshBind" : "meshClear",{},handle,
+                                    (uint64_t(firstVertex)<<32) | vertexCount);
+    }
     m_table[handle] = MeshSlice{ firstVertex, vertexCount };
     m_dirtyLo = std::min(m_dirtyLo, handle);
     m_dirtyHi = std::max(m_dirtyHi, handle);
@@ -288,8 +296,7 @@ bool PingPongMeshCache::invalidateMesh(uint32_t macroIdx, uint32_t lod) {
 bool PingPongMeshCache::releaseRun(uint32_t macroIdx, uint32_t lod, uint32_t storageTag) {
     if (lod >= svo::SVO_MAX_LODS || storageTag >= m_blocks.size()) return false;
 
-    // The slot has already been handed to somebody else. Retiring it here would take a LIVE
-    // mesh down on behalf of a record that no longer owns anything.
+    // A recycled handle may already belong to a different mesh.
     if (m_blocks[storageTag].key != meshKey(macroIdx, lod)) return false;
 
     killBlock(storageTag);
@@ -338,7 +345,7 @@ PromoteResult PingPongMeshCache::promoteScratch(CUstream stream) {
     const bool pressure = span > m_capacityVertices - m_head;
     std::vector<uint32_t> replace;
     const auto copy = [&](CUdeviceptr dst, uint32_t first, uint32_t count) {
-        const auto res = cuMemcpyDtoDAsync(dst, m_dScratch + vertexBytes(first), vertexBytes(count), stream);
+        const auto res = traffic::d2d(traffic::Mesh, 201, dst, m_dScratch + vertexBytes(first), vertexBytes(count), stream);
         if (res != CUDA_SUCCESS) CUDA_CHECK(res);
         return res == CUDA_SUCCESS;
     };
@@ -464,9 +471,7 @@ bool PingPongMeshCache::ensureCompactBuffers(uint32_t blockCount) {
     return true;
 }
 
-// Runs EVERY frame, with no dead-fraction threshold and no deferred swap. A
-// conditional compaction is a scheduling variable that has to be reasoned about on
-// every frame it does not run; a scan over a few thousand blocks is not.
+// Compact all live runs. Pressure promotion can also compact a subset.
 bool PingPongMeshCache::compactAndSwap(CUstream stream) {
     return compactSurvivors(stream, {});
 }
@@ -481,9 +486,7 @@ bool PingPongMeshCache::compactSurvivors(CUstream stream, const std::vector<uint
     }
 
     if (m_compactOrder.empty()) {
-        // Nothing to move. The buffers still swap so the caller's mental model -- the
-        // write buffer becomes the read buffer at the phase boundary -- holds on every
-        // frame rather than most of them.
+        // Even with no survivors, the passive buffer may contain staged replacements.
         ++m_stats.compactionSkips;
         m_active       = m_active ^ 1u;
         m_head         = 0;
@@ -513,7 +516,7 @@ bool PingPongMeshCache::compactSurvivors(CUstream stream, const std::vector<uint
 
     const size_t bytes = static_cast<size_t>(n) * sizeof(uint32_t);
     const auto upload = [&](CUdeviceptr dst, const std::vector<uint32_t>& host) {
-        const auto res = cuMemcpyHtoDAsync(dst, host.data(), bytes, stream);
+        const auto res = traffic::h2d(traffic::Mesh, 202, dst, host.data(), bytes, stream);
         if (res != CUDA_SUCCESS) CUDA_CHECK(res);
         return res == CUDA_SUCCESS;
     };
@@ -529,11 +532,7 @@ bool PingPongMeshCache::compactSurvivors(CUstream stream, const std::vector<uint
     if (m_compactBegin) CUDA_CHECK(cuEventRecord(m_compactBegin, stream));
 
     {
-        // Exactly the span of the event pair around it, and deliberately NOT the whole
-        // call: everything above is host work -- the live scan, the sort and three vectors.
-        // See the rule at the head of cudaGpuProfiler.h. Placing it here did not change the
-        // number (~71 ms/run on CraterLandscape, which is what m_compactBegin/m_compactEnd
-        // have always reported); it is what makes the number defensible.
+        // Time the scan and device kernels after staging the input arrays.
         PROFILE_GPU_CUDA(m_gpuProfiler, "Compact blocks", stream);
 
         algo::exclusiveScan(m_cuda, stream, m_dCounts, m_dDstFirst, n, m_dScanTemp);
@@ -551,18 +550,20 @@ bool PingPongMeshCache::compactSurvivors(CUstream stream, const std::vector<uint
     if (m_compactEnd) CUDA_CHECK(cuEventRecord(m_compactEnd, stream));
 
 
-    // The host mirror moves by the same exclusive prefix sum the device just computed --
-    // the same function of the same counts, so the two cannot disagree. It is kept
-    // because sliceOf() and resolveRun() are read on the host while building the draw
-    // list, and reading it back off the device would be a stall in the middle of Phase 4.
+    // Mirror the device prefix sum in the same order so host draw construction
+    // can resolve slices without reading the device table back.
     uint32_t running = 0;
     for (size_t i = 0; i < m_compactOrder.size(); ++i) {
         Block& block = m_blocks[m_compactOrder[i]];
+        if (compute::svo::wave41Tracing() && block.firstVertex!=running)
+            compute::svo::tracePage("meshRelocate",{},m_compactOrder[i],
+                                    (uint64_t(running)<<32) | block.vertexCount);
         block.firstVertex = running;
         m_table[m_compactOrder[i]] = MeshSlice{ running, block.vertexCount };
         running += block.vertexCount;
     }
 
+    traffic::kernelCopy(traffic::Mesh, 299, vertexBytes(running));
     m_stats.compactedVertices += running;
     m_stats.compactionBlocks  += n;
     ++m_stats.compactions;
@@ -573,16 +574,15 @@ bool PingPongMeshCache::compactSurvivors(CUstream stream, const std::vector<uint
 
     refreshStats();
 
-    // The kernel rebuilt the LIVE entries from the scan. Entries killed this frame are not
-    // in the scan at all -- they are host-side invalidations -- so the dirty range still
-    // has to be flushed over the top. The two never name the same handle.
+    // The scan omits invalidated handles. Flush their dirty range from the
+    // updated mirror, which also includes any live entries inside that range.
     publishTable(stream);
     return true;
 }
 
 void PingPongMeshCache::sampleCompactTiming() {
     if (!m_compactBegin || !m_compactEnd) return;
-    if (cuEventQuery(m_compactEnd) != CUDA_SUCCESS) return;
+    if (traffic::poll(traffic::Mesh, 203, m_compactEnd) != CUDA_SUCCESS) return;
 
     float ms = 0.0f;
     if (cuEventElapsedTime(&ms, m_compactBegin, m_compactEnd) != CUDA_SUCCESS) return;
@@ -598,7 +598,7 @@ bool PingPongMeshCache::publishTable(CUstream stream) {
     if (m_dirtyLo > m_dirtyHi) return true;
 
     const uint32_t count = m_dirtyHi - m_dirtyLo + 1u;
-    const CUresult res = cuMemcpyHtoDAsync(m_dTable + static_cast<size_t>(m_dirtyLo) * sizeof(MeshSlice),
+    const CUresult res = traffic::h2d(traffic::Table, 204, m_dTable + static_cast<size_t>(m_dirtyLo) * sizeof(MeshSlice),
                                            m_table.data() + m_dirtyLo,
                                            static_cast<size_t>(count) * sizeof(MeshSlice),
                                            stream);
@@ -623,10 +623,7 @@ MeshSlice PingPongMeshCache::sliceOf(uint32_t handle) const {
     return handle < m_table.size() ? m_table[handle] : MeshSlice{};
 }
 
-// A handle is an index into a pool that recycles. The (chunk, cascade) key it was handed
-// out for is not: it is the mesh's identity. Resolving through the index alone is what let
-// an evicted chunk's record read the vertices of whatever moved into its slot, so both have
-// to agree before this returns anything at all.
+// Resolve a recycled handle only while its live key matches the stored key.
 MeshRun PingPongMeshCache::resolveRun(const MeshRun& stored) const {
     if (stored.storageTag >= m_blocks.size()) return MeshRun{};
 

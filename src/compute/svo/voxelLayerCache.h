@@ -15,18 +15,9 @@
 #include <vector>
 
 namespace compute::svo {
-    // ONE GRANTED PAGE'S 32 KiB COPY, RESOLVED BUT NOT ISSUED.
-    //
-    // Both pagers' deferred entry points hand these back instead of calling
-    // cuMemcpyDtoDAsync, and the caller feeds a frame's worth of them to
-    // copy_pages_batched_kernel in one launch. It lives here rather than in either pager
-    // because `src` is always a ToroidalPageCache page and the two pagers must not each
-    // define their own shape for the same pair.
-    //
-    // ⚠️ A PAIR IS A DEBT. Between the grant and the dispatch the destination page holds
-    // whatever the arena slot held before, while the page TABLE already says it holds this
-    // chunk. Anything that samples in that window reads the previous occupant's density --
-    // which is why the dispatch is not optional and not reorderable past a consumer.
+    // Window-to-arena device pointers returned by both pagers. Order the copy
+    // before publishing the destination to readers. A host slot assignment
+    // can precede completion of the copy.
     struct DeferredPageCopy {
         CUdeviceptr src = 0;
         CUdeviceptr dst = 0;
@@ -37,27 +28,12 @@ namespace compute::svo {
     struct ToroidalPageCacheConfig {
         uint32_t cascades = SVO_MAX_LODS;
 
-        // ⚠️ IN UNITS PER AXIS, AND IT MUST BE A MULTIPLE OF kSectorEdge.
-        //
-        // A decode is a whole SECTOR -- 4x4x4 chunks -- so the 64 destinations have to be
-        // an aligned 4^3 block of the torus, and they are exactly that when the dimension
-        // divides by 4 and the origin is snapped to 4. Anything else scatters one sector's
-        // chunks across the wrap and the decode writes half of them into whatever the
-        // opposite face of the cube was holding.
-        //
-        // ⚠️ IT MUST ALSO BE AT LEAST cascadeWindowMinDim(halfExtent) -- 16 at the default
-        // half-extent of 4, which is the vista's 10-unit box, the mesher's unit either side
-        // of it, and the worst sector snap. 8 held less than the box and 12 held the box
-        // with nothing to spare, so in both cases the outermost ring of every cascade --
-        // which IS the far field, the interior being the cutout a finer cascade draws --
-        // was never resident. StreamingManager raises it rather than under-covering
-        // silently.
+        // Dimension in cascade units. The window origin and width must align to
+        // kSectorEdge so every covered sector fits. cascadeWindowMinDim includes
+        // the mesh halo and the worst sector snap.
         uint32_t pageCubeDim = cascadeWindowMinDim(kClipHalfExtentUnits);
 
-        // The world, in CHUNKS. A cascade never needs a window wider than the world it
-        // covers, and above about LOD5 the world is a handful of units across -- so without
-        // this the deep cascades pay a full 12^3 cube to hold one occupied unit. 0 means
-        // "unknown", which allocates the full cube everywhere.
+        // World dimensions in base chunks. Unknown extents use the full cube.
         uint32_t worldGridX = 0, worldGridY = 0, worldGridZ = 0;
     };
 
@@ -65,31 +41,18 @@ namespace compute::svo {
         uint64_t hits   = 0;
         uint64_t misses = 0;
 
-        // Sectors decoded into the cube, and the pages that came with them. A decode is
-        // always 64 pages wide, so pagesFilled / sectorsFilled well under 64 means the
-        // bake wrote sparse containers rather than that anything is wrong.
+        // A sparse sector can supply fewer than kPagesPerSector pages.
         uint64_t sectorsFilled = 0;
         uint64_t pagesFilled   = 0;
 
-        // Slots the window shifted out from under. The ONLY eviction this cache has:
-        // there is no LRU, no age, and no capacity pressure -- a page leaves because the
-        // camera left, and for no other reason.
+        // Slots dropped during origin shifts.
         uint64_t windowDrops = 0;
 
         uint64_t originShifts = 0;
     };
 
-    // THE UNCOMPRESSED HALF OF THE STREAMING CACHE: 11 nested toroidal cubes of DECODED
-    // 32 KiB pages, one cube per cascade, addressed by chunk coordinate.
-    //
-    // This is what makeResident() reads, and reading it is three modulos and a compare.
-    // There is no fault path here at all -- a miss is a miss, and it is StreamingManager's
-    // job to have filled the cell before the pager asked. That inversion is the point: the
-    // old cache faulted, which meant the geometry tick could find itself doing a file read,
-    // a CSG evaluation and a mip build inside what was nominally a lookup.
-    //
-    // VoxelLayerCache below is also renderer-owned. It unpacks only the
-    // contributions required by a demand composition outside this fast path.
+    // Per-cascade windows of decoded density. Streaming fills the cubes.
+    // Pagers look up a page by its coordinates in cascade units.
     class ToroidalPageCache {
     public:
         bool initialize(CudaManager* cuda, const ToroidalPageCacheConfig& config = {});
@@ -103,15 +66,13 @@ namespace compute::svo {
         void beforeOverwrite(CUstream writer);
         uint32_t cascades() const { return m_cascades; }
 
-        // PER CASCADE, because a cascade whose world is 2 units across is given 4 slots an
-        // axis and not 12. The requested dimension is the ceiling, never the answer.
+        // Window dimensions can shrink with the cascade's world extent.
         uint32_t pageCubeDim(uint32_t lod) const {
             return lod < m_cascades ? m_dim[lod] : 0u;
         }
         uint32_t pageCubeDim() const { return m_config.pageCubeDim; }
 
-        // The widest any cascade came out. What a side table indexed like this cube -- the
-        // bitstream sector cube, the occupancy mirror -- has to be sized for.
+        // Largest allocated dimension across cascades.
         uint32_t maxPageCubeDim() const { return m_maxDim; }
 
         CUdeviceptr poolBase() const { return m_pool; }
@@ -122,57 +83,30 @@ namespace compute::svo {
             return lod < m_cascades ? &m_cube[lod] : nullptr;
         }
 
-        // THE SAME WINDOW AT SECTOR GRANULARITY -- what the sweep enumerates, and the only
-        // table that can answer "has this cell been dealt with at all". The chunk cube
-        // above answers a narrower question: whether one PAGE is resident, which a sparse
-        // container leaves false for every chunk the bake never wrote.
+        // The sector table also tracks sparse and absent sectors. A missing
+        // page alone cannot tell the streamer whether a sector was processed.
         const compute::streaming::ToroidalTable* sectorCube(uint32_t lod) const {
             return lod < m_cascades ? &m_sectorCube[lod] : nullptr;
         }
 
-        // THE O(1) LOOKUP. 0 means "not resident", which the caller must read as a hole and
-        // never as empty space -- those are different answers and collapsing them has cost
-        // this engine a hole and a re-request loop before.
-        //
-        // Prefer findChunk() below in new code: this one cannot tell a hole from a cell the
-        // window does not reach, and those need opposite responses.
+        // Zero indicates an unavailable page. Use findChunk to classify misses.
         CUdeviceptr find(uint32_t lod, int32_t cx, int32_t cy, int32_t cz) const;
 
         bool holds(uint32_t lod, int32_t cx, int32_t cy, int32_t cz) const;
 
-        // ---- THE ONE STREAMED READ ----------------------------------------------------
-        //
-        // ⚠️ TWO MISSES, AND ONLY ONE OF THEM IS FIXED BY WAITING. find() collapses them
-        // into the same 0, which is why both pagers grew their own copy of this
-        // classification -- CoarsePager re-derived it from cube()->covers() to feed
-        // streamOutside, and DensityPager simply could not tell them apart and counted
-        // every miss as a hole it was still owed.
-        //
-        //   Page    -- resident. `outSource` is the 32 KiB page, ready to copy out.
-        //   Hole    -- inside the window and not filled yet. The read is in flight or the
-        //              decode is queued; draw a coarser ancestor and ask again next tick.
-        //   Outside -- the window does not reach this cell. NOT late: unreachable. No
-        //              amount of disk bandwidth changes it, and a caller that retries is
-        //              burning a request every tick forever. This is what read 95% of
-        //              coarse requests before the window was sized to the vista's box.
-        //
-        // This is the whole of the streamed read, and it lives here rather than in either
-        // pager because the two were doing the same three modulos and disagreeing about
-        // what the answer meant.
+        // Page supplies the source address. Hole means an unbound cell inside
+        // the window, including unwritten cells in sparse sectors. Outside means
+        // the coordinate is uncovered or the requested cascade is unavailable.
         enum class WindowResidency : uint8_t { Page = 0, Hole, Outside };
 
         WindowResidency findChunk(uint32_t lod, int32_t cx, int32_t cy, int32_t cz,
                                   CUdeviceptr& outSource) const;
 
-        // Move the window, in UNIT coordinates at that cascade. The origin is snapped down
-        // to a sector boundary so a covered sector is wholly covered, and then clamped so
-        // the window still lies over the world -- a cascade whose window is exactly as wide
-        // as the world must sit ON it, not four units to the left of it where every lookup
-        // misses and every sector reads as absent.
+        // Move in cascade units, snapping to sector boundaries and clamping
+        // each axis with known world extent.
         uint32_t setOrigin(uint32_t lod, int32_t ox, int32_t oy, int32_t oz);
 
-        // Enumerate the SECTORS the window covers that nothing has answered for yet: the
-        // dirty zone, in the granularity the disk is read in. fn(sx, sy, sz).
+        // Visit unanswered sectors in the current window.
         template <class OnSector>
         uint32_t forEachDirtySector(uint32_t lod, OnSector&& fn) const {
             if (lod >= m_cascades) return 0;
@@ -180,22 +114,16 @@ namespace compute::svo {
                 [&](uint32_t, int32_t sx, int32_t sy, int32_t sz) { fn(sx, sy, sz); });
         }
 
-        // Claim the slots one sector decodes into. `occupancy` is the container's own slot
-        // mask; the output is dense over its SET bits in ascending slot order, which is
-        // exactly the order SectorDecodeRequest::pageIndices is indexed in.
+        // Supply destination indices in ascending order of set occupancy bits,
+        // matching the packed order required by SectorDecodeRequest.
         bool claimSector(uint32_t lod, int32_t sx, int32_t sy, int32_t sz,
                          uint64_t occupancy, std::vector<uint32_t>& outPageIndices);
 
-        // Everything the claim bound, unbound again. For a decode that was queued and then
-        // failed: leaving the slots bound would report density that never arrived.
+        // Rollback for a failed decode. Clear both page and sector bindings.
         void releaseSector(uint32_t lod, int32_t sx, int32_t sy, int32_t sz,
                            uint64_t occupancy);
 
-        // THE BAKE WROTE NOTHING HERE, and that is an answer rather than a failure. The
-        // sector cell is claimed with no pages behind it, so the dirty sweep stops
-        // proposing it -- without this, an absent sector is re-requested every tick for as
-        // long as the window covers it, which is the shape the old queue's `absent`
-        // counter existed to make visible.
+        // Mark a known absent sector answered without creating page bindings.
         void markSectorAbsent(uint32_t lod, int32_t sx, int32_t sy, int32_t sz);
 
         bool sectorAnswered(uint32_t lod, int32_t sx, int32_t sy, int32_t sz) const {
@@ -212,9 +140,8 @@ namespace compute::svo {
         const ToroidalPageCacheStats& stats() const { return m_stats; }
 
     private:
-        // The decoder addresses the whole pool with one flat page index, so a cascade's
-        // slots are a contiguous run of it. The runs are not the same LENGTH any more, so
-        // the base is stored rather than multiplied out.
+        // Cascades share a flat page pool. Their varying dimensions require
+        // an explicit base offset per cascade.
         uint32_t pageIndexOf(uint32_t lod, uint32_t slot) const {
             return m_slotBase[lod] + slot;
         }
@@ -238,10 +165,7 @@ namespace compute::svo {
         std::vector<uint32_t> m_dim;        // units per axis, per cascade
         std::vector<uint32_t> m_slotBase;   // first flat page index of each cascade
 
-        // TWO GRANULARITIES, AND BOTH ARE NEEDED. The chunk cube is what makeResident()
-        // reads. The sector cube is what the streamer sweeps: a sparse container may hold
-        // no chunk at its own corner, so "has this sector been answered" cannot be asked of
-        // the chunk cube without re-reading an absent sector forever.
+        // Track processed sectors independently of individual page occupancy.
         std::vector<compute::streaming::ToroidalTable> m_cube;
         std::vector<compute::streaming::ToroidalTable> m_sectorCube;
     };
@@ -250,11 +174,7 @@ namespace compute::svo {
         // Capacity in individual pages. Sector siblings need separate demand.
         uint32_t slotCount = kPagesPerSector * 32;   // 32 sectors, 64 MiB
 
-        // VRAM held for COMPRESSED containers, which is a different currency: a decoded
-        // sector is 2 MiB of pages, the container it came from is ~700 KiB. 64 MiB is
-        // roughly 90 sectors, comfortably past the 32 the unpack cache above can hold
-        // decoded -- so a container is still resident whenever any of its pages might be
-        // wanted again, which is the only window in which keeping it pays.
+        // Separate byte budget for compressed containers. Decoded pages use slotCount.
         size_t gpuBitstreamCacheBytes = 64ull * 1024 * 1024;
     };
 
@@ -268,8 +188,6 @@ namespace compute::svo {
 
         uint64_t sectorFaults = 0;
 
-        // What the container never had to cross the bus for, and what the GPU was told not
-        // to bother decoding.
         uint64_t bitstreamHits = 0;
         uint64_t bitstreamUploads = 0;
         uint64_t bitstreamUploadedBytes = 0;
@@ -287,9 +205,7 @@ namespace compute::svo {
 
         CUdeviceptr acquire(uint32_t macroIdx, CUstream stream);
 
-        // The GPU Compute lane, for the decode dispatch. Handed in rather than reached for,
-        // the same as PingPongMeshCache: the profiler belongs to the geometry manager, and
-        // the decode runs on whatever stream the compositor passes down.
+        // Borrow the geometry profiler for decode work on the compositor's stream.
         void setGpuProfiler(CudaGpuProfiler* profiler) { m_gpuProfiler = profiler; }
 
         void setSectorFaultHandler(std::function<bool(uint32_t lod, uint32_t sectorIndex)> fn) {
@@ -305,13 +221,12 @@ namespace compute::svo {
 
         const DensityArena& arena() const { return m_arena; }
 
-        // Filled in from the decoder's own counters at read time, so the two cannot drift.
+        // Read these counters directly from the decoder.
         VoxelLayerCacheStats stats() const;
 
         const GpuBitstreamCache& bitstreams() const { return m_bitstreams; }
 
-        // PATH B: this layer's containers are RAW, so no bitstream cache was allocated and
-        // none is consulted. See the note at the allocation in initialize().
+        // RAW layers bypass the compressed cache.
         bool bypassesBitstreamCache() const { return m_bypassesBitstreams; }
 
         size_t vramBytes() const {
@@ -336,11 +251,8 @@ namespace compute::svo {
 
         CudaGpuProfiler* m_gpuProfiler = nullptr;
 
-        // The layer caches keep a round-robin of their own, permanently. They are
-        // not the render cache: a layer slot holds decoded bitstream pages that
-        // nothing outside this class can name, so there is no global ledger to
-        // plan against and no cascade order to obey. The arena chooses no slot on
-        // its own -- this is the smallest policy that can be handed one.
+        // Layer decode slots are private to the layer. Scan for free slots first,
+        // then for evictable occupants in round-robin order.
         class RoundRobinSlots final : public IArenaResidency {
         public:
             void attach(DensityArena* arena, uint32_t slots) {
@@ -371,13 +283,7 @@ namespace compute::svo {
         DensityArena m_arena;
         SectorDecoder m_decoder;
 
-        // Compressed containers, resident in VRAM. The decoder pulls its input from here,
-        // so a sector faulted twice is uploaded once -- and so a DirectStorage read has
-        // somewhere to land that no consumer has to be told about.
-        //
-        // ⚠️ NOT ALLOCATED ON A RAW LAYER -- isReady() is false and the decoder was never
-        // handed it. vramBytes() below therefore reports 0 for it, which is the honest
-        // number rather than the configured one.
+        // Optional compressed-container cache. RAW layers allocate no ring.
         GpuBitstreamCache m_bitstreams;
 
         bool m_bypassesBitstreams = false;

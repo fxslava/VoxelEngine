@@ -1,4 +1,5 @@
 #pragma once
+#include "compute/svo/cudaTransferTrace.h"
 
 #include "compute/cudaManager.h"
 #include "compute/svo/terrainStore.h"
@@ -41,7 +42,7 @@ namespace compute::svo {
 
         void destroy() {
             for (auto& s : slots) {
-                if (s.busy) cuEventSynchronize(s.done);
+                if (s.busy) traffic::eventSync(traffic::Staging, 601, s.done);
                 if (s.done) cuEventDestroy(s.done);
                 s = {};
             }
@@ -90,7 +91,7 @@ namespace compute::svo {
                 auto i = (cursor + count) % N;
                 auto& s = slots[i];
                 if (s.busy) {
-                    auto state = cuEventQuery(s.done);
+                    auto state = traffic::poll(traffic::Staging, 602, s.done);
                     if (state == CUDA_ERROR_NOT_READY) return defer();
                     if (state != CUDA_SUCCESS) return fault();
                     s.busy = false;
@@ -113,12 +114,12 @@ namespace compute::svo {
             for (; count; --count) {
                 auto& s = slots[cursor];
                 auto ptr = device + cursor * stride;
-                if (cuMemcpyHtoDAsync(ptr, static_cast<uint8_t*>(host) + cursor * stride,
+                if (traffic::h2d(traffic::Staging, 603, ptr, static_cast<uint8_t*>(host) + cursor * stride,
                                      s.bytes, stream) != CUDA_SUCCESS) return fault();
                 void* args[] = {&destination, &ptr, &s.kind, &s.op, &s.bottom, &cy, &originY, &step};
                 auto launch = cuLaunchKernel(kernel, 128, 1, 1, 256, 1, 1, 0, stream, args, nullptr);
                 if (cuEventRecord(s.done, stream) != CUDA_SUCCESS) {
-                    cuStreamSynchronize(stream); // exceptional recovery before reuse
+                    traffic::streamSync(traffic::Staging, 604, stream); // exceptional recovery before reuse
                     return fault();
                 }
                 s.busy = true;

@@ -1,5 +1,6 @@
 #pragma once
 #include "voxelDataProvider.h"
+#include "spatialInterest.h"
 #include <vector>
 #include <mutex>
 #include <array>
@@ -50,6 +51,7 @@ public:
     uint64_t generation() const;
     uint64_t viewGeneration() const; // includes previews and withdrawals, never a save token
     bool previewFocus(VoxelChunkKey&) const; // advisory ordering of dirty work only
+    SpatialInterest previewInterest() const;
     bool invalidateWorld(const TerrainBounds&); // logical changes only, no reads or grants
     // A renderer can retain one immutable preview while a packet executes.
     // The frame expires on commit, withdrawal or replacement of the stroke.

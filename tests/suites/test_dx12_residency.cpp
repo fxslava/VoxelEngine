@@ -330,3 +330,50 @@ TEST(AdaptiveResidency, ProjectedThresholdJitterAndPressureAreIndependentOfMeshP
     EXPECT_LT(pressuredFine,10u);
     EXPECT_GT(fine,120u);
 }
+
+TEST(AdaptiveResidency, SpatialInterestUsesOnlyFundedCameraFamiliesAndOrdinaryAdmissions) {
+    using namespace compute::svo;
+    AdaptiveResidency policy;
+    const auto edited=makePageKey(0,0,0,1), other=makePageKey(1,0,0,1);
+    const SpatialInterest interest{{16,16,16},{17,17,17},9};
+    std::vector<NeededChunk> leaves;
+    const auto run=[&](std::vector<NeededChunk> roots,unsigned budget) {
+        policy.refine(roots,{},4,2,2,budget,{32,32,32,512},[](PageKey){return true;},
+                      leaves,0,interest);
+    };
+    run({{other,1,true}},8);
+    ASSERT_EQ(leaves.size(),1u);
+    EXPECT_EQ(leaves.front().key,other);
+    EXPECT_TRUE(policy.pendingInterests().empty());
+    const std::vector<NeededChunk> both{{other,1,true},{edited,2,true}};
+    run(both,7);
+    EXPECT_TRUE(policy.splits().empty());
+    run(both,8);
+    ASSERT_EQ(leaves.size(),9u);
+    EXPECT_TRUE(policy.splits().count(edited));
+    EXPECT_FALSE(policy.splits().count(other));
+    // Admission follows the original coarse-first queue. Limited
+    // supply holds the entire family under its parent until ready.
+    auto needed=leaves;
+    expandNeededAncestors(needed,SVO_MAX_LODS);
+    dxcompute::Residency ledger;
+    VirtualGeometryFrame frame;
+    for (unsigned tick=1;tick<=2;++tick) {
+        ledger.plan(frame,needed,tick==1 ? unsigned(needed.size())-1 : 1);
+        ASSERT_EQ(frame.batch().size(),tick==1 ? needed.size()-1 : 1);
+        ledger.apply(frame.batch(),tick);
+        ledger.flip();
+        std::unordered_set<PageKey> visible;
+        const auto ready=[&](PageKey k){return ledger.drawable(k);};
+        unsigned held=0;
+        EXPECT_EQ(AdaptiveResidency::selectCover(leaves,ready,ready,visible,held),0u);
+        EXPECT_TRUE(visible.count(other));
+        EXPECT_EQ(visible.count(edited),tick==1);
+        EXPECT_EQ(visible.size(),tick==1 ? 2u : 9u);
+        policy.retireInterests(leaves,[&](PageKey k) {return visible.count(k)!=0;});
+        EXPECT_EQ(policy.pendingInterests().size(),tick==1 ? 1u : 0u);
+    }
+    run({},8);
+    EXPECT_TRUE(leaves.empty());
+    EXPECT_TRUE(policy.pendingInterests().empty());
+}

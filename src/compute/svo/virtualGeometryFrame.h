@@ -209,6 +209,7 @@ namespace compute::svo {
     private:
         std::vector<AdditionCandidate> m_additions, m_refreshes;
         std::unordered_map<PageKey, size_t> m_waiting;
+        bool m_regional = false;
         uint64_t m_epoch = 0;
         size_t m_refreshGranted = 0;
         PageKey m_progress = kInvalidPageKey;

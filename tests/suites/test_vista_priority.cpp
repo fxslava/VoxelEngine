@@ -177,3 +177,39 @@ TEST(VistaPriority, ThreeDensitySlotsEvictOnlyUnprotectedThenRelease) {
 }
 }
 
+
+TEST(VistaPriority, RegisteredFootprintDoesNotReorderUnrelatedDirtyWorkAfterDrain) {
+    dxcompute::Residency ledger;
+    VirtualGeometryFrame frame;
+    std::vector<NeededChunk> needed{{point(8),0,true,brush}};
+    for (int x=91;x<=96;++x) needed.push_back({point(x),float(x)});
+    ledger.plan(frame,needed,8);
+    ledger.apply(frame.batch(),1);
+    ledger.flip();
+    for (int x=91;x<=96;++x) ledger.dirtyIfChanged(point(x),11);
+    const std::unordered_set<PageKey> selected{point(8),point(95),point(96)};
+    ledger.plan(frame,needed,0,2,UINT64_MAX,point(8),&selected);
+    EXPECT_EQ(ledger.refreshes(),(std::vector<PageKey>{point(95),point(96)}));
+}
+
+TEST(VistaPriority, MissingFineLevelImmediatelyServicesTheDrawnTip) {
+    dxcompute::Residency ledger;
+    VirtualGeometryFrame frame;
+    const auto tip=point(14), cover=parentKeyOf(tip);
+    const VistaDemand limited{0,0,1,7,9};
+    std::vector<NeededChunk> needed;
+    for (int x=0;x<8;++x) needed.push_back({makePageKey(x,2,4,1),float(x),true,limited});
+    ledger.plan(frame,needed,8);
+    ledger.apply(frame.batch(),1);
+    ledger.flip();
+    std::unordered_set<PageKey> selected;
+    for (auto c : needed) {
+        ledger.dirtyIfChanged(c.key,9);
+        selected.insert(c.key);
+    }
+    ledger.plan(frame,needed,0,2,UINT64_MAX,tip,&selected);
+    ASSERT_EQ(ledger.refreshes().size(),2u);
+    EXPECT_EQ(ledger.refreshes().front(),cover);
+    EXPECT_TRUE(frame.refreshes().front().fallback);
+    EXPECT_EQ(ledger.refreshes().back(),needed.front().key);
+}

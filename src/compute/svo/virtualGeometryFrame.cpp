@@ -174,6 +174,7 @@ namespace compute::svo {
 
     void VirtualGeometryFrame::reset() {
         m_epoch = m_refreshGranted = 0;
+        m_regional = false;
         m_progress = kInvalidPageKey;
         m_nextFocusLod = 0;
         m_additions.clear();
@@ -194,8 +195,22 @@ namespace compute::svo {
         m_needed.reserve(needed.size());
         m_additions.clear();
         m_refreshes.clear();
+        m_regional = false;
         for (const NeededChunk& chunk : needed) {
-            if (chunk.key == kInvalidPageKey || !m_needed.insert(chunk.key).second) continue;
+            if (chunk.key == kInvalidPageKey) continue;
+            m_regional |= chunk.demand.priority < 255;
+            if (!m_needed.insert(chunk.key).second) {
+                // Both adapters normally submit an expanded, unique frontier.
+                // Also resolve overlapping raw callers independent of input order.
+                auto& queue=ledger.needsRefresh(chunk.key) ? m_refreshes : m_additions;
+                auto it=std::find_if(queue.begin(),queue.end(),[&](const auto& c){ return c.key==chunk.key; });
+                if (it!=queue.end()) {
+                    it->demand=stronger(it->demand,chunk.demand);
+                    it->guaranteed|=chunk.guaranteed;
+                    it->distSq=std::min(it->distSq,chunk.distSq);
+                }
+                continue;
+            }
             if (ledger.needsRefresh(chunk.key))
                 m_refreshes.push_back({chunk.key, chunk.distSq, chunk.guaranteed, true, chunk.demand});
             else if (!ledger.isResident(chunk.key))
@@ -292,7 +307,7 @@ namespace compute::svo {
         // Prefer dirty draws, then the finest retained focus candidate,
         // then rotate through its ancestors. Always leave a FIFO lane. These
         // are permutations of the already-dirty camera set, never requests.
-        if (!explicitWork && focus != kInvalidPageKey && limit > 1 && count < m_refreshes.size()) {
+        if (!m_regional && focus != kInvalidPageKey && limit > 1 && count < m_refreshes.size()) {
             constexpr unsigned levels = 16; // PageKey has a four-bit LOD field.
             std::array<PageKey, levels> lineage;
             lineage.fill(kInvalidPageKey);

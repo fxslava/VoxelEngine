@@ -1,5 +1,6 @@
 #pragma once
 #include "editor/editorScene.h"
+#include "editor/input/splineGesture.h"
 #include <imgui.h>
 #include <algorithm>
 #include <cmath>
@@ -15,6 +16,7 @@ struct SplineReplay {
         return {origin.x+size.x*u,origin.y+size.y*v};
     }
     static void enqueue(ImGuiIO& io, int f, ImVec2 point) {
+        if (f>=SplineGesture::setup) return SplineGesture{f}.enqueue(io,point);
         io.AddMousePosEvent(point.x,point.y);
         io.AddKeyEvent(ImGuiKey_P,f==16);
         io.AddKeyEvent(ImGuiKey_S,f==21);

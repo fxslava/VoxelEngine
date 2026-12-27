@@ -71,6 +71,7 @@ namespace editor {
         bool noSplash = false;
         bool exerciseShortcuts = false;
         bool exerciseSplines = false;
+        bool exerciseSplineGizmos = false;
 
         // Opens the Performance Profiler panel at startup. Its real purpose is unattended:
         // the timeline is ImDrawList from end to end and cannot be checked without a

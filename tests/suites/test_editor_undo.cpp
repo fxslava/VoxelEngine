@@ -187,7 +187,7 @@ namespace {
         scene.refreshCsgTree();
         ASSERT_TRUE(scene.locked(byId(h.b)));
         EXPECT_FALSE(h.undo.reparentCsgNode(h.cut, 0, 0));
-        EXPECT_EQ(h.undo.duplicateTree(byId(h.inner)), entt::null);
+        EXPECT_FALSE(exists(h.undo.duplicateTree(byId(h.inner))));
         h.undo.recordDestroyTree(byId(h.add), "Delete locked subtree");
         ASSERT_TRUE(exists(byId(h.add)));
         EXPECT_EQ(h.undo.depth(), 3u);

@@ -13,6 +13,8 @@ namespace {
 // No append cursor enters this calculation. A compactable 90k cursor
 // and a contiguous 84k cursor expose the same live cost and one grant.
 static_assert(meshAdmissionCount(100000,84000,84,24)==1);
+static_assert(meshAdmissionCount(3355443,2848098,388,24)==1);
+static_assert(meshAdmissionCount(3355443,2848098,388,0)==0);
 static_assert(meshAdmissionCount(100000,85000,85,24)==0);
 static_assert(meshAdmissionCount(100000,0,0,3)==3);
 static_assert(meshAdmissionCount(UINT32_MAX,0,0,24)==24);

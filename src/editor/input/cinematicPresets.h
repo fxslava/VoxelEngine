@@ -1,0 +1,144 @@
+#pragma once
+#include "core/lightingSettings.h"
+
+namespace editor::lighting {
+    inline constexpr const char* looks[] = {
+        "Neutral Modeling", "Clear Mountain Day", "Golden Hour",
+        "Misty Canyon Morning", "Dramatic Sunset", "Overcast Mountains",
+        "Atmospheric Underground", "Cave Exploration", "Cinematic Landscape"
+    };
+
+    // Preserve the artist's material, sun and fog choices when trading cost for detail.
+    inline void applyQuality(LightingSettings& s, int q) {
+        if (q < 0 || q > 3) return;
+        auto& c = s.cine;
+        c.quality = q;
+        c.volumeSteps = std::array{6, 10, 16, 28}[q];
+        c.aoSlices = std::array{1, 2, 3, 5}[q];
+        c.aoSteps = std::array{2, 3, 4, 6}[q];
+        c.aoHalf = q != 3;
+        c.bloomLevels = 3 + q;
+        s.resolution = 512 << q;
+        s.cascades = (std::min)(4, 2 + q);
+        s.pcf = q == 0 ? 0 : q == 3 ? 2 : 1;
+        s.updateBudget = 32 << q;
+    }
+
+    // One-based IDs are also used by the launchers and terrain scripts.
+    inline void applyLook(LightingSettings& s, CameraLightSettings& camera, int id) {
+        if (id < 1 || id > 9) return;
+        auto& c = s.cine;
+        CinematicSettings fresh;
+        fresh.quality = c.quality;
+        fresh.volumeSteps = c.volumeSteps;
+        fresh.aoSlices = c.aoSlices;
+        fresh.aoSteps = c.aoSteps;
+        fresh.aoHalf = c.aoHalf;
+        fresh.bloomLevels = c.bloomLevels;
+        c = fresh;
+        c.ao = c.atmosphere = c.bloom = true;
+        s.enabled = s.shadows = s.gi = true;
+        s.view = s.toneMap = 0;
+        s.colorOverride = false;
+        s.exposure = 0;
+        s.indirectIntensity = 1;
+        s.skyColor = {.55f, .72f, 1};
+        camera.mode = id == 8 ? 3 : 0;
+        const auto sun = [&](float az, float el, float intensity, float kelvin, float sky) {
+            s.azimuth = az;
+            s.elevation = el;
+            s.sunIntensity = intensity;
+            s.temperature = kelvin;
+            s.skyIntensity = sky;
+        };
+        switch (id) {
+        case 1:
+            sun(35, 48, 4, 5900, .48f);
+            c.aoStrength = .55f;
+            c.bloomStrength = .018f;
+            c.haze = .12f;
+            break;
+        case 2:
+            sun(50, 55, 5, 6000, .37f);
+            c.mie = .46f;
+            c.haze = .38f;
+            c.bloomStrength = .042f;
+            break;
+        case 3:
+            sun(133, 13, 6, 4050, .39f);
+            c.heightFog = c.volumetric = true;
+            c.fogDensity = .00024f;
+            c.anisotropy = .65f;
+            break;
+        case 4:
+            sun(68, 9, 6, 4800, .50f);
+            c.heightFog = c.mist = c.volumetric = true;
+            c.mistBase = 455;
+            c.mistDensity = .015f;
+            c.mistFalloff = .052f;
+            c.fogBase = 420;
+            c.fogDensity = .00058f;
+            c.fogFalloff = .008f;
+            c.noiseStrength = .48f;
+            c.noiseScale = 76;
+            c.halo = .85f;
+            c.anisotropy = .53f;
+            break;
+        case 5:
+            sun(85, 4, 7, 4000, .32f);
+            c.mie = 1.4f;
+            c.halo = 1.2f;
+            c.sunRadius = .52f;
+            c.bloomStrength = .105f;
+            c.heightFog = c.volumetric = true;
+            c.fogDensity = .00037f;
+            break;
+        case 6:
+            sun(38, 41, 1.3f, 6500, .72f);
+            s.skyColor = {.84f, .91f, 1};
+            c.mie = 3.2f;
+            c.rayleigh = .75f;
+            c.haze = 1.4f;
+            c.heightFog = c.mist = true;
+            c.halo = .3f;
+            c.bloomStrength = .035f;
+            break;
+        case 7:
+        case 8:
+            sun(35, 64, 5, 5600, .38f);
+            s.indirectIntensity = 1.35f;
+            c.heightFog = c.volumetric = true;
+            c.fogDensity = .006f;
+            c.fogFalloff = .001f;
+            c.fogNear = .4f;
+            c.fogDistance = 400;
+            c.aoStrength = .6f;
+            c.aoRadius = 1.25f;
+            c.autoExposure = id == 8;
+            c.maxEV = 2.5f;
+            break;
+        case 9:
+            sun(58, 18, 5, 5150, .38f);
+            c.heightFog = c.mist = c.volumetric = true;
+            c.mistBase = 12;
+            c.mistDensity = .006f;
+            c.mistFalloff = .032f;
+            c.fogBase = 25;
+            c.fogDensity = .00032f;
+            c.fogFalloff = .005f;
+            break;
+        }
+    }
+
+    inline void applyStage(CinematicSettings& c, CameraLightSettings& camera, int stage) {
+        if (stage < 0 || stage > 7) return;
+        c.ao = stage >= 1;
+        c.atmosphere = stage >= 2;
+        c.heightFog = c.mist = stage >= 3;
+        c.localFog = false;
+        c.volumetric = stage >= 4;
+        c.bloom = stage >= 5;
+        c.autoExposure = stage == 6;
+        if (stage != 7) camera.mode = 0;
+    }
+}

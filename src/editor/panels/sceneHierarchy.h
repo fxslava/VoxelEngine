@@ -1,6 +1,7 @@
 #pragma once
 #include "editor/input/editorShortcuts.h"
 #include "editor/modelQuery.h"
+#include "editor/panels/splineEditor.h"
 #include <entt/entt.hpp>
 
 #include <cstdint>
@@ -60,6 +61,7 @@ namespace editor {
         void drawInspector(bool* open);
 
         ModelQuery modelQuery;
+        SplineEditor splines;
         void selectAt(float ndcX,float ndcY,bool toggle,bool cycle);
         void renameSelection();
         bool consumeFocusRequest();

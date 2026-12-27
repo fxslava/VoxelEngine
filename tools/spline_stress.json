@@ -1,0 +1,212 @@
+[
+  {
+    "op": "capture",
+    "label": "start",
+    "atFrame": 150
+  },
+  {
+    "op": "splinePoint",
+    "name": "Ridgeline / 1600 m",
+    "index": 80,
+    "position": [
+      800,
+      0,
+      -30.474
+    ]
+  },
+  {
+    "op": "splinePoint",
+    "name": "Ridgeline / 1600 m",
+    "index": 80,
+    "position": [
+      800,
+      0,
+      -29.474
+    ]
+  },
+  {
+    "op": "splinePoint",
+    "name": "Ridgeline / 1600 m",
+    "index": 80,
+    "position": [
+      800,
+      0,
+      -28.474
+    ]
+  },
+  {
+    "op": "splinePoint",
+    "name": "Ridgeline / 1600 m",
+    "index": 80,
+    "position": [
+      800,
+      0,
+      -27.474
+    ]
+  },
+  {
+    "op": "splinePoint",
+    "name": "Ridgeline / 1600 m",
+    "index": 80,
+    "position": [
+      800,
+      0,
+      -26.474
+    ]
+  },
+  {
+    "op": "splinePoint",
+    "name": "Ridgeline / 1600 m",
+    "index": 80,
+    "position": [
+      800,
+      0,
+      -25.474
+    ]
+  },
+  {
+    "op": "splinePoint",
+    "name": "Ridgeline / 1600 m",
+    "index": 80,
+    "position": [
+      800,
+      0,
+      -24.474
+    ]
+  },
+  {
+    "op": "splinePoint",
+    "name": "Ridgeline / 1600 m",
+    "index": 80,
+    "position": [
+      800,
+      0,
+      -23.474
+    ]
+  },
+  {
+    "op": "splinePoint",
+    "name": "Ridgeline / 1600 m",
+    "index": 80,
+    "position": [
+      800,
+      0,
+      -22.474
+    ]
+  },
+  {
+    "op": "splinePoint",
+    "name": "Ridgeline / 1600 m",
+    "index": 80,
+    "position": [
+      800,
+      0,
+      -21.474
+    ]
+  },
+  {
+    "op": "splinePoint",
+    "name": "Ridgeline / 1600 m",
+    "index": 80,
+    "position": [
+      800,
+      0,
+      -20.474
+    ]
+  },
+  {
+    "op": "splinePoint",
+    "name": "Ridgeline / 1600 m",
+    "index": 80,
+    "position": [
+      800,
+      0,
+      -19.474
+    ]
+  },
+  {
+    "op": "splinePoint",
+    "name": "Ridgeline / 1600 m",
+    "index": 80,
+    "position": [
+      800,
+      0,
+      -18.474
+    ]
+  },
+  {
+    "op": "splinePoint",
+    "name": "Ridgeline / 1600 m",
+    "index": 80,
+    "position": [
+      800,
+      0,
+      -17.474
+    ]
+  },
+  {
+    "op": "splinePoint",
+    "name": "Ridgeline / 1600 m",
+    "index": 80,
+    "position": [
+      800,
+      0,
+      -16.474
+    ]
+  },
+  {
+    "op": "splinePoint",
+    "name": "Ridgeline / 1600 m",
+    "index": 80,
+    "position": [
+      800,
+      0,
+      -15.474
+    ]
+  },
+  {
+    "op": "splinePoint",
+    "name": "Ridgeline / 1600 m",
+    "index": 80,
+    "position": [
+      800,
+      0,
+      -14.474
+    ]
+  },
+  {
+    "op": "splinePoint",
+    "name": "Ridgeline / 1600 m",
+    "index": 80,
+    "position": [
+      800,
+      0,
+      -13.474
+    ]
+  },
+  {
+    "op": "splinePoint",
+    "name": "Ridgeline / 1600 m",
+    "index": 80,
+    "position": [
+      800,
+      0,
+      -12.474
+    ]
+  },
+  {
+    "op": "splinePoint",
+    "name": "Ridgeline / 1600 m",
+    "index": 80,
+    "position": [
+      800,
+      0,
+      -11.474
+    ]
+  },
+  {
+    "op": "capture",
+    "label": "finish",
+    "atFrame": 285
+  }
+]

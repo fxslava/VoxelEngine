@@ -60,15 +60,14 @@ try {
         [void](New-Item -ItemType Directory -Path "$dest/config")
         $launch = @('@echo off','cd /d "%~dp0"','EditorApp.exe --backend auto --scene assets/scenes/Foundry.scene %*')
         $launch | Set-Content "$dest/LaunchEditor.cmd" -Encoding ascii
-        if ($Wave51) {
-            # Explicit backend buttons are forced even when extra arguments
-            # include a backend. The DX-only launcher rejects CUDA with code 3.
-            foreach ($backend in 'cuda','dx12') {
-                $lines = @('@echo off','cd /d "%~dp0" || exit /b 1',
-                    "EditorApp.exe --scene assets/scenes/Foundry.scene %* --backend $backend",
-                    'exit /b %errorlevel%')
-                $lines | Set-Content "$dest/Launch$($backend.ToUpperInvariant()).cmd" -Encoding ascii
-            }
+        # Put the forced backend last. Wave 5.1 also exercised the DX-only
+        # launcher's explicit CUDA rejection, so keep that legacy entry point.
+        foreach ($backend in 'cuda','dx12') {
+            if ($backend -eq 'cuda' -and $mode -eq 'dx' -and !$Wave51) { continue }
+            $lines = @('@echo off','cd /d "%~dp0" || exit /b 1',
+                "EditorApp.exe --scene assets/scenes/Foundry.scene %* --backend $backend",
+                'exit /b %errorlevel%')
+            $lines | Set-Content "$dest/Launch$($backend.ToUpperInvariant()).cmd" -Encoding ascii
         }
         if ($Example) {
             $examplePath = (Resolve-Path -LiteralPath $Example).Path

@@ -11,6 +11,7 @@
 
 namespace editor {
     bool Dx12EditorWorld::initialize(rhi::graphicsDevice& device, const entt::registry& scene) {
+        sampling = dxcompute::makeSamplerQueue();
         try {
             Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
             DX_CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
@@ -117,6 +118,7 @@ namespace editor {
         }
         authoring.reset();
         geometry.reset();
+        sampling.reset();
         edits.reset();
     }
 

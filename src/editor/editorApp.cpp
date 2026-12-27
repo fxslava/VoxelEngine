@@ -2,10 +2,13 @@
 #include "editor/editorApp.h"
 #include "editor/brushValidation.h"
 #include "editor/input/shortcutReplay.h"
+#include "editor/input/splineReplay.h"
+#include "editor/input/splineGizmoReplay.h"
 #include "editor/materialRecipe.h"
 #include "editor/sceneEdits.h"
 #ifdef VOXEL_DX12_ONLY
 #include "dxcompute/terrainSampler.h"
+#include "rhi/dxHelper.h"
 #endif
 
 #include "core/debugRegistry.h"
@@ -138,7 +141,7 @@ namespace editor {
         renderer.initialize(mainWindow.getHandle(), settings);
         rendererLive = true;
         // A replay must not inherit or rewrite a user's floating panel positions.
-        if (runOptions.exerciseSculpt || runOptions.exerciseShortcuts) ImGui::GetIO().IniFilename=nullptr;
+        if (runOptions.exerciseSculpt || runOptions.exerciseShortcuts || runOptions.exerciseSplines) ImGui::GetIO().IniFilename=nullptr;
 
         mainWindow.setRenderer(&renderer);
 
@@ -167,7 +170,7 @@ namespace editor {
         bootProgress.setStatus("Setting up the editor");
         editorUI.initialize(&context, &scene, &undoHistory,
                             renderer.getAssets(), renderer.getMaterials(), renderer.getThumbnails(),
-                            &camera, contentRoot, !runOptions.exerciseShortcuts && !runOptions.exerciseSculpt);
+                            &camera, contentRoot, !runOptions.exerciseShortcuts && !runOptions.exerciseSculpt && !runOptions.exerciseSplines);
 
 #ifndef VOXEL_DX12_ONLY
         wireTraceControls();
@@ -204,6 +207,8 @@ namespace editor {
 #ifdef ENGINE_EDITOR
         editorUI.hierarchy().modelQuery.capture = [this] { return terrainSampler(true); };
 #endif
+        contact.configure(runOptions.headless);
+        editorUI.viewportControls().setTerrainContact(contact);
         contact.capture = [this](const compute::svo::CsgTree& tree) {
             return voxelWorld.captureBakeSampler(scene.registry(),tree);
         };
@@ -517,7 +522,7 @@ namespace editor {
 
     compute::svo::TerrainSampler EditorApp::terrainSampler(bool live) {
 #ifdef VOXEL_DX12_ONLY
-        return dxcompute::captureSampler(nativeDevice(), scene.registry(), editsOf(scene.registry()).get(), true, live);
+        return voxelWorld.captureSampler(scene.registry(),live);
 #else
         return voxelWorld.captureSampler(live);
 #endif
@@ -597,6 +602,10 @@ namespace editor {
     bool EditorApp::applyHeadlessCamera(uint64_t frameIndex) {
         if (!runOptions.headless) return false;
 
+        if (runOptions.exerciseSplineGizmos && frameIndex>=SplineGesture::setup) {
+            SplineGizmoReplay::aim(camera);
+            return true;
+        }
         if (runOptions.headlessCameraSet) {
             const float dx=runOptions.sculptTravel
                 ? 6.f * route::easeInOut((float(frameIndex)-float(runOptions.sculptStart))/109.f) : 0.f;
@@ -1512,7 +1521,8 @@ namespace editor {
                              "viewport's Trace menu to fly manually again.");
 
         if (headlessDriven || replayDriven) {
-            if (!replayDriven) constrain(true);
+            if (replayDriven) contact.suspendReplay();
+            else constrain(true);
             cameraDrag = CameraDrag::None;
             editorUI.viewportControls().setFlySpeed(camera.getFlySpeed());
             renderer.setCamera(camera.getViewMatrix(), camera.getProjectionMatrix());
@@ -1526,7 +1536,7 @@ namespace editor {
         }
 
         const auto& keys = editorUI.shortcuts();
-        if (keys.blocksNavigation()) cameraDrag = CameraDrag::None;
+        if (keys.blocksNavigation() || viewport.gizmoActive) cameraDrag = CameraDrag::None;
         if ((cameraDrag == CameraDrag::Look && !ImGui::IsMouseDown(ImGuiMouseButton_Right)) ||
             (cameraDrag == CameraDrag::Pan  && !ImGui::IsMouseDown(ImGuiMouseButton_Middle))) {
             cameraDrag = CameraDrag::None;
@@ -1551,9 +1561,10 @@ namespace editor {
             camera.fly(flight.right, flight.up, flight.forward, io.DeltaTime, flight.fast);
         }
 
-        if (!keys.blocksNavigation() && !keys.wheelConsumed() && viewport.hovered && io.MouseWheel != 0.0f) {
+        if (!viewport.gizmoActive && !keys.blocksNavigation() && !keys.wheelConsumed() && viewport.hovered && io.MouseWheel != 0.0f) {
             camera.adjustSpeed(io.MouseWheel);
         }
+        contact.drawPanel(keys.labelFor(EditorAction::ToggleTerrainContact));
         constrain(false);
         editorUI.viewportControls().setFlySpeed(camera.getFlySpeed());
 
@@ -1646,6 +1657,8 @@ namespace editor {
 
     void EditorApp::run() {
         uint64_t frameCount = 0;
+        SplineReplay splineReplay;
+        SplineGizmoReplay gizmoReplay;
 
 #ifndef VOXEL_DX12_ONLY
         // The shared fence's timeline, which is NOT the frame counter. Coupling them made a
@@ -1728,6 +1741,20 @@ namespace editor {
 #endif
 
             {
+                if (runOptions.exerciseSplines) {
+                    auto& viewport = editorUI.viewportControls();
+                    if (frameCount==12) {
+                        scene.clearSelection();
+                        viewport.setSculptMode(false);
+                        ImGui::SetWindowFocus("Viewport");
+                    }
+                    const SplineGesture gesture{int(frameCount)};
+                    const auto point = runOptions.exerciseSplineGizmos && frameCount>=SplineGesture::setup
+                        ? gizmoReplay.cursor(gesture,scene,undoHistory,camera,viewport)
+                        : SplineReplay::cursor(int(frameCount),viewport.imageOrigin(),viewport.imageExtent());
+                    renderer.replaySplines(point,frameCount);
+                    inputUs = clockUs();
+                }
                 if (runOptions.exerciseShortcuts) {
                     const auto& viewport = editorUI.viewportControls();
                     auto o = viewport.imageOrigin(), s = viewport.imageExtent();
@@ -1831,12 +1858,18 @@ namespace editor {
                 if (runOptions.terrainScript.empty()) processSculptInput(frameCount,inputUs);
                 else if (frameCount >= 12 && !scene.fileBusy() && voxelWorld.snapshotReady()) {
                     try {
+                        auto& eye=runOptions.headlessEye;
+                        const DirectX::XMFLOAT3 prior{eye[0],eye[1],eye[2]};
                         if (terrainScript.tick(runOptions.terrainScript,frameCount,runOptions.headlessEye,scene,[this](bool live) { return terrainSampler(live); },brushDispatch,
                             [this](const std::vector<uint64_t>& ids) {
                                 voxelizeService.setBakeRoots(ids);
                                 editorUI.confirmVoxelizeWithoutPrompting(ids.front());
                             }, undoHistory, editorUI.hierarchy()))
                             runOptions.terrainScript.clear();
+                        // Replay a requested pose through the same controller as viewport
+                        // navigation. Headless runs apply their poses in applyHeadlessCamera.
+                        if (!runOptions.headless && (eye[0]!=prior.x || eye[1]!=prior.y || eye[2]!=prior.z))
+                            camera.setPose({eye[0],eye[1],eye[2]},camera.getYaw(),camera.getPitch(),camera.getFocusDistance());
                     } catch (const std::exception& e) {
                         LOG_ERROR("[TerrainScript] {}", e.what());
                         bootStage=BootStage::Failed;
@@ -1845,6 +1878,25 @@ namespace editor {
                 }
 
                 processEditorActions();
+                if (runOptions.exerciseSplines) {
+                    const auto& tool = editorUI.hierarchy().splines;
+                    const bool extended = runOptions.exerciseSplineGizmos && frameCount>=SplineGesture::setup;
+                    const bool passed = extended
+                        ? gizmoReplay.check({int(frameCount)},scene,undoHistory,tool.active(),tool.dragging())
+                        : splineReplay.check(int(frameCount),scene,tool.active(),tool.dragging());
+                    if (!passed) {
+                        LOG_ERROR("[SplineReplay] Input check failed at frame {} active={} dragging={} samples={}",
+                                  frameCount,tool.active(),tool.dragging(),splineReplay.samples);
+                        bootStage = BootStage::Failed;
+                        break;
+                    }
+                    if (extended && frameCount+1==SplineGesture::end)
+                        LOG_INFO("[SplineGizmo] PASS {} trials. Stress samples={} contact={}",
+                                 SplineGesture::count,gizmoReplay.samples,contact.active());
+                    if (frameCount==131)
+                        LOG_INFO("[SplineReplay] PASS placement, drag, undo/redo, loop, reverse, delete. Samples={}",
+                                 splineReplay.samples);
+                }
                 if (runOptions.exerciseShortcuts && (frameCount == 44 || frameCount == 60 ||
                     frameCount == 84 || frameCount == 94 || frameCount == 99 || frameCount == 105 || frameCount == 124)) {
                     const auto& keys = editorUI.shortcuts();
@@ -2037,6 +2089,7 @@ namespace editor {
             if (!runOptions.captureDir.empty() &&
                 (terrainScript.consumeCapture() || (!runOptions.strokeReplay.empty() && (frame==runOptions.sculptStart-16 || frame==runOptions.sculptStart || frame==runOptions.sculptStart+32 ||
                   frame==runOptions.sculptStart+55 || frame==runOptions.sculptStart+153 || frame==runOptions.sculptStart+198)) ||
+                 (runOptions.exerciseSplines && (frame == 60 || frame == 96)) ||
                  frame == 45 || ((runOptions.exerciseSculpt || runOptions.exerciseShortcuts) && frame == 60) || frame == 85 || frame == 125 || frame == 210 ||
                  frame == 240 || frame == 300 || frame == 540 || frame == runOptions.exitAfterFrame)) {
                 renderer.captureNextFrame((std::filesystem::path(runOptions.captureDir)
@@ -2049,6 +2102,19 @@ namespace editor {
                 if (!frameCount) bootStage = BootStage::Failed;
                 break;
             }
+
+#ifdef VOXEL_DX12_ONLY
+            // Test only this application's D3D device. No adapter reset or TDR.
+            if (runOptions.exerciseDeviceRemoval && frameCount==64) {
+                Microsoft::WRL::ComPtr<ID3D12Device5> testDevice;
+                DX_CHECK(nativeDevice()->QueryInterface(IID_PPV_ARGS(&testDevice)));
+                LOG_INFO("[DeviceTest] Removing editor device after frame {}",frameCount);
+                testDevice->RemoveDevice();
+                break;
+            }
+#endif
+            if (runOptions.exerciseSplines && frameCount>=50 && frameCount<=66)
+                LOG_INFO("[SplineReplay] frame={} input_to_render_return_us={}",frameCount,clockUs()-inputUs);
 
             if (splash.visible()) {
                 ShowWindow(mainWindow.getHandle(), SW_SHOW);

@@ -1,4 +1,5 @@
 #include "compute/svo/csgSpatialIndex.h"
+#include "compute/svo/splineField.h"
 
 #include "core/logger.h"
 
@@ -144,10 +145,13 @@ namespace compute::svo {
             return pathReach[index];
         };
 
+        // Keep one logical leaf per sweep. Chords often share cells, and a
+        // small-radius turn must not exhaust the analytical refinement budget.
+        std::vector<std::pair<uint32_t,const CsgNode*>> sweeps;
         // ---- collect the leaves -----------------------------------------------------
         for (uint32_t i = 0; i < static_cast<uint32_t>(nodes.size()); ++i) {
             const CsgNode& node = nodes[i];
-            if (hasChild[i]) continue;
+            if (hasChild[i] || node.isGroup || node.profileOnly) continue;
             if (!node.effectiveEnabled) continue;
 
             const WorldBounds solid = tree.solidBounds(node.uuid);
@@ -164,6 +168,7 @@ namespace compute::svo {
             if (leaf.shape) ++m_stats.primitives;
             else            ++m_stats.coverBoxes;
 
+            if (node.sweep) sweeps.emplace_back(uint32_t(m_leaves.size()),&node);
             m_leaves.push_back(std::move(leaf));
             ++m_stats.leaves;
         }
@@ -202,11 +207,41 @@ namespace compute::svo {
             }
         };
 
+        // Enumerate the transformed chord boxes instead of the sweep hull.
+        // The local band already includes every smooth join along the path.
+        // Remember each (leaf, cell) only once across overlapping chords.
+        std::vector<std::vector<uint32_t>> sweepCells(sweeps.size());
+        // The zeroed offset array is scratch until counting starts. Using it
+        // here avoids a second full-grid allocation just for span overlap.
+        for (size_t i=0; i<sweeps.size(); ++i) {
+            const auto [leaf,node]=sweeps[i];
+            const auto& transform=tree.globalTransform(node->uuid)->objectToWorld;
+            for (const auto& segment : node->sweep->segments()) {
+                const auto box=mapBox(transform,boundsDilate({segment.lo,segment.hi},node->sweepBand));
+                forEachChunk(box,[&](size_t chunk) {
+                    if (m_chunkOffset[chunk]==leaf+1) return;
+                    m_chunkOffset[chunk]=leaf+1;
+                    sweepCells[i].push_back(uint32_t(chunk));
+                });
+            }
+        }
+        for (const auto& chunks:sweepCells)
+            for (auto chunk:chunks) m_chunkOffset[chunk]=0;
+        const auto visitEntries=[&](auto&& visit) {
+            size_t i=0;
+            for (uint32_t leaf=0; leaf<m_leaves.size(); ++leaf) {
+                if (i<sweeps.size() && sweeps[i].first==leaf) {
+                    for (auto chunk:sweepCells[i]) visit(chunk,leaf);
+                    ++i;
+                } else {
+                    forEachChunk(m_leaves[leaf].box,[&](size_t chunk) { visit(chunk,leaf); });
+                }
+            }
+        };
+
         // Pass 1: how many leaves reach each chunk. Written one past the chunk so the
         // prefix sum below turns counts straight into start offsets.
-        for (const Leaf& leaf : m_leaves) {
-            forEachChunk(leaf.box, [&](size_t chunk) { ++m_chunkOffset[chunk + 1]; });
-        }
+        visitEntries([&](size_t chunk,uint32_t) { ++m_chunkOffset[chunk + 1]; });
 
         for (size_t i = 0; i < cells; ++i) m_chunkOffset[i + 1] += m_chunkOffset[i];
 
@@ -215,10 +250,7 @@ namespace compute::svo {
 
         // Pass 2: place them. `cursor` walks each chunk's run as it fills.
         std::vector<uint32_t> cursor(m_chunkOffset.begin(), m_chunkOffset.end() - 1);
-        for (uint32_t leafIndex = 0; leafIndex < static_cast<uint32_t>(m_leaves.size()); ++leafIndex) {
-            forEachChunk(m_leaves[leafIndex].box,
-                         [&](size_t chunk) { m_chunkLeaf[cursor[chunk]++] = leafIndex; });
-        }
+        visitEntries([&](size_t chunk,uint32_t leaf) { m_chunkLeaf[cursor[chunk]++] = leaf; });
 
         aggregateUpward();
 

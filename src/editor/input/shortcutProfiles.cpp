@@ -1,4 +1,5 @@
 #include "editor/input/editorShortcuts.h"
+#include "editor/input/cameraPreference.h"
 
 #include <nlohmann/json.hpp>
 #include <windows.h>
@@ -76,6 +77,25 @@ std::filesystem::path EditorShortcuts::userProfilePath() {
     root.resize(length);
     if (!fs::path(root).is_absolute()) return {};
     return fs::path(root) / L"ISOLITH" / L"keymap.json";
+}
+
+bool loadCameraCollision(const fs::path& path) {
+    try {
+        if (path.empty() || !fs::exists(path)) return true;
+        return readDocument(path).at("collision").get<bool>();
+    } catch (const std::exception&) {
+        return true;
+    }
+}
+
+bool saveCameraCollision(const fs::path& path, bool enabled) {
+    if (path.empty()) return false;
+    try {
+        writeDocument(path, Json{{"collision", enabled}}.dump() + "\n");
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 bool EditorShortcuts::saveProfile(const fs::path& path) {

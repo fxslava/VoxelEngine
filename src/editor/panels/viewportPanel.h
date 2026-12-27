@@ -10,7 +10,9 @@
 
 namespace editor {
     class EditorScene;
+    class TerrainContact;
     class EditorUndo;
+    class SplineEditor;
 
     inline constexpr int kGizmoTranslate = 7;
     inline constexpr int kGizmoRotate    = 120;
@@ -71,6 +73,7 @@ namespace editor {
 
     class ViewportPanel {
     public:
+        void setTerrainContact(TerrainContact& value) { contact = &value; }
         void initialize(const EditorShortcuts& shortcuts, EditorScene* editorScene, EditorUndo* undoHistory) {
             keys = &shortcuts;
             scene = editorScene;
@@ -107,6 +110,10 @@ namespace editor {
 
         void setFlySpeed(float metresPerSecond) { flySpeed = metresPerSecond; }
 
+        void setSplineEditor(SplineEditor* editor) { splines = editor; }
+        ImVec2 splineTangentHandle() const;
+        ImVec2 splineScalarHandle(unsigned index) const;
+
         void setManipulationEnabled(bool enabled) { manipulationEnabled = enabled; }
 
         renderer::ViewportRenderMode renderMode() const { return viewMode; }
@@ -135,6 +142,7 @@ namespace editor {
 
     private:
         const EditorShortcuts* keys = nullptr;
+        TerrainContact* contact = nullptr;
         void drawPlaceholder(const ImVec2& topLeft, const ImVec2& size);
         void drawOverlay(const ImVec2& topLeft);
         void drawViewportToolbar();
@@ -155,6 +163,7 @@ namespace editor {
         EditorScene* scene = nullptr;
 
         EditorUndo* undo = nullptr;
+        SplineEditor* splines = nullptr;
 
         bool gizmoWasUsing = false;
 

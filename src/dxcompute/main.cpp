@@ -5,9 +5,11 @@
 #include "core/logger.h"
 #include "editor/headlessRoute.h"
 #include <d3d12sdklayers.h>
+#include <spdlog/sinks/rotating_file_sink.h>
 #include <filesystem>
 #include <memory>
 #include "dxcompute/virtualGeometry.h"
+#include "dxcompute/density.h"
 #include "assets/assetManager.h"
 #include <imgui.h>
 #include <chrono>
@@ -163,16 +165,25 @@ void run(core::window& window, renderer::dx12Renderer& renderer, const Options& 
     assets.destroy();
 }
 
-void enableDebugLayer() {
-    ComPtr<ID3D12Debug> debug;
-    DX_CHECK(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)));
-    debug->EnableDebugLayer();
+void enableDiagnostics(bool layer, bool validate) {
+    if (layer) {
+        ComPtr<ID3D12Debug> debug;
+        DX_CHECK(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)));
+        debug->EnableDebugLayer();
+        LOG_INFO("D3D12 debug layer enabled");
+        if (validate) {
+            ComPtr<ID3D12Debug1> gpu;
+            DX_CHECK(debug.As(&gpu));
+            gpu->SetEnableGPUBasedValidation(TRUE);
+            LOG_INFO("D3D12 GPU-based validation enabled");
+        }
+    }
     ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dred;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dred)))) {
         dred->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
         dred->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-    }
-    LOG_INFO("D3D12 debug layer enabled");
+        LOG_INFO("DRED breadcrumbs and page faults enabled");
+    } else LOG_WARN("DRED unavailable");
 }
 
 namespace {
@@ -182,14 +193,31 @@ int runSession(int argc, wchar_t** argv) {
     ComPtr<ID3D12InfoQueue> info;
     try {
         // A scene name must never select the legacy read-only viewer.
-        bool mountain = false, debugRequested = false;
+        bool mountain = false, debugRequested = false, gpuValidation = false, dred = false;
         for (int i = 1; i < argc; ++i) {
             const std::wstring_view arg = argv[i];
             if (arg == L"--import-mountain") mountain = true;
             if (arg == L"--debug-layer") debugRequested = true;
+            if (arg == L"--gpu-validation") gpuValidation = debugRequested = true;
+            if (arg == L"--dred") dred = true;
         }
         if (!mountain) {
-            if (debugRequested) enableDebugLayer();
+            // engine.log is replaced at next launch. Keep a bounded, flushed
+            // error history even when diagnostics were not requested.
+            auto history = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+                "logs/dx12-errors.log", 2*1024*1024, 3);
+            history->set_level(spdlog::level::err);
+            history->set_pattern("[%Y-%m-%d %T] [pid %P] %v");
+            core::Logger::getCoreLogger()->sinks().push_back(history);
+            if (debugRequested || dred) {
+                auto trace = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+                    "logs/dx12-session.log", 8*1024*1024, 2);
+                trace->set_pattern("[%Y-%m-%d %T.%e] [pid %P thread %t] %v");
+                core::Logger::getCoreLogger()->sinks().push_back(trace);
+                core::Logger::getCoreLogger()->flush_on(spdlog::level::info);
+                dxcompute::traceDensityDispatches = true;
+                enableDiagnostics(debugRequested,gpuValidation);
+            }
             // ComPtr overloads operator&. Its proxy would also wrap the null
             // branch and dereference it when converting back to ComPtr*.
             const int result = editor::runNativeEditor(debugRequested ? std::addressof(info) : nullptr);
@@ -204,7 +232,7 @@ int runSession(int argc, wchar_t** argv) {
                 root = root.parent_path();
             if (root != root.root_path()) fs::current_path(root);
         }
-        if (opts.debug) enableDebugLayer();
+        if (opts.debug) enableDiagnostics(true,false);
         core::window window(opts.width, opts.height);
         if (!window.initialize("ISOLITH Editor  |  DX12 Compute")) throw std::runtime_error("Window setup failed");
         renderer::dx12Renderer renderer;

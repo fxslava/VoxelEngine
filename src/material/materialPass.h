@@ -149,12 +149,20 @@ class MaterialPass {
 #ifdef VOXEL_DX12_ONLY
         if(r.generated){
             auto ticks=static_cast<const uint64_t*>(f.time.mapForRead(16));
-            r.micros=float(double(ticks[1]-ticks[0])*1.e6/frequency);f.time.unmapAfterRead();
+            if(ticks){
+                r.micros=float(double(ticks[1]-ticks[0])*1.e6/frequency);
+                f.time.unmapAfterRead();
+            }
         }
 #endif
         if(&f==dumpRing){
             auto ptr=static_cast<const char*>(dump.mapForRead(dumpCount*1024));
-            oracle.write(ptr,dumpCount*1024);oracle.close();dump.unmapAfterRead();dumpRing=nullptr;
+            if(ptr){
+                oracle.write(ptr,dumpCount*1024);
+                dump.unmapAfterRead();
+            } else oracle.setstate(std::ios::failbit);
+            oracle.close();
+            dumpRing=nullptr;
         }
         if(trace.is_open()) {
             trace<<r.frame<<','<<r.requested<<','<<r.active<<','<<r.hits<<','<<r.generated<<','<<r.pending<<','
@@ -172,6 +180,7 @@ class MaterialPass {
         if(f.scene!=s.scene||(s.geometry-f.geometry)>frames.size()||
            std::abs(cam.x-light.cameraPos.x)+std::abs(cam.y-light.cameraPos.y)+std::abs(cam.z-light.cameraPos.z)>128*s.step)return;
         auto p=static_cast<const U*>(f.feedback.mapForRead(feedbackBytes));
+        if(!p) throw std::runtime_error("Material feedback readback failed");
         U count=std::min(p[0],capacity);
         f.row.overflows=p[1];
         for(U i=0;i<count;++i){
@@ -272,8 +281,10 @@ class MaterialPass {
 public:
     MaterialPass(graphicsDevice* d,ID3D12RootSignature* r,rhi::PipelineManager* m):device(d),root(r),manager(m){}
     ~MaterialPass(){
-        // LightingPass is torn down after graphics drain.
-        for(auto& f:frames)finish(*f);
+        // Device removal also completes fences, but invalidates pending GPU
+        // writes. Do not consume timestamps or dumps during exception unwind.
+        if(!frames.empty() && SUCCEEDED(device->getNativeDevice()->GetDeviceRemovedReason()))
+            for(auto& f:frames)finish(*f);
         for(auto i:descriptors)device->getRegistry()->free(i);
     }
     void bind(LightingData& l,U)const{

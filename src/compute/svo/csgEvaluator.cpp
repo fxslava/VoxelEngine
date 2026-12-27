@@ -1,4 +1,5 @@
 #include "compute/svo/csgEvaluator.h"
+#include "compute/svo/splineUpload.h"
 
 #include "compute/svo/terrainCanvas.h"
 #include "core/logger.h"
@@ -79,7 +80,10 @@ bool CsgEvaluator::ensureProgramCapacity(uint32_t bytes) {
     if (bytes <= m_programCapacity && m_dPrograms) return true;
 
     uint32_t capacity = m_programCapacity ? m_programCapacity : static_cast<uint32_t>(sizeof(CsgProgram));
-    while (capacity < bytes) capacity *= 2u;
+    while (capacity < bytes) {
+        if (capacity > UINT32_MAX/2u) { capacity=bytes; break; }
+        capacity *= 2u;
+    }
 
     if (m_dPrograms) {
         CUDA_CHECK(cuMemFree(m_dPrograms));
@@ -141,6 +145,7 @@ CsgEvaluator::DispatchStats CsgEvaluator::evaluateInto(
     m_groups.clear();
     m_overflowChunks.clear();
 
+    SplineUpload splines;
     stats.chunks = static_cast<uint32_t>(chunkParams.size());
 
     for (size_t i = 0; i < chunkParams.size(); ++i) {
@@ -183,6 +188,7 @@ CsgEvaluator::DispatchStats CsgEvaluator::evaluateInto(
             m_programBlob.resize(offset + bytes);
             std::memcpy(m_programBlob.data() + offset, &build.program, bytes);
 
+            splines.relocate(m_programBlob,offset,target.sourceTree ? *target.sourceTree : m_tree,build.program);
             m_programByHash.emplace(hash, offset);
             ++stats.programs;
         }
@@ -317,7 +323,11 @@ void CsgEvaluator::evaluateSubdivided(const RockChunkParams& params, const Chunk
         // -- and the kernel sizes its shared-memory copy from that number.
         if (sharedBytes == 0 || piece.program.header.opCount == 0) continue;
 
-        CUDA_CHECK(cuMemcpyHtoDAsync(m_dPieceProgram, &piece.program, sharedBytes, stream));
+        const auto* data=reinterpret_cast<const uint8_t*>(&piece.program);
+        m_programBlob.assign(data,data+sharedBytes);
+        SplineUpload{}.relocate(m_programBlob,0,target.sourceTree ? *target.sourceTree : m_tree,piece.program);
+        if (!ensureProgramCapacity(uint32_t(m_programBlob.size()))) return;
+        CUDA_CHECK(cuMemcpyHtoDAsync(m_dPrograms,m_programBlob.data(),m_programBlob.size(),stream));
 
         m_cuda->launchKernel("shaders/csg_eval.ptx|csg_eval_chunk_kernel",
             1, 1, 1,
@@ -325,7 +335,7 @@ void CsgEvaluator::evaluateSubdivided(const RockChunkParams& params, const Chunk
             stream,
             compute::DynamicSharedMem(sharedBytes),
             m_dPieceChunk, 1u,
-            m_dPieceProgram,
+            m_dPrograms,
             fillPool, fillDim,
             config.worldMin.x, config.worldMin.y, config.worldMin.z,
             fillStep,

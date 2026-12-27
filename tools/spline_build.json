@@ -1,0 +1,7 @@
+[
+  {"op":"capture","label":"live","atFrame":180},
+  {"op":"bake","name":"West adit"},
+  {"op":"layer","label":"West adit / sculpted floor"},
+  {"op":"voxel","baked":true,"dabs":[{"tool":"add","center":[29,145,-278],"radius":3.4,"strength":1}]},
+  {"op":"capture","label":"sculpted","atFrame":360}
+]

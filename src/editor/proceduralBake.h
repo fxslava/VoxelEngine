@@ -1,6 +1,7 @@
 #pragma once
 
 #include "compute/svo/csgTree.h"
+#include "compute/svo/csgCompiler.h"
 #include "compute/svo/terrainAuthoring.h"
 #include "compute/svo/voxelizeFootprint.h"
 #include "editor/sceneEdits.h"
@@ -17,6 +18,8 @@ namespace editor {
 
         std::vector<uint64_t> roots;
         compute::svo::CsgTree tree;
+        compute::svo::SvoWorldConfig samplingGrid{};
+        bool containsSweep = false;
         std::vector<compute::svo::VoxelizeFootprint> regions;
         uint64_t candidates() const {
             auto count=footprint.totalPages();
@@ -84,6 +87,9 @@ namespace editor {
             }
             if (roots.size()!=requested.size()) return reject("Select complete procedural roots.");
             tree.selectBakeRoots(roots);
+            samplingGrid=world;
+            for (auto root:roots)
+                for (auto id:tree.subtree(root)) containsSweep |= bool(tree.find(id)->sweep);
             terrainGeneration = edits->terrain().generation();
             editGeneration = edits->generation();
             return true;
@@ -126,6 +132,17 @@ namespace editor {
                                 covered=box(prev,lod).contains(x,y,z);
                             if(covered) { ++done; continue; }
                             const VoxelChunkKey k{lod,int(x),int(y),int(z)};
+                            // A winding path can leave most of its enclosing
+                            // cuboid untouched. Reject identity pages with the
+                            // same padded BVH query as the actual dispatch.
+                            if (containsSweep && !progress.cancel) {
+                                auto query=csgCoarseQueryBounds(samplingGrid,k.x,k.y,k.z,lod);
+                                auto program=compileCsgProgram(tree,query,0,true);
+                                if (!program.overflowed && program.isBaseOnly) {
+                                    progress.fraction=float(++done)/float(total);
+                                    continue;
+                                }
+                            }
                             if (progress.cancel || !base(k,before.data()) || !composed(k,page.bytes.data()))
                                 return fail("Cannot sample the complete density stack. Bake discarded.");
                             bool changed = false;

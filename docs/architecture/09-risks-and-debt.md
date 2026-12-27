@@ -1,5 +1,11 @@
 # 09 — Architectural risks, technical debt, performance
 
+## 0.7.1.1 spline stability checkpoint
+
+**Open DX12 driver timeout.** During spline editing at `ffd038c`, Windows recorded LiveKernelEvent 141 and the editor reported DXGI_ERROR_DEVICE_HUNG (0x887A0006). DRED did not identify a faulting command or address. The subsequent timestamp readback crash, Jolt broadphase exhaustion and sampler queue allocation failures were separate findings. The initiating GPU timeout remains unexplained. Controlled device removal only tests shutdown.
+
+Use DiagnoseSplineGalleryDX12.cmd for further reproduction. Preserve the DX12 session and error logs, matching symbols and dumps. Correlate any future DRED fault or incomplete list with the recorded density batches and graphics frame slots before assigning a cause. See [the investigation](../wave711-diagnostics.md).
+
 ## 0.7.1 modeling and terrain contact
 
 F6 now follows live CSG and editable baked journals. Legacy frozen entity and raw heightmap scenes remain unsupported by contact. Collision capture serializes access to mutable sampling scratch within each snapshot. Fast continuous modeling can still pause movement behind guarded pages. A large bake waits on the private worker. Exact regional bakes exclude global masks and may reject overlapping predecessor boxes conservatively.

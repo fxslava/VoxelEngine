@@ -52,6 +52,8 @@ void VirtualGeometryManager::initializeResources(rhi::graphicsDevice& dev) {
     if (!queue_.initialize(gpu, D3D12_COMMAND_LIST_TYPE_COMPUTE) ||
         !list_.initialize(gpu, D3D12_COMMAND_LIST_TYPE_COMPUTE, Frames))
         throw std::runtime_error("Cannot initialize geometry queue");
+    queue_.getNativeQueue()->SetName(L"Vista streaming");
+    list_.getGraphicsCommandList()->SetName(L"Density and meshing");
     DX_CHECK(gpu->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&ready_)));
     allocate(dev, pool_, Slots * 33ull * 33 * 33 * 4, "Density with positive halo");
     for (auto& f : frames_) {
@@ -163,7 +165,8 @@ void VirtualGeometryManager::invalidateMesh() {
 }
 
 void VirtualGeometryManager::refresh(const entt::registry& registry) {
-    const auto dirty = source_.refresh(registry);
+    std::vector<compute::svo::WorldBounds> regions;
+    const auto dirty = source_.refresh(registry,&regions);
     const auto& a = packet.world;
     const auto& b = source_.config();
     const auto equal = [](DirectX::XMFLOAT3 u, DirectX::XMFLOAT3 v) {
@@ -182,7 +185,7 @@ void VirtualGeometryManager::refresh(const entt::registry& registry) {
     // Start the new mesh generation with an empty ledger. No survivor can
     // reference a slice of the old pair. Queue and frame fences keep running.
     if (reset || reconfigure) invalidateMesh();
-    residency_.invalidate(b, dirty, reset || reconfigure);
+    residency_.invalidate(b, dirty, reset || reconfigure, regions);
     vista_.invalidate(); // also re-test occupied pages while the camera is still
 }
 

@@ -1,5 +1,6 @@
 #include "dxcompute/density.h"
 #include "compute/svo/csgCompiler.h"
+#include "compute/svo/splineUpload.h"
 #include "compute/svo/rockContracts.h"
 #include "core/logger.h"
 #include "scene/sceneSerializer.h"
@@ -69,7 +70,7 @@ namespace dxcompute {
             if (unbound(core::VoxelSphereComponent{}) || unbound(core::VoxelRockComponent{}) ||
                 unbound(core::VoxelCaveComponent{}) || unbound(core::VoxelBoxComponent{}) ||
                 unbound(core::VoxelCylinderComponent{}) || unbound(core::VoxelCapsuleComponent{}) ||
-                unbound(core::VoxelConeComponent{}) || unbound(core::VoxelTorusComponent{}))
+                unbound(core::VoxelConeComponent{}) || unbound(core::VoxelTorusComponent{}) || unbound(core::VoxelSplineComponent{}))
                 return "A legacy modifier has no CSG node. Convert the scene to procedural layers first";
             return {};
         }
@@ -204,19 +205,23 @@ namespace dxcompute {
         }
         const auto query = csgCoarseQueryBounds(config_, p.x, p.y, p.z, p.lod);
         if (boundsOverlap(live_, query)) {
-            if (!spatial_.isBuilt()) return true;
             const int span = static_cast<int>(coarseGroupSpan(p.lod));
             const auto group = coarseGroupOf(p.x * span, p.y * span, p.z * span, p.lod,
                                               config_.gridX, config_.gridY, config_.gridZ);
-            if (group.valid && spatial_.mayHoldGeometry(p.lod, group.index)) return true;
+            if (group.valid && spatial_.isBuilt() && spatial_.mayHoldGeometry(p.lod, group.index)) return true;
             // The index aggregates exact cells. Coarse taps straddle their
             // faces, so a nominally empty cell can still sample a neighbour.
             // Check the compiler's padded box against at most MaxPrimitives
             // leaves rather than traversing a coarse cell's entire fine grid.
-            if (p.lod > 0 && group.valid) {
-                for (const auto& node : tree_.nodes())
-                    if (node.isPrimitive && boundsOverlap(tree_.influenceBounds(node.uuid), query))
-                        return true;
+            if (!spatial_.isBuilt() || (p.lod > 0 && group.valid)) {
+                if (tree_.hasCanvasLayer()) return true;
+                for (const auto& node : tree_.nodes()) {
+                    if (!spatial_.isBuilt() && node.isPrimitive && !node.profileOnly && !node.sweep)
+                        return true; // preserve the conservative fallback for nested smooth joins
+                    if (!node.isPrimitive || !boundsOverlap(tree_.influenceBounds(node.uuid),query)) continue;
+                    if (!node.sweep || node.sweep->intersects(
+                            mapBox(tree_.globalTransform(node.uuid)->worldToObject,query),node.sweepBand)) return true;
+                }
             }
         }
         for (auto& layer : layers_)
@@ -226,7 +231,7 @@ namespace dxcompute {
 
     void Density::rebuildIndex() {
         // The shared CSR index uses one offset per fine cell. Bound rebuild work
-        // on the editor thread. Larger grids keep the conservative hull oracle.
+        // on the editor thread. Larger grids query the leaves and spline BVHs.
         constexpr size_t maxCells = 128u * 20 * 128;
         const auto cells = size_t(config_.gridX) * config_.gridY * config_.gridZ;
         if (!live_.isEmpty() && cells <= maxCells)
@@ -257,7 +262,8 @@ namespace dxcompute {
         createPipeline(device);
     }
 
-    WorldBounds Density::refresh(const entt::registry& scene) {
+    WorldBounds Density::refresh(const entt::registry& scene, std::vector<WorldBounds>* regions) {
+        if (regions) regions->clear();
         const auto settings = core::SceneSerializer::voxelSettingsOf(scene);
         const auto reject = [this](const std::string& reason) {
             if (reason != lastError_) LOG_WARN("[DX12] Keeping the last valid CSG scene. {}", reason);
@@ -303,6 +309,8 @@ namespace dxcompute {
         const auto dirty = maskChanged ? WorldBounds{config_.worldMin, config_.worldMax}
                          : resized || changed ? boundsHull(oldBounds, bounds_)
                                               : tree_.dirtyWorldBox();
+        if (regions && !maskChanged && !resized && !changed)
+            *regions=tree_.dirtyRects();
         tree_.clearDirty();
         rebuildIndex();
         return dirty;
@@ -500,6 +508,9 @@ namespace dxcompute {
         if (batch.empty()) { clearStaging(); return; }
         std::vector<uint8_t> bytes(sizeof(Job) * batch.size());
         std::unordered_map<const uint8_t*, unsigned> uploaded;
+        SplineUpload splines;
+        unsigned maxNodes = 0;
+        size_t sweepBytes = 0;
         std::vector<Blend> blends;
         for (size_t n = 0; n != batch.size(); ++n) {
             const auto& p = batch[n];
@@ -524,8 +535,19 @@ namespace dxcompute {
                 auto program = compileCsgProgram(tree_, csgCoarseQueryBounds(config_, p.x, p.y, p.z, p.lod),
                                                  bakeLayer_, !bakeLayer_);
                 if (program.overflowed) throw std::runtime_error("Page exceeds DX12 CSG program limits");
-                if (!program.isBaseOnly && !program.isEmpty)
+                if (!program.isBaseOnly && !program.isEmpty) {
                     job.program = append(bytes, &program.program, program.program.header.programBytes);
+                    const auto before = bytes.size();
+                    splines.relocate(bytes,job.program,tree_,program.program);
+                    if (traceDensityDispatches) {
+                        sweepBytes += bytes.size()-before;
+                        for (unsigned i=0; i<program.program.header.leafCount; ++i) {
+                            const auto& leaf = program.program.leaves[i];
+                            if (leaf.shapeOp==CSG_OP_PUSH_SPLINE)
+                                maxNodes=std::max(maxNodes,unsigned(tree_.nodes().at(leaf._pad).sweep->nodes().size()));
+                        }
+                    }
+                }
             }
             blends.clear();
             for (size_t i = 0; staged != staged_.end() && !replaced && i < staged->second.sectors.size(); ++i) {
@@ -605,6 +627,9 @@ namespace dxcompute {
         std::memcpy(mapped, bytes.data(), bytes.size());
         const D3D12_RANGE written{0, bytes.size()};
         upload->Unmap(0, &written);
+        if (traceDensityDispatches)
+            LOG_INFO("[Density] list={} slot={} pages={} upload={} sweepBytes={} maxNodes={}",
+                     static_cast<void*>(list), frameIndex, batch.size(), bytes.size(), sweepBytes, maxNodes);
         list->SetComputeRootSignature(program_->root.Get());
         list->SetPipelineState(program_->pipeline.Get());
         list->SetComputeRootShaderResourceView(0, upload->GetGPUVirtualAddress());

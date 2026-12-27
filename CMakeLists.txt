@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(DX12App VERSION 0.7.1 LANGUAGES CXX)
+project(DX12App VERSION 0.7.1.1 LANGUAGES CXX)
 
 # Keep nvcc and all Toolkit imports outside the native D3D12 application.
 # Explicit ON requires a working Toolkit; AUTO also supports a fresh Windows SDK install.
@@ -245,6 +245,11 @@ target_link_libraries(ProbeSchedulerTests PRIVATE voxel_dx12_shared nlohmann_jso
 add_test(NAME ProbeScheduler COMMAND ProbeSchedulerTests)
 
 # Device-free tests use the shared editor code in both build configurations.
+add_executable(SplineSweepTests tests/spline_sweep.cpp)
+target_include_directories(SplineSweepTests PRIVATE src)
+target_compile_definitions(SplineSweepTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+add_test(NAME SplineSweep COMMAND SplineSweepTests)
+
 add_executable(EditorShortcutTests
     tests/suites/test_editor_shortcuts.cpp
     src/editor/input/editorShortcuts.cpp

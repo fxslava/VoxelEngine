@@ -4,10 +4,12 @@
 #include "compute/svo/csgTree.h"
 #include "editor/editorScene.h"
 #include "editor/fileDialog.h"
+#include "editor/terrainContact.h"
 #include "editor/panels/assetBrowser.h"
 #include "scene/transform.h"
 #include "editor/panels/debugOverlays.h"
 #include "editor/panels/modelSelection.h"
+#include "editor/panels/splineEditor.h"
 
 #include <ImGuizmo.h>
 
@@ -116,6 +118,12 @@ namespace editor {
                 if (!sculptMode && !pickMode && scene && scene->hasSelection()) {
                     scene->refreshCsgTree();
                     drawModelSelection(*scene,view*projection,imageTopLeft,imageSize);
+                }
+                if (splines) {
+                    // Own the release/cancel frame as well, including Escape.
+                    viewportState.gizmoActive = splines->dragging();
+                    if (sculptMode || pickMode || !manipulationEnabled) splines->finish();
+                    else splines->overlay(view * projection, imageTopLeft, imageSize, viewportState.hovered);
                 }
                 drawGizmo(view, projection);
 #else
@@ -304,6 +312,14 @@ namespace editor {
                           IM_COL32(245, 245, 245, 255), badge);
     }
 
+    ImVec2 ViewportPanel::splineTangentHandle() const {
+        return splines ? splines->tangentHandle() : ImVec2{};
+    }
+
+    ImVec2 ViewportPanel::splineScalarHandle(unsigned index) const {
+        return splines ? splines->scalarHandle(index) : ImVec2{};
+    }
+
 #ifdef ENGINE_EDITOR
 
     void ViewportPanel::drawGizmo(const XMMATRIX& view, const XMMATRIX& projection) {
@@ -318,6 +334,22 @@ namespace editor {
         if (sculptMode || pickMode || !scene || !scene->hasSelection() || !manipulationEnabled ||
             scene->fileBusy() || scene->locked(scene->selection())) {
             closeGesture();
+            return;
+        }
+
+        ImGuizmo::SetOrthographic(false);
+        ImGuizmo::SetDrawlist(ImGui::GetWindowDrawList());
+        ImGuizmo::SetRect(imageTopLeft.x, imageTopLeft.y, imageSize.x, imageSize.y);
+        XMFLOAT4X4 viewMatrix, projectionMatrix;
+        XMStoreFloat4x4(&viewMatrix, view);
+        XMStoreFloat4x4(&projectionMatrix, projection);
+        toRightHanded(viewMatrix, projectionMatrix);
+
+        if (splines && splines->active()) {
+            closeGesture();
+            splines->translate(viewMatrix, projectionMatrix, viewportState.hovered, localSpace,
+                               snapping ? translateSnap : 0.f);
+            viewportState.gizmoActive |= splines->dragging();
             return;
         }
 
@@ -345,21 +377,13 @@ namespace editor {
 
         const core::transform beforeThisFrame = *tf;
 
-        ImGuizmo::SetOrthographic(false);
-        ImGuizmo::SetDrawlist(ImGui::GetWindowDrawList());
-        ImGuizmo::SetRect(imageTopLeft.x, imageTopLeft.y, imageSize.x, imageSize.y);
-
         const XMMATRIX parentFrame = parentFrameOf(*scene, scene->selection());
 
-        XMFLOAT4X4 viewMatrix, projectionMatrix, model;
-        XMStoreFloat4x4(&viewMatrix, view);
-        XMStoreFloat4x4(&projectionMatrix, projection);
+        XMFLOAT4X4 model;
         const auto* resolved=tree.globalTransform(id);
         const auto world=resolved ? compute::svo::affineToMatrix(resolved->objectToWorld)
                                   : XMMatrixMultiply(tf->getMatrix(),parentFrame);
         XMStoreFloat4x4(&model,world);
-
-        toRightHanded(viewMatrix, projectionMatrix);
 
         const auto operation = static_cast<ImGuizmo::OPERATION>(gizmoOperation);
 
@@ -453,6 +477,10 @@ namespace editor {
 
         if (open) {
             drawViewModeCombo();
+            if (contact) {
+                ImGui::SameLine();
+                contact->drawButton(keys->labelFor(EditorAction::ToggleTerrainContact));
+            }
 
 #ifdef ENGINE_EDITOR
             ImGui::SameLine();
@@ -460,11 +488,12 @@ namespace editor {
             ImGui::SameLine();
 
             const auto modeButton = [this](const char* label, int operation, const char* tooltip, EditorAction action) {
-                const bool active = (gizmoOperation == operation);
+                const bool active = (!splines || !splines->active()) && gizmoOperation == operation;
                 if (active) {
                     ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
                 }
                 if (ImGui::Button(label)) {
+                    if (splines) splines->finish();
                     gizmoOperation = operation;
                 }
                 if (active) ImGui::PopStyleColor();
@@ -473,6 +502,9 @@ namespace editor {
                 ImGui::SameLine();
             };
 
+            if (splines && manipulationEnabled && splines->toolbar()) {
+                sculptMode = pickMode = false;
+            }
             modeButton("Move",   kGizmoTranslate, "Translate", EditorAction::GizmoTranslate);
             modeButton("Rotate", kGizmoRotate,    "Rotate", EditorAction::GizmoRotate);
             modeButton("Scale",  kGizmoScale,     "Scale", EditorAction::GizmoScale);
@@ -480,7 +512,7 @@ namespace editor {
             ImGui::TextDisabled("|");
             ImGui::SameLine();
 
-            ImGui::BeginDisabled(gizmoOperation == kGizmoScale);
+            ImGui::BeginDisabled(gizmoOperation == kGizmoScale && !(splines && splines->active()));
             if (ImGui::Button(localSpace ? "Local" : "World")) {
                 localSpace = !localSpace;
             }

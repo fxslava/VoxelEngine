@@ -19,18 +19,17 @@ namespace rhi {
             return false;
         }
 
-        commandList->Close();
-
-        return true;
+        return SUCCEEDED(commandList->Close());
     }
 
     void d3d12CommandList::reset(uint32_t frameIndex) {
-        commandAllocators[frameIndex]->Reset();
-        commandList->Reset(commandAllocators[frameIndex].Get(), nullptr);
+        auto& allocator = commandAllocators.at(frameIndex);
+        DX_CHECK(allocator->Reset());
+        DX_CHECK(commandList->Reset(allocator.Get(), nullptr));
     }
 
     void d3d12CommandList::close() {
-        commandList->Close();
+        DX_CHECK(commandList->Close());
     }
 
     void d3d12CommandList::transitionBarrier(gpuResource* resource, D3D12_RESOURCE_STATES stateAfter) {

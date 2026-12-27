@@ -1,4 +1,6 @@
 #include "renderer/probeScheduler.h"
+#include "editor/sceneEdits.h"
+#include "core/logger.h"
 
 #include <filesystem>
 #include <iostream>
@@ -122,6 +124,20 @@ void terrain() {
     run();
     CHECK_TEST(!s.residentPages);
     CHECK_TEST(store.stats().reads==0 && store.vistaInterests().empty());
+    auto shape=scene.create();
+    scene.emplace<core::UUIDComponent>(shape,12345ull);
+    scene.emplace<core::VoxelNodeComponent>(shape);
+    scene.emplace<core::VoxelPrimitiveComponent>(shape);
+    auto& sphere=scene.emplace<core::VoxelSphereComponent>(shape);
+    sphere.radius=6;
+    run();
+    CHECK_TEST(s.residentPages);
+    sphere.radius=7;
+    run(1);
+    CHECK_TEST(s.invalidProbes && s.activeProbes<s.residentPages*64);
+    scene.destroy(shape);
+    run();
+    CHECK_TEST(!s.residentPages);
     CHECK_TEST(provider->close());
     fs::remove(temp/"terrain.vta");
     fs::remove(temp/"edits.vxd");
@@ -129,7 +145,52 @@ void terrain() {
 }
 }
 
-int main() try {
+// Optional scene probe. Clone the journal only, leave the original unopened by
+// the provider, and create no material, geometry or device resources.
+void benchmark(const std::filesystem::path& path, std::array<float,3> eye) {
+    namespace fs=std::filesystem;
+    entt::registry scene;
+    CHECK_TEST(core::SceneSerializer::loadFromFile(scene,path.string()));
+    const auto temp=fs::temp_directory_path()/("probe-clone-"+std::to_string(steady_clock::now().time_since_epoch().count()));
+    CHECK_TEST(fs::create_directory(temp));
+    const auto original=editor::editDirectory(path);
+    CHECK_TEST(!original.empty());
+    fs::copy_file(original/"terrain.vta",temp/"terrain.vta");
+    auto provider=std::make_shared<VoxelDataProvider>();
+    CHECK_TEST(provider->open(temp));
+    CHECK_TEST(editor::bindEditGrid(provider,core::SceneSerializer::voxelSettingsOf(scene)));
+    scene.ctx().insert_or_assign(provider);
+    ProbeScheduler s;
+    auto schedule=[&] {s.schedule(eye,{0,-.5f,.866f},2,1024,128,1,&scene);};
+    auto start=steady_clock::now();
+    schedule();
+    const auto cold=duration<double,std::micro>(steady_clock::now()-start).count();
+    unsigned frames=1;
+    while (s.invalidProbes && frames<1024) { schedule(); ++frames; }
+    CHECK_TEST(s.residentPages && !s.invalidProbes);
+    checkSchedule(s,1024,128);
+    start=steady_clock::now();
+    for (unsigned i=0; i<200; ++i) schedule();
+    const auto steady=duration<double,std::micro>(steady_clock::now()-start).count()/200;
+    auto& store=provider->terrain();
+    CHECK_TEST(store.invalidateWorld({{eye[0],eye[1],eye[2]},{eye[0]+1,eye[1]+1,eye[2]+1}}));
+    start=steady_clock::now();
+    schedule();
+    const auto edited=duration<double,std::micro>(steady_clock::now()-start).count();
+    std::cout << path.filename() << ' ' << s.residentPages << " pages; " << frames
+              << " frames to first coverage; " << cold << " us cold, " << steady
+              << " us steady, " << edited << " us after edit; " << s.invalidProbes
+              << " updates pending, " << s.activeProbes << " initialized, " << store.stats().reads << " terrain payload reads\n";
+    CHECK_TEST(store.stats().reads==0);
+    CHECK_TEST(provider->close());
+    fs::remove(temp/"terrain.vta");
+    fs::remove(temp/"edits.vxd");
+    fs::remove(temp);
+}
+
+int main(int argc, char** argv) try {
+    core::Logger::getCoreLogger()=spdlog::default_logger();
+    if (argc==5) benchmark(argv[1],{std::stof(argv[2]),std::stof(argv[3]),std::stof(argv[4])});
     addressAndBudget();
     terrain();
     std::cout << "Probe scheduler tests passed\n";

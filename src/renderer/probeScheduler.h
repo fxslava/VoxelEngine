@@ -45,7 +45,7 @@ class ProbeScheduler {
     struct Candidate {
         U index;
         float distance, depth;
-        bool visible;
+        bool visible, editing;
     };
     struct Observation {
         uint64_t stamp = 0;
@@ -91,8 +91,12 @@ public:
         const auto* handle = registry ? registry->ctx().find<std::shared_ptr<Provider>>() : nullptr;
         const auto* provider = handle ? handle->get() : nullptr;
         const auto& material = wave6::settings;
-        if (spacing != step || limit != maxPages || scene != registry ||
-            sceneId != material.scene || previousProvider.lock().get() != provider) clear();
+        const auto domain = std::make_tuple(material.ox,material.oy,material.oz,material.step);
+        if (spacing != step || limit != maxPages || scene != registry || gridDomain != domain ||
+            sceneId != material.scene || hadProvider != (provider != nullptr) ||
+            previousProvider.lock().get() != provider) clear();
+        gridDomain = domain;
+        hadProvider = provider != nullptr;
         spacing = step;
         limit = maxPages;
         scene = registry;
@@ -106,6 +110,7 @@ public:
 
         const auto view = provider ? provider->contentGeneration() : 0;
         const auto grid = provider ? provider->terrain().grid() : compute::svo::VoxelEditGrid{};
+        const auto preview = provider ? provider->terrain().previewInterest() : compute::svo::SpatialInterest{};
         bool unknown = !provider || !(grid.pitch > 0.f), maskChanged = false;
         if (scene) {
             const auto settings = core::SceneSerializer::voxelSettingsOf(*scene);
@@ -154,29 +159,40 @@ public:
                 h.inspectedAt = tick;
                 if (!h.surface) continue;
                 const float depth = dx*forward[0]+dy*forward[1]+dz*forward[2];
-                demand.push_back({i,distance/s,depth/s,depth+2.6f*s >= .55f*distance});
+                bool editing = false;
+                if (preview.revision && grid.pitch > 0) {
+                    const double centre[] = {dx+eye[0]-grid.originX,dy+eye[1]-grid.originY,dz+eye[2]-grid.originZ};
+                    editing = true;
+                    for (int axis=0; axis<3; ++axis)
+                        editing &= centre[axis]+2.5*s >= preview.low[axis]*grid.pitch
+                                && centre[axis]-2.5*s <= preview.high[axis]*grid.pitch;
+                }
+                demand.push_back({i,distance/s,depth/s,depth+2.6f*s >= .55f*distance,editing});
             }
         }
         terrainView = view;
 
         // A changed brick affects its neighbours even when their sample
         // owners did not change. Coalesce before touching any history.
-        std::array<bool,capacity> invalidate{};
+        std::array<bool,capacity> invalidate{}, propagate{};
         for (auto i : dirty) {
+            invalidate[i] = true;
             const auto& p = table[i];
             for (int z=p.z-1; z<=p.z+1; ++z)
             for (int y=p.y-1; y<=p.y+1; ++y)
             for (int x=p.x-1; x<=p.x+1; ++x) {
+                if (std::abs(x-p.x)+std::abs(y-p.y)+std::abs(z-p.z) != 1) continue;
                 const auto j = address(x,y,z,i>>9);
                 const auto& q = table[j];
-                if (q.x == x && q.y == y && q.z == z) invalidate[j] = true;
+                if (q.x == x && q.y == y && q.z == z) propagate[j] = true;
             }
         }
 
         // Admission favours the near field at each level, with a small
         // retention bias to suppress churn when riding a budget boundary.
         auto score = [&](const Candidate& c) {
-            return c.distance - .25f*c.depth - (table[c.index].slotPlusOne ? .5f : 0.f);
+            return c.distance - .25f*c.depth - (table[c.index].slotPlusOne ? .5f : 0.f)
+                 - (c.editing ? 2.f : 0.f);
         };
         if (demand.size() > maxPages) {
             std::nth_element(demand.begin(),demand.begin()+maxPages,demand.end(),
@@ -207,7 +223,7 @@ public:
                 p.initializedMask[0] = p.initializedMask[1] = 0;
                 h.initialized = 0;
                 h.pending = 64;
-            } else if (relight) {
+            } else if (relight || propagate[c.index]) {
                 // Geometric validity survives a radiometric edit. Retain the
                 // previous display until each replacement has been dispatched.
                 h.pending = 64;
@@ -250,19 +266,22 @@ private:
         auto coord = [&](float a, float origin) {
             return int(std::clamp(std::floor((double(a)-origin)/edge), -2., 1.e8));
         };
-        const int hiX = coord(b.max.x,grid.originX)+1;
-        const int hiY = coord(b.max.y,grid.originY)+1;
-        const int hiZ = coord(b.max.z,grid.originZ)+1;
+        // An entire extra owner would expand invalidation by up to 32
+        // samples on each axis. Query the actual two-sample gradient halo.
+        const float halo = float(edge / 16.);
+        const int hiX = coord(b.max.x+halo,grid.originX);
+        const int hiY = coord(b.max.y+halo,grid.originY);
+        const int hiZ = coord(b.max.z+halo,grid.originZ);
         const auto& store = provider->terrain();
         uint64_t legacy = 0, terrain = 0;
-        for (int z=coord(b.min.z,grid.originZ); z<=hiZ; ++z)
-        for (int y=coord(b.min.y,grid.originY); y<=hiY; ++y)
-        for (int x=coord(b.min.x,grid.originX); x<=hiX; ++x) {
+        for (int z=coord(b.min.z-halo,grid.originZ); z<=hiZ; ++z)
+        for (int y=coord(b.min.y-halo,grid.originY); y<=hiY; ++y)
+        for (int x=coord(b.min.x-halo,grid.originX); x<=hiX; ++x) {
             const compute::svo::VoxelChunkKey k{lod,x,y,z};
             const auto version = provider->revision(k);
             legacy = (std::max)(legacy,version);
             terrain = (std::max)(terrain,store.revision(k));
-            if (!out.surface && (version || (x<hiX && y<hiY && z<hiZ && store.mayCross(k))))
+            if (!out.surface && (version || store.mayCross(k)))
                 out.surface = true;
         }
         out.stamp = terrain + legacy;
@@ -274,8 +293,8 @@ private:
             const auto& h = state[c.index];
             const U lod = c.index>>9;
             const bool nearEye = c.distance < 4.f;
-            const U tier = !h.pending ? 5 : h.edited && c.visible ? 0 : h.edited ? 1 :
-                nearEye && c.visible ? 2 : lod && c.visible ? 3 : 4;
+            const U tier = !h.pending ? 5 : (h.edited || c.editing) && c.visible ? 0 :
+                c.editing ? 1 : nearEye && c.visible ? 2 : lod && c.visible ? 3 : 4;
             return std::make_tuple(tier, c.distance-.35f*c.depth-.15f*lod,c.index);
         };
         std::sort(demand.begin(),demand.end(),[&](Candidate a,Candidate b){ return rank(a)<rank(b); });
@@ -313,6 +332,16 @@ private:
             if (!table[i].slotPlusOne) continue;
             for (U j=0; j<8 && updates.size()<share; ++j) emit(i);
         }
+        // Geometry is streamed independently. During the first coverage sweep
+        // a probe may have run before its mesh arrived. Revisit a small rotating
+        // band of near-eye taps instead of waiting for a full atlas refresh.
+        const U revisit = U(updates.size()) + budget / 8;
+        for (U j=0; j<demand.size() && updates.size()<revisit; ++j) {
+            const auto c = demand[refine++ % demand.size()];
+            auto& h = state[c.index];
+            if (h.pending || c.distance > 4.f || !c.visible) continue;
+            for (U k=0; k<8 && h.emitted<64 && updates.size()<revisit; ++k) emit(c.index);
+        }
         for (auto c : demand) {
             auto& h = state[c.index];
             while (h.pending && h.emitted<64 && updates.size()<budget) emit(c.index);
@@ -320,15 +349,17 @@ private:
         }
         // Spend unused work on temporal refinement. No two writes in this
         // dispatch may alias, even with a budget larger than the atlas.
-        for (auto c : demand) {
+        for (U j=0; j<demand.size() && updates.size()<budget; ++j) {
+            const auto c = demand[refresh++ % demand.size()];
             auto& h = state[c.index];
             while (h.emitted<64 && updates.size()<budget) emit(c.index);
-            if (updates.size()>=budget) return;
         }
     }
 
     using MaterialKey = std::tuple<bool,U,int,int,int,float>;
     MaterialKey materialKey{};
+    std::tuple<float,float,float,float> gridDomain{};
+    bool hadProvider = false;
     std::vector<State> state = std::vector<State>(capacity);
     std::vector<Candidate> demand;
     std::vector<U> dirty;
@@ -336,7 +367,7 @@ private:
     const entt::registry* scene = nullptr;
     std::weak_ptr<Provider> previousProvider;
     uint64_t terrainView = 0, lightKey = 0;
-    U tick = 0, sceneId = 0, limit = 0, generation = 0, cursor = 0, credit = 0;
+    U tick = 0, sceneId = 0, limit = 0, generation = 0, cursor = 0, credit = 0, refine = 0, refresh = 0;
     float spacing = 0;
     bool measuring = false;
     Clock::time_point since{};

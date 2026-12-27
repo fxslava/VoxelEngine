@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 
 #include "compute/cuda/voxelDecoder.h"
 #include "compute/cudaManager.h"
@@ -194,6 +195,8 @@ namespace compute::svo {
 
         const std::vector<uint32_t>& lastVisiblePacked() const { return m_lastVisiblePacked; }
 
+        // Invalidate only held physical slots. No world walk, release or allocation.
+        void invalidateAllFills() { std::fill(m_stale.begin(), m_stale.end(), 1); }
         DensityInvalidation invalidateChunk(int32_t cx, int32_t cy, int32_t cz);
 
         void update(CUstream stream);

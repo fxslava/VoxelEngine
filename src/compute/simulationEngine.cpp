@@ -516,6 +516,9 @@ namespace compute {
 
         if (m_rockSystem) {
             render::VoxelRenderManager* renderer = m_voxelRenderer.get();
+            m_rockSystem->setGlobalMaskChangedCallback([renderer] {
+                renderer->invalidateAllCached();
+            });
             m_rockSystem->setChunksChangedCallback(
                 [renderer](const std::vector<svo::ChunkRef>& chunks) {
                     renderer->invalidateCachedChunks(chunks);

@@ -572,6 +572,21 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
     if (changed) ++m_version;
 }
 
+uint64_t CsgTree::stackMaskSignature() const {
+    uint64_t hash = 0;
+    for (const auto uuid : m_layerStack) {
+        const auto* layer = find(uuid);
+        if (!layer || !layer->isProceduralLayer || layer->op != core::VoxelBlendMode::Intersect)
+            continue;
+        const auto* operand = find(layer->layerContent);
+        if (!operand || !operand->effectiveEnabled) continue;
+        if (!hash) hash = 1469598103934665603ull;
+        mix(hash, uuid);
+        mix(hash, static_cast<uint64_t>(static_cast<int64_t>(layer->layerOrder)));
+    }
+    return hash;
+}
+
 uint64_t CsgTree::nodeSignature(size_t index) const {
     const auto& node = m_nodes[index];
     uint64_t hash = 1469598103934665603ull;

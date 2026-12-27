@@ -112,6 +112,10 @@ namespace compute::svo {
 
         const std::vector<uint64_t>& layerStack() const { return m_layerStack; }
 
+        // A root intersection masks the entire preceding stack. Its presence
+        // and order have global impact, while moving its shape remains local.
+        uint64_t stackMaskSignature() const;
+
         bool hasCanvasLayer() const { return m_hasCanvasLayer; }
 
         uint32_t indexOf(uint64_t uuid) const;

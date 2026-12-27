@@ -207,6 +207,8 @@ void RockModifierSystem::destroy() {
     m_voxelizer = nullptr;
     m_compositor = nullptr;
     m_onChunksChanged = {};
+    m_onGlobalMaskChanged = {};
+    m_stackMaskSignature = 0;
     m_lastChunkCount = 0;
 }
 
@@ -283,6 +285,16 @@ uint32_t RockModifierSystem::applyCsgEdits(CUstream stream) {
     if (!isReady()) return 0;
 
     CsgTree& tree = m_csg.tree();
+    const auto mask = tree.stackMaskSignature();
+    if (mask != m_stackMaskSignature) {
+        m_stackMaskSignature = mask;
+        if (m_onGlobalMaskChanged) {
+            ++m_contentVersion;
+            m_onGlobalMaskChanged();
+            tree.clearDirty();
+            return 1;
+        }
+    }
     if (tree.dirtyRects().empty()) return 0;
 
     std::vector<ChunkRef> dirty;

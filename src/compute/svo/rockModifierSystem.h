@@ -55,6 +55,10 @@ namespace compute::svo {
 
         void setChunksChangedCallback(ChunksChangedFn fn) { m_onChunksChanged = std::move(fn); }
 
+        void setGlobalMaskChangedCallback(std::function<void()> fn) {
+            m_onGlobalMaskChanged = std::move(fn);
+        }
+
         void setCompositor(DensityCompositor* compositor) { m_compositor = compositor; }
         DensityCompositor* compositor() const { return m_compositor; }
 
@@ -175,6 +179,8 @@ namespace compute::svo {
         std::vector<ChunkRef>        m_affected;
 
         ChunksChangedFn              m_onChunksChanged;
+        std::function<void()>        m_onGlobalMaskChanged;
+        uint64_t                     m_stackMaskSignature = 0;
 
         uint64_t m_contentVersion = 0;
         DensityCompositor*  m_compositor = nullptr;

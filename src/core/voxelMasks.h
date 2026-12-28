@@ -1,0 +1,51 @@
+#pragma once
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <span>
+#include <string>
+
+namespace core::masks {
+// VVM1, little endian. Cells are half-open from origin, centers at i+0.5.
+// Index sorted by (group,z,y,x), followed by one fixed-size payload per key.
+struct Header {
+    char magic[4] = {'V','V','M','1'};
+    uint32_t lod=2, groups=1, codec=1; // 1 BC7 mode 6, 0 RGBA8
+    float origin[3]{}, pitch=1;
+    uint32_t count=0, surface=1; // 1 = height-attached, 0 = free volume
+};
+struct Key {
+    int32_t x=0,y=0,z=0;
+    uint32_t group=0;
+    bool operator==(const Key&) const = default;
+};
+struct Index { Key key; uint32_t crc32; };
+struct Page {
+    uint64_t support=0; // bit x + 4*z + 16*y
+    int16_t height[16]{}; // (worldY - chunkMinY) / pitch * 1024, x+4*z
+    uint8_t bytes[256]{}; // 4 XZ planes in Y order. BC7 uses first 64 bytes.
+};
+static_assert(sizeof(Header)==40 && sizeof(Index)==20 && sizeof(Page)==296);
+struct Stats { uint64_t disk=0,index=0,ram=0,reads=0,hits=0,errors=0,evictions=0; };
+class Store {
+    struct Impl;
+    std::shared_ptr<Impl> data;
+public:
+    bool open(const std::filesystem::path&, size_t capacityPages=8192);
+    Header header() const;
+    std::span<const Index> index() const;
+    bool read(Key, Page&) const;
+    Stats stats() const;
+    float sample(float x,float y,float z,uint32_t channel,float tolerance) const;
+};
+enum class Mode : uint32_t { Off, Gray, Green, Chunks, Residency, Intersection, Coverage };
+struct Options { Mode mode=Mode::Off; uint32_t channel=0; float tolerance=1; };
+struct Counters { uint64_t gpuBytes=0,capacity=0,resident=0,uploads=0,evictions=0,misses=0; };
+struct View { std::shared_ptr<Store> store; Options options; };
+View view();
+void setOptions(Options);
+void activate(std::shared_ptr<Store>);
+void report(Counters);
+Counters counters();
+}

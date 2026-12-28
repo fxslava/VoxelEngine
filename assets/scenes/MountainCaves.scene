@@ -1,0 +1,43 @@
+{
+  "entities": [],
+  "format": "dx12engine.scene",
+  "name": "MountainCaves",
+  "version": 1,
+  "voxelSnapshot": {
+    "files": {
+      "terrain.vta": {
+        "bytes": 430800640,
+        "checksum": "21555865e91a9ebe"
+      }
+    },
+    "id": "47b015f24c1fe1db",
+    "revision": 0,
+    "terrainRevision": 288
+  },
+  "voxelWorld": {
+    "gridX": 128,
+    "gridY": 20,
+    "gridZ": 128,
+    "heightmapHeight": 4097,
+    "heightmapUri": "",
+    "heightmapWidth": 4097,
+    "lod0MaxDistance": 256.0,
+    "lod1MaxDistance": 512.0,
+    "meshCacheBudgetMB": 1024,
+    "renderMode": 1,
+    "streamingEnabled": true,
+    "streamingEvictMargin": 128.0,
+    "streamingRadius": 512.0,
+    "terrainHeight": 300.0,
+    "worldMax": [
+      1000.0,
+      250.0,
+      1000.0
+    ],
+    "worldMin": [
+      -1000.0,
+      -50.0,
+      -1000.0
+    ]
+  }
+}

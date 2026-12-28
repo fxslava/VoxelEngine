@@ -53,6 +53,16 @@ def launch(command, cwd, environment, stream, receipt):
     # The backend is a child of the launcher. Store only numeric process IDs
     # and utilization on the busiest 3D engine per process, no application names.
     probe = Load()
+    if receipt['trace']!='full':
+        # Wait out a competing renderer where possible, without touching it.
+        idle = receipt['preflight3D'] = []
+        for attempt in range(20):
+            time.sleep(3 if attempt else 1)
+            idle.append(probe.sample())
+            if max(idle[-1].values(),default=0) < 15:
+                break
+        if len(idle)>1:
+            print('Preflight samples before launch:',len(idle),flush=True)
     start = time.monotonic()
     samples = receipt['load3D'] = []
     try:
@@ -64,7 +74,8 @@ def launch(command, cwd, environment, stream, receipt):
                     elapsed = time.monotonic()-start
                     samples.append([round(elapsed, 2), probe.sample()])
                     if elapsed >= 420:
-                        app.kill()
+                        # Keep the lease through editor shutdown. EditorApp can be a
+                        # launcher with a still-live backend holding the device.
                         raise
     finally:
         probe.close()

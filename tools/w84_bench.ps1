@@ -13,5 +13,9 @@ if ($Shots) {$params+='--shots'}
 foreach($pair in $Options.GetEnumerator()) {$params+=@('--set',$pair.Key,$pair.Value)}
 & "$PSScriptRoot/isolith_slot.ps1" benchmark -Slot $Slot -Session $Session -Run {
     if (Get-Process -Name cl,link,ninja -ErrorAction SilentlyContinue) {throw 'Build in progress'}
+    $backend=(Resolve-Path "$PSScriptRoot/../out/dev/src/editor/EditorDx12.exe").Path
+    if (Get-Process -Name EditorDx12 -ErrorAction SilentlyContinue | Where-Object Path -eq $backend) {
+        throw 'This checkout already has a running editor'
+    }
     python -B "$PSScriptRoot/w84_run.py" "$suiteRoot/reports/$Side" $Trace $Profile @Cases @params
 }

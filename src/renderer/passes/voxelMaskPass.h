@@ -1,0 +1,292 @@
+#pragma once
+#include "core/graphicsOptions.h"
+#include "core/voxelMasks.h"
+#include "renderer/passes/iRenderPass.h"
+#include <algorithm>
+#include <bit>
+#include <chrono>
+#include <cstring>
+#include <fstream>
+#include <future>
+#include <numeric>
+
+namespace renderer {
+// One independent mask group is visible at a time. The disk index is immutable,
+// the pool is owned by the direct queue, and slot publication and replacement
+// happen in command-list order. A frame retains its descriptors until retirement.
+class VoxelMaskPass {
+    using U = uint32_t;
+    using Store = core::masks::Store;
+    using Key = core::masks::Key;
+    using Page = core::masks::Page;
+    static constexpr U absent=0xffffffffu, pending=0xfffffffeu;
+    static constexpr U batchSize=4096;
+    struct Bucket { int x,y,z; U slot=absent; };
+    static_assert(sizeof(Bucket)==16);
+    struct Upload { U bucket; Page page; };
+    struct Pool {
+        std::shared_ptr<Store> store;
+        U group, stride, capacity, tableBytes;
+        rhi::bindlessRegistry* registry;
+        rhi::bindlessIndex srv;
+        rhi::gpuBuffer gpu;
+        std::vector<std::unique_ptr<rhi::gpuBuffer>> staging;
+        std::vector<Bucket> table;
+        std::vector<U> buckets, owners, freeSlots, demand;
+        core::masks::Counters counters{};
+        DirectX::XMFLOAT3 lastEye{},lastDirection{};
+        bool dirty=true, planned=false;
+        size_t next=0;
+        std::future<std::vector<U>> order;
+        std::future<std::vector<Upload>> reads;
+
+        Pool(graphicsDevice* device, std::shared_ptr<Store> source, U channelGroup)
+            : store(std::move(source)), group(channelGroup), registry(device->getRegistry()) {
+            const auto directory=store->index();
+            const auto count=U(std::count_if(directory.begin(),directory.end(),
+                [this](const auto& entry){return entry.key.group==group;}));
+            capacity=std::min(count,core::graphicsOption("ISOLITH_MASK_CAPACITY",131072,1,1048576));
+            counters.capacity=capacity;
+            stride=store->header().codec ? 104 : 296;
+            if(!capacity) return;
+            // Keep at least as many empty buckets as populated ones. Pending
+            // keys remain addressable to distinguish misses from sparse holes.
+            if(count>4194304) throw std::runtime_error("Mask group exceeds DX12 directory budget");
+            table.resize(std::bit_ceil(2u*count));
+            tableBytes=U(table.size()*sizeof(Bucket));
+            buckets.reserve(count);
+            const U mask=U(table.size()-1);
+            for(const auto& item:directory) {
+                const auto& k=item.key;
+                if(k.group!=group) continue;
+                U h=U(k.x)*73856093u ^ U(k.y)*19349663u ^ U(k.z)*83492791u;
+                h=(h^(h>>16))&mask;
+                while(table[h].slot!=absent) h=(h+1)&mask;
+                table[h]={k.x,k.y,k.z,pending};
+                buckets.push_back(h);
+            }
+            owners.assign(capacity,absent);
+            const auto size=tableBytes+capacity*stride;
+            if(!gpu.create(device->getAllocator(),size,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON))
+                throw std::runtime_error("Voxel mask allocation failed");
+            gpu.setName("Voxel mask directory and physical pages");
+            counters.gpuBytes=size;
+            for(U i=0;i<device->getSettings().frameCount;++i) {
+                auto& stage=*staging.emplace_back(std::make_unique<rhi::gpuBuffer>());
+                if(!stage.create(device->getAllocator(),tableBytes+std::min(capacity,batchSize)*stride,
+                                 D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ))
+                    throw std::runtime_error("Voxel mask upload allocation failed");
+                stage.setName("Voxel mask frame uploads");
+            }
+            srv=registry->allocate();
+            D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+            d.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;
+            d.Format=DXGI_FORMAT_R32_TYPELESS;
+            d.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            d.Buffer.NumElements=size/4;
+            d.Buffer.Flags=D3D12_BUFFER_SRV_FLAG_RAW;
+            device->getNativeDevice()->CreateShaderResourceView(gpu.getNative(),&d,registry->getCpuHandle(srv));
+        }
+        ~Pool() { if(srv.isValid()) registry->free(srv); }
+
+        // Camera selection only controls admission. Sampling never changes
+        // resolution with the mesh, and no store I/O runs on the render thread.
+        void plan(const RenderContext& ctx) {
+            using namespace DirectX;
+            const auto inv=XMMatrixInverse(nullptr,ctx.viewMatrix);
+            const float edge=4*store->header().pitch;
+            if(planned && (capacity==buckets.size() ||
+                (XMVectorGetX(XMVector3LengthSq(inv.r[3]-XMLoadFloat3(&lastEye)))<edge*edge &&
+                 XMVectorGetX(XMVector3Dot(inv.r[2],XMLoadFloat3(&lastDirection)))>.995f))) return;
+            planned=true;
+            XMStoreFloat3(&lastEye,inv.r[3]);
+            XMStoreFloat3(&lastDirection,inv.r[2]);
+            const auto matrix=ctx.viewMatrix*ctx.projMatrix;
+            order=std::async(std::launch::async,[this,matrix,eye=lastEye,edge]{
+                const auto h=store->header();
+                std::vector<std::pair<float,U>> priority;
+                priority.reserve(buckets.size());
+                for(const U id:buckets) {
+                    const auto& b=table[id];
+                    float x=h.origin[0]+(float(b.x)+.5f)*edge;
+                    float y=h.origin[1]+(float(b.y)+.5f)*edge;
+                    float z=h.origin[2]+(float(b.z)+.5f)*edge;
+                    XMFLOAT4 p{};
+                    XMStoreFloat4(&p,XMVector4Transform(XMVectorSet(x,y,z,1),matrix));
+                    bool visible=p.w>0 && std::abs(p.x)<p.w*1.1f+edge && std::abs(p.y)<p.w*1.1f+edge;
+                    x-=eye.x; y-=eye.y; z-=eye.z;
+                    priority.emplace_back((x*x+y*y+z*z)*(visible?1.f:16.f),id);
+                }
+                if(priority.size()>capacity) {
+                    std::nth_element(priority.begin(),priority.begin()+capacity,priority.end());
+                    priority.resize(capacity);
+                }
+                std::sort(priority.begin(),priority.end());
+                std::vector<U> ids;
+                ids.reserve(priority.size());
+                for(auto [score,id]:priority) ids.push_back(id);
+                return ids;
+            });
+        }
+        void acceptOrder() {
+            demand=order.get();
+            next=0;
+            std::vector<bool> keep(capacity);
+            for(const U id:demand)
+                if(table[id].slot<capacity) keep[table[id].slot]=true;
+            freeSlots.clear();
+            for(U i=capacity;i>0;--i)
+                if(!keep[i-1]) freeSlots.push_back(i-1);
+        }
+        void request() {
+            std::vector<std::pair<U,Key>> jobs;
+            while(next<demand.size() && jobs.size()<batchSize) {
+                const U id=demand[next++];
+                const auto& b=table[id];
+                if(b.slot==pending) jobs.emplace_back(id,Key{b.x,b.y,b.z,group});
+            }
+            if(jobs.empty()) return;
+            counters.misses+=jobs.size();
+            reads=std::async(std::launch::async,[source=store,jobs=std::move(jobs)]{
+                std::vector<Upload> result;
+                result.reserve(jobs.size());
+                for(const auto& [id,key]:jobs) {
+                    Page page;
+                    if(source->read(key,page)) result.push_back({id,page});
+                }
+                return result;
+            });
+        }
+
+        void publish(const RenderContext& ctx, ID3D12GraphicsCommandList* cmd, const std::vector<Upload>& ready) {
+            rhi::GraphicsDetail timing(cmd,"Mask publication");
+            auto& stage=*staging[ctx.frameIndex];
+            auto* data=static_cast<uint8_t*>(stage.map());
+            struct Copy { U first,count; };
+            std::vector<Copy> copies;
+            U offset=tableBytes;
+            for(const auto& job:ready) {
+                const U slot=freeSlots.back();
+                freeSlots.pop_back();
+                if(owners[slot]!=absent) {
+                    table[owners[slot]].slot=pending;
+                    ++counters.evictions;
+                } else ++counters.resident;
+                ++counters.uploads;
+                owners[slot]=job.bucket;
+                table[job.bucket].slot=slot;
+                std::memcpy(data+offset,&job.page,stride);
+                offset+=stride;
+                if(!copies.empty() && copies.back().first+copies.back().count==slot) ++copies.back().count;
+                else copies.push_back({slot,1});
+            }
+            std::memcpy(data,table.data(),tableBytes);
+            stage.unmap();
+            // Buffers decay to COMMON between direct queue submissions. An
+            // initial copy promotes to COPY_DEST, then the SRV transition
+            // orders publication of both the directory and all page writes.
+            cmd->CopyBufferRegion(gpu.getNative(),0,stage.getNative(),0,tableBytes);
+            offset=tableBytes;
+            for(auto [first,count]:copies) {
+                cmd->CopyBufferRegion(gpu.getNative(),tableBytes+first*stride,stage.getNative(),offset,count*stride);
+                offset+=count*stride;
+            }
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition={gpu.getNative(),D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                          D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+            cmd->ResourceBarrier(1,&b);
+            dirty=false;
+        }
+        void stream(const RenderContext& ctx, ID3D12GraphicsCommandList* cmd) {
+            if(!capacity) return;
+            using namespace std::chrono_literals;
+            if(dirty) publish(ctx,cmd,{});
+            if(reads.valid()) {
+                if(reads.wait_for(0s)!=std::future_status::ready) return;
+                auto ready=reads.get();
+                if(!ready.empty()) publish(ctx,cmd,ready);
+            }
+            if(!order.valid()) plan(ctx);
+            if(order.valid()) {
+                if(order.wait_for(0s)!=std::future_status::ready) return;
+                acceptOrder();
+            }
+            request();
+        }
+    };
+    ID3D12RootSignature* root;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+    std::shared_ptr<Pool> active;
+    std::vector<std::shared_ptr<Pool>> frames;
+    std::ofstream trace;
+public:
+    VoxelMaskPass(graphicsDevice* device,ID3D12RootSignature* rs,rhi::PipelineManager* manager)
+        : root(rs), frames(device->getSettings().frameCount) {
+        const auto shader=core::getAssetFullPath(L"shaders/voxelMask.hlsl");
+        pipeline=manager->getGraphicsPSO("VirtualVoxelMaskPSO",
+            {shader,L"VSMain",L"vs_6_2",{}},{shader,L"PSMain",L"ps_6_2",{}},{},
+            {DXGI_FORMAT_R8G8B8A8_UNORM},DXGI_FORMAT_UNKNOWN,rhi::RenderStateDesc::AlphaBlendNoDepth());
+        if(auto path=std::getenv("ISOLITH_MASK_TRACE")) {
+            trace.open(path);
+            trace<<"frame,lod,channel,capacity,resident,uploads,evictions,misses,gpu_bytes,staging_bytes,index_bytes,cache_bytes,cache_reads,cache_hits,cache_evictions,errors\n";
+        }
+    }
+    void add(renderGraph& graph, const RenderContext& ctx, const core::masks::View& view) {
+        frames[ctx.frameIndex].reset();
+        if(!view.store || view.options.mode==core::masks::Mode::Off) {
+            if(active) {
+                active.reset();
+                core::masks::report({});
+            }
+            return;
+        }
+        const U group=view.options.channel/4;
+        if(!active || active->store!=view.store || active->group!=group)
+            active=std::make_shared<Pool>(ctx.device,view.store,group);
+        frames[ctx.frameIndex]=active;
+        struct Data { rgResourceHandle world,output; };
+        graph.addPass<Data>("VoxelMask_Overlay",
+            [&](rgBuilder& builder, Data& data) {
+                data.world=builder.getTexture("GBuffer_WorldPos");
+                data.output=builder.getTexture("BackBuffer");
+                builder.read(data.world);
+                builder.writeRenderTarget(data.output,false);
+            },
+            [this,ctx,options=view.options,pool=active](const Data& data,rgExecutionContext& resources,d3d12CommandList& list) {
+                auto* cmd=list.getGraphicsCommandList();
+                pool->stream(ctx,cmd);
+                auto& count=pool->counters;
+                core::masks::report(count);
+                const auto h=pool->store->header();
+                if(trace.is_open()) {
+                    auto s=pool->store->stats();
+                    const auto staging=pool->staging.empty()?0:pool->staging.front()->getSize()*frames.size();
+                    trace<<ctx.absoluteFrameCount<<','<<h.lod<<','<<options.channel<<','<<count.capacity<<','
+                         <<count.resident<<','<<count.uploads<<','<<count.evictions<<','<<count.misses<<','
+                         <<count.gpuBytes<<','<<staging<<','<<s.index<<','<<s.ram<<','<<s.reads<<','
+                         <<s.hits<<','<<s.evictions<<','<<s.errors<<'\n';
+                }
+                rhi::GraphicsDetail timing(cmd,"Mask sampling and overlay");
+                cmd->SetGraphicsRootSignature(root);
+                list.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
+                D3D12_VIEWPORT vp{0,0,float(ctx.displayWidth),float(ctx.displayHeight),0,1};
+                D3D12_RECT rect{0,0,LONG(ctx.displayWidth),LONG(ctx.displayHeight)};
+                cmd->RSSetViewports(1,&vp);
+                cmd->RSSetScissorRects(1,&rect);
+                list.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                list.setPipelineState(pipeline.Get());
+                struct Params {
+                    float x,y,z,pitch;
+                    U world,srv,buckets,stride;
+                    U mode,channel,surface;
+                    float tolerance;
+                } params{h.origin[0],h.origin[1],h.origin[2],h.pitch,
+                         resources.getSrvIndex(data.world),pool->srv.index,U(pool->table.size()),pool->stride,
+                         U(options.mode),options.channel%4,h.surface,options.tolerance};
+                ctx.bindLightingData(list,params);
+                list.drawInstanced(3,1,0,0);
+            });
+    }
+};
+}

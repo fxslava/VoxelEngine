@@ -84,11 +84,19 @@ namespace renderer {
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
         ID3D12RootSignature* globalRootSignature = nullptr;
         OutputTarget outputTarget = OutputTarget::SwapChain;
+#ifdef VOXEL_DX12_ONLY
+        std::shared_ptr<class VoxelMaskPass> masks;
+#endif
     public:
         explicit OutputPass(OutputTarget target = OutputTarget::SwapChain)
             : iRenderPass("OutputPass"), outputTarget(target) {}
         void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) override;
         void addToGraph(renderGraph& graph, const RenderContext& ctx) override;
-        void destroy() override {}
+        void destroy() override {
+#ifdef VOXEL_DX12_ONLY
+            masks.reset();
+#endif
+            pso.Reset();
+        }
     };
 }

@@ -68,6 +68,9 @@ set_property(TARGET EditorCuda PROPERTY FOLDER "App")
 # render, and add_custom_command(TARGET ...) only works in the defining
 # directory -- hence the call here rather than in the root CMakeLists.
 add_dependencies(EditorCuda CompileKernels)
+# The standalone CUDA runtime also needs the full cinematic shader set.
+# Use the same tracked glob as the native editor even without EditorApp.
+set(HLSL_SHADER_SOURCES "${_native_shaders}")
 setup_runtime_environment(EditorCuda)
 
 # Mirror the on-disk layout in Solution Explorer, matching cmake/SourceFilters.

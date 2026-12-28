@@ -209,7 +209,8 @@ namespace renderer {
 
                 lighting->configure(ctx,lightData);
                 auto& v=lightData.cine;
-                static const bool receiverPlane=core::graphicsOption("ISOLITH_SHADOW_PLANE",0,0,1)!=0;
+                static const bool receiverPlane=core::graphicsOption(
+                    "ISOLITH_SHADOW_PLANE",ctx.device->integratedProfile(),0,1)!=0;
                 v[23]={float(gShadowReview.view),float(gShadowReview.cascade),float(receiverPlane),0};
                 if (ctx.absoluteFrameCount==0) LOG_INFO("[CSM] receiver plane={}",receiverPlane);
                 using namespace DirectX;

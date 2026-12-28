@@ -75,6 +75,28 @@ def summarize(rows):
                 metrics={k: dist([r[k] for r in rows if r.get(k) is not None]) for k in columns})
 
 
+def center_pages(folder):
+    """Reconstruct the spatial owner from the G-buffer, before any UI overlay.
+
+    Near seams a cap or adjacent cell may supply the pixel, so omit boundary
+    ties. This is pixel evidence with inferred ownership, not a primitive ID.
+    """
+    scene=json.loads((folder/'run.json').read_text())['scene']
+    world=json.loads((Path(__file__).resolve().parents[1]/'assets/scenes'/(scene+'.scene')).read_text())['voxelWorld']
+    lo=world['worldMin']
+    width=(world['worldMax'][0]-lo[0])/world['gridX']
+    points={}
+    for r in read(folder/'lod.csv'):
+        lod=round((float(r['centerMarker'])-2)*16)-1
+        if not 0<=lod<11:
+            continue
+        pos=[(float(r['center'+k])-a)/(width*(1<<lod)) for k,a in zip('XYZ',lo)]
+        if min(abs(v-round(v)) for v in pos)<1e-5:
+            continue
+        points[int(r['frame'])]=(lod,*map(math.floor,pos))
+    return points
+
+
 def analyze(folder, log, previews, control, inputs, samples):
     by_rev = {int(r['revision']): r for r in previews}
     if len(by_rev) != len(previews):
@@ -127,6 +149,7 @@ def analyze(folder, log, previews, control, inputs, samples):
     # Track every dispatched page identity through later survivor draws.
     # An empty slice, a cap alone, and a CPU selection do not qualify.
     wanted = {k for p in previews for k in lineage((0,*map(int,p['center_key'].split(','))))}
+    points = center_pages(folder)
     dispatch, draws, empty = {}, defaultdict(list), defaultdict(list)
     for r in read(folder/'compute.csv.pages.csv'):
         k = tuple(int(r[c]) for c in ('lod','x','y','z'))
@@ -173,6 +196,13 @@ def analyze(folder, log, previews, control, inputs, samples):
                       if d[0] >= frame and d[1] >= v and by_rev[d[1]]['stroke']==p['stroke']
                       and d[4] >= frame]
         if candidates and row['changed']:
+            pixel=next((d for d in sorted(candidates) if points.get(d[0])==d[2]),None)
+            if pixel:
+                frame_id,pixel_rev,pixel_key,*_=pixel
+                stamp=graphics[frame_id].get('Render_Voxel_Shells_And_Tiles',(None,None))[1]
+                row.update(pixel_revision=pixel_rev,pixel_key=pixel_key,
+                           pixel_match='exact' if pixel_rev==v else 'coalesced',
+                           pixel_delay_frames=frame_id-frame,input_to_pixel_ms=elapsed(start,stamp))
             f,rev,key,slot,bake,vertices = min(candidates)
             stamp,rank,bits = queue[bake,key]
             stage_start,stage_end = stages[bake,slot]
@@ -208,6 +238,7 @@ def analyze(folder, log, previews, control, inputs, samples):
     inputs.extend(rows)
     first = next((p for p in previews if int(p['fine'])),None)
     result = summarize(rows)
+    result['center_page_matches']=Counter(r.get('pixel_match','unproven') for r in rows if r['changed'])
     result['presents'] = len(presents)
     result['unmatched_with_empty_measurement'] = sum('empty_revision' in r for r in rows)
     result['suspended_inputs'] = records(log, 'SculptGap')

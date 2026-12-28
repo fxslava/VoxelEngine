@@ -25,10 +25,12 @@ def scenario(key):
     n, flags, script = 160, [], []
     if mountain:
         pose=poses['Cave']
-    if route == 'Flight':
+    if route in ('Flight','Transit'):
         n = 254
         for start, direction in [(76,range(41)),(145,range(40,-1,-1))]:
             for i, t in enumerate(direction):
+                if route=='Transit':
+                    t*=.5
                 eye=[pose[0]+t*.35,pose[1],pose[2]+t*.48] if mountain else [t*12,640,-28+t*6]
                 script.append(dict(op='teleport',atFrame=start+i,eye=eye))
     if route in ('Height','Boundary'):
@@ -47,7 +49,7 @@ def scenario(key):
     return terrain, pose, n, flags, script
 
 
-def run(package, folder, key, trace, shots=False):
+def run(package, folder, key, trace, shots=False, overrides=None):
     terrain, pose, n, flags, script = scenario(key)
     control = key.endswith('Control')
     if control:
@@ -59,6 +61,8 @@ def run(package, folder, key, trace, shots=False):
                ISOLITH_PROFILE='integrated', ISOLITH_MESH_MIB=key[-3:] if key[-1].isdigit() else '512')
     if terrain=='MountainCaves':
         env['ISOLITH_CAMERA_LIGHT']='1'
+    if overrides:
+        env.update(overrides)
     if trace in ('time','full'):
         env.update(ISOLITH_VG_TRACE=str(folder/'compute.csv'),ISOLITH_VG_TIMELINE=str(folder/'timeline.csv'))
     if trace in ('full','legacy'):
@@ -99,6 +103,8 @@ if __name__=='__main__':
     ap.add_argument('mode',choices=['off','time','full','legacy'])
     ap.add_argument('cases',nargs='*')
     ap.add_argument('--shots',action='store_true')
+    ap.add_argument('--set',dest='settings',nargs=2,action='append',default=[],metavar=('OPTION','VALUE'))
     a=ap.parse_args()
     for case in a.cases or cases:
-        run(a.package.resolve(),a.output.resolve()/case,case,a.mode,a.shots)
+        run(a.package.resolve(),a.output.resolve()/case,case,a.mode,a.shots,
+            {'ISOLITH_'+k:v for k,v in a.settings})

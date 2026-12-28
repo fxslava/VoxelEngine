@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ISOLITH • geometry paths</title>
+<style>
+*{box-sizing:border-box}body{background:#0e151d;color:#eef6fa;margin:2.5% auto;max-width:1750px;padding:0 3%;font:15px/1.48 'Segoe UI',sans-serif}h1{font-size:clamp(25px,3vw,44px);margin:7px 0;letter-spacing:-.04em}h2{font-size:18px;margin:0 0 7px}b,strong{color:#fbcc73}small,p{color:#aec1cf}small{font-size:13px}header{color:#74dfc4;letter-spacing:.13em;font-weight:650}nav,.key{display:flex;align-items:end;gap:12px;flex-wrap:wrap;margin:15px 0}nav{background:#15232f;padding:12px;border-radius:8px;position:sticky;top:0;z-index:2}label{color:#c1d0da;font-size:12px}input,select,button{display:block;color:white;background:#0e1821;border:1px solid #435564;padding:7px;border-radius:4px;font-size:14px}input[type=number]{width:75px}input[type=checkbox]{display:inline}button{cursor:pointer}button:hover,a{color:#6ae6cb}section{margin:19px 0;background:#14202b;padding:15px;border:1px solid #243a4b;border-radius:8px}canvas{width:100%;display:block;touch-action:pan-y}#tip{position:fixed;pointer-events:none;max-width:370px;background:#06111af5;padding:12px;border:1px solid #5b7f95;z-index:5;white-space:pre-line;font:13px/1.55 Consolas,monospace}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(520px,100%),1fr));gap:18px}table{width:100%;text-align:right;font-size:13px;font-variant-numeric:tabular-nums}td,th{padding:4px 5px;border-bottom:1px solid #273948}td:first-child,th:first-child{text-align:left}th{color:#85baa9}summary{cursor:pointer}#details{white-space:pre-wrap;color:#bad7e2}#seek{width:100%;accent-color:#69d7bc}.key{font-size:13px;color:#b9cddd}code{color:#b0d7fc}
+</style>
+<header>ISOLITH &nbsp; / &nbsp; 08.02.01 &nbsp; &nbsp; UHD 630</header>
+<h1>From input to terrain</h1>
+<p>Native DX12 • 1280 × 720 • zero-based render frames • calibrated queue timestamps. Compare the same replay at its own measured speed.</p>
+<nav><label>Route<select id="route"></select></label><button id="prev">−1</button><label>First frame<input type="number" id="start" min="0" value="81"></label><button id="next">+1</button><label>Span<select id="spanF"><option>1</option><option>2</option><option selected>5</option><option>10</option><option>25</option><option>80</option></select></label><label>Page · LOD / x / y / z<input id="page" list="pages" placeholder="L0/128/26/127" size="16"></label><datalist id="pages"></datalist><label>Revision<input id="revision" type="number" min="0"></label><label><input id="links" type="checkbox" checked>Edges</label><label><input id="cp" type="checkbox">Critical only</label><button id="focus">Gap 83</button><button id="reset">Clear filters</button></nav>
+<input id="seek" type="range" min="0">
+<div class="key"><b>━ Critical path</b><span style="color:#76e3cd">■ CPU</span><span style="color:#84b1ff">■ GPU</span><span style="color:#f58d82">━━ Fence wait</span><span style="color:#c29feb">━━ Ready to start</span><span>Hover for timing · click for predecessors · select a page for its history</span></div>
+<div id="charts"></div><section id="details">Select an operation to inspect its dependency edges.</section>
+<div class="grid" id="tables"></div>
+<details open><summary>How to read these measurements</summary>
+<p>Each operation starts at the latest predecessor finish plus a measured residual. Predecessors include the previous operation on its CPU thread or GPU queue. The earlier of the two constraints can overlap the later one. Lane and dependency delays show their difference when both exist. A large residual includes uninstrumented work, wakeup, contention or queue latency. It does not imply idle silicon. Slack is time available before delaying the final profiled graphics completion with observed lags fixed. Tied longest paths are both highlighted. Window totals use full operations starting in the selected frames.</p>
+<p>The timestamps, submitted fence values and private waits are measured. The edges are reconstructed from code and frame identities. Graphics waits on compute, compute reuses storage after graphics two frames back. Read PageID follows frame n by two ticks and feeds planning one tick later. The endpoints are the last timestamped passes before signals. Slight overlaps are retained as signed clock residuals. Native query pairs measure elapsed GPU time including preemption. Magenta segments show the residual, coral spans show actual CPU fence scopes and may overlap it. Zero-width events include queue submissions and wait returns.</p>
+<p>Page filters follow the GPU allocation table, including hidden resident and waiting pages. They select frames sharing that page and revision, with slot-specific staging on the CPU. Shared dispatch time is never charged entirely to one page. Draw count is the GPU indirect argument before camera clipping or depth testing. Pixel coverage and center displacement are reported separately. Buffers alternate, so the same offset does not guarantee the same physical address.</p>
+<p>Simulations halve one named duration or the private sampler and brush launch residuals across the complete trace. Same queue order, frame-ring edges, memory limits, dispatch counts and other positive lags. Negative lags clamp to zero for both replay and scenarios. No estimate of reduced contention or rescheduling. These are sensitivity tests, not measured speedups.</p></details>
+<div id="tip" hidden></div>
+<script src="paths/catalog.js"></script>
+<script>
+const $=id=>document.getElementById(id),keys=['Main','Brush','GPU Sampler','GPU Brush','Compute','Graphics'], cache={},sizes={},ms=n=>(n/1000).toFixed(3);
+const short=n=>n.replace('Render_Voxel_Shells_And_Tiles','Voxel G-buffer').replaceAll('_',' ');
+const options=[...new Set(catalog.map(k=>k.split('-').at(-1)))];
+$('route').innerHTML=options.map(k=>'<option>'+k+'</option>').join('');
+$('route').value=options.includes('Height')?'Height':options[0];
+function register(key,d){cache[key]=d;show()}
+function load(){
+ const k=$('route').value;
+ for(let key of Object.keys(cache))if(!key.endsWith('-'+k))delete cache[key];
+ for(let side of ['before','after']){
+  const name=side+'-'+k;if(!catalog.includes(name)||cache[name])continue;
+  const s=document.createElement('script');s.src='paths/'+name+'.js';document.body.append(s);
+ }
+ show()
+}
+function show(){
+ const route=$('route').value,entries=['before','after'].map(b=>b+'-'+route).filter(k=>cache[k]);
+ $('charts').innerHTML='';$('tables').innerHTML='';if(!entries.length)return;
+ const d=cache[entries[0]],f=Math.max(0,Math.min(+$('start').value,Math.max(...Object.keys(d.samples))-1)),last=f+(+$('spanF').value)-1;
+ $('seek').max=Math.max(...Object.keys(d.samples))-1;$('seek').value=$('start').value=f;
+ $('pages').innerHTML=Object.keys(d.pages).sort().map(k=>'<option value="'+k+'">').join('');
+ const times=entries.map(k=>{const s=Object.entries(cache[k].samples).filter(([i])=>i>=f&&i<=last).map(r=>r[1]);return s.length?[s[0][0],Math.max(...s.flat())]:[0,1]});
+ const width=Math.max(...times.map(t=>t[1]-t[0]));
+ entries.forEach((key,i)=>chart(key,f,last,times[i][0],width))
+}
+function chart(key,f,last,base,width){
+ const d=cache[key],a=d.nodes, filter=$('page').value.trim(),rev=$('revision').value;
+ const hist=[],matches=new Map(),active=filter||rev!=='';
+ if(active)for(let [tag,items] of Object.entries(d.pages)){
+  if(filter&&!tag.toLowerCase().includes(filter.toLowerCase()))continue;
+  for(let [lo,hi,r,slot,k,draw,body,offset,buffer] of items){
+   if(lo>last||hi<f||(rev!==''&&+rev!==r))continue;
+   hist.push([tag,lo+'–'+hi,r,slot,k,draw,body,offset>=4294967294?'—':offset,buffer]);
+   for(let i=lo;i<=hi;i++){if(!matches.has(i))matches.set(i,new Set());matches.get(i).add(slot)}
+  }
+ }
+ const plans=[];
+ if(active)for(let [tag,items] of Object.entries(d.decisions)){
+  if(filter&&!tag.toLowerCase().includes(filter.toLowerCase()))continue;
+  for(let row of items){
+   if(row[0]<f||row[0]>last||(rev!==''&&row[9]!==+rev))continue;
+   plans.push([tag,...row]);
+   if(!matches.has(row[0]))matches.set(row[0],new Set())
+  }
+ }
+ const el=document.createElement('section');$('charts').append(el);
+ el.innerHTML='<h2>'+key.replace('-',' · ')+' &nbsp; <small>F'+f+'–'+last+' &nbsp; '+ms(width)+' ms scale &nbsp; <a href="paths/'+key+'.csv">Operation CSV</a></small></h2><canvas></canvas>';
+ const c=el.querySelector('canvas'),ctx=c.getContext('2d'),W=c.clientWidth,H=253,scale=devicePixelRatio;
+ c.width=W*scale;c.height=H*scale;c.style.height=H+'px';ctx.scale(scale,scale);
+ const x=t=>105+(t-base)*(W-116)/width,y=l=>33+keys.indexOf(l)*36;
+ ctx.font='12px Segoe UI';
+ for(let k of keys){ctx.fillStyle='#bad0df';ctx.fillText(k,0,y(k)+15);ctx.fillStyle='#0c1721';ctx.fillRect(105,y(k),W-116,28)}
+ for(let i=f;i<=last;i++)if(d.samples[i]){
+  let xx=x(d.samples[i][0]);ctx.fillStyle='#426176';ctx.fillRect(xx,23,1,H-23);ctx.fillStyle='#cfdeea';if(last-f<16||i%5===0)ctx.fillText('F'+i+'  +'+(+ms(d.samples[i][0]-base)).toFixed(1),xx,15)
+ }
+ const hit=[],cost={},inScope=n=>n[0]>=f&&n[0]<=last&&(!active||matches.has(n[0])&&(!n[2].startsWith('Stage ')||matches.get(n[0]).has(n[7])));
+ ctx.save();ctx.beginPath();ctx.rect(105,20,W-116,H-20);ctx.clip();
+ for(let [i,n] of a.entries()){
+  let [fr,l,name,b,e,p,deps,v,r,g,s,crit]=n;
+  if(!inScope(n))continue;
+  const add=(what,dur)=>{let item=cost[what]??=[0,0,0];item[0]+=dur;item[1]+=crit?dur:0;item[2]++};
+  add(name,e-b);if(g>0)add('Wait · '+name,g);
+  if($('cp').checked&&!crit)continue;
+  let xx=x(b),yy=y(l),ww=Math.max(1,x(e)-xx);
+  if($('links').checked)for(let id of deps){
+   const q=a[id],dx=x(q[4]),dy=y(q[1])+11;
+   ctx.strokeStyle=crit&&q[11]?'#ffcd70b0':'#b0cfe545';ctx.beginPath();ctx.moveTo(dx,dy);ctx.lineTo(xx,yy+11);ctx.stroke();ctx.fillStyle=ctx.strokeStyle;ctx.fillRect(xx-2,yy+9,4,4)
+  }
+  if(g>0){ctx.fillStyle='#c29feb';ctx.fillRect(x(r),yy+23,xx-x(r),2)}
+  ctx.fillStyle=keys.indexOf(l)<2?'#63cdb6':'#78a5ef';ctx.fillRect(xx,yy+3,ww,17);
+  if(crit){ctx.fillStyle='#ffc560';ctx.fillRect(x(r),yy,Math.max(1,x(e)-x(r)),3)}
+  if(ww>33){ctx.save();ctx.beginPath();ctx.rect(xx,yy,ww,21);ctx.clip();ctx.fillStyle='#0c1721';ctx.fillText(short(name),xx+3,yy+16);ctx.restore()}
+  hit.push([x(r),xx,xx+ww,yy,i])
+ }
+ for(let [fr,name,v,b,e,id,j] of d.barriers)if(a[j]&&inScope(a[j])){ctx.fillStyle='#f58d82';ctx.fillRect(x(b),y(a[j][1])+26,x(e)-x(b),2)}
+ ctx.restore();
+ function info(i){
+  let [fr,l,n,b,e,p,deps,v,r,g,s,crit,t]=a[i];
+  const lane=p==null?0:a[p][4],ready=Math.max(0,...deps.map(j=>a[j][4]));
+  return '#'+i+'  F'+fr+'  '+l+'  '+n+'  '+(crit?'◆':'')+'\n'+(t?'Thread '+t+'   ':'')+'Value '+v+'\nEarliest '+ms(r)+'    Start '+ms(b)+'    End '+ms(e)+' ms\nDuration '+ms(e-b)+'   Residual '+ms(g)+'    Slack '+(s==null?'—':ms(s))+' ms'+(deps.length&&p!=null?'\nLane delay '+ms(Math.max(0,lane-ready))+'   Dependency '+ms(Math.max(0,ready-lane))+' ms':'')+'\n'+[p,...deps].filter(j=>j!=null).map(j=>(j===p?'Lane':'Requires')+' #'+j+' F'+a[j][0]+' '+a[j][1]+' '+a[j][2]).join('\n')
+ }
+ const tip=$('tip');
+ c.onmousemove=c.onclick=ev=>{
+  let h=hit.findLast(([r,x,e,y])=>ev.offsetY>=y&&ev.offsetY<=y+28&&ev.offsetX>=(ev.offsetY>y+21?r:x)&&ev.offsetX<=e);
+  tip.hidden=!h;if(!h)return;tip.textContent=info(h[4]);tip.style.left=Math.max(0,Math.min(innerWidth-390,ev.clientX+12))+'px';tip.style.top=Math.max(0,Math.min(innerHeight-tip.offsetHeight-10,ev.clientY+12))+'px';
+  if(ev.type==='click')$('details').textContent=key+'\n'+tip.textContent
+ };c.onmouseleave=()=>tip.hidden=true;
+ if(active)el.insertAdjacentHTML('beforeend','<details open><summary>'+hist.length+' matching ranges</summary><div style="max-height:200px;overflow:auto">'+table(['Page','Frames','Rev','Slot','Role','Draw','Body','Offset','Pool'],hist)+'</div></details>');
+ if(active)el.insertAdjacentHTML('beforeend','<details open><summary>'+plans.length+' Vista decisions</summary><div style="max-height:200px;overflow:auto">'+table(['Page','Frame','Queue','Rank','Epoch','Priority','Target','Effective','Grant','Focus','Revision','Owner'],plans)+'</div></details>');
+ let lines=Object.entries(cost).sort((a,b)=>b[1][1]-a[1][1]||b[1][0]-a[1][0]).slice(0,12).map(([k,[total,cp,n]])=>[short(k),n,ms(total),ms(cp)]);
+ $('tables').insertAdjacentHTML('beforeend','<section><h2>'+key+' · ranked time</h2>'+table(['Selected frames','Count','Total ms','Critical ms'],lines)+'<h2>Simulated · entire route</h2>'+table(['Half cost','Elapsed reduction'],Object.entries(d.sim).sort((a,b)=>b[1]-a[1]).map(([k,v])=>[short(k),v+'%']))+'<small>Observed '+ms(d.issues.observed_us)+' ms · causal replay '+ms(d.issues.causal_replay_us)+' ms</small></section>')
+}
+function table(h,r){return '<table><tr><th>'+h.join('</th><th>')+'</th></tr>'+r.map(row=>'<tr><td>'+row.join('</td><td>')+'</td></tr>').join('')+'</table>'}
+$('route').onchange=load;for(let k of ['start','spanF','revision','links','cp','page'])$(k).onchange=show;
+$('seek').oninput=()=>{$('start').value=$('seek').value;show()};
+$('prev').onclick=()=>{$('start').value--;show()};$('next').onclick=()=>{$('start').value++;show()};
+$('focus').onclick=()=>{$('page').value='L0/128/26/127';$('revision').value='';$('start').value=81;$('route').value='Height';load()};
+$('reset').onclick=()=>{$('revision').value=$('page').value='';$('cp').checked=false;show()};window.onresize=show;load()
+</script></html>

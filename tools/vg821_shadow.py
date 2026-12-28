@@ -10,7 +10,7 @@ from shadow821 import CASES, script
 def capture(package, out, key, settle, plane=False):
     name=key.split('-')[0]
     scene,pose=CASES[name]
-    integrated=key.endswith('-uma')
+    integrated='-uma' in key
     actions=script(name,settle,2 if integrated else 4)
     out.mkdir(parents=True)
     (out/'actions.json').write_text(json.dumps(actions,indent=2))
@@ -19,10 +19,12 @@ def capture(package, out, key, settle, plane=False):
                ISOLITH_PROFILE='integrated',ISOLITH_MESH_MIB='512')
     if plane:
         env['ISOLITH_SHADOW_PLANE']='1'
+    if key.endswith('-near'):
+        env['ISOLITH_SHADOW_NEAR_M']='60'
     if not integrated:
         env['ISOLITH_QUALITY']='2'
     if name!='contact':
-        env['ISOLITH_PRESET']='9' if name=='mountain' else '1'
+        env['ISOLITH_PRESET']='9' if name in ('mountain','lip') else '1'
     cmd=list(map(str,[package/'EditorApp.exe','--backend','dx12','--scene','assets/scenes/'+scene+'.scene',
         '--no-splash','--profile-dump',out/'profile.csv','--headless-size',1280,720,
         '--exit-after-frame',actions[-1]['atFrame']+5,'--headless-camera',*pose[:3],

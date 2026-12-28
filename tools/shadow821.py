@@ -10,6 +10,7 @@ from pathlib import Path
 
 CASES = {
     "mountain": ("MountainCaves", [468, 32, -349, .80, 30]),
+    "lip": ("MountainCaves", [465, 0, -340, -.22, 12]),
     "canyon": ("Canyon", [0, 544, -28, .55, 30]),
     "far": ("Canyon", [0, 594, -106, .26, 125]),
     "contact": ("MountainCaves", [470, 231, -358, .51, 21]),

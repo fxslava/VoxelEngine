@@ -30,6 +30,7 @@ namespace editor::lighting {
     struct LightingPreview {
         bool limited = false;
         int grid = 0, atlasMiB = 0, bloom = 0; // 0 follows the profile
+        unsigned nearShadowMetres = 0;
 
         static LightingPreview fromEnvironment(bool integrated) {
             LightingPreview p;
@@ -39,6 +40,7 @@ namespace editor::lighting {
                 throw std::invalid_argument("ISOLITH_GI_GRID must be 128 or 256");
             p.atlasMiB = core::graphicsOption("ISOLITH_PROBE_MIB", 0, 1, 32);
             p.bloom = core::graphicsOption("ISOLITH_BLOOM_DIVISOR", 0, 1, 2);
+            p.nearShadowMetres = core::graphicsOption("ISOLITH_SHADOW_NEAR_M", 0, 0, 2000);
             return p;
         }
 
@@ -50,6 +52,13 @@ namespace editor::lighting {
                 applyQuality(low, 0);
                 s.resolution = (std::min)(s.resolution, low.resolution);
                 s.cascades = (std::min)(s.cascades, low.cascades);
+                // The two-shell fit normally normalizes the first two
+                // authored splits to the entire sun distance. For close
+                // modeling let the user bound the inner shell explicitly.
+                if (nearShadowMetres && s.cascades == 2 && s.shadowDistance > 0) {
+                    s.splits[0] = (std::min)(s.splits[0],
+                        float(nearShadowMetres) * s.splits[1] / s.shadowDistance);
+                }
                 s.pcf = low.pcf;
                 s.updateBudget = (std::min)(s.updateBudget, low.updateBudget);
                 s.probeMemoryMB = (std::min)(s.probeMemoryMB, 4);

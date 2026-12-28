@@ -1,0 +1,203 @@
+"""Audit one fixed-camera native DX12 scene. Input traces are read-only.
+
+Run with ISOLITH_DECISIONS=1, ISOLITH_PAGE_TRACE=.../events.csv and
+ISOLITH_RASTER_TRACE=.../lod.csv. Optional --pages points at the matching
+ISOLITH_VG_TRACE .pages.csv. Zero-based raster f uses GPU submission f+1.
+"""
+import argparse
+import csv
+import json
+import re
+from collections import Counter, defaultdict
+from itertools import product
+from pathlib import Path
+
+
+def lineage(key):
+    lod, x, y, z = key
+    for shift in range(11 - lod):
+        yield lod + shift, x >> shift, y >> shift, z >> shift
+
+
+def consumers(center):
+    x, y, z = center
+    return {(0, x-i, y-j, z-k) for i, j, k in product(range(2), repeat=3)}
+
+
+def inspect(folder, output, pages=None):
+    if output.resolve() == folder.resolve():
+        raise ValueError('Use a separate analysis directory')
+    output.mkdir(parents=True, exist_ok=True)
+    log = (folder/'engine.log').read_text(encoding='utf-8-sig', errors='replace')
+    previews = re.findall(r'\[SculptPreview\].*?center_key=([-\d,]+).*?input_frame=(\d+)', log)
+    focus = {int(f): tuple(map(int, key.split(','))) for key, f in previews}
+    if not focus:
+        raise ValueError('Expected sculpt preview coordinates')
+    with (folder/'lod.csv').open(newline='') as stream:
+        raster = {int(r['frame']): r for r in csv.DictReader(stream)}
+    if not raster:
+        raise ValueError('No raster samples')
+
+    # Asynchronous diagnostics arrive several Presents after their producers.
+    frames = defaultdict(lambda: defaultdict(dict))
+    tick = 1
+    gpu = None
+    stamps = {}
+    counts = Counter()
+    with (folder/'events.csv').open('rb') as stream:
+        if next(stream).strip() != b'us,event,lod,x,y,z,slot,revision':
+            raise ValueError('Unexpected event format')
+        for line in stream:
+            _, event, l, x, y, z, s, v = line.rstrip().split(b',')
+            if event == b'present':
+                tick += 1
+                continue
+            if event == b'gpuTick':
+                gpu = int(v)
+                frames[gpu]['proof'] = int(s)
+                continue
+            if event == b'meshUsage':
+                frames[int(v)]['mesh'] = tuple(map(int, (l, x, y, z, s)))
+                continue
+            if event == b'decision':
+                if int(v) != tick:
+                    raise ValueError('Requires one uninterrupted geometry tick per Present')
+                frames[tick]['slots'] = int(s)
+                continue
+            if event == b'coverage':
+                frames[tick]['uncovered'] = int(v)
+                continue
+            if event not in (b'draw', b'gpuDraw', b'dirty', b'resident', b'need', b'vistaProtected',
+                             b'vistaRefresh', b'vistaAdd', b'evict', b'dispatchRefresh', b'dispatchAdd',
+                             b'deferRefresh', b'deferAdd', b'installRefresh', b'installAdd', b'vistaStamp',
+                             b'focusRefresh', b'holdCover'):
+                continue
+            name = event.decode()
+            key = tuple(map(int, (l, x, y, z)))
+            if name == 'vistaStamp':
+                for yy in range(key[2], int(s)+1):
+                    stamps[key[0], key[1], yy, key[3]] = int(v)
+            frame = frames[gpu if name in ('gpuDraw','installRefresh','installAdd') else tick]
+            frame[name][key] = int(s), int(v)
+    if not any('proof' in r for r in frames.values()):
+        raise ValueError('Missing ISOLITH_DECISIONS=1 GPU proofs')
+    family = {k for c in focus.values() for base in consumers(c) for k in lineage(base)}
+    # Include every touched fine page and its neighboring reverse-halo consumers.
+    for key in stamps:
+        if not key[0]:
+            family.update(k for base in consumers(key[1:]) for k in lineage(base))
+    if pages:
+        with pages.open(newline='') as stream:
+            for row in csv.DictReader(stream):
+                key = tuple(int(row[c]) for c in ('lod','x','y','z'))
+                frame = frames[int(row['frame'])]
+                if int(row['draw']) != 0 and key not in frame['gpuDraw']:
+                    counts['draw_proof_mismatch'] += 1
+                if key in family:
+                    frame['page'][key] = row
+    history = output/'family.csv'
+    problems = []
+    def check(test, name, tick, key=None):
+        if test:
+            counts[name] += 1
+            if len(problems) < 20:
+                problems.append([tick, name, key])
+
+    lost = []
+    prev = {}
+    center = focus[min(focus)]
+    with history.open('w', newline='') as stream, (output/'frames.csv').open('w', newline='') as trace:
+        writer = csv.writer(stream)
+        writer.writerow('raster tick lod x y z focus need protected slot last_visible dirty_revision rank priority epoch grant progress drawn_before deferred dispatched installed selected_revision gpu_revision covering_lod covering_revision classification body draw offset previous_offset'.split())
+        rows = csv.writer(trace)
+        rows.writerow('raster tick terrain untagged lost gained uncovered slots_used slots_capacity mesh_emitted mesh_required mesh_capacity mesh_cut mesh_rejected focus_visible focus_indirect focus_low focus_high mixed_faces hidden_coarse_before_fine older_epoch_coarse same_epoch_inversions'.split())
+        for n in range(1, tick):
+            f = frames[n]
+            r = raster.get(n-1, {})
+            center = focus.get(n-1, center)
+            active = consumers(center)
+            selected, drawn = f['draw'], f['gpuDraw']
+            slots = {k: v[0] for k, v in f['resident'].items()}
+            installed = f['installAdd'] | f['installRefresh']
+            dispatched = f['dispatchAdd'] | f['dispatchRefresh']
+            queue = f['vistaRefresh'] | f['vistaAdd']
+            cut, emitted, required, rejected, capacity = f['mesh']
+            check(len(set(slots.values())) != len(slots) or len(slots) > f['slots'], 'slot_collisions', n)
+            check(emitted > capacity or rejected, 'mesh_capacity_failures', n)
+            check(set(f['evict']) & set(f['vistaProtected']), 'protected_evictions', n)
+            if 'proof' in f and not cut:
+                check(installed != dispatched, 'install_mismatch', n)
+            for k, (slot, rev) in drawn.items():
+                check(slot != slots.get(k), 'gpu_slot_mismatch', n, k)
+                check(not cut and selected.get(k) != (slot, rev), 'gpu_selection_mismatch', n, k)
+                check(k in prev and prev[k][1] > rev, 'gpu_revision_regression', n, k)
+                check(any(a in drawn for a in list(lineage(k))[1:]), 'parent_child_overlap', n, k)
+            prev = drawn
+            fine = [bits for k, (_, bits) in f['vistaRefresh'].items()
+                    if k[0] == 0 and bits & 4 and not bits & 1 and (bits >> 24 & 255) == 0]
+            coarse = [bits for k, (_, bits) in f['vistaRefresh'].items()
+                      if k[0] and bits & 1 and not bits & 6 and (bits >> 24 & 255) == 0]
+            older = sum(bits >> 32 < min(p >> 32 for p in fine) for bits in coarse) if fine else 0
+            inversions = len(coarse)-older if fine else 0
+            counts['older_epoch_hidden_coarse'] += older
+            counts['same_or_newer_epoch_hidden_coarse'] += inversions
+            relevant = {k: drawn[k][1] for k in active & drawn.keys()}
+            mixed = sum(1 for k,v in relevant.items() for j,w in relevant.items()
+                        if k < j and v != w and sum(abs(a-b) for a,b in zip(k,j)) == 1)
+            if n-1 in focus:
+                counts['mixed_focus_frames'] += int(bool(mixed))
+                counts['preview_frames'] += 1
+            for k in sorted(family):
+                rank, bits = queue.get(k, ('', 0))
+                covering = next((p for p in lineage(k) if p in selected), None)
+                page = f['page'].get(k, {})
+                kind = 'absent' if k not in slots else 'unselected'
+                if k in selected:
+                    kind = ('nonzero' if k in drawn else 'no-proof' if 'proof' not in f else
+                            'cut' if cut else 'zero-indirect')
+                if page:
+                    kind = ('waiting' if page['kind'] == 'waiting' else
+                            'deferred' if int(page['offset']) == 0xfffffffe else
+                            'empty-body' if not int(page['body']) else 'body')
+                    check(int(page['slot']) != slots.get(k), 'mesh_density_mismatch', n, k)
+                    check(k in drawn and not int(page['draw']), 'missing_indirect', n, k)
+                writer.writerow([n-1,n,*k,int(k in active),int(k in f['need']),int(k in f['vistaProtected']),
+                                 *f['resident'].get(k, ('','')), f['dirty'].get(k, ('',''))[1],rank,
+                                 bits >> 24 & 255 if bits else '', bits >> 32 if bits else '',
+                                 bits & 1, (bits >> 1)&1, (bits >> 2)&1, int(k in f['deferRefresh'] or k in f['deferAdd']),
+                                 dispatched.get(k, ('',''))[1],installed.get(k, ('',''))[1],
+                                 selected.get(k, ('',''))[1],drawn.get(k, ('',''))[1],
+                                 covering[0] if covering else '',selected.get(covering, ('',''))[1],kind,
+                                 *[page.get(a,'') for a in ('body','draw','offset','previous_offset')]])
+            missing = int(r['lost']) if r and r['sameView']=='1' else None
+            if missing and missing > 0:
+                after = raster.get(n, {})
+                lost.append(dict(raster=n-1,tick=n,reference=int(r['reference']),lost=missing,
+                                 untagged=int(r['untagged']),adjacent_lost=int(r['adjacentLost']),
+                                 next_gained=int(after['adjacentGained']) if after else None,
+                                 selected=len(selected),uncovered=f['uncovered'],cut=cut,rejected=rejected,
+                                 focus_gpu=sorted([*k,v] for k,v in relevant.items()),
+                                 mixed_faces=mixed,older_hidden_coarse=older))
+            rows.writerow([n-1,n,r.get('terrain'),r.get('untagged'),missing,r.get('gained'),f['uncovered'],
+                           len(slots),f['slots'],emitted,required,capacity,cut,rejected,len(active & selected.keys()),
+                           len(relevant),min(relevant.values(),default=''),max(relevant.values(),default=''),
+                           mixed,len(coarse) if fine else 0,older,inversions])
+    result = dict(raster_frames=len(raster),presents=tick-1,family_keys=len(family),
+                  aligned_frames=sum(r['sameView']=='1' for r in raster.values()),
+                  lost=lost,counts=counts,problems=problems,
+                  allocation_errors=[line for line in log.splitlines() if re.search(
+                      r'allocation failed|out of (gpu )?memory|device removed|device reset',line,re.I)],
+                  notes=['Lost compares the same view and jitter phase. Use a fixed fully terrain-covered camera.',
+                         'Mixed revisions show staggered service, not proof of a crack or pixel ownership.',
+                         'Zero indirect vertices alone cannot distinguish an empty body from a cull.'])
+    (output/'summary.json').write_text(json.dumps(result, indent=2)+'\n')
+    return result
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('run', type=Path)
+    parser.add_argument('output', type=Path)
+    parser.add_argument('--pages', type=Path)
+    args = parser.parse_args()
+    print(json.dumps(inspect(args.run,args.output,args.pages)))

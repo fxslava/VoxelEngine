@@ -227,6 +227,7 @@ void VirtualGeometryManager::configureMesh() {
 }
 
 void VirtualGeometryManager::invalidateMesh() {
+    mesh_.setCapacity(capacity_); // Forget mirror history across scene or provider changes.
     adaptive_.reset();
     plan_.reset();
     visible_.clear();
@@ -779,6 +780,21 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
     f.fence = tick_;
     DX_CHECK(device_->getMainQueue()->getNativeQueue()->Wait(ready_.Get(), tick_));
     vgtrace::mark("Compute ready queued",tick_);
+    if (vgtrace::stream()) {
+        // Pair these live resource sizes with submission, never with delayed retirement.
+        uint64_t retired = 0;
+        for (const auto& pair : retired_)
+            for (unsigned i=0; i<Frames; ++i) retired += pair.vertices[i].getSize();
+        vgtrace::mark("Retired vertex bytes",retired);
+        vgtrace::mark("Mesh pair bytes",Frames*vertices_[0].getSize());
+        vgtrace::mark("Density bytes",pool_.getSize());
+        vgtrace::mark("Density upload bytes",source_.uploadBytes());
+        vgtrace::mark("Frame grants",grants_.current);
+        D3D12MA::Budget local{};
+        device_->getAllocator()->GetBudget(&local,nullptr);
+        vgtrace::mark("Local usage bytes",local.UsageBytes);
+        vgtrace::mark("Local budget bytes",local.BudgetBytes);
+    }
 
     if (wave41Tracing()) {
         if (traceDecisions()) {

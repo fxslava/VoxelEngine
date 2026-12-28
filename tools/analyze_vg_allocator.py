@@ -33,11 +33,13 @@ def read_stages(path):
 
 class Append:
     """Replay the same admitted pages with a tail cursor, packing only on pressure."""
-    def __init__(self):
+    def __init__(self, stride=STRIDE):
         self.cursor = 0
         self.live = {}
+        self.stride = stride
 
     def step(self, r, current):
+        stride = self.stride
         # A surviving cap may change even if its length is unchanged. Assume
         # replacement of the whole capped run on every non-reuse tick.
         kept = {key: run for key, run in current.items()
@@ -48,14 +50,17 @@ class Append:
         compact = self.cursor + appended > r["capacity"]
         self.cursor = r["emitted"] if compact else self.cursor + appended
         self.live = current
-        r.update(append_swap=int(compact), append_hole_bytes=(self.cursor-r["emitted"])*STRIDE,
-                 append_copy_bytes=retain*STRIDE if compact else 0,
-                 append_payload_bytes=appended*STRIDE)
+        r.update(append_swap=int(compact), append_hole_bytes=(self.cursor-r["emitted"])*stride,
+                 append_copy_bytes=retain*stride if compact else 0,
+                 append_payload_bytes=appended*stride)
 
 
-def inspect(r, pages, stages, model):
+def inspect(r, pages, stages, model, history=None):
+    stride = model.stride
+    active, passive = history if history is not None else ({}, {})
+    target = {}
     copied = relocated = avoided = classes = oversized = 0
-    padding = packed = 0
+    padding = packed = moved = allocated = 0
     body = drawn = caps = waiting = deferred = empty = 0
     runs, intervals, slots = {}, [], set()
     for p in pages:
@@ -80,6 +85,19 @@ def inspect(r, pages, stages, model):
         reserved = int(p.get("reserved", length))
         if reserved < length:
             raise ValueError(f"Undersized reservation {key}")
+        owner = key, p["revision"], size
+        prior = passive.get(slot)
+        if history is not None:
+            target[slot] = owner, offset, reserved, kind
+            allocated += not prior or prior[1:3] != (offset, reserved)
+            moved += kind == "survivor" and old < DEFERRED and old != offset
+            if "copied" in p and kind == "survivor" and size and int(p["copied"]) == 0:
+                # Matching lengths alone would accept a stale body after a
+                # same-sized rebake, slot reassignment or deferred handle.
+                src = active.get(slot)
+                if (not prior or prior[:2] != (owner, offset) or not src or
+                        src[:2] != (owner, old) or src[3] != "survivor"):
+                    raise ValueError(f"Unproven mirror reuse at frame {r['frame']}, slot {slot}")
         padding += reserved-length
         packed |= int(p.get("packed", 0))
         intervals.append((offset, offset+reserved))
@@ -114,30 +132,40 @@ def inspect(r, pages, stages, model):
     tail = r["capacity"] - head
     free = tail + sum(holes)
     largest = max([tail, *holes])
+    if history is not None:
+        history[:] = target, active
     r.update(resident=len(slots), runs=len(runs), waiting=waiting, deferred=deferred, empty=empty,
-             pair_bytes=2*r["capacity"]*STRIDE, occupied_bytes=r["emitted"]*STRIDE,
-             drawn_bytes=drawn*STRIDE, cap_bytes=caps*STRIDE, hidden_bytes=(body+caps-drawn)*STRIDE,
-             copy_bytes=copied*STRIDE, relocated_bytes=relocated*STRIDE,
-             same_offset_copy_bytes=(copied-relocated)*STRIDE, reuse_saved_bytes=avoided*STRIDE,
-             internal_bytes=padding*STRIDE, packed=packed, holes_bytes=sum(holes)*STRIDE, free_bytes=free*STRIDE,
-             largest_free_bytes=largest*STRIDE, external_fraction=round(1-largest/free, 6) if free else 0,
-             class_padding_bytes=classes*STRIDE, class_oversize=oversized,
+             reservations_changed=allocated, survivor_offset_changes=moved, stride=stride,
+             pair_bytes=2*r["capacity"]*stride, occupied_bytes=r["emitted"]*stride,
+             drawn_bytes=drawn*stride, cap_bytes=caps*stride, hidden_bytes=(body+caps-drawn)*stride,
+             copy_bytes=copied*stride, relocated_bytes=relocated*stride,
+             same_offset_copy_bytes=(copied-relocated)*stride, reuse_saved_bytes=avoided*stride,
+             internal_bytes=padding*stride, packed=packed, holes_bytes=sum(holes)*stride, free_bytes=free*stride,
+             largest_free_bytes=largest*stride, external_fraction=round(1-largest/free, 6) if free else 0,
+             class_padding_bytes=classes*stride, class_oversize=oversized,
              class_over_budget=int(r["emitted"]+classes > r["capacity"]),
              compute_us=round(sum(stages.values()), 3))
     model.step(r, runs)
 
 
-def analyze(path, out, window=None):
+def analyze(path, out, window=None, stride=None):
     frames, stages = read_stages(path)
     first, last = window or (1, len(frames))
     if not 1 <= first <= last <= len(frames):
         raise ValueError(f"Invalid frame range for {len(frames)} frames")
-    model = Append()
+    if stride is None:
+        receipt = path.with_name("run.json")
+        env = json.loads(receipt.read_text()).get("env", {}) if receipt.exists() else {}
+        stride = int(env.get("ISOLITH_VERTEX_BYTES", STRIDE))
+    if stride not in (16, 24, 32, 48, 60):
+        raise ValueError(f"Unexpected stride {stride}")
+    model = Append(stride)
+    history = [{}, {}]
     with Path(str(path)+".pages.csv").open(newline="") as stream:
         groups = groupby(csv.DictReader(stream), lambda p: int(p["frame"]))
         n, pages = next(groups, (None, None))
         for tick, row in frames.items():
-            inspect(row, pages if tick == n else (), stages[tick], model)
+            inspect(row, pages if tick == n else (), stages[tick], model, history)
             if tick == n:
                 n, pages = next(groups, (None, None))
         if n is not None:
@@ -150,6 +178,7 @@ def analyze(path, out, window=None):
     summary = dict(first=first, last=last,
                    totals={k: sum(r[k] for r in selected) for k in (
                        "copy_bytes", "relocated_bytes", "same_offset_copy_bytes", "reuse_saved_bytes",
+                       "reservations_changed", "survivor_offset_changes", "packed",
                        "append_swap", "append_copy_bytes", "append_payload_bytes", "class_over_budget", "reuse")},
                    metrics={k: dist(r[k] for r in selected) for k in selected[0] if k != "frame"},
                    stage_us={k: dist(values) for k, values in stage_us.items()})
@@ -164,6 +193,7 @@ if __name__ == "__main__":
     parser.add_argument("trace", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--frames", type=int, nargs=2, metavar=("FIRST", "LAST"))
+    parser.add_argument("--stride", type=int, help="Override run.json terrain vertex bytes (legacy default 60)")
     args = parser.parse_args()
-    result = analyze(args.trace, args.output or args.trace.parent, args.frames)
+    result = analyze(args.trace, args.output or args.trace.parent, args.frames, args.stride)
     print(json.dumps(result["totals"]))

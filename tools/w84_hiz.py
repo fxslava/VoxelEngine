@@ -30,7 +30,7 @@ def estimate(folder):
     for r in rows(folder/'compute.csv.pages.csv'):
         if r['kind']!='waiting':
             pages[int(r['frame'])].append(r)
-    for path in sorted(folder.glob('frame-*.png.mvp')):
+    for path in sorted(folder.glob('frame-*.png.mvp'), key=lambda p:int(p.name[6:-8])):
         png=path.with_suffix('')
         with Image.open(png) as frame:
             w,h=frame.size

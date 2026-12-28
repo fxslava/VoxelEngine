@@ -35,10 +35,14 @@ cbuffer Grass : register(b0) {
     uint hizWidth,hizHeight,prevWidth,prevHeight;
     float3 maskOrigin; float maskPitch;
     uint buckets,stride; float tolerance; uint pad0;
+    float patchRadius,tintStrength,tintFalloff,darkness;
+    uint3 bladeCount; uint pad1; // 24/8/3, max 30/10/3
+    uint3 vertexCount; uint pad2; // per patch = bladeCount * (15,9,3)
+    uint3 vertexBase; uint pad3; // computed from actual counts and Slots
 };
 struct Chunk { int2 key; uint identity,dirty; uint3 slot; uint reserved; };
 struct Instance { float3 pos; float weight; float4 quat; float3 tint; uint id; };
-struct BladeVertex { float3 pos; uint color; }; // packed RGBA8 low byte red
+struct BladeVertex { uint xy,z,rootXZ,color; }; // packed RGBA8 low byte red
 Texture2D<float4> worldTex : register(t0); // world.xyz w=2 terrain
 Texture2D<float4> albedoTex : register(t1);
 StructuredBuffer<Chunk> chunks : register(t2);
@@ -52,8 +56,12 @@ RWStructuredBuffer<uint> refs : register(u4);
 RWByteAddressBuffer args : register(u5);
 RWStructuredBuffer<uint> hiz : register(u6); // linear clip.w, max pyramid including sky
 RWStructuredBuffer<uint> stats : register(u7); // 32 counters, main clears
-static const uint vertexCount[3]={18,9,3}; // non-indexed triangle lists
-static const uint vertexBase[3]={0,294912,663552}; // slots 64/160/384
+// Packed BladeVertex.xy stores half2 vertex offset relative to the blade root,
+// z stores low half Z, rootXZ stores half2 world horizontal offset of blade
+// root from patch center, color RGBA8 linear intrinsic RGB and normalized
+// height in alpha. Compute offsets already oriented by patch quaternion.
+// Main supplies float3 bladeRoot(Instance patchData,float2 xz) to VS.
+// Bounds fit 1.0 m with radius <= .23 m and max blade length .66 m.
 // Functions defined by main before includes
 float sampleMask(float3 worldPosition);
 float3 rotateGrass(float4 q,float3 v);

@@ -2,6 +2,8 @@
 #include "shaders/grassContracts.hlsli"
 #include <algorithm>
 #include <array>
+#include <stdexcept>
+#include <vector>
 
 namespace renderer::grass {
 
@@ -14,19 +16,20 @@ struct PoolStats {
 // during compaction. The draw indirection selects the original lattice lane.
 class GrassPools {
     static constexpr uint32_t missing=0xffffffffu;
+    static constexpr uint32_t maxChunks=4096;
     struct Owner {
         uint32_t chunk=missing, identity=0, lastVisible=0;
     };
-    template<uint32_t Capacity>
     struct Pool {
-        std::array<Owner,Capacity> owners{};
+        std::vector<Owner> owners;
 
         void plan(std::vector<Chunk>& chunks,const uint32_t* feedback,
                   uint32_t frame,uint32_t lod,PoolStats& totals) {
             totals={};
+            const auto capacity=uint32_t(owners.size());
             const uint32_t dirtyBit=2u<<lod;
             for(auto& c:chunks) c.slot[lod]=missing;
-            for(uint32_t s=0;s<Capacity;++s) {
+            for(uint32_t s=0;s<capacity;++s) {
                 auto& owner=owners[s];
                 if(!owner.identity) continue;
                 // The toroidal instance cache can reuse a physical index
@@ -40,50 +43,77 @@ class GrassPools {
             }
 
             struct Request { uint32_t chunk,score; };
-            std::array<Request,1024> demand;
+            std::array<Request,maxChunks> demand;
+            // Votes are bounded by 256 candidates plus two warm bonus points.
+            // A census yields the admission threshold in linear time.
+            std::array<uint32_t,259> scores{};
             if(feedback) {
-                for(uint32_t i=0;i<chunks.size() && i<demand.size();++i) {
+                for(uint32_t i=0;i<chunks.size();++i) {
                     const auto& c=chunks[i];
                     const uint32_t count=feedback[4*i+1+lod];
                     if(!c.identity || feedback[4*i]!=c.identity || !count) continue;
                     // Retain a warm mapping across small fluctuations in coverage.
-                    demand[totals.requested++]={i,std::min(count,256u)+(c.slot[lod]!=missing ? 2u : 0u)};
+                    const uint32_t score=std::min(count,256u)+(c.slot[lod]!=missing ? 2u : 0u);
+                    ++scores[score];
+                    demand[totals.requested++]={i,score};
                 }
             }
-            if(totals.requested>Capacity) {
-                std::nth_element(demand.begin(),demand.begin()+Capacity,demand.begin()+totals.requested,
-                    [](Request a,Request b) { return a.score!=b.score ? a.score>b.score : a.chunk<b.chunk; });
-                totals.denied=totals.requested-Capacity;
+            uint32_t threshold=0, remaining=capacity;
+            if(totals.requested>capacity) {
+                totals.denied=totals.requested-capacity;
+                threshold=uint32_t(scores.size()-1);
+                while(scores[threshold]<remaining) remaining-=scores[threshold--];
             }
-            const auto admitted=totals.requested-totals.denied;
-            // Pin all winners before replacing any slot. Repeated votes cannot
-            // evict another winner or cause a second write to the same address.
-            std::array<bool,Capacity> pinned{};
-            for(uint32_t r=0;r<admitted;++r) {
-                const auto s=chunks[demand[r].chunk].slot[lod];
-                if(s!=missing) {
+
+            // Input order breaks score ties by lower physical chunk index.
+            // Compact cold winners in place and pin all admitted warm owners.
+            std::array<bool,maxChunks> pinned{};
+            uint32_t cold=0;
+            for(uint32_t r=0;r<totals.requested;++r) {
+                const auto vote=demand[r];
+                if(vote.score<threshold) continue;
+                if(vote.score==threshold) {
+                    if(!remaining) continue;
+                    --remaining;
+                }
+                const auto s=chunks[vote.chunk].slot[lod];
+                if(s==missing) demand[cold++]=vote;
+                else {
                     pinned[s]=true;
                     owners[s].lastVisible=frame;
                 }
             }
-            for(uint32_t r=0;r<admitted;++r) {
+
+            // Rank victims once, in O(capacity log capacity) worst case.
+            // Free slots precede older owners. Equal ages evict lower slots.
+            std::array<uint32_t,maxChunks> victims;
+            uint32_t count=0;
+            if(cold) {
+                for(uint32_t s=0;s<capacity && count<cold;++s)
+                    if(!owners[s].identity) victims[count++]=s;
+                if(count<cold) {
+                    const auto first=count;
+                    for(uint32_t s=0;s<capacity;++s)
+                        if(owners[s].identity && !pinned[s]) victims[count++]=s;
+                    // Every cold winner has one unpinned slot by construction.
+                    std::partial_sort(victims.begin()+first,victims.begin()+cold,victims.begin()+count,
+                        [&](uint32_t a,uint32_t b) {
+                            const auto ageA=frame-owners[a].lastVisible;
+                            const auto ageB=frame-owners[b].lastVisible;
+                            return ageA!=ageB ? ageA>ageB : a<b;
+                        });
+                }
+            }
+            for(uint32_t r=0;r<cold;++r) {
                 const auto i=demand[r].chunk;
                 auto& c=chunks[i];
-                if(c.slot[lod]!=missing) continue;
-                uint32_t victim=missing;
-                for(uint32_t s=0;s<Capacity;++s) {
-                    if(pinned[s]) continue;
-                    if(!owners[s].identity) { victim=s; break; }
-                    if(victim==missing || frame-owners[s].lastVisible>frame-owners[victim].lastVisible)
-                        victim=s;
-                }
+                const auto victim=victims[r];
                 auto& owner=owners[victim];
                 if(owner.identity) {
                     chunks[owner.chunk].slot[lod]=missing;
                     ++totals.evicted;
                 }
                 owner={i,c.identity,frame};
-                pinned[victim]=true;
                 c.slot[lod]=victim;
                 c.dirty|=dirtyBit;
             }
@@ -101,15 +131,26 @@ class GrassPools {
             }
         }
     };
-    Pool<Slots[0]> near_;
-    Pool<Slots[1]> middle_;
-    Pool<Slots[2]> far_;
+    std::array<Pool,3> pools_;
     std::array<PoolStats,3> stats_{};
 public:
+    GrassPools() { configure({Slots[0],Slots[1],Slots[2]}); }
+
+    // Initialize with the exact GPU partition capacities before the first
+    // plan. Reconfiguration discards all addresses from the previous layout.
+    void configure(const std::array<uint32_t,3>& capacities) {
+        for(auto capacity:capacities)
+            if(!capacity || capacity>maxChunks)
+                throw std::invalid_argument("Grass geometry requires 1 to 4096 slots per LOD");
+        for(uint32_t lod=0;lod<3;++lod)
+            pools_[lod].owners.assign(capacities[lod],Owner{});
+        stats_={};
+    }
     void plan(std::vector<Chunk>& chunks,const uint32_t* feedback,uint32_t frame) {
-        near_.plan(chunks,feedback,frame,0,stats_[0]);
-        middle_.plan(chunks,feedback,frame,1,stats_[1]);
-        far_.plan(chunks,feedback,frame,2,stats_[2]);
+        if(chunks.size()>maxChunks)
+            throw std::invalid_argument("Grass geometry supports at most 4096 instance chunks");
+        for(uint32_t lod=0;lod<3;++lod)
+            pools_[lod].plan(chunks,feedback,frame,lod,stats_[lod]);
     }
     const std::array<PoolStats,3>& stats() const noexcept { return stats_; }
 };

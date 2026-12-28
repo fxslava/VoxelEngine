@@ -45,6 +45,7 @@ def report(root):
     emit('\n## Repeatability')
     table('Route|Control|Candidate|Active P50|Route P50|FPS')
     for test,base,case in [('Repeat','RepeatBase','Height'),('Repeat','RepeatBase','Still'),
+                           ('FlyRepeat','FlyBase','Flight'),
                            ('Tearing','Present','Height'),('Tearing','Present','Still')]:
         if (test,case) not in runs:
             continue

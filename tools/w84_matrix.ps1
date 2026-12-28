@@ -70,6 +70,8 @@ foreach($step in $Phase) {
             & $bench @id -Side FixedFilter -Cases Entrance -Options @{W6_FILTER=1}
         }
         Pacing {
+            & $bench @id -Side FlyBase -Cases Flight
+            & $bench @id -Side FlyRepeat -Cases Flight -Options $opt
             & $bench @id -Side Present -Cases Height,Still -Options $opt
             $tearing=$opt.Clone()
             $tearing.TEARING=1

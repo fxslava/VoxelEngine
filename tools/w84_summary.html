@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ISOLITH · Wave 8.4</title>
+<style>
+*{box-sizing:border-box}body{margin:3vw auto;max-width:1450px;padding:0 3vw;background:#091319;color:#f0f3f3;font:15px/1.5 system-ui}header{color:#8edfc7;letter-spacing:.17em;font-weight:650}h1{font-size:clamp(28px,4vw,47px);letter-spacing:-.04em;margin:.3em 0}a{color:#a7dcfe}nav{display:flex;flex-wrap:wrap;gap:20px;margin:18px 0}small,p{color:#b4c6ce}section{padding:18px 22px;background:#10212b;border:1px solid #263d48;border-radius:10px;margin:22px 0;overflow:auto}h2{font-size:20px;letter-spacing:-.02em}select,button{background:#10212b;color:#e3faff;border:1px solid #598091;border-radius:5px;font:inherit;padding:5px 10px;margin:4px 10px 4px 0}button{cursor:pointer}table{border-collapse:collapse;font:14px/1.5 system-ui;font-variant-numeric:tabular-nums;width:100%;white-space:nowrap}td,th{padding:7px 10px;text-align:right;border-bottom:1px solid #26404e}th{color:#9cc0cf}td:first-child,th:first-child{text-align:left}tbody tr:hover{background:#214354}.bar{background:linear-gradient(to right,#24625d var(--p),transparent 0)}.warm{color:#ffcb78}b{color:#9eead8}#detail{scroll-margin:20px}summary{cursor:pointer;color:#a7dcfe}
+</style>
+<header>ISOLITH &nbsp; / &nbsp; WAVE 8.4 &nbsp; / &nbsp; DEVELOPMENT</header>
+<h1>Terrain rendering on Intel UHD 630</h1>
+<p>Native DX12 · 1280 × 720 · 24-byte FP32 terrain · 512 MiB reference mesh budget · Canyon and MountainCaves revision 288</p>
+<nav><a href="Timeline.html">Critical paths ↗</a><a href="gallery.html">Visual comparisons ↗</a><a href="routes.csv">Route metrics</a><a href="comparison.csv">Before / after</a><a href="passes.csv">Pass data</a><a href="Census/Height/resources.csv">Resource inventory</a></nav>
+<section>
+<h2>Frame cadence</h2>
+<label>Profile <select id="profile"><option>Integrated</option><option>Cinematic</option></select></label>
+<label>Route <select id="route"></select></label><label><input id="diagnostics" type="checkbox"> Include diagnostic traces</label>
+<p>Click a run to inspect its passes. All times are milliseconds after 32 warmup frames. The amber mark indicates median frame time above 33.33 ms. Diagnostic runs can include blocking readbacks.</p>
+<table><thead><tr><th>Run</th><th>Route</th><th>Frames</th><th>CPU P50</th><th>P95</th><th>Max</th><th>Graphics P50</th><th>Compute P50</th><th>Frame P50</th><th>P95</th><th>Max</th><th>FPS</th></tr></thead><tbody id="matrix"></tbody></table>
+<p>Frame time measures consecutive graphics completions. FPS uses the mean interval. CPU includes waits. Graphics and compute queue spans can overlap. Elapsed timestamps include preemption. The first Cinematic Height run experienced external GPU contention. See CineControl for the repeat.</p></section>
+<section id="detail"><h2 id="selected"></h2>
+<label>Compare with <select id="compare"></select></label>
+<label>Lane <select id="lane"><option>Graphics</option><option>Compute</option><option>Main</option><option>Brush</option><option>GPU Brush</option><option>GPU Sampler</option></select></label>
+<p id="context"></p>
+<table><thead><tr><th>Exclusive operation</th><th>Active</th><th>P50</th><th>P95</th><th>Max</th><th>Mean</th><th>Reference mean</th><th>Critical ms/frame</th><th>Half-cost saving*</th></tr></thead><tbody id="costs"></tbody></table>
+<p>*Modeled savings with measured queue order and positive scheduling lags fixed. Critical contribution counts one longest path. Inactive frames receive zero cost. A missing comparison operation is blank.</p>
+</section>
+<script>
+const [runs,passes]=/*DATA*/;
+const el=id=>document.getElementById(id), key=r=>r.side+'-'+r.route;
+const fmt=n=>n==null||n===''?'—':Number(n).toFixed(2);
+let selected;
+function list(){
+ const available=runs.filter(r=>r.profile===el('profile').value&&(el('route').value==='All'||r.route===el('route').value)&&(el('diagnostics').checked||(!r.capture&&r.trace==='time'))).sort((a,b)=>a.route.localeCompare(b.route)||a.side.localeCompare(b.side));
+ el('matrix').innerHTML=available.map((r,i)=>'<tr><td><button data-index="'+i+'">'+r.side+'</button></td><td>'+r.route+'</td><td>'+r.frames+'</td>'+['cpu_ms_p50','cpu_ms_p95','cpu_ms_max','graphics_ms_p50','compute_ms_p50','completion_interval_ms_p50','completion_interval_ms_p95','completion_interval_ms_max','fps'].map(k=>'<td class="'+(k==='completion_interval_ms_p50'&&r[k]>33.333?'warm':'')+'">'+fmt(r[k])+'</td>').join('')+'</tr>').join('');
+ el('matrix').querySelectorAll('button').forEach(b=>b.onclick=()=>{show(available[+b.dataset.index]);el('detail').scrollIntoView()});
+ el('detail').hidden=!available.length;
+ if(available.length)show(available.find(r=>r.side.endsWith('Final')&&r.route==='Height')||available[0]);
+}
+function show(r){
+ selected=r;
+ const options=runs.filter(x=>x.route===r.route&&x.profile===r.profile&&x!==r);
+ el('compare').replaceChildren(...options.map(x=>new Option(x.side,key(x))));
+ const ref=options.find(x=>x.side.endsWith('Control'))||options.find(x=>x.side.endsWith('Base'));
+ if(ref)el('compare').value=key(ref);
+ el('selected').textContent=r.side+' / '+r.route;
+ el('context').innerHTML='Median graphics ring wait <b>'+fmt(r['Graphics ring wait ms_p50'])+' ms</b> · Compute overlap with preceding graphics <b>'+fmt(r.compute_prev_graphics_overlap_ms_p50)+' ms</b> · <a href="paths/'+key(r)+'.frames.csv">Frame counters</a> · <a href="'+r.side+'/'+r.route+'/run.json">Run settings</a>';
+ render();
+}
+function render(){
+ const rowset=k=>passes.filter(p=>p.key===k&&p.lane===el('lane').value);
+ const ref=new Map(rowset(el('compare').value).map(p=>[p.operation,p.mean_ms]));
+ const data=rowset(key(selected)), max=Math.max(.001,...data.map(p=>+p.critical_ms));
+ el('costs').innerHTML=data.map(p=>'<tr><td>'+p.operation+'</td><td>'+p.active+'</td>'+[p.p50_ms,p.p95_ms,p.max_ms,p.mean_ms,ref.get(p.operation)].map(n=>'<td>'+fmt(n)+'</td>').join('')+'<td class="bar" style="--p:'+100*p.critical_ms/max+'%">'+fmt(p.critical_ms)+'</td><td>'+fmt(p.half_cost_delta_ms)+'</td></tr>').join('');
+}
+el('route').replaceChildren(...['All',...new Set(runs.map(r=>r.route))].map(x=>new Option(x,x)));
+for(const name of ['profile','route','diagnostics'])el(name).onchange=list;
+for(const name of ['lane','compare'])el(name).onchange=render;
+list();
+</script></html>

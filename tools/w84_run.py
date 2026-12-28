@@ -72,7 +72,9 @@ def run(folder, key, profile, trace, shots, options):
            '--no-splash','--profile-dump',folder/'profile.csv','--headless-size',1280,720,
            '--exit-after-frame',n,'--headless-camera',*pose[:3],'--headless-pitch',pose[3],'--headless-pivot',pose[4],*flags]
     if shots:
-        if not script:
+        # A terrain script owns editor actions until its last event. Let the
+        # built-in screenshot hooks run without interrupting sculpt replay.
+        if not script and not flags:
             script=[dict(op='capture',atFrame=i,label=str(i)) for i in (85,86,87)]
         cmd+=['--capture-dir',folder]
         env['ISOLITH_DEPTH_CAPTURE']='1'

@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import struct
+import subprocess
 from time import perf_counter
 import zlib
 
@@ -238,9 +239,37 @@ def rasterize(elevation, weight, lod):
     return (keys, support, heights, pixels), metrics
 
 
-def convert(inputs, output, default_lod=2, reference=False):
+# Earlier scene generation ignored these two files. Never pick up arbitrary
+# private journals from a user's primary checkout.
+FROZEN = {
+    "assets/scenes/voxelized.layers/8858e30c6cac9cf4.voxel":
+        "f4a04dc98e164901bd376e32a2a089669ce7d2b0251d3dc119ef0a063e670af2",
+    "assets/scenes/voxelized_rebake.layers/f25a41e7ad47d3b5.voxel":
+        "80a7fa70c0bd01f91252feaccf360fe74371967afe28477070f673e60179661f",
+}
+
+
+def frozen_layer(root, key, world):
+    if key not in FROZEN:
+        raise ValueError(f"Unmapped frozen layer {key}")
+    path = (root / key).resolve(strict=True)
+    if not path.is_relative_to(root) or digest(path) != FROZEN[key]:
+        raise ValueError(f"Expected original frozen layer {key} with SHA256 {FROZEN[key]}")
+    with path.open("rb") as source:
+        header = struct.unpack("<4sI4xQ36x3I", source.read(68))
+    if header != (b"VXLR", 1, int(path.stem, 16), world["gridX"], world["gridY"], world["gridZ"]):
+        raise ValueError(f"Incompatible frozen layer {key}")
+    return dict(source=str(path), sha256=FROZEN[key], bytes=path.stat().st_size)
+
+
+def convert(inputs, output, default_lod=2, reference=False, local_root=None):
     started = perf_counter()
     assets = inputs["assets"]
+    if local_root is None:
+        worktrees = subprocess.check_output(["git", "worktree", "list", "--porcelain"])
+        local_root = Path(worktrees.decode().splitlines()[0].removeprefix("worktree "))
+    local_root = local_root.resolve(strict=True)
+    dependencies = {}
     if default_lod not in (2, 3):
         raise ValueError("Expected mask LOD 2 or 3")
     output.mkdir(parents=True, exist_ok=False)
@@ -299,13 +328,19 @@ def convert(inputs, output, default_lod=2, reference=False):
         missing = [f"{stem}.layers/{e['uuid']}.voxel" for e in scene["entities"]
                    if e.get("voxelLayer", {}).get("source") == 1
                    and f"{stem}.layers/{e['uuid']}.voxel" not in assets]
+        for layer in missing:
+            dependencies[layer] = frozen_layer(local_root, layer, world)
+            sidecars.append(layer)
         if mountain:
             sidecars.extend([HEIGHT, COLOR, "assets/Mountain_Norm.png", "assets/scenes/Mountain.w6f"])
         elif key == "assets/scenes/Canyon.scene":
             sidecars.append("assets/heightmaps/Canyon.r32")
         manifest["scenes"][key] = dict(inputSha256=digest(path), outputSha256=digest(target),
                                        dataset=name, originalFieldsPreserved=True,
-                                       sidecars=sorted(set(sidecars)), missingInSource=missing)
+                                       sidecars=sorted(set(sidecars)), localDependencies=missing)
+    manifest["localDependencies"] = dependencies
+    (output / "local-assets.tsv").write_bytes(
+        "".join(f"{key}\t{v['source']}\n" for key, v in dependencies.items()).encode("utf-8"))
     manifest["seconds"] = perf_counter() - started
     (output / "migration.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     print(len(sources), "scenes in", manifest["seconds"], "seconds")
@@ -317,5 +352,6 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True, help="New destination folder")
     parser.add_argument("--default-lod", type=int, choices=(2, 3), default=2)
     parser.add_argument("--reference", action="store_true", help="Also write uncompressed RGBA8 oracles")
+    parser.add_argument("--local-root", type=Path, help="Root containing pinned legacy assets (default primary checkout)")
     args = parser.parse_args()
-    convert(json.loads(args.inputs.read_text()), args.output, args.default_lod, args.reference)
+    convert(json.loads(args.inputs.read_text()), args.output, args.default_lod, args.reference, args.local_root)

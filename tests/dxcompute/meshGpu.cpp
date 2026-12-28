@@ -57,6 +57,7 @@ struct Sample {
 struct VertexView {
     const unsigned char* bytes;
     unsigned stride;
+    VertexView from(size_t i) const { return {bytes + i * stride, stride}; }
     Sample operator[](size_t i) const {
         const auto* src = bytes + i * stride;
         Sample v{};
@@ -88,19 +89,34 @@ struct VertexView {
 };
 
 // Keep only the attributes consumed by G-buffer, probes and shadows. Compare
-// all emitted body, transient face and copied vertices in these three frames.
+// all drawn body, transient face and copied vertices in these three frames.
+// Walk the indirect stream because stable allocation may leave holes.
 struct Reference {
     std::vector<Sample> frames[3];
     float maxError = 0;
-    void compare(unsigned frame, VertexView view, unsigned count) {
+    void compare(unsigned frame, VertexView view, const D3D12_DRAW_ARGUMENTS* draws,
+                 unsigned pages, unsigned capacity, unsigned visible) {
         auto& ref = frames[frame];
+        std::vector<bool> used(capacity);
+        std::vector<Sample> samples;
+        for (unsigned p = 0; p < pages; ++p) {
+            const auto first = draws[p].StartVertexLocation;
+            const auto count = draws[p].VertexCountPerInstance;
+            require(count <= capacity && first <= capacity - count, "draw exceeds pool");
+            for (unsigned j = first; j < first + count; ++j) {
+                require(!used[j], "overlapping page draws");
+                used[j] = true;
+                samples.push_back(view[j]);
+            }
+        }
+        require(samples.size() == visible, "visible count differs");
         if (view.stride == 60) {
-            for (unsigned i = 0; i < count; ++i) ref.push_back(view[i]);
+            ref.swap(samples);
             return;
         }
-        require(ref.size() == count, "compact vertex count differs");
-        for (unsigned i = 0; i < count; ++i) {
-            auto v = view[i];
+        require(ref.size() == samples.size(), "compact vertex count differs");
+        for (size_t i = 0; i < samples.size(); ++i) {
+            const auto& v = samples[i];
             require(!std::memcmp(&v.position, &ref[i].position, 12), "position bits changed");
             require(v.projection == ref[i].projection, "GI projection changed");
             const auto& a = ref[i].normal;
@@ -267,8 +283,9 @@ void run(ID3D12Device* device, unsigned stride, Reference& ref) {
 
     check(cases->Map(0, nullptr, &data));
     VertexView first{static_cast<const unsigned char*>(data) + commandBytes, stride};
+    ref.compare(0, first, static_cast<const D3D12_DRAW_ARGUMENTS*>(data),
+                slots, capacity, mesh.stats(0).visibleVertices);
     compareCases(data, first);
-    ref.compare(0, first, mesh.stats(0).emittedVertices);
     cases->Unmap(0, &empty);
 
     for (unsigned frame = 0; frame < 3; ++frame) {
@@ -283,7 +300,7 @@ void run(ID3D12Device* device, unsigned stride, Reference& ref) {
     check(caps->Map(0, nullptr, &data));
     auto* capped = static_cast<D3D12_DRAW_ARGUMENTS*>(data);
     VertexView faces{static_cast<const unsigned char*>(data) + commandBytes, stride};
-    ref.compare(1, faces, mesh.stats(1).emittedVertices);
+    ref.compare(1, faces, capped, 4, capacity, mesh.stats(1).visibleVertices);
     require(capped[2].VertexCountPerInstance == 24, "partial face MC count");
     require(capped[3].VertexCountPerInstance == 36864, "solid cap count");
     unsigned faceCounts[6]{};
@@ -301,20 +318,23 @@ void run(ID3D12Device* device, unsigned stride, Reference& ref) {
     check(result->Map(0, nullptr, &data));
     auto* args = static_cast<D3D12_DRAW_ARGUMENTS*>(data);
     VertexView v{static_cast<const unsigned char*>(data) + commandBytes, stride};
-    ref.compare(2, v, mesh.stats(2).emittedVertices);
+    ref.compare(2, v, args, 4, capacity, mesh.stats(2).visibleVertices);
     unsigned offset = 0, i = 0;
     for (unsigned n : {6u, 24u, 6144u}) {
         const auto& draw = args[i++];
-        require(draw.StartVertexLocation == offset && draw.VertexCountPerInstance == n &&
+        require((mesh.allocator() || draw.StartVertexLocation == offset) && draw.VertexCountPerInstance == n &&
                 draw.InstanceCount == 1 && draw.StartInstanceLocation == 0, "indirect slice mismatch");
         offset += n;
     }
-    require(std::abs(v[0].position.x - 128.f / 255.f) < 1e-5f && v[0].position.y == 0 &&
-            v[0].position.z == 0, "case 1 interpolation");
-    require(v[3].position.x >= 31 && v[3].position.y >= 31 && v[3].position.z >= 31, "halo missing");
-    for (i = 6; i < 30; ++i) require(v[i].position.x < 0, "slot reused stale mesh");
-    for (i = 30; i < offset; ++i)
-        require(v[i].position.y == 16 && std::abs(v[i].normal.y) > 0.99f, "plane geometry");
+    const auto body = v.from(args[0].StartVertexLocation);
+    require(std::abs(body[0].position.x - 128.f / 255.f) < 1e-5f && body[0].position.y == 0 &&
+            body[0].position.z == 0, "case 1 interpolation");
+    require(body[3].position.x >= 31 && body[3].position.y >= 31 && body[3].position.z >= 31, "halo missing");
+    const auto movedBody = v.from(args[1].StartVertexLocation);
+    for (i = 0; i < 24; ++i) require(movedBody[i].position.x < 0, "slot reused stale mesh");
+    const auto plane = v.from(args[2].StartVertexLocation);
+    for (i = 0; i < 6144; ++i)
+        require(plane[i].position.y == 16 && std::abs(plane[i].normal.y) > 0.99f, "plane geometry");
     result->Unmap(0, &empty);
 
     // Exercise both halves of delayed feedback in one submission. Use real
@@ -367,18 +387,26 @@ void run(ID3D12Device* device, unsigned stride, Reference& ref) {
                 "pressure preflight counters");
         auto* raw = static_cast<const unsigned char*>(data) + index * snapshot;
         const auto* draw = reinterpret_cast<const D3D12_DRAW_ARGUMENTS*>(raw);
-        unsigned visible = 0, drawCount = 0;
+        unsigned visible = 0, drawCount = 0, firstDraw = 0;
+        bool used[limit]{};
+        const auto bound = tiny.allocator() ? limit : emitted;
         for (auto n : draws) {
             require(draw->VertexCountPerInstance == n && draw->InstanceCount == 1 &&
-                    !draw->StartInstanceLocation && n <= emitted && draw->StartVertexLocation <= emitted - n &&
-                    (!n || draw->StartVertexLocation >= visible), "pressure indirect coverage");
+                    !draw->StartInstanceLocation && n <= bound && draw->StartVertexLocation <= bound - n &&
+                    (tiny.allocator() || !n || draw->StartVertexLocation >= visible), "pressure indirect coverage");
+            if (n && !drawCount) firstDraw = draw->StartVertexLocation;
+            for (unsigned j = 0; j < n; ++j) {
+                const auto slot = draw->StartVertexLocation + j;
+                require(!used[slot], "pressure draw overlap");
+                used[slot] = true;
+            }
             visible += n;
             if (n) ++drawCount;
             ++draw;
         }
         require(stats.visibleVertices == visible && stats.visiblePages == drawCount &&
                 stats.activePages == draws.size(), "pressure draw counters");
-        return VertexView{raw + argsBytes, stride};
+        return VertexView{raw + argsBytes, stride}.from(firstDraw);
     };
     constexpr unsigned childFlags = 1 | (Page::Available << 1);
     Page child{0,0,0,0,0,childFlags}, parent{0,0,0,1,1,Page::Cover};

@@ -11,6 +11,22 @@ float distributionRandom(uint id, uint salt) {
     return float(distributionMix(id ^ salt) >> 8) * (1.0 / 16777216.0);
 }
 
+float distributionHeight(float2 xz,out float3 N) {
+    const float invPitch=4096.0/2000.0;
+    float2 q=clamp((xz+1000)*invPitch,0,4096);
+    uint2 baseCell=min(uint2(q),4095u);
+    float2 f=q-float2(baseCell);
+    uint address=4u*(baseCell.x+4097u*baseCell.y);
+    float2 north=asfloat(heights.Load2(address));
+    float2 south=asfloat(heights.Load2(address+4097u*4u));
+    float2 lineHeights=lerp(north,south,f.y);
+    float y=lerp(lineHeights.x,lineHeights.y,f.x);
+    float dhx=lineHeights.y-lineHeights.x;
+    float dhz=lerp(south.x-north.x,south.y-north.y,f.x);
+    N=normalize(float3(-dhx*invPitch,1,-dhz*invPitch));
+    return y;
+}
+
 Instance distributionSeed(int2 chunkKey, uint lane) {
     int2 cell=chunkKey*16 + int2(lane&15u,lane>>4);
     Instance root=(Instance)0;
@@ -21,18 +37,8 @@ Instance distributionSeed(int2 chunkKey, uint lane) {
                          distributionRandom(root.id,0x91c76083u));
     root.pos.xz=(float2(cell)+.06 + .88*jitter)*spacing;
 
-    const float invPitch=4096.0/2000.0;
-    float2 q=clamp((root.pos.xz+1000)*invPitch,0,4096);
-    uint2 baseCell=min(uint2(q),4095u);
-    float2 f=q-float2(baseCell);
-    uint address=4u*(baseCell.x+4097u*baseCell.y);
-    float2 north=asfloat(heights.Load2(address));
-    float2 south=asfloat(heights.Load2(address+4097u*4u));
-    float2 lineHeights=lerp(north,south,f.y);
-    root.pos.y=lerp(lineHeights.x,lineHeights.y,f.x);
-    float dhx=lineHeights.y-lineHeights.x;
-    float dhz=lerp(south.x-north.x,south.y-north.y,f.x);
-    float3 N=normalize(float3(-dhx*invPitch,1,-dhz*invPitch));
+    float3 N;
+    root.pos.y=distributionHeight(root.pos.xz,N);
     // Shortest arc from +Y, then compose a local yaw. Quaternion order xyzw.
     float4 tilt=normalize(float4(N.z,0,-N.x,1+N.y));
     float s,c;
@@ -42,30 +48,98 @@ Instance distributionSeed(int2 chunkKey, uint lane) {
     return root;
 }
 
-// Refine vertical placement against the currently drawn terrain. A local
-// tangent-plane intersection avoids changing XZ or snapping to pixel centers.
-// Ignore unrelated hits across silhouettes and missing terrain.
-bool distributionSurface(inout Instance root, out bool inView) {
-    float4 clip=mul(float4(root.pos,1),vp);
-    inView=clip.w>0 && all(abs(clip.xy)<clip.w) && clip.z>=0 && clip.z<=clip.w;
-    if(!inView) return false;
+bool distributionPixel(float3 pos,out int2 pixel) {
+    float4 h=mul(float4(pos,1),vp);
+    pixel=0;
+    if(h.w<=0 || any(abs(h.xy)>=h.w) || h.z<0 || h.z>h.w) return false;
     int2 size=int2(width,height);
-    int2 pixel=min(int2((.5+float2(.5,-.5)*clip.xy/clip.w)*size),size-1);
-    float4 p=worldTex.Load(int3(pixel,0));
-    if(p.w<1.5 || any(abs(p.xz-root.pos.xz)>1.0) || abs(p.y-root.pos.y)>1.0) return false;
+    pixel=min(int2((.5+float2(.5,-.5)*h.xy/h.w)*size),size-1);
+    return true;
+}
+
+// Intersect a world vertical with a local triangle in the actual GBuffer.
+// No extrapolation across sky, unrelated geometry or a depth discontinuity.
+bool distributionPlane(int2 pixel,float3 p,float2 xz,out float y) {
+    int2 size=int2(width,height);
     float4 a=worldTex.Load(int3(pixel+int2(pixel.x+1<size.x?1:-1,0),0));
     float4 b=worldTex.Load(int3(pixel+int2(0,pixel.y+1<size.y?1:-1),0));
-    float3 u=a.xyz-p.xyz, v=b.xyz-p.xyz;
+    float3 u=a.xyz-p, v=b.xyz-p;
     float3 n=cross(u,v);
-    float y=p.y;
-    if(a.w>1.5 && b.w>1.5 && max(dot(u,u),dot(v,v))<.25 && abs(n.y)>1e-10) {
-        float dy=dot(n.xz,p.xz-root.pos.xz)/n.y;
-        if(abs(dy)>.5) return false;
-        y+=dy;
-    } else if(any(abs(p.xz-root.pos.xz)>.12)) return false;
-    root.pos.y=y;
-    root.tint=albedoTex.Load(int3(pixel,0)).rgb;
-    return true;
+    y=p.y;
+    if(a.w<1.5 || b.w<1.5 || max(dot(u,u),dot(v,v))>.25 || abs(n.y)<1e-10)
+        return all(abs(p.xz-xz)<.045);
+    y+=dot(n.xz,p.xz-xz)/n.y;
+    return abs(y-p.y)<.5;
+}
+
+// Refine from the immutable world anchor, never from last frame's corrected Y.
+// An oblique camera may project an excavated surface well away from its old
+// pixel. Probe the projected vertical interval on misses only.
+bool distributionSurface(inout Instance root,bool dirty,out bool inView,out bool fringe) {
+    inView=false;
+    fringe=false;
+    float limit=realMask ? max(.1,tolerance+.15) : 1.0;
+    float4 h=mul(float4(root.pos,1),vp);
+    float4 radius=1.15*sqrt(vp[0]*vp[0]+vp[1]*vp[1]+vp[2]*vp[2]);
+    fringe=h.w+radius.w>0 && all(abs(h.xy)<=h.w+radius.w+radius.xy);
+    if(!fringe && any(abs(h.xy)>h.w+2*limit*(abs(vp[1].xy)+abs(vp[1].w)))) return false;
+    float3 anchor=root.pos;
+    if(!dirty) {
+        float3 unused;
+        anchor.y=distributionHeight(anchor.xz,unused);
+    }
+    int2 pixel;
+    inView=distributionPixel(anchor,pixel);
+    // Keep roots just outside the image. Visible blade tips may project
+    // inside even when a patch center is below the lower screen edge.
+    // Re-evaluate the mask in that fringe as pending pages become resident.
+    if(!inView) return false;
+    root.pos.y=anchor.y;
+    [loop] for(int probeIndex=0;probeIndex<7;++probeIndex) {
+        float3 probe=anchor;
+        if(probeIndex>0) {
+            probe.y+=float((probeIndex+1)/2)*((probeIndex&1)!=0 ? .3 : -.3)*limit;
+            if(!distributionPixel(probe,pixel)) continue;
+        }
+        float4 p=worldTex.Load(int3(pixel,0));
+        if(p.w<1.5 || any(abs(p.xz-anchor.xz)>.65) || abs(p.y-anchor.y)>limit+.25) continue;
+        float y;
+        if(!distributionPlane(pixel,p.xyz,anchor.xz,y) || abs(y-anchor.y)>limit) continue;
+        // Verify the projected solution before accepting a remote plane.
+        if(any(abs(p.xz-anchor.xz)>.09) || abs(y-p.y)>.05) {
+            if(!distributionPixel(float3(anchor.x,y,anchor.z),pixel)) continue;
+            float4 q=worldTex.Load(int3(pixel,0));
+            if(q.w<1.5 || any(abs(q.xz-anchor.xz)>.25) || abs(q.y-y)>.13) continue;
+            if(!distributionPlane(pixel,q.xyz,anchor.xz,y) || abs(y-anchor.y)>limit) continue;
+        }
+        root.pos.y=y;
+        root.tint=albedoTex.Load(int3(pixel,0)).rgb;
+        return true;
+    }
+    return false;
+}
+
+// VS: each blade's vertices share one packed root offset. Intersect the
+// patch tangent first. One coherent world read suffices on planar ground.
+// On changed slopes, solve for the actual vertical hit at this blade's XZ.
+float3 bladeRoot(Instance patchData,float2 xz) {
+    float3 n=rotateGrass(patchData.quat,float3(0,1,0));
+    float dy=-dot(n.xz,xz)/max(n.y,.01);
+    float3 pos=patchData.pos+float3(xz.x,clamp(dy,-.38,.38),xz.y);
+    int2 pixel;
+    if(!distributionPixel(pos,pixel)) return pos;
+    float4 p=worldTex.Load(int3(pixel,0));
+    // Reject the whole blade behind the eye, never stretch it over an
+    // excavation. Column W of this row-vector perspective VP faces forward.
+    float3 reject=eye-4*float3(vp[0].w,vp[1].w,vp[2].w);
+    if(p.w<1.5 || any(abs(p.xz-pos.xz)>.65) || abs(p.y-patchData.pos.y)>.63) return reject;
+    float y=p.y+dot(n.xz,p.xz-pos.xz)/max(n.y,.01);
+    [branch] if(abs(y-pos.y)>.018 || any(abs(p.xz-pos.xz)>.15)) {
+        if(!distributionPlane(pixel,p.xyz,pos.xz,y)) return reject;
+    }
+    if(abs(y-patchData.pos.y)>.38) return reject;
+    pos.y=y;
+    return pos;
 }
 
 // Counters 0..7: resident chunks, regenerated chunks, generated candidates,
@@ -84,15 +158,15 @@ void Distribute(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex) {
     [branch] if(dirty) root=distributionSeed(chunk.key,lane);
     else root=instances[index];
     bool inside=all(abs(root.pos.xz)<1000.0);
-    bool inView=false, matched=false;
-    [branch] if(inside) matched=distributionSurface(root,inView);
+    bool inView=false, matched=false, fringe=false;
+    [branch] if(inside) matched=distributionSurface(root,dirty,inView,fringe);
     if(inView) InterlockedAdd(distributionCounts[0],1);
     if(matched) InterlockedAdd(distributionCounts[1],1);
     // Refresh visible roots even without an edit. Streamed mask pages can
     // arrive at any time and the base material can change independently.
-    [branch] if(dirty || inView) {
+    [branch] if(dirty || inView || fringe) {
         root.weight=0;
-        if(inside && (!inView || matched || realMask==0)) {
+        if(inside && (!inView || matched)) {
             float weight=saturate(sampleMask(root.pos));
             if(realMask==0 || distributionRandom(root.id,0x602c7f1du)<weight)
                 root.weight=weight;

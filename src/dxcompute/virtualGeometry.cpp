@@ -15,6 +15,32 @@ namespace dxcompute {
 using namespace compute::svo;
 namespace {
     constexpr unsigned minMeshMB = 128;
+
+    // At 512 MiB Canyon reached the physical cut during a stroke. A dirty
+    // ancestor can't safely replace a newer visible child at that point.
+    // Leave room for seam growth and both sides of the revision handoff.
+    // The measured 6.5-8k vertices per resident page is only a planning
+    // estimate. GPU preflight remains authoritative for every submission.
+    unsigned planningSlots(unsigned capacity, unsigned slots) {
+        return std::min(slots, capacity / (10u * 1024));
+    }
+
+    void budgetRoots(std::vector<NeededChunk>& roots, unsigned limit) {
+        auto funded = roots;
+        expandNeededAncestors(funded, SVO_MAX_LODS);
+        if (funded.size() <= limit) return;
+        // Fund a complete Vista partition first. The remaining third is
+        // available to the existing spatial-interest and feedback queues.
+        std::array<unsigned, SVO_MAX_LODS> count{};
+        for (const auto& c : funded) ++count[pageKeyLod(c.key)];
+        size_t used = funded.size();
+        unsigned level = 0;
+        while (used > limit * 2 / 3 && level + 1 < SVO_MAX_LODS)
+            used -= count[level++];
+        roots.erase(std::remove_if(roots.begin(), roots.end(), [level](const auto& c) { return pageKeyLod(c.key) <= level; }), roots.end());
+        for (const auto& c : funded)
+            if (pageKeyLod(c.key) == level) roots.push_back(c);
+    }
     Page page(PageKey k, unsigned slot = 0, bool visible = false) {
         return {pageKeyX(k), pageKeyY(k), pageKeyZ(k), pageKeyLod(k), slot, unsigned(visible)};
     }
@@ -292,7 +318,10 @@ void VirtualGeometryManager::refineCoverage(DirectX::XMFLOAT3 eye) {
             gpu.requiredVertices,capacity_,plan_.stats().bound == MatchBound::Supply, gpu.minimumLod != 0};
         adaptive_.update(load);
         if (minimumLod_ && adaptive_.recoverFloor()) --minimumLod_;
-        const auto optional=AdaptiveResidency::headroom(roots_,load,gpu.activePages,minimumLod_);
+        auto admission = load;
+        if (device_->integratedProfile())
+            admission.slots = planningSlots(capacity_, densityCapacity());
+        const auto optional=AdaptiveResidency::headroom(roots_,admission,gpu.activePages,minimumLod_);
         std::vector<Key> hits;
         for (auto id : packet.observations()) {
             const auto l = core::pageIdLod(id), i = core::pageIdChunk(id);
@@ -361,7 +390,7 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
             residency_.dirtyIfChanged(k, source_.revision(page(k)));
     }
     const bool moved = vista_.update(eye.x, eye.y, eye.z);
-    if (moved || published) {
+    if (moved || published || tick_ == firstFrame_) {
         // An unrelated publication must not reset the mesh-pressure
         // floor. Only the camera or a change to its coverage may do so.
         std::vector<NeededChunk> covered;
@@ -379,6 +408,8 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
             covered.begin(), covered.end(), roots_.begin(), roots_.end(),
             [](auto& a, auto& b){ return a.key == b.key; })))
             minimumLod_ = 0;
+        if (device_->integratedProfile() && AdaptiveResidency::enabled())
+            budgetRoots(covered, planningSlots(capacity_, densityCapacity()));
         roots_.swap(covered);
     }
     refineCoverage(eye);
@@ -402,7 +433,7 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
         }
     if (pendingRevision_) residency_.retainForHandoff(visible_,needed,minimumLod_);
     const bool retain = AdaptiveResidency::enabled() && !needed.empty() &&
-        !minimumLod_ && stats_.gpu.requiredVertices < .80f*capacity_;
+        !minimumLod_ && stats_.gpu.requiredVertices < (device_->integratedProfile() ? .65f : .80f)*capacity_;
     VoxelChunkKey tip;
     const auto focus = edits_ && edits_->terrain().previewFocus(tip)
         ? makePageKey(tip.x, tip.y, tip.z, 0) : kInvalidPageKey;

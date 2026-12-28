@@ -99,6 +99,17 @@ def audit(path):
                             shadow_edges=edge_density(vis, select),
                             hard_edges=edge_density(factor("unfiltered"), select),
                             pcf_edges=edge_density(factor("pcf"), select))
+    if path.name == "canyon" and vis.shape == (720, 1280):
+        # Selected on the original near Canyon run. Its unfiltered shadow
+        # test is fully lit over the entire 600 x 360 area, across CSM 0/1.
+        roi = np.s_[220:580, 480:1080]
+        def banding(values):
+            region = values[roi]
+            return dict(mean_loss=mean(1-region), below_98_fraction=mean(region < .98),
+                        horizontal_mae=mean(abs(np.diff(region, axis=1))),
+                        vertical_mae=mean(abs(np.diff(region, axis=0))))
+        result["slope_x480_1080_y220_580"] = dict(visibility=banding(vis),
+            unfiltered=banding(factor("unfiltered")), pcf=banding(factor("pcf")))
     if path.name.startswith("contact"):
         result["contact"] = contact_metrics(vis, geometry)
     lines = re.findall(r"\[LightingStats\] ([0-9eE+ .-]+)", log)

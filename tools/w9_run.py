@@ -17,7 +17,7 @@ def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots
     env.update(APPDATA=str(out/'prefs'), LOCALAPPDATA=str(out/'prefs'),
                ISOLITH_PRESET='9', ISOLITH_QUALITY='2', ISOLITH_CAMERA_LIGHT='1',
                ISOLITH_MASK_MODE=str(mode), ISOLITH_MASK_TOLERANCE=str(tolerance),
-               ISOLITH_FIXED_REPLAY='1')
+               ISOLITH_VSYNC=os.getenv('ISOLITH_VSYNC','0'), ISOLITH_FIXED_REPLAY='1')
     (out/'prefs').mkdir()
     if (runtime/'assets.tsv').exists():
         env['ISOLITH_ASSET_MAP']=str(runtime/'assets.tsv')

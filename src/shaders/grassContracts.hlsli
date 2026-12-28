@@ -1,16 +1,16 @@
 // Wave 10. C++17 and HLSL 5.1. All compute runs on the direct queue.
 // CPU headers under src/renderer/passes/, namespace renderer::grass.
 // GrassZones::plan(float x,float z,float spacing,uint32_t frame) returns
-// std::vector<Chunk> sized 1024, each index is persistent physical slot.
+// std::vector<Chunk> sized chunkCount, each index is persistent physical slot.
 // GrassPools::plan(std::vector<Chunk>&,const uint32_t* feedback,uint32_t frame)
 // updates geometry slots, dirty. feedback is 4 uints per chunk, frame-lagged
 // [identity,visibleCount0,visibleCount1,visibleCount2], nullptr if unavailable.
 // Upload chunks after both. Main handles edit invalidation via zones.invalidate
 // (float minX,float minZ,float maxX,float maxZ). All structs are tightly packed.
 // Dispatch order HiZ -> Distribute -> Visibility -> Generate -> Compact -> draw.
-// Instance stages [numthreads(256,1,1)] one group per chunk dispatch(1024,1,1).
+// Instance stages [numthreads(256,1,1)] one group per chunk dispatch(chunkCount,1,1).
 // Visibility counts over live instances regardless of geometry readiness.
-// Compact appends uint instanceIndex at refs[lod*262144+offset], increments
+// Compact appends uint instanceIndex at refs[lod*patchCount+offset], increments
 // args draw instanceCount at lod*16+4. Main clears bitsets, feedback, args,
 // and binds resources. Indirect triangles (point debug as 2 triangles).
 #ifdef __cplusplus
@@ -38,7 +38,9 @@ cbuffer Grass : register(b0) {
     float patchRadius,tintStrength,tintFalloff,darkness;
     uint3 bladeCount; uint pad1; // 24/8/3, max 30/10/3
     uint3 vertexCount; uint pad2; // per patch = bladeCount * (15,9,3)
-    uint3 vertexBase; uint pad3; // computed from actual counts and Slots
+    uint3 vertexBase; uint pad3; // computed from actual per-LOD slot counts
+    uint patchCount,bitWords; float lod0End,lod1End;
+    float rangeM,thinStart,thinPower,thinFloor;
 };
 struct Chunk { int2 key; uint identity,dirty; uint3 slot; uint reserved; };
 struct Instance { float3 pos; float weight; float4 quat; float3 tint; uint id; };
@@ -50,7 +52,7 @@ ByteAddressBuffer heights : register(t3); // world height float32 [4097][4097] X
 ByteAddressBuffer maskData : register(t4);
 RWStructuredBuffer<Instance> instances : register(u0);
 RWStructuredBuffer<BladeVertex> geometry : register(u1); // independent partitions by LOD
-RWStructuredBuffer<uint> bits : register(u2); // lod*8192+instance/32
+RWStructuredBuffer<uint> bits : register(u2); // lod*bitWords+instance/32
 RWStructuredBuffer<uint> feedback : register(u3);
 RWStructuredBuffer<uint> refs : register(u4);
 RWByteAddressBuffer args : register(u5);

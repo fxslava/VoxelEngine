@@ -27,10 +27,14 @@ class GrassPass {
         U counts[3],pad1;
         U vertices[3],pad2;
         U bases[3],pad3;
+        U patchCount,bitWords; float lod0,lod1;
+        float rangeM,thinStart,thinPower,thinFloor;
     };
-    static_assert(sizeof(Params)==224);
+    static_assert(sizeof(Params)==256);
     Params layout{};
-    U geometryBytes() {
+    U chunkCount=0,votes=0;
+    std::array<U,3> capacities{};
+    U configure() {
         auto option=[](const char* key,float value,float lo,float hi){
             const auto* string=std::getenv(key);
             if(!string || !*string) return value;
@@ -40,6 +44,22 @@ class GrassPass {
                 throw std::invalid_argument(key);
             return number;
         };
+        U maximum=core::graphicsOption("ISOLITH_GRASS_MAX_PATCHES",262144,256,1048576);
+        chunkCount=maximum/256; // full chunks only, never exceed the requested cap
+        layout.patchCount=chunkCount*256;
+        layout.bitWords=layout.patchCount/32;
+        votes=chunkCount*16;
+        zones.configure(chunkCount);
+        const float density=option("ISOLITH_GRASS_DENSITY",1.f/(.24f*.24f),.01f,400.f);
+        layout.spacing=1/std::sqrt(density);
+        layout.rangeM=option("ISOLITH_GRASS_DISTANCE",60,1,1000);
+        layout.lod0=option("ISOLITH_GRASS_LOD0",std::min(14.f,.30f*layout.rangeM),.1f,layout.rangeM);
+        layout.lod1=option("ISOLITH_GRASS_LOD1",std::min(32.f,.65f*layout.rangeM),.2f,layout.rangeM);
+        if(layout.lod0>=layout.lod1 || layout.lod1>layout.rangeM)
+            throw std::invalid_argument("Expected GRASS_LOD0 < LOD1 <= DISTANCE");
+        layout.thinStart=option("ISOLITH_GRASS_THIN_START",layout.rangeM*(28.f/60.f),0,layout.rangeM-.01f);
+        layout.thinPower=option("ISOLITH_GRASS_THIN_POWER",1,.05f,10);
+        layout.thinFloor=option("ISOLITH_GRASS_THIN_FLOOR",0,0,1);
         layout.radius=option("ISOLITH_GRASS_RADIUS",.172f,.03f,.23f);
         layout.tint=option("ISOLITH_GRASS_TINT",.98f,0,1);
         layout.falloff=option("ISOLITH_GRASS_FALLOFF",2.4f,.1f,8);
@@ -52,8 +72,19 @@ class GrassPass {
         for(U l=0;l<3;++l) {
             layout.bases[l]=total;
             layout.vertices[l]=layout.counts[l]*perBlade[l];
-            total+=grass::Slots[l]*256*layout.vertices[l];
+            const U slotBytes=256*layout.vertices[l]*16;
+            const auto key=std::string("ISOLITH_GRASS_POOL_MIB")+std::to_string(l);
+            const float mib=option(key.c_str(),grass::Slots[l]*slotBytes/1048576.f,0,1024);
+            const U slots=U(double(mib)*1048576.0/slotBytes);
+            if(!slots) throw std::invalid_argument(key+" must fit at least one full chunk");
+            capacities[l]=std::min(chunkCount,slots);
+            total+=capacities[l]*256*layout.vertices[l];
         }
+        pools.configure(capacities);
+        LOG_INFO("[Grass] chunks={} patches={} density={} spacing={} LOD ends={}/{}/{} thinning={}/{}/{} "
+                 "slots={}/{}/{} geometryBytes={} source={}",chunkCount,layout.patchCount,density,layout.spacing,
+                 layout.lod0,layout.lod1,layout.rangeM,layout.thinStart,layout.thinPower,layout.thinFloor,
+                 capacities[0],capacities[1],capacities[2],total*16,real?"VVM":"constant");
         return total*16;
     }
     struct Frame {
@@ -76,7 +107,7 @@ class GrassPass {
     Ptr<ID3D12CommandSignature> indirect;
     Ptr<ID3D12PipelineState> cs[6],draw;
     Buffer buffers[8],heights;
-    static constexpr U chunkOffset=32*256, votes=4096*4;
+    static constexpr U chunkOffset=32*256;
     static void check(HRESULT hr) {
         if(FAILED(hr)) throw std::runtime_error("Grass DX12 error "+std::to_string(hr));
     }
@@ -177,12 +208,14 @@ class GrassPass {
         input.read(static_cast<char*>(map(heights)),bytes);
         heights->Unmap(0,nullptr);
         if(!input) throw std::runtime_error("Truncated Mountain.grass.f32");
-        const U sizes[]={262144*48,geometryBytes(),3*8192*4,votes,3*262144*4,48,0,128};
+        const U geometry=configure();
+        const U sizes[]={layout.patchCount*48,geometry,3*layout.bitWords*4,votes,
+                         3*layout.patchCount*4,48,0,128};
         for(U i=0;i<8;++i) if(sizes[i])
             buffers[i]=allocate(sizes[i],D3D12_HEAP_TYPE_DEFAULT,L"Grass persistent storage");
         frames.resize(ctx.device->getSettings().frameCount);
         for(auto& f:frames) {
-            f.upload=allocate(chunkOffset+1024*sizeof(grass::Chunk),D3D12_HEAP_TYPE_UPLOAD,L"Grass plan");
+            f.upload=allocate(chunkOffset+chunkCount*sizeof(grass::Chunk),D3D12_HEAP_TYPE_UPLOAD,L"Grass plan");
             f.readback=allocate(votes+176,D3D12_HEAP_TYPE_READBACK,L"Grass demand");
         }
         if(auto path=std::getenv("ISOLITH_GRASS_TRACE")) {
@@ -191,20 +224,22 @@ class GrassPass {
             for(U i=0;i<32;++i) trace<<",s"<<i;
             trace<<",draw0,draw1,draw2";
             for(U i=0;i<3;++i) trace<<",resident"<<i<<",evicted"<<i<<",denied"<<i;
+            trace<<",capacity0,capacity1,capacity2";
             trace<<'\n';
         }
     }
     void plan(const RenderContext& ctx,Frame& f,const Params& p) {
-        edits.update(ctx,zones,p.eye.x,p.eye.z);
+        edits.update(ctx,zones,p.eye.x,p.eye.z,p.spacing);
         auto chunks=zones.plan(p.eye.x,p.eye.z,p.spacing,p.frame);
         auto* v=f.valid?static_cast<const U*>(map(f.readback,true)):nullptr;
         pools.plan(chunks,v,p.frame);
         if(v) {
             if(trace.is_open()) {
                 trace<<f.number;
-                for(U i=0;i<32;++i) trace<<','<<v[4096+i];
-                for(U i=0;i<3;++i) trace<<','<<v[4096+33+i*4];
+                for(U i=0;i<32;++i) trace<<','<<v[votes/4+i];
+                for(U i=0;i<3;++i) trace<<','<<v[votes/4+33+i*4];
                 for(auto& s:f.pools) trace<<','<<s.resident<<','<<s.evicted<<','<<s.denied;
+                for(U capacity:capacities) trace<<','<<capacity;
                 trace<<'\n';
             }
             f.readback->Unmap(0,nullptr);
@@ -287,7 +322,7 @@ class GrassPass {
             b.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;
             cmd->ResourceBarrier(1,&b);
         };
-        dispatch(0,96);
+        dispatch(0,(3*p.bitWords+255)/256);
         {
             rhi::GraphicsDetail time(cmd,"Grass HiZ");
             U w=p.width,h=p.height;
@@ -297,10 +332,10 @@ class GrassPass {
                 w=(w+1)/2; h=(h+1)/2;
             }
         }
-        {rhi::GraphicsDetail time(cmd,"Grass placement"); dispatch(2,1024);}
-        {rhi::GraphicsDetail time(cmd,"Grass visibility"); dispatch(3,1024);}
-        {rhi::GraphicsDetail time(cmd,"Grass geometry"); dispatch(4,1024);}
-        {rhi::GraphicsDetail time(cmd,"Grass compaction"); dispatch(5,1024);}
+        {rhi::GraphicsDetail time(cmd,"Grass placement"); dispatch(2,chunkCount);}
+        {rhi::GraphicsDetail time(cmd,"Grass visibility"); dispatch(3,chunkCount);}
+        {rhi::GraphicsDetail time(cmd,"Grass geometry"); dispatch(4,chunkCount);}
+        {rhi::GraphicsDetail time(cmd,"Grass compaction"); dispatch(5,chunkCount);}
         const State states[]={vs,vs,ua,copy,vs,indirectState,pixel,copy};
         for(U i=0;i<8;++i) if(states[i]!=ua) transition(i,ua,states[i]);
         cmd->CopyBufferRegion(f.readback.Get(),0,buffers[3].Get(),0,votes);

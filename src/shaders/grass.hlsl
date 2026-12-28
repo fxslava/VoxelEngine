@@ -22,7 +22,7 @@ float3 rotateGrass(float4 q,float3 v) {
 [numthreads(256,1,1)]
 void ResetGrass(uint3 tid:SV_DispatchThreadID) {
     uint i=tid.x;
-    bits[i]=0;
+    if(i<3*bitWords) bits[i]=0;
     if(i<32) stats[i]=0;
     if(i<3) args.Store4(i*16,uint4(displayMode<3?6:vertexCount[i],0,0,0));
 }
@@ -35,7 +35,7 @@ StructuredBuffer<uint> depths : register(t8);
 struct Pixel {float4 p:SV_Position; float3 color:COLOR;};
 
 Pixel GrassVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
-    uint index=visible[drawLod*262144+iid];
+    uint index=visible[drawLod*patchCount+iid];
     Instance r=roots[index];
     Pixel o;
     if(displayMode<3) {

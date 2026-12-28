@@ -86,9 +86,10 @@ void Visibility(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
         InterlockedAdd(grassTotals[0],1);
         float d = distance(plant.pos,eye);
         uint reason = 1;
-        if (d<60) {
+        if (d<rangeM) {
             // Different permutations decorrelate density and LOD selection.
-            float keep = 1-smoothstep(28.f,60.f,d);
+            float fade=saturate(1-smoothstep(thinStart,rangeM,d));
+            float keep=lerp(thinFloor,1,pow(fade,thinPower));
             reason = 4;
             if (grassBayer16((lane*149u+73u)&255u)<keep)
                 reason = grassDepthTest(plant.pos);
@@ -97,9 +98,9 @@ void Visibility(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
             InterlockedAdd(grassTotals[reason],1);
         } else {
             float t = grassBayer16(lane);
-            uint lod = (t<smoothstep(10.f,14.f,d) ? 1u : 0u)
-                     + (t<smoothstep(24.f,32.f,d) ? 1u : 0u);
-            InterlockedOr(bits[lod*8192+(index>>5)],1u<<(index&31));
+            uint lod = (t<smoothstep(lod0End*(5.0/7.0),lod0End,d) ? 1u : 0u)
+                     + (t<smoothstep(max(lod0End,lod1End*.75),lod1End,d) ? 1u : 0u);
+            InterlockedOr(bits[lod*bitWords+(index>>5)],1u<<(index&31));
             InterlockedAdd(grassTotals[5+lod],1);
         }
     }
@@ -122,9 +123,9 @@ void Compact(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     if (lane<24) {
         uint lod = lane>>3;
         uint word = chunk*8+(lane&7);
-        uint mask = bits[lod*8192+word];
+        uint mask = bits[lod*bitWords+word];
         if (debugRoots) {
-            mask = lod==0 ? (mask | bits[8192+word] | bits[16384+word]) : 0;
+            mask = lod==0 ? (mask | bits[bitWords+word] | bits[2*bitWords+word]) : 0;
         } else if (info.slot[lod]==0xffffffffu) {
             mask = 0;
         }
@@ -152,7 +153,7 @@ void Compact(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
         uint mask = grassWords[key];
         if (mask&bit) {
             uint destination = grassPrefixes[key]+countbits(mask&(bit-1));
-            refs[draw*262144+destination] = chunk*256+lane;
+            refs[draw*patchCount+destination] = chunk*256+lane;
         }
     }
 }

@@ -154,4 +154,12 @@ void CSRastLod(uint3 tid : SV_DispatchThreadID)
         packed |= ((tag >= 1u && tag <= 11u) ? tag : 15u) << (lane * 4u);
     }
     RWUintBuffers[chunkId][materialId + tid.y * pitch + tid.x] = packed;
+    // Measure visible geometry before brush/UI overlays. Reuse the optional
+    // LOD readback and its fence without stalling the editor for screenshots.
+    if (tid.x == 0 && tid.y == 0) {
+        uint4 sampleBits = asuint(Textures[vbIdx].Load(int3(width / 2, height / 2, 0)));
+        uint offset = materialId + height * pitch;
+        [unroll] for (uint i = 0; i < 4; ++i)
+            RWUintBuffers[chunkId][offset + i] = sampleBits[i];
+    }
 }

@@ -1,6 +1,7 @@
 #include "core/assetInput.h"
 #include "core/vgTrace.h"
 #include "dxcompute/density.h"
+#include "core/resourceTrace.h"
 #include "dxcompute/dispatchPages.h"
 #include "compute/svo/csgCompiler.h"
 #include "compute/svo/splineUpload.h"
@@ -623,6 +624,7 @@ namespace dxcompute {
             desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             check(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload)), "Density upload");
+            resourceTrace::track(upload.Get(), "Density upload");
             upload->SetName(L"CSG, frozen, VXD and virtual terrain staging");
         }
         D3D12_RANGE noReads{};

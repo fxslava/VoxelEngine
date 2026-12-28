@@ -1,4 +1,5 @@
 #include "rhi/resources/gpuTexture.h"
+#include "core/resourceTrace.h"
 #include <stdexcept>
 
 namespace rhi {
@@ -84,6 +85,7 @@ namespace rhi {
         );
 
         if (SUCCEEDED(hr)) {
+            resourceTrace::track(resource.Get(), "Texture", allocation->GetSize());
             currentState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
             return true;
         }
@@ -133,6 +135,7 @@ namespace rhi {
         );
 
         if (SUCCEEDED(hr)) {
+            resourceTrace::track(resource.Get(), "Texture", allocation->GetSize());
             currentState = initialState;
 
             if (createShared) {

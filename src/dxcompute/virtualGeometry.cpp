@@ -122,6 +122,7 @@ void VirtualGeometryManager::initializeResources(rhi::graphicsDevice& dev) {
         for (auto& f : frames_)
             if (!f.elapsed.create(dev.getAllocator(), 16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST))
                 throw std::runtime_error("Cannot allocate grant feedback");
+            else f.elapsed.setName("Grant feedback");
     }
     LOG_INFO("DX12 geometry limits | mesh ceiling {} MiB | density {} slots", meshLimitMB_, slots);
     allocate(dev, pool_, slots * 33ull * 33 * 33 * 4, "Density with positive halo");
@@ -142,6 +143,7 @@ void VirtualGeometryManager::initializeResources(rhi::graphicsDevice& dev) {
         if ((trace_ || traceDecisions()) && !f.indirectProof.create(dev.getAllocator(), f.commands.getSize(),
                 D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST))
             throw std::runtime_error("Cannot allocate indirect draw trace");
+        if (f.indirectProof.isValid()) f.indirectProof.setName("Indirect proof");
     }
     LOG_INFO("DX12 geometry | {} density slots ({} bytes) | {} vertices per mesh buffer ({} bytes total)",
              slots, pool_.getSize(), capacity_, Frames * vertices_[0].getSize());

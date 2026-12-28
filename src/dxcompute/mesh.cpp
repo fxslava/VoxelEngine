@@ -1,5 +1,6 @@
 #include "core/vgTrace.h"
 #include "dxcompute/mesh.h"
+#include "core/resourceTrace.h"
 #include "dxcompute/dispatchPages.h"
 #include "renderer/vertex.h"
 #include "core/graphicsOptions.h"
@@ -8,6 +9,7 @@
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -49,6 +51,8 @@ ComPtr<ID3D12Resource> buffer(ID3D12Device* device, UINT64 bytes, D3D12_HEAP_TYP
     check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
                                           IID_PPV_ARGS(&resource)), "Mesh buffer allocation");
     resource->SetName(name);
+    if (resourceTrace::path())
+        resourceTrace::track(resource.Get(), std::string(name, name + std::wcslen(name)).c_str());
     return resource;
 }
 

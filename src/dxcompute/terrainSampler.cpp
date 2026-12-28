@@ -1,4 +1,5 @@
 #include "core/vgTrace.h"
+#include "core/resourceTrace.h"
 #include "compute/svo/terrainTiming.h"
 #include "dxcompute/terrainSampler.h"
 #include "dxcompute/workerTimestamps.h"
@@ -72,6 +73,8 @@ namespace {
             d.Flags = D3D12_RESOURCE_FLAG_NONE;
             check(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&d,
                   D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&readback)),"CreateCommittedResource");
+            resourceTrace::track(scratch.Get(), "Terrain sampler");
+            resourceTrace::track(readback.Get(), "Terrain sampler");
         }
 
         bool sample(compute::svo::VoxelChunkKey key, uint8_t* dst, bool terrain) {

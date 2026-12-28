@@ -59,6 +59,7 @@ public:
             auto f=std::make_unique<Frame>();
             if(!f->timestamps.create(device->getAllocator(),64,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST))
                 throw std::runtime_error("Lighting timestamps");
+            f->timestamps.setName("Lighting timestamps");
             frames.push_back(std::move(f));
         }
         auto path=core::getAssetFullPath(L"shaders/caster.hlsl");

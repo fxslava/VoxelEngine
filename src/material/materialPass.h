@@ -63,9 +63,10 @@ class MaterialPass {
     wave6::CudaBatch cuda;
     std::vector<Sample> output;
 #endif
-    void allocate(Buffer& b,U bytes,D3D12_HEAP_TYPE heap,D3D12_RESOURCE_STATES state,bool writable=false){
+    void allocate(const char* label,Buffer& b,U bytes,D3D12_HEAP_TYPE heap,D3D12_RESOURCE_STATES state,bool writable=false){
         if(!b.create(device->getAllocator(),bytes,heap,state,writable?D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS:D3D12_RESOURCE_FLAG_NONE))
             throw std::runtime_error("Wave 6 buffer allocation failed");
+        b.setName(label);
     }
     rhi::bindlessIndex raw(Buffer& b,bool writable=false) {
         auto* registry=device->getRegistry();
@@ -109,10 +110,10 @@ class MaterialPass {
         clear=manager->getComputePSO("W6Clear",{path,L"Clear",L"cs_6_2",{}});
         gather=manager->getComputePSO("W6Gather",{path,L"Gather",L"cs_6_2",{}});
         // Feedback and the hash table keep their shader ABI. Only decoded slots scale.
-        allocate(pool,atlas.decoded.capacity()*1024,local,psRead,true);
+        allocate("Material pool",pool,atlas.decoded.capacity()*1024,local,psRead,true);
         LOG_INFO("[Materials] Decoded atlas {} KiB", atlas.decoded.capacity());
         poolView=raw(pool);poolWrite=raw(pool,true);
-        allocate(table,tableBytes,local,psRead);tableView=raw(table);
+        allocate("Material table",table,tableBytes,local,psRead);tableView=raw(table);
         index.resize(tableBytes/4);
         U count=device->getSettings().frameCount;
 #ifdef VOXEL_DX12_ONLY
@@ -124,14 +125,14 @@ class MaterialPass {
         scratch=capacity*8+feedbackBytes;
         for(U i=0;i<count;++i){
             auto& f=*frames.emplace_back(std::make_unique<Ring>());
-            allocate(f.feedback,feedbackBytes,readback,copyDst);
-            allocate(f.table,tableBytes,upload,D3D12_RESOURCE_STATE_GENERIC_READ);
+            allocate("Material f.feedback",f.feedback,feedbackBytes,readback,copyDst);
+            allocate("Material f.table",f.table,tableBytes,upload,D3D12_RESOURCE_STATE_GENERIC_READ);
 #ifdef VOXEL_DX12_ONLY
-            allocate(f.jobs,batchSize*sizeof(wave6::Job),upload,D3D12_RESOURCE_STATE_GENERIC_READ);
+            allocate("Material f.jobs",f.jobs,batchSize*sizeof(wave6::Job),upload,D3D12_RESOURCE_STATE_GENERIC_READ);
             f.jobView=raw(f.jobs);
-            allocate(f.time,16,readback,copyDst);
+            allocate("Material f.time",f.time,16,readback,copyDst);
 #else
-            allocate(f.staging,batchSize*1024,upload,D3D12_RESOURCE_STATE_GENERIC_READ);
+            allocate("Material f.staging",f.staging,batchSize*1024,upload,D3D12_RESOURCE_STATE_GENERIC_READ);
 #endif
             scratch+=feedbackBytes+tableBytes+f.jobs.getSize()+f.time.getSize()+f.staging.getSize();
         }
@@ -222,12 +223,12 @@ class MaterialPass {
         if(!latent || latent->getSize()!=b.halfCapacity*2){
             f.retired=std::move(latent); f.oldView=latentView;
             latent=std::make_unique<Buffer>();
-            allocate(*latent,b.halfCapacity*2,local,csRead);latentView=raw(*latent);
+            allocate("Material latent",*latent,b.halfCapacity*2,local,csRead);latentView=raw(*latent);
         }
         if(bytes){
             if(f.staging.getSize()<bytes) {
                 scratch-=f.staging.getSize();f.staging.destroy();
-                allocate(f.staging,(bytes+65535u)&~65535u,upload,D3D12_RESOURCE_STATE_GENERIC_READ);
+                allocate("Material f.staging",f.staging,(bytes+65535u)&~65535u,upload,D3D12_RESOURCE_STATE_GENERIC_READ);
                 scratch+=f.staging.getSize();
             }
             auto ptr=static_cast<char*>(f.staging.map());U offset=0;
@@ -279,7 +280,7 @@ class MaterialPass {
             oracle.write(reinterpret_cast<const char*>(&b.halfCapacity),4);
             oracle.write(reinterpret_cast<const char*>(b.jobs),b.count*sizeof(wave6::Job));
             oracle.write(reinterpret_cast<const char*>(b.features),b.halfCapacity*2);
-            allocate(dump,b.count*1024,readback,copyDst);
+            allocate("Material dump",dump,b.count*1024,readback,copyDst);
             barrier(cmd,pool.getNative(),psRead,copySrc);
             for(U i=0;i<b.count;++i)cmd->CopyBufferRegion(dump.getNative(),i*1024,pool.getNative(),b.jobs[i].slot*1024,1024);
             barrier(cmd,pool.getNative(),copySrc,psRead);

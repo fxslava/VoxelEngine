@@ -1,4 +1,5 @@
 #include "rhi/resources/gpuResource.h"
+#include "core/resourceTrace.h"
 #include "rhi/dxHelper.h"
 
 #include <algorithm>
@@ -19,6 +20,7 @@ namespace rhi {
 
     void gpuResource::attach(Microsoft::WRL::ComPtr<ID3D12Resource> externalResource, D3D12_RESOURCE_STATES initialState) {
         resource = externalResource;
+        resourceTrace::track(resource.Get(), "Swap chain");
         allocation.Reset();
         currentState = initialState;
     }
@@ -31,6 +33,7 @@ namespace rhi {
 
     void gpuResource::setName(const std::string& name) {
         resourceName = name;
+        resourceTrace::name(resource.Get(), name);
 
         if (resource) {
             std::wstring wName = core::stringToWstring(name);
@@ -93,6 +96,7 @@ namespace rhi {
             destroy();
             return false;
         }
+        resourceTrace::track(resource.Get(), "Buffer", allocation->GetSize());
         bufferSize = size;
         isShared = createShared;
         currentState = initialState;

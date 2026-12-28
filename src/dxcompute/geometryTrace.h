@@ -56,6 +56,7 @@ public:
         if (!slot.readback.create(allocator, TimeBytes + previous_.size()*sizeof(Slice)*(mirror_ ? 2 : 1),
                 D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST))
             throw std::runtime_error("Cannot allocate geometry trace");
+        slot.readback.setName("Geometry timestamps and slices");
     }
 
     void begin(Slot& slot, unsigned index, ID3D12CommandQueue* queue,

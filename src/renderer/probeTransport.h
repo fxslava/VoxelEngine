@@ -129,18 +129,24 @@ public:
         if(!cells) {
             cells=std::make_unique<Buffer>();
             cells->create(ctx.device,cellBytes,true);
+            cells->data.setName("Probe cells");
         }
         if(!atlas) {
             atlas=std::make_unique<Buffer>();
             atlas->create(ctx.device,bytes,true);
+            atlas->data.setName("Probe atlas");
         }
         if(!f.table.data.isValid()) {
             f.table.create(ctx.device,sizeof(scheduler.table),false);
+            f.table.data.setName("Probe table");
             f.jobs.create(ctx.device,2048*sizeof(ProbeUpdate),false);
+            f.jobs.data.setName("Probe jobs");
             f.counts.create(ctx.device,2048*4,true);
+            f.counts.data.setName("Probe classification");
             if(!f.readback.create(ctx.device->getAllocator(),2048*4,D3D12_HEAP_TYPE_READBACK,
                                   D3D12_RESOURCE_STATE_COPY_DEST))
                 throw std::runtime_error("Probe statistics");
+            f.readback.setName("Probe readback");
         }
         auto inv=DirectX::XMMatrixInverse(nullptr,ctx.viewMatrix);
         DirectX::XMFLOAT3 p,forward;

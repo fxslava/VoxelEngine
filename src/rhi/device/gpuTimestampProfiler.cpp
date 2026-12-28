@@ -1,4 +1,5 @@
 #include "rhi/device/gpuTimestampProfiler.h"
+#include "core/resourceTrace.h"
 
 #include "core/logger.h"
 #include "core/graphicsOptions.h"
@@ -87,6 +88,7 @@ namespace rhi {
             return false;
         }
 
+        resourceTrace::track(m_readback.Get(), "Graphics timestamps");
         if (FAILED(queue->getNativeQueue()->GetTimestampFrequency(&m_gpuFrequency))
             || m_gpuFrequency == 0) {
             LOG_ERROR("[GpuTimestampProfiler] GetTimestampFrequency failed -- this queue "

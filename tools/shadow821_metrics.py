@@ -11,7 +11,7 @@ def mean(data):
     return round(float(data.mean()), 6) if data.size else None
 
 
-def contact_metrics(shadow, normal):
+def contact_metrics(shadow, normal, cosine):
     """Fixed camera ray intersections with the receiver and analytic shadows.
 
     +X sun elevation 45 degrees. Project sphere centers onto Y=220, then
@@ -27,7 +27,13 @@ def contact_metrics(shadow, normal):
     floor = (normal[..., 1] > 250) & (abs(z) < 10) & (abs(x) < 15)
     out = {}
     # Mid-body slices avoid silhouette ambiguity. Distances are in metres.
+    # For the upright cone at (10,1), project the apex to (6,1).
+    # At a given Z its leading shadow edge follows the line tangent
+    # to the circular base, out to the point of tangency.
+    cone_left = 6 + abs(z-1) * np.sqrt(4**2-1.6**2) / 1.6
+    cone_right = 10 - np.sqrt(np.maximum(0, 1.6**2-(z-1)**2))
     for name, left, right, center, half_width in (
+            ("stalagmite", cone_left, cone_right, 1, .25),
             ("wall", -5, -1, 0, 1.6), ("post", 2.55, 5.55, 0, .45),
             ("sphere", -9-np.sqrt(2*np.maximum(4-z*z, 0)), -7, 0, .75),
             ("stone", -2.65-np.sqrt(2*np.maximum(.65**2-(z+5)**2, 0)), -2, -5, .25)):
@@ -43,6 +49,16 @@ def contact_metrics(shadow, normal):
                          unshadowed_row_fraction=mean(~hit[valid]),
                          gap_median_m=round(float(np.median(gaps)), 4) if gaps.size else None,
                          gap_p95_m=round(float(np.percentile(gaps, 95)), 4) if gaps.size else None)
+    # The overhang casts onto X [-10,-2], Z [7,11]. Discard the
+    # periphery and any foreground geometry crossing the platform.
+    core = floor & (abs(z-9) < .95) & (x > -9) & (x < -3)
+    out["overhang"] = dict(pixels=int(core.sum()), light_leak=mean(shadow[core]))
+    if (w, h) == (1280, 720):
+        # The suspended cone is not on the floor. Look at its top section
+        # under the slab. Require sun-facing geometry with a downward normal.
+        roi = np.s_[62:90, 630:720]
+        root = (cosine[roi] > .15) & (normal[roi][..., 1] < 128)
+        out["stalactite_root"] = dict(pixels=int(root.sum()), light_leak=mean(shadow[roi][root]))
     clean = floor & (z < -6.5) & (z > -9) & (abs(x) < 9)
     out["clear_floor"] = dict(pixels=int(clean.sum()), false_shadow=mean(1-shadow[clean]))
     return out
@@ -99,19 +115,27 @@ def audit(path):
                             shadow_edges=edge_density(vis, select),
                             hard_edges=edge_density(factor("unfiltered"), select),
                             pcf_edges=edge_density(factor("pcf"), select))
-    if path.name == "canyon" and vis.shape == (720, 1280):
-        # Selected on the original near Canyon run. Its unfiltered shadow
-        # test is fully lit over the entire 600 x 360 area, across CSM 0/1.
-        roi = np.s_[220:580, 480:1080]
+    # Unfiltered visibility was fully lit over these fixed rectangles
+    # on the original runs. Preserve the same area for the comparisons.
+    slope = {"canyon": (480,1080,220,580), "mountain": (100,900,520,680),
+             "far": (700,1060,350,595)}.get(path.name)
+    if slope and vis.shape == (720, 1280):
+        x0,x1,y0,y1 = slope
+        roi = np.s_[y0:y1, x0:x1]
         def banding(values):
             region = values[roi]
             return dict(mean_loss=mean(1-region), below_98_fraction=mean(region < .98),
                         horizontal_mae=mean(abs(np.diff(region, axis=1))),
                         vertical_mae=mean(abs(np.diff(region, axis=0))))
-        result["slope_x480_1080_y220_580"] = dict(visibility=banding(vis),
+        result[f"slope_x{x0}_{x1}_y{y0}_{y1}"] = dict(visibility=banding(vis),
             unfiltered=banding(factor("unfiltered")), pcf=banding(factor("pcf")))
+    if path.name == "mountain" and vis.shape == (720, 1280):
+        mouth = np.s_[245:335, 480:675]
+        samples = vis[mouth][valid[mouth]]
+        result["cave_entrance"] = dict(pixels=int(samples.size), visibility=mean(samples),
+                                       visible_fraction=mean(samples > 0))
     if path.name.startswith("contact"):
-        result["contact"] = contact_metrics(vis, geometry)
+        result["contact"] = contact_metrics(vis, geometry, cosine)
     lines = re.findall(r"\[LightingStats\] ([0-9eE+ .-]+)", log)
     data = [list(map(float, s.split())) for s in lines if len(s.split()) == 11]
     frame = labels["taa-on"]

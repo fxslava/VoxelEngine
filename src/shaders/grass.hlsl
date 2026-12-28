@@ -69,7 +69,10 @@ Pixel GrassVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
     // The lower stem is in the occluded canopy, the tip in direct light.
     float influence=tintStrength*(1-pow(color.a,tintFalloff));
     float3 intrinsic=color.rgb*(1-darkness);
-    float3 tint=r.tint*lerp(float3(.14,.16,.11),float3(.12,.25,.075),color.a);
+    int2 rootPixel;
+    float3 albedo=r.tint;
+    if(distributionPixel(base,rootPixel)) albedo=albedoTex.Load(int3(rootPixel,0)).rgb;
+    float3 tint=albedo*lerp(float3(.14,.16,.11),float3(.12,.25,.075),color.a);
     float3 shaded=lerp(intrinsic,tint,influence)*lerp(.42,1,color.a);
     o.color=sqrt(saturate(shaded));
     if(displayMode==4) o.color=drawLod==0?float3(.2,1,.38):drawLod==1?float3(1,.65,.1):float3(.28,.65,1);

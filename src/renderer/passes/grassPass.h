@@ -338,6 +338,7 @@ class GrassPass {
         cmd->OMSetRenderTargets(1,&target,FALSE,&depth);
         cmd->SetGraphicsRootSignature(root.Get());
         cmd->SetGraphicsRootDescriptorTable(1,registry->getGpuHandle(rhi::bindlessIndex{resources.getSrvIndex(data.world)}));
+        cmd->SetGraphicsRootDescriptorTable(2,registry->getGpuHandle(rhi::bindlessIndex{resources.getSrvIndex(data.albedo)}));
         cmd->SetGraphicsRootConstantBufferView(0,cb);
         cmd->SetGraphicsRootShaderResourceView(3,cb+chunkOffset);
         cmd->SetGraphicsRootShaderResourceView(6,addr(0));
@@ -363,6 +364,9 @@ public:
     bool needsMask() const {return mode && real;}
     void add(renderGraph& graph,const RenderContext& ctx,core::masks::View view,VoxelMaskPass::Binding pool) {
         if(!mode) return;
+        // Unsupported scenes and missing weight groups are maskless. Never
+        // substitute the constant diagnostic source for an absent real map.
+        if(real && (!pool.address || !view.store || !view.store->header().surface)) return;
         if(!device) init(ctx);
         if(!mode) return;
         graph.addPass<Data>("Grass_Render",
@@ -380,4 +384,3 @@ public:
     }
 };
 }
-

@@ -11,7 +11,7 @@ import time
 from cine_perf import parse_events
 
 def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots=False,
-        capacity=None, backend='dx12', trace=False, tolerance=1.0):
+        capacity=None, backend='dx12', trace=False, tolerance=1.0, no_feedback=False):
     out.mkdir(parents=True)
     env = {k:v for k,v in os.environ.items() if not k.startswith('ISOLITH_')}
     env.update(APPDATA=str(out/'prefs'), LOCALAPPDATA=str(out/'prefs'),
@@ -25,7 +25,9 @@ def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots
         env.update({k:v for k,v in os.environ.items() if k.startswith('ISOLITH_GRASS_') or k=='ISOLITH_EV'})
         env.update(ISOLITH_GRASS_MODE=os.environ['ISOLITH_GRASS_MODE'],
                    ISOLITH_GRASS_REAL=os.getenv('ISOLITH_GRASS_REAL','0'),
-                   ISOLITH_GRASS_TRACE=str(out/'grass.csv'))
+                   ISOLITH_EV=os.getenv('ISOLITH_EV','0'))
+        if trace:
+            env['ISOLITH_GRASS_TRACE']=str(out/'grass.csv')
     if capacity:
         env['ISOLITH_MASK_CAPACITY']=str(capacity)
     if trace:
@@ -33,6 +35,8 @@ def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots
     cmd=[runtime/'EditorApp.exe','--backend',backend,'--scene',scene,'--no-splash',
          '--profile-dump',out/'profile.csv','--headless-size',1280,720,'--exit-after-frame',frames,
          '--headless-camera',*pose[:3],'--headless-pitch',pose[3],'--headless-pivot',pose[4]]
+    if no_feedback:
+        cmd+=['--no-feedback']
     if shots:
         cmd+=['--capture-dir',out]
     if save:
@@ -78,7 +82,7 @@ def main():
     parser.add_argument('--tolerance',type=float,default=1.)
     parser.add_argument('--capacity',type=int)
     parser.add_argument('--script',type=Path)
-    for flag in ('trace','shots','flight','roundtrip'):
+    for flag in ('trace','shots','flight','roundtrip','no-feedback'):
         parser.add_argument('--'+flag,action='store_true')
     a=parser.parse_args()
     runtime=a.runtime.resolve()
@@ -88,9 +92,9 @@ def main():
         out=a.out.resolve()/name
         save=out/'saved.scene' if a.roundtrip else None
         script=flight() if a.flight else json.loads(a.script.read_text()) if a.script else None
-        passed=run(runtime,out,scene,a.frames,a.pose,a.mode,script,save,a.shots,a.capacity,a.backend,a.trace,a.tolerance)
+        passed=run(runtime,out,scene,a.frames,a.pose,a.mode,script,save,a.shots,a.capacity,a.backend,a.trace,a.tolerance,a.no_feedback)
         if save and save.exists():
-            passed=run(runtime,out/'reopen',save,a.frames,a.pose,a.mode,shots=a.shots,backend=a.backend) and passed
+            passed=run(runtime,out/'reopen',save,a.frames,a.pose,a.mode,shots=a.shots,backend=a.backend,no_feedback=a.no_feedback) and passed
         ok=ok and passed
     return 0 if ok else 1
 

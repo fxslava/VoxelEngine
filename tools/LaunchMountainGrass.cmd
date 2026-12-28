@@ -7,7 +7,6 @@ set "APPDATA=%CD%\private"
 set "TEMP=%CD%\private"
 set "TMP=%CD%\private"
 if not exist private mkdir private
-if not defined ISOLITH_VSYNC set "ISOLITH_VSYNC=0"
 set "ISOLITH_PRESET=9"
 set "ISOLITH_QUALITY=2"
 set "ISOLITH_CAMERA_LIGHT=1"

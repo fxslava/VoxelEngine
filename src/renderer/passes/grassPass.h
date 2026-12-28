@@ -74,7 +74,11 @@ class GrassPass {
             layout.vertices[l]=layout.counts[l]*perBlade[l];
             const U slotBytes=256*layout.vertices[l]*16;
             const auto key=std::string("ISOLITH_GRASS_POOL_MIB")+std::to_string(l);
-            const float mib=option(key.c_str(),grass::Slots[l]*slotBytes/1048576.f,0,1024);
+            // The small-window default must not preallocate a geometry
+            // copy of the complete patch lattice. Above 256K there is no
+            // automatic increase in the geometry allowance.
+            const U defaults=std::max(1u,grass::Slots[l]*std::min(chunkCount,1024u)/1024u);
+            const float mib=option(key.c_str(),defaults*slotBytes/1048576.f,0,1024);
             const U slots=U(double(mib)*1048576.0/slotBytes);
             if(!slots) throw std::invalid_argument(key+" must fit at least one full chunk");
             capacities[l]=std::min(chunkCount,slots);

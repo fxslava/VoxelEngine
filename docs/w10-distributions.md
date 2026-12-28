@@ -30,7 +30,7 @@ Set these environment variables before launching. The renderer reads them at ini
 
 ## Spatial ownership and visibility
 
-One draw instance represents a patch. Signed world lattice cells at 0.24 m pitch produce a stable jittered center, identity, float3 position and xyzw quaternion. A 256 × 256 block has 16 × 16 chunks. Each chunk has 256 patches in a 16 × 16 lattice. The 32 × 32 toroidal window holds 262,144 candidates (12 MiB) independently of visibility. The CPU only replaces entering coordinates or dirties regional dependencies. Frame-lagged votes carry the original coordinate tag. Stale tags cannot claim a recycled slot.
+One draw instance represents a patch. Signed world lattice cells at 0.24 m pitch produce a stable jittered center, identity, float3 position and xyzw quaternion. A 256 × 256 block has 16 × 16 chunks. Each chunk has 256 patches in a 16 × 16 lattice. The default 32 × 32 toroidal window holds 262,144 candidates (12 MiB) independently of visibility. The CPU only replaces entering coordinates or dirties regional dependencies. Frame-lagged votes carry the original coordinate tag. Stale tags cannot claim a recycled slot.
 
 The direct queue builds a full max-depth pyramid from the current world-position buffer. A 1.15 m conservative patch sphere covers the maximum root offset and oriented blade. The projected interval picks a mip covering at most two cells per axis. Four loads compare against the nearest possible patch depth. Empty pixels cannot occlude. Lattice Bayer ranks crossfade 10–14 and 24–32 m. An independent rank permutation thins from 28 to 60 m. Three visibility bitsets drive compact reference lists and three ExecuteIndirect draws. Point and line diagnostics visualize compacted references. Visibility uses no proxy rasterization.
 
@@ -67,3 +67,36 @@ python -B tools/w10_trace.py out/visual/Mountain/grass.csv --require-draw --outp
 ~~~
 
 The profiler retains 120 frames. Compare the same 109 forward positions at frames 52–160 and 280–388, with the reverse leg filling residency before the repeat. Cold means a new process and terrain cache. The OS disk cache is untouched. The route generator bounds every swept segment using the surrounding L0 samples expanded by 1 m horizontally. Verify the generated rays separately against the engine. These routes target unmodified Mountain. They do not provide interactive collision handling after edits.
+## Residency, range and density
+
+Controls use the same ISOLITH_GRASS_ prefix and are read once when the pass starts. LaunchMountainGrassDense.cmd uses the real map, 1,048,576 resident patches, 68.3377778 patches/m² at 60 m, and 90/63/13.5 MiB. The ordinary launcher retains the 262,144-patch preset. The camera window bounds actual coverage. At fixed density, increasing distance alone cannot supply extra patches outside that window.
+
+| Suffix | Ordinary value | Interpretation |
+| --- | ---: | --- |
+| MAX_PATCHES | 262144 | 256 to 1048576. Round down to a whole 256-patch chunk |
+| DENSITY | 17.361111 | 0.01 to 400 candidate patches per square metre. Center spacing equals the inverse square root |
+| LOD0 / LOD1 | 14 / 32 | Upper ends in metres of the near and middle transitions. Start at 5/7 and 3/4 of each end, with no transition overlap |
+| DISTANCE | 60 | Outer end of LOD2 in metres. The range is 1 to 1000 |
+| THIN_START | 28 at 60 m | Thinning begins here in metres. By default this is 28/60 of DISTANCE |
+| THIN_POWER | 1 | Exponent on one minus the smoothstep, range 0.05 to 10 |
+| THIN_FLOOR | 0 | Surviving fraction immediately before the cutoff, 0 to 1 |
+| POOL_MIB0 / POOL_MIB1 / POOL_MIB2 | 90 / 45 / 13.5 | Per-LOD MiB budgets converted to complete slots. Each must fit one chunk. At most 1024 MiB per pool |
+
+The ordinary pool defaults correspond to 64/160/384 slots at the default blade counts. Smaller windows reduce the default slot counts proportionally. At 64K, 16/40/96 slots use 37.125 MiB. Growing to 512K or 1M above the ordinary window adds no automatic geometry capacity. Explicit pool sizes can be set independently. A 512K window has 44 complete rows of 46 chunks and a partial row. The wrapped hash preserves the physical addresses of overlapping chunks.
+
+## Presentation
+
+Edit → Editor Settings → Graphics → VSync switches live and saves to %APPDATA%/ISOLITH/graphics.json. Development launches default to off. The grass launchers isolate their profile under out/dev/src/editor/private. The portable Wave 9 launchers request off at each startup. ISOLITH_VSYNC=0 or 1 overrides startup only. Scripted runs ignore interactive settings. ISOLITH_TEARING=0 is a diagnostic opt-out. The device logs the actual Present arguments and DXGI support at startup, resize and live changes. On a tearing-capable windowed device, interval 0 with flags 0x200 is the uncapped path. Interval 1 uses no tearing flag. The renderer still synchronizes back-buffer ownership on fences. Neither the boot wait nor the minimized-window wait limits an active flight. External compositor or driver policy can still affect delivery.
+
+## Scale study
+
+~~~powershell
+python -B tools/w10_scale.py out/study
+python -B tools/w10_scale.py out/study --shots
+python -B tools/w10_scale.py out/controls --controls
+python -B tools/w10_flight_report.py out/paired --run
+~~~
+
+The survey pose is (-105.47,50,-2) with pitch 0.42 and pivot 22. Screenshots run separately at eye and ridge poses. Use fresh output directories for new builds. The study fits a circular range inside each window by selecting the lattice pitch for that window and distance. This trades density against reach. The fixed-density controls hold four candidates per square metre at 1M while sweeping distance. The synthetic source removes vegetation weighting only. It still uses the Mountain surface tests and HiZ.
+
+The CSV reports median resident and submitted work from frame 60, in addition to the GPU median and p95 of the retained profiler frames. Visible includes demand for unavailable slots. Rendered patches, blades and triangles count indirect submissions before vertex clipping or pixel depth rejection. DXGI local usage is sampled process-wide, including the terrain renderer. Geometry MiB is the logical allocation before heap alignment. At 64K the pool defaults shrink to 16, 40 and 96 slots (37.125 MiB total). At 256K and above the defaults stay fixed. The paired routes bracket the two grass modes with two controls. The 1M flight uses 64 candidates/m² at 60 m and standard budgets. Run w10_flight_report.py against the paired flight output to restrict timing to the identical forward legs and check every camera command.

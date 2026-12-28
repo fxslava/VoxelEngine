@@ -2,6 +2,7 @@
 #include "compute/svo/terrainTiming.h"
 #include "compute/svo/terrainAuthoring.h"
 #include "kernels/terrainBrushParams.cuh"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -204,7 +205,7 @@ struct Worker {
         for(unsigned i=0;i<count;++i) {
             const auto& c=cmds[i];
             p.ox=c.origin.x; p.oy=c.origin.y; p.oz=c.origin.z;
-            p.neighbors=c.neighbors;
+            p.neighbors=c.neighbors; p.bottom=c.bottom;
             list->SetComputeRoot32BitConstants(0,sizeof(p)/4,&p,0);
             list->SetComputeRootShaderResourceView(1,input->GetGPUVirtualAddress()+i*bytesIn);
             list->SetComputeRootUnorderedAccessView(2,output->GetGPUVirtualAddress()+i*bytesOut);
@@ -397,10 +398,11 @@ TerrainDispatch makeTerrainDispatch(void* device, bool integratedProfile) {
 #ifdef VOXEL_DX12_ONLY
     const auto limit=core::graphicsOption("ISOLITH_BRUSH_BATCH",integratedProfile?TerrainDabBatch::maxBricks:1u,
                                           1,TerrainDabBatch::maxBricks);
-    worker->batchLimit=limit;
-    if(limit>1) return TerrainDabBatch{limit,[worker](const TerrainKernelInput* cmds,unsigned count) {
+    const auto heightLimit=core::graphicsOption("ISOLITH_HEIGHT_BATCH",limit,1,TerrainDabBatch::maxBricks);
+    worker->batchLimit=(std::max)(limit,heightLimit);
+    if(worker->batchLimit>1) return TerrainDabBatch{limit,[worker](const TerrainKernelInput* cmds,unsigned count) {
         return worker->execute(cmds,count);
-    }};
+    },heightLimit};
 #else
     (void)integratedProfile;
 #endif

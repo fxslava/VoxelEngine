@@ -90,11 +90,12 @@ struct TerrainKernelInput {
 };
 using TerrainDispatch = std::function<bool(const TerrainKernelInput&)>;
 // An optional target of TerrainDispatch. The single-command interface still
-// serves height, validation probes and backends without a private batch.
+// serves validation probes and backends without a private batch.
 struct TerrainDabBatch {
     static constexpr unsigned maxBricks=8;
     unsigned limit;
     std::function<bool(const TerrainKernelInput*,unsigned)> submit;
+    unsigned heightLimit=1;
     bool operator()(const TerrainKernelInput& cmd) const { return submit(&cmd,1); }
 };
 TerrainDispatch makeTerrainDispatch(void* device, bool integratedProfile=false);

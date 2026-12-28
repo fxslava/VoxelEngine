@@ -2,6 +2,7 @@
 #include "compute/svo/terrainTiming.h"
 #include "brushInfluence.h"
 #include <cstring>
+#include <memory>
 #include <set>
 
 namespace compute::svo {
@@ -98,6 +99,17 @@ bool stageHeight(TerrainStore& store, Tx& tx, const TerrainStroke& stroke, Terra
     const auto g=store.grid();
     const double span=double(g.pitch)*32;
     std::set<std::pair<int,int>> dirty;
+    const auto* batch=stroke.dispatch.target<TerrainDabBatch>();
+    const unsigned limit=batch ? batch->heightLimit : 1;
+    if(!limit || limit>TerrainDabBatch::maxBricks) return fail("Invalid private height batch");
+    struct Work {
+        TerrainPage page;
+        Tile src;
+        std::array<float,1152> input;
+        int x,z;
+    };
+    auto work=std::make_unique<Work[]>(limit);
+    std::array<TerrainKernelInput,TerrainDabBatch::maxBricks> commands{};
     size_t done=0;
     for (const auto& d:stroke.dabs) {
         if (progress.cancel || !validDab(d)) return fail("Invalid height brush parameters");
@@ -110,49 +122,24 @@ bool stageHeight(TerrainStore& store, Tx& tx, const TerrainStroke& stroke, Terra
         const int ax=int(x0),bx=int(x1),az=int(z0),bz=int(z1);
         const bool smooth=d.tool==TerrainTool::Smooth;
         std::vector<Edge> frontier(smooth ? bx-ax+1 : 0);
-        const size_t scratch=frontier.size()*sizeof(Edge)+sizeof(Stencil)+4*sizeof(Tile);
+        const size_t scratch=frontier.size()*sizeof(Edge)+sizeof(Stencil)+4*sizeof(Tile)
+                           +(limit-1)*(sizeof(Work)+sizeof(Tile));
         progress.scratchPeak=std::max(progress.scratchPeak,uint64_t(scratch));
         bool supported=false;
-        for (int tz=az;tz<=bz;++tz) {
-            Stencil stencil;
-            for (int txi=ax;txi<=bx;++txi) {
+        // The scalar path consumes the live stencil immediately. GPU commands
+        // retain their own pre-dab edges, even when a group spans rows.
+        Stencil stencil;
+        unsigned queued=0;
+        auto flush=[&]() {
+            if (!queued) return true;
+            if (stroke.dispatch && !(limit>1 ? batch->submit(commands.data(),queued)
+                                             : stroke.dispatch(commands[0])))
+                return fail("Height brush GPU dispatch failed. No stroke was published");
+            for (unsigned k=0;k<queued;++k) {
                 if (progress.cancel) return fail("Cancelled");
-                TerrainPage page;
-                const auto status=tx.lookup(stroke.layer,TerrainKind::Height,{0,txi,0,tz},page);
-                if (status==VoxelRead::Missing) {
-                    if (smooth) { stencil.left.fill(TerrainHole); frontier[txi-ax].fill(TerrainHole); }
-                    continue;
-                }
-                if (status!=VoxelRead::Ready || page.bytes.size()!=sizeof(Tile))
-                    return fail("Could not read the height tile. Check the terrain journal");
-                Tile src;
-                std::memcpy(src.data(),page.bytes.data(),sizeof(src));
-                if (smooth) {
-                    if (tz>az) stencil.up=frontier[txi-ax];
-                    if ((txi==ax && !stencil.load(tx,stroke.layer,txi-1,tz,stencil.left,31,32)) ||
-                        (tz==az && !stencil.load(tx,stroke.layer,txi,tz-1,stencil.up,992,1)) ||
-                        !stencil.load(tx,stroke.layer,txi+1,tz,stencil.right,0,32) ||
-                        !stencil.load(tx,stroke.layer,txi,tz+1,stencil.down,0,1))
-                        return fail("Could not read the smoothing halo");
-                }
-                // The backend owns a private upload, scratch and readback. Supply
-                // the same pre-dab halo as the scalar reference and never resume
-                // on the CPU after a refused or failed dispatch.
-                if (stroke.dispatch) {
-                    std::array<float,1152> input;
-                    std::copy(src.begin(),src.end(),input.begin());
-                    auto dst=input.begin()+1024;
-                    for (auto edge:{&stencil.left,&stencil.right,&stencil.up,&stencil.down})
-                        dst=std::copy(edge->begin(),edge->end(),dst);
-                    const TerrainPoint origin{float(g.originX+txi*span),g.originY,float(g.originZ+tz*span)};
-                    if (!std::isfinite(origin.x) || !std::isfinite(origin.z) ||
-                        (d.tool==TerrainTool::Noise &&
-                         (std::max(std::abs(origin.x),std::abs(origin.z))+span)*d.frequency>=INT32_MAX))
-                        return fail("Coordinates exceed GPU range. Reduce noise frequency or move the grid");
-                    if (!stroke.dispatch({d,origin,g.pitch,reinterpret_cast<const uint8_t*>(input.data()),
-                                          page.bytes.data(),0,true,page.desc.bottom}))
-                        return fail("Height brush GPU dispatch failed. No stroke was published");
-                }
+                auto& page=work[k].page;
+                const auto& src=work[k].src;
+                const int txi=work[k].x,tz=work[k].z;
                 bool changed=false;
                 for (int j=0;j<32;++j) for (int i=0;i<32;++i) {
                     const int index=i+32*j;
@@ -186,15 +173,62 @@ bool stageHeight(TerrainStore& store, Tx& tx, const TerrainStroke& stroke, Terra
                     std::memcpy(page.bytes.data()+4*index,&next,4);
                     changed=true;
                 }
-                if (smooth) for (int i=0;i<32;++i) {
-                    stencil.left[i]=src[31+32*i];
-                    frontier[txi-ax][i]=src[992+i];
-                }
                 if (!changed) continue;
                 if (!putHeightTile(tx,g,page)) return fail("Failed to stage height data");
                 dirty.emplace(txi,tz);
             }
+            queued=0;
+            return true;
+        };
+        for (int tz=az;tz<=bz;++tz) {
+            stencil={};
+            for (int txi=ax;txi<=bx;++txi) {
+                if (progress.cancel) return fail("Cancelled");
+                auto& item=work[queued];
+                auto& page=item.page;
+                item.x=txi; item.z=tz;
+                const auto status=tx.lookup(stroke.layer,TerrainKind::Height,{0,txi,0,tz},page);
+                if (status==VoxelRead::Missing) {
+                    if (smooth) { stencil.left.fill(TerrainHole); frontier[txi-ax].fill(TerrainHole); }
+                    continue;
+                }
+                if (status!=VoxelRead::Ready || page.bytes.size()!=sizeof(Tile))
+                    return fail("Could not read the height tile. Check the terrain journal");
+                auto& src=item.src;
+                std::memcpy(src.data(),page.bytes.data(),sizeof(src));
+                if (smooth) {
+                    if (tz>az) stencil.up=frontier[txi-ax];
+                    if ((txi==ax && !stencil.load(tx,stroke.layer,txi-1,tz,stencil.left,31,32)) ||
+                        (tz==az && !stencil.load(tx,stroke.layer,txi,tz-1,stencil.up,992,1)) ||
+                        !stencil.load(tx,stroke.layer,txi+1,tz,stencil.right,0,32) ||
+                        !stencil.load(tx,stroke.layer,txi,tz+1,stencil.down,0,1))
+                        return fail("Could not read the smoothing halo");
+                }
+                // The backend owns a private upload, scratch and readback. Supply
+                // the same pre-dab halo as the scalar reference and never resume
+                // on the CPU after a refused or failed dispatch.
+                if (stroke.dispatch) {
+                    auto& input=item.input;
+                    std::copy(src.begin(),src.end(),input.begin());
+                    auto dst=input.begin()+1024;
+                    for (auto edge:{&stencil.left,&stencil.right,&stencil.up,&stencil.down})
+                        dst=std::copy(edge->begin(),edge->end(),dst);
+                    const TerrainPoint origin{float(g.originX+txi*span),g.originY,float(g.originZ+tz*span)};
+                    if (!std::isfinite(origin.x) || !std::isfinite(origin.z) ||
+                        (d.tool==TerrainTool::Noise &&
+                         (std::max(std::abs(origin.x),std::abs(origin.z))+span)*d.frequency>=INT32_MAX))
+                        return fail("Coordinates exceed GPU range. Reduce noise frequency or move the grid");
+                    commands[queued]={d,origin,g.pitch,reinterpret_cast<const uint8_t*>(input.data()),
+                                      page.bytes.data(),0,true,page.desc.bottom};
+                }
+                if (++queued==limit && !flush()) return false;
+                if (smooth) for (int i=0;i<32;++i) {
+                    stencil.left[i]=src[31+32*i];
+                    frontier[txi-ax][i]=src[992+i];
+                }
+            }
         }
+        if (!flush()) return false;
         if (!supported)
             return fail("No editable patch at this point. Select its height layer or use voxel mode");
         progress.fraction=.8f*float(++done)/float(stroke.dabs.size());

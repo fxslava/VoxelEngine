@@ -66,6 +66,7 @@ def run(folder, key, profile, trace, shots, options):
             script=[dict(op='capture',atFrame=i,label=str(i)) for i in (85,86,87)]
         cmd+=['--capture-dir',folder]
         env['ISOLITH_DEPTH_CAPTURE']='1'
+        env['ISOLITH_FIXED_REPLAY']='1'
     if script:
         (folder/'actions.json').write_text(json.dumps(script,indent=2))
         cmd+=['--terrain-script',folder/'actions.json']

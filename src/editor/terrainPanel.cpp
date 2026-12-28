@@ -610,7 +610,7 @@ struct TerrainPanel::Impl {
             if(recording && (begin || (keys.strokeDown() && (brush.tool!=Tool::Stamp || r.smooth)))) {
                 if(!begin && brush.tool!=Tool::Stamp && inputUs>last.inputUs)
                     r.seconds=float(inputUs-last.inputUs)*1.e-6f;
-                if(clayReplay) r.seconds=1.f/60; // fixed simulated time for cross-device comparisons
+                if(clayReplay || std::getenv("ISOLITH_FIXED_REPLAY")) r.seconds=1.f/60; // fixed simulated time for cross-device comparisons
                 if(trace && traceBudget) {
                     --traceBudget;
                     LOG_INFO("[SculptPick] stroke={} pick={} input_frame={} time_us={} scene={} edit={} "

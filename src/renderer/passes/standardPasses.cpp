@@ -1,4 +1,4 @@
-﻿#include "renderer/passes/standardPasses.h"
+#include "renderer/passes/standardPasses.h"
 #include "material/materialPass.h"
 #include "renderer/terrainLighting.h"
 #include "core/debugVariable.h"
@@ -225,6 +225,7 @@ namespace renderer {
                 if(cinematic(ctx)) {
                     static const auto epoch=std::chrono::steady_clock::now();
                     float seconds=std::chrono::duration<float>(std::chrono::steady_clock::now()-epoch).count();
+                    if(std::getenv("ISOLITH_FIXED_REPLAY")) seconds=float(ctx.absoluteFrameCount)/60.f;
                     v[3]={float(c.diagnostic),seconds,float(taaRunsThisFrame(ctx)),float(ctx.absoluteFrameCount%4096)};
                     v[20]={ao?float(rgCtx.getSrvIndex(data.aoMap)):-1.f,
                            float(c.atmosphere||c.heightFog||c.mist||c.localFog||c.volumetric||c.diagnostic==5||c.diagnostic==6),

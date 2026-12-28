@@ -92,6 +92,11 @@ def receipt(path):
         if flag in command:
             index = command.index(flag)+1
             camera[flag] = command[index:index+n]
+    for flag in ("--exercise-clay","--exercise-sculpt-live","--stationary-sculpt","--sculpt-start"):
+        if flag in command:
+            first = command.index(flag)
+            n = {"--exercise-clay":2, "--stationary-sculpt":0}.get(flag,1)
+            camera[flag] = command[first:first+n+1]
     env = meta.get("env", {})
     for key in ("FIXED_REPLAY", "PROFILE", "QUALITY", "TURN_TEST", "PRESET", "VG_ALLOCATOR", "VERTEX_BYTES", "CAMERA_LIGHT", "LOOK", "MESH_MIB", "DENSITY_SLOTS",
                 "GI_GRID", "PROBE_MIB", "BLOOM_DIVISOR", "RENDER_PERCENT", "SHADOW_NEAR_M"):

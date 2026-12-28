@@ -113,6 +113,11 @@ function show(index){
  metric('Coverage A → B',percent(row.coveredA,row.pixels)+' → '+percent(row.coveredB,row.pixels),number(row.lost)+' lost · '+number(row.gained)+' gained');
  metric('Peak |Δz|',row.peakVisibleZ==null?'—':row.peakVisibleZ.toExponential(3),number(row.changedVisible)+' changed in overlap');
  metric('Temporal residual',fixed(row.temporal),row.previous==null?'No prior pair':'Frame '+row.previous+' → '+row.frame);
+ for(let i=0;row['cascade'+i+'Size'];i++){
+  const k='cascade'+i,area=row[k+'Size']**2;
+  metric('Shadow '+i+' coverage',percent(row[k+'A'],area)+' → '+percent(row[k+'B'],area),
+   row[k+'Equal']?'Depth fingerprint matches':'Depth fingerprint differs')
+ }
  el('viewer').style.aspectRatio=row.width+' / '+row.height;
  el('aname').textContent='A · '+group.left;el('bname').textContent='B · '+group.right;
  el('aname').href=row.a;el('bname').href=row.b;

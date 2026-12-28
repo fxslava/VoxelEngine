@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ISOLITH 08.05 • MountainCaves</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;background:#0f171c;color:#c7d4da;max-width:1280px;padding:0 4vw 50px;font:16px/1.58 system-ui}a{color:#86e1d1;text-decoration:none}a:hover{text-decoration:underline}nav,header,aside{display:flex;flex-wrap:wrap;align-items:center;gap:12px 24px}nav{padding:18px 0;font-size:14px}nav strong,small{font-size:12px;letter-spacing:.1em;text-transform:uppercase}nav strong{margin-right:auto}header{background:linear-gradient(90deg,#0d141dee,#11202e88 55%,#0d141d22),url("final-image/B/Vista/frame-124.png") center 35%/cover;border-radius:12px;padding:36px 4%;min-height:235px;box-shadow:0 12px 30px #0002}h1,h2,h3,strong{color:#f3f6f7}h1{font-size:clamp(34px,5vw,70px);margin:0;letter-spacing:-.05em;line-height:1.18}header p{margin:12px 0;color:#fff;text-shadow:0 1px 5px #000}header small{background:#402f1d;color:#ffdd9e;border-radius:4px;padding:5px 10px}h2{font-size:26px;margin:36px 0 6px;letter-spacing:-.025em}h3{margin:24px 0 6px}p{margin:10px 0}article p,li{max-width:95ch}li{margin:6px 0}
+table{width:100%;border-collapse:collapse;font-size:14px;margin:12px 0 16px;font-variant-numeric:tabular-nums}th,td{text-align:left;padding:9px 12px;border-bottom:1px solid #32424a;vertical-align:top}th{color:#9eafba;font-weight:600;background:#18262d}tr:hover td{background:#1b2b30}section td,section th{text-align:right;white-space:nowrap}section td:first-child,section th:first-child{text-align:left}section tr:nth-child(even){color:#90e2d4;background:#142429}section td:nth-child(2),section td:nth-child(6){font-weight:700}section,.scroll,pre{overflow:auto}select{font:inherit;background:#182830;color:#fff;border:1px solid #48616c;padding:6px 10px;border-radius:5px;max-width:100%}aside{margin:12px 0}code{font-size:.91em;overflow-wrap:anywhere;color:#b5dbf4}pre{padding:16px;background:#121e25}#sub{font-size:14px;color:#a6bac5}article{border-top:1px solid #38474e;margin-top:24px}article td:first-child{color:#e6eeef;font-weight:550;min-width:110px}
+</style>
+<nav><strong>ISOLITH &nbsp; / &nbsp; 08.05</strong><a href="gallery.html">Visual comparisons ↗</a><a href="Timeline.html">DX12 Gantt ↗</a><a href="CUDA.html">CUDA Gantt ↗</a></nav>
+<header><div><h1>MountainCaves</h1><p>RTX 5070 &nbsp;·&nbsp; Ryzen 5 7500F &nbsp;·&nbsp; 1920 × 1080 &nbsp;·&nbsp; Revision 288</p><small>Partial qualification &nbsp; / &nbsp; CUDA coverage open</small></div></header>
+<h2>Graphics work fell. Frame pacing dominated.</h2>
+<p>DX12 saved 1.84 ms of graphics time and 614.4 MiB of mesh storage. CUDA saved 0.26 ms of graphics time. Neither pair improved average FPS at the default presentation settings.</p>
+<aside><select id="run" aria-label="Presentation"><option value="perf">Normal presentation</option><option value="pace">Tearing allowed · diagnostic</option></select>
+<select id="stage" aria-label="Segment"></select><a id="download" href="qualified-perf.csv">Full table ↓</a></aside>
+@@TABLES@@
+<p id="sub">¹ Present includes synchronization. Gap measures time between graphics spans. All rows use identical scene settings and fixed vertex ceilings. Actual LOD differs, especially on CUDA.</p>
+<article>@@ARTICLE@@</article>
+<h2>Local evidence</h2>
+<nav><a href="validated.csv">Run hashes</a><a href="inputs.json">Shared inputs</a><a href="diagnostics.csv">Diagnostic counters</a><a href="queue-gaps.csv">DX12 gaps</a><a href="cu-C.json">CUDA C</a><a href="cu-D.json">CUDA D</a><a href="cdb.log">Startup stack</a></nav>
+<script>
+const $=s=>document.querySelector(s),stage=$('#stage'),run=$('#run');
+const labels={Total:'Entire route',Flight:'Exterior and flight',Cave:'Entrance and chamber',Edit:'Edit sequence',Edit75:'Continuous stroke',Edit185:'Stroke settling',Edit231:'Undo',Edit276:'Redo',Flight32:'Stationary exterior',Flight100:'Outbound',Flight150:'Distant hold',Flight220:'Return',Flight270:'Recovery',Flight330:'Return hold',Cave32:'Entrance approach',Cave65:'Rapid rotation',Cave85:'After rotation',Cave102:'Underground arrival',Cave148:'Chamber traversal',Cave183:'Chamber hold',Edit32:'Before Clay'};
+for(const [v,s] of Object.entries(labels))stage.add(new Option(s,v));
+function change(){for(const s of document.querySelectorAll('section[data-phase]'))s.hidden=s.dataset.phase!==stage.value||s.dataset.run!==run.value;$('#download').href='qualified-'+run.value+'.csv'}
+stage.onchange=run.onchange=change;change();
+for(const table of document.querySelectorAll('article table')){const box=document.createElement('div');box.className='scroll';table.replaceWith(box);box.append(table)}
+</script></html>

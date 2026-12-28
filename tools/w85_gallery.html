@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MountainCaves • Frame comparison</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:20px 3vw;background:#10171b;color:#eff4ed;font:15px/1.5 system-ui;max-width:1760px}header,nav,footer{display:flex;align-items:center;gap:12px;flex-wrap:wrap}a{color:#8edfcf;text-decoration:none}a:hover{text-decoration:underline}h1{font-size:clamp(20px,2.1vw,36px);font-weight:550;letter-spacing:-.04em;margin:0 auto 0 0}small{color:#9db1b8;letter-spacing:.14em}nav{margin:14px 0}select,button{font:inherit;background:#1a282f;border:1px solid #41555f;color:inherit;padding:7px 10px;border-radius:6px;max-width:100%;cursor:pointer}button:hover{background:#324850}
+#view{aspect-ratio:16/9;position:relative;width:min(100%,127vh);margin:auto;box-shadow:0 10px 24px #0005;--split:50%;touch-action:none;user-select:none;cursor:ew-resize}
+img{position:absolute;inset:0;width:100%;pointer-events:none}#left{clip-path:inset(0 calc(100% - var(--split)) 0 0)}#divider{position:absolute;left:var(--split);width:2px;top:0;bottom:0;background:#fff;box-shadow:0 0 4px #000}#divider:after{content:"↔";position:absolute;top:50%;transform:translate(-50%,-50%);background:#fff;color:#15212a;font-size:23px;border-radius:50%;text-align:center;width:36px}
+b{position:absolute;top:12px;background:#0b141ce6;font-weight:500;max-width:45%;padding:5px 12px;border-radius:4px}#one{left:12px}#two{right:12px}footer{margin-top:14px}input{flex:1;accent-color:#7ed7c7}p{color:#c1d3d9;margin:10px 0}#note{color:#ffdc97}#view.zoom{width:1920px}#scroll{overflow:auto}#view.zoom img{max-width:none}
+</style>
+<header><h1>MountainCaves <small> / 288</small></h1><a href="index.html">Report</a><a href="Timeline.html">DX12 timeline</a><a href="CUDA.html">CUDA timeline</a></header>
+<nav><select id="pair" aria-label="Comparison"></select><button id="prev" aria-label="Previous view">←</button><select id="shot" aria-label="View"></select><button id="next" aria-label="Next view">→</button><button id="zoom">1 ∶ 1</button></nav>
+<div id="scroll"><div id="view"><img id="right" alt="Right render"><img id="left" alt="Left render"><div id="divider"></div><b id="one"></b><b id="two"></b></div></div>
+<footer><a id="rawL" target="_blank">Left PNG ↗</a><input type="range" min="0" max="1000" value="500" aria-label="Image split"><a id="rawR" target="_blank">Right PNG ↗</a></footer>
+<p id="note"></p>
+<a href="image/D/Cave/frame-146.png" target="_blank">Earlier D · chamber opening at 146 (before profiler-only rebuild) ↗</a><br><small>1920 × 1080 · ORIGINAL CAPTURES · DRAG TO COMPARE</small>
+<script>
+const $=s=>document.querySelector(s), pair=$('#pair'), shot=$('#shot'), view=$('#view'), range=$('input');
+const names={A:'DX12 control',B:'DX12 optimized',C:'CUDA control',D:'CUDA optimized'};
+const views=[
+['Vista',124,'Exterior · direct sun','Inspect the thin bright line across the right CUDA slope.'],
+['Cave',65,'Entrance · skylight','Compare the rim silhouette and shadow contact. The two backends stream different surface detail.'],
+['Cave',100,'Entrance · after turn','Inspect the walls for shadow banding and changes in indirect light.'],
+['Cave',146,'Chamber · arrival','The chamber is closed in the final D run. Compare the earlier D capture or select the C / D depth replay.'],
+['Cave',238,'Underground · indirect light','Compare the ceiling and the shadowed ledge with the next frame.'],
+['Cave',239,'Underground · next frame','Adjacent captures reveal short-term variation only.'],
+['Flight',85,'Rim · rock and shadow','The starting LOD can differ despite identical camera and capacity.'],
+['Flight',210,'Flight · distant terrain','Outbound stop before the return.'],
+['Flight',390,'Flight · return','CUDA remains coarser on return. See the separate warmed recovery test.'],
+...[[75,'Before Clay'],[107,'Clay'],[130,'Temporary Smooth'],[228,'After stroke'],[273,'After Undo'],[320,'After Redo']].map(([n,s])=>['Edit',n,s,'The view is fixed. Geometry, temporal history and probe lighting may still be settling.'])];
+const edits=[[75,228,'Before / after stroke'],[107,130,'Clay / Smooth'],[228,273,'After stroke / Undo'],[75,273,'Before / Undo'],[228,320,'After stroke / Redo']];
+for(const key of ['AB','CD','BD','AC','depth',...Object.keys(names)])pair.add(new Option(key==='depth'?'Depth replay · CUDA C / D':key.length===1?names[key]+' · edit history':names[key[0]]+' / '+names[key[1]],key));
+function draw(){
+ const key=pair.value, i=+shot.value, edit=key.length===1, depth=key==='depth';
+ const [route,f,,hint]=views[i]||[], n=[141,145,146,147,148][i];
+ for(let j=0;j<2;j++){
+ const k=depth?'CD'[j]:edit?key:key[j], frame=depth?n:edit?edits[i][j]:f;
+ const src=(depth?'coverage':'BD'.includes(k)?'final-image':'image')+'/'+k+'/'+(depth?'Cave':edit?'Edit':route)+'/frame-'+frame+'.png';
+ $(j?'#two':'#one').textContent=names[k]+' · '+frame;
+ $(j?'#right':'#left').src=$(j?'#rawR':'#rawL').href=src;
+ }
+ $('#note').textContent=depth?'At 141, C has 17,983 far-depth pixels and D has zero. Both are closed at 145. This separate replay is timing-sensitive.':edit?'Identical pose. Undo restores the authored page count. Settling detail and lighting prevent a pixel-identity verdict.':hint;
+}
+function populate(){
+ const i=shot.selectedIndex;
+ const items=pair.value==='depth'?[141,145,146,147,148].map(n=>'Chamber · '+n):(pair.value.length===1?edits:views).map(x=>x[2]);
+ shot.replaceChildren(...items.map((s,i)=>new Option(s,i)));
+ if(i>=0&&i<items.length)shot.selectedIndex=i;
+ draw();
+}
+pair.onchange=populate;shot.onchange=draw;
+for(const d of [-1,1])$(d<0?'#prev':'#next').onclick=()=>{shot.selectedIndex=(shot.selectedIndex+d+shot.length)%shot.length;draw()};
+range.oninput=()=>view.style.setProperty('--split',range.value/10+'%');
+function slide(e){const r=view.getBoundingClientRect();range.value=1000*(e.clientX-r.left)/r.width;range.oninput()}
+view.onpointerdown=e=>{view.setPointerCapture(e.pointerId);slide(e)};
+view.onpointermove=e=>{if(view.hasPointerCapture(e.pointerId))slide(e)};
+$('#zoom').onclick=e=>e.target.textContent=view.classList.toggle('zoom')?'Fit':'1 ∶ 1';
+populate();
+</script></html>

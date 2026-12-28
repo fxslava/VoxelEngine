@@ -1,5 +1,5 @@
 """Wave 8.5 Development launchers and locked MountainCaves replays."""
-import argparse, hashlib, json, os, shutil, subprocess, time
+import json, subprocess
 from pathlib import Path
 from isolith_dev import resolve
 
@@ -47,4 +47,14 @@ def launchers(inputs):
     print(dest)
 
 if __name__=='__main__':
-    launchers(resolve())
+    inputs=resolve()
+    reports=slot/'reports'
+    reports.mkdir(exist_ok=True)
+    manifest=reports/'inputs.json'
+    if manifest.exists():
+        if json.loads(manifest.read_text())['assets']!=inputs:
+            raise RuntimeError('Existing evidence uses different assets. Preserve it in its original lease.')
+    else:
+        head=subprocess.check_output(['git','rev-parse','HEAD']).decode().strip()
+        manifest.write_text(json.dumps(dict(commit=head,assets=inputs),indent=2))
+    launchers(inputs)

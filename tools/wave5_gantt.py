@@ -14,13 +14,14 @@ import statistics
 import subprocess
 
 
-def capture(folder, count, cuda):
+def capture(folder, count, cuda, *, args=None, scene_path=None):
     db = sqlite3.connect((folder / "cap.sqlite").resolve().as_uri() + "?mode=ro", uri=True)
-    args = json.loads((folder / "args.json").read_text())
+    if args is None:
+        args = json.loads((folder / "args.json").read_text())
     gpu = db.execute("select name from TARGET_INFO_GPU where id=0").fetchone()[0]
     if "RTX 5070" not in gpu:
         raise ValueError(f"Unexpected adapter {gpu}")
-    scene = json.loads(Path(args[args.index("--scene")+1]).read_text(encoding="utf-8-sig"))
+    scene = json.loads(Path(scene_path or args[args.index("--scene")+1]).read_text(encoding="utf-8-sig"))
     route = args[args.index("--scene"):]
     route = [Path(s).name if s.endswith((".scene", ".json")) else s for s in route]
     assert int(args[args.index("--exit-after-frame")+1]) == count

@@ -1,5 +1,7 @@
 """Run from the sparse checkout under isolith_slot.ps1 benchmark."""
-from w85 import *
+import argparse, hashlib, json, os, subprocess, time
+from pathlib import Path
+from w85 import binary, initial, prepare, resolve, scene, settings, slot
 
 def route(name):
     script=[]
@@ -32,10 +34,10 @@ def route(name):
     raise ValueError(name)
 
 def run(k,name,mode,out,inputs):
+    pose,n,script,flags=route(name)
     folder=out/k/name
     folder.mkdir(parents=True)
     prepare(folder,inputs)
-    pose,n,script,flags=route(name)
     env={a:v for a,v in os.environ.items() if not a.startswith('ISOLITH_')}
     env.update(settings(k))
     env.update(ISOLITH_ASSET_MAP=str(folder/'assets.tsv'),ISOLITH_LONG_PROFILE='1',
@@ -97,6 +99,12 @@ if __name__=='__main__':
     ap.add_argument('--output')
     args=ap.parse_args()
     assets=json.loads((slot/'reports/inputs.json').read_text())['assets']
+    if assets!=resolve():
+        raise ValueError('Asset map does not match the current checkout')
+    if args.output and (Path(args.output).name!=args.output or args.output in ('.','..')):
+        ap.error('Use a single new evidence directory name')
+    if not set(args.arms)<=set('ABCD'):
+        ap.error('Expected arms from ABCD')
     assert json.loads(Path(assets[scene]['source']).read_text())['voxelSnapshot']['terrainRevision']==288
     for case in args.cases:
         for k in args.arms:

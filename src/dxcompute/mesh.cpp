@@ -1,6 +1,7 @@
 #include "dxcompute/mesh.h"
 #include "renderer/vertex.h"
 #include "core/graphicsOptions.h"
+#include "core/terrainVertex.h"
 
 #include <d3dcompiler.h>
 #include <algorithm>
@@ -59,7 +60,9 @@ D3D12_RESOURCE_BARRIER orderUav(ID3D12Resource* resource) {
 } // namespace
 
 void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, unsigned maxVertices,
-                      bool integratedProfile) {
+                      bool integratedProfile, unsigned vertexBytes) {
+    if (!core::validTerrainVertexBytes(vertexBytes))
+        throw std::invalid_argument("Invalid DX12 mesh stride");
     if (!device || !maxBatch || !maxVertices || !slots || slots > 65535 || maxBatch > 65535)
         throw std::invalid_argument("Invalid DX12 mesh limits");
     slots_ = slots;
@@ -92,9 +95,13 @@ void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, u
     constexpr const char* entries[NumPasses] = { "Count", "ScanPages", "Preflight", "CountFallbackCaps", "Compact", "Emit", "CopySurvivors",
                                                 "CountCaps", "EmitCaps" };
     const bool words = core::graphicsOption("ISOLITH_COPY_WORDS", integratedProfile, 0, 1) != 0;
-    const D3D_SHADER_MACRO rawCopy[] = {{"ISOLITH_COPY_WORDS", "1"}, {nullptr, nullptr}};
+    const auto stride = std::to_string(vertexBytes);
     for (unsigned i = 0; i < NumPasses; ++i) {
-        const auto* defines = words && i == CopySurvivors ? rawCopy : nullptr;
+        D3D_SHADER_MACRO options[8]{};
+        unsigned count = 0;
+        if (words && i == CopySurvivors) options[count++] = {"ISOLITH_COPY_WORDS", "1"};
+        options[count++] = {"ISOLITH_VERTEX_BYTES", stride.c_str()};
+        const auto* defines = options;
         const HRESULT compiled = D3DCompileFromFile(shader.c_str(), defines, D3D_COMPILE_STANDARD_FILE_INCLUDE,
                                                     entries[i], "cs_5_1", D3DCOMPILE_ENABLE_STRICTNESS,
                                                     0, &blob, &errors);

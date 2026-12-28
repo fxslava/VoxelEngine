@@ -1,7 +1,6 @@
 #include "editor/dx12EditorWorld.h"
 #include "editor/commands/editorUndo.h"
 #include "core/logger.h"
-#include "renderer/vertex.h"
 #include "rhi/dxHelper.h"
 #include "scene/sceneSerializer.h"
 
@@ -162,8 +161,9 @@ namespace editor {
             const auto& s = geometry->stats();
             core::GeometryCacheMetrics m;
             m.available = s.gpuFrame != 0;
-            m.vertexBytes = sizeof(renderer::vertex);
-            m.poolVertices = geometry->packet.view.SizeInBytes / sizeof(renderer::vertex);
+            const auto& view = geometry->packet.view;
+            m.vertexBytes = view.SizeInBytes;
+            m.poolVertices = view.StrideInBytes ? view.SizeInBytes / view.StrideInBytes : 0;
             m.liveVertices = m.reservedVertices = s.gpu.emittedVertices;
             m.liveBlocks = s.gpu.activePages - s.gpu.deferredPages;
             m.cachedChunks = s.resident;

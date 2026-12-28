@@ -2,3 +2,28 @@ assets/Mountain_Albedo.png filter=lfs diff=lfs merge=lfs -text
 assets/Mountain_Norm.png filter=lfs diff=lfs merge=lfs -text
 assets/mountain.r32 filter=lfs diff=lfs merge=lfs -text
 assets/mountain.bmp filter=lfs diff=lfs merge=lfs -text
+
+# Immutable demo inputs. Shared snapshots have one object per SHA-256 in LFS.
+assets/mountain_raw.r32 filter=lfs diff=lfs merge=lfs -text
+assets/heightmaps/*.r32 filter=lfs diff=lfs merge=lfs -text
+assets/scenes/**/*.voxel filter=lfs diff=lfs merge=lfs -text
+assets/scenes/**/*.vta filter=lfs diff=lfs merge=lfs -text
+assets/scenes/**/*.vxd filter=lfs diff=lfs merge=lfs -text
+assets/scenes/*.w6f filter=lfs diff=lfs merge=lfs -text
+
+# Match the published scene hashes on checkouts with either autocrlf setting.
+assets/scenes/Big.scene text eol=crlf
+assets/scenes/Canyon.scene text eol=lf
+assets/scenes/Foundry.scene text eol=crlf
+assets/scenes/Gallery.scene text eol=lf
+assets/scenes/Gallery.w6.json text eol=lf
+assets/scenes/LongRun.scene text eol=crlf
+assets/scenes/LongRun.w6.json text eol=crlf
+assets/scenes/MountainCaves.scene text eol=lf
+assets/scenes/MountainCaves.w6.json text eol=crlf
+assets/scenes/MountainVirtual.scene text eol=lf
+assets/scenes/MountainVirtual.w6.json text eol=lf
+assets/scenes/Section.scene text eol=lf
+assets/scenes/Section.w6.json text eol=lf
+assets/scenes/SplineGallery.scene text eol=lf
+assets/scenes/SplineGallery.w6.json text eol=lf

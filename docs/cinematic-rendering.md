@@ -23,17 +23,24 @@ GraphMemory samples allocation sizes and the D3D12MA local budget estimate every
 
 ## Reproduction on Windows
 
-Run PowerShell 7 from a clean checkout with Visual Studio x64 tools, CMake, Ninja, CUDA for the portable build and Python 3.11. Use new empty paths. Keep work under the reserved slot. The packaged scenes are independently copied from the tested 0.8.0 distribution. The original MountainCaves revision 288, snapshot 47b015f24c1fe1db, is never saved by a replay.
+Follow the [demo setup guide](demo-setup.md) for the current Git LFS checkout, dependencies and MountainCaves launch. Packaging reads the tracked assets/scenes tree. MountainCaves retains terrain revision 288, snapshot 47b015f24c1fe1db. Use a fresh output directory for each package.
 
 ~~~powershell
-./tools/build_cinematic.ps1 -DependencyCache D:/Projects/DX12Project/out/build/release/_deps
+git lfs pull origin
+python -B tools/verify_demo_assets.py
+./tools/build_cinematic.ps1
 foreach ($m in 'dx','cu') {
     ctest --test-dir out/w4-$m -R '^(EditorShortcuts|ProbeScheduler|SplineSweep|TerrainPhysics)$' --output-on-failure
 }
-./tools/package_cinematic.ps1 -Baseline ../Baseline -Destination ../Delivery -Extract ../Extracted
+./tools/package_cinematic.ps1 -Destination ../Delivery
+foreach ($edition in 'DX12','Portable') {
+    Expand-Archive -LiteralPath "../Delivery/Packages/ISOLITH-0.8.1-$edition.zip" -DestinationPath "../Extracted/$edition"
+}
 ~~~
 
-Launch device jobs only through the primary checkout's `tools/isolith_slot.ps1 benchmark -Slot S03 -Session $env:CODEX_THREAD_ID -Run { ... }` with the active session ID. Change directory to the integration checkout inside the block. Each command below runs serially. The baseline image comparison uses the unmodified extracted Wave 8 editors. Timing uses a separate checkout at the same commit with only `git apply --unidiff-zero tools/cine_baseline.patch` applied from this wave. Build it with this wave's driver and copy its executables over disposable 0.8.0 extractions in Timing. The instrumentation adds scope recording, texture counters and export of already collected frames.
+## Historical performance comparison
+
+Only the historical comparison needs the archived baseline and timing packages. Launch device jobs only through the primary checkout's `tools/isolith_slot.ps1 benchmark -Slot S03 -Session $env:CODEX_THREAD_ID -Run { ... }` with the active session ID. Change directory to the integration checkout inside the block. Each command below runs serially. The baseline image comparison uses the unmodified extracted Wave 8 editors. Timing uses a separate checkout at the same commit with only `git apply --unidiff-zero tools/cine_baseline.patch` applied from this wave. Build it with this wave's driver and copy its executables over disposable 0.8.0 extractions in Timing. The instrumentation adds scope recording, texture counters and export of already collected frames.
 
 ~~~powershell
 python -B tools/cine_validate.py ../Baseline ../Review compare

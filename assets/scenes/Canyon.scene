@@ -1,0 +1,43 @@
+{
+  "entities": [],
+  "format": "dx12engine.scene",
+  "name": "dx-live",
+  "version": 1,
+  "voxelSnapshot": {
+    "files": {
+      "terrain.vta": {
+        "bytes": 366309632,
+        "checksum": "456bebd4a48bc4f5"
+      }
+    },
+    "id": "d9a3d081c46e7130",
+    "revision": 0,
+    "terrainRevision": 1
+  },
+  "voxelWorld": {
+    "gridX": 256,
+    "gridY": 134,
+    "gridZ": 256,
+    "heightmapHeight": 4097,
+    "heightmapUri": "",
+    "heightmapWidth": 4097,
+    "lod0MaxDistance": 256.0,
+    "lod1MaxDistance": 512.0,
+    "meshCacheBudgetMB": 1024,
+    "renderMode": 1,
+    "streamingEnabled": true,
+    "streamingEvictMargin": 128.0,
+    "streamingRadius": 512.0,
+    "terrainHeight": 300.0,
+    "worldMax": [
+      2500.0,
+      2600.0,
+      2500.0
+    ],
+    "worldMin": [
+      -2500.0,
+      0.0,
+      -2500.0
+    ]
+  }
+}

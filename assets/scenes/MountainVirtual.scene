@@ -1,0 +1,43 @@
+{
+  "entities": [],
+  "format": "dx12engine.scene",
+  "name": "MountainVirtual",
+  "version": 1,
+  "voxelSnapshot": {
+    "files": {
+      "terrain.vta": {
+        "bytes": 91586912,
+        "checksum": "334595eeed9546c9"
+      }
+    },
+    "id": "e59950f860661f88",
+    "revision": 0,
+    "terrainRevision": 1
+  },
+  "voxelWorld": {
+    "gridX": 128,
+    "gridY": 20,
+    "gridZ": 128,
+    "heightmapHeight": 4097,
+    "heightmapUri": "",
+    "heightmapWidth": 4097,
+    "lod0MaxDistance": 256.0,
+    "lod1MaxDistance": 512.0,
+    "meshCacheBudgetMB": 1024,
+    "renderMode": 1,
+    "streamingEnabled": true,
+    "streamingEvictMargin": 128.0,
+    "streamingRadius": 512.0,
+    "terrainHeight": 300.0,
+    "worldMax": [
+      1000.0,
+      250.0,
+      1000.0
+    ],
+    "worldMin": [
+      -1000.0,
+      -50.0,
+      -1000.0
+    ]
+  }
+}

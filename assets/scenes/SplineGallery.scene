@@ -1,0 +1,2379 @@
+{
+  "entities": [
+    {
+      "name": "Clear opening",
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "000000000071105c",
+      "voxelBox": {
+        "centreOffset": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "cornerRadius": 2.0,
+        "extents": [
+          11.0,
+          13.0,
+          12.0
+        ]
+      },
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      },
+      "voxelPrimitive": {
+        "kind": 2
+      }
+    },
+    {
+      "name": "Outer casing",
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "000000000071105b",
+      "voxelBox": {
+        "centreOffset": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "cornerRadius": 3.0,
+        "extents": [
+          16.0,
+          18.0,
+          8.0
+        ]
+      },
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      },
+      "voxelPrimitive": {
+        "kind": 2
+      }
+    },
+    {
+      "name": "Section / Hollow portal",
+      "transform": {
+        "position": [
+          120.0,
+          157.0,
+          -335.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "000000000071105a",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": true
+      },
+      "voxelOperator": {
+        "blendRadius": 0.0,
+        "op": 1,
+        "operandA": "000000000071105b",
+        "operandB": "000000000071105c"
+      }
+    },
+    {
+      "name": "Aqueduct / Pier 2 / Path",
+      "transform": {
+        "position": [
+          122.0,
+          114.63999938964844,
+          -334.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "0000000000711055",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      },
+      "voxelPrimitive": {
+        "kind": 8
+      },
+      "voxelSpline": {
+        "closed": false,
+        "cornerRadius": 1.0,
+        "offsetX": 0.0,
+        "offsetY": 0.0,
+        "points": [
+          {
+            "height": 8.0,
+            "position": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "radius": 7.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 14.0
+          },
+          {
+            "height": 8.0,
+            "position": [
+              0.0,
+              28.360000610351563,
+              0.0
+            ],
+            "radius": 7.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 14.0
+          }
+        ],
+        "profile": 3,
+        "profileUuid": "0000000000000000",
+        "rotation": 0.0,
+        "scaleX": 1.0,
+        "scaleY": 1.0,
+        "sliceOrigin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "sliceRotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "smooth": true,
+        "thickness": 0.5,
+        "topRatio": 0.6000000238418579
+      }
+    },
+    {
+      "name": "Aqueduct / Pier 2",
+      "proceduralLayer": {
+        "blendMode": 0,
+        "blendRadius": 0.0,
+        "content": "0000000000711055",
+        "layerOrder": 84
+      },
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "0000000000711054",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      }
+    },
+    {
+      "name": "Aqueduct / Pier 1 / Path",
+      "transform": {
+        "position": [
+          126.0,
+          101.02999877929688,
+          -351.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "0000000000711053",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      },
+      "voxelPrimitive": {
+        "kind": 8
+      },
+      "voxelSpline": {
+        "closed": false,
+        "cornerRadius": 1.0,
+        "offsetX": 0.0,
+        "offsetY": 0.0,
+        "points": [
+          {
+            "height": 8.0,
+            "position": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "radius": 7.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 14.0
+          },
+          {
+            "height": 8.0,
+            "position": [
+              0.0,
+              40.970001220703125,
+              0.0
+            ],
+            "radius": 7.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 14.0
+          }
+        ],
+        "profile": 3,
+        "profileUuid": "0000000000000000",
+        "rotation": 0.0,
+        "scaleX": 1.0,
+        "scaleY": 1.0,
+        "sliceOrigin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "sliceRotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "smooth": true,
+        "thickness": 0.5,
+        "topRatio": 0.6000000238418579
+      }
+    },
+    {
+      "name": "Aqueduct / Pier 1",
+      "proceduralLayer": {
+        "blendMode": 0,
+        "blendRadius": 0.0,
+        "content": "0000000000711053",
+        "layerOrder": 82
+      },
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "0000000000711052",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      }
+    },
+    {
+      "name": "Drainage channel / Path",
+      "transform": {
+        "position": [
+          5.0,
+          110.0,
+          -404.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "0000000000711051",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      },
+      "voxelPrimitive": {
+        "kind": 8
+      },
+      "voxelSpline": {
+        "closed": false,
+        "cornerRadius": 1.0,
+        "offsetX": 0.0,
+        "offsetY": 0.0,
+        "points": [
+          {
+            "height": 6.0,
+            "position": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "radius": 0.8999999761581421,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 1.7999999523162842
+          },
+          {
+            "height": 6.0,
+            "position": [
+              28.0,
+              7.0,
+              19.0
+            ],
+            "radius": 0.8999999761581421,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 1.7999999523162842
+          },
+          {
+            "height": 6.0,
+            "position": [
+              65.0,
+              24.0,
+              36.0
+            ],
+            "radius": 0.8999999761581421,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 1.7999999523162842
+          },
+          {
+            "height": 6.0,
+            "position": [
+              85.0,
+              40.0,
+              59.0
+            ],
+            "radius": 0.8999999761581421,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 1.7999999523162842
+          },
+          {
+            "height": 6.0,
+            "position": [
+              91.0,
+              43.0,
+              92.0
+            ],
+            "radius": 0.8999999761581421,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 1.7999999523162842
+          },
+          {
+            "height": 6.0,
+            "position": [
+              91.0,
+              43.0,
+              108.0
+            ],
+            "radius": 0.8999999761581421,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 1.7999999523162842
+          }
+        ],
+        "profile": 6,
+        "profileUuid": "0000000000000000",
+        "rotation": 0.0,
+        "scaleX": 1.0,
+        "scaleY": 1.0,
+        "sliceOrigin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "sliceRotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "smooth": true,
+        "thickness": 2.0,
+        "topRatio": 0.6000000238418579
+      }
+    },
+    {
+      "name": "Drainage channel",
+      "proceduralLayer": {
+        "blendMode": 1,
+        "blendRadius": 0.0,
+        "content": "0000000000711051",
+        "layerOrder": 80
+      },
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "0000000000711050",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      }
+    },
+    {
+      "name": "Road deck / Path",
+      "transform": {
+        "position": [
+          3.0,
+          110.0,
+          -401.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "0000000000711047",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      },
+      "voxelPrimitive": {
+        "kind": 8
+      },
+      "voxelSpline": {
+        "closed": false,
+        "cornerRadius": 1.0,
+        "offsetX": 0.0,
+        "offsetY": 0.0,
+        "points": [
+          {
+            "height": 6.0,
+            "position": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "radius": 6.5,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 13.0
+          },
+          {
+            "height": 6.0,
+            "position": [
+              29.0,
+              7.0,
+              20.0
+            ],
+            "radius": 6.5,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 13.0
+          },
+          {
+            "height": 6.0,
+            "position": [
+              64.0,
+              24.0,
+              37.0
+            ],
+            "radius": 6.5,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 13.0
+          },
+          {
+            "height": 6.0,
+            "position": [
+              83.0,
+              40.0,
+              60.0
+            ],
+            "radius": 6.5,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 13.0
+          },
+          {
+            "height": 6.0,
+            "position": [
+              89.0,
+              43.0,
+              89.0
+            ],
+            "radius": 6.5,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 13.0
+          },
+          {
+            "height": 6.0,
+            "position": [
+              89.0,
+              43.0,
+              105.0
+            ],
+            "radius": 6.5,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 13.0
+          }
+        ],
+        "profile": 6,
+        "profileUuid": "0000000000000000",
+        "rotation": 0.0,
+        "scaleX": 1.0,
+        "scaleY": 1.0,
+        "sliceOrigin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "sliceRotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "smooth": true,
+        "thickness": 1.5,
+        "topRatio": 0.6000000238418579
+      }
+    },
+    {
+      "name": "Road deck",
+      "proceduralLayer": {
+        "blendMode": 0,
+        "blendRadius": 0.0,
+        "content": "0000000000711047",
+        "layerOrder": 70
+      },
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "0000000000711046",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      }
+    },
+    {
+      "name": "Causeway / Path",
+      "transform": {
+        "position": [
+          3.0,
+          104.0,
+          -401.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "000000000071103d",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      },
+      "voxelPrimitive": {
+        "kind": 8
+      },
+      "voxelSpline": {
+        "closed": false,
+        "cornerRadius": 1.0,
+        "offsetX": 0.0,
+        "offsetY": 0.0,
+        "points": [
+          {
+            "height": 12.0,
+            "position": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "radius": 12.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 24.0
+          },
+          {
+            "height": 12.0,
+            "position": [
+              29.0,
+              7.0,
+              20.0
+            ],
+            "radius": 12.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 24.0
+          },
+          {
+            "height": 12.0,
+            "position": [
+              64.0,
+              24.0,
+              37.0
+            ],
+            "radius": 12.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 24.0
+          },
+          {
+            "height": 12.0,
+            "position": [
+              83.0,
+              40.0,
+              60.0
+            ],
+            "radius": 12.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 24.0
+          },
+          {
+            "height": 12.0,
+            "position": [
+              89.0,
+              43.0,
+              89.0
+            ],
+            "radius": 12.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 24.0
+          },
+          {
+            "height": 12.0,
+            "position": [
+              89.0,
+              43.0,
+              105.0
+            ],
+            "radius": 12.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 24.0
+          }
+        ],
+        "profile": 4,
+        "profileUuid": "0000000000000000",
+        "rotation": 0.0,
+        "scaleX": 1.0,
+        "scaleY": 1.0,
+        "sliceOrigin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "sliceRotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "smooth": true,
+        "thickness": 0.5,
+        "topRatio": 0.5400000214576721
+      }
+    },
+    {
+      "name": "Causeway",
+      "proceduralLayer": {
+        "blendMode": 3,
+        "blendRadius": 1.5,
+        "content": "000000000071103d",
+        "layerOrder": 60
+      },
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "000000000071103c",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      }
+    },
+    {
+      "name": "Causeway / Foundation / Path",
+      "transform": {
+        "position": [
+          3.0,
+          80.0,
+          -401.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "0000000000711038",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      },
+      "voxelPrimitive": {
+        "kind": 8
+      },
+      "voxelSpline": {
+        "closed": false,
+        "cornerRadius": 1.0,
+        "offsetX": 0.0,
+        "offsetY": 0.0,
+        "points": [
+          {
+            "height": 49.0,
+            "position": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "radius": 21.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 42.0
+          },
+          {
+            "height": 49.0,
+            "position": [
+              29.0,
+              7.0,
+              20.0
+            ],
+            "radius": 21.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 42.0
+          },
+          {
+            "height": 49.0,
+            "position": [
+              64.0,
+              24.0,
+              37.0
+            ],
+            "radius": 21.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 42.0
+          },
+          {
+            "height": 49.0,
+            "position": [
+              83.0,
+              40.0,
+              60.0
+            ],
+            "radius": 21.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 42.0
+          },
+          {
+            "height": 49.0,
+            "position": [
+              89.0,
+              43.0,
+              89.0
+            ],
+            "radius": 21.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 42.0
+          },
+          {
+            "height": 49.0,
+            "position": [
+              89.0,
+              43.0,
+              105.0
+            ],
+            "radius": 21.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 42.0
+          }
+        ],
+        "profile": 4,
+        "profileUuid": "0000000000000000",
+        "rotation": 0.0,
+        "scaleX": 1.0,
+        "scaleY": 1.0,
+        "sliceOrigin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "sliceRotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "smooth": true,
+        "thickness": 0.5,
+        "topRatio": 0.4699999988079071
+      }
+    },
+    {
+      "name": "Causeway / Foundation",
+      "proceduralLayer": {
+        "blendMode": 3,
+        "blendRadius": 2.0,
+        "content": "0000000000711038",
+        "layerOrder": 55
+      },
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "0000000000711037",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      }
+    },
+    {
+      "name": "Spillway / Path",
+      "transform": {
+        "position": [
+          187.0,
+          155.25999450683594,
+          -320.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "0000000000711033",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      },
+      "voxelPrimitive": {
+        "kind": 8
+      },
+      "voxelSpline": {
+        "closed": false,
+        "cornerRadius": 1.0,
+        "offsetX": 0.0,
+        "offsetY": 0.0,
+        "points": [
+          {
+            "height": 16.0,
+            "position": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "radius": 7.5,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 15.0
+          },
+          {
+            "height": 16.0,
+            "position": [
+              -3.069999933242798,
+              -7.599999904632568,
+              -7.0
+            ],
+            "radius": 8.762206077575684,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 17.524412155151367
+          },
+          {
+            "height": 16.0,
+            "position": [
+              -11.109999656677246,
+              -14.880000114440918,
+              -14.0
+            ],
+            "radius": 8.863945960998535,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 17.72789192199707
+          },
+          {
+            "height": 16.0,
+            "position": [
+              -21.020000457763672,
+              -20.729999542236328,
+              -21.0
+            ],
+            "radius": 7.711679935455322,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 15.423359870910645
+          },
+          {
+            "height": 16.0,
+            "position": [
+              -29.010000228881836,
+              -36.36000061035156,
+              -28.0
+            ],
+            "radius": 6.364796161651611,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 12.729592323303223
+          },
+          {
+            "height": 16.0,
+            "position": [
+              -32.0,
+              -46.880001068115234,
+              -35.0
+            ],
+            "radius": 6.0616135597229,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 12.1232271194458
+          },
+          {
+            "height": 16.0,
+            "position": [
+              -28.850000381469727,
+              -52.4900016784668,
+              -42.0
+            ],
+            "radius": 7.08087682723999,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 14.16175365447998
+          },
+          {
+            "height": 16.0,
+            "position": [
+              -20.760000228881836,
+              -51.83000183105469,
+              -49.0
+            ],
+            "radius": 8.485480308532715,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 16.97096061706543
+          },
+          {
+            "height": 16.0,
+            "position": [
+              -10.850000381469727,
+              -55.470001220703125,
+              -56.0
+            ],
+            "radius": 8.984037399291992,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 17.968074798583984
+          },
+          {
+            "height": 16.0,
+            "position": [
+              -2.9100000858306885,
+              -63.900001525878906,
+              -63.0
+            ],
+            "radius": 8.11817741394043,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 16.23635482788086
+          },
+          {
+            "height": 16.0,
+            "position": [
+              0.0,
+              -71.33999633789063,
+              -70.0
+            ],
+            "radius": 6.683968544006348,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 13.367937088012695
+          },
+          {
+            "height": 16.0,
+            "position": [
+              -3.2300000190734863,
+              -76.02999877929688,
+              -77.0
+            ],
+            "radius": 6.000014781951904,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 12.000029563903809
+          },
+          {
+            "height": 16.0,
+            "position": [
+              -11.359999656677246,
+              -82.18000030517578,
+              -84.0
+            ],
+            "radius": 6.695140838623047,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 13.390281677246094
+          },
+          {
+            "height": 16.0,
+            "position": [
+              -21.280000686645508,
+              -88.56999969482422,
+              -91.0
+            ],
+            "radius": 8.130250930786133,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 16.260501861572266
+          },
+          {
+            "height": 16.0,
+            "position": [
+              -29.15999984741211,
+              -93.51000213623047,
+              -98.0
+            ],
+            "radius": 8.98591136932373,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 17.97182273864746
+          },
+          {
+            "height": 16.0,
+            "position": [
+              -31.989999771118164,
+              -97.13999938964844,
+              -105.0
+            ],
+            "radius": 8.475431442260742,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 16.950862884521484
+          },
+          {
+            "height": 16.0,
+            "position": [
+              -28.690000534057617,
+              -101.38999938964844,
+              -112.0
+            ],
+            "radius": 7.068144798278809,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 14.136289596557617
+          },
+          {
+            "height": 16.0,
+            "position": [
+              -20.510000228881836,
+              -105.16999816894531,
+              -119.0
+            ],
+            "radius": 6.05790376663208,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 12.11580753326416
+          },
+          {
+            "height": 16.0,
+            "position": [
+              -10.600000381469727,
+              -110.58999633789063,
+              -126.0
+            ],
+            "radius": 6.373518943786621,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 12.747037887573242
+          },
+          {
+            "height": 16.0,
+            "position": [
+              -2.759999990463257,
+              -114.91000366210938,
+              -133.0
+            ],
+            "radius": 7.724815845489502,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 15.449631690979004
+          },
+          {
+            "height": 16.0,
+            "position": [
+              -0.009999999776482582,
+              -117.37999725341797,
+              -140.0
+            ],
+            "radius": 8.869418144226074,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 17.73883628845215
+          },
+          {
+            "height": 16.0,
+            "position": [
+              -3.4000000953674316,
+              -121.08999633789063,
+              -147.0
+            ],
+            "radius": 8.754983901977539,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 17.509967803955078
+          },
+          {
+            "height": 16.0,
+            "position": [
+              -11.619999885559082,
+              -124.3499984741211,
+              -154.0
+            ],
+            "radius": 7.486722946166992,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 14.973445892333984
+          }
+        ],
+        "profile": 1,
+        "profileUuid": "0000000000000000",
+        "rotation": 0.0,
+        "scaleX": 1.0,
+        "scaleY": 1.0,
+        "sliceOrigin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "sliceRotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "smooth": true,
+        "thickness": 0.5,
+        "topRatio": 0.6000000238418579
+      }
+    },
+    {
+      "name": "Spillway",
+      "proceduralLayer": {
+        "blendMode": 4,
+        "blendRadius": 1.399999976158142,
+        "content": "0000000000711033",
+        "layerOrder": 50
+      },
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "0000000000711032",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      }
+    },
+    {
+      "name": "Karst / Path",
+      "transform": {
+        "position": [
+          151.0,
+          164.0,
+          -353.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "0000000000711029",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      },
+      "voxelPrimitive": {
+        "kind": 8
+      },
+      "voxelSpline": {
+        "closed": false,
+        "cornerRadius": 1.0,
+        "offsetX": 0.0,
+        "offsetY": 0.0,
+        "points": [
+          {
+            "height": 14.0,
+            "position": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "radius": 7.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 14.0
+          },
+          {
+            "height": 19.0,
+            "position": [
+              -1.0,
+              0.0,
+              38.0
+            ],
+            "radius": 13.0,
+            "roll": -24.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 26.0
+          },
+          {
+            "height": 16.0,
+            "position": [
+              3.0,
+              1.0,
+              67.0
+            ],
+            "radius": 7.5,
+            "roll": 8.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 15.0
+          },
+          {
+            "height": 31.0,
+            "position": [
+              11.0,
+              -2.0,
+              94.0
+            ],
+            "radius": 18.5,
+            "roll": 27.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 37.0
+          },
+          {
+            "height": 12.0,
+            "position": [
+              -1.0,
+              -10.0,
+              121.0
+            ],
+            "radius": 10.5,
+            "roll": -14.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 21.0
+          },
+          {
+            "height": 20.0,
+            "position": [
+              4.0,
+              -13.0,
+              183.0
+            ],
+            "radius": 7.5,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 15.0
+          }
+        ],
+        "profile": 1,
+        "profileUuid": "0000000000000000",
+        "rotation": 0.0,
+        "scaleX": 1.0,
+        "scaleY": 1.0,
+        "sliceOrigin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "sliceRotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "smooth": true,
+        "thickness": 0.5,
+        "topRatio": 0.6000000238418579
+      }
+    },
+    {
+      "name": "Karst",
+      "proceduralLayer": {
+        "blendMode": 4,
+        "blendRadius": 1.7999999523162842,
+        "content": "0000000000711029",
+        "layerOrder": 40
+      },
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "0000000000711028",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      }
+    },
+    {
+      "name": "Vault / Path",
+      "transform": {
+        "position": [
+          58.0,
+          158.0,
+          -335.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "000000000071101f",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      },
+      "voxelPrimitive": {
+        "kind": 8
+      },
+      "voxelSpline": {
+        "closed": false,
+        "cornerRadius": 1.0,
+        "offsetX": 0.0,
+        "offsetY": 0.0,
+        "points": [
+          {
+            "height": 23.0,
+            "position": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "radius": 8.5,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 17.0
+          },
+          {
+            "height": 23.0,
+            "position": [
+              0.0,
+              0.0,
+              44.0
+            ],
+            "radius": 8.5,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 17.0
+          },
+          {
+            "height": 23.0,
+            "position": [
+              7.0,
+              0.0,
+              67.0
+            ],
+            "radius": 8.5,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 17.0
+          },
+          {
+            "height": 23.0,
+            "position": [
+              10.0,
+              0.0,
+              100.0
+            ],
+            "radius": 8.5,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 17.0
+          },
+          {
+            "height": 23.0,
+            "position": [
+              3.0,
+              0.0,
+              147.0
+            ],
+            "radius": 8.5,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 17.0
+          }
+        ],
+        "profile": 5,
+        "profileUuid": "0000000000000000",
+        "rotation": 0.0,
+        "scaleX": 1.0,
+        "scaleY": 1.0,
+        "sliceOrigin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "sliceRotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "smooth": true,
+        "thickness": 0.5,
+        "topRatio": 0.6000000238418579
+      }
+    },
+    {
+      "name": "Vault",
+      "proceduralLayer": {
+        "blendMode": 1,
+        "blendRadius": 0.0,
+        "content": "000000000071101f",
+        "layerOrder": 30
+      },
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "000000000071101e",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      }
+    },
+    {
+      "name": "Switchback / Path",
+      "transform": {
+        "position": [
+          92.0,
+          162.0,
+          -340.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "0000000000711015",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      },
+      "voxelPrimitive": {
+        "kind": 8
+      },
+      "voxelSpline": {
+        "closed": false,
+        "cornerRadius": 1.0,
+        "offsetX": 0.0,
+        "offsetY": 0.0,
+        "points": [
+          {
+            "height": 18.0,
+            "position": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "radius": 9.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 18.0
+          },
+          {
+            "height": 18.0,
+            "position": [
+              0.0,
+              0.0,
+              42.0
+            ],
+            "radius": 9.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 18.0
+          },
+          {
+            "height": 18.0,
+            "position": [
+              5.0,
+              0.0,
+              62.0
+            ],
+            "radius": 9.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 18.0
+          },
+          {
+            "height": 18.0,
+            "position": [
+              24.0,
+              2.0,
+              84.0
+            ],
+            "radius": 9.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 18.0
+          },
+          {
+            "height": 18.0,
+            "position": [
+              30.0,
+              -2.0,
+              113.0
+            ],
+            "radius": 9.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 18.0
+          },
+          {
+            "height": 18.0,
+            "position": [
+              12.0,
+              -4.0,
+              143.0
+            ],
+            "radius": 9.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 18.0
+          },
+          {
+            "height": 18.0,
+            "position": [
+              -1.0,
+              -6.0,
+              186.0
+            ],
+            "radius": 9.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 18.0
+          }
+        ],
+        "profile": 0,
+        "profileUuid": "0000000000000000",
+        "rotation": 0.0,
+        "scaleX": 1.0,
+        "scaleY": 1.0,
+        "sliceOrigin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "sliceRotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "smooth": true,
+        "thickness": 0.5,
+        "topRatio": 0.6000000238418579
+      }
+    },
+    {
+      "name": "Switchback",
+      "proceduralLayer": {
+        "blendMode": 1,
+        "blendRadius": 0.0,
+        "content": "0000000000711015",
+        "layerOrder": 20
+      },
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "0000000000711014",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      }
+    },
+    {
+      "name": "Aqueduct / Path",
+      "transform": {
+        "position": [
+          126.0,
+          149.0,
+          -354.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "0000000000711065",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      },
+      "voxelPrimitive": {
+        "kind": 8
+      },
+      "voxelSpline": {
+        "closed": false,
+        "cornerRadius": 1.0,
+        "offsetX": 0.0,
+        "offsetY": 0.0,
+        "points": [
+          {
+            "height": 21.0,
+            "position": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "radius": 10.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 20.0
+          },
+          {
+            "height": 21.0,
+            "position": [
+              -4.0,
+              1.0,
+              18.0
+            ],
+            "radius": 10.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 20.0
+          },
+          {
+            "height": 21.0,
+            "position": [
+              -5.0,
+              3.0,
+              33.0
+            ],
+            "radius": 10.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 20.0
+          },
+          {
+            "height": 21.0,
+            "position": [
+              0.0,
+              4.0,
+              45.0
+            ],
+            "radius": 10.0,
+            "roll": 0.0,
+            "tangent": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "width": 20.0
+          }
+        ],
+        "profile": 7,
+        "profileUuid": "000000000071105a",
+        "rotation": 0.0,
+        "scaleX": 1.0,
+        "scaleY": 1.0,
+        "sliceOrigin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "sliceRotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "smooth": true,
+        "thickness": 0.5,
+        "topRatio": 0.6000000238418579
+      }
+    },
+    {
+      "name": "Aqueduct",
+      "proceduralLayer": {
+        "blendMode": 0,
+        "blendRadius": 0.0,
+        "content": "0000000000711065",
+        "layerOrder": 100
+      },
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "uuid": "0000000000711064",
+      "voxelNode": {
+        "enabled": true,
+        "expanded": false,
+        "group": false,
+        "locked": false,
+        "parentGroup": "0000000000000000",
+        "profileOnly": false
+      }
+    }
+  ],
+  "format": "dx12engine.scene",
+  "name": "SplineGallery",
+  "version": 1,
+  "virtualMaterial": {
+    "components": 32,
+    "enabled": true,
+    "field": "Mountain.w6f",
+    "gain": 1.0,
+    "lod": 5,
+    "seed": 7349,
+    "version": 1,
+    "view": 0
+  },
+  "voxelLayerSettings": [
+    {
+      "baked": true,
+      "id": 1246706473855143602,
+      "locked": false,
+      "name": "West adit / sculpted floor",
+      "visible": true
+    }
+  ],
+  "voxelSnapshot": {
+    "files": {
+      "terrain.vta": {
+        "bytes": 95328128,
+        "checksum": "4f70260caa2e9ace"
+      }
+    },
+    "id": "7fdaedbc51ffda7a",
+    "revision": 0,
+    "terrainRevision": 3
+  },
+  "voxelWorld": {
+    "gridX": 128,
+    "gridY": 20,
+    "gridZ": 128,
+    "heightmapHeight": 4097,
+    "heightmapUri": "",
+    "heightmapWidth": 4097,
+    "lod0MaxDistance": 256.0,
+    "lod1MaxDistance": 512.0,
+    "meshCacheBudgetMB": 1024,
+    "renderMode": 1,
+    "streamingEnabled": true,
+    "streamingEvictMargin": 128.0,
+    "streamingRadius": 512.0,
+    "terrainHeight": 300.0,
+    "worldMax": [
+      1000.0,
+      250.0,
+      1000.0
+    ],
+    "worldMin": [
+      -1000.0,
+      -50.0,
+      -1000.0
+    ]
+  }
+}

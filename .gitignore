@@ -78,11 +78,11 @@ engineConfig.json
 # =========================================
 # Large local working files
 # =========================================
-# Source heightfields and archived research material. These are inputs and
-# scratch, not deliverables, and git keeps every byte of them forever -- the two
-# below alone are 125 MB, which every future clone would pay for. Keep them out
-# of the repo and distribute them alongside it.
+# Keep loose heightfield experiments local. The named source grids are LFS inputs.
 *.r32
+!/assets/mountain.r32
+!/assets/mountain_raw.r32
+!/assets/heightmaps/Canyon.r32
 *.rar
 
 # Per-iteration frame dumps from the wave-CA encoder experiments (~2 MB each,
@@ -97,15 +97,51 @@ docs/voxelEncoder/photo_*.jpg
 # would carry a second copy of the codebase per revision of it.
 repomix-output.xml
 
-# The baked VoxelLayer sidecars and the per-scene directory they live in. These
-# are the durable tier BELOW the L2 warm cache, but they are still generated:
-# every byte of one is reproducible by re-running the voxelize pass over the
-# scene's source geometry. A single observed sidecar was 159 MB, and git would
-# keep that forever, per revision of it, for every clone -- while the scene file
-# that regenerates it is 4 KB. Distribute bakes alongside the repo, never in it.
+# Ignore mutable layers except the exact published snapshot files.
 *.voxel
 *.layers/
-
+*.vta
+*.vxd
+*.w6f
+!/assets/scenes/Mountain.w6f
+!/assets/scenes/Canyon.layers/
+/assets/scenes/Canyon.layers/*
+!/assets/scenes/Canyon.layers/d9a3d081c46e7130/
+/assets/scenes/Canyon.layers/d9a3d081c46e7130/*
+!/assets/scenes/Canyon.layers/d9a3d081c46e7130/terrain.vta
+!/assets/scenes/Gallery.layers/
+/assets/scenes/Gallery.layers/*
+!/assets/scenes/Gallery.layers/c8345399217bc1ae/
+/assets/scenes/Gallery.layers/c8345399217bc1ae/*
+!/assets/scenes/Gallery.layers/c8345399217bc1ae/terrain.vta
+!/assets/scenes/LongRun.layers/
+/assets/scenes/LongRun.layers/*
+!/assets/scenes/LongRun.layers/e59950f860661f88/
+/assets/scenes/LongRun.layers/e59950f860661f88/*
+!/assets/scenes/LongRun.layers/e59950f860661f88/terrain.vta
+!/assets/scenes/Mountain.layers/
+/assets/scenes/Mountain.layers/*
+!/assets/scenes/Mountain.layers/0123456789abcdef.voxel
+!/assets/scenes/MountainCaves.layers/
+/assets/scenes/MountainCaves.layers/*
+!/assets/scenes/MountainCaves.layers/47b015f24c1fe1db/
+/assets/scenes/MountainCaves.layers/47b015f24c1fe1db/*
+!/assets/scenes/MountainCaves.layers/47b015f24c1fe1db/terrain.vta
+!/assets/scenes/MountainVirtual.layers/
+/assets/scenes/MountainVirtual.layers/*
+!/assets/scenes/MountainVirtual.layers/e59950f860661f88/
+/assets/scenes/MountainVirtual.layers/e59950f860661f88/*
+!/assets/scenes/MountainVirtual.layers/e59950f860661f88/terrain.vta
+!/assets/scenes/Section.layers/
+/assets/scenes/Section.layers/*
+!/assets/scenes/Section.layers/c8345399217bc1ae/
+/assets/scenes/Section.layers/c8345399217bc1ae/*
+!/assets/scenes/Section.layers/c8345399217bc1ae/terrain.vta
+!/assets/scenes/SplineGallery.layers/
+/assets/scenes/SplineGallery.layers/*
+!/assets/scenes/SplineGallery.layers/7fdaedbc51ffda7a/
+/assets/scenes/SplineGallery.layers/7fdaedbc51ffda7a/*
+!/assets/scenes/SplineGallery.layers/7fdaedbc51ffda7a/terrain.vta
 
 .claude/
 desktop.ini

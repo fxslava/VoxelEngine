@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "enabled": true,
+  "field": "Mountain.w6f",
+  "seed": 7349,
+  "lod": 5,
+  "components": 32,
+  "gain": 1,
+  "view": 0
+}

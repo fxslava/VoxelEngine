@@ -54,10 +54,12 @@ namespace compute::svo {
         // Lifecycle barriers for the scene owner. On I/O failure close() retains dirty RAM
         // and returns false. Resolve the error and retry before destroying the provider.
         bool open(const std::filesystem::path& directory, size_t ramChunks = 256,
-                  size_t queueDepth = 64, size_t maxKeys = 1024 * 1024);
+                  size_t queueDepth = 64, size_t maxKeys = 1024 * 1024,
+                  const std::filesystem::path& terrainBase = {});
         bool openSnapshot(const std::filesystem::path& sourceDirectory,
                           const std::filesystem::path& freshDirectory, size_t ramChunks = 256,
-                          size_t queueDepth = 64, size_t maxKeys = 1024 * 1024);
+                          size_t queueDepth = 64, size_t maxKeys = 1024 * 1024,
+                          const std::filesystem::path& terrainBase = {});
         // Call before authoring. A legacy journal adopts its scene coordinates once.
         // Changes to a populated tagged grid require explicit resampling elsewhere.
         bool bindGrid(const VoxelEditGrid& grid);

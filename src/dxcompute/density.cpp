@@ -1,3 +1,4 @@
+#include "core/assetInput.h"
 #include "dxcompute/density.h"
 #include "dxcompute/dispatchPages.h"
 #include "compute/svo/csgCompiler.h"
@@ -323,7 +324,7 @@ namespace dxcompute {
         const auto directory = editor::editDirectory(scene);
         if (directory.empty()) throw std::runtime_error("Missing scene generation");
         if (std::filesystem::exists(directory / "edits.vxd") ||
-            std::filesystem::exists(directory / "terrain.vta")) {
+            std::filesystem::exists(core::assetInput(directory / "terrain.vta"))) {
             auto edits = editor::openEditsIn(directory);
             if (!editor::bindEditGrid(edits,core::SceneSerializer::voxelSettingsOf(registry_)))
                 throw std::runtime_error("Invalid edit journal or incompatible grid");
@@ -382,7 +383,7 @@ namespace dxcompute {
                 scene.get<core::VoxelLayerComponent>(e).source != core::VoxelLayerSource::Frozen) return false;
             const auto id = scene.get<core::UUIDComponent>(e).value;
             auto asset = std::make_shared<LayerAsset>();
-            asset->path = dir / (core::uuidToString(id) + ".voxel");
+            asset->path = core::assetInput(dir / (core::uuidToString(id) + ".voxel"));
             asset->source = std::make_shared<RawLayer>(asset->path,grid,id);
             if (!asset->source->preflight()) return false;
             assets.push_back(std::move(asset));

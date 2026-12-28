@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <map>
 #include <set>
 #include <mutex>
@@ -105,9 +106,9 @@ bool matches(const TerrainDesc& d, uint64_t layer, TerrainKind k, VoxelChunkKey 
     return d.layer==layer && d.kind==k && (k==TerrainKind::Height || q.y==d.key.y);
 }
 bool covers(const TerrainDesc& d, int32_t y) { return d.key.y<=y && y<=d.lastY; }
-bool load(FILE* f, const Location& l, TerrainPage& p) {
+bool load(FILE* f, const Location& l, TerrainPage& p, uint64_t origin=0) {
     if(l.staged) { p=*l.staged; return true; }
-    if (!f || !seek(f,l.offset)) return false;
+    if (!f || !seek(f,l.offset-origin)) return false;
     p.desc=l.d;
     p.bytes.resize(payload(l.d.kind));
     return std::fread(p.bytes.data(),1,p.bytes.size(),f)==p.bytes.size() &&
@@ -333,7 +334,16 @@ struct TerrainStore::Impl {
     std::mutex writer,publication,mutex;
     std::condition_variable cv;
     std::thread worker;
-    fs::path path;
+    // Index, history and cache use offsets into the logical concatenation
+    // [immutable VTA, private append log]. Only file I/O translates offsets.
+    fs::path path, base;
+    uint64_t baseBytes=0;
+    uint64_t privateBytes() const { return end-baseBytes; }
+    bool readPage(File& source, FILE* journal, const Location& l, TerrainPage& page) const {
+        if(l.offset>=baseBytes) return load(journal,l,page,baseBytes);
+        if(!source) source=fileAt(base);
+        return load(source.get(),l,page);
+    }
     std::shared_ptr<Index> live;
     std::shared_ptr<const PreviewFrame> preview;
     History history;
@@ -364,8 +374,8 @@ struct TerrainStore::Impl {
     std::deque<Location> queue;
     bool stop=false;
 
-    bool scan(FILE* f, uint64_t size, bool verify) {
-        auto next=std::make_shared<Index>();
+    bool scan(FILE* f, uint64_t size, bool verify, uint64_t* fingerprint=nullptr) {
+        auto next=live ? std::make_shared<Index>(*live) : std::make_shared<Index>();
         Delta delta;
         uint64_t pos=0, digest=0;
         while(size-pos>=sizeof(Header)) {
@@ -373,17 +383,20 @@ struct TerrainStore::Impl {
             if(!seek(f,pos) || std::fread(&h,sizeof(h),1,f)!=1 || h[0]!=0x31415456 ||
                h[1]<Put || h[1]>Redo || pair64(h[2],h[3])!=seq+1 ||
                pair64(h[22],h[23])!=hashBytes(h.data(),22*4)) return false;
+            // Header checksums include each payload checksum. Bind recovery
+            // to the same snapshot even if a checkout was changed in place.
+            if(fingerprint) *fingerprint=hashBytes(&h,sizeof(h),*fingerprint);
             pos+=sizeof(h);
             auto op=Code(h[1]);
             auto sum=pair64(h[17],h[18]);
             if(op<=Remove) {
                 auto d=decode(h);
                 if(!valid(d)) return false;
-                Location l{d, op==Put ? pos : 0,sum,h[19]==1};
+                Location l{d, op==Put ? baseBytes+pos : 0,sum,h[19]==1};
                 if(op==Put) {
                     if(size-pos<payload(d.kind)) break;
                     TerrainPage scratch;
-                    if(verify && !load(f,l,scratch)) return false;
+                    if(verify && !load(f,l,scratch,baseBytes)) return false;
                     pos+=payload(d.kind);
                 }
                 if(!apply(*next,delta,l,seq+1)) return false;
@@ -395,29 +408,29 @@ struct TerrainStore::Impl {
             if(op!=Commit && (!delta.empty() || !history.replay(op,*next,seq+1))) return false;
             grid=g;
             ++seq;
-            end=pos;
+            end=baseBytes+pos;
             digest=0;
             history.publish(op,std::move(delta));
             delta.clear();
             live=next;
             next=std::make_shared<Index>(*live);
         }
-        return !verify || size==end;
+        return !verify || size==privateBytes();
     }
 
     File start() {
         std::error_code ec;
         auto size=fs::file_size(path,ec);
-        if(ec || size<end) return File(nullptr,std::fclose);
-        if(size>end) fs::resize_file(path,end,ec);
+        if(ec || size<privateBytes()) return File(nullptr,std::fclose);
+        if(size>privateBytes()) fs::resize_file(path,privateBytes(),ec);
         auto f=fileAt(path,true);
-        if(ec || !f || !seek(f.get(),end)) f.reset();
+        if(ec || !f || !seek(f.get(),privateBytes())) f.reset();
         return f;
     }
     bool finish(FILE* f, Code op, uint64_t pos, uint64_t digest, std::shared_ptr<Index> next, Delta&& delta) {
         if (!fitsJournal(pos,sizeof(Header))) return false;
         Header marker=header(op,seq+1,grid,{},digest);
-        if(!seek(f,pos) || std::fwrite(&marker,sizeof(marker),1,f)!=1 || !syncFile(f)) return false;
+        if(!seek(f,pos-baseBytes) || std::fwrite(&marker,sizeof(marker),1,f)!=1 || !syncFile(f)) return false;
         history.publish(op,std::move(delta));
         std::lock_guard gate(publication);
         std::lock_guard lock(mutex);
@@ -445,6 +458,7 @@ struct TerrainStore::Impl {
     }
     void run() {
         auto f=fileAt(path);
+        File source{nullptr,std::fclose};
         std::unique_lock lock(mutex);
         for(;;) {
             cv.wait(lock,[&]{return stop || !queue.empty();});
@@ -452,7 +466,7 @@ struct TerrainStore::Impl {
             auto l=queue.front();
             lock.unlock();
             auto p=std::make_shared<TerrainPage>();
-            bool ok=load(f.get(),l,*p);
+            bool ok=readPage(source,f.get(),l,*p);
             lock.lock();
             queue.pop_front();
             cv.notify_all();
@@ -477,7 +491,7 @@ struct TerrainStore::Impl {
 
 TerrainStore::TerrainStore():m(std::make_unique<Impl>()) {}
 TerrainStore::~TerrainStore() { close(); }
-bool TerrainStore::open(const fs::path& directory, size_t cacheBytes, size_t queue) {
+bool TerrainStore::open(const fs::path& directory, size_t cacheBytes, size_t queue, const fs::path& immutableBase) {
     if(directory.empty() || m->live || cacheBytes<4096 || !queue) return false;
     auto p=std::make_unique<Impl>();
     p->path=directory/"terrain.vta";
@@ -487,12 +501,47 @@ bool TerrainStore::open(const fs::path& directory, size_t cacheBytes, size_t que
     std::error_code ec;
     fs::create_directories(directory,ec);
     if(ec) return false;
+    const auto marker=directory/"terrain.base";
+    const auto delta=directory/"terrain.delta";
+    const bool recovering=fs::exists(marker,ec);
+    if(ec) return false;
+    if(recovering || !immutableBase.empty()) {
+        if(fs::exists(p->path,ec) || ec) return false;
+        p->path=delta;
+        uint64_t expected=0;
+        if(recovering) {
+            std::ifstream in(marker,std::ios::binary);
+            std::string name;
+            if(!std::getline(in,name) || !(in>>expected) || !fs::is_regular_file(delta,ec)) return false;
+            p->base=fs::u8path(name);
+            if(!immutableBase.empty() && !fs::equivalent(p->base,immutableBase,ec)) return false;
+            if(fs::equivalent(p->base,delta,ec) || ec) return false;
+        } else {
+            if(fs::exists(delta,ec) || ec) return false;
+            p->base=fs::absolute(immutableBase,ec);
+        }
+        if(ec || !p->base.is_absolute() || !fs::is_regular_file(p->base,ec)) return false;
+        const auto bytes=fs::file_size(p->base,ec);
+        auto input=fileAt(p->base);
+        uint64_t fingerprint=14695981039346656037ull;
+        if(ec || !bytes || !input || !p->scan(input.get(),bytes,false,&fingerprint) || p->end!=bytes)
+            return false; // never repair, truncate or append to the base
+        p->baseBytes=bytes;
+        if(recovering) {
+            if(fingerprint!=expected) return false;
+        } else {
+            std::ofstream out(marker,std::ios::binary);
+            out<<p->base.u8string()<<'\n'<<fingerprint<<'\n';
+            out.close();
+            if(!out) return false;
+        }
+    } else if(fs::exists(delta,ec) || ec) return false;
     if(!fs::exists(p->path,ec) && (ec || !fileAt(p->path,true,true))) return false;
     auto size=fs::file_size(p->path,ec);
     auto f=fileAt(p->path);
     if(ec || !f || !p->scan(f.get(),size,false)) return false;
     f.reset();
-    if(size!=p->end) fs::resize_file(p->path,p->end,ec);
+    if(size!=p->privateBytes()) fs::resize_file(p->path,p->privateBytes(),ec);
     if(ec) return false;
     p->counts.metadataBytes=sizeof(Index)+p->live->columns*(sizeof(Entries)+64)
         +p->live->pages*sizeof(Location)+p->live->stamps*sizeof(Stamp)+p->history.changes*sizeof(Change);
@@ -519,7 +568,7 @@ void TerrainStore::close() {
     m->settings.clear();
     m->layerRevision=0;
     m->grid={};
-    m->focusView=m->view=m->seq=m->end=0;
+    m->focusView=m->view=m->seq=m->end=m->baseBytes=0;
     m->counts={};
 }
 bool TerrainStore::bindGrid(VoxelEditGrid g) {
@@ -741,7 +790,7 @@ std::vector<TerrainLayerInfo> TerrainStore::layerList() const {
 TerrainStats TerrainStore::stats() const {
     std::lock_guard lock(m->mutex);
     auto c=m->counts;
-    c.diskBytes=m->end;
+    c.diskBytes=m->privateBytes();
     c.queueDepth=m->queue.size();
     if(m->live) c.pages=m->live->pages;
     return c;
@@ -753,17 +802,24 @@ bool TerrainStore::saveTo(const fs::path& directory, uint64_t expected) {
     fs::create_directories(directory,ec);
     if(ec) return false;
     auto target=directory/"terrain.vta";
-    if(fs::equivalent(target,m->path,ec)) return false;
+    if(fs::equivalent(target,m->path,ec) || fs::equivalent(directory,m->path.parent_path(),ec)) return false;
     auto tmp=directory/"terrain.vta.saving";
-    auto in=fileAt(m->path), out=fileAt(tmp,true,true);
-    if(!in || !out) return false;
-    std::array<uint8_t,65536> buffer;
-    bool ok=true;
-    for(uint64_t left=m->end;left && ok;) {
-        auto n=size_t((std::min)(left,uint64_t(buffer.size())));
-        ok=std::fread(buffer.data(),1,n,in.get())==n && std::fwrite(buffer.data(),1,n,out.get())==n;
-        left-=n;
-    }
+    if(m->baseBytes && (fs::equivalent(target,m->base,ec) || fs::equivalent(tmp,m->base,ec))) return false;
+    auto out=fileAt(tmp,true,true);
+    if(!out) return false;
+    auto append=[&](const fs::path& path,uint64_t left) {
+        auto in=fileAt(path);
+        if(!in) return false;
+        std::array<uint8_t,65536> buffer;
+        while(left) {
+            auto n=size_t((std::min)(left,uint64_t(buffer.size())));
+            if(std::fread(buffer.data(),1,n,in.get())!=n || std::fwrite(buffer.data(),1,n,out.get())!=n)
+                return false;
+            left-=n;
+        }
+        return true;
+    };
+    bool ok=(!m->baseBytes || append(m->base,m->baseBytes)) && append(m->path,m->privateBytes());
     Impl verify;
     ok=ok && syncFile(out.get()) && verify.scan(out.get(),m->end,true) && verify.seq==m->seq;
     out.reset();
@@ -810,12 +866,12 @@ VoxelRead TerrainStore::read(VoxelChunkKey q,TerrainStack& out,bool wait) const 
         } pin{*m,lock,tail};
         if(tail) ++m->tailReaders;
         lock.unlock();
-        File f{nullptr,std::fclose};
+        File f{nullptr,std::fclose},source{nullptr,std::fclose};
         for(size_t i=0;i<n;++i) {
             if(batch[i].staged) { ready.push_back(batch[i].staged); continue; }
-            if(!f) f=fileAt(path);
+            if(!f && batch[i].offset>=m->baseBytes) f=fileAt(path);
             auto p=std::make_shared<TerrainPage>();
-            if(!load(f.get(),batch[i],*p)) return VoxelRead::Failed;
+            if(!m->readPage(source,f.get(),batch[i],*p)) return VoxelRead::Failed;
             ready.push_back(p);
         }
         lock.lock();
@@ -846,10 +902,11 @@ VoxelRead TerrainStore::lookup(uint64_t layer,TerrainKind k,VoxelChunkKey q,Terr
     if(!hit) return VoxelRead::Missing;
     auto l=*hit;
     if(l.staged) { out=*l.staged; return VoxelRead::Ready; }
-    auto path=m->path;
+    const bool shared=l.offset<m->baseBytes;
+    auto path=shared ? m->base : m->path;
     const bool tail=l.offset>=m->end;
     if(!tail) lock.unlock();
-    bool ok=load(fileAt(path).get(),l,out);
+    bool ok=load(fileAt(path).get(),l,out,shared ? 0 : m->baseBytes);
     if(!tail) lock.lock();
     if(ok) ++m->counts.reads;
     else ++m->counts.errors;
@@ -860,7 +917,7 @@ struct TerrainStore::Transaction::State {
     Impl& owner;
     std::unique_lock<std::mutex> writer;
     std::shared_ptr<Index> next;
-    File file{nullptr,std::fclose};
+    File file{nullptr,std::fclose},source{nullptr,std::fclose};
     uint64_t pos=0,digest=0;
     Delta delta;
     std::shared_ptr<Index> rollback;
@@ -898,7 +955,7 @@ struct TerrainStore::Transaction::State {
         if(file) {
             file.reset();
             std::error_code ec;
-            if(fs::file_size(owner.path,ec)>owner.end && !ec) fs::resize_file(owner.path,owner.end,ec);
+            if(fs::file_size(owner.path,ec)>owner.privateBytes() && !ec) fs::resize_file(owner.path,owner.privateBytes(),ec);
         }
     }
     bool append(const TerrainDesc& d,const std::vector<uint8_t>* data) {
@@ -947,7 +1004,7 @@ struct TerrainStore::Transaction::State {
         Header h=header(data ? Put : Remove,owner.seq+1,owner.grid,d,sum,complete);
         Location l{d,data ? pos+sizeof(h) : 0,sum,complete};
         l.d.partial=!complete;
-        if(!apply(*next,delta,l,owner.view+1) || !seek(file.get(),pos) ||
+        if(!apply(*next,delta,l,owner.view+1) || !seek(file.get(),pos-owner.baseBytes) ||
            std::fwrite(&h,sizeof(h),1,file.get())!=1 ||
            (data && std::fwrite(data->data(),1,data->size(),file.get())!=data->size())) return false;
         pos+=sizeof(h)+(data ? data->size() : 0);
@@ -991,7 +1048,7 @@ VoxelRead TerrainStore::Transaction::lookup(uint64_t layer,TerrainKind k,VoxelCh
     if(!s || s->failed) return VoxelRead::Failed;
     auto* l=s->next->find(layer,k,q);
     if(!l) return VoxelRead::Missing;
-    if(!load(s->file.get(),*l,out)) return VoxelRead::Failed;
+    if(!s->owner.readPage(s->source,s->file.get(),*l,out)) return VoxelRead::Failed;
     out.desc.order=s->owner.order(l->d);
     return VoxelRead::Ready;
 }
@@ -1088,7 +1145,7 @@ bool TerrainStore::Transaction::commit(uint64_t historyOwner) {
     if(p.interactive) {
         // The published snapshot stays readable while the worker persists
         // the compact final delta. No writer or reader can observe half a page.
-        if(!seek(p.file.get(),p.owner.end)) return false;
+        if(!seek(p.file.get(),p.owner.privateBytes())) return false;
         for(auto& change:p.delta) {
             auto& l=change.after;
             const auto& bytes=l.staged->bytes;

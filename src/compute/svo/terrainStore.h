@@ -51,7 +51,8 @@ class TerrainStore {
 public:
     TerrainStore();
     ~TerrainStore();
-    bool open(const std::filesystem::path& directory, size_t cacheBytes=16<<20, size_t queue=64);
+    bool open(const std::filesystem::path& directory, size_t cacheBytes=16<<20, size_t queue=64,
+              const std::filesystem::path& immutableBase={});
     void close();
     bool bindGrid(VoxelEditGrid);
     VoxelEditGrid grid() const;

@@ -1,3 +1,4 @@
+#include "core/assetInput.h"
 #include "editor/editorScene.h"
 #include "editor/materialRecipe.h"
 #include "editor/sceneEdits.h"
@@ -779,11 +780,11 @@ namespace editor {
             auto names = layerNames(scene);
             if (manifest->at("revision").get<uint64_t>()) names.push_back("edits.vxd");
             if (manifest->value("terrainRevision", uint64_t{})) names.push_back("terrain.vta");
-            if (files.contains("terrain.vta") != fs::exists(directory / "terrain.vta")) return false;
+            if (files.contains("terrain.vta") != fs::exists(core::assetInput(directory / "terrain.vta"))) return false;
             if (names.size() != files.size()) return false;
             for (const auto& name : names) {
                 Json info;
-                if (!measure(directory / name, info, cancel) || files.at(name) != info) return false;
+                if (!measure(core::assetInput(directory / name), info, cancel) || files.at(name) != info) return false;
             }
             return files.contains("edits.vxd") == fs::exists(directory / "edits.vxd");
         }
@@ -813,7 +814,7 @@ namespace editor {
                                                         const LoadLayers& layers,
                                                         const std::atomic<bool>& cancel) {
         auto candidate = std::make_unique<entt::registry>();
-        std::ifstream input(path, std::ios::binary);
+        std::ifstream input(core::assetInput(path), std::ios::binary);
         if (!input) return {path, "Cannot read the scene file.", nullptr};
         const auto document = Json::parse(input);
         const auto directory = editDirectory(path, document);

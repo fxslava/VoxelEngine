@@ -570,7 +570,7 @@ namespace compute::svo {
     }
 
     bool VoxelDataProvider::open(const fs::path& directory, size_t ramChunks,
-                                 size_t queueDepth, size_t maxKeys) {
+                                 size_t queueDepth, size_t maxKeys, const fs::path& terrainBase) {
         std::lock_guard lifecycle(m->lifecycle);
         if (m->active || directory.empty() || !ramChunks || !queueDepth || !maxKeys
             || queueDepth > UINT32_MAX || ramChunks > UINT32_MAX) return false;
@@ -582,7 +582,7 @@ namespace compute::svo {
         const auto path = directory / journalName;
         VoxelEditGrid grid;
         if (!scan(path, maxKeys, index, rev, end, false, &grid)) return false;
-        if (!atlas->open(directory)) return false;
+        if (!atlas->open(directory, 16<<20, 64, terrainBase)) return false;
         savedTerrain = atlas->generation();
         std::lock_guard lock(m->mutex);
         m->index = std::move(index);
@@ -605,7 +605,7 @@ namespace compute::svo {
 
     bool VoxelDataProvider::openSnapshot(const fs::path& sourceDirectory,
                                          const fs::path& freshDirectory, size_t ramChunks,
-                                         size_t queueDepth, size_t maxKeys) {
+                                         size_t queueDepth, size_t maxKeys, const fs::path& terrainBase) {
         if (sourceDirectory.empty() || freshDirectory.empty()) return false;
         std::error_code ec;
         fs::create_directories(freshDirectory, ec);
@@ -615,7 +615,7 @@ namespace compute::svo {
         uint64_t version = 0, end = 0;
         if (!scan(freshDirectory / journalName, maxKeys, verified, version, end, true)) return false;
         verified.clear();
-        if (!open(freshDirectory, ramChunks, queueDepth, maxKeys)) return false;
+        if (!open(freshDirectory, ramChunks, queueDepth, maxKeys, terrainBase)) return false;
         markSaved(version);
         return true;
     }

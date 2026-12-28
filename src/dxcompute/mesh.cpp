@@ -92,9 +92,21 @@ void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, u
     constexpr const char* entries[NumPasses] = { "Count", "ScanPages", "Preflight", "CountFallbackCaps", "Compact", "Emit", "CopySurvivors",
                                                 "CountCaps", "EmitCaps" };
     const bool words = core::graphicsOption("ISOLITH_COPY_WORDS", integratedProfile, 0, 1) != 0;
-    const D3D_SHADER_MACRO rawCopy[] = {{"ISOLITH_COPY_WORDS", "1"}, {nullptr, nullptr}};
+    allocator_ = core::graphicsOption("ISOLITH_VG_ALLOCATOR", 0, 0, 2);
+    visits_.assign(allocator_ ? slots : 0, 0);
+    const auto strategy = std::to_string(allocator_);
+    const auto headroom = std::to_string(core::graphicsOption("ISOLITH_VG_HEADROOM", 0, 0, 4));
+    const auto meshSlots = std::to_string(slots);
     for (unsigned i = 0; i < NumPasses; ++i) {
-        const auto* defines = words && i == CopySurvivors ? rawCopy : nullptr;
+        D3D_SHADER_MACRO options[10]{};
+        unsigned count = 0;
+        if (words && i == CopySurvivors) options[count++] = {"ISOLITH_COPY_WORDS", "1"};
+        if (allocator_ && (i == Compact || i == CopySurvivors)) {
+            options[count++] = {"ISOLITH_ALLOCATOR", strategy.c_str()};
+            options[count++] = {"ISOLITH_HEADROOM", headroom.c_str()};
+            options[count++] = {"ISOLITH_MESH_SLOTS", meshSlots.c_str()};
+        }
+        const auto* defines = options;
         const HRESULT compiled = D3DCompileFromFile(shader.c_str(), defines, D3D_COMPILE_STANDARD_FILE_INCLUDE,
                                                     entries[i], "cs_5_1", D3DCOMPILE_ENABLE_STRICTNESS,
                                                     0, &blob, &errors);
@@ -111,7 +123,7 @@ void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, u
         readback_[i] = buffer(device, sizeof(MeshStats), D3D12_HEAP_TYPE_READBACK, L"Mesh diagnostics");
     }
     for (auto& table : slices_)
-        table = buffer(device, slots * 8ull, D3D12_HEAP_TYPE_DEFAULT, L"Mesh handle table");
+        table = buffer(device, slots * (allocator_ ? 16ull : 8ull), D3D12_HEAP_TYPE_DEFAULT, L"Mesh handle table");
     scratch_ = buffer(device, (maxBatch * ScratchStride + slots * 258ull + 8) * 4ull, D3D12_HEAP_TYPE_DEFAULT, L"MC scan");
     counters_ = buffer(device, sizeof(MeshStats), D3D12_HEAP_TYPE_DEFAULT, L"Mesh counters");
 }
@@ -129,9 +141,27 @@ void Mesh::record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batc
     void* mapped = nullptr;
     D3D12_RANGE noReads{};
     check(pages->Map(0, &noReads, &mapped), "Map mesh pages");
-    if (!batch.empty()) std::memcpy(mapped, batch.data(), batch.size() * sizeof(Page));
-    if (!survivors.empty())
-        std::memcpy(static_cast<Page*>(mapped) + batch.size(), survivors.data(), survivors.size() * sizeof(Page));
+    if (allocator_) {
+        // The destination is two ticks old. A surviving body can be retained
+        // only if neither intervening publication introduced a new bake.
+        // Never carry these private bits into density evaluation or Vista.
+        for (auto& visit : visits_) visit = static_cast<unsigned char>((visit << 2) & 60u);
+        for (size_t i = 0; i < count; ++i) {
+            const bool incomingPage = i < batch.size();
+            Page page = incomingPage ? batch[i] : survivors[i - batch.size()];
+            auto& history = visits_[page.slot];
+            if (history & 48u) {
+                page.visible |= 1u << 30;
+                if (!incomingPage && (history & 8u)) page.visible |= 1u << 31;
+            }
+            history = static_cast<unsigned char>(history | (incomingPage ? 1u : 2u));
+            static_cast<Page*>(mapped)[i] = page;
+        }
+    } else {
+        if (!batch.empty()) std::memcpy(mapped, batch.data(), batch.size() * sizeof(Page));
+        if (!survivors.empty())
+            std::memcpy(static_cast<Page*>(mapped) + batch.size(), survivors.data(), survivors.size() * sizeof(Page));
+    }
     const D3D12_RANGE written{0, count * sizeof(Page)};
     pages->Unmap(0, &written);
 

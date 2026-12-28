@@ -263,11 +263,49 @@ void CountFallbackCaps(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
 groupshared uint carry, emitted, overflow, center, visibleVertices, visiblePages;
 groupshared uint deferred, replaced, fallbackCaps;
 
+#ifdef ISOLITH_ALLOCATOR
+// Keep the graphics-readable t-1 buffer immutable. The mirror, last drawn
+// at t-2, is writable only after the existing consumption fence. Retain
+// disjoint reservations from that mirror and append above their high end.
+groupshared uint mirrorEnd, appendSize;
+struct Placement {
+    uint first, capacity;
+    bool keep, same;
+};
+
+Placement placement(uint i, uint n, uint count) {
+    Placement p = (Placement)0;
+    [branch]
+    if (!n) return p;
+    Page job = pages[i];
+    bool prior = false;
+    [branch]
+    if (job.visible & (1u << 30)) {
+        uint2 dst = slices[job.slot];
+        prior = dst.x < Deferred;
+        uint reserved = slices[ISOLITH_MESH_SLOTS + job.slot].x;
+        p.first = dst.x;
+        p.same = prior && (job.visible & (1u << 31)) && dst.y == count;
+        p.keep = prior && (ISOLITH_ALLOCATOR == 2 || p.same) && n <= reserved;
+        if (p.keep) p.capacity = reserved;
+    }
+    if (!p.keep) {
+        p.capacity = n;
+        if (ISOLITH_ALLOCATOR == 2 && prior && i < batchCount)
+            p.capacity += (n * ISOLITH_HEADROOM + 7u) / 8u;
+    }
+    return p;
+}
+#endif
+
 [numthreads(256,1,1)]
 void Compact(uint tid : SV_GroupIndex) {
     if (tid == 0) {
         carry = emitted = overflow = center = visibleVertices = visiblePages = 0;
         deferred = replaced = fallbackCaps = 0;
+#ifdef ISOLITH_ALLOCATOR
+        mirrorEnd = appendSize = 0;
+#endif
     }
     GroupMemoryBarrierWithGroupSync();
     uint plan = capBase(liveCount);
@@ -287,6 +325,29 @@ void Compact(uint tid : SV_GroupIndex) {
         uniformOnly = true;
     }
     bool keepBodies = scratch[plan + 4] + (uniformOnly ? 0 : fallbackCaps) <= vertexCapacity;
+#ifdef ISOLITH_ALLOCATOR
+    // Count reservations only after the original cut and cap decisions.
+    // Overcommit drops all padding and uses the exact scan for every run.
+    for (uint j = tid; j < liveCount; j += Threads) {
+        Page job = pages[j];
+        uint count = bodyCount(j, job);
+        uint n = count;
+        if (cut) {
+            if (job.lod < cut && (!keepBodies ||
+                    (j >= batchCount && oldSlices[job.slot].x == Deferred))) n = 0;
+            job.visible = selected(job, cut) ?
+                (uniformOnly ? 1 : scratch[capBase(j) + Threads + 1]) : 0;
+        }
+        if (needsCaps(job)) n += scratch[capBase(j) + Threads];
+        Placement p = placement(j, n, count);
+        if (p.keep) InterlockedMax(mirrorEnd, p.first + p.capacity);
+        else InterlockedAdd(appendSize, p.capacity);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    bool packAll = mirrorEnd + appendSize > vertexCapacity;
+    if (!tid && !packAll) carry = mirrorEnd;
+    GroupMemoryBarrierWithGroupSync();
+#endif
     for (uint base = 0; base < liveCount; base += Threads) {
         uint i = base + tid;
         uint n = 0, count = 0;
@@ -308,7 +369,16 @@ void Compact(uint tid : SV_GroupIndex) {
         }
         // Capture the carry in every lane before the scan's first barrier.
         uint start = carry;
+#ifdef ISOLITH_ALLOCATOR
+        Placement place = placement(i, n, count);
+        uint reserved = packAll ? n : place.capacity;
+        bool retain = !packAll && place.keep;
+        uint need = retain ? 0 : reserved;
+        uint cursor = start + exclusiveScan(tid, need);
+        uint first = retain ? place.first : cursor;
+#else
         uint first = start + exclusiveScan(tid, n);
+#endif
         if (i < liveCount) {
             // A failed range check after preflight is an invariant violation.
             if (n > 0 && (first > vertexCapacity || n > vertexCapacity - first)) {
@@ -321,6 +391,13 @@ void Compact(uint tid : SV_GroupIndex) {
             // Keep the intended body count of a deferred handle until the
             // CPU retires it. It must never be treated as an empty MC page.
             slices[page.slot] = uint2(defer ? Deferred : (n ? first : Empty), count);
+#ifdef ISOLITH_ALLOCATOR
+            // Caps are always regenerated on a changed frame. Body identity
+            // additionally requires two successive survivor publications.
+            bool copied = n && i >= batchCount && !(place.same && first == place.first);
+            slices[ISOLITH_MESH_SLOTS + page.slot] =
+                uint2(reserved, (packAll ? 0x80000000u : 0u) | (copied ? count : 0u));
+#endif
             commands[i] = uint4(draw, 1, draw ? first : 0, 0);
             InterlockedAdd(emitted, n);
             if (draw) {
@@ -330,7 +407,11 @@ void Compact(uint tid : SV_GroupIndex) {
             if (page.slot == 0) center = sampleAt(0, uint3(16,16,16));
         }
         GroupMemoryBarrierWithGroupSync();
+#ifdef ISOLITH_ALLOCATOR
+        if (tid == Threads - 1) carry = cursor + need;
+#else
         if (tid == Threads - 1) carry = first + n;
+#endif
         GroupMemoryBarrierWithGroupSync();
     }
     if (tid == 0) {
@@ -438,6 +519,9 @@ void Emit(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
 [numthreads(256,1,1)]
 void CopySurvivors(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     uint slot = pages[batchCount + group.x].slot;
+#ifdef ISOLITH_ALLOCATOR
+    if (!(slices[ISOLITH_MESH_SLOTS + slot].y & 0x7fffffffu)) return;
+#endif
     uint2 dst = slices[slot];
     uint src = oldSlices[slot].x;
     if (dst.x >= Deferred || src >= Deferred) return;

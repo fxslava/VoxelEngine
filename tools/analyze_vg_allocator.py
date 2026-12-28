@@ -55,6 +55,7 @@ class Append:
 
 def inspect(r, pages, stages, model):
     copied = relocated = avoided = classes = oversized = 0
+    padding = packed = 0
     body = drawn = caps = waiting = deferred = empty = 0
     runs, intervals, slots = {}, [], set()
     for p in pages:
@@ -76,7 +77,12 @@ def inspect(r, pages, stages, model):
         if key in runs or not length or (draw and draw < size):
             raise ValueError(f"Bad physical run {key}")
         runs[key] = (p["revision"], length, kind, length-size)
-        intervals.append((offset, offset+length))
+        reserved = int(p.get("reserved", length))
+        if reserved < length:
+            raise ValueError(f"Undersized reservation {key}")
+        padding += reserved-length
+        packed |= int(p.get("packed", 0))
+        intervals.append((offset, offset+reserved))
         body += size
         drawn += draw
         caps += length - size
@@ -86,11 +92,14 @@ def inspect(r, pages, stages, model):
         else:
             classes += cls - length
         if kind == "survivor" and old < DEFERRED:
-            if "copy_survivors" in stages:
+            requested = int(p.get("copied", size if "copy_survivors" in stages else 0))
+            if requested not in (0, size) or (requested and "copy_survivors" not in stages):
+                raise ValueError(f"Invalid copy size {key}")
+            if requested:
                 copied += size
                 if old != offset:
                     relocated += size
-            elif r["reuse"]:
+            elif r["reuse"] or "copied" in p:
                 avoided += size
             elif size:
                 raise ValueError("Unaccounted survivor payload")
@@ -110,7 +119,7 @@ def inspect(r, pages, stages, model):
              drawn_bytes=drawn*STRIDE, cap_bytes=caps*STRIDE, hidden_bytes=(body+caps-drawn)*STRIDE,
              copy_bytes=copied*STRIDE, relocated_bytes=relocated*STRIDE,
              same_offset_copy_bytes=(copied-relocated)*STRIDE, reuse_saved_bytes=avoided*STRIDE,
-             internal_bytes=0, holes_bytes=sum(holes)*STRIDE, free_bytes=free*STRIDE,
+             internal_bytes=padding*STRIDE, packed=packed, holes_bytes=sum(holes)*STRIDE, free_bytes=free*STRIDE,
              largest_free_bytes=largest*STRIDE, external_fraction=round(1-largest/free, 6) if free else 0,
              class_padding_bytes=classes*STRIDE, class_oversize=oversized,
              class_over_budget=int(r["emitted"]+classes > r["capacity"]),

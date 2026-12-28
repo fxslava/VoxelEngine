@@ -1,4 +1,6 @@
 ﻿#include "editor/editorUI.h"
+#include "editor/input/graphicsPreference.h"
+#include "rhi/device/graphicsDevice.h"
 
 #include "core/debugRegistry.h"
 #include "editor/materialRecipe.h"
@@ -296,7 +298,27 @@ namespace editor {
         if (showProfiler)         profilerPanel.draw(&showProfiler);
         if (showDemoWindow)       ImGui::ShowDemoWindow(&showDemoWindow);
 
-        input.captured = showEditorSettings && keyboard.drawSettings(showEditorSettings, keymapPath);
+        input.captured = showEditorSettings && keyboard.drawSettings(showEditorSettings, keymapPath, [this] {
+            if (!context || !context->device) return;
+            auto& device = *context->device;
+            bool enabled = device.getSettings().vsync;
+            ImGui::SeparatorText("Graphics");
+            if (ImGui::Checkbox("VSync", &enabled)) {
+                device.setVsync(enabled);
+                if (!keymapPath.empty()) {
+                    graphicsSaveFailed = !saveVsync(graphicsProfile(), enabled);
+                    if (graphicsSaveFailed) LOG_WARN("[Editor] Unable to save graphics.json");
+                }
+            }
+            ImGui::SetItemTooltip("Synchronize presentation with the display refresh. Turning this off may cause tearing.");
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s", enabled ? "Synchronized" : device.tearingActive()
+                ? "Uncapped, tearing allowed" : "Interval zero, tearing unavailable");
+            if (const auto* overrideValue = std::getenv("ISOLITH_VSYNC"); overrideValue && *overrideValue)
+                ImGui::TextDisabled("ISOLITH_VSYNC=%s overrides the saved preference at startup.", overrideValue);
+            if (graphicsSaveFailed)
+                ImGui::TextColored(ImVec4(1,.65f,.32f,1), "VSync changed for this session. Could not save graphics.json.");
+        });
         routeShortcuts(input);
     }
 

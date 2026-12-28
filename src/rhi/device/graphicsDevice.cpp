@@ -53,6 +53,8 @@ namespace rhi {
 
         displayManager.queryDisplayModes(adapter.Get());
         settings = displayManager.validate(initialSettings);
+        const auto startupVsync = core::graphicsOption("ISOLITH_VSYNC", 2, 0, 1);
+        if (startupVsync != 2) settings.vsync = startupVsync != 0;
 
         if (settings.width != initialSettings.width || settings.height != initialSettings.height) {
             SetWindowPos(hwnd, nullptr, 0, 0, settings.width, settings.height, SWP_NOMOVE | SWP_NOZORDER);
@@ -98,19 +100,16 @@ namespace rhi {
         swapChainDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         swapChainDesc.SampleDesc.Count = 1;
-        // Diagnostic for a windowed, interval-zero run. Leave the normal
-        // presentation contract intact unless explicitly requested.
-        allowTearing = false;
-        if (!settings.vsync && core::graphicsOption("ISOLITH_TEARING", 0, 0, 1)) {
-            Microsoft::WRL::ComPtr<IDXGIFactory5> factory;
-            BOOL supported = FALSE;
-            allowTearing = SUCCEEDED(dxgiFactory.As(&factory)) &&
-                SUCCEEDED(factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-                                                        &supported, sizeof(supported))) && supported;
-            if (allowTearing) swapChainDesc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-        }
-        LOG_INFO("[DX12] Present interval {} allowTearing {} buffers {}",
-                 settings.vsync ? 1 : 0, allowTearing, settings.frameCount);
+        // This creation flag is fixed for the swap chain's lifetime, including
+        // ResizeBuffers. Enable it even when the editor starts synchronized so
+        // a live switch to interval zero can use it without rebuilding the chain.
+        Microsoft::WRL::ComPtr<IDXGIFactory5> factory;
+        BOOL supported = FALSE;
+        tearingSupported = SUCCEEDED(dxgiFactory.As(&factory)) &&
+            SUCCEEDED(factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                                                    &supported, sizeof(supported))) && supported;
+        allowTearing = core::graphicsOption("ISOLITH_TEARING", 1, 0, 1) && tearingSupported;
+        if (allowTearing) swapChainDesc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 
         DXGI_SWAP_CHAIN_FULLSCREEN_DESC fsDesc = {};
         fsDesc.Windowed = TRUE;
@@ -123,7 +122,8 @@ namespace rhi {
         DX_CHECK(dxgiFactory->CreateSwapChainForHwnd(
             directQueue.getNativeQueue(), hwnd, &swapChainDesc, &fsDesc, nullptr, &tempSwapChain));
 
-        tempSwapChain.As(&swapChain);
+        DX_CHECK(tempSwapChain.As(&swapChain));
+        logPresentation(startupVsync == 2 ? "startup" : "ISOLITH_VSYNC");
 
         if (FAILED(d3dDevice->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&simFence)))) {
             return false;
@@ -142,11 +142,23 @@ namespace rhi {
         return true;
     }
 
+    void graphicsDevice::logPresentation(const char* reason) const {
+        LOG_INFO("[DX12] Present interval {} allowTearing {} buffers {} vsync={} "
+                 "syncInterval={} presentFlags={:#x} tearingSupported={} swapChainTearing={} "
+                 "frameLimiter=none source={}",
+                 syncInterval(), tearingActive(), settings.frameCount, settings.vsync,
+                 syncInterval(), presentFlags(), tearingSupported, allowTearing, reason);
+    }
+
+    void graphicsDevice::setVsync(bool state) {
+        if (state == settings.vsync) return;
+        settings.vsync = state;
+        logPresentation("runtime");
+    }
+
     bool graphicsDevice::present() {
-        UINT syncInterval = settings.vsync ? 1 : 0;
         vgtrace::mark("Swap present",currentFrameIndex);
-        const UINT flags = allowTearing && !syncInterval ? DXGI_PRESENT_ALLOW_TEARING : 0;
-        HRESULT hr = swapChain->Present(syncInterval, flags);
+        HRESULT hr = swapChain->Present(syncInterval(), presentFlags());
 
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) return false;
 
@@ -174,6 +186,7 @@ namespace rhi {
 
         DX_CHECK(swapChain->ResizeBuffers(settings.frameCount, width, height, DXGI_FORMAT_R8G8B8A8_UNORM,
                                           allowTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0));
+        logPresentation("resize");
 
         currentFrameIndex = swapChain->GetCurrentBackBufferIndex();
     }

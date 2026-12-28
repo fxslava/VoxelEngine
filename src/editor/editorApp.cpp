@@ -4,6 +4,7 @@
 #include "editor/input/shortcutReplay.h"
 #include "editor/input/cinematicPresets.h"
 #include "editor/input/cameraPreference.h"
+#include "editor/input/graphicsPreference.h"
 #include <cstdlib>
 #include "editor/input/splineReplay.h"
 #include "editor/input/splineGizmoReplay.h"
@@ -133,7 +134,14 @@ namespace editor {
         // CPU reuse waits on the acquired back buffer. Shared geometry has
         // a separate producer/consumer timeline (frameSyncFor).
         settings.pipelineFrames = true;
-        settings.vsync = !runOptions.headless;
+        // Scripted runs ignore interactive preferences. The device applies
+        // any explicit ISOLITH_VSYNC override after these startup defaults.
+        const bool scripted = runOptions.headless || runOptions.exerciseShortcuts ||
+                              runOptions.exerciseCamera || runOptions.exerciseSculpt || runOptions.exerciseSplines;
+        const auto savedVsync = scripted ? std::optional<bool>{} : loadVsync(graphicsProfile());
+        settings.vsync = !scripted && savedVsync.value_or(settings.vsync);
+        LOG_INFO("[Editor] VSync request={} source={}", settings.vsync,
+                 scripted ? "scripted" : savedVsync ? "graphics.json" : "build default");
         if (runOptions.headless) {
             settings.renderWidth = runOptions.headlessWidth;
             settings.renderHeight = runOptions.headlessHeight;

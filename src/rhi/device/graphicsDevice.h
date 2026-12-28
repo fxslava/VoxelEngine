@@ -20,7 +20,11 @@ namespace rhi {
     private:
         graphicsSettings settings;
         bool integrated = false;
+        bool tearingSupported = false;
         bool allowTearing = false;
+        UINT syncInterval() const { return settings.vsync ? 1u : 0u; }
+        UINT presentFlags() const { return tearingActive() ? DXGI_PRESENT_ALLOW_TEARING : 0u; }
+        void logPresentation(const char* reason) const;
 
         Microsoft::WRL::ComPtr<IDXGIFactory4> dxgiFactory;
         Microsoft::WRL::ComPtr<ID3D12Device> d3dDevice;
@@ -58,7 +62,8 @@ namespace rhi {
         void resize(int width, int height);
         void setRenderResolution(int rWidth, int rHeight);
 
-        void setVsync(bool state) { settings.vsync = state; }
+        void setVsync(bool state);
+        bool tearingActive() const { return allowTearing && !settings.vsync; }
 
         ID3D12Device* getNativeDevice() const;
         IDXGISwapChain3* getSwapChain() const;

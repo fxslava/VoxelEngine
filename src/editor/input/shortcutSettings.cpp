@@ -48,7 +48,8 @@ void closeCapture(std::string& id) {
 }
 }
 
-bool EditorShortcuts::drawSettings(bool& open, const std::filesystem::path& profile) {
+bool EditorShortcuts::drawSettings(bool& open, const std::filesystem::path& profile,
+                                   const std::function<void()>& graphics) {
     if (!open) return false;
     const float em = ImGui::GetFontSize();
     const ImVec2 area = ImGui::GetMainViewport()->WorkSize;
@@ -84,6 +85,7 @@ bool EditorShortcuts::drawSettings(bool& open, const std::filesystem::path& prof
         }
     };
 
+    if (graphics) graphics();
     ImGui::SeparatorText("Keyboard Shortcuts");
     if (ImGui::Button("Import...")) transfer(false);
     ImGui::SetItemTooltip("Replace the current keymap with a JSON profile.");

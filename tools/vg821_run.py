@@ -49,7 +49,7 @@ def scenario(key):
     return terrain, pose, n, flags, script
 
 
-def run(package, folder, key, trace, shots=False, overrides=None):
+def run(package, folder, key, trace, shots=False, overrides=None, diagnostics=False):
     terrain, pose, n, flags, script = scenario(key)
     control = key.endswith('Control')
     if control:
@@ -71,6 +71,8 @@ def run(package, folder, key, trace, shots=False, overrides=None):
     cmd = [package/'EditorApp.exe','--backend','dx12','--scene','assets/scenes/'+terrain+'.scene',
            '--no-splash','--profile-dump',folder/'profile.csv','--headless-size',1280,720,
            '--exit-after-frame',n,'--headless-camera',*pose[:3],'--headless-pitch',pose[3],'--headless-pivot',pose[4],*flags]
+    if diagnostics:
+        cmd+=['--dred','--debug-layer']
     if shots:
         cmd+=['--capture-dir',folder]
     if script:
@@ -103,8 +105,9 @@ if __name__=='__main__':
     ap.add_argument('mode',choices=['off','time','full','legacy'])
     ap.add_argument('cases',nargs='*')
     ap.add_argument('--shots',action='store_true')
+    ap.add_argument('--diagnostics',action='store_true')
     ap.add_argument('--set',dest='settings',nargs=2,action='append',default=[],metavar=('OPTION','VALUE'))
     a=ap.parse_args()
     for case in a.cases or cases:
         run(a.package.resolve(),a.output.resolve()/case,case,a.mode,a.shots,
-            {'ISOLITH_'+k:v for k,v in a.settings})
+            {'ISOLITH_'+k:v for k,v in a.settings},a.diagnostics)

@@ -289,6 +289,26 @@ def build(root,out,quick,workers):
     if format_data:
         table(out/'formats.csv',format_data)
     shutil.copyfile(root/'pool/policies.csv',out/'policies.csv')
+    for kind in ('micro','formats','failed','debug','repro'):
+        # Keep failures and extra diagnostic runs apart from the timed cohort.
+        for receipt in (root/kind).rglob('run.json'):
+            p=receipt.parent
+            dest=out/'evidence'/p.relative_to(root)
+            dest.mkdir(parents=True,exist_ok=True)
+            for name in ('run.json','engine.log','console.log','times.json','compute.csv','lod.csv','timeline.csv'):
+                if (p/name).exists():
+                    shutil.copyfile(p/name,dest/name)
+            for proof in p.glob('*/proof.txt'):
+                sub=dest/proof.parent.name
+                sub.mkdir(exist_ok=True)
+                for name in ('proof.txt','stages.csv','fixture.scene'):
+                    shutil.copyfile(proof.with_name(name),sub/name)
+    for test in root.glob('*.log'):
+        if test.stem.startswith(('density','mesh')):
+            shutil.copyfile(test,out/'evidence'/test.name)
+    for name in ('native','slots','python-tests'):
+        if (root.parent/(name+'.log')).exists():
+            shutil.copyfile(root.parent/(name+'.log'),out/'evidence'/(name+'.log'))
     cases = sorted(r.parent for r in (root/'live').glob('*/*/run.json'))
     with ProcessPoolExecutor(max_workers=workers) as pool:
         results=list(pool.map(reduce_one,[(p,root,out,quick) for p in cases]))

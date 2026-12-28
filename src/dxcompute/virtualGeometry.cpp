@@ -11,6 +11,7 @@
 #include <chrono>
 
 #include <cstring>
+#include <cstdlib>
 
 namespace dxcompute {
 using namespace compute::svo;
@@ -780,12 +781,20 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
     packet.commands = &f.commands;
     packet.view = {vertices.getGpuAddress(), UINT(capacity_ * sizeof(renderer::vertex)), sizeof(renderer::vertex)};
     packet.ranges.clear();
+    packet.gridCenters.clear();
+    static const bool clip = [] {
+        const char* setting = std::getenv("ISOLITH_PAGE_CLIP");
+        return !setting || *setting != '0';
+    }();
+    const bool collect = clip && device_->integratedProfile();
     unsigned i = 0;
     for (auto* pages : {&batch_, &survivors_}) {
         for (auto& p : *pages) {
             if (packet.ranges.empty() || packet.ranges.back().lod != p.lod)
                 packet.ranges.push_back({p.lod,i,0});
             ++packet.ranges.back().count;
+            if (collect) packet.gridCenters.emplace_back(
+                p.x*32.f+16.f,p.y*32.f+16.f,p.z*32.f+16.f);
             ++i;
         }
     }

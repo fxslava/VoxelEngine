@@ -1,7 +1,8 @@
 #requires -Version 7.3
 param([Parameter(Mandatory)][string]$Slot,
       [Parameter(Mandatory)][string]$Session,
-      [Parameter(Mandatory)][string]$Stage)
+      [Parameter(Mandatory)][string]$Stage,
+      [ValidateSet('Wave8.2','Wave8.2.1')][string]$PublicationWave='Wave8.2')
 $ErrorActionPreference='Stop'
 $stagePath=(Resolve-Path -LiteralPath $Stage).Path
 $smoke={
@@ -39,4 +40,4 @@ $smoke={
         if ((Get-Item "$extraction/proof/$file").Length -lt 10000) {throw "Missing or empty capture $file"}
     }
 }
-& "$PSScriptRoot/isolith_slot.ps1" publish -Slot $Slot -Session $Session -Stage $stagePath -PublicationWave Wave8.2 -Smoke $smoke
+& "$PSScriptRoot/isolith_slot.ps1" publish -Slot $Slot -Session $Session -Stage $stagePath -PublicationWave $PublicationWave -Smoke $smoke

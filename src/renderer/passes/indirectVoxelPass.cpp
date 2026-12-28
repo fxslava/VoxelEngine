@@ -311,8 +311,42 @@ namespace renderer {
                     constants.extraData = packVoxelMeshDebug(
                         static_cast<VoxelMeshDebugMode>(voxelManager->meshDebugMode()), lod, 0);
                     cmdList.pushGraphicsConstants(constants);
-                    cmdList.executeIndirect(cmdSigDrawInstanced.Get(), range.count, commands,
-                                            UINT64(range.first) * sizeof(D3D12_DRAW_ARGUMENTS));
+                    const auto draw = [&](unsigned first, unsigned count) {
+                        cmdList.executeIndirect(cmdSigDrawInstanced.Get(), count, commands,
+                                                UINT64(first)*sizeof(D3D12_DRAW_ARGUMENTS));
+                    };
+                    const auto& centers = voxelManager->gridCenters;
+                    const unsigned end = range.first + range.count;
+                    if (end > centers.size()) {
+                        draw(range.first, range.count);
+                        continue;
+                    }
+                    // D3D clip half-spaces from the actual jittered projection.
+                    // Body cells span [0,32]. Include two extra cells on every
+                    // face for contour closure and floating point roundoff.
+                    using namespace DirectX;
+                    const auto& m = sceneData.mvp.r;
+                    XMFLOAT4 planes[6];
+                    XMStoreFloat4(&planes[0], XMVectorAdd(m[3],m[0]));
+                    XMStoreFloat4(&planes[1], XMVectorSubtract(m[3],m[0]));
+                    XMStoreFloat4(&planes[2], XMVectorAdd(m[3],m[1]));
+                    XMStoreFloat4(&planes[3], XMVectorSubtract(m[3],m[1]));
+                    XMStoreFloat4(&planes[4], m[2]);
+                    XMStoreFloat4(&planes[5], XMVectorSubtract(m[3],m[2]));
+                    for (auto& plane : planes)
+                        plane.w += 18.f*(fabsf(plane.x)+fabsf(plane.y)+fabsf(plane.z));
+                    unsigned first = range.first;
+                    for (unsigned i = first; i < end; ++i) {
+                        const auto& c = centers[i];
+                        for (const auto& p : planes) {
+                            if (p.x*c.x+p.y*c.y+p.z*c.z+p.w < 0.f) {
+                                if (i > first) draw(first,i-first);
+                                first = i+1;
+                                break;
+                            }
+                        }
+                    }
+                    if (end > first) draw(first,end-first);
 #else
                     if (drawSmoothMesh && cachedMesh) {
                         const uint32_t cmdCount = voxelManager->getMeshChunkCommandCount(lod);

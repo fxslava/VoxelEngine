@@ -1,4 +1,5 @@
 #include "core/vgTrace.h"
+#include "core/graphicsOptions.h"
 #include "rhi/device/graphicsDevice.h"
 #include "rhi/dxHelper.h"
 #include <stdexcept>
@@ -97,6 +98,19 @@ namespace rhi {
         swapChainDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         swapChainDesc.SampleDesc.Count = 1;
+        // Diagnostic for a windowed, interval-zero run. Leave the normal
+        // presentation contract intact unless explicitly requested.
+        allowTearing = false;
+        if (!settings.vsync && core::graphicsOption("ISOLITH_TEARING", 0, 0, 1)) {
+            Microsoft::WRL::ComPtr<IDXGIFactory5> factory;
+            BOOL supported = FALSE;
+            allowTearing = SUCCEEDED(dxgiFactory.As(&factory)) &&
+                SUCCEEDED(factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                                                        &supported, sizeof(supported))) && supported;
+            if (allowTearing) swapChainDesc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        }
+        LOG_INFO("[DX12] Present interval {} allowTearing {} buffers {}",
+                 settings.vsync ? 1 : 0, allowTearing, settings.frameCount);
 
         DXGI_SWAP_CHAIN_FULLSCREEN_DESC fsDesc = {};
         fsDesc.Windowed = TRUE;
@@ -131,7 +145,8 @@ namespace rhi {
     bool graphicsDevice::present() {
         UINT syncInterval = settings.vsync ? 1 : 0;
         vgtrace::mark("Swap present",currentFrameIndex);
-        HRESULT hr = swapChain->Present(syncInterval, 0);
+        const UINT flags = allowTearing && !syncInterval ? DXGI_PRESENT_ALLOW_TEARING : 0;
+        HRESULT hr = swapChain->Present(syncInterval, flags);
 
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) return false;
 
@@ -157,7 +172,8 @@ namespace rhi {
 
         flush();
 
-        DX_CHECK(swapChain->ResizeBuffers(settings.frameCount, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, 0));
+        DX_CHECK(swapChain->ResizeBuffers(settings.frameCount, width, height, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                          allowTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0));
 
         currentFrameIndex = swapChain->GetCurrentBackBufferIndex();
     }

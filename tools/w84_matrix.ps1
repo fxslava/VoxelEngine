@@ -1,6 +1,6 @@
 #requires -Version 7.3
 param([Parameter(Mandatory)][string]$Slot,[Parameter(Mandatory)][string]$Session,
-      [Parameter(Mandatory)][ValidateSet('Controls','Experiments','Reference','Review','Final','Repeat','Latency','Room','Untraced','Isolated')]
+      [Parameter(Mandatory)][ValidateSet('Controls','Experiments','Reference','Review','Final','Repeat','Latency','Room','Untraced','Isolated','Pacing')]
       [string[]]$Phase)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
@@ -58,6 +58,12 @@ foreach($step in $Phase) {
             # Fresh controls with external activity sampled on the same executable.
             & $bench @id -Side Isolated -Cases Flight,Turn,Return,Entrance,CaveFlight,Build
             & $bench @id -Side CineIsolated -Cases Still,Flight,Turn,Return,Entrance,CaveFlight,Build -Profile Cinematic
+        }
+        Pacing {
+            & $bench @id -Side Present -Cases Height,Still -Options $opt
+            $tearing=$opt.Clone()
+            $tearing.TEARING=1
+            & $bench @id -Side Tearing -Cases Still,Height -Options $tearing
         }
         Untraced {
             & $bench @id -Side NoTraceBase -Cases Height -Trace off

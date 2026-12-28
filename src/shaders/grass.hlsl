@@ -1,0 +1,75 @@
+#include "grassContracts.hlsli"
+#define MASK_BUFFER maskData
+#define bucketCount buckets
+#define pitch maskPitch
+static const uint surface=1,channel=0;
+#include "maskSample.hlsli"
+#undef pitch
+float sampleMask(float3 p) {
+    [branch] if(!realMask) return 1.0;
+    if(!buckets) return 0;
+    float coverage,dy;
+    bool missing,attached;
+    return maskSample((p-maskOrigin)/maskPitch,coverage,dy,missing,attached);
+}
+float3 rotateGrass(float4 q,float3 v) {
+    return v+2*cross(q.xyz,cross(q.xyz,v)+q.w*v);
+}
+#include "grassDistribution.hlsli"
+#include "grassVisibility.hlsli"
+#include "grassGeometry.hlsli"
+
+[numthreads(256,1,1)]
+void ResetGrass(uint3 tid:SV_DispatchThreadID) {
+    uint i=tid.x;
+    bits[i]=0;
+    if(i<32) stats[i]=0;
+    if(i<3) args.Store4(i*16,uint4(displayMode<3?6:vertexCount[i],0,0,0));
+}
+
+cbuffer DrawInfo : register(b1) { uint drawLod; float2 outputSize; }
+StructuredBuffer<Instance> roots : register(t5);
+StructuredBuffer<BladeVertex> blades : register(t6);
+StructuredBuffer<uint> visible : register(t7);
+StructuredBuffer<uint> depths : register(t8);
+struct Pixel {float4 p:SV_Position; float3 color:COLOR;};
+
+Pixel GrassVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
+    uint index=visible[drawLod*262144+iid];
+    Instance r=roots[index];
+    Pixel o;
+    if(displayMode<3) {
+        float4 p=mul(float4(r.pos,1),vp);
+        float4 q=mul(float4(r.pos+rotateGrass(r.quat,float3(0,.52,0)),1),vp);
+        static const float2 corners[6]={float2(-1,0),float2(1,0),float2(-1,1),float2(-1,1),float2(1,0),float2(1,1)};
+        float2 corner=corners[vid];
+        o.p=p;
+        o.color=float3(.1,1,.75);
+        if(displayMode==1) {
+            o.p.xy+=float2(corner.x,2*corner.y-1)*3*p.w/outputSize;
+        } else {
+            float2 dir=(q.xy*p.w-p.xy*q.w)*outputSize;
+            float2 side=float2(-dir.y,dir.x)/max(.00001,length(dir));
+            o.p=lerp(p,q,corner.y);
+            o.p.xy+=side*corner.x*1.6*o.p.w/outputSize;
+            o.color=lerp(float3(0,.8,1),float3(1,.9,.13),corner.y);
+        }
+        return o;
+    }
+    Chunk info=chunks[index>>8];
+    uint slot=info.slot[drawLod];
+    uint offset=vertexBase[drawLod]+(slot*256+(index&255))*vertexCount[drawLod];
+    BladeVertex v=blades[offset+vid];
+    float4 color=float4((v.color>>uint4(0,8,16,24))&255)/255;
+    o.p=mul(float4(r.pos+v.pos,1),vp);
+    o.color=sqrt(saturate(lerp(r.tint,color.rgb,color.a)));
+    if(displayMode==4) o.color=drawLod==0?float3(.2,1,.38):drawLod==1?float3(1,.65,.1):float3(.28,.65,1);
+    if(displayMode==5) o.color=(info.dirty&(2<<drawLod))?float3(1,.08,.23):.25+.75*frac(float3(.618,.377,.781)*(slot+1));
+    return o;
+}
+float4 GrassPS(Pixel i):SV_Target {
+    uint2 uv=min(uint2(i.p.xy/outputSize*float2(width,height)),uint2(width,height)-1);
+    float depth=asfloat(depths[uv.y*width+uv.x]);
+    if(1/i.p.w>depth+(displayMode==1?.09:.015)) discard;
+    return float4(i.color,1);
+}

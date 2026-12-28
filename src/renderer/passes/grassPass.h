@@ -1,0 +1,318 @@
+#pragma once
+#include "renderer/passes/voxelMaskPass.h"
+#include "renderer/passes/grassEdits.h"
+#include "renderer/passes/grassPools.h"
+#include <d3dcompiler.h>
+#include <filesystem>
+
+namespace renderer {
+// Direct-queue compute and indirect raster. No readback wait: votes are
+// consumed only when the renderer recycles an already fenced frame.
+class GrassPass {
+    using U=uint32_t;
+    template<class T> using Ptr=Microsoft::WRL::ComPtr<T>;
+    using Buffer=Ptr<ID3D12Resource>;
+    using State=D3D12_RESOURCE_STATES;
+    using Stats=std::array<grass::PoolStats,3>;
+    struct Params {
+        DirectX::XMFLOAT4X4 vp;
+        DirectX::XMFLOAT3 eye;
+        float spacing=.24f;
+        U width,height,frame,displayMode;
+        U realMask,level,hizOffset,hizPrev;
+        U hizWidth,hizHeight,prevWidth,prevHeight;
+        float origin[3],pitch;
+        U buckets,stride; float tolerance; U pad;
+    };
+    static_assert(sizeof(Params)==160);
+    struct Frame {
+        Buffer upload,readback,pyramid;
+        Stats pools;
+        U number=0;
+        bool valid=false;
+    };
+    struct Data {rgResourceHandle world,albedo,output;};
+    U mode=core::graphicsOption("ISOLITH_GRASS_MODE",0,0,5);
+    bool real=core::graphicsOption("ISOLITH_GRASS_REAL",0,0,1)!=0;
+    grass::GrassZones zones;
+    grass::GrassPools pools;
+    grass::GrassEdits edits;
+    std::vector<Frame> frames;
+    std::ofstream trace;
+    ID3D12Device* device=nullptr;
+    Ptr<ID3D12RootSignature> root;
+    Ptr<ID3D12CommandSignature> indirect;
+    Ptr<ID3D12PipelineState> cs[6],draw;
+    Buffer buffers[8],heights;
+    static constexpr U chunkOffset=32*256, votes=4096*4;
+    static void check(HRESULT hr) {
+        if(FAILED(hr)) throw std::runtime_error("Grass DX12 error "+std::to_string(hr));
+    }
+    Buffer allocate(size_t size,D3D12_HEAP_TYPE type,const wchar_t* name) {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type=type;
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
+        d.Width=size; d.Height=1; d.DepthOrArraySize=1; d.MipLevels=1;
+        d.SampleDesc.Count=1;
+        d.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        State state=D3D12_RESOURCE_STATE_GENERIC_READ;
+        if(type==D3D12_HEAP_TYPE_DEFAULT) {
+            d.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            state=D3D12_RESOURCE_STATE_COMMON;
+        } else if(type==D3D12_HEAP_TYPE_READBACK) state=D3D12_RESOURCE_STATE_COPY_DEST;
+        Buffer b;
+        check(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&d,state,nullptr,IID_PPV_ARGS(&b)));
+        b->SetName(name);
+        return b;
+    }
+    static void* map(Buffer& b,bool read=false) {
+        D3D12_RANGE empty{};
+        void* data=nullptr;
+        check(b->Map(0,read?nullptr:&empty,&data));
+        return data;
+    }
+    static Ptr<ID3DBlob> compile(const char* entry,const char* profile) {
+        Ptr<ID3DBlob> blob,error;
+        auto path=core::getAssetFullPath(L"shaders/grass.hlsl");
+        auto hr=D3DCompileFromFile(path.c_str(),nullptr,D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                                   entry,profile,D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&blob,&error);
+        if(FAILED(hr) && error) throw std::runtime_error(static_cast<char*>(error->GetBufferPointer()));
+        check(hr);
+        return blob;
+    }
+    void pipelines() {
+        // b0, two texture tables, t2..8, u0..7, three b1 draw constants.
+        D3D12_ROOT_PARAMETER p[19]{};
+        D3D12_DESCRIPTOR_RANGE ranges[2]{};
+        p[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;
+        for(U i=0;i<2;++i) {
+            ranges[i]={D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,i,0,0};
+            p[i+1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            p[i+1].DescriptorTable={1,&ranges[i]};
+        }
+        for(U i=2;i<=8;++i) {
+            p[i+1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
+            p[i+1].Descriptor={i,0};
+        }
+        for(U i=0;i<8;++i) {
+            p[i+10].ParameterType=D3D12_ROOT_PARAMETER_TYPE_UAV;
+            p[i+10].Descriptor={i,0};
+        }
+        p[18].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        p[18].Constants={1,0,3};
+        D3D12_ROOT_SIGNATURE_DESC desc{19,p,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+        Ptr<ID3DBlob> blob;
+        check(D3D12SerializeRootSignature(&desc,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr));
+        check(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&root)));
+        D3D12_INDIRECT_ARGUMENT_DESC arg{};
+        arg.Type=D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+        D3D12_COMMAND_SIGNATURE_DESC sig{16,1,&arg,0};
+        check(device->CreateCommandSignature(&sig,nullptr,IID_PPV_ARGS(&indirect)));
+        const char* names[]={"ResetGrass","HiZ","Distribute","Visibility","Generate","Compact"};
+        for(U i=0;i<6;++i) {
+            auto code=compile(names[i],"cs_5_1");
+            D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+            d.pRootSignature=root.Get();
+            d.CS={code->GetBufferPointer(),code->GetBufferSize()};
+            check(device->CreateComputePipelineState(&d,IID_PPV_ARGS(&cs[i])));
+        }
+        auto vs=compile("GrassVS","vs_5_1"), ps=compile("GrassPS","ps_5_1");
+        auto state=rhi::RenderStateDesc::Opaque();
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+        d.pRootSignature=root.Get();
+        d.VS={vs->GetBufferPointer(),vs->GetBufferSize()};
+        d.PS={ps->GetBufferPointer(),ps->GetBufferSize()};
+        d.RasterizerState=state.rasterizer;
+        d.RasterizerState.CullMode=D3D12_CULL_MODE_NONE;
+        d.BlendState=state.blend;
+        d.SampleMask=~0u;
+        d.SampleDesc.Count=1;
+        d.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.NumRenderTargets=1;
+        d.RTVFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
+        check(device->CreateGraphicsPipelineState(&d,IID_PPV_ARGS(&draw)));
+    }
+    void init(const RenderContext& ctx) {
+        std::ifstream input(core::getAssetFullPath("Mountain.grass.f32"),std::ios::binary);
+        if(!input) {mode=0; return;}
+        device=ctx.device->getNativeDevice();
+        pipelines();
+        constexpr U bytes=4097*4097*4;
+        heights=allocate(bytes,D3D12_HEAP_TYPE_UPLOAD,L"Mountain distribution seed");
+        input.read(static_cast<char*>(map(heights)),bytes);
+        heights->Unmap(0,nullptr);
+        if(!input) throw std::runtime_error("Truncated Mountain.grass.f32");
+        constexpr U sizes[]={262144*48,958464*16,3*8192*4,votes,3*262144*4,48,0,128};
+        for(U i=0;i<8;++i) if(sizes[i])
+            buffers[i]=allocate(sizes[i],D3D12_HEAP_TYPE_DEFAULT,L"Grass persistent storage");
+        frames.resize(ctx.device->getSettings().frameCount);
+        for(auto& f:frames) {
+            f.upload=allocate(chunkOffset+1024*sizeof(grass::Chunk),D3D12_HEAP_TYPE_UPLOAD,L"Grass plan");
+            f.readback=allocate(votes+176,D3D12_HEAP_TYPE_READBACK,L"Grass demand");
+        }
+        if(auto path=std::getenv("ISOLITH_GRASS_TRACE")) {
+            trace.open(path);
+            trace<<"frame";
+            for(U i=0;i<32;++i) trace<<",s"<<i;
+            trace<<",draw0,draw1,draw2";
+            for(U i=0;i<3;++i) trace<<",resident"<<i<<",evicted"<<i<<",denied"<<i;
+            trace<<'\n';
+        }
+    }
+    void plan(const RenderContext& ctx,Frame& f,const Params& p) {
+        edits.update(ctx,zones,p.eye.x,p.eye.z);
+        auto chunks=zones.plan(p.eye.x,p.eye.z,p.spacing,p.frame);
+        auto* v=f.valid?static_cast<const U*>(map(f.readback,true)):nullptr;
+        pools.plan(chunks,v,p.frame);
+        if(v) {
+            if(trace.is_open()) {
+                trace<<f.number;
+                for(U i=0;i<32;++i) trace<<','<<v[4096+i];
+                for(U i=0;i<3;++i) trace<<','<<v[4096+33+i*4];
+                for(auto& s:f.pools) trace<<','<<s.resident<<','<<s.evicted<<','<<s.denied;
+                trace<<'\n';
+            }
+            f.readback->Unmap(0,nullptr);
+        }
+        f.pools=pools.stats();
+        f.number=p.frame;
+        f.valid=true;
+        auto* data=static_cast<uint8_t*>(map(f.upload));
+        std::memcpy(data+chunkOffset,chunks.data(),chunks.size()*sizeof(grass::Chunk));
+        auto mip=p;
+        for(;;) {
+            std::memcpy(data+256*mip.level,&mip,sizeof(mip));
+            if(mip.hizWidth==1 && mip.hizHeight==1) break;
+            mip.hizPrev=mip.hizOffset;
+            mip.hizOffset+=mip.hizWidth*mip.hizHeight;
+            mip.prevWidth=mip.hizWidth;
+            mip.prevHeight=mip.hizHeight;
+            mip.hizWidth=(mip.hizWidth+1)/2;
+            mip.hizHeight=(mip.hizHeight+1)/2;
+            ++mip.level;
+        }
+        f.upload->Unmap(0,nullptr);
+        U bytes=(mip.hizOffset+1)*4;
+        if(!buffers[6] || buffers[6]->GetDesc().Width<bytes)
+            buffers[6]=allocate(bytes,D3D12_HEAP_TYPE_DEFAULT,L"Grass farthest depth");
+    }
+    void run(const RenderContext& ctx,const core::masks::View& view,VoxelMaskPass::Binding pool,
+             const Data& data,rgExecutionContext& resources,d3d12CommandList& list) {
+        using namespace DirectX;
+        Params p{};
+        XMStoreFloat4x4(&p.vp,ctx.viewMatrix*ctx.projMatrix);
+        XMStoreFloat3(&p.eye,XMMatrixInverse(nullptr,ctx.viewMatrix).r[3]);
+        p.width=p.hizWidth=ctx.renderWidth;
+        p.height=p.hizHeight=ctx.renderHeight;
+        p.frame=U(ctx.absoluteFrameCount);
+        p.displayMode=mode;
+        p.realMask=real;
+        p.pitch=1;
+        if(real && pool.address) {
+            const auto h=view.store->header();
+            std::memcpy(p.origin,h.origin,sizeof(p.origin));
+            p.pitch=h.pitch;
+            p.tolerance=view.options.tolerance;
+            p.stride=pool.stride;
+            p.buckets=pool.buckets;
+        }
+        auto& f=frames[ctx.frameIndex];
+        plan(ctx,f,p);
+        f.pyramid=buffers[6];
+        auto* cmd=list.getGraphicsCommandList();
+        auto* registry=ctx.device->getRegistry();
+        auto transition=[&](U i,State from,State to) {
+            D3D12_RESOURCE_BARRIER b{};
+            b.Transition={buffers[i].Get(),D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,from,to};
+            cmd->ResourceBarrier(1,&b);
+        };
+        auto addr=[&](U i){return buffers[i]->GetGPUVirtualAddress();};
+        constexpr auto ua=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        constexpr auto copy=D3D12_RESOURCE_STATE_COPY_SOURCE;
+        constexpr auto vs=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        constexpr auto indirectState=D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        constexpr auto pixel=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        for(U i=0;i<8;++i) transition(i,D3D12_RESOURCE_STATE_COMMON,ua);
+        auto cb=f.upload->GetGPUVirtualAddress();
+        auto height=heights->GetGPUVirtualAddress();
+        ID3D12DescriptorHeap* heap=registry->getHeap();
+        cmd->SetDescriptorHeaps(1,&heap);
+        cmd->SetComputeRootSignature(root.Get());
+        cmd->SetComputeRootDescriptorTable(1,registry->getGpuHandle(rhi::bindlessIndex{resources.getSrvIndex(data.world)}));
+        cmd->SetComputeRootDescriptorTable(2,registry->getGpuHandle(rhi::bindlessIndex{resources.getSrvIndex(data.albedo)}));
+        cmd->SetComputeRootShaderResourceView(3,cb+chunkOffset);
+        cmd->SetComputeRootShaderResourceView(4,height);
+        cmd->SetComputeRootShaderResourceView(5,pool.address?pool.address:height);
+        for(U i=0;i<8;++i) cmd->SetComputeRootUnorderedAccessView(10+i,addr(i));
+        auto dispatch=[&](U i,U x,U y=1,U level=0) {
+            cmd->SetComputeRootConstantBufferView(0,cb+256*level);
+            list.setPipelineState(cs[i].Get());
+            cmd->Dispatch(x,y,1);
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            cmd->ResourceBarrier(1,&b);
+        };
+        dispatch(0,96);
+        {
+            rhi::GraphicsDetail time(cmd,"Grass HiZ");
+            U w=p.width,h=p.height;
+            for(U mip=0;;++mip) {
+                dispatch(1,(w+7)/8,(h+7)/8,mip);
+                if(w==1 && h==1) break;
+                w=(w+1)/2; h=(h+1)/2;
+            }
+        }
+        {rhi::GraphicsDetail time(cmd,"Grass placement"); dispatch(2,1024);}
+        {rhi::GraphicsDetail time(cmd,"Grass visibility"); dispatch(3,1024);}
+        {rhi::GraphicsDetail time(cmd,"Grass geometry"); dispatch(4,1024);}
+        {rhi::GraphicsDetail time(cmd,"Grass compaction"); dispatch(5,1024);}
+        const State states[]={vs,vs,ua,copy,vs,indirectState,pixel,copy};
+        for(U i=0;i<8;++i) if(states[i]!=ua) transition(i,ua,states[i]);
+        cmd->CopyBufferRegion(f.readback.Get(),0,buffers[3].Get(),0,votes);
+        cmd->CopyBufferRegion(f.readback.Get(),votes,buffers[7].Get(),0,128);
+        rhi::GraphicsDetail time(cmd,"Grass indirect raster");
+        cmd->SetGraphicsRootSignature(root.Get());
+        cmd->SetGraphicsRootConstantBufferView(0,cb);
+        cmd->SetGraphicsRootShaderResourceView(3,cb+chunkOffset);
+        cmd->SetGraphicsRootShaderResourceView(6,addr(0));
+        cmd->SetGraphicsRootShaderResourceView(7,addr(1));
+        cmd->SetGraphicsRootShaderResourceView(8,addr(4));
+        cmd->SetGraphicsRootShaderResourceView(9,addr(6));
+        list.setPipelineState(draw.Get());
+        list.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        D3D12_VIEWPORT viewport{0,0,float(ctx.displayWidth),float(ctx.displayHeight),0,1};
+        D3D12_RECT rect{0,0,LONG(ctx.displayWidth),LONG(ctx.displayHeight)};
+        cmd->RSSetViewports(1,&viewport);
+        cmd->RSSetScissorRects(1,&rect);
+        for(U lod=0;lod<3;++lod) {
+            struct {U lod;float width,height;} constants{lod,viewport.Width,viewport.Height};
+            cmd->SetGraphicsRoot32BitConstants(18,3,&constants,0);
+            cmd->ExecuteIndirect(indirect.Get(),1,buffers[5].Get(),lod*16,nullptr,0);
+        }
+        transition(5,indirectState,copy);
+        cmd->CopyBufferRegion(f.readback.Get(),votes+128,buffers[5].Get(),0,48);
+        for(U i=0;i<8;++i) transition(i,i==5?copy:states[i],D3D12_RESOURCE_STATE_COMMON);
+    }
+public:
+    bool needsMask() const {return mode && real;}
+    void add(renderGraph& graph,const RenderContext& ctx,core::masks::View view,VoxelMaskPass::Binding pool) {
+        if(!mode) return;
+        if(!device) init(ctx);
+        if(!mode) return;
+        graph.addPass<Data>("Grass_Render",
+            [](rgBuilder& builder,Data& data) {
+                data.world=builder.getTexture("GBuffer_WorldPos");
+                data.albedo=builder.getTexture("GBuffer_Albedo");
+                data.output=builder.getTexture("BackBuffer");
+                builder.readCompute(data.world);
+                builder.readCompute(data.albedo);
+                builder.writeRenderTarget(data.output,false);
+            },
+            [this,ctx,view,pool](const Data& data,rgExecutionContext& resources,d3d12CommandList& list){
+                run(ctx,view,pool,data,resources,list);
+            });
+    }
+};
+}
+

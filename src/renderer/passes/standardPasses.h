@@ -85,6 +85,7 @@ namespace renderer {
         ID3D12RootSignature* globalRootSignature = nullptr;
         OutputTarget outputTarget = OutputTarget::SwapChain;
 #ifdef VOXEL_DX12_ONLY
+        std::shared_ptr<class GrassPass> grassPass;
         std::shared_ptr<class VoxelMaskPass> masks;
 #endif
     public:
@@ -94,6 +95,7 @@ namespace renderer {
         void addToGraph(renderGraph& graph, const RenderContext& ctx) override;
         void destroy() override {
 #ifdef VOXEL_DX12_ONLY
+            grassPass.reset();
             masks.reset();
 #endif
             pso.Reset();

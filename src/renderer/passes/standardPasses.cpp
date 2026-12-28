@@ -1,7 +1,7 @@
 #include "renderer/passes/standardPasses.h"
 #include "material/materialPass.h"
 #ifdef VOXEL_DX12_ONLY
-#include "renderer/passes/voxelMaskPass.h"
+#include "renderer/passes/grassPass.h"
 #endif
 #include "renderer/terrainLighting.h"
 #include "core/debugVariable.h"
@@ -466,6 +466,7 @@ namespace renderer {
     void OutputPass::initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
         globalRootSignature = globalRS;
 #ifdef VOXEL_DX12_ONLY
+        grassPass=std::make_shared<GrassPass>();
         masks=std::make_shared<VoxelMaskPass>(device, globalRS, pManager);
 #else
         (void)device;
@@ -540,7 +541,9 @@ namespace renderer {
         );
 
 #ifdef VOXEL_DX12_ONLY
-        masks->add(graph,ctx,core::masks::view());
+        auto view=core::masks::view();
+        masks->add(graph,ctx,view,grassPass->needsMask());
+        grassPass->add(graph,ctx,view,masks->channelZero());
 #endif
         if (outputTarget == OutputTarget::Offscreen) {
             struct HandoffData { rgResourceHandle target; };

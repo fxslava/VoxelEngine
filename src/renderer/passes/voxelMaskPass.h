@@ -196,7 +196,7 @@ class VoxelMaskPass {
             D3D12_RESOURCE_BARRIER b{};
             b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             b.Transition={gpu.getNative(),D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                          D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                          D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE};
             cmd->ResourceBarrier(1,&b);
             dirty=false;
         }
@@ -234,9 +234,17 @@ public:
             trace<<"frame,lod,channel,capacity,resident,uploads,evictions,misses,gpu_bytes,staging_bytes,index_bytes,cache_bytes,cache_reads,cache_hits,cache_evictions,errors\n";
         }
     }
-    void add(renderGraph& graph, const RenderContext& ctx, const core::masks::View& view) {
+    struct Binding {
+        D3D12_GPU_VIRTUAL_ADDRESS address=0;
+        U buckets=0,stride=0;
+    };
+    Binding channelZero() const {
+        if(!active || active->group || !active->capacity) return {};
+        return {active->gpu.getNative()->GetGPUVirtualAddress(),U(active->table.size()),active->stride};
+    }
+    void add(renderGraph& graph, const RenderContext& ctx, const core::masks::View& view,bool consumer=false) {
         frames[ctx.frameIndex].reset();
-        if(!view.store || view.options.mode==core::masks::Mode::Off) {
+        if(!view.store || (!consumer && view.options.mode==core::masks::Mode::Off)) {
             if(active) {
                 active.reset();
                 core::masks::report({});
@@ -269,6 +277,7 @@ public:
                          <<count.gpuBytes<<','<<staging<<','<<s.index<<','<<s.ram<<','<<s.reads<<','
                          <<s.hits<<','<<s.evictions<<','<<s.errors<<'\n';
                 }
+                if(options.mode==core::masks::Mode::Off) return;
                 rhi::GraphicsDetail timing(cmd,"Mask sampling and overlay");
                 cmd->SetGraphicsRootSignature(root);
                 list.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());

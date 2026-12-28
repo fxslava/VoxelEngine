@@ -39,9 +39,9 @@ def analyze(path):
     meta = json.loads((path/'run.json').read_text())
     if meta['code'] != 0:
         raise ValueError(f'Failed replay in {path}')
-    stride = int(meta['env'].get('ISOLITH_VERTEX_BYTES', 60))
     log = (path/'engine.log').read_text(encoding='utf-8-sig', errors='replace')
     logged = re.findall(r'DX12 terrain stride (\d+) bytes', log)
+    stride = int(meta['env'].get('ISOLITH_VERTEX_BYTES', logged[0] if logged else 60))
     if (stride != 60 and not logged) or any(int(v) != stride for v in logged):
         raise ValueError(f'Vertex stride not confirmed in {path}')
     stages = defaultdict(Counter)

@@ -2,6 +2,7 @@
 import argparse
 import csv
 import json
+import re
 from collections import defaultdict
 from itertools import groupby
 from pathlib import Path
@@ -156,7 +157,11 @@ def analyze(path, out, window=None, stride=None):
     if stride is None:
         receipt = path.with_name("run.json")
         env = json.loads(receipt.read_text()).get("env", {}) if receipt.exists() else {}
-        stride = int(env.get("ISOLITH_VERTEX_BYTES", STRIDE))
+        log = path.with_name("engine.log")
+        logged = re.findall(r"DX12 terrain stride (\d+) bytes", log.read_text(errors="replace")) if log.exists() else []
+        stride = int(env.get("ISOLITH_VERTEX_BYTES", logged[0] if logged else STRIDE))
+        if any(int(v) != stride for v in logged):
+            raise ValueError(f"Vertex stride mismatch in {path}")
     if stride not in (16, 24, 32, 48, 60):
         raise ValueError(f"Unexpected stride {stride}")
     model = Append(stride)

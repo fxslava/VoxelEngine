@@ -24,9 +24,12 @@ def package(source,stage):
     for doc in ('wave83','w83-allocator','w83-batching','w83-vertices','w83-results'):
         copy(repo/'docs'/(doc+'.md'),stage/'Reports'/(doc+'.md'))
     for scene in ('Canyon','MountainCaves'):
-        for name,digest in pinned.items():
-            if name.startswith(scene+'.'):
-                check(sha(source/'assets/scenes'/name)==digest,name)
+        required={name for name in pinned if name.startswith(scene+'.')}
+        recipe=source/'assets/scenes'/(scene+'.w6.json')
+        if recipe.exists() and read(recipe).get('field'):
+            required.add(read(recipe)['field'])
+        for name in required:
+            check(name in pinned and sha(source/'assets/scenes'/name)==pinned[name],name)
         basename='ISOLITH-83-'+scene
         common=['set "ISOLITH_PROFILE=integrated"','set "ISOLITH_MESH_MIB=512"',
                 'set "ISOLITH_VERTEX_EQUAL_DETAIL=1"','set "ISOLITH_VG_HEADROOM=0"']
@@ -39,11 +42,13 @@ def package(source,stage):
                 if name.startswith('logs/') or name.endswith('.cmd') and name not in (
                         'LaunchEditor.cmd','LaunchDX12.cmd','Launch'+scene+'.cmd'):
                     continue
-                if name.startswith('assets/scenes/') and not name.startswith(('assets/scenes/Foundry.','assets/scenes/'+scene+'.')):
-                    continue
+                if name.startswith('assets/scenes/') and not name.startswith('assets/scenes/Foundry.'):
+                    if name.removeprefix('assets/scenes/') not in required:
+                        continue
                 check(not name.lower().endswith('.ptx'),name)
                 hashes[name]=sha(path)
                 archive.write(path,name)
+            check(all('assets/scenes/'+name in hashes for name in required),scene+' incomplete')
             for preset,format_bytes,allocator in [('Evaluate',24,2),('Control',60,0)]:
                 lines=['@echo off','setlocal','cd /d "%~dp0" || exit /b 1',
                        'for /f "tokens=1 delims==" %%v in (\'set ISOLITH_ 2^>nul\') do set "%%v="',

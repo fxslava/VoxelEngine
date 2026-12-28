@@ -29,6 +29,11 @@ $prepared=(Resolve-Path -LiteralPath $Stage).Path
                             'DX12 editor finished with status 0',"$scene.scene",'Frame 30 |') {
             if (!$log.Contains($marker)) {throw "$zipName missing $marker"}
         }
+        if ($scene -eq 'MountainCaves') {
+            foreach ($marker in 'generation 288 ','Mountain.w6f','[Materials] Decoded atlas 65536 KiB') {
+                if (!$log.Contains($marker)) {throw "$zipName missing $marker"}
+            }
+        }
         if ($log -match '\[(critical|error)\]|device removed|ok=false' -or
             !(Test-Path -LiteralPath "$extraction/smoke.csv")) {throw "Invalid editor log in $zipName"}
         Write-Host "Verified $zipName on DX12"

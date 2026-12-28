@@ -1,5 +1,6 @@
 #pragma once
 #include "core/lightingSettings.h"
+#include <cstdlib>
 
 namespace editor::lighting {
     inline constexpr const char* looks[] = {
@@ -23,6 +24,51 @@ namespace editor::lighting {
         s.pcf = q == 0 ? 0 : q == 3 ? 2 : 1;
         s.updateBudget = 32 << q;
     }
+
+    // Applied only to the renderer snapshot. Never lower the quality stored
+    // in the scene, change a feature toggle, or raise a smaller author budget.
+    struct LightingPreview {
+        bool limited = false;
+        int grid = 0, atlasMiB = 0, bloom = 0; // 0 follows the profile
+
+        static LightingPreview fromEnvironment(bool integrated) {
+            const auto option = [](const char* key, int low, int high) {
+                const char* text = std::getenv(key);
+                if (!text || !*text) return -1;
+                char* end = nullptr;
+                const auto n = std::strtol(text, &end, 10);
+                return *end || n < low || n > high ? -1 : int(n);
+            };
+            LightingPreview p;
+            p.limited = integrated && option("ISOLITH_QUALITY", 0, 3) < 0;
+            const int grid = option("ISOLITH_GI_GRID", 128, 256);
+            if (grid == 128 || grid == 256) p.grid = grid;
+            p.atlasMiB = (std::max)(0, option("ISOLITH_PROBE_MIB", 1, 32));
+            p.bloom = (std::max)(0, option("ISOLITH_BLOOM_DIVISOR", 1, 2));
+            return p;
+        }
+
+        void apply(LightingSettings& s) const {
+            s.captureGrid = grid ? grid : limited ? 128 : 256;
+            s.bloomDivisor = bloom ? bloom : limited ? 2 : 1;
+            if (limited) {
+                LightingSettings low;
+                applyQuality(low, 0);
+                s.resolution = (std::min)(s.resolution, low.resolution);
+                s.cascades = (std::min)(s.cascades, low.cascades);
+                s.pcf = low.pcf;
+                s.updateBudget = (std::min)(s.updateBudget, low.updateBudget);
+                s.probeMemoryMB = (std::min)(s.probeMemoryMB, 4);
+                s.cine.volumeSteps = (std::min)(s.cine.volumeSteps, low.cine.volumeSteps);
+                s.cine.aoSlices = (std::min)(s.cine.aoSlices, low.cine.aoSlices);
+                s.cine.aoSteps = (std::min)(s.cine.aoSteps, low.cine.aoSteps);
+                s.cine.aoHalf = true;
+                s.cine.bloomLevels = (std::min)(s.cine.bloomLevels, low.cine.bloomLevels);
+            }
+            if (atlasMiB) s.probeMemoryMB = atlasMiB;
+        }
+    };
+    inline LightingPreview preview;
 
     // One-based IDs are also used by the launchers and terrain scripts.
     inline void applyLook(LightingSettings& s, CameraLightSettings& camera, int id) {

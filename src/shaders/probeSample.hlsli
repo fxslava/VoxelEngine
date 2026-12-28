@@ -7,7 +7,7 @@ float skyExposure(float3 p) {
     [unroll] for(int i=0;i<4;i++) {
         int2 delta=int2(i&1,i>>1);
         int2 c=int2(floor(footprint))+delta;
-        if(all(uint2(c)<256)) {
+        if(all(uint2(c)<captureGrid)) {
             uint top=RawBuffers[cells].Load(columnOffset(c));
             float2 weight=lerp(1-f,f,float2(delta));
             if(top) result+=weight.x*weight.y*smoothstep(-.2,.35,q.y-(float(top)-32768)/8);

@@ -184,7 +184,9 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         const auto* old=ctx.find<LightingSettings>();
         auto settings=old ? *old : LightingSettings{};
         lighting::applyLook(settings,gCameraLight,action.value("preset",-1));
-        lighting::applyQuality(settings,action.value("quality",-1));
+        const int quality = action.value("quality",-1);
+        if (quality >= 0 && quality <= 3) lighting::preview.limited = false;
+        lighting::applyQuality(settings,quality);
         lighting::applyStage(settings.cine,gCameraLight,action.value("stage",-1));
         settings=core::readLighting(action,settings);
         settings.cine.diagnostic=std::clamp(action.value("diagnostic",settings.cine.diagnostic),0,8);

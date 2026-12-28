@@ -3,7 +3,7 @@
 
 [numthreads(256,1,1)]
 void Clear(uint3 tid:SV_DispatchThreadID) {
-    RWRawBuffers[cells].Store(4*(tid.x+257*256*tid.y),0);
+    RWRawBuffers[cells].Store(4*(tid.x+captureGrid*captureGrid*tid.y),0);
 }
 struct Projected {
     float4 clip:SV_Position;
@@ -16,7 +16,7 @@ Projected VS(float3 position:POSITION,float3 normal:NORMAL) {
     Projected v;
     v.p=mul(float4(position,1),model).xyz;
     v.n=normalize(normal);
-    float3 q=(v.p-volume.xyz)/(volume.w*128)-1;
+    float3 q=(v.p-volume.xyz)/(volume.w*(.5*captureGrid))-1;
     float3 a=abs(normal);
     float2 uv=a.x>=max(a.y,a.z)?q.zy:(a.y>=a.z?q.xz:q.xy);
     v.clip=float4(uv,.5,1);
@@ -24,7 +24,7 @@ Projected VS(float3 position:POSITION,float3 normal:NORMAL) {
 }
 void PS(Projected v) {
     int3 c=coord(v.p);
-    if(all(uint2(c.xz)<256) && v.n.y>.01) {
+    if(all(uint2(c.xz)<captureGrid) && v.n.y>.01) {
         uint height=uint(clamp(32768+(v.p.y-volume.y)/volume.w*8,1,65535));
         RWRawBuffers[cells].InterlockedMax(columnOffset(c.xz),height);
     }

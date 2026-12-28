@@ -211,7 +211,7 @@ float4 PSMain(VSOutput input) : SV_Target {
     }
     else if(cine[20].y>0 && volume.w>0) {
         float open=skyExposure(worldPos.xyz+geom*volume.w*.55);
-        skylight*=lerp(open,skyExposure(cameraPos.xyz),smoothstep(80,125,distance(worldPos.xyz,cameraPos.xyz)/volume.w));
+        skylight*=lerp(open,skyExposure(cameraPos.xyz),smoothstep(80,125,distance(worldPos.xyz,cameraPos.xyz)/(spacing*.5)));
     }
     else if(cine[20].y>0 && cascadeCount>0) {
         // With probes disabled a missing depth sample does not certify

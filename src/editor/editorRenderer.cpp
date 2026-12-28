@@ -1,5 +1,6 @@
 #include "compute/svo/wave41Trace.h"
 #include "editor/editorRenderer.h"
+#include "editor/input/cinematicPresets.h"
 #include "editor/input/shortcutReplay.h"
 #include "editor/input/splineReplay.h"
 #include "renderer/frameCapture.h"
@@ -66,6 +67,7 @@ namespace {
 namespace editor {
     void EditorRenderer::initialize(HWND hwnd, const rhi::graphicsSettings& settings) {
         DX_CHECK(device.initialize(hwnd, settings) ? S_OK : E_FAIL);
+        lighting::preview = lighting::LightingPreview::fromEnvironment(device.integratedProfile());
 
         const uint32_t frameCount = settings.frameCount;
 
@@ -327,8 +329,15 @@ namespace editor {
     }
 
     bool EditorRenderer::render(entt::registry& registry, uint64_t waitValue, uint64_t signalValue) {
-        const auto* lighting = registry.ctx().find<LightingSettings>();
-        gLightingSettings = lighting ? *lighting : LightingSettings{};
+        const auto* sceneLighting = registry.ctx().find<LightingSettings>();
+        gLightingSettings = sceneLighting ? *sceneLighting : LightingSettings{};
+        lighting::preview.apply(gLightingSettings);
+        if (absoluteFrameCount == 0) {
+            const auto& s = gLightingSettings;
+            LOG_INFO("[Lighting] preview cap={} shadows={}x{} grid={} atlasMiB={} updates={} volume={} AO={}x{} half={} bloom divisor={}",
+                     lighting::preview.limited, s.resolution, s.cascades, s.captureGrid, s.probeMemoryMB,
+                     s.updateBudget, s.cine.volumeSteps, s.cine.aoSlices, s.cine.aoSteps, s.cine.aoHalf, s.bloomDivisor);
+        }
         // Only override the frame snapshot. Re-enabling restores the scene's view and budgets.
         if (!gLightingSettings.enabled) {
             gLightingSettings.shadows = gLightingSettings.gi = false;

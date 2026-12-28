@@ -81,6 +81,7 @@ cbuffer LightingData : register(b3)
     float spacing, history, indirectScale;
     uint useProbes;
     float4 cine[24];
+    uint captureGrid;
 };
 
 #ifndef CUSTOM_FRAME_DATA

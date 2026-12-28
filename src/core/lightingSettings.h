@@ -33,6 +33,9 @@ struct LightingSettings {
 
     CinematicSettings cine;
 
+    // Frame-only preview settings, excluded from scene serialization.
+    uint32_t captureGrid = 256, bloomDivisor = 1;
+
     // Unit vector from the receiver to the sun. +X rotates toward +Z.
     std::array<float, 3> sunDirection() const {
         constexpr float rad = .01745329252f;

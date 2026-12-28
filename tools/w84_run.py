@@ -19,6 +19,11 @@ def settings(key):
     terrain, pose, n, flags, script = scenario(key)
     if key in ('Still','Turn'):
         pose, n = [0,544,-28,.55,30], 126
+    if key == 'Media':
+        pose,n=[0,544,-28,.55,30],247
+        # Diagnostic deltas only. Freeze simulation time separately for visuals.
+        script=[dict(op='lighting',atFrame=48+i*24,stage=stage)
+                for i,stage in enumerate([1,2,3,4,6,4,3,2])]
     if key == 'Sun':
         pose,n=[0,544,-28,.55,30],118
         script=[dict(op='lighting',atFrame=62+i,azimuth=35+2*i,elevation=48-.7*i)
@@ -110,7 +115,7 @@ if __name__=='__main__':
     ap.add_argument('output',type=Path)
     ap.add_argument('mode',choices=['off','time','full'])
     ap.add_argument('profile',choices=['Integrated','Cinematic'])
-    ap.add_argument('cases',nargs='+',choices=routes+['HeightControl','BuildControl','Clay','ClayControl','Empty','Sun'])
+    ap.add_argument('cases',nargs='+',choices=routes+['HeightControl','BuildControl','Clay','ClayControl','Empty','Sun','Media'])
     ap.add_argument('--shots',action='store_true')
     ap.add_argument('--set',dest='settings',nargs=2,action='append',default=[])
     a=ap.parse_args()

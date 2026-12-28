@@ -21,7 +21,7 @@ def verify(package, scene, preset):
     env.update(APPDATA=str(folder/'profile'), LOCALAPPDATA=str(folder/'profile'))
     frames = 180 if sculpt else 35
     launcher = 'LaunchCanyon' if sculpt else preset
-    args = [env['ComSpec'], '/d', '/c', launcher+'.cmd', '--no-splash', '--headless-size',
+    args = [os.environ['COMSPEC'], '/d', '/c', launcher+'.cmd', '--no-splash', '--headless-size',
             '1280', '720', '--exit-after-frame', str(frames), '--profile-dump', 'checks/'+preset+'/times.csv']
     if sculpt:
         # Exercise the actual editor defaults with profiling enabled, without preset overrides.

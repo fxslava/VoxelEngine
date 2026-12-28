@@ -1,4 +1,5 @@
 #include "dxcompute/mesh.h"
+#include "dxcompute/dispatchPages.h"
 #include "renderer/vertex.h"
 #include "core/graphicsOptions.h"
 
@@ -15,7 +16,7 @@ using Microsoft::WRL::ComPtr;
 
 constexpr unsigned Cells = 32 * 32 * 32;
 constexpr unsigned Blocks = Cells / 256;
-constexpr unsigned ScratchStride = Cells + Blocks + 1;
+constexpr unsigned PackedCellWords = Cells / 2 + Cells / 16;
 static_assert(sizeof(Page) == 24 && offsetof(Page, visible) == 20);
 static_assert(sizeof(renderer::vertex) == 60);
 
@@ -69,7 +70,7 @@ void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, u
 
     D3D12_ROOT_PARAMETER params[10]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[0].Constants.Num32BitValues = 3;
+    params[0].Constants.Num32BitValues = 4;
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
     for (unsigned i = 0; i < 8; ++i) {
         params[i + 2].ParameterType = i == 1 ? D3D12_ROOT_PARAMETER_TYPE_SRV : D3D12_ROOT_PARAMETER_TYPE_UAV;
@@ -92,9 +93,14 @@ void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, u
     constexpr const char* entries[NumPasses] = { "Count", "ScanPages", "Preflight", "CountFallbackCaps", "Compact", "Emit", "CopySurvivors",
                                                 "CountCaps", "EmitCaps" };
     const bool words = core::graphicsOption("ISOLITH_COPY_WORDS", integratedProfile, 0, 1) != 0;
-    const D3D_SHADER_MACRO rawCopy[] = {{"ISOLITH_COPY_WORDS", "1"}, {nullptr, nullptr}};
+    const bool packCells = core::graphicsOption("ISOLITH_PACK_CELLS", 0, 0, 1) != 0;
     for (unsigned i = 0; i < NumPasses; ++i) {
-        const auto* defines = words && i == CopySurvivors ? rawCopy : nullptr;
+        D3D_SHADER_MACRO options[10]{};
+        unsigned count = 0;
+        if (words && i == CopySurvivors) options[count++] = {"ISOLITH_COPY_WORDS", "1"};
+        if (flatGroups()) options[count++] = {"ISOLITH_FLAT_GROUPS", "1"};
+        if (packCells) options[count++] = {"ISOLITH_PACK_CELLS", "1"};
+        const auto* defines = options;
         const HRESULT compiled = D3DCompileFromFile(shader.c_str(), defines, D3D_COMPILE_STANDARD_FILE_INCLUDE,
                                                     entries[i], "cs_5_1", D3DCOMPILE_ENABLE_STRICTNESS,
                                                     0, &blob, &errors);
@@ -112,7 +118,8 @@ void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, u
     }
     for (auto& table : slices_)
         table = buffer(device, slots * 8ull, D3D12_HEAP_TYPE_DEFAULT, L"Mesh handle table");
-    scratch_ = buffer(device, (maxBatch * ScratchStride + slots * 258ull + 8) * 4ull, D3D12_HEAP_TYPE_DEFAULT, L"MC scan");
+    const auto strideWords = (packCells ? PackedCellWords : Cells) + Blocks + 1;
+    scratch_ = buffer(device, (maxBatch * strideWords + slots * 258ull + 8) * 4ull, D3D12_HEAP_TYPE_DEFAULT, L"MC scan");
     counters_ = buffer(device, sizeof(MeshStats), D3D12_HEAP_TYPE_DEFAULT, L"Mesh counters");
 }
 
@@ -136,21 +143,24 @@ void Mesh::record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batc
     pages->Unmap(0, &written);
 
     const unsigned incoming = static_cast<unsigned>(batch.size());
-    const unsigned constants[] = {incoming, static_cast<unsigned>(count), capacity_};
+    const unsigned constants[] = {incoming, static_cast<unsigned>(count), capacity_, 0};
     auto* const oldTable = slices_[active_].Get();
     auto* const newTable = slices_[1 - active_].Get();
     ID3D12Resource* resources[] = {density, prevVertices, vertices, oldTable, newTable,
                               scratch_.Get(), commands, counters_.Get()};
     list->SetComputeRootSignature(root_.Get());
-    list->SetComputeRoot32BitConstants(0, 3, constants, 0);
+    list->SetComputeRoot32BitConstants(0, 4, constants, 0);
     list->SetComputeRootShaderResourceView(1, pages->GetGPUVirtualAddress());
     for (unsigned i = 0; i < 8; ++i)
         if (i == 1) list->SetComputeRootShaderResourceView(2 + i, resources[i]->GetGPUVirtualAddress());
         else list->SetComputeRootUnorderedAccessView(2 + i, resources[i]->GetGPUVirtualAddress());
 
+    static const unsigned width = core::graphicsOption("ISOLITH_MESH_BATCH", 0, 0, 64);
     const auto dispatch = [&](Pass pass, unsigned x, unsigned y) {
         list->SetPipelineState(pipelines_[pass].Get());
-        list->Dispatch(x, y, 1);
+        if (pass == Count || pass == Emit) dispatchPages(list, 0, 3, y, x, width);
+        else if (pass == ScanPages) dispatchPages(list, 0, 3, x, 1, width);
+        else list->Dispatch(x, y, 1);
         if (timings) {
             static constexpr const char* labels[NumPasses] = {
                 "classify", "scan", "allocation", "fallback_caps", "compaction",

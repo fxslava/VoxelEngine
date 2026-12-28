@@ -1,4 +1,5 @@
 #include "dxcompute/density.h"
+#include "dxcompute/dispatchPages.h"
 #include "compute/svo/csgCompiler.h"
 #include "compute/svo/splineUpload.h"
 #include "compute/svo/rockContracts.h"
@@ -460,7 +461,7 @@ namespace dxcompute {
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
         params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[2].Constants.Num32BitValues = 12;
+        params[2].Constants.Num32BitValues = 13;
         D3D12_ROOT_SIGNATURE_DESC desc{};
         desc.NumParameters = 3;
         desc.pParameters = params;
@@ -475,7 +476,8 @@ namespace dxcompute {
         const auto shader = std::filesystem::path(exe).parent_path() / "shaders" / "computeDensity.hlsl";
         const D3D_SHADER_MACRO flags[] = {
             {"LIVE_CSG", "1"},
-            {"FILTER_CSG", "1"}, {}};
+            {"FILTER_CSG", "1"},
+            {"ISOLITH_FLAT_GROUPS", flatGroups() ? "1" : "0"}, {}};
         hr = D3DCompileFromFile(shader.c_str(), flags, D3D_COMPILE_STANDARD_FILE_INCLUDE,
                                 "Generate", "cs_5_1", D3DCOMPILE_ENABLE_STRICTNESS, 0, &blob, &errors);
         check(hr, "Compile density shader", errors.Get());
@@ -637,9 +639,10 @@ namespace dxcompute {
         const float grid[] = {config_.worldMin.x, config_.worldMin.y, config_.worldMin.z, config_.getVoxelSizeX(),
                               dab.center.x, dab.center.y, dab.center.z, dab.radius, dab.strength};
         list->SetComputeRoot32BitConstants(2, 9, grid, 0);
-        const unsigned controls[]{unsigned(dab.flatten),stencil,0};
-        list->SetComputeRoot32BitConstants(2,3,controls,9);
-        list->Dispatch((33*33*33 + 127) / 128, static_cast<unsigned>(batch.size()), 1);
+        const unsigned controls[]{unsigned(dab.flatten),stencil,0,0};
+        list->SetComputeRoot32BitConstants(2,4,controls,9);
+        static const unsigned width = core::graphicsOption("ISOLITH_DENSITY_BATCH", 0, 0, 64);
+        dispatchPages(list, 2, 12, static_cast<unsigned>(batch.size()), (33*33*33 + 127) / 128, width);
         if (smooth) {
             D3D12_RESOURCE_BARRIER barrier{};
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;

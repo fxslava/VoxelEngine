@@ -3,7 +3,7 @@
 // the adjacent stored page at this cascade, including the edge and corner cases.
 ByteAddressBuffer source : register(t0);
 RWByteAddressBuffer density : register(u0);
-cbuffer Grid : register(b0) { float3 worldMin; float baseStep; float3 center; float radiusDab; float strength; uint flattenDab; uint stencil; uint smoothPass; }
+cbuffer Grid : register(b0) { float3 worldMin; float baseStep; float3 center; float radiusDab; float strength; uint flattenDab; uint stencil; uint smoothPass; uint jobBase; }
 
 float smoothMin(float a, float b, float k) {
     float result = min(a, b);
@@ -223,10 +223,17 @@ uint proceduralDensity(uint program, float3 position, float stepSize, float band
 void Generate(uint3 id : SV_DispatchThreadID) {
     const uint dim = 33;
     const uint count = dim * dim * dim;
+#if ISOLITH_FLAT_GROUPS
+    // Preserve the tail lanes on each page so XY and flat run identical groups.
+    const uint padded = ((count + 127) / 128) * 128;
+    id.y = id.x / padded;
+    id.x %= padded;
+#endif
     if (id.x >= count) return;
 
-    uint4 page = source.Load4(id.y * 32);
-    uint4 job = source.Load4(id.y * 32 + 16);
+    uint addressJob = (jobBase + id.y) * 32;
+    uint4 page = source.Load4(addressJob);
+    uint4 job = source.Load4(addressJob + 16);
     float stepSize = asfloat(job.x);
     float band = 2.0f * stepSize;
     uint3 local = uint3(id.x % dim, id.x / (dim*dim), (id.x / dim) % dim);

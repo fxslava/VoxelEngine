@@ -1906,7 +1906,7 @@ namespace editor {
 #endif
                     if (std::getenv("ISOLITH_VALIDATE_BRUSHES") && !validateBrushKernels(brushDevice))
                         throw std::runtime_error("Brush reference validation failed");
-                    brushDispatch=compute::svo::makeTerrainDispatch(brushDevice);
+                    brushDispatch=compute::svo::makeTerrainDispatch(brushDevice,renderer.getDevice()->integratedProfile());
                 }
                 if (runOptions.terrainScript.empty()) processSculptInput(frameCount,inputUs);
                 else if (frameCount >= 12 && !scene.fileBusy() && voxelWorld.snapshotReady()) {

@@ -89,7 +89,15 @@ struct TerrainKernelInput {
     float* residual=nullptr; // transient Clay Build and Smooth error, in density byte units
 };
 using TerrainDispatch = std::function<bool(const TerrainKernelInput&)>;
-TerrainDispatch makeTerrainDispatch(void* device);
+// An optional target of TerrainDispatch. The single-command interface still
+// serves height, validation probes and backends without a private batch.
+struct TerrainDabBatch {
+    static constexpr unsigned maxBricks=8;
+    unsigned limit;
+    std::function<bool(const TerrainKernelInput*,unsigned)> submit;
+    bool operator()(const TerrainKernelInput& cmd) const { return submit(&cmd,1); }
+};
+TerrainDispatch makeTerrainDispatch(void* device, bool integratedProfile=false);
 struct TerrainStroke {
     uint64_t layer=1;
     int32_t order=0;

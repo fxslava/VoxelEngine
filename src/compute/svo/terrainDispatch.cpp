@@ -9,6 +9,7 @@
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include "dxcompute/workerTimestamps.h"
+#include "core/graphicsOptions.h"
 #include <wrl/client.h>
 #else
 #include "compute/cudaManager.h"
@@ -70,6 +71,7 @@ struct Worker {
     ComPtr<ID3D12Fence> fence;
     uint64_t signal=0;
     dxcompute::WorkerTimestamps timestamps;
+    unsigned batchLimit=1;
     bool buffer(ComPtr<ID3D12Resource>& resource,D3D12_HEAP_TYPE type,unsigned size,
                 D3D12_RESOURCE_STATES state,D3D12_RESOURCE_FLAGS flags=D3D12_RESOURCE_FLAG_NONE) {
         D3D12_HEAP_PROPERTIES properties{};
@@ -90,10 +92,10 @@ struct Worker {
            FAILED(device->CreateCommandAllocator(desc.Type,IID_PPV_ARGS(&allocator))) ||
            FAILED(device->CreateCommandList(0,desc.Type,allocator.Get(),nullptr,IID_PPV_ARGS(&list))) ||
            FAILED(list->Close()) || FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence))) ||
-           !buffer(input,D3D12_HEAP_TYPE_UPLOAD,inputCapacity,D3D12_RESOURCE_STATE_GENERIC_READ) ||
-           !buffer(output,D3D12_HEAP_TYPE_DEFAULT,outputCapacity,D3D12_RESOURCE_STATE_COMMON,
+           !buffer(input,D3D12_HEAP_TYPE_UPLOAD,inputCapacity*batchLimit,D3D12_RESOURCE_STATE_GENERIC_READ) ||
+           !buffer(output,D3D12_HEAP_TYPE_DEFAULT,outputCapacity*batchLimit,D3D12_RESOURCE_STATE_COMMON,
                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
-           !buffer(readback,D3D12_HEAP_TYPE_READBACK,outputCapacity,D3D12_RESOURCE_STATE_COPY_DEST)) return false;
+           !buffer(readback,D3D12_HEAP_TYPE_READBACK,outputCapacity*batchLimit,D3D12_RESOURCE_STATE_COPY_DEST)) return false;
         D3D12_DESCRIPTOR_HEAP_DESC info{};
         info.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         info.NumDescriptors=1;
@@ -175,13 +177,15 @@ struct Worker {
         pso.CS={blob->GetBufferPointer(),blob->GetBufferSize()};
         return SUCCEEDED(device->CreateComputePipelineState(&pso,IID_PPV_ARGS(&program[height])));
     }
-    bool run(const TerrainKernelInput& cmd,Parameters p,unsigned bytesIn,unsigned bytesOut) {
+    bool run(const TerrainKernelInput* cmds,unsigned count,Parameters p,unsigned bytesIn,unsigned bytesOut) {
+        const auto& cmd=cmds[0];
         if((!root && !init()) || (!program[cmd.height] && !compile(cmd.height))) return false;
         void* data=nullptr;
         D3D12_RANGE empty{};
         if(FAILED(input->Map(0,&empty,&data))) return false;
-        pack(static_cast<uint8_t*>(data),cmd,bytesIn);
-        D3D12_RANGE written{0,bytesIn};
+        for(unsigned i=0;i<count;++i)
+            pack(static_cast<uint8_t*>(data)+i*bytesIn,cmds[i],bytesIn);
+        D3D12_RANGE written{0,bytesIn*count};
         input->Unmap(0,&written);
         if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),program[cmd.height].Get()))) return false;
         ComPtr<ID3D12Resource> staging; // retain upload through the fence below
@@ -193,22 +197,28 @@ struct Worker {
         ID3D12DescriptorHeap* heaps[]={heap.Get()};
         list->SetDescriptorHeaps(1,heaps);
         list->SetComputeRootSignature(root.Get());
-        list->SetComputeRoot32BitConstants(0,sizeof(p)/4,&p,0);
         list->SetComputeRootDescriptorTable(3,heap->GetGPUDescriptorHandleForHeapStart());
-        list->SetComputeRootShaderResourceView(1,input->GetGPUVirtualAddress());
-        list->SetComputeRootUnorderedAccessView(2,output->GetGPUVirtualAddress());
-        // A buffer decays back to COMMON after completion. This dispatch promotes
-        // it to UAV, then a transition orders all writes before the readback copy.
+        // One dab, one alpha, disjoint brick ranges. The transition after
+        // the last dispatch orders all writes before a single readback.
         timestamps.begin(queue.Get(),list.Get());
-        list->Dispatch(cmd.height?4:32,1,1);
+        for(unsigned i=0;i<count;++i) {
+            const auto& c=cmds[i];
+            p.ox=c.origin.x; p.oy=c.origin.y; p.oz=c.origin.z;
+            p.neighbors=c.neighbors;
+            list->SetComputeRoot32BitConstants(0,sizeof(p)/4,&p,0);
+            list->SetComputeRootShaderResourceView(1,input->GetGPUVirtualAddress()+i*bytesIn);
+            list->SetComputeRootUnorderedAccessView(2,output->GetGPUVirtualAddress()+i*bytesOut);
+            list->Dispatch(cmd.height?4:32,1,1);
+        }
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         barrier.Transition={output.Get(),0,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE};
         list->ResourceBarrier(1,&barrier);
-        list->CopyBufferRegion(readback.Get(),0,output.Get(),0,bytesOut);
+        list->CopyBufferRegion(readback.Get(),0,output.Get(),0,bytesOut*count);
         timestamps.resolve(list.Get());
         if(FAILED(list->Close())) return false;
         ID3D12CommandList* batch[]{list.Get()};
+        vgtrace::mark("Brush bricks",count);
         vgtrace::mark("Brush submit",signal+1);
         queue->ExecuteCommandLists(1,batch);
         if(FAILED(queue->Signal(fence.Get(),++signal))) return false;
@@ -218,9 +228,10 @@ struct Worker {
             if(FAILED(fence->SetEventOnCompletion(signal,nullptr)) || fence->GetCompletedValue()!=signal) return false;
         }
         timestamps.retire("GPU Brush",cmd.height?"Height kernel + copy":"Voxel kernel + copy",signal);
-        D3D12_RANGE read{0,bytesOut};
+        D3D12_RANGE read{0,bytesOut*count};
         if(FAILED(readback->Map(0,&read,&data))) return false;
-        unpack(cmd,static_cast<const uint8_t*>(data),bytesOut);
+        for(unsigned i=0;i<count;++i)
+            unpack(cmds[i],static_cast<const uint8_t*>(data)+i*bytesOut,bytesOut);
         readback->Unmap(0,&empty);
         return true;
     }
@@ -317,11 +328,21 @@ struct Worker {
     std::weak_ptr<const AlphaMask> cached;
     std::mutex guard;
     bool failed=false;
-    bool execute(const TerrainKernelInput& cmd) {
-        ++terrainTiming.dispatches;
+    bool execute(const TerrainKernelInput* cmds,unsigned count) {
+        if(!cmds || !count) return false;
+        const auto& cmd=cmds[0];
+        terrainTiming.dispatches+=count;
         TerrainStageTimer timer(terrainTiming.dispatch);
         std::lock_guard lock(guard);
-        if(failed || !cmd.input || !cmd.output || !(cmd.pitch>0)) return false;
+        if(failed || !(cmd.pitch>0)) return false;
+#ifdef VOXEL_DX12_ONLY
+        if(count>batchLimit) return false;
+#endif
+        for(unsigned i=0;i<count;++i) {
+            const auto& c=cmds[i];
+            if(!c.input || !c.output || c.height!=cmd.height || c.pitch!=cmd.pitch ||
+               c.dab.tool!=cmd.dab.tool || c.dab.projection.alpha!=cmd.dab.projection.alpha) return false;
+        }
         const auto& d=cmd.dab;
         const auto& o=cmd.origin;
         const auto& a=d.projection;
@@ -360,14 +381,29 @@ struct Worker {
         const bool smooth=d.tool==TerrainTool::Smooth;
         const unsigned bytesOut=cmd.height?1024*4:((clay || smooth)?outputCapacity:brick);
         const unsigned bytesIn=cmd.height?1152*4:(smooth?inputCapacity:bytesOut);
+#ifdef VOXEL_DX12_ONLY
+        if(!run(cmds,count,p,bytesIn,bytesOut)) return false;
+#else
         if(!run(cmd,p,bytesIn,bytesOut)) return false;
+#endif
         failed=false;
         return true;
     }
 };
 }
-TerrainDispatch makeTerrainDispatch(void* device) {
+TerrainDispatch makeTerrainDispatch(void* device, bool integratedProfile) {
     if(!device) return [](const TerrainKernelInput&){return false;};
-    return [worker=std::make_shared<Worker>(device)](const TerrainKernelInput& cmd) { return worker->execute(cmd); };
+    auto worker=std::make_shared<Worker>(device);
+#ifdef VOXEL_DX12_ONLY
+    const auto limit=core::graphicsOption("ISOLITH_BRUSH_BATCH",integratedProfile?TerrainDabBatch::maxBricks:1u,
+                                          1,TerrainDabBatch::maxBricks);
+    worker->batchLimit=limit;
+    if(limit>1) return TerrainDabBatch{limit,[worker](const TerrainKernelInput* cmds,unsigned count) {
+        return worker->execute(cmds,count);
+    }};
+#else
+    (void)integratedProfile;
+#endif
+    return [worker](const TerrainKernelInput& cmd) { return worker->execute(&cmd,1); };
 }
 } // namespace compute::svo

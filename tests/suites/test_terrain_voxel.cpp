@@ -437,6 +437,74 @@ TEST_F(VirtualVoxelStroke, AllToolsCommitOrRollBackWhenCancelled) {
 }
 } // namespace
 namespace {
+TEST_F(VirtualVoxelStroke, DabBatchKeepsSweepOrderHalosAndCarryAcrossTails) {
+    auto base=[](VoxelChunkKey,uint8_t* out) { std::memset(out,100,count); return true; };
+    for(unsigned width:{1u,3u,8u}) {
+        auto tx=store.beginInteractive();
+        ASSERT_TRUE(tx);
+        TerrainDab clay{};
+        clay.tool=TerrainTool::ClayBuild;
+        clay.center={0,0,0};
+        auto smooth=clay;
+        smooth.tool=TerrainTool::Smooth;
+        unsigned index=0, submits=0;
+        TerrainDabBatch group{width,[&](const TerrainKernelInput* cmds,unsigned n) {
+            EXPECT_EQ(n,(std::min)(width,8u-index%8));
+            ++submits;
+            for(unsigned i=0;i<n;++i,++index) {
+                const auto& c=cmds[i];
+                const unsigned k=index%8;
+                const bool filtering=index>=8;
+                EXPECT_EQ(c.dab.tool,filtering ? TerrainTool::Smooth : TerrainTool::ClayBuild);
+                EXPECT_EQ(c.origin.x,(k&1)?0:-32);
+                EXPECT_EQ(c.origin.z,(k&2)?0:-32);
+                EXPECT_EQ(c.origin.y,(k&4)?0:-32);
+                EXPECT_EQ(c.residual[0],filtering ? float(k+1)/32 : 0.f);
+                EXPECT_EQ(c.input[0],filtering ? 101+k : 100u);
+                if(filtering) {
+                    const unsigned bits[]={1,4,2};
+                    for(unsigned axis=0;axis<3;++axis) {
+                        unsigned f=2*axis+!(k&bits[axis]);
+                        EXPECT_TRUE(c.neighbors&(1u<<f));
+                        EXPECT_EQ(c.input[(1+f)*count],101+(k^bits[axis]));
+                    }
+                }
+                std::memcpy(c.output,c.input,count);
+                c.output[0]=uint8_t(c.input[0]+(filtering ? 1 : k+1));
+                c.residual[0]=float(k+1)/32;
+            }
+            return true;
+        }};
+        ASSERT_TRUE(stageVoxel(store,*tx,{2,100,{clay,smooth},group},base,progress)) << progress.message;
+        EXPECT_EQ(submits,2*((8+width-1)/width));
+        EXPECT_EQ(index,16u);
+        for(int k=0;k<8;++k) {
+            TerrainPage page;
+            ASSERT_EQ(tx->lookup(2,TerrainKind::Voxel,{0,k&1,k>>2,(k>>1)&1},page),VoxelRead::Ready);
+            EXPECT_EQ(page.bytes[0],102+k);
+            EXPECT_EQ(page.bytes[count],255);
+        }
+    }
+}
+
+TEST_F(VirtualVoxelStroke, FailedSecondDabBatchWithdrawsFirstGroup) {
+    TerrainDab clay{};
+    clay.tool=TerrainTool::ClayBuild;
+    unsigned submissions=0;
+    TerrainDabBatch group{4,[&](const TerrainKernelInput* cmds,unsigned n) {
+        if(++submissions==2) return false;
+        for(unsigned i=0;i<n;++i) {
+            std::memcpy(cmds[i].output,cmds[i].input,count);
+            cmds[i].output[0]^=1;
+        }
+        return true;
+    }};
+    EXPECT_FALSE(sculptVoxel(store,{2,100,{clay},group},sample,progress));
+    EXPECT_EQ(submissions,2u);
+    EXPECT_EQ(store.generation(),0);
+    EXPECT_EQ(progress.message,"Private GPU voxel brush failed");
+}
+
 TEST_F(VirtualVoxelStroke, FailedDeviceDispatchDoesNotPublishOrSubstituteHostArithmetic) {
     TerrainDab d{};
     d.center={-16,-16,-16};

@@ -22,6 +22,12 @@ def summary(path, side, case, samples):
     out=dict(side=side,route=case,profile=meta['profile'],scene=meta['scene'],revision=meta['terrainRevision'],
              frames=len(samples),trace=meta['trace'],capture=int('--capture-dir' in meta['command']),
              executable=meta['sha256'])
+    out['fixed']=int('ISOLITH_FIXED_REPLAY' in meta['env'])
+    # Two substantial 3D clients suggest contention. A single busy process
+    # could be either the editor or another client, especially during startup.
+    second=[sorted(list(sample.values())+[0,0])[-2] for _,sample in meta.get('load3D',[])]
+    out['sample_count']=len(second)
+    out['concurrent_samples']=sum(load>=10 for load in second) if second else None
     for field in dict.fromkeys(k for row in samples for k in row if k!='frame'):
         for stat,value in zip(('p50','p95','max','mean'),stats(float(r[field]) for r in samples if r.get(field))):
             out[field+'_'+stat]=value
@@ -58,8 +64,11 @@ def main(root):
     table=defaultdict(dict)
     for r in passes:
         table[r['key']][r['lane'],r['operation']]=r
-    for a,b in [('Base','Final'),('CineBase','CineFinal'),('Control','Final'),('CineControl','CineFinal')]:
+    for a,b in [('Base','Final'),('CineBase','CineFinal'),('Control','Final'),('CineControl','CineFinal'),
+                ('Fixed','Final'),('CineFixed','CineFinal'),('RepeatBase','Repeat')]:
         for case in sorted({k['route'] for k in totals}):
+            if case=='Height' and a in ('Base','CineBase','Control','CineControl'):
+                continue
             l,r=table[a+'-'+case],table[b+'-'+case]
             if not l or not r:
                 continue

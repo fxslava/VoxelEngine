@@ -6,13 +6,13 @@
 </style>
 <header>ISOLITH &nbsp; / &nbsp; WAVE 8.4 &nbsp; / &nbsp; DEVELOPMENT</header>
 <h1>Terrain rendering on Intel UHD 630</h1>
-<p>Native DX12 · 1280 × 720 · 24-byte FP32 terrain · 512 MiB reference mesh budget · Canyon and MountainCaves revision 288</p>
-<nav><a href="Timeline.html">Critical paths ↗</a><a href="gallery.html">Visual comparisons ↗</a><a href="routes.csv">Route metrics</a><a href="comparison.csv">Before / after</a><a href="passes.csv">Pass data</a><a href="Census/Height/resources.csv">Resource inventory</a></nav>
+<p>Native DX12 · 1280 × 720 · 24-byte FP32 terrain · 512 MiB reference mesh budget · Canyon revision 1 and MountainCaves revision 288</p>
+<nav><a href="Timeline.html">Critical paths ↗</a><a href="gallery.html">Visual comparisons ↗</a><a href="routes.csv">Route metrics</a><a href="comparison.csv">Before / after</a><a href="passes.csv">Pass data</a><a href="Census/Height/resources.csv">Resource inventory</a><a href="memory.csv">Memory</a><a href="submissions.csv">Geometry</a><a href="coverage.csv">Coverage</a><a href="MediaAudit/Media/stages.csv">Atmosphere study</a></nav>
 <section>
 <h2>Frame cadence</h2>
 <label>Profile <select id="profile"><option>Integrated</option><option>Cinematic</option></select></label>
 <label>Route <select id="route"></select></label><label><input id="diagnostics" type="checkbox"> Include diagnostic traces</label>
-<p>Click a run to inspect its passes. All times are milliseconds after 32 warmup frames. The amber mark indicates median frame time above 33.33 ms. Diagnostic runs can include blocking readbacks.</p>
+<p>Click a run to inspect its passes. All times are milliseconds after 32 warmup frames. The amber mark indicates median frame time above 33.33 ms. Diagnostic runs can include blocking readbacks. Height uses fixed time in Fixed, Final and Repeat runs. Earlier Height runs use elapsed time per stroke. Compare fixed runs with one another.</p>
 <table><thead><tr><th>Run</th><th>Route</th><th>Frames</th><th>CPU P50</th><th>P95</th><th>Max</th><th>Graphics P50</th><th>Compute P50</th><th>Frame P50</th><th>P95</th><th>Max</th><th>FPS</th></tr></thead><tbody id="matrix"></tbody></table>
 <p>Frame time measures consecutive graphics completions. FPS uses the mean interval. CPU includes waits. Graphics and compute queue spans can overlap. Elapsed timestamps include preemption. The first Cinematic Height run experienced external GPU contention. See CineControl for the repeat.</p></section>
 <section id="detail"><h2 id="selected"></h2>
@@ -38,10 +38,11 @@ function show(r){
  selected=r;
  const options=runs.filter(x=>x.route===r.route&&x.profile===r.profile&&x!==r);
  el('compare').replaceChildren(...options.map(x=>new Option(x.side,key(x))));
- const ref=options.find(x=>x.side.endsWith('Control'))||options.find(x=>x.side.endsWith('Base'));
+ const same=options.filter(x=>x.fixed===r.fixed && x.trace===r.trace && x.capture===r.capture);
+ const ref=same.find(x=>x.side.endsWith('Fixed'))||same.find(x=>x.side.endsWith('Control'))||same.find(x=>x.side.endsWith('Base'));
  if(ref)el('compare').value=key(ref);
  el('selected').textContent=r.side+' / '+r.route;
- el('context').innerHTML='Median graphics ring wait <b>'+fmt(r['Graphics ring wait ms_p50'])+' ms</b> · Compute overlap with preceding graphics <b>'+fmt(r.compute_prev_graphics_overlap_ms_p50)+' ms</b> · <a href="paths/'+key(r)+'.frames.csv">Frame counters</a> · <a href="'+r.side+'/'+r.route+'/run.json">Run settings</a>';
+ el('context').innerHTML='Median graphics ring wait <b>'+fmt(r['Graphics ring wait ms_p50'])+' ms</b> · Compute overlap with preceding graphics <b>'+fmt(r.compute_prev_graphics_overlap_ms_p50)+' ms</b> · '+(r.sample_count?'Concurrent 3D clients ≥10% in '+r.concurrent_samples+'/'+r.sample_count+' samples':'No contention samples')+' · <a href="paths/'+key(r)+'.frames.csv">Frame counters</a> · <a href="'+r.side+'/'+r.route+'/run.json">Run settings</a>';
  render();
 }
 function render(){

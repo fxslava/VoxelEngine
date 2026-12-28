@@ -3,12 +3,12 @@
 #include "core/voxelMasks.h"
 #include "renderer/passes/iRenderPass.h"
 #include <algorithm>
-#include <bit>
+#include <cmath>
 #include <chrono>
 #include <cstring>
 #include <fstream>
 #include <future>
-#include <numeric>
+#include <vector>
 
 namespace renderer {
 // One independent mask group is visible at a time. The disk index is immutable,
@@ -26,7 +26,7 @@ class VoxelMaskPass {
     struct Upload { U bucket; Page page; };
     struct Pool {
         std::shared_ptr<Store> store;
-        U group, stride, capacity, tableBytes;
+        U group, stride, capacity, tableBytes=0;
         rhi::bindlessRegistry* registry;
         rhi::bindlessIndex srv;
         rhi::gpuBuffer gpu;
@@ -42,7 +42,7 @@ class VoxelMaskPass {
 
         Pool(graphicsDevice* device, std::shared_ptr<Store> source, U channelGroup)
             : store(std::move(source)), group(channelGroup), registry(device->getRegistry()) {
-            const auto directory=store->index();
+            const auto& directory=store->index();
             const auto count=U(std::count_if(directory.begin(),directory.end(),
                 [this](const auto& entry){return entry.key.group==group;}));
             capacity=std::min(count,core::graphicsOption("ISOLITH_MASK_CAPACITY",131072,1,1048576));
@@ -52,7 +52,9 @@ class VoxelMaskPass {
             // Keep at least as many empty buckets as populated ones. Pending
             // keys remain addressable to distinguish misses from sparse holes.
             if(count>4194304) throw std::runtime_error("Mask group exceeds DX12 directory budget");
-            table.resize(std::bit_ceil(2u*count));
+            U slots=2;
+            while(slots<2u*count) slots*=2;
+            table.resize(slots);
             tableBytes=U(table.size()*sizeof(Bucket));
             buckets.reserve(count);
             const U mask=U(table.size()-1);
@@ -124,7 +126,7 @@ class VoxelMaskPass {
                 std::sort(priority.begin(),priority.end());
                 std::vector<U> ids;
                 ids.reserve(priority.size());
-                for(auto [score,id]:priority) ids.push_back(id);
+                for(const auto& item:priority) ids.push_back(item.second);
                 return ids;
             });
         }

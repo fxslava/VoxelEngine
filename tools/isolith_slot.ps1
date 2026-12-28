@@ -8,7 +8,8 @@ param(
     [string]$Stage, [scriptblock]$Smoke, [scriptblock]$Run,
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_-]*$')][string]$Worker,
     [switch]$IdleVerified,
-    [string]$Root='E:\ISOLITH\Slots'
+    [ValidateSet('Wave6','Wave8.2')][string]$PublicationWave='Wave6',
+    [string]$Root=$(if (Test-Path -LiteralPath 'E:\') {'E:\ISOLITH\Slots'} else {'C:\ISOLITH\Slots'})
 )
 $ErrorActionPreference='Stop'
 $Root=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Root)
@@ -74,15 +75,16 @@ function Publish-Isolith {
     $packages=@(Get-ChildItem -LiteralPath $inputPath -File -Filter '*.zip')
     if ($packages.Count -ne 2) {throw 'Stage must include exactly two top-level ZIPs'}
     $files=Get-FileMap $inputPath
-    if ($files.Contains('wave6-manifest.json')) {throw 'Reserved manifest name'}
-    $dest='C:\VoxelEngine\artifacts\ISOLITH\Wave6'
+    $manifestName=$PublicationWave.ToLowerInvariant()+'-manifest.json'
+    if ($files.Contains($manifestName)) {throw 'Reserved manifest name'}
+    $dest=Join-Path 'C:\VoxelEngine\artifacts\ISOLITH' $PublicationWave
     Assert-PlainPath $dest
     [void][IO.Directory]::CreateDirectory($dest)
     $published=Join-Path $dest $head
     if (Test-Path -LiteralPath $published) {throw 'Revision already published'}
     $key=[guid]::NewGuid().ToString()
     $staging=Join-Path $dest ".stage-$key"
-    $checks=Join-Path $dest ".checks-$key"
+    $checks=Join-Path $homePath ".checks-$key"
     Copy-Item -LiteralPath $inputPath -Destination $staging -Recurse -Force
     Assert-Matches $staging $files
     foreach ($zip in $packages) {
@@ -90,15 +92,15 @@ function Publish-Isolith {
         [IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $staging $zip.Name),$testPath)
         & $Smoke $testPath $zip.Name
     }
-    Write-AtomicJson "$staging\wave6-manifest.json" ([ordered]@{commit=$head;base=$lease.base;sha256=$files;
+    Write-AtomicJson "$staging\$manifestName" ([ordered]@{commit=$head;base=$lease.base;sha256=$files;
         packages=$packages.Name;smoke='passed';utc=[datetime]::UtcNow}) $false
-    $files['wave6-manifest.json']=(Get-FileHash -LiteralPath "$staging\wave6-manifest.json").Hash
+    $files[$manifestName]=(Get-FileHash -LiteralPath "$staging\$manifestName").Hash
     [IO.Directory]::Move($staging,$published)
     Assert-Matches $published $files
     $pointer=Join-Path $dest 'latest.json'
     Assert-PlainPath $pointer
-    Write-AtomicJson $pointer @{commit=$head;manifest="$head/wave6-manifest.json";
-        sha256=$files['wave6-manifest.json']} $true
+    Write-AtomicJson $pointer @{commit=$head;manifest="$head/$manifestName";
+        sha256=$files[$manifestName]} $true
     [pscustomobject]@{published=$published;verifiedExtractions=$checks}
 }
 

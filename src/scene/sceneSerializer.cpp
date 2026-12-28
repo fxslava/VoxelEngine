@@ -1,3 +1,4 @@
+#include "scene/maskBinding.h"
 #include "scene/sceneSerializer.h"
 #include "scene/lightingJson.h"
 
@@ -540,6 +541,11 @@ namespace core {
             { "entities",   std::move(entities) }
         };
 
+        if (const auto* binding = registry.ctx().find<masks::Binding>()) {
+            document["voxelMasks"] = {{"file",binding->file}, {"channelNames",binding->channelNames}};
+            if (binding->snapshot) document["voxelMasks"]["snapshot"] = true;
+        }
+
         const auto* lighting = registry.ctx().find<LightingSettings>();
         document["lighting"] = writeLighting(lighting ? *lighting : LightingSettings{});
 
@@ -596,7 +602,26 @@ namespace core {
             }
         }
 
+        masks::Binding binding;
+        if (const auto mask = document.find("voxelMasks"); mask != document.end()) {
+            if (!mask->is_object() || !mask->contains("file") || !mask->at("file").is_string() ||
+                !mask->contains("channelNames") || !mask->at("channelNames").is_array() ||
+                mask->at("channelNames").size()>256 ||
+                (mask->contains("snapshot") && !mask->at("snapshot").is_boolean())) return false;
+            binding.file = mask->at("file").get<std::string>();
+            binding.snapshot = mask->value("snapshot",false);
+            if (binding.file.size()>180 || !binding.file.ends_with(".vvm") ||
+                binding.file.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
+                    != std::string::npos || (binding.snapshot && binding.file!="masks.vvm")) return false;
+            for (const auto& name:mask->at("channelNames")) {
+                if (!name.is_string() || name.get_ref<const std::string&>().size()>128) return false;
+                binding.channelNames.push_back(name.get<std::string>());
+            }
+        }
+
         registry.clear();
+        registry.ctx().erase<masks::Binding>();
+        if (!binding.file.empty()) registry.ctx().insert_or_assign(std::move(binding));
 
         const auto voxelIt = document.find("voxelWorld");
         setVoxelSettings(registry, readVoxelWorld(voxelIt != document.end() ? *voxelIt : json{}));

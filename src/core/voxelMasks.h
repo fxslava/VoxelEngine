@@ -33,6 +33,7 @@ class Store {
     std::shared_ptr<Impl> data;
 public:
     bool open(const std::filesystem::path&, size_t capacityPages=8192);
+    bool exportTo(const std::filesystem::path&) const;
     Header header() const;
     std::span<const Index> index() const;
     bool read(Key, Page&) const;

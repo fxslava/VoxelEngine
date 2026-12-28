@@ -1,3 +1,4 @@
+#include "scene/maskBinding.h"
 #include "core/assetInput.h"
 #include "editor/editorScene.h"
 #include "editor/materialRecipe.h"
@@ -536,6 +537,7 @@ namespace editor {
         ++editSerial;
         message.clear();
         world = entt::registry{};
+        core::masks::activate(nullptr);
         world.ctx().insert_or_assign(openEdits());
 
         core::SceneSerializer::setVoxelSettings(world, core::GlobalVoxelSettings{});
@@ -715,7 +717,7 @@ namespace editor {
 
         bool writeScene(const fs::path& path, const std::string& text, const Json& recipe, const SceneEdits& edits,
                         uint64_t revision, uint64_t terrainRevision, const EditorScene::LayerWriter& writer,
-                        std::vector<std::string> names, const std::atomic<bool>& cancel) {
+                        std::vector<std::string> names, const core::masks::Reader& masks, const std::atomic<bool>& cancel) {
             if (path.empty() || cancel.load()) return false;
             if (!edits && fs::exists(core::assetInput(path))) {
                 const auto old = editDirectory(path);
@@ -730,10 +732,16 @@ namespace editor {
             SceneTransaction stage;
             stage.directory = layerRoot(path) / id;
             Json files = Json::object();
-            if (!names.empty() || revision || terrainRevision || writer) {
+            if (!names.empty() || revision || terrainRevision || writer || masks) {
                 fs::create_directories(layerRoot(path));
                 if (!fs::create_directory(stage.directory)) return false;
                 stage.ownsDirectory = true;
+                if (masks) {
+                    if (!masks->exportTo(stage.directory / "masks.vvm")) return false;
+                    names.push_back("masks.vvm");
+                    document["voxelMasks"]["file"]="masks.vvm";
+                    document["voxelMasks"]["snapshot"]=true;
+                }
                 if (terrainRevision) {
                     if (!edits || !edits->terrain().saveTo(stage.directory, terrainRevision)) return false;
                     names.push_back("terrain.vta");
@@ -782,6 +790,8 @@ namespace editor {
             if (manifest->at("revision").get<uint64_t>()) names.push_back("edits.vxd");
             if (manifest->value("terrainRevision", uint64_t{})) names.push_back("terrain.vta");
             if (files.contains("terrain.vta") != fs::exists(core::assetInput(directory / "terrain.vta"))) return false;
+            const auto* binding=scene.ctx().find<core::masks::Binding>();
+            if (binding && binding->snapshot) names.push_back("masks.vvm");
             if (names.size() != files.size()) return false;
             for (const auto& name : names) {
                 Json info;
@@ -823,6 +833,16 @@ namespace editor {
             || !validateSnapshot(document, directory, *candidate, cancel))
             return {path, "Invalid scene or incomplete voxel snapshot.", nullptr};
         if (cancel.load()) return {path, "Open cancelled.", nullptr};
+        if (const auto* binding=candidate->ctx().find<core::masks::Binding>()) {
+            if (binding->snapshot && !document.contains("voxelSnapshot"))
+                return {path,"Missing mask snapshot.",nullptr};
+            const auto parent=binding->snapshot ? directory : fs::path(path).parent_path();
+            auto reader=std::make_shared<core::masks::Store>();
+            if (!reader->open(core::assetInput(parent / binding->file)) ||
+                binding->channelNames.size()>4*reader->header().groups)
+                return {path,"Invalid or missing voxel mask dataset.",nullptr};
+            candidate->ctx().insert_or_assign(std::move(reader));
+        }
         auto edits = openEditsIn(directory);
         if (!edits || (document.contains("voxelSnapshot")
                     && (edits->generation() != document.at("voxelSnapshot").at("revision").get<uint64_t>()
@@ -885,6 +905,12 @@ namespace editor {
             fileSerial = editSerial;
             fileGeneration = edits ? edits->contentGeneration() : 0;
             auto names = layerNames(world);
+            core::masks::Reader masks;
+            if (const auto* reader=world.ctx().find<core::masks::Reader>()) masks=*reader;
+            if (bool(masks)!=world.ctx().contains<core::masks::Binding>()) {
+                message="Cannot snapshot an unresolved voxel mask.";
+                return;
+            }
             LayerWriter writer;
             if (captureLayers) writer = captureLayers(world);
 #ifdef VOXEL_DX12_ONLY
@@ -908,12 +934,12 @@ namespace editor {
                 text=document.dump();
             }
             cancelFile = std::make_shared<std::atomic<bool>>(false);
-            fileTask = std::async(std::launch::async, [path, text = std::move(text), edits,
+            fileTask = std::async(std::launch::async, [path, text = std::move(text), edits, masks,
                 recipe = std::move(recipe), revision = edits ? edits->generation() : 0,
                 terrainRevision = edits ? edits->terrain().generation() : 0, writer = std::move(writer), names = std::move(names),
                 cancel = cancelFile] {
                 FileResult result{path, {}, nullptr};
-                if (!writeScene(path, text, recipe, edits, revision, terrainRevision, writer, names, *cancel)) {
+                if (!writeScene(path, text, recipe, edits, revision, terrainRevision, writer, names, masks, *cancel)) {
                     result.error = cancel->load() ? "Save cancelled." : "Could not commit " + path;
                 } else if (!recipe.is_null()) {
                     // Older editors need this mirror. The committed scene already
@@ -951,6 +977,8 @@ namespace editor {
             try {
                 finishLoad(result.path);
                 material::load(result.path, result.recipe, result.snapshot);
+                const auto* reader=world.ctx().find<core::masks::Reader>();
+                core::masks::activate(reader ? *reader : nullptr);
             } catch (...) {
                 world = std::move(previous);
                 selected = priorSelection;

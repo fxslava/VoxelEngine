@@ -122,7 +122,7 @@ void VirtualGeometryManager::initializeResources(rhi::graphicsDevice& dev) {
             throw std::runtime_error("Cannot allocate indirect draw trace");
     }
     configureMesh();
-    mesh_.initialize(gpu, slots, Batch + Refresh, capacity_);
+    mesh_.initialize(gpu, slots, Batch + Refresh, capacity_, dev.integratedProfile());
     LOG_INFO("DX12 geometry | {} density slots ({} bytes) | {} vertices per mesh buffer ({} bytes total)",
              slots, pool_.getSize(), capacity_, Frames * vertices_[0].getSize());
 }

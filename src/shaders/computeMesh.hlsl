@@ -22,8 +22,13 @@ cbuffer Dispatch : register(b0) {
 };
 StructuredBuffer<Page> pages : register(t0);
 RWByteAddressBuffer density : register(u0);
+#ifdef ISOLITH_COPY_WORDS
+ByteAddressBuffer previous : register(t1);
+RWByteAddressBuffer vertices : register(u2);
+#else
 StructuredBuffer<Vertex> previous : register(t1);
 RWStructuredBuffer<Vertex> vertices : register(u2);
+#endif
 RWStructuredBuffer<uint2> oldSlices : register(u3);
 RWStructuredBuffer<uint2> slices : register(u4);
 RWStructuredBuffer<uint> scratch : register(u5);
@@ -339,6 +344,7 @@ void Compact(uint tid : SV_GroupIndex) {
         counters.Store4(32, uint4(deferred, replaced, cut, cut == LodCount ? replaced : 0));
     }
 }
+#ifndef ISOLITH_COPY_WORDS
 float3 unitVector(float3 v) {
     return v * rsqrt(dot(v, v) + 1e-12f);
 }
@@ -427,12 +433,28 @@ void Emit(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     emitCell(first, cube, origin, d, 3);
 }
 
+#endif
+
 [numthreads(256,1,1)]
 void CopySurvivors(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     uint slot = pages[batchCount + group.x].slot;
     uint2 dst = slices[slot];
     uint src = oldSlices[slot].x;
     if (dst.x >= Deferred || src >= Deferred) return;
+#ifdef ISOLITH_COPY_WORDS
+    // Every vertex is fifteen DWORDs. Neighboring lanes copy adjacent
+    // 16-byte spans starting on DWORD boundaries, even for odd offsets.
+    // Never round up into the adjacent run or a concurrently emitted cap.
+    uint source = src * 60u;
+    uint target = dst.x * 60u;
+    uint bytes = dst.y * 60u;
+    uint bulk = bytes & ~15u;
+    for (uint pos = tid * 16u; pos < bulk; pos += Threads * 16u)
+        vertices.Store4(target + pos, previous.Load4(source + pos));
+    uint tail = bulk + tid * 4u;
+    if (tail < bytes) vertices.Store(target + tail, previous.Load(source + tail));
+#else
     for (uint i = tid; i < dst.y; i += Threads)
         vertices[dst.x + i] = previous[src + i];
+#endif
 }

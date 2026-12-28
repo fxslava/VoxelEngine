@@ -1,5 +1,6 @@
 #include "dxcompute/mesh.h"
 #include "renderer/vertex.h"
+#include "core/graphicsOptions.h"
 
 #include <d3dcompiler.h>
 #include <algorithm>
@@ -57,7 +58,8 @@ D3D12_RESOURCE_BARRIER orderUav(ID3D12Resource* resource) {
 
 } // namespace
 
-void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, unsigned maxVertices) {
+void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, unsigned maxVertices,
+                      bool integratedProfile) {
     if (!device || !maxBatch || !maxVertices || !slots || slots > 65535 || maxBatch > 65535)
         throw std::invalid_argument("Invalid DX12 mesh limits");
     slots_ = slots;
@@ -89,8 +91,11 @@ void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, u
     const auto shader = std::filesystem::path(exe).parent_path() / L"shaders" / L"computeMesh.hlsl";
     constexpr const char* entries[NumPasses] = { "Count", "ScanPages", "Preflight", "CountFallbackCaps", "Compact", "Emit", "CopySurvivors",
                                                 "CountCaps", "EmitCaps" };
+    const bool words = core::graphicsOption("ISOLITH_COPY_WORDS", integratedProfile, 0, 1) != 0;
+    const D3D_SHADER_MACRO rawCopy[] = {{"ISOLITH_COPY_WORDS", "1"}, {nullptr, nullptr}};
     for (unsigned i = 0; i < NumPasses; ++i) {
-        const HRESULT compiled = D3DCompileFromFile(shader.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        const auto* defines = words && i == CopySurvivors ? rawCopy : nullptr;
+        const HRESULT compiled = D3DCompileFromFile(shader.c_str(), defines, D3D_COMPILE_STANDARD_FILE_INCLUDE,
                                                     entries[i], "cs_5_1", D3DCOMPILE_ENABLE_STRICTNESS,
                                                     0, &blob, &errors);
         check(compiled, entries[i], errors.Get());

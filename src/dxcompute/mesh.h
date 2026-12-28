@@ -33,7 +33,8 @@ struct MeshTimestamps {
 
 class Mesh {
 public:
-    void initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, unsigned maxVertices);
+    void initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, unsigned maxVertices,
+                    bool integratedProfile = false);
 
     // Recorded into root constants. The first dispatch after a resize must
     // rebuild all live handles, with no survivors from the old vertex pool.

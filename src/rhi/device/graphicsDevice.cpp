@@ -1,4 +1,5 @@
-﻿#include "rhi/device/graphicsDevice.h"
+#include "core/vgTrace.h"
+#include "rhi/device/graphicsDevice.h"
 #include "rhi/dxHelper.h"
 #include <stdexcept>
 #include <cstdlib>
@@ -129,6 +130,7 @@ namespace rhi {
 
     bool graphicsDevice::present() {
         UINT syncInterval = settings.vsync ? 1 : 0;
+        vgtrace::mark("Swap present",currentFrameIndex);
         HRESULT hr = swapChain->Present(syncInterval, 0);
 
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) return false;
@@ -136,6 +138,7 @@ namespace rhi {
         if (settings.pipelineFrames) {
             frameFences[currentFrameIndex] = directQueue.signal();
             currentFrameIndex = swapChain->GetCurrentBackBufferIndex();
+            vgtrace::Scope ring("Graphics ring wait",frameFences[currentFrameIndex]);
             directQueue.waitForFence(frameFences[currentFrameIndex]);
         } else {
             flush();

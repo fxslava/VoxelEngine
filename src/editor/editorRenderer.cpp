@@ -1,3 +1,4 @@
+#include "core/vgTrace.h"
 #include "compute/svo/wave41Trace.h"
 #include "editor/editorRenderer.h"
 #include "editor/input/cinematicPresets.h"
@@ -421,6 +422,7 @@ namespace editor {
                 DX_CHECK(device.getMainQueue()->getNativeQueue()->Wait(device.getSimFence(), waitSimValue));
             }
 
+            vgtrace::mark("Graphics submit",frameIndex);
             device.getMainQueue()->executeCommandList(&frameList);
 
             // Takes the fence value the readback is guarded by. Without this the block is
@@ -429,6 +431,7 @@ namespace editor {
 
             if (signalSimValue > 0) {
                 DX_CHECK(device.getMainQueue()->getNativeQueue()->Signal(device.getSimFence(), signalSimValue));
+                vgtrace::mark("Graphics signal queued",signalSimValue);
             }
         }
 

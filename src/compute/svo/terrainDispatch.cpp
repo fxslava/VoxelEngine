@@ -1,3 +1,4 @@
+#include "core/vgTrace.h"
 #include "compute/svo/terrainTiming.h"
 #include "compute/svo/terrainAuthoring.h"
 #include "kernels/terrainBrushParams.cuh"
@@ -7,6 +8,7 @@
 #ifdef VOXEL_DX12_ONLY
 #include <d3d12.h>
 #include <d3dcompiler.h>
+#include "dxcompute/workerTimestamps.h"
 #include <wrl/client.h>
 #else
 #include "compute/cudaManager.h"
@@ -67,6 +69,7 @@ struct Worker {
     ComPtr<ID3D12Resource> texture;
     ComPtr<ID3D12Fence> fence;
     uint64_t signal=0;
+    dxcompute::WorkerTimestamps timestamps;
     bool buffer(ComPtr<ID3D12Resource>& resource,D3D12_HEAP_TYPE type,unsigned size,
                 D3D12_RESOURCE_STATES state,D3D12_RESOURCE_FLAGS flags=D3D12_RESOURCE_FLAG_NONE) {
         D3D12_HEAP_PROPERTIES properties{};
@@ -196,20 +199,25 @@ struct Worker {
         list->SetComputeRootUnorderedAccessView(2,output->GetGPUVirtualAddress());
         // A buffer decays back to COMMON after completion. This dispatch promotes
         // it to UAV, then a transition orders all writes before the readback copy.
+        timestamps.begin(queue.Get(),list.Get());
         list->Dispatch(cmd.height?4:32,1,1);
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         barrier.Transition={output.Get(),0,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE};
         list->ResourceBarrier(1,&barrier);
         list->CopyBufferRegion(readback.Get(),0,output.Get(),0,bytesOut);
+        timestamps.resolve(list.Get());
         if(FAILED(list->Close())) return false;
         ID3D12CommandList* batch[]{list.Get()};
+        vgtrace::mark("Brush submit",signal+1);
         queue->ExecuteCommandLists(1,batch);
         if(FAILED(queue->Signal(fence.Get(),++signal))) return false;
         {
             TerrainStageTimer timer(terrainTiming.dispatchWait);
+            vgtrace::Scope wait("Brush fence",signal);
             if(FAILED(fence->SetEventOnCompletion(signal,nullptr)) || fence->GetCompletedValue()!=signal) return false;
         }
+        timestamps.retire("GPU Brush",cmd.height?"Height kernel + copy":"Voxel kernel + copy",signal);
         D3D12_RANGE read{0,bytesOut};
         if(FAILED(readback->Map(0,&read,&data))) return false;
         unpack(cmd,static_cast<const uint8_t*>(data),bytesOut);

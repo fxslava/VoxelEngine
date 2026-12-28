@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include "core/graphicsOptions.h"
+#include "core/vgTrace.h"
 #include <chrono>
 
 #include <cstring>
@@ -377,6 +378,7 @@ void VirtualGeometryManager::refineCoverage(DirectX::XMFLOAT3 eye) {
 uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& scene) {
     collectRetired();
     ++tick_;
+    vgtrace::mark("Geometry tick",tick_);
     unsigned write = 1 - front_;
     auto& next = frames_[write];
     if (next.fence) {
@@ -385,11 +387,13 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
         auto* gpu = device_->getNativeDevice();
         if (completed(ready_.Get(), gpu) < next.fence) {
             const auto startWait=wave41Tracing() ? wave41Micros() : 0;
+            vgtrace::Scope scope("Compute ring wait",next.fence);
             DX_CHECK(ready_->SetEventOnCompletion(next.fence, nullptr));
             if(startWait) tracePage("meshWait",{},0,wave41Micros()-startWait);
             if (completed(ready_.Get(), gpu) < next.fence)
                 throw std::runtime_error("DX12 mesh frame wait returned early");
         }
+        vgtrace::Scope scope("Retire mesh readback",tick_ - Frames);
         inspect(write, tick_ - Frames);
     }
     next.eye = eye;
@@ -400,6 +404,7 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
     next.allocationResult = stats_.allocationResult;
     const auto start = std::chrono::steady_clock::now();
     const auto now = edits_ ? edits_->contentGeneration() : 0;
+    vgtrace::mark("Invalidate",now);
     const bool published = generation_ != now;
     if (published) {
         generation_ = now;
@@ -408,6 +413,7 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
         for (auto& [k,e] : residency_.pages())
             residency_.dirtyIfChanged(k, source_.revision(page(k)));
     }
+    vgtrace::mark("Vista demand");
     const bool moved = vista_.update(eye.x, eye.y, eye.z);
     if (moved || published || tick_ == firstFrame_) {
         splitPageLimit_ = UINT_MAX;
@@ -433,7 +439,9 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
             budgetRoots(covered, planningSlots(capacity_, densityCapacity()));
         roots_.swap(covered);
     }
+    vgtrace::mark("Consume feedback",packet.observations().size());
     refineCoverage(eye);
+    vgtrace::mark("Dependencies");
     auto needed = wanted_;
     expandNeededAncestors(needed, SVO_MAX_LODS);
     if (AdaptiveResidency::enabled()) adaptive_.applyPriorities(needed);
@@ -458,6 +466,7 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
     VoxelChunkKey tip;
     const auto focus = edits_ && edits_->terrain().previewFocus(tip)
         ? makePageKey(tip.x, tip.y, tip.z, 0) : kInvalidPageKey;
+    vgtrace::mark("Residency plan",needed.size());
     residency_.plan(plan_, needed, Batch, Refresh,
                     AdaptiveResidency::retainSince(tick_,retain), focus, &visible_);
     if (traceDecisions()) {
@@ -487,6 +496,7 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
         for (const auto& c : plan_.additions()) Residency::trace("request", c.key, {});
     }
     packet.consumeObservations();
+    vgtrace::mark("Publication gate");
     const auto previousChecks = stats_.refreshSlotChecks;
     const auto previousDeferred = stats_.refreshDeferred;
     // The upload ring has already retired. Order staging and submission
@@ -497,13 +507,16 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
         gate = edits_->terrain().holdPublication();
         if (startGate) tracePage("publicationWait", {}, 0, wave41Micros()-startGate);
     }
+    vgtrace::mark("Apply admissions");
     plan_.phase3(*this);
     stats_.planningMicros = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - start).count();
+    vgtrace::mark("LOD handoff");
     plan_.phase4(*this);
     if (previousChecks != stats_.refreshSlotChecks || previousDeferred != stats_.refreshDeferred)
         tracePage("refreshStats", {}, static_cast<uint32_t>(stats_.refreshSlotChecks - previousChecks),
                   stats_.refreshDeferred - previousDeferred);
+    vgtrace::mark("Geometry return",tick_);
     return tick_;
 }
 
@@ -526,6 +539,7 @@ void VirtualGeometryManager::applyOperations(const Ops& ops) {
     });
     for (size_t i=0; i<count; ++i) {
         auto& job=jobs[i];
+        vgtrace::Scope stage(job.addition ? "Stage admission" : "Stage refresh",job.slot);
         job.ready = source_.stage(page(job.key, job.slot), job.revision);
     }
     // Recheck the whole submitted set. A brush can publish between two
@@ -679,6 +693,7 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
         stableFrames_ = 1;
     } else if (stableFrames_ < Frames) ++stableFrames_;
 
+    vgtrace::mark("Record compute",front_);
     list_.reset(front_);
     auto* cmd = list_.getGraphicsCommandList();
     // Buffers decay to COMMON between submissions. The previous vertex
@@ -723,10 +738,12 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
 
     auto* compute = queue_.getNativeQueue();
     if (tick_ > Frames) DX_CHECK(compute->Wait(device_->getSimFence(), tick_-Frames));
+    vgtrace::mark("Compute submit",tick_ > Frames ? tick_-Frames : 0);
     queue_.executeCommandList(&list_);
     DX_CHECK(compute->Signal(ready_.Get(), tick_));
     f.fence = tick_;
     DX_CHECK(device_->getMainQueue()->getNativeQueue()->Wait(ready_.Get(), tick_));
+    vgtrace::mark("Compute ready queued",tick_);
 
     if (wave41Tracing()) {
         if (traceDecisions()) {

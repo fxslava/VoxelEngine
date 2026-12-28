@@ -1,5 +1,7 @@
+#include "core/vgTrace.h"
 #include "compute/svo/terrainTiming.h"
 #include "dxcompute/terrainSampler.h"
+#include "dxcompute/workerTimestamps.h"
 #include "dxcompute/density.h"
 #include "core/logger.h"
 #include <stdexcept>
@@ -45,6 +47,7 @@ namespace {
         ComPtr<ID3D12Fence> fence;
         ComPtr<ID3D12Resource> scratch, readback;
         UINT64 signal = 0;
+        WorkerTimestamps timestamps;
 
         void initialize(ID3D12Device* device, SamplerQueue& shared) {
             queue = shared.get(device);
@@ -78,6 +81,7 @@ namespace {
             if (!source.stage(p,version,false,true,terrain)) return false;
             check(allocator->Reset(),"Reset");
             check(list->Reset(allocator.Get(),nullptr),"Reset");
+            timestamps.begin(queue.Get(),list.Get());
             source.record(list.Get(), {p}, 0, scratch.Get());
             D3D12_RESOURCE_BARRIER barrier{};
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -85,16 +89,20 @@ namespace {
                                    D3D12_RESOURCE_STATE_COPY_SOURCE};
             list->ResourceBarrier(1,&barrier);
             list->CopyResource(readback.Get(),scratch.Get());
+            timestamps.resolve(list.Get());
             check(list->Close(),"Close");
             ID3D12CommandList* lists[]{list.Get()};
+            vgtrace::mark("Sampler submit",signal+1);
             queue->ExecuteCommandLists(1,lists);
             check(queue->Signal(fence.Get(),++signal),"Signal");
             {
                 ++compute::svo::terrainTiming.samples;
                 compute::svo::TerrainStageTimer timer(compute::svo::terrainTiming.sampleWait);
+                vgtrace::Scope wait("Sampler fence",signal);
                 check(fence->SetEventOnCompletion(signal,nullptr),"SetEventOnCompletion");
             }
             if (fence->GetCompletedValue() != signal) throw std::runtime_error("DX12 sampler fence failed");
+            timestamps.retire("GPU Sampler","Density sample + copy",signal);
             void* mapped;
             check(readback->Map(0,nullptr,&mapped),"Map");
             auto* src = static_cast<const uint32_t*>(mapped);

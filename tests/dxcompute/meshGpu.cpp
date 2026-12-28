@@ -388,7 +388,7 @@ void run(ID3D12Device* device, unsigned stride, Reference& ref) {
         auto* raw = static_cast<const unsigned char*>(data) + index * snapshot;
         const auto* draw = reinterpret_cast<const D3D12_DRAW_ARGUMENTS*>(raw);
         unsigned visible = 0, drawCount = 0, firstDraw = 0;
-        bool used[limit]{};
+        std::vector<bool> used(limit);
         const auto bound = tiny.allocator() ? limit : emitted;
         for (auto n : draws) {
             require(draw->VertexCountPerInstance == n && draw->InstanceCount == 1 &&

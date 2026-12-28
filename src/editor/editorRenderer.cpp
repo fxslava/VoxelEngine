@@ -288,7 +288,7 @@ namespace editor {
         ImGui::NewFrame();
     }
 
-    void EditorRenderer::renderScene(entt::registry& registry) {
+    void EditorRenderer::renderScene(entt::registry& registry, rhi::gpuResource** sunDepth) {
         if (!sceneTarget.isValid() || !activePipeline) return;
 
         const uint32_t frameIndex = device.getFrameIndex();
@@ -296,6 +296,7 @@ namespace editor {
         const uint32_t height = sceneTarget.getHeight();
 
         renderer::RenderContext ctx;
+        ctx.captureSunDepth = sunDepth;
         ctx.device         = &device;
         ctx.dynamicBuffers = &dynamicBuffers;
         ctx.registry       = &registry;
@@ -378,6 +379,7 @@ namespace editor {
 
         vgtrace::CommandScope recorded;
         recorded.graphics = true;
+        rhi::gpuResource* sunDepth=nullptr;
         gpuProfiler.beginFrame(core::Profiler::get().currentFrame(), nativeList);
 
         {
@@ -389,7 +391,7 @@ namespace editor {
         {
             PROFILE_CPU_LANE(core::ProfileLane::Render, "Scene graph");
             PROFILE_GPU_D3D12(&gpuProfiler, "Scene", nativeList);
-            renderScene(registry);
+            renderScene(registry, capturePath.empty() ? nullptr : &sunDepth);
         }
 
         {
@@ -419,7 +421,7 @@ namespace editor {
         // Before close(), because ResolveQueryData is a command like any other.
         gpuProfiler.endFrame(nativeList);
         renderer::FrameCapture capture, uiCapture;
-        std::optional<renderer::FrameCapture> depthCapture;
+        std::optional<renderer::FrameCapture> depthCapture, sunCapture;
         if (!capturePath.empty()) {
             capture.record(device, frameList, sceneTarget, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             uiCapture.record(device,frameList,backBuffers[frameIndex],D3D12_RESOURCE_STATE_PRESENT);
@@ -428,6 +430,7 @@ namespace editor {
                 if (depth->getWidth() != sceneTarget.getWidth() || depth->getHeight() != sceneTarget.getHeight())
                     throw std::runtime_error("Depth and viewport dimensions disagree");
                 depthCapture.emplace().record(device, frameList, *depth, depth->getState());
+                if (sunDepth) sunCapture.emplace().record(device,frameList,*sunDepth,sunDepth->getState());
             }
         }
 
@@ -458,6 +461,8 @@ namespace editor {
         if (!capturePath.empty()) {
             capture.save(device, capturePath);
             if (depthCapture) depthCapture->saveDepthAfterFlush(capturePath + ".depth");
+            if (sunCapture) sunCapture->saveShadowStats(capturePath+".sun.csv",
+                gLightingSettings.resolution,gLightingSettings.cascades);
             uiCapture.save(device, capturePath + ".ui.png");
             capturePath.clear();
         }

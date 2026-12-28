@@ -122,6 +122,7 @@ public:
             if(!canReuse) cmd.clearDepthStencil(handle);
             list->OMSetRenderTargets(0,nullptr,FALSE,&handle.cpuHandle);
             cmd.setPipelineState(shadow.Get());
+            if(ctx.captureSunDepth) *ctx.captureSunDepth=depth.get();
             captureData.shadowMap=depth->getSrv().index;
             captureData.cascadeCount=s.cascades;
             auto L=s.sunDirection();

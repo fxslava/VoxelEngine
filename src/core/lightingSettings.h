@@ -70,4 +70,10 @@ struct LightingStats {
 // the async scene IO tasks, which only operate on private registries.
 inline LightingSettings gLightingSettings;
 inline LightingStats gLightingStats;
+
+// Script-only overrides. Do not write into scene settings or preview preferences.
+struct ShadowReview {
+    int view = 0, cascade = -1, filter = -1;
+};
+inline ShadowReview gShadowReview;
 inline std::array<float, 4> gLightingFixture{}; // Offline validation only. Never persisted.

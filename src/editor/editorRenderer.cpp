@@ -337,6 +337,9 @@ namespace editor {
         const auto* sceneLighting = registry.ctx().find<LightingSettings>();
         gLightingSettings = sceneLighting ? *sceneLighting : LightingSettings{};
         lighting::preview.apply(gLightingSettings);
+        if (gShadowReview.filter >= 0) gLightingSettings.pcf = gShadowReview.filter;
+        // A non-composite view bypasses TAA accumulation, bloom and metering.
+        if (gShadowReview.view) gLightingSettings.view = 13;
         if (absoluteFrameCount == 0) {
             const auto& s = gLightingSettings;
             LOG_INFO("[Lighting] preview cap={} shadows={}x{} grid={} atlasMiB={} updates={} volume={} AO={}x{} half={} bloom divisor={}",

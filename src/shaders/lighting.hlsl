@@ -57,6 +57,41 @@ float3 fresnelSchlick(float cosTheta, float3 F0) {
     return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
 
+// Linear diagnostic values. Depth is camera-relative along the light axis.
+// Magenta denotes a missing cascade or a receiver outside a forced tile.
+float3 inspectSun(float3 p,float3 n,float3 materialNormal,float sun,uint tile) {
+    uint mode=uint(cine[23].x);
+    int forceTile=int(cine[23].y);
+    if(forceTile>=0) tile=uint(forceTile);
+    if(mode==10) return .5+.5*n;
+    if(mode==11) return .5+.5*materialNormal;
+    if(mode==12) return saturate(dot(n,lightDir.xyz)).xxx;
+    if(tile>=cascadeCount) return float3(1,0,1);
+    float pitch=shadowPitch[tile];
+    float slope=1-saturate(dot(n,lightDir.xyz));
+    float3 offset=n*normalBias*sqrt(slope)*pitch;
+    float3 shift=offset+lightDir.xyz*depthBias*pitch;
+    float3 q=mul(float4(p+shift,1),lightVP[tile]).xyz;
+    float2 uv=q.xy*float2(.5,-.5)+.5;
+    if(forceTile>=0 && (any(uv<0)||any(uv>=1))) return float3(1,0,1);
+    if(mode==1) return forceTile>=0?sunTile(p,n,tile,pcf).xxx:sun.xxx;
+    if(mode==2) {
+        const float3 bands[4]={float3(.2,.8,.42),float3(.22,.38,.9),float3(.8,.42,.12),float3(.8,.1,.3)};
+        return bands[tile];
+    }
+    if(mode==3) return (pitch/8).xxx;
+    int2 origin=int2(tile&1,tile>>1)*shadowSize;
+    int2 t=clamp(int2(uv*shadowSize),0,int(shadowSize)-1);
+    float stored=Textures[shadowMap].Load(int3(origin+t,0)).r;
+    float span=max(8192.,splitEnds[tile]*1.02*1.1);
+    if(mode==4) return (.5+(q.z-.5)*span/512).xxx;
+    if(mode==5) return (.5+(stored-.5)*span/512).xxx;
+    if(mode==6) return (.5+(q.z-stored)*span/(4*pitch)).xxx;
+    if(mode==7) return (dot(shift,lightDir.xyz)/8).xxx;
+    if(mode==8) return (length(offset)/8).xxx;
+    return smoothstep(.88*splitEnds[tile],splitEnds[tile],length(p-cameraPos.xyz)).xxx;
+}
+
 float4 PSMain(VSOutput input) : SV_Target {
     float4 albedoMetal = Textures[ld_albedoTexIdx].SampleLevel(texSampler, input.uv, 0);
     float4 normalRough = Textures[ld_normalTexIdx].SampleLevel(texSampler, input.uv, 0);
@@ -128,6 +163,7 @@ float4 PSMain(VSOutput input) : SV_Target {
     uint cascade;
     float3 geom=normalize(normalRough.rgb*2-1);
     float sun=sunVisibility(worldPos.xyz,geom,pcf,cascade);
+    [branch] if(lightingView==13) return float4(inspectSun(worldPos.xyz,geom,N,sun,cascade),1);
     if(lightingView==1) return float4(albedo,1);
     if(lightingView==2) return float4(.5*N+.5,1);
     if(lightingView==4) return float4(sun.xxx,1);

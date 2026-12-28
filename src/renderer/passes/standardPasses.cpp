@@ -208,6 +208,7 @@ namespace renderer {
 
                 lighting->configure(ctx,lightData);
                 auto& v=lightData.cine;
+                v[23]={float(gShadowReview.view),float(gShadowReview.cascade),0,0};
                 using namespace DirectX;
                 XMStoreFloat4(&v[0],invView.r[2]);
                 XMStoreFloat4(&v[1],invView.r[0]/XMVectorGetX(ctx.projMatrix.r[0]));
@@ -508,6 +509,7 @@ namespace renderer {
                                 c.bloomStrength,float(c.thresholdFree),float(diag)};
                 output.cine[1]={meterActive(ctx)?float(rgCtx.getSrvIndex(data.eye)):-1.f,
                                 float(c.autoExposure),0,0};
+                output.cine[2].x=float(gShadowReview.view);
                 ctx.bindLightingData(cmdList,output);
                 float gain = std::exp2(gLightingSettings.exposure);
                 std::memcpy(&constants.chunkId,&gain,sizeof(gain));

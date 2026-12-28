@@ -15,6 +15,7 @@ PSInput VSMain(uint vertexID : SV_VertexID) {
 
 float4 PSMain(PSInput input) : SV_Target0 {
     float3 hdrColor=Textures[vbIdx].SampleLevel(texSampler,input.uv,0).rgb;
+    if(cine[2].x!=0) return float4(saturate(hdrColor),1);
     int diag=int(cine[0].w);
     if(diag==2 || diag==3 || diag==4 || diag==5) return float4(saturate(hdrColor),1);
     if(cine[0].x>=0) {

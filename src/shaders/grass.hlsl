@@ -61,8 +61,17 @@ Pixel GrassVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
     uint offset=vertexBase[drawLod]+(slot*256+(index&255))*vertexCount[drawLod];
     BladeVertex v=blades[offset+vid];
     float4 color=float4((v.color>>uint4(0,8,16,24))&255)/255;
-    o.p=mul(float4(r.pos+v.pos,1),vp);
-    o.color=sqrt(saturate(lerp(r.tint,color.rgb,color.a)));
+    float2 xz=f16tof32(uint2(v.rootXZ,v.rootXZ>>16)&65535u);
+    float3 local=f16tof32(uint3(v.xy,v.xy>>16,v.z)&65535u);
+    float3 base=bladeRoot(r,xz);
+    o.p=mul(float4(base+local,1),vp);
+    // Linear base albedo remains independent of the scalar distribution.
+    // The lower stem is in the occluded canopy, the tip in direct light.
+    float influence=tintStrength*(1-pow(color.a,tintFalloff));
+    float3 intrinsic=color.rgb*(1-darkness);
+    float3 tint=r.tint*lerp(float3(.14,.16,.11),float3(.12,.25,.075),color.a);
+    float3 shaded=lerp(intrinsic,tint,influence)*lerp(.42,1,color.a);
+    o.color=sqrt(saturate(shaded));
     if(displayMode==4) o.color=drawLod==0?float3(.2,1,.38):drawLod==1?float3(1,.65,.1):float3(.28,.65,1);
     if(displayMode==5) o.color=(info.dirty&(2<<drawLod))?float3(1,.08,.23):.25+.75*frac(float3(.618,.377,.781)*(slot+1));
     return o;

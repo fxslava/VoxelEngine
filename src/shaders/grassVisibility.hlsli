@@ -34,12 +34,12 @@ float grassBayer16(uint lane) {
 }
 
 // Return 0 for visible, 2 for outside the frustum, 3 for occluded.
-// The complete blade, including rotation, fits a one-metre sphere at the
+// The complete blade, including rotation, fits a 1.15 metre sphere at the
 // root. Its support along each clip coordinate is the corresponding VP
 // column length. Interval division bounds both signs of the numerator.
 uint grassDepthTest(float3 root) {
     float4 c = mul(float4(root,1),vp);
-    float4 r = sqrt(vp[0]*vp[0]+vp[1]*vp[1]+vp[2]*vp[2]);
+    float4 r = 1.15*sqrt(vp[0]*vp[0]+vp[1]*vp[1]+vp[2]*vp[2]);
     float4 lo = c-r, hi = c+r;
     if (hi.w <= 0 || hi.z < 0 || lo.z > hi.w ||
         any(lo.xy > hi.w) || any(hi.xy < -hi.w)) return 2;

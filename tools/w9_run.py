@@ -22,6 +22,7 @@ def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots
     if (runtime/'assets.tsv').exists():
         env['ISOLITH_ASSET_MAP']=str(runtime/'assets.tsv')
     if os.environ.get('ISOLITH_GRASS_MODE'):
+        env.update({k:v for k,v in os.environ.items() if k.startswith('ISOLITH_GRASS_') or k=='ISOLITH_EV'})
         env.update(ISOLITH_GRASS_MODE=os.environ['ISOLITH_GRASS_MODE'],
                    ISOLITH_GRASS_REAL=os.getenv('ISOLITH_GRASS_REAL','0'),
                    ISOLITH_GRASS_TRACE=str(out/'grass.csv'))

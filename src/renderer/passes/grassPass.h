@@ -23,10 +23,42 @@ class GrassPass {
         U hizWidth,hizHeight,prevWidth,prevHeight;
         float origin[3],pitch;
         U buckets,stride; float tolerance; U pad;
+        float radius,tint,falloff,darkness;
+        U counts[3],pad1;
+        U vertices[3],pad2;
+        U bases[3],pad3;
     };
-    static_assert(sizeof(Params)==160);
+    static_assert(sizeof(Params)==224);
+    Params layout{};
+    U geometryBytes() {
+        auto option=[](const char* key,float value,float lo,float hi){
+            const auto* string=std::getenv(key);
+            if(!string || !*string) return value;
+            char* end=nullptr;
+            float number=std::strtof(string,&end);
+            if(*end || !std::isfinite(number) || number<lo || number>hi)
+                throw std::invalid_argument(key);
+            return number;
+        };
+        layout.radius=option("ISOLITH_GRASS_RADIUS",.172f,.03f,.23f);
+        layout.tint=option("ISOLITH_GRASS_TINT",.98f,0,1);
+        layout.falloff=option("ISOLITH_GRASS_FALLOFF",2.4f,.1f,8);
+        layout.darkness=option("ISOLITH_GRASS_DARKNESS",.36f,0,1);
+        layout.counts[0]=core::graphicsOption("ISOLITH_GRASS_BLADES0",24,1,30);
+        layout.counts[1]=core::graphicsOption("ISOLITH_GRASS_BLADES1",8,1,10);
+        layout.counts[2]=core::graphicsOption("ISOLITH_GRASS_BLADES2",3,1,3);
+        constexpr U perBlade[]={15,9,3};
+        U total=0;
+        for(U l=0;l<3;++l) {
+            layout.bases[l]=total;
+            layout.vertices[l]=layout.counts[l]*perBlade[l];
+            total+=grass::Slots[l]*256*layout.vertices[l];
+        }
+        return total*16;
+    }
     struct Frame {
-        Buffer upload,readback,pyramid;
+        Buffer upload,readback,pyramid,depth;
+        Ptr<ID3D12DescriptorHeap> dsv;
         Stats pools;
         U number=0;
         bool valid=false;
@@ -129,6 +161,8 @@ class GrassPass {
         d.SampleMask=~0u;
         d.SampleDesc.Count=1;
         d.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.DepthStencilState=state.depthStencil;
+        d.DSVFormat=DXGI_FORMAT_D32_FLOAT;
         d.NumRenderTargets=1;
         d.RTVFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
         check(device->CreateGraphicsPipelineState(&d,IID_PPV_ARGS(&draw)));
@@ -143,7 +177,7 @@ class GrassPass {
         input.read(static_cast<char*>(map(heights)),bytes);
         heights->Unmap(0,nullptr);
         if(!input) throw std::runtime_error("Truncated Mountain.grass.f32");
-        constexpr U sizes[]={262144*48,958464*16,3*8192*4,votes,3*262144*4,48,0,128};
+        const U sizes[]={262144*48,geometryBytes(),3*8192*4,votes,3*262144*4,48,0,128};
         for(U i=0;i<8;++i) if(sizes[i])
             buffers[i]=allocate(sizes[i],D3D12_HEAP_TYPE_DEFAULT,L"Grass persistent storage");
         frames.resize(ctx.device->getSettings().frameCount);
@@ -200,7 +234,7 @@ class GrassPass {
     void run(const RenderContext& ctx,const core::masks::View& view,VoxelMaskPass::Binding pool,
              const Data& data,rgExecutionContext& resources,d3d12CommandList& list) {
         using namespace DirectX;
-        Params p{};
+        Params p=layout;
         XMStoreFloat4x4(&p.vp,ctx.viewMatrix*ctx.projMatrix);
         XMStoreFloat3(&p.eye,XMMatrixInverse(nullptr,ctx.viewMatrix).r[3]);
         p.width=p.hizWidth=ctx.renderWidth;
@@ -272,7 +306,38 @@ class GrassPass {
         cmd->CopyBufferRegion(f.readback.Get(),0,buffers[3].Get(),0,votes);
         cmd->CopyBufferRegion(f.readback.Get(),votes,buffers[7].Get(),0,128);
         rhi::GraphicsDetail time(cmd,"Grass indirect raster");
+        // The visibility pyramid describes opaque terrain. Give blades
+        // their own depth test at display resolution, independent of terrain
+        // render scale, so indirect append order cannot change occlusion.
+        if(!f.depth || f.depth->GetDesc().Width!=ctx.displayWidth ||
+           f.depth->GetDesc().Height!=ctx.displayHeight) {
+            f.depth.Reset();
+            f.dsv.Reset();
+            D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_DSV,1};
+            check(device->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&f.dsv)));
+            D3D12_HEAP_PROPERTIES heapProperties{};
+            heapProperties.Type=D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC d{};
+            d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            d.Width=ctx.displayWidth;
+            d.Height=ctx.displayHeight;
+            d.Format=DXGI_FORMAT_D32_FLOAT;
+            d.DepthOrArraySize=d.MipLevels=1;
+            d.SampleDesc.Count=1;
+            d.Flags=D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            D3D12_CLEAR_VALUE clear{};
+            clear.Format=d.Format;
+            clear.DepthStencil.Depth=1;
+            check(device->CreateCommittedResource(&heapProperties,D3D12_HEAP_FLAG_NONE,&d,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE,&clear,IID_PPV_ARGS(&f.depth)));
+            device->CreateDepthStencilView(f.depth.Get(),nullptr,f.dsv->GetCPUDescriptorHandleForHeapStart());
+        }
+        auto depth=f.dsv->GetCPUDescriptorHandleForHeapStart();
+        auto target=resources.getRtv(data.output);
+        cmd->ClearDepthStencilView(depth,D3D12_CLEAR_FLAG_DEPTH,1,0,0,nullptr);
+        cmd->OMSetRenderTargets(1,&target,FALSE,&depth);
         cmd->SetGraphicsRootSignature(root.Get());
+        cmd->SetGraphicsRootDescriptorTable(1,registry->getGpuHandle(rhi::bindlessIndex{resources.getSrvIndex(data.world)}));
         cmd->SetGraphicsRootConstantBufferView(0,cb);
         cmd->SetGraphicsRootShaderResourceView(3,cb+chunkOffset);
         cmd->SetGraphicsRootShaderResourceView(6,addr(0));

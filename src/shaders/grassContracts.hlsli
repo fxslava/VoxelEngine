@@ -61,7 +61,7 @@ RWStructuredBuffer<uint> stats : register(u7); // 32 counters, main clears
 // root from patch center, color RGBA8 linear intrinsic RGB and normalized
 // height in alpha. Compute offsets already oriented by patch quaternion.
 // Main supplies float3 bladeRoot(Instance patchData,float2 xz) to VS.
-// Bounds fit 1.0 m with radius <= .23 m and max blade length .66 m.
+// Bounds fit 1.15 m with radius <= .23 m and max blade length .66 m.
 // Functions defined by main before includes
 float sampleMask(float3 worldPosition);
 float3 rotateGrass(float4 q,float3 v);

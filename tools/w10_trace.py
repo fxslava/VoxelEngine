@@ -59,12 +59,16 @@ def load(path):
     return rows
 
 
-def layout(blades):
+def capacities(row):
+    return [row.get(f'capacity{i}', cap) for i,cap in enumerate(SLOTS)]
+
+
+def layout(blades, slots=SLOTS):
     if len(blades) != 3 or any(not 1 <= b <= cap for b, cap in zip(blades, MAX_BLADES)):
         raise ValueError(f'Expected positive per-LOD blade counts up to {MAX_BLADES}')
     vertices = [b*v for b,v in zip(blades, VERTICES_PER_BLADE)]
-    capacity = [slots*256*v for slots,v in zip(SLOTS, vertices)]
-    return dict(slots=SLOTS, blades_per_patch=blades, vertices_per_blade=VERTICES_PER_BLADE,
+    capacity = [n*256*v for n,v in zip(slots, vertices)]
+    return dict(slots=slots, blades_per_patch=blades, vertices_per_blade=VERTICES_PER_BLADE,
                 vertices_per_patch=vertices, vertex_capacity=capacity,
                 vertex_base=[0, capacity[0], capacity[0]+capacity[1]],
                 geometry_bytes=16*sum(capacity))
@@ -73,6 +77,7 @@ def layout(blades):
 def audit(rows, mode, blades=DEFAULT_BLADES):
     vertices = layout(blades)['vertices_per_patch']
     roots = mode in ('points', 'lines')
+    caps = capacities(rows[0])
     issues = []
     previous = None
     gaps = 0
@@ -90,7 +95,8 @@ def audit(rows, mode, blades=DEFAULT_BLADES):
             check(frame > previous, 'Duplicate or unordered frame')
             gaps += max(0, frame - previous - 1)
         previous = frame
-        check(s[0] == 1024 and s[1] <= s[0], 'Incomplete instance window')
+        check(1 <= s[0] <= 4096 and s[1] <= s[0], 'Invalid instance window')
+        check(s[0] == rows[0]['s0'] and capacities(row) == caps, 'Pool layout changed within trace')
         check(s[2] == s[1]*256 and s[2]+s[3] == s[0]*256, 'Candidate partition')
         check(s[5] <= s[4] <= s[0]*256 and s[5] <= s[6] <= s[0]*256, 'Projection or mask overflow')
         check(s[7] == s[8] <= s[0]*256, 'Live count changed before culling')
@@ -100,9 +106,10 @@ def audit(rows, mode, blades=DEFAULT_BLADES):
             check(drawn == [s[22]+s[23], 0, 0], 'Root debug compaction')
         else:
             check(sum(drawn) == s[23], 'Geometry-backed compaction')
-        for lod, (cap, verts) in enumerate(zip(SLOTS, vertices)):
-            resident = row.get(f'resident{lod}', cap)
-            check(s[16+lod] <= resident <= cap, f'LOD {lod} generation or residency overflow')
+        for lod, (cap, verts) in enumerate(zip(caps, vertices)):
+            check(1 <= cap <= 4096, f'LOD {lod} invalid pool capacity')
+            resident = row.get(f'resident{lod}', min(cap,s[0]))
+            check(s[16+lod] <= resident <= min(cap,s[0]), f'LOD {lod} generation or residency overflow')
             check(s[19+lod] == s[16+lod]*256*verts, f'LOD {lod} generated vertex mismatch')
             if not roots:
                 check(drawn[lod] <= resident*256, f'LOD {lod} indirect reference overflow')
@@ -113,19 +120,37 @@ def audit(rows, mode, blades=DEFAULT_BLADES):
 
 def summarize(rows, mode, blades=DEFAULT_BLADES):
     issues, gaps = audit(rows, mode, blades)
-    patch = layout(blades)
+    patch = layout(blades, capacities(rows[0]))
+    chunks = rows[0]['s0']
+    candidates = chunks*256
     counters = {field: describe(r[field] for r in rows) for field in rows[0] if field != 'frame'}
     visible = counters['s22']['total'] + counters['s23']['total']
     total = sum(counters[f'draw{i}']['total'] for i in range(3))
     # Logical sizes exclude allocation padding, readback, HiZ and staging.
-    sizes = dict(instances=48*262144, geometry_by_lod=[v*16 for v in patch['vertex_capacity']],
-                 refs=3*262144*4, bits=3*8192*4, feedback=1024*16, chunks=1024*32)
+    sizes = dict(instances=48*candidates, geometry_by_lod=[v*16 for v in patch['vertex_capacity']],
+                 refs=3*candidates*4, bits=3*candidates//8, feedback=chunks*16, chunks=chunks*32)
     workload = dict(generated_bytes=describe(sum(r[f's{19+i}'] for i in range(3))*16 for r in rows))
+    workload['visible_patches'] = describe(r['s22']+r['s23'] for r in rows)
+    workload['rendered_patches'] = describe(sum(r[f'draw{i}'] for i in range(3)) for r in rows)
+    if all(f'resident{i}' in rows[0] and cap > 0 for i,cap in enumerate(patch['slots'])):
+        workload['geometry_utilization_by_lod'] = [
+            describe(r[f'resident{i}']/cap for r in rows) for i,cap in enumerate(patch['slots'])]
+        # Weight by allocated bytes, since one L0 slot is larger than one L2 slot.
+        workload['geometry_utilization'] = describe(
+            sum(r[f'resident{i}']*256*v*16 for i,v in enumerate(patch['vertices_per_patch'])) /
+            patch['geometry_bytes'] for r in rows)
+    # Work submitted by indirect draws. Per-blade VS rejection and PS depth
+    # rejection can reduce coverage and cannot be inferred from these counts.
     if mode not in ('points','lines'):
         workload['drawn_blades'] = describe(sum(r[f'draw{i}']*b for i,b in enumerate(blades)) for r in rows)
         workload['drawn_vertices'] = describe(sum(r[f'draw{i}']*v for i,v in enumerate(patch['vertices_per_patch']))
                                               for r in rows)
-    return dict(mode=mode, patch=patch, workload=workload, records=len(rows), first=rows[0]['frame'], last=rows[-1]['frame'],
+        workload['drawn_triangles'] = describe(sum(r[f'draw{i}']*(v//3) for i,v in enumerate(patch['vertices_per_patch']))
+                                               for r in rows)
+    else:
+        workload['drawn_triangles'] = describe(2*r['draw0'] for r in rows)
+    return dict(mode=mode, patch=patch, workload=workload, records=len(rows),
+                resident_chunks=chunks, resident_patches=candidates, first=rows[0]['frame'], last=rows[-1]['frame'],
                 gaps=gaps, violations=issues, counters=counters, logical_bytes=sizes,
                 drawn_instances=total, visible_requests=visible,
                 geometry_miss_ratio=counters['s22']['total']/visible if visible else None,
@@ -147,7 +172,7 @@ th,td{padding:4px} td:first-child,th:first-child{text-align:left} pre{white-spac
 <p id="status"></p><pre id="errors"></pre>
 <article><header><strong>Patch geometry budget</strong><b id="budget"></b></header>
 <table><thead><tr><th>LOD</th><th>Slots</th><th>Blades / patch</th><th>Vertices / patch</th>
-<th>First vertex</th><th>MiB</th></tr></thead><tbody id="lod"></tbody></table></article>
+<th>First vertex</th><th>MiB</th><th>Mean used</th></tr></thead><tbody id="lod"></tbody></table></article>
 <section><strong id="frame"></strong><input type="range" min="0" value="0" id="slider" aria-label="Frame"></section>
 <div id="charts"></div><div id="timing"></div>
 <script>
@@ -157,11 +182,21 @@ $('status').textContent=rows.length+' readbacks • '+report.gaps+' missing fram
  ' counter violations • '+(report.geometry_miss_ratio==null?'No visible requests':
  (100*report.geometry_miss_ratio).toFixed(2)+'% visible requests missing geometry');
 $('errors').textContent=report.violations.slice(0,12).map(v=>'Frame '+v.frame+' — '+v.reason).join('\n');
-const p=report.patch;
+const p=report.patch, use=report.workload.geometry_utilization_by_lod;
+$('status').textContent=report.resident_patches.toLocaleString()+' resident patches • '+$('status').textContent;
+for(const r of rows){
+ r.visible=r.s22+r.s23;
+ r.rendered=r.draw0+r.draw1+r.draw2;
+ if(report.workload.drawn_blades){
+  r.blades=p.blades_per_patch.reduce((sum,n,i)=>sum+r['draw'+i]*n,0);
+  r.triangles=p.vertices_per_patch.reduce((sum,n,i)=>sum+r['draw'+i]*(n/3),0);
+ }
+}
 $('budget').textContent=(p.geometry_bytes/1048576).toFixed(2)+' MiB';
 $('lod').innerHTML=p.slots.map((n,i)=>'<tr><td>'+i+'</td><td>'+n+'</td><td>'+p.blades_per_patch[i]+
  '</td><td>'+p.vertices_per_patch[i]+'</td><td>'+p.vertex_base[i].toLocaleString()+'</td><td>'+
- (report.logical_bytes.geometry_by_lod[i]/1048576).toFixed(2)+'</td></tr>').join('');
+ (report.logical_bytes.geometry_by_lod[i]/1048576).toFixed(2)+'</td><td>'+
+ (use?(100*use[i].mean).toFixed(1)+'%':'—')+'</td></tr>').join('');
 const colors=['#68e8c1','#ffbc71','#9babff','#f88b98'], redraw=[];
 $('slider').max=rows.length-1;
 function select(){let i=Number($('slider').value);$('frame').textContent='Frame '+rows[i].frame;
@@ -186,6 +221,8 @@ function plot(title,fields){
 }
 plot('Root sampling',{s4:'Projected',s5:'Matched',s6:'Mask reads',s7:'Live'});
 plot('Rejected instances',{s9:'Distance',s10:'Frustum',s11:'Occlusion',s12:'Thinning'});
+plot('Patches',{visible:'Visible before misses',rendered:'Drawn'});
+plot('Submitted geometry',{blades:'Blades',triangles:'Triangles'});
 plot('Indirect instance counts',{draw0:'LOD 0',draw1:'LOD 1',draw2:'LOD 2'});
 plot('Geometry demand',{s23:'Ready',s22:'Missing'});
 plot('Generated vertices',{s19:'LOD 0',s20:'LOD 1',s21:'LOD 2'});

@@ -14,7 +14,8 @@
 namespace {
 using namespace renderer::grass;
 constexpr uint32_t missing = UINT32_MAX;
-constexpr uint32_t capacity[] = {64,160,384};
+using Capacities = std::array<uint32_t,3>;
+constexpr Capacities defaultsSlots{64,160,384};
 uint32_t tick;
 #define CHECK(test) do { if (!(test)) throw std::runtime_error( \
     "iteration " + std::to_string(tick) + ", line " + std::to_string(__LINE__) + ": " #test); } while (0)
@@ -28,7 +29,7 @@ struct Memory { uint32_t slot, touched; };
 struct Oracle {
     std::map<uint32_t,Memory> warm;
     uint64_t generations=0, displacements=0, pressure=0, reuses=0;
-    void verify(const std::vector<Chunk>& c, const uint32_t* feedback, uint32_t lod, PoolStats got) {
+    void verify(const std::vector<Chunk>& c, const uint32_t* feedback, uint32_t lod, PoolStats got, uint32_t cap) {
         using Rank=std::tuple<int,uint32_t,uint32_t>;
         std::vector<Rank> order;
         uint32_t requests=0;
@@ -45,7 +46,7 @@ struct Oracle {
             }
         }
         std::sort(order.begin(),order.end());
-        order.resize(std::min<size_t>(order.size(),capacity[lod]));
+        order.resize(std::min<size_t>(order.size(),cap));
         std::set<uint32_t> admitted, retained, used;
         for(auto [score,key,which]:order) {
             if(score<0) admitted.insert(key);
@@ -63,7 +64,7 @@ struct Oracle {
             const bool dirty=resident && (!hit || (c[i].dirty&1));
             CHECK(bool(c[i].dirty&(2u<<lod))==dirty);
             if(!resident) continue;
-            CHECK(s<capacity[lod] && used.insert(s).second);
+            CHECK(s<cap && used.insert(s).second);
             if(hit) { CHECK(prior->second.slot==s); ++existing; }
             if(dirty) ++regenerated;
             next.emplace(c[i].identity,Memory{s, vote ? tick : prior->second.touched});
@@ -84,14 +85,15 @@ constexpr Blades defaults{24,8,3}, maximum{30,10,3}, perBlade{15,9,3};
 
 // Validate the full address space even when a test path never requests the
 // last slot. Geometry remains partitioned by LOD under every legal selection.
-uint64_t checkLayout(const Blades& blades) {
+uint64_t checkLayout(const Blades& blades,const Capacities& capacity=defaultsSlots) {
     uint64_t cursor=0;
     for(unsigned lod=0;lod<3;++lod) {
-        CHECK(Slots[lod]==capacity[lod]);
+        const auto cap=capacity[lod];
+        CHECK(cap && cap<=4096);
         CHECK(blades[lod]>0 && blades[lod]<=maximum[lod]);
         const uint64_t base=cursor;
         const uint32_t perPatch=blades[lod]*perBlade[lod];
-        for(unsigned slot=0;slot<capacity[lod];++slot) {
+        for(unsigned slot=0;slot<cap;++slot) {
             for(unsigned lane=0;lane<256;++lane) {
                 const uint64_t addr=base+(slot*256+lane)*perPatch;
                 CHECK(addr==cursor);
@@ -103,14 +105,19 @@ uint64_t checkLayout(const Blades& blades) {
     return cursor*16; // packed uint4
 }
 
-void run(const Blades& blades) {
+void run(const Blades& blades,uint32_t count,const Capacities& caps) {
     CHECK(checkLayout(defaults)==155713536u);
     CHECK(checkLayout(maximum)==191102976u);
-    std::cout<<"geometry capacity "<<checkLayout(blades)<<" bytes\n";
+    std::cout<<count<<" chunks, "<<count*256<<" patches, geometry capacity "<<checkLayout(blades,caps)<<" bytes\n";
     GrassZones zones;
     GrassPools pools;
+    zones.configure(count);
+    pools.configure(caps);
     Oracle oracle[3];
-    std::array<uint32_t,4096> votes{};
+    std::vector<uint32_t> votes(count*4);
+    int width=1;
+    while(width*width<int(count)) ++width;
+    const int height=(int(count)+width-1)/width;
     std::map<Key,uint32_t> tags, previous;
     std::mt19937 rng(100021);
     float spacing=.25f, oldSpacing=0, x=0,z=0;
@@ -134,7 +141,7 @@ void run(const Blades& blades) {
         for(auto e:edits) zones.invalidate(e.x,e.z,e.X,e.Z);
         const uint32_t frame=UINT32_MAX-80u+tick; // exercise LRU clock wrap
         auto chunks=zones.plan(x,z,spacing,frame);
-        CHECK(chunks.size()==1024);
+        CHECK(chunks.size()==count);
         std::map<Key,uint32_t> current;
         std::set<uint32_t> unique;
         for(uint32_t i=0;i<chunks.size();++i) {
@@ -159,12 +166,17 @@ void run(const Blades& blades) {
             CHECK(bool(c.dirty&1)==expected);
             if(votes[4*i] && votes[4*i]!=c.identity) ++stale;
         }
-        for(int a=-16;a<16;++a) for(int b=-16;b<16;++b)
+        // Walk backwards from the last cell. The 2048 case has a clipped
+        // first row, so a square-only oracle would miss wrap collisions.
+        for(int n=0;n<int(count);++n) {
+            const int a=width-1-width/2-n%width;
+            const int b=height-1-height/2-n/width;
             CHECK(current.count({int(std::floor(x/side))+a,int(std::floor(z/side))+b}));
+        }
         const uint32_t* feedback=tick%13==0 ? nullptr : votes.data();
         pools.plan(chunks,feedback,frame);
-        for(unsigned l=0;l<3;++l) oracle[l].verify(chunks,feedback,l,pools.stats()[l]);
-        for(unsigned i=0;i<1024;++i) {
+        for(unsigned l=0;l<3;++l) oracle[l].verify(chunks,feedback,l,pools.stats()[l],caps[l]);
+        for(unsigned i=0;i<count;++i) {
             votes[4*i]=chunks[i].identity;
             // Burst, ties, partial pressure, quiet frames and offscreen holds.
             for(unsigned l=0;l<3;++l) {
@@ -208,7 +220,10 @@ int main(int argc,char** argv) {
                     throw std::invalid_argument("blade counts outside 1..30, 1..10, 1..3");
             }
         }
-        run(blades);
+        run(blades,256,{16,40,96});
+        run(blades,1024,defaultsSlots);
+        run(blades,2048,{127,301,773});
+        run(blades,4096,{256,640,1536});
     }
     catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
     return 0;

@@ -1,6 +1,6 @@
 #pragma once
 #include "core/lightingSettings.h"
-#include <cstdlib>
+#include "core/graphicsOptions.h"
 
 namespace editor::lighting {
     inline constexpr const char* looks[] = {
@@ -32,19 +32,13 @@ namespace editor::lighting {
         int grid = 0, atlasMiB = 0, bloom = 0; // 0 follows the profile
 
         static LightingPreview fromEnvironment(bool integrated) {
-            const auto option = [](const char* key, int low, int high) {
-                const char* text = std::getenv(key);
-                if (!text || !*text) return -1;
-                char* end = nullptr;
-                const auto n = std::strtol(text, &end, 10);
-                return *end || n < low || n > high ? -1 : int(n);
-            };
             LightingPreview p;
-            p.limited = integrated && option("ISOLITH_QUALITY", 0, 3) < 0;
-            const int grid = option("ISOLITH_GI_GRID", 128, 256);
-            if (grid == 128 || grid == 256) p.grid = grid;
-            p.atlasMiB = (std::max)(0, option("ISOLITH_PROBE_MIB", 1, 32));
-            p.bloom = (std::max)(0, option("ISOLITH_BLOOM_DIVISOR", 1, 2));
+            p.limited = integrated && core::graphicsOption("ISOLITH_QUALITY", 4, 0, 3) == 4;
+            p.grid = core::graphicsOption("ISOLITH_GI_GRID", 0, 128, 256);
+            if (p.grid && p.grid != 128 && p.grid != 256)
+                throw std::invalid_argument("ISOLITH_GI_GRID must be 128 or 256");
+            p.atlasMiB = core::graphicsOption("ISOLITH_PROBE_MIB", 0, 1, 32);
+            p.bloom = core::graphicsOption("ISOLITH_BLOOM_DIVISOR", 0, 1, 2);
             return p;
         }
 

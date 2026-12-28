@@ -270,7 +270,12 @@ namespace editor {
                 SplineReplay::enqueue(io, splineFrame, replayPoint);
                 splineFrame = -1;
             } else if (shortcutFrame >= 0) {
-                shortcutReplay::enqueue(io, shortcutFrame, replayPoint);
+                if (cameraReplay) {
+                    io.AddMousePosEvent(replayPoint.x, replayPoint.y);
+                    io.AddMouseButtonEvent(0, shortcutFrame == 10);
+                    io.AddKeyEvent(ImGuiKey_L, shortcutFrame == 24);
+                    io.AddKeyEvent(ImGuiKey_F6, shortcutFrame == 32);
+                } else shortcutReplay::enqueue(io, shortcutFrame, replayPoint);
                 shortcutFrame = -1;
             } else {
                 io.AddKeyEvent(ImGuiKey_9,replayClay);

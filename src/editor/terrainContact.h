@@ -18,7 +18,7 @@ namespace editor {
         Capture capture;
         void configure(bool headless);
         void suspendReplay();
-        void toggle();
+        void toggle(bool persist = true);
         void drawButton(const char* shortcut);
         void drawPanel(const char* shortcut);
         bool active() const { return enabled; }

@@ -6,26 +6,15 @@
 #include "core/engineContext.h"
 #include <algorithm>
 #include <array>
-#include <charconv>
+#include "core/graphicsOptions.h"
 #include <chrono>
-#include <cstdlib>
+
 #include <cstring>
 
 namespace dxcompute {
 using namespace compute::svo;
 namespace {
     constexpr unsigned minMeshMB = 128;
-    unsigned setting(const char* name, unsigned fallback, unsigned minimum, unsigned maximum) {
-        const auto* text = std::getenv(name);
-        if (!text || !*text) return fallback;
-        const auto* end = text + std::strlen(text);
-        unsigned value = 0;
-        const auto result = std::from_chars(text, end, value);
-        if (result.ec == std::errc{} && result.ptr == end && value >= minimum && value <= maximum)
-            return value;
-        LOG_WARN("Invalid {} (expected {}..{}), using {}", name, minimum, maximum, fallback);
-        return fallback;
-    }
     Page page(PageKey k, unsigned slot = 0, bool visible = false) {
         return {pageKeyX(k), pageKeyY(k), pageKeyZ(k), pageKeyLod(k), slot, unsigned(visible)};
     }
@@ -90,8 +79,8 @@ void VirtualGeometryManager::initializeResources(rhi::graphicsDevice& dev) {
         LOG_INFO("DX12 integrated geometry | local usage {} MiB budget {} MiB | available {} MiB",
                  local.UsageBytes >> 20, local.BudgetBytes >> 20, freeMB);
     }
-    meshLimitMB_ = setting("ISOLITH_MESH_MIB", meshMB, minMeshMB, core::kMeshCacheBudgetMaxMB);
-    slots = setting("ISOLITH_DENSITY_SLOTS", slots, 512, Slots);
+    meshLimitMB_ = core::graphicsOption("ISOLITH_MESH_MIB", meshMB, minMeshMB, core::kMeshCacheBudgetMaxMB);
+    slots = core::graphicsOption("ISOLITH_DENSITY_SLOTS", slots, 512, Slots);
     residency_ = Residency(slots);
     LOG_INFO("DX12 geometry limits | mesh ceiling {} MiB | density {} slots", meshLimitMB_, slots);
     allocate(dev, pool_, slots * 33ull * 33 * 33 * 4, "Density with positive halo");

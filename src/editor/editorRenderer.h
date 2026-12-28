@@ -42,9 +42,10 @@ namespace editor {
             replayMouse(point, false);
             splineFrame = int(frame);
         }
-        void replayShortcuts(ImVec2 point, uint64_t frame) {
+        void replayShortcuts(ImVec2 point, uint64_t frame, bool camera = false) {
             replayMouse(point, false);
             shortcutFrame = int(frame);
+            cameraReplay = camera;
         }
         void replayMouse(ImVec2 point, bool down, bool selectClay=false, bool invert=false) {
             replayPoint=point;
@@ -173,6 +174,7 @@ namespace editor {
         bool deviceLost = false;
         std::string capturePath;
         int shortcutFrame = -1;
+        bool cameraReplay = false;
         int splineFrame = -1;
         ImVec2 replayPoint{};
         StrokeReplay strokeReplay;

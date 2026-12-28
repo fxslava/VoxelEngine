@@ -71,6 +71,7 @@ namespace editor {
         bool headless = false;
         bool noSplash = false;
         bool exerciseShortcuts = false;
+        bool exerciseCamera = false;
         bool debugLayer = false;
         bool exerciseSplines = false;
         bool exerciseSplineGizmos = false;

@@ -10,13 +10,13 @@ inline bool cameraLightSaveFailed = false;
 inline void persistCameraLight() {
     cameraLightSaveFailed = !saveCameraLight(cameraLightProfile(), gCameraLight);
 }
-inline void toggleCameraLight() {
+inline void toggleCameraLight(bool persist = true) {
     static int previousMode = 1;
     if (gCameraLight.mode) {
         previousMode = gCameraLight.mode;
         gCameraLight.mode = 0;
     } else gCameraLight.mode = previousMode;
-    persistCameraLight();
+    if (persist) persistCameraLight();
 }
 
 // Independent of scene saves and keymap imports. A missing file means

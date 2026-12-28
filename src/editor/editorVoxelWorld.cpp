@@ -1,3 +1,4 @@
+#include "core/assetInput.h"
 #include "editor/editorVoxelWorld.h"
 
 #include "editor/voxelLayerReconcile.h"
@@ -2253,7 +2254,7 @@ namespace editor {
         for (auto e : scene.view<core::VoxelLayerComponent,core::UUIDComponent>()) {
             if (scene.get<core::VoxelLayerComponent>(e).source == core::VoxelLayerSource::Canvas) continue;
             const auto uuid = scene.get<core::UUIDComponent>(e).value;
-            const auto path = directory / (core::uuidToString(uuid) + ".voxel");
+            const auto path = core::assetInput(directory / (core::uuidToString(uuid) + ".voxel"));
             auto layer = std::make_unique<compute::svo::VoxelLayer>();
             if (!layer->openFile(&cuda,path.string(),w.gridX,w.gridY,w.gridZ) || layer->uuid()!=uuid)
                 return false;

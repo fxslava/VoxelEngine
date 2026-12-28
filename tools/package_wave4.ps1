@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory)][string]$Destination,
     [string]$Example,
+    [string]$VerifiedInputs,
     [string]$Mountain,
     [switch]$Wave5,
     [switch]$Wave51,
@@ -57,7 +58,10 @@ try {
         foreach ($asset in 'scenes/Foundry.scene','scenes/Big.scene','materials/NewMaterial.mat','DamagedHelmet.gltf',
                            'DamagedHelmet.bin','Default_albedo.jpg','Default_AO.jpg','Default_emissive.jpg',
                            'Default_metalRoughness.jpg','Default_normal.jpg','branding/ISOLITH.ico','branding/ISOLITH.png') {
-            $files["assets/$asset"]="assets/$asset"
+            $key="assets/$asset"
+            $files[$key]=if ($VerifiedInputs) {
+                (Get-Content -LiteralPath $VerifiedInputs -Raw | ConvertFrom-Json).assets.$key.source
+            } else { $key }
         }
         [void](New-Item -ItemType Directory -Path "$dest/config")
         $launch = @('@echo off','cd /d "%~dp0"','EditorApp.exe --backend auto --scene assets/scenes/Foundry.scene %*')

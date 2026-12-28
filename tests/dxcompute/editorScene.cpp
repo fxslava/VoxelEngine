@@ -1,3 +1,4 @@
+#include "scene/maskBinding.h"
 #include "dxcompute/density.h"
 #include "compute/svo/terrainAuthoring.h"
 #include "editor/editorScene.h"
@@ -469,4 +470,35 @@ namespace {
         scene.destroyEntity(last);
         EXPECT_NE(scene.instantiateCsgPrimitive(core::VoxelPrimitiveKind::Box, "Replacement", {}), static_cast<entt::entity>(entt::null));
     }
+}
+
+TEST_F(ProceduralEditor, MaskSaveAsIsStandaloneAndBadReplacementKeepsActiveBinding) {
+    using namespace core::masks;
+    scene.clear();
+    const auto source=std::filesystem::path(path + ".vvm");
+    const Header header{};
+    std::ofstream(source,std::ios::binary).write(reinterpret_cast<const char*>(&header),sizeof(header));
+    auto doc=nlohmann::json::parse(core::SceneSerializer::toJson(scene.registry()));
+    doc["voxelMasks"]={{"file",source.filename().string()},{"channelNames",{"Suitability"}}};
+    ASSERT_TRUE(core::SceneSerializer::writeJsonFile(path,doc.dump()));
+    ASSERT_TRUE(scene.loadFromFile(path)) << scene.diagnostic();
+    ASSERT_NE(core::masks::view().store,nullptr);
+    ASSERT_TRUE(scene.saveToFile(path)) << scene.diagnostic();
+    scene.clear();
+    ASSERT_TRUE(std::filesystem::remove(source));
+    ASSERT_TRUE(scene.loadFromFile(path)) << scene.diagnostic();
+    const auto reader=core::masks::view().store;
+    ASSERT_TRUE(reader);
+    ASSERT_EQ(reader->header().lod,2u);
+    EXPECT_EQ(scene.registry().ctx().get<Binding>().channelNames.at(0),"Suitability");
+    const auto committed=editor::editDirectory(path)/"masks.vvm";
+    ASSERT_EQ(std::filesystem::file_size(committed),sizeof(header));
+    std::filesystem::resize_file(committed,0);
+    EXPECT_FALSE(scene.loadFromFile(path));
+    EXPECT_EQ(core::masks::view().store,reader);
+    doc["voxelMasks"]["file"]="../sibling.vvm";
+    EXPECT_FALSE(core::SceneSerializer::fromJson(scene.registry(),doc.dump()));
+    EXPECT_TRUE(scene.registry().ctx().get<Binding>().snapshot);
+    scene.clear();
+    EXPECT_FALSE(core::masks::view().store);
 }

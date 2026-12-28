@@ -79,7 +79,7 @@ def main():
     runtime=a.runtime.resolve()
     ok=True
     for name in a.scene.split(','):
-        scene='assets/scenes/'+name+'.scene'
+        scene=('tests/fixtures/wave4/'+name[8:] if name.startswith('fixture-') else 'assets/scenes/'+name)+'.scene'
         out=a.out.resolve()/name
         save=out/'saved.scene' if a.roundtrip else None
         script=flight() if a.flight else json.loads(a.script.read_text()) if a.script else None

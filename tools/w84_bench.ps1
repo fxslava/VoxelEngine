@@ -1,7 +1,7 @@
 #requires -Version 7.3
 param([Parameter(Mandatory)][string]$Slot,[Parameter(Mandatory)][string]$Session,
       [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$Side,
-      [string[]]$Cases=@('Still','Flight','Turn','Return','Entrance','CaveFlight','Height','Clay'),
+      [string[]]$Cases=@('Still','Flight','Turn','Return','Entrance','CaveFlight','Height','Build'),
       [string]$Profile='Integrated',[string]$Trace='time',[switch]$Shots,[hashtable]$Options=@{})
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true

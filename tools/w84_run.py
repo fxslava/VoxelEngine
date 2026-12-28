@@ -12,7 +12,7 @@ from cine_perf import parse_events
 from vg821_run import scenario
 
 runtime = Path('out/dev/src/editor').resolve()
-routes = ['Still','Flight','Turn','Return','Entrance','CaveFlight','Height','Clay']
+routes = ['Still','Flight','Turn','Return','Entrance','CaveFlight','Height','Build']
 
 
 def settings(key):
@@ -31,6 +31,10 @@ def settings(key):
         n, script = 134, script[:41]
     if key == 'Return':
         terrain, pose, n, flags, script = scenario('Flight')
+    if key in ('Build','BuildControl'):
+        terrain, pose, n, flags, script = scenario('Clay')
+        n=210
+        flags=['--exercise-clay','0','10','--sculpt-start','55'] if key=='Build' else []
     if key in ('HeightControl','ClayControl'):
         terrain, pose, n, _, _ = scenario(key[:-7])
         flags, script = [], []
@@ -94,7 +98,11 @@ def run(folder, key, profile, trace, shots, options):
         raise RuntimeError(f'Check {folder} exit {rc}')
     perf=parse_events(folder/'profile.csv.frames.csv',32)
     (folder/'times.json').write_text(json.dumps(perf,indent=2))
-    print(key,trace,round(meta['seconds'],1),{k:round(perf[k]['median'],2) for k in ('CPU total','GPU frame')},flush=True)
+    if key in ('Build','Height') and ('[SculptPreview]' not in log or
+        (key=='Build' and 'tool=clay' not in log)):
+        raise ValueError(f'No sculpt preview in {folder}')
+    print(key,trace,round(meta['seconds'],1),'profiler tail',
+          {k:round(perf[k]['median'],2) for k in ('CPU total','GPU frame')},flush=True)
 
 
 if __name__=='__main__':
@@ -102,7 +110,7 @@ if __name__=='__main__':
     ap.add_argument('output',type=Path)
     ap.add_argument('mode',choices=['off','time','full'])
     ap.add_argument('profile',choices=['Integrated','Cinematic'])
-    ap.add_argument('cases',nargs='+',choices=routes+['HeightControl','ClayControl','Empty','Sun'])
+    ap.add_argument('cases',nargs='+',choices=routes+['HeightControl','BuildControl','Clay','ClayControl','Empty','Sun'])
     ap.add_argument('--shots',action='store_true')
     ap.add_argument('--set',dest='settings',nargs=2,action='append',default=[])
     a=ap.parse_args()

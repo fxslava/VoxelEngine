@@ -44,7 +44,7 @@ namespace compute::svo {
         bool refresh = false;
         VistaDemand demand{};
         uint64_t batch = 0;
-        bool drawn = false, handoff = false, fallback = false;
+        bool drawn = false, handoff = false, fallback = false, focusFamily = false;
     };
 
     struct EvictionCandidate {
@@ -187,7 +187,8 @@ namespace compute::svo {
         size_t takeRefresh(size_t limit, PageKey focus = kInvalidPageKey,
                            uint32_t macroAnchorMask = UINT32_MAX,
                            const std::unordered_set<PageKey>* selected = nullptr,
-                           const std::unordered_set<PageKey>* handoff = nullptr);
+                           const std::unordered_set<PageKey>* handoff = nullptr,
+                           bool groupFocus = false);
         const std::vector<AdditionCandidate>& refreshes() const { return m_refreshes; }
 
         // A nonblocking source can decline a grant after matching. Preserve

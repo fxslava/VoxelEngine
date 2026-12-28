@@ -213,3 +213,37 @@ TEST(VistaPriority, MissingFineLevelImmediatelyServicesTheDrawnTip) {
     EXPECT_TRUE(frame.refreshes().front().fallback);
     EXPECT_EQ(ledger.refreshes().back(),needed.front().key);
 }
+
+TEST(VistaPriority, IntegratedVisibleFocusConsumersShareOneGrantWithoutStarvingAncestors) {
+    const auto tip = makePageKey(128,27,127,0);
+    std::unordered_set<PageKey> selected;
+    std::vector<NeededChunk> needed;
+    for (int x : {127,128}) for (int y : {26,27}) for (int z : {126,127}) {
+        auto key = makePageKey(x,y,z,0);
+        selected.insert(key);
+        needed.push_back({key,1,true,brush});
+    }
+    expandNeededAncestors(needed,11);
+    dxcompute::Residency ledger;
+    VirtualGeometryFrame frame;
+    ledger.plan(frame,needed,64);
+    ASSERT_EQ(frame.batch().size(),needed.size());
+    ledger.apply(frame.batch(),1);
+    ledger.flip();
+    std::unordered_set<PageKey> seen;
+    for (unsigned tick=2; tick<48; ++tick) {
+        for (auto c : needed) ledger.dirtyIfChanged(c.key,tick);
+        ledger.plan(frame,needed,0,8,UINT64_MAX,tip,&selected,true);
+        ASSERT_EQ(ledger.refreshes().size(),8u);
+        for (size_t i=0; i<8; ++i) {
+            const auto& job = frame.refreshes()[i];
+            EXPECT_EQ(job.focusFamily, tick%2==1);
+            if (tick%2) EXPECT_TRUE(selected.count(job.key));
+            seen.insert(job.key);
+        }
+        ledger.apply(frame.batch(),tick);
+        for (auto key : ledger.refreshes()) ledger.stage(key,tick,true,false);
+        ledger.flip();
+    }
+    EXPECT_EQ(seen.size(),needed.size());
+}

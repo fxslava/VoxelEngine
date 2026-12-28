@@ -468,7 +468,7 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
         ? makePageKey(tip.x, tip.y, tip.z, 0) : kInvalidPageKey;
     vgtrace::mark("Residency plan",needed.size());
     residency_.plan(plan_, needed, Batch, Refresh,
-                    AdaptiveResidency::retainSince(tick_,retain), focus, &visible_);
+                    AdaptiveResidency::retainSince(tick_,retain), focus, &visible_, device_->integratedProfile());
     if (traceDecisions()) {
         traceVistaPlan(plan_);
         tracePage("vistaPending", {}, unsigned(protected_.size()), pendingRevision_);
@@ -523,14 +523,16 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
 void VirtualGeometryManager::applyOperations(const Ops& ops) {
     residency_.apply(ops, tick_);
     submitted_.clear();
-    struct Job { Key key; unsigned slot, priority; uint64_t revision; bool ready, addition; };
+    struct Job { Key key; unsigned slot, priority; uint64_t revision; bool ready, addition, focusFamily = false; };
     std::array<Job, Batch + Refresh> jobs{};
     size_t count = 0;
     for (const auto& op : ops)
         jobs.at(count++) = {op.addKey, op.slot, op.demand.priority, 0, false, true};
     for (size_t i=0; i<residency_.refreshes().size(); ++i) {
         const auto k=residency_.refreshes()[i];
-        jobs.at(count++) = {k, residency_.pages().at(k).slot, plan_.refreshes().at(i).demand.priority, 0, false, false};
+        const auto& candidate = plan_.refreshes().at(i);
+        jobs.at(count++) = {k, residency_.pages().at(k).slot, candidate.demand.priority,
+                            0, false, false, candidate.focusFamily};
     }
     // Merge the two bounded service lanes before staging. The same order
     // controls upload bytes, density job indices and MC group indices.
@@ -545,9 +547,21 @@ void VirtualGeometryManager::applyOperations(const Ops& ops) {
     // Recheck the whole submitted set. A brush can publish between two
     // individually valid stage() calls. Only changed dependencies defer.
     const bool raced = edits_ && edits_->contentGeneration() != generation_;
+    bool familyMiss = false, retry = false;
     for (size_t i = 0; i < count; ++i) {
         auto& job = jobs[i];
         if (job.ready && raced && job.revision != source_.revision(page(job.key))) job.ready = false;
+        if (job.focusFamily) {
+            familyMiss |= !job.ready;
+            retry |= residency_.pages().at(job.key).deferred != 0;
+        }
+    }
+    // A cold owner can arrive one tick later. Retain the old complete
+    // family for one attempt, never block or retry the group indefinitely
+    // (all eight jobs together could exceed the upload byte limit).
+    for (size_t i = 0; i < count; ++i) {
+        auto& job = jobs[i];
+        if (job.focusFamily && familyMiss && !retry) job.ready = false;
         residency_.stage(job.key, job.revision, job.ready, job.addition, &plan_);
         if (!job.ready) {
             if (traceDecisions())

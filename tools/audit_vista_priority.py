@@ -63,13 +63,17 @@ def audit(folder):
                     counts['progress_grants']+=1
                     if plan%8 or plan-batch<8 or not packed&1:
                         flag('invalid_progress',k)
+                if packed&64:
+                    counts['focus_grants']+=1
+                    if lane!='Refresh' or cuda or p or l or rank>=8 or not plan%2 or packed&5!=5:
+                        flag('invalid_focus_grant',k)
                 if packed&32:
                     counts['cover_grants']+=1
                     if not (packed&4 and packed&1 and l and l==((packed>>8)&255)):
                         flag('invalid_cover',k)
                 if packed&1 and (lane,k) not in deferred:
                     expected.append((p,lane,k))
-            normal=[q[1] for q in work if not q[3]&34]
+            normal=[q[1] for q in work if not q[3]&98]
             ordered=sorted(normal,key=by_key.get)
             if ordered!=normal:
                 i=next(i for i,k in enumerate(ordered) if k!=normal[i])

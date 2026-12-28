@@ -186,7 +186,7 @@ public:
               const std::vector<compute::svo::NeededChunk>& needed, unsigned budget,
               unsigned refreshBudget = 8, uint64_t retainSince = UINT64_MAX,
               Key focus = compute::svo::kInvalidPageKey,
-              const std::unordered_set<Key>* selected = nullptr) {
+              const std::unordered_set<Key>* selected = nullptr, bool groupFocus = false) {
         using namespace compute::svo;
         frame.phase1(needed, *this);
         std::array<bool, Slots> used{};
@@ -231,7 +231,7 @@ public:
             if (nearParentAxis(pageKeyX(focus),pageKeyX(parent)) && nearParentAxis(pageKeyY(focus),pageKeyY(parent)) &&
                 nearParentAxis(pageKeyZ(focus),pageKeyZ(parent))) nearTip.insert(c.key);
         }
-        const size_t count = frame.takeRefresh(refreshBudget, focus, UINT32_MAX, selected, &nearTip);
+        const size_t count = frame.takeRefresh(refreshBudget, focus, UINT32_MAX, selected, &nearTip, groupFocus);
         for (size_t i = 0; i < count; ++i)
             refresh_.push_back(frame.refreshes()[i].key);
     }

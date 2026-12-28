@@ -240,7 +240,7 @@ namespace compute::svo {
 
     size_t VirtualGeometryFrame::takeRefresh(size_t limit, PageKey focus, uint32_t macroAnchorMask,
                                              const std::unordered_set<PageKey>* selected,
-                                             const std::unordered_set<PageKey>* handoff) {
+                                             const std::unordered_set<PageKey>* handoff, bool groupFocus) {
         const auto count = std::min(limit, m_refreshes.size());
         m_refreshGranted = count;
         const auto drawnKey = [&](PageKey k) {
@@ -249,7 +249,7 @@ namespace compute::svo {
             return makePageKey(pageKeyX(k)>>shift,pageKeyY(k)>>shift,pageKeyZ(k)>>shift,l);
         };
         // Bounded buckets for the eleven cascades, scoped to priority
-        // and epoch. Never let a newly dirtied near key jump a waiting peer.
+        // and epoch. Preserve FIFO outside the explicit exceptions below.
         const auto visible = [&](PageKey k) { return selected && selected->count(drawnKey(k)); };
         const auto pending = [&](PageKey k) { return handoff && handoff->count(k); };
         for (auto& c : m_refreshes) {
@@ -274,6 +274,24 @@ namespace compute::svo {
             }
         }
         const bool explicitWork = count && m_refreshes.front().demand.priority < 255;
+        // The DX12 mesher reads the positive corner halo. A single edited
+        // sample owner can therefore affect up to eight already selected
+        // L0 pages. Keep these P0 consumers together on alternate ticks.
+        // Leave every even epoch to FIFO, including the progress grant.
+        if (groupFocus && explicitWork && (m_epoch & 1) && limit >= 8 &&
+            focus != kInvalidPageKey && visible(focus) && !pageKeyLod(focus)) {
+            const auto touches = [](int owner, int page) {
+                return page == owner || page == owner - 1;
+            };
+            for (auto& c : m_refreshes) {
+                c.focusFamily = c.drawn && !c.demand.priority && !pageKeyLod(c.key) &&
+                    touches(pageKeyX(focus), pageKeyX(c.key)) &&
+                    touches(pageKeyY(focus), pageKeyY(c.key)) &&
+                    touches(pageKeyZ(focus), pageKeyZ(c.key));
+            }
+            std::stable_partition(m_refreshes.begin(), m_refreshes.end(),
+                                  [](const auto& c) { return c.focusFamily; });
+        }
         // A visible coarse tip may be the only available surface under a
         // physical cut. Give it one lane if its finer levels are unavailable.
         if (explicitWork && focus!=kInvalidPageKey && selected && count>1) {

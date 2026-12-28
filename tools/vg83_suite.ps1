@@ -2,7 +2,7 @@
 param([Parameter(Mandatory)][string]$Slot,[Parameter(Mandatory)][string]$Session,
       [Parameter(Mandatory)][string]$Package,[Parameter(Mandatory)][string]$OutputRoot,
       [Parameter(Mandatory)][string[]]$Experiments,
-      [string[]]$Cases=@('Height'),[switch]$Shots)
+      [string[]]$Cases=@('Height'),[switch]$Shots,[switch]$DeltaProfiles)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 $pkg=(Resolve-Path $Package).Path
@@ -20,9 +20,12 @@ $variants=@{
     Adaptive=@{VG_SCRATCH=64;VG_FRAME=64;VG_CAMERA=48;VG_SCULPT=16;VG_REFRESH=16;VG_TARGET_US=16000}
     Combined=@{VG_ALLOCATOR=2;VERTEX_BYTES=24}
     Physical=@{VG_ALLOCATOR=2;VERTEX_BYTES=24;VERTEX_EQUAL_DETAIL=0}
-    Clean=@{};Timed=@{}
+    Clean=@{};Timed=@{};Repeat=@{}
+    Fast=@{VG_ALLOCATOR=2;VERTEX_BYTES=24}
+    NoShot=@{VG_ALLOCATOR=2;VERTEX_BYTES=24}
 }
 $runner="$PSScriptRoot/vg821_run.py"
+$recovery="$PSScriptRoot/vg83_recovery.py"
 & "$PSScriptRoot/isolith_slot.ps1" benchmark -Slot $Slot -Session $Session -Run {
     foreach ($experiment in $Experiments) {
         if (!$variants.ContainsKey($experiment)) {throw "Unknown experiment $experiment"}
@@ -31,7 +34,12 @@ $runner="$PSScriptRoot/vg821_run.py"
             $flags+=@('--set',$opt.Key,$opt.Value)
         }
         if ($Shots) {$flags+='--shots'}
-        $trace=switch ($experiment) {'Clean' {'off'} 'Timed' {'time'} default {'full'}}
-        python -B $runner $pkg "$out/$experiment" $trace @Cases @flags
+        $trace=switch ($experiment) {'Clean' {'off'} 'Fast' {'off'} 'Timed' {'time'} default {'full'}}
+        foreach ($route in $Cases) {
+            python -B $runner $pkg "$out/$experiment" $trace $route @flags
+            if ($DeltaProfiles) {
+                python -B $recovery $pkg "$out/$experiment/$route" --session $Session
+            }
+        }
     }
 }

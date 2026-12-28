@@ -40,7 +40,12 @@ RWByteAddressBuffer counters : register(u7);
 static const uint Cells = 32768;
 static const uint Threads = 256;
 static const uint Blocks = Cells / Threads;
-static const uint Stride = Cells + Blocks + 1;
+#ifdef ISOLITH_PACK_CELLS
+static const uint CellWords = Cells / 2 + Cells / 16;
+#else
+static const uint CellWords = Cells;
+#endif
+static const uint Stride = CellWords + Blocks + 1;
 static const uint Samples = 33 * 33 * 33;
 static const uint3 corners[8] = {
     uint3(0,0,0), uint3(1,0,0), uint3(1,0,1), uint3(0,0,1),
@@ -101,14 +106,30 @@ void Count(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
         if (sampleAt(slot, p + corners[i]) > 127) cube |= 1u << i;
     uint n = cases[cube].y >> 28;
     uint start = exclusiveScan(tid, n);
+#ifdef ISOLITH_PACK_CELLS
+    // At 256 lanes the eight scan steps end with inclusive sums in bank
+    // zero. The final barrier releases bank one for a coalesced pair store.
+    // Keep an absolute offset every 16 cells. The relative start is at most
+    // 15 previous cells * 15 vertices = 225, leaving eight bits for the case.
+    uint anchor = tid & ~15u;
+    uint origin = anchor ? prefix[0][(anchor - 1) & 255] : 0;
+    if (tid == anchor) scratch[base + Cells / 2 + id / 16] = start;
+    prefix[1][tid] = ((start - origin) << 8) | cube;
+    GroupMemoryBarrierWithGroupSync();
+    if (tid < Threads / 2) {
+        uint pair = prefix[1][2 * tid] | (prefix[1][2 * tid + 1] << 16);
+        scratch[base + group.x * (Threads / 2) + tid] = pair;
+    }
+#else
     // At most 15 vertices per cell: a 256-cell block offset needs 12 bits.
     scratch[base + id] = (start << 8) | cube;
-    if (tid == Threads - 1) scratch[base + Cells + group.x] = start + n;
+#endif
+    if (tid == Threads - 1) scratch[base + CellWords + group.x] = start + n;
 }
 
 [numthreads(256,1,1)]
 void ScanPages(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
-    uint base = (jobBase + group.x) * Stride + Cells;
+    uint base = (jobBase + group.x) * Stride + CellWords;
     uint n = 0;
     if (tid < Blocks) n = scratch[base + tid];
     uint start = exclusiveScan(tid, n);
@@ -184,7 +205,7 @@ groupshared uint body[LodCount], totalCaps, firstLevel, lastDraw, available, mis
 uint bodyCount(uint i, Page page) {
     uint n;
     [branch]
-    if (i < batchCount) n = scratch[i * Stride + Cells + Blocks];
+    if (i < batchCount) n = scratch[i * Stride + CellWords + Blocks];
     else n = oldSlices[page.slot].y;
     return n;
 }
@@ -427,14 +448,21 @@ void Emit(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     group = bodyGroup(group);
     uint base = group.y * Stride;
     uint id = group.x * Threads + tid;
+#ifdef ISOLITH_PACK_CELLS
+    uint packed = (scratch[base + id / 2] >> ((id & 1) * 16)) & 65535;
+#else
     uint packed = scratch[base + id];
+#endif
     uint cube = packed & 255;
     if (cube == 0 || cube == 255) return;
     Page page = pages[group.y];
     uint2 slice = slices[page.slot];
     if (!slice.y || slice.x >= Deferred) return;
 
-    uint first = slice.x + scratch[base + Cells + group.x] + (packed >> 8);
+    uint first = slice.x + scratch[base + CellWords + group.x] + (packed >> 8);
+#ifdef ISOLITH_PACK_CELLS
+    first += scratch[base + Cells / 2 + id / 16];
+#endif
     uint3 p = cellCoord(id);
     float d[8];
     [unroll]

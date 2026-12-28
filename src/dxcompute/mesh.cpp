@@ -16,7 +16,7 @@ using Microsoft::WRL::ComPtr;
 
 constexpr unsigned Cells = 32 * 32 * 32;
 constexpr unsigned Blocks = Cells / 256;
-constexpr unsigned ScratchStride = Cells + Blocks + 1;
+constexpr unsigned PackedCellWords = Cells / 2 + Cells / 16;
 static_assert(sizeof(Page) == 24 && offsetof(Page, visible) == 20);
 static_assert(sizeof(renderer::vertex) == 60);
 
@@ -93,11 +93,13 @@ void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, u
     constexpr const char* entries[NumPasses] = { "Count", "ScanPages", "Preflight", "CountFallbackCaps", "Compact", "Emit", "CopySurvivors",
                                                 "CountCaps", "EmitCaps" };
     const bool words = core::graphicsOption("ISOLITH_COPY_WORDS", integratedProfile, 0, 1) != 0;
+    const bool packCells = core::graphicsOption("ISOLITH_PACK_CELLS", 0, 0, 1) != 0;
     for (unsigned i = 0; i < NumPasses; ++i) {
         D3D_SHADER_MACRO options[10]{};
         unsigned count = 0;
         if (words && i == CopySurvivors) options[count++] = {"ISOLITH_COPY_WORDS", "1"};
         if (flatGroups()) options[count++] = {"ISOLITH_FLAT_GROUPS", "1"};
+        if (packCells) options[count++] = {"ISOLITH_PACK_CELLS", "1"};
         const auto* defines = options;
         const HRESULT compiled = D3DCompileFromFile(shader.c_str(), defines, D3D_COMPILE_STANDARD_FILE_INCLUDE,
                                                     entries[i], "cs_5_1", D3DCOMPILE_ENABLE_STRICTNESS,
@@ -116,7 +118,8 @@ void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, u
     }
     for (auto& table : slices_)
         table = buffer(device, slots * 8ull, D3D12_HEAP_TYPE_DEFAULT, L"Mesh handle table");
-    scratch_ = buffer(device, (maxBatch * ScratchStride + slots * 258ull + 8) * 4ull, D3D12_HEAP_TYPE_DEFAULT, L"MC scan");
+    const auto strideWords = (packCells ? PackedCellWords : Cells) + Blocks + 1;
+    scratch_ = buffer(device, (maxBatch * strideWords + slots * 258ull + 8) * 4ull, D3D12_HEAP_TYPE_DEFAULT, L"MC scan");
     counters_ = buffer(device, sizeof(MeshStats), D3D12_HEAP_TYPE_DEFAULT, L"Mesh counters");
 }
 

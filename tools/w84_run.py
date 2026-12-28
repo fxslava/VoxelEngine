@@ -1,0 +1,110 @@
+"""Run only inside w84_bench.ps1's adapter lock. No distribution or scene copy."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import time
+
+from cine_perf import parse_events
+from vg821_run import scenario
+
+runtime = Path('out/dev/src/editor').resolve()
+routes = ['Still','Flight','Turn','Return','Entrance','CaveFlight','Height','Clay']
+
+
+def settings(key):
+    terrain, pose, n, flags, script = scenario(key)
+    if key in ('Still','Turn'):
+        pose, n = [0,544,-28,.55,30], 126
+    if key == 'Entrance':
+        terrain, pose, n = 'MountainCaves', [468,32,-349,.80,30], 126
+    if key == 'CaveFlight':
+        n, script = 148, script[:41]
+    if key == 'Flight':
+        n, script = 134, script[:41]
+    if key == 'Return':
+        terrain, pose, n, flags, script = scenario('Flight')
+    if key in ('HeightControl','ClayControl'):
+        terrain, pose, n, _, _ = scenario(key[:-7])
+        flags, script = [], []
+    return terrain, pose, n, flags, script
+
+
+def run(folder, key, profile, trace, shots, options):
+    terrain, pose, n, flags, script = settings(key)
+    folder.mkdir(parents=True)
+    env = {k:v for k,v in os.environ.items() if not k.startswith('ISOLITH_')}
+    env.update(APPDATA=str(folder/'prefs'),LOCALAPPDATA=str(folder/'prefs'),
+               ISOLITH_PROFILE='integrated',ISOLITH_MESH_MIB='512',
+               ISOLITH_VG_ALLOCATOR='2',ISOLITH_VERTEX_BYTES='24',
+               ISOLITH_ASSET_MAP=str(runtime/'assets.tsv'))
+    if profile == 'Cinematic':
+        env.update(ISOLITH_PRESET='9', ISOLITH_QUALITY='2')
+    if terrain == 'MountainCaves':
+        env['ISOLITH_CAMERA_LIGHT']='1'
+    if key == 'Turn':
+        env['ISOLITH_TURN_TEST']='1'
+    if trace != 'off':
+        env.update(ISOLITH_VG_TRACE=str(folder/'compute.csv'),ISOLITH_VG_TIMELINE=str(folder/'timeline.csv'))
+    if trace == 'full':
+        env.update(ISOLITH_PIPELINE_STATS='1',ISOLITH_RESOURCE_TRACE=str(folder/'resources.tsv'),
+                   ISOLITH_RASTER_TRACE=str(folder/'lod.csv'),ISOLITH_PAGE_TRACE=str(folder/'events.csv'),
+                   ISOLITH_DECISIONS='1',ISOLITH_TRACE_INPUT='1')
+    env.update({'ISOLITH_'+k:v for k,v in options})
+    cmd = [runtime/'EditorApp.exe','--backend','dx12','--scene','assets/scenes/'+terrain+'.scene',
+           '--no-splash','--profile-dump',folder/'profile.csv','--headless-size',1280,720,
+           '--exit-after-frame',n,'--headless-camera',*pose[:3],'--headless-pitch',pose[3],'--headless-pivot',pose[4],*flags]
+    if shots:
+        cmd+=['--capture-dir',folder]
+        env['ISOLITH_DEPTH_CAPTURE']='1'
+    if script:
+        (folder/'actions.json').write_text(json.dumps(script,indent=2))
+        cmd+=['--terrain-script',folder/'actions.json']
+    cmd=list(map(str,cmd))
+    doc=json.loads((runtime/'inputs.json').read_text())
+    scene='assets/scenes/'+terrain+'.scene'
+    if (runtime/scene).exists() or (runtime/scene).with_suffix('.w6.json').exists():
+        raise ValueError('Local scene or recipe would override benchmark')
+    revision=json.loads(Path(doc['assets'][scene]['source']).read_text())['voxelSnapshot']['terrainRevision']
+    assert revision == (288 if terrain=='MountainCaves' else 1)
+    meta=dict(command=cmd,scene=terrain,terrainRevision=revision,profile=profile,
+              env={k:v for k,v in env.items() if k.startswith('ISOLITH_')},
+              trace=trace,revision=subprocess.check_output(['git','rev-parse','HEAD']).decode().strip(),
+              sha256=hashlib.sha256((runtime/'EditorDx12.exe').read_bytes()).hexdigest())
+    print('Starting',folder,flush=True)
+    start=time.monotonic()
+    with (folder/'console.log').open('wb') as f:
+        rc=subprocess.run(cmd,cwd=runtime,env=env,stdout=f,stderr=f,timeout=420).returncode
+    meta.update(seconds=time.monotonic()-start,code=rc)
+    (folder/'run.json').write_text(json.dumps(meta,indent=2))
+    shutil.copyfile(runtime/'logs/engine.log',folder/'engine.log')
+    log=(folder/'engine.log').read_text(encoding='utf-8-sig',errors='replace')
+    if rc or 'Frame limit reached' not in log or 'DX12 Compute |' not in log or any(
+            x in log for x in ('[critical]','[error]','ok=false','device removed')):
+        raise RuntimeError(f'Check {folder} exit {rc}')
+    perf=parse_events(folder/'profile.csv.frames.csv',32)
+    (folder/'times.json').write_text(json.dumps(perf,indent=2))
+    print(key,trace,round(meta['seconds'],1),{k:round(perf[k]['median'],2) for k in ('CPU total','GPU frame')},flush=True)
+
+
+if __name__=='__main__':
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('output',type=Path)
+    ap.add_argument('mode',choices=['off','time','full'])
+    ap.add_argument('profile',choices=['Integrated','Cinematic'])
+    ap.add_argument('cases',nargs='+',choices=routes+['HeightControl','ClayControl','Empty'])
+    ap.add_argument('--shots',action='store_true')
+    ap.add_argument('--set',dest='settings',nargs=2,action='append',default=[])
+    a=ap.parse_args()
+    errors=[]
+    for case in a.cases:
+        try:
+            run(a.output.resolve()/case,case,a.profile,a.mode,a.shots,a.settings)
+        except Exception as e:
+            errors.append(str(e))
+            print(case,repr(e),flush=True)
+    if errors:
+        raise RuntimeError(errors)

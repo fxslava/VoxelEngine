@@ -68,14 +68,15 @@ class ProbeTransport {
     }
 public:
     void initialize(rhi::graphicsDevice* device, rhi::PipelineManager* pm,
-                    const std::vector<D3D12_INPUT_ELEMENT_DESC>& layout, ID3D12RootSignature* rs) {
+                    const std::vector<D3D12_INPUT_ELEMENT_DESC>& layout, ID3D12RootSignature* rs,
+                    const std::vector<rhi::ShaderMacro>& vertexDefines) {
         signature=rs;
         for(U i=0;i<device->getSettings().frameCount;++i)
             ring.push_back(std::make_unique<Ring>());
         auto path=core::getAssetFullPath(L"shaders/probeCapture.hlsl");
         auto state=rhi::RenderStateDesc::NoDepth();
         state.rasterizer.CullMode=D3D12_CULL_MODE_NONE;
-        voxelize=pm->getGraphicsPSO("CaptureSurfaces",{path,L"VS",L"vs_6_2",{}},{path,L"PS",L"ps_6_2",{}},
+        voxelize=pm->getGraphicsPSO("CaptureSurfaces",{path,L"VS",L"vs_6_2",vertexDefines},{path,L"PS",L"ps_6_2",{}},
                                    layout,{},DXGI_FORMAT_UNKNOWN,state);
         clear=pm->getComputePSO("ClearSurfaces",{path,L"Clear",L"cs_6_2",{}});
         path=core::getAssetFullPath(L"shaders/probeTrace.hlsl");

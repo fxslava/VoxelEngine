@@ -7,12 +7,26 @@ struct Page {
     uint visible;
 };
 
+#ifndef ISOLITH_VERTEX_BYTES
+#define ISOLITH_VERTEX_BYTES 60
+#endif
+
 struct Vertex {
     float3 position;
+#if ISOLITH_VERTEX_BYTES >= 48
     float4 color;
+#endif
+#if ISOLITH_VERTEX_BYTES >= 32
     float2 uv;
+#endif
+#if ISOLITH_VERTEX_BYTES == 16
+    uint normal;
+#else
     float3 normal;
+#endif
+#if ISOLITH_VERTEX_BYTES == 60
     float3 tangent;
+#endif
 };
 
 cbuffer Dispatch : register(b0) {
@@ -381,6 +395,22 @@ float3 unitVector(float3 v) {
     return v * rsqrt(dot(v, v) + 1e-12f);
 }
 
+#if ISOLITH_VERTEX_BYTES == 16
+// Octahedral biased SNORM15 x 2. Keep the two high bits for the exact GI
+// projection axis, including its tie break. Code 3 marks a zero normal.
+uint packTerrainNormal(float3 n) {
+    float3 a = abs(n);
+    float sum = a.x + a.y + a.z;
+    if (sum == 0) return 3u << 30;
+    uint axis = a.x >= max(a.y,a.z) ? 0u : (a.y >= a.z ? 1u : 2u);
+    float2 p = n.xy / sum;
+    if (n.z < 0)
+        p = (1 - abs(p.yx)) * float2(p.x < 0 ? -1 : 1, p.y < 0 ? -1 : 1);
+    uint2 q = uint2(round(clamp(p, -1.f, 1.f) * 16383.f) + 16383.f);
+    return q.x | (q.y << 15) | (axis << 30);
+}
+#endif
+
 float3 intersection(uint2 edges, uint index, float3 origin, float d[8]) {
     uint bits = index < 8 ? edges.x : edges.y;
     uint edge = (bits >> (4 * (index & 7))) & 15;
@@ -403,19 +433,30 @@ void emitCell(uint first, uint cube, float3 origin, float d[8], uint planeAxis) 
             if (planeAxis == 2) v[k].z = origin.z;
         }
         float3 n = unitVector(cross(v[1] - v[0], v[2] - v[0]));
+        Vertex result;
+#if ISOLITH_VERTEX_BYTES >= 48
+        result.color = 1;
+#endif
+#if ISOLITH_VERTEX_BYTES == 16
+        result.normal = packTerrainNormal(n);
+#else
+        result.normal = n;
+#endif
+#if ISOLITH_VERTEX_BYTES == 60
         float3 tangent = float3(1,0,0) - n.x * n;
         if (dot(tangent,tangent) < 0.01f) tangent = float3(0,1,0) - n.y * n;
-
-        Vertex result;
-        result.color = 1;
-        result.normal = n;
         result.tangent = unitVector(tangent);
+#endif
+#if ISOLITH_VERTEX_BYTES >= 32
         float3 a = abs(n);
+#endif
         [unroll]
         for (uint j = 0; j < 3; ++j) {
             result.position = v[j];
+#if ISOLITH_VERTEX_BYTES >= 32
             result.uv = ((a.x >= a.y && a.x >= a.z) ? v[j].zy :
                          (a.y >= a.z ? v[j].xz : v[j].xy)) / 32.0f;
+#endif
             vertices[first + t + j] = result;
         }
     }
@@ -482,12 +523,12 @@ void CopySurvivors(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     uint src = oldSlices[slot].x;
     if (dst.x >= Deferred || src >= Deferred) return;
 #ifdef ISOLITH_COPY_WORDS
-    // Every vertex is fifteen DWORDs. Neighboring lanes copy adjacent
+    // Every stride is DWORD aligned. Neighboring lanes copy adjacent
     // 16-byte spans starting on DWORD boundaries, even for odd offsets.
     // Never round up into the adjacent run or a concurrently emitted cap.
-    uint source = src * 60u;
-    uint target = dst.x * 60u;
-    uint bytes = dst.y * 60u;
+    uint source = src * ISOLITH_VERTEX_BYTES;
+    uint target = dst.x * ISOLITH_VERTEX_BYTES;
+    uint bytes = dst.y * ISOLITH_VERTEX_BYTES;
     uint bulk = bytes & ~15u;
     for (uint pos = tid * 16u; pos < bulk; pos += Threads * 16u)
         vertices.Store4(target + pos, previous.Load4(source + pos));

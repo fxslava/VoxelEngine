@@ -45,8 +45,9 @@ class TerrainLighting {
     }
 public:
     void initialize(rhi::graphicsDevice* device, rhi::PipelineManager* pm,
-                    const std::vector<D3D12_INPUT_ELEMENT_DESC>& layout, ID3D12RootSignature* rs) {
-        transport.initialize(device,pm,layout,rs);
+                    const std::vector<D3D12_INPUT_ELEMENT_DESC>& layout, ID3D12RootSignature* rs,
+                    const std::vector<rhi::ShaderMacro>& vertexDefines) {
+        transport.initialize(device,pm,layout,rs,vertexDefines);
         auto native=device->getNativeDevice();
         UINT count=device->getSettings().frameCount;
         if(!dsv.initialize(native,D3D12_DESCRIPTOR_HEAP_TYPE_DSV,count+2,false))

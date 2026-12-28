@@ -3,6 +3,7 @@
 #include "compute/svo/terrainStore.h"
 #include "compute/svo/vistaTrace.h"
 #include "renderer/vertex.h"
+#include "core/terrainVertex.h"
 #include "core/engineContext.h"
 #include <algorithm>
 #include <array>
@@ -134,7 +135,8 @@ void VirtualGeometryManager::initializeResources(rhi::graphicsDevice& dev) {
             throw std::runtime_error("Cannot allocate indirect draw trace");
     }
     configureMesh();
-    mesh_.initialize(gpu, slots, grants_.scratch, capacity_, dev.integratedProfile());
+    mesh_.initialize(gpu, slots, grants_.scratch, capacity_, dev.integratedProfile(), core::terrainVertexBytes());
+    LOG_INFO("DX12 terrain stride {} bytes | equal detail {}", core::terrainVertexBytes(), core::terrainEqualDetail());
     LOG_INFO("DX12 geometry | {} density slots ({} bytes) | {} vertices per mesh buffer ({} bytes total)",
              slots, pool_.getSize(), capacity_, Frames * vertices_[0].getSize());
 }
@@ -153,8 +155,8 @@ void VirtualGeometryManager::collectRetired() {
 
 HRESULT VirtualGeometryManager::tryAllocateMesh(unsigned budgetMB) {
     static_assert(sizeof(renderer::vertex) == 60);
-    const uint64_t count = (uint64_t(budgetMB) << 20) / (Frames * sizeof(renderer::vertex));
-    if (!count || count > UINT_MAX / sizeof(renderer::vertex))
+    const uint64_t count = core::terrainVertexCapacity(budgetMB, Frames);
+    if (!count || count > UINT_MAX / core::terrainVertexBytes())
         throw std::runtime_error("Mesh pool outside DX12 vertex view limits");
     if (budgetMB == allocatedBudgetMB_) return S_OK;
 
@@ -165,7 +167,7 @@ HRESULT VirtualGeometryManager::tryAllocateMesh(unsigned budgetMB) {
     allocator->SetCurrentFrameIndex(static_cast<UINT>(tick_));
     D3D12MA::Budget local{};
     allocator->GetBudget(&local, nullptr);
-    const uint64_t bytes = count * sizeof(renderer::vertex);
+    const uint64_t bytes = count * core::terrainVertexBytes();
     constexpr uint64_t alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     const auto needed = Frames * ((bytes + alignment - 1) & ~(alignment - 1));
     const auto freeBytes = local.BudgetBytes - std::min(local.UsageBytes, local.BudgetBytes);
@@ -217,7 +219,7 @@ void VirtualGeometryManager::configureMesh() {
     // the shader and the vertex view until the next successful allocation.
     stats_.requestedBudgetMB = requested;
     stats_.effectiveBudgetMB = std::min(requested, allocatedBudgetMB_);
-    capacity_ = unsigned((uint64_t(stats_.effectiveBudgetMB) << 20) / (Frames * sizeof(renderer::vertex)));
+    capacity_ = core::terrainVertexCapacity(stats_.effectiveBudgetMB, Frames);
     stats_.capacity = capacity_;
     mesh_.setCapacity(capacity_);
     LOG_INFO("DX12 mesh | tick {} requested {} MiB effective {} MiB allocated {} MiB | {} vertices per buffer",
@@ -797,7 +799,7 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
             return residency_.drawable(k) && !residency_.needsRefresh(k);
         })) f.acknowledge=pendingRevision_;
     packet.commands = &f.commands;
-    packet.view = {vertices.getGpuAddress(), UINT(capacity_ * sizeof(renderer::vertex)), sizeof(renderer::vertex)};
+    packet.view = {vertices.getGpuAddress(), capacity_ * core::terrainVertexBytes(), core::terrainVertexBytes()};
     packet.ranges.clear();
     packet.gridCenters.clear();
     static const bool clip = [] {

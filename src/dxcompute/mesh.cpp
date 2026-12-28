@@ -2,6 +2,7 @@
 #include "dxcompute/dispatchPages.h"
 #include "renderer/vertex.h"
 #include "core/graphicsOptions.h"
+#include "core/terrainVertex.h"
 
 #include <d3dcompiler.h>
 #include <algorithm>
@@ -60,7 +61,9 @@ D3D12_RESOURCE_BARRIER orderUav(ID3D12Resource* resource) {
 } // namespace
 
 void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, unsigned maxVertices,
-                      bool integratedProfile) {
+                      bool integratedProfile, unsigned vertexBytes) {
+    if (!core::validTerrainVertexBytes(vertexBytes))
+        throw std::invalid_argument("Invalid DX12 mesh stride");
     if (!device || !maxBatch || !maxVertices || !slots || slots > 65535 || maxBatch > 65535)
         throw std::invalid_argument("Invalid DX12 mesh limits");
     slots_ = slots;
@@ -93,6 +96,7 @@ void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, u
     constexpr const char* entries[NumPasses] = { "Count", "ScanPages", "Preflight", "CountFallbackCaps", "Compact", "Emit", "CopySurvivors",
                                                 "CountCaps", "EmitCaps" };
     const bool words = core::graphicsOption("ISOLITH_COPY_WORDS", integratedProfile, 0, 1) != 0;
+    const auto stride = std::to_string(vertexBytes);
     const bool packCells = core::graphicsOption("ISOLITH_PACK_CELLS", 0, 0, 1) != 0;
     for (unsigned i = 0; i < NumPasses; ++i) {
         D3D_SHADER_MACRO options[10]{};
@@ -100,6 +104,7 @@ void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, u
         if (words && i == CopySurvivors) options[count++] = {"ISOLITH_COPY_WORDS", "1"};
         if (flatGroups()) options[count++] = {"ISOLITH_FLAT_GROUPS", "1"};
         if (packCells) options[count++] = {"ISOLITH_PACK_CELLS", "1"};
+        options[count++] = {"ISOLITH_VERTEX_BYTES", stride.c_str()};
         const auto* defines = options;
         const HRESULT compiled = D3DCompileFromFile(shader.c_str(), defines, D3D_COMPILE_STANDARD_FILE_INCLUDE,
                                                     entries[i], "cs_5_1", D3DCOMPILE_ENABLE_STRICTNESS,

@@ -1,8 +1,9 @@
-﻿#include "renderer/passes/indirectVoxelPass.h"
+#include "renderer/passes/indirectVoxelPass.h"
 #include "renderer/passes/rasterLodTrace.h"
 #include "renderer/vertex.h"
 #include "iRenderPipeline.h"
 #include "core/renderContracts.h"
+#include "core/terrainVertex.h"
 #include "rhi/pipeline/commandSignatureBuilder.h"
 #include "core/logger.h"
 
@@ -29,12 +30,32 @@ namespace renderer {
             { "TANGENT",  0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 48, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 }
         };
 
-        lighting->initialize(device, pManager, meshInputLayout, globalRS);
+        std::vector<rhi::ShaderMacro> vertexDefines;
+#ifdef VOXEL_DX12_ONLY
+        const auto stride = core::terrainVertexBytes();
+        if (stride != 60) {
+            vertexDefines.push_back({L"ISOLITH_VERTEX_BYTES", std::to_wstring(stride)});
+            // Match computeMesh.hlsl. Preserve the position at byte zero in
+            // every variant, including the depth-only shadow input.
+            if (stride == 48) {
+                meshInputLayout.pop_back();
+            } else {
+                meshInputLayout.resize(1);
+                if (stride == 32)
+                    meshInputLayout.push_back({"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,
+                        0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0});
+                meshInputLayout.push_back({"NORMAL", 0,
+                    stride == 16 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R32G32B32_FLOAT,
+                    0, stride == 32 ? 20u : 12u, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0});
+            }
+        }
+#endif
+        lighting->initialize(device, pManager, meshInputLayout, globalRS, vertexDefines);
         std::vector<rhi::ShaderMacro> meshDefines;
         if (rasterLodPath()) meshDefines.push_back({L"ISOLITH_RASTER_LOD", L"1"});
 
         shellMeshPSO = pManager->getGraphicsPSO("VoxelShellMeshPSO",
-            { shaderPath, L"VSMainMesh", L"vs_6_2", {} },
+            { shaderPath, L"VSMainMesh", L"vs_6_2", vertexDefines },
             { shaderPath, L"PSMainMesh", L"ps_6_2", meshDefines },
             meshInputLayout,
             { DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R16G16_FLOAT },
@@ -77,7 +98,7 @@ namespace renderer {
         shaderPath = core::getAssetFullPath(L"shaders/voxel_shell.hlsl");
 
         shellMeshWireframePSO = pManager->getGraphicsPSO("VoxelShellMeshWireframePSO",
-            { shaderPath, L"VSMainMesh", L"vs_6_2", {} },
+            { shaderPath, L"VSMainMesh", L"vs_6_2", vertexDefines },
             { shaderPath, L"PSMainMesh", L"ps_6_2", meshDefines },
             meshInputLayout,
             gbufferFormats,
@@ -86,7 +107,7 @@ namespace renderer {
         );
 
         shellMeshSolidPSO = pManager->getGraphicsPSO("VoxelShellMeshSolidPSO",
-            { shaderPath, L"VSMainMesh",      L"vs_6_2", {} },
+            { shaderPath, L"VSMainMesh",      L"vs_6_2", vertexDefines },
             { shaderPath, L"PSMainMeshSolid", L"ps_6_2", meshDefines },
             meshInputLayout,
             gbufferFormats,
@@ -94,7 +115,7 @@ namespace renderer {
         );
 
         shellMeshSolidWireframePSO = pManager->getGraphicsPSO("VoxelShellMeshSolidWireframePSO",
-            { shaderPath, L"VSMainMesh",      L"vs_6_2", {} },
+            { shaderPath, L"VSMainMesh",      L"vs_6_2", vertexDefines },
             { shaderPath, L"PSMainMeshSolid", L"ps_6_2", meshDefines },
             meshInputLayout,
             gbufferFormats,
@@ -106,7 +127,7 @@ namespace renderer {
             rhi::RenderStateDesc::kLodFadeDepthBias, rhi::RenderStateDesc::kLodFadeSlopeScaledBias);
 
         shellMeshCoarseFadePSO = pManager->getGraphicsPSO("VoxelShellMeshCoarseFadePSO",
-            { shaderPath, L"VSMainMesh", L"vs_6_2", {} },
+            { shaderPath, L"VSMainMesh", L"vs_6_2", vertexDefines },
             { shaderPath, L"PSMainMesh", L"ps_6_2", meshDefines },
             meshInputLayout,
             gbufferFormats,
@@ -119,7 +140,7 @@ namespace renderer {
         coarseFadeWireframe.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
 
         shellMeshCoarseFadeWireframePSO = pManager->getGraphicsPSO("VoxelShellMeshCoarseFadeWireframePSO",
-            { shaderPath, L"VSMainMesh", L"vs_6_2", {} },
+            { shaderPath, L"VSMainMesh", L"vs_6_2", vertexDefines },
             { shaderPath, L"PSMainMesh", L"ps_6_2", meshDefines },
             meshInputLayout,
             gbufferFormats,

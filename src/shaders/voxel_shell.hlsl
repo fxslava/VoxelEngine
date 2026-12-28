@@ -11,10 +11,20 @@ struct VSOutput {
 
 struct VSInputMesh {
     float3 position : POSITION;
+#if ISOLITH_VERTEX_BYTES >= 48
     float4 color    : COLOR;
+#endif
+#if ISOLITH_VERTEX_BYTES >= 32
     float2 uv       : TEXCOORD;
+#endif
+#if ISOLITH_VERTEX_BYTES == 16
+    uint normal     : NORMAL;
+#else
     float3 normal   : NORMAL;
+#endif
+#if ISOLITH_VERTEX_BYTES == 60
     float3 tangent  : TANGENT;
+#endif
 };
 
 VSOutput VSMainMesh(VSInputMesh input) {
@@ -23,9 +33,17 @@ VSOutput VSMainMesh(VSInputMesh input) {
     output.worldPos = mul(float4(input.position, 1.0f), model).xyz;
     output.position = mul(float4(input.position, 1.0f), mvp);
 
+#if ISOLITH_VERTEX_BYTES == 16
+    output.normal = normalize(mul(decodeTerrainNormal(input.normal), (float3x3)model));
+#else
     output.normal = normalize(mul(input.normal, (float3x3)model));
+#endif
 
+#if ISOLITH_VERTEX_BYTES >= 48
     output.color = input.color.rgb;
+#else
+    output.color = 1;
+#endif
 
     output.currPos = output.position;
     output.prevPos = mul(float4(input.position, 1.0f), prevMvp);

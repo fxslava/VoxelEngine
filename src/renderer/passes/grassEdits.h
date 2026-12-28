@@ -17,11 +17,11 @@ class GrassEdits {
     uint64_t generation_=0;
     bool bound_=false;
 public:
-    void update(const RenderContext& ctx, GrassZones& zones,float x,float z) {
+    void update(const RenderContext& ctx, GrassZones& zones,float x,float z,float spacing=.24f) {
         const auto* handle=ctx.registry ? ctx.registry->ctx().find<std::shared_ptr<Provider>>() : nullptr;
         if(!handle || !*handle) {
             if(bound_) {
-                zones=GrassZones{};
+                zones.reset();
                 source_.reset();
                 bound_=false;
             }
@@ -31,7 +31,7 @@ public:
         const uint64_t view=terrain.viewGeneration();
         if(source_.lock()!=*handle || view<generation_) {
             // Different scenes may publish the same revision and lattice IDs.
-            zones=GrassZones{};
+            zones.reset();
             source_=*handle;
             generation_=view;
             bound_=true;
@@ -42,11 +42,11 @@ public:
         const auto grid=terrain.grid();
         const float edge=32.f*grid.pitch; // Mountain L0 is 15.625 m, with 20 pages along Y.
         if(!(edge>0.f)) return;
-        // A 32-chunk torus at 16 candidates x 0.24 m can extend up to
-        // 17 chunk edges from the eye due to snapping. Include the derivative
-        // footprint on both sides. New torus entries regenerate unconditionally.
+        // Match the upcoming torus, including partial rows and snapped edges.
+        // Changing spacing or capacity also forces every candidate to refresh.
         const float halo=2.f*grid.pitch;
-        const float reach=17.f*16.f*.24f+halo;
+        const float reach=zones.scanRadius(spacing)+halo;
+        if(!std::isfinite(reach) || !(spacing>0.f)) return;
         const auto page=[edge](float pos,float origin,uint32_t count) {
             return int(std::clamp(std::floor((pos-origin)/edge),-1.f,float(count)));
         };

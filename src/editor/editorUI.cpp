@@ -314,6 +314,8 @@ namespace editor {
             ImGui::SameLine();
             ImGui::TextDisabled("%s", enabled ? "Synchronized" : device.tearingActive()
                 ? "Uncapped, tearing allowed" : "Interval zero, tearing unavailable");
+            if (const auto* overrideValue = std::getenv("ISOLITH_VSYNC"); overrideValue && *overrideValue)
+                ImGui::TextDisabled("ISOLITH_VSYNC=%s overrides the saved preference at startup.", overrideValue);
             if (graphicsSaveFailed)
                 ImGui::TextColored(ImVec4(1,.65f,.32f,1), "VSync changed for this session. Could not save graphics.json.");
         });

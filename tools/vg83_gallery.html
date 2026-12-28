@@ -18,8 +18,10 @@ strong{color:#ffcd86}code{color:#9edbff}#compare{margin:20px 0}details{margin-to
 </style>
 <header>ISOLITH &nbsp; / &nbsp; ENGINEERING &nbsp; 08.03 &nbsp; / &nbsp; UHD 630</header>
 <h1>Virtual geometry on shared memory</h1>
-<p>Native DX12 at 1280 × 720. Compare editor runs at the same camera path, then inspect the individual submissions that shaped each frame. All values come from this machine.</p>
-<div class="row"><a href="Timeline.html">Open Max-Plus timelines ↗</a><a href="runs.json">All metrics</a><a href="policies.csv">Offline allocation replay</a><a href="micro.csv">Microbenchmark</a></div>
+<p>Native DX12 at 1280 × 720. Compare editor runs along the same camera path, then inspect the individual submissions that shaped each frame. All values come from this machine.</p>
+<div class="row"><a href="Timeline.html">Open Max-Plus timelines ↗</a><a href="Reports/w83-results.md">Engineering findings</a><a href="runs.json">All metrics</a><a href="policies.csv">Offline allocation replay</a><a href="micro.csv">Microbenchmark</a></div>
+<p><b>Heightfield without image capture</b> · Compare Repeat with NoShot for the timing comparison. Median input to draw fell from 199 to 118 ms at equal vertex limits. The default pair below includes screenshots.</p>
+<p><strong>Experimental build</strong> · Two device hangs occurred during testing. Both CaveFlight runs lost coverage on 13 frames. See the findings for failure logs and reruns.</p>
 <h2>Live editor</h2>
 <nav><label>Route<select id="route"></select></label><label>Reference<select id="left"></select></label><label>Candidate<select id="right"></select></label><label>Captured frame<select id="shot"></select></label></nav>
 <section id="compare"></section>

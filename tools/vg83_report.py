@@ -243,15 +243,21 @@ def timeline(paths, out,workers):
     (out/'paths/catalog.js').write_text('const catalog='+json.dumps(catalog)+';')
     html = Path(__file__).with_name('vg821_path.html').read_text(encoding='utf8')
     html = html.replace('08.02.01','08.03').replace('Gap 83','Height focus')
+    html = html.replace("for(let i=f;i<=last;i++)if(d.samples[i]){",
+                        "let nextLabel=0;for(let i=f;i<=last;i++)if(d.samples[i]){")
+    html = html.replace("if(last-f<16||i%5===0)ctx.fillText",
+                        "if(xx>=nextLabel && xx<W-72 && (last-f<16||i%5===0)) {nextLabel=xx+78;ctx.fillText")
+    html = html.replace("toFixed(1),xx,15)", "toFixed(1),xx,15)}")
     html = html.replace('<nav>', '<nav><a href="index.html">Gallery</a><label>Reference<select id="a"></select></label>'
                         '<label>Candidate<select id="b"></select></label>')
     html = html.replace("['before','after','final']","[...new Set([$('a').value,$('b').value])]")
     html = html.replace("function load(){", """function load(){
  const modes=catalog.filter(k=>k.endsWith('-'+$('route').value)).map(k=>k.split('-')[0]);
  for(const id of ['a','b']){
-  const e=$(id), prior=e.value || (id=='a'?'Control':'Combined');
+  const e=$(id), prior=e.value || (id=='a'?'Repeat':'NoShot');
   e.innerHTML=modes.map(m=>'<option>'+m+'</option>').join('');
-  e.value=modes.includes(prior)?prior:modes[id=='a'?0:modes.length-1];
+  const standard=id=='a'?'Control':'Combined';
+  e.value=modes.includes(prior)?prior:modes.includes(standard)?standard:modes[id=='a'?0:modes.length-1];
   e.onchange=load;
  }""")
     (out/'Timeline.html').write_text(html,encoding='utf8')

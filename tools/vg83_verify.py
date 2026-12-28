@@ -16,8 +16,10 @@ def verify(root):
             raise ValueError(reason)
     for mode in ('Control','Combined'):
         check(expected.issubset({c for m,c in indexed if m==mode}),mode+' missing routes')
-    for key in ('V16','V24','V32','V48','Append','Fit','Wide','Adaptive','Clean','Timed','Repeat','Fast','NoShot','Physical'):
+    for key in ('V16','V24','V32','V48','Append','Fit','Wide','Adaptive','Clean','Timed','Repeat','Fast','NoShot','Physical','Focus','FocusPhysical'):
         check((key,'Height') in indexed,'missing '+key)
+    for case in ('Flight128','Flight256'):
+        check(('Physical',case) in indexed,'missing equal-budget '+case)
     for (mode,case),r in indexed.items():
         name=mode+'-'+case
         folder=root/'detail'/mode/case
@@ -46,11 +48,19 @@ def verify(root):
             check((folder/f'frame-{n}.png').stat().st_size>10000,name+' screenshot')
         audit=r.get('audit',{})
         check(not audit.get('problems') and not audit.get('allocation_errors'),(name,audit))
+        check(not audit.get('counts',{}).get('partial_groups'),name+' partial group')
+        if case in ('Height','CaveClay','Clay','Boundary','Smooth','Clay256'):
+            check(audit and r['matches'],name+' missing sculpt audit')
         print(name,r['coverage']['lost_frames'],'same-view loss frames',
               audit.get('counts',{}).get('partial_groups',0),'partial focus groups')
     with (root/'micro.csv').open() as f:
         rows=list(csv.DictReader(f))
     check(len(rows)==11 and len({r['vertices'] for r in rows})==1,'fixed work sweep')
+    check({int(r['width']) for r in rows}=={1,2,4,8,16,32,64},'batch sweep')
+    with (root/'formats.csv').open() as f:
+        formats=list(csv.DictReader(f))
+    check({int(r['stride']) for r in formats}=={60,48,32,24,16} and
+          len({r['positions'] for r in formats})==1,'position mismatch')
     print(len(indexed),'runs,',len(catalog),'timelines,',len(rows),'micro configurations')
 
 

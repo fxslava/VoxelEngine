@@ -1,6 +1,6 @@
 #requires -Version 7.3
 param([Parameter(Mandatory)][string]$Slot,[Parameter(Mandatory)][string]$Session,
-      [Parameter(Mandatory)][ValidateSet('Controls','Experiments','Reference','Review','Final','Repeat','Latency','Room','Untraced','Isolated','Pacing')]
+      [Parameter(Mandatory)][ValidateSet('Controls','Experiments','Reference','Review','Final','Repeat','Latency','Room','Untraced','Isolated','Pacing','Factors')]
       [string[]]$Phase)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
@@ -58,6 +58,16 @@ foreach($step in $Phase) {
             # Fresh controls with external activity sampled on the same executable.
             & $bench @id -Side Isolated -Cases Flight,Turn,Return,Entrance,CaveFlight,Build
             & $bench @id -Side CineIsolated -Cases Still,Flight,Turn,Return,Entrance,CaveFlight,Build -Profile Cinematic
+        }
+        Factors {
+            & $bench @id -Side FixedCamera -Cases Height -Options @{CULL=1}
+            & $bench @id -Side FixedSun -Cases Height -Options @{CULL=2}
+            & $bench @id -Side FixedGI -Cases Height -Options @{CULL=4}
+            & $bench @id -Side FixedLookup -Cases Height -Options @{PROBE_LOOKUP=1}
+            & $bench @id -Side FixedOrder -Cases Height -Options @{NEAR_FIRST=1}
+            & $bench @id -Side FixedReuse -Cases Still -Options @{CAPTURE_REUSE=3}
+            & $bench @id -Side FixedTags -Cases Entrance -Options @{W6_COALESCE=1}
+            & $bench @id -Side FixedFilter -Cases Entrance -Options @{W6_FILTER=1}
         }
         Pacing {
             & $bench @id -Side Present -Cases Height,Still -Options $opt

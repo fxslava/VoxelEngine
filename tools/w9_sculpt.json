@@ -1,0 +1,15 @@
+[
+  {"op":"capture","atFrame":94,"label":"original"},
+  {"op":"ray","atFrame":97,"origin":[-105.47,50,19.53],"direction":[0,-1,0]},
+  {"op":"voxel","atFrame":102,"dabs":[{"tool":"add","center":[-105.47,30.3,19.53],"radius":5,"strength":1}]},
+  {"op":"capture","atFrame":174,"label":"raised"},
+  {"op":"undo","atFrame":181},
+  {"op":"capture","atFrame":244,"label":"restored"},
+  {"op":"voxel","atFrame":251,"dabs":[{"tool":"subtract","center":[-105.47,30.3,19.53],"radius":6,"strength":1}]},
+  {"op":"capture","atFrame":324,"label":"excavated"},
+  {"op":"ray","atFrame":327,"origin":[-105.47,50,19.53],"direction":[0,-1,0]},
+  {"op":"undo","atFrame":335},
+  {"op":"capture","atFrame":404,"label":"undo"},
+  {"op":"redo","atFrame":410},
+  {"op":"capture","atFrame":484,"label":"redo"}
+]

@@ -502,3 +502,28 @@ TEST_F(ProceduralEditor, MaskSaveAsIsStandaloneAndBadReplacementKeepsActiveBindi
     scene.clear();
     EXPECT_FALSE(core::masks::view().store);
 }
+
+TEST_F(ProceduralEditor, ImportedSphereUnionRetainsExpressionAndRejectsUnsupportedMix) {
+    using Json=nlohmann::json;
+    Json nodes=Json::array();
+    auto add=[&](uint64_t id, const char* type, Json data) {
+        nodes.push_back({{"name","element"},{"uuid",core::uuidToString(id)},
+                         {"voxelNode",{{"enabled",true}}},{type,data}});
+    };
+    for (unsigned i=1;i<=64;++i) {
+        add(i,"voxelSphere",{{"radius",1.0}});
+        nodes.back()["voxelPrimitive"]={{"kind",0}};
+    }
+    for (unsigned i=65;i<128;++i) {
+        const unsigned a=2*(i-65)+1;
+        add(i,"voxelOperator",{{"op",0},{"operandA",core::uuidToString(a)},{"operandB",core::uuidToString(a+1)}});
+    }
+    add(128,"proceduralLayer",{{"content",core::uuidToString(127)},{"blendMode",0}});
+    Json doc={{"format","dx12engine.scene"},{"version",1},{"entities",nodes}};
+    ASSERT_TRUE(core::SceneSerializer::fromJson(scene.registry(),doc.dump()));
+    EXPECT_TRUE(dxcompute::Density::unsupportedReason(scene.registry()).empty());
+    EXPECT_EQ(scene.registry().view<core::VoxelPrimitiveComponent>().size(),64u);
+    doc["entities"][64]["voxelOperator"]["op"]=1;
+    ASSERT_TRUE(core::SceneSerializer::fromJson(scene.registry(),doc.dump()));
+    EXPECT_FALSE(dxcompute::Density::unsupportedReason(scene.registry()).empty());
+}

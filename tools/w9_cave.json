@@ -1,0 +1,9 @@
+[
+  {"op":"capture","atFrame":100,"label":"entrance"},
+  {"op":"teleport","atFrame":110,"eye":[465,18,-345]},
+  {"op":"capture","atFrame":170,"label":"transition"},
+  {"op":"teleport","atFrame":181,"eye":[465,0,-340]},
+  {"op":"capture","atFrame":248,"label":"below"},
+  {"op":"teleport","atFrame":256,"eye":[-304.6875,-42.1875,-171.875]},
+  {"op":"capture","atFrame":362,"label":"chamber"}
+]

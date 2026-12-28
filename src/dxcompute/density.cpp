@@ -63,8 +63,8 @@ namespace dxcompute {
                 !(settings.worldMax.y > settings.worldMin.y) ||
                 !(settings.worldMax.z > settings.worldMin.z))
                 return "Invalid voxel grid or world dimensions";
-            if (scene.view<const core::VoxelNodeComponent>().size() > Density::MaxNodes)
-                return "DX12 live CSG supports up to 128 nodes";
+            if (scene.view<const core::VoxelNodeComponent>().size() > 2048)
+                return "DX12 import exceeds the 2048 node inspection limit";
 
             const auto unbound = [&scene](auto component) {
                 for (auto e : scene.view<const decltype(component)>())
@@ -79,12 +79,31 @@ namespace dxcompute {
             return {};
         }
 
+        // Oversized legacy scenes can use an associative minimum only when
+        // every reachable instruction is a hard union. Keep the existing
+        // instruction, stack and authoring limits on all general programs.
+        bool sphereUnion(const CsgTree& tree) {
+            if (tree.nodeCount()>2048 || tree.roots().size()!=1 || tree.layerStack().size()!=1 ||
+                tree.roots().front()!=tree.layerStack().front()) return false;
+            const auto* root=tree.find(tree.roots().front());
+            if (!root || !root->isProceduralLayer || !root->layerContent) return false;
+            unsigned leaves=0;
+            for (const auto& n:tree.nodes()) {
+                if (n.profileOnly || n.isGroup || n.op!=core::VoxelBlendMode::Union) return false;
+                if (n.isPrimitive) {
+                    if (n.kind!=core::VoxelPrimitiveKind::Sphere || ++leaves>1024) return false;
+                } else if (n.isOperator) {
+                    if (!n.operandA || !n.operandB) return false;
+                } else if (n.uuid!=root->uuid) return false;
+            }
+            return leaves && tree.nodeCount()==2*leaves;
+        }
+
         std::string checkProgram(const CsgTree& tree) {
             if (!tree.rejected().empty()) return "Invalid or excessively deep CSG hierarchy";
             unsigned primitives = 0;
             for (const auto& node : tree.nodes()) {
-                if (node.isPrimitive && ++primitives > Density::MaxPrimitives)
-                    return "DX12 live CSG supports up to 32 primitives";
+                if (node.isPrimitive) ++primitives;
                 // The tree drops duplicate claims and self-cycles when assigning
                 // parents. Never feed an excluded edge to the recursive compiler.
                 for (auto child : {node.operandA, node.operandB, node.layerContent})
@@ -92,6 +111,10 @@ namespace dxcompute {
                         return "Invalid child reference in CSG hierarchy";
                 if (node.operandA && node.operandA == node.operandB)
                     return "A CSG operand cannot occupy both slots";
+            }
+            if (tree.nodeCount()>Density::MaxNodes || primitives>Density::MaxPrimitives) {
+                if (sphereUnion(tree)) return {};
+                return "DX12 general CSG supports up to 128 nodes and 32 primitives";
             }
             if (compileCsgProgram(tree, tree.worldBounds(), 0, true).overflowed)
                 return "CSG expression exceeds the eight-slot evaluation stack. Reduce right-nested subtractions";
@@ -215,7 +238,7 @@ namespace dxcompute {
             if (group.valid && spatial_.isBuilt() && spatial_.mayHoldGeometry(p.lod, group.index)) return true;
             // The index aggregates exact cells. Coarse taps straddle their
             // faces, so a nominally empty cell can still sample a neighbour.
-            // Check the compiler's padded box against at most MaxPrimitives
+            // Check the compiler's padded box against the live
             // leaves rather than traversing a coarse cell's entire fine grid.
             if (!spatial_.isBuilt() || (p.lod > 0 && group.valid)) {
                 if (tree_.hasCanvasLayer()) return true;
@@ -539,8 +562,29 @@ namespace dxcompute {
             if (includeProcedural_ && !replaced && (!live_.isEmpty() || tree_.stackMaskSignature())) {
                 auto program = compileCsgProgram(tree_, csgCoarseQueryBounds(config_, p.x, p.y, p.z, p.lod),
                                                  bakeLayer_, !bakeLayer_);
-                if (program.overflowed) throw std::runtime_error("Page exceeds DX12 CSG program limits");
-                if (!program.isBaseOnly && !program.isEmpty) {
+                if (program.overflowed) {
+                    if (!sphereUnion(tree_) || (bakeLayer_ && bakeLayer_!=tree_.roots().front()))
+                        throw std::runtime_error("Page exceeds DX12 CSG program limits");
+                    // Reuse ordinary compiler culling, hierarchy transforms and
+                    // leaf validation. Zero instructions identifies a compact
+                    // sphere list. The header counts only page-local leaves.
+                    const auto query=csgCoarseQueryBounds(config_,p.x,p.y,p.z,p.lod);
+                    std::vector<CsgLeaf> leaves;
+                    for (const auto& node:tree_.nodes()) {
+                        if (!node.isPrimitive || !boundsOverlap(tree_.influenceBounds(node.uuid),query)) continue;
+                        const auto leaf=compileCsgProgram(tree_,query,node.uuid,false);
+                        if (leaf.overflowed || leaf.leafCount()>1)
+                            throw std::runtime_error("Invalid union leaf");
+                        if (leaf.leafCount()) leaves.push_back(leaf.program.leaves[0]);
+                    }
+                    if (!leaves.empty()) {
+                        CsgProgramHeader header{};
+                        header.leafCount=uint16_t(leaves.size());
+                        header.programBytes=uint32_t(sizeof(header)+leaves.size()*sizeof(CsgLeaf));
+                        job.program=append(bytes,&header,sizeof(header));
+                        append(bytes,leaves.data(),leaves.size()*sizeof(CsgLeaf));
+                    }
+                } else if (!program.isBaseOnly && !program.isEmpty) {
                     job.program = append(bytes, &program.program, program.program.header.programBytes);
                     const auto before = bytes.size();
                     splines.relocate(bytes,job.program,tree_,program.program);

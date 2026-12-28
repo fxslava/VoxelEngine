@@ -176,7 +176,16 @@ float shape(uint program, uint op, uint leaf, float3 position) {
 float evaluate(uint program, float3 position, float baseDistance) {
     float stack[8] = {0,0,0,0,0,0,0,0};
     uint sp = 0;
-    uint count = source.Load(program) & 65535;
+    uint header = source.Load(program);
+    uint count = header & 65535;
+    // A hard union is associative. Accumulate in metres, then quantise
+    // once using exactly the ordinary per-sample band and filtering.
+    [branch] if (!count) {
+        float nearest = baseDistance;
+        [loop] for (uint j=0; j<(header>>16); ++j)
+            nearest = min(nearest, shape(program, 2, program+16+j*144, position));
+        return nearest;
+    }
     [loop] for (uint i = 0; i < count; ++i) {
         uint word = source.Load(program + 16 + i * 4);
         uint op = word & 255;

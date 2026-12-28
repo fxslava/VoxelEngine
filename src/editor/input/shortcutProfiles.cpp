@@ -1,5 +1,6 @@
 #include "editor/input/editorShortcuts.h"
 #include "editor/input/cameraPreference.h"
+#include "editor/input/graphicsPreference.h"
 
 #include <nlohmann/json.hpp>
 #include <windows.h>
@@ -78,6 +79,33 @@ std::filesystem::path EditorShortcuts::userProfilePath() {
     root.resize(length);
     if (!fs::path(root).is_absolute()) return {};
     return fs::path(root) / L"ISOLITH" / L"keymap.json";
+}
+
+fs::path graphicsProfile() {
+    auto path = EditorShortcuts::userProfilePath();
+    if (!path.empty()) path.replace_filename("graphics.json");
+    return path;
+}
+
+std::optional<bool> loadVsync(const fs::path& path) {
+    try {
+        if (path.empty() || !fs::exists(path)) return {};
+        return readDocument(path).at("vsync").get<bool>();
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+bool saveVsync(const fs::path& path, bool enabled) {
+    if (path.empty()) return false;
+    try {
+        auto doc = fs::exists(path) ? readDocument(path) : Json::object();
+        doc["vsync"] = enabled;
+        writeDocument(path, doc.dump(2) + "\n");
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 fs::path cameraLightProfile() {

@@ -113,7 +113,8 @@ public:
     bool assign(size_t index, ImGuiKeyChord chord, int replaceIndex = -1, bool reassign = false);
     std::vector<size_t> conflicts(size_t index, ImGuiKeyChord chord) const;
 
-    bool drawSettings(bool& open, const std::filesystem::path& profile);
+    bool drawSettings(bool& open, const std::filesystem::path& profile,
+                      const std::function<void()>& graphics = {});
     bool loadProfile(const std::filesystem::path&);
     bool saveProfile(const std::filesystem::path&);
     static std::filesystem::path userProfilePath();

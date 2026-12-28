@@ -3,6 +3,7 @@
 #include "dxcompute/density.h"
 #include "dxcompute/mesh.h"
 #include "core/logger.h"
+#include "core/terrainVertex.h"
 #include <chrono>
 #include <fstream>
 #include <filesystem>
@@ -69,16 +70,19 @@ int main(int argc, char** argv) try {
     Density source;
     source.initialize(d,scene);
     Mesh mesh;
-    mesh.initialize(d,N,N,capacity,true);
+    const unsigned stride=core::terrainVertexBytes();
+    if (core::graphicsOption("ISOLITH_VG_ALLOCATOR",0,0,2))
+        throw std::invalid_argument("Fingerprint fixture requires exact contiguous packing");
+    mesh.initialize(d,N,N,capacity,true,stride);
     auto pool = buffer(d,volume), args = buffer(d,argsBytes);
-    auto a = buffer(d,60ull*capacity), b = buffer(d,60ull*capacity);
+    auto a = buffer(d,stride*capacity), b = buffer(d,stride*capacity);
     auto times = buffer(d,8ull*q.Count,true);
-    auto proof = buffer(d,volume+argsBytes+60ull*capacity,true);
+    auto proof = buffer(d,volume+argsBytes+stride*capacity,true);
     std::vector<Page> jobs;
     for (unsigned i=0; i<N; ++i)
         jobs.push_back({int(i%8),0,int(i/8),0,(17*i)%N,1});
     std::ofstream csv(out/"stages.csv");
-    csv << "trial,stage,us,vertices,scratch,upload,record_us,submit_us\n";
+    csv << "trial,stage,us,vertices,scratch,upload,record_us,submit_us,stride\n";
     for (unsigned i=0; i<trials; ++i) {
         if (i) {
             check(allocator->Reset());
@@ -127,17 +131,24 @@ int main(int argc, char** argv) try {
             csv << i << ',' << t.names[j] << ',' << (ticks[j]-ticks[j-1])*1.e6/hz << ','
                 << stats.emittedVertices << ',' << mesh.scratchBytes() << ',' << source.uploadBytes() << ','
                 << std::chrono::duration<double,std::micro>(recorded-start).count() << ','
-                << std::chrono::duration<double,std::micro>(submitted-recorded).count() << '\n';
+                << std::chrono::duration<double,std::micro>(submitted-recorded).count() << ',' << stride << '\n';
         times->Unmap(0,nullptr);
         if (verify) {
             check(proof->Map(0,nullptr,&data));
             std::ofstream checkFile(out/"proof.txt");
             auto* p = static_cast<const unsigned char*>(data);
-            for (uint64_t size : std::array<uint64_t,3>{volume,argsBytes,60ull*stats.emittedVertices}) {
+            for (uint64_t size : std::array<uint64_t,3>{volume,argsBytes,uint64_t(stride)*stats.emittedVertices}) {
                 uint64_t hash = 14695981039346656037ull;
                 for (uint64_t n=0; n<size; ++n) hash = (hash ^ *p++) * 1099511628211ull;
                 checkFile << size << ' ' << hash << '\n';
             }
+            // The common FP32 position stream must match at every stride.
+            const auto* positions = static_cast<const unsigned char*>(data) + volume + argsBytes;
+            uint64_t positionHash = 14695981039346656037ull;
+            for (unsigned v=0; v<stats.emittedVertices; ++v)
+                for (unsigned j=0; j<12; ++j)
+                    positionHash = (positionHash ^ positions[v*stride+j])*1099511628211ull;
+            checkFile << "positions " << positionHash << '\n';
             proof->Unmap(0,nullptr);
             if (!checkFile) throw std::runtime_error("Proof write failed");
         }

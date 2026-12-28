@@ -41,10 +41,13 @@ strong{color:#ffcd86}code{color:#9edbff}#compare{margin:20px 0}details{margin-to
 <p>Each run generates the same curved CSG surface. Nine timed trials follow two warmups. The final validation readback is excluded. Width applies to both density and incoming mesh stages. Whole and verify bookend the sweep. Flat and packed use whole dispatches.</p>
 <div class="scroll" id="micro"></div>
 <p>Group counts describe shader work exposed to the scheduler. Stage intervals include synchronization and potential preemption. Byte counts are logical payload. Neither is a measurement of DRAM bandwidth or hardware occupancy.</p>
+<h2>Vertex emission · fixed geometry</h2>
+<p>Every format retained the same FP32 position stream and indirect draws. Mixed uses density width 3, mesh width 7, flat indexing and packed scratch. Rates divide logical output bytes by median emission time.</p>
+<div class="scroll" id="formats"></div>
 <h2>Recorded page histories</h2>
 <p>The <a href="policies.csv">simulation table</a> compares allocation policies against the same Wave 8.2.1 traces. It includes capacity headroom, physical segments, size classes and persistent bodies. Simulated failures describe the modeled policy and workload.</p>
 <script>
-const [runs,micro]=/*DATA*/;
+const [runs,micro,formats]=/*DATA*/;
 const $=id=>document.getElementById(id);
 const fmt=(n,d=1)=>n==null?'—':Number(n).toFixed(d);
 function grid(headers,rows){
@@ -107,4 +110,5 @@ $('overhead').innerHTML=grid(['Variant','Samples','Median ms','P95 ms','Peak ms'
  const r=runs.find(x=>x.mode===key&&x.case==='Height');return !r?[]:[['',[label,r.instrument.n,...['median','p95','peak'].map(k=>fmt(r.instrument[k],2))]]];
 }));
 $('micro').innerHTML=grid(['Width','Dispatches','Density µs','Classify µs','Scan µs','Emit µs','Batch ms','P95 ms','Pages/s','Scratch MiB'],micro.map(r=>['',[r.mode,r.dispatches,...['density','classify','scan','emission'].map(k=>fmt(r[k])),fmt(r.median_us/1000,3),fmt(r.p95_us/1000,3),r.pages_s,fmt(r.scratch/1048576,2)]]));
+$('formats').innerHTML=grid(['Variant','Stride','Payload MB','Emit µs','P95 µs','Batch ms','Logical GB/s'],(formats||[]).map(r=>['',[r.mode,r.stride,fmt(r.bytes/1e6,2),fmt(r.emission_us),fmt(r.p95_us),fmt(r.batch_us/1e3,3),fmt(r.logical_GB_s,2)]]));
 </script></html>

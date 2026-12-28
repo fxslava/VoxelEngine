@@ -61,6 +61,29 @@ def micro(root):
     return output
 
 
+def formats(root):
+    data=[]
+    for mode in ('60','24','48','16','32','mixed','repeat'):
+        folder=root/mode
+        totals=Counter()
+        emission=[]
+        for r in rows(folder/'stages.csv'):
+            trial=int(r['trial'])
+            if 2 <= trial < 11:
+                totals[trial]+=float(r['us'])
+                if r['stage']=='emission':
+                    emission.append(float(r['us']))
+        median,p95,peak=dist(emission)
+        size=int(r['stride'])*int(r['vertices'])
+        data.append(dict(mode=mode,stride=int(r['stride']),bytes=size,emission_us=median,
+                         p95_us=p95,max_us=peak,batch_us=dist(totals.values())[0],
+                         logical_GB_s=round(size/median/1000,3),
+                         positions=(folder/'proof.txt').read_text().splitlines()[3]))
+    if len({r['positions'] for r in data})!=1:
+        raise ValueError('Different positions')
+    return data
+
+
 def reduce_case(p, dest):
     meta = json.loads((p/'run.json').read_text())
     if meta['code'] or not (p/'times.json').exists():
@@ -262,6 +285,9 @@ def build(root,out,quick,workers):
     out.mkdir(parents=True,exist_ok=True)
     data = micro(root/'micro')
     table(out/'micro.csv', data)
+    format_data=formats(root/'formats') if (root/'formats').exists() else []
+    if format_data:
+        table(out/'formats.csv',format_data)
     shutil.copyfile(root/'pool/policies.csv',out/'policies.csv')
     cases = sorted(r.parent for r in (root/'live').glob('*/*/run.json'))
     with ProcessPoolExecutor(max_workers=workers) as pool:
@@ -276,7 +302,7 @@ def build(root,out,quick,workers):
     timeline([p for p in cases if (p/'events.csv').exists()],out,workers)
     save(out/'runs.json',results)
     html=Path(__file__).with_name('vg83_gallery.html').read_text(encoding='utf8')
-    (out/'index.html').write_text(html.replace('/*DATA*/',json.dumps([results,data])),encoding='utf8')
+    (out/'index.html').write_text(html.replace('/*DATA*/',json.dumps([results,data,format_data])),encoding='utf8')
 
 
 if __name__=='__main__':

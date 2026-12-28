@@ -832,7 +832,13 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
         const char* setting = std::getenv("ISOLITH_PAGE_CLIP");
         return !setting || *setting != '0';
     }();
-    const bool collect = clip && device_->integratedProfile();
+    static const bool traceMasks = vgtrace::stream() && core::graphicsOption("ISOLITH_PIPELINE_STATS",0,0,1);
+    packet.clipCamera = clip && device_->integratedProfile();
+    packet.traceMasks = traceMasks;
+    packet.traceTick = tick_;
+    packet.traceResident = stats_.resident;
+    packet.traceSelected = static_cast<unsigned>(visible_.size());
+    const bool collect = packet.clipCamera || traceMasks;
     unsigned i = 0;
     for (auto* pages : {&batch_, &survivors_}) {
         for (auto& p : *pages) {

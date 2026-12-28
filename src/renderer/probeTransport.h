@@ -207,7 +207,7 @@ public:
         cmd.setScissorRect({0,0,LONG(2*grid),LONG(2*grid)});
         cmd.setPipelineState(voxelize);
         ctx.bindLightingData(cmd,d);
-        draw(DirectX::XMMatrixIdentity());
+        draw(DirectX::XMMatrixIdentity(),-1,d);
         cmd.transitionBarrier(&cells->data,D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
     }
     void integrate(const RenderContext& ctx,rhi::d3d12CommandList& cmd,LightingData& d,const LightingData& capture) {

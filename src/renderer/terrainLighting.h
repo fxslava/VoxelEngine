@@ -144,7 +144,7 @@ public:
                 cmd.setScissorRect({u,v,u+LONG(n),v+LONG(n)});
                 static constexpr const char* labels[] = {"Shadow 0","Shadow 1","Shadow 2","Shadow 3"};
                 rhi::GraphicsDetail shadowQuery(list, labels[i], true, pitch[i]);
-                draw(vp);
+                draw(vp,i,captureData);
             }
             captureData.splitEnds=XMFLOAT4(splits);
             captureData.shadowPitch=XMFLOAT4(pitch);

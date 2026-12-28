@@ -9,6 +9,9 @@
 
 #include "renderer/terrainLighting.h"
 #include <cstring>
+#ifdef VOXEL_DX12_ONLY
+#include "renderer/passes/pageMaskTrace.h"
+#endif
 
 namespace renderer {
     IndirectVoxelPass::IndirectVoxelPass(compute::render::VoxelRenderManager* voxelRenderer) : iRenderPass("IndirectVoxelPass"), voxelManager(voxelRenderer), lighting(std::make_shared<TerrainLighting>()) {}
@@ -297,6 +300,7 @@ namespace renderer {
                 list->IASetVertexBuffers(0, 1, &voxelManager->view);
                 list->IASetIndexBuffer(nullptr);
                 cmdList.setPipelineState(wireframe ? shellMeshSolidWireframePSO.Get() : shellMeshSolidPSO.Get());
+                PageMaskTrace cameraMask(*voxelManager);
                 auto* commands = rgCtx.getResource(data.meshChunkCmds[0]);
                 for (const auto& range : voxelManager->ranges) {
                     const uint32_t lod = range.lod;
@@ -334,13 +338,15 @@ namespace renderer {
                     constants.extraData = packVoxelMeshDebug(
                         static_cast<VoxelMeshDebugMode>(voxelManager->meshDebugMode()), lod, 0);
                     cmdList.pushGraphicsConstants(constants);
+                    cameraMask.test(range,sceneData.mvp);
                     const auto draw = [&](unsigned first, unsigned count) {
+                        cameraMask.submit(first,count);
                         cmdList.executeIndirect(cmdSigDrawInstanced.Get(), count, commands,
                                                 UINT64(first)*sizeof(D3D12_DRAW_ARGUMENTS));
                     };
                     const auto& centers = voxelManager->gridCenters;
                     const unsigned end = range.first + range.count;
-                    if (end > centers.size()) {
+                    if (!voxelManager->clipCamera || end > centers.size()) {
                         draw(range.first, range.count);
                         continue;
                     }
@@ -468,11 +474,14 @@ namespace renderer {
 #endif
                 }
 
+#ifdef VOXEL_DX12_ONLY
+                cameraMask.emit("GBuffer terrain",ctx.renderWidth*ctx.renderHeight);
+#endif
                 selection.finish();
                 terrainQuery.finish();
                 // Reuse the complete spatial cover, including behind-camera chunks.
                 // No Vista feedback or new residency requests from these draws.
-                lighting->capture(ctx,cmdList,[&](DirectX::XMMATRIX vp) {
+                lighting->capture(ctx,cmdList,[&](DirectX::XMMATRIX vp, int cascade, const LightingData& capture) {
                     auto draw = [&](DirectX::XMMATRIX transform, uint32_t count,
                                     gpuResource* args, uint32_t first) {
                         if (!count) return;
@@ -484,12 +493,20 @@ namespace renderer {
                             UINT64(first)*sizeof(D3D12_DRAW_ARGUMENTS));
                     };
 #ifdef VOXEL_DX12_ONLY
+                    PageMaskTrace mask(*voxelManager);
                     for (const auto& range : voxelManager->ranges) {
                         float s = config.getVoxelSizeX() * (1u << range.lod);
-                        draw(DirectX::XMMatrixScaling(s,s,s) * DirectX::XMMatrixTranslation(
-                            config.worldMin.x, config.worldMin.y, config.worldMin.z),
-                            range.count,commands,range.first);
+                        const auto model = DirectX::XMMatrixScaling(s,s,s) * DirectX::XMMatrixTranslation(
+                            config.worldMin.x, config.worldMin.y, config.worldMin.z);
+                        if (voxelManager->traceMasks) {
+                            mask.test(range,DirectX::XMMatrixTranspose(model*vp),cascade<0 ? &capture : nullptr);
+                            mask.submit(range.first,range.count);
+                        }
+                        draw(model,range.count,commands,range.first);
                     }
+                    static constexpr const char* labels[]={"Shadow 0","Shadow 1","Shadow 2","Shadow 3"};
+                    const auto side=cascade<0 ? 2*capture.captureGrid : unsigned(gLightingSettings.resolution);
+                    mask.emit(cascade<0 ? "GI Capture" : labels[cascade],side*side);
 #else
                     if (!cachedMesh) {
                         for (uint32_t lod=0; lod<compute::svo::SVO_LEGACY_LODS; ++lod) {

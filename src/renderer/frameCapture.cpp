@@ -1,5 +1,6 @@
 #include "renderer/frameCapture.h"
 #include <stdexcept>
+#include <fstream>
 #pragma warning(push)
 #pragma warning(disable: 4996)
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -22,6 +23,22 @@ namespace renderer {
         dst.PlacedFootprint = layout;
         mainList.getGraphicsCommandList()->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
         mainList.transitionBarrier(target,restore);
+    }
+
+    void FrameCapture::saveDepthAfterFlush(const std::string& path) {
+        const auto& f = layout.Footprint;
+        if (f.Format != DXGI_FORMAT_R32_TYPELESS && f.Format != DXGI_FORMAT_D32_FLOAT &&
+            f.Format != DXGI_FORMAT_R32_FLOAT)
+            throw std::runtime_error("Expected D32 depth capture");
+        std::ofstream out(path, std::ios::binary);
+        const auto* data = static_cast<const char*>(capture.mapForRead(bytes));
+        if (!data) throw std::runtime_error("Depth readback failed");
+        // Preserve D32 bits exactly, excluding the adapter's row padding.
+        for (UINT y = 0; y < f.Height; ++y)
+            out.write(data + layout.Offset + size_t(y) * f.RowPitch, f.Width * sizeof(float));
+        capture.unmapAfterRead();
+        out.close();
+        if (!out) throw std::runtime_error("Depth write failed");
     }
 
     void FrameCapture::save(rhi::graphicsDevice& device, const std::string& path) {

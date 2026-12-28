@@ -61,7 +61,7 @@ D3D12_RESOURCE_BARRIER orderUav(ID3D12Resource* resource) {
 } // namespace
 
 void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, unsigned maxVertices,
-                      bool integratedProfile, unsigned vertexBytes) {
+                      bool integratedProfile, unsigned vertexBytes, unsigned defaultAllocator) {
     if (!core::validTerrainVertexBytes(vertexBytes))
         throw std::invalid_argument("Invalid DX12 mesh stride");
     if (!device || !maxBatch || !maxVertices || !slots || slots > 65535 || maxBatch > 65535)
@@ -98,7 +98,7 @@ void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, u
     const bool words = core::graphicsOption("ISOLITH_COPY_WORDS", integratedProfile, 0, 1) != 0;
     const auto stride = std::to_string(vertexBytes);
     const bool packCells = core::graphicsOption("ISOLITH_PACK_CELLS", 0, 0, 1) != 0;
-    allocator_ = core::graphicsOption("ISOLITH_VG_ALLOCATOR", 0, 0, 2);
+    allocator_ = core::graphicsOption("ISOLITH_VG_ALLOCATOR", defaultAllocator, 0, 2);
     visits_.assign(allocator_ ? slots : 0, 0);
     const auto strategy = std::to_string(allocator_);
     const auto headroom = std::to_string(core::graphicsOption("ISOLITH_VG_HEADROOM", 0, 0, 4));

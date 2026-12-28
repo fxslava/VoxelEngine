@@ -23,7 +23,7 @@ class GeometryTrace {
     Microsoft::WRL::ComPtr<ID3D12QueryHeap> heap_;
     uint64_t frequency_ = 0;
     std::vector<Slice> previous_;
-    const bool mirror_ = core::graphicsOption("ISOLITH_VG_ALLOCATOR", 0, 0, 2) != 0;
+    const bool mirror_;
 
 public:
     struct Slot {
@@ -35,10 +35,10 @@ public:
     };
 
     GeometryTrace(const char* path, ID3D12Device* device, ID3D12CommandQueue* queue,
-                  unsigned frames, unsigned slots)
+                  unsigned frames, unsigned slots, bool mirror)
         : stages_(std::fopen(path, "wb"), std::fclose),
           pages_(std::fopen((std::string(path) + ".pages.csv").c_str(), "wb"), std::fclose),
-          previous_(slots, Slice{Empty,0}) {
+          previous_(slots, Slice{Empty,0}), mirror_(mirror) {
         if (!stages_ || !pages_) throw std::runtime_error("Cannot open ISOLITH_VG_TRACE files");
         std::setvbuf(pages_.get(), nullptr, _IOFBF, 256*1024);
         std::fputs("frame,stage,start_us,end_us,duration_us,gpu_begin,gpu_end,gpu_hz,cal_gpu,cal_cpu_us,"

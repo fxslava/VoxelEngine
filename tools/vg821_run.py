@@ -58,7 +58,9 @@ def run(package, folder, key, trace, shots=False, overrides=None, diagnostics=Fa
     folder.mkdir(parents=True)
     env = {k:v for k,v in os.environ.items() if not k.startswith('ISOLITH_')}
     env.update(APPDATA=str(folder/'prefs'),LOCALAPPDATA=str(folder/'prefs'),
-               ISOLITH_PROFILE='integrated', ISOLITH_MESH_MIB=key[-3:] if key[-1].isdigit() else '512')
+               # Keep the historical control explicit across profile-default changes.
+               ISOLITH_PROFILE='integrated', ISOLITH_VERTEX_BYTES='60', ISOLITH_VG_ALLOCATOR='0',
+               ISOLITH_MESH_MIB=key[-3:] if key[-1].isdigit() else '512')
     if terrain=='MountainCaves':
         env['ISOLITH_CAMERA_LIGHT']='1'
     if overrides:

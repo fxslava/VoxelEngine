@@ -32,7 +32,7 @@ namespace renderer {
 
         std::vector<rhi::ShaderMacro> vertexDefines;
 #ifdef VOXEL_DX12_ONLY
-        const auto stride = core::terrainVertexBytes();
+        const auto stride = core::terrainVertexBytes(device->integratedProfile());
         if (stride != 60) {
             vertexDefines.push_back({L"ISOLITH_VERTEX_BYTES", std::to_wstring(stride)});
             // Match computeMesh.hlsl. Preserve the position at byte zero in

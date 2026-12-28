@@ -93,6 +93,7 @@ namespace dxcompute {
             bool refresh;
         };
         std::vector<Submitted> submitted_;
+        unsigned vertexBytes_ = 60;
         Mesh mesh_;
         GeometryBudget grants_;
         Microsoft::WRL::ComPtr<ID3D12QueryHeap> elapsed_;

@@ -125,8 +125,17 @@ void VirtualGeometryManager::initializeResources(rhi::graphicsDevice& dev) {
     }
     LOG_INFO("DX12 geometry limits | mesh ceiling {} MiB | density {} slots", meshLimitMB_, slots);
     allocate(dev, pool_, slots * 33ull * 33 * 33 * 4, "Density with positive halo");
+    vertexBytes_ = core::terrainVertexBytes(dev.integratedProfile());
+    configureMesh();
+    mesh_.initialize(gpu, slots, grants_.scratch, capacity_, dev.integratedProfile(), vertexBytes_,
+                     dev.integratedProfile() ? 2u : 0u);
+    LOG_INFO("DX12 terrain stride {} bytes | equal detail {} | allocator {} | headroom {}/8",
+             vertexBytes_, core::terrainEqualDetail(), mesh_.allocator(),
+             core::graphicsOption("ISOLITH_VG_HEADROOM", 0, 0, 4));
+    // The mirror layout needs twice as many slice records in every readback.
     if (const char* path = std::getenv("ISOLITH_VG_TRACE"); path && *path)
-        trace_ = std::make_unique<GeometryTrace>(path, gpu, queue_.getNativeQueue(), Frames, slots);
+        trace_ = std::make_unique<GeometryTrace>(path, gpu, queue_.getNativeQueue(), Frames, slots,
+                                                mesh_.allocator() != 0);
     for (auto& f : frames_) {
         if (trace_) trace_->allocate(f.trace, dev.getAllocator());
         allocate(dev, f.commands, slots * sizeof(D3D12_DRAW_ARGUMENTS), "Indirect MC draws");
@@ -134,9 +143,6 @@ void VirtualGeometryManager::initializeResources(rhi::graphicsDevice& dev) {
                 D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST))
             throw std::runtime_error("Cannot allocate indirect draw trace");
     }
-    configureMesh();
-    mesh_.initialize(gpu, slots, grants_.scratch, capacity_, dev.integratedProfile(), core::terrainVertexBytes());
-    LOG_INFO("DX12 terrain stride {} bytes | equal detail {}", core::terrainVertexBytes(), core::terrainEqualDetail());
     LOG_INFO("DX12 geometry | {} density slots ({} bytes) | {} vertices per mesh buffer ({} bytes total)",
              slots, pool_.getSize(), capacity_, Frames * vertices_[0].getSize());
 }
@@ -155,8 +161,8 @@ void VirtualGeometryManager::collectRetired() {
 
 HRESULT VirtualGeometryManager::tryAllocateMesh(unsigned budgetMB) {
     static_assert(sizeof(renderer::vertex) == 60);
-    const uint64_t count = core::terrainVertexCapacity(budgetMB, Frames);
-    if (!count || count > UINT_MAX / core::terrainVertexBytes())
+    const uint64_t count = core::terrainVertexCapacity(budgetMB, Frames, vertexBytes_);
+    if (!count || count > UINT_MAX / vertexBytes_)
         throw std::runtime_error("Mesh pool outside DX12 vertex view limits");
     if (budgetMB == allocatedBudgetMB_) return S_OK;
 
@@ -167,7 +173,7 @@ HRESULT VirtualGeometryManager::tryAllocateMesh(unsigned budgetMB) {
     allocator->SetCurrentFrameIndex(static_cast<UINT>(tick_));
     D3D12MA::Budget local{};
     allocator->GetBudget(&local, nullptr);
-    const uint64_t bytes = count * core::terrainVertexBytes();
+    const uint64_t bytes = count * vertexBytes_;
     constexpr uint64_t alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     const auto needed = Frames * ((bytes + alignment - 1) & ~(alignment - 1));
     const auto freeBytes = local.BudgetBytes - std::min(local.UsageBytes, local.BudgetBytes);
@@ -219,7 +225,7 @@ void VirtualGeometryManager::configureMesh() {
     // the shader and the vertex view until the next successful allocation.
     stats_.requestedBudgetMB = requested;
     stats_.effectiveBudgetMB = std::min(requested, allocatedBudgetMB_);
-    capacity_ = core::terrainVertexCapacity(stats_.effectiveBudgetMB, Frames);
+    capacity_ = core::terrainVertexCapacity(stats_.effectiveBudgetMB, Frames, vertexBytes_);
     stats_.capacity = capacity_;
     mesh_.setCapacity(capacity_);
     LOG_INFO("DX12 mesh | tick {} requested {} MiB effective {} MiB allocated {} MiB | {} vertices per buffer",
@@ -815,7 +821,7 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
             return residency_.drawable(k) && !residency_.needsRefresh(k);
         })) f.acknowledge=pendingRevision_;
     packet.commands = &f.commands;
-    packet.view = {vertices.getGpuAddress(), capacity_ * core::terrainVertexBytes(), core::terrainVertexBytes()};
+    packet.view = {vertices.getGpuAddress(), capacity_ * vertexBytes_, vertexBytes_};
     packet.ranges.clear();
     packet.gridCenters.clear();
     static const bool clip = [] {

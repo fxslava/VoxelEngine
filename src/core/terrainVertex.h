@@ -11,13 +11,10 @@ namespace core {
         return bytes == 60 || bytes == 48 || bytes == 32 || bytes == 24 || bytes == 16;
     }
 
-    inline unsigned terrainVertexBytes() {
-        static const unsigned bytes = [] {
-            const auto value = graphicsOption("ISOLITH_VERTEX_BYTES", 60, 16, 60);
-            if (!validTerrainVertexBytes(value))
-                throw std::invalid_argument("ISOLITH_VERTEX_BYTES must be 16, 24, 32, 48 or 60");
-            return value;
-        }();
+    inline unsigned terrainVertexBytes(bool integratedProfile = false) {
+        const auto bytes = graphicsOption("ISOLITH_VERTEX_BYTES", integratedProfile ? 24u : 60u, 16, 60);
+        if (!validTerrainVertexBytes(bytes))
+            throw std::invalid_argument("ISOLITH_VERTEX_BYTES must be 16, 24, 32, 48 or 60");
         return bytes;
     }
 
@@ -26,12 +23,12 @@ namespace core {
         return equal;
     }
 
-    inline unsigned terrainVertexCapacity(unsigned pairMiB, unsigned buffers) {
+    inline unsigned terrainVertexCapacity(unsigned pairMiB, unsigned buffers, unsigned stride) {
         // D3D12_VERTEX_BUFFER_VIEW::SizeInBytes is a UINT. A full 8 GiB
         // pair would exceed the per-view limit by one byte at stride 16/32.
         const auto half = (uint64_t(pairMiB) << 20) / buffers;
         constexpr auto maxView = (std::numeric_limits<unsigned>::max)();
         const auto bytes = half > maxView ? maxView : half;
-        return unsigned(bytes / (terrainEqualDetail() ? 60u : terrainVertexBytes()));
+        return unsigned(bytes / (terrainEqualDetail() ? 60u : stride));
     }
 }

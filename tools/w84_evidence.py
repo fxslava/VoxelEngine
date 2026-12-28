@@ -73,6 +73,7 @@ def main(root, sides, full, gallery):
         if (root/side/'Height/times.json').exists() and (root/'RefImages/HeightControl/lod.csv').exists():
             tool('vg821_latency',root/side,root/'detail'/side,'--controls',root/'RefImages')
     if gallery:
+        tool('w84_publication',root)
         args=[]
         for a,b in [('RefImages','FinalImages'),('CineRef','CineReview')]:
             if (root/a).exists() and (root/b).exists():

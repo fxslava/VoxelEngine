@@ -113,6 +113,8 @@ function show(index){
  metric('Coverage A → B',percent(row.coveredA,row.pixels)+' → '+percent(row.coveredB,row.pixels),number(row.lost)+' lost · '+number(row.gained)+' gained');
  metric('Peak |Δz|',row.peakVisibleZ==null?'—':row.peakVisibleZ.toExponential(3),number(row.changedVisible)+' changed in overlap');
  metric('Temporal residual',fixed(row.temporal),row.previous==null?'No prior pair':'Frame '+row.previous+' → '+row.frame);
+ if(row.pagesA!=null)metric('Published nonempty pages',row.pagesA+' → '+row.pagesB,
+  (row.onlyA+row.onlyB)?row.onlyA+' only A · '+row.onlyB+' only B':'Page keys and counts match');
  for(let i=0;row['cascade'+i+'Size'];i++){
   const k='cascade'+i,area=row[k+'Size']**2;
   metric('Shadow '+i+' coverage',percent(row[k+'A'],area)+' → '+percent(row[k+'B'],area),

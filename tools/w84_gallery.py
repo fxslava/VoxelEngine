@@ -142,6 +142,11 @@ def compare(root, pair, case):
         return None
     status = check_pair(left, right)
     missing = [{"frame": i, "absent": pair[int(i in a)]} for i in sorted(set(a)^set(b))]
+    states = {}
+    if (root/"publication.csv").exists() and (pair[0],pair[1]) in (("RefImages","FinalImages"),("CineRef","CineReview")):
+        with (root/"publication.csv").open(newline="") as stream:
+            states = {(int(r["tickA"]),int(r["tickB"])):r for r in csv.DictReader(stream)
+                      if r["side"]==pair[1] and r["route"]==case}
     rows, prev = [], None
 
     def write(im):
@@ -166,6 +171,11 @@ def compare(root, pair, case):
                    rgbDifferent=mask(diff).histogram()[255], mean=total(diff)/(pixels*3),
                    max=max(hi for _, hi in diff.getextrema()), diff=write(diff),
                    depth=write(visual) if visual else None, **d)
+        transforms = [shot.with_suffix(".png.mvp") for shot in (a[n],b[n])]
+        if all(path.exists() for path in transforms):
+            ticks = tuple(int(path.read_text().split()[0]) for path in transforms)
+            if ticks in states:
+                row.update({k:int(states[ticks][k]) for k in ("pagesA","pagesB","onlyA","onlyB")})
         sun = [shot.with_suffix(".png.sun.csv") for shot in (a[n], b[n])]
         if all(path.exists() for path in sun):
             maps = []

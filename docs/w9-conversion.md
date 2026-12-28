@@ -18,7 +18,7 @@ A standalone evaluation must include those dependencies. No journal, geometry,
 material field or source image is rewritten. The converter refuses already
 migrated input and checks semantic equality of every original JSON field.
 migration.json contains original Git or LFS IDs, scene hashes before and after,
-sidecar inventories, missing frozen layers, dataset checksums, storage, timings
+sidecar inventories, local frozen layers, dataset checksums, storage, timings
 and sampling diagnostics. Dataset timings include rasterization, diagnostics,
 BC7 encoding, writing and hashing. Source processing is shared across LODs.
 
@@ -46,9 +46,14 @@ SplineGallery share the same stationary original field. Their current terrain
 snapshots and procedural cuts do not enter the conversion. Every other scene,
 including the Wave 4 test fixtures, gets a 40-byte zero-page dataset. Canyon
 has an elevation source without a registered vegetation color input.
-voxelized and voxelized_rebake lack the original frozen .voxel payloads in the
-baseline, as documented in [Wave 1](dx12-compute-wave1.md). Their descriptors
-can migrate but the absent geometry cannot be reconstructed by this process.
+voxelized and voxelized_rebake lack tracked frozen .voxel files in the
+[Wave 1 baseline](dx12-compute-wave1.md). The converter resolves the two original
+files from the primary checkout or --local-root, checking pinned SHA-256, UUID,
+format and grid. The conversion fails if these local inputs are unavailable or
+changed. The separate local-assets.tsv contains just these two verified mappings.
+Append it to the private asset map when launching a mapped runtime. Include both
+payloads at their logical paths for standalone evaluation. The ignored Untitled
+layer is unrelated to the committed descriptor and is never loaded.
 
 ## Conservative shell and comparison
 

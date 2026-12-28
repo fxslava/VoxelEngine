@@ -20,6 +20,11 @@ def settings(key):
     terrain, pose, n, flags, script = scenario(key)
     if key in ('Still','Turn'):
         pose, n = [0,544,-28,.55,30], 126
+    if key == 'Room':
+        # Reuse the repository's controlled ceiling cut, thin shutter and undo
+        # replay against the shared revision 288 snapshot.
+        from cine_validate import ROOM, chamber
+        terrain,pose,n,script='MountainCaves',ROOM,686,chamber()
     if key == 'Media':
         pose,n=[0,544,-28,.55,30],247
         # Diagnostic deltas only. Freeze simulation time separately for visuals.
@@ -57,7 +62,9 @@ def run(folder, key, profile, trace, shots, options):
                ISOLITH_ASSET_MAP=str(runtime/'assets.tsv'))
     if profile == 'Cinematic':
         env.update(ISOLITH_PRESET='9', ISOLITH_QUALITY='2')
-    if terrain == 'MountainCaves':
+    if key=='Room':
+        env['ISOLITH_PRESET']='7'
+    elif terrain == 'MountainCaves':
         env['ISOLITH_CAMERA_LIGHT']='1'
     if key == 'Turn':
         env['ISOLITH_TURN_TEST']='1'
@@ -107,6 +114,11 @@ def run(folder, key, profile, trace, shots, options):
     if rc or 'Frame limit reached' not in log or 'DX12 Compute |' not in log or any(
             x in log for x in ('[critical]','[error]','ok=false','device removed')):
         raise RuntimeError(f'Check {folder} exit {rc}')
+    if key=='Room' and shots:
+        for action in script:
+            if action['op']=='lighting' and action.get('label'):
+                if '[ModelCapture] '+action['label']+' frame ' not in log:
+                    raise ValueError(f"Missing chamber event {action['label']}")
     perf=parse_events(folder/'profile.csv.frames.csv',32)
     (folder/'times.json').write_text(json.dumps(perf,indent=2))
     if key in ('Build','Height') and ('[SculptPreview]' not in log or
@@ -123,7 +135,7 @@ if __name__=='__main__':
     ap.add_argument('output',type=Path)
     ap.add_argument('mode',choices=['off','time','full'])
     ap.add_argument('profile',choices=['Integrated','Cinematic'])
-    ap.add_argument('cases',nargs='+',choices=routes+['HeightControl','BuildControl','Clay','ClayControl','Empty','Sun','Media'])
+    ap.add_argument('cases',nargs='+',choices=routes+['HeightControl','BuildControl','Clay','ClayControl','Empty','Sun','Media','Room'])
     ap.add_argument('--shots',action='store_true')
     ap.add_argument('--set',dest='settings',nargs=2,action='append',default=[])
     a=ap.parse_args()

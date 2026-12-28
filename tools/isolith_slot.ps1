@@ -123,6 +123,10 @@ if ($Action -eq 'cleanup') {
     if ($LASTEXITCODE) {throw 'Incomplete inventory'}
     return
 }
+function Get-IsolithWorktreePaths {
+    Invoke-ProjectGit worktree list --porcelain | Where-Object { $_ -like 'worktree *' } |
+            ForEach-Object {$_.Substring(9).Replace('/','\')}
+}
 function Update-IsolithRegistry {
     [void][IO.Directory]::CreateDirectory($Root)
     $registry=Join-Path $Root 'registry.json'
@@ -134,14 +138,13 @@ function Update-IsolithRegistry {
         catch [IO.IOException] {if ($i -ge 100) {throw}; Start-Sleep -Milliseconds 50}
     }
     try {
-        $paths=@(Invoke-ProjectGit worktree list --porcelain | Where-Object { $_ -like 'worktree *' } |
-            ForEach-Object {$_.Substring(9).Replace('/','\')})
+        $paths=@(Get-IsolithWorktreePaths)
         $rows=foreach ($id in 'S01','S02','S03','S04','S05','S06') {
             $dir=Join-Path $Root $id
             $file="$dir.lease.json"
             Assert-PlainPath $file
             Assert-PlainPath $dir
-            $trees=@($paths | Where-Object { $_.StartsWith("$dir\",[StringComparison]::OrdinalIgnoreCase) })
+            $trees=@($paths | Where-Object { $_ -eq $dir -or $_.StartsWith("$dir\",[StringComparison]::OrdinalIgnoreCase) })
             $entry=if (Test-Path -LiteralPath $file) {Get-Content -Raw -LiteralPath $file | ConvertFrom-Json}
             $state=if ($entry.state -eq 'active') {'LEASED'}
                 elseif ($entry.state) {$entry.state.ToUpperInvariant()}
@@ -177,16 +180,18 @@ try {
 
 $names=if ($Slot) {$Slot.ToUpperInvariant()} else {'S01','S02','S03','S04','S05','S06'}
 if ($Action -eq 'status') {
+    $registered=@(Get-IsolithWorktreePaths)
     foreach ($id in $names) {
         $record=Join-Path $Root "$id.lease.json"
         $dir=Join-Path $Root $id
         Assert-PlainPath $record
         Assert-PlainPath $dir
+        $hasTree=$registered | Where-Object { $_ -eq $dir -or $_.StartsWith("$dir\",[StringComparison]::OrdinalIgnoreCase) }
         if (Test-Path -LiteralPath $record) {
             $data=Get-Content -LiteralPath $record -Raw | ConvertFrom-Json
             [pscustomobject]@{slot=$id;state=$data.state;owner=$data.owner;session=$data.session;branch=$data.branch;base=$data.base}
         } else {
-            [pscustomobject]@{slot=$id;state=$(if (Test-Path -LiteralPath $dir) {'unmanaged'} else {'free'})}
+            [pscustomobject]@{slot=$id;state=$(if ($hasTree -or (Test-Path -LiteralPath $dir)) {'unmanaged'} else {'free'})}
         }
     }
     return
@@ -197,12 +202,14 @@ if ($Action -eq 'acquire') {
     [void](Invoke-ProjectGit check-ref-format --branch $Branch)
     $baseId=Invoke-ProjectGit rev-parse --verify --end-of-options "$Base^{commit}"
     [void][IO.Directory]::CreateDirectory($Root)
+    $registered=@(Get-IsolithWorktreePaths)
     foreach ($id in $names) {
         $record=Join-Path $Root "$id.lease.json"
         $dir=Join-Path $Root $id
         Assert-PlainPath $record
         Assert-PlainPath $dir
         if ((Test-Path -LiteralPath $record) -or (Test-Path -LiteralPath $dir)) {continue}
+        if ($registered | Where-Object { $_ -eq $dir -or $_.StartsWith("$dir\",[StringComparison]::OrdinalIgnoreCase) }) {continue}
         $data=[ordered]@{layout=2;repository=$common;owner=$env:USERNAME;session=$Session;branch=$Branch;base=$baseId;state='active';utc=[datetime]::UtcNow}
         $guard="$Root\$id.lock"
         try {

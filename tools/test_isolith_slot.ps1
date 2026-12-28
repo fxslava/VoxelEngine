@@ -37,6 +37,17 @@ try {
     $integration="$homeDir\integration"
     & $script checkout @opts
     & $script checkout @opts -Worker example
+    & $script build @opts -Run {
+        $snapshot=Get-Content -Raw "$slots/registry.json" | ConvertFrom-Json
+        if ($snapshot.slots[0].state -ne 'BUILDING' -or $snapshot.slots[0].worktrees.Count -ne 2) {throw 'Registry build state'}
+    }
+    & $script benchmark @opts -Run {
+        $snapshot=Get-Content -Raw "$slots/registry.json" | ConvertFrom-Json
+        if ($snapshot.slots[0].state -ne 'BENCHMARKING' -or $snapshot.gpuOwner[0] -ne $session) {throw 'Registry GPU state'}
+        Confirm-Rejection { [IO.File]::Open("$slots/adapter.lock",'Open','ReadWrite','None').Dispose() } 'Open'
+    }
+    $snapshot=Get-Content -Raw "$slots/registry.json" | ConvertFrom-Json
+    if ($snapshot.slots[0].state -ne 'LEASED' -or $snapshot.gpuOwner.Count) {throw 'Registry restore'}
     foreach ($tree in @($integration,$worker)) {
         if ((Test-Path "$tree/assets") -or !(Test-Path "$tree/.gitignore")) {throw 'Expected sparse tree'}
     }

@@ -70,7 +70,7 @@ $opts=@{Slot=$slot;Session=$sid;Package=$pkg;OutputRoot="$root/live";DeltaProfil
 ./tools/vg83_suite.ps1 @opts -Experiments Combined,Control -Cases Cave,Flight -Shots
 ./tools/vg83_suite.ps1 @opts -Experiments Control,Combined -Cases CaveClay,Boundary,Smooth,Clay,Empty
 ./tools/vg83_suite.ps1 @opts -Experiments Combined,Control,Physical -Cases Flight128,Flight256
-./tools/vg83_suite.ps1 @opts -Experiments Physical -Cases Height
+./tools/vg83_suite.ps1 @opts -Experiments Physical,Focus,FocusPhysical -Cases Height
 ./tools/vg83_suite.ps1 @opts -Experiments Combined,Control -Cases Clay256,CaveFlight
 ~~~
 

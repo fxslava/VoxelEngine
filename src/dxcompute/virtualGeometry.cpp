@@ -839,7 +839,8 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
     packet.traceTick = tick_;
     packet.traceResident = stats_.resident;
     packet.traceSelected = static_cast<unsigned>(visible_.size());
-    const bool collect = packet.clipCamera || traceMasks;
+    static const bool filter = core::graphicsOption("ISOLITH_CULL",0,0,7) != 0;
+    const bool collect = packet.clipCamera || traceMasks || filter;
     unsigned i = 0;
     for (auto* pages : {&batch_, &survivors_}) {
         for (auto& p : *pages) {

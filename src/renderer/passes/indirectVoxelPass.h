@@ -28,6 +28,9 @@ namespace renderer {
         Microsoft::WRL::ComPtr<ID3D12CommandSignature> cmdSigDrawIndexedInstanced;
         compute::render::VoxelRenderManager* voxelManager = nullptr;
         ID3D12RootSignature* rootSignature = nullptr;
+#ifdef VOXEL_DX12_ONLY
+        std::shared_ptr<class PageCull> cull;
+#endif
 
     public:
         std::shared_ptr<TerrainLighting> lighting;

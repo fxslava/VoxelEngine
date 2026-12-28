@@ -37,12 +37,13 @@ def collect(folder):
         frame, tick, name = int(row["frame"]), int(row["tick"]), row["pass"]
         pixels = int(row["pixels"])
         args = commands[tick]
-        if len(args) != len(row["mask"]) or not set(row["mask"]) <= set("0123"):
+        if len(args) != len(row["mask"]) or not set(row["mask"]) <= set("012346"):
             raise ValueError(f"{folder} tick {tick}: invalid or unmatched argument mask")
         submitted = {i for i, flag in enumerate(row["mask"]) if flag in "13"}
         nonzero = {i for i, count in enumerate(args) if count}
+        visible = {i for i in nonzero if row["mask"][i] in "236"}
+        submitted.update(i for i in visible if row["mask"][i] == "6")
         actual = submitted & nonzero
-        visible = {i for i in nonzero if row["mask"][i] in "23"}
         repeated = actual & seen[frame]
         seen[frame] |= actual
 
@@ -59,6 +60,7 @@ def collect(folder):
         coverage = int(camera["terrain"]) if camera else None
         hw = counter("IA vertices")
         yield dict(frame=frame, tick=tick, name=name, pixels=pixels,
+                   gpu_compact=int(bool(set(row["mask"]) & set("46"))),
                    resident=int(row["resident"]), selected_pre_cut=int(row["selected"]),
                    argument_slots=len(args), nonempty_post_cut=len(nonzero),
                    submitted_slots=len(submitted), zero_slots=len(submitted-actual),
@@ -91,6 +93,7 @@ def summarize(folder, warmup=32):
         if row["frame"] >= warmup:
             grouped[row["name"]].append(row)
     report = dict(warmup=warmup, notes=[
+        "GPU-compacted membership is reconstructed from matching CPU bounds and GPU draw arguments. Check hardware IA deltas.",
         "Pre-cut selection includes empty pages. Submitted pages are nonzero post-cut commands.",
         "In-bounds is conservative, using jittered camera or light clip and two cells of padding. GI keeps exterior XZ columns at every height.",
         "Repeated counts previous submissions of each argument in frame order. Reuse across passes can be necessary.",

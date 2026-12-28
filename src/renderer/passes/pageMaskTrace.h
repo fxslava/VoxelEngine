@@ -7,9 +7,9 @@
 #include <string>
 
 namespace renderer {
-// Two independent bits per command. The first records ExecuteIndirect ranges
-// (including zero draws), the second models conservative page rejection.
-// Neither affects residency, vertex allocation or submission.
+// Bits 0 and 1 record CPU submission and conservative bounds respectively.
+// Bit 2 marks GPU compaction. Predict those draws from bounds and actual
+// nonzero arguments, then compare to independent hardware IA vertex counts.
 class PageMaskTrace {
     using Packet = compute::render::VoxelRenderManager;
     const Packet& packet;
@@ -65,6 +65,10 @@ public:
             }
             if (!outside) bits.at(i) |= 2;
         }
+    }
+    void compact(const Packet::Range& range) {
+        if (bits.empty()) return;
+        for (auto i=range.first; i<range.first+range.count; ++i) bits.at(i) |= 4;
     }
     void emit(const char* label, unsigned pixels) {
         if (bits.empty()) return;

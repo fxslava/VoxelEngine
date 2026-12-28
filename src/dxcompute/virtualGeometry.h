@@ -67,7 +67,7 @@ namespace dxcompute {
         Frame frames_[Frames];
         std::unique_ptr<rhi::gpuBuffer[]> vertices_;
         std::deque<RetiredMesh> retired_;
-        unsigned allocatedBudgetMB_ = 0;
+        unsigned allocatedBudgetMB_ = 0, meshLimitMB_ = 0;
         rhi::gpuBuffer pool_;
         unsigned front_ = 0, capacity_ = 0;
         uint64_t tick_ = 0, firstFrame_ = 1;
@@ -99,6 +99,7 @@ namespace dxcompute {
         unsigned stableFrames_ = 0;
         void initializeResources(rhi::graphicsDevice&);
         HRESULT tryAllocateMesh(unsigned budgetMB);
+        unsigned requestedMeshMB() const;
         void configureMesh();
         void collectRetired();
         void invalidateMesh();
@@ -121,6 +122,7 @@ namespace dxcompute {
         void refresh(const entt::registry&);
         const GeometryStats& stats() const { return stats_; }
         core::DensityArenaMetrics densityMetrics() const;
+        unsigned densityCapacity() const { return residency_.capacity(); }
         void densitySlots(std::vector<core::DensityArenaSlot>& out) const;
         // The renderer must signal this value on the device's sim fence after
         // consuming the packet, even when the draw mask hides every cascade.

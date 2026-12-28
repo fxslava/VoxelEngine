@@ -6,12 +6,26 @@
 #include "core/engineContext.h"
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 
 namespace dxcompute {
 using namespace compute::svo;
 namespace {
+    constexpr unsigned minMeshMB = 128;
+    unsigned setting(const char* name, unsigned fallback, unsigned minimum, unsigned maximum) {
+        const auto* text = std::getenv(name);
+        if (!text || !*text) return fallback;
+        const auto* end = text + std::strlen(text);
+        unsigned value = 0;
+        const auto result = std::from_chars(text, end, value);
+        if (result.ec == std::errc{} && result.ptr == end && value >= minimum && value <= maximum)
+            return value;
+        LOG_WARN("Invalid {} (expected {}..{}), using {}", name, minimum, maximum, fallback);
+        return fallback;
+    }
     Page page(PageKey k, unsigned slot = 0, bool visible = false) {
         return {pageKeyX(k), pageKeyY(k), pageKeyZ(k), pageKeyLod(k), slot, unsigned(visible)};
     }
@@ -55,17 +69,42 @@ void VirtualGeometryManager::initializeResources(rhi::graphicsDevice& dev) {
     queue_.getNativeQueue()->SetName(L"Vista streaming");
     list_.getGraphicsCommandList()->SetName(L"Density and meshing");
     DX_CHECK(gpu->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&ready_)));
-    allocate(dev, pool_, Slots * 33ull * 33 * 33 * 4, "Density with positive halo");
+    // Snapshot once. Resizing the ledger in response to every budget change
+    // would evict live pages and temporarily require two complete mesh pairs.
+    unsigned slots = Slots, meshMB = core::kMeshCacheBudgetMaxMB;
+    if (dev.integratedProfile()) {
+        auto* allocator = dev.getAllocator();
+        allocator->SetCurrentFrameIndex(0);
+        D3D12MA::Budget local{};
+        allocator->GetBudget(&local, nullptr);
+        auto available = local.BudgetBytes - std::min(local.BudgetBytes, local.UsageBytes);
+        MEMORYSTATUSEX host{};
+        host.dwLength = sizeof(host);
+        // UMA has one physical pool. Use the tighter constraint, never add
+        // either budget to the other or charge the working set twice.
+        if (GlobalMemoryStatusEx(&host)) available = std::min(available, host.ullAvailPhys);
+        const auto freeMB = available >> 20;
+        // Reserve headroom for render targets, the editor and other processes.
+        meshMB = freeMB >= 2048 ? 512 : freeMB >= 1024 ? 256 : minMeshMB;
+        if (freeMB < 2048) slots = freeMB >= 1024 ? 1024 : 768;
+        LOG_INFO("DX12 integrated geometry | local usage {} MiB budget {} MiB | available {} MiB",
+                 local.UsageBytes >> 20, local.BudgetBytes >> 20, freeMB);
+    }
+    meshLimitMB_ = setting("ISOLITH_MESH_MIB", meshMB, minMeshMB, core::kMeshCacheBudgetMaxMB);
+    slots = setting("ISOLITH_DENSITY_SLOTS", slots, 512, Slots);
+    residency_ = Residency(slots);
+    LOG_INFO("DX12 geometry limits | mesh ceiling {} MiB | density {} slots", meshLimitMB_, slots);
+    allocate(dev, pool_, slots * 33ull * 33 * 33 * 4, "Density with positive halo");
     for (auto& f : frames_) {
-        allocate(dev, f.commands, Slots * sizeof(D3D12_DRAW_ARGUMENTS), "Indirect MC draws");
+        allocate(dev, f.commands, slots * sizeof(D3D12_DRAW_ARGUMENTS), "Indirect MC draws");
         if (traceDecisions() && !f.indirectProof.create(dev.getAllocator(), f.commands.getSize(),
                 D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST))
             throw std::runtime_error("Cannot allocate indirect draw trace");
     }
     configureMesh();
-    mesh_.initialize(gpu, Slots, Batch + Refresh, capacity_);
+    mesh_.initialize(gpu, slots, Batch + Refresh, capacity_);
     LOG_INFO("DX12 geometry | {} density slots ({} bytes) | {} vertices per mesh buffer ({} bytes total)",
-             Slots, pool_.getSize(), capacity_, Frames * vertices_[0].getSize());
+             slots, pool_.getSize(), capacity_, Frames * vertices_[0].getSize());
 }
 
 void VirtualGeometryManager::collectRetired() {
@@ -120,8 +159,14 @@ HRESULT VirtualGeometryManager::tryAllocateMesh(unsigned budgetMB) {
     return S_OK;
 }
 
+unsigned VirtualGeometryManager::requestedMeshMB() const {
+    // The local cap must never be serialized back into the authored scene.
+    return std::min(source_.settings().meshCacheBudgetMB, meshLimitMB_);
+}
+
 void VirtualGeometryManager::configureMesh() {
-    const auto requested = source_.settings().meshCacheBudgetMB;
+    const auto requested = requestedMeshMB();
+    const auto minimum = device_->integratedProfile() ? minMeshMB : core::kMeshCacheBudgetMinMB;
     auto attempt = requested;
     stats_.allocationResult = S_OK;
     for (;;) {
@@ -132,9 +177,9 @@ void VirtualGeometryManager::configureMesh() {
         LOG_WARN("DX12 mesh allocation failed for {} MiB (HRESULT {:#010x})", attempt, uint32_t(result));
         stats_.allocationResult = result;
         if (vertices_) break; // The original pair is still intact.
-        if (attempt <= core::kMeshCacheBudgetMinMB)
+        if (attempt <= minimum)
             throw std::runtime_error("Out of GPU memory for minimum DX12 mesh pool");
-        attempt = std::max(core::kMeshCacheBudgetMinMB, attempt / 2);
+        attempt = std::max(minimum, attempt / 2);
     }
     // If even shrinking failed, enforce the smaller requested limit in both
     // the shader and the vertex view until the next successful allocation.
@@ -175,7 +220,7 @@ void VirtualGeometryManager::refresh(const entt::registry& registry) {
     const bool reset = a.gridX != b.gridX || a.gridY != b.gridY || a.gridZ != b.gridZ ||
                        !equal(a.worldMin, b.worldMin) || !equal(a.worldMax, b.worldMax);
     const bool retry = FAILED(stats_.allocationResult) && (reset || (tick_ && firstFrame_ > tick_));
-    const bool reconfigure = retry || stats_.requestedBudgetMB != source_.settings().meshCacheBudgetMB;
+    const bool reconfigure = retry || stats_.requestedBudgetMB != requestedMeshMB();
     if (!reset && !reconfigure && dirty.isEmpty()) return;
     if (reset) {
         if (!vista_.initialize(b)) throw std::runtime_error("Invalid editor vista");
@@ -194,10 +239,10 @@ core::DensityArenaMetrics VirtualGeometryManager::densityMetrics() const {
     if (!device_) return m;
     static_assert(core::DensityArenaMetrics::kCascades == SVO_MAX_LODS);
     m.available = true;
-    m.slotCount = Slots;
-    m.slotBytes = static_cast<unsigned>(pool_.getSize() / Slots);
+    m.slotCount = densityCapacity();
+    m.slotBytes = static_cast<unsigned>(pool_.getSize() / m.slotCount);
     m.slotsInUse = static_cast<unsigned>(residency_.pages().size());
-    m.freeSlots = Slots - m.slotsInUse;
+    m.freeSlots = m.slotCount - m.slotsInUse;
     m.liveCascades = SVO_MAX_LODS;
     const auto& w = packet.world;
     for (unsigned lod = 0; lod < SVO_MAX_LODS; ++lod) {
@@ -220,7 +265,7 @@ core::DensityArenaMetrics VirtualGeometryManager::densityMetrics() const {
 }
 
 void VirtualGeometryManager::densitySlots(std::vector<core::DensityArenaSlot>& out) const {
-    out.assign(Slots, core::DensityArenaSlot{});
+    out.assign(densityCapacity(), core::DensityArenaSlot{});
     const auto& w = packet.world;
     for (const auto& [key, entry] : residency_.pages()) {
         auto& slot = out[entry.slot];
@@ -254,7 +299,7 @@ void VirtualGeometryManager::refineCoverage(DirectX::XMFLOAT3 eye) {
     const auto occupied = [&](Key k){ return source_.occupied(page(k)); };
     if (AdaptiveResidency::enabled()) {
         const auto& gpu = stats_.gpu;
-        const AdaptiveResidency::Load load{unsigned(residency_.pages().size()),Slots,
+        const AdaptiveResidency::Load load{unsigned(residency_.pages().size()),densityCapacity(),
             gpu.requiredVertices,capacity_,plan_.stats().bound == MatchBound::Supply, gpu.minimumLod != 0};
         adaptive_.update(load);
         if (minimumLod_ && adaptive_.recoverFloor()) --minimumLod_;
@@ -286,7 +331,7 @@ void VirtualGeometryManager::refineCoverage(DirectX::XMFLOAT3 eye) {
         stats_.splits = adaptive_.decision().split;
     } else {
         stats_.splits = refineVista(roots_, packet.observations(), w.gridX,w.gridY,w.gridZ,
-                                    Slots, occupied, wanted_);
+                                    densityCapacity(), occupied, wanted_);
     }
     stats_.demands.fill(0);
     for (const auto& c : wanted_) ++stats_.demands[pageKeyLod(c.key)];
@@ -493,7 +538,7 @@ void VirtualGeometryManager::flipTables() {
     stats_.uncovered = missing;
     tracePage("coverage",{},stats_.requested,missing);
     if (traceDecisions()) {
-        tracePage("decision", {}, Slots, tick_);
+        tracePage("decision", {}, densityCapacity(), tick_);
         // The vertex count belongs to a completed submission. Tag it with
         // the producing tick so it is never charged to the current draw.
         tracePage("vertices", {}, capacity_, stats_.gpu.emittedVertices);
@@ -509,7 +554,7 @@ void VirtualGeometryManager::flipTables() {
         const auto t = edits_ ? edits_->terrain().stats() : TerrainStats{};
         LOG_INFO("[Adaptive] DX12 {} enabled {} density {}/{} mesh {}/{} terrainRAM {} pending {} "
                  "staged {}/{} floor {} bias {:.3f} target {:.3f} splits {} held {} limited {} rejectedPx {:.3f}",
-                 tick_,AdaptiveResidency::enabled(),stats_.resident,Slots,stats_.gpu.requiredVertices,
+                 tick_,AdaptiveResidency::enabled(),stats_.resident,densityCapacity(),stats_.gpu.requiredVertices,
                  capacity_,t.ramBytes,t.queueDepth,source_.terrainStagedBytes(),Density::TerrainStageLimit,
                  minimumLod_,adaptive_.bias(),adaptive_.target(),stats_.splits,d.retained,d.limited,d.maxRejectedPixels);
         const auto& counts = stats_.visible;
@@ -683,6 +728,10 @@ void VirtualGeometryManager::inspect(unsigned index, uint64_t frame) {
     }
     if (invalid)
         throw std::runtime_error("Mesh compaction range invariant failed");
+    // Emit the completed frame, including the last two shutdown readbacks,
+    // without enabling the much larger per-page indirect argument trace.
+    tracePage("meshUsage", {s.minimumLod, int(s.emittedVertices), int(s.requiredVertices),
+                           int(s.uncoveredPages)}, f.capacity, frame);
     if (traceDecisions() && !f.bindings.empty()) {
         tracePage("gpuTick",{},unsigned(f.bindings.size()),frame);
         auto* readback=frames_[index].indirectProof.getNative();

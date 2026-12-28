@@ -38,6 +38,7 @@ public:
         uint64_t fills = 0, evictions = 0, requests = 0, temperatureUpdates = 0, refreshes = 0;
     };
 
+    unsigned capacity() const { return limit_; }
     const Table& pages() const { return current_; }
     const Counters& counters(unsigned lod) const { return counters_[lod]; }
     const auto& refreshes() const { return refresh_; }

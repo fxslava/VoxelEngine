@@ -1,7 +1,7 @@
 """Single-scene native DX12 residency from ISOLITH_PAGE_TRACE=events.csv.
 
 Use ISOLITH_DECISIONS=1 for completed jobs, nonempty indirect draws and
-actual vertex occupancy. Coverage counts are CPU decisions, not pixels.
+stock vertex occupancy. New meshUsage events work without full decisions. Coverage counts are CPU decisions, not pixels.
 GPU rows use the submitting tick, including readbacks after the last Present.
 """
 import argparse
@@ -20,7 +20,7 @@ def read_trace(path):
         for line in stream:
             _, event, fields = line.rstrip().split(b",", 2)
             if event not in (b"add", b"evict", b"coverage", b"decision", b"vertices",
-                             b"vertexTick", b"gpuTick", b"completeAdd", b"completeRefresh", b"gpuDraw"):
+                             b"vertexTick", b"meshUsage", b"gpuTick", b"completeAdd", b"completeRefresh", b"gpuDraw"):
                 continue
             lod, x, y, z, slot, value = map(int, fields.split(b","))
             key = lod, x, y, z
@@ -45,8 +45,10 @@ def read_trace(path):
             elif event == b"vertices":
                 emitted, capacity = value, slot
             elif event == b"vertexTick":
-                if value:
+                if value and "required" not in rows[value-1]:
                     rows[value-1].update(emitted=emitted, capacity=capacity)
+            elif event == b"meshUsage":
+                rows[value-1].update(emitted=x, required=y, capacity=slot, mesh_cut=lod, rejected=z)
             elif event == b"gpuTick":
                 gpu = rows[value-1]
                 gpu.update(jobs=0, regenerated=0, draws=0)

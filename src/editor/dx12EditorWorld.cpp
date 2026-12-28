@@ -153,7 +153,7 @@ namespace editor {
             const auto& s = geometry->stats();
             core::VoxelStreamingStatus result;
             result.residentChunks = result.pagesInUse = s.resident;
-            result.maxPages = dxcompute::Residency::Slots;
+            result.maxPages = geometry->densityCapacity();
             result.desiredChunks = s.requested;
             result.pendingLoads = s.uncovered + s.fallback;
             return result;
@@ -234,10 +234,11 @@ namespace editor {
         }
         const auto metrics = geometry->densityMetrics();
         LOG_INFO("[DX12] {} | mean {:.2f} ms peak {:.2f} ms | working set {} MiB private {} MiB "
-                 "DXGI local {} MiB nonlocal {} MiB | fills {} evictions {} broken chains {}",
+                 "DXGI local {} MiB nonlocal {} MiB | fills {} evictions {} broken chains {} "
+                 "| local budget {} MiB nonlocal budget {} MiB",
                  s.frame, wallMs / s.frame, peakMs, memory.WorkingSetSize >> 20, memory.PrivateUsage >> 20,
                  local.CurrentUsage >> 20, nonlocal.CurrentUsage >> 20, metrics.acquires,
-                 metrics.evictions, metrics.brokenMipChains);
+                 metrics.evictions, metrics.brokenMipChains, local.Budget >> 20, nonlocal.Budget >> 20);
     }
 
     void Dx12EditorWorld::finish() {

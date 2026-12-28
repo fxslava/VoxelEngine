@@ -4,6 +4,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <vector>
+#include <stdexcept>
 
 namespace dxcompute {
 
@@ -15,6 +16,20 @@ struct MeshStats {
     unsigned deferredPages, deferredVisiblePages, minimumLod, uncoveredPages;
 };
 static_assert(sizeof(MeshStats) == 48);
+
+// One timestamp at each executed stage boundary. Missing dispatches have
+// no row, as opposed to a measured zero-duration dispatch.
+struct MeshTimestamps {
+    static constexpr unsigned Limit = 16;
+    ID3D12QueryHeap* heap = nullptr;
+    unsigned base = 0, used = 0;
+    const char* names[Limit]{};
+    void mark(ID3D12GraphicsCommandList* list, const char* name) {
+        if (used == Limit) throw std::logic_error("Geometry timestamp overflow");
+        list->EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, base + used);
+        names[used++] = name;
+    }
+};
 
 class Mesh {
 public:
@@ -33,7 +48,9 @@ public:
                 const std::vector<Page>& survivors, unsigned frameIndex,
                 ID3D12Resource* density, ID3D12Resource* vertices,
                 ID3D12Resource* commands, ID3D12Resource* prevVertices,
-                bool verticesUnchanged = false);
+                bool verticesUnchanged = false, MeshTimestamps* timings = nullptr);
+    ID3D12Resource* currentSlices() const { return slices_[active_].Get(); }
+    uint64_t scratchBytes() const { return scratch_->GetDesc().Width; }
 
     // Diagnostic only. Read a completed frame slot before recording its next use.
     MeshStats stats(unsigned frameIndex) const;

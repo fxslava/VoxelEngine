@@ -3,6 +3,7 @@
 #include "compute/svo/adaptiveResidency.h"
 #include "dxcompute/density.h"
 #include "dxcompute/mesh.h"
+#include "dxcompute/geometryTrace.h"
 #include "dxcompute/renderPacket.h"
 #include "dxcompute/residency.h"
 #include "rhi/device/graphicsDevice.h"
@@ -47,7 +48,8 @@ namespace dxcompute {
                 uint64_t revision;
                 bool refresh;
             };
-            std::vector<Binding> bindings;
+            std::vector<Binding> bindings, waiting;
+            GeometryTrace::Slot trace;
             size_t incoming = 0;
             rhi::gpuBuffer indirectProof;
             uint64_t acknowledge = 0;
@@ -91,6 +93,7 @@ namespace dxcompute {
         };
         std::vector<Submitted> submitted_;
         Mesh mesh_;
+        std::unique_ptr<GeometryTrace> trace_;
         rhi::d3d12CommandList list_;
         rhi::d3d12CommandQueue queue_;
         Microsoft::WRL::ComPtr<ID3D12Fence> ready_;

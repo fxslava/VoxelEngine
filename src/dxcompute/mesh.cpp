@@ -115,7 +115,7 @@ void Mesh::record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batc
                   const std::vector<Page>& survivors, unsigned frameIndex,
                   ID3D12Resource* density, ID3D12Resource* vertices,
                   ID3D12Resource* commands, ID3D12Resource* prevVertices,
-                bool verticesUnchanged) {
+                bool verticesUnchanged, MeshTimestamps* timings) {
     const auto count = batch.size() + survivors.size();
     if (count > slots_ || batch.size() > batchLimit_ || frameIndex >= Frames ||
         prevVertices == vertices || (verticesUnchanged && !batch.empty()))
@@ -146,6 +146,12 @@ void Mesh::record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batc
     const auto dispatch = [&](Pass pass, unsigned x, unsigned y) {
         list->SetPipelineState(pipelines_[pass].Get());
         list->Dispatch(x, y, 1);
+        if (timings) {
+            static constexpr const char* labels[NumPasses] = {
+                "classify", "scan", "allocation", "fallback_caps", "compaction",
+                "emission", "copy_survivors", "count_caps", "emit_caps"};
+            timings->mark(list, labels[pass]);
+        }
     };
     const auto hasMask = [](const Page& page) { return (page.visible & 1u) && (page.visible & 126u); };
     const bool caps = std::any_of(batch.begin(), batch.end(), hasMask) ||

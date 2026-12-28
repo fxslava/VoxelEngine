@@ -110,9 +110,12 @@ void VirtualGeometryManager::initializeResources(rhi::graphicsDevice& dev) {
     residency_ = Residency(slots);
     LOG_INFO("DX12 geometry limits | mesh ceiling {} MiB | density {} slots", meshLimitMB_, slots);
     allocate(dev, pool_, slots * 33ull * 33 * 33 * 4, "Density with positive halo");
+    if (const char* path = std::getenv("ISOLITH_VG_TRACE"); path && *path)
+        trace_ = std::make_unique<GeometryTrace>(path, gpu, queue_.getNativeQueue(), Frames, slots);
     for (auto& f : frames_) {
+        if (trace_) trace_->allocate(f.trace, dev.getAllocator());
         allocate(dev, f.commands, slots * sizeof(D3D12_DRAW_ARGUMENTS), "Indirect MC draws");
-        if (traceDecisions() && !f.indirectProof.create(dev.getAllocator(), f.commands.getSize(),
+        if ((trace_ || traceDecisions()) && !f.indirectProof.create(dev.getAllocator(), f.commands.getSize(),
                 D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST))
             throw std::runtime_error("Cannot allocate indirect draw trace");
     }
@@ -684,11 +687,19 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
     list_.transitionBarrier(&f.commands,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     auto& vertices = vertices_[front_];
     list_.transitionBarrier(&vertices,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (trace_) trace_->begin(f.trace, front_, queue_.getNativeQueue(), cmd, reuse);
     source_.record(cmd, batch_, front_, pool_.getNative());
+    if (trace_) f.trace.times.mark(cmd, "density");
     mesh_.record(cmd,batch_,survivors_,front_,pool_.getNative(),vertices.getNative(),
-                 f.commands.getNative(),vertices_[1-front_].getNative(),reuse);
+                 f.commands.getNative(),vertices_[1-front_].getNative(),reuse,trace_ ? &f.trace.times : nullptr);
     list_.transitionBarrier(&vertices,D3D12_RESOURCE_STATE_COMMON);
-    if (traceDecisions()) {
+    if (trace_) {
+        trace_->resolve(f.trace, cmd, mesh_.currentSlices());
+        f.waiting.clear();
+        for (const auto& [key, e] : residency_.pages())
+            if (!e.ready) f.waiting.push_back({key,e.slot,e.revision,false});
+    }
+    if (trace_ || traceDecisions()) {
         f.bindings.clear();
         f.incoming = batch_.size();
         for (const auto& job : submitted_) {
@@ -770,6 +781,7 @@ void VirtualGeometryManager::inspect(unsigned index, uint64_t frame) {
     // without enabling the much larger per-page indirect argument trace.
     tracePage("meshUsage", {s.minimumLod, int(s.emittedVertices), int(s.requiredVertices),
                            int(s.uncoveredPages)}, f.capacity, frame);
+    if (trace_) trace_->retire(frames_[index], frame, index, s, mesh_.scratchBytes());
     if (traceDecisions() && !f.bindings.empty()) {
         tracePage("gpuTick",{},unsigned(f.bindings.size()),frame);
         auto* readback=frames_[index].indirectProof.getNative();

@@ -10,7 +10,8 @@ float2 bladeFootprint(float2 shift,uint ordinal,uint seed) {
                          distributionRandom(seed,0x56abc5a1u))-.5f;
     float2 p=2.f*frac(shift+float(ordinal)*float2(.75487767f,.56984029f)+.08f*jitter)-1.f;
     float2 disk=p*sqrt(1.f-.5f*p.yx*p.yx);
-    return disk*patchRadius;
+    // Leave room for half-precision rounding at the outer edge.
+    return disk*(patchRadius*.999f);
 }
 
 // The root is horizontal in world space. Only the local ribbon rotates with

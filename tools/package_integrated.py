@@ -22,7 +22,7 @@ def assemble(stage):
     for binary in full.glob("*.exe"):
         check(not re.search(rb"(nvcuda|cudart|nvrtc|nvptxcompiler)[a-z0-9_]*\.dll\x00",
                             binary.read_bytes(), re.I), binary)
-    for name in ("cinematic-controls.md", "integrated-gpu.md"):
+    for name in ("cinematic-controls.md", "integrated-gpu.md", "wave821.md"):
         copy(repo/"docs"/name, full/name)
     copy(repo/"tools/JoltPhysics-LICENSE.txt", full/"JoltPhysics-LICENSE.txt")
     for key, digest in read(repo/"tools/distribution-assets.json").items():
@@ -40,6 +40,15 @@ def assemble(stage):
                         "set ISOLITH_CAMERA_LIGHT=1"]
         command(full/name, options + [
             f"EditorApp.exe --scene assets/scenes/{scene}.scene{camera} %* --backend dx12"])
+        command(stage/name, [f'call "DX12\\{name}" %*'])
+    for name,options in {
+        "ReviewCanyon.cmd": ["set ISOLITH_QUALITY=2", "set ISOLITH_SHADOW_PLANE=1",
+                             "echo High-quality PCF review. Expect slower rendering."],
+        "CloseModeling.cmd": ["set ISOLITH_QUALITY=", "set ISOLITH_PROFILE=integrated",
+                              "set ISOLITH_SHADOW_NEAR_M=60",
+                              "echo Close modeling. First cascade limited to 60 metres."]
+    }.items():
+        command(full/name, options+['call LaunchCanyon.cmd %*'])
         command(stage/name, [f'call "DX12\\{name}" %*'])
     check(not list(full.rglob("*.ptx")), "Unexpected CUDA kernels")
     write(full/"config/build.json", dict(commit=build["revision"], cuda=False, release=True,

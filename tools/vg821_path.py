@@ -221,6 +221,13 @@ def export(p,out,key):
     (out/(key+'.json')).write_text(json.dumps({k:v for k,v in data.items() if k!='nodes'}))
     data['pages']=page_index(p)
     data['decisions']=requests(p,data)
+    latency=out.parent/'detail'/key.split('-')[0]/'latency-events.csv'
+    if latency.exists():
+        data['inputs']=[[int(r['input_frame']),int(r['draw_frame']),'L0/'+r['center'].replace(',','/'),
+                         int(r['revision']),int(r['cover_revision']),r['match'],r['draw_delay_frames'],
+                         r['input_to_preview_ms'],r['preview_to_plan_ms'],r['input_to_terrain_ms'],
+                         r.get('input_to_pixel_ms','')] for r in rows(latency)
+                        if r['case']==p.name and r['draw_frame']]
     with (out/(key+'.js')).open('w') as stream:
         stream.write('register('+json.dumps(key)+',')
         json.dump(data,stream,separators=(',',':'))

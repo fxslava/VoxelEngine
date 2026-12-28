@@ -118,7 +118,7 @@ def audit(path):
     # Unfiltered visibility was fully lit over these fixed rectangles
     # on the original runs. Preserve the same area for the comparisons.
     slope = {"canyon": (480,1080,220,580), "mountain": (100,900,520,680),
-             "far": (700,1060,350,595)}.get(path.name)
+             "far": (700,1060,350,595)}.get(path.name.split('-')[0])
     if slope and vis.shape == (720, 1280):
         x0,x1,y0,y1 = slope
         roi = np.s_[y0:y1, x0:x1]
@@ -162,7 +162,9 @@ def main():
                 continue
             values, images = audit(case)
             stats[f"{folder}/{case.name}"] = values
-            frames.setdefault(case.name, {})[folder] = {k:v.relative_to(root).as_posix() for k,v in images.items()}
+            route=case.name.removesuffix('-near')
+            variant='shadow-near 60 m' if route!=case.name else folder
+            frames.setdefault(route, {})[variant] = {k:v.relative_to(root).as_posix() for k,v in images.items()}
     if not frames:
         parser.error("No shadow cases found")
     (root/"shadow-metrics.json").write_text(json.dumps(stats, indent=2, allow_nan=False))

@@ -29,14 +29,14 @@ function register(key,d){cache[key]=d;show()}
 function load(){
  const k=$('route').value;
  for(let key of Object.keys(cache))if(!key.endsWith('-'+k))delete cache[key];
- for(let side of ['before','after']){
+ for(let side of ['before','after','final']){
   const name=side+'-'+k;if(!catalog.includes(name)||cache[name])continue;
   const s=document.createElement('script');s.src='paths/'+name+'.js';document.body.append(s);
  }
  show()
 }
 function show(){
- const route=$('route').value,entries=['before','after'].map(b=>b+'-'+route).filter(k=>cache[k]);
+ const route=$('route').value,entries=['before','after','final'].map(b=>b+'-'+route).filter(k=>cache[k]);
  $('charts').innerHTML='';$('tables').innerHTML='';if(!entries.length)return;
  const d=cache[entries[0]],f=Math.max(0,Math.min(+$('start').value,Math.max(...Object.keys(d.samples))-1)),last=f+(+$('spanF').value)-1;
  $('seek').max=Math.max(...Object.keys(d.samples))-1;$('seek').value=$('start').value=f;
@@ -109,6 +109,10 @@ function chart(key,f,last,base,width){
  };c.onmouseleave=()=>tip.hidden=true;
  if(active)el.insertAdjacentHTML('beforeend','<details open><summary>'+hist.length+' matching ranges</summary><div style="max-height:200px;overflow:auto">'+table(['Page','Frames','Rev','Slot','Role','Draw','Body','Offset','Pool'],hist)+'</div></details>');
  if(active)el.insertAdjacentHTML('beforeend','<details open><summary>'+plans.length+' Vista decisions</summary><div style="max-height:200px;overflow:auto">'+table(['Page','Frame','Queue','Rank','Epoch','Priority','Target','Effective','Grant','Focus','Revision','Owner'],plans)+'</div></details>');
+ if(active&&d.inputs){
+  const selected=d.inputs.filter(r=>r[0]<=last&&r[1]>=f&&(!filter||r[2].startsWith(filter))&&(rev===''||+rev===r[3]||+rev===r[4]));
+  if(selected.length)el.insertAdjacentHTML('beforeend','<details open><summary>Inputs spanning these frames · shared center page</summary><div style="max-height:200px;overflow:auto">'+table(['Input','Draw','Center','Revision','Drawn','Match','Frames','Preview ms','To plan ms','Terrain ms','Center pixel ms'],selected)+'</div></details>')
+ }
  let lines=Object.entries(cost).sort((a,b)=>b[1][1]-a[1][1]||b[1][0]-a[1][0]).slice(0,12).map(([k,[total,cp,n]])=>[short(k),n,ms(total),ms(cp)]);
  $('tables').insertAdjacentHTML('beforeend','<section><h2>'+key+' · ranked time</h2>'+table(['Selected frames','Count','Total ms','Critical ms'],lines)+'<h2>Simulated · entire route</h2>'+table(['Half cost','Elapsed reduction'],Object.entries(d.sim).sort((a,b)=>b[1]-a[1]).map(([k,v])=>[short(k),v+'%']))+'<small>Observed '+ms(d.issues.observed_us)+' ms · causal replay '+ms(d.issues.causal_replay_us)+' ms</small></section>')
 }

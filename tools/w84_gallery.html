@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ISOLITH · Frame comparison</title>
+<style>
+*{box-sizing:border-box}html{color-scheme:dark;--ink:#eef3f6;--low:#a3b2bd;--line:#33424a;--blue:#8eddf0;--mint:#ace3c4;--hot:#ff9a8d}
+body{margin:0 auto;padding:32px 3vw 80px;max-width:1536px;background:#0c1419;color:var(--ink);font:15px/1.53 "Segoe UI",sans-serif;font-variant-numeric:tabular-nums}
+header,.row,.mode{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between;font-size:12px;color:var(--mint);letter-spacing:.13em;font-weight:650}
+h1,h2{font-weight:550;letter-spacing:-.03em;line-height:1.13}h1{font-size:clamp(34px,4vw,56px);margin:18px 0 24px}h2{font-size:24px;margin-top:32px}
+a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}p,small,label,summary{color:var(--low)}p{max-width:97ch}
+button,select{font:inherit;border:1px solid var(--line);border-radius:7px;background:#16232b;padding:7px 13px;color:var(--ink);cursor:pointer}
+button[aria-pressed=true],button:hover:not(:disabled),button:focus-visible{background:#264b50;border-color:var(--mint)}button:disabled{opacity:.42;cursor:default}
+select{display:block;color:white;max-width:100%;margin-top:4px}label{min-width:0}nav.row{align-items:flex-end;margin-bottom:12px}
+#group{width:100%}.grow{flex:1 1 270px}#status{color:#ffcb8d;padding:4px 0}
+#viewer{position:relative;overflow:hidden;background:#101820;border:1px solid var(--line);border-radius:9px;user-select:none;touch-action:pan-y;--split:50%}
+#viewer img{display:block;position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#viewer img[hidden],[hidden]{display:none!important}
+#viewer.split{cursor:ew-resize}#lhs{clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+#rule{position:absolute;top:0;bottom:0;left:var(--split);width:2px;background:#fff;box-shadow:0 0 3px #000;pointer-events:none}
+#rule:after{content:"↔";position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);background:#fff;color:#15232b;width:33px;text-align:center;line-height:33px;border-radius:50%;font-weight:700}
+.badge{position:absolute;top:14px;padding:4px 11px;background:#0c1419dd;border:1px solid #ffffff44;border-radius:6px;color:white;font-size:13px}
+#aname{left:16px}#bname{right:16px}.mode{padding:10px 0;gap:6px}.mode button{font-size:14px}
+input[type=range]{accent-color:var(--mint);min-width:90px;flex:1}.info{margin-left:auto;color:var(--low)}
+#legend{min-height:25px;padding:4px 0;font-size:14px;color:var(--low)}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:8px;overflow:hidden;margin-top:15px}
+.stats div{background:#15222a;padding:14px 15px}.stats b{display:block;font-size:21px;font-weight:550;margin:3px 0 5px}
+.stats span{font-size:13px;color:var(--low)}.lost{color:#ff647d}.gained{color:#54def6}.z{color:#e6bc61}
+.scroll{overflow:auto}table{border-collapse:collapse;white-space:nowrap;width:100%;text-align:right;font-size:14px}th,td{padding:9px;border-bottom:1px solid var(--line)}
+th{font-size:12px;color:var(--low);font-weight:550}td:first-child,th:first-child{text-align:left}
+tbody tr[data-index]{cursor:pointer}tbody tr[data-index]:hover,tbody tr[data-selected=true]{background:#1b333b}td button{padding:3px 8px;color:var(--blue)}
+details{margin-top:26px}summary{cursor:pointer}#viewer:fullscreen{border:0;display:grid;place-items:center}#viewer:fullscreen img{object-fit:contain}
+</style>
+<header><span>ISOLITH &nbsp; / &nbsp; WAVE 08.04 &nbsp; / &nbsp; DX12</span><span><a href="gallery.csv">METRICS CSV</a> &nbsp; <a href="gallery.json">JSON</a></span></header>
+<h1>Frame comparison</h1>
+<nav class="row">
+<label class="grow">Run pair and case<select id="group"></select></label>
+<label>Captured frame<select id="frame"></select></label>
+<button id="back" aria-label="Previous frame">←</button><button id="next" aria-label="Next frame">→</button><button id="play">Play sequence</button>
+</nav>
+<div id="status" role="status"></div>
+<div class="mode">
+<button data-mode="wipe">Wipe</button><button data-mode="a">A</button><button data-mode="b">B</button>
+<button data-mode="diff">RGB difference</button><button data-mode="depth">Depth mask</button><button data-mode="residual">Temporal residual</button>
+<span class="info" id="resolution"></span><button id="expand">Full screen</button>
+</div>
+<div id="viewer">
+<img id="base" alt="Selected frame or comparison map" draggable="false">
+<img id="lhs" alt="Reference frame" draggable="false"><div id="rule"></div>
+<a id="aname" class="badge" target="_blank" rel="noopener"></a><a id="bname" class="badge" target="_blank" rel="noopener"></a>
+</div>
+<div class="row" id="adjust"><label for="slider" id="scale"></label><input id="slider" type="range"><output id="value"></output></div>
+<div id="legend"></div>
+<section class="stats" id="stats"></section>
+<h2>Captured sequence</h2>
+<div class="scroll"><table>
+<thead><tr><th>Frame</th><th>RGB Δ pixels</th><th>Mean RGB Δ</th><th>Peak RGB Δ</th><th>D32 Δ pixels</th><th>Lost</th><th>Gained</th><th>Motion A</th><th>Motion B</th><th>Residual</th></tr></thead>
+<tbody id="sequence"></tbody></table></div>
+<h2>Coverage by run</h2>
+<div class="scroll"><table>
+<thead><tr><th>Run pair / case</th><th>Frames</th><th>RGB exact</th><th>D32 exact</th><th>Coverage A</th><th>Coverage B</th><th>Lost</th><th>Gained</th><th>Unmatched</th></tr></thead>
+<tbody id="summary"></tbody></table></div>
+<details open><summary>Reading the evidence</summary>
+<p>Frames match by case and numeric capture ID. The viewer checks available camera arguments, selected profile settings and local actions.json files. Matching inputs do not guarantee identical streamed page histories, sculpt revisions, sunlight or elapsed-time exposure. Inspect the corresponding run receipts before assigning a difference to a rendering change.</p>
+<p>The RGB statistic is mean absolute 8-bit channel error, with a separate count of pixels that differ on any channel. Wipe A is on the left. The gain control brightens absolute difference maps and clips values above white. Source PNG links open unmodified captures.</p>
+<p>D32 exact requires identical bits for all depth samples. Coverage counts all non-clear samples below 1. Red marks pixels covered only in A. Cyan marks those only in B. Gold marks changed depth where both are covered. Coverage percentages pool all paired depth pixels. A disagreement can be an intentional edit or a difference in publication timing. Coverage alone cannot identify a hole.</p>
+<p>Motion is mean absolute RGB change since the preceding matched capture. Temporal residual is the mean absolute difference between the two <em>signed</em> changes. A pan common to both runs can have high motion and zero residual. The display clips at 255 before amplification, and the metric retains the full 0–510 range. This comparison samples capture intervals without motion compensation. A dash means no valid measurement.</p></details>
+<script>
+const groups=/*DATA*/;
+const el=id=>document.getElementById(id), buttons=Array.from(document.querySelectorAll('[data-mode]'));
+let group, row, mode='wipe', gain=8, split=50, timer=null;
+const number=n=>n==null?'—':n.toLocaleString('en-US'), fixed=n=>n==null?'—':n.toFixed(3);
+const percent=(n,d)=>!d||n==null?'—':(100*n/d).toFixed(3)+'%';
+const title=g=>g.left+' → '+g.right+'  /  '+g.case;
+function makeRow(body,label,values,click,selected){
+ const tr=body.insertRow(),cell=tr.insertCell();
+ if(click){const b=document.createElement('button');b.textContent=label;cell.append(b);tr.onclick=click;tr.dataset.index=body.rows.length-1}
+ else cell.textContent=label;
+ tr.dataset.selected=selected;
+ values.forEach(v=>tr.insertCell().textContent=v)
+}
+function updateSummary(){
+ const body=el('summary');body.replaceChildren();
+ groups.forEach((g,i)=>{
+  const depth=g.rows.filter(d=>d.depth),sum=k=>depth.reduce((s,d)=>s+d[k],0),p=sum('pixels');
+  const label=title(g)+(g.warning?' ⚠':'');
+  makeRow(body,label,[g.rows.length,g.rows.filter(d=>!d.rgbDifferent).length+'/'+g.rows.length,
+    depth.length?depth.filter(d=>!d.depthDifferent).length+'/'+depth.length:'—',
+    percent(sum('coveredA'),p),percent(sum('coveredB'),p),p?number(sum('lost')):'—',p?number(sum('gained')):'—',g.missing.length],
+    g.rows.length?()=>{choose(i);el('group').scrollIntoView({block:'center'})}:null,g===group)
+ })
+}
+function stop(){clearInterval(timer);timer=null;el('play').textContent='Play sequence'}
+function choose(i){
+ stop();group=groups[i];el('group').value=i;el('frame').replaceChildren();
+ group.rows.forEach((d,j)=>el('frame').add(new Option(d.frame,j)));
+ el('status').textContent=[group.warning,...group.missing.map(m=>'Frame '+m.frame+' · missing or incompatible · '+m.absent)].filter(Boolean).join('   /   ');
+ el('play').disabled=group.rows.length<2;updateSummary();show(0)
+}
+function show(index){
+ const rows=group.rows, j=(index+rows.length)%rows.length;
+ el('frame').value=j;row=rows[j];el('resolution').textContent=row.width+' × '+row.height;
+ const body=el('sequence');body.replaceChildren();
+ rows.forEach((r,i)=>makeRow(body,'#'+r.frame,[number(r.rgbDifferent),fixed(r.mean),r.max,number(r.depthDifferent),number(r.lost),number(r.gained),
+   fixed(r.changeA),fixed(r.changeB),fixed(r.temporal)],()=>{stop();show(i);el('viewer').scrollIntoView({block:'center'})},i===j));
+ const stats=el('stats');stats.replaceChildren();
+ function metric(label,value,context){
+   const card=document.createElement('div'),b=document.createElement('b'),s=document.createElement('span');
+   card.append(label,b,s);b.textContent=value;s.textContent=context;stats.append(card)
+ }
+ metric('RGB changed',percent(row.rgbDifferent,row.pixels),number(row.rgbDifferent)+' pixels');
+ metric('Mean RGB Δ',fixed(row.mean),'Peak '+row.max+' / 255');
+ metric('D32 changed',percent(row.depthDifferent,row.pixels),number(row.depthDifferent)+' pixels');
+ metric('Coverage A → B',percent(row.coveredA,row.pixels)+' → '+percent(row.coveredB,row.pixels),number(row.lost)+' lost · '+number(row.gained)+' gained');
+ metric('Peak |Δz|',row.peakVisibleZ==null?'—':row.peakVisibleZ.toExponential(3),number(row.changedVisible)+' changed in overlap');
+ metric('Temporal residual',fixed(row.temporal),row.previous==null?'No prior pair':'Frame '+row.previous+' → '+row.frame);
+ el('viewer').style.aspectRatio=row.width+' / '+row.height;
+ el('aname').textContent='A · '+group.left;el('bname').textContent='B · '+group.right;
+ el('aname').href=row.a;el('bname').href=row.b;
+ if(!row[mode]&&mode!=='wipe')mode='wipe';
+ display()
+}
+function adjust(){
+ el('viewer').style.setProperty('--split',split+'%');
+ el('base').style.filter=mode==='diff'||mode==='residual'?'brightness('+gain+')':'none';
+ el('slider').value=mode==='wipe'?split:gain;
+ el('value').textContent=mode==='wipe'?split+'%':gain+'×'
+}
+function display(){
+ const wipe=mode==='wipe',scaled=mode==='diff'||mode==='residual';
+ buttons.forEach(b=>{b.disabled=b.dataset.mode!=='wipe'&&!row[b.dataset.mode];b.setAttribute('aria-pressed',mode===b.dataset.mode)});
+ el('viewer').classList.toggle('split',wipe);el('base').src=wipe?row.b:row[mode];el('lhs').src=row.a;
+ el('lhs').hidden=el('rule').hidden=!wipe;
+ el('aname').hidden=!wipe&&mode!=='a';el('bname').hidden=!wipe&&mode!=='b';
+ el('adjust').hidden=!wipe&&!scaled;
+ el('scale').textContent=wipe?'Split':'Gain';el('slider').min=wipe?0:1;el('slider').max=wipe?100:64;
+ el('legend').innerHTML=mode==='depth'?'<span class="lost">● Lost coverage</span> &nbsp; <span class="gained">● Gained coverage</span> &nbsp; <span class="z">● Shared surface, changed Z</span> &nbsp; Dark pixels match':
+  wipe?'Drag across the frame to move the split. Use ← and → to step through captures.':
+  mode==='diff'?'Absolute RGB difference. Black pixels match.':mode==='residual'?'Difference in signed RGB changes since frame '+row.previous+'.':'Select the frame label to inspect the full-size PNG.';
+ adjust()
+}
+groups.forEach((g,i)=>{const opt=new Option(title(g),i);opt.disabled=!g.rows.length;el('group').add(opt)});
+el('group').onchange=e=>choose(+e.target.value);
+el('frame').onchange=e=>{stop();show(+e.target.value)};
+buttons.forEach(b=>b.onclick=()=>{mode=b.dataset.mode;display()});
+el('slider').oninput=e=>{if(mode==='wipe')split=+e.target.value;else gain=+e.target.value;adjust()};
+function move(e){
+ const v=el('viewer'),r=v.getBoundingClientRect();
+ split=Math.max(0,Math.min(100,Math.round((e.clientX-r.left)*100/r.width)));adjust()
+}
+el('viewer').onpointerdown=e=>{if(mode==='wipe'&&e.target.tagName!=='A'){el('viewer').setPointerCapture(e.pointerId);move(e)}};
+el('viewer').onpointermove=e=>{if(mode==='wipe'&&el('viewer').hasPointerCapture(e.pointerId))move(e)};
+el('expand').onclick=()=>el('viewer').requestFullscreen();
+el('expand').hidden=!document.fullscreenEnabled;
+function step(direction){stop();show(+el('frame').value+direction)}
+el('next').onclick=()=>step(1);el('back').onclick=()=>step(-1);
+document.onkeydown=e=>{if(!['SELECT','INPUT'].includes(e.target.tagName)&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();step(e.key==='ArrowRight'?1:-1)}};
+el('play').onclick=()=>{if(timer){stop();return}el('play').textContent='Pause';timer=setInterval(()=>show(+el('frame').value+1),750)};
+choose(groups.findIndex(g=>g.rows.length));
+</script></html>

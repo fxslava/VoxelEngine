@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $root 'out\build\editor-dx12'
 $runtime = Join-Path $build 'src\editor'
-$artifacts = Join-Path $root 'artifacts'
+$artifacts = Join-Path $root 'out/staging'
 $dest = Join-Path $artifacts 'Editor\DX12'
 if ($StagingDirectory) {
     # Do not publish from a previously used portable tree. It can contain

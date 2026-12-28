@@ -5,13 +5,8 @@
 
 #define Product "ISOLITH Editor"
 #define ProductId "ISOLITH.Editor"
-#ifdef DualBackend
-  #define Editor "EditorApp.exe"
-  #define Startup "--backend auto --scene assets/scenes/Foundry.scene"
-#else
-  #define Editor "VoxelEditor.exe"
-  #define Startup ""
-#endif
+#define Editor "EditorApp.exe"
+#define Startup "--backend auto --scene assets/scenes/Foundry.scene"
 
 [Setup]
 AppId={#ProductId}
@@ -36,19 +31,13 @@ WizardSmallImageFile={#Artwork}\Header.bmp
 WizardImageStretch=yes
 SetupIconFile=..\assets\branding\ISOLITH.ico
 OutputBaseFilename=ISOLITH-Editor-{#BuildVersion}-win-x64-Setup
-Compression=lzma2/normal
+Compression=lzma2/fast
 SolidCompression=yes
 RestartApplications=no
 CloseApplications=no
 
 [Messages]
-#ifdef VirtualMaterials
-WelcomeLabel2=This will install [name/ver] for your Windows account.%n%nIncludes CUDA and DirectX 12 editors, Foundry, Canyon, Mountain and the excavated rock section. CUDA requires a compatible NVIDIA driver.%n%nClose the editor before continuing.
-#elif defined(DualBackend)
-WelcomeLabel2=This will install [name/ver] for your Windows account.%n%nIncludes CUDA and DirectX 12 editors, Foundry, Canyon and MountainVirtual. The CUDA backend needs a compatible NVIDIA driver.%n%nClose the editor before continuing.
-#else
-WelcomeLabel2=This will install [name/ver] for your Windows account.%n%nThe editor includes the Foundry sample scene and requires a DirectX 12 graphics driver.%n%nClose the editor before continuing.
-#endif
+WelcomeLabel2=Install [name/ver] for your Windows account.%n%nIncludes CUDA and DirectX 12, MountainCaves, Canyon, Mountain and SplineGallery. Your projects remain in your personal folders.%n%nClose the editor before continuing.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -58,6 +47,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "{#Package}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 
 [Icons]
+Name: "{userprograms}\ISOLITH Cinematic MountainCaves"; Filename: "{app}\LaunchCinematicMountainCaves.cmd"; WorkingDir: "{app}"; IconFilename: "{app}\{#Editor}"
 Name: "{userprograms}\{#Product}"; Filename: "{app}\{#Editor}"; Parameters: "{#Startup}"; WorkingDir: "{app}"
 Name: "{userdesktop}\{#Product}"; Filename: "{app}\{#Editor}"; Parameters: "{#Startup}"; WorkingDir: "{app}"; Tasks: desktopicon
 
@@ -65,6 +55,24 @@ Name: "{userdesktop}\{#Product}"; Filename: "{app}\{#Editor}"; Parameters: "{#St
 Filename: "{app}\{#Editor}"; Parameters: "{#Startup}"; Description: "{cm:LaunchProgram,{#Product}}"; WorkingDir: "{app}"; Flags: nowait postinstall unchecked skipifsilent
 
 [Code]
+function DirIsEmpty(const Directory: String): Boolean;
+var
+  Item: TFindRec;
+begin
+  Result := True;
+  if FindFirst(AddBackslash(Directory) + '*', Item) then
+  try
+    repeat
+      if (Item.Name <> '.') and (Item.Name <> '..') then begin
+        Result := False;
+        exit;
+      end;
+    until not FindNext(Item);
+  finally
+    FindClose(Item);
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Target, Previous: String;
@@ -79,7 +87,6 @@ begin
     (CompareText(AddBackslash(Previous), Target) = 0) and
     FileExists(Target + 'config\isolith.version') then
     exit;
-  if FileExists(Target + '{#Editor}') or DirExists(Target + 'assets') or
-    DirExists(Target + 'seed') or DirExists(Target + 'config') then
+  if DirExists(Target) and not DirIsEmpty(Target) then
     Result := 'Choose an empty folder to protect your existing files.';
 end;

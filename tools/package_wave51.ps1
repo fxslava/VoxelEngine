@@ -7,7 +7,7 @@ param(
     [Parameter(Mandatory,ParameterSetName='Verify')][switch]$VerifyOnly,
     [string]$CudaBuild='out/w4-cu',
     [string]$DxBuild='out/w4-dx',
-    [string]$Destination='artifacts/ISOLITH/0.5.1',
+    [Parameter(Mandatory)][string]$Destination,
     [string]$ISCC
 )
 $ErrorActionPreference='Stop'

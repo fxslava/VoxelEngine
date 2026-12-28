@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Destination = 'artifacts/ISOLITH/Wave4',
+    [Parameter(Mandatory)][string]$Destination,
     [string]$Example,
     [string]$Mountain,
     [switch]$Wave5,

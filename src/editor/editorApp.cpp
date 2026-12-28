@@ -17,6 +17,7 @@
 #include "core/debugRegistry.h"
 #include "core/debugVariable.h"
 #include "core/frameSync.h"
+#include "core/graphicsOptions.h"
 #ifndef VOXEL_DX12_ONLY
 #include "compute/svo/voxelRenderManager.h"
 #endif
@@ -2100,6 +2101,12 @@ namespace editor {
                 }
                 if(stress && (frameCount==35 || frameCount==76 || frameCount==120))
                     LOG_INFO("[CineResize] {} x {}",viewportWidth,viewportHeight);
+                viewportResized = true;
+            }
+            if (viewportResized) {
+                // Keep UI layout, normalized picking and the camera tied to the display.
+                viewportWidth = core::sceneDimension(viewportWidth);
+                viewportHeight = core::sceneDimension(viewportHeight);
                 viewportResized = renderer.getSceneWidth()  != viewportWidth
                                || renderer.getSceneHeight() != viewportHeight;
             }

@@ -3,6 +3,7 @@
 #include "editor/input/shortcutReplay.h"
 #include "editor/input/splineReplay.h"
 #include "renderer/frameCapture.h"
+#include "core/graphicsOptions.h"
 
 #include "renderer/passes/hybridPipeline.h"
 
@@ -119,8 +120,8 @@ namespace editor {
 
         initImGui(hwnd);
 
-        resizeSceneTarget(static_cast<uint32_t>(settings.renderWidth),
-                          static_cast<uint32_t>(settings.renderHeight));
+        resizeSceneTarget(core::sceneDimension(settings.renderWidth),
+                          core::sceneDimension(settings.renderHeight));
 
         device.flush();
     }

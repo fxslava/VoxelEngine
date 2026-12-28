@@ -92,7 +92,9 @@ namespace renderer {
 
         std::vector<rhi::ShaderMacro> defines;
         if(probeLookup(device->integratedProfile())) defines.push_back({L"PROBE_LOOKUP",L"1"});
-        if(core::renderingOption("ISOLITH_W6_FILTER", device->integratedProfile()))
+        const bool filter=core::renderingOption("ISOLITH_W6_FILTER", device->integratedProfile())!=0;
+        LOG_INFO("[Lighting] probeLookup={} filter={}", probeLookup(device->integratedProfile()),filter);
+        if(filter)
             defines.push_back({L"W6_FILTER",L"1"});
         pso = pManager->getGraphicsPSO("LightingPSO",
             { path, L"VSMain", L"vs_6_2", {} },

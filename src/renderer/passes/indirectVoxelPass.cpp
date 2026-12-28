@@ -39,6 +39,10 @@ namespace renderer {
         std::vector<rhi::ShaderMacro> vertexDefines;
 #ifdef VOXEL_DX12_ONLY
         cull = std::make_shared<PageCull>(device);
+        LOG_INFO("[Geometry] cull={} nearFirst={} reuse={}",
+                 core::renderingOption("ISOLITH_CULL",device->integratedProfile(),7),
+                 core::renderingOption("ISOLITH_NEAR_FIRST",device->integratedProfile()),
+                 core::renderingOption("ISOLITH_CAPTURE_REUSE",device->integratedProfile(),3));
         const auto stride = core::terrainVertexBytes(device->integratedProfile());
         if (stride != 60) {
             vertexDefines.push_back({L"ISOLITH_VERTEX_BYTES", std::to_wstring(stride)});

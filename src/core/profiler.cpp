@@ -12,6 +12,12 @@
 namespace core {
 
     namespace {
+        // Optional longer in-memory replay. Preserve retired slots without
+        // synchronizing the queues or writing files in the measured loop.
+        struct RetiredFrame { ProfileFrame frame; int64_t origin; };
+        std::vector<RetiredFrame> retired;
+        const bool retainReplay = std::getenv("ISOLITH_LONG_PROFILE") != nullptr;
+
         // Per (thread, lane) nesting. A thread emits into more than one lane -- render
         // submission is main-thread work on the Render lane -- so one counter per thread
         // would nest the render scopes under whatever frame-loop scope happened to be open.
@@ -112,6 +118,8 @@ namespace core {
         m_recording    = true;
 
         const uint32_t slot = static_cast<uint32_t>(frameIndex % kRingFrames);
+        if (retainReplay && m_ring[slot].valid && retired.size()<512)
+            retired.push_back({std::move(m_ring[slot]),m_originNs[slot]});
         m_ring[slot].clear();
         m_ring[slot].index = frameIndex;
         m_ring[slot].valid = true;
@@ -339,7 +347,22 @@ namespace core {
         double   cpuTotalMs = 0.0;
         uint64_t oldest = UINT64_MAX, newest = 0;
 
-        for (const ProfileFrame& frame : m_ring) {
+        std::vector<ProfileFrame> report;
+        std::ofstream origins;
+        if (retainReplay) {
+            origins.open(path+".origins.csv");
+            if (!origins) return false;
+            origins << "frame,origin_ns\n";
+            for (const auto& r : retired) {
+                report.push_back(r.frame);
+                origins << r.frame.index << ',' << r.origin << '\n';
+            }
+        }
+        for (const auto& f : m_ring) if (f.valid) {
+            report.push_back(f);
+            if (retainReplay) origins << f.index << ',' << m_originNs[f.index%kRingFrames] << '\n';
+        }
+        for (const ProfileFrame& frame : report) {
             if (!frame.valid) continue;
             ++frames;
             cpuTotalMs += frame.cpuFrameMs;
@@ -386,7 +409,7 @@ namespace core {
         std::ofstream samples(path + ".frames.csv", std::ios::trunc);
         if (!samples) return false;
         samples << "frame,lane,depth,scope,start_ms,end_ms,duration_ms\n" << std::setprecision(9);
-        for (const ProfileFrame& frame : m_ring) {
+        for (const ProfileFrame& frame : report) {
             if (!frame.valid) continue;
             samples << frame.index << ",CPU,0,Frame,0," << frame.cpuFrameMs << ',' << frame.cpuFrameMs << '\n';
             for (const ProfileEvent& event : frame.events) {

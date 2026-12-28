@@ -103,6 +103,7 @@ namespace editor {
         } else {
             assetBrowser.initialize(assetManager, materialLibrary, thumbnailCache, contentRoot);
         }
+        if (std::getenv("ISOLITH_HIDE_GRID")) grid.enabled=false;
         // Scripted gesture tests always use the published defaults. They
         // must never execute a user's remapped file commands or save a profile.
         if (useUserKeymap) {

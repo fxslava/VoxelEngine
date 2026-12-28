@@ -90,8 +90,7 @@ bool PingPongMeshCache::initialize(CudaManager* cuda, renderer::renderTargetMana
     m_stats.capacityVertices = m_capacityVertices;
 
     LOG_INFO("[PingPongMeshCache] 2 x {} MiB ({} vertices each) + {} MiB scratch, {} table "
-             "entries. Compaction is unconditional: it runs every frame over a GPU prefix "
-             "scan, so there is no dead fraction to reason about and no deferred swap.",
+             "entries. Append until pressure requires survivor compaction.",
              config.bufferMB, m_capacityVertices, config.scratchMB, config.maxMeshes);
     return true;
 }

@@ -684,6 +684,10 @@ void TerrainContact::update(void* device,EditorScene& scene,EditorCamera& camera
         LOG_INFO("[Contact] binding scene={}",scene.currentPath());
     }
     s.syncModel(registry,settings,capture);
+    // Scripted camera cuts must not turn into unbounded capsule sweeps.
+    // Keep collision streaming live at the shot, without moving the fixed camera.
+    static const bool fixedShots=std::getenv("ISOLITH_CONTACT_SHOTS")!=nullptr;
+    if (driven && fixedShots && length(minus(target,s.centre))>8.) s.centre=target;
     auto delta=minus(target,s.centre);
     if (driven && s.useRoute) {
         delta=minus(s.goal,s.centre);
@@ -692,6 +696,7 @@ void TerrainContact::update(void* device,EditorScene& scene,EditorCamera& camera
     const auto previous=status;
     status=s.tick(delta,driven?1./60.:std::clamp(double(dt),.001,.1),bodies);
     if (status!=previous && !driven) LOG_INFO("[Contact] {}",description());
+    if (driven && fixedShots) return;
     camera.setPose({float(s.centre.x),float(s.centre.y),float(s.centre.z)},
                    camera.getYaw(),camera.getPitch(),camera.getFocusDistance());
 }

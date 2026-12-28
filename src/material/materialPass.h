@@ -111,6 +111,7 @@ class MaterialPass {
         std::vector<rhi::ShaderMacro> feedbackDefines;
         if(core::renderingOption("ISOLITH_W6_COALESCE", device->integratedProfile()))
             feedbackDefines.push_back({L"W6_COALESCE",L"1"});
+        LOG_INFO("[Materials] feedback coalescing={}",!feedbackDefines.empty());
         gather=manager->getComputePSO("W6Gather",{path,L"Gather",L"cs_6_2",feedbackDefines});
         // Feedback and the hash table keep their shader ABI. Only decoded slots scale.
         allocate("Material pool",pool,atlas.decoded.capacity()*1024,local,psRead,true);

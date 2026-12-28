@@ -8,7 +8,7 @@ param(
     [string]$Stage, [scriptblock]$Smoke, [scriptblock]$Run,
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_-]*$')][string]$Worker,
     [switch]$IdleVerified,
-    [ValidateSet('Wave6','Wave8.2','Wave8.2.1','Wave8.3')][string]$PublicationWave='Wave6',
+    [ValidateSet('Wave6','Wave8.2','Wave8.2.1','Wave8.3','0.8.3')][string]$PublicationWave='Wave6',
     [string]$Root=$(if (Test-Path -LiteralPath 'E:\') {'E:\ISOLITH\Slots'} else {'C:\ISOLITH\Slots'})
 )
 $ErrorActionPreference='Stop'
@@ -87,10 +87,23 @@ function Publish-Isolith {
     $checks=Join-Path $homePath ".checks-$key"
     Copy-Item -LiteralPath $inputPath -Destination $staging -Recurse -Force
     Assert-Matches $staging $files
+    $results=@()
     foreach ($zip in $packages) {
         $testPath=Join-Path $checks $zip.BaseName
         [IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $staging $zip.Name),$testPath)
-        & $Smoke $testPath $zip.Name
+        if ($PublicationWave -eq '0.8.3') {
+            $result=& $Smoke $testPath $zip.Name
+            if (!$result -or $result.build.commit -ne $head) {throw "Invalid smoke receipt for $($zip.Name)"}
+            $results+=$result
+        } else {
+            & $Smoke $testPath $zip.Name
+        }
+    }
+    if ($results.Count) {
+        $report='Reports/smoke.json'
+        if ($files.Contains($report)) {throw 'Reserved smoke report name'}
+        Write-AtomicJson "$staging/$report" $results $false
+        $files[$report]=(Get-FileHash -LiteralPath "$staging/$report").Hash
     }
     Write-AtomicJson "$staging\$manifestName" ([ordered]@{commit=$head;base=$lease.base;sha256=$files;
         packages=$packages.Name;smoke='passed';utc=[datetime]::UtcNow}) $false

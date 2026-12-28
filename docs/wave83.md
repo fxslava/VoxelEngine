@@ -1,5 +1,7 @@
 # ISOLITH Wave 8.3 · GPU-driven geometry on shared memory
 
+These are the experimental checkpoint defaults. See [0.8.3 development integration](release-0.8.3.md) for the promoted integrated profile and current launchers.
+
 ## Running the evaluation
 
 Each ZIP is a self-contained Release DX12 editor with one pinned terrain scene and Foundry. Extract the entire archive to a writable directory. **Evaluate.cmd** runs the 24-byte, capacity-reuse experiment. **Control.cmd** uses 60-byte exact prefix packing. Both use the integrated profile and a 512 MiB reference budget. The root launchers next to the ZIPs expand their own edition on first use. Open **index.html** for the measured gallery or **Timeline.html** for the queue comparisons. The reports run offline.

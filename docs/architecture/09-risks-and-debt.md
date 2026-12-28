@@ -1,5 +1,18 @@
 # 09 — Architectural risks, technical debt, performance
 
+## 0.8.3 development integration
+
+The following six issues remain open after approval. The [measured evidence](../w83-results.md) belongs to the experimental checkpoint. A release smoke check cannot close them.
+
+| Risk | Evidence and next validation |
+|---|---|
+| Intermittent GPU hangs | DXGI 0x887A0006 on control CaveClay during Undo and combined Boundary before the first live stroke. Both passed on retry. Collect crash breadcrumbs and correlate the private sampler with compute and graphics fences. Cause unknown. |
+| MountainCaves coverage | Both CaveFlight runs lost same-view coverage on 13 frames. Compare raster IDs across return and refinement with the retired cut and feedback age. |
+| Cold authoring latency | First materialization and scripted edits can stall for seconds. Separate file reads, journal setup, composition and first GPU publication. |
+| Constrained residency | 128 and 256 MiB pressure can force coarser cuts, churn and delayed off-focus refresh. Track protected victims, revisions and repeated eviction under continuous editing. |
+| Integrated hard shadows | Receiver-plane PCF correction remains enabled. Small contacts can still disappear. Recheck receiver bias, contact coverage and leaks at fixed light and camera poses. |
+| RTX 5070 and CUDA | Run the native discrete profile and CUDA build, runtime, seam, residency, lighting and editing comparisons on the primary development machine. Equivalence is unverified. |
+
 ## 0.7.1.1 spline stability checkpoint
 
 **Open DX12 driver timeout.** During spline editing at `ffd038c`, Windows recorded LiveKernelEvent 141 and the editor reported DXGI_ERROR_DEVICE_HUNG (0x887A0006). DRED did not identify a faulting command or address. The subsequent timestamp readback crash, Jolt broadphase exhaustion and sampler queue allocation failures were separate findings. The initiating GPU timeout remains unexplained. Controlled device removal only tests shutdown.

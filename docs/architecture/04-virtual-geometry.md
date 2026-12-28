@@ -1,6 +1,26 @@
 # 04 — Virtual geometry and the meshing pipeline
 
-## The four-phase frame
+## Native DX12 terrain in 0.8.3
+
+The approved chain is Wave 8.2 `a354359` → Wave 8.2.1 `54a3777` → handoff `f8accb4` → Wave 8.3 `2d6b9e0`. The latter remains the performance reference. The integrated defaults are promoted in develop. See the [startup and package guide](../release-0.8.3.md).
+
+The D3D12 architecture query selects the integrated profile on UMA when `ISOLITH_PROFILE=auto`. An explicit integrated or authored profile takes precedence. [VirtualGeometryManager](../../src/dxcompute/virtualGeometry.cpp) and the [terrain graphics pass](../../src/renderer/passes/indirectVoxelPass.cpp) resolve the same stride. Only native DX12 terrain is affected. Mesh assets and the CUDA render layout retain their original ABI.
+
+| Native DX12 default | Integrated | Authored |
+|---|---|---|
+| Terrain vertex | 24 bytes, FP32 position and normal | 60 bytes |
+| Placement | Reuse retired destination capacity, policy 2 | Exact prefix packing, policy 0 |
+| Extra growth | 0% | 0% |
+| Vertex count limit | Reference 60-byte capacity | Reference 60-byte capacity |
+| Receiver-plane depth correction | Enabled for supported PCF taps | Disabled |
+
+At 512 MiB reference capacity the pair holds 4,473,924 vertices per half and occupies about 204.8 MiB with stride 24. Density, scratch, upload, retired buffers and driver memory remain separate. The integrated profile still chooses the starting mesh ceiling and slot count from available memory. Reclaiming bytes does not automatically increase terrain detail.
+
+Regional edits stage a preview before Vista plans the next update. Camera admission retains coarse prerequisites. Dirty work prioritizes active focus, halo, adjacent faces, siblings and eligible fine visible pages, retaining protected pages. Grants remain 24 camera and eight refresh with scratch and total frame limits of 32. The optional time controller is off. Dispatch width is independent of grants. Incoming jobs share a descriptor array and run in one native submission from density through classification, segmented scan, cap preflight, placement, emission and indirect publication. See [the dispatch diagrams](../w83-batching.md).
+
+Compute waits for graphics consumption of destination t−2 before reusing that half. It reads the other half without modifying it. An unchanged body can skip copying only with valid identity across both intervening publications and matching destination range. Replacement can reuse retired storage, with exact repacking on pressure. Graphics waits for the new ready fence. The trace readback sizes its slice table from the actual allocator, including the mirror metadata for policies 1 and 2. See [the allocator proof](../w83-allocator.md) and [vertex consumers](../w83-vertices.md).
+
+## CUDA four-phase frame
 
 `VirtualGeometryManager::update()` (`src/compute/svo/virtualGeometryManager.cpp:1555`) is
 the whole tick. It is driven from `VoxelRenderManager::updateGeometryCache()`

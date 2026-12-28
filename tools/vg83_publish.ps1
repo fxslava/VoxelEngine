@@ -1,14 +1,18 @@
 #requires -Version 7.3
 param([Parameter(Mandatory)][string]$Slot,[Parameter(Mandatory)][string]$Session,
-      [Parameter(Mandatory)][string]$Stage)
+      [Parameter(Mandatory)][string]$Stage,[switch]$Develop)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 $prepared=(Resolve-Path -LiteralPath $Stage).Path
-& "$PSScriptRoot/isolith_slot.ps1" publish -Slot $Slot -Session $Session -PublicationWave Wave8.3 -Stage $prepared -Smoke {
+$wave=if ($Develop) {'0.8.3'} else {'Wave8.3'}
+$smokeScript=Join-Path $PSScriptRoot 'smoke083.py'
+& "$PSScriptRoot/isolith_slot.ps1" publish -Slot $Slot -Session $Session -PublicationWave $wave -Stage $prepared -Smoke {
     param($extraction,$zipName)
-    $scene=switch($zipName) {
-        'ISOLITH-83-Canyon.zip' {'Canyon'}
-        'ISOLITH-83-MountainCaves.zip' {'MountainCaves'}
+    $prefix=if ($Develop) {'ISOLITH-0.8.3-'} else {'ISOLITH-83-'}
+    if (!$zipName.StartsWith($prefix)) {throw "Unexpected version $zipName"}
+    $scene=switch($zipName.Substring($prefix.Length)) {
+        'Canyon.zip' {'Canyon'}
+        'MountainCaves.zip' {'MountainCaves'}
         default {throw "Unknown edition $zipName"}
     }
     $expected=Get-Content -LiteralPath "$prepared/Reports/$scene.json" -Raw | ConvertFrom-Json -AsHashtable
@@ -16,6 +20,14 @@ $prepared=(Resolve-Path -LiteralPath $Stage).Path
         if ((Get-FileHash -LiteralPath "$extraction/$file").Hash -ne $expected[$file]) {throw "Invalid $file"}
     }
     if ((Get-ChildItem -LiteralPath $extraction -File -Recurse).Count -ne $expected.Count) {throw 'Unexpected file'}
+    if ($Develop) {
+        $json=python -B $smokeScript $extraction $scene
+        if ($LASTEXITCODE) {throw "Failed release smoke for $zipName"}
+        $report=$json | ConvertFrom-Json
+        if ($report.scene -ne $scene -or $report.checks.Count -lt 2) {throw "Missing results for $scene"}
+        Write-Host "Verified $zipName on DX12"
+        return $report
+    }
     $appDataOriginal=$env:APPDATA
     $localOriginal=$env:LOCALAPPDATA
     try {

@@ -13,13 +13,28 @@ float sunTile(float3 p,float3 n,uint tile,int radius) {
     }
     float2 center=uv*shadowSize-.5;
     int2 base=int2(floor(center));
+    // A tilted receiver has a different reference depth at every PCF tap.
+    // Transform its geometric normal with the orthographic light axes. The
+    // XY scale is 1/radius and Z is -N.L divided by the light depth span.
+    // The Y direction flips between the projection and texture coordinates.
+    float2 dz=0;
+    [branch] if(cine[23].z>0) {
+        float mu=saturate(dot(n,lightDir.xyz));
+        float3 projected=mul(float4(n,0),lightVP[tile]).xyz;
+        // Bound the near-parallel case. At grazing angles this fades the
+        // correction to zero instead of extrapolating across distant casters.
+        float inverseSpanOverCosine=-projected.z/max(mu*mu,.16*.16);
+        dz=projected.xy*float2(1,-1)*(.5*shadowSize*pitch*pitch*inverseSpanOverCosine);
+    }
     float result=0;
     [loop] for(int y=-radius;y<=radius+1;y++)
     [loop] for(int x=-radius;x<=radius+1;x++) {
         int2 t=base+int2(x,y);
         float2 w=saturate(radius+1-abs(float2(t)-center));
-        float z=Textures[shadowMap].Load(int3(origin+clamp(t,0,int(shadowSize)-1),0)).r;
-        result+=w.x*w.y*(q.z<=z);
+        int2 tap=clamp(t,0,int(shadowSize)-1);
+        float z=Textures[shadowMap].Load(int3(origin+tap,0)).r;
+        float reference=q.z+dot(dz,float2(tap)-center);
+        result+=w.x*w.y*(reference<=z);
     }
     return result/((2*radius+1)*(2*radius+1));
 }

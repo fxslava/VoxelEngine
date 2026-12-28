@@ -2,6 +2,7 @@
 #include "material/materialPass.h"
 #include "renderer/terrainLighting.h"
 #include "core/debugVariable.h"
+#include "core/graphicsOptions.h"
 #include "renderer/vertex.h"
 #include "core/renderContracts.h"
 #include <imgui.h>
@@ -208,7 +209,9 @@ namespace renderer {
 
                 lighting->configure(ctx,lightData);
                 auto& v=lightData.cine;
-                v[23]={float(gShadowReview.view),float(gShadowReview.cascade),0,0};
+                static const bool receiverPlane=core::graphicsOption("ISOLITH_SHADOW_PLANE",0,0,1)!=0;
+                v[23]={float(gShadowReview.view),float(gShadowReview.cascade),float(receiverPlane),0};
+                if (ctx.absoluteFrameCount==0) LOG_INFO("[CSM] receiver plane={}",receiverPlane);
                 using namespace DirectX;
                 XMStoreFloat4(&v[0],invView.r[2]);
                 XMStoreFloat4(&v[1],invView.r[0]/XMVectorGetX(ctx.projMatrix.r[0]));

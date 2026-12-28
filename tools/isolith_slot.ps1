@@ -8,7 +8,7 @@ param(
     [string]$Stage, [scriptblock]$Smoke, [scriptblock]$Run,
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_-]*$')][string]$Worker,
     [switch]$IdleVerified,
-    [ValidateSet('Wave6','Wave8.2','Wave8.2.1')][string]$PublicationWave='Wave6',
+    [ValidateSet('Wave6','Wave8.2','Wave8.2.1','Wave8.3')][string]$PublicationWave='Wave6',
     [string]$Root=$(if (Test-Path -LiteralPath 'E:\') {'E:\ISOLITH\Slots'} else {'C:\ISOLITH\Slots'})
 )
 $ErrorActionPreference='Stop'

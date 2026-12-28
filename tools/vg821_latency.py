@@ -81,8 +81,14 @@ def center_pages(folder):
     Near seams a cap or adjacent cell may supply the pixel, so omit boundary
     ties. This is pixel evidence with inferred ownership, not a primitive ID.
     """
-    scene=json.loads((folder/'run.json').read_text())['scene']
-    world=json.loads((Path(__file__).resolve().parents[1]/'assets/scenes'/(scene+'.scene')).read_text())['voxelWorld']
+    run=json.loads((folder/'run.json').read_text())
+    scene='assets/scenes/'+run['scene']+'.scene'
+    asset=Path(__file__).resolve().parents[1]/scene
+    manifest=run.get('env',{}).get('ISOLITH_ASSET_MAP')
+    if manifest:
+        inputs=dict(line.split('\t',1) for line in Path(manifest).read_text(encoding='utf8').splitlines())
+        asset=Path(inputs[scene])
+    world=json.loads(asset.read_text())['voxelWorld']
     lo=world['worldMin']
     width=(world['worldMax'][0]-lo[0])/world['gridX']
     points={}

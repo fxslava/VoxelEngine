@@ -154,7 +154,7 @@ def compare(left, right):
         raise ValueError('No common geometry ticks')
     matched = [t for t in same if same[t]]
     raster = equal('lod')
-    files = [{int(p.stem[6:]):p for p in path.glob('frame-*.png')} for path in (left,right)]
+    files = [{int(p.stem[6:]):p for p in path.glob('frame-*.png') if p.stem[6:].isdigit()} for path in (left,right)]
     return dict(left=a['info'], right=b['info'], settings_changed=changed,
                 common_ticks=len(same), matched_draw_ticks=len(matched),
                 different_draw_ticks=sorted(t for t in same if not same[t]),

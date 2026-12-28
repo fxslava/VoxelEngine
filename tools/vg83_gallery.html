@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ISOLITH · Wave 8.3</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1460px;background:#10171d;color:#eef6fa;font:15px/1.53 "Segoe UI",sans-serif;padding:32px 4vw 72px}
+h1,h2{font-weight:550;letter-spacing:-.03em;line-height:1.15}h1{font-size:clamp(34px,4.6vw,67px);margin:18px 0}
+h2{font-size:24px;margin:32px 0 12px}header,.tag{font-weight:600;letter-spacing:.13em;color:#7fe4c3;font-size:12px}
+a{color:#8ce4d0}p,label,small{color:#b4c6cf}p{max-width:82ch}a:hover{color:white}
+nav,.row{display:flex;align-items:end;gap:14px;flex-wrap:wrap}nav{background:#1b2a34;padding:14px;position:sticky;top:0;z-index:2;border-top:2px solid #69dbb8}
+select{display:block;background:#10171d;color:#fff;border:1px solid #456270;border-radius:4px;padding:8px;font-size:15px;min-width:120px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;white-space:nowrap}td,th{padding:9px;text-align:right;border-bottom:1px solid #30414b}th{font-size:13px;color:#a8c0ce}td:first-child,th:first-child{text-align:left}
+tr:hover td{background:#253844}tr.chosen td{color:#7fe4c3}tr.base td{color:#ffcb83}.scroll{overflow-x:auto}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(465px,100%),1fr));gap:18px}
+.card{background:#17242d;padding:18px;border-radius:6px;min-width:0}
+.bar{margin:8px 0;display:grid;grid-template-columns:100px 1fr 84px;gap:8px;align-items:center;font-variant-numeric:tabular-nums}
+i{display:block;height:11px;background:#85e2c6;border-radius:2px}img{width:100%;display:block}
+strong{color:#ffcd86}code{color:#9edbff}#compare{margin:20px 0}details{margin-top:16px}
+</style>
+<header>ISOLITH &nbsp; / &nbsp; ENGINEERING &nbsp; 08.03 &nbsp; / &nbsp; UHD 630</header>
+<h1>Virtual geometry on shared memory</h1>
+<p>Native DX12 at 1280 × 720. Compare editor runs at the same camera path, then inspect the individual submissions that shaped each frame. All values come from this machine.</p>
+<div class="row"><a href="Timeline.html">Open Max-Plus timelines ↗</a><a href="runs.json">All metrics</a><a href="policies.csv">Offline allocation replay</a><a href="micro.csv">Microbenchmark</a></div>
+<h2>Live editor</h2>
+<nav><label>Route<select id="route"></select></label><label>Reference<select id="left"></select></label><label>Candidate<select id="right"></select></label><label>Captured frame<select id="shot"></select></label></nav>
+<section id="compare"></section>
+<div class="scroll" id="results"></div>
+<p>Frame times cover complete main-thread frames including any image capture stalls. GPU compute includes caps, movement and diagnostic copies. Input delay ends at the GPU terrain pass with a matching or newer revision covering the brush center. It does not measure display scanout. A dash indicates missing evidence.</p>
+<details open><summary>Strategy key and comparability</summary>
+<p>Control uses exact 60-byte packing. Append and Fit retain eligible ranges in the retired destination. V16 to V48 change stride alone. Combined uses Fit with 24-byte vertices and the control vertex count. Physical spends the entire pair budget at 24 bytes, so it can draw more terrain. Wide grants up to 48 admissions and 16 refreshes. Adaptive adds a 16 ms compute target. Compare each budget separately. Live brush strength depends on elapsed time and feedback changes page order.</p>
+<p>Repeat and NoShot are full-trace repeats of Control and Combined without screenshots. Timed omits the detailed page-decision and raster traces. The matched column counts identical ordered page histories against Control, including owner, revision, kind, body and draw lengths. Equal capacity alone does not ensure identical scene detail. Open the per-case evidence for allocation checks and the RGB differences on available screenshots.</p></details>
+<div id="images"></div>
+<h2>Frame history</h2>
+<div class="card">
+<div class="row"><label>Metric<select id="signal"><option value="1">Main thread · ms</option><option value="2">Compute · ms</option><option value="3">Incoming pages</option><option value="4">Survivor writes · MB</option><option value="5">Resident vertices · millions</option></select></label><span id="cursor"></span></div>
+<svg viewBox="0 0 1060 230" id="history" style="width:100%;margin-top:16px" role="img" aria-label="Two runs aligned by geometry tick"></svg>
+<small>Horizontal axis shows the producing tick. Hover to inspect both runs. The final main-thread interval may be absent on exit.</small></div>
+<h2>Instrumentation check · Canyon Height</h2>
+<div class="scroll" id="overhead"></div>
+<p>The editor’s rolling CPU profile excludes frame IDs below 32 and covers the same final window in each run. These trials exclude screenshots. Off still includes the built-in frame profiler. The difference between single runs includes ordinary run variation.</p>
+<h2>Fixed work · 64 pages</h2>
+<p>Each run generates the same curved CSG surface. Nine timed trials follow two warmups. The final validation readback is excluded. Width applies to both density and incoming mesh stages. Whole and verify bookend the sweep. Flat and packed use whole dispatches.</p>
+<div class="scroll" id="micro"></div>
+<p>Group counts describe shader work exposed to the scheduler. Stage intervals include synchronization and potential preemption. Byte counts are logical payload. Neither is a measurement of DRAM bandwidth or hardware occupancy.</p>
+<h2>Recorded page histories</h2>
+<p>The <a href="policies.csv">simulation table</a> compares allocation policies against the same Wave 8.2.1 traces. It includes capacity headroom, physical segments, size classes and persistent bodies. Simulated failures describe the modeled policy and workload.</p>
+<script>
+const [runs,micro]=/*DATA*/;
+const $=id=>document.getElementById(id);
+const fmt=(n,d=1)=>n==null?'—':Number(n).toFixed(d);
+function grid(headers,rows){
+ return '<table><thead><tr>'+headers.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.map(([cls,arr])=>'<tr class="'+cls+'">'+arr.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
+}
+function select(id,options,preferred){
+ let e=$(id);e.innerHTML=options.map(x=>'<option>'+x+'</option>').join('');
+ if(options.includes(preferred))e.value=preferred;
+}
+const detailed=runs.filter(r=>r.frames);
+select('route',[...new Set(detailed.map(r=>r.case))],'Height');
+const directory=r=>'detail/'+r.mode+'/'+r.case+'/';
+function routes(){
+ const options=detailed.filter(r=>r.case===$('route').value).map(r=>r.mode);
+ select('left',options,'Control');select('right',options,'Combined');compare();
+}
+function compare(){
+ const subset=detailed.filter(r=>r.case===$('route').value),find=id=>subset.find(r=>r.mode===$(id).value);
+ const a=find('left'),b=find('right');
+ const cls=r=>r===a?'base':r===b?'chosen':'';
+ function metric(label,get,d=1){
+  const max=Math.max(.001,...[a,b].map(r=>get(r)||0));
+  return '<div class="card"><div class="tag">'+label+'</div>'+[a,b].map((r,i)=>'<div class="bar"><span>'+r.mode+'</span><i style="background:'+(i?'#85e2c6':'#ffcb83')+';width:'+100*(get(r)||0)/max+'%"></i><b>'+fmt(get(r),d)+'</b></div>').join('')+'</div>';
+ }
+ $('compare').innerHTML='<div class="grid">'+metric('FRAME P50 · MS',r=>r.frame_ms[0])+metric('INPUT TO DRAW P50 · MS',r=>r.input_to_terrain_ms?.[0])+metric('SURVIVOR PAYLOAD · GB',r=>r.copies/1e9,2)+metric('MESH PAIR · MiB',r=>r.pair/1048576)+'</div>';
+ $('results').innerHTML=grid(['Variant','Frame P50','P95','Max','Compute P50','Draw P50','P95','Pages/s','Copy GB','Pair MiB','Matched','Evidence'],subset.map(r=>[cls(r),[r.mode,...r.frame_ms.map(v=>fmt(v)),fmt(r.compute_ms[0]),fmt(r.input_to_terrain_ms?.[0]),fmt(r.input_to_terrain_ms?.[1]),r.pages_s,fmt(r.copies/1e9,2),fmt(r.pair/1048576),r.paired==null?'—':r.paired+'/'+r.frames,'<a href="'+directory(r)+'summary.json">Run</a> '+(r.paired==null?'':'<a href="'+directory(r)+'pair.json">Pair</a>')]]));
+ const shots=[...new Set([...a.images,...b.images])].sort((a,b)=>a-b);
+ select('shot',shots,Number($('shot').value)||85);
+ function draw(){
+  const n=Number($('shot').value);
+  $('images').innerHTML=!shots.length?'':'<h2>Engine captures · '+n+'</h2><div class="grid">'+[a,b].map(r=>'<div class="card">'+r.mode+(r.images.includes(n)?'<a href="'+directory(r)+'frame-'+n+'.png"><img alt="'+r.mode+' terrain" src="'+directory(r)+'frame-'+n+'.png"></a>':' · no capture')+'</div>').join('')+'</div>';
+ }
+ function graph(){
+  const target=$('history'),k=+$('signal').value,scale=k>=4?1e6:1;
+  const n=Math.max(a.frames,b.frames), x=j=>54+995*j/Math.max(1,n-1);
+  const pairs=[a,b].map(r=>r.per_frame.map(v=>v[k]/scale));
+  const top=Math.max(.1,...pairs.flat())*1.04,y=v=>197-v*176/top;
+  let svg='';
+  for(let i=0;i<5;i++){
+   const v=i*top/4;
+   svg+='<path d="M54 '+y(v)+'H1050" stroke="#30414b"/><text x="49" y="'+(y(v)+4)+'" text-anchor="end" fill="#b4c6cf" font-size="12">'+fmt(v)+'</text>';
+   const j=Math.round(i*(n-1)/4);
+   svg+='<text x="'+x(j)+'" y="221" text-anchor="middle" fill="#b4c6cf" font-size="13">'+(j+1)+'</text>';
+  }
+  pairs.forEach((v,i)=>{svg+='<polyline fill="none" stroke="'+(i?'#85e2c6':'#ffcb83')+'" stroke-width="1.8" points="'+v.map((d,j)=>k==1&&!d?'':x(j)+','+y(d)).join(' ')+'"/>'});
+  target.innerHTML=svg+'<path id="cross" stroke="white" opacity=".6"/>';
+  function move(j){
+   $('cross').setAttribute('d','M'+x(j)+' 12V198');
+   $('cursor').textContent='Tick '+(j+1)+'   ·   '+[a,b].map((r,i)=>r.mode+' '+(k===1&&!pairs[i][j]?'—':fmt(pairs[i][j],2))).join('   /   ');
+  }
+  target.onpointermove=e=>{const box=target.getBoundingClientRect();move(Math.max(0,Math.min(n-1,Math.round(((e.clientX-box.left)*1060/box.width-54)*(n-1)/995))))};
+  move(Math.min(82,n-1));
+ }
+ $('signal').onchange=graph;graph();
+ $('shot').onchange=draw;draw();
+}
+$('route').onchange=routes;$('left').onchange=compare;$('right').onchange=compare;routes();
+const traceLabels={Clean:'Control · off',Timed:'Control · timed',Repeat:'Control · full',Fast:'Combined · off',NoShot:'Combined · full'};
+$('overhead').innerHTML=grid(['Variant','Samples','Median ms','P95 ms','Peak ms'],Object.entries(traceLabels).flatMap(([key,label])=>{
+ const r=runs.find(x=>x.mode===key&&x.case==='Height');return !r?[]:[['',[label,r.instrument.n,...['median','p95','peak'].map(k=>fmt(r.instrument[k],2))]]];
+}));
+$('micro').innerHTML=grid(['Width','Dispatches','Density µs','Classify µs','Scan µs','Emit µs','Batch ms','P95 ms','Pages/s','Scratch MiB'],micro.map(r=>['',[r.mode,r.dispatches,...['density','classify','scan','emission'].map(k=>fmt(r[k])),fmt(r.median_us/1000,3),fmt(r.p95_us/1000,3),r.pages_s,fmt(r.scratch/1048576,2)]]));
+</script></html>

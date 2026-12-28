@@ -29,7 +29,7 @@ def positive_faces(center):
     return {(0,x+1,y,z), (0,x,y+1,z), (0,x,y,z+1)}
 
 
-def inspect(folder, output, pages=None):
+def inspect(folder, output, pages=None, focus_limit=8):
     if output.resolve() == folder.resolve():
         raise ValueError('Use a separate analysis directory')
     output.mkdir(parents=True, exist_ok=True)
@@ -165,7 +165,7 @@ def inspect(folder, output, pages=None):
                     check(not expected, 'face_only_grant', n)
                     expected |= {k for k,bits in p0.items() if bits&4 and k in faces}
                     counts['complementary_grants'] += len(grants & faces)
-                check(grants != expected or not n%2 or len(grants)>8, 'invalid_focus_group', n)
+                check(grants != expected or not n%2 or len(grants)>focus_limit, 'invalid_focus_group', n)
                 check(any(not p0[k]&1 for k in grants & p0.keys()), 'ungranted_focus', n)
                 counts['group_epochs'] += 1
                 counts['group_members'] += len(grants)

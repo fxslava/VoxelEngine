@@ -7,7 +7,7 @@ import shutil
 import subprocess
 from shadow821 import CASES, script
 
-def capture(package, out, key, settle):
+def capture(package, out, key, settle, plane=False):
     name=key.split('-')[0]
     scene,pose=CASES[name]
     integrated=key.endswith('-uma')
@@ -17,6 +17,8 @@ def capture(package, out, key, settle):
     env={k:v for k,v in os.environ.items() if not k.startswith('ISOLITH_')}
     env.update(APPDATA=str(out/'prefs'),LOCALAPPDATA=str(out/'prefs'),
                ISOLITH_PROFILE='integrated',ISOLITH_MESH_MIB='512')
+    if plane:
+        env['ISOLITH_SHADOW_PLANE']='1'
     if not integrated:
         env['ISOLITH_QUALITY']='2'
     if name!='contact':
@@ -43,6 +45,7 @@ if __name__=='__main__':
     p.add_argument('output',type=Path)
     p.add_argument('cases',nargs='*')
     p.add_argument('--settle',default=100,type=int)
+    p.add_argument('--plane',action='store_true')
     args=p.parse_args()
     for case in args.cases or ['canyon','contact','mountain','far','contact-uma']:
-        capture(args.package.resolve(),args.output.resolve()/case,case,args.settle)
+        capture(args.package.resolve(),args.output.resolve()/case,case,args.settle,args.plane)

@@ -17,14 +17,20 @@ poses = dict(Cave=[-304.6875, -42.1875, -171.875, 0, 8], Height=[0,544,-28,.55,3
 
 def scenario(key):
     route = key.rstrip('0123456789')
-    terrain = 'MountainCaves' if route == 'Cave' else 'Canyon'
+    mountain = route.startswith('Cave')
+    terrain = 'MountainCaves' if mountain else 'Canyon'
+    if mountain and route != 'Cave':
+        route=route[4:]
     pose = poses.get(route, poses['Height' if route in ('Empty','Boundary') else 'Clay'])
     n, flags, script = 160, [], []
+    if mountain:
+        pose=poses['Cave']
     if route == 'Flight':
         n = 254
         for start, direction in [(76,range(41)),(145,range(40,-1,-1))]:
             for i, t in enumerate(direction):
-                script.append(dict(op='teleport',atFrame=start+i,eye=[t*12,640,-28+t*6]))
+                eye=[pose[0]+t*.35,pose[1],pose[2]+t*.48] if mountain else [t*12,640,-28+t*6]
+                script.append(dict(op='teleport',atFrame=start+i,eye=eye))
     if route in ('Height','Boundary'):
         n = 210
         flags = ['--show-sculpt','--exercise-sculpt-live','height','--sculpt-start','55']

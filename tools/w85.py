@@ -18,6 +18,8 @@ def settings(k):
     if backend=='dx':
         flags.update(VG_ALLOCATOR=2*on,VERTEX_BYTES=24 if on else 60,MESH_MIB=1024,
                      VERTEX_EQUAL_DETAIL=1,CULL=7*on,NEAR_FIRST=on,CAPTURE_REUSE=3*on)
+        if on:
+            flags.update(COPY_WORDS=1,BRUSH_BATCH=8)
     return {f'ISOLITH_{key}':str(v) for key,v in flags.items()}
 
 def binary(k):

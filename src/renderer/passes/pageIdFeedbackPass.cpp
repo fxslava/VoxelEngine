@@ -307,7 +307,7 @@ namespace renderer {
                     barriers[0].UAV.pResource = a->getNative();
                     barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
                     barriers[1].UAV.pResource = b->getNative();
-                    cmdList.getGraphicsCommandList()->ResourceBarrier(2, barriers);
+                    vgtrace::barriers(cmdList.getGraphicsCommandList(),2, barriers);
                 };
 
                 PushConstants dedupConstants = {};
@@ -339,7 +339,7 @@ namespace renderer {
                 toCopy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                 toCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                 toCopy.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                cmdList.getGraphicsCommandList()->ResourceBarrier(1, &toCopy);
+                vgtrace::barriers(cmdList.getGraphicsCommandList(),1, &toCopy);
 
                 cmdList.getGraphicsCommandList()->CopyBufferRegion(
                     readbackRing[slot]->getNative(), 0,
@@ -347,7 +347,7 @@ namespace renderer {
                     static_cast<UINT64>(core::kPageIdUniqueBufferUints) * sizeof(uint32_t));
 
                 std::swap(toCopy.Transition.StateBefore, toCopy.Transition.StateAfter);
-                cmdList.getGraphicsCommandList()->ResourceBarrier(1, &toCopy);
+                vgtrace::barriers(cmdList.getGraphicsCommandList(),1, &toCopy);
 
                 ringPrimed[slot] = true;
                 epochs[slot] = voxelManager->feedbackEpoch();
@@ -358,7 +358,7 @@ namespace renderer {
                     tileToCopy.Transition.pResource   = tileRes->getNative();
                     tileToCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                     tileToCopy.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                    cmdList.getGraphicsCommandList()->ResourceBarrier(1, &tileToCopy);
+                    vgtrace::barriers(cmdList.getGraphicsCommandList(),1, &tileToCopy);
 
                     cmdList.getGraphicsCommandList()->CopyBufferRegion(
                         tileRing[slot]->getNative(), 0,
@@ -366,7 +366,7 @@ namespace renderer {
                         static_cast<UINT64>(words) * sizeof(uint32_t));
 
                     std::swap(tileToCopy.Transition.StateBefore, tileToCopy.Transition.StateAfter);
-                    cmdList.getGraphicsCommandList()->ResourceBarrier(1, &tileToCopy);
+                    vgtrace::barriers(cmdList.getGraphicsCommandList(),1, &tileToCopy);
 
                     if (rasterPso) {
                         auto& source = rasterSources[slot];

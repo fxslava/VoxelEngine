@@ -115,7 +115,7 @@ namespace editor {
 
         void attachBackBuffers();
 
-        void renderScene(entt::registry& registry);
+        void renderScene(entt::registry& registry, rhi::gpuResource** sunDepth);
 
         rhi::graphicsDevice device;
         rhi::poolDescriptorAllocator rtvHeap;

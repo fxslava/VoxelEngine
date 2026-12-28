@@ -1,4 +1,5 @@
 #include "dxcompute/authoring.h"
+#include "core/resourceTrace.h"
 
 #include <algorithm>
 #include <cmath>
@@ -46,6 +47,7 @@ void Authoring::create(ID3D12Device* device, Provider& provider) {
         checkAuthoring(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &resource,
             readback ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COMMON,
             nullptr, IID_PPV_ARGS(&buffer)));
+        resourceTrace::track(buffer.Get(), "Authoring");
     };
     stats_.gpuBytes = (Scratch + 7) * Stride;
     make(pool_, stats_.gpuBytes, false);

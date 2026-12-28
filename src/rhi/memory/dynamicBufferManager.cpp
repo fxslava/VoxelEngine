@@ -1,4 +1,5 @@
 #include "rhi/memory/dynamicBufferManager.h"
+#include "core/resourceTrace.h"
 #include <stdexcept>
 #include <string>
 
@@ -26,6 +27,7 @@ namespace rhi {
                 return false;
             }
 
+            resourceTrace::track(frames[i].resource.Get(), "Dynamic constants", frames[i].allocation->GetSize());
             D3D12_RANGE readRange = { 0, 0 };
             if (FAILED(frames[i].resource->Map(0, &readRange,
                     reinterpret_cast<void**>(&frames[i].mappedCpuAddress)))) return false;

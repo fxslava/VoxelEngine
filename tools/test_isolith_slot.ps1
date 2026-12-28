@@ -20,11 +20,13 @@ function Confirm-Rejection([scriptblock]$Test,[string]$Reason) {
 [void][IO.Directory]::CreateDirectory($repo)
 Push-Location $repo
 try {
-    git init -q -b fixture/integration
+    git init -q -b fixture/base
     git config user.name Fixture
     git config user.email fixture@example.invalid
     '*.tmp' | Set-Content .gitignore
-    git add .gitignore
+    [void][IO.Directory]::CreateDirectory("$repo/assets")
+    'demo' | Set-Content "$repo/assets/example"
+    git add .gitignore assets/example
     git commit -q -m init
     $homeDir=& $script acquire @opts -Branch fixture/integration
     if ((& $script status -Root $slots -Slot S01).state -ne 'active') {throw 'Bad state'}
@@ -33,10 +35,11 @@ try {
     Confirm-Rejection {& $script retire @opts -Worker '../old' -IdleVerified} 'validate'
     $worker="$homeDir\workers\example"
     $integration="$homeDir\integration"
-    git branch fixture/base
-    git switch -q fixture/base
-    git worktree add -q "$integration" fixture/integration
-    git worktree add -q -b fixture/example "$worker" HEAD
+    & $script checkout @opts
+    & $script checkout @opts -Worker example
+    foreach ($tree in @($integration,$worker)) {
+        if ((Test-Path "$tree/assets") -or !(Test-Path "$tree/.gitignore")) {throw 'Expected sparse tree'}
+    }
     Confirm-Rejection {& $script release @opts -IdleVerified} 'not empty|directory|каталог'
     Confirm-Rejection {& $script retire @opts -Worker example} 'Idle verification'
     $retire={& $script retire @opts -Worker example -IdleVerified}
@@ -48,7 +51,7 @@ try {
     git -C "$worker" add new
     git -C "$worker" commit -q -m pending
     Confirm-Rejection $retire 'merge-base'
-    git -C "$integration" merge -q --ff-only fixture/example
+    git -C "$integration" merge -q --ff-only fixture/integration-example
     'edited' | Set-Content "$worker\new"
     Confirm-Rejection $retire 'local content'
     'new data' | Set-Content "$worker\new"

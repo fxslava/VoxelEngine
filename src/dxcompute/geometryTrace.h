@@ -1,4 +1,5 @@
 #pragma once
+#include "core/vgTrace.h"
 #include "compute/svo/wave41Trace.h"
 #include "compute/svo/virtualGeometryFrame.h"
 #include "dxcompute/mesh.h"
@@ -55,6 +56,7 @@ public:
         if (!slot.readback.create(allocator, TimeBytes + previous_.size()*sizeof(Slice)*(mirror_ ? 2 : 1),
                 D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST))
             throw std::runtime_error("Cannot allocate geometry trace");
+        slot.readback.setName("Geometry timestamps and slices");
     }
 
     void begin(Slot& slot, unsigned index, ID3D12CommandQueue* queue,
@@ -78,10 +80,10 @@ public:
         D3D12_RESOURCE_BARRIER b{};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b.Transition = {slices,0,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE};
-        cmd->ResourceBarrier(1,&b);
+        vgtrace::barriers(cmd,1,&b);
         cmd->CopyBufferRegion(slot.readback.getNative(), TimeBytes, slices, 0, slices->GetDesc().Width);
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-        cmd->ResourceBarrier(1,&b);
+        vgtrace::barriers(cmd,1,&b);
     }
 
     template<class Frame>

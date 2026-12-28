@@ -1,5 +1,6 @@
 #pragma once
 #include "core/vgTrace.h"
+#include "core/resourceTrace.h"
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <stdexcept>
@@ -33,6 +34,7 @@ namespace dxcompute {
                     FAILED(queue->GetTimestampFrequency(&frequency)) || !frequency ||
                     FAILED(queue->GetClockCalibration(&gpu,&qpc)))
                     throw std::runtime_error("Worker timestamp initialization failed");
+                resourceTrace::track(read.Get(), "Worker timestamps");
                 LARGE_INTEGER now,hz;
                 QueryPerformanceFrequency(&hz);
                 QueryPerformanceCounter(&now);

@@ -22,6 +22,7 @@
 // ============================================================================
 
 #include "core/profiler.h"
+#include "core/vgTrace.h"
 #include "rhi/device/d3d12CommandQueue.h"
 #include "rhi/dxHelper.h"
 
@@ -57,6 +58,13 @@ namespace rhi {
 
         void collect();
 
+        // Detailed scopes only attach to the profiled editor list on this thread.
+        static GpuTimestampProfiler* detail(ID3D12GraphicsCommandList* list) {
+            return active && active->m_list == list ? active : nullptr;
+        }
+        bool beginTerrain(const char* label, float pitch);
+        void endTerrain();
+
     private:
         struct Zone {
             uint32_t nameId = 0;
@@ -64,7 +72,17 @@ namespace rhi {
             bool     closed = false;
         };
 
+        // Camera, four cascades and the GI volume. Only non-overlapping draw
+        // ranges are sampled. Results retire alongside the timestamp block.
+        static constexpr uint32_t terrainCapacity = 6;
+        struct Terrain {
+            const char* label = nullptr;
+            float pitch = 0;
+            uint64_t calls = 0, limit = 0;
+        };
         struct Block {
+            Terrain terrain[terrainCapacity]{};
+            uint32_t sampled = 0;
             uint64_t frameIndex = 0;
             uint64_t fenceValue = 0;
 
@@ -75,6 +93,12 @@ namespace rhi {
             std::vector<Zone> zones;
         };
 
+        inline static thread_local GpuTimestampProfiler* active = nullptr;
+        ID3D12GraphicsCommandList* m_list = nullptr;
+        Microsoft::WRL::ComPtr<ID3D12QueryHeap> m_pipeline, m_occlusion;
+        uint64_t m_statsOffset = 0;
+        static constexpr uint64_t statsStride = sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS) + sizeof(uint64_t);
+        void harvestTerrain(const Block& block, uint32_t index, const void* mapped);
         void refreshCalibration();
         void harvest(const Block& block, const uint64_t* timestamps);
 
@@ -104,6 +128,31 @@ namespace rhi {
 
         bool m_ready      = false;
         bool m_calibrated = false;
+    };
+
+    // Label must be a literal when registering a terrain query (read after retirement).
+    class GraphicsDetail {
+        ID3D12GraphicsCommandList* list;
+        GpuTimestampProfiler* profiler;
+        int32_t token = -1;
+        bool sampled = false;
+    public:
+        GraphicsDetail(ID3D12GraphicsCommandList* cmd, const char* label,
+                       bool terrain = false, float pitch = 0)
+            : list(cmd), profiler(GpuTimestampProfiler::detail(cmd)) {
+            if (!profiler) return;
+            token = profiler->beginZone(label, list);
+            sampled = terrain && profiler->beginTerrain(label, pitch);
+        }
+        GraphicsDetail(const GraphicsDetail&) = delete;
+        GraphicsDetail& operator=(const GraphicsDetail&) = delete;
+        void finish() {
+            if (!profiler) return;
+            if (sampled) profiler->endTerrain();
+            profiler->endZone(token, list);
+            profiler = nullptr;
+        }
+        ~GraphicsDetail() { finish(); }
     };
 
     // RAII over beginZone/endZone on one command list.

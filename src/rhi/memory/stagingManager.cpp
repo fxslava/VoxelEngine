@@ -21,6 +21,7 @@ namespace rhi {
         commandList->Close();
 
         stagingBuffer.create(device->getAllocator(), capacity, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        stagingBuffer.setName("Asset staging");
         mappedPtr = static_cast<uint8_t*>(stagingBuffer.map());
 
         std::wstring computePath = core::getAssetFullPath(L"shaders/generate_mips.hlsl");

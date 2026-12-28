@@ -1,11 +1,18 @@
 #pragma once
+#include "rhi/device/gpuTimestampProfiler.h"
 #include "renderer/probeScheduler.h"
 #include "renderer/passes/renderContext.h"
 #include "core/lightingSettings.h"
+#include "core/graphicsOptions.h"
 
 namespace renderer {
 // GPU jobs consume an immutable frame-local address table. The atlas and
 // capture volume never leave the graphics queue. No CUDA ownership transfer.
+inline bool probeLookup() {
+    static const bool enabled=core::graphicsOption("ISOLITH_PROBE_LOOKUP",0,0,1)!=0;
+    return enabled;
+}
+
 class ProbeTransport {
     using U=uint32_t;
     static constexpr U stride=256;
@@ -59,6 +66,8 @@ class ProbeTransport {
     std::vector<std::unique_ptr<Ring>> ring;
     std::unique_ptr<Buffer> atlas,cells;
     ProbeScheduler scheduler;
+    bool surfaceReady=false;
+    DirectX::XMFLOAT4 previousVolume{};
     ID3D12PipelineState *voxelize=nullptr,*clear=nullptr,*trace=nullptr,*classify=nullptr;
     ID3D12RootSignature* signature=nullptr;
     static void bind(const RenderContext& ctx,rhi::d3d12CommandList& cmd,const LightingData& d) {
@@ -80,11 +89,15 @@ public:
                                    layout,{},DXGI_FORMAT_UNKNOWN,state);
         clear=pm->getComputePSO("ClearSurfaces",{path,L"Clear",L"cs_6_2",{}});
         path=core::getAssetFullPath(L"shaders/probeTrace.hlsl");
-        classify=pm->getComputePSO("CountProbes",{path,L"Count",L"cs_6_2",{}});
+        std::vector<rhi::ShaderMacro> defines;
+        if(probeLookup()) defines.push_back({L"PROBE_LOOKUP",L"1"});
+        classify=pm->getComputePSO("CountProbes",{path,L"Count",L"cs_6_2",defines});
         trace=pm->getComputePSO("TraceProbes",{path,L"Trace",L"cs_6_2",{}});
     }
     template<class Draw> void capture(const RenderContext& ctx,rhi::d3d12CommandList& cmd,
-                                     LightingData& d,Draw draw) {
+                                     LightingData& d,bool sameCover,Draw draw) {
+        const bool previousReady=surfaceReady;
+        surfaceReady=false;
         auto& f=*ring[ctx.frameIndex];
         auto& s=gLightingSettings;
         auto& stats=gLightingStats;
@@ -125,21 +138,28 @@ public:
             f.oldCells=std::move(cells);
             scheduler.clear();
         }
+        const bool sameGrid=cells!=nullptr;
         if(!cells) {
             cells=std::make_unique<Buffer>();
             cells->create(ctx.device,cellBytes,true);
+            cells->data.setName("Probe cells");
         }
         if(!atlas) {
             atlas=std::make_unique<Buffer>();
             atlas->create(ctx.device,bytes,true);
+            atlas->data.setName("Probe atlas");
         }
         if(!f.table.data.isValid()) {
             f.table.create(ctx.device,sizeof(scheduler.table),false);
+            f.table.data.setName("Probe table");
             f.jobs.create(ctx.device,2048*sizeof(ProbeUpdate),false);
-            f.counts.create(ctx.device,2048*4,true);
+            f.jobs.data.setName("Probe jobs");
+            f.counts.create(ctx.device,2048*4+(probeLookup()?2048*64*16:0),true);
+            f.counts.data.setName("Probe classification");
             if(!f.readback.create(ctx.device->getAllocator(),2048*4,D3D12_HEAP_TYPE_READBACK,
                                   D3D12_RESOURCE_STATE_COPY_DEST))
                 throw std::runtime_error("Probe statistics");
+            f.readback.setName("Probe readback");
         }
         auto inv=DirectX::XMMatrixInverse(nullptr,ctx.viewMatrix);
         DirectX::XMFLOAT3 p,forward;
@@ -179,6 +199,17 @@ public:
             f.table.upload(scheduler.table.data(),sizeof(scheduler.table));
             f.jobs.upload(scheduler.updates.data(),stats.updates*sizeof(ProbeUpdate));
         }
+        vgtrace::mark("Probe updates", stats.updates);
+        // Probe scheduling and relighting still run. Only the exact, immutable
+        // surface and exterior-column raster can be retained across frames.
+        surfaceReady=true;
+        if(previousReady && sameGrid && sameCover &&
+           !std::memcmp(&previousVolume,&d.volume,sizeof(previousVolume))) {
+            vgtrace::mark("GI reuse",grid);
+            return;
+        }
+        previousVolume=d.volume;
+        rhi::GraphicsDetail clearQuery(cmd.getGraphicsCommandList(),"GI Clear");
         d.cells=cells->uav.index;
         cmd.transitionBarrier(&cells->data,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         cmd.setComputeRootSignature(signature);
@@ -190,13 +221,15 @@ public:
         D3D12_RESOURCE_BARRIER b{};
         b.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;
         b.UAV.pResource=cells->data.getNative();
-        cmd.getGraphicsCommandList()->ResourceBarrier(1,&b);
+        vgtrace::barriers(cmd.getGraphicsCommandList(),1,&b);
+        clearQuery.finish();
+        rhi::GraphicsDetail captureQuery(cmd.getGraphicsCommandList(),"GI Capture",true);
         cmd.getGraphicsCommandList()->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
         cmd.setViewport({0,0,float(2*grid),float(2*grid),0,1});
         cmd.setScissorRect({0,0,LONG(2*grid),LONG(2*grid)});
         cmd.setPipelineState(voxelize);
         ctx.bindLightingData(cmd,d);
-        draw(DirectX::XMMatrixIdentity());
+        draw(DirectX::XMMatrixIdentity(),-1,d,voxelize);
         cmd.transitionBarrier(&cells->data,D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
     }
     void integrate(const RenderContext& ctx,rhi::d3d12CommandList& cmd,LightingData& d,const LightingData& capture) {
@@ -207,6 +240,7 @@ public:
         d.captureGrid=capture.captureGrid;
         d.cells=cells->srv.index;
         if(scheduler.updates.empty()) return;
+        rhi::GraphicsDetail traceQuery(cmd.getGraphicsCommandList(),"Probe Trace");
         d.pages=f.table.srv.index;
         d.jobs=f.jobs.srv.index;
         d.atlas=atlas->uav.index;
@@ -220,6 +254,8 @@ public:
         bind(ctx,cmd,d);
         cmd.dispatch(U(scheduler.updates.size()),1,1);
         cmd.transitionBarrier(&atlas->data,D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+        traceQuery.finish();
+        rhi::GraphicsDetail publishQuery(cmd.getGraphicsCommandList(),"Probe Publish");
         d.atlas=atlas->srv.index;
         cmd.transitionBarrier(&f.counts.data,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         bind(ctx,cmd,d);
@@ -228,6 +264,10 @@ public:
         cmd.dispatch(2048,1,1);
         cmd.transitionBarrier(&f.counts.data,D3D12_RESOURCE_STATE_COPY_SOURCE);
         cmd.getGraphicsCommandList()->CopyBufferRegion(f.readback.getNative(),0,f.counts.data.getNative(),0,2048*4);
+        if(probeLookup()) {
+            cmd.transitionBarrier(&f.counts.data,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            d.pages=f.counts.srv.index;
+        }
         f.counted=true;
     }
 };

@@ -1,4 +1,5 @@
 #include "renderer/graph/renderGraph.h"
+#include "core/resourceTrace.h"
 #include "core/logger.h"
 #include <stdexcept>
 #include <windows.h>
@@ -193,13 +194,46 @@ namespace renderer {
             for (auto handle : record.readsIndirect) transition(handle, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         }
 
+        resourceTrace::snapshot([&](std::ostream& out) {
+            for (const auto& res : resources)
+                out << "binding\t" << static_cast<void*>(res.physicalResource->getNative())
+                    << '\t' << res.name << '\t' << res.isImported << '\n';
+            unsigned index = 0;
+            for (const auto& pass : passRecords) {
+                ++index;
+                auto edge = [&](rgResourceHandle h, const char* role) {
+                    out << "edge\t" << resources[h.id].name << '\t' << index << '\t'
+                        << pass.passPtr->name << '\t' << role << '\n';
+                };
+                for (auto h : pass.reads) edge(h, "readPS");
+                for (auto h : pass.readsCompute) edge(h, "readCS");
+                for (auto h : pass.readsDepth) edge(h, "readDepth");
+                for (auto h : pass.readsCopySrc) edge(h, "readCopy");
+                for (auto h : pass.readsIndirect) edge(h, "readIndirect");
+                for (auto h : pass.writesCompute) edge(h, "writeCS");
+                for (auto h : pass.writesCopyDst) edge(h, "writeCopy");
+                for (auto [h, clear] : pass.writesRtv) {
+                    if (clear) edge(h, "clear");
+                    edge(h, "writeRT");
+                }
+                for (auto [h, clear] : pass.writesDepth) {
+                    if (clear) edge(h, "clear");
+                    edge(h, "writeDepth");
+                }
+                for (auto h : pass.presents) edge(h, "present");
+                for (auto h : pass.shaderResourceOuts) edge(h, "transitionSRV");
+            }
+        });
         return true;
     }
 
     void renderGraph::execute(d3d12CommandList* cmdList) {
         for (auto& record : passRecords) {
+            auto* list = cmdList->getGraphicsCommandList();
+            auto* detail = rhi::GpuTimestampProfiler::detail(list);
+            const auto setup = detail ? detail->beginZone((record.passPtr->name + " setup").c_str(),list) : -1;
             if (!record.autoBarriers.empty()) {
-                cmdList->getGraphicsCommandList()->ResourceBarrier(
+                vgtrace::barriers(cmdList->getGraphicsCommandList(),
                     static_cast<UINT>(record.autoBarriers.size()),
                     record.autoBarriers.data()
                 );
@@ -250,6 +284,7 @@ namespace renderer {
                 );
             }
 
+            if (detail) detail->endZone(setup,list);
             cmdList->beginEvent(100, 100, 200, record.passPtr->name.c_str());
             {
                 // One timestamp pair per pass. The zone brackets the pass's own commands

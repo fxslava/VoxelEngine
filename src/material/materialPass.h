@@ -1,4 +1,5 @@
 #pragma once
+#include "rhi/device/gpuTimestampProfiler.h"
 #include "material/atlas.h"
 #include "core/graphicsOptions.h"
 #include "compute/svo/wave41Trace.h"
@@ -62,9 +63,10 @@ class MaterialPass {
     wave6::CudaBatch cuda;
     std::vector<Sample> output;
 #endif
-    void allocate(Buffer& b,U bytes,D3D12_HEAP_TYPE heap,D3D12_RESOURCE_STATES state,bool writable=false){
+    void allocate(const char* label,Buffer& b,U bytes,D3D12_HEAP_TYPE heap,D3D12_RESOURCE_STATES state,bool writable=false){
         if(!b.create(device->getAllocator(),bytes,heap,state,writable?D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS:D3D12_RESOURCE_FLAG_NONE))
             throw std::runtime_error("Wave 6 buffer allocation failed");
+        b.setName(label);
     }
     rhi::bindlessIndex raw(Buffer& b,bool writable=false) {
         auto* registry=device->getRegistry();
@@ -89,7 +91,7 @@ class MaterialPass {
         D3D12_RESOURCE_BARRIER r{};
         r.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         r.Transition={b,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,from,to};
-        cmd->ResourceBarrier(1,&r);
+        vgtrace::barriers(cmd,1,&r);
     }
     template<int Plane>
     static void traceMaterial(const char* event,Key k,U slot,U generation) {
@@ -106,12 +108,15 @@ class MaterialPass {
             atlas.observeResidency(traceMaterial<0>,traceMaterial<1>,traceMaterial<2>);
         auto path=core::getAssetFullPath(L"shaders/w6Feedback.hlsl");
         clear=manager->getComputePSO("W6Clear",{path,L"Clear",L"cs_6_2",{}});
-        gather=manager->getComputePSO("W6Gather",{path,L"Gather",L"cs_6_2",{}});
+        std::vector<rhi::ShaderMacro> feedbackDefines;
+        if(core::graphicsOption("ISOLITH_W6_COALESCE",0,0,1))
+            feedbackDefines.push_back({L"W6_COALESCE",L"1"});
+        gather=manager->getComputePSO("W6Gather",{path,L"Gather",L"cs_6_2",feedbackDefines});
         // Feedback and the hash table keep their shader ABI. Only decoded slots scale.
-        allocate(pool,atlas.decoded.capacity()*1024,local,psRead,true);
+        allocate("Material pool",pool,atlas.decoded.capacity()*1024,local,psRead,true);
         LOG_INFO("[Materials] Decoded atlas {} KiB", atlas.decoded.capacity());
         poolView=raw(pool);poolWrite=raw(pool,true);
-        allocate(table,tableBytes,local,psRead);tableView=raw(table);
+        allocate("Material table",table,tableBytes,local,psRead);tableView=raw(table);
         index.resize(tableBytes/4);
         U count=device->getSettings().frameCount;
 #ifdef VOXEL_DX12_ONLY
@@ -123,14 +128,14 @@ class MaterialPass {
         scratch=capacity*8+feedbackBytes;
         for(U i=0;i<count;++i){
             auto& f=*frames.emplace_back(std::make_unique<Ring>());
-            allocate(f.feedback,feedbackBytes,readback,copyDst);
-            allocate(f.table,tableBytes,upload,D3D12_RESOURCE_STATE_GENERIC_READ);
+            allocate("Material f.feedback",f.feedback,feedbackBytes,readback,copyDst);
+            allocate("Material f.table",f.table,tableBytes,upload,D3D12_RESOURCE_STATE_GENERIC_READ);
 #ifdef VOXEL_DX12_ONLY
-            allocate(f.jobs,batchSize*sizeof(wave6::Job),upload,D3D12_RESOURCE_STATE_GENERIC_READ);
+            allocate("Material f.jobs",f.jobs,batchSize*sizeof(wave6::Job),upload,D3D12_RESOURCE_STATE_GENERIC_READ);
             f.jobView=raw(f.jobs);
-            allocate(f.time,16,readback,copyDst);
+            allocate("Material f.time",f.time,16,readback,copyDst);
 #else
-            allocate(f.staging,batchSize*1024,upload,D3D12_RESOURCE_STATE_GENERIC_READ);
+            allocate("Material f.staging",f.staging,batchSize*1024,upload,D3D12_RESOURCE_STATE_GENERIC_READ);
 #endif
             scratch+=feedbackBytes+tableBytes+f.jobs.getSize()+f.time.getSize()+f.staging.getSize();
         }
@@ -221,12 +226,12 @@ class MaterialPass {
         if(!latent || latent->getSize()!=b.halfCapacity*2){
             f.retired=std::move(latent); f.oldView=latentView;
             latent=std::make_unique<Buffer>();
-            allocate(*latent,b.halfCapacity*2,local,csRead);latentView=raw(*latent);
+            allocate("Material latent",*latent,b.halfCapacity*2,local,csRead);latentView=raw(*latent);
         }
         if(bytes){
             if(f.staging.getSize()<bytes) {
                 scratch-=f.staging.getSize();f.staging.destroy();
-                allocate(f.staging,(bytes+65535u)&~65535u,upload,D3D12_RESOURCE_STATE_GENERIC_READ);
+                allocate("Material f.staging",f.staging,(bytes+65535u)&~65535u,upload,D3D12_RESOURCE_STATE_GENERIC_READ);
                 scratch+=f.staging.getSize();
             }
             auto ptr=static_cast<char*>(f.staging.map());U offset=0;
@@ -244,7 +249,10 @@ class MaterialPass {
         cmd->SetComputeRoot32BitConstants(0,4,constants,0);
         cmd->SetPipelineState(decode);
         cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2*slot);
-        cmd->Dispatch(b.count,1,1);
+        {
+            rhi::GraphicsDetail decodeQuery(cmd,"Material decode");
+            vgtrace::dispatch(cmd,b.count,1,1);
+        }
         cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2*slot+1);
         cmd->ResolveQueryData(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2*slot,2,f.time.getNative(),0);
         barrier(cmd,pool.getNative(),write,psRead);
@@ -275,7 +283,7 @@ class MaterialPass {
             oracle.write(reinterpret_cast<const char*>(&b.halfCapacity),4);
             oracle.write(reinterpret_cast<const char*>(b.jobs),b.count*sizeof(wave6::Job));
             oracle.write(reinterpret_cast<const char*>(b.features),b.halfCapacity*2);
-            allocate(dump,b.count*1024,readback,copyDst);
+            allocate("Material dump",dump,b.count*1024,readback,copyDst);
             barrier(cmd,pool.getNative(),psRead,copySrc);
             for(U i=0;i<b.count;++i)cmd->CopyBufferRegion(dump.getNative(),i*1024,pool.getNative(),b.jobs[i].slot*1024,1024);
             barrier(cmd,pool.getNative(),copySrc,psRead);
@@ -333,13 +341,15 @@ public:
             U constants[]={rg.getSrvIndex(data.world),rg.getUavIndex(data.hash),rg.getUavIndex(data.list),
                            ctx.renderWidth|(ctx.renderHeight<<16)};
             cmd->SetComputeRoot32BitConstants(0,4,constants,0);
-            cmd->SetPipelineState(clear);cmd->Dispatch(1024,1,1);
-            D3D12_RESOURCE_BARRIER uav{};uav.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;cmd->ResourceBarrier(1,&uav);
-            cmd->SetPipelineState(gather);cmd->Dispatch((ctx.renderWidth+7)/8,(ctx.renderHeight+7)/8,1);
+            rhi::GraphicsDetail feedbackQuery(cmd,"Material feedback");
+            cmd->SetPipelineState(clear);vgtrace::dispatch(cmd,1024,1,1);
+            D3D12_RESOURCE_BARRIER uav{};uav.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;vgtrace::barriers(cmd,1,&uav);
+            cmd->SetPipelineState(gather);vgtrace::dispatch(cmd,(ctx.renderWidth+7)/8,(ctx.renderHeight+7)/8,1);
             auto src=rg.getResource(data.list)->getNative();
             barrier(cmd,src,write,copySrc);
             cmd->CopyBufferRegion(target.feedback.getNative(),0,src,0,feedbackBytes);
             barrier(cmd,src,copySrc,write);
+            feedbackQuery.finish();
             generate(cmd,target,slot,batch);
             atlas.publish();
             if(reset||batch.count)updateIndex(cmd,target);

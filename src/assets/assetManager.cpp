@@ -1,3 +1,4 @@
+#include "core/assetInput.h"
 #include "renderer/vertex.h"
 #include "assets/assetManager.h"
 #include "core/hash.h"
@@ -77,6 +78,7 @@ namespace core {
         }
 
         int width, height, channels;
+        filepath = core::assetInput(filepath).string();
         stbi_uc* pixels = stbi_load(filepath.c_str(), &width, &height, &channels, 4);
 
         if (!pixels) {
@@ -156,6 +158,7 @@ namespace core {
         std::string filepath = uri;
         const std::string prefix = "file://";
         if (uri.find(prefix) == 0) filepath = uri.substr(prefix.length());
+        filepath = core::assetInput(filepath).string();
 
         cgltf_options options = {};
         cgltf_data* data = nullptr;
@@ -513,6 +516,7 @@ namespace core {
         std::string filepath = uri;
         const std::string prefix = "file://";
         if (uri.find(prefix) == 0) filepath = uri.substr(prefix.length());
+        filepath = core::assetInput(filepath).string();
 
         std::ifstream file(filepath, std::ios::binary | std::ios::ate);
         if (!file.is_open()) {

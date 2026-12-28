@@ -291,7 +291,7 @@ namespace editor {
 
         cmdList.getGraphicsCommandList()->IASetVertexBuffers(0, 1, &geometry->vbView);
         cmdList.getGraphicsCommandList()->IASetIndexBuffer(&geometry->ibView);
-        cmdList.getGraphicsCommandList()->DrawIndexedInstanced(geometry->indexCount, 1, 0, 0, 0);
+        cmdList.drawIndexedInstanced(geometry->indexCount, 1, 0, 0, 0);
 
         cmdList.transitionBarrier(&entry.target, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         return true;

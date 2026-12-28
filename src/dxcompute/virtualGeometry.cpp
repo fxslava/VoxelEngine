@@ -122,6 +122,7 @@ void VirtualGeometryManager::initializeResources(rhi::graphicsDevice& dev) {
         for (auto& f : frames_)
             if (!f.elapsed.create(dev.getAllocator(), 16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST))
                 throw std::runtime_error("Cannot allocate grant feedback");
+            else f.elapsed.setName("Grant feedback");
     }
     LOG_INFO("DX12 geometry limits | mesh ceiling {} MiB | density {} slots", meshLimitMB_, slots);
     allocate(dev, pool_, slots * 33ull * 33 * 33 * 4, "Density with positive halo");
@@ -142,6 +143,7 @@ void VirtualGeometryManager::initializeResources(rhi::graphicsDevice& dev) {
         if ((trace_ || traceDecisions()) && !f.indirectProof.create(dev.getAllocator(), f.commands.getSize(),
                 D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST))
             throw std::runtime_error("Cannot allocate indirect draw trace");
+        if (f.indirectProof.isValid()) f.indirectProof.setName("Indirect proof");
     }
     LOG_INFO("DX12 geometry | {} density slots ({} bytes) | {} vertices per mesh buffer ({} bytes total)",
              slots, pool_.getSize(), capacity_, Frames * vertices_[0].getSize());
@@ -731,6 +733,7 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
     } else if (stableFrames_ < Frames) ++stableFrames_;
 
     vgtrace::mark("Record compute",front_);
+    vgtrace::CommandScope recorded;
     list_.reset(front_);
     auto* cmd = list_.getGraphicsCommandList();
     // Buffers decay to COMMON between submissions. The previous vertex
@@ -777,6 +780,7 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
     }
     list_.transitionBarrier(&f.commands,D3D12_RESOURCE_STATE_COMMON);
     DX_CHECK(cmd->Close());
+    recorded.finish();
 
     auto* compute = queue_.getNativeQueue();
     if (tick_ > Frames) DX_CHECK(compute->Wait(device_->getSimFence(), tick_-Frames));
@@ -820,6 +824,7 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
         std::all_of(protected_.begin(),protected_.end(),[&](Key k) {
             return residency_.drawable(k) && !residency_.needsRefresh(k);
         })) f.acknowledge=pendingRevision_;
+    packet.stableCover = reuse && !stats_.gpu.overflowPages && !stats_.gpu.deferredPages;
     packet.commands = &f.commands;
     packet.view = {vertices.getGpuAddress(), capacity_ * vertexBytes_, vertexBytes_};
     packet.ranges.clear();
@@ -828,7 +833,14 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
         const char* setting = std::getenv("ISOLITH_PAGE_CLIP");
         return !setting || *setting != '0';
     }();
-    const bool collect = clip && device_->integratedProfile();
+    static const bool traceMasks = vgtrace::stream() && core::graphicsOption("ISOLITH_PIPELINE_STATS",0,0,1);
+    packet.clipCamera = clip && device_->integratedProfile();
+    packet.traceMasks = traceMasks;
+    packet.traceTick = tick_;
+    packet.traceResident = stats_.resident;
+    packet.traceSelected = static_cast<unsigned>(visible_.size());
+    static const bool filter = core::graphicsOption("ISOLITH_CULL",0,0,7) != 0;
+    const bool collect = packet.clipCamera || traceMasks || filter;
     unsigned i = 0;
     for (auto* pages : {&batch_, &survivors_}) {
         for (auto& p : *pages) {

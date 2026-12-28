@@ -93,10 +93,22 @@ float3 inspectSun(float3 p,float3 n,float3 materialNormal,float sun,uint tile) {
 }
 
 float4 PSMain(VSOutput input) : SV_Target {
+#ifdef W6_FILTER
+    float4 worldPos = Textures[ld_worldPosTexIdx].Load(int3(input.position.xy,0));
+    float4 albedoMetal=0, normalRough=0, emissiveAo=0;
+    // The W6 terrain branch replaces all three material inputs, except for
+    // the early normal inspection view which still requires filtered normals.
+    [branch] if(!(w6Enabled!=0 && worldPos.w>1.5) || int(cine[3].x)==3) {
+        albedoMetal=Textures[ld_albedoTexIdx].SampleLevel(texSampler,input.uv,0);
+        normalRough=Textures[ld_normalTexIdx].SampleLevel(texSampler,input.uv,0);
+        emissiveAo=Textures[ld_emissiveAoTexIdx].SampleLevel(texSampler,input.uv,0);
+    }
+#else
     float4 albedoMetal = Textures[ld_albedoTexIdx].SampleLevel(texSampler, input.uv, 0);
     float4 normalRough = Textures[ld_normalTexIdx].SampleLevel(texSampler, input.uv, 0);
     float4 emissiveAo  = Textures[ld_emissiveAoTexIdx].SampleLevel(texSampler, input.uv, 0);
     float4 worldPos    = Textures[ld_worldPosTexIdx].Load(int3(input.position.xy,0));
+#endif
 
     float3 albedo = albedoMetal.rgb;
     float metallic = albedoMetal.a;

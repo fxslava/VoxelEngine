@@ -1,3 +1,4 @@
+#include "core/assetInput.h"
 #pragma once
 #include "material/contract.h"
 #include "core/logger.h"
@@ -51,7 +52,7 @@ inline nlohmann::json read(const std::string& scene, const nlohmann::json& embed
                            const std::string& snapshot) {
     if (scene.empty()) return {};
     try {
-        const auto path = sidecar(scene);
+        const auto path = core::assetInput(sidecar(scene));
         if (!fs::exists(path)) return embedded;
         if (fs::file_size(path)>65536) throw std::runtime_error("Oversized material recipe");
         std::ifstream input(path);
@@ -86,7 +87,7 @@ inline void load(const std::string& scene, const nlohmann::json& embedded = null
             next.gain = j.value("gain",next.gain);
             next.view = j.value("view",next.view);
             auto field = j.value("field",std::string{});
-            if (!field.empty()) next.field = (path.parent_path()/field).lexically_normal().string();
+            if (!field.empty()) next.field = core::assetInput((path.parent_path()/field).lexically_normal()).string();
             authored = true;
         }
         auto number = [](const char* name,int& n) {
@@ -159,7 +160,7 @@ inline bool save(const std::string& scene) {
     try {
         if (scene.empty()) throw std::runtime_error("Save the scene first");
         auto j = capture(scene);
-        std::ifstream input(scene, std::ios::binary);
+        std::ifstream input(core::assetInput(scene), std::ios::binary);
         const auto document = nlohmann::json::parse(input);
         if (document.contains("virtualMaterial"))
             j["overrideSnapshot"] = document.at("voxelSnapshot").at("id");

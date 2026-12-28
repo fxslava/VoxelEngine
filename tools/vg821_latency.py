@@ -24,9 +24,13 @@ def elapsed(start, end):
     return round((end-start)/1000, 4) if None not in (start, end) else None
 
 
+def terrain_times(passes):
+    return passes.get('GBuffer terrain', passes.get('Render_Voxel_Shells_And_Tiles', (None, None)))
+
+
 def endpoints(frame, start, graphics, presents):
     passes = graphics[frame]
-    terrain = passes.get('Render_Voxel_Shells_And_Tiles', (None, None))[1]
+    terrain = terrain_times(passes)[1]
     tonemap = passes.get('Tonemap_Pass', (None, None))[1]
     present = presents[frame]
     return dict(terrain_end_us=terrain,tonemap_end_us=tonemap,present_return_us=present,
@@ -81,8 +85,14 @@ def center_pages(folder):
     Near seams a cap or adjacent cell may supply the pixel, so omit boundary
     ties. This is pixel evidence with inferred ownership, not a primitive ID.
     """
-    scene=json.loads((folder/'run.json').read_text())['scene']
-    world=json.loads((Path(__file__).resolve().parents[1]/'assets/scenes'/(scene+'.scene')).read_text())['voxelWorld']
+    run=json.loads((folder/'run.json').read_text())
+    scene='assets/scenes/'+run['scene']+'.scene'
+    asset=Path(__file__).resolve().parents[1]/scene
+    manifest=run.get('env',{}).get('ISOLITH_ASSET_MAP')
+    if manifest:
+        inputs=dict(line.split('\t',1) for line in Path(manifest).read_text(encoding='utf8').splitlines())
+        asset=Path(inputs[scene])
+    world=json.loads(asset.read_text())['voxelWorld']
     lo=world['worldMin']
     width=(world['worldMax'][0]-lo[0])/world['gridX']
     points={}
@@ -199,7 +209,7 @@ def analyze(folder, log, previews, control, inputs, samples):
             pixel=next((d for d in sorted(candidates) if points.get(d[0])==d[2]),None)
             if pixel:
                 frame_id,pixel_rev,pixel_key,*_=pixel
-                stamp=graphics[frame_id].get('Render_Voxel_Shells_And_Tiles',(None,None))[1]
+                stamp=terrain_times(graphics[frame_id])[1]
                 row.update(pixel_revision=pixel_rev,pixel_key=pixel_key,
                            pixel_match='exact' if pixel_rev==v else 'coalesced',
                            pixel_delay_frames=frame_id-frame,input_to_pixel_ms=elapsed(start,stamp))
@@ -211,7 +221,7 @@ def analyze(folder, log, previews, control, inputs, samples):
             gpu = compute[bake]
             gpu_start = min(a for a,b in gpu.values())
             gpu_end = max(b for a,b in gpu.values())
-            terrain_begin = graphics[f].get('Render_Voxel_Shells_And_Tiles',(None,None))[0]
+            terrain_begin = terrain_times(graphics[f])[0]
             match = 'exact' if v==rev else 'coalesced'
             row.update(match=match,cover_revision=rev,key=key,lod=key[0],slot=slot,vertices=vertices,
                        bake_frame=bake,draw_frame=f,draw_delay_frames=f-frame,rank=rank,

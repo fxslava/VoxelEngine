@@ -8,6 +8,7 @@
 #include <mutex>
 #ifdef VOXEL_DX12_ONLY
 #include <d3d12.h>
+#include "core/resourceTrace.h"
 #include <d3dcompiler.h>
 #include "dxcompute/workerTimestamps.h"
 #include "core/graphicsOptions.h"
@@ -83,8 +84,10 @@ struct Worker {
         d.Height=d.SampleDesc.Count=d.DepthOrArraySize=d.MipLevels=1;
         d.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         d.Flags=flags;
-        return SUCCEEDED(device->CreateCommittedResource(&properties,D3D12_HEAP_FLAG_NONE,&d,state,nullptr,
+        const bool ok = SUCCEEDED(device->CreateCommittedResource(&properties,D3D12_HEAP_FLAG_NONE,&d,state,nullptr,
                                                         IID_PPV_ARGS(&resource)));
+        if (ok) resourceTrace::track(resource.Get(), "Brush");
+        return ok;
     }
     bool init() {
         D3D12_COMMAND_QUEUE_DESC desc{};
@@ -138,6 +141,7 @@ struct Worker {
         d.Format=DXGI_FORMAT_R16_UNORM;
         if(FAILED(device->CreateCommittedResource(&properties,D3D12_HEAP_FLAG_NONE,&d,
                   D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&texture)))) return false;
+        resourceTrace::track(texture.Get(), "Brush mask");
         D3D12_TEXTURE_COPY_LOCATION src{},dst{};
         src.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
         UINT64 bytes=0;

@@ -1,3 +1,4 @@
+#include "core/assetInput.h"
 #include "compute/svo/terrainAuthoring.h"
 #include <cstring>
 #include <fstream>
@@ -124,7 +125,7 @@ public:
         const uint64_t samples=uint64_t(options.width)*options.height;
         if (!samples || samples>uint64_t(INT64_MAX)/stride) return false;
         length=samples*stride;
-        input.open(options.path,std::ios::binary|std::ios::ate);
+        input.open(core::assetInput(options.path),std::ios::binary|std::ios::ate);
         if (!input || input.tellg()!=std::streamoff(length)) return false;
         window.resize(slots*block);
         progress.scratchPeak+=window.size()+sizeof(tags);

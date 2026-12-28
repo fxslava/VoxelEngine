@@ -22,6 +22,12 @@ namespace compute::render {
         // Optional per-command centers in the same grid as the mesh vertices.
         // The complete ranges remain authoritative for shadows and GI.
         std::vector<DirectX::XMFLOAT3> gridCenters;
+        // Only true after the producer has proved identical published layouts
+        // in both frame slots, with no admissions, refresh or fallback.
+        bool stableCover = false;
+        bool clipCamera = false, traceMasks = false;
+        uint64_t traceTick = 0;
+        unsigned traceResident = 0, traceSelected = 0;
         float focalPixels = 0;
         unsigned albedo = 0, normal = 0;
         // Match the CUDA display controls. Hiding a cascade must leave the

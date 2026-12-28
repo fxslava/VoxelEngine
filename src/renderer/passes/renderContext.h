@@ -35,6 +35,9 @@ namespace renderer {
         uint32_t displayWidth = 0;
         uint32_t displayHeight = 0;
 
+        // Optional capture sink. Valid only while recording this graph.
+        const std::string* captureOutput = nullptr;
+        gpuResource** captureSunDepth = nullptr;
         gpuResource* currentBackBuffer = nullptr;
         D3D12_CPU_DESCRIPTOR_HANDLE currentRtv{ 0 };
 

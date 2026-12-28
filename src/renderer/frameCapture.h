@@ -12,6 +12,9 @@ namespace renderer {
         void record(rhi::graphicsDevice&, rhi::d3d12CommandList&, rhi::gpuResource&,
                     D3D12_RESOURCE_STATES restore);
         void save(rhi::graphicsDevice&, const std::string& path);
+        // Requires completion of this command list (the paired PNG save flushes it).
+        void saveShadowStats(const std::string& path, unsigned side, unsigned count);
+        void saveDepthAfterFlush(const std::string& path);
     private:
         rhi::gpuBuffer capture;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};

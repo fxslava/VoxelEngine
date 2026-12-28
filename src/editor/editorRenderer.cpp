@@ -23,6 +23,7 @@
 
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -100,10 +101,8 @@ namespace editor {
                              device.getMainQueue(), &rtvHeap, device.getRegistry());
         frameGraph.initialize(&rtManager);
 
-        // 48 zones covers every pass of the hybrid pipeline several times over, plus the
-        // three the frame itself opens. The graph is handed the profiler rather than
-        // reaching for a global, so a graph built without one simply records nothing.
-        gpuProfiler.initialize(device.getNativeDevice(), device.getMainQueue(), 48, frameCount);
+        // The optional timeline adds pass setup, per-cascade and probe subranges.
+        gpuProfiler.initialize(device.getNativeDevice(), device.getMainQueue(), vgtrace::stream() ? 128 : 48, frameCount);
         frameGraph.setGpuProfiler(&gpuProfiler);
 
         DX_CHECK(staging.initialize(&device, &pipelineManager, 64ull * 1024 * 1024) ? S_OK : E_FAIL);
@@ -289,7 +288,7 @@ namespace editor {
         ImGui::NewFrame();
     }
 
-    void EditorRenderer::renderScene(entt::registry& registry) {
+    void EditorRenderer::renderScene(entt::registry& registry, rhi::gpuResource** sunDepth) {
         if (!sceneTarget.isValid() || !activePipeline) return;
 
         const uint32_t frameIndex = device.getFrameIndex();
@@ -297,6 +296,8 @@ namespace editor {
         const uint32_t height = sceneTarget.getHeight();
 
         renderer::RenderContext ctx;
+        ctx.captureSunDepth = sunDepth;
+        if (sunDepth) ctx.captureOutput = &capturePath;
         ctx.device         = &device;
         ctx.dynamicBuffers = &dynamicBuffers;
         ctx.registry       = &registry;
@@ -377,6 +378,9 @@ namespace editor {
         ID3D12DescriptorHeap* heaps[] = { device.getRegistry()->getHeap() };
         nativeList->SetDescriptorHeaps(1, heaps);
 
+        vgtrace::CommandScope recorded;
+        recorded.graphics = true;
+        rhi::gpuResource* sunDepth=nullptr;
         gpuProfiler.beginFrame(core::Profiler::get().currentFrame(), nativeList);
 
         {
@@ -388,7 +392,7 @@ namespace editor {
         {
             PROFILE_CPU_LANE(core::ProfileLane::Render, "Scene graph");
             PROFILE_GPU_D3D12(&gpuProfiler, "Scene", nativeList);
-            renderScene(registry);
+            renderScene(registry, capturePath.empty() ? nullptr : &sunDepth);
         }
 
         {
@@ -401,7 +405,16 @@ namespace editor {
 
             D3D12_CPU_DESCRIPTOR_HANDLE rtv = backBuffer.getRtv().cpuHandle;
             nativeList->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-            ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), nativeList);
+            auto* data = ImGui::GetDrawData();
+            if (vgtrace::recording && data) {
+                uint64_t commands = 0;
+                for (int i=0; i<data->CmdListsCount; ++i) commands += data->CmdLists[i]->CmdBuffer.Size;
+                vgtrace::mark("ImGui commands",commands);
+            }
+            {
+                rhi::GraphicsDetail gui(nativeList, "ImGui");
+                ImGui_ImplDX12_RenderDrawData(data, nativeList);
+            }
 
             frameList.transitionBarrier(&backBuffer, D3D12_RESOURCE_STATE_PRESENT);
         }
@@ -409,16 +422,26 @@ namespace editor {
         // Before close(), because ResolveQueryData is a command like any other.
         gpuProfiler.endFrame(nativeList);
         renderer::FrameCapture capture, uiCapture;
+        std::optional<renderer::FrameCapture> depthCapture, sunCapture;
         if (!capturePath.empty()) {
             capture.record(device, frameList, sceneTarget, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             uiCapture.record(device,frameList,backBuffers[frameIndex],D3D12_RESOURCE_STATE_PRESENT);
+            if (core::graphicsOption("ISOLITH_DEPTH_CAPTURE", 0, 0, 1)) {
+                auto* depth = device.getDepthTexture();
+                if (depth->getWidth() != sceneTarget.getWidth() || depth->getHeight() != sceneTarget.getHeight())
+                    throw std::runtime_error("Depth and viewport dimensions disagree");
+                depthCapture.emplace().record(device, frameList, *depth, depth->getState());
+                if (sunDepth) sunCapture.emplace().record(device,frameList,*sunDepth,sunDepth->getState());
+            }
         }
 
         {
             PROFILE_CPU_LANE(core::ProfileLane::Render, "Queue submission");
+            recorded.finish();
             frameList.close();
 
             if (waitSimValue > 0) {
+                vgtrace::mark("Graphics wait queued",waitSimValue);
                 DX_CHECK(device.getMainQueue()->getNativeQueue()->Wait(device.getSimFence(), waitSimValue));
             }
 
@@ -438,6 +461,9 @@ namespace editor {
         rtManager.endFrame();
         if (!capturePath.empty()) {
             capture.save(device, capturePath);
+            if (depthCapture) depthCapture->saveDepthAfterFlush(capturePath + ".depth");
+            if (sunCapture) sunCapture->saveShadowStats(capturePath+".sun.csv",
+                gLightingSettings.resolution,gLightingSettings.cascades);
             uiCapture.save(device, capturePath + ".ui.png");
             capturePath.clear();
         }

@@ -1,4 +1,7 @@
+#include "core/assetInput.h"
+#include "core/vgTrace.h"
 #include "dxcompute/density.h"
+#include "core/resourceTrace.h"
 #include "dxcompute/dispatchPages.h"
 #include "compute/svo/csgCompiler.h"
 #include "compute/svo/splineUpload.h"
@@ -323,7 +326,7 @@ namespace dxcompute {
         const auto directory = editor::editDirectory(scene);
         if (directory.empty()) throw std::runtime_error("Missing scene generation");
         if (std::filesystem::exists(directory / "edits.vxd") ||
-            std::filesystem::exists(directory / "terrain.vta")) {
+            std::filesystem::exists(core::assetInput(directory / "terrain.vta"))) {
             auto edits = editor::openEditsIn(directory);
             if (!editor::bindEditGrid(edits,core::SceneSerializer::voxelSettingsOf(registry_)))
                 throw std::runtime_error("Invalid edit journal or incompatible grid");
@@ -382,7 +385,7 @@ namespace dxcompute {
                 scene.get<core::VoxelLayerComponent>(e).source != core::VoxelLayerSource::Frozen) return false;
             const auto id = scene.get<core::UUIDComponent>(e).value;
             auto asset = std::make_shared<LayerAsset>();
-            asset->path = dir / (core::uuidToString(id) + ".voxel");
+            asset->path = core::assetInput(dir / (core::uuidToString(id) + ".voxel"));
             asset->source = std::make_shared<RawLayer>(asset->path,grid,id);
             if (!asset->source->preflight()) return false;
             assets.push_back(std::move(asset));
@@ -621,6 +624,7 @@ namespace dxcompute {
             desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             check(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload)), "Density upload");
+            resourceTrace::track(upload.Get(), "Density upload");
             upload->SetName(L"CSG, frozen, VXD and virtual terrain staging");
         }
         D3D12_RANGE noReads{};
@@ -647,9 +651,9 @@ namespace dxcompute {
             D3D12_RESOURCE_BARRIER barrier{};
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
             barrier.UAV.pResource = density;
-            list->ResourceBarrier(1,&barrier);
+            vgtrace::barriers(list,1,&barrier);
             list->SetComputeRoot32BitConstant(2,1,11);
-            list->Dispatch((33*33*33 + 127) / 128,1,1);
+            vgtrace::dispatch(list,(33*33*33 + 127) / 128,1,1);
         }
     }
 }

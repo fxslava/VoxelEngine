@@ -1,4 +1,4 @@
-﻿#include "renderer/passes/standardPasses.h"
+#include "renderer/passes/standardPasses.h"
 #include "material/materialPass.h"
 #include "renderer/terrainLighting.h"
 #include "core/debugVariable.h"
@@ -90,9 +90,13 @@ namespace renderer {
         globalRootSignature = globalRS;
         std::wstring path = core::getAssetFullPath(L"shaders/lighting.hlsl");
 
+        std::vector<rhi::ShaderMacro> defines;
+        if(probeLookup()) defines.push_back({L"PROBE_LOOKUP",L"1"});
+        if(core::graphicsOption("ISOLITH_W6_FILTER",0,0,1))
+            defines.push_back({L"W6_FILTER",L"1"});
         pso = pManager->getGraphicsPSO("LightingPSO",
             { path, L"VSMain", L"vs_6_2", {} },
-            { path, L"PSMain", L"ps_6_2", {} },
+            { path, L"PSMain", L"ps_6_2", defines },
             {},
             { DXGI_FORMAT_R16G16B16A16_FLOAT },
             DXGI_FORMAT_UNKNOWN,
@@ -221,6 +225,7 @@ namespace renderer {
                 if(cinematic(ctx)) {
                     static const auto epoch=std::chrono::steady_clock::now();
                     float seconds=std::chrono::duration<float>(std::chrono::steady_clock::now()-epoch).count();
+                    if(std::getenv("ISOLITH_FIXED_REPLAY")) seconds=float(ctx.absoluteFrameCount)/60.f;
                     v[3]={float(c.diagnostic),seconds,float(taaRunsThisFrame(ctx)),float(ctx.absoluteFrameCount%4096)};
                     v[20]={ao?float(rgCtx.getSrvIndex(data.aoMap)):-1.f,
                            float(c.atmosphere||c.heightFog||c.mist||c.localFog||c.volumetric||c.diagnostic==5||c.diagnostic==6),
@@ -250,9 +255,11 @@ namespace renderer {
 
                 terrain->bind(lightData,ctx.frameIndex);
                 lighting->integrate(ctx,cmdList,lightData);
+                rhi::GraphicsDetail composition(cmdList.getGraphicsCommandList(),"Deferred composition");
                 cmdList.setPipelineState(pso.Get());
                 ctx.bindLightingData(cmdList, lightData);
 				cmdList.drawInstanced(3, 1, 0, 0);
+                composition.finish();
                 lighting->end(ctx,cmdList);
             }
         );

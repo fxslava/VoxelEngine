@@ -20,6 +20,7 @@ namespace rhi {
     private:
         graphicsSettings settings;
         bool integrated = false;
+        bool allowTearing = false;
 
         Microsoft::WRL::ComPtr<IDXGIFactory4> dxgiFactory;
         Microsoft::WRL::ComPtr<ID3D12Device> d3dDevice;

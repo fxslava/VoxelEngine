@@ -66,9 +66,10 @@ list(REMOVE_ITEM EDITOR_SOURCES
     commands/commandHistory.cpp commands/editorCommands.cpp)
 list(TRANSFORM EDITOR_SOURCES PREPEND "src/editor/")
 enable_language(RC)
+set(ISOLITH_ICON "${CMAKE_CURRENT_SOURCE_DIR}/assets/branding/ISOLITH.ico" CACHE FILEPATH "Verified editor icon")
 configure_file(src/editor/ISOLITH.rc.in ISOLITH.rc @ONLY)
 set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/ISOLITH.rc" PROPERTY
-    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/branding/ISOLITH.ico")
+    OBJECT_DEPENDS "${ISOLITH_ICON}")
 target_sources(EditorApp PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/ISOLITH.rc")
 add_executable(EditorDx12 WIN32 ${_native_compute} ${_native_renderer} ${EDITOR_SOURCES}
     "${CMAKE_CURRENT_BINARY_DIR}/ISOLITH.rc" src/editor/ISOLITH.manifest

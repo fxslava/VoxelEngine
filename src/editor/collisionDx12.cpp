@@ -1,4 +1,5 @@
 #include "editor/collisionEmitter.h"
+#include "core/resourceTrace.h"
 
 #include <d3d12.h>
 #include <d3dcompiler.h>
@@ -32,8 +33,10 @@ namespace editor {
             const auto state = type == D3D12_HEAP_TYPE_UPLOAD ? D3D12_RESOURCE_STATE_GENERIC_READ :
                                type == D3D12_HEAP_TYPE_READBACK ? D3D12_RESOURCE_STATE_COPY_DEST :
                                D3D12_RESOURCE_STATE_COMMON;
-            return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            const bool ok = SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
                 state, nullptr, IID_PPV_ARGS(&resource)));
+            if (ok) resourceTrace::track(resource.Get(), "Collision");
+            return ok;
         }
 
         // All resources belong to one worker. No renderer queue, command allocator,

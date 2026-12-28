@@ -1,3 +1,4 @@
+#include "core/assetInput.h"
 #include "editor/editorScene.h"
 #include "editor/materialRecipe.h"
 #include "editor/sceneEdits.h"
@@ -716,11 +717,12 @@ namespace editor {
                         uint64_t revision, uint64_t terrainRevision, const EditorScene::LayerWriter& writer,
                         std::vector<std::string> names, const std::atomic<bool>& cancel) {
             if (path.empty() || cancel.load()) return false;
-            if (!edits && fs::exists(path)) {
+            if (!edits && fs::exists(core::assetInput(path))) {
                 const auto old = editDirectory(path);
-                if (old.empty() || fs::exists(old / "edits.vxd") || fs::exists(old / "terrain.vta")) return false;
+                if (old.empty() || fs::exists(core::assetInput(old / "edits.vxd")) ||
+                    fs::exists(core::assetInput(old / "terrain.vta"))) return false;
             }
-            if (!edits && fs::exists(layerRoot(path) / "edits.vxd")) return false;
+            if (!edits && fs::exists(core::assetInput(layerRoot(path) / "edits.vxd"))) return false;
 
             Json document = Json::parse(text);
             if (!recipe.is_null()) document["virtualMaterial"] = recipe;
@@ -779,11 +781,11 @@ namespace editor {
             auto names = layerNames(scene);
             if (manifest->at("revision").get<uint64_t>()) names.push_back("edits.vxd");
             if (manifest->value("terrainRevision", uint64_t{})) names.push_back("terrain.vta");
-            if (files.contains("terrain.vta") != fs::exists(directory / "terrain.vta")) return false;
+            if (files.contains("terrain.vta") != fs::exists(core::assetInput(directory / "terrain.vta"))) return false;
             if (names.size() != files.size()) return false;
             for (const auto& name : names) {
                 Json info;
-                if (!measure(directory / name, info, cancel) || files.at(name) != info) return false;
+                if (!measure(core::assetInput(directory / name), info, cancel) || files.at(name) != info) return false;
             }
             return files.contains("edits.vxd") == fs::exists(directory / "edits.vxd");
         }
@@ -813,7 +815,7 @@ namespace editor {
                                                         const LoadLayers& layers,
                                                         const std::atomic<bool>& cancel) {
         auto candidate = std::make_unique<entt::registry>();
-        std::ifstream input(path, std::ios::binary);
+        std::ifstream input(core::assetInput(path), std::ios::binary);
         if (!input) return {path, "Cannot read the scene file.", nullptr};
         const auto document = Json::parse(input);
         const auto directory = editDirectory(path, document);
@@ -896,7 +898,7 @@ namespace editor {
             // previously materialized scene. Explicitly disable its stale recipe.
             Json recipe;
             if (material::authored || material::unresolved || wave6::settings.enabled ||
-                fs::exists(material::sidecar(path)))
+                fs::exists(core::assetInput(material::sidecar(path))))
                 recipe = material::capture(path);
             auto text = core::SceneSerializer::toJson(world, fs::path(path).stem().string());
             auto properties=captureLayerSettings(edits);

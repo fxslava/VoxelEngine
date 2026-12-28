@@ -9,6 +9,12 @@
 
 #include "renderer/terrainLighting.h"
 #include <cstring>
+#ifdef VOXEL_DX12_ONLY
+#include "renderer/passes/pageMaskTrace.h"
+#include "renderer/passes/pageCull.h"
+#include <fstream>
+#include <iomanip>
+#endif
 
 namespace renderer {
     IndirectVoxelPass::IndirectVoxelPass(compute::render::VoxelRenderManager* voxelRenderer) : iRenderPass("IndirectVoxelPass"), voxelManager(voxelRenderer), lighting(std::make_shared<TerrainLighting>()) {}
@@ -32,6 +38,7 @@ namespace renderer {
 
         std::vector<rhi::ShaderMacro> vertexDefines;
 #ifdef VOXEL_DX12_ONLY
+        cull = std::make_shared<PageCull>(device);
         const auto stride = core::terrainVertexBytes(device->integratedProfile());
         if (stride != 60) {
             vertexDefines.push_back({L"ISOLITH_VERTEX_BYTES", std::to_wstring(stride)});
@@ -246,6 +253,8 @@ namespace renderer {
                 voxelData.voxelSize       = config.getVoxelSizeX();
                 ctx.bindVoxelWorldData(cmdList, voxelData);
 
+                rhi::GraphicsDetail terrainQuery(cmdList.getGraphicsCommandList(), "GBuffer terrain", true);
+                vgtrace::Scope selection("Camera selection and draw recording");
                 const bool wireframe = isWireframeMode(ctx.viewMode);
 
 #ifndef VOXEL_DX12_ONLY
@@ -295,8 +304,30 @@ namespace renderer {
                 list->IASetVertexBuffers(0, 1, &voxelManager->view);
                 list->IASetIndexBuffer(nullptr);
                 cmdList.setPipelineState(wireframe ? shellMeshSolidWireframePSO.Get() : shellMeshSolidPSO.Get());
+                PageMaskTrace cameraMask(*voxelManager);
+                cull->begin(ctx,*voxelManager);
+                auto modelFor = [&](unsigned lod) {
+                    const float step = config.getVoxelSizeX() * (1u << lod);
+                    return DirectX::XMMatrixScaling(step,step,step) * DirectX::XMMatrixTranslation(
+                        config.worldMin.x,config.worldMin.y,config.worldMin.z);
+                };
+                const bool compactCamera = cull->filter(ctx,cmdList,*voxelManager,1,
+                    wireframe ? shellMeshSolidWireframePSO.Get() : shellMeshSolidPSO.Get(),
+                    [&](unsigned lod) {
+                        return DirectX::XMMatrixTranspose(modelFor(lod)*ctx.viewMatrix*jitteredProj);
+                    });
                 auto* commands = rgCtx.getResource(data.meshChunkCmds[0]);
-                for (const auto& range : voxelManager->ranges) {
+                std::ofstream projections;
+                if(ctx.captureOutput && voxelManager->traceMasks) {
+                    projections.open(*ctx.captureOutput+".mvp");
+                    projections << std::setprecision(9);
+                }
+                // Independent experiment. Only change the order of whole LOD ranges
+                // for opaque camera draws. Preserve cut selection and per-range order.
+                static const bool nearFirst=core::graphicsOption("ISOLITH_NEAR_FIRST",0,0,1)!=0;
+                const auto& ranges=voxelManager->ranges;
+                for (size_t r=0; r<ranges.size(); ++r) {
+                    const auto& range=ranges[nearFirst ? ranges.size()-1-r : r];
                     const uint32_t lod = range.lod;
                     if (!voxelManager->drawsLod(lod)) continue;
                     const float step = config.getVoxelSizeX() * (1u << lod);
@@ -332,13 +363,27 @@ namespace renderer {
                     constants.extraData = packVoxelMeshDebug(
                         static_cast<VoxelMeshDebugMode>(voxelManager->meshDebugMode()), lod, 0);
                     cmdList.pushGraphicsConstants(constants);
+                    if(projections.is_open()) {
+                        DirectX::XMFLOAT4X4 m;
+                        DirectX::XMStoreFloat4x4(&m,sceneData.mvp);
+                        projections << voxelManager->traceTick << ' ' << lod;
+                        for(auto& row:m.m) for(float value:row) projections << ' ' << value;
+                        projections << '\n';
+                    }
+                    cameraMask.test(range,sceneData.mvp);
+                    if (compactCamera) {
+                        cameraMask.compact(range);
+                        cull->draw(cmdList,cmdSigDrawInstanced.Get(),range.first,range.count);
+                        continue;
+                    }
                     const auto draw = [&](unsigned first, unsigned count) {
+                        cameraMask.submit(first,count);
                         cmdList.executeIndirect(cmdSigDrawInstanced.Get(), count, commands,
                                                 UINT64(first)*sizeof(D3D12_DRAW_ARGUMENTS));
                     };
                     const auto& centers = voxelManager->gridCenters;
                     const unsigned end = range.first + range.count;
-                    if (end > centers.size()) {
+                    if (!voxelManager->clipCamera || end > centers.size()) {
                         draw(range.first, range.count);
                         continue;
                     }
@@ -459,16 +504,31 @@ namespace renderer {
                         if (rasterLodPath()) smoothConstants.extraData = (lod & 15u) << 4;
                         cmdList.pushGraphicsConstants(smoothConstants);
 
-                        cmdList.getGraphicsCommandList()->DrawIndexedInstanced(voxelManager->getSmoothMeshIndexCount(lod), 1, 0, 0, 0);
+                        cmdList.drawIndexedInstanced(voxelManager->getSmoothMeshIndexCount(lod), 1, 0, 0, 0);
 
                     }
 
 #endif
                 }
 
+#ifdef VOXEL_DX12_ONLY
+                cameraMask.emit("GBuffer terrain",ctx.renderWidth*ctx.renderHeight);
+#endif
+                selection.finish();
+                terrainQuery.finish();
                 // Reuse the complete spatial cover, including behind-camera chunks.
                 // No Vista feedback or new residency requests from these draws.
-                lighting->capture(ctx,cmdList,[&](DirectX::XMMATRIX vp) {
+                bool stableCover = false;
+#ifdef VOXEL_DX12_ONLY
+                stableCover = voxelManager->stableCover;
+#endif
+                lighting->capture(ctx,cmdList,stableCover,[&](DirectX::XMMATRIX vp, int cascade,
+                                                   const LightingData& capture, ID3D12PipelineState* restore) {
+#ifdef VOXEL_DX12_ONLY
+                    const bool compactLight = cull->filter(ctx,cmdList,*voxelManager,cascade<0 ? 4 : 2,
+                        restore,[&](unsigned lod) { return DirectX::XMMatrixTranspose(modelFor(lod)*vp); },
+                        cascade<0 ? &capture : nullptr);
+#endif
                     auto draw = [&](DirectX::XMMATRIX transform, uint32_t count,
                                     gpuResource* args, uint32_t first) {
                         if (!count) return;
@@ -476,16 +536,31 @@ namespace renderer {
                         scene.model = DirectX::XMMatrixTranspose(transform);
                         scene.mvp = DirectX::XMMatrixTranspose(transform * vp);
                         ctx.bindSceneData(cmdList,scene);
+#ifdef VOXEL_DX12_ONLY
+                        if (compactLight) {
+                            cull->draw(cmdList,cmdSigDrawInstanced.Get(),first,count);
+                            return;
+                        }
+#endif
                         cmdList.executeIndirect(cmdSigDrawInstanced.Get(),count,args,
                             UINT64(first)*sizeof(D3D12_DRAW_ARGUMENTS));
                     };
 #ifdef VOXEL_DX12_ONLY
+                    PageMaskTrace mask(*voxelManager);
                     for (const auto& range : voxelManager->ranges) {
                         float s = config.getVoxelSizeX() * (1u << range.lod);
-                        draw(DirectX::XMMatrixScaling(s,s,s) * DirectX::XMMatrixTranslation(
-                            config.worldMin.x, config.worldMin.y, config.worldMin.z),
-                            range.count,commands,range.first);
+                        const auto model = DirectX::XMMatrixScaling(s,s,s) * DirectX::XMMatrixTranslation(
+                            config.worldMin.x, config.worldMin.y, config.worldMin.z);
+                        if (voxelManager->traceMasks) {
+                            mask.test(range,DirectX::XMMatrixTranspose(model*vp),cascade<0 ? &capture : nullptr);
+                            if (compactLight) mask.compact(range);
+                            else mask.submit(range.first,range.count);
+                        }
+                        draw(model,range.count,commands,range.first);
                     }
+                    static constexpr const char* labels[]={"Shadow 0","Shadow 1","Shadow 2","Shadow 3"};
+                    const auto side=cascade<0 ? 2*capture.captureGrid : unsigned(gLightingSettings.resolution);
+                    mask.emit(cascade<0 ? "GI Capture" : labels[cascade],side*side);
 #else
                     if (!cachedMesh) {
                         for (uint32_t lod=0; lod<compute::svo::SVO_LEGACY_LODS; ++lod) {
@@ -521,6 +596,9 @@ namespace renderer {
     }
 
     void IndirectVoxelPass::destroy() {
+#ifdef VOXEL_DX12_ONLY
+        cull.reset();
+#endif
         shellMeshPSO.Reset();
         tilePSO.Reset();
         shellMeshWireframePSO.Reset();

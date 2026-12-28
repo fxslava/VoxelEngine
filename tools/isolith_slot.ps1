@@ -1,7 +1,7 @@
 #requires -Version 7.3
 [CmdletBinding()]
 param(
-    [Parameter(Position=0,Mandatory)][ValidateSet('status','acquire','hold','release','cleanup','retire','publish','benchmark')]
+    [Parameter(Position=0,Mandatory)][ValidateSet('status','checkout','acquire','hold','release','cleanup','retire','publish','benchmark')]
     [string]$Action,
     [ValidatePattern('^S0[1-4]$')][string]$Slot,
     [string]$Session, [string]$Branch, [string]$Base='HEAD',
@@ -176,6 +176,28 @@ Invoke-Exclusive "$Root\$Slot.lock" {
         throw 'Unknown or foreign lease'
     }
     switch ($Action) {
+        'checkout' {
+            $integration=Join-Path $homePath 'integration'
+            $target=$integration
+            $ref=$lease.branch
+            $start=$lease.base
+            if ($Worker) {
+                Assert-PlainPath $integration
+                if ((Invoke-ProjectGit -C $integration branch --show-current) -ne $lease.branch) {throw 'Foreign integration'}
+                $target=Join-Path $homePath "workers\$Worker"
+                $ref="$($lease.branch)-$Worker"
+                $start=Invoke-ProjectGit -C $integration rev-parse HEAD
+                Invoke-ProjectGit merge-base --is-ancestor $lease.base $start
+            }
+            Assert-PlainPath $target
+            $prior=$env:GIT_LFS_SKIP_SMUDGE
+            try {
+                $env:GIT_LFS_SKIP_SMUDGE='1'
+                Invoke-ProjectGit worktree add --no-checkout -b $ref $target $start
+                Invoke-ProjectGit -C $target sparse-checkout set --no-cone '/*' '!/assets/'
+                Invoke-ProjectGit -C $target checkout
+            } finally { $env:GIT_LFS_SKIP_SMUDGE=$prior }
+        }
         'hold' {
             $lease.state='held'
             Write-AtomicJson $record $lease $true
@@ -197,7 +219,7 @@ Invoke-Exclusive "$Root\$Slot.lock" {
             foreach ($target in @($integration,$work)) {
                 if ($registered -notcontains "worktree $($target.Replace('\','/'))") {throw 'Unregistered worktree'}
             }
-            if ((Invoke-ProjectGit -C $work branch --show-current) -ne "$prefix/$Worker" -or
+            if ((Invoke-ProjectGit -C $work branch --show-current) -notin @("$prefix/$Worker","$($lease.branch)-$Worker") -or
                 (Invoke-ProjectGit -C $integration branch --show-current) -ne $lease.branch) {throw 'Branch mismatch'}
             if (Invoke-ProjectGit -C $work status --porcelain --ignored -uall) {throw 'Worktree holds local content'}
             $tip=Invoke-ProjectGit -C $work rev-parse HEAD

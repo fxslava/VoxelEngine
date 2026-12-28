@@ -1,4 +1,5 @@
 #include "dxcompute/offlineBake.h"
+#include "core/resourceTrace.h"
 #include "scene/sceneSerializer.h"
 #include "scene/uuid.h"
 #include <stdexcept>
@@ -59,6 +60,7 @@ namespace dxcompute {
             check(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&d,
                 readback ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COMMON,
                 nullptr,IID_PPV_ARGS(&result)));
+            resourceTrace::track(result.Get(), "Offline bake");
             return result;
         }
     }

@@ -266,6 +266,7 @@ namespace editor {
         EditorShortcuts keyboard;
         std::filesystem::path keymapPath;
         bool showEditorSettings = false;
+        bool graphicsSaveFailed = false;
         EditorAction menuHistory = EditorAction::None;
 
         renderer::GridSettings grid;

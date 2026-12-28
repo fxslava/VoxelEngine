@@ -9,7 +9,11 @@ namespace rhi {
         int renderWidth{ 1920 };
         int renderHeight{ 1080 };
 
+#ifdef RETAIL_BUILD
         bool vsync{ true };
+#else
+        bool vsync{ false };
+#endif
         bool fullscreen{ false };
         uint32_t frameCount{ 2 };
 

@@ -6,6 +6,7 @@
 #include "scene/lightingJson.h"
 #include <gtest/gtest.h>
 #include <fstream>
+#include <nlohmann/json.hpp>
 #include <imgui_internal.h>
 #include <set>
 #include <windows.h>
@@ -53,9 +54,7 @@ TEST_F(Shortcuts, GraphicsVSyncPreferenceSurvivesToggleAndPreservesOtherFields) 
     ASSERT_TRUE(saveVsync(file,false));
     EXPECT_EQ(loadVsync(file),false);
     std::ifstream saved(file);
-    std::string text;
-    std::getline(saved,text);
-    EXPECT_NE(text.find(R"("other":42)"),std::string::npos);
+    EXPECT_EQ(nlohmann::json::parse(saved).at("other"),42);
     saved.close();
     std::ofstream(file) << R"({"vsync":true,"vsync":false})";
     EXPECT_FALSE(loadVsync(file).has_value());

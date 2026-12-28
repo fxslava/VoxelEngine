@@ -20,6 +20,11 @@ def settings(key):
     terrain, pose, n, flags, script = scenario(key)
     if key in ('Still','Turn'):
         pose, n = [0,544,-28,.55,30], 126
+    if key == 'Settling':
+        terrain,pose,_,flags,script=scenario('Empty')
+        n=480
+        script.extend(dict(op='capture',atFrame=i-1,label=str(i))
+                          for i in (170,200,260,350,410,478))
     if key == 'Room':
         # Reuse the repository's controlled ceiling cut, thin shutter and undo
         # replay against the shared revision 288 snapshot.
@@ -135,7 +140,7 @@ if __name__=='__main__':
     ap.add_argument('output',type=Path)
     ap.add_argument('mode',choices=['off','time','full'])
     ap.add_argument('profile',choices=['Integrated','Cinematic'])
-    ap.add_argument('cases',nargs='+',choices=routes+['HeightControl','BuildControl','Clay','ClayControl','Empty','Sun','Media','Room'])
+    ap.add_argument('cases',nargs='+',choices=routes+['HeightControl','BuildControl','Clay','ClayControl','Empty','Sun','Media','Room','Settling'])
     ap.add_argument('--shots',action='store_true')
     ap.add_argument('--set',dest='settings',nargs=2,action='append',default=[])
     a=ap.parse_args()

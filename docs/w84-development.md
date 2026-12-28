@@ -34,7 +34,7 @@ $id=@{Slot=$slot;Session=$session}
 ./tools/w84_matrix.ps1 @id -Phase Reference,Review
 ./tools/w84_matrix.ps1 @id -Phase Final,Repeat,Latency
 ./tools/w84_matrix.ps1 @id -Phase Untraced,Isolated,Factors,Room
-./tools/w84_matrix.ps1 @id -Phase Pacing
+./tools/w84_matrix.ps1 @id -Phase Pacing,Settling
 python -B tools/w84_evidence.py ../reports --gallery
 python -B tools/w84_hiz.py ../reports/RefImages/Still ../reports/RefImages/Entrance
 python -B tools/w84_report.py ../reports

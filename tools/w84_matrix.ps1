@@ -1,6 +1,6 @@
 #requires -Version 7.3
 param([Parameter(Mandatory)][string]$Slot,[Parameter(Mandatory)][string]$Session,
-      [Parameter(Mandatory)][ValidateSet('Controls','Experiments','Reference','Review','Final','Repeat','Latency','Room','Untraced','Isolated','Pacing','Factors')]
+      [Parameter(Mandatory)][ValidateSet('Controls','Experiments','Reference','Review','Final','Repeat','Latency','Room','Untraced','Isolated','Pacing','Factors','Settling')]
       [string[]]$Phase)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
@@ -49,6 +49,10 @@ foreach($step in $Phase) {
         Repeat {
             & $bench @id -Side Repeat -Cases Still,Height -Options $opt
             & $bench @id -Side RepeatBase -Cases Height,Still
+        }
+        Settling {
+            & $bench @id -Side RefImages -Cases Settling -Trace full -Shots
+            & $bench @id -Side FinalImages -Cases Settling -Trace full -Shots -Options $opt
         }
         Room {
             & $bench @id -Side RefImages -Cases Room -Trace full -Shots

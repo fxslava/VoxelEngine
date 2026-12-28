@@ -1,5 +1,8 @@
 #include "renderer/passes/standardPasses.h"
 #include "material/materialPass.h"
+#ifdef VOXEL_DX12_ONLY
+#include "renderer/passes/voxelMaskPass.h"
+#endif
 #include "renderer/terrainLighting.h"
 #include "core/debugVariable.h"
 #include "core/graphicsOptions.h"
@@ -460,8 +463,13 @@ namespace renderer {
         return taaRunsThisFrame(ctx);
     }
 
-    void OutputPass::initialize(graphicsDevice* , ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
+    void OutputPass::initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
         globalRootSignature = globalRS;
+#ifdef VOXEL_DX12_ONLY
+        masks=std::make_shared<VoxelMaskPass>(device, globalRS, pManager);
+#else
+        (void)device;
+#endif
         std::wstring path = core::getAssetFullPath(L"shaders/postprocess.hlsl");
 
         pso = pManager->getGraphicsPSO("TonemapPSO",
@@ -531,6 +539,9 @@ namespace renderer {
             }
         );
 
+#ifdef VOXEL_DX12_ONLY
+        masks->add(graph,ctx,core::masks::view());
+#endif
         if (outputTarget == OutputTarget::Offscreen) {
             struct HandoffData { rgResourceHandle target; };
             graph.addPass<HandoffData>("Output_Handoff",

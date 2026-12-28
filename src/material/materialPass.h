@@ -1,4 +1,5 @@
 #pragma once
+#include "rhi/device/gpuTimestampProfiler.h"
 #include "material/atlas.h"
 #include "core/graphicsOptions.h"
 #include "compute/svo/wave41Trace.h"
@@ -89,7 +90,7 @@ class MaterialPass {
         D3D12_RESOURCE_BARRIER r{};
         r.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         r.Transition={b,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,from,to};
-        cmd->ResourceBarrier(1,&r);
+        vgtrace::barriers(cmd,1,&r);
     }
     template<int Plane>
     static void traceMaterial(const char* event,Key k,U slot,U generation) {
@@ -244,7 +245,10 @@ class MaterialPass {
         cmd->SetComputeRoot32BitConstants(0,4,constants,0);
         cmd->SetPipelineState(decode);
         cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2*slot);
-        cmd->Dispatch(b.count,1,1);
+        {
+            rhi::GraphicsDetail decodeQuery(cmd,"Material decode");
+            vgtrace::dispatch(cmd,b.count,1,1);
+        }
         cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2*slot+1);
         cmd->ResolveQueryData(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2*slot,2,f.time.getNative(),0);
         barrier(cmd,pool.getNative(),write,psRead);
@@ -333,13 +337,15 @@ public:
             U constants[]={rg.getSrvIndex(data.world),rg.getUavIndex(data.hash),rg.getUavIndex(data.list),
                            ctx.renderWidth|(ctx.renderHeight<<16)};
             cmd->SetComputeRoot32BitConstants(0,4,constants,0);
-            cmd->SetPipelineState(clear);cmd->Dispatch(1024,1,1);
-            D3D12_RESOURCE_BARRIER uav{};uav.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;cmd->ResourceBarrier(1,&uav);
-            cmd->SetPipelineState(gather);cmd->Dispatch((ctx.renderWidth+7)/8,(ctx.renderHeight+7)/8,1);
+            rhi::GraphicsDetail feedbackQuery(cmd,"Material feedback");
+            cmd->SetPipelineState(clear);vgtrace::dispatch(cmd,1024,1,1);
+            D3D12_RESOURCE_BARRIER uav{};uav.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;vgtrace::barriers(cmd,1,&uav);
+            cmd->SetPipelineState(gather);vgtrace::dispatch(cmd,(ctx.renderWidth+7)/8,(ctx.renderHeight+7)/8,1);
             auto src=rg.getResource(data.list)->getNative();
             barrier(cmd,src,write,copySrc);
             cmd->CopyBufferRegion(target.feedback.getNative(),0,src,0,feedbackBytes);
             barrier(cmd,src,copySrc,write);
+            feedbackQuery.finish();
             generate(cmd,target,slot,batch);
             atlas.publish();
             if(reset||batch.count)updateIndex(cmd,target);

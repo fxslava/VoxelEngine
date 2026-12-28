@@ -1,6 +1,7 @@
 #include "rhi/device/gpuTimestampProfiler.h"
 
 #include "core/logger.h"
+#include "core/graphicsOptions.h"
 
 namespace rhi {
 
@@ -61,6 +62,15 @@ namespace rhi {
         D3D12_RESOURCE_DESC bufferDesc = {};
         bufferDesc.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
         bufferDesc.Width            = static_cast<UINT64>(totalSlots) * sizeof(uint64_t);
+        if (vgtrace::stream() && core::graphicsOption("ISOLITH_PIPELINE_STATS",0,0,1)) {
+            D3D12_QUERY_HEAP_DESC desc{D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS,
+                                        framesInFlight * terrainCapacity, 0};
+            DX_CHECK(device->CreateQueryHeap(&desc,IID_PPV_ARGS(&m_pipeline)));
+            desc.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
+            DX_CHECK(device->CreateQueryHeap(&desc,IID_PPV_ARGS(&m_occlusion)));
+            m_statsOffset = bufferDesc.Width;
+            bufferDesc.Width += desc.Count * statsStride;
+        }
         bufferDesc.Height           = 1;
         bufferDesc.DepthOrArraySize = 1;
         bufferDesc.MipLevels        = 1;
@@ -106,6 +116,10 @@ namespace rhi {
     }
 
     void GpuTimestampProfiler::destroy() {
+        if (active == this) active = nullptr;
+        m_list = nullptr;
+        m_pipeline.Reset();
+        m_occlusion.Reset();
         m_queryHeap.Reset();
         m_readback.Reset();
         m_blocks.clear();
@@ -153,6 +167,12 @@ namespace rhi {
             if (block.open || block.resolved) continue;
 
             block.frameIndex = frameIndex;
+            block.sampled    = 0;
+            if (vgtrace::stream()) {
+                active = this;
+                m_list = list;
+                vgtrace::mark("Graphics calibrated",m_calibrated);
+            }
             block.used       = 0;
             block.open       = true;
             m_openBlock      = static_cast<int32_t>(i);
@@ -206,11 +226,34 @@ namespace rhi {
         if (m_depth > 0) --m_depth;
     }
 
+    bool GpuTimestampProfiler::beginTerrain(const char* label, float pitch) {
+        if (!m_pipeline || !vgtrace::recording || m_openBlock < 0) return false;
+        auto& block = m_blocks[m_openBlock];
+        if (block.sampled >= terrainCapacity) return false;
+        const auto slot = m_openBlock * terrainCapacity + block.sampled;
+        block.terrain[block.sampled++] = {label, pitch, vgtrace::recording->indirect, vgtrace::recording->limit};
+        m_list->BeginQuery(m_pipeline.Get(),D3D12_QUERY_TYPE_PIPELINE_STATISTICS,slot);
+        m_list->BeginQuery(m_occlusion.Get(),D3D12_QUERY_TYPE_OCCLUSION,slot);
+        return true;
+    }
+
+    void GpuTimestampProfiler::endTerrain() {
+        auto& block = m_blocks[m_openBlock];
+        auto& row = block.terrain[block.sampled - 1];
+        row.calls = vgtrace::recording->indirect - row.calls;
+        row.limit = vgtrace::recording->limit - row.limit;
+        const auto slot = m_openBlock * terrainCapacity + block.sampled - 1;
+        m_list->EndQuery(m_occlusion.Get(),D3D12_QUERY_TYPE_OCCLUSION,slot);
+        m_list->EndQuery(m_pipeline.Get(),D3D12_QUERY_TYPE_PIPELINE_STATISTICS,slot);
+    }
+
     void GpuTimestampProfiler::endFrame(ID3D12GraphicsCommandList* list) {
         if (m_openBlock < 0 || !list) return;
 
         const uint32_t blockIdx = static_cast<uint32_t>(m_openBlock);
         Block& block = m_blocks[blockIdx];
+        if (active == this) active = nullptr;
+        m_list = nullptr;
         block.open = false;
         m_openBlock = -1;
         m_depth     = 0;
@@ -226,6 +269,15 @@ namespace rhi {
                                base, count, m_readback.Get(),
                                static_cast<UINT64>(base) * sizeof(uint64_t));
 
+        if (block.sampled) {
+            const auto first = blockIdx * terrainCapacity;
+            const auto offset = m_statsOffset + first * statsStride;
+            list->ResolveQueryData(m_pipeline.Get(),D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
+                                   first,block.sampled,m_readback.Get(),offset);
+            list->ResolveQueryData(m_occlusion.Get(),D3D12_QUERY_TYPE_OCCLUSION,
+                                   first,block.sampled,m_readback.Get(),
+                                   offset + terrainCapacity * sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS));
+        }
         block.resolved = true;
     }
 
@@ -253,10 +305,12 @@ namespace rhi {
             readRange.Begin = static_cast<SIZE_T>(base) * sizeof(uint64_t);
             readRange.End   = readRange.Begin + static_cast<SIZE_T>(count) * sizeof(uint64_t);
 
+            if (block.sampled) readRange.End = m_statsOffset + (i + 1) * terrainCapacity * statsStride;
             void* mapped = nullptr;
             if (SUCCEEDED(m_readback->Map(0, &readRange, &mapped)) && mapped) {
                 harvest(block, static_cast<const uint64_t*>(mapped) + base);
 
+                if (block.sampled) harvestTerrain(block,i,mapped);
                 D3D12_RANGE written{ 0, 0 };
                 m_readback->Unmap(0, &written);
             }
@@ -264,6 +318,29 @@ namespace rhi {
             block.resolved   = false;
             block.fenceValue = 0;
             block.used       = 0;
+        }
+    }
+
+    void GpuTimestampProfiler::harvestTerrain(const Block& block, uint32_t index, const void* mapped) {
+        const auto* data = static_cast<const uint8_t*>(mapped) + m_statsOffset + index * terrainCapacity * statsStride;
+        const auto* stats = reinterpret_cast<const D3D12_QUERY_DATA_PIPELINE_STATISTICS*>(data);
+        const auto* samples = reinterpret_cast<const uint64_t*>(stats + terrainCapacity);
+        const auto t = core::Profiler::get().frameOriginNs(block.frameIndex) / 1000;
+        for (uint32_t i=0; i<block.sampled; ++i) {
+            const auto& row = block.terrain[i];
+            const auto metric = [&](const char* name, uint64_t value) {
+                auto label = std::string(row.label) + " " + name;
+                vgtrace::span(block.frameIndex,"Pipeline",label.c_str(),t,t,0,value);
+            };
+            metric("IA vertices",stats[i].IAVertices);
+            metric("IA primitives",stats[i].IAPrimitives);
+            metric("clip input",stats[i].CInvocations);
+            metric("clip output",stats[i].CPrimitives);
+            metric("PS invocations",stats[i].PSInvocations);
+            metric("passed samples",samples[i]);
+            metric("indirect calls",row.calls);
+            metric("indirect limit",row.limit);
+            if (row.pitch>0) metric("pitch um",uint64_t(row.pitch * 1e6 + .5));
         }
     }
 

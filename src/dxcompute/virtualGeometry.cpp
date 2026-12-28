@@ -731,6 +731,7 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
     } else if (stableFrames_ < Frames) ++stableFrames_;
 
     vgtrace::mark("Record compute",front_);
+    vgtrace::CommandScope recorded;
     list_.reset(front_);
     auto* cmd = list_.getGraphicsCommandList();
     // Buffers decay to COMMON between submissions. The previous vertex
@@ -777,6 +778,7 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
     }
     list_.transitionBarrier(&f.commands,D3D12_RESOURCE_STATE_COMMON);
     DX_CHECK(cmd->Close());
+    recorded.finish();
 
     auto* compute = queue_.getNativeQueue();
     if (tick_ > Frames) DX_CHECK(compute->Wait(device_->getSimFence(), tick_-Frames));

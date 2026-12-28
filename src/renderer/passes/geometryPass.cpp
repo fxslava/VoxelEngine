@@ -185,7 +185,7 @@ namespace renderer {
 
                     cmdList.getGraphicsCommandList()->IASetVertexBuffers(0, 1, &mesh.vbView);
                     cmdList.getGraphicsCommandList()->IASetIndexBuffer(&mesh.ibView);
-                    cmdList.getGraphicsCommandList()->DrawIndexedInstanced(mesh.indexCount, 1, 0, 0, 0);
+                    cmdList.drawIndexedInstanced(mesh.indexCount, 1, 0, 0, 0);
                 }
 
                 cmdList.setPipelineState(wireframe ? bindlessWireframePSO.Get() : bindlessPSO.Get());

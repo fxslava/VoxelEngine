@@ -40,6 +40,43 @@ namespace vgtrace {
         const auto t=now();
         span(frame,"Marker",name,t,t,0,value);
     }
+    // Counts native command invocations, including empty indirect command slots.
+    // The adapter may clip or reject any number of their primitives.
+    struct Commands {
+        uint64_t barriers{}, draws{}, indirect{}, limit{}, dispatches{};
+    };
+    inline thread_local Commands* recording = nullptr;
+
+    struct CommandScope {
+        Commands counters;
+        Commands* previous = recording;
+        CommandScope() { if (stream()) recording = &counters; }
+        void finish() {
+            if (recording != &counters) return;
+            recording = previous;
+            if (graphics) {
+                mark("Graphics draws", counters.draws);
+                mark("Graphics indirect calls", counters.indirect);
+                mark("Graphics indirect limit", counters.limit);
+            }
+            mark(graphics ? "Graphics dispatches" : "Compute dispatches", counters.dispatches);
+            mark(graphics ? "Graphics barriers" : "Compute barriers", counters.barriers);
+        }
+        bool graphics = false;
+        ~CommandScope() { finish(); }
+    };
+
+    template<class List, class Barrier>
+    inline void barriers(List* list, unsigned count, const Barrier* data) {
+        if (recording) recording->barriers += count;
+        list->ResourceBarrier(count,data);
+    }
+    template<class List>
+    inline void dispatch(List* list, unsigned x, unsigned y, unsigned z) {
+        if (recording) ++recording->dispatches;
+        list->Dispatch(x,y,z);
+    }
+
     class Scope {
         const char* name_;
         int64_t start_;
@@ -47,8 +84,10 @@ namespace vgtrace {
     public:
         explicit Scope(const char* name, uint64_t value=0)
             : name_(name),start_(stream()?now():0),value_(value) {}
-        ~Scope() {
+        void finish() {
             if (start_) span(frame,"Detail",name_,start_,now(),0,value_);
+            start_ = 0;
         }
+        ~Scope() { finish(); }
     };
 }

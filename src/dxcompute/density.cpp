@@ -1,4 +1,5 @@
 #include "core/assetInput.h"
+#include "core/vgTrace.h"
 #include "dxcompute/density.h"
 #include "dxcompute/dispatchPages.h"
 #include "compute/svo/csgCompiler.h"
@@ -648,9 +649,9 @@ namespace dxcompute {
             D3D12_RESOURCE_BARRIER barrier{};
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
             barrier.UAV.pResource = density;
-            list->ResourceBarrier(1,&barrier);
+            vgtrace::barriers(list,1,&barrier);
             list->SetComputeRoot32BitConstant(2,1,11);
-            list->Dispatch((33*33*33 + 127) / 128,1,1);
+            vgtrace::dispatch(list,(33*33*33 + 127) / 128,1,1);
         }
     }
 }

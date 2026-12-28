@@ -198,8 +198,11 @@ namespace renderer {
 
     void renderGraph::execute(d3d12CommandList* cmdList) {
         for (auto& record : passRecords) {
+            auto* list = cmdList->getGraphicsCommandList();
+            auto* detail = rhi::GpuTimestampProfiler::detail(list);
+            const auto setup = detail ? detail->beginZone((record.passPtr->name + " setup").c_str(),list) : -1;
             if (!record.autoBarriers.empty()) {
-                cmdList->getGraphicsCommandList()->ResourceBarrier(
+                vgtrace::barriers(cmdList->getGraphicsCommandList(),
                     static_cast<UINT>(record.autoBarriers.size()),
                     record.autoBarriers.data()
                 );
@@ -250,6 +253,7 @@ namespace renderer {
                 );
             }
 
+            if (detail) detail->endZone(setup,list);
             cmdList->beginEvent(100, 100, 200, record.passPtr->name.c_str());
             {
                 // One timestamp pair per pass. The zone brackets the pass's own commands

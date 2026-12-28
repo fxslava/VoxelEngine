@@ -246,6 +246,8 @@ namespace renderer {
                 voxelData.voxelSize       = config.getVoxelSizeX();
                 ctx.bindVoxelWorldData(cmdList, voxelData);
 
+                rhi::GraphicsDetail terrainQuery(cmdList.getGraphicsCommandList(), "GBuffer terrain", true);
+                vgtrace::Scope selection("Camera selection and draw recording");
                 const bool wireframe = isWireframeMode(ctx.viewMode);
 
 #ifndef VOXEL_DX12_ONLY
@@ -459,13 +461,15 @@ namespace renderer {
                         if (rasterLodPath()) smoothConstants.extraData = (lod & 15u) << 4;
                         cmdList.pushGraphicsConstants(smoothConstants);
 
-                        cmdList.getGraphicsCommandList()->DrawIndexedInstanced(voxelManager->getSmoothMeshIndexCount(lod), 1, 0, 0, 0);
+                        cmdList.drawIndexedInstanced(voxelManager->getSmoothMeshIndexCount(lod), 1, 0, 0, 0);
 
                     }
 
 #endif
                 }
 
+                selection.finish();
+                terrainQuery.finish();
                 // Reuse the complete spatial cover, including behind-camera chunks.
                 // No Vista feedback or new residency requests from these draws.
                 lighting->capture(ctx,cmdList,[&](DirectX::XMMATRIX vp) {

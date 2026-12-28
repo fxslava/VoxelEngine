@@ -250,9 +250,11 @@ namespace renderer {
 
                 terrain->bind(lightData,ctx.frameIndex);
                 lighting->integrate(ctx,cmdList,lightData);
+                rhi::GraphicsDetail composition(cmdList.getGraphicsCommandList(),"Deferred composition");
                 cmdList.setPipelineState(pso.Get());
                 ctx.bindLightingData(cmdList, lightData);
 				cmdList.drawInstanced(3, 1, 0, 0);
+                composition.finish();
                 lighting->end(ctx,cmdList);
             }
         );

@@ -102,6 +102,7 @@ public:
         captureData.cascadeCount=0;
         gLightingStats.shadowBytes=0;
         if (side) {
+            rhi::GraphicsDetail setup(list,"Shadow setup");
             if(!depth) {
                 depth=std::make_unique<rhi::gpuTexture>();
                 if (!depth->createDepthWithViews(ctx.device->getNativeDevice(),ctx.device->getAllocator(),
@@ -123,6 +124,7 @@ public:
             auto basis=XMMatrixLookToLH(XMVectorZero(),-dir,up);
             auto eye=XMVector3TransformCoord(XMMatrixInverse(nullptr,ctx.viewMatrix).r[3],basis);
             float splits[4]{}, pitch[4]{};
+            setup.finish();
             for(int i=0;i<s.cascades;++i) {
                 // Spherical shells stay fixed through rotations and include the
                 // entire off-axis receiver set. Extrude along the sun for casters.
@@ -139,6 +141,8 @@ public:
                 LONG u=(i&1)*n,v=(i>>1)*n;
                 cmd.setViewport({float(u),float(v),float(n),float(n),0,1});
                 cmd.setScissorRect({u,v,u+LONG(n),v+LONG(n)});
+                static constexpr const char* labels[] = {"Shadow 0","Shadow 1","Shadow 2","Shadow 3"};
+                rhi::GraphicsDetail shadowQuery(list, labels[i], true, pitch[i]);
                 draw(vp);
             }
             captureData.splitEnds=XMFLOAT4(splits);

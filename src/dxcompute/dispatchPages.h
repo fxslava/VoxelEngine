@@ -1,4 +1,5 @@
 #pragma once
+#include "core/vgTrace.h"
 
 #include "core/graphicsOptions.h"
 #include <d3d12.h>
@@ -24,8 +25,8 @@ namespace dxcompute {
         for (unsigned first = 0; first < pages; first += step) {
             const unsigned n = (std::min)(step, pages - first);
             if (first) list->SetComputeRoot32BitConstant(root, first, offset);
-            if (flat) list->Dispatch(groupsPerPage * n, 1, 1);
-            else list->Dispatch(groupsPerPage, n, 1);
+            if (flat) vgtrace::dispatch(list,groupsPerPage * n, 1, 1);
+            else vgtrace::dispatch(list,groupsPerPage, n, 1);
         }
         // The next pass may be a whole-set scan or a dependent smooth dab.
         if (pages > step) list->SetComputeRoot32BitConstant(root, 0, offset);

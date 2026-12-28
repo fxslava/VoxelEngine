@@ -1,4 +1,5 @@
 #pragma once
+#include "core/vgTrace.h"
 #include "compute/svo/wave41Trace.h"
 #include "compute/svo/virtualGeometryFrame.h"
 #include "dxcompute/mesh.h"
@@ -78,10 +79,10 @@ public:
         D3D12_RESOURCE_BARRIER b{};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b.Transition = {slices,0,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE};
-        cmd->ResourceBarrier(1,&b);
+        vgtrace::barriers(cmd,1,&b);
         cmd->CopyBufferRegion(slot.readback.getNative(), TimeBytes, slices, 0, slices->GetDesc().Width);
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-        cmd->ResourceBarrier(1,&b);
+        vgtrace::barriers(cmd,1,&b);
     }
 
     template<class Frame>

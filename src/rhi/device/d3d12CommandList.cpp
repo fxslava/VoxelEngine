@@ -1,3 +1,4 @@
+#include "core/vgTrace.h"
 ﻿#include "rhi/device/d3d12CommandList.h"
 #include "rhi/resources/gpuResource.h"
 
@@ -45,7 +46,7 @@ namespace rhi {
         barrier.Transition.StateAfter = stateAfter;
         barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 
-        commandList->ResourceBarrier(1, &barrier);
+        vgtrace::barriers(commandList.Get(),1, &barrier);
 
         resource->setState(stateAfter);
     }
@@ -125,11 +126,13 @@ namespace rhi {
     }
 
     void d3d12CommandList::drawIndexedInstanced(uint32_t indexCount, uint32_t instanceCount, uint32_t startIndex, int32_t baseVertex, uint32_t startInstance) {
+        if (vgtrace::recording) ++vgtrace::recording->draws;
         commandList->DrawIndexedInstanced(indexCount, instanceCount, startIndex, baseVertex, startInstance);
     }
 
 	void d3d12CommandList::drawInstanced(uint32_t vertexCount, uint32_t instanceCount, uint32_t startVertex, uint32_t startInstance) {
-	    commandList->DrawInstanced(vertexCount, instanceCount, startVertex, startInstance);
+        if (vgtrace::recording) ++vgtrace::recording->draws;
+        commandList->DrawInstanced(vertexCount, instanceCount, startVertex, startInstance);
 	}
 
     ID3D12CommandList* d3d12CommandList::getNativeList() const {
@@ -169,14 +172,18 @@ namespace rhi {
     }
 
     void d3d12CommandList::dispatch(uint32_t groupsX, uint32_t groupsY, uint32_t groupsZ) {
-        commandList->Dispatch(groupsX, groupsY, groupsZ);
+        vgtrace::dispatch(commandList.Get(),groupsX, groupsY, groupsZ);
     }
 
     void d3d12CommandList::executeIndirect(ID3D12CommandSignature* commandSignature, uint32_t maxCommandCount, gpuResource* argumentBuffer, uint64_t argumentBufferOffset, gpuResource* countBuffer, uint64_t countBufferOffset) {
 	    ID3D12Resource* argNative = argumentBuffer ? argumentBuffer->getNative() : nullptr;
 	    ID3D12Resource* countNative = countBuffer ? countBuffer->getNative() : nullptr;
 
-	    commandList->ExecuteIndirect(
+        if (vgtrace::recording) {
+            ++vgtrace::recording->indirect;
+            vgtrace::recording->limit += maxCommandCount;
+        }
+        commandList->ExecuteIndirect(
 	        commandSignature,
 	        maxCommandCount,
 	        argNative,

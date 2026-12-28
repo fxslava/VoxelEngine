@@ -1,4 +1,5 @@
 #pragma once
+#include "rhi/device/gpuTimestampProfiler.h"
 #include "renderer/probeScheduler.h"
 #include "renderer/passes/renderContext.h"
 #include "core/lightingSettings.h"
@@ -179,6 +180,8 @@ public:
             f.table.upload(scheduler.table.data(),sizeof(scheduler.table));
             f.jobs.upload(scheduler.updates.data(),stats.updates*sizeof(ProbeUpdate));
         }
+        vgtrace::mark("Probe updates", stats.updates);
+        rhi::GraphicsDetail clearQuery(cmd.getGraphicsCommandList(),"GI Clear");
         d.cells=cells->uav.index;
         cmd.transitionBarrier(&cells->data,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         cmd.setComputeRootSignature(signature);
@@ -190,7 +193,9 @@ public:
         D3D12_RESOURCE_BARRIER b{};
         b.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;
         b.UAV.pResource=cells->data.getNative();
-        cmd.getGraphicsCommandList()->ResourceBarrier(1,&b);
+        vgtrace::barriers(cmd.getGraphicsCommandList(),1,&b);
+        clearQuery.finish();
+        rhi::GraphicsDetail captureQuery(cmd.getGraphicsCommandList(),"GI Capture",true);
         cmd.getGraphicsCommandList()->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
         cmd.setViewport({0,0,float(2*grid),float(2*grid),0,1});
         cmd.setScissorRect({0,0,LONG(2*grid),LONG(2*grid)});
@@ -207,6 +212,7 @@ public:
         d.captureGrid=capture.captureGrid;
         d.cells=cells->srv.index;
         if(scheduler.updates.empty()) return;
+        rhi::GraphicsDetail traceQuery(cmd.getGraphicsCommandList(),"Probe Trace");
         d.pages=f.table.srv.index;
         d.jobs=f.jobs.srv.index;
         d.atlas=atlas->uav.index;
@@ -220,6 +226,8 @@ public:
         bind(ctx,cmd,d);
         cmd.dispatch(U(scheduler.updates.size()),1,1);
         cmd.transitionBarrier(&atlas->data,D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+        traceQuery.finish();
+        rhi::GraphicsDetail publishQuery(cmd.getGraphicsCommandList(),"Probe Publish");
         d.atlas=atlas->srv.index;
         cmd.transitionBarrier(&f.counts.data,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         bind(ctx,cmd,d);

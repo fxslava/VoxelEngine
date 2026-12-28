@@ -1,3 +1,4 @@
+#include "core/vgTrace.h"
 #include "dxcompute/mesh.h"
 #include "dxcompute/dispatchPages.h"
 #include "renderer/vertex.h"
@@ -193,7 +194,7 @@ void Mesh::record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batc
         list->SetPipelineState(pipelines_[pass].Get());
         if (pass == Count || pass == Emit) dispatchPages(list, 0, 3, y, x, width);
         else if (pass == ScanPages) dispatchPages(list, 0, 3, x, 1, width);
-        else list->Dispatch(x, y, 1);
+        else vgtrace::dispatch(list,x, y, 1);
         if (timings) {
             static constexpr const char* labels[NumPasses] = {
                 "classify", "scan", "allocation", "fallback_caps", "compaction",
@@ -207,27 +208,27 @@ void Mesh::record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batc
     const auto scratchBarrier = orderUav(scratch_.Get());
     if (incoming) {
         const auto generated = orderUav(density);
-        list->ResourceBarrier(1, &generated);
+        vgtrace::barriers(list,1, &generated);
         dispatch(Count, Blocks, incoming);
-        list->ResourceBarrier(1, &scratchBarrier);
+        vgtrace::barriers(list,1, &scratchBarrier);
         dispatch(ScanPages, incoming, 1);
-        list->ResourceBarrier(1, &scratchBarrier);
+        vgtrace::barriers(list,1, &scratchBarrier);
     }
     if (caps) {
         dispatch(CountCaps, static_cast<unsigned>(count), 1);
-        list->ResourceBarrier(1, &scratchBarrier);
+        vgtrace::barriers(list,1, &scratchBarrier);
     }
     // Resolve capacity before publishing any slices. On the ordinary path
     // CountFallbackCaps exits uniformly without touching the density pool.
     dispatch(Preflight, 1, 1);
-    list->ResourceBarrier(1, &scratchBarrier);
+    vgtrace::barriers(list,1, &scratchBarrier);
     if (count) {
         dispatch(CountFallbackCaps, static_cast<unsigned>(count), 1);
-        list->ResourceBarrier(1, &scratchBarrier);
+        vgtrace::barriers(list,1, &scratchBarrier);
     }
     dispatch(Compact, 1, 1);
     const D3D12_RESOURCE_BARRIER published[] = {orderUav(newTable), scratchBarrier};
-    list->ResourceBarrier(2, published);
+    vgtrace::barriers(list,2, published);
     // Head and tail are disjoint by construction. Neither dispatch waits for the other.
     if (incoming) dispatch(Emit, Blocks, incoming);
     if (!verticesUnchanged) {
@@ -240,12 +241,12 @@ void Mesh::record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batc
     copy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     copy.Transition = {counters_.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                        D3D12_RESOURCE_STATE_COPY_SOURCE};
-    list->ResourceBarrier(1, &copy);
+    vgtrace::barriers(list,1, &copy);
     list->CopyBufferRegion(readback_[frameIndex].Get(), 0, counters_.Get(), 0, sizeof(MeshStats));
     std::swap(copy.Transition.StateBefore, copy.Transition.StateAfter);
     const D3D12_RESOURCE_BARRIER finish[] = {copy, orderUav(oldTable), scratchBarrier,
                                               orderUav(density), orderUav(vertices), orderUav(commands)};
-    list->ResourceBarrier(6, finish);
+    vgtrace::barriers(list,6, finish);
     submitted_[frameIndex] = true;
     active_ = 1 - active_;
 }

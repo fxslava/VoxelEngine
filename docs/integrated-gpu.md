@@ -34,6 +34,8 @@ On UMA the startup policy takes the smaller of available physical RAM and remain
 
 Vista still supplies the initial region and inherited priorities. When the complete region and its ancestors exceed the planning estimate, the integrated profile promotes whole sibling regions to parents and reserves capacity for localized splits, seams and editing. The estimate uses 10,240 vertices per page including margin. Hardware preflight, complete cover selection and revision checks still apply. The collision cache and Jolt scratch allocator are independent.
 
+Below 384 MiB the integrated profile remembers the tighter optional split allowance when the mesh exceeds 80 percent occupancy in a stationary Vista partition. A change of coverage or a new edit releases this constraint. The minimum visible LOD can still vary with camera history. Use the 512 MiB default where possible.
+
 ## Developer reproduction
 
 Use a leased worktree and a fresh stage inside the lease. Verify with `python -B tools/verify_demo_assets.py`, then run `./tools/build_cinematic.ps1 -Modes dx`. Build the inventory with `cl /std:c++17 /EHsc /O2 /MT tools/dx12_inventory.cpp` from an x64 developer shell, directing outputs to the slot. Run it and the editor under the slot benchmark lock. The editor supports `--exercise-camera` with a fixed headless camera, default input bindings, light and collision initially off, and at least 65 frames. This replays L and F6 without writing those preferences.

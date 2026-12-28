@@ -321,7 +321,23 @@ void VirtualGeometryManager::refineCoverage(DirectX::XMFLOAT3 eye) {
         auto admission = load;
         if (device_->integratedProfile())
             admission.slots = planningSlots(capacity_, densityCapacity());
-        const auto optional=AdaptiveResidency::headroom(roots_,admission,gpu.activePages,minimumLod_);
+        auto optional = AdaptiveResidency::headroom(roots_,admission,gpu.activePages,minimumLod_);
+        // The 128 and 256 MiB routes oscillated while stationary. At
+        // 384 MiB and above ordinary headroom already converged.
+        if (device_->integratedProfile() && stats_.effectiveBudgetMB < 384) {
+            // Delayed feedback can re-admit a family just evicted by the
+            // previous estimate. Keep the tighter optional-page allowance
+            // within a Vista partition. Never carry it across a brush
+            // publication or apply a measurement from a prior partition.
+            if (pendingRevision_ || !packet.wantsPageVisibility()) {
+                splitPageLimit_ = UINT_MAX;
+                partitionStart_ = tick_;
+            } else if (stats_.gpuFrame >= partitionStart_) {
+                if (gpu.requiredVertices > capacity_ * .80f)
+                    splitPageLimit_ = std::min(splitPageLimit_, optional);
+                optional = std::min(optional, splitPageLimit_);
+            }
+        }
         std::vector<Key> hits;
         for (auto id : packet.observations()) {
             const auto l = core::pageIdLod(id), i = core::pageIdChunk(id);
@@ -391,6 +407,8 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
     }
     const bool moved = vista_.update(eye.x, eye.y, eye.z);
     if (moved || published || tick_ == firstFrame_) {
+        splitPageLimit_ = UINT_MAX;
+        partitionStart_ = tick_;
         // An unrelated publication must not reset the mesh-pressure
         // floor. Only the camera or a change to its coverage may do so.
         std::vector<NeededChunk> covered;

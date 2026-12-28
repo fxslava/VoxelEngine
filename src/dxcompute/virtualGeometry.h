@@ -76,6 +76,8 @@ namespace dxcompute {
         Residency residency_;
         compute::svo::AdaptiveResidency adaptive_;
         unsigned minimumLod_ = 0;
+        unsigned splitPageLimit_ = UINT_MAX;
+        uint64_t partitionStart_ = 0;
         GeometryStats stats_;
         Density source_;
         compute::svo::VoxelDataProvider* edits_ = nullptr;

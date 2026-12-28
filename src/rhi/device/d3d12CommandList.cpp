@@ -1,5 +1,5 @@
 #include "core/vgTrace.h"
-﻿#include "rhi/device/d3d12CommandList.h"
+#include "rhi/device/d3d12CommandList.h"
 #include "rhi/resources/gpuResource.h"
 
 #if defined(USE_PROFILING)

@@ -9,6 +9,7 @@ import subprocess
 import time
 
 from cine_perf import parse_events
+from w84_load import launch
 from vg821_run import scenario
 
 runtime = Path('out/dev/src/editor').resolve()
@@ -71,6 +72,8 @@ def run(folder, key, profile, trace, shots, options):
     cmd = [runtime/'EditorApp.exe','--backend','dx12','--scene','assets/scenes/'+terrain+'.scene',
            '--no-splash','--profile-dump',folder/'profile.csv','--headless-size',1280,720,
            '--exit-after-frame',n,'--headless-camera',*pose[:3],'--headless-pitch',pose[3],'--headless-pivot',pose[4],*flags]
+    if key=='Height':
+        env['ISOLITH_FIXED_REPLAY']='1'
     if shots:
         # A terrain script owns editor actions until its last event. Let the
         # built-in screenshot hooks run without interrupting sculpt replay.
@@ -96,7 +99,7 @@ def run(folder, key, profile, trace, shots, options):
     print('Starting',folder,flush=True)
     start=time.monotonic()
     with (folder/'console.log').open('wb') as f:
-        rc=subprocess.run(cmd,cwd=runtime,env=env,stdout=f,stderr=f,timeout=420).returncode
+        rc=launch(cmd,runtime,env,f,meta)
     meta.update(seconds=time.monotonic()-start,code=rc)
     (folder/'run.json').write_text(json.dumps(meta,indent=2))
     shutil.copyfile(runtime/'logs/engine.log',folder/'engine.log')
@@ -109,6 +112,8 @@ def run(folder, key, profile, trace, shots, options):
     if key in ('Build','Height') and ('[SculptPreview]' not in log or
         (key=='Build' and 'tool=clay' not in log)):
         raise ValueError(f'No sculpt preview in {folder}')
+    if key in ('Height','Build') and log.count('[SculptPreview]')!=110:
+        raise ValueError(f'Incomplete sculpt replay in {folder}')
     print(key,trace,round(meta['seconds'],1),'profiler tail',
           {k:round(perf[k]['median'],2) for k in ('CPU total','GPU frame')},flush=True)
 

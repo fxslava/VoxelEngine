@@ -2,8 +2,10 @@
 #include "compute/svo/wave41Trace.h"
 #include "compute/svo/virtualGeometryFrame.h"
 #include "dxcompute/mesh.h"
+#include "core/graphicsOptions.h"
 #include "rhi/device/graphicsDevice.h"
 #include "rhi/dxHelper.h"
+#include <algorithm>
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -21,6 +23,7 @@ class GeometryTrace {
     Microsoft::WRL::ComPtr<ID3D12QueryHeap> heap_;
     uint64_t frequency_ = 0;
     std::vector<Slice> previous_;
+    const bool mirror_ = core::graphicsOption("ISOLITH_VG_ALLOCATOR", 0, 0, 2) != 0;
 
 public:
     struct Slot {
@@ -40,7 +43,8 @@ public:
         std::setvbuf(pages_.get(), nullptr, _IOFBF, 256*1024);
         std::fputs("frame,stage,start_us,end_us,duration_us,gpu_begin,gpu_end,gpu_hz,cal_gpu,cal_cpu_us,"
                    "capacity,emitted,required,incoming,reuse,scratch_bytes,minimum_lod,uncovered\n", stages_.get());
-        std::fputs("frame,lod,x,y,z,revision,slot,kind,offset,body,draw,previous_offset,capacity,buffer\n", pages_.get());
+        std::fputs("frame,lod,x,y,z,revision,slot,kind,offset,body,draw,previous_offset,capacity,buffer,"
+                   "copied,reserved,packed\n", pages_.get());
         D3D12_QUERY_HEAP_DESC desc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, frames * MeshTimestamps::Limit, 0};
         DX_CHECK(device->CreateQueryHeap(&desc, IID_PPV_ARGS(&heap_)));
         DX_CHECK(queue->GetTimestampFrequency(&frequency_));
@@ -48,7 +52,7 @@ public:
     }
 
     void allocate(Slot& slot, D3D12MA::Allocator* allocator) {
-        if (!slot.readback.create(allocator, TimeBytes + previous_.size()*sizeof(Slice),
+        if (!slot.readback.create(allocator, TimeBytes + previous_.size()*sizeof(Slice)*(mirror_ ? 2 : 1),
                 D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST))
             throw std::runtime_error("Cannot allocate geometry trace");
     }
@@ -75,7 +79,7 @@ public:
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b.Transition = {slices,0,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE};
         cmd->ResourceBarrier(1,&b);
-        cmd->CopyBufferRegion(slot.readback.getNative(), TimeBytes, slices, 0, previous_.size()*sizeof(Slice));
+        cmd->CopyBufferRegion(slot.readback.getNative(), TimeBytes, slices, 0, slices->GetDesc().Width);
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
         cmd->ResourceBarrier(1,&b);
     }
@@ -99,21 +103,26 @@ public:
         }
         // Only a survivor or refresh can own the previous slice of this slot.
         // Leave deferred and empty offsets distinct. Never read unready slots.
-        auto write = [&](const auto& b, const char* kind, Slice slice, unsigned draw, bool retain) {
+        auto write = [&](const auto& b, const char* kind, Slice slice, unsigned draw, bool retain, bool survivor) {
             auto& prev = previous_[b.slot];
-            std::fprintf(pages_.get(), "%llu,%u,%d,%d,%d,%llu,%u,%s,%u,%u,%u,%u,%u,%u\n",
+            const bool valid = slice.offset < UINT_MAX-1;
+            const auto meta = mirror_ && valid ? slices[previous_.size()+b.slot] :
+                Slice{valid ? (std::max)(slice.body, draw) : 0u, valid ? slice.body : 0u};
+            const unsigned copied = survivor && !slot.reuse && prev.offset < UINT_MAX-1 ?
+                meta.body & 0x7fffffffu : 0u;
+            std::fprintf(pages_.get(), "%llu,%u,%d,%d,%d,%llu,%u,%s,%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
                          frame,unsigned(pageKeyLod(b.key)),int(pageKeyX(b.key)),int(pageKeyY(b.key)),
                          int(pageKeyZ(b.key)),b.revision,b.slot,kind,slice.offset,slice.body,draw,
-                         retain ? prev.offset : Empty,f.capacity,buffer);
+                         retain ? prev.offset : Empty,f.capacity,buffer,copied,meta.offset,meta.body >> 31);
             prev = slice;
         };
         for (size_t i=0; i<f.bindings.size(); ++i) {
             const auto& b=f.bindings[i];
             const bool survivor=i>=f.incoming;
             write(b, survivor ? "survivor" : b.refresh ? "refresh" : "add",
-                  slices[b.slot],args[i].VertexCountPerInstance,survivor || b.refresh);
+                  slices[b.slot],args[i].VertexCountPerInstance,survivor || b.refresh,survivor);
         }
-        for (const auto& b : f.waiting) write(b,"waiting",{Empty,0},0,false);
+        for (const auto& b : f.waiting) write(b,"waiting",{Empty,0},0,false,false);
         if (args) f.indirectProof.unmapAfterRead();
         slot.readback.unmapAfterRead();
         if (std::ferror(stages_.get()) || std::ferror(pages_.get()))

@@ -38,7 +38,8 @@ public:
 
     // Recorded into root constants. The first dispatch after a resize must
     // rebuild all live handles, with no survivors from the old vertex pool.
-    void setCapacity(unsigned vertices) { capacity_ = vertices; }
+    void setCapacity(unsigned vertices) { capacity_ = vertices; visits_.assign(visits_.size(), 0); }
+    unsigned allocator() const { return allocator_; }
 
     // Ordered on one compute queue. The caller fences each upload frame before reuse,
     // supplies unique live slots and owns density, vertex and indirect transitions.
@@ -62,6 +63,9 @@ private:
     static constexpr unsigned Frames = 3;
     unsigned slots_ = 0, batchLimit_ = 0, capacity_ = 0;
     unsigned active_ = 0;
+    unsigned allocator_ = 0;
+    // Two-bit state per tick. No CPU dependency on GPU-generated offsets.
+    std::vector<unsigned char> visits_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipelines_[NumPasses];
     Buffer pages_[Frames], readback_[Frames], scratch_, slices_[2], counters_;

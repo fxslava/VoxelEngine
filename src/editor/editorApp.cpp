@@ -17,6 +17,7 @@
 #include "core/debugRegistry.h"
 #include "core/debugVariable.h"
 #include "core/frameSync.h"
+#include "core/graphicsOptions.h"
 #ifndef VOXEL_DX12_ONLY
 #include "compute/svo/voxelRenderManager.h"
 #endif
@@ -144,7 +145,7 @@ namespace editor {
         renderer.initialize(mainWindow.getHandle(), settings);
         rendererLive = true;
         // A replay must not inherit or rewrite a user's floating panel positions.
-        if (runOptions.exerciseSculpt || runOptions.exerciseShortcuts || runOptions.exerciseSplines) ImGui::GetIO().IniFilename=nullptr;
+        if (runOptions.exerciseSculpt || runOptions.exerciseShortcuts || runOptions.exerciseCamera || runOptions.exerciseSplines) ImGui::GetIO().IniFilename=nullptr;
 
         mainWindow.setRenderer(&renderer);
 
@@ -173,7 +174,8 @@ namespace editor {
         bootProgress.setStatus("Setting up the editor");
         editorUI.initialize(&context, &scene, &undoHistory,
                             renderer.getAssets(), renderer.getMaterials(), renderer.getThumbnails(),
-                            &camera, contentRoot, !runOptions.exerciseShortcuts && !runOptions.exerciseSculpt && !runOptions.exerciseSplines);
+                            &camera, contentRoot, !runOptions.exerciseShortcuts && !runOptions.exerciseCamera &&
+                                                  !runOptions.exerciseSculpt && !runOptions.exerciseSplines);
 
 #ifndef VOXEL_DX12_ONLY
         wireTraceControls();
@@ -599,8 +601,8 @@ namespace editor {
         EditorShortcuts& keys = editorUI.shortcuts();
 
         if (keys.consume(EditorAction::Fullscreen)) mainWindow.toggleFullscreen();
-        if (keys.consume(EditorAction::ToggleTerrainContact)) contact.toggle();
-        if (keys.consume(EditorAction::ToggleCameraLight)) toggleCameraLight();
+        if (keys.consume(EditorAction::ToggleTerrainContact)) contact.toggle(!runOptions.exerciseCamera);
+        if (keys.consume(EditorAction::ToggleCameraLight)) toggleCameraLight(!runOptions.exerciseCamera);
         const bool sculpt = editorUI.viewportControls().isSculptMode();
         if (keys.consume(EditorAction::Undo)) {
             if (sculpt) terrainPanel.requestHistory(false);
@@ -1806,10 +1808,10 @@ namespace editor {
                     renderer.replaySplines(point,frameCount);
                     inputUs = clockUs();
                 }
-                if (runOptions.exerciseShortcuts) {
+                if (runOptions.exerciseShortcuts || runOptions.exerciseCamera) {
                     const auto& viewport = editorUI.viewportControls();
                     auto o = viewport.imageOrigin(), s = viewport.imageExtent();
-                    renderer.replayShortcuts({o.x + s.x * .5f, o.y + s.y * .5f}, frameCount);
+                    renderer.replayShortcuts({o.x + s.x * .5f, o.y + s.y * .5f}, frameCount, runOptions.exerciseCamera);
                 }
                 const bool live=!runOptions.liveSculpt.empty();
                 const auto press=runOptions.sculptStart;
@@ -1904,7 +1906,7 @@ namespace editor {
 #endif
                     if (std::getenv("ISOLITH_VALIDATE_BRUSHES") && !validateBrushKernels(brushDevice))
                         throw std::runtime_error("Brush reference validation failed");
-                    brushDispatch=compute::svo::makeTerrainDispatch(brushDevice);
+                    brushDispatch=compute::svo::makeTerrainDispatch(brushDevice,renderer.getDevice()->integratedProfile());
                 }
                 if (runOptions.terrainScript.empty()) processSculptInput(frameCount,inputUs);
                 else if (frameCount >= 12 && !scene.fileBusy() && voxelWorld.snapshotReady()) {
@@ -1929,6 +1931,11 @@ namespace editor {
                 }
 
                 processEditorActions();
+                if (runOptions.exerciseCamera && frameCount == 40) {
+                    LOG_INFO("[CameraReplay] L mode={} F6 requested={}", gCameraLight.mode, contact.active());
+                    if (!gCameraLight.mode || !contact.active())
+                        throw std::runtime_error("Expected camera light and contact after L and F6");
+                }
                 if (runOptions.exerciseSplines) {
                     const auto& tool = editorUI.hierarchy().splines;
                     const bool extended = runOptions.exerciseSplineGizmos && frameCount>=SplineGesture::setup;
@@ -2100,6 +2107,12 @@ namespace editor {
                 }
                 if(stress && (frameCount==35 || frameCount==76 || frameCount==120))
                     LOG_INFO("[CineResize] {} x {}",viewportWidth,viewportHeight);
+                viewportResized = true;
+            }
+            if (viewportResized) {
+                // Keep UI layout, normalized picking and the camera tied to the display.
+                viewportWidth = core::sceneDimension(viewportWidth);
+                viewportHeight = core::sceneDimension(viewportHeight);
                 viewportResized = renderer.getSceneWidth()  != viewportWidth
                                || renderer.getSceneHeight() != viewportHeight;
             }

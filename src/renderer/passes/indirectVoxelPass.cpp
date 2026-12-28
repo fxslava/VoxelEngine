@@ -1,8 +1,9 @@
-﻿#include "renderer/passes/indirectVoxelPass.h"
+#include "renderer/passes/indirectVoxelPass.h"
 #include "renderer/passes/rasterLodTrace.h"
 #include "renderer/vertex.h"
 #include "iRenderPipeline.h"
 #include "core/renderContracts.h"
+#include "core/terrainVertex.h"
 #include "rhi/pipeline/commandSignatureBuilder.h"
 #include "core/logger.h"
 
@@ -29,12 +30,32 @@ namespace renderer {
             { "TANGENT",  0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 48, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 }
         };
 
-        lighting->initialize(device, pManager, meshInputLayout, globalRS);
+        std::vector<rhi::ShaderMacro> vertexDefines;
+#ifdef VOXEL_DX12_ONLY
+        const auto stride = core::terrainVertexBytes();
+        if (stride != 60) {
+            vertexDefines.push_back({L"ISOLITH_VERTEX_BYTES", std::to_wstring(stride)});
+            // Match computeMesh.hlsl. Preserve the position at byte zero in
+            // every variant, including the depth-only shadow input.
+            if (stride == 48) {
+                meshInputLayout.pop_back();
+            } else {
+                meshInputLayout.resize(1);
+                if (stride == 32)
+                    meshInputLayout.push_back({"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,
+                        0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0});
+                meshInputLayout.push_back({"NORMAL", 0,
+                    stride == 16 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R32G32B32_FLOAT,
+                    0, stride == 32 ? 20u : 12u, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0});
+            }
+        }
+#endif
+        lighting->initialize(device, pManager, meshInputLayout, globalRS, vertexDefines);
         std::vector<rhi::ShaderMacro> meshDefines;
         if (rasterLodPath()) meshDefines.push_back({L"ISOLITH_RASTER_LOD", L"1"});
 
         shellMeshPSO = pManager->getGraphicsPSO("VoxelShellMeshPSO",
-            { shaderPath, L"VSMainMesh", L"vs_6_2", {} },
+            { shaderPath, L"VSMainMesh", L"vs_6_2", vertexDefines },
             { shaderPath, L"PSMainMesh", L"ps_6_2", meshDefines },
             meshInputLayout,
             { DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R16G16_FLOAT },
@@ -77,7 +98,7 @@ namespace renderer {
         shaderPath = core::getAssetFullPath(L"shaders/voxel_shell.hlsl");
 
         shellMeshWireframePSO = pManager->getGraphicsPSO("VoxelShellMeshWireframePSO",
-            { shaderPath, L"VSMainMesh", L"vs_6_2", {} },
+            { shaderPath, L"VSMainMesh", L"vs_6_2", vertexDefines },
             { shaderPath, L"PSMainMesh", L"ps_6_2", meshDefines },
             meshInputLayout,
             gbufferFormats,
@@ -86,7 +107,7 @@ namespace renderer {
         );
 
         shellMeshSolidPSO = pManager->getGraphicsPSO("VoxelShellMeshSolidPSO",
-            { shaderPath, L"VSMainMesh",      L"vs_6_2", {} },
+            { shaderPath, L"VSMainMesh",      L"vs_6_2", vertexDefines },
             { shaderPath, L"PSMainMeshSolid", L"ps_6_2", meshDefines },
             meshInputLayout,
             gbufferFormats,
@@ -94,7 +115,7 @@ namespace renderer {
         );
 
         shellMeshSolidWireframePSO = pManager->getGraphicsPSO("VoxelShellMeshSolidWireframePSO",
-            { shaderPath, L"VSMainMesh",      L"vs_6_2", {} },
+            { shaderPath, L"VSMainMesh",      L"vs_6_2", vertexDefines },
             { shaderPath, L"PSMainMeshSolid", L"ps_6_2", meshDefines },
             meshInputLayout,
             gbufferFormats,
@@ -106,7 +127,7 @@ namespace renderer {
             rhi::RenderStateDesc::kLodFadeDepthBias, rhi::RenderStateDesc::kLodFadeSlopeScaledBias);
 
         shellMeshCoarseFadePSO = pManager->getGraphicsPSO("VoxelShellMeshCoarseFadePSO",
-            { shaderPath, L"VSMainMesh", L"vs_6_2", {} },
+            { shaderPath, L"VSMainMesh", L"vs_6_2", vertexDefines },
             { shaderPath, L"PSMainMesh", L"ps_6_2", meshDefines },
             meshInputLayout,
             gbufferFormats,
@@ -119,7 +140,7 @@ namespace renderer {
         coarseFadeWireframe.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
 
         shellMeshCoarseFadeWireframePSO = pManager->getGraphicsPSO("VoxelShellMeshCoarseFadeWireframePSO",
-            { shaderPath, L"VSMainMesh", L"vs_6_2", {} },
+            { shaderPath, L"VSMainMesh", L"vs_6_2", vertexDefines },
             { shaderPath, L"PSMainMesh", L"ps_6_2", meshDefines },
             meshInputLayout,
             gbufferFormats,
@@ -311,8 +332,42 @@ namespace renderer {
                     constants.extraData = packVoxelMeshDebug(
                         static_cast<VoxelMeshDebugMode>(voxelManager->meshDebugMode()), lod, 0);
                     cmdList.pushGraphicsConstants(constants);
-                    cmdList.executeIndirect(cmdSigDrawInstanced.Get(), range.count, commands,
-                                            UINT64(range.first) * sizeof(D3D12_DRAW_ARGUMENTS));
+                    const auto draw = [&](unsigned first, unsigned count) {
+                        cmdList.executeIndirect(cmdSigDrawInstanced.Get(), count, commands,
+                                                UINT64(first)*sizeof(D3D12_DRAW_ARGUMENTS));
+                    };
+                    const auto& centers = voxelManager->gridCenters;
+                    const unsigned end = range.first + range.count;
+                    if (end > centers.size()) {
+                        draw(range.first, range.count);
+                        continue;
+                    }
+                    // D3D clip half-spaces from the actual jittered projection.
+                    // Body cells span [0,32]. Include two extra cells on every
+                    // face for contour closure and floating point roundoff.
+                    using namespace DirectX;
+                    const auto& m = sceneData.mvp.r;
+                    XMFLOAT4 planes[6];
+                    XMStoreFloat4(&planes[0], XMVectorAdd(m[3],m[0]));
+                    XMStoreFloat4(&planes[1], XMVectorSubtract(m[3],m[0]));
+                    XMStoreFloat4(&planes[2], XMVectorAdd(m[3],m[1]));
+                    XMStoreFloat4(&planes[3], XMVectorSubtract(m[3],m[1]));
+                    XMStoreFloat4(&planes[4], m[2]);
+                    XMStoreFloat4(&planes[5], XMVectorSubtract(m[3],m[2]));
+                    for (auto& plane : planes)
+                        plane.w += 18.f*(fabsf(plane.x)+fabsf(plane.y)+fabsf(plane.z));
+                    unsigned first = range.first;
+                    for (unsigned i = first; i < end; ++i) {
+                        const auto& c = centers[i];
+                        for (const auto& p : planes) {
+                            if (p.x*c.x+p.y*c.y+p.z*c.z+p.w < 0.f) {
+                                if (i > first) draw(first,i-first);
+                                first = i+1;
+                                break;
+                            }
+                        }
+                    }
+                    if (end > first) draw(first,end-first);
 #else
                     if (drawSmoothMesh && cachedMesh) {
                         const uint32_t cmdCount = voxelManager->getMeshChunkCommandCount(lod);

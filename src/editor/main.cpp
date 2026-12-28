@@ -159,6 +159,10 @@ namespace {
                 options.exerciseSplines = true;
                 continue;
             }
+            if (wcscmp(argv[i], L"--exercise-camera") == 0) {
+                options.exerciseCamera = true;
+                continue;
+            }
             if (wcscmp(argv[i], L"--exercise-shortcuts") == 0) {
                 options.exerciseShortcuts = true;
                 continue;
@@ -390,6 +394,9 @@ namespace {
         LocalFree(argv);
 
         if (options.exitAfterFrame > 0) options.headless = true;
+        if (options.exerciseCamera && (!options.headlessCameraSet || options.exitAfterFrame < 65 ||
+            options.exerciseShortcuts || options.exerciseSculpt || options.exerciseSplines))
+            throw std::invalid_argument("Camera input replay needs a fixed camera, exclusive input and at least 65 frames");
         if (options.exerciseShortcuts) options.exitAfterFrame = 130;
         if (options.exerciseSplines) {
             if (!options.headlessCameraSet || options.exerciseShortcuts || options.exerciseSculpt ||

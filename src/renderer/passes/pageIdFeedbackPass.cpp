@@ -1,3 +1,4 @@
+#include "core/vgTrace.h"
 #include "renderer/passes/pageIdFeedbackPass.h"
 #include "renderer/passes/iRenderPipeline.h"
 
@@ -117,7 +118,7 @@ namespace renderer {
         const uint32_t tiles  = tilesX * tilesY;
         if (tiles == 0) return;
 
-        const size_t words = tiles + (rasterPso ? size_t(tilesX) * tileRingH[index] : 0u);
+        const size_t words = tiles + (rasterPso ? size_t(tilesX) * tileRingH[index] + 4 : 0u);
         const size_t bytes = words * sizeof(uint32_t);
         const uint32_t* mapped = static_cast<const uint32_t*>(tileRing[index]->mapForRead(bytes));
         if (!mapped) return;
@@ -202,8 +203,12 @@ namespace renderer {
 
         // Never import a delayed read from a retired grid or camera cut.
         const bool current = epochs[slot] == voxelManager->feedbackEpoch();
-        if (current) drainReadback(slot);
-        const uint32_t words = tiles + (rasterPso ? tilesX * ctx.renderHeight : 0u);
+        if (vgtrace::stream()) producingFrames.resize(frameCount);
+        if (current) {
+            vgtrace::Scope drain("Read PageID",vgtrace::stream() ? producingFrames[slot] : 0);
+            drainReadback(slot);
+        }
+        const uint32_t words = tiles + (rasterPso ? tilesX * ctx.renderHeight + 4 : 0u);
 #ifdef VOXEL_DX12_ONLY
         const bool captureTiles = rasterPso.Get() != nullptr;
 #else
@@ -346,6 +351,7 @@ namespace renderer {
 
                 ringPrimed[slot] = true;
                 epochs[slot] = voxelManager->feedbackEpoch();
+                if (vgtrace::stream()) producingFrames[slot]=ctx.absoluteFrameCount;
 
                 if (slot < tileRing.size() && tileCapacity >= words) {
                     D3D12_RESOURCE_BARRIER tileToCopy = toCopy;

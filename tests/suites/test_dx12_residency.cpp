@@ -626,3 +626,38 @@ TEST_F(Dx12Residency, ColdHandoffMakesProgressDuringBusySculptRefreshes) {
     EXPECT_EQ(ledger.pages().at(right).slot,slot);
     EXPECT_GT(ledger.pages().at(left).revision,1u);
 }
+
+#include "dxcompute/geometryBudget.h"
+
+TEST(GeometryBudget, RetiredSamplesBoundFeedback) {
+    dxcompute::GeometryBudget g;
+    g.observe(50000, 32, true);
+    EXPECT_EQ(g.current,32u);
+    g.targetUs = 15000;
+    g.observe(50000, 0, false);
+    EXPECT_EQ(g.current,32u);
+    for (int i=0;i<20;++i) g.observe(50000, 8, false);
+    EXPECT_EQ(g.current,9u);
+    g.observe(2000, 3, false);
+    EXPECT_EQ(g.current,9u);
+    for (int i=0;i<20;++i) g.observe(2000, g.current, false);
+    EXPECT_EQ(g.current,32u);
+    g.observe(2000, 32, true);
+    EXPECT_LT(g.current,32u);
+}
+
+TEST(GeometryBudget, SharedLimitReservesFocusAndCameraProgress) {
+    using namespace compute::svo;
+    dxcompute::Residency ledger;
+    VirtualGeometryFrame frame;
+    std::vector<NeededChunk> wanted;
+    for (int i=0;i<16;++i) wanted.push_back({makePageKey(i,0,0,0),0.f,true});
+    ledger.plan(frame,wanted,8);
+    ledger.apply(frame.batch(),1);
+    for (const auto& op : frame.batch()) ledger.stage(op.addKey,1,true,true);
+    ledger.flip();
+    for (const auto& op : frame.batch()) ledger.dirtyIfChanged(op.addKey,2);
+    ledger.plan(frame,wanted,64,16,UINT64_MAX,kInvalidPageKey,nullptr,true,9);
+    EXPECT_EQ(frame.batch().size(),1u);
+    EXPECT_EQ(ledger.refreshes().size(),8u);
+}

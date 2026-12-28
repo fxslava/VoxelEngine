@@ -3,6 +3,7 @@
 #include "dxcompute/mesh.h"
 #include "renderer/vertex.h"
 #include <d3d12sdklayers.h>
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -48,7 +49,92 @@ Buffer allocate(ID3D12Device* device, UINT64 bytes, D3D12_HEAP_TYPE type, D3D12_
 constexpr unsigned corner[] = {0, 1, 3, 2, 4, 5, 7, 6};
 constexpr unsigned slots = 260; // two individual probes, 256 cases, a solid and a plane
 
-void compareCases(const void* data) {
+struct Sample {
+    DirectX::XMFLOAT3 position, normal;
+    unsigned projection;
+};
+
+struct VertexView {
+    const unsigned char* bytes;
+    unsigned stride;
+    VertexView from(size_t i) const { return {bytes + i * stride, stride}; }
+    Sample operator[](size_t i) const {
+        const auto* src = bytes + i * stride;
+        Sample v{};
+        std::memcpy(&v.position, src, 12);
+        auto& n = v.normal;
+        if (stride != 16) {
+            std::memcpy(&n, src + (stride >= 48 ? 36 : stride == 32 ? 20 : 12), 12);
+            float x = std::abs(n.x), y = std::abs(n.y), z = std::abs(n.z);
+            v.projection = x + y + z == 0 ? 3 : x >= (std::max)(y,z) ? 0 : y >= z ? 1 : 2;
+        } else {
+            unsigned bits;
+            std::memcpy(&bits, src + 12, 4);
+            v.projection = bits >> 30;
+            if (v.projection != 3) {
+                float x = (float(bits & 32767) - 16383) / 16383;
+                float y = (float((bits >> 15) & 32767) - 16383) / 16383;
+                float z = 1 - std::abs(x) - std::abs(y);
+                if (z < 0) {
+                    float oldX = x;
+                    x = std::copysign(1 - std::abs(y), x);
+                    y = std::copysign(1 - std::abs(oldX), y);
+                }
+                float length = std::sqrt(x*x + y*y + z*z);
+                n = {x/length, y/length, z/length};
+            }
+        }
+        return v;
+    }
+};
+
+// Keep only the attributes consumed by G-buffer, probes and shadows. Compare
+// all drawn body, transient face and copied vertices in these three frames.
+// Walk the indirect stream because stable allocation may leave holes.
+struct Reference {
+    std::vector<Sample> frames[3];
+    float maxError = 0;
+    void compare(unsigned frame, VertexView view, const D3D12_DRAW_ARGUMENTS* draws,
+                 unsigned pages, unsigned capacity, unsigned visible) {
+        auto& ref = frames[frame];
+        std::vector<bool> used(capacity);
+        std::vector<Sample> samples;
+        for (unsigned p = 0; p < pages; ++p) {
+            const auto first = draws[p].StartVertexLocation;
+            const auto count = draws[p].VertexCountPerInstance;
+            require(count <= capacity && first <= capacity - count, "draw exceeds pool");
+            for (unsigned j = first; j < first + count; ++j) {
+                require(!used[j], "overlapping page draws");
+                used[j] = true;
+                samples.push_back(view[j]);
+            }
+        }
+        require(samples.size() == visible, "visible count differs");
+        if (view.stride == 60) {
+            ref.swap(samples);
+            return;
+        }
+        require(ref.size() == samples.size(), "compact vertex count differs");
+        for (size_t i = 0; i < samples.size(); ++i) {
+            const auto& v = samples[i];
+            require(!std::memcmp(&v.position, &ref[i].position, 12), "position bits changed");
+            require(v.projection == ref[i].projection, "GI projection changed");
+            const auto& a = ref[i].normal;
+            const auto& b = v.normal;
+            if (view.stride != 16) {
+                require(!std::memcmp(&a, &b, 12), "normal bits changed");
+            } else if (v.projection != 3) {
+                const float length = std::sqrt(a.x*a.x + a.y*a.y + a.z*a.z);
+                const float x = b.x - a.x/length, y = b.y - a.y/length, z = b.z - a.z/length;
+                const float error = std::sqrt(x*x + y*y + z*z);
+                require(error < .0002f, "octahedral normal error");
+                maxError = (std::max)(maxError, error);
+            }
+        }
+    }
+};
+
+void compareCases(const void* data, VertexView vertices) {
 #ifdef VOXEL_SOURCE_DIR
     const auto source = std::filesystem::path(VOXEL_SOURCE_DIR);
 #else
@@ -61,7 +147,6 @@ void compareCases(const void* data) {
     constexpr unsigned edgeStart[] = {0,1,2,3,4,5,6,7,0,1,2,3};
     constexpr unsigned edgeEnd[] = {1,2,3,0,5,6,7,4,4,5,6,7};
     const auto* draws = static_cast<const D3D12_DRAW_ARGUMENTS*>(data);
-    const auto* vertices = reinterpret_cast<const renderer::vertex*>(draws + slots);
     for (unsigned cube = 0; cube < 256; ++cube) {
         const auto& draw = draws[cube + 2];
         require(bool(std::getline(cuda, line)), "truncated CUDA Marching Cubes table");
@@ -72,7 +157,7 @@ void compareCases(const void* data) {
             require(bool(row >> edge), "invalid CUDA Marching Cubes case");
             if (edge < 0) break;
             require(edge < 12 && draw.VertexCountPerInstance > j, "missing triangle");
-            const auto& pos = vertices[draw.StartVertexLocation + j].position;
+            const auto pos = vertices[draw.StartVertexLocation + j].position;
             const auto a = edgeStart[edge], b = edgeEnd[edge];
             const float t = (cube & (1u << a)) ? 128.f / 255.f : 127.f / 255.f;
             const auto interpolate = [&](unsigned bit) {
@@ -86,7 +171,8 @@ void compareCases(const void* data) {
     std::printf("256 GPU Marching Cubes cases match the CUDA table\n");
 }
 
-void run(ID3D12Device* device) {
+void run(ID3D12Device* device, unsigned stride, Reference& ref) {
+    std::printf("DX12 mesh stride=%u\n", stride);
     ComPtr<ID3D12CommandQueue> queue;
     D3D12_COMMAND_QUEUE_DESC desc{};
     desc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
@@ -113,7 +199,7 @@ void run(ID3D12Device* device) {
     constexpr unsigned samples = 33 * 33 * 33, capacity = 44000;
     constexpr auto densityBytes = slots * samples * sizeof(unsigned);
     constexpr auto commandBytes = slots * sizeof(D3D12_DRAW_ARGUMENTS);
-    constexpr auto vertexBytes = capacity * sizeof(renderer::vertex);
+    const auto vertexBytes = capacity * stride;
     auto density = allocate(device, densityBytes, gpu, common);
     auto upload = allocate(device, densityBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     auto commands = allocate(device, commandBytes, gpu, common);
@@ -152,7 +238,7 @@ void run(ID3D12Device* device) {
     transition(density.Get(), write, uav);
 
     dxcompute::Mesh mesh;
-    mesh.initialize(device, slots, slots, capacity);
+    mesh.initialize(device, slots, slots, capacity, false, stride);
     std::vector<Page> initial;
     for (unsigned i = 0; i < slots; ++i) initial.push_back({0,0,0,0,i,1});
     mesh.record(list.Get(), initial, {}, 0, density.Get(), back.Get(), commands.Get(), front.Get());
@@ -196,7 +282,10 @@ void run(ID3D12Device* device) {
     check(device->GetDeviceRemovedReason());
 
     check(cases->Map(0, nullptr, &data));
-    compareCases(data);
+    VertexView first{static_cast<const unsigned char*>(data) + commandBytes, stride};
+    ref.compare(0, first, static_cast<const D3D12_DRAW_ARGUMENTS*>(data),
+                slots, capacity, mesh.stats(0).visibleVertices);
+    compareCases(data, first);
     cases->Unmap(0, &empty);
 
     for (unsigned frame = 0; frame < 3; ++frame) {
@@ -210,7 +299,8 @@ void run(ID3D12Device* device) {
     }
     check(caps->Map(0, nullptr, &data));
     auto* capped = static_cast<D3D12_DRAW_ARGUMENTS*>(data);
-    auto* faces = reinterpret_cast<renderer::vertex*>(capped + slots);
+    VertexView faces{static_cast<const unsigned char*>(data) + commandBytes, stride};
+    ref.compare(1, faces, capped, 4, capacity, mesh.stats(1).visibleVertices);
     require(capped[2].VertexCountPerInstance == 24, "partial face MC count");
     require(capped[3].VertexCountPerInstance == 36864, "solid cap count");
     unsigned faceCounts[6]{};
@@ -227,34 +317,38 @@ void run(ID3D12Device* device) {
     caps->Unmap(0, &empty);
     check(result->Map(0, nullptr, &data));
     auto* args = static_cast<D3D12_DRAW_ARGUMENTS*>(data);
-    auto* v = reinterpret_cast<renderer::vertex*>(args + slots);
+    VertexView v{static_cast<const unsigned char*>(data) + commandBytes, stride};
+    ref.compare(2, v, args, 4, capacity, mesh.stats(2).visibleVertices);
     unsigned offset = 0, i = 0;
     for (unsigned n : {6u, 24u, 6144u}) {
         const auto& draw = args[i++];
-        require(draw.StartVertexLocation == offset && draw.VertexCountPerInstance == n &&
+        require((mesh.allocator() || draw.StartVertexLocation == offset) && draw.VertexCountPerInstance == n &&
                 draw.InstanceCount == 1 && draw.StartInstanceLocation == 0, "indirect slice mismatch");
         offset += n;
     }
-    require(std::abs(v[0].position.x - 128.f / 255.f) < 1e-5f && v[0].position.y == 0 &&
-            v[0].position.z == 0, "case 1 interpolation");
-    require(v[3].position.x >= 31 && v[3].position.y >= 31 && v[3].position.z >= 31, "halo missing");
-    for (i = 6; i < 30; ++i) require(v[i].position.x < 0, "slot reused stale mesh");
-    for (i = 30; i < offset; ++i)
-        require(v[i].position.y == 16 && std::abs(v[i].normal.y) > 0.99f, "plane geometry");
+    const auto body = v.from(args[0].StartVertexLocation);
+    require(std::abs(body[0].position.x - 128.f / 255.f) < 1e-5f && body[0].position.y == 0 &&
+            body[0].position.z == 0, "case 1 interpolation");
+    require(body[3].position.x >= 31 && body[3].position.y >= 31 && body[3].position.z >= 31, "halo missing");
+    const auto movedBody = v.from(args[1].StartVertexLocation);
+    for (i = 0; i < 24; ++i) require(movedBody[i].position.x < 0, "slot reused stale mesh");
+    const auto plane = v.from(args[2].StartVertexLocation);
+    for (i = 0; i < 6144; ++i)
+        require(plane[i].position.y == 16 && std::abs(plane[i].normal.y) > 0.99f, "plane geometry");
     result->Unmap(0, &empty);
 
     // Exercise both halves of delayed feedback in one submission. Use real
     // 30-vertex resources, inspect the indirect buffer independently of
     // MeshStats, and keep the density and MC cases from the first test.
     constexpr unsigned limit = 30;
-    constexpr auto smallBytes = limit * sizeof(renderer::vertex);
+    const auto smallBytes = limit * stride;
     constexpr auto argsBytes = 3 * sizeof(D3D12_DRAW_ARGUMENTS);
-    constexpr auto snapshot = argsBytes + smallBytes;
+    const auto snapshot = argsBytes + smallBytes;
     auto smallA = allocate(device, smallBytes, gpu, common);
     auto smallB = allocate(device, smallBytes, gpu, common);
     auto history = allocate(device, 3 * snapshot, D3D12_HEAP_TYPE_READBACK, write);
     dxcompute::Mesh tiny;
-    tiny.initialize(device, 4, 3, limit);
+    tiny.initialize(device, 4, 3, limit, false, stride);
     const auto begin = [&] {
         check(allocator->Reset());
         check(list->Reset(allocator.Get(), nullptr));
@@ -293,18 +387,26 @@ void run(ID3D12Device* device) {
                 "pressure preflight counters");
         auto* raw = static_cast<const unsigned char*>(data) + index * snapshot;
         const auto* draw = reinterpret_cast<const D3D12_DRAW_ARGUMENTS*>(raw);
-        unsigned visible = 0, drawCount = 0;
+        unsigned visible = 0, drawCount = 0, firstDraw = 0;
+        std::vector<bool> used(limit);
+        const auto bound = tiny.allocator() ? limit : emitted;
         for (auto n : draws) {
             require(draw->VertexCountPerInstance == n && draw->InstanceCount == 1 &&
-                    !draw->StartInstanceLocation && n <= emitted && draw->StartVertexLocation <= emitted - n &&
-                    (!n || draw->StartVertexLocation >= visible), "pressure indirect coverage");
+                    !draw->StartInstanceLocation && n <= bound && draw->StartVertexLocation <= bound - n &&
+                    (tiny.allocator() || !n || draw->StartVertexLocation >= visible), "pressure indirect coverage");
+            if (n && !drawCount) firstDraw = draw->StartVertexLocation;
+            for (unsigned j = 0; j < n; ++j) {
+                const auto slot = draw->StartVertexLocation + j;
+                require(!used[slot], "pressure draw overlap");
+                used[slot] = true;
+            }
             visible += n;
             if (n) ++drawCount;
             ++draw;
         }
         require(stats.visibleVertices == visible && stats.visiblePages == drawCount &&
                 stats.activePages == draws.size(), "pressure draw counters");
-        return reinterpret_cast<const renderer::vertex*>(raw + argsBytes);
+        return VertexView{raw + argsBytes, stride}.from(firstDraw);
     };
     constexpr unsigned childFlags = 1 | (Page::Available << 1);
     Page child{0,0,0,0,0,childFlags}, parent{0,0,0,1,1,Page::Cover};
@@ -316,7 +418,7 @@ void run(ID3D12Device* device) {
     complete(2);
     verify(0, 30, 30, 0, 0, {6, 0});
     for (unsigned frame : {1u, 2u}) {
-        auto* coarse = verify(frame, 33, 24, 2, 2, {0, 0, 24});
+        auto coarse = verify(frame, 33, 24, 2, 2, {0, 0, 24});
         for (unsigned j = 0; j < 24; ++j)
             require(std::abs(coarse[j].position.x - 16.f) < 1.f, "stale parent vertices");
     }
@@ -331,7 +433,7 @@ void run(ID3D12Device* device) {
     complete(3);
     verify(0, 30, 30, 0, 0, {6, 0});
     verify(1, 48, 30, 0, 1, {0, 24});
-    auto* recovered = verify(2, 30, 30, 0, 0, {6, 0});
+    auto recovered = verify(2, 30, 30, 0, 0, {6, 0});
     require(recovered[0].position.x < 1 && recovered[3].position.x >= 31, "deferred body recovery");
     history->Unmap(0, &empty);
 
@@ -382,10 +484,10 @@ void run(ID3D12Device* device) {
     bake(1, {}, {stationary});
     bake(2, {}, {stationary}, true);
     complete(7);
-    auto* original = verify(0, 24, 24, 0, 0, {24});
+    auto original = verify(0, 24, 24, 0, 0, {24});
     for (unsigned index : {1u, 2u}) {
-        auto* current = verify(index, 24, 24, 0, 0, {24});
-        require(std::memcmp(original, current, 24 * sizeof(renderer::vertex)) == 0,
+        auto current = verify(index, 24, 24, 0, 0, {24});
+        require(std::memcmp(original.bytes, current.bytes, 24 * stride) == 0,
                 "stationary vertex or cap changed");
     }
     history->Unmap(0, &empty);
@@ -402,7 +504,10 @@ int main() try {
     check(created);
     ComPtr<ID3D12InfoQueue> info;
     if (debug) check(device.As(&info));
-    run(device.Get());
+    Reference ref;
+    for (unsigned bytes : {60u, 48u, 32u, 24u, 16u}) run(device.Get(), bytes, ref);
+    std::printf("DX12 strides agree, oct15 max angular error %.7f degrees\n",
+                2 * std::asin(ref.maxError * .5) * 180 / 3.141592653589793);
     if (info) {
         for (UINT64 i = 0; i < info->GetNumStoredMessages(); ++i) {
             SIZE_T size = 0;

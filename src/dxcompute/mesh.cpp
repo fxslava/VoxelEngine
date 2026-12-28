@@ -1,5 +1,8 @@
 #include "dxcompute/mesh.h"
+#include "dxcompute/dispatchPages.h"
 #include "renderer/vertex.h"
+#include "core/graphicsOptions.h"
+#include "core/terrainVertex.h"
 
 #include <d3dcompiler.h>
 #include <algorithm>
@@ -14,7 +17,7 @@ using Microsoft::WRL::ComPtr;
 
 constexpr unsigned Cells = 32 * 32 * 32;
 constexpr unsigned Blocks = Cells / 256;
-constexpr unsigned ScratchStride = Cells + Blocks + 1;
+constexpr unsigned PackedCellWords = Cells / 2 + Cells / 16;
 static_assert(sizeof(Page) == 24 && offsetof(Page, visible) == 20);
 static_assert(sizeof(renderer::vertex) == 60);
 
@@ -57,7 +60,10 @@ D3D12_RESOURCE_BARRIER orderUav(ID3D12Resource* resource) {
 
 } // namespace
 
-void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, unsigned maxVertices) {
+void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, unsigned maxVertices,
+                      bool integratedProfile, unsigned vertexBytes) {
+    if (!core::validTerrainVertexBytes(vertexBytes))
+        throw std::invalid_argument("Invalid DX12 mesh stride");
     if (!device || !maxBatch || !maxVertices || !slots || slots > 65535 || maxBatch > 65535)
         throw std::invalid_argument("Invalid DX12 mesh limits");
     slots_ = slots;
@@ -67,7 +73,7 @@ void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, u
 
     D3D12_ROOT_PARAMETER params[10]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[0].Constants.Num32BitValues = 3;
+    params[0].Constants.Num32BitValues = 4;
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
     for (unsigned i = 0; i < 8; ++i) {
         params[i + 2].ParameterType = i == 1 ? D3D12_ROOT_PARAMETER_TYPE_SRV : D3D12_ROOT_PARAMETER_TYPE_UAV;
@@ -89,8 +95,28 @@ void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, u
     const auto shader = std::filesystem::path(exe).parent_path() / L"shaders" / L"computeMesh.hlsl";
     constexpr const char* entries[NumPasses] = { "Count", "ScanPages", "Preflight", "CountFallbackCaps", "Compact", "Emit", "CopySurvivors",
                                                 "CountCaps", "EmitCaps" };
+    const bool words = core::graphicsOption("ISOLITH_COPY_WORDS", integratedProfile, 0, 1) != 0;
+    const auto stride = std::to_string(vertexBytes);
+    const bool packCells = core::graphicsOption("ISOLITH_PACK_CELLS", 0, 0, 1) != 0;
+    allocator_ = core::graphicsOption("ISOLITH_VG_ALLOCATOR", 0, 0, 2);
+    visits_.assign(allocator_ ? slots : 0, 0);
+    const auto strategy = std::to_string(allocator_);
+    const auto headroom = std::to_string(core::graphicsOption("ISOLITH_VG_HEADROOM", 0, 0, 4));
+    const auto meshSlots = std::to_string(slots);
     for (unsigned i = 0; i < NumPasses; ++i) {
-        const HRESULT compiled = D3DCompileFromFile(shader.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        D3D_SHADER_MACRO options[10]{};
+        unsigned count = 0;
+        if (words && i == CopySurvivors) options[count++] = {"ISOLITH_COPY_WORDS", "1"};
+        if (flatGroups()) options[count++] = {"ISOLITH_FLAT_GROUPS", "1"};
+        if (packCells) options[count++] = {"ISOLITH_PACK_CELLS", "1"};
+        options[count++] = {"ISOLITH_VERTEX_BYTES", stride.c_str()};
+        if (allocator_ && (i == Compact || i == CopySurvivors)) {
+            options[count++] = {"ISOLITH_ALLOCATOR", strategy.c_str()};
+            options[count++] = {"ISOLITH_HEADROOM", headroom.c_str()};
+            options[count++] = {"ISOLITH_MESH_SLOTS", meshSlots.c_str()};
+        }
+        const auto* defines = options;
+        const HRESULT compiled = D3DCompileFromFile(shader.c_str(), defines, D3D_COMPILE_STANDARD_FILE_INCLUDE,
                                                     entries[i], "cs_5_1", D3DCOMPILE_ENABLE_STRICTNESS,
                                                     0, &blob, &errors);
         check(compiled, entries[i], errors.Get());
@@ -106,8 +132,9 @@ void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, u
         readback_[i] = buffer(device, sizeof(MeshStats), D3D12_HEAP_TYPE_READBACK, L"Mesh diagnostics");
     }
     for (auto& table : slices_)
-        table = buffer(device, slots * 8ull, D3D12_HEAP_TYPE_DEFAULT, L"Mesh handle table");
-    scratch_ = buffer(device, (maxBatch * ScratchStride + slots * 258ull + 8) * 4ull, D3D12_HEAP_TYPE_DEFAULT, L"MC scan");
+        table = buffer(device, slots * (allocator_ ? 16ull : 8ull), D3D12_HEAP_TYPE_DEFAULT, L"Mesh handle table");
+    const auto strideWords = (packCells ? PackedCellWords : Cells) + Blocks + 1;
+    scratch_ = buffer(device, (maxBatch * strideWords + slots * 258ull + 8) * 4ull, D3D12_HEAP_TYPE_DEFAULT, L"MC scan");
     counters_ = buffer(device, sizeof(MeshStats), D3D12_HEAP_TYPE_DEFAULT, L"Mesh counters");
 }
 
@@ -115,7 +142,7 @@ void Mesh::record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batc
                   const std::vector<Page>& survivors, unsigned frameIndex,
                   ID3D12Resource* density, ID3D12Resource* vertices,
                   ID3D12Resource* commands, ID3D12Resource* prevVertices,
-                bool verticesUnchanged) {
+                bool verticesUnchanged, MeshTimestamps* timings) {
     const auto count = batch.size() + survivors.size();
     if (count > slots_ || batch.size() > batchLimit_ || frameIndex >= Frames ||
         prevVertices == vertices || (verticesUnchanged && !batch.empty()))
@@ -124,28 +151,55 @@ void Mesh::record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batc
     void* mapped = nullptr;
     D3D12_RANGE noReads{};
     check(pages->Map(0, &noReads, &mapped), "Map mesh pages");
-    if (!batch.empty()) std::memcpy(mapped, batch.data(), batch.size() * sizeof(Page));
-    if (!survivors.empty())
-        std::memcpy(static_cast<Page*>(mapped) + batch.size(), survivors.data(), survivors.size() * sizeof(Page));
+    if (allocator_) {
+        // The destination is two ticks old. A surviving body can be retained
+        // only if neither intervening publication introduced a new bake.
+        // Never carry these private bits into density evaluation or Vista.
+        for (auto& visit : visits_) visit = static_cast<unsigned char>((visit << 2) & 60u);
+        for (size_t i = 0; i < count; ++i) {
+            const bool incomingPage = i < batch.size();
+            Page page = incomingPage ? batch[i] : survivors[i - batch.size()];
+            auto& history = visits_[page.slot];
+            if (history & 48u) {
+                page.visible |= 1u << 30;
+                if (!incomingPage && (history & 8u)) page.visible |= 1u << 31;
+            }
+            history = static_cast<unsigned char>(history | (incomingPage ? 1u : 2u));
+            static_cast<Page*>(mapped)[i] = page;
+        }
+    } else {
+        if (!batch.empty()) std::memcpy(mapped, batch.data(), batch.size() * sizeof(Page));
+        if (!survivors.empty())
+            std::memcpy(static_cast<Page*>(mapped) + batch.size(), survivors.data(), survivors.size() * sizeof(Page));
+    }
     const D3D12_RANGE written{0, count * sizeof(Page)};
     pages->Unmap(0, &written);
 
     const unsigned incoming = static_cast<unsigned>(batch.size());
-    const unsigned constants[] = {incoming, static_cast<unsigned>(count), capacity_};
+    const unsigned constants[] = {incoming, static_cast<unsigned>(count), capacity_, 0};
     auto* const oldTable = slices_[active_].Get();
     auto* const newTable = slices_[1 - active_].Get();
     ID3D12Resource* resources[] = {density, prevVertices, vertices, oldTable, newTable,
                               scratch_.Get(), commands, counters_.Get()};
     list->SetComputeRootSignature(root_.Get());
-    list->SetComputeRoot32BitConstants(0, 3, constants, 0);
+    list->SetComputeRoot32BitConstants(0, 4, constants, 0);
     list->SetComputeRootShaderResourceView(1, pages->GetGPUVirtualAddress());
     for (unsigned i = 0; i < 8; ++i)
         if (i == 1) list->SetComputeRootShaderResourceView(2 + i, resources[i]->GetGPUVirtualAddress());
         else list->SetComputeRootUnorderedAccessView(2 + i, resources[i]->GetGPUVirtualAddress());
 
+    static const unsigned width = core::graphicsOption("ISOLITH_MESH_BATCH", 0, 0, 64);
     const auto dispatch = [&](Pass pass, unsigned x, unsigned y) {
         list->SetPipelineState(pipelines_[pass].Get());
-        list->Dispatch(x, y, 1);
+        if (pass == Count || pass == Emit) dispatchPages(list, 0, 3, y, x, width);
+        else if (pass == ScanPages) dispatchPages(list, 0, 3, x, 1, width);
+        else list->Dispatch(x, y, 1);
+        if (timings) {
+            static constexpr const char* labels[NumPasses] = {
+                "classify", "scan", "allocation", "fallback_caps", "compaction",
+                "emission", "copy_survivors", "count_caps", "emit_caps"};
+            timings->mark(list, labels[pass]);
+        }
     };
     const auto hasMask = [](const Page& page) { return (page.visible & 1u) && (page.visible & 126u); };
     const bool caps = std::any_of(batch.begin(), batch.end(), hasMask) ||

@@ -81,6 +81,10 @@ namespace editor::lighting {
     inline bool drawControls(LightingSettings& s) {
         constexpr auto clamp = ImGuiSliderFlags_AlwaysClamp;
         constexpr auto logScale = ImGuiSliderFlags_Logarithmic | clamp;
+        ImGui::Checkbox("Limit preview for integrated GPUs", &preview.limited);
+        if (preview.limited) {
+            ImGui::TextWrapped("Low preview limits apply before rendering. Controls below edit the saved scene.");
+        }
         bool changed = ImGui::Checkbox("Enable lighting", &s.enabled);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Disable to inspect unlit materials and skip shadows and GI.");
         ImGui::SameLine();
@@ -269,6 +273,7 @@ namespace editor::lighting {
             if (ImGui::BeginCombo("Base quality", names[c.quality])) {
                 for (int q = 0; q <= 3; ++q) {
                     if (ImGui::Selectable(names[q], q == c.quality)) {
+                        preview.limited = false;
                         applyQuality(s, q);
                         changed = true;
                     }

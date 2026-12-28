@@ -7,23 +7,43 @@ struct Page {
     uint visible;
 };
 
+#ifndef ISOLITH_VERTEX_BYTES
+#define ISOLITH_VERTEX_BYTES 60
+#endif
+
 struct Vertex {
     float3 position;
+#if ISOLITH_VERTEX_BYTES >= 48
     float4 color;
+#endif
+#if ISOLITH_VERTEX_BYTES >= 32
     float2 uv;
+#endif
+#if ISOLITH_VERTEX_BYTES == 16
+    uint normal;
+#else
     float3 normal;
+#endif
+#if ISOLITH_VERTEX_BYTES == 60
     float3 tangent;
+#endif
 };
 
 cbuffer Dispatch : register(b0) {
     uint batchCount;
     uint liveCount;
     uint vertexCapacity;
+    uint jobBase;
 };
 StructuredBuffer<Page> pages : register(t0);
 RWByteAddressBuffer density : register(u0);
+#ifdef ISOLITH_COPY_WORDS
+ByteAddressBuffer previous : register(t1);
+RWByteAddressBuffer vertices : register(u2);
+#else
 StructuredBuffer<Vertex> previous : register(t1);
 RWStructuredBuffer<Vertex> vertices : register(u2);
+#endif
 RWStructuredBuffer<uint2> oldSlices : register(u3);
 RWStructuredBuffer<uint2> slices : register(u4);
 RWStructuredBuffer<uint> scratch : register(u5);
@@ -34,7 +54,12 @@ RWByteAddressBuffer counters : register(u7);
 static const uint Cells = 32768;
 static const uint Threads = 256;
 static const uint Blocks = Cells / Threads;
-static const uint Stride = Cells + Blocks + 1;
+#ifdef ISOLITH_PACK_CELLS
+static const uint CellWords = Cells / 2 + Cells / 16;
+#else
+static const uint CellWords = Cells;
+#endif
+static const uint Stride = CellWords + Blocks + 1;
 static const uint Samples = 33 * 33 * 33;
 static const uint3 corners[8] = {
     uint3(0,0,0), uint3(1,0,0), uint3(1,0,1), uint3(0,0,1),
@@ -73,8 +98,18 @@ uint exclusiveScan(uint tid, uint n) {
     return prefix[src][tid] - n;
 }
 
+uint3 bodyGroup(uint3 group) {
+#ifdef ISOLITH_FLAT_GROUPS
+    group.y = group.x / Blocks;
+    group.x %= Blocks;
+#endif
+    group.y += jobBase;
+    return group;
+}
+
 [numthreads(256,1,1)]
 void Count(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
+    group = bodyGroup(group);
     uint base = group.y * Stride;
     uint slot = pages[group.y].slot;
     uint id = group.x * Threads + tid;
@@ -85,14 +120,30 @@ void Count(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
         if (sampleAt(slot, p + corners[i]) > 127) cube |= 1u << i;
     uint n = cases[cube].y >> 28;
     uint start = exclusiveScan(tid, n);
+#ifdef ISOLITH_PACK_CELLS
+    // At 256 lanes the eight scan steps end with inclusive sums in bank
+    // zero. The final barrier releases bank one for a coalesced pair store.
+    // Keep an absolute offset every 16 cells. The relative start is at most
+    // 15 previous cells * 15 vertices = 225, leaving eight bits for the case.
+    uint anchor = tid & ~15u;
+    uint origin = anchor ? prefix[0][(anchor - 1) & 255] : 0;
+    if (tid == anchor) scratch[base + Cells / 2 + id / 16] = start;
+    prefix[1][tid] = ((start - origin) << 8) | cube;
+    GroupMemoryBarrierWithGroupSync();
+    if (tid < Threads / 2) {
+        uint pair = prefix[1][2 * tid] | (prefix[1][2 * tid + 1] << 16);
+        scratch[base + group.x * (Threads / 2) + tid] = pair;
+    }
+#else
     // At most 15 vertices per cell: a 256-cell block offset needs 12 bits.
     scratch[base + id] = (start << 8) | cube;
-    if (tid == Threads - 1) scratch[base + Cells + group.x] = start + n;
+#endif
+    if (tid == Threads - 1) scratch[base + CellWords + group.x] = start + n;
 }
 
 [numthreads(256,1,1)]
 void ScanPages(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
-    uint base = group.x * Stride + Cells;
+    uint base = (jobBase + group.x) * Stride + CellWords;
     uint n = 0;
     if (tid < Blocks) n = scratch[base + tid];
     uint start = exclusiveScan(tid, n);
@@ -168,7 +219,7 @@ groupshared uint body[LodCount], totalCaps, firstLevel, lastDraw, available, mis
 uint bodyCount(uint i, Page page) {
     uint n;
     [branch]
-    if (i < batchCount) n = scratch[i * Stride + Cells + Blocks];
+    if (i < batchCount) n = scratch[i * Stride + CellWords + Blocks];
     else n = oldSlices[page.slot].y;
     return n;
 }
@@ -258,11 +309,49 @@ void CountFallbackCaps(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
 groupshared uint carry, emitted, overflow, center, visibleVertices, visiblePages;
 groupshared uint deferred, replaced, fallbackCaps;
 
+#ifdef ISOLITH_ALLOCATOR
+// Keep the graphics-readable t-1 buffer immutable. The mirror, last drawn
+// at t-2, is writable only after the existing consumption fence. Retain
+// disjoint reservations from that mirror and append above their high end.
+groupshared uint mirrorEnd, appendSize;
+struct Placement {
+    uint first, capacity;
+    bool keep, same;
+};
+
+Placement placement(uint i, uint n, uint count) {
+    Placement p = (Placement)0;
+    [branch]
+    if (!n) return p;
+    Page job = pages[i];
+    bool prior = false;
+    [branch]
+    if (job.visible & (1u << 30)) {
+        uint2 dst = slices[job.slot];
+        prior = dst.x < Deferred;
+        uint reserved = slices[ISOLITH_MESH_SLOTS + job.slot].x;
+        p.first = dst.x;
+        p.same = prior && (job.visible & (1u << 31)) && dst.y == count;
+        p.keep = prior && (ISOLITH_ALLOCATOR == 2 || p.same) && n <= reserved;
+        if (p.keep) p.capacity = reserved;
+    }
+    if (!p.keep) {
+        p.capacity = n;
+        if (ISOLITH_ALLOCATOR == 2 && prior && i < batchCount)
+            p.capacity += (n * ISOLITH_HEADROOM + 7u) / 8u;
+    }
+    return p;
+}
+#endif
+
 [numthreads(256,1,1)]
 void Compact(uint tid : SV_GroupIndex) {
     if (tid == 0) {
         carry = emitted = overflow = center = visibleVertices = visiblePages = 0;
         deferred = replaced = fallbackCaps = 0;
+#ifdef ISOLITH_ALLOCATOR
+        mirrorEnd = appendSize = 0;
+#endif
     }
     GroupMemoryBarrierWithGroupSync();
     uint plan = capBase(liveCount);
@@ -282,6 +371,29 @@ void Compact(uint tid : SV_GroupIndex) {
         uniformOnly = true;
     }
     bool keepBodies = scratch[plan + 4] + (uniformOnly ? 0 : fallbackCaps) <= vertexCapacity;
+#ifdef ISOLITH_ALLOCATOR
+    // Count reservations only after the original cut and cap decisions.
+    // Overcommit drops all padding and uses the exact scan for every run.
+    for (uint j = tid; j < liveCount; j += Threads) {
+        Page job = pages[j];
+        uint count = bodyCount(j, job);
+        uint n = count;
+        if (cut) {
+            if (job.lod < cut && (!keepBodies ||
+                    (j >= batchCount && oldSlices[job.slot].x == Deferred))) n = 0;
+            job.visible = selected(job, cut) ?
+                (uniformOnly ? 1 : scratch[capBase(j) + Threads + 1]) : 0;
+        }
+        if (needsCaps(job)) n += scratch[capBase(j) + Threads];
+        Placement p = placement(j, n, count);
+        if (p.keep) InterlockedMax(mirrorEnd, p.first + p.capacity);
+        else InterlockedAdd(appendSize, p.capacity);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    bool packAll = mirrorEnd + appendSize > vertexCapacity;
+    if (!tid && !packAll) carry = mirrorEnd;
+    GroupMemoryBarrierWithGroupSync();
+#endif
     for (uint base = 0; base < liveCount; base += Threads) {
         uint i = base + tid;
         uint n = 0, count = 0;
@@ -303,7 +415,16 @@ void Compact(uint tid : SV_GroupIndex) {
         }
         // Capture the carry in every lane before the scan's first barrier.
         uint start = carry;
+#ifdef ISOLITH_ALLOCATOR
+        Placement place = placement(i, n, count);
+        uint reserved = packAll ? n : place.capacity;
+        bool retain = !packAll && place.keep;
+        uint need = retain ? 0 : reserved;
+        uint cursor = start + exclusiveScan(tid, need);
+        uint first = retain ? place.first : cursor;
+#else
         uint first = start + exclusiveScan(tid, n);
+#endif
         if (i < liveCount) {
             // A failed range check after preflight is an invariant violation.
             if (n > 0 && (first > vertexCapacity || n > vertexCapacity - first)) {
@@ -316,6 +437,13 @@ void Compact(uint tid : SV_GroupIndex) {
             // Keep the intended body count of a deferred handle until the
             // CPU retires it. It must never be treated as an empty MC page.
             slices[page.slot] = uint2(defer ? Deferred : (n ? first : Empty), count);
+#ifdef ISOLITH_ALLOCATOR
+            // Caps are always regenerated on a changed frame. Body identity
+            // additionally requires two successive survivor publications.
+            bool copied = n && i >= batchCount && !(place.same && first == place.first);
+            slices[ISOLITH_MESH_SLOTS + page.slot] =
+                uint2(reserved, (packAll ? 0x80000000u : 0u) | (copied ? count : 0u));
+#endif
             commands[i] = uint4(draw, 1, draw ? first : 0, 0);
             InterlockedAdd(emitted, n);
             if (draw) {
@@ -325,7 +453,11 @@ void Compact(uint tid : SV_GroupIndex) {
             if (page.slot == 0) center = sampleAt(0, uint3(16,16,16));
         }
         GroupMemoryBarrierWithGroupSync();
+#ifdef ISOLITH_ALLOCATOR
+        if (tid == Threads - 1) carry = cursor + need;
+#else
         if (tid == Threads - 1) carry = first + n;
+#endif
         GroupMemoryBarrierWithGroupSync();
     }
     if (tid == 0) {
@@ -339,9 +471,26 @@ void Compact(uint tid : SV_GroupIndex) {
         counters.Store4(32, uint4(deferred, replaced, cut, cut == LodCount ? replaced : 0));
     }
 }
+#ifndef ISOLITH_COPY_WORDS
 float3 unitVector(float3 v) {
     return v * rsqrt(dot(v, v) + 1e-12f);
 }
+
+#if ISOLITH_VERTEX_BYTES == 16
+// Octahedral biased SNORM15 x 2. Keep the two high bits for the exact GI
+// projection axis, including its tie break. Code 3 marks a zero normal.
+uint packTerrainNormal(float3 n) {
+    float3 a = abs(n);
+    float sum = a.x + a.y + a.z;
+    if (sum == 0) return 3u << 30;
+    uint axis = a.x >= max(a.y,a.z) ? 0u : (a.y >= a.z ? 1u : 2u);
+    float2 p = n.xy / sum;
+    if (n.z < 0)
+        p = (1 - abs(p.yx)) * float2(p.x < 0 ? -1 : 1, p.y < 0 ? -1 : 1);
+    uint2 q = uint2(round(clamp(p, -1.f, 1.f) * 16383.f) + 16383.f);
+    return q.x | (q.y << 15) | (axis << 30);
+}
+#endif
 
 float3 intersection(uint2 edges, uint index, float3 origin, float d[8]) {
     uint bits = index < 8 ? edges.x : edges.y;
@@ -365,19 +514,30 @@ void emitCell(uint first, uint cube, float3 origin, float d[8], uint planeAxis) 
             if (planeAxis == 2) v[k].z = origin.z;
         }
         float3 n = unitVector(cross(v[1] - v[0], v[2] - v[0]));
+        Vertex result;
+#if ISOLITH_VERTEX_BYTES >= 48
+        result.color = 1;
+#endif
+#if ISOLITH_VERTEX_BYTES == 16
+        result.normal = packTerrainNormal(n);
+#else
+        result.normal = n;
+#endif
+#if ISOLITH_VERTEX_BYTES == 60
         float3 tangent = float3(1,0,0) - n.x * n;
         if (dot(tangent,tangent) < 0.01f) tangent = float3(0,1,0) - n.y * n;
-
-        Vertex result;
-        result.color = 1;
-        result.normal = n;
         result.tangent = unitVector(tangent);
+#endif
+#if ISOLITH_VERTEX_BYTES >= 32
         float3 a = abs(n);
+#endif
         [unroll]
         for (uint j = 0; j < 3; ++j) {
             result.position = v[j];
+#if ISOLITH_VERTEX_BYTES >= 32
             result.uv = ((a.x >= a.y && a.x >= a.z) ? v[j].zy :
                          (a.y >= a.z ? v[j].xz : v[j].xy)) / 32.0f;
+#endif
             vertices[first + t + j] = result;
         }
     }
@@ -407,16 +567,24 @@ void EmitCaps(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
 
 [numthreads(256,1,1)]
 void Emit(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
+    group = bodyGroup(group);
     uint base = group.y * Stride;
     uint id = group.x * Threads + tid;
+#ifdef ISOLITH_PACK_CELLS
+    uint packed = (scratch[base + id / 2] >> ((id & 1) * 16)) & 65535;
+#else
     uint packed = scratch[base + id];
+#endif
     uint cube = packed & 255;
     if (cube == 0 || cube == 255) return;
     Page page = pages[group.y];
     uint2 slice = slices[page.slot];
     if (!slice.y || slice.x >= Deferred) return;
 
-    uint first = slice.x + scratch[base + Cells + group.x] + (packed >> 8);
+    uint first = slice.x + scratch[base + CellWords + group.x] + (packed >> 8);
+#ifdef ISOLITH_PACK_CELLS
+    first += scratch[base + Cells / 2 + id / 16];
+#endif
     uint3 p = cellCoord(id);
     float d[8];
     [unroll]
@@ -427,12 +595,31 @@ void Emit(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     emitCell(first, cube, origin, d, 3);
 }
 
+#endif
+
 [numthreads(256,1,1)]
 void CopySurvivors(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     uint slot = pages[batchCount + group.x].slot;
+#ifdef ISOLITH_ALLOCATOR
+    if (!(slices[ISOLITH_MESH_SLOTS + slot].y & 0x7fffffffu)) return;
+#endif
     uint2 dst = slices[slot];
     uint src = oldSlices[slot].x;
     if (dst.x >= Deferred || src >= Deferred) return;
+#ifdef ISOLITH_COPY_WORDS
+    // Every stride is DWORD aligned. Neighboring lanes copy adjacent
+    // 16-byte spans starting on DWORD boundaries, even for odd offsets.
+    // Never round up into the adjacent run or a concurrently emitted cap.
+    uint source = src * ISOLITH_VERTEX_BYTES;
+    uint target = dst.x * ISOLITH_VERTEX_BYTES;
+    uint bytes = dst.y * ISOLITH_VERTEX_BYTES;
+    uint bulk = bytes & ~15u;
+    for (uint pos = tid * 16u; pos < bulk; pos += Threads * 16u)
+        vertices.Store4(target + pos, previous.Load4(source + pos));
+    uint tail = bulk + tid * 4u;
+    if (tail < bytes) vertices.Store(target + tail, previous.Load(source + tail));
+#else
     for (uint i = tid; i < dst.y; i += Threads)
         vertices[dst.x + i] = previous[src + i];
+#endif
 }

@@ -1,6 +1,23 @@
 #ifndef COMMON_HLSLI
 #define COMMON_HLSLI
 
+#ifndef ISOLITH_VERTEX_BYTES
+#define ISOLITH_VERTEX_BYTES 60
+#endif
+
+#if ISOLITH_VERTEX_BYTES == 16
+// Inverse of packTerrainNormal in computeMesh.hlsl. Consumers normalize
+// after decoding, as they do for FP32 normals.
+float3 decodeTerrainNormal(uint bits) {
+    if ((bits >> 30) == 3u) return 0;
+    float2 p = (float2(bits & 32767u, (bits >> 15) & 32767u) - 16383.f) / 16383.f;
+    float3 n = float3(p, 1.f - abs(p.x) - abs(p.y));
+    if (n.z < 0)
+        n.xy = (1 - abs(p.yx)) * float2(p.x < 0 ? -1 : 1, p.y < 0 ? -1 : 1);
+    return n;
+}
+#endif
+
 struct Vertex
 {
     float3 position;
@@ -81,6 +98,7 @@ cbuffer LightingData : register(b3)
     float spacing, history, indirectScale;
     uint useProbes;
     float4 cine[24];
+    uint captureGrid;
 };
 
 #ifndef CUSTOM_FRAME_DATA

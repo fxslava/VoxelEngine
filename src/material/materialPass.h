@@ -1,5 +1,6 @@
 #pragma once
 #include "material/atlas.h"
+#include "core/graphicsOptions.h"
 #include "compute/svo/wave41Trace.h"
 #include "renderer/passes/iRenderPass.h"
 #include "rhi/dxHelper.h"
@@ -106,7 +107,9 @@ class MaterialPass {
         auto path=core::getAssetFullPath(L"shaders/w6Feedback.hlsl");
         clear=manager->getComputePSO("W6Clear",{path,L"Clear",L"cs_6_2",{}});
         gather=manager->getComputePSO("W6Gather",{path,L"Gather",L"cs_6_2",{}});
-        allocate(pool,capacity*1024,local,psRead,true);
+        // Feedback and the hash table keep their shader ABI. Only decoded slots scale.
+        allocate(pool,atlas.decoded.capacity()*1024,local,psRead,true);
+        LOG_INFO("[Materials] Decoded atlas {} KiB", atlas.decoded.capacity());
         poolView=raw(pool);poolWrite=raw(pool,true);
         allocate(table,tableBytes,local,psRead);tableView=raw(table);
         index.resize(tableBytes/4);
@@ -279,7 +282,8 @@ class MaterialPass {
         }
     }
 public:
-    MaterialPass(graphicsDevice* d,ID3D12RootSignature* r,rhi::PipelineManager* m):device(d),root(r),manager(m){}
+    MaterialPass(graphicsDevice* d,ID3D12RootSignature* r,rhi::PipelineManager* m)
+        :device(d),root(r),manager(m),atlas(core::graphicsOption("ISOLITH_MATERIAL_MIB",64,8,64)*1024){}
     ~MaterialPass(){
         // Device removal also completes fences, but invalidates pending GPU
         // writes. Do not consume timestamps or dumps during exception unwind.

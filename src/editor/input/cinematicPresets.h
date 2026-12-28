@@ -1,5 +1,6 @@
 #pragma once
 #include "core/lightingSettings.h"
+#include "core/graphicsOptions.h"
 
 namespace editor::lighting {
     inline constexpr const char* looks[] = {
@@ -23,6 +24,54 @@ namespace editor::lighting {
         s.pcf = q == 0 ? 0 : q == 3 ? 2 : 1;
         s.updateBudget = 32 << q;
     }
+
+    // Applied only to the renderer snapshot. Never lower the quality stored
+    // in the scene, change a feature toggle, or raise a smaller author budget.
+    struct LightingPreview {
+        bool limited = false;
+        int grid = 0, atlasMiB = 0, bloom = 0; // 0 follows the profile
+        unsigned nearShadowMetres = 0;
+
+        static LightingPreview fromEnvironment(bool integrated) {
+            LightingPreview p;
+            p.limited = integrated && core::graphicsOption("ISOLITH_QUALITY", 4, 0, 3) == 4;
+            p.grid = core::graphicsOption("ISOLITH_GI_GRID", 0, 128, 256);
+            if (p.grid && p.grid != 128 && p.grid != 256)
+                throw std::invalid_argument("ISOLITH_GI_GRID must be 128 or 256");
+            p.atlasMiB = core::graphicsOption("ISOLITH_PROBE_MIB", 0, 1, 32);
+            p.bloom = core::graphicsOption("ISOLITH_BLOOM_DIVISOR", 0, 1, 2);
+            p.nearShadowMetres = core::graphicsOption("ISOLITH_SHADOW_NEAR_M", 0, 0, 2000);
+            return p;
+        }
+
+        void apply(LightingSettings& s) const {
+            s.captureGrid = grid ? grid : limited ? 128 : 256;
+            s.bloomDivisor = bloom ? bloom : limited ? 2 : 1;
+            if (limited) {
+                LightingSettings low;
+                applyQuality(low, 0);
+                s.resolution = (std::min)(s.resolution, low.resolution);
+                s.cascades = (std::min)(s.cascades, low.cascades);
+                // The two-shell fit normally normalizes the first two
+                // authored splits to the entire sun distance. For close
+                // modeling let the user bound the inner shell explicitly.
+                if (nearShadowMetres && s.cascades == 2 && s.shadowDistance > 0) {
+                    s.splits[0] = (std::min)(s.splits[0],
+                        float(nearShadowMetres) * s.splits[1] / s.shadowDistance);
+                }
+                s.pcf = low.pcf;
+                s.updateBudget = (std::min)(s.updateBudget, low.updateBudget);
+                s.probeMemoryMB = (std::min)(s.probeMemoryMB, 4);
+                s.cine.volumeSteps = (std::min)(s.cine.volumeSteps, low.cine.volumeSteps);
+                s.cine.aoSlices = (std::min)(s.cine.aoSlices, low.cine.aoSlices);
+                s.cine.aoSteps = (std::min)(s.cine.aoSteps, low.cine.aoSteps);
+                s.cine.aoHalf = true;
+                s.cine.bloomLevels = (std::min)(s.cine.bloomLevels, low.cine.bloomLevels);
+            }
+            if (atlasMiB) s.probeMemoryMB = atlasMiB;
+        }
+    };
+    inline LightingPreview preview;
 
     // One-based IDs are also used by the launchers and terrain scripts.
     inline void applyLook(LightingSettings& s, CameraLightSettings& camera, int id) {

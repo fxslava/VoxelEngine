@@ -132,7 +132,7 @@ float3 throughAir(float3 color,float3 dir,float range,float2 uv,bool background)
             float open = 0;
             float blend = 1;
             [branch] if(volume.w>0) {
-                float2 edge = abs((p.xz-cameraPos.xz)/volume.w);
+                float2 edge = abs((p.xz-cameraPos.xz)/(spacing*.5));
                 blend = smoothstep(97,126,max(edge.x,edge.y));
                 if(blend<1) open = skyExposure(p);
             }

@@ -117,6 +117,7 @@ namespace renderer {
         float spacing, history, indirectScale;
         uint32_t useProbes;
         DirectX::XMFLOAT4 cine[24];
+        uint32_t captureGrid;
     };
 
     static_assert(offsetof(LightingData, cine)==512, "Cinematic shader constants drifted");

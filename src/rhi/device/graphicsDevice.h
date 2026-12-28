@@ -19,6 +19,7 @@ namespace rhi {
     class graphicsDevice {
     private:
         graphicsSettings settings;
+        bool integrated = false;
 
         Microsoft::WRL::ComPtr<IDXGIFactory4> dxgiFactory;
         Microsoft::WRL::ComPtr<ID3D12Device> d3dDevice;
@@ -63,6 +64,7 @@ namespace rhi {
         d3d12CommandQueue* getMainQueue();
         uint32_t getFrameIndex() const;
         const graphicsSettings& getSettings() const;
+        bool integratedProfile() const { return integrated; }
 
         gpuTexture* getDepthTexture() { return &depthBuffer; }
         DXGI_FORMAT getDepthFormat() const;

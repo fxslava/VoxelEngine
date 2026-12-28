@@ -19,6 +19,9 @@ namespace compute::render {
         rhi::gpuBuffer* commands = nullptr;
         D3D12_VERTEX_BUFFER_VIEW view{};
         std::vector<Range> ranges;
+        // Optional per-command centers in the same grid as the mesh vertices.
+        // The complete ranges remain authoritative for shadows and GI.
+        std::vector<DirectX::XMFLOAT3> gridCenters;
         float focalPixels = 0;
         unsigned albedo = 0, normal = 0;
         // Match the CUDA display controls. Hiding a cascade must leave the

@@ -1,4 +1,5 @@
 #include "core/profiler.h"
+#include "core/vgTrace.h"
 
 #include <algorithm>
 #include <chrono>
@@ -106,6 +107,7 @@ namespace core {
         }
 
         m_currentFrame = frameIndex;
+        vgtrace::frame = frameIndex;
         m_frameOrigin  = nowNs();
         m_recording    = true;
 
@@ -128,6 +130,8 @@ namespace core {
             static_cast<float>(static_cast<double>(nowNs() - m_frameOrigin) * 1e-6);
 
         m_newestClosed = m_currentFrame;
+        if (vgtrace::stream())
+            vgtrace::span(m_currentFrame,"Main","Frame",m_frameOrigin/1000,nowNs()/1000);
     }
 
     int64_t Profiler::frameOriginNs(uint64_t frameIndex) const {
@@ -201,6 +205,9 @@ namespace core {
         event.nameId  = nameId;
         event.startMs = static_cast<float>(static_cast<double>(beginNs - m_frameOrigin) * 1e-6);
         event.endMs   = static_cast<float>(static_cast<double>(endNs   - m_frameOrigin) * 1e-6);
+        if (vgtrace::stream() && nameId<m_names.size())
+            vgtrace::span(m_currentFrame,profileLaneName(lane),m_names[nameId].c_str(),
+                          beginNs/1000,endNs/1000,depth);
         event.lane    = static_cast<uint8_t>(lane);
         event.depth   = depth;
         frame.events.push_back(event);
@@ -230,6 +237,10 @@ namespace core {
         event.nameId  = nameId;
         event.startMs = startMs;
         event.endMs   = endMs;
+        if (vgtrace::stream() && nameId<m_names.size())
+            vgtrace::span(frameIndex,profileLaneName(lane),m_names[nameId].c_str(),
+                          m_originNs[slot]/1000+int64_t(startMs*1000),
+                          m_originNs[slot]/1000+int64_t(endMs*1000),depth);
         event.lane    = static_cast<uint8_t>(lane);
         event.depth   = depth;
         frame.events.push_back(event);

@@ -3,6 +3,8 @@
 #include "compute/svo/adaptiveResidency.h"
 #include "dxcompute/density.h"
 #include "dxcompute/mesh.h"
+#include "dxcompute/geometryBudget.h"
+#include "dxcompute/geometryTrace.h"
 #include "dxcompute/renderPacket.h"
 #include "dxcompute/residency.h"
 #include "rhi/device/graphicsDevice.h"
@@ -39,7 +41,7 @@ namespace dxcompute {
         using Ops = std::vector<compute::svo::GeometryOperation>;
         static constexpr unsigned Slots = Residency::Slots, Batch = compute::svo::kCameraAdmissionsPerFrame, Refresh = compute::svo::kRefreshesPerFrame, Frames = 2;
         struct Frame {
-            rhi::gpuBuffer commands;
+            rhi::gpuBuffer commands, elapsed;
             // Captured at submission, immutable through this frame's fence.
             struct Binding {
                 Key key;
@@ -47,7 +49,8 @@ namespace dxcompute {
                 uint64_t revision;
                 bool refresh;
             };
-            std::vector<Binding> bindings;
+            std::vector<Binding> bindings, waiting;
+            GeometryTrace::Slot trace;
             size_t incoming = 0;
             rhi::gpuBuffer indirectProof;
             uint64_t acknowledge = 0;
@@ -67,7 +70,7 @@ namespace dxcompute {
         Frame frames_[Frames];
         std::unique_ptr<rhi::gpuBuffer[]> vertices_;
         std::deque<RetiredMesh> retired_;
-        unsigned allocatedBudgetMB_ = 0;
+        unsigned allocatedBudgetMB_ = 0, meshLimitMB_ = 0;
         rhi::gpuBuffer pool_;
         unsigned front_ = 0, capacity_ = 0;
         uint64_t tick_ = 0, firstFrame_ = 1;
@@ -76,6 +79,8 @@ namespace dxcompute {
         Residency residency_;
         compute::svo::AdaptiveResidency adaptive_;
         unsigned minimumLod_ = 0;
+        unsigned splitPageLimit_ = UINT_MAX;
+        uint64_t partitionStart_ = 0;
         GeometryStats stats_;
         Density source_;
         compute::svo::VoxelDataProvider* edits_ = nullptr;
@@ -89,6 +94,10 @@ namespace dxcompute {
         };
         std::vector<Submitted> submitted_;
         Mesh mesh_;
+        GeometryBudget grants_;
+        Microsoft::WRL::ComPtr<ID3D12QueryHeap> elapsed_;
+        uint64_t frequency_ = 0;
+        std::unique_ptr<GeometryTrace> trace_;
         rhi::d3d12CommandList list_;
         rhi::d3d12CommandQueue queue_;
         Microsoft::WRL::ComPtr<ID3D12Fence> ready_;
@@ -99,6 +108,7 @@ namespace dxcompute {
         unsigned stableFrames_ = 0;
         void initializeResources(rhi::graphicsDevice&);
         HRESULT tryAllocateMesh(unsigned budgetMB);
+        unsigned requestedMeshMB() const;
         void configureMesh();
         void collectRetired();
         void invalidateMesh();
@@ -121,6 +131,7 @@ namespace dxcompute {
         void refresh(const entt::registry&);
         const GeometryStats& stats() const { return stats_; }
         core::DensityArenaMetrics densityMetrics() const;
+        unsigned densityCapacity() const { return residency_.capacity(); }
         void densitySlots(std::vector<core::DensityArenaSlot>& out) const;
         // The renderer must signal this value on the device's sim fence after
         // consuming the packet, even when the draw mask hides every cascade.

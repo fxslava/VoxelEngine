@@ -8,7 +8,7 @@ namespace renderer {
 // capture volume never leave the graphics queue. No CUDA ownership transfer.
 class ProbeTransport {
     using U=uint32_t;
-    static constexpr U stride=256, cellBytes=(256*256*256+256*256)*4;
+    static constexpr U stride=256;
     struct Buffer {
         rhi::gpuBuffer data;
         rhi::bindlessRegistry* registry=nullptr;
@@ -68,14 +68,15 @@ class ProbeTransport {
     }
 public:
     void initialize(rhi::graphicsDevice* device, rhi::PipelineManager* pm,
-                    const std::vector<D3D12_INPUT_ELEMENT_DESC>& layout, ID3D12RootSignature* rs) {
+                    const std::vector<D3D12_INPUT_ELEMENT_DESC>& layout, ID3D12RootSignature* rs,
+                    const std::vector<rhi::ShaderMacro>& vertexDefines) {
         signature=rs;
         for(U i=0;i<device->getSettings().frameCount;++i)
             ring.push_back(std::make_unique<Ring>());
         auto path=core::getAssetFullPath(L"shaders/probeCapture.hlsl");
         auto state=rhi::RenderStateDesc::NoDepth();
         state.rasterizer.CullMode=D3D12_CULL_MODE_NONE;
-        voxelize=pm->getGraphicsPSO("CaptureSurfaces",{path,L"VS",L"vs_6_2",{}},{path,L"PS",L"ps_6_2",{}},
+        voxelize=pm->getGraphicsPSO("CaptureSurfaces",{path,L"VS",L"vs_6_2",vertexDefines},{path,L"PS",L"ps_6_2",{}},
                                    layout,{},DXGI_FORMAT_UNKNOWN,state);
         clear=pm->getComputePSO("ClearSurfaces",{path,L"Clear",L"cs_6_2",{}});
         path=core::getAssetFullPath(L"shaders/probeTrace.hlsl");
@@ -117,6 +118,13 @@ public:
             stats.convergenceMs=-1;
             return;
         }
+        const U grid=s.captureGrid;
+        const U cellBytes=grid*grid*(grid+1)*4;
+        if(cells && cells->data.getSize()!=cellBytes) {
+            // Previous submissions may still read the old surface grid.
+            f.oldCells=std::move(cells);
+            scheduler.clear();
+        }
         if(!cells) {
             cells=std::make_unique<Buffer>();
             cells->create(ctx.device,cellBytes,true);
@@ -139,8 +147,10 @@ public:
         DirectX::XMStoreFloat3(&forward,inv.r[2]);
         d.spacing=s.probeSpacing/s.probeDensity;
         // Keep the capture grid locked to the lattice when the camera moves.
-        float h=d.spacing*.5f;
-        auto corner=[&](float a){return (std::floor(a/h)-128.5f)*h;};
+        // Preserve the full 128-probe span and the exterior sky witness.
+        d.captureGrid=grid;
+        float h=d.spacing*(128.f/grid);
+        auto corner=[&](float a){return (std::floor(a/h)-(.5f*grid+.5f))*h;};
         d.volume={corner(p.x),corner(p.y),corner(p.z),h};
         uint64_t key=0;
         auto mix=[&](float v){U u; std::memcpy(&u,&v,4); key=(key^u)*1099511628211ULL;};
@@ -175,14 +185,15 @@ public:
         cmd.bindComputeBindlessHeaps(ctx.device->getRegistry()->getHeap());
         cmd.setPipelineState(clear);
         bind(ctx,cmd,d);
-        cmd.dispatch(257,256,1);
+        // One dispatch row per XY slab, plus the XZ exterior plane.
+        cmd.dispatch(grid*grid/256,grid+1,1);
         D3D12_RESOURCE_BARRIER b{};
         b.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;
         b.UAV.pResource=cells->data.getNative();
         cmd.getGraphicsCommandList()->ResourceBarrier(1,&b);
         cmd.getGraphicsCommandList()->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
-        cmd.setViewport({0,0,512,512,0,1});
-        cmd.setScissorRect({0,0,512,512});
+        cmd.setViewport({0,0,float(2*grid),float(2*grid),0,1});
+        cmd.setScissorRect({0,0,LONG(2*grid),LONG(2*grid)});
         cmd.setPipelineState(voxelize);
         ctx.bindLightingData(cmd,d);
         draw(DirectX::XMMatrixIdentity());
@@ -193,6 +204,7 @@ public:
         auto& f=*ring[ctx.frameIndex];
         d.spacing=capture.spacing;
         d.volume=capture.volume;
+        d.captureGrid=capture.captureGrid;
         d.cells=cells->srv.index;
         if(scheduler.updates.empty()) return;
         d.pages=f.table.srv.index;

@@ -116,20 +116,21 @@ public:
         c.stretch = std::clamp(s.anamorphic,.25f,4.f);
         // Keep highlights in linear radiance. Apply gain only once in the output pass.
         constexpr auto hdr = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        const unsigned base = gLightingSettings.bloomDivisor;
         const unsigned levels = std::clamp(s.bloomLevels,1,7);
         std::string last = hdrName;
         for (c.level=1; c.level<=levels; ++c.level) {
             auto out = "CineBloomDown"+std::to_string(c.level);
-            dispatch(graph,ctx,down.Get(),c,1u<<c.level,hdr,out,{last});
+            dispatch(graph,ctx,down.Get(),c,base<<c.level,hdr,out,{last});
             last = out;
         }
         for (c.level=levels-1; c.level>0; --c.level) {
             auto out = "CineBloomUp"+std::to_string(c.level);
-            dispatch(graph,ctx,up.Get(),c,1u<<c.level,hdr,out,
+            dispatch(graph,ctx,up.Get(),c,base<<c.level,hdr,out,
                      {last,"CineBloomDown"+std::to_string(c.level)});
             last = out;
         }
-        dispatch(graph,ctx,up.Get(),c,1,hdr,"CineBloom",{last});
+        dispatch(graph,ctx,up.Get(),c,base,hdr,"CineBloom",{last});
         return true;
     }
 };

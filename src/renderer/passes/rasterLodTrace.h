@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <vector>
 
 namespace renderer {
@@ -30,6 +31,7 @@ namespace renderer {
             output << "frame,width,height,epoch,phase,reference,sameView,terrain,untagged,changed,gained,lost,"
                       "adjacentChanged,adjacentGained,adjacentLost,firstX,firstY,fromLod,toLod";
             for (int l = 0; l <= 10; ++l) output << ",lod" << l;
+            output << ",centerX,centerY,centerZ,centerMarker";
             output << '\n';
             return output.good();
         }
@@ -82,6 +84,11 @@ namespace renderer {
             next.write(output, consecutive);
             output << ',' << firstX << ',' << firstY << ',' << from << ',' << to;
             for (int i = 1; i <= 11; ++i) output << ',' << bins[i];
+            // Four words appended by CSRastLod. Match the same camera and
+            // jitter phase when comparing successive surface positions.
+            float center[4];
+            std::memcpy(center, words + count, sizeof(center));
+            for (float value : center) output << ',' << std::setprecision(9) << value;
             output << '\n';
 
             previous.words.assign(words, words + count);

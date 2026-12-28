@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ISOLITH · Directional shadow review</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1450px;padding:2vw 4vw;background:#101519;color:#f1f3f4;font:16px/1.5 system-ui,sans-serif}
+header,nav,.tools{display:flex;align-items:center;gap:1em;flex-wrap:wrap}header{justify-content:space-between}
+h1{font-size:clamp(23px,3vw,34px);line-height:1.15;margin:0 0 .45em}
+a{color:#90e6d5;text-decoration-thickness:1px;text-underline-offset:.2em}
+select,button{background:#202a33;color:white;padding:.55em;border:1px solid #48545f;border-radius:.32em;font:inherit}
+button{cursor:pointer}select:focus,button:focus{outline:2px solid #90e6d5}
+figure{margin:1em 0;position:relative;background:black}img{width:100%;display:block;image-rendering:pixelated}
+#r{position:absolute;inset:0}#bar{position:absolute;background:#fff;box-shadow:0 0 2px #111;top:0;bottom:0;width:1px}
+#drag{width:100%;accent-color:#90e6d5;cursor:ew-resize}
+p,details{color:#c6d1d8;max-width:90ch}.tools{justify-content:space-between}
+</style>
+<header><h1>Directional shadow review</h1><a href="shadow-metrics.json">Open measurements</a></header>
+<nav><label>Camera <select id="scene"></select></label><button id="swap">Swap sides</button><button id="cycle">Blink</button></nav>
+<figure><img id="l" alt="Left editor capture"><img id="r" alt="Right editor capture"><div id="bar"></div></figure>
+<input id="drag" type="range" min="0" max="100" value="50" aria-label="Move comparison divider">
+<div class="tools"><label>Left <select id="a"></select> <a id="rawA">PNG</a></label><label>Right <select id="b"></select> <a id="rawB">PNG</a></label></div>
+<p>Drag the divider or use its arrow keys. Blink alternates between the two recorded frames. Select the same view from both runs for a matched comparison.</p>
+<details open><summary>Reading the diagnostics</summary>
+<p>Visibility is white in sunlight. Cascade colors run green, blue, amber, red from near to far. Magenta marks receivers outside the selected tile or range. Transition intensity gives the blend weight into the next tile or the end fade.</p>
+<p>The pitch, projected bias and normal offset images use 8 metres at white. Receiver and caster depth span −512 to +512 metres along the light axis relative to the camera. Comparison encodes biased receiver minus center caster depth. Mid-gray is zero, white is +4 shadow texel widths, black is −4. Values clip at the scale endpoints.</p>
+<p>Debug images use linear RGB without tone mapping. The visibility repeat tests an unjittered view. The TAA sequence is a separate final-color comparison including changes in all contributing passes. Shadow edges include real occlusion boundaries and do not by themselves establish acne.</p>
+<p>Slope rectangles use half-open pixel bounds at 1280 × 720. Near Canyon uses x [480,1080) and y [220,580), far Canyon x [700,1060) and y [350,595), MountainCaves x [100,900) and y [520,680). Unfiltered reference visibility was fully lit in each area. The cave entrance check samples the shadowed opening at x [480,675) and y [245,335). The reported contrast is the mean absolute change between adjacent visibility values.</p>
+<p>Contact measurements use the camera rays on the horizontal platform, the measured upward normal and the analytic silhouettes at 45°. Light leak is mean visibility in each expected shadow. Gap estimates measure visible floor between the contact and the nearest half-shadow in rows with a shadow. Unshadowed rows are reported separately. Missing samples are null. The overhang test uses the shadow interior. A separate test checks sun-facing, downward-pointing normals at the top of the hanging cone directly under the slab.</p></details>
+<script>
+const frames=/*DATA*/;
+const by=id=>document.getElementById(id);
+const select=by('scene'), left=by('a'), right=by('b'), drag=by('drag');
+let timer;
+function clip(){
+  by('r').style.clipPath='inset(0 0 0 '+drag.value+'%)';
+  by('bar').style.left=drag.value+'%';
+}
+function render(){
+  by('l').src=by('rawA').href=left.value;
+  by('r').src=by('rawB').href=right.value;
+  clip();
+}
+function load(){
+  const data=frames[select.value];
+  left.replaceChildren(); right.replaceChildren();
+  for(const [run,list] of Object.entries(data)){
+    for(const [key,path] of Object.entries(list)){
+      for(const menu of [left,right])menu.add(new Option(run.slice(7)+' / '+key,path));
+    }
+  }
+  const first=Object.values(data)[0];
+  left.value=first['taa-off'];
+  right.value=data['shadow-after']?.['taa-off']||first['no-shadow'];
+  render();
+}
+for(const key of Object.keys(frames))select.add(new Option(key,key));
+drag.oninput=clip;select.onchange=load;left.onchange=right.onchange=render;
+by('swap').onclick=()=>{[left.value,right.value]=[right.value,left.value];render()};
+by('cycle').onclick=()=>{
+  if(timer){clearInterval(timer);timer=null;drag.value=50;clip();by('cycle').textContent='Blink'}
+  else{timer=setInterval(()=>{drag.value=drag.value==='100'?0:100;clip()},650);by('cycle').textContent='Stop'}
+};
+load();
+</script></html>

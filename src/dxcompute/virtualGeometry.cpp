@@ -3,15 +3,47 @@
 #include "compute/svo/terrainStore.h"
 #include "compute/svo/vistaTrace.h"
 #include "renderer/vertex.h"
+#include "core/terrainVertex.h"
 #include "core/engineContext.h"
 #include <algorithm>
 #include <array>
+#include "core/graphicsOptions.h"
+#include "core/vgTrace.h"
 #include <chrono>
+
 #include <cstring>
+#include <cstdlib>
 
 namespace dxcompute {
 using namespace compute::svo;
 namespace {
+    constexpr unsigned minMeshMB = 128;
+
+    // At 512 MiB Canyon reached the physical cut during a stroke. A dirty
+    // ancestor can't safely replace a newer visible child at that point.
+    // Leave room for seam growth and both sides of the revision handoff.
+    // The measured 6.5-8k vertices per resident page is only a planning
+    // estimate. GPU preflight remains authoritative for every submission.
+    unsigned planningSlots(unsigned capacity, unsigned slots) {
+        return std::min(slots, capacity / (10u * 1024));
+    }
+
+    void budgetRoots(std::vector<NeededChunk>& roots, unsigned limit) {
+        auto funded = roots;
+        expandNeededAncestors(funded, SVO_MAX_LODS);
+        if (funded.size() <= limit) return;
+        // Fund a complete Vista partition first. The remaining third is
+        // available to the existing spatial-interest and feedback queues.
+        std::array<unsigned, SVO_MAX_LODS> count{};
+        for (const auto& c : funded) ++count[pageKeyLod(c.key)];
+        size_t used = funded.size();
+        unsigned level = 0;
+        while (used > limit * 2 / 3 && level + 1 < SVO_MAX_LODS)
+            used -= count[level++];
+        roots.erase(std::remove_if(roots.begin(), roots.end(), [level](const auto& c) { return pageKeyLod(c.key) <= level; }), roots.end());
+        for (const auto& c : funded)
+            if (pageKeyLod(c.key) == level) roots.push_back(c);
+    }
     Page page(PageKey k, unsigned slot = 0, bool visible = false) {
         return {pageKeyX(k), pageKeyY(k), pageKeyZ(k), pageKeyLod(k), slot, unsigned(visible)};
     }
@@ -55,17 +87,58 @@ void VirtualGeometryManager::initializeResources(rhi::graphicsDevice& dev) {
     queue_.getNativeQueue()->SetName(L"Vista streaming");
     list_.getGraphicsCommandList()->SetName(L"Density and meshing");
     DX_CHECK(gpu->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&ready_)));
-    allocate(dev, pool_, Slots * 33ull * 33 * 33 * 4, "Density with positive halo");
+    // Snapshot once. Resizing the ledger in response to every budget change
+    // would evict live pages and temporarily require two complete mesh pairs.
+    unsigned slots = Slots, meshMB = core::kMeshCacheBudgetMaxMB;
+    if (dev.integratedProfile()) {
+        auto* allocator = dev.getAllocator();
+        allocator->SetCurrentFrameIndex(0);
+        D3D12MA::Budget local{};
+        allocator->GetBudget(&local, nullptr);
+        auto available = local.BudgetBytes - std::min(local.BudgetBytes, local.UsageBytes);
+        MEMORYSTATUSEX host{};
+        host.dwLength = sizeof(host);
+        // UMA has one physical pool. Use the tighter constraint, never add
+        // either budget to the other or charge the working set twice.
+        if (GlobalMemoryStatusEx(&host)) available = std::min(available, host.ullAvailPhys);
+        const auto freeMB = available >> 20;
+        // Reserve headroom for render targets, the editor and other processes.
+        meshMB = freeMB >= 2048 ? 512 : freeMB >= 1024 ? 256 : minMeshMB;
+        if (freeMB < 2048) slots = freeMB >= 1024 ? 1024 : 768;
+        LOG_INFO("DX12 integrated geometry | local usage {} MiB budget {} MiB | available {} MiB",
+                 local.UsageBytes >> 20, local.BudgetBytes >> 20, freeMB);
+    }
+    meshLimitMB_ = core::graphicsOption("ISOLITH_MESH_MIB", meshMB, minMeshMB, core::kMeshCacheBudgetMaxMB);
+    slots = core::graphicsOption("ISOLITH_DENSITY_SLOTS", slots, 512, Slots);
+    residency_ = Residency(slots);
+    grants_ = GeometryBudget::options(Batch, Refresh);
+    LOG_INFO("DX12 grants | scratch {} frame {} camera {} refresh {} sculpt {} target {} us",
+             grants_.scratch, grants_.frame, grants_.camera, grants_.refresh, grants_.sculpt, grants_.targetUs);
+    if (grants_.targetUs) {
+        D3D12_QUERY_HEAP_DESC desc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Frames * 2, 0};
+        DX_CHECK(gpu->CreateQueryHeap(&desc,IID_PPV_ARGS(&elapsed_)));
+        DX_CHECK(queue_.getNativeQueue()->GetTimestampFrequency(&frequency_));
+        if (!frequency_) throw std::runtime_error("Missing compute timestamp frequency");
+        for (auto& f : frames_)
+            if (!f.elapsed.create(dev.getAllocator(), 16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST))
+                throw std::runtime_error("Cannot allocate grant feedback");
+    }
+    LOG_INFO("DX12 geometry limits | mesh ceiling {} MiB | density {} slots", meshLimitMB_, slots);
+    allocate(dev, pool_, slots * 33ull * 33 * 33 * 4, "Density with positive halo");
+    if (const char* path = std::getenv("ISOLITH_VG_TRACE"); path && *path)
+        trace_ = std::make_unique<GeometryTrace>(path, gpu, queue_.getNativeQueue(), Frames, slots);
     for (auto& f : frames_) {
-        allocate(dev, f.commands, Slots * sizeof(D3D12_DRAW_ARGUMENTS), "Indirect MC draws");
-        if (traceDecisions() && !f.indirectProof.create(dev.getAllocator(), f.commands.getSize(),
+        if (trace_) trace_->allocate(f.trace, dev.getAllocator());
+        allocate(dev, f.commands, slots * sizeof(D3D12_DRAW_ARGUMENTS), "Indirect MC draws");
+        if ((trace_ || traceDecisions()) && !f.indirectProof.create(dev.getAllocator(), f.commands.getSize(),
                 D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST))
             throw std::runtime_error("Cannot allocate indirect draw trace");
     }
     configureMesh();
-    mesh_.initialize(gpu, Slots, Batch + Refresh, capacity_);
+    mesh_.initialize(gpu, slots, grants_.scratch, capacity_, dev.integratedProfile(), core::terrainVertexBytes());
+    LOG_INFO("DX12 terrain stride {} bytes | equal detail {}", core::terrainVertexBytes(), core::terrainEqualDetail());
     LOG_INFO("DX12 geometry | {} density slots ({} bytes) | {} vertices per mesh buffer ({} bytes total)",
-             Slots, pool_.getSize(), capacity_, Frames * vertices_[0].getSize());
+             slots, pool_.getSize(), capacity_, Frames * vertices_[0].getSize());
 }
 
 void VirtualGeometryManager::collectRetired() {
@@ -82,8 +155,8 @@ void VirtualGeometryManager::collectRetired() {
 
 HRESULT VirtualGeometryManager::tryAllocateMesh(unsigned budgetMB) {
     static_assert(sizeof(renderer::vertex) == 60);
-    const uint64_t count = (uint64_t(budgetMB) << 20) / (Frames * sizeof(renderer::vertex));
-    if (!count || count > UINT_MAX / sizeof(renderer::vertex))
+    const uint64_t count = core::terrainVertexCapacity(budgetMB, Frames);
+    if (!count || count > UINT_MAX / core::terrainVertexBytes())
         throw std::runtime_error("Mesh pool outside DX12 vertex view limits");
     if (budgetMB == allocatedBudgetMB_) return S_OK;
 
@@ -94,7 +167,7 @@ HRESULT VirtualGeometryManager::tryAllocateMesh(unsigned budgetMB) {
     allocator->SetCurrentFrameIndex(static_cast<UINT>(tick_));
     D3D12MA::Budget local{};
     allocator->GetBudget(&local, nullptr);
-    const uint64_t bytes = count * sizeof(renderer::vertex);
+    const uint64_t bytes = count * core::terrainVertexBytes();
     constexpr uint64_t alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     const auto needed = Frames * ((bytes + alignment - 1) & ~(alignment - 1));
     const auto freeBytes = local.BudgetBytes - std::min(local.UsageBytes, local.BudgetBytes);
@@ -120,8 +193,14 @@ HRESULT VirtualGeometryManager::tryAllocateMesh(unsigned budgetMB) {
     return S_OK;
 }
 
+unsigned VirtualGeometryManager::requestedMeshMB() const {
+    // The local cap must never be serialized back into the authored scene.
+    return std::min(source_.settings().meshCacheBudgetMB, meshLimitMB_);
+}
+
 void VirtualGeometryManager::configureMesh() {
-    const auto requested = source_.settings().meshCacheBudgetMB;
+    const auto requested = requestedMeshMB();
+    const auto minimum = device_->integratedProfile() ? minMeshMB : core::kMeshCacheBudgetMinMB;
     auto attempt = requested;
     stats_.allocationResult = S_OK;
     for (;;) {
@@ -132,15 +211,15 @@ void VirtualGeometryManager::configureMesh() {
         LOG_WARN("DX12 mesh allocation failed for {} MiB (HRESULT {:#010x})", attempt, uint32_t(result));
         stats_.allocationResult = result;
         if (vertices_) break; // The original pair is still intact.
-        if (attempt <= core::kMeshCacheBudgetMinMB)
+        if (attempt <= minimum)
             throw std::runtime_error("Out of GPU memory for minimum DX12 mesh pool");
-        attempt = std::max(core::kMeshCacheBudgetMinMB, attempt / 2);
+        attempt = std::max(minimum, attempt / 2);
     }
     // If even shrinking failed, enforce the smaller requested limit in both
     // the shader and the vertex view until the next successful allocation.
     stats_.requestedBudgetMB = requested;
     stats_.effectiveBudgetMB = std::min(requested, allocatedBudgetMB_);
-    capacity_ = unsigned((uint64_t(stats_.effectiveBudgetMB) << 20) / (Frames * sizeof(renderer::vertex)));
+    capacity_ = core::terrainVertexCapacity(stats_.effectiveBudgetMB, Frames);
     stats_.capacity = capacity_;
     mesh_.setCapacity(capacity_);
     LOG_INFO("DX12 mesh | tick {} requested {} MiB effective {} MiB allocated {} MiB | {} vertices per buffer",
@@ -148,6 +227,7 @@ void VirtualGeometryManager::configureMesh() {
 }
 
 void VirtualGeometryManager::invalidateMesh() {
+    mesh_.setCapacity(capacity_); // Forget mirror history across scene or provider changes.
     adaptive_.reset();
     plan_.reset();
     visible_.clear();
@@ -175,7 +255,7 @@ void VirtualGeometryManager::refresh(const entt::registry& registry) {
     const bool reset = a.gridX != b.gridX || a.gridY != b.gridY || a.gridZ != b.gridZ ||
                        !equal(a.worldMin, b.worldMin) || !equal(a.worldMax, b.worldMax);
     const bool retry = FAILED(stats_.allocationResult) && (reset || (tick_ && firstFrame_ > tick_));
-    const bool reconfigure = retry || stats_.requestedBudgetMB != source_.settings().meshCacheBudgetMB;
+    const bool reconfigure = retry || stats_.requestedBudgetMB != requestedMeshMB();
     if (!reset && !reconfigure && dirty.isEmpty()) return;
     if (reset) {
         if (!vista_.initialize(b)) throw std::runtime_error("Invalid editor vista");
@@ -194,10 +274,10 @@ core::DensityArenaMetrics VirtualGeometryManager::densityMetrics() const {
     if (!device_) return m;
     static_assert(core::DensityArenaMetrics::kCascades == SVO_MAX_LODS);
     m.available = true;
-    m.slotCount = Slots;
-    m.slotBytes = static_cast<unsigned>(pool_.getSize() / Slots);
+    m.slotCount = densityCapacity();
+    m.slotBytes = static_cast<unsigned>(pool_.getSize() / m.slotCount);
     m.slotsInUse = static_cast<unsigned>(residency_.pages().size());
-    m.freeSlots = Slots - m.slotsInUse;
+    m.freeSlots = m.slotCount - m.slotsInUse;
     m.liveCascades = SVO_MAX_LODS;
     const auto& w = packet.world;
     for (unsigned lod = 0; lod < SVO_MAX_LODS; ++lod) {
@@ -220,7 +300,7 @@ core::DensityArenaMetrics VirtualGeometryManager::densityMetrics() const {
 }
 
 void VirtualGeometryManager::densitySlots(std::vector<core::DensityArenaSlot>& out) const {
-    out.assign(Slots, core::DensityArenaSlot{});
+    out.assign(densityCapacity(), core::DensityArenaSlot{});
     const auto& w = packet.world;
     for (const auto& [key, entry] : residency_.pages()) {
         auto& slot = out[entry.slot];
@@ -254,11 +334,30 @@ void VirtualGeometryManager::refineCoverage(DirectX::XMFLOAT3 eye) {
     const auto occupied = [&](Key k){ return source_.occupied(page(k)); };
     if (AdaptiveResidency::enabled()) {
         const auto& gpu = stats_.gpu;
-        const AdaptiveResidency::Load load{unsigned(residency_.pages().size()),Slots,
+        const AdaptiveResidency::Load load{unsigned(residency_.pages().size()),densityCapacity(),
             gpu.requiredVertices,capacity_,plan_.stats().bound == MatchBound::Supply, gpu.minimumLod != 0};
         adaptive_.update(load);
         if (minimumLod_ && adaptive_.recoverFloor()) --minimumLod_;
-        const auto optional=AdaptiveResidency::headroom(roots_,load,gpu.activePages,minimumLod_);
+        auto admission = load;
+        if (device_->integratedProfile())
+            admission.slots = planningSlots(capacity_, densityCapacity());
+        auto optional = AdaptiveResidency::headroom(roots_,admission,gpu.activePages,minimumLod_);
+        // The 128 and 256 MiB routes oscillated while stationary. At
+        // 384 MiB and above ordinary headroom already converged.
+        if (device_->integratedProfile() && stats_.effectiveBudgetMB < 384) {
+            // Delayed feedback can re-admit a family just evicted by the
+            // previous estimate. Keep the tighter optional-page allowance
+            // within a Vista partition. Never carry it across a brush
+            // publication or apply a measurement from a prior partition.
+            if (pendingRevision_ || !packet.wantsPageVisibility()) {
+                splitPageLimit_ = UINT_MAX;
+                partitionStart_ = tick_;
+            } else if (stats_.gpuFrame >= partitionStart_) {
+                if (gpu.requiredVertices > capacity_ * .80f)
+                    splitPageLimit_ = std::min(splitPageLimit_, optional);
+                optional = std::min(optional, splitPageLimit_);
+            }
+        }
         std::vector<Key> hits;
         for (auto id : packet.observations()) {
             const auto l = core::pageIdLod(id), i = core::pageIdChunk(id);
@@ -286,7 +385,7 @@ void VirtualGeometryManager::refineCoverage(DirectX::XMFLOAT3 eye) {
         stats_.splits = adaptive_.decision().split;
     } else {
         stats_.splits = refineVista(roots_, packet.observations(), w.gridX,w.gridY,w.gridZ,
-                                    Slots, occupied, wanted_);
+                                    densityCapacity(), occupied, wanted_);
     }
     stats_.demands.fill(0);
     for (const auto& c : wanted_) ++stats_.demands[pageKeyLod(c.key)];
@@ -295,6 +394,7 @@ void VirtualGeometryManager::refineCoverage(DirectX::XMFLOAT3 eye) {
 uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& scene) {
     collectRetired();
     ++tick_;
+    vgtrace::mark("Geometry tick",tick_);
     unsigned write = 1 - front_;
     auto& next = frames_[write];
     if (next.fence) {
@@ -303,11 +403,13 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
         auto* gpu = device_->getNativeDevice();
         if (completed(ready_.Get(), gpu) < next.fence) {
             const auto startWait=wave41Tracing() ? wave41Micros() : 0;
+            vgtrace::Scope scope("Compute ring wait",next.fence);
             DX_CHECK(ready_->SetEventOnCompletion(next.fence, nullptr));
             if(startWait) tracePage("meshWait",{},0,wave41Micros()-startWait);
             if (completed(ready_.Get(), gpu) < next.fence)
                 throw std::runtime_error("DX12 mesh frame wait returned early");
         }
+        vgtrace::Scope scope("Retire mesh readback",tick_ - Frames);
         inspect(write, tick_ - Frames);
     }
     next.eye = eye;
@@ -318,6 +420,7 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
     next.allocationResult = stats_.allocationResult;
     const auto start = std::chrono::steady_clock::now();
     const auto now = edits_ ? edits_->contentGeneration() : 0;
+    vgtrace::mark("Invalidate",now);
     const bool published = generation_ != now;
     if (published) {
         generation_ = now;
@@ -326,8 +429,11 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
         for (auto& [k,e] : residency_.pages())
             residency_.dirtyIfChanged(k, source_.revision(page(k)));
     }
+    vgtrace::mark("Vista demand");
     const bool moved = vista_.update(eye.x, eye.y, eye.z);
-    if (moved || published) {
+    if (moved || published || tick_ == firstFrame_) {
+        splitPageLimit_ = UINT_MAX;
+        partitionStart_ = tick_;
         // An unrelated publication must not reset the mesh-pressure
         // floor. Only the camera or a change to its coverage may do so.
         std::vector<NeededChunk> covered;
@@ -345,9 +451,13 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
             covered.begin(), covered.end(), roots_.begin(), roots_.end(),
             [](auto& a, auto& b){ return a.key == b.key; })))
             minimumLod_ = 0;
+        if (device_->integratedProfile() && AdaptiveResidency::enabled())
+            budgetRoots(covered, planningSlots(capacity_, densityCapacity()));
         roots_.swap(covered);
     }
+    vgtrace::mark("Consume feedback",packet.observations().size());
     refineCoverage(eye);
+    vgtrace::mark("Dependencies");
     auto needed = wanted_;
     expandNeededAncestors(needed, SVO_MAX_LODS);
     if (AdaptiveResidency::enabled()) adaptive_.applyPriorities(needed);
@@ -368,12 +478,14 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
         }
     if (pendingRevision_) residency_.retainForHandoff(visible_,needed,minimumLod_);
     const bool retain = AdaptiveResidency::enabled() && !needed.empty() &&
-        !minimumLod_ && stats_.gpu.requiredVertices < .80f*capacity_;
+        !minimumLod_ && stats_.gpu.requiredVertices < (device_->integratedProfile() ? .65f : .80f)*capacity_;
     VoxelChunkKey tip;
     const auto focus = edits_ && edits_->terrain().previewFocus(tip)
         ? makePageKey(tip.x, tip.y, tip.z, 0) : kInvalidPageKey;
-    residency_.plan(plan_, needed, Batch, Refresh,
-                    AdaptiveResidency::retainSince(tick_,retain), focus, &visible_);
+    vgtrace::mark("Residency plan",needed.size());
+    const auto dirtyLimit = focus == kInvalidPageKey ? grants_.refresh : grants_.sculpt;
+    residency_.plan(plan_, needed, grants_.camera, dirtyLimit,
+                    AdaptiveResidency::retainSince(tick_,retain), focus, &visible_, device_->integratedProfile(), grants_.current);
     if (traceDecisions()) {
         traceVistaPlan(plan_);
         tracePage("vistaPending", {}, unsigned(protected_.size()), pendingRevision_);
@@ -401,6 +513,7 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
         for (const auto& c : plan_.additions()) Residency::trace("request", c.key, {});
     }
     packet.consumeObservations();
+    vgtrace::mark("Publication gate");
     const auto previousChecks = stats_.refreshSlotChecks;
     const auto previousDeferred = stats_.refreshDeferred;
     // The upload ring has already retired. Order staging and submission
@@ -411,27 +524,32 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
         gate = edits_->terrain().holdPublication();
         if (startGate) tracePage("publicationWait", {}, 0, wave41Micros()-startGate);
     }
+    vgtrace::mark("Apply admissions");
     plan_.phase3(*this);
     stats_.planningMicros = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - start).count();
+    vgtrace::mark("LOD handoff");
     plan_.phase4(*this);
     if (previousChecks != stats_.refreshSlotChecks || previousDeferred != stats_.refreshDeferred)
         tracePage("refreshStats", {}, static_cast<uint32_t>(stats_.refreshSlotChecks - previousChecks),
                   stats_.refreshDeferred - previousDeferred);
+    vgtrace::mark("Geometry return",tick_);
     return tick_;
 }
 
 void VirtualGeometryManager::applyOperations(const Ops& ops) {
     residency_.apply(ops, tick_);
     submitted_.clear();
-    struct Job { Key key; unsigned slot, priority; uint64_t revision; bool ready, addition; };
-    std::array<Job, Batch + Refresh> jobs{};
+    struct Job { Key key; unsigned slot, priority; uint64_t revision; bool ready, addition, focusFamily = false; };
+    std::array<Job, GeometryBudget::Max> jobs{};
     size_t count = 0;
     for (const auto& op : ops)
         jobs.at(count++) = {op.addKey, op.slot, op.demand.priority, 0, false, true};
     for (size_t i=0; i<residency_.refreshes().size(); ++i) {
         const auto k=residency_.refreshes()[i];
-        jobs.at(count++) = {k, residency_.pages().at(k).slot, plan_.refreshes().at(i).demand.priority, 0, false, false};
+        const auto& candidate = plan_.refreshes().at(i);
+        jobs.at(count++) = {k, residency_.pages().at(k).slot, candidate.demand.priority,
+                            0, false, false, candidate.focusFamily};
     }
     // Merge the two bounded service lanes before staging. The same order
     // controls upload bytes, density job indices and MC group indices.
@@ -440,14 +558,27 @@ void VirtualGeometryManager::applyOperations(const Ops& ops) {
     });
     for (size_t i=0; i<count; ++i) {
         auto& job=jobs[i];
+        vgtrace::Scope stage(job.addition ? "Stage admission" : "Stage refresh",job.slot);
         job.ready = source_.stage(page(job.key, job.slot), job.revision);
     }
     // Recheck the whole submitted set. A brush can publish between two
     // individually valid stage() calls. Only changed dependencies defer.
     const bool raced = edits_ && edits_->contentGeneration() != generation_;
+    bool familyMiss = false, retry = false;
     for (size_t i = 0; i < count; ++i) {
         auto& job = jobs[i];
         if (job.ready && raced && job.revision != source_.revision(page(job.key))) job.ready = false;
+        if (job.focusFamily) {
+            familyMiss |= !job.ready;
+            retry |= residency_.pages().at(job.key).deferred != 0;
+        }
+    }
+    // A cold owner can arrive one tick later. Retain the old complete
+    // family for one attempt, never block or retry the group indefinitely
+    // (all eight jobs together could exceed the upload byte limit).
+    for (size_t i = 0; i < count; ++i) {
+        auto& job = jobs[i];
+        if (job.focusFamily && familyMiss && !retry) job.ready = false;
         residency_.stage(job.key, job.revision, job.ready, job.addition, &plan_);
         if (!job.ready) {
             if (traceDecisions())
@@ -493,7 +624,7 @@ void VirtualGeometryManager::flipTables() {
     stats_.uncovered = missing;
     tracePage("coverage",{},stats_.requested,missing);
     if (traceDecisions()) {
-        tracePage("decision", {}, Slots, tick_);
+        tracePage("decision", {}, densityCapacity(), tick_);
         // The vertex count belongs to a completed submission. Tag it with
         // the producing tick so it is never charged to the current draw.
         tracePage("vertices", {}, capacity_, stats_.gpu.emittedVertices);
@@ -509,7 +640,7 @@ void VirtualGeometryManager::flipTables() {
         const auto t = edits_ ? edits_->terrain().stats() : TerrainStats{};
         LOG_INFO("[Adaptive] DX12 {} enabled {} density {}/{} mesh {}/{} terrainRAM {} pending {} "
                  "staged {}/{} floor {} bias {:.3f} target {:.3f} splits {} held {} limited {} rejectedPx {:.3f}",
-                 tick_,AdaptiveResidency::enabled(),stats_.resident,Slots,stats_.gpu.requiredVertices,
+                 tick_,AdaptiveResidency::enabled(),stats_.resident,densityCapacity(),stats_.gpu.requiredVertices,
                  capacity_,t.ramBytes,t.queueDepth,source_.terrainStagedBytes(),Density::TerrainStageLimit,
                  minimumLod_,adaptive_.bias(),adaptive_.target(),stats_.splits,d.retained,d.limited,d.maxRejectedPixels);
         const auto& counts = stats_.visible;
@@ -593,6 +724,7 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
         stableFrames_ = 1;
     } else if (stableFrames_ < Frames) ++stableFrames_;
 
+    vgtrace::mark("Record compute",front_);
     list_.reset(front_);
     auto* cmd = list_.getGraphicsCommandList();
     // Buffers decay to COMMON between submissions. The previous vertex
@@ -601,13 +733,26 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
     list_.transitionBarrier(&f.commands,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     auto& vertices = vertices_[front_];
     list_.transitionBarrier(&vertices,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (trace_) trace_->begin(f.trace, front_, queue_.getNativeQueue(), cmd, reuse);
+    if (elapsed_) cmd->EndQuery(elapsed_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * front_);
     source_.record(cmd, batch_, front_, pool_.getNative());
+    if (trace_) f.trace.times.mark(cmd, "density");
     mesh_.record(cmd,batch_,survivors_,front_,pool_.getNative(),vertices.getNative(),
-                 f.commands.getNative(),vertices_[1-front_].getNative(),reuse);
+                 f.commands.getNative(),vertices_[1-front_].getNative(),reuse,trace_ ? &f.trace.times : nullptr);
+    if (elapsed_) {
+        cmd->EndQuery(elapsed_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * front_ + 1);
+        cmd->ResolveQueryData(elapsed_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * front_, 2, f.elapsed.getNative(), 0);
+    }
+    f.incoming = batch_.size();
     list_.transitionBarrier(&vertices,D3D12_RESOURCE_STATE_COMMON);
-    if (traceDecisions()) {
+    if (trace_) {
+        trace_->resolve(f.trace, cmd, mesh_.currentSlices());
+        f.waiting.clear();
+        for (const auto& [key, e] : residency_.pages())
+            if (!e.ready) f.waiting.push_back({key,e.slot,e.revision,false});
+    }
+    if (trace_ || traceDecisions()) {
         f.bindings.clear();
-        f.incoming = batch_.size();
         for (const auto& job : submitted_) {
             const auto& e=residency_.pages().at(job.key);
             f.bindings.push_back({job.key,job.slot,e.revision,job.refresh});
@@ -629,10 +774,27 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
 
     auto* compute = queue_.getNativeQueue();
     if (tick_ > Frames) DX_CHECK(compute->Wait(device_->getSimFence(), tick_-Frames));
+    vgtrace::mark("Compute submit",tick_ > Frames ? tick_-Frames : 0);
     queue_.executeCommandList(&list_);
     DX_CHECK(compute->Signal(ready_.Get(), tick_));
     f.fence = tick_;
     DX_CHECK(device_->getMainQueue()->getNativeQueue()->Wait(ready_.Get(), tick_));
+    vgtrace::mark("Compute ready queued",tick_);
+    if (vgtrace::stream()) {
+        // Pair these live resource sizes with submission, never with delayed retirement.
+        uint64_t retired = 0;
+        for (const auto& pair : retired_)
+            for (unsigned i=0; i<Frames; ++i) retired += pair.vertices[i].getSize();
+        vgtrace::mark("Retired vertex bytes",retired);
+        vgtrace::mark("Mesh pair bytes",Frames*vertices_[0].getSize());
+        vgtrace::mark("Density bytes",pool_.getSize());
+        vgtrace::mark("Density upload bytes",source_.uploadBytes());
+        vgtrace::mark("Frame grants",grants_.current);
+        D3D12MA::Budget local{};
+        device_->getAllocator()->GetBudget(&local,nullptr);
+        vgtrace::mark("Local usage bytes",local.UsageBytes);
+        vgtrace::mark("Local budget bytes",local.BudgetBytes);
+    }
 
     if (wave41Tracing()) {
         if (traceDecisions()) {
@@ -653,14 +815,22 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
             return residency_.drawable(k) && !residency_.needsRefresh(k);
         })) f.acknowledge=pendingRevision_;
     packet.commands = &f.commands;
-    packet.view = {vertices.getGpuAddress(), UINT(capacity_ * sizeof(renderer::vertex)), sizeof(renderer::vertex)};
+    packet.view = {vertices.getGpuAddress(), capacity_ * core::terrainVertexBytes(), core::terrainVertexBytes()};
     packet.ranges.clear();
+    packet.gridCenters.clear();
+    static const bool clip = [] {
+        const char* setting = std::getenv("ISOLITH_PAGE_CLIP");
+        return !setting || *setting != '0';
+    }();
+    const bool collect = clip && device_->integratedProfile();
     unsigned i = 0;
     for (auto* pages : {&batch_, &survivors_}) {
         for (auto& p : *pages) {
             if (packet.ranges.empty() || packet.ranges.back().lod != p.lod)
                 packet.ranges.push_back({p.lod,i,0});
             ++packet.ranges.back().count;
+            if (collect) packet.gridCenters.emplace_back(
+                p.x*32.f+16.f,p.y*32.f+16.f,p.z*32.f+16.f);
             ++i;
         }
     }
@@ -668,7 +838,15 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
 
 void VirtualGeometryManager::inspect(unsigned index, uint64_t frame) {
     auto s = mesh_.stats(index);
-    const auto& f = frames_[index];
+    auto& f = frames_[index];
+    if (elapsed_) {
+        const auto* t = static_cast<const uint64_t*>(f.elapsed.mapForRead(16));
+        if (!t) throw std::runtime_error("Grant feedback map failed");
+        if (t[1] >= t[0])
+            grants_.observe((t[1]-t[0])*1.e6/frequency_, unsigned(f.incoming),
+                            s.minimumLod || s.requiredVertices > f.capacity);
+        f.elapsed.unmapAfterRead();
+    }
     const bool invalid = s.overflowPages || s.visibleVertices > s.emittedVertices ||
         s.emittedVertices > f.capacity || s.visiblePages > s.activePages || s.deferredPages > s.activePages ||
         (!s.minimumLod && (s.requiredVertices != s.emittedVertices || s.deferredPages));
@@ -683,6 +861,11 @@ void VirtualGeometryManager::inspect(unsigned index, uint64_t frame) {
     }
     if (invalid)
         throw std::runtime_error("Mesh compaction range invariant failed");
+    // Emit the completed frame, including the last two shutdown readbacks,
+    // without enabling the much larger per-page indirect argument trace.
+    tracePage("meshUsage", {s.minimumLod, int(s.emittedVertices), int(s.requiredVertices),
+                           int(s.uncoveredPages)}, f.capacity, frame);
+    if (trace_) trace_->retire(frames_[index], frame, index, s, mesh_.scratchBytes());
     if (traceDecisions() && !f.bindings.empty()) {
         tracePage("gpuTick",{},unsigned(f.bindings.size()),frame);
         auto* readback=frames_[index].indirectProof.getNative();

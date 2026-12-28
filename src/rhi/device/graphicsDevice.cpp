@@ -1,6 +1,9 @@
-﻿#include "rhi/device/graphicsDevice.h"
+#include "core/vgTrace.h"
+#include "rhi/device/graphicsDevice.h"
 #include "rhi/dxHelper.h"
 #include <stdexcept>
+#include <cstdlib>
+#include <string_view>
 
 namespace rhi {
     void graphicsDevice::createDepthBuffer() {
@@ -42,6 +45,10 @@ namespace rhi {
 
         Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
         DX_CHECK(dxgiFactory->EnumAdapters1(0, &adapter));
+        DXGI_ADAPTER_DESC1 desc{};
+        DX_CHECK(adapter->GetDesc1(&desc));
+        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
+            throw std::runtime_error("ISOLITH requires a hardware D3D12 adapter. WARP is unsupported.");
 
         displayManager.queryDisplayModes(adapter.Get());
         settings = displayManager.validate(initialSettings);
@@ -51,6 +58,17 @@ namespace rhi {
         }
 
         DX_CHECK(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d3dDevice)));
+
+        D3D12_FEATURE_DATA_ARCHITECTURE arch{};
+        DX_CHECK(d3dDevice->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &arch, sizeof(arch)));
+        const char* value = std::getenv("ISOLITH_PROFILE");
+        const std::string_view profile = value && *value ? value : "auto";
+        if (profile != "auto" && profile != "integrated" && profile != "authored")
+            throw std::invalid_argument("ISOLITH_PROFILE must be auto, integrated or authored");
+        integrated = profile == "integrated" || (profile == "auto" && arch.UMA);
+        LOG_INFO("[DX12] {} vendor={:04x} device={:04x} UMA={} coherent={} profile={}",
+                 core::wstringToString(desc.Description), desc.VendorId, desc.DeviceId,
+                 arch.UMA, arch.CacheCoherentUMA, integrated ? "integrated" : "authored");
 
 #if defined(_DEBUG)
         Microsoft::WRL::ComPtr<ID3D12InfoQueue> infoQueue;
@@ -112,6 +130,7 @@ namespace rhi {
 
     bool graphicsDevice::present() {
         UINT syncInterval = settings.vsync ? 1 : 0;
+        vgtrace::mark("Swap present",currentFrameIndex);
         HRESULT hr = swapChain->Present(syncInterval, 0);
 
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) return false;
@@ -119,6 +138,7 @@ namespace rhi {
         if (settings.pipelineFrames) {
             frameFences[currentFrameIndex] = directQueue.signal();
             currentFrameIndex = swapChain->GetCurrentBackBufferIndex();
+            vgtrace::Scope ring("Graphics ring wait",frameFences[currentFrameIndex]);
             directQueue.waitForFence(frameFences[currentFrameIndex]);
         } else {
             flush();

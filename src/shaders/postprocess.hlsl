@@ -15,10 +15,17 @@ PSInput VSMain(uint vertexID : SV_VertexID) {
 
 float4 PSMain(PSInput input) : SV_Target0 {
     float3 hdrColor=Textures[vbIdx].SampleLevel(texSampler,input.uv,0).rgb;
+    if(cine[2].x!=0) return float4(saturate(hdrColor),1);
     int diag=int(cine[0].w);
     if(diag==2 || diag==3 || diag==4 || diag==5) return float4(saturate(hdrColor),1);
     if(cine[0].x>=0) {
-        float3 glare=Textures[uint(cine[0].x)].SampleLevel(texSampler,input.uv,0).rgb;
+        // The global sampler wraps. Do not mix opposite edges when the
+        // bloom target is smaller than the output.
+        uint bloom=uint(cine[0].x);
+        uint2 dimensions;
+        Textures[bloom].GetDimensions(dimensions.x,dimensions.y);
+        float2 edge=.5/float2(dimensions);
+        float3 glare=Textures[bloom].SampleLevel(texSampler,clamp(input.uv,edge,1-edge),0).rgb;
         if(diag==7) hdrColor=glare;
         else if(cine[0].z>0) hdrColor=lerp(hdrColor,glare,saturate(cine[0].y));
         else hdrColor+=glare*cine[0].y;

@@ -213,3 +213,107 @@ TEST(VistaPriority, MissingFineLevelImmediatelyServicesTheDrawnTip) {
     EXPECT_TRUE(frame.refreshes().front().fallback);
     EXPECT_EQ(ledger.refreshes().back(),needed.front().key);
 }
+
+TEST(VistaPriority, IntegratedVisibleFocusConsumersShareOneGrantWithoutStarvingAncestors) {
+    const auto tip = makePageKey(128,27,127,0);
+    std::unordered_set<PageKey> selected;
+    std::vector<NeededChunk> needed;
+    for (int x : {127,128}) for (int y : {26,27}) for (int z : {126,127}) {
+        auto key = makePageKey(x,y,z,0);
+        selected.insert(key);
+        needed.push_back({key,1,true,brush});
+    }
+    expandNeededAncestors(needed,11);
+    dxcompute::Residency ledger;
+    VirtualGeometryFrame frame;
+    ledger.plan(frame,needed,64);
+    ASSERT_EQ(frame.batch().size(),needed.size());
+    ledger.apply(frame.batch(),1);
+    ledger.flip();
+    std::unordered_set<PageKey> seen;
+    for (unsigned tick=2; tick<48; ++tick) {
+        for (auto c : needed) ledger.dirtyIfChanged(c.key,tick);
+        ledger.plan(frame,needed,0,8,UINT64_MAX,tip,&selected,true);
+        ASSERT_EQ(ledger.refreshes().size(),8u);
+        for (size_t i=0; i<8; ++i) {
+            const auto& job = frame.refreshes()[i];
+            EXPECT_EQ(job.focusFamily, tick%2==1);
+            if (tick%2) EXPECT_TRUE(selected.count(job.key));
+            seen.insert(job.key);
+        }
+        ledger.apply(frame.batch(),tick);
+        for (auto key : ledger.refreshes()) ledger.stage(key,tick,true,false);
+        ledger.flip();
+    }
+    EXPECT_EQ(seen.size(),needed.size());
+}
+TEST(VistaPriority, ComplementaryFacesUseSpareIntegratedFocusLanesOnly) {
+    // At the bottom of the grid only four of the corner family exist.
+    const auto tip = makePageKey(12,0,9,0);
+    std::unordered_set<PageKey> selected;
+    std::vector<NeededChunk> needed;
+    for (int x : {11,12}) for (int z : {8,9})
+        selected.insert(makePageKey(x,0,z,0));
+    selected.insert(makePageKey(13,0,9,0));
+    selected.insert(makePageKey(12,1,9,0));
+    selected.insert(makePageKey(12,0,10,0));
+    const auto expected = selected;
+    for (auto k : selected) needed.push_back({k,9,true,brush});
+    for (int x=24; x<34; ++x) {
+        const auto k = makePageKey(x,0,9,0);
+        selected.insert(k);
+        needed.push_back({k,1,true,brush});
+    }
+    dxcompute::Residency ledger;
+    VirtualGeometryFrame frame;
+    ledger.plan(frame,needed,64);
+    ledger.apply(frame.batch(),1);
+    ledger.flip();
+    for (unsigned tick=2; tick<=5; ++tick) {
+        for (auto c : needed) ledger.dirtyIfChanged(c.key,tick);
+        ledger.plan(frame,needed,0,8,UINT64_MAX,tip,&selected,tick<=3);
+        ASSERT_EQ(ledger.refreshes().size(),8u);
+        std::unordered_set<PageKey> grouped;
+        for (size_t i=0; i<frame.refreshes().size(); ++i)
+            if (frame.refreshes()[i].focusFamily) {
+                EXPECT_LT(i,8u);
+                grouped.insert(frame.refreshes()[i].key);
+            }
+        if (tick==3) EXPECT_EQ(grouped,expected);
+        else EXPECT_TRUE(grouped.empty());
+        ledger.apply(frame.batch(),tick);
+        ledger.flip();
+    }
+}
+
+TEST(VistaPriority, OrdinaryIntegratedUndoPreservesDrawnSiblingBatchAndMakesProgress) {
+    std::vector<NeededChunk> needed{{point(2),1}, {point(3),1}};
+    for (int x : {6,7}) for (int y : {4,5}) for (int z : {8,9})
+        needed.push_back({makePageKey(x,y,z,0),1});
+    dxcompute::Residency ledger;
+    VirtualGeometryFrame frame;
+    ledger.plan(frame,needed,64);
+    ledger.apply(frame.batch(),1);
+    ledger.flip();
+    std::unordered_set<PageKey> selected;
+    for (auto c : needed) {
+        selected.insert(c.key);
+        ledger.dirtyIfChanged(c.key,2);
+    }
+    ledger.plan(frame,needed,0,8,UINT64_MAX,kInvalidPageKey,&selected,true);
+    EXPECT_EQ(ledger.refreshes(),(std::vector<PageKey>{point(2),point(3)}));
+    EXPECT_EQ(frame.refreshGranted(),2u);
+    ledger.apply(frame.batch(),2);
+    ledger.flip();
+    // Dirtier new work must stay behind the closed epoch.
+    ledger.dirtyIfChanged(point(2),3);
+    ledger.plan(frame,needed,0,8,UINT64_MAX,kInvalidPageKey,&selected,true);
+    ASSERT_EQ(ledger.refreshes().size(),8u);
+    for (auto key : ledger.refreshes()) EXPECT_EQ(parentKeyOf(key),parentKeyOf(point(6)));
+    // Explicit interest takes precedence and removes the ordinary tie-break.
+    needed.front().demand=brush;
+    ledger.plan(frame,needed,0,8,UINT64_MAX,kInvalidPageKey,&selected,true);
+    ASSERT_EQ(ledger.refreshes().size(),8u);
+    EXPECT_EQ(ledger.refreshes().front(),point(2));
+    for (const auto& c : frame.refreshes()) EXPECT_FALSE(c.siblings);
+}

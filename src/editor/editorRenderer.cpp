@@ -1,8 +1,11 @@
+#include "core/vgTrace.h"
 #include "compute/svo/wave41Trace.h"
 #include "editor/editorRenderer.h"
+#include "editor/input/cinematicPresets.h"
 #include "editor/input/shortcutReplay.h"
 #include "editor/input/splineReplay.h"
 #include "renderer/frameCapture.h"
+#include "core/graphicsOptions.h"
 
 #include "renderer/passes/hybridPipeline.h"
 
@@ -65,6 +68,7 @@ namespace {
 namespace editor {
     void EditorRenderer::initialize(HWND hwnd, const rhi::graphicsSettings& settings) {
         DX_CHECK(device.initialize(hwnd, settings) ? S_OK : E_FAIL);
+        lighting::preview = lighting::LightingPreview::fromEnvironment(device.integratedProfile());
 
         const uint32_t frameCount = settings.frameCount;
 
@@ -119,8 +123,8 @@ namespace editor {
 
         initImGui(hwnd);
 
-        resizeSceneTarget(static_cast<uint32_t>(settings.renderWidth),
-                          static_cast<uint32_t>(settings.renderHeight));
+        resizeSceneTarget(core::sceneDimension(settings.renderWidth),
+                          core::sceneDimension(settings.renderHeight));
 
         device.flush();
     }
@@ -267,7 +271,12 @@ namespace editor {
                 SplineReplay::enqueue(io, splineFrame, replayPoint);
                 splineFrame = -1;
             } else if (shortcutFrame >= 0) {
-                shortcutReplay::enqueue(io, shortcutFrame, replayPoint);
+                if (cameraReplay) {
+                    io.AddMousePosEvent(replayPoint.x, replayPoint.y);
+                    io.AddMouseButtonEvent(0, shortcutFrame == 10);
+                    io.AddKeyEvent(ImGuiKey_L, shortcutFrame == 24);
+                    io.AddKeyEvent(ImGuiKey_F6, shortcutFrame == 32);
+                } else shortcutReplay::enqueue(io, shortcutFrame, replayPoint);
                 shortcutFrame = -1;
             } else {
                 io.AddKeyEvent(ImGuiKey_9,replayClay);
@@ -326,8 +335,18 @@ namespace editor {
     }
 
     bool EditorRenderer::render(entt::registry& registry, uint64_t waitValue, uint64_t signalValue) {
-        const auto* lighting = registry.ctx().find<LightingSettings>();
-        gLightingSettings = lighting ? *lighting : LightingSettings{};
+        const auto* sceneLighting = registry.ctx().find<LightingSettings>();
+        gLightingSettings = sceneLighting ? *sceneLighting : LightingSettings{};
+        lighting::preview.apply(gLightingSettings);
+        if (gShadowReview.filter >= 0) gLightingSettings.pcf = gShadowReview.filter;
+        // A non-composite view bypasses TAA accumulation, bloom and metering.
+        if (gShadowReview.view) gLightingSettings.view = 13;
+        if (absoluteFrameCount == 0) {
+            const auto& s = gLightingSettings;
+            LOG_INFO("[Lighting] preview cap={} shadows={}x{} grid={} atlasMiB={} updates={} volume={} AO={}x{} half={} bloom divisor={}",
+                     lighting::preview.limited, s.resolution, s.cascades, s.captureGrid, s.probeMemoryMB,
+                     s.updateBudget, s.cine.volumeSteps, s.cine.aoSlices, s.cine.aoSteps, s.cine.aoHalf, s.bloomDivisor);
+        }
         // Only override the frame snapshot. Re-enabling restores the scene's view and budgets.
         if (!gLightingSettings.enabled) {
             gLightingSettings.shadows = gLightingSettings.gi = false;
@@ -403,6 +422,7 @@ namespace editor {
                 DX_CHECK(device.getMainQueue()->getNativeQueue()->Wait(device.getSimFence(), waitSimValue));
             }
 
+            vgtrace::mark("Graphics submit",frameIndex);
             device.getMainQueue()->executeCommandList(&frameList);
 
             // Takes the fence value the readback is guarded by. Without this the block is
@@ -411,6 +431,7 @@ namespace editor {
 
             if (signalSimValue > 0) {
                 DX_CHECK(device.getMainQueue()->getNativeQueue()->Signal(device.getSimFence(), signalSimValue));
+                vgtrace::mark("Graphics signal queued",signalSimValue);
             }
         }
 

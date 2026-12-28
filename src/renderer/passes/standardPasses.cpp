@@ -2,6 +2,7 @@
 #include "material/materialPass.h"
 #include "renderer/terrainLighting.h"
 #include "core/debugVariable.h"
+#include "core/graphicsOptions.h"
 #include "renderer/vertex.h"
 #include "core/renderContracts.h"
 #include <imgui.h>
@@ -208,6 +209,10 @@ namespace renderer {
 
                 lighting->configure(ctx,lightData);
                 auto& v=lightData.cine;
+                static const bool receiverPlane=core::graphicsOption(
+                    "ISOLITH_SHADOW_PLANE",ctx.device->integratedProfile(),0,1)!=0;
+                v[23]={float(gShadowReview.view),float(gShadowReview.cascade),float(receiverPlane),0};
+                if (ctx.absoluteFrameCount==0) LOG_INFO("[CSM] receiver plane={}",receiverPlane);
                 using namespace DirectX;
                 XMStoreFloat4(&v[0],invView.r[2]);
                 XMStoreFloat4(&v[1],invView.r[0]/XMVectorGetX(ctx.projMatrix.r[0]));
@@ -508,6 +513,7 @@ namespace renderer {
                                 c.bloomStrength,float(c.thresholdFree),float(diag)};
                 output.cine[1]={meterActive(ctx)?float(rgCtx.getSrvIndex(data.eye)):-1.f,
                                 float(c.autoExposure),0,0};
+                output.cine[2].x=float(gShadowReview.view);
                 ctx.bindLightingData(cmdList,output);
                 float gain = std::exp2(gLightingSettings.exposure);
                 std::memcpy(&constants.chunkId,&gain,sizeof(gain));

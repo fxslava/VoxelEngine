@@ -71,6 +71,7 @@ namespace renderer {
 
         std::vector<bool> ringPrimed;
         std::vector<uint64_t> epochs;
+        std::vector<uint64_t> producingFrames;
 
         std::vector<uint32_t> scratchIds;
 

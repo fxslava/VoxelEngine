@@ -180,3 +180,8 @@ set_target_properties(NativeTerrainIsolation PROPERTIES RUNTIME_OUTPUT_DIRECTORY
 add_dependencies(NativeTerrainIsolation deploy_gpu_test_shaders)
 add_test(NAME NativeTerrainIsolation COMMAND NativeTerrainIsolation)
 add_dependencies(VoxelTests NativeTerrainIsolation)
+
+add_executable(VgBench tests/dxcompute/vgBench.cpp src/dxcompute/mesh.cpp)
+target_link_libraries(VgBench PRIVATE voxel_dx12_density)
+set_target_properties(VgBench PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_gpu_test_dir}")
+add_dependencies(VgBench deploy_gpu_test_shaders)

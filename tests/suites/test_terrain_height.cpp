@@ -1,5 +1,7 @@
 #include "compute/svo/terrainAuthoring.h"
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <limits>
@@ -297,6 +299,64 @@ TEST_F(TerrainHeightTest, LargerThanCacheTouchesOneJournalGenerationAndUniquePar
     EXPECT_EQ(store.stats().ramBytes,0u);
     ASSERT_TRUE(store.undo());
     EXPECT_EQ(sample(0,0,10),10);
+}
+
+TEST_F(TerrainHeightTest, PrivateGroupsKeepOriginalSmoothEdgesAndFinishBeforeNextDab) {
+    patch(10);
+    auto& d=stroke.dabs.front();
+    d.center={0,10,0}; d.radius=3; d.tool=TerrainTool::Smooth;
+    stroke.dabs.resize(2,d);
+    for (unsigned width:{1u,3u,8u}) {
+        unsigned visited=0;
+        stroke.dispatch=TerrainDabBatch{1,[&](const TerrainKernelInput* cmds,unsigned n) {
+            EXPECT_EQ(n,(std::min)(width,4u-visited%4));
+            for (unsigned i=0;i<n;++i,++visited) {
+                const auto& c=cmds[i];
+                EXPECT_TRUE(c.height);
+                EXPECT_EQ(c.bottom,-10.f);
+                EXPECT_EQ(c.origin.x,visited%2 ? 0.f : -32.f);
+                EXPECT_EQ(c.origin.z,visited%4>=2 ? 0.f : -32.f);
+                const auto* src=reinterpret_cast<const float*>(c.input);
+                const float before=10.f+float(visited/4);
+                EXPECT_EQ(src[0],before);
+                if (c.origin.x==0.f) EXPECT_EQ(src[1024+31],before);
+                if (c.origin.z==0.f) EXPECT_EQ(src[1088+31],before);
+                std::array<float,1024> result;
+                result.fill(before+1.f);
+                std::memcpy(c.output,result.data(),sizeof(result));
+            }
+            return true;
+        },width};
+        ASSERT_TRUE(sculptHeight(store,stroke,progress)) << progress.message;
+        EXPECT_EQ(visited,8u);
+        EXPECT_EQ(progress.finePages,4u);
+        EXPECT_EQ(sample(-1,-1),12.f);
+        EXPECT_EQ(sample(0,0),12.f);
+        ASSERT_TRUE(store.undo());
+        EXPECT_EQ(sample(0,0),10.f);
+    }
+}
+
+TEST_F(TerrainHeightTest, RejectedPartialGroupAfterMissingTilesRollsBackEarlierWrites) {
+    patch(10);
+    const auto generation=store.generation();
+    auto& d=stroke.dabs.front();
+    d.center={30,10,10}; d.radius=100;
+    unsigned groups=0;
+    stroke.dispatch=TerrainDabBatch{1,[&](const TerrainKernelInput* cmds,unsigned n) {
+        ++groups;
+        EXPECT_EQ(n,groups==1 ? 8u : 4u);
+        if (groups>1) return false;
+        const float changed=11.f;
+        for (unsigned i=0;i<n;++i)
+            std::memcpy(cmds[i].output,&changed,sizeof(changed));
+        return true;
+    },8};
+    EXPECT_FALSE(sculptHeight(store,stroke,progress));
+    EXPECT_EQ(groups,2u);
+    EXPECT_EQ(store.generation(),generation);
+    EXPECT_EQ(sample(-32,-32),10.f);
+    EXPECT_NE(progress.message.find("dispatch failed"),std::string::npos);
 }
 
 TEST_F(TerrainHeightTest, RefusedDispatchRollsBackInsteadOfSwitchingToScalar) {

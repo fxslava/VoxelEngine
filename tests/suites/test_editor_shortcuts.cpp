@@ -108,6 +108,44 @@ TEST(CinematicControls, PresetsKeepRendererBudgetsAndRoundTripIndependently) {
     }
 }
 
+TEST(CinematicControls, LightingPreviewKeepsAuthorAndFeatureState) {
+    CameraLightSettings camera;
+    LightingSettings authored;
+    lighting::applyLook(authored, camera, 9);
+    lighting::applyQuality(authored, 3);
+    authored.updateBudget = 8;
+    authored.probeMemoryMB = 2;
+    authored.cascades = 1;
+    const auto saved = core::writeLighting(authored);
+
+    auto frame = authored;
+    lighting::LightingPreview low{true};
+    low.apply(frame);
+    EXPECT_TRUE(frame.shadows && frame.gi && frame.cine.ao && frame.cine.bloom && frame.cine.volumetric);
+    EXPECT_EQ(frame.updateBudget, 8);
+    EXPECT_EQ(frame.probeMemoryMB, 2);
+    EXPECT_EQ(frame.cascades, 1);
+    EXPECT_EQ(frame.resolution, 512);
+    EXPECT_EQ(frame.captureGrid, 128u);
+    EXPECT_EQ(frame.bloomDivisor, 2u);
+    EXPECT_TRUE(frame.cine.aoHalf);
+    EXPECT_EQ(frame.cine.volumeSteps, 6);
+    EXPECT_EQ(frame.cine.mistDensity, authored.cine.mistDensity);
+    EXPECT_EQ(core::writeLighting(authored), saved);
+
+    frame = authored;
+    lighting::LightingPreview{}.apply(frame);
+    EXPECT_EQ(core::writeLighting(frame), saved);
+    EXPECT_EQ(frame.captureGrid, 256u);
+    EXPECT_EQ(frame.bloomDivisor, 1u);
+    lighting::LightingPreview custom{false, 128, 5, 2};
+    custom.apply(frame);
+    EXPECT_EQ(frame.captureGrid, 128u);
+    EXPECT_EQ(frame.probeMemoryMB, 5);
+    EXPECT_EQ(frame.bloomDivisor, 2u);
+    EXPECT_EQ(frame.resolution, authored.resolution);
+}
+
 TEST(CinematicControls, ScriptStagesAndUntrustedSceneValues) {
     LightingSettings s;
     CameraLightSettings light;

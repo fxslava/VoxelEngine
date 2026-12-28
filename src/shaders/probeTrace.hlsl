@@ -63,7 +63,7 @@ float4 incoming(float3 p,float3 d,out float lengthHit) {
     float3 dt=rcp(max(abs(d),1e-6));
     float3 t=lerp(frac(q),1-frac(q),float3(d>0))*dt;
     float start=0;
-    lengthHit=256*volume.w;
+    lengthHit=captureGrid*volume.w;
     [loop] for(uint j=0;j<320 && inside(c);++j) {
         uint bits=surface(c);
         float end=min(t.x,min(t.y,t.z));
@@ -90,7 +90,7 @@ float4 incoming(float3 p,float3 d,out float lengthHit) {
     // exterior evidence below the ray, inside the captured column footprint.
     if(d.y>0) {
         float3 w=q+d*max(0,start-.1);
-        uint2 column=uint2(clamp(w.xz,0,255));
+        uint2 column=uint2(clamp(w.xz,0,float(captureGrid-1)));
         uint top=RawBuffers[cells].Load(columnOffset(column));
         if(top!=0 && w.y>(float(top)-32768)/8+.5) {
             InterlockedAdd(knownCount,1);

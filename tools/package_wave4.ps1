@@ -5,6 +5,7 @@ param(
     [string]$Mountain,
     [switch]$Wave5,
     [switch]$Wave51,
+    [switch]$DxOnly,
     [string]$CudaBuild = 'out/w4-cu',
     [string]$DxBuild = 'out/w4-dx'
 )
@@ -15,6 +16,7 @@ try {
     $root = (Get-Location).Path
     $Destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
     foreach ($mode in 'dx','cu') {
+        if ($DxOnly -and $mode -eq 'cu') { continue }
         $build = if ($mode -eq "dx") { $DxBuild } else { $CudaBuild }
         $runtime = "$build/src/editor"
         $folder = if ($mode -eq 'dx') { 'DX12' } else { 'Portable' }

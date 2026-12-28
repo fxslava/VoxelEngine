@@ -1,7 +1,6 @@
 #include "editor/dx12EditorWorld.h"
 #include "editor/commands/editorUndo.h"
 #include "core/logger.h"
-#include "renderer/vertex.h"
 #include "rhi/dxHelper.h"
 #include "scene/sceneSerializer.h"
 
@@ -153,7 +152,7 @@ namespace editor {
             const auto& s = geometry->stats();
             core::VoxelStreamingStatus result;
             result.residentChunks = result.pagesInUse = s.resident;
-            result.maxPages = dxcompute::Residency::Slots;
+            result.maxPages = geometry->densityCapacity();
             result.desiredChunks = s.requested;
             result.pendingLoads = s.uncovered + s.fallback;
             return result;
@@ -162,8 +161,9 @@ namespace editor {
             const auto& s = geometry->stats();
             core::GeometryCacheMetrics m;
             m.available = s.gpuFrame != 0;
-            m.vertexBytes = sizeof(renderer::vertex);
-            m.poolVertices = geometry->packet.view.SizeInBytes / sizeof(renderer::vertex);
+            const auto& view = geometry->packet.view;
+            m.vertexBytes = view.SizeInBytes;
+            m.poolVertices = view.StrideInBytes ? view.SizeInBytes / view.StrideInBytes : 0;
             m.liveVertices = m.reservedVertices = s.gpu.emittedVertices;
             m.liveBlocks = s.gpu.activePages - s.gpu.deferredPages;
             m.cachedChunks = s.resident;
@@ -234,10 +234,11 @@ namespace editor {
         }
         const auto metrics = geometry->densityMetrics();
         LOG_INFO("[DX12] {} | mean {:.2f} ms peak {:.2f} ms | working set {} MiB private {} MiB "
-                 "DXGI local {} MiB nonlocal {} MiB | fills {} evictions {} broken chains {}",
+                 "DXGI local {} MiB nonlocal {} MiB | fills {} evictions {} broken chains {} "
+                 "| local budget {} MiB nonlocal budget {} MiB",
                  s.frame, wallMs / s.frame, peakMs, memory.WorkingSetSize >> 20, memory.PrivateUsage >> 20,
                  local.CurrentUsage >> 20, nonlocal.CurrentUsage >> 20, metrics.acquires,
-                 metrics.evictions, metrics.brokenMipChains);
+                 metrics.evictions, metrics.brokenMipChains, local.Budget >> 20, nonlocal.Budget >> 20);
     }
 
     void Dx12EditorWorld::finish() {

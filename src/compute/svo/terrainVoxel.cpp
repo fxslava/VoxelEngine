@@ -9,6 +9,7 @@
 #include <process.h>
 #endif
 #include <tuple>
+#include <type_traits>
 
 namespace compute::svo {
 namespace {
@@ -333,13 +334,27 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
     progress.fraction=0;
     Samples samples{sampler};
     std::set<Coord> dirty;
-    auto area=std::make_unique<std::array<Brick,7>>();
-    TerrainPage page,peer;
-    auto output=std::make_unique<Brick>();
+    // A group contains distinct coordinates of one dab. Every acquired
+    // residual remains hot until readback since the carry LRU is at least
+    // this wide. The next group can spill it only after unpack finishes.
+    static_assert(TerrainDabBatch::maxBricks<=std::extent_v<decltype(BrushCarry::slots)>);
+    const auto* batch=stroke.dispatch.target<TerrainDabBatch>();
+    const unsigned limit=batch ? batch->limit : 1;
+    if(!limit || limit>TerrainDabBatch::maxBricks) return fail("Invalid private brush batch");
+    struct Work {
+        Coord coord;
+        TerrainPage page;
+        std::array<Brick,7> area;
+        Brick output;
+    };
+    auto work=std::make_unique<Work[]>(limit);
+    std::array<TerrainKernelInput,TerrainDabBatch::maxBricks> commands{};
+    TerrainPage peer;
     const Coord count{int(g.x),int(g.y),int(g.z)};
     const double origin[]={g.originX,g.originY,g.originZ};
     const double pitch=g.pitch;
-    progress.scratchPeak=8*sizeof(Samples::Slot)+sizeof(*area)+5*N;
+    const uint64_t workspace=8*sizeof(Samples::Slot)+limit*(sizeof(Work)+2*N)+2*N;
+    progress.scratchPeak=workspace;
     size_t done=0;
     for(const auto& dab:stroke.dabs) {
         if(progress.cancel.load()) return fail("Cancelled");
@@ -378,10 +393,54 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
 #endif
             if(!spill) return fail("Cannot stage smooth sweep on disk");
         }
+        const unsigned width=(smooth || dab.tool==TerrainTool::ClayBuild) ? limit : 1;
+        unsigned queued=0;
+        auto install=[&](Work& item) {
+            const auto c=item.coord;
+            const auto [x,y,z]=c;
+            auto& page=item.page;
+            const auto* area=&item.area;
+            const auto* output=&item.output;
+            bool changed=false;
+            for(int j=0;j<N;++j) {
+                if((*output)[j]==(*area)[0][j]) continue;
+                progress.include(origin[0]+pitch*(32*x+j%32),origin[1]+pitch*(32*y+j/1024),
+                                 origin[2]+pitch*(32*z+(j/32)%32));
+                page.bytes[j]=(*output)[j];
+                page.bytes[j+N]=255;
+                changed=true;
+            }
+            if(!changed) return true;
+            if(dirty.insert(c).second) {
+                TerrainStack stack;
+                const auto status=store.read(keyOf(c),stack,true);
+                if(status!=VoxelRead::Ready && status!=VoxelRead::Missing) return fail("Cannot inspect target layers");
+                uint64_t payload=workspace;
+                for(auto& layer:stack) payload+=layer->bytes.size();
+                progress.scratchPeak=(std::max)(progress.scratchPeak,payload);
+                for(auto& layer:stack) {
+                    const auto& d=layer->desc;
+                    const auto order=store.layerSettings(d.layer).order.value_or(d.order);
+                    if((d.kind==TerrainKind::Height && d.layer==stroke.layer) ||
+                       std::tie(order,d.layer)>std::tie(stroke.order,stroke.layer))
+                        return fail("Choose a distinct voxel layer above the existing contributors");
+                }
+            }
+            if(smooth) {
+                if(std::fwrite(&c,sizeof(c),1,spill.get())!=1 ||
+                   std::fwrite(page.bytes.data(),2*N,1,spill.get())!=1) return fail("Cannot write smoothing scratch");
+                ++pending;
+            } else if(!tx.put(page)) return fail("Voxel journal write failed");
+            return true;
+        };
         for(int y=lo[1];y<=hi[1];++y) for(int z=lo[2];z<=hi[2];++z) for(int x=lo[0];x<=hi[0];++x) {
             if(progress.cancel.load()) return fail("Cancelled");
             Coord c{x,y,z};
-            if(!resolve(samples,tx,stroke,keyOf(c),page,(*area)[0]))
+            auto& item=work[queued];
+            item.coord=c;
+            auto* area=&item.area;
+            auto* output=&item.output;
+            if(!resolve(samples,tx,stroke,keyOf(c),item.page,(*area)[0]))
                 return fail("Cannot read composed density or selected voxel layer");
             uint32_t neighbors=0;
             if(smooth) for(int f=0;f<6;++f) {
@@ -398,14 +457,13 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
                 residual=BrushCarry::acquire(tx,stroke.layer,c);
                 if(!residual) return fail("Cannot stage fractional brush changes. Reduce radius or stroke length");
                 progress.scratchPeak=(std::max)(progress.scratchPeak,
-                    uint64_t(8*sizeof(Samples::Slot)+sizeof(*area)+5*N+BrushCarry::capacity));
+                    workspace+BrushCarry::capacity);
             }
             if(stroke.dispatch) {
                 TerrainPoint first{float(origin[0]+pitch*32*x),float(origin[1]+pitch*32*y),
                                    float(origin[2]+pitch*32*z)};
                 static_assert(sizeof(*area)==7*N);
-                if(!stroke.dispatch({dab,first,g.pitch,(*area)[0].data(),output->data(),neighbors,false,0,residual}))
-                    return fail("Private GPU voxel brush failed");
+                commands[queued]={dab,first,g.pitch,(*area)[0].data(),output->data(),neighbors,false,0,residual};
             } else for(int j=0;j<N;++j) { // Reference implementation for device-free tests.
 
                 const Coord local{j%32,j/1024,(j/32)%32};
@@ -426,37 +484,19 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
                 (*output)[j]=uint8_t(brush.apply(origin[0]+pitch*(32*x+local[0]),origin[1]+pitch*(32*y+local[1]),
                                                 origin[2]+pitch*(32*z+local[2]),before,filtered,residual?residual+j:nullptr));
             }
-            bool changed=false;
-            for(int j=0;j<N;++j) {
-                if((*output)[j]==(*area)[0][j]) continue;
-                progress.include(origin[0]+pitch*(32*x+j%32),origin[1]+pitch*(32*y+j/1024),
-                                 origin[2]+pitch*(32*z+(j/32)%32));
-                page.bytes[j]=(*output)[j];
-                page.bytes[j+N]=255;
-                changed=true;
+            ++queued;
+            if(queued<width && (x!=hi[0] || y!=hi[1] || z!=hi[2])) continue;
+            if(stroke.dispatch) {
+                const bool ok=width>1 ? batch->submit(commands.data(),queued) : stroke.dispatch(commands[0]);
+                if(!ok) return fail("Private GPU voxel brush failed");
             }
-            if(!changed) continue;
-            if(dirty.insert(c).second) {
-                TerrainStack stack;
-                const auto status=store.read(keyOf(c),stack,true);
-                if(status!=VoxelRead::Ready && status!=VoxelRead::Missing) return fail("Cannot inspect target layers");
-                uint64_t payload=8*sizeof(Samples::Slot)+sizeof(*area)+5*N;
-                for(auto& layer:stack) payload+=layer->bytes.size();
-                progress.scratchPeak=(std::max)(progress.scratchPeak,payload);
-                for(auto& layer:stack) {
-                    const auto& d=layer->desc;
-                    const auto order=store.layerSettings(d.layer).order.value_or(d.order);
-                    if((d.kind==TerrainKind::Height && d.layer==stroke.layer) ||
-                       std::tie(order,d.layer)>std::tie(stroke.order,stroke.layer))
-                        return fail("Choose a distinct voxel layer above the existing contributors");
-                }
-            }
-            if(smooth) {
-                if(std::fwrite(&c,sizeof(c),1,spill.get())!=1 ||
-                   std::fwrite(page.bytes.data(),2*N,1,spill.get())!=1) return fail("Cannot write smoothing scratch");
-                ++pending;
-            } else if(!tx.put(page)) return fail("Voxel journal write failed");
+            // Install in sweep order. Smooth still sees the immutable input
+            // frontier until the final spill is replayed below.
+            for(unsigned i=0;i<queued;++i)
+                if(progress.cancel.load() || !install(work[i])) return false;
+            queued=0;
         }
+        auto& page=work[0].page;
         if(pending && std::fseek(spill.get(),0,SEEK_SET)) return fail("Cannot rewind smoothing scratch");
         for(size_t i=0;i<pending;++i) {
             Coord c;
@@ -470,7 +510,7 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
     }
     progress.finePages=dirty.size();
     if(dirty.empty()) return true;
-    area.reset();
+    work.reset();
     TerrainStageTimer timer(terrainTiming.filter);
     if(!filter(samples,tx,stroke,std::move(dirty),progress)) return fail("Cannot filter voxel ancestors");
     return !progress.cancel;

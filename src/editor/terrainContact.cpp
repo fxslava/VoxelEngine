@@ -580,9 +580,13 @@ void TerrainContact::suspendReplay() {
     if (enabled) suspend(Status::Replay);
 }
 
-void TerrainContact::toggle() {
+void TerrainContact::toggle(bool persist) {
     enabled=!enabled;
     suspend(enabled ? Status::Pending : Status::Off);
+    if (!persist) {
+        LOG_INFO("[Contact] replay camera collision requested={}",enabled);
+        return;
+    }
     saveFailed=!saveCameraCollision(cameraProfile(),enabled);
     LOG_INFO("[Contact] camera collision requested={} saved={}",enabled,!saveFailed);
     if (saveFailed) LOG_WARN("[Contact] Could not save camera preference");

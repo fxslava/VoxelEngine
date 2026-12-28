@@ -1,3 +1,4 @@
+#include "core/vgTrace.h"
 #include "editor/terrainPanel.h"
 #include "editor/sculptPalette.h"
 #include "editor/brushAlphas.h"
@@ -173,6 +174,7 @@ namespace {
                     processing=true;
                 }
                 SampleDone completion{*this};
+                vgtrace::frame=ray.frame;
                 terrainTiming={};
                 const auto started=nowUs();
                 TerrainHit tip;
@@ -233,6 +235,11 @@ namespace {
                     return false;
                 }
                 const auto published=nowUs();
+                if (vgtrace::stream()) {
+                    vgtrace::span(ray.frame,"Brush","Pick",started,picked,0,revision);
+                    vgtrace::span(ray.frame,"Brush","Author",picked,staged,0,revision);
+                    vgtrace::span(ray.frame,"Brush","Publish",staged,published,0,revision);
+                }
                 ++updates;
                 fine+=p.finePages;
                 ancestors+=p.ancestors;

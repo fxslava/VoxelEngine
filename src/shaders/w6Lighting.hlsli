@@ -33,17 +33,39 @@ bool w6Filter(float3 world,uint lod,out W6Material result) {
     result.slot=w6Slot(lo,lod);
     if(result.slot==~0u) return false;
 
+#ifdef W6_FILTER
+    // Each axis can cross one brick face. The opposite corner shares its
+    // owner with four taps on a single-face crossing, two at an edge.
+    int3 hi=(base+1)>>2;
+    uint3 axes=uint3(hi-lo);
+    uint crossing=axes.x|(axes.y<<1)|(axes.z<<2);
+    uint opposite=result.slot;
+    [branch] if(crossing!=0) {
+        opposite=w6Slot(hi,lod);
+        if(opposite==~0u)return false;
+    }
+#endif
     // Share an owner for taps in the same 4^3 payload. A boundary sample
     // fetches the neighbor's own payload, with no privately duplicated halo.
     [loop] for(uint i=0;i<8;i++) {
         int3 offset=int3(i&1,(i>>1)&1,i>>2);
         int3 tap=base+offset;
+#ifdef W6_FILTER
+        uint owner=i&crossing;
+        uint slot=owner==0 ? result.slot : opposite;
+        // Only edge and corner footprints can require additional owners.
+        [branch] if(owner!=0 && owner!=crossing) {
+            slot=w6Slot(tap>>2,lod);
+            if(slot==~0u)return false;
+        }
+#else
         int3 key=tap>>2;
         uint slot=result.slot;
         [branch] if(any(key!=lo)) {
             slot=w6Slot(key,lod);
             if(slot==~0u) return false;
         }
+#endif
         uint3 local=asuint(tap)&3u;
         uint index=local.x+(local.y<<2)+(local.z<<4);
         uint4 bits=RawBuffers[w6Pool].Load4((slot<<10)+(index<<4));

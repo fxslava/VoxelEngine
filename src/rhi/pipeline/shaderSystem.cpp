@@ -45,6 +45,8 @@ namespace rhi {
 #endif
 
         std::vector<std::wstring> defineStrings;
+        // The argument array retains c_str pointers, including small-string storage.
+        defineStrings.reserve(desc.defines.size());
         for (const auto& macro : desc.defines) {
             arguments.push_back(L"-D");
             defineStrings.push_back(macro.name + L"=" + macro.value);

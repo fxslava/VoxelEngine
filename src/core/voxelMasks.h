@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
-#include <span>
+#include <vector>
 #include <string>
 
 namespace core::masks {
@@ -18,7 +18,9 @@ struct Header {
 struct Key {
     int32_t x=0,y=0,z=0;
     uint32_t group=0;
-    bool operator==(const Key&) const = default;
+    bool operator==(const Key& k) const {
+        return x==k.x && y==k.y && z==k.z && group==k.group;
+    }
 };
 struct Index { Key key; uint32_t crc32; };
 struct Page {
@@ -32,10 +34,12 @@ class Store {
     struct Impl;
     std::shared_ptr<Impl> data;
 public:
+    // Open before publication. After publication index/header are immutable,
+    // and concurrent read, sample, stats and exportTo are safe.
     bool open(const std::filesystem::path&, size_t capacityPages=8192);
     bool exportTo(const std::filesystem::path&) const;
     Header header() const;
-    std::span<const Index> index() const;
+    const std::vector<Index>& index() const;
     bool read(Key, Page&) const;
     Stats stats() const;
     float sample(float x,float y,float z,uint32_t channel,float tolerance) const;

@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ISOLITH • rendering paths</title>
+<style>
+*{box-sizing:border-box}body{background:#0e151d;color:#eef6fa;margin:2.5% auto;max-width:1750px;padding:0 3%;font:15px/1.48 'Segoe UI',sans-serif}h1{font-size:clamp(25px,3vw,44px);margin:7px 0;letter-spacing:-.04em}h2{font-size:18px;margin:0 0 7px}b,strong{color:#fbcc73}small,p{color:#aec1cf}small{font-size:13px}header{color:#74dfc4;letter-spacing:.13em;font-weight:650}nav,.key{display:flex;align-items:end;gap:12px;flex-wrap:wrap;margin:15px 0}nav{background:#15232f;padding:12px;border-radius:8px;position:sticky;top:0;z-index:2}label{color:#c1d0da;font-size:12px}input,select,button{display:block;color:white;background:#0e1821;border:1px solid #435564;padding:7px;border-radius:4px;font-size:14px}input[type=number]{width:75px}input[type=checkbox]{display:inline}button{cursor:pointer}button:hover,a{color:#6ae6cb}section{margin:19px 0;background:#14202b;padding:15px;border:1px solid #243a4b;border-radius:8px}canvas{width:100%;display:block;touch-action:pan-y}#tip{position:fixed;pointer-events:none;max-width:370px;background:#06111af5;padding:12px;border:1px solid #5b7f95;z-index:5;white-space:pre-line;font:13px/1.55 Consolas,monospace}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(520px,100%),1fr));gap:18px}table{width:100%;text-align:right;font-size:13px;font-variant-numeric:tabular-nums}td,th{padding:4px 5px;border-bottom:1px solid #273948}td:first-child,th:first-child{text-align:left}th{color:#85baa9}summary{cursor:pointer}#details{white-space:pre-wrap;color:#bad7e2}#seek{width:100%;accent-color:#69d7bc}.key{font-size:13px;color:#b9cddd}code{color:#b0d7fc}
+</style>
+<header>ISOLITH &nbsp; / &nbsp; 08.04 &nbsp; &nbsp; UHD 630</header>
+<h1>From input to presentation</h1>
+<p>Native DX12 • 1280 × 720 • zero-based render frames • calibrated queue timestamps. Compare runs on a shared time scale. Bars show exclusive work on each lane. Dim bars belong to adjacent frames.</p>
+<nav><label>Route<select id="route"></select></label><label>Run<select id="side"></select></label><label>Compare with<select id="compare"></select></label><button id="prev">−1</button><label>First frame<input type="number" id="start" min="0" value="32"></label><button id="next">+1</button><label>Span<select id="spanF"><option>1</option><option>2</option><option selected>5</option><option>10</option><option>25</option><option>80</option></select></label><label>Page · LOD / x / y / z<input id="page" list="pages" placeholder="L0/128/26/127" size="16"></label><datalist id="pages"></datalist><label>Revision<input id="revision" type="number" min="0"></label><label><input id="links" type="checkbox" checked>Edges</label><label><input id="cp" type="checkbox">Critical only</label><button id="reset">Clear filters</button></nav>
+<input id="seek" type="range" min="0">
+<div class="key"><b>━ Critical path</b><span style="color:#76e3cd">■ CPU</span><span style="color:#84b1ff">■ GPU</span><span style="color:#f58d82">━━ Fence wait</span><span style="color:#c29feb">━━ Ready to start</span><span>Hover for timing · click for predecessors · select a page for its history</span></div>
+<div id="charts"></div><section id="details">Select an operation to inspect its dependency edges.</section>
+<div class="grid" id="tables"></div>
+<details open><summary>How to read these measurements</summary>
+<p>Each bar shows one exclusive interval. The innermost scope owns nested time. Setup includes graph transitions and clears. Gaps between timestamps within an enclosing scope retain the outer label. GPU timestamps include preemption and queue stalls. Direct and compute elapsed times may overlap each other and the CPU.</p>
+<p>The model starts an operation at its latest predecessor finish plus its measured residual. Predecessors include the previous operation on the same thread or queue. Graphics waits on the current compute tick, and compute waits for the signalled graphics frame that used the buffer previously. CPU fence returns depend on the producer and the CPU reaching the wait. The coral spans give the observed CPU waits, and the purple line shows residual time after prerequisites. Delay to the first worker span and the preview join are inferred from the editor loop. The present span measures the CPU call and bookkeeping, without a display scan-out timestamp.</p>
+<p>Slack is the allowable delay to the later of final CPU frame end and final graphics completion, with observed lags fixed. Gold identifies one longest chain, choosing lane order on ties. Other ties have zero slack. The CSV exposes signed clock discrepancies, including negative residuals. The replay clamps these to zero for both baseline and half-cost scenarios. Sensitivity holds queue order and other lags fixed and does not predict contention changes.</p>
+<p>Page filters follow pre-clip GPU indirect arguments, including resident and waiting pages. A match selects work sharing a frame with that page. It does not measure isolated page cost. Vista decisions are optional in time-only traces. The pass CSV ranks full-route exclusive critical work after warmup. Its per-frame means and percentiles include zero for absent operations.</p></details>
+<div id="tip" hidden></div>
+<script src="paths/catalog.js"></script>
+<script>
+const $=id=>document.getElementById(id),keys=['Main','Brush','GPU Sampler','GPU Brush','Compute','Graphics'], cache={},sizes={},ms=n=>(n/1000).toFixed(3);
+const short=n=>n.replace('Render_Voxel_Shells_And_Tiles','Voxel G-buffer').replaceAll('_',' ');
+const routes=[...new Set(Object.values(catalog).map(([s,k])=>k))].sort();
+function options(id,values){$(id).replaceChildren(...values.map(v=>new Option(v,v)))}
+options('route',routes);
+const pending=new Set();
+function selectRoute(){
+ const run=Object.values(catalog).filter(([s,k])=>k===$('route').value).map(([s])=>s);
+ const side=$('side').value,compare=$('compare').value;
+ options('side',run);options('compare',['—',...run]);
+ if(run.includes(side))$('side').value=side;
+ if(run.includes(compare))$('compare').value=compare;
+ else if(run.length>1)$('compare').value=run.find(k=>k!==$('side').value);
+ load()
+}
+function selected(){
+ const sides=new Set([$('side').value,$('compare').value]);
+ return Object.keys(catalog).filter(key=>catalog[key][1]===$('route').value&&sides.has(catalog[key][0]))
+        .sort((a,b)=>Number(catalog[b][0]===$('side').value)-Number(catalog[a][0]===$('side').value));
+}
+function register(key,d){pending.delete(key);if(selected().includes(key))cache[key]=d;show()}
+function load(){
+ const names=selected();
+ for(let key of Object.keys(cache))if(!names.includes(key))delete cache[key];
+ for(let name of names){
+  if(cache[name]||pending.has(name))continue;
+  const s=document.createElement('script');s.src='paths/'+encodeURIComponent(name)+'.js';
+  pending.add(name);s.onload=()=>s.remove();s.onerror=()=>{pending.delete(name);$('details').textContent='Cannot load '+name};document.body.append(s)
+ }
+ show()
+}
+function show(){
+ const entries=selected().filter(k=>cache[k]);
+ $('charts').innerHTML='';$('tables').innerHTML='';if(!entries.length)return;
+ const frames=entries.flatMap(k=>Object.keys(cache[k].samples).map(Number)),lo=Math.min(...frames),hi=Math.max(...frames);
+ const f=Math.max(lo,Math.min(+$('start').value,hi)),last=Math.min(hi,f+(+$('spanF').value)-1);
+ $('seek').min=$('start').min=lo;$('seek').max=$('start').max=hi;$('seek').value=$('start').value=f;
+ $('pages').replaceChildren(...[...new Set(entries.flatMap(k=>Object.keys(cache[k].pages)))].sort().map(k=>new Option(k,k)));
+ const times=entries.map(k=>{const s=Object.entries(cache[k].samples).filter(([i])=>i>=f&&i<=last).map(r=>r[1]);return s.length?[s[0][0],Math.max(...s.flat())]:[0,1]});
+ const width=Math.max(1,...times.map(t=>t[1]-t[0]));
+ entries.forEach((key,i)=>chart(key,f,last,times[i][0],width))
+}
+function chart(key,f,last,base,width){
+ const d=cache[key],a=d.nodes,filter=$('page').value.trim(),rev=$('revision').value;
+ const hist=[],matches=new Map(),active=filter||rev!=='';
+ if(active)for(let [tag,items] of Object.entries(d.pages)){
+  if(filter&&!tag.toLowerCase().includes(filter.toLowerCase()))continue;
+  for(let [lo,hi,r,slot,k,draw,body,offset,buffer] of items){
+   if(lo>last||hi<f||(rev!==''&&+rev!==r))continue;
+   hist.push([tag,lo+'–'+hi,r,slot,k,draw,body,offset>=4294967294?'—':offset,buffer]);
+   for(let i=lo;i<=hi;i++){if(!matches.has(i))matches.set(i,new Set());matches.get(i).add(slot)}
+  }
+ }
+ const plans=[];
+ if(active)for(let [tag,items] of Object.entries(d.decisions)){
+  if(filter&&!tag.toLowerCase().includes(filter.toLowerCase()))continue;
+  for(let row of items){
+   if(row[0]<f||row[0]>last||(rev!==''&&row[9]!==+rev))continue;
+   plans.push([tag,...row]);
+   if(!matches.has(row[0]))matches.set(row[0],new Set())
+  }
+ }
+ const el=document.createElement('section');$('charts').append(el);
+ el.innerHTML='<h2>'+key.replace('-',' · ')+' &nbsp; <small>F'+f+'–'+last+' &nbsp; '+ms(width)+' ms scale &nbsp; <a href="paths/'+key+'.csv">Operations</a> · <a href="paths/'+key+'.passes.csv">Passes</a> · <a href="paths/'+key+'.frames.csv">Frames</a></small></h2><canvas></canvas>';
+ const c=el.querySelector('canvas'),ctx=c.getContext('2d'),W=c.clientWidth,H=253,scale=devicePixelRatio;
+ c.width=W*scale;c.height=H*scale;c.style.height=H+'px';ctx.scale(scale,scale);
+ const x=t=>105+(t-base)*(W-116)/width,y=l=>33+keys.indexOf(l)*36;
+ ctx.font='12px Segoe UI';
+ for(let k of keys){ctx.fillStyle='#bad0df';ctx.fillText(k,0,y(k)+15);ctx.fillStyle='#0c1721';ctx.fillRect(105,y(k),W-116,28)}
+ for(let i=f;i<=last;i++)if(d.samples[i]){
+  let xx=x(d.samples[i][0]);ctx.fillStyle='#426176';ctx.fillRect(xx,23,1,H-23);ctx.fillStyle='#cfdeea';if(last-f<16||i%5===0)ctx.fillText('F'+i+'  +'+(+ms(d.samples[i][0]-base)).toFixed(1),xx,15)
+ }
+ const hit=[],cost={},inScope=n=>n[1]!=='End'&&n[0]>=f&&n[0]<=last&&(!active||matches.has(n[0])&&(!n[2].startsWith('Stage ')||matches.get(n[0]).has(n[7])));
+ ctx.save();ctx.beginPath();ctx.rect(105,20,W-116,H-20);ctx.clip();
+ for(let [i,n] of a.entries()){
+  let [fr,l,name,b,e,p,deps,v,r,g,s,crit]=n;
+  if(!inScope(n)){
+   if(!active&&!$('cp').checked&&l!=='End'&&e>base&&b<base+width){
+    ctx.fillStyle=keys.indexOf(l)<2?'#28514e':'#334969';ctx.fillRect(x(b),y(l)+3,Math.max(1,x(e)-x(b)),17);
+    hit.push([x(b),x(b),x(e),y(l),i])
+   }
+   continue
+  }
+  const add=(what,dur)=>{let item=cost[what]??=[0,0,0];item[0]+=dur;item[1]+=crit?dur:0;item[2]++};
+  if(e>b)add(l+' · '+name,e-b);if(g>0&&crit)add('Residual · '+name,g);
+  if($('cp').checked&&!crit)continue;
+  let xx=x(b),yy=y(l),ww=Math.max(1,x(e)-xx);
+  if($('links').checked)for(let id of deps){
+   const q=a[id],dx=x(q[4]),dy=y(q[1])+11;
+   ctx.strokeStyle=crit&&q[11]?'#ffcd70b0':'#b0cfe545';ctx.beginPath();ctx.moveTo(dx,dy);ctx.lineTo(xx,yy+11);ctx.stroke();ctx.fillStyle=ctx.strokeStyle;ctx.fillRect(xx-2,yy+9,4,4)
+  }
+  if(g>0){ctx.fillStyle='#c29feb';ctx.fillRect(x(r),yy+23,xx-x(r),2)}
+  ctx.fillStyle=keys.indexOf(l)<2?'#63cdb6':'#78a5ef';ctx.fillRect(xx,yy+3,ww,17);
+  if(crit){ctx.fillStyle='#ffc560';ctx.fillRect(x(r),yy,Math.max(1,x(e)-x(r)),3)}
+  if(ww>33){ctx.save();ctx.beginPath();ctx.rect(xx,yy,ww,21);ctx.clip();ctx.fillStyle='#0c1721';ctx.fillText(short(name),xx+3,yy+16);ctx.restore()}
+  hit.push([x(r),xx,xx+ww,yy,i])
+ }
+ for(let [fr,name,v,b,e,id,j] of d.barriers)if(a[j]&&inScope(a[j])){ctx.fillStyle='#f58d82';ctx.fillRect(x(b),y(a[j][1])+26,x(e)-x(b),2)}
+ ctx.restore();
+ function info(i){
+  let [fr,l,n,b,e,p,deps,v,r,g,s,crit,t]=a[i];
+  const lane=p==null?0:a[p][4],ready=Math.max(0,...deps.map(j=>a[j][4]));
+  return '#'+i+'  F'+fr+'  '+l+'  '+n+'  '+(crit?'◆':'')+'\n'+(t?'Thread '+t+'   ':'')+'Value '+v+'\nEarliest '+ms(r)+'    Start '+ms(b)+'    End '+ms(e)+' ms\nDuration '+ms(e-b)+'   Residual '+ms(g)+'    Slack '+(s==null?'—':ms(s))+' ms'+(deps.length&&p!=null?'\nLane delay '+ms(Math.max(0,lane-ready))+'   Dependency '+ms(Math.max(0,ready-lane))+' ms':'')+'\n'+[p,...deps].filter(j=>j!=null).map(j=>(j===p?'Lane':'Requires')+' #'+j+' F'+a[j][0]+' '+a[j][1]+' '+a[j][2]).join('\n')
+ }
+ const tip=$('tip');
+ c.onmousemove=c.onclick=ev=>{
+  let h=hit.findLast(([r,x,e,y])=>ev.offsetY>=y&&ev.offsetY<=y+28&&ev.offsetX>=(ev.offsetY>y+21?r:x)&&ev.offsetX<=e);
+  tip.hidden=!h;if(!h)return;tip.textContent=info(h[4]);tip.style.left=Math.max(0,Math.min(innerWidth-390,ev.clientX+12))+'px';tip.style.top=Math.max(0,Math.min(innerHeight-tip.offsetHeight-10,ev.clientY+12))+'px';
+  if(ev.type==='click')$('details').textContent=key+'\n'+tip.textContent
+ };c.onmouseleave=()=>tip.hidden=true;
+ if(active)el.insertAdjacentHTML('beforeend','<details open><summary>'+hist.length+' matching ranges</summary><div style="max-height:200px;overflow:auto">'+table(['Page','Frames','Rev','Slot','Role','Draw','Body','Offset','Pool'],hist)+'</div></details>');
+ if(active)el.insertAdjacentHTML('beforeend','<details open><summary>'+plans.length+' Vista decisions</summary><div style="max-height:200px;overflow:auto">'+table(['Page','Frame','Queue','Rank','Epoch','Priority','Target','Effective','Grant','Focus','Revision','Owner'],plans)+'</div></details>');
+ if(active&&d.inputs){
+  const selected=d.inputs.filter(r=>r[0]<=last&&r[1]>=f&&(!filter||r[2].startsWith(filter))&&(rev===''||+rev===r[3]||+rev===r[4]));
+  if(selected.length)el.insertAdjacentHTML('beforeend','<details open><summary>Inputs spanning these frames · shared center page</summary><div style="max-height:200px;overflow:auto">'+table(['Input','Draw','Center','Revision','Drawn','Match','Frames','Preview ms','To plan ms','Terrain ms','Center pixel ms'],selected)+'</div></details>')
+ }
+ let lines=Object.entries(cost).sort((a,b)=>b[1][1]-a[1][1]||b[1][0]-a[1][0]).slice(0,12).map(([k,[total,cp,n]])=>[short(k),n,ms(total),ms(cp)]);
+ $('tables').insertAdjacentHTML('beforeend','<section><h2>'+key+' · selected window</h2>'+table(['Selected frames','Count','Total ms','Critical ms'],lines)+'<h2>Exclusive work · from frame '+d.warmup+'</h2>'+table(['Pass','P50 ms','P95 ms','Mean ms','Critical ms/frame'],d.ranking.slice(0,12).map(v=>[short(v.lane+' · '+v.operation),v.p50_ms.toFixed(3),v.p95_ms.toFixed(3),v.mean_ms.toFixed(3),v.critical_ms.toFixed(3)]))+'<h2>Half-cost sensitivity · full measured window</h2>'+table(['Half cost','Elapsed reduction'],Object.entries(d.sim).sort((a,b)=>b[1]-a[1]).slice(0,10).map(([k,v])=>[short(k),v+'%']))+'<small>Observed '+ms(d.issues.observed_us)+' ms · causal replay '+ms(d.issues.causal_replay_us)+' ms · frame gaps '+(d.issues.skipped_interior_frames||0)+' · max negative residual '+(d.issues.max_overlap_us||0)+' µs</small></section>')
+}
+function table(h,r){return '<table><tr><th>'+h.join('</th><th>')+'</th></tr>'+r.map(row=>'<tr><td>'+row.join('</td><td>')+'</td></tr>').join('')+'</table>'}
+$('route').onchange=selectRoute;$('side').onchange=$('compare').onchange=load;for(let k of ['start','spanF','revision','links','cp','page'])$(k).onchange=show;
+$('seek').oninput=()=>{$('start').value=$('seek').value;show()};
+$('prev').onclick=()=>{$('start').value--;show()};$('next').onclick=()=>{$('start').value++;show()};
+$('reset').onclick=()=>{$('revision').value=$('page').value='';$('cp').checked=false;show()};window.onresize=show;selectRoute()
+</script></html>

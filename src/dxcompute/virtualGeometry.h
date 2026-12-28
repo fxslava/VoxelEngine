@@ -3,6 +3,7 @@
 #include "compute/svo/adaptiveResidency.h"
 #include "dxcompute/density.h"
 #include "dxcompute/mesh.h"
+#include "dxcompute/geometryBudget.h"
 #include "dxcompute/geometryTrace.h"
 #include "dxcompute/renderPacket.h"
 #include "dxcompute/residency.h"
@@ -40,7 +41,7 @@ namespace dxcompute {
         using Ops = std::vector<compute::svo::GeometryOperation>;
         static constexpr unsigned Slots = Residency::Slots, Batch = compute::svo::kCameraAdmissionsPerFrame, Refresh = compute::svo::kRefreshesPerFrame, Frames = 2;
         struct Frame {
-            rhi::gpuBuffer commands;
+            rhi::gpuBuffer commands, elapsed;
             // Captured at submission, immutable through this frame's fence.
             struct Binding {
                 Key key;
@@ -93,6 +94,9 @@ namespace dxcompute {
         };
         std::vector<Submitted> submitted_;
         Mesh mesh_;
+        GeometryBudget grants_;
+        Microsoft::WRL::ComPtr<ID3D12QueryHeap> elapsed_;
+        uint64_t frequency_ = 0;
         std::unique_ptr<GeometryTrace> trace_;
         rhi::d3d12CommandList list_;
         rhi::d3d12CommandQueue queue_;

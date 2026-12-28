@@ -110,6 +110,18 @@ void VirtualGeometryManager::initializeResources(rhi::graphicsDevice& dev) {
     meshLimitMB_ = core::graphicsOption("ISOLITH_MESH_MIB", meshMB, minMeshMB, core::kMeshCacheBudgetMaxMB);
     slots = core::graphicsOption("ISOLITH_DENSITY_SLOTS", slots, 512, Slots);
     residency_ = Residency(slots);
+    grants_ = GeometryBudget::options(Batch, Refresh);
+    LOG_INFO("DX12 grants | scratch {} frame {} camera {} refresh {} sculpt {} target {} us",
+             grants_.scratch, grants_.frame, grants_.camera, grants_.refresh, grants_.sculpt, grants_.targetUs);
+    if (grants_.targetUs) {
+        D3D12_QUERY_HEAP_DESC desc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Frames * 2, 0};
+        DX_CHECK(gpu->CreateQueryHeap(&desc,IID_PPV_ARGS(&elapsed_)));
+        DX_CHECK(queue_.getNativeQueue()->GetTimestampFrequency(&frequency_));
+        if (!frequency_) throw std::runtime_error("Missing compute timestamp frequency");
+        for (auto& f : frames_)
+            if (!f.elapsed.create(dev.getAllocator(), 16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST))
+                throw std::runtime_error("Cannot allocate grant feedback");
+    }
     LOG_INFO("DX12 geometry limits | mesh ceiling {} MiB | density {} slots", meshLimitMB_, slots);
     allocate(dev, pool_, slots * 33ull * 33 * 33 * 4, "Density with positive halo");
     if (const char* path = std::getenv("ISOLITH_VG_TRACE"); path && *path)
@@ -122,7 +134,7 @@ void VirtualGeometryManager::initializeResources(rhi::graphicsDevice& dev) {
             throw std::runtime_error("Cannot allocate indirect draw trace");
     }
     configureMesh();
-    mesh_.initialize(gpu, slots, Batch + Refresh, capacity_, dev.integratedProfile());
+    mesh_.initialize(gpu, slots, grants_.scratch, capacity_, dev.integratedProfile());
     LOG_INFO("DX12 geometry | {} density slots ({} bytes) | {} vertices per mesh buffer ({} bytes total)",
              slots, pool_.getSize(), capacity_, Frames * vertices_[0].getSize());
 }
@@ -468,8 +480,9 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
     const auto focus = edits_ && edits_->terrain().previewFocus(tip)
         ? makePageKey(tip.x, tip.y, tip.z, 0) : kInvalidPageKey;
     vgtrace::mark("Residency plan",needed.size());
-    residency_.plan(plan_, needed, Batch, Refresh,
-                    AdaptiveResidency::retainSince(tick_,retain), focus, &visible_, device_->integratedProfile());
+    const auto dirtyLimit = focus == kInvalidPageKey ? grants_.refresh : grants_.sculpt;
+    residency_.plan(plan_, needed, grants_.camera, dirtyLimit,
+                    AdaptiveResidency::retainSince(tick_,retain), focus, &visible_, device_->integratedProfile(), grants_.current);
     if (traceDecisions()) {
         traceVistaPlan(plan_);
         tracePage("vistaPending", {}, unsigned(protected_.size()), pendingRevision_);
@@ -525,7 +538,7 @@ void VirtualGeometryManager::applyOperations(const Ops& ops) {
     residency_.apply(ops, tick_);
     submitted_.clear();
     struct Job { Key key; unsigned slot, priority; uint64_t revision; bool ready, addition, focusFamily = false; };
-    std::array<Job, Batch + Refresh> jobs{};
+    std::array<Job, GeometryBudget::Max> jobs{};
     size_t count = 0;
     for (const auto& op : ops)
         jobs.at(count++) = {op.addKey, op.slot, op.demand.priority, 0, false, true};
@@ -718,10 +731,16 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
     auto& vertices = vertices_[front_];
     list_.transitionBarrier(&vertices,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     if (trace_) trace_->begin(f.trace, front_, queue_.getNativeQueue(), cmd, reuse);
+    if (elapsed_) cmd->EndQuery(elapsed_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * front_);
     source_.record(cmd, batch_, front_, pool_.getNative());
     if (trace_) f.trace.times.mark(cmd, "density");
     mesh_.record(cmd,batch_,survivors_,front_,pool_.getNative(),vertices.getNative(),
                  f.commands.getNative(),vertices_[1-front_].getNative(),reuse,trace_ ? &f.trace.times : nullptr);
+    if (elapsed_) {
+        cmd->EndQuery(elapsed_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * front_ + 1);
+        cmd->ResolveQueryData(elapsed_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * front_, 2, f.elapsed.getNative(), 0);
+    }
+    f.incoming = batch_.size();
     list_.transitionBarrier(&vertices,D3D12_RESOURCE_STATE_COMMON);
     if (trace_) {
         trace_->resolve(f.trace, cmd, mesh_.currentSlices());
@@ -731,7 +750,6 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
     }
     if (trace_ || traceDecisions()) {
         f.bindings.clear();
-        f.incoming = batch_.size();
         for (const auto& job : submitted_) {
             const auto& e=residency_.pages().at(job.key);
             f.bindings.push_back({job.key,job.slot,e.revision,job.refresh});
@@ -802,7 +820,15 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
 
 void VirtualGeometryManager::inspect(unsigned index, uint64_t frame) {
     auto s = mesh_.stats(index);
-    const auto& f = frames_[index];
+    auto& f = frames_[index];
+    if (elapsed_) {
+        const auto* t = static_cast<const uint64_t*>(f.elapsed.mapForRead(16));
+        if (!t) throw std::runtime_error("Grant feedback map failed");
+        if (t[1] >= t[0])
+            grants_.observe((t[1]-t[0])*1.e6/frequency_, unsigned(f.incoming),
+                            s.minimumLod || s.requiredVertices > f.capacity);
+        f.elapsed.unmapAfterRead();
+    }
     const bool invalid = s.overflowPages || s.visibleVertices > s.emittedVertices ||
         s.emittedVertices > f.capacity || s.visiblePages > s.activePages || s.deferredPages > s.activePages ||
         (!s.minimumLod && (s.requiredVertices != s.emittedVertices || s.deferredPages));

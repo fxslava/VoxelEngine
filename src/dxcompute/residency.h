@@ -180,15 +180,21 @@ public:
             out.push_back({key, entry.slot, entry.lastVisible, children[key]});
     }
 
-    // The admission budget never depends on dirty work. A separate bounded
-    // slice of the same mesh dispatch regenerates already-owned slots.
+    // The default preserves independent lanes. A shared frame cap may reserve
+    // slots for dirty pages, leaving at least one grant for camera progress.
     void plan(compute::svo::VirtualGeometryFrame& frame,
               const std::vector<compute::svo::NeededChunk>& needed, unsigned budget,
               unsigned refreshBudget = 8, uint64_t retainSince = UINT64_MAX,
               Key focus = compute::svo::kInvalidPageKey,
-              const std::unordered_set<Key>* selected = nullptr, bool groupFocus = false) {
+              const std::unordered_set<Key>* selected = nullptr, bool groupFocus = false, unsigned frameLimit = UINT_MAX) {
         using namespace compute::svo;
         frame.phase1(needed, *this);
+        if (frameLimit != UINT_MAX) {
+            if (frameLimit < 9) throw std::invalid_argument("Insufficient geometry grants");
+            refreshBudget = (std::min)(refreshBudget, frameLimit - 1);
+            const auto reserved = (std::min)(refreshBudget, unsigned(frame.refreshes().size()));
+            budget = (std::min)(budget, frameLimit - reserved);
+        }
         std::array<bool, Slots> used{};
         for (const auto& [key, entry] : current_) {
             if (entry.slot >= limit_ || used[entry.slot])

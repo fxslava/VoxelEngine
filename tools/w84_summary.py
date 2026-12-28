@@ -65,6 +65,7 @@ def main(root):
     for r in passes:
         table[r['key']][r['lane'],r['operation']]=r
     for a,b in [('Base','Final'),('CineBase','CineFinal'),('Control','Final'),('CineControl','CineFinal'),
+                ('Isolated','Final'),('CineIsolated','CineFinal'),('RepeatBase','Final'),
                 ('Fixed','Final'),('CineFixed','CineFinal'),('RepeatBase','Repeat')]:
         for case in sorted({k['route'] for k in totals}):
             if case=='Height' and a in ('Base','CineBase','Control','CineControl'):

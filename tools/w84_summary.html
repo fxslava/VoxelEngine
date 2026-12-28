@@ -39,7 +39,7 @@ function show(r){
  const options=runs.filter(x=>x.route===r.route&&x.profile===r.profile&&x!==r);
  el('compare').replaceChildren(...options.map(x=>new Option(x.side,key(x))));
  const same=options.filter(x=>x.fixed===r.fixed && x.trace===r.trace && x.capture===r.capture);
- const ref=same.find(x=>x.side.endsWith('Fixed'))||same.find(x=>x.side.endsWith('Control'))||same.find(x=>x.side.endsWith('Base'));
+ const ref=same.find(x=>x.side.endsWith('Isolated'))||same.find(x=>x.side.endsWith('Fixed'))||same.find(x=>x.side==='RepeatBase')||same.find(x=>x.side.endsWith('Control'))||same.find(x=>x.side.endsWith('Base'));
  if(ref)el('compare').value=key(ref);
  el('selected').textContent=r.side+' / '+r.route;
  el('context').innerHTML='Median graphics ring wait <b>'+fmt(r['Graphics ring wait ms_p50'])+' ms</b> · Compute overlap with preceding graphics <b>'+fmt(r.compute_prev_graphics_overlap_ms_p50)+' ms</b> · '+(r.sample_count?'Concurrent 3D clients ≥10% in '+r.concurrent_samples+'/'+r.sample_count+' samples':'No contention samples')+' · <a href="Timeline.html?case='+encodeURIComponent(r.route)+'&run='+encodeURIComponent(r.side)+'&vs='+encodeURIComponent((ref||{}).side||'—')+'">Gantt</a> · <a href="paths/'+key(r)+'.frames.csv">Frame counters</a> · <a href="'+r.side+'/'+r.route+'/run.json">Run settings</a>';

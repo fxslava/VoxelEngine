@@ -1,6 +1,6 @@
 #requires -Version 7.3
 param([Parameter(Mandatory)][string]$Slot,[Parameter(Mandatory)][string]$Session,
-      [Parameter(Mandatory)][ValidateSet('Controls','Experiments','Reference','Review','Final','Repeat','Latency','Room','Untraced')]
+      [Parameter(Mandatory)][ValidateSet('Controls','Experiments','Reference','Review','Final','Repeat','Latency','Room','Untraced','Isolated')]
       [string[]]$Phase)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
@@ -53,6 +53,11 @@ foreach($step in $Phase) {
         Room {
             & $bench @id -Side RefImages -Cases Room -Trace full -Shots
             & $bench @id -Side FinalImages -Cases Room -Trace full -Shots -Options $opt
+        }
+        Isolated {
+            # Fresh controls with external activity sampled on the same executable.
+            & $bench @id -Side Isolated -Cases Flight,Turn,Return,Entrance,CaveFlight,Build
+            & $bench @id -Side CineIsolated -Cases Still,Flight,Turn,Return,Entrance,CaveFlight,Build -Profile Cinematic
         }
         Untraced {
             & $bench @id -Side NoTraceBase -Cases Height -Trace off

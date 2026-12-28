@@ -39,6 +39,9 @@
 
 namespace {
     std::string discoverContentRoot() {
+        // A mapped Development runtime owns its own writable scene and logs.
+        if (const char* map = std::getenv("ISOLITH_ASSET_MAP"); map && *map)
+            return std::filesystem::absolute(map).parent_path().string();
         wchar_t modulePath[MAX_PATH] = {};
         if (GetModuleFileNameW(nullptr, modulePath, MAX_PATH) == 0) {
             return ".";

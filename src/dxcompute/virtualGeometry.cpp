@@ -824,6 +824,7 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
         std::all_of(protected_.begin(),protected_.end(),[&](Key k) {
             return residency_.drawable(k) && !residency_.needsRefresh(k);
         })) f.acknowledge=pendingRevision_;
+    packet.stableCover = reuse && !stats_.gpu.overflowPages && !stats_.gpu.deferredPages;
     packet.commands = &f.commands;
     packet.view = {vertices.getGpuAddress(), capacity_ * vertexBytes_, vertexBytes_};
     packet.ranges.clear();

@@ -89,10 +89,14 @@ public:
         d.normalBias=s.normalBias;
     }
 
-    template<class Draw> void capture(const RenderContext& ctx, rhi::d3d12CommandList& cmd, Draw draw) {
+    template<class Draw> void capture(const RenderContext& ctx, rhi::d3d12CommandList& cmd, bool stableCover, Draw draw) {
         using namespace DirectX;
         if (isGBufferDebugMode(ctx.viewMode)) return;
         begin(ctx,cmd);
+        static const auto reuse=core::graphicsOption("ISOLITH_CAPTURE_REUSE",0,0,3);
+        // No cache hit across skipped render frames, scene resets or new mesh publication.
+        const bool same=stableCover && captured!=UINT64_MAX && captured+1==ctx.absoluteFrameCount;
+        const int priorCascades=captureData.cascadeCount;
         captured=ctx.absoluteFrameCount;
         auto& s=gLightingSettings;
         auto list=cmd.getGraphicsCommandList();
@@ -104,6 +108,7 @@ public:
         gLightingStats.shadowBytes=0;
         if (side) {
             rhi::GraphicsDetail setup(list,"Shadow setup");
+            const bool canReuse=(reuse&1) && same && depth && priorCascades==s.cascades;
             if(!depth) {
                 depth=std::make_unique<rhi::gpuTexture>();
                 if (!depth->createDepthWithViews(ctx.device->getNativeDevice(),ctx.device->getAllocator(),
@@ -114,7 +119,7 @@ public:
             gLightingStats.shadowBytes=depth->getAllocationSize();
             cmd.transitionBarrier(depth.get(),D3D12_RESOURCE_STATE_DEPTH_WRITE);
             auto handle=depth->getDsv();
-            cmd.clearDepthStencil(handle);
+            if(!canReuse) cmd.clearDepthStencil(handle);
             list->OMSetRenderTargets(0,nullptr,FALSE,&handle.cpuHandle);
             cmd.setPipelineState(shadow.Get());
             captureData.shadowMap=depth->getSrv().index;
@@ -138,8 +143,17 @@ public:
                 float z=XMVectorGetZ(eye);
                 float span=std::max(8192.f, radius*1.1f);
                 auto vp=basis*XMMatrixOrthographicOffCenterLH(x-radius,x+radius,y-radius,y+radius,z-span,z+span);
+                const auto prior=captureData.lightVP[i];
                 XMStoreFloat4x4(&captureData.lightVP[i],XMMatrixTranspose(vp));
+                if(canReuse && !std::memcmp(&prior,&captureData.lightVP[i],sizeof(prior))) {
+                    vgtrace::mark("Shadow reuse",i);
+                    continue;
+                }
                 LONG u=(i&1)*n,v=(i>>1)*n;
+                if(canReuse) {
+                    const D3D12_RECT rect{u,v,u+LONG(n),v+LONG(n)};
+                    list->ClearDepthStencilView(handle.cpuHandle,D3D12_CLEAR_FLAG_DEPTH,1.f,0,1,&rect);
+                }
                 cmd.setViewport({float(u),float(v),float(n),float(n),0,1});
                 cmd.setScissorRect({u,v,u+LONG(n),v+LONG(n)});
                 static constexpr const char* labels[] = {"Shadow 0","Shadow 1","Shadow 2","Shadow 3"};
@@ -153,7 +167,7 @@ public:
         }
         stamp(ctx,cmd,1);
         stamp(ctx,cmd,2);
-        transport.capture(ctx,cmd,captureData,draw);
+        transport.capture(ctx,cmd,captureData,same && (reuse&2),draw);
         stamp(ctx,cmd,3);
     }
     void integrate(const RenderContext& ctx, rhi::d3d12CommandList& cmd, LightingData& d) {

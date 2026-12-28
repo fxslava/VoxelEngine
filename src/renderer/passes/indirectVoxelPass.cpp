@@ -481,7 +481,11 @@ namespace renderer {
                 terrainQuery.finish();
                 // Reuse the complete spatial cover, including behind-camera chunks.
                 // No Vista feedback or new residency requests from these draws.
-                lighting->capture(ctx,cmdList,[&](DirectX::XMMATRIX vp, int cascade, const LightingData& capture) {
+                bool stableCover = false;
+#ifdef VOXEL_DX12_ONLY
+                stableCover = voxelManager->stableCover;
+#endif
+                lighting->capture(ctx,cmdList,stableCover,[&](DirectX::XMMATRIX vp, int cascade, const LightingData& capture) {
                     auto draw = [&](DirectX::XMMATRIX transform, uint32_t count,
                                     gpuResource* args, uint32_t first) {
                         if (!count) return;

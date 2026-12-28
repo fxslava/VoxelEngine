@@ -66,6 +66,8 @@ class ProbeTransport {
     std::vector<std::unique_ptr<Ring>> ring;
     std::unique_ptr<Buffer> atlas,cells;
     ProbeScheduler scheduler;
+    bool surfaceReady=false;
+    DirectX::XMFLOAT4 previousVolume{};
     ID3D12PipelineState *voxelize=nullptr,*clear=nullptr,*trace=nullptr,*classify=nullptr;
     ID3D12RootSignature* signature=nullptr;
     static void bind(const RenderContext& ctx,rhi::d3d12CommandList& cmd,const LightingData& d) {
@@ -93,7 +95,9 @@ public:
         trace=pm->getComputePSO("TraceProbes",{path,L"Trace",L"cs_6_2",{}});
     }
     template<class Draw> void capture(const RenderContext& ctx,rhi::d3d12CommandList& cmd,
-                                     LightingData& d,Draw draw) {
+                                     LightingData& d,bool sameCover,Draw draw) {
+        const bool previousReady=surfaceReady;
+        surfaceReady=false;
         auto& f=*ring[ctx.frameIndex];
         auto& s=gLightingSettings;
         auto& stats=gLightingStats;
@@ -134,6 +138,7 @@ public:
             f.oldCells=std::move(cells);
             scheduler.clear();
         }
+        const bool sameGrid=cells!=nullptr;
         if(!cells) {
             cells=std::make_unique<Buffer>();
             cells->create(ctx.device,cellBytes,true);
@@ -195,6 +200,15 @@ public:
             f.jobs.upload(scheduler.updates.data(),stats.updates*sizeof(ProbeUpdate));
         }
         vgtrace::mark("Probe updates", stats.updates);
+        // Probe scheduling and relighting still run. Only the exact, immutable
+        // surface and exterior-column raster can be retained across frames.
+        surfaceReady=true;
+        if(previousReady && sameGrid && sameCover &&
+           !std::memcmp(&previousVolume,&d.volume,sizeof(previousVolume))) {
+            vgtrace::mark("GI reuse",grid);
+            return;
+        }
+        previousVolume=d.volume;
         rhi::GraphicsDetail clearQuery(cmd.getGraphicsCommandList(),"GI Clear");
         d.cells=cells->uav.index;
         cmd.transitionBarrier(&cells->data,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);

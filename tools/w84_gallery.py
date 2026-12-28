@@ -86,14 +86,14 @@ def receipt(path):
     command = meta.get("command", [])
     if not isinstance(command, list):
         return None
-    camera = {}
+    camera = {key:meta.get(key) for key in ("terrainRevision","profile","scene")}
     for flag, n in (("--headless-camera", 3), ("--headless-size", 2), ("--headless-pitch", 1),
                     ("--headless-yaw", 1), ("--headless-pivot", 1), ("--scene", 1)):
         if flag in command:
             index = command.index(flag)+1
             camera[flag] = command[index:index+n]
     env = meta.get("env", {})
-    for key in ("PROFILE", "QUALITY", "TURN_TEST", "PRESET", "VG_ALLOCATOR", "VERTEX_BYTES", "CAMERA_LIGHT", "LOOK", "MESH_MIB", "DENSITY_SLOTS",
+    for key in ("FIXED_REPLAY", "PROFILE", "QUALITY", "TURN_TEST", "PRESET", "VG_ALLOCATOR", "VERTEX_BYTES", "CAMERA_LIGHT", "LOOK", "MESH_MIB", "DENSITY_SLOTS",
                 "GI_GRID", "PROBE_MIB", "BLOOM_DIVISOR", "RENDER_PERCENT", "SHADOW_NEAR_M"):
         camera[key] = env.get("ISOLITH_"+key)
     script = path/"actions.json"
@@ -161,6 +161,23 @@ def compare(root, pair, case):
                    rgbDifferent=mask(diff).histogram()[255], mean=total(diff)/(pixels*3),
                    max=max(hi for _, hi in diff.getextrema()), diff=write(diff),
                    depth=write(visual) if visual else None, **d)
+        sun = [shot.with_suffix(".png.sun.csv") for shot in (a[n], b[n])]
+        if all(path.exists() for path in sun):
+            maps = []
+            for src in sun:
+                with src.open(newline="") as stream:
+                    maps.append({r["cascade"]: r for r in csv.DictReader(stream)})
+            if not maps[0] or maps[0].keys() != maps[1].keys():
+                raise ValueError(f"{sun} mismatched cascades")
+            for idx, ref in maps[0].items():
+                test = maps[1][idx]
+                if ref["side"] != test["side"]:
+                    raise ValueError(f"{sun} mismatched cascade size")
+                key = "cascade" + idx
+                row[key+"Size"] = int(ref["side"])
+                row[key+"A"] = int(ref["covered"])
+                row[key+"B"] = int(test["covered"])
+                row[key+"Equal"] = int(ref == test)
         if prev and prev[1].size == x.size:
             last, ox, oy = prev
             temporal, im = delta_pair(x, y, ox, oy)

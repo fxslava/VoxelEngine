@@ -63,7 +63,8 @@ def run(folder, key, profile, trace, shots, options):
     if trace != 'off':
         env.update(ISOLITH_VG_TRACE=str(folder/'compute.csv'),ISOLITH_VG_TIMELINE=str(folder/'timeline.csv'))
     if trace == 'full':
-        env.update(ISOLITH_PIPELINE_STATS='1',ISOLITH_RESOURCE_TRACE=str(folder/'resources.tsv'),
+        env.update(ISOLITH_MATERIAL_TRACE=str(folder/'materials.csv'),
+                   ISOLITH_PIPELINE_STATS='1',ISOLITH_RESOURCE_TRACE=str(folder/'resources.tsv'),
                    ISOLITH_RASTER_TRACE=str(folder/'lod.csv'),ISOLITH_PAGE_TRACE=str(folder/'events.csv'),
                    ISOLITH_DECISIONS='1',ISOLITH_TRACE_INPUT='1')
     env.update({'ISOLITH_'+k:v for k,v in options})

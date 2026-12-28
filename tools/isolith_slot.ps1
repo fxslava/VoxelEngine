@@ -1,9 +1,9 @@
 #requires -Version 7.3
 [CmdletBinding()]
 param(
-    [Parameter(Position=0,Mandatory)][ValidateSet('status','checkout','acquire','hold','release','cleanup','retire','publish','benchmark')]
+    [Parameter(Position=0,Mandatory)][ValidateSet('status','build','checkout','acquire','hold','release','cleanup','retire','publish','benchmark')]
     [string]$Action,
-    [ValidatePattern('^S0[1-4]$')][string]$Slot,
+    [ValidatePattern('^S0[1-6]$')][string]$Slot,
     [string]$Session, [string]$Branch, [string]$Base='HEAD',
     [string]$Stage, [scriptblock]$Smoke, [scriptblock]$Run,
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_-]*$')][string]$Worker,
@@ -123,7 +123,59 @@ if ($Action -eq 'cleanup') {
     if ($LASTEXITCODE) {throw 'Incomplete inventory'}
     return
 }
-$names=if ($Slot) {$Slot.ToUpperInvariant()} else {'S01','S02','S03','S04'}
+function Update-IsolithRegistry {
+    [void][IO.Directory]::CreateDirectory($Root)
+    $registry=Join-Path $Root 'registry.json'
+    Assert-PlainPath $registry
+    $guard=Join-Path $Root 'registry.lock'
+    Assert-PlainPath $guard
+    for ($i=0;;$i++) {
+        try {$handle=[IO.File]::Open($guard,'OpenOrCreate','ReadWrite','None'); break}
+        catch [IO.IOException] {if ($i -ge 100) {throw}; Start-Sleep -Milliseconds 50}
+    }
+    try {
+        $paths=@(Invoke-ProjectGit worktree list --porcelain | Where-Object { $_ -like 'worktree *' } |
+            ForEach-Object {$_.Substring(9).Replace('/','\')})
+        $rows=foreach ($id in 'S01','S02','S03','S04','S05','S06') {
+            $dir=Join-Path $Root $id
+            $file="$dir.lease.json"
+            Assert-PlainPath $file
+            Assert-PlainPath $dir
+            $trees=@($paths | Where-Object { $_.StartsWith("$dir\",[StringComparison]::OrdinalIgnoreCase) })
+            $entry=if (Test-Path -LiteralPath $file) {Get-Content -Raw -LiteralPath $file | ConvertFrom-Json}
+            $state=if ($entry.state -eq 'active') {'LEASED'}
+                elseif ($entry.state) {$entry.state.ToUpperInvariant()}
+                elseif ($trees.Count -or (Test-Path -LiteralPath $dir)) {'UNMANAGED'} else {'FREE'}
+            [ordered]@{
+                slot=$id; path=$dir; state=$state; repository=$entry.repository
+                owner=$entry.owner; session=$entry.session; branch=$entry.branch; base=$entry.base
+                worktrees=$trees; created=$entry.utc
+                updated=if ($entry) {(Get-Item -LiteralPath $file).LastWriteTimeUtc}
+                build="$dir\integration\out"; evidence=if ($entry.layout -eq 2) {"$dir\reports"} else {$dir}
+                sharedAssets="$($paths[0])\assets"; commonGit=$common
+                gpuOwner=if ($state -eq 'BENCHMARKING') {$entry.session}
+            }
+        }
+        Write-AtomicJson $registry ([ordered]@{updated=[datetime]::UtcNow; slots=$rows
+            worktrees=$paths; adapterLock="$Root\adapter.lock"; gpuOwner=@($rows.gpuOwner | Where-Object {$_})}) $true
+    } finally {$handle.Dispose()}
+}
+function Invoke-LeasePhase([string]$State,[scriptblock]$Body) {
+    $old=$lease.state
+    try {
+        $lease.state=$State
+        Write-AtomicJson $record $lease $true
+        Update-IsolithRegistry
+        & $Body
+    } finally {
+        $lease.state=$old
+        Write-AtomicJson $record $lease $true
+    }
+}
+$common=Invoke-ProjectGit rev-parse --path-format=absolute --git-common-dir
+try {
+
+$names=if ($Slot) {$Slot.ToUpperInvariant()} else {'S01','S02','S03','S04','S05','S06'}
 if ($Action -eq 'status') {
     foreach ($id in $names) {
         $record=Join-Path $Root "$id.lease.json"
@@ -151,7 +203,7 @@ if ($Action -eq 'acquire') {
         Assert-PlainPath $record
         Assert-PlainPath $dir
         if ((Test-Path -LiteralPath $record) -or (Test-Path -LiteralPath $dir)) {continue}
-        $data=[ordered]@{owner=$env:USERNAME;session=$Session;branch=$Branch;base=$baseId;state='active';utc=[datetime]::UtcNow}
+        $data=[ordered]@{layout=2;repository=$common;owner=$env:USERNAME;session=$Session;branch=$Branch;base=$baseId;state='active';utc=[datetime]::UtcNow}
         $guard="$Root\$id.lock"
         try {
             Invoke-Exclusive $guard {
@@ -172,7 +224,7 @@ Assert-PlainPath $record
 Assert-PlainPath $homePath
 Invoke-Exclusive "$Root\$Slot.lock" {
     $lease=Get-Content -LiteralPath $record -Raw | ConvertFrom-Json
-    if ($lease.owner -cne $env:USERNAME -or $lease.session -cne $Session -or $lease.state -notin 'active','held') {
+    if (($lease.repository -and $lease.repository.Replace("\","/") -ne $common.Replace("\","/")) -or $lease.owner -cne $env:USERNAME -or $lease.session -cne $Session -or $lease.state -notin 'active','held') {
         throw 'Unknown or foreign lease'
     }
     switch ($Action) {
@@ -197,6 +249,10 @@ Invoke-Exclusive "$Root\$Slot.lock" {
                 Invoke-ProjectGit -C $target sparse-checkout set --no-cone '/*' '!/assets/'
                 Invoke-ProjectGit -C $target checkout
             } finally { $env:GIT_LFS_SKIP_SMUDGE=$prior }
+        }
+        'build' {
+            if (!$Run) {throw 'Supply a Run script block'}
+            Invoke-Exclusive "$Root\adapter.lock" {Invoke-LeasePhase BUILDING $Run}
         }
         'hold' {
             $lease.state='held'
@@ -225,14 +281,16 @@ Invoke-Exclusive "$Root\$Slot.lock" {
             $tip=Invoke-ProjectGit -C $work rev-parse HEAD
             Invoke-ProjectGit merge-base --is-ancestor $lease.base $tip
             Invoke-ProjectGit merge-base --is-ancestor $tip $lease.branch
-            Invoke-ProjectGit worktree remove -- $work
+            Invoke-LeasePhase RETIRING {Invoke-ProjectGit worktree remove -- $work}
         }
         'benchmark' {
             if (!$Run) {throw 'Supply a Run script block'}
-            Invoke-Exclusive "$Root\adapter.lock" $Run
+            Invoke-Exclusive "$Root\adapter.lock" {Invoke-LeasePhase BENCHMARKING $Run}
         }
         'publish' {Invoke-Exclusive "$Root\adapter.lock" {Publish-Isolith}}
     }
 }
 
 
+
+} finally { Update-IsolithRegistry }

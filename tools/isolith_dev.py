@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 
 
 def git(*args):
@@ -40,7 +41,20 @@ def resolve():
         else:
             oid = blob
             if not path.is_file() or git('-C',str(primary),'hash-object','--path='+name,name).decode().strip()!=blob:
-                raise ValueError(f'Primary asset differs from HEAD: {name} ({blob})')
+                # The primary may be on an unrelated branch. Publish once per Git object.
+                common = Path(git('rev-parse','--path-format=absolute','--git-common-dir').decode().strip())
+                cache = common/'isolith-inputs'/blob
+                cache.mkdir(parents=True,exist_ok=True)
+                path = cache/Path(name).name
+                if not path.exists():
+                    with tempfile.NamedTemporaryFile(dir=cache,delete=False) as tmp:
+                        tmp.write(data)
+                    try:
+                        os.rename(tmp.name,path)
+                    except FileExistsError:
+                        os.unlink(tmp.name)
+                if path.read_bytes()!=data:
+                    raise ValueError(f'Corrupt Git input {blob} for {name}')
         inputs[name] = dict(source=str(path),oid=oid)
     return inputs
 

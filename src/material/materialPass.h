@@ -108,7 +108,10 @@ class MaterialPass {
             atlas.observeResidency(traceMaterial<0>,traceMaterial<1>,traceMaterial<2>);
         auto path=core::getAssetFullPath(L"shaders/w6Feedback.hlsl");
         clear=manager->getComputePSO("W6Clear",{path,L"Clear",L"cs_6_2",{}});
-        gather=manager->getComputePSO("W6Gather",{path,L"Gather",L"cs_6_2",{}});
+        std::vector<rhi::ShaderMacro> feedbackDefines;
+        if(core::graphicsOption("ISOLITH_W6_COALESCE",0,0,1))
+            feedbackDefines.push_back({L"W6_COALESCE",L"1"});
+        gather=manager->getComputePSO("W6Gather",{path,L"Gather",L"cs_6_2",feedbackDefines});
         // Feedback and the hash table keep their shader ABI. Only decoded slots scale.
         allocate("Material pool",pool,atlas.decoded.capacity()*1024,local,psRead,true);
         LOG_INFO("[Materials] Decoded atlas {} KiB", atlas.decoded.capacity());

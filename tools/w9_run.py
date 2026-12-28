@@ -1,0 +1,94 @@
+"""Run from a resolved checkout inside isolith_slot.ps1 benchmark."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import time
+
+from cine_perf import parse_events
+
+def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots=False,
+        capacity=None, backend='dx12', trace=False, tolerance=1.0):
+    out.mkdir(parents=True)
+    env = {k:v for k,v in os.environ.items() if not k.startswith('ISOLITH_')}
+    env.update(APPDATA=str(out/'prefs'), LOCALAPPDATA=str(out/'prefs'),
+               ISOLITH_PRESET='9', ISOLITH_QUALITY='2', ISOLITH_CAMERA_LIGHT='1',
+               ISOLITH_MASK_MODE=str(mode), ISOLITH_MASK_TOLERANCE=str(tolerance),
+               ISOLITH_FIXED_REPLAY='1')
+    (out/'prefs').mkdir()
+    if (runtime/'assets.tsv').exists():
+        env['ISOLITH_ASSET_MAP']=str(runtime/'assets.tsv')
+    if capacity:
+        env['ISOLITH_MASK_CAPACITY']=str(capacity)
+    if trace:
+        env['ISOLITH_MASK_TRACE']=str(out/'masks.csv')
+    cmd=[runtime/'EditorApp.exe','--backend',backend,'--scene',scene,'--no-splash',
+         '--profile-dump',out/'profile.csv','--headless-size',1280,720,'--exit-after-frame',frames,
+         '--headless-camera',*pose[:3],'--headless-pitch',pose[3],'--headless-pivot',pose[4]]
+    if shots:
+        cmd+=['--capture-dir',out]
+    if save:
+        cmd+=['--save-after',max(3,frames-4),'--save-scene',save]
+    if script:
+        (out/'actions.json').write_text(json.dumps(script,indent=2))
+        cmd+=['--terrain-script',out/'actions.json']
+    cmd=list(map(str,cmd))
+    receipt=dict(command=cmd,env={k:v for k,v in env.items() if k.startswith('ISOLITH_')},
+                 exe=hashlib.sha256((runtime/('EditorDx12.exe' if backend=='dx12' else 'EditorCuda.exe')).read_bytes()).hexdigest())
+    print('Running',out,flush=True)
+    start=time.monotonic()
+    with (out/'console.log').open('wb') as stream:
+        rc=subprocess.run(cmd,cwd=runtime,env=env,stdout=stream,stderr=stream).returncode
+    receipt.update(seconds=time.monotonic()-start,exitCode=rc)
+    if (runtime/'logs/engine.log').is_file():
+        shutil.copyfile(runtime/'logs/engine.log',out/'engine.log')
+    log=(out/'engine.log').read_text(encoding='utf-8-sig',errors='replace') if (out/'engine.log').exists() else ''
+    receipt['errors']=[s for s in log.splitlines() if any(err in s.lower() for err in
+                        ('[error]', '[critical]', 'ok=false','failed to open','could not open','device removed'))]
+    receipt['ok']=not rc and 'Frame limit reached' in log and not receipt['errors'] and (
+        backend!='dx12' or 'DX12 Compute |' in log) and (not save or save.exists())
+    if (out/'profile.csv.frames.csv').is_file():
+        receipt['events']=parse_events(out/'profile.csv.frames.csv',min(50,frames//2))
+    (out/'run.json').write_text(json.dumps(receipt,indent=2))
+    print(receipt['ok'],rc,receipt['errors'][:2],receipt.get('events',{}).get('GPU frame'),flush=True)
+    return receipt['ok']
+
+def flight():
+    return [dict(op='teleport',atFrame=start+i,eye=[-250+t*10,215,-290+t*4])
+            for start,order in [(55,range(41)),(118,range(40,-1,-1)),(181,range(41))]
+            for i,t in enumerate(order)]
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('out',type=Path)
+    parser.add_argument('--runtime',type=Path,default=Path('out/dev/src/editor'))
+    parser.add_argument('--scene',default='Mountain')
+    parser.add_argument('--backend',default='dx12')
+    parser.add_argument('--mode',type=int,default=0)
+    parser.add_argument('--frames',type=int,default=90)
+    parser.add_argument('--pose',nargs=5,type=float,default=[-250,215,-290,.8,30])
+    parser.add_argument('--tolerance',type=float,default=1.)
+    parser.add_argument('--capacity',type=int)
+    parser.add_argument('--script',type=Path)
+    for flag in ('trace','shots','flight','roundtrip'):
+        parser.add_argument('--'+flag,action='store_true')
+    a=parser.parse_args()
+    runtime=a.runtime.resolve()
+    ok=True
+    for name in a.scene.split(','):
+        scene='assets/scenes/'+name+'.scene'
+        out=a.out.resolve()/name
+        save=out/'saved.scene' if a.roundtrip else None
+        script=flight() if a.flight else json.loads(a.script.read_text()) if a.script else None
+        passed=run(runtime,out,scene,a.frames,a.pose,a.mode,script,save,a.shots,a.capacity,a.backend,a.trace,a.tolerance)
+        if save and save.exists():
+            passed=run(runtime,out/'reopen',save,a.frames,a.pose,a.mode,shots=a.shots,backend=a.backend) and passed
+        ok=ok and passed
+    return 0 if ok else 1
+
+if __name__=='__main__':
+    raise SystemExit(main())
+

@@ -610,7 +610,7 @@ namespace core {
                 (mask->contains("snapshot") && !mask->at("snapshot").is_boolean())) return false;
             binding.file = mask->at("file").get<std::string>();
             binding.snapshot = mask->value("snapshot",false);
-            if (binding.file.size()>180 || !binding.file.ends_with(".vvm") ||
+            if (binding.file.size()>180 || std::filesystem::path(binding.file).extension()!=".vvm" ||
                 binding.file.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
                     != std::string::npos || (binding.snapshot && binding.file!="masks.vvm")) return false;
             for (const auto& name:mask->at("channelNames")) {

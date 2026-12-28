@@ -105,6 +105,7 @@ add_dependencies(EditorApp EditorDx12 deploy_hlsl_EditorApp)
 
 # Host contracts shared with CUDA. These tests run without any CUDA installation.
 add_executable(NativeVoxelTests
+    tests/suites/test_voxel_masks.cpp
     tests/suites/test_terrain_contract.cpp
     tests/suites/test_terrain_height.cpp
     tests/suites/test_sculpt_path.cpp

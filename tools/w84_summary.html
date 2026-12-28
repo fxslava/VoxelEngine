@@ -42,7 +42,7 @@ function show(r){
  const ref=same.find(x=>x.side.endsWith('Fixed'))||same.find(x=>x.side.endsWith('Control'))||same.find(x=>x.side.endsWith('Base'));
  if(ref)el('compare').value=key(ref);
  el('selected').textContent=r.side+' / '+r.route;
- el('context').innerHTML='Median graphics ring wait <b>'+fmt(r['Graphics ring wait ms_p50'])+' ms</b> · Compute overlap with preceding graphics <b>'+fmt(r.compute_prev_graphics_overlap_ms_p50)+' ms</b> · '+(r.sample_count?'Concurrent 3D clients ≥10% in '+r.concurrent_samples+'/'+r.sample_count+' samples':'No contention samples')+' · <a href="paths/'+key(r)+'.frames.csv">Frame counters</a> · <a href="'+r.side+'/'+r.route+'/run.json">Run settings</a>';
+ el('context').innerHTML='Median graphics ring wait <b>'+fmt(r['Graphics ring wait ms_p50'])+' ms</b> · Compute overlap with preceding graphics <b>'+fmt(r.compute_prev_graphics_overlap_ms_p50)+' ms</b> · '+(r.sample_count?'Concurrent 3D clients ≥10% in '+r.concurrent_samples+'/'+r.sample_count+' samples':'No contention samples')+' · <a href="Timeline.html?case='+encodeURIComponent(r.route)+'&run='+encodeURIComponent(r.side)+'&vs='+encodeURIComponent((ref||{}).side||'—')+'">Gantt</a> · <a href="paths/'+key(r)+'.frames.csv">Frame counters</a> · <a href="'+r.side+'/'+r.route+'/run.json">Run settings</a>';
  render();
 }
 function render(){

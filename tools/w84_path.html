@@ -25,10 +25,13 @@ const short=n=>n.replace('Render_Voxel_Shells_And_Tiles','Voxel G-buffer').repla
 const routes=[...new Set(Object.values(catalog).map(([s,k])=>k))].sort();
 function options(id,values){$(id).replaceChildren(...values.map(v=>new Option(v,v)))}
 options('route',routes);
+const query=new URLSearchParams(location.search);
+const initial=query.get('case')||'Height';
+if(routes.includes(initial))$('route').value=initial;
 const pending=new Set();
 function selectRoute(){
  const run=Object.values(catalog).filter(([s,k])=>k===$('route').value).map(([s])=>s);
- const side=$('side').value,compare=$('compare').value;
+ const side=$('side').value||query.get('run')||'Final',compare=$('compare').value||query.get('vs')||'Fixed';
  options('side',run);options('compare',['—',...run]);
  if(run.includes(side))$('side').value=side;
  if(run.includes(compare))$('compare').value=compare;

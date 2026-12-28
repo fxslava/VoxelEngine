@@ -38,7 +38,7 @@ inline void traceVistaPlan(const VirtualGeometryFrame& plan, unsigned anchorMask
             const auto bits=(c.batch<<32) | (uint64_t(d.priority)<<24) |
                 (d.target<<16) | (d.effective<<8) | (plan.progressException()==c.key ? 2u : 0u) |
                 (c.drawn ? 4u : 0u) | (c.handoff ? 8u : 0u) | (c.guaranteed ? 16u : 0u) | (c.fallback ? 32u : 0u) |
-                (c.focusFamily ? 64u : 0u) | unsigned(rank<count);
+                (c.focusFamily ? 64u : 0u) | (c.siblings ? 128u : 0u) | unsigned(rank<count);
             tracePage(name,k,rank++,bits);
             uint32_t distance;
             std::memcpy(&distance,&c.distSq,sizeof(distance));

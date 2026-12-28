@@ -60,6 +60,27 @@ class FamilyAudit(unittest.TestCase):
         result = inspect(self.root,self.root/'result',self.pages)
         self.assertEqual(result['counts']['invalid_focus_group'],1)
 
+    def test_complementary_face_all_or_none(self):
+        flags = (1 << 32) | 4
+        block = (f'0,vistaRefresh,0,2,3,7,0,{flags|65}\n'
+                 f'0,vistaRefresh,0,2,3,8,1,{flags|65}\n')
+        original = self.events.read_text()
+        self.events.write_text(original.replace('0,decision',block+'0,decision',1))
+        result = inspect(self.root,self.root/'result',self.pages)
+        self.assertFalse(result['problems'])
+        self.assertEqual(result['counts']['complementary_grants'],1)
+        block += f'0,vistaRefresh,0,3,3,7,2,{flags}\n'
+        self.events.write_text(original.replace('0,decision',block+'0,decision',1))
+        result = inspect(self.root,self.root/'result',self.pages)
+        self.assertEqual(result['counts']['invalid_focus_group'],1)
+
+    def test_sibling_grant_boundary(self):
+        flags = (1 << 32) | (255 << 24) | 132
+        block = f'0,vistaRefresh,0,2,2,7,0,{flags|1}\n0,vistaRefresh,0,2,3,7,1,{flags}\n'
+        self.events.write_text(self.events.read_text().replace('0,decision',block+'0,decision',1))
+        result = inspect(self.root,self.root/'result',self.pages)
+        self.assertEqual(result['counts']['split_sibling_grant'],1)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -241,8 +241,12 @@ namespace compute::svo {
     size_t VirtualGeometryFrame::takeRefresh(size_t limit, PageKey focus, uint32_t macroAnchorMask,
                                              const std::unordered_set<PageKey>* selected,
                                              const std::unordered_set<PageKey>* handoff, bool groupFocus) {
-        const auto count = std::min(limit, m_refreshes.size());
-        m_refreshGranted = count;
+        auto count = std::min(limit, m_refreshes.size());
+        constexpr size_t octet = 2 * 2 * 2;
+        // With no active interest or tip (e.g. undo), keep previously drawn
+        // L0 siblings together within the same closed batch. The first
+        // family always fits. No explicit Vista work uses this tie-break.
+        const bool siblings = groupFocus && !m_regional && focus == kInvalidPageKey && limit >= octet;
         const auto drawnKey = [&](PageKey k) {
             const auto l = pageKeyLod(k);
             const auto shift = macroAnchorMask != UINT32_MAX && (macroAnchorMask & (1u<<l)) ? l : 0u;
@@ -255,10 +259,13 @@ namespace compute::svo {
         for (auto& c : m_refreshes) {
             c.drawn=visible(c.key);
             c.handoff=pending(c.key);
+            c.siblings=siblings && c.drawn && !pageKeyLod(c.key);
         }
         const auto before = [&](const auto& a, const auto& b) {
             if (a.drawn != b.drawn) return a.drawn;
             if (a.handoff != b.handoff) return a.handoff;
+            if (a.siblings && b.siblings && parentKeyOf(a.key) != parentKeyOf(b.key))
+                return parentKeyOf(a.key) < parentKeyOf(b.key);
             if (a.distSq != b.distSq) return a.distSq < b.distSq;
             return a.key < b.key;
         };
@@ -273,22 +280,51 @@ namespace compute::svo {
                 m_refreshes.insert(m_refreshes.end(),level.begin(),level.end());
             }
         }
+        if (siblings && count < m_refreshes.size()) {
+            const auto& next = m_refreshes[count];
+            while (count && next.siblings) {
+                const auto& last = m_refreshes[count-1];
+                if (!last.siblings || last.batch != next.batch || last.handoff != next.handoff ||
+                    parentKeyOf(last.key) != parentKeyOf(next.key)) break;
+                --count;
+            }
+        }
+        m_refreshGranted = count;
         const bool explicitWork = count && m_refreshes.front().demand.priority < 255;
         // The DX12 mesher reads the positive corner halo. A single edited
         // sample owner can therefore affect up to eight already selected
         // L0 pages. Keep these P0 consumers together on alternate ticks.
         // Leave every even epoch to FIFO, including the progress grant.
-        if (groupFocus && explicitWork && (m_epoch & 1) && limit >= 8 &&
+        if (groupFocus && explicitWork && (m_epoch & 1) && limit >= octet &&
             focus != kInvalidPageKey && visible(focus) && !pageKeyLod(focus)) {
             const auto touches = [](int owner, int page) {
                 return page == owner || page == owner - 1;
             };
+            const auto eligible = [](const auto& c) {
+                return c.drawn && !c.demand.priority && !pageKeyLod(c.key);
+            };
+            // A brush crossing toward a positive face can modify the next
+            // owner before the center moves. Use spare lanes for the three
+            // complementary face consumers in visitDensityHalo(reverse).
+            // Preserve the complete corner set and never split the extras.
+            const auto positiveFace = [&](PageKey k) {
+                const int dx = pageKeyX(k) - pageKeyX(focus);
+                const int dy = pageKeyY(k) - pageKeyY(focus);
+                const int dz = pageKeyZ(k) - pageKeyZ(focus);
+                return dx >= 0 && dy >= 0 && dz >= 0 && dx + dy + dz == 1;
+            };
+            size_t corners = 0, faces = 0;
             for (auto& c : m_refreshes) {
-                c.focusFamily = c.drawn && !c.demand.priority && !pageKeyLod(c.key) &&
+                c.focusFamily = eligible(c) &&
                     touches(pageKeyX(focus), pageKeyX(c.key)) &&
                     touches(pageKeyY(focus), pageKeyY(c.key)) &&
                     touches(pageKeyZ(focus), pageKeyZ(c.key));
+                corners += c.focusFamily;
+                faces += eligible(c) && positiveFace(c.key);
             }
+            if (corners && faces && corners + faces <= count)
+                for (auto& c : m_refreshes)
+                    if (eligible(c) && positiveFace(c.key)) c.focusFamily = true;
             std::stable_partition(m_refreshes.begin(), m_refreshes.end(),
                                   [](const auto& c) { return c.focusFamily; });
         }

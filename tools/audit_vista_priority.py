@@ -49,7 +49,13 @@ def audit(folder):
                     flag('duplicate_or_rank', lane,k,rank)
                 dist = demands[k]
                 # Positive IEEE distance words preserve numeric order.
-                tie = (dist,z,y,x)
+                parent = ()
+                if packed&128:
+                    counts['sibling_candidates']+=1
+                    if lane!='Refresh' or cuda or p!=255 or l or not packed&4:
+                        flag('invalid_sibling_tie',k)
+                    parent = (z>>1,y>>1,x>>1)
+                tie = (parent,dist,z,y,x)
                 by_key[k] = ((p,-l,not packed&16,*tie) if lane=='Add' else
                              (p,batch,l,not packed&4,not packed&8,*tie))
                 if (k in protected)!=(p==0):

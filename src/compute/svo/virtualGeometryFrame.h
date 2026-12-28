@@ -44,7 +44,7 @@ namespace compute::svo {
         bool refresh = false;
         VistaDemand demand{};
         uint64_t batch = 0;
-        bool drawn = false, handoff = false, fallback = false, focusFamily = false;
+        bool drawn = false, handoff = false, fallback = false, focusFamily = false, siblings = false;
     };
 
     struct EvictionCandidate {

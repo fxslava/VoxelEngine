@@ -24,6 +24,11 @@ def consumers(center):
     return {(0, x-i, y-j, z-k) for i, j, k in product(range(2), repeat=3)}
 
 
+def positive_faces(center):
+    x, y, z = center
+    return {(0,x+1,y,z), (0,x,y+1,z), (0,x,y,z+1)}
+
+
 def inspect(folder, output, pages=None):
     if output.resolve() == folder.resolve():
         raise ValueError('Use a separate analysis directory')
@@ -81,7 +86,7 @@ def inspect(folder, output, pages=None):
             frame[name][key] = int(s), int(v)
     if not any('proof' in r for r in frames.values()):
         raise ValueError('Missing ISOLITH_DECISIONS=1 GPU proofs')
-    family = {k for c in focus.values() for base in consumers(c) for k in lineage(base)}
+    family = {k for c in focus.values() for base in consumers(c) | positive_faces(c) for k in lineage(base)}
     # Include every touched fine page and its neighboring reverse-halo consumers.
     for key in stamps:
         if not key[0]:
@@ -125,7 +130,7 @@ def inspect(folder, output, pages=None):
     center = focus[min(focus)]
     with history.open('w', newline='') as stream, (output/'frames.csv').open('w', newline='') as trace:
         writer = csv.writer(stream)
-        writer.writerow('raster tick lod x y z focus need protected slot last_visible dirty_revision rank priority epoch grant progress focus_grant drawn_before deferred dispatched installed selected_revision gpu_revision covering_lod covering_revision classification body draw offset previous_offset'.split())
+        writer.writerow('raster tick lod x y z focus need protected slot last_visible dirty_revision rank priority epoch grant progress focus_grant drawn_before deferred dispatched installed selected_revision gpu_revision covering_lod covering_revision classification body draw offset previous_offset positive_face sibling_order'.split())
         rows = csv.writer(trace)
         rows.writerow('raster tick terrain untagged lost gained uncovered slots_used slots_capacity mesh_emitted mesh_required mesh_capacity mesh_cut mesh_rejected focus_visible focus_indirect focus_low focus_high mixed_faces hidden_coarse_before_fine older_epoch_coarse same_epoch_inversions'.split())
         for n in range(1, tick):
@@ -133,6 +138,7 @@ def inspect(folder, output, pages=None):
             r = raster.get(n-1, {})
             center = focus.get(n-1, center)
             active = consumers(center)
+            faces = positive_faces(center)
             selected, drawn = f['draw'], f['gpuDraw']
             slots = {k: v[0] for k, v in f['resident'].items()}
             installed = f['installAdd'] | f['installRefresh']
@@ -153,11 +159,25 @@ def inspect(folder, output, pages=None):
             p0_start = {k:start for k,start in p0_start.items() if not p0[k]&1}
             if grants:
                 expected = {k for k,bits in p0.items() if bits&4 and k in active}
+                # Older traces mark only the original corner consumers.
+                # Any promoted complementary faces must fit as a complete set.
+                if grants & faces:
+                    check(not expected, 'face_only_grant', n)
+                    expected |= {k for k,bits in p0.items() if bits&4 and k in faces}
+                    counts['complementary_grants'] += len(grants & faces)
                 check(grants != expected or not n%2 or len(grants)>8, 'invalid_focus_group', n)
                 check(any(not p0[k]&1 for k in grants & p0.keys()), 'ungranted_focus', n)
                 counts['group_epochs'] += 1
                 counts['group_members'] += len(grants)
                 counts['partial_groups'] += int(0 < len(grants & dispatched.keys()) < len(grants))
+            siblings = defaultdict(set)
+            for k,(_,bits) in f['vistaRefresh'].items():
+                if bits&128:
+                    check(k[0] or not bits&4 or (bits>>24 & 255) != 255 or p0, 'invalid_sibling_tie', n, k)
+                    siblings[(bits>>32, bits&8, *(v>>1 for v in k[1:]))].add(bits&1)
+            for parent, grants_in_group in siblings.items():
+                check(len(grants_in_group)>1, 'split_sibling_grant', n, parent)
+                counts['sibling_groups'] += int(1 in grants_in_group)
             if capacity is None:
                 counts['mesh_usage_unavailable'] += 1
             else:
@@ -211,7 +231,8 @@ def inspect(folder, output, pages=None):
                                  dispatched.get(k, ('',''))[1],installed.get(k, ('',''))[1],
                                  selected.get(k, ('',''))[1],drawn.get(k, ('',''))[1],
                                  covering[0] if covering else '',selected.get(covering, ('',''))[1],kind,
-                                 *[page.get(a,'') for a in ('body','draw','offset','previous_offset')]])
+                                 *[page.get(a,'') for a in ('body','draw','offset','previous_offset')],
+                                 int(k in faces), (bits >> 7)&1])
             missing = int(r['lost']) if r and r['sameView']=='1' else None
             if missing and missing > 0:
                 after = raster.get(n, {})

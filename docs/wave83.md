@@ -10,7 +10,7 @@ Use **LaunchCanyon.cmd** or **LaunchMountainCaves.cmd** inside the corresponding
 
 The reference is the Wave 8.2.1 handoff f8accb4f6556557d7ac90b39bc62542e7388b01c. Its only change over verified 54a3777d60d19a26cd8cea6002579dab3da16167 is documentation. The same verified editor was replayed from a slot-local copy. The package receipt records the editor source commit. The publication manifest identifies the later review checkpoint. Packaging checks that sources, assets and build configuration did not change in between.
 
-See [the dispatch audit and diagrams](w83-batching.md), [placement models and queue lifetimes](w83-allocator.md) and [the vertex field audit](w83-vertices.md) in the checkout or Reports folder. Relative source links in those audits are for the checkout.
+See [the findings and limitations](w83-results.md), [the dispatch audit and diagrams](w83-batching.md), [placement models and queue lifetimes](w83-allocator.md) and [the vertex field audit](w83-vertices.md) in the checkout or Reports folder. Relative source links in those audits are for the checkout.
 
 | Process option after ISOLITH_ | Default | Scope |
 |---|---:|---|

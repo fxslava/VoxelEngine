@@ -21,7 +21,7 @@ def package(source,stage):
         check(sha(shader)==sha(source/'shaders'/shader.name),shader.name)
     pinned=read(repo/'tools/distribution-assets.json')
     write(stage/'Reports/provenance.json',dict(revision=revision,tested=receipt))
-    for doc in ('wave83','w83-allocator','w83-batching','w83-vertices'):
+    for doc in ('wave83','w83-allocator','w83-batching','w83-vertices','w83-results'):
         copy(repo/'docs'/(doc+'.md'),stage/'Reports'/(doc+'.md'))
     for scene in ('Canyon','MountainCaves'):
         for name,digest in pinned.items():
@@ -57,8 +57,9 @@ def package(source,stage):
                     '  powershell.exe -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath '+
                     "'"+basename+".zip' -DestinationPath '"+basename+"' -ErrorAction Stop"+'" || exit /b 1',
                     ')', 'call "'+basename+'\\'+preset+'.cmd" %*'])
-            archive.write(repo/'docs/wave83.md','wave83.md')
-            hashes['wave83.md']=sha(repo/'docs/wave83.md')
+            for doc in sorted((stage/'Reports').glob('*.md')):
+                archive.write(doc,doc.name)
+                hashes[doc.name]=sha(doc)
         write(stage/'Reports'/(scene+'.json'),hashes)
 
 

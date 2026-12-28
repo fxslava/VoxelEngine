@@ -22,7 +22,7 @@ $prepared=(Resolve-Path -LiteralPath $Stage).Path
         $env:APPDATA=$env:LOCALAPPDATA="$extraction\smoke-profile"
         $process=Start-Process -FilePath $env:ComSpec -WorkingDirectory $extraction -WindowStyle Hidden -PassThru -Wait -ArgumentList @(
             '/d','/c','Evaluate.cmd','--no-splash','--headless-size','1280','720','--exit-after-frame','35',
-            '--profile-dump','smoke.csv')
+            '--profile-dump',"$extraction\smoke.csv")
         if ($process.ExitCode) {throw "$zipName editor failed with code $($process.ExitCode)"}
         $log=Get-Content -LiteralPath "$extraction/logs/engine.log" -Raw
         foreach ($marker in 'DX12 Compute |','DX12 terrain stride 24 bytes','Frame limit reached','1280x720',

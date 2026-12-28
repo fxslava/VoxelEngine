@@ -1,6 +1,7 @@
 #include "editor/input/editorShortcuts.h"
 #include "editor/sculptPalette.h"
 #include "editor/input/cameraPreference.h"
+#include "editor/input/graphicsPreference.h"
 #include "editor/input/cinematicPresets.h"
 #include "scene/lightingJson.h"
 #include <gtest/gtest.h>
@@ -43,6 +44,23 @@ protected:
         palette.handleCommands(keys);
     }
 };
+
+TEST_F(Shortcuts, GraphicsVSyncPreferenceSurvivesToggleAndPreservesOtherFields) {
+    EXPECT_FALSE(loadVsync(file).has_value());
+    std::ofstream(file) << R"({"other":42})";
+    ASSERT_TRUE(saveVsync(file,true));
+    EXPECT_EQ(loadVsync(file),true);
+    ASSERT_TRUE(saveVsync(file,false));
+    EXPECT_EQ(loadVsync(file),false);
+    std::ifstream saved(file);
+    std::string text;
+    std::getline(saved,text);
+    EXPECT_NE(text.find(R"("other":42)"),std::string::npos);
+    saved.close();
+    std::ofstream(file) << R"({"vsync":true,"vsync":false})";
+    EXPECT_FALSE(loadVsync(file).has_value());
+    EXPECT_FALSE(saveVsync(file,true));
+}
 
 TEST_F(Shortcuts, CameraLightRemapsAndRespectsCapture) {
     EXPECT_STREQ(keys.labelFor(A::ToggleCameraLight), "L");

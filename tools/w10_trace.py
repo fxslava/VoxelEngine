@@ -1,6 +1,6 @@
 """Audit Wave 10 GPU readbacks and produce a self-contained interactive report.
 
-python -B tools/w10_trace.py grass.csv --mode grass --output analysis \
+python -B tools/w10_trace.py grass.csv --mode grass --blades 24 8 3 --output analysis \
     --profile profile.csv.frames.csv --baseline off/profile.csv.frames.csv
 """
 import argparse
@@ -12,7 +12,9 @@ import statistics as stats
 
 
 SLOTS = [64, 160, 384]
-VERTICES = [18, 9, 3]
+DEFAULT_BLADES = (24, 8, 3)
+MAX_BLADES = (30, 10, 3)
+VERTICES_PER_BLADE = (15, 9, 3)
 REQUIRED = ['frame', *(f's{i}' for i in range(32)), 'draw0', 'draw1', 'draw2']
 
 
@@ -57,7 +59,19 @@ def load(path):
     return rows
 
 
-def audit(rows, mode):
+def layout(blades):
+    if len(blades) != 3 or any(not 1 <= b <= cap for b, cap in zip(blades, MAX_BLADES)):
+        raise ValueError(f'Expected positive per-LOD blade counts up to {MAX_BLADES}')
+    vertices = [b*v for b,v in zip(blades, VERTICES_PER_BLADE)]
+    capacity = [slots*256*v for slots,v in zip(SLOTS, vertices)]
+    return dict(slots=SLOTS, blades_per_patch=blades, vertices_per_blade=VERTICES_PER_BLADE,
+                vertices_per_patch=vertices, vertex_capacity=capacity,
+                vertex_base=[0, capacity[0], capacity[0]+capacity[1]],
+                geometry_bytes=16*sum(capacity))
+
+
+def audit(rows, mode, blades=DEFAULT_BLADES):
+    vertices = layout(blades)['vertices_per_patch']
     roots = mode in ('points', 'lines')
     issues = []
     previous = None
@@ -86,7 +100,7 @@ def audit(rows, mode):
             check(drawn == [s[22]+s[23], 0, 0], 'Root debug compaction')
         else:
             check(sum(drawn) == s[23], 'Geometry-backed compaction')
-        for lod, (cap, verts) in enumerate(zip(SLOTS, VERTICES)):
+        for lod, (cap, verts) in enumerate(zip(SLOTS, vertices)):
             resident = row.get(f'resident{lod}', cap)
             check(s[16+lod] <= resident <= cap, f'LOD {lod} generation or residency overflow')
             check(s[19+lod] == s[16+lod]*256*verts, f'LOD {lod} generated vertex mismatch')
@@ -97,15 +111,21 @@ def audit(rows, mode):
     return issues, gaps
 
 
-def summarize(rows, mode):
-    issues, gaps = audit(rows, mode)
+def summarize(rows, mode, blades=DEFAULT_BLADES):
+    issues, gaps = audit(rows, mode, blades)
+    patch = layout(blades)
     counters = {field: describe(r[field] for r in rows) for field in rows[0] if field != 'frame'}
     visible = counters['s22']['total'] + counters['s23']['total']
     total = sum(counters[f'draw{i}']['total'] for i in range(3))
     # Logical sizes exclude allocation padding, readback, HiZ and staging.
-    sizes = dict(instances=48*262144, geometry_by_lod=[s*256*v*16 for s,v in zip(SLOTS,VERTICES)],
+    sizes = dict(instances=48*262144, geometry_by_lod=[v*16 for v in patch['vertex_capacity']],
                  refs=3*262144*4, bits=3*8192*4, feedback=1024*16, chunks=1024*32)
-    return dict(mode=mode, records=len(rows), first=rows[0]['frame'], last=rows[-1]['frame'],
+    workload = dict(generated_bytes=describe(sum(r[f's{19+i}'] for i in range(3))*16 for r in rows))
+    if mode not in ('points','lines'):
+        workload['drawn_blades'] = describe(sum(r[f'draw{i}']*b for i,b in enumerate(blades)) for r in rows)
+        workload['drawn_vertices'] = describe(sum(r[f'draw{i}']*v for i,v in enumerate(patch['vertices_per_patch']))
+                                              for r in rows)
+    return dict(mode=mode, patch=patch, workload=workload, records=len(rows), first=rows[0]['frame'], last=rows[-1]['frame'],
                 gaps=gaps, violations=issues, counters=counters, logical_bytes=sizes,
                 drawn_instances=total, visible_requests=visible,
                 geometry_miss_ratio=counters['s22']['total']/visible if visible else None,
@@ -125,6 +145,9 @@ th,td{padding:4px} td:first-child,th:first-child{text-align:left} pre{white-spac
 </style>
 <header><h1>ISOLITH <small> / Distribution trace</small></h1><b id="mode"></b></header>
 <p id="status"></p><pre id="errors"></pre>
+<article><header><strong>Patch geometry budget</strong><b id="budget"></b></header>
+<table><thead><tr><th>LOD</th><th>Slots</th><th>Blades / patch</th><th>Vertices / patch</th>
+<th>First vertex</th><th>MiB</th></tr></thead><tbody id="lod"></tbody></table></article>
 <section><strong id="frame"></strong><input type="range" min="0" value="0" id="slider" aria-label="Frame"></section>
 <div id="charts"></div><div id="timing"></div>
 <script>
@@ -134,6 +157,11 @@ $('status').textContent=rows.length+' readbacks • '+report.gaps+' missing fram
  ' counter violations • '+(report.geometry_miss_ratio==null?'No visible requests':
  (100*report.geometry_miss_ratio).toFixed(2)+'% visible requests missing geometry');
 $('errors').textContent=report.violations.slice(0,12).map(v=>'Frame '+v.frame+' — '+v.reason).join('\n');
+const p=report.patch;
+$('budget').textContent=(p.geometry_bytes/1048576).toFixed(2)+' MiB';
+$('lod').innerHTML=p.slots.map((n,i)=>'<tr><td>'+i+'</td><td>'+n+'</td><td>'+p.blades_per_patch[i]+
+ '</td><td>'+p.vertices_per_patch[i]+'</td><td>'+p.vertex_base[i].toLocaleString()+'</td><td>'+
+ (report.logical_bytes.geometry_by_lod[i]/1048576).toFixed(2)+'</td></tr>').join('');
 const colors=['#68e8c1','#ffbc71','#9babff','#f88b98'], redraw=[];
 $('slider').max=rows.length-1;
 function select(){let i=Number($('slider').value);$('frame').textContent='Frame '+rows[i].frame;
@@ -158,8 +186,9 @@ function plot(title,fields){
 }
 plot('Root sampling',{s4:'Projected',s5:'Matched',s6:'Mask reads',s7:'Live'});
 plot('Rejected instances',{s9:'Distance',s10:'Frustum',s11:'Occlusion',s12:'Thinning'});
-plot('Indirect draws',{draw0:'LOD 0',draw1:'LOD 1',draw2:'LOD 2'});
+plot('Indirect instance counts',{draw0:'LOD 0',draw1:'LOD 1',draw2:'LOD 2'});
 plot('Geometry demand',{s23:'Ready',s22:'Missing'});
+plot('Generated vertices',{s19:'LOD 0',s20:'LOD 1',s21:'LOD 2'});
 plot('New geometry chunks',{s16:'LOD 0',s17:'LOD 1',s18:'LOD 2'});
 for(const key of ['resident','evicted','denied'])plot('Chunks '+key,{[key+0]:'LOD 0',[key+1]:'LOD 1',[key+2]:'LOD 2'});
 $('slider').oninput=select;select();
@@ -177,13 +206,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('trace',type=Path)
     parser.add_argument('--mode',choices=('grass','points','lines','lod','residency'),default='grass')
+    parser.add_argument('--blades',nargs=3,type=int,default=DEFAULT_BLADES,metavar=('NEAR','MID','FAR'),
+                        help='blades per patch, default 24 8 3 and maximum 30 10 3')
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--profile',type=Path,help='profile.csv.frames.csv from the same run')
     parser.add_argument('--baseline',type=Path,help='matched controls with distributions off')
     parser.add_argument('--require-draw',action='store_true')
     args = parser.parse_args()
+    try:
+        layout(args.blades)
+    except ValueError as exc:
+        parser.error(str(exc))
     rows = load(args.trace)
-    summary = summarize(rows,args.mode)
+    summary = summarize(rows,args.mode,args.blades)
     if args.require_draw and not summary['drawn_instances']:
         summary['violations'].append(dict(frame=rows[-1]['frame'],reason='No indirect instances drawn'))
     if args.profile:

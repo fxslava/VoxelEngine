@@ -64,6 +64,18 @@ set "TEMP=%CD%\private"
 if not exist private mkdir private
 EditorApp.exe --backend dx12 --scene assets/scenes/{scene}.scene %*
 """)
+        for name,enabled in (('Wave84',True),('Control',False)):
+            settings = dict(PROFILE='integrated',VG_ALLOCATOR=2,MESH_MIB=512,VERTEX_BYTES=24,
+                            CULL=7,PROBE_LOOKUP=1,CAPTURE_REUSE=3,NEAR_FIRST=1,
+                            W6_COALESCE=1,W6_FILTER=1)
+            if not enabled:
+                for option in ('CULL','PROBE_LOOKUP','CAPTURE_REUSE','NEAR_FIRST','W6_COALESCE','W6_FILTER'):
+                    settings[option]=0
+            if scene=='MountainCaves':
+                settings['CAMERA_LIGHT']=1
+            switches=''.join(f'set "ISOLITH_{k}={v}"\n' for k,v in settings.items())
+            (runtime/f'{name}{scene}.cmd').write_text(
+                '@echo off\nsetlocal\n'+switches+f'"%~dp0Launch{scene}.cmd" %*\n')
     print(len(inputs),'verified inputs',len(set(i['oid'] for i in inputs.values())),'distinct objects',runtime)
 
 

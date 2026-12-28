@@ -11,6 +11,10 @@ if ($Sources) {
         "-DFETCHCONTENT_SOURCE_DIR_$($_.Name.Replace('-src','').ToUpper())=$($_.FullName)"
     }
 }
+if (!$Icon -and !(Test-Path out/dev/build.ninja) -and (Test-Path out/dev/src/editor/inputs.json)) {
+    $inputs=Get-Content out/dev/src/editor/inputs.json -Raw | ConvertFrom-Json
+    $Icon=$inputs.assets.'assets/branding/ISOLITH.ico'.source
+}
 if ($Icon) {$opts+="-DISOLITH_ICON=$Icon"}
 if ($opts -or !(Test-Path out/dev/build.ninja)) {
     cmake -S . -B out/dev -G Ninja -DCMAKE_BUILD_TYPE=Release -DVOXEL_ENABLE_CUDA=OFF @opts

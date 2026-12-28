@@ -68,7 +68,7 @@ def package(runtime, migration, stage):
                 lines=['@echo off','setlocal','cd /d "%~dp0" || exit /b 1',
                        'for /f "tokens=1 delims==" %%v in (\'set ISOLITH_ 2^>nul\') do set "%%v="',
                        'set "ISOLITH_PRESET=9"','set "ISOLITH_QUALITY=2"','set "ISOLITH_MASK_MODE=2"',
-                       'set "ISOLITH_CAMERA_LIGHT=1"']
+                       'set "ISOLITH_CAMERA_LIGHT=1"','set "ISOLITH_VSYNC=0"']
                 if level==3:
                     doc=read(sources[target])
                     doc['voxelMasks']['file']='Mountain.L3.vvm'

@@ -90,9 +90,11 @@ namespace renderer {
         globalRootSignature = globalRS;
         std::wstring path = core::getAssetFullPath(L"shaders/lighting.hlsl");
 
+        std::vector<rhi::ShaderMacro> defines;
+        if(probeLookup()) defines.push_back({L"PROBE_LOOKUP",L"1"});
         pso = pManager->getGraphicsPSO("LightingPSO",
             { path, L"VSMain", L"vs_6_2", {} },
-            { path, L"PSMain", L"ps_6_2", {} },
+            { path, L"PSMain", L"ps_6_2", defines },
             {},
             { DXGI_FORMAT_R16G16B16A16_FLOAT },
             DXGI_FORMAT_UNKNOWN,

@@ -11,14 +11,23 @@ void Count(uint3 group:SV_GroupID,uint i:SV_GroupIndex) {
     uint slot=RawBuffers[pages].Load(offset+12);
     if(i==0) accepted=0;
     GroupMemoryBarrierWithGroupSync();
+    bool published=false;
     if(slot) {
         uint3 m=RawBuffers[pages].Load3(offset+16);
         if(m[i>>5]&(1u<<(i&31))) {
             uint2 info=RawBuffers[atlas].Load2(((slot-1)*64+i)*256+208);
-            if(info.x==m.z && info.y!=0) InterlockedAdd(accepted,1);
+            published=info.x==m.z && info.y!=0;
+            if(published) InterlockedAdd(accepted,1);
         }
     }
     GroupMemoryBarrierWithGroupSync();
+#ifdef PROBE_LOOKUP
+    // Fold publication, generation and validity checks into the classification
+    // already performed once per probe. Preserve signed tags on wrapped pages.
+    uint4 record=0;
+    if(published) record=uint4(RawBuffers[pages].Load3(offset),((slot-1)*64+i)*256+1);
+    RWRawBuffers[vbIdx].Store4(8192+(group.x*64+i)*16,record);
+#endif
     if(i==0) RWRawBuffers[vbIdx].Store(group.x*4,slot?accepted+((64-accepted)<<16):0);
 }
 

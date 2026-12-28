@@ -3,10 +3,16 @@
 #include "renderer/probeScheduler.h"
 #include "renderer/passes/renderContext.h"
 #include "core/lightingSettings.h"
+#include "core/graphicsOptions.h"
 
 namespace renderer {
 // GPU jobs consume an immutable frame-local address table. The atlas and
 // capture volume never leave the graphics queue. No CUDA ownership transfer.
+inline bool probeLookup() {
+    static const bool enabled=core::graphicsOption("ISOLITH_PROBE_LOOKUP",0,0,1)!=0;
+    return enabled;
+}
+
 class ProbeTransport {
     using U=uint32_t;
     static constexpr U stride=256;
@@ -81,7 +87,9 @@ public:
                                    layout,{},DXGI_FORMAT_UNKNOWN,state);
         clear=pm->getComputePSO("ClearSurfaces",{path,L"Clear",L"cs_6_2",{}});
         path=core::getAssetFullPath(L"shaders/probeTrace.hlsl");
-        classify=pm->getComputePSO("CountProbes",{path,L"Count",L"cs_6_2",{}});
+        std::vector<rhi::ShaderMacro> defines;
+        if(probeLookup()) defines.push_back({L"PROBE_LOOKUP",L"1"});
+        classify=pm->getComputePSO("CountProbes",{path,L"Count",L"cs_6_2",defines});
         trace=pm->getComputePSO("TraceProbes",{path,L"Trace",L"cs_6_2",{}});
     }
     template<class Draw> void capture(const RenderContext& ctx,rhi::d3d12CommandList& cmd,
@@ -141,7 +149,7 @@ public:
             f.table.data.setName("Probe table");
             f.jobs.create(ctx.device,2048*sizeof(ProbeUpdate),false);
             f.jobs.data.setName("Probe jobs");
-            f.counts.create(ctx.device,2048*4,true);
+            f.counts.create(ctx.device,2048*4+(probeLookup()?2048*64*16:0),true);
             f.counts.data.setName("Probe classification");
             if(!f.readback.create(ctx.device->getAllocator(),2048*4,D3D12_HEAP_TYPE_READBACK,
                                   D3D12_RESOURCE_STATE_COPY_DEST))
@@ -242,6 +250,10 @@ public:
         cmd.dispatch(2048,1,1);
         cmd.transitionBarrier(&f.counts.data,D3D12_RESOURCE_STATE_COPY_SOURCE);
         cmd.getGraphicsCommandList()->CopyBufferRegion(f.readback.getNative(),0,f.counts.data.getNative(),0,2048*4);
+        if(probeLookup()) {
+            cmd.transitionBarrier(&f.counts.data,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            d.pages=f.counts.srv.index;
+        }
         f.counted=true;
     }
 };

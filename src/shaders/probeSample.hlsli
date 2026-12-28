@@ -27,17 +27,25 @@ bool findProbe(int3 cell,uint lod,out uint address,out uint generation) {
     int3 page=cell>>2;
     uint3 w=asuint(page)&7;
     uint offset=(w.x+8*w.y+64*w.z+512*lod)*32;
+#ifndef PROBE_LOOKUP
     uint4 record=RawBuffers[pages].Load4(offset);
+#endif
     uint3 u=asuint(cell)&3;
     uint id=u.x+4*u.y+16*u.z;
     address=0;
     generation=0;
+#ifdef PROBE_LOOKUP
+    uint4 entry=RawBuffers[pages].Load4(8192+offset*32+id*16);
+    address=entry.w-1;
+    return entry.w!=0 && all(entry.xyz==asuint(page));
+#else
     if(record.w==0 || any(record.xyz!=asuint(page)))return false;
     uint3 data=RawBuffers[pages].Load3(offset+16);
     if(!(data[id>>5]&(1u<<(id&31))))return false;
     generation=data.z;
     address=((record.w-1)*64+id)*256;
     return true;
+#endif
 }
 float4 irradiance(uint address,float3 n) {
     float4 x=asfloat(RawBuffers[atlas].Load4(address+(n.x>=0?0:16)));
@@ -86,8 +94,10 @@ IndirectSample gatherLight(float3 p,float3 normal,float3 geo) {
             int3 idx=int3(i&1,(i>>1)&1,i>>2);
             uint address,generation;
             if(!findProbe(int3(floor(grid))+idx,lod,address,generation))continue;
+#ifndef PROBE_LOOKUP
             uint4 state=RawBuffers[atlas].Load4(address+208);
             if(state.x!=generation || !state.y)continue;
+#endif
             float3 q=asfloat(RawBuffers[atlas].Load3(address+192));
             float3 v=q-samplePos;
             float distance=max(length(v),1e-4);
@@ -98,12 +108,21 @@ IndirectSample gatherLight(float3 p,float3 normal,float3 geo) {
             valid+=weight;
             if(alignment<-.18) continue;
             float sight=visibilityWeight(address,-dir,distance,step);
+#ifdef PROBE_LOOKUP
+            [branch] if(sight<.01) continue;
+            if(blocked(samplePos,q)) continue;
+#else
             if(sight<.01 || blocked(samplePos,q)) continue;
+#endif
             weight*=sight*smoothstep(-.18,.52,alignment);
             flux+=weight*irradiance(address,normal);
             sum+=weight;
             vis+=weight*sight;
+#ifdef PROBE_LOOKUP
+            if(lightingView==12) age+=weight*(lightingFrame-RawBuffers[atlas].Load(address+216));
+#else
             age+=weight*(lightingFrame-state.z);
+#endif
             if(lightingView==7) {
                 float3 eyeRay=normalize(cameraPos.xyz-p);
                 float r=length(cross(q-p,eyeRay))/step;

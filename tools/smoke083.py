@@ -40,14 +40,18 @@ def verify(package, scene, preset):
     markers = ['DX12 Compute |','profile=integrated','1280x720',scene+'.scene','[CSM] receiver plane=true',
                'DX12 grants | scratch 32 frame 32 camera 24 refresh 8 sculpt 8 target 0 us',
                f'DX12 terrain stride {stride} bytes | equal detail true | allocator {allocator} | headroom 0/8',
-               f'Frame limit reached ({frames})','DX12 editor finished with status 0']
+               'DX12 editor finished with status 0']
+    # The editor drains outstanding terrain commits before honoring the frame limit.
+    finished = re.search(r'Frame limit reached \((\d+)\)',log)
+    check(finished and int(finished[1])>=frames, ('Premature shutdown',folder))
+    actual = int(finished[1])
     if scene=='MountainCaves':
         markers += ['generation 288 ','Mountain.w6f','[Materials] Decoded atlas 65536 KiB']
     for marker in markers:
         check(marker in log, (folder,marker))
     draws = re.findall(r'GPU (\d+) \| pages \d+ vertices \d+ drawn ([1-9]\d*) in [1-9]\d* draws overflow 0',log)
-    check(draws and int(draws[-1][0])>=frames-5, ('Missing terrain draw',folder))
-    summary = dict(preset=preset, launcher=launcher, frames=frames, stride=stride, allocator=allocator,
+    check(draws and int(draws[-1][0])>=actual-5, ('Missing terrain draw',folder))
+    summary = dict(preset=preset, launcher=launcher, requested=frames, frames=actual, stride=stride, allocator=allocator,
                    drawnVertices=int(draws[-1][1]), logSHA256=sha(folder/'engine.log'))
     if sculpt:
         previews = re.findall(r'\[SculptPreview\] mode=height revision=(\d+).*? fine=[1-9]\d*',log)

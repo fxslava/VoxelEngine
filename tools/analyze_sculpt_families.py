@@ -121,15 +121,18 @@ def inspect(folder, output, pages=None):
             installed = f['installAdd'] | f['installRefresh']
             dispatched = f['dispatchAdd'] | f['dispatchRefresh']
             queue = f['vistaRefresh'] | f['vistaAdd']
-            cut, emitted, required, rejected, capacity = f['mesh']
+            cut, emitted, required, rejected, capacity = f.get('mesh', (None,)*5)
             check(len(set(slots.values())) != len(slots) or len(slots) > f['slots'], 'slot_collisions', n)
-            check(emitted > capacity or rejected, 'mesh_capacity_failures', n)
+            if capacity is None:
+                counts['mesh_usage_unavailable'] += 1
+            else:
+                check(emitted > capacity or rejected, 'mesh_capacity_failures', n)
             check(set(f['evict']) & set(f['vistaProtected']), 'protected_evictions', n)
-            if 'proof' in f and not cut:
+            if 'proof' in f and cut == 0:
                 check(installed != dispatched, 'install_mismatch', n)
             for k, (slot, rev) in drawn.items():
                 check(slot != slots.get(k), 'gpu_slot_mismatch', n, k)
-                check(not cut and selected.get(k) != (slot, rev), 'gpu_selection_mismatch', n, k)
+                check(cut == 0 and selected.get(k) != (slot, rev), 'gpu_selection_mismatch', n, k)
                 check(k in prev and prev[k][1] > rev, 'gpu_revision_regression', n, k)
                 check(any(a in drawn for a in list(lineage(k))[1:]), 'parent_child_overlap', n, k)
             prev = drawn

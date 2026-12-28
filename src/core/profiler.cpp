@@ -118,7 +118,7 @@ namespace core {
         m_recording    = true;
 
         const uint32_t slot = static_cast<uint32_t>(frameIndex % kRingFrames);
-        if (retainReplay && m_ring[slot].valid && retired.size()<512)
+        if (retainReplay && m_ring[slot].valid && m_ring[slot].index != frameIndex && retired.size()<512)
             retired.push_back({std::move(m_ring[slot]),m_originNs[slot]});
         m_ring[slot].clear();
         m_ring[slot].index = frameIndex;

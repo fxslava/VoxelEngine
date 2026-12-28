@@ -13,6 +13,8 @@
 #include "scene/sceneSerializer.h"
 
 #include <d3d12sdklayers.h>
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -369,14 +371,42 @@ namespace {
             }
             uint64_t revision;
             if (!density.stage(p, revision) || !revision) throw std::runtime_error("Missing latest version");
+            // Verify every journal byte before the live procedural stack.
+            density.setIncludeProcedural(false);
             readPages(density, {p});
             if (!lod) expect(0,32,8,8,167);
             for (unsigned y = 0; y < 32; ++y)
                 for (unsigned z = 0; z < 32; ++z)
                     for (unsigned x = 0; x < 32; ++x)
                         expect(0,x,y,z,expected[x+32*z+1024*y]);
+            // Then verify the final composition independently. The sphere
+            // remains live above the journal. Coarse pages integrate the
+            // bounded field at four tetrahedral sample positions.
+            density.setIncludeProcedural(true);
+            readPages(density, {p});
+            const float step = float(1u << lod);
+            const float band = 2.f*step;
+            for (int y=0;y<32;++y) for (int z=0;z<32;++z) for (int x=0;x<32;++x) {
+                const unsigned base = expected[x+32*z+1024*y];
+                const float offset = lod ? step / std::sqrt(12.f) : 0.f;
+                float sum = 0;
+                for (int i=0;i<4;++i) {
+                    const int u = (i&1) ? 1 : -1;
+                    const int v = (i&2) ? 1 : -1;
+                    const float dx=x*step-8+u*offset, dy=y*step-8+v*offset, dz=z*step-8+u*v*offset;
+                    // The live leaf's influence box is fixed at base pitch
+                    // (radius 5 plus the two-metre band), even at coarse LOD.
+                    if ((std::max)({std::abs(dx),std::abs(dy),std::abs(dz)}) > 7.f) {
+                        sum += base;
+                        continue;
+                    }
+                    const float distance = (std::sqrt(dx*dx+dy*dy+dz*dz)-5.f)*scale;
+                    sum += std::clamp((std::max)(float(base),127.f-distance*127.f/band),0.f,255.f);
+                }
+                expect(0,x,y,z,unsigned(sum*.25f+.5f));
+            }
         }
-        std::puts("DX12 return to edited region: all 360448 samples match the reloaded journal");
+        std::puts("DX12 return to edited region: 360448 journal and 360448 composed samples exact");
         density.setProvider(nullptr);
 
         // Exceed the private GPU LRU, RAM and queue while walking an

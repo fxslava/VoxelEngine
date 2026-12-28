@@ -338,6 +338,7 @@ struct TerrainStore::Impl {
     // [immutable VTA, private append log]. Only file I/O translates offsets.
     fs::path path, base;
     uint64_t baseBytes=0;
+    uint64_t baseFingerprint=14695981039346656037ull;
     uint64_t privateBytes() const { return end-baseBytes; }
     bool readPage(File& source, FILE* journal, const Location& l, TerrainPage& page) const {
         if(l.offset>=baseBytes) return load(journal,l,page,baseBytes);
@@ -374,7 +375,8 @@ struct TerrainStore::Impl {
     std::deque<Location> queue;
     bool stop=false;
 
-    bool scan(FILE* f, uint64_t size, bool verify, uint64_t* fingerprint=nullptr) {
+    bool scan(FILE* f, uint64_t size, bool verify, uint64_t prefixBytes=0) {
+        bool prefixCommitted=prefixBytes==0;
         auto next=live ? std::make_shared<Index>(*live) : std::make_shared<Index>();
         Delta delta;
         uint64_t pos=0, digest=0;
@@ -385,7 +387,7 @@ struct TerrainStore::Impl {
                pair64(h[22],h[23])!=hashBytes(h.data(),22*4)) return false;
             // Header checksums include each payload checksum. Bind recovery
             // to the same snapshot even if a checkout was changed in place.
-            if(fingerprint) *fingerprint=hashBytes(&h,sizeof(h),*fingerprint);
+            if(pos<prefixBytes) baseFingerprint=hashBytes(&h,sizeof(h),baseFingerprint);
             pos+=sizeof(h);
             auto op=Code(h[1]);
             auto sum=pair64(h[17],h[18]);
@@ -409,13 +411,14 @@ struct TerrainStore::Impl {
             grid=g;
             ++seq;
             end=baseBytes+pos;
+            if(pos==prefixBytes) prefixCommitted=true;
             digest=0;
             history.publish(op,std::move(delta));
             delta.clear();
             live=next;
             next=std::make_shared<Index>(*live);
         }
-        return !verify || size==privateBytes();
+        return prefixCommitted && (!verify || size==privateBytes());
     }
 
     File start() {
@@ -523,15 +526,14 @@ bool TerrainStore::open(const fs::path& directory, size_t cacheBytes, size_t que
         if(ec || !p->base.is_absolute() || !fs::is_regular_file(p->base,ec)) return false;
         const auto bytes=fs::file_size(p->base,ec);
         auto input=fileAt(p->base);
-        uint64_t fingerprint=14695981039346656037ull;
-        if(ec || !bytes || !input || !p->scan(input.get(),bytes,false,&fingerprint) || p->end!=bytes)
+        if(ec || !bytes || !input || !p->scan(input.get(),bytes,false,bytes) || p->end!=bytes)
             return false; // never repair, truncate or append to the base
         p->baseBytes=bytes;
         if(recovering) {
-            if(fingerprint!=expected) return false;
+            if(p->baseFingerprint!=expected) return false;
         } else {
             std::ofstream out(marker,std::ios::binary);
-            out<<p->base.u8string()<<'\n'<<fingerprint<<'\n';
+            out<<p->base.u8string()<<'\n'<<p->baseFingerprint<<'\n';
             out.close();
             if(!out) return false;
         }
@@ -821,7 +823,10 @@ bool TerrainStore::saveTo(const fs::path& directory, uint64_t expected) {
     };
     bool ok=(!m->baseBytes || append(m->base,m->baseBytes)) && append(m->path,m->privateBytes());
     Impl verify;
-    ok=ok && syncFile(out.get()) && verify.scan(out.get(),m->end,true) && verify.seq==m->seq;
+    // The checkout path can be replaced while editing. Verify the copied
+    // prefix against the original snapshot before publishing any edits.
+    ok=ok && syncFile(out.get()) && verify.scan(out.get(),m->end,true,m->baseBytes) &&
+        verify.baseFingerprint==m->baseFingerprint && verify.seq==m->seq;
     out.reset();
     if(ok) fs::rename(tmp,target,ec);
     if(ok && !ec) return true;

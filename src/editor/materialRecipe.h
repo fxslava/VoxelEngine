@@ -160,7 +160,7 @@ inline bool save(const std::string& scene) {
     try {
         if (scene.empty()) throw std::runtime_error("Save the scene first");
         auto j = capture(scene);
-        std::ifstream input(scene, std::ios::binary);
+        std::ifstream input(core::assetInput(scene), std::ios::binary);
         const auto document = nlohmann::json::parse(input);
         if (document.contains("virtualMaterial"))
             j["overrideSnapshot"] = document.at("voxelSnapshot").at("id");

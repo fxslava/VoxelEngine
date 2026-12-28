@@ -37,8 +37,10 @@ namespace editor {
 
     inline std::filesystem::path editDirectory(const std::filesystem::path& scene) {
         std::error_code ec;
-        if (!std::filesystem::exists(scene, ec) && !ec) return layerRoot(scene);
-        std::ifstream input(scene, std::ios::binary);
+        // Resolve only the read. Keep layer paths relative to the private scene.
+        const auto source = core::assetInput(scene);
+        if (!std::filesystem::exists(source, ec) && !ec) return layerRoot(scene);
+        std::ifstream input(source, std::ios::binary);
         if (!input) return {};
         return editDirectory(scene, nlohmann::json::parse(input, nullptr, false));
     }

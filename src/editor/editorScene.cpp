@@ -717,11 +717,12 @@ namespace editor {
                         uint64_t revision, uint64_t terrainRevision, const EditorScene::LayerWriter& writer,
                         std::vector<std::string> names, const std::atomic<bool>& cancel) {
             if (path.empty() || cancel.load()) return false;
-            if (!edits && fs::exists(path)) {
+            if (!edits && fs::exists(core::assetInput(path))) {
                 const auto old = editDirectory(path);
-                if (old.empty() || fs::exists(old / "edits.vxd") || fs::exists(old / "terrain.vta")) return false;
+                if (old.empty() || fs::exists(core::assetInput(old / "edits.vxd")) ||
+                    fs::exists(core::assetInput(old / "terrain.vta"))) return false;
             }
-            if (!edits && fs::exists(layerRoot(path) / "edits.vxd")) return false;
+            if (!edits && fs::exists(core::assetInput(layerRoot(path) / "edits.vxd"))) return false;
 
             Json document = Json::parse(text);
             if (!recipe.is_null()) document["virtualMaterial"] = recipe;
@@ -897,7 +898,7 @@ namespace editor {
             // previously materialized scene. Explicitly disable its stale recipe.
             Json recipe;
             if (material::authored || material::unresolved || wave6::settings.enabled ||
-                fs::exists(material::sidecar(path)))
+                fs::exists(core::assetInput(material::sidecar(path))))
                 recipe = material::capture(path);
             auto text = core::SceneSerializer::toJson(world, fs::path(path).stem().string());
             auto properties=captureLayerSettings(edits);

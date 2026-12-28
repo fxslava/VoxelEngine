@@ -93,7 +93,7 @@ def receipt(path):
             index = command.index(flag)+1
             camera[flag] = command[index:index+n]
     env = meta.get("env", {})
-    for key in ("PROFILE", "QUALITY", "CAMERA_LIGHT", "LOOK", "MESH_MIB", "DENSITY_SLOTS",
+    for key in ("PROFILE", "QUALITY", "TURN_TEST", "PRESET", "VG_ALLOCATOR", "VERTEX_BYTES", "CAMERA_LIGHT", "LOOK", "MESH_MIB", "DENSITY_SLOTS",
                 "GI_GRID", "PROBE_MIB", "BLOOM_DIVISOR", "RENDER_PERCENT", "SHADOW_NEAR_M"):
         camera[key] = env.get("ISOLITH_"+key)
     script = path/"actions.json"

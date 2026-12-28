@@ -12,6 +12,8 @@
 #ifdef VOXEL_DX12_ONLY
 #include "renderer/passes/pageMaskTrace.h"
 #include "renderer/passes/pageCull.h"
+#include <fstream>
+#include <iomanip>
 #endif
 
 namespace renderer {
@@ -315,7 +317,17 @@ namespace renderer {
                         return DirectX::XMMatrixTranspose(modelFor(lod)*ctx.viewMatrix*jitteredProj);
                     });
                 auto* commands = rgCtx.getResource(data.meshChunkCmds[0]);
-                for (const auto& range : voxelManager->ranges) {
+                std::ofstream projections;
+                if(ctx.captureOutput && voxelManager->traceMasks) {
+                    projections.open(*ctx.captureOutput+".mvp");
+                    projections << std::setprecision(9);
+                }
+                // Independent experiment. Only change the order of whole LOD ranges
+                // for opaque camera draws. Preserve cut selection and per-range order.
+                static const bool nearFirst=core::graphicsOption("ISOLITH_NEAR_FIRST",0,0,1)!=0;
+                const auto& ranges=voxelManager->ranges;
+                for (size_t r=0; r<ranges.size(); ++r) {
+                    const auto& range=ranges[nearFirst ? ranges.size()-1-r : r];
                     const uint32_t lod = range.lod;
                     if (!voxelManager->drawsLod(lod)) continue;
                     const float step = config.getVoxelSizeX() * (1u << lod);
@@ -351,6 +363,13 @@ namespace renderer {
                     constants.extraData = packVoxelMeshDebug(
                         static_cast<VoxelMeshDebugMode>(voxelManager->meshDebugMode()), lod, 0);
                     cmdList.pushGraphicsConstants(constants);
+                    if(projections.is_open()) {
+                        DirectX::XMFLOAT4X4 m;
+                        DirectX::XMStoreFloat4x4(&m,sceneData.mvp);
+                        projections << voxelManager->traceTick << ' ' << lod;
+                        for(auto& row:m.m) for(float value:row) projections << ' ' << value;
+                        projections << '\n';
+                    }
                     cameraMask.test(range,sceneData.mvp);
                     if (compactCamera) {
                         cameraMask.compact(range);

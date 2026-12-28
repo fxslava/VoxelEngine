@@ -297,6 +297,7 @@ namespace editor {
 
         renderer::RenderContext ctx;
         ctx.captureSunDepth = sunDepth;
+        if (sunDepth) ctx.captureOutput = &capturePath;
         ctx.device         = &device;
         ctx.dynamicBuffers = &dynamicBuffers;
         ctx.registry       = &registry;

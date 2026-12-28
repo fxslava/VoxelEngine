@@ -19,6 +19,10 @@ def settings(key):
     terrain, pose, n, flags, script = scenario(key)
     if key in ('Still','Turn'):
         pose, n = [0,544,-28,.55,30], 126
+    if key == 'Sun':
+        pose,n=[0,544,-28,.55,30],118
+        script=[dict(op='lighting',atFrame=62+i,azimuth=35+2*i,elevation=48-.7*i)
+                for i in range(32)]
     if key == 'Entrance':
         terrain, pose, n = 'MountainCaves', [468,32,-349,.80,30], 126
     if key == 'CaveFlight':
@@ -58,6 +62,8 @@ def run(folder, key, profile, trace, shots, options):
            '--no-splash','--profile-dump',folder/'profile.csv','--headless-size',1280,720,
            '--exit-after-frame',n,'--headless-camera',*pose[:3],'--headless-pitch',pose[3],'--headless-pivot',pose[4],*flags]
     if shots:
+        if not script:
+            script=[dict(op='capture',atFrame=i,label=str(i)) for i in (85,86,87)]
         cmd+=['--capture-dir',folder]
         env['ISOLITH_DEPTH_CAPTURE']='1'
     if script:
@@ -95,7 +101,7 @@ if __name__=='__main__':
     ap.add_argument('output',type=Path)
     ap.add_argument('mode',choices=['off','time','full'])
     ap.add_argument('profile',choices=['Integrated','Cinematic'])
-    ap.add_argument('cases',nargs='+',choices=routes+['HeightControl','ClayControl','Empty'])
+    ap.add_argument('cases',nargs='+',choices=routes+['HeightControl','ClayControl','Empty','Sun'])
     ap.add_argument('--shots',action='store_true')
     ap.add_argument('--set',dest='settings',nargs=2,action='append',default=[])
     a=ap.parse_args()

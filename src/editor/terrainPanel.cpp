@@ -11,6 +11,9 @@
 #include "editor/panels/viewportPanel.h"
 #include "editor/sceneEdits.h"
 #include "scene/sceneSerializer.h"
+#ifdef VOXEL_DX12_ONLY
+#include "scene/maskBinding.h"
+#endif
 #include "core/logger.h"
 #include <imgui_internal.h>
 #include <chrono>
@@ -480,6 +483,127 @@ struct TerrainPanel::Impl {
         });
         writing=true;
     }
+#ifdef VOXEL_DX12_ONLY
+    // A cached read can still wait behind streaming I/O. Keep at most one
+    // inspector job in flight and never join it from the interactive path.
+    struct MaskProbe {
+        std::weak_ptr<core::masks::Store> store;
+        core::masks::Stats stats;
+        core::masks::Options options;
+        TerrainPoint point;
+        bool hit=false;
+        float weight=0;
+    } probe;
+    std::future<MaskProbe> pendingProbe;
+    double nextProbe=0;
+
+    void masksUI(const EditorScene& scene) {
+        using namespace core::masks;
+        const auto viewState=view();
+        const auto& store=viewState.store;
+        const auto* binding=scene.registry().ctx().find<Binding>();
+        if(!binding || !store) {
+            ImGui::TextWrapped("This scene has no voxel mask dataset.");
+            return;
+        }
+        const auto h=store->header();
+        auto settings=viewState.options;
+        ImGui::Text("L%u    %.3f m    %s    %u chunks",h.lod,h.pitch,h.codec ? "BC7" : "RGBA8",h.count);
+        ImGui::SetItemTooltip("%s\nWorld origin    %.2f   %.2f   %.2f m",binding->file.c_str(),
+                              h.origin[0],h.origin[1],h.origin[2]);
+        if(!h.count) ImGui::TextDisabled("Empty dataset. All weights are zero.");
+        ImGui::PushItemWidth(-88);
+        const auto channelLabel=[&](uint32_t i) {
+            const auto group=std::to_string(i/4+1)+"."+"RGBA"[i%4];
+            if(i<binding->channelNames.size() && !binding->channelNames[i].empty())
+                return group+"   "+binding->channelNames[i];
+            return group+"   Unnamed";
+        };
+        bool changed=false;
+        if(ImGui::BeginCombo("Channel",channelLabel(settings.channel).c_str())) {
+            for(uint32_t i=0;i<h.groups*4;++i) {
+                ImGui::PushID(int(i));
+                if(ImGui::Selectable(channelLabel(i).c_str(),settings.channel==i)) {
+                    settings.channel=i;
+                    changed=true;
+                }
+                if(settings.channel==i) ImGui::SetItemDefaultFocus();
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+        }
+        int mode=int(settings.mode);
+        if(ImGui::Combo("Display",&mode,"Off\0Grayscale\0Green overlay\0Chunk boundaries\0Residency\0Surface intersection\0Coverage\0")) {
+            settings.mode=Mode(mode);
+            changed=true;
+        }
+        if(h.surface) {
+            if(ImGui::SliderFloat("Tolerance",&settings.tolerance,0.f,4.f,"%.2f m",ImGuiSliderFlags_AlwaysClamp))
+                changed=true;
+            ImGui::SetItemTooltip("Maximum vertical distance from the baked surface within mask support.");
+        }
+        ImGui::PopItemWidth();
+        if(changed) setOptions(settings);
+        switch(settings.mode) {
+        case Mode::Off: ImGui::TextWrapped("Overlay disabled. The brush still edits terrain."); break;
+        case Mode::Gray: ImGui::TextWrapped("Black is zero weight. White is full weight."); break;
+        case Mode::Green: ImGui::TextWrapped("Brighter green shows greater weight."); break;
+        case Mode::Chunks: ImGui::TextWrapped("Yellow outlines mark 4 x 4 x 4 chunks."); break;
+        case Mode::Residency: ImGui::TextWrapped("Teal is resident, orange pending and dark empty."); break;
+        case Mode::Intersection:
+            ImGui::TextWrapped(h.surface ? "Green is attached, red above and blue below. Orange is pending."
+                                         : "Green marks volume support. Orange is pending.");
+            break;
+        case Mode::Coverage: ImGui::TextWrapped("Red to green shows increasing support. Blue adds weight. Orange is pending."); break;
+        }
+
+        if(pendingProbe.valid() && pendingProbe.wait_for(std::chrono::seconds(0))==std::future_status::ready)
+            probe=pendingProbe.get();
+        const bool sameStore=probe.store.lock()==store;
+        const bool hit=gridReady && !busy() && !task.valid() && resolved && preview.ray==TerrainRay::Hit;
+        const auto point=preview.hit.point;
+        const bool current=sameStore && hit && probe.hit && probe.options.channel==settings.channel &&
+            probe.options.tolerance==settings.tolerance && distance(point,probe.point)<1.e-5f;
+        const double now=ImGui::GetTime();
+        if(!pendingProbe.valid() && (!sameStore || now>=nextProbe)) {
+            nextProbe=now+.2;
+            pendingProbe=std::async(std::launch::async,[store,settings,hit,point] {
+                MaskProbe result;
+                result.store=store;
+                result.options=settings;
+                result.hit=hit;
+                result.point=point;
+                if(hit) result.weight=store->sample(point.x,point.y,point.z,settings.channel,settings.tolerance);
+                result.stats=store->stats();
+                return result;
+            });
+        }
+        ImGui::SeparatorText("Sculpt hit");
+        if(hit) {
+            ImGui::Text("Chunk    %.0f   %.0f   %.0f",std::floor((point.x-h.origin[0])/(4*h.pitch)),
+                        std::floor((point.y-h.origin[1])/(4*h.pitch)),std::floor((point.z-h.origin[2])/(4*h.pitch)));
+            if(current) ImGui::Text("CPU weight    %.4f",probe.weight);
+            else ImGui::TextDisabled("Sampling...");
+        } else ImGui::TextDisabled("Pause the pointer over terrain to inspect.");
+        ImGui::SeparatorText("Residency");
+        const auto gpu=counters();
+        constexpr double mib=1024.*1024.;
+        if(gpu.capacity) {
+            char label[80];
+            std::snprintf(label,sizeof(label),"%llu / %llu GPU slots",gpu.resident,gpu.capacity);
+            ImGui::ProgressBar(float(gpu.resident)/float(gpu.capacity),{-1,0},label);
+            ImGui::Text("Pool + table   %.2f MiB",gpu.gpuBytes/mib);
+            ImGui::TextWrapped("Uploads %llu    Misses %llu    Evictions %llu",gpu.uploads,gpu.misses,gpu.evictions);
+        } else ImGui::TextDisabled("No active GPU slots");
+        if(sameStore) {
+            const auto& s=probe.stats;
+            ImGui::Text("RAM   %.2f MiB    Disk   %.2f MiB",(s.index+s.ram)/mib,s.disk/mib);
+            ImGui::SetItemTooltip("Index   %.2f MiB\nPage cache   %.2f MiB",s.index/mib,s.ram/mib);
+            ImGui::TextWrapped("Reads %llu    Hits %llu    Evictions %llu",s.reads,s.hits,s.evictions);
+            if(s.errors) ImGui::TextColored({1.f,.4f,.16f,1.f},"Read errors    %llu",s.errors);
+        }
+    }
+#endif
     void importUI(const SceneEdits& current,const Factory& factory) {
         auto& o=options;
         ImGui::SetNextItemWidth(-80);
@@ -748,6 +872,13 @@ struct TerrainPanel::Impl {
                     ImGui::EndDisabled();
                     ImGui::EndTabItem();
                 }
+#ifdef VOXEL_DX12_ONLY
+                if(ImGui::BeginTabItem("Masks")) {
+                    importTab=false; // Keep the selected terrain brush active.
+                    masksUI(scene);
+                    ImGui::EndTabItem();
+                }
+#endif
                 ImGui::EndTabBar();
             }
             ImGui::EndDisabled();

@@ -19,6 +19,7 @@ cbuffer Dispatch : register(b0) {
     uint batchCount;
     uint liveCount;
     uint vertexCapacity;
+    uint jobBase;
 };
 StructuredBuffer<Page> pages : register(t0);
 RWByteAddressBuffer density : register(u0);
@@ -78,8 +79,18 @@ uint exclusiveScan(uint tid, uint n) {
     return prefix[src][tid] - n;
 }
 
+uint3 bodyGroup(uint3 group) {
+#ifdef ISOLITH_FLAT_GROUPS
+    group.y = group.x / Blocks;
+    group.x %= Blocks;
+#endif
+    group.y += jobBase;
+    return group;
+}
+
 [numthreads(256,1,1)]
 void Count(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
+    group = bodyGroup(group);
     uint base = group.y * Stride;
     uint slot = pages[group.y].slot;
     uint id = group.x * Threads + tid;
@@ -97,7 +108,7 @@ void Count(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
 
 [numthreads(256,1,1)]
 void ScanPages(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
-    uint base = group.x * Stride + Cells;
+    uint base = (jobBase + group.x) * Stride + Cells;
     uint n = 0;
     if (tid < Blocks) n = scratch[base + tid];
     uint start = exclusiveScan(tid, n);
@@ -413,6 +424,7 @@ void EmitCaps(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
 
 [numthreads(256,1,1)]
 void Emit(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
+    group = bodyGroup(group);
     uint base = group.y * Stride;
     uint id = group.x * Threads + tid;
     uint packed = scratch[base + id];

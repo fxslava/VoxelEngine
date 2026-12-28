@@ -86,16 +86,6 @@ def inspect(folder, output, pages=None):
     for key in stamps:
         if not key[0]:
             family.update(k for base in consumers(key[1:]) for k in lineage(base))
-    if pages:
-        with pages.open(newline='') as stream:
-            for row in csv.DictReader(stream):
-                key = tuple(int(row[c]) for c in ('lod','x','y','z'))
-                frame = frames[int(row['frame'])]
-                if int(row['draw']) != 0 and key not in frame['gpuDraw']:
-                    counts['draw_proof_mismatch'] += 1
-                if key in family:
-                    frame['page'][key] = row
-    history = output/'family.csv'
     problems = []
     def check(test, name, tick, key=None):
         if test:
@@ -103,12 +93,39 @@ def inspect(folder, output, pages=None):
             if len(problems) < 20:
                 problems.append([tick, name, key])
 
+    if pages:
+        last_slot = {}
+        with pages.open(newline='') as stream:
+            for row in csv.DictReader(stream):
+                key = tuple(int(row[c]) for c in ('lod','x','y','z'))
+                frame = frames[int(row['frame'])]
+                n, slot, rev = map(int, (row['frame'], row['slot'], row['revision']))
+                offset, body, draw = map(int, (row['offset'],row['body'],row['draw']))
+                prev_offset = int(row['previous_offset'])
+                capacity = int(row['capacity'])
+                check(key in frame['mesh_slots'], 'duplicate_mesh_key', n, key)
+                frame['mesh_slots'][key] = slot
+                if row['kind'] == 'survivor':
+                    check(last_slot.get(slot) != (key, rev, prev_offset, body), 'survivor_mismatch', n, key)
+                last_slot[slot] = key, rev, offset, body
+                if offset < 0xfffffffe:
+                    span = max(body, draw)
+                    check(offset+span > capacity, 'mesh_range_overrun', n, key)
+                    frame['ranges'][key] = offset, offset+span
+                else:
+                    check(draw or (offset == 0xffffffff and body), 'invalid_empty_draw', n, key)
+                check((key in frame['gpuDraw']) != bool(draw), 'draw_proof_mismatch', n, key)
+                check(draw and frame['gpuDraw'].get(key) != (slot, rev), 'draw_binding_mismatch', n, key)
+                if key in family:
+                    frame['page'][key] = row
+    history = output/'family.csv'
     lost = []
     prev = {}
+    p0_start = {}
     center = focus[min(focus)]
     with history.open('w', newline='') as stream, (output/'frames.csv').open('w', newline='') as trace:
         writer = csv.writer(stream)
-        writer.writerow('raster tick lod x y z focus need protected slot last_visible dirty_revision rank priority epoch grant progress drawn_before deferred dispatched installed selected_revision gpu_revision covering_lod covering_revision classification body draw offset previous_offset'.split())
+        writer.writerow('raster tick lod x y z focus need protected slot last_visible dirty_revision rank priority epoch grant progress focus_grant drawn_before deferred dispatched installed selected_revision gpu_revision covering_lod covering_revision classification body draw offset previous_offset'.split())
         rows = csv.writer(trace)
         rows.writerow('raster tick terrain untagged lost gained uncovered slots_used slots_capacity mesh_emitted mesh_required mesh_capacity mesh_cut mesh_rejected focus_visible focus_indirect focus_low focus_high mixed_faces hidden_coarse_before_fine older_epoch_coarse same_epoch_inversions'.split())
         for n in range(1, tick):
@@ -123,6 +140,24 @@ def inspect(folder, output, pages=None):
             queue = f['vistaRefresh'] | f['vistaAdd']
             cut, emitted, required, rejected, capacity = f.get('mesh', (None,)*5)
             check(len(set(slots.values())) != len(slots) or len(slots) > f['slots'], 'slot_collisions', n)
+            if pages:
+                check(slots != f['mesh_slots'], 'mesh_census_mismatch', n)
+                ranges = sorted(f['ranges'].values())
+                check(any(a[1] > b[0] for a,b in zip(ranges,ranges[1:])), 'mesh_range_overlap', n)
+                check(sum(b-a for a,b in ranges) != emitted, 'mesh_total_mismatch', n)
+            grants = {k for k,(_,bits) in f['vistaRefresh'].items() if bits & 64}
+            p0 = {k: bits for k,(_,bits) in f['vistaRefresh'].items() if (bits >> 24 & 255) == 0}
+            p0_start = {k: p0_start.get(k,n) for k in p0}
+            if p0_start:
+                counts['max_p0_continuous_wait'] = max(counts['max_p0_continuous_wait'],n-min(p0_start.values()))
+            p0_start = {k:start for k,start in p0_start.items() if not p0[k]&1}
+            if grants:
+                expected = {k for k,bits in p0.items() if bits&4 and k in active}
+                check(grants != expected or not n%2 or len(grants)>8, 'invalid_focus_group', n)
+                check(any(not p0[k]&1 for k in grants & p0.keys()), 'ungranted_focus', n)
+                counts['group_epochs'] += 1
+                counts['group_members'] += len(grants)
+                counts['partial_groups'] += int(0 < len(grants & dispatched.keys()) < len(grants))
             if capacity is None:
                 counts['mesh_usage_unavailable'] += 1
             else:
@@ -142,6 +177,11 @@ def inspect(folder, output, pages=None):
                       if k[0] and bits & 1 and not bits & 6 and (bits >> 24 & 255) == 0]
             older = sum(bits >> 32 < min(p >> 32 for p in fine) for bits in coarse) if fine else 0
             inversions = len(coarse)-older if fine else 0
+            ancestors = {a for k in active for a in lineage(k)}
+            counts['unrelated_coarse_ahead_of_focus'] += sum(
+                k[0] != 0 and bits&1 and not bits&6 and k not in ancestors and bits>>24&255 == 0
+                for k,(_,bits) in f['vistaRefresh'].items()) if any(
+                    k in active and bits&4 and not bits&1 for k,bits in p0.items()) else 0
             counts['older_epoch_hidden_coarse'] += older
             counts['same_or_newer_epoch_hidden_coarse'] += inversions
             relevant = {k: drawn[k][1] for k in active & drawn.keys()}
@@ -167,7 +207,7 @@ def inspect(folder, output, pages=None):
                 writer.writerow([n-1,n,*k,int(k in active),int(k in f['need']),int(k in f['vistaProtected']),
                                  *f['resident'].get(k, ('','')), f['dirty'].get(k, ('',''))[1],rank,
                                  bits >> 24 & 255 if bits else '', bits >> 32 if bits else '',
-                                 bits & 1, (bits >> 1)&1, (bits >> 2)&1, int(k in f['deferRefresh'] or k in f['deferAdd']),
+                                 bits & 1, (bits >> 1)&1, (bits >> 6)&1, (bits >> 2)&1, int(k in f['deferRefresh'] or k in f['deferAdd']),
                                  dispatched.get(k, ('',''))[1],installed.get(k, ('',''))[1],
                                  selected.get(k, ('',''))[1],drawn.get(k, ('',''))[1],
                                  covering[0] if covering else '',selected.get(covering, ('',''))[1],kind,

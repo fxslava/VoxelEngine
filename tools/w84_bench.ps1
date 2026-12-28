@@ -5,13 +5,13 @@ param([Parameter(Mandatory)][string]$Slot,[Parameter(Mandatory)][string]$Session
       [string]$Profile='Integrated',[string]$Trace='time',[switch]$Shots,[hashtable]$Options=@{})
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
-$lease=(Resolve-Path "$PSScriptRoot/../..").Path
-if ((Split-Path $lease -Leaf) -ne $Slot) {throw 'Use leased integration checkout'}
-$env:TEMP=$env:TMP="$lease/tmp"
+$suiteRoot=(Resolve-Path "$PSScriptRoot/../..").Path
+if ((Split-Path $suiteRoot -Leaf) -ne $Slot) {throw 'Use leased integration checkout'}
+$env:TEMP=$env:TMP="$suiteRoot/tmp"
 $params=@()
 if ($Shots) {$params+='--shots'}
 foreach($pair in $Options.GetEnumerator()) {$params+=@('--set',$pair.Key,$pair.Value)}
 & "$PSScriptRoot/isolith_slot.ps1" benchmark -Slot $Slot -Session $Session -Run {
     if (Get-Process -Name cl,link,ninja -ErrorAction SilentlyContinue) {throw 'Build in progress'}
-    python -B "$PSScriptRoot/w84_run.py" "$lease/reports/$Side" $Trace $Profile @Cases @params
+    python -B "$PSScriptRoot/w84_run.py" "$suiteRoot/reports/$Side" $Trace $Profile @Cases @params
 }

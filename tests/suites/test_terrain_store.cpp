@@ -104,6 +104,41 @@ TEST_F(TerrainStoreTest, SharedBaseIsReadOnlyAndPrivateDeltasRecoverAndExport) {
     EXPECT_FALSE(fs::exists(base));
 }
 
+TEST_F(TerrainStoreTest, ExportRejectsValidReplacementWithSameRevisionAndByteCount) {
+    auto tx=store.begin();
+    ASSERT_TRUE(tx);
+    ASSERT_TRUE(tx->put(tile(1,2,0,1,-275)));
+    ASSERT_TRUE(tx->commit());
+    store.close();
+    const auto base=dir/"terrain.vta", work=dir/"private";
+    ASSERT_TRUE(store.open(work,8192,1,base));
+    tx=store.begin();
+    ASSERT_TRUE(tx);
+    ASSERT_TRUE(tx->put(tile(2,3,0,1,-190)));
+    ASSERT_TRUE(tx->commit());
+
+    TerrainStore alternate;
+    ASSERT_TRUE(alternate.open(dir/"alternate",8192,1));
+    ASSERT_TRUE(alternate.bindGrid(grid));
+    tx=alternate.begin();
+    ASSERT_TRUE(tx);
+    ASSERT_TRUE(tx->put(tile(1,2,0,1,-270)));
+    ASSERT_TRUE(tx->commit());
+    alternate.close();
+    const auto replacement=dir/"alternate"/"terrain.vta";
+    ASSERT_EQ(fs::file_size(replacement),fs::file_size(base));
+    fs::rename(base,dir/"original.vta");
+    fs::rename(replacement,base);
+    EXPECT_FALSE(store.saveTo(dir/"bad",2));
+    EXPECT_FALSE(fs::exists(dir/"bad"/"terrain.vta"));
+    store.close();
+    EXPECT_FALSE(store.open(work));
+    fs::rename(base,replacement);
+    fs::rename(dir/"original.vta",base);
+    ASSERT_TRUE(store.open(work));
+    ASSERT_TRUE(store.saveTo(dir/"saved",2));
+}
+
 TEST_F(TerrainStoreTest, VistaHandlesAndWorldBoundsSurviveMotionWithoutHeatingOrEditing) {
     const std::array<double,3> point{grid.originX+16.,grid.originY+16.,grid.originZ+16.};
     VistaRequest brush{1,{point,point},0,0}, other{2,{point,point},8,3};

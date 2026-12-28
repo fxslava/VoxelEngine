@@ -77,8 +77,9 @@ void Cull(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
 }
 )";
 public:
-    const unsigned mode=core::graphicsOption("ISOLITH_CULL",0,0,7);
-    explicit PageCull(rhi::graphicsDevice* device) {
+    const unsigned mode;
+    explicit PageCull(rhi::graphicsDevice* device)
+        : mode(core::renderingOption("ISOLITH_CULL", device->integratedProfile(), 7)) {
         if(!mode) return;
         auto native=device->getNativeDevice();
         D3D12_ROOT_PARAMETER params[4]{};

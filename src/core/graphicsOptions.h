@@ -19,6 +19,15 @@ namespace core {
         return value;
     }
 
+    // Only the native DX12 Integrated profile opts in by default. CUDA and
+    // authored profiles keep the original defaults. Explicit zeros select control.
+    static inline unsigned renderingOption(const char* key, bool integrated, unsigned mask = 1) {
+#ifndef VOXEL_DX12_ONLY
+        integrated = false;
+#endif
+        return graphicsOption(key, integrated ? mask : 0u, 0, mask);
+    }
+
     inline unsigned sceneDimension(unsigned pixels) {
         static const auto percent = graphicsOption("ISOLITH_RENDER_PERCENT", 100, 50, 100);
         const auto scaled = (pixels * percent + 50) / 100;

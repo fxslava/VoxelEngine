@@ -324,7 +324,7 @@ namespace renderer {
                 }
                 // Independent experiment. Only change the order of whole LOD ranges
                 // for opaque camera draws. Preserve cut selection and per-range order.
-                static const bool nearFirst=core::graphicsOption("ISOLITH_NEAR_FIRST",0,0,1)!=0;
+                static const bool nearFirst=core::renderingOption("ISOLITH_NEAR_FIRST", ctx.device->integratedProfile())!=0;
                 const auto& ranges=voxelManager->ranges;
                 for (size_t r=0; r<ranges.size(); ++r) {
                     const auto& range=ranges[nearFirst ? ranges.size()-1-r : r];

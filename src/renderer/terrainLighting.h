@@ -93,7 +93,7 @@ public:
         using namespace DirectX;
         if (isGBufferDebugMode(ctx.viewMode)) return;
         begin(ctx,cmd);
-        static const auto reuse=core::graphicsOption("ISOLITH_CAPTURE_REUSE",0,0,3);
+        static const auto reuse=core::renderingOption("ISOLITH_CAPTURE_REUSE", ctx.device->integratedProfile(), 3);
         // No cache hit across skipped render frames, scene resets or new mesh publication.
         const bool same=stableCover && captured!=UINT64_MAX && captured+1==ctx.absoluteFrameCount;
         const int priorCascades=captureData.cascadeCount;

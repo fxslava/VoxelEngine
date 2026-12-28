@@ -65,6 +65,9 @@ def run(folder, key, profile, trace, shots, options):
                ISOLITH_PROFILE='integrated',ISOLITH_MESH_MIB='512',
                ISOLITH_VG_ALLOCATOR='2',ISOLITH_VERTEX_BYTES='24',
                ISOLITH_ASSET_MAP=str(runtime/'assets.tsv'))
+    # Start each control and isolated experiment at the original Wave 8.3 settings.
+    env.update(ISOLITH_CULL='0', ISOLITH_CAPTURE_REUSE='0', ISOLITH_PROBE_LOOKUP='0',
+               ISOLITH_NEAR_FIRST='0', ISOLITH_W6_COALESCE='0', ISOLITH_W6_FILTER='0')
     if profile == 'Cinematic':
         env.update(ISOLITH_PRESET='9', ISOLITH_QUALITY='2')
     if key=='Room':

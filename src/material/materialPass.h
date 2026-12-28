@@ -109,7 +109,7 @@ class MaterialPass {
         auto path=core::getAssetFullPath(L"shaders/w6Feedback.hlsl");
         clear=manager->getComputePSO("W6Clear",{path,L"Clear",L"cs_6_2",{}});
         std::vector<rhi::ShaderMacro> feedbackDefines;
-        if(core::graphicsOption("ISOLITH_W6_COALESCE",0,0,1))
+        if(core::renderingOption("ISOLITH_W6_COALESCE", device->integratedProfile()))
             feedbackDefines.push_back({L"W6_COALESCE",L"1"});
         gather=manager->getComputePSO("W6Gather",{path,L"Gather",L"cs_6_2",feedbackDefines});
         // Feedback and the hash table keep their shader ABI. Only decoded slots scale.

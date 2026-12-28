@@ -91,8 +91,8 @@ namespace renderer {
         std::wstring path = core::getAssetFullPath(L"shaders/lighting.hlsl");
 
         std::vector<rhi::ShaderMacro> defines;
-        if(probeLookup()) defines.push_back({L"PROBE_LOOKUP",L"1"});
-        if(core::graphicsOption("ISOLITH_W6_FILTER",0,0,1))
+        if(probeLookup(device->integratedProfile())) defines.push_back({L"PROBE_LOOKUP",L"1"});
+        if(core::renderingOption("ISOLITH_W6_FILTER", device->integratedProfile()))
             defines.push_back({L"W6_FILTER",L"1"});
         pso = pManager->getGraphicsPSO("LightingPSO",
             { path, L"VSMain", L"vs_6_2", {} },

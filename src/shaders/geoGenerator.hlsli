@@ -73,20 +73,22 @@ static const float4 geoWaves[20]={
 };
 float geoWavesAt(float3 q,uint octaves) {
     float h=0.,norm=0.;
-#if (!defined(GEO_UNPRUNED) || defined(GEO_MATCH_LOOPS)) && !defined(GEO_LOOP_WAVES)
-    [unroll(20)]
-#else
-    [loop]
-#endif
-    for(uint j=0;j<octaves;++j) {
-        float4 w=geoWaves[j];
-        float3 axis=float3(w.x,.45*w.x-.38*w.y,w.y);
-        float s,c;
-        sincos(dot(axis,q)*w.z,s,c);
-        float wave=exp(s-1.)*w.w;
-        h+=wave;
-        norm+=w.w;
-        q-=axis*(wave*c*.38);
+    // Keep four sequential steps in the loop body. The last group
+    // may contain one to four valid octaves.
+    [loop] for(uint block=0;block<octaves;block+=4) {
+        [unroll] for(uint i=0;i<4;i++) {
+            uint j=block+i;
+            if(j<octaves) {
+                float4 w=geoWaves[j];
+                float3 axis=float3(w.x,.45*w.x-.38*w.y,w.y);
+                float s,c;
+                sincos(dot(axis,q)*w.z,s,c);
+                float wave=exp(s-1.)*w.w;
+                h+=wave;
+                norm+=w.w;
+                q-=axis*(wave*c*.38);
+            }
+        }
     }
     return h/norm-.5;
 }

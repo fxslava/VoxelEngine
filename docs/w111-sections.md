@@ -6,7 +6,7 @@ Use **Window → Voxel Masks → Cross-section**. The first activation chooses t
 
 Fly with the usual camera controls. The section stays at its world coordinate. The cyan double arrow follows the center-ray intersection while idle. Drag either way to translate. White indicates hover and amber indicates a captured drag. The label shows the coordinate in metres. Escape returns to the starting offset. The handle uses a vertical depth slider when viewed along its axis and a screen proxy marked **off ray** for parallel or behind-camera intersections. Use **Offset** for precise positioning.
 
-For the Mountain study use `tools/LaunchMountainFields.cmd` inside the assigned adapter lock. The study has an authored Z cut at 19.53 m. Try **Mountain / formations** and **Mountain / mineral weight**. On MountainCaves, try a Z section through the opening from the camera at (468, 32, −349) with pitch 0.8. The cut works even before a field is selected. **Field only** reveals values throughout the plane, including air. **Isolate** controls how multiple fields blend. Disable Cross-section to restore the full terrain.
+For the Mountain study use `tools/LaunchMountainFields.cmd` inside the assigned adapter lock. The study has an authored Z cut at 19.53 m. Try **Mountain / formations** and **Mountain / mineral weight**. On MountainCaves, use `tools/LaunchCaveSection.cmd` and try a Z section at -326 m through the opening from the camera at (468, 32, −349) with pitch 0.8. The cut works even before a field is selected. **Field only** reveals values throughout the plane, including air. **Isolate** controls how multiple fields blend. Disable Cross-section to restore the full terrain.
 
 ## Paint inside the terrain
 
@@ -33,11 +33,30 @@ py -3.12 -B tools/w11_mountain.py
 ./tools/test_w11_fields.ps1 -Output "$slotRoot/tmp/field-tests" -MigrationScenes out/w11/migration/assets/scenes
 py -3.12 -B tools/test_w111_cap.py
 & $slotTool benchmark -Slot $slot -Session $session -Run {
-    py -3.12 -B tools/w111_run.py $reports normal normalCave stationary sweep unculled caves island fly oblique frontal stroke reopen
+    py -3.12 -B tools/w111_run.py $reports normal normalCave stationary sweep unculled caves island fly oblique frontal stroke reopen eviction
     if ($LASTEXITCODE) {throw 'Section replay failed'}
+    py -3.12 -B tools/w111_run.py "$reports/timing" sweep caves reverse --timings-only
+    if ($LASTEXITCODE) {throw 'Motion timing failed'}
 }
 py -3.12 -B tools/w111_check_input.py "$reports/oblique/input.csv" "$reports/frontal/input.csv"
 py -3.12 -B tools/w111_metrics.py $reports
+py -3.12 -B tools/w111_metrics.py "$reports/timing"
+$snapshot=(Get-ChildItem "$reports/stroke/saved.layers/*/fields.vvf").FullName
+./tools/test_w11_fields.ps1 -Output "$slotRoot/tmp/field-snapshot" -MigrationScenes out/w11/migration/assets/scenes -SectionSnapshot $snapshot
 ~~~
 
 The two input cases inject events into the editor input queue, including actual panel clicks, viewport capture, paint and flight. They do not test physical hardware. The separate terrain scripts drive deterministic field and camera operations. Trace files and commands are adjacent to the captures. The movement interval is frames 55 through 126, inclusive. Frames 128 through 171 measure recovery. The graphics frame spans the timestamped Direct3D queue. Main frame time also includes waits and screenshot capture. CPU PageID preparation includes the nested readback duration.
+
+
+## Baseline and comparison
+
+The four baseline directories come from the Wave 11 Release binary at `8048906` with its own asset map. Inside its own serialized benchmark, set `ISOLITH_EV`, `ISOLITH_VSYNC` and `ISOLITH_GRASS_MODE` to 0 and `ISOLITH_GRASS_PIPELINE` to 1. Run `py -3.12 -B tools/w9_run.py <folder> --trace --shots --frames 125 --pose -105.47 34 8 .55 12`. Keep the resulting scene subdirectory inside each folder.
+
+| Folder | Variations |
+| --- | --- |
+| base | Leave ISOLITH_MOUNTAIN_FIELDS unset |
+| baseCave | Use `--scene MountainCaves --pose 468 32 -349 .80 30` in place of the Mountain pose |
+| baseSection | Set ISOLITH_MOUNTAIN_FIELDS to section |
+| baseSweep | Same as baseSection with `--frames 175 --script <sweep/actions.json>` in place of the 125-frame limit |
+
+With those baseline directories under the report root, use `py -3.12 -B tools/w111_review.py $reports` with Pillow installed. This builds the interactive gallery and checks both input traces and residency. Keep the report tree together. The original Wave 11 exact-pixel checks use raw sections to remove the moving terrain and temporal lighting from the comparison. The new snapshot check compares the actual editable values on every field page.

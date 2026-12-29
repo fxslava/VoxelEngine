@@ -107,6 +107,8 @@ def main():
     parser.add_argument('--script',type=Path)
     for flag in ('trace','shots','flight','roundtrip','no-feedback'):
         parser.add_argument('--'+flag,action='store_true')
+    parser.add_argument('--raw-section',action='store_true',
+                        help='Use unoccluded field sampling for the original Wave 11 pixel comparisons')
     a=parser.parse_args()
     runtime=a.runtime.resolve()
     ok=True
@@ -115,9 +117,15 @@ def main():
         out=a.out.resolve()/name
         save=out/'saved.scene' if a.roundtrip else None
         script=flight() if a.flight else json.loads(a.script.read_text()) if a.script else None
+        reopen_script=None
+        if a.raw_section:
+            reopen_script=[dict(op='fieldView',field='Mountain / formations',atFrame=13,
+                                fieldOnly=True,isolate=True)]
+            script=reopen_script+[{**action,'fieldOnly':True} if action['op']=='fieldView'
+                                   and action.get('section',True) else action for action in (script or [])]
         passed=run(runtime,out,scene,a.frames,a.pose,a.mode,script,save,a.shots,a.capacity,a.backend,a.trace,a.tolerance,a.no_feedback)
         if save and save.exists():
-            passed=run(runtime,out/'reopen',save,a.frames,a.pose,a.mode,shots=a.shots,backend=a.backend,no_feedback=a.no_feedback) and passed
+            passed=run(runtime,out/'reopen',save,a.frames,a.pose,a.mode,script=reopen_script,shots=a.shots,backend=a.backend,no_feedback=a.no_feedback) and passed
         ok=ok and passed
     return 0 if ok else 1
 

@@ -24,6 +24,7 @@ function Invoke-FieldCase([string]$Name,[string]$Mode,[int]$Frames,[string]$Scri
             if($LASTEXITCODE) {throw 'Cannot prepare compressed snapshot directory'}
         }
     }
+    if($Name -in 'cut','snapshot-final') {$extra+='--raw-section'}
     if($Script) {$extra+=@('--script',"tools/w11_$Script.json")}
     py -3.12 -B tools/w9_run.py "$root/$Name" --trace --shots --frames $Frames --pose @pose @extra
     if($LASTEXITCODE) {throw "Field case failed $Name"}

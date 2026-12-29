@@ -324,6 +324,35 @@ void demo(const fs::path& out) {
     CHECK(reopened.sample(id,vein)==tint);
 }
 
+// Independently reconstruct the Wave 11.1 scripted gesture, then compare
+// editable page values in the actual DX12 Save As after excavation.
+void checkSectionSnapshot(const fs::path& snapshot) {
+    auto& expected=library(); // initialized by demo()
+    const auto id=overlay().selected;
+    Brush brush;
+    brush.mode=Mode::Section;
+    brush.radius=2.4f;
+    brush.spacing=.22f;
+    brush.falloff=.75f;
+    brush.strength=.85f;
+    brush.value={.49f,.08f,.82f,1};
+    CHECK(painter().begin(id,brush));
+    const Point path[]={{-112,26,0},{-108,27,0},{-103,26,0},{-99,27,0}};
+    for(auto p:path) CHECK(painter().move(p));
+    CHECK(painter().end());
+    Library actual;
+    CHECK(actual.load(snapshot));
+    CHECK(actual.list().size()==expected.list().size());
+    for(const auto& d:expected.list()) {
+        CHECK(expected.directory(d.id).size()==actual.directory(d.id).size());
+        for(const auto& entry:expected.directory(d.id)) {
+            Page a,b;
+            CHECK(expected.read(d.id,entry.key,a) && actual.read(d.id,entry.key,b) && a==b);
+        }
+        std::cout<<"DX12 snapshot "<<d.name<<" matched_pages="<<actual.directory(d.id).size()<<"\n";
+    }
+}
+
 // Read the complete migrated legacy index using the shipped reader. Compare
 // support and attachment at each key with its uncompressed reference.
 void migration(const fs::path& root) {
@@ -347,13 +376,14 @@ void migration(const fs::path& root) {
 }
 }
 int main(int argc,char** argv) try {
-    CHECK(argc==2 || argc==3);
+    CHECK(argc>=2 && argc<=4);
     formats();
     storage(argv[1]);
     sphericalSection();
     brushes();
     demo(argv[1]);
-    if(argc==3) migration(argv[2]);
+    if(argc>=3) migration(argv[2]);
+    if(argc==4) checkSectionSnapshot(argv[3]);
     std::cout<<"PASS\n";
     return 0;
 } catch(const std::exception& e) {

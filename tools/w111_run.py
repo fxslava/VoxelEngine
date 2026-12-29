@@ -72,7 +72,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('out', type=Path)
     parser.add_argument('cases', nargs='+', choices=['normal', 'normalCave', 'stationary', 'sweep', 'unculled',
-                        'island', 'caves', 'stroke', 'fly', 'frontal', 'oblique', 'reopen'])
+                        'reverse', 'eviction', 'island', 'caves', 'stroke', 'fly', 'frontal', 'oblique', 'reopen'])
+    parser.add_argument('--timings-only', action='store_true',
+                        help='Omit PNG and UI readback for uninterrupted motion measurements')
     args = parser.parse_args()
     runtime = Path('out/dev/src/editor').resolve()
     rev = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
@@ -111,6 +113,13 @@ def main():
             count = 195
         elif case == 'fly':
             script, count = fly(), 195
+        elif case == 'reverse':
+            offsets = (15.25, 15.5, 15.75, 16, 15.75, 15.5)
+            script = [view(105+i, offsets[i % len(offsets)]) for i in range(60)]
+            count = 200
+        elif case == 'eviction':
+            script = [view(35, gpuPages=128), view(55, 20.73), view(75, 18.33),
+                      view(95, gpuPages=8192)]
         elif case == 'stroke':
             script, count, save = stroke(), 245, out/'saved.scene'
         elif case == 'reopen':
@@ -119,7 +128,7 @@ def main():
                 raise FileNotFoundError(scene)
         os.environ['ISOLITH_SECTION_VISTA'] = '0' if case == 'unculled' else '1'
         os.environ['ISOLITH_MOUNTAIN_FIELDS'] = mode
-        if not run(runtime, out, scene, count, pose, script=script, save=save, shots=True,
+        if not run(runtime, out, scene, count, pose, script=script, save=save, shots=not args.timings_only,
                    trace=True, section_input=inputs):
             raise SystemExit(f'{case} failed, see {out}')
         (out/'revision.txt').write_text(rev+'\n')

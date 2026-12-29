@@ -28,9 +28,17 @@ uint3 geoAxisKeys(int3 origin,int3 offset) {
     uint3 product=asuint(origin)*prime+asuint(offset)*prime;
     return product^(asuint(asint(site)>>31)&salt);
 }
+// APPROXIMATE. Use a single odd multiply per signed lattice tap. Fully
+// mix each stream once before the shared XOR so nearby warp seeds do
+// not cause correlated high bits. Changes site and mineral identities.
+uint geoTapMix(uint v) {
+    v^=v>>16;
+    v*=0x27d4eb2du;
+    return v^(v>>15);
+}
 uint geoOffsetKey(int3 origin,int3 offset,uint stream) {
     uint3 v=geoAxisKeys(origin,offset);
-    return geoAvalanche(v.x^v.y^v.z^stream);
+    return geoTapMix(v.x^v.y^v.z^geoAvalanche(stream));
 }
 uint geoKey(int3 p,uint stream) {
     return geoOffsetKey(p,0,stream);
@@ -44,16 +52,17 @@ float geoNoise(float3 q,uint stream) {
     float3 f=frac(q);
     float3 s=f*f*(3.-2.*f);
     // Six signed axis keys and four shared XY combinations give all
-    // eight corner hashes. Preserve the avalanche and interpolation order.
+    // eight corner hashes. Preserve the interpolation order.
     uint3 lo=geoAxisKeys(i,0),hi=geoAxisKeys(i,1);
     uint4 xy=uint4(lo.x,hi.x,lo.x,hi.x)^uint4(lo.yy,hi.yy);
-    uint4 bottom=xy^(lo.z^stream),top=xy^(hi.z^stream);
+    uint salt=geoAvalanche(stream);
+    uint4 bottom=xy^(lo.z^salt),top=xy^(hi.z^salt);
     float4 a=float4(
-        geoUnit(geoAvalanche(bottom.x)),geoUnit(geoAvalanche(bottom.y)),
-        geoUnit(geoAvalanche(bottom.z)),geoUnit(geoAvalanche(bottom.w)));
+        geoUnit(geoTapMix(bottom.x)),geoUnit(geoTapMix(bottom.y)),
+        geoUnit(geoTapMix(bottom.z)),geoUnit(geoTapMix(bottom.w)));
     float4 b=float4(
-        geoUnit(geoAvalanche(top.x)),geoUnit(geoAvalanche(top.y)),
-        geoUnit(geoAvalanche(top.z)),geoUnit(geoAvalanche(top.w)));
+        geoUnit(geoTapMix(top.x)),geoUnit(geoTapMix(top.y)),
+        geoUnit(geoTapMix(top.z)),geoUnit(geoTapMix(top.w)));
     a=lerp(a,b,s.z);
     float2 c=lerp(a.xy,a.zw,s.y);
     return lerp(c.x,c.y,s.x);
@@ -149,7 +158,12 @@ void geoBlocks(inout GeoPair pair,float3 q,uint seed,bool slab) {
         c.key=geoOffsetKey(origin,offset,seed);
         c.d=(float3(offset)-local+(geoRandom(c.key)-.5)*(slab?.42:.24))*stride;
         c.score=dot(c.d,c.d);
-        if(slab) c.score-=6.*pow(geoUnit(geoAvalanche(c.key^0x79aaf893u)),23./15.625);
+        if(slab) {
+            // Fit u^1.472 by a polynomial in sqrt(u) with fixed endpoints.
+            float u=geoUnit(geoTapMix(c.key^0x79aaf893u));
+            float size=u*mad(1.02030,sqrt(u),mad(-.03943,u,.01913));
+            c.score=mad(-6.,size,c.score);
+        }
         geoConsider(pair,c);
     }
 }
@@ -202,10 +216,10 @@ float geoFissure(GeoPair p,float3 q,uint seed,float chance) {
     float gap=p.b.score-p.a.score;
     if(dice.x>=chance || gap>.9) return 0.;
     float3 normal=(p.b.d-p.a.d)*(p.a.key<p.b.key?1.:-1.);
-    float span=max(.00001,length(normal));
-    normal/=span;
+    float invSpan=rsqrt(max(1.e-10,dot(normal,normal)));
+    normal*=invSpan;
     float3 t=normalize(cross(normal,abs(normal.y)<.8?float3(0,1,0):float3(1,0,0)));
-    float s=gap/(2.*span)*(p.a.key<p.b.key?-1.:1.);
+    float s=gap*(.5*invSpan)*(p.a.key<p.b.key?-1.:1.);
     float offset=dot(.5*(p.a.d+p.b.d),t)+.42*(dice.y-.5);
     float age=abs(s)/(.79*(.48+.52*dice.z));
     float kink=.054*(geoNoise(q*7.5,key)-.5)+.019*(geoNoise(q*23.,key)-.5);
@@ -352,7 +366,7 @@ GeoObject geoStone(float3 p,uint stream,uint band,float rate,float rounded,float
         int3 offset=int3(x,y,z);
         uint h=geoOffsetKey(owner,offset,stream);
         float3 d=float3(offset)+.43*(geoRandom(h)-.5)-jitter;
-        float plane=max(0.,2.*dot(d,r)/max(dot(d,d),1.e-6));
+        float plane=max(0.,2.*dot(d,r)*rcp(max(dot(d,d),1.e-6)));
         peak=max(peak,plane);
         float cube=plane*plane*plane;
         total+=cube*cube;

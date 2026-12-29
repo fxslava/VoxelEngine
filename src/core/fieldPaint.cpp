@@ -32,12 +32,10 @@ struct Painter::Impl {
         const float h=field.pitch(), radius=brush.radius;
         int a[3],b[3];
         for(int i=0;i<3;++i) {
-            if(brush.mode==Mode::Section && i==plane.axis) p[i]=plane.plane;
             const float c=(p[i]-field.origin[i])/h;
             if(!(std::abs(c)<1.e8f)) return false;
             a[i]=int(std::floor(c-radius/h));
             b[i]=int(std::floor(c+radius/h));
-            if(brush.mode==Mode::Section && i==plane.axis) a[i]=b[i]=int(std::floor(c));
         }
         // Every smoothing tap reads the same pre-dab image, even across a page seam.
         std::map<Key,Page> reads;
@@ -63,7 +61,6 @@ struct Painter::Impl {
                         field.origin[2]+(z+.5f)*h-p[2]};
                 if(brush.mode==Mode::Surface &&
                    std::abs(d[0]*normal[0]+d[1]*normal[1]+d[2]*normal[2])>.85f*h) continue;
-                if(brush.mode==Mode::Section) d[plane.axis]=0;
                 const float t=length(d)/radius;
                 if(t>1) continue;
                 float w=brush.falloff>0 ? std::min(1.f,(1-t)/brush.falloff) : 1;
@@ -113,7 +110,8 @@ bool Painter::begin(Id id,const Brush& b) {
     s.plane=overlay();
     if(!s.field.id || s.field.locked || !(b.radius>0 && b.radius<=24*s.field.pitch()) ||
        !(b.spacing>0 && b.spacing<=2) || !(b.falloff>=0 && b.falloff<=1) ||
-       !(b.strength>=0 && b.strength<=1) || s.plane.axis<0 || s.plane.axis>2) return false;
+       !(b.strength>=0 && b.strength<=1) || s.plane.axis<0 || s.plane.axis>2 ||
+       (b.mode==Mode::Section && !std::isfinite(s.plane.plane))) return false;
     for(float v:b.value) if(!(v>=0 && v<=1)) return false;
     s.brush=b;
     s.running=true;
@@ -124,6 +122,7 @@ void Painter::gap() { impl->connected=false; }
 bool Painter::move(Point p,Point normal) {
     auto& s=*impl;
     if(!s.running || !finite(p) || !finite(normal)) return false;
+    // The captured plane constrains only the center and spacing. Stamps use the full sphere.
     if(s.brush.mode==Mode::Section) p[s.plane.axis]=s.plane.plane;
     const float step=std::max(s.brush.radius*s.brush.spacing,.1f*s.field.pitch());
     if(!s.connected) {

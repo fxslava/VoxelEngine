@@ -154,6 +154,66 @@ void storage(const fs::path& out) {
              <<" evictions="<<db.stats(id).evictions<<"\n";
 }
 
+void sphericalSection() {
+    const auto saved=overlay();
+    for(int axis=0;axis<3;++axis) {
+        Library db;
+        Desc desc;
+        desc.name="section";
+        desc.resolution=1;
+        desc.ramPages=2;
+        const Id id=db.create(desc);
+        Painter tool(db);
+        Brush b;
+        b.mode=Mode::Section;
+        b.radius=3;
+        b.falloff=1;
+        b.value[0]=.8f;
+        const Point c{.5f,.5f,.5f};
+        auto sample=[&](float normal,float lateral=0) {
+            Point p=c;
+            p[axis]+=normal;
+            p[(axis+1)%3]+=lateral;
+            return db.sample(id,p)[0];
+        };
+        auto dab=[&](Op op) {
+            overlay().axis=axis;
+            overlay().plane=.5f;
+            b.op=op;
+            CHECK(tool.begin(id,b));
+            overlay().plane=20; // the captured plane, even if changed during a stroke
+            Point hit=c;
+            hit[axis]=100;
+            CHECK(tool.move(hit) && tool.end());
+            CHECK(std::abs(sample(-1)-sample(1))<1e-6f && std::abs(sample(1)-sample(0,1))<1e-6f);
+            CHECK(sample(3,1)==0 && sample(-3,1)==0);
+        };
+        dab(Op::Replace);
+        CHECK(std::abs(sample(1)-.8f*20/27)<1e-6f && sample(2)>0 && sample(2)<sample(1));
+        CHECK(tool.undo() && db.stats(id).pages==0 && tool.redo());
+        const float side=sample(1);
+        dab(Op::Subtract);
+        CHECK(sample(1)==0);
+        dab(Op::Add);
+        CHECK(sample(1)==side);
+        dab(Op::Smooth);
+        CHECK(sample(1)>0 && sample(1)<side);
+        const float smoothed=sample(1);
+        dab(Op::Erase);
+        CHECK(sample(1)<smoothed);
+        dab(Op::Fill);
+        CHECK(sample(0)==.8f && sample(-2)==.8f && sample(2)==.8f);
+        overlay().plane=.5f;
+        Point end=c;
+        end[(axis+1)%3]+=12;
+        end[axis]=-70;
+        CHECK(tool.begin(id,b) && tool.move(c) && tool.move(end) && tool.end());
+        for(int i=1;i<12;++i) CHECK(sample(-2,float(i))==.8f && sample(2,float(i))==.8f);
+        CHECK(tool.undo() && sample(1,6)==0 && tool.redo() && sample(1,6)==.8f);
+    }
+    overlay()=saved;
+}
+
 void brushes() {
     Library db;
     Desc d;
@@ -194,7 +254,9 @@ void brushes() {
     brush.value[1]=1;
     CHECK(stroke(Op::Replace)==1);
     float neighbor=db.sample(id,{.5f,.5f,.5f})[1];
-    CHECK(neighbor>0 && std::abs(stroke(Op::Smooth)-4*neighbor/6)<1.e-6f);
+    // The preceding spherical section also reached the negative Z neighbour.
+    const float zMinus=db.sample(id,{-.5f,.5f,-.5f})[1];
+    CHECK(zMinus>neighbor && neighbor>0 && std::abs(stroke(Op::Smooth)-(3*neighbor+zMinus)/6)<1.e-6f);
     brush.radius=1;
     brush.op=Op::Replace;
     CHECK(tool.begin(id,brush) && tool.move(center) && tool.move({5.5f,.5f,.5f}));
@@ -288,6 +350,7 @@ int main(int argc,char** argv) try {
     CHECK(argc==2 || argc==3);
     formats();
     storage(argv[1]);
+    sphericalSection();
     brushes();
     demo(argv[1]);
     if(argc==3) migration(argv[2]);

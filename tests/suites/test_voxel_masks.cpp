@@ -139,6 +139,34 @@ TEST_F(VoxelMasksTest, RawChannelsAreIndependentAcrossGroupsAndSupportIsAuthorit
     EXPECT_FLOAT_EQ(store.sample(1.f,.5f,.5f,0,1),.5f);
 }
 
+TEST_F(VoxelMasksTest, BC7ColormapCacheStoresOnlyEncodedBytesAndSlotLinks) {
+    std::memcpy(header.magic,"VVC1",4);
+    header.surface=1;
+    header.codec=1;
+    Page a;
+    a.support=1;
+    a.height[0]=512;
+    for (unsigned i=0;i<4;++i) a.bytes[16*i]=64;
+    Page b=a;
+    b.bytes[63]=73;
+    const Key other{1,0,0,0};
+    save({{{},a},{other,b}});
+    ASSERT_TRUE(store.openColor(file,1));
+    EXPECT_EQ(store.stats().ram,104u+3*sizeof(uint32_t));
+    Page out;
+    ASSERT_TRUE(store.read({},out));
+    out.bytes[255]=42;
+    ASSERT_TRUE(store.read({},out));
+    EXPECT_EQ(out.bytes[255],0);
+    EXPECT_EQ(out.height[0],512);
+    ASSERT_TRUE(store.read(other,out));
+    EXPECT_EQ(out.bytes[63],73);
+    ASSERT_TRUE(store.read({},out));
+    EXPECT_EQ(out.bytes[63],0);
+    EXPECT_EQ(store.stats().hits,1u);
+    EXPECT_EQ(store.stats().evictions,2u);
+}
+
 TEST_F(VoxelMasksTest, BC7ModeSixAnchorEndpointsAndIndexOrderMatchIndependentDecoder) {
     header.codec = 1;
     // Pillow BCN mode 7. Distinct p-bits, indices 0..15, XZ plane at Y=2.

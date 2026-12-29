@@ -64,10 +64,12 @@ struct Store::Impl {
     // Fixed pool with an intrusive MRU list and one cache handle per
     // occupied directory row. Negative lookups never reserve a slot.
     struct Slot {
-        Page page;
         uint32_t row=none, prev=none, next=none;
     };
     std::vector<Slot> slots;
+    // Keep the verified on-disk representation throughout residency. Only
+    // the caller's Page is padded to the maximum supported payload size.
+    std::vector<uint8_t> payloads;
     std::vector<uint32_t> handles;
     uint32_t head=none, tail=none, used=0;
 
@@ -147,8 +149,9 @@ bool Store::openDataset(const std::filesystem::path& path,size_t capacityPages,b
     state->cursor=state->payloadStart;
     state->handles.resize(h.count,none);
     state->slots.resize(std::min<size_t>({capacityPages,h.count,maxCache}));
+    state->payloads.resize(state->slots.size()*state->stride);
     state->totals.index=directory.capacity()*sizeof(Index)+state->handles.capacity()*sizeof(uint32_t);
-    state->totals.ram=state->slots.capacity()*sizeof(Impl::Slot);
+    state->totals.ram=state->slots.capacity()*sizeof(Impl::Slot)+state->payloads.capacity();
     data=std::move(state);
     return true;
 }
@@ -178,7 +181,7 @@ bool Store::read(Key key, Page& out) const {
     auto& slot=state.handles[row];
     if (slot!=none) {
         ++state.totals.hits;
-        out=state.slots[slot].page;
+        std::memcpy(&out,state.payloads.data()+slot*state.stride,state.stride);
     } else {
         if (!state.load(row,out)) return false;
         if (state.slots.empty()) return true;
@@ -189,7 +192,7 @@ bool Store::read(Key key, Page& out) const {
             ++state.totals.evictions;
         }
         state.slots[slot].row=row;
-        state.slots[slot].page=out;
+        std::memcpy(state.payloads.data()+slot*state.stride,&out,state.stride);
     }
     state.promote(slot);
     return true;

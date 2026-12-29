@@ -151,7 +151,7 @@ void FieldPanel::properties(EditorScene& scene,const Desc& active) {
     if(d.role==Role::Scalar) {
         const bool compatible=!populated || geology::compatibleGrid(d);
         ImGui::BeginDisabled(!compatible && !binding);
-        if(ImGui::Combo("Geology",&binding,"None\0Sandstone\0Talus\0Sand\0Rounded gravel\0"))
+        if(ImGui::Combo("Geology",&binding,"None\0Reddish Granite / ridge\0Talus\0Sand\0Rounded gravel\0"))
             geology::assign(d,binding);
         ImGui::EndDisabled();
         if(!compatible) ImGui::TextWrapped("Geology needs the Mountain grid. Start with an empty scalar field.");

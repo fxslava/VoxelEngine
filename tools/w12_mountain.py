@@ -16,7 +16,8 @@ from voxel_masks import HEIGHT, COLOR, ORIGIN, L0, digest
 N = 512
 STEP = 4096 // N
 PITCH = STEP * L0
-LABELS = ("Sandstone", "Talus", "Sand", "Rounded gravel")
+LABELS = ("Reddish Granite / ridge", "Talus", "Sand", "Rounded gravel")
+# Keep the stable VVF1 sandstone binding for existing seeds and the sandstone control.
 TAGS = ("sandstone", "talus", "sand", "gravel")
 
 
@@ -93,8 +94,8 @@ def classify(c, *, yellow=.095, warmth=.035, scree=27., lowland=-18., green=.006
     gravel = (1-ramp(h, lowland-16, lowland+16))*ramp(slope, 2, 6)*(1-ramp(slope, 12, 19))
     gravel *= ramp(detail, .0006, .0035)*(1-.8*sand)
     talus = loose*(1-.7*sand)*(1-.75*gravel)
-    sandstone = ochre*(1-.9*talus)*(1-.9*sand)*(1-.8*gravel)
-    masks = np.stack((sandstone, talus, sand, gravel), axis=-1)*bare[..., None]
+    ridge = ochre*(1-.9*talus)*(1-.9*sand)*(1-.8*gravel)
+    masks = np.stack((ridge, talus, sand, gravel), axis=-1)*bare[..., None]
     masks /= np.maximum(1, masks.sum(axis=-1, keepdims=True))
     masks[masks < 1/255] = 0
     return masks.astype(np.float32)
@@ -169,7 +170,7 @@ def archive(out, masks, support):
         if not len(keys):
             raise ValueError(f"{tag} has no support, check thresholds")
         write(struct.pack("<Q", i+1))
-        string("Mountain / "+LABELS[i])
+        string(LABELS[i] if i == 0 else "Mountain / "+LABELS[i])
         string(f"[geology:{tag}] RGB16 and macro slope study")
         # R8 runtime, scalar, linear, zero fallback, independent CPU/GPU/disk limits.
         write(struct.pack("<3I4fI4f5I", 0, 0, 1, *ORIGIN, L0, 3, 0, 0, 0, 0,
@@ -180,7 +181,7 @@ def archive(out, masks, support):
         for key, page, explicit in zip(keys, payload, mixed):
             write(key.tobytes()+struct.pack("<I", 2 if explicit else 1))
             write(page.tobytes() if explicit else page[0].tobytes())
-        stats[tag] = dict(pages=len(keys), activeCells=int(np.count_nonzero(pages)),
+        stats[tag] = dict(label=LABELS[i], pages=len(keys), activeCells=int(np.count_nonzero(pages)),
                           activeColumns=int(np.count_nonzero(weight)), mean=float(weight.mean()),
                           max=float(weight.max()), constants=int(np.count_nonzero(~mixed)))
     out.write(struct.pack("<I", crc))
@@ -213,7 +214,7 @@ if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path, help="New output directory within the development slot")
     parser.add_argument("--yellow", type=float, default=.095, help="Normalized min(R,G) minus B for sand")
-    parser.add_argument("--warmth", type=float, default=.035, help="Normalized R minus G for sandstone")
+    parser.add_argument("--warmth", type=float, default=.035, help="Normalized R minus G for the ridge")
     parser.add_argument("--scree", type=float, default=27., help="Central macro slope in degrees")
     parser.add_argument("--lowland", type=float, default=-18., help="Half strength gravel elevation in metres")
     parser.add_argument("--green", type=float, default=.006, help="Normalized green excess rejection start")

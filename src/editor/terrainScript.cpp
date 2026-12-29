@@ -199,6 +199,16 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         LOG_INFO("[IsolationScript] frame {} {}",frame,action.dump());
         return ++index==commands->list.size();
     }
+    if (op=="fieldSave") {
+        // Export only the live field library. Never replace a previous replay or scene.
+        const auto output=std::filesystem::u8path(path).parent_path() / "painted";
+        if(!std::filesystem::create_directory(output))
+            throw std::runtime_error("Field replay destination already exists");
+        auto& db=core::fields::library();
+        if(!db.save(output / "fields.vvf")) throw std::runtime_error(db.error());
+        LOG_INFO("[FieldScript] fieldSave frame {} {}",frame,output.string());
+        return ++index==commands->list.size();
+    }
     if (op=="fieldView" || op=="fieldDab" || op=="fieldProbe" || op=="fieldUndo" || op=="fieldRedo") {
         namespace vf=core::fields;
         auto& db=vf::library();

@@ -14,6 +14,8 @@ PROFILES = [(256, .5), (512, 1), (256, 1), (512, .5)]
 
 
 def configure(root, pool, target, budget):
+    os.environ.pop('ISOLITH_GEO_MOVING_BATCH',None)
+    os.environ['ISOLITH_GEO_RETAIN']='1'
     os.environ.update(ISOLITH_GEO_FIELDS=str(root/'fields/granite/Mountain.vvf'),
         ISOLITH_MATERIALS='1', ISOLITH_GEO_ENABLE='1', ISOLITH_GEO_EVAL='1',
         ISOLITH_GEO_BATCH=str(budget), ISOLITH_GEO_GRANITE='1',
@@ -42,8 +44,12 @@ def sweep(root, legacy):
             # 24 camera moves, then return to the exact original pose.
             dwell = max(100 if target==.5 else 115,
                         50 + math.ceil((120000 if target==.5 else 325000)/(budget or 1000000)))
-            if pool==256 and target==1:
-                dwell=min(dwell,260)
+            # The stock profiler wraps at 384 rows. Keep its absolute-clock
+            # event stream on long runs to retain the first frames as well.
+            if dwell+52>384:
+                os.environ['ISOLITH_GRASS_PIPELINE']='1'
+            else:
+                os.environ.pop('ISOLITH_GRASS_PIPELINE',None)
             x,y,z,pitch,pivot = POSES['Close']
             route = [dict(op='teleport',atFrame=dwell+i,eye=[x+.14*min(i+1,23-i),y,z])
                      for i in range(24)]

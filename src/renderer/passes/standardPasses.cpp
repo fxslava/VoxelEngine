@@ -2,6 +2,13 @@
 #include "material/materialPass.h"
 #ifdef VOXEL_DX12_ONLY
 #include "renderer/passes/grassPass.h"
+#include "renderer/passes/fieldPass.h"
+
+core::fields::Residency core::fields::residency(Id id) {
+    const auto& counters=renderer::FieldPass::diagnostics;
+    const auto it=counters.find(id);
+    return it==counters.end() ? Residency{} : it->second;
+}
 #endif
 #include "renderer/terrainLighting.h"
 #include "core/debugVariable.h"
@@ -469,6 +476,7 @@ namespace renderer {
     void OutputPass::initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
         globalRootSignature = globalRS;
 #ifdef VOXEL_DX12_ONLY
+        fields=std::make_shared<FieldPass>(device, globalRS, pManager);
         grassPass=std::make_shared<GrassPass>(*pManager);
         masks=std::make_shared<VoxelMaskPass>(device, globalRS, pManager);
         colormap=std::make_shared<VoxelMaskPass>(device, globalRS, pManager,true);
@@ -551,6 +559,7 @@ namespace renderer {
         const bool lit=terrainView && !isGBufferDebugMode(ctx.viewMode);
         grassPass->add(graph,ctx,view,masks->channelZero(),lit ? *terrainView : TerrainMaterialView{},
                        colormap->channelZero());
+        fields->add(graph,ctx);
 #endif
         if (outputTarget == OutputTarget::Offscreen) {
             struct HandoffData { rgResourceHandle target; };

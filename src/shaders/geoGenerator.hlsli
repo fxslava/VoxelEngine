@@ -118,11 +118,7 @@ void geoConsider(inout GeoPair pair,GeoSite c) {
 // or a coarse LOD can put a sample outside it, so test the actual cell.
 groupshared int3 geoCacheBase[2];
 groupshared uint geoSiteKey[4][64];
-groupshared float geoSlabPower[2][64];
 
-float geoPower(uint key) {
-    return pow(geoUnit(geoAvalanche(key^0x79aaf893u)),23./15.625);
-}
 void geoPrepareSites(float3 center,uint seed,uint lane) {
     int3 offset=int3(lane&3,(lane>>2)&3,lane>>4)-1;
     int3 dense=int3(floor(center-.5));
@@ -136,7 +132,6 @@ void geoPrepareSites(float3 center,uint seed,uint lane) {
         uint key=geoKey(slab+offset,salt^0x9fe5a9c7u);
         geoSiteKey[2*layer][lane]=geoKey(dense+offset,salt);
         geoSiteKey[2*layer+1][lane]=key;
-        geoSlabPower[layer][lane]=geoPower(key);
     }
     GroupMemoryBarrierWithGroupSync();
 }
@@ -161,23 +156,27 @@ void geoBlocks(inout GeoPair pair,float3 q,uint seed,bool slab,uint layer) {
 #else
     [loop]
 #endif
-    for(int y=-1;y<=1;++y)
-    [unroll] for(int x=-1;x<=1;++x) {
-        int3 offset=int3(x,y,z);
-        GeoSite c;
-        float power=0.;
+    for(int y=-1;y<=1;++y) {
+        // Fetch each contiguous x row as one branch. Only the integer
+        // hashes cross lanes. Evaluate the original FP32 score in place.
+        uint3 keys;
         [branch] if(cached) {
-            int i=index+x+4*y+16*z;
-            c.key=geoSiteKey[2*layer+uint(slab)][i];
-            if(slab) power=geoSlabPower[layer][i];
+            int i=index+4*y+16*z;
+            uint table=2*layer+uint(slab);
+            keys=uint3(geoSiteKey[table][i-1],geoSiteKey[table][i],geoSiteKey[table][i+1]);
         } else {
-            c.key=geoKey(origin+offset,seed);
-            if(slab) power=geoPower(c.key);
+            [unroll] for(int x=-1;x<=1;++x)
+                keys[x+1]=geoKey(origin+int3(x,y,z),seed);
         }
-        c.d=(float3(offset)-local+(geoRandom(c.key)-.5)*(slab?.42:.24))*stride;
-        c.score=dot(c.d,c.d);
-        if(slab) c.score-=6.*power;
-        geoConsider(pair,c);
+        [unroll] for(int x=-1;x<=1;++x) {
+            int3 offset=int3(x,y,z);
+            GeoSite c;
+            c.key=keys[x+1];
+            c.d=(float3(offset)-local+(geoRandom(c.key)-.5)*(slab?.42:.24))*stride;
+            c.score=dot(c.d,c.d);
+            if(slab) c.score-=6.*pow(geoUnit(geoAvalanche(c.key^0x79aaf893u)),23./15.625);
+            geoConsider(pair,c);
+        }
     }
 }
 float geoBlockHeight(GeoSite c,float3 warp,uint octaves) {

@@ -199,7 +199,7 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         LOG_INFO("[IsolationScript] frame {} {}",frame,action.dump());
         return ++index==commands->list.size();
     }
-    if (op=="fieldView" || op=="fieldDab" || op=="fieldUndo" || op=="fieldRedo") {
+    if (op=="fieldView" || op=="fieldDab" || op=="fieldProbe" || op=="fieldUndo" || op=="fieldRedo") {
         namespace vf=core::fields;
         auto& db=vf::library();
         auto& display=vf::overlay();
@@ -219,7 +219,17 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
                 d.id=db.create(d);
             }
             if(!d.id) throw std::invalid_argument("Unknown field "+name);
-            if(op=="fieldView") {
+            if(op=="fieldProbe") {
+                const auto p=action.at("center").get<vf::Point>();
+                const float expected=action.at("expected").get<float>();
+                if(d.role!=vf::Role::Scalar || !std::isfinite(p[0]) || !std::isfinite(p[1]) ||
+                   !std::isfinite(p[2]) || !(expected>=0 && expected<=1))
+                    throw std::invalid_argument("Invalid scalar field probe");
+                const float found=db.sample(d.id,p)[0];
+                LOG_INFO("[FieldProbe] {} frame {} value {} expected {}",name,frame,found,expected);
+                if(!(std::abs(found-expected)<=1.e-6f))
+                    throw std::runtime_error("Unexpected sample of "+name);
+            } else if(op=="fieldView") {
                 if(action.contains("gpuPages") || action.contains("format")) {
                     d.gpuPages=action.value("gpuPages",d.gpuPages);
                     d.format=vf::Format(action.value("format",unsigned(d.format)));

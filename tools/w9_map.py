@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 
-def mapped(runtime, migration, lod=None, reference=False):
+def mapped(runtime, migration, lod=None, reference=False, *, color_lod=None, color_bc7=False):
     inputs=json.loads((runtime/'inputs.json').read_text())['assets']
     report=json.loads((migration/'migration.json').read_text())
     if report['inputOids']!={k:v['oid'] for k,v in inputs.items()}:
@@ -22,6 +22,17 @@ def mapped(runtime, migration, lod=None, reference=False):
         if hashlib.sha256(target.read_bytes()).hexdigest()!=item['outputSha256']:
             raise ValueError(key)
         files[key]=target
+        if color := item.get('colormap'):
+            name='Mountain.Color.L'+str(color_lod or report['defaultLod'])
+            info=report['datasets'][name]
+            if color_bc7:
+                if 'bc7' not in info:
+                    raise ValueError('Run the conversion with --color-bc7 first')
+                info=info['bc7']
+            field=target.with_name(name+('.bc7.vvc' if color_bc7 else '.vvc'))
+            if hashlib.sha256(field.read_bytes()).hexdigest()!=info['sha256']:
+                raise ValueError(field)
+            files[Path(key).with_name(color).as_posix()]=field
         mask=target.with_name(item['dataset'])
         if mask.name.startswith('Mountain.'):
             name='Mountain.L'+str(lod or report['defaultLod'])
@@ -42,9 +53,11 @@ if __name__=='__main__':
     p.add_argument('migration',type=Path)
     p.add_argument('--runtime',type=Path,default=Path('out/dev/src/editor'))
     p.add_argument('--lod',type=int,choices=[2,3])
+    p.add_argument('--color-lod',type=int,choices=[2,3])
+    p.add_argument('--color-bc7',action='store_true')
     p.add_argument('--reference',action='store_true')
     a=p.parse_args()
-    files=mapped(a.runtime,a.migration.resolve(),a.lod,a.reference)
+    files=mapped(a.runtime,a.migration.resolve(),a.lod,a.reference,color_lod=a.color_lod,color_bc7=a.color_bc7)
     if any((a.runtime/k).exists() for k in files):
         raise ValueError('Local input would override migration')
     (a.runtime/'assets.tsv').write_text(''.join(f'{k}\t{v}\n' for k,v in files.items()),encoding='utf8')

@@ -109,13 +109,13 @@ The scene stores `version` 1, a sibling `file` such as `Mountain.Color.L2.vvc`, 
 The VVC1 file uses the VVM1 layout with its own four-byte magic, one group and height attachment enabled. Each occupied cell holds straight linear RGB and coverage alpha. In RGBA8 the alpha is 255 when supported and 0 otherwise. A supported black texel is valid. The 64-bit support field remains authoritative for sparse addressing. Decoder interpolation weights each valid color by coverage then divides by the accumulated coverage.
 
 ~~~powershell
-python -B tools/voxel_masks.py --output $migration --color-bc7
+python -B tools/voxel_masks.py --output $migration --reference
 python -B tools/w101_color_check.py $migration
 python -B tools/w9_fidelity.py --colormaps "$migration/assets/scenes" --output "$reports/color-fidelity.json"
 python -B tools/w9_map.py $migration --color-lod 3
 ~~~
 
-Both RGBA8 levels are always produced. Omit `--color-bc7` during ordinary conversion to skip the experimental encodings. To bind an encoded copy, also supply `--color-bc7` to the mapping tool. Its `--color-lod` is separate from the distribution mask's `--lod`. The source check uses the resolved runtime's inputs.json, with `--runtime` available for a subset migration. It compares all covered samples against direct FP64 integration of the original RGB16 map and verifies the mask mapping stays fixed. The fidelity check uses Pillow's independent BC7 decoder and checks page CRCs, keys, support and heights before comparing texels.
+The default conversion writes BC7 mode 6 at both levels. Add `--reference` for the RGBA8 oracles used by both checks above. Use `--no-color-bc7` to bind a reference in the mapping tool or to produce RGBA8 alone in the converter. The mapper follows the manifest by default, including for older migrations. Its `--color-lod` is separate from the distribution mask's `--lod`. The source check uses the resolved runtime's inputs.json, with `--runtime` available for a subset migration. It compares all covered samples against direct FP64 integration of the original RGB16 map and verifies the mask mapping stays fixed. The fidelity check uses Pillow's independent BC7 decoder and checks page CRCs, keys, support and heights before comparing texels.
 
 | Measured field | L2 | L3 |
 | --- | ---: | ---: |
@@ -128,4 +128,4 @@ Both RGBA8 levels are always produced. Omit `--color-bc7` during ordinary conver
 | Mean absolute BC7 RGB error vs RGBA8 | 0.00495 | 0.00438 |
 | Maximum absolute BC7 R/G/B error in byte levels | 25 / 16 / 9 | 22 / 13 / 8 |
 
-The RGBA8 reference stayed within 0.001961 per linear channel. On both grids BC7 reduced stored bytes by about 61%, with zero nonzero texels outside support. Its supported alpha is 254, and its 99th-percentile absolute RGB errors reached 8 / 5 / 4 byte levels. The default stays RGBA8 to preserve the measured root colors. These measurements describe the offline field, before runtime surface rejection or page residency.
+The RGBA8 reference stayed within 0.001961 per linear channel. On both grids BC7 reduced stored bytes by about 61%, with zero nonzero texels outside support. Its supported alpha is 254, and its 99th-percentile absolute RGB errors reached 8 / 5 / 4 byte levels. BC7 is the runtime default to reduce disk and resident memory. RGBA8 remains the source comparison reference. These measurements describe the offline field, before runtime surface rejection or page residency.

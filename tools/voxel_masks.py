@@ -291,7 +291,7 @@ def frozen_layer(root, key, world):
 
 
 def convert(inputs, output, default_lod=2, reference=False, local_root=None, *,
-            color_bc7=False, color_fallback=None):
+            color_bc7=True, color_fallback=None):
     started = perf_counter()
     assets = inputs["assets"]
     if local_root is None:
@@ -332,12 +332,11 @@ def convert(inputs, output, default_lod=2, reference=False, local_root=None, *,
         pages, metrics = rasterize(elevation, None, lod, color_l2=color_l2)
         name = f"Mountain.Color.L{lod}"
         args = (lod, ORIGIN, L0 * 2**lod, *pages)
-        report = write_vvm(scenes / f"{name}.vvc", *args, reference=True, colormap=True)
+        report = write_vvm(scenes / f"{name}.vvc", *args, reference=not color_bc7, colormap=True)
         report.update(metrics, seconds=perf_counter() - tick)
-        if color_bc7:
-            tick = perf_counter()
-            report["bc7"] = write_vvm(scenes / f"{name}.bc7.vvc", *args, colormap=True)
-            report["bc7"]["seconds"] = perf_counter() - tick
+        if reference and color_bc7:
+            report["reference"] = write_vvm(scenes / f"{name}.rgba8.vvc", *args,
+                                             reference=True, colormap=True)
         manifest["datasets"][name] = report
         print(name, report, flush=True)
         del pages, args
@@ -408,7 +407,8 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True, help="New destination folder")
     parser.add_argument("--default-lod", type=int, choices=(2, 3), default=2)
     parser.add_argument("--reference", action="store_true", help="Also write uncompressed RGBA8 oracles")
-    parser.add_argument("--color-bc7", action="store_true", help="Also encode experimental BC7 colormaps")
+    parser.add_argument("--color-bc7", action=argparse.BooleanOptionalAction, default=True,
+                        help="Encode BC7 color fields by default. Use --no-color-bc7 for RGBA8 only.")
     parser.add_argument("--color-fallback", type=float, nargs=3, metavar=("R", "G", "B"),
                         help="Linear colormap fallback (default: measured mean)")
     parser.add_argument("--local-root", type=Path, help="Root containing pinned legacy assets (default primary checkout)")

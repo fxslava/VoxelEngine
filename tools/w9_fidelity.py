@@ -114,8 +114,10 @@ def read_dataset(path, codec, magic=b"VVM1"):
 def compare(directory, lod, *, colormap=False):
     if colormap:
         magic = b"VVC1"
-        ref = directory / f"Mountain.Color.L{lod}.vvc"
-        bc = directory / f"Mountain.Color.L{lod}.bc7.vvc"
+        ref = directory / f"Mountain.Color.L{lod}.rgba8.vvc"
+        bc = directory / f"Mountain.Color.L{lod}.vvc"
+        if not ref.is_file() and (directory / f"Mountain.Color.L{lod}.bc7.vvc").is_file():
+            ref, bc = bc, directory / f"Mountain.Color.L{lod}.bc7.vvc"
     else:
         magic = b"VVM1"
         ref = directory / f"Mountain.L{lod}.rgba8.vvm"
@@ -146,7 +148,7 @@ def compare(directory, lod, *, colormap=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scenes", type=Path, help="directory with Mountain.L{2,3}[.rgba8].vvm")
-    parser.add_argument("--colormaps", type=Path, help="directory with Mountain.Color.L{2,3}[.bc7].vvc")
+    parser.add_argument("--colormaps", type=Path, help="directory with Mountain.Color.L{2,3}[.rgba8].vvc")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     known = np.frombuffer(bytes.fromhex("40c01ff40302fe1f1132547698badcfe"), dtype=np.uint8)

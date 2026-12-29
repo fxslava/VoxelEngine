@@ -64,7 +64,7 @@ def check(runtime, migration):
     binding = scene["voxelColormap"]
     key = "assets/scenes/" + binding["file"]
     for lod in (2, 3):
-        files = mapped(runtime, migration, color_lod=lod)
+        files = mapped(runtime, migration, color_lod=lod, color_bc7=False)
         if any(files[k] != path for k, path in baseline.items() if k != key):
             raise ValueError("Changing colormap LOD changed another input")
         result[lod] = check_level(files[key], lod, source)

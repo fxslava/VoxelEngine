@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 
-def mapped(runtime, migration, lod=None, reference=False, *, color_lod=None, color_bc7=False):
+def mapped(runtime, migration, lod=None, reference=False, *, color_lod=None, color_bc7=None):
     inputs=json.loads((runtime/'inputs.json').read_text())['assets']
     report=json.loads((migration/'migration.json').read_text())
     if report['inputOids']!={k:v['oid'] for k,v in inputs.items()}:
@@ -25,11 +25,14 @@ def mapped(runtime, migration, lod=None, reference=False, *, color_lod=None, col
         if color := item.get('colormap'):
             name='Mountain.Color.L'+str(color_lod or report['defaultLod'])
             info=report['datasets'][name]
-            if color_bc7:
-                if 'bc7' not in info:
-                    raise ValueError('Run the conversion with --color-bc7 first')
-                info=info['bc7']
-            field=target.with_name(name+('.bc7.vvc' if color_bc7 else '.vvc'))
+            # Honor the scene's primary codec by default, including old migrations.
+            if color_bc7 is not None:
+                codec='BC7_UNORM' if color_bc7 else 'RGBA8'
+                if info['codec']!=codec:
+                    info=info.get('bc7' if color_bc7 else 'reference')
+                    if not info or info['codec']!=codec:
+                        raise ValueError(f'{name} lacks {codec}. Reconvert with --reference.')
+            field=target.with_name(info['file'])
             if hashlib.sha256(field.read_bytes()).hexdigest()!=info['sha256']:
                 raise ValueError(field)
             files[Path(key).with_name(color).as_posix()]=field
@@ -54,7 +57,8 @@ if __name__=='__main__':
     p.add_argument('--runtime',type=Path,default=Path('out/dev/src/editor'))
     p.add_argument('--lod',type=int,choices=[2,3])
     p.add_argument('--color-lod',type=int,choices=[2,3])
-    p.add_argument('--color-bc7',action='store_true')
+    p.add_argument('--color-bc7',action=argparse.BooleanOptionalAction,default=None,
+                   help='Override the migrated codec. --no-color-bc7 selects an RGBA8 reference.')
     p.add_argument('--reference',action='store_true')
     a=p.parse_args()
     files=mapped(a.runtime,a.migration.resolve(),a.lod,a.reference,color_lod=a.color_lod,color_bc7=a.color_bc7)

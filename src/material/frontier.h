@@ -18,6 +18,15 @@ struct MaterialCamera {
     std::array<float,3> direction{};
     bool remember=false, recall=false;
 };
+// The GPU stores level codes as lod+4. The editor halves step for each
+// refinement. Extend the coarse end equally so Vista and fallback retain
+// their physical footprint, including on an unrefined legacy layout.
+inline int rootLod(const Settings& s) {
+    return 3+(s.geology ? s.refinement : 0);
+}
+inline bool supported(Key k,const Settings& s) {
+    return k.lod>=-4 && k.lod<=rootLod(s);
+}
 inline float span(const Settings& s, int lod) {
     return (s.step/16.f)*float(4 << (lod+4));
 }
@@ -78,7 +87,8 @@ class MaterialFrontier {
     }
 
     void bootstrap(const MaterialCamera& eye,const Settings& s) {
-        const auto w=span(s,3);
+        const int root=rootLod(s);
+        const auto w=span(s,root);
         const float origin[]={s.ox,s.oy,s.oz};
         const float camera[]={eye.x,eye.y,eye.z};
         for (const auto& region:*eye.bootstrap) {
@@ -97,7 +107,7 @@ class MaterialFrontier {
                         auto dx=(x+.5f)*w+s.ox-eye.x;
                         auto dy=(y+.5f)*w+s.oy-eye.y;
                         auto dz=(z+.5f)*w+s.oz-eye.z;
-                        note({x,y,z,3},dx*dx+dy*dy+dz*dz,true,false);
+                        note({x,y,z,root},dx*dx+dy*dy+dz*dz,true,false);
                     }
         }
     }
@@ -113,7 +123,7 @@ class MaterialFrontier {
     };
     std::array<ViewRoots,4> history{};
     void revisit(const MaterialCamera& eye,const Settings& s,uint64_t epoch) {
-        const float width=span(s,3);
+        const float width=span(s,rootLod(s));
         auto* oldest=&history.front();
         for (auto& h:history) {
             if (h.stamp<oldest->stamp) oldest=&h;
@@ -162,15 +172,16 @@ public:
         if (slots.empty()) slots.resize(1024);
         std::fill(slots.begin(),slots.end(),0u);
         if (eye.bootstrap) bootstrap(eye,s);
+        const int root=rootLod(s);
         for (auto k:input) {
-            if (k.lod < -4 || k.lod > 3) continue;
+            if (!supported(k,s)) continue;
             const auto w=span(s,k.lod);
             float dx=(k.x+.5f)*w+s.ox-eye.x;
             float dy=(k.y+.5f)*w+s.oy-eye.y;
             float dz=(k.z+.5f)*w+s.oz-eye.z;
             float d=dx*dx+dy*dy+dz*dz;
-            note(k,d,k.lod==3,true);
-            if (k.lod<3) coverTaps(k,3,[&](Key parent){note(parent,d,true,false);});
+            note(k,d,k.lod==root,true);
+            if (k.lod<root) coverTaps(k,root,[&](Key parent){note(parent,d,true,false);});
         }
 
         if (eye.remember || eye.recall) revisit(eye,s,epoch);
@@ -206,8 +217,8 @@ public:
         // A ready intermediate level may be sharper than the bootstrap.
         // Keep its complete filter footprint while refinement is pending.
         for (const auto& r:entries) {
-            if (r.key.lod>=2) continue;
-            core::virtualPages::ancestors(r.key.lod,[](int l){return l<2;},
+            if (r.key.lod>=root-1) continue;
+            core::virtualPages::ancestors(r.key.lod,[root](int l){return l<root-1;},
                 [](int l){return l+1;},[&](int level){
                     bool complete=true;
                     coverTaps(r.key,level,[&](Key k){complete &= cache.ready(k);});

@@ -300,7 +300,10 @@ public:
     }
     bool configure(const Settings& s) {
         if(s.lod<5||s.lod>7||(s.components!=32&&s.components!=256)||!(s.step>0))throw std::invalid_argument("Wave6 layout");
-        bool changed=!stride || std::tie(s.scene,s.source,s.geology,s.field,s.lod,s.components,s.seed,s.ox,s.oy,s.oz,s.step)!=
+        if(s.geology && (s.refinement<0 || s.refinement>5))
+            throw std::invalid_argument("Invalid geology refinement");
+        const bool changed=!stride || rootLod(s)!=rootLod(prev) ||
+            std::tie(s.scene,s.source,s.geology,s.field,s.lod,s.components,s.seed,s.ox,s.oy,s.oz,s.step)!=
             std::tie(prev.scene,prev.source,prev.geology,prev.field,prev.lod,prev.components,prev.seed,prev.ox,prev.oy,prev.oz,prev.step);
         if(changed){
             frontier.resetHistory();
@@ -337,16 +340,16 @@ public:
             s.hits=s.requested-frontier.misses();
         } else {
             // Ordered explicit requests used by the standalone W6 oracle.
-            s.requested=U(demand.size());s.hits=0;
+            s.requested=0;s.hits=0;
             for(auto k:demand) {
+                if(!supported(k,s)) continue;
+                ++s.requested;
                 if(decoded.find(k,epoch).slot!=~0u && decoded.ready(k))++s.hits;
                 else if(s.decode && need.size()<limit)need.push_back(k);
             }
         }
         for(auto k:need){
-            if(k.lod<-4||k.lod>3)continue;
-            int n=1<<(s.lod-k.lod-2);
-            int x=divFloor(k.x,n),y=divFloor(k.y,n),z=divFloor(k.z,n);
+            if(!supported(k,s))continue;
             Job j{};j.key=k;j.seed=s.seed;j.latentLod=s.lod;j.components=stride;
             j.ox=s.ox;j.oy=s.oy;j.oz=s.oz;j.step=s.step;j.gain=s.gain;j.layer=1;
             if (s.geology) {
@@ -356,6 +359,10 @@ public:
                 preview[j.slot]=0;
                 continue;
             }
+            // Only the latent path uses the 5..7 control grid. A refined
+            // geology root may exceed that grid's LOD entirely.
+            const int n=1<<(s.lod-k.lod-2);
+            const int x=divFloor(k.x,n),y=divFloor(k.y,n),z=divFloor(k.z,n);
             j.flags=side&&x>=0&&z>=0&&x<int(side)-1&&z<int(side)-1;
             bool valid=true;
             for(int i=0;i<4;++i) valid&=(j.surface[i]=vectorAt(x+(i&1),0,z+(i>>1),true))!=~0u;

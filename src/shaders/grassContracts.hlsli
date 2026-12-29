@@ -51,7 +51,7 @@ struct FieldInfo { float3 origin; float pitch; uint offset,buckets,linearFilter,
 cbuffer GrassColormap : register(b3) {
     float3 colorOrigin; float colorPitch;
     uint colorBuckets,colorStride; float colorTolerance,materialRefinement;
-    float3 sceneFallback; uint colorPad;
+    float3 sceneFallback; uint terrainRefinement;
     FieldInfo vegetationEdit,albedoEdit;
     float4 boxLo,boxHi;
 };

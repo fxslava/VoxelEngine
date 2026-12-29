@@ -27,11 +27,18 @@ BladeVertex grassVertex(float4 orientation,uint rootXZ,uint albedo,float3 offset
     return result;
 }
 
+// Grass keeps its original physical distance bands, even when the terrain
+// adds finer levels. Only the table code shifts, never the retry stamp.
+float grassMaterialLevel(float3 pos) {
+    float pitch=w6Grid.w*float(1u<<terrainRefinement);
+    return clamp(log2(max(distance(eye,pos)/(pitch*170.),1.)),0.,7.);
+}
+
 // Read the same trilinear footprint as deferred lighting. Missing taps
 // simply leave the coarse field in control. No feedback or page admission.
 bool refineRoot(float3 pos,inout float3 rgb) {
-    float level=w6Level(pos);
-    uint lod=uint(level);
+    float level=grassMaterialLevel(pos);
+    uint lod=uint(level)+terrainRefinement;
     W6Material fine,coarse;
     if(!w6Filter(pos,lod,fine)) return false;
     float f=frac(level);
@@ -195,7 +202,7 @@ void Generate(uint3 groupId : SV_GroupID,uint lane : SV_GroupIndex) {
         bool bake=(draw==lod);
         [branch] if(bake) {
             uint band=1;
-            if(w6Grid.w>0 && materialRefinement>0) band+=uint(round(w6Level(plant.pos)*4));
+            if(w6Grid.w>0 && materialRefinement>0) band+=uint(round(grassMaterialLevel(plant.pos)*4));
             ready=(((materialRevision+chunk.reserved)<<8)&0x00ffff00u) | band;
             waiting=ready | ((1u+materialPublication%255u)<<24);
             if(previous==ready || previous==waiting) {

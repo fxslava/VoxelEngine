@@ -10,5 +10,6 @@ struct TerrainMaterialView {
     uint64_t pool=0, table=0;
     DirectX::XMFLOAT4 grid{};
     uint32_t revision=0, publication=0;
+    uint32_t refinement=0; // Extra finer levels ahead of the legacy grid.
 };
 }

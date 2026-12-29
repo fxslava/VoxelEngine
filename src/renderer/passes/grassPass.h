@@ -50,7 +50,7 @@ class GrassPass {
         U buckets=0,stride=0;
         float tolerance=1,refinement=0;
         float fallback[3]{};
-        U pad=0;
+        U terrainRefinement=0;
         grass::Correction vegetation,color;
         dxcompute::BoxClip box;
     };
@@ -400,23 +400,27 @@ class GrassPass {
         }
         const float refinement=overrideRefinement>=0 ? overrideRefinement : g.materialRefinement;
         const U published=color.publication ? *color.publication : 0;
-        if(lastSource!=color.revision || lastMaterial!=terrain.revision || lastRefinement!=refinement) {
+        // Colormap-only blades do not depend on terrain generation.
+        const U materialRevision=refinement>0 ? terrain.revision : 0;
+        const U materialPublication=refinement>0 ? terrain.publication : 0;
+        if(lastSource!=color.revision || lastMaterial!=materialRevision || lastRefinement!=refinement) {
             ++revision;
             lastSource=color.revision;
-            lastMaterial=terrain.revision;
+            lastMaterial=materialRevision;
             lastRefinement=refinement;
         }
         // A publication wakes pending roots without requesting a terrain brick.
-        if(lastColor!=published || lastPublication!=terrain.publication) {
+        if(lastColor!=published || lastPublication!=materialPublication) {
             ++retry;
             lastColor=published;
-            lastPublication=terrain.publication;
+            lastPublication=materialPublication;
         }
         const TintParams tint{terrain.grid,revision,retry,U(legacy),
                               g.grassInfluence,{g.grassColor[0],g.grassColor[1],g.grassColor[2]},g.brightness};
         ColorParams colors{};
         colors.box=dxcompute::BoxClip(section.box);
         colors.refinement=refinement;
+        colors.terrainRefinement=terrain.refinement;
         std::copy_n(view.fallback.data(),3,colors.fallback);
         if(color.address && view.colormap) {
             const auto h=view.colormap->header();

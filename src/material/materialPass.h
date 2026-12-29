@@ -209,14 +209,25 @@ class MaterialPass {
         // On ring retirement a moved cut can also hide a previously seen
         // brick. Include the low halo sampled by Gather's (q+1)>>2 tap.
         const auto plane = dxcompute::sectionClip();
-        if (plane.x != 0 || plane.y != 0 || plane.z != 0) {
+        const auto& box = core::fields::overlay().box;
+        const auto signBox = dxcompute::BoxClip(box).lo.w;
+        if (plane.x != 0 || plane.y != 0 || plane.z != 0 || signBox) {
             const float sign = plane.x + plane.y + plane.z;
             const float origin = plane.x*s.ox + plane.y*s.oy + plane.z*s.oz;
             const float support = sign > 0 ? 1.f : .25f;
             demand.erase(std::remove_if(demand.begin(),demand.end(),[&](Key k) {
                 const float position = plane.x*k.x + plane.y*k.y + plane.z*k.z;
                 const float pitch = (s.step/16.f) * float(4 << (k.lod+4));
-                return origin + plane.w + (position + support)*pitch < -pitch*.001f;
+                if (origin + plane.w + (position + support)*pitch < -pitch*.001f) return true;
+                if (!signBox) return false;
+                const float start[3] = {s.ox+k.x*pitch,s.oy+k.y*pitch,s.oz+k.z*pitch};
+                bool enclosed = true;
+                for (int i=0; i<3; ++i) {
+                    const auto low = start[i]-.251f*pitch, high = start[i]+1.001f*pitch;
+                    if (low>box.bounds.hi[i] || high<box.bounds.lo[i]) return signBox>0;
+                    enclosed &= low>box.bounds.lo[i] && high<box.bounds.hi[i];
+                }
+                return signBox<0 && enclosed;
             }),demand.end());
             vgtrace::mark("Section material rejects",count-demand.size());
         }

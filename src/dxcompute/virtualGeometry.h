@@ -43,8 +43,12 @@ namespace dxcompute {
         using Ops = std::vector<compute::svo::GeometryOperation>;
         static constexpr unsigned Slots = Residency::Slots, Batch = compute::svo::kCameraAdmissionsPerFrame, Refresh = compute::svo::kRefreshesPerFrame, Frames = 2;
         struct Frame {
-            rhi::gpuBuffer commands, elapsed, section;
-            rhi::bindlessIndex sectionSrv;
+            rhi::gpuBuffer commands, elapsed, sectionJobs;
+            struct Snapshot {
+                rhi::gpuBuffer density;
+                rhi::bindlessIndex srv;
+            };
+            std::array<Snapshot,7> sections;
             // Captured at submission, immutable through this frame's fence.
             struct Binding {
                 Key key;
@@ -123,6 +127,7 @@ namespace dxcompute {
         void applyOperations(const Ops&) override;
         void flipTables() override;
         void meshOperations(const Ops&) override;
+        void captureSections(Frame&, ID3D12GraphicsCommandList*);
         void inspect(unsigned index, uint64_t frame);
     public:
         compute::render::VoxelRenderManager packet;

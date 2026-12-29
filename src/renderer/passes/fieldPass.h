@@ -1,5 +1,6 @@
 #pragma once
 #include "renderer/passes/fieldAtlas.h"
+#include "dxcompute/sectionClip.h"
 #include <chrono>
 #include <fstream>
 #include <future>
@@ -52,7 +53,11 @@ class FieldStream {
     }
     bool moved(const RenderContext& ctx,const field::Desc& desc,const field::Overlay& view) const {
         using namespace DirectX;
-        if(lastOverlay.section!=view.section ||
+        const auto& a=lastOverlay.box;
+        const auto& b=view.box;
+        if(a.enabled!=b.enabled || (b.enabled && (a.inverted!=b.inverted ||
+           a.bounds.lo!=b.bounds.lo || a.bounds.hi!=b.bounds.hi))) return true;
+        if(lastOverlay.section!=view.section || lastOverlay.fieldOnly!=view.fieldOnly ||
            (view.section && (lastOverlay.axis!=view.axis || lastOverlay.plane!=view.plane))) return true;
         const auto inverse=XMMatrixInverse(nullptr,ctx.viewMatrix);
         const float delta=4*desc.pitch();
@@ -71,6 +76,7 @@ class FieldStream {
         lastOverlay=view;
         const auto vp=ctx.viewMatrix*ctx.projMatrix;
         const float edge=4*desc.pitch();
+        const auto boxSign=dxcompute::BoxClip(view.box).lo.w;
         struct Ranked { float priority; U index; };
         std::vector<Ranked> order;
         order.reserve(entries.size());
@@ -84,7 +90,25 @@ class FieldStream {
             XMStoreFloat4(&clip,XMVector4Transform(center,vp));
             const bool visible=clip.w>0 && std::abs(clip.x)<clip.w+edge && std::abs(clip.y)<clip.w+edge;
             float priority=XMVectorGetX(XMVector3LengthSq(center-inverse.r[3]))*(visible ? 1.f : 16.f);
-            if(view.section && std::abs(p[view.axis]-view.plane)>edge*.625f) priority+=1.e20f;
+            // A trilinear tap can reach half a cell past the page. Rank all
+            // finite cap support alongside section support, even for inverted
+            // cuts where neighbouring pages beyond the box supply samples.
+            const float radius=edge*.625f;
+            bool cap=false;
+            if(boxSign) {
+                bool outside=false, inside=true;
+                for(int axis=0;axis<3;++axis) {
+                    const float lo=view.box.bounds.lo[axis], hi=view.box.bounds.hi[axis];
+                    outside |= p[axis]+radius<lo || p[axis]-radius>hi;
+                    inside &= p[axis]-radius>lo && p[axis]+radius<hi;
+                }
+                if((boxSign>0 ? outside : inside) && entries.size()>limit) continue;
+                cap=!outside && !inside && !(view.section && view.fieldOnly);
+                if(view.clips() && view.clipSign()*(p[view.axis]-view.plane)<-radius &&
+                   entries.size()>limit) continue;
+            }
+            if(view.section && !cap && std::abs(p[view.axis]-view.plane)>radius) priority+=1.e20f;
+            if(boxSign && !view.section && !cap) priority+=1.e18f;
             order.push_back({priority,i});
         }
         auto closer=[](Ranked a,Ranked b) {
@@ -250,8 +274,9 @@ class FieldPass {
         U flags;
         field::Value fallback;
         DirectX::XMFLOAT4 eye,forward,right,up;
+        dxcompute::BoxClip box;
     };
-    static_assert(sizeof(Params)==144);
+    static_assert(sizeof(Params)==176);
     ID3D12RootSignature* root;
     rhi::PipelineManager* manager;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
@@ -268,12 +293,15 @@ class FieldPass {
         const auto display=view.selected==desc.id ? view.display :
                            channels==1 ? field::Display::Gray : field::Display::RGB;
         const bool coverage=desc.role==field::Role::Color || desc.role==field::Role::Colormap;
-        const bool scalarUnderlay=view.clips() && channels==1 && desc.id!=view.selected;
-        const U flags=(view.isolate && !view.clips() ? 1u : coverage ? 2u : 0u)
-                      | (view.clips() ? 4u : 0u) | (scalarUnderlay ? 8u : 0u);
+        const dxcompute::BoxClip box(view.box);
+        const bool boxCaps=box.lo.w!=0 && !view.section;
+        const bool scalarUnderlay=(view.clips() || boxCaps) && channels==1 && desc.id!=view.selected;
+        const U flags=(view.isolate && !view.clips() && !boxCaps ? 1u : coverage ? 2u : 0u)
+                      | (view.clips() ? 4u : 0u) | (scalarUnderlay ? 8u : 0u) | (boxCaps ? 16u : 0u);
         Params params{desc.origin,desc.pitch(),world,atlas.tableIndex(),atlas.textureIndex(world),atlas.buckets-1,
                       U(display),U(desc.filter==field::Filter::Linear),channels,FieldAtlas::columns,
                       view.opacity,view.section ? U(view.axis) : 3u,view.plane,flags,desc.fallback};
+        params.box=box;
         XMStoreFloat4(&params.eye,inverse.r[3]);
         XMStoreFloat4(&params.forward,inverse.r[2]);
         XMStoreFloat4(&params.right,inverse.r[0]/XMVectorGetX(ctx.projMatrix.r[0]));

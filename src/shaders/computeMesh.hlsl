@@ -641,7 +641,9 @@ void CaptureSection(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     Page page = pages[group.x];
     // Compact's final draw mask is authoritative even for zero-triangle
     // homogeneous solids. In particular, do not draw parent and child twice.
-    uint drawn = scratch[capBase(group.x) + Threads + 1] & 1;
+    // t0 now holds face candidates. visible stores the original index into
+    // Compact's draw mask and liveCount is the output base in this snapshot.
+    uint drawn = scratch[capBase(page.visible) + Threads + 1] & 1;
     uint axis = jobBase & 3u;
     float pitch = float(1u << page.lod);
     float slice = asfloat(vertexCapacity) / pitch - page.coord[axis] * 32;
@@ -649,8 +651,9 @@ void CaptureSection(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     bool belongs = (jobBase & 4u) ? (slice > 0 && slice <= 32) : (slice >= 0 && slice < 32);
     // Publish the compact MC lookup once per snapshot. Dynamic indexing of
     // a local 256-entry pixel shader table spills on UHD 630.
-    if (!group.x) counters.Store2(tid * 8, cases[tid]);
-    uint address = 2048 + group.x * 2208; // Mesh::SectionBytes
+    uint target = liveCount + group.x;
+    if (!target) counters.Store2(tid * 8, cases[tid]);
+    uint address = 2048 + target * 2208; // Mesh::SectionBytes
     // u7 is rebound to the frame's private snapshot after copying mesh stats.
     if (!drawn || !belongs) {
         if (!tid) counters.Store4(address, uint4(0,0,0,0));

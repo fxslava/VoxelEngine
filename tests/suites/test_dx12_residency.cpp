@@ -99,6 +99,57 @@ TEST_F(Dx12Residency, SectionCrossingChangesOnlyAtPageFacesAndRejectsLateIds) {
     EXPECT_EQ(dxcompute::feedbackKey(core::packPageId(8*4*8-1,1),16,8,16),makePageKey(7,3,7,1));
 }
 
+TEST_F(Dx12Residency, IsolationClassifiesClosedFacesAndAllAncestors) {
+    using Cut=dxcompute::SectionPartition;
+    core::fields::Overlay view;
+    auto& box=view.box;
+    box.enabled=true;
+    box.bounds={{64,64,64},{192,192,192}};
+    for (bool inverse : {false,true}) {
+        box.inverted=inverse;
+        const auto cut=Cut::from(view,world);
+        EXPECT_EQ(cut.boxSign, inverse ? -1 : 1);
+        for (int axis=0; axis<3; ++axis) for (int c=0; c<8; ++c) {
+            int p[3]={3,3,3};
+            p[axis]=c;
+            auto leaf=cut.classify(p[0],p[1],p[2],0);
+            if (c==1 || c==2 || c==5 || c==6) EXPECT_EQ(leaf,Cut::Crossing);
+            else EXPECT_EQ(leaf, ((c==3 || c==4)!=inverse) ? Cut::Retained : Cut::Rejected);
+            if (leaf==Cut::Rejected) continue;
+            for (unsigned l=1; l<SVO_MAX_LODS; ++l)
+                EXPECT_NE(cut.classify(p[0]>>l,p[1]>>l,p[2]>>l,l),Cut::Rejected);
+        }
+        // Aligned with X face but entirely beyond finite extent in Y.
+        EXPECT_EQ(cut.classify(2,7,3,0),inverse ? Cut::Retained : Cut::Rejected);
+    }
+}
+
+TEST_F(Dx12Residency, IsolationTracksBoundaryCrossingsAndIndependentSection) {
+    using Cut=dxcompute::SectionPartition;
+    core::fields::Overlay view;
+    view.section=true;
+    view.axis=0;
+    view.plane=144;
+    view.box.enabled=true;
+    view.box.bounds={{65,65,65},{191,191,191}};
+    auto cut=Cut::from(view,world);
+    EXPECT_EQ(cut.classify(4,3,3,0),Cut::Crossing);
+    EXPECT_EQ(cut.classify(2,3,3,0),Cut::Rejected);
+    view.box.bounds.hi[0]=170;
+    EXPECT_TRUE(cut==Cut::from(view,world));
+    view.box.bounds.hi[0]=159;
+    EXPECT_FALSE(cut==Cut::from(view,world));
+    EXPECT_TRUE(cut.sameOrientation(Cut::from(view,world)));
+    view.box.inverted=true;
+    EXPECT_FALSE(cut.sameOrientation(Cut::from(view,world)));
+    view.fieldOnly=true;
+    cut=Cut::from(view,world);
+    EXPECT_EQ(cut.axis,-1);
+    EXPECT_EQ(cut.classify(2,3,3,0),Cut::Crossing);
+    view.box.bounds.hi[0]=view.box.bounds.lo[0];
+    EXPECT_EQ(Cut::from(view,world).boxSign,0);
+}
+
 TEST_F(Dx12Residency, ResidentSnapshotOverwritesPreviousVictims) {
     step({left});
     std::vector<ResidentPageView> snapshot;

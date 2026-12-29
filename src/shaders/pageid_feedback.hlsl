@@ -46,8 +46,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
     // A cap (1.25) is a diagnostic intersection and has no terrain ID.
     // Preserve legacy geometry markers outside a cut. During a section,
     // only retained terrain (2+, including optional raster LOD tags) counts.
-    const bool section = any(sectionClip.xyz != 0.0f);
-    if (worldPos.w <= 0.0f || worldPos.w == 1.25f || (section && (worldPos.w < 1.5f ||
+    const bool section = any(sectionClip.xyz != 0.0f) || isolationLo.w!=0;
+    if (worldPos.w <= 0.0f || worldPos.w == 1.25f || (section && (worldPos.w < 1.5f || !retainedByBox(worldPos.xyz) ||
         !(dot(sectionClip, float4(worldPos.xyz, 1)) >= 0.0f))))
     {
         RWUintBuffers[chunkId][outIndex] = kNoPage;

@@ -9,6 +9,7 @@ cbuffer FieldParams : register(b3) {
     uint flags; // bit 0 isolate, bit 1 blend by coverage, bit 2 solid section, bit 3 scalar underlay
     float4 fallback;
     float4 eye, forward, right, up;
+    float4 boxLo,boxHi;
 };
 Texture2D<float4> Images[] : register(t0, space0);
 ByteAddressBuffer Tables[] : register(t0, space1);
@@ -67,13 +68,16 @@ float4 PSMain(PSInput input) : SV_Target0 {
         float distanceToPlane=(plane-eye[sectionAxis])/ray[sectionAxis];
         if(distanceToPlane<=0) discard;
         world=eye.xyz+distanceToPlane*ray;
+        // A raw slice bypasses the terrain GBuffer. Still honor isolation.
+        if(boxLo.w!=0 && (all(world>=boxLo.xyz) && all(world<=boxHi.xyz))!=(boxLo.w>0)) discard;
     } else {
         uint2 size;
         Images[worldIndex].GetDimensions(size.x,size.y);
         float4 position=Images[worldIndex].Load(int3(input.uv*size,0));
         // Exact GBuffer marker preserves scene occlusion and excludes sky,
         // openings and exposed surfaces behind the plane.
-        if((flags&4u) ? position.w!=1.25 : position.w<=1.5) discard;
+        bool cap=position.w==1.25;
+        if((flags&4u) ? !cap : (position.w<=1.5 && !((flags&16u) && cap))) discard;
         world=position.xyz;
     }
     float3 grid=(world-origin)/pitch;

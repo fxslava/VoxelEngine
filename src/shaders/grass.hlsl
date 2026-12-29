@@ -80,7 +80,7 @@ Pixel GrassVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
             o.p.xy+=side*corner.x*1.6*o.p.w/outputSize;
             o.color=lerp(float3(0,.8,1),float3(1,.9,.13),corner.y);
         }
-        if(sectionSign!=0 && (r.pos[sectionAxis]-sectionPlane)*sectionSign<0) o.p=float4(0,0,-1,1);
+        if(!keepGrass(r.pos,0)) o.p=float4(0,0,-1,1);
         return o;
     }
     Chunk info=chunks[index>>8];
@@ -92,7 +92,7 @@ Pixel GrassVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
     float3 local=f16tof32(uint3(v.xy,v.xy>>16,v.z)&65535u);
     float3 base=bladeRoot(r,xz);
     o.p=mul(float4(base+local,1),vp);
-    if(sectionSign!=0 && (base[sectionAxis]-sectionPlane)*sectionSign<0) o.p=float4(0,0,-1,1);
+    if(!keepGrass(base,0)) o.p=float4(0,0,-1,1);
     // Linear base albedo remains independent of the scalar distribution.
     // The lower stem is in the occluded canopy, the tip in direct light.
     float3 shaded;

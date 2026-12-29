@@ -54,7 +54,8 @@ public:
     // Immediately after record(), while t0/u0/u5 still name this publication.
     static constexpr unsigned SectionTableBytes = 256 * 8; // packed MC cases
     static constexpr unsigned SectionBytes = 2208; // header + 33x33 pairs, padded
-    void captureSection(ID3D12GraphicsCommandList*, unsigned pageCount, unsigned axis,
+    void captureSection(ID3D12GraphicsCommandList*, D3D12_GPU_VIRTUAL_ADDRESS jobs,
+                        unsigned first, unsigned pageCount, unsigned axis,
                         bool keepNegative, float planeInVoxels, ID3D12Resource* destination);
     ID3D12Resource* currentSlices() const { return slices_[active_].Get(); }
     uint64_t scratchBytes() const { return scratch_->GetDesc().Width; }

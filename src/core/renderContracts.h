@@ -160,6 +160,7 @@ namespace renderer {
 
         float lodMaxWorld[12] = {};
         DirectX::XMFLOAT4 sectionClip{}; // signed world plane, disabled when zero
+        DirectX::XMFLOAT4 isolationLo{}, isolationHi{}; // lo.w = 0 off, +1 inside, -1 outside
     };
 
     static_assert(offsetof(VoxelWorldData, sectionClip) == 96, "section plane must follow all LOD rows");

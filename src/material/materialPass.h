@@ -28,7 +28,11 @@ class MaterialPass {
     // Feedback follows the targeted visible footprint, independently of physical slots.
     // Power-of-two capacities keep linear probing and the clear dispatch exact.
     const U capacity=65536u << core::graphicsOption("ISOLITH_MATERIAL_FEEDBACK_SHIFT",0,0,2);
-    const U feedbackBytes=(capacity+5)*4;
+    // A compact 3-bit level cannot represent the extended hierarchy. Wide mode
+    // stores exact signed relative coordinates and is selected before creating PSOs.
+    const bool wide=core::graphicsOption("ISOLITH_MATERIAL_WIDE",1,0,1)!=0;
+    const U words=capacity*(wide?2u:1u);
+    const U feedbackBytes=(words+5)*4;
     static constexpr U batchSize=2048;
     static constexpr auto psRead=D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE; // Deferred shading and probe radiance hits
     static constexpr auto csRead=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -42,12 +46,13 @@ class MaterialPass {
         U frame=0,requested=0,active=0,hits=0,generated=0,pending=0,traffic=0,overflows=0;
         float micros=0;
         U repaired=0,patches=0;
+        U chunks=0,spillChunks=0,spillPages=0,cleared=0;
         size_t metadata=0;
         U exact=0,exactHits=0,roots=0,unfunded=0,evicted=0,invalidated=0,refreshed=0;
     };
     struct Ring {
-        Buffer feedback, staging, jobs, table, time;
-        rhi::bindlessIndex jobView,oldView,patchView;
+        Buffer feedback, staging, jobs, table, time, chunkStarts;
+        rhi::bindlessIndex jobView,oldView,patchView,clearView;
         std::unique_ptr<Buffer> retired;
         DirectX::XMFLOAT4 camera{};
         U scene=0,geometry=0,source=0;
@@ -85,7 +90,7 @@ class MaterialPass {
     std::vector<Key> demand;
     wave6::PageIndex index;
     U tableBytes=0;
-    ID3D12PipelineState *clearIndex=nullptr,*scatterIndex=nullptr;
+    ID3D12PipelineState *clearIndex=nullptr,*scatterIndex=nullptr,*clearChunks=nullptr;
     rhi::bindlessIndex tableWrite;
     bool directoryReset=true;
     std::ofstream trace,oracle;
@@ -143,6 +148,7 @@ class MaterialPass {
         auto path=core::getAssetFullPath(L"shaders/w6Feedback.hlsl");
         policy=core::graphicsOption("ISOLITH_MATERIAL_POLICY",1,0,1)!=0;
         std::vector<rhi::ShaderMacro> feedbackDefines={{L"W6_KEY_COUNT",std::to_wstring(capacity)}};
+        if(wide) feedbackDefines.push_back({L"W6_WIDE_KEYS",L"1"});
         if(core::graphicsOption("ISOLITH_MATERIAL_COVERAGE",0,0,1))
             inspect=manager->getComputePSO("W12Inspect",{path,L"Inspect",L"cs_6_2",feedbackDefines});
         clear=manager->getComputePSO("W6Clear",{path,L"Clear",L"cs_6_2",feedbackDefines});
@@ -153,12 +159,15 @@ class MaterialPass {
         allocate("Material pool",pool,atlas.decoded.capacity()*1024,local,psRead,true);
         LOG_INFO("[Materials] Decoded atlas {} KiB", atlas.decoded.capacity());
         poolView=raw(pool);poolWrite=raw(pool,true);
-        tableBytes=index.init(atlas.decoded.capacity());
+        const U edge=core::graphicsOption("ISOLITH_MATERIAL_CHUNK",0,0,16);
+        const U budget=core::graphicsOption("ISOLITH_INDIRECTION_MIB",64,1,512);
+        tableBytes=index.init(atlas.decoded.capacity(),edge,budget);
         allocate("Material table",table,tableBytes,local,psRead,true);
         tableView=raw(table);
         tableWrite=raw(table,true);
         auto indexPath=core::getAssetFullPath(L"shaders/geoIndex.hlsl");
         clearIndex=manager->getComputePSO("ResetIndex",{indexPath,L"ResetIndex",L"cs_6_2",{}});
+        clearChunks=manager->getComputePSO("ClearChunks",{indexPath,L"ClearChunks",L"cs_6_2",{}});
         scatterIndex=manager->getComputePSO("PatchIndex",{indexPath,L"PatchIndex",L"cs_6_2",{}});
         U count=device->getSettings().frameCount;
 #ifdef VOXEL_DX12_ONLY
@@ -167,7 +176,7 @@ class MaterialPass {
         core::throwIfFailed(device->getNativeDevice()->CreateQueryHeap(&q,IID_PPV_ARGS(&queries)),__FILE__,__LINE__);
         device->getMainQueue()->getNativeQueue()->GetTimestampFrequency(&frequency);
 #endif
-        scratch=capacity*8+feedbackBytes;
+        scratch=words*8+feedbackBytes;
         for(U i=0;i<count;++i){
             auto& f=*frames.emplace_back(std::make_unique<Ring>());
             allocate("Material f.feedback",f.feedback,feedbackBytes,readback,copyDst);
@@ -185,7 +194,7 @@ class MaterialPass {
             trace.open(p);
             trace<<"frame,requested,active,hits,generated,pending,misses,gpu_us,latent_bytes,decoded_bytes,index_bytes,scratch_bytes,traffic_bytes,feedback_overflow,"
                    "exact_requests,exact_hits,roots,capacity_deficit,evicted,invalidated,refreshed,"
-                   "visible_pixels,exact_pixels,fallback_pixels,uncovered_pixels,detail_pages,height_bytes,pool_slots,index_patches,cpu_metadata_bytes\n";
+                   "visible_pixels,exact_pixels,fallback_pixels,uncovered_pixels,detail_pages,height_bytes,pool_slots,index_patches,cpu_metadata_bytes,chunk_edge,chunk_capacity,chunk_live,spill_chunks,spill_pages,chunk_clears,chunk_bytes,spill_bytes,request_keys,request_limit,readback_bytes\n";
         }
         if(auto p=std::getenv("ISOLITH_MATERIAL_FREEZE"))freeze=U(std::atoi(p));
     }
@@ -219,7 +228,8 @@ class MaterialPass {
         if(trace.is_open()) {
             auto counters=static_cast<const U*>(f.feedback.mapForRead(feedbackBytes));
             if(!counters) throw std::runtime_error("Material counters unavailable");
-            const auto exact=counters[2+capacity],fallback=counters[3+capacity],holes=counters[4+capacity];
+            const auto exact=counters[2+words],fallback=counters[3+words],holes=counters[4+words];
+            const U uniqueKeys=counters[0];
             r.overflows=counters[1];
             f.feedback.unmapAfterRead();
             trace<<r.frame<<','<<r.requested<<','<<r.active<<','<<r.hits<<','<<r.generated<<','<<r.pending<<','
@@ -227,7 +237,10 @@ class MaterialPass {
                  <<pool.getSize()<<','<<tableBytes<<','<<(scratch+cudaScratch)<<','<<r.traffic<<','<<r.overflows<<','
                  <<r.exact<<','<<r.exactHits<<','<<r.roots<<','<<r.unfunded<<','<<r.evicted<<','
                  <<r.invalidated<<','<<r.refreshed<<','<<exact+fallback+holes<<','<<exact<<','
-                 <<fallback<<','<<holes<<','<<r.repaired<<','<<heightBytes()<<','<<atlas.decoded.capacity()<<','<<r.patches<<','<<r.metadata<<'\n';
+                 <<fallback<<','<<holes<<','<<r.repaired<<','<<heightBytes()<<','<<atlas.decoded.capacity()<<','<<r.patches<<','<<r.metadata
+                 <<','<<(index.chunkShift()?1u<<index.chunkShift():0u)<<','<<index.chunkCapacity()<<','<<r.chunks
+                 <<','<<r.spillChunks<<','<<r.spillPages<<','<<r.cleared<<','<<index.chunkBytes()<<','<<index.spillBytes()
+                 <<','<<uniqueKeys<<','<<capacity<<','<<feedbackBytes<<'\n';
         }
         r={};
     }
@@ -239,16 +252,25 @@ class MaterialPass {
         auto cam=f.camera;
         if(f.scene!=s.scene || f.source!=s.source || (s.geometry-f.geometry)>frames.size() ||
            core::virtualPages::cut(cam.x-light.cameraPos.x,cam.y-light.cameraPos.y,
-                                  cam.z-light.cameraPos.z,128*s.step))return false;
+                                  cam.z-light.cameraPos.z,4*wave6::span(s,wave6::rootLod(s))))return false;
         auto p=static_cast<const U*>(f.feedback.mapForRead(feedbackBytes));
         if(!p) throw std::runtime_error("Material feedback readback failed");
         U count=std::min(p[0],capacity);
         for(U i=0;i<count;++i){
-            U v=p[2+i]-1;int l=int(v>>29);
-            float pitch=(s.step/16.f)*float(4<<l);
-            demand.push_back({int(v&1023)-512+int(std::floor((cam.x-s.ox)/pitch)),
-                int((v>>10)&511)-256+int(std::floor((cam.y-s.oy)/pitch)),
-                int((v>>19)&1023)-512+int(std::floor((cam.z-s.oz)/pitch)),l-4});
+            int x,y,z,l;
+            if(wide) {
+                const U xz=p[2+i*2],yl=p[3+i*2];
+                x=int16_t(xz); z=int16_t(xz>>16); y=int16_t(yl); l=int(yl>>16)-1;
+            } else {
+                const U v=p[2+i]-1;
+                x=int(v&1023)-512; y=int((v>>10)&511)-256;
+                z=int((v>>19)&1023)-512; l=int(v>>29);
+            }
+            if(l<0 || l>wave6::rootLod(s)+4) continue;
+            const float pitch=(s.step/16.f)*float(4<<l);
+            demand.push_back({x+int(std::floor((cam.x-s.ox)/pitch)),
+                y+int(std::floor((cam.y-s.oy)/pitch)),
+                z+int(std::floor((cam.z-s.oz)/pitch)),l-4});
         }
         f.feedback.unmapAfterRead();
 #ifdef VOXEL_DX12_ONLY
@@ -299,10 +321,11 @@ class MaterialPass {
         index.update(directoryReset,atlas.removed,atlas.jobs,atlas.preview);
         const auto count=U(index.patches.size());
         f.row.patches=count;
-        if(!directoryReset && !count) return;
+        f.row.cleared=U(index.clears.size());
+        if(!directoryReset && !count && index.clears.empty()) return;
         barrier(cmd,table.getNative(),psRead,write);
         if(directoryReset) {
-            U constants[]={0,0,tableWrite.index,index.buckets()};
+            U constants[]={index.chunkShift(),index.previewOffset(),tableWrite.index,index.buckets()};
             cmd->SetComputeRoot32BitConstants(0,4,constants,0);
             cmd->SetPipelineState(clearIndex);
             vgtrace::dispatch(cmd,(index.buckets()+127)/128,1,1);
@@ -312,12 +335,29 @@ class MaterialPass {
             vgtrace::barriers(cmd,1,&uav);
             directoryReset=false;
         }
+        // The retiring ring owns the upload. A recycled chunk must be empty
+        // before any new directory pointer or individual owner becomes visible.
+        if(!index.clears.empty()) {
+            const U n=U(index.clears.size()), bytes=4*n;
+            growUpload(f.chunkStarts,f.clearView,bytes,"New indirection chunks");
+            memcpy(f.chunkStarts.map(),index.clears.data(),bytes);
+            f.chunkStarts.unmap();
+            U constants[]={f.clearView.index,index.chunkShift(),tableWrite.index,n};
+            cmd->SetComputeRoot32BitConstants(0,4,constants,0);
+            cmd->SetPipelineState(clearChunks);
+            vgtrace::dispatch(cmd,n,1,1);
+            D3D12_RESOURCE_BARRIER uav{};
+            uav.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            uav.UAV.pResource=table.getNative();
+            vgtrace::barriers(cmd,1,&uav);
+            f.row.traffic+=bytes;
+        }
         if(count) {
             const U bytes=count*sizeof(wave6::PageIndex::Patch);
             growUpload(f.table,f.patchView,bytes,"Index deltas");
             memcpy(f.table.map(),index.patches.data(),bytes);
             f.table.unmap();
-            U constants[]={f.patchView.index,16+index.buckets()*16,tableWrite.index,count};
+            U constants[]={f.patchView.index,index.previewOffset(),tableWrite.index,count};
             cmd->SetComputeRoot32BitConstants(0,4,constants,0);
             cmd->SetPipelineState(scatterIndex);
             vgtrace::dispatch(cmd,(count+127)/128,1,1);
@@ -519,6 +559,7 @@ public:
             l.geoLight={std::sin(az)*std::cos(el),std::sin(el),std::cos(az)*std::cos(el),s.specular};
             l.geoBump={s.normals?s.bump:0,s.intensity[0],float(s.density),s.tiling};
             l.geoLayerBump=DirectX::XMFLOAT4(s.intensity.data()+1);
+            l.geoFootprint={s.texelsPerPixel,s.lodBias,float(s.refinement),s.automaticLod?1.f:0.f};
             l.geoAO={s.aoStrength,s.aoDirect,s.aoRadius,s.ambient};
         }
 #endif
@@ -536,6 +577,8 @@ public:
             if(!frames.empty()){auto& old=*frames[ctx.frameIndex%frames.size()];finish(old);old.scene=0;}
             return;
         }
+        if(!wide && s.geology && s.refinement)
+            throw std::invalid_argument("Extended geology LODs require wide material feedback");
         if(frames.empty())initialize();
         U slot=ctx.frameIndex%U(frames.size());
         auto& f=*frames[slot];
@@ -592,8 +635,8 @@ public:
         struct Data {rgResourceHandle world,hash,list;};
         graph.addPass<Data>("Material_Residency",[&](rgBuilder& builder,Data& data){
             data.world=builder.getTexture("GBuffer_WorldPos");builder.readCompute(data.world);
-            data.hash=builder.createBuffer("MaterialHash",bufferDesc::structured(capacity*2,4,true));
-            data.list=builder.createBuffer("MaterialKeys",bufferDesc::structured(capacity+5,4,true));
+            data.hash=builder.createBuffer("MaterialHash",bufferDesc::structured(words*2,4,true));
+            data.list=builder.createBuffer("MaterialKeys",bufferDesc::structured(words+5,4,true));
             builder.writeCompute(data.hash);builder.writeCompute(data.list);
         },[this,ctx,slot,batch,reset](const Data& data,rgExecutionContext& rg,d3d12CommandList& list){
             auto& target=*frames[slot];
@@ -601,6 +644,10 @@ public:
             list.setComputeRootSignature(root);
             list.bindComputeBindlessHeaps(device->getRegistry()->getHeap());
             LightingData light{}; light.cameraPos=target.camera; bind(light,slot);
+            const auto viewInverse=DirectX::XMMatrixInverse(nullptr,ctx.viewMatrix);
+            DirectX::XMStoreFloat4(&light.cine[0],viewInverse.r[2]);
+            DirectX::XMStoreFloat4(&light.cine[1],DirectX::XMVectorScale(viewInverse.r[0],1/DirectX::XMVectorGetX(ctx.projMatrix.r[0])));
+            DirectX::XMStoreFloat4(&light.cine[2],DirectX::XMVectorScale(viewInverse.r[1],1/DirectX::XMVectorGetY(ctx.projMatrix.r[1])));
             auto cb=ctx.dynamicBuffers->allocate(ctx.frameIndex,sizeof(light),256);
             memcpy(cb.cpuAddress,&light,sizeof(light));
             cmd->SetComputeRootConstantBufferView(3,cb.gpuAddress);
@@ -621,6 +668,9 @@ public:
 #ifdef VOXEL_DX12_ONLY
             if(wave6::settings.geology) repairDetails(cmd,target);
 #endif
+            target.row.chunks=index.chunkCount();
+            target.row.spillChunks=index.spillChunks();
+            target.row.spillPages=index.spillPages();
             target.row.metadata=index.metadataBytes()+atlas.metadataBytes();
             if(inspect) {
                 // Optional measurement after publication, before lighting.

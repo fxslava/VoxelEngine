@@ -871,7 +871,8 @@ namespace editor {
         bake |= slider("Global tiling",s.tiling,8,1);
         ImGui::TextDisabled("One study unit = %.2f m",128.f/s.tiling);
         bake |= ImGui::SliderInt("Global octaves",&s.octaves,1,20,"%d",clamp);
-        bake |= ImGui::Combo("Material resolution",&s.refinement,"Terrain grid\0Double\0Quadruple\0");
+        bake |= ImGui::Combo("Finest material LOD",&s.refinement,
+            "0   /   16 per geometry voxel\0-1   /   32\0-2   /   64\0-3   /   128\0-4   /   256\0-5   /   512\0");
         bake |= ImGui::InputInt("Site seed",&s.seed);
         constexpr const char* labels[]={"Relief","Warp","Bedding","Infill"};
         for(int i=0;i<4;i++) bake |= slider(labels[i],s.params[i],i==1?1.5f:2.f);
@@ -882,6 +883,11 @@ namespace editor {
         }
         if(bake) ++s.source;
         bool changed=bake;
+        changed |= ImGui::Checkbox("Screen-space material LOD",&s.automaticLod);
+        if(s.automaticLod) {
+            changed |= slider("Texels per pixel",s.texelsPerPixel,4,.125f);
+            changed |= slider("Material LOD bias",s.lodBias,4,-4);
+        }
         changed |= ImGui::SliderInt("Pages per frame",&s.geoBatch,1,2048,"%d",clamp);
         changed |= ImGui::Checkbox("Material normals",&s.normals);
         changed |= slider("Bump strength",s.bump,5);
@@ -896,15 +902,16 @@ namespace editor {
         changed |= slider("Preview direct AO",s.aoDirect,1);
         changed |= ImGui::Checkbox("Isolate lighting",&s.evaluation);
         if(s.evaluation) {
-            changed |= ImGui::SliderInt("Preview LOD density",&s.density,100,480,"%d",clamp);
+            if(!s.automaticLod) changed |= ImGui::SliderInt("Preview LOD density",&s.density,100,480,"%d",clamp);
             changed |= slider("Light azimuth",s.azimuth,180,-180);
             changed |= slider("Light elevation",s.elevation,90,-90);
             changed |= slider("Ambient",s.ambient,2);
             changed |= slider("Specular",s.specular,1);
         }
         const char* views[]={"Shaded","Albedo","Raw height","Geometric normals","Detail normals",
-            "Combined normals","Baked AO","Weights","Cell ID","Palette ID","Residency","Fallback","Clay","Material LOD","Pitch audit RGB"};
-        constexpr int ids[]={0,1,4,16,17,14,6,18,19,20,21,13,22,15,23};
+            "Combined normals","Baked AO","Weights","Cell ID","Palette ID","Residency","Fallback","Clay","Material LOD","Pitch audit RGB",
+            "Requested LOD","Resolved LOD","Texels per pixel","Indirection chunks","Parent coverage"};
+        constexpr int ids[]={0,1,4,16,17,14,6,18,19,20,21,13,22,15,23,24,25,26,27,28};
         int selected=0;
         for(int i=0;i<IM_ARRAYSIZE(ids);i++) if(s.view==ids[i]) selected=i;
         if(ImGui::Combo("View",&selected,views,IM_ARRAYSIZE(views))) {

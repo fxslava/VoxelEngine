@@ -58,16 +58,17 @@ bool auditCamera(const Json& action, const VoxelEditGrid& grid, const TerrainSam
     };
     const Position origin{grid.originX,grid.originY,grid.originZ};
     const Coord size{int(grid.x*32),int(grid.y*32),int(grid.z*32)};
-    const double radius=action.at("radius").get<double>();
-    if (!(radius>0 && radius<=1)) throw std::invalid_argument("Invalid camera radius");
+    const auto& radii=action.at("radii");
     const auto& eyes=action.at("eyes");
-    if (!eyes.is_array() || eyes.empty() || eyes.size()>4096)
+    if (!eyes.is_array() || eyes.empty() || eyes.size()>4096 || !radii.is_array() || radii.size()!=eyes.size())
         throw std::invalid_argument("Invalid camera path");
     TerrainPoint prev=point(eyes.front());
     unsigned frame=0;
     for (const auto& value:eyes) {
         if (progress.cancel) return false;
         const auto eye=point(value);
+        const double radius=radii.at(frame).get<double>();
+        if (!(radius>=.1 && radius<=5)) throw std::invalid_argument("Invalid camera radius");
         auto lattice = [&](TerrainPoint world) {
             Position p{world.x,world.y,world.z};
             for (int i=0;i<3;++i) {
@@ -108,6 +109,12 @@ bool auditCamera(const Json& action, const VoxelEditGrid& grid, const TerrainSam
                   {"pitch",grid.pitch},{"radius",radius},{"step_m",length},
                   {"density",valueAt(b)},{"down_m",ray(eye,{0,-1,0},1024,false)},
                   {"up_m",ray(eye,{0,1,0},1024,false)}};
+        // A terrain column can have multiple surfaces. Top height is a
+        // diagnostic only. Solid classification and clearance use the local
+        // composed field, allowing valid voids beneath an overhang.
+        const float top=grid.originY+float(size[1])*grid.pitch;
+        const auto topHit=ray({eye.x,top,eye.z},{0,-1,0},float(size[1])*grid.pitch,false);
+        row["top_y"]=topHit.is_null()?Json(nullptr):Json(top-topHit.get<float>());
         auto capped=ray(eye,{0,-1,0},grid.pitch,true);
         row["inside"]=!capped.is_null() && capped.get<float>()==0;
         row["crossing_m"]=length>0 ? ray(prev,delta,length,false) : Json(nullptr);
@@ -126,10 +133,21 @@ bool auditCamera(const Json& action, const VoxelEditGrid& grid, const TerrainSam
                 lo[j]=int(std::floor((std::min)(last[j],pos[j])-radius/grid.pitch));
                 hi[j]=int(std::floor((std::max)(last[j],pos[j])+radius/grid.pitch))+1;
             }
-            for (int y=lo[1];y<=hi[1];++y)
-                for (int z=lo[2];z<=hi[2];++z)
-                    for (int x=lo[0];x<=hi[0];++x)
-                        corner=(std::max)(corner,density(x,y,z));
+            // Visit each intersected brick once per subsegment. Scanning
+            // contiguous XZY spans avoids a map lookup per vertex at 5 m.
+            for (int cy=lo[1]/32;cy<=hi[1]/32;++cy)
+                for (int cz=lo[2]/32;cz<=hi[2]/32;++cz)
+                    for (int cx=lo[0]/32;cx<=hi[0]/32;++cx) {
+                        const auto& data=brick({0,cx,cy,cz});
+                        const int begin=(std::max)(0,lo[0]-32*cx);
+                        const int end=(std::min)(31,hi[0]-32*cx);
+                        for (int y=(std::max)(0,lo[1]-32*cy);y<=(std::min)(31,hi[1]-32*cy);++y)
+                            for (int z=(std::max)(0,lo[2]-32*cz);z<=(std::min)(31,hi[2]-32*cz);++z) {
+                                auto offset=1024*y+32*z;
+                                for (int x=begin;x<=end;++x)
+                                    corner=(std::max)(corner,int(data[offset+x]));
+                            }
+                    }
             peak=(std::max)(peak,valueAt(pos));
             last=pos;
         }

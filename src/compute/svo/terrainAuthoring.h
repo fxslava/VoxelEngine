@@ -110,6 +110,14 @@ using TerrainSampler = std::function<bool(VoxelChunkKey, uint8_t*)>; // worker, 
 bool projectTerrain(TerrainStore&, const TerrainImport&, TerrainProgress&, const TerrainSampler&);
 struct TerrainHit { TerrainPoint point, normal; float distance=0; };
 enum class TerrainRay { Hit, Miss, Pending };
+// Visible interval in metres along a normalized ray. Nonzero normals denote
+// clipping boundaries that can expose solid material at either endpoint.
+struct TerrainSegment {
+    double first=0, last=0;
+    TerrainPoint entry{}, exit{};
+};
+TerrainRay raycastTerrainSegment(const VoxelEditGrid&, const TerrainSampler&, TerrainPoint origin,
+                                 TerrainPoint direction, TerrainSegment, TerrainHit&, bool computeNormal=true);
 TerrainRay raycastTerrain(const VoxelEditGrid&, const TerrainSampler&, TerrainPoint origin,
                           TerrainPoint direction, float farDistance, TerrainHit&, bool computeNormal=true);
 // Append one input batch to the worker's open stroke. Rebuild the touched

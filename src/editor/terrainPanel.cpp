@@ -785,6 +785,8 @@ struct TerrainPanel::Impl {
             Ray r{{eye.x,eye.y,eye.z},{dir.x,dir.y,dir.z},camera.getFarPlane(),
                   keys.active(Action::Invert),keys.active(Action::TemporarySmooth),inputUs,frame,io.DeltaTime};
             r.radius=brush.radius;
+            r.inspection=InspectionPick::capture();
+            if(last.inspection!=r.inspection) resolved=false;
             if(!aiming) r.availability=TerrainRay::Miss;
             // Shift can switch any voxel gesture into a fractional brush.
             if(!drag && !task.valid() && compactPicking!=voxel) sampler={};
@@ -844,7 +846,7 @@ struct TerrainPanel::Impl {
                 const bool normal=brush.tool!=Tool::ClayBuild || brush.projection.oriented();
                 task=std::async(std::launch::async,[current,sample=sampler,r,normal] {
                     Result ret;
-                    ret.ray=raycastTerrain(current->terrain().grid(),sample,r.origin,r.direction,r.range,ret.hit,normal);
+                    ret.ray=r.inspection.cast(current->terrain().grid(),sample,r.origin,r.direction,r.range,ret.hit,normal);
                     return ret;
                 });
             }

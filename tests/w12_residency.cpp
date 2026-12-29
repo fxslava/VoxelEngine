@@ -244,6 +244,52 @@ void history() {
     std::cout<<"PASS bounded camera history, fresh jobs on return, direction and source guards\n";
 }
 
+void throughput() {
+    auto s=makeSettings();
+    MaterialCamera c{0,0,0};
+    c.retain=true;
+    c.continuous=true;
+    std::vector<Key> input;
+    for(int i=0;i<70000;++i) input.push_back({i,0,0,3});
+    for(U limit:{512u,1024u,2048u,4096u,8192u,0u}) {
+        Atlas atlas(70000);
+        c.feedbackFrame=1;
+        c.frame=3;
+        s.geoBatch=int(limit);
+        auto b=atlas.plan(input,s,70000,&c);
+        U expected=limit?limit:70000;
+        check(b.count==expected && b.count==atlas.admitted,"batch was clipped");
+        check(atlas.frontier.latencySum==2*expected,"cold feedback latency");
+        atlas.publish();
+        c.feedbackFrame++;
+        c.frame++;
+        b=atlas.plan(input,s,70000,&c);
+        check(atlas.frontier.latencySum==3*b.count,"queue age lost");
+        atlas.publish();
+    }
+    for(int mode=0;mode<5;mode++) {
+        Atlas atlas(8);
+        c.frame=3;
+        c.feedbackFrame=1;
+        c.retain=true;
+        c.continuous=true;
+        s.geoBatch=1;
+        atlas.plan({input[0],input[1],input[1]},s,8,&c);
+        atlas.publish();
+        check(atlas.frontier.backlog()==1,"deferred duplicates");
+        c.frame+=mode==1?16:1;
+        c.feedbackFrame=c.frame-2;
+        if(mode==2) c.continuous=false;
+        if(mode==3) ++s.source;
+        if(mode==4) c.retain=false;
+        auto b=atlas.plan({},s,8,&c);
+        check(b.count==(mode==0?1u:0u) && !s.pending,"retention expiry/guard");
+        atlas.publish();
+        check(!mode?atlas.decoded.ready(input[1]):!atlas.decoded.ready(input[1]),"wrong deferred key");
+    }
+    std::cout<<"PASS 512..8192, unrestricted 70000, latency, jitter retention and expiry\n";
+}
+
 void scaling() {
     auto s=makeSettings();
     s.geoBatch=2048;
@@ -400,6 +446,7 @@ int main() {
         geometry();
         indexChurn();
         scaling();
+        throughput();
         history();
         signedFootprints();
         refinement();

@@ -174,7 +174,7 @@ float4 PSMain(VSOutput input) : SV_Target {
                     float3 V=normalize(cameraPos.xyz-worldPos.xyz);
                     float nl=saturate(dot(N,geoLight.xyz));
                     float spec=pow(saturate(dot(N,normalize(geoLight.xyz+V))),22.);
-                    float3 ambient=float3(.38,.411,.459)*occlusion;
+                    float3 ambient=float3(.38,.411,.459)*occlusion*geoAO.w;
                     float3 direct=float3(1.05,1.,.945)*nl*lerp(1,occlusion,geoAO.y);
                     return w6Diagnostic(base*ambient+(base+geoLight.w*spec)*direct);
                 }

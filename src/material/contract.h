@@ -34,7 +34,8 @@ struct Settings {
     bool geology=false, granite=true, evaluation=true, normals=true;
     int octaves=20, geoBatch=256, preset=0;
     float aoStrength=1, aoRadius=1, aoDirect=0;
-    int aoQuality=1;
+    int aoQuality=1, refinement=0;
+    float ambient=1;
     float bump=1, specular=.04f, azimuth=-44, elevation=37;
     std::array<float,5> intensity{1,1,1,1,1};
     std::array<float,4> params{1,1,1,1}, support{1,1,1,1};

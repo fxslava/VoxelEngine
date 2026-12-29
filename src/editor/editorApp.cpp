@@ -2020,7 +2020,8 @@ namespace editor {
                 const auto& grid = core::SceneSerializer::voxelSettingsOf(scene.registry());
                 const auto edits = editsOf(scene.registry());
                 const auto revision = edits ? edits->contentGeneration() : 0;
-                const auto pitch = (grid.worldMax.x-grid.worldMin.x)/(32.f*std::max(1u,uint32_t(grid.gridX)));
+                const auto refinement = s.geology ? (1u<<s.refinement) : 1u;
+                const auto pitch = (grid.worldMax.x-grid.worldMin.x)/(32.f*refinement*std::max(1u,uint32_t(grid.gridX)));
                 if (revision!=materialGeometryRevision || s.ox!=grid.worldMin.x ||
                     s.oy!=grid.worldMin.y || s.oz!=grid.worldMin.z || s.step!=pitch) {
                     materialGeometryRevision = revision;

@@ -273,6 +273,7 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         m.view=std::clamp(action.value("view",m.view),0,22);
         m.normals=action.value("normals",m.normals);
         m.evaluation=action.value("evaluation",m.evaluation);
+        m.ambient=std::clamp(action.value("ambient",m.ambient),0.f,2.f);
         m.aoStrength=std::clamp(action.value("ao",m.aoStrength),0.f,3.f);
         m.aoQuality=std::clamp(action.value("quality",m.aoQuality),0,2);
         m.aoDirect=std::clamp(action.value("direct",m.aoDirect),0.f,1.f);

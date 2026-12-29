@@ -869,6 +869,7 @@ namespace editor {
         bake |= ImGui::Combo("Distribution",&s.preset,
             "Bound fields\0Rock 07\0Ridge preset\0Talus\0Sand\0Rounded gravel\0");
         bake |= ImGui::SliderInt("Global octaves",&s.octaves,1,20,"%d",clamp);
+        bake |= ImGui::Combo("Material resolution",&s.refinement,"Terrain grid\0Double\0Quadruple\0");
         bake |= ImGui::InputInt("Site seed",&s.seed);
         constexpr const char* labels[]={"Relief","Warp","Bedding","Infill"};
         for(int i=0;i<4;i++) bake |= slider(labels[i],s.params[i],i==1?1.5f:2.f);
@@ -890,11 +891,12 @@ namespace editor {
         changed |= slider("Baked AO",s.aoStrength,3);
         changed |= slider("AO radius (m, max 4 steps)",s.aoRadius,16,.01f);
         changed |= ImGui::Combo("AO quality",&s.aoQuality,"Off\0Axial\0Diagonal\0");
-        changed |= slider("Direct light AO",s.aoDirect,1);
+        changed |= slider("Preview direct AO",s.aoDirect,1);
         changed |= ImGui::Checkbox("Isolate lighting",&s.evaluation);
         if(s.evaluation) {
             changed |= slider("Light azimuth",s.azimuth,180,-180);
             changed |= slider("Light elevation",s.elevation,90,-90);
+            changed |= slider("Ambient",s.ambient,2);
             changed |= slider("Specular",s.specular,1);
         }
         const char* views[]={"Shaded","Albedo","Raw height","Geometric normals","Detail normals",

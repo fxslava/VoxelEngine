@@ -477,7 +477,7 @@ public:
             l.geoLight={std::sin(az)*std::cos(el),std::sin(el),std::cos(az)*std::cos(el),s.specular};
             l.geoBump={s.normals?s.bump:0,s.intensity[0],0,0};
             l.geoLayerBump=DirectX::XMFLOAT4(s.intensity.data()+1);
-            l.geoAO={s.aoStrength,s.aoDirect,s.aoRadius,0};
+            l.geoAO={s.aoStrength,s.aoDirect,s.aoRadius,s.ambient};
         }
 #endif
     }

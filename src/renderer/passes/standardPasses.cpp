@@ -122,6 +122,9 @@ namespace renderer {
 
     void LightingPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
         terrain->schedule(graph,ctx);
+#ifdef VOXEL_DX12_ONLY
+        *terrainView=terrain->materialView();
+#endif
         const auto& settings=gLightingSettings.cine;
         bool ao=cinematic(ctx) && (settings.ao || settings.diagnostic==4) && effects->ao(graph,ctx);
         bool readEye=meterActive(ctx) && meter->historyValid(ctx);
@@ -543,7 +546,8 @@ namespace renderer {
 #ifdef VOXEL_DX12_ONLY
         auto view=core::masks::view();
         masks->add(graph,ctx,view,grassPass->needsMask());
-        grassPass->add(graph,ctx,view,masks->channelZero());
+        const bool lit=terrainView && !isGBufferDebugMode(ctx.viewMode);
+        grassPass->add(graph,ctx,view,masks->channelZero(),lit ? *terrainView : TerrainMaterialView{});
 #endif
         if (outputTarget == OutputTarget::Offscreen) {
             struct HandoffData { rgResourceHandle target; };

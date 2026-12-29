@@ -17,6 +17,15 @@ float3 rotateGrass(float4 q,float3 v) {
 }
 #include "grassDistribution.hlsli"
 #include "grassVisibility.hlsli"
+// Use exactly the deferred terrain filter and residency rules. The grass
+// pass uses root SRVs instead of the lighting pass's bindless descriptors.
+#define W6_RESOLVE_ONLY
+#define W6_FILTER
+#define W6_POOL terrainPool
+#define W6_TABLE terrainTable
+#define cameraPos eye
+#include "w6Lighting.hlsli"
+#undef cameraPos
 #include "grassGeometry.hlsli"
 
 [numthreads(256,1,1)]
@@ -67,13 +76,26 @@ Pixel GrassVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
     o.p=mul(float4(base+local,1),vp);
     // Linear base albedo remains independent of the scalar distribution.
     // The lower stem is in the occluded canopy, the tip in direct light.
-    float influence=tintStrength*(1-pow(color.a,tintFalloff));
-    float3 intrinsic=color.rgb*(1-darkness);
-    int2 rootPixel;
-    float3 albedo=r.tint;
-    if(distributionPixel(base,rootPixel)) albedo=albedoTex.Load(int3(rootPixel,0)).rgb;
-    float3 tint=albedo*lerp(float3(.14,.16,.11),float3(.12,.25,.075),color.a);
-    float3 shaded=lerp(intrinsic,tint,influence)*lerp(.42,1,color.a);
+    float3 shaded;
+    [branch] if(legacyTint) {
+        float influence=tintStrength*(1-pow(color.a,tintFalloff));
+        float3 intrinsic=color.rgb*(1-darkness);
+        int2 rootPixel;
+        float3 albedo=asfloat(r.stamps);
+        if(distributionPixel(base,rootPixel)) albedo=albedoTex.Load(int3(rootPixel,0)).rgb;
+        float3 tint=albedo*lerp(float3(.14,.16,.11),float3(.12,.25,.075),color.a);
+        shaded=lerp(intrinsic,tint,influence)*lerp(.42,1,color.a);
+    } else {
+        // Keep the original per-blade hue and variation around the editor's
+        // linear grass color. The tint controls never evict cached geometry.
+        float3 grassAlbedo=color.rgb*(grassColor/float3(.0455,.1425,.0265));
+        float3 encoded=float3((v.z>>uint3(16,21,26))&31u)/31;
+        bool valid=(v.z&0x80000000u)!=0 && w6Grid.w>0;
+        float3 terrainAlbedo=lerp(grassAlbedo,encoded*encoded,valid?tintStrength:0);
+        float t=pow(saturate(color.a),tintFalloff);
+        float3 albedo=lerp(terrainAlbedo,grassAlbedo,t*grassInfluence);
+        shaded=albedo*grassBrightness*lerp(.42,1,color.a);
+    }
     o.color=sqrt(saturate(shaded));
     if(displayMode==4) o.color=drawLod==0?float3(.2,1,.38):drawLod==1?float3(1,.65,.1):float3(.28,.65,1);
     if(displayMode==5) o.color=(info.dirty&(2<<drawLod))?float3(1,.08,.23):.25+.75*frac(float3(.618,.377,.781)*(slot+1));

@@ -16,22 +16,45 @@ float2 bladeFootprint(float2 shift,uint ordinal,uint seed) {
 
 // The root is horizontal in world space. Only the local ribbon rotates with
 // the patch. The VS resamples each root against the current terrain surface.
-BladeVertex grassVertex(float4 orientation,uint rootXZ,float3 offset,float3 rgb,float height) {
+BladeVertex grassVertex(float4 orientation,uint rootXZ,uint albedo,float3 offset,float3 rgb,float height) {
     float3 v=rotateGrass(orientation,offset);
     uint4 rgba=uint4(saturate(float4(rgb,height))*255.f+.5f);
     BladeVertex result;
     result.xy=bladeHalf2(v.xy);
-    result.z=f32tof16(v.z);
+    result.z=f32tof16(v.z)|albedo;
     result.rootXZ=rootXZ;
     result.color=rgba.r | (rgba.g<<8u) | (rgba.b<<16u) | (rgba.a<<24u);
     return result;
 }
 
-void emitGrassBlade(Instance plant,uint address,uint lod,uint ordinal,float2 shift,float widening) {
+// All vertices of a blade share one real, unlit root sample. A high bit
+// distinguishes valid black from a missing footprint. Square-root encoding
+// preserves dark albedos without enlarging the persistent geometry pool.
+uint bakeGrassRoot(Instance plant,uint rootXZ,inout uint3 samples) {
+    float2 xz=f16tof32(uint2(rootXZ,rootXZ>>16)&65535u);
+    float3 pos=bladeRoot(plant,xz);
+    if(any(abs(pos-plant.pos)>.65)) {
+        // The current view rejected this root. Never sample the rejection
+        // sentinel (behind the eye); it is not a terrain position.
+        samples.z++;
+        return 0;
+    }
+    bool missing;
+    float level;
+    W6Material m=w6Resolve(pos,missing,level);
+    if(m.slot==~0u) {
+        samples.z++;
+        return 0;
+    }
+    if(missing) samples.y++;
+    else samples.x++;
+    uint3 code=uint3(sqrt(saturate(m.color.rgb))*31.f+.5f);
+    return 0x80000000u | (code.x<<16) | (code.y<<21) | (code.z<<26);
+}
+
+void emitGrassBlade(Instance plant,uint address,uint lod,uint seed,uint rootXZ,uint albedo,float widening) {
     // All shape attributes are functions of (patch ID, ordinal). LOD only
     // changes the number of segments, ribbon width and prefix length.
-    uint seed=distributionMix(plant.id+ordinal*0x9e3779b9u);
-    uint rootXZ=bladeHalf2(bladeFootprint(shift,ordinal,seed));
     float size=distributionRandom(seed,0x38d08967u);
     float hue=distributionRandom(seed,0xe721ab19u);
     float bend=distributionRandom(seed,0xac2f11fdu);
@@ -57,8 +80,8 @@ void emitGrassBlade(Instance plant,uint address,uint lod,uint ordinal,float2 shi
     float3 leaf=lerp(float3(.018f,.098f,.022f),float3(.073f,.187f,.031f),hue);
     leaf*=.78f+.36f*distributionRandom(seed,0x4fe50c29u);
 
-    BladeVertex left=grassVertex(plant.quat,rootXZ,foot-side*halfWidth,leaf*.42f,0);
-    BladeVertex right=grassVertex(plant.quat,rootXZ,foot+side*halfWidth,leaf*.42f,0);
+    BladeVertex left=grassVertex(plant.quat,rootXZ,albedo,foot-side*halfWidth,leaf*.42f,0);
+    BladeVertex right=grassVertex(plant.quat,rootXZ,albedo,foot+side*halfWidth,leaf*.42f,0);
     // Two, one or zero quads followed by one tapered tip: 15/9/3 vertices.
     [unroll] for(uint j=1;j<=2;++j) {
         if(j+lod<3u) {
@@ -67,8 +90,8 @@ void emitGrassBlade(Instance plant,uint address,uint lod,uint ordinal,float2 shi
             float3 center=foot+a*(1.f-u*u*u)+b*(t*t*(3.f-2.f*t))+d*(t*t*t);
             float3 span=(side+forward*(twist*t))*(halfWidth*(1.f-.5f*t-.4f*t*t));
             float3 rgb=leaf*(.42f+.72f*t);
-            BladeVertex nextLeft=grassVertex(plant.quat,rootXZ,center-span,rgb,t);
-            BladeVertex nextRight=grassVertex(plant.quat,rootXZ,center+span,rgb,t);
+            BladeVertex nextLeft=grassVertex(plant.quat,rootXZ,albedo,center-span,rgb,t);
+            BladeVertex nextRight=grassVertex(plant.quat,rootXZ,albedo,center+span,rgb,t);
             geometry[address]=left;
             geometry[address+1]=right;
             geometry[address+2]=nextLeft;
@@ -82,7 +105,7 @@ void emitGrassBlade(Instance plant,uint address,uint lod,uint ordinal,float2 shi
     }
     geometry[address]=left;
     geometry[address+1]=right;
-    geometry[address+2]=grassVertex(plant.quat,rootXZ,tip,leaf*float3(1.34f,1.14f,1.f),1);
+    geometry[address+2]=grassVertex(plant.quat,rootXZ,albedo,tip,leaf*float3(1.34f,1.14f,1.f),1);
 }
 
 [numthreads(256,1,1)]
@@ -93,26 +116,79 @@ void Generate(uint3 groupId : SV_GroupID,uint lane : SV_GroupIndex) {
         uint visible=feedback[4*groupId.x+1+lane];
         if(visible) InterlockedAdd(stats[chunk.slot[lane]==0xffffffffu ? 22u : 23u],visible);
     }
-    [branch] if(!(chunk.dirty&14u)) return;
-    // Mask and surface updates may reactivate a currently invisible patch.
-    Instance plant=instances[groupId.x*256u+lane];
+    uint index=groupId.x*256u+lane;
+    bool useMaterial=legacyTint==0 && w6Grid.w>0 && displayMode>=3;
+    // Cold geometry covers every candidate, but only visible roots need
+    // material. Consume their existing visibility votes, not the mask store.
+    uint draw=3;
+    [branch] if(useMaterial) {
+        [unroll] for(uint l=0;l<3;++l) {
+            if(chunk.slot[l]!=~0u && (bits[l*bitWords+(index>>5)]&(1u<<(lane&31)))) draw=l;
+        }
+    }
+    if(!(chunk.dirty&14u) && draw==3) return;
+    Instance plant=instances[index];
     float2 shift=float2(distributionRandom(plant.id,0x4470ef69u),
                         distributionRandom(plant.id,0xe13114d9u));
-    [unroll] for(uint lod=0;lod<3;++lod) {
+    [loop] for(uint lod=0;lod<3;++lod) {
         uint slot=chunk.slot[lod];
-        [branch] if((chunk.dirty&(2u<<lod)) && slot!=0xffffffffu) {
-            uint address=vertexBase[lod]+(slot*256u+lane)*vertexCount[lod];
-            uint perBlade=15u-6u*lod;
-            // Redistribute projected area over the smaller prefix, limiting
-            // the maximum width of distant silhouettes.
-            float widening=clamp(float(bladeCount.x)/float(max(1u,bladeCount[lod])),1.f,6.6f);
-            [loop] for(uint i=0;i<bladeCount[lod];++i) {
-                emitGrassBlade(plant,address+i*perBlade,lod,i,shift,widening);
+        bool generate=(chunk.dirty&(2u<<lod))!=0;
+        if(slot==~0u || (!generate && lod!=draw)) continue;
+
+        // A separate stamp per patch/LOD reuses the old float3 tint field.
+        // Invalidate for material edits or movement across 1/16 material
+        // mip intervals. Incomplete footprints retry when the atlas changes.
+        uint ready=0,waiting=0;
+        uint previous=generate ? 0 : plant.stamps[lod];
+        bool bake=(draw==lod);
+        [branch] if(bake) {
+            uint band=1+uint(round(w6Level(plant.pos)*16));
+            ready=((materialRevision<<8)&0x00ffff00u) | band;
+            waiting=ready | ((1u+materialPublication%255u)<<24);
+            if(previous==ready || previous==waiting) {
+                InterlockedAdd(stats[previous==ready ? 28 : 29],1);
+                continue;
             }
-            if(lane==0) {
-                InterlockedAdd(stats[16+lod],1);
-                InterlockedAdd(stats[19+lod],256u*vertexCount[lod]);
+        }
+        uint address=vertexBase[lod]+(slot*256u+lane)*vertexCount[lod];
+        uint perBlade=15u-6u*lod;
+        float widening=clamp(float(bladeCount.x)/float(max(1u,bladeCount[lod])),1.f,6.6f);
+        uint3 samples=0;
+        [loop] for(uint i=0;i<bladeCount[lod];++i) {
+            uint a=address+i*perBlade;
+            uint seed=distributionMix(plant.id+i*0x9e3779b9u);
+            uint rootXZ=bladeHalf2(bladeFootprint(shift,i,seed));
+            uint albedo=0;
+            [branch] if(bake) albedo=bakeGrassRoot(plant,rootXZ,samples);
+            [branch] if(generate) {
+                emitGrassBlade(plant,a,lod,seed,rootXZ,albedo,widening);
+            } else {
+                // A missing page cannot replace good color from this material.
+                // Keep blade geometry and intrinsic color byte-for-byte intact.
+                if(!albedo && ((previous^ready)&0x00ffff00u)==0) continue;
+                if((geometry[a].z&0xffff0000u)==albedo) continue;
+                [loop] for(uint j=0;j<perBlade;++j)
+                    geometry[a+j].z=(geometry[a+j].z&65535u)|albedo;
             }
+        }
+        if(generate && lane==0) {
+            InterlockedAdd(stats[16+lod],1);
+            InterlockedAdd(stats[19+lod],256u*vertexCount[lod]);
+        }
+        if(!legacyTint) {
+            uint stamp=(samples.y+samples.z)>0 ? waiting : ready;
+            if(lod==0) plant.stamps.x=stamp;
+            else if(lod==1) plant.stamps.y=stamp;
+            else plant.stamps.z=stamp;
+            instances[index].stamps=plant.stamps;
+        }
+        if(bake) {
+            // Complete, coarse, unresolved/rejected blades; refresh-only
+            // patches. Counters 28 and 29 count ready and pending reuses.
+            InterlockedAdd(stats[24],samples.x);
+            InterlockedAdd(stats[25],samples.y);
+            InterlockedAdd(stats[26],samples.z);
+            if(!generate) InterlockedAdd(stats[27],1);
         }
     }
 }

@@ -1,6 +1,7 @@
 #pragma once
 #include "rhi/device/gpuTimestampProfiler.h"
 #include "material/atlas.h"
+#include "material/terrainMaterialView.h"
 #include "core/graphicsOptions.h"
 #include "compute/svo/wave41Trace.h"
 #include "renderer/passes/iRenderPass.h"
@@ -57,6 +58,7 @@ class MaterialPass {
     std::vector<U> index;
     std::ofstream trace,oracle;
     U frame=0,freeze=0,dumpCount=0;
+    U revision=0,publication=0;
     Ring* dumpRing=nullptr;
     size_t scratch=0, cudaScratch=0, cudaLatent=0;
 #ifndef VOXEL_DX12_ONLY
@@ -304,6 +306,12 @@ public:
         l.w6Pool=poolView.index;l.w6Table=tableView.index;
         l.w6Enabled=s.enabled;l.w6View=U(s.view);l.w6Grid={s.ox,s.oy,s.oz,s.step/16.f};
     }
+    TerrainMaterialView materialView() const {
+        const auto& s=wave6::settings;
+        if(!s.enabled || frames.empty()) return {};
+        return {pool.getGpuAddress(),table.getGpuAddress(),
+                {s.ox,s.oy,s.oz,s.step/16.f}, revision, publication};
+    }
     void schedule(renderGraph& graph,const RenderContext& ctx){
         auto& s=wave6::settings;
         if(!s.enabled){
@@ -321,6 +329,10 @@ public:
         if(freeze&&frame>=freeze)s.decode=false;
         bool reset=atlas.configure(s);
         auto batch=atlas.plan(demand,s,batchSize);
+        // Changes to the field, layout, seed or gain invalidate baked colors.
+        // Ordinary residency changes only wake incomplete footprints.
+        if(reset) ++revision;
+        if(reset || batch.count) ++publication;
         f.row={frame,s.requested,s.active,s.hits,s.generated,s.pending,feedbackBytes,f.row.overflows};
         f.scene=s.scene;f.geometry=s.geometry;f.camera=light.cameraPos;
         struct Data {rgResourceHandle world,hash,list;};

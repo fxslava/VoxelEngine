@@ -36,6 +36,10 @@ namespace renderer {
             passes.push_back(std::make_unique<WorldPosProbePass>(vManager));
 #endif
 
+            auto output=std::make_unique<OutputPass>(outputTarget);
+#ifdef VOXEL_DX12_ONLY
+            output->terrainView=lightingPass->terrainView;
+#endif
             passes.push_back(std::move(lightingPass));
 
             passes.push_back(std::make_unique<DebugViewPass>(vManager));
@@ -46,7 +50,7 @@ namespace renderer {
             passes.push_back(std::make_unique<TransparentPass>());
             passes.push_back(std::make_unique<TAAPass>());
 
-            passes.push_back(std::make_unique<OutputPass>(outputTarget));
+            passes.push_back(std::move(output));
         }
 
     private:

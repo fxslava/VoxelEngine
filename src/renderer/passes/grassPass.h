@@ -2,6 +2,7 @@
 #include "renderer/passes/voxelMaskPass.h"
 #include "renderer/passes/grassEdits.h"
 #include "renderer/passes/grassPools.h"
+#include "material/terrainMaterialView.h"
 #include <d3dcompiler.h>
 #include <filesystem>
 
@@ -32,7 +33,17 @@ class GrassPass {
     };
     static_assert(sizeof(Params)==256);
     Params layout{};
+    struct TintParams {
+        DirectX::XMFLOAT4 grid;
+        U revision,publication,legacy;
+        float grassInfluence;
+        float grassColor[3],brightness;
+    };
+    static_assert(sizeof(TintParams)==48);
+    bool legacy=core::graphicsOption("ISOLITH_GRASS_LEGACY_TINT",0,0,1)!=0;
     U chunkCount=0,votes=0;
+    DirectX::XMFLOAT4X4 lastView{};
+    U lastPublication=0,retry=0;
     std::array<U,3> capacities{};
     U configure() {
         auto option=[](const char* key,float value,float lo,float hi){
@@ -150,7 +161,7 @@ class GrassPass {
     }
     void pipelines() {
         // b0, two texture tables, t2..8, u0..7, three b1 draw constants.
-        D3D12_ROOT_PARAMETER p[19]{};
+        D3D12_ROOT_PARAMETER p[22]{};
         D3D12_DESCRIPTOR_RANGE ranges[2]{};
         p[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;
         for(U i=0;i<2;++i) {
@@ -168,7 +179,14 @@ class GrassPass {
         }
         p[18].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         p[18].Constants={1,0,3};
-        D3D12_ROOT_SIGNATURE_DESC desc{19,p,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+        // Shared Wave 6 raw pool/table SRVs and grass material constants.
+        for(U i=0;i<2;++i) {
+            p[19+i].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
+            p[19+i].Descriptor={9+i,0};
+        }
+        p[21].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        p[21].Constants={2,0,sizeof(TintParams)/4};
+        D3D12_ROOT_SIGNATURE_DESC desc{22,p,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
         Ptr<ID3DBlob> blob;
         check(D3D12SerializeRootSignature(&desc,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr));
         check(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&root)));
@@ -271,9 +289,25 @@ class GrassPass {
             buffers[6]=allocate(bytes,D3D12_HEAP_TYPE_DEFAULT,L"Grass farthest depth");
     }
     void run(const RenderContext& ctx,const core::masks::View& view,VoxelMaskPass::Binding pool,
-             const Data& data,rgExecutionContext& resources,d3d12CommandList& list) {
+             TerrainMaterialView terrain,const Data& data,rgExecutionContext& resources,d3d12CommandList& list) {
         using namespace DirectX;
         Params p=layout;
+        const auto& g=ctx.grass;
+        if(!legacy) {
+            p.tint=g.terrainTint;
+            p.falloff=g.tintExponent;
+        }
+        // The view matrix excludes jitter. A previously rejected blade may
+        // become sampleable after rotation even with no new atlas pages.
+        DirectX::XMFLOAT4X4 viewMatrix;
+        XMStoreFloat4x4(&viewMatrix,ctx.viewMatrix);
+        if(terrain.publication!=lastPublication || std::memcmp(&lastView,&viewMatrix,sizeof(lastView))) {
+            ++retry;
+            lastPublication=terrain.publication;
+            lastView=viewMatrix;
+        }
+        const TintParams tint{terrain.grid,terrain.revision,retry,U(legacy),
+                              g.grassInfluence,{g.grassColor[0],g.grassColor[1],g.grassColor[2]},g.brightness};
         XMStoreFloat4x4(&p.vp,ctx.viewMatrix*ctx.projMatrix);
         XMStoreFloat3(&p.eye,XMMatrixInverse(nullptr,ctx.viewMatrix).r[3]);
         p.width=p.hizWidth=ctx.renderWidth;
@@ -317,6 +351,9 @@ class GrassPass {
         cmd->SetComputeRootShaderResourceView(3,cb+chunkOffset);
         cmd->SetComputeRootShaderResourceView(4,height);
         cmd->SetComputeRootShaderResourceView(5,pool.address?pool.address:height);
+        cmd->SetComputeRootShaderResourceView(19,terrain.pool?terrain.pool:height);
+        cmd->SetComputeRootShaderResourceView(20,terrain.table?terrain.table:height);
+        cmd->SetComputeRoot32BitConstants(21,sizeof(tint)/4,&tint,0);
         for(U i=0;i<8;++i) cmd->SetComputeRootUnorderedAccessView(10+i,addr(i));
         auto dispatch=[&](U i,U x,U y=1,U level=0) {
             cmd->SetComputeRootConstantBufferView(0,cb+256*level);
@@ -384,6 +421,7 @@ class GrassPass {
         cmd->SetGraphicsRootShaderResourceView(7,addr(1));
         cmd->SetGraphicsRootShaderResourceView(8,addr(4));
         cmd->SetGraphicsRootShaderResourceView(9,addr(6));
+        cmd->SetGraphicsRoot32BitConstants(21,sizeof(tint)/4,&tint,0);
         list.setPipelineState(draw.Get());
         list.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         D3D12_VIEWPORT viewport{0,0,float(ctx.displayWidth),float(ctx.displayHeight),0,1};
@@ -401,7 +439,7 @@ class GrassPass {
     }
 public:
     bool needsMask() const {return mode && real;}
-    void add(renderGraph& graph,const RenderContext& ctx,core::masks::View view,VoxelMaskPass::Binding pool) {
+    void add(renderGraph& graph,const RenderContext& ctx,core::masks::View view,VoxelMaskPass::Binding pool,TerrainMaterialView terrain) {
         if(!mode) return;
         // Unsupported scenes and missing weight groups are maskless. Never
         // substitute the constant diagnostic source for an absent real map.
@@ -417,8 +455,8 @@ public:
                 builder.readCompute(data.albedo);
                 builder.writeRenderTarget(data.output,false);
             },
-            [this,ctx,view,pool](const Data& data,rgExecutionContext& resources,d3d12CommandList& list){
-                run(ctx,view,pool,data,resources,list);
+            [this,ctx,view,pool,terrain](const Data& data,rgExecutionContext& resources,d3d12CommandList& list){
+                run(ctx,view,pool,terrain,data,resources,list);
             });
     }
 };

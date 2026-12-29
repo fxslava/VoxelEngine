@@ -2,6 +2,11 @@
 #define W6_LIGHTING
 #include "w6Address.hlsli"
 
+#ifndef W6_POOL
+#define W6_POOL RawBuffers[w6Pool]
+#define W6_TABLE RawBuffers[w6Table]
+#endif
+
 struct W6Material {
     float4 color;    // linear base color, roughness
     float4 relief;   // encoded XYZ microgradient, height
@@ -17,7 +22,7 @@ float4 w6Bytes(uint packed) {
 uint w6Slot(int3 key,uint lod) {
     uint h=w6Hash(key,lod);
     [loop] for(uint n=0;n<128;++n) {
-        uint4 entry=RawBuffers[w6Table].Load4(((h+n)&131071)*16);
+        uint4 entry=W6_TABLE.Load4(((h+n)&131071)*16);
         if(!entry.w) break;
         if((entry.w&15)==lod && all(entry.xyz==asuint(key))) return (entry.w>>4)-1;
     }
@@ -68,7 +73,7 @@ bool w6Filter(float3 world,uint lod,out W6Material result) {
 #endif
         uint3 local=asuint(tap)&3u;
         uint index=local.x+(local.y<<2)+(local.z<<4);
-        uint4 bits=RawBuffers[w6Pool].Load4((slot<<10)+(index<<4));
+        uint4 bits=W6_POOL.Load4((slot<<10)+(index<<4));
         float3 w=lerp(1-t,t,float3(offset));
         float weight=w.x*w.y*w.z;
         float4 color=w6Bytes(bits.x);
@@ -112,6 +117,7 @@ W6Material w6Resolve(float3 world,out bool missing,out float level) {
     return a;
 }
 
+#ifndef W6_RESOLVE_ONLY
 // The existing post pass applies an ACES approximation and gamma 2.2.
 // Undo its rational curve so a channel can be inspected without exposure.
 float4 w6Diagnostic(float3 linearValue) {
@@ -226,4 +232,5 @@ float3 w6Sky(float2 uv) {
     float h=smoothstep(.0,.56,uv.y);
     return lerp(float3(.065,.17,.35),float3(.46,.57,.72),h);
 }
+#endif // W6_RESOLVE_ONLY
 #endif

@@ -125,33 +125,33 @@ void geoConsider(inout GeoPair pair,GeoSite c) {
     pair.a.score=min(pair.a.score,c.score);
 }
 
-// Stratify Rock 07 sites into a dense chip lattice and an independent
-// slab lattice. A slab represents the largest of 2.5^3 size variates.
-// For max(U_1...U_N)^23 the equivalent variate is U^(23/N).
-// Dense query-cell site score <= 3*.62^2=1.154. Sites outside 3^3
-// on that grid score >=1.38^2=1.904, beyond the .496 overlap band.
-// Outside coarse 3^3, score >= (2.5*1.29)^2-6 >4.40.
+// APPROXIMATE P8. The central eight sites form two planes. Keep
+// opposite face guards for slab bias and dense boundary contacts.
+// Share the test code across both planes to limit live candidates.
+int3 geoOctant(float3 p) {
+    return int3(p.x<0.?-1:1,p.y<0.?-1:1,p.z<0.?-1:1);
+}
+int3 geoCorner(int i) {
+    return int3(i&1,(i>>1)&1,(i>>2)&1);
+}
+void geoTrial(inout GeoPair pair,int3 origin,int3 offset,float3 local,uint seed,bool slab) {
+    GeoSite c;
+    c.key=geoOffsetKey(origin,offset,seed);
+    c.d=(float3(offset)-local+(geoRandom(c.key)-.5)*(slab?.42:.24))*(slab?2.5:1.);
+    c.score=dot(c.d,c.d);
+    if(slab) c.score-=6.*pow(geoUnit(geoAvalanche(c.key^0x79aaf893u)),23./15.625);
+    geoConsider(pair,c);
+}
 void geoBlocks(inout GeoPair pair,float3 q,uint seed,bool slab) {
-    float stride=slab?2.5:1.;
-    float3 grid=q/stride;
+    float3 grid=q/(slab?2.5:1.);
     int3 origin=int3(floor(grid));
     float3 local=frac(grid)-.5;
-    [loop] for(int z=-1;z<=1;++z)
-#ifdef GEO_UNROLL_BLOCK
-    [unroll]
-#else
-    [loop]
-#endif
-    for(int y=-1;y<=1;++y)
-    [unroll] for(int x=-1;x<=1;++x) {
-        int3 offset=int3(x,y,z);
-        GeoSite c;
-        c.key=geoOffsetKey(origin,offset,seed);
-        c.d=(float3(offset)-local+(geoRandom(c.key)-.5)*(slab?.42:.24))*stride;
-        c.score=dot(c.d,c.d);
-        if(slab) c.score-=6.*pow(geoUnit(geoAvalanche(c.key^0x79aaf893u)),23./15.625);
-        geoConsider(pair,c);
-    }
+    int3 side=geoOctant(local);
+    [loop] for(int z=0;z<2;++z)
+    [unroll] for(int j=0;j<4;++j)
+        geoTrial(pair,origin,side*int3(j&1,j>>1,z),local,seed,slab);
+    [unroll] for(int k=0;k<3;++k)
+        geoTrial(pair,origin,-side*int3(k==0,k==1,k==2),local,seed,slab);
 }
 float geoBlockHeight(GeoSite c,float3 warp,uint octaves) {
     float3 local=(warp-c.d)*.1;
@@ -282,10 +282,8 @@ float2 geoBedding(float3 p,float h,uint seed) {
     return float2(weak,cut);
 }
 
-// Contract a 3D Voronoi polyhedron with its bisector half-spaces.
-// The 6-norm rounds the intersections, retaining RiverV6 face support.
-// At every sample, 27 candidates suffice because the owner is within
-// sqrt(3)*.715 < 1.285 lattice units. Contraction clips unsupported cells.
+// The restricted search can miss a jittered site on the opposite
+// side. Keep the original site hash, displacement and anchor algebra.
 GeoSite geoNearest(float3 q,uint stream,out int3 owner) {
     int3 base=int3(floor(q));
     float3 local=frac(q)-.5;
@@ -294,15 +292,9 @@ GeoSite geoNearest(float3 q,uint stream,out int3 owner) {
     hit.key=0;
     hit.d=0.;
     owner=base;
-    [loop] for(int z=-1;z<=1;++z)
-#if (!defined(GEO_UNPRUNED) || defined(GEO_MATCH_LOOPS)) && !defined(GEO_LOOP_NEAREST)
-    [unroll]
-#else
-    [loop]
-#endif
-    for(int y=-1;y<=1;++y)
-    [unroll] for(int x=-1;x<=1;++x) {
-        int3 offset=int3(x,y,z);
+    int3 side=geoOctant(local);
+    [unroll] for(int i=0;i<8;++i) {
+        int3 offset=side*geoCorner(i);
         uint key=geoOffsetKey(base,offset,stream);
         float3 delta=float3(offset)-local+.43*(geoRandom(key)-.5);
         float score=dot(delta,delta);
@@ -344,7 +336,7 @@ GeoObject geoStone(float3 p,uint stream,uint band,float rate,float rounded,float
     result.anchor=mul(geoRotate((float3(owner)+.5+jitter-float3(15.17,7.53,29.89))*(128./rate),axis*float2(1.,-1.)),geoFrame);
     if(dice.x<gaps) return result;
     float3 r=-site.d;
-    // APPROXIMATE P4. Keep every nearest-site candidate and compute
+    // APPROXIMATE P8. After the eight-site owner search, compute
     // six exact axial clipping planes. Approximate the three oblique
     // edges and corner by averaging the facing plane ratios. This is
     // their true ratio in a regular lattice, approximate under jitter.
@@ -403,7 +395,7 @@ GeoObject geoDeposit(float3 p,GeoObject rock,float loose,float rounding,float sa
     float substrate=bed+dust/.86;
     float level=lerp(.103,-.041,loose)+.166*sand;
     level*=infill;
-    // The full nearest-site search gives |r| <= sqrt(3)*.715.
+    // Including the containing cell gives |r| <= sqrt(3)*.715.
     // Thus chip <= .5 + .25*sqrt(3)*.5*|r| < .77. For t>0 the
     // cap uses |v| < sqrt(1.066/.23), giving height < .66.
     const float maxStone=.78;
@@ -420,7 +412,7 @@ GeoObject geoDeposit(float3 p,GeoObject rock,float loose,float rounding,float sa
     float frequency=rate/(1.94*1.94);
     [loop] for(uint j=0;j<7;++j) {
 #ifndef GEO_UNPRUNED
-        if(best.h>maxStone/frequency+1.e-7 && best.key!=0) break;
+        if(best.h>(best.key==0?1.:maxStone)/frequency+1.e-7) break;
 #endif
         float gain=j==0?saturate(loose-sand):(j==1?loose:1.);
 #ifndef GEO_UNPRUNED

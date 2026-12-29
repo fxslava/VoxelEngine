@@ -99,6 +99,12 @@ def audit(folder, still=None):
     last_drop = np.zeros_like(last_pub)
     history = np.zeros((17, size), dtype='u1')
     vista_jobs = {}
+    coarse_history = np.zeros_like(history, dtype=bool)
+    first_coarse = np.zeros_like(last_pub)
+    last_coarse = np.zeros_like(last_pub)
+    later_native = np.zeros_like(last_pub)
+    published_coarse = np.zeros_like(live)
+    last_noncoarse = np.zeros_like(last_pub)
     result = []
     count = lambda x: int(np.count_nonzero(x))
 
@@ -123,6 +129,18 @@ def audit(folder, still=None):
         current = history[f % 17]
         current.fill(0)
         current[requested] = masks
+        coarse = (raw & 8) != 0
+        coarse_now = coarse_history[f % 17]
+        coarse_now.fill(False)
+        coarse_now[requested] = coarse
+        old_coarse = coarse_history[(f-1) % 17]
+        fallback = requested[coarse]
+        native = requested[~coarse]
+        first_coarse[fallback[first_coarse[fallback] == 0]] = f
+        last_coarse[fallback] = f
+        last_noncoarse[native] = f
+        handoff = native[(first_coarse[native] > 0) & (later_native[native] == 0)]
+        later_native[handoff] = f
         previous = history[(f-1) % 17]
         prior = previous[requested]
         matches = count(prior)
@@ -150,6 +168,9 @@ def audit(folder, still=None):
         match16 = count(same16[requested]) if f > 16 else 0
         previous_vista = count(previous == 1)
         was_vista = source == 1
+        from_coarse = coarse_history[(f-feedback) % 17, jobs] if feedback else np.zeros(len(jobs), dtype=bool)
+        published_coarse[out] = False
+        published_coarse[jobs] = from_coarse
         # Follow each direct Vista-only publication over a complete 16-frame
         # window, counting it once at window close. Match the same residency
         # lifetime, excluding any replacement or regeneration in between.
@@ -171,7 +192,16 @@ def audit(folder, still=None):
             common16=match16 if f > 16 else None,
             union16=count(same16)+len(keys)-match16 if f > 16 else None,
             vista_only=len(vista), detail_only=len(detail), mixed=count(masks == 3),
-            coarser_than_vista=count(raw & 8), backfacing=count(raw & 4), previous_vista_only=previous_vista,
+            coarser_than_vista=len(fallback),
+            coarser_to_native=count(old_coarse[native]),
+            coarser_to_absent=count(old_coarse)-count(old_coarse[requested]),
+            direct_coarser=count(from_coarse),
+            direct_coarser_now_absent=count(from_coarse & (current[jobs] == 0)),
+            direct_coarser_now_native=count(from_coarse & ~coarse_now[jobs] & (current[jobs] != 0)),
+            coarser_resident=count(published_coarse),
+            coarser_resident_absent=count(published_coarse & (current == 0)),
+            coarser_resident_never_native_since_publish=count(published_coarse & (last_noncoarse < last_pub)),
+            backfacing=count(raw & 4), previous_vista_only=previous_vista,
             vista_to_detail=count((prior == 1) & (masks == 2)),
             vista_to_mixed=count((prior == 1) & (masks == 3)),
             vista_to_absent=previous_vista-count(prior == 1),
@@ -197,6 +227,14 @@ def audit(folder, still=None):
             changed = cohort & (first_detail_after > 0)
             delays = first_detail_after[changed] - first_vista[changed]
             stationary = dict(
+                distinct_with_coarse=count(first_coarse),
+                last_coarse_frame=int(last_coarse.max(initial=0)),
+                coarse_later_noncoarse=count(later_native),
+                coarse_absent_last_frame=count((last_coarse > 0) & (current == 0)),
+                coarse_absent_last_frame_resident=count((last_coarse > 0) & (current == 0) & live),
+                direct_coarse_last_frame_resident=count(published_coarse),
+                direct_coarse_last_frame_resident_absent=count(published_coarse & (current == 0)),
+                direct_coarse_last_frame_resident_never_native=count(published_coarse & (last_noncoarse < last_pub)),
                 distinct_requests=count(frequency), requested_once=count(frequency == 1),
                 requested_every_frame=count(frequency == still), distinct_published=count(last_pub),
                 first_seen_vista_only=count(cohort),
@@ -219,7 +257,8 @@ def summarize(rows):
                      sum(row['union'+suffix] for row in group))
     stats = {k: total(k) for k in (
         'gathered', 'first_seen', 'returning_after_gap', 'vista_only', 'detail_only', 'mixed',
-        'coarser_than_vista', 'backfacing', 'vista_to_detail', 'vista_to_mixed', 'vista_to_absent', 'evicted',
+        'coarser_than_vista', 'coarser_to_native', 'coarser_to_absent', 'direct_coarser',
+        'direct_coarser_now_absent', 'direct_coarser_now_native', 'backfacing', 'vista_to_detail', 'vista_to_mixed', 'vista_to_absent', 'evicted',
         'published', 'previous_publications', 'repeat_within_16', 'direct', 'useful',
         'vista_window_eligible', 'vista_window_resident', 'vista_window_idle_resident',
         'direct_vista_only', 'direct_vista_now_absent', 'direct_vista_now_detail',

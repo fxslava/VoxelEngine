@@ -97,6 +97,8 @@ file(GLOB _native_shaders CONFIGURE_DEPENDS RELATIVE "${CMAKE_SOURCE_DIR}"
     src/shaders/*.hlsl src/shaders/*.hlsli)
 set(_saved_shaders "${HLSL_SHADER_SOURCES}")
 set(HLSL_SHADER_SOURCES "${_native_shaders}")
+# The approved, immutable four-field seed follows the runtime during deployment.
+list(APPEND HLSL_SHADER_SOURCES research/uhd630/fields/granite/Mountain.vvf)
 setup_runtime_environment(EditorDx12)
 set(HLSL_SHADER_SOURCES "${_saved_shaders}")
 add_custom_target(deploy_hlsl_EditorApp)

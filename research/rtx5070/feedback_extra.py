@@ -25,7 +25,7 @@ def trial(base,mode,side,name,stationary):
         if k.startswith(('ISOLITH_GEO_','ISOLITH_MATERIAL_','ISOLITH_TURN_')):
             os.environ.pop(k)
     configure(HERE.parent/'uhd630',512,1,4096)
-    os.environ.update(ISOLITH_GEO_GPU=str(int(mode=='gpu')),ISOLITH_GEO_REDUCTION=str(side),
+    os.environ.update(ISOLITH_GEO_GPU=str(int(mode=='gpu')),ISOLITH_GEO_STRATEGY='Legacy',ISOLITH_GEO_BUDGET_US='0',ISOLITH_GEO_REDUCTION=str(side),
                       ISOLITH_GEO_DISTANCE=str(int(stationary)),ISOLITH_MATERIAL_COVERAGE=str(int(stationary)),
                       ISOLITH_VSYNC='0')
     if not (folder/'run.json').exists():

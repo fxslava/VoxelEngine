@@ -32,16 +32,15 @@ class MaterialPass {
     using Batch=wave6::Batch;
     // Feedback follows the targeted visible footprint, independently of physical slots.
     // Power-of-two capacities keep linear probing and the clear dispatch exact.
-    const U capacity=65536u << core::graphicsOption("ISOLITH_MATERIAL_FEEDBACK_SHIFT",0,0,3);
+    const bool gpuDriven;
+    const U capacity=65536u << core::graphicsOption("ISOLITH_MATERIAL_FEEDBACK_SHIFT",gpuDriven?3:0,0,3);
     // A compact 3-bit level cannot represent the extended hierarchy. Wide mode
     // stores exact signed relative coordinates and is selected before creating PSOs.
     const bool wide=core::graphicsOption("ISOLITH_MATERIAL_WIDE",1,0,1)!=0;
     const U words=capacity*(wide?2u:1u);
     const U scheduler=core::graphicsOption("ISOLITH_GEO_SCHEDULER",0,0,2);
     const bool distanceTrace=core::graphicsOption("ISOLITH_GEO_DISTANCE",0,0,1)!=0;
-    const bool strategies=core::graphicsOption("ISOLITH_GEO_GPU",0,0,1)!=0 &&
-        (std::getenv("ISOLITH_GEO_STRATEGY") || std::getenv("ISOLITH_GEO_BUDGET_US") ||
-         std::getenv("ISOLITH_GEO_POLICY_FILE"));
+    const bool strategies=gpuDriven;
     const bool demo=strategies && wave6::readout::label() && !distanceTrace;
     const U bandWords=distanceTrace?32u*6*(strategies?16:12):0;
     wave6::streaming::Controller controller;
@@ -574,7 +573,19 @@ class MaterialPass {
 #ifdef VOXEL_DX12_ONLY
     void prepareGeology() {
         if(!bake) {
-            bake=manager->getComputePSO("GeoBake",{core::getAssetFullPath(L"shaders/geoBake.hlsl"),L"Bake",L"cs_6_2",{}});
+            const char* choice=std::getenv("ISOLITH_GEO_GENERATOR");
+            const std::string generator=choice?choice:"P14b";
+            if(generator!="P14b" && generator!="P7a")
+                throw std::invalid_argument("ISOLITH_GEO_GENERATOR must be P14b or P7a");
+            const auto shader=generator=="P7a"?L"shaders/geoBakeP7a.hlsl":L"shaders/geoBake.hlsl";
+            bake=manager->getComputePSO(generator=="P7a"?"GeoBakeP7a":"GeoBake",
+                {core::getAssetFullPath(shader),L"Bake",L"cs_6_2",{}});
+            const auto& config=controller.configuration();
+            const auto& recipe=wave6::settings;
+            LOG_INFO("[Geology] generator={} GPU={} policy={} budget_us={} slots={} tiling={} tpp={} refinement={} phases={}",
+                generator,gpuDriven,unsigned(config.policy),gpuDriven?config.targetUs:0,
+                atlas.decoded.capacity(),recipe.tiling,recipe.texelsPerPixel,recipe.refinement,
+                gpuDriven?reduction*reduction:1);
             detail=manager->getComputePSO("GeoDetail",{core::getAssetFullPath(L"shaders/geoDetail.hlsl"),L"Detail",L"cs_6_2",{}});
             if(!bake || !detail) throw std::runtime_error("Geology pipeline unavailable");
             const auto slots=atlas.decoded.capacity();
@@ -744,18 +755,18 @@ class MaterialPass {
             barrier(cmd,pool.getNative(),copySrc,psRead);
         }
     }
-    static U slotBudget() {
+    static U slotBudget(bool gpu) {
         // Explicit physical budget includes the separate FP32 height plane.
         // Old W6 controls use 1 KiB slots and keep their historical capacity.
-        if(std::getenv("ISOLITH_MATERIAL_POOL_MIB")) {
-            U mib=core::graphicsOption("ISOLITH_MATERIAL_POOL_MIB",256,8,2048);
+        if(gpu || std::getenv("ISOLITH_MATERIAL_POOL_MIB")) {
+            U mib=core::graphicsOption("ISOLITH_MATERIAL_POOL_MIB",gpu?512:256,8,gpu?640:2048);
             return U((uint64_t(mib)<<20)/1280/256)*256;
         }
         return core::graphicsOption("ISOLITH_MATERIAL_MIB",64,8,2048)*1024;
     }
 public:
-    MaterialPass(graphicsDevice* d,ID3D12RootSignature* r,rhi::PipelineManager* m)
-        :device(d),root(r),manager(m),atlas(slotBudget()){}
+    MaterialPass(graphicsDevice* d,ID3D12RootSignature* r,rhi::PipelineManager* m,bool gpu=false)
+        :gpuDriven(gpu),device(d),root(r),manager(m),atlas(slotBudget(gpu)){}
     ~MaterialPass(){
         // Device removal also completes fences, but invalidates pending GPU
         // writes. Do not consume timestamps or dumps during exception unwind.
@@ -893,7 +904,7 @@ public:
             previousAxis=axis;
             budget=s.geoBatch?U(s.geoBatch):atlas.decoded.capacity();
             if(moving && movingBudget) budget=std::min(budget,movingBudget);
-            if(strategies && decision.targetUs) budget=decision.capacity;
+            if(strategies) budget=decision.targetUs?decision.capacity:std::min(budget,dispatchPages);
             camera.frame=frame;
             camera.feedbackFrame=current && (retain || trace.is_open())?feedbackFrame:0;
             camera.continuous=current && !moving && !reset && !changed && f.geometry==s.geometry && camera.remember &&

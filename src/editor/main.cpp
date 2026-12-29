@@ -427,7 +427,7 @@ namespace {
 #ifdef VOXEL_DX12_ONLY
 int editor::runNativeEditor(Microsoft::WRL::ComPtr<ID3D12InfoQueue>* debugQueue) {
     auto options = parseCommandLine();
-    if (options.startupScene.empty()) options.startupScene = "assets/scenes/Foundry.scene";
+    if (options.startupScene.empty()) options.startupScene = "assets/scenes/Mountain.scene";
     if (renderer::isPageFeedbackMode(options.viewMode))
         throw std::invalid_argument("PageID feedback views require the CUDA editor");
     if (options.exerciseDeviceRemoval && (!options.headless || options.exitAfterFrame < 65))

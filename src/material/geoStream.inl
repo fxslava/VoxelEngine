@@ -7,7 +7,7 @@ static constexpr U gpuStateBytes=128u<<20;
 U gpuTraceBytes(const Record& r) const { return gpuHeaderBytes+r.readBytes-words*4+(r.decision.targetUs?36u:0u); }
 
 #ifdef VOXEL_DX12_ONLY
-const bool gpuDriven=core::graphicsOption("ISOLITH_GEO_GPU",0,0,1)!=0;
+// Both stream variants are selected by LightingPass at the scene boundary.
 const U reduction=core::graphicsOption("ISOLITH_GEO_REDUCTION",8,1,8);
 const bool aggregate=core::graphicsOption("ISOLITH_GEO_AGGREGATE",1,0,1)!=0;
 static constexpr auto indirect=D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
@@ -165,6 +165,6 @@ void executeStream(List* cmd,Ring& target,U listUav,bool reset) {
     }
 }
 #else
-static constexpr bool gpuDriven=false;
+
 static constexpr U reduction=1;
 #endif

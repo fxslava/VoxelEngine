@@ -66,7 +66,7 @@ namespace {
 }
 
 int wmain(int argc, wchar_t** argv) {
-    auto requested = Backend::Auto;
+    auto requested = Backend::DX12;
     std::wstring args;
     for (int i = 1; i < argc; ++i) {
         const std::wstring_view arg = argv[i];

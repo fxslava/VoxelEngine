@@ -25,7 +25,7 @@ namespace renderer {
         ID3D12RootSignature* globalRootSignature = nullptr;
         rhi::bindlessRegistry* registry = nullptr;
         std::vector<rhi::bindlessIndex> pointLightsByFrame;
-        std::shared_ptr<MaterialPass> terrain;
+        std::shared_ptr<MaterialPass> terrain,geologyStream;
         std::shared_ptr<class CinematicEffects> effects;
         std::shared_ptr<class ExposureMeter> meter;
     public:
@@ -42,6 +42,7 @@ namespace renderer {
             pointLightsByFrame.clear();
             pso.Reset();
             terrain.reset();
+            geologyStream.reset();
             effects.reset();
             meter.reset();
         }

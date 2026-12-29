@@ -83,7 +83,7 @@ def launch(base,root,name,mode,side,visual,audit=False,aggregate=True):
         if key.startswith(('ISOLITH_GEO_','ISOLITH_MATERIAL_','ISOLITH_TURN_')):
             os.environ.pop(key)
     configure(HERE.parent/'uhd630',512,1,4096)
-    os.environ.update(ISOLITH_VSYNC='0',ISOLITH_GEO_GPU=str(int(mode=='gpu')),
+    os.environ.update(ISOLITH_VSYNC='0',ISOLITH_GEO_GPU=str(int(mode=='gpu')),ISOLITH_GEO_STRATEGY='Legacy',ISOLITH_GEO_BUDGET_US='0',
                       ISOLITH_GEO_REDUCTION=str(side),ISOLITH_GEO_AGGREGATE=str(int(aggregate)),ISOLITH_GEO_AUDIT=str(int(audit)),
                       ISOLITH_GEO_CHAINS='0',ISOLITH_GEO_DISTANCE='1')
     if visual:

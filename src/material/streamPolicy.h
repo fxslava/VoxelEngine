@@ -12,8 +12,8 @@ namespace wave6::streaming {
 // consumes the strategy ID and bias in geoPlan and GatherSamples.
 enum class Policy : unsigned { Legacy, ProximityFirst, CoverageFirst, MotionAdaptive };
 struct Options {
-    Policy policy=Policy::Legacy;
-    unsigned targetUs=0;
+    Policy policy=Policy::CoverageFirst;
+    unsigned targetUs=600;
     float headroom=.78f, maxBias=3.5f, speed=36.f, turn=1.8f, response=.09f;
     static Policy parse(const std::string& value) {
         if(value=="Legacy")return Policy::Legacy;
@@ -25,7 +25,7 @@ struct Options {
     static Options environment() {
         Options o;
         if(const auto* v=std::getenv("ISOLITH_GEO_STRATEGY")) o.policy=parse(v);
-        o.targetUs=core::graphicsOption("ISOLITH_GEO_BUDGET_US",o.policy==Policy::Legacy?0:600,0,5000);
+        o.targetUs=core::graphicsOption("ISOLITH_GEO_BUDGET_US",600,0,5000);
         o.headroom=.01f*core::graphicsOption("ISOLITH_GEO_UTIL_PCT",78,30,99);
         o.maxBias=.01f*core::graphicsOption("ISOLITH_GEO_BIAS_CENTI",350,0,400);
         o.speed=float(core::graphicsOption("ISOLITH_GEO_SPEED_MPS",36,1,10000));
@@ -95,6 +95,7 @@ public:
         if(const auto* file=std::getenv("ISOLITH_GEO_POLICY_FILE"))liveFile=file;
         refresh();
     }
+    const Options& configuration() const { return options; }
     void retire(unsigned pages,float us,unsigned grant,unsigned budget) {
         if(!budget || pages<128 || !std::isfinite(us) || us<=0) return;
         // Never learn an artificially low marginal cost from an idle dispatch.

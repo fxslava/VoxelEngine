@@ -121,6 +121,12 @@ namespace renderer {
         for(UINT i=0;i<device->getSettings().frameCount;++i)
             pointLightsByFrame.push_back(registry->allocate());
         terrain=std::make_shared<MaterialPass>(device,globalRS,pManager);
+#ifdef VOXEL_DX12_ONLY
+        // Allocation remains lazy. Keep both sets of descriptors valid across
+        // scene changes and the editor's geology/latent material toggle.
+        if(core::graphicsOption("ISOLITH_GEO_GPU",1,0,1) && !traceTerrainOwners())
+            geologyStream=std::make_shared<MaterialPass>(device,globalRS,pManager,true);
+#endif
     }
 
     bool LightingPass::isEnabled(const RenderContext& ctx) const {
@@ -128,9 +134,10 @@ namespace renderer {
     }
 
     void LightingPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
-        terrain->schedule(graph,ctx,materialVista);
+        auto selected=geologyStream && wave6::settings.geology ? geologyStream : terrain;
+        selected->schedule(graph,ctx,materialVista);
 #ifdef VOXEL_DX12_ONLY
-        *terrainView=terrain->materialView();
+        *terrainView=selected->materialView();
 #endif
         const auto& settings=gLightingSettings.cine;
         bool ao=cinematic(ctx) && (settings.ao || settings.diagnostic==4) && effects->ao(graph,ctx);
@@ -171,7 +178,7 @@ namespace renderer {
 
                 builder.writeRenderTarget(data.finalColor);
             },
-            [this, ctx, ao, readEye](const LightGraphData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
+            [this, ctx, ao, readEye, selected](const LightGraphData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
                 cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(globalRootSignature);
                 cmdList.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
 
@@ -266,7 +273,7 @@ namespace renderer {
                 lightData.pointLightsBufferIdx = pointLightsSrv.index;
                 lightData.pointLightCount = static_cast<uint32_t>(pointLights.size());
 
-                terrain->bind(lightData,ctx.frameIndex);
+                selected->bind(lightData,ctx.frameIndex);
                 lighting->integrate(ctx,cmdList,lightData);
                 rhi::GraphicsDetail composition(cmdList.getGraphicsCommandList(),"Deferred composition");
                 cmdList.setPipelineState(pso.Get());

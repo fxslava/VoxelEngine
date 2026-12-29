@@ -4,6 +4,8 @@ Source audit of the native DX12 P7a editor at `a842bfbb` (same `src` tree as `de
 
 **The stock maximum explicit frame budget is 65,535 pages.** The renderer can process larger batches in slices. A budget of zero requests up to the entire 419,328-slot pool, so it cannot stand in for a 65,536-page cap. Raising the frame budget can accelerate service of previously visible requests. It leaves the feedback delay and the moving camera's changing footprint intact.
 
+For the 65,536 test only, the sweep uses a private executable built with a header copy that substitutes 65,536 for pool capacity when `geoBatch == 0` at [materialPass.h:678](../../src/material/materialPass.h#L678). The positive-budget clamp at [atlas.h:335](../../src/material/atlas.h#L335) then leaves this cap intact. Check the recorded `budget` column for the effective value. The production header remains unchanged.
+
 ## Which limits were reached
 
 Measured [baseline rows](per-frame.csv.gz) for P7a only, 4,096 pages/frame, 512 MiB and 1 texel/pixel, repeats pooled. Each scene includes 448 stationary frames, 48 near moves and 24 rapid jumps. The five retirement frames per run are excluded. These figures describe the original route before any budget sweep.

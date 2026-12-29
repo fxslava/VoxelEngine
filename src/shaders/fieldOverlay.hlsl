@@ -6,7 +6,7 @@ cbuffer FieldParams : register(b3) {
     float opacity;
     uint sectionAxis;
     float plane;
-    uint flags; // bit 0 isolate, bit 1 blend diagnostic color by coverage
+    uint flags; // bit 0 isolate, bit 1 blend by coverage, bit 2 solid section
     float4 fallback;
     float4 eye, forward, right, up;
 };
@@ -60,7 +60,7 @@ float4 sampleField(float3 grid) {
 
 float4 PSMain(PSInput input) : SV_Target0 {
     float3 world;
-    if(sectionAxis<3) {
+    if(sectionAxis<3 && !(flags&4u)) {
         float2 ndc=input.uv*float2(2,-2)+float2(-1,1);
         float3 ray=forward.xyz+ndc.x*right.xyz+ndc.y*up.xyz;
         if(abs(ray[sectionAxis])<1e-6) discard;
@@ -71,7 +71,9 @@ float4 PSMain(PSInput input) : SV_Target0 {
         uint2 size;
         Images[worldIndex].GetDimensions(size.x,size.y);
         float4 position=Images[worldIndex].Load(int3(input.uv*size,0));
-        if(position.w<=1.5) discard;
+        // Exact GBuffer marker preserves scene occlusion and excludes sky,
+        // openings and exposed surfaces behind the plane.
+        if((flags&4u) ? position.w!=1.25 : position.w<=1.5) discard;
         world=position.xyz;
     }
     float3 grid=(world-origin)/pitch;

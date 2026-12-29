@@ -1,4 +1,5 @@
 #include "dxcompute/virtualGeometry.h"
+#include "dxcompute/sectionClip.h"
 #include "dxcompute/feedbackCoverage.h"
 #include "compute/svo/terrainStore.h"
 #include "compute/svo/vistaTrace.h"
@@ -748,6 +749,38 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
     if (trace_) f.trace.times.mark(cmd, "density");
     mesh_.record(cmd,batch_,survivors_,front_,pool_.getNative(),vertices.getNative(),
                  f.commands.getNative(),vertices_[1-front_].getNative(),reuse,trace_ ? &f.trace.times : nullptr);
+    packet.sectionPages = 0;
+    const auto plane = sectionClip();
+    const auto count = unsigned(batch_.size() + survivors_.size());
+    if (count && (plane.x || plane.y || plane.z)) {
+        // Never expose pool_ to the graphics queue. The next density upload
+        // is allowed to recycle a slot while this frame is being rendered.
+        if (!f.section.isValid()) {
+            allocate(*device_, f.section, Mesh::SectionBytes * densityCapacity(), "Section density");
+            auto* registry = device_->getRegistry();
+            f.sectionSrv = registry->allocate();
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+            srv.Format = DXGI_FORMAT_R32_TYPELESS;
+            srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.Buffer.NumElements = unsigned(f.section.getSize()/4);
+            srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+            device_->getNativeDevice()->CreateShaderResourceView(f.section.getNative(), &srv,
+                registry->getCpuHandle(f.sectionSrv));
+        }
+        const unsigned axis = plane.x ? 0u : (plane.y ? 1u : 2u);
+        const float sign = plane.x + plane.y + plane.z;
+        const auto origin = packet.world.worldMin;
+        const float offset = axis == 0 ? origin.x : (axis == 1 ? origin.y : origin.z);
+        const float coord = (-plane.w * sign - offset) / packet.world.getVoxelSizeX();
+        f.section.setState(D3D12_RESOURCE_STATE_COMMON);
+        list_.transitionBarrier(&f.section, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        mesh_.captureSection(cmd, count, axis, sign < 0, coord, f.section.getNative());
+        list_.transitionBarrier(&f.section, D3D12_RESOURCE_STATE_COMMON);
+        packet.sectionPages = count;
+        packet.sectionSrv = f.sectionSrv.index;
+        if (trace_) f.trace.times.mark(cmd, "capture_section");
+    }
     if (elapsed_) {
         cmd->EndQuery(elapsed_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * front_ + 1);
         cmd->ResolveQueryData(elapsed_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * front_, 2, f.elapsed.getNative(), 0);
@@ -934,6 +967,10 @@ void VirtualGeometryManager::finish() {
 }
 
 VirtualGeometryManager::~VirtualGeometryManager() {
-    if (device_) device_->flush();
+    if (device_) {
+        device_->flush();
+        for (auto& f : frames_)
+            if (f.sectionSrv.isValid()) device_->getRegistry()->free(f.sectionSrv);
+    }
 }
 }

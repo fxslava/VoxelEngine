@@ -24,6 +24,17 @@ const doc = {getElementById:id=>controls[id]}
 const api = new Function('document', script.split('</script>')[0] +
   ';return {data,setSize,pick,view,picture,routes,ranking,streaming,sweepModes}')(doc)
 const {entries,sizes,editor,images,sweep} = api.data
+for(const link of ['scheduler.html','validation/trajectory.html','validation/ownership.md','pathological.html','LaunchP7a.cmd','LaunchP14b.cmd']){
+  assert(markup.includes('href="'+link+'"'), link)
+  check(link)
+}
+for(const runs of [editor,sweep]){
+  assert.equal(runs.length,16)
+  assert.deepEqual(new Set(runs.map(r=>r.id)),new Set(['P7a','P14b']))
+  assert(runs.every(r=>r.camera_sha256===api.data.camera_hash))
+}
+assert.equal(controls.left.value,'P7a')
+assert.equal(controls.right.value,'P14b')
 for(const n of sizes){
   api.setSize(n)
   for(const gpu of ['intel','rtx']){
@@ -59,7 +70,12 @@ if(sweep.length){
       controls.streamMetric.value=key
       api.streaming()
       assert.equal(controls.streamCharts.text.match(/<article>/g).length,4)
-      assert.equal(controls.streamTable.text.match(/<tr/g).length,13)
+      const rows=sweep.filter(r=>r.scene===scene&&(repeat==='All'||r.repeat===repeat))
+      assert.equal(controls.streamTable.text.match(/<tr/g).length,rows.length+1)
+      if(scene==='MountainCaves'){
+        assert.equal(rows.length,4)
+        assert(!controls.streamTable.text.includes('<td>65,536</td>'))
+      }
     }
   }
 }

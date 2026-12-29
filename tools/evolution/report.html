@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ISOLITH · Geological shader evolution</title>
+<style>
+:root{--ink:#172e2b;--green:#066750;--paper:#f6f5ee;--line:#c8cec5;--rust:#ad462b;--muted:#51625b}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.53 "Segoe UI",sans-serif}main,nav,header>div{max-width:1260px;padding:0 4vw;margin:auto}header{background:#102e2a;color:#f8f6e8;padding:44px 0 34px}h1,h2,h3,p{margin:0 0 14px}h1,h2{font:normal clamp(38px,5vw,68px)/1.07 Georgia;letter-spacing:-.03em}h2{font-size:clamp(29px,3vw,42px)}h3{font-size:19px}small,.eyebrow,label,th{font:600 11px/1.4 "Segoe UI",sans-serif;text-transform:uppercase;letter-spacing:.1em}small,.eyebrow{display:block;color:var(--muted);margin:0 0 10px}header small{color:#92d8bb}header p{max-width:780px;font-size:17px;color:#dbe9df}nav{display:flex;gap:24px;padding-top:16px;padding-bottom:16px;overflow:auto;white-space:nowrap}a{color:var(--green);text-underline-offset:3px}nav a{text-decoration:none;font-weight:600}section{border-top:1px solid var(--line);padding:36px 0}article{padding:20px;border:1px solid var(--line);background:#fffef9;min-width:0}p{max-width:900px}.muted{color:var(--muted);font-size:13px}.grid,.cards,.tools{display:grid;grid-template-columns:1.55fr 1fr;gap:18px}.cards{grid-template-columns:repeat(3,1fr);margin:20px 0}.cards article{border-top:4px solid var(--green)}.cards article:last-child{border-top-color:var(--rust)}.stat{font:37px Georgia;display:block;margin:4px 0 10px}.tools{display:flex;align-items:end;flex-wrap:wrap;margin:15px 0}button,select{background:white;border:1px solid #96a79e;border-radius:4px;color:var(--ink);font:600 14px "Segoe UI";padding:8px 11px;cursor:pointer}select{display:block;margin-top:5px}button:hover,tr[data-id]:hover,button.on,tr.sel{background:#e2eee4}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:13px;text-align:right}td,th{padding:9px 10px;border-bottom:1px solid #dbe0d8;white-space:nowrap}td:first-child,th:first-child{text-align:left}th{position:sticky;top:0;background:#e8ebe4;z-index:1}tr[data-id],svg circle{cursor:pointer}.scroll{overflow:auto;max-height:430px;margin:15px 0}svg{display:block;width:100%;height:auto}svg text{font:12px "Segoe UI";fill:var(--ink)}.hot{color:var(--rust)}.good{color:var(--green);font-weight:600}.track{background:#e6ebe2;display:flex;margin:12px 0 6px;height:12px}.track b{background:#267761}.track i{background:#c66c42}.track em{background:#e5bc66}.tag{border:1px solid #b1bdb5;padding:3px 6px;border-radius:3px;white-space:nowrap;font-size:12px}.stage{display:grid;grid-template-columns:140px 1fr 90px;gap:12px;align-items:center;margin:15px 0}.stage div{height:13px;background:#d4ded4}.stage div b{display:block;height:100%;background:#236e5a}.stage strong{text-align:right;font-size:13px}.comparison{position:relative;max-width:900px;margin:auto;background:#182c27}.comparison img{display:block;width:100%}#after{position:absolute;inset:0}.comparison #divider{position:absolute;top:0;bottom:0;background:white;width:2px;box-shadow:0 0 4px #111}input[type=range]{width:100%;accent-color:var(--green)}summary{cursor:pointer;color:var(--green);font-weight:600;padding:10px 0}code{overflow-wrap:anywhere}#dossier button{margin:2px;padding:4px 7px}.twocol{columns:2;column-gap:35px}.twocol p{break-inside:avoid}footer{padding:20px 0 70px}
+@media(max-width:820px){.grid,.cards{grid-template-columns:1fr}.twocol{columns:1}.tools{gap:9px}article{padding:13px}.stage{grid-template-columns:105px 1fr 70px}}
+</style>
+<header><div><small>ISOLITH &nbsp; / &nbsp; Wave 12.1 research &nbsp; / &nbsp; Intel UHD Graphics 630</small>
+<h1>Geological shader evolution</h1>
+<p>Seven generations on real Mountain jobs. DX12 Release, 8× tiling, 20 octaves and unchanged residency grants. The frozen generator is <code>53b0032</code>.</p></div></header>
+<nav><a href="#selection">Selection</a><a href="#explore">Candidates</a><a href="#review">Visual review</a><a href="#timings">Stages</a><a href="#routes">Editor routes</a><a href="#audit">Methods</a></nav>
+<main><section id="selection"><small>01 &nbsp; Decision</small><h2>Speed at three quality levels</h2>
+<p id="decision"></p><div class="cards" id="cards"></div>
+<p class="muted">Each card uses an 8,192-page comparison with its paired Wave 12.1 control. The editor results below include the scheduler, terrain, rendering and feedback.</p>
+<div class="scroll"><table><thead><tr><th>Generation</th><th>New trials</th><th>Fastest tested</th><th>Ref ms</th><th>Trial ms</th><th>Speed</th><th>Pages/s</th><th>Mean ΔE76</th><th>Normal °</th><th>Running frontier</th></tr></thead><tbody id="evolution"></tbody></table></div>
+<p>The exact hash and scalar axial passes combined well. The shared block cache changed a height byte. Mixed precision cost more than it saved at 2,048 pages. P11 and P16 looked close on average but changed one coarse height by 0.278 at a page face. P14b smoothed P14’s face switch while retaining substantial changes to the loose deposits.</p>
+</section>
+<section id="explore"><small>02 &nbsp; Evolutionary registry</small><h2>Explore the tradeoffs</h2>
+<div class="tools"><label>Through generation<select id="gen"></select></label><label>Batch<select id="size"></select></label><label>Classification<select id="kind"><option>All</option><option>EXACT</option><option>APPROXIMATE</option></select></label><label>Rank by<select id="sort"><option value="speed">Paired speed</option><option value="cost">Quality loss</option><option value="ms">Median time</option><option value="gen">Generation</option></select></label><button id="only">Frontier only</button></div>
+<div class="grid"><article><h3>Paired speedup vs. measured loss</h3><div id="chart"></div><p class="muted">Lower loss is left. Higher speed is up. Green points match bytes. Orange points differ or use approximate math. Crosses mark held-back variants. The line connects nondominated results at the chosen batch size.</p><div id="front"></div></article><article id="dossier"></article></div>
+<div class="scroll"><table><thead><tr><th>ID</th><th>Gen</th><th>Tier</th><th>ms</th><th>Speed</th><th>Pages/s</th><th>ΔE76</th><th>Normal °</th><th>Relief %</th><th>AO %</th><th>Spectrum %</th><th>Palette TV %</th><th>Cell Δ %</th><th>Bytes Δ</th></tr></thead><tbody id="ranking"></tbody></table></div>
+<p class="muted">Choose a point or row to inspect the shader, parents, held-out tests and source commit. Mismatch counts are bytes at this batch size. Select the quality details below for error tails, boundaries and the raw data.</p>
+<details open><summary>Quality details for the selected candidate</summary><div id="quality"></div></details>
+<details><summary>Compiled shader inspection</summary><div id="shader"></div></details>
+</section>
+<section id="review"><small>03 &nbsp; Visual review</small><h2>Matched material sections</h2>
+<div class="tools"><label>Variant<select id="visual"></select></label><button id="split">Swipe</button><button id="diff">32× difference</button><a id="openpic">Open PNG</a></div>
+<div class="comparison"><img src="plate-Ref.png" alt="Reference"><img id="after" alt="Candidate"><div id="divider"></div></div>
+<input type="range" min="0" max="100" value="50" id="swipe" aria-label="Comparison position">
+<p id="visualStats"></p><p>Top row shows bedrock, vertical granite and an oblique mixed cut. Bottom row shows talus, oblique gravel and sand. Each tile covers 56 native sample spacings through a Mountain field site. The planes include full neighboring height halos. All views share the same directional light and exposure.</p>
+<p class="muted">Trilinear orthographic reconstruction from GPU material bytes. The paired editor timing routes run without screenshot capture. Difference images use absolute display RGB before rounding, amplified 32× and clamped.</p>
+</section>
+<section id="timings"><small>04 &nbsp; GPU timestamps</small><h2>What dominates generation?</h2>
+<p>The two block lattices and the sediment hierarchy dominate the probe timings. The normal and AO pass reuses the FP32 height plane. Its speedup is much larger than its share of total generation.</p>
+<div class="grid"><article><h3 id="stageTitle"></h3><div id="stages"></div></article><article><h3>Dynamic work at 2,048 pages</h3><div id="counts"></div></article></div>
+<details><summary>Probe construction and limits</summary><div id="probeNotes"></div></details>
+</section>
+<section id="routes"><small>05 &nbsp; Integrated qualification</small><h2>Time to stable coverage</h2>
+<p id="routeSummary"></p><div class="tools"><label>Window<select id="phase"><option>stationary</option><option>cold</option><option>flight</option><option>rapid</option><option>sculpt</option><option>repaint</option></select></label><label>Scene<select id="scene"><option>Both</option><option>Mountain</option><option>MountainCaves</option></select></label></div>
+<div class="scroll"><table><thead><tr><th>Scene</th><th>Pool / density</th><th>Trial</th><th>ID</th><th>Stable frame</th><th>Stable ms</th><th>GPU p50</th><th>GPU p95</th><th>Published/f</th><th>Useful/f</th><th>Useful/s</th><th>Bake ms</th><th>Detail ms</th><th>Exact %</th><th>Hole pixels</th><th>Refreshed</th></tr></thead><tbody id="integrated"></tbody></table></div>
+<p class="muted">Stable means 100% exact through the end of the stationary window. A dash means it was never sustained. Stage times sum the selected window. Holes count uncovered pixel observations. Useful pages intersect the same frame’s requested keys. Click a scene for the raw run.</p>
+</section>
+<section id="audit"><small>06 &nbsp; Evidence</small><h2>Measurement notes</h2>
+<div class="twocol">
+<p><b>Capture.</b> One scripted Mountain replay saved 112-byte jobs, the packed geological field snapshot, 8× tiling and the accepted palette from source. Only output slots were remapped. Nested tuning sets contain 128, 512, 2,048 and 8,192 pages. The replay builds a flat directory of resident neighbors. Missing taps take the production fallback. The editor uses its production 4³ chunk directory.</p>
+<p><b>Paired rounds.</b> One warm-up, six or eight timed rounds in alternating forward and reverse order, then validation. The GPU timestamps bracket Bake, ordering and Detail. Copies, shader compilation, setup and readback are outside. Medians use individual timings. Speed is the median of within-round reference/candidate ratios. Different PSOs and driver scheduling can change rounding or timing.</p>
+<p><b>Selection.</b> Each of generations four through seven budgeted four approximate proposals per exact attempt. P14b corrects the center switch of P14. R4 and R5 changed bytes and were reclassified. The reference and all prior candidates are retained. The frontier uses measured speed and the average of mean ΔE76, normal degrees, local relief error %, AO error %, spectrum L1 %, palette total variation % and excess face jump %. It is a screening score with equal weights, not a perceptual standard. Error tails and image review govern promotion.</p>
+<p><b>Quality.</b> Normals are projected onto three orthogonal test surfaces. Relief error divides by each page’s FP32 height range. Frequency statistics use within-page DFT power. Face metrics compare the change in signed jumps across equal-LOD neighbors. Determinism compares repeated dispatches with different output fill patterns. A finite replay cannot prove equality everywhere.</p>
+<p><b>Validation.</b> The 896-page holdout and 4,096-page farther-site set were excluded from tuning through generation six. Another 2,048 unseen pages were reserved for generation seven. They share sites with training. The 512-page regeneration audit covers the first three generations. Differing earlier candidates also received 2,048-page quality checks. Original early timing pilots remain separate.</p>
+<p><b>Hardware.</b> UHD 630 reported 16 lanes and native 16-bit operations. Dynamic shader probes counted source-level evaluations and branch participation. DXIL instruction counts are static. Native Intel ISA, GRF allocation, spills, hardware occupancy, cache traffic and scratch counters were unavailable. No claim of reduced hardware register pressure follows from scalar HLSL.</p>
+<p><b>Routes.</b> 1280 × 720, DX12 Release, fixed grants of 2,048 or 4,096 with retained feedback. The close-up holds for 102 or 126 frames, followed by 24 continuous moves, 12 rapid moves, a subtraction and a field paint. The last in-flight frames without GPU timestamps are excluded. Controls are repeated in reverse order. No predictive residency.</p>
+<p><b>Limits.</b> The capture used a private instrumented executable. Timing used the frozen editor executable with private shader copies. An initial screenshot pilot exhausted disk while writing one profiler dump. All pilot timings are excluded. Timing variation across editor launches can exceed the kernel savings.</p>
+</div></section>
+<footer><a href="registry.json">Registry</a> · <a href="corpus.json">Dataset provenance</a> · <a href="counts.json">Dynamic work</a> · <a href="plate-render.json">Visual metrics</a> · <a href="../../integration/tools/evolution/README.md">Reproduction</a></footer>
+</main><script>
+const data=__DATA__;
+const $=id=>document.getElementById(id), E=data.entries, find=id=>E.find(e=>e.id===id);
+const fmt=(x,n=2)=>x==null?'—':Number(x).toLocaleString('en-US',{minimumFractionDigits:n,maximumFractionDigits:n});
+const num=x=>x===0?'0':Math.abs(x)<.001?x.toExponential(2):fmt(x,3);
+const options=(id,names)=>$(id).innerHTML=names.map(n=>'<option>'+n+'</option>').join('');
+const cells=arr=>arr.map(x=>'<td>'+x+'</td>').join('');
+const link=id=>'<button data-pick="'+id+'">'+id+'</button>';
+const ids=['X6','P7a','P14b'];
+let chosen='P7a', only=false, diff=false;
+$('decision').textContent=data.decision;
+$('cards').innerHTML=ids.map((id,i)=>{
+ const e=find(id),m=e.metrics[8192];
+ return '<article><small>'+['Exact finalist','Approximate finalist','Experimental ceiling'][i]+' · '+id+'</small><strong class="stat">'+fmt(m.speed,3)+'×</strong><p>'+fmt(m.total_us/1000)+' ms · '+fmt(m.pps,0)+' pages/s</p><p class="muted">'+['Morton lane order, factored hashes and scalar axial processing.','Full neighborhoods, shorter noise hash and tighter sediment bounds.','Tetrahedral noise and projected faces change sediment shapes.'][i]+'</p>'+link(id)+'</article>'
+}).join('');
+$('evolution').innerHTML=Array.from({length:7},(_,i)=>{
+ const g=i+1, members=E.filter(e=>e.generation==g),best=members.filter(e=>!e.failed).sort((a,b)=>b.metrics[8192].speed-a.metrics[8192].speed)[0],m=best.metrics[8192],q=best.quality;
+ return '<tr data-id="'+best.id+'">'+cells([g,members.length,best.id,fmt(data.controls[m.raw]/1000),fmt(m.total_us/1000),fmt(m.speed,3)+'×',fmt(m.pps,0),num(q.delta_e76_mean),num(q.normal_deg_mean),E.filter(e=>e.frontier?.includes(g)).map(e=>e.id).join(' · ')])+'</tr>'
+}).join('');
+options('size',[128,512,2048,8192]); $('size').value=8192;
+options('gen',[1,2,3,4,5,6,7]); $('gen').value=7;
+function draw(){
+ const n=+$('size').value,g=+$('gen').value,kind=$('kind').value;
+ const metric=e=>e.metrics[n];
+ let subset=E.filter(e=>e.generation<=g && (kind==='All'||kind===e.classification));
+ if(!subset.length){$('kind').value='All';draw();return}
+ let frontier=[],best=0;
+ for(let e of [...subset].filter(e=>!e.failed).sort((a,b)=>a.cost-b.cost||metric(b).speed-metric(a).speed)){
+    if(metric(e).speed>best){best=metric(e).speed;frontier.push(e)}
+ }
+ if(only)subset=frontier;
+ const order=$('sort').value;
+ subset.sort((a,b)=>order==='speed'?metric(b).speed-metric(a).speed:order==='gen'?a.generation-b.generation:order==='ms'?metric(a).total_us-metric(b).total_us:a.cost-b.cost);
+ if(!subset.some(e=>e.id===chosen))chosen=subset[0].id;
+ const e=find(chosen),m=metric(e),q=e.quality;
+ let svg='<svg viewBox="0 0 640 325" role="img" aria-label="Quality loss versus GPU speedup">';
+ const X=e=>54+540*Math.min(1,Math.log10(1+e.cost*1e6)/8.5);
+ const Y=e=>275-(metric(e).speed-.6)*164;
+ for(let t of [.6,.8,1,1.2,1.4,1.6,1.8,2]){
+    let y=275-(t-.6)*164;
+    svg+='<path d="M50 '+y+'h558" stroke="'+(t===1?'#77918b':'#dde1d9')+'"/><text x="12" y="'+(y+4)+'">'+t+'×</text>'
+ }
+ for(let x of [0,.0001,.01,1,100])svg+='<text x="'+X({cost:x})+'" y="295" text-anchor="middle">'+x+'</text>';
+ svg+='<text x="330" y="319" text-anchor="middle">Quality loss · logarithmic scale</text>';
+ svg+='<polyline fill="none" stroke="#718278" stroke-width="1.5" points="'+frontier.map(a=>[X(a),Y(a)].join(',')).join(' ')+'"/>';
+ for(let a of [...subset.filter(a=>a!==e),e]){
+    let x=X(a),y=Y(a),r=a===e?7:4.7;
+    svg+='<g data-id="'+a.id+'" style="cursor:pointer"><title>'+a.id+' · '+fmt(metric(a).speed,3)+'× · '+num(a.cost)+'</title><circle cx="'+x+'" cy="'+y+'" r="'+r+'" fill="'+(a.classification==='EXACT'?'#066750':'#c5633b')+'" stroke="'+(a===e?'#132c29':'white')+'" stroke-width="1.5"/>';
+    if(a.failed)svg+='<path d="M'+(x-6)+' '+(y-6)+'l12 12m0 -12l-12 12" stroke="black" stroke-width="1.6"/>';
+    if(a===e||['P14b','P7a'].includes(a.id)&&frontier.includes(a))svg+='<text x="'+(x+9)+'" y="'+(y-9)+'">'+a.id+'</text>';
+    svg+='</g>'
+ }
+ $('chart').innerHTML=svg+'</svg>';
+ $('front').innerHTML='Frontier &nbsp; '+frontier.map(a=>link(a.id)).join(' ');
+ $('dossier').innerHTML='<small>Generation '+e.generation+' · '+e.classification+'</small><h2>'+e.id+'</h2><p>'+e.description+'</p><p>'+e.reason+'.</p><div>'+e.parents.map(link).join(' ')+' → <b>'+e.id+'</b></div><div class="track"><b style="width:'+100*m.bake_us/m.total_us+'%"></b><em style="width:'+100*m.barrier_us/m.total_us+'%"></em><i style="width:'+100*m.detail_us/m.total_us+'%"></i></div><p class="muted">Bake '+fmt(m.bake_us/1000,3)+' · barrier '+fmt(m.barrier_us/1000,3)+' · detail '+fmt(m.detail_us/1000,3)+' ms</p><b>'+fmt(m.total_us/1000,3)+' ms &nbsp; '+fmt(m.pps,0)+' pages/s</b><p class="muted">'+m.samples.length+' timed rounds · range '+fmt(Math.min(...m.samples)/1000,3)+'–'+fmt(Math.max(...m.samples)/1000,3)+' ms</p><p><a href="'+m.raw+'">Paired CSV</a> · <a href="'+e.id+'/build.json">Compilation</a></p><code>'+e.commit+'</code><br>'+['geoBake.hlsl','geoGenerator.hlsli','geoDetail.hlsl'].map(f=>'<a href="'+e.id+'/'+f+'">'+f+'</a>').join(' · ');
+ $('ranking').innerHTML=subset.map(a=>{
+    let t=metric(a),v=a.quality;
+    return '<tr data-id="'+a.id+'" class="'+(a===e?'sel':'')+'">'+cells(['<b>'+a.id+'</b>',a.generation,a.tier,fmt(t.total_us/1000,3),fmt(t.speed,3)+'×',fmt(t.pps,0),num(v.delta_e76_mean),num(v.normal_deg_mean),num(v.height_relative_mean*100),num(v.ao_mean*100),num(v.spectrum_relative_l1*100),num(v.pal_tv*100),num(v.cell_mismatch*100),fmt(t.bytes,0)])+'</tr>'
+ }).join('');
+ const cols={['Screen · '+e.qualitySet]:q,...e.validation};
+ $('quality').innerHTML='<p>'+e.id+' · '+num(e.cost)+' screening loss · '+e.unstable+' unstable bytes observed</p><div class="scroll"><table><thead><tr><th>Measure</th>'+Object.keys(cols).map(k=>'<th>'+k+'</th>').join('')+'</tr></thead><tbody>'+Object.keys(q).map(k=>'<tr>'+cells([k.replaceAll('_',' '),...Object.values(cols).map(v=>num(v[k]))])+'</tr>').join('')+'</tbody></table></div>';
+ $('shader').innerHTML=Object.entries(e.stages).map(([name,s])=>'<p><b>'+name+'</b> · '+fmt(s.instructions,0)+' static instructions · '+fmt(s.bytes,0)+' bytes · '+(s.ops.alloca||0)+' alloca</p><p class="muted">'+Object.entries(s.ops).map(([op,k])=>op+' '+k).join(' · ')+'</p><a href="'+e.id+'/'+name+'.ll.gz">DXIL listing</a> · <a href="'+e.id+'/'+name+'.dxil">Object</a>').join('<hr>');
+ const t=data.stages[n],full=t.Ref.total_us;
+ $('stageTitle').textContent=fmt(n,0)+' pages · independent probes';
+ $('stages').innerHTML=[...Object.keys(data.notes),'Ref'].map(k=>{
+    let time=k==='Ref'?full:t[k][['IsoNormals','IsoAO'].includes(k)?'detail_us':'bake_us'];
+    return '<div class="stage"><span>'+(k==='Ref'?'Complete':k.slice(3))+'</span><div><b style="width:'+time/full*100+'%"></b></div><strong>'+fmt(time/1000,3)+' ms</strong></div>'
+ }).join('')+'<p class="muted">Probe inputs and common work overlap. Do not sum these bars.</p><a href="stages-'+n+'.csv">Timestamps</a>';
+}
+document.addEventListener('click',event=>{
+ let row=event.target.closest('[data-id],[data-pick]');if(!row)return;
+ chosen=row.dataset.id||row.dataset.pick;
+ if(row.dataset.pick||row.closest('#evolution')){$('kind').value='All';$('gen').value=7;only=false;$('only').classList.remove('on');$('explore').scrollIntoView()}
+ draw()
+});
+for(let k of ['gen','size','sort','kind'])$(k).onchange=draw;
+$('only').onclick=()=>{only=!only;$('only').classList.toggle('on',only);draw()};
+draw();
+$('probeNotes').innerHTML=Object.entries(data.notes).map(([k,v])=>'<p><b>'+k.slice(3)+'</b> · '+v+'</p>').join('');
+let counts=data.counts;
+$('counts').innerHTML='<table>'+Object.entries(counts).filter(([k,v])=>v.mean!=null).map(([k,v])=>'<tr>'+cells([k,fmt(v.mean),v.min+'–'+v.max])+'</tr>').join('')+'</table><p class="muted">Mean and range per voxel. Octaves count all primary and overlapping wave evaluations. Stone-loop participation '+fmt(counts.stoneLaneFraction*100,1)+'%. Field directory and sample payload '+fmt(counts.fieldPayloadBytes/1048576,2)+' MiB, before caching. Baseline stores 20 bytes per voxel plus a 4-byte detail overwrite. One 364-byte shared tile and one group barrier per Detail group.</p>';
+options('visual',Object.keys(data.images).filter(k=>k!=='Ref'));
+$('visual').value='P7a';
+function picture(){
+ let id=$('visual').value,v=data.images[id],x=$('swipe').value;
+ $('after').src='plate-'+id+(diff?'-diff':'')+'.png';$('openpic').href=$('after').src;
+ $('after').style.clipPath=diff?'none':'inset(0 0 0 '+x+'%)';$('divider').style.left=x+'%';$('divider').hidden=diff;$('swipe').disabled=diff;
+ $('visualStats').textContent=(diff?'32× absolute difference':'Left · Wave 12.1     /     Right · '+id)+'     •     '+fmt(v.changed_pixels,0)+' of 393,216 pixels changed     •     Mean RGB error '+num(v.mean_abs);
+}
+$('diff').onclick=()=>{diff=true;picture()};$('split').onclick=()=>{diff=false;picture()};
+$('swipe').oninput=picture;$('visual').onchange=picture;picture();
+function routes(){
+ let phase=$('phase').value;
+ $('integrated').innerHTML=data.routes.filter(v=>$('scene').value==='Both'||v.scene===$('scene').value).map(v=>{
+    const f=v[phase];
+    return '<tr>'+cells(['<a href="'+v.path+'/summary.json">'+v.scene+'</a>',v.pool+' / '+v.target,v.trial+1,v.id,v.resident||'—',fmt(v.resident_ms,0),fmt(f.gpu.median),fmt(f.gpu.p95),fmt(f.per_frame,1),fmt(f.useful_per_frame,1),fmt(f.useful_per_s,0),fmt(f.bake_ms),fmt(f.detail_ms),fmt(f.exact*100),fmt(f.holes,0),fmt(f.refreshed,0)])+'</tr>'
+ }).join('')
+}
+$('routeSummary').textContent=data.routeSummary;$('phase').onchange=routes;$('scene').onchange=routes;routes();
+</script></html>

@@ -2,7 +2,7 @@
 
 Start **LaunchCinematicMountainCaves.cmd** for the mountain and the authored cave entrance. Move forward and down through the opening. **LaunchCinematicCaves.cmd** starts inside with automatic cave lighting. **L** toggles the camera light and **F6** toggles collision. Window > Lighting contains nine looks and four quality presets. Use the unlit view to distinguish missing geometry from shadow. Teleporting can temporarily outrun terrain residency.
 
-LaunchEditor selects CUDA with a compatible driver and otherwise uses DX12 Compute. LaunchCUDA and LaunchDX12 force the respective backends. The standalone DX12 package has no CUDA payload. Extract the entire ZIP into a writable folder. Keep shaders, config, assets and the D3D12 runtime beside the executables.
+LaunchEditor and LaunchDX12 open Mountain with native DX12. LaunchMountain and LaunchMountainCaves select the approved P14b generator. LaunchMountainP7a and LaunchMountainCavesP7a select the earlier P7a shader. LaunchFoundry opens the older starting scene. LaunchCUDA selects the optional CUDA backend in the standard package. The GPU geological streaming policy requires the native DX12 editor. The standalone DX12 package has no CUDA payload. Extract the entire ZIP into a writable folder. Keep shaders, config, assets and the D3D12 runtime beside the executables.
 
 ## Installed projects
 

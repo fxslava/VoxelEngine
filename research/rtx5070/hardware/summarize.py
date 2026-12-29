@@ -3,6 +3,7 @@ import argparse
 import csv
 import hashlib
 import json
+import lzma
 from pathlib import Path
 from statistics import median, quantiles
 
@@ -13,7 +14,8 @@ from inspect_dxil import count, parse
 
 def readback(root, label):
     path = root / f'counts-{label}.raw'
-    words = np.fromfile(path, dtype='<u4')
+    data = path.read_bytes() if path.exists() else lzma.decompress(path.with_suffix('.raw.xz').read_bytes())
+    words = np.frombuffer(data, dtype='<u4')
     n = 2048 * 64
     if len(words) != n * 5:
         raise ValueError(f'Expected 2048 pages in {path}')
@@ -38,8 +40,14 @@ def source_counts(root):
                    fieldPayloadBytes=16*summary['directoryReads']['sum']+4*summary['fieldWords']['sum'],
                    overlap=int(taps.sum()), planes=int(planes.sum()), sameWarpCoordinates=int(repeats.sum()),
                    reuseFraction=float(taps.sum()/planes.sum()))
-    summary['sha256'] = {name: hashlib.sha256((root / f'counts-{name}.raw').read_bytes()).hexdigest()
-                         for name in ('Counts', 'Reuse')}
+    summary['sha256'] = {}
+    for name in ('Counts', 'Reuse', 'Wave'):
+        raw = root / f'counts-{name}.raw'
+        packed = raw.with_suffix('.raw.xz')
+        data = raw.read_bytes() if raw.exists() else lzma.decompress(packed.read_bytes())
+        summary['sha256'][name] = hashlib.sha256(data).hexdigest()
+    if not np.all(readback(root, 'Wave')[3] == width):
+        raise ValueError('Wave and Counts probes disagree')
     return summary
 
 
@@ -97,6 +105,13 @@ if __name__ == '__main__':
     here = Path(__file__).resolve().parent
     result = probes(args.root / 'hw')
     counts = source_counts(args.root)
+    for key, digest in counts['sha256'].items():
+        name = f'counts-{key}.raw'
+        data = (args.root / name).read_bytes()
+        packed = lzma.compress(data, preset=1)
+        if hashlib.sha256(lzma.decompress(packed)).hexdigest() != digest:
+            raise ValueError(f'Corrupt archive {name}')
+        (here / (name+'.xz')).write_bytes(packed)
     (here / 'counts.json').write_text(json.dumps(counts, indent=2)+'\n')
     (here / 'probes.json').write_text(json.dumps(result, indent=2)+'\n')
     csv_text = (args.root / 'hw/probes.csv').read_text()

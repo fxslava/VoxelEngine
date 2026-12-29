@@ -14,7 +14,7 @@ void check(bool value,const char* why) { if(!value) throw std::runtime_error(why
 
 void signedFootprints() {
     unsigned taps=0;
-    for (int l=-4;l<3;++l) for (int parent=l+1;parent<=3;++parent) {
+    for (int l=-4;l<8;++l) for (int parent=l+1;parent<=8;++parent) {
         const int ratio=1<<(parent-l);
         for (int x=-2*ratio;x<2*ratio;++x) {
             Key child{x,-x-1,x+1,l};
@@ -42,6 +42,98 @@ Settings makeSettings() {
     s.ox=s.oy=s.oz=0;
     s.step=1;
     return s;
+}
+
+void refinement() {
+    MaterialCamera eye{0,0,0};
+    const core::virtualPages::Vista regions{{-16,-16,-16,16,16,16}};
+    for(int refine=0;refine<=5;++refine) {
+        Settings s=makeSettings();
+        s.refinement=refine;
+        s.step=1.f/float(1<<refine);
+        s.geoBatch=32;
+        const int root=3+refine;
+        check(rootLod(s)==root && span(s,root)==32,"changed physical root extent");
+        // Every old level must have an exact world-space counterpart.
+        for(int lod=-4;lod<=3;++lod)
+            check(span(s,lod+refine)==span(makeSettings(),lod),"lost world pitch");
+
+        Atlas atlas(128,8);
+        eye.bootstrap=&regions;
+        eye.remember=true;
+        auto batch=atlas.plan({},s,32,&eye);
+        check(batch.count==8 && atlas.frontier.roots==8,"refined Vista count");
+        for(U j=0;j<batch.count;++j) {
+            const Key k=batch.jobs[j].key;
+            check(k.lod==root && (k.x==-1 || k.x==0) && (k.y==-1 || k.y==0) &&
+                  (k.z==-1 || k.z==0),"refined Vista key");
+        }
+        atlas.publish();
+        atlas.decoded.clear();
+        eye.bootstrap=nullptr;
+        eye.remember=false;
+        eye.recall=true;
+        batch=atlas.plan({},s,32,&eye);
+        check(batch.count==8 && batch.jobs[0].key.lod==root,"refined return bootstrap");
+        atlas.publish();
+        eye.recall=false;
+
+        std::vector<Key> demand{{1,1,1,-5},{2,2,2,root+1}};
+        for(int lod=-4;lod<=root;++lod) demand.push_back({0,0,0,lod});
+        batch=atlas.plan(demand,s,32,&eye);
+        check(atlas.frontier.exact==U(8+refine) && s.requested==U(8+refine),
+              "feedback level range");
+        check(batch.count==U(7+refine) && !batch.updateCount && batch.halfCapacity==2,
+              "unexpected latent work or generation");
+        for(U i=0;i<batch.count;++i)
+            check(batch.jobs[i].key.lod==root-1-int(i) && batch.jobs[i].step==s.step,
+                  "coarse-to-fine job order");
+        atlas.publish();
+        check(!atlas.plan(demand,s,32,&eye).count && !s.pending,"warm refinement churn");
+        atlas.publish();
+
+        // For a pending fine page, retain the nearest complete ancestor, even
+        // when that ancestor is above the legacy ceiling. Pin its old slot first
+        // in LRU order to expose omissions in the pressure walk.
+        const Key fine{0,0,0,-4},mid{0,0,0,root-1},base{0,0,0,root},cold{8,8,8,0};
+        Atlas limited(3,8);
+        limited.plan({mid,base,cold},s,32);
+        limited.publish();
+        const auto middleSlot=limited.decoded.slotOf(mid);
+        batch=limited.plan({fine},s,32,&eye);
+        check(batch.count==1 && batch.jobs[0].key==fine,"unable to grant finer request");
+        check(limited.decoded.ready(base) && limited.decoded.ready(mid) &&
+              limited.decoded.slotOf(mid)==middleSlot && !limited.decoded.ready(cold),
+              "lost best valid ancestor under pressure");
+        limited.publish();
+
+        // Even when step rounds to the same value after a scene scale change,
+        // the code domain and remembered roots belong to the old layout.
+        auto other=s;
+        other.refinement=refine ? refine-1 : 1;
+        eye.recall=true;
+        check(!atlas.plan({},other,32,&eye).count && !other.pending && !atlas.decoded.size(),
+              "refinement change retained stale layout");
+        eye.recall=false;
+    }
+
+    auto legacy=makeSettings();
+    legacy.geology=false;
+    legacy.refinement=5;
+    check(rootLod(legacy)==3 && !supported({0,0,0,4},legacy),"legacy ceiling changed");
+    Atlas normal(64,8);
+    auto b=normal.plan({{0,0,0,3},{0,0,0,4}},legacy,32,&eye);
+    check(b.count==1 && b.jobs[0].key.lod==3 && b.updateCount && b.halfCapacity>2,
+          "legacy latent dispatch");
+    normal.publish();
+    for(int bad:{-1,6}) {
+        auto s=makeSettings();
+        s.refinement=bad;
+        bool rejected=false;
+        try {normal.configure(s);} catch(const std::invalid_argument&) {rejected=true;}
+        check(rejected,"unsupported geology code range");
+    }
+    std::cout<<"PASS 0..5 refinement, fixed root pitch, latent isolation, stale reset, pressure ancestor\n";
 }
 
 void bootstrap() {
@@ -200,10 +292,10 @@ void indexChurn() {
     std::vector<Job> jobs;
     unsigned submitted=0,probes=0,maxChain=0;
     for(int x=0;keys.size()<160;++x) {
-        Key key{x-50000,-43,x%17,x%8-4};
+        Key key{x-50000,-43,x%17,x%13-4};
         if ((Hash{}(key)&mask)==count-5) keys.push_back(key);
     }
-    for(int x=0;x<512;++x)keys.push_back({x,-123,37,x%8-4});
+    for(int x=0;x<512;++x)keys.push_back({x,-123,37,x%13-4});
     auto find=[&](Key k) {
         for(U j=0;j<count;++j) {
             const auto& row=gpu[(Hash{}(k)+j)&mask];
@@ -310,6 +402,7 @@ int main() {
         scaling();
         history();
         signedFootprints();
+        refinement();
         bootstrap();
         pressure();
         edits();

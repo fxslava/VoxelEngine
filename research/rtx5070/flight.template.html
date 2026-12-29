@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ISOLITH · Flight telemetry</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#1c332d;--teal:#086956;--muted:#52635d;--paper:#f7f6f0;--line:#cfd8ce;--plum:#804175;accent-color:var(--teal)}
+body{margin:0;background:var(--paper);font:15px/1.5 "Segoe UI",sans-serif;font-variant-numeric:tabular-nums;color:var(--ink)}
+main,.wrap{width:min(1300px,93%);margin:auto}
+header{background:#122c2a;color:#fffdf6;padding:20px 0 34px;border-bottom:4px solid #e8c588}
+header .tag{font-size:15px;color:#ffe5ad}
+header p,header a{color:#d8e9df}
+nav a{text-decoration:none}
+a{color:var(--teal);text-underline-offset:3px}
+a:hover{text-decoration:underline}
+h1,h2,p{margin:0}
+h1,h2{font:normal clamp(32px,4vw,60px)/1.13 Georgia,serif;letter-spacing:-.03em}
+h1{margin-top:30px}
+h2{font-size:30px}
+section{padding:25px 0;border-bottom:1px solid var(--line);scroll-margin-top:14px}
+p,.controls,.sheet,.grid{margin-top:14px}
+.tag{font:600 12px Consolas,monospace;text-transform:uppercase;letter-spacing:.1em}
+.row,nav,.tools,.controls,label{display:flex;flex-wrap:wrap;align-items:center;gap:14px}
+nav,.row{justify-content:space-between}
+.small,label,footer{font-size:13px;color:var(--muted)}
+label{gap:7px}
+footer{padding:26px 0 40px}
+button,select{font:inherit;border:1px solid #aebcb1;border-radius:4px;background:#fffef9;color:var(--ink);padding:7px 10px;cursor:pointer}
+button:hover,button[aria-pressed=true]{background:var(--ink);color:#fffef9}
+:focus-visible{outline:3px solid #e19430;outline-offset:3px}
+.tabs{display:flex;gap:4px;flex-wrap:wrap;margin-top:16px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+article{background:#fffef9;border:1px solid var(--line);padding:16px 18px;border-radius:6px;min-width:0}
+h3{font-size:17px;margin:0 0 10px}
+.sheet{max-height:490px;overflow:auto;border:1px solid var(--line)}
+table{border-collapse:separate;border-spacing:0;text-align:right;font-size:14px;white-space:nowrap;width:100%;background:#fffef9}
+td,th{padding:9px 10px;border-bottom:1px solid #e0e6dc}
+td:first-child,th:first-child{text-align:left;position:sticky;left:0;background:inherit}
+tr{background:#fffef9}
+th,th:first-child{position:sticky;top:0;background:#e4e9e1;color:#40524e;font-size:13px;z-index:1}
+th:first-child{z-index:2}
+tbody tr:hover{background:#fff4d7}
+
+header{padding-bottom:23px}
+h1{font-size:clamp(36px,5vw,62px)}
+h3{margin:0}
+.sheet{border-radius:5px}
+#rail{position:sticky;top:0;background:var(--paper);padding:10px 0;z-index:4;border-bottom:1px solid var(--line)}
+#rail .controls{margin-top:0;gap:8px}
+#policies,.readout,.legend{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+.key{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px}
+#policies label{font-weight:600;cursor:pointer;gap:3px}
+#policies input{width:15px;height:15px}
+#clock{display:grid;grid-template-columns:125px 1fr 85px;gap:10px;align-items:center;margin-top:8px}
+input[type=range]{width:100%;cursor:ew-resize}
+#time{font:600 16px Consolas,monospace}
+#charts{display:grid;gap:12px}
+article{padding:10px 15px}
+.plot{position:relative}
+canvas{display:block;width:100%;height:173px;cursor:crosshair;touch-action:pan-y}
+.cursor{position:absolute;top:12px;bottom:25px;border-left:1px solid #152e28;pointer-events:none}
+.readout{font:600 12px Consolas,monospace}
+.readout span{display:inline-flex;align-items:center}
+#inspect{scroll-margin-top:135px}
+#phaseLine{font-size:12px;margin:6px 0 0}
+#phaseLine span{margin-right:15px;display:inline-block}
+[hidden]{display:none!important}
+@media(max-width:850px){#rail{position:static}#clock{grid-template-columns:82px 1fr 80px}article{padding:8px}.readout{gap:7px}.row{gap:6px}.controls{gap:8px}}
+</style></head>
+<body>
+<header><div class="wrap"><nav><span class="tag">ISOLITH &nbsp; / &nbsp; RTX 5070</span><div class="tools"><a href="#summary">Movement</a><a href="#inspect">Time series</a><a href="flight/summary.csv">Summary CSV ↗</a><a href="flight/frames.csv.gz">Raw samples ↗</a></div></nav>
+<h1>Flight telemetry</h1><p>Compare frame pacing and material coverage through acceleration, cruise, braking and recovery.</p></div></header>
+<main><noscript>Enable JavaScript to inspect flight data.</noscript>
+<section id="summary"><div class="row"><h2>While moving</h2><span class="tag">Native DX12 Release · 600 µs generation budget</span></div>
+<div class="controls"><label>Shader and resolution <select id="group"></select></label><span id="count" class="small"></span></div>
+<div id="timing"></div><div id="quality"></div>
+<p class="small">Movement statistics exclude the final stop. Frame times use wall milliseconds. Threshold columns count frames over 10, 16.67 and 33.33 ms. Compliance is the share within the generation budget. Valid coverage combines exact and fallback. Recovery measures time after stopping until unbiased exact coverage sustains 95%. A miss means the target was not sustained.</p>
+</section>
+<div id="rail"><div class="row"><div id="policies"></div><div class="controls"><label>Zoom <select id="zoom"><option value="all">All phases</option><option value="accel">Acceleration</option><option value="cruise">Cruise</option><option value="brake">Braking</option><option value="stop">Stop</option></select></label>
+<label>Rolling mean <select id="smooth"><option value="0">Off</option><option value="5">5 frames</option><option value="15">15 frames</option><option value="30">30 frames</option></select></label></div></div>
+<div id="clock"><output id="time"></output><input type="range" min="0" max="10000" value="0" id="scrub" aria-label="Flight time"><button id="pin">Freeze</button></div><div id="phaseLine"></div></div>
+<section id="inspect">
+<div class="row"><h2>Time series</h2><div class="tools"><label>Charts <select id="view"><option value="all">All metrics</option><option value="pacing">Frame pacing</option><option value="detail">Residency</option></select></label></div></div>
+<p class="small">All charts share seconds since flight start. Move over any plot or drag the time slider to inspect the nearest raw frame for each policy. Click a plot to freeze the cursor. Every raw sample remains visible with smoothing enabled. The heavier line shows a trailing arithmetic mean. Instantaneous FPS is 1,000 divided by wall milliseconds. Phase zoom spans the selected phase across all runs.</p>
+<div id="charts" style="margin-top:14px"></div>
+</section>
+<footer>ISOLITH · Offline flight report · Local frame data embedded</footer>
+</main><script>
+const {groups,fields,policies,phases}=__DATA__
+const $=id=>document.getElementById(id)
+const colors=['#3959a7','#b05217','#833a86','#007655']
+const metrics=[
+ ['fps','Instantaneous FPS',1,'pacing'],['ms','Wall time · ms',3,'pacing'],['gpu_ms','GPU frame · ms',3,'pacing'],
+ ['generation_us','Material generation · µs',1,'pacing',600],['pages','Pages per frame',0,'pacing'],
+ ['valid','Valid coverage · %',3,'detail'],['exact','Exact coverage · %',3,'detail'],['fallback','Fallback coverage · %',3,'detail'],
+ ['uncovered','Uncovered · %',4,'detail'],['deficit','Mean deficit · mips',4,'detail'],['speed','Camera speed · m/s',2,'both']]
+const fmt=(n,d=2)=>n==null?'—':n.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d})
+const pct=n=>n==null?'—':fmt(100*n,3)+'%'
+const swatch=c=>'<i class="key" style="background:'+c+'"></i>'
+const label=r=>swatch(r.color)+r.policy
+const keys=Object.fromEntries(fields.map((f,i)=>[f,i]))
+let runs=[],shown=[],charts=[],lo=0,hi=1,time=0,pinned=false
+const L=67,R=12,T=12,B=25
+function value(a,k){
+  if(k==='fps')return 1000/a[keys.ms]
+  if(k==='valid')return a[keys.exact]==null||a[keys.fallback]==null?null:100*(a[keys.exact]+a[keys.fallback])
+  const v=a[keys[k]]
+  return v!=null&&['exact','fallback','uncovered'].includes(k)?100*v:v
+}
+function table(headers,fn){
+  return '<div class="sheet"><table><thead><tr>'+headers.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+
+    runs.map(r=>'<tr><td>'+label(r)+'</td>'+fn(r.stats).map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>'
+}
+function selectGroup(){
+  runs=groups[+$('group').value].runs
+  runs.forEach(r=>{r.color=colors[policies.indexOf(r.policy)];r.on=true})
+  $('count').textContent=runs.length+' policies · '+fmt(runs.reduce((n,r)=>n+r.trace.length,0),0)+' samples including stop'
+  $('timing').innerHTML=table(['Policy','Frames','FPS','1% low','0.1% low','P50 ms','P95 ms','P99 ms','Max ms','>10','>16.67','>33.33'],
+    s=>[fmt(s.frames,0),...['fps','low1','low01','p50','p95','p99','max_ms'].map(k=>fmt(s[k])),...['over10','over16','over33'].map(k=>fmt(s[k],0))])
+  $('quality').innerHTML=table(['Policy','Budget compliance','Valid','Exact','Fallback','Deficit · mips','Recovery · ms'],
+    s=>[pct(s.compliance),pct(s.valid),pct(s.exact),pct(s.fallback),fmt(s.deficit,4),s.recovery_ms==null?'Miss':fmt(s.recovery_ms)])
+  $('policies').innerHTML=runs.map((r,i)=>'<label><input type="checkbox" checked style="accent-color:'+r.color+'" onchange="toggle('+i+',this)">'+label(r)+'</label>').join('')
+  freeze(false)
+  refresh(true)
+}
+function toggle(i,input){
+  runs[i].on=input.checked
+  if(!runs.some(r=>r.on))runs[i].on=input.checked=true
+  refresh(false)
+}
+function freeze(yes){
+  pinned=yes
+  $('pin').textContent=yes?'Resume':'Freeze'
+  $('pin').setAttribute('aria-pressed',String(yes))
+}
+function nearest(trace,t){
+  let a=0,b=trace.length
+  while(a<b){
+    const mid=(a+b)>>1
+    if(trace[mid][keys.t]<t)a=mid+1
+    else b=mid
+  }
+  if(a===trace.length||a>0&&t-trace[a-1][keys.t]<=trace[a][keys.t]-t)a--
+  return trace[a]
+}
+function inspect(t){
+  time=Math.min(hi,Math.max(lo,t))
+  const ratio=(time-lo)/(hi-lo)
+  $('time').textContent=fmt(time,3)+' s'
+  $('scrub').value=String(Math.round(10000*ratio))
+  const values=shown.map(r=>{
+    const row=nearest(r.trace,time)
+    const active=time>=r.trace[0][keys.t]&&time<=r.trace[r.trace.length-1][keys.t]
+    return {r,row:active?row:null}
+  })
+  $('phaseLine').innerHTML=values.map(({r,row})=>'<span>'+label(r)+(row?' · '+row[keys.phase]+' · #'+row[keys.frame]+' · '+fmt(row[keys.t],3)+' s':' · —')+'</span>').join('')
+  for(const c of charts){
+    $('cursor'+c.k).style.left=(L+ratio*c.span)+'px'
+    $('read'+c.k).innerHTML=values.map(({r,row})=>'<span title="'+r.policy+'">'+swatch(r.color)+fmt(row?value(row,c.k):null,c.d)+'</span>').join('')
+  }
+}
+function draw(metric){
+  const [k,title,d,group,limit]=metric
+  const cv=$('plot'+k),w=Math.max(cv.clientWidth,150),h=173,span=w-L-R
+  const scale=window.devicePixelRatio||1
+  cv.width=Math.round(w*scale); cv.height=Math.round(h*scale)
+  const g=cv.getContext('2d')
+  g.scale(scale,scale)
+  const x=t=>L+span*(t-lo)/(hi-lo)
+  const rolling=+$('smooth').value
+  let min=Infinity,max=-Infinity
+  const lines=shown.map(r=>{
+    const raw=[],mean=[]
+    let sum=0,count=0
+    for(let i=0;i<r.trace.length;i++){
+      const a=r.trace[i],t=a[keys.t],v=value(a,k)
+      if(t>hi)break
+      if(rolling){
+        if(v!=null){sum+=v;count++}
+        if(i>=rolling){
+          const old=value(r.trace[i-rolling],k)
+          if(old!=null){sum-=old;count--}
+        }
+      }
+      if(t<lo)continue
+      const average=rolling&&count===rolling?sum/count:null
+      if(v!=null){min=Math.min(min,v);max=Math.max(max,v)}
+      if(average!=null){min=Math.min(min,average);max=Math.max(max,average)}
+      raw.push([t,v])
+      if(rolling)mean.push([t,average])
+    }
+    return {color:r.color,raw,mean}
+  })
+  if(!Number.isFinite(min)){min=0;max=1}
+  if(limit)max=Math.max(max,limit)
+  if(['valid','exact','fallback','uncovered'].includes(k)){
+    const pad=Math.max((max-min)*.08,.001)
+    min=Math.max(0,min-pad);max=Math.min(100,max+pad)
+  }else{
+    min=0;max=Math.max(max*1.05,.001)
+  }
+  const y=v=>h-B-(h-B-T)*(v-min)/(max-min)
+  function rule(x1,y1,x2,y2,c){
+    g.beginPath();g.moveTo(x1,y1);g.lineTo(x2,y2);g.strokeStyle=c;g.stroke()
+  }
+  g.font='11px Segoe UI, sans-serif'
+  g.fillStyle='#455a54'
+  g.textAlign='right'
+  const digits=Math.max(0,Math.ceil(-Math.log10((max-min)/4))+1)
+  for(let i=0;i<=4;i++){
+    const v=min+(max-min)*i/4,pos=y(v)
+    rule(L,pos,w-R,pos,'#d7e0d8')
+    g.fillText(fmt(v,digits),L-8,pos+4)
+  }
+  const ticks=Math.max(2,Math.floor(span/115))
+  const precision=Math.max(1,Math.ceil(-Math.log10((hi-lo)/ticks))+1)
+  for(let i=0;i<=ticks;i++){
+    const t=lo+(hi-lo)*i/ticks,pos=x(t)
+    rule(pos,T,pos,h-B,'#e7ece7')
+    g.textAlign=i===ticks?'right':i===0?'left':'center'
+    g.fillText(fmt(t,precision)+' s',pos,h-6)
+  }
+  if(limit){
+    g.setLineDash([5,4]);rule(L,y(limit),w-R,y(limit),'#6b4c29');g.setLineDash([])
+    g.textAlign='left';g.fillText('600',L+3,y(limit)-2)
+  }
+  function path(points,color,width,opacity){
+    g.strokeStyle=g.fillStyle=color;g.lineWidth=width;g.globalAlpha=opacity
+    g.beginPath()
+    let last=false
+    for(const [t,v] of points){
+      if(v==null){last=false;continue}
+      if(last)g.lineTo(x(t),y(v))
+      else {g.moveTo(x(t),y(v));g.fillRect(x(t)-1,y(v)-1,2,2)}
+      last=true
+    }
+    g.stroke()
+  }
+  for(const line of lines)path(line.raw,line.color,1.3,rolling?.51:.85)
+  if(rolling)for(const line of lines)path(line.mean,line.color,2.4,.95)
+  const seek=e=>inspect(lo+(hi-lo)*(e.clientX-cv.getBoundingClientRect().left-L)/span)
+  cv.onpointermove=e=>{if(!pinned)seek(e)}
+  cv.onclick=e=>{seek(e);freeze(!pinned)}
+  return {k,d,span}
+}
+function refresh(reset=false){
+  shown=runs.filter(r=>r.on)
+  function range(phase){
+    lo=Infinity;hi=-Infinity
+    for(const r of runs)for(const a of r.trace){
+      if(phase!=='all'&&a[keys.phase]!==phase)continue
+      lo=Math.min(lo,a[keys.t]);hi=Math.max(hi,a[keys.t])
+    }
+  }
+  range($('zoom').value)
+  if(!(hi>lo)){ $('zoom').value='all';range('all') }
+  if(hi===lo)hi=lo+.001
+  charts=[]
+  for(const m of metrics){
+    const show=$('view').value==='all'||m[3]==='both'||m[3]===$('view').value
+    $('card'+m[0]).hidden=!show
+    if(show)charts.push(draw(m))
+  }
+  inspect(reset?lo:time)
+}
+$('charts').innerHTML=metrics.map(([k,title])=>'<article id="card'+k+'"><div class="row"><h3>'+title+'</h3><div class="readout" id="read'+k+'"></div></div><div class="plot"><canvas id="plot'+k+'" aria-label="'+title+'"></canvas><div class="cursor" id="cursor'+k+'"></div></div></article>').join('')
+$('group').innerHTML=groups.map((g,i)=>'<option value="'+i+'">'+g.id+' · '+g.width+' × '+Math.round(g.width*9/16)+'</option>').join('')
+$('group').onchange=selectGroup
+$('zoom').onchange=()=>refresh(true)
+$('view').onchange=$('smooth').onchange=()=>refresh(false)
+$('pin').onclick=()=>freeze(!pinned)
+$('scrub').oninput=()=>inspect(lo+(hi-lo)*+$('scrub').value/10000)
+let resize
+window.onresize=()=>{clearTimeout(resize);resize=setTimeout(()=>refresh(false),120)}
+selectGroup()
+</script></body></html>

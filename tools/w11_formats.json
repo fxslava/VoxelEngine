@@ -1,0 +1,18 @@
+[
+  {"op":"capture","atFrame":25,"label":"BC7"},
+  {"op":"fieldView","field":"Mountain / formations","format":2,"confirmLoss":true,"atFrame":27},
+  {"op":"capture","atFrame":37,"label":"RGBA8"},
+  {"op":"fieldView","field":"Mountain / formations","format":3,"confirmLoss":true,"atFrame":39},
+  {"op":"capture","atFrame":49,"label":"BC1"},
+  {"op":"fieldView","field":"Mountain / mineral weight","atFrame":51},
+  {"op":"capture","atFrame":61,"label":"R16"},
+  {"op":"fieldView","field":"Mountain / mineral weight","format":0,"confirmLoss":true,"atFrame":63},
+  {"op":"capture","atFrame":73,"label":"R8"},
+  {"op":"fieldView","field":"Mountain / mineral weight","format":4,"confirmLoss":true,"atFrame":75},
+  {"op":"capture","atFrame":85,"label":"BC4"},
+  {"op":"fieldDab","atFrame":87,"field":"Two weights","role":1,"format":5,"center":[-105.47,26.8,19.53],"radius":2.5,"value":[0.65,0.2,0,0]},
+  {"op":"fieldView","field":"Two weights","atFrame":88},
+  {"op":"capture","atFrame":96,"label":"BC5"},
+  {"op":"fieldView","field":"Two weights","format":2,"confirmLoss":true,"atFrame":98},
+  {"op":"capture","atFrame":106,"label":"Pair reference"}
+]

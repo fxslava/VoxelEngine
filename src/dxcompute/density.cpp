@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstring>
 #include <fstream>
+#include <io.h>
 #include <stdexcept>
 #include <tuple>
 #include <mutex>
@@ -454,17 +455,29 @@ namespace dxcompute {
                 if (attributes!=INVALID_FILE_ATTRIBUTES && (attributes&FILE_ATTRIBUTE_COMPRESSED)) {
                     // CopyFile can reserve the uncompressed length up front. Stream into
                     // the private NTFS generation so compression applies as we append.
-                    if (std::filesystem::exists(dest,ec) || ec) return false;
                     std::ifstream source(asset->path,std::ios::binary);
-                    std::ofstream output(dest,std::ios::binary);
-                    if (!source || !output) return false;
+                    FILE* raw=nullptr;
+                    if (!source || _wfopen_s(&raw,dest.c_str(),L"wbx")) {
+                        LOG_ERROR("[Layers] Cannot open compressed snapshot {} (errno {})",dest.string(),errno);
+                        return false;
+                    }
+                    std::unique_ptr<FILE,decltype(&std::fclose)> output(raw,&std::fclose);
                     std::vector<char> buffer(1024*1024);
+                    uint64_t copied=0;
                     while (source) {
                         source.read(buffer.data(),buffer.size());
-                        if (!output.write(buffer.data(),source.gcount())) return false;
+                        const auto n=size_t(source.gcount());
+                        if (!n) break;
+                        // Release speculative uncompressed space before the next batch.
+                        copied+=n;
+                        if (std::fwrite(buffer.data(),1,n,raw)!=n ||
+                            (copied%(32u<<20)==0 && (std::fflush(raw) || _commit(_fileno(raw))))) {
+                            LOG_ERROR("[Layers] Compressed snapshot failed near byte {} (errno {})",copied,errno);
+                            return false;
+                        }
                     }
-                    output.close();
-                    if (!source.eof() || source.bad() || !output) return false;
+                    if (!source.eof() || source.bad() || std::fclose(output.release()) ||
+                        copied!=std::filesystem::file_size(asset->path)) return false;
                 } else if (!std::filesystem::copy_file(asset->path,dest,ec)) {
                     LOG_ERROR("[Layers] Snapshot copy failed for {} ({})",dest.string(),ec.message());
                     return false;

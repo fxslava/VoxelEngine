@@ -535,7 +535,7 @@ void FieldPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& vie
         if(!opened) {
             ImGui::SetNextWindowFocus();
             ImGui::SetNextWindowSize({362,std::min(688.f,main->WorkSize.y-76)},ImGuiCond_FirstUseEver);
-            ImGui::SetNextWindowPos({main->WorkPos.x+14,main->WorkPos.y+62},ImGuiCond_FirstUseEver);
+            ImGui::SetNextWindowPos({main->WorkPos.x+std::max(14.f,main->WorkSize.x-382.f),main->WorkPos.y+62},ImGuiCond_FirstUseEver);
         }
         ImGui::SetNextWindowSizeConstraints({300,190},{FLT_MAX,FLT_MAX});
         ImGui::PushStyleColor(ImGuiCol_TabSelectedOverline,accent);

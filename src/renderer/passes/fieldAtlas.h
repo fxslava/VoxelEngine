@@ -82,7 +82,8 @@ public:
             rd.Width=4*std::min(columns,capacity);
             rd.Height=16*((capacity+columns-1)/columns);
             rd.Format=format;
-            rd.DepthOrArraySize=rd.MipLevels=rd.SampleDesc.Count=1;
+            rd.DepthOrArraySize=rd.MipLevels=1;
+            rd.SampleDesc.Count=1;
             if(FAILED(native->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&rd,state,nullptr,
                                                       IID_PPV_ARGS(&texture))))
                 throw std::runtime_error("Field atlas allocation failed");

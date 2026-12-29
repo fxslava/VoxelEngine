@@ -170,7 +170,8 @@ namespace rhi {
 
             block.frameIndex = frameIndex;
             block.sampled    = 0;
-            if (vgtrace::stream()) {
+            static const bool detailRequested = core::graphicsOption("ISOLITH_GRASS_PROFILE",0,0,1) != 0;
+            if (vgtrace::stream() || detailRequested) {
                 active = this;
                 m_list = list;
                 vgtrace::mark("Graphics calibrated",m_calibrated);
@@ -336,6 +337,7 @@ namespace rhi {
             };
             metric("IA vertices",stats[i].IAVertices);
             metric("IA primitives",stats[i].IAPrimitives);
+            metric("VS invocations",stats[i].VSInvocations);
             metric("clip input",stats[i].CInvocations);
             metric("clip output",stats[i].CPrimitives);
             metric("PS invocations",stats[i].PSInvocations);

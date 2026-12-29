@@ -28,6 +28,8 @@ def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots
                    ISOLITH_EV=os.getenv('ISOLITH_EV','0'))
         if trace:
             env['ISOLITH_GRASS_TRACE']=str(out/'grass.csv')
+    if os.getenv('ISOLITH_GRASS_PIPELINE')=='1':
+        env.update(ISOLITH_VG_TIMELINE=str(out/'timeline.csv'),ISOLITH_PIPELINE_STATS='1')
     if capacity:
         env['ISOLITH_MASK_CAPACITY']=str(capacity)
     if trace:

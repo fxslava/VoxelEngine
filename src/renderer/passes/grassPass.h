@@ -206,6 +206,11 @@ class GrassPass {
         std::ifstream input(core::getAssetFullPath("Mountain.grass.f32"),std::ios::binary);
         if(!input) {mode=0; return;}
         device=ctx.device->getNativeDevice();
+        D3D12_FEATURE_DATA_D3D12_OPTIONS1 waves{};
+        if(SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1,&waves,sizeof(waves))))
+            LOG_INFO("[Grass] SM5.1 group=256 waveOps={} laneMin={} laneMax={} lanesTotal={}",
+                     waves.WaveOps,waves.WaveLaneCountMin,waves.WaveLaneCountMax,waves.TotalLaneCount);
+        else LOG_INFO("[Grass] Wave capabilities unavailable");
         pipelines();
         constexpr U bytes=4097*4097*4;
         heights=allocate(bytes,D3D12_HEAP_TYPE_UPLOAD,L"Mountain distribution seed");
@@ -291,7 +296,10 @@ class GrassPass {
             p.buckets=pool.buckets;
         }
         auto& f=frames[ctx.frameIndex];
-        plan(ctx,f,p);
+        {
+            vgtrace::Scope residency("Grass CPU residency");
+            plan(ctx,f,p);
+        }
         f.pyramid=buffers[6];
         auto* cmd=list.getGraphicsCommandList();
         auto* registry=ctx.device->getRegistry();
@@ -306,6 +314,7 @@ class GrassPass {
         constexpr auto vs=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         constexpr auto indirectState=D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
         constexpr auto pixel=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        rhi::GraphicsDetail setup(cmd,"Grass reset and acquire");
         for(U i=0;i<8;++i) transition(i,D3D12_RESOURCE_STATE_COMMON,ua);
         auto cb=f.upload->GetGPUVirtualAddress();
         auto height=heights->GetGPUVirtualAddress();
@@ -327,6 +336,7 @@ class GrassPass {
             cmd->ResourceBarrier(1,&b);
         };
         dispatch(0,(3*p.bitWords+255)/256);
+        setup.finish();
         {
             rhi::GraphicsDetail time(cmd,"Grass HiZ");
             U w=p.width,h=p.height;
@@ -340,10 +350,12 @@ class GrassPass {
         {rhi::GraphicsDetail time(cmd,"Grass visibility"); dispatch(3,chunkCount);}
         {rhi::GraphicsDetail time(cmd,"Grass geometry"); dispatch(4,chunkCount);}
         {rhi::GraphicsDetail time(cmd,"Grass compaction"); dispatch(5,chunkCount);}
+        rhi::GraphicsDetail transfer(cmd,"Grass transitions and votes");
         const State states[]={vs,vs,ua,copy,vs,indirectState,pixel,copy};
         for(U i=0;i<8;++i) if(states[i]!=ua) transition(i,ua,states[i]);
         cmd->CopyBufferRegion(f.readback.Get(),0,buffers[3].Get(),0,votes);
         cmd->CopyBufferRegion(f.readback.Get(),votes,buffers[7].Get(),0,128);
+        transfer.finish();
         rhi::GraphicsDetail time(cmd,"Grass indirect raster");
         // The visibility pyramid describes opaque terrain. Give blades
         // their own depth test at display resolution, independent of terrain
@@ -391,10 +403,18 @@ class GrassPass {
         cmd->RSSetViewports(1,&viewport);
         cmd->RSSetScissorRects(1,&rect);
         for(U lod=0;lod<3;++lod) {
+            static constexpr const char* labels[]={"Grass LOD0","Grass LOD1","Grass LOD2"};
+            rhi::GraphicsDetail drawTime(cmd,labels[lod],true);
             struct {U lod;float width,height;} constants{lod,viewport.Width,viewport.Height};
             cmd->SetGraphicsRoot32BitConstants(18,3,&constants,0);
             cmd->ExecuteIndirect(indirect.Get(),1,buffers[5].Get(),lod*16,nullptr,0);
+            if(vgtrace::recording) {
+                ++vgtrace::recording->indirect;
+                ++vgtrace::recording->limit;
+            }
         }
+        time.finish();
+        rhi::GraphicsDetail release(cmd,"Grass feedback and release");
         transition(5,indirectState,copy);
         cmd->CopyBufferRegion(f.readback.Get(),votes+128,buffers[5].Get(),0,48);
         for(U i=0;i<8;++i) transition(i,i==5?copy:states[i],D3D12_RESOURCE_STATE_COMMON);

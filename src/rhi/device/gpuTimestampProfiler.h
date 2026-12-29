@@ -72,9 +72,9 @@ namespace rhi {
             bool     closed = false;
         };
 
-        // Camera, four cascades and the GI volume. Only non-overlapping draw
+        // Camera, four cascades, the GI volume and three grass LODs. Only non-overlapping draw
         // ranges are sampled. Results retire alongside the timestamp block.
-        static constexpr uint32_t terrainCapacity = 6;
+        static constexpr uint32_t terrainCapacity = 9;
         struct Terrain {
             const char* label = nullptr;
             float pitch = 0;

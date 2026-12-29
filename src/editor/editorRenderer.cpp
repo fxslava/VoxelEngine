@@ -102,7 +102,8 @@ namespace editor {
         frameGraph.initialize(&rtManager);
 
         // The optional timeline adds pass setup, per-cascade and probe subranges.
-        gpuProfiler.initialize(device.getNativeDevice(), device.getMainQueue(), vgtrace::stream() ? 128 : 48, frameCount);
+        const bool details = vgtrace::stream() || core::graphicsOption("ISOLITH_GRASS_PROFILE",0,0,1);
+        gpuProfiler.initialize(device.getNativeDevice(), device.getMainQueue(), details ? 192 : 48, frameCount);
         frameGraph.setGpuProfiler(&gpuProfiler);
 
         DX_CHECK(staging.initialize(&device, &pipelineManager, 64ull * 1024 * 1024) ? S_OK : E_FAIL);

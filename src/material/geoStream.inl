@@ -1,0 +1,155 @@
+// Included inside MaterialPass. All GPU state belongs to this editor instance.
+// Render graph submits in direct queue order. No fence or map is required to
+// decide what to bake, which slot to use, or which index updates to expose.
+static constexpr U gpuHeaderBytes=144;
+static constexpr U gpuTableBytes=16+1048576u*16;
+static constexpr U gpuStateBytes=128u<<20;
+U gpuTraceBytes(const Record& r) const { return gpuHeaderBytes+r.readBytes-words*4; }
+
+#ifdef VOXEL_DX12_ONLY
+const bool gpuDriven=core::graphicsOption("ISOLITH_GEO_GPU",0,0,1)!=0;
+const U reduction=core::graphicsOption("ISOLITH_GEO_REDUCTION",8,1,8);
+const bool aggregate=core::graphicsOption("ISOLITH_GEO_AGGREGATE",1,0,1)!=0;
+static constexpr auto indirect=D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+struct StreamBuffers {
+    Buffer plan,jobs,repairs,args;
+    rhi::bindlessIndex state,jobWrite,jobRead,repairWrite,repairRead,argWrite;
+    Microsoft::WRL::ComPtr<ID3D12CommandSignature> signature;
+    ID3D12PipelineState *compact=nullptr,*clearMap=nullptr,*publish=nullptr,*bakeArgs=nullptr,
+                        *audit=nullptr,*initStamp=nullptr,*repair=nullptr,*detailArgs=nullptr;
+    struct Stage { ID3D12PipelineState* pipeline; U groups; };
+    std::vector<Stage> stages;
+} stream;
+
+void createStream(std::vector<rhi::ShaderMacro> defines) {
+    if(!wide || capacity!=524288u || atlas.decoded.capacity()>524288u ||
+       traceTerrainOwners() || (reduction&(reduction-1)))
+        throw std::invalid_argument("GPU feedback needs wide shift 3, 1/2/4/8 reduction, <=524288 slots and no ownership probe");
+    auto shader=[&](const char* name,const wchar_t* entry,const wchar_t* file,bool feedback=false) {
+        auto result=manager->getComputePSO(name,{core::getAssetFullPath(file),entry,L"cs_6_2",
+            feedback?defines:std::vector<rhi::ShaderMacro>{}});
+        if(!result) throw std::runtime_error(std::string("Missing material kernel ")+name);
+        return result;
+    };
+    defines.push_back({L"W6_REDUCTION",std::to_wstring(reduction)});
+    if(aggregate) defines.push_back({L"W6_COALESCE",L"1"});
+    gather=shader("GatherSamples",L"GatherSamples",L"shaders/w6Feedback.hlsl",true);
+    stream.compact=shader("CompactSamples",L"CompactSamples",L"shaders/w6Feedback.hlsl",true);
+    auto stage=[&](const char* name,const wchar_t* entry,U groups) {
+        stream.stages.push_back({shader(name,entry,L"shaders/geoPlan.hlsl"),groups});
+    };
+    stage("GPInit",L"GPInit",2048);
+    stage("GPClear",L"GPClear",8192);
+    stage("GPDirect",L"GPDirect",2048);
+    stage("GPMerge",L"GPMerge",4096);
+    stage("GPExpand",L"GPExpand",4096);
+    stage("GPCount",L"GPCount",8192);
+    stage("GPEvict",L"GPEvict",2048);
+    stage("GPScan",L"GPScan",1);
+    stage("GPPick",L"GPPick",8192);
+    stage("GPCommit",L"GPCommit",64);
+    const auto file=L"shaders/geoPublish.hlsl";
+    if(core::graphicsOption("ISOLITH_GEO_AUDIT",0,0,1)) stream.audit=shader("GPCheckMap",L"CheckMap",file);
+    stream.clearMap=shader("GPResetMap",L"ResetMap",file);
+    stream.publish=shader("GPScatter",L"Scatter",file);
+    stream.bakeArgs=shader("GPBakeArgs",L"BakeArgs",file);
+    stream.initStamp=shader("GPInitStamp",L"InitStamp",file);
+    stream.repair=shader("GPRepairs",L"Repairs",file);
+    stream.detailArgs=shader("GPDetailArgs",L"DetailArgs",file);
+
+    D3D12_INDIRECT_ARGUMENT_DESC arg{};
+    arg.Type=D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    D3D12_COMMAND_SIGNATURE_DESC sig{sizeof(D3D12_DISPATCH_ARGUMENTS),1,&arg,0};
+    core::throwIfFailed(device->getNativeDevice()->CreateCommandSignature(&sig,nullptr,
+        IID_PPV_ARGS(&stream.signature)),__FILE__,__LINE__);
+    allocate("Material GPU plan",stream.plan,gpuStateBytes,local,write,true);
+    allocate("Material GPU jobs",stream.jobs,112*dispatchPages,local,write,true);
+    allocate("Material GPU repairs",stream.repairs,524288u*20,local,write,true);
+    allocate("Material GPU arguments",stream.args,256,local,write,true);
+    stream.state=raw(stream.plan,true);
+    stream.jobWrite=raw(stream.jobs,true);
+    stream.jobRead=raw(stream.jobs);
+    stream.repairWrite=raw(stream.repairs,true);
+    stream.repairRead=raw(stream.repairs,false,524288u*4);
+    stream.argWrite=raw(stream.args,true);
+    LOG_INFO("[MaterialGPU] reduction={} aggregate={} rawReadback=0 indirect=true",reduction,aggregate);
+}
+
+void executeStream(List* cmd,Ring& target,U listUav,bool reset) {
+    auto bindArgs=[&](U a,U b,U c,U d){
+        U constants[]={a,b,c,d};
+        cmd->SetComputeRoot32BitConstants(0,4,constants,0);
+    };
+    auto sync=[&] {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        vgtrace::barriers(cmd,1,&b);
+    };
+    auto run=[&](ID3D12PipelineState* p,U count) {
+        cmd->SetPipelineState(p);
+        vgtrace::dispatch(cmd,count,1,1);
+        sync();
+    };
+    auto invoke=[&](U offset) {
+        cmd->ExecuteIndirect(stream.signature.Get(),1,stream.args.getNative(),offset,nullptr,0);
+    };
+    uploadFields(target);
+    barrier(cmd,table.getNative(),psRead,write);
+    {
+        rhi::GraphicsDetail time(cmd,"Material GPU planning");
+        sync();
+        if(reset) {
+            bindArgs(0,stream.state.index,tableWrite.index,0);
+            run(stream.clearMap,4096);
+            bindArgs(0,stream.state.index,stream.repairWrite.index,0);
+            run(stream.initStamp,2048);
+        }
+        bindArgs(listUav,stream.state.index,tableWrite.index,stream.jobWrite.index);
+        for(size_t i=reset?0:1;i<stream.stages.size();++i)
+            run(stream.stages[i].pipeline,stream.stages[i].groups);
+        bindArgs(0,stream.state.index,0,stream.argWrite.index);
+        run(stream.bakeArgs,1);
+    }
+    barrier(cmd,stream.args.getNative(),write,indirect);
+    barrier(cmd,stream.jobs.getNative(),write,csRead);
+    barrier(cmd,pool.getNative(),psRead,write);
+    barrier(cmd,heights.getNative(),psRead,write);
+    {
+        rhi::GraphicsDetail time(cmd,"Material decode");
+        bindArgs(stream.jobRead.index,target.fieldView.index,poolWrite.index,heightWrite.index);
+        cmd->SetPipelineState(bake);
+        invoke(0);
+    }
+    barrier(cmd,heights.getNative(),write,psRead);
+    barrier(cmd,stream.args.getNative(),indirect,write);
+    {
+        rhi::GraphicsDetail time(cmd,"Material index publication");
+        sync();
+        bindArgs(0,stream.state.index,tableWrite.index,0);
+        run(stream.clearMap,4096);
+        run(stream.publish,(atlas.decoded.capacity()+255)/256);
+        barrier(cmd,table.getNative(),write,psRead);
+    }
+    {
+        rhi::GraphicsDetail time(cmd,"Geology gradients and AO");
+        bindArgs(stream.jobRead.index,stream.state.index,stream.repairWrite.index,stream.argWrite.index);
+        if(stream.audit) run(stream.audit,(atlas.decoded.capacity()+255)/256);
+        run(stream.repair,target.row.budget);
+        run(stream.detailArgs,1);
+        barrier(cmd,stream.args.getNative(),write,indirect);
+        barrier(cmd,stream.repairs.getNative(),write,csRead);
+        cmd->SetPipelineState(detail);
+        for(U offset=0,i=0;offset<atlas.decoded.capacity();offset+=65535,++i) {
+            bindArgs(stream.repairRead.index,0,poolWrite.index,offset);
+            invoke(16*i);
+        }
+        barrier(cmd,pool.getNative(),write,psRead);
+        barrier(cmd,stream.args.getNative(),indirect,write);
+        barrier(cmd,stream.jobs.getNative(),csRead,write);
+        barrier(cmd,stream.repairs.getNative(),csRead,write);
+    }
+}
+#else
+static constexpr bool gpuDriven=false;
+static constexpr U reduction=1;
+#endif

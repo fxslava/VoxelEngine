@@ -1,7 +1,5 @@
 """Matched schedulers. Only invoke from the assigned slot's benchmark block."""
 import argparse
-
-
 import json
 import os
 from pathlib import Path
@@ -83,7 +81,7 @@ def launch(base,root,name,policy,budget,visual):
             os.environ.pop(key)
     configure(HERE.parent/'uhd630',512,1,budget)
     os.environ.update(ISOLITH_VSYNC='0',ISOLITH_GEO_SCHEDULER=str(POLICIES.index(policy)),
-                      ISOLITH_GEO_DISTANCE='1')
+                      ISOLITH_GEO_CHAINS='1',ISOLITH_GEO_DISTANCE='1')
     if visual:
         os.environ.update(ISOLITH_TURN_TEST='1',ISOLITH_GEO_HEATMAP=','.join(map(str,FRAMES)))
     if not (folder/'run.json').exists():

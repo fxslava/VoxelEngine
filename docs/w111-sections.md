@@ -1,5 +1,7 @@
 # Interactive sections and spherical strokes
 
+> For current panel names, controls and docking, see [Wave 11.2 workspace](w112-workspace.md). The instructions below document the earlier version.
+
 ## Inspect a cut
 
 Use **Window → Voxel Masks → Cross-section**. The first activation chooses the axis closest to the viewing direction. An explicit X, Y or Z choice overrides that automatic orientation. The plane starts at the camera focus, clamped to 2–24 metres. Positive retains coordinates greater than or equal to the offset. Negative retains the opposite half. Recenter to camera places the section again and retains the far half.

@@ -45,6 +45,7 @@ def release_files():
             sources[key] = RUNTIME / key
             check(sha(file) == sha(sources[key]), f'Stale runtime shader {key}')
     sources['JoltPhysics-LICENSE.txt'] = repo / 'tools/JoltPhysics-LICENSE.txt'
+    sources['docs/w111-section-streaming.md'] = repo / 'docs/w111-section-streaming.md'
     for doc in (repo / 'docs').glob('w112*.md'):
         sources['docs/' + doc.name] = doc
     return sources
@@ -148,6 +149,7 @@ Alternatively, extract either ZIP to a writable folder and run the matching laun
 Each edition includes its own editor, shaders, data and documentation. Save As creates
 a standalone copy. Keep the saved scene, layers and sidecars together. The original
 archives stay intact. Preferences and recovery data remain beside each extracted editor.
+Open docs/w112-workspace.md inside either edition for controls.
 Release build details and file checksums are in Reports.
 """, encoding='utf8')
 

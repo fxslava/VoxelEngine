@@ -1,5 +1,7 @@
 # Wave 11 • Editable volumetric fields
 
+> For current panel names, controls and docking, see [Wave 11.2 workspace](w112-workspace.md). The instructions below document the earlier version.
+
 ## Try the Mountain study
 
 From a resolved DX12 development checkout, launch `tools/LaunchMountainFields.cmd` inside the slot benchmark lock. This opens a private Mountain session and replays four manually placed brush paths. The original source assets remain unchanged. The editor marks the new fields dirty. Use Save As to keep a standalone scene.

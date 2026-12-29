@@ -1,8 +1,8 @@
 """Read one fixed-camera Wave 12 PageID run. Requires Pillow and NumPy.
 
 Example: python tools/w12_footprint.py reports/indirection/Close
-The six captures are separate frames. Cross-frame differences describe the
-captured state, not per-pixel instrumentation of a simultaneous resolve.
+The six captures are separate frames. Compare paired LODs from both density
+channels in a single frame, which avoids false differences from camera jitter.
 """
 import argparse
 import json
@@ -73,22 +73,24 @@ def analyze(images):
     density = raw['density']
     # Blue marks resident pixels independently of the resolved LOD frame.
     resident = density[:, :, 2] > 127
-    req = np.exp2(density[:, :, 1][visible] * (16. / 255) - 8)
+    # A saturated low green channel with no resident blue is identical to sky.
+    density_visible = resident | (density[:, :, 1] > 0)
+    req = np.exp2(density[:, :, 1][density_visible] * (16. / 255) - 8)
     res = np.exp2(density[:, :, 0][resident] * (16. / 255) - 8)
-    paired = valid & visible
-    delta = resolved[paired] - requested[paired]
+    # log2(requested tpp / resolved tpp) = resolved LOD - requested LOD.
+    delta = (density[:, :, 1][resident].astype(float) - density[:, :, 0][resident]) * (16. / 255)
     return dict(
         terrainPixels=int(visible.sum()), resolvedPixels=int(valid.sum()),
         densityResidentPixels=int(resident.sum()),
         requestedLod=percentiles(requested[visible]), resolvedLod=percentiles(resolved[valid]),
-        pairedLodDelta=percentiles(delta), pairedCoarserPercent=percent(delta > .05),
+        pairedLodDelta=percentiles(delta), pairedCoarserPercent=percent(delta > 0),
         requestedTexelsPerPixel=percentiles(req), resolvedTexelsPerPixel=percentiles(res),
         resolvedBelowHalfTexelPercent=percent(res < .5),
         chunks=states(raw['chunks'], ['missingChunk', 'missingPage', 'complete']),
         parent=states(raw['parent'], ['uncovered', 'fallback', 'exact']),
         notes=['Signed continuous LOD, quantization step 12/255.',
                'Major-axis texels per pixel, log2 quantization step 16/255, range 1/256 to 256.',
-               'Cross-frame comparisons assume a fixed camera. Density and LOD exclude unresolved samples from resolved statistics.',
+               'Paired LOD delta is decoded from the same density frame to avoid inter-frame jitter. Black (unresolved at the lower density limit) is indistinguishable from sky.',
                'Fallback includes any incomplete adjacent blend, including fine-only resolves.'])
 
 

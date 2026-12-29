@@ -1,0 +1,112 @@
+#pragma once
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace core::fields {
+using Id = uint64_t;
+using Point = std::array<float,3>;
+using Value = std::array<float,4>; // linear [0,1], including colors
+enum class Format : uint32_t { R8, R16, RGBA8, BC1, BC4, BC5, BC7 };
+enum class Role : uint32_t { Scalar, Pair, Color, Weights, Vegetation, Colormap };
+enum class Filter : uint32_t { Nearest, Linear };
+struct Desc {
+    Id id=0;
+    std::string name, description;
+    Format format=Format::R16;
+    Role role=Role::Scalar;
+    Filter filter=Filter::Linear;
+    Point origin{};
+    float resolution=.25f;
+    uint32_t lod=0;
+    Value fallback{};
+    uint32_t ramPages=4096, gpuPages=8192, diskPages=65536;
+    bool visible=true, locked=false, srgb=false;
+    float pitch() const { return resolution*float(1u<<lod); }
+};
+inline int channels(Role role) {
+    return role==Role::Scalar || role==Role::Vegetation ? 1 : role==Role::Pair ? 2 : 4;
+}
+struct Key {
+    int32_t x=0,y=0,z=0;
+    bool operator==(const Key& k) const {return x==k.x && y==k.y && z==k.z;}
+    bool operator<(const Key& k) const {
+        return z!=k.z ? z<k.z : y!=k.y ? y<k.y : x<k.x;
+    }
+};
+using Page = std::array<Value,64>; // x + 4*z + 16*y. Centers at i+.5
+struct Write { Key key; Page data; };
+struct Entry { Key key; uint64_t revision; bool constant; Value value; };
+struct Stats {
+    uint64_t revision=0, ramBytes=0, diskBytes=0, evictions=0;
+    uint32_t pages=0, constants=0;
+};
+struct Change { Id id; Role role; uint64_t revision; Point lo,hi; }; // world bounds
+class Library {
+    struct Impl;
+    std::shared_ptr<Impl> impl;
+public:
+    Library();
+    std::vector<Desc> list() const;
+    Desc get(Id) const; // id 0 if absent
+    Id create(Desc);
+    Id duplicate(Id,const std::string& name);
+    bool remove(Id);
+    bool update(const Desc&,bool acceptLoss=false);
+    std::vector<Entry> directory(Id) const;
+    Stats stats(Id) const;
+    bool read(Id,Key,Page&) const; // missing -> fallback, true
+    Value sample(Id,Point world) const;
+    bool apply(Id,const std::vector<Write>&); // atomic, revisioned
+    std::vector<Change> changes(uint64_t& cursor) const;
+    bool save(const std::filesystem::path&) const;
+    bool load(const std::filesystem::path&);
+    std::string error() const;
+};
+// Shared editor/render thread state. Scene replacement resets the active library.
+Library& library();
+enum class Display { Off, Gray, RGB, Red, Green, Blue, Alpha };
+struct Overlay {
+    Id selected=0;
+    Display display=Display::Off;
+    float opacity=.8f;
+    bool isolate=true, section=false;
+    int axis=2;
+    float plane=0; // world coordinate
+};
+Overlay& overlay();
+struct Residency {
+    uint64_t gpuBytes=0, uploads=0, evictions=0;
+    uint32_t resident=0, pending=0;
+};
+Residency residency(Id);
+enum class Op { Replace, Erase, Add, Subtract, Smooth, Fill };
+enum class Mode { Surface, Volume, Section };
+struct Brush {
+    Op op=Op::Replace;
+    Mode mode=Mode::Surface;
+    float radius=1, strength=1, falloff=.5f, spacing=.25f;
+    uint32_t mask=15;
+    Value value{1,1,1,1};
+};
+// Begin once per gesture. move interpolates at spacing*radius. gap suspends interpolation.
+class Painter {
+    struct Impl;
+    std::shared_ptr<Impl> impl;
+public:
+    explicit Painter(Library&);
+    bool begin(Id,const Brush&);
+    bool move(Point center,Point normal={0,1,0});
+    void gap();
+    bool end(bool cancel=false);
+    bool undo();
+    bool redo();
+    bool active() const;
+    void clear();
+};
+Painter& painter();
+bool mountainDemo(Point surface);
+}

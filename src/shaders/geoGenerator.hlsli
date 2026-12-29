@@ -39,21 +39,27 @@ float3 geoRandom(uint h) {
     return float3(uint3(h,h>>10,h>>20)&1023u)*(1./1024.);
 }
 float geoUnit(uint h) { return float(h>>8)*(1./16777216.); }
+// APPROXIMATE. The final XOR only changes the low 16 bits. Use the
+// unsigned product directly as a fixed-point noise value, retaining
+// the high bits and all signed lattice keys. Never use for site IDs.
+float4 geoNoiseCorners(uint4 v) {
+    v^=v>>16;
+    v*=0x7feb352du;
+    v^=v>>15;
+    v*=0x846ca68bu;
+    return float4(v)*(1./4294967296.);
+}
 float geoNoise(float3 q,uint stream) {
     int3 i=int3(floor(q));
     float3 f=frac(q);
     float3 s=f*f*(3.-2.*f);
     // Six signed axis keys and four shared XY combinations give all
-    // eight corner hashes. Preserve the avalanche and interpolation order.
+    // eight corner hashes. Preserve the interpolation order.
     uint3 lo=geoAxisKeys(i,0),hi=geoAxisKeys(i,1);
     uint4 xy=uint4(lo.x,hi.x,lo.x,hi.x)^uint4(lo.yy,hi.yy);
     uint4 bottom=xy^(lo.z^stream),top=xy^(hi.z^stream);
-    float4 a=float4(
-        geoUnit(geoAvalanche(bottom.x)),geoUnit(geoAvalanche(bottom.y)),
-        geoUnit(geoAvalanche(bottom.z)),geoUnit(geoAvalanche(bottom.w)));
-    float4 b=float4(
-        geoUnit(geoAvalanche(top.x)),geoUnit(geoAvalanche(top.y)),
-        geoUnit(geoAvalanche(top.z)),geoUnit(geoAvalanche(top.w)));
+    float4 a=geoNoiseCorners(bottom);
+    float4 b=geoNoiseCorners(top);
     a=lerp(a,b,s.z);
     float2 c=lerp(a.xy,a.zw,s.y);
     return lerp(c.x,c.y,s.x);
@@ -125,33 +131,39 @@ void geoConsider(inout GeoPair pair,GeoSite c) {
     pair.a.score=min(pair.a.score,c.score);
 }
 
-// APPROXIMATE P8. The central eight sites form two planes. Keep
-// opposite face guards for slab bias and dense boundary contacts.
-// Share the test code across both planes to limit live candidates.
+// APPROXIMATE P12. A site entering/leaving the eight surrounding
+// centers must not win solely because the stencil changed. Raise the
+// scores over the last 1/12 of the support. At the endpoint the slab
+// lower bound is 6.25*.79^2 - 6 + 5 = 2.90, beyond even the largest
+// dense center score plus the fissure and third-face support (2.20).
+float3 geoBorder(float3 local) {
+    float3 f=saturate(1.-12.*abs(local));
+    return f*f;
+}
 int3 geoOctant(float3 p) {
     return int3(p.x<0.?-1:1,p.y<0.?-1:1,p.z<0.?-1:1);
 }
 int3 geoCorner(int i) {
     return int3(i&1,(i>>1)&1,(i>>2)&1);
 }
-void geoTrial(inout GeoPair pair,int3 origin,int3 offset,float3 local,uint seed,bool slab) {
-    GeoSite c;
-    c.key=geoOffsetKey(origin,offset,seed);
-    c.d=(float3(offset)-local+(geoRandom(c.key)-.5)*(slab?.42:.24))*(slab?2.5:1.);
-    c.score=dot(c.d,c.d);
-    if(slab) c.score-=6.*pow(geoUnit(geoAvalanche(c.key^0x79aaf893u)),23./15.625);
-    geoConsider(pair,c);
-}
 void geoBlocks(inout GeoPair pair,float3 q,uint seed,bool slab) {
-    float3 grid=q/(slab?2.5:1.);
+    float stride=slab?2.5:1.;
+    float3 grid=q/stride;
     int3 origin=int3(floor(grid));
     float3 local=frac(grid)-.5;
     int3 side=geoOctant(local);
+    float3 penalty=5.*geoBorder(local);
     [loop] for(int z=0;z<2;++z)
-    [unroll] for(int j=0;j<4;++j)
-        geoTrial(pair,origin,side*int3(j&1,j>>1,z),local,seed,slab);
-    [unroll] for(int k=0;k<3;++k)
-        geoTrial(pair,origin,-side*int3(k==0,k==1,k==2),local,seed,slab);
+    [unroll] for(int j=0;j<4;++j) {
+        int3 corner=int3(j&1,j>>1,z);
+        int3 offset=side*corner;
+        GeoSite c;
+        c.key=geoOffsetKey(origin,offset,seed);
+        c.d=(float3(offset)-local+(geoRandom(c.key)-.5)*(slab?.42:.24))*stride;
+        c.score=dot(c.d,c.d)+dot(float3(corner),penalty);
+        if(slab) c.score-=6.*pow(geoUnit(geoAvalanche(c.key^0x79aaf893u)),23./15.625);
+        geoConsider(pair,c);
+    }
 }
 float geoBlockHeight(GeoSite c,float3 warp,uint octaves) {
     float3 local=(warp-c.d)*.1;
@@ -293,11 +305,13 @@ GeoSite geoNearest(float3 q,uint stream,out int3 owner) {
     hit.d=0.;
     owner=base;
     int3 side=geoOctant(local);
+    float3 penalty=2.*geoBorder(local);
     [unroll] for(int i=0;i<8;++i) {
-        int3 offset=side*geoCorner(i);
+        int3 corner=geoCorner(i);
+        int3 offset=side*corner;
         uint key=geoOffsetKey(base,offset,stream);
         float3 delta=float3(offset)-local+.43*(geoRandom(key)-.5);
-        float score=dot(delta,delta);
+        float score=dot(delta,delta)+dot(float3(corner),penalty);
         bool best=score<hit.score;
         hit.key=best?key:hit.key;
         hit.d=best?delta:hit.d;
@@ -336,21 +350,14 @@ GeoObject geoStone(float3 p,uint stream,uint band,float rate,float rounded,float
     result.anchor=mul(geoRotate((float3(owner)+.5+jitter-float3(15.17,7.53,29.89))*(128./rate),axis*float2(1.,-1.)),geoFrame);
     if(dice.x<gaps) return result;
     float3 r=-site.d;
-    // APPROXIMATE P8. After the eight-site owner search, compute
-    // six exact axial clipping planes. Approximate the three oblique
-    // edges and corner by averaging the facing plane ratios. This is
-    // their true ratio in a regular lattice, approximate under jitter.
-    float3 face=0.;
-    [unroll] for(int axisID=0;axisID<3;++axisID) {
-        float nearestFace=0.;
-        [unroll] for(int side=-1;side<=1;side+=2) {
-            int3 offset=side*int3(axisID==0,axisID==1,axisID==2);
-            uint h=geoOffsetKey(owner,offset,stream);
-            float3 d=float3(offset)+.43*(geoRandom(h)-.5)-jitter;
-            nearestFace=max(nearestFace,2.*dot(d,r)/dot(d,d));
-        }
-        face[axisID]=nearestFace;
-    }
+    // Use each axial neighbor's expected center. Keep the actual
+    // jitter of the winning stone. The mean extra squared distance
+    // from neighbor jitter is 3*(.43^2/12) = .046225.
+    float common=1.046225+dot(jitter,jitter);
+    float projection=dot(jitter,r);
+    float3 pos=(r-projection)/(common-2.*jitter);
+    float3 neg=(-r-projection)/(common+2.*jitter);
+    float3 face=2.*max(0.,max(pos,neg));
     float peak=max(face.x,max(face.y,face.z));
     float3 edge=.5*(face+face.yzx);
     float corner=(face.x+face.y+face.z)/3.;

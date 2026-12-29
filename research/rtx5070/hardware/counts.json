@@ -1,0 +1,64 @@
+{
+  "hashes": {
+    "mean": 480.9310607910156,
+    "min": 242,
+    "max": 891,
+    "sum": 63036596
+  },
+  "noise": {
+    "mean": 20.174789428710938,
+    "min": 9,
+    "max": 39,
+    "sum": 2644350
+  },
+  "octaves": {
+    "mean": 48.5650634765625,
+    "min": 40,
+    "max": 80,
+    "sum": 6365520
+  },
+  "visits": {
+    "mean": 246.091552734375,
+    "min": 108,
+    "max": 513,
+    "sum": 32255712
+  },
+  "stoneBands": {
+    "mean": 2.6184234619140625,
+    "min": 0,
+    "max": 7,
+    "sum": 343202
+  },
+  "waveWidth": {
+    "mean": 32.0,
+    "min": 32,
+    "max": 32,
+    "sum": 4194304
+  },
+  "directoryReads": {
+    "mean": 6.89788818359375,
+    "min": 2,
+    "max": 18,
+    "sum": 904120
+  },
+  "fieldWords": {
+    "mean": 13.71484375,
+    "min": 8,
+    "max": 16,
+    "sum": 1797632
+  },
+  "samples": 131072,
+  "activeStoneLanes": 343202,
+  "stoneWaves": 12147,
+  "stoneLaneFraction": 0.8829392030954145,
+  "fieldPayloadBytes": 21656448,
+  "overlap": 7478906,
+  "planes": 8121330,
+  "sameWarpCoordinates": 4194304,
+  "reuseFraction": 0.9208967004172962,
+  "sha256": {
+    "Counts": "9f78a7ac812cc73f45a3b598f22adea0677f6d4038e7432b45689f2430c1ace2",
+    "Reuse": "ef0a5e9f70c99eedd5b2f74535d2ac56c7ccc43e1a7e8db98f3330b16ffee4cc",
+    "Wave": "457911434acaf9215fcbff80d59cf4faf0cf0ce836461d43b0cd311985097bd9"
+  }
+}

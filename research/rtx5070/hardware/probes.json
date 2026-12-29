@@ -1,0 +1,200 @@
+{
+  "probes": {
+    "hot": {
+      "us": {
+        "p10": 209.504,
+        "median": 209.696,
+        "p90": 209.792
+      },
+      "rate": 1280.1171982298185,
+      "unit": "GB/s",
+      "dxil_ops": 14,
+      "blocks": 1,
+      "live_peak": 6,
+      "branches": 0,
+      "selects": 0,
+      "fp16": 0,
+      "fp32": 0,
+      "vector_fp": 0,
+      "conversions": 0,
+      "reads": 1,
+      "writes": 1
+    },
+    "stream": {
+      "us": {
+        "p10": 394.496,
+        "median": 399.26399999999995,
+        "p90": 401.85600000000005
+      },
+      "rate": 672.3257193235554,
+      "unit": "GB/s",
+      "dxil_ops": 14,
+      "blocks": 1,
+      "live_peak": 6,
+      "branches": 0,
+      "selects": 0,
+      "fp16": 0,
+      "fp32": 0,
+      "vector_fp": 0,
+      "conversions": 0,
+      "reads": 1,
+      "writes": 1
+    },
+    "fp32_vector": {
+      "us": {
+        "p10": 136.352,
+        "median": 136.95999999999998,
+        "p90": 139.456
+      },
+      "rate": 31.35928224299066,
+      "unit": "TFLOP/s",
+      "dxil_ops": 55,
+      "blocks": 3,
+      "live_peak": 8,
+      "branches": 1,
+      "selects": 0,
+      "fp16": 0,
+      "fp32": 32,
+      "vector_fp": 0,
+      "conversions": 0,
+      "reads": 1,
+      "writes": 1
+    },
+    "fp32_scalar": {
+      "us": {
+        "p10": 136.38400000000001,
+        "median": 136.99200000000002,
+        "p90": 139.84
+      },
+      "rate": 31.35195701938799,
+      "unit": "TFLOP/s",
+      "dxil_ops": 55,
+      "blocks": 3,
+      "live_peak": 8,
+      "branches": 1,
+      "selects": 0,
+      "fp16": 0,
+      "fp32": 32,
+      "vector_fp": 0,
+      "conversions": 0,
+      "reads": 1,
+      "writes": 1,
+      "sameBodyAsVector": false,
+      "sameSumAsVector": true
+    },
+    "fp16_vector": {
+      "us": {
+        "p10": 244.704,
+        "median": 245.85600000000002,
+        "p90": 247.23200000000003
+      },
+      "rate": 17.469442665625404,
+      "unit": "TFLOP/s",
+      "dxil_ops": 63,
+      "blocks": 3,
+      "live_peak": 8,
+      "branches": 1,
+      "selects": 0,
+      "fp16": 32,
+      "fp32": 0,
+      "vector_fp": 0,
+      "conversions": 8,
+      "reads": 1,
+      "writes": 1
+    },
+    "fp16_scalar": {
+      "us": {
+        "p10": 244.64000000000001,
+        "median": 245.792,
+        "p90": 245.88799999999998
+      },
+      "rate": 17.473991407368832,
+      "unit": "TFLOP/s",
+      "dxil_ops": 63,
+      "blocks": 3,
+      "live_peak": 8,
+      "branches": 1,
+      "selects": 0,
+      "fp16": 32,
+      "fp32": 0,
+      "vector_fp": 0,
+      "conversions": 8,
+      "reads": 1,
+      "writes": 1,
+      "sameBodyAsVector": false,
+      "sameSumAsVector": true
+    },
+    "wave_split": {
+      "us": {
+        "p10": 138.432,
+        "median": 138.976,
+        "p90": 140.32000000000002
+      },
+      "rate": 30.904381303246602,
+      "unit": "TFLOP/s",
+      "dxil_ops": 105,
+      "blocks": 8,
+      "live_peak": 8,
+      "branches": 3,
+      "selects": 0,
+      "fp16": 0,
+      "fp32": 64,
+      "vector_fp": 0,
+      "conversions": 0,
+      "reads": 1,
+      "writes": 1
+    },
+    "lane_split": {
+      "us": {
+        "p10": 272.192,
+        "median": 273.472,
+        "p90": 273.59999999999997
+      },
+      "rate": 15.705327404633747,
+      "unit": "TFLOP/s",
+      "dxil_ops": 105,
+      "blocks": 8,
+      "live_peak": 8,
+      "branches": 3,
+      "selects": 0,
+      "fp16": 0,
+      "fp32": 64,
+      "vector_fp": 0,
+      "conversions": 0,
+      "reads": 1,
+      "writes": 1
+    }
+  },
+  "pairedTimeRatios": {
+    "hot/stream": {
+      "p10": 0.5194711538461538,
+      "median": 0.5250140078443929,
+      "p90": 0.5313919532770928
+    },
+    "wave_split/lane_split": {
+      "p10": 0.5079569389187923,
+      "median": 0.5085223933231456,
+      "p90": 0.5132774283717679
+    },
+    "fp32_scalar/fp16_scalar": {
+      "p10": 0.5569587293321183,
+      "median": 0.5576822916666667,
+      "p90": 0.5689363364145293
+    },
+    "fp32_vector/fp16_vector": {
+      "p10": 0.5542324618172405,
+      "median": 0.5571465764123925,
+      "p90": 0.5695148914033034
+    },
+    "fp32_scalar/fp32_vector": {
+      "p10": 0.9786452353616536,
+      "median": 1.0,
+      "p90": 1.0207895351553373
+    },
+    "fp16_scalar/fp16_vector": {
+      "p10": 0.994177772027429,
+      "median": 0.9997384253204291,
+      "p90": 1.0001307702366942
+    }
+  }
+}

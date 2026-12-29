@@ -1,5 +1,6 @@
 #include "renderer/passes/indirectVoxelPass.h"
 #include "renderer/passes/rasterLodTrace.h"
+#include "renderer/terrainDiagnostics.h"
 #include "renderer/vertex.h"
 #include "iRenderPipeline.h"
 #include "core/renderContracts.h"
@@ -60,7 +61,12 @@ namespace renderer {
 #endif
         lighting->initialize(device, pManager, meshInputLayout, globalRS, vertexDefines);
         std::vector<rhi::ShaderMacro> meshDefines;
-        if (rasterLodPath()) meshDefines.push_back({L"ISOLITH_RASTER_LOD", L"1"});
+        if (rasterLodPath() || traceTerrainOwners()) meshDefines.push_back({L"ISOLITH_RASTER_LOD", L"1"});
+#ifdef VOXEL_DX12_ONLY
+        if(traceTerrainOwners())
+            meshDefines.push_back({L"ISOLITH_GEO_OWNERS",L"1"});
+        if(traceTerrainDepth()) meshDefines.push_back({L"ISOLITH_GEO_DEPTH",L"1"});
+#endif
 
         shellMeshPSO = pManager->getGraphicsPSO("VoxelShellMeshPSO",
             { shaderPath, L"VSMainMesh", L"vs_6_2", vertexDefines },
@@ -199,6 +205,7 @@ namespace renderer {
             rgResourceHandle meshChunkCmds[compute::svo::SVO_MAX_LODS];
             rgResourceHandle tileArgs;
             rgResourceHandle tileInstances;
+            rgResourceHandle ownerDepth;
 
             rgResourceHandle albedo;
             rgResourceHandle normal;
@@ -214,6 +221,10 @@ namespace renderer {
                 auto* args = voxelManager->commands;
                 data.meshChunkCmds[0] = builder.importResource("MeshCommands", args, args->getState());
                 builder.readIndirect(data.meshChunkCmds[0]);
+                if(traceTerrainDepth()) {
+                    data.ownerDepth=builder.getBuffer("TraceOwnerDepth");
+                    builder.writeCompute(data.ownerDepth);
+                }
 #else
                 rhi::gpuBuffer* tileArgsBuf = voxelManager->getDxTileArgs();
                 rhi::gpuBuffer* tileInstBuf = voxelManager->getDxTileInstance();
@@ -255,7 +266,7 @@ namespace renderer {
 
                 DirectX::XMFLOAT2 jitter = { 0.0f, 0.0f };
                 if (g_taaEnabled.asBool()) {
-                    jitter = core::getJitter(ctx.absoluteFrameCount, ctx.renderWidth, ctx.renderHeight);
+                    jitter = terrainJitter(ctx.absoluteFrameCount, ctx.renderWidth, ctx.renderHeight);
                 }
 
                 DirectX::XMMATRIX jitteredProj = ctx.projMatrix;
@@ -361,8 +372,18 @@ namespace renderer {
                 // for opaque camera draws. Preserve cut selection and per-range order.
                 static const bool nearFirst=core::renderingOption("ISOLITH_NEAR_FIRST", ctx.device->integratedProfile())!=0;
                 const auto& ranges=voxelManager->ranges;
+                // Owner tracing splits existing ranges. Reverse whole LOD
+                // ranges only, preserving equal-depth arbitration within each.
+                size_t groupEnd=ranges.size(),groupBegin=groupEnd,ordinal=groupEnd;
                 for (size_t r=0; r<ranges.size(); ++r) {
-                    const auto& range=ranges[nearFirst ? ranges.size()-1-r : r];
+                    if(nearFirst && ordinal==groupEnd) {
+                        groupEnd=groupBegin;
+                        groupBegin=groupEnd-1;
+                        while(groupBegin && ranges[groupBegin-1].lod==ranges[groupEnd-1].lod)
+                            --groupBegin;
+                        ordinal=groupBegin;
+                    }
+                    const auto& range=ranges[nearFirst ? ordinal++ : r];
                     const uint32_t lod = range.lod;
                     if (!voxelManager->drawsLod(lod)) continue;
                     const float step = config.getVoxelSizeX() * (1u << lod);
@@ -395,6 +416,11 @@ namespace renderer {
 
 #ifdef VOXEL_DX12_ONLY
                     PushConstants constants = {};
+                    constants.chunkId=range.traceOwner;
+                    if(data.ownerDepth.isValid()) {
+                        constants.vbIdx=ctx.renderWidth;
+                        constants.materialId=rgCtx.getUavIndex(data.ownerDepth);
+                    }
                     constants.extraData = packVoxelMeshDebug(
                         static_cast<VoxelMeshDebugMode>(voxelManager->meshDebugMode()), lod, 0);
                     cmdList.pushGraphicsConstants(constants);

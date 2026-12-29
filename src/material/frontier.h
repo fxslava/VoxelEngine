@@ -19,6 +19,7 @@ struct MaterialCamera {
     bool remember=false, recall=false;
     U frame=0, feedbackFrame=0;
     bool continuous=false, retain=false;
+    U scheduler=0; // 0 production, 1 proximity, 2 hybrid
 };
 // The GPU stores level codes as lod+4. The editor halves step for each
 // refinement. Extend the coarse end equally so Vista and fallback retain
@@ -73,7 +74,7 @@ class MaterialFrontier {
         while (slots[i] && !(entries[slots[i]-1].key==key)) i=(i+1)&mask;
         return i;
     }
-    void note(Key key,float distance,bool root,bool direct) {
+    U note(Key key,float distance,bool root,bool direct) {
         if ((entries.size()+1)*2>slots.size()) {
             slots.assign(slots.size()*2,0u);
             for (U j=0;j<entries.size();++j) slots[bucket(entries[j].key)]=j+1;
@@ -87,6 +88,7 @@ class MaterialFrontier {
             entries.push_back({key,distance,root,direct});
             i=U(entries.size());
         }
+        return i-1;
     }
 
     void bootstrap(const MaterialCamera& eye,const Settings& s) {
@@ -159,9 +161,15 @@ class MaterialFrontier {
         dst.direction=eye.direction;
         dst.stamp=epoch;
     }
+    std::vector<unsigned char> chainState;
+    template<class Cache>
+    void pyramids(const Settings&, const MaterialCamera&, Cache&, uint64_t, U, std::vector<Key>&);
 public:
+    U completeChains=0, readyChains=0;
+    template<class Cache>
+    void measureChains(const std::vector<Key>&, const Settings&, const Cache&, const std::vector<Job>&);
     size_t metadataBytes()const {
-        size_t bytes=slots.capacity()*sizeof(U)+(entries.capacity()+deferred.capacity())*sizeof(Request);
+        size_t bytes=chainState.capacity()+slots.capacity()*sizeof(U)+(entries.capacity()+deferred.capacity())*sizeof(Request);
         for (const auto& h:history) bytes+=h.keys.capacity()*sizeof(Key);
         return bytes;
     }
@@ -174,6 +182,7 @@ public:
     void plan(const std::vector<Key>& input,const Settings& s,const MaterialCamera& eye,
               Cache& cache,uint64_t epoch,U limit,std::vector<Key>& need) {
         exact=exactHits=roots=unfunded=direct=retained=maxLatency=0;
+        completeChains=readyChains=0;
         latencySum=0;
         entries.clear();
         if (slots.empty()) slots.resize(1024);
@@ -205,6 +214,10 @@ public:
                 deferred[waiting++]=r;
         }
         deferred.resize(waiting);
+        if (s.geology && eye.scheduler) {
+            pyramids(s,eye,cache,epoch,limit,need);
+            return;
+        }
 
         // Fund a deterministic partition BEFORE pinning hits. Pinning the
         // previous screen's entire budget can otherwise permanently block
@@ -297,3 +310,5 @@ public:
     U misses() const { return U(entries.size())+unfunded; }
 };
 } // namespace wave6
+
+#include "material/pyramid.inl"

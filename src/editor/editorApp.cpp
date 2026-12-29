@@ -1,4 +1,5 @@
 #include "editor/headlessRoute.h"
+#include "editor/qualificationFlight.h"
 #include "editor/editorApp.h"
 #include "editor/brushValidation.h"
 #include "editor/input/shortcutReplay.h"
@@ -76,6 +77,66 @@ namespace {
 }
 
 namespace editor {
+    // The visual player bypasses the docking workspace. Reuse the normal scene
+    // texture, the two-frame timing ring and a small sample of terrain pixels.
+    static void drawFlightPlayer(ImTextureID image,const char* title,HWND hwnd) {
+        using namespace wave6::readout;
+        auto& io=ImGui::GetIO();
+        io.MouseDrawCursor=false;
+        ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+        auto* draw=ImGui::GetForegroundDrawList();
+        const auto size=io.DisplaySize;
+        if(image) draw->AddImage(image,{0,0},size);
+        const auto white=IM_COL32(244,248,251,255),mint=IM_COL32(101,242,196,255);
+        auto text=[&](float x,float y,float px,ImU32 color,const char* value){
+            draw->AddText(ImGui::GetFont(),px,{x,y},color,value);
+        };
+        static bool started=false,stopped=false;
+        if(elapsed<0) {
+            draw->AddRectFilled({0,0},size,IM_COL32(5,15,21,164));
+            float x=size.x*.12f,y=size.y*.41f;
+            text(x,y,24,mint,"ISOLITH    /    MOUNTAIN    /    1080p");
+            text(x,y+40,48,white,title);
+            text(x,y+110,22,white,"512 MiB    /    600 us    /    8x feedback    /    0.5 texel per pixel");
+            return;
+        }
+        if(!started) {
+            started=true;
+            SetForegroundWindow(hwnd);
+            LOG_INFO("[Visual] Flight {} | foreground={} | scene={} | samples={}",title,
+                     GetForegroundWindow()==hwnd,image!=0,validPercent.load()>=0);
+        }
+        if(elapsed>=15 && !stopped) {
+            stopped=true;
+            LOG_INFO("[Visual] Recovery {} | foreground={} | samples={}",title,
+                     GetForegroundWindow()==hwnd,validPercent.load()>=0);
+        }
+        static double period=0,gen=0,coverage=0,peak=0;
+        static unsigned frames=0,n=0;
+        static char status[180]="Live sampling";
+        static double prior=elapsed;
+        const double dt=elapsed-prior;
+        prior=elapsed;
+        if(dt<=0)return;
+        period+=dt;
+        gen+=generationUs.load();
+        peak=std::max(peak,dt);
+        ++frames;
+        float valid=validPercent.load();
+        if(valid>=0) { coverage+=valid; ++n; }
+        if(period>=.16) {
+            std::snprintf(status,sizeof(status),"%.0f FPS    %.2f ms    peak %.2f ms    valid ~%.3f%%    generation %.0f us",
+                          frames/period,1000*period/frames,1000*peak,n?coverage/n:0.,gen/frames);
+            period=gen=coverage=peak=0;
+            frames=n=0;
+        }
+        draw->AddRectFilled({20,20},{806,100},IM_COL32(5,14,21,211),8);
+        text(36,31,23,mint,title);
+        text(36,64,20,white,status);
+        text(651,34,17,white,elapsed>=15?"RECOVERY":elapsed>=13.5?"BRAKING":elapsed<1.5?"ACCELERATION":"FLIGHT");
+        draw->AddRectFilled({28,96},{28+770*float(std::min(1.,elapsed/17.5)),99},mint);
+    }
+
     EditorApp::EditorApp() : mainWindow(std::getenv("ISOLITH_COMPACT_WINDOW") ? 1280 : 1600,
                                        std::getenv("ISOLITH_COMPACT_WINDOW") ? 720 : 900) {}
 
@@ -120,6 +181,19 @@ namespace editor {
             return false;
         }
 
+        if (const char* title=wave6::readout::label()) {
+            const auto hwnd=mainWindow.getHandle();
+            SetWindowTextA(hwnd,title);
+            MONITORINFO m{sizeof(MONITORINFO)};
+            GetMonitorInfo(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&m);
+            const int w=m.rcMonitor.right-m.rcMonitor.left,h=m.rcMonitor.bottom-m.rcMonitor.top;
+            const int width=std::min(w,h*16/9),height=width*9/16;
+            SetWindowLongPtr(hwnd,GWL_STYLE,WS_POPUP|WS_VISIBLE);
+            SetWindowPos(hwnd,HWND_TOPMOST,m.rcMonitor.left+(w-width)/2,m.rcMonitor.top+(h-height)/2,
+                         width,height,SWP_FRAMECHANGED|SWP_SHOWWINDOW);
+            SetForegroundWindow(hwnd);
+            LOG_INFO("[Visual] {} | borderless {}x{} | 1920x1080 scene | no captures",title,width,height);
+        }
         mainWindow.setCloseOnEscape(false);
 #ifdef ENGINE_EDITOR
         mainWindow.setEditorHandlesKeys();
@@ -130,6 +204,12 @@ namespace editor {
 
         settings.width        = mainWindow.getWidth();
         settings.height       = mainWindow.getHeight();
+        if(wave6::readout::label()) {
+            RECT client{};
+            GetClientRect(mainWindow.getHandle(),&client);
+            settings.width=client.right;
+            settings.height=client.bottom;
+        }
 
         settings.renderWidth  = 1280;
         settings.renderHeight = 720;
@@ -429,7 +509,15 @@ namespace editor {
 #else
         voxelWorld.attach(context, scene.registry());
         renderer.initializePipelines(renderer.getAssets(), context.voxelRenderer);
-        route::foundry(camera, 0);
+        const bool stockMountain = scene.registry().ctx().contains<material::MountainSample>() &&
+                                   wave6::settings.enabled && wave6::settings.geology;
+        if(stockMountain && !runOptions.headlessCameraSet && !runOptions.headless &&
+           runOptions.terrainScript.empty() && !runOptions.exerciseCamera &&
+           !runOptions.exerciseSculpt && !runOptions.exerciseShortcuts &&
+           !runOptions.exerciseSplines && !runOptions.exerciseSplineGizmos)
+            camera.setPose({0.f,69.94f,-30.f},0.f,.30f,6.f);
+        else
+            route::foundry(camera, 0);
         camera.setFlySpeed(42.0f);
 #endif
 
@@ -447,13 +535,24 @@ namespace editor {
             const auto v = std::strtol(text, &end, 10);
             return *end || v < 0 || v > limit ? -1 : int(v);
         };
-        const int preset = option("ISOLITH_PRESET", 9);
-        const int quality = option("ISOLITH_QUALITY", 3);
+        int preset = option("ISOLITH_PRESET", 9);
+        int quality = option("ISOLITH_QUALITY", 3);
         const int stage = option("ISOLITH_STAGE", 7);
         const int diagnostic = option("ISOLITH_DIAGNOSTIC", 8);
         const int view = option("ISOLITH_VIEW", 12);
-        const int mode = option("ISOLITH_CAMERA_LIGHT", 3);
+        int mode = option("ISOLITH_CAMERA_LIGHT", 3);
         const char* fixedEV = std::getenv("ISOLITH_EV");
+#ifdef VOXEL_DX12_ONLY
+        const bool savedLight = stockMountain && mode<0 && !runOptions.headless &&
+                                runOptions.terrainScript.empty() &&
+                                std::filesystem::is_regular_file(cameraLightProfile());
+        if(stockMountain) {
+            if(preset<0) preset=9;
+            if(quality<0) quality=2;
+            if(!fixedEV) fixedEV="0";
+            if(mode<0) mode=1;
+        }
+#endif
         const bool overrides = preset > 0 || quality >= 0 || stage >= 0 || diagnostic >= 0 ||
                                view >= 0 || mode >= 0 || fixedEV;
         if (!runOptions.headless && !overrides && runOptions.terrainScript.empty())
@@ -470,6 +569,9 @@ namespace editor {
             if (diagnostic >= 0) s.cine.diagnostic = diagnostic;
             if (view >= 0) s.view = view;
             if (mode >= 0) gCameraLight.mode = mode;
+#ifdef VOXEL_DX12_ONLY
+            if (savedLight) gCameraLight = loadCameraLight(cameraLightProfile());
+#endif
             if (fixedEV && *fixedEV) {
                 char* end = nullptr;
                 const auto ev = std::strtof(fixedEV, &end);
@@ -679,6 +781,8 @@ namespace editor {
             return true;
         }
         if (runOptions.headlessCameraSet) {
+            static route::QualificationFlight flight(std::getenv("ISOLITH_GEO_FLIGHT"));
+            if(flight.apply(camera,frameIndex,runOptions.exitAfterFrame)) return true;
             const float dx=runOptions.sculptTravel
                 ? 6.f * route::easeInOut((float(frameIndex)-float(runOptions.sculptStart))/109.f) : 0.f;
             // Validation-only rapid head turns. Keep the editor controller unchanged.
@@ -1915,7 +2019,9 @@ namespace editor {
                 input.busy = terrainPanel.busy() || terrainScript.busy();
                 input.brushReady = terrainPanel.brushReady();
                 input.tool = terrainPanel.toolId();
-                editorUI.render(camera.getViewMatrix(), camera.getProjectionMatrix(), input);
+                if(const auto title=wave6::readout::label())
+                    drawFlightPlayer(renderer.getSceneTextureId(),title,mainWindow.getHandle());
+                else editorUI.render(camera.getViewMatrix(), camera.getProjectionMatrix(), input);
                 if (!runOptions.headless) voxelizeService.drawLayers();
             }
 

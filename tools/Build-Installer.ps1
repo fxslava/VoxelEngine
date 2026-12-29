@@ -18,11 +18,6 @@ if(!$ISCC){
     }
 }
 if(!$ISCC){throw 'Install Inno Setup 6.3+ or specify -ISCC'}
-$brand = Join-Path $root 'assets\branding'
-foreach ($file in 'ISOLITH.ico','ISOLITH.png') {
-    if (!(Test-Path -LiteralPath "$brand\$file" -PathType Leaf)) { throw "Missing $brand\$file" }
-}
-
 # Precompose the approved transparent logo for both classic BMP wizard surfaces.
 function New-WizardArtwork([string]$Directory) {
     Add-Type -AssemblyName System.Drawing
@@ -59,6 +54,11 @@ $pkg=Join-Path $dist Portable
 $source=Get-Content "$pkg/config/distribution.json" -Raw | ConvertFrom-Json -AsHashtable
 $version=$source.version
 if($version -notmatch '^\d+\.\d+\.\d+$' -or $source.cuda -ne 'ON' -or $source.configuration -ne 'Release'){throw 'Invalid portable receipt'}
+foreach ($key in 'assets/branding/ISOLITH.ico','assets/branding/ISOLITH.png','assets/scenes/Mountain.scene',
+                  'assets/scenes/MountainCaves.scene','shaders/Mountain.vvf','LaunchMountainP7a.cmd',
+                  'LaunchMountainCavesP7a.cmd','LaunchCUDA.cmd','LaunchFoundry.cmd') {
+    if (!$source.sha256.Contains($key)) { throw "Missing release input $key" }
+}
 foreach($exe in 'EditorApp.exe','EditorCuda.exe','EditorDx12.exe'){
     if((Get-Item "$pkg/$exe").VersionInfo.ProductVersion -ne $version){throw "Version mismatch $exe"}
 }
@@ -79,6 +79,7 @@ foreach($key in $source.sha256.Keys){
 [IO.File]::WriteAllText("$payload/config/isolith.version",$version)
 [ordered]@{version=$version;revision=$source.revision;runtimeSha256=$staged} |
     ConvertTo-Json -Depth 5 | Set-Content "$payload/config/package.json" -Encoding utf8
+$brand = Join-Path $payload 'seed/assets/branding'
 New-WizardArtwork $artwork
 & $ISCC /Qp "/DBuildVersion=$version" "/DPackage=$payload" "/DArtwork=$artwork" "/O$stage" "$PSScriptRoot/ISOLITH.iss"
 $setup="ISOLITH-Editor-$version-win-x64-Setup.exe"

@@ -1,0 +1,26 @@
+{
+  "base": {
+    "profile": "base",
+    "max_fps": "unset",
+    "idle_fps": "unset",
+    "vsync": "unset"
+  },
+  "EditorDx12.exe": {
+    "profile": "global",
+    "max_fps": "unset",
+    "idle_fps": "unset",
+    "vsync": "unset"
+  },
+  "EditorApp.exe": {
+    "profile": "global",
+    "max_fps": "unset",
+    "idle_fps": "unset",
+    "vsync": "unset"
+  },
+  "replay.exe": {
+    "profile": "application",
+    "max_fps": "unset",
+    "idle_fps": "unset",
+    "vsync": "unset"
+  }
+}

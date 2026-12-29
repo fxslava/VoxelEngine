@@ -5,6 +5,8 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <numeric>
+#include <random>
 #include <iostream>
 #include <fstream>
 #include <vector>
@@ -246,11 +248,26 @@ int main(int argc,char** argv) try {
     auto alternate=buffer(colors,D3D12_HEAP_TYPE_UPLOAD,poisonData.data());
     cout<<"round,position,id,pages,bake_us,barrier_us,detail_us,total_us,different_bytes,height_bytes,unstable_bytes\n";
     vector<U> diff(count),hdiff(count);
-    for(int r=-1;r<=rounds;r++) {
-      bool validate=r<0 || r==rounds;
+    // By default preserve the original fixed forward/reverse comparison.
+    // Seeded mode shuffles each pair, then mirrors the entire second round.
+    // Keep poison checks in registry order so Ref remains the first readback.
+    const char* seed=getenv("GEO_PAIR_SEED");
+    mt19937 rng(seed ? stoul(seed) : 0);
+    vector<U> permutation(count);
+    const int warmups=seed ? 4 : 0;
+    if(seed) wcerr<<L"Pair seed "<<stoul(seed)<<L" warmup rounds "<<warmups<<endl;
+    for(int pass=-1;pass<=warmups+rounds;pass++) {
+      const int r=pass-warmups;
+      bool validate=pass<0 || r==rounds;
+      if(validate || pass%2==0){
+          iota(permutation.begin(),permutation.end(),0u);
+          if(seed && !validate) shuffle(permutation.begin(),permutation.end(),rng);
+      } else {
+          reverse(permutation.begin(),permutation.end());
+      }
       check(alloc->Reset()); check(list->Reset(alloc.Get(),nullptr));
       for(U pos=0;pos<count;pos++){
-        auto& c=candidates[!validate && r%2 ? count-1-pos : pos];
+        auto& c=candidates[permutation[pos]];
         base=4*pos;
         if(validate) {
             for(auto b:{pool,height}) {
@@ -287,9 +304,10 @@ int main(int argc,char** argv) try {
       }
       list->ResolveQueryData(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,4*count,readback.Get(),0);
       submit(); // one fence per paired round, never between timed dispatches
+      if(!validate && r<0) continue; // unreported warm-up dispatches
       void* ptr; check(readback->Map(0,nullptr,&ptr));
       for(U pos=0;pos<count;++pos){
-        U j=!validate && r%2?count-1-pos:pos;
+        U j=permutation[pos];
         auto& c=candidates[j];
         U unstable=0;
         if(validate){

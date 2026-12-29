@@ -1,0 +1,570 @@
+[20:34:20] [info] ENGINE: [Editor] Headless: fixed camera route, scene target pinned to 1280x720, exiting after 228 frame(s).
+[20:34:20] [info] ENGINE: [Editor] Content root: C:\ISOLITH\Slots\S01\reports\evo\editor
+[20:34:20] [info] ENGINE: [Editor] VSync request=false source=scripted
+[20:34:20] [info] ENGINE: [DX12] Intel(R) UHD Graphics 630 vendor=8086 device=3e92 UMA=1 coherent=1 profile=integrated
+[20:34:20] [info] ENGINE: [DX12] Present interval 0 allowTearing true buffers 2 vsync=false syncInterval=0 presentFlags=0x200 tearingSupported=true swapChainTearing=true frameLimiter=none source=ISOLITH_VSYNC
+[20:34:20] [info] ENGINE: [GpuTimestampProfiler] 2 blocks x 192 zones (770 timestamps), 12000048 Hz, clock calibration available.
+[20:34:20] [info] ENGINE: [Contact] camera collision requested=false
+[20:34:20] [info] ENGINE: [Editor] Window, device and UI are live (1600x900); the rest of startup runs on a worker while this thread keeps presenting.
+[20:34:20] [info] ENGINE: [GraphMemory] frame 30 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 60 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 90 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 120 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 150 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 180 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 210 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 240 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 270 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 300 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 330 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 360 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 390 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 420 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 450 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 480 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 510 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 540 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 570 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 600 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 630 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 660 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 690 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 720 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 750 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 780 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 810 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 840 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 870 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 900 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 930 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 960 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 990 transient 0 persistent 0 histories 0 local 86020096
+[20:34:20] [info] ENGINE: [GraphMemory] frame 1020 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1050 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1080 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1110 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1140 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1170 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1200 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1230 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1260 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1290 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1320 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1350 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1380 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1410 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1440 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1470 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1500 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1530 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1560 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1590 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1620 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1650 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1680 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1710 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1740 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1770 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1800 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1830 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1860 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1890 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1920 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1950 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 1980 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 2010 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 2040 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [Geology] Loaded four editable Mountain fields from C:\ISOLITH\Slots\S01\reports\fields\granite\Mountain.vvf
+[20:34:21] [info] ENGINE: [GraphMemory] frame 2070 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 2100 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 2130 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 2160 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 2190 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 2220 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 2250 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 2280 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 2310 transient 0 persistent 0 histories 0 local 86020096
+[20:34:21] [info] ENGINE: [GraphMemory] frame 2340 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 2370 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 2400 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 2430 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 2460 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 2490 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [Materials] Scene 2 seed 7349 L5 features 32 gain 1 view 0 field 'C:\VoxelEngine\assets\scenes\Mountain.w6f'
+[20:34:22] [info] ENGINE: [BootTask] Loading the scene -- done in 1889 ms.
+[20:34:22] [info] ENGINE: [Editor] DX12 Compute | Intel(R) UHD Graphics 630 | procedural CSG
+[20:34:22] [info] ENGINE: [GraphMemory] frame 2520 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 2550 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 2580 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 2610 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 2640 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 2670 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 2700 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 2730 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 2760 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 2790 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 2820 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 2850 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 2880 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 2910 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 2940 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 2970 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 3000 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 3030 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 3060 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 3090 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 3120 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 3150 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 3180 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 3210 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 3240 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 3270 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 3300 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 3330 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 3360 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 3390 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 3420 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 3450 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 3480 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 3510 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 3540 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 3570 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 3600 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 3630 transient 0 persistent 0 histories 0 local 86020096
+[20:34:22] [info] ENGINE: [GraphMemory] frame 3660 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 3690 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 3720 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 3750 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 3780 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 3810 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 3840 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 3870 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 3900 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 3930 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 3960 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 3990 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4020 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4050 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4080 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4110 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4140 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4170 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4200 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4230 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4260 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4290 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4320 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4350 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4380 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4410 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4440 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4470 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4500 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4530 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4560 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4590 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4620 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4650 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4680 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4710 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4740 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4770 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4800 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4830 transient 0 persistent 0 histories 0 local 86020096
+[20:34:23] [info] ENGINE: [GraphMemory] frame 4860 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 4890 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 4920 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 4950 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 4980 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5010 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5040 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5070 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5100 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5130 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5160 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5190 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5220 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5250 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5280 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5310 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5340 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5370 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5400 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5430 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5460 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5490 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5520 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5550 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5580 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5610 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5640 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5670 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5700 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5730 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5760 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5790 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5820 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5850 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5880 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5910 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5940 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 5970 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 6000 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 6030 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 6060 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 6090 transient 0 persistent 0 histories 0 local 86020096
+[20:34:24] [info] ENGINE: [GraphMemory] frame 6120 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6150 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6180 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6210 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6240 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6270 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6300 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6330 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6360 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6390 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6420 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6450 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6480 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6510 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6540 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6570 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6600 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6630 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6660 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6690 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6720 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6750 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6780 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6810 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6840 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6870 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6900 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6930 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6960 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 6990 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 7020 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 7050 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 7080 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 7110 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 7140 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 7170 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 7200 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 7230 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 7260 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 7290 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 7320 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 7350 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 7380 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 7410 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 7440 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 7470 transient 0 persistent 0 histories 0 local 86020096
+[20:34:25] [info] ENGINE: [GraphMemory] frame 7500 transient 0 persistent 0 histories 0 local 86020096
+[20:34:26] [info] ENGINE: [GraphMemory] frame 7530 transient 0 persistent 0 histories 0 local 86020096
+[20:34:26] [info] ENGINE: [GraphMemory] frame 7560 transient 0 persistent 0 histories 0 local 86020096
+[20:34:26] [info] ENGINE: [GraphMemory] frame 7590 transient 0 persistent 0 histories 0 local 86020096
+[20:34:26] [info] ENGINE: [GraphMemory] frame 7620 transient 0 persistent 0 histories 0 local 86020096
+[20:34:26] [info] ENGINE: [GraphMemory] frame 7650 transient 0 persistent 0 histories 0 local 86020096
+[20:34:26] [info] ENGINE: [GraphMemory] frame 7680 transient 0 persistent 0 histories 0 local 86020096
+[20:34:26] [info] ENGINE: [GraphMemory] frame 7710 transient 0 persistent 0 histories 0 local 86020096
+[20:34:26] [info] ENGINE: [GraphMemory] frame 7740 transient 0 persistent 0 histories 0 local 86020096
+[20:34:26] [info] ENGINE: [GraphMemory] frame 7770 transient 0 persistent 0 histories 0 local 86020096
+[20:34:26] [info] ENGINE: [GraphMemory] frame 7800 transient 0 persistent 0 histories 0 local 86020096
+[20:34:26] [info] ENGINE: [GraphMemory] frame 7830 transient 0 persistent 0 histories 0 local 86020096
+[20:34:26] [info] ENGINE: [GraphMemory] frame 7860 transient 0 persistent 0 histories 0 local 86020096
+[20:34:26] [info] ENGINE: [GraphMemory] frame 7890 transient 0 persistent 0 histories 0 local 86020096
+[20:34:26] [info] ENGINE: [GraphMemory] frame 7920 transient 0 persistent 0 histories 0 local 86020096
+[20:34:26] [info] ENGINE: [GraphMemory] frame 7950 transient 0 persistent 0 histories 0 local 86020096
+[20:34:26] [info] ENGINE: [GraphMemory] frame 7980 transient 0 persistent 0 histories 0 local 86020096
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8010 transient 0 persistent 0 histories 0 local 86020096
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8040 transient 0 persistent 0 histories 0 local 86020096
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8070 transient 0 persistent 0 histories 0 local 86020096
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8100 transient 0 persistent 0 histories 0 local 86020096
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8130 transient 0 persistent 0 histories 0 local 86020096
+[20:34:26] [info] ENGINE: [Vista] Ready: nested clipping CUBES, half-extent 4 units at every live cascade. Every box and every hole is an exact whole number of the next live cascade's units, so a cascade's cutout IS the box below it -- there is no curved boundary for a chunk to fall through. Nothing here reads the frustum.
+[20:34:26] [info] ENGINE: DX12 integrated geometry | local usage 121 MiB budget 15534 MiB | available 15413 MiB
+[20:34:26] [info] ENGINE: DX12 grants | scratch 32 frame 32 camera 24 refresh 8 sculpt 8 target 0 us
+[20:34:26] [info] ENGINE: DX12 geometry limits | mesh ceiling 512 MiB | density 1536 slots
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8160 transient 0 persistent 0 histories 0 local 127123456
+[20:34:26] [info] ENGINE: DX12 mesh | tick 1 requested 512 MiB effective 512 MiB allocated 512 MiB | 4473924 vertices per buffer
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8190 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8220 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8250 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8280 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8310 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8340 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8370 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8400 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8430 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8460 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8490 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8520 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8550 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8580 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8610 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8640 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8670 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8700 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8730 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8760 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8790 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8820 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8850 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8880 transient 0 persistent 0 histories 0 local 562806784
+[20:34:26] [info] ENGINE: [GraphMemory] frame 8910 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 8940 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 8970 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9000 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9030 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9060 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9090 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9120 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9150 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9180 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9210 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9240 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9270 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9300 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9330 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9360 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9390 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9420 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9450 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9480 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9510 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9540 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9570 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9600 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9630 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9660 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9690 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9720 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9750 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9780 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9810 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9840 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9870 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9900 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9930 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9960 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 9990 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 10020 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 10050 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 10080 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 10110 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 10140 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 10170 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 10200 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 10230 transient 0 persistent 0 histories 0 local 562806784
+[20:34:27] [info] ENGINE: [GraphMemory] frame 10260 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10290 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10320 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10350 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10380 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10410 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10440 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10470 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10500 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10530 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10560 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10590 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10620 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10650 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10680 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10710 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10740 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10770 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10800 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10830 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10860 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10890 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10920 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10950 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 10980 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 11010 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 11040 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 11070 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 11100 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 11130 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 11160 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 11190 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 11220 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [GraphMemory] frame 11250 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: DX12 terrain stride 24 bytes | equal detail true | allocator 2 | headroom 0/8
+[20:34:28] [info] ENGINE: DX12 geometry | 1536 density slots (220796928 bytes) | 4473924 vertices per mesh buffer (214748352 bytes total)
+[20:34:28] [info] ENGINE: [GraphMemory] frame 11280 transient 0 persistent 0 histories 0 local 562806784
+[20:34:28] [info] ENGINE: [BootTask] Preparing DX12 density and Marching Cubes -- done in 6639 ms.
+[20:34:28] [info] ENGINE: [BootTask] Streaming assets -- done in 0 ms.
+[20:34:28] [info] ENGINE: [BootTask] Startup pass finished in 8529 ms; the frame loop was live throughout.
+[20:34:29] [info] ENGINE: IndirectVoxelPass initialized successfully.
+[20:34:29] [info] ENGINE: PageIdFeedbackPass initialized (8x8 downsample, deduplicated to at most 4096 unique (chunk, LOD) requests per frame).
+[20:34:30] [info] ENGINE: GridPass initialized (analytic grid, depth-tested overlay).
+[20:34:30] [info] ENGINE: CursorBoxPass initialized (wireframe cursor, LESS_EQUAL and ALWAYS states).
+[20:34:30] [info] ENGINE: DebugBoxPass initialized (instanced world-space boxes, up to 1024 per frame, stroked and filled, LESS_EQUAL and ALWAYS states).
+[20:34:30] [info] ENGINE: [Editor] Deferred pipeline built with the voxel pass.
+[20:34:30] [info] ENGINE: [Lighting] look=9 stage=-1 view=0 diagnostic=0 camera light=1
+[20:34:30] [info] ENGINE: [Editor] EditorApp ready (1600x900).
+[20:34:30] [info] ENGINE: [Adaptive] DX12 1 enabled true density 24/1536 mesh 0/4473924 terrainRAM 0 pending 34 staged 0/16777216 floor 0 bias 0.000 target 2.500 splits 0 held 0 limited 0 rejectedPx 0.000
+[20:34:30] [info] ENGINE: Frame 1 | requested 175 resident 24 new 24 fallback 0 uncovered 175 | L0..6 0 0 0 0 0 0 0
+[20:34:30] [info] ENGINE: [Demand] Vista 175 PageID 0 splits 0 dependencies 47 requests 222 temperatures 0
+[20:34:30] [info] ENGINE: [DX12] Mesh budget 'assets/scenes/MountainCaves.scene' requested 512 MiB effective 512 MiB capacity 4473924 vertices
+[20:34:30] [info] ENGINE: [Terrain] generation 288 logical 22215 RAM 577536 B peak 577536 B metadata 5063480 B disk 0 B reads 21 writes 0 evictions 0 queue 13 peak 34 errors 0
+[20:34:30] [info] ENGINE: [Lighting] preview cap=false shadows=2048x4 grid=256 atlasMiB=16 updates=128 volume=16 AO=3x4 half=true bloom divisor=1
+[20:34:30] [info] ENGINE: [Materials] Decoded atlas 209664 KiB
+[20:34:31] [info] ENGINE: [Geology] allocation pool=214695936 height=53673984 table=64618496
+[20:34:31] [info] ENGINE: [Geology] 209664 slots, 214695936 bytes albedo/detail and 53673984 bytes heights
+[20:34:31] [info] ENGINE: [CSM] receiver plane=true
+[20:34:31] [info] ENGINE: [Vista] 1 | requested 175 resident 24 new 24 fallback 0 uncovered 175
+[20:34:31] [info] ENGINE: [Authoring] GPU 7043652 B + staging 2088496 B, 0 resident 0 dirty 0 evictions 0 queued 0 B transferred, RAM 32768 B 0 resident 0 dirty 0 evictions 0 queued, disk 0 B in 0 us, render 220796928 B 24 dirty 0 refreshes 0 transfers 1162 us planning
+[20:34:31] [info] ENGINE: [DX12] 1 | mean 1344.55 ms peak 1344.55 ms | working set 1112 MiB private 1088 MiB DXGI local 1015 MiB nonlocal 0 MiB | fills 24 evictions 0 broken chains 0 | local budget 15534 MiB nonlocal budget 0 MiB
+[20:34:31] [info] ENGINE: [Vista] 2 | requested 175 resident 48 new 24 fallback 8 uncovered 45
+[20:34:31] [info] ENGINE: GPU 1 | pages 0 vertices 0 drawn 0 in 0 draws overflow 0 density[0] 0 hash 811c9dc5
+[20:34:31] [info] ENGINE: [Vista] 3 | requested 175 resident 72 new 24 fallback 16 uncovered 0
+[20:34:31] [info] ENGINE: [Vista] 4 | requested 175 resident 96 new 24 fallback 16 uncovered 0
+[20:34:31] [info] ENGINE: [Vista] 5 | requested 175 resident 120 new 24 fallback 24 uncovered 0
+[20:34:31] [info] ENGINE: [Vista] 6 | requested 266 resident 144 new 24 fallback 30 uncovered 0
+[20:34:31] [info] ENGINE: [Vista] 7 | requested 319 resident 168 new 24 fallback 33 uncovered 0
+[20:34:31] [info] ENGINE: [Vista] 8 | requested 319 resident 192 new 24 fallback 39 uncovered 0
+[20:34:31] [info] ENGINE: [Vista] 9 | requested 319 resident 216 new 24 fallback 38 uncovered 0
+[20:34:31] [info] ENGINE: [Vista] 10 | requested 319 resident 240 new 24 fallback 38 uncovered 0
+[20:34:31] [info] ENGINE: [Vista] 11 | requested 349 resident 264 new 24 fallback 38 uncovered 0
+[20:34:31] [info] ENGINE: [Vista] 12 | requested 354 resident 288 new 24 fallback 36 uncovered 0
+[20:34:32] [info] ENGINE: [Vista] 13 | requested 352 resident 312 new 24 fallback 37 uncovered 0
+[20:34:32] [info] ENGINE: [Vista] 14 | requested 350 resident 336 new 24 fallback 38 uncovered 0
+[20:34:32] [info] ENGINE: [Vista] 15 | requested 350 resident 360 new 24 fallback 37 uncovered 0
+[20:34:32] [info] ENGINE: [Vista] 16 | requested 350 resident 384 new 24 fallback 36 uncovered 0
+[20:34:32] [info] ENGINE: [Vista] 17 | requested 353 resident 408 new 24 fallback 40 uncovered 0
+[20:34:32] [info] ENGINE: [Vista] 18 | requested 352 resident 424 new 24 fallback 40 uncovered 0
+[20:34:32] [info] ENGINE: [Vista] 19 | requested 347 resident 431 new 23 fallback 36 uncovered 0
+[20:34:32] [info] ENGINE: [Vista] 20 | requested 348 resident 433 new 14 fallback 34 uncovered 0
+[20:34:32] [info] ENGINE: [GraphMemory] frame 11310 transient 37945344 persistent 0 histories 0 local 1074077696
+[20:34:32] [info] ENGINE: [Adaptive] DX12 30 enabled true density 433/1536 mesh 1922763/4473924 terrainRAM 3014656 pending 0 staged 250588/16777216 floor 0 bias 0.000 target 2.500 splits 38 held 38 limited 0 rejectedPx 0.000
+[20:34:32] [info] ENGINE: Frame 30 | requested 348 resident 433 new 0 fallback 16 uncovered 0 | L0..6 0 8 20 164 35 0 0
+[20:34:32] [info] ENGINE: [Demand] Vista 175 PageID 5 splits 38 dependencies 85 requests 2854 temperatures 3060
+[20:34:32] [info] ENGINE: [DX12] Mesh budget 'assets/scenes/MountainCaves.scene' requested 512 MiB effective 512 MiB capacity 4473924 vertices
+[20:34:32] [info] ENGINE: [Terrain] generation 288 logical 22215 RAM 3014656 B peak 3014656 B metadata 5063480 B disk 0 B reads 421 writes 0 evictions 0 queue 0 peak 34 errors 0
+[20:34:32] [info] ENGINE: [Authoring] GPU 7043652 B + staging 2088496 B, 0 resident 0 dirty 0 evictions 0 queued 0 B transferred, RAM 32768 B 0 resident 0 dirty 0 evictions 0 queued, disk 0 B in 0 us, render 220796928 B 134 dirty 232 refreshes 303 transfers 2059 us planning
+[20:34:32] [info] ENGINE: [DX12] 30 | mean 79.04 ms peak 1344.55 ms | working set 1135 MiB private 1111 MiB DXGI local 1024 MiB nonlocal 0 MiB | fills 469 evictions 36 broken chains 0 | local budget 15534 MiB nonlocal budget 0 MiB
+[20:34:32] [info] ENGINE: GPU 30 | pages 299 vertices 2030199 drawn 1574406 in 199 draws overflow 0 density[0] 0 hash d0a93dcd
+[20:34:32] [info] ENGINE: [Vista] 34 | requested 348 resident 433 new 8 fallback 15 uncovered 0
+[20:34:33] [info] ENGINE: [Vista] 37 | requested 346 resident 439 new 6 fallback 12 uncovered 0
+[20:34:33] [info] ENGINE: [Vista] 39 | requested 350 resident 447 new 8 fallback 11 uncovered 0
+[20:34:33] [info] ENGINE: [Vista] 51 | requested 250 resident 312 new 6 fallback 0 uncovered 0
+[20:34:33] [info] ENGINE: [GraphMemory] frame 11340 transient 37945344 persistent 0 histories 0 local 1074077696
+[20:34:34] [info] ENGINE: [Adaptive] DX12 60 enabled true density 312/1536 mesh 2366148/4473924 terrainRAM 3063808 pending 0 staged 0/16777216 floor 0 bias 0.000 target 2.500 splits 15 held 15 limited 0 rejectedPx 0.000
+[20:34:34] [info] ENGINE: Frame 60 | requested 250 resident 312 new 0 fallback 0 uncovered 0 | L0..6 41 14 24 127 44 0 0
+[20:34:34] [info] ENGINE: [Demand] Vista 175 PageID 12 splits 15 dependencies 62 requests 2882 temperatures 10617
+[20:34:34] [info] ENGINE: [DX12] Mesh budget 'assets/scenes/MountainCaves.scene' requested 512 MiB effective 512 MiB capacity 4473924 vertices
+[20:34:34] [info] ENGINE: [Terrain] generation 288 logical 22215 RAM 3063808 B peak 3063808 B metadata 5063480 B disk 0 B reads 433 writes 0 evictions 0 queue 0 peak 34 errors 0
+[20:34:34] [info] ENGINE: [Authoring] GPU 7043652 B + staging 2088496 B, 0 resident 0 dirty 0 evictions 0 queued 0 B transferred, RAM 32768 B 0 resident 0 dirty 0 evictions 0 queued, disk 0 B in 0 us, render 220796928 B 0 dirty 361 refreshes 446 transfers 913 us planning
+[20:34:34] [info] ENGINE: [DX12] 60 | mean 62.98 ms peak 1344.55 ms | working set 1146 MiB private 1123 MiB DXGI local 1024 MiB nonlocal 0 MiB | fills 497 evictions 185 broken chains 0 | local budget 15534 MiB nonlocal budget 0 MiB
+[20:34:34] [info] ENGINE: GPU 60 | pages 312 vertices 2366148 drawn 1938372 in 214 draws overflow 0 density[0] 0 hash 0cff6b51
+[20:34:35] [info] ENGINE: [GraphMemory] frame 11370 transient 37945344 persistent 0 histories 0 local 1074077696
+[20:34:35] [info] ENGINE: [Adaptive] DX12 90 enabled true density 312/1536 mesh 2366148/4473924 terrainRAM 3063808 pending 0 staged 0/16777216 floor 0 bias 0.000 target 2.500 splits 15 held 15 limited 0 rejectedPx 0.000
+[20:34:35] [info] ENGINE: Frame 90 | requested 250 resident 312 new 0 fallback 0 uncovered 0 | L0..6 41 14 24 127 44 0 0
+[20:34:35] [info] ENGINE: [Demand] Vista 175 PageID 12 splits 15 dependencies 62 requests 2882 temperatures 18117
+[20:34:35] [info] ENGINE: [DX12] Mesh budget 'assets/scenes/MountainCaves.scene' requested 512 MiB effective 512 MiB capacity 4473924 vertices
+[20:34:35] [info] ENGINE: [Terrain] generation 288 logical 22215 RAM 3063808 B peak 3063808 B metadata 5063480 B disk 0 B reads 433 writes 0 evictions 0 queue 0 peak 34 errors 0
+[20:34:35] [info] ENGINE: [Authoring] GPU 7043652 B + staging 2088496 B, 0 resident 0 dirty 0 evictions 0 queued 0 B transferred, RAM 32768 B 0 resident 0 dirty 0 evictions 0 queued, disk 0 B in 0 us, render 220796928 B 0 dirty 361 refreshes 446 transfers 1271 us planning
+[20:34:35] [info] ENGINE: [DX12] 90 | mean 55.00 ms peak 1344.55 ms | working set 1151 MiB private 1128 MiB DXGI local 1024 MiB nonlocal 0 MiB | fills 497 evictions 185 broken chains 0 | local budget 15534 MiB nonlocal budget 0 MiB
+[20:34:35] [info] ENGINE: GPU 90 | pages 312 vertices 2366148 drawn 1938372 in 214 draws overflow 0 density[0] 0 hash 0cff6b51
+[20:34:35] [info] ENGINE: [TerrainScript] 0 teleport ok=true frame 102 eye 0.14 69.94 -30
+[20:34:35] [info] ENGINE: [TerrainScript] 1 teleport ok=true frame 103 eye 0.28 69.94 -29.955
+[20:34:35] [info] ENGINE: [TerrainScript] 2 teleport ok=true frame 104 eye 0.42 69.94 -29.91
+[20:34:35] [info] ENGINE: [TerrainScript] 3 teleport ok=true frame 105 eye 0.56 69.94 -29.865
+[20:34:35] [info] ENGINE: [TerrainScript] 4 teleport ok=true frame 106 eye 0.7 69.94 -29.82
+[20:34:35] [info] ENGINE: [TerrainScript] 5 teleport ok=true frame 107 eye 0.84 69.94 -29.775
+[20:34:35] [info] ENGINE: [TerrainScript] 6 teleport ok=true frame 108 eye 0.98 69.94 -29.73
+[20:34:35] [info] ENGINE: [TerrainScript] 7 teleport ok=true frame 109 eye 1.12 69.94 -29.685
+[20:34:36] [info] ENGINE: [TerrainScript] 8 teleport ok=true frame 110 eye 1.26 69.94 -29.64
+[20:34:36] [info] ENGINE: [TerrainScript] 9 teleport ok=true frame 111 eye 1.4 69.94 -29.595
+[20:34:36] [info] ENGINE: [GraphMemory] frame 11400 transient 37945344 persistent 0 histories 0 local 1074077696
+[20:34:36] [info] ENGINE: [TerrainScript] 10 teleport ok=true frame 112 eye 1.54 69.94 -29.55
+[20:34:36] [info] ENGINE: [TerrainScript] 11 teleport ok=true frame 113 eye 1.68 69.94 -29.505
+[20:34:36] [info] ENGINE: [TerrainScript] 12 teleport ok=true frame 114 eye 1.82 69.94 -29.46
+[20:34:36] [info] ENGINE: [TerrainScript] 13 teleport ok=true frame 115 eye 1.96 69.94 -29.415
+[20:34:36] [info] ENGINE: [TerrainScript] 14 teleport ok=true frame 116 eye 2.1 69.94 -29.37
+[20:34:36] [info] ENGINE: [TerrainScript] 15 teleport ok=true frame 117 eye 2.24 69.94 -29.325
+[20:34:36] [info] ENGINE: [TerrainScript] 16 teleport ok=true frame 118 eye 2.38 69.94 -29.28
+[20:34:36] [info] ENGINE: [TerrainScript] 17 teleport ok=true frame 119 eye 2.52 69.94 -29.235
+[20:34:36] [info] ENGINE: [Adaptive] DX12 120 enabled true density 312/1536 mesh 2366148/4473924 terrainRAM 3063808 pending 0 staged 0/16777216 floor 0 bias 0.000 target 2.500 splits 15 held 15 limited 0 rejectedPx 0.000
+[20:34:36] [info] ENGINE: Frame 120 | requested 250 resident 312 new 0 fallback 0 uncovered 0 | L0..6 41 14 24 127 44 0 0
+[20:34:36] [info] ENGINE: [Demand] Vista 175 PageID 9 splits 15 dependencies 62 requests 2882 temperatures 25617
+[20:34:36] [info] ENGINE: [DX12] Mesh budget 'assets/scenes/MountainCaves.scene' requested 512 MiB effective 512 MiB capacity 4473924 vertices
+[20:34:36] [info] ENGINE: [Terrain] generation 288 logical 22215 RAM 3063808 B peak 3063808 B metadata 5063480 B disk 0 B reads 433 writes 0 evictions 0 queue 0 peak 34 errors 0
+[20:34:36] [info] ENGINE: [Authoring] GPU 7043652 B + staging 2088496 B, 0 resident 0 dirty 0 evictions 0 queued 0 B transferred, RAM 32768 B 0 resident 0 dirty 0 evictions 0 queued, disk 0 B in 0 us, render 220796928 B 0 dirty 361 refreshes 446 transfers 917 us planning
+[20:34:36] [info] ENGINE: [DX12] 120 | mean 51.08 ms peak 1344.55 ms | working set 1154 MiB private 1131 MiB DXGI local 1024 MiB nonlocal 0 MiB | fills 497 evictions 185 broken chains 0 | local budget 15534 MiB nonlocal budget 0 MiB
+[20:34:36] [info] ENGINE: [TerrainScript] 18 teleport ok=true frame 120 eye 2.66 69.94 -29.19
+[20:34:36] [info] ENGINE: [TerrainScript] 19 teleport ok=true frame 121 eye 2.8 69.94 -29.145
+[20:34:36] [info] ENGINE: GPU 120 | pages 312 vertices 2366148 drawn 1938372 in 214 draws overflow 0 density[0] 0 hash 0cff6b51
+[20:34:36] [info] ENGINE: [TerrainScript] 20 teleport ok=true frame 122 eye 2.94 69.94 -29.1
+[20:34:36] [info] ENGINE: [Vista] 123 | requested 257 resident 320 new 8 fallback 1 uncovered 0
+[20:34:36] [info] ENGINE: [TerrainScript] 21 teleport ok=true frame 123 eye 3.08 69.94 -29.055
+[20:34:36] [info] ENGINE: [Vista] 124 | requested 263 resident 329 new 9 fallback 3 uncovered 0
+[20:34:36] [info] ENGINE: [TerrainScript] 22 teleport ok=true frame 124 eye 3.22 69.94 -29.01
+[20:34:36] [info] ENGINE: [Vista] 125 | requested 277 resident 345 new 16 fallback 3 uncovered 0
+[20:34:36] [info] ENGINE: [TerrainScript] 23 teleport ok=true frame 125 eye 3.36 69.94 -28.965
+[20:34:36] [info] ENGINE: [TerrainScript] 24 teleport ok=true frame 126 eye -250 215 -290
+[20:34:36] [info] ENGINE: [Vista] 127 | requested 165 resident 353 new 24 fallback 8 uncovered 0
+[20:34:36] [info] ENGINE: [TerrainScript] 25 teleport ok=true frame 127 eye -233 215 -279
+[20:34:36] [info] ENGINE: [Vista] 128 | requested 185 resident 365 new 12 fallback 9 uncovered 0
+[20:34:36] [info] ENGINE: [TerrainScript] 26 teleport ok=true frame 128 eye -216 215 -268
+[20:34:36] [info] ENGINE: [TerrainScript] 27 teleport ok=true frame 129 eye -199 215 -257
+[20:34:36] [info] ENGINE: [TerrainScript] 28 teleport ok=true frame 130 eye -182 215 -246
+[20:34:36] [info] ENGINE: [Vista] 131 | requested 298 resident 369 new 24 fallback 15 uncovered 0
+[20:34:36] [info] ENGINE: [TerrainScript] 29 teleport ok=true frame 131 eye -165 215 -235
+[20:34:36] [info] ENGINE: [Vista] 132 | requested 297 resident 393 new 24 fallback 13 uncovered 0
+[20:34:36] [info] ENGINE: [TerrainScript] 30 teleport ok=true frame 132 eye -148 215 -224
+[20:34:36] [info] ENGINE: [Vista] 133 | requested 304 resident 417 new 24 fallback 12 uncovered 0
+[20:34:36] [info] ENGINE: [TerrainScript] 31 teleport ok=true frame 133 eye -131 215 -213
+[20:34:36] [info] ENGINE: [Vista] 134 | requested 311 resident 441 new 24 fallback 11 uncovered 0
+[20:34:36] [info] ENGINE: [TerrainScript] 32 teleport ok=true frame 134 eye -114 215 -202
+[20:34:37] [info] ENGINE: [Vista] 135 | requested 318 resident 465 new 24 fallback 6 uncovered 0
+[20:34:37] [info] ENGINE: [TerrainScript] 33 teleport ok=true frame 135 eye -97 215 -191
+[20:34:37] [info] ENGINE: [Vista] 136 | requested 317 resident 478 new 13 fallback 5 uncovered 0
+[20:34:37] [info] ENGINE: [TerrainScript] 34 teleport ok=true frame 136 eye -80 215 -180
+[20:34:37] [info] ENGINE: [TerrainScript] 35 teleport ok=true frame 137 eye -63 215 -169
+[20:34:37] [info] ENGINE: [TerrainScript] 36 teleport ok=true frame 138 eye -105.47 34 8
+[20:34:37] [info] ENGINE: [Vista] 139 | requested 165 resident 216 new 6 fallback 0 uncovered 0
+[20:34:37] [info] ENGINE: [GraphMemory] frame 11430 transient 37945344 persistent 0 histories 0 local 1074143232
+[20:34:37] [info] ENGINE: [Vista] 143 | requested 179 resident 231 new 15 fallback 0 uncovered 0
+[20:34:37] [info] ENGINE: [Vista] 144 | requested 206 resident 255 new 24 fallback 3 uncovered 0
+[20:34:37] [info] ENGINE: [Vista] 145 | requested 251 resident 279 new 24 fallback 9 uncovered 0
+[20:34:37] [info] ENGINE: [Vista] 146 | requested 254 resident 303 new 24 fallback 10 uncovered 0
+[20:34:37] [info] ENGINE: [Vista] 147 | requested 254 resident 320 new 17 fallback 10 uncovered 0
+[20:34:37] [info] ENGINE: [Adaptive] DX12 150 enabled true density 320/1536 mesh 2229573/4473924 terrainRAM 4009984 pending 0 staged 184860/16777216 floor 0 bias 0.000 target 2.500 splits 16 held 16 limited 0 rejectedPx 0.000
+[20:34:37] [info] ENGINE: Frame 150 | requested 254 resident 320 new 0 fallback 4 uncovered 0 | L0..6 33 25 12 117 46 0 0
+[20:34:37] [info] ENGINE: [Demand] Vista 165 PageID 33 splits 16 dependencies 63 requests 3528 temperatures 32165
+[20:34:37] [info] ENGINE: [DX12] Mesh budget 'assets/scenes/MountainCaves.scene' requested 512 MiB effective 512 MiB capacity 4473924 vertices
+[20:34:37] [info] ENGINE: [Terrain] generation 288 logical 22215 RAM 4009984 B peak 4009984 B metadata 5063480 B disk 0 B reads 604 writes 0 evictions 0 queue 0 peak 34 errors 0
+[20:34:37] [info] ENGINE: [Authoring] GPU 7043652 B + staging 2088496 B, 0 resident 0 dirty 0 evictions 0 queued 0 B transferred, RAM 32768 B 0 resident 0 dirty 0 evictions 0 queued, disk 0 B in 0 us, render 220796928 B 25 dirty 509 refreshes 705 transfers 655 us planning
+[20:34:37] [info] ENGINE: [DX12] 150 | mean 48.78 ms peak 1344.55 ms | working set 1160 MiB private 1137 MiB DXGI local 1024 MiB nonlocal 0 MiB | fills 809 evictions 489 broken chains 0 | local budget 15534 MiB nonlocal budget 0 MiB
+[20:34:37] [info] ENGINE: GPU 150 | pages 295 vertices 2435727 drawn 1981740 in 209 draws overflow 0 density[0] 0 hash c545630e
+[20:34:38] [info] ENGINE: [DX12] Created terrain sampler queue
+[20:34:38] [info] ENGINE: [GraphMemory] frame 11460 transient 37945344 persistent 0 histories 0 local 1074339840
+[20:34:38] [info] ENGINE: [TerrainScript] 37 voxel ok=true 629.242 ms revision 289 fine 7 ancestors 10 min 0 max 0 scratch 2954176 hostPeak 4009984 metadata 5063736 disk 1115840 reads 631 writes 17
+[20:34:38] [info] ENGINE: [FieldScript] fieldDab frame 179 {"atFrame":170,"center":[-105.47,30.3,17.1],"field":"Reddish Granite / ridge","op":"fieldDab","radius":9,"value":[1,0,0,0]}
+[20:34:38] [info] ENGINE: [Adaptive] DX12 180 enabled true density 317/1536 mesh 2633859/4473924 terrainRAM 4009984 pending 7 staged 0/16777216 floor 0 bias 0.000 target 2.500 splits 16 held 16 limited 0 rejectedPx 0.000
+[20:34:38] [info] ENGINE: Frame 180 | requested 254 resident 317 new 0 fallback 0 uncovered 0 | L0..6 58 21 12 117 46 0 0
+[20:34:38] [info] ENGINE: [Demand] Vista 165 PageID 33 splits 16 dependencies 63 requests 3528 temperatures 39754
+[20:34:38] [info] ENGINE: [DX12] Mesh budget 'assets/scenes/MountainCaves.scene' requested 512 MiB effective 512 MiB capacity 4473924 vertices
+[20:34:38] [info] ENGINE: [Terrain] generation 289 logical 22228 RAM 4337664 B peak 4337664 B metadata 5063736 B disk 1115840 B reads 636 writes 17 evictions 0 queue 2 peak 34 errors 0
+[20:34:38] [info] ENGINE: [Authoring] GPU 7043652 B + staging 2088496 B, 0 resident 0 dirty 0 evictions 0 queued 0 B transferred, RAM 32768 B 0 resident 0 dirty 0 evictions 0 queued, disk 0 B in 0 us, render 220796928 B 32 dirty 534 refreshes 730 transfers 3050 us planning
+[20:34:38] [info] ENGINE: [DX12] 180 | mean 47.42 ms peak 1344.55 ms | working set 1189 MiB private 1167 MiB DXGI local 1046 MiB nonlocal 0 MiB | fills 809 evictions 492 broken chains 0 | local budget 15534 MiB nonlocal budget 0 MiB
+[20:34:38] [info] ENGINE: GPU 180 | pages 317 vertices 2633859 drawn 2173548 in 228 draws overflow 0 density[0] 0 hash d56dfb2f
+[20:34:39] [info] ENGINE: [GraphMemory] frame 11490 transient 37945344 persistent 0 histories 0 local 1075585024
+[20:34:40] [info] ENGINE: [Adaptive] DX12 210 enabled true density 317/1536 mesh 2636349/4473924 terrainRAM 5124096 pending 0 staged 0/16777216 floor 0 bias 0.000 target 2.500 splits 16 held 16 limited 0 rejectedPx 0.000
+[20:34:40] [info] ENGINE: Frame 210 | requested 254 resident 317 new 0 fallback 0 uncovered 0 | L0..6 58 21 12 117 46 0 0
+[20:34:40] [info] ENGINE: [Demand] Vista 165 PageID 34 splits 16 dependencies 63 requests 3528 temperatures 47374
+[20:34:40] [info] ENGINE: [DX12] Mesh budget 'assets/scenes/MountainCaves.scene' requested 512 MiB effective 512 MiB capacity 4473924 vertices
+[20:34:40] [info] ENGINE: [Terrain] generation 289 logical 22228 RAM 5124096 B peak 5124096 B metadata 5063736 B disk 1115840 B reads 648 writes 17 evictions 0 queue 0 peak 34 errors 0
+[20:34:40] [info] ENGINE: [Authoring] GPU 7043652 B + staging 2088496 B, 0 resident 0 dirty 0 evictions 0 queued 0 B transferred, RAM 32768 B 0 resident 0 dirty 0 evictions 0 queued, disk 0 B in 0 us, render 220796928 B 0 dirty 566 refreshes 762 transfers 589 us planning
+[20:34:40] [info] ENGINE: [DX12] 210 | mean 46.75 ms peak 1344.55 ms | working set 1190 MiB private 1168 MiB DXGI local 1046 MiB nonlocal 0 MiB | fills 809 evictions 492 broken chains 0 | local budget 15534 MiB nonlocal budget 0 MiB
+[20:34:40] [info] ENGINE: GPU 210 | pages 317 vertices 2636349 drawn 2175360 in 228 draws overflow 0 density[0] 0 hash 82d5cce6
+[20:34:40] [info] ENGINE: [Editor] --profile-dump: wrote 'C:\ISOLITH\Slots\S01\reports\evo\paired\MountainCaves-256-0-P7a\profile.csv'.
+[20:34:40] [info] ENGINE: [Editor] Frame limit reached (228) â€” shutting down.
+[20:34:40] [info] ENGINE: GPU 228 | pages 317 vertices 2636349 drawn 2175360 in 228 draws overflow 0 density[0] 0 hash 82d5cce6
+[20:34:40] [info] ENGINE: [DX12] 228 frames | mean 45.63 ms peak 1344.55 ms | 809 pages generated
+[20:34:40] [info] ENGINE: IndirectVoxelPass destroyed.
+[20:34:40] [info] ENGINE: PageIdFeedbackPass destroyed.
+[20:34:40] [info] ENGINE: DX12 editor finished with status 0

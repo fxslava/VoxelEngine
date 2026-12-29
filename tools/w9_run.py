@@ -11,7 +11,7 @@ import time
 from cine_perf import parse_events
 
 def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots=False,
-        capacity=None, backend='dx12', trace=False, tolerance=1.0, no_feedback=False, section_input=False):
+        capacity=None, backend='dx12', trace=False, tolerance=1.0, no_feedback=False, section_input=False, size=(1280,720)):
     out.mkdir(parents=True)
     env = {k:v for k,v in os.environ.items() if not k.startswith('ISOLITH_')}
     env.update(APPDATA=str(out/'prefs'), LOCALAPPDATA=str(out/'prefs'),
@@ -54,7 +54,7 @@ def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots
         env['ISOLITH_COLORMAP_TRACE']=str(out/'colormap.csv')
         env['ISOLITH_MASK_TRACE']=str(out/'masks.csv')
     cmd=[runtime/'EditorApp.exe','--backend',backend,'--scene',scene,'--no-splash',
-         '--profile-dump',out/'profile.csv','--headless-size',1280,720,'--exit-after-frame',frames,
+         '--profile-dump',out/'profile.csv','--headless-size',*size,'--exit-after-frame',frames,
          '--headless-camera',*pose[:3],'--headless-pitch',pose[3],'--headless-pivot',pose[4]]
     if section_input:
         env.update(ISOLITH_FIELDS_PANEL='1',ISOLITH_TRACE_INPUT='1',ISOLITH_SECTION_INPUT_TRACE=str(out/'input.csv'))

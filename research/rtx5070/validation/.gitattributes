@@ -1,0 +1,5 @@
+# Evidence digests in validated.json include Windows line endings.
+audit.json text eol=crlf
+cameras.csv text eol=crlf
+trajectory.html text eol=crlf
+*.svg text eol=crlf

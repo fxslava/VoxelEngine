@@ -1,0 +1,52 @@
+{
+  "hashes": {
+    "mean": 480.93017578125,
+    "min": 242,
+    "max": 891,
+    "sum": 63036480
+  },
+  "noise": {
+    "mean": 20.174758911132812,
+    "min": 9,
+    "max": 39,
+    "sum": 2644346
+  },
+  "octaves": {
+    "mean": 48.5650634765625,
+    "min": 40,
+    "max": 80,
+    "sum": 6365520
+  },
+  "visits": {
+    "mean": 246.09093475341797,
+    "min": 108,
+    "max": 513,
+    "sum": 32255631
+  },
+  "stoneBands": {
+    "mean": 2.618408203125,
+    "min": 0,
+    "max": 7,
+    "sum": 343200
+  },
+  "waveWidth": {
+    "mean": 16.0,
+    "min": 16,
+    "max": 16,
+    "sum": 2097152
+  },
+  "directoryReads": {
+    "mean": 6.89788818359375,
+    "min": 2,
+    "max": 18,
+    "sum": 904120
+  },
+  "fieldWords": {
+    "mean": 13.71484375,
+    "min": 8,
+    "max": 16,
+    "sum": 1797632
+  },
+  "stoneLaneFraction": 0.8946073320265254,
+  "fieldPayloadBytes": 21656448
+}

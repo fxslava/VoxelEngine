@@ -65,6 +65,25 @@ float geoNoise(float3 q,uint stream) {
     return lerp(c.x,c.y,s.x);
 }
 
+// APPROXIMATE P14. Interpolate the four vertices of the containing
+// tetrahedron for high-frequency noise. The endpoints and shared faces
+// keep the lattice hash, smoothstep and world pitch. Ties give zero
+// weight to the ambiguous vertex. Keep the bed and rock warp trilinear.
+float geoFineNoise(float3 q,uint stream) {
+    int3 i=int3(floor(q));
+    float3 f=frac(q);
+    float3 s=f*f*(3.-2.*f);
+    float lower=min(s.x,s.y),upper=max(s.x,s.y);
+    float lo=min(lower,s.z),mid=max(lower,min(upper,s.z)),hi=max(upper,s.z);
+    uint3 a=geoAxisKeys(i,0),b=geoAxisKeys(i,1);
+    uint3 first=(a^b)&(0u-uint3(s==hi));
+    uint3 last=(a^b)&(0u-uint3(s==lo));
+    uint x=a.x^a.y^a.z^stream;
+    uint y=b.x^b.y^b.z^stream;
+    float4 values=geoNoiseCorners(uint4(x,x^first.x^first.y^first.z,y^last.x^last.y^last.z,y));
+    return dot(values,float4(1.-hi,hi-mid,mid-lo,lo));
+}
+
 // Wave kernel adapted from afl_ext 2017-2024 (MIT), as in Rock 07.
 // xy is the study direction, z frequency and w amplitude. Constant table
 // shared by both layers. The Y direction of the 3D wave changes by octave.
@@ -131,30 +150,36 @@ void geoConsider(inout GeoPair pair,GeoSite c) {
     pair.a.score=min(pair.a.score,c.score);
 }
 
-// Stratify Rock 07 sites into a dense chip lattice and an independent
-// slab lattice. A slab represents the largest of 2.5^3 size variates.
-// For max(U_1...U_N)^23 the equivalent variate is U^(23/N).
-// Dense query-cell site score <= 3*.62^2=1.154. Sites outside 3^3
-// on that grid score >=1.38^2=1.904, beyond the .496 overlap band.
-// Outside coarse 3^3, score >= (2.5*1.29)^2-6 >4.40.
+// APPROXIMATE P14. A site entering/leaving the eight surrounding
+// centers must not win solely because the stencil changed. Raise the
+// scores over the last 1/12 of the support. At the endpoint the slab
+// lower bound is 6.25*.79^2 - 6 + 5 = 2.90, beyond even the largest
+// dense center score plus the fissure and third-face support (2.20).
+float3 geoBorder(float3 local) {
+    float3 f=saturate(1.-12.*abs(local));
+    return f*f;
+}
+int3 geoOctant(float3 p) {
+    return int3(p.x<0.?-1:1,p.y<0.?-1:1,p.z<0.?-1:1);
+}
+int3 geoCorner(int i) {
+    return int3(i&1,(i>>1)&1,(i>>2)&1);
+}
 void geoBlocks(inout GeoPair pair,float3 q,uint seed,bool slab) {
     float stride=slab?2.5:1.;
     float3 grid=q/stride;
     int3 origin=int3(floor(grid));
     float3 local=frac(grid)-.5;
-    [loop] for(int z=-1;z<=1;++z)
-#ifdef GEO_UNROLL_BLOCK
-    [unroll]
-#else
-    [loop]
-#endif
-    for(int y=-1;y<=1;++y)
-    [unroll] for(int x=-1;x<=1;++x) {
-        int3 offset=int3(x,y,z);
+    int3 side=geoOctant(local);
+    float3 penalty=5.*geoBorder(local);
+    [loop] for(int z=0;z<2;++z)
+    [unroll] for(int j=0;j<4;++j) {
+        int3 corner=int3(j&1,j>>1,z);
+        int3 offset=side*corner;
         GeoSite c;
         c.key=geoOffsetKey(origin,offset,seed);
         c.d=(float3(offset)-local+(geoRandom(c.key)-.5)*(slab?.42:.24))*stride;
-        c.score=dot(c.d,c.d);
+        c.score=dot(c.d,c.d)+dot(float3(corner),penalty);
         if(slab) c.score-=6.*pow(geoUnit(geoAvalanche(c.key^0x79aaf893u)),23./15.625);
         geoConsider(pair,c);
     }
@@ -208,20 +233,20 @@ float geoFissure(GeoPair p,float3 q,uint seed,float chance) {
     float gap=p.b.score-p.a.score;
     if(dice.x>=chance || gap>.9) return 0.;
     float3 normal=(p.b.d-p.a.d)*(p.a.key<p.b.key?1.:-1.);
-    float span=max(.00001,length(normal));
-    normal/=span;
+    float inverseSpan=rsqrt(max(1.e-10,dot(normal,normal)));
+    normal*=inverseSpan;
     float3 t=normalize(cross(normal,abs(normal.y)<.8?float3(0,1,0):float3(1,0,0)));
-    float s=gap/(2.*span)*(p.a.key<p.b.key?-1.:1.);
+    float s=gap*(.5*inverseSpan)*(p.a.key<p.b.key?-1.:1.);
     float offset=dot(.5*(p.a.d+p.b.d),t)+.42*(dice.y-.5);
     float age=abs(s)/(.79*(.48+.52*dice.z));
     // Bound the two value noises by .0365 together, and width by
     // .019. Only samples inside this tube need the noise or guard.
     float lineDistance=offset-s*(dice.y-.5)*.84;
     [branch] if(abs(lineDistance)>.056 || age>1.001 || s>.116) return 0.;
-    float kink=.054*(geoNoise(q*7.5,key)-.5)+.019*(geoNoise(q*23.,key)-.5);
+    float kink=.054*(geoFineNoise(q*7.5,key)-.5)+.019*(geoFineNoise(q*23.,key)-.5);
     float width=.019*max(.16,1.-.84*age);
     float cut=saturate(1.-abs(lineDistance-kink)/width);
-    float guard=smoothstep(.245,.395,min(length(p.a.d),length(p.b.d)));
+    float guard=smoothstep(.245,.395,sqrt(min(dot(p.a.d,p.a.d),dot(p.b.d,p.b.d))));
     return cut*(1.-smoothstep(.028,.115,s))*(1.-smoothstep(.42,1.,age))*
         guard*smoothstep(0.,.14,p.third-p.b.score);
 }
@@ -288,36 +313,33 @@ float2 geoBedding(float3 p,float h,uint seed) {
     return float2(weak,cut);
 }
 
-// Contract a 3D Voronoi polyhedron with its bisector half-spaces.
-// The 6-norm rounds the intersections, retaining RiverV6 face support.
-// At every sample, 27 candidates suffice because the owner is within
-// sqrt(3)*.715 < 1.285 lattice units. Contraction clips unsupported cells.
+// The restricted search can miss a jittered site on the opposite
+// side. Keep the original site hash, displacement and anchor algebra.
 GeoSite geoNearest(float3 q,uint stream,out int3 owner) {
     int3 base=int3(floor(q));
     float3 local=frac(q)-.5;
     GeoSite hit;
     hit.score=100.;
     hit.key=0;
-    hit.d=0.;
-    owner=base;
-    [loop] for(int z=-1;z<=1;++z)
-#if (!defined(GEO_UNPRUNED) || defined(GEO_MATCH_LOOPS)) && !defined(GEO_LOOP_NEAREST)
-    [unroll]
-#else
-    [loop]
-#endif
-    for(int y=-1;y<=1;++y)
-    [unroll] for(int x=-1;x<=1;++x) {
-        int3 offset=int3(x,y,z);
-        uint key=geoOffsetKey(base,offset,stream);
+    int winner=0;
+    int3 side=geoOctant(local);
+    uint3 a=geoAxisKeys(base,0),b=geoAxisKeys(base,side);
+    uint4 xy=uint4(a.x,b.x,a.x,b.x)^uint4(a.yy,b.yy);
+    float3 penalty=2.*geoBorder(local);
+    [unroll] for(int i=0;i<8;++i) {
+        int3 corner=geoCorner(i);
+        int3 offset=side*corner;
+        uint key=geoAvalanche(xy[i&3]^(i<4?a.z:b.z)^stream);
         float3 delta=float3(offset)-local+.43*(geoRandom(key)-.5);
-        float score=dot(delta,delta);
+        float score=dot(delta,delta)+dot(float3(corner),penalty);
         bool best=score<hit.score;
         hit.key=best?key:hit.key;
-        hit.d=best?delta:hit.d;
-        owner=best?base+offset:owner;
+        winner=best?i:winner;
         hit.score=min(hit.score,score);
     }
+    int3 d=side*geoCorner(winner);
+    owner=base+d;
+    hit.d=float3(d)-local+.43*(geoRandom(hit.key)-.5);
     return hit;
 }
 
@@ -337,8 +359,8 @@ static const float3x3 geoFrame=float3x3(
 GeoObject geoStone(float3 p,uint stream,uint band,float rate,float rounded,float warp,float gaps) {
     float2 axis=geoRotation[band];
     float3 q=geoRotate(mul(geoFrame,p)*rate,axis)+float3(15.17,7.53,29.89);
-    float n=geoNoise(q*1.15,stream+1)-.5;
-    float m=geoNoise(q*2.31,stream+2)-.5;
+    float n=geoFineNoise(q*1.15,stream+1)-.5;
+    float m=geoFineNoise(q*2.31,stream+2)-.5;
     q+=.16*warp*float3(n,m,-n+.26*m);
     int3 owner;
     GeoSite site=geoNearest(q,stream,owner);
@@ -350,23 +372,21 @@ GeoObject geoStone(float3 p,uint stream,uint band,float rate,float rounded,float
     result.anchor=mul(geoRotate((float3(owner)+.5+jitter-float3(15.17,7.53,29.89))*(128./rate),axis*float2(1.,-1.)),geoFrame);
     if(dice.x<gaps) return result;
     float3 r=-site.d;
-    float peak=0.,total=0.;
-    [loop] for(int z=-1;z<=1;++z)
-#ifdef GEO_UNROLL_PLANE
-    [unroll]
-#else
-    [loop]
-#endif
-    for(int y=-1;y<=1;++y)
-    [unroll] for(int x=-1;x<=1;++x) {
-        int3 offset=int3(x,y,z);
-        uint h=geoOffsetKey(owner,offset,stream);
-        float3 d=float3(offset)+.43*(geoRandom(h)-.5)-jitter;
-        float plane=max(0.,2.*dot(d,r)/max(dot(d,d),1.e-6));
-        peak=max(peak,plane);
-        float cube=plane*plane*plane;
-        total+=cube*cube;
-    }
+    // Use each axial neighbor's expected center. Keep the actual
+    // jitter of the winning stone. The mean extra squared distance
+    // from neighbor jitter is 3*(.43^2/12) = .046225.
+    float common=1.046225+dot(jitter,jitter);
+    float projection=dot(jitter,r);
+    // Blend across the center so a face swap introduces no step.
+    float3 side=clamp(16.*r,-1.,1.);
+    float3 face=2.*max(0.,abs(r)-projection)/(common-2.*side*jitter);
+    float peak=max(face.x,max(face.y,face.z));
+    float3 edge=.5*(face+face.yzx);
+    float corner=(face.x+face.y+face.z)/3.;
+    float3 a3=face*face*face;
+    float3 e3=edge*edge*edge;
+    float c3=corner*corner*corner;
+    float total=dot(a3,a3)+dot(e3,e3)+c3*c3;
     float rho=peak/(.89*(.78+.29*dice.y));
     float facet=min(1.-.24*rho,(1.-rho)*(2.15+.65*dice.z));
     float3 shape=geoRandom(geoAvalanche(site.key+16));
@@ -400,11 +420,11 @@ GeoObject geoDeposit(float3 p,GeoObject rock,float loose,float rounding,float sa
     float pockets=geoNoise(p*3.3,seed+291);
     float flow=geoNoise(p*float3(9.,6.,4.),seed+315);
     float bed=-.023+.047*(pockets-.5)+.020*(flow-.5);
-    float dust=.0007*(geoNoise(p*207.,seed+2)-.5)+.0003*(geoNoise(p*440.,seed+83)-.5);
+    float dust=.0007*(geoFineNoise(p*207.,seed+2)-.5)+.0003*(geoFineNoise(p*440.,seed+83)-.5);
     float substrate=bed+dust/.86;
     float level=lerp(.103,-.041,loose)+.166*sand;
     level*=infill;
-    // The full nearest-site search gives |r| <= sqrt(3)*.715.
+    // Including the containing cell gives |r| <= sqrt(3)*.715.
     // Thus chip <= .5 + .25*sqrt(3)*.5*|r| < .77. For t>0 the
     // cap uses |v| < sqrt(1.066/.23), giving height < .66.
     const float maxStone=.78;
@@ -421,13 +441,11 @@ GeoObject geoDeposit(float3 p,GeoObject rock,float loose,float rounding,float sa
     float frequency=rate/(1.94*1.94);
     [loop] for(uint j=0;j<7;++j) {
 #ifndef GEO_UNPRUNED
-        // Preserve the original stop rule when the key is zero
-        // (also used as the empty sentinel in this loop).
         if(best.h>(best.key==0?1.:maxStone)/frequency+1.e-7) break;
 #endif
         float gain=j==0?saturate(loose-sand):(j==1?loose:1.);
 #ifndef GEO_UNPRUNED
-        if(gain>0. && (best.key==0 || best.h<=maxStone*gain/frequency+1.e-7))
+        if(gain>0.)
 #endif
         {
             GeoObject stone=geoStone(p,seed+0xaed3cb29u*j,j%5,frequency,rounding,warpAmount,gaps);
@@ -438,17 +456,9 @@ GeoObject geoDeposit(float3 p,GeoObject rock,float loose,float rounding,float sa
         if(j>=2) gaps*=.48;
     }
     best.h+=substrate;
-#ifndef GEO_UNPRUNED
-    // At most .135 from the three bank noises. Skip them when even
-    // the highest bank cannot retain grains on this stone.
-    [branch] if(best.h>max(bed,topBound)+1.9*grainSize+1.e-6) {
-        if(rock.h>=best.h) return rock;
-        return best;
-    }
-#endif
     float3 q=p*rate;
-    float bank=.153*(geoNoise(q*.225,seed+5)-.5)+.085*(geoNoise(q*.79,seed+14)-.5)
-              +.032*(geoNoise(q*2.7,seed+31)-.5);
+    float bank=.153*(geoNoise(q*.225,seed+5)-.5)+.085*(geoFineNoise(q*.79,seed+14)-.5)
+              +.032*(geoFineNoise(q*2.7,seed+31)-.5);
     float depth=max(0.,level+bank)/rate;
     float top=bed+depth;
     float exposed=max(0.,best.h-top);
@@ -460,7 +470,7 @@ GeoObject geoDeposit(float3 p,GeoObject rock,float loose,float rounding,float sa
         [loop] for(uint k=0;k<3;++k) {
             float size=2.5/float(1u<<k);
             float3 uv=z/size;
-            float threshold=geoNoise(uv,seed+38*k)-.5-.32*(geoNoise(uv*.61,seed+55)-.5);
+            float threshold=geoFineNoise(uv,seed+38*k)-.5-.32*(geoFineNoise(uv*.61,seed+55)-.5);
             float keep=smoothstep(.04,.31,threshold+.12*fill-.19*(1.-retention));
             rise+=size*.155*keep;
         }
@@ -609,8 +619,8 @@ GeoSample geoGenerate(float3 world,float4 weights,uint seed,uint octaves,float4 
     result.albedo=geoPalette(localWeights,winner.component,winner.key,result.paletteID);
     if(winner.component==0) {
         float weather=geoNoise(p*4.8,seed+821);
-        float bleach=geoNoise(p*21.6,seed+157);
-        float fleck=geoNoise(p*95.7,seed+199);
+        float bleach=geoFineNoise(p*21.6,seed+157);
+        float fleck=geoFineNoise(p*95.7,seed+199);
         pigment+=.36*(weather-.5)+.22*(bleach-.5)+.17*(fleck-.5);
         result.albedo*=clamp(pigment+bands.x,.32,1.8)*lerp(1.,float3(.75,.595,.445),saturate(weak));
         result.albedo*=1.+float3(1.,1.4,1.62)*saturate(bands.z);

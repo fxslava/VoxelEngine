@@ -121,16 +121,23 @@ public:
     }
     U evictions=0, refreshes=0, pressureVisits=0;
     void begin() { ranked=false; victims.clear(); pinned=evictions=refreshes=pressureVisits=0; }
-    void pressure(uint64_t epoch,U grants) {
+    void pressure(uint64_t epoch,U grants,bool hierarchical=false) {
         ranked=true;
         const auto since=core::virtualPages::retainSince(epoch,true);
-        // Walk cold owners only. Bound ranking scratch by dispatch size.
-        // Pinned dependencies and outstanding work never enter the match.
-        const auto wanted=std::min<size_t>(size()-std::min(size(),pinned),size_t(grants)+32);
-        for (U i=first;i!=invalid && victims.size()<wanted;i=node(i).newer) {
+        // The control bounds candidate count by dispatch size. Hierarchical
+        // modes consider all unpinned owners for dependency-safe eviction.
+        auto consider=[&](U i) {
             ++pressureVisits;
             const auto& n=node(i);
             if (n.use!=epoch && (n.ready || n.dirty)) victims.push_back(i);
+        };
+        if(hierarchical) {
+            // Ranking is total. Scan contiguous blocks instead of following
+            // the entire LRU chain in last frame's camera order.
+            for(U i=0,end=size();i<end;++i) consider(i);
+        } else {
+            const auto wanted=std::min<size_t>(size()-std::min(size(),pinned),size_t(grants)+32);
+            for(U i=first;i!=invalid && victims.size()<wanted;i=node(i).newer) consider(i);
         }
         // Unpublished work is not supply. With no spare slots, prefer
         // replacing an invalidated or cold page over recent coverage.
@@ -138,21 +145,25 @@ public:
             return n.dirty ? 2u : unsigned(core::virtualPages::cold(n.visible,since));
         };
         auto count=std::min<size_t>(grants,victims.size());
-        std::partial_sort(victims.begin(),victims.begin()+count,victims.end(),[&](U i,U j){
+        auto earlier=[&](U i,U j){
             const auto& a=node(i); const auto& b=node(j);
+            // All funded keys pin every parent. Unfunded children must
+            // leave before a ready parent, even for a short reservation.
+            if(hierarchical && a.key.lod!=b.key.lod) return a.key.lod<b.key.lod;
             return core::virtualPages::evictFirst(priority(a),a.visible,a.key,
                                                   priority(b),b.visible,b.key);
-        });
+        };
+        if(hierarchical) {
+            if(count<victims.size())
+                std::nth_element(victims.begin(),victims.begin()+count,victims.end(),earlier);
+            std::sort(victims.begin(),victims.begin()+count,earlier);
+        } else std::partial_sort(victims.begin(),victims.begin()+count,victims.end(),earlier);
         victims.resize(count);
         std::reverse(victims.begin(),victims.end());
     }
-    U invalidate(const Settings& s, std::vector<Key>& withdrawn) {
+    U invalidate(const Settings& s, std::vector<Key>& withdrawn, bool hierarchical=false) {
         U count=0;
-        core::virtualPages::refresh(map,[&](Key key) {
-            return std::any_of(s.dirty.begin(),s.dirty.end(),[&](const auto& region) {
-                return overlaps(key,s,region);
-            });
-        },[&](Key key,U slot) {
+        auto mark=[&](Key key,U slot) {
             auto& n=node(slot);
             if (n.ready) withdrawn.push_back(key);
             n.ready=false; n.dirty=true; n.gen=++serial; ++count;
@@ -163,7 +174,23 @@ public:
                 first=slot;
             }
             if (observe) observe("dirty",key,slot,n.gen);
-        });
+        };
+        core::virtualPages::refresh(map,[&](Key key) {
+            return std::any_of(s.dirty.begin(),s.dirty.end(),[&](const auto& region) {
+                return overlaps(key,s,region);
+            });
+        },mark);
+        // Reverse of coverTaps at a single step. A dirty parent also
+        // withdraws children whose interpolation support reaches it.
+        if(hierarchical) for(size_t i=0;i<withdrawn.size();++i) {
+            const Key p=withdrawn[i];
+            if(p.lod<=-4) continue;
+            for(int z=-1;z<=1;++z) for(int y=-1;y<=1;++y) for(int x=-1;x<=1;++x) {
+                const Key child{2*p.x+x,2*p.y+y,2*p.z+z,p.lod-1};
+                const U slot=slotOf(child);
+                if(slot!=invalid) mark(child,slot);
+            }
+        }
         return count;
     }
     Ticket reserve(Key k,uint64_t epoch,std::vector<Key>* removed=nullptr) {
@@ -275,8 +302,9 @@ public:
     // discards all pages, so no dependent survivors need a repair.
     std::vector<Key> removed;
     U invalidated=0, admitted=0;
+    bool hierarchical=false;
     U invalidate(Settings& s) {
-        invalidated=s.dirty.empty() ? 0u : decoded.invalidate(s,withdrawn);
+        invalidated=s.dirty.empty() ? 0u : decoded.invalidate(s,withdrawn,hierarchical);
         s.dirty.clear();
         return invalidated;
     }
@@ -328,6 +356,7 @@ public:
     }
     Batch plan(const std::vector<Key>& demand, Settings& s, U limit, const MaterialCamera* eye=nullptr){
         configure(s); ++epoch;
+        hierarchical=s.geology && eye && eye->scheduler;
         jobs.clear();updates.clear();tickets.clear();
         removed.swap(withdrawn);
         withdrawn.clear();

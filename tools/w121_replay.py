@@ -15,6 +15,7 @@ PROFILES = [(256, .5), (512, 1), (256, 1), (512, .5)]
 
 def configure(root, pool, target, budget):
     os.environ.pop('ISOLITH_GEO_MOVING_BATCH',None)
+    os.environ.setdefault('ISOLITH_GEO_GPU','0')  # Historical CPU control
     os.environ['ISOLITH_GEO_RETAIN']='1'
     os.environ.update(ISOLITH_GEO_FIELDS=str(root/'fields/granite/Mountain.vvf'),
         ISOLITH_MATERIALS='1', ISOLITH_GEO_ENABLE='1', ISOLITH_GEO_EVAL='1',

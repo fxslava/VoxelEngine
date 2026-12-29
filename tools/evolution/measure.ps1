@@ -2,7 +2,8 @@ param([Parameter(Mandatory)][string]$Root,
       [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$Label,
       [Parameter(Mandatory)][string[]]$Ids,
       [ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$Dataset='train',
-      [int]$Rounds=10,[ValidateRange(0,2)][int]$Quality=1)
+      [int]$Rounds=10,[ValidateRange(0,2)][int]$Quality=1,
+      [switch]$KeepIdentical)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 if($Rounds -lt 2 -or $Rounds%2){throw 'Use even paired rounds'}
@@ -18,7 +19,7 @@ $seen=@{}
         }
     }
     $key=($info.stages.psobject.Properties.Value.hash -join '-')
-    if($seen.ContainsKey($key)) { Write-Host "Identical objects $id = $($seen[$key])"; continue }
+    if(!$KeepIdentical -and $seen.ContainsKey($key)) { Write-Host "Identical objects $id = $($seen[$key])"; continue }
     $seen[$key]=$id
     $id
 }

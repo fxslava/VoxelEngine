@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ISOLITH · Material feedback</title>
+<style>__STYLE__
+.bar{grid-template-columns:134px 1fr 85px}
+@media(max-width:520px){.bar{grid-template-columns:112px 1fr 72px;font-size:12px}}
+</style></head>
+<body>
+<header><div class="wrap"><nav><span class="tag">ISOLITH &nbsp; / &nbsp; RTX 5070</span><div class="tools"><a href="report.html">Generator report</a><a href="scheduler.html">Scheduling</a><a href="feedback/audit.md">Pipeline audit</a><a href="#distance">Distance</a><a href="#visuals">Visuals</a><a href="feedback/notes.md">Analysis ↗</a></div></nav>
+<h1>Material feedback</h1><p>Compare the original feedback pass with four sampling rates using P7a, the default generator, and P14b, the visually accepted experimental alternative.</p></div></header>
+<main><noscript>Enable JavaScript to inspect the local benchmark results.</noscript>
+<section id="timing">
+<div class="row"><h2>Residency and frame cost</h2><span class="tag">Native DX12 Release · Mountain · 4,096 pages per frame</span></div>
+<p>GPU 1× separates sampling from compaction at full resolution. GPU 2×, 4× and 8× select one original pixel in each 2×2, 4×4 or 8×8 tile per frame. GPU 8× visits all 64 offsets in each complete tile over an aligned 64-frame cycle.</p>
+<div class="controls"><label>Shader <select id="shader"><option>Both</option><option>P7a</option><option>P14b</option></select></label></div>
+<div id="phases" class="tabs"></div>
+<p class="small">One trial per configuration. Compare Original with GPU 1× to isolate the change in pipeline, then compare the four GPU rates. Host work remains in the pipeline. See the <a href="feedback/sampling.md">sampling design</a> for temporal coverage and Halton phase.</p>
+<p class="small" id="sample"></p>
+<div class="grid"><article><h3>Exact pixel coverage</h3><div id="exactBars"></div></article>
+<article><h3>Gather + compaction · GPU ms per frame</h3><div id="timeBars"></div></article></div>
+<div id="stages"></div>
+<p class="small">Original performs both operations in one pass. Each total for a split path includes both stages. Speedup divides Original time by the selected time for the same shader. All stage times are means in milliseconds per frame.</p>
+<div id="frames"></div>
+<p class="small">P50, P95 and P99 describe frame duration in milliseconds. The CPU percentiles cover the full CPU frame. Wait is the mean CPU frame-ring wait where instrumented.</p>
+<div id="convergence"></div>
+<div id="residency"></div>
+<p class="small">Coverage weights visible pixels. Deficit is the mean positive mip shortfall over covered pixels. A dash indicates missing data.</p>
+<div id="work"></div>
+<p class="small">Counts and transferred bytes are means per frame. See the <a href="feedback/notes.md">measurement notes</a> for the scope of each counter.</p>
+</section>
+<section id="distance">
+<div class="row"><h2>Coverage by distance</h2><span class="tag" id="window"></span></div>
+<div id="bands" class="tabs"></div>
+<div id="bandTable"></div>
+<p class="small">Distances are measured in metres. Visible pixels are summed over the selected phase. Empty distance bands have no coverage estimate. Select another phase in <a href="#timing">frame cost</a>.</p>
+</section>
+<section id="visuals">
+<div class="row"><h2>Matched views</h2><span class="tag">Mountain · 4,096 pages per frame</span></div>
+<p>These captures use a separate visual trial. Frame numbers refer to that trial. Timing selections above do not change these images.</p>
+<div id="shots" class="tabs"></div>
+<div class="controls"><label>Image <select id="mode"><option value="view">Shaded</option><option value="heat">Residency heatmap</option></select></label>
+<button id="compare">Compare shaders</button><button id="swap">Swap sides</button></div>
+<div class="controls row"><div class="tools"><label>Left <select id="leftShader"></select></label><select aria-label="Left path" id="left"></select></div>
+<div class="tools"><label>Right <select id="rightShader"></select></label><select aria-label="Right path" id="right"></select></div></div>
+<div id="frame"><img id="imgB" alt="Right view"><img id="imgA" alt="Left view"><div id="divider"></div></div>
+<input type="range" min="0" max="100" step="0.1" value="50" aria-label="Reveal left view" id="swipe">
+<div class="row"><a id="openA" target="_blank">Left image ↗</a><span id="caption" class="small"></span><a id="openB" target="_blank">Right image ↗</a></div>
+<p class="small legend" id="legend" hidden><span><i style="background:#1b9a73"></i>Exact</span><span><i style="background:#3cc8ea"></i>Fine only</span><span><i style="background:#fad556"></i>≤1 mip</span><span><i style="background:#f38b2b"></i>≤2 mips</span><span><i style="background:#de3d3a"></i>&gt;2 mips</span><span><i style="background:#d24ec9"></i>Uncovered</span><span><i style="background:#171d27"></i>Sky</span></p>
+</section>
+<footer class="tools"><a href="report.html">Generator report</a><a href="feedback/notes.md">Feedback analysis</a><a href="feedback/audit.md">Pipeline audit</a><a href="feedback/windows.csv">Window statistics</a><a href="feedback/distance.csv">Distance data</a></footer>
+</main><script>
+const data=__DATA__
+const $=id=>document.getElementById(id)
+const {stats,distance,images,bands,phases,shaders,paths}=data
+const keys=Object.keys(paths)
+const unique=items=>[...new Set(items)]
+const num=(n,d=2)=>n==null?'—':n.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d})
+const pct=n=>n==null?'—':n>0&&n<.000005?'&lt;0.001%':n<1&&n>.999995?'&gt;99.999%':num(n*100,3)+'%'
+const title=s=>paths[s]
+const label=r=>`<b class="${r.id}">${r.id}</b> · ${title(r.key)}`
+const opts=a=>a.map(v=>`<option>${v}</option>`).join('')
+const tab=(v,name,selected,fn)=>`<button aria-pressed="${v===selected}" onclick="${fn}('${v}')">${name}</button>`
+function table(head,rows){
+  const cells=(values,tag)=>'<tr>'+values.map(v=>`<${tag}>${v}</${tag}>`).join('')+'</tr>'
+  return `<div class="sheet"><table><thead>${cells(head,'th')}</thead><tbody>${rows.map(r=>cells(r,'td')).join('')}</tbody></table></div>`
+}
+function bars(rows,key,rate=false){
+  const peak=rate?1:Math.max(...rows.map(r=>r[key]),.001)
+  return rows.map(r=>{
+    const v=r[key],fill=r.id==='P7a'?'var(--teal)':'var(--plum)'
+    return `<div class="bar"><span>${label(r)}</span><div class="track"><b style="width:${100*v/peak}%;background:${fill}"></b></div><strong>${rate?pct(v):num(v,3)}</strong></div>`
+  }).join('')
+}
+let phase='cold',band=0,frame=13
+const selection=r=>($('shader').value==='Both'||$('shader').value===r.id)
+const order=(a,b)=>keys.indexOf(a.key)-keys.indexOf(b.key)||shaders.indexOf(a.id)-shaders.indexOf(b.id)
+function choose(v){phase=v;draw()}
+function draw(){
+  const all=stats.filter(selection)
+  const windows=Object.keys(phases).filter(k=>all.some(r=>r.phase===k))
+  if(!windows.includes(phase))phase=windows[0]
+  $('phases').innerHTML=windows.map(v=>tab(v,phases[v],phase,'choose')).join('')
+  const rows=all.filter(r=>r.phase===phase).sort(order)
+  const trial=['stop','turn','teleport','edit'].includes(phase)
+  const span=unique(rows.map(r=>r.frames)).join(' / ')
+  $('sample').textContent=`${trial?'Separate visual trial':'Timed route'} · ${span} frames per window · ${rows.length} shader and path combinations${trial?' · Capture overhead can affect frame times.':''}`
+  $('exactBars').innerHTML=bars(rows,'exact',true)
+  const profile=rows.map(r=>({...r,total:r.key==='original1'?r.feedback_ms:
+    (r.feedback_ms==null||r.compact_ms==null?null:r.feedback_ms+r.compact_ms)}))
+  $('timeBars').innerHTML=bars(profile,'total')
+  $('stages').innerHTML=table(['Shader · Path','Gather','Compact','Total','Speedup','Plan GPU','Plan CPU','Publish','Bake','Detail'],
+    profile.map(r=>{
+      const base=profile.find(t=>t.id===r.id&&t.key==='original1').total
+      return [label(r),num(r.feedback_ms,4),num(r.compact_ms,4),num(r.total,4),base>0&&r.total>0?num(base/r.total)+'×':'—',
+        ...['plan_ms','plan_cpu_ms','publication_ms','bake_ms','detail_ms'].map(k=>num(r[k],4))]
+    }))
+  $('frames').innerHTML=table(['Shader · Path','GPU P50','GPU P95','GPU P99','CPU P50','CPU P95','CPU P99','Wait'],
+    rows.map(r=>[label(r),...['gpu_p50','gpu_p95','gpu_p99','cpu_p50','cpu_p95','cpu_p99','wait_ms'].map(k=>num(r[k],3))]))
+  const hit=v=>v==null?'<b style="color:#9e4c29">Miss</b>':num(v,0)
+  $('convergence').innerHTML=phase==='cold'?table(['Sustained exact residency','Global frame','Global ms','Near frame','Near ms'],
+    rows.map(r=>[label(r),hit(r.global_frame),num(r.global_ms),hit(r.near_frame),num(r.near_ms)]))+
+    '<p class="small">First frame that remains fully exact through the end of the stationary window. A miss means the target was not sustained. See <a href="feedback/notes.md">analysis</a> for the near region.</p>':''
+  $('residency').innerHTML=table(['Coverage','Exact','Fallback','Uncovered','Near exact','Mean deficit · mips'],
+    rows.map(r=>[label(r),pct(r.exact),pct(r.fallback),pct(r.uncovered),pct(r.near_exact),num(r.deficit,4)]))
+  $('work').innerHTML=table(['Shader · Path','Samples','Readback B','Raw B','Requests','Hits','Generated','Retained','Evicted'],
+    rows.map(r=>[label(r),num(r.samples,0),...['readback_bytes','raw_bytes','requests','hits','generated','retained','evictions'].map(k=>num(r[k],1))]))
+  $('window').textContent='Mountain · '+phases[phase]
+  selectBand(band)
+}
+function selectBand(value){
+  band=+value
+  $('bands').innerHTML=bands.map((v,i)=>tab(i,v,band,'selectBand')).join('')
+  const available=distance.filter(r=>selection(r)&&r.phase===phase&&r.band===band)
+  const rows=stats.filter(r=>selection(r)&&r.phase===phase).sort(order)
+  const bandRows=rows.map(r=>{
+    const d=available.find(i=>i.id===r.id&&i.key===r.key)
+    if(!d||!d.visible)return [label(r),d&&d.visible===0?'0':'—','—','—','—','—','—','—']
+    return [label(r),num(d.visible,0),pct(d.exact),pct(d.fallback),pct(d.uncovered),num(d.deficit,4),pct(d.within_two),pct(d.fine_only)]
+  })
+  $('bandTable').innerHTML=table(['Shader · Path','Visible pixels','Exact','Fallback','Uncovered','Deficit · mips','Within two · coarse','Fine only'],bandRows)
+}
+function shot(v){
+  frame=+v
+  $('shots').innerHTML=unique(images.map(i=>i.frame)).map(f=>tab(f,images.find(i=>i.frame===f).title+' · '+f,frame,'shot')).join('')
+  picture()
+}
+function picture(){
+  const mode=$('mode').value
+  $('legend').hidden=mode!=='heat'
+  for(const [side,key] of [['left','A'],['right','B']]){
+    const image=images.find(i=>i.frame===frame&&i.id===$(side+'Shader').value&&i.key===$(side).value)
+    const text=`${image.id} · ${title(image.key)}`
+    $('img'+key).src=image[mode]
+    $('img'+key).alt=`${text} · ${image.title} · ${mode}`
+    $('open'+key).href=image[mode]
+    $('open'+key).textContent=text+' ↗'
+  }
+  $('caption').textContent=`Frame ${frame} · Drag to compare`
+}
+$('swipe').oninput=()=>{
+  $('divider').style.left=$('swipe').value+'%'
+  $('imgA').style.clipPath='inset(0 '+(100-$('swipe').value)+'% 0 0)'
+}
+$('compare').onclick=()=>{
+  $('leftShader').value='P7a'
+  $('rightShader').value='P14b'
+  $('left').value=$('right').value
+  picture()
+}
+$('swap').onclick=()=>{
+  for(const suffix of ['','Shader']){
+    const a=$('left'+suffix),b=$('right'+suffix),temp=a.value
+    a.value=b.value
+    b.value=temp
+  }
+  picture()
+}
+$('shader').onchange=draw
+$('leftShader').innerHTML=$('rightShader').innerHTML=opts(shaders)
+$('left').innerHTML=$('right').innerHTML=keys.map(k=>'<option value="'+k+'">'+title(k)+'</option>').join('')
+$('left').value='original1'
+$('right').value='gpu8'
+for(const k of ['mode','leftShader','rightShader','left','right'])$(k).onchange=picture
+draw()
+shot(frame)
+</script></body></html>

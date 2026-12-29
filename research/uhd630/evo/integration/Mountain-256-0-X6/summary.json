@@ -1,0 +1,147 @@
+{
+  "id": "X6",
+  "trial": 0,
+  "scene": "Mountain",
+  "pool": 256,
+  "target": 0.5,
+  "budget": 2048,
+  "stationary_frames": 102,
+  "resident": 64,
+  "resident_ms": 6335.583111499999,
+  "shots": [
+    100,
+    225
+  ],
+  "cold": {
+    "first": 1,
+    "last": 12,
+    "gpu": {
+      "n": 12,
+      "median": 44.39715385,
+      "p95": 49.279388399999995,
+      "maximum": 49.279388399999995
+    },
+    "pages": 20605.0,
+    "per_frame": 1717.0833333333333,
+    "useful": 12039.0,
+    "useful_per_frame": 1003.25,
+    "useful_per_s": 3623.500274470681,
+    "bake_ms": 176.24981,
+    "detail_ms": 5.3505134582,
+    "exact": 0.141634781139435,
+    "holes": 130339.0,
+    "invalidations": 0.0,
+    "refreshed": 0.0,
+    "elapsed_ms": 3322.4780151999994
+  },
+  "stationary": {
+    "first": 1,
+    "last": 102,
+    "gpu": {
+      "n": 102,
+      "median": 44.96736334999999,
+      "p95": 49.30646900000001,
+      "maximum": 49.72605130000001
+    },
+    "pages": 122962.0,
+    "per_frame": 1205.5098039215686,
+    "useful": 96303.0,
+    "useful_per_frame": 944.1470588235294,
+    "useful_per_s": 10888.18194531362,
+    "bake_ms": 1127.5806200000002,
+    "detail_ms": 31.2758445722,
+    "exact": 0.695170305496359,
+    "holes": 130339.0,
+    "invalidations": 0.0,
+    "refreshed": 0.0,
+    "elapsed_ms": 8844.727290899998
+  },
+  "flight": {
+    "first": 103,
+    "last": 126,
+    "gpu": {
+      "n": 24,
+      "median": 46.29760935,
+      "p95": 49.196052599999994,
+      "maximum": 49.307468400000005
+    },
+    "pages": 45056.0,
+    "per_frame": 1877.3333333333333,
+    "useful": 31464.0,
+    "useful_per_frame": 1311.0,
+    "useful_per_s": 22499.666200783133,
+    "bake_ms": 338.50425,
+    "detail_ms": 11.268293379,
+    "exact": 0.48888528216651295,
+    "holes": 1703695.0,
+    "invalidations": 0.0,
+    "refreshed": 0.0,
+    "elapsed_ms": 1398.4207462999984
+  },
+  "rapid": {
+    "first": 127,
+    "last": 138,
+    "gpu": {
+      "n": 12,
+      "median": 39.847089749999995,
+      "p95": 46.956726100000004,
+      "maximum": 46.956726100000004
+    },
+    "pages": 20480.0,
+    "per_frame": 1706.6666666666667,
+    "useful": 14680.0,
+    "useful_per_frame": 1223.3333333333333,
+    "useful_per_s": 32823.68896293452,
+    "bake_ms": 227.5612,
+    "detail_ms": 2.640064239,
+    "exact": 0.373680274513182,
+    "holes": 967239.0,
+    "invalidations": 0.0,
+    "refreshed": 0.0,
+    "elapsed_ms": 447.2379693999992
+  },
+  "sculpt": {
+    "first": 161,
+    "last": 170,
+    "gpu": {
+      "n": 10,
+      "median": 31.8036213,
+      "p95": 32.956871,
+      "maximum": 32.956871
+    },
+    "pages": 521.0,
+    "per_frame": 52.1,
+    "useful": 89.0,
+    "useful_per_frame": 8.9,
+    "useful_per_s": 275.31113232776255,
+    "bake_ms": 7.302807,
+    "detail_ms": 0.6677436828,
+    "exact": 0.9999698350694445,
+    "holes": 0.0,
+    "invalidations": 0.0,
+    "refreshed": 0.0,
+    "elapsed_ms": 323.2706183999999
+  },
+  "repaint": {
+    "first": 171,
+    "last": 226,
+    "gpu": {
+      "n": 56,
+      "median": 32.468828200000004,
+      "p95": 48.334137000000005,
+      "maximum": 49.1218834
+    },
+    "pages": 50498.0,
+    "per_frame": 901.75,
+    "useful": 41762.0,
+    "useful_per_frame": 745.75,
+    "useful_per_s": 12261.641196448592,
+    "bake_ms": 385.38167200000004,
+    "detail_ms": 13.5186367057,
+    "exact": 0.8088027227492559,
+    "holes": 0.0,
+    "invalidations": 45605.0,
+    "refreshed": 31300.0,
+    "elapsed_ms": 3405.9062184999966
+  }
+}

@@ -1,0 +1,146 @@
+[
+  {
+    "id": "Ref",
+    "scene": "Mountain",
+    "path": "visuals/224-Mountain-512-1-1-Ref.png",
+    "sha256": "5593fb9c9053cccb7e9b91365e2d313c49a0705d5a4dad213d57186e14dcb2e9",
+    "changed_pixels": 0,
+    "rgb_mae": 0.0
+  },
+  {
+    "id": "X6",
+    "scene": "Mountain",
+    "path": "visuals/224-Mountain-512-1-1-X6.png",
+    "sha256": "41f453530e008c3b92f56d4dc4907c21c1967c9c57618daa9d593ea4df02a7c8",
+    "changed_pixels": 150,
+    "rgb_mae": 0.0001023582175925926
+  },
+  {
+    "id": "P7a",
+    "scene": "Mountain",
+    "path": "visuals/224-Mountain-512-1-1-P7a.png",
+    "sha256": "6897224b435394d1d11c9e1ce520589380a27a9cb19f19000077c87ff69ec2b9",
+    "changed_pixels": 12649,
+    "rgb_mae": 0.005868055555555555
+  },
+  {
+    "id": "X4",
+    "scene": "Mountain",
+    "path": "visuals/224-Mountain-512-1-1-X4.png",
+    "sha256": "a0bf4757e809b86c3894b8b7d6c9390087b74632b51643a10a1f65277ad00bb1",
+    "changed_pixels": 85,
+    "rgb_mae": 5.787037037037037e-05
+  },
+  {
+    "id": "P16",
+    "scene": "Mountain",
+    "path": "visuals/224-Mountain-512-1-1-P16.png",
+    "sha256": "7c34f608f858aa7dccd1fe47fd93be8978614a4732f2e8223522793f171793a0",
+    "changed_pixels": 12948,
+    "rgb_mae": 0.006078559027777777
+  },
+  {
+    "id": "P14b",
+    "scene": "Mountain",
+    "path": "visuals/224-Mountain-512-1-1-P14b.png",
+    "sha256": "e2bbbd8807aa519fed4dd2bc43c8f2a2661f068a124c64148ac8a89df9faf9b9",
+    "changed_pixels": 852081,
+    "rgb_mae": 10.179896918402777
+  },
+  {
+    "id": "Ref",
+    "scene": "MountainCaves",
+    "path": "visuals/224-MountainCaves-512-1-1-Ref.png",
+    "sha256": "88400724fb2b702475d521351f55676487497f1643f58c11b9cd79343b445ed0",
+    "changed_pixels": 0,
+    "rgb_mae": 0.0
+  },
+  {
+    "id": "X6",
+    "scene": "MountainCaves",
+    "path": "visuals/224-MountainCaves-512-1-1-X6.png",
+    "sha256": "5f5bb417c61856af73e61d31bd571e68a6741baa2bec3bb8bf8cc576ab36fb7e",
+    "changed_pixels": 18,
+    "rgb_mae": 9.403935185185186e-06
+  },
+  {
+    "id": "P7a",
+    "scene": "MountainCaves",
+    "path": "visuals/224-MountainCaves-512-1-1-P7a.png",
+    "sha256": "44a8addfb1125e8a52da455a988b97964ab30416d1ba4394514a8e18138e434c",
+    "changed_pixels": 12533,
+    "rgb_mae": 0.0056843171296296294
+  },
+  {
+    "id": "X4",
+    "scene": "MountainCaves",
+    "path": "visuals/224-MountainCaves-512-1-1-X4.png",
+    "sha256": "a26f90748b6435dbdbe9e2b9eb12efcaabf00ac3c4dc4558167ba33412279eca",
+    "changed_pixels": 9,
+    "rgb_mae": 5.787037037037037e-06
+  },
+  {
+    "id": "P16",
+    "scene": "MountainCaves",
+    "path": "visuals/224-MountainCaves-512-1-1-P16.png",
+    "sha256": "b06eddaee60377db1361abbaecddccc1c3a267bd938d5c1e8edc397c02e4fe6d",
+    "changed_pixels": 12757,
+    "rgb_mae": 0.005871672453703704
+  },
+  {
+    "id": "P14b",
+    "scene": "MountainCaves",
+    "path": "visuals/224-MountainCaves-512-1-1-P14b.png",
+    "sha256": "f8cb9dd20ab1c487d1e0f5a089c3b697e0fa5f6cff2d32e95a2cea296577cc95",
+    "changed_pixels": 852475,
+    "rgb_mae": 10.183494646990741
+  },
+  {
+    "id": "Ref",
+    "scene": "Plates",
+    "path": "plate-Ref.png",
+    "sha256": "a89d23e81e0a021af01caf0c7c33f2dc8f1391b5d5fde49da036b7ace7b0744d",
+    "changed_pixels": 0,
+    "rgb_mae": 0.0
+  },
+  {
+    "id": "X6",
+    "scene": "Plates",
+    "path": "plate-X6.png",
+    "sha256": "a89d23e81e0a021af01caf0c7c33f2dc8f1391b5d5fde49da036b7ace7b0744d",
+    "changed_pixels": 0,
+    "rgb_mae": 0.0
+  },
+  {
+    "id": "P7a",
+    "scene": "Plates",
+    "path": "plate-P7a.png",
+    "sha256": "4f847bd71708ed08f8f48277c2bca94964040585f082a8a56e5f66f7036f3724",
+    "changed_pixels": 3647,
+    "rgb_mae": 0.004119025336371528
+  },
+  {
+    "id": "X4",
+    "scene": "Plates",
+    "path": "plate-X4.png",
+    "sha256": "a89d23e81e0a021af01caf0c7c33f2dc8f1391b5d5fde49da036b7ace7b0744d",
+    "changed_pixels": 0,
+    "rgb_mae": 0.0
+  },
+  {
+    "id": "P16",
+    "scene": "Plates",
+    "path": "plate-P16.png",
+    "sha256": "b198ab845dd5aba7cc81e04da0078d9e8430ce94c349e86b7fd0f8170f0b9117",
+    "changed_pixels": 3650,
+    "rgb_mae": 0.00405120849609375
+  },
+  {
+    "id": "P14b",
+    "scene": "Plates",
+    "path": "plate-P14b.png",
+    "sha256": "0bcd76f7ece8eccdc0df53c5bfd4b1f827347aec0c1dfe1fdc4e74da35b59976",
+    "changed_pixels": 370515,
+    "rgb_mae": 6.898775736490886
+  }
+]

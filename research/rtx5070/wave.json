@@ -1,0 +1,7 @@
+{
+  "probe": "WaveGetLaneCount",
+  "dataset": "p2048",
+  "samples": 131072,
+  "lanes": 32,
+  "sha256": "457911434ACAF9215FCBFF80D59CF4FAF0CF0CE836461D43B0CD311985097BD9"
+}

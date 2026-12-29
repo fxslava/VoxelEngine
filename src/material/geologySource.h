@@ -78,7 +78,7 @@ public:
             for(int j=0;j<3;j++) {
                 // Change already contains one linear-filter radius. Add
                 // the maximum stable anchor reach and coarsest AO footprint.
-                float halo=48.f+32.f*s.step;
+                const float halo=48.f+std::ldexp(32.f*s.step,s.refinement);
                 region[j]=event.lo[j]-halo;
                 region[j+3]=event.hi[j]+halo;
                 lo[j]=int(std::floor((event.lo[j]-geology::origin[j])/(4*geology::pitch)));

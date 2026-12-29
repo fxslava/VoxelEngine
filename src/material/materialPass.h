@@ -27,7 +27,7 @@ class MaterialPass {
     using Batch=wave6::Batch;
     // Feedback follows the targeted visible footprint, independently of physical slots.
     // Power-of-two capacities keep linear probing and the clear dispatch exact.
-    const U capacity=65536u << core::graphicsOption("ISOLITH_MATERIAL_FEEDBACK_SHIFT",0,0,2);
+    const U capacity=65536u << core::graphicsOption("ISOLITH_MATERIAL_FEEDBACK_SHIFT",0,0,3);
     // A compact 3-bit level cannot represent the extended hierarchy. Wide mode
     // stores exact signed relative coordinates and is selected before creating PSOs.
     const bool wide=core::graphicsOption("ISOLITH_MATERIAL_WIDE",1,0,1)!=0;
@@ -159,7 +159,7 @@ class MaterialPass {
         allocate("Material pool",pool,atlas.decoded.capacity()*1024,local,psRead,true);
         LOG_INFO("[Materials] Decoded atlas {} KiB", atlas.decoded.capacity());
         poolView=raw(pool);poolWrite=raw(pool,true);
-        const U edge=core::graphicsOption("ISOLITH_MATERIAL_CHUNK",0,0,16);
+        const U edge=core::graphicsOption("ISOLITH_MATERIAL_CHUNK",wave6::settings.geology?4:0,0,16);
         const U budget=core::graphicsOption("ISOLITH_INDIRECTION_MIB",64,1,512);
         tableBytes=index.init(atlas.decoded.capacity(),edge,budget);
         allocate("Material table",table,tableBytes,local,psRead,true);
@@ -568,7 +568,7 @@ public:
         const auto& s=wave6::settings;
         if(!s.enabled || frames.empty()) return {};
         return {pool.getGpuAddress(),table.getGpuAddress(),
-                {s.ox,s.oy,s.oz,s.step/16.f}, revision, publication};
+                {s.ox,s.oy,s.oz,s.step/16.f}, revision, publication, s.geology ? U(s.refinement) : 0u};
     }
     void schedule(renderGraph& graph,const RenderContext& ctx,
                   const core::virtualPages::Vista* vista=nullptr){

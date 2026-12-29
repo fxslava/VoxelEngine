@@ -125,26 +125,23 @@ void geoConsider(inout GeoPair pair,GeoSite c) {
     pair.a.score=min(pair.a.score,c.score);
 }
 
-// Stratify Rock 07 sites into a dense chip lattice and an independent
-// slab lattice. A slab represents the largest of 2.5^3 size variates.
-// For max(U_1...U_N)^23 the equivalent variate is U^(23/N).
-// Dense query-cell site score <= 3*.62^2=1.154. Sites outside 3^3
-// on that grid score >=1.38^2=1.904, beyond the .496 overlap band.
-// Outside coarse 3^3, score >= (2.5*1.29)^2-6 >4.40.
+// APPROXIMATE P3. Test the eight lattice centers enclosing the
+// sample, plus the three opposite face sites for displaced slab winners.
+// The search depends only on the warped world position, never page LOD.
+int3 geoOctant(float3 p) {
+    return int3(p.x<0.?-1:1,p.y<0.?-1:1,p.z<0.?-1:1);
+}
+int3 geoCorner(int i) {
+    return int3(i&1,(i>>1)&1,(i>>2)&1);
+}
 void geoBlocks(inout GeoPair pair,float3 q,uint seed,bool slab) {
     float stride=slab?2.5:1.;
     float3 grid=q/stride;
     int3 origin=int3(floor(grid));
     float3 local=frac(grid)-.5;
-    [loop] for(int z=-1;z<=1;++z)
-#ifdef GEO_UNROLL_BLOCK
-    [unroll]
-#else
-    [loop]
-#endif
-    for(int y=-1;y<=1;++y)
-    [unroll] for(int x=-1;x<=1;++x) {
-        int3 offset=int3(x,y,z);
+    int3 side=geoOctant(local);
+    [unroll] for(int i=0;i<11;++i) {
+        int3 offset=side*(i<8?geoCorner(i):-int3(i==8,i==9,i==10));
         GeoSite c;
         c.key=geoOffsetKey(origin,offset,seed);
         c.d=(float3(offset)-local+(geoRandom(c.key)-.5)*(slab?.42:.24))*stride;
@@ -278,10 +275,8 @@ float2 geoBedding(float3 p,float h,uint seed) {
     return float2(weak,cut);
 }
 
-// Contract a 3D Voronoi polyhedron with its bisector half-spaces.
-// The 6-norm rounds the intersections, retaining RiverV6 face support.
-// At every sample, 27 candidates suffice because the owner is within
-// sqrt(3)*.715 < 1.285 lattice units. Contraction clips unsupported cells.
+// The restricted search can miss a jittered site on the opposite
+// side. Keep the original site hash, displacement and anchor algebra.
 GeoSite geoNearest(float3 q,uint stream,out int3 owner) {
     int3 base=int3(floor(q));
     float3 local=frac(q)-.5;
@@ -290,15 +285,9 @@ GeoSite geoNearest(float3 q,uint stream,out int3 owner) {
     hit.key=0;
     hit.d=0.;
     owner=base;
-    [loop] for(int z=-1;z<=1;++z)
-#if (!defined(GEO_UNPRUNED) || defined(GEO_MATCH_LOOPS)) && !defined(GEO_LOOP_NEAREST)
-    [unroll]
-#else
-    [loop]
-#endif
-    for(int y=-1;y<=1;++y)
-    [unroll] for(int x=-1;x<=1;++x) {
-        int3 offset=int3(x,y,z);
+    int3 side=geoOctant(local);
+    [unroll] for(int i=0;i<8;++i) {
+        int3 offset=side*geoCorner(i);
         uint key=geoOffsetKey(base,offset,stream);
         float3 delta=float3(offset)-local+.43*(geoRandom(key)-.5);
         float score=dot(delta,delta);
@@ -341,15 +330,16 @@ GeoObject geoStone(float3 p,uint stream,uint band,float rate,float rounded,float
     if(dice.x<gaps) return result;
     float3 r=-site.d;
     float peak=0.,total=0.;
-    [loop] for(int z=-1;z<=1;++z)
-#ifdef GEO_UNROLL_PLANE
-    [unroll]
-#else
-    [loop]
-#endif
-    for(int y=-1;y<=1;++y)
-    [unroll] for(int x=-1;x<=1;++x) {
-        int3 offset=int3(x,y,z);
+    // Keep all six axial faces and twelve edge neighbors. Omit only
+    // the eight diagonal corner planes and the degenerate self plane.
+    static const int3 planes[18]={
+        int3(0,-1,-1),int3(-1,0,-1),int3(0,0,-1),int3(1,0,-1),int3(0,1,-1),
+        int3(-1,-1,0),int3(0,-1,0),int3(1,-1,0),int3(-1,0,0),int3(1,0,0),
+        int3(-1,1,0),int3(0,1,0),int3(1,1,0),
+        int3(0,-1,1),int3(-1,0,1),int3(0,0,1),int3(1,0,1),int3(0,1,1)
+    };
+    [unroll] for(int i=0;i<18;++i) {
+        int3 offset=planes[i];
         uint h=geoOffsetKey(owner,offset,stream);
         float3 d=float3(offset)+.43*(geoRandom(h)-.5)-jitter;
         float plane=max(0.,2.*dot(d,r)/max(dot(d,d),1.e-6));

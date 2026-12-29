@@ -77,8 +77,6 @@ public:
     Dab brush;
     float spacing = .25f;
     bool voxel = false;
-    uint64_t layers[2] = {1, 2};
-    int orders[2] = {0, 1};
 
     void draw(const EditorShortcuts& keys);
     void handleCommands(EditorShortcuts& keys);
@@ -86,7 +84,6 @@ public:
     const char* normalModeName() const;
     bool normalLocked() const { return brush.projection.alignment != Alignment::Live; }
     void setMode(bool volume);
-    bool validTarget() const { return layers[voxel] && layers[0] != layers[1]; }
 private:
     using Alignment = compute::svo::BrushAlignment;
     Alignment locked = Alignment::Averaged;

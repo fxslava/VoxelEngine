@@ -470,15 +470,6 @@ void SculptPalette::draw(const EditorShortcuts& keys) {
         ImGui::SetItemTooltip("Toggle normal lock    %s",label(Action::ToggleNormalLock));
     }
     if(!feedback.empty()) ImGui::TextWrapped("%s",feedback.c_str());
-    ImGui::Separator();
-    field("Layer ID");
-    ImGui::InputScalar("##layer",ImGuiDataType_U64,&layers[voxel]);
-    ImGui::SetItemTooltip("%s",voxel ? "Target voxel layer." : "Choose an imported heightfield layer.");
-    if(voxel) {
-        field("Order");
-        ImGui::InputInt("##order",&orders[1]);
-    }
-    if(!validTarget()) ImGui::TextWrapped("Choose separate nonzero height and voxel layer IDs.");
     ImGui::TextWrapped("%s %s    %s invert    %s smooth    %s cancel",
         label(Action::Stroke), stamp ? "stamp" : "sculpt", label(Action::Invert),
         label(Action::TemporarySmooth), label(Action::Cancel));

@@ -129,15 +129,23 @@ void geoBlocks(inout GeoPair pair,float3 q,uint seed,bool slab) {
 #else
     [loop]
 #endif
-    for(int y=-1;y<=1;++y)
-    [unroll] for(int x=-1;x<=1;++x) {
-        int3 offset=int3(x,y,z);
-        GeoSite c;
-        c.key=geoKey(origin+offset,seed);
-        c.d=(float3(offset)-local+(geoRandom(c.key)-.5)*(slab?.42:.24))*stride;
-        c.score=dot(c.d,c.d);
-        if(slab) c.score-=6.*pow(geoUnit(geoAvalanche(c.key^0x79aaf893u)),23./15.625);
-        geoConsider(pair,c);
+    for(int y=-1;y<=1;++y) {
+        // Slab jitter is at most .21 in each axis. Even allowing the
+        // full -6 bias, the entire x row can be outside the top three.
+        // Pad the bound outwards for FP32, keeping the strict tie order.
+        if(slab) {
+            float2 d=max(abs(float2(y,z)-local.yz)-.211,0.);
+            [branch] if(6.25*dot(d,d)>6.001+pair.third) continue;
+        }
+        [unroll] for(int x=-1;x<=1;++x) {
+            int3 offset=int3(x,y,z);
+            GeoSite c;
+            c.key=geoKey(origin+offset,seed);
+            c.d=(float3(offset)-local+(geoRandom(c.key)-.5)*(slab?.42:.24))*stride;
+            c.score=dot(c.d,c.d);
+            if(slab) c.score-=6.*pow(geoUnit(geoAvalanche(c.key^0x79aaf893u)),23./15.625);
+            geoConsider(pair,c);
+        }
     }
 }
 float geoBlockHeight(GeoSite c,float3 warp,uint octaves) {

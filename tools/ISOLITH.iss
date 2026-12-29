@@ -10,6 +10,7 @@
 
 [Setup]
 AppId={code:InstallIdentity}
+UsePreviousLanguage=no
 Uninstallable=yes
 AppName={#Product}
 AppVersion={#BuildVersion}

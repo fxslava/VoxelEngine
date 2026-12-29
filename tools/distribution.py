@@ -104,7 +104,7 @@ def release_launches():
 
 def assemble(root,inputs,dx_build=repo/'out/w4-dx',cu_build=repo/'out/w4-cu'):
     revision=git('rev-parse','HEAD')
-    version=re.search(r'project\(DX12App VERSION ([0-9.]+)',(repo/'CMakeLists.txt').read_text())[1]
+    version=re.search(r'project\(DX12App VERSION ([0-9.]+)',(repo/'CMakeLists.txt').read_text(encoding='utf-8-sig'))[1]
     check(not git('status','--porcelain'), 'Commit the tested runtime and packaging tools first')
     sources,asset_hashes=release_assets(inputs,revision)
     write(root/'Reports/runtime.json',dict(runtime=revision,tooling=revision,version=version))
@@ -138,7 +138,7 @@ def assemble(root,inputs,dx_build=repo/'out/w4-dx',cu_build=repo/'out/w4-cu'):
         package=root/name
         info=read(package/'config/wave4.json')
         check(info['revision']==revision and info['cuda']==flag and info['configuration']=='Release',name)
-        check('CMAKE_PROJECT_VERSION:STATIC='+version in (runtime/'CMakeCache.txt').read_text().splitlines(),version)
+        check('CMAKE_PROJECT_VERSION:STATIC='+version in (runtime/'CMakeCache.txt').read_text(encoding='utf-8-sig').splitlines(),version)
         (package/'config/wave4.json').unlink()
         for key,path in sources.items():
             if not (package/key).exists():

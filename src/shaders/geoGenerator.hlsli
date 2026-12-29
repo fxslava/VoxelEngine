@@ -19,7 +19,12 @@ uint geoAvalanche(uint a) {
 }
 uint geoKey(int3 p,uint stream) {
     uint3 u=asuint(p);
-    return geoAvalanche((u.x*0x9e3779b9u)^(u.y*0x85ebca77u)^(u.z*0xc2b2ae3du)^stream);
+    // Negating two odd coordinates flips the same high bits in both
+    // products. Include each site's signs before mixing so opposing
+    // octants do not repeat. Never key the salt from the query position.
+    uint3 salt=(u>>31)*uint3(0x4275aad3u,0xc147a175u,0x153fa881u);
+    uint3 v=(u*uint3(0x9e3779b9u,0x85ebca77u,0xc2b2ae3du))^salt;
+    return geoAvalanche(v.x^v.y^v.z^stream);
 }
 float3 geoRandom(uint h) {
     return float3(uint3(h,h>>10,h>>20)&1023u)*(1./1024.);
@@ -500,6 +505,20 @@ GeoSample geoGenerate(float3 world,float4 weights,uint seed,uint octaves,float4 
     const uint mode=0;
 #endif
     float strength=granite*max(0.,params.z);
+#ifdef GEO_TEST_BANDS
+    // Rejected pattern retained exclusively in the isolated comparison PSO.
+    if(granite>0. && mode==5) {
+        GeoObject crystal=geoGrain(p,seed^0x35781afbu,382.);
+        float fleck=geoUnit(geoAvalanche(crystal.key+13));
+        if(fleck<granite*.23) {
+            rock.key=crystal.key;
+            rock.anchor=crystal.anchor;
+            rock.component=3;
+        }
+        rock.h+=.00065*granite*crystal.h;
+        pigment+=.28*granite*(fleck-.5);
+    } else
+#endif
     if(strength>0. && mode!=1) {
         if(mode==2) {
             float2 beds=geoBedding(p,rock.h,seed);
@@ -538,5 +557,3 @@ GeoSample geoGenerate(float3 world,float4 weights,uint seed,uint octaves,float4 
     return result;
 }
 #endif
-
-

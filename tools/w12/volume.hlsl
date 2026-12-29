@@ -29,6 +29,7 @@ void Main(uint3 group: SV_GroupID,uint t: SV_GroupIndex) {
         float2 uv=(float2(i%width,i/width)+.5-.5*float2(width,height))*(128./(height*zoom));
         p=center+float3(uv.x,0.,uv.y);
         if(view==1) p=center+float3(uv.x,uv.y,0.);
+        if(view==3) p=center+float3(0.,uv.x,uv.y);
         if(view==2) p=center+float3(uv.x,.8*uv.y,.6*uv.y);
     }
     float4 w=geoWeights(p);

@@ -26,5 +26,3 @@ try {
         Build-GeoShader "$PSScriptRoot/volume.hlsl" 'full' @('-DGEO_UNPRUNED=1')
     }
 } finally { Pop-Location }
-
-

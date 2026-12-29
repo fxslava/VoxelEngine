@@ -48,6 +48,7 @@ def make(out):
                 f.write(job(f"sweep-{p}-{n}","fast",p,n,dims=(320,192,1),zoom=zoom,dump=1))
             for path in ("full","fast"):
                 f.write(job(f"{name}-{path}",path,p,dims=(768,512,1),zoom=zoom,dump=1))
+        f.write(job("matchedDetail","fast",1,dims=(768,512,1),zoom=4.25,xyz=(-.238*128,0,.067*128),dump=1))
         for name,p,zoom,view in (("cracks",1,4.25,0),("chips",2,12,0),("graniteDetail",5,4.25,0),
                                  ("oblique",1,1,2),("vertical",1,1,1)):
             f.write(job(name+"-fast","fast",p,dims=(768,512,1),zoom=zoom,view=view,dump=1))

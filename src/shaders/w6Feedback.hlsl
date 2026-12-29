@@ -115,8 +115,18 @@ void requestBrick(int3 key,uint lod,int3 origin,uint owner) {
 #endif
         if(old==id)return;
         if(!old) {
+#ifdef W6_REDUCTION
+            // Only successful claimants participate. A wave can re-enter
+            // here at a different probe depth with a different active mask.
+            uint first=0;
+            uint count=WaveActiveCountBits(true);
+            uint offset=WavePrefixCountBits(true);
+            if(WaveIsFirstLane()) InterlockedAdd(RWUintBuffers[materialId][0],count,first);
+            uint index=WaveReadLaneFirst(first)+offset;
+#else
             uint index;
             InterlockedAdd(RWUintBuffers[materialId][0],1,index);
+#endif
             if(index<keyCount) {
 #ifdef ISOLITH_GEO_OWNERS
                 RWUintBuffers[materialId][bucketOffset+index]=hashSlot;
@@ -134,6 +144,96 @@ void requestBrick(int3 key,uint lod,int3 origin,uint owner) {
     }
     InterlockedAdd(RWUintBuffers[materialId][1],1);
 }
+#ifdef W6_REDUCTION
+#if W6_REDUCTION != 1 && W6_REDUCTION != 2 && W6_REDUCTION != 4 && W6_REDUCTION != 8
+#error Invalid W6_REDUCTION
+#endif
+static const uint side=W6_REDUCTION;
+uint2 sampleExtent() {
+    return (uint2(extraData&65535,extraData>>16)+side-1u)/side;
+}
+uint2 feedbackPixel(uint2 tile) {
+#if W6_REDUCTION == 1
+    return tile;
+#else
+    // Invert the Bayer rank one quadrant at a time. XOR permutes the
+    // quadrants without changing the coverage of any complete cycle.
+    uint t=uint(cine[3].x)-1u;
+    uint salt=w6Hash(int3(tile,0),4);
+    uint cycle=t/(side*side);
+#if W6_REDUCTION == 2
+    // Four 2x2 cycles fit a jitter period. Advance once more every 16
+    // frames so the same Halton phase sees a different spatial sample.
+    cycle+=t/16u;
+#endif
+    uint rank=t^(salt+cycle*((salt>>8)|1u));
+    uint2 pos=0;
+    [unroll] for(uint span=side;span>1u;span>>=1u) {
+        pos=2u*pos+uint2((rank^(rank>>1))&1u,rank&1u);
+        rank>>=2;
+    }
+    // Redistribute a clipped right/bottom tile over its valid pixels.
+    uint2 base=tile*side;
+    uint2 extent=min(uint2(extraData&65535,extraData>>16)-base,side);
+    return base+pos*extent/side;
+#endif
+}
+
+// This tail is UAV-only. It is dead after CompactSamples, before Inspect.
+// Four structure-of-arrays planes keep neighboring reads/writes adjacent.
+[numthreads(8,8,1)]
+void GatherSamples(uint3 tid:SV_DispatchThreadID) {
+    uint2 size=sampleExtent();
+    if(any(tid.xy>=size)) return;
+    uint area=size.x*size.y;
+    uint dst=bucketOffset+tid.y*size.x+tid.x;
+    uint2 pixel=feedbackPixel(tid.xy);
+    float4 p=Textures[vbIdx][pixel];
+    if(p.w<=1.5) {
+        RWUintBuffers[materialId][dst]=0;
+        return;
+    }
+    float rho;
+    float level=w6ScreenLevel(p.xyz,int2(pixel),vbIdx,rho);
+    uint lod=uint(level);
+    float pitch=w6Grid.w*float(1u<<lod);
+    int3 q=int3(floor((p.xyz-w6Grid.xyz)/pitch));
+    RWUintBuffers[materialId][dst]=(lod+1u)|(uint(ceil(level))<<8);
+    RWUintBuffers[materialId][dst+area]=asuint(q.x);
+    RWUintBuffers[materialId][dst+2*area]=asuint(q.y);
+    RWUintBuffers[materialId][dst+3*area]=asuint(q.z);
+}
+[numthreads(8,8,1)]
+void CompactSamples(uint3 tid:SV_DispatchThreadID,uint lane:SV_GroupIndex) {
+#ifdef W6_COALESCE
+    tileTags[lane]=0;
+    tileTags[lane+64]=0;
+#if W6_WIDE_KEYS
+    tileXZ[lane]=0;
+    tileXZ[lane+64]=0;
+#endif
+    GroupMemoryBarrierWithGroupSync();
+#endif
+    uint2 size=sampleExtent();
+    if(any(tid.xy>=size)) return;
+    uint area=size.x*size.y;
+    uint src=bucketOffset+tid.y*size.x+tid.x;
+    uint levels=RWUintBuffers[materialId][src];
+    if(!levels) return;
+    int3 q=int3(asint(RWUintBuffers[materialId][src+area]),
+                asint(RWUintBuffers[materialId][src+2*area]),
+                asint(RWUintBuffers[materialId][src+3*area]));
+    for(uint lod=(levels&255u)-1u;lod<=(levels>>8);++lod) {
+        float pitch=w6Grid.w*float(1u<<lod);
+        int3 origin=int3(floor((cameraPos.xyz-w6Grid.xyz)/(pitch*4)));
+        int3 lo=q>>2,hi=(q+1)>>2;
+        for(int z=lo.z;z<=hi.z;++z)
+        for(int y=lo.y;y<=hi.y;++y)
+        for(int x=lo.x;x<=hi.x;++x)requestBrick(int3(x,y,z),lod,origin,0);
+        q=q>>1; // floor(floor(x)/2) == floor(x/2), including negative x.
+    }
+}
+#endif
 [numthreads(8,8,1)]
 void Gather(uint3 tid:SV_DispatchThreadID,uint lane:SV_GroupIndex) {
 #ifdef W6_COALESCE
@@ -145,6 +245,10 @@ void Gather(uint3 tid:SV_DispatchThreadID,uint lane:SV_GroupIndex) {
     tileXZ[lane+64]=0;
 #endif
     GroupMemoryBarrierWithGroupSync();
+#endif
+#ifdef W6_REDUCTION
+    if(any(tid.xy>=sampleExtent())) return;
+    tid.xy=feedbackPixel(tid.xy);
 #endif
     if(tid.x>=(extraData&65535)||tid.y>=(extraData>>16))return;
     float4 p=Textures[vbIdx][tid.xy];

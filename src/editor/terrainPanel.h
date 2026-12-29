@@ -16,6 +16,8 @@ namespace editor {
         ~TerrainPanel();
         void draw(EditorScene&, EditorCamera&, ViewportPanel&, Factory, compute::svo::TerrainDispatch,
                   uint64_t frame, int64_t inputUs, EditorShortcuts& keys);
+        std::string workspaceState(bool paint) const;
+        void restoreWorkspace(bool paint,const std::string&);
         void toolbar(EditorCamera&,ViewportPanel&,EditorShortcuts&);
         void prepareInput(EditorScene&,bool replay);
         bool busy() const;

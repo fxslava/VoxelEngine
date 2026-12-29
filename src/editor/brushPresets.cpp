@@ -137,6 +137,82 @@ void SculptPalette::restore() {
     }
 }
 
+std::string SculptPalette::workspaceState() const {
+    Json slots=Json::array();
+    const Alpha removed{};
+    for(bool volume : {false,true}) for(int i=0;i<count(volume);++i) {
+        const auto& bank=banks[volume][i];
+        const Settings slot=volume==voxel && i==selected[volume] ? Settings{brush,spacing} : bank.current;
+        const auto& d=slot.dab;
+        const auto& p=d.projection;
+        std::string id=alphas.front().id;
+        for(auto& tile : alphas)
+            if(tile.mask==p.alpha && tile.mask!=removed) id=tile.id;
+        slots.push_back({
+            {"radius",d.radius},{"strength",d.strength},{"hardness",d.hardness},
+            {"falloff",d.falloff},{"reference",d.reference},{"frequency",d.frequency},
+            {"invert",d.invert},{"square",d.square},{"spacing",slot.spacing},
+            {"alpha",id},{"intensity",p.intensity},{"inverted",p.inverted},
+            {"rotation",p.rotation},{"scale",p.scale},{"depth",p.depth},
+            {"ellipsoid",p.ellipsoid},{"alignment",int(p.alignment)}
+        });
+        slots.back()["preset"]=bank.selected;
+    }
+    return Json{{"voxel",voxel},{"heightTool",selected[0]},{"volumeTool",selected[1]},{"tools",slots}}.dump();
+}
+
+void SculptPalette::restoreWorkspace(const std::string& serialized) {
+    auto doc=Json::parse(serialized);
+    const auto& tools=doc.at("tools");
+    if(!tools.is_array() || tools.size()!=size_t(count(false)+count(true))) throw std::runtime_error("tools");
+    const int height=doc.at("heightTool").get<int>();
+    const int volumeTool=doc.at("volumeTool").get<int>();
+    const bool volumeMode=doc.at("voxel").get<bool>();
+    if(height<0 || height>=count(false) || volumeTool<0 || volumeTool>=count(true))
+        throw std::runtime_error("tool index");
+    auto restored=*this;
+    size_t index=0;
+    for(bool volume : {false,true}) for(int i=0;i<count(volume);++i) {
+        const auto& s=tools.at(index++);
+        auto& bank=restored.banks[volume][i];
+        bank.selected=s.at("preset").get<int>();
+        if(bank.selected<0 || bank.selected>2) throw std::runtime_error("preset");
+        auto& target=bank.current;
+        target={};
+        auto& d=target.dab;
+        d.radius=value(s,"radius",.05f,500);
+        d.strength=value(s,"strength",.01f,volume ? (i==8 ? 10.f : 1.f) : 20.f);
+        d.hardness=value(s,"hardness",0,1);
+        d.falloff=value(s,"falloff",.1f,5);
+        d.reference=value(s,"reference",-FLT_MAX,FLT_MAX);
+        d.frequency=value(s,"frequency",.001f,100);
+        d.invert=s.at("invert").get<bool>();
+        d.square=s.at("square").get<bool>() && !(volume && i==8);
+        target.spacing=value(s,"spacing",.05f,1);
+        auto& p=d.projection;
+        p.rotation=value(s,"rotation",-180,180);
+        p.scale=value(s,"scale",.05f,8);
+        p.depth=value(s,"depth",.05f,4);
+        p.ellipsoid=s.at("ellipsoid").get<bool>() && volume && !d.square;
+        p.alignment=Alignment(s.at("alignment").get<int>());
+        if(p.alignment<Alignment::Hit || p.alignment>Alignment::Live)
+            throw std::runtime_error("Invalid normal mode.");
+        for(auto& tile : alphas) if(s.at("alpha")==tile.id) p.alpha=tile.mask;
+        if(p.alpha) {
+            p.intensity=value(s,"intensity",0,1);
+            p.inverted=s.at("inverted").get<bool>();
+        }
+    }
+    // choose() stores the outgoing live settings before switching banks.
+    // Keep that save in the outgoing bank by using its restored settings.
+    const auto& current=restored.banks[restored.voxel][restored.selected[restored.voxel]].current;
+    restored.brush=current.dab;
+    restored.spacing=current.spacing;
+    restored.choose(!volumeMode,!volumeMode ? volumeTool : height);
+    restored.choose(volumeMode,volumeMode ? volumeTool : height);
+    *this=std::move(restored);
+}
+
 bool SculptPalette::persist(const Alpha& removed) {
     if(readOnly || profile.empty()) {
         feedback="Cannot write to the brush profile.";

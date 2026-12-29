@@ -5,7 +5,7 @@ namespace editor {
 enum class DetailsKind { Object, Sculpt, Field };
 
 struct Workspace {
-    DetailsKind details = DetailsKind::Object;
+    DetailsKind details = DetailsKind::Object, frameDetails = DetailsKind::Object;
     bool showLayers=true, showFields=true, showSculpt=true, showPaint=true;
     bool showInspection=false, captions=true;
     bool revealSculpt=false, revealPaint=false, revealInspection=false;

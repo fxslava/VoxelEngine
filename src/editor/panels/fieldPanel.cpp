@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <nlohmann/json.hpp>
 
 namespace editor {
 using namespace core::fields;
@@ -46,6 +47,43 @@ void valueControl(const char* label,Value& v,Role role) {
 }
 Point point(TerrainPoint p) { return {p.x,p.y,p.z}; }
 TerrainPoint terrain(Point p) { return {p[0],p[1],p[2]}; }
+}
+
+std::string FieldPanel::workspaceState() const {
+    using Json=nlohmann::json;
+    Json bank=Json::array();
+    for(const Brush* b : {&brush,&presets[0],&presets[1],&presets[2]})
+        bank.push_back({int(b->op),int(b->mode),b->radius,b->strength,b->falloff,b->spacing,b->mask,b->value});
+    return Json{{"preset",preset},{"depth",depth},{"sphere",sphere},{"bank",bank}}.dump();
+}
+
+void FieldPanel::restoreWorkspace(const std::string& text) {
+    const auto doc=nlohmann::json::parse(text);
+    Brush settings[4];
+    auto number=[](const nlohmann::json& j,float lo,float hi) {
+        const float value=j.get<float>();
+        if(!std::isfinite(value) || value<lo || value>hi) throw std::runtime_error("paint settings");
+        return value;
+    };
+    for(int i=0;i<4;++i) {
+        const auto& s=doc.at("bank").at(i);
+        auto& b=settings[i];
+        b.op=Op(int(number(s.at(0),0,5)));
+        b.mode=Mode(int(number(s.at(1),0,2)));
+        b.radius=number(s.at(2),.000001f,2e11f);
+        b.strength=number(s.at(3),0,1);
+        b.falloff=number(s.at(4),0,1);
+        b.spacing=number(s.at(5),.05f,2.f);
+        b.mask=uint32_t(number(s.at(6),0,15));
+        for(int k=0;k<4;++k) b.value[k]=number(s.at(7).at(k),0,1);
+    }
+    const auto selected=int(number(doc.at("preset"),0,2));
+    const auto rayDepth=number(doc.at("depth"),.01f,100000.f);
+    sphere=doc.at("sphere").get<bool>();
+    depth=rayDepth;
+    preset=selected;
+    brush=settings[0];
+    std::copy(settings+1,settings+4,presets);
 }
 
 void FieldPanel::failed(const char* fallback) {
@@ -194,7 +232,10 @@ void FieldPanel::brushControls(const Desc& d,const EditorCamera& camera) {
             ImGui::CheckboxFlags(labels[i],&brush.mask,1u<<i);
         }
     }
-    if(!brush.mask) ImGui::TextDisabled("Select a channel to paint.");
+    if(!(brush.mask & ((1u<<channels(d.role))-1))) {
+        ImGui::TextDisabled("Select a channel to paint.");
+        if(ImGui::Button("Enable all channels")) brush.mask=(1u<<channels(d.role))-1;
+    }
     if(d.role==Role::Vegetation) ImGui::TextWrapped("0 suppresses grass, 0.5 keeps the source and 1 adds grass.");
     if(d.role==Role::Colormap) ImGui::TextWrapped("Alpha controls the amount of color applied to grass.");
     ImGui::PopItemWidth();
@@ -315,9 +356,9 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
                     inspect();
                 }
                 if(ImGui::BeginPopupContextItem("options")) {
-                    if(ImGui::MenuItem("Show Details")) { select(d.id); inspect(); }
+                    if(ImGui::MenuItem("Show Details")) { if(view.selected!=d.id) select(d.id); inspect(); }
                     if(ImGui::MenuItem("Paint",nullptr,false,d.visible && !d.locked)) {
-                        select(d.id);
+                        if(view.selected!=d.id) select(d.id);
                         viewport.workspace.brushes(true,!viewport.isFieldMode());
                         activate(viewport,brush.op);
                     }
@@ -579,18 +620,17 @@ void FieldPanel::toggleSection(const EditorCamera& camera) {
 void FieldPanel::activate(ViewportPanel& viewport,Op op) {
     placing=false;
     brush.op=op;
-    if(sectionReplay().enabled() && overlay().section) brush.mode=Mode::Section;
+    viewport.workspace.brushes(true,!viewport.isFieldMode());
     viewport.setFieldMode(true);
     auto& view=overlay();
     const auto d=library().get(view.selected);
     if(d.id && view.display==Display::Off) view.display=color(d.role) ? Display::RGB : Display::Gray;
-    if(d.id && (brush.mask & ((1u<<channels(d.role))-1))==0) brush.mask=1;
     viewport.workspace.inspect(DetailsKind::Field);
     if(viewport.workspace.showFields) viewport.workspace.revealFields=true;
 }
 
 void FieldPanel::drawDetails(EditorScene& scene,ViewportPanel& viewport,bool blocked) {
-    if(viewport.workspace.details!=DetailsKind::Field || !viewport.showDetails) return;
+    if(viewport.workspace.frameDetails!=DetailsKind::Field || !viewport.showDetails) return;
     if(ImGui::Begin("Details",&viewport.showDetails,ImGuiWindowFlags_NoFocusOnAppearing)) {
         auto& data=library();
         auto d=data.get(overlay().selected);
@@ -659,10 +699,8 @@ void FieldPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& vie
     if(!initialized) {
         const auto* show=std::getenv("ISOLITH_FIELDS_PANEL");
         if(show && *show=='1') w.showFields=w.revealFields=true;
-        presets[0].radius=.25f;
-        presets[0].falloff=.25f;
-        presets[2].radius=4.f;
-        presets[2].falloff=.85f;
+        if(sectionReplay().enabled() && std::getenv("ISOLITH_SECTION_INPUT_TRACE") &&
+           !std::getenv("ISOLITH_WORKSPACE_INPUT")) brush.mode=Mode::Section;
         initialized=true;
     }
     auto current=editsOf(scene.registry());

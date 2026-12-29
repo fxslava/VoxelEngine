@@ -1124,6 +1124,14 @@ static bool actionIcon(const char* label, int symbol, bool on, ImU32 accent, con
     return click;
 }
 
+std::string TerrainPanel::workspaceState(bool paint) const {
+    return paint ? state->fields.workspaceState() : state->palette.workspaceState();
+}
+void TerrainPanel::restoreWorkspace(bool paint,const std::string& text) {
+    if(paint) state->fields.restoreWorkspace(text);
+    else state->palette.restoreWorkspace(text);
+}
+
 void TerrainPanel::toolbar(EditorCamera& camera,ViewportPanel& v,EditorShortcuts& keys) {
     auto& w=v.workspace;
     auto& mode=core::fields::overlay();

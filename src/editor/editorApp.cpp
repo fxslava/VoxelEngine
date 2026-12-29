@@ -76,7 +76,8 @@ namespace {
 }
 
 namespace editor {
-    EditorApp::EditorApp() : mainWindow(1600, 900) {}
+    EditorApp::EditorApp() : mainWindow(std::getenv("ISOLITH_COMPACT_WINDOW") ? 1280 : 1600,
+                                       std::getenv("ISOLITH_COMPACT_WINDOW") ? 720 : 900) {}
 
     EditorApp::~EditorApp() {
         splash.close();
@@ -232,6 +233,10 @@ namespace editor {
         voxelizeService.setSamplerFactory([this](bool live) { return terrainSampler(live); }, &terrainPanel);
 
         editorUI.bindWorkspace(&terrainPanel,&camera);
+#ifdef VOXEL_DX12_ONLY
+        if(!runOptions.exerciseSculpt && !runOptions.exerciseShortcuts && runOptions.strokeReplay.empty())
+            terrainPanel.setReplayBrush(true);
+#endif
         if (runOptions.showProfiler) {
             editorUI.openProfiler();
             LOG_INFO("[Editor] Performance Profiler open at startup (--profiler).");
@@ -2186,7 +2191,7 @@ namespace editor {
             if (!runOptions.captureDir.empty() &&
                 (terrainScript.consumeCapture() ||
 #ifdef VOXEL_DX12_ONLY
-                 (sectionReplay().enabled() && (frame == 24 || frame == 67 || frame == 94 || frame == 109 || frame == 116)) ||
+                 (sectionReplay().enabled() && (frame == 24 || frame == 60 || frame == 67 || frame == 94 || frame == 109 || frame == 116)) ||
 #endif
                  (!runOptions.strokeReplay.empty() && (frame==runOptions.sculptStart-16 || frame==runOptions.sculptStart || frame==runOptions.sculptStart+32 ||
                   frame==runOptions.sculptStart+55 || frame==runOptions.sculptStart+153 || frame==runOptions.sculptStart+198)) ||

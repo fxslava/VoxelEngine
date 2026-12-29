@@ -70,6 +70,8 @@ public:
     SculptPalette();
     explicit SculptPalette(std::filesystem::path profile);
     bool savePreset();
+    std::string workspaceState() const;
+    void restoreWorkspace(const std::string&);
     bool importAlpha(const std::filesystem::path& path);
     bool removeAlpha();
     const std::string& profileMessage() const { return feedback; }

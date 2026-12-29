@@ -19,6 +19,7 @@
 #include <imgui.h>
 #include <string>
 #include <vector>
+#include <array>
 
 namespace core { struct EngineContext; class AssetManager; class MaterialLibrary; }
 
@@ -192,6 +193,7 @@ namespace editor {
 
     private:
         void applyTheme();
+        std::array<bool*,20> workspaceFlags();
         void drawDockHost();
         void buildDefaultLayout(ImGuiID dockspaceId, const ImVec2& size);
         void drawMenuBar();

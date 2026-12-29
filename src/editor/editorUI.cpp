@@ -82,6 +82,14 @@ namespace {
 }
 
 namespace editor {
+    std::array<bool*,20> EditorUI::workspaceFlags() {
+        auto& w=viewportPanel.workspace;
+        return {&w.showLayers,&w.showFields,&w.showSculpt,&w.showPaint,&w.showInspection,&w.captions,
+                &showDetails,&showOutliner,&showConsole,&showStatistics,&showViewportSettings,&showWorldSettings,
+                &showLighting,&showCameraPanel,&showGeometryCache,&showDensityCache,&showMaterials,&showProfiler,
+                &showContentBrowser,&showPickerPanel};
+    }
+
     void EditorUI::initialize(core::EngineContext* ctx,
                               EditorScene* editorScene,
                               EditorUndo* undoHistory,
@@ -94,6 +102,43 @@ namespace editor {
         scene   = editorScene;
         undo    = undoHistory;
 
+#ifdef VOXEL_DX12_ONLY
+        // Extend the existing ini. ImGui retains docking IDs for closed windows.
+        // Missing keys leave the previous user layout and defaults intact.
+        ImGuiSettingsHandler h{};
+        h.TypeName="Isolith";
+        h.TypeHash=ImHashStr(h.TypeName);
+        h.UserData=this;
+        h.ReadOpenFn=[](ImGuiContext*,ImGuiSettingsHandler* handler,const char* name)->void* {
+            return std::strcmp(name,"Workspace")==0 ? handler->UserData : nullptr;
+        };
+        h.ReadLineFn=[](ImGuiContext*,ImGuiSettingsHandler*,void* entry,const char* line) {
+            auto& ui=*static_cast<EditorUI*>(entry);
+            auto flags=ui.workspaceFlags();
+            if(std::strncmp(line,"Panels=",7)==0 && std::strlen(line+7)==flags.size()) {
+                for(size_t i=0;i<flags.size();++i)
+                    if(line[i+7]=='0' || line[i+7]=='1') *flags[i]=line[i+7]=='1';
+            }
+            if(!ui.terrain) return;
+            try {
+                if(std::strncmp(line,"Sculpt=",7)==0) ui.terrain->restoreWorkspace(false,line+7);
+                if(std::strncmp(line,"Paint=",6)==0) ui.terrain->restoreWorkspace(true,line+6);
+            } catch(const std::exception& e) { LOG_WARN("[Workspace] Ignoring invalid settings: {}",e.what()); }
+        };
+        h.WriteAllFn=[](ImGuiContext*,ImGuiSettingsHandler* handler,ImGuiTextBuffer* buffer) {
+            auto& ui=*static_cast<EditorUI*>(handler->UserData);
+            buffer->append("[Isolith][Workspace]\nPanels=");
+            for(auto* flag:ui.workspaceFlags()) buffer->append(*flag ? "1" : "0");
+            if(ui.terrain) {
+                buffer->append("\nSculpt=");
+                buffer->append(ui.terrain->workspaceState(false).c_str());
+                buffer->append("\nPaint=");
+                buffer->append(ui.terrain->workspaceState(true).c_str());
+            }
+            buffer->append("\n\n");
+        };
+        ImGui::AddSettingsHandler(&h);
+#endif
         installEditorFont();
         applyTheme();
 
@@ -294,7 +339,8 @@ namespace editor {
         if (showOutliner) sceneHierarchy.drawOutliner(&showOutliner);
         if(scene && (scene->selection()!=before ||
            (sceneHierarchy.isOutlinerFocused() && ImGui::IsMouseClicked(0)))) w.details=DetailsKind::Object;
-        if(showDetails && w.details==DetailsKind::Object) sceneHierarchy.drawInspector(&showDetails);
+        w.frameDetails=w.details;
+        if(showDetails && w.frameDetails==DetailsKind::Object) sceneHierarchy.drawInspector(&showDetails);
         if (sceneHierarchy.splines.active()) {
             viewportPanel.setSculptMode(false);
             viewportPanel.setPickMode(false);
@@ -408,7 +454,7 @@ namespace editor {
         input.picking = viewportPanel.isPickMode();
         if (!input.sculpt)
             input.tool = input.picking ? "Picker" : sceneHierarchy.splines.active() ? "Spline" : "";
-        input.hasSelection = scene && scene->hasSelection();
+        input.hasSelection = viewportPanel.workspace.details==DetailsKind::Object && scene && scene->hasSelection();
         input.canUndo = undo && undo->canUndo();
         input.canRedo = undo && undo->canRedo();
         input.canPlay = !kProceduralEditor;
@@ -540,14 +586,14 @@ namespace editor {
 
         ImGuiID centre = dockspaceId;
         ImGuiID rightTop = ImGui::DockBuilderSplitNode(centre, ImGuiDir_Right,
-                                                       kProceduralEditor ? 0.28f : 0.22f, nullptr, &centre);
+                                                       kProceduralEditor ? std::clamp(370.f/size.x,.22f,.295f) : 0.22f, nullptr, &centre);
         const ImGuiID rightBottom = ImGui::DockBuilderSplitNode(rightTop, ImGuiDir_Down, 0.55f, nullptr, &rightTop);
         const ImGuiID bottom = ImGui::DockBuilderSplitNode(centre, ImGuiDir_Down,
                                                            kProceduralEditor ? 0.24f : 0.28f, nullptr, &centre);
 
         if(kProceduralEditor) {
             const ImGuiID left=ImGui::DockBuilderSplitNode(centre,ImGuiDir_Left,
-                std::clamp(298.f/(size.x*.72f),.22f,.34f),nullptr,&centre);
+                std::clamp(340.f/(size.x*.72f),.22f,.36f),nullptr,&centre);
             ImGui::DockBuilderDockWindow("Sculpt Brushes",left);
             ImGui::DockBuilderDockWindow("Paint Brushes",left);
             ImGui::DockBuilderDockWindow("Inspection",left);
@@ -730,7 +776,9 @@ namespace editor {
             manipulator("Rotate",kGizmoRotate,EditorAction::GizmoRotate);
             ImGui::SameLine();
             manipulator("Scale",kGizmoScale,EditorAction::GizmoScale);
+            bool wasBrushing=viewportPanel.isSculptMode();
             if(terrain && camera) terrain->toolbar(*camera,viewportPanel,keyboard);
+            if(!wasBrushing && viewportPanel.isSculptMode()) sceneHierarchy.splines.finish();
             ImGui::EndDisabled();
 #endif
             ImGui::PopStyleVar(2);

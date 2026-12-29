@@ -14,6 +14,14 @@ public:
     void draw(EditorScene&, EditorCamera&, ViewportPanel&, EditorShortcuts&,
               const TerrainPanel::Factory&, bool terrainBusy);
     void shutdown();
+    FieldPanel() {
+        presets[0].radius=.25f;
+        presets[0].falloff=.25f;
+        presets[2].radius=4.f;
+        presets[2].falloff=.85f;
+    }
+    std::string workspaceState() const;
+    void restoreWorkspace(const std::string&);
     void toggleSection(const EditorCamera&);
     void activate(ViewportPanel&,core::fields::Op);
     core::fields::Op operation() const { return brush.op; }

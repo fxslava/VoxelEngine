@@ -110,7 +110,7 @@ namespace editor {
             cachedProvider=provider;
             selectedLayer=removeLayer=0;
         }
-        const bool inspect=viewport.showDetails && workspace.details==DetailsKind::Sculpt;
+        const bool inspect=viewport.showDetails && workspace.frameDetails==DetailsKind::Sculpt;
         if(!workspace.showLayers && !inspect) return;
         if(!provider) {
             if(workspace.showLayers) {

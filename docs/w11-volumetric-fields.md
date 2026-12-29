@@ -4,13 +4,13 @@
 
 From a resolved DX12 development checkout, launch `tools/LaunchMountainFields.cmd` inside the slot benchmark lock. This opens a private Mountain session and replays four manually placed brush paths. The original source assets remain unchanged. The editor marks the new fields dirty. Use Save As to keep a standalone scene.
 
-Open **Window → Voxel Masks** in a normal session. Select **Mountain / formations** or **Mountain / mineral weight**. Move the Z offset through 19.53 m and step through adjacent cells. Toggle **Isolate** to see a single field against its default, or composite visible fields with the selected field last. The section samples the chosen world plane along the viewport rays, including samples behind the first surface. It does not cut the mesh or modify density.
+Open **Window → Voxel Masks** in a normal session. Select **Mountain / formations** or **Mountain / mineral weight**. Move the Z offset through 19.53 m and step through adjacent cells. Toggle **Isolate** to see a single field against its default, or composite visible fields with the selected field last. In Wave 11.1 the camera mesh is clipped at the plane. The cap shows fields inside rock and leaves openings clear. **Field only** samples the raw plane through air and occluders. Neither view changes terrain density. See the [section guide](w111-sections.md).
 
 Choose **Paint field** to arm editing. Left drag paints. Invert erases or swaps add and subtract. Temporary Smooth overrides the selected operation. Undo and redo are stroke-local while field painting is armed. Panel buttons work without arming. Escape cancels. Properties include rename, semantic description, origin, resolution, LOD, default, sampling and page budgets. Deleting a field requires confirmation and is separate from undoing a stroke.
 
 * Surface uses the editor's asynchronous terrain sampler and local hit tangent slab. A miss or depth discontinuity interrupts interpolation.
 * Free volume places a spherical dab at the specified distance along the camera ray, including inside rock.
-* Cross-section restricts edits to the one cell layer containing the plane. Linear inspection interpolates around the plane. Choose nearest to inspect exact samples.
+* Cross-section places sphere centers on the plane. Each dab extends its full world radius on both sides. Linear inspection interpolates around the plane. Choose nearest to inspect exact samples.
 * Fill applies uniform strength over the brush footprint. Smooth reads the six adjacent samples from the pre-dab image. Neither operation flood-fills the full world.
 
 The maximum radius is 24 cells. Spacing is a fraction of radius with a minimum step of 0.1 cells. The working values are linear floats. A stroke journals the first and last image of each touched page. The journal holds up to 128 strokes or 16,384 page pairs and limits each gesture to 8,192 distinct pages. A rejected dab leaves prior writes available for cancellation. Undo history is session-local.

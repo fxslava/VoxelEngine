@@ -18,11 +18,18 @@ def measure(folder, start, stop):
         raise ValueError(folder)
     metrics = defaultdict(lambda: defaultdict(float))
     graphics = defaultdict(dict)
+    ticks, vista = {}, {}
     for row in rows(folder/'timeline.csv'):
         frame, lane, name = int(row['frame']), row['lane'], row['name']
         if not start <= frame < stop:
             continue
         a, b = int(row['begin_us']), int(row['end_us'])
+        if name == 'Geometry tick':
+            ticks[int(row['value'])] = frame
+        elif name == 'Vista demand':
+            vista[frame] = a
+        elif name == 'Dependencies' and frame in vista:
+            metrics['Vista markers'][frame] = (a-vista[frame])/1000
         if lane == 'GPU Graphics (D3D12)' and row['depth']=='0':
             graphics[frame][name]=(a,b)
         if name in ('PageId_Feedback', 'PageId_Feedback setup', 'Record PageID', 'Prepare PageID',
@@ -40,7 +47,7 @@ def measure(folder, start, stop):
     path = folder/'section.csv'
     if path.exists():
         trace=list(rows(path))
-        series=[r for r in trace if start<=int(r['tick'])-1<stop]
+        series=[r for r in trace if int(r['tick']) in ticks]
         if not series:
             raise ValueError(f'No Vista samples in {folder}')
         result['ms']['Vista']=stats([float(r['vista_us'])/1000 for r in series])
@@ -49,7 +56,7 @@ def measure(folder, start, stop):
             'resident','visible','fallback','uncovered','feedback_ids','clipped_ids','invalid_ids')}
         result['totals']={k:sum(int(r[k]) for r in series)
                           for k in ('clipped_ids','invalid_ids','feedback_ids')}
-        prev=next((r for r in trace if int(r['tick'])==start),series[0])
+        prev=next((r for r in trace if int(r['tick'])==int(series[0]['tick'])-1),series[0])
         for k in ('evictions_total','fills_total','refreshes_total'):
             result['totals'][k]=int(series[-1][k])-int(prev[k])
         result['last']=series[-1]

@@ -44,6 +44,17 @@ namespace {
         for (const auto& c : funded)
             if (pageKeyLod(c.key) == level) roots.push_back(c);
     }
+    // A/B diagnosis only. Keep intersection density, actual clipping and
+    // both feedback producers live even when bypassing Vista rejection.
+    bool cullSectionBounds() {
+        static const bool enabled = core::renderingOption("ISOLITH_SECTION_VISTA", true) != 0;
+        return enabled;
+    }
+    SectionPartition::Location locate(const SectionPartition& cut, PageKey k) {
+        const auto side = cut.classify(pageKeyX(k), pageKeyY(k), pageKeyZ(k), pageKeyLod(k));
+        if (side == SectionPartition::Rejected && !cullSectionBounds()) return SectionPartition::Retained;
+        return side;
+    }
     Page page(PageKey k, unsigned slot = 0, bool visible = false) {
         return {pageKeyX(k), pageKeyY(k), pageKeyZ(k), pageKeyLod(k), slot, unsigned(visible)};
     }
@@ -79,6 +90,13 @@ void VirtualGeometryManager::initialize(rhi::graphicsDevice& dev, const entt::re
 void VirtualGeometryManager::initializeResources(rhi::graphicsDevice& dev) {
     auto* gpu = dev.getNativeDevice();
     device_ = &dev;
+    if (const auto* path = std::getenv("ISOLITH_SECTION_TRACE"); path && *path) {
+        sectionTrace_.open(path);
+        if (!sectionTrace_) throw std::runtime_error("Cannot open section trace");
+        sectionTrace_ << "tick,axis,plane,positive,vista_us,roots,rejected_roots,rejected_children,"
+                         "feedback_ids,clipped_ids,invalid_ids,requested,parents,missing_requests,"
+                         "resident,visible,fallback,uncovered,fills_total,evictions_total,refreshes_total,vista_cull\n";
+    }
     packet.world = source_.config();
     if (!vista_.initialize(packet.world)) throw std::runtime_error("Invalid vista");
     if (!queue_.initialize(gpu, D3D12_COMMAND_LIST_TYPE_COMPUTE) ||
@@ -339,7 +357,21 @@ void VirtualGeometryManager::refineCoverage(DirectX::XMFLOAT3 eye) {
         if (interest.pending) pendingRevision_ = std::max(pendingRevision_, interest.revision);
     stats_.vistaRoots = unsigned(roots_.size());
     stats_.feedbackIds = unsigned(packet.observations().size());
-    const auto occupied = [&](Key k){ return source_.occupied(page(k)); };
+    rejectedChildren_ = invalidIds_ = clippedIds_ = 0;
+    const auto occupied = [&](Key k) {
+        const auto side = locate(section_, k);
+        if (side == SectionPartition::Rejected) { ++rejectedChildren_; return false; }
+        return source_.occupied(page(k), side == SectionPartition::Crossing);
+    };
+    // GPU feedback is delayed by the normal fence ring. Test it against
+    // today's plane before deriving an ancestor path or charging a split.
+    const auto decode = [&](uint32_t id) {
+        const auto k = feedbackKey(id,w.gridX,w.gridY,w.gridZ);
+        if (k == kInvalidPageKey) ++invalidIds_;
+        else if (locate(section_, k) == SectionPartition::Rejected) ++clippedIds_;
+        else return k;
+        return kInvalidPageKey;
+    };
     if (AdaptiveResidency::enabled()) {
         const auto& gpu = stats_.gpu;
         const AdaptiveResidency::Load load{unsigned(residency_.pages().size()),densityCapacity(),
@@ -368,10 +400,8 @@ void VirtualGeometryManager::refineCoverage(DirectX::XMFLOAT3 eye) {
         }
         std::vector<Key> hits;
         for (auto id : packet.observations()) {
-            const auto l = core::pageIdLod(id), i = core::pageIdChunk(id);
-            if (l >= SVO_MAX_LODS) continue;
-            const auto g = coarseGridFor(w.gridX,w.gridY,w.gridZ,l);
-            if (i < g.cells()) hits.push_back(makePageKey(i%g.x,i/g.x/g.z,(i/g.x)%g.z,l));
+            const auto k = decode(id);
+            if (k != kInvalidPageKey) hits.push_back(k);
         }
         const float pitch = w.getVoxelSizeX();
         // An empty frontier drops all temporal split history immediately
@@ -392,7 +422,9 @@ void VirtualGeometryManager::refineCoverage(DirectX::XMFLOAT3 eye) {
         }
         stats_.splits = adaptive_.decision().split;
     } else {
-        stats_.splits = refineVista(roots_, packet.observations(), w.gridX,w.gridY,w.gridZ,
+        std::vector<uint32_t> ids;
+        for (auto id : packet.observations()) if (decode(id) != kInvalidPageKey) ids.push_back(id);
+        stats_.splits = refineVista(roots_, ids, w.gridX,w.gridY,w.gridZ,
                                     densityCapacity(), occupied, wanted_);
     }
     stats_.demands.fill(0);
@@ -438,8 +470,18 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
             residency_.dirtyIfChanged(k, source_.revision(page(k)));
     }
     vgtrace::mark("Vista demand");
+    const auto vistaStart = sectionTrace_.is_open() ? vgtrace::now() : 0;
+    const auto& view = core::fields::overlay();
+    const auto cut = SectionPartition::from(view, packet.world);
+    const bool cutMoved = !(cut == section_);
+    // Reorienting or disabling a cut changes which surfaces are useful.
+    // Numeric offsets and live drags keep normal delayed feedback flowing.
+    if (cut.axis != section_.axis || cut.positive != section_.positive)
+        packet.resetFeedback();
+    section_ = cut;
     const bool moved = vista_.update(eye.x, eye.y, eye.z);
-    if (moved || published || tick_ == firstFrame_) {
+    if (moved || published || cutMoved || tick_ == firstFrame_) {
+        rejectedRoots_ = 0;
         splitPageLimit_ = UINT_MAX;
         partitionStart_ = tick_;
         // An unrelated publication must not reset the mesh-pressure
@@ -453,7 +495,9 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
             auto k = c.key;
             unsigned l = pageKeyLod(k);
             c.key = makePageKey(pageKeyX(k)>>l, pageKeyY(k)>>l, pageKeyZ(k)>>l, l);
-            if (source_.occupied(page(c.key))) covered.push_back(c);
+            const auto side = locate(section_, c.key);
+            if (side == SectionPartition::Rejected) { ++rejectedRoots_; continue; }
+            if (source_.occupied(page(c.key), side == SectionPartition::Crossing)) covered.push_back(c);
         }
         if (!AdaptiveResidency::enabled() && (moved || !std::equal(
             covered.begin(), covered.end(), roots_.begin(), roots_.end(),
@@ -465,6 +509,7 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
     }
     vgtrace::mark("Consume feedback",packet.observations().size());
     refineCoverage(eye);
+    const auto vistaMicros = vistaStart ? vgtrace::now() - vistaStart : 0;
     vgtrace::mark("Dependencies");
     auto needed = wanted_;
     expandNeededAncestors(needed, SVO_MAX_LODS);
@@ -485,7 +530,9 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
                 Residency::trace("vistaProtected",c.key,{c.demand.effective,0,c.demand.priority});
         }
     if (pendingRevision_) residency_.retainForHandoff(visible_,needed,minimumLod_);
-    const bool retain = AdaptiveResidency::enabled() && !needed.empty() &&
+    // A cut just beyond the world can briefly leave no draw demands.
+    // Keep the normal 24-tick idle grace period for a reverse drag too.
+    const bool retain = AdaptiveResidency::enabled() && (!needed.empty() || section_.axis >= 0) &&
         !minimumLod_ && stats_.gpu.requiredVertices < (device_->integratedProfile() ? .65f : .80f)*capacity_;
     VoxelChunkKey tip;
     const auto focus = edits_ && edits_->terrain().previewFocus(tip)
@@ -509,12 +556,10 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
         }
         for (const auto& c : roots_) Residency::trace("root", c.key, {});
         for (auto id : packet.observations()) {
-            const auto l = core::pageIdLod(id), i = core::pageIdChunk(id);
-            if (!core::pageIdIsValid(id) || l >= SVO_MAX_LODS) continue;
             const auto& w = packet.world;
-            const auto g = coarseGridFor(w.gridX,w.gridY,w.gridZ,l);
-            if (i < g.cells())
-                Residency::trace("feedback", makePageKey(i%g.x,i/g.x/g.z,(i/g.x)%g.z,l), {});
+            const auto k = feedbackKey(id,w.gridX,w.gridY,w.gridZ);
+            if (k != kInvalidPageKey && locate(section_, k) != SectionPartition::Rejected)
+                Residency::trace("feedback", k, {});
         }
         for (auto k : adaptive_.splits()) Residency::trace("split", k, {});
         for (const auto& c : needed) Residency::trace("need", c.key, {});
@@ -541,6 +586,22 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
     if (previousChecks != stats_.refreshSlotChecks || previousDeferred != stats_.refreshDeferred)
         tracePage("refreshStats", {}, static_cast<uint32_t>(stats_.refreshSlotChecks - previousChecks),
                   stats_.refreshDeferred - previousDeferred);
+    if (sectionTrace_.is_open()) {
+        uint64_t fills=0, evictions=0, refreshes=0;
+        for (unsigned l=0; l<SVO_MAX_LODS; ++l) {
+            const auto& counters = residency_.counters(l);
+            fills += counters.fills;
+            evictions += counters.evictions;
+            refreshes += counters.refreshes;
+        }
+        sectionTrace_ << tick_ << ',' << section_.axis << ',' << view.plane << ',' << section_.positive
+                      << ',' << vistaMicros << ',' << stats_.vistaRoots << ',' << rejectedRoots_
+                      << ',' << rejectedChildren_ << ',' << stats_.feedbackIds << ',' << clippedIds_
+                      << ',' << invalidIds_ << ',' << stats_.requested << ',' << stats_.dependencies
+                      << ',' << plan_.additions().size() << ',' << stats_.resident << ',' << visible_.size()
+                      << ',' << stats_.fallback << ',' << stats_.uncovered << ',' << fills << ','
+                      << evictions << ',' << refreshes << ',' << cullSectionBounds() << '\n';
+    }
     vgtrace::mark("Geometry return",tick_);
     return tick_;
 }

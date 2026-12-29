@@ -223,11 +223,14 @@ namespace dxcompute {
         return true;
     }
 
-    bool Density::occupied(const Page& p) const {
+    bool Density::occupied(const Page& p, bool includeSolid) const {
         if (p.lod >= SVO_MAX_LODS) return false;
         // Revisions include tombstones. Only active contributors can
         // nominate a cell when Vista asks about its camera coverage.
         if (edits_) {
+            // A section through a homogeneous height column still needs
+            // the density slot, even if MC emits no exterior triangles.
+            if (includeSolid && edits_->terrain().occupied(haloKey(p,0))) return true;
             if (edits_->terrain().mayCross(haloKey(p,0))) return true;
             for (int h = 0; h < 8; ++h)
                 if (edits_->contains(haloKey(p,h))) return true;
@@ -254,7 +257,7 @@ namespace dxcompute {
             }
         }
         for (auto& layer : layers_)
-            if (layer->source->occupied(p)) return true;
+            if (layer->source->occupied(p, includeSolid)) return true;
         return false;
     }
 

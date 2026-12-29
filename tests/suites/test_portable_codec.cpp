@@ -185,6 +185,23 @@ namespace {
         }
     }
 
+    TEST_F(PortableVoxelLayer, SectionRequestsSolidInteriorWithoutRequestingAir) {
+        RawLayerWriter writer(path, grid, 1, "solid");
+        writer.setFootprint(0,0,0,1,1,1);
+        VoxelPage page;
+        page.fill(255);
+        for (int y=0; y<2; ++y)
+            for (int z=0; z<2; ++z)
+                for (int x=0; x<2; ++x)
+                    writer.add({x,y,z,0},page.data());
+        writer.finish();
+        RawLayer layer(path,grid,1);
+        ASSERT_TRUE(layer.preflight());
+        EXPECT_FALSE(layer.occupied({0,0,0,0}));
+        EXPECT_TRUE(layer.occupied({0,0,0,0},true));
+        EXPECT_FALSE(layer.occupied({2,2,2,0},true));
+    }
+
     TEST_F(PortableVoxelLayer, InvalidPayloadIsNeitherMissingNorAir) {
         RawLayerWriter writer(path, grid, 1, "damaged");
         writer.setStorage(VoxelStorageMode::Compressed);

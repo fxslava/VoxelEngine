@@ -43,8 +43,12 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
 
     const float4 worldPos = Textures[vbIdx][pixel];
 
-    // The target clears to zero. Geometry writes a positive coverage marker.
-    if (worldPos.w <= 0.0f)
+    // A cap (1.25) is a diagnostic intersection and has no terrain ID.
+    // Preserve legacy geometry markers outside a cut. During a section,
+    // only retained terrain (2+, including optional raster LOD tags) counts.
+    const bool section = any(sectionClip.xyz != 0.0f);
+    if (worldPos.w <= 0.0f || worldPos.w == 1.25f || (section && (worldPos.w < 1.5f ||
+        !(dot(sectionClip, float4(worldPos.xyz, 1)) >= 0.0f))))
     {
         RWUintBuffers[chunkId][outIndex] = kNoPage;
         return;
@@ -78,7 +82,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
                 + (uint) chunk.x;
     }
 
-    RWUintBuffers[chunkId][outIndex] = PackPageId(pageIdx, lod);
+    // Never wrap an out-of-contract page index onto another tile.
+    RWUintBuffers[chunkId][outIndex] = pageIdx > kPageIdChunkMask ? kNoPage : PackPageId(pageIdx, lod);
 }
 
 static const uint kPageIdHashSlots = 8192u;

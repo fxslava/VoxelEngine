@@ -13,8 +13,9 @@ namespace core {
     inline constexpr uint32_t kPageIdNone = 0xFFFFFFFFu;
 
     // The G-buffer WorldPos alpha is the only thing that tells the feedback pass a pixel
-    // is geometry rather than sky. Every writer (pbr / voxel_shell / voxel_tile) stamps
-    // kWorldPosGeometry, and the render target MUST clear to kWorldPosNoGeometry -- clearing
+    // is geometry rather than sky. Terrain stamps 2+ and mesh assets stamp 1.
+    // Diagnostic section caps (1.25) never own terrain PageIDs. The target
+    // MUST clear to kWorldPosNoGeometry -- clearing
     // to 1.0 makes the sky indistinguishable from a surface at the world origin, which is
     // one packed page request per sky tile and a solid-colour background in the Page LODs
     // view. Mirrored by the `worldPos.w <= 0.0f` test in shaders/pageid_feedback.hlsl.

@@ -115,6 +115,7 @@ cbuffer VoxelWorldData : register(b4)
     uint   coarseCascadeMask;
 
     float4 lodMaxWorldRows[3];
+    float4 sectionClip; // dot(sectionClip, float4(world,1)) >= 0
 };
 
 float LodMaxWorld(uint lod)

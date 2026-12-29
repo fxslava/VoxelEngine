@@ -1,6 +1,7 @@
 #include "compute/svo/adaptiveResidency.h"
 #include "dxcompute/feedbackCoverage.h"
 #include "dxcompute/residency.h"
+#include "dxcompute/sectionClip.h"
 #include <gtest/gtest.h>
 
 namespace {
@@ -37,6 +38,66 @@ protected:
         }
     }
 };
+
+TEST_F(Dx12Residency, SectionMatchesGpuPlaneAndRetainsParentsAtEveryLod) {
+    using Cut = dxcompute::SectionPartition;
+    auto grid = world;
+    grid.worldMin = {-256, -75, -1000};
+    grid.worldMax = {256, -11, -488};
+    const float origin[] = {-256, -75, -1000};
+    core::fields::Overlay view;
+    view.section = true;
+    for (int axis=0; axis<3; ++axis) for (bool positive : {false,true}) {
+        view.axis = axis;
+        view.keepPositive = positive;
+        view.plane = origin[axis]+128;
+        const auto cut = Cut::from(view,grid);
+        const auto plane = dxcompute::sectionClip(view);
+        const float normal[] = {plane.x,plane.y,plane.z};
+        EXPECT_EQ(normal[axis],positive ? 1.f : -1.f);
+        EXPECT_EQ(normal[axis]*view.plane + plane.w,0.f);
+        for (unsigned l=0; l<SVO_MAX_LODS; ++l) {
+            const int span = 1<<l;
+            for (int i=0; i<8; ++i) {
+                int point[3]{};
+                point[axis]=i;
+                const auto side = cut.classify(point[0],point[1],point[2],l);
+                const bool crossing = i*span <= 4 && (i+1)*span >= 4;
+                EXPECT_EQ(side == Cut::Crossing,crossing);
+                EXPECT_EQ(side == Cut::Rejected,positive ? (i+1)*span < 4 : i*span > 4);
+                if (side != Cut::Rejected && l+1<SVO_MAX_LODS)
+                    EXPECT_NE(cut.classify(point[0]/2,point[1]/2,point[2]/2,l+1),Cut::Rejected);
+            }
+        }
+    }
+    view.fieldOnly = true;
+    EXPECT_EQ(Cut::from(view,grid).axis,-1);
+    EXPECT_EQ(dxcompute::sectionClip(view).w,0);
+    view.fieldOnly = view.section = false;
+    EXPECT_EQ(Cut::from(view,grid).axis,-1);
+}
+
+TEST_F(Dx12Residency, SectionCrossingChangesOnlyAtPageFacesAndRejectsLateIds) {
+    using Cut = dxcompute::SectionPartition;
+    core::fields::Overlay view;
+    view.section = true;
+    view.axis = 0;
+    view.plane = 33;
+    const auto a = Cut::from(view,world);
+    view.plane = 63;
+    EXPECT_TRUE(a == Cut::from(view,world));
+    const auto hit = dxcompute::feedbackKey(core::packPageId(1,0),16,8,16);
+    ASSERT_EQ(hit,right);
+    EXPECT_EQ(a.classify(pageKeyX(hit),0,0,0),Cut::Crossing);
+    view.plane = 65;
+    const auto b = Cut::from(view,world);
+    EXPECT_EQ(b.classify(pageKeyX(hit),0,0,0),Cut::Rejected);
+    EXPECT_EQ(b.classify(0,0,0,2),Cut::Crossing);
+    EXPECT_EQ(dxcompute::feedbackKey(core::kPageIdNone,16,8,16),kInvalidPageKey);
+    EXPECT_EQ(dxcompute::feedbackKey(core::packPageId(0,11),16,8,16),kInvalidPageKey);
+    EXPECT_EQ(dxcompute::feedbackKey(core::packPageId(8*4*8,1),16,8,16),kInvalidPageKey);
+    EXPECT_EQ(dxcompute::feedbackKey(core::packPageId(8*4*8-1,1),16,8,16),makePageKey(7,3,7,1));
+}
 
 TEST_F(Dx12Residency, ResidentSnapshotOverwritesPreviousVictims) {
     step({left});

@@ -59,7 +59,7 @@ namespace dxcompute {
         Stats stats() const;
         // Optional loading-thread validation and sign summary. Never call in a frame.
         bool preflight();
-        bool occupied(const Page& page) const;
+        bool occupied(const Page& page, bool includeSolid = false) const;
 
     private:
         struct Reader;

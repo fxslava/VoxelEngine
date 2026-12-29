@@ -7,6 +7,8 @@
 #include "dxcompute/geometryTrace.h"
 #include "dxcompute/renderPacket.h"
 #include "dxcompute/residency.h"
+#include "dxcompute/sectionClip.h"
+#include <fstream>
 #include "rhi/device/graphicsDevice.h"
 #include <deque>
 #include <memory>
@@ -102,6 +104,10 @@ namespace dxcompute {
         rhi::d3d12CommandList list_;
         rhi::d3d12CommandQueue queue_;
         Microsoft::WRL::ComPtr<ID3D12Fence> ready_;
+        SectionPartition section_{};
+        unsigned rejectedRoots_ = 0, rejectedChildren_ = 0;
+        unsigned invalidIds_ = 0, clippedIds_ = 0;
+        std::ofstream sectionTrace_;
         std::vector<compute::svo::NeededChunk> roots_, wanted_;
         void refineCoverage(DirectX::XMFLOAT3 eye);
         std::unordered_set<Key> visible_, previous_;

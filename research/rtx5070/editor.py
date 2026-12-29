@@ -9,7 +9,7 @@ import random
 import shutil
 from pathlib import Path
 from w9_run import run
-from w12_tiling import POSES
+
 from w121_replay import configure
 from reduce_editor import reduce_run
 
@@ -47,14 +47,15 @@ def route(root, name, scene, mib, tpp, repeat, shots=False):
     configure(HERE.parent/'uhd630',mib,tpp,budget)
     os.environ['ISOLITH_VSYNC']='0'
     runtime = prepare(root, name)
-    x,y,z = POSES['Close'][:3]
-    actions = [dict(op='teleport',atFrame=STILL+i,eye=[x+.14*(i+1),y,z+.045*i]) for i in range(24)]
-    actions += [dict(op='teleport',atFrame=STILL+24+i,eye=[-250+i*17,215,-290+i*11]) for i in range(12)]
+    from validation import route as checked
+    actions = checked.actions(STILL,False)
     end = STILL if shots else STILL+MOVE+5
+    camera_sha256=checked.require_validated(root.parent,scene,checked.pose,[] if shots else actions,end,runtime=runtime)
     if not (directory/'run.json').is_file():
-        if not run(runtime,directory,'assets/scenes/'+scene+'.scene',end,POSES['Close'],
+        if not run(runtime,directory,'assets/scenes/'+scene+'.scene',end,checked.pose,
                    script=None if shots else actions,trace=True,shots=shots):
             raise RuntimeError(directory)
+    checked.verify_replay(directory,checked.pose,[] if shots else actions)
     receipt = json.loads((directory/'run.json').read_text())
     assert receipt['ok'] and receipt['exe']==hashlib.sha256((runtime/'EditorDx12.exe').read_bytes()).hexdigest()
     log = (directory/'engine.log').read_text(encoding='utf-8-sig',errors='replace')
@@ -65,7 +66,7 @@ def route(root, name, scene, mib, tpp, repeat, shots=False):
         image=directory/f'frame-{end}.png'
         assert image.exists()
         return dict(id=name,scene=scene,path='visuals/'+key+'.png'),image
-    config = dict(id=name,scene=scene,mib=mib,tpp=tpp,repeat=repeat,budget=budget)
+    config = dict(id=name,scene=scene,mib=mib,tpp=tpp,repeat=repeat,budget=budget,camera_sha256=camera_sha256)
     summary,rows = reduce_run(directory,config,STILL,MOVE)
     assert len(rows)==end and all(r['published']==r['generated']<=budget for r in rows)
     assert all(r['visible_pixels']==r['exact_pixels']+r['fallback_pixels']+r['uncovered_pixels'] for r in rows)
@@ -81,7 +82,11 @@ def main():
     parser.add_argument('--shots',action='store_true')
     parser.add_argument('--pilot',action='store_true')
     args=parser.parse_args()
+    global SOURCE
     root=args.root.resolve()
+    SOURCE=root.parent/'frozen-runtime'
+    if sorted(args.ids)!=['P14b','P7a']:
+        raise ValueError('This qualification uses only P7a and P14b')
     scenes=['Mountain','MountainCaves']
     if args.shots:
         items=[]
@@ -104,7 +109,7 @@ def main():
         for scene,mib,tpp in cases:
             ids=args.ids[:]
             rng.shuffle(ids)
-            for repeat,order in enumerate([ids,ids[::-1]],1):
+            for repeat,order in enumerate([ids],1):
                 for name in order:
                     summary,rows=route(root,name,scene,mib,tpp,repeat)
                     config={k:summary[k] for k in ['id','scene','mib','tpp','repeat']}

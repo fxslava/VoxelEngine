@@ -8,7 +8,7 @@ For the 65,536 test only, the sweep uses a private executable built with a heade
 
 ## Which limits were reached
 
-Measured [baseline rows](per-frame.csv.gz) for P7a only, 4,096 pages/frame, 512 MiB and 1 texel/pixel, repeats pooled. Each scene includes 448 stationary frames, 48 near moves and 24 rapid jumps. The five retirement frames per run are excluded. These figures describe the original route before any budget sweep.
+Historical diagnostic [baseline rows](pathological/per-frame.csv.gz) for P7a only, 4,096 pages/frame, 512 MiB and 1 texel/pixel, repeats pooled. Each scene includes 448 stationary frames, 48 near moves and 24 rapid jumps. The five retirement frames per run are excluded. These figures describe the original penetrating route before any budget sweep. Exclude its movement phases from normal performance comparisons. See [corrected results](streaming.md).
 
 | Counter | Mountain | MountainCaves |
 |---|---:|---:|

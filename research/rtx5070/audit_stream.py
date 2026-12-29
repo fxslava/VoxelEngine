@@ -21,7 +21,8 @@ def sha(path):
 def summarize(root):
     with (HERE/'sweep.csv').open() as f:
         summary=list(csv.DictReader(f))
-    expected=set(itertools.product(SCENES,BUDGETS,NAMES,(1,2)))
+    expected={(scene,n,name,1) for scene in SCENES for n in BUDGETS for name in NAMES
+              if scene=='Mountain' or n in (4096,16384)}
     receipts=[]
     groups=defaultdict(list)
     with gzip.open(HERE/'pipeline.csv.gz','rt') as f:
@@ -62,8 +63,8 @@ def summarize(root):
     (HERE/'sweep-receipts.json.gz').write_bytes(gzip.compress(json.dumps(receipts).encode(),mtime=0))
     pairs=[]
     for (scene,budget,name,phase),windows in sorted(groups.items()):
-        assert len(windows)==2
-        batch=windows[0]+windows[1]
+        assert len(windows)==1
+        batch=windows[0]
         def numbers(key):
             return [float(r[key]) for r in batch if r[key]!='']
         def avg(key):

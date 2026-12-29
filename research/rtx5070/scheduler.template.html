@@ -92,7 +92,7 @@ tbody tr:hover{background:#fff4d7}
 <div id="frame"><img id="imgB" alt="Right view"><img id="imgA" alt="Left view"><div id="divider"></div></div>
 <input type="range" min="0" max="100" step="0.1" value="50" aria-label="Reveal left view" id="swipe">
 <div class="row"><a id="openA" target="_blank">Left image ↗</a><span id="caption" class="small"></span><a id="openB" target="_blank">Right image ↗</a></div>
-<p class="small legend" id="legend" hidden><span><i style="background:#37ba54"></i>Exact</span><span><i style="background:#24cce2"></i>Fine only</span><span><i style="background:#de9227"></i>Lower deficit</span><span><i style="background:#ce4433"></i>Higher deficit</span><span><i style="background:#d32eb1"></i>Uncovered</span><span><i style="background:#989898"></i>Sky</span></p>
+<p class="small legend" id="legend" hidden><span><i style="background:#1b9a73"></i>Exact</span><span><i style="background:#3cc8ea"></i>Fine only</span><span><i style="background:#fad556"></i>≤1 mip</span><span><i style="background:#f38b2b"></i>≤2 mips</span><span><i style="background:#de3d3a"></i>&gt;2 mips</span><span><i style="background:#d24ec9"></i>Uncovered</span><span><i style="background:#171d27"></i>Sky</span></p>
 </section>
 <footer class="tools"><a href="report.html">Generator report</a><a href="scheduler.md">Scheduler analysis</a><a href="validation/ownership.md">Page ownership</a><a href="hierarchy/stats.csv">Window statistics</a><a href="hierarchy/distance.csv">Distance data</a></footer>
 </main><script>
@@ -142,7 +142,7 @@ function draw(){
   const hit=v=>v==null?'<b style="color:#9e4c29">Miss</b>':num(v,0)
   $('convergence').innerHTML=phase==='cold'?table(['Sustained exact residency','Global frame','Global ms','Near frame','Near ms'],
     rows.map(r=>[label(r),hit(r.global_frame),num(r.global_ms),hit(r.near_frame),num(r.near_ms)]))+
-    '<p class="small">First frame that remains fully exact through the end of the stationary window. A miss means the target was not sustained. See <a href="scheduler.md">analysis</a> for the near region.</p>':''
+    '<p class="small">First frame that remains fully exact through the end of the stationary window. A miss means the target was not sustained. See <a href="scheduler.md">analysis</a> for the near region (under 5 m).</p>':''
   $('residency').innerHTML=table(['Coverage','Exact','Fallback','Uncovered','Missing pixels','Mean deficit · mips'],
     rows.map(r=>[label(r),pct(r.exact),pct(r.fallback),pct(r.uncovered),num(r.missing_pixels,0),num(r.deficit,4)]))
   $('work').innerHTML=table(['Publication','Pages/s','Published','Utilization','Satisfied','Repeated','Evicted','Plan ms','Chain ms','Index ms','Bake ms'],

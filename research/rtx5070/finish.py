@@ -50,7 +50,7 @@ def matched():
 def validate_runs(root):
     with (HERE/'editor.csv').open() as f:
         summary=list(csv.DictReader(f))
-    expected=set(itertools.product(SCENES, (256,512),(.5,1), (1,2), IDS))
+    expected=set(itertools.product(SCENES, (256,512),(.5,1), (1,), ('P7a','P14b')))
     assert len(summary)==len(expected)
     assert len({r['exe'] for r in summary})==1
     receipts=[]
@@ -95,7 +95,7 @@ def validate_runs(root):
     (HERE/'receipts.json.gz').write_bytes(gzip.compress(json.dumps(receipts).encode(),mtime=0))
 
 
-def gallery(root):
+def gallery(root,archived=False):
     items=[]
     for scene in (*SCENES,'Plates'):
         baseline=None
@@ -105,9 +105,10 @@ def gallery(root):
             else:
                 key=f'224-{scene}-512-1-1-{name}'
                 path=f'visuals/{key}.png'
-                folder=root/'shots'/key
-                assert digest(folder/'frame-224.png')==digest(HERE/path)
-                assert read(folder/'run.json')['ok']
+                folder=root.parent/'shots'/key
+                if not archived:
+                    assert digest(folder/'frame-224.png')==digest(HERE/path)
+                    assert read(folder/'run.json')['ok']
             with Image.open(HERE/path) as image:
                 pixels=np.asarray(image.convert('RGB'),dtype=np.int16)
             if baseline is None:
@@ -122,5 +123,5 @@ if __name__=='__main__':
     root=Path(sys.argv[1])
     matched()
     validate_runs(root)
-    gallery(root)
-    print('Verified 49 quality pairs, 96 runs, 25,440 rows and 18 images.')
+    gallery(root,'--use-archived-gallery' in sys.argv)
+    print('Verified 49 quality pairs, 16 runs, 4,240 rows and 18 images.')

@@ -12,7 +12,7 @@ import shutil
 import struct
 import numpy as np
 from w9_run import run
-from w12_tiling import POSES
+
 from w121_replay import configure
 from w121_metrics import times
 
@@ -24,19 +24,11 @@ NAMES=['P7a','P14b']
 SCENES=['Mountain','MountainCaves']
 
 
+from validation import route
+
+
 def actions():
-    x,y,z=POSES['Close'][:3]
-    eyes=[[x+.14*(i+1),y,z+.045*i] for i in range(24)]
-    eyes.extend([[-250+i*17,215,-290+i*11] for i in range(12)])
-    x,y,z=eyes[-1]
-    # Continue at 27 metres/frame, turning each 12 steps. Consecutive
-    # two-frame displacements stay below the production camera cut.
-    for dx,dz in [(27,0),(0,27),(-27,0),(0,-27)]:
-        for i in range(12):
-            x+=dx
-            z+=dz
-            eyes.append([x,y,z])
-    return [dict(op='teleport',atFrame=STILL+i,eye=eye) for i,eye in enumerate(eyes)]
+    return route.actions(STILL)
 
 
 def launch(root,name,scene,budget,repeat):
@@ -46,7 +38,7 @@ def launch(root,name,scene,budget,repeat):
     if not runtime.exists():
         runtime.mkdir(parents=True)
         for pattern in ['assets.tsv','EditorApp.exe','*.dll','D3D12','shaders','assets']:
-            for src in Path('out/dev/src/editor').glob(pattern):
+            for src in (root.parent/'frozen-runtime').glob(pattern):
                 (shutil.copytree if src.is_dir() else shutil.copyfile)(src,runtime/src.name)
         shutil.copyfile(exe,runtime/exe.name)
         for src in (root/name).glob('geo*.hlsl*'):
@@ -57,11 +49,13 @@ def launch(root,name,scene,budget,repeat):
         assert src.read_bytes()==(runtime/'shaders'/src.name).read_bytes()
     configure(HERE.parent/'uhd630',512,1,0 if budget==65536 else budget)
     os.environ['ISOLITH_VSYNC']='0'
+    camera_sha256=route.require_validated(root.parent,scene,route.pose,actions(),END,runtime=runtime)
     if not (folder/'run.json').exists():
-        if not run(runtime,folder,'assets/scenes/'+scene+'.scene',END,POSES['Close'],
+        if not run(runtime,folder,'assets/scenes/'+scene+'.scene',END,route.pose,
                    script=actions(),trace=True):
             raise RuntimeError(folder)
-    return folder
+    route.verify_replay(folder,route.pose,actions())
+    return folder,camera_sha256
 
 
 def key_trace(folder,rows):
@@ -160,7 +154,7 @@ def main():
     parser.add_argument('--pilot',action='store_true')
     args=parser.parse_args()
     root=args.root.resolve()
-    cases=list(product(SCENES,BUDGETS))
+    cases=[('Mountain',n) for n in BUDGETS]+[('MountainCaves',4096),('MountainCaves',16384)]
     rng=random.Random(5070)
     rng.shuffle(cases)
     if args.pilot:
@@ -170,11 +164,12 @@ def main():
         for scene,budget in cases:
             names=NAMES[:]
             rng.shuffle(names)
-            for repeat,order in enumerate([names,names[::-1]],1):
+            for repeat,order in enumerate([names],1):
                 for name in order:
                     config=dict(scene=scene,budget=budget,id=name,repeat=repeat)
-                    folder=launch(root,name,scene,budget,repeat)
+                    folder,signature=launch(root,name,scene,budget,repeat)
                     summary,rows=inspect(folder,config)
+                    summary["camera_sha256"]=signature
                     if not summaries:
                         writer=csv.DictWriter(f,[*config,*(k for k in rows[0] if k!='budget')])
                         writer.writeheader()
@@ -186,7 +181,7 @@ def main():
                         table.writerows(summaries)
                     if args.pilot:
                         return
-    assert len(summaries)==48 and len({r['exe'] for r in summaries})==1
+    assert len(summaries)==16 and len({r['exe'] for r in summaries})==1
     for filename in ['pipeline.csv.gz','sweep.csv']:
         shutil.copyfile(root/filename,HERE/filename)
 

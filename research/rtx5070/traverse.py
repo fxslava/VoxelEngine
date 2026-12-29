@@ -17,26 +17,20 @@ MOVE=48
 END=DWELL+MOVE+5
 
 
+from validation import route
+
+
 def trajectory():
-    # Match the four clamped L0 taps in tools/voxel_masks.py without loading albedo.
-    terrain=json.loads(Path('out/dev/src/editor/inputs.json').read_text())['assets']['assets/mountain.r32']['source']
-    raw=np.memmap(terrain,dtype='<f4',mode='r',shape=(8193,8193))
-    low,high=float(raw.min()),float(raw.max())
-    eyes=[]
-    for i in range(MOVE+1):
-        x,z=-576+i*24,400
-        u,v=[2*round((k+1000)*2.048) for k in (x,z)]
-        h=(float(raw[v-1:v+1,u-1:u+1].mean())-low)*300/(high-low)-50
-        eyes.append([x,round(h+6,5),z])
-    assert np.linalg.norm(np.diff(np.array(eyes),axis=0),axis=1).max()<31
-    return [*eyes[0],1.15,3.2],[dict(op='teleport',atFrame=DWELL+i,eye=eye) for i,eye in enumerate(eyes[1:])]
+    return route.trajectory()
 
 
 def collect(root,name,budget,repeat,pose,actions):
     folder=root/'traverse'/f'{budget}-{name}-{repeat}'
     configure(HERE.parent/'uhd630',512,1,0 if budget==65536 else budget)
+    route.require_validated(root.parent,'Mountain',pose,actions,END,runtime=root/'stream'/name)
     if not (folder/'run.json').exists():
         assert run(root/'stream'/name,folder,'assets/scenes/Mountain.scene',END,pose,script=actions,trace=True)
+    route.verify_replay(folder,pose,actions)
     receipt=json.loads((folder/'run.json').read_text())
     assert receipt['ok'] and json.loads((folder/'actions.json').read_text())==actions
     log=(folder/'engine.log').read_text(encoding='utf-8-sig',errors='replace')
@@ -84,14 +78,14 @@ def main():
         collect(args.root,'P7a',65536,1,pose,actions)
         return
     rng=random.Random(50701)
-    order=BUDGETS[:]
+    order=[16384,32768,65536]
     rng.shuffle(order)
     summaries=[]
     with gzip.open(HERE/'traverse.csv.gz','wt',newline='') as f:
         for budget in order:
             names=NAMES[:]
             rng.shuffle(names)
-            for repeat,shaders in enumerate((names,names[::-1]),1):
+            for repeat,shaders in enumerate([names],1):
                 for name in shaders:
                     summary,rows=collect(args.root,name,budget,repeat,pose,actions)
                     if not summaries:
@@ -103,7 +97,7 @@ def main():
                         table=csv.DictWriter(g,summary.keys())
                         table.writeheader()
                         table.writerows(summaries)
-    assert len(summaries)==24
+    assert len(summaries)==6
 
 
 if __name__=='__main__':

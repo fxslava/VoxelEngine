@@ -278,6 +278,8 @@ def require_validated(root, scene, pose, actions, end, *, runtime=None):
     sub-frame geometry in the form of its two swept endpoints. A hold or
     reversal cannot enlarge a verified swept volume.
     """
+    if scene not in ("Mountain","MountainCaves") or os.getenv("ISOLITH_CINE_RESIZE_TEST"):
+        raise ValueError("Invalid benchmark scene or camera driver")
     folder = Path(root)/"validation"
     manifest = json.loads((folder/"validated.json").read_text())
     for name in ("trajectory.html", "cameras.csv", "audit.json"):
@@ -287,7 +289,7 @@ def require_validated(root, scene, pose, actions, end, *, runtime=None):
     if runtime is None:
         runtime = RUNTIME
     if (sha(Path(runtime)/"assets.tsv") != receipt["map_sha256"]
-            or (Path(runtime)/"assets/scenes"/(scene+".scene")).exists()):
+            or any(p.is_file() for p in (Path(runtime)/"assets/scenes").rglob("*"))):
         raise ValueError(f"Camera validation scene binding changed for {scene}")
     if len(pose) != 5 or not np.isfinite(pose).all() or end < 1:
         raise ValueError("Invalid initial pose or replay length")

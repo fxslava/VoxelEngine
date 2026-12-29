@@ -10,6 +10,7 @@ from functools import cache
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import numpy as np
 
@@ -134,6 +135,56 @@ def positions(start, script, count):
         pos = mapping.get(frame, pos)
         eyes.append(pos)
     return eyes
+
+
+
+def verify_replay(folder, pose, actions, *, turn=False):
+    """Check all headless camera inputs, frame numbers and effective teleport coordinates.
+
+    EditorCamera::setPose assigns eye unchanged. Check contact is disabled and
+    reject extra command-line camera drivers. Return one-based trace positions
+    in order, including all frames without a camera command.
+    """
+    folder = Path(folder)
+    receipt = json.loads((folder/"run.json").read_text())
+    cmd, env = receipt["command"], receipt["env"]
+    log = (folder/"engine.log").read_text(encoding="utf-8-sig", errors="replace")
+    accepted = {"--backend", "--scene", "--no-splash", "--profile-dump", "--headless-size",
+                "--exit-after-frame", "--headless-camera", "--headless-pitch", "--headless-pivot",
+                "--terrain-script", "--capture-dir", "--no-feedback"}
+    flags = [x for x in cmd if x.startswith("--")]
+    if (not receipt["ok"] or set(flags)-accepted or len(flags) != len(set(flags))
+            or env.get("ISOLITH_FIXED_REPLAY") != "1" or "ISOLITH_CINE_RESIZE_TEST" in env
+            or ("ISOLITH_TURN_TEST" in env) != turn or "ISOLITH_CONTACT" in env
+            or "[Contact] camera collision requested=false" not in log
+            or "[Editor] Headless: fixed camera route" not in log):
+        raise ValueError(f"Unexpected camera driver in {folder}")
+    first = cmd.index("--headless-camera")+1
+    args = cmd[first:first+3]+[cmd[cmd.index(k)+1] for k in ("--headless-pitch", "--headless-pivot")]
+    if not np.array_equal(np.array(args, dtype=np.float32), np.array(pose, dtype=np.float32)):
+        raise ValueError(f"Initial pose mismatch in {folder}")
+    count = int(cmd[cmd.index("--exit-after-frame")+1])
+    if f"Frame limit reached ({count})" not in log:
+        raise ValueError(f"Unexpected replay length in {folder}")
+    script = json.loads((folder/"actions.json").read_text()) if "--terrain-script" in flags else []
+    if (actions or []) != script or any(a["op"] not in ("teleport", "capture", "voxel", "geology")
+                                     for a in script):
+        raise ValueError(f"Unexpected terrain script in {folder}")
+    expected = [(i, a["atFrame"], a["eye"]) for i, a in enumerate(script) if a["op"] == "teleport"]
+    pattern = r"\[TerrainScript\] (\d+) teleport ok=true frame (\d+) eye (\S+) (\S+) (\S+)"
+    actual = re.findall(pattern, log)
+    if len(actual) != len(expected):
+        raise ValueError(f"Incomplete teleport trace in {folder}")
+    for (index, frame, *eye), (i, tick, wanted) in zip(actual, expected):
+        if (int(index) != i or int(frame) != tick or tick >= count
+                or not np.array_equal(np.array(eye, dtype=np.float32), np.array(wanted, dtype=np.float32))):
+            raise ValueError(f"Unexpected eye at tick {tick} in {folder}")
+    if (folder/"materials.csv").exists():
+        with (folder/"materials.csv").open(newline="") as stream:
+            frames = sorted(int(r["frame"]) for r in csv.DictReader(stream))
+        if frames != list(range(1, count+1)):
+            raise ValueError(f"Incomplete material trace in {folder}")
+    return positions(pose, [a for a in script if a["op"] == "teleport"], count)
 
 
 def paths(scene):

@@ -99,9 +99,13 @@ TEST_F(VirtualVoxelStroke, SectionAndBoxClipsComposeBeforeCellSampling) {
     clip.box.enabled=false;
     clip.axis=0;
     clip.plane=.25f;
-    ASSERT_EQ(clip.cast(grid,sample,{-1,10.001f,.25f},{1,0,0},10,h),TerrainRay::Hit);
+    auto splitCell=[](VoxelChunkKey k,uint8_t* out) {
+        for(int i=0;i<count;++i) out[i]=(k.y*32+i/1024-32)<=9 ? 191 : 63;
+        return true;
+    };
+    ASSERT_EQ(clip.cast(grid,splitCell,{-1,9.25f,.25f},{1,0,0},10,h),TerrainRay::Hit);
     EXPECT_FLOAT_EQ(h.point.x,.25f);
-    EXPECT_EQ(clip.cast(grid,sample,{-1,10.5f,.25f},{1,0,0},10,h),TerrainRay::Miss);
+    EXPECT_EQ(clip.cast(grid,splitCell,{-1,9.75f,.25f},{1,0,0},10,h),TerrainRay::Miss);
 }
 
 TEST_F(VirtualVoxelStroke, LayerOverridesReorderAndHideWithoutJournalWrites) {

@@ -4,6 +4,7 @@
 #include "editor/input/sectionReplay.h"
 #include <algorithm>
 #include <cmath>
+#include <cfloat>
 #include <cstdio>
 
 namespace editor {
@@ -108,7 +109,7 @@ void BoxGizmo::controls(const EditorCamera& camera) {
 }
 
 bool BoxGizmo::draw(const DirectX::XMMATRIX& view,const DirectX::XMMATRIX& projection,
-                    ImVec2 origin,ImVec2 size,bool interactive) {
+                    ImVec2 origin,ImVec2 size,bool interactive,ImVec2 sectionAxis) {
     auto& b=overlay().box.bounds;
     const auto vp=view*projection;
     constexpr float front=.05f;
@@ -142,15 +143,32 @@ bool BoxGizmo::draw(const DirectX::XMMATRIX& view,const DirectX::XMMATRIX& proje
             g.direction=g.depth ? ImVec2{0,dw<0 ? 1.f : -1.f} : ImVec2{tangent.x/span,tangent.y/span};
             g.metresPerPixel=w/(g.depth ? scale : std::max(span,.2f*scale));
         }
-        // When looking straight down an axis, keep both face centers marked
-        // and give their coincident handles separate, short leader lines.
-        for(int i=0;i<6;i+=2) {
-            auto& a=grips[i]; auto& c=grips[i+1];
-            const auto gap=delta(a.center,c.center);
-            if(a.metresPerPixel && c.metresPerPixel && dot(gap,gap)<24.f*24.f) {
-                const float sign=gap.x>0 ? 1.f : -1.f;
-                a.target.x+=16*sign;
-                c.target.x-=16*sign;
+        // A camera can align any two projected faces, especially after
+        // resizing. Preserve exact centers and offset only overlapping hit
+        // targets. Reserve the existing section handle's center line too.
+        const float half=std::clamp(.12f*std::min(size.x,size.y),26.f,54.f);
+        for(int i=0;i<6;++i) {
+            auto& g=grips[i];
+            if(!g.metresPerPixel) continue;
+            auto available=[&](ImVec2 candidate) {
+                if(dot(sectionAxis,sectionAxis)>.5f) {
+                    const auto p=delta(candidate,{origin.x+fx,origin.y+fy});
+                    const auto gap=shift(p,sectionAxis,-std::clamp(dot(p,sectionAxis),-half,half));
+                    if(dot(gap,gap)<24*24) return false;
+                }
+                for(int j=0;j<i;++j) {
+                    if(!grips[j].metresPerPixel) continue;
+                    const auto gap=delta(candidate,grips[j].target);
+                    if(dot(gap,gap)<24*24) return false;
+                }
+                return true;
+            };
+            if(available(g.target)) continue;
+            constexpr ImVec2 offsets[]={{-27,0},{27,0},{0,-27},{0,27},
+                                        {-27,27},{27,27},{-27,-27},{27,-27}};
+            for(auto offset:offsets) {
+                const auto p=shift(g.center,offset,1.f);
+                if(available(p)) { g.target=p; break; }
             }
         }
     };
@@ -180,7 +198,7 @@ bool BoxGizmo::draw(const DirectX::XMMATRIX& view,const DirectX::XMMATRIX& proje
         const float pixels=cancelled || !ImGui::IsMousePosValid(&mouse) ? 0.f :
             dot(delta(mouse,press),captured.direction);
         b=start;
-        resize(b,held,coord(start,held)+pixels*captured.metresPerPixel);
+        if(pixels!=0) resize(b,held,coord(start,held)+pixels*captured.metresPerPixel);
         project();
         if(!io.MouseDown[0] || io.AppFocusLost) held=-1;
     }
@@ -205,7 +223,7 @@ bool BoxGizmo::draw(const DirectX::XMMATRIX& view,const DirectX::XMMATRIX& proje
         if(!g.metresPerPixel) continue;
         const auto p=g.target;
         const auto ink=active==i ? hue : teal;
-        if(p.x!=g.center.x) {
+        if(p.x!=g.center.x || p.y!=g.center.y) {
             pen->AddLine(g.center,p,ink,1.3f);
             pen->AddCircleFilled(g.center,2,ink);
         }

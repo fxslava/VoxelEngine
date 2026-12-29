@@ -133,7 +133,8 @@ namespace editor {
                 const bool allow=viewportState.hovered && !(keys && (keys->strokeDown() || keys->modalActive()));
                 if (inspection.box.enabled && canInspect)
                     viewportState.gizmoActive |= boxGizmo.draw(view,projection,imageTopLeft,imageSize,
-                                                              allow && !sectionGizmo.dragging());
+                                                              allow && !sectionGizmo.dragging(),
+                                                              inspection.section ? sectionGizmo.direction() : ImVec2{});
                 else boxGizmo.reset();
                 if (inspection.section && canInspect)
                     viewportState.gizmoActive |= sectionGizmo.draw(view,projection,imageTopLeft,imageSize,

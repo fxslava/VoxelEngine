@@ -99,7 +99,7 @@ void Mesh::initialize(ID3D12Device* device, unsigned slots, unsigned maxBatch, u
     if (!length || length >= 32768) throw std::runtime_error("Cannot locate mesh shaders");
     const auto shader = std::filesystem::path(exe).parent_path() / L"shaders" / L"computeMesh.hlsl";
     constexpr const char* entries[NumPasses] = { "Count", "ScanPages", "Preflight", "CountFallbackCaps", "Compact", "Emit", "CopySurvivors",
-                                                "CountCaps", "EmitCaps" };
+                                                "CountCaps", "EmitCaps", "CaptureSection" };
     const bool words = core::graphicsOption("ISOLITH_COPY_WORDS", integratedProfile, 0, 1) != 0;
     const auto stride = std::to_string(vertexBytes);
     const bool packCells = core::graphicsOption("ISOLITH_PACK_CELLS", 0, 0, 1) != 0;
@@ -202,7 +202,7 @@ void Mesh::record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batc
         if (timings) {
             static constexpr const char* labels[NumPasses] = {
                 "classify", "scan", "allocation", "fallback_caps", "compaction",
-                "emission", "copy_survivors", "count_caps", "emit_caps"};
+                "emission", "copy_survivors", "count_caps", "emit_caps", "capture_section"};
             timings->mark(list, labels[pass]);
         }
     };
@@ -253,6 +253,20 @@ void Mesh::record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batc
     vgtrace::barriers(list,6, finish);
     submitted_[frameIndex] = true;
     active_ = 1 - active_;
+}
+
+void Mesh::captureSection(ID3D12GraphicsCommandList* cmd, unsigned count, unsigned axis,
+                          bool keepNegative, float plane, ID3D12Resource* destination) {
+    // Reuse the MC root signature and bindings. The final UAV barriers in record()
+    // make both the visibility decisions and newly sculpted densities available.
+    // Redirect the diagnostic output u7 only after the statistics copy.
+    cmd->SetPipelineState(pipelines_[CaptureSection].Get());
+    cmd->SetComputeRootUnorderedAccessView(9, destination->GetGPUVirtualAddress());
+    unsigned bits;
+    std::memcpy(&bits, &plane, sizeof(plane));
+    const unsigned args[]{bits, axis | (keepNegative ? 4u : 0u)};
+    cmd->SetComputeRoot32BitConstants(0, 2, args, 2);
+    vgtrace::dispatch(cmd, count, 1, 1);
 }
 
 MeshStats Mesh::stats(unsigned frameIndex) const {

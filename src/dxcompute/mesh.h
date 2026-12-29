@@ -51,6 +51,10 @@ public:
                 ID3D12Resource* density, ID3D12Resource* vertices,
                 ID3D12Resource* commands, ID3D12Resource* prevVertices,
                 bool verticesUnchanged = false, MeshTimestamps* timings = nullptr);
+    // Immediately after record(), while t0/u0/u5 still name this publication.
+    static constexpr unsigned SectionBytes = 2208; // header + 33x33 pairs, padded
+    void captureSection(ID3D12GraphicsCommandList*, unsigned pageCount, unsigned axis,
+                        bool keepNegative, float planeInVoxels, ID3D12Resource* destination);
     ID3D12Resource* currentSlices() const { return slices_[active_].Get(); }
     uint64_t scratchBytes() const { return scratch_->GetDesc().Width; }
 
@@ -59,7 +63,7 @@ public:
 
 private:
     using Buffer = Microsoft::WRL::ComPtr<ID3D12Resource>;
-    enum Pass { Count, ScanPages, Preflight, CountFallbackCaps, Compact, Emit, CopySurvivors, CountCaps, EmitCaps, NumPasses };
+    enum Pass { Count, ScanPages, Preflight, CountFallbackCaps, Compact, Emit, CopySurvivors, CountCaps, EmitCaps, CaptureSection, NumPasses };
     static constexpr unsigned Frames = 3;
     unsigned slots_ = 0, batchLimit_ = 0, capacity_ = 0;
     unsigned active_ = 0;

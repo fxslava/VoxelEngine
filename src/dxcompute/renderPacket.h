@@ -18,6 +18,8 @@ namespace compute::render {
         svo::SvoWorldConfig world{};
         rhi::gpuBuffer* commands = nullptr;
         D3D12_VERTEX_BUFFER_VIEW view{};
+        // Read-only section snapshot, bound to the same fences as view.
+        unsigned sectionPages = 0, sectionSrv = 0;
         std::vector<Range> ranges;
         // Optional per-command centers in the same grid as the mesh vertices.
         // The complete ranges remain authoritative for shadows and GI.

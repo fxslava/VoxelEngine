@@ -41,7 +41,8 @@ namespace dxcompute {
         using Ops = std::vector<compute::svo::GeometryOperation>;
         static constexpr unsigned Slots = Residency::Slots, Batch = compute::svo::kCameraAdmissionsPerFrame, Refresh = compute::svo::kRefreshesPerFrame, Frames = 2;
         struct Frame {
-            rhi::gpuBuffer commands, elapsed;
+            rhi::gpuBuffer commands, elapsed, section;
+            rhi::bindlessIndex sectionSrv;
             // Captured at submission, immutable through this frame's fence.
             struct Binding {
                 Key key;

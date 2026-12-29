@@ -7,6 +7,9 @@ struct VSOutput {
     float3 color     : COLOR;
     float4 currPos   : CURR_POS;
     float4 prevPos   : PREV_POS;
+#ifdef ISOLITH_SECTION_CLIP
+    float retained : SV_ClipDistance0;
+#endif
 };
 
 struct VSInputMesh {
@@ -32,6 +35,9 @@ VSOutput VSMainMesh(VSInputMesh input) {
 
     output.worldPos = mul(float4(input.position, 1.0f), model).xyz;
     output.position = mul(float4(input.position, 1.0f), mvp);
+#ifdef ISOLITH_SECTION_CLIP
+    output.retained = dot(float4(output.worldPos,1),sectionClip);
+#endif
 
 #if ISOLITH_VERTEX_BYTES == 16
     output.normal = normalize(mul(decodeTerrainNormal(input.normal), (float3x3)model));
@@ -105,6 +111,9 @@ VSOutput VSMain(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) {
 
     output.worldPos = mul(float4(localPos, 1.0f), model).xyz;
     output.position = mul(float4(localPos, 1.0f), mvp);
+#ifdef ISOLITH_SECTION_CLIP
+    output.retained = dot(float4(output.worldPos,1),sectionClip);
+#endif
 
     output.normal = normalize(mul(localNormal, (float3x3)model));
     output.color = voxelColor;
@@ -258,3 +267,139 @@ GBufferOutput PSMainMesh(VSOutput input)
 
     return ShadeVoxelSurface(input);
 }
+
+#ifdef ISOLITH_SECTION_CAP
+#include "mcCases.hlsli"
+
+struct SectionVertex {
+    float4 position : SV_Position;
+    float3 world : WORLD_POS;
+    float3 local : TEXCOORD0; // 0..32 along the plane, 0..1 on its normal
+    nointerpolation uint address : TEXCOORD1;
+};
+
+uint sectionAxis() {
+    return sectionClip.x != 0 ? 0u : (sectionClip.y != 0 ? 1u : 2u);
+}
+
+SectionVertex VSSection(uint id : SV_VertexID, uint instance : SV_InstanceID) {
+    SectionVertex result = (SectionVertex)0;
+    uint address = 2208 * instance; // Mesh::SectionBytes
+    float4 header = asfloat(RawBuffers[vbIdx].Load4(address));
+    if (header.w == 0) {
+        result.position = float4(0,0,-1,1);
+        return result;
+    }
+    const float2 quad[6] = {float2(0,0),float2(1,0),float2(1,1),
+                            float2(0,0),float2(1,1),float2(0,1)};
+    uint axis = sectionAxis();
+    float2 uv = quad[id] * 32;
+    float3 grid = axis == 0 ? float3(0,uv) :
+                 (axis == 1 ? float3(uv.x,0,uv.y) : float3(uv,0));
+    float pitch = header.w * voxelSize;
+    float3 world = worldMin + (header.xyz + grid) * pitch;
+    float3 delta = sectionClip.xyz * dot(float4(world,1),sectionClip);
+    result.world = world - delta;
+    result.local = grid - delta / pitch;
+    result.position = mul(float4(result.world,1),mvp);
+    result.address = address + 16;
+    return result;
+}
+
+// Each entry is an adjacent pair of the unmodified density bytes, packed
+// two entries to a word. Use identical corner ordering and edge interpolation
+// to computeMesh.hlsl, including the 127 threshold.
+uint densityPair(uint address, uint index) {
+    uint word = RawBuffers[vbIdx].Load(address + 4*(index >> 1));
+    return (word >> (16*(index & 1))) & 65535;
+}
+
+static const uint3 sectionCorners[8] = {
+    uint3(0,0,0), uint3(1,0,0), uint3(1,0,1), uint3(0,0,1),
+    uint3(0,1,0), uint3(1,1,0), uint3(1,1,1), uint3(0,1,1)
+};
+static const uint2 sectionEnds[12] = {
+    uint2(0,1), uint2(1,2), uint2(2,3), uint2(3,0),
+    uint2(4,5), uint2(5,6), uint2(6,7), uint2(7,4),
+    uint2(0,4), uint2(1,5), uint2(2,6), uint2(3,7)
+};
+
+bool solidSection(SectionVertex input, out float contour) {
+    uint axis = sectionAxis();
+    uint3 cell = uint3(clamp(input.local,0,31));
+    cell[axis] = 0;
+    uint index = axis == 0 ? cell.y+33*cell.z :
+                (axis == 1 ? cell.x+33*cell.z : cell.x+33*cell.y);
+    uint pairs[4] = {densityPair(input.address,index),densityPair(input.address,index+1),
+                     densityPair(input.address,index+33),densityPair(input.address,index+34)};
+    float density[8];
+    uint cube = 0, reference = 0;
+    float margin = -1;
+    [unroll] for (uint k=0; k<8; ++k) {
+        uint3 c = sectionCorners[k];
+        uint entry = axis == 0 ? c.y+2*c.z : (axis == 1 ? c.x+2*c.z : c.x+2*c.y);
+        float d = (pairs[entry] >> (8*c[axis])) & 255;
+        density[k] = d;
+        if (d>127) cube |= 1u<<k;
+        if (abs(d-127)>margin) {
+            margin = abs(d-127);
+            reference = k;
+        }
+    }
+    contour = 1;
+    [branch] if (cube==0 || cube==255) return cube==255;
+
+    // In a boundary cell trilinear thresholding does not agree with the
+    // triangulated surface. Trace only within this cell towards a known
+    // corner. The first oriented crossing gives the solid side, including
+    // multi-contour cases. No assumption about a closed global mesh.
+    float3 p = saturate(input.local-float3(cell));
+    float3 ray = float3(sectionCorners[reference])-p;
+    bool solid = (cube & (1u<<reference))!=0;
+    float nearest = 1;
+    uint2 edges = cases[cube];
+    [loop] for (uint t=0; t<(edges.y>>28); t+=3) {
+        float3 v[3];
+        [unroll] for (uint j=0; j<3; ++j) {
+            uint i = t+j;
+            uint edge = ((i<8 ? edges.x : edges.y) >> (4*(i&7))) & 15;
+            uint2 ends = sectionEnds[edge];
+            float a = density[ends.x], b = density[ends.y];
+            v[j] = lerp(float3(sectionCorners[ends.x]),float3(sectionCorners[ends.y]),
+                        saturate((127-a)/(b-a+1.e-6)));
+        }
+        float3 ab = v[1]-v[0], ac = v[2]-v[0], n = cross(ab,ac);
+        float3 offset = p-v[0];
+        float denom = dot(n,ray);
+        float dist = dot(n,offset);
+        float tangent = length(n-sectionClip.xyz*dot(n,sectionClip.xyz));
+        if (tangent>1.e-6) contour = min(contour,abs(dist)/tangent);
+        if (abs(denom)<1.e-8) continue;
+        float hit = -dist/denom;
+        if (hit<0 || hit>nearest) continue;
+        float3 crossRay = cross(ray,offset);
+        float2 uv = float2(dot(crossRay,ac),-dot(crossRay,ab))/denom;
+        if (min(uv.x,uv.y)<-1.e-6 || uv.x+uv.y>1.000001) continue;
+        nearest = hit;
+        solid = denom>0;
+    }
+    return solid;
+}
+
+GBufferOutput PSSection(SectionVertex input) {
+    float pixelWidth = min(.25,length(fwidth(input.local)));
+    float distanceToEdge;
+    if (!solidSection(input,distanceToEdge)) discard;
+    float3 pointOnPlane = input.world - sectionClip.xyz * dot(float4(input.world,1),sectionClip);
+    float edge = 1 - smoothstep(.5,1.5,distanceToEdge/max(pixelWidth,1.e-5));
+    GBufferOutput output;
+    output.AlbedoMetallic = float4(.27,.29,.32,0);
+    output.NormalRoughness = float4(.5-.5*sectionClip.xyz,.95);
+    output.EmissiveAO = float4(.07 + edge*float3(.75,.49,.18),1);
+    // 1.25 denotes a diagnostic cap, excluded from material & PageID requests.
+    output.WorldPos = float4(pointOnPlane,1.25);
+    output.Velocity = CalculateVelocity(mul(float4(pointOnPlane,1),mvp),
+                                        mul(float4(pointOnPlane,1),prevMvp));
+    return output;
+}
+#endif

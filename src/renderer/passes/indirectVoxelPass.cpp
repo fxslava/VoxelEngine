@@ -11,6 +11,7 @@
 #include <cstring>
 #ifdef VOXEL_DX12_ONLY
 #include "renderer/passes/pageMaskTrace.h"
+#include "dxcompute/sectionClip.h"
 #include "renderer/passes/pageCull.h"
 #include <fstream>
 #include <iomanip>
@@ -129,6 +130,27 @@ namespace renderer {
             device->getDepthFormat(),
             rhi::RenderStateDesc::Wireframe()
         );
+
+#ifdef VOXEL_DX12_ONLY
+        // Keep the normal camera shaders unchanged when sectioning is off.
+        auto clipped = vertexDefines;
+        clipped.push_back({L"ISOLITH_SECTION_CLIP", L"1"});
+        clippedMeshPSO = pManager->getGraphicsPSO("ClippedVoxelMesh",
+            {shaderPath,L"VSMainMesh",L"vs_6_2",clipped},
+            {shaderPath,L"PSMainMeshSolid",L"ps_6_2",meshDefines},
+            meshInputLayout,gbufferFormats,device->getDepthFormat());
+        clippedWirePSO = pManager->getGraphicsPSO("ClippedVoxelWire",
+            {shaderPath,L"VSMainMesh",L"vs_6_2",clipped},
+            {shaderPath,L"PSMainMeshSolid",L"ps_6_2",meshDefines},
+            meshInputLayout,gbufferFormats,device->getDepthFormat(),rhi::RenderStateDesc::Wireframe());
+        auto capState = rhi::RenderStateDesc::Opaque();
+        capState.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        const std::vector<rhi::ShaderMacro> capDefines{{L"ISOLITH_SECTION_CAP",L"1"}};
+        sectionCapPSO = pManager->getGraphicsPSO("VoxelSectionCap",
+            {shaderPath,L"VSSection",L"vs_6_2",capDefines},
+            {shaderPath,L"PSSection",L"ps_6_2",capDefines},
+            {},gbufferFormats,device->getDepthFormat(),capState);
+#endif
 
         const rhi::RenderStateDesc coarseFadeState = rhi::RenderStateDesc::OpaqueDepthBiased(
             rhi::RenderStateDesc::kLodFadeDepthBias, rhi::RenderStateDesc::kLodFadeSlopeScaledBias);
@@ -251,6 +273,11 @@ namespace renderer {
                 voxelData.voxelPageSize   = 32;
                 voxelData.worldMin        = config.worldMin;
                 voxelData.voxelSize       = config.getVoxelSizeX();
+#ifdef VOXEL_DX12_ONLY
+                voxelData.sectionClip = dxcompute::sectionClip();
+                const auto clip = voxelData.sectionClip;
+                const bool section = clip.x || clip.y || clip.z;
+#endif
                 ctx.bindVoxelWorldData(cmdList, voxelData);
 
                 rhi::GraphicsDetail terrainQuery(cmdList.getGraphicsCommandList(), "GBuffer terrain", true);
@@ -303,7 +330,10 @@ namespace renderer {
                 auto* list = cmdList.getGraphicsCommandList();
                 list->IASetVertexBuffers(0, 1, &voxelManager->view);
                 list->IASetIndexBuffer(nullptr);
-                cmdList.setPipelineState(wireframe ? shellMeshSolidWireframePSO.Get() : shellMeshSolidPSO.Get());
+                auto* cameraPSO = section
+                    ? (wireframe ? clippedWirePSO.Get() : clippedMeshPSO.Get())
+                    : (wireframe ? shellMeshSolidWireframePSO.Get() : shellMeshSolidPSO.Get());
+                cmdList.setPipelineState(cameraPSO);
                 PageMaskTrace cameraMask(*voxelManager);
                 cull->begin(ctx,*voxelManager);
                 auto modelFor = [&](unsigned lod) {
@@ -312,7 +342,7 @@ namespace renderer {
                         config.worldMin.x,config.worldMin.y,config.worldMin.z);
                 };
                 const bool compactCamera = cull->filter(ctx,cmdList,*voxelManager,1,
-                    wireframe ? shellMeshSolidWireframePSO.Get() : shellMeshSolidPSO.Get(),
+                    cameraPSO,
                     [&](unsigned lod) {
                         return DirectX::XMMatrixTranspose(modelFor(lod)*ctx.viewMatrix*jitteredProj);
                     });
@@ -513,6 +543,21 @@ namespace renderer {
 
 #ifdef VOXEL_DX12_ONLY
                 cameraMask.emit("GBuffer terrain",ctx.renderWidth*ctx.renderHeight);
+                if (section && voxelManager->sectionPages) {
+                    // Depth-tested with the rest of the GBuffer, before PageID,
+                    // W6, grass and any field overlay. No terrain edit or readback.
+                    rhi::GraphicsDetail capQuery(list, "Section cap");
+                    cmdList.setPipelineState(sectionCapPSO.Get());
+                    SceneData capScene{};
+                    capScene.mvp = DirectX::XMMatrixTranspose(ctx.viewMatrix * jitteredProj);
+                    capScene.prevMvp = DirectX::XMMatrixTranspose(ctx.prevViewMatrix * ctx.prevProjMatrix);
+                    capScene.jitter = jitter;
+                    ctx.bindSceneData(cmdList,capScene);
+                    PushConstants cap{};
+                    cap.vbIdx = voxelManager->sectionSrv;
+                    cmdList.pushGraphicsConstants(cap);
+                    cmdList.drawInstanced(6,voxelManager->sectionPages,0,0);
+                }
 #endif
                 selection.finish();
                 terrainQuery.finish();
@@ -597,6 +642,9 @@ namespace renderer {
 
     void IndirectVoxelPass::destroy() {
 #ifdef VOXEL_DX12_ONLY
+        clippedMeshPSO.Reset();
+        clippedWirePSO.Reset();
+        sectionCapPSO.Reset();
         cull.reset();
 #endif
         shellMeshPSO.Reset();

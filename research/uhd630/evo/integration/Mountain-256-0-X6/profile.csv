@@ -1,0 +1,51 @@
+frames 228 (0..227)
+cpu frame avg 67.4461 ms
+dropped events 0
+
+lane,depth,scope,calls,total_ms,avg_ms,max_ms,per_frame_ms
+Main Thread,0,Command queue,228,0.053,0.000232456,0.0008,0.000232456
+Main Thread,0,Assets::update,228,0.1154,0.00050614,0.0015,0.00050614
+Main Thread,0,Scene::resolveAssets,228,0.7751,0.00339956,0.1666,0.00339956
+Main Thread,0,Editor UI (build),228,75.2813,0.330181,1.2943,0.330181
+Main Thread,0,Editor actions,228,10.2154,0.0448044,3.5793,0.0448044
+Main Thread,0,Play mode + camera,228,0.6887,0.00302062,0.0285,0.00302062
+Main Thread,0,DX12 geometry,228,527.247,2.31249,10.6402,2.31249
+Main Thread,0,Input::update,228,0.131724,0.000577738,0.00139999,0.000577738
+Render,0,Renderer::beginFrame,228,22.49,0.0986404,0.8765,0.0986404
+Render,0,EditorRenderer::render,228,15302.3,67.1151,2835.22,67.1151
+Render,1,ImGui::Render,228,3.9211,0.0171978,0.0441999,0.0171978
+Render,1,Thumbnails,228,0.6976,0.00305965,0.0165,0.00305965
+Render,1,Scene graph,228,7814.73,34.2751,2829.28,34.2751
+Render,1,Editor UI,228,12.5139,0.0548854,1.2195,0.0548854
+Render,1,Queue submission,228,15.5792,0.0683297,0.1502,0.0683297
+Render,1,Present,228,3295.99,14.4561,37.3599,14.4561
+GPU Graphics (D3D12),0,Thumbnails,226,0.00790977,3.4999e-05,0.000244141,3.4692e-05
+GPU Graphics (D3D12),0,Scene,226,8698.64,38.4896,49.6001,38.1519
+GPU Graphics (D3D12),0,Editor UI,226,223.241,0.987793,1.46483,0.979128
+GPU Graphics (D3D12),1,Compute_Tessellation setup,226,0.187731,0.000830667,0.0155869,0.000823381
+GPU Graphics (D3D12),1,Compute_Tessellation,226,0.00689411,3.05049e-05,8.39233e-05,3.02373e-05
+GPU Graphics (D3D12),1,Geometry_Pass setup,226,7.93941,0.0351301,0.0498314,0.034822
+GPU Graphics (D3D12),1,Geometry_Pass,226,0.00510597,2.25928e-05,8.39233e-05,2.23946e-05
+GPU Graphics (D3D12),1,Render_Voxel_Shells_And_Tiles setup,226,0.138266,0.000611795,0.000999451,0.000606428
+GPU Graphics (D3D12),1,Render_Voxel_Shells_And_Tiles,226,634.282,2.80656,4.1259,2.78194
+GPU Graphics (D3D12),1,PageId_Feedback setup,226,6.64802,0.029416,0.368999,0.029158
+GPU Graphics (D3D12),1,PageId_Feedback,226,31.0704,0.13748,0.17775,0.136274
+GPU Graphics (D3D12),1,Material_Residency setup,226,0.225594,0.000998202,0.00141907,0.000989445
+GPU Graphics (D3D12),1,Material_Residency,226,4614.97,20.4202,35.4827,20.2411
+GPU Graphics (D3D12),1,Lighting_Pass setup,226,23.6221,0.104522,0.904663,0.103606
+GPU Graphics (D3D12),1,Lighting_Pass,226,3205.88,14.1853,16.4126,14.0609
+GPU Graphics (D3D12),1,Transparent_Pass setup,226,0.000919342,4.06789e-06,8.39233e-05,4.0322e-06
+GPU Graphics (D3D12),1,Transparent_Pass,226,0.007061,3.12434e-05,8.39233e-05,3.09693e-05
+GPU Graphics (D3D12),1,Tonemap_Pass setup,226,73.1567,0.323702,2.40616,0.320863
+GPU Graphics (D3D12),1,Tonemap_Pass,226,98.0536,0.433865,0.687744,0.43006
+GPU Graphics (D3D12),1,Output_Handoff setup,226,2.28716,0.0101202,0.0248337,0.0100314
+GPU Graphics (D3D12),1,Output_Handoff,226,0.00716019,3.16822e-05,8.39233e-05,3.14043e-05
+GPU Graphics (D3D12),1,ImGui,226,184.07,0.814471,1.24683,0.807326
+GPU Graphics (D3D12),2,GBuffer terrain,226,634.268,2.8065,4.12582,2.78188
+GPU Graphics (D3D12),2,Material feedback,226,842.343,3.72718,4.15507,3.69449
+GPU Graphics (D3D12),2,Material decode,168,2402.89,14.3029,29.0531,10.539
+GPU Graphics (D3D12),2,Material index publication,168,4.78634,0.0284901,0.912994,0.0209927
+GPU Graphics (D3D12),2,Geology gradients and AO,168,67.5451,0.402054,3.28249,0.29625
+GPU Graphics (D3D12),2,Material pixel coverage,226,892.052,3.94713,10.6253,3.91251
+GPU Graphics (D3D12),2,Deferred composition,226,3205.86,14.1852,16.4126,14.0608
+GPU Graphics (D3D12),3,Cull camera,226,4.74883,0.0210125,0.0223331,0.0208282

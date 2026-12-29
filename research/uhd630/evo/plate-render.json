@@ -1,0 +1,198 @@
+{
+  "sections": [
+    {
+      "site": "Bedrock",
+      "xyz": [
+        -44.921875,
+        -6.985006108880043,
+        685.546875
+      ],
+      "tilt": 0,
+      "lod": -2,
+      "centre_grid": [
+        62592.0,
+        2819.0306396484375,
+        110464.0
+      ],
+      "span_samples": 56,
+      "metres": 0.8544921875,
+      "pixel_origin": [
+        0,
+        0
+      ]
+    },
+    {
+      "site": "Granite",
+      "xyz": [
+        -29.296875,
+        78.13921645283699,
+        25.390625
+      ],
+      "tilt": 90,
+      "lod": -3,
+      "centre_grid": [
+        127232.0,
+        16795.46337890625,
+        134400.0
+      ],
+      "span_samples": 56,
+      "metres": 0.42724609375,
+      "pixel_origin": [
+        256,
+        0
+      ]
+    },
+    {
+      "site": "Mixed",
+      "xyz": [
+        119.140625,
+        22.99688,
+        -521.484375
+      ],
+      "tilt": 37,
+      "lod": -2,
+      "centre_grid": [
+        73344.0,
+        4783.92352768,
+        31360.0
+      ],
+      "span_samples": 56,
+      "metres": 0.8544921875,
+      "pixel_origin": [
+        512,
+        0
+      ]
+    },
+    {
+      "site": "Talus",
+      "xyz": [
+        56.640625,
+        182.02128559350967,
+        -251.953125
+      ],
+      "tilt": 0,
+      "lod": -3,
+      "centre_grid": [
+        138496.0,
+        30411.4939453125,
+        98048.0
+      ],
+      "span_samples": 56,
+      "metres": 0.42724609375,
+      "pixel_origin": [
+        0,
+        256
+      ]
+    },
+    {
+      "site": "Gravel",
+      "xyz": [
+        13.671875,
+        -42.078813863918185,
+        -861.328125
+      ],
+      "tilt": 37,
+      "lod": -3,
+      "centre_grid": [
+        132864.0,
+        1038.2457092285156,
+        18176.0
+      ],
+      "span_samples": 56,
+      "metres": 0.42724609375,
+      "pixel_origin": [
+        256,
+        256
+      ]
+    },
+    {
+      "site": "Sand",
+      "xyz": [
+        13.671875,
+        4.180055484175682,
+        634.765625
+      ],
+      "tilt": 0,
+      "lod": -4,
+      "centre_grid": [
+        265728.0,
+        14202.97646484375,
+        428544.0
+      ],
+      "span_samples": 56,
+      "metres": 0.213623046875,
+      "pixel_origin": [
+        512,
+        256
+      ]
+    }
+  ],
+  "pages": 6467,
+  "tile_px": 256,
+  "jobs_sha256": "46b95afd9da4fb3ce355983b7b62aa310ed289b83cb161f9d78eb46c49e5896e",
+  "description": "Orthographic Mountain material sections, trilinear sampling with halo, positive Y for horizontal sections, positive Z for vertical. Tilt is degrees from horizontal. Synthetic page keys at captured sites use the original grid and seed. Not full terrain renders.",
+  "candidates": {
+    "P1": {
+      "raw_sha256": "b66fac584dd01349875c727c20d7f1b5ef31fec63ef7bb174d0c153e68569533",
+      "changed_pixels": 3297,
+      "mean_abs": 1.4707070941325478e-05,
+      "max_abs": 0.007622424835878938
+    },
+    "P11": {
+      "raw_sha256": "8f0c5cac57f52ec7a7e3886b00275a4d32290011fc3bf8d678392326b546b98f",
+      "changed_pixels": 3313,
+      "mean_abs": 1.477585599667736e-05,
+      "max_abs": 0.007622424835878938
+    },
+    "P12": {
+      "raw_sha256": "ac71afc397c842d5a18621f2790b8e9803e9211791eb1e56db07251ea143928d",
+      "changed_pixels": 228211,
+      "mean_abs": 0.022930665273440946,
+      "max_abs": 0.5900814939475023
+    },
+    "P14b": {
+      "raw_sha256": "e618f7383a2b86dd4227ce199b478aca225fb3707ce380db380a6f14fa1964e9",
+      "changed_pixels": 370468,
+      "mean_abs": 0.02704535309613211,
+      "max_abs": 0.5800564432884798
+    },
+    "P16": {
+      "raw_sha256": "d5d182eccc7794d41f02d823beaae06c555cf6646939fc63c6efd874c6a14e6c",
+      "changed_pixels": 3246,
+      "mean_abs": 1.4326962079046566e-05,
+      "max_abs": 0.007622424835878938
+    },
+    "P4": {
+      "raw_sha256": "a17210019ac5da0e12f00fdd3a736ccbb4b5280a93197410be92850e05b32ba4",
+      "changed_pixels": 198125,
+      "mean_abs": 0.013629055574671145,
+      "max_abs": 0.6061902925678933
+    },
+    "P7a": {
+      "raw_sha256": "b66fac584dd01349875c727c20d7f1b5ef31fec63ef7bb174d0c153e68569533",
+      "changed_pixels": 3297,
+      "mean_abs": 1.4707070941325478e-05,
+      "max_abs": 0.007622424835878938
+    },
+    "P8": {
+      "raw_sha256": "680c849f34184dbec9f850e52c3d0ef7b4035a3703ee3cf5b921695c0aff55b6",
+      "changed_pixels": 198125,
+      "mean_abs": 0.013629062934899197,
+      "max_abs": 0.6061902925678933
+    },
+    "Ref": {
+      "raw_sha256": "8092b8df49e00c3520e56130b14353aeb589a7e7e484a786a230ace0fbb3f534",
+      "changed_pixels": 0,
+      "mean_abs": 0.0,
+      "max_abs": 0.0
+    },
+    "X6": {
+      "raw_sha256": "8092b8df49e00c3520e56130b14353aeb589a7e7e484a786a230ace0fbb3f534",
+      "changed_pixels": 0,
+      "mean_abs": 0.0,
+      "max_abs": 0.0
+    }
+  },
+  "amplification": 32,
+  "lighting": "Orthographic. Default isolated geology lighting, unit exposure, azimuth -44 deg, elevation 37 deg. Clamp linear values then gamma 1/2.2. Difference is absolute display-space RGB before rounding, amplified and clamped. Changed pixels count after rounding."
+}

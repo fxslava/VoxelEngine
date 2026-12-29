@@ -1,0 +1,197 @@
+{
+  "commit": "becd52792428c1e54fd4990a66a78d3502575cec",
+  "assets": {
+    "assets/DamagedHelmet.bin": {
+      "source": "C:\\VoxelEngine\\assets\\DamagedHelmet.bin",
+      "oid": "662eacc1da580cdcbc08572d5535b3ed484b1579"
+    },
+    "assets/DamagedHelmet.gltf": {
+      "source": "C:\\VoxelEngine\\assets\\DamagedHelmet.gltf",
+      "oid": "c61145a010f0571650a48daffd5fd3e99a80d9a6"
+    },
+    "assets/Default_AO.jpg": {
+      "source": "C:\\VoxelEngine\\assets\\Default_AO.jpg",
+      "oid": "419f62840ad0eff2bc2482ada01e55ed02fb87e3"
+    },
+    "assets/Default_albedo.jpg": {
+      "source": "C:\\VoxelEngine\\assets\\Default_albedo.jpg",
+      "oid": "15d64855c732130451cfd511d61ffb07b2d97e1f"
+    },
+    "assets/Default_emissive.jpg": {
+      "source": "C:\\VoxelEngine\\assets\\Default_emissive.jpg",
+      "oid": "2de59e897bbfb1a664053bc5ba3cab0cd21accf0"
+    },
+    "assets/Default_metalRoughness.jpg": {
+      "source": "C:\\VoxelEngine\\assets\\Default_metalRoughness.jpg",
+      "oid": "04874cb6e9aba270a2c5d3b41f487c0dcc7b481d"
+    },
+    "assets/Default_normal.jpg": {
+      "source": "C:\\VoxelEngine\\assets\\Default_normal.jpg",
+      "oid": "94ca20a2d131d5aa70f93f040707a80987cc4904"
+    },
+    "assets/Mountain_Albedo.png": {
+      "source": "C:\\VoxelEngine\\assets\\Mountain_Albedo.png",
+      "oid": "56af89f469b07776b7ca39463a825533a06749657c3cc1e8e06af550d8a2bd88"
+    },
+    "assets/Mountain_Norm.png": {
+      "source": "C:\\VoxelEngine\\assets\\Mountain_Norm.png",
+      "oid": "cac511b5c15f114ae8214183910bf2e2ff684f137d33de80935aa8415ea0282e"
+    },
+    "assets/branding/ISOLITH.ico": {
+      "source": "C:\\VoxelEngine\\assets\\branding\\ISOLITH.ico",
+      "oid": "007e33a9c8f04276e992c88f1cfeb43033c5254b"
+    },
+    "assets/branding/ISOLITH.png": {
+      "source": "C:\\VoxelEngine\\assets\\branding\\ISOLITH.png",
+      "oid": "f9aa64a22f7054224bf3f2d17839e9a5424645c5"
+    },
+    "assets/heightmaps/Canyon.r32": {
+      "source": "C:\\VoxelEngine\\assets\\heightmaps\\Canyon.r32",
+      "oid": "364bcabdcea37c94d1f082b16ef8e60121d7dee8f70647133e058ee7ea7bd275"
+    },
+    "assets/materials/NewMaterial.mat": {
+      "source": "C:\\VoxelEngine\\assets\\materials\\NewMaterial.mat",
+      "oid": "72fcd177636e6610ecdc2fb903a6539be6285832"
+    },
+    "assets/mountain.r32": {
+      "source": "C:\\VoxelEngine\\assets\\mountain.r32",
+      "oid": "d8f7bd3ac831b5dafda4ad588945b8529bb45005f70698530b56f8d136e1e1d7"
+    },
+    "assets/mountain_raw.r32": {
+      "source": "C:\\VoxelEngine\\assets\\mountain_raw.r32",
+      "oid": "24fd6df7449c7b95b1846a6a967478e2193d3e9617b70e40b34d35a2b66d8db0"
+    },
+    "assets/scenes/Big.scene": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\Big.scene",
+      "oid": "af2db7b07bffb08c7edbe18a4d79f128ee441e0f"
+    },
+    "assets/scenes/Canyon.layers/d9a3d081c46e7130/terrain.vta": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\Canyon.layers\\d9a3d081c46e7130\\terrain.vta",
+      "oid": "8020948c6a6c3f439af73f691f95fc6c70673f11bd781a36aa14e2152d39ee39"
+    },
+    "assets/scenes/Canyon.scene": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\Canyon.scene",
+      "oid": "08fae1dd3ca43542b22844392c526f5cdb44af45"
+    },
+    "assets/scenes/CraterLandscape.scene": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\CraterLandscape.scene",
+      "oid": "b3c4f76d5b07a57948b2b4c989dbfe94c75338f8"
+    },
+    "assets/scenes/Foundry.scene": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\Foundry.scene",
+      "oid": "f2b640505b22fcef68f48fd90157551778b8abf3"
+    },
+    "assets/scenes/Gallery.layers/c8345399217bc1ae/terrain.vta": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\Gallery.layers\\c8345399217bc1ae\\terrain.vta",
+      "oid": "d85fc0267909a74929a8ab7c93a4f60e70803318210cdd67dfa98472f25986a1"
+    },
+    "assets/scenes/Gallery.scene": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\Gallery.scene",
+      "oid": "ab819c27837cd90b572e3a6fc7e78de80497e93c"
+    },
+    "assets/scenes/Gallery.w6.json": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\Gallery.w6.json",
+      "oid": "6fa9d480365fc8bdae27988a762772f8dc1e2209"
+    },
+    "assets/scenes/LongRun.layers/e59950f860661f88/terrain.vta": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\LongRun.layers\\e59950f860661f88\\terrain.vta",
+      "oid": "6566f9fdba676e09c531f6d4e82576c263393940fad7783d0a52e35c8e95d965"
+    },
+    "assets/scenes/LongRun.scene": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\LongRun.scene",
+      "oid": "afdf817ca5124cb05fc98d7815b45b6ac0764def"
+    },
+    "assets/scenes/LongRun.w6.json": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\LongRun.w6.json",
+      "oid": "7a8aee0eae0bea5c55df700aad08c185a0692811"
+    },
+    "assets/scenes/Mountain.layers/0123456789abcdef.voxel": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\Mountain.layers\\0123456789abcdef.voxel",
+      "oid": "658689a6502be409ed2992426607ef21b1478a0a5ff9d2217de741ff23caa346"
+    },
+    "assets/scenes/Mountain.scene": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\Mountain.scene",
+      "oid": "c78e2bb30b299cb629201238c888397e1dca7fdf"
+    },
+    "assets/scenes/Mountain.w6.json": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\Mountain.w6.json",
+      "oid": "7a8aee0eae0bea5c55df700aad08c185a0692811"
+    },
+    "assets/scenes/Mountain.w6f": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\Mountain.w6f",
+      "oid": "d4b34a5bb4819b303f0114196581ee83847102d1c4e507a9601b45657dacf755"
+    },
+    "assets/scenes/MountainCaves.layers/47b015f24c1fe1db/terrain.vta": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\MountainCaves.layers\\47b015f24c1fe1db\\terrain.vta",
+      "oid": "5014f7e436d7c4bb57eb74bffb598da2119922e23bf1e54bbbd7315fc1d80c42"
+    },
+    "assets/scenes/MountainCaves.scene": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\MountainCaves.scene",
+      "oid": "3138d4a3b12a172c075f2f9752bb27b58882b548"
+    },
+    "assets/scenes/MountainCaves.w6.json": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\MountainCaves.w6.json",
+      "oid": "7a8aee0eae0bea5c55df700aad08c185a0692811"
+    },
+    "assets/scenes/MountainVirtual.layers/e59950f860661f88/terrain.vta": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\LongRun.layers\\e59950f860661f88\\terrain.vta",
+      "oid": "6566f9fdba676e09c531f6d4e82576c263393940fad7783d0a52e35c8e95d965"
+    },
+    "assets/scenes/MountainVirtual.scene": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\MountainVirtual.scene",
+      "oid": "e40ec9c164225c87f7026dc00562b993066618f7"
+    },
+    "assets/scenes/MountainVirtual.w6.json": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\MountainVirtual.w6.json",
+      "oid": "ab853fdb7c26634b88e28aad5c35bfe76e7276a4"
+    },
+    "assets/scenes/Section.layers/c8345399217bc1ae/terrain.vta": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\Gallery.layers\\c8345399217bc1ae\\terrain.vta",
+      "oid": "d85fc0267909a74929a8ab7c93a4f60e70803318210cdd67dfa98472f25986a1"
+    },
+    "assets/scenes/Section.scene": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\Section.scene",
+      "oid": "ab819c27837cd90b572e3a6fc7e78de80497e93c"
+    },
+    "assets/scenes/Section.w6.json": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\Section.w6.json",
+      "oid": "6fa9d480365fc8bdae27988a762772f8dc1e2209"
+    },
+    "assets/scenes/SplineGallery.layers/7fdaedbc51ffda7a/terrain.vta": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\SplineGallery.layers\\7fdaedbc51ffda7a\\terrain.vta",
+      "oid": "ced4d28c1be40c4b30a258d26cd05cec3106812629b6489212cb02e1f25d0b00"
+    },
+    "assets/scenes/SplineGallery.scene": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\SplineGallery.scene",
+      "oid": "2b81b0d2df330b3dfe605f09bfa5949588470a72"
+    },
+    "assets/scenes/SplineGallery.w6.json": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\SplineGallery.w6.json",
+      "oid": "5131bdef39493edfedc42def2a4751d5884ee865"
+    },
+    "assets/scenes/Untitled.scene": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\Untitled.scene",
+      "oid": "f63e2a8d3bce52a032571f86fe9245d4801230df"
+    },
+    "assets/scenes/generate.py": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\generate.py",
+      "oid": "1b6215a840ae071601293cd66f0243cba07d53a7"
+    },
+    "assets/scenes/rock_smoke.scene": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\rock_smoke.scene",
+      "oid": "76d3fe90f1da9ddea7a02f44a946362d0dd05bd9"
+    },
+    "assets/scenes/test.scene": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\test.scene",
+      "oid": "69bedeb509b216c3a01fc4b39eabdc87b62c0e89"
+    },
+    "assets/scenes/voxelized.scene": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\voxelized.scene",
+      "oid": "ad573b559602a457951f56e945bf196f41c07966"
+    },
+    "assets/scenes/voxelized_rebake.scene": {
+      "source": "C:\\VoxelEngine\\assets\\scenes\\voxelized_rebake.scene",
+      "oid": "6ad9ad202c33862be66452945efbed8ae204fa7c"
+    }
+  }
+}

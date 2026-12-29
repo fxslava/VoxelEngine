@@ -1,0 +1,295 @@
+{
+  "command": [
+    "C:\\ISOLITH\\Slots\\S01\\reports\\evo\\editor\\EditorApp.exe",
+    "--backend",
+    "dx12",
+    "--scene",
+    "assets/scenes/MountainCaves.scene",
+    "--no-splash",
+    "--profile-dump",
+    "C:\\ISOLITH\\Slots\\S01\\reports\\evo\\paired\\MountainCaves-512-1-X6\\profile.csv",
+    "--headless-size",
+    "1280",
+    "720",
+    "--exit-after-frame",
+    "252",
+    "--headless-camera",
+    "0",
+    "69.94",
+    "-30",
+    "--headless-pitch",
+    "0.3",
+    "--headless-pivot",
+    "6",
+    "--terrain-script",
+    "C:\\ISOLITH\\Slots\\S01\\reports\\evo\\paired\\MountainCaves-512-1-X6\\actions.json"
+  ],
+  "env": {
+    "ISOLITH_PRESET": "9",
+    "ISOLITH_QUALITY": "2",
+    "ISOLITH_CAMERA_LIGHT": "1",
+    "ISOLITH_MASK_MODE": "0",
+    "ISOLITH_MASK_TOLERANCE": "1.0",
+    "ISOLITH_VSYNC": "0",
+    "ISOLITH_FIXED_REPLAY": "1",
+    "ISOLITH_GEO_RETAIN": "1",
+    "ISOLITH_GEO_FIELDS": "C:\\ISOLITH\\Slots\\S01\\reports\\fields\\granite\\Mountain.vvf",
+    "ISOLITH_GEO_ENABLE": "1",
+    "ISOLITH_GEO_EVAL": "1",
+    "ISOLITH_GEO_BATCH": "4096",
+    "ISOLITH_GEO_GRANITE": "1",
+    "ISOLITH_MATERIAL_COVERAGE": "1",
+    "ISOLITH_GEO_TILING": "8",
+    "ISOLITH_GEO_OCTAVES": "20",
+    "ISOLITH_GEO_AUTOMATIC": "1",
+    "ISOLITH_GEO_REFINEMENT": "5",
+    "ISOLITH_GEO_TEXELS": "1",
+    "ISOLITH_GEO_LOD_BIAS": "0",
+    "ISOLITH_INDIRECTION_MIB": "64",
+    "ISOLITH_ASSET_MAP": "C:\\ISOLITH\\Slots\\S01\\reports\\evo\\editor\\assets.tsv",
+    "ISOLITH_GRASS_MODE": "0",
+    "ISOLITH_GRASS_PROFILE": "1",
+    "ISOLITH_GRASS_REAL": "0",
+    "ISOLITH_EV": "0",
+    "ISOLITH_GRASS_TRACE": "C:\\ISOLITH\\Slots\\S01\\reports\\evo\\paired\\MountainCaves-512-1-X6\\grass.csv",
+    "ISOLITH_MATERIALS": "1",
+    "ISOLITH_MATERIAL_POOL_MIB": "512",
+    "ISOLITH_MATERIAL_CHUNK": "4",
+    "ISOLITH_MATERIAL_WIDE": "1",
+    "ISOLITH_MATERIAL_FEEDBACK_SHIFT": "3",
+    "ISOLITH_MATERIAL_TRACE": "C:\\ISOLITH\\Slots\\S01\\reports\\evo\\paired\\MountainCaves-512-1-X6\\materials.csv",
+    "ISOLITH_COLORMAP_TRACE": "C:\\ISOLITH\\Slots\\S01\\reports\\evo\\paired\\MountainCaves-512-1-X6\\colormap.csv",
+    "ISOLITH_MASK_TRACE": "C:\\ISOLITH\\Slots\\S01\\reports\\evo\\paired\\MountainCaves-512-1-X6\\masks.csv"
+  },
+  "exe": "f86076c299dac8685e4c8cd07271471e08f3758bf311f2e4be5eb00eb0b61d07",
+  "seconds": 32.28100000001723,
+  "exitCode": 0,
+  "errors": [],
+  "ok": true,
+  "events": {
+    "CPU total": {
+      "n": 200,
+      "median": 82.5544014,
+      "p95": 116.935204,
+      "mean": 87.2409960095,
+      "peak": 383.024902
+    },
+    "CPU Renderer::beginFrame": {
+      "n": 200,
+      "median": 0.0580500029,
+      "p95": 0.0984000042,
+      "mean": 0.0771244999485,
+      "peak": 1.50989997
+    },
+    "CPU ImGui::Render": {
+      "n": 200,
+      "median": 0.0146500468,
+      "p95": 0.0245001316,
+      "mean": 0.015690497454850003,
+      "peak": 0.0654000044
+    },
+    "CPU Thumbnails": {
+      "n": 200,
+      "median": 0.00219988823,
+      "p95": 0.00360000134,
+      "mean": 0.0023665022849000002,
+      "peak": 0.0259000063
+    },
+    "CPU Scene graph": {
+      "n": 200,
+      "median": 80.2337532,
+      "p95": 115.512001,
+      "mean": 84.6537242181,
+      "peak": 380.767792
+    },
+    "CPU Editor UI": {
+      "n": 200,
+      "median": 0.0409011841,
+      "p95": 0.0712966919,
+      "mean": 0.0513656330185,
+      "peak": 0.750900269
+    },
+    "CPU Queue submission": {
+      "n": 200,
+      "median": 0.07079696655,
+      "p95": 0.142402649,
+      "mean": 0.081903045183,
+      "peak": 0.291404724
+    },
+    "CPU Present": {
+      "n": 200,
+      "median": 0.158050537,
+      "p95": 0.360801697,
+      "mean": 0.756575365282,
+      "peak": 59.6694031
+    },
+    "CPU EditorRenderer::render": {
+      "n": 200,
+      "median": 80.6568985,
+      "p95": 115.863304,
+      "mean": 85.63925055,
+      "peak": 381.162903
+    },
+    "GPU Thumbnails": {
+      "n": 200,
+      "median": 0.0,
+      "p95": 8.39233398e-05,
+      "mean": 3.1890869125000005e-05,
+      "peak": 9.15527344e-05
+    },
+    "GPU Scene": {
+      "n": 200,
+      "median": 63.95849225,
+      "p95": 71.3755493,
+      "mean": 57.273178988,
+      "peak": 78.1351852
+    },
+    "Pass Compute_Tessellation setup": {
+      "n": 200,
+      "median": 0.000831604004,
+      "p95": 0.000923156738,
+      "mean": 0.000809412002495,
+      "peak": 0.0012512207
+    },
+    "Pass Compute_Tessellation": {
+      "n": 200,
+      "median": 0.0,
+      "p95": 8.39233398e-05,
+      "mean": 3.5791397078e-05,
+      "peak": 9.15527344e-05
+    },
+    "Pass Geometry_Pass setup": {
+      "n": 200,
+      "median": 0.0348358154,
+      "p95": 0.0358352661,
+      "mean": 0.035278673174,
+      "peak": 0.049911499
+    },
+    "Pass Geometry_Pass": {
+      "n": 200,
+      "median": 0.0,
+      "p95": 8.39233398e-05,
+      "mean": 2.83432006695e-05,
+      "peak": 8.39233398e-05
+    },
+    "Pass Render_Voxel_Shells_And_Tiles setup": {
+      "n": 200,
+      "median": 0.000587463379,
+      "p95": 0.000755310059,
+      "mean": 0.0006276130675399999,
+      "peak": 0.000915527344
+    },
+    "Pass Render_Voxel_Shells_And_Tiles": {
+      "n": 200,
+      "median": 3.16960907,
+      "p95": 3.71814728,
+      "mean": 3.2829484744,
+      "peak": 4.7325592
+    },
+    "Pass PageId_Feedback setup": {
+      "n": 200,
+      "median": 0.01679229735,
+      "p95": 0.172832489,
+      "mean": 0.026685466773000002,
+      "peak": 0.194168091
+    },
+    "Pass PageId_Feedback": {
+      "n": 200,
+      "median": 0.1367492675,
+      "p95": 0.150001526,
+      "mean": 0.136799364135,
+      "peak": 0.156913757
+    },
+    "Pass Material_Residency setup": {
+      "n": 200,
+      "median": 0.000999450684,
+      "p95": 0.00100708008,
+      "mean": 0.0009871006014799998,
+      "peak": 0.0012512207
+    },
+    "Pass Material_Residency": {
+      "n": 200,
+      "median": 45.3915329,
+      "p95": 53.6504593,
+      "mean": 38.1931793134,
+      "peak": 61.6344986
+    },
+    "Pass Lighting_Pass setup": {
+      "n": 200,
+      "median": 0.0377502441,
+      "p95": 0.959747314,
+      "mean": 0.1378595542935,
+      "peak": 6.43680954
+    },
+    "Pass Lighting_Pass": {
+      "n": 200,
+      "median": 14.998268150000001,
+      "p95": 17.6836853,
+      "mean": 14.8775533478,
+      "peak": 17.7399292
+    },
+    "Pass Transparent_Pass setup": {
+      "n": 200,
+      "median": 0.0,
+      "p95": 0.0,
+      "mean": 1.6784667969999998e-06,
+      "peak": 9.15527344e-05
+    },
+    "Pass Transparent_Pass": {
+      "n": 200,
+      "median": 0.0,
+      "p95": 9.15527344e-05,
+      "mean": 2.2869110103999998e-05,
+      "peak": 9.15527344e-05
+    },
+    "Pass Tonemap_Pass setup": {
+      "n": 200,
+      "median": 0.0200805664,
+      "p95": 0.994667053,
+      "mean": 0.13640541079500001,
+      "peak": 1.06199646
+    },
+    "Pass Tonemap_Pass": {
+      "n": 200,
+      "median": 0.43020629850000003,
+      "p95": 0.448745728,
+      "mean": 0.43318531034,
+      "peak": 0.465667725
+    },
+    "Pass Output_Handoff setup": {
+      "n": 200,
+      "median": 0.00999450684,
+      "p95": 0.0104980469,
+      "mean": 0.01002031326265,
+      "peak": 0.0117492676
+    },
+    "Pass Output_Handoff": {
+      "n": 200,
+      "median": 0.0,
+      "p95": 9.15527344e-05,
+      "mean": 2.8533935541499998e-05,
+      "peak": 9.15527344e-05
+    },
+    "GPU Editor UI": {
+      "n": 200,
+      "median": 1.0009155285,
+      "p95": 1.20307922,
+      "mean": 1.03568071374,
+      "peak": 3.27340317
+    },
+    "Pass ImGui": {
+      "n": 200,
+      "median": 0.8272857665,
+      "p95": 1.00973511,
+      "mean": 0.86071784983,
+      "peak": 3.08082199
+    },
+    "GPU frame": {
+      "n": 200,
+      "median": 65.00603509999999,
+      "p95": 72.3582994,
+      "mean": 58.308949131,
+      "peak": 79.05302400000001
+    }
+  }
+}

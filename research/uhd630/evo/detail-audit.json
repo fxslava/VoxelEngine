@@ -1,0 +1,193 @@
+{
+  "model": "CPU analytic fixtures",
+  "source": {
+    "shaders/geoDetail.hlsl": "001c288954db90f5676087537e6bcfd637c5871bf3ba3de30e48a35294e81f19",
+    "shaders/lighting.hlsl": "e8f9d97a1bc0580c41828e91face76fb1c068d67418e8ec125826175c350fb7f",
+    "material/materialPass.h": "c2a191714d2be3d159b8a52311b0c306607813e085b36004754c34ddfd36f447"
+  },
+  "affine": [
+    {
+      "lod": 0,
+      "pitch": 0.030517578125,
+      "maxGradientError": 1.4901161193847656e-08,
+      "packedNormalMaxDegrees": 0.11304436143160393,
+      "legacyRampVisibility": 0.8834583930804144,
+      "rampVisibility": 1.0
+    },
+    {
+      "lod": 1,
+      "pitch": 0.06103515625,
+      "maxGradientError": 1.4901161193847656e-08,
+      "packedNormalMaxDegrees": 0.11304436143160393,
+      "legacyRampVisibility": 0.8834583930804144,
+      "rampVisibility": 1.0
+    },
+    {
+      "lod": 2,
+      "pitch": 0.1220703125,
+      "maxGradientError": 1.4901161193847656e-08,
+      "packedNormalMaxDegrees": 0.11304436143160393,
+      "legacyRampVisibility": 0.8834583930804144,
+      "rampVisibility": 1.0
+    },
+    {
+      "lod": 3,
+      "pitch": 0.244140625,
+      "maxGradientError": 1.4901161193847656e-08,
+      "packedNormalMaxDegrees": 0.11304436143160393,
+      "legacyRampVisibility": 0.8834583930804144,
+      "rampVisibility": 1.0
+    },
+    {
+      "lod": 4,
+      "pitch": 0.48828125,
+      "maxGradientError": 1.4901161193847656e-08,
+      "packedNormalMaxDegrees": 0.11304436143160393,
+      "legacyRampVisibility": 0.8834583930804144,
+      "rampVisibility": 1.0
+    },
+    {
+      "lod": 5,
+      "pitch": 0.9765625,
+      "maxGradientError": 1.4901161193847656e-08,
+      "packedNormalMaxDegrees": 0.11304436143160393,
+      "legacyRampVisibility": 0.8834583930804144,
+      "rampVisibility": 1.0
+    },
+    {
+      "lod": 6,
+      "pitch": 1.953125,
+      "maxGradientError": 1.4901161193847656e-08,
+      "packedNormalMaxDegrees": 0.11304436143160393,
+      "legacyRampVisibility": 0.8834583930804144,
+      "rampVisibility": 1.0
+    },
+    {
+      "lod": 7,
+      "pitch": 3.90625,
+      "maxGradientError": 1.4901161193847656e-08,
+      "packedNormalMaxDegrees": 0.11304436143160393,
+      "legacyRampVisibility": 0.8834583930804144,
+      "rampVisibility": 1.0
+    }
+  ],
+  "bowl": [
+    {
+      "quality": 0,
+      "radius": 0.125,
+      "visibility": 1.0
+    },
+    {
+      "quality": 0,
+      "radius": 0.25,
+      "visibility": 1.0
+    },
+    {
+      "quality": 0,
+      "radius": 0.5,
+      "visibility": 1.0
+    },
+    {
+      "quality": 0,
+      "radius": 1.0,
+      "visibility": 1.0
+    },
+    {
+      "quality": 0,
+      "radius": 2.0,
+      "visibility": 1.0
+    },
+    {
+      "quality": 0,
+      "radius": 16.0,
+      "visibility": 1.0
+    },
+    {
+      "quality": 1,
+      "radius": 0.125,
+      "visibility": 0.9450980392156862
+    },
+    {
+      "quality": 1,
+      "radius": 0.25,
+      "visibility": 0.8901960784313725
+    },
+    {
+      "quality": 1,
+      "radius": 0.5,
+      "visibility": 0.796078431372549
+    },
+    {
+      "quality": 1,
+      "radius": 1.0,
+      "visibility": 0.6392156862745098
+    },
+    {
+      "quality": 1,
+      "radius": 2.0,
+      "visibility": 0.6392156862745098
+    },
+    {
+      "quality": 1,
+      "radius": 16.0,
+      "visibility": 0.6392156862745098
+    },
+    {
+      "quality": 2,
+      "radius": 0.125,
+      "visibility": 0.9450980392156862
+    },
+    {
+      "quality": 2,
+      "radius": 0.25,
+      "visibility": 0.8901960784313725
+    },
+    {
+      "quality": 2,
+      "radius": 0.5,
+      "visibility": 0.8313725490196079
+    },
+    {
+      "quality": 2,
+      "radius": 1.0,
+      "visibility": 0.6980392156862745
+    },
+    {
+      "quality": 2,
+      "radius": 2.0,
+      "visibility": 0.5725490196078431
+    },
+    {
+      "quality": 2,
+      "radius": 16.0,
+      "visibility": 0.5725490196078431
+    }
+  ],
+  "seams": {
+    "compared": 12288,
+    "mismatches": 0,
+    "interpolatedMaxGradientError": [
+      0.017393759643020146,
+      0.02443716227771439,
+      0.06323963884605666
+    ]
+  },
+  "gaps": {
+    "oldMaxGradientError": 0.1093749925494194,
+    "maxGradientError": 1.4901161193847656e-08,
+    "oldMinVisibility": 0.8834583930804144,
+    "minVisibility": 1.0,
+    "ownerClosure": [
+      7,
+      7,
+      19
+    ]
+  },
+  "quantization": {
+    "pairs": 32768,
+    "worstDegrees": 1.3575835559337646,
+    "p95Degrees": 0.4981062468050151,
+    "maxGradientError": 0.015748008962640503,
+    "maxVisibilityError": 0.0019606948923686085
+  }
+}

@@ -18,13 +18,14 @@ uint geoAvalanche(uint a) {
     return a ^ (a >> 16);
 }
 uint geoKey(int3 p,uint stream) {
-    uint3 u=asuint(p);
+    uint x=asuint(p.x),y=asuint(p.y),z=asuint(p.z);
     // Negating two odd coordinates flips the same high bits in both
     // products. Include each site's signs before mixing so opposing
     // octants do not repeat. Never key the salt from the query position.
-    uint3 salt=(u>>31)*uint3(0x4275aad3u,0xc147a175u,0x153fa881u);
-    uint3 v=(u*uint3(0x9e3779b9u,0x85ebca77u,0xc2b2ae3du))^salt;
-    return geoAvalanche(v.x^v.y^v.z^stream);
+    uint kx=(x*0x9e3779b9u)^((x>>31)*0x4275aad3u);
+    uint ky=(y*0x85ebca77u)^((y>>31)*0xc147a175u);
+    uint kz=(z*0xc2b2ae3du)^((z>>31)*0x153fa881u);
+    return geoAvalanche(kx^ky^kz^stream);
 }
 float3 geoRandom(uint h) {
     return float3(uint3(h,h>>10,h>>20)&1023u)*(1./1024.);
@@ -134,8 +135,12 @@ void geoBlocks(inout GeoPair pair,float3 q,uint seed,bool slab) {
         int3 offset=int3(x,y,z);
         GeoSite c;
         c.key=geoKey(origin+offset,seed);
-        c.d=(float3(offset)-local+(geoRandom(c.key)-.5)*(slab?.42:.24))*stride;
-        c.score=dot(c.d,c.d);
+        float spread=slab?.42:.24;
+        float dx=(float(x)-local.x+(float(c.key&1023u)*(1./1024.)-.5)*spread)*stride;
+        float dy=(float(y)-local.y+(float((c.key>>10)&1023u)*(1./1024.)-.5)*spread)*stride;
+        float dz=(float(z)-local.z+(float((c.key>>20)&1023u)*(1./1024.)-.5)*spread)*stride;
+        c.d=float3(dx,dy,dz);
+        c.score=dx*dx+dy*dy+dz*dz;
         if(slab) c.score-=6.*pow(geoUnit(geoAvalanche(c.key^0x79aaf893u)),23./15.625);
         geoConsider(pair,c);
     }
@@ -287,12 +292,18 @@ GeoSite geoNearest(float3 q,uint stream,out int3 owner) {
     [unroll] for(int x=-1;x<=1;++x) {
         int3 offset=int3(x,y,z);
         uint key=geoKey(base+offset,stream);
-        float3 delta=float3(offset)-local+.43*(geoRandom(key)-.5);
-        float score=dot(delta,delta);
+        float dx=float(x)-local.x+.43*(float(key&1023u)*(1./1024.)-.5);
+        float dy=float(y)-local.y+.43*(float((key>>10)&1023u)*(1./1024.)-.5);
+        float dz=float(z)-local.z+.43*(float((key>>20)&1023u)*(1./1024.)-.5);
+        float score=dx*dx+dy*dy+dz*dz;
         bool best=score<hit.score;
         hit.key=best?key:hit.key;
-        hit.d=best?delta:hit.d;
-        owner=best?base+offset:owner;
+        hit.d.x=best?dx:hit.d.x;
+        hit.d.y=best?dy:hit.d.y;
+        hit.d.z=best?dz:hit.d.z;
+        owner.x=best?base.x+x:owner.x;
+        owner.y=best?base.y+y:owner.y;
+        owner.z=best?base.z+z:owner.z;
         hit.score=min(hit.score,score);
     }
     return hit;

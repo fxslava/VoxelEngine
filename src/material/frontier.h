@@ -17,6 +17,8 @@ struct MaterialCamera {
     const core::virtualPages::Vista* bootstrap = nullptr;
     std::array<float,3> direction{};
     bool remember=false, recall=false;
+    U frame=0, feedbackFrame=0;
+    bool continuous=false, retain=false;
 };
 // The GPU stores level codes as lod+4. The editor halves step for each
 // refinement. Extend the coarse end equally so Vista and fallback retain
@@ -59,11 +61,12 @@ class MaterialFrontier {
         float distSq;
         bool guaranteed;
         bool exact;
+        U first=0, last=0;
     };
     // GPU feedback is unordered. Build a reusable, open-addressed CPU
     // frontier instead of allocating a map node for every support tap.
     std::vector<U> slots;
-    std::vector<Request> entries;
+    std::vector<Request> entries, deferred;
     U bucket(Key key) const {
         U mask=U(slots.size()-1);
         U i=Hash{}(key)&mask;
@@ -158,16 +161,20 @@ class MaterialFrontier {
     }
 public:
     size_t metadataBytes()const {
-        size_t bytes=slots.capacity()*sizeof(U)+entries.capacity()*sizeof(Request);
+        size_t bytes=slots.capacity()*sizeof(U)+(entries.capacity()+deferred.capacity())*sizeof(Request);
         for (const auto& h:history) bytes+=h.keys.capacity()*sizeof(Key);
         return bytes;
     }
-    void resetHistory() { for(auto& h:history) h.stamp=0; }
+    void resetHistory() { deferred.clear(); for(auto& h:history) h.stamp=0; }
+    U direct=0, retained=0, maxLatency=0;
+    uint64_t latencySum=0;
+    U backlog()const { return U(deferred.size()); }
     U exact=0, exactHits=0, roots=0, unfunded=0, total=0;
     template<class Cache>
     void plan(const std::vector<Key>& input,const Settings& s,const MaterialCamera& eye,
               Cache& cache,uint64_t epoch,U limit,std::vector<Key>& need) {
-        exact=exactHits=roots=unfunded=0;
+        exact=exactHits=roots=unfunded=direct=retained=maxLatency=0;
+        latencySum=0;
         entries.clear();
         if (slots.empty()) slots.resize(1024);
         std::fill(slots.begin(),slots.end(),0u);
@@ -185,6 +192,19 @@ public:
         }
 
         if (eye.remember || eye.recall) revisit(eye,s,epoch);
+
+        // A missed trilinear tap may disappear for a full jitter cycle.
+        // Match outstanding requests while the dedup table still indexes
+        // entries. Never extrapolate, or carry work across view/scene cuts.
+        if (!eye.continuous || !eye.feedbackFrame || !limit || !s.geology) deferred.clear();
+        U waiting=0;
+        for (auto r:deferred) {
+            U i=slots[bucket(r.key)];
+            if (i) entries[i-1].first=r.first;
+            else if (eye.retain && eye.feedbackFrame-r.last<16)
+                deferred[waiting++]=r;
+        }
+        deferred.resize(waiting);
 
         // Fund a deterministic partition BEFORE pinning hits. Pinning the
         // previous screen's entire budget can otherwise permanently block
@@ -209,9 +229,46 @@ public:
         }
         entries.resize(missing);
         auto count=core::virtualPages::grants(missing,limit,cache.capacity()-cache.size(),cache.size());
-        if (!count) return;
-        std::partial_sort(entries.begin(),entries.begin()+count,entries.end(),before);
+        if (count) {
+            if (count<512) std::partial_sort(entries.begin(),entries.begin()+count,entries.end(),before);
+            else {
+                if (count<missing) std::nth_element(entries.begin(),entries.begin()+count,entries.end(),before);
+                std::sort(entries.begin(),entries.begin()+count,before);
+            }
+        }
         for (U i=0;i<count;++i) need.push_back(entries[i].key);
+
+        // Retired feedback always wins. Only use unspent grants and empty
+        // physical slots for previously observed taps, never evict for them.
+        const U spare=std::min(limit,cache.capacity()-cache.size());
+        if (count<spare && !deferred.empty()) {
+            const U n=std::min(spare-count,waiting);
+            if (n<waiting) std::nth_element(deferred.begin(),deferred.begin()+n,deferred.end(),before);
+            std::sort(deferred.begin(),deferred.begin()+n,before);
+            for (U i=0;i<n;++i) {
+                const auto& r=deferred[i];
+                if (!cache.ready(r.key)) {
+                    need.push_back(r.key);
+                    ++retained;
+                }
+            }
+            deferred.erase(deferred.begin(),deferred.begin()+n);
+        }
+        if (s.geology && eye.feedbackFrame && limit) {
+            // Reserve room for the current funded misses. Stale taps can
+            // only borrow the unused part of the bounded CPU queue.
+            const U room=cache.capacity()-(missing-count);
+            if (deferred.size()>room) {
+                std::nth_element(deferred.begin(),deferred.begin()+room,deferred.end(),before);
+                deferred.resize(room);
+            }
+            for (U i=count;i<missing;++i) if (entries[i].exact) {
+                auto r=entries[i];
+                if (!r.first) r.first=eye.feedbackFrame;
+                r.last=eye.feedbackFrame;
+                deferred.push_back(r);
+            }
+        }
         if (count<=cache.capacity()-cache.size()) return;
 
         // A ready intermediate level may be sharper than the bootstrap.
@@ -227,6 +284,15 @@ public:
                 });
         }
         cache.pressure(epoch,count);
+    }
+    void publishedLatency(U generated,const MaterialCamera& eye) {
+        for (U i=0;i<std::min(generated,U(entries.size()));++i) if (entries[i].exact) {
+            ++direct;
+            const auto first=entries[i].first;
+            const U delay=eye.frame-(first?first:eye.feedbackFrame);
+            latencySum+=delay;
+            maxLatency=std::max(maxLatency,delay);
+        }
     }
     U misses() const { return U(entries.size())+unfunded; }
 };

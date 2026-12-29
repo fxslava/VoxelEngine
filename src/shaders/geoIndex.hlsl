@@ -8,13 +8,15 @@ void ResetIndex(uint tid:SV_DispatchThreadID) {
 // Clear only newly allocated or recycled chunk addresses, before scatter.
 [numthreads(128,1,1)]
 void ClearChunks(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
-    if(group.x>=extraData) return;
-    uint address=RawBuffers[vbIdx].Load(group.x*4);
+    uint page=group.x+group.y*65535u;
+    if(page>=extraData) return;
+    uint address=RawBuffers[vbIdx].Load(page*4);
     uint cells=1u<<(3*chunkId);
     for(uint i=lane;i<cells;i+=128) RWRawBuffers[materialId].Store(address+i*4,0u);
 }
 [numthreads(128,1,1)]
-void PatchIndex(uint tid:SV_DispatchThreadID) {
+void PatchIndex(uint3 dispatch:SV_DispatchThreadID) {
+    uint tid=dispatch.x+dispatch.y*(65535u*128u);
     if(tid>=extraData)return;
     uint4 patch=RawBuffers[vbIdx].Load4(tid*24);
     uint2 entry=RawBuffers[vbIdx].Load2(tid*24+16);

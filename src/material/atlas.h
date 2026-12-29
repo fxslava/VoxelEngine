@@ -274,7 +274,7 @@ public:
     // Previously published neighbors needing halo repair. A full reset
     // discards all pages, so no dependent survivors need a repair.
     std::vector<Key> removed;
-    U invalidated=0;
+    U invalidated=0, admitted=0;
     U invalidate(Settings& s) {
         invalidated=s.dirty.empty() ? 0u : decoded.invalidate(s,withdrawn);
         s.dirty.clear();
@@ -332,7 +332,7 @@ public:
         removed.swap(withdrawn);
         withdrawn.clear();
         decoded.begin();
-        if (s.geology) limit=std::min(limit,U(std::max(1,s.geoBatch)));
+        if (s.geology && s.geoBatch>0) limit=std::min(limit,U(s.geoBatch));
         std::vector<Key> need;
         if (eye) {
             frontier.plan(demand,s,*eye,decoded,epoch,s.decode?limit:0u,need);
@@ -348,6 +348,7 @@ public:
                 else if(s.decode && need.size()<limit)need.push_back(k);
             }
         }
+        admitted=U(need.size());
         for(auto k:need){
             if(!supported(k,s))continue;
             Job j{};j.key=k;j.seed=s.seed;j.latentLod=s.lod;j.components=stride;
@@ -375,6 +376,10 @@ public:
             for(U i=0;i<3;i++)rgb|=U(255*std::clamp(DirectX::PackedVector::XMConvertHalfToFloat(v[8+i]),0.f,1.f))<<(8*i);
             if (j.slot>=preview.size()) preview.resize(j.slot+1);
             preview[j.slot]=rgb;
+        }
+        if (eye) {
+            frontier.publishedLatency(U(jobs.size()),*eye);
+            s.requested+=frontier.retained;
         }
         s.generated=U(jobs.size());s.pending=s.requested-s.hits-s.generated;s.active=decoded.size();
         return {jobs.data(),U(jobs.size()),features.data(),U(features.size()),updates.data(),U(updates.size())};

@@ -344,28 +344,23 @@ GeoObject geoStone(float3 p,uint stream,uint band,float rate,float rounded,float
     result.anchor=mul(geoRotate((float3(owner)+.5+jitter-float3(15.17,7.53,29.89))*(128./rate),axis*float2(1.,-1.)),geoFrame);
     if(dice.x<gaps) return result;
     float3 r=-site.d;
-    // APPROXIMATE P4. Keep every nearest-site candidate and compute
-    // six exact axial clipping planes. Approximate the three oblique
-    // edges and corner by averaging the facing plane ratios. This is
-    // their true ratio in a regular lattice, approximate under jitter.
-    float3 face=0.;
-    [unroll] for(int axisID=0;axisID<3;++axisID) {
-        float nearestFace=0.;
-        [unroll] for(int side=-1;side<=1;side+=2) {
-            int3 offset=side*int3(axisID==0,axisID==1,axisID==2);
-            uint h=geoOffsetKey(owner,offset,stream);
-            float3 d=float3(offset)+.43*(geoRandom(h)-.5)-jitter;
-            nearestFace=max(nearestFace,2.*dot(d,r)/dot(d,d));
-        }
-        face[axisID]=nearestFace;
+    float peak=0.,total=0.;
+    [loop] for(int z=-1;z<=1;++z)
+#ifdef GEO_UNROLL_PLANE
+    [unroll]
+#else
+    [loop]
+#endif
+    for(int y=-1;y<=1;++y)
+    [unroll] for(int x=-1;x<=1;++x) {
+        int3 offset=int3(x,y,z);
+        uint h=geoOffsetKey(owner,offset,stream);
+        float3 d=float3(offset)+.43*(geoRandom(h)-.5)-jitter;
+        float plane=max(0.,2.*dot(d,r)/max(dot(d,d),1.e-6));
+        peak=max(peak,plane);
+        float cube=plane*plane*plane;
+        total+=cube*cube;
     }
-    float peak=max(face.x,max(face.y,face.z));
-    float3 edge=.5*(face+face.yzx);
-    float corner=(face.x+face.y+face.z)/3.;
-    float3 a3=face*face*face;
-    float3 e3=edge*edge*edge;
-    float c3=corner*corner*corner;
-    float total=dot(a3,a3)+dot(e3,e3)+c3*c3;
     float rho=peak/(.89*(.78+.29*dice.y));
     float facet=min(1.-.24*rho,(1.-rho)*(2.15+.65*dice.z));
     float3 shape=geoRandom(geoAvalanche(site.key+16));
@@ -420,11 +415,13 @@ GeoObject geoDeposit(float3 p,GeoObject rock,float loose,float rounding,float sa
     float frequency=rate/(1.94*1.94);
     [loop] for(uint j=0;j<7;++j) {
 #ifndef GEO_UNPRUNED
-        if(best.h>maxStone/frequency+1.e-7 && best.key!=0) break;
+        // Preserve the original stop rule when the key is zero
+        // (also used as the empty sentinel in this loop).
+        if(best.h>(best.key==0?1.:maxStone)/frequency+1.e-7) break;
 #endif
         float gain=j==0?saturate(loose-sand):(j==1?loose:1.);
 #ifndef GEO_UNPRUNED
-        if(gain>0.)
+        if(gain>0. && (best.key==0 || best.h<=maxStone*gain/frequency+1.e-7))
 #endif
         {
             GeoObject stone=geoStone(p,seed+0xaed3cb29u*j,j%5,frequency,rounding,warpAmount,gaps);
@@ -435,6 +432,14 @@ GeoObject geoDeposit(float3 p,GeoObject rock,float loose,float rounding,float sa
         if(j>=2) gaps*=.48;
     }
     best.h+=substrate;
+#ifndef GEO_UNPRUNED
+    // At most .135 from the three bank noises. Skip them when even
+    // the highest bank cannot retain grains on this stone.
+    [branch] if(best.h>max(bed,topBound)+1.9*grainSize+1.e-6) {
+        if(rock.h>=best.h) return rock;
+        return best;
+    }
+#endif
     float3 q=p*rate;
     float bank=.153*(geoNoise(q*.225,seed+5)-.5)+.085*(geoNoise(q*.79,seed+14)-.5)
               +.032*(geoNoise(q*2.7,seed+31)-.5);

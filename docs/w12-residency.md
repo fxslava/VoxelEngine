@@ -71,3 +71,19 @@ The MSVC standalone test uses 8, 64, 128, 256, 512, 1024 and 2048 MiB **logical*
 The `PageIndex` oracle applies actual incremental patches to a contiguous CPU table, compares every lookup to an independent ordered map and checks all preview IDs. It covers wrapped collision chains, deletion with backwards shifting, same-key refresh, resets and unchanged frames. It processed 31,880 patches over 320 churn frames with a longest successful probe chain of 193 entries. A fixed 128-probe cutoff would lose valid pages in this fixture.
 
 A follow-up diagnostic in `coverage8b` adds a comparison to the initial 8 MiB coverage run. The updated handoff can recall a previous settled view's coarse request keys during the feedback delay. It retains up to four lists of 4,096 keys each, bypasses active clipping and always regenerates evicted content from the current source. A geometry revision keeps the local occupied Vista active for 12 additional ticks while the geometry changes become visible.
+
+## Physical pool sweep
+
+Run the following command block in the assigned integration checkout, using the active lease, a freshly built DX12 binary, and a fresh output directory under that lease. The final zero budget is a separate legacy control. It enables the 8 MiB follow-up comparison if the other five legacy controls are present in the same folder.
+
+```powershell
+$env:POOL_REPORTS = "$slotRoot/reports/resident"
+$env:POOL_FIELDS = "$slotRoot/reports/fields/granite/Mountain.vvf"
+./tools/isolith_slot.ps1 benchmark -Slot $slot -Session $session -Run {
+    py -3.12 -B tools/w12_pool.py $env:POOL_REPORTS $env:POOL_FIELDS
+    if ($LASTEXITCODE) { throw 'Material pool survey failed' }
+}
+py -3.12 -B tools/w12_pool_report.py $env:POOL_REPORTS
+```
+
+All physical budgets use the same camera and sculpt script followed by two 32-frame stationary windows. Inspect `pools.html`, `pools.json` and the linked source traces. The report verifies per-frame request totals, allocated capacity, index layout, memory high watermarks, generation cap and identical executable hashes. Coverage instrumentation adds a separate pass and GPU work to each measured frame. Frame timings cannot be compared directly to a replay with that pass disabled.

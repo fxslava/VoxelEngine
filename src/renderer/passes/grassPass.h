@@ -3,6 +3,7 @@
 #include "renderer/passes/grassEdits.h"
 #include "renderer/passes/grassFields.h"
 #include "core/fields.h"
+#include "dxcompute/sectionClip.h"
 #include "renderer/passes/grassPools.h"
 #include "material/terrainMaterialView.h"
 #include <d3dcompiler.h>
@@ -51,8 +52,9 @@ class GrassPass {
         float fallback[3]{};
         U pad=0;
         grass::Correction vegetation,color;
+        dxcompute::BoxClip box;
     };
-    static_assert(sizeof(ColorParams)==112);
+    static_assert(sizeof(ColorParams)==144);
     static constexpr U colorOffset=31*256;
     float lastRefinement=-1,overrideRefinement=-1;
     U lastSource=0,lastMaterial=0,lastColor=0,revision=0;
@@ -413,6 +415,7 @@ class GrassPass {
         const TintParams tint{terrain.grid,revision,retry,U(legacy),
                               g.grassInfluence,{g.grassColor[0],g.grassColor[1],g.grassColor[2]},g.brightness};
         ColorParams colors{};
+        colors.box=dxcompute::BoxClip(section.box);
         colors.refinement=refinement;
         std::copy_n(view.fallback.data(),3,colors.fallback);
         if(color.address && view.colormap) {
@@ -545,6 +548,7 @@ class GrassPass {
         cmd->SetGraphicsRootDescriptorTable(1,registry->getGpuHandle(rhi::bindlessIndex{resources.getSrvIndex(data.world)}));
         cmd->SetGraphicsRootDescriptorTable(2,registry->getGpuHandle(rhi::bindlessIndex{resources.getSrvIndex(data.albedo)}));
         cmd->SetGraphicsRootConstantBufferView(0,cb);
+        cmd->SetGraphicsRootConstantBufferView(23,cb+colorOffset);
         cmd->SetGraphicsRootShaderResourceView(3,cb+chunkOffset);
         cmd->SetGraphicsRootShaderResourceView(6,addr(0));
         cmd->SetGraphicsRootShaderResourceView(7,addr(1));

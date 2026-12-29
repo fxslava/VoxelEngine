@@ -17,6 +17,7 @@ inline DirectX::XMFLOAT4 sectionClip(const core::fields::Overlay& view = core::f
 struct BoxClip {
     DirectX::XMFLOAT4 lo{}, hi{};
 
+    BoxClip() = default;
     explicit BoxClip(const core::fields::IsolationBox& box) {
         if (!box.enabled) return;
         const auto& a = box.bounds.lo;

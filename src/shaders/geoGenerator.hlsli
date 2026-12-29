@@ -208,9 +208,13 @@ float geoFissure(GeoPair p,float3 q,uint seed,float chance) {
     float s=gap/(2.*span)*(p.a.key<p.b.key?-1.:1.);
     float offset=dot(.5*(p.a.d+p.b.d),t)+.42*(dice.y-.5);
     float age=abs(s)/(.79*(.48+.52*dice.z));
+    // Bound the two value noises by .0365 together, and width by
+    // .019. Only samples inside this tube need the noise or guard.
+    float lineDistance=offset-s*(dice.y-.5)*.84;
+    [branch] if(abs(lineDistance)>.056 || age>1.001 || s>.116) return 0.;
     float kink=.054*(geoNoise(q*7.5,key)-.5)+.019*(geoNoise(q*23.,key)-.5);
     float width=.019*max(.16,1.-.84*age);
-    float cut=saturate(1.-abs(offset-s*(dice.y-.5)*.84-kink)/width);
+    float cut=saturate(1.-abs(lineDistance-kink)/width);
     float guard=smoothstep(.245,.395,min(length(p.a.d),length(p.b.d)));
     return cut*(1.-smoothstep(.028,.115,s))*(1.-smoothstep(.42,1.,age))*
         guard*smoothstep(0.,.14,p.third-p.b.score);
@@ -340,23 +344,28 @@ GeoObject geoStone(float3 p,uint stream,uint band,float rate,float rounded,float
     result.anchor=mul(geoRotate((float3(owner)+.5+jitter-float3(15.17,7.53,29.89))*(128./rate),axis*float2(1.,-1.)),geoFrame);
     if(dice.x<gaps) return result;
     float3 r=-site.d;
-    float peak=0.,total=0.;
-    [loop] for(int z=-1;z<=1;++z)
-#ifdef GEO_UNROLL_PLANE
-    [unroll]
-#else
-    [loop]
-#endif
-    for(int y=-1;y<=1;++y)
-    [unroll] for(int x=-1;x<=1;++x) {
-        int3 offset=int3(x,y,z);
-        uint h=geoOffsetKey(owner,offset,stream);
-        float3 d=float3(offset)+.43*(geoRandom(h)-.5)-jitter;
-        float plane=max(0.,2.*dot(d,r)/max(dot(d,d),1.e-6));
-        peak=max(peak,plane);
-        float cube=plane*plane*plane;
-        total+=cube*cube;
+    // APPROXIMATE P4. Keep every nearest-site candidate and compute
+    // six exact axial clipping planes. Approximate the three oblique
+    // edges and corner by averaging the facing plane ratios. This is
+    // their true ratio in a regular lattice, approximate under jitter.
+    float3 face=0.;
+    [unroll] for(int axisID=0;axisID<3;++axisID) {
+        float nearestFace=0.;
+        [unroll] for(int side=-1;side<=1;side+=2) {
+            int3 offset=side*int3(axisID==0,axisID==1,axisID==2);
+            uint h=geoOffsetKey(owner,offset,stream);
+            float3 d=float3(offset)+.43*(geoRandom(h)-.5)-jitter;
+            nearestFace=max(nearestFace,2.*dot(d,r)/dot(d,d));
+        }
+        face[axisID]=nearestFace;
     }
+    float peak=max(face.x,max(face.y,face.z));
+    float3 edge=.5*(face+face.yzx);
+    float corner=(face.x+face.y+face.z)/3.;
+    float3 a3=face*face*face;
+    float3 e3=edge*edge*edge;
+    float c3=corner*corner*corner;
+    float total=dot(a3,a3)+dot(e3,e3)+c3*c3;
     float rho=peak/(.89*(.78+.29*dice.y));
     float facet=min(1.-.24*rho,(1.-rho)*(2.15+.65*dice.z));
     float3 shape=geoRandom(geoAvalanche(site.key+16));
@@ -394,11 +403,13 @@ GeoObject geoDeposit(float3 p,GeoObject rock,float loose,float rounding,float sa
     float substrate=bed+dust/.86;
     float level=lerp(.103,-.041,loose)+.166*sand;
     level*=infill;
-    // 3D slopes can exceed the old .75 chip ceiling. Bound directly
-    // using saturated caps. Bank <= .135; added height <= .839 grains.
+    // The full nearest-site search gives |r| <= sqrt(3)*.715.
+    // Thus chip <= .5 + .25*sqrt(3)*.5*|r| < .77. For t>0 the
+    // cap uses |v| < sqrt(1.066/.23), giving height < .66.
+    const float maxStone=.78;
     float topBound=bed+(level+.136)/rate;
     float maxBand=max(1.,max(1.94*loose,1.94*1.94*saturate(loose-sand)));
-    float ceiling=max(substrate+maxBand/rate,topBound)+.85*grainSize;
+    float ceiling=max(substrate+maxStone*maxBand/rate,topBound)+.85*grainSize;
 #ifndef GEO_UNPRUNED
     [branch] if(rock.h>ceiling+1.e-6) return rock;
 #endif
@@ -409,7 +420,7 @@ GeoObject geoDeposit(float3 p,GeoObject rock,float loose,float rounding,float sa
     float frequency=rate/(1.94*1.94);
     [loop] for(uint j=0;j<7;++j) {
 #ifndef GEO_UNPRUNED
-        if(best.h>1./frequency+1.e-7) break;
+        if(best.h>maxStone/frequency+1.e-7 && best.key!=0) break;
 #endif
         float gain=j==0?saturate(loose-sand):(j==1?loose:1.);
 #ifndef GEO_UNPRUNED

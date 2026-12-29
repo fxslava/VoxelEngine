@@ -17,9 +17,11 @@ public:
     void start();
     void input(uint64_t,EditorRenderer&,ViewportPanel&);
     void sample(uint64_t,const ViewportPanel&,const EditorCamera&);
-    enum Widget { Toggle, Paint, Sphere, Recenter, Count };
+    enum Widget { Toggle, Paint, Sphere, Recenter, Box, InvertBox, Count };
     void widget(Widget);
 private:
+    bool boxRoute=false;
+    ImVec2 start{}, axis{};
     std::ofstream trace;
     ImVec2 targets[Count]{};
 };

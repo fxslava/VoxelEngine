@@ -1,6 +1,7 @@
 #ifdef VOXEL_DX12_ONLY
 #include "editor/panels/boxGizmo.h"
 #include "editor/editorCamera.h"
+#include "editor/input/sectionReplay.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -69,6 +70,7 @@ void BoxGizmo::controls(const EditorCamera& camera) {
     if(box.enabled) {
         ImGui::SameLine();
         ImGui::Checkbox("Keep outside",&box.inverted);
+        sectionReplay().widget(SectionReplay::InvertBox);
         ImGui::SetItemTooltip("Remove the inside of the box from view.");
         ImGui::TextDisabled("World bounds in metres");
         if(ImGui::BeginTable("Coordinates",4,ImGuiTableFlags_SizingStretchSame)) {

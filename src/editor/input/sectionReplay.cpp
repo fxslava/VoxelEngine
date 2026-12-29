@@ -14,11 +14,18 @@ SectionReplay& sectionReplay() {
     return replay;
 }
 void SectionReplay::start() {
-    const auto* path=std::getenv("ISOLITH_SECTION_INPUT_TRACE");
+    const auto* path=std::getenv("ISOLITH_BOX_INPUT_TRACE");
+    boxRoute=path && *path;
+    if(!boxRoute) path=std::getenv("ISOLITH_SECTION_INPUT_TRACE");
     if(!path || !*path) return;
     trace.open(path);
     if(!trace) throw std::runtime_error("Cannot open section replay trace");
     trace.precision(9);
+    if(boxRoute) {
+        trace<<"frame,mx,my,left,hover,captured,face,enabled,inverted,x0,x1,y0,y1,z0,z1,"
+               "eye_x,eye_y,eye_z,yaw,pitch,stroke,revision\n";
+        return;
+    }
     trace<<"frame,mx,my,left,right,hover,captured,drag,section,axis,offset,anchor_x,anchor_y,anchor_z,"
            "eye_x,eye_y,eye_z,yaw,pitch,armed,stroke,revision,pages\n";
 }
@@ -34,7 +41,27 @@ void SectionReplay::input(uint64_t n,EditorRenderer& renderer,ViewportPanel& vie
     const auto o=viewport.imageOrigin(), s=viewport.imageExtent();
     ImVec2 pos{o.x+s.x*.5f,o.y+s.y*.5f};
     bool left=false,right=false;
-    if(f<24 || (f>=117 && f<=123)) {
+    if(boxRoute) {
+        if(f<26 || f>=117) {
+            pos=targets[Box];
+            left=f==20 || f==120;
+        } else if(f<86) {
+            const int face=(f-26)/10, phase=(f-26)%10;
+            if(phase<=2) {
+                start=viewport.boxGizmo.center(face);
+                axis=viewport.boxGizmo.direction(face);
+            }
+            const float distance=(face%2 ? 1.f : -1.f)*std::clamp(phase-2,0,5)*3.f;
+            pos={start.x+axis.x*distance,start.y+axis.y*distance};
+            left=phase>=2 && phase<=7;
+        } else if(f<106) {
+            pos=targets[InvertBox];
+            left=f==89 || f==102;
+        } else {
+            pos.x+=(f-106)*4.f;
+            right=f>=106 && f<115;
+        }
+    } else if(f<24 || (f>=117 && f<=123)) {
         pos=targets[Toggle];
         left=f==20 || f==120;
     } else if(f<32) {
@@ -74,6 +101,16 @@ void SectionReplay::sample(uint64_t n,const ViewportPanel& viewport,const Editor
     const auto anchor=viewport.sectionGizmo.anchor();
     const auto eye=camera.getPosition();
     const auto stats=library().stats(view.selected);
+    if(boxRoute) {
+        trace<<n<<','<<io.MousePos.x<<','<<io.MousePos.y<<','<<io.MouseDown[0]
+             <<','<<state.hovered<<','<<state.gizmoActive<<','<<viewport.boxGizmo.activeFace()
+             <<','<<view.box.enabled<<','<<view.box.inverted;
+        for(int i=0;i<3;++i) trace<<','<<view.box.bounds.lo[i]<<','<<view.box.bounds.hi[i];
+        trace<<','<<eye.x<<','<<eye.y<<','<<eye.z<<','<<camera.getYaw()<<','<<camera.getPitch()
+             <<','<<painter().active()<<','<<stats.revision<<'\n';
+        trace.flush();
+        return;
+    }
     trace<<n<<','<<io.MousePos.x<<','<<io.MousePos.y<<','<<io.MouseDown[0]<<','<<io.MouseDown[1]
          <<','<<state.hovered<<','<<state.gizmoActive<<','<<viewport.sectionGizmo.dragging()
          <<','<<view.section<<','<<view.axis<<','<<view.plane

@@ -39,21 +39,27 @@ float3 geoRandom(uint h) {
     return float3(uint3(h,h>>10,h>>20)&1023u)*(1./1024.);
 }
 float geoUnit(uint h) { return float(h>>8)*(1./16777216.); }
+// APPROXIMATE. The final XOR only changes the low 16 bits. Use the
+// unsigned product directly as a fixed-point noise value, retaining
+// the high bits and all signed lattice keys. Never use for site IDs.
+float4 geoNoiseCorners(uint4 v) {
+    v^=v>>16;
+    v*=0x7feb352du;
+    v^=v>>15;
+    v*=0x846ca68bu;
+    return float4(v)*(1./4294967296.);
+}
 float geoNoise(float3 q,uint stream) {
     int3 i=int3(floor(q));
     float3 f=frac(q);
     float3 s=f*f*(3.-2.*f);
     // Six signed axis keys and four shared XY combinations give all
-    // eight corner hashes. Preserve the avalanche and interpolation order.
+    // eight corner hashes. Preserve the interpolation order.
     uint3 lo=geoAxisKeys(i,0),hi=geoAxisKeys(i,1);
     uint4 xy=uint4(lo.x,hi.x,lo.x,hi.x)^uint4(lo.yy,hi.yy);
     uint4 bottom=xy^(lo.z^stream),top=xy^(hi.z^stream);
-    float4 a=float4(
-        geoUnit(geoAvalanche(bottom.x)),geoUnit(geoAvalanche(bottom.y)),
-        geoUnit(geoAvalanche(bottom.z)),geoUnit(geoAvalanche(bottom.w)));
-    float4 b=float4(
-        geoUnit(geoAvalanche(top.x)),geoUnit(geoAvalanche(top.y)),
-        geoUnit(geoAvalanche(top.z)),geoUnit(geoAvalanche(top.w)));
+    float4 a=geoNoiseCorners(bottom);
+    float4 b=geoNoiseCorners(top);
     a=lerp(a,b,s.z);
     float2 c=lerp(a.xy,a.zw,s.y);
     return lerp(c.x,c.y,s.x);
@@ -125,7 +131,7 @@ void geoConsider(inout GeoPair pair,GeoSite c) {
     pair.a.score=min(pair.a.score,c.score);
 }
 
-// APPROXIMATE P8. The central eight sites form two planes. Keep
+// APPROXIMATE P11. The central eight sites form two planes. Keep
 // opposite face guards for slab bias and dense boundary contacts.
 // Share the test code across both planes to limit live candidates.
 int3 geoOctant(float3 p) {
@@ -336,28 +342,23 @@ GeoObject geoStone(float3 p,uint stream,uint band,float rate,float rounded,float
     result.anchor=mul(geoRotate((float3(owner)+.5+jitter-float3(15.17,7.53,29.89))*(128./rate),axis*float2(1.,-1.)),geoFrame);
     if(dice.x<gaps) return result;
     float3 r=-site.d;
-    // APPROXIMATE P8. After the eight-site owner search, compute
-    // six exact axial clipping planes. Approximate the three oblique
-    // edges and corner by averaging the facing plane ratios. This is
-    // their true ratio in a regular lattice, approximate under jitter.
-    float3 face=0.;
-    [unroll] for(int axisID=0;axisID<3;++axisID) {
-        float nearestFace=0.;
-        [unroll] for(int side=-1;side<=1;side+=2) {
-            int3 offset=side*int3(axisID==0,axisID==1,axisID==2);
-            uint h=geoOffsetKey(owner,offset,stream);
-            float3 d=float3(offset)+.43*(geoRandom(h)-.5)-jitter;
-            nearestFace=max(nearestFace,2.*dot(d,r)/dot(d,d));
-        }
-        face[axisID]=nearestFace;
+    float peak=0.,total=0.;
+    [loop] for(int z=-1;z<=1;++z)
+#ifdef GEO_UNROLL_PLANE
+    [unroll]
+#else
+    [loop]
+#endif
+    for(int y=-1;y<=1;++y)
+    [unroll] for(int x=-1;x<=1;++x) {
+        int3 offset=int3(x,y,z);
+        uint h=geoOffsetKey(owner,offset,stream);
+        float3 d=float3(offset)+.43*(geoRandom(h)-.5)-jitter;
+        float plane=max(0.,2.*dot(d,r)/max(dot(d,d),1.e-6));
+        peak=max(peak,plane);
+        float cube=plane*plane*plane;
+        total+=cube*cube;
     }
-    float peak=max(face.x,max(face.y,face.z));
-    float3 edge=.5*(face+face.yzx);
-    float corner=(face.x+face.y+face.z)/3.;
-    float3 a3=face*face*face;
-    float3 e3=edge*edge*edge;
-    float c3=corner*corner*corner;
-    float total=dot(a3,a3)+dot(e3,e3)+c3*c3;
     float rho=peak/(.89*(.78+.29*dice.y));
     float facet=min(1.-.24*rho,(1.-rho)*(2.15+.65*dice.z));
     float3 shape=geoRandom(geoAvalanche(site.key+16));

@@ -270,6 +270,76 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+
+def require_validated(root, scene, pose, actions, end, *, runtime=None):
+    """Refuse any camera position or segment outside the published normal routes.
+
+    Call before launch. The key is the exact engine float32 XYZ, including
+    sub-frame geometry in the form of its two swept endpoints. A hold or
+    reversal cannot enlarge a verified swept volume.
+    """
+    folder = Path(root)/"validation"
+    manifest = json.loads((folder/"validated.json").read_text())
+    for name in ("trajectory.html", "cameras.csv", "audit.json"):
+        if sha(folder/name) != manifest[name]:
+            raise ValueError(f"Stale camera validation file {name}")
+    receipt = json.loads((folder/"audit.json").read_text())[scene]
+    if runtime is None:
+        runtime = RUNTIME
+    if (sha(Path(runtime)/"assets.tsv") != receipt["map_sha256"]
+            or (Path(runtime)/"assets/scenes"/(scene+".scene")).exists()):
+        raise ValueError(f"Camera validation scene binding changed for {scene}")
+    if len(pose) != 5 or not np.isfinite(pose).all() or end < 1:
+        raise ValueError("Invalid initial pose or replay length")
+    def key(eye):
+        point = np.asarray(eye, dtype="<f4")
+        if point.shape != (3,) or not np.isfinite(point).all():
+            raise ValueError("Invalid camera coordinates")
+        return point.tobytes()
+    valid, edges, last = set(), set(), {}
+    with (folder/"cameras.csv").open(newline="") as stream:
+        for r in csv.DictReader(stream):
+            label = r["path"]
+            if r["scene"] != scene or label not in ("corrected_sweep", "corrected_traverse"):
+                continue
+            frame = int(r["frame"])
+            radius = RAPID if label == "corrected_traverse" or frame > 312 else RADIUS
+            if (r["clear"] != "True" or r["inside"] != "False" or r["crossing_m"]
+                    or int(r["max_corner"]) > 127 or float(r["radius"]) != radius
+                    or not float(r["down_m"]) >= radius):
+                raise ValueError(f"Invalid clearance in {scene} {label} frame {frame}")
+            point = key([r[k] for k in "xyz"])
+            if label in last:
+                edges.add((last[label], point))
+                edges.add((point, last[label]))
+            last[label] = point
+            valid.add(point)
+    prev = key(pose[:3])
+    if prev not in valid:
+        raise ValueError(f"Unverified initial position in {scene}")
+    prior = -1
+    edited = False
+    for cmd in actions or []:
+        tick = cmd["atFrame"]
+        if not isinstance(tick, int) or tick < 12 or tick <= prior or tick >= end:
+            raise ValueError(f"Invalid terrain command timing at {tick}")
+        prior = tick
+        op = cmd["op"]
+        if op == "teleport":
+            point = key(cmd["eye"])
+            if edited or (point != prev and (prev, point) not in edges):
+                raise ValueError(f"Unvalidated camera segment ending at frame {tick+1} in {scene}")
+            prev = point
+        elif op == "voxel":
+            if any(d["tool"] != "subtract" or d.get("invert") or not 0 < d.get("strength", 1) <= 1
+                   for d in cmd["dabs"]):
+                raise ValueError("Unvalidated additive geometry")
+            edited = True
+        elif op not in ("capture", "geology"):
+            raise ValueError(f"Unvalidated script operation {op}")
+    return manifest["cameras.csv"]
+
+
 def main():
     from w9_run import run
     from w121_replay import configure

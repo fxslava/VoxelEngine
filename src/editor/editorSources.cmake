@@ -82,6 +82,7 @@ set(EDITOR_SOURCES
     panels/sceneHierarchy.h  panels/sceneHierarchy.cpp
     panels/viewportPanel.h   panels/viewportPanel.cpp
     panels/fieldPanel.h      panels/fieldPanel.cpp
+    panels/boxGizmo.h        panels/boxGizmo.cpp
     panels/sectionGizmo.h    panels/sectionGizmo.cpp
 
     # The Gantt timeline over core::Profiler's ring. Owns nothing: it copies one

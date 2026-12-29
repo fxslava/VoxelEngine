@@ -127,11 +127,18 @@ namespace editor {
                     else splines->overlay(view * projection, imageTopLeft, imageSize, viewportState.hovered);
                 }
 #ifdef VOXEL_DX12_ONLY
-                if (core::fields::overlay().section && showFields && !pickMode && !gizmoWasUsing &&
-                    !(splines && splines->active()) && scene && !scene->fileBusy()) {
-                    const bool allow = viewportState.hovered && !(keys && (keys->strokeDown() || keys->modalActive()));
-                    viewportState.gizmoActive |= sectionGizmo.draw(view, projection, imageTopLeft, imageSize, allow);
-                } else sectionGizmo.reset();
+                const auto& inspection=core::fields::overlay();
+                const bool canInspect=!pickMode && !gizmoWasUsing && !(splines && splines->active()) &&
+                    scene && !scene->fileBusy();
+                const bool allow=viewportState.hovered && !(keys && (keys->strokeDown() || keys->modalActive()));
+                if (inspection.box.enabled && canInspect)
+                    viewportState.gizmoActive |= boxGizmo.draw(view,projection,imageTopLeft,imageSize,
+                                                              allow && !sectionGizmo.dragging());
+                else boxGizmo.reset();
+                if (inspection.section && canInspect)
+                    viewportState.gizmoActive |= sectionGizmo.draw(view,projection,imageTopLeft,imageSize,
+                                                                  allow && !viewportState.gizmoActive);
+                else sectionGizmo.reset();
                 if (!viewportState.gizmoActive)
 #endif
                     drawGizmo(view, projection);
@@ -152,7 +159,7 @@ namespace editor {
         }
 
 #ifdef VOXEL_DX12_ONLY
-        if (!viewportState.isVisible()) sectionGizmo.reset();
+        if (!viewportState.isVisible()) { sectionGizmo.reset(); boxGizmo.reset(); }
 #endif
         ImGui::End();
     }

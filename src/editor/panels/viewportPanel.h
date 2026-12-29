@@ -2,6 +2,7 @@
 #include "editor/workspace.h"
 #include "editor/input/editorShortcuts.h"
 #include "editor/panels/sectionGizmo.h"
+#include "editor/panels/boxGizmo.h"
 #include "core/engineContext.h"
 #include "core/renderContracts.h"
 
@@ -109,6 +110,7 @@ namespace editor {
         bool showDetails=true;
 #ifdef VOXEL_DX12_ONLY
         SectionGizmo sectionGizmo;
+        BoxGizmo boxGizmo;
 #endif
 
         bool canSculpt() const { return sculptAvailable; }

@@ -1,0 +1,299 @@
+{
+  "Mountain": {
+    "exe": "01affea0b4d752ceeed7dedcc3b77a6c2cf46365a83f26ee508d23088f912391",
+    "paths": {
+      "corrected_sweep": {
+        "frames": 377,
+        "pitch": 0.48828125,
+        "radii": [
+          0.25,
+          5.0
+        ],
+        "inside": [],
+        "crossings": [],
+        "unsafe": [],
+        "max_step_m": 30.186922073364258,
+        "max_2step_m": 60.37383880446367,
+        "peak_density": 0.0,
+        "max_corner": 47,
+        "min_down_m": 1.8078659772872925,
+        "min_up_m": null,
+        "bounded": 0
+      },
+      "corrected_traverse": {
+        "frames": 117,
+        "pitch": 0.48828125,
+        "radii": [
+          5.0
+        ],
+        "inside": [],
+        "crossings": [],
+        "unsafe": [],
+        "max_step_m": 24.79758071899414,
+        "max_2step_m": 49.228480148274066,
+        "peak_density": 0.0,
+        "max_corner": 0,
+        "min_down_m": 7.687554359436035,
+        "min_up_m": null,
+        "bounded": 0
+      },
+      "original_editor": {
+        "frames": 265,
+        "pitch": 0.48828125,
+        "radii": [
+          0.25,
+          5.0
+        ],
+        "inside": [
+          [
+            242,
+            248
+          ]
+        ],
+        "crossings": [
+          [
+            242,
+            242
+          ],
+          [
+            249,
+            249
+          ]
+        ],
+        "unsafe": [
+          [
+            237,
+            249
+          ]
+        ],
+        "max_step_m": 391.62860107421875,
+        "max_2step_m": 391.5080475376168,
+        "peak_density": 193.02795766397557,
+        "max_corner": 255,
+        "min_down_m": 0.09715692698955536,
+        "min_up_m": 0.0051747518591582775,
+        "bounded": 0
+      },
+      "original_sweep": {
+        "frames": 377,
+        "pitch": 0.48828125,
+        "radii": [
+          0.25,
+          5.0
+        ],
+        "inside": [
+          [
+            306,
+            312
+          ],
+          [
+            332,
+            332
+          ]
+        ],
+        "crossings": [
+          [
+            306,
+            306
+          ],
+          [
+            313,
+            313
+          ],
+          [
+            332,
+            333
+          ]
+        ],
+        "unsafe": [
+          [
+            301,
+            313
+          ],
+          [
+            332,
+            333
+          ]
+        ],
+        "max_step_m": 391.62860107421875,
+        "max_2step_m": 391.5080475376168,
+        "peak_density": 255.00000000000003,
+        "max_corner": 255,
+        "min_down_m": 0.09715692698955536,
+        "min_up_m": 0.0051747518591582775,
+        "bounded": 0
+      },
+      "original_traverse": {
+        "frames": 117,
+        "pitch": 0.48828125,
+        "radii": [
+          5.0
+        ],
+        "inside": [],
+        "crossings": [],
+        "unsafe": [
+          [
+            1,
+            117
+          ]
+        ],
+        "max_step_m": 24.84119415283203,
+        "max_2step_m": 49.183538613828944,
+        "peak_density": 0.0,
+        "max_corner": 255,
+        "min_down_m": 5.874678611755371,
+        "min_up_m": null,
+        "bounded": 0
+      }
+    },
+    "actions_sha256": "6d76d086f961febc990ee4595156391608d3357e2072a2a268136735ade90e8d",
+    "log_sha256": "302113f2efe9ff7f746c0b1dbddc9190d33c1c06f6d7cc8db5c9ffc0b9433c40",
+    "map_sha256": "f48f69751d8735938a4ce682c7653bec756cc089b66cab6154ebf7e481cbc88c"
+  },
+  "MountainCaves": {
+    "exe": "01affea0b4d752ceeed7dedcc3b77a6c2cf46365a83f26ee508d23088f912391",
+    "paths": {
+      "below": {
+        "frames": 21,
+        "pitch": 0.48828125,
+        "radii": [
+          0.25
+        ],
+        "inside": [],
+        "crossings": [],
+        "unsafe": [],
+        "max_step_m": 0.050018310546875,
+        "max_2step_m": 0.100006103515625,
+        "peak_density": 38.2639999999987,
+        "max_corner": 60,
+        "min_down_m": 9.215559005737305,
+        "min_up_m": 5.41162109375,
+        "bounded": 21
+      },
+      "chamber": {
+        "frames": 21,
+        "pitch": 0.48828125,
+        "radii": [
+          0.25
+        ],
+        "inside": [],
+        "crossings": [],
+        "unsafe": [],
+        "max_step_m": 0.050018310546875,
+        "max_2step_m": 0.100006103515625,
+        "peak_density": 76.04799999999977,
+        "max_corner": 85,
+        "min_down_m": 3.3720874786376953,
+        "min_up_m": 8.41259765625,
+        "bounded": 21
+      },
+      "corrected_sweep": {
+        "frames": 377,
+        "pitch": 0.48828125,
+        "radii": [
+          0.25,
+          5.0
+        ],
+        "inside": [],
+        "crossings": [],
+        "unsafe": [],
+        "max_step_m": 30.186922073364258,
+        "max_2step_m": 60.37383880446367,
+        "peak_density": 0.0,
+        "max_corner": 0,
+        "min_down_m": 1.8047717809677124,
+        "min_up_m": null,
+        "bounded": 0
+      },
+      "original_editor": {
+        "frames": 265,
+        "pitch": 0.48828125,
+        "radii": [
+          0.25,
+          5.0
+        ],
+        "inside": [
+          [
+            242,
+            248
+          ]
+        ],
+        "crossings": [
+          [
+            242,
+            242
+          ],
+          [
+            249,
+            249
+          ]
+        ],
+        "unsafe": [
+          [
+            237,
+            249
+          ]
+        ],
+        "max_step_m": 391.62860107421875,
+        "max_2step_m": 391.5080475376168,
+        "peak_density": 207.6396316179215,
+        "max_corner": 255,
+        "min_down_m": 0.09864261746406555,
+        "min_up_m": 0.0034081083722412586,
+        "bounded": 0
+      },
+      "original_sweep": {
+        "frames": 377,
+        "pitch": 0.48828125,
+        "radii": [
+          0.25,
+          5.0
+        ],
+        "inside": [
+          [
+            306,
+            312
+          ],
+          [
+            332,
+            332
+          ]
+        ],
+        "crossings": [
+          [
+            306,
+            306
+          ],
+          [
+            313,
+            313
+          ],
+          [
+            332,
+            333
+          ]
+        ],
+        "unsafe": [
+          [
+            301,
+            313
+          ],
+          [
+            332,
+            333
+          ]
+        ],
+        "max_step_m": 391.62860107421875,
+        "max_2step_m": 391.5080475376168,
+        "peak_density": 255.00000000000003,
+        "max_corner": 255,
+        "min_down_m": 0.09864261746406555,
+        "min_up_m": 0.0034081083722412586,
+        "bounded": 0
+      }
+    },
+    "actions_sha256": "aaa5114347edc9d497625cd3000d696b786bd7084308dbe9ed4b200cc3d5d7d4",
+    "log_sha256": "66de09791a0389de3201e40b9d20b8fb20c7179c6455c6c31dee1b3654e70599",
+    "map_sha256": "f48f69751d8735938a4ce682c7653bec756cc089b66cab6154ebf7e481cbc88c"
+  }
+}

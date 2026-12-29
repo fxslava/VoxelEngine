@@ -19,6 +19,7 @@ HERE = Path(__file__).resolve().parent
 RUNTIME = Path("out/dev/src/editor").resolve()
 pose = [0, 69.94, -30, .30, 6]
 RADIUS = .25
+RAPID = 5.
 
 
 @cache
@@ -51,14 +52,14 @@ def follow(xz):
     # Cover every swept footprint, including the terrain between the poses.
     # Limit vertical speed by lifting neighbours before smoothing, anticipating ridges.
     ground = np.array([ceiling(q, q, 0) for q in xz])
-    swept = np.array([ceiling(a, b, 1) for a, b in zip(xz, xz[1:])])
-    floor = np.maximum(np.r_[swept[0], swept], np.r_[swept, swept[-1]])+3.1
+    swept = np.array([ceiling(a, b, RAPID+1) for a, b in zip(xz, xz[1:])])
+    floor = np.maximum(np.r_[swept[0], swept], np.r_[swept, swept[-1]])+RAPID+1.5
     y = np.maximum(floor, ground+7.6)
     for order in [y, y[::-1]]:
         for i in range(1, len(order)):
             order[i] = max(order[i], order[i-1]-13.5)
     y = np.maximum(y, np.convolve(np.pad(y, 2, mode="edge"), [1/9, 2/9, 3/9, 2/9, 1/9], mode="valid"))
-    if np.min(np.minimum(y[:-1], y[1:])-swept) < 3:
+    if np.min(np.minimum(y[:-1], y[1:])-swept) < RAPID+1:
         raise ValueError("Swept flight failed Wave 10 height preflight")
     return y
 
@@ -187,6 +188,15 @@ def verify_replay(folder, pose, actions, *, turn=False):
     return positions(pose, [a for a in script if a["op"] == "teleport"], count)
 
 
+def radii(name, n):
+    if name in ("chamber", "below"):
+        return [RADIUS]*n
+    if "traverse" in name:
+        return [RAPID]*n
+    close = 312 if "sweep" in name else 248
+    return [RADIUS]*close + [RAPID]*(n-close)
+
+
 def paths(scene):
     if scene == "MountainCaves":
         # Independent controls in two known voids from tools/w9_cave.json.
@@ -194,6 +204,8 @@ def paths(scene):
         yield "chamber", [[-304.6875+i*.05, -42.1875, -171.875] for i in range(-10, 11)]
     for original, prefix in [(False, "corrected"), (True, "original")]:
         for label, still, move in [("editor", 224, 36), ("sweep", 288, 84)]:
+            if not original and label == "editor":
+                continue
             yield prefix+"_"+label, positions(pose, actions(still, move == 84, original), still+move+5)
         if scene == "Mountain":
             start, script = trajectory(original)
@@ -224,12 +236,21 @@ def inspect(folder, cases, scene):
         rows = groups[name]
         if [r["frame"] for r in rows] != list(range(1, len(eyes)+1)):
             raise ValueError(f"Incomplete camera log for {name} in {folder}")
+        if [r["radius"] for r in rows] != radii(name, len(rows)):
+            raise ValueError(f"Incorrect clearance envelope in {folder}")
+        for r in rows:
+            if r["substeps"] <= 0 or r["step_m"]/r["substeps"] > .50001*r["pitch"]:
+                raise ValueError("Insufficient sampling")
+            r["location"] = ("solid" if r["inside"] else "interior" if r["up_m"] is not None
+                             else "open")
+            if r["down_m"] is None or r["down_m"] < r["radius"]:
+                r["clear"] = False
         actual = np.array([[r[k] for k in "xyz"] for r in rows])
         if not np.array_equal(actual, np.array(eyes, dtype=np.float32)):
             raise ValueError(f"Pose mismatch for {name}")
         for r in rows:
             records.append(dict(scene=scene, path=name, **r))
-        info = dict(frames=len(rows), pitch=rows[0]["pitch"], radius=RADIUS,
+        info = dict(frames=len(rows), pitch=rows[0]["pitch"], radii=sorted(set(r["radius"] for r in rows)),
                     inside=ranges(r["frame"] for r in rows if r["inside"]),
                     crossings=ranges(r["frame"] for r in rows if r["crossing_m"] is not None),
                     unsafe=ranges(r["frame"] for r in rows if not r["clear"]),
@@ -245,6 +266,10 @@ def inspect(folder, cases, scene):
     return records, summary, receipt["exe"]
 
 
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def main():
     from w9_run import run
     from w121_replay import configure
@@ -256,13 +281,16 @@ def main():
     runtime = args.runtime.resolve()
     configure(HERE.parents[1]/"uhd630", 512, 1, 4096)
     os.environ["ISOLITH_VSYNC"] = "0"
+    os.environ.pop("ISOLITH_TURN_TEST", None)
+    if list((runtime/"assets/scenes").glob("*.scene")):
+        raise ValueError("Local scene override in audit runtime")
     out = args.root.resolve()/"validation"
     records, report = [], {}
     for scene in args.scene:
         if scene not in ("Mountain", "MountainCaves"):
             raise ValueError(scene)
         cases = dict(paths(scene))
-        script = [dict(op="cameraAudit", label=name, atFrame=16, radius=RADIUS, eyes=eyes)
+        script = [dict(op="cameraAudit", label=name, atFrame=16, radii=radii(name, len(eyes)), eyes=eyes)
                   for name, eyes in cases.items()]
         folder = out/scene
         if not (folder/"run.json").is_file():
@@ -273,7 +301,8 @@ def main():
         rows, summary, exe = inspect(folder, cases, scene)
         if exe != hashlib.sha256((runtime/"EditorDx12.exe").read_bytes()).hexdigest():
             raise ValueError(f"Stale executable in {folder}")
-        report[scene] = dict(exe=exe, paths=summary)
+        report[scene] = dict(exe=exe, paths=summary, actions_sha256=sha(folder/"actions.json"),
+                             log_sha256=sha(folder/"engine.log"), map_sha256=sha(runtime/"assets.tsv"))
         records.extend(rows)
     with (out/"cameras.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, records[0].keys())

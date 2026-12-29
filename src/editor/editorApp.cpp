@@ -658,6 +658,10 @@ namespace editor {
         sceneInputActive = !editorUI.shortcuts().blocksNavigation() && (viewport.hovered || cameraDrag != CameraDrag::None) && !io.WantTextInput;
 
         context.input = sceneInputActive ? &inputManager : nullptr;
+#ifdef VOXEL_DX12_ONLY
+        // A replay owns only this editor's input queue. Leave the OS pointer free.
+        if (sectionReplay().enabled()) return;
+#endif
         setCursorConfined(cameraDrag != CameraDrag::None);
     }
 

@@ -35,7 +35,14 @@ class MaterialPass {
     // stores exact signed relative coordinates and is selected before creating PSOs.
     const bool wide=core::graphicsOption("ISOLITH_MATERIAL_WIDE",1,0,1)!=0;
     const U words=capacity*(wide?2u:1u);
-    U feedbackBytes=(words+5)*4;
+    const U scheduler=core::graphicsOption("ISOLITH_GEO_SCHEDULER",0,0,2);
+    const bool distanceTrace=core::graphicsOption("ISOLITH_GEO_DISTANCE",0,0,1)!=0;
+    const U bandWords=distanceTrace?32u*6*12:0;
+    U feedbackBytes=(words+5+bandWords)*4;
+    U heatBytes=0;
+    std::unordered_set<U> heatFrames;
+    std::string heatPrefix;
+    std::ofstream bands;
     U pixelWidth=0,pixelHeight=0,pixelWords=0;
     static constexpr U batchSize=2048; // Legacy latent and CUDA storage.
     static constexpr U dispatchPages=16384;
@@ -64,6 +71,8 @@ class MaterialPass {
         U budget=0,admitted=0,published=0,direct=0,feedbackFrames=0,maxLatency=0,retained=0,backlog=0;
         uint64_t latencySum=0,planUs=0;
         U exact=0,exactHits=0,roots=0,unfunded=0,evicted=0,invalidated=0,refreshed=0;
+        U completeChains=0,readyChains=0,readBytes=0;
+        uint64_t chainUs=0;
     };
     struct Ring {
         Buffer feedback, staging, jobs, table, time, chunkStarts;
@@ -173,8 +182,9 @@ class MaterialPass {
         std::vector<rhi::ShaderMacro> feedbackDefines={{L"W6_KEY_COUNT",std::to_wstring(capacity)}};
         if(traceTerrainOwners()) feedbackDefines.push_back({L"ISOLITH_GEO_OWNERS",L"1"});
         if(traceTerrainDepth()) feedbackDefines.push_back({L"ISOLITH_GEO_DEPTH",L"1"});
+        if(distanceTrace) feedbackDefines.push_back({L"ISOLITH_GEO_DISTANCE",L"1"});
         if(wide) feedbackDefines.push_back({L"W6_WIDE_KEYS",L"1"});
-        if(core::graphicsOption("ISOLITH_MATERIAL_COVERAGE",0,0,1))
+        if(distanceTrace || core::graphicsOption("ISOLITH_MATERIAL_COVERAGE",0,0,1))
             inspect=manager->getComputePSO("W12Inspect",{path,L"Inspect",L"cs_6_2",feedbackDefines});
         clear=manager->getComputePSO("W6Clear",{path,L"Clear",L"cs_6_2",feedbackDefines});
         // Every owner must reach the global mask even on a tile-local hit.
@@ -202,10 +212,10 @@ class MaterialPass {
         core::throwIfFailed(device->getNativeDevice()->CreateQueryHeap(&q,IID_PPV_ARGS(&queries)),__FILE__,__LINE__);
         device->getMainQueue()->getNativeQueue()->GetTimestampFrequency(&frequency);
 #endif
-        scratch=words*8+feedbackBytes;
+        scratch=words*8+feedbackBytes+heatBytes;
         for(U i=0;i<count;++i){
             auto& f=*frames.emplace_back(std::make_unique<Ring>());
-            allocate("Material f.feedback",f.feedback,feedbackBytes,readback,copyDst);
+            allocate("Material f.feedback",f.feedback,feedbackBytes+heatBytes,readback,copyDst);
 
 #ifdef VOXEL_DX12_ONLY
             allocate("Material f.jobs",f.jobs,batchSize*sizeof(wave6::Job),upload,D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -214,10 +224,17 @@ class MaterialPass {
 #else
             allocate("Material f.staging",f.staging,batchSize*1024,upload,D3D12_RESOURCE_STATE_GENERIC_READ);
 #endif
-            scratch+=feedbackBytes+f.jobs.getSize()+f.time.getSize()+f.staging.getSize();
+            scratch+=feedbackBytes+heatBytes+f.jobs.getSize()+f.time.getSize()+f.staging.getSize();
         }
         if(auto p=std::getenv("ISOLITH_MATERIAL_TRACE")){
             trace.open(p);
+            if(distanceTrace) {
+                heatPrefix=p;
+                bands.open(heatPrefix+".bands.csv");
+                if(!bands) throw std::runtime_error("Cannot open material distance trace");
+                bands<<"frame,band,visible,exact,fine_only,coarse,uncovered,requested_q8,covered_requested_q8,"
+                       "resolved_q8,deficit_q8,max_deficit_q8,coarse_le1,coarse_le2,complete_chains,ready_chains,chain_us\n";
+            }
             if(traceTerrainOwners()) {
                 owners.open(std::string(p)+".owners",std::ios::binary);
                 pixels.open(std::string(p)+".pixels",std::ios::binary);
@@ -230,6 +247,7 @@ class MaterialPass {
         }
         if(traceTerrainOwners() && (!trace.is_open() || !inspect))
             throw std::runtime_error("ISOLITH_GEO_OWNERS requires material coverage and trace");
+        if(distanceTrace && !trace.is_open()) throw std::runtime_error("ISOLITH_GEO_DISTANCE requires material trace");
         if(auto p=std::getenv("ISOLITH_MATERIAL_FREEZE"))freeze=U(std::atoi(p));
     }
     Key unpack(const U* p,U i,const DirectX::XMFLOAT4& cam,const wave6::Settings& s) const {
@@ -249,7 +267,7 @@ class MaterialPass {
     }
     void writeOwners(Ring& f,const U* counters) {
         static_assert(sizeof(Key)==16 && sizeof(OwnedKey)==20);
-        const auto* bucket=counters+words+5;
+        const auto* bucket=counters+words+5+bandWords;
         const auto* masks=bucket+capacity;
         const auto* raster=masks+2*capacity;
         const U count=std::min(counters[0],capacity);
@@ -267,6 +285,29 @@ class MaterialPass {
         pixels.write(reinterpret_cast<const char*>(info),sizeof(info));
         pixels.write(reinterpret_cast<const char*>(raster),size_t(pixelWidth)*pixelHeight*pixelWords*4);
         if(!owners || !pixels) throw std::runtime_error("Material source trace write failed");
+    }
+    void writeBands(const Record& r,const U* counters) {
+        const U* src=counters+words+5;
+        for(U band=0;band<6;++band) {
+            uint64_t values[12]{};
+            for(U stripe=0;stripe<32;++stripe) {
+                const U* block=src+12*(stripe*6+band);
+                for(U k=0;k<12;++k) {
+                    if(k==9) values[k]=std::max(values[k],uint64_t(block[k]));
+                    else values[k]+=block[k];
+                }
+            }
+            bands<<r.frame<<','<<band;
+            for(auto value:values) bands<<','<<value;
+            bands<<','<<r.completeChains<<','<<r.readyChains<<','<<r.chainUs<<'\n';
+        }
+        if(r.readBytes>feedbackBytes) {
+            std::ofstream file(heatPrefix+".frame-"+std::to_string(r.frame)+".bin",std::ios::binary);
+            U header[]={pixelWidth,pixelHeight,r.frame};
+            file.write(reinterpret_cast<const char*>(header),sizeof(header));
+            file.write(reinterpret_cast<const char*>(counters+feedbackBytes/4),heatBytes);
+            if(!file) throw std::runtime_error("Material heatmap write failed");
+        }
     }
     void finish(Ring& f) {
         if(f.retired){
@@ -296,11 +337,12 @@ class MaterialPass {
             dumpRing=nullptr;
         }
         if(trace.is_open()) {
-            auto counters=static_cast<const U*>(f.feedback.mapForRead(feedbackBytes));
+            auto counters=static_cast<const U*>(f.feedback.mapForRead(r.readBytes));
             if(!counters) throw std::runtime_error("Material counters unavailable");
             const auto exact=counters[2+words],fallback=counters[3+words],holes=counters[4+words];
             const U uniqueKeys=counters[0];
             if(owners.is_open()) writeOwners(f,counters);
+            if(distanceTrace) writeBands(r,counters);
             r.overflows=counters[1];
             // Intersect publications with *this* frame's gather, even when
             // the next view rejects the retiring ring's feedback as stale.
@@ -319,7 +361,7 @@ class MaterialPass {
                  <<fallback<<','<<holes<<','<<r.repaired<<','<<heightBytes()<<','<<atlas.decoded.capacity()<<','<<r.patches<<','<<r.metadata
                  <<','<<(index.chunkShift()?1u<<index.chunkShift():0u)<<','<<index.chunkCapacity()<<','<<r.chunks
                  <<','<<r.spillChunks<<','<<r.spillPages<<','<<r.cleared<<','<<index.chunkBytes()<<','<<index.spillBytes()
-                 <<','<<uniqueKeys<<','<<capacity<<','<<feedbackBytes
+                 <<','<<uniqueKeys<<','<<capacity<<','<<r.readBytes
                  <<','<<r.budget<<','<<r.admitted<<','<<r.published<<','<<r.direct<<','<<r.feedbackFrames
                  <<','<<r.latencySum<<','<<r.maxLatency<<','<<r.planUs<<','<<microsSince(started)
                  <<','<<useful<<','<<r.retained<<','<<r.backlog<<'\n';
@@ -669,14 +711,31 @@ public:
         }
         if(!wide && s.geology && s.refinement)
             throw std::invalid_argument("Extended geology LODs require wide material feedback");
-        if(traceTerrainOwners()) {
+        if(traceTerrainOwners() || distanceTrace) {
             if(frames.empty()) {
                 pixelWidth=ctx.renderWidth;
                 pixelHeight=ctx.renderHeight;
-                pixelWords=traceTerrainDepth()?2u:1u;
-                const uint64_t bytes=4*(uint64_t(words)+5+3*capacity+uint64_t(pixelWidth)*pixelHeight*pixelWords);
-                if(bytes>UINT32_MAX) throw std::invalid_argument("Owner trace too large");
+                pixelWords=traceTerrainOwners()?(traceTerrainDepth()?2u:1u):0u;
+                const auto area=uint64_t(pixelWidth)*pixelHeight;
+                const auto groups=((pixelWidth+7ull)/8)*((pixelHeight+7ull)/8);
+                if(distanceTrace && ((groups+31)/32)*64*12*256>UINT32_MAX)
+                    throw std::invalid_argument("Viewport exceeds Q8 stripe capacity");
+                if(distanceTrace) if(const char* p=std::getenv("ISOLITH_GEO_HEATMAP")) {
+                    const char* end=p+std::char_traits<char>::length(p);
+                    while(p!=end) {
+                        U n=0;
+                        auto parsed=std::from_chars(p,end,n);
+                        if(!n || parsed.ec!=std::errc{} || (parsed.ptr!=end && (*parsed.ptr!=',' || parsed.ptr+1==end)))
+                            throw std::invalid_argument("Expected comma-separated positive heatmap frames");
+                        heatFrames.insert(n);
+                        p=parsed.ptr+(parsed.ptr!=end);
+                    }
+                }
+                const uint64_t bytes=feedbackBytes+(pixelWords?4*(3*capacity+area*pixelWords):0);
+                const uint64_t extra=heatFrames.empty()?0:4*area;
+                if(bytes+extra>UINT32_MAX) throw std::invalid_argument("Material trace too large");
                 feedbackBytes=U(bytes);
+                heatBytes=U(extra);
             }
             if(pixelWidth!=ctx.renderWidth || pixelHeight!=ctx.renderHeight)
                 throw std::invalid_argument("Material source tracing requires a fixed resolution");
@@ -733,6 +792,7 @@ public:
                 !core::virtualPages::cut(axis.x-f.axis.x,axis.y-f.axis.y,axis.z-f.axis.z,.00001f);
             f.axis=axis;
             camera.retain=retain;
+            camera.scheduler=scheduler;
         }
 #endif
         const auto planStart=Clock::now();
@@ -744,6 +804,8 @@ public:
         if(reset) ++revision;
         if(reset || batch.count) ++publication;
         f.row={frame,s.requested,s.active,s.hits,s.generated,s.pending,feedbackBytes};
+        if(heatBytes && heatFrames.count(frame)) f.row.traffic+=heatBytes;
+        f.row.readBytes=f.row.traffic;
         f.row.planUs=planUs;
         f.row.budget=budget;
         f.row.admitted=atlas.admitted;
@@ -774,7 +836,7 @@ public:
         graph.addPass<Data>("Material_Residency",[&](rgBuilder& builder,Data& data){
             data.world=builder.getTexture("GBuffer_WorldPos");builder.readCompute(data.world);
             data.hash=builder.createBuffer("MaterialHash",bufferDesc::structured(words*2,4,true));
-            data.list=builder.createBuffer("MaterialKeys",bufferDesc::structured(feedbackBytes/4,4,true));
+            data.list=builder.createBuffer("MaterialKeys",bufferDesc::structured((feedbackBytes+heatBytes)/4,4,true));
             if(traceTerrainDepth()) {
                 data.depth=builder.getBuffer("TraceOwnerDepth");
                 builder.writeCompute(data.depth);
@@ -811,6 +873,13 @@ public:
             if(wave6::settings.geology) repairDetails(cmd,target);
 #endif
             target.row.published=batch.count;
+            if(distanceTrace) {
+                auto startedChains=Clock::now();
+                atlas.frontier.measureChains(demand,wave6::settings,atlas.decoded,atlas.jobs);
+                target.row.completeChains=atlas.frontier.completeChains;
+                target.row.readyChains=atlas.frontier.readyChains;
+                target.row.chainUs=microsSince(startedChains);
+            }
             if(trace.is_open() && batch.count) {
                 target.layout=wave6::settings;
                 target.published.reserve(batch.count);
@@ -826,6 +895,7 @@ public:
                 rhi::GraphicsDetail coverageQuery(cmd,"Material pixel coverage");
                 vgtrace::barriers(cmd,1,&uav);
                 if(data.depth.isValid()) constants[1]=rg.getUavIndex(data.depth);
+                if(target.row.readBytes>feedbackBytes) constants[1]|=0x80000000u;
                 cmd->SetComputeRootConstantBufferView(3,cb.gpuAddress);
                 cmd->SetComputeRoot32BitConstants(0,4,constants,0);
                 cmd->SetPipelineState(inspect);
@@ -833,7 +903,7 @@ public:
             }
             auto src=rg.getResource(data.list)->getNative();
             barrier(cmd,src,write,copySrc);
-            cmd->CopyBufferRegion(target.feedback.getNative(),0,src,0,feedbackBytes);
+            cmd->CopyBufferRegion(target.feedback.getNative(),0,src,0,target.row.readBytes);
             barrier(cmd,src,copySrc,write);
         });
     }

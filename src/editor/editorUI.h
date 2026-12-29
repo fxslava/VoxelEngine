@@ -24,6 +24,7 @@ namespace core { struct EngineContext; class AssetManager; class MaterialLibrary
 
 namespace editor {
     class EditorCamera;
+    class TerrainPanel;
     class EditorScene;
     class EditorUndo;
     class ThumbnailCache;
@@ -137,6 +138,7 @@ namespace editor {
         const ViewportState& viewport() const { return viewportPanel.state(); }
 
         AssetBrowser&   contentBrowser() { return assetBrowser; }
+        void bindWorkspace(TerrainPanel* t,EditorCamera* c) { terrain=t; camera=c; }
         ViewportPanel&  viewportControls() { return viewportPanel; }
         SceneHierarchy& hierarchy() { return sceneHierarchy; }
 
@@ -263,6 +265,8 @@ namespace editor {
         ToroidalCachePanel toroidalPanel;
         Toroidal2DInspector toroidal2d;
         SceneHierarchy sceneHierarchy;
+        TerrainPanel* terrain=nullptr;
+        EditorCamera* camera=nullptr;
         ViewportPanel  viewportPanel;
 
         EditorShortcuts keyboard;
@@ -280,7 +284,7 @@ namespace editor {
         bool modeToggleRequested = false;
 
         bool showOutliner        = true;
-        bool showDetails         = true;
+        bool& showDetails = viewportPanel.showDetails;
         bool showContentBrowser  = true;
         bool showConsole         = true;
         bool showStatistics      = true;

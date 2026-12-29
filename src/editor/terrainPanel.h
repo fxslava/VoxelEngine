@@ -16,6 +16,7 @@ namespace editor {
         ~TerrainPanel();
         void draw(EditorScene&, EditorCamera&, ViewportPanel&, Factory, compute::svo::TerrainDispatch,
                   uint64_t frame, int64_t inputUs, EditorShortcuts& keys);
+        void toolbar(EditorCamera&,ViewportPanel&,EditorShortcuts&);
         void prepareInput(EditorScene&,bool replay);
         bool busy() const;
         bool brushReady() const;

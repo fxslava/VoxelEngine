@@ -219,6 +219,18 @@ void SculptPalette::setAlignment(Alignment mode) {
     brush.projection.alignment=mode;
 }
 
+bool SculptPalette::quickTools(const EditorShortcuts& keys,bool active) {
+    bool changed=false;
+    for(int i : {0,1,2,3,4,7}) {
+        if(i) ImGui::SameLine();
+        if(tile(tools[voxel][i],32,active && i==selected[voxel],keys.labelFor(brushSlot(i)))) {
+            choose(voxel,i);
+            changed=true;
+        }
+    }
+    return changed;
+}
+
 void SculptPalette::handleCommands(EditorShortcuts& keys) {
     if(keys.consume(Action::ToggleRepresentation)) setMode(!voxel);
     if(keys.consume(Action::SelectBrush9)) choose(true,8);

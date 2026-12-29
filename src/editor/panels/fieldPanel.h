@@ -13,6 +13,11 @@ public:
     void draw(EditorScene&, EditorCamera&, ViewportPanel&, EditorShortcuts&,
               const TerrainPanel::Factory&, bool terrainBusy);
     void shutdown();
+    void toggleSection(const EditorCamera&);
+    void activate(ViewportPanel&,core::fields::Op);
+    core::fields::Op operation() const { return brush.op; }
+    void drawDetails(EditorScene&,ViewportPanel&,bool blocked);
+    void drawBrushes(EditorScene&,ViewportPanel&,const EditorCamera&,bool blocked);
     bool busy() const;
     bool spherePreview() const { return sphere && brush.mode!=core::fields::Mode::Surface && !placing; }
     bool preview(compute::svo::TerrainHit&, compute::svo::TerrainDab&) const;
@@ -33,7 +38,10 @@ private:
     void demo(EditorScene&, Point);
     void history(EditorScene&,bool redo);
     void failed(const char* fallback);
-    bool opened=false, initialized=false, placing=false;
+    bool initialized=false, placing=false, creating=false;
+    std::weak_ptr<compute::svo::VoxelDataProvider> document;
+    int preset=1;
+    core::fields::Brush presets[3];
     Desc draft;
     core::fields::Brush brush;
     std::string message;

@@ -38,6 +38,7 @@ void SectionReplay::widget(Widget id) {
 void SectionReplay::input(uint64_t n,EditorRenderer& renderer,ViewportPanel& viewport) {
     if(n==1) viewport.showFields=true;
     const int f=int(n);
+    if(!boxRoute && f==106) viewport.workspace.revealInspection=true;
     const auto o=viewport.imageOrigin(), s=viewport.imageExtent();
     ImVec2 pos{o.x+s.x*.5f,o.y+s.y*.5f};
     bool left=false,right=false;

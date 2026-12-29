@@ -57,6 +57,8 @@ void FieldPanel::select(Id id) {
     auto& view=overlay();
     const auto d=library().get(id);
     view.selected=d.id;
+    creating=confirmLoss=false;
+    draft=d;
     view.display=!d.id ? Display::Off : color(d.role) ? Display::RGB : Display::Gray;
     brush.mask=(1u<<channels(d.role))-1;
     brush.radius=std::clamp(brush.radius,d.pitch(),24*d.pitch());
@@ -82,11 +84,12 @@ void FieldPanel::history(EditorScene& scene,bool redo) {
 }
 
 void FieldPanel::properties(EditorScene& scene,const Desc& active) {
-    if(!ImGui::BeginPopupModal("Field properties",nullptr,ImGuiWindowFlags_AlwaysAutoResize)) return;
+    if(!creating && draft.id!=active.id) { draft=active; confirmLoss=false; }
+    ImGui::BeginGroup();
     auto& d=draft;
     const bool create=!d.id;
     const bool populated=!create && library().stats(d.id).pages;
-    ImGui::PushItemWidth(220);
+    ImGui::PushItemWidth(-102);
     char name[256]{},description[4097]{};
     std::snprintf(name,sizeof(name),"%s",d.name.c_str());
     std::snprintf(description,sizeof(description),"%s",d.description.c_str());
@@ -127,6 +130,8 @@ void FieldPanel::properties(EditorScene& scene,const Desc& active) {
     ImGui::InputScalar("GPU",ImGuiDataType_U32,&d.gpuPages);
     ImGui::InputScalar("Disk",ImGuiDataType_U32,&d.diskPages);
     ImGui::PopItemWidth();
+    ImGui::EndGroup();
+    if(ImGui::IsItemEdited()) confirmLoss=false;
     const bool convert=populated && (d.format!=active.format || d.srgb!=active.srgb);
     if(convert) {
         ImGui::TextDisabled("Runtime conversion can reduce precision.");
@@ -141,23 +146,27 @@ void FieldPanel::properties(EditorScene& scene,const Desc& active) {
             else brush.radius=std::clamp(brush.radius,d.pitch(),24*d.pitch());
             scene.markDirty();
             message.clear();
-            ImGui::CloseCurrentPopup();
+            creating=confirmLoss=false;
         } else failed("Check field settings.");
     }
     ImGui::EndDisabled();
     ImGui::SameLine();
-    if(ImGui::Button("Cancel")) { message.clear(); ImGui::CloseCurrentPopup(); }
-    ImGui::EndPopup();
+    if(ImGui::Button(create ? "Cancel" : "Revert")) {
+        draft=active;
+        message.clear();
+        creating=confirmLoss=false;
+    }
 }
 
 void FieldPanel::brushControls(const Desc& d,const EditorCamera& camera) {
     auto& view=overlay();
     ImGui::PushItemWidth(-84);
     if(combo("Target",brush.mode,"Surface\0Free volume\0Cross-section\0")) {
-        view.section=brush.mode==Mode::Section;
-        if(view.section) {
-            SectionGizmo::recenter(camera,!explicitAxis);
-        }
+        if(brush.mode==Mode::Section && !view.section) toggleSection(camera);
+    }
+    if(brush.mode==Mode::Section && !view.section) {
+        ImGui::TextWrapped("Enable Cross Section to paint at the cut.");
+        if(ImGui::Button("Enable Cross Section")) toggleSection(camera);
     }
     if(brush.mode!=Mode::Surface) {
         ImGui::Checkbox("Show 3D brush extent",&sphere);
@@ -193,19 +202,10 @@ void FieldPanel::brushControls(const Desc& d,const EditorCamera& camera) {
 
 void FieldPanel::sectionControls(const Desc& d,const EditorCamera& camera) {
     auto& view=overlay();
-    if(ImGui::Checkbox("Cross-section",&view.section)) {
-        if(view.section) {
-            SectionGizmo::recenter(camera,!explicitAxis);
-        }
-        brush.mode=view.section ? Mode::Section : Mode::Surface;
-    }
-    sectionReplay().widget(SectionReplay::Toggle);
+    bool section=view.section;
+    if(ImGui::Checkbox("Cross Section",&section)) toggleSection(camera);
     ImGui::SetItemTooltip("Place a section in front of the camera. Drag its cyan handle in the viewport.");
-    if(!view.section) {
-        if(brush.mode==Mode::Section) brush.mode=Mode::Surface;
-        return;
-    }
-    brush.mode=Mode::Section;
+    if(!view.section) return;
     ImGui::PushItemWidth(-80);
     int axis=view.axis;
     if(ImGui::Combo("Axis",&axis,"X\0Y\0Z\0")) {
@@ -254,23 +254,17 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
     auto& data=library();
     auto& view=overlay();
     auto rows=data.list();
-    if(!rows.empty() && !data.get(view.selected).id) select(rows.front().id);
     const auto active=data.get(view.selected);
-    auto edit=[&](Desc d) {
-        draft=std::move(d);
-        confirmLoss=false;
-        message.clear();
-        ImGui::OpenPopup("Field properties");
-    };
+    auto inspect=[&] { viewport.workspace.inspect(DetailsKind::Field); };
     if(ImGui::Button("+ New")) {
         Desc d;
         d.name="Field "+std::to_string(rows.size()+1);
-        edit(d);
+        draft=d;
+        creating=true;
+        confirmLoss=false;
+        message.clear();
+        inspect();
     }
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!active.id || active.locked);
-    if(ImGui::Button("Properties")) edit(active);
-    ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::BeginDisabled(!active.id);
     if(ImGui::Button("Duplicate")) {
@@ -279,6 +273,7 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
             name=active.name+" copy "+std::to_string(n);
         if(const auto id=data.duplicate(active.id,name)) {
             select(id);
+            inspect();
             scene.markDirty();
         } else failed("Unable to duplicate.");
     }
@@ -287,7 +282,6 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
     ImGui::BeginDisabled(!active.id || active.locked);
     if(ImGui::Button("Delete")) ImGui::OpenPopup("Delete field?");
     ImGui::EndDisabled();
-    properties(scene,active);
     if(ImGui::BeginPopupModal("Delete field?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::Text("Delete %s and its authored pages?",active.name.c_str());
         ImGui::TextDisabled("Stroke undo cannot recover a deleted field.");
@@ -316,7 +310,19 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
                 ImGui::SameLine();
                 ImGui::AlignTextToFramePadding();
                 const float width=std::max(20.f,ImGui::GetContentRegionAvail().x-75);
-                if(ImGui::Selectable(d.name.c_str(),d.id==view.selected,0,{width,0})) select(d.id);
+                if(ImGui::Selectable(d.name.c_str(),d.id==view.selected,0,{width,0})) {
+                    if(d.id!=view.selected) select(d.id);
+                    inspect();
+                }
+                if(ImGui::BeginPopupContextItem("options")) {
+                    if(ImGui::MenuItem("Show Details")) { select(d.id); inspect(); }
+                    if(ImGui::MenuItem("Paint",nullptr,false,d.visible && !d.locked)) {
+                        select(d.id);
+                        viewport.workspace.brushes(true,!viewport.isFieldMode());
+                        activate(viewport,brush.op);
+                    }
+                    ImGui::EndPopup();
+                }
                 ImGui::SetItemTooltip("%s\n%s   %s   L%u\n%s",d.name.c_str(),roles[int(d.role)],
                                       formats[int(d.format)],d.lod,d.description.c_str());
                 ImGui::SameLine();
@@ -331,45 +337,13 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
         ImGui::EndChild();
     }
     const auto d=data.get(view.selected);
-    if(!d.id) sectionControls(d,camera);
     if(d.id) {
-        const auto stats=data.stats(d.id);
-        const auto gpu=residency(d.id);
-        ImGui::TextDisabled("%s    %s    L%u    %.4g m",roles[int(d.role)],formats[int(d.format)],d.lod,d.pitch());
-        ImGui::SetItemTooltip("ID %llu\n%s",static_cast<unsigned long long>(d.id),d.description.c_str());
         ImGui::PushItemWidth(-80);
         combo("Display",view.display,"Off\0Grayscale (R)\0RGB\0Red\0Green\0Blue\0Alpha\0");
         ImGui::SliderFloat("Opacity",&view.opacity,0,1,"%.2f",clampInput);
-        ImGui::Checkbox("Isolate",&view.isolate);
-        ImGui::SameLine();
         ImGui::PopItemWidth();
-        sectionControls(d,camera);
-        ImGui::Separator();
-        const bool armed=viewport.isFieldMode() && !placing;
-        if(armed) ImGui::PushStyleColor(ImGuiCol_Button,IM_COL32(19,113,112,255));
-        ImGui::BeginDisabled(!armed && (d.locked || !d.visible));
-        if(ImGui::Button(armed ? "Stop painting" : "Paint field")) {
-            placing=false;
-            viewport.setFieldMode(!armed);
-            if(!armed && view.display==Display::Off) view.display=color(d.role) ? Display::RGB : Display::Gray;
-        }
-        ImGui::EndDisabled();
-        sectionReplay().widget(SectionReplay::Paint);
-        if(armed) ImGui::PopStyleColor();
-        ImGui::SameLine();
-        if(ImGui::Button("Undo")) history(scene,false);
-        ImGui::SameLine();
-        if(ImGui::Button("Redo")) history(scene,true);
-        ImGui::BeginDisabled(d.locked || !d.visible);
-        brushControls(d,camera);
-        ImGui::EndDisabled();
-        ImGui::SeparatorText("Residency");
-        ImGui::Text("GPU  %u / %u pages    %u pending",gpu.resident,d.gpuPages,gpu.pending);
-        ImGui::ProgressBar(std::min(1.f,float(gpu.resident)/d.gpuPages),{-1,4},"");
-        ImGui::TextDisabled("GPU %.2f   RAM %.2f   Disk %.2f MiB",gpu.gpuBytes/1048576.,stats.ramBytes/1048576.,stats.diskBytes/1048576.);
-        ImGui::SetItemTooltip("%u pages, %u constant\n%llu uploads, %llu GPU evictions, %llu RAM evictions",
-            stats.pages,stats.constants,static_cast<unsigned long long>(gpu.uploads),
-            static_cast<unsigned long long>(gpu.evictions),static_cast<unsigned long long>(stats.evictions));
+        ImGui::Checkbox("Field Solo",&view.isolate);
+        ImGui::SetItemTooltip("Show only the selected field. Off composites visible fields with the selected field last. Terrain clipping is unchanged.");
     }
     if(ImGui::CollapsingHeader("Mountain demonstration",rows.empty() || placing ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
         ImGui::TextWrapped("Add hand-painted rock layers under a surface hit or at the Mountain sample site.");
@@ -437,13 +411,26 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
     auto& p=painter();
     auto& view=overlay();
     const auto d=library().get(view.selected);
-    if(keys.consume(A::Cancel) || (!placing && (!d.id || d.locked || !d.visible || !brush.mask))) {
+    if(keys.consume(A::Cancel)) {
         cancel();
         viewport.setFieldMode(false);
         return;
     }
+    if(!busy()) {
+        for(int i=0;i<6;++i)
+            if(keys.consume(A(int(A::SelectBrush1)+i))) {
+                brush.op=Op(i);
+                viewport.workspace.brushes(true,false);
+            }
+    }
     if(keys.consume(A::Undo)) {history(scene,false); return;}
     if(keys.consume(A::Redo)) {history(scene,true); return;}
+    if(!placing && (!d.id || d.locked || !d.visible || !(brush.mask & ((1u<<channels(d.role))-1)) ||
+       (brush.mode==Mode::Section && !view.section))) {
+        cancel();
+        keys.consume(A::Stroke); keys.consume(A::Invert); keys.consume(A::TemporarySmooth);
+        return;
+    }
     if(!busy() && !placing) {
         const float step=keys.value(A::IncreaseRadius)-keys.value(A::DecreaseRadius)+keys.value(A::WheelRadius);
         brush.radius=std::clamp(brush.radius*std::pow(1.12f,step),d.pitch()*.5f,d.pitch()*24);
@@ -454,6 +441,7 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
     const bool press=keys.consume(A::Stroke) || keys.consume(A::Invert) || keys.consume(A::TemporarySmooth);
     if(press && !placing) {
         Brush captured=brush;
+        captured.mask&=(1u<<channels(d.role))-1;
         if(keys.active(A::TemporarySmooth)) captured.op=Op::Smooth;
         else if(keys.active(A::Invert))
             captured.op=brush.op==Op::Add ? Op::Subtract : brush.op==Op::Subtract ? Op::Add : Op::Erase;
@@ -574,43 +562,149 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
     }
 }
 
+void FieldPanel::toggleSection(const EditorCamera& camera) {
+    auto& view=overlay();
+    view.section=!view.section;
+    if(view.section) SectionGizmo::recenter(camera,!explicitAxis);
+}
+
+void FieldPanel::activate(ViewportPanel& viewport,Op op) {
+    placing=false;
+    brush.op=op;
+    if(sectionReplay().enabled() && overlay().section) brush.mode=Mode::Section;
+    viewport.setFieldMode(true);
+    auto& view=overlay();
+    const auto d=library().get(view.selected);
+    if(d.id && view.display==Display::Off) view.display=color(d.role) ? Display::RGB : Display::Gray;
+    if(d.id && (brush.mask & ((1u<<channels(d.role))-1))==0) brush.mask=1;
+    viewport.workspace.inspect(DetailsKind::Field);
+    if(viewport.workspace.showFields) viewport.workspace.revealFields=true;
+}
+
+void FieldPanel::drawDetails(EditorScene& scene,ViewportPanel& viewport,bool blocked) {
+    if(viewport.workspace.details!=DetailsKind::Field || !viewport.showDetails) return;
+    if(ImGui::Begin("Details",&viewport.showDetails,ImGuiWindowFlags_NoFocusOnAppearing)) {
+        auto& data=library();
+        auto d=data.get(overlay().selected);
+        if(d.id && draft.id==d.id) {
+            draft.visible=d.visible;
+            draft.locked=d.locked;
+        }
+        if(d.id || creating) {
+            ImGui::SeparatorText(creating ? "New voxel field" : "Voxel field");
+            if(!creating && d.locked) ImGui::TextDisabled("Unlock in Voxel Fields to edit.");
+            ImGui::BeginDisabled(blocked || (!creating && d.locked));
+            properties(scene,d);
+            ImGui::EndDisabled();
+        } else ImGui::TextWrapped("Select a field or choose + New in Voxel Fields.");
+        if(!creating && d.id) {
+            const auto stats=data.stats(d.id);
+            const auto gpu=residency(d.id);
+            ImGui::TextWrapped("%s",color(d.role) ? "Linear RGB + coverage" :
+                channels(d.role)==1 ? "R weight" : channels(d.role)==2 ? "R, G weights" : "Independent RGBA weights");
+        ImGui::SeparatorText("Residency");
+        ImGui::Text("GPU  %u / %u pages    %u pending",gpu.resident,d.gpuPages,gpu.pending);
+        ImGui::ProgressBar(std::min(1.f,float(gpu.resident)/d.gpuPages),{-1,4},"");
+        ImGui::TextDisabled("GPU %.2f   RAM %.2f   Disk %.2f MiB",gpu.gpuBytes/1048576.,stats.ramBytes/1048576.,stats.diskBytes/1048576.);
+        ImGui::SetItemTooltip("%u pages, %u constant\n%llu uploads, %llu GPU evictions, %llu RAM evictions",
+            stats.pages,stats.constants,static_cast<unsigned long long>(gpu.uploads),
+            static_cast<unsigned long long>(gpu.evictions),static_cast<unsigned long long>(stats.evictions));
+    }
+    }
+    ImGui::End();
+}
+
+void FieldPanel::drawBrushes(EditorScene& scene,ViewportPanel& v,const EditorCamera& camera,bool blocked) {
+    if(!v.workspace.showPaint) return;
+    if(ImGui::Begin("Paint Brushes",&v.workspace.showPaint,ImGuiWindowFlags_NoFocusOnAppearing)) {
+        const auto d=library().get(overlay().selected);
+        ImGui::TextWrapped("%s",d.id ? d.name.c_str() : "Select or create a field in Voxel Fields.");
+        if(d.locked || !d.visible) ImGui::TextWrapped("Show and unlock the selected field to paint.");
+        ImGui::BeginDisabled(blocked);
+        if(!v.isFieldMode() && ImGui::Button("Activate paint")) activate(v,brush.op);
+        if(v.isFieldMode()) {
+            if(ImGui::Button("Undo")) history(scene,false);
+            ImGui::SameLine();
+            if(ImGui::Button("Redo")) history(scene,true);
+        }
+        ImGui::SeparatorText("Preset");
+        const char* names[]={"Detail","Standard","Broad"};
+        for(int i=0;i<3;++i) {
+            if(i) ImGui::SameLine();
+            if(ImGui::RadioButton(names[i],preset==i)) {
+                preset=i;
+                brush=presets[i];
+            }
+        }
+        if(ImGui::Button("Save preset")) presets[preset]=brush;
+        ImGui::SeparatorText("Stroke");
+        brushControls(d,camera);
+        if(!message.empty()) ImGui::TextWrapped("%s",message.c_str());
+        ImGui::EndDisabled();
+    }
+    ImGui::End();
+}
+
 void FieldPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& viewport,EditorShortcuts& keys,
                       const TerrainPanel::Factory& factory,bool terrainBusy) {
+    auto& w=viewport.workspace;
     if(!initialized) {
         const auto* show=std::getenv("ISOLITH_FIELDS_PANEL");
-        if(show && *show=='1') viewport.showFields=true;
+        if(show && *show=='1') w.showFields=w.revealFields=true;
+        presets[0].radius=.25f;
+        presets[0].falloff=.25f;
+        presets[2].radius=4.f;
+        presets[2].falloff=.85f;
         initialized=true;
     }
-    const bool blocked=scene.fileBusy() || terrainBusy;
-    if(viewport.showFields) {
-        const auto* main=ImGui::GetMainViewport();
-        if(!opened) {
-            ImGui::SetNextWindowFocus();
-            ImGui::SetNextWindowSize({362,std::min(688.f,main->WorkSize.y-76)},ImGuiCond_FirstUseEver);
-            ImGui::SetNextWindowPos({main->WorkPos.x+std::max(14.f,main->WorkSize.x-382.f),main->WorkPos.y+62},ImGuiCond_FirstUseEver);
+    auto current=editsOf(scene.registry());
+    if(document.lock()!=current) {
+        cancel();
+        document=current;
+        draft={};
+        creating=confirmLoss=false;
+        message.clear();
+        auto& view=overlay();
+        if(!view.selected) {
+            for(const auto& row:library().list()) if(row.visible && !row.locked) {
+                view.selected=row.id;
+                break;
+            }
         }
-        ImGui::SetNextWindowSizeConstraints({300,190},{FLT_MAX,FLT_MAX});
-        ImGui::PushStyleColor(ImGuiCol_TabSelectedOverline,accent);
-        ImGui::PushStyleColor(ImGuiCol_CheckMark,accent);
-        ImGui::PushStyleColor(ImGuiCol_SliderGrab,accent);
-        ImGui::PushStyleColor(ImGuiCol_PlotHistogram,accent);
-        if(ImGui::Begin("Voxel Masks",&viewport.showFields)) {
-            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{5,3});
-            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{5,5});
-            ImGui::BeginDisabled(blocked || busy() || viewport.sectionGizmo.dragging());
+        if(view.selected && w.details==DetailsKind::Object && !scene.hasSelection()) {
+            w.inspect(DetailsKind::Field);
+            w.revealFields=w.showFields;
+        }
+    }
+    const bool blocked=scene.fileBusy() || terrainBusy;
+    const bool captured=blocked || busy() || viewport.sectionGizmo.dragging() || viewport.boxGizmo.dragging();
+    ImGui::PushStyleColor(ImGuiCol_TabSelectedOverline,accent);
+    ImGui::PushStyleColor(ImGuiCol_CheckMark,accent);
+    ImGui::PushStyleColor(ImGuiCol_SliderGrab,accent);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{5,3});
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{5,5});
+    if(w.showFields) {
+        if(ImGui::Begin("Voxel Fields",&w.showFields,ImGuiWindowFlags_NoFocusOnAppearing)) {
+            ImGui::BeginDisabled(captured);
             controls(scene,viewport,camera);
             ImGui::EndDisabled();
-            ImGui::PopStyleVar(2);
         }
         ImGui::End();
-        ImGui::PopStyleColor(4);
     }
-    if(opened && !viewport.showFields) {
-        if(viewport.isFieldMode()) viewport.setFieldMode(false);
-        overlay().display=Display::Off;
-        overlay().section=false;
+    drawDetails(scene,viewport,captured);
+    drawBrushes(scene,viewport,camera,captured);
+    if(w.showInspection) {
+        if(ImGui::Begin("Inspection",&w.showInspection,ImGuiWindowFlags_NoFocusOnAppearing)) {
+            ImGui::BeginDisabled(captured);
+            sectionControls(library().get(overlay().selected),camera);
+            ImGui::Separator();
+            viewport.boxGizmo.controls(camera);
+            ImGui::EndDisabled();
+        }
+        ImGui::End();
     }
-    opened=viewport.showFields;
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(3);
     if(!viewport.isFieldMode() || blocked) {
         if(busy() || placing || cursor) cancel();
         sampler={};

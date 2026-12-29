@@ -81,6 +81,7 @@ public:
     int orders[2] = {0, 1};
 
     void draw(const EditorShortcuts& keys);
+    bool quickTools(const EditorShortcuts&,bool active);
     void handleCommands(EditorShortcuts& keys);
     std::string toolId() const;
     const char* normalModeName() const;

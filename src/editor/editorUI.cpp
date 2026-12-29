@@ -1,4 +1,5 @@
 ﻿#include "editor/editorUI.h"
+#include "editor/terrainPanel.h"
 #include "editor/input/graphicsPreference.h"
 #include "rhi/device/graphicsDevice.h"
 
@@ -97,6 +98,7 @@ namespace editor {
 
         if (kProceduralEditor) {
             grid.enabled = false;
+            showGeometryCache = showStatistics = false;
             showContentBrowser = false;
             showConsole = false;
             showWorldSettings = false;
@@ -243,7 +245,21 @@ namespace editor {
         ImGuizmo::BeginFrame();
 #endif
 
+        auto& w=viewportPanel.workspace;
         drawDockHost();
+        Workspace::reveal("Sculpt Brushes",w.revealSculpt);
+        Workspace::reveal("Paint Brushes",w.revealPaint);
+        Workspace::reveal("Inspection",w.revealInspection);
+        Workspace::reveal("Voxel Fields",w.revealFields);
+        Workspace::reveal("Sculpt Layers",w.revealLayers);
+        if(w.revealDetails) {
+            showDetails=true;
+            Workspace::reveal("Details",w.revealDetails);
+        }
+        if(w.focusViewport) {
+            ImGui::SetWindowFocus("Viewport");
+            w.focusViewport=false;
+        }
 
 #ifdef ENGINE_EDITOR
         viewportPanel.setManipulationEnabled(currentMode == EditorMode::Edit);
@@ -273,8 +289,11 @@ namespace editor {
 
         drawVoxelizeConfirm();
 
-        if (showOutliner)         sceneHierarchy.drawOutliner(&showOutliner);
-        if (showDetails)          sceneHierarchy.drawInspector(&showDetails);
+        const auto before=scene ? scene->selection() : entt::null;
+        if (showOutliner) sceneHierarchy.drawOutliner(&showOutliner);
+        if(scene && (scene->selection()!=before ||
+           (sceneHierarchy.isOutlinerFocused() && ImGui::IsMouseClicked(0)))) w.details=DetailsKind::Object;
+        if(showDetails && w.details==DetailsKind::Object) sceneHierarchy.drawInspector(&showDetails);
         if (sceneHierarchy.splines.active()) {
             viewportPanel.setSculptMode(false);
             viewportPanel.setPickMode(false);
@@ -439,6 +458,7 @@ namespace editor {
             const auto point=ImGui::GetIO().MousePos, origin=viewportPanel.imageOrigin();
             const auto size=viewportPanel.imageExtent();
             const float x=std::floor(point.x-origin.x)+.5f,y=std::floor(point.y-origin.y)+.5f;
+            viewportPanel.workspace.details=DetailsKind::Object;
             sceneHierarchy.selectAt(2*x/size.x-1,1-2*y/size.y,toggle,cycle);
         }
         if (keyboard.consume(EditorAction::Pick)) viewportPanel.pickAtPointer();
@@ -524,6 +544,15 @@ namespace editor {
         const ImGuiID bottom = ImGui::DockBuilderSplitNode(centre, ImGuiDir_Down,
                                                            kProceduralEditor ? 0.24f : 0.28f, nullptr, &centre);
 
+        if(kProceduralEditor) {
+            const ImGuiID left=ImGui::DockBuilderSplitNode(centre,ImGuiDir_Left,
+                std::clamp(298.f/(size.x*.72f),.22f,.34f),nullptr,&centre);
+            ImGui::DockBuilderDockWindow("Sculpt Brushes",left);
+            ImGui::DockBuilderDockWindow("Paint Brushes",left);
+            ImGui::DockBuilderDockWindow("Inspection",left);
+            ImGui::DockBuilderDockWindow("Sculpt Layers",rightTop);
+            ImGui::DockBuilderDockWindow("Voxel Fields",rightTop);
+        }
         ImGui::DockBuilderDockWindow("Viewport", centre);
         ImGui::DockBuilderDockWindow("World Outliner", rightTop);
         ImGui::DockBuilderDockWindow("Viewport Settings", rightTop);
@@ -580,7 +609,13 @@ namespace editor {
         if (ImGui::BeginMenu("Window")) {
             ImGui::MenuItem("World Outliner",    nullptr, &showOutliner);
 #ifdef VOXEL_DX12_ONLY
-            ImGui::MenuItem("Voxel Masks", nullptr, &viewportPanel.showFields);
+            auto& w=viewportPanel.workspace;
+            ImGui::MenuItem("Sculpt Layers", nullptr, &w.showLayers);
+            ImGui::MenuItem("Voxel Fields", nullptr, &w.showFields);
+            ImGui::MenuItem("Sculpt Brushes", nullptr, &w.showSculpt);
+            ImGui::MenuItem("Paint Brushes", nullptr, &w.showPaint);
+            ImGui::MenuItem("Inspection", nullptr, &w.showInspection);
+            ImGui::MenuItem("Toolbar labels", nullptr, &w.captions);
 #endif
             ImGui::MenuItem("Details",           nullptr, &showDetails);
             if (!kProceduralEditor) ImGui::MenuItem("Content Browser", nullptr, &showContentBrowser);
@@ -606,7 +641,15 @@ namespace editor {
             ImGui::Separator();
             ImGui::MenuItem("ImGui Demo", nullptr, &showDemoWindow);
             ImGui::Separator();
-            if (ImGui::MenuItem("Reset Layout")) layoutResetRequested = true;
+            if (ImGui::MenuItem("Reset Layout")) {
+                layoutResetRequested=true;
+                showOutliner=showDetails=true;
+                if(kProceduralEditor) {
+                    viewportPanel.workspace={};
+                    showGeometryCache=showStatistics=showProfiler=showMaterials=showLighting=showConsole=false;
+                    showViewportSettings=showCameraPanel=showWorldSettings=false;
+                }
+            }
             ImGui::EndMenu();
         }
 
@@ -640,13 +683,15 @@ namespace editor {
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 4.0f));
         ImGui::PushStyleColor(ImGuiCol_ChildBg, kShadow);
 
-        const float height = ImGui::GetFrameHeight() + 8.0f;
+        const float height = 44.f;
         const bool visible = ImGui::BeginChild("##Toolbar", ImVec2(0.0f, height),
                                                ImGuiChildFlags_None,
-                                               ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+                                               ImGuiWindowFlags_HorizontalScrollbar);
         ImGui::PopStyleVar();
 
         if (visible) {
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{8,8});
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{4,4});
             if (ImGui::Button("New")) newScene();
             ImGui::SetItemTooltip("New scene    %s", keyboard.labelFor(EditorAction::NewScene));
             ImGui::SameLine();
@@ -661,8 +706,33 @@ namespace editor {
             ImGui::SameLine();
 
 #ifdef VOXEL_DX12_ONLY
-            ImGui::TextUnformatted("DX12 Compute   /   Procedural CSG");
+            const bool available=terrain && camera && currentMode==EditorMode::Edit &&
+                !terrain->busy() && !(scene && scene->fileBusy()) && !keyboard.modalActive() &&
+                !viewportPanel.sectionGizmo.dragging() && !viewportPanel.boxGizmo.dragging();
+            ImGui::BeginDisabled(!available);
+            auto manipulator=[&](const char* title,int operation,EditorAction key) {
+                bool on=!viewportPanel.isSculptMode() && !viewportPanel.isPickMode() &&
+                    !sceneHierarchy.splines.active() && viewportPanel.operation()==operation;
+                if(on) ImGui::PushStyleColor(ImGuiCol_Button,kAccentDim);
+                if(ImGui::Button(title)) {
+                    sceneHierarchy.splines.finish();
+                    viewportPanel.setSculptMode(false);
+                    viewportPanel.setPickMode(false);
+                    viewportPanel.setOperation(operation);
+                    viewportPanel.workspace.focusViewport=true;
+                }
+                if(on) ImGui::PopStyleColor();
+                ImGui::SetItemTooltip("%s    %s",title,keyboard.labelFor(key));
+            };
+            manipulator("Move",kGizmoTranslate,EditorAction::GizmoTranslate);
+            ImGui::SameLine();
+            manipulator("Rotate",kGizmoRotate,EditorAction::GizmoRotate);
+            ImGui::SameLine();
+            manipulator("Scale",kGizmoScale,EditorAction::GizmoScale);
+            if(terrain && camera) terrain->toolbar(*camera,viewportPanel,keyboard);
+            ImGui::EndDisabled();
 #endif
+            ImGui::PopStyleVar(2);
             if (scene && scene->fileBusy()) {
                 ImGui::SameLine();
                 ImGui::TextDisabled("Working on scene file...");

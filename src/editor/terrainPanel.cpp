@@ -14,6 +14,7 @@
 #ifdef VOXEL_DX12_ONLY
 #include "scene/maskBinding.h"
 #include "editor/panels/fieldPanel.h"
+#include "editor/input/sectionReplay.h"
 #endif
 #include "core/logger.h"
 #include <imgui_internal.h>
@@ -403,7 +404,7 @@ struct TerrainPanel::Impl {
     bool gridReady=false;
     TerrainImport options;
     char path[1024]{};
-    bool replace=false, focusImport=false, importTab=false;
+    bool replace=false, focusImport=false, importTab=false, focusBrush=false;
     std::shared_ptr<Drag> drag;
     Result preview;
     std::string status;
@@ -860,51 +861,11 @@ struct TerrainPanel::Impl {
         }
     }
 
-    void draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& viewport,const Factory& factory,EditorShortcuts& keys) {
-        auto current=editsOf(scene.registry());
-        poll(scene,current);
-        viewport.setSculptAvailable(bool(current));
-#ifdef VOXEL_DX12_ONLY
-        fields.draw(scene,camera,viewport,keys,[&](bool live){
-            return cached(factory(live),current,SampleScope::Visible,true);
-        },busy());
-        if(viewport.isFieldMode()) {
-            TerrainHit hit{};
-            TerrainDab shape;
-            if(fields.preview(hit,shape)) footprint(hit,shape,true,camera,viewport,fields.spherePreview(),true);
-        }
-#endif
-        if(!current || scene.fileBusy() || !viewport.isSculptMode() || viewport.isFieldMode()) {
-            abortAdjustment(keys);
-            gridReady=false;
-            if(!writing || recording) cancel();
-            active=false;
-            sampler={};
-            resolved=false;
-            return;
-        }
-        if(drag && (source.lock()!=current || edit!=scene.editVersion())) cancel();
-        if(!drag && (source.lock()!=current || edit!=scene.editVersion() || generation!=current->contentGeneration())) {
-            abortAdjustment(keys);
-            // Never up-label a result from a previous snapshot while its
-            // private query is still draining.
-            if(task.valid() && !writing) { cancel(); sampler={}; resolved=false; return; }
-            if(!writing) cancel();
-            resolved=false;
-            sampler={};
-            source=current;
-            edit=scene.editVersion();
-            generation=current->contentGeneration();
-        }
-        gridReady=bindEditGrid(current,core::SceneSerializer::voxelSettingsOf(scene.registry()));
-        commands(keys,viewport);
-
-        bool show=true;
-        if(auto* details=ImGui::FindWindowByName("Details");details && details->DockId)
-            ImGui::SetNextWindowDockID(details->DockId,ImGuiCond_FirstUseEver);
-        const bool returnToViewport=!active && !focusImport && viewport.state().isVisible();
-        if(!active) ImGui::SetNextWindowFocus();
-        active=true;
+    void settings(EditorScene& scene,ViewportPanel& viewport,const Factory& factory,EditorShortcuts& keys,
+                  const SceneEdits& current,bool blocked) {
+        auto& w=viewport.workspace;
+        if(!w.showSculpt) return;
+        const bool armed=viewport.isSculptMode() && !viewport.isFieldMode();
         ImGui::SetNextWindowSize({352,540},ImGuiCond_FirstUseEver);
         constexpr auto accent=IM_COL32(241,113,30,255);
         ImGui::PushStyleColor(ImGuiCol_TabSelectedOverline,accent);
@@ -913,12 +874,19 @@ struct TerrainPanel::Impl {
         ImGui::PushStyleColor(ImGuiCol_SliderGrab,accent);
         ImGui::PushStyleColor(ImGuiCol_SliderGrabActive,IM_COL32(255,156,80,255));
         ImGui::PushStyleColor(ImGuiCol_PlotHistogram,accent);
-        if(ImGui::Begin("Sculpt",&show)) {
+        if(ImGui::Begin("Sculpt Brushes",&w.showSculpt,ImGuiWindowFlags_NoFocusOnAppearing)) {
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{5,3});
             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{4,4});
             // Reserve a single stable status row. A hover ray completing must
             // never move the controls out from under a pointer on its way in.
-            if(busy()) {
+            if(!armed) {
+                ImGui::BeginDisabled(blocked);
+                if(ImGui::Button("Activate sculpt")) {
+                    viewport.setSculptMode(true);
+                    w.brushes(false,true);
+                }
+                ImGui::EndDisabled();
+            } else if(busy()) {
                 const auto room=ImGui::GetContentRegionAvail().x-ImGui::CalcTextSize("Cancel").x-16;
                 const char* gesture=keys.active(Action::TemporarySmooth) ? "Smoothing" :
                                     keys.active(Action::Invert) ? "Inverted stroke" : "Live stroke";
@@ -942,15 +910,22 @@ struct TerrainPanel::Impl {
                 } else if(resolved) ImGui::TextUnformatted("No surface hit");
                 else ImGui::Text("Invert  %s    Smooth  %s",keys.labelFor(Action::Invert),keys.labelFor(Action::TemporarySmooth));
             }
-            ImGui::BeginDisabled(busy() || adjustment.active());
+            ImGui::BeginDisabled(blocked || busy() || adjustment.active());
             if(ImGui::BeginTabBar("Terrain")) {
-                if(ImGui::TabItemButton("Undo",ImGuiTabItemFlags_Trailing)) history=-1;
+                if(armed && ImGui::TabItemButton("Undo",ImGuiTabItemFlags_Trailing)) history=-1;
                 ImGui::SetItemTooltip("Undo terrain edit    %s",keys.labelFor(Action::Undo));
-                if(ImGui::TabItemButton("Redo",ImGuiTabItemFlags_Trailing)) history=1;
+                if(armed && ImGui::TabItemButton("Redo",ImGuiTabItemFlags_Trailing)) history=1;
                 ImGui::SetItemTooltip("Redo terrain edit    %s",keys.labelFor(Action::Redo));
-                if(ImGui::BeginTabItem("Brushes")) {
+                if(ImGui::BeginTabItem("Brushes",nullptr,focusBrush ? ImGuiTabItemFlags_SetSelected : 0)) {
+                    focusBrush=false;
                     importTab=false;
+                    const auto tool=palette.toolId();
+                    const auto voxel=palette.voxel;
                     palette.draw(keys);
+                    if(!armed && (tool!=palette.toolId() || voxel!=palette.voxel)) {
+                        viewport.setSculptMode(true);
+                        w.brushes(false,true);
+                    }
                     ImGui::EndTabItem();
                 }
                 if(ImGui::BeginTabItem("Gaea import",nullptr,focusImport ? ImGuiTabItemFlags_SetSelected : 0)) {
@@ -975,14 +950,61 @@ struct TerrainPanel::Impl {
         }
         ImGui::End();
         ImGui::PopStyleColor(6);
-        if(returnToViewport) {
-            // Keep the new dock tab visible without taking keyboard focus
-            // away from the image that opened it.
-            if(auto* panel=ImGui::FindWindowByName("Sculpt"); panel && panel->DockNode && panel->DockNode->TabBar)
-                panel->DockNode->TabBar->NextSelectedTabId=panel->TabId;
-            ImGui::SetWindowFocus("Viewport");
+    }
+
+    void draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& viewport,const Factory& factory,EditorShortcuts& keys) {
+        auto current=editsOf(scene.registry());
+        poll(scene,current);
+        viewport.setSculptAvailable(bool(current));
+#ifdef VOXEL_DX12_ONLY
+        fields.draw(scene,camera,viewport,keys,[&](bool live){
+            return cached(factory(live),current,SampleScope::Visible,true);
+        },busy());
+        if(viewport.isFieldMode()) {
+            TerrainHit hit{};
+            TerrainDab shape;
+            if(fields.preview(hit,shape)) footprint(hit,shape,true,camera,viewport,fields.spherePreview(),true);
         }
-        if(!show) { viewport.setSculptMode(false); abortAdjustment(keys); cancel(); return; }
+#endif
+        bool blocked=scene.fileBusy() || !current;
+#ifdef VOXEL_DX12_ONLY
+        blocked |= fields.busy() || viewport.sectionGizmo.dragging() || viewport.boxGizmo.dragging();
+#endif
+        if(viewport.isSculptMode() && !viewport.isFieldMode() && !active) {
+            viewport.workspace.brushes(false,true);
+            active=true;
+        }
+        settings(scene,viewport,factory,keys,current,blocked);
+        if(!current || scene.fileBusy() || !viewport.isSculptMode() || viewport.isFieldMode()) {
+            abortAdjustment(keys);
+            gridReady=false;
+            if(!writing || recording) cancel();
+            active=false;
+            sampler={};
+            resolved=false;
+            return;
+        }
+        if(drag && (source.lock()!=current || edit!=scene.editVersion())) cancel();
+        if(!drag && (source.lock()!=current || edit!=scene.editVersion() || generation!=current->contentGeneration())) {
+            abortAdjustment(keys);
+            // Never up-label a result from a previous snapshot while its
+            // private query is still draining.
+            if(task.valid() && !writing) { cancel(); sampler={}; resolved=false; return; }
+            if(!writing) cancel();
+            resolved=false;
+            sampler={};
+            source=current;
+            edit=scene.editVersion();
+            generation=current->contentGeneration();
+        }
+        gridReady=bindEditGrid(current,core::SceneSerializer::voxelSettingsOf(scene.registry()));
+        const auto before=palette.toolId();
+        commands(keys,viewport);
+        if(before!=palette.toolId()) {
+            viewport.workspace.brushes(false,false);
+            focusBrush=true;
+        }
+
         if(writing && !recording) return;
         if(history) {
             if(!task.valid() && !busy()) {
@@ -1023,6 +1045,112 @@ struct TerrainPanel::Impl {
         }
     }
 };
+#ifdef VOXEL_DX12_ONLY
+// Compact icons share the palette's contour and accent colours.
+static bool actionIcon(const char* label, int symbol, bool on, ImU32 accent, const char* hint) {
+    ImGui::PushID(label);
+    if(on) ImGui::PushStyleColor(ImGuiCol_Button,IM_COL32(49,62,72,255));
+    bool click=ImGui::Button("##action",{34,32});
+    if(on) ImGui::PopStyleColor();
+    auto* pen=ImGui::GetWindowDrawList();
+    const auto a=ImGui::GetItemRectMin();
+    auto pt=[a](float x,float y){return ImVec2{a.x+x+1,a.y+y};};
+    const auto ink=ImGui::GetColorU32(IM_COL32(216,225,230,255));
+    const auto cue=ImGui::GetColorU32(accent);
+    auto line=[&](int x,int y,int u,int v,ImU32 c){pen->AddLine(pt(x,y),pt(u,v),c,1.8f);};
+    if(symbol==0) {
+        pen->AddQuad(pt(6,11),pt(19,5),pt(26,11),pt(13,17),ink,1.5f);
+        line(6,11,6,22,ink); line(6,22,13,27,ink); line(13,27,26,21,ink);
+        line(13,17,13,27,ink); line(26,11,26,21,ink);
+        line(3,19,29,8,cue); line(3,21,29,10,cue);
+    } else if(symbol==1) {
+        pen->AddRect(pt(6,11),pt(21,26),ink,1,0,1.5f);
+        pen->AddRect(pt(11,6),pt(26,21),cue,1,0,1.5f);
+        for(int x:{6,21}) for(int y:{11,26}) line(x,y,x+5,y-5,ink);
+    } else if(symbol==2) {
+        pen->AddQuadFilled(pt(7,18),pt(18,7),pt(24,13),pt(13,24),ink);
+        line(18,7,21,4,cue); line(21,4,27,10,cue); line(27,10,24,13,cue);
+        pen->AddTriangleFilled(pt(6,19),pt(12,25),pt(4,27),cue);
+    } else if(symbol==3) {
+        pen->AddQuad(pt(5,19),pt(19,5),pt(27,13),pt(13,27),ink,1.8f);
+        line(10,14,18,22,cue); line(8,27,26,27,cue);
+    } else if(symbol==6) {
+        for(int y:{10,16,22})
+            pen->AddBezierCubic(pt(5,y+2),pt(13,y-8),pt(19,y+8),pt(27,y-2),y==16?cue:ink,1.8f);
+    } else if(symbol==7) {
+        pen->AddQuad(pt(5,16),pt(15,6),pt(25,16),pt(15,26),ink,1.8f);
+        line(15,6,9,3,ink);
+        pen->AddTriangleFilled(pt(7,16),pt(23,16),pt(15,24),cue);
+        pen->AddCircleFilled(pt(26,23),2.6f,cue);
+    } else {
+        pen->AddCircle(pt(16,16),10,ink,24,1.6f);
+        line(10,16,22,16,cue);
+        if(symbol==4) line(16,10,16,22,cue);
+    }
+    if(on) pen->AddRectFilled(pt(2,29),pt(30,31),cue);
+    if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("%s\n%s",label,hint);
+    ImGui::PopID();
+    return click;
+}
+
+void TerrainPanel::toolbar(EditorCamera& camera,ViewportPanel& v,EditorShortcuts& keys) {
+    auto& w=v.workspace;
+    auto& mode=core::fields::overlay();
+    auto& palette=state->palette;
+    auto& fields=state->fields;
+    constexpr auto teal=IM_COL32(89,225,207,255);
+    auto group=[&](const char* title) {
+        ImGui::SameLine(0,10);
+        ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical);
+        if(w.captions && ImGui::GetWindowWidth()>1080) {
+            ImGui::SameLine(0,8);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("%s",title);
+        }
+        ImGui::SameLine(0,6);
+    };
+    group("Inspect");
+    if(actionIcon("Cross Section",0,mode.section,teal,"Cut terrain at camera focus. Drag the cyan arrow to move the plane.")) {
+        fields.toggleSection(camera);
+        if(mode.section) w.showInspection=w.revealInspection=true;
+        w.focusViewport=true;
+    }
+    sectionReplay().widget(SectionReplay::Toggle);
+    ImGui::SameLine();
+    if(actionIcon("Isolation Box",1,mode.box.enabled,teal,"Clip to world bounds. Drag a face or edit dimensions in Inspection.")) {
+        v.boxGizmo.toggle(camera);
+        if(mode.box.enabled) w.showInspection=w.revealInspection=true;
+        w.focusViewport=true;
+    }
+    sectionReplay().widget(SectionReplay::Box);
+    group("Sculpt");
+    ImGui::BeginDisabled(!v.canSculpt());
+    const bool sculpt=v.isSculptMode() && !v.isFieldMode();
+    if(palette.quickTools(keys,sculpt)) {
+        state->abortAdjustment(keys);
+        state->importTab=false;
+        state->focusBrush=true;
+        v.setSculptMode(true);
+        w.brushes(false,!sculpt);
+    }
+    ImGui::EndDisabled();
+    group("Paint");
+    constexpr const char* labels[]={"Replace","Erase","Add weight","Subtract weight","Smooth field","Fill"};
+    for(int i=0;i<6;++i) {
+        if(i) ImGui::SameLine();
+        const auto op=core::fields::Op(i);
+        const auto hint=std::string("Paint Brushes    ")+keys.labelFor(EditorAction(int(EditorAction::SelectBrush1)+i))+
+                        " while painting";
+        if(actionIcon(labels[i],i+2,v.isFieldMode() && fields.operation()==op,teal,hint.c_str())) {
+            w.brushes(true,!v.isFieldMode());
+            fields.activate(v,op);
+        }
+        if(!i) sectionReplay().widget(SectionReplay::Paint);
+    }
+}
+#endif
+
 TerrainPanel::TerrainPanel():state(std::make_unique<Impl>()) {}
 TerrainPanel::~TerrainPanel() { shutdown(); }
 void TerrainPanel::prepareInput(EditorScene& scene,bool replay) {

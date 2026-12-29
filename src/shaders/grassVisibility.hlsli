@@ -78,6 +78,7 @@ float grassBayer16(uint lane) {
 // root. Its support along each clip coordinate is the corresponding VP
 // column length. Interval division bounds both signs of the numerator.
 uint grassDepthTest(float3 root) {
+    if (sectionSign != 0 && (root[sectionAxis]-sectionPlane)*sectionSign < -1.15) return 2;
     float4 c = mul(float4(root,1),vp);
     float4 r = 1.15*sqrt(vp[0]*vp[0]+vp[1]*vp[1]+vp[2]*vp[2]);
     float4 lo = c-r, hi = c+r;

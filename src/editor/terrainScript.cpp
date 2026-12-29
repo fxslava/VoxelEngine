@@ -227,10 +227,10 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
                 settings.strength=action.value("strength",settings.strength);
                 settings.radius=action.value("radius",1.f);
                 settings.value=action.at("value").get<vf::Value>();
-                auto path=action.value("path",std::vector<vf::Point>{});
-                if(path.empty()) path.push_back(action.at("center").get<vf::Point>());
+                auto picks=action.value("path",std::vector<vf::Point>{});
+                if(picks.empty()) picks.push_back(action.at("center").get<vf::Point>());
                 if(!brush.begin(d.id,settings)) throw std::runtime_error("Field stroke rejected");
-                for(auto& hit:path) if(!brush.move(hit)) {
+                for(auto& hit:picks) if(!brush.move(hit)) {
                     brush.end(true);
                     throw std::runtime_error("Field movement rejected");
                 }

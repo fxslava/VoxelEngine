@@ -2,6 +2,7 @@
 #include "renderer/passes/voxelMaskPass.h"
 #include "renderer/passes/grassEdits.h"
 #include "renderer/passes/grassFields.h"
+#include "core/fields.h"
 #include "renderer/passes/grassPools.h"
 #include "material/terrainMaterialView.h"
 #include <d3dcompiler.h>
@@ -24,11 +25,11 @@ class GrassPass {
         U realMask,level,hizOffset,hizPrev;
         U hizWidth,hizHeight,prevWidth,prevHeight;
         float origin[3],pitch;
-        U buckets,stride; float tolerance; U pad;
+        U buckets,stride; float tolerance; U sectionAxis;
         float radius,tint,falloff,darkness;
-        U counts[3],pad1;
+        U counts[3]; float sectionPlane;
         U vertices[3],indexed;
-        U bases[3],pad3;
+        U bases[3]; float sectionSign;
         U patchCount,bitWords; float lod0,lod1;
         float rangeM,thinStart,thinPower,thinFloor;
     };
@@ -384,6 +385,12 @@ class GrassPass {
              TerrainMaterialView terrain,VoxelMaskPass::Binding color,const Data& data,rgExecutionContext& resources,d3d12CommandList& list) {
         using namespace DirectX;
         Params p=layout;
+        const auto& section=core::fields::overlay();
+        if(section.clips()) {
+            p.sectionAxis=U(section.axis);
+            p.sectionPlane=section.plane;
+            p.sectionSign=section.clipSign();
+        }
         const auto& g=ctx.grass;
         if(!legacy) {
             p.tint=g.terrainTint;

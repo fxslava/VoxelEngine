@@ -69,7 +69,7 @@ def fly():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('out', type=Path)
-    parser.add_argument('cases', nargs='+', choices=['normal', 'normalCave', 'stationary', 'sweep',
+    parser.add_argument('cases', nargs='+', choices=['normal', 'normalCave', 'stationary', 'sweep', 'unculled',
                         'caves', 'stroke', 'fly', 'frontal', 'oblique', 'reopen'])
     args = parser.parse_args()
     runtime = Path('out/dev/src/editor').resolve()
@@ -94,7 +94,7 @@ def main():
                 pose = [-105.47, 26, 8, 0, 12]
         elif case.startswith('normal'):
             mode = ''
-        elif case in ('sweep', 'caves'):
+        elif case in ('sweep', 'caves', 'unculled'):
             script, count = sweep(caves), 175
         elif case == 'fly':
             script, count = fly(), 195
@@ -104,6 +104,7 @@ def main():
             scene = out.parent/'stroke/saved.scene'
             if not scene.is_file():
                 raise FileNotFoundError(scene)
+        os.environ['ISOLITH_SECTION_VISTA'] = '0' if case == 'unculled' else '1'
         os.environ['ISOLITH_MOUNTAIN_FIELDS'] = mode
         if not run(runtime, out, scene, count, pose, script=script, save=save, shots=True,
                    trace=True, section_input=inputs):

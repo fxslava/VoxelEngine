@@ -34,11 +34,11 @@ cbuffer Grass : register(b0) {
     uint realMask,level,hizOffset,hizPrev; // offsets in uints
     uint hizWidth,hizHeight,prevWidth,prevHeight;
     float3 maskOrigin; float maskPitch;
-    uint buckets,stride; float tolerance; uint pad0;
+    uint buckets,stride; float tolerance; uint sectionAxis;
     float patchRadius,tintStrength,tintFalloff,darkness;
-    uint3 bladeCount; uint pad1; // 24/8/3, max 30/10/3
+    uint3 bladeCount; float sectionPlane; // 24/8/3, max 30/10/3
     uint3 vertexCount; uint indexedDraw; // unique vertices per patch when indexed
-    uint3 vertexBase; uint pad3; // computed from actual per-LOD slot counts
+    uint3 vertexBase; float sectionSign; // computed from actual per-LOD slot counts
     uint patchCount,bitWords; float lod0End,lod1End;
     float rangeM,thinStart,thinPower,thinFloor;
 };

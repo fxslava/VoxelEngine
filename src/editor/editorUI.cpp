@@ -868,6 +868,8 @@ namespace editor {
         ImGui::TextDisabled("Ridge preset    %s",s.granite?"Reddish Granite":"Sandstone");
         bake |= ImGui::Combo("Distribution",&s.preset,
             "Bound fields\0Rock 07\0Ridge preset\0Talus\0Sand\0Rounded gravel\0");
+        bake |= slider("Global tiling",s.tiling,8,1);
+        ImGui::TextDisabled("One study unit = %.2f m",128.f/s.tiling);
         bake |= ImGui::SliderInt("Global octaves",&s.octaves,1,20,"%d",clamp);
         bake |= ImGui::Combo("Material resolution",&s.refinement,"Terrain grid\0Double\0Quadruple\0");
         bake |= ImGui::InputInt("Site seed",&s.seed);
@@ -894,14 +896,15 @@ namespace editor {
         changed |= slider("Preview direct AO",s.aoDirect,1);
         changed |= ImGui::Checkbox("Isolate lighting",&s.evaluation);
         if(s.evaluation) {
+            changed |= ImGui::SliderInt("Preview LOD density",&s.density,100,480,"%d",clamp);
             changed |= slider("Light azimuth",s.azimuth,180,-180);
             changed |= slider("Light elevation",s.elevation,90,-90);
             changed |= slider("Ambient",s.ambient,2);
             changed |= slider("Specular",s.specular,1);
         }
         const char* views[]={"Shaded","Albedo","Raw height","Geometric normals","Detail normals",
-            "Combined normals","Baked AO","Weights","Cell ID","Palette ID","Residency","Fallback","Clay","Material LOD"};
-        constexpr int ids[]={0,1,4,16,17,14,6,18,19,20,21,13,22,15};
+            "Combined normals","Baked AO","Weights","Cell ID","Palette ID","Residency","Fallback","Clay","Material LOD","Pitch audit RGB"};
+        constexpr int ids[]={0,1,4,16,17,14,6,18,19,20,21,13,22,15,23};
         int selected=0;
         for(int i=0;i<IM_ARRAYSIZE(ids);i++) if(s.view==ids[i]) selected=i;
         if(ImGui::Combo("View",&selected,views,IM_ARRAYSIZE(views))) {

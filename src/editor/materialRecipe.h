@@ -41,9 +41,10 @@ inline std::string variable(const char* key) {
 
 inline void validate(const wave6::Settings& s) {
     if (s.lod<5 || s.lod>7 || (s.components!=32 && s.components!=256) ||
-        s.view<0 || s.view>22 || !(s.gain>=0 && s.gain<=3))
+        s.view<0 || s.view>23 || !(s.gain>=0 && s.gain<=3))
         throw std::runtime_error("Invalid material settings");
     if(!(s.aoStrength>=0 && s.aoStrength<=3 && s.aoRadius>=.01f && s.aoRadius<=16 && s.aoDirect>=0 && s.aoDirect<=1) ||
+       !(s.tiling>=1 && s.tiling<=8) || s.density<100 || s.density>480 ||
        s.refinement<0 || s.refinement>2 || !(s.ambient>=0 && s.ambient<=2) || s.aoQuality<0 || s.aoQuality>2 || s.octaves<1 || s.octaves>20 || s.preset<0 || s.preset>5 || s.geoBatch<1 || s.geoBatch>2048 ||
        !(s.bump>=0 && s.bump<=5 && s.specular>=0 && s.specular<=1 &&
          s.elevation>=-90 && s.elevation<=90 && s.azimuth>=-180 && s.azimuth<=180))
@@ -97,6 +98,8 @@ inline void load(const std::string& scene, const nlohmann::json& embedded = null
             next.aoStrength=j.value("aoStrength",next.aoStrength);
             next.aoRadius=j.value("aoRadius",next.aoRadius);
             next.aoDirect=j.value("aoDirect",next.aoDirect);
+            next.tiling=j.value("tiling",next.tiling);
+            next.density=j.value("density",next.density);
             next.refinement=j.value("refinement",next.refinement);
             next.ambient=j.value("ambient",next.ambient);
             next.aoQuality=j.value("aoQuality",next.aoQuality);
@@ -140,6 +143,8 @@ inline void load(const std::string& scene, const nlohmann::json& embedded = null
         number("ISOLITH_GEO_PRESET",next.preset);
         if(auto v=variable("ISOLITH_GEO_BUMP"); !v.empty()) next.bump=std::stof(v);
         if(auto v=variable("ISOLITH_GEO_AZIMUTH"); !v.empty()) next.azimuth=std::stof(v);
+        number("ISOLITH_GEO_DENSITY",next.density);
+        if(auto v=variable("ISOLITH_GEO_TILING"); !v.empty()) next.tiling=std::stof(v);
         number("ISOLITH_GEO_REFINEMENT",next.refinement);
         number("ISOLITH_GEO_AO_QUALITY",next.aoQuality);
         if(auto v=variable("ISOLITH_GEO_AO"); !v.empty()) next.aoStrength=std::stof(v);
@@ -179,6 +184,7 @@ inline nlohmann::json capture(const std::string& scene) {
         {"aoStrength",s.aoStrength},
         {"aoRadius",s.aoRadius},
         {"aoDirect",s.aoDirect},
+        {"tiling",s.tiling},{"density",s.density},
         {"refinement",s.refinement},{"ambient",s.ambient},
         {"aoQuality",s.aoQuality},
         {"geology",s.geology},

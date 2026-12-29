@@ -26,7 +26,7 @@ def main():
     os.environ.update(ISOLITH_MATERIALS='1',ISOLITH_GEO_ENABLE='1',ISOLITH_GEO_EVAL='1',
         ISOLITH_GEO_FIELDS=str(a.fields.resolve()),ISOLITH_SECTION_TRACE='1',ISOLITH_GRASS_PROFILE='1',ISOLITH_GRASS_MODE='0')
     os.environ.setdefault('ISOLITH_GEO_BATCH','768')
-    views=[('lit',dict(view=0)),('weights',dict(view=18)),('coverage',dict(view=21))]
+    views=[('lit',dict(view=0)),('weights',dict(view=18)),('coverage',dict(view=21)),('pitch',dict(view=23))]
     if not a.short:
         views += [('albedo',dict(view=1)),('clay',dict(view=22)),('height',dict(view=4)),
                   ('geometry',dict(view=16)),('detail',dict(view=17)),('combined',dict(view=14)),

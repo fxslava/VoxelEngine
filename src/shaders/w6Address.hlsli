@@ -6,6 +6,10 @@ uint w6Hash(int3 brick, uint lod) {
     v^=v>>16;v*=0x7feb352du;v^=v>>15;v*=0x846ca68bu;return v^(v>>16);
 }
 float w6Level(float3 world) {
-    return clamp(log2(max(distance(cameraPos.xyz,world)/(w6Grid.w*170),1.0)),0.0,7.0);
+    float density=170.;
+#ifdef COMMON_HLSLI
+    if(geoIsolated) density=geoBump.z;
+#endif
+    return clamp(log2(max(distance(cameraPos.xyz,world)/(w6Grid.w*density),1.0)),0.0,7.0);
 }
 #endif

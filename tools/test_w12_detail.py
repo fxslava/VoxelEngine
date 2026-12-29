@@ -254,7 +254,7 @@ def contract(root):
     detail_src, light, host = [(root/"src"/name).read_text() for name in files]
     vectors = re.findall(r"int3\((-?\d+),(-?\d+),(-?\d+)\)", detail_src)
     check(np.array_equal(np.array(vectors, dtype=int), DIRECTIONS), "direction set changed")
-    for fragment in ("32./pitch", "stepSize<=4", "min(a,b)<0", "horizon.x+horizon.y",
+    for fragment in ("32./(pitch*geoBump.w)", "stepSize<=4", "min(a,b)<0", "horizon.x+horizon.y",
                      "grad*.25", "8./count", "a>=0 ? a-h", "b>=0 ? h-b"):
         check(fragment in detail_src, "check CPU model against "+fragment)
     for fragment in ("normalize(geometric-tangent)", "4./127.", "gradient-geometric*dot(geometric,gradient)"):

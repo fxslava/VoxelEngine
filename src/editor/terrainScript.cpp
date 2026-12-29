@@ -270,7 +270,9 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
     if (op=="geology") {
         auto& m=wave6::settings;
         if(!m.enabled || !m.geology) throw std::invalid_argument("Geology must be enabled");
-        m.view=std::clamp(action.value("view",m.view),0,22);
+        m.view=std::clamp(action.value("view",m.view),0,23);
+        const auto scale=std::clamp(action.value("tiling",m.tiling),1.f,8.f);
+        if(scale!=m.tiling) { m.tiling=scale; ++m.source; }
         m.normals=action.value("normals",m.normals);
         m.evaluation=action.value("evaluation",m.evaluation);
         m.ambient=std::clamp(action.value("ambient",m.ambient),0.f,2.f);

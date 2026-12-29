@@ -34,7 +34,7 @@ def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots
     for key in ('ISOLITH_SECTION_VISTA','ISOLITH_TURN_TEST','ISOLITH_COLORMAP_CAPACITY','ISOLITH_COLORMAP_SOFTWARE','ISOLITH_MATERIALS'):
         if os.getenv(key):
             env[key]=os.environ[key]
-    for key in ('VIEW','MIB','LOD','GAIN','SEED','FREEZE'):
+    for key in ('VIEW','MIB','POOL_MIB','LOD','GAIN','SEED','FREEZE'):
         name='ISOLITH_MATERIAL_'+key
         if os.getenv(name):
             env[name]=os.environ[name]

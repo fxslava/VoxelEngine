@@ -45,13 +45,13 @@ def report(folder):
         if r['lane'].startswith('GPU'):
             events.setdefault(r['scope'],{})[int(r['frame'])+1]=float(r['duration_ms'])
     repair=events['Geology gradients and AO']
-    samples=[(f,x) for f,x in sorted(repair.items()) if 60<=f<100]
+    samples=[(f,x) for f,x in sorted(repair.items()) if 63<=f<=97 and f%2==1]
     out['rebuildFrames']=samples
     if len(samples)!=18: raise RuntimeError(f'Unexpected repair windows {samples}')
     q=[1,2,0,2,1,0]*3
     for level in range(3):
         out[f'quality{level}Ms']=stats([x for i,(f,x) in enumerate(samples) if q[i]==level])
-    out['repairCount']=[r['detail_pages'] for r in rows if 60<=int(r['frame'])<100 and int(r['detail_pages'])]
+    out['repairCount']=[r['detail_pages'] for r in rows if 63<=int(r['frame'])<=97 and int(r['frame'])%2==1]
     for name in ['Material index publication','Material decode','Material feedback','Geology gradients and AO']:
         out[name]=stats([v for f,v in events[name].items() if f<42])
     for enabled in (False,True):

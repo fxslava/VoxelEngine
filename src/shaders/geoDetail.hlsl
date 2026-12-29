@@ -35,7 +35,7 @@ void Detail(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     GroupMemoryBarrierWithGroupSync();
     int3 local=int3(lane&3,(lane>>2)&3,lane>>4);
     float pitch=w6Grid.w*float(1u<<lod);
-    float scale=32./pitch;
+    float scale=32./(pitch*geoBump.w);
     float3 grad=0;
     float occ=0;
     uint count=geoQuality==2?9:3;

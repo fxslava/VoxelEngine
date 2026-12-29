@@ -119,6 +119,7 @@ float4 PSMain(VSOutput input) : SV_Target {
     float ao = emissiveAo.a;
 
     int diag=int(cine[3].x);
+    if(geoIsolated && w6View==23 && worldPos.w<=1.5) return float4(0,0,0,1);
     if(geoIsolated && worldPos.w<.5) return w6Diagnostic(float3(.07,.08,.094));
     // A diagnostic cut has no physical material. Keep it independent of the
     // cascaded shadow map, including the occluders removed from the camera.
@@ -158,6 +159,17 @@ float4 PSMain(VSOutput input) : SV_Target {
                 float3 tangent=gradient-geometric*dot(geometric,gradient);
                 N=normalize(geometric-geoBump.x*influence*tangent);
                 float occlusion=resident?pow(max(m.relief.a,.001),geoAO.x):1;
+                if(w6View==23) {
+                    if(!resident) return float4(0,0,0,1);
+                    uint width,height;
+                    Textures[ld_worldPosTexIdx].GetDimensions(width,height);
+                    float3 offset=worldPos.xyz-cameraPos.xyz;
+                    float z=max(.0001,dot(offset,cine[0].xyz));
+                    float focal=.5*height/max(.0001,length(cine[2].xyz));
+                    float px=focal*w6Grid.w*exp2(level)/z;
+                    float3 encoded=saturate(float3(level/7.,(log2(px)+4)/12.,(log2(length(offset))+4)/16.));
+                    return w6Diagnostic(pow(encoded,2.2));
+                }
                 if(w6View==16) return w6Diagnostic(.5+.5*geometric);
                 if(w6View==17) return w6Diagnostic(.5+.5*normalize(geometric-tangent));
                 if(w6View==18) return w6Diagnostic(weights.x*float3(1,.27,.12)+weights.y*float3(.15,.43,1)

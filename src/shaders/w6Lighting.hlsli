@@ -150,7 +150,7 @@ float4 w6Debug(W6Material m,float3 normal,float3 world,bool missing,float level)
     if(w6View==8) return w6Diagnostic(m.masks.www);
     if(w6View==9) return w6Diagnostic(m.light.rgb);
     if(w6View==10) return w6Diagnostic(m.light.aaa);
-    if(w6View==11) return w6Diagnostic(w6Bytes(RawBuffers[w6Table].Load(2097152+4*m.slot)).rgb);
+    if(w6View==11) return w6Diagnostic(w6Bytes(RawBuffers[w6Table].Load(RawBuffers[w6Table].Load(4)+4*m.slot)).rgb);
     if(w6View==12) {
         uint lod=uint(level);
         int3 brick=int3(floor((world-w6Grid.xyz)/(w6Grid.w*float(4u<<lod))));

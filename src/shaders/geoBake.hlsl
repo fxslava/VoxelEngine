@@ -13,7 +13,7 @@ uint geoFind(int3 key,uint mask) {
     }
     return 0;
 }
-float4 geoWeights(float3 world) {
+float4 geoFieldWeights(float3 world) {
     uint mask=Fields.Load(0),mode=Fields.Load(12);
     if(mode) return float4(mode==2,mode==3,mode==4,mode==5);
     if(!mask) return 0;
@@ -39,6 +39,9 @@ float4 geoWeights(float3 world) {
     v*=asfloat(Fields.Load4(32));
     return v/max(1.,dot(v,1.));
 }
+// The generator and its site anchors share one scaled coordinate system.
+// Sample the editable field back in world metres, never in tiled coordinates.
+float4 geoWeights(float3 site) { return geoFieldWeights(site/geoBump.w); }
 #include "geoGenerator.hlsli"
 uint geoPack(float4 v) {
     uint4 b=uint4(saturate(v)*255+.5);
@@ -53,8 +56,8 @@ void Bake(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     float pitch=grid.w*float(1u<<(k.w+4))/16.;
     int3 coord=k.xyz*4+int3(lane&3,(lane>>2)&3,lane>>4);
     float3 p=grid.xyz+float3(coord)*pitch;
-    float4 w=geoWeights(p);
-    GeoSample s=geoGenerate(p,w,meta.y,Fields.Load(8),asfloat(Fields.Load4(16)));
+    float4 w=geoFieldWeights(p);
+    GeoSample s=geoGenerate(p*geoBump.w,w,meta.y,Fields.Load(8),asfloat(Fields.Load4(16)));
     uint address=64*meta.x+lane;
     uint color=geoPack(float4(pow(saturate(s.albedo),1./2.2),0))|(s.paletteID<<24);
     RWRawBuffers[materialId].Store4(address*16,uint4(color,0xff808080,geoPack(w),s.cellID));

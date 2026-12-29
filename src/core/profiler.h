@@ -90,7 +90,7 @@ namespace core {
 
     class Profiler {
     public:
-        static constexpr uint32_t kRingFrames = 120;
+        static constexpr uint32_t kRingFrames = 384;
 
         static Profiler& get();
 

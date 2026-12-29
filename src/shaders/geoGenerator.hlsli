@@ -101,15 +101,14 @@ struct GeoPair {
     float third;
 };
 void geoConsider(inout GeoPair pair,GeoSite c) {
-    bool first=c.score<pair.a.score;
-    bool second=c.score<pair.b.score;
+    // Swap only on strict improvement so tied payloads keep scan order.
     pair.third=min(pair.third,max(pair.b.score,c.score));
-    pair.b.d=first?pair.a.d:(second?c.d:pair.b.d);
-    pair.b.key=first?pair.a.key:(second?c.key:pair.b.key);
-    pair.b.score=min(pair.b.score,max(pair.a.score,c.score));
-    pair.a.d=first?c.d:pair.a.d;
-    pair.a.key=first?c.key:pair.a.key;
-    pair.a.score=min(pair.a.score,c.score);
+    if(c.score<pair.a.score) {
+        GeoSite displaced=pair.a;
+        pair.a=c;
+        c=displaced;
+    }
+    if(c.score<pair.b.score) pair.b=c;
 }
 
 // Stratify Rock 07 sites into a dense chip lattice and an independent
@@ -123,15 +122,9 @@ void geoBlocks(inout GeoPair pair,float3 q,uint seed,bool slab) {
     float3 grid=q/stride;
     int3 origin=int3(floor(grid));
     float3 local=frac(grid)-.5;
-    [loop] for(int z=-1;z<=1;++z)
-#ifdef GEO_UNROLL_BLOCK
-    [unroll]
-#else
-    [loop]
-#endif
-    for(int y=-1;y<=1;++y)
-    [unroll] for(int x=-1;x<=1;++x) {
-        int3 offset=int3(x,y,z);
+    // One candidate per iteration, with the original x-fastest traversal.
+    [loop] for(uint j=0;j<27;++j) {
+        int3 offset=int3(j%3,(j/3)%3,j/9)-1;
         GeoSite c;
         c.key=geoKey(origin+offset,seed);
         c.d=(float3(offset)-local+(geoRandom(c.key)-.5)*(slab?.42:.24))*stride;

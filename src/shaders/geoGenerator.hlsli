@@ -145,7 +145,13 @@ void geoTrial(inout GeoPair pair,int3 origin,int3 offset,float3 local,uint seed,
     c.key=geoOffsetKey(origin,offset,seed);
     c.d=(float3(offset)-local+(geoRandom(c.key)-.5)*(slab?.42:.24))*(slab?2.5:1.);
     c.score=dot(c.d,c.d);
-    if(slab) c.score-=6.*pow(geoUnit(geoAvalanche(c.key^0x79aaf893u)),23./15.625);
+    if(slab) {
+        // Fit u^1.472 by a polynomial in sqrt(u) with fixed endpoints.
+        // Keep the original site key and slab variate.
+        float u=geoUnit(geoAvalanche(c.key^0x79aaf893u));
+        float size=u*mad(1.02030,sqrt(u),mad(-.03943,u,.01913));
+        c.score=mad(-6.,size,c.score);
+    }
     geoConsider(pair,c);
 }
 void geoBlocks(inout GeoPair pair,float3 q,uint seed,bool slab) {

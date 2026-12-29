@@ -59,7 +59,7 @@ class MaterialFrontier {
         while (slots[i] && !(entries[slots[i]-1].key==key)) i=(i+1)&mask;
         return i;
     }
-    void note(Key key,float distance,bool root,bool exact) {
+    void note(Key key,float distance,bool root,bool direct) {
         if ((entries.size()+1)*2>slots.size()) {
             slots.assign(slots.size()*2,0u);
             for (U j=0;j<entries.size();++j) slots[bucket(entries[j].key)]=j+1;
@@ -68,9 +68,9 @@ class MaterialFrontier {
         if (i) {
             auto& e=entries[i-1];
             core::virtualPages::merge(e,distance,root);
-            e.exact|=exact;
+            e.exact|=direct;
         } else {
-            entries.push_back({key,distance,root,exact});
+            entries.push_back({key,distance,root,direct});
             i=U(entries.size());
         }
     }

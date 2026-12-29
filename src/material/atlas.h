@@ -42,10 +42,11 @@ public:
         lru.splice(lru.end(),lru,links[s]);
         return {s,nodes[s].gen};
     }
-    bool ready(Key k)const {
+    U slotOf(Key k)const {
         auto i=map.find(k);
-        return i!=map.end() && nodes[i->second].ready;
+        return i!=map.end() && nodes[i->second].ready ? i->second : ~0u;
     }
+    bool ready(Key k)const { return slotOf(k)!=~0u; }
     bool touch(Key k,uint64_t epoch,bool visible) {
         auto i=map.find(k);
         if (i==map.end()) return false;
@@ -77,7 +78,7 @@ public:
         victims.resize(count);
         std::reverse(victims.begin(),victims.end());
     }
-    U invalidate(const Settings& s) {
+    U invalidate(const Settings& s, std::vector<Key>& withdrawn) {
         U count=0;
         core::virtualPages::refresh(map,[&](Key key) {
             return std::any_of(s.dirty.begin(),s.dirty.end(),[&](const auto& region) {
@@ -85,12 +86,13 @@ public:
             });
         },[&](Key key,U slot) {
             auto& n=nodes[slot];
+            if (n.ready) withdrawn.push_back(key);
             n.ready=false; n.dirty=true; ++n.gen; ++count;
             if (observe) observe("dirty",key,slot,n.gen);
         });
         return count;
     }
-    Ticket reserve(Key k,uint64_t epoch) {
+    Ticket reserve(Key k,uint64_t epoch,std::vector<Key>* removed=nullptr) {
         if (const auto i=map.find(k); i!=map.end()) {
             auto& n=nodes[i->second];
             if (!n.dirty) return {~0u,0};
@@ -112,6 +114,7 @@ public:
         }
         if(n.use) {
             if(observe) observe("evict",n.key,s,n.gen);
+            if (removed && n.ready) removed->push_back(n.key);
             map.erase(n.key); ++evictions;
         }
         n={k,n.gen+1,epoch,false}; map[k]=s;
@@ -134,6 +137,7 @@ class Atlas {
     std::vector<uint16_t> field;
     float palette[8][3]{};
     std::vector<Ticket> tickets;
+    std::vector<Key> withdrawn;
     static float noise(Key k,U seed){return float(mix(Hash{}(k)^seed)>>8)*(1.f/16777216.f);}
     void load(const Settings& s){
         side=0; field.clear();
@@ -187,9 +191,12 @@ class Atlas {
 public:
     Cache decoded;
     MaterialFrontier frontier;
+    // Previously published neighbors needing halo repair. A full reset
+    // discards all pages, so no dependent survivors need a repair.
+    std::vector<Key> removed;
     U invalidated=0;
     U invalidate(Settings& s) {
-        invalidated=s.dirty.empty() ? 0u : decoded.invalidate(s);
+        invalidated=s.dirty.empty() ? 0u : decoded.invalidate(s,withdrawn);
         s.dirty.clear();
         return invalidated;
     }
@@ -230,6 +237,8 @@ public:
     Batch plan(const std::vector<Key>& demand, Settings& s, U limit, const MaterialCamera* eye=nullptr){
         configure(s); ++epoch;
         jobs.clear();updates.clear();tickets.clear();
+        removed.swap(withdrawn);
+        withdrawn.clear();
         decoded.begin();
         if (s.geology) limit=std::min(limit,U(std::max(1,s.geoBatch)));
         std::vector<Key> need;
@@ -252,7 +261,7 @@ public:
             Job j{};j.key=k;j.seed=s.seed;j.latentLod=s.lod;j.components=stride;
             j.ox=s.ox;j.oy=s.oy;j.oz=s.oz;j.step=s.step;j.gain=s.gain;j.layer=1;
             if (s.geology) {
-                auto t=decoded.reserve(k,epoch);if(t.slot==~0u)break;
+                auto t=decoded.reserve(k,epoch,&removed);if(t.slot==~0u)break;
                 j.slot=t.slot; tickets.push_back(t);jobs.push_back(j);
                 preview[j.slot]=0;
                 continue;
@@ -262,7 +271,7 @@ public:
             for(int i=0;i<4;++i) valid&=(j.surface[i]=vectorAt(x+(i&1),0,z+(i>>1),true))!=~0u;
             for(int i=0;i<8;++i) valid&=(j.solid[i]=vectorAt(x+(i&1),y+((i>>1)&1),z+(i>>2),false))!=~0u;
             if(!valid)break;
-            auto t=decoded.reserve(k,epoch);if(t.slot==~0u)break;
+            auto t=decoded.reserve(k,epoch,&removed);if(t.slot==~0u)break;
             j.slot=t.slot; tickets.push_back(t);jobs.push_back(j);
             auto v=features.data()+stride*(j.flags?j.surface[0]:j.solid[0]);
             U rgb=0;

@@ -147,6 +147,11 @@ class MaterialFrontier {
         dst.stamp=epoch;
     }
 public:
+    size_t metadataBytes()const {
+        size_t bytes=slots.capacity()*sizeof(U)+entries.capacity()*sizeof(Request);
+        for (const auto& h:history) bytes+=h.keys.capacity()*sizeof(Key);
+        return bytes;
+    }
     void resetHistory() { for(auto& h:history) h.stamp=0; }
     U exact=0, exactHits=0, roots=0, unfunded=0, total=0;
     template<class Cache>

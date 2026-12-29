@@ -4,64 +4,132 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
-#include <list>
+#include <memory>
 #include <unordered_map>
 #include <stdexcept>
 #include <tuple>
 
 namespace wave6 {
 struct Ticket { U slot, generation; };
+// Count the actual index allocation requests, including buckets and links.
+// The owning cache cannot move while its allocator holds this counter.
+template<class T>
+struct IndexAllocator {
+    using value_type=T;
+    size_t* bytes;
+    explicit IndexAllocator(size_t* counter):bytes(counter){}
+    template<class V> IndexAllocator(const IndexAllocator<V>& other):bytes(other.bytes){}
+    T* allocate(size_t n) {
+        auto* p=std::allocator<T>{}.allocate(n);
+        *bytes+=n*sizeof(T);
+        return p;
+    }
+    void deallocate(T* p,size_t n) noexcept {
+        *bytes-=n*sizeof(T);
+        std::allocator<T>{}.deallocate(p,n);
+    }
+    template<class V> bool operator==(const IndexAllocator<V>& other)const noexcept { return bytes==other.bytes; }
+    template<class V> bool operator!=(const IndexAllocator<V>& other)const noexcept { return !(*this==other); }
+};
 class Cache {
-    struct Node { Key key; U gen=0; uint64_t use=0; bool ready=false; uint64_t visible=0; bool dirty=false; };
-    std::vector<Node> nodes;
-    std::list<U> lru;
-    std::vector<std::list<U>::iterator> links;
-    std::unordered_map<Key,U,Hash> map;
+    static constexpr U invalid=~0u, blockSize=256;
+    struct Node {
+        Key key;
+        U gen,older,newer;
+        bool ready,dirty;
+        uint64_t use,visible;
+    };
+    using Allocator=IndexAllocator<std::pair<const Key,U>>;
+    using Index=std::unordered_map<Key,U,Hash,std::equal_to<Key>,Allocator>;
+    size_t indexBytes=0;
+    Index map;
+    // Dense slot IDs grow by demand. Adding an owner never moves its
+    // neighbors, rebuilds an intrusive list, or walks the configured cap.
+    std::vector<std::unique_ptr<Node[]>> blocks;
     std::vector<U> victims;
+    const U limit;
+    U first=invalid,last=invalid,serial=0,pinned=0;
     bool ranked=false;
+    Node& node(U slot) { return blocks[slot/blockSize][slot%blockSize]; }
+    const Node& node(U slot)const { return blocks[slot/blockSize][slot%blockSize]; }
+    void unlink(U slot) {
+        const auto& n=node(slot);
+        if(n.older==invalid) first=n.newer;
+        else node(n.older).newer=n.newer;
+        if(n.newer==invalid) last=n.older;
+        else node(n.newer).older=n.older;
+    }
+    void append(U slot) {
+        auto& n=node(slot);
+        n.older=last; n.newer=invalid;
+        if(last==invalid) first=slot;
+        else node(last).newer=slot;
+        last=slot;
+    }
+    void touchLast(U slot) {
+        if(last==slot) return;
+        unlink(slot);
+        append(slot);
+    }
 public:
-    // Diagnostics observe ownership only. An allocation still needs publish().
     using Observer = void(*)(const char*, Key, U, U);
     Observer observe = nullptr;
-    explicit Cache(U capacity):nodes(capacity),links(capacity){ clear(); }
-    void clear(){
-        map.clear(); lru.clear(); ranked=false; victims.clear();
-        for(U i=0;i<nodes.size();++i) {
-            if(observe && nodes[i].use) observe("reset",nodes[i].key,i,nodes[i].gen);
-            nodes[i]={Key{},nodes[i].gen+1};
-            links[i]=lru.insert(lru.end(),i);
-        }
+    explicit Cache(U capacity):map(Allocator{&indexBytes}),limit(capacity) {
+        if(!limit) throw std::invalid_argument("Empty material cache");
     }
-    U capacity()const{return U(nodes.size());}
+    Cache(const Cache&)=delete;
+    Cache& operator=(const Cache&)=delete;
+    void clear(){
+        if(observe) for(U i=0;i<size();++i) observe("reset",node(i).key,i,node(i).gen);
+        // Keep the generation serial across resets. Clearing a short-lived
+        // scene cannot accidentally validate the previous scene's tickets.
+        map.clear();
+        blocks.clear();
+        first=last=invalid;
+        begin();
+    }
+    U capacity()const{return limit;}
     U size()const{return U(map.size());}
+    size_t metadataBytes()const {
+        return indexBytes+blocks.capacity()*sizeof(std::unique_ptr<Node[]>)
+            +blocks.size()*blockSize*sizeof(Node)+victims.capacity()*sizeof(U);
+    }
     Ticket find(Key k,uint64_t epoch) {
         auto it=map.find(k);
-        if(it==map.end())return {~0u,0};
+        if(it==map.end())return {invalid,0};
         U s=it->second;
-        nodes[s].use=epoch;
-        lru.splice(lru.end(),lru,links[s]);
-        return {s,nodes[s].gen};
+        node(s).use=epoch;
+        touchLast(s);
+        return {s,node(s).gen};
     }
     U slotOf(Key k)const {
         auto i=map.find(k);
-        return i!=map.end() && nodes[i->second].ready ? i->second : ~0u;
+        return i!=map.end() && node(i->second).ready ? i->second : ~0u;
     }
     bool ready(Key k)const { return slotOf(k)!=~0u; }
     bool touch(Key k,uint64_t epoch,bool visible) {
         auto i=map.find(k);
         if (i==map.end()) return false;
-        auto& n=nodes[i->second];
+        auto& n=node(i->second);
+        if (n.use!=epoch) ++pinned;
         n.use=epoch;
-        if (visible) n.visible=epoch;
+        if (visible) {
+            n.visible=epoch;
+            touchLast(i->second);
+        }
         return n.ready;
     }
-    U evictions=0, refreshes=0;
-    void begin() { ranked=false; victims.clear(); evictions=refreshes=0; }
+    U evictions=0, refreshes=0, pressureVisits=0;
+    void begin() { ranked=false; victims.clear(); pinned=evictions=refreshes=pressureVisits=0; }
     void pressure(uint64_t epoch,U grants) {
         ranked=true;
         const auto since=core::virtualPages::retainSince(epoch,true);
-        for (U i=0;i<capacity();++i) {
-            const auto& n=nodes[i];
+        // Walk cold owners only. Bound ranking scratch by dispatch size.
+        // Pinned dependencies and outstanding work never enter the match.
+        const auto wanted=std::min<size_t>(size()-std::min(size(),pinned),size_t(grants)+32);
+        for (U i=first;i!=invalid && victims.size()<wanted;i=node(i).newer) {
+            ++pressureVisits;
+            const auto& n=node(i);
             if (n.use!=epoch && (n.ready || n.dirty)) victims.push_back(i);
         }
         // Unpublished work is not supply. With no spare slots, prefer
@@ -71,7 +139,7 @@ public:
         };
         auto count=std::min<size_t>(grants,victims.size());
         std::partial_sort(victims.begin(),victims.begin()+count,victims.end(),[&](U i,U j){
-            const auto& a=nodes[i]; const auto& b=nodes[j];
+            const auto& a=node(i); const auto& b=node(j);
             return core::virtualPages::evictFirst(priority(a),a.visible,a.key,
                                                   priority(b),b.visible,b.key);
         });
@@ -85,16 +153,22 @@ public:
                 return overlaps(key,s,region);
             });
         },[&](Key key,U slot) {
-            auto& n=nodes[slot];
+            auto& n=node(slot);
             if (n.ready) withdrawn.push_back(key);
-            n.ready=false; n.dirty=true; ++n.gen; ++count;
+            n.ready=false; n.dirty=true; n.gen=++serial; ++count;
+            if (first!=slot) {
+                unlink(slot);
+                n.older=invalid; n.newer=first;
+                node(first).older=slot;
+                first=slot;
+            }
             if (observe) observe("dirty",key,slot,n.gen);
         });
         return count;
     }
     Ticket reserve(Key k,uint64_t epoch,std::vector<Key>* removed=nullptr) {
         if (const auto i=map.find(k); i!=map.end()) {
-            auto& n=nodes[i->second];
+            auto& n=node(i->second);
             if (!n.dirty) return {~0u,0};
             n.dirty=false; ++refreshes;
             if (observe) observe("refresh",k,i->second,n.gen);
@@ -102,31 +176,37 @@ public:
         }
         // Only the oldest unpinned slot can be reused. GPU consumers retire
         // in direct queue order, host input is copied to a fenced frame ring.
-        U s=lru.front();
-        if (ranked && size()==capacity()) {
-            if (victims.empty()) return {~0u,0};
-            s=victims.back(); victims.pop_back();
-        }
-        auto& n=nodes[s];
-        if(n.use==epoch) {
-            if(observe) observe("pinned",k,s,n.gen);
-            return {~0u,0};
-        }
-        if(n.use) {
-            if(observe) observe("evict",n.key,s,n.gen);
-            if (removed && n.ready) removed->push_back(n.key);
-            map.erase(n.key); ++evictions;
-        }
-        n={k,n.gen+1,epoch,false}; map[k]=s;
-        if(observe) observe("reserve",k,s,n.gen);
-        return find(k,epoch);
+        U slot=size();
+        if (slot==capacity()) {
+            slot=first;
+            if (ranked) {
+                if (victims.empty()) return {invalid,0};
+                slot=victims.back(); victims.pop_back();
+            }
+            const auto& old=node(slot);
+            if(old.use==epoch) {
+                if(observe) observe("pinned",k,slot,old.gen);
+                return {invalid,0};
+            }
+            if(observe) observe("evict",old.key,slot,old.gen);
+            if (removed && old.ready) removed->push_back(old.key);
+            map.erase(old.key);
+            unlink(slot);
+            ++evictions;
+        } else if (slot%blockSize==0) blocks.emplace_back(std::make_unique<Node[]>(blockSize));
+        auto& n=node(slot);
+        n={k,++serial,invalid,invalid,false,false,epoch,0};
+        map.emplace(k,slot);
+        append(slot);
+        if(observe) observe("reserve",k,slot,n.gen);
+        return {slot,n.gen};
     }
     bool publish(Ticket t) {
-        if(t.slot>=nodes.size() || nodes[t.slot].gen!=t.generation || !nodes[t.slot].use || nodes[t.slot].dirty)return false;
-        nodes[t.slot].ready=true;return true;
+        if(t.slot>=size() || node(t.slot).gen!=t.generation || !node(t.slot).use || node(t.slot).dirty)return false;
+        node(t.slot).ready=true;return true;
     }
     template<class F> void resident(F&& f)const{
-        for(auto& [key,slot]:map) if(nodes[slot].ready)f(key,slot);
+        for(auto& [key,slot]:map) if(node(slot).ready)f(key,slot);
     }
 };
 class Atlas {
@@ -204,7 +284,15 @@ public:
     std::vector<Update> updates;
     std::vector<uint16_t> features;
     std::vector<U> preview;
-    explicit Atlas(U bricks=65536,U pages=1024):surface(pages),solid(pages),decoded(bricks),preview(bricks){}
+    explicit Atlas(U bricks=65536,U pages=1024):surface(pages),solid(pages),decoded(bricks){}
+    // Dynamic CPU storage only. Excludes GPU pools, Upload/Readback rings,
+    // serialized source bytes and the separately reported latent features.
+    size_t metadataBytes()const {
+        return decoded.metadataBytes()+surface.metadataBytes()+solid.metadataBytes()
+            +frontier.metadataBytes()+preview.capacity()*sizeof(U)
+            +jobs.capacity()*sizeof(Job)+updates.capacity()*sizeof(Update)
+            +tickets.capacity()*sizeof(Ticket)+(removed.capacity()+withdrawn.capacity())*sizeof(Key);
+    }
     void observeResidency(Cache::Observer surfaceEvents, Cache::Observer solidEvents, Cache::Observer decodedEvents) {
         surface.observe=surfaceEvents;
         solid.observe=solidEvents;
@@ -264,6 +352,7 @@ public:
             if (s.geology) {
                 auto t=decoded.reserve(k,epoch,&removed);if(t.slot==~0u)break;
                 j.slot=t.slot; tickets.push_back(t);jobs.push_back(j);
+                if (j.slot>=preview.size()) preview.resize(j.slot+1);
                 preview[j.slot]=0;
                 continue;
             }
@@ -277,6 +366,7 @@ public:
             auto v=features.data()+stride*(j.flags?j.surface[0]:j.solid[0]);
             U rgb=0;
             for(U i=0;i<3;i++)rgb|=U(255*std::clamp(DirectX::PackedVector::XMConvertHalfToFloat(v[8+i]),0.f,1.f))<<(8*i);
+            if (j.slot>=preview.size()) preview.resize(j.slot+1);
             preview[j.slot]=rgb;
         }
         s.generated=U(jobs.size());s.pending=s.requested-s.hits-s.generated;s.active=decoded.size();

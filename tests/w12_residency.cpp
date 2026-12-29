@@ -1,6 +1,7 @@
 // Standalone CPU policy regression. Use /DVOXEL_DX12_ONLY /std:c++20 /EHsc,
 // include src and link src/compute/svo/virtualGeometryFrame.cpp.
 #include "material/atlas.h"
+#include "material/pageIndex.h"
 #include "compute/svo/virtualGeometryFrame.h"
 #include <iostream>
 #include <random>
@@ -122,6 +123,161 @@ void edits() {
     std::cout<<"PASS density independence, sampling halo, stale rejection, in-flight protection, regional slot reuse\n";
 }
 
+void history() {
+    auto s=makeSettings();
+    Atlas atlas(4,4);
+    MaterialCamera camera{0,0,0};
+    camera.remember=true;
+    for(int pos=0;pos<5;++pos) {
+        camera.x=float(pos*64);
+        atlas.plan({{pos,0,0,3}},s,4,&camera);
+        atlas.publish();
+    }
+    atlas.decoded.clear();
+    camera.remember=false;
+    camera.recall=true;
+    camera.x=0;
+    check(atlas.plan({},s,4,&camera).count==0,"history not bounded");
+    camera.x=64;
+    auto b=atlas.plan({},s,4,&camera);
+    check(b.count==1 && b.jobs[0].key==Key{1,0,0,3},"lost return bootstrap");
+    atlas.publish();
+    camera.direction={1,0,0};
+    atlas.plan({},s,4,&camera);
+    check(!s.requested,"reused a different view");
+    camera.direction={};
+    ++s.source;
+    atlas.plan({},s,4,&camera);
+    check(!s.requested,"reused stale source geometry");
+    std::cout<<"PASS bounded camera history, fresh jobs on return, direction and source guards\n";
+}
+
+void scaling() {
+    auto s=makeSettings();
+    s.geoBatch=2048;
+    size_t empty=0,partial=0;
+    for (U mib:{8u,64u,128u,256u,512u,1024u,2048u}) {
+        Atlas atlas(mib*1024);
+        const auto initial=atlas.metadataBytes();
+        check(initial<4096,"capacity-sized metadata at startup");
+        if (!empty) empty=initial;
+        check(initial==empty && atlas.preview.empty(),"initial memory varies by cap");
+        std::vector<Key> input;
+        for(int i=0;i<2048;++i) input.push_back({i,0,0,0});
+        atlas.plan(input,s,2048);
+        atlas.publish();
+        if (!partial) partial=atlas.metadataBytes();
+        check(partial==atlas.metadataBytes(),"metadata grew with unused slots");
+        check(atlas.decoded.slotOf(input[2047])==2047,"slot moved on growth");
+        std::cout<<"CAP MiB="<<mib<<" startup="<<initial<<" owners=2048 bytes="<<partial<<"\n";
+    }
+
+    Cache cache(131072);
+    for(U i=0;i<cache.capacity();++i)
+        check(cache.publish(cache.reserve({int(i),0,0,0},1)),"large fill");
+    cache.begin();
+    for(U i=0;i<8192;++i) check(cache.touch({int(i),0,0,0},2,true),"visible touch");
+    cache.pressure(2,64);
+    check(cache.pressureVisits<=96,"eviction scanned idle capacity");
+    for(int i=0;i<64;++i) check(cache.publish(cache.reserve({-1-i,0,0,0},2)),"victim grant");
+    for(int i=0;i<8192;++i) check(cache.slotOf({i,0,0,0})==U(i),"lost protected page");
+    std::cout<<"PASS 131072 active, 8192 pinned, 64 evictions, visits="<<cache.pressureVisits
+             <<" index and owner bytes="<<cache.metadataBytes()<<"\n";
+}
+
+void indexChurn() {
+    PageIndex index;
+    constexpr U capacity=256;
+    const auto bytes=index.init(capacity);
+    const U count=index.buckets(),mask=count-1;
+    check(count==512 && bytes==16+16*count+4*capacity,"index layout");
+    // CPU backing for the GPU table. A separate unpaged map is the oracle.
+    struct Entry {U x,y,z,tag;};
+    std::vector<Entry> gpu(count);
+    std::vector<U> preview(capacity),colors(capacity);
+    std::map<Key,U> oracle;
+    std::vector<Key> keys,removed;
+    std::vector<Job> jobs;
+    unsigned submitted=0,probes=0,maxChain=0;
+    for(int x=0;keys.size()<160;++x) {
+        Key key{x-50000,-43,x%17,x%8-4};
+        if ((Hash{}(key)&mask)==count-5) keys.push_back(key);
+    }
+    for(int x=0;x<512;++x)keys.push_back({x,-123,37,x%8-4});
+    auto find=[&](Key k) {
+        for(U j=0;j<count;++j) {
+            const auto& row=gpu[(Hash{}(k)+j)&mask];
+            ++probes;
+            if(!row.tag) return ~0u;
+            if(row.x==U(k.x) && row.y==U(k.y) && row.z==U(k.z) && (row.tag&15)==U(k.lod+4)) {
+                maxChain=std::max(maxChain,j+1);
+                return (row.tag>>4)-1;
+            }
+        }
+        throw std::runtime_error("unterminated index chain");
+    };
+    auto apply=[&](bool reset) {
+        index.update(reset,removed,jobs,preview);
+        if(reset) {
+            oracle.clear();
+            std::fill(gpu.begin(),gpu.end(),Entry{});
+        }
+        for(auto k:removed)oracle.erase(k);
+        for(auto j:jobs)oracle[j.key]=j.slot;
+        std::set<U> destinations;
+        for(auto patch:index.patches) {
+            ++submitted;
+            check(patch.bucket<count && destinations.insert(patch.bucket).second,"patch write conflict");
+            gpu[patch.bucket]={patch.x,patch.y,patch.z,patch.tag};
+            if(patch.tag) colors.at((patch.tag>>4)-1)=patch.preview;
+        }
+        const auto owners=std::count_if(gpu.begin(),gpu.end(),[](auto p){return p.tag!=0;});
+        check(size_t(owners)==oracle.size(),"stale table entry");
+        for(auto k:keys) {
+            const auto slot=find(k);
+            const auto it=oracle.find(k);
+            check(slot==(it==oracle.end()?~0u:it->second),"patch oracle mismatch");
+            if(slot!=~0u)check(colors.at(slot)==preview.at(slot),"preview mismatch");
+        }
+        removed.clear();
+        jobs.clear();
+    };
+    auto insert=[&](Key k,U slot,U value) {
+        preview.at(slot)=value;
+        Job j{}; j.key=k; j.slot=slot;
+        jobs.push_back(j);
+    };
+    for(U i=0;i<capacity;++i)insert(keys[i],i,i+7);
+    apply(true);
+    check(maxChain>=160,"collision setup");
+    std::mt19937 rng(123);
+    for(U frame=1;frame<=320;++frame) {
+        std::shuffle(keys.begin(),keys.end(),rng);
+        U slot=0;
+        for(auto k:keys) {
+            if(!oracle.count(k)) continue;
+            removed.push_back(k);
+            if(removed.size()==19)break;
+        }
+        for(auto k:keys) {
+            if(oracle.count(k))continue;
+            insert(k,oracle.at(removed[slot]),frame*42+slot);
+            if(++slot==removed.size())break;
+        }
+        apply(false);
+    }
+    auto same=oracle.begin();
+    removed.push_back(same->first);
+    insert(same->first,same->second,11);
+    apply(false);
+    apply(false);
+    check(index.patches.empty(),"unchanged frame patched");
+    apply(true);
+    check(oracle.empty(),"reset retained rows");
+    std::cout<<"PASS 320 churn frames, longest wrapped chain="<<maxChain
+             <<" patches="<<submitted<<" probes="<<probes<<"\n";
+}
+
 void geometry() {
     using namespace compute::svo;
     std::mt19937 gen(741);
@@ -150,6 +306,9 @@ void geometry() {
 int main() {
     try {
         geometry();
+        indexChurn();
+        scaling();
+        history();
         signedFootprints();
         bootstrap();
         pressure();

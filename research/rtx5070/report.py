@@ -96,7 +96,21 @@ def bundle(folder):
                         metrics={n: group[name] for n, group in results.items()})
         entries.append(e)
     ranked(entries)
-    editor = rows(folder / "editor.csv") if (folder / "editor.csv").exists() else []
+    # Keep historical paths confined to pathological.html. Only the two
+    # authorized shaders on the published clearance audit enter live tables.
+    camera_hash = read(folder / "validation/validated.json")["cameras.csv"]
+    editor, sweep = rows(folder / "editor.csv"), rows(folder / "sweep.csv")
+    pair = ("P7a", "P14b")
+    for run in editor+sweep:
+        if run.get("camera_sha256") != camera_hash or run["id"] not in pair:
+            raise ValueError(f'Unverified editor or streaming data for {run["id"]} in {run["scene"]}')
+        if bool(run["exact_ms"]) != bool(run["exact_frame"]):
+            raise ValueError(f'Unpaired residency observation in {run["scene"]}')
+    expected = {(scene, shader, pool, tpp) for scene in ("Mountain", "MountainCaves")
+                for shader in pair for pool in (256, 512) for tpp in (.5, 1.)}
+    actual = {(r["scene"], r["id"], int(r["mib"]), float(r["tpp"])) for r in editor}
+    if expected != actual or len(editor) != len(expected):
+        raise ValueError("Incomplete or duplicate validated editor case")
     for run in editor:
         if not all(token in run["present"] for token in ("syncInterval=0", "vsync=false", "frameLimiter=none")):
             raise ValueError(f'Check frame pacing in {run["id"]} {run["scene"]}')
@@ -104,19 +118,14 @@ def bundle(folder):
     for img in images:
         if not (folder / img["path"]).is_file():
             raise FileNotFoundError(img["path"])
-    sweep = rows(folder / "sweep.csv") if (folder / "sweep.csv").exists() else []
-    if sweep:
-        expected = {(shader, str(2048 << i)) for shader in ("P7a", "P14b") for i in range(6)}
-        cases = {}
-        for run in sweep:
-            group = cases.setdefault((run["scene"], run["repeat"]), set())
-            key = run["id"], run["budget"]
-            if key in group or bool(run["exact_ms"]) != bool(run["exact_frame"]):
-                raise ValueError(f"Check duplicate or missing observation in {run}")
-            group.add(key)
-        if any(group != expected for group in cases.values()):
-            raise ValueError("Incomplete streaming sweep")
-    return dict(entries=entries, editor=editor, images=images, sweep=sweep,
+    budgets = {"Mountain": [2048 << i for i in range(6)], "MountainCaves": [4096, 16384]}
+    expected = {(scene, shader, n) for scene, values in budgets.items() for shader in pair for n in values}
+    actual = {(r["scene"], r["id"], int(r["budget"])) for r in sweep}
+    if expected != actual or len(sweep) != len(expected):
+        raise ValueError("Incomplete or duplicate validated streaming case")
+    if len({r["repeat"] for r in sweep}) != 1 or len({r["repeat"] for r in editor}) != 1:
+        raise ValueError("Expected one matched pair per validated case")
+    return dict(entries=entries, editor=editor, images=images, sweep=sweep, camera_hash=camera_hash,
                 profile=(folder / "hardware/README.md").exists(), sizes=SIZES)
 
 

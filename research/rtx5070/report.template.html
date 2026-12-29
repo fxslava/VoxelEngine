@@ -55,18 +55,33 @@ summary{font-weight:600}
 #leftImage{position:absolute;inset:0;clip-path:inset(0 50% 0 0)}
 #divider{position:absolute;inset:0 auto 0 50%;width:2px;background:#fff;box-shadow:0 0 5px #000}
 #swipe{width:100%;cursor:ew-resize}
+#scope{border-top:4px solid var(--rtx);padding-top:18px}
+#scope p{max-width:1000px}
+#scope .tools a{font-weight:600}
+#scope .tools{margin-top:15px}
+#scope details{border-left:3px solid #c48650;padding-left:12px}
+#highlights button:nth-child(1){border-top:4px solid var(--rtx)}
+#highlights button:nth-child(2){border-top:4px solid #854486}
 footer{padding:22px 0 40px}
 @media(max-width:850px){.grid{grid-template-columns:1fr}#highlights{grid-template-columns:1fr 1fr}.tools{gap:7px}article,#candidate{padding:12px}#highlights button{padding:10px}#highlights b{font-size:21px}}
 </style></head>
 <body>
 <header><svg viewBox="0 0 600 240" preserveAspectRatio="xMaxYMid slice" aria-hidden="true" id="strata"></svg>
 <div class="wrap"><nav><span class="tag">ISOLITH &nbsp; / &nbsp; Research</span>
-<div class="tools"><a href="#frontier">Pareto frontiers</a><a href="#ranking">Rankings</a><a href="#editor" id="editorLink">Editor</a><a href="#stream" id="streamLink">Streaming</a><a href="#visual" id="visualLink">Visuals</a><a href="hardware/README.md" id="profileLink">GPU profile ↗</a></div></nav>
+<div class="tools"><a href="scheduler.html">Scheduler ↗</a><a href="#frontier">Pareto frontiers</a><a href="#ranking">Rankings</a><a href="#editor" id="editorLink">Editor</a><a href="#stream" id="streamLink">Streaming</a><a href="#visual" id="visualLink">Visuals</a><a href="hardware/README.md" id="profileLink">GPU profile ↗</a></div></nav>
 <h1>Geological generator</h1>
 <p>Intel UHD 630 &nbsp; / &nbsp; NVIDIA RTX 5070 &nbsp; · &nbsp; Native DX12 Release</p></div></header>
 <main><noscript>Enable JavaScript to view the offline comparison.</noscript>
+<section id="scope">
+<div class="row"><h2>P7a and P14b</h2><span class="tag">Validated camera paths</span></div>
+<p><strong>P7a is the default.</strong> P14b is visually accepted for this comparison, including the changes to stone shape and fine relief. The current editor and streaming measurements cover these two shaders.</p>
+<div class="tools"><a href="scheduler.html">Scheduler comparison ↗</a><a href="validation/trajectory.html">Trajectory and clearance ↗</a><a href="validation/ownership.md">Page ownership ↗</a></div>
+<div class="tools"><span class="small">Local development launchers</span><a href="LaunchP7a.cmd">LaunchP7a.cmd</a><a href="LaunchP14b.cmd">LaunchP14b.cmd</a></div>
+<details><summary>Earlier flights are diagnostic only</summary>
+<p>The original flight entered solid terrain. Its timing and coverage are archived in the <a href="pathological.html">historical diagnostic report</a>. Current trajectories passed the engine’s composed terrain checks with 5 m clearance for rapid motion and 0.25 m for the close-up. The frozen standalone replay below has no moving camera.</p></details>
+</section>
 <section id="standalone">
-<div class="row"><h2>Standalone replay</h2><div class="tools"><span class="tag">Pages</span><div id="sizes"></div></div></div>
+<div class="row"><h2>Frozen standalone replay</h2><div class="tools"><span class="tag">Pages</span><div id="sizes"></div></div></div>
 <p id="lead"></p><div class="grid" id="highlights"></div></section>
 <section id="frontier">
 <div class="row"><h2>Performance and quality</h2><span class="small">Higher is faster &nbsp; / &nbsp; Lower error is left</span></div>
@@ -90,23 +105,24 @@ footer{padding:22px 0 40px}
 <div class="sheet"><table><thead><tr><th>Shader</th><th>Gen</th><th class="intel">Intel #</th><th class="intel">µs</th><th class="intel">Pages/s</th><th class="intel">vs Ref</th><th class="rtx">RTX #</th><th class="rtx">µs</th><th class="rtx">Pages/s</th><th class="rtx">vs Ref</th><th>Rank Δ</th><th>RTX / Intel¹</th><th>RTX error</th></tr></thead><tbody id="rows"></tbody></table></div>
 <p class="small">¹ RTX throughput divided by Intel throughput for this shader. Ranks use paired speedups. A positive Δ means a higher rank on RTX. Click a shader ID for stages, outliers, source revision and measurements.</p>
 </section>
-<section id="editor"><div class="row"><h2>Editor residency</h2><span class="tag">RTX 5070 &nbsp; / &nbsp; 8× tiling</span></div>
+<section id="editor"><div class="row"><h2>Validated editor residency</h2><span class="tag">RTX 5070 &nbsp; / &nbsp; 8× tiling</span></div>
 <p class="tools"><label>Scene <select id="scene"></select></label><label>MiB <select id="mib"></select></label><label>Texels / pixel <select id="tpp"></select></label><label>Shader <select id="shader"></select></label><label>GPU frame <select id="phase"><option value="cold">Cold</option><option value="fill">Stationary fill</option><option value="warm">Warm</option><option value="near">Close motion</option><option value="flight">Rapid flight</option></select></label></p>
 <p class="small" id="editorInfo"></p>
 <div class="sheet"><table><thead><tr><th>Shader</th><th>Scene</th><th>MiB</th><th>TPP</th><th>Run</th><th>Exact frame</th><th>Exact ms</th><th>Bake µs/pg</th><th>+ Detail µs/pg</th><th>P50 ms</th><th>P95 ms</th><th>P99 ms</th><th>Exact %</th><th>Fallback</th><th>Missing</th></tr></thead><tbody id="runs"></tbody></table></div>
-<p class="small">Exact frame and elapsed ms mark the first frame that stays fully resident through stationary fill. A miss means residency did not converge. The other measurements follow the selected phase. Costs divide GPU time by published pages. A dash means no publications. Coverage weights visible pixels. The warm window can retain capacity pressure. <a href="editor.csv">Editor CSV</a></p></section>
+<p class="small">Exact frame and elapsed ms mark the first frame that stays fully resident through stationary fill. A miss means residency did not converge. Each configuration has one matched run per shader. The cold window covers the first 12 frames, the warm window the last 32 of 224 stationary frames. The remaining windows cover 24 close steps and 12 rapid movements. The other measurements follow the selected phase. Costs divide GPU time by published pages. A dash means no publications. Coverage weights visible pixels. The warm window can retain capacity pressure. <a href="editor.csv">Editor CSV</a></p></section>
 <section id="stream">
-<div class="row"><h2>Reactive streaming</h2><span class="tag">RTX 5070 &nbsp; / &nbsp; 512 MiB &nbsp; / &nbsp; 1 texel per pixel</span></div>
-<p class="tools"><label>Scene <select id="streamScene"></select></label><label>Repeat <select id="streamRun"></select></label>
+<div class="row"><h2>Validated reactive streaming</h2><span class="tag">RTX 5070 &nbsp; / &nbsp; 512 MiB &nbsp; / &nbsp; 1 texel per pixel</span></div>
+<p class="tools"><label>Scene <select id="streamScene"></select></label><select id="streamRun" aria-label="Repeat" hidden></select>
 <label>Compare <select id="streamMetric"><option>Stationary residency</option><option>Rapid flight</option><option>Extended flight</option><option>Pipeline</option></select></label>
 <b class="rtx">● P7a</b><b style="color:#854486">◆ P14b</b></p>
 <p id="streamLead"></p>
 <div class="grid" id="streamCharts"></div>
-<p class="small">The horizontal axis is the requested page budget per frame. 1K represents 1,024 pages. The upper plots always show the 48-frame extended flight. The lower plots and table follow the selected comparison. Rates include CPU time. Each point averages individual run statistics equally. Hover a point for the value.</p>
+<p class="small">The horizontal axis is the requested page budget per frame. Only measured budgets appear in the table. Gaps between nonadjacent budgets carry no measurements. 1K represents 1,024 pages. The upper plots always show the 48-frame extended flight. The lower plots and table follow the selected comparison. Rates include CPU time. Each shader was measured once at each selected budget. Small differences from a single pair need confirmation. Hover a point for the value.</p>
 <div id="streamTable"></div><p class="small" id="streamNote"></p>
-<p class="small">The highest observed rate depends on demand, cache turnover and the route. <a href="streaming.md">Pipeline limits and instrumentation ↗</a> &nbsp; <a href="sweep.csv">Raw streaming runs</a></p>
+<p class="small">The highest observed rate depends on demand, cache turnover and the route. <a href="scheduler.html">Scheduler and pipeline measurements ↗</a> &nbsp; <a href="sweep.csv">Raw streaming runs</a></p>
 </section>
 <section id="visual"><div class="row"><h2>Matched views</h2><div class="tools"><label>Scene <select id="view"></select></label><label>Left <select id="left"></select></label><label>Right <select id="right"></select></label></div></div>
+<p class="small">Earlier matched stills and material sections. Start with P7a and P14b, or inspect a historical control. <a href="scheduler.html">Current scheduler comparisons ↗</a></p>
 <div id="frame"><img id="rightImage" alt="Right view"><img id="leftImage" alt="Left view"><div id="divider"></div></div>
 <input type="range" min="0" max="100" value="50" aria-label="Reveal left image" id="swipe">
 <div class="row"><a id="openLeft" target="_blank">Open left image ↗</a><span class="small">Drag to compare the same view</span><a id="openRight" target="_blank">Open right image ↗</a></div></section>
@@ -133,9 +149,9 @@ function pick(id){
 function setSize(p){n=p;draw()}
 function draw(){
   $('sizes').innerHTML=sizes.map(p=>`<button aria-pressed="${n===p}" onclick="setSize(${p})">${num(p,0)}</button>`).join(' ')
-  const p=m(byId('P7a')),f=entries.filter(e=>!e.rtx.failed).sort((a,b)=>m(a).rank-m(b).rank)[0]
-  $('lead').innerHTML=`At ${num(n,0)} pages, production <b>P7a</b> runs at <b>${mult(p.speed)}</b> the frozen RTX reference speed. <b>${f.id}</b> leads the unflagged shaders at ${mult(m(f).speed)}. Select any shader below to check the quality cost.`
-  $('highlights').innerHTML=Object.entries({Ref:'Wave 12.1',X6:'Exact alternative',P7a:'Production',P14b:'Aggressive'}).map(([id,label])=>{
+  const p=m(byId('P7a')),f=m(byId('P14b'))
+  $('lead').innerHTML=`At ${num(n,0)} pages, P14b delivers <b>${mult(f.pps/p.pps)}</b> the RTX throughput of P7a. The earlier standalone campaign includes all 48 variants and the frozen reference. Each card shows RTX time and paired speedups against Ref.`
+  $('highlights').innerHTML=Object.entries({P7a:'Default',P14b:'Visually accepted',Ref:'Wave 12.1',X6:'Exact alternative'}).map(([id,label])=>{
     const e=byId(id),r=m(e)
     return `<button onclick="pick('${id}')" aria-pressed="${selected===id}">${id} · ${label}<b>${num(r.total_us)} µs</b><span>RTX &nbsp; ${mult(r.speed)} &nbsp; / &nbsp; Intel &nbsp; ${mult(m(e,'intel').speed)}</span></button>`
   }).join('')
@@ -180,7 +196,7 @@ function detail(e){
   const qa=(label,q)=>[label,num(q.different_bytes,0),err(q.delta_e76_mean),err(q.normal_deg_mean),err(q.height_relative_mean),err(q.height_relative_max),err(q.seam_height_max),err(q.pal_tv),err(q.spectrum_relative_l1),q.nonfinite+q.corrupt+q.differentiation_lost]
   const quality=GPUs.map(g=>qa((g==='intel'?'Intel ':'RTX ')+e[g].qualitySet,e[g].quality))
   for(const [key,q] of Object.entries(e.extra))quality.push(qa('RTX '+key,q))
-  $('detail').innerHTML=`<p>Intel review · ${e.reason} &nbsp; / &nbsp; ${e.tier} &nbsp; / &nbsp; <code title="${e.commit}">${e.commit.slice(0,12)}</code></p>
+  $('detail').innerHTML=`<p>Historical Intel review · ${e.reason}${e.id==='P14b'?' · Current visual review accepts the changed morphology.':''} &nbsp; / &nbsp; ${e.tier} &nbsp; / &nbsp; <code title="${e.commit}">${e.commit.slice(0,12)}</code></p>
   ${table(['GPU · '+num(n,0)+' pages','Total µs','Bake µs','Barrier µs','Detail µs','Pages/s','vs Ref','Round range','Rounds','Raw data'],stages)}
   <p class="small">Each stage has its own median. Stage medians can sum to a different value from the median total. The range shows individual paired ratios, including outliers.</p>
   ${table(['Quality set','Changed bytes','Mean ΔE76','Mean °','Relative height','Max rel. height','Max seam Δh','Palette TV','Spectrum L1','Flags'],quality)}
@@ -189,7 +205,7 @@ function detail(e){
 function transfer(){
   $('batch').textContent=num(n,0)+' pages'
   const examples={A1:'Delay site payloads',S1:'Scalar site arithmetic',B2:'Expand hash reuse',D2:'Wave broadcasts',
-    X4:'Shared integer keys',X6:'Morton lane order',R5:'16-lane workgroups',P3:'Restricted neighborhoods',P5:'Native half precision',P7a:'Tighter bounds and noise hash'}
+    X4:'Shared integer keys',X6:'Morton lane order',R5:'16-lane workgroups',P3:'Restricted neighborhoods',P5:'Native half precision',P7a:'Tighter bounds and noise hash',P14b:'Blended projected faces'}
   const lines=Object.entries(examples).map(([id,label])=>{
     const e=byId(id),i=m(e,'intel').speed,r=m(e).speed
     const ix=196+Math.log2(i)*100,rx=196+Math.log2(r)*100
@@ -246,7 +262,8 @@ function streaming(){
   const mode=sweepModes[$('streamMetric').value]
   const repeat=$('streamRun').value
   const lines=sweep.filter(r=>r.scene===$('streamScene').value&&(repeat==='All'||r.repeat===repeat))
-  const points=budgets.flatMap(b=>shaders.map(id=>{
+  const measured=budgets.filter(b=>lines.some(r=>+r.budget===b))
+  const points=measured.flatMap(b=>shaders.map(id=>{
     const group=lines.filter(r=>+r.budget===b&&r.id===id)
     const avg=key=>{
       const v=group.filter(r=>r[key]!=='').map(r=>+r[key])
@@ -258,7 +275,7 @@ function streaming(){
     const p=points.filter(v=>v.id===id).sort((a,b)=>b.avg('stress_pps')-a.avg('stress_pps'))[0]
     return `<b>${id}</b> reached ${num(p.avg('stress_pps'),0)} pages/s at ${num(p.b,0)} pages/frame`
   })
-  $('streamLead').innerHTML='In the extended flight, '+peaks.join(' and ')+'. These are the highest observed rates for this selection.'
+  $('streamLead').innerHTML='In the extended flight, '+peaks.join(' and ')+'. These are the highest observed rates across '+measured.length+' tested budgets for this selection.'
   $('streamCharts').innerHTML=[['stress_published','Extended flight · pages/frame'],['stress_pps','Extended flight · pages/s'],...mode.charts]
     .map(([key,title,scale=1])=>lineChart(points,key,title,scale)).join('')
   const cols=mode.cols
@@ -283,7 +300,9 @@ function lineChart(points,key,title,scale){
   for(const id of shaders){
     const base=id==='P7a'
     let path='',markers='',move=true
-    for(const p of points.filter(p=>p.id===id)){
+    for(const budget of budgets){
+      const p=points.find(p=>p.id===id && p.b===budget)
+      if(!p){move=true;continue}
       const v=p.avg(key)
       if(v===null){move=true;continue}
       const a=x(p.b),b=y(v*scale)
@@ -335,7 +354,7 @@ function picture(){
 function view(){
   const ids=unique(images.filter(i=>i.scene===$('view').value),'id')
   for(const side of ['left','right']){
-    const current=$(side).value, fallback=side==='left'?'Ref':'P7a'
+    const current=$(side).value, fallback=side==='left'?'P7a':'P14b'
     $(side).innerHTML=opts(ids)
     $(side).value=ids.includes(current)?current:ids.includes(fallback)?fallback:ids[side==='left'?0:ids.length-1]
   }

@@ -283,6 +283,8 @@ namespace editor {
                 io.AddKeyEvent(ImGuiMod_Alt,replayInvert);
                 io.AddMousePosEvent(replayPoint.x,replayPoint.y);
                 io.AddMouseButtonEvent(0,replayDown);
+                io.AddMouseButtonEvent(1,replayRight);
+                io.AddKeyEvent(ImGuiKey_D,replayRight);
             }
             replay=false;
         }

@@ -1,5 +1,6 @@
 #ifdef VOXEL_DX12_ONLY
 #include "editor/panels/fieldPanel.h"
+#include "editor/input/sectionReplay.h"
 #include "editor/panels/viewportPanel.h"
 #include "editor/editorScene.h"
 #include "editor/editorCamera.h"
@@ -161,6 +162,7 @@ void FieldPanel::brushControls(const Desc& d,const EditorCamera& camera) {
     }
     if(brush.mode!=Mode::Surface) {
         ImGui::Checkbox("Show 3D brush extent",&sphere);
+        sectionReplay().widget(SectionReplay::Sphere);
         ImGui::SetItemTooltip("Draw the full spherical brush, including both sides of the section.");
     }
     if(brush.mode==Mode::Volume) {
@@ -199,6 +201,7 @@ void FieldPanel::sectionControls(const Desc& d,const EditorCamera& camera) {
         }
         brush.mode=view.section ? Mode::Section : Mode::Surface;
     }
+    sectionReplay().widget(SectionReplay::Toggle);
     ImGui::SetItemTooltip("Place a section in front of the camera. Drag its cyan handle in the viewport.");
     if(!view.section) {
         if(brush.mode==Mode::Section) brush.mode=Mode::Surface;
@@ -231,6 +234,7 @@ void FieldPanel::sectionControls(const Desc& d,const EditorCamera& camera) {
         }
     }
     if(ImGui::Button("Recenter to camera")) SectionGizmo::recenter(camera,false);
+    sectionReplay().widget(SectionReplay::Recenter);
     ImGui::SetItemTooltip("Move the selected axis plane to the camera focus and retain the far side.");
     if(d.id) {
         ImGui::SameLine();
@@ -352,6 +356,7 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
             if(!armed && view.display==Display::Off) view.display=color(d.role) ? Display::RGB : Display::Gray;
         }
         ImGui::EndDisabled();
+        sectionReplay().widget(SectionReplay::Paint);
         if(armed) ImGui::PopStyleColor();
         ImGui::SameLine();
         if(ImGui::Button("Undo")) history(scene,false);

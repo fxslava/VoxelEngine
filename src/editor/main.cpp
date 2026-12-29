@@ -10,6 +10,7 @@
 
 #ifdef VOXEL_DX12_ONLY
 #include "editor/nativeEntry.h"
+#include "editor/input/sectionReplay.h"
 #include <filesystem>
 #else
 #include "compute/svo/sectorCodec.h"
@@ -394,6 +395,13 @@ namespace {
         LocalFree(argv);
 
         if (options.exitAfterFrame > 0) options.headless = true;
+#ifdef VOXEL_DX12_ONLY
+        if (options.exitAfterFrame >= 130 && options.headlessCameraSet) {
+            editor::sectionReplay().start();
+            // The camera controller and viewport must receive the replayed input.
+            if (editor::sectionReplay().enabled()) options.headless=false;
+        }
+#endif
         if (options.exerciseCamera && (!options.headlessCameraSet || options.exitAfterFrame < 65 ||
             options.exerciseShortcuts || options.exerciseSculpt || options.exerciseSplines))
             throw std::invalid_argument("Camera input replay needs a fixed camera, exclusive input and at least 65 frames");

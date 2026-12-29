@@ -70,6 +70,7 @@ set(EDITOR_SOURCES
     input/editorShortcuts.h     input/editorShortcuts.cpp
     input/editorInput.cpp       input/shortcutProfiles.cpp
     input/shortcutSettings.cpp  input/shortcutReplay.h
+    input/sectionReplay.h input/sectionReplay.cpp
 
     # Panels. Each owns one dock window and the state behind it; EditorUI hosts
     # them and decides the layout, so a panel never has to know about another.

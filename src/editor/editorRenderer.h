@@ -48,11 +48,12 @@ namespace editor {
             shortcutFrame = int(frame);
             cameraReplay = camera;
         }
-        void replayMouse(ImVec2 point, bool down, bool selectClay=false, bool invert=false) {
+        void replayMouse(ImVec2 point, bool down, bool selectClay=false, bool invert=false, bool right=false) {
             replayPoint=point;
             replayDown=down;
             replayClay=selectClay;
             replayInvert=invert;
+            replayRight=right;
             replay=true;
         }
         bool render(entt::registry& registry, uint64_t waitSimValue = 0, uint64_t signalSimValue = 0) override;
@@ -181,6 +182,6 @@ namespace editor {
         int splineFrame = -1;
         ImVec2 replayPoint{};
         StrokeReplay strokeReplay;
-        bool replay=false, replayDown=false, replayClay=false, replayInvert=false;
+        bool replay=false, replayDown=false, replayClay=false, replayInvert=false, replayRight=false;
     };
 }

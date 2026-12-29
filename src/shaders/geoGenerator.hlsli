@@ -195,6 +195,13 @@ float geoFissure(GeoPair p,float3 q,uint seed,float chance) {
     float s=gap/(2.*span)*(p.a.key<p.b.key?-1.:1.);
     float offset=dot(.5*(p.a.d+p.b.d),t)+.42*(dice.y-.5);
     float age=abs(s)/(.79*(.48+.52*dice.z));
+#ifndef GEO_UNPRUNED
+    // Each unit noise deviates from its midpoint by at most .5. The
+    // fracture can reach only .5*(.054+.019)+.019 = .0555 from centre.
+    // Leave slack at that boundary and at both saturated taper edges.
+    float centre=offset-s*(dice.y-.5)*.84;
+    [branch] if(abs(centre)>.056 || age>1.001 || s>.116) return 0.;
+#endif
     float kink=.054*(geoNoise(q*7.5,key)-.5)+.019*(geoNoise(q*23.,key)-.5);
     float width=.019*max(.16,1.-.84*age);
     float cut=saturate(1.-abs(offset-s*(dice.y-.5)*.84-kink)/width);
@@ -411,6 +418,15 @@ GeoObject geoDeposit(float3 p,GeoObject rock,float loose,float rounding,float sa
         if(j>=2) gaps*=.48;
     }
     best.h+=substrate;
+#ifndef GEO_UNPRUNED
+    // With positive depth, top cannot exceed topBound. An exposed
+    // stone beyond the retention radius gets no infill, so the three
+    // bank noises cannot influence either the winner or its height.
+    [branch] if(best.h>topBound+1.9*grainSize+1.e-6) {
+        if(rock.h>=best.h) return rock;
+        return best;
+    }
+#endif
     float3 q=p*rate;
     float bank=.153*(geoNoise(q*.225,seed+5)-.5)+.085*(geoNoise(q*.79,seed+14)-.5)
               +.032*(geoNoise(q*2.7,seed+31)-.5);

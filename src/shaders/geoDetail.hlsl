@@ -7,14 +7,17 @@
 // the addresses of its 26 potential neighbors fit in 364 bytes of LDS.
 groupshared uint owners[27];
 groupshared float tile[64];
+float pageHeight(int3 d,uint i,float fallback) {
+    uint owner=owners[13+d.x+3*d.y+9*d.z];
+    if(owner==~0u) return fallback;
+    return asfloat(RawBuffers[geoHeight].Load((owner*64+i)*4));
+}
 float neighbor(int3 q,float fallback) {
     uint3 t=asuint(q)&3;
     uint i=t.x+4*t.y+16*t.z;
     int3 d=q>>2;
     if(all(d==0)) return tile[i];
-    uint owner=owners[13+d.x+3*d.y+9*d.z];
-    if(owner==~0u) return fallback;
-    return asfloat(RawBuffers[geoHeight].Load((owner*64+i)*4));
+    return pageHeight(d,i,fallback);
 }
 static const int3 directions[9]={
     int3(1,0,0),int3(0,1,0),int3(0,0,1),
@@ -28,9 +31,13 @@ void Detail(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     uint index=slot*64+lane;
     float h=asfloat(RawBuffers[geoHeight].Load(index*4));
     tile[lane]=h;
-    if(lane<27) {
-        int3 offset=int3(lane%3,(lane/3)%3,lane/9)-1;
-        owners[lane]=w6Slot(k.xyz+offset,lod);
+    // Every tap can cross at most two page faces. The axial directions
+    // cover the single-face crossings of the diagonal taps as well.
+    uint count=geoQuality==2?9:3;
+    if(lane<2*count) {
+        int3 d=directions[lane>>1];
+        if(lane&1) d=-d;
+        owners[13+d.x+3*d.y+9*d.z]=w6Slot(k.xyz+d,lod);
     }
     GroupMemoryBarrierWithGroupSync();
     int3 local=int3(lane&3,(lane>>2)&3,lane>>4);
@@ -38,7 +45,6 @@ void Detail(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     float scale=32./(pitch*geoBump.w);
     float3 grad=0;
     float occ=0;
-    uint count=geoQuality==2?9:3;
     [loop] for(uint j=0;j<count;j++) {
         int3 d=directions[j];
         float a=neighbor(local+d,-1.),b=neighbor(local-d,-1.);
@@ -51,7 +57,10 @@ void Detail(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
         float invLen=j<3?1.:.70710678;
         [unroll] for(int stepSize=2;stepSize<=4;stepSize*=2) {
             if(pitch*stepSize<=geoAO.z*invLen) {
-                float2 sampleH=float2(neighbor(local+d*stepSize,-1.),neighbor(local-d*stepSize,-1.));
+                // One page away, each tap retains this thread's local index.
+                float2 sampleH;
+                if(stepSize==4) sampleH=float2(pageHeight(d,lane,-1.),pageHeight(-d,lane,-1.));
+                else sampleH=float2(neighbor(local+d*stepSize,-1.),neighbor(local-d*stepSize,-1.));
                 horizon=max(horizon,lerp(horizon,(sampleH-h)/stepSize,step(0,sampleH)));
             }
         }

@@ -377,7 +377,8 @@ GeoObject geoStone(float3 p,uint stream,uint band,float rate,float rounded,float
     // from neighbor jitter is 3*(.43^2/12) = .046225.
     float common=1.046225+dot(jitter,jitter);
     float projection=dot(jitter,r);
-    float3 side=float3(r.x<0.?-1.:1.,r.y<0.?-1.:1.,r.z<0.?-1.:1.);
+    // Blend across the center so a face swap introduces no step.
+    float3 side=clamp(16.*r,-1.,1.);
     float3 face=2.*max(0.,abs(r)-projection)/(common-2.*side*jitter);
     float peak=max(face.x,max(face.y,face.z));
     float3 edge=.5*(face+face.yzx);

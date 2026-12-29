@@ -213,20 +213,28 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
                 display.selected=d.id;
                 display.display=vf::channels(d.role)>1 ? vf::Display::RGB : vf::Display::Gray;
                 display.section=action.value("section",true);
-                display.isolate=action.value("isolate",display.section);
+                display.isolate=action.value("isolate",false);
+                display.keepPositive=action.value("keepPositive",true);
+                display.fieldOnly=action.value("fieldOnly",false);
                 display.axis=std::clamp(action.value("axis",2),0,2);
                 display.plane=action.value("plane",19.53f);
                 if(!action.value("visible",true)) display.display=vf::Display::Off;
             } else {
                 vf::Brush settings;
-                settings.mode=vf::Mode::Volume;
+                settings.mode=action.value("section",false) ? vf::Mode::Section : vf::Mode::Volume;
+                settings.spacing=action.value("spacing",settings.spacing);
+                settings.falloff=action.value("falloff",settings.falloff);
+                settings.strength=action.value("strength",settings.strength);
                 settings.radius=action.value("radius",1.f);
                 settings.value=action.at("value").get<vf::Value>();
-                if(!brush.begin(d.id,settings) || !brush.move(action.at("center").get<vf::Point>()) ||
-                   !brush.end()) {
+                auto path=action.value("path",std::vector<vf::Point>{});
+                if(path.empty()) path.push_back(action.at("center").get<vf::Point>());
+                if(!brush.begin(d.id,settings)) throw std::runtime_error("Field stroke rejected");
+                for(auto& hit:path) if(!brush.move(hit)) {
                     brush.end(true);
-                    throw std::runtime_error("Field stroke rejected");
+                    throw std::runtime_error("Field movement rejected");
                 }
+                if(!brush.end()) throw std::runtime_error("Empty field stroke");
                 scene.markDirty();
             }
         }

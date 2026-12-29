@@ -49,45 +49,39 @@ float geoNoise(float3 q,uint stream) {
 // Wave kernel adapted from afl_ext 2017-2024 (MIT), as in Rock 07.
 // xy is the study direction, z frequency and w amplitude. Constant table
 // shared by both layers. The Y direction of the 3D wave changes by octave.
-static const float4 geoWaves[20]={
-    float4(0,1,1,1),
-    float4(0.780610999,0.6250171744,1.18,0.8),
-    float4(0.9757905618,-0.2187070634,1.3924,0.64),
-    float4(0.4391607205,-0.898408516,1.643032,0.512),
-    float4(-0.4268245764,-0.9043344409,1.93877776,0.4096),
-    float4(-0.972706102,-0.232040598,2.287757757,0.32768),
-    float4(-0.7890914624,0.6142757231,2.699554153,0.262144),
-    float4(-0.01368533035,0.9999063515,3.185473901,0.2097152),
-    float4(0.7719843294,0.6356415619,3.758859203,0.16777216),
-    float4(0.9786922588,-0.2053325656,4.435453859,0.134217728),
-    float4(0.4514146111,-0.8923143218,5.233835554,0.1073741824),
-    float4(-0.4144084894,-0.9100909866,6.175925953,0.08589934592),
-    float4(-0.9694394573,-0.245330672,7.287592625,0.06871947674),
-    float4(-0.7974241313,0.6034192197,8.599359298,0.05497558139),
-    float4(-0.02736809748,0.9996254235,10.14724397,0.04398046511),
-    float4(0.7632130694,0.6461468956,11.97374789,0.03518437209),
-    float4(0.9814106498,-0.1919196096,14.12902251,0.02814749767),
-    float4(0.4635839531,-0.8860529998,16.67224656,0.02251799814),
-    float4(-0.4019147848,-0.915677075,19.67325094,0.01801439851),
-    float4(-0.9659912394,-0.2585747964,23.21443611,0.01441151881)
-};
+// Stream one literal at a time. The coordinate update must precede
+// the next octave, including when a shorter study is selected.
+void geoWaveStep(float4 w,inout float3 q,inout float h,inout float norm) {
+    float3 axis=float3(w.x,.45*w.x-.38*w.y,w.y);
+    float s,c;
+    sincos(dot(axis,q)*w.z,s,c);
+    float wave=exp(s-1.)*w.w;
+    h+=wave;
+    norm+=w.w;
+    q-=axis*(wave*c*.38);
+}
 float geoWavesAt(float3 q,uint octaves) {
     float h=0.,norm=0.;
-#if (!defined(GEO_UNPRUNED) || defined(GEO_MATCH_LOOPS)) && !defined(GEO_LOOP_WAVES)
-    [unroll(20)]
-#else
-    [loop]
-#endif
-    for(uint j=0;j<octaves;++j) {
-        float4 w=geoWaves[j];
-        float3 axis=float3(w.x,.45*w.x-.38*w.y,w.y);
-        float s,c;
-        sincos(dot(axis,q)*w.z,s,c);
-        float wave=exp(s-1.)*w.w;
-        h+=wave;
-        norm+=w.w;
-        q-=axis*(wave*c*.38);
-    }
+    geoWaveStep(float4(0,1,1,1),q,h,norm);
+    if(octaves>1) geoWaveStep(float4(0.780610999,0.6250171744,1.18,0.8),q,h,norm);
+    if(octaves>2) geoWaveStep(float4(0.9757905618,-0.2187070634,1.3924,0.64),q,h,norm);
+    if(octaves>3) geoWaveStep(float4(0.4391607205,-0.898408516,1.643032,0.512),q,h,norm);
+    if(octaves>4) geoWaveStep(float4(-0.4268245764,-0.9043344409,1.93877776,0.4096),q,h,norm);
+    if(octaves>5) geoWaveStep(float4(-0.972706102,-0.232040598,2.287757757,0.32768),q,h,norm);
+    if(octaves>6) geoWaveStep(float4(-0.7890914624,0.6142757231,2.699554153,0.262144),q,h,norm);
+    if(octaves>7) geoWaveStep(float4(-0.01368533035,0.9999063515,3.185473901,0.2097152),q,h,norm);
+    if(octaves>8) geoWaveStep(float4(0.7719843294,0.6356415619,3.758859203,0.16777216),q,h,norm);
+    if(octaves>9) geoWaveStep(float4(0.9786922588,-0.2053325656,4.435453859,0.134217728),q,h,norm);
+    if(octaves>10) geoWaveStep(float4(0.4514146111,-0.8923143218,5.233835554,0.1073741824),q,h,norm);
+    if(octaves>11) geoWaveStep(float4(-0.4144084894,-0.9100909866,6.175925953,0.08589934592),q,h,norm);
+    if(octaves>12) geoWaveStep(float4(-0.9694394573,-0.245330672,7.287592625,0.06871947674),q,h,norm);
+    if(octaves>13) geoWaveStep(float4(-0.7974241313,0.6034192197,8.599359298,0.05497558139),q,h,norm);
+    if(octaves>14) geoWaveStep(float4(-0.02736809748,0.9996254235,10.14724397,0.04398046511),q,h,norm);
+    if(octaves>15) geoWaveStep(float4(0.7632130694,0.6461468956,11.97374789,0.03518437209),q,h,norm);
+    if(octaves>16) geoWaveStep(float4(0.9814106498,-0.1919196096,14.12902251,0.02814749767),q,h,norm);
+    if(octaves>17) geoWaveStep(float4(0.4635839531,-0.8860529998,16.67224656,0.02251799814),q,h,norm);
+    if(octaves>18) geoWaveStep(float4(-0.4019147848,-0.915677075,19.67325094,0.01801439851),q,h,norm);
+    if(octaves>19) geoWaveStep(float4(-0.9659912394,-0.2585747964,23.21443611,0.01441151881),q,h,norm);
     return h/norm-.5;
 }
 

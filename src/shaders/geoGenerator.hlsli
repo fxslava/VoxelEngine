@@ -275,7 +275,7 @@ GeoSite geoNearest(float3 q,uint stream,out int3 owner) {
     GeoSite hit;
     hit.score=100.;
     hit.key=0;
-    hit.d=0.;
+    // Only the winning site needs its relative position outside this loop.
     owner=base;
     [loop] for(int z=-1;z<=1;++z)
 #if (!defined(GEO_UNPRUNED) || defined(GEO_MATCH_LOOPS)) && !defined(GEO_LOOP_NEAREST)
@@ -291,10 +291,12 @@ GeoSite geoNearest(float3 q,uint stream,out int3 owner) {
         float score=dot(delta,delta);
         bool best=score<hit.score;
         hit.key=best?key:hit.key;
-        hit.d=best?delta:hit.d;
         owner=best?base+offset:owner;
         hit.score=min(hit.score,score);
     }
+    // Recover the exact signed offset before converting to float so large
+    // lattice coordinates cannot erase the unit steps.
+    hit.d=float3(owner-base)-local+.43*(geoRandom(hit.key)-.5);
     return hit;
 }
 

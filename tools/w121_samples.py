@@ -99,7 +99,7 @@ if __name__ == '__main__':
         data = report(args.folder, args.radius)
     else:
         data = {folder.name: report(folder, args.radius) for folder in args.folder.iterdir()
-                if folder.name in ORDER + ['mountain'] and (folder/'actions.json').is_file()}
+                if folder.name in ORDER + ['mountain','mixed'] and (folder/'actions.json').is_file()}
         if not data:
             parser.error('No diagnostic folders found')
     text = json.dumps(data, indent=2)

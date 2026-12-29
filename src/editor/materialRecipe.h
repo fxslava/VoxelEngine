@@ -41,12 +41,12 @@ inline std::string variable(const char* key) {
 
 inline void validate(const wave6::Settings& s) {
     if (s.lod<5 || s.lod>7 || (s.components!=32 && s.components!=256) ||
-        s.view<0 || s.view>28 || !(s.gain>=0 && s.gain<=3))
+        s.view<0 || s.view>36 || !(s.gain>=0 && s.gain<=3))
         throw std::runtime_error("Invalid material settings");
     if(!(s.aoStrength>=0 && s.aoStrength<=3 && s.aoRadius>=.01f && s.aoRadius<=16 && s.aoDirect>=0 && s.aoDirect<=1) ||
        !(s.tiling>=1 && s.tiling<=8) || s.density<100 || s.density>480 ||
        s.refinement<0 || s.refinement>5 || !(s.texelsPerPixel>=.125f && s.texelsPerPixel<=4.f) ||
-       !(s.lodBias>=-4.f && s.lodBias<=4.f) || !(s.ambient>=0 && s.ambient<=2) || s.aoQuality<0 || s.aoQuality>2 || s.octaves<1 || s.octaves>20 || s.preset<0 || s.preset>5 || s.geoBatch<1 || s.geoBatch>2048 ||
+       !(s.lodBias>=-4.f && s.lodBias<=4.f) || !(s.ambient>=0 && s.ambient<=2) || s.aoQuality<0 || s.aoQuality>2 || s.octaves<1 || s.octaves>20 || s.preset<0 || s.preset>5 || s.geoBatch<0 || s.geoBatch>65535 ||
        !(s.bump>=0 && s.bump<=5 && s.specular>=0 && s.specular<=1 &&
          s.elevation>=-90 && s.elevation<=90 && s.azimuth>=-180 && s.azimuth<=180))
         throw std::runtime_error("Invalid geology settings");

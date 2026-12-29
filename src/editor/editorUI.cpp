@@ -888,7 +888,8 @@ namespace editor {
             changed |= slider("Texels per pixel",s.texelsPerPixel,4,.125f);
             changed |= slider("Material LOD bias",s.lodBias,4,-4);
         }
-        changed |= ImGui::SliderInt("Pages per frame",&s.geoBatch,1,2048,"%d",clamp);
+        changed |= ImGui::SliderInt("Pages per frame",&s.geoBatch,1,65535,"%d",clamp|ImGuiSliderFlags_Logarithmic);
+        if(!s.geoBatch) ImGui::TextColored(ImVec4(1,.7f,.2f,1),"Unrestricted diagnostic mode");
         changed |= ImGui::Checkbox("Material normals",&s.normals);
         changed |= slider("Bump strength",s.bump,5);
         if(ImGui::TreeNode("Bump by material")) {
@@ -910,8 +911,11 @@ namespace editor {
         }
         const char* views[]={"Shaded","Albedo","Raw height","Geometric normals","Detail normals",
             "Combined normals","Baked AO","Weights","Cell ID","Palette ID","Residency","Fallback","Clay","Material LOD","Pitch audit RGB",
-            "Requested LOD","Resolved LOD","Texels per pixel","Indirection chunks","Parent coverage"};
-        constexpr int ids[]={0,1,4,16,17,14,6,18,19,20,21,13,22,15,23,24,25,26,27,28};
+            "Requested LOD","Resolved LOD","Texels per pixel","Indirection chunks","Parent coverage",
+            "Effective mixture","Dominant material","Implicit bedrock","Ridge weight",
+            "Talus weight","Sand weight","Gravel weight","Palette code"};
+        constexpr int ids[]={0,1,4,16,17,14,6,18,19,20,21,13,22,15,23,24,25,26,27,28,29,30,31,32,33,34,35,36};
+        static_assert(IM_ARRAYSIZE(ids)==IM_ARRAYSIZE(views));
         int selected=0;
         for(int i=0;i<IM_ARRAYSIZE(ids);i++) if(s.view==ids[i]) selected=i;
         if(ImGui::Combo("View",&selected,views,IM_ARRAYSIZE(views))) {

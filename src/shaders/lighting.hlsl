@@ -1,5 +1,6 @@
 #include "common.hlsli"
 #include "w6Lighting.hlsli"
+#include "geoDiagnostic.hlsli"
 #include "sun.hlsli"
 #include "probeSample.hlsli"
 #include "atmosphere.hlsli"
@@ -119,7 +120,7 @@ float4 PSMain(VSOutput input) : SV_Target {
     float ao = emissiveAo.a;
 
     int diag=int(cine[3].x);
-    if(w6Enabled==2 && w6View>=23 && w6View<=28 && worldPos.w<=1.5) return float4(0,0,0,1);
+    if(w6Enabled==2 && w6View>=23 && w6View<=36 && worldPos.w<=1.5) return float4(0,0,0,1);
     if(geoIsolated && worldPos.w<.5) return w6Diagnostic(float3(.07,.08,.094));
     // A diagnostic cut has no physical material. Keep it independent of the
     // cascaded shadow map, including the occluders removed from the camera.
@@ -157,6 +158,7 @@ float4 PSMain(VSOutput input) : SV_Target {
             [branch] if(w6Enabled==2) {
                 bool resident=m.slot!=~0u;
                 float4 weights=resident?m.masks:0;
+                if(w6View>=29 && w6View<=36) return geoDiagnostic(w6View,weights,resident,m.palette);
                 float influence=dot(weights,geoLayerBump)+saturate(1-dot(weights,1.))*geoBump.y;
                 float3 gradient=resident?(m.relief.xyz*255.-128.)*(4./127.):0;
                 float3 tangent=gradient-geometric*dot(geometric,gradient);

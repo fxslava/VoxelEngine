@@ -9,7 +9,7 @@ These are means over the 72 travel frames (161–232) of the validated Mountain 
 | MotionAdaptive at 600 µs | P7a | P14b |
 |---|---:|---:|
 | Feedback | 0.009 | 0.009 |
-| Compaction | 0.012 | 0.012 |
+| Compaction | 0.011 | 0.012 |
 | GPU planning | 0.344 | 0.395 |
 | Bake | 0.100 | 0.057 |
 | Index publication | 0.137 | 0.155 |
@@ -23,7 +23,7 @@ The six sibling scopes sum before rounding. Other graphics work is the residual 
 
 ## Slow frames and the cost of measuring
 
-The four slowest GPU travel frames for P7a averaged 4.035 ms. Only 0.534 ms fell inside the six material scopes, 0.221 ms in coverage and 3.279 ms elsewhere. For P14b the corresponding 4.190 ms comprised 0.748 ms, 1.750 ms and 1.692 ms. These are averages on **the same four frame IDs** per generator. Summing the P95 of each stage would mix different frames.
+The four slowest GPU travel frames for P7a averaged 4.035 ms. Only 0.534 ms fell inside the six material scopes, 0.221 ms in coverage and 3.279 ms elsewhere. For P14b the corresponding 4.189 ms comprised 0.748 ms, 1.750 ms and 1.692 ms. These are averages on **the same four frame IDs** per generator. Summing the P95 of each stage would mix different frames.
 
 The four slowest CPU travel frames averaged 6.281 ms and 6.303 ms respectively. The graphics frame fence call occupied 4.869 ms and 4.635 ms of these CPU spans. That call waits for reuse of a ring slot and can reflect earlier GPU work. Its duration cannot be assigned to generation in the current frame.
 

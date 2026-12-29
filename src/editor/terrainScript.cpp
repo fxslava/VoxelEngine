@@ -213,7 +213,7 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
                 display.selected=d.id;
                 display.display=vf::channels(d.role)>1 ? vf::Display::RGB : vf::Display::Gray;
                 display.section=action.value("section",true);
-                display.isolate=action.value("isolate",false);
+                display.isolate=action.value("isolate",display.section);
                 display.keepPositive=action.value("keepPositive",true);
                 display.fieldOnly=action.value("fieldOnly",false);
                 display.axis=std::clamp(action.value("axis",2),0,2);

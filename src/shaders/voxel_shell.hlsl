@@ -327,11 +327,17 @@ static const uint2 sectionEnds[12] = {
 bool solidSection(SectionVertex input, out float contour) {
     uint axis = sectionAxis();
     uint3 cell = uint3(clamp(input.local,0,31));
-    cell[axis] = 0;
+    cell *= uint3(sectionClip.xyz == 0);
     uint index = axis == 0 ? cell.y+33*cell.z :
                 (axis == 1 ? cell.x+33*cell.z : cell.x+33*cell.y);
-    uint pairs[4] = {densityPair(input.address,index),densityPair(input.address,index+1),
-                     densityPair(input.address,index+33),densityPair(input.address,index+34)};
+    uint4 pairs = uint4(densityPair(input.address,index),densityPair(input.address,index+1),
+                        densityPair(input.address,index+33),densityPair(input.address,index+34));
+    // Both endpoints are unsigned density bytes. Test their sign bits before
+    // unpacking or indexing any MC table. Most quads see no contour.
+    contour = 1;
+    uint4 signs = pairs & 0x8080u;
+    [branch] if (all(signs==0x8080u)) return true;
+    [branch] if (!any(signs)) return false;
     float density[8];
     uint cube = 0, reference = 0;
     float margin = -1;
@@ -346,8 +352,7 @@ bool solidSection(SectionVertex input, out float contour) {
             reference = k;
         }
     }
-    contour = 1;
-    [branch] if (cube==0 || cube==255) return cube==255;
+
 
     // In a boundary cell trilinear thresholding does not agree with the
     // triangulated surface. Trace only within this cell towards a known

@@ -156,7 +156,6 @@ void FieldPanel::brushControls(const Desc& d,const EditorCamera& camera) {
     if(combo("Target",brush.mode,"Surface\0Free volume\0Cross-section\0")) {
         view.section=brush.mode==Mode::Section;
         if(view.section) {
-            view.isolate=false;
             SectionGizmo::recenter(camera,!explicitAxis);
         }
     }
@@ -196,7 +195,6 @@ void FieldPanel::sectionControls(const Desc& d,const EditorCamera& camera) {
     auto& view=overlay();
     if(ImGui::Checkbox("Cross-section",&view.section)) {
         if(view.section) {
-            view.isolate=false;
             SectionGizmo::recenter(camera,!explicitAxis);
         }
         brush.mode=view.section ? Mode::Section : Mode::Surface;

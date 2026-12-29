@@ -61,8 +61,8 @@ def fly():
                             eye=[-105.47+.22*t, 34+.08*t, 8+.75*t]))
         if i==20:
             actions.append(shot(61, 'behind camera'))
-    actions += [shot(94, 'returned'), view(96, -105.47, axis=0), shot(109, 'X'),
-                view(111, -105.47, axis=0, keepPositive=False), shot(124, 'reverse X'),
+    actions += [shot(94, 'returned'), view(96, -102.47, axis=0), shot(109, 'X'),
+                view(111, -108.47, axis=0, keepPositive=False), shot(124, 'reverse X'),
                 view(126, 28, axis=1, keepPositive=False), shot(142, 'horizontal cut'),
                 view(145, section=False, visible=False)]
     return actions

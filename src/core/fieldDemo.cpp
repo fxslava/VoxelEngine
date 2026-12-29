@@ -43,7 +43,7 @@ bool mountainDemo(Point surface) {
         }
         if(!tool.end()) return false;
     }
-    overlay()={rgb,Display::RGB,1,false,true,2,surface[2]};
+    overlay()={rgb,Display::RGB,1,true,true,2,surface[2]};
     return true;
 }
 }

@@ -268,7 +268,7 @@ class FieldPass {
         const auto display=view.selected==desc.id ? view.display :
                            channels==1 ? field::Display::Gray : field::Display::RGB;
         const bool coverage=desc.role==field::Role::Color || desc.role==field::Role::Colormap;
-        const U flags=(view.isolate ? 1u : coverage ? 2u : 0u) | (view.clips() ? 4u : 0u);
+        const U flags=(view.isolate && !view.clips() ? 1u : coverage ? 2u : 0u) | (view.clips() ? 4u : 0u);
         Params params{desc.origin,desc.pitch(),world,atlas.tableIndex(),atlas.textureIndex(world),atlas.buckets-1,
                       U(display),U(desc.filter==field::Filter::Linear),channels,FieldAtlas::columns,
                       view.opacity,view.section ? U(view.axis) : 3u,view.plane,flags,desc.fallback};

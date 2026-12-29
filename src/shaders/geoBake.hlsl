@@ -56,6 +56,8 @@ void Bake(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     float pitch=grid.w*float(1u<<(k.w+4))/16.;
     int3 coord=k.xyz*4+int3(lane&3,(lane>>2)&3,lane>>4);
     float3 p=grid.xyz+float3(coord)*pitch;
+    float3 center=grid.xyz+(float3(k.xyz*4)+1.5)*pitch;
+    geoPrepareSites(center*geoBump.w*(10./128.),meta.y,lane);
     float4 w=geoFieldWeights(p);
     GeoSample s=geoGenerate(p*geoBump.w,w,meta.y,Fields.Load(8),asfloat(Fields.Load4(16)));
     uint address=64*meta.x+lane;

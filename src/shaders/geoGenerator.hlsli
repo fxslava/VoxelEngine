@@ -112,16 +112,48 @@ void geoConsider(inout GeoPair pair,GeoSite c) {
     pair.a.score=min(pair.a.score,c.score);
 }
 
+// A page contributes 64 lanes. Each prepares one lattice site in a
+// 4^3 window for both layers on both grids. The two central cells on
+// each axis have their entire 3^3 support inside that window. Warping
+// or a coarse LOD can put a sample outside it, so test the actual cell.
+groupshared int3 geoCacheBase[2];
+groupshared uint geoSiteKey[4][64];
+groupshared float geoSlabPower[2][64];
+
+float geoPower(uint key) {
+    return pow(geoUnit(geoAvalanche(key^0x79aaf893u)),23./15.625);
+}
+void geoPrepareSites(float3 center,uint seed,uint lane) {
+    int3 offset=int3(lane&3,(lane>>2)&3,lane>>4)-1;
+    int3 dense=int3(floor(center-.5));
+    int3 slab=int3(floor(center/2.5-.5));
+    if(lane==0) {
+        geoCacheBase[0]=dense;
+        geoCacheBase[1]=slab;
+    }
+    [unroll] for(uint layer=0;layer<2;layer++) {
+        uint salt=layer?seed^0x7552649du:seed;
+        uint key=geoKey(slab+offset,salt^0x9fe5a9c7u);
+        geoSiteKey[2*layer][lane]=geoKey(dense+offset,salt);
+        geoSiteKey[2*layer+1][lane]=key;
+        geoSlabPower[layer][lane]=geoPower(key);
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
 // Stratify Rock 07 sites into a dense chip lattice and an independent
 // slab lattice. A slab represents the largest of 2.5^3 size variates.
 // For max(U_1...U_N)^23 the equivalent variate is U^(23/N).
 // Dense query-cell site score <= 3*.62^2=1.154. Sites outside 3^3
 // on that grid score >=1.38^2=1.904, beyond the .496 overlap band.
 // Outside coarse 3^3, score >= (2.5*1.29)^2-6 >4.40.
-void geoBlocks(inout GeoPair pair,float3 q,uint seed,bool slab) {
+void geoBlocks(inout GeoPair pair,float3 q,uint seed,bool slab,uint layer) {
     float stride=slab?2.5:1.;
     float3 grid=q/stride;
     int3 origin=int3(floor(grid));
+    int3 cell=origin-geoCacheBase[uint(slab)];
+    bool cached=all(asuint(cell)<=1u);
+    int index=21+cell.x+4*cell.y+16*cell.z;
     float3 local=frac(grid)-.5;
     [loop] for(int z=-1;z<=1;++z)
 #ifdef GEO_UNROLL_BLOCK
@@ -133,10 +165,18 @@ void geoBlocks(inout GeoPair pair,float3 q,uint seed,bool slab) {
     [unroll] for(int x=-1;x<=1;++x) {
         int3 offset=int3(x,y,z);
         GeoSite c;
-        c.key=geoKey(origin+offset,seed);
+        float power=0.;
+        [branch] if(cached) {
+            int i=index+x+4*y+16*z;
+            c.key=geoSiteKey[2*layer+uint(slab)][i];
+            if(slab) power=geoSlabPower[layer][i];
+        } else {
+            c.key=geoKey(origin+offset,seed);
+            if(slab) power=geoPower(c.key);
+        }
         c.d=(float3(offset)-local+(geoRandom(c.key)-.5)*(slab?.42:.24))*stride;
         c.score=dot(c.d,c.d);
-        if(slab) c.score-=6.*pow(geoUnit(geoAvalanche(c.key^0x79aaf893u)),23./15.625);
+        if(slab) c.score-=6.*power;
         geoConsider(pair,c);
     }
 }
@@ -202,15 +242,15 @@ float geoFissure(GeoPair p,float3 q,uint seed,float chance) {
     return cut*(1.-smoothstep(.028,.115,s))*(1.-smoothstep(.42,1.,age))*
         guard*smoothstep(0.,.14,p.third-p.b.score);
 }
-GeoObject geoLayer(float3 world,uint seed,uint octaves,GeoControls controls) {
+GeoObject geoLayer(float3 world,uint seed,uint octaves,GeoControls controls,uint layer) {
     float3 p=world*(10./128.);
     float3 warp=(float3(geoNoise(p*1.2,seed+7),geoNoise(p*1.2,seed+19),
                         geoNoise(p*1.2,seed+47))-.5)*(.39*controls.warp);
     float3 q=p+warp;
     GeoPair pair=(GeoPair)0;
     pair.a.score=pair.b.score=pair.third=1.e5;
-    geoBlocks(pair,q,seed,false);
-    geoBlocks(pair,q,seed^0x9fe5a9c7u,true);
+    geoBlocks(pair,q,seed,false,layer);
+    geoBlocks(pair,q,seed^0x9fe5a9c7u,true,layer);
     GeoObject rock;
     rock.h=geoBlockHeight(pair.a,warp,octaves);
     rock.key=pair.a.key;
@@ -506,8 +546,8 @@ GeoSample geoGenerate(float3 world,float4 weights,uint seed,uint octaves,float4 
     float bedding=controls.bedding;
     float3 p=world/128.;
     octaves=clamp(octaves,1u,20u);
-    GeoObject a=geoLayer(world,seed,octaves,controls);
-    GeoObject b=geoLayer(world,seed^0x7552649du,octaves,controls);
+    GeoObject a=geoLayer(world,seed,octaves,controls,0);
+    GeoObject b=geoLayer(world,seed^0x7552649du,octaves,controls,1);
     b.h-=.015;
     GeoObject rock=a;
     if(b.h>rock.h) rock=b;

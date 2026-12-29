@@ -6,10 +6,11 @@
 #define Product "ISOLITH Editor"
 #define ProductId "ISOLITH.Editor"
 #define Editor "EditorApp.exe"
-#define Startup "--backend auto --scene assets/scenes/Foundry.scene"
+#define Startup "--backend dx12 --scene assets/scenes/Mountain.scene --initial-camera 0 69.94 -30 0.30 6"
 
 [Setup]
-AppId={#ProductId}
+AppId={code:InstallIdentity}
+Uninstallable=yes
 AppName={#Product}
 AppVersion={#BuildVersion}
 AppPublisher=ISOLITH
@@ -21,7 +22,7 @@ VersionInfoProductName={#Product}
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
-DefaultDirName={localappdata}\Programs\ISOLITH
+DefaultDirName={code:DefaultPath}
 DisableDirPage=no
 DisableProgramGroupPage=yes
 DisableWelcomePage=no
@@ -29,7 +30,7 @@ WizardStyle=modern
 WizardImageFile={#Artwork}\Welcome.bmp
 WizardSmallImageFile={#Artwork}\Header.bmp
 WizardImageStretch=yes
-SetupIconFile=..\assets\branding\ISOLITH.ico
+SetupIconFile={#Package}\seed\assets\branding\ISOLITH.ico
 OutputBaseFilename=ISOLITH-Editor-{#BuildVersion}-win-x64-Setup
 Compression=lzma2/fast
 SolidCompression=yes
@@ -40,21 +41,38 @@ CloseApplications=no
 WelcomeLabel2=Install [name/ver] for your Windows account.%n%nIncludes CUDA and DirectX 12, MountainCaves, Canyon, Mountain and SplineGallery. Your projects remain in your personal folders.%n%nClose the editor before continuing.
 
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked; Check: NormalInstall
 
 [Files]
 ; Only staged runtime inputs and read-only seeds are owned by Setup.
 Source: "{#Package}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 
 [Icons]
-Name: "{userprograms}\ISOLITH Cinematic MountainCaves"; Filename: "{app}\LaunchCinematicMountainCaves.cmd"; WorkingDir: "{app}"; IconFilename: "{app}\{#Editor}"
-Name: "{userprograms}\{#Product}"; Filename: "{app}\{#Editor}"; Parameters: "{#Startup}"; WorkingDir: "{app}"
-Name: "{userdesktop}\{#Product}"; Filename: "{app}\{#Editor}"; Parameters: "{#Startup}"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{userprograms}\ISOLITH Cinematic MountainCaves"; Filename: "{app}\LaunchCinematicMountainCaves.cmd"; WorkingDir: "{app}"; IconFilename: "{app}\{#Editor}"; Check: NormalInstall
+Name: "{userprograms}\{#Product}"; Filename: "{app}\{#Editor}"; Parameters: "{#Startup}"; WorkingDir: "{app}"; Check: NormalInstall
+Name: "{userdesktop}\{#Product}"; Filename: "{app}\{#Editor}"; Parameters: "{#Startup}"; WorkingDir: "{app}"; Tasks: desktopicon; Check: NormalInstall
 
 [Run]
-Filename: "{app}\{#Editor}"; Parameters: "{#Startup}"; Description: "{cm:LaunchProgram,{#Product}}"; WorkingDir: "{app}"; Flags: nowait postinstall unchecked skipifsilent
+Filename: "{app}\{#Editor}"; Parameters: "{#Startup}"; Description: "{cm:LaunchProgram,{#Product}}"; WorkingDir: "{app}"; Flags: nowait postinstall unchecked skipifsilent; Check: NormalInstall
 
 [Code]
+function NormalInstall: Boolean;
+begin
+  Result := ExpandConstant('{param:QUALIFY|0}') <> '1';
+end;
+
+function InstallIdentity(Param: String): String;
+begin
+  Result := '{#ProductId}';
+  if not NormalInstall then Result := Result + '.Qualification';
+end;
+
+function DefaultPath(Param: String): String;
+begin
+  Result := ExpandConstant('{localappdata}\Programs\ISOLITH');
+  if not NormalInstall then Result := Result + '-Qualification';
+end;
+
 function DirIsEmpty(const Directory: String): Boolean;
 var
   Item: TFindRec;
@@ -79,6 +97,18 @@ var
 begin
   Result := '';
   Target := AddBackslash(ExpandConstant('{app}'));
+  if not NormalInstall then begin
+    { Qualification never upgrades an existing entry or targets the user's installation. }
+    if RegKeyExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#ProductId}.Qualification_is1') or
+       RegKeyExists(HKLM, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#ProductId}.Qualification_is1') then
+      Result := 'A qualification install is already registered.'
+    else if (CompareText(Target, AddBackslash(ExpandConstant('{localappdata}\Programs\ISOLITH'))) = 0) or
+       (RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#ProductId}_is1',
+          'InstallLocation', Previous) and (CompareText(Target, AddBackslash(Previous)) = 0)) or
+       (DirExists(Target) and not DirIsEmpty(Target)) then
+      Result := 'Choose an empty, independent folder for qualification.';
+    exit;
+  end;
   { Never claim a portable copy or an existing project as an installation.
     Only the registered per-user install may be upgraded in place. }
   if RegQueryStringValue(HKCU,

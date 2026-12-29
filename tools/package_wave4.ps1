@@ -15,6 +15,11 @@ Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
     $manifest = if ($Wave51) { "wave51" } elseif ($Wave5) { "wave5" } else { "wave4" }
     $root = (Get-Location).Path
+    if ($VerifiedInputs) {
+        $map = Get-Content -LiteralPath $VerifiedInputs -Raw | ConvertFrom-Json -AsHashtable
+        $head = git rev-parse HEAD
+        if ($LASTEXITCODE -or $map.commit -ne $head) { throw 'Resolve the asset map again at this commit' }
+    }
     $Destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
     foreach ($mode in 'dx','cu') {
         if ($DxOnly -and $mode -eq 'cu') { continue }
@@ -50,17 +55,23 @@ try {
             if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash "$runtime/$path").Hash) { throw "Stale $path" }
             $files[$path] = "$runtime/$path"
         }
+        $field='shaders/Mountain.vvf'
+        if (Test-Path -LiteralPath "$runtime/$field" -PathType Leaf) {
+            $files[$field]="$runtime/$field"
+        }
         if ($mode -eq 'cu') {
             $files['EditorCuda.exe']="$runtime/EditorCuda.exe"
             foreach ($file in Get-ChildItem "$runtime/shaders/*.ptx" -File) { $files["shaders/$($file.Name)"]=$file.FullName }
-            if (!$files.Contains('shaders/composite.ptx')) { throw 'Missing CUDA terrain kernels' }
+            foreach ($kernel in 'mc','csg_eval','composite','render') {
+                if (!$files.Contains("shaders/$kernel.ptx")) { throw "Missing CUDA kernel $kernel" }
+            }
         }
         foreach ($asset in 'scenes/Foundry.scene','scenes/Big.scene','materials/NewMaterial.mat','DamagedHelmet.gltf',
                            'DamagedHelmet.bin','Default_albedo.jpg','Default_AO.jpg','Default_emissive.jpg',
                            'Default_metalRoughness.jpg','Default_normal.jpg','branding/ISOLITH.ico','branding/ISOLITH.png') {
             $key="assets/$asset"
             $files[$key]=if ($VerifiedInputs) {
-                (Get-Content -LiteralPath $VerifiedInputs -Raw | ConvertFrom-Json).assets.$key.source
+                $map.assets[$key].source
             } else { $key }
         }
         [void](New-Item -ItemType Directory -Path "$dest/config")

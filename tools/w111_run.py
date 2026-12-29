@@ -72,7 +72,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('out', type=Path)
     parser.add_argument('cases', nargs='+', choices=['normal', 'normalCave', 'stationary', 'sweep', 'unculled',
-                        'caves', 'stroke', 'fly', 'frontal', 'oblique', 'reopen'])
+                        'island', 'caves', 'stroke', 'fly', 'frontal', 'oblique', 'reopen'])
     args = parser.parse_args()
     runtime = Path('out/dev/src/editor').resolve()
     rev = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
@@ -98,6 +98,17 @@ def main():
             mode = ''
         elif case in ('sweep', 'caves', 'unculled'):
             script, count = sweep(caves), 175
+        elif case == 'island':
+            # Temporary disconnected overhang above the mountain and a closed internal void.
+            pose = [-105.47, 39, 3, .32, 16]
+            script = [shot(36,'unchanged'),
+                      dict(op='voxel',atFrame=40,dabs=[dict(tool='add',center=[-104,36,19.53],
+                                                           radius=3.0,strength=1)]),
+                      shot(96,'separate solid'),
+                      dict(op='voxel',atFrame=100,dabs=[dict(tool='subtract',center=[-104,36,19.53],
+                                                             radius=1.5,strength=1)]),
+                      shot(158,'enclosed void'),view(161,section=False,visible=False)]
+            count = 195
         elif case == 'fly':
             script, count = fly(), 195
         elif case == 'stroke':

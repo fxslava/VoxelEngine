@@ -33,6 +33,7 @@ void ResetGrass(uint3 tid:SV_DispatchThreadID) {
     uint i=tid.x;
     if(i<3*bitWords) bits[i]=0;
     if(i<32) stats[i]=0;
+    if(i<=2048) stats[32+i]=0;
     if(i<3) {
         uint references=bladeCount[i]*(15u-6u*i);
         uint offset=i*(indexedDraw ? 20u : 16u);
@@ -103,7 +104,7 @@ Pixel GrassVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
     }
     o.color=sqrt(saturate(shaded));
     if(displayMode==4) o.color=drawLod==0?float3(.2,1,.38):drawLod==1?float3(1,.65,.1):float3(.28,.65,1);
-    if(displayMode==5) o.color=(info.dirty&(2<<drawLod))?float3(1,.08,.23):.25+.75*frac(float3(.618,.377,.781)*(slot+1));
+    if(displayMode==5) o.color=(info.dirty&(2u<<drawLod))?float3(1,.08,.23):.25+.75*frac(float3(.618,.377,.781)*(slot+1));
     return o;
 }
 float4 GrassPS(Pixel i):SV_Target {

@@ -106,11 +106,14 @@ class GrassPass {
                  capacities[0],capacities[1],capacities[2],total*16,real?"VVM":"constant");
         return total*16;
     }
+    static constexpr U rootBins=2048;
+    static constexpr U statsBytes=132+rootBins*4;
     struct Frame {
         Buffer upload,readback,pyramid,depth;
         Ptr<ID3D12DescriptorHeap> dsv;
         Stats pools;
-        U number=0;
+        U number=0,revision=0;
+        DirectX::XMFLOAT3 eye{};
         bool valid=false;
     };
     struct Data {rgResourceHandle world,albedo,output;};
@@ -283,13 +286,13 @@ class GrassPass {
         const U geometry=configure();
         if(indexed) createBladeIndices();
         const U sizes[]={layout.patchCount*48,geometry,3*layout.bitWords*4,votes,
-                         3*layout.patchCount*4,3*argStride,0,128};
+                         3*layout.patchCount*4,3*argStride,0,statsBytes};
         for(U i=0;i<8;++i) if(sizes[i])
             buffers[i]=allocate(sizes[i],D3D12_HEAP_TYPE_DEFAULT,L"Grass persistent storage");
         frames.resize(ctx.device->getSettings().frameCount);
         for(auto& f:frames) {
             f.upload=allocate(chunkOffset+chunkCount*sizeof(grass::Chunk),D3D12_HEAP_TYPE_UPLOAD,L"Grass plan");
-            f.readback=allocate(votes+128+3*argStride,D3D12_HEAP_TYPE_READBACK,L"Grass demand");
+            f.readback=allocate(votes+statsBytes+3*argStride,D3D12_HEAP_TYPE_READBACK,L"Grass demand");
         }
         if(auto path=std::getenv("ISOLITH_GRASS_TRACE")) {
             trace.open(path);
@@ -297,23 +300,41 @@ class GrassPass {
             for(U i=0;i<32;++i) trace<<",s"<<i;
             trace<<",draw0,draw1,draw2";
             for(U i=0;i<3;++i) trace<<",resident"<<i<<",evicted"<<i<<",denied"<<i;
-            trace<<",capacity0,capacity1,capacity2,indexed";
+            trace<<",capacity0,capacity1,capacity2,indexed,rootBins,missingRoots,instanceBytes";
             trace<<'\n';
         }
     }
-    void plan(const RenderContext& ctx,Frame& f,const Params& p) {
+    void plan(const RenderContext& ctx,Frame& f,const Params& p,TerrainMaterialView terrain) {
         edits.update(ctx,zones,p.eye.x,p.eye.z,p.spacing);
         auto chunks=zones.plan(p.eye.x,p.eye.z,p.spacing,p.frame);
         auto* v=f.valid?static_cast<const U*>(map(f.readback,true)):nullptr;
         pools.plan(chunks,v,p.frame);
+        if(v && terrain.requests && f.revision==terrain.revision && !legacy) {
+            const auto& g=terrain.grid;
+            const auto* bins=v+votes/4+32;
+            for(U i=0;i<rootBins;++i) {
+                if(!bins[i]) continue;
+                U id=bins[i]-1, lod=id>>29;
+                float scale=g.w*float(4u<<lod);
+                terrain.requests->push_back({
+                    int(id&1023)-512+int(std::floor((f.eye.x-g.x)/scale)),
+                    int((id>>10)&511)-256+int(std::floor((f.eye.y-g.y)/scale)),
+                    int((id>>19)&1023)-512+int(std::floor((f.eye.z-g.z)/scale)),int(lod)-4});
+            }
+        }
+        f.eye=p.eye;
+        f.revision=terrain.revision;
         if(v) {
             if(trace.is_open()) {
                 trace<<f.number;
                 for(U i=0;i<32;++i) trace<<','<<v[votes/4+i];
-                for(U i=0;i<3;++i) trace<<','<<v[votes/4+33+i*(argStride/4)];
+                for(U i=0;i<3;++i) trace<<','<<v[(votes+statsBytes)/4+1+i*(argStride/4)];
                 for(auto& s:f.pools) trace<<','<<s.resident<<','<<s.evicted<<','<<s.denied;
                 for(U capacity:capacities) trace<<','<<capacity;
-                trace<<','<<U(indexed);
+                const U stores=v[votes/4+30];
+                const U seeded=v[votes/4+2];
+                trace<<','<<U(indexed)<<','<<rootBins<<','<<v[votes/4+32+rootBins]
+                     <<','<<(legacy ? 48*stores : 48*seeded+8*(stores-seeded));
                 trace<<'\n';
             }
             f.readback->Unmap(0,nullptr);
@@ -379,7 +400,7 @@ class GrassPass {
         auto& f=frames[ctx.frameIndex];
         {
             vgtrace::Scope residency("Grass CPU residency");
-            plan(ctx,f,p);
+            plan(ctx,f,p,terrain);
         }
         f.pyramid=buffers[6];
         auto* cmd=list.getGraphicsCommandList();
@@ -419,7 +440,7 @@ class GrassPass {
             b.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;
             cmd->ResourceBarrier(1,&b);
         };
-        dispatch(0,(3*p.bitWords+255)/256);
+        dispatch(0,(std::max(rootBins+1,3*p.bitWords)+255)/256);
         setup.finish();
         {
             rhi::GraphicsDetail time(cmd,"Grass HiZ");
@@ -440,7 +461,7 @@ class GrassPass {
         const State states[]={vs,vs,ua,copy,vs,indirectState,pixel,copy};
         for(U i=0;i<8;++i) if(states[i]!=ua) transition(i,ua,states[i]);
         cmd->CopyBufferRegion(f.readback.Get(),0,buffers[3].Get(),0,votes);
-        cmd->CopyBufferRegion(f.readback.Get(),votes,buffers[7].Get(),0,128);
+        cmd->CopyBufferRegion(f.readback.Get(),votes,buffers[7].Get(),0,statsBytes);
         transfer.finish();
         rhi::GraphicsDetail time(cmd,"Grass indirect raster");
         // The visibility pyramid describes opaque terrain. Give blades
@@ -504,7 +525,7 @@ class GrassPass {
         time.finish();
         rhi::GraphicsDetail release(cmd,"Grass feedback and release");
         transition(5,indirectState,copy);
-        cmd->CopyBufferRegion(f.readback.Get(),votes+128,buffers[5].Get(),0,3*argStride);
+        cmd->CopyBufferRegion(f.readback.Get(),votes+statsBytes,buffers[5].Get(),0,3*argStride);
         for(U i=0;i<8;++i) transition(i,i==5?copy:states[i],D3D12_RESOURCE_STATE_COMMON);
     }
 public:

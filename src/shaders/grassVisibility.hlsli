@@ -121,6 +121,10 @@ void Visibility(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     if(chunk==0 && lane==0) stats[31]=WaveGetLaneCount();
 #endif
     uint identity = chunks[chunk].identity;
+    [branch] if(grassOutsideRange(chunks[chunk])) {
+        if(lane<4) feedback[4*chunk+lane]=lane ? 0 : identity;
+        return;
+    }
     if (lane<8) grassTotals[lane] = 0;
     GroupMemoryBarrierWithGroupSync();
     uint index = chunk*256+lane;

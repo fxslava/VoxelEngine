@@ -27,9 +27,27 @@ BladeVertex grassVertex(float4 orientation,uint rootXZ,uint albedo,float3 offset
     return result;
 }
 
-// All vertices of a blade share one real, unlit root sample. A high bit
-// distinguishes valid black from a missing footprint. Square-root encoding
-// preserves dark albedos without enlarging the persistent geometry pool.
+// Only material misses need more demand. Match w6Feedback's camera-relative
+// brick encoding. Hash collisions defer hints until a later publication.
+void requestRootLevel(float3 pos,uint lod) {
+    float pitch=w6Grid.w*float(1u<<lod);
+    int3 origin=int3(floor((eye-w6Grid.xyz)/(pitch*4)));
+    int3 q=int3(floor((pos-w6Grid.xyz)/pitch));
+    int3 lo=q>>2, hi=(q+1)>>2;
+    [loop] for(int z=lo.z;z<=hi.z;++z)
+    [loop] for(int y=lo.y;y<=hi.y;++y)
+    [loop] for(int x=lo.x;x<=hi.x;++x) {
+        int3 key=int3(x,y,z);
+        int3 r=key-origin+int3(512,256,512);
+        if(any(r<0)||any(r>=int3(1024,512,1024))) continue;
+        if(w6Slot(key,lod)!=~0u) continue;
+        uint id=1u+uint(r.x)+(uint(r.y)<<10)+(uint(r.z)<<19)+(lod<<29);
+        uint ignored;
+        InterlockedCompareExchange(stats[32+(w6Hash(key,lod)&2047)],0,id,ignored);
+    }
+}
+// Shared by every vertex of a blade. The top bit distinguishes valid
+// black from an absent sample. Square-root encoding preserves dark albedos.
 uint bakeGrassRoot(Instance plant,uint rootXZ,inout uint3 samples) {
     float2 xz=f16tof32(uint2(rootXZ,rootXZ>>16)&65535u);
     float3 pos=bladeRoot(plant,xz);
@@ -42,7 +60,15 @@ uint bakeGrassRoot(Instance plant,uint rootXZ,inout uint3 samples) {
     bool missing;
     float level;
     W6Material m=w6Resolve(pos,missing,level);
+    [branch] if(missing) {
+        float requested=w6Level(pos);
+        requestRootLevel(pos,uint(requested));
+        if(frac(requested)>0) requestRootLevel(pos,uint(ceil(requested)));
+    }
     if(m.slot==~0u) {
+#ifdef GRASS_TRACE_WRITES
+        InterlockedAdd(stats[32+2048],1);
+#endif
         samples.z++;
         return 0;
     }
@@ -114,6 +140,15 @@ void emitGrassBlade(Instance plant,uint address,uint lod,uint seed,uint rootXZ,u
 void Generate(uint3 groupId : SV_GroupID,uint lane : SV_GroupIndex) {
     Chunk chunk=chunks[groupId.x];
     if(!chunk.identity) return;
+    // No ready slot means no candidate in this chunk can consume a sample.
+    // Preserve visibility demand while bypassing every material lane.
+    if(all(chunk.slot==~0u)) {
+        if(lane<3) {
+            uint demand=feedback[4*groupId.x+1+lane];
+            if(demand) InterlockedAdd(stats[22],demand);
+        }
+        return;
+    }
     if(lane<3) {
         uint visible=feedback[4*groupId.x+1+lane];
         if(visible) InterlockedAdd(stats[chunk.slot[lane]==0xffffffffu ? 22u : 23u],visible);

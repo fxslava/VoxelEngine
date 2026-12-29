@@ -50,39 +50,6 @@ bool w6Filter(float3 world,uint lod,out W6Material result) {
         if(opposite==~0u)return false;
     }
 #endif
-#ifdef W6_FOOTPRINT
-    // Resolve each distinct 4^3 owner before filtering. The two opposite
-    // corners cover interior and face samples. An edge needs two more
-    // owners, and a three-axis crossing needs the four remaining ones.
-    uint firstAxis=crossing & (0u-crossing);
-    uint otherAxes=crossing ^ firstAxis;
-    uint firstSlot=result.slot, otherSlot=opposite;
-    uint4 corners=0;
-    [branch] if(otherAxes!=0) {
-        int3 delta=int3(firstAxis==1,firstAxis==2,firstAxis==4);
-        firstSlot=w6Slot(lo+delta,lod);
-        otherSlot=w6Slot(hi-delta,lod);
-        if(firstSlot==~0u || otherSlot==~0u)return false;
-        [branch] if(crossing==7u) {
-            // X is firstAxis. 0/1/6/7 are already resident.
-            corners.x=w6Slot(lo+int3(0,1,0),lod);
-            corners.y=w6Slot(lo+int3(1,1,0),lod);
-            corners.z=w6Slot(lo+int3(0,0,1),lod);
-            corners.w=w6Slot(lo+int3(1,0,1),lod);
-            if(any(corners==~0u))return false;
-        }
-    }
-    // Constant tap offsets expose independent loads to the compiler. Keep
-    // sample positions, gamma transfer and accumulation order unchanged.
-    [unroll] for(uint i=0;i<8;i++) {
-        int3 offset=int3(i&1,(i>>1)&1,i>>2);
-        int3 tap=base+offset;
-        uint owner=i&crossing;
-        uint slot=owner==0 ? result.slot :
-                  owner==crossing ? opposite :
-                  owner==firstAxis ? firstSlot : otherSlot;
-        if(i>=2 && i<=5 && crossing==7u)slot=corners[(i-2)&3];
-#else
     // Share an owner for taps in the same 4^3 payload. A boundary sample
     // fetches the neighbor's own payload, with no privately duplicated halo.
     [loop] for(uint i=0;i<8;i++) {
@@ -103,7 +70,6 @@ bool w6Filter(float3 world,uint lod,out W6Material result) {
             slot=w6Slot(key,lod);
             if(slot==~0u) return false;
         }
-#endif
 #endif
         uint3 local=asuint(tap)&3u;
         uint index=local.x+(local.y<<2)+(local.z<<4);

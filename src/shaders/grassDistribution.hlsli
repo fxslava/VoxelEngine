@@ -142,6 +142,14 @@ float3 bladeRoot(Instance patchData,float2 xz) {
     return pos;
 }
 
+// Every jittered root lies inside its chunk's XZ rectangle. Only skip
+// retained chunks. Newly seeded chunks still initialize every instance.
+bool grassOutsideRange(Chunk chunk) {
+    float edge=16.f*spacing;
+    float2 delta=max(abs(eye.xz-(float2(chunk.key)+.5f)*edge)-.5f*edge,0);
+    return !(chunk.dirty&1u) && dot(delta,delta)>(rangeM+.01f)*(rangeM+.01f);
+}
+
 // Counters 0..7: resident chunks, regenerated chunks, generated candidates,
 // retained candidates, projected roots, terrain matches, mask evaluations,
 // live instances. Aggregate in shared memory before publishing per group.
@@ -151,6 +159,13 @@ groupshared uint distributionCounts[5];
 void Distribute(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex) {
     Chunk chunk=chunks[groupId.x];
     if(chunk.identity==0) return;
+    [branch] if(grassOutsideRange(chunk)) {
+        if(lane==0) {
+            InterlockedAdd(stats[0],1);
+            InterlockedAdd(stats[3],256);
+        }
+        return;
+    }
     if(lane<5) distributionCounts[lane]=0;
     GroupMemoryBarrierWithGroupSync();
     uint index=groupId.x*256u + lane;
@@ -158,6 +173,7 @@ void Distribute(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex) {
     Instance root;
     [branch] if(dirty) root=distributionSeed(chunk.key,lane);
     else root=instances[index];
+    float2 previous=float2(root.pos.y,root.weight);
     bool inside=all(abs(root.pos.xz)<1000.0);
     bool inView=false, matched=false, fringe=false;
     [branch] if(inside) matched=distributionSurface(root,dirty,inView,fringe);
@@ -173,10 +189,18 @@ void Distribute(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex) {
                 root.weight=weight;
             InterlockedAdd(distributionCounts[2],1);
         }
-        instances[index]=root;
+        // The entire record is immutable except for projected height,
+        // mask weight and material stamps (owned by Generate).
+        if(dirty || legacyTint || any(previous!=float2(root.pos.y,root.weight))) {
+            if(dirty || legacyTint) instances[index]=root;
+            else {
+                instances[index].pos.y=root.pos.y;
+                instances[index].weight=root.weight;
+            }
 #ifdef GRASS_TRACE_WRITES
-        InterlockedAdd(distributionCounts[4],1);
+            InterlockedAdd(distributionCounts[4],1);
 #endif
+        }
     }
     if(root.weight>0) InterlockedAdd(distributionCounts[3],1);
     GroupMemoryBarrierWithGroupSync();

@@ -11,6 +11,7 @@
 #endif
 #include <cstdlib>
 #include <memory>
+#include <unordered_set>
 
 namespace renderer {
 class MaterialPass {
@@ -54,7 +55,7 @@ class MaterialPass {
     std::unique_ptr<Buffer> latent;
     rhi::bindlessIndex poolView, poolWrite, tableView, latentView;
     wave6::Atlas atlas;
-    std::vector<Key> demand;
+    std::vector<Key> demand,rootRequests;
     std::vector<U> index;
     std::ofstream trace,oracle;
     U frame=0,freeze=0,dumpCount=0;
@@ -306,11 +307,11 @@ public:
         l.w6Pool=poolView.index;l.w6Table=tableView.index;
         l.w6Enabled=s.enabled;l.w6View=U(s.view);l.w6Grid={s.ox,s.oy,s.oz,s.step/16.f};
     }
-    TerrainMaterialView materialView() const {
+    TerrainMaterialView materialView() {
         const auto& s=wave6::settings;
         if(!s.enabled || frames.empty()) return {};
         return {pool.getGpuAddress(),table.getGpuAddress(),
-                {s.ox,s.oy,s.oz,s.step/16.f}, revision, publication};
+                {s.ox,s.oy,s.oz,s.step/16.f}, revision, publication,&rootRequests};
     }
     void schedule(renderGraph& graph,const RenderContext& ctx){
         auto& s=wave6::settings;
@@ -328,6 +329,17 @@ public:
         ++frame;
         if(freeze&&frame>=freeze)s.decode=false;
         bool reset=atlas.configure(s);
+        // Roots can be behind the bottom edge while their blades are visible.
+        // Keep the entire terrain list first and only spend spare capacity.
+        if(!reset && !rootRequests.empty() && demand.size()<atlas.decoded.capacity()) {
+            std::unordered_set<Key,wave6::Hash> extra(rootRequests.begin(),rootRequests.end());
+            for(auto key:demand) extra.erase(key);
+            for(auto key:extra) {
+                if(demand.size()>=atlas.decoded.capacity()) break;
+                demand.push_back(key);
+            }
+        }
+        rootRequests.clear();
         auto batch=atlas.plan(demand,s,batchSize);
         // Changes to the field, layout, seed or gain invalidate baked colors.
         // Ordinary residency changes only wake incomplete footprints.

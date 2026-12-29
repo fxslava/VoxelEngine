@@ -1,4 +1,5 @@
 #pragma once
+#include "material/contract.h"
 #include <cstdint>
 #include <DirectXMath.h>
 
@@ -10,5 +11,8 @@ struct TerrainMaterialView {
     uint64_t pool=0, table=0;
     DirectX::XMFLOAT4 grid{};
     uint32_t revision=0, publication=0;
+    // Render-thread mailbox owned by MaterialPass. Feedback is harvested
+    // only after its frame fence and consumed by the next atlas plan.
+    std::vector<wave6::Key>* requests=nullptr;
 };
 }

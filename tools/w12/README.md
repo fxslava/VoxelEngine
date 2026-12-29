@@ -28,6 +28,8 @@ foreach ($test in 'bands','axes','confirm') {
 }
 py -3.12 -B tools/w12/bands.py $out render
 py -3.12 -B tools/w12/gallery.py $out $archive
+py -3.12 -B tools/w12/horizon.py $out $archive
+py -3.12 -B tools/w12/ablation.py $out $archive
 ```
 
 The executable chooses the hardware Intel UHD 630 explicitly. Every dispatch has its own pair of GPU timestamps on the direct queue. Readback follows the second timestamp. The harness waits for the fence before accessing the mapped result. Shader compilation, pipeline creation, disk writes and offline rendering are outside the measured interval. The tests use no wave intrinsics or fixed subgroup widths. Driver register spills, occupancy and lane divergence were unavailable through this timestamp harness.

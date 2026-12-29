@@ -52,39 +52,100 @@ launches = {
     'NeutralModeling':('Canyon','0 544 -28 0.1 30',1),
 }
 
-def assemble(root,inputs):
+def release_assets(inputs, revision):
+    """Only copy inputs named by HEAD, even when supplied via a private resolver map."""
+    manifest=read(inputs) if inputs.is_file() else None
+    if manifest:
+        check(manifest['commit']==revision, 'Resolve the asset map again at this commit')
+    tracking={}
+    for line in git('ls-tree','-r','HEAD','--','assets').splitlines():
+        meta,key=line.split('\t',1)
+        tracking[key]=meta.split()[2]
+    # Stock Mountain replaces the historical virtual copy. Its old terrain
+    # is already bundled for LongRun. Import-only source images stay offline.
+    required={k for k in read(repo/'tools/distribution-assets.json') if not k.startswith('MountainVirtual.')}
+    required.update(('Mountain.scene','Mountain.w6.json','Mountain.layers/0123456789abcdef.voxel'))
+    names={'assets/scenes/'+k for k in required}
+    names.update(k for k in tracking if k.startswith(('assets/Default_', 'assets/DamagedHelmet.',
+                                                      'assets/branding/', 'assets/materials/')))
+    names.add('assets/mountain_raw.r32')
+    sources, hashes={},{}
+    for key in sorted(names):
+        blob=tracking[key]
+        entry=manifest['assets'][key] if manifest else None
+        path=Path(entry['source']) if entry else inputs/key.removeprefix('assets/')
+        check(path.is_file(),f'Missing release asset {key}')
+        data=subprocess.check_output(['git','cat-file','blob',blob],cwd=repo)
+        pointer=re.fullmatch(rb'version https://git-lfs.github.com/spec/v1\noid sha256:([a-f0-9]{64})\nsize (\d+)\n?',data)
+        if pointer:
+            oid=pointer[1].decode()
+            check(path.stat().st_size==int(pointer[2]),f'Wrong LFS size for {key}')
+            # The digest of each actual packaged copy is checked against this OID.
+            hashes[key]=oid
+        else:
+            oid=blob
+            check(git('hash-object','--path='+key,str(path))==oid,f'Git input differs from HEAD: {key}')
+            hashes[key]=sha(path)
+        if entry:
+            check(entry['oid']==oid, f'Stale object ID for {key}')
+        sources[key]=path
+    return sources, hashes
+
+
+def release_launches():
+    # Keep the older "launches" table for the historical evaluation scripts.
+    pose='0 69.94 -30 0.30 6'
+    result=dict(launches, Foundry=('Foundry','',0))
+    for key in ('Editor','DX12','Mountain','MountainP7a','MountainCaves','MountainCavesP7a'):
+        result[key]=('MountainCaves' if 'Caves' in key else 'Mountain',pose,0)
+    result['CinematicMountain']=('Mountain',*launches['CinematicMountain'][1:])
+    return result
+
+
+def assemble(root,inputs,dx_build=repo/'out/w4-dx',cu_build=repo/'out/w4-cu'):
     revision=git('rev-parse','HEAD')
     version=re.search(r'project\(DX12App VERSION ([0-9.]+)',(repo/'CMakeLists.txt').read_text())[1]
-    base=git('rev-parse','develop')
-    check(not git('diff','--name-only',base,'HEAD','--','src','CMakeLists.txt','cmake','assets'), 'Runtime differs from develop')
-    write(root/'Reports/runtime.json',dict(develop=base,tooling=revision,version=version))
-    expected=read(repo/'tools/distribution-assets.json')
-    scenes=inputs/'scenes'
-    for k,h in expected.items():
-        check(sha(scenes/k)==h,k)
+    check(not git('status','--porcelain'), 'Commit the tested runtime and packaging tools first')
+    sources,asset_hashes=release_assets(inputs,revision)
+    write(root/'Reports/runtime.json',dict(runtime=revision,tooling=revision,version=version))
+    scenes={k.removeprefix('assets/scenes/'):p for k,p in sources.items() if k.startswith('assets/scenes/')}
+    expected={k:asset_hashes['assets/scenes/'+k] for k in scenes}
+    for k in expected:
         if k.endswith('.scene'):
-            snap=read(scenes/k).get('voxelSnapshot')
+            scene=read(scenes[k])
+            snap=scene.get('voxelSnapshot')
+            folder=Path(k).stem+'.layers/'
             if snap:
-                key=Path(k).stem+'.layers/'+snap['id']+'/terrain.vta'
-                check(key in expected and (scenes/key).stat().st_size==snap['files']['terrain.vta']['bytes'],k)
+                folder+=snap['id']+'/'
+                for file,meta in snap['files'].items():
+                    check((folder+file) in scenes and scenes[folder+file].stat().st_size==meta['bytes'],k)
+            for entity in scene.get('entities',[]):
+                if entity.get('voxelLayer',{}).get('source'):
+                    check(folder+entity['uuid']+'.voxel' in scenes,k)
         if k.endswith('.w6.json'):
-            check(read(scenes/k)['field'] in expected,k)
+            check(read(scenes[k])['field'] in expected,k)
+    launches=release_launches()
+    check(all(scene+'.scene' in expected for scene,_,_ in launches.values()),'Missing launch scene')
     write(root/'Assets/Environments/launches.json',launches)
     write(root/'Assets/Materials/fields.json',{k:h for k,h in expected.items() if k.endswith(('.w6f','.w6.json'))})
     write(root/'Assets/Scenes/catalog.json',dict(relativeTo='../../Portable/assets/scenes',sha256=expected))
     for k in expected:
         if k.endswith(('.scene','.json','.w6f')):
-            copy(scenes/k,root/'Assets'/('Scenes' if k.endswith('.scene') else 'Materials')/k)
+            copy(scenes[k],root/'Assets'/('Scenes' if k.endswith('.scene') else 'Materials')/k)
     copy(repo/'src/editor/input/cinematicPresets.h',root/'Assets/Environments/cinematicPresets.h')
-    for name,mode,flag in [('DX12','dx','OFF'),('Portable','cu','ON')]:
+    field=sha(repo/'research/uhd630/fields/granite/Mountain.vvf')
+    for name,runtime,flag in [('DX12',dx_build,'OFF'),('Portable',cu_build,'ON')]:
         package=root/name
-        runtime=repo/'out'/('w4-'+mode)
         info=read(package/'config/wave4.json')
         check(info['revision']==revision and info['cuda']==flag and info['configuration']=='Release',name)
         check('CMAKE_PROJECT_VERSION:STATIC='+version in (runtime/'CMakeCache.txt').read_text().splitlines(),version)
         (package/'config/wave4.json').unlink()
-        for k in expected:
-            copy(scenes/k,package/'assets/scenes'/k)
+        for key,path in sources.items():
+            if not (package/key).exists():
+                copy(path,package/key)
+        check(sha(package/'shaders/Mountain.vvf')==field,'Stale Mountain.vvf')
+        for shader in ('geoBakeP7a.hlsl','geoGeneratorP7a.hlsli'):
+            check((package/'shaders'/shader).is_file(),shader)
         for exe in package.glob('*.exe'):
             check(sha(exe)==sha(runtime/'src/editor'/exe.name),exe)
             pdb=exe.with_suffix('.pdb').name
@@ -95,16 +156,18 @@ def assemble(root,inputs):
         for key,(scene,pose,preset) in launches.items():
             if name=='DX12' and key=='CUDA':
                 continue
-            backend='dx12' if key=='DX12' or name=='DX12' else 'cuda' if key=='CUDA' else 'auto'
+            backend='cuda' if key=='CUDA' else 'dx12'
             cmd='Launch'+key+'.cmd'
             opts=' --initial-camera '+pose if pose else ''
             overrides=['set ISOLITH_ADAPTIVE=1',f'set ISOLITH_PRESET={preset}','set ISOLITH_STAGE=','set ISOLITH_VIEW=0','set ISOLITH_DIAGNOSTIC=0','set ISOLITH_EV=','set ISOLITH_CAMERA_LIGHT='] if preset else []
+            if key.endswith('P7a'):
+                overrides.append('set "ISOLITH_GEO_GENERATOR=P7a"')
             command(package/cmd,[*overrides,f'EditorApp.exe --scene assets/scenes/{scene}.scene{opts} %* --backend {backend}'])
             if (key=='DX12')==(name=='DX12'):
                 command(root/cmd,[f'call "{name}\\{cmd}" %*'])
         for cmd,actions,count in [('ReplaySunShaft',chamber(),686),('ReplayLightingChamber',original_chamber(),841)]:
             write(package/f'config/{cmd}.json',actions)
-            backend='auto' if name=='Portable' else 'dx12'
+            backend='dx12'
             command(package/(cmd+'.cmd'),['set ISOLITH_ADAPTIVE=1','set "target=captures\\chamber-%RANDOM%-%RANDOM%"','mkdir "%target%" || exit /b 1',
                 f'EditorApp.exe --backend {backend} --no-splash --scene assets/scenes/MountainCaves.scene --headless-size 1280 720 --headless-camera 92 162 -275 --headless-pitch 0.08 --headless-pivot 12 --terrain-script config/{cmd}.json --exit-after-frame {count} --capture-dir "%target%"'])
             command(root/(cmd+'.cmd'),[f'call "Portable\\{cmd}.cmd"'])
@@ -113,8 +176,8 @@ def assemble(root,inputs):
         copy(repo/'tools/JoltPhysics-LICENSE.txt',package/'JoltPhysics-LICENSE.txt')
         copy(repo/'tools/CreateProject.cmd',package/'CreateProject.cmd')
         hashes=files(package)
-        for k,h in expected.items():
-            check(hashes['assets/scenes/'+k]==h,k)
+        for k,h in asset_hashes.items():
+            check(hashes[k]==h,k)
         write(package/'config/distribution.json',dict(version=version,revision=revision,cuda=flag,configuration='Release',sha256=hashes))
         archive=root/'Packages'/f'ISOLITH-{version}-{name}.zip'
         archive.parent.mkdir(exist_ok=True)
@@ -136,7 +199,7 @@ def seal(root):
     sums=root/'SHA256SUMS.txt'
     data={k:h for k,h in files(root).items() if k not in [manifest.name,sums.name,'latest.json']}
     write(manifest,dict(product='ISOLITH Editor',version=version,configuration='Release',commit=info['revision'],
-          runtimeSource=read(root/'Reports/runtime.json')['develop'],symbols=read(root/'Reports/symbols.json'),
+          runtimeSource=read(root/'Reports/runtime.json')['runtime'],symbols=read(root/'Reports/symbols.json'),
           installer=read(root/'Installer/receipt.json'),sha256=data))
     data[manifest.name]=sha(manifest)
     write(root/'latest.json',dict(version=version,commit=info['revision'],directory='.',manifest=manifest.name,
@@ -147,7 +210,7 @@ def seal(root):
 if __name__=='__main__':
     action,root,*args=sys.argv[1:]
     if action=='assemble':
-        assemble(Path(root),Path(args[0]))
+        assemble(Path(root),*map(Path,args))
     elif action=='seal':
         seal(Path(root))
     else:

@@ -632,7 +632,7 @@ uint sectionPair(uint slot, uint axis, uint layer, uint index) {
     uint3 at = axis == 0 ? uint3(layer,u,v) :
               (axis == 1 ? uint3(u,layer,v) : uint3(u,v,layer));
     uint lo = sampleAt(slot, at);
-    at[axis] += 1;
+    at += axis == 0 ? uint3(1,0,0) : (axis == 1 ? uint3(0,1,0) : uint3(0,0,1));
     return lo | (sampleAt(slot, at) << 8);
 }
 
@@ -656,7 +656,7 @@ void CaptureSection(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     uint layer = min(31u, uint(slice));
     if (!tid) {
         float3 origin = float3(page.coord * 32);
-        origin[axis] += layer;
+        origin += axis == 0 ? float3(layer,0,0) : (axis == 1 ? float3(0,layer,0) : float3(0,0,layer));
         counters.Store4(address, asuint(float4(origin, pitch)));
     }
     [loop] for (uint i = 2*tid; i < 1089; i += 512) {

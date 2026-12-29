@@ -383,6 +383,7 @@ namespace editor {
         input.outliner = showOutliner && sceneHierarchy.isOutlinerFocused();
         input.editing = currentMode == EditorMode::Edit;
         input.sculpt = viewportPanel.isSculptMode();
+        if (viewportPanel.isFieldMode()) input.brushReady = true;
         input.sculptAvailable = viewportPanel.canSculpt();
         input.picking = viewportPanel.isPickMode();
         if (!input.sculpt)
@@ -560,7 +561,8 @@ namespace editor {
             const bool terrain = viewportPanel.isSculptMode();
             const auto item = [&](EditorAction action, const char* label, const char* detail, bool available) {
                 std::string text = label;
-                if (terrain) text += " terrain edit";
+                if (viewportPanel.isFieldMode()) text += " field stroke";
+                else if (terrain) text += " terrain edit";
                 else if (detail) text += std::string(" ") + detail;
                 if (ImGui::MenuItem(text.c_str(), keyboard.labelFor(action), false, editable && (terrain || available)))
                     menuHistory = action;
@@ -577,6 +579,9 @@ namespace editor {
 
         if (ImGui::BeginMenu("Window")) {
             ImGui::MenuItem("World Outliner",    nullptr, &showOutliner);
+#ifdef VOXEL_DX12_ONLY
+            ImGui::MenuItem("Voxel Masks", nullptr, &viewportPanel.showFields);
+#endif
             ImGui::MenuItem("Details",           nullptr, &showDetails);
             if (!kProceduralEditor) ImGui::MenuItem("Content Browser", nullptr, &showContentBrowser);
             ImGui::MenuItem("Console",           nullptr, &showConsole);

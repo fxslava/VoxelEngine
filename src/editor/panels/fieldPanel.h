@@ -1,0 +1,49 @@
+#pragma once
+#ifdef VOXEL_DX12_ONLY
+#include "core/fields.h"
+#include "editor/terrainPanel.h"
+#include <future>
+#include <optional>
+
+namespace editor {
+// Owns field gestures independently of terrain history. Surface picks reuse the
+// sculpt sampling cache and run on one worker. Only the UI thread edits fields.
+class FieldPanel {
+public:
+    void draw(EditorScene&, EditorCamera&, ViewportPanel&, EditorShortcuts&,
+              const TerrainPanel::Factory&, bool terrainBusy);
+    void shutdown();
+    bool busy() const;
+    bool preview(compute::svo::TerrainHit&, compute::svo::TerrainDab&) const;
+private:
+    using Point = core::fields::Point;
+    using Desc = core::fields::Desc;
+    using Hit = compute::svo::TerrainHit;
+    struct Ray { Point origin,direction; float range; };
+    struct Pick { compute::svo::TerrainRay state; Hit hit; };
+    void controls(EditorScene&,ViewportPanel&);
+    void properties(EditorScene&, const Desc&);
+    void brushControls(const Desc&);
+    void send(EditorScene&,const Hit&);
+    void cancel();
+    void gestures(EditorScene&, EditorCamera&, ViewportPanel&, EditorShortcuts&, const TerrainPanel::Factory&);
+    void select(core::fields::Id);
+    void demo(EditorScene&, Point);
+    void history(EditorScene&,bool redo);
+    void failed(const char* fallback);
+    bool opened=false, initialized=false, placing=false;
+    Desc draft;
+    core::fields::Brush brush;
+    std::string message;
+    bool confirmLoss=false;
+    float depth=6;
+    std::optional<Hit> cursor, previous;
+    std::optional<Ray> queued,hover;
+    std::future<Pick> query;
+    bool stamping=false;
+    compute::svo::TerrainSampler sampler;
+    std::weak_ptr<compute::svo::VoxelDataProvider> source;
+    uint64_t generation=0, serial=0;
+};
+}
+#endif

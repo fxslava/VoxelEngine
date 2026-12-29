@@ -13,6 +13,7 @@
 #include "scene/sceneSerializer.h"
 #ifdef VOXEL_DX12_ONLY
 #include "scene/maskBinding.h"
+#include "editor/panels/fieldPanel.h"
 #endif
 #include "core/logger.h"
 #include <imgui_internal.h>
@@ -484,6 +485,7 @@ struct TerrainPanel::Impl {
         writing=true;
     }
 #ifdef VOXEL_DX12_ONLY
+    FieldPanel fields;
     // A cached read can still wait behind streaming I/O. Keep at most one
     // inspector job in flight and never join it from the interactive path.
     struct MaskProbe {
@@ -830,7 +832,17 @@ struct TerrainPanel::Impl {
         auto current=editsOf(scene.registry());
         poll(scene,current);
         viewport.setSculptAvailable(bool(current));
-        if(!current || scene.fileBusy() || !viewport.isSculptMode()) {
+#ifdef VOXEL_DX12_ONLY
+        fields.draw(scene,camera,viewport,keys,[&](bool live){
+            return cached(factory(live),current,SampleScope::Visible,true);
+        },busy());
+        if(viewport.isFieldMode()) {
+            TerrainHit hit{};
+            TerrainDab shape;
+            if(fields.preview(hit,shape)) footprint(hit,shape,true,camera,viewport);
+        }
+#endif
+        if(!current || scene.fileBusy() || !viewport.isSculptMode() || viewport.isFieldMode()) {
             abortAdjustment(keys);
             gridReady=false;
             if(!writing || recording) cancel();
@@ -997,7 +1009,12 @@ void TerrainPanel::prepareInput(EditorScene& scene,bool replay) {
     }
     state->poll(scene,editsOf(scene.registry()));
 }
-bool TerrainPanel::busy() const { return state->busy(); }
+bool TerrainPanel::busy() const {
+#ifdef VOXEL_DX12_ONLY
+    if(state->fields.busy()) return true;
+#endif
+    return state->busy();
+}
 bool TerrainPanel::brushReady() const { return state->brushReady(); }
 const TerrainDab& TerrainPanel::brush() const { return state->palette.brush; }
 std::string TerrainPanel::toolId() const { return state->palette.toolId(); }
@@ -1005,6 +1022,9 @@ void TerrainPanel::awaitFramePreview() {
     if(state->recording && state->drag && state->writing) state->drag->awaitPreview();
 }
 void TerrainPanel::shutdown() {
+#ifdef VOXEL_DX12_ONLY
+    state->fields.shutdown();
+#endif
     state->adjustment.finish(false);
     state->cancel();
     if(state->task.valid()) state->task.wait();

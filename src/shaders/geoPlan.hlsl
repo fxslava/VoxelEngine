@@ -194,6 +194,22 @@ bool gpOffer(int4 key,uint token,uint bin,bool direct) {
     return false;
 }
 
+// Bin zero is reserved for current roots. Quantize the contributor
+// distance once, before projection. All contributors in the same tier
+// receive the same additive level cost, without clipping. A comparison at
+// a shared corner therefore remains valid at every coarser level.
+uint2 gpScores(float metres,uint age) {
+    uint policy=uint(cine[4].x);
+    float logDistance=log2(max(.125f,metres));
+    if(!policy) return uint2(1u+uint(clamp(12.f+4.f*logDistance-float(age),0.f,46.f)),0u);
+    if(age>=64u) return uint2(1,0); // overdue beats ordinary work at every non-root level
+    float coverage=policy==2u ? 1.f : policy==3u ? saturate(cine[4].y*.25f) : 0.f;
+    uint spread=uint(round(43.f*coverage));
+    uint tiers=46u-spread;
+    float distanceScore=saturate((logDistance+3.f)/14.f-float(age)/128.f);
+    return uint2(2u+min(tiers-1u,uint(distanceScore*float(tiers))),spread);
+}
+
 [numthreads(256,1,1)]
 void GPExpand(uint i:SV_DispatchThreadID) {
     // Current keys retain their compact raster order. Hash-order expansion
@@ -221,16 +237,18 @@ void GPExpand(uint i:SV_DispatchThreadID) {
     float3 center=w6Grid.xyz+(float3(key.xyz)+.5)*(w6Grid.w*float(4u<<key.w));
     float metres=distance(center,cameraPos.xyz);
     uint age=min(64u,gpFrame()-row.y);
-    // Primary requests have bins 1..47. After 64 frames the oldest tier
-    // is reached regardless of distance. Absent taps follow active work.
-    uint priority=active ? 1u+uint(clamp(12.f+4.f*log2(max(.125f,metres))-float(age),0.f,46.f))
-                         : 48u+min(15u,(gpFrame()-last)/4);
+    // Retention and miss ages are independent of this frame's grant.
+    // A reappearing request inherits its original birth through GPMerge.
+    uint2 score=gpScores(metres,age);
+    if(!active) score=uint2(48u+min(15u,(gpFrame()-last)/4),0u);
     uint root=gpRoot();
     [loop] for(uint level=uint(key.w);level<=root;level++) {
         int shift=int(level)-key.w;
         int3 lo=key.xyz>>shift;
-        int3 hi=lo+int3((key.xyz&((1<<shift)-1))!=0);
-        uint bin=active && level==root ? 0u : priority;
+        int3 hi=lo+int3((key.xyz&((int(1)<<shift)-1))!=0);
+        uint bin=score.x;
+        if(active && level==root) bin=0u;
+        else if(score.y) bin+=(score.y*(root-1u-level))/(root-1u);
         bool propagate=false;
         [loop] for(int z=0;z<=hi.z-lo.z;z++)
         [loop] for(int y=0;y<=hi.y-lo.y;y++)

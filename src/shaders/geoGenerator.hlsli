@@ -131,7 +131,7 @@ void geoConsider(inout GeoPair pair,GeoSite c) {
     pair.a.score=min(pair.a.score,c.score);
 }
 
-// APPROXIMATE P11. The central eight sites form two planes. Keep
+// APPROXIMATE P13. The central eight sites form two planes. Keep
 // opposite face guards for slab bias and dense boundary contacts.
 // Share the test code across both planes to limit live candidates.
 int3 geoOctant(float3 p) {
@@ -343,15 +343,13 @@ GeoObject geoStone(float3 p,uint stream,uint band,float rate,float rounded,float
     if(dice.x<gaps) return result;
     float3 r=-site.d;
     float peak=0.,total=0.;
-    [loop] for(int z=-1;z<=1;++z)
-#ifdef GEO_UNROLL_PLANE
-    [unroll]
-#else
-    [loop]
-#endif
-    for(int y=-1;y<=1;++y)
-    [unroll] for(int x=-1;x<=1;++x) {
-        int3 offset=int3(x,y,z);
+    // P13. Three strips of six bisectors cover all six faces and
+    // twelve edges exactly once. Omit the eight corner bisectors.
+    [loop] for(int axisID=0;axisID<3;++axisID)
+    [unroll] for(int signID=-1;signID<=1;signID+=2)
+    [unroll] for(int crossID=-1;crossID<=1;++crossID) {
+        int3 dir=int3(axisID==0,axisID==1,axisID==2);
+        int3 offset=signID*dir+crossID*dir.zxy;
         uint h=geoOffsetKey(owner,offset,stream);
         float3 d=float3(offset)+.43*(geoRandom(h)-.5)-jitter;
         float plane=max(0.,2.*dot(d,r)/max(dot(d,d),1.e-6));

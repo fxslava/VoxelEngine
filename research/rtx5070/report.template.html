@@ -1,0 +1,369 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ISOLITH · Geological generator qualification</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#1e312e;--muted:#51645f;--line:#cfd7ce;--rtx:#00695d;--intel:#9d491c;--paper:#f7f6f1;--sand:#f5ddaa;accent-color:var(--rtx)}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.5 "Segoe UI",sans-serif;font-variant-numeric:tabular-nums}
+header{background:#122c2a;color:#fffdf2;padding:22px 0 34px;position:relative;overflow:hidden}
+header svg{position:absolute;inset:0 0 0 auto;height:100%;max-width:60%;pointer-events:none}
+main,.wrap{width:min(1360px,93%);margin:auto;position:relative}
+nav,.row,.tools{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+nav,.row{justify-content:space-between}
+nav a{font-size:14px;color:#dbeae4;text-decoration:none}
+a{color:var(--rtx);text-underline-offset:3px}
+a:hover{text-decoration:underline}
+h1,h2,h3,p{margin:0}
+h1,h2{font:normal clamp(30px,4.4vw,60px)/1.1 Georgia,serif;letter-spacing:-.03em}
+h1{margin:34px 0 12px}
+h2{font-size:clamp(25px,3vw,34px)}
+h3{font-size:17px}
+header p{font-size:17px;color:#cee4d9}
+small,label,.small{font-size:13px;color:var(--muted)}
+.tag{font:600 12px/1.5 Consolas,monospace;letter-spacing:.13em;text-transform:uppercase}
+nav .tag{font-size:15px;color:var(--sand)}
+label{display:flex;align-items:center;gap:6px}
+button,input,select{font:inherit;color:inherit;border:1px solid #abbab0;background:#fffef9;padding:7px 10px;border-radius:4px;max-width:100%}
+button,select,circle,summary{cursor:pointer}
+button:hover,button[aria-pressed=true]{background:var(--ink);color:white}
+:focus-visible{outline:3px solid #ed922a;outline-offset:3px}
+section{padding:26px 0;border-bottom:1px solid var(--line);scroll-margin-top:12px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin:18px 0}
+#highlights{grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:0}
+#highlights button{text-align:left;padding:14px 18px;font-size:14px}
+#highlights b{font-size:27px;font-weight:600;display:block;margin:4px 0}
+#highlights span{display:block}
+.intel{color:var(--intel)}.rtx{color:var(--rtx)}
+article{border:1px solid var(--line);background:#fffef9;padding:16px;border-radius:6px}
+article svg{width:100%;display:block}
+svg text{font:13px "Segoe UI",sans-serif;fill:var(--muted)}
+article circle:hover{stroke:var(--ink);stroke-width:3}td circle,#stream circle{cursor:default}#techniques td{padding:5px 10px}#techniques th:nth-child(3),#techniques td:nth-child(3){text-align:center}
+.front button,td button{padding:2px 6px;font-weight:600;font-size:13px;margin:1px;border-color:var(--line)}
+.sheet{max-height:530px;overflow:auto;margin-top:14px;border:1px solid var(--line)}
+table{border-collapse:separate;border-spacing:0;width:100%;background:#fffef9;text-align:right;font-size:14px;white-space:nowrap}
+td,th{padding:8px 10px;border-bottom:1px solid #e3e7df}
+td:first-child,th:first-child{text-align:left}
+th{position:sticky;top:0;background:#e4e9e1;color:#40524e;font-weight:600;font-size:13px;z-index:1}
+tr.active{background:#fff1cf}
+tbody tr:hover{background:#edf5ee}
+#candidate{background:#e8eee8;padding:22px;border-radius:6px;margin-top:20px;scroll-margin-top:16px}
+#candidate p,section>p,details{margin-top:10px}
+#candidate code{font-size:12px}
+summary{font-weight:600}
+#frame{position:relative;margin:14px 0 0;background:#1a2927;overflow:hidden}
+#frame img{display:block;width:100%}
+#leftImage{position:absolute;inset:0;clip-path:inset(0 50% 0 0)}
+#divider{position:absolute;inset:0 auto 0 50%;width:2px;background:#fff;box-shadow:0 0 5px #000}
+#swipe{width:100%;cursor:ew-resize}
+footer{padding:22px 0 40px}
+@media(max-width:850px){.grid{grid-template-columns:1fr}#highlights{grid-template-columns:1fr 1fr}.tools{gap:7px}article,#candidate{padding:12px}#highlights button{padding:10px}#highlights b{font-size:21px}}
+</style></head>
+<body>
+<header><svg viewBox="0 0 600 240" preserveAspectRatio="xMaxYMid slice" aria-hidden="true" id="strata"></svg>
+<div class="wrap"><nav><span class="tag">ISOLITH &nbsp; / &nbsp; Research</span>
+<div class="tools"><a href="#frontier">Pareto frontiers</a><a href="#ranking">Rankings</a><a href="#editor" id="editorLink">Editor</a><a href="#stream" id="streamLink">Streaming</a><a href="#visual" id="visualLink">Visuals</a><a href="hardware/README.md" id="profileLink">GPU profile ↗</a></div></nav>
+<h1>Geological generator</h1>
+<p>Intel UHD 630 &nbsp; / &nbsp; NVIDIA RTX 5070 &nbsp; · &nbsp; Native DX12 Release</p></div></header>
+<main><noscript>Enable JavaScript to view the offline comparison.</noscript>
+<section id="standalone">
+<div class="row"><h2>Standalone replay</h2><div class="tools"><span class="tag">Pages</span><div id="sizes"></div></div></div>
+<p id="lead"></p><div class="grid" id="highlights"></div></section>
+<section id="frontier">
+<div class="row"><h2>Performance and quality</h2><span class="small">Higher is faster &nbsp; / &nbsp; Lower error is left</span></div>
+<div class="grid" id="charts"></div>
+<p class="small">Select a point or frontier ID to inspect a shader. Filled points form the Pareto frontier. Red marks retain prior exclusions or failed quality checks. The frontier includes approximations and measures a tradeoff without conferring visual approval.</p>
+<details><summary>How to read these measurements</summary>
+<p>Both devices replay the same four frozen page batches. Times are median GPU timestamps spanning Bake, the barrier and PSO switch, and Detail. Throughput divides batch size by median total time. The speedup is the median of same-round Ref time divided by candidate time. Intel used separate cohorts and the displayed Intel Ref comes from the first generation. RTX used randomized orders paired with their reverse after warm-up. Paired speedups can differ from ratios of displayed medians. Minor rank changes can reflect measurement noise.</p>
+<p>The archive score averages seven terms against the same device’s reference. These are mean ΔE76 and mean normal error in degrees, plus five terms multiplied by 100 each — mean relative height error, mean AO error, relative spectral L1, palette total variation and mean page-face height error. The horizontal axis uses log₁₀(1 + error × 10⁹). Intel uses archived p512 or p2048 quality samples. RTX uses train. Differences in score can reflect the sampled jobs. The chart excludes prior flagged cases P11, P14 and P16 from the frontier and checks for corruption, nonfinite output and lost differentiation. Byte differences alone do not disqualify an approximation.</p></details>
+<div id="candidate"><div class="row"><h3 id="title"></h3><label>Inspect <select id="chosen"></select></label></div><div id="detail"></div></div>
+</section>
+<section id="transfer"><div class="row"><h2>Which techniques transfer?</h2><span id="batch" class="tag"></span></div>
+<p class="small">Each row compares a complete shader with Ref on both devices. A point to the right of 1× indicates a speedup. Some shaders combine changes, so their times cannot isolate individual instructions.</p>
+<div id="techniques"></div>
+<p class="small">Select an ID for its full description and output errors. <a href="README.md">Read the analysis and qualification notes ↗</a></p></section>
+<section id="ranking">
+<div class="row"><h2>Shader rankings</h2><div class="tools">
+<label>Find <input id="query" type="search" placeholder="ID or technique" size="16"></label>
+<select id="kind" aria-label="Filter"><option>All</option><option>RTX frontier</option><option>Intel frontier</option><option>Both faster than Ref</option><option>RTX only faster</option><option>Intel only faster</option><option>Flagged</option></select>
+<label>Sort by <select id="sort"><option>RTX rank</option><option>Intel rank</option><option>Rank gain</option><option>Rank loss</option><option>RTX error</option><option>Generation</option></select></label></div></div>
+<p id="counts" class="small"></p>
+<div class="sheet"><table><thead><tr><th>Shader</th><th>Gen</th><th class="intel">Intel #</th><th class="intel">µs</th><th class="intel">Pages/s</th><th class="intel">vs Ref</th><th class="rtx">RTX #</th><th class="rtx">µs</th><th class="rtx">Pages/s</th><th class="rtx">vs Ref</th><th>Rank Δ</th><th>RTX / Intel¹</th><th>RTX error</th></tr></thead><tbody id="rows"></tbody></table></div>
+<p class="small">¹ RTX throughput divided by Intel throughput for this shader. Ranks use paired speedups. A positive Δ means a higher rank on RTX. Click a shader ID for stages, outliers, source revision and measurements.</p>
+</section>
+<section id="editor"><div class="row"><h2>Editor residency</h2><span class="tag">RTX 5070 &nbsp; / &nbsp; 8× tiling</span></div>
+<p class="tools"><label>Scene <select id="scene"></select></label><label>MiB <select id="mib"></select></label><label>Texels / pixel <select id="tpp"></select></label><label>Shader <select id="shader"></select></label><label>GPU frame <select id="phase"><option value="cold">Cold</option><option value="fill">Stationary fill</option><option value="warm">Warm</option><option value="near">Close motion</option><option value="flight">Rapid flight</option></select></label></p>
+<p class="small" id="editorInfo"></p>
+<div class="sheet"><table><thead><tr><th>Shader</th><th>Scene</th><th>MiB</th><th>TPP</th><th>Run</th><th>Exact frame</th><th>Exact ms</th><th>Bake µs/pg</th><th>+ Detail µs/pg</th><th>P50 ms</th><th>P95 ms</th><th>P99 ms</th><th>Exact %</th><th>Fallback</th><th>Missing</th></tr></thead><tbody id="runs"></tbody></table></div>
+<p class="small">Exact frame and elapsed ms mark the first frame that stays fully resident through stationary fill. A miss means residency did not converge. The other measurements follow the selected phase. Costs divide GPU time by published pages. A dash means no publications. Coverage weights visible pixels. The warm window can retain capacity pressure. <a href="editor.csv">Editor CSV</a></p></section>
+<section id="stream">
+<div class="row"><h2>Reactive streaming</h2><span class="tag">RTX 5070 &nbsp; / &nbsp; 512 MiB &nbsp; / &nbsp; 1 texel per pixel</span></div>
+<p class="tools"><label>Scene <select id="streamScene"></select></label><label>Repeat <select id="streamRun"></select></label>
+<label>Compare <select id="streamMetric"><option>Stationary residency</option><option>Rapid flight</option><option>Extended flight</option><option>Pipeline</option></select></label>
+<b class="rtx">● P7a</b><b style="color:#854486">◆ P14b</b></p>
+<p id="streamLead"></p>
+<div class="grid" id="streamCharts"></div>
+<p class="small">The horizontal axis is the requested page budget per frame. 1K represents 1,024 pages. The upper plots always show the 48-frame extended flight. The lower plots and table follow the selected comparison. Rates include CPU time. Each point averages individual run statistics equally. Hover a point for the value.</p>
+<div id="streamTable"></div><p class="small" id="streamNote"></p>
+<p class="small">The highest observed rate depends on demand, cache turnover and the route. <a href="streaming.md">Pipeline limits and instrumentation ↗</a> &nbsp; <a href="sweep.csv">Raw streaming runs</a></p>
+</section>
+<section id="visual"><div class="row"><h2>Matched views</h2><div class="tools"><label>Scene <select id="view"></select></label><label>Left <select id="left"></select></label><label>Right <select id="right"></select></label></div></div>
+<div id="frame"><img id="rightImage" alt="Right view"><img id="leftImage" alt="Left view"><div id="divider"></div></div>
+<input type="range" min="0" max="100" value="50" aria-label="Reveal left image" id="swipe">
+<div class="row"><a id="openLeft" target="_blank">Open left image ↗</a><span class="small">Drag to compare the same view</span><a id="openRight" target="_blank">Open right image ↗</a></div></section>
+<footer class="tools"><a href="../uhd630/evo/index.html">Intel campaign</a><a href="rtxqa-quality.json">RTX quality</a><a href="README.md">Qualification notes</a><a href="#standalone">Back to replay ↑</a></footer>
+</main><script>
+const data=__DATA__
+const $=id=>document.getElementById(id)
+const {entries,sizes,editor,images,sweep}=data
+const GPUs=['intel','rtx'], name={intel:'Intel UHD 630',rtx:'NVIDIA RTX 5070'}
+const byId=id=>entries.find(e=>e.id===id)
+const num=(x,d=2)=>Number(x).toLocaleString('en-US',{maximumFractionDigits:d,minimumFractionDigits:d})
+const err=x=>x===0?'0':Number(x.toPrecision(4)).toString()
+const mult=x=>num(x,3)+'×'
+const opts=values=>values.map(v=>`<option>${v}</option>`).join('')
+let n=8192, selected='P7a'
+const m=(e,g='rtx')=>e[g].metrics[n]
+const chip=e=>`<button aria-pressed="${e.id===selected}" onclick="pick('${e.id}')">${e.id}</button>`
+$('strata').innerHTML=Array.from({length:26},(_,j)=>`<path stroke="#71a698" opacity=".23" fill="none" d="M0 ${350-j*8} C210 ${350-j*13} 280 ${40+j*4} 340 ${180-j*5} S510 ${-130+j*17} 640 ${70+j*8}"/>`).join('')
+function pick(id){
+  selected=id
+  draw()
+  $('candidate').scrollIntoView({block:'nearest'})
+}
+function setSize(p){n=p;draw()}
+function draw(){
+  $('sizes').innerHTML=sizes.map(p=>`<button aria-pressed="${n===p}" onclick="setSize(${p})">${num(p,0)}</button>`).join(' ')
+  const p=m(byId('P7a')),f=entries.filter(e=>!e.rtx.failed).sort((a,b)=>m(a).rank-m(b).rank)[0]
+  $('lead').innerHTML=`At ${num(n,0)} pages, production <b>P7a</b> runs at <b>${mult(p.speed)}</b> the frozen RTX reference speed. <b>${f.id}</b> leads the unflagged shaders at ${mult(m(f).speed)}. Select any shader below to check the quality cost.`
+  $('highlights').innerHTML=Object.entries({Ref:'Wave 12.1',X6:'Exact alternative',P7a:'Production',P14b:'Aggressive'}).map(([id,label])=>{
+    const e=byId(id),r=m(e)
+    return `<button onclick="pick('${id}')" aria-pressed="${selected===id}">${id} · ${label}<b>${num(r.total_us)} µs</b><span>RTX &nbsp; ${mult(r.speed)} &nbsp; / &nbsp; Intel &nbsp; ${mult(m(e,'intel').speed)}</span></button>`
+  }).join('')
+  $('charts').innerHTML=GPUs.map(chart).join('')
+  $('chosen').value=selected
+  detail(byId(selected))
+  transfer()
+  ranking()
+}
+function chart(g){
+  const front=entries.filter(e=>m(e,g).front).sort((a,b)=>a[g].cost-b[g].cost)
+  const speeds=entries.flatMap(e=>GPUs.map(k=>m(e,k).speed))
+  const low=Math.floor(Math.min(...speeds)*4)/4, high=Math.ceil(Math.max(...speeds)*4)/4
+  const x=v=>52+Math.log10(1+v*1e9)*41.7,y=v=>235-(v-low)/(high-low)*206
+  const at=e=>[x(e[g].cost),y(m(e,g).speed)]
+  let paths=''
+  for(let v=low;v<=high;v+=.25)paths+=`<path d="M52 ${y(v)}H552" stroke="${v===1?'#98a89a':'#e0e5de'}"/><text x="44" y="${y(v)+4}" text-anchor="end">${num(v)}×</text>`
+  for(const [v,t] of [[0,'0'],[1e-7,'10⁻⁷'],[1e-5,'10⁻⁵'],[.001,'0.001'],[.1,'0.1'],[10,'10'],[1000,'1,000']])
+    paths+=`<text x="${x(v)}" y="256" text-anchor="middle">${t}</text>`
+  paths+=`<polyline points="${front.map(at).join(' ')}" fill="none" stroke="currentColor" stroke-width="2"/>`
+  for(const e of [...entries].sort((a,b)=>(a.id===selected)-(b.id===selected))){
+    const [a,b]=at(e),r=m(e,g),sel=e.id===selected
+    paths+=`<circle cx="${a}" cy="${b}" r="${sel?7:r.front?5:3.8}" stroke="${sel?'#122c2a':e[g].failed?'#d13933':'currentColor'}" stroke-width="${sel?2.8:1.5}" fill="${sel?'#ffd367':e[g].failed?'#fa9892':r.front?'currentColor':'#fffef9'}" onclick="pick('${e.id}')"><title>${e.id} · ${mult(r.speed)} · error ${err(e[g].cost)}</title></circle>`
+    if(sel)paths+=`<text x="${a+(a>475?-10:10)}" y="${b-9}" text-anchor="${a>475?'end':'start'}" style="font-weight:bold;paint-order:stroke;stroke:#fffef9;stroke-width:4">${e.id} ${mult(r.speed)}</text>`
+  }
+  return `<article><div class="row"><h3 class="${g}">${name[g]}</h3><span class="tag">${front.length} on frontier</span></div><svg viewBox="0 0 580 286" class="${g}" role="img" aria-label="Speedup versus quality error on ${name[g]}">${paths}<text x="52" y="14">Paired speedup</text><text x="302" y="280" text-anchor="middle">Quality error · log scale</text></svg><div class="front">${front.map(chip).join(' ')}</div></article>`
+}
+function table(headers,lines){
+  return `<div class="sheet"><table><thead><tr>${headers.map(h=>'<th>'+h+'</th>').join('')}</tr></thead><tbody>${lines.map(row).join('')}</tbody></table></div>`
+}
+function row(values,active=false){
+  return `<tr class="${active===true?'active':''}">${values.map(v=>'<td>'+v+'</td>').join('')}</tr>`
+}
+function detail(e){
+  $('title').textContent=e.id+'  ·  '+e.description
+  const stages=GPUs.map(g=>{
+    const r=m(e,g)
+    return [`<b class="${g}">${name[g]}</b>`,num(r.total_us),num(r.bake_us),num(r.barrier_us,3),num(r.detail_us),num(r.pps,0),mult(r.speed),
+      mult(Math.min(...r.paired))+' – '+mult(Math.max(...r.paired)),r.paired.length,
+      `<a href="${g==='intel'?'../uhd630/evo/':''}${r.raw}">${r.raw}</a>`]
+  })
+  const qa=(label,q)=>[label,num(q.different_bytes,0),err(q.delta_e76_mean),err(q.normal_deg_mean),err(q.height_relative_mean),err(q.height_relative_max),err(q.seam_height_max),err(q.pal_tv),err(q.spectrum_relative_l1),q.nonfinite+q.corrupt+q.differentiation_lost]
+  const quality=GPUs.map(g=>qa((g==='intel'?'Intel ':'RTX ')+e[g].qualitySet,e[g].quality))
+  for(const [key,q] of Object.entries(e.extra))quality.push(qa('RTX '+key,q))
+  $('detail').innerHTML=`<p>Intel review · ${e.reason} &nbsp; / &nbsp; ${e.tier} &nbsp; / &nbsp; <code title="${e.commit}">${e.commit.slice(0,12)}</code></p>
+  ${table(['GPU · '+num(n,0)+' pages','Total µs','Bake µs','Barrier µs','Detail µs','Pages/s','vs Ref','Round range','Rounds','Raw data'],stages)}
+  <p class="small">Each stage has its own median. Stage medians can sum to a different value from the median total. The range shows individual paired ratios, including outliers.</p>
+  ${table(['Quality set','Changed bytes','Mean ΔE76','Mean °','Relative height','Max rel. height','Max seam Δh','Palette TV','Spectrum L1','Flags'],quality)}
+  <p class="small">Relative height uses the reference page’s height range. Flat pages can make this ratio very large. Flags count nonfinite samples, corrupt values and loss of differentiation. Review maximum errors and the matched images alongside the mean score.</p>`
+}
+function transfer(){
+  $('batch').textContent=num(n,0)+' pages'
+  const examples={A1:'Delay site payloads',S1:'Scalar site arithmetic',B2:'Expand hash reuse',D2:'Wave broadcasts',
+    X4:'Shared integer keys',X6:'Morton lane order',R5:'16-lane workgroups',P3:'Restricted neighborhoods',P5:'Native half precision',P7a:'Tighter bounds and noise hash'}
+  const lines=Object.entries(examples).map(([id,label])=>{
+    const e=byId(id),i=m(e,'intel').speed,r=m(e).speed
+    const ix=196+Math.log2(i)*100,rx=196+Math.log2(r)*100
+    const plot=`<svg width="308" height="15" viewBox="0 0 308 15" aria-hidden="true">
+      <path d="M196 0V15" stroke="#1e312e"/>
+      <path d="M${ix} 5 L${rx} 10" stroke="#8d9c97" stroke-width="2"/>
+      <circle cx="${ix}" cy="5" r="4" fill="var(--intel)"/>
+      <circle cx="${rx}" cy="10" r="4" fill="var(--rtx)"/></svg>`
+    return [chip(e)+' &nbsp; '+label,'<b class="intel">'+mult(i)+'</b>',plot,'<b class="rtx">'+mult(r)+'</b>',err(e.rtx.cost)]
+  })
+  $('techniques').innerHTML=table(['Shader and technique','Intel vs Ref','Paired speedup · log scale','RTX vs Ref','RTX error'],lines)
+}
+function ranking(){
+  const q=$('query').value.toLowerCase(),sort=$('sort').value,k=$('kind').value
+  const visible=entries.filter(e=>{
+    const r=m(e),i=m(e,'intel')
+    return (e.id+' '+e.description).toLowerCase().includes(q) && ({
+      'All':true,'RTX frontier':r.front,'Intel frontier':i.front,'Both faster than Ref':i.speed>1&&r.speed>1,
+      'RTX only faster':r.speed>1&&i.speed<=1,'Intel only faster':i.speed>1&&r.speed<=1,'Flagged':e.rtx.failed
+    })[k]
+  })
+  const gain=e=>m(e,'intel').rank-m(e).rank
+  const value=e=>({'RTX rank':m(e).rank,'Intel rank':m(e,'intel').rank,'Rank gain':-gain(e),'Rank loss':gain(e),'RTX error':e.rtx.cost,'Generation':e.generation})[sort]
+  const stats=r=>[r.rank,num(r.total_us),num(r.pps,0),mult(r.speed)]
+  $('rows').innerHTML=visible.sort((a,b)=>value(a)-value(b)).map(e=>row([chip(e)+(e.rtx.failed?' ⚑':''),e.generation,...stats(m(e,'intel')),...stats(m(e)),(gain(e)>0?'+':'')+gain(e),num(m(e).pps/m(e,'intel').pps)+'×',err(e.rtx.cost)],e.id===selected)).join('')
+  $('counts').textContent=visible.length+' of 49 shaders · '+num(n,0)+' pages · ⚑ flagged for quality review'
+}
+const unique=(items,k)=>[...new Set(items.map(item=>item[k]))]
+const filters={scene:'scene',mib:'mib',tpp:'tpp',shader:'id'}
+const shaders=['P7a','P14b'], budgets=[2048,4096,8192,16384,32768,65536]
+const sweepModes={
+  'Stationary residency':{
+    charts:[['exact_frame','Frame of exact residency'],['exact_ms','Time to exact residency · ms']],
+    cols:[['exact_frame','Exact frame',1],['exact_ms','Exact ms',1],['peak_published','Peak pages/frame',0]],
+    note:'Exact frame and elapsed time average only successful runs. Gaps and dashes indicate no successful run at that budget.'
+  },
+  'Rapid flight':{
+    charts:[['flight_exact','Exact pixel coverage · %',100],['flight_p95','GPU frame P95 · ms']],
+    cols:[['flight_published','Pages/frame',0],['flight_pps','Pages/s',0],['flight_p50','P50 ms'],['flight_p95','P95 ms'],['flight_p99','P99 ms'],['flight_exact','Exact %',3,100],['flight_fallback','Fallback %',3,100],['flight_missing','Missing %',3,100],['flight_uncovered_pixels','Uncovered pixels',0]],
+    note:'Rapid flight covers 12 jumps. Uncovered pixels are summed over those frames per run. Percentiles summarize GPU frame time.'
+  },
+  'Extended flight':{
+    charts:[['stress_exact','Exact pixel coverage · %',100],['stress_repeat','Regenerated pages · %',100]],
+    cols:[['stress_published','Pages/frame',0],['stress_pps','Pages/s',0],['stress_p95','P95 ms'],['stress_exact','Exact %',3,100],['stress_repeat','Regenerated %',3,100],['stress_pending','Pending/frame',1]],
+    note:'Regeneration measures the share of generated pages whose keys had already been generated in the same launch. A dash indicates no observations.'
+  },
+  'Pipeline':{
+    charts:[['stress_index_ms','Index · ms/frame'],['stress_plan_ms','Planning · ms/frame']],
+    cols:[['stress_pending','Pending/frame',1],['stress_index_ms','Index ms',3],['stress_plan_ms','Planning ms',3],['stress_feedback_frames','Feedback frames',1],['stress_direct_frames','Direct frames',1]],
+    note:'Index and planning times are means per frame during the 48-frame extended flight.'
+  }
+}
+function streaming(){
+  const mode=sweepModes[$('streamMetric').value]
+  const repeat=$('streamRun').value
+  const lines=sweep.filter(r=>r.scene===$('streamScene').value&&(repeat==='All'||r.repeat===repeat))
+  const points=budgets.flatMap(b=>shaders.map(id=>{
+    const group=lines.filter(r=>+r.budget===b&&r.id===id)
+    const avg=key=>{
+      const v=group.filter(r=>r[key]!=='').map(r=>+r[key])
+      return v.length?v.reduce((a,b)=>a+b)/v.length:null
+    }
+    return {id,b,avg,hits:group.filter(r=>r.exact_frame).length,runs:group.length}
+  }))
+  const peaks=shaders.map(id=>{
+    const p=points.filter(v=>v.id===id).sort((a,b)=>b.avg('stress_pps')-a.avg('stress_pps'))[0]
+    return `<b>${id}</b> reached ${num(p.avg('stress_pps'),0)} pages/s at ${num(p.b,0)} pages/frame`
+  })
+  $('streamLead').innerHTML='In the extended flight, '+peaks.join(' and ')+'. These are the highest observed rates for this selection.'
+  $('streamCharts').innerHTML=[['stress_published','Extended flight · pages/frame'],['stress_pps','Extended flight · pages/s'],...mode.charts]
+    .map(([key,title,scale=1])=>lineChart(points,key,title,scale)).join('')
+  const cols=mode.cols
+  const values=points.map(p=>[p.id,num(p.b,0),p.hits+'/'+p.runs,...cols.map(([k,label,d=2,scale=1])=>{
+    const v=p.avg(k)
+    return v===null?'—':num(v*scale,d)
+  })])
+  $('streamTable').innerHTML=table(['Shader','Budget','Hits',...cols.map(c=>c[1])],values)
+  $('streamNote').textContent=mode.note+' Hits show successful stationary residency runs out of all matching runs.'
+}
+function lineChart(points,key,title,scale){
+  const max=Math.max(...points.map(p=>p.avg(key)*scale))
+  const unit=Math.pow(10,Math.floor(Math.log10((max||1)/4)))
+  const step=scale===100?25:Math.ceil((max||1)/4/unit)*unit
+  const x=b=>88+Math.log2(b/2048)*91,y=v=>192-v/(4*step)*160
+  let svg=''
+  for(let i=0;i<5;i++){
+    const v=i*step
+    svg+=`<path d="M88 ${y(v)}H543" stroke="#d6ded7"/><text x="78" y="${y(v)+4}" text-anchor="end">${num(v,Math.max(0,-Math.round(Math.log10(unit))))}</text>`
+  }
+  for(const b of budgets)svg+=`<text x="${x(b)}" y="219" text-anchor="middle">${b/1024}K</text>`
+  for(const id of shaders){
+    const base=id==='P7a'
+    let path='',markers='',move=true
+    for(const p of points.filter(p=>p.id===id)){
+      const v=p.avg(key)
+      if(v===null){move=true;continue}
+      const a=x(p.b),b=y(v*scale)
+      path+=(move?'M':'L')+a+' '+b
+      move=false
+      const tooltip=`<title>${id} at ${num(p.b,0)} · ${num(v*scale,3)} · ${p.hits}/${p.runs} residency hits</title>`
+      markers+=base?`<circle cx="${a}" cy="${b}" r="5">${tooltip}</circle>`:`<path d="M${a} ${b-5}l5 5 -5 5 -5 -5Z">${tooltip}</path>`
+    }
+    svg+=`<g fill="${base?'#00695d':'#854486'}" stroke="${base?'#00695d':'#854486'}"><path fill="none" stroke-width="2.5" stroke-dasharray="${base?'none':'6 3'}" d="${path}"/>${markers}</g>`
+  }
+  return `<article><h3>${title}</h3><svg viewBox="0 0 580 238" role="img" aria-label="${title} by requested budget">${svg}</svg></article>`
+}
+$('stream').hidden=$('streamLink').hidden=!sweep.length
+if(sweep.length){
+  $('streamScene').innerHTML=opts(unique(sweep,'scene').sort())
+  function setStreamRepeats(){
+    const scene=$('streamScene').value,prior=$('streamRun').value
+    const repeats=unique(sweep.filter(r=>r.scene===scene),'repeat').sort()
+    $('streamRun').innerHTML=opts(['All',...repeats])
+    $('streamRun').value=repeats.includes(prior)?prior:'All'
+    streaming()
+  }
+  $('streamRun').onchange=$('streamMetric').onchange=streaming
+  $('streamScene').onchange=setStreamRepeats
+  setStreamRepeats()
+}
+function routes(){
+  const phase=$('phase').value
+  const lines=editor.filter(r=>Object.entries(filters).every(([id,k])=>$(id).value==='All'||r[k]===$(id).value))
+  const hits=lines.filter(r=>r.exact_frame).length
+  const frames=unique(lines,phase+'_frames').join(' / ')
+  $('editorInfo').textContent=lines.length?`${hits} of ${lines.length} runs reached exact residency · ${frames} GPU frames per window · VSync off · No frame limiter`:'No matching editor runs'
+  $('runs').innerHTML=lines.map(r=>{
+    const f=k=>r[phase+'_'+k]
+    const cost=k=>f(k)?num(f(k),4):'—'
+    const pct=k=>num(100*f(k),3)+'%'
+    return row([r.id,r.scene,r.mib,r.tpp,r.repeat,r.exact_frame||'<b class="intel">Miss</b>',r.exact_ms?num(r.exact_ms):'—',
+      cost('us'),cost('bake_detail_us'),...['p50','p95','p99'].map(k=>num(f(k),3)),pct('exact'),pct('fallback'),pct('missing')])
+  }).join('')
+}
+function picture(){
+  for(const side of ['left','right']){
+    const image=images.find(i=>i.scene===$('view').value&&i.id===$(side).value)
+    $(side+'Image').src=image.path
+    $(side+'Image').alt=image.scene+' · '+image.id
+    $(side==='left'?'openLeft':'openRight').href=image.path
+  }
+}
+function view(){
+  const ids=unique(images.filter(i=>i.scene===$('view').value),'id')
+  for(const side of ['left','right']){
+    const current=$(side).value, fallback=side==='left'?'Ref':'P7a'
+    $(side).innerHTML=opts(ids)
+    $(side).value=ids.includes(current)?current:ids.includes(fallback)?fallback:ids[side==='left'?0:ids.length-1]
+  }
+  picture()
+}
+$('profileLink').hidden=!data.profile
+$('visual').hidden=$('visualLink').hidden=!images.length
+$('editor').hidden=$('editorLink').hidden=!editor.length
+if(editor.length){
+  for(const [id,k] of Object.entries(filters)){
+    $(id).innerHTML=opts(['All',...unique(editor,k).sort()])
+    $(id).onchange=routes
+  }
+  $('phase').onchange=routes
+  routes()
+}
+if(images.length){
+  $('view').innerHTML=opts(unique(images,'scene'))
+  $('view').onchange=view
+  $('left').onchange=$('right').onchange=picture
+  $('swipe').oninput=()=>{
+    $('divider').style.left=$('swipe').value+'%'
+    $('leftImage').style.clipPath='inset(0 '+(100-$('swipe').value)+'% 0 0)'
+  }
+  view()
+}
+$('chosen').innerHTML=opts(entries.map(e=>e.id))
+$('chosen').onchange=()=>pick($('chosen').value)
+$('sort').onchange=$('kind').onchange=$('query').oninput=ranking
+draw()
+</script></body></html>

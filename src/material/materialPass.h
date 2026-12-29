@@ -68,6 +68,7 @@ class MaterialPass {
     std::vector<Key> repairs;
     std::vector<U> repairStamp;
 #endif
+    U bootstrapThrough=0;
     Microsoft::WRL::ComPtr<ID3D12QueryHeap> queries;
     uint64_t frequency=1;
     std::vector<std::unique_ptr<Ring>> frames;
@@ -509,7 +510,23 @@ public:
         bool reset=atlas.configure(s);
         const bool changed=atlas.invalidate(s)!=0;
         const auto eye=light.cameraPos;
-        const wave6::MaterialCamera camera{eye.x,eye.y,eye.z,current?nullptr:vista};
+        // A newly cut surface may not appear in delayed feedback until
+        // geometry publishes. Protect the local Vista during the handoff.
+        if (reset) bootstrapThrough=0;
+        if (current && f.geometry!=s.geometry) bootstrapThrough=frame+12;
+        wave6::MaterialCamera camera{eye.x,eye.y,eye.z,
+            !current || frame<=bootstrapThrough ? vista : nullptr};
+#ifdef VOXEL_DX12_ONLY
+        const auto& overlay=core::fields::overlay();
+        if (!overlay.clips() && !overlay.box.enabled) {
+            DirectX::XMFLOAT3 forward;
+            DirectX::XMStoreFloat3(&forward,inv.r[2]);
+            camera.direction={forward.x,forward.y,forward.z};
+            camera.recall=!current;
+            camera.remember=current && !camera.bootstrap &&
+                !core::virtualPages::cut(f.camera.x-eye.x,f.camera.y-eye.y,f.camera.z-eye.z,s.step*.25f);
+        }
+#endif
         auto batch=atlas.plan(demand,s,batchSize,policy?&camera:nullptr);
         // Changes to the field, layout, seed or gain invalidate baked colors.
         // Ordinary residency changes only wake incomplete footprints.

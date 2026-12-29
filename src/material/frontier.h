@@ -15,6 +15,8 @@ inline bool operator<(Key a,Key b) {
 struct MaterialCamera {
     float x,y,z;
     const core::virtualPages::Vista* bootstrap = nullptr;
+    std::array<float,3> direction{};
+    bool remember=false, recall=false;
 };
 inline float span(const Settings& s, int lod) {
     return (s.step/16.f)*float(4 << (lod+4));
@@ -100,7 +102,52 @@ class MaterialFrontier {
         }
     }
 
+    // Keep requests only. A revisit never resurrects a payload or slot.
+    // Four settled views, at most 256 KiB of signed keys. New source
+    // mappings clear the history and clipped views bypass it.
+    struct ViewRoots {
+        float x=0,y=0,z=0;
+        std::array<float,3> direction{};
+        uint64_t stamp=0;
+        std::vector<Key> keys;
+    };
+    std::array<ViewRoots,4> history{};
+    void revisit(const MaterialCamera& eye,const Settings& s,uint64_t epoch) {
+        const float width=span(s,3);
+        auto* oldest=&history.front();
+        for (auto& h:history) {
+            if (h.stamp<oldest->stamp) oldest=&h;
+            if (!h.stamp || core::virtualPages::cut(eye.x-h.x,eye.y-h.y,eye.z-h.z,width/16)) continue;
+            const auto& d=eye.direction;
+            if (core::virtualPages::cut(d[0]-h.direction[0],d[1]-h.direction[1],d[2]-h.direction[2],.01f)) continue;
+            if (eye.recall) {
+                for (auto k:h.keys) {
+                    const float x=(k.x+.5f)*width+s.ox-eye.x;
+                    const float y=(k.y+.5f)*width+s.oy-eye.y;
+                    const float z=(k.z+.5f)*width+s.oz-eye.z;
+                    note(k,x*x+y*y+z*z,true,false);
+                }
+                return;
+            }
+            if (epoch-h.stamp<8) return;
+            oldest=&h;
+            break;
+        }
+        if (!eye.remember || entries.empty()) return;
+        auto& dst=*oldest;
+        dst.keys.clear();
+        dst.stamp=0;
+        for (const auto& entry:entries) if (entry.guaranteed) {
+            // Never retain an arbitrary prefix of an unordered GPU set.
+            if (dst.keys.size()==4096) {dst.keys.clear(); return;}
+            dst.keys.push_back(entry.key);
+        }
+        dst.x=eye.x; dst.y=eye.y; dst.z=eye.z;
+        dst.direction=eye.direction;
+        dst.stamp=epoch;
+    }
 public:
+    void resetHistory() { for(auto& h:history) h.stamp=0; }
     U exact=0, exactHits=0, roots=0, unfunded=0, total=0;
     template<class Cache>
     void plan(const std::vector<Key>& input,const Settings& s,const MaterialCamera& eye,
@@ -120,6 +167,8 @@ public:
             note(k,d,k.lod==3,true);
             if (k.lod<3) coverTaps(k,3,[&](Key parent){note(parent,d,true,false);});
         }
+
+        if (eye.remember || eye.recall) revisit(eye,s,epoch);
 
         // Fund a deterministic partition BEFORE pinning hits. Pinning the
         // previous screen's entire budget can otherwise permanently block

@@ -215,6 +215,7 @@ public:
         bool changed=!stride || std::tie(s.scene,s.source,s.geology,s.field,s.lod,s.components,s.seed,s.ox,s.oy,s.oz,s.step)!=
             std::tie(prev.scene,prev.source,prev.geology,prev.field,prev.lod,prev.components,prev.seed,prev.ox,prev.oy,prev.oz,prev.step);
         if(changed){
+            frontier.resetHistory();
             stride=s.components;
             if (s.geology) {
                 // Geology has no latent input. A four-byte sentinel keeps

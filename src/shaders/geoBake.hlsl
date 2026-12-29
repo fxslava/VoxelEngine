@@ -47,13 +47,15 @@ uint geoPack(float4 v) {
     uint4 b=uint4(saturate(v)*255+.5);
     return b.x|(b.y<<8)|(b.z<<16)|(b.w<<24);
 }
-[numthreads(64,1,1)]
-void Bake(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
+[numthreads(16,1,1)]
+void Bake(uint3 group:SV_GroupID,uint tid:SV_GroupIndex) {
     uint start=group.x*112;
     int4 k=asint(RawBuffers[vbIdx].Load4(start));
     uint2 meta=RawBuffers[vbIdx].Load2(start+16);
     float4 grid=asfloat(RawBuffers[vbIdx].Load4(start+80));
     float pitch=grid.w*float(1u<<(k.w+4))/16.;
+    // Stream four XY slices through one 16-thread workgroup.
+    [loop] for(uint lane=tid;lane<64;lane+=16) {
     int3 coord=k.xyz*4+int3(lane&3,(lane>>2)&3,lane>>4);
     float3 p=grid.xyz+float3(coord)*pitch;
     float4 w=geoFieldWeights(p);
@@ -62,4 +64,5 @@ void Bake(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     uint color=geoPack(float4(pow(saturate(s.albedo),1./2.2),0))|(s.paletteID<<24);
     RWRawBuffers[materialId].Store4(address*16,uint4(color,0xff808080,geoPack(w),s.cellID));
     RWRawBuffers[extraData].Store(address*4,asuint(s.height));
+}
 }

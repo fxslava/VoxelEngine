@@ -1,3 +1,4 @@
+#include "core/fields.h"
 #include "scene/maskBinding.h"
 #include "core/assetInput.h"
 #include "editor/editorScene.h"
@@ -538,6 +539,9 @@ namespace editor {
         message.clear();
         world = entt::registry{};
         core::masks::activate(nullptr);
+        core::fields::painter().clear();
+        core::fields::library()={};
+        core::fields::overlay()={};
         world.ctx().insert_or_assign(openEdits());
 
         core::SceneSerializer::setVoxelSettings(world, core::GlobalVoxelSettings{});
@@ -718,7 +722,8 @@ namespace editor {
         bool writeScene(const fs::path& path, const std::string& text, const Json& recipe, const SceneEdits& edits,
                         uint64_t revision, uint64_t terrainRevision, const EditorScene::LayerWriter& writer,
                         std::vector<std::string> names, const core::masks::Reader& masks,
-                        const core::masks::Reader& colormap, const std::atomic<bool>& cancel) {
+                        const core::masks::Reader& colormap, const core::fields::Library& fields,
+                        const std::atomic<bool>& cancel) {
             if (path.empty() || cancel.load()) return false;
             if (!edits && fs::exists(core::assetInput(path))) {
                 const auto old = editDirectory(path);
@@ -733,10 +738,16 @@ namespace editor {
             SceneTransaction stage;
             stage.directory = layerRoot(path) / id;
             Json files = Json::object();
-            if (!names.empty() || revision || terrainRevision || writer || masks || colormap) {
+            const bool hasFields=!fields.list().empty();
+            if (!names.empty() || revision || terrainRevision || writer || masks || colormap || hasFields) {
                 fs::create_directories(layerRoot(path));
                 if (!fs::create_directory(stage.directory)) return false;
                 stage.ownsDirectory = true;
+                if (hasFields) {
+                    if (!fields.save(stage.directory / "fields.vvf")) return false;
+                    names.push_back("fields.vvf");
+                    document["volumetricFields"]=1;
+                }
                 if (masks) {
                     if (!masks->exportTo(stage.directory / "masks.vvm")) return false;
                     names.push_back("masks.vvm");
@@ -801,6 +812,10 @@ namespace editor {
             if (binding && binding->snapshot) names.push_back("masks.vvm");
             const auto* color=scene.ctx().find<core::masks::ColorBinding>();
             if (color && color->snapshot) names.push_back("colormap.vvc");
+            if (document.contains("volumetricFields")) {
+                if (document.at("volumetricFields")!=1) return false;
+                names.push_back("fields.vvf");
+            }
             if (names.size() != files.size()) return false;
             for (const auto& name : names) {
                 Json info;
@@ -861,6 +876,11 @@ namespace editor {
                 return {path,"Invalid or missing virtual voxel colormap.",nullptr};
             candidate->ctx().insert_or_assign(core::masks::ColorReader{std::move(reader)});
         }
+        core::fields::Library fields;
+        if (document.contains("volumetricFields") && (!document.contains("voxelSnapshot") ||
+            !fields.load(core::assetInput(directory / "fields.vvf"))))
+            return {path,"Invalid or missing volumetric fields.",nullptr};
+        candidate->ctx().insert_or_assign(std::move(fields));
         auto edits = openEditsIn(directory);
         if (!edits || (document.contains("voxelSnapshot")
                     && (edits->generation() != document.at("voxelSnapshot").at("revision").get<uint64_t>()
@@ -889,7 +909,7 @@ namespace editor {
     void EditorScene::beginOpen(const std::string& path) {
         if (fileBusy()) return;
         message.clear();
-        if (prepareEdits && !prepareEdits()) {
+        if (core::fields::painter().active() || (prepareEdits && !prepareEdits())) {
             message = "Finish pending brush work before opening a scene.";
             return;
         }
@@ -906,7 +926,7 @@ namespace editor {
         if (fileBusy()) return;
         message.clear();
         try {
-            if (prepareEdits && !prepareEdits()) {
+            if (core::fields::painter().active() || (prepareEdits && !prepareEdits())) {
                 message = "Finish pending brush work before saving.";
                 return;
             }
@@ -958,12 +978,12 @@ namespace editor {
                 text=document.dump();
             }
             cancelFile = std::make_shared<std::atomic<bool>>(false);
-            fileTask = std::async(std::launch::async, [path, text = std::move(text), edits, masks, colormap,
+            fileTask = std::async(std::launch::async, [path, text = std::move(text), edits, masks, colormap, fields=core::fields::library(),
                 recipe = std::move(recipe), revision = edits ? edits->generation() : 0,
                 terrainRevision = edits ? edits->terrain().generation() : 0, writer = std::move(writer), names = std::move(names),
                 cancel = cancelFile] {
                 FileResult result{path, {}, nullptr};
-                if (!writeScene(path, text, recipe, edits, revision, terrainRevision, writer, names, masks, colormap, *cancel)) {
+                if (!writeScene(path, text, recipe, edits, revision, terrainRevision, writer, names, masks, colormap, fields, *cancel)) {
                     result.error = cancel->load() ? "Save cancelled." : "Could not commit " + path;
                 } else if (!recipe.is_null()) {
                     // Older editors need this mirror. The committed scene already
@@ -1006,6 +1026,23 @@ namespace editor {
                 const auto* binding=world.ctx().find<core::masks::ColorBinding>();
                 core::masks::activate(reader ? *reader : nullptr,color ? color->store : nullptr,
                                       binding ? binding->fallback : std::array<float,3>{});
+                core::fields::painter().clear();
+                auto& fields=core::fields::library();
+                fields=world.ctx().get<core::fields::Library>();
+                auto& display=core::fields::overlay();
+                display={};
+                // Explicit authoring fixture only. Never alter the input scene on disk.
+                if (const char* demo=std::getenv("ISOLITH_MOUNTAIN_FIELDS")) {
+                    if (fields.list().empty() && fs::path(result.path).stem()=="Mountain" &&
+                        core::fields::mountainDemo({-105.47f,30.58f,19.53f})) markDirty();
+                    for (auto& f:fields.list()) {
+                        const bool scalar=std::string(demo)=="weight";
+                        if (f.name!=(scalar ? "Mountain / mineral weight" : "Mountain / formations")) continue;
+                        display={f.id,scalar ? core::fields::Display::Gray : core::fields::Display::RGB,
+                                 1,true,std::string(demo)!="surface",2,19.53f};
+                        if (std::string(demo)=="off") display.display=core::fields::Display::Off;
+                    }
+                }
             } catch (...) {
                 world = std::move(previous);
                 selected = priorSelection;

@@ -41,6 +41,65 @@ protected:
         return status;
     }
 };
+TEST_F(TerrainStoreTest, DuplicateLayerPreservesEveryLevelAndHasSeparateHistory) {
+    auto tx=store.begin();
+    ASSERT_TRUE(tx);
+    auto fine=tile(1,2,0,1,-275), coarse=tile(1,1,0,1,-280);
+    coarse.desc.key.lod=1;
+    ASSERT_TRUE(tx->put(fine));
+    ASSERT_TRUE(tx->put(coarse));
+    ASSERT_TRUE(tx->commit());
+    std::atomic<bool> cancel{false};
+    tx=store.begin();
+    ASSERT_TRUE(tx);
+    ASSERT_TRUE(tx->duplicateLayer(1,2,cancel));
+    ASSERT_TRUE(tx->commit());
+    TerrainPage p;
+    for(const auto& src:{fine,coarse}) {
+        ASSERT_EQ(store.lookup(2,TerrainKind::Height,src.desc.key,p),VoxelRead::Ready);
+        EXPECT_EQ(p.bytes,src.bytes);
+        EXPECT_EQ(p.desc.order,src.desc.order+1);
+    }
+    ASSERT_TRUE(store.undo());
+    EXPECT_EQ(store.lookup(2,TerrainKind::Height,fine.desc.key,p),VoxelRead::Missing);
+    EXPECT_EQ(store.lookup(1,TerrainKind::Height,fine.desc.key,p),VoxelRead::Ready);
+    ASSERT_TRUE(store.redo());
+    tx=store.begin();
+    ASSERT_TRUE(tx);
+    ASSERT_TRUE(tx->eraseLayer(1));
+    ASSERT_TRUE(tx->commit());
+    EXPECT_EQ(store.lookup(1,TerrainKind::Height,fine.desc.key,p),VoxelRead::Missing);
+    EXPECT_EQ(store.lookup(2,TerrainKind::Height,fine.desc.key,p),VoxelRead::Ready);
+}
+
+TEST_F(TerrainStoreTest, DuplicateRejectsCancelledHiddenLockedAndExistingTargets) {
+    auto tx=store.begin();
+    ASSERT_TRUE(tx);
+    ASSERT_TRUE(tx->put(tile(1,2,0,1,-275)));
+    ASSERT_TRUE(tx->put(tile(2,3,0,1,-270)));
+    ASSERT_TRUE(tx->commit());
+    std::atomic<bool> cancel{true};
+    const auto version=store.generation();
+    auto reject=[&](uint64_t id) {
+        auto attempt=store.begin();
+        ASSERT_TRUE(attempt);
+        EXPECT_FALSE(attempt->duplicateLayer(1,id,cancel));
+        EXPECT_FALSE(attempt->commit());
+        EXPECT_EQ(store.generation(),version);
+    };
+    reject(3);
+    cancel=false;
+    reject(2);
+    TerrainLayerSettings props;
+    props.visible=false;
+    ASSERT_TRUE(store.configureLayer(1,props));
+    reject(3);
+    props.visible=true;
+    props.locked=true;
+    ASSERT_TRUE(store.configureLayer(1,props));
+    reject(3);
+}
+
 TEST_F(TerrainStoreTest, SharedBaseIsReadOnlyAndPrivateDeltasRecoverAndExport) {
     auto original=tile(1,2,0,1,-275), changed=tile(1,2,0,1,-190);
     auto tx=store.begin();

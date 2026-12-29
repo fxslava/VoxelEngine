@@ -5,6 +5,7 @@
 #include "editor/editorUI.h"
 #include "editor/proceduralBake.h"
 #include "editor/terrainPanel.h"
+#include "editor/sculptTargets.h"
 
 #include <future>
 #include <unordered_set>
@@ -101,122 +102,45 @@ namespace editor {
 
     void VoxelizeService::drawLayers() {
         using namespace compute::svo;
-        if(!scene || !world || !ui) return;
-        if(auto* outliner=ImGui::FindWindowByName("World Outliner");outliner && outliner->DockId)
-            ImGui::SetNextWindowDockID(outliner->DockId,ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowSize({350,420},ImGuiCond_FirstUseEver);
-        if(!ImGui::Begin("Voxel Layers")) { ImGui::End(); return; }
+        if(!scene || !world || !ui || !terrain) return;
+        auto& viewport=ui->viewportControls();
+        auto& workspace=viewport.workspace;
         auto provider=editsOf(scene->registry());
+        if(cachedProvider.lock()!=provider) {
+            cachedProvider=provider;
+            selectedLayer=removeLayer=0;
+        }
+        const bool inspect=viewport.showDetails && workspace.details==DetailsKind::Sculpt;
+        if(!workspace.showLayers && !inspect) return;
         if(!provider) {
-            ImGui::TextDisabled("No voxel journal");
-            ImGui::End();
+            if(workspace.showLayers) {
+                if(ImGui::Begin("Sculpt Layers",&workspace.showLayers)) ImGui::TextDisabled("No voxel journal");
+                ImGui::End();
+            }
             return;
         }
         auto& store=provider->terrain();
-        if (cachedProvider.lock()!=provider) {
-            cachedProvider=provider;
-            selectedLayer=0;
-            cachedGeneration=UINT64_MAX;
-        }
-        const bool busy=scene->fileBusy() || world->voxelizeRunning() || (terrain && terrain->busy());
-        ImGui::BeginDisabled(busy);
-        auto selected=scene->selectedLayers();
-        ImGui::BeginDisabled(selected.empty());
-        if(ImGui::Button("Bake selection to voxel layer")) {
-            ui->hierarchy().pendingBakeRoots=selected;
-            ui->hierarchy().pendingVoxelize=selected.front();
-        }
-        ImGui::EndDisabled();
-        if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip("Select live objects or groups in the Outliner.\nInclude overlapping earlier operations to preserve order.");
-        ImGui::SameLine();
-        const bool refresh=ImGui::SmallButton("Refresh");
-        if(refresh || (!busy && (store.generation()!=cachedGeneration || store.layerRevision()!=cachedRevision))) {
-            cachedGeneration=store.generation();
-            cachedRevision=store.layerRevision();
-            cachedRows=store.layerList();
-        }
+        const bool busy=scene->fileBusy() || world->voxelizeRunning() || terrain->busy() ||
+            ui->shortcuts().strokeDown() || ui->shortcuts().modalActive();
+        terrain->refreshLayers(*scene);
+        const auto& rows=terrain->sculptLayers();
+        const auto find=[&](uint64_t id)->const TerrainLayerInfo* {
+            for(const auto& item:rows) if(item.id==id) return &item;
+            return nullptr;
+        };
         auto change=[&](uint64_t id,const TerrainLayerSettings& next) {
             if(!store.configureLayer(id,next)) scene->setDiagnostic("Finish current edits before changing this layer.");
             else scene->markDirty();
         };
-        auto row=[&](uint64_t id,const std::string& label,const char* type,
-                     int order,TerrainLayerSettings props,const TerrainBounds& bounds,
-                     uint64_t pages,uint64_t payload,uint64_t resident,bool frozen,bool volume) {
-            ImGui::PushID(core::uuidToString(id).c_str());
-            const bool active=selectedLayer==id;
-            ImGui::BeginDisabled(props.locked);
-            if(ImGui::Checkbox("##visible",&props.visible)) change(id,props);
-            ImGui::SetItemTooltip("Show layer");
-            ImGui::EndDisabled();
-            ImGui::SameLine();
-            ImGui::TextDisabled("%d",order);
-            ImGui::SameLine();
-            const auto title=(props.name.empty()?label:props.name)+(props.locked?"  [locked]":"");
-            if(ImGui::Selectable(title.c_str(),active)) selectedLayer=id;
-            ImGui::TextDisabled("    %s",type);
-            if(active) {
-                ImGui::Indent(12);
-                if(ImGui::Checkbox("Lock",&props.locked)) change(id,props);
-                ImGui::BeginDisabled(props.locked);
-                bool changed=false;
-                char name[513]{};
-                std::snprintf(name,sizeof(name),"%s",props.name.empty()?label.c_str():props.name.c_str());
-                ImGui::SetNextItemWidth(-64);
-                if(ImGui::InputText("Name",name,sizeof(name),ImGuiInputTextFlags_EnterReturnsTrue)) {
-                    props.name=name;
-                    changed=true;
-                }
-                ImGui::SetItemTooltip("Press Enter to rename");
-                ImGui::SetNextItemWidth(-64);
-                if(ImGui::InputInt("Order",&order)) {
-                    props.order=order;
-                    changed=true;
-                }
-                ImGui::SetItemTooltip("Larger orders compose later within this section.");
-                if(changed) change(id,props);
-                if(!frozen && terrain) {
-                    ImGui::BeginDisabled(!props.visible);
-                    if(ImGui::Button("Use for sculpting")) {
-                        terrain->selectSculptLayer(volume,id,order);
-                        ui->viewportControls().setSculptMode(true);
-                    }
-                    ImGui::EndDisabled();
-                }
-                ImGui::EndDisabled();
-                ImGui::TextDisabled("%llu %s",static_cast<unsigned long long>(pages),
-                                    frozen?"stored pages":"modified L0 pages");
-                ImGui::TextDisabled("Payload %.2f MiB   RAM %.2f MiB",payload/1048576.,resident/1048576.);
-                ImGui::SetItemTooltip("Live payload across all levels and resident CPU cache at last refresh.\nExcludes journal history, metadata and GPU resources.");
-                const auto& lo=bounds.low;
-                const auto& hi=bounds.high;
-                ImGui::TextDisabled("Min   %.1f  %.1f  %.1f m",lo[0],lo[1],lo[2]);
-                ImGui::TextDisabled("Max  %.1f  %.1f  %.1f m",hi[0],hi[1],hi[2]);
-                ImGui::TextDisabled("ID  %llu",static_cast<unsigned long long>(id));
-                ImGui::Unindent(12);
-            }
-            ImGui::PopID();
+        auto select=[&](const TerrainLayerInfo& item) {
+            selectedLayer=item.id;
+            terrain->selectSculptLayer(item.kind==TerrainKind::Voxel,item.id,item.order);
+            workspace.inspect(DetailsKind::Sculpt);
         };
-        ImGui::SeparatorText("Editable density");
-        if(cachedRows.empty()) ImGui::TextDisabled("No authored pages");
-        for(const auto& item:cachedRows) {
-            const bool volume=item.kind==TerrainKind::Voxel;
-            const auto label=(volume?"Sculpt ":"Heightfield ")+std::to_string(item.id);
-            row(item.id,label,volume?(item.settings.baked?"Baked / masked density":"Sculpt / masked density"):
-                "Imported heightfield / float32",item.order,item.settings,item.bounds,item.pages,
-                item.payloadBytes,item.residentBytes,false,volume);
-        }
-        if(terrain && (cachedRows.empty() || cachedRows.front().order<INT32_MAX) &&
-           ImGui::Button("Sculpt on new top layer")) {
-            const int order=cachedRows.empty()?1:cachedRows.front().order+1;
-            selectedLayer=core::makeUUID();
-            terrain->selectSculptLayer(true,selectedLayer,order);
-            ui->viewportControls().setSculptMode(true);
-        }
-        ImGui::SetItemTooltip("The first stroke creates the layer.");
+        // Frozen source files contribute to the stack but cannot own strokes.
+        std::vector<TerrainLayerInfo> frozen;
         auto& registry=scene->registry();
         auto stored=registry.view<core::VoxelLayerComponent,core::UUIDComponent>();
-        if(stored.begin()!=stored.end()) ImGui::SeparatorText("Frozen sources");
         const auto g=store.grid();
         const double span=32.*g.pitch;
         for(auto e:stored) {
@@ -238,8 +162,160 @@ namespace editor {
 #endif
             const TerrainBounds bounds{{g.originX+h.minCx*span,g.originY+h.minCy*span,g.originZ+h.minCz*span},
                 {g.originX+(1.+h.maxCx)*span,g.originY+(1.+h.maxCy)*span,g.originZ+(1.+h.maxCz)*span}};
-            row(id,scene->displayName(e),h.storage==VoxelStorageMode::Raw?"Raw voxels":"Compressed sectors",
-                props.order.value_or(h.order),props,bounds,src.chunks(),src.payloadBytes(),ram,true,true);
+            if(props.name.empty()) props.name=scene->displayName(e);
+            frozen.push_back({id,src.chunks(),src.payloadBytes(),ram,TerrainKind::Voxel,props,
+                              props.order.value_or(h.order),bounds});
+        }
+
+        // Draw even when the outliner is closed or behind another dock tab.
+        if(inspect) {
+            if(ImGui::Begin("Details",&viewport.showDetails)) {
+                const auto* item=find(selectedLayer);
+                const bool immutable=!item;
+                if(!item) for(const auto& row:frozen) if(row.id==selectedLayer) item=&row;
+                if(!item) {
+                    if(selectedLayer && selectedLayer==terrain->sculptTarget() && terrain->brushReady())
+                        ImGui::TextWrapped("New sculpt layer. Draw the first stroke to create its pages.");
+                    else ImGui::TextWrapped("Select a layer in Sculpt Layers. Use terrain Undo to restore a removed layer.");
+                } else {
+                    ImGui::PushID(core::uuidToString(item->id).c_str());
+                    auto props=item->settings;
+                    ImGui::SeparatorText(immutable ? "Frozen source" : item->kind==TerrainKind::Height ?
+                        "Heightfield" : props.baked ? "Baked density" : "Sculpt layer");
+                    ImGui::BeginDisabled(busy);
+                    if(ImGui::Checkbox("Locked",&props.locked)) change(item->id,props);
+                    ImGui::BeginDisabled(props.locked);
+                    ImGui::SameLine();
+                    if(ImGui::Checkbox("Visible",&props.visible)) change(item->id,props);
+                    char name[513]{};
+                    std::snprintf(name,sizeof(name),"%s",layerLabel(*item).c_str());
+                    ImGui::PushItemWidth(-68);
+                    if(ImGui::InputText("Name",name,sizeof(name),ImGuiInputTextFlags_EnterReturnsTrue)) {
+                        props.name=name;
+                        change(item->id,props);
+                    }
+                    ImGui::SetItemTooltip("Press Enter to rename.");
+                    int order=item->order;
+                    if(ImGui::InputInt("Order",&order,0,0,ImGuiInputTextFlags_EnterReturnsTrue)) {
+                        props.order=order;
+                        change(item->id,props);
+                    }
+                    ImGui::SetItemTooltip("Press Enter to apply. Higher orders compose later.");
+                    ImGui::PopItemWidth();
+                    ImGui::EndDisabled();
+                    ImGui::EndDisabled();
+                    if(immutable) ImGui::TextWrapped("Read-only geometry. Create a sculpt layer above this source to edit.");
+                    ImGui::SeparatorText("Storage");
+                    ImGui::Text("%llu %s",static_cast<unsigned long long>(item->pages),
+                                immutable?"stored pages":"modified L0 pages");
+                    ImGui::Text("Payload %.2f MiB   RAM %.2f MiB",item->payloadBytes/1048576.,item->residentBytes/1048576.);
+                    ImGui::SetItemTooltip("All levels and resident CPU cache at last refresh. Excludes GPU and journal history.");
+                    const auto& lo=item->bounds.low;
+                    const auto& hi=item->bounds.high;
+                    ImGui::TextDisabled("Min   %.1f  %.1f  %.1f m",lo[0],lo[1],lo[2]);
+                    ImGui::TextDisabled("Max  %.1f  %.1f  %.1f m",hi[0],hi[1],hi[2]);
+                    ImGui::TextDisabled("ID  %llu",static_cast<unsigned long long>(item->id));
+                    ImGui::PopID();
+                }
+            }
+            ImGui::End();
+        }
+
+        if(!workspace.showLayers) return;
+        if(auto* outliner=ImGui::FindWindowByName("World Outliner");outliner && outliner->DockId)
+            ImGui::SetNextWindowDockID(outliner->DockId,ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize({350,420},ImGuiCond_FirstUseEver);
+        if(!ImGui::Begin("Sculpt Layers",&workspace.showLayers)) { ImGui::End(); return; }
+        ImGui::BeginDisabled(busy);
+        auto activate=[&] {
+            workspace.brushes(false,!viewport.isSculptMode() || viewport.isFieldMode());
+            viewport.setSculptMode(true);
+        };
+        ImGui::BeginDisabled(!rows.empty() && rows.front().order==INT32_MAX);
+        if(ImGui::Button("+ New")) {
+            const int order=rows.empty()?1:std::max(1,rows.front().order+1);
+            selectedLayer=core::makeUUID();
+            terrain->selectSculptLayer(true,selectedLayer,order,true);
+            workspace.inspect(DetailsKind::Sculpt);
+            activate();
+        }
+        ImGui::SetItemTooltip("Create a new top layer with the first stroke.");
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        const auto* active=find(selectedLayer);
+        const auto editable=[](const TerrainLayerInfo* row) {
+            return row && !row->settings.locked && row->settings.visible;
+        };
+        ImGui::BeginDisabled(!editable(active));
+        if(ImGui::Button("Duplicate")) terrain->modifyLayer(*scene,selectedLayer,true);
+        ImGui::SameLine();
+        bool remove=ImGui::Button("Delete");
+        if(remove) removeLayer=selectedLayer;
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        auto selected=scene->selectedLayers();
+        ImGui::BeginDisabled(selected.empty());
+        if(ImGui::Button("Bake")) {
+            ui->hierarchy().pendingBakeRoots=selected;
+            ui->hierarchy().pendingVoxelize=selected.front();
+        }
+        ImGui::EndDisabled();
+        if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Bake live objects or groups selected in World Outliner. Include overlapping earlier operations to preserve order.");
+        auto row=[&](const TerrainLayerInfo& item,bool immutable) {
+            auto props=item.settings;
+            ImGui::PushID(core::uuidToString(item.id).c_str());
+            ImGui::BeginDisabled(props.locked);
+            if(ImGui::Checkbox("##visible",&props.visible)) change(item.id,props);
+            ImGui::SetItemTooltip("Show layer");
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            const auto title=layerLabel(item);
+            const float width=std::max(18.f,ImGui::GetContentRegionAvail().x-74);
+            if(!immutable && item.id==terrain->sculptTarget())
+                ImGui::PushStyleColor(ImGuiCol_Text,IM_COL32(255,172,100,255));
+            const bool clicked=ImGui::Selectable(title.c_str(),item.id==selectedLayer,0,{width,0});
+            if(!immutable && item.id==terrain->sculptTarget()) ImGui::PopStyleColor();
+            if(clicked) {
+                if(immutable) {
+                    selectedLayer=item.id;
+                    workspace.inspect(DetailsKind::Sculpt);
+                } else select(item);
+            }
+            ImGui::SetItemTooltip("%s\n%s",title.c_str(),immutable?"Frozen geometry. Inspect only.":
+                item.kind==TerrainKind::Height?"Heightfield":"Masked density");
+            if(!immutable && ImGui::BeginPopupContextItem("Layer")) {
+                if(ImGui::MenuItem("Inspect")) select(item);
+                ImGui::BeginDisabled(!editable(&item));
+                if(ImGui::MenuItem("Use for sculpting")) { select(item); activate(); }
+                if(ImGui::MenuItem("Duplicate")) terrain->modifyLayer(*scene,item.id,true);
+                if(ImGui::MenuItem("Delete...")) { removeLayer=item.id; remove=true; }
+                ImGui::EndDisabled();
+                ImGui::EndPopup();
+            }
+            ImGui::SameLine();
+            if(ImGui::Checkbox("Lock",&props.locked)) change(item.id,props);
+            ImGui::PopID();
+        };
+        ImGui::SeparatorText("Editable density");
+        if(rows.empty()) ImGui::TextDisabled("Draw to create the first layer.");
+        for(const auto& item:rows) row(item,false);
+        if(!frozen.empty()) ImGui::SeparatorText("Frozen sources");
+        for(const auto& item:frozen) row(item,true);
+        if(remove) ImGui::OpenPopup("Delete sculpt layer?");
+        if(ImGui::BeginPopupModal("Delete sculpt layer?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
+            const auto* victim=find(removeLayer);
+            if(victim) ImGui::Text("Delete %s and all its authored pages?",layerLabel(*victim).c_str());
+            ImGui::TextDisabled("Use Undo in Sculpt mode to restore this layer.");
+            ImGui::BeginDisabled(!editable(victim));
+            if(ImGui::Button("Delete")) {
+                terrain->modifyLayer(*scene,removeLayer,false);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if(ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
         }
         ImGui::EndDisabled();
         ImGui::End();

@@ -1,6 +1,7 @@
 #include "core/vgTrace.h"
 #include "editor/terrainPanel.h"
 #include "editor/sculptPalette.h"
+#include "editor/sculptTargets.h"
 #include "editor/brushAlphas.h"
 #include <fstream>
 #include "compute/svo/terrainTiming.h"
@@ -398,6 +399,14 @@ struct TerrainPanel::Impl {
     int history=0;
     bool historyWriting=false;
     SculptPalette palette;
+    SculptTargets targets;
+    std::weak_ptr<VoxelDataProvider> targetDocument;
+    std::vector<TerrainLayerInfo> layerRows;
+    uint64_t layerGeneration=UINT64_MAX, layerRevision=0;
+    uint64_t importedHeight=0, duplicateId=0;
+    std::string duplicateName;
+    bool layerJob=false;
+    const SculptTarget& target() const { return targets.get(palette.voxel); }
     BrushAdjustment adjustment;
     ImVec2 anchor{};
     double noticeUntil=0;
@@ -417,7 +426,7 @@ struct TerrainPanel::Impl {
     const bool trace=std::getenv("ISOLITH_TRACE_INPUT")!=nullptr;
 
     bool busy() const { return writing || bool(drag); }
-    bool brushReady() const { return gridReady && !importTab && !focusImport && palette.validTarget(); }
+    bool brushReady() const { return gridReady && !importTab && !focusImport && target().ready(); }
     void abortAdjustment(EditorShortcuts& keys) {
         adjustment.finish(false);
         if(keys.modal()==Action::AdjustRadius || keys.modal()==Action::AdjustStrength ||
@@ -430,6 +439,11 @@ struct TerrainPanel::Impl {
             keys.isTriggered(Action::WheelRadius))) {
             palette.handleCommands(keys);
             noticeUntil=ImGui::GetTime()+1.6;
+        }
+        // An invalid target must not trap the user in this representation.
+        if(!busy() && !target().ready() && !importTab && !focusImport) {
+            if(keys.consume(Action::ToggleRepresentation)) palette.setMode(!palette.voxel);
+            if(keys.isTriggered(Action::SelectBrush9)) palette.handleCommands(keys);
         }
         if(busy() || !brushReady()) {
             abortAdjustment(keys);
@@ -480,7 +494,19 @@ struct TerrainPanel::Impl {
             if(current && current==source.lock()) {
                 if (writing) {
                     status=result.message;
-                    if(result.changed) scene.markDirty();
+                    if(result.changed) {
+                        scene.markDirty();
+                        if(importedHeight) {
+                            targets.select(false,importedHeight,0);
+                            palette.setMode(false);
+                        }
+                        if(duplicateId) {
+                            TerrainLayerSettings props;
+                            props.name=duplicateName;
+                            if(!current->terrain().configureLayer(duplicateId,props))
+                                scene.setDiagnostic("Layer copied. Set the name in Details.");
+                        }
+                    } else if(layerJob) scene.setDiagnostic(status);
                     LOG_INFO("[Sculpt] {} | {} fine pages, {} ancestors, {:.2f} ms",
                              status,progress->finePages,progress->ancestors,
                              std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count());
@@ -499,6 +525,8 @@ struct TerrainPanel::Impl {
             sampler={};
             recording=resolved=false;
         }
+        importedHeight=duplicateId=0;
+        layerJob=false;
         writing=historyWriting=false;
         progress.reset();
     }
@@ -721,9 +749,7 @@ struct TerrainPanel::Impl {
         ImGui::BeginDisabled(!replace || !*path || !o.layer || !o.width || !o.height || o.extentX<=0 || o.extentZ<=0);
         if(ImGui::Button("Import heightfield")) {
             o.path=path;
-            palette.layers[0]=o.layer;
-            palette.orders[0]=o.order;
-            palette.setMode(false);
+            importedHeight=o.layer;
             replace=false;
             publish(current,[in=o](TerrainStore& store,TerrainProgress& p){
                 if(!importTerrain(store,in,p)) return false;
@@ -742,8 +768,7 @@ struct TerrainPanel::Impl {
                 auto src=factory(true);
                 if(src) {
                     replace=false;
-                    palette.layers[0]=o.layer;
-                    palette.setMode(false);
+                    importedHeight=o.layer;
                     publish(current,[in=o,src](TerrainStore& store,TerrainProgress& p){
                         return projectTerrain(store,in,p,src);
                     });
@@ -773,7 +798,7 @@ struct TerrainPanel::Impl {
                 return;
             }
         }
-        if(!palette.validTarget()) return;
+        if(!target().ready()) return;
         const auto& brush=palette.brush;
         const bool voxel=palette.voxel;
         const float spacing=palette.spacing;
@@ -853,7 +878,7 @@ struct TerrainPanel::Impl {
         // The worker exclusively owns the sampler until commit or withdrawal.
         if(drag && !task.valid()) {
             publish(current,[current,worker=drag,sample=sampler,underlying=voxel ? factory(false) : TerrainSampler{},kernel=dispatch,b=brush,step=brush.radius*spacing,
-                             vol=voxel,id=palette.layers[voxel],order=palette.orders[voxel]](TerrainStore& store,TerrainProgress& p){
+                             vol=voxel,id=target().id,order=target().order](TerrainStore& store,TerrainProgress& p){
                 Drag::WorkerDone signal{*worker};
                 Path path{store.grid(),sample,p,{id,order,{},kernel},b,step};
                 return worker->run(current,path,vol,underlying);
@@ -1155,6 +1180,7 @@ TerrainPanel::TerrainPanel():state(std::make_unique<Impl>()) {}
 TerrainPanel::~TerrainPanel() { shutdown(); }
 void TerrainPanel::prepareInput(EditorScene& scene,bool replay) {
     state->replay=replay;
+    refreshLayers(scene);
     if(!state->writing || state->recording) return;
     // A release or history edit may still be flushing its journal.
     // Preserve the order of subsequent clicks and remapped shortcuts.
@@ -1203,17 +1229,69 @@ void TerrainPanel::selectImport(const std::string& path) {
         state->path[0]=0;
     } else std::memcpy(state->path,path.c_str(),path.size()+1);
 }
-void TerrainPanel::selectSculptLayer(bool voxel,uint64_t id,int32_t order) {
+const std::vector<TerrainLayerInfo>& TerrainPanel::sculptLayers() const {
+    return state->layerRows;
+}
+uint64_t TerrainPanel::sculptTarget() const { return state->target().id; }
+std::string TerrainPanel::targetLabel() const {
+    const auto& t=state->target();
+    if(t.blocked) return t.blocked;
+    return t.id ? t.label : "Choose a layer in Sculpt Layers.";
+}
+void TerrainPanel::refreshLayers(EditorScene& scene,bool force) {
+    const auto doc=editsOf(scene.registry());
+    if(state->targetDocument.lock()!=doc) {
+        state->targetDocument=doc;
+        state->layerGeneration=UINT64_MAX;
+        state->layerRows.clear();
+        state->targets={};
+    }
+    if(!doc || busy() || scene.fileBusy()) return;
+    auto& store=doc->terrain();
+    if(!force && state->layerGeneration==store.generation() && state->layerRevision==store.layerRevision()) return;
+    state->layerGeneration=store.generation();
+    state->layerRevision=store.layerRevision();
+    state->layerRows=store.layerList();
+    state->targets.resolve(state->layerRows);
+}
+void TerrainPanel::selectSculptLayer(bool voxel,uint64_t id,int32_t order,bool pending) {
     if(busy()) return;
     state->adjustment.finish(false);
-    state->palette.layers[voxel]=id;
-    state->palette.orders[voxel]=order;
+    state->targets.select(voxel,id,order,pending);
+    state->targets.resolve(state->layerRows);
     state->palette.setMode(voxel);
 }
 void TerrainPanel::selectVoxelLayer(uint64_t layer,int32_t order) {
     if(busy()) return;
-    state->palette.layers[1]=layer;
-    state->palette.orders[1]=order;
+    state->targets.select(true,layer,order);
+    state->layerGeneration=UINT64_MAX;
+}
+void TerrainPanel::modifyLayer(EditorScene& scene,uint64_t id,bool duplicate) {
+    const auto doc=editsOf(scene.registry());
+    if(!doc || busy() || doc!=state->targetDocument.lock() || scene.fileBusy()) return;
+    const auto& rows=state->layerRows;
+    auto row=std::find_if(rows.begin(),rows.end(),[&](auto& r){return r.id==id;});
+    if(row==rows.end() || row->settings.locked || !row->settings.visible) return;
+    // A hover may be waiting on the same sampler. Drain before reusing the
+    // worker future. Mutations check the generation displayed to the user.
+    if(state->task.valid()) {
+        state->task.wait();
+        state->poll(scene,doc);
+    }
+    const auto copy=duplicate ? core::makeUUID() : 0;
+    state->layerJob=true;
+    state->duplicateId=copy;
+    state->duplicateName=layerLabel(*row).substr(0,507)+" copy";
+    state->publish(doc,[id,copy,expected=state->layerGeneration](TerrainStore& store,TerrainProgress& progress) {
+        auto tx=store.begin(expected);
+        if(!tx || !(copy ? tx->duplicateLayer(id,copy,progress.cancel) : tx->eraseLayer(id)) ||
+           progress.cancel || !tx->commit()) {
+            progress.message="Layer unchanged. Check visibility, lock, available space and stack depth.";
+            return false;
+        }
+        progress.message=copy ? "Layer duplicated" : "Layer removed";
+        return true;
+    });
 }
 void TerrainPanel::setReplayBrush(bool voxel) {
     if(busy()) return;
@@ -1248,6 +1326,7 @@ void TerrainPanel::requestHistory(bool redo) {
 }
 void TerrainPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& viewport,Factory factory,TerrainDispatch dispatch,
                         uint64_t frame,int64_t inputUs,EditorShortcuts& keys) {
+    refreshLayers(scene);
     state->frame=frame;
     state->inputUs=inputUs;
     state->dispatch=std::move(dispatch);

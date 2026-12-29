@@ -12,6 +12,7 @@ using C = EditorContext;
 using Key = ImGuiKeyChord;
 constexpr int ctrl = ImGuiMod_Ctrl, shift = ImGuiMod_Shift;
 bool selection(const C& c) { return c.hasSelection && !c.busy; }
+bool canChooseBrush(const C& c) { return !c.busy; }
 bool ready(const C& c) { return c.brushReady && !c.busy; }
 bool isStroke(A a) { return a == A::Stroke || a == A::Invert || a == A::TemporarySmooth; }
 }
@@ -96,9 +97,9 @@ EditorShortcuts::EditorShortcuts() {
     for (int i = 0; i < 8; ++i) {
         const auto n = std::to_string(i + 1);
         add(A(int(A::SelectBrush1) + i), "Sculpt.SelectBrush." + n, "Select brush " + n,
-            "Sculpt", S::Sculpt, {ImGuiKey_1 + i});
+            "Sculpt", S::Sculpt, {ImGuiKey_1 + i}, I::Press, canChooseBrush);
     }
-    add(A::SelectBrush9, "Sculpt.ClayBuild", "Clay Build (Voxel)", "Sculpt", S::Sculpt, {ImGuiKey_9});
+    add(A::SelectBrush9, "Sculpt.ClayBuild", "Clay Build (Voxel)", "Sculpt", S::Sculpt, {ImGuiKey_9}, I::Press, canChooseBrush);
     add(A::PreviousBrush, "Sculpt.PreviousBrush", "Previous brush", "Sculpt", S::Sculpt, {ImGuiKey_Comma});
     add(A::NextBrush, "Sculpt.NextBrush", "Next brush", "Sculpt", S::Sculpt, {ImGuiKey_Period});
     add(A::AdjustRadius, "Sculpt.AdjustRadius", "Adjust radius", "Sculpt", S::Sculpt, {ImGuiKey_F}, I::Modal);
@@ -113,7 +114,7 @@ EditorShortcuts::EditorShortcuts() {
     add(A::Stroke, "Sculpt.Stroke", "Apply brush", "Sculpt", S::Sculpt, {ImGuiKey_MouseLeft}, I::Continuous);
     add(A::Invert, "Sculpt.Invert", "Invert brush", "Sculpt", S::Sculpt, {ctrl | ImGuiKey_MouseLeft, ImGuiMod_Alt | ImGuiKey_MouseLeft}, I::Temporary);
     add(A::TemporarySmooth, "Sculpt.TemporarySmooth", "Temporary smooth", "Sculpt", S::Sculpt, {shift | ImGuiKey_MouseLeft}, I::Temporary);
-    add(A::ToggleRepresentation, "Sculpt.ToggleRepresentation", "Heightfield or voxel", "Sculpt", S::Sculpt, {ImGuiKey_Tab}, I::Toggle);
+    add(A::ToggleRepresentation, "Sculpt.ToggleRepresentation", "Heightfield or voxel", "Sculpt", S::Sculpt, {ImGuiKey_Tab}, I::Toggle, canChooseBrush);
     add(A::ToggleNormalLock, "Sculpt.ToggleNormalLock", "Lock normal", "Sculpt", S::Sculpt, {ImGuiKey_N}, I::Toggle);
     add(A::CycleNormalMode, "Sculpt.CycleNormalMode", "Cycle normal mode", "Sculpt", S::Sculpt, {shift | ImGuiKey_N});
     auto always = +[](const C&) { return true; };

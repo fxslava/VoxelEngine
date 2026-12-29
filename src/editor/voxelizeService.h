@@ -49,8 +49,7 @@ namespace editor {
         EditorUI*         ui      = nullptr;
 
         std::weak_ptr<compute::svo::VoxelDataProvider> cachedProvider;
-        std::vector<compute::svo::TerrainLayerInfo> cachedRows;
-        uint64_t selectedLayer=0, cachedGeneration=UINT64_MAX, cachedRevision=0;
+        uint64_t selectedLayer=0, removeLayer=0;
         std::vector<uint64_t> selectedRoots;
         SamplerFactory sampler;
         TerrainPanel* terrain = nullptr;

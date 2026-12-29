@@ -9,6 +9,7 @@
 #include "compute/svo/csgTree.h"
 #ifdef VOXEL_DX12_ONLY
 #include "dxcompute/density.h"
+#include "rhi/dxHelper.h"
 #include <chrono>
 #endif
 
@@ -890,12 +891,35 @@ namespace editor {
             return {path,"Invalid or missing volumetric fields.",nullptr};
         const auto* seed=std::getenv("ISOLITH_GEO_FIELDS");
         const auto name=fs::path(path).stem();
-        if (seed && *seed && !document.contains("volumetricFields") &&
-            (name=="Mountain" || name=="MountainCaves") && core::assetInput(path)!=fs::path(path)) {
-            if (!core::fields::geology::loadSeed(fields,seed))
+        const bool mappedSeed=seed && *seed && !document.contains("volumetricFields") &&
+            (name=="Mountain" || name=="MountainCaves") && core::assetInput(path)!=fs::path(path);
+        fs::path source;
+        if (mappedSeed) source=seed;
+#ifdef VOXEL_DX12_ONLY
+        // A saved scene carries lighting and its own snapshot identity.
+        // Never recreate intentionally deleted user fields on reopen.
+        const bool mountain = name=="Mountain" && !document.contains("voxelSnapshot");
+        const bool caves = name=="MountainCaves" && document.contains("voxelSnapshot") &&
+            document.at("voxelSnapshot").value("id","")=="47b015f24c1fe1db";
+        const bool sample = (mountain || caves) && document.value("name","")==name.string() &&
+            fs::absolute(path).lexically_normal()==fs::absolute("assets/scenes")/fs::path(path).filename() &&
+            fs::path(path).extension()==".scene" &&
+            !document.contains("virtualMaterial") && !document.contains("volumetricFields") &&
+            !document.contains("lighting") && !std::getenv("ISOLITH_MOUNTAIN_FIELDS") &&
+            !std::getenv("ISOLITH_MATERIAL_FIELD");
+        if (sample) {
+            source = seed && *seed ? fs::path(seed) :
+                fs::path(core::getAssetFullPath(L"shaders/Mountain.vvf"));
+            candidate->ctx().emplace<material::MountainSample>();
+        }
+#endif
+        if (!source.empty()) {
+            if (!core::fields::geology::loadSeed(fields,source))
                 return {path,"Invalid or missing Mountain geology fields.",nullptr};
-            candidate->ctx().emplace<core::fields::geology::Imported>();
-            LOG_INFO("[Geology] Loaded four editable Mountain fields from {}",seed);
+            // An explicit mapped import remains an authoring operation.
+            // Opening the bundled sample alone should leave it clean.
+            if (mappedSeed) candidate->ctx().emplace<core::fields::geology::Imported>();
+            LOG_INFO("[Geology] Loaded four editable Mountain fields from {}",source.string());
         }
         candidate->ctx().insert_or_assign(std::move(fields));
         auto edits = openEditsIn(directory);
@@ -1037,7 +1061,8 @@ namespace editor {
             world = std::move(*result.loaded);
             try {
                 finishLoad(result.path);
-                material::load(result.path, result.recipe, result.snapshot);
+                material::load(result.path, result.recipe, result.snapshot,
+                               world.ctx().contains<material::MountainSample>());
                 const auto* reader=world.ctx().find<core::masks::Reader>();
                 const auto* color=world.ctx().find<core::masks::ColorReader>();
                 const auto* binding=world.ctx().find<core::masks::ColorBinding>();

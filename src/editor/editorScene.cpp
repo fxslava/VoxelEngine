@@ -1,4 +1,5 @@
 #include "core/fields.h"
+#include "core/geologyFields.h"
 #include "scene/maskBinding.h"
 #include "core/assetInput.h"
 #include "editor/editorScene.h"
@@ -887,6 +888,15 @@ namespace editor {
         if (document.contains("volumetricFields") && (!document.contains("voxelSnapshot") ||
             !fields.load(core::assetInput(directory / "fields.vvf"))))
             return {path,"Invalid or missing volumetric fields.",nullptr};
+        const auto* seed=std::getenv("ISOLITH_GEO_FIELDS");
+        const auto name=fs::path(path).stem();
+        if (seed && *seed && !document.contains("volumetricFields") &&
+            (name=="Mountain" || name=="MountainCaves") && core::assetInput(path)!=fs::path(path)) {
+            if (!core::fields::geology::loadSeed(fields,seed))
+                return {path,"Invalid or missing Mountain geology fields.",nullptr};
+            candidate->ctx().emplace<core::fields::geology::Imported>();
+            LOG_INFO("[Geology] Loaded four editable Mountain fields from {}",seed);
+        }
         candidate->ctx().insert_or_assign(std::move(fields));
         auto edits = openEditsIn(directory);
         if (!edits || (document.contains("voxelSnapshot")
@@ -1036,6 +1046,7 @@ namespace editor {
                 core::fields::painter().clear();
                 auto& fields=core::fields::library();
                 fields=world.ctx().get<core::fields::Library>();
+                if (world.ctx().contains<core::fields::geology::Imported>()) markDirty();
                 auto& display=core::fields::overlay();
                 display={};
                 // Explicit authoring fixture only. Never alter the input scene on disk.

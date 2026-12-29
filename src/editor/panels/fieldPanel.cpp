@@ -1,5 +1,6 @@
 #ifdef VOXEL_DX12_ONLY
 #include "editor/panels/fieldPanel.h"
+#include "core/geologyFields.h"
 #include "editor/input/sectionReplay.h"
 #include "editor/panels/viewportPanel.h"
 #include "editor/editorScene.h"
@@ -130,12 +131,16 @@ void FieldPanel::properties(EditorScene& scene,const Desc& active) {
     ImGui::PushItemWidth(-102);
     char name[256]{},description[4097]{};
     std::snprintf(name,sizeof(name),"%s",d.name.c_str());
-    std::snprintf(description,sizeof(description),"%s",d.description.c_str());
+    int binding=geology::preset(d);
+    std::snprintf(description,sizeof(description),"%s",geology::notes(d).c_str());
     if(ImGui::InputText("Name",name,sizeof(name))) d.name=name;
-    if(ImGui::InputText("Description",description,sizeof(description))) d.description=description;
+    if(ImGui::InputText("Description",description,sizeof(description)))
+        d.description=std::string(geology::tags[binding])+description;
     int role=int(d.role);
     ImGui::BeginDisabled(!create);
     if(ImGui::Combo("Meaning",&role,roles,IM_ARRAYSIZE(roles))) {
+        geology::assign(d,0);
+        binding=0;
         d.role=Role(role);
         d.format=channels(d.role)==1 ? Format::R16 : d.role==Role::Pair ? Format::BC5 :
             color(d.role) ? Format::BC7 : Format::RGBA8;
@@ -143,6 +148,20 @@ void FieldPanel::properties(EditorScene& scene,const Desc& active) {
         d.fallback={d.role==Role::Vegetation ? .5f : 0.f,0,0,0};
     }
     ImGui::EndDisabled();
+    if(d.role==Role::Scalar) {
+        const bool compatible=!populated || geology::compatibleGrid(d);
+        ImGui::BeginDisabled(!compatible && !binding);
+        if(ImGui::Combo("Geology",&binding,"None\0Sandstone\0Talus\0Sand\0Rounded gravel\0"))
+            geology::assign(d,binding);
+        ImGui::EndDisabled();
+        if(!compatible) ImGui::TextWrapped("Geology needs the Mountain grid. Start with an empty scalar field.");
+        if(binding) {
+            const auto used=geology::bindings(library())[binding-1];
+            if(used && (!d.id || used<d.id))
+                ImGui::TextWrapped("A lower ID takes precedence. Hide that field to use this one.");
+            ImGui::TextWrapped("Trilinear support, zero outside painted cells. Hidden fields are ignored.");
+        }
+    }
     if(ImGui::BeginCombo("GPU format",formats[int(d.format)])) {
         for(int i=0;i<IM_ARRAYSIZE(formats);++i)
             if(compatible(d.role,Format(i)) && ImGui::Selectable(formats[i],int(d.format)==i))
@@ -151,6 +170,7 @@ void FieldPanel::properties(EditorScene& scene,const Desc& active) {
     }
     if(d.format==Format::BC1) ImGui::TextDisabled("BC1 stores binary coverage.");
     if(color(d.role)) ImGui::Checkbox("sRGB storage",&d.srgb);
+    ImGui::BeginDisabled(binding!=0);
     combo("Sampling",d.filter,"Nearest\0Trilinear\0");
     ImGui::BeginDisabled(populated);
     ImGui::DragFloat3("Origin",d.origin.data(),.1f,0,0,"%.2f");
@@ -163,6 +183,7 @@ void FieldPanel::properties(EditorScene& scene,const Desc& active) {
     if(d.role==Role::Vegetation) ImGui::TextDisabled("Default 0.5 preserves the source mask.");
     else if(d.role==Role::Colormap) ImGui::TextDisabled("Zero alpha preserves the source color.");
     else valueControl("Default",d.fallback,d.role);
+    ImGui::EndDisabled();
     ImGui::SeparatorText("Page budgets");
     ImGui::InputScalar("RAM",ImGuiDataType_U32,&d.ramPages);
     ImGui::InputScalar("GPU",ImGuiDataType_U32,&d.gpuPages);

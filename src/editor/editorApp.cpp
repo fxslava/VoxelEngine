@@ -509,7 +509,15 @@ namespace editor {
 #else
         voxelWorld.attach(context, scene.registry());
         renderer.initializePipelines(renderer.getAssets(), context.voxelRenderer);
-        route::foundry(camera, 0);
+        const bool stockMountain = scene.registry().ctx().contains<material::MountainSample>() &&
+                                   wave6::settings.enabled && wave6::settings.geology;
+        if(stockMountain && !runOptions.headlessCameraSet && !runOptions.headless &&
+           runOptions.terrainScript.empty() && !runOptions.exerciseCamera &&
+           !runOptions.exerciseSculpt && !runOptions.exerciseShortcuts &&
+           !runOptions.exerciseSplines && !runOptions.exerciseSplineGizmos)
+            camera.setPose({0.f,69.94f,-30.f},0.f,.30f,6.f);
+        else
+            route::foundry(camera, 0);
         camera.setFlySpeed(42.0f);
 #endif
 
@@ -527,13 +535,24 @@ namespace editor {
             const auto v = std::strtol(text, &end, 10);
             return *end || v < 0 || v > limit ? -1 : int(v);
         };
-        const int preset = option("ISOLITH_PRESET", 9);
-        const int quality = option("ISOLITH_QUALITY", 3);
+        int preset = option("ISOLITH_PRESET", 9);
+        int quality = option("ISOLITH_QUALITY", 3);
         const int stage = option("ISOLITH_STAGE", 7);
         const int diagnostic = option("ISOLITH_DIAGNOSTIC", 8);
         const int view = option("ISOLITH_VIEW", 12);
-        const int mode = option("ISOLITH_CAMERA_LIGHT", 3);
+        int mode = option("ISOLITH_CAMERA_LIGHT", 3);
         const char* fixedEV = std::getenv("ISOLITH_EV");
+#ifdef VOXEL_DX12_ONLY
+        const bool savedLight = stockMountain && mode<0 && !runOptions.headless &&
+                                runOptions.terrainScript.empty() &&
+                                std::filesystem::is_regular_file(cameraLightProfile());
+        if(stockMountain) {
+            if(preset<0) preset=9;
+            if(quality<0) quality=2;
+            if(!fixedEV) fixedEV="0";
+            if(mode<0) mode=1;
+        }
+#endif
         const bool overrides = preset > 0 || quality >= 0 || stage >= 0 || diagnostic >= 0 ||
                                view >= 0 || mode >= 0 || fixedEV;
         if (!runOptions.headless && !overrides && runOptions.terrainScript.empty())
@@ -550,6 +569,9 @@ namespace editor {
             if (diagnostic >= 0) s.cine.diagnostic = diagnostic;
             if (view >= 0) s.view = view;
             if (mode >= 0) gCameraLight.mode = mode;
+#ifdef VOXEL_DX12_ONLY
+            if (savedLight) gCameraLight = loadCameraLight(cameraLightProfile());
+#endif
             if (fixedEV && *fixedEV) {
                 char* end = nullptr;
                 const auto ev = std::strtof(fixedEV, &end);

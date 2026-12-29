@@ -1,6 +1,7 @@
 ﻿#include "editor/editorUI.h"
 #include "editor/terrainPanel.h"
 #include "core/fields.h"
+#include "core/graphicsOptions.h"
 #include "editor/input/graphicsPreference.h"
 #include "rhi/device/graphicsDevice.h"
 
@@ -888,8 +889,18 @@ namespace editor {
             changed |= slider("Texels per pixel",s.texelsPerPixel,4,.125f);
             changed |= slider("Material LOD bias",s.lodBias,4,-4);
         }
-        changed |= ImGui::SliderInt("Pages per frame",&s.geoBatch,1,65535,"%d",clamp|ImGuiSliderFlags_Logarithmic);
-        if(!s.geoBatch) ImGui::TextColored(ImVec4(1,.7f,.2f,1),"Unrestricted diagnostic mode");
+#ifdef VOXEL_DX12_ONLY
+        static const unsigned budgetUs = core::graphicsOption("ISOLITH_GEO_GPU",1,0,1)
+            ? core::graphicsOption("ISOLITH_GEO_BUDGET_US",600,0,5000) : 0u;
+        if (budgetUs) {
+            ImGui::Text("GPU generation target    %u us per frame",budgetUs);
+            ImGui::TextDisabled("The controller adjusts the page count automatically.");
+        } else
+#endif
+        {
+            changed |= ImGui::SliderInt("Pages per frame",&s.geoBatch,1,65535,"%d",clamp|ImGuiSliderFlags_Logarithmic);
+            if(!s.geoBatch) ImGui::TextColored(ImVec4(1,.7f,.2f,1),"Unrestricted diagnostic mode");
+        }
         changed |= ImGui::Checkbox("Material normals",&s.normals);
         changed |= slider("Bump strength",s.bump,5);
         if(ImGui::TreeNode("Bump by material")) {

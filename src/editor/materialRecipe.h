@@ -17,6 +17,10 @@ inline std::string message;
 inline bool authored = false;
 inline bool unresolved = false;
 
+// Only native, unmodified sample scenes receive the packaged field seed.
+// The marker lives in the loaded registry and is never serialized.
+struct MountainSample {};
+
 inline fs::path sidecar(const std::string& scene) {
     return fs::absolute(scene).lexically_normal().replace_extension(".w6.json");
 }
@@ -79,7 +83,7 @@ inline nlohmann::json read(const std::string& scene, const nlohmann::json& embed
 
 // Invoked only after a successful scene switch, including a reopen of the same path.
 inline void load(const std::string& scene, const nlohmann::json& embedded = nullptr,
-                 const std::string& snapshot = {}) {
+                 const std::string& snapshot = {}, bool mountainSample = false) {
     using namespace wave6;
     Settings next;
     message.clear();
@@ -87,6 +91,25 @@ inline void load(const std::string& scene, const nlohmann::json& embedded = null
     unresolved = false;
     try {
         const auto j = read(scene, embedded, snapshot);
+#ifdef VOXEL_DX12_ONLY
+        // Both shipped sidecars predate geology. Any edited recipe, even
+        // a partial one, keeps its own defaults. The usual environment
+        // overrides below have final precedence.
+        if (mountainSample && (j.is_null() || j == nlohmann::json{
+                {"version",1},{"enabled",true},{"field","Mountain.w6f"},
+                {"seed",7349},{"lod",5},{"components",32},{"gain",1.0},{"view",0}})) {
+            next.enabled = next.geology = next.granite = next.evaluation = true;
+            next.tiling = 8.f;
+            next.octaves = 20;
+            next.geoBatch = 4096;
+            next.automaticLod = true;
+            next.refinement = 3;
+            next.texelsPerPixel = .5f;
+            next.lodBias = 0.f;
+        }
+#else
+        (void)mountainSample;
+#endif
         if (!j.is_null()) {
             const auto path = sidecar(scene);
             if (j.value("version",1)!=1) throw std::runtime_error("Unknown material recipe");

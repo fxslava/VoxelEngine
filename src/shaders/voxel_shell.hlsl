@@ -269,7 +269,7 @@ GBufferOutput PSMainMesh(VSOutput input)
 }
 
 #ifdef ISOLITH_SECTION_CAP
-#include "mcCases.hlsli"
+
 
 struct SectionVertex {
     float4 position : SV_Position;
@@ -284,7 +284,7 @@ uint sectionAxis() {
 
 SectionVertex VSSection(uint id : SV_VertexID, uint instance : SV_InstanceID) {
     SectionVertex result = (SectionVertex)0;
-    uint address = 2208 * instance; // Mesh::SectionBytes
+    uint address = 2048 + 2208 * instance; // Mesh::SectionBytes
     float4 header = asfloat(RawBuffers[vbIdx].Load4(address));
     if (header.w == 0) {
         result.position = float4(0,0,-1,1);
@@ -338,14 +338,14 @@ bool solidSection(SectionVertex input, out float contour) {
     uint4 signs = pairs & 0x8080u;
     [branch] if (all(signs==0x8080u)) return true;
     [branch] if (!any(signs)) return false;
-    float density[8];
+    uint2 packedDensity = 0;
     uint cube = 0, reference = 0;
     float margin = -1;
     [unroll] for (uint k=0; k<8; ++k) {
         uint3 c = sectionCorners[k];
         uint entry = axis == 0 ? c.y+2*c.z : (axis == 1 ? c.x+2*c.z : c.x+2*c.y);
         float d = (pairs[entry] >> (8*c[axis])) & 255;
-        density[k] = d;
+        packedDensity[k >> 2] |= uint(d) << (8*(k&3));
         if (d>127) cube |= 1u<<k;
         if (abs(d-127)>margin) {
             margin = abs(d-127);
@@ -362,14 +362,15 @@ bool solidSection(SectionVertex input, out float contour) {
     float3 ray = float3(sectionCorners[reference])-p;
     bool solid = (cube & (1u<<reference))!=0;
     float nearest = 1;
-    uint2 edges = cases[cube];
+    uint2 edges = RawBuffers[vbIdx].Load2(8*cube);
     [loop] for (uint t=0; t<(edges.y>>28); t+=3) {
         float3 v[3];
         [unroll] for (uint j=0; j<3; ++j) {
             uint i = t+j;
             uint edge = ((i<8 ? edges.x : edges.y) >> (4*(i&7))) & 15;
             uint2 ends = sectionEnds[edge];
-            float a = density[ends.x], b = density[ends.y];
+            float a = (packedDensity[ends.x >> 2] >> (8*(ends.x&3))) & 255;
+            float b = (packedDensity[ends.y >> 2] >> (8*(ends.y&3))) & 255;
             v[j] = lerp(float3(sectionCorners[ends.x]),float3(sectionCorners[ends.y]),
                         saturate((127-a)/(b-a+1.e-6)));
         }

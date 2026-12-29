@@ -17,7 +17,7 @@ For a sample center `v`, dab center `p` and radius `r`, the brush uses `length(v
 ## Rendering contract
 
 * The camera mesh variant uses a signed world clip distance. Mesh and field journals stay unchanged. Grass visibility rejects distant clipped roots. Blade draws test their own root without discarding the cached instances.
-* Density on the final draw cover supplies the cap. A compute dispatch packs pairs of adjacent density bytes across a 33 × 33 slice, including the positive halo. Each page uses 2,208 bytes including its header and padding in a lazily allocated, double-buffered store. The existing compute-to-graphics fence protects each snapshot.
+* Density on the final draw cover supplies the cap. A compute dispatch packs pairs of adjacent density bytes across a 33 × 33 slice, including the positive halo. The snapshot starts with a 2,048-byte copy of the Marching Cubes table. Each page uses 2,208 bytes including its header and padding in a lazily allocated, double-buffered store. The existing compute-to-graphics fence protects each snapshot.
 * The camera pass draws depth-tested plane quads. Empty and full cells have constant classifications. Mixed cells use the same Marching Cubes table, threshold and interpolation as the mesh. The pixel shader intersects the segment to a known corner against the local triangles. This handles separate contours inside a cell and avoids depending on a watertight mesh for stencil winding.
 * Cap pixels carry a distinct G-buffer marker. Field sampling composites over those pixels only. Retained surfaces still occlude the cut. Sky, openings and unrelated geometry remain separate. See [streaming and counters](w111-section-streaming.md) for Vista, geometry and material feedback.
 
@@ -33,7 +33,7 @@ py -3.12 -B tools/w11_mountain.py
 ./tools/test_w11_fields.ps1 -Output "$slotRoot/tmp/field-tests" -MigrationScenes out/w11/migration/assets/scenes
 py -3.12 -B tools/test_w111_cap.py
 & $slotTool benchmark -Slot $slot -Session $session -Run {
-    py -3.12 -B tools/w111_run.py $reports normal normalCave stationary sweep unculled caves fly oblique frontal stroke reopen
+    py -3.12 -B tools/w111_run.py $reports normal normalCave stationary sweep unculled caves island fly oblique frontal stroke reopen
     if ($LASTEXITCODE) {throw 'Section replay failed'}
 }
 py -3.12 -B tools/w111_check_input.py "$reports/oblique/input.csv" "$reports/frontal/input.csv"

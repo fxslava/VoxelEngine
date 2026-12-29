@@ -817,7 +817,7 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
         // Never expose pool_ to the graphics queue. The next density upload
         // is allowed to recycle a slot while this frame is being rendered.
         if (!f.section.isValid()) {
-            allocate(*device_, f.section, Mesh::SectionBytes * densityCapacity(), "Section density");
+            allocate(*device_, f.section, Mesh::SectionTableBytes + Mesh::SectionBytes * densityCapacity(), "Section density");
             auto* registry = device_->getRegistry();
             f.sectionSrv = registry->allocate();
             D3D12_SHADER_RESOURCE_VIEW_DESC srv{};

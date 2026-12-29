@@ -119,6 +119,12 @@ float4 PSMain(VSOutput input) : SV_Target {
     float ao = emissiveAo.a;
 
     int diag=int(cine[3].x);
+    // A diagnostic cut has no physical material. Keep it independent of the
+    // cascaded shadow map, including the occluders removed from the camera.
+    [branch] if(worldPos.w==1.25 && diag==0 && lightingView==0) {
+        float3 cut = float3(.018,.035,.055) + emissive;
+        return float4(cut,meterLuma(cut));
+    }
     if(worldPos.w<.5 && w6View==0) {
         if(lightingView!=0 || diag==1 || diag==3) return 0;
         if(diag==2 || diag==4) return 1;

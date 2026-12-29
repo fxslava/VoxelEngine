@@ -52,6 +52,7 @@ public:
                 ID3D12Resource* commands, ID3D12Resource* prevVertices,
                 bool verticesUnchanged = false, MeshTimestamps* timings = nullptr);
     // Immediately after record(), while t0/u0/u5 still name this publication.
+    static constexpr unsigned SectionTableBytes = 256 * 8; // packed MC cases
     static constexpr unsigned SectionBytes = 2208; // header + 33x33 pairs, padded
     void captureSection(ID3D12GraphicsCommandList*, unsigned pageCount, unsigned axis,
                         bool keepNegative, float planeInVoxels, ID3D12Resource* destination);

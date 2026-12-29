@@ -647,7 +647,10 @@ void CaptureSection(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
     float slice = asfloat(vertexCapacity) / pitch - page.coord[axis] * 32;
     // At an exact boundary the retained half owns its face.
     bool belongs = (jobBase & 4u) ? (slice > 0 && slice <= 32) : (slice >= 0 && slice < 32);
-    uint address = group.x * 2208; // Mesh::SectionBytes
+    // Publish the compact MC lookup once per snapshot. Dynamic indexing of
+    // a local 256-entry pixel shader table spills on UHD 630.
+    if (!group.x) counters.Store2(tid * 8, cases[tid]);
+    uint address = 2048 + group.x * 2208; // Mesh::SectionBytes
     // u7 is rebound to the frame's private snapshot after copying mesh stats.
     if (!drawn || !belongs) {
         if (!tid) counters.Store4(address, uint4(0,0,0,0));

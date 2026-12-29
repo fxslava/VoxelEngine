@@ -6,7 +6,7 @@ cbuffer FieldParams : register(b3) {
     float opacity;
     uint sectionAxis;
     float plane;
-    uint flags; // bit 0 isolate, bit 1 blend by coverage, bit 2 solid section
+    uint flags; // bit 0 isolate, bit 1 blend by coverage, bit 2 solid section, bit 3 scalar underlay
     float4 fallback;
     float4 eye, forward, right, up;
 };
@@ -92,5 +92,7 @@ float4 PSMain(PSInput input) : SV_Target0 {
     // the lit terrain at partially painted boundary cells.
     float alpha=opacity;
     if((flags&2u) && channels==4 && displayMode==2) alpha*=value.a;
+    // A weak secondary scalar sample must not mask the lit cap with opaque black.
+    if(flags&8u) alpha*=abs(value.r-fallback.r);
     return float4(color,alpha);
 }

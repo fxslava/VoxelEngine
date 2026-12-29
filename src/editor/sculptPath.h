@@ -1,5 +1,6 @@
 #pragma once
 #include "compute/svo/brushInfluence.h"
+#include "editor/inspectionPick.h"
 
 namespace editor::sculpt {
     using namespace compute::svo;
@@ -13,6 +14,7 @@ namespace editor::sculpt {
         float seconds=0;
         TerrainRay availability=TerrainRay::Hit;
         float radius=0;
+        InspectionPick inspection{};
     };
     inline float distance(TerrainPoint a,TerrainPoint b) {
         const float x=a.x-b.x,y=a.y-b.y,z=a.z-b.z;
@@ -41,7 +43,7 @@ namespace editor::sculpt {
         bool computeNormal() const { return projected || brush.tool!=Tool::ClayBuild; }
         bool trace(const Ray& r,TerrainHit& h) {
             if (progress.cancel) return false;
-            const auto result=raycastTerrain(grid,sample,r.origin,r.direction,r.range,h,computeNormal());
+            const auto result=r.inspection.cast(grid,sample,r.origin,r.direction,r.range,h,computeNormal());
             if (result==TerrainRay::Hit) return true;
             gap=result==TerrainRay::Pending ? "pending" : "miss";
             return false;
@@ -65,6 +67,7 @@ namespace editor::sculpt {
         }
         bool segment(Ray a,TerrainHit from,Ray b,TerrainHit to,int depth=0) {
             const float length=distance(from.point,to.point);
+            if(b.inspection.crossesHole(from.point,to.point)) { gap="clipped"; return false; }
             if (length>step) {
                 if (depth>=14) { gap="discontinuity"; return false; }
                 Ray m=b;

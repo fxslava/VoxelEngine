@@ -2,6 +2,7 @@
 #ifdef VOXEL_DX12_ONLY
 #include "core/fields.h"
 #include "editor/terrainPanel.h"
+#include "editor/inspectionPick.h"
 #include <future>
 #include <optional>
 
@@ -25,8 +26,8 @@ private:
     using Point = core::fields::Point;
     using Desc = core::fields::Desc;
     using Hit = compute::svo::TerrainHit;
-    struct Ray { Point origin,direction; float range; };
-    struct Pick { compute::svo::TerrainRay state; Hit hit; };
+    struct Ray { Point origin,direction; float range; InspectionPick inspection; };
+    struct Pick { compute::svo::TerrainRay state; Hit hit; InspectionPick inspection; };
     void controls(EditorScene&,ViewportPanel&,const EditorCamera&);
     void sectionControls(const Desc&,const EditorCamera&);
     void properties(EditorScene&, const Desc&);

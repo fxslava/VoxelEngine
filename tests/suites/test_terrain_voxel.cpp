@@ -1,5 +1,6 @@
 #include "compute/svo/terrainAuthoring.h"
 #include <gtest/gtest.h>
+#include "editor/inspectionPick.h"
 #include "compute/svo/brushInfluence.h"
 #include "editor/smoothValidation.h"
 #include "editor/proceduralBake.h"
@@ -41,6 +42,67 @@ struct VirtualVoxelStroke : testing::Test {
         return true;
     };
 };
+
+TEST_F(VirtualVoxelStroke, InspectionOnlyPicksTheVisibleSurfaceOrSolidCap) {
+    editor::InspectionPick clip;
+    clip.box.enabled=true;
+    clip.box.bounds={{-8,-4,-8},{8,6,8}};
+    const TerrainPoint up{0,5,0},down{0,-5,0};
+    TerrainHit h{};
+    ASSERT_EQ(clip.cast(grid,sample,{0,20,0},down,50,h),TerrainRay::Hit);
+    EXPECT_FLOAT_EQ(h.point.y,6);
+    EXPECT_FLOAT_EQ(h.normal.y,1);
+    EXPECT_FLOAT_EQ(h.distance,14);
+    ASSERT_EQ(clip.cast(grid,sample,{0,-20,0},up,50,h),TerrainRay::Hit);
+    EXPECT_FLOAT_EQ(h.point.y,-4);
+    EXPECT_FLOAT_EQ(h.normal.y,-1);
+    EXPECT_EQ(clip.cast(grid,sample,{9,20,0},down,50,h),TerrainRay::Miss);
+    EXPECT_EQ(clip.cast(grid,sample,{0,20,0},down,12,h),TerrainRay::Miss);
+    // Air above the original surface must stay open.
+    clip.box.bounds.hi[1]=15;
+    ASSERT_EQ(clip.cast(grid,sample,{0,20,0},down,50,h),TerrainRay::Hit);
+    EXPECT_NEAR(h.point.y,10,.05f);
+    clip.box.inverted=true;
+    ASSERT_EQ(clip.cast(grid,sample,{0,20,0},down,50,h),TerrainRay::Hit);
+    EXPECT_FLOAT_EQ(h.point.y,-4);
+    EXPECT_FLOAT_EQ(h.normal.y,1);
+    // Do not skip missing front samples on the way to a valid back cap.
+    auto missing=[&](VoxelChunkKey k,uint8_t* out){return k.y==0 && sample(k,out);};
+    EXPECT_EQ(clip.cast(grid,missing,{0,20,0},down,50,h),TerrainRay::Pending);
+    ASSERT_EQ(clip.cast(grid,sample,{0,0,0},down,50,h),TerrainRay::Hit);
+    EXPECT_FLOAT_EQ(h.point.y,-4);
+    ASSERT_EQ(clip.cast(grid,sample,{0,-10,0},up,50,h),TerrainRay::Hit);
+    EXPECT_FLOAT_EQ(h.point.y,-4);
+    EXPECT_FLOAT_EQ(h.normal.y,1);
+    EXPECT_TRUE(clip.crossesHole({-8,0,0},{8,0,0}));
+    EXPECT_FALSE(clip.crossesHole({-8,0,0},{-8,1,1}));
+}
+
+TEST_F(VirtualVoxelStroke, SectionAndBoxClipsComposeBeforeCellSampling) {
+    editor::InspectionPick clip;
+    clip.box.enabled=true;
+    clip.box.bounds={{-8,-4,-8},{8,12,8}};
+    clip.axis=1;
+    clip.positive=false;
+    clip.plane=3;
+    TerrainHit h{};
+    ASSERT_EQ(clip.cast(grid,sample,{0,20,0},{0,-1,0},50,h),TerrainRay::Hit);
+    EXPECT_FLOAT_EQ(h.point.y,3);
+    EXPECT_FLOAT_EQ(h.normal.y,1);
+    clip.positive=true;
+    clip.plane=15;
+    int requests=0;
+    auto countRequests=[&](VoxelChunkKey k,uint8_t* out){ ++requests; return sample(k,out); };
+    EXPECT_EQ(clip.cast(grid,countRequests,{0,20,0},{0,-1,0},50,h),TerrainRay::Miss);
+    EXPECT_EQ(requests,0);
+    // In a mixed cell use the actual triangulated surface, including its air side.
+    clip.box.enabled=false;
+    clip.axis=0;
+    clip.plane=.25f;
+    ASSERT_EQ(clip.cast(grid,sample,{-1,10.001f,.25f},{1,0,0},10,h),TerrainRay::Hit);
+    EXPECT_FLOAT_EQ(h.point.x,.25f);
+    EXPECT_EQ(clip.cast(grid,sample,{-1,10.5f,.25f},{1,0,0},10,h),TerrainRay::Miss);
+}
 
 TEST_F(VirtualVoxelStroke, LayerOverridesReorderAndHideWithoutJournalWrites) {
     store.close();

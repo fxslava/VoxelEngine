@@ -393,7 +393,8 @@ void FieldPanel::send(EditorScene& scene,const Hit& hit) {
         const float delta=sculpt::distance(previous->point,hit.point);
         if(delta<1.e-6f) return;
         // Never paint a chord across an occlusion or a depth discontinuity.
-        if(brush.mode==Mode::Surface && std::abs(previous->distance-hit.distance)>2*brush.radius)
+        if(InspectionPick::capture().crossesHole(previous->point,hit.point) ||
+           (brush.mode==Mode::Surface && std::abs(previous->distance-hit.distance)>2*brush.radius))
             p.gap();
     }
     if(!p.move(point(hit.point),point(hit.normal))) {
@@ -463,7 +464,8 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
         DirectX::XMStoreFloat3(&dir,DirectX::XMVector3Normalize(DirectX::XMLoadFloat3(&dir)));
         eye=camera.getPosition();
     }
-    const Ray ray{{eye.x,eye.y,eye.z},{dir.x,dir.y,dir.z},camera.getFarPlane()};
+    const Ray ray{{eye.x,eye.y,eye.z},{dir.x,dir.y,dir.z},camera.getFarPlane(),InspectionPick::capture()};
+    if(hover && hover->inspection!=ray.inspection) { cursor.reset(); hover.reset(); }
     const bool surface=placing || brush.mode==Mode::Surface;
     const auto current=editsOf(scene.registry());
     if(!aim) { cursor.reset(); hover.reset(); }
@@ -471,7 +473,7 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
         const bool stamp=stamping;
         stamping=false;
         const auto result=query.get();
-        if(surface && source.lock()==current && current && generation==current->contentGeneration() &&
+        if(surface && !(result.inspection!=ray.inspection) && source.lock()==current && current && generation==current->contentGeneration() &&
            serial==scene.editVersion()) {
             if(result.state==TerrainRay::Pending) hover.reset();
             if(result.state==TerrainRay::Hit) {
@@ -509,8 +511,13 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
             Point pos{},normal{};
             for(int i=0;i<3;++i) pos[i]=ray.origin[i]+t*ray.direction[i];
             if(brush.mode==Mode::Section) {pos[axis]=view.plane; normal[axis]=1;}
-            cursor=Hit{terrain(pos),terrain(normal),t};
-            if(p.active() && keys.strokeDown()) send(scene,*cursor);
+            if(ray.inspection.retains(pos)) {
+                cursor=Hit{terrain(pos),terrain(normal),t};
+                if(p.active() && keys.strokeDown()) send(scene,*cursor);
+            } else {
+                cursor.reset();
+                if(p.active()) p.gap();
+            }
         } else {
             cursor.reset();
             if(p.active()) p.gap();
@@ -538,7 +545,8 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
         queued.reset();
         query=std::async(std::launch::async,[next,current,sample=sampler]{
             Pick result{};
-            result.state=raycastTerrain(current->terrain().grid(),sample,terrain(next.origin),
+            result.inspection=next.inspection;
+            result.state=next.inspection.cast(current->terrain().grid(),sample,terrain(next.origin),
                                         terrain(next.direction),next.range,result.hit,true);
             return result;
         });

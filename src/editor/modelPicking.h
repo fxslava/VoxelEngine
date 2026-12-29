@@ -4,6 +4,7 @@
 #include "compute/svo/csgTree.h"
 #include "compute/svo/terrainAuthoring.h"
 #include "editor/editorCamera.h"
+#include "editor/inspectionPick.h"
 #include "kernels/rock_sdf.cuh"
 
 namespace editor::modeling {
@@ -13,6 +14,7 @@ struct Ray {
     XMFLOAT3 origin{}, direction{}, point{};
     float range=0, pitch=0;
     TerrainRay result=TerrainRay::Pending;
+    InspectionPick inspection{};
 
     XMFLOAT3 at(float t) const {
         return {origin.x+t*direction.x,origin.y+t*direction.y,origin.z+t*direction.z};
@@ -20,6 +22,7 @@ struct Ray {
 
     bool aim(const EditorCamera& camera,float ndcX,float ndcY,float fallback) {
         using namespace DirectX;
+        inspection=InspectionPick::capture();
         if (!camera.screenPointToRay(ndcX,ndcY,origin,direction)) return false;
         const auto d = XMLoadFloat3(&direction);
         range = XMVectorGetX(XMVector3Length(d));
@@ -33,7 +36,7 @@ struct Ray {
     void cast(const VoxelEditGrid& grid,const TerrainSampler& sample) {
         pitch=grid.pitch;
         TerrainHit hit;
-        result=raycastTerrain(grid,sample,{origin.x,origin.y,origin.z},
+        result=inspection.cast(grid,sample,{origin.x,origin.y,origin.z},
                               {direction.x,direction.y,direction.z},range,hit,false);
         if (result==TerrainRay::Hit) point={hit.point.x,hit.point.y,hit.point.z};
     }
@@ -84,12 +87,13 @@ uint64_t pick(const CsgTree& tree,const Ray& ray,bool cycle,uint64_t current,Loc
         if(!cycle || !clip(ray,bounds,t,end)) continue;
         const float epsilon=std::max(1e-5f,ray.pitch*.01f);
         for(int i=0;i<256 && t<=end;++i) {
-            const float sdf=distance(n,*frame,ray.at(t));
-            if(sdf<=epsilon) {
+            const auto p=ray.at(t);
+            const float sdf=distance(n,*frame,p);
+            if(sdf<=epsilon && ray.inspection.retains({p.x,p.y,p.z})) {
                 hits.push_back({n.uuid,false,t});
                 break;
             }
-            t+=n.kind==core::VoxelPrimitiveKind::Rock ? sdf*.2f : sdf;
+            t+=std::max(epsilon,n.kind==core::VoxelPrimitiveKind::Rock ? sdf*.2f : sdf);
         }
     }
     if(hits.empty()) return 0;

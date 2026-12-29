@@ -202,14 +202,20 @@ struct Brush {
 
 TerrainRay raycastTerrain(const VoxelEditGrid& grid,const TerrainSampler& sampler,TerrainPoint origin,
                           TerrainPoint direction,float farDistance,TerrainHit& out,bool computeNormal) {
+    return raycastTerrainSegment(grid,sampler,origin,direction,{0,farDistance},out,computeNormal);
+}
+
+TerrainRay raycastTerrainSegment(const VoxelEditGrid& grid,const TerrainSampler& sampler,TerrainPoint origin,
+                                 TerrainPoint direction,TerrainSegment segment,TerrainHit& out,bool computeNormal) {
     Vec dir=vec(direction);
     const double mag=std::sqrt(dir.dot(dir));
     if(!validGrid(grid) || !sampler || !(mag>0) || !std::isfinite(mag) ||
-       !(farDistance>0) || !std::isfinite(farDistance)) return TerrainRay::Miss;
+       !(segment.first>=0 && segment.last>segment.first) || !std::isfinite(segment.last)) return TerrainRay::Miss;
     dir=dir*(1./mag);
     Vec o=(vec(origin)-Vec{grid.originX,grid.originY,grid.originZ})*(1./grid.pitch);
     Coord size{int(grid.x*32),int(grid.y*32),int(grid.z*32)};
-    double start=0, stop=double(farDistance)/grid.pitch;
+    const double nearClip=segment.first/grid.pitch,farClip=segment.last/grid.pitch;
+    double start=nearClip, stop=farClip;
     const double a[]={o.x,o.y,o.z},v[]={dir.x,dir.y,dir.z};
     for(int i=0;i<3;++i) {
         if(!std::isfinite(a[i])) return TerrainRay::Miss;
@@ -251,6 +257,28 @@ TerrainRay raycastTerrain(const VoxelEditGrid& grid,const TerrainSampler& sample
             return corners[edge.x]+(corners[edge.y]-corners[edge.x])*t;
         };
         Vec normal{},local=o-Vec{double(cell[0]),double(cell[1]),double(cell[2])};
+        auto cap=[&](double t,TerrainPoint face) {
+            if(!cube || !(face.x || face.y || face.z)) return false;
+            if(cube!=255) {
+                // Classify exactly as solidSection: follow the nearest oriented
+                // MC crossing to a corner with known sign, even in cavity cells.
+                int reference=0;
+                for(int i=1;i<8;++i)
+                    if(std::abs(d[i]-127)>std::abs(d[reference]-127)) reference=i;
+                const Vec q=local+dir*t,toward=corners[reference]-q;
+                bool solid=d[reference]>127;
+                double nearest=1;
+                Vec n{};
+                for(unsigned j=0;j<(edges.y>>28);j+=3)
+                    if(intersect(q,toward,vertex(j),vertex(j+1),vertex(j+2),0,nearest,&n))
+                        solid=n.dot(toward)>0;
+                if(!solid) return false;
+            }
+            const double meters=t*grid.pitch;
+            out={(vec(origin)+dir*meters).point(),face,float(meters)};
+            return true;
+        };
+        if(start==nearClip && cap(start,segment.entry)) return TerrainRay::Hit;
         double nearest=(std::max)(start,end);
         bool hit=false;
         for(unsigned j=0;j<(edges.y>>28);j+=3)
@@ -260,7 +288,10 @@ TerrainRay raycastTerrain(const VoxelEditGrid& grid,const TerrainSampler& sample
             out={(vec(origin)+dir*distance).point(),normal.point(),float(distance)};
             return TerrainRay::Hit;
         }
-        if(end>=stop) break;
+        if(end>=stop) {
+            if(stop==farClip && cap(stop,segment.exit)) return TerrainRay::Hit;
+            break;
+        }
         for(int i=0;i<3;++i) if(next[i]<=end) {
             cell[i]+=step[i];
             if(cell[i]<0 || cell[i]>=size[i]-1) return TerrainRay::Miss;

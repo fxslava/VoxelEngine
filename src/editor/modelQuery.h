@@ -40,7 +40,7 @@ public:
             }
             const auto serial=scene.editVersion(),revision=edits->contentGeneration();
             finish=[&scene,edits,serial,revision,apply=std::move(apply)](const auto& result) {
-                if(scene.fileBusy() || serial!=scene.editVersion() || editsOf(scene.registry())!=edits ||
+                if(result.inspection!=InspectionPick::capture() || scene.fileBusy() || serial!=scene.editVersion() || editsOf(scene.registry())!=edits ||
                    revision!=edits->contentGeneration()) return;
                 if(result.result==compute::svo::TerrainRay::Pending) {
                     scene.setDiagnostic("Surface sampling did not complete. Try again when the scene is ready.");

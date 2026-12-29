@@ -15,7 +15,7 @@ namespace compute::render {
     // observations for the next camera sweep and never refer to GPU slots.
     class VoxelRenderManager {
     public:
-        struct Range { unsigned lod, first, count; };
+        struct Range { unsigned lod, first, count, traceOwner=0; };
         svo::SvoWorldConfig world{};
         core::virtualPages::Vista materialVista;
         rhi::gpuBuffer* commands = nullptr;

@@ -242,14 +242,30 @@ float BayerDither4x4(uint2 pixel)
     return (kBayer[p.y * 4u + p.x] + 0.5f) / 16.0f;
 }
 
-GBufferOutput PSMainMeshSolid(VSOutput input)
+GBufferOutput PSMainMeshSolid(VSOutput input
+#ifdef ISOLITH_GEO_OWNERS
+    ,bool front : SV_IsFrontFace
+#endif
+)
 {
 #ifdef ISOLITH_BOX_CLIP
     // Test the interpolated position. An inverted box has a non-convex
     // retained region, so clipping its vertices to six planes is incorrect.
     if (!retainedByBox(input.worldPos)) discard;
 #endif
-    return ShadeVoxelSurface(input);
+    GBufferOutput output=ShadeVoxelSurface(input);
+#ifdef ISOLITH_GEO_OWNERS
+    // Low bits of the terrain marker are unused. Keep the existing rounded
+    // raster LOD tag, terrain threshold and world-space coordinates intact.
+    output.WorldPos.w+=float(chunkId|(front?0u:4u))/512.0f;
+#ifdef ISOLITH_GEO_DEPTH
+    // Keep normal depth testing. Pixel shader side effects run even for
+    // occluded fragments. Positive D32 depth has monotonic bit ordering.
+    uint address=2u*(uint(input.position.y)*vbIdx+uint(input.position.x));
+    InterlockedMin(RWUintBuffers[materialId][address+((chunkId&1u)?0u:1u)],asuint(input.position.z));
+#endif
+#endif
+    return output;
 }
 
 GBufferOutput PSMainMesh(VSOutput input)

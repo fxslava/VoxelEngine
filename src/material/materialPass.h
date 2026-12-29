@@ -10,6 +10,7 @@
 #include "core/graphicsOptions.h"
 #include "compute/svo/wave41Trace.h"
 #include "renderer/passes/iRenderPass.h"
+#include "renderer/terrainDiagnostics.h"
 #include "rhi/dxHelper.h"
 #ifndef VOXEL_DX12_ONLY
 #include "material/cudaBatch.h"
@@ -34,7 +35,8 @@ class MaterialPass {
     // stores exact signed relative coordinates and is selected before creating PSOs.
     const bool wide=core::graphicsOption("ISOLITH_MATERIAL_WIDE",1,0,1)!=0;
     const U words=capacity*(wide?2u:1u);
-    const U feedbackBytes=(words+5)*4;
+    U feedbackBytes=(words+5)*4;
+    U pixelWidth=0,pixelHeight=0,pixelWords=0;
     static constexpr U batchSize=2048; // Legacy latent and CUDA storage.
     static constexpr U dispatchPages=16384;
     const U movingBudget=core::graphicsOption("ISOLITH_GEO_MOVING_BATCH",0,1,65535);
@@ -71,6 +73,7 @@ class MaterialPass {
         U scene=0,geometry=0,source=0;
         Record row;
         std::unordered_set<Key,wave6::Hash> published;
+        std::vector<Key> removedKeys;
         wave6::Settings layout;
 #ifdef VOXEL_DX12_ONLY
         Buffer fields,repairs;
@@ -110,6 +113,9 @@ class MaterialPass {
     rhi::bindlessIndex tableWrite;
     bool directoryReset=true;
     std::ofstream trace,oracle;
+    struct OwnedKey {Key key;U mask;};
+    std::ofstream owners,pixels;
+    std::vector<OwnedKey> ownedKeys;
     U frame=0,freeze=0,dumpCount=0;
     U revision=0,publication=0;
     Ring* dumpRing=nullptr;
@@ -165,11 +171,14 @@ class MaterialPass {
         auto path=core::getAssetFullPath(L"shaders/w6Feedback.hlsl");
         policy=core::graphicsOption("ISOLITH_MATERIAL_POLICY",1,0,1)!=0;
         std::vector<rhi::ShaderMacro> feedbackDefines={{L"W6_KEY_COUNT",std::to_wstring(capacity)}};
+        if(traceTerrainOwners()) feedbackDefines.push_back({L"ISOLITH_GEO_OWNERS",L"1"});
+        if(traceTerrainDepth()) feedbackDefines.push_back({L"ISOLITH_GEO_DEPTH",L"1"});
         if(wide) feedbackDefines.push_back({L"W6_WIDE_KEYS",L"1"});
         if(core::graphicsOption("ISOLITH_MATERIAL_COVERAGE",0,0,1))
             inspect=manager->getComputePSO("W12Inspect",{path,L"Inspect",L"cs_6_2",feedbackDefines});
         clear=manager->getComputePSO("W6Clear",{path,L"Clear",L"cs_6_2",feedbackDefines});
-        if(core::renderingOption("ISOLITH_W6_COALESCE", device->integratedProfile()))
+        // Every owner must reach the global mask even on a tile-local hit.
+        if(!traceTerrainOwners() && core::renderingOption("ISOLITH_W6_COALESCE", device->integratedProfile()))
             feedbackDefines.push_back({L"W6_COALESCE",L"1"});
         gather=manager->getComputePSO("W6Gather",{path,L"Gather",L"cs_6_2",feedbackDefines});
         // Feedback and the hash table keep their shader ABI. Only decoded slots scale.
@@ -209,11 +218,18 @@ class MaterialPass {
         }
         if(auto p=std::getenv("ISOLITH_MATERIAL_TRACE")){
             trace.open(p);
+            if(traceTerrainOwners()) {
+                owners.open(std::string(p)+".owners",std::ios::binary);
+                pixels.open(std::string(p)+".pixels",std::ios::binary);
+                if(!owners || !pixels) throw std::runtime_error("Cannot open material source diagnostics");
+            }
             trace<<"frame,requested,active,hits,generated,pending,misses,gpu_us,latent_bytes,decoded_bytes,index_bytes,scratch_bytes,traffic_bytes,feedback_overflow,"
                    "exact_requests,exact_hits,roots,capacity_deficit,evicted,invalidated,refreshed,"
                    "visible_pixels,exact_pixels,fallback_pixels,uncovered_pixels,detail_pages,height_bytes,pool_slots,index_patches,cpu_metadata_bytes,chunk_edge,chunk_capacity,chunk_live,spill_chunks,spill_pages,chunk_clears,chunk_bytes,spill_bytes,request_keys,request_limit,readback_bytes,"
                    "budget,admitted,published,direct_published,feedback_frames,latency_sum_frames,latency_max_frames,cpu_plan_us,elapsed_us,useful_published,retained_published,retained_pending\n";
         }
+        if(traceTerrainOwners() && (!trace.is_open() || !inspect))
+            throw std::runtime_error("ISOLITH_GEO_OWNERS requires material coverage and trace");
         if(auto p=std::getenv("ISOLITH_MATERIAL_FREEZE"))freeze=U(std::atoi(p));
     }
     Key unpack(const U* p,U i,const DirectX::XMFLOAT4& cam,const wave6::Settings& s) const {
@@ -230,6 +246,27 @@ class MaterialPass {
         const float pitch=(s.step/16.f)*float(4<<l);
         return {x+int(std::floor((cam.x-s.ox)/pitch)),y+int(std::floor((cam.y-s.oy)/pitch)),
                 z+int(std::floor((cam.z-s.oz)/pitch)),l-4};
+    }
+    void writeOwners(Ring& f,const U* counters) {
+        static_assert(sizeof(Key)==16 && sizeof(OwnedKey)==20);
+        const auto* bucket=counters+words+5;
+        const auto* masks=bucket+capacity;
+        const auto* raster=masks+2*capacity;
+        const U count=std::min(counters[0],capacity);
+        ownedKeys.resize(count);
+        for(U i=0;i<count;++i) {
+            if(bucket[i]>=2*capacity) throw std::runtime_error("Invalid material gather bucket");
+            ownedKeys[i]={unpack(counters,i,f.camera,f.layout),masks[bucket[i]]};
+        }
+        const U header[]={f.row.frame,count,U(f.removedKeys.size())};
+        owners.write(reinterpret_cast<const char*>(header),sizeof(header));
+        if(count) owners.write(reinterpret_cast<const char*>(ownedKeys.data()),count*sizeof(OwnedKey));
+        if(!f.removedKeys.empty())
+            owners.write(reinterpret_cast<const char*>(f.removedKeys.data()),f.removedKeys.size()*sizeof(Key));
+        const U info[]={f.row.frame,pixelWidth,pixelHeight,pixelWords};
+        pixels.write(reinterpret_cast<const char*>(info),sizeof(info));
+        pixels.write(reinterpret_cast<const char*>(raster),size_t(pixelWidth)*pixelHeight*pixelWords*4);
+        if(!owners || !pixels) throw std::runtime_error("Material source trace write failed");
     }
     void finish(Ring& f) {
         if(f.retired){
@@ -263,6 +300,7 @@ class MaterialPass {
             if(!counters) throw std::runtime_error("Material counters unavailable");
             const auto exact=counters[2+words],fallback=counters[3+words],holes=counters[4+words];
             const U uniqueKeys=counters[0];
+            if(owners.is_open()) writeOwners(f,counters);
             r.overflows=counters[1];
             // Intersect publications with *this* frame's gather, even when
             // the next view rejects the retiring ring's feedback as stale.
@@ -631,6 +669,18 @@ public:
         }
         if(!wide && s.geology && s.refinement)
             throw std::invalid_argument("Extended geology LODs require wide material feedback");
+        if(traceTerrainOwners()) {
+            if(frames.empty()) {
+                pixelWidth=ctx.renderWidth;
+                pixelHeight=ctx.renderHeight;
+                pixelWords=traceTerrainDepth()?2u:1u;
+                const uint64_t bytes=4*(uint64_t(words)+5+3*capacity+uint64_t(pixelWidth)*pixelHeight*pixelWords);
+                if(bytes>UINT32_MAX) throw std::invalid_argument("Owner trace too large");
+                feedbackBytes=U(bytes);
+            }
+            if(pixelWidth!=ctx.renderWidth || pixelHeight!=ctx.renderHeight)
+                throw std::invalid_argument("Material source tracing requires a fixed resolution");
+        }
         if(frames.empty()) { initialize(); started=Clock::now(); }
         U slot=ctx.frameIndex%U(frames.size());
         auto& f=*frames[slot];
@@ -716,11 +766,19 @@ public:
         f.row.refreshed=atlas.decoded.refreshes;
         f.row.invalidated=atlas.invalidated;
         f.scene=s.scene;f.geometry=s.geometry;f.source=s.source;f.camera=light.cameraPos;
-        struct Data {rgResourceHandle world,hash,list;};
+        if(owners.is_open()) {
+            f.layout=s;
+            f.removedKeys=atlas.removed;
+        }
+        struct Data {rgResourceHandle world,hash,list,depth;};
         graph.addPass<Data>("Material_Residency",[&](rgBuilder& builder,Data& data){
             data.world=builder.getTexture("GBuffer_WorldPos");builder.readCompute(data.world);
             data.hash=builder.createBuffer("MaterialHash",bufferDesc::structured(words*2,4,true));
-            data.list=builder.createBuffer("MaterialKeys",bufferDesc::structured(words+5,4,true));
+            data.list=builder.createBuffer("MaterialKeys",bufferDesc::structured(feedbackBytes/4,4,true));
+            if(traceTerrainDepth()) {
+                data.depth=builder.getBuffer("TraceOwnerDepth");
+                builder.writeCompute(data.depth);
+            }
             builder.writeCompute(data.hash);builder.writeCompute(data.list);
         },[this,ctx,slot,batch,reset](const Data& data,rgExecutionContext& rg,d3d12CommandList& list){
             auto& target=*frames[slot];
@@ -767,6 +825,7 @@ public:
                 // No extra per-pixel table probes in the normal profile.
                 rhi::GraphicsDetail coverageQuery(cmd,"Material pixel coverage");
                 vgtrace::barriers(cmd,1,&uav);
+                if(data.depth.isValid()) constants[1]=rg.getUavIndex(data.depth);
                 cmd->SetComputeRootConstantBufferView(3,cb.gpuAddress);
                 cmd->SetComputeRoot32BitConstants(0,4,constants,0);
                 cmd->SetPipelineState(inspect);

@@ -26,6 +26,7 @@ constexpr const char* names[]={"flattened","normalized","division_free"};
 
 U key(int x,int y,int z,U stream) {
     U a=(U(x)*0x9e3779b9u)^(U(y)*0x85ebca77u)^(U(z)*0xc2b2ae3du)^stream;
+    a^=((U(x)>>31)*0x4275aad3u)^((U(y)>>31)*0xc147a175u)^((U(z)>>31)*0x153fa881u);
     a^=a>>16;
     a*=0x7feb352du;
     a^=a>>15;

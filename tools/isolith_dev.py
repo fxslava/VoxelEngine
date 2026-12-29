@@ -12,7 +12,9 @@ def git(*args):
     return subprocess.check_output(['git', *args])
 
 
-def resolve():
+def resolve(runtime=None):
+    if runtime is None:
+        runtime = Path('out/dev/src/editor').resolve()
     primary = Path(git('worktree','list','--porcelain').decode().splitlines()[0][9:])
     media = Path(next(line[14:] for line in git('lfs','env').decode().splitlines()
                       if line.startswith('LocalMediaDir=')))
@@ -39,14 +41,25 @@ def resolve():
             path = objects[oid]
         else:
             oid = blob
-            if not path.is_file() or git('-C',str(primary),'hash-object','--path='+name,name).decode().strip()!=blob:
+            # A feature branch may add a small scene recipe before the primary
+            # checkout contains it. Keep the committed blob out of assets/ so a
+            # private scene save can still override the read-only mapping.
+            if name.endswith('.w6.json') and not path.exists() and len(data) <= 65536:
+                path = runtime/'recipes'/f'{blob}.w6.json'
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if not path.exists():
+                    with path.open('xb') as recipe:
+                        recipe.write(data)
+                if path.read_bytes() != data:
+                    raise ValueError(f'Corrupt private recipe: {path}')
+            elif not path.is_file() or git('-C',str(primary),'hash-object','--path='+name,name).decode().strip()!=blob:
                 raise ValueError(f'Primary asset differs from HEAD: {name} ({blob})')
         inputs[name] = dict(source=str(path),oid=oid)
     return inputs
 
 
 def prepare(runtime):
-    inputs = resolve()
+    inputs = resolve(runtime)
     runtime.mkdir(parents=True,exist_ok=True)
     (runtime/'assets/scenes').mkdir(parents=True,exist_ok=True)
     (runtime/'assets.tsv').write_text(''.join(f"{key}\t{item['source']}\n" for key,item in inputs.items()),encoding='utf8')

@@ -724,6 +724,83 @@ void VirtualGeometryManager::flipTables() {
     if (missing && plan_.batch().empty() && !stats_.dirty) throw std::runtime_error("Unfunded vista coverage");
 }
 
+// Keep the full post-fallback draw cover available, including owners with
+// zero triangles. Pack only possible intersections. A small six-sided box
+// generally fits into the same allocation as a single infinite section.
+void VirtualGeometryManager::captureSections(Frame& f, ID3D12GraphicsCommandList* cmd) {
+    packet.sections.clear();
+    if ((section_.axis<0 && !section_.boxSign) || (batch_.empty() && survivors_.empty())) return;
+    const auto& view = core::fields::overlay();
+    const auto& bounds = view.box.bounds;
+    const auto& world = packet.world;
+    const float origin[]{world.worldMin.x,world.worldMin.y,world.worldMin.z};
+    const auto capacity = densityCapacity();
+    const auto span = world.getVoxelSizeX();
+    if (!f.sectionJobs.isValid() &&
+        !f.sectionJobs.create(device_->getAllocator(), 7ull*capacity*sizeof(Page),
+                              D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ,D3D12_RESOURCE_FLAG_NONE))
+        throw std::runtime_error("Cannot allocate section candidates");
+    auto* jobs = static_cast<Page*>(f.sectionJobs.map());
+    if (!jobs) throw std::runtime_error("Cannot map section candidates");
+
+    unsigned total=0;
+    for (unsigned face=0; face<=6; ++face) {
+        if (face ? !section_.boxSign : section_.axis<0) continue;
+        const int axis = face ? int((face-1)/2) : section_.axis;
+        const bool upper = face && !(face&1);
+        const bool negative = face ? upper!=view.box.inverted : !section_.positive;
+        const float coord = face ? (upper ? bounds.hi[axis] : bounds.lo[axis]) : view.plane;
+        const float offset = (coord-origin[axis])/span;
+        unsigned first=total, index=0;
+        for (auto* pages : {&batch_,&survivors_}) for (auto page : *pages) {
+            // Remember the original page index for the GPU's final draw mask.
+            page.visible = index++;
+            const int pos[]{page.x,page.y,page.z};
+            const float stride = float(1u<<page.lod);
+            const float slice = offset/stride - pos[axis]*32;
+            if (negative ? (slice<=0 || slice>32) : (slice<0 || slice>=32)) continue;
+            if (section_.classify(page.x,page.y,page.z,page.lod)!=SectionPartition::Crossing) continue;
+            jobs[total++] = page;
+        }
+
+        // Each candidate belongs to exactly one block. The independent
+        // dispatches write disjoint byte ranges, including the MC table.
+        while (first<total) {
+            auto& block = f.sections[first/capacity];
+            const unsigned base = first%capacity;
+            const unsigned count = std::min(total-first,capacity-base);
+            auto& snapshot = block.density;
+            if (!snapshot.isValid()) {
+                allocate(*device_,snapshot,Mesh::SectionTableBytes+Mesh::SectionBytes*capacity,"Section density");
+                auto* registry = device_->getRegistry();
+                block.srv = registry->allocate();
+                D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+                srv.Format = DXGI_FORMAT_R32_TYPELESS;
+                srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                srv.Buffer.NumElements = unsigned(snapshot.getSize()/4);
+                srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                device_->getNativeDevice()->CreateShaderResourceView(snapshot.getNative(), &srv,
+                    registry->getCpuHandle(block.srv));
+            }
+            if (!base) {
+                snapshot.setState(D3D12_RESOURCE_STATE_COMMON);
+                list_.transitionBarrier(&snapshot,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
+            mesh_.captureSection(cmd,f.sectionJobs.getGpuAddress()+sizeof(Page)*first,
+                                 base,count,axis,negative,offset,snapshot.getNative());
+            packet.sections.push_back({block.srv.index,base,count,face});
+            first+=count;
+        }
+    }
+    f.sectionJobs.unmap();
+    // Never expose pool_ to graphics. Reuse these blocks only behind the
+    // compute queue's existing wait on the graphics submission fence.
+    for (unsigned i=0; i*capacity<total; ++i)
+        list_.transitionBarrier(&f.sections[i].density,D3D12_RESOURCE_STATE_COMMON);
+    if (trace_) f.trace.times.mark(cmd,"capture_section");
+}
+
 void VirtualGeometryManager::meshOperations(const Ops&) {
     auto& f = frames_[front_];
     batch_.clear();
@@ -813,38 +890,7 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
     if (trace_) f.trace.times.mark(cmd, "density");
     mesh_.record(cmd,batch_,survivors_,front_,pool_.getNative(),vertices.getNative(),
                  f.commands.getNative(),vertices_[1-front_].getNative(),reuse,trace_ ? &f.trace.times : nullptr);
-    packet.sectionPages = 0;
-    const auto plane = sectionClip();
-    const auto count = unsigned(batch_.size() + survivors_.size());
-    if (count && (plane.x || plane.y || plane.z)) {
-        // Never expose pool_ to the graphics queue. The next density upload
-        // is allowed to recycle a slot while this frame is being rendered.
-        if (!f.section.isValid()) {
-            allocate(*device_, f.section, Mesh::SectionTableBytes + Mesh::SectionBytes * densityCapacity(), "Section density");
-            auto* registry = device_->getRegistry();
-            f.sectionSrv = registry->allocate();
-            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-            srv.Format = DXGI_FORMAT_R32_TYPELESS;
-            srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            srv.Buffer.NumElements = unsigned(f.section.getSize()/4);
-            srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-            device_->getNativeDevice()->CreateShaderResourceView(f.section.getNative(), &srv,
-                registry->getCpuHandle(f.sectionSrv));
-        }
-        const unsigned axis = plane.x ? 0u : (plane.y ? 1u : 2u);
-        const float sign = plane.x + plane.y + plane.z;
-        const auto origin = packet.world.worldMin;
-        const float offset = axis == 0 ? origin.x : (axis == 1 ? origin.y : origin.z);
-        const float coord = (-plane.w * sign - offset) / packet.world.getVoxelSizeX();
-        f.section.setState(D3D12_RESOURCE_STATE_COMMON);
-        list_.transitionBarrier(&f.section, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        mesh_.captureSection(cmd, count, axis, sign < 0, coord, f.section.getNative());
-        list_.transitionBarrier(&f.section, D3D12_RESOURCE_STATE_COMMON);
-        packet.sectionPages = count;
-        packet.sectionSrv = f.sectionSrv.index;
-        if (trace_) f.trace.times.mark(cmd, "capture_section");
-    }
+    captureSections(f,cmd);
     if (elapsed_) {
         cmd->EndQuery(elapsed_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * front_ + 1);
         cmd->ResolveQueryData(elapsed_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * front_, 2, f.elapsed.getNative(), 0);
@@ -1034,7 +1080,8 @@ VirtualGeometryManager::~VirtualGeometryManager() {
     if (device_) {
         device_->flush();
         for (auto& f : frames_)
-            if (f.sectionSrv.isValid()) device_->getRegistry()->free(f.sectionSrv);
+            for (auto& block : f.sections)
+                if (block.srv.isValid()) device_->getRegistry()->free(block.srv);
     }
 }
 }

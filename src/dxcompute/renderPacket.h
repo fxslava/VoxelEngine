@@ -19,7 +19,9 @@ namespace compute::render {
         rhi::gpuBuffer* commands = nullptr;
         D3D12_VERTEX_BUFFER_VIEW view{};
         // Read-only section snapshot, bound to the same fences as view.
-        unsigned sectionPages = 0, sectionSrv = 0;
+        // Face 0 is the infinite section. Faces 1..6 are -X,+X,-Y,+Y,-Z,+Z.
+        struct SectionDraw { unsigned srv, first, count, face; };
+        std::vector<SectionDraw> sections;
         std::vector<Range> ranges;
         // Optional per-command centers in the same grid as the mesh vertices.
         // The complete ranges remain authoritative for shadows and GI.

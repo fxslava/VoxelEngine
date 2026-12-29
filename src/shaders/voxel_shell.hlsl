@@ -244,6 +244,11 @@ float BayerDither4x4(uint2 pixel)
 
 GBufferOutput PSMainMeshSolid(VSOutput input)
 {
+#ifdef ISOLITH_BOX_CLIP
+    // Test the interpolated position. An inverted box has a non-convex
+    // retained region, so clipping its vertices to six planes is incorrect.
+    if (!retainedByBox(input.worldPos)) discard;
+#endif
     return ShadeVoxelSurface(input);
 }
 
@@ -278,13 +283,26 @@ struct SectionVertex {
     nointerpolation uint address : TEXCOORD1;
 };
 
-uint sectionAxis() {
-    return sectionClip.x != 0 ? 0u : (sectionClip.y != 0 ? 1u : 2u);
+// materialId selects one boundary for the complete instance range.
+// The sign is the retained side, so inversion flips all six cap normals.
+float4 capPlane() {
+    if (!materialId) return sectionClip;
+    uint axis = (materialId-1)/2;
+    bool upper = !(materialId&1);
+    float side = upper ? -isolationLo.w : isolationLo.w;
+    float4 result = 0;
+    result[axis] = side;
+    result.w = -side * (upper ? isolationHi[axis] : isolationLo[axis]);
+    return result;
+}
+
+uint sectionAxis(float4 plane) {
+    return plane.x != 0 ? 0u : (plane.y != 0 ? 1u : 2u);
 }
 
 SectionVertex VSSection(uint id : SV_VertexID, uint instance : SV_InstanceID) {
     SectionVertex result = (SectionVertex)0;
-    uint address = 2048 + 2208 * instance; // Mesh::SectionBytes
+    uint address = 2048 + 2208 * (chunkId + instance); // Mesh::SectionBytes
     float4 header = asfloat(RawBuffers[vbIdx].Load4(address));
     if (header.w == 0) {
         result.position = float4(0,0,-1,1);
@@ -292,13 +310,22 @@ SectionVertex VSSection(uint id : SV_VertexID, uint instance : SV_InstanceID) {
     }
     const float2 quad[6] = {float2(0,0),float2(1,0),float2(1,1),
                             float2(0,0),float2(1,1),float2(0,1)};
-    uint axis = sectionAxis();
+    float4 plane = capPlane();
+    uint axis = sectionAxis(plane);
     float2 uv = quad[id] * 32;
     float3 grid = axis == 0 ? float3(0,uv) :
                  (axis == 1 ? float3(uv.x,0,uv.y) : float3(uv,0));
     float pitch = header.w * voxelSize;
     float3 world = worldMin + (header.xyz + grid) * pitch;
-    float3 delta = sectionClip.xyz * dot(float4(world,1),sectionClip);
+    // Bound the quad on its tangential axes before rasterization. Keep
+    // local coordinates in the original MC cell, including the +1 halo.
+    if (materialId) {
+        float3 trimmed = clamp(world,isolationLo.xyz,isolationHi.xyz);
+        float3 offset = (trimmed-world)*float3(plane.xyz==0);
+        grid += offset/pitch;
+        world += offset;
+    }
+    float3 delta = plane.xyz * dot(float4(world,1),plane);
     result.world = world - delta;
     result.local = grid - delta / pitch;
     result.position = mul(float4(result.world,1),mvp);
@@ -325,9 +352,10 @@ static const uint2 sectionEnds[12] = {
 };
 
 bool solidSection(SectionVertex input, out float contour) {
-    uint axis = sectionAxis();
+    float4 plane = capPlane();
+    uint axis = sectionAxis(plane);
     uint3 cell = uint3(clamp(input.local,0,31));
-    cell *= uint3(sectionClip.xyz == 0);
+    cell *= uint3(plane.xyz == 0);
     uint index = axis == 0 ? cell.y+33*cell.z :
                 (axis == 1 ? cell.x+33*cell.z : cell.x+33*cell.y);
     uint4 pairs = uint4(densityPair(input.address,index),densityPair(input.address,index+1),
@@ -378,7 +406,7 @@ bool solidSection(SectionVertex input, out float contour) {
         float3 offset = p-v[0];
         float denom = dot(n,ray);
         float dist = dot(n,offset);
-        float tangent = length(n-sectionClip.xyz*dot(n,sectionClip.xyz));
+        float tangent = length(n-plane.xyz*dot(n,plane.xyz));
         if (tangent>1.e-6) contour = min(contour,abs(dist)/tangent);
         if (abs(denom)<1.e-8) continue;
         float hit = -dist/denom;
@@ -394,13 +422,17 @@ bool solidSection(SectionVertex input, out float contour) {
 
 GBufferOutput PSSection(SectionVertex input) {
     float pixelWidth = min(.25,length(fwidth(input.local)));
+    float4 plane = capPlane();
+    if (materialId) {
+        if (dot(float4(input.world,1),sectionClip)<0) discard;
+    } else if (!retainedByBox(input.world)) discard;
     float distanceToEdge;
     if (!solidSection(input,distanceToEdge)) discard;
-    float3 pointOnPlane = input.world - sectionClip.xyz * dot(float4(input.world,1),sectionClip);
+    float3 pointOnPlane = input.world - plane.xyz * dot(float4(input.world,1),plane);
     float edge = 1 - smoothstep(.5,1.5,distanceToEdge/max(pixelWidth,1.e-5));
     GBufferOutput output;
     output.AlbedoMetallic = float4(.27,.29,.32,0);
-    output.NormalRoughness = float4(.5-.5*sectionClip.xyz,.95);
+    output.NormalRoughness = float4(.5-.5*plane.xyz,.95);
     output.EmissiveAO = float4(.07 + edge*float3(.75,.49,.18),1);
     // 1.25 denotes a diagnostic cap, excluded from material & PageID requests.
     output.WorldPos = float4(pointOnPlane,1.25);

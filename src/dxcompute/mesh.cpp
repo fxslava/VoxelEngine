@@ -255,17 +255,19 @@ void Mesh::record(ID3D12GraphicsCommandList* list, const std::vector<Page>& batc
     active_ = 1 - active_;
 }
 
-void Mesh::captureSection(ID3D12GraphicsCommandList* cmd, unsigned count, unsigned axis,
+void Mesh::captureSection(ID3D12GraphicsCommandList* cmd, D3D12_GPU_VIRTUAL_ADDRESS jobs,
+                          unsigned first, unsigned count, unsigned axis,
                           bool keepNegative, float plane, ID3D12Resource* destination) {
     // Reuse the MC root signature and bindings. The final UAV barriers in record()
     // make both the visibility decisions and newly sculpted densities available.
-    // Redirect the diagnostic output u7 only after the statistics copy.
+    // Redirect t0 to face jobs and u7 to snapshot storage after the statistics copy.
+    cmd->SetComputeRootShaderResourceView(1, jobs);
     cmd->SetPipelineState(pipelines_[CaptureSection].Get());
     cmd->SetComputeRootUnorderedAccessView(9, destination->GetGPUVirtualAddress());
     unsigned bits;
     std::memcpy(&bits, &plane, sizeof(plane));
-    const unsigned args[]{bits, axis | (keepNegative ? 4u : 0u)};
-    cmd->SetComputeRoot32BitConstants(0, 2, args, 2);
+    const unsigned args[]{first, bits, axis | (keepNegative ? 4u : 0u)};
+    cmd->SetComputeRoot32BitConstants(0, 3, args, 1);
     vgtrace::dispatch(cmd, count, 1, 1);
 }
 

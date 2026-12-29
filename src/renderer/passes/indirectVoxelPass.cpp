@@ -135,13 +135,15 @@ namespace renderer {
         // Keep the normal camera shaders unchanged when sectioning is off.
         auto clipped = vertexDefines;
         clipped.push_back({L"ISOLITH_SECTION_CLIP", L"1"});
+        auto clipPixels = meshDefines;
+        clipPixels.push_back({L"ISOLITH_BOX_CLIP", L"1"});
         clippedMeshPSO = pManager->getGraphicsPSO("ClippedVoxelMesh",
             {shaderPath,L"VSMainMesh",L"vs_6_2",clipped},
-            {shaderPath,L"PSMainMeshSolid",L"ps_6_2",meshDefines},
+            {shaderPath,L"PSMainMeshSolid",L"ps_6_2",clipPixels},
             meshInputLayout,gbufferFormats,device->getDepthFormat());
         clippedWirePSO = pManager->getGraphicsPSO("ClippedVoxelWire",
             {shaderPath,L"VSMainMesh",L"vs_6_2",clipped},
-            {shaderPath,L"PSMainMeshSolid",L"ps_6_2",meshDefines},
+            {shaderPath,L"PSMainMeshSolid",L"ps_6_2",clipPixels},
             meshInputLayout,gbufferFormats,device->getDepthFormat(),rhi::RenderStateDesc::Wireframe());
         auto capState = rhi::RenderStateDesc::Opaque();
         capState.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
@@ -279,7 +281,7 @@ namespace renderer {
                 voxelData.isolationLo = box.lo;
                 voxelData.isolationHi = box.hi;
                 const auto clip = voxelData.sectionClip;
-                const bool section = clip.x || clip.y || clip.z;
+                const bool section = clip.x || clip.y || clip.z || box.lo.w;
 #endif
                 ctx.bindVoxelWorldData(cmdList, voxelData);
 
@@ -546,7 +548,7 @@ namespace renderer {
 
 #ifdef VOXEL_DX12_ONLY
                 cameraMask.emit("GBuffer terrain",ctx.renderWidth*ctx.renderHeight);
-                if (section && voxelManager->sectionPages) {
+                if (section && !voxelManager->sections.empty()) {
                     // Depth-tested with the rest of the GBuffer, before PageID,
                     // W6, grass and any field overlay. No terrain edit or readback.
                     rhi::GraphicsDetail capQuery(list, "Section cap");
@@ -557,9 +559,13 @@ namespace renderer {
                     capScene.jitter = jitter;
                     ctx.bindSceneData(cmdList,capScene);
                     PushConstants cap{};
-                    cap.vbIdx = voxelManager->sectionSrv;
-                    cmdList.pushGraphicsConstants(cap);
-                    cmdList.drawInstanced(6,voxelManager->sectionPages,0,0);
+                    for (const auto& range : voxelManager->sections) {
+                        cap.vbIdx = range.srv;
+                        cap.chunkId = range.first;
+                        cap.materialId = range.face;
+                        cmdList.pushGraphicsConstants(cap);
+                        cmdList.drawInstanced(6,range.count,0,0);
+                    }
                 }
 #endif
                 selection.finish();

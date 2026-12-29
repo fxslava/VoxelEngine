@@ -1,14 +1,16 @@
 # ISOLITH geological generator · RTX 5070 qualification
 
+[Continuous flight graphs](flight.html) · [Engineering handoff](handoff.md) · [Adaptive scheduling](adaptive.html) · [GPU feedback](feedback.html) · [100 FPS reference](adaptive/fps.md)
+
 [Open the interactive comparison](report.html) · [Hardware measurements](hardware/README.md) · [Editor runs](editor.csv) · [All 196 matched timing rows](comparison.csv) · [Intel archive](../uhd630/README.md)
 
-Native DX12 Release on GeForce RTX 5070, driver 595.79, Ryzen 5 7500F, Windows x64, MSVC 19.50.35730, SDK 10.0.26100.0, Python 3.11.9. The source at research checkpoint `a842bfbb` matches `develop becd5279` under src. Subsequent research adds a camera audit, diagnostic shader variants and two opt-in schedulers. The production selection remains P7a and the original scheduler remains the default. No Generation 8 work.
+Native DX12 Release on GeForce RTX 5070, driver 595.79, Ryzen 5 7500F, Windows x64, MSVC 19.50.35730, SDK 10.0.26100.0, Python 3.11.9. The source at research checkpoint `a842bfbb` matches `develop becd5279` under src. Subsequent research adds a camera audit, diagnostic shader variants and opt-in CPU and GPU scheduling policies. The production selection remains P7a and the original scheduler remains the default. No Generation 8 work.
 
 [Camera clearance](validation/trajectory.html) · [Vista and PageID stability](validation/ownership.md) · [Reactive ceiling](streaming.md) · [Scheduler comparison and heatmaps](scheduler.html) · [Experiment notes](scheduler.md) · [Reproduction](workflow.md)
 
 ## Decision
 
-**P7a remains the production default. P14b is the visually accepted experimental alternative.** The artist accepted its sediment morphology changes. Further testing is restricted to that pair. It retained close agreement with the frozen reference and processed 10.61 million pages/s at 8,192 pages. Among archived byte-exact variants, X4 outranked X6 here at large batches. The 8,192-page X4 median was within 1% of P7a. At 128 pages X6 still edged out X4. These claims concern the frozen workload and the tested device.
+**P7a remains the production default. P14b is the visually accepted experimental alternative.** The artist accepted its sediment morphology changes. Further testing is restricted to that pair. P7a retained close agreement with the frozen reference and processed 10.61 million pages/s at 8,192 pages. Among archived byte-exact variants, X4 outranked X6 here at large batches. The 8,192-page X4 median was within 1% of P7a. At 128 pages X6 still edged out X4. These claims concern the frozen workload and the tested device.
 
 P14b reached 21.61 million pages/s, a 2.23× paired gain versus Ref. Its six-section comparison changes the shapes of the loose deposits and the fine structure on the light surface. The blind mean normal error was 6.33° with a worst boundary height jump error of 0.4074. P14, slightly faster at large batches, is superseded by P14b because of its center face switch. P12 led at 128 pages and also incurred a 0.4074 blind seam error. Neither high speed nor an exact pixel match alone decides acceptance.
 

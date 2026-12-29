@@ -4,6 +4,7 @@ set "scene=Mountain"
 if /I "%~2"=="MountainCaves" set "scene=MountainCaves"
 set "fields=%~dp0..\uhd630\fields\granite\Mountain.vvf"
 set "variant=%~1"
+if /I "%~3"=="flight" set "variant=Adaptive-%~1"
 if /I "%~3"=="adaptive" set "variant=Adaptive-%~1"
 cd /d "%~dp0..\..\..\reports\rtx5070\interactive\%variant%" || exit /b 2
 if not exist EditorDx12.exe exit /b 2
@@ -46,6 +47,16 @@ if /I "%~3"=="adaptive" (
     set "ISOLITH_GEO_REDUCTION=8"
     set "ISOLITH_GEO_BUDGET_US=600"
     set "ISOLITH_GEO_POLICY_FILE=%~dp0AdaptiveSettings.txt"
+)
+if /I "%~3"=="flight" (
+    set "ISOLITH_GEO_GPU=1"
+    set "ISOLITH_GEO_STRATEGY=MotionAdaptive"
+    set "ISOLITH_GEO_REDUCTION=8"
+    set "ISOLITH_GEO_BUDGET_US=600"
+    set "ISOLITH_GEO_AGGREGATE=1"
+    set "ISOLITH_GEO_REFINEMENT=3"
+    set "ISOLITH_GEO_TEXELS=0.5"
+    set "ISOLITH_GEO_POLICY_FILE=%~dp0FlightSettings.txt"
 )
 EditorApp.exe --backend dx12 --scene assets/scenes/%scene%.scene --initial-camera 0 69.94 -30 0.30 6
 exit /b %errorlevel%

@@ -5,7 +5,8 @@ param([Parameter(Mandatory)][string]$Slot,
       [Parameter(Mandatory)][string]$Session,
       [Parameter(Mandatory)][string]$RunDirectory,
       [string]$Sources,
-      [Parameter(Mandatory)][ValidateSet('Build','Audit','Owners','Reactive','Traverse','Editor','Hierarchy','Review')][string]$Phase)
+      [ValidateSet('Legacy','ProximityFirst','CoverageFirst','MotionAdaptive')][string[]]$Finalists,
+      [Parameter(Mandatory)][ValidateSet('Build','Audit','Owners','Reactive','Traverse','Editor','Hierarchy','Feedback','Adaptive','Screen','Finalists','Review')][string]$Phase)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 $skill="$HOME/.codex/skills/isolith-workspace"
@@ -49,6 +50,7 @@ if($Phase -eq 'Build'){
             Copy-Item "out/dev/src/editor/$pattern" $frozen -Recurse
         }
         python -B "$dst/private_runtime.py" $r
+        python -B "$dst/private_runtime.py" $r --adaptive
     }
     return
 }
@@ -60,6 +62,18 @@ if($Phase -eq 'Audit'){
     return
 }
 python -B "$dst/validation/check_routes.py" $r
+if($Phase -in 'Screen','Finalists'){
+    $choice=@()
+    if($Phase -eq 'Finalists'){
+        if(!$Finalists){throw 'Name the selected flight policies with -Finalists'}
+        $choice=@('--finalists')+$Finalists
+    }
+    & $slotTool benchmark @id -Run {python -B "$dst/flight.py" $r @choice}
+    python -B "$dst/flight_reduce.py" $r @choice
+    python -B "$dst/flight_report.py"
+    node "$dst/check_flight.cjs"
+    return
+}
 if($Phase -eq 'Review'){
     python -B "$dst/audit_stream.py" "$r/validated"
     python -B "$dst/finish.py" "$r/validated" --use-archived-gallery
@@ -67,7 +81,14 @@ if($Phase -eq 'Review'){
     python -B "$dst/convergence.py"
     python -B "$dst/hierarchy_reduce.py" $r "$r/hierarchy"
     python -B "$dst/scheduler_report.py"
+    python -B "$dst/feedback_reduce.py" $r "$r/feedback"
+    python -B "$dst/feedback_report.py"
+    python -B "$dst/adaptive_reduce.py" $r "$r/adaptive"
+    python -B "$dst/adaptive/critical.py"
+    python -B "$dst/adaptive_report.py"
     python -B "$dst/report.py"
+    node "$dst/check_feedback.cjs"
+    node "$dst/check_adaptive.cjs"
     node "$dst/check_report.cjs"
     node "$dst/check_scheduler.cjs"
     return
@@ -78,6 +99,14 @@ if($Phase -eq 'Review'){
         'Reactive'  {python -B "$dst/sweep.py" "$r/validated"}
         'Traverse'  {python -B "$dst/traverse.py" "$r/validated"}
         'Editor'    {python -B "$dst/editor.py" "$r/validated" P7a P14b}
+        'Feedback' {
+            python -B "$dst/feedback_run.py" $r "$r/feedback"
+            python -B "$dst/feedback_extra.py" $r
+        }
+        'Adaptive' {
+            python -B "$dst/adaptive_run.py" $r "$r/adaptive"
+            python -B "$dst/adaptive_hold.py" $r
+        }
         'Hierarchy' {python -B "$dst/hierarchy_run.py" $r "$r/hierarchy"}
     }
 }

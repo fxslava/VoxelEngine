@@ -13,3 +13,16 @@ Each launch uses the same Mountain composition, 8× tiling, 512 MiB pool, 0.5 te
 - GPU duration spans the earliest start and latest end of top-level graphics events including Scene, Thumbnails and Editor UI. Events come from the profiler ring eight frames later. The 600 µs target covers indirect Bake and gradient/AO repair. It excludes planning, publication, rendering and coverage probes. Compliance includes idle frames. Spikes remain in the raw line and statistics.
 - Coverage fractions use visible terrain pixels weighted by elapsed time. Visible sky is excluded. Exact uses unbiased trilinear filtering, fallback includes valid partial and coarser hits, and deficit averages positive missing levels over covered pixels. Original and relaxed LOD metrics are retained in the frame CSV. Recovery starts at second 15 and requires at least 95% unbiased exact on every remaining frame. Blank means the threshold did not hold through the end. Flags count frames with nonzero combined feedback/planner errors including the stop.
 - The [receipts](receipts.json) identify camera data, runtime, configuration and source captures. Raw files remain under the held slot's reports/rtx5070/flight directory. See the [handoff](../handoff.md) for reproduction and interpretation.
+
+## Screening decision
+
+[Original 1080p P14b screen](screen.csv) in descending order of mean FPS. Valid coverage exceeded 99.997% for every strategy. No moving frame exceeded 10 ms in these four runs.
+
+| Policy | Mean FPS | 1% low | Wall P99 ms | Budget met | Exact | Mean deficit | Sustained 95% after stop |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| MotionAdaptive | 330.97 | 145.69 | 6.40 | 97.58% | 6.54% | 2.025 | 199.94 ms |
+| CoverageFirst | 275.47 | 135.71 | 6.98 | 77.73% | 77.92% | 0.167 | 0.04 ms |
+| ProximityFirst | 273.32 | 139.66 | 6.70 | 70.88% | 72.97% | 0.582 | 0.92 ms |
+| Legacy | 272.37 | 137.92 | 6.70 | 75.55% | 77.38% | 0.408 | 1.40 ms |
+
+MotionAdaptive led in average rate, lows, wall P99 and generation compliance. It met the relaxed density target on 99.89% of visible pixel-time but relied heavily on fallback. CoverageFirst had the smallest original-resolution deficit and highest exact coverage. Its 1% low trailed the other two full-density policies slightly. Legacy and ProximityFirst offered no clear pacing advantage over MotionAdaptive and no clear detail advantage over CoverageFirst. The two retained policies represent different choices for that tradeoff. An immediate 95% recovery indicates the first stationary sample already met the threshold.

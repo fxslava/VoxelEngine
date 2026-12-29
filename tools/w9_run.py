@@ -56,7 +56,7 @@ def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots
          '--profile-dump',out/'profile.csv','--headless-size',1280,720,'--exit-after-frame',frames,
          '--headless-camera',*pose[:3],'--headless-pitch',pose[3],'--headless-pivot',pose[4]]
     if section_input:
-        env.update(ISOLITH_FIELDS_PANEL='1',ISOLITH_SECTION_INPUT_TRACE=str(out/'input.csv'))
+        env.update(ISOLITH_FIELDS_PANEL='1',ISOLITH_TRACE_INPUT='1',ISOLITH_SECTION_INPUT_TRACE=str(out/'input.csv'))
         cmd=cmd[:cmd.index('--headless-size')]+['--exit-after-frame',frames,'--initial-camera',*pose]
     if no_feedback:
         cmd+=['--no-feedback']

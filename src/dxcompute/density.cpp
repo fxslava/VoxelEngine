@@ -456,28 +456,32 @@ namespace dxcompute {
                     // CopyFile can reserve the uncompressed length up front. Stream into
                     // the private NTFS generation so compression applies as we append.
                     std::ifstream source(asset->path,std::ios::binary);
-                    FILE* raw=nullptr;
-                    if (!source || _wfopen_s(&raw,dest.c_str(),L"wbx")) {
-                        LOG_ERROR("[Layers] Cannot open compressed snapshot {} (errno {})",dest.string(),errno);
-                        return false;
-                    }
-                    std::unique_ptr<FILE,decltype(&std::fclose)> output(raw,&std::fclose);
+                    if (!source) return false;
                     std::vector<char> buffer(1024*1024);
                     uint64_t copied=0;
                     while (source) {
-                        source.read(buffer.data(),buffer.size());
-                        const auto n=size_t(source.gcount());
-                        if (!n) break;
-                        // Release speculative uncompressed space before the next batch.
-                        copied+=n;
-                        if (std::fwrite(buffer.data(),1,n,raw)!=n ||
-                            (copied%(32u<<20)==0 && (std::fflush(raw) || _commit(_fileno(raw))))) {
-                            LOG_ERROR("[Layers] Compressed snapshot failed near byte {} (errno {})",copied,errno);
+                        // Closing each extent releases the NTFS reservation for
+                        // uncompressed writes. Flush alone keeps that reservation.
+                        FILE* raw=nullptr;
+                        if (_wfopen_s(&raw,dest.c_str(),copied ? L"ab" : L"wbx")) {
+                            LOG_ERROR("[Layers] Cannot open snapshot at byte {} (errno {})",copied,errno);
                             return false;
                         }
+                        std::unique_ptr<FILE,decltype(&std::fclose)> output(raw,&std::fclose);
+                        for (int i=0;i<32 && source;++i) {
+                            source.read(buffer.data(),buffer.size());
+                            const auto n=size_t(source.gcount());
+                            if (std::fwrite(buffer.data(),1,n,raw)!=n) {
+                                LOG_ERROR("[Layers] Snapshot failed at byte {} (errno {})",copied,errno);
+                                return false;
+                            }
+                            copied+=n;
+                        }
+                        if (std::fflush(raw) || _commit(_fileno(raw)) || std::fclose(output.release()))
+                            return false;
                     }
-                    if (!source.eof() || source.bad() || std::fclose(output.release()) ||
-                        copied!=std::filesystem::file_size(asset->path)) return false;
+                    if (!source.eof() || source.bad() || copied!=std::filesystem::file_size(asset->path))
+                        return false;
                 } else if (!std::filesystem::copy_file(asset->path,dest,ec)) {
                     LOG_ERROR("[Layers] Snapshot copy failed for {} ({})",dest.string(),ec.message());
                     return false;

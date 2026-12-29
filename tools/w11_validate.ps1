@@ -16,7 +16,7 @@ function Invoke-FieldCase([string]$Name,[string]$Mode,[int]$Frames,[string]$Scri
         $env:ISOLITH_GRASS_MODE='3'
         $pose=@('-105.47','32.24','17','.22','3')
     }
-    if($Name -eq 'snapshot-ok') {
+    if($Name -eq 'snapshot-final') {
         $extra+='--roundtrip'
         $folder=New-Item -ItemType Directory -Path "$root/$Name"
         if((Get-Volume -DriveLetter $folder.PSDrive.Name).FileSystem -eq 'NTFS') {
@@ -34,6 +34,6 @@ Invoke-FieldCase 'cut' 'section' 208 'exposure'
 Invoke-FieldCase 'empty' '' 96
 Invoke-FieldCase 'disabled' 'off' 96
 Invoke-FieldCase 'section' 'section' 96
-Invoke-FieldCase 'snapshot-ok' 'section' 48
+Invoke-FieldCase 'snapshot-final' 'section' 48
 py -3.12 -B tools/w11_review.py $root
 if($LASTEXITCODE) {throw 'Field evidence check failed'}

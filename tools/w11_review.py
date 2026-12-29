@@ -51,12 +51,12 @@ def analyze(root):
                              ('R8', 'R16', 74, 62), ('BC4', 'R16', 86, 62), ('BC5', 'RG', 97, 107)]:
         compare(label, ref, label, shot('formats', b), shot('formats', a),
                 'Same authored values, independently uploaded. Error includes the background. BC1 uses binary coverage.')
-    if (root / 'snapshot-ok/Mountain/reopen/run.json').is_file():
-        for path in ('snapshot-ok/Mountain', 'snapshot-ok/Mountain/reopen'):
+    if (root / 'snapshot-final/Mountain/reopen/run.json').is_file():
+        for path in ('snapshot-final/Mountain', 'snapshot-final/Mountain/reopen'):
             if not json.loads((root / path / 'run.json').read_text())['ok']:
                 raise ValueError(path)
-        before = shot('snapshot-ok', 48)
-        after = 'snapshot-ok/Mountain/reopen/frame-48.png'
+        before = shot('snapshot-final', 48)
+        after = 'snapshot-final/Mountain/reopen/frame-48.png'
         check_equal(before, after)
         compare('Persistence', 'Before save', 'Reopened', before, after,
                 'A separate editor process opens the standalone Mountain snapshot with the same camera.')

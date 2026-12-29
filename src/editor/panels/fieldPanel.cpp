@@ -381,6 +381,7 @@ void FieldPanel::send(EditorScene& scene,const Hit& hit) {
         failed("Stroke exceeds the edit budget. Reduce the radius or use shorter strokes.");
         return;
     }
+    message.clear();
     previous=hit;
 }
 
@@ -442,17 +443,24 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
                 }
             } else {
                 cursor.reset();
-                if(p.active()) p.gap();
+                if(p.active()) {
+                    p.gap();
+                    previous.reset();
+                }
                 if(stamp) message=result.state==TerrainRay::Pending ? "Surface pending." : "No surface hit.";
             }
         }
     }
+    const bool moved=!hover || hover->origin!=ray.origin || hover->direction!=ray.direction ||
+        hover->range!=ray.range || source.lock()!=current || serial!=scene.editVersion() ||
+        (current && generation!=current->contentGeneration());
     if(!aim) {
         if(p.active()) p.gap();
     } else if(surface) {
         // Preserve the initial ray even when the pointer is released before
         // a hover query retires. Coalesce motion while GPU sampling catches up.
-        if(press || (p.active() && keys.strokeDown() && (stamping || previous))) queued=ray;
+        if(press || (p.active() && keys.strokeDown() && moved && (!queued || stamping || previous)))
+            queued=ray;
     } else {
         const int axis=view.axis;
         const float t=brush.mode==Mode::Volume ? depth :
@@ -469,9 +477,6 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
         }
     }
 
-    const bool moved=!hover || hover->origin!=ray.origin || hover->direction!=ray.direction ||
-        hover->range!=ray.range || source.lock()!=current || serial!=scene.editVersion() ||
-        (current && generation!=current->contentGeneration());
     if(!surface) hover.reset();
     if(surface && !query.valid() && (queued || (aim && moved))) {
         if(!current || !bindEditGrid(current,core::SceneSerializer::voxelSettingsOf(scene.registry()))) {

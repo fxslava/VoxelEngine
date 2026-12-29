@@ -56,7 +56,9 @@ def report(root):
     summary={}
     traces={}
     sections={}
-    for name in NAMES:
+    recheck=(root/'coverage8b/Mountain/run.json').is_file()
+    runs=NAMES+('coverage8b',) if recheck else NAMES
+    for name in runs:
         folder=root/name/'Mountain'
         summary[name]=replay(folder)
         def read(source,key):
@@ -93,9 +95,22 @@ a{color:#6bdaac}strong{padding-right:2em}</style>
     result.append('<table><tr><th>Phase</th><th>Exact</th><th>Fallback</th><th>Uncovered</th></tr>')
     for phase,r in summary['coverage8']['phases'].items():
         result.append(f'<tr><td>{phase}</td>'+''.join(f'<td>{p:.3%}</td>' for p in r['coverage'].values())+'</tr>')
-    result.append('</table><h2>Source evidence</h2><p><a href="summary.json">Detailed distributions</a> · <a href="path.json">Replay commands</a> · <a href="palette_validated.json">CPU palette study</a></p>')
-    for i,name in enumerate(NAMES):
-        result.append(f'<p><strong style="color:{COLORS[i]}">{LABELS[i]}</strong> '+ ' · '.join(
+    result.append('</table>')
+    if recheck:
+        result.append('''<h2>8 MiB follow-up after the handoff change</h2>
+<p>Recent settled camera views now retain a bounded set of coarse keys. The material planner also uses occupied geometry boxes while a sculpt publishes. These runs include an extra GPU coverage pass. Compare visible coverage only. The timing table above belongs to the first integrated replay.</p>
+<table><tr><th>Phase</th><th>Initial uncovered</th><th>Recheck uncovered</th>
+<th>Recheck fallback</th><th>Recheck exact</th></tr>''')
+        for phase,r in summary['coverage8b']['phases'].items():
+            old=summary['coverage8']['phases'][phase]['coverage']['uncovered_pixels']
+            new=r['coverage']
+            result.append(f'<tr><td>{phase}</td><td>{old:.4%}</td><td>{new["uncovered_pixels"]:.4%}</td>'
+                          f'<td>{new["fallback_pixels"]:.4%}</td><td>{new["exact_pixels"]:.4%}</td></tr>')
+        result.append('</table>')
+    result.append('<h2>Source evidence</h2><p><a href="summary.json">Detailed distributions</a> · <a href="path.json">Replay commands</a> · <a href="palette_validated.json">CPU palette study</a></p>')
+    for i,name in enumerate(runs):
+        label=LABELS[i] if i<len(LABELS) else 'Coverage 8 recheck'
+        result.append(f'<p><strong style="color:{COLORS[i%len(COLORS)]}">{label}</strong> '+ ' · '.join(
             f'<a href="{name}/Mountain/{f}">{escape(f)}</a>' for f in ('run.json','materials.csv','section.csv','profile.csv.frames.csv'))+'</p>')
     (root/'residency.html').write_text(''.join(result),encoding='utf-8')
 

@@ -717,7 +717,8 @@ namespace editor {
 
         bool writeScene(const fs::path& path, const std::string& text, const Json& recipe, const SceneEdits& edits,
                         uint64_t revision, uint64_t terrainRevision, const EditorScene::LayerWriter& writer,
-                        std::vector<std::string> names, const core::masks::Reader& masks, const std::atomic<bool>& cancel) {
+                        std::vector<std::string> names, const core::masks::Reader& masks,
+                        const core::masks::Reader& colormap, const std::atomic<bool>& cancel) {
             if (path.empty() || cancel.load()) return false;
             if (!edits && fs::exists(core::assetInput(path))) {
                 const auto old = editDirectory(path);
@@ -732,7 +733,7 @@ namespace editor {
             SceneTransaction stage;
             stage.directory = layerRoot(path) / id;
             Json files = Json::object();
-            if (!names.empty() || revision || terrainRevision || writer || masks) {
+            if (!names.empty() || revision || terrainRevision || writer || masks || colormap) {
                 fs::create_directories(layerRoot(path));
                 if (!fs::create_directory(stage.directory)) return false;
                 stage.ownsDirectory = true;
@@ -741,6 +742,12 @@ namespace editor {
                     names.push_back("masks.vvm");
                     document["voxelMasks"]["file"]="masks.vvm";
                     document["voxelMasks"]["snapshot"]=true;
+                }
+                if (colormap) {
+                    if (!colormap->exportTo(stage.directory / "colormap.vvc")) return false;
+                    names.push_back("colormap.vvc");
+                    document["voxelColormap"]["file"]="colormap.vvc";
+                    document["voxelColormap"]["snapshot"]=true;
                 }
                 if (terrainRevision) {
                     if (!edits || !edits->terrain().saveTo(stage.directory, terrainRevision)) return false;
@@ -792,6 +799,8 @@ namespace editor {
             if (files.contains("terrain.vta") != fs::exists(core::assetInput(directory / "terrain.vta"))) return false;
             const auto* binding=scene.ctx().find<core::masks::Binding>();
             if (binding && binding->snapshot) names.push_back("masks.vvm");
+            const auto* color=scene.ctx().find<core::masks::ColorBinding>();
+            if (color && color->snapshot) names.push_back("colormap.vvc");
             if (names.size() != files.size()) return false;
             for (const auto& name : names) {
                 Json info;
@@ -842,6 +851,15 @@ namespace editor {
                 binding->channelNames.size()>4*reader->header().groups)
                 return {path,"Invalid or missing voxel mask dataset.",nullptr};
             candidate->ctx().insert_or_assign(std::move(reader));
+        }
+        if (const auto* binding=candidate->ctx().find<core::masks::ColorBinding>()) {
+            if (binding->snapshot && !document.contains("voxelSnapshot"))
+                return {path,"Missing colormap snapshot.",nullptr};
+            const auto parent=binding->snapshot ? directory : fs::path(path).parent_path();
+            auto reader=std::make_shared<core::masks::Store>();
+            if (!reader->openColor(core::assetInput(parent / binding->file)))
+                return {path,"Invalid or missing virtual voxel colormap.",nullptr};
+            candidate->ctx().insert_or_assign(core::masks::ColorReader{std::move(reader)});
         }
         auto edits = openEditsIn(directory);
         if (!edits || (document.contains("voxelSnapshot")
@@ -911,6 +929,12 @@ namespace editor {
                 message="Cannot snapshot an unresolved voxel mask.";
                 return;
             }
+            core::masks::Reader colormap;
+            if (const auto* reader=world.ctx().find<core::masks::ColorReader>()) colormap=reader->store;
+            if (bool(colormap)!=world.ctx().contains<core::masks::ColorBinding>()) {
+                message="Cannot snapshot an unresolved virtual voxel colormap.";
+                return;
+            }
             LayerWriter writer;
             if (captureLayers) writer = captureLayers(world);
 #ifdef VOXEL_DX12_ONLY
@@ -934,12 +958,12 @@ namespace editor {
                 text=document.dump();
             }
             cancelFile = std::make_shared<std::atomic<bool>>(false);
-            fileTask = std::async(std::launch::async, [path, text = std::move(text), edits, masks,
+            fileTask = std::async(std::launch::async, [path, text = std::move(text), edits, masks, colormap,
                 recipe = std::move(recipe), revision = edits ? edits->generation() : 0,
                 terrainRevision = edits ? edits->terrain().generation() : 0, writer = std::move(writer), names = std::move(names),
                 cancel = cancelFile] {
                 FileResult result{path, {}, nullptr};
-                if (!writeScene(path, text, recipe, edits, revision, terrainRevision, writer, names, masks, *cancel)) {
+                if (!writeScene(path, text, recipe, edits, revision, terrainRevision, writer, names, masks, colormap, *cancel)) {
                     result.error = cancel->load() ? "Save cancelled." : "Could not commit " + path;
                 } else if (!recipe.is_null()) {
                     // Older editors need this mirror. The committed scene already
@@ -978,7 +1002,10 @@ namespace editor {
                 finishLoad(result.path);
                 material::load(result.path, result.recipe, result.snapshot);
                 const auto* reader=world.ctx().find<core::masks::Reader>();
-                core::masks::activate(reader ? *reader : nullptr);
+                const auto* color=world.ctx().find<core::masks::ColorReader>();
+                const auto* binding=world.ctx().find<core::masks::ColorBinding>();
+                core::masks::activate(reader ? *reader : nullptr,color ? color->store : nullptr,
+                                      binding ? binding->fallback : std::array<float,3>{});
             } catch (...) {
                 world = std::move(previous);
                 selected = priorSelection;

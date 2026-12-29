@@ -11,7 +11,8 @@
 #include <vector>
 
 namespace renderer {
-// One independent mask group is visible at a time. The disk index is immutable,
+// Each instance owns exactly one dataset. The colormap and vegetation never
+// share page addresses or residency budgets. The disk index is immutable,
 // the pool is owned by the direct queue, and slot publication and replacement
 // happen in command-list order. A frame retains its descriptors until retirement.
 class VoxelMaskPass {
@@ -26,7 +27,8 @@ class VoxelMaskPass {
     struct Upload { U bucket; Page page; };
     struct Pool {
         std::shared_ptr<Store> store;
-        U group, stride, capacity, tableBytes=0;
+        U group, stride, capacity, tableBytes=0, publication=0;
+        bool color;
         rhi::bindlessRegistry* registry;
         rhi::bindlessIndex srv;
         rhi::gpuBuffer gpu;
@@ -40,12 +42,14 @@ class VoxelMaskPass {
         std::future<std::vector<U>> order;
         std::future<std::vector<Upload>> reads;
 
-        Pool(graphicsDevice* device, std::shared_ptr<Store> source, U channelGroup)
-            : store(std::move(source)), group(channelGroup), registry(device->getRegistry()) {
+        Pool(graphicsDevice* device, std::shared_ptr<Store> source, U channelGroup, bool isColor)
+            : store(std::move(source)), group(channelGroup), color(isColor), registry(device->getRegistry()) {
             const auto& directory=store->index();
             const auto count=U(std::count_if(directory.begin(),directory.end(),
                 [this](const auto& entry){return entry.key.group==group;}));
-            capacity=std::min(count,core::graphicsOption("ISOLITH_MASK_CAPACITY",131072,1,1048576));
+            capacity=std::min(count,color
+                ? core::graphicsOption("ISOLITH_COLORMAP_CAPACITY",count,1,4194304)
+                : core::graphicsOption("ISOLITH_MASK_CAPACITY",131072,1,1048576));
             counters.capacity=capacity;
             stride=store->header().codec ? 104 : 296;
             if(!capacity) return;
@@ -71,7 +75,7 @@ class VoxelMaskPass {
             const auto size=tableBytes+capacity*stride;
             if(!gpu.create(device->getAllocator(),size,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON))
                 throw std::runtime_error("Voxel mask allocation failed");
-            gpu.setName("Voxel mask directory and physical pages");
+            gpu.setName(color ? "Voxel colormap directory and physical pages" : "Voxel mask directory and physical pages");
             counters.gpuBytes=size;
             for(U i=0;i<device->getSettings().frameCount;++i) {
                 auto& stage=*staging.emplace_back(std::make_unique<rhi::gpuBuffer>());
@@ -97,9 +101,11 @@ class VoxelMaskPass {
             using namespace DirectX;
             const auto inv=XMMatrixInverse(nullptr,ctx.viewMatrix);
             const float edge=4*store->header().pitch;
+            auto movement=inv.r[3]-XMLoadFloat3(&lastEye);
+            if(color) movement=XMVectorSetY(movement,0);
             if(planned && (capacity==buckets.size() ||
-                (XMVectorGetX(XMVector3LengthSq(inv.r[3]-XMLoadFloat3(&lastEye)))<edge*edge &&
-                 XMVectorGetX(XMVector3Dot(inv.r[2],XMLoadFloat3(&lastDirection)))>.995f))) return;
+                (XMVectorGetX(XMVector3LengthSq(movement))<edge*edge &&
+                 (color || XMVectorGetX(XMVector3Dot(inv.r[2],XMLoadFloat3(&lastDirection)))>.995f)))) return;
             planned=true;
             XMStoreFloat3(&lastEye,inv.r[3]);
             XMStoreFloat3(&lastDirection,inv.r[2]);
@@ -113,6 +119,14 @@ class VoxelMaskPass {
                     float x=h.origin[0]+(float(b.x)+.5f)*edge;
                     float y=h.origin[1]+(float(b.y)+.5f)*edge;
                     float z=h.origin[2]+(float(b.z)+.5f)*edge;
+                    if(color) {
+                        // Offscreen roots are equally valid. Camera pitch, yaw
+                        // and height must not reorder the color working set.
+                        x-=eye.x;
+                        z-=eye.z;
+                        priority.emplace_back(x*x+z*z,id);
+                        continue;
+                    }
                     XMFLOAT4 p{};
                     XMStoreFloat4(&p,XMVector4Transform(XMVectorSet(x,y,z,1),matrix));
                     bool visible=p.w>0 && std::abs(p.x)<p.w*1.1f+edge && std::abs(p.y)<p.w*1.1f+edge;
@@ -161,7 +175,7 @@ class VoxelMaskPass {
         }
 
         void publish(const RenderContext& ctx, ID3D12GraphicsCommandList* cmd, const std::vector<Upload>& ready) {
-            rhi::GraphicsDetail timing(cmd,"Mask publication");
+            rhi::GraphicsDetail timing(cmd,color ? "Colormap publication" : "Mask publication");
             auto& stage=*staging[ctx.frameIndex];
             auto* data=static_cast<uint8_t*>(stage.map());
             struct Copy { U first,count; };
@@ -199,6 +213,7 @@ class VoxelMaskPass {
                           D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE};
             cmd->ResourceBarrier(1,&b);
             dirty=false;
+            ++publication;
         }
         void stream(const RenderContext& ctx, ID3D12GraphicsCommandList* cmd) {
             if(!capacity) return;
@@ -222,52 +237,76 @@ class VoxelMaskPass {
     std::shared_ptr<Pool> active;
     std::vector<std::shared_ptr<Pool>> frames;
     std::ofstream trace;
+    bool color;
+    U revision=0;
+    float lastTolerance=0;
+    std::array<float,3> lastFallback{};
+    void report(core::masks::Counters counters) const {
+        if(color) core::masks::reportColor(counters);
+        else core::masks::report(counters);
+    }
 public:
-    VoxelMaskPass(graphicsDevice* device,ID3D12RootSignature* rs,rhi::PipelineManager* manager)
-        : root(rs), frames(device->getSettings().frameCount) {
+    VoxelMaskPass(graphicsDevice* device,ID3D12RootSignature* rs,rhi::PipelineManager* manager,bool isColor=false)
+        : root(rs), frames(device->getSettings().frameCount), color(isColor) {
         const auto shader=core::getAssetFullPath(L"shaders/voxelMask.hlsl");
         pipeline=manager->getGraphicsPSO("VirtualVoxelMaskPSO",
             {shader,L"VSMain",L"vs_6_2",{}},{shader,L"PSMain",L"ps_6_2",{}},{},
             {DXGI_FORMAT_R8G8B8A8_UNORM},DXGI_FORMAT_UNKNOWN,rhi::RenderStateDesc::AlphaBlendNoDepth());
-        if(auto path=std::getenv("ISOLITH_MASK_TRACE")) {
+        if(auto path=std::getenv(color ? "ISOLITH_COLORMAP_TRACE" : "ISOLITH_MASK_TRACE")) {
             trace.open(path);
-            trace<<"frame,lod,channel,capacity,resident,uploads,evictions,misses,gpu_bytes,staging_bytes,index_bytes,cache_bytes,cache_reads,cache_hits,cache_evictions,errors\n";
+            trace<<"frame,lod,channel,capacity,resident,uploads,evictions,misses,gpu_bytes,staging_bytes,index_bytes,cache_bytes,cache_reads,cache_hits,cache_evictions,errors";
+            if(color) trace<<",publication,revision";
+            trace<<'\n';
         }
     }
     struct Binding {
         D3D12_GPU_VIRTUAL_ADDRESS address=0;
         U buckets=0,stride=0;
+        // Observed when recording the consuming pass, after stream() has
+        // published this frame's pages on the same direct queue.
+        std::shared_ptr<const U> publication;
+        U revision=0;
     };
     Binding channelZero() const {
         if(!active || active->group || !active->capacity) return {};
-        return {active->gpu.getNative()->GetGPUVirtualAddress(),U(active->table.size()),active->stride};
+        return {active->gpu.getGpuAddress(),U(active->table.size()),active->stride,
+                std::shared_ptr<const U>(active,&active->publication),revision};
     }
     void add(renderGraph& graph, const RenderContext& ctx, const core::masks::View& view,bool consumer=false) {
         frames[ctx.frameIndex].reset();
-        if(!view.store || (!consumer && view.options.mode==core::masks::Mode::Off)) {
+        const auto& store=color ? view.colormap : view.store;
+        auto options=view.options;
+        if(color!=(options.mode>=core::masks::Mode::Color)) options.mode=core::masks::Mode::Off;
+        if(color) options.channel=0;
+        if(!store || (!consumer && options.mode==core::masks::Mode::Off)) {
             if(active) {
                 active.reset();
-                core::masks::report({});
+                report({});
             }
             return;
         }
-        const U group=view.options.channel/4;
-        if(!active || active->store!=view.store || active->group!=group)
-            active=std::make_shared<Pool>(ctx.device,view.store,group);
+        const U group=options.channel/4;
+        const bool changed=!active || active->store!=store || active->group!=group;
+        if(changed) active=std::make_shared<Pool>(ctx.device,store,group,color);
+        if(changed || (color && (lastTolerance!=options.tolerance || lastFallback!=view.fallback))) {
+            ++revision;
+            lastTolerance=options.tolerance;
+            lastFallback=view.fallback;
+        }
         frames[ctx.frameIndex]=active;
         struct Data { rgResourceHandle world,output; };
-        graph.addPass<Data>("VoxelMask_Overlay",
+        graph.addPass<Data>(color ? "VoxelColormap_Overlay" : "VoxelMask_Overlay",
             [&](rgBuilder& builder, Data& data) {
                 data.world=builder.getTexture("GBuffer_WorldPos");
                 data.output=builder.getTexture("BackBuffer");
                 builder.read(data.world);
                 builder.writeRenderTarget(data.output,false);
             },
-            [this,ctx,options=view.options,pool=active](const Data& data,rgExecutionContext& resources,d3d12CommandList& list) {
+            [this,ctx,options,fallback=view.fallback,pool=active](const Data& data,rgExecutionContext& resources,d3d12CommandList& list) {
                 auto* cmd=list.getGraphicsCommandList();
                 pool->stream(ctx,cmd);
                 auto& count=pool->counters;
-                core::masks::report(count);
+                report(count);
                 const auto h=pool->store->header();
                 if(trace.is_open()) {
                     auto s=pool->store->stats();
@@ -275,10 +314,12 @@ public:
                     trace<<ctx.absoluteFrameCount<<','<<h.lod<<','<<options.channel<<','<<count.capacity<<','
                          <<count.resident<<','<<count.uploads<<','<<count.evictions<<','<<count.misses<<','
                          <<count.gpuBytes<<','<<staging<<','<<s.index<<','<<s.ram<<','<<s.reads<<','
-                         <<s.hits<<','<<s.evictions<<','<<s.errors<<'\n';
+                         <<s.hits<<','<<s.evictions<<','<<s.errors;
+                    if(color) trace<<','<<pool->publication<<','<<revision;
+                    trace<<'\n';
                 }
                 if(options.mode==core::masks::Mode::Off) return;
-                rhi::GraphicsDetail timing(cmd,"Mask sampling and overlay");
+                rhi::GraphicsDetail timing(cmd,color ? "Colormap sampling and overlay" : "Mask sampling and overlay");
                 cmd->SetGraphicsRootSignature(root);
                 list.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
                 D3D12_VIEWPORT vp{0,0,float(ctx.displayWidth),float(ctx.displayHeight),0,1};
@@ -292,9 +333,11 @@ public:
                     U world,srv,buckets,stride;
                     U mode,channel,surface;
                     float tolerance;
+                    float fallback[4];
                 } params{h.origin[0],h.origin[1],h.origin[2],h.pitch,
                          resources.getSrvIndex(data.world),pool->srv.index,U(pool->table.size()),pool->stride,
-                         U(options.mode),options.channel%4,h.surface,options.tolerance};
+                         U(options.mode),options.channel%4,h.surface,options.tolerance,
+                         {fallback[0],fallback[1],fallback[2],1.f}};
                 ctx.bindLightingData(list,params);
                 list.drawInstanced(3,1,0,0);
             });

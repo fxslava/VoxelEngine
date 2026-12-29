@@ -503,6 +503,43 @@ TEST_F(ProceduralEditor, MaskSaveAsIsStandaloneAndBadReplacementKeepsActiveBindi
     EXPECT_FALSE(core::masks::view().store);
 }
 
+TEST_F(ProceduralEditor, StandaloneColormapRoundTripsWithoutDistributionAndRejectsBrokenSnapshot) {
+    using namespace core::masks;
+    scene.clear();
+    const auto source=std::filesystem::path(path + ".vvc");
+    Header header;
+    header.magic[2]='C';
+    header.lod=3;
+    std::ofstream(source,std::ios::binary).write(reinterpret_cast<const char*>(&header),sizeof(header));
+    auto doc=nlohmann::json::parse(core::SceneSerializer::toJson(scene.registry()));
+    doc["voxelColormap"]={{"version",1},{"file",source.filename().string()},{"fallback",{.25,.5,.75}}};
+    ASSERT_TRUE(core::SceneSerializer::writeJsonFile(path,doc.dump()));
+    ASSERT_TRUE(scene.loadFromFile(path)) << scene.diagnostic();
+    EXPECT_FALSE(core::masks::view().store);
+    ASSERT_TRUE(core::masks::view().colormap);
+    ASSERT_TRUE(scene.saveToFile(path)) << scene.diagnostic();
+    scene.clear();
+    ASSERT_TRUE(std::filesystem::remove(source));
+    ASSERT_TRUE(scene.loadFromFile(path)) << scene.diagnostic();
+    const auto reader=core::masks::view().colormap;
+    ASSERT_TRUE(reader);
+    EXPECT_EQ(reader->header().lod,3u);
+    EXPECT_FLOAT_EQ(core::masks::view().fallback[2],.75f);
+    const auto committed=editor::editDirectory(path)/"colormap.vvc";
+    EXPECT_EQ(std::filesystem::file_size(committed),sizeof(header));
+    std::filesystem::resize_file(committed,0);
+    EXPECT_FALSE(scene.loadFromFile(path));
+    EXPECT_EQ(core::masks::view().colormap,reader);
+    doc["voxelColormap"]["fallback"][0]=1.01;
+    EXPECT_FALSE(core::SceneSerializer::fromJson(scene.registry(),doc.dump()));
+    doc["voxelColormap"]["fallback"][0]=0;
+    doc["voxelColormap"]["file"]="../sibling.vvc";
+    EXPECT_FALSE(core::SceneSerializer::fromJson(scene.registry(),doc.dump()));
+    EXPECT_TRUE(scene.registry().ctx().get<ColorBinding>().snapshot);
+    scene.clear();
+    EXPECT_FALSE(core::masks::view().colormap);
+}
+
 TEST_F(ProceduralEditor, ImportedSphereUnionRetainsExpressionAndRejectsUnsupportedMix) {
     using Json=nlohmann::json;
     Json nodes=Json::array();

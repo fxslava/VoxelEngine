@@ -66,6 +66,44 @@ protected:
     }
 };
 
+TEST_F(VoxelMasksTest, ColormapIsDistinctFromWeightsAndNormalizesCoveredRGB) {
+    std::memcpy(header.magic,"VVC1",4);
+    header.surface=1;
+    header.lod=3;
+    auto left=single(3,255), right=single(0,0);
+    left.bytes[15]=255;
+    right.bytes[1]=255;
+    right.bytes[3]=85;
+    left.height[3]=right.height[0]=512;
+    save({{{0,0,0,0},left},{{1,0,0,0},right}});
+    EXPECT_FALSE(store.open(file));
+    ASSERT_TRUE(store.openColor(file,1));
+    EXPECT_FLOAT_EQ(store.sample(3.5f,.5f,.5f,0,1),0);
+    const auto rgb=store.sampleColor(4,.5f,.5f,.1f);
+    EXPECT_FLOAT_EQ(rgb[0],.75f);
+    EXPECT_FLOAT_EQ(rgb[1],.25f);
+    EXPECT_FLOAT_EQ(rgb[2],0);
+    EXPECT_FLOAT_EQ(rgb[3],2.f/3);
+    EXPECT_GT(store.stats().evictions,0u);
+    const auto edge=store.sampleColor(3,.5f,.5f,.1f);
+    EXPECT_FLOAT_EQ(edge[0],1);
+    EXPECT_FLOAT_EQ(edge[3],.5f);
+    EXPECT_FLOAT_EQ(store.sampleColor(3,.75f,.5f,.1f)[3],0);
+    EXPECT_FLOAT_EQ(store.sampleColor(3,.5f,.5f,.1f)[0],1);
+}
+
+TEST_F(VoxelMasksTest, ColorReaderRejectsMaskMagicAndInvalidGroupsOrLayout) {
+    save({});
+    EXPECT_FALSE(store.openColor(file));
+    std::memcpy(header.magic,"VVC1",4);
+    save({});
+    EXPECT_FALSE(store.openColor(file));
+    header.surface=1;
+    header.groups=2;
+    save({});
+    EXPECT_FALSE(store.openColor(file));
+}
+
 TEST_F(VoxelMasksTest, TrilinearAcrossEightSignedChunksWithNonzeroOrigin) {
     header.origin[0] = 100;
     header.origin[1] = -20;

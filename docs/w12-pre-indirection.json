@@ -1,0 +1,1300 @@
+{
+  "commit": "ec6e624dad046726ec176a1ee3fb97ca26281af5",
+  "adapter": "Intel UHD Graphics 630",
+  "dimensions": [
+    1280,
+    720
+  ],
+  "editorDx12": "7e8ad9c5d2934e74f1e3219d3a3006a81bc463f48ee1b6a2b2f0f55343d26232",
+  "vvf": "c0fee63fbfcf06e9cc57838d3f9ae55059436718c1a8a7bf52c3b19d31e3fc0b",
+  "tiling": {
+    "Close": [
+      {
+        "scale": 1,
+        "frame": 94,
+        "basePitchMm": 30.517578125,
+        "lod": [
+          0.0,
+          0.0,
+          2.36078
+        ],
+        "effectiveMm": [
+          30.51758,
+          30.51758,
+          156.7534
+        ],
+        "pixelsPerVoxel": [
+          5.45303,
+          7.80666,
+          16.0
+        ],
+        "grainSamples": [
+          0.27476,
+          1.41132,
+          1.41132
+        ],
+        "grainUnder2": 1.0,
+        "exactPercent": 100.0,
+        "uncovered": 0,
+        "fallback": 0,
+        "generationBatchMs": [
+          14.17906,
+          16.62045,
+          19.06183
+        ],
+        "totalDecodeMs": 42.694858999999994,
+        "generated": 4825,
+        "warmFrameMs": [
+          21.65616,
+          22.80749,
+          25.4171
+        ],
+        "warmFrames": 13,
+        "warmGenerated": 0
+      },
+      {
+        "scale": 2,
+        "frame": 166,
+        "basePitchMm": 30.517578125,
+        "lod": [
+          0.0,
+          0.0,
+          2.36078
+        ],
+        "effectiveMm": [
+          30.51758,
+          30.51758,
+          156.7534
+        ],
+        "pixelsPerVoxel": [
+          5.45303,
+          7.80666,
+          16.0
+        ],
+        "grainSamples": [
+          0.13738,
+          0.70566,
+          0.70566
+        ],
+        "grainUnder2": 1.0,
+        "exactPercent": 100.0,
+        "uncovered": 0,
+        "fallback": 0,
+        "generationBatchMs": [
+          10.8092,
+          12.8236,
+          16.26884
+        ],
+        "totalDecodeMs": 110.614368,
+        "generated": 16571,
+        "warmFrameMs": [
+          20.41045,
+          22.31583,
+          22.86798
+        ],
+        "warmFrames": 13,
+        "warmGenerated": 0
+      },
+      {
+        "scale": 4,
+        "frame": 238,
+        "basePitchMm": 30.517578125,
+        "lod": [
+          0.0,
+          0.0,
+          2.36078
+        ],
+        "effectiveMm": [
+          30.51758,
+          30.51758,
+          156.7534
+        ],
+        "pixelsPerVoxel": [
+          5.45303,
+          7.80666,
+          16.0
+        ],
+        "grainSamples": [
+          0.06869,
+          0.35283,
+          0.35283
+        ],
+        "grainUnder2": 1.0,
+        "exactPercent": 100.0,
+        "uncovered": 0,
+        "fallback": 0,
+        "generationBatchMs": [
+          10.90038,
+          15.6532,
+          20.54059
+        ],
+        "totalDecodeMs": 127.924451,
+        "generated": 16571,
+        "warmFrameMs": [
+          21.22298,
+          22.34341,
+          23.72497
+        ],
+        "warmFrames": 13,
+        "warmGenerated": 0
+      },
+      {
+        "scale": 8,
+        "frame": 310,
+        "basePitchMm": 30.517578125,
+        "lod": [
+          0.0,
+          0.0,
+          2.36078
+        ],
+        "effectiveMm": [
+          30.51758,
+          30.51758,
+          156.7534
+        ],
+        "pixelsPerVoxel": [
+          5.45303,
+          7.80666,
+          16.0
+        ],
+        "grainSamples": [
+          0.03435,
+          0.17641,
+          0.17641
+        ],
+        "grainUnder2": 1.0,
+        "exactPercent": 100.0,
+        "uncovered": 0,
+        "fallback": 0,
+        "generationBatchMs": [
+          10.38849,
+          11.1401,
+          18.5813
+        ],
+        "totalDecodeMs": 108.53834599999999,
+        "generated": 16571,
+        "warmFrameMs": [
+          21.00887,
+          23.51749,
+          24.60345
+        ],
+        "warmFrames": 13,
+        "warmGenerated": 0
+      }
+    ],
+    "Eye": [
+      {
+        "scale": 1,
+        "frame": 94,
+        "basePitchMm": 30.517578125,
+        "lod": [
+          0.0,
+          0.0,
+          6.80784
+        ],
+        "effectiveMm": [
+          30.51758,
+          30.51758,
+          3419.1256
+        ],
+        "pixelsPerVoxel": [
+          5.45303,
+          7.55613,
+          15.48652
+        ],
+        "grainSamples": [
+          0.0126,
+          1.41132,
+          1.41132
+        ],
+        "grainUnder2": 1.0,
+        "exactPercent": 100.0,
+        "uncovered": 0,
+        "fallback": 0,
+        "generationBatchMs": [
+          10.83015,
+          11.7837,
+          12.06441
+        ],
+        "totalDecodeMs": 64.4632,
+        "generated": 9641,
+        "warmFrameMs": [
+          17.74675,
+          18.38568,
+          18.85976
+        ],
+        "warmFrames": 13,
+        "warmGenerated": 0
+      },
+      {
+        "scale": 2,
+        "frame": 166,
+        "basePitchMm": 30.517578125,
+        "lod": [
+          0.0,
+          0.0,
+          6.80784
+        ],
+        "effectiveMm": [
+          30.51758,
+          30.51758,
+          3419.1256
+        ],
+        "pixelsPerVoxel": [
+          5.45303,
+          7.55613,
+          15.48652
+        ],
+        "grainSamples": [
+          0.0063,
+          0.70566,
+          0.70566
+        ],
+        "grainUnder2": 1.0,
+        "exactPercent": 100.0,
+        "uncovered": 0,
+        "fallback": 0,
+        "generationBatchMs": [
+          11.51445,
+          12.86245,
+          15.9566
+        ],
+        "totalDecodeMs": 90.64948600000001,
+        "generated": 13085,
+        "warmFrameMs": [
+          18.24789,
+          18.93942,
+          19.60641
+        ],
+        "warmFrames": 13,
+        "warmGenerated": 0
+      },
+      {
+        "scale": 4,
+        "frame": 238,
+        "basePitchMm": 30.517578125,
+        "lod": [
+          0.0,
+          0.0,
+          6.80784
+        ],
+        "effectiveMm": [
+          30.51758,
+          30.51758,
+          3419.1256
+        ],
+        "pixelsPerVoxel": [
+          5.45303,
+          7.55613,
+          15.48652
+        ],
+        "grainSamples": [
+          0.00315,
+          0.35283,
+          0.35283
+        ],
+        "grainUnder2": 1.0,
+        "exactPercent": 100.0,
+        "uncovered": 0,
+        "fallback": 0,
+        "generationBatchMs": [
+          11.85507,
+          12.52415,
+          16.32113
+        ],
+        "totalDecodeMs": 92.039628,
+        "generated": 13085,
+        "warmFrameMs": [
+          18.20864,
+          18.70976,
+          20.88828
+        ],
+        "warmFrames": 13,
+        "warmGenerated": 0
+      },
+      {
+        "scale": 8,
+        "frame": 310,
+        "basePitchMm": 30.517578125,
+        "lod": [
+          0.0,
+          0.0,
+          6.80784
+        ],
+        "effectiveMm": [
+          30.51758,
+          30.51758,
+          3419.1256
+        ],
+        "pixelsPerVoxel": [
+          5.45303,
+          7.55613,
+          15.48652
+        ],
+        "grainSamples": [
+          0.00157,
+          0.17641,
+          0.17641
+        ],
+        "grainUnder2": 1.0,
+        "exactPercent": 100.0,
+        "uncovered": 0,
+        "fallback": 0,
+        "generationBatchMs": [
+          12.12888,
+          13.39175,
+          15.46785
+        ],
+        "totalDecodeMs": 94.799834,
+        "generated": 13085,
+        "warmFrameMs": [
+          17.85843,
+          18.49951,
+          19.72044
+        ],
+        "warmFrames": 13,
+        "warmGenerated": 0
+      }
+    ],
+    "Intermediate": [
+      {
+        "scale": 1,
+        "frame": 94,
+        "basePitchMm": 30.517578125,
+        "lod": [
+          3.15686,
+          4.11765,
+          7.0
+        ],
+        "effectiveMm": [
+          272.18265,
+          529.76754,
+          3906.25
+        ],
+        "pixelsPerVoxel": [
+          5.10865,
+          5.45303,
+          6.41902
+        ],
+        "grainSamples": [
+          0.01103,
+          0.0813,
+          0.15824
+        ],
+        "grainUnder2": 1.0,
+        "exactPercent": 100.0,
+        "uncovered": 0,
+        "fallback": 0,
+        "generationBatchMs": null,
+        "totalDecodeMs": 24.102483,
+        "generated": 1177,
+        "warmFrameMs": [
+          27.73909,
+          31.32146,
+          36.10049
+        ],
+        "warmFrames": 13,
+        "warmGenerated": 85
+      },
+      {
+        "scale": 2,
+        "frame": 166,
+        "basePitchMm": 30.517578125,
+        "lod": [
+          3.15686,
+          4.11765,
+          7.0
+        ],
+        "effectiveMm": [
+          272.18265,
+          529.76754,
+          3906.25
+        ],
+        "pixelsPerVoxel": [
+          5.10865,
+          5.45303,
+          6.41902
+        ],
+        "grainSamples": [
+          0.00551,
+          0.04065,
+          0.07912
+        ],
+        "grainUnder2": 1.0,
+        "exactPercent": 100.0,
+        "uncovered": 0,
+        "fallback": 0,
+        "generationBatchMs": [
+          13.17104,
+          14.99765,
+          18.43975
+        ],
+        "totalDecodeMs": 177.624899,
+        "generated": 22368,
+        "warmFrameMs": [
+          26.19936,
+          28.86722,
+          29.81898
+        ],
+        "warmFrames": 13,
+        "warmGenerated": 0
+      },
+      {
+        "scale": 4,
+        "frame": 238,
+        "basePitchMm": 30.517578125,
+        "lod": [
+          3.15686,
+          4.11765,
+          7.0
+        ],
+        "effectiveMm": [
+          272.18265,
+          529.76754,
+          3906.25
+        ],
+        "pixelsPerVoxel": [
+          5.10865,
+          5.45303,
+          6.41902
+        ],
+        "grainSamples": [
+          0.00276,
+          0.02032,
+          0.03956
+        ],
+        "grainUnder2": 1.0,
+        "exactPercent": 100.0,
+        "uncovered": 0,
+        "fallback": 0,
+        "generationBatchMs": [
+          12.79139,
+          17.9487,
+          19.41393
+        ],
+        "totalDecodeMs": 195.786193,
+        "generated": 22368,
+        "warmFrameMs": [
+          26.25223,
+          27.34923,
+          28.5281
+        ],
+        "warmFrames": 13,
+        "warmGenerated": 0
+      },
+      {
+        "scale": 8,
+        "frame": 310,
+        "basePitchMm": 30.517578125,
+        "lod": [
+          3.15686,
+          4.11765,
+          7.0
+        ],
+        "effectiveMm": [
+          272.18265,
+          529.76754,
+          3906.25
+        ],
+        "pixelsPerVoxel": [
+          5.10865,
+          5.45303,
+          6.41902
+        ],
+        "grainSamples": [
+          0.00138,
+          0.01016,
+          0.01978
+        ],
+        "grainUnder2": 1.0,
+        "exactPercent": 100.0,
+        "uncovered": 0,
+        "fallback": 0,
+        "generationBatchMs": [
+          13.10547,
+          14.7197,
+          16.81068
+        ],
+        "totalDecodeMs": 168.14900699999998,
+        "generated": 22368,
+        "warmFrameMs": [
+          26.14508,
+          28.47772,
+          35.12239
+        ],
+        "warmFrames": 13,
+        "warmGenerated": 0
+      }
+    ],
+    "Steep": [
+      {
+        "scale": 1,
+        "frame": 94,
+        "basePitchMm": 30.517578125,
+        "lod": [
+          0.35686,
+          0.54902,
+          0.85098
+        ],
+        "effectiveMm": [
+          39.08197,
+          44.65,
+          55.04536
+        ],
+        "pixelsPerVoxel": [
+          5.10865,
+          5.63384,
+          6.41902
+        ],
+        "grainSamples": [
+          0.78245,
+          0.96461,
+          1.10204
+        ],
+        "grainUnder2": 1.0,
+        "exactPercent": 100.0,
+        "uncovered": 0,
+        "fallback": 0,
+        "generationBatchMs": null,
+        "totalDecodeMs": 1.107495,
+        "generated": 15,
+        "warmFrameMs": [
+          23.58147,
+          24.71032,
+          26.85074
+        ],
+        "warmFrames": 13,
+        "warmGenerated": 0
+      },
+      {
+        "scale": 2,
+        "frame": 166,
+        "basePitchMm": 30.517578125,
+        "lod": [
+          0.35686,
+          0.54902,
+          0.85098
+        ],
+        "effectiveMm": [
+          39.08197,
+          44.65,
+          55.04536
+        ],
+        "pixelsPerVoxel": [
+          5.10865,
+          5.63384,
+          6.41902
+        ],
+        "grainSamples": [
+          0.39122,
+          0.48231,
+          0.55102
+        ],
+        "grainUnder2": 1.0,
+        "exactPercent": 100.0,
+        "uncovered": 0,
+        "fallback": 0,
+        "generationBatchMs": [
+          7.73528,
+          8.26772,
+          9.82199
+        ],
+        "totalDecodeMs": 52.243076,
+        "generated": 10577,
+        "warmFrameMs": [
+          24.87275,
+          27.37039,
+          32.76875
+        ],
+        "warmFrames": 13,
+        "warmGenerated": 0
+      },
+      {
+        "scale": 4,
+        "frame": 238,
+        "basePitchMm": 30.517578125,
+        "lod": [
+          0.35686,
+          0.54902,
+          0.85098
+        ],
+        "effectiveMm": [
+          39.08197,
+          44.65,
+          55.04536
+        ],
+        "pixelsPerVoxel": [
+          5.10865,
+          5.63384,
+          6.41902
+        ],
+        "grainSamples": [
+          0.19561,
+          0.24115,
+          0.27551
+        ],
+        "grainUnder2": 1.0,
+        "exactPercent": 100.0,
+        "uncovered": 0,
+        "fallback": 0,
+        "generationBatchMs": [
+          7.4844,
+          8.36313,
+          8.98413
+        ],
+        "totalDecodeMs": 45.909559,
+        "generated": 10577,
+        "warmFrameMs": [
+          22.74043,
+          23.83091,
+          24.96038
+        ],
+        "warmFrames": 13,
+        "warmGenerated": 0
+      },
+      {
+        "scale": 8,
+        "frame": 310,
+        "basePitchMm": 30.517578125,
+        "lod": [
+          0.35686,
+          0.54902,
+          0.85098
+        ],
+        "effectiveMm": [
+          39.08197,
+          44.65,
+          55.04536
+        ],
+        "pixelsPerVoxel": [
+          5.10865,
+          5.63384,
+          6.41902
+        ],
+        "grainSamples": [
+          0.09781,
+          0.12058,
+          0.13776
+        ],
+        "grainUnder2": 1.0,
+        "exactPercent": 100.0,
+        "uncovered": 0,
+        "fallback": 0,
+        "generationBatchMs": [
+          7.31195,
+          8.3033,
+          10.12977
+        ],
+        "totalDecodeMs": 48.109311,
+        "generated": 10577,
+        "warmFrameMs": [
+          23.12402,
+          26.75056,
+          29.50305
+        ],
+        "warmFrames": 13,
+        "warmGenerated": 0
+      }
+    ]
+  },
+  "costs": {
+    "cold": {
+      "gpuMs": {
+        "n": 41,
+        "median": 23.0357418,
+        "p95": 28.7696343,
+        "p99": 29.538265980000002
+      },
+      "decodeMs": {
+        "n": 40,
+        "median": 4.8031049999999995,
+        "p95": 5.8234714999999975,
+        "p99": 6.8774863
+      },
+      "regenerated": 20062,
+      "detailPages": 24285
+    },
+    "warm": {
+      "gpuMs": {
+        "n": 80,
+        "median": 17.3519716,
+        "p95": 24.850350299999988,
+        "p99": 31.940333405
+      },
+      "decodeMs": null,
+      "regenerated": 0,
+      "detailPages": 0
+    },
+    "rebuildFrames": [
+      [
+        63,
+        6.09572601
+      ],
+      [
+        65,
+        15.1582718
+      ],
+      [
+        67,
+        4.03648376
+      ],
+      [
+        69,
+        29.108551
+      ],
+      [
+        71,
+        6.22780609
+      ],
+      [
+        73,
+        3.98923492
+      ],
+      [
+        75,
+        6.15022659
+      ],
+      [
+        77,
+        29.8982964
+      ],
+      [
+        79,
+        12.552784
+      ],
+      [
+        81,
+        15.1566887
+      ],
+      [
+        83,
+        6.27189255
+      ],
+      [
+        85,
+        3.93223572
+      ],
+      [
+        87,
+        6.10155869
+      ],
+      [
+        89,
+        15.1275215
+      ],
+      [
+        91,
+        11.4982033
+      ],
+      [
+        93,
+        16.2166004
+      ],
+      [
+        95,
+        6.04722404
+      ],
+      [
+        97,
+        4.23589897
+      ]
+    ],
+    "quality0Ms": {
+      "n": 6,
+      "median": 4.136191365,
+      "p95": 12.289138825,
+      "p99": 12.500054965
+    },
+    "quality1Ms": {
+      "n": 6,
+      "median": 6.12589264,
+      "p95": 6.260870935,
+      "p99": 6.269688227
+    },
+    "quality2Ms": {
+      "n": 6,
+      "median": 15.6874361,
+      "p95": 29.70086005,
+      "p99": 29.85880913
+    },
+    "repairCount": [
+      "28160",
+      "28168",
+      "28172",
+      "28180",
+      "28180",
+      "28180",
+      "28180",
+      "28180",
+      "28180",
+      "28180",
+      "28180",
+      "28180",
+      "28180",
+      "28180",
+      "28180",
+      "28180",
+      "28180",
+      "28180"
+    ],
+    "Material index publication": {
+      "n": 40,
+      "median": 0.0136241913,
+      "p95": 0.015175628634999999,
+      "p99": 0.29996017470999975
+    },
+    "Material decode": {
+      "n": 40,
+      "median": 4.801689145,
+      "p95": 5.822138018999998,
+      "p99": 6.8762338225
+    },
+    "Material feedback": {
+      "n": 41,
+      "median": 1.43565941,
+      "p95": 1.83057594,
+      "p99": 1.843710326
+    },
+    "Geology gradients and AO": {
+      "n": 40,
+      "median": 0.117040634,
+      "p95": 0.13189172764999998,
+      "p99": 0.13961341875
+    },
+    "normalsFalseMs": {
+      "n": 28,
+      "median": 9.105545995,
+      "p95": 9.454241182999999,
+      "p99": 9.530393222599999
+    },
+    "normalsTrueMs": {
+      "n": 28,
+      "median": 9.140505795,
+      "p95": 9.529794597,
+      "p99": 9.617320859
+    },
+    "last": {
+      "frame": "182",
+      "requested": "12416",
+      "active": "28180",
+      "hits": "12416",
+      "generated": "0",
+      "pending": "0",
+      "misses": "0",
+      "gpu_us": "0",
+      "latent_bytes": "4",
+      "decoded_bytes": "214695936",
+      "index_bytes": "9227280",
+      "scratch_bytes": "16711772",
+      "traffic_bytes": "262164",
+      "feedback_overflow": "0",
+      "exact_requests": "12287",
+      "exact_hits": "12287",
+      "roots": "1236",
+      "capacity_deficit": "0",
+      "evicted": "0",
+      "invalidated": "0",
+      "refreshed": "0",
+      "visible_pixels": "0",
+      "exact_pixels": "0",
+      "fallback_pixels": "0",
+      "uncovered_pixels": "0",
+      "detail_pages": "0",
+      "height_bytes": "53673984",
+      "pool_slots": "209664",
+      "index_patches": "0",
+      "cpu_metadata_bytes": "5703068"
+    }
+  },
+  "sampling": {
+    "base": {
+      "pages": 35304,
+      "keys": 16018,
+      "overflow": 0,
+      "firstExact": 33,
+      "fullBatchMs": 13.55445,
+      "decodeTotalMs": 237.465452,
+      "frameMs": 23.3858242,
+      "frames60to68Generated": 4,
+      "scratchBytes": 16449628
+    },
+    "fine": {
+      "pages": 60785,
+      "keys": 30163,
+      "overflow": 0,
+      "firstExact": 37,
+      "fullBatchMs": 23.8681,
+      "decodeTotalMs": 705.453432,
+      "frameMs": 33.058448799999994,
+      "frames60to68Generated": 4,
+      "scratchBytes": 16449628
+    },
+    "denseFixed": {
+      "pages": 119926,
+      "keys": 66007,
+      "overflow": 0,
+      "firstExact": 75,
+      "fullBatchMs": 20.06025,
+      "decodeTotalMs": 1250.5296640000001,
+      "frameMs": 48.0953899,
+      "frames60to68Generated": 2994,
+      "scratchBytes": 17760348
+    },
+    "dense": {
+      "pages": 119926,
+      "keys": 65678,
+      "overflow": 930,
+      "firstExact": 75,
+      "fullBatchMs": 15.24315,
+      "decodeTotalMs": 936.994815,
+      "frameMs": 29.493885,
+      "frames60to68Generated": 2994,
+      "scratchBytes": 16449628
+    }
+  },
+  "near": [
+    {
+      "tiling": "8.0",
+      "density": "170.0",
+      "refinement": "0",
+      "exactPct": "100.0",
+      "region": "near",
+      "n": "256514",
+      "distanceMedianM": "2.1174869537353516",
+      "medianLOD": "0.0",
+      "floorPct": "100.0",
+      "pitchMedianMm": "30.517578125",
+      "pxP50": "13.592190742492676",
+      "pxP95": "17.644861221313477",
+      "over4Pct": "100.0",
+      "over8Pct": "100.0",
+      "litRMS": "2.50549578666687",
+      "albedoRMS": "1.4168483018875122",
+      "aoRMS": "2.6593103408813477"
+    },
+    {
+      "tiling": "8.0",
+      "density": "170.0",
+      "refinement": "2",
+      "exactPct": "100.0",
+      "region": "near",
+      "n": "256514",
+      "distanceMedianM": "2.1174869537353516",
+      "medianLOD": "0.7411764860153198",
+      "floorPct": "0.0",
+      "pitchMedianMm": "12.752825736999512",
+      "pxP50": "5.63383674621582",
+      "pxP95": "6.41901969909668",
+      "over4Pct": "100.0",
+      "over8Pct": "0.0",
+      "litRMS": "5.2546257972717285",
+      "albedoRMS": "",
+      "aoRMS": ""
+    },
+    {
+      "tiling": "8.0",
+      "density": "280.0",
+      "refinement": "2",
+      "exactPct": "100.0",
+      "region": "near",
+      "n": "256514",
+      "distanceMedianM": "2.1174869537353516",
+      "medianLOD": "0.0",
+      "floorPct": "56.144693856865516",
+      "pitchMedianMm": "7.62939453125",
+      "pxP50": "3.568441867828369",
+      "pxP95": "4.48375129699707",
+      "over4Pct": "18.79234661655894",
+      "over8Pct": "0.0",
+      "litRMS": "8.6033353805542",
+      "albedoRMS": "3.742943525314331",
+      "aoRMS": "8.550758361816406"
+    }
+  ],
+  "pools": {
+    "8": {
+      "exe": "4736fd530c509cd93af027f7550cac4b702e6787f552ae4b64a30f6ea7794ba5",
+      "memory": {
+        "mib": 8,
+        "slots": 6400,
+        "buckets": 16384,
+        "payload": {
+          "pool": 6553600,
+          "height": 1638400,
+          "table": 287760
+        },
+        "allocation": {
+          "pool": 6553600,
+          "height": 1638400,
+          "table": 327680
+        },
+        "padding": {
+          "pool": 0,
+          "height": 0,
+          "table": 39920
+        },
+        "unspent": 196608,
+        "scratch": 16449628,
+        "ring": 2,
+        "fixed": {
+          "feedback_hash": 524288,
+          "feedback_list": 262164,
+          "readback": 524360,
+          "jobs": 458752
+        },
+        "staging": {
+          "field_bytes": 14286848,
+          "patch_bytes": 262144,
+          "repair_bytes": 131072
+        },
+        "cpu_peak": 2012600,
+        "cpu_first": 4664,
+        "peak_active": 6400,
+        "payload_active": 8192000
+      },
+      "tail": {
+        "exact": 0.42161490546332464,
+        "fallback": 0.5783839925130209,
+        "uncovered": 1.1020236545138888e-06
+      },
+      "frame": {
+        "n": 62,
+        "p50": 25.420939450000002,
+        "p95": 30.9272938,
+        "p99": 33.307783099999995
+      }
+    },
+    "64": {
+      "exe": "4736fd530c509cd93af027f7550cac4b702e6787f552ae4b64a30f6ea7794ba5",
+      "memory": {
+        "mib": 64,
+        "slots": 52224,
+        "buckets": 131072,
+        "payload": {
+          "pool": 53477376,
+          "height": 13369344,
+          "table": 2306064
+        },
+        "allocation": {
+          "pool": 53477376,
+          "height": 13369344,
+          "table": 2359296
+        },
+        "padding": {
+          "pool": 0,
+          "height": 0,
+          "table": 53232
+        },
+        "unspent": 262144,
+        "scratch": 16318556,
+        "ring": 2,
+        "fixed": {
+          "feedback_hash": 524288,
+          "feedback_list": 262164,
+          "readback": 524360,
+          "jobs": 458752
+        },
+        "staging": {
+          "field_bytes": 14286848,
+          "patch_bytes": 131072,
+          "repair_bytes": 131072
+        },
+        "cpu_peak": 7788264,
+        "cpu_first": 4664,
+        "peak_active": 40657,
+        "payload_active": 52040960
+      },
+      "tail": {
+        "exact": 0.999998050265842,
+        "fallback": 1.949734157986111e-06,
+        "uncovered": 0.0
+      },
+      "frame": {
+        "n": 62,
+        "p50": 28.748260499999997,
+        "p95": 32.548038500000004,
+        "p99": 36.7063523
+      }
+    },
+    "128": {
+      "exe": "4736fd530c509cd93af027f7550cac4b702e6787f552ae4b64a30f6ea7794ba5",
+      "memory": {
+        "mib": 128,
+        "slots": 104704,
+        "buckets": 262144,
+        "payload": {
+          "pool": 107216896,
+          "height": 26804224,
+          "table": 4613136
+        },
+        "allocation": {
+          "pool": 107216896,
+          "height": 26804224,
+          "table": 4653056
+        },
+        "padding": {
+          "pool": 0,
+          "height": 0,
+          "table": 39920
+        },
+        "unspent": 196608,
+        "scratch": 16318556,
+        "ring": 2,
+        "fixed": {
+          "feedback_hash": 524288,
+          "feedback_list": 262164,
+          "readback": 524360,
+          "jobs": 458752
+        },
+        "staging": {
+          "field_bytes": 14286848,
+          "patch_bytes": 131072,
+          "repair_bytes": 131072
+        },
+        "cpu_peak": 7197480,
+        "cpu_first": 4664,
+        "peak_active": 36044,
+        "payload_active": 46136320
+      },
+      "tail": {
+        "exact": 0.9999979485405815,
+        "fallback": 2.051459418402778e-06,
+        "uncovered": 0.0
+      },
+      "frame": {
+        "n": 62,
+        "p50": 29.06792455,
+        "p95": 31.402957900000004,
+        "p99": 36.88234899999999
+      }
+    },
+    "256": {
+      "exe": "4736fd530c509cd93af027f7550cac4b702e6787f552ae4b64a30f6ea7794ba5",
+      "memory": {
+        "mib": 256,
+        "slots": 209664,
+        "buckets": 524288,
+        "payload": {
+          "pool": 214695936,
+          "height": 53673984,
+          "table": 9227280
+        },
+        "allocation": {
+          "pool": 214695936,
+          "height": 53673984,
+          "table": 9240576
+        },
+        "padding": {
+          "pool": 0,
+          "height": 0,
+          "table": 13296
+        },
+        "unspent": 65536,
+        "scratch": 16318556,
+        "ring": 2,
+        "fixed": {
+          "feedback_hash": 524288,
+          "feedback_list": 262164,
+          "readback": 524360,
+          "jobs": 458752
+        },
+        "staging": {
+          "field_bytes": 14286848,
+          "patch_bytes": 131072,
+          "repair_bytes": 131072
+        },
+        "cpu_peak": 7394888,
+        "cpu_first": 4664,
+        "peak_active": 37583,
+        "payload_active": 48106240
+      },
+      "tail": {
+        "exact": 0.999998050265842,
+        "fallback": 1.949734157986111e-06,
+        "uncovered": 0.0
+      },
+      "frame": {
+        "n": 62,
+        "p50": 28.52176,
+        "p95": 32.0619565,
+        "p99": 35.3531055
+      }
+    },
+    "512": {
+      "exe": "4736fd530c509cd93af027f7550cac4b702e6787f552ae4b64a30f6ea7794ba5",
+      "memory": {
+        "mib": 512,
+        "slots": 419328,
+        "buckets": 1048576,
+        "payload": {
+          "pool": 429391872,
+          "height": 107347968,
+          "table": 18454544
+        },
+        "allocation": {
+          "pool": 429391872,
+          "height": 107347968,
+          "table": 18481152
+        },
+        "padding": {
+          "pool": 0,
+          "height": 0,
+          "table": 26608
+        },
+        "unspent": 131072,
+        "scratch": 16318556,
+        "ring": 2,
+        "fixed": {
+          "feedback_hash": 524288,
+          "feedback_list": 262164,
+          "readback": 524360,
+          "jobs": 458752
+        },
+        "staging": {
+          "field_bytes": 14286848,
+          "patch_bytes": 131072,
+          "repair_bytes": 131072
+        },
+        "cpu_peak": 6999352,
+        "cpu_first": 4664,
+        "peak_active": 34489,
+        "payload_active": 44145920
+      },
+      "tail": {
+        "exact": 0.9999966939290365,
+        "fallback": 3.3060709635416668e-06,
+        "uncovered": 0.0
+      },
+      "frame": {
+        "n": 62,
+        "p50": 26.106228849999997,
+        "p95": 29.0073833,
+        "p99": 32.94020080000001
+      }
+    }
+  },
+  "motion": {
+    "steps": 16,
+    "stepMm": 12.0,
+    "medianMAE": 5.2632,
+    "settledMAE": 0.82178
+  },
+  "probes": {
+    "Mountain": [
+      0.0,
+      0.875,
+      0.0,
+      0.875,
+      0.875
+    ],
+    "MountainCaves": [
+      0.0,
+      0.875,
+      0.0,
+      0.875
+    ],
+    "MountainCaves/reload": [
+      0.875
+    ]
+  }
+}

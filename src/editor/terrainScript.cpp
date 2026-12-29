@@ -14,6 +14,8 @@
 #include "core/debugVariable.h"
 extern core::DebugVariable g_taaEnabled;
 #include <fstream>
+#include <cstring>
+#include <map>
 #include <nlohmann/json.hpp>
 
 namespace editor {
@@ -26,9 +28,125 @@ TerrainPoint point(const Json& p) {
     for (auto x:v) if (!std::isfinite(x)) throw std::invalid_argument("Nonfinite point");
     return {v[0],v[1],v[2]};
 }
+
+// Offline validation only. Query the same live, composed L0 lattice and
+// two-sided marching-cubes surface as the terrain authoring tools.
+bool auditCamera(const Json& action, const VoxelEditGrid& grid, const TerrainSampler& source,
+                 TerrainProgress& progress) {
+    using Coord = std::array<int,3>;
+    using Position = std::array<double,3>;
+    using Brick = std::array<uint8_t,32768>;
+    if (!source || !(grid.pitch>0) || !grid.x || !grid.y || !grid.z)
+        throw std::runtime_error("Missing camera audit grid or sampler");
+    std::map<Coord,Brick> cache;
+    auto brick = [&](VoxelChunkKey key) -> const Brick& {
+        if (key.lod || unsigned(key.x)>=grid.x || unsigned(key.y)>=grid.y || unsigned(key.z)>=grid.z)
+            throw std::runtime_error("Camera audit outside composed grid");
+        const Coord k{key.x,key.y,key.z};
+        if (auto it=cache.find(k); it!=cache.end()) return it->second;
+        if (cache.size()>=4096) cache.clear();
+        auto& bytes=cache[k];
+        if (!source(key,bytes.data())) throw std::runtime_error("Camera audit density unavailable");
+        return bytes;
+    };
+    TerrainSampler sample=[&](VoxelChunkKey k,uint8_t* out) {
+        std::memcpy(out,brick(k).data(),32768);
+        return true;
+    };
+    auto density = [&](int x,int y,int z) {
+        return int(brick({0,x/32,y/32,z/32})[x%32+32*(z%32)+1024*(y%32)]);
+    };
+    const Position origin{grid.originX,grid.originY,grid.originZ};
+    const Coord size{int(grid.x*32),int(grid.y*32),int(grid.z*32)};
+    const double radius=action.at("radius").get<double>();
+    if (!(radius>0 && radius<=1)) throw std::invalid_argument("Invalid camera radius");
+    const auto& eyes=action.at("eyes");
+    if (!eyes.is_array() || eyes.empty() || eyes.size()>4096)
+        throw std::invalid_argument("Invalid camera path");
+    TerrainPoint prev=point(eyes.front());
+    unsigned frame=0;
+    for (const auto& value:eyes) {
+        if (progress.cancel) return false;
+        const auto eye=point(value);
+        auto lattice = [&](TerrainPoint world) {
+            Position p{world.x,world.y,world.z};
+            for (int i=0;i<3;++i) {
+                p[i]=(p[i]-origin[i])/grid.pitch;
+                if (!(p[i]>=radius/grid.pitch && p[i]+radius/grid.pitch<size[i]-1))
+                    throw std::runtime_error("Camera footprint outside density grid");
+            }
+            return p;
+        };
+        auto a=lattice(prev),b=lattice(eye);
+        auto valueAt = [&](const Position& p) {
+            double sum=0;
+            for (int mask=0;mask<8;++mask) {
+                Coord cell{};
+                double wt=1;
+                for (int j=0;j<3;++j) {
+                    const int bit=(mask>>j)&1;
+                    cell[j]=int(p[j])+bit;
+                    const double f=p[j]-int(p[j]);
+                    wt*=bit?f:1-f;
+                }
+                sum+=density(cell[0],cell[1],cell[2])*wt;
+            }
+            return sum;
+        };
+        auto ray = [&](TerrainPoint start,TerrainPoint dir,float length,bool cap) -> Json {
+            TerrainHit hit{};
+            TerrainSegment limits{0,length};
+            if (cap) limits.entry={0,1,0};
+            const auto result=raycastTerrainSegment(grid,sample,start,dir,limits,hit,false);
+            if (result==TerrainRay::Pending) throw std::runtime_error("Camera audit ray pending");
+            if (result==TerrainRay::Hit) return hit.distance;
+            return nullptr;
+        };
+        TerrainPoint delta{eye.x-prev.x,eye.y-prev.y,eye.z-prev.z};
+        const float length=std::sqrt(delta.x*delta.x+delta.y*delta.y+delta.z*delta.z);
+        Json row={{"frame",++frame},{"x",eye.x},{"y",eye.y},{"z",eye.z},
+                  {"pitch",grid.pitch},{"radius",radius},{"step_m",length},
+                  {"density",valueAt(b)},{"down_m",ray(eye,{0,-1,0},1024,false)},
+                  {"up_m",ray(eye,{0,1,0},1024,false)}};
+        auto capped=ray(eye,{0,-1,0},grid.pitch,true);
+        row["inside"]=!capped.is_null() && capped.get<float>()==0;
+        row["crossing_m"]=length>0 ? ray(prev,delta,length,false) : Json(nullptr);
+        // Bound each half-voxel subsegment by its expanded axis-aligned box.
+        // Every cell intersected by the swept sphere must have all vertices
+        // in air. A mixed cell is conservatively flagged even on its air side.
+        const int steps=(std::max)(1,int(std::ceil(2.*length/grid.pitch)));
+        double peak=0;
+        int corner=0;
+        Position last=a;
+        for (int k=1;k<=steps;++k) {
+            Coord lo{},hi{};
+            Position pos{};
+            for (int j=0;j<3;++j) {
+                pos[j]=k==steps ? b[j] : a[j]+(b[j]-a[j])*k/steps;
+                lo[j]=int(std::floor((std::min)(last[j],pos[j])-radius/grid.pitch));
+                hi[j]=int(std::floor((std::max)(last[j],pos[j])+radius/grid.pitch))+1;
+            }
+            for (int y=lo[1];y<=hi[1];++y)
+                for (int z=lo[2];z<=hi[2];++z)
+                    for (int x=lo[0];x<=hi[0];++x)
+                        corner=(std::max)(corner,density(x,y,z));
+            peak=(std::max)(peak,valueAt(pos));
+            last=pos;
+        }
+        row["substeps"]=steps;
+        row["peak_density"]=peak;
+        row["max_corner"]=corner;
+        row["clear"]=corner<=127 && row["crossing_m"].is_null() && !row["inside"].get<bool>();
+        LOG_INFO("[CameraAudit] {} {}",action.at("label").get<std::string>(),row.dump());
+        prev=eye;
+    }
+    return true;
+}
+
 bool execute(const Json& a, TerrainStore& store, TerrainProgress& p,
              const TerrainSampler& sample, const TerrainDispatch& dispatch) {
     const auto op=a.at("op").get<std::string>();
+    if (op=="cameraAudit") return auditCamera(a,store.grid(),sample,p);
     if (op=="undo") return store.undo();
     if (op=="redo") return store.redo();
     if (op=="remove") {
@@ -464,7 +582,7 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         return ++index==commands->list.size();
     }
     TerrainSampler sample;
-    if(op=="voxel" || op=="ray" || op=="sample" || op=="projectTop") {
+    if(op=="cameraAudit" || op=="voxel" || op=="ray" || op=="sample" || op=="projectTop") {
         sample=factory(op!="voxel");
         if(!sample) throw std::runtime_error("Requested backend has no authoring sampler");
     }

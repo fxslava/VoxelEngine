@@ -37,7 +37,7 @@ section{padding:26px 0;border-bottom:1px solid var(--line);scroll-margin-top:12p
 article{border:1px solid var(--line);background:#fffef9;padding:16px;border-radius:6px}
 article svg{width:100%;display:block}
 svg text{font:13px "Segoe UI",sans-serif;fill:var(--muted)}
-article circle:hover{stroke:var(--ink);stroke-width:3}td circle{cursor:default}#techniques td{padding:5px 10px}#techniques th:nth-child(3),#techniques td:nth-child(3){text-align:center}
+article circle:hover{stroke:var(--ink);stroke-width:3}td circle,#stream circle{cursor:default}#techniques td{padding:5px 10px}#techniques th:nth-child(3),#techniques td:nth-child(3){text-align:center}
 .front button,td button{padding:2px 6px;font-weight:600;font-size:13px;margin:1px;border-color:var(--line)}
 .sheet{max-height:530px;overflow:auto;margin-top:14px;border:1px solid var(--line)}
 table{border-collapse:separate;border-spacing:0;width:100%;background:#fffef9;text-align:right;font-size:14px;white-space:nowrap}
@@ -61,7 +61,7 @@ footer{padding:22px 0 40px}
 <body>
 <header><svg viewBox="0 0 600 240" preserveAspectRatio="xMaxYMid slice" aria-hidden="true" id="strata"></svg>
 <div class="wrap"><nav><span class="tag">ISOLITH &nbsp; / &nbsp; Research</span>
-<div class="tools"><a href="#frontier">Pareto frontiers</a><a href="#ranking">Rankings</a><a href="#editor" id="editorLink">Editor</a><a href="#visual" id="visualLink">Visuals</a><a href="hardware/README.md" id="profileLink">GPU profile ↗</a></div></nav>
+<div class="tools"><a href="#frontier">Pareto frontiers</a><a href="#ranking">Rankings</a><a href="#editor" id="editorLink">Editor</a><a href="#stream" id="streamLink">Streaming</a><a href="#visual" id="visualLink">Visuals</a><a href="hardware/README.md" id="profileLink">GPU profile ↗</a></div></nav>
 <h1>Geological generator</h1>
 <p>Intel UHD 630 &nbsp; / &nbsp; NVIDIA RTX 5070 &nbsp; · &nbsp; Native DX12 Release</p></div></header>
 <main><noscript>Enable JavaScript to view the offline comparison.</noscript>
@@ -95,6 +95,17 @@ footer{padding:22px 0 40px}
 <p class="small" id="editorInfo"></p>
 <div class="sheet"><table><thead><tr><th>Shader</th><th>Scene</th><th>MiB</th><th>TPP</th><th>Run</th><th>Exact frame</th><th>Exact ms</th><th>Bake µs/pg</th><th>+ Detail µs/pg</th><th>P50 ms</th><th>P95 ms</th><th>P99 ms</th><th>Exact %</th><th>Fallback</th><th>Missing</th></tr></thead><tbody id="runs"></tbody></table></div>
 <p class="small">Exact frame and elapsed ms mark the first frame that stays fully resident through stationary fill. A miss means residency did not converge. The other measurements follow the selected phase. Costs divide GPU time by published pages. A dash means no publications. Coverage weights visible pixels. The warm window can retain capacity pressure. <a href="editor.csv">Editor CSV</a></p></section>
+<section id="stream">
+<div class="row"><h2>Reactive streaming</h2><span class="tag">RTX 5070 &nbsp; / &nbsp; 512 MiB &nbsp; / &nbsp; 1 texel per pixel</span></div>
+<p class="tools"><label>Scene <select id="streamScene"></select></label><label>Repeat <select id="streamRun"></select></label>
+<label>Compare <select id="streamMetric"><option>Stationary residency</option><option>Rapid flight</option><option>Extended flight</option><option>Pipeline</option></select></label>
+<b class="rtx">● P7a</b><b style="color:#854486">◆ P14b</b></p>
+<p id="streamLead"></p>
+<div class="grid" id="streamCharts"></div>
+<p class="small">The horizontal axis is the requested page budget per frame. 1K represents 1,024 pages. The upper plots always show the 48-frame extended flight. The lower plots and table follow the selected comparison. Rates include CPU time. Each point averages individual run statistics equally. Hover a point for the value.</p>
+<div id="streamTable"></div><p class="small" id="streamNote"></p>
+<p class="small">The highest observed rate depends on demand, cache turnover and the route. <a href="streaming.md">Pipeline limits and instrumentation ↗</a> &nbsp; <a href="sweep.csv">Raw streaming runs</a></p>
+</section>
 <section id="visual"><div class="row"><h2>Matched views</h2><div class="tools"><label>Scene <select id="view"></select></label><label>Left <select id="left"></select></label><label>Right <select id="right"></select></label></div></div>
 <div id="frame"><img id="rightImage" alt="Right view"><img id="leftImage" alt="Left view"><div id="divider"></div></div>
 <input type="range" min="0" max="100" value="50" aria-label="Reveal left image" id="swipe">
@@ -103,7 +114,7 @@ footer{padding:22px 0 40px}
 </main><script>
 const data=__DATA__
 const $=id=>document.getElementById(id)
-const {entries,sizes,editor,images}=data
+const {entries,sizes,editor,images,sweep}=data
 const GPUs=['intel','rtx'], name={intel:'Intel UHD 630',rtx:'NVIDIA RTX 5070'}
 const byId=id=>entries.find(e=>e.id===id)
 const num=(x,d=2)=>Number(x).toLocaleString('en-US',{maximumFractionDigits:d,minimumFractionDigits:d})
@@ -208,6 +219,97 @@ function ranking(){
 }
 const unique=(items,k)=>[...new Set(items.map(item=>item[k]))]
 const filters={scene:'scene',mib:'mib',tpp:'tpp',shader:'id'}
+const shaders=['P7a','P14b'], budgets=[2048,4096,8192,16384,32768,65536]
+const sweepModes={
+  'Stationary residency':{
+    charts:[['exact_frame','Frame of exact residency'],['exact_ms','Time to exact residency · ms']],
+    cols:[['exact_frame','Exact frame',1],['exact_ms','Exact ms',1],['peak_published','Peak pages/frame',0]],
+    note:'Exact frame and elapsed time average only successful runs. Gaps and dashes indicate no successful run at that budget.'
+  },
+  'Rapid flight':{
+    charts:[['flight_exact','Exact pixel coverage · %',100],['flight_p95','GPU frame P95 · ms']],
+    cols:[['flight_published','Pages/frame',0],['flight_pps','Pages/s',0],['flight_p50','P50 ms'],['flight_p95','P95 ms'],['flight_p99','P99 ms'],['flight_exact','Exact %',3,100],['flight_fallback','Fallback %',3,100],['flight_missing','Missing %',3,100],['flight_uncovered_pixels','Uncovered pixels',0]],
+    note:'Rapid flight covers 12 jumps. Uncovered pixels are summed over those frames per run. Percentiles summarize GPU frame time.'
+  },
+  'Extended flight':{
+    charts:[['stress_exact','Exact pixel coverage · %',100],['stress_repeat','Regenerated pages · %',100]],
+    cols:[['stress_published','Pages/frame',0],['stress_pps','Pages/s',0],['stress_p95','P95 ms'],['stress_exact','Exact %',3,100],['stress_repeat','Regenerated %',3,100],['stress_pending','Pending/frame',1]],
+    note:'Regeneration measures the share of generated pages whose keys had already been generated in the same launch. A dash indicates no observations.'
+  },
+  'Pipeline':{
+    charts:[['stress_index_ms','Index · ms/frame'],['stress_plan_ms','Planning · ms/frame']],
+    cols:[['stress_pending','Pending/frame',1],['stress_index_ms','Index ms',3],['stress_plan_ms','Planning ms',3],['stress_feedback_frames','Feedback frames',1],['stress_direct_frames','Direct frames',1]],
+    note:'Index and planning times are means per frame during the 48-frame extended flight.'
+  }
+}
+function streaming(){
+  const mode=sweepModes[$('streamMetric').value]
+  const repeat=$('streamRun').value
+  const lines=sweep.filter(r=>r.scene===$('streamScene').value&&(repeat==='All'||r.repeat===repeat))
+  const points=budgets.flatMap(b=>shaders.map(id=>{
+    const group=lines.filter(r=>+r.budget===b&&r.id===id)
+    const avg=key=>{
+      const v=group.filter(r=>r[key]!=='').map(r=>+r[key])
+      return v.length?v.reduce((a,b)=>a+b)/v.length:null
+    }
+    return {id,b,avg,hits:group.filter(r=>r.exact_frame).length,runs:group.length}
+  }))
+  const peaks=shaders.map(id=>{
+    const p=points.filter(v=>v.id===id).sort((a,b)=>b.avg('stress_pps')-a.avg('stress_pps'))[0]
+    return `<b>${id}</b> reached ${num(p.avg('stress_pps'),0)} pages/s at ${num(p.b,0)} pages/frame`
+  })
+  $('streamLead').innerHTML='In the extended flight, '+peaks.join(' and ')+'. These are the highest observed rates for this selection.'
+  $('streamCharts').innerHTML=[['stress_published','Extended flight · pages/frame'],['stress_pps','Extended flight · pages/s'],...mode.charts]
+    .map(([key,title,scale=1])=>lineChart(points,key,title,scale)).join('')
+  const cols=mode.cols
+  const values=points.map(p=>[p.id,num(p.b,0),p.hits+'/'+p.runs,...cols.map(([k,label,d=2,scale=1])=>{
+    const v=p.avg(k)
+    return v===null?'—':num(v*scale,d)
+  })])
+  $('streamTable').innerHTML=table(['Shader','Budget','Hits',...cols.map(c=>c[1])],values)
+  $('streamNote').textContent=mode.note+' Hits show successful stationary residency runs out of all matching runs.'
+}
+function lineChart(points,key,title,scale){
+  const max=Math.max(...points.map(p=>p.avg(key)*scale))
+  const unit=Math.pow(10,Math.floor(Math.log10((max||1)/4)))
+  const step=scale===100?25:Math.ceil((max||1)/4/unit)*unit
+  const x=b=>88+Math.log2(b/2048)*91,y=v=>192-v/(4*step)*160
+  let svg=''
+  for(let i=0;i<5;i++){
+    const v=i*step
+    svg+=`<path d="M88 ${y(v)}H543" stroke="#d6ded7"/><text x="78" y="${y(v)+4}" text-anchor="end">${num(v,Math.max(0,-Math.round(Math.log10(unit))))}</text>`
+  }
+  for(const b of budgets)svg+=`<text x="${x(b)}" y="219" text-anchor="middle">${b/1024}K</text>`
+  for(const id of shaders){
+    const base=id==='P7a'
+    let path='',markers='',move=true
+    for(const p of points.filter(p=>p.id===id)){
+      const v=p.avg(key)
+      if(v===null){move=true;continue}
+      const a=x(p.b),b=y(v*scale)
+      path+=(move?'M':'L')+a+' '+b
+      move=false
+      const tooltip=`<title>${id} at ${num(p.b,0)} · ${num(v*scale,3)} · ${p.hits}/${p.runs} residency hits</title>`
+      markers+=base?`<circle cx="${a}" cy="${b}" r="5">${tooltip}</circle>`:`<path d="M${a} ${b-5}l5 5 -5 5 -5 -5Z">${tooltip}</path>`
+    }
+    svg+=`<g fill="${base?'#00695d':'#854486'}" stroke="${base?'#00695d':'#854486'}"><path fill="none" stroke-width="2.5" stroke-dasharray="${base?'none':'6 3'}" d="${path}"/>${markers}</g>`
+  }
+  return `<article><h3>${title}</h3><svg viewBox="0 0 580 238" role="img" aria-label="${title} by requested budget">${svg}</svg></article>`
+}
+$('stream').hidden=$('streamLink').hidden=!sweep.length
+if(sweep.length){
+  $('streamScene').innerHTML=opts(unique(sweep,'scene').sort())
+  function setStreamRepeats(){
+    const scene=$('streamScene').value,prior=$('streamRun').value
+    const repeats=unique(sweep.filter(r=>r.scene===scene),'repeat').sort()
+    $('streamRun').innerHTML=opts(['All',...repeats])
+    $('streamRun').value=repeats.includes(prior)?prior:'All'
+    streaming()
+  }
+  $('streamRun').onchange=$('streamMetric').onchange=streaming
+  $('streamScene').onchange=setStreamRepeats
+  setStreamRepeats()
+}
 function routes(){
   const phase=$('phase').value
   const lines=editor.filter(r=>Object.entries(filters).every(([id,k])=>$(id).value==='All'||r[k]===$(id).value))

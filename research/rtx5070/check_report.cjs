@@ -8,7 +8,7 @@ const check = file => assert(fs.existsSync(path.join(folder, file)), file)
 class Control {
   constructor(id){
     this.style = {}
-    this.value = ({kind:'All',sort:'RTX rank',phase:'cold',swipe:'50'})[id] || ''
+    this.value = ({kind:'All',sort:'RTX rank',streamMetric:'Stationary residency',phase:'cold',swipe:'50'})[id] || ''
   }
   set innerHTML(text){
     assert(!/NaN|undefined|Infinity/.test(text), text.slice(0,200))
@@ -22,8 +22,8 @@ class Control {
 for (const match of markup.matchAll(/id="(\w+)"/g)) controls[match[1]] = new Control(match[1])
 const doc = {getElementById:id=>controls[id]}
 const api = new Function('document', script.split('</script>')[0] +
-  ';return {data,setSize,pick,view,picture,routes,ranking}')(doc)
-const {entries,sizes,editor,images} = api.data
+  ';return {data,setSize,pick,view,picture,routes,ranking,streaming,sweepModes}')(doc)
+const {entries,sizes,editor,images,sweep} = api.data
 for(const n of sizes){
   api.setSize(n)
   for(const gpu of ['intel','rtx']){
@@ -50,6 +50,19 @@ if(editor.length){
     assert.equal(controls.runs.text.match(/<tr/g).length,editor.length)
   }
 }
+if(sweep.length){
+  for(const scene of new Set(sweep.map(r=>r.scene))){
+    controls.streamScene.value=scene
+    const repeats=new Set(sweep.filter(r=>r.scene===scene).map(r=>r.repeat))
+    for(const repeat of ['All',...repeats])for(const key of Object.keys(api.sweepModes)){
+      controls.streamRun.value=repeat
+      controls.streamMetric.value=key
+      api.streaming()
+      assert.equal(controls.streamCharts.text.match(/<article>/g).length,4)
+      assert.equal(controls.streamTable.text.match(/<tr/g).length,13)
+    }
+  }
+}
 for(const {scene,id} of images){
   controls.view.value=scene
   api.view()
@@ -57,4 +70,4 @@ for(const {scene,id} of images){
   api.picture()
   controls.swipe.oninput()
 }
-console.log(entries.length,'shaders,',editor.length,'editor runs,',images.length,'views. Interactive controls passed.')
+console.log(entries.length,'shaders,',editor.length,'editor runs,',images.length,'views,',sweep.length,'streaming runs. Interactive controls passed.')

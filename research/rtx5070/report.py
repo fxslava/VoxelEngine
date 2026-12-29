@@ -104,7 +104,19 @@ def bundle(folder):
     for img in images:
         if not (folder / img["path"]).is_file():
             raise FileNotFoundError(img["path"])
-    return dict(entries=entries, editor=editor, images=images,
+    sweep = rows(folder / "sweep.csv") if (folder / "sweep.csv").exists() else []
+    if sweep:
+        expected = {(shader, str(2048 << i)) for shader in ("P7a", "P14b") for i in range(6)}
+        cases = {}
+        for run in sweep:
+            group = cases.setdefault((run["scene"], run["repeat"]), set())
+            key = run["id"], run["budget"]
+            if key in group or bool(run["exact_ms"]) != bool(run["exact_frame"]):
+                raise ValueError(f"Check duplicate or missing observation in {run}")
+            group.add(key)
+        if any(group != expected for group in cases.values()):
+            raise ValueError("Incomplete streaming sweep")
+    return dict(entries=entries, editor=editor, images=images, sweep=sweep,
                 profile=(folder / "hardware/README.md").exists(), sizes=SIZES)
 
 
@@ -116,7 +128,7 @@ def main():
     data = bundle(folder)
     payload = json.dumps(data, separators=(",", ":"), allow_nan=False).replace("<", r"\u003c")
     (folder / "report.html").write_text(template.replace("__DATA__", payload), encoding="utf-8")
-    print(f'{len(data["entries"])} shaders, {len(data["editor"])} editor runs, {len(data["images"])} images')
+    print(f'{len(data["entries"])} shaders, {len(data["editor"])} editor runs, {len(data["images"])} images, {len(data["sweep"])} streaming runs')
     for gpu in ("intel", "rtx"):
         for n in SIZES:
             front = [e for e in data["entries"] if e[gpu]["metrics"][str(n)]["front"]]

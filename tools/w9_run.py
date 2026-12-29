@@ -57,6 +57,8 @@ def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots
          '--headless-camera',*pose[:3],'--headless-pitch',pose[3],'--headless-pivot',pose[4]]
     if section_input:
         env.update(ISOLITH_FIELDS_PANEL='1',ISOLITH_TRACE_INPUT='1',ISOLITH_SECTION_INPUT_TRACE=str(out/'input.csv'))
+        if section_input=='workspace':
+            env['ISOLITH_WORKSPACE_INPUT']='1'
         if section_input=='box':
             env['ISOLITH_BOX_INPUT_TRACE']=env.pop('ISOLITH_SECTION_INPUT_TRACE')
         cmd=cmd[:cmd.index('--headless-size')]+['--exit-after-frame',frames,'--initial-camera',*pose]

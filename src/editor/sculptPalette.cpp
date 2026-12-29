@@ -1,5 +1,6 @@
 #include "editor/sculptPalette.h"
 #include <imgui.h>
+#include "editor/input/sectionReplay.h"
 #include <algorithm>
 #include <cmath>
 #include <windows.h>
@@ -227,6 +228,9 @@ bool SculptPalette::quickTools(const EditorShortcuts& keys,bool active) {
             choose(voxel,i);
             changed=true;
         }
+#ifdef VOXEL_DX12_ONLY
+        if(!i) sectionReplay().widget(SectionReplay::Sculpt);
+#endif
     }
     return changed;
 }

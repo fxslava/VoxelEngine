@@ -1,5 +1,6 @@
 ﻿#include "editor/editorUI.h"
 #include "editor/terrainPanel.h"
+#include "core/fields.h"
 #include "editor/input/graphicsPreference.h"
 #include "rhi/device/graphicsDevice.h"
 
@@ -932,6 +933,15 @@ namespace editor {
         if (visible) {
             const ViewportState& view = viewportPanel.state();
 
+#ifdef VOXEL_DX12_ONLY
+            if(terrain && viewportPanel.isSculptMode()) {
+                if(viewportPanel.isFieldMode()) {
+                    auto d=core::fields::library().get(core::fields::overlay().selected);
+                    ImGui::TextColored(rgba(89,225,207),"Paint    %s",!d.id ? "Create or select a voxel field" :
+                        d.locked ? "Unlock the field in Voxel Fields" : !d.visible ? "Show the field in Voxel Fields" : d.name.c_str());
+                } else ImGui::TextColored(rgba(255,156,80),"Sculpt    %s",terrain->targetLabel().c_str());
+            } else
+#endif
             ImGui::TextDisabled(currentMode == EditorMode::Play ? "Simulating" : "Ready");
 
             ImGui::SameLine();

@@ -100,16 +100,39 @@ struct GeoPair {
     GeoSite a,b;
     float third;
 };
-void geoConsider(inout GeoPair pair,GeoSite c) {
-    bool first=c.score<pair.a.score;
-    bool second=c.score<pair.b.score;
-    pair.third=min(pair.third,max(pair.b.score,c.score));
-    pair.b.d=first?pair.a.d:(second?c.d:pair.b.d);
-    pair.b.key=first?pair.a.key:(second?c.key:pair.b.key);
-    pair.b.score=min(pair.b.score,max(pair.a.score,c.score));
-    pair.a.d=first?c.d:pair.a.d;
-    pair.a.key=first?c.key:pair.a.key;
-    pair.a.score=min(pair.a.score,c.score);
+// Two bits per signed offset component, plus a bit for the slab grid.
+// Retain only the site indices through the reduction. Resolve full keys
+// and displacements for the winners, preserving traversal and tie order.
+uint geoIndex(int3 d) {
+    return uint((d.x+1)+4*(d.y+1)+16*(d.z+1));
+}
+int3 geoOffset(uint code) {
+    return int3(uint3(code,code>>2,code>>4)&3u)-1;
+}
+struct GeoRanks {
+    float first,second,third;
+    uint a,b;
+};
+void geoConsider(inout GeoRanks pair,float score,uint code) {
+    bool first=score<pair.first;
+    bool second=score<pair.second;
+    pair.third=min(pair.third,max(pair.second,score));
+    pair.b=first?pair.a:(second?code:pair.b);
+    pair.second=min(pair.second,max(pair.first,score));
+    pair.a=first?code:pair.a;
+    pair.first=min(pair.first,score);
+}
+GeoSite geoResolveBlock(uint code,float score,float3 q,uint seed) {
+    bool slab=(code&64u)!=0;
+    float stride=slab?2.5:1.;
+    float3 grid=slab?q/2.5:q;
+    float3 local=frac(grid)-.5;
+    int3 offset=geoOffset(code);
+    GeoSite c;
+    c.key=geoKey(int3(floor(grid))+offset,slab?seed^0x9fe5a9c7u:seed);
+    c.d=(float3(offset)-local+(geoRandom(c.key)-.5)*(slab?.42:.24))*stride;
+    c.score=score;
+    return c;
 }
 
 // Stratify Rock 07 sites into a dense chip lattice and an independent
@@ -118,7 +141,7 @@ void geoConsider(inout GeoPair pair,GeoSite c) {
 // Dense query-cell site score <= 3*.62^2=1.154. Sites outside 3^3
 // on that grid score >=1.38^2=1.904, beyond the .496 overlap band.
 // Outside coarse 3^3, score >= (2.5*1.29)^2-6 >4.40.
-void geoBlocks(inout GeoPair pair,float3 q,uint seed,bool slab) {
+void geoBlocks(inout GeoRanks pair,float3 q,uint seed,bool slab) {
     float stride=slab?2.5:1.;
     float3 grid=q/stride;
     int3 origin=int3(floor(grid));
@@ -137,7 +160,7 @@ void geoBlocks(inout GeoPair pair,float3 q,uint seed,bool slab) {
         c.d=(float3(offset)-local+(geoRandom(c.key)-.5)*(slab?.42:.24))*stride;
         c.score=dot(c.d,c.d);
         if(slab) c.score-=6.*pow(geoUnit(geoAvalanche(c.key^0x79aaf893u)),23./15.625);
-        geoConsider(pair,c);
+        geoConsider(pair,c.score,geoIndex(offset)|(slab?64u:0u));
     }
 }
 float geoBlockHeight(GeoSite c,float3 warp,uint octaves) {
@@ -207,10 +230,14 @@ GeoObject geoLayer(float3 world,uint seed,uint octaves,GeoControls controls) {
     float3 warp=(float3(geoNoise(p*1.2,seed+7),geoNoise(p*1.2,seed+19),
                         geoNoise(p*1.2,seed+47))-.5)*(.39*controls.warp);
     float3 q=p+warp;
-    GeoPair pair=(GeoPair)0;
-    pair.a.score=pair.b.score=pair.third=1.e5;
-    geoBlocks(pair,q,seed,false);
-    geoBlocks(pair,q,seed^0x9fe5a9c7u,true);
+    GeoRanks ranks=(GeoRanks)0;
+    ranks.first=ranks.second=ranks.third=1.e5;
+    geoBlocks(ranks,q,seed,false);
+    geoBlocks(ranks,q,seed^0x9fe5a9c7u,true);
+    GeoPair pair;
+    pair.a=geoResolveBlock(ranks.a,ranks.first,q,seed);
+    pair.b=geoResolveBlock(ranks.b,ranks.second,q,seed);
+    pair.third=ranks.third;
     GeoObject rock;
     rock.h=geoBlockHeight(pair.a,warp,octaves);
     rock.key=pair.a.key;
@@ -274,9 +301,7 @@ GeoSite geoNearest(float3 q,uint stream,out int3 owner) {
     float3 local=frac(q)-.5;
     GeoSite hit;
     hit.score=100.;
-    hit.key=0;
-    hit.d=0.;
-    owner=base;
+    uint winner=0;
     [loop] for(int z=-1;z<=1;++z)
 #if (!defined(GEO_UNPRUNED) || defined(GEO_MATCH_LOOPS)) && !defined(GEO_LOOP_NEAREST)
     [unroll]
@@ -290,11 +315,13 @@ GeoSite geoNearest(float3 q,uint stream,out int3 owner) {
         float3 delta=float3(offset)-local+.43*(geoRandom(key)-.5);
         float score=dot(delta,delta);
         bool best=score<hit.score;
-        hit.key=best?key:hit.key;
-        hit.d=best?delta:hit.d;
-        owner=best?base+offset:owner;
+        winner=best?geoIndex(offset):winner;
         hit.score=min(hit.score,score);
     }
+    int3 d=geoOffset(winner);
+    owner=base+d;
+    hit.key=geoKey(owner,stream);
+    hit.d=float3(d)-local+.43*(geoRandom(hit.key)-.5);
     return hit;
 }
 

@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ISOLITH · Material generation budgets</title>
+<style>__STYLE__
+.bar{grid-template-columns:221px 1fr 76px}
+@media(max-width:520px){.bar{grid-template-columns:154px 1fr 67px;font-size:12px}}
+.track{position:relative}
+.track i{position:absolute;height:100%;width:2px;background:#1f2722}
+.warning{color:#a34825}
+</style></head>
+<body>
+<header><div class="wrap"><nav><span class="tag">ISOLITH &nbsp; / &nbsp; RTX 5070</span><div class="tools"><a href="report.html">Generator report</a><a href="feedback.html">Feedback</a><a href="adaptive/fps.md">FPS audit</a><a href="#distance">Distance</a><a href="#visuals">Visuals</a><a href="adaptive/notes.md">Analysis ↗</a></div></nav>
+<h1>Material generation budgets</h1>
+<p>How much detail survives rapid motion, and how quickly does full resolution return? Compare four allocation policies at 600 µs, then vary the MotionAdaptive budget from 300 to 2,000 µs.</p></div></header>
+<main><noscript>Enable JavaScript to inspect the local benchmark results.</noscript>
+<section id="timing">
+<div class="row"><h2>Generation cost and coverage</h2><span class="tag">Mountain · Native DX12 Release · GPU 8× feedback</span></div>
+<p>All runs use a 512 MiB material pool, 8× tiling and an original target of one texel per pixel. The Legacy row provides the previous GPU control. See the <a href="adaptive/notes.md">budget analysis</a> for policy details.</p><div class="controls"><label>Shader <select id="shader"><option>Both</option><option>P7a</option><option>P14b</option></select></label>
+<label>Comparison <select id="group"><option value="all">All configurations</option><option value="matched">600 µs policies</option><option value="motion">MotionAdaptive budgets</option></select></label></div>
+<div id="phases" class="tabs"></div>
+<p class="small" id="sample"></p>
+<div class="grid"><article><h3>Generation P95 · µs</h3><div id="timeBars"></div>
+<p class="small">Black ticks mark budgets. Orange bars exceed budget at P95.</p></article>
+<article><h3>Exact coverage · original request</h3><div id="exactBars"></div>
+<p class="small">Each full track represents 100% of visible pixels.</p></article></div>
+<div id="work"></div>
+<p class="small">Generation includes Bake and detail across all frames, including idle frames. Overruns count frames above budget. Active frames generated at least one page. Generated and evicted pages are means per frame. A dash denotes missing data.</p>
+<div id="residency"></div>
+<p class="small">Exact uses the original request. At target counts visible pixels that reached the policy’s target or finer. Near covers the first five metres. Deficits are mean positive mip shortfalls over covered pixels.</p>
+<div id="lod"></div>
+<p class="small">Higher LOD indices are coarser. Request and target average over visible pixels. Resolved LOD averages over covered pixels. Bias is the mean policy setting over frames.</p>
+<div id="limits"><div class="controls"><h3>Sustained exact coverage</h3>
+<label>Threshold <select id="threshold"><option>100</option><option>99</option><option>95</option></select>%</label></div>
+<div id="convergence"></div>
+<p class="small">The first qualifying frame can precede sustained coverage. Sustained means the threshold held through the end of the phase. Frame indices start at one for the full replay. Times in ms start at the phase boundary. A miss means the threshold was never reached or sustained in this phase.</p></div>
+</section>
+<section id="cost"><div class="row"><h2>Frame and stage times</h2><span class="tag" id="costTag"></span></div>
+<div id="frames"></div><div id="stages"></div>
+<p class="small">Frame percentiles and mean stage durations use milliseconds. Wait measures CPU time waiting for the graphics ring where available. <a href="adaptive/fps.md">How do frame times relate to FPS?</a></p>
+</section>
+<section id="distance">
+<div class="row"><h2>Coverage by distance</h2><span class="tag" id="window"></span></div>
+<div id="bands" class="tabs"></div>
+<div id="bandTable"></div>
+<p class="small">Distances are measured in metres. Visible pixels are summed over the selected phase. Empty distance bands have no coverage estimate. Select another phase in <a href="#timing">generation cost</a>.</p>
+</section>
+<section id="visuals">
+<div class="row"><h2>Matched views</h2><span class="tag">Mountain · Budgets in µs</span></div>
+<p>These captures use a separate visual trial. Frame numbers refer to that trial. Timing selections above do not change these images.</p>
+<div id="shots" class="tabs"></div>
+<div class="controls"><label>Image <select id="mode"><option value="view">Shaded</option><option value="heat">Residency heatmap</option></select></label>
+<button id="compare">Compare shaders</button><button id="swap">Swap sides</button></div>
+<div class="controls row"><div class="tools"><label>Left <select id="leftShader"></select></label><select aria-label="Left policy" id="left"></select></div>
+<div class="tools"><label>Right <select id="rightShader"></select></label><select aria-label="Right policy" id="right"></select></div></div>
+<div id="frame"><img id="imgB" alt="Right view"><img id="imgA" alt="Left view"><div id="divider"></div></div>
+<input type="range" min="0" max="100" step="0.1" value="50" aria-label="Reveal left view" id="swipe">
+<div class="row"><a id="openA" target="_blank">Left image ↗</a><span id="caption" class="small"></span><a id="openB" target="_blank">Right image ↗</a></div>
+<p class="small legend" id="legend" hidden><span><i style="background:#1b9a73"></i>Exact</span><span><i style="background:#3cc8ea"></i>Fine only</span><span><i style="background:#fad556"></i>≤1 mip</span><span><i style="background:#f38b2b"></i>≤2 mips</span><span><i style="background:#de3d3a"></i>&gt;2 mips</span><span><i style="background:#d24ec9"></i>Uncovered</span><span><i style="background:#171d27"></i>Sky</span></p>
+<div id="changeTable"></div>
+<p id="changeNote" class="small">Changes compare consecutive frames at fixed screen coordinates without reprojection. State tracks exact, fine only, coarse and uncovered. Hole transitions count switches between covered and uncovered. Both use pixels visible in both frames. LOD and deficit changes average absolute differences where both frames are covered.</p>
+</section>
+<footer class="tools"><a href="report.html">Generator report</a><a href="feedback.html">Feedback</a><a href="adaptive/notes.md">Budget analysis</a><a href="adaptive/fps.md">FPS audit</a><a href="adaptive/windows.csv">Window data</a><a href="adaptive/distance.csv">Distance data</a><a href="adaptive/thresholds.csv">Convergence</a><a href="adaptive/transitions.csv">Changes</a></footer>
+</main><script>
+const data=__DATA__
+const $=id=>document.getElementById(id)
+const {stats,distance,images,bands,phases,shaders,paths,thresholds,changes}=data
+const keys=Object.keys(paths)
+const unique=items=>[...new Set(items)]
+const num=(n,d=2)=>n==null?'—':n.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d})
+const pct=n=>n==null?'—':n>0&&n<.000005?'&lt;0.001%':n<1&&n>.999995?'&gt;99.999%':num(n*100,3)+'%'
+const title=s=>paths[s]
+const label=r=>`<b class="${r.id}">${r.id}</b> · ${title(r.key)}`
+const opts=a=>a.map(v=>`<option>${v}</option>`).join('')
+const tab=(v,name,selected,fn)=>`<button aria-pressed="${v===selected}" onclick="${fn}('${v}')">${name}</button>`
+function table(head,rows){
+  const cells=(values,tag)=>'<tr>'+values.map(v=>`<${tag}>${v}</${tag}>`).join('')+'</tr>'
+  return `<div class="sheet"><table><thead>${cells(head,'th')}</thead><tbody>${rows.map(r=>cells(r,'td')).join('')}</tbody></table></div>`
+}
+function bars(rows,key,rate=false){
+  const peak=rate?1:Math.max(...rows.map(r=>Math.max(r[key],r.budget)),1)*1.02
+  return rows.map(r=>{
+    const v=r[key],fill=!rate&&v>r.budget?'#bb572e':r.id==='P7a'?'var(--teal)':'var(--plum)'
+    return `<div class="bar"><span>${label(r)}</span><div class="track"><b style="width:${100*v/peak}%;background:${fill}"></b>${rate?'':'<i style="left:'+100*r.budget/peak+'%"></i>'}</div><strong>${rate?pct(v):num(v,1)}</strong></div>`
+  }).join('')
+}
+let phase='flight',band=0,frame=13
+const selection=r=>($('shader').value==='Both'||$('shader').value===r.id)&&
+  ($('group').value==='all'||($('group').value==='matched'?r.budget===600:r.policy==='MotionAdaptive'))
+const order=(a,b)=>($('group').value==='motion'?a.budget-b.budget:0)||keys.indexOf(a.key)-keys.indexOf(b.key)||shaders.indexOf(a.id)-shaders.indexOf(b.id)
+function choose(v){phase=v;draw()}
+function draw(){
+  const all=stats.filter(selection)
+  const windows=Object.keys(phases).filter(k=>all.some(r=>r.phase===k))
+  if(!windows.includes(phase))phase=windows[0]
+  $('phases').innerHTML=windows.map(v=>tab(v,phases[v],phase,'choose')).join('')
+  const rows=all.filter(r=>r.phase===phase).sort(order)
+  const trial=['turn','edit'].includes(phase)
+  const span=unique(rows.map(r=>r.frames)).join(' / ')
+  $('sample').textContent=`${trial?'Separate visual trial':'Timed route'} · ${span} frames per window · ${rows.length} configurations · One trial each · Budgets in µs${trial?' · Capture overhead can affect frame times.':''}`
+  $('exactBars').innerHTML=bars(rows,'exact',true)
+  $('timeBars').innerHTML=bars(rows,'generation_p95')
+  $('work').innerHTML=table(['Policy · µs','Mean µs','P95 µs','P99 µs','Max µs','Overruns','Active','Generated','Evicted'],
+    rows.map(r=>[label(r),...['generation_us','generation_p95','generation_p99','max_us'].map(k=>num(r[k],1)),
+      '<b class="'+(r.overruns?'warning':'')+'">'+num(r.overruns,0)+' / '+r.frames+'</b>',num(r.active_frames,0),num(r.generated,1),num(r.evictions,1)]))
+  $('residency').innerHTML=table(['Policy · µs','Exact','At target','Near exact','Fallback','Uncovered','Deficit','Target deficit'],
+    rows.map(r=>[label(r),...['exact','at_target','near_exact','fallback','uncovered'].map(k=>pct(r[k])),num(r.deficit,4),num(r.target_deficit,4)]))
+  $('lod').innerHTML=table(['Policy · µs','Bias','Requested LOD','Target LOD','Resolved LOD'],
+    rows.map(r=>[label(r),...['bias','requested_lod','target_lod','resolved_lod'].map(k=>num(r[k],4))]))
+  $('stages').innerHTML=table(['Policy · µs','Gather','Compact','Plan GPU','Plan CPU','Publish','Bake','Detail'],
+    rows.map(r=>[label(r),...['feedback_ms','compact_ms','plan_ms','plan_cpu_ms','publication_ms','bake_ms','detail_ms'].map(k=>num(r[k],4))]))
+  $('frames').innerHTML=table(['Policy · µs','GPU P50','GPU P95','GPU P99','CPU P50','CPU P95','CPU P99','Wait'],
+    rows.map(r=>[label(r),...['gpu_p50','gpu_p95','gpu_p99','cpu_p50','cpu_p95','cpu_p99','wait_ms'].map(k=>num(r[k],3))]))
+  $('limits').hidden=!['cold','stop'].includes(phase)
+  const hit=v=>v==null?'<b class="warning">Miss</b>':num(v,0)
+  const limitRows=thresholds.filter(r=>selection(r)&&r.phase===phase&&r.percent===+$('threshold').value).sort(order)
+  $('convergence').innerHTML=limitRows.length?table(['Policy · µs','Region','First frame','First ms','Sustained frame','Sustained ms','Frames needed'],
+    limitRows.map(r=>[label(r),r.region,hit(r.first_frame),num(r.first_ms),hit(r.sustained_frame),num(r.sustained_ms),num(r.frames_to_sustained,0)])):''
+  $('window').textContent=$('costTag').textContent='Mountain · '+phases[phase]
+  selectBand(band)
+}
+function selectBand(value){
+  band=+value
+  $('bands').innerHTML=bands.map((v,i)=>tab(i,v,band,'selectBand')).join('')
+  const available=distance.filter(r=>selection(r)&&r.phase===phase&&r.band===band)
+  const rows=stats.filter(r=>selection(r)&&r.phase===phase).sort(order)
+  const bandRows=rows.map(r=>{
+    const d=available.find(i=>i.id===r.id&&i.key===r.key)
+    if(!d||!d.visible)return [label(r),d&&d.visible===0?'0':'—',...Array(12).fill('—')]
+    return [label(r),num(d.visible,0),pct(d.exact),pct(d.at_target),pct(d.fallback),pct(d.uncovered),num(d.deficit,4),num(d.target_deficit,4),
+      pct(d.within_two),pct(d.fine_only),num(d.requested_lod,3),num(d.target_lod,3),num(d.resolved_lod,3),num(d.relaxation,3)]
+  })
+  $('bandTable').innerHTML=table(['Policy · µs','Visible pixels','Exact','At target','Fallback','Uncovered','Deficit','Target deficit',
+    'Within two · coarse','Fine only','Request LOD','Target LOD','Resolved LOD','Relaxation'],bandRows)
+}
+function shot(v){
+  frame=+v
+  $('shots').innerHTML=unique(images.map(i=>i.frame)).map(f=>tab(f,images.find(i=>i.frame===f).title+' · '+f,frame,'shot')).join('')
+  picture()
+}
+function pathOptions(side,wanted){
+  const options=images.filter(i=>i.frame===frame&&i.id===$(side+'Shader').value).map(i=>i.key)
+  const selected=options.includes(wanted)?wanted:side==='left'?'Legacy-600':'MotionAdaptive-600'
+  $(side).innerHTML=options.map(k=>'<option value="'+k+'">'+title(k)+'</option>').join('')
+  $(side).value=selected
+}
+function picture(){
+  const mode=$('mode').value
+  $('legend').hidden=mode!=='heat'
+  for(const [side,key] of [['left','A'],['right','B']]){
+    pathOptions(side,$(side).value)
+    const image=images.find(i=>i.frame===frame&&i.id===$(side+'Shader').value&&i.key===$(side).value)
+    const text=`${image.id} · ${title(image.key)}`
+    $('img'+key).src=image[mode]
+    $('img'+key).alt=`${text} · ${image.title} · ${mode}`
+    $('open'+key).href=image[mode]
+    $('open'+key).textContent=text+' ↗'
+  }
+  const adjacent=changes.filter(i=>i.frame===frame&&['left','right'].some(side=>i.id===$(side+'Shader').value&&i.key===$(side).value))
+  $('changeNote').hidden=!adjacent.length
+  $('changeTable').innerHTML=adjacent.length?table(['Policy · µs','Frames','Visible both','Entered','Exited','State change','Hole transitions','|Δ LOD|','|Δ deficit|'],
+    adjacent.map(r=>[label(r),r.previous+'–'+r.frame,num(r.both_visible,0),num(r.entered,0),num(r.exited,0),pct(r.state_change),pct(r.coverage_change),
+      num(r.mean_abs_resolved_delta,4),num(r.mean_abs_deficit_delta,4)])):''
+  $('caption').textContent=`Frame ${frame} · Drag to compare`
+}
+$('swipe').oninput=()=>{
+  $('divider').style.left=$('swipe').value+'%'
+  $('imgA').style.clipPath='inset(0 '+(100-$('swipe').value)+'% 0 0)'
+}
+$('compare').onclick=()=>{
+  $('leftShader').value='P7a'
+  $('rightShader').value='P14b'
+  const common=images.some(i=>i.frame===frame&&i.id==='P7a'&&i.key===$('right').value)?$('right').value:'MotionAdaptive-600'
+  for(const s of ['left','right'])pathOptions(s,common)
+  picture()
+}
+$('swap').onclick=()=>{
+  const a=$('left').value,b=$('right').value,temp=$('leftShader').value
+  $('leftShader').value=$('rightShader').value
+  $('rightShader').value=temp
+  pathOptions('left',b)
+  pathOptions('right',a)
+  picture()
+}
+$('threshold').onchange=$('group').onchange=$('shader').onchange=draw
+$('leftShader').innerHTML=$('rightShader').innerHTML=opts(shaders)
+$('left').innerHTML=$('right').innerHTML=keys.map(k=>'<option value="'+k+'">'+title(k)+'</option>').join('')
+$('left').value='Legacy-600'
+$('right').value='MotionAdaptive-600'
+for(const k of ['mode','leftShader','rightShader','left','right'])$(k).onchange=picture
+draw()
+shot(frame)
+</script></body></html>

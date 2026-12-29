@@ -119,7 +119,7 @@ float4 PSMain(VSOutput input) : SV_Target {
     float ao = emissiveAo.a;
 
     int diag=int(cine[3].x);
-    if(geoIsolated && w6View==23 && worldPos.w<=1.5) return float4(0,0,0,1);
+    if(w6Enabled==2 && w6View>=23 && w6View<=28 && worldPos.w<=1.5) return float4(0,0,0,1);
     if(geoIsolated && worldPos.w<.5) return w6Diagnostic(float3(.07,.08,.094));
     // A diagnostic cut has no physical material. Keep it independent of the
     // cascaded shadow map, including the occluders removed from the camera.
@@ -147,8 +147,11 @@ float4 PSMain(VSOutput input) : SV_Target {
         terrain=worldPos.w>1.5;
         if(terrain) {
             bool missing;
-            float level;
-            W6Material m=w6Resolve(worldPos.xyz,missing,level);
+            float level,rho;
+            float request=w6ScreenLevel(worldPos.xyz,int2(input.position.xy),ld_worldPosTexIdx,rho);
+            W6Material m=w6ResolveLevel(worldPos.xyz,request,missing,level);
+            [branch] if(w6Enabled==2 && w6View>=24 && w6View<=28)
+                return w6FootprintDebug(worldPos.xyz,request,level,rho,m.slot!=~0u,missing);
             normalRough=Textures[ld_normalTexIdx].Load(int3(input.position.xy,0));
             float3 geometric=normalize(2*normalRough.rgb-1);
             [branch] if(w6Enabled==2) {

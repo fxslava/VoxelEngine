@@ -92,8 +92,8 @@ bool w6Filter(float3 world,uint lod,out W6Material result) {
     return true;
 }
 
-W6Material w6Resolve(float3 world,out bool missing,out float level) {
-    level=w6Level(world);
+W6Material w6ResolveLevel(float3 world,float request,out bool missing,out float level) {
+    level=request;
     uint lod=uint(level);
     W6Material a,b;
     bool valid=w6Filter(world,lod,a);
@@ -102,7 +102,7 @@ W6Material w6Resolve(float3 world,out bool missing,out float level) {
     if(valid && f==0) return a;
     // A partial filter footprint never publishes a mixture of holes and
     // resident taps. Keep a complete neighbor level during turnover.
-    [loop] for(uint coarse=lod+1;coarse<=7;coarse++) {
+    [loop] for(uint coarse=lod+1;coarse<=w6MaxLevel();coarse++) {
         if(w6Filter(world,coarse,b)) {
             if(!valid) { level=float(coarse); return b; }
             f=smoothstep(0,1,f);
@@ -129,6 +129,11 @@ W6Material w6Resolve(float3 world,out bool missing,out float level) {
     return a;
 }
 
+// Secondary rays and vegetation lack screen-space G-buffer footprints.
+W6Material w6Resolve(float3 world,out bool missing,out float level) {
+    return w6ResolveLevel(world,w6Level(world),missing,level);
+}
+
 #ifndef W6_RESOLVE_ONLY
 // The existing post pass applies an ACES approximation and gamma 2.2.
 // Undo its rational curve so a channel can be inspected without exposure.
@@ -137,6 +142,43 @@ float4 w6Diagnostic(float3 linearValue) {
     float3 a=2.51-2.43*v, b=.03-.59*v;
     return float4((sqrt(b*b+.56*a*v)-b)/(2*a),1);
 }
+// Diagnose every requested owner, including support pages at adjacent LOD.
+// 0 = directory miss, 1 = chunk present but page absent, 2 = complete.
+uint w6Indirection(float3 world,float request) {
+    uint state=2;
+    [loop] for(uint lod=uint(request);lod<=uint(ceil(request));++lod) {
+        int3 q=int3(floor((world-w6Grid.xyz)/(w6Grid.w*float(1u<<lod))));
+        int3 lo=q>>2,hi=(q+1)>>2;
+        [loop] for(int z=lo.z;z<=hi.z;++z)
+        [loop] for(int y=lo.y;y<=hi.y;++y)
+        [loop] for(int x=lo.x;x<=hi.x;++x) {
+            int3 key=int3(x,y,z);
+            if(!w6ChunkResident(key,lod)) return 0;
+            if(w6Slot(key,lod)==~0u) state=1;
+        }
+    }
+    return state;
+}
+
+// 24/25 R decodes as 12R-5 signed LOD. View 26 encodes resolved/requested
+// texels per pixel as 2^(16*channel-8) in R/G. Blue marks a valid resolve.
+float4 w6FootprintDebug(float3 world,float request,float level,float rho,bool resident,bool missing) {
+    float3 encoded;
+    if(w6View==24 || w6View==25) {
+        if(w6View==25 && !resident) return float4(0,0,0,1);
+        float r=((w6View==24?request:level)-geoFootprint.z+5.)/12.;
+        encoded=float3(r,1-abs(2*r-1),1-r);
+    } else if(w6View==26) {
+        float v=log2(max(rho/w6Grid.w,1e-10))+8;
+        encoded=float3(resident?(v-level)/16.:0,(v-request)/16.,resident?1:0);
+    } else {
+        uint state=resident?(missing?1u:2u):0u;
+        [branch] if(w6View==27) state=w6Indirection(world,request);
+        encoded=state==0?float3(1,0,0):state==1?float3(1,.65,0):float3(0,1,0);
+    }
+    return w6Diagnostic(pow(saturate(encoded),2.2));
+}
+
 float4 w6Debug(W6Material m,float3 normal,float3 world,bool missing,float level) {
     if(w6View==13) return w6Diagnostic(missing?float3(1,.018,.002):float3(.025,.36,.19));
     if(m.slot==~0u) return w6Diagnostic(float3(.45,.01,.16));
@@ -157,7 +199,7 @@ float4 w6Debug(W6Material m,float3 normal,float3 world,bool missing,float level)
         return w6Diagnostic(.06+.7*w6Bytes(w6Hash(brick,lod)).rgb);
     }
     if(w6View==14) return w6Diagnostic(normal*.5+.5);
-    level*=3./7.;
+    level*=3./float(w6MaxLevel());
     float3 ramp=level<1 ? lerp(float3(.03,.24,.8),float3(.02,.7,.36),level) :
                 level<2 ? lerp(float3(.02,.7,.36),float3(1,.62,.06),level-1) :
                           lerp(float3(1,.62,.06),float3(.75,.08,.04),level-2);

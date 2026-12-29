@@ -183,6 +183,22 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         LOG_INFO("[ModelSelection] {} picked {}",index,scene.displayName(parent->entity));
         return ++index==commands->list.size();
     }
+    if (op=="isolation") {
+        auto box=core::fields::overlay().box;
+        box.enabled=action.value("enabled",true);
+        box.inverted=action.value("inverted",box.inverted);
+        if(box.enabled) {
+            box.bounds.lo=action.value("min",box.bounds.lo);
+            box.bounds.hi=action.value("max",box.bounds.hi);
+            for(int i=0;i<3;++i) {
+                const auto size=box.bounds.hi[i]-box.bounds.lo[i];
+                if(!std::isfinite(size) || size<=0) throw std::invalid_argument("Invalid isolation bounds");
+            }
+        }
+        core::fields::overlay().box=box;
+        LOG_INFO("[IsolationScript] frame {} {}",frame,action.dump());
+        return ++index==commands->list.size();
+    }
     if (op=="fieldView" || op=="fieldDab" || op=="fieldUndo" || op=="fieldRedo") {
         namespace vf=core::fields;
         auto& db=vf::library();

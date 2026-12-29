@@ -58,10 +58,11 @@ cbuffer GrassColormap : register(b3) {
 // Expand the accepted region for conservative patch visibility. Use zero
 // margin for actual root tests so an edit never invalidates blade caches.
 bool keepGrass(float3 p,float margin) {
-    if(sectionSign!=0 && (p[sectionAxis]-sectionPlane)*sectionSign < -margin) return false;
-    if(boxLo.w==0) return true;
-    if(boxLo.w>0) return all(p>=boxLo.xyz-margin) && all(p<=boxHi.xyz+margin);
-    return any(p<boxLo.xyz+margin) || any(p>boxHi.xyz-margin);
+    float coordinate = sectionAxis==0 ? p.x : (sectionAxis==1 ? p.y : p.z);
+    bool retained = (coordinate-sectionPlane)*sectionSign >= -margin;
+    if(boxLo.w>0) retained = retained && all(p>=boxLo.xyz-margin) && all(p<=boxHi.xyz+margin);
+    if(boxLo.w<0) retained = retained && (any(p<boxLo.xyz+margin) || any(p>boxHi.xyz-margin));
+    return retained;
 }
 ByteAddressBuffer colorData : register(t11);
 ByteAddressBuffer terrainPool : register(t9);

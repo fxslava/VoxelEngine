@@ -73,7 +73,7 @@ static const float4 geoWaves[20]={
 };
 float geoWavesAt(float3 q,uint octaves) {
     float h=0.,norm=0.;
-#if !defined(GEO_UNPRUNED) && !defined(GEO_LOOP_WAVES)
+#if (!defined(GEO_UNPRUNED) || defined(GEO_MATCH_LOOPS)) && !defined(GEO_LOOP_WAVES)
     [unroll(20)]
 #else
     [loop]
@@ -251,7 +251,7 @@ GeoSite geoNearest(float3 q,uint stream,out int3 owner) {
     hit.d=0.;
     owner=base;
     [loop] for(int z=-1;z<=1;++z)
-#if !defined(GEO_UNPRUNED) && !defined(GEO_LOOP_NEAREST)
+#if (!defined(GEO_UNPRUNED) || defined(GEO_MATCH_LOOPS)) && !defined(GEO_LOOP_NEAREST)
     [unroll]
 #else
     [loop]

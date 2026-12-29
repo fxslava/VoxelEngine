@@ -12,6 +12,7 @@
 #include "editor/sceneEdits.h"
 #ifdef VOXEL_DX12_ONLY
 #include "dxcompute/terrainSampler.h"
+#include "editor/input/sectionReplay.h"
 #include "rhi/dxHelper.h"
 #endif
 
@@ -155,6 +156,9 @@ namespace editor {
         // A replay must not inherit or rewrite a user's floating panel positions.
         if (runOptions.exerciseSculpt || runOptions.exerciseShortcuts || runOptions.exerciseCamera || runOptions.exerciseSplines) ImGui::GetIO().IniFilename=nullptr;
 
+#ifdef VOXEL_DX12_ONLY
+        if (sectionReplay().enabled()) ImGui::GetIO().IniFilename=nullptr;
+#endif
         mainWindow.setRenderer(&renderer);
 
         context.device = renderer.getDevice();
@@ -1884,6 +1888,9 @@ namespace editor {
                                          clay && runOptions.clayCut && frameCount>=press-2 && frameCount<release);
                     LOG_INFO("[SculptInput] {} mouse {:.2f} {:.2f} left {}",frameCount,point.x,point.y,down);
                 }
+#ifdef VOXEL_DX12_ONLY
+                if (sectionReplay().enabled()) sectionReplay().input(frameCount,renderer,editorUI.viewportControls());
+#endif
                 PROFILE_CPU_LANE(core::ProfileLane::Render, "Renderer::beginFrame");
                 renderer.beginFrame();
             }
@@ -1988,6 +1995,9 @@ namespace editor {
 #endif
 
                 updateCamera(frameCount);
+#ifdef VOXEL_DX12_ONLY
+                if (sectionReplay().enabled()) sectionReplay().sample(frameCount,editorUI.viewportControls(),camera);
+#endif
                 routeInput();
             }
 #ifdef ENGINE_EDITOR
@@ -2169,7 +2179,11 @@ namespace editor {
 #endif
             const uint64_t frame = frameCount + 1;
             if (!runOptions.captureDir.empty() &&
-                (terrainScript.consumeCapture() || (!runOptions.strokeReplay.empty() && (frame==runOptions.sculptStart-16 || frame==runOptions.sculptStart || frame==runOptions.sculptStart+32 ||
+                (terrainScript.consumeCapture() ||
+#ifdef VOXEL_DX12_ONLY
+                 (sectionReplay().enabled() && (frame == 24 || frame == 67 || frame == 94 || frame == 109 || frame == 116)) ||
+#endif
+                 (!runOptions.strokeReplay.empty() && (frame==runOptions.sculptStart-16 || frame==runOptions.sculptStart || frame==runOptions.sculptStart+32 ||
                   frame==runOptions.sculptStart+55 || frame==runOptions.sculptStart+153 || frame==runOptions.sculptStart+198)) ||
                  (runOptions.exerciseSplines && (frame == 60 || frame == 96)) ||
                  frame == 45 || ((runOptions.exerciseSculpt || runOptions.exerciseShortcuts) && frame == 60) || frame == 85 || frame == 125 || frame == 210 ||

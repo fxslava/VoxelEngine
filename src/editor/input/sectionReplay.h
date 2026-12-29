@@ -1,0 +1,28 @@
+#pragma once
+#ifdef VOXEL_DX12_ONLY
+#include <imgui.h>
+#include <cstdint>
+#include <fstream>
+
+namespace editor {
+class EditorRenderer;
+class ViewportPanel;
+class EditorCamera;
+
+// Opt-in, editor-local ImGui replay. Locate widgets from the preceding
+// frame so the route works across DPI settings and window sizes.
+class SectionReplay {
+public:
+    bool enabled() const { return trace.is_open(); }
+    void start();
+    void input(uint64_t,EditorRenderer&,ViewportPanel&);
+    void sample(uint64_t,const ViewportPanel&,const EditorCamera&);
+    enum Widget { Toggle, Paint, Sphere, Recenter, Count };
+    void widget(Widget);
+private:
+    std::ofstream trace;
+    ImVec2 targets[Count]{};
+};
+SectionReplay& sectionReplay();
+}
+#endif

@@ -320,6 +320,7 @@ namespace editor {
         ctx.currentBackBuffer = &sceneTarget;
         ctx.currentRtv        = sceneTarget.getRtv().cpuHandle;
         ctx.grid              = gridSettings;
+        ctx.grass             = grassSettings;
         ctx.cursor            = cursorBox;
         ctx.debugBoxes        = debugBoxes;
         ctx.worldPosProbe     = worldPosProbe;

@@ -7,6 +7,7 @@
 #include "rhi/memory/dynamicBufferManager.h"
 #include "rhi/resources/gpuResource.h"
 #include "core/renderContracts.h"
+#include "core/grassSettings.h"
 
 namespace core {
     class MaterialLibrary;
@@ -42,6 +43,7 @@ namespace renderer {
         D3D12_CPU_DESCRIPTOR_HANDLE currentRtv{ 0 };
 
         GridSettings grid;
+        GrassSettings grass;
 
         CursorBoxSettings cursor;
 

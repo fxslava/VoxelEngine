@@ -30,6 +30,14 @@ def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots
             env['ISOLITH_GRASS_TRACE']=str(out/'grass.csv')
     if os.getenv('ISOLITH_GRASS_PIPELINE')=='1':
         env.update(ISOLITH_VG_TIMELINE=str(out/'timeline.csv'),ISOLITH_PIPELINE_STATS='1')
+    for key in ('VIEW','MIB','LOD','GAIN','SEED'):
+        name='ISOLITH_MATERIAL_'+key
+        if os.getenv(name):
+            env[name]=os.environ[name]
+    if os.getenv('ISOLITH_MATERIAL_DUMP')=='1':
+        env['ISOLITH_MATERIAL_DUMP']=str(out/'material.bin')
+    if trace:
+        env['ISOLITH_MATERIAL_TRACE']=str(out/'materials.csv')
     if capacity:
         env['ISOLITH_MASK_CAPACITY']=str(capacity)
     if trace:

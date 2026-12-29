@@ -3,6 +3,7 @@
 #include "assets/materialLibrary.h"
 #include "core/iRenderer.h"
 #include "core/renderContracts.h"
+#include "core/grassSettings.h"
 #include "editor/editorAssetSource.h"
 #include "editor/thumbnailCache.h"
 #include "rhi/device/d3d12CommandList.h"
@@ -88,6 +89,7 @@ namespace editor {
             projMatrix = projection;
         }
 
+        void setGrassSettings(const renderer::GrassSettings& value) { grassSettings = value; }
         void setGridSettings(const renderer::GridSettings& settings) { gridSettings = settings; }
         void setCursorBox(const renderer::CursorBoxSettings& settings) { cursorBox = settings; }
         void setDebugBoxes(renderer::DebugBoxSettings settings) { debugBoxes = std::move(settings); }
@@ -154,6 +156,7 @@ namespace editor {
         Microsoft::WRL::ComPtr<ID3D12PipelineState> thumbnailPso;
 
         renderer::GridSettings gridSettings;
+        renderer::GrassSettings grassSettings;
         renderer::CursorBoxSettings cursorBox;
         renderer::DebugBoxSettings debugBoxes;
         renderer::WorldPosProbeRequest worldPosProbe;

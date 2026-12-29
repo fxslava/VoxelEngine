@@ -9,6 +9,7 @@
 #include "editor/input/cinematicPresets.h"
 #include "editor/sceneEdits.h"
 #include "core/logger.h"
+#include "material/contract.h"
 #include "core/debugVariable.h"
 extern core::DebugVariable g_taaEnabled;
 #include <fstream>
@@ -179,6 +180,14 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         if (!parent || scene.displayName(parent->entity)!=action.at("name").get<std::string>())
             throw std::runtime_error("Wrong selected layer");
         LOG_INFO("[ModelSelection] {} picked {}",index,scene.displayName(parent->entity));
+        return ++index==commands->list.size();
+    }
+    if (op=="materialGain") {
+        const float gain=action.at("gain").get<float>();
+        if (!(gain>=0.f && gain<=3.f) || !wave6::settings.enabled)
+            throw std::invalid_argument("Expected enabled material and gain in [0,3]");
+        wave6::settings.gain=gain;
+        LOG_INFO("[TerrainScript] {} materialGain ok=true frame {} gain {}",index,frame,gain);
         return ++index==commands->list.size();
     }
     if (op=="lighting") {

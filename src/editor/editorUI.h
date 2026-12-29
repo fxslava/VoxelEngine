@@ -1,6 +1,7 @@
 #pragma once
 #include "core/engineContext.h"
 #include "core/renderContracts.h"
+#include "core/grassSettings.h"
 #include "scene/sceneComponents.h"
 #include "editor/input/editorShortcuts.h"
 #include "editor/panels/assetBrowser.h"
@@ -139,6 +140,7 @@ namespace editor {
         ViewportPanel&  viewportControls() { return viewportPanel; }
         SceneHierarchy& hierarchy() { return sceneHierarchy; }
 
+        const renderer::GrassSettings& grassSettings() const { return grass; }
         const renderer::GridSettings& gridSettings() const { return grid; }
 
         bool consumeViewportResize(uint32_t& outWidth, uint32_t& outHeight) {
@@ -270,6 +272,7 @@ namespace editor {
         EditorAction menuHistory = EditorAction::None;
 
         renderer::GridSettings grid;
+        renderer::GrassSettings grass;
 
         ImTextureID sceneTexture = 0;
 

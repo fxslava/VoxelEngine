@@ -1582,6 +1582,7 @@ namespace editor {
                            : "A geometry trace replay owns the camera. Close the trace in the "
                              "viewport's Trace menu to fly manually again.");
 
+        renderer.setGrassSettings(editorUI.grassSettings());
         if (headlessDriven || replayDriven) {
             if (replayDriven) contact.suspendReplay();
             else constrain(true);

@@ -11,6 +11,7 @@ namespace renderer {
 
         Microsoft::WRL::ComPtr<ID3D12PipelineState> classicWireframePSO;
         Microsoft::WRL::ComPtr<ID3D12PipelineState> bindlessWireframePSO;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> clearOwnerDepth;
 
         ID3D12RootSignature* rootSignature = nullptr;
 

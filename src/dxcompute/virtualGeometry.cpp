@@ -992,11 +992,26 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
     packet.traceSelected = static_cast<unsigned>(visible_.size());
     static const bool filter = core::renderingOption("ISOLITH_CULL", device_->integratedProfile(), 7) != 0;
     const bool collect = packet.clipCamera || traceMasks || filter;
+    // Trace the actual source partition. A root can already be LOD0, so a
+    // fixed LOD threshold would incorrectly label many Vista draws as detail.
+    static const bool traceOwners=core::graphicsOption("ISOLITH_GEO_OWNERS",0,0,1)!=0;
+    std::unordered_set<Key> vista,native;
+    if(traceOwners) for(const auto& root:roots_) {
+        native.insert(root.key);
+        for(Key k=root.key;vista.insert(k).second && pageKeyLod(k)+1<SVO_MAX_LODS;)
+            k=parentKeyOf(k);
+    }
     unsigned i = 0;
     for (auto* pages : {&batch_, &survivors_}) {
         for (auto& p : *pages) {
-            if (packet.ranges.empty() || packet.ranges.back().lod != p.lod)
-                packet.ranges.push_back({p.lod,i,0});
+            unsigned owner=0;
+            if(traceOwners) {
+                const auto k=makePageKey(p.x,p.y,p.z,p.lod);
+                owner=native.count(k)?1u:vista.count(k)?9u:2u;
+            }
+            if (packet.ranges.empty() || packet.ranges.back().lod != p.lod ||
+                packet.ranges.back().traceOwner != owner)
+                packet.ranges.push_back({p.lod,i,0,owner});
             ++packet.ranges.back().count;
             if (collect) packet.gridCenters.emplace_back(
                 p.x*32.f+16.f,p.y*32.f+16.f,p.z*32.f+16.f);

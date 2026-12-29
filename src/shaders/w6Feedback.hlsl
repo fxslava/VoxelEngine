@@ -9,6 +9,23 @@ static const uint coverageOffset=2*keyCount+2;
 #else
 static const uint coverageOffset=keyCount+2;
 #endif
+#ifdef ISOLITH_GEO_OWNERS
+// One bucket reference per compact key, two hash buckets per key. A
+// duplicate can arrive before the first claimant has allocated its index.
+static const uint bucketOffset=coverageOffset+3;
+static const uint maskOffset=bucketOffset+keyCount;
+static const uint pixelOffset=maskOffset+2*keyCount;
+uint ownership(float marker) { return uint(round((marker-2.f)*512.f))&15u; }
+#endif
+
+[numthreads(8,8,1)]
+void ClearOwnerDepth(uint3 tid:SV_DispatchThreadID) {
+    if(tid.x>=vbIdx || tid.y>=chunkId) return;
+    uint address=2*(tid.y*vbIdx+tid.x);
+    RWUintBuffers[materialId][address]=~0u;
+    RWUintBuffers[materialId][address+1]=~0u;
+}
+
 // Compact camera-relative signed feedback. Zero denotes an unused bucket.
 // Only visible terrain pixels submit requests, including trilinear support.
 [numthreads(128,1,1)]
@@ -19,6 +36,9 @@ void Clear(uint tid:SV_DispatchThreadID) {
 #endif
     if(tid<2)RWUintBuffers[materialId][tid]=0;
     if(tid<3)RWUintBuffers[materialId][coverageOffset+tid]=0;
+#ifdef ISOLITH_GEO_OWNERS
+    RWUintBuffers[materialId][maskOffset+tid]=0;
+#endif
 }
 #ifdef W6_COALESCE
 groupshared uint tileTags[128];
@@ -26,7 +46,7 @@ groupshared uint tileTags[128];
 groupshared uint tileXZ[128];
 #endif
 #endif
-void requestBrick(int3 key,uint lod,int3 origin) {
+void requestBrick(int3 key,uint lod,int3 origin,uint owner) {
 #if W6_WIDE_KEYS
     int3 r=key-origin;
     if(any(r<-32768)||any(r>32767)) {
@@ -81,11 +101,18 @@ void requestBrick(int3 key,uint lod,int3 origin) {
         bucket+=2*keyCount;
 #endif
         InterlockedCompareExchange(RWUintBuffers[chunkId][bucket],0,id,old);
+#ifdef ISOLITH_GEO_OWNERS
+        uint hashSlot=bucket&(2*keyCount-1);
+        if(!old || old==id) InterlockedOr(RWUintBuffers[materialId][maskOffset+hashSlot],owner);
+#endif
         if(old==id)return;
         if(!old) {
             uint index;
             InterlockedAdd(RWUintBuffers[materialId][0],1,index);
             if(index<keyCount) {
+#ifdef ISOLITH_GEO_OWNERS
+                RWUintBuffers[materialId][bucketOffset+index]=hashSlot;
+#endif
 #if W6_WIDE_KEYS
                 RWUintBuffers[materialId][2+index*2]=xz;
                 RWUintBuffers[materialId][3+index*2]=yl;
@@ -116,6 +143,10 @@ void Gather(uint3 tid:SV_DispatchThreadID,uint lane:SV_GroupIndex) {
     if(p.w<=1.5)return;
     float rho;
     float level=w6ScreenLevel(p.xyz,int2(tid.xy),vbIdx,rho);
+    uint owner=0;
+#ifdef ISOLITH_GEO_OWNERS
+    owner=ownership(p.w);
+#endif
     for(uint lod=uint(level);lod<=uint(ceil(level));++lod){
         float pitch=w6Grid.w*float(1u<<lod);
         int3 origin=int3(floor((cameraPos.xyz-w6Grid.xyz)/(pitch*4)));
@@ -123,7 +154,7 @@ void Gather(uint3 tid:SV_DispatchThreadID,uint lane:SV_GroupIndex) {
         int3 lo=q>>2, hi=(q+1)>>2;
         for(int z=lo.z;z<=hi.z;++z)
         for(int y=lo.y;y<=hi.y;++y)
-        for(int x=lo.x;x<=hi.x;++x)requestBrick(int3(x,y,z),lod,origin);
+        for(int x=lo.x;x<=hi.x;++x)requestBrick(int3(x,y,z),lod,origin,owner);
     }
 }
 
@@ -146,7 +177,23 @@ bool completeLevel(float3 world,uint lod) {
 void Inspect(uint3 tid:SV_DispatchThreadID) {
     if(tid.x>=(extraData&65535)||tid.y>=(extraData>>16))return;
     float4 p=Textures[vbIdx][tid.xy];
+#ifdef ISOLITH_GEO_OWNERS
+    uint pixel=tid.y*(extraData&65535)+tid.x;
+#ifdef ISOLITH_GEO_DEPTH
+    uint address=pixelOffset+2*pixel;
+#else
+    uint address=pixelOffset+pixel;
+#endif
+    if(p.w<=1.5) {
+        RWUintBuffers[materialId][address]=0;
+#ifdef ISOLITH_GEO_DEPTH
+        RWUintBuffers[materialId][address+1]=~0u;
+#endif
+        return;
+    }
+#else
     if(p.w<=1.5)return;
+#endif
     float rho;
     float level=w6ScreenLevel(p.xyz,int2(tid.xy),vbIdx,rho);
     uint lod=uint(level);
@@ -154,6 +201,17 @@ void Inspect(uint3 tid:SV_DispatchThreadID) {
     bool exact=covered;
     if(covered && frac(level)>0) exact=completeLevel(p.xyz,lod+1);
     [loop] for(uint i=lod+1;!covered && i<=w6MaxLevel();++i)covered=completeLevel(p.xyz,i);
+#ifdef ISOLITH_GEO_OWNERS
+    uint tag=ownership(p.w)|((uint(round((p.w-2.f)*16.f))-1u)<<4)
+        |((exact?1u:covered?2u:3u)<<8);
+#ifdef ISOLITH_GEO_DEPTH
+    uint aDepth=RWUintBuffers[chunkId][2*pixel],bDepth=RWUintBuffers[chunkId][2*pixel+1];
+    if(max(aDepth,bDepth)!=~0u)
+        tag|=(1+min(max(aDepth,bDepth)-min(aDepth,bDepth),0x3ffffeu))<<10;
+    RWUintBuffers[materialId][address+1]=min(aDepth,bDepth);
+#endif
+    RWUintBuffers[materialId][address]=tag;
+#endif
     uint a=WaveActiveCountBits(exact);
     uint b=WaveActiveCountBits(covered && !exact);
     uint c=WaveActiveCountBits(!covered);

@@ -1,5 +1,6 @@
 ﻿#include "renderer/passes/geometryPass.h"
 #include "renderer/vertex.h"
+#include "renderer/terrainDiagnostics.h"
 #include "assets/materialLibrary.h"
 #include "core/pageIdFeedback.h"
 #include "core/renderContracts.h"
@@ -13,6 +14,9 @@ extern core::DebugVariable g_taaEnabled;
 namespace renderer {
     void GeometryPass::initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
         rootSignature = globalRS;
+        if(traceTerrainDepth())
+            clearOwnerDepth=pManager->getComputePSO("TraceOwnerDepthClear",
+                {core::getAssetFullPath(L"shaders/w6Feedback.hlsl"),L"ClearOwnerDepth",L"cs_6_2",{}});
 
         std::wstring shaderPath = core::getAssetFullPath(L"shaders/pbr.hlsl");
 
@@ -84,6 +88,7 @@ namespace renderer {
             rgResourceHandle velocity;
             rgResourceHandle depth;
             rgResourceHandle tessellatedVerts;
+            rgResourceHandle ownerDepth;
         };
 
         graph.addPass<GeomData>("Geometry_Pass",
@@ -115,6 +120,11 @@ namespace renderer {
 
                 data.tessellatedVerts = builder.getBuffer("TessellatedCube");
                 builder.readCompute(data.tessellatedVerts);
+                if(clearOwnerDepth) {
+                    data.ownerDepth=builder.createBuffer("TraceOwnerDepth",
+                        bufferDesc::structured(2*ctx.renderWidth*ctx.renderHeight,4,true));
+                    builder.writeCompute(data.ownerDepth);
+                }
             },
             [this, ctx](const GeomData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
                 cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(rootSignature);
@@ -125,6 +135,14 @@ namespace renderer {
                 cmdList.getGraphicsCommandList()->RSSetScissorRects(1, &renderRect);
 
                 cmdList.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
+                if(clearOwnerDepth) {
+                    cmdList.setComputeRootSignature(rootSignature);
+                    cmdList.bindComputeBindlessHeaps(ctx.device->getRegistry()->getHeap());
+                    cmdList.setPipelineState(clearOwnerDepth.Get());
+                    cmdList.pushComputeConstants(PushConstants{ctx.renderWidth,ctx.renderHeight,
+                        rgCtx.getUavIndex(data.ownerDepth),0});
+                    cmdList.dispatch((ctx.renderWidth+7)/8,(ctx.renderHeight+7)/8,1);
+                }
 
                 cmdList.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
@@ -151,7 +169,7 @@ namespace renderer {
 
                 DirectX::XMFLOAT2 jitter = { 0.0f, 0.0f };
                 if (g_taaEnabled.asBool()) {
-                    jitter = core::getJitter(ctx.absoluteFrameCount, ctx.renderWidth, ctx.renderHeight);
+                    jitter = terrainJitter(ctx.absoluteFrameCount, ctx.renderWidth, ctx.renderHeight);
                 }
 
                 DirectX::XMMATRIX jitteredProj = ctx.projMatrix;

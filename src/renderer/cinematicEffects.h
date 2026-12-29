@@ -1,5 +1,6 @@
 #pragma once
 #include "core/debugVariable.h"
+#include "renderer/terrainDiagnostics.h"
 #include "core/lightingSettings.h"
 #include "renderer/passes/iRenderPass.h"
 #include <array>
@@ -81,7 +82,7 @@ public:
         const auto& s = gLightingSettings.cine;
         Constants c{};
         bool taa = g_taaEnabled.asBool();
-        const auto jitter = taa ? core::getJitter(ctx.absoluteFrameCount,ctx.renderWidth,ctx.renderHeight)
+        const auto jitter = taa ? terrainJitter(ctx.absoluteFrameCount,ctx.renderWidth,ctx.renderHeight)
                                 : DirectX::XMFLOAT2{0,0};
         DirectX::XMStoreFloat4x4(&c.worldToView,ctx.viewMatrix);
         c.projection = {DirectX::XMVectorGetX(ctx.projMatrix.r[0]),

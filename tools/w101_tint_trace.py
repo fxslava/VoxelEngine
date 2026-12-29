@@ -13,7 +13,7 @@ from w10_trace import DEFAULT_BLADES, layout, load
 
 def audit(rows, blades):
     layout(blades)
-    fields = ('complete_roots', 'partial_roots', 'rejected_or_absent_roots',
+    fields = ('refined_roots', 'colormap_only_roots', 'scene_fallback_roots',
               'refresh_patches', 'ready_patch_hits', 'pending_patch_hits')
     totals = dict.fromkeys(fields, 0)
     totals['drawn_patches'] = totals['frames_with_refresh'] = 0
@@ -38,8 +38,10 @@ def audit(rows, blades):
             totals['last_geometry_frame'] = frame
         if sampled:
             totals['last_sample_frame'] = frame
-    if not totals['complete_roots'] + totals['partial_roots']:
+    if not totals['refined_roots'] + totals['colormap_only_roots']:
         raise ValueError('No valid unlit terrain roots sampled')
+    for key in ('offscreenColor','offscreenFallback','blending','refineMiss'):
+        totals[key]=sum(row.get(key,0) for row in rows)
     return totals
 
 

@@ -148,7 +148,7 @@ def summarize(rows, mode, blades=DEFAULT_BLADES):
     if any(r['s30'] for r in rows) or 'indexed' in rows[0]:
         workload['instance_store_bytes'] = describe(r.get('instanceBytes',r['s30']*48) for r in rows)
     workload['reference_store_bytes'] = describe(sum(r[f'draw{i}'] for i in range(3))*4 for r in rows)
-    workload['readback_bytes_per_frame'] = chunks*16+128+4*(rows[0].get('rootBins',0)+int('missingRoots' in rows[0]))+(60 if patch['indexed'] else 48)
+    workload['readback_bytes_per_frame'] = chunks*16+128+16*int('offscreenColor' in rows[0])+(60 if patch['indexed'] else 48)
     workload['visible_patches'] = describe(r['s22']+r['s23'] for r in rows)
     workload['rendered_patches'] = describe(sum(r[f'draw{i}'] for i in range(3)) for r in rows)
     if all(f'resident{i}' in rows[0] and cap > 0 for i,cap in enumerate(patch['slots'])):

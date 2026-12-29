@@ -30,7 +30,10 @@ def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots
             env['ISOLITH_GRASS_TRACE']=str(out/'grass.csv')
     if os.getenv('ISOLITH_GRASS_PIPELINE')=='1':
         env.update(ISOLITH_VG_TIMELINE=str(out/'timeline.csv'),ISOLITH_PIPELINE_STATS='1')
-    for key in ('VIEW','MIB','LOD','GAIN','SEED'):
+    for key in ('ISOLITH_TURN_TEST','ISOLITH_COLORMAP_CAPACITY','ISOLITH_MATERIALS'):
+        if os.getenv(key):
+            env[key]=os.environ[key]
+    for key in ('VIEW','MIB','LOD','GAIN','SEED','FREEZE'):
         name='ISOLITH_MATERIAL_'+key
         if os.getenv(name):
             env[name]=os.environ[name]
@@ -41,6 +44,7 @@ def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots
     if capacity:
         env['ISOLITH_MASK_CAPACITY']=str(capacity)
     if trace:
+        env['ISOLITH_COLORMAP_TRACE']=str(out/'colormap.csv')
         env['ISOLITH_MASK_TRACE']=str(out/'masks.csv')
     cmd=[runtime/'EditorApp.exe','--backend',backend,'--scene',scene,'--no-splash',
          '--profile-dump',out/'profile.csv','--headless-size',1280,720,'--exit-after-frame',frames,

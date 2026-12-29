@@ -47,6 +47,12 @@ cbuffer GrassMaterial : register(b2) {
     uint materialRevision,materialPublication,legacyTint; float grassInfluence;
     float3 grassColor; float grassBrightness;
 };
+cbuffer GrassColormap : register(b3) {
+    float3 colorOrigin; float colorPitch;
+    uint colorBuckets,colorStride; float colorTolerance,materialRefinement;
+    float3 sceneFallback; uint colorPad;
+};
+ByteAddressBuffer colorData : register(t11);
 ByteAddressBuffer terrainPool : register(t9);
 ByteAddressBuffer terrainTable : register(t10);
 struct Chunk { int2 key; uint identity,dirty; uint3 slot; uint reserved; };
@@ -64,7 +70,7 @@ RWStructuredBuffer<uint> feedback : register(u3);
 RWStructuredBuffer<uint> refs : register(u4);
 RWByteAddressBuffer args : register(u5);
 RWStructuredBuffer<uint> hiz : register(u6); // linear clip.w, max pyramid including sky
-RWStructuredBuffer<uint> stats : register(u7); // 32 counters then 2048 root demand bins
+RWStructuredBuffer<uint> stats : register(u7); // 36 diagnostic counters
 // Packed BladeVertex.xy stores half2 vertex offset relative to the blade root,
 // z stores low half Z and high RGB555 + validity for the root's unlit
 // terrain sample. rootXZ stores half2 world horizontal offset of blade

@@ -14,7 +14,7 @@ def case(out, size, pose='eye', variant='strong', shots=False, trace=False, fram
     options.update(MODE=3 if size else 0, LEGACY_TINT=int(variant=='previous'),
                    PROFILE=int(not shots), PIPELINE=int(trace))
     for k in list(os.environ):
-        if k.startswith('ISOLITH_GRASS_') and k[14:] not in ('WAVE_PROBE','INDEXED','FUSED_HIZ'):
+        if k.startswith('ISOLITH_GRASS_') and k.removeprefix('ISOLITH_GRASS_') not in ('WAVE_PROBE','INDEXED','FUSED_HIZ','REFINEMENT'):
             del os.environ[k]
     os.environ.update({'ISOLITH_GRASS_'+k:str(v) for k,v in options.items()}, ISOLITH_EV='0',ISOLITH_VSYNC='0')
     if not run(Path('out/dev/src/editor').resolve(),out,'assets/scenes/Mountain.scene',

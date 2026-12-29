@@ -9,5 +9,6 @@ namespace renderer {
         float grassColor[3] = { .0455f, .1425f, .0265f };
         float brightness = 1.f;
         float grassInfluence = .6f;
+        float materialRefinement = .35f;
     };
 }

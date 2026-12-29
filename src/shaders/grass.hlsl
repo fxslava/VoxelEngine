@@ -15,6 +15,9 @@ float sampleMask(float3 p) {
 float3 rotateGrass(float4 q,float3 v) {
     return v+2*cross(q.xyz,cross(q.xyz,v)+q.w*v);
 }
+#undef MASK_BUFFER
+#undef bucketCount
+#include "colorSample.hlsli"
 #include "grassDistribution.hlsli"
 #include "grassVisibility.hlsli"
 // Use exactly the deferred terrain filter and residency rules. The grass
@@ -32,8 +35,7 @@ float3 rotateGrass(float4 q,float3 v) {
 void ResetGrass(uint3 tid:SV_DispatchThreadID) {
     uint i=tid.x;
     if(i<3*bitWords) bits[i]=0;
-    if(i<32) stats[i]=0;
-    if(i<=2048) stats[32+i]=0;
+    if(i<36) stats[i]=0;
     if(i<3) {
         uint references=bladeCount[i]*(15u-6u*i);
         uint offset=i*(indexedDraw ? 20u : 16u);
@@ -96,7 +98,7 @@ Pixel GrassVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
         // linear grass color. The tint controls never evict cached geometry.
         float3 grassAlbedo=color.rgb*(grassColor/float3(.0455,.1425,.0265));
         float3 encoded=float3((v.z>>uint3(16,21,26))&31u)/31;
-        bool valid=(v.z&0x80000000u)!=0 && w6Grid.w>0;
+        bool valid=(v.z&0x80000000u)!=0;
         float3 terrainAlbedo=lerp(grassAlbedo,encoded*encoded,valid?tintStrength:0);
         float t=pow(saturate(color.a),tintFalloff);
         float3 albedo=lerp(terrainAlbedo,grassAlbedo,t*grassInfluence);

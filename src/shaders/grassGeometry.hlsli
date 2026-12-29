@@ -27,54 +27,65 @@ BladeVertex grassVertex(float4 orientation,uint rootXZ,uint albedo,float3 offset
     return result;
 }
 
-// Only material misses need more demand. Match w6Feedback's camera-relative
-// brick encoding. Hash collisions defer hints until a later publication.
-void requestRootLevel(float3 pos,uint lod) {
-    float pitch=w6Grid.w*float(1u<<lod);
-    int3 origin=int3(floor((eye-w6Grid.xyz)/(pitch*4)));
-    int3 q=int3(floor((pos-w6Grid.xyz)/pitch));
-    int3 lo=q>>2, hi=(q+1)>>2;
-    [loop] for(int z=lo.z;z<=hi.z;++z)
-    [loop] for(int y=lo.y;y<=hi.y;++y)
-    [loop] for(int x=lo.x;x<=hi.x;++x) {
-        int3 key=int3(x,y,z);
-        int3 r=key-origin+int3(512,256,512);
-        if(any(r<0)||any(r>=int3(1024,512,1024))) continue;
-        if(w6Slot(key,lod)!=~0u) continue;
-        uint id=1u+uint(r.x)+(uint(r.y)<<10)+(uint(r.z)<<19)+(lod<<29);
-        uint ignored;
-        InterlockedCompareExchange(stats[32+(w6Hash(key,lod)&2047)],0,id,ignored);
+// Read the same trilinear footprint as deferred lighting. Missing taps
+// simply leave the coarse field in control. No feedback or page admission.
+bool refineRoot(float3 pos,inout float3 rgb) {
+    float level=w6Level(pos);
+    uint lod=uint(level);
+    W6Material fine,coarse;
+    if(!w6Filter(pos,lod,fine)) return false;
+    float f=frac(level);
+    float3 value=fine.color.rgb;
+    if(f>0) {
+        if(!w6Filter(pos,lod+1,coarse)) return false;
+        value=lerp(value,coarse.color.rgb,smoothstep(0,1,f));
     }
+    rgb=lerp(rgb,value,materialRefinement);
+    return true;
 }
-// Shared by every vertex of a blade. The top bit distinguishes valid
-// black from an absent sample. Square-root encoding preserves dark albedos.
-uint bakeGrassRoot(Instance plant,uint rootXZ,inout uint3 samples) {
+
+// The surface field follows the original world lattice even outside the
+// viewport. A projected hit can refine its height after local sculpting.
+uint bakeGrassRoot(Instance plant,uint rootXZ,uint old,inout uint3 samples,
+                   inout bool pending,inout bool blending) {
     float2 xz=f16tof32(uint2(rootXZ,rootXZ>>16)&65535u);
     float3 pos=bladeRoot(plant,xz);
-    if(any(abs(pos-plant.pos)>.65)) {
-        // The current view rejected this root. Never sample the rejection
-        // sentinel (behind the eye); it is not a terrain position.
-        samples.z++;
-        return 0;
+    bool rejected=any(abs(pos-plant.pos)>.65);
+    if(rejected) {
+        float3 n=rotateGrass(plant.quat,float3(0,1,0));
+        pos=plant.pos+float3(xz.x,clamp(-dot(n.xz,xz)/max(n.y,.01),-.38,.38),xz.y);
     }
-    bool missing;
-    float level;
-    W6Material m=w6Resolve(pos,missing,level);
-    [branch] if(missing) {
-        float requested=w6Level(pos);
-        requestRootLevel(pos,uint(requested));
-        if(frac(requested)>0) requestRootLevel(pos,uint(ceil(requested)));
-    }
-    if(m.slot==~0u) {
+    bool missing,attached;
+    float coverage,dy;
+    float3 rgb=colorSample(pos,coverage,dy,missing,attached);
+    pending=pending || missing;
 #ifdef GRASS_TRACE_WRITES
-        InterlockedAdd(stats[32+2048],1);
+    int2 pixel;
+    if(!distributionPixel(pos,pixel)) InterlockedAdd(stats[attached ? 32 : 33],1);
 #endif
-        samples.z++;
-        return 0;
+    if(!attached) rgb=sceneFallback;
+    bool refined=false;
+    [branch] if(materialRefinement>0 && w6Grid.w>0 && !rejected) {
+        refined=refineRoot(pos,rgb);
+        pending=pending || !refined;
+#ifdef GRASS_TRACE_WRITES
+        if(!refined) InterlockedAdd(stats[35],1);
+#endif
     }
-    if(missing) samples.y++;
-    else samples.x++;
-    uint3 code=uint3(sqrt(saturate(m.color.rgb))*31.f+.5f);
+    if(refined) samples.x++;
+    else if(attached) samples.y++;
+    else samples.z++;
+
+    // A cached color moves by at most one gamma-space code per refresh.
+    // It never snaps to a newly published page or an eviction placeholder.
+    int3 target=int3(sqrt(saturate(rgb))*31.f+.5f);
+    if(old&0x80000000u) {
+        int3 current=int3((old>>uint3(16,21,26))&31u);
+        int3 delta=target-current;
+        blending=blending || any(abs(delta)>1);
+        target=current+clamp(delta,-1,1);
+    }
+    uint3 code=uint3(target);
     return 0x80000000u | (code.x<<16) | (code.y<<21) | (code.z<<26);
 }
 
@@ -154,7 +165,7 @@ void Generate(uint3 groupId : SV_GroupID,uint lane : SV_GroupIndex) {
         if(visible) InterlockedAdd(stats[chunk.slot[lane]==0xffffffffu ? 22u : 23u],visible);
     }
     uint index=groupId.x*256u+lane;
-    bool useMaterial=legacyTint==0 && w6Grid.w>0 && displayMode>=3;
+    bool useMaterial=legacyTint==0 && displayMode>=3;
     // Cold geometry covers every candidate, but only visible roots need
     // material. Consume their existing visibility votes, not the mask store.
     uint draw=3;
@@ -173,13 +184,14 @@ void Generate(uint3 groupId : SV_GroupID,uint lane : SV_GroupIndex) {
         if(slot==~0u || (!generate && lod!=draw)) continue;
 
         // A separate stamp per patch/LOD reuses the old float3 tint field.
-        // Invalidate for material edits or movement across 1/16 material
-        // mip intervals. Incomplete footprints retry when the atlas changes.
+        // Retry incomplete footprints after publication. A zero stamp
+        // means the color has not yet converged or has never been sampled.
         uint ready=0,waiting=0;
         uint previous=generate ? 0 : plant.stamps[lod];
         bool bake=(draw==lod);
         [branch] if(bake) {
-            uint band=1+uint(round(w6Level(plant.pos)*16));
+            uint band=1;
+            if(w6Grid.w>0 && materialRefinement>0) band+=uint(round(w6Level(plant.pos)*4));
             ready=((materialRevision<<8)&0x00ffff00u) | band;
             waiting=ready | ((1u+materialPublication%255u)<<24);
             if(previous==ready || previous==waiting) {
@@ -191,19 +203,20 @@ void Generate(uint3 groupId : SV_GroupID,uint lane : SV_GroupIndex) {
         uint perBlade=indexedDraw ? 7u-2u*lod : 15u-6u*lod;
         float widening=clamp(float(bladeCount.x)/float(max(1u,bladeCount[lod])),1.f,6.6f);
         uint3 samples=0;
+        bool pending=false,blending=false;
         [loop] for(uint i=0;i<bladeCount[lod];++i) {
             uint a=address+i*perBlade;
             uint seed=distributionMix(plant.id+i*0x9e3779b9u);
             uint rootXZ=bladeHalf2(bladeFootprint(shift,i,seed));
             uint albedo=0;
-            [branch] if(bake) albedo=bakeGrassRoot(plant,rootXZ,samples);
+            uint old=0;
+            [branch] if(!generate) old=geometry[a].z&0xffff0000u;
+            [branch] if(bake) albedo=bakeGrassRoot(plant,rootXZ,old,samples,pending,blending);
             [branch] if(generate) {
                 emitGrassBlade(plant,a,lod,seed,rootXZ,albedo,widening);
             } else {
-                // A missing page cannot replace good color from this material.
-                // Keep blade geometry and intrinsic color byte-for-byte intact.
-                if(!albedo && ((previous^ready)&0x00ffff00u)==0) continue;
-                if((geometry[a].z&0xffff0000u)==albedo) continue;
+                // Keep blade shape, footprint and intrinsic color intact.
+                if(old==albedo) continue;
                 [loop] for(uint j=0;j<perBlade;++j)
                     geometry[a+j].z=(geometry[a+j].z&65535u)|albedo;
             }
@@ -213,14 +226,17 @@ void Generate(uint3 groupId : SV_GroupID,uint lane : SV_GroupIndex) {
             InterlockedAdd(stats[19+lod],256u*vertexCount[lod]);
         }
         if(!legacyTint) {
-            uint stamp=(samples.y+samples.z)>0 ? waiting : ready;
+            uint stamp=blending ? 0 : (pending ? waiting : ready);
+#ifdef GRASS_TRACE_WRITES
+            if(blending) InterlockedAdd(stats[34],1);
+#endif
             if(lod==0) plant.stamps.x=stamp;
             else if(lod==1) plant.stamps.y=stamp;
             else plant.stamps.z=stamp;
             instances[index].stamps=plant.stamps;
         }
         if(bake) {
-            // Complete, coarse, unresolved/rejected blades; refresh-only
+            // Refined, colormap-only, scene fallback blades; refresh-only
             // patches. Counters 28 and 29 count ready and pending reuses.
             InterlockedAdd(stats[24],samples.x);
             InterlockedAdd(stats[25],samples.y);

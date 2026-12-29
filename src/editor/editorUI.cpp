@@ -328,6 +328,8 @@ namespace editor {
             ImGui::SetItemTooltip("Linear RGB before per-blade variation.");
             ImGui::SliderFloat("Brightness", &grass.brightness, 0.f, 4.f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
             ImGui::SliderFloat("Tip color influence", &grass.grassInfluence, 0.f, 1.f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SliderFloat("Material refinement", &grass.materialRefinement, 0.f, 1.f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SetItemTooltip("Mix already resident terrain albedo into the voxel colormap. Zero uses only the colormap.");
             if (ImGui::Button("Reset grass material")) grass = {};
 #endif
         });

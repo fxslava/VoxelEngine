@@ -42,7 +42,17 @@ class GrassPass {
     static_assert(sizeof(TintParams)==48);
     bool legacy=core::graphicsOption("ISOLITH_GRASS_LEGACY_TINT",0,0,1)!=0;
     U chunkCount=0,votes=0;
-    DirectX::XMFLOAT4X4 lastView{};
+    struct ColorParams {
+        float origin[3]{},pitch=1;
+        U buckets=0,stride=0;
+        float tolerance=1,refinement=0;
+        float fallback[3]{};
+        U pad=0;
+    };
+    static_assert(sizeof(ColorParams)==48);
+    static constexpr U colorOffset=31*256;
+    float lastRefinement=-1,overrideRefinement=-1;
+    U lastSource=0,lastMaterial=0,lastColor=0,revision=0;
     U lastPublication=0,retry=0;
     std::array<U,3> capacities{};
     U configure() {
@@ -72,6 +82,7 @@ class GrassPass {
         layout.thinPower=option("ISOLITH_GRASS_THIN_POWER",1,.05f,10);
         layout.thinFloor=option("ISOLITH_GRASS_THIN_FLOOR",0,0,1);
         layout.radius=option("ISOLITH_GRASS_RADIUS",.172f,.03f,.23f);
+        overrideRefinement=option("ISOLITH_GRASS_REFINEMENT",-1,0,1);
         layout.tint=option("ISOLITH_GRASS_TINT",.98f,0,1);
         layout.falloff=option("ISOLITH_GRASS_FALLOFF",2.4f,.1f,8);
         layout.darkness=option("ISOLITH_GRASS_DARKNESS",.36f,0,1);
@@ -106,14 +117,11 @@ class GrassPass {
                  capacities[0],capacities[1],capacities[2],total*16,real?"VVM":"constant");
         return total*16;
     }
-    static constexpr U rootBins=2048;
-    static constexpr U statsBytes=132+rootBins*4;
     struct Frame {
         Buffer upload,readback,pyramid,depth;
         Ptr<ID3D12DescriptorHeap> dsv;
         Stats pools;
-        U number=0,revision=0;
-        DirectX::XMFLOAT3 eye{};
+        U number=0;
         bool valid=false;
     };
     struct Data {rgResourceHandle world,albedo,output;};
@@ -195,7 +203,7 @@ class GrassPass {
     }
     void pipelines(bool waveProbe) {
         // b0, two texture tables, t2..8, u0..7, three b1 draw constants.
-        D3D12_ROOT_PARAMETER p[22]{};
+        D3D12_ROOT_PARAMETER p[24]{};
         D3D12_DESCRIPTOR_RANGE ranges[2]{};
         p[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;
         for(U i=0;i<2;++i) {
@@ -220,7 +228,11 @@ class GrassPass {
         }
         p[21].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         p[21].Constants={2,0,sizeof(TintParams)/4};
-        D3D12_ROOT_SIGNATURE_DESC desc{22,p,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+        p[22].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
+        p[22].Descriptor={11,0};
+        p[23].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;
+        p[23].Descriptor={3,0};
+        D3D12_ROOT_SIGNATURE_DESC desc{24,p,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
         Ptr<ID3DBlob> blob;
         check(D3D12SerializeRootSignature(&desc,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr));
         check(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&root)));
@@ -286,13 +298,13 @@ class GrassPass {
         const U geometry=configure();
         if(indexed) createBladeIndices();
         const U sizes[]={layout.patchCount*48,geometry,3*layout.bitWords*4,votes,
-                         3*layout.patchCount*4,3*argStride,0,statsBytes};
+                         3*layout.patchCount*4,3*argStride,0,144};
         for(U i=0;i<8;++i) if(sizes[i])
             buffers[i]=allocate(sizes[i],D3D12_HEAP_TYPE_DEFAULT,L"Grass persistent storage");
         frames.resize(ctx.device->getSettings().frameCount);
         for(auto& f:frames) {
             f.upload=allocate(chunkOffset+chunkCount*sizeof(grass::Chunk),D3D12_HEAP_TYPE_UPLOAD,L"Grass plan");
-            f.readback=allocate(votes+statsBytes+3*argStride,D3D12_HEAP_TYPE_READBACK,L"Grass demand");
+            f.readback=allocate(votes+144+3*argStride,D3D12_HEAP_TYPE_READBACK,L"Grass demand");
         }
         if(auto path=std::getenv("ISOLITH_GRASS_TRACE")) {
             trace.open(path);
@@ -300,41 +312,26 @@ class GrassPass {
             for(U i=0;i<32;++i) trace<<",s"<<i;
             trace<<",draw0,draw1,draw2";
             for(U i=0;i<3;++i) trace<<",resident"<<i<<",evicted"<<i<<",denied"<<i;
-            trace<<",capacity0,capacity1,capacity2,indexed,rootBins,missingRoots,instanceBytes";
+            trace<<",capacity0,capacity1,capacity2,indexed,instanceBytes,offscreenColor,offscreenFallback,blending,refineMiss";
             trace<<'\n';
         }
     }
-    void plan(const RenderContext& ctx,Frame& f,const Params& p,TerrainMaterialView terrain) {
+    void plan(const RenderContext& ctx,Frame& f,const Params& p,const ColorParams& colors) {
         edits.update(ctx,zones,p.eye.x,p.eye.z,p.spacing);
         auto chunks=zones.plan(p.eye.x,p.eye.z,p.spacing,p.frame);
         auto* v=f.valid?static_cast<const U*>(map(f.readback,true)):nullptr;
         pools.plan(chunks,v,p.frame);
-        if(v && terrain.requests && f.revision==terrain.revision && !legacy) {
-            const auto& g=terrain.grid;
-            const auto* bins=v+votes/4+32;
-            for(U i=0;i<rootBins;++i) {
-                if(!bins[i]) continue;
-                U id=bins[i]-1, lod=id>>29;
-                float scale=g.w*float(4u<<lod);
-                terrain.requests->push_back({
-                    int(id&1023)-512+int(std::floor((f.eye.x-g.x)/scale)),
-                    int((id>>10)&511)-256+int(std::floor((f.eye.y-g.y)/scale)),
-                    int((id>>19)&1023)-512+int(std::floor((f.eye.z-g.z)/scale)),int(lod)-4});
-            }
-        }
-        f.eye=p.eye;
-        f.revision=terrain.revision;
         if(v) {
             if(trace.is_open()) {
                 trace<<f.number;
                 for(U i=0;i<32;++i) trace<<','<<v[votes/4+i];
-                for(U i=0;i<3;++i) trace<<','<<v[(votes+statsBytes)/4+1+i*(argStride/4)];
+                for(U i=0;i<3;++i) trace<<','<<v[votes/4+37+i*(argStride/4)];
                 for(auto& s:f.pools) trace<<','<<s.resident<<','<<s.evicted<<','<<s.denied;
                 for(U capacity:capacities) trace<<','<<capacity;
                 const U stores=v[votes/4+30];
                 const U seeded=v[votes/4+2];
-                trace<<','<<U(indexed)<<','<<rootBins<<','<<v[votes/4+32+rootBins]
-                     <<','<<(legacy ? 48*stores : 48*seeded+8*(stores-seeded));
+                trace<<','<<U(indexed)<<','<<(legacy ? 48*stores : 48*seeded+8*(stores-seeded));
+                for(U i=0;i<4;++i) trace<<','<<v[votes/4+32+i];
                 trace<<'\n';
             }
             f.readback->Unmap(0,nullptr);
@@ -344,6 +341,7 @@ class GrassPass {
         f.valid=true;
         auto* data=static_cast<uint8_t*>(map(f.upload));
         std::memcpy(data+chunkOffset,chunks.data(),chunks.size()*sizeof(grass::Chunk));
+        std::memcpy(data+colorOffset,&colors,sizeof(colors));
         auto mip=p;
         for(;;) {
             std::memcpy(data+256*mip.level,&mip,sizeof(mip));
@@ -362,7 +360,7 @@ class GrassPass {
             buffers[6]=allocate(bytes,D3D12_HEAP_TYPE_DEFAULT,L"Grass farthest depth");
     }
     void run(const RenderContext& ctx,const core::masks::View& view,VoxelMaskPass::Binding pool,
-             TerrainMaterialView terrain,const Data& data,rgExecutionContext& resources,d3d12CommandList& list) {
+             TerrainMaterialView terrain,VoxelMaskPass::Binding color,const Data& data,rgExecutionContext& resources,d3d12CommandList& list) {
         using namespace DirectX;
         Params p=layout;
         const auto& g=ctx.grass;
@@ -370,17 +368,34 @@ class GrassPass {
             p.tint=g.terrainTint;
             p.falloff=g.tintExponent;
         }
-        // The view matrix excludes jitter. A previously rejected blade may
-        // become sampleable after rotation even with no new atlas pages.
-        DirectX::XMFLOAT4X4 viewMatrix;
-        XMStoreFloat4x4(&viewMatrix,ctx.viewMatrix);
-        if(terrain.publication!=lastPublication || std::memcmp(&lastView,&viewMatrix,sizeof(lastView))) {
-            ++retry;
-            lastPublication=terrain.publication;
-            lastView=viewMatrix;
+        const float refinement=overrideRefinement>=0 ? overrideRefinement : g.materialRefinement;
+        const U published=color.publication ? *color.publication : 0;
+        if(lastSource!=color.revision || lastMaterial!=terrain.revision || lastRefinement!=refinement) {
+            ++revision;
+            lastSource=color.revision;
+            lastMaterial=terrain.revision;
+            lastRefinement=refinement;
         }
-        const TintParams tint{terrain.grid,terrain.revision,retry,U(legacy),
+        // Never request a terrain brick. Wake pending roots only after a
+        // publication, or on rare retries for temporarily unavailable pages.
+        if(lastColor!=published || lastPublication!=terrain.publication) {
+            ++retry;
+            lastColor=published;
+            lastPublication=terrain.publication;
+        }
+        const TintParams tint{terrain.grid,revision,retry,U(legacy),
                               g.grassInfluence,{g.grassColor[0],g.grassColor[1],g.grassColor[2]},g.brightness};
+        ColorParams colors{};
+        colors.refinement=refinement;
+        std::copy_n(view.fallback.data(),3,colors.fallback);
+        if(color.address && view.colormap) {
+            const auto h=view.colormap->header();
+            std::copy_n(h.origin,3,colors.origin);
+            colors.pitch=h.pitch;
+            colors.tolerance=view.options.tolerance;
+            colors.buckets=color.buckets;
+            colors.stride=color.stride;
+        }
         XMStoreFloat4x4(&p.vp,ctx.viewMatrix*ctx.projMatrix);
         XMStoreFloat3(&p.eye,XMMatrixInverse(nullptr,ctx.viewMatrix).r[3]);
         p.width=p.hizWidth=ctx.renderWidth;
@@ -400,7 +415,7 @@ class GrassPass {
         auto& f=frames[ctx.frameIndex];
         {
             vgtrace::Scope residency("Grass CPU residency");
-            plan(ctx,f,p,terrain);
+            plan(ctx,f,p,colors);
         }
         f.pyramid=buffers[6];
         auto* cmd=list.getGraphicsCommandList();
@@ -430,6 +445,8 @@ class GrassPass {
         cmd->SetComputeRootShaderResourceView(5,pool.address?pool.address:height);
         cmd->SetComputeRootShaderResourceView(19,terrain.pool?terrain.pool:height);
         cmd->SetComputeRootShaderResourceView(20,terrain.table?terrain.table:height);
+        cmd->SetComputeRootShaderResourceView(22,color.address?color.address:height);
+        cmd->SetComputeRootConstantBufferView(23,cb+colorOffset);
         cmd->SetComputeRoot32BitConstants(21,sizeof(tint)/4,&tint,0);
         for(U i=0;i<8;++i) cmd->SetComputeRootUnorderedAccessView(10+i,addr(i));
         auto dispatch=[&](U i,U x,U y=1,U level=0) {
@@ -440,7 +457,7 @@ class GrassPass {
             b.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;
             cmd->ResourceBarrier(1,&b);
         };
-        dispatch(0,(std::max(rootBins+1,3*p.bitWords)+255)/256);
+        dispatch(0,(3*p.bitWords+255)/256);
         setup.finish();
         {
             rhi::GraphicsDetail time(cmd,"Grass HiZ");
@@ -461,7 +478,7 @@ class GrassPass {
         const State states[]={vs,vs,ua,copy,vs,indirectState,pixel,copy};
         for(U i=0;i<8;++i) if(states[i]!=ua) transition(i,ua,states[i]);
         cmd->CopyBufferRegion(f.readback.Get(),0,buffers[3].Get(),0,votes);
-        cmd->CopyBufferRegion(f.readback.Get(),votes,buffers[7].Get(),0,statsBytes);
+        cmd->CopyBufferRegion(f.readback.Get(),votes,buffers[7].Get(),0,144);
         transfer.finish();
         rhi::GraphicsDetail time(cmd,"Grass indirect raster");
         // The visibility pyramid describes opaque terrain. Give blades
@@ -525,13 +542,14 @@ class GrassPass {
         time.finish();
         rhi::GraphicsDetail release(cmd,"Grass feedback and release");
         transition(5,indirectState,copy);
-        cmd->CopyBufferRegion(f.readback.Get(),votes+statsBytes,buffers[5].Get(),0,3*argStride);
+        cmd->CopyBufferRegion(f.readback.Get(),votes+144,buffers[5].Get(),0,3*argStride);
         for(U i=0;i<8;++i) transition(i,i==5?copy:states[i],D3D12_RESOURCE_STATE_COMMON);
     }
 public:
     explicit GrassPass(rhi::PipelineManager& p):manager(p) {}
+    bool needsColor() const {return mode>=3 && !legacy;}
     bool needsMask() const {return mode && real;}
-    void add(renderGraph& graph,const RenderContext& ctx,core::masks::View view,VoxelMaskPass::Binding pool,TerrainMaterialView terrain) {
+    void add(renderGraph& graph,const RenderContext& ctx,core::masks::View view,VoxelMaskPass::Binding pool,TerrainMaterialView terrain,VoxelMaskPass::Binding color) {
         if(!mode) return;
         // Unsupported scenes and missing weight groups are maskless. Never
         // substitute the constant diagnostic source for an absent real map.
@@ -547,8 +565,8 @@ public:
                 builder.readCompute(data.albedo);
                 builder.writeRenderTarget(data.output,false);
             },
-            [this,ctx,view,pool,terrain](const Data& data,rgExecutionContext& resources,d3d12CommandList& list){
-                run(ctx,view,pool,terrain,data,resources,list);
+            [this,ctx,view,pool,terrain,color](const Data& data,rgExecutionContext& resources,d3d12CommandList& list){
+                run(ctx,view,pool,terrain,color,data,resources,list);
             });
     }
 };

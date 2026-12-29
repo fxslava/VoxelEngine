@@ -19,7 +19,8 @@ static const uint GP_SRC=14u<<20, GP_KEEP=38u<<20; // 2N and N records of 24 byt
 static const uint GP_MERGE=50u<<20, GP_REQ=66u<<20; // 2M pairs per hash
 static const uint GP_ORD=82u<<20, GP_SOURCE_BUCKET=90u<<20; // 2N source to merged-row IDs
 static const uint GP_TOUCH=94u<<20; // provisional pin until GPScan validates the entire closure
-static const uint GP_RETAIN=64u, GP_GRACE=2u;
+static const uint GP_RETAIN=64u, GP_MOVING=4u, GP_GRACE=2u;
+static const uint GP_POSE=96u<<20; // previous position, forward and most recent motion frame
 static const uint GP_COLD=48u*13u, GP_FREE=64u*13u;
 uint gpFrame() { return uint(cine[3].x); }
 uint gpPool() { return uint(cine[3].y); }
@@ -76,6 +77,10 @@ uint gpBucket(uint h,uint i) {
 
 [numthreads(256,1,1)]
 void GPInit(uint i:SV_DispatchThreadID) {
+    if(!i) {
+        GP_STATE.Store4(GP_POSE,0);
+        GP_STATE.Store4(GP_POSE+16,0);
+    }
     GP_STATE.Store4(GP_SLOT_BASE+16*i,uint4(0,0,0,GP_INVALID));
     GP_STATE.Store(GP_STAMP+4*i,0);
     GP_STATE.Store(GP_TOUCH+4*i,0);
@@ -93,6 +98,14 @@ void GPClear(uint i:SV_DispatchThreadID) {
         if(i==3 && (GP_KEYS[1]!=0 || GP_KEYS[0]>GP_N || gpPool()>GP_MAX_SLOTS ||
                     gpRoot()>12 || uint(cine[3].z)>GP_MAX_JOBS)) value=1;
         if(i==4) value=min(GP_N,GP_KEYS[0]);
+        if(i==15) {
+            uint4 prior=GP_STATE.Load4(GP_POSE),axis=GP_STATE.Load4(GP_POSE+16);
+            float3 d=cameraPos.xyz-asfloat(prior.xyz),r=cine[0].xyz-asfloat(axis.xyz);
+            bool moving=prior.w!=0 && (dot(d,d)>1e-8f || dot(r,r)>1e-8f);
+            value=moving ? GP_MOVING : GP_RETAIN;
+            GP_STATE.Store4(GP_POSE,uint4(asuint(cameraPos.xyz),1));
+            GP_STATE.Store4(GP_POSE+16,uint4(asuint(cine[0].xyz),moving ? gpFrame() : axis.w));
+        }
         GP_STATE.Store(4*i,value);
     }
 }
@@ -119,7 +132,10 @@ void GPDirect(uint i:SV_DispatchThreadID) {
     uint4 prior=GP_STATE.Load4(prev);
     if(prior.w!=GP_INVALID) {
         uint2 times=GP_STATE.Load2(prev+16);
-        if(gpFrame()-times.y<GP_RETAIN && gpResident(asint(prior))==GP_INVALID) {
+        // Do not extend unseen in-flight work to a whole sparse cycle
+        // just because the camera stopped. Fresh taps renew their window.
+        uint lifetime=times.y<=GP_STATE.Load(GP_POSE+28) ? GP_MOVING : GP_RETAIN;
+        if(gpFrame()-times.y<lifetime && gpResident(asint(prior))==GP_INVALID) {
             GP_STATE.Store4(src,prior);
             GP_STATE.Store2(src+16,times);
         } else GP_STATE.Store(src+12,GP_INVALID);

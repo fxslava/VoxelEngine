@@ -14,7 +14,17 @@ static const uint bandWords=32*6*12;
 #else
 static const uint bandWords=0;
 #endif
-static const uint bucketOffset=coverageOffset+3+bandWords;
+#ifdef W6_MOTION
+float motionLevel(float desired) {
+    return clamp(desired+clamp(cine[4].y,0.f,4.f),0.f,float(w6MaxLevel()));
+}
+#endif
+#if defined(ISOLITH_GEO_DISTANCE) && defined(W6_MOTION)
+static const uint motionWords=32*6*4;
+#else
+static const uint motionWords=0;
+#endif
+static const uint bucketOffset=coverageOffset+3+bandWords+motionWords;
 #ifdef ISOLITH_GEO_OWNERS
 // One bucket reference per compact key, two hash buckets per key. A
 // duplicate can arrive before the first claimant has allocated its index.
@@ -42,7 +52,7 @@ void Clear(uint tid:SV_DispatchThreadID) {
     if(tid<2)RWUintBuffers[materialId][tid]=0;
     if(tid<3)RWUintBuffers[materialId][coverageOffset+tid]=0;
 #ifdef ISOLITH_GEO_DISTANCE
-    if(tid<bandWords) RWUintBuffers[materialId][coverageOffset+3+tid]=0;
+    if(tid<bandWords+motionWords) RWUintBuffers[materialId][coverageOffset+3+tid]=0;
 #endif
 #ifdef ISOLITH_GEO_OWNERS
     RWUintBuffers[materialId][maskOffset+tid]=0;
@@ -195,6 +205,10 @@ void GatherSamples(uint3 tid:SV_DispatchThreadID) {
     }
     float rho;
     float level=w6ScreenLevel(p.xyz,int2(pixel),vbIdx,rho);
+#ifdef W6_MOTION
+    // Measure derivatives in full-resolution pixels before relaxing demand.
+    level=motionLevel(level);
+#endif
     uint lod=uint(level);
     float pitch=w6Grid.w*float(1u<<lod);
     int3 q=int3(floor((p.xyz-w6Grid.xyz)/pitch));
@@ -290,9 +304,13 @@ void bandAdd(uint dst,uint value) {
     uint total=WaveActiveSum(value);
     if(WaveIsFirstLane() && total) InterlockedAdd(RWUintBuffers[materialId][dst],total);
 }
-void recordBand(uint2 tid,uint band,uint state,uint request,uint resolved) {
+void recordBand(uint2 tid,uint band,uint state,uint request,uint resolved,float desired) {
     uint stripe=((tid.x>>3)+(((extraData&65535)+7)>>3)*(tid.y>>3))&31;
     uint deficit=resolved>request?resolved-request:0;
+#ifdef W6_MOTION
+    uint goal=uint(round(motionLevel(desired)*256.f));
+    uint loss=resolved>goal?resolved-goal:0;
+#endif
     uint todo=WaveActiveBitOr(1u<<band);
     [loop] while(todo) {
         uint current=firstbitlow(todo);
@@ -312,6 +330,15 @@ void recordBand(uint2 tid,uint band,uint state,uint request,uint resolved) {
         if(WaveIsFirstLane() && peak) InterlockedMax(RWUintBuffers[materialId][base+9],peak);
         bandAdd(base+10,uint(hit && state==3 && deficit<=256));
         bandAdd(base+11,uint(hit && state==3 && deficit<=512));
+#ifdef W6_MOTION
+        // Compare the actual unbiased resolver with the relaxed level.
+        // A missing blend parent can still leave a finer footprint.
+        uint dst=coverageOffset+3+bandWords+4*(stripe*6+current);
+        bandAdd(dst,hit?goal:0);
+        bandAdd(dst+1,hit && state!=4?goal:0);
+        bandAdd(dst+2,hit && state!=4?loss:0);
+        bandAdd(dst+3,uint(hit && state!=4 && resolved<=goal));
+#endif
     }
 }
 #endif
@@ -373,7 +400,7 @@ void Inspect(uint3 tid:SV_DispatchThreadID) {
     uint state=exact?1:!covered?4:winner==lod?2:3;
     uint request=uint(round(level*256.f));
     uint resolved=exact?request:covered?(winner<<8):0;
-    recordBand(tid.xy,band,state,request,resolved);
+    recordBand(tid.xy,band,state,request,resolved,level);
     if(capture) RWUintBuffers[materialId][heat]=state|(band<<3)|(request<<6)|(resolved<<18);
 #else
     [loop] for(uint i=lod+1;!covered && i<=w6MaxLevel();++i)covered=completeLevel(p.xyz,i);

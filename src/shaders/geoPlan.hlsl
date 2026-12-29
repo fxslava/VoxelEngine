@@ -286,10 +286,14 @@ void GPEvict(uint i:SV_DispatchThreadID) {
             GP_STATE.Store(GP_VICTIM+4*i,GP_INVALID);
             return;
         }
-        // Unpinned children precede their parents regardless of recency.
-        // Oldest age band first within each level, recent owners last.
+        // Every touch and every admission stamps its full closure, so
+        // parent stamp >= child stamp by induction. Oldest band first,
+        // finest level within a band still evicts children before parents.
+        // 14 bands * 13 levels fit after the 833 request/free bins.
         uint age=gpFrame()-stamp;
-        bin+=1+4*lod+(age>=GP_RETAIN ? 0u : age>=32 ? 1u : age>=16 ? 2u : 3u);
+        uint band=age>=GP_RETAIN ? 0u : age>=48 ? 1u : age>=32 ? 2u :
+                  age>=24 ? 3u : age>=16 ? 4u : age>=11 ? 5u : 16u-age;
+        bin+=1+13*band+lod;
     }
     GP_STATE.Store(GP_VICTIM+4*i,(bin<<20)|gpRank(bin));
 }

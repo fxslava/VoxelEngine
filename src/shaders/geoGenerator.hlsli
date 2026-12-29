@@ -124,12 +124,8 @@ void geoBlocks(inout GeoPair pair,float3 q,uint seed,bool slab) {
     int3 origin=int3(floor(grid));
     float3 local=frac(grid)-.5;
     [loop] for(int z=-1;z<=1;++z)
-#ifdef GEO_UNROLL_BLOCK
-    [unroll]
-#else
-    [loop]
-#endif
-    for(int y=-1;y<=1;++y)
+    // Keep Z looped, expose the nine independent hashes in one XY slice.
+    [unroll] for(int y=-1;y<=1;++y)
     [unroll] for(int x=-1;x<=1;++x) {
         int3 offset=int3(x,y,z);
         GeoSite c;
@@ -329,12 +325,8 @@ GeoObject geoStone(float3 p,uint stream,uint band,float rate,float rounded,float
     float3 r=-site.d;
     float peak=0.,total=0.;
     [loop] for(int z=-1;z<=1;++z)
-#ifdef GEO_UNROLL_PLANE
-    [unroll]
-#else
-    [loop]
-#endif
-    for(int y=-1;y<=1;++y)
+    // Keep Z looped, expose the nine independent hashes in one XY slice.
+    [unroll] for(int y=-1;y<=1;++y)
     [unroll] for(int x=-1;x<=1;++x) {
         int3 offset=int3(x,y,z);
         uint h=geoKey(owner+offset,stream);

@@ -62,7 +62,14 @@ VoxelTap voxelFetch(ByteAddressBuffer pages,uint bucketTotal,uint pageStride,
     uint packedHeight = pages.Load(base+8+4*(xz>>1));
     int offset = asint(packedHeight << ((xz&1) ? 0 : 16)) >> 16;
     tap.height = 4*key.y + float(offset)/1024;
-    tap.rgba = voxelDecode(pages,pageStride,base,bit,component,rgb);
+    // Hardware BC7 pages keep only support and height in the raw buffer.
+    // The four XZ planes occupy adjacent 4x4 blocks, in increasing Y.
+    [branch] if (rgb && pageStride==40) {
+        uint2 xy = uint2((slot&1023)*16 + local.y*4 + local.x, (slot>>10)*4 + local.z);
+        tap.rgba = COLOR_ATLAS.Load(int3(xy,0));
+    } else {
+        tap.rgba = voxelDecode(pages,pageStride,base,bit,component,rgb);
+    }
     tap.support = 1;
     return tap;
 }

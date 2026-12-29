@@ -203,8 +203,8 @@ class GrassPass {
     }
     void pipelines(bool waveProbe) {
         // b0, two texture tables, t2..8, u0..7, three b1 draw constants.
-        D3D12_ROOT_PARAMETER p[24]{};
-        D3D12_DESCRIPTOR_RANGE ranges[2]{};
+        D3D12_ROOT_PARAMETER p[25]{};
+        D3D12_DESCRIPTOR_RANGE ranges[3]{};
         p[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;
         for(U i=0;i<2;++i) {
             ranges[i]={D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,i,0,0};
@@ -232,7 +232,10 @@ class GrassPass {
         p[22].Descriptor={11,0};
         p[23].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;
         p[23].Descriptor={3,0};
-        D3D12_ROOT_SIGNATURE_DESC desc{24,p,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+        ranges[2]={D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,12,0,0};
+        p[24].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        p[24].DescriptorTable={1,&ranges[2]};
+        D3D12_ROOT_SIGNATURE_DESC desc{25,p,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
         Ptr<ID3DBlob> blob;
         check(D3D12SerializeRootSignature(&desc,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr));
         check(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&root)));
@@ -376,8 +379,7 @@ class GrassPass {
             lastMaterial=terrain.revision;
             lastRefinement=refinement;
         }
-        // Never request a terrain brick. Wake pending roots only after a
-        // publication, or on rare retries for temporarily unavailable pages.
+        // A publication wakes pending roots without requesting a terrain brick.
         if(lastColor!=published || lastPublication!=terrain.publication) {
             ++retry;
             lastColor=published;
@@ -447,6 +449,8 @@ class GrassPass {
         cmd->SetComputeRootShaderResourceView(20,terrain.table?terrain.table:height);
         cmd->SetComputeRootShaderResourceView(22,color.address?color.address:height);
         cmd->SetComputeRootConstantBufferView(23,cb+colorOffset);
+        auto atlas=color.atlas.isValid() ? color.atlas : rhi::bindlessIndex{resources.getSrvIndex(data.world)};
+        cmd->SetComputeRootDescriptorTable(24,registry->getGpuHandle(atlas));
         cmd->SetComputeRoot32BitConstants(21,sizeof(tint)/4,&tint,0);
         for(U i=0;i<8;++i) cmd->SetComputeRootUnorderedAccessView(10+i,addr(i));
         auto dispatch=[&](U i,U x,U y=1,U level=0) {

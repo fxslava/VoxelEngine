@@ -2,6 +2,7 @@
 #include "core/graphicsOptions.h"
 #include "core/voxelMasks.h"
 #include "renderer/passes/iRenderPass.h"
+#include "renderer/passes/voxelColorAtlas.h"
 #include <algorithm>
 #include <cmath>
 #include <chrono>
@@ -24,7 +25,10 @@ class VoxelMaskPass {
     static constexpr U batchSize=4096;
     struct Bucket { int x,y,z; U slot=absent; };
     static_assert(sizeof(Bucket)==16);
-    struct Upload { U bucket; Page page; };
+    struct Batch {
+        std::vector<U> ids;
+        std::vector<uint8_t> bytes;
+    };
     struct Pool {
         std::shared_ptr<Store> store;
         U group, stride, capacity, tableBytes=0, publication=0;
@@ -40,7 +44,13 @@ class VoxelMaskPass {
         bool dirty=true, planned=false;
         size_t next=0;
         std::future<std::vector<U>> order;
-        std::future<std::vector<Upload>> reads;
+        std::future<Batch> reads;
+        VoxelColorAtlas atlas;
+        uint64_t bufferAllocation=0,stageAllocation=0;
+        size_t managementBytes() const {
+            return table.capacity()*sizeof(Bucket)+sizeof(U)*
+                (buckets.capacity()+owners.capacity()+freeSlots.capacity()+demand.capacity());
+        }
 
         Pool(graphicsDevice* device, std::shared_ptr<Store> source, U channelGroup, bool isColor)
             : store(std::move(source)), group(channelGroup), color(isColor), registry(device->getRegistry()) {
@@ -72,17 +82,29 @@ class VoxelMaskPass {
                 buckets.push_back(h);
             }
             owners.assign(capacity,absent);
+            auto* native=device->getNativeDevice();
+            const auto batch=std::min(capacity,batchSize);
+            U stageSize=tableBytes+batch*stride;
+            if(color && store->header().codec && !core::graphicsOption("ISOLITH_COLORMAP_SOFTWARE",0,0,1)
+               && atlas.create(native,registry,capacity,batch,tableBytes+batch*40)) {
+                stride=40;
+                stageSize=atlas.uploadOffset+atlas.uploadBytes;
+            }
             const auto size=tableBytes+capacity*stride;
             if(!gpu.create(device->getAllocator(),size,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON))
                 throw std::runtime_error("Voxel mask allocation failed");
             gpu.setName(color ? "Voxel colormap directory and physical pages" : "Voxel mask directory and physical pages");
-            counters.gpuBytes=size;
+            const auto desc=gpu.getNative()->GetDesc();
+            bufferAllocation=native->GetResourceAllocationInfo(0,1,&desc).SizeInBytes;
+            counters.gpuBytes=size+atlas.textureBytes;
             for(U i=0;i<device->getSettings().frameCount;++i) {
                 auto& stage=*staging.emplace_back(std::make_unique<rhi::gpuBuffer>());
-                if(!stage.create(device->getAllocator(),tableBytes+std::min(capacity,batchSize)*stride,
+                if(!stage.create(device->getAllocator(),stageSize,
                                  D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ))
                     throw std::runtime_error("Voxel mask upload allocation failed");
                 stage.setName("Voxel mask frame uploads");
+                const auto sd=stage.getNative()->GetDesc();
+                stageAllocation+=native->GetResourceAllocationInfo(0,1,&sd).SizeInBytes;
             }
             srv=registry->allocate();
             D3D12_SHADER_RESOURCE_VIEW_DESC d{};
@@ -164,24 +186,31 @@ class VoxelMaskPass {
             if(jobs.empty()) return;
             counters.misses+=jobs.size();
             reads=std::async(std::launch::async,[source=store,jobs=std::move(jobs)]{
-                std::vector<Upload> result;
-                result.reserve(jobs.size());
+                Batch result;
+                const U bytes=source->header().codec ? 104 : 296;
+                result.ids.reserve(jobs.size());
+                result.bytes.reserve(jobs.size()*bytes);
                 for(const auto& [id,key]:jobs) {
                     Page page;
-                    if(source->read(key,page)) result.push_back({id,page});
+                    if(!source->read(key,page)) continue;
+                    result.ids.push_back(id);
+                    auto* data=reinterpret_cast<const uint8_t*>(&page);
+                    result.bytes.insert(result.bytes.end(),data,data+bytes);
                 }
                 return result;
             });
         }
 
-        void publish(const RenderContext& ctx, ID3D12GraphicsCommandList* cmd, const std::vector<Upload>& ready) {
+        void publish(const RenderContext& ctx, ID3D12GraphicsCommandList* cmd, const Batch& ready) {
             rhi::GraphicsDetail timing(cmd,color ? "Colormap publication" : "Mask publication");
             auto& stage=*staging[ctx.frameIndex];
             auto* data=static_cast<uint8_t*>(stage.map());
             struct Copy { U first,count; };
             std::vector<Copy> copies;
             U offset=tableBytes;
-            for(const auto& job:ready) {
+            const auto* page=ready.bytes.data();
+            U pixels=atlas.uploadOffset;
+            for(U bucket:ready.ids) {
                 const U slot=freeSlots.back();
                 freeSlots.pop_back();
                 if(owners[slot]!=absent) {
@@ -189,9 +218,15 @@ class VoxelMaskPass {
                     ++counters.evictions;
                 } else ++counters.resident;
                 ++counters.uploads;
-                owners[slot]=job.bucket;
-                table[job.bucket].slot=slot;
-                std::memcpy(data+offset,&job.page,stride);
+                owners[slot]=bucket;
+                table[bucket].slot=slot;
+                std::memcpy(data+offset,page,stride);
+                page+=stride;
+                if(atlas.srv.isValid()) {
+                    std::memcpy(data+pixels,page,64);
+                    pixels+=64;
+                    page+=64;
+                }
                 offset+=stride;
                 if(!copies.empty() && copies.back().first+copies.back().count==slot) ++copies.back().count;
                 else copies.push_back({slot,1});
@@ -205,8 +240,10 @@ class VoxelMaskPass {
             offset=tableBytes;
             for(auto [first,count]:copies) {
                 cmd->CopyBufferRegion(gpu.getNative(),tableBytes+first*stride,stage.getNative(),offset,count*stride);
+                if(atlas.srv.isValid()) atlas.copy(cmd,stage.getNative(),(offset-tableBytes)/stride,first,count);
                 offset+=count*stride;
             }
+            if(atlas.srv.isValid()) atlas.finish(cmd);
             D3D12_RESOURCE_BARRIER b{};
             b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             b.Transition={gpu.getNative(),D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -222,7 +259,7 @@ class VoxelMaskPass {
             if(reads.valid()) {
                 if(reads.wait_for(0s)!=std::future_status::ready) return;
                 auto ready=reads.get();
-                if(!ready.empty()) publish(ctx,cmd,ready);
+                if(!ready.ids.empty()) publish(ctx,cmd,ready);
             }
             if(!order.valid()) plan(ctx);
             if(order.valid()) {
@@ -255,7 +292,7 @@ public:
         if(auto path=std::getenv(color ? "ISOLITH_COLORMAP_TRACE" : "ISOLITH_MASK_TRACE")) {
             trace.open(path);
             trace<<"frame,lod,channel,capacity,resident,uploads,evictions,misses,gpu_bytes,staging_bytes,index_bytes,cache_bytes,cache_reads,cache_hits,cache_evictions,errors";
-            if(color) trace<<",publication,revision";
+            if(color) trace<<",publication,revision,codec,hardware_bc7,directory_bytes,page_stride,atlas_bytes,atlas_allocation,buffer_allocation,upload_allocation,management_bytes";
             trace<<'\n';
         }
     }
@@ -266,11 +303,12 @@ public:
         // published this frame's pages on the same direct queue.
         std::shared_ptr<const U> publication;
         U revision=0;
+        rhi::bindlessIndex atlas;
     };
     Binding channelZero() const {
         if(!active || active->group || !active->capacity) return {};
         return {active->gpu.getGpuAddress(),U(active->table.size()),active->stride,
-                std::shared_ptr<const U>(active,&active->publication),revision};
+                std::shared_ptr<const U>(active,&active->publication),revision,active->atlas.srv};
     }
     void add(renderGraph& graph, const RenderContext& ctx, const core::masks::View& view,bool consumer=false) {
         frames[ctx.frameIndex].reset();
@@ -315,7 +353,10 @@ public:
                          <<count.resident<<','<<count.uploads<<','<<count.evictions<<','<<count.misses<<','
                          <<count.gpuBytes<<','<<staging<<','<<s.index<<','<<s.ram<<','<<s.reads<<','
                          <<s.hits<<','<<s.evictions<<','<<s.errors;
-                    if(color) trace<<','<<pool->publication<<','<<revision;
+                    if(color) trace<<','<<pool->publication<<','<<revision<<','<<h.codec<<','<<pool->atlas.srv.isValid()
+                        <<','<<pool->tableBytes<<','<<pool->stride<<','<<pool->atlas.textureBytes
+                        <<','<<pool->atlas.allocationBytes<<','<<pool->bufferAllocation<<','<<pool->stageAllocation
+                        <<','<<pool->managementBytes();
                     trace<<'\n';
                 }
                 if(options.mode==core::masks::Mode::Off) return;
@@ -333,11 +374,12 @@ public:
                     U world,srv,buckets,stride;
                     U mode,channel,surface;
                     float tolerance;
-                    float fallback[4];
+                    float fallback[3]; U atlasIndex;
                 } params{h.origin[0],h.origin[1],h.origin[2],h.pitch,
                          resources.getSrvIndex(data.world),pool->srv.index,U(pool->table.size()),pool->stride,
                          U(options.mode),options.channel%4,h.surface,options.tolerance,
-                         {fallback[0],fallback[1],fallback[2],1.f}};
+                         {fallback[0],fallback[1],fallback[2]},
+                         pool->atlas.srv.isValid() ? pool->atlas.srv.index : resources.getSrvIndex(data.world)};
                 ctx.bindLightingData(list,params);
                 list.drawInstanced(3,1,0,0);
             });

@@ -4,7 +4,8 @@ cbuffer MaskParams : register(b3) {
     uint worldIndex, poolIndex, bucketCount, stride;
     uint mode, channel, surface;
     float tolerance;
-    float4 colorFallback;
+    float3 colorFallback;
+    uint atlasIndex;
 };
 Texture2D<float4> World[] : register(t0, space0);
 ByteAddressBuffer Pool[] : register(t0, space1);
@@ -19,6 +20,7 @@ PSInput VSMain(uint id : SV_VertexID) {
     return output;
 }
 
+#define COLOR_ATLAS World[atlasIndex]
 #define MASK_BUFFER Pool[poolIndex]
 #include "maskSample.hlsli"
 #undef MASK_BUFFER

@@ -23,7 +23,9 @@ Set these environment variables before launching. The renderer reads them at ini
 | REAL | 1 | 1 requires channel zero of an attached mask. 0 intentionally uses a constant weight of 1 for Mountain diagnostics |
 | RADIUS | 0.172 | Horizontal radius in metres, range 0.03 to 0.23 |
 | BLADES0 / BLADES1 / BLADES2 | 24 / 8 / 3 | One to 30, 10 or 3 respectively |
-| TINT | 0.98 | Root albedo influence from 0 to 1 |
+| LEGACY_TINT | 0 | Set to 1 to reproduce the Wave 10 GBuffer tint with TINT, FALLOFF and DARKNESS |
+| REFINEMENT | unset | Override the editor's resident material blend from 0 to 1. Its default is 0.35 |
+| TINT | 0.98 | Legacy root albedo influence from 0 to 1 |
 | FALLOFF | 2.4 | Exponent from 0.1 to 8. Increasing this extends terrain influence up the stem |
 | DARKNESS | 0.36 | Intrinsic linear light reduction from 0 to 1 |
 | TRACE | unset | Optional GPU readback CSV path |
@@ -38,15 +40,17 @@ Each pool retains visible winners and reuses the least recently seen unpinned sl
 
 | LOD | Slots | Blades | Vertices per blade | Bytes per slot | Pool MiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 0 | 64 | 24 | 15 | 1,474,560 | 90 |
-| 1 | 160 | 8 | 9 | 294,912 | 45 |
+| 0 | 64 | 24 | 7 | 688,128 | 42 |
+| 1 | 160 | 8 | 5 | 163,840 | 25 |
 | 2 | 384 | 3 | 3 | 36,864 | 13.5 |
 
-A 16-byte vertex carries half-precision offsets relative to the blade root, a horizontal root offset and linear vertex color with height. A deterministic jittered sequence spreads the nested blade sets over the patch disk. Shorter prefixes widen their silhouettes. Each blade has independent shape, bend, taper, orientation and color. The pools reserve 148.5 MiB by default or 182.25 MiB at 30/10/3. Other logical allocations include the 64.03 MiB upload height seed, 3 MiB compact indices, 96 KiB bitsets, 16 KiB votes and the resolution-dependent pyramid and per-frame depth surfaces. These figures exclude D3D allocation alignment and driver allocations.
+A 16-byte vertex carries half-precision offsets relative to the blade root, a horizontal root offset and linear vertex color with height. A deterministic jittered sequence spreads the nested blade sets over the patch disk. Shorter prefixes widen their silhouettes. Each blade has independent shape, bend, taper, orientation and color. An immutable 16-bit index template per LOD reuses these vertices across 5/3/1 triangles per blade. The pools reserve 80.5 MiB by default or 97.25 MiB at 30/10/3. Other logical allocations include the 64.03 MiB upload height seed, 3 MiB compact indices, 96 KiB bitsets, 16 KiB votes and the resolution-dependent pyramid and per-frame depth surfaces. These figures exclude D3D allocation alignment and driver allocations.
 
 ## Terrain coupling and limitations
 
-World placement starts from a private 4097² float height seed matching the imported L0 surface. A projected vertical search refines visible centers. The vertex shader intersects each root with the local terrain tangent and uses neighboring current terrain pixels for changes in slope. The green mask controls patch acceptance only. GBuffer albedo at individual blade roots drives tint, with patch albedo as the offscreen fallback. Revision changes including preview withdrawal, undo and redo dirty affected XZ columns and cached copies at every LOD. The original seed and masks stay stationary. Material changes reach visible roots on the next sampling pass.
+World placement starts from a private 4097² float height seed matching the imported L0 surface. A projected vertical search refines visible centers. The vertex shader intersects each root with the local terrain tangent and uses neighboring current terrain pixels for changes in slope. The green mask controls patch acceptance only. The separate [voxel colormap](w101-colormap-inspection.md) provides unlit linear albedo per root, including roots beyond the viewport. The scene supplies the fallback for absent coverage. Already resident, current [virtual terrain material](w10-terrain.md) can refine this baseline without submitting additional terrain requests. Revision changes including preview withdrawal, undo and redo dirty affected XZ columns and cached copies at every LOD. The original seed and masks stay stationary. Visible patches cache a 5-bit square-root code per color channel plus a validity bit in the spare half of the vertex Z word. The first draw samples its roots. Later refreshes update that word without rebuilding blade shapes. A source, material or refinement change invalidates the corresponding tint revision. Unavailable pages leave a pending stamp until publication. Valid cached samples move by at most one code per channel per refresh.
+
+Edit → Editor Settings → Graphics → Grass material controls terrain tint, tint exponent, grass color, brightness, tip color influence and material refinement. At full tint the intrinsic contribution is 0.6 times the fourth power of normalized height. It reaches 3.75% at half height. Color and brightness are in linear light before the grass pass's display transform.
 
 This is a height-surface preview. It does not seed arbitrary caves or stacked surfaces. At silhouettes and offscreen edges the renderer has limited depth evidence. It rejects ambiguous visible roots and uses a tangent estimate for roots just outside the image. A vertical difference over 0.38 m inside one patch can suppress a blade. The post-tonemap pass uses direct color and a canopy shading approximation. Thin edges can alias. Grass does not yet participate in scene TAA or shadow rendering.
 
@@ -80,9 +84,9 @@ Controls use the same ISOLITH_GRASS_ prefix and are read once when the pass star
 | THIN_START | 28 at 60 m | Thinning begins here in metres. By default this is 28/60 of DISTANCE |
 | THIN_POWER | 1 | Exponent on one minus the smoothstep, range 0.05 to 10 |
 | THIN_FLOOR | 0 | Surviving fraction immediately before the cutoff, 0 to 1 |
-| POOL_MIB0 / POOL_MIB1 / POOL_MIB2 | 90 / 45 / 13.5 | Per-LOD MiB budgets converted to complete slots. Each must fit one chunk. At most 1024 MiB per pool |
+| POOL_MIB0 / POOL_MIB1 / POOL_MIB2 | 90 / 45 / 13.5 | Legacy MiB budgets converted to complete slots using 15/9/3 references per blade. Indexing preserves slot counts. Each must fit one chunk. At most 1024 MiB per pool |
 
-The ordinary pool defaults correspond to 64/160/384 slots at the default blade counts. Smaller windows reduce the default slot counts proportionally. At 64K, 16/40/96 slots use 37.125 MiB. Growing to 512K or 1M above the ordinary window adds no automatic geometry capacity. Explicit pool sizes can be set independently. A 512K window has 44 complete rows of 46 chunks and a partial row. The wrapped hash preserves the physical addresses of overlapping chunks.
+The ordinary pool defaults correspond to 64/160/384 slots at the default blade counts. Smaller windows reduce the default slot counts proportionally. At 64K, 16/40/96 slots use 20.125 MiB. Growing to 512K or 1M above the ordinary window adds no automatic geometry capacity. Explicit pool sizes can be set independently. A 512K window has 44 complete rows of 46 chunks and a partial row. The wrapped hash preserves the physical addresses of overlapping chunks.
 
 ## Presentation
 
@@ -99,4 +103,4 @@ python -B tools/w10_flight_report.py out/paired --run
 
 The survey pose is (-105.47,50,-2) with pitch 0.42 and pivot 22. Screenshots run separately at eye and ridge poses. Use fresh output directories for new builds. The study fits a circular range inside each window by selecting the lattice pitch for that window and distance. This trades density against reach. The fixed-density controls hold four candidates per square metre at 1M while sweeping distance. The synthetic source removes vegetation weighting only. It still uses the Mountain surface tests and HiZ.
 
-The CSV reports median resident and submitted work from frame 60, in addition to the GPU median and p95 of the retained profiler frames. Visible includes demand for unavailable slots. Rendered patches, blades and triangles count indirect submissions before vertex clipping or pixel depth rejection. DXGI local usage is sampled process-wide, including the terrain renderer. Geometry MiB is the logical allocation before heap alignment. At 64K the pool defaults shrink to 16, 40 and 96 slots (37.125 MiB total). At 256K and above the defaults stay fixed. The paired routes bracket the two grass modes with two controls. The 1M flight uses 64 candidates/m² at 60 m and standard budgets. Run w10_flight_report.py against the paired flight output to restrict timing to the identical forward legs and check every camera command.
+The CSV reports median resident and submitted work from frame 60, in addition to the GPU median and p95 of the retained profiler frames. Visible includes demand for unavailable slots. Rendered patches, blades and triangles count indirect submissions before vertex clipping or pixel depth rejection. DXGI local usage is sampled process-wide, including the terrain renderer. Geometry MiB is the logical allocation before heap alignment. At 64K the pool defaults shrink to 16, 40 and 96 slots (20.125 MiB total). At 256K and above the defaults stay fixed. The paired routes bracket the two grass modes with two controls. The 1M flight uses 64 candidates/m² at 60 m and standard budgets. Run w10_flight_report.py against the paired flight output to restrict timing to the identical forward legs and check every camera command.

@@ -1,4 +1,6 @@
 #include "grassContracts.hlsli"
+Texture2D<float4> colorAtlas : register(t12);
+#define COLOR_ATLAS colorAtlas
 #define MASK_BUFFER maskData
 #define bucketCount buckets
 #define pitch maskPitch

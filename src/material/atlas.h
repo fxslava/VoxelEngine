@@ -126,11 +126,18 @@ public:
         const auto since=core::virtualPages::retainSince(epoch,true);
         // The control bounds candidate count by dispatch size. Hierarchical
         // modes consider all unpinned owners for dependency-safe eviction.
-        const auto wanted=hierarchical ? size_t(size()) : std::min<size_t>(size()-std::min(size(),pinned),size_t(grants)+32);
-        for (U i=first;i!=invalid && victims.size()<wanted;i=node(i).newer) {
+        auto consider=[&](U i) {
             ++pressureVisits;
             const auto& n=node(i);
             if (n.use!=epoch && (n.ready || n.dirty)) victims.push_back(i);
+        };
+        if(hierarchical) {
+            // Ranking is total. Scan contiguous blocks instead of following
+            // the entire LRU chain in last frame's camera order.
+            for(U i=0,end=size();i<end;++i) consider(i);
+        } else {
+            const auto wanted=std::min<size_t>(size()-std::min(size(),pinned),size_t(grants)+32);
+            for(U i=first;i!=invalid && victims.size()<wanted;i=node(i).newer) consider(i);
         }
         // Unpublished work is not supply. With no spare slots, prefer
         // replacing an invalidated or cold page over recent coverage.

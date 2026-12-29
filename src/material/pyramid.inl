@@ -91,8 +91,10 @@ void MaterialFrontier::pyramids(const Settings& s,const MaterialCamera& eye,Cach
     // no global wait for all roots before a nearby chain can complete.
     const U quota=eye.scheduler==2 ? limit-limit/4 : limit-limit/2;
     const bool aging=!directIds.empty() && overdue(entries[directIds.front()]);
-    for(U i:guaranteed)
-        if((!aging && need.size()<quota) || cache.ready(entries[i].key)) admit(i);
+    // When the pool itself is overcommitted, pinning every existing root
+    // before overdue work could permanently exclude an older missing root.
+    if(!aging) for(U i:guaranteed)
+        if(need.size()<quota || cache.ready(entries[i].key)) admit(i);
 
     // A hybrid pass spends up to a quarter of the remaining budget bringing
     // more visible footprints within two levels of their requested level.

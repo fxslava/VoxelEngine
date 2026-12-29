@@ -93,9 +93,9 @@ void orderAndAge(U mode) {
     auto s=settingsFor(16);
     auto c=view(mode);
     Atlas a(256);
-    Key near{0,0,0,-4},far{1000,0,0,-4};
-    auto jobs=step(a,s,c,{far,near});
-    check(a.decoded.ready(near),"near pyramid did not finish in one batch");
+    Key closeKey{0,0,0,-4},distantKey{1000,0,0,-4};
+    auto jobs=step(a,s,c,{distantKey,closeKey});
+    check(a.decoded.ready(closeKey),"near pyramid did not finish in one batch");
     check(jobs.front().lod==3 && jobs.back().lod<3,"mixed LOD batch");
     auto small=settingsFor(1);
     auto v=view(mode);
@@ -103,6 +103,10 @@ void orderAndAge(U mode) {
     Key farRoot{300,0,0,3};
     for(int i=0;i<=16;++i) step(q,small,v,{{i,0,0,3},farRoot});
     check(q.decoded.ready(farRoot),"persistent request starvation");
+    Atlas overcommitted(2);
+    v=view(mode);
+    for(int i=0;i<=16;++i) step(overcommitted,small,v,{{0,0,0,3},{1,0,0,3},farRoot});
+    check(overcommitted.decoded.ready(farRoot),"existing roots starved an older root");
 }
 void largeBatch(U mode) {
     auto s=settingsFor(65536);

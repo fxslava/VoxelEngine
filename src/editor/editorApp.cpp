@@ -1,4 +1,5 @@
 #include "editor/headlessRoute.h"
+#include "editor/qualificationFlight.h"
 #include "editor/editorApp.h"
 #include "editor/brushValidation.h"
 #include "editor/input/shortcutReplay.h"
@@ -679,6 +680,8 @@ namespace editor {
             return true;
         }
         if (runOptions.headlessCameraSet) {
+            static route::QualificationFlight flight(std::getenv("ISOLITH_GEO_FLIGHT"));
+            if(flight.apply(camera,frameIndex,runOptions.exitAfterFrame)) return true;
             const float dx=runOptions.sculptTravel
                 ? 6.f * route::easeInOut((float(frameIndex)-float(runOptions.sculptStart))/109.f) : 0.f;
             // Validation-only rapid head turns. Keep the editor controller unchanged.

@@ -54,7 +54,7 @@ def collect(folder):
     if not groups:
         raise ValueError("No summary data")
     result = []
-    for (shader, width), entries in sorted(groups.items(), key=lambda k: (k[0][0] != "P7a", k[0][1])):
+    for (shader, width), entries in sorted(groups.items(), key=lambda k: (k[0][0] != "P14b", k[0][1])):
         for entry in entries.values():
             trace = entry["trace"]
             trace.sort(key=lambda t: t[0])

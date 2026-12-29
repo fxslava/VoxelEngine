@@ -14,7 +14,7 @@ public:
     void toggle(const EditorCamera&);
     void controls(const EditorCamera&);
     bool draw(const DirectX::XMMATRIX& view,const DirectX::XMMATRIX& projection,
-              ImVec2 origin,ImVec2 size,bool interactive);
+              ImVec2 origin,ImVec2 size,bool interactive,ImVec2 sectionAxis);
     void reset() { *this={}; }
     bool dragging() const { return held>=0; }
     int activeFace() const { return held; }

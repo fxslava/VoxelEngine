@@ -17,7 +17,9 @@ static const uint GP_TARGET=GP_ORDER+16*GP_MAX_JOBS;
 static const uint GP_COUNT=13200000u, GP_PREFIX=GP_COUNT+4096;
 static const uint GP_SRC=14u<<20, GP_KEEP=38u<<20; // 2N and N records of 24 bytes
 static const uint GP_MERGE=50u<<20, GP_REQ=66u<<20; // 2M pairs per hash
-static const uint GP_ORD=82u<<20;
+static const uint GP_ORD=82u<<20, GP_SOURCE_BUCKET=90u<<20; // 2N source to merged-row IDs
+static const uint GP_TOUCH=94u<<20; // provisional pin until GPScan validates the entire closure
+static const uint GP_RETAIN=64u, GP_GRACE=2u;
 static const uint GP_COLD=48u*13u, GP_FREE=64u*13u;
 uint gpFrame() { return uint(cine[3].x); }
 uint gpPool() { return uint(cine[3].y); }
@@ -76,6 +78,7 @@ uint gpBucket(uint h,uint i) {
 void GPInit(uint i:SV_DispatchThreadID) {
     GP_STATE.Store4(GP_SLOT_BASE+16*i,uint4(0,0,0,GP_INVALID));
     GP_STATE.Store(GP_STAMP+4*i,0);
+    GP_STATE.Store(GP_TOUCH+4*i,0);
     GP_STATE.Store(GP_KEEP+24*i+12,GP_INVALID);
 }
 
@@ -116,7 +119,7 @@ void GPDirect(uint i:SV_DispatchThreadID) {
     uint4 prior=GP_STATE.Load4(prev);
     if(prior.w!=GP_INVALID) {
         uint2 times=GP_STATE.Load2(prev+16);
-        if(gpFrame()-times.y<16 && gpResident(asint(prior))==GP_INVALID) {
+        if(gpFrame()-times.y<GP_RETAIN && gpResident(asint(prior))==GP_INVALID) {
             GP_STATE.Store4(src,prior);
             GP_STATE.Store2(src+16,times);
         } else GP_STATE.Store(src+12,GP_INVALID);
@@ -128,6 +131,7 @@ void GPDirect(uint i:SV_DispatchThreadID) {
 // before its stale duplicate. The earlier origin survives either winner.
 [numthreads(256,1,1)]
 void GPMerge(uint i:SV_DispatchThreadID) {
+    GP_STATE.Store(GP_SOURCE_BUCKET+4*i,GP_INVALID);
     int4 key=gpSource(i);
     if(key.w<0) return;
     uint h=w6Hash(key.xyz,key.w);
@@ -138,6 +142,7 @@ void GPMerge(uint i:SV_DispatchThreadID) {
         if(old>i+1) GP_STATE.InterlockedMin(addr,i+1,old);
         uint birth=GP_STATE.Load(GP_SRC+24*i+16);
         GP_STATE.InterlockedMin(addr+4,birth,old);
+        GP_STATE.Store(GP_SOURCE_BUCKET+4*i,addr);
         return;
     }
     gpFail(8u);
@@ -153,8 +158,17 @@ void gpOffer(int4 key,uint token,uint bin,bool direct) {
     uint h=w6Hash(key.xyz,key.w);
     [loop] for(uint j=0;j<64;j++) {
         uint b=gpBucket(h,j),addr=GP_REQ+8*b,old;
-        GP_STATE.InterlockedCompareExchange(addr,0,token,old);
-        if(old) { if(any(gpResolve(old)!=key)) continue; }
+        // The key token only transitions from zero to one immutable source.
+        // Priority only decreases. A stale empty or too-high observation
+        // takes the atomic path. A winning observation needs no atomic op.
+        uint2 observed=GP_STATE.Load2(addr);
+        if(observed.x) {
+            if(any(gpResolve(observed.x)!=key)) continue;
+            if(observed.y<=bin && !direct) return;
+        } else {
+            GP_STATE.InterlockedCompareExchange(addr,0,token,old);
+            if(old) { if(any(gpResolve(old)!=key)) continue; }
+        }
         GP_STATE.InterlockedMin(addr+4,bin,old);
         if(direct) GP_STATE.InterlockedOr(GP_ORD+4*b,0x80000000u,old);
         return;
@@ -164,9 +178,14 @@ void gpOffer(int4 key,uint token,uint bin,bool direct) {
 
 [numthreads(256,1,1)]
 void GPExpand(uint i:SV_DispatchThreadID) {
-    uint2 row=GP_STATE.Load2(GP_MERGE+8*i);
-    if(!row.x) return;
-    uint source=row.x-1;
+    // Current keys retain their compact raster order. Hash-order expansion
+    // scatters neighboring requests across mostly inactive waves.
+    if(i>=2*GP_N) return;
+    uint addr=GP_STATE.Load(GP_SOURCE_BUCKET+4*i);
+    if(addr==GP_INVALID) return;
+    uint2 row=GP_STATE.Load2(addr);
+    if(row.x!=i+1) return; // suppress the stale copy of a current request
+    uint source=i;
     int4 key=gpSource(source);
     uint last=GP_STATE.Load(GP_SRC+24*source+20);
     bool active=source<GP_N;
@@ -185,9 +204,9 @@ void GPExpand(uint i:SV_DispatchThreadID) {
     float metres=distance(center,cameraPos.xyz);
     uint age=min(64u,gpFrame()-row.y);
     // Primary requests have bins 1..47. After 64 frames the oldest tier
-    // is reached regardless of distance. Absent taps use spare bins only.
+    // is reached regardless of distance. Absent taps follow active work.
     uint priority=active ? 1u+uint(clamp(12.f+4.f*log2(max(.125f,metres))-float(age),0.f,46.f))
-                         : 48u+min(15u,gpFrame()-last);
+                         : 48u+min(15u,(gpFrame()-last)/4);
     uint root=gpRoot();
     [loop] for(uint level=uint(key.w);level<=root;level++) {
         int shift=int(level)-key.w;
@@ -217,7 +236,9 @@ void GPCount(uint i:SV_DispatchThreadID) {
     uint slot=gpResident(k);
     if(slot!=GP_INVALID) {
         gpAppend(8);
-        if(row.y<48) GP_STATE.Store(GP_STAMP+4*slot,gpFrame());
+        // This includes support for retained misses. It is then safe for
+        // spare grants to evict unrelated owners for retained work too.
+        GP_STATE.Store(GP_TOUCH+4*slot,gpFrame());
         GP_STATE.Store(GP_ORD+4*i,GP_INVALID);
         return;
     }
@@ -234,14 +255,16 @@ void GPEvict(uint i:SV_DispatchThreadID) {
     uint bin=GP_FREE;
     if(lod!=GP_INVALID) {
         if(lod>gpRoot()) gpFail(32u);
-        if(lod>gpRoot() || stamp==gpFrame()) {
+        // An owner touched in the preceding two frames has a stamped
+        // ancestor closure too. Keep this sparse sample through short gaps.
+        if(lod>gpRoot() || gpFrame()-stamp<=GP_GRACE || GP_STATE.Load(GP_TOUCH+4*i)==gpFrame()) {
             GP_STATE.Store(GP_VICTIM+4*i,GP_INVALID);
             return;
         }
         // Unpinned children precede their parents regardless of recency.
         // Oldest age band first within each level, recent owners last.
         uint age=gpFrame()-stamp;
-        bin+=1+4*lod+(age>24 ? 0u : age>16 ? 1u : age>2 ? 2u : 3u);
+        bin+=1+4*lod+(age>=GP_RETAIN ? 0u : age>=32 ? 1u : age>=16 ? 2u : 3u);
     }
     GP_STATE.Store(GP_VICTIM+4*i,(bin<<20)|gpRank(bin));
 }
@@ -270,21 +293,29 @@ void GPScan(uint lane:SV_GroupIndex) {
         uint current=GP_STATE.Load(GP_PREFIX+4*GP_COLD);
         uint empty=GP_STATE.Load(GP_COUNT+4*GP_FREE);
         uint supply=gpSums[255]-misses;
-        // A retained-only chain may only consume spare empty slots. When
-        // eviction is necessary, only demanded chains may advance.
-        uint count=min(gpBudget(),min(supply,min(misses,max(current,empty))));
+        // Lower bins serve every current miss first. Retained misses may
+        // consume remaining grants under pressure with their support pinned.
+        uint count=min(gpBudget(),min(supply,misses));
         if(GP_STATE.Load(12)) count=0;
         GP_STATE.Store(0,count);
         GP_STATE.Store(4,misses+GP_STATE.Load(8));
         GP_STATE.Store(20,supply);
         GP_STATE.Store(24,count-min(count,empty));
         GP_STATE.Store(28,misses);
+        GP_STATE.Store(52,current);
+        GP_STATE.Store(56,count-min(count,current));
     }
 }
 
 [numthreads(256,1,1)]
 void GPPick(uint i:SV_DispatchThreadID) {
     uint count=GP_STATE.Load(0);
+    // Never carry partial dependency pins from an overflow into the
+    // grace period. A valid frame can touch owners even with zero grants.
+    if(i<min(gpPool(),GP_MAX_SLOTS)) {
+        if(GP_STATE.Load(GP_TOUCH+4*i)==gpFrame() && !GP_STATE.Load(12))
+            GP_STATE.Store(GP_STAMP+4*i,gpFrame());
+    }
     if(!count) return;
     if(i<gpPool()) {
         uint victim=GP_STATE.Load(GP_VICTIM+4*i);

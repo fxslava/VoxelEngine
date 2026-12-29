@@ -22,14 +22,15 @@ def check(path: Path, empty_scene=False):
         reader = csv.DictReader(src)
         require(set(flags + ids).issubset(reader.fieldnames or []), "wrong input trace schema")
         rows = {}
+        last = -1
         for record in reader:
             row = {key: int(record[key]) for key in flags + ids}
             f = row["frame"]
-            require(f not in rows and (not rows or f > last), f"frame {f}: repeated or out of order")
+            require(f > last, f"frame {f}: repeated or out of order")
             require(all(row[k] in (0, 1) for k in flags), f"frame {f}: invalid flag")
             rows[f] = row
             last = f
-    require(rows and last >= 125, "need at least 125 frames")
+    require(last >= 124, "need a trace through frame 124")
     require(all(f in rows for f in range(24, last + 1)), "incomplete trace")
 
     def expect(f, **values):
@@ -69,6 +70,8 @@ def check(path: Path, empty_scene=False):
             expect(f, focus=1, sculptTab=1-paint, paintTab=paint)
     for f in range(101, 110):
         expect(f, focus=1, sculpt=1, section=1)
+    for release in [97] + [f for f, _ in switches]:
+        expect(release, focus=1)
     for release, family in switches[3:]:
         if release + 1 <= last:
             expect(release + 1, focus=1, sculptTab=int(family == "sculpt"),

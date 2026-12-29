@@ -17,14 +17,23 @@ uint geoAvalanche(uint a) {
     a *= 0x846ca68bu;
     return a ^ (a >> 16);
 }
-uint geoKey(int3 p,uint stream) {
-    uint3 u=asuint(p);
-    // Negating two odd coordinates flips the same high bits in both
-    // products. Include each site's signs before mixing so opposing
-    // octants do not repeat. Never key the salt from the query position.
-    uint3 salt=(u>>31)*uint3(0x4275aad3u,0xc147a175u,0x153fa881u);
-    uint3 v=(u*uint3(0x9e3779b9u,0x85ebca77u,0xc2b2ae3du))^salt;
+// Distribute the unsigned multiply over a lattice origin and its offset.
+// The origin product is common to all taps and fixed offsets fold to uint
+// constants. Keep the octant salt tied to the final signed site, including
+// offsets that cross zero. The signed shift produces an all-bits sign mask.
+uint3 geoAxisKeys(int3 origin,int3 offset) {
+    const uint3 prime=uint3(0x9e3779b9u,0x85ebca77u,0xc2b2ae3du);
+    const uint3 salt=uint3(0x4275aad3u,0xc147a175u,0x153fa881u);
+    uint3 site=asuint(origin)+asuint(offset);
+    uint3 product=asuint(origin)*prime+asuint(offset)*prime;
+    return product^(asuint(asint(site)>>31)&salt);
+}
+uint geoOffsetKey(int3 origin,int3 offset,uint stream) {
+    uint3 v=geoAxisKeys(origin,offset);
     return geoAvalanche(v.x^v.y^v.z^stream);
+}
+uint geoKey(int3 p,uint stream) {
+    return geoOffsetKey(p,0,stream);
 }
 float3 geoRandom(uint h) {
     return float3(uint3(h,h>>10,h>>20)&1023u)*(1./1024.);
@@ -34,13 +43,17 @@ float geoNoise(float3 q,uint stream) {
     int3 i=int3(floor(q));
     float3 f=frac(q);
     float3 s=f*f*(3.-2.*f);
+    // Six signed axis keys and four shared XY combinations give all
+    // eight corner hashes. Preserve the avalanche and interpolation order.
+    uint3 lo=geoAxisKeys(i,0),hi=geoAxisKeys(i,1);
+    uint4 xy=uint4(lo.x,hi.x,lo.x,hi.x)^uint4(lo.yy,hi.yy);
+    uint4 bottom=xy^(lo.z^stream),top=xy^(hi.z^stream);
     float4 a=float4(
-        geoUnit(geoKey(i,stream)),geoUnit(geoKey(i+int3(1,0,0),stream)),
-        geoUnit(geoKey(i+int3(0,1,0),stream)),geoUnit(geoKey(i+int3(1,1,0),stream)));
-    i.z++;
+        geoUnit(geoAvalanche(bottom.x)),geoUnit(geoAvalanche(bottom.y)),
+        geoUnit(geoAvalanche(bottom.z)),geoUnit(geoAvalanche(bottom.w)));
     float4 b=float4(
-        geoUnit(geoKey(i,stream)),geoUnit(geoKey(i+int3(1,0,0),stream)),
-        geoUnit(geoKey(i+int3(0,1,0),stream)),geoUnit(geoKey(i+int3(1,1,0),stream)));
+        geoUnit(geoAvalanche(top.x)),geoUnit(geoAvalanche(top.y)),
+        geoUnit(geoAvalanche(top.z)),geoUnit(geoAvalanche(top.w)));
     a=lerp(a,b,s.z);
     float2 c=lerp(a.xy,a.zw,s.y);
     return lerp(c.x,c.y,s.x);
@@ -133,7 +146,7 @@ void geoBlocks(inout GeoPair pair,float3 q,uint seed,bool slab) {
     [unroll] for(int x=-1;x<=1;++x) {
         int3 offset=int3(x,y,z);
         GeoSite c;
-        c.key=geoKey(origin+offset,seed);
+        c.key=geoOffsetKey(origin,offset,seed);
         c.d=(float3(offset)-local+(geoRandom(c.key)-.5)*(slab?.42:.24))*stride;
         c.score=dot(c.d,c.d);
         if(slab) c.score-=6.*pow(geoUnit(geoAvalanche(c.key^0x79aaf893u)),23./15.625);
@@ -286,7 +299,7 @@ GeoSite geoNearest(float3 q,uint stream,out int3 owner) {
     for(int y=-1;y<=1;++y)
     [unroll] for(int x=-1;x<=1;++x) {
         int3 offset=int3(x,y,z);
-        uint key=geoKey(base+offset,stream);
+        uint key=geoOffsetKey(base,offset,stream);
         float3 delta=float3(offset)-local+.43*(geoRandom(key)-.5);
         float score=dot(delta,delta);
         bool best=score<hit.score;
@@ -337,7 +350,7 @@ GeoObject geoStone(float3 p,uint stream,uint band,float rate,float rounded,float
     for(int y=-1;y<=1;++y)
     [unroll] for(int x=-1;x<=1;++x) {
         int3 offset=int3(x,y,z);
-        uint h=geoKey(owner+offset,stream);
+        uint h=geoOffsetKey(owner,offset,stream);
         float3 d=float3(offset)+.43*(geoRandom(h)-.5)-jitter;
         float plane=max(0.,2.*dot(d,r)/max(dot(d,d),1.e-6));
         peak=max(peak,plane);

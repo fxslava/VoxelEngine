@@ -1,5 +1,6 @@
 #include "core/vgTrace.h"
 #include "core/graphicsOptions.h"
+#include "core/profiler.h"
 #include "rhi/device/graphicsDevice.h"
 #include "rhi/dxHelper.h"
 #include <stdexcept>
@@ -166,6 +167,13 @@ namespace rhi {
             frameFences[currentFrameIndex] = directQueue.signal();
             currentFrameIndex = swapChain->GetCurrentBackBufferIndex();
             vgtrace::Scope ring("Graphics ring wait",frameFences[currentFrameIndex]);
+#if defined(ENGINE_PROFILING)
+            static const bool profileRing = core::graphicsOption("ISOLITH_GEO_DISTANCE", 0, 0, 1) != 0;
+            if (profileRing) {
+                PROFILE_CPU_LANE(core::ProfileLane::Render, "Graphics ring wait");
+                directQueue.waitForFence(frameFences[currentFrameIndex]);
+            } else
+#endif
             directQueue.waitForFence(frameFences[currentFrameIndex]);
         } else {
             flush();

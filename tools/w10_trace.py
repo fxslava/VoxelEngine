@@ -15,6 +15,7 @@ SLOTS = [64, 160, 384]
 DEFAULT_BLADES = (24, 8, 3)
 MAX_BLADES = (30, 10, 3)
 VERTICES_PER_BLADE = (15, 9, 3)
+UNIQUE_VERTICES_PER_BLADE = (7, 5, 3)
 REQUIRED = ['frame', *(f's{i}' for i in range(32)), 'draw0', 'draw1', 'draw2']
 
 
@@ -26,17 +27,21 @@ def describe(numbers):
                 p95=values[math.ceil(.95*len(values))-1], maximum=values[-1], total=sum(values))
 
 
-def profile(path):
+def profile(path, warmup=0):
     # The renderer and asynchronous readback use different frame domains.
     # Do not infer frame alignment or estimate GPU time from CPU samples.
     scopes = dict(frame_cpu={}, scene_gpu={}, grass_gpu={})
     with path.open(encoding='utf-8-sig', newline='') as stream:
         for record in csv.DictReader(stream):
+            if int(record['frame']) < warmup:
+                continue
             lane, scope = record['lane'], record['scope']
             if lane == 'CPU' and scope == 'Frame':
                 target = scopes['frame_cpu']
             elif lane.startswith('GPU') and scope in ('Scene', 'Grass_Render'):
                 target = scopes['grass_gpu' if scope == 'Grass_Render' else 'scene_gpu']
+            elif lane == 'GPU Graphics (D3D12)' and scope.startswith('Grass '):
+                target = scopes.setdefault(scope, {})
             else:
                 continue
             frame = int(record['frame'])
@@ -63,19 +68,24 @@ def capacities(row):
     return [row.get(f'capacity{i}', cap) for i,cap in enumerate(SLOTS)]
 
 
-def layout(blades, slots=SLOTS):
+def layout(blades, slots=SLOTS, indexed=False):
     if len(blades) != 3 or any(not 1 <= b <= cap for b, cap in zip(blades, MAX_BLADES)):
         raise ValueError(f'Expected positive per-LOD blade counts up to {MAX_BLADES}')
-    vertices = [b*v for b,v in zip(blades, VERTICES_PER_BLADE)]
+    per_blade = UNIQUE_VERTICES_PER_BLADE if indexed else VERTICES_PER_BLADE
+    vertices = [b*v for b,v in zip(blades, per_blade)]
+    references = [b*v for b,v in zip(blades, VERTICES_PER_BLADE)]
     capacity = [n*256*v for n,v in zip(slots, vertices)]
-    return dict(slots=slots, blades_per_patch=blades, vertices_per_blade=VERTICES_PER_BLADE,
+    return dict(slots=slots, blades_per_patch=blades, vertices_per_blade=per_blade,
+                indexed=indexed, references_per_patch=references,
+                index_template_bytes=2*sum(references) if indexed else 0,
                 vertices_per_patch=vertices, vertex_capacity=capacity,
                 vertex_base=[0, capacity[0], capacity[0]+capacity[1]],
                 geometry_bytes=16*sum(capacity))
 
 
 def audit(rows, mode, blades=DEFAULT_BLADES):
-    vertices = layout(blades)['vertices_per_patch']
+    indexed = rows[0].get('indexed',0)
+    vertices = layout(blades, indexed=bool(indexed))['vertices_per_patch']
     roots = mode in ('points', 'lines')
     caps = capacities(rows[0])
     issues = []
@@ -95,6 +105,8 @@ def audit(rows, mode, blades=DEFAULT_BLADES):
             check(frame > previous, 'Duplicate or unordered frame')
             gaps += max(0, frame - previous - 1)
         previous = frame
+        check(row.get('indexed',0) == indexed and indexed in (0,1), 'Invalid or changing index layout')
+        check(s[30] <= s[0]*256, 'Instance stores exceed candidates')
         check(1 <= s[0] <= 4096 and s[1] <= s[0], 'Invalid instance window')
         check(s[0] == rows[0]['s0'] and capacities(row) == caps, 'Pool layout changed within trace')
         check(s[2] == s[1]*256 and s[2]+s[3] == s[0]*256, 'Candidate partition')
@@ -120,16 +132,23 @@ def audit(rows, mode, blades=DEFAULT_BLADES):
 
 def summarize(rows, mode, blades=DEFAULT_BLADES):
     issues, gaps = audit(rows, mode, blades)
-    patch = layout(blades, capacities(rows[0]))
+    patch = layout(blades, capacities(rows[0]), bool(rows[0].get('indexed',0)))
     chunks = rows[0]['s0']
     candidates = chunks*256
     counters = {field: describe(r[field] for r in rows) for field in rows[0] if field != 'frame'}
     visible = counters['s22']['total'] + counters['s23']['total']
     total = sum(counters[f'draw{i}']['total'] for i in range(3))
     # Logical sizes exclude allocation padding, readback, HiZ and staging.
-    sizes = dict(instances=48*candidates, geometry_by_lod=[v*16 for v in patch['vertex_capacity']],
+    sizes = dict(instances=48*candidates, index_template=patch['index_template_bytes'],
+                 geometry_by_lod=[v*16 for v in patch['vertex_capacity']],
                  refs=3*candidates*4, bits=3*candidates//8, feedback=chunks*16, chunks=chunks*32)
     workload = dict(generated_bytes=describe(sum(r[f's{19+i}'] for i in range(3))*16 for r in rows))
+    # Earlier traces have zero in reserved s30. A valid instrumented trace
+    # stores at least every newly seeded record in its initial dirty frame.
+    if any(r['s30'] for r in rows) or 'indexed' in rows[0]:
+        workload['instance_store_bytes'] = describe(r['s30']*48 for r in rows)
+    workload['reference_store_bytes'] = describe(sum(r[f'draw{i}'] for i in range(3))*4 for r in rows)
+    workload['readback_bytes_per_frame'] = chunks*16+128+(60 if patch['indexed'] else 48)
     workload['visible_patches'] = describe(r['s22']+r['s23'] for r in rows)
     workload['rendered_patches'] = describe(sum(r[f'draw{i}'] for i in range(3)) for r in rows)
     if all(f'resident{i}' in rows[0] and cap > 0 for i,cap in enumerate(patch['slots'])):
@@ -145,7 +164,8 @@ def summarize(rows, mode, blades=DEFAULT_BLADES):
         workload['drawn_blades'] = describe(sum(r[f'draw{i}']*b for i,b in enumerate(blades)) for r in rows)
         workload['drawn_vertices'] = describe(sum(r[f'draw{i}']*v for i,v in enumerate(patch['vertices_per_patch']))
                                               for r in rows)
-        workload['drawn_triangles'] = describe(sum(r[f'draw{i}']*(v//3) for i,v in enumerate(patch['vertices_per_patch']))
+        # Counts triangle-list references, unaffected by post-transform cache reuse.
+        workload['drawn_triangles'] = describe(sum(r[f'draw{i}']*(v//3) for i,v in enumerate(patch['references_per_patch']))
                                                for r in rows)
     else:
         workload['drawn_triangles'] = describe(2*r['draw0'] for r in rows)
@@ -189,7 +209,7 @@ for(const r of rows){
  r.rendered=r.draw0+r.draw1+r.draw2;
  if(report.workload.drawn_blades){
   r.blades=p.blades_per_patch.reduce((sum,n,i)=>sum+r['draw'+i]*n,0);
-  r.triangles=p.vertices_per_patch.reduce((sum,n,i)=>sum+r['draw'+i]*(n/3),0);
+  r.triangles=p.references_per_patch.reduce((sum,n,i)=>sum+r['draw'+i]*(n/3),0);
  }
 }
 $('budget').textContent=(p.geometry_bytes/1048576).toFixed(2)+' MiB';
@@ -249,23 +269,26 @@ def main():
     parser.add_argument('--profile',type=Path,help='profile.csv.frames.csv from the same run')
     parser.add_argument('--baseline',type=Path,help='matched controls with distributions off')
     parser.add_argument('--require-draw',action='store_true')
+    parser.add_argument('--warmup',type=int,default=0,help='Ignore earlier frame numbers in each data source')
     args = parser.parse_args()
     try:
         layout(args.blades)
     except ValueError as exc:
         parser.error(str(exc))
-    rows = load(args.trace)
+    rows = [r for r in load(args.trace) if r['frame'] >= args.warmup]
+    if not rows:
+        parser.error('No readbacks after warmup')
     summary = summarize(rows,args.mode,args.blades)
     if args.require_draw and not summary['drawn_instances']:
         summary['violations'].append(dict(frame=rows[-1]['frame'],reason='No indirect instances drawn'))
     if args.profile:
-        summary['profile_ms'] = profile(args.profile)
+        summary['profile_ms'] = profile(args.profile,args.warmup)
     if args.baseline:
         if not args.profile:
             parser.error('--baseline requires --profile')
-        baseline = summary['baseline_ms'] = profile(args.baseline)
+        baseline = summary['baseline_ms'] = profile(args.baseline,args.warmup)
         summary['mean_delta_ms'] = {k:v['mean']-baseline[k]['mean']
-                                    for k,v in summary['profile_ms'].items() if v and baseline[k]}
+                                    for k,v in summary['profile_ms'].items() if v and baseline.get(k)}
     args.output.mkdir(parents=True,exist_ok=True)
     data = json.dumps(dict(rows=rows,summary=summary),allow_nan=False).replace('<',r'\u003c')
     (args.output/'trace.html').write_text(HTML.replace('DATA_JSON',data),encoding='utf-8')

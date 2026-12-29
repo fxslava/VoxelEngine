@@ -7,18 +7,21 @@ import numpy as np
 from PIL import Image,ImageDraw,ImageFont
 
 
-def frame_index(folder):
+def frame_index(folder,tiling):
     run=json.loads((folder/"run.json").read_text(encoding="utf-8-sig"))
     events=json.loads((folder/"actions.json").read_text(encoding="utf-8-sig"))
+    actual=float(run['env'].get('ISOLITH_GEO_TILING',1))
     paths={}
     view=None
     for event in events:
         if event["op"]=="geology":
             view=event.get("view",view)
-        if event["op"]!="capture": continue
+            actual=float(event.get("tiling",actual))
+        if event["op"]!="capture" or actual!=tiling: continue
         path=folder/f"frame-{event['atFrame']+1}.png"
         if not path.is_file(): continue
         paths[event.get("label","").lower()]=path
+        if view==0 and event.get("label","").lower()==f"{actual:g}x": paths["lit"]=path
         if view==23: paths["pitch"]=path
         if view==21: paths["coverage"]=path
         if view==1: paths["albedo"]=path
@@ -42,8 +45,8 @@ def q(values):
     return dict(zip(("p05","p50","p95"),map(float,np.percentile(values,[5,50,95]))))
 
 
-def capture(folder):
-    paths,env,pose=frame_index(folder)
+def capture(folder,tiling):
+    paths,env,pose=frame_index(folder,tiling)
     density=float(env.get("ISOLITH_GEO_DENSITY",170))
     refinement=int(env.get("ISOLITH_GEO_REFINEMENT",0))
     base=2000/(4096*16*(2**refinement))
@@ -64,7 +67,7 @@ def capture(folder):
     pitch=base*np.exp2(lod)
     mid=exact&valid&(lod>.1)&(lod<6.9)
     inferred=q((distance/pitch)[mid])
-    stats=dict(directory=str(folder),density=density,refinement=refinement,baseMm=base*1000,
+    stats=dict(directory=str(folder),tiling=tiling,density=density,refinement=refinement,baseMm=base*1000,
                dimensions=list(reversed(terrain.shape)),pose=pose,terrain=int(terrain.sum()),
                coverageExact=float(exact.sum()/terrain.sum()),fallback=float(fallback.sum()/terrain.sum()),
                uncovered=float(missing.sum()/terrain.sum()),pitchVisible=int((valid&terrain).sum()),
@@ -100,7 +103,7 @@ def summarize(case,regions):
             level=q(lod),pitchMm=q(case["pitch"][valid]*1000),pixelsPerVoxel=q(px),
             floorLevelFraction=float(np.mean(lod<.03)),over2px=float(np.mean(px>2)),
             over4px=float(np.mean(px>4)),over8px=float(np.mean(px>8)),
-            voxelsPerSandGrain=q((128/(.86*6*18*32))/case["pitch"][valid]),
+            voxelsPerSandGrain=q((128/(.86*6*18*32*output['tiling']))/case["pitch"][valid]),
             contrast={})
     for label in ("lit","bumpao","bump","ambient","direct","albedo","ao","clay","detail","combined"):
         if label not in case["paths"]: continue
@@ -160,7 +163,7 @@ def draw(out,cases):
         for k,raster in enumerate((raw,level),1):
             canvas.paste(Image.fromarray(np.uint8(raster)).resize((width,234),Image.Resampling.NEAREST),(width*k,y))
         pct=100*s["coverageExact"]
-        label=f"Density {s['density']:g}    Refine {s['refinement']}    Exact {pct:.2f}%"
+        label=f"{s['tiling']:g}x    Density {s['density']:g}    Refine {s['refinement']}    Exact {pct:.2f}%"
         d.text((10,y+241),label,font=font,fill="white")
         label=f"Nearest quartile    {roi['pixelsPerVoxel']['p50']:.2f} px median    {100*roi['over4px']:.1f}% over 4 px"
         d.text((width+10,y+241),label,font=font,fill="white")
@@ -172,10 +175,22 @@ def draw(out,cases):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out",type=Path,required=True)
+    p.add_argument("--scale",type=float,help="Compare a single captured tiling across runs")
     p.add_argument("folders",nargs="+",type=Path)
     args=p.parse_args()
     args.out.mkdir(exist_ok=True,parents=True)
-    cases=[capture(folder) for folder in args.folders]
+    cases=[]
+    for folder in args.folders:
+        events=json.loads((folder/"actions.json").read_text(encoding="utf-8-sig"))
+        scales=sorted({float(e["tiling"]) for e in events if e["op"]=="geology" and "tiling" in e})
+        if not scales:
+            env=json.loads((folder/"run.json").read_text(encoding="utf-8-sig"))["env"]
+            scales=[float(env.get("ISOLITH_GEO_TILING",1))]
+        if args.scale is not None:
+            if args.scale not in scales: raise ValueError(f"{folder} has no {args.scale:g}x capture")
+            scales=[args.scale]
+        for scale in scales:
+            cases.append(capture(folder,scale))
     if any(c["stats"]["pose"]!=cases[0]["stats"]["pose"] for c in cases):
         raise ValueError("Camera poses differ")
     common=np.logical_and.reduce([c["valid"] for c in cases])
@@ -192,14 +207,14 @@ def main():
     (args.out/"pitch.json").write_text(json.dumps(result,indent=2))
     with (args.out/"pitch.csv").open("w",newline="") as f:
         writer=csv.writer(f)
-        writer.writerow(["density","refinement","exactPct","region","n","distanceMedianM","medianLOD",
+        writer.writerow(["tiling","density","refinement","exactPct","region","n","distanceMedianM","medianLOD",
                          "floorPct","pitchMedianMm","pxP50","pxP95","over4Pct","over8Pct","litRMS","albedoRMS","aoRMS"])
         for c in rows:
             for region,v in c["regions"].items():
                 def rms(label):
                     item=v["contrast"].get(label) or {}
                     return item.get("gradientRMS")
-                row=[c["density"],c["refinement"],100*c["coverageExact"],region,v["n"],v["distanceM"]["p50"],
+                row=[c["tiling"],c["density"],c["refinement"],100*c["coverageExact"],region,v["n"],v["distanceM"]["p50"],
                      v["level"]["p50"],100*v["floorLevelFraction"],v["pitchMm"]["p50"],v["pixelsPerVoxel"]["p50"],
                      v["pixelsPerVoxel"]["p95"],100*v["over4px"],100*v["over8px"],rms("bumpao") or rms("lit"),rms("albedo"),rms("ao")]
                 writer.writerow(row)

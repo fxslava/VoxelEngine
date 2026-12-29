@@ -1,0 +1,168 @@
+#pragma once
+#include "contract.h"
+#include "core/virtualResidency.h"
+#include <tuple>
+
+namespace wave6 {
+inline U mix(U v) { v ^= v>>16; v*=0x7feb352du; v^=v>>15; v*=0x846ca68bu; return v^(v>>16); }
+struct Hash {
+    U operator()(Key k) const { return mix(U(k.x)*73856093u ^ U(k.y)*19349663u ^ U(k.z)*83492791u ^ U(k.lod)*2654435761u); }
+};
+inline int divFloor(int p,int n) { return p/n - (p%n<0); }
+inline bool operator<(Key a,Key b) {
+    return std::tie(a.lod,a.z,a.y,a.x)<std::tie(b.lod,b.z,b.y,b.x);
+}
+struct MaterialCamera {
+    float x,y,z;
+    const core::virtualPages::Vista* bootstrap = nullptr;
+};
+inline float span(const Settings& s, int lod) {
+    return (s.step/16.f)*float(4 << (lod+4));
+}
+inline bool overlaps(Key k, const Settings& s, const core::virtualPages::Bounds& box) {
+    const auto width=span(s,k.lod);
+    const float p[]={s.ox+k.x*width,s.oy+k.y*width,s.oz+k.z*width};
+    // Include a sample on both faces for the filter and normal stencil.
+    for (int i=0;i<3;++i)
+        if (p[i]+width < box[i] || p[i]-.25f*width > box[i+3]) return false;
+    return true;
+}
+
+// The low sample of a filter can land anywhere in this 4^3 brick. At the
+// parent level the upper tap may cross a face even when both child taps
+// were local. Map the entire half-open interval, including negative axes.
+template<class Visit>
+void coverTaps(Key child, int level, Visit visit) {
+    const int ratio=1 << (level-child.lod);
+    const auto lo=[ratio](int x){return divFloor(x,ratio);};
+    const auto hi=[ratio](int x){return divFloor(4*x+4+ratio-1,4*ratio);};
+    for (int z=lo(child.z);z<=hi(child.z);++z)
+        for (int y=lo(child.y);y<=hi(child.y);++y)
+            for (int x=lo(child.x);x<=hi(child.x);++x)
+                visit(Key{x,y,z,level});
+}
+
+class MaterialFrontier {
+    struct Request {
+        Key key;
+        float distSq;
+        bool guaranteed;
+        bool exact;
+    };
+    // GPU feedback is unordered. Build a reusable, open-addressed CPU
+    // frontier instead of allocating a map node for every support tap.
+    std::vector<U> slots;
+    std::vector<Request> entries;
+    U bucket(Key key) const {
+        U mask=U(slots.size()-1);
+        U i=Hash{}(key)&mask;
+        while (slots[i] && !(entries[slots[i]-1].key==key)) i=(i+1)&mask;
+        return i;
+    }
+    void note(Key key,float distance,bool root,bool exact) {
+        if ((entries.size()+1)*2>slots.size()) {
+            slots.assign(slots.size()*2,0u);
+            for (U j=0;j<entries.size();++j) slots[bucket(entries[j].key)]=j+1;
+        }
+        auto& i=slots[bucket(key)];
+        if (i) {
+            auto& e=entries[i-1];
+            core::virtualPages::merge(e,distance,root);
+            e.exact|=exact;
+        } else {
+            entries.push_back({key,distance,root,exact});
+            i=U(entries.size());
+        }
+    }
+
+    void bootstrap(const MaterialCamera& eye,const Settings& s) {
+        const auto w=span(s,3);
+        const float origin[]={s.ox,s.oy,s.oz};
+        const float camera[]={eye.x,eye.y,eye.z};
+        for (const auto& region:*eye.bootstrap) {
+            int lo[3],hi[3];
+            for (int i=0;i<3;++i) {
+                // Clip before converting. An occupied coarse geometry
+                // root can span the whole material grid.
+                const float a=std::max(camera[i]-2*w,region[i]);
+                const float b=std::min(camera[i]+2*w,region[i+3]);
+                lo[i]=int(std::floor((a-origin[i])/w));
+                hi[i]=a>b ? lo[i]-1 : int(std::floor((b-origin[i])/w+.25f));
+            }
+            for (int z=lo[2];z<=hi[2];++z)
+                for (int y=lo[1];y<=hi[1];++y)
+                    for (int x=lo[0];x<=hi[0];++x) {
+                        auto dx=(x+.5f)*w+s.ox-eye.x;
+                        auto dy=(y+.5f)*w+s.oy-eye.y;
+                        auto dz=(z+.5f)*w+s.oz-eye.z;
+                        note({x,y,z,3},dx*dx+dy*dy+dz*dz,true,false);
+                    }
+        }
+    }
+
+public:
+    U exact=0, exactHits=0, roots=0, unfunded=0, total=0;
+    template<class Cache>
+    void plan(const std::vector<Key>& input,const Settings& s,const MaterialCamera& eye,
+              Cache& cache,uint64_t epoch,U limit,std::vector<Key>& need) {
+        exact=exactHits=roots=unfunded=0;
+        entries.clear();
+        if (slots.empty()) slots.resize(1024);
+        std::fill(slots.begin(),slots.end(),0u);
+        if (eye.bootstrap) bootstrap(eye,s);
+        for (auto k:input) {
+            if (k.lod < -4 || k.lod > 3) continue;
+            const auto w=span(s,k.lod);
+            float dx=(k.x+.5f)*w+s.ox-eye.x;
+            float dy=(k.y+.5f)*w+s.oy-eye.y;
+            float dz=(k.z+.5f)*w+s.oz-eye.z;
+            float d=dx*dx+dy*dy+dz*dz;
+            note(k,d,k.lod==3,true);
+            if (k.lod<3) coverTaps(k,3,[&](Key parent){note(parent,d,true,false);});
+        }
+
+        // Fund a deterministic partition BEFORE pinning hits. Pinning the
+        // previous screen's entire budget can otherwise permanently block
+        // a missed parent. A bounded cache must converge even at rest.
+        auto before=[](const Request& a,const Request& b) {
+            return core::virtualPages::before(a.key.lod,a.guaranteed,a.distSq,a.key,
+                                              b.key.lod,b.guaranteed,b.distSq,b.key);
+        };
+        total=U(entries.size());
+        auto funded=std::min(total,cache.capacity());
+        unfunded=total-funded;
+        if (unfunded)
+            std::nth_element(entries.begin(),entries.begin()+funded,entries.end(),before);
+        U missing=0;
+        for (U i=0;i<entries.size();++i) {
+            const auto r=entries[i];
+            exact+=r.exact;
+            roots+=r.guaranteed;
+            if (i>=funded) continue;
+            if (cache.touch(r.key,epoch,r.exact)) exactHits+=r.exact;
+            else entries[missing++]=r;
+        }
+        entries.resize(missing);
+        auto count=core::virtualPages::grants(missing,limit,cache.capacity()-cache.size(),cache.size());
+        if (!count) return;
+        std::partial_sort(entries.begin(),entries.begin()+count,entries.end(),before);
+        for (U i=0;i<count;++i) need.push_back(entries[i].key);
+        if (count<=cache.capacity()-cache.size()) return;
+
+        // A ready intermediate level may be sharper than the bootstrap.
+        // Keep its complete filter footprint while refinement is pending.
+        for (const auto& r:entries) {
+            if (r.key.lod>=2) continue;
+            core::virtualPages::ancestors(r.key.lod,[](int l){return l<2;},
+                [](int l){return l+1;},[&](int level){
+                    bool complete=true;
+                    coverTaps(r.key,level,[&](Key k){complete &= cache.ready(k);});
+                    if (complete) coverTaps(r.key,level,[&](Key k){cache.touch(k,epoch,true);});
+                    return !complete;
+                });
+        }
+        cache.pressure(epoch,count);
+    }
+    U misses() const { return U(entries.size())+unfunded; }
+};
+} // namespace wave6

@@ -69,14 +69,13 @@ public:
             return;
         }
         if (dirty.isEmpty()) return;
-        for (auto& [key, entry] : current_) {
+        core::virtualPages::refresh(current_,[&](Key key) {
             const auto query=csgCoarseQueryBounds(
                     world, pageKeyX(key), pageKeyY(key), pageKeyZ(key), pageKeyLod(key));
-            if (boundsOverlap(dirty,query) && (regions.empty() ||
+            return boundsOverlap(dirty,query) && (regions.empty() ||
                     std::any_of(regions.begin(),regions.end(),
-                                [&](const auto& box){ return boundsOverlap(box,query); })))
-                entry.dirty = true;
-        }
+                                [&](const auto& box){ return boundsOverlap(box,query); }));
+        }, [](Key, Entry& entry){ entry.dirty = true; });
     }
 
     // Only the just-completed GPU readback establishes which levels of

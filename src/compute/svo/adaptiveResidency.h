@@ -43,7 +43,7 @@ public:
 
     static bool cameraCut(float dx, float dy, float dz, float pitch, unsigned halfExtent) {
         const float reach=pitch*SVO_PAGE_DIM*halfExtent;
-        return std::abs(dx)>reach || std::abs(dy)>reach || std::abs(dz)>reach;
+        return core::virtualPages::cut(dx,dy,dz,reach);
     }
 
     void reset() { *this = {}; }
@@ -100,7 +100,7 @@ public:
     }
 
     static uint64_t retainSince(uint64_t tick, bool slack) {
-        return enabled() && slack ? tick - std::min<uint64_t>(24,tick) : UINT64_MAX;
+        return core::virtualPages::retainSince(tick, enabled() && slack);
     }
 
     // One disjoint camera cover. A page may be a measured empty answer.

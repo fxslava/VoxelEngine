@@ -30,8 +30,7 @@ namespace compute::svo {
             auto it = nearest.find(key);
             if (it == nearest.end()) { nearest.emplace(key, Entry{ distSq, guaranteed, demand }); return; }
             it->second.demand = stronger(it->second.demand, demand);
-            it->second.distSq     = std::min(it->second.distSq, distSq);
-            it->second.guaranteed = it->second.guaranteed || guaranteed;
+            core::virtualPages::merge(it->second, distSq, guaranteed);
         };
 
         for (const NeededChunk& chunk : needed) {
@@ -42,11 +41,12 @@ namespace compute::svo {
         for (const NeededChunk& chunk : needed) {
             if (chunk.key == kInvalidPageKey) continue;
 
-            PageKey key = chunk.key;
-            while (pageKeyLod(key) + 1u < maxLod) {
-                key = parentKeyOf(key);
-                note(key, chunk.distSq, chunk.guaranteed, chunk.demand);
-            }
+            core::virtualPages::ancestors(chunk.key,
+                [maxLod](PageKey key){return pageKeyLod(key) + 1u < maxLod;}, parentKeyOf,
+                [&](PageKey key){
+                    note(key, chunk.distSq, chunk.guaranteed, chunk.demand);
+                    return true;
+                });
         }
 
         needed.clear();
@@ -61,16 +61,9 @@ namespace compute::svo {
                   [](const AdditionCandidate& a, const AdditionCandidate& b) {
                       if (a.demand.priority != b.demand.priority)
                           return a.demand.priority < b.demand.priority;
-                      const uint32_t la = pageKeyLod(a.key);
-                      const uint32_t lb = pageKeyLod(b.key);
-                      if (la != lb) return la > lb;
-
-                      // Then the vista, because a clipmap with a chunk missing is a hole
-                      // and a feedback chunk that waits a frame is a blurry pixel.
-                      if (a.guaranteed != b.guaranteed) return a.guaranteed;
-
-                      if (a.distSq != b.distSq) return a.distSq < b.distSq;
-                      return a.key < b.key;
+                      return core::virtualPages::before(
+                          pageKeyLod(a.key),a.guaranteed,a.distSq,a.key,
+                          pageKeyLod(b.key),b.guaranteed,b.distSq,b.key);
                   });
     }
 
@@ -78,10 +71,9 @@ namespace compute::svo {
         std::sort(queue.begin(), queue.end(),
                   [](const EvictionCandidate& a, const EvictionCandidate& b) {
                       // Only independent leaves reach this comparator.
-                      if (a.retention != b.retention) return a.retention > b.retention;
-                      if (a.lastVisibleFrame != b.lastVisibleFrame)
-                          return a.lastVisibleFrame < b.lastVisibleFrame;
-                      return a.key < b.key;
+                      return core::virtualPages::evictFirst(
+                          a.retention,a.lastVisibleFrame,a.key,
+                          b.retention,b.lastVisibleFrame,b.key);
                   });
     }
 
@@ -151,10 +143,11 @@ namespace compute::svo {
                        std::vector<GeometryOperation>& out) {
         out.clear();
 
-        out.reserve(std::min<size_t>(meshBudget, additions.size()));
+        const auto grants = core::virtualPages::grants(additions.size(),meshBudget,freeSlots.size(),evictions.size());
+        out.reserve(grants);
         size_t free = 0, victim = 0;
         for (const AdditionCandidate& addition : additions) {
-            if (out.size() == meshBudget) break;
+            if (out.size() == grants) break;
             GeometryOperation op;
             op.addKey = addition.key;
             op.demand = addition.demand;

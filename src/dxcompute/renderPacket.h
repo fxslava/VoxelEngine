@@ -2,6 +2,7 @@
 #include "compute/svo/svoWorldConfig.h"
 #include "rhi/resources/gpuResource.h"
 #include "core/pageIdFeedback.h"
+#include "core/virtualResidency.h"
 #include <vector>
 
 namespace compute::render {
@@ -16,6 +17,7 @@ namespace compute::render {
     public:
         struct Range { unsigned lod, first, count; };
         svo::SvoWorldConfig world{};
+        core::virtualPages::Vista materialVista;
         rhi::gpuBuffer* commands = nullptr;
         D3D12_VERTEX_BUFFER_VIEW view{};
         // Read-only section snapshot, bound to the same fences as view.

@@ -1,5 +1,5 @@
 #pragma once
-#include "contract.h"
+#include "frontier.h"
 #include <DirectXPackedVector.h>
 #include <algorithm>
 #include <cmath>
@@ -10,28 +10,25 @@
 #include <tuple>
 
 namespace wave6 {
-inline U mix(U v) { v ^= v>>16; v*=0x7feb352du; v^=v>>15; v*=0x846ca68bu; return v^(v>>16); }
-struct Hash {
-    U operator()(Key k) const { return mix(U(k.x)*73856093u ^ U(k.y)*19349663u ^ U(k.z)*83492791u ^ U(k.lod)*2654435761u); }
-};
-inline int divFloor(int p,int n) { return p/n - (p%n<0); }
 struct Ticket { U slot, generation; };
 class Cache {
-    struct Node { Key key; U gen=0; uint64_t use=0; bool ready=false; };
+    struct Node { Key key; U gen=0; uint64_t use=0; bool ready=false; uint64_t visible=0; bool dirty=false; };
     std::vector<Node> nodes;
     std::list<U> lru;
     std::vector<std::list<U>::iterator> links;
     std::unordered_map<Key,U,Hash> map;
+    std::vector<U> victims;
+    bool ranked=false;
 public:
     // Diagnostics observe ownership only. An allocation still needs publish().
     using Observer = void(*)(const char*, Key, U, U);
     Observer observe = nullptr;
     explicit Cache(U capacity):nodes(capacity),links(capacity){ clear(); }
     void clear(){
-        map.clear(); lru.clear();
+        map.clear(); lru.clear(); ranked=false; victims.clear();
         for(U i=0;i<nodes.size();++i) {
             if(observe && nodes[i].use) observe("reset",nodes[i].key,i,nodes[i].gen);
-            ++nodes[i].gen; nodes[i].use=0; nodes[i].ready=false;
+            nodes[i]={Key{},nodes[i].gen+1};
             links[i]=lru.insert(lru.end(),i);
         }
     }
@@ -45,24 +42,84 @@ public:
         lru.splice(lru.end(),lru,links[s]);
         return {s,nodes[s].gen};
     }
+    bool ready(Key k)const {
+        auto i=map.find(k);
+        return i!=map.end() && nodes[i->second].ready;
+    }
+    bool touch(Key k,uint64_t epoch,bool visible) {
+        auto i=map.find(k);
+        if (i==map.end()) return false;
+        auto& n=nodes[i->second];
+        n.use=epoch;
+        if (visible) n.visible=epoch;
+        return n.ready;
+    }
+    U evictions=0, refreshes=0;
+    void begin() { ranked=false; victims.clear(); evictions=refreshes=0; }
+    void pressure(uint64_t epoch,U grants) {
+        ranked=true;
+        const auto since=core::virtualPages::retainSince(epoch,true);
+        for (U i=0;i<capacity();++i) {
+            const auto& n=nodes[i];
+            if (n.use!=epoch && (n.ready || n.dirty)) victims.push_back(i);
+        }
+        // Unpublished work is not supply. With no spare slots, prefer
+        // replacing an invalidated or cold page over recent coverage.
+        auto priority=[since](const Node& n) {
+            return n.dirty ? 2u : unsigned(core::virtualPages::cold(n.visible,since));
+        };
+        auto count=std::min<size_t>(grants,victims.size());
+        std::partial_sort(victims.begin(),victims.begin()+count,victims.end(),[&](U i,U j){
+            const auto& a=nodes[i]; const auto& b=nodes[j];
+            return core::virtualPages::evictFirst(priority(a),a.visible,a.key,
+                                                  priority(b),b.visible,b.key);
+        });
+        victims.resize(count);
+        std::reverse(victims.begin(),victims.end());
+    }
+    U invalidate(const Settings& s) {
+        U count=0;
+        core::virtualPages::refresh(map,[&](Key key) {
+            return std::any_of(s.dirty.begin(),s.dirty.end(),[&](const auto& region) {
+                return overlaps(key,s,region);
+            });
+        },[&](Key key,U slot) {
+            auto& n=nodes[slot];
+            n.ready=false; n.dirty=true; ++n.gen; ++count;
+            if (observe) observe("dirty",key,slot,n.gen);
+        });
+        return count;
+    }
     Ticket reserve(Key k,uint64_t epoch) {
+        if (const auto i=map.find(k); i!=map.end()) {
+            auto& n=nodes[i->second];
+            if (!n.dirty) return {~0u,0};
+            n.dirty=false; ++refreshes;
+            if (observe) observe("refresh",k,i->second,n.gen);
+            return find(k,epoch);
+        }
         // Only the oldest unpinned slot can be reused. GPU consumers retire
         // in direct queue order, host input is copied to a fenced frame ring.
-        U s=lru.front(); auto& n=nodes[s];
+        U s=lru.front();
+        if (ranked && size()==capacity()) {
+            if (victims.empty()) return {~0u,0};
+            s=victims.back(); victims.pop_back();
+        }
+        auto& n=nodes[s];
         if(n.use==epoch) {
             if(observe) observe("pinned",k,s,n.gen);
             return {~0u,0};
         }
         if(n.use) {
             if(observe) observe("evict",n.key,s,n.gen);
-            map.erase(n.key);
+            map.erase(n.key); ++evictions;
         }
         n={k,n.gen+1,epoch,false}; map[k]=s;
         if(observe) observe("reserve",k,s,n.gen);
         return find(k,epoch);
     }
     bool publish(Ticket t) {
-        if(t.slot>=nodes.size() || nodes[t.slot].gen!=t.generation)return false;
+        if(t.slot>=nodes.size() || nodes[t.slot].gen!=t.generation || !nodes[t.slot].use || nodes[t.slot].dirty)return false;
         nodes[t.slot].ready=true;return true;
     }
     template<class F> void resident(F&& f)const{
@@ -129,6 +186,13 @@ class Atlas {
     }
 public:
     Cache decoded;
+    MaterialFrontier frontier;
+    U invalidated=0;
+    U invalidate(Settings& s) {
+        invalidated=s.dirty.empty() ? 0u : decoded.invalidate(s);
+        s.dirty.clear();
+        return invalidated;
+    }
     std::vector<Job> jobs;
     std::vector<Update> updates;
     std::vector<uint16_t> features;
@@ -141,11 +205,20 @@ public:
     }
     bool configure(const Settings& s) {
         if(s.lod<5||s.lod>7||(s.components!=32&&s.components!=256)||!(s.step>0))throw std::invalid_argument("Wave6 layout");
-        bool changed=!stride || std::tie(s.scene,s.source,s.field,s.lod,s.components,s.seed,s.ox,s.oy,s.oz,s.step)!=
-            std::tie(prev.scene,prev.source,prev.field,prev.lod,prev.components,prev.seed,prev.ox,prev.oy,prev.oz,prev.step);
+        bool changed=!stride || std::tie(s.scene,s.source,s.geology,s.field,s.lod,s.components,s.seed,s.ox,s.oy,s.oz,s.step)!=
+            std::tie(prev.scene,prev.source,prev.geology,prev.field,prev.lod,prev.components,prev.seed,prev.ox,prev.oy,prev.oz,prev.step);
         if(changed){
-            load(s);stride=s.components;
-            features.resize((surface.capacity()*16+solid.capacity()*64)*stride);
+            stride=s.components;
+            if (s.geology) {
+                // Geology has no latent input. A four-byte sentinel keeps
+                // the shared raw descriptor valid across layout switches.
+                side=0;
+                field.clear();
+                features.assign(2,0);
+            } else {
+                load(s);
+                features.resize((surface.capacity()*16+solid.capacity()*64)*stride);
+            }
             surface.clear();solid.clear();
         }
         bool reset=changed || s.gain!=prev.gain;
@@ -154,14 +227,23 @@ public:
         // no live density dependency. The renderer applies the current normal.
         prev=s; return reset;
     }
-    Batch plan(const std::vector<Key>& demand, Settings& s, U limit){
+    Batch plan(const std::vector<Key>& demand, Settings& s, U limit, const MaterialCamera* eye=nullptr){
         configure(s); ++epoch;
         jobs.clear();updates.clear();tickets.clear();
-        s.requested=U(demand.size());s.hits=0;
+        decoded.begin();
+        if (s.geology) limit=std::min(limit,U(std::max(1,s.geoBatch)));
         std::vector<Key> need;
-        for(auto k:demand) {
-            if(decoded.find(k,epoch).slot!=~0u)++s.hits;
-            else if(s.decode && need.size()<limit)need.push_back(k);
+        if (eye) {
+            frontier.plan(demand,s,*eye,decoded,epoch,s.decode?limit:0u,need);
+            s.requested=frontier.total;
+            s.hits=s.requested-frontier.misses();
+        } else {
+            // Ordered explicit requests used by the standalone W6 oracle.
+            s.requested=U(demand.size());s.hits=0;
+            for(auto k:demand) {
+                if(decoded.find(k,epoch).slot!=~0u && decoded.ready(k))++s.hits;
+                else if(s.decode && need.size()<limit)need.push_back(k);
+            }
         }
         for(auto k:need){
             if(k.lod<-4||k.lod>3)continue;
@@ -169,6 +251,12 @@ public:
             int x=divFloor(k.x,n),y=divFloor(k.y,n),z=divFloor(k.z,n);
             Job j{};j.key=k;j.seed=s.seed;j.latentLod=s.lod;j.components=stride;
             j.ox=s.ox;j.oy=s.oy;j.oz=s.oz;j.step=s.step;j.gain=s.gain;j.layer=1;
+            if (s.geology) {
+                auto t=decoded.reserve(k,epoch);if(t.slot==~0u)break;
+                j.slot=t.slot; tickets.push_back(t);jobs.push_back(j);
+                preview[j.slot]=0;
+                continue;
+            }
             j.flags=side&&x>=0&&z>=0&&x<int(side)-1&&z<int(side)-1;
             bool valid=true;
             for(int i=0;i<4;++i) valid&=(j.surface[i]=vectorAt(x+(i&1),0,z+(i>>1),true))!=~0u;

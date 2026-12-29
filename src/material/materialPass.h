@@ -23,7 +23,7 @@ class MaterialPass {
     using Key=wave6::Key;
     using Sample=wave6::Sample;
     using Batch=wave6::Batch;
-    static constexpr U capacity=65536, tableBytes=capacity*36, feedbackBytes=(capacity+2)*4;
+    static constexpr U capacity=65536, tableBytes=capacity*36, feedbackBytes=(capacity+5)*4;
     static constexpr U batchSize=2048;
     static constexpr auto psRead=D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE; // Deferred shading and probe radiance hits
     static constexpr auto csRead=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -36,19 +36,21 @@ class MaterialPass {
     struct Record {
         U frame=0,requested=0,active=0,hits=0,generated=0,pending=0,traffic=0,overflows=0;
         float micros=0;
+        U exact=0,exactHits=0,roots=0,unfunded=0,evicted=0,invalidated=0,refreshed=0;
     };
     struct Ring {
         Buffer feedback, staging, jobs, table, time;
         rhi::bindlessIndex jobView,oldView;
         std::unique_ptr<Buffer> retired;
         DirectX::XMFLOAT4 camera{};
-        U scene=0,geometry=0;
+        U scene=0,geometry=0,source=0;
         Record row;
     };
     graphicsDevice* device;
     ID3D12RootSignature* root;
     rhi::PipelineManager* manager;
-    ID3D12PipelineState *clear=nullptr,*gather=nullptr,*decode=nullptr;
+    ID3D12PipelineState *clear=nullptr,*gather=nullptr,*decode=nullptr,*inspect=nullptr;
+    bool policy=true;
     Microsoft::WRL::ComPtr<ID3D12QueryHeap> queries;
     uint64_t frequency=1;
     std::vector<std::unique_ptr<Ring>> frames;
@@ -112,6 +114,9 @@ class MaterialPass {
         if (compute::svo::wave41Tracing())
             atlas.observeResidency(traceMaterial<0>,traceMaterial<1>,traceMaterial<2>);
         auto path=core::getAssetFullPath(L"shaders/w6Feedback.hlsl");
+        policy=core::graphicsOption("ISOLITH_MATERIAL_POLICY",1,0,1)!=0;
+        if(core::graphicsOption("ISOLITH_MATERIAL_COVERAGE",0,0,1))
+            inspect=manager->getComputePSO("W12Inspect",{path,L"Inspect",L"cs_6_2",{}});
         clear=manager->getComputePSO("W6Clear",{path,L"Clear",L"cs_6_2",{}});
         std::vector<rhi::ShaderMacro> feedbackDefines;
         if(core::renderingOption("ISOLITH_W6_COALESCE", device->integratedProfile()))
@@ -146,7 +151,9 @@ class MaterialPass {
         }
         if(auto p=std::getenv("ISOLITH_MATERIAL_TRACE")){
             trace.open(p);
-            trace<<"frame,requested,active,hits,generated,pending,misses,gpu_us,latent_bytes,decoded_bytes,index_bytes,scratch_bytes,traffic_bytes,feedback_overflow\n";
+            trace<<"frame,requested,active,hits,generated,pending,misses,gpu_us,latent_bytes,decoded_bytes,index_bytes,scratch_bytes,traffic_bytes,feedback_overflow,"
+                   "exact_requests,exact_hits,roots,capacity_deficit,evicted,invalidated,refreshed,"
+                   "visible_pixels,exact_pixels,fallback_pixels,uncovered_pixels\n";
         }
         if(auto p=std::getenv("ISOLITH_MATERIAL_FREEZE"))freeze=U(std::atoi(p));
     }
@@ -178,24 +185,32 @@ class MaterialPass {
             dumpRing=nullptr;
         }
         if(trace.is_open()) {
+            auto counters=static_cast<const U*>(f.feedback.mapForRead(feedbackBytes));
+            if(!counters) throw std::runtime_error("Material counters unavailable");
+            const auto exact=counters[2+capacity],fallback=counters[3+capacity],holes=counters[4+capacity];
+            r.overflows=counters[1];
+            f.feedback.unmapAfterRead();
             trace<<r.frame<<','<<r.requested<<','<<r.active<<','<<r.hits<<','<<r.generated<<','<<r.pending<<','
                  <<r.requested-r.hits<<','<<r.micros<<','<<(latent?latent->getSize():atlas.features.size()*2)<<','
-                 <<pool.getSize()<<','<<tableBytes<<','<<(scratch+cudaScratch)<<','<<r.traffic<<','<<r.overflows<<'\n';
+                 <<pool.getSize()<<','<<tableBytes<<','<<(scratch+cudaScratch)<<','<<r.traffic<<','<<r.overflows<<','
+                 <<r.exact<<','<<r.exactHits<<','<<r.roots<<','<<r.unfunded<<','<<r.evicted<<','
+                 <<r.invalidated<<','<<r.refreshed<<','<<exact+fallback+holes<<','<<exact<<','
+                 <<fallback<<','<<holes<<'\n';
         }
         r={};
     }
-    void readDemand(Ring& f,const LightingData& light) {
+    bool readDemand(Ring& f,const LightingData& light) {
         auto& s=wave6::settings;
         demand.clear();
-        if(!f.row.frame)return;
+        if(!f.row.frame)return false;
         finish(f);
         auto cam=f.camera;
-        if(f.scene!=s.scene||(s.geometry-f.geometry)>frames.size()||
-           std::abs(cam.x-light.cameraPos.x)+std::abs(cam.y-light.cameraPos.y)+std::abs(cam.z-light.cameraPos.z)>128*s.step)return;
+        if(f.scene!=s.scene || f.source!=s.source || (s.geometry-f.geometry)>frames.size() ||
+           core::virtualPages::cut(cam.x-light.cameraPos.x,cam.y-light.cameraPos.y,
+                                  cam.z-light.cameraPos.z,128*s.step))return false;
         auto p=static_cast<const U*>(f.feedback.mapForRead(feedbackBytes));
         if(!p) throw std::runtime_error("Material feedback readback failed");
         U count=std::min(p[0],capacity);
-        f.row.overflows=p[1];
         for(U i=0;i<count;++i){
             U v=p[2+i]-1;int l=int(v>>29);
             float pitch=(s.step/16.f)*float(4<<l);
@@ -232,6 +247,7 @@ class MaterialPass {
             vgtrace::mark("Section material rejects",count-demand.size());
         }
 #endif
+        return true;
     }
     void updateIndex(List* cmd,Ring& f) {
         std::fill(index.begin(),index.end(),0u);
@@ -343,7 +359,8 @@ public:
         return {pool.getGpuAddress(),table.getGpuAddress(),
                 {s.ox,s.oy,s.oz,s.step/16.f}, revision, publication};
     }
-    void schedule(renderGraph& graph,const RenderContext& ctx){
+    void schedule(renderGraph& graph,const RenderContext& ctx,
+                  const core::virtualPages::Vista* vista=nullptr){
         auto& s=wave6::settings;
         if(!s.enabled){
             if(!frames.empty()){auto& old=*frames[ctx.frameIndex%frames.size()];finish(old);old.scene=0;}
@@ -355,22 +372,39 @@ public:
         LightingData light{};
         auto inv=DirectX::XMMatrixInverse(nullptr,ctx.viewMatrix);
         DirectX::XMStoreFloat4(&light.cameraPos,inv.r[3]);bind(light,slot);
-        readDemand(f,light);
+        // Resolve field source bindings and queue affected world regions here.
+        const bool current=readDemand(f,light);
         ++frame;
         if(freeze&&frame>=freeze)s.decode=false;
         bool reset=atlas.configure(s);
-        auto batch=atlas.plan(demand,s,batchSize);
+        const bool changed=atlas.invalidate(s)!=0;
+        const auto eye=light.cameraPos;
+        const wave6::MaterialCamera camera{eye.x,eye.y,eye.z,current?nullptr:vista};
+        auto batch=atlas.plan(demand,s,batchSize,policy?&camera:nullptr);
         // Changes to the field, layout, seed or gain invalidate baked colors.
         // Ordinary residency changes only wake incomplete footprints.
+        reset|=changed;
         if(reset) ++revision;
         if(reset || batch.count) ++publication;
-        f.row={frame,s.requested,s.active,s.hits,s.generated,s.pending,feedbackBytes,f.row.overflows};
-        f.scene=s.scene;f.geometry=s.geometry;f.camera=light.cameraPos;
+        f.row={frame,s.requested,s.active,s.hits,s.generated,s.pending,feedbackBytes};
+        if(policy) {
+            f.row.exact=atlas.frontier.exact;
+            f.row.exactHits=atlas.frontier.exactHits;
+            f.row.roots=atlas.frontier.roots;
+            f.row.unfunded=atlas.frontier.unfunded;
+        } else {
+            f.row.exact=s.requested;
+            f.row.exactHits=s.hits;
+        }
+        f.row.evicted=atlas.decoded.evictions;
+        f.row.refreshed=atlas.decoded.refreshes;
+        f.row.invalidated=atlas.invalidated;
+        f.scene=s.scene;f.geometry=s.geometry;f.source=s.source;f.camera=light.cameraPos;
         struct Data {rgResourceHandle world,hash,list;};
         graph.addPass<Data>("Material_Residency",[&](rgBuilder& builder,Data& data){
             data.world=builder.getTexture("GBuffer_WorldPos");builder.readCompute(data.world);
             data.hash=builder.createBuffer("MaterialHash",bufferDesc::structured(131072,4,true));
-            data.list=builder.createBuffer("MaterialKeys",bufferDesc::structured(capacity+2,4,true));
+            data.list=builder.createBuffer("MaterialKeys",bufferDesc::structured(capacity+5,4,true));
             builder.writeCompute(data.hash);builder.writeCompute(data.list);
         },[this,ctx,slot,batch,reset](const Data& data,rgExecutionContext& rg,d3d12CommandList& list){
             auto& target=*frames[slot];
@@ -388,14 +422,24 @@ public:
             cmd->SetPipelineState(clear);vgtrace::dispatch(cmd,1024,1,1);
             D3D12_RESOURCE_BARRIER uav{};uav.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;vgtrace::barriers(cmd,1,&uav);
             cmd->SetPipelineState(gather);vgtrace::dispatch(cmd,(ctx.renderWidth+7)/8,(ctx.renderHeight+7)/8,1);
-            auto src=rg.getResource(data.list)->getNative();
-            barrier(cmd,src,write,copySrc);
-            cmd->CopyBufferRegion(target.feedback.getNative(),0,src,0,feedbackBytes);
-            barrier(cmd,src,copySrc,write);
             feedbackQuery.finish();
             generate(cmd,target,slot,batch);
             atlas.publish();
             if(reset||batch.count)updateIndex(cmd,target);
+            if(inspect) {
+                // Optional measurement after publication, before lighting.
+                // No extra per-pixel table probes in the normal profile.
+                rhi::GraphicsDetail coverageQuery(cmd,"Material pixel coverage");
+                vgtrace::barriers(cmd,1,&uav);
+                cmd->SetComputeRootConstantBufferView(3,cb.gpuAddress);
+                cmd->SetComputeRoot32BitConstants(0,4,constants,0);
+                cmd->SetPipelineState(inspect);
+                vgtrace::dispatch(cmd,(ctx.renderWidth+7)/8,(ctx.renderHeight+7)/8,1);
+            }
+            auto src=rg.getResource(data.list)->getNative();
+            barrier(cmd,src,write,copySrc);
+            cmd->CopyBufferRegion(target.feedback.getNative(),0,src,0,feedbackBytes);
+            barrier(cmd,src,copySrc,write);
         });
     }
 };

@@ -507,6 +507,14 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
         if (device_->integratedProfile() && AdaptiveResidency::enabled())
             budgetRoots(covered, planningSlots(capacity_, densityCapacity()));
         roots_.swap(covered);
+        // Share occupied world bounds, never geometry keys, slots or budgets.
+        // Material bootstrap samples a bounded subset before feedback arrives.
+        packet.materialVista.clear();
+        for (const auto& root : roots_) {
+            const auto key = root.key;
+            const auto box = vista_.unitBounds(pageKeyLod(key),pageKeyX(key),pageKeyY(key),pageKeyZ(key));
+            packet.materialVista.push_back({box.min.x,box.min.y,box.min.z,box.max.x,box.max.y,box.max.z});
+        }
     }
     vgtrace::mark("Consume feedback",packet.observations().size());
     refineCoverage(eye);

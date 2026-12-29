@@ -4,6 +4,7 @@
 #include "scene/components.h"
 #include "core/lightingSettings.h"
 #include "material/terrainMaterialView.h"
+#include "core/virtualResidency.h"
 
 namespace renderer {
     class ComputeTessellationPass : public iRenderPass {
@@ -29,6 +30,7 @@ namespace renderer {
         std::shared_ptr<class ExposureMeter> meter;
     public:
         std::shared_ptr<class TerrainLighting> lighting;
+        const core::virtualPages::Vista* materialVista=nullptr;
 #ifdef VOXEL_DX12_ONLY
         std::shared_ptr<TerrainMaterialView> terrainView=std::make_shared<TerrainMaterialView>();
 #endif

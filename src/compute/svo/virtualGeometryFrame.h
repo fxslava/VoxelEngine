@@ -1,6 +1,7 @@
 #pragma once
 
 #include "compute/svo/cascadeBudgetCoordinator.h"
+#include "core/virtualResidency.h"
 
 #include <cstdint>
 #include <unordered_set>
@@ -57,7 +58,7 @@ namespace compute::svo {
     // Unused supply can temporarily retain a recently selected leaf. Never
     // extend a dependency's age just because an adjacent page sampled it.
     inline bool retireCold(uint64_t last, uint64_t retainSince) {
-        return !last || last < retainSince;
+        return core::virtualPages::cold(last, retainSince);
     }
 
     struct ResidentPageView {

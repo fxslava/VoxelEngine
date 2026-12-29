@@ -128,7 +128,7 @@ namespace renderer {
     }
 
     void LightingPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
-        terrain->schedule(graph,ctx);
+        terrain->schedule(graph,ctx,materialVista);
 #ifdef VOXEL_DX12_ONLY
         *terrainView=terrain->materialView();
 #endif

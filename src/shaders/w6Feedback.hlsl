@@ -6,6 +6,7 @@
 void Clear(uint tid:SV_DispatchThreadID) {
     RWUintBuffers[chunkId][tid]=0;
     if(tid<2)RWUintBuffers[materialId][tid]=0;
+    if(tid<3)RWUintBuffers[materialId][65538+tid]=0;
 }
 #ifdef W6_COALESCE
 groupshared uint tileTags[128];
@@ -17,6 +18,11 @@ void requestBrick(int3 key,uint lod,int3 origin) {
         return;
     }
     uint id=1u+uint(r.x)+(uint(r.y)<<10)+(uint(r.z)<<19)+(lod<<29);
+    // The all-ones relative key would wrap to the reserved empty value.
+    if(!id) {
+        InterlockedAdd(RWUintBuffers[materialId][1],1);
+        return;
+    }
     uint h=w6Hash(key,lod);
 #ifdef W6_COALESCE
     // A hit is proof that another invocation in this tile already undertook
@@ -60,5 +66,41 @@ void Gather(uint3 tid:SV_DispatchThreadID,uint lane:SV_GroupIndex) {
         for(int z=lo.z;z<=hi.z;++z)
         for(int y=lo.y;y<=hi.y;++y)
         for(int x=lo.x;x<=hi.x;++x)requestBrick(int3(x,y,z),lod,origin);
+    }
+}
+
+#define W6_TABLE RawBuffers[w6Table]
+#include "w6Slots.hlsli"
+
+bool completeLevel(float3 world,uint lod) {
+    int3 q=int3(floor((world-w6Grid.xyz)/(w6Grid.w*float(1u<<lod))));
+    int3 lo=q>>2,hi=(q+1)>>2;
+    [loop] for(int z=lo.z;z<=hi.z;++z)
+    [loop] for(int y=lo.y;y<=hi.y;++y)
+    [loop] for(int x=lo.x;x<=hi.x;++x)
+        if(w6Slot(int3(x,y,z),lod)==~0u)return false;
+    return true;
+}
+
+// Same eligibility and complete filter footprints as w6Resolve. An exact
+// pixel needs both adjacent levels unless the fine level has unit weight.
+[numthreads(8,8,1)]
+void Inspect(uint3 tid:SV_DispatchThreadID) {
+    if(tid.x>=(extraData&65535)||tid.y>=(extraData>>16))return;
+    float4 p=Textures[vbIdx][tid.xy];
+    if(p.w<=1.5)return;
+    float level=w6Level(p.xyz);
+    uint lod=uint(level);
+    bool covered=completeLevel(p.xyz,lod);
+    bool exact=covered;
+    if(covered && frac(level)>0) exact=completeLevel(p.xyz,lod+1);
+    [loop] for(uint i=lod+1;!covered && i<=7;++i)covered=completeLevel(p.xyz,i);
+    uint a=WaveActiveCountBits(exact);
+    uint b=WaveActiveCountBits(covered && !exact);
+    uint c=WaveActiveCountBits(!covered);
+    if(WaveIsFirstLane()) {
+        if(a) InterlockedAdd(RWUintBuffers[materialId][65538],a);
+        if(b) InterlockedAdd(RWUintBuffers[materialId][65539],b);
+        if(c) InterlockedAdd(RWUintBuffers[materialId][65540],c);
     }
 }

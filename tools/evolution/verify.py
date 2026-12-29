@@ -1,5 +1,5 @@
 """Cross-check archived timing sets and count redundant lattice evaluations."""
-import csv, json, hashlib, sys
+import csv, json, hashlib, sys, struct
 from pathlib import Path
 import numpy as np
 root=Path(sys.argv[1])
@@ -7,7 +7,16 @@ def read(path):
     return json.loads((root/path).read_text())
 def sha(path):
     return hashlib.sha256((root/path).read_bytes()).hexdigest()
-raw=np.fromfile(root/'replaycheck-Reuse.raw',dtype='<u4')
+import zlib
+def output(label,name):
+    path=root/(label+'-'+name+'.raw')
+    if path.exists(): return path.read_bytes()
+    delta=path.with_suffix('.xor').read_bytes()
+    ref=np.fromfile(root/(label+'-Ref.raw'),dtype='u1')
+    data=(ref ^ np.frombuffer(zlib.decompress(delta[32:]),'u1')).tobytes()
+    assert hashlib.sha256(data).digest()==delta[:32]
+    return data
+raw=np.frombuffer(output('replaycheck','Reuse'),dtype='<u4')
 n=len(raw)//5
 reused,_,all_planes,warp=raw[:4*n].reshape(-1,4).T
 reuse=dict(samples=n,overlap=int(reused.sum()),planes=int(all_planes.sum()),
@@ -16,11 +25,7 @@ assert np.all(reused<=all_planes) and np.all(warp==32)
 (root/'reuse.json').write_text(json.dumps(reuse,indent=2))
 print(reuse)
 assert sha('replaycheck-Ref.raw')==sha('g4qa-Ref.raw')
-ref=np.fromfile(root/'g5qa-Ref.raw',dtype='u1')
-import zlib
-delta=(root/'g5qa-P7a.xor').read_bytes()
-assert sha('replaycheck-Selected.raw')==delta[:32].hex()
-assert np.array_equal(ref ^ np.frombuffer(zlib.decompress(delta[32:]),'u1'),np.fromfile(root/'replaycheck-Selected.raw',dtype='u1'))
+assert output('g5qa','P7a')==output('replaycheck','Selected')
 for name,meta in read('corpus.json')['datasets'].items():
     assert sha(name+'.bin')==meta['sha256']
 for name,digest in read('corpus.json')['inputs'].items():

@@ -72,7 +72,7 @@ for g,ids in enumerate(groups):
         if name=='P13':cause='Reduced plane support changes stone shapes'
         if name=='P6':cause='Material and palette drift under the cheaper site hash'
         if name=='X6':cause='Exact finalist. Matched both held-out sets'
-        if name=='P7a':cause='Approximate finalist. Full site neighborhoods retained'
+        if name=='P7a':cause='Selected in d3dffc8. Full site neighborhoods retained'
         if name in ('B1','E1','E2','X1'):cause='Selected for crossover'
         if name in ('R4','R5'):cause='Exact attempt changed outputs. Retained as approximate'
         registry.append(dict(id=name,generation=g,parents=parents.get(name,'Ref' if g else '').split(),
@@ -112,7 +112,7 @@ def rank(v):
     order=['Ref','X6','P7a']
     return v['scene'],v['pool'],v['trial'],order[::1-2*v['trial']].index(v['id'])
 routes.sort(key=rank)
-bundle=dict(entries=registry,notes=NOTES,counts=read('counts.json'),controls=controls,stages=stages,routes=routes,
+bundle=dict(entries=registry,notes=NOTES,counts=read('counts.json'),reuse=read('reuse.json'),controls=controls,stages=stages,routes=routes,
             images=read('plate-render.json')['candidates'],
             decision='P7a retains the full site searches and every sediment plane. It gives the best balance among the two finalists. X6 preserves the reference bytes. The fastest experimental results alter loose stone shapes and fall short of the 2× research target.',
             routeSummary=f'{len(routes)} of 24 matched runs completed. Reverse-order runs are shown separately.')

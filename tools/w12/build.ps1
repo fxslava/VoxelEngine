@@ -19,10 +19,12 @@ try {
         foreach ($name in 'ref','tuned') { Build-GeoShader "$name.hlsl" $name }
     }
     if(!$ReferenceOnly) {
+        Build-GeoShader "$PSScriptRoot/volume.hlsl" 'bands' @('-DGEO_CAPTURE_BANDS=1')
         Build-GeoShader "$PSScriptRoot/volume.hlsl" 'height' @('-DGEO_NO_PALETTE=1')
         Build-GeoShader "$PSScriptRoot/volume.hlsl" 'divide' @('-DGEO_DIVIDE=1')
         Build-GeoShader "$PSScriptRoot/volume.hlsl" 'fast'
         Build-GeoShader "$PSScriptRoot/volume.hlsl" 'full' @('-DGEO_UNPRUNED=1')
     }
 } finally { Pop-Location }
+
 

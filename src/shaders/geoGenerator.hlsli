@@ -68,7 +68,12 @@ static const float4 geoWaves[20]={
 };
 float geoWavesAt(float3 q,uint octaves) {
     float h=0.,norm=0.;
-    [loop] for(uint j=0;j<octaves;++j) {
+#if !defined(GEO_UNPRUNED) && !defined(GEO_LOOP_WAVES)
+    [unroll(20)]
+#else
+    [loop]
+#endif
+    for(uint j=0;j<octaves;++j) {
         float4 w=geoWaves[j];
         float3 axis=float3(w.x,.45*w.x-.38*w.y,w.y);
         float s,c;
@@ -114,7 +119,12 @@ void geoBlocks(inout GeoPair pair,float3 q,uint seed,bool slab) {
     int3 origin=int3(floor(grid));
     float3 local=frac(grid)-.5;
     [loop] for(int z=-1;z<=1;++z)
-    [loop] for(int y=-1;y<=1;++y)
+#ifdef GEO_UNROLL_BLOCK
+    [unroll]
+#else
+    [loop]
+#endif
+    for(int y=-1;y<=1;++y)
     [unroll] for(int x=-1;x<=1;++x) {
         int3 offset=int3(x,y,z);
         GeoSite c;
@@ -236,7 +246,12 @@ GeoSite geoNearest(float3 q,uint stream,out int3 owner) {
     hit.d=0.;
     owner=base;
     [loop] for(int z=-1;z<=1;++z)
-    [loop] for(int y=-1;y<=1;++y)
+#if !defined(GEO_UNPRUNED) && !defined(GEO_LOOP_NEAREST)
+    [unroll]
+#else
+    [loop]
+#endif
+    for(int y=-1;y<=1;++y)
     [unroll] for(int x=-1;x<=1;++x) {
         int3 offset=int3(x,y,z);
         uint key=geoKey(base+offset,stream);
@@ -282,7 +297,12 @@ GeoObject geoStone(float3 p,uint stream,uint band,float rate,float rounded,float
     float3 r=-site.d;
     float peak=0.,total=0.;
     [loop] for(int z=-1;z<=1;++z)
-    [loop] for(int y=-1;y<=1;++y)
+#ifdef GEO_UNROLL_PLANE
+    [unroll]
+#else
+    [loop]
+#endif
+    for(int y=-1;y<=1;++y)
     [unroll] for(int x=-1;x<=1;++x) {
         int3 offset=int3(x,y,z);
         uint h=geoKey(owner+offset,stream);
@@ -351,8 +371,8 @@ GeoObject geoDeposit(float3 p,GeoObject rock,float loose,float rounding,float sa
         if(gain>0.)
 #endif
         {
-        GeoObject stone=geoStone(p,seed+0xaed3cb29u*j,j%5,frequency,rounding,warpAmount,gaps);
-        stone.h*=gain;
+            GeoObject stone=geoStone(p,seed+0xaed3cb29u*j,j%5,frequency,rounding,warpAmount,gaps);
+            stone.h*=gain;
             if(stone.h>best.h || (best.key==0 && gain>0.)) best=stone;
         }
         frequency*=1.94;
@@ -390,6 +410,63 @@ GeoObject geoDeposit(float3 p,GeoObject rock,float loose,float rounding,float sa
     return best;
 }
 
+
+// Granite foliation. The paired studies share jittered contacts, soft
+// interbeds, shoulders and contact cracks. Reuse that construction at three
+// fixed spacings in a single folded coordinate, independent of wave octaves.
+// x is signed pigment modulation, y is removal in study height units,
+// z a light quartz vein, w a dark mineral seam. A shared, stable bedrock
+// palette selection stays intact underneath these variations.
+float4 geoLamina(float u,float core,float rough,uint seed) {
+    int i=int(floor(u));
+    float contact=i+.44*(geoUnit(geoAvalanche(seed+uint(i)))-.5);
+    if(u<contact) --i;
+    float left=i+.44*(geoUnit(geoAvalanche(seed+uint(i)))-.5);
+    float right=i+1.+.44*(geoUnit(geoAvalanche(seed+uint(i+1)))-.5);
+    float f=(u-left)/(right-left);
+    float3 dice=geoRandom(geoAvalanche(seed+uint(i)+173));
+    float hardness=clamp(.17+.71*dice.x+.19*(core-.5),.08,.97);
+    float width=lerp(.11,.35,dice.y)*(.74+.52*core);
+    float distance=abs(f-(.38+.23*dice.x));
+    float interbed=1.-smoothstep(width*.32,width,distance);
+    float ledge=smoothstep(.0,.18,f)*(1.-smoothstep(.76,1.,f));
+    float weak=(1.-hardness)*(.37*ledge+.78*interbed);
+    weak+=.21*interbed*(1.-weak);
+    float thread=1.-smoothstep(.01,.08,abs(f-.83));
+    float vein=1.-smoothstep(.008,.027+.04*rough,distance);
+    float light=vein*smoothstep(.74,.9,dice.z)*smoothstep(.12,.6,rough);
+    float dark=thread*(1.-smoothstep(.13,.25,dice.z))*smoothstep(.18,.62,core);
+    float removal=weak*weak+.18*thread*dice.x+.16*dark-.1*light;
+    float tone=(hardness-.5)*ledge-.56*weak+.08*thread;
+    return float4(tone,removal,light,dark);
+}
+
+float4 geoFoliation(float3 p,float h,uint key,uint seed,uint mode) {
+    // Beds dip through the volume. Strike, folds and relief coupling remain
+    // continuous across block seams apart from a small slip at fractures.
+    float strike=dot(p.xz,float2(.93358,.35837));
+    float dip=dot(p.xz,float2(-.35837,.93358))+.72*p.y;
+    float coarse=geoNoise(p*3.3,seed)-.5;
+    float core=geoNoise(p*float3(6.,4.7,5.),seed+1);
+    float rough=geoNoise(p*32.1,seed+2);
+    float vein=geoNoise(p*93.7,seed+3);
+    float slip=.0024*(geoUnit(geoAvalanche(key+151))-.5);
+    float bend=.024*coarse+.032*sin(8.5*strike+1.5*dip+coarse)
+              +.006*sin(17.6*strike-2.2*dip+.7);
+    float u=(dip+.36*h+bend+slip)/.086+19.36;
+    u+=.26*(core-.5)+.055*(rough-.5)+.014*(vein-.5);
+    float middle=u*2.+.14*(core-.5)+.096*(rough-.5);
+    float fine=middle*2.+.083*(rough-.5)+.045*(vein-.5);
+    float4 a=geoLamina(u,core,rough,seed);
+    float4 b=geoLamina(middle,rough,core,seed+109);
+    float4 c=geoLamina(fine,rough,vein,seed+313);
+    if(mode==3) return b*float4(.62,.0038,.8,.65);
+    if(mode==4) return c*float4(.54,.002,.70,.58);
+    return a*float4(.44,.0046,.32,.38)
+          +b*float4(.35,.0021,.56,.45)
+          +c*float4(.28,.00094,.70,.48);
+}
+
 GeoSample geoGenerate(float3 world,float4 weights,uint seed,uint octaves,float4 params) {
     float4 w=max(0.,weights);
     w/=max(1.,dot(w,1.));
@@ -416,19 +493,25 @@ GeoSample geoGenerate(float3 world,float4 weights,uint seed,uint octaves,float4 
         weak=bedding*beds.x;
     }
     float pigment=1.;
-    if(granite>0.) {
-        GeoObject crystal=geoGrain(p,seed^0x35781afbu,382.);
-        float fleck=geoUnit(geoAvalanche(crystal.key+13));
-        if(fleck<granite*.23) {
-            rock.key=crystal.key;
-            rock.anchor=crystal.anchor;
-            rock.component=3;
+    float4 bands=0.;
+#ifdef GEO_TEST_BANDS
+    uint mode=GEO_TEST_BANDS;
+#else
+    const uint mode=0;
+#endif
+    float strength=granite*max(0.,params.z);
+    if(strength>0. && mode!=1) {
+        if(mode==2) {
+            float2 beds=geoBedding(p,rock.h,seed);
+            bands=float4(-.44*beds.x,.55*beds.y,0.,0.);
+        } else {
+            bands=geoFoliation(p,rock.h,rock.key,seed,mode);
         }
-        rock.h+=.00065*granite*crystal.h;
-        pigment+=.28*granite*(fleck-.5);
+        bands*=strength;
+        rock.h-=bands.y;
     }
     GeoObject winner=rock;
-    if(loose+ sandstone>0.) {
+    if(loose+sandstone>0.) {
         rock.h-=.17*loose*loose;
         float support=saturate(sandstone+loose);
         rock.h+=.17*(1.-support);
@@ -438,16 +521,22 @@ GeoSample geoGenerate(float3 world,float4 weights,uint seed,uint octaves,float4 
     GeoSample result;
     result.cellID=winner.key;
     result.height=saturate(.5+4.*winner.h*params.x);
-    float4 localWeights=geoWeights(winner.anchor);
+    // A cut with zero authored support must not inherit a distant ridge.
+    // Where support exists the entire cell still uses one anchor decision.
+    float4 localWeights=0.;
+    [branch] if(any(w>0.)) localWeights=geoWeights(winner.anchor);
     result.albedo=geoPalette(localWeights,winner.component,winner.key,result.paletteID);
     if(winner.component==0) {
         float weather=geoNoise(p*4.8,seed+821);
         float bleach=geoNoise(p*21.6,seed+157);
         float fleck=geoNoise(p*95.7,seed+199);
         pigment+=.36*(weather-.5)+.22*(bleach-.5)+.17*(fleck-.5);
-        result.albedo*=pigment*lerp(1.,float3(.75,.595,.445),saturate(weak));
+        result.albedo*=clamp(pigment+bands.x,.32,1.8)*lerp(1.,float3(.75,.595,.445),saturate(weak));
+        result.albedo*=1.+float3(1.,1.4,1.62)*saturate(bands.z);
+        result.albedo*=1.-.84*saturate(bands.w);
     }
     return result;
 }
 #endif
+
 

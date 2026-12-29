@@ -11,6 +11,9 @@ float4 geoWeights(float3 world) {
     return float4((1.-u)*(1.-v),u*(1.-v),v*u,v*(1.-u));
 }
 #include "geoPalette.hlsli"
+#ifdef GEO_CAPTURE_BANDS
+#define GEO_TEST_BANDS flags
+#endif
 #include "geoGenerator.hlsli"
 
 [numthreads(64,1,1)]

@@ -3,6 +3,7 @@
 #include "editor/inspectionPick.h"
 #include "compute/svo/brushInfluence.h"
 #include "editor/smoothValidation.h"
+#include "editor/sculptTargets.h"
 #include "editor/proceduralBake.h"
 #include <chrono>
 #include <cstring>
@@ -106,6 +107,85 @@ TEST_F(VirtualVoxelStroke, SectionAndBoxClipsComposeBeforeCellSampling) {
     ASSERT_EQ(clip.cast(grid,splitCell,{-1,9.25f,.25f},{1,0,0},10,h),TerrainRay::Hit);
     EXPECT_FLOAT_EQ(h.point.x,.25f);
     EXPECT_EQ(clip.cast(grid,splitCell,{-1,9.75f,.25f},{1,0,0},10,h),TerrainRay::Miss);
+}
+
+TEST(SculptTargets, SeparateRepresentationsKeepSelectionsAfterReorderingAndEditing) {
+    editor::SculptTargets targets;
+    TerrainLayerInfo height{},voxel{},other{};
+    height.id=31;
+    height.kind=TerrainKind::Height;
+    height.settings.name="Source";
+    voxel.id=32;
+    voxel.kind=TerrainKind::Voxel;
+    voxel.settings.name="Cliffs";
+    other=voxel;
+    other.id=33;
+    targets.resolve({other,voxel,height});
+    EXPECT_EQ(targets.get(false).id,31u);
+    EXPECT_EQ(targets.get(true).id,33u);
+    targets.select(true,32,1);
+    voxel.order=17;
+    targets.resolve({voxel,height,other});
+    EXPECT_EQ(targets.get(true).id,32u);
+    EXPECT_EQ(targets.get(true).order,17);
+    EXPECT_EQ(targets.get(true).label,"Cliffs");
+    EXPECT_EQ(targets.get(false).id,31u);
+    EXPECT_EQ(targets.get(false).label,"Source");
+}
+
+TEST(SculptTargets, LockedHiddenIncompatibleAndRemovedTargetsNeverRetarget) {
+    editor::SculptTargets targets;
+    TerrainLayerInfo layer{};
+    layer.id=4;
+    layer.kind=TerrainKind::Voxel;
+    auto other=layer;
+    other.id=5;
+    targets.resolve({layer,other});
+    ASSERT_TRUE(targets.get(true).ready());
+    layer.settings.locked=true;
+    targets.resolve({layer,other});
+    EXPECT_FALSE(targets.get(true).ready());
+    layer.settings.locked=false;
+    layer.settings.visible=false;
+    targets.resolve({layer,other});
+    EXPECT_FALSE(targets.get(true).ready());
+    layer.settings.visible=true;
+    layer.kind=TerrainKind::Height;
+    targets.resolve({layer,other});
+    EXPECT_FALSE(targets.get(true).ready());
+    targets.resolve({other});
+    EXPECT_FALSE(targets.get(true).ready());
+    EXPECT_EQ(targets.get(true).id,4u);
+    layer.kind=TerrainKind::Voxel;
+    targets.resolve({layer,other});
+    EXPECT_TRUE(targets.get(true).ready());
+    EXPECT_EQ(targets.get(true).id,4u);
+}
+
+TEST_F(VirtualVoxelStroke, DefaultLayerTransitionsToAuthoredAndUndoNeverRecreatesIt) {
+    editor::SculptTargets targets;
+    targets.resolve(store.layerList());
+    const auto fresh=targets.get(true);
+    ASSERT_TRUE(fresh.ready());
+    EXPECT_TRUE(fresh.pending);
+    EXPECT_FALSE(targets.get(false).ready());
+    auto tx=store.begin();
+    ASSERT_TRUE(tx);
+    TerrainPage p{{fresh.id,{0,0,0,0},0,fresh.order,TerrainKind::Voxel,TerrainOp::Masked},
+                  std::vector<uint8_t>(2*count)};
+    p.bytes[count]=255;
+    ASSERT_TRUE(tx->put(p));
+    ASSERT_TRUE(tx->commit());
+    targets.resolve(store.layerList());
+    EXPECT_FALSE(targets.get(true).pending);
+    EXPECT_TRUE(targets.get(true).ready());
+    ASSERT_TRUE(store.undo());
+    targets.resolve(store.layerList());
+    EXPECT_FALSE(targets.get(true).ready());
+    ASSERT_TRUE(store.redo());
+    targets.resolve(store.layerList());
+    EXPECT_TRUE(targets.get(true).ready());
+    EXPECT_EQ(targets.get(true).id,fresh.id);
 }
 
 TEST_F(VirtualVoxelStroke, LayerOverridesReorderAndHideWithoutJournalWrites) {

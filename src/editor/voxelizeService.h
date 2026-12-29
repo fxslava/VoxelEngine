@@ -50,6 +50,7 @@ namespace editor {
 
         std::weak_ptr<compute::svo::VoxelDataProvider> cachedProvider;
         uint64_t selectedLayer=0, removeLayer=0;
+        bool refreshRequested=false;
         std::vector<uint64_t> selectedRoots;
         SamplerFactory sampler;
         TerrainPanel* terrain = nullptr;

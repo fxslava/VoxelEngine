@@ -441,10 +441,8 @@ struct TerrainPanel::Impl {
             noticeUntil=ImGui::GetTime()+1.6;
         }
         // An invalid target must not trap the user in this representation.
-        if(!busy() && !target().ready() && !importTab && !focusImport) {
-            if(keys.consume(Action::ToggleRepresentation)) palette.setMode(!palette.voxel);
-            if(keys.isTriggered(Action::SelectBrush9)) palette.handleCommands(keys);
-        }
+        if(!busy() && !target().ready() && !importTab && !focusImport)
+            palette.handleCommands(keys);
         if(busy() || !brushReady()) {
             abortAdjustment(keys);
             return;
@@ -745,8 +743,13 @@ struct TerrainPanel::Impl {
         int op=int(o.op);
         ImGui::Combo("Operation",&op,"Union\0Subtract\0Intersect\0");
         o.op=TerrainOp(op);
+        const bool incompatible=std::any_of(layerRows.begin(),layerRows.end(),[&](const auto& layer) {
+            return layer.id==o.layer && (layer.kind!=TerrainKind::Height ||
+                layer.settings.locked || !layer.settings.visible);
+        });
+        if(incompatible) ImGui::TextWrapped("Choose an unused ID or an unlocked visible heightfield.");
         ImGui::Checkbox("Replace all content at target ID",&replace);
-        ImGui::BeginDisabled(!replace || !*path || !o.layer || !o.width || !o.height || o.extentX<=0 || o.extentZ<=0);
+        ImGui::BeginDisabled(incompatible || !replace || !*path || !o.layer || !o.width || !o.height || o.extentX<=0 || o.extentZ<=0);
         if(ImGui::Button("Import heightfield")) {
             o.path=path;
             importedHeight=o.layer;
@@ -762,7 +765,7 @@ struct TerrainPanel::Impl {
         }
         ImGui::EndDisabled();
         ImGui::TextWrapped("Top projection keeps only the highest surface of the composed scene. Caves and overhangs are lost in this copy.");
-        ImGui::BeginDisabled(!replace || !o.layer || o.extentX<=0 || o.extentZ<=0);
+        ImGui::BeginDisabled(incompatible || !replace || !o.layer || o.extentX<=0 || o.extentZ<=0);
         if(ImGui::Button("Project top to height layer")) {
             try {
                 auto src=factory(true);
@@ -1283,7 +1286,8 @@ void TerrainPanel::modifyLayer(EditorScene& scene,uint64_t id,bool duplicate) {
     const auto copy=duplicate ? core::makeUUID() : 0;
     state->layerJob=true;
     state->duplicateId=copy;
-    state->duplicateName=layerLabel(*row).substr(0,507)+" copy";
+    const auto name=layerLabel(*row);
+    state->duplicateName=name.size()<=507 ? name+" copy" : "Layer copy";
     state->publish(doc,[id,copy,expected=state->layerGeneration](TerrainStore& store,TerrainProgress& progress) {
         auto tx=store.begin(expected);
         if(!tx || !(copy ? tx->duplicateLayer(id,copy,progress.cancel) : tx->eraseLayer(id)) ||

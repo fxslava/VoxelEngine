@@ -1,6 +1,10 @@
 #include "common.hlsli"
 #define Fields RawBuffers[chunkId]
-bool geoGranite() { return Fields.Load(4)!=0; }
+// The whole group owns one job and one read-only field snapshot.
+// Broadcast only those immutable inputs, before any lane diverges.
+static uint4 geoHeader;
+static float4 geoScale,geoGrid;
+bool geoGranite() { return geoHeader.y!=0; }
 #include "geoPalette.hlsli"
 
 uint geoFind(int3 key,uint mask) {
@@ -14,10 +18,10 @@ uint geoFind(int3 key,uint mask) {
     return 0;
 }
 float4 geoFieldWeights(float3 world) {
-    uint mask=Fields.Load(0),mode=Fields.Load(12);
+    uint mask=geoHeader.x,mode=geoHeader.w;
     if(mode) return float4(mode==2,mode==3,mode==4,mode==5);
     if(!mask) return 0;
-    float4 grid=asfloat(Fields.Load4(48));
+    float4 grid=geoGrid;
     float3 p=(world-grid.xyz)/grid.w-.5;
     int3 base=int3(floor(p));
     float3 f=frac(p);
@@ -36,7 +40,7 @@ float4 geoFieldWeights(float3 world) {
             v+=float4(uint4(a,a>>8,a>>16,a>>24)&255)*(k.x*k.y*k.z/255.);
         }
     }
-    v*=asfloat(Fields.Load4(32));
+    v*=geoScale;
     return v/max(1.,dot(v,1.));
 }
 // The generator and its site anchors share one scaled coordinate system.
@@ -50,14 +54,18 @@ uint geoPack(float4 v) {
 [numthreads(64,1,1)]
 void Bake(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     uint start=group.x*112;
-    int4 k=asint(RawBuffers[vbIdx].Load4(start));
-    uint2 meta=RawBuffers[vbIdx].Load2(start+16);
-    float4 grid=asfloat(RawBuffers[vbIdx].Load4(start+80));
+    geoHeader=WaveReadLaneFirst(Fields.Load4(0));
+    float4 params=asfloat(WaveReadLaneFirst(Fields.Load4(16)));
+    geoScale=asfloat(WaveReadLaneFirst(Fields.Load4(32)));
+    geoGrid=asfloat(WaveReadLaneFirst(Fields.Load4(48)));
+    int4 k=asint(WaveReadLaneFirst(RawBuffers[vbIdx].Load4(start)));
+    uint2 meta=WaveReadLaneFirst(RawBuffers[vbIdx].Load2(start+16));
+    float4 grid=asfloat(WaveReadLaneFirst(RawBuffers[vbIdx].Load4(start+80)));
     float pitch=grid.w*float(1u<<(k.w+4))/16.;
     int3 coord=k.xyz*4+int3(lane&3,(lane>>2)&3,lane>>4);
     float3 p=grid.xyz+float3(coord)*pitch;
     float4 w=geoFieldWeights(p);
-    GeoSample s=geoGenerate(p*geoBump.w,w,meta.y,Fields.Load(8),asfloat(Fields.Load4(16)));
+    GeoSample s=geoGenerate(p*geoBump.w,w,meta.y,geoHeader.z,params);
     uint address=64*meta.x+lane;
     uint color=geoPack(float4(pow(saturate(s.albedo),1./2.2),0))|(s.paletteID<<24);
     RWRawBuffers[materialId].Store4(address*16,uint4(color,0xff808080,geoPack(w),s.cellID));

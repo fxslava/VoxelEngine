@@ -84,8 +84,14 @@ static const float4 geoWaves[20]={
     float4(-0.4019147848,-0.915677075,19.67325094,0.01801439851),
     float4(-0.9659912394,-0.2585747964,23.21443611,0.01441151881)
 };
-float geoWavesAt(float3 q,uint octaves) {
-    float h=0.,norm=0.;
+// Both layers and both possible block heights use the same prefix.
+float geoWaveNorm(uint octaves) {
+    float norm=0.;
+    [unroll(20)] for(uint j=0;j<octaves;++j) norm+=geoWaves[j].w;
+    return norm;
+}
+float geoWavesAt(float3 q,uint octaves,float norm) {
+    float h=0.;
 #if (!defined(GEO_UNPRUNED) || defined(GEO_MATCH_LOOPS)) && !defined(GEO_LOOP_WAVES)
     [unroll(20)]
 #else
@@ -98,7 +104,6 @@ float geoWavesAt(float3 q,uint octaves) {
         sincos(dot(axis,q)*w.z,s,c);
         float wave=exp(s-1.)*w.w;
         h+=wave;
-        norm+=w.w;
         q-=axis*(wave*c*.38);
     }
     return h/norm-.5;
@@ -153,12 +158,12 @@ void geoBlocks(inout GeoPair pair,float3 q,uint seed,bool slab) {
         geoConsider(pair,c);
     }
 }
-float geoBlockHeight(GeoSite c,float3 warp,uint octaves) {
+float geoBlockHeight(GeoSite c,float3 warp,uint octaves,float norm) {
     float3 local=(warp-c.d)*.1;
     float3 slope=geoRandom(geoAvalanche(c.key^0xe2c43aebu))*2.-1.;
     float elevation=(geoUnit(geoAvalanche(c.key^0x34cf751du))-.5)*.024;
     float3 q=local*18.+geoRandom(geoAvalanche(c.key^0xb2ee967fu))*50.;
-    return dot(local,slope)*.34+elevation+.12*geoWavesAt(q,octaves);
+    return dot(local,slope)*.34+elevation+.12*geoWavesAt(q,octaves,norm);
 }
 struct GeoObject {
     float h;
@@ -215,7 +220,7 @@ float geoFissure(GeoPair p,float3 q,uint seed,float chance) {
     return cut*(1.-smoothstep(.028,.115,s))*(1.-smoothstep(.42,1.,age))*
         guard*smoothstep(0.,.14,p.third-p.b.score);
 }
-GeoObject geoLayer(float3 world,uint seed,uint octaves,GeoControls controls) {
+GeoObject geoLayer(float3 world,uint seed,uint octaves,float norm,GeoControls controls) {
     float3 p=world*(10./128.);
     float3 warp=(float3(geoNoise(p*1.2,seed+7),geoNoise(p*1.2,seed+19),
                         geoNoise(p*1.2,seed+47))-.5)*(.39*controls.warp);
@@ -225,7 +230,7 @@ GeoObject geoLayer(float3 world,uint seed,uint octaves,GeoControls controls) {
     geoBlocks(pair,q,seed,false);
     geoBlocks(pair,q,seed^0x9fe5a9c7u,true);
     GeoObject rock;
-    rock.h=geoBlockHeight(pair.a,warp,octaves);
+    rock.h=geoBlockHeight(pair.a,warp,octaves,norm);
     rock.key=pair.a.key;
     rock.anchor=world+(pair.a.d+warp)*(128./10.);
     rock.component=0;
@@ -235,7 +240,7 @@ GeoObject geoLayer(float3 world,uint seed,uint octaves,GeoControls controls) {
     [branch] if(overlap>0.)
 #endif
     {
-        float bh=geoBlockHeight(pair.b,warp,octaves)-.055*pow(1.-overlap,1.5);
+        float bh=geoBlockHeight(pair.b,warp,octaves,norm)-.055*pow(1.-overlap,1.5);
         float bWeight=overlap*exp2(clamp((bh-rock.h)/.012,-48.,48.));
         rock.h=lerp(rock.h,bh,bWeight/(1.+bWeight));
     }
@@ -519,8 +524,9 @@ GeoSample geoGenerate(float3 world,float4 weights,uint seed,uint octaves,float4 
     float bedding=controls.bedding;
     float3 p=world/128.;
     octaves=clamp(octaves,1u,20u);
-    GeoObject a=geoLayer(world,seed,octaves,controls);
-    GeoObject b=geoLayer(world,seed^0x7552649du,octaves,controls);
+    float norm=geoWaveNorm(octaves);
+    GeoObject a=geoLayer(world,seed,octaves,norm,controls);
+    GeoObject b=geoLayer(world,seed^0x7552649du,octaves,norm,controls);
     b.h-=.015;
     GeoObject rock=a;
     if(b.h>rock.h) rock=b;

@@ -90,7 +90,7 @@ namespace renderer {
         OutputTarget outputTarget = OutputTarget::SwapChain;
 #ifdef VOXEL_DX12_ONLY
         std::shared_ptr<class GrassPass> grassPass;
-        std::shared_ptr<class VoxelMaskPass> masks;
+        std::shared_ptr<class VoxelMaskPass> masks,colormap;
 #endif
     public:
 #ifdef VOXEL_DX12_ONLY
@@ -104,6 +104,7 @@ namespace renderer {
 #ifdef VOXEL_DX12_ONLY
             grassPass.reset();
             masks.reset();
+            colormap.reset();
 #endif
             pso.Reset();
         }

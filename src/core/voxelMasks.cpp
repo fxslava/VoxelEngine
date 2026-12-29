@@ -110,6 +110,14 @@ struct Store::Impl {
 };
 
 bool Store::open(const std::filesystem::path& path, size_t capacityPages) {
+    return openDataset(path,capacityPages,false);
+}
+
+bool Store::openColor(const std::filesystem::path& path, size_t capacityPages) {
+    return openDataset(path,capacityPages,true);
+}
+
+bool Store::openDataset(const std::filesystem::path& path,size_t capacityPages,bool color) {
     auto state=std::make_shared<Impl>();
     auto& in=state->input;
     in.open(path,std::ios::binary|std::ios::ate);
@@ -118,7 +126,8 @@ bool Store::open(const std::filesystem::path& path, size_t capacityPages) {
     auto& h=state->info;
     in.seekg(0);
     if (!in.read(reinterpret_cast<char*>(&h),sizeof(h)) ||
-        std::memcmp(h.magic,"VVM1",4)!=0 || (h.lod!=2 && h.lod!=3) ||
+        std::memcmp(h.magic,color ? "VVC1" : "VVM1",4)!=0 ||
+        (color && (h.groups!=1 || h.surface!=1)) || (h.lod!=2 && h.lod!=3) ||
         h.groups==0 || h.groups>64 || h.codec>1 || h.surface>1 ||
         !(h.pitch>0) || !std::isfinite(h.pitch) || h.count>maxDirectory) return false;
     for (float a:h.origin) if (!std::isfinite(a)) return false;
@@ -213,20 +222,29 @@ bool Store::exportTo(const std::filesystem::path& path) const {
 }
 
 float Store::sample(float x,float y,float z,uint32_t channel,float tolerance) const {
+    return sampleDataset(x,y,z,channel,tolerance,false)[0];
+}
+
+std::array<float,4> Store::sampleColor(float x,float y,float z,float tolerance) const {
+    return sampleDataset(x,y,z,0,tolerance,true);
+}
+
+std::array<float,4> Store::sampleDataset(float x,float y,float z,uint32_t channel,float tolerance,bool color) const {
     const auto h=header();
-    if (!h.count || channel/4>=h.groups ||
-        (h.surface && (!std::isfinite(tolerance) || tolerance<0))) return 0;
+    if (!h.count || (h.magic[2]=='C')!=color || channel/4>=h.groups ||
+        (h.surface && (!std::isfinite(tolerance) || tolerance<0))) return {};
     const float g[]={(x-h.origin[0])/h.pitch,(y-h.origin[1])/h.pitch,(z-h.origin[2])/h.pitch};
     int first[3];
     float fraction[3];
     for (int i=0; i<3; ++i) {
         // Leave room for both neighbouring centres and the vertical search.
-        if (!std::isfinite(g[i]) || std::abs(g[i])>=2147483648.f) return 0;
+        if (!std::isfinite(g[i]) || std::abs(g[i])>=2147483648.f) return {};
         first[i]=int(std::floor(g[i]-.5f));
         fraction[i]=g[i]-.5f-float(first[i]);
     }
     const auto chunk=[](int cell) { return cell>=0 ? cell/4 : -1-((-1-cell)/4); };
-    float weight=0, coverage=0, height=0;
+    std::array<float,4> result{};
+    float coverage=0, height=0;
     for (int tap=0; tap<(h.surface ? 4 : 8); ++tap) {
         const int dx=tap&1, dy=tap>>2, dz=(tap>>1)&1;
         const float factor=(dx ? fraction[0] : 1-fraction[0])*
@@ -242,16 +260,23 @@ float Store::sample(float x,float y,float z,uint32_t channel,float tolerance) co
             const unsigned cell=xz+16*(unsigned(cy)&3);
             Page page;
             if (!read(key,page) || !(page.support&(uint64_t(1)<<cell))) continue;
-            weight+=factor*decode(page,h.codec!=0,cell,channel%4);
+            if (color) {
+                const float alpha=factor*decode(page,h.codec!=0,cell,3);
+                for (unsigned c=0; c<3; ++c) result[c]+=alpha*decode(page,h.codec!=0,cell,c);
+                result[3]+=alpha;
+            } else result[0]+=factor*decode(page,h.codec!=0,cell,channel%4);
             coverage+=factor;
             height+=factor*(4.f*float(key.y)+float(page.height[xz])/1024.f);
             break;
         }
     }
-    // Only the surface estimate is divided by occupied coverage. A missing
-    // texel always contributes zero scalar weight, even at a chunk edge.
+    // The mask retains zero weight outside support. Colors normalize RGB
+    // by covered area to avoid dark seams and preserve coverage separately.
     if (coverage<=0 || (h.surface &&
-        std::abs(h.pitch*(g[1]-height/std::max(coverage,1e-8f)))>tolerance)) return 0;
-    return std::clamp(weight,0.f,1.f);
+        std::abs(h.pitch*(g[1]-height/std::max(coverage,1e-8f)))>tolerance)) return {};
+    if (color && result[3]>0)
+        for (unsigned c=0; c<3; ++c) result[c]/=result[3];
+    for (auto& value:result) value=std::clamp(value,0.f,1.f);
+    return result;
 }
 }

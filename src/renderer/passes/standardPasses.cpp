@@ -471,6 +471,7 @@ namespace renderer {
 #ifdef VOXEL_DX12_ONLY
         grassPass=std::make_shared<GrassPass>(*pManager);
         masks=std::make_shared<VoxelMaskPass>(device, globalRS, pManager);
+        colormap=std::make_shared<VoxelMaskPass>(device, globalRS, pManager,true);
 #else
         (void)device;
 #endif
@@ -546,8 +547,10 @@ namespace renderer {
 #ifdef VOXEL_DX12_ONLY
         auto view=core::masks::view();
         masks->add(graph,ctx,view,grassPass->needsMask());
+        colormap->add(graph,ctx,view,grassPass->needsColor());
         const bool lit=terrainView && !isGBufferDebugMode(ctx.viewMode);
-        grassPass->add(graph,ctx,view,masks->channelZero(),lit ? *terrainView : TerrainMaterialView{});
+        grassPass->add(graph,ctx,view,masks->channelZero(),lit ? *terrainView : TerrainMaterialView{},
+                       colormap->channelZero());
 #endif
         if (outputTarget == OutputTarget::Offscreen) {
             struct HandoffData { rgResourceHandle target; };

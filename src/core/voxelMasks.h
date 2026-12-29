@@ -37,20 +37,34 @@ public:
     // Open before publication. After publication index/header are immutable,
     // and concurrent read, sample, stats and exportTo are safe.
     bool open(const std::filesystem::path&, size_t capacityPages=8192);
+    // VVC1 has its own magic, cache and reader. It reuses VVM's sparse
+    // storage, with one surface group containing linear RGB and coverage.
+    bool openColor(const std::filesystem::path&, size_t capacityPages=8192);
+    std::array<float,4> sampleColor(float x,float y,float z,float tolerance) const;
     bool exportTo(const std::filesystem::path&) const;
     Header header() const;
     const std::vector<Index>& index() const;
     bool read(Key, Page&) const;
     Stats stats() const;
     float sample(float x,float y,float z,uint32_t channel,float tolerance) const;
+private:
+    bool openDataset(const std::filesystem::path&, size_t, bool color);
+    std::array<float,4> sampleDataset(float,float,float,uint32_t,float,bool color) const;
 };
-enum class Mode : uint32_t { Off, Gray, Green, Chunks, Residency, Intersection, Coverage };
+enum class Mode : uint32_t { Off, Gray, Green, Chunks, Residency, Intersection, Coverage, Color, ColorCoverage, ColorResidency };
 struct Options { Mode mode=Mode::Off; uint32_t channel=0; float tolerance=1; };
 struct Counters { uint64_t gpuBytes=0,capacity=0,resident=0,uploads=0,evictions=0,misses=0; };
-struct View { std::shared_ptr<Store> store; Options options; };
+struct View {
+    std::shared_ptr<Store> store;
+    Options options;
+    std::shared_ptr<Store> colormap;
+    std::array<float,3> fallback{};
+};
 View view();
 void setOptions(Options);
-void activate(std::shared_ptr<Store>);
+void activate(std::shared_ptr<Store>,std::shared_ptr<Store> colormap={},std::array<float,3> fallback={});
 void report(Counters);
 Counters counters();
+void reportColor(Counters);
+Counters colorCounters();
 }

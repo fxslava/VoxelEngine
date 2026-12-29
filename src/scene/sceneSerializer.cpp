@@ -546,6 +546,11 @@ namespace core {
             if (binding->snapshot) document["voxelMasks"]["snapshot"] = true;
         }
 
+        if (const auto* color = registry.ctx().find<masks::ColorBinding>()) {
+            document["voxelColormap"] = {{"version",1}, {"file",color->file}, {"fallback",color->fallback}};
+            if (color->snapshot) document["voxelColormap"]["snapshot"] = true;
+        }
+
         const auto* lighting = registry.ctx().find<LightingSettings>();
         document["lighting"] = writeLighting(lighting ? *lighting : LightingSettings{});
 
@@ -619,7 +624,28 @@ namespace core {
             }
         }
 
+        masks::ColorBinding color;
+        if (const auto map=document.find("voxelColormap"); map!=document.end()) {
+            if (!map->is_object() || !map->contains("version") || !map->at("version").is_number_integer() ||
+                map->at("version")!=1 || !map->contains("file") || !map->at("file").is_string() ||
+                !map->contains("fallback") || !map->at("fallback").is_array() || map->at("fallback").size()!=3 ||
+                (map->contains("snapshot") && !map->at("snapshot").is_boolean())) return false;
+            color.file=map->at("file").get<std::string>();
+            color.snapshot=map->value("snapshot",false);
+            if (color.file.size()>180 ||
+                color.file.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
+                    != std::string::npos || std::filesystem::path(color.file).extension()!=".vvc" ||
+                (color.snapshot && color.file!="colormap.vvc")) return false;
+            for (size_t i=0;i<3;++i) {
+                const auto& channel=map->at("fallback").at(i);
+                if (!channel.is_number() || channel<0 || channel>1) return false;
+                color.fallback[i]=channel.get<float>();
+            }
+        }
+
         registry.clear();
+        registry.ctx().erase<masks::ColorBinding>();
+        if (!color.file.empty()) registry.ctx().insert_or_assign(std::move(color));
         registry.ctx().erase<masks::Binding>();
         if (!binding.file.empty()) registry.ctx().insert_or_assign(std::move(binding));
 

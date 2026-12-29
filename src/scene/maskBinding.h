@@ -11,4 +11,10 @@ struct Binding {
     bool snapshot=false;
 };
 using Reader = std::shared_ptr<Store>;
+struct ColorBinding {
+    std::string file;
+    std::array<float,3> fallback{};
+    bool snapshot=false;
+};
+struct ColorReader { Reader store; };
 }

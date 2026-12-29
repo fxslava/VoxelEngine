@@ -247,7 +247,7 @@ class FieldPass {
         float opacity;
         U axis;
         float plane;
-        U isolate;
+        U flags;
         field::Value fallback;
         DirectX::XMFLOAT4 eye,forward,right,up;
     };
@@ -267,9 +267,11 @@ class FieldPass {
         const auto channels=U(field::channels(desc.role));
         const auto display=view.selected==desc.id ? view.display :
                            channels==1 ? field::Display::Gray : field::Display::RGB;
+        const bool coverage=desc.role==field::Role::Color || desc.role==field::Role::Colormap;
+        const U flags=view.isolate ? 1u : coverage ? 2u : 0u;
         Params params{desc.origin,desc.pitch(),world,atlas.tableIndex(),atlas.textureIndex(world),atlas.buckets-1,
                       U(display),U(desc.filter==field::Filter::Linear),channels,FieldAtlas::columns,
-                      view.opacity,view.section ? U(view.axis) : 3u,view.plane,U(view.isolate),desc.fallback};
+                      view.opacity,view.section ? U(view.axis) : 3u,view.plane,flags,desc.fallback};
         XMStoreFloat4(&params.eye,inverse.r[3]);
         XMStoreFloat4(&params.forward,inverse.r[2]);
         XMStoreFloat4(&params.right,inverse.r[0]/XMVectorGetX(ctx.projMatrix.r[0]));

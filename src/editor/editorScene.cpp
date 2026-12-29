@@ -744,7 +744,10 @@ namespace editor {
                 if (!fs::create_directory(stage.directory)) return false;
                 stage.ownsDirectory = true;
                 if (hasFields) {
-                    if (!fields.save(stage.directory / "fields.vvf")) return false;
+                    if (!fields.save(stage.directory / "fields.vvf")) {
+                        LOG_ERROR("[Fields] Snapshot failed ({})",fields.error());
+                        return false;
+                    }
                     names.push_back("fields.vvf");
                     document["volumetricFields"]=1;
                 }
@@ -768,7 +771,11 @@ namespace editor {
                     if (!edits || !edits->saveTo(stage.directory, revision)) return false;
                     names.push_back("edits.vxd");
                 }
-                if (cancel.load() || (writer && !writer(stage.directory))) return false;
+                if (cancel.load()) return false;
+                if (writer && !writer(stage.directory)) {
+                    LOG_ERROR("[Layers] Failed to write the voxel layer snapshot");
+                    return false;
+                }
                 for (const auto& file : names) {
                     const auto full = stage.directory / file;
                     if (!syncFile(full) || !measure(full, files[file], cancel)) return false;

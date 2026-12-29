@@ -14,6 +14,7 @@
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <cstring>
+#include <fstream>
 #include <stdexcept>
 #include <tuple>
 #include <mutex>
@@ -449,7 +450,25 @@ namespace dxcompute {
             if (ec) return false;
             for (const auto& asset : files) {
                 const auto dest = dir / (core::uuidToString(asset->source->header().uuid) + ".voxel");
-                if (!std::filesystem::copy_file(asset->path,dest,ec)) return false;
+                const auto attributes=GetFileAttributesW(dir.c_str());
+                if (attributes!=INVALID_FILE_ATTRIBUTES && (attributes&FILE_ATTRIBUTE_COMPRESSED)) {
+                    // CopyFile can reserve the uncompressed length up front. Stream into
+                    // the private NTFS generation so compression applies as we append.
+                    if (std::filesystem::exists(dest,ec) || ec) return false;
+                    std::ifstream source(asset->path,std::ios::binary);
+                    std::ofstream output(dest,std::ios::binary);
+                    if (!source || !output) return false;
+                    std::vector<char> buffer(1024*1024);
+                    while (source) {
+                        source.read(buffer.data(),buffer.size());
+                        if (!output.write(buffer.data(),source.gcount())) return false;
+                    }
+                    output.close();
+                    if (!source.eof() || source.bad() || !output) return false;
+                } else if (!std::filesystem::copy_file(asset->path,dest,ec)) {
+                    LOG_ERROR("[Layers] Snapshot copy failed for {} ({})",dest.string(),ec.message());
+                    return false;
+                }
             }
             return true;
         };

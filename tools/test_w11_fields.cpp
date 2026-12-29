@@ -212,6 +212,18 @@ void brushes() {
     brush.radius=.9f;
     CHECK(tool.begin(single,brush) && tool.move({1.5f,1.5f,1.5f}) && tool.end());
     CHECK(db.remove(single) && tool.undo() && tool.redo());
+    Desc overrideMask;
+    overrideMask.name="Density";
+    overrideMask.role=Role::Vegetation;
+    overrideMask.fallback[0]=.5f;
+    db.changes(cursor);
+    auto mask=db.create(overrideMask);
+    CHECK(mask && db.changes(cursor).empty());
+    brush.mask=1;
+    CHECK(tool.begin(mask,brush) && tool.move(center) && tool.end());
+    changes=db.changes(cursor);
+    CHECK(changes.size()==1 && changes[0].lo[0]>-4 && changes[0].hi[0]<4);
+    brush.mask=2;
     std::vector<double> times;
     brush.radius=4;
     for(int i=0;i<200;++i) {

@@ -6,7 +6,7 @@ cbuffer FieldParams : register(b3) {
     float opacity;
     uint sectionAxis;
     float plane;
-    uint isolate;
+    uint flags; // bit 0 isolate, bit 1 blend diagnostic color by coverage
     float4 fallback;
     float4 eye, forward, right, up;
 };
@@ -77,7 +77,7 @@ float4 PSMain(PSInput input) : SV_Target0 {
     float3 grid=(world-origin)/pitch;
     if(any(abs(grid)>2.0e9)) discard;
     float4 value=sampleField(grid);
-    if(!isolate && all(abs(value-fallback)<1e-6)) discard;
+    if(!(flags&1u) && all(abs(value-fallback)<1e-6)) discard;
     float3 color;
     if(displayMode==2 && channels>1) {
         float3 rgb=saturate(value.rgb);
@@ -86,5 +86,9 @@ float4 PSMain(PSInput input) : SV_Target0 {
         uint index=displayMode>=3 ? displayMode-3 : 0;
         color=value[index].xxx;
     }
-    return float4(color,opacity);
+    // Coverage is independent of RGB. Feather the diagnostic surface into
+    // the lit terrain at partially painted boundary cells.
+    float alpha=opacity;
+    if((flags&2u) && channels==4 && displayMode==2) alpha*=value.a;
+    return float4(color,alpha);
 }

@@ -289,7 +289,10 @@ Id Library::create(Desc d) {
     auto field=std::make_unique<Field>();
     field->desc=d;
     field->revision=nextRevision();
-    impl->record(d,field->revision);
+    // An empty consumer override is neutral everywhere. Its first write
+    // publishes the affected bounds without invalidating the entire world.
+    if(d.role!=Role::Vegetation && d.role!=Role::Colormap)
+        impl->record(d,field->revision);
     impl->fields.emplace(d.id,std::move(field));
     return impl->next++;
 }

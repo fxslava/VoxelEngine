@@ -145,12 +145,13 @@ float3 bladeRoot(Instance patchData,float2 xz) {
 // Counters 0..7: resident chunks, regenerated chunks, generated candidates,
 // retained candidates, projected roots, terrain matches, mask evaluations,
 // live instances. Aggregate in shared memory before publishing per group.
-groupshared uint distributionCounts[4];
+// s30 counts all logical instance stores, including refreshes without reseeding.
+groupshared uint distributionCounts[5];
 [numthreads(256,1,1)]
 void Distribute(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex) {
     Chunk chunk=chunks[groupId.x];
     if(chunk.identity==0) return;
-    if(lane<4) distributionCounts[lane]=0;
+    if(lane<5) distributionCounts[lane]=0;
     GroupMemoryBarrierWithGroupSync();
     uint index=groupId.x*256u + lane;
     bool dirty=(chunk.dirty&1u)!=0;
@@ -173,10 +174,16 @@ void Distribute(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex) {
             InterlockedAdd(distributionCounts[2],1);
         }
         instances[index]=root;
+#ifdef GRASS_TRACE_WRITES
+        InterlockedAdd(distributionCounts[4],1);
+#endif
     }
     if(root.weight>0) InterlockedAdd(distributionCounts[3],1);
     GroupMemoryBarrierWithGroupSync();
     if(lane==0) {
+#ifdef GRASS_TRACE_WRITES
+        InterlockedAdd(stats[30],distributionCounts[4]);
+#endif
         InterlockedAdd(stats[0],1);
         if(dirty) InterlockedAdd(stats[1],1);
         InterlockedAdd(stats[dirty?2:3],256);

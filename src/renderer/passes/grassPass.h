@@ -101,12 +101,14 @@ class GrassPass {
     struct Data {rgResourceHandle world,albedo,output;};
     U mode=core::graphicsOption("ISOLITH_GRASS_MODE",0,0,5);
     bool real=core::graphicsOption("ISOLITH_GRASS_REAL",0,0,1)!=0;
+    bool fusedHiZ=core::graphicsOption("ISOLITH_GRASS_FUSED_HIZ",1,0,1)!=0;
     grass::GrassZones zones;
     grass::GrassPools pools;
     grass::GrassEdits edits;
     std::vector<Frame> frames;
     std::ofstream trace;
     ID3D12Device* device=nullptr;
+    rhi::PipelineManager& manager;
     Ptr<ID3D12RootSignature> root;
     Ptr<ID3D12CommandSignature> indirect;
     Ptr<ID3D12PipelineState> cs[6],draw;
@@ -142,13 +144,15 @@ class GrassPass {
     static Ptr<ID3DBlob> compile(const char* entry,const char* profile) {
         Ptr<ID3DBlob> blob,error;
         auto path=core::getAssetFullPath(L"shaders/grass.hlsl");
-        auto hr=D3DCompileFromFile(path.c_str(),nullptr,D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        const D3D_SHADER_MACRO traceDefines[]={{"GRASS_TRACE_WRITES","1"},{nullptr,nullptr}};
+        auto* defines=std::getenv("ISOLITH_GRASS_TRACE") ? traceDefines : nullptr;
+        auto hr=D3DCompileFromFile(path.c_str(),defines,D3D_COMPILE_STANDARD_FILE_INCLUDE,
                                    entry,profile,D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&blob,&error);
         if(FAILED(hr) && error) throw std::runtime_error(static_cast<char*>(error->GetBufferPointer()));
         check(hr);
         return blob;
     }
-    void pipelines() {
+    void pipelines(bool waveProbe) {
         // b0, two texture tables, t2..8, u0..7, three b1 draw constants.
         D3D12_ROOT_PARAMETER p[19]{};
         D3D12_DESCRIPTOR_RANGE ranges[2]{};
@@ -176,12 +180,23 @@ class GrassPass {
         arg.Type=D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
         D3D12_COMMAND_SIGNATURE_DESC sig{16,1,&arg,0};
         check(device->CreateCommandSignature(&sig,nullptr,IID_PPV_ARGS(&indirect)));
-        const char* names[]={"ResetGrass","HiZ","Distribute","Visibility","Generate","Compact"};
+        const char* names[]={"ResetGrass",fusedHiZ?"HiZFused":"HiZ","Distribute","Visibility","Generate","Compact"};
         for(U i=0;i<6;++i) {
-            auto code=compile(names[i],"cs_5_1");
             D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
             d.pRootSignature=root.Get();
-            d.CS={code->GetBufferPointer(),code->GetBufferSize()};
+            Ptr<ID3DBlob> code;
+            Ptr<IDxcBlob> probe;
+            if(waveProbe && i==3) {
+                // Only this diagnostic permutation uses wave intrinsics. The
+                // measured width describes DXC Visibility, not the FXC shaders.
+                probe=manager.getShaderBytecode({core::getAssetFullPath(L"shaders/grass.hlsl"),
+                    L"Visibility",L"cs_6_2",{{L"GRASS_WAVE_PROBE",L"1"}}});
+                if(!probe) throw std::runtime_error("Grass wave probe compilation failed");
+                d.CS={probe->GetBufferPointer(),probe->GetBufferSize()};
+            } else {
+                code=compile(names[i],"cs_5_1");
+                d.CS={code->GetBufferPointer(),code->GetBufferSize()};
+            }
             check(device->CreateComputePipelineState(&d,IID_PPV_ARGS(&cs[i])));
         }
         auto vs=compile("GrassVS","vs_5_1"), ps=compile("GrassPS","ps_5_1");
@@ -211,7 +226,10 @@ class GrassPass {
             LOG_INFO("[Grass] SM5.1 group=256 waveOps={} laneMin={} laneMax={} lanesTotal={}",
                      waves.WaveOps,waves.WaveLaneCountMin,waves.WaveLaneCountMax,waves.TotalLaneCount);
         else LOG_INFO("[Grass] Wave capabilities unavailable");
-        pipelines();
+        const bool probe=core::graphicsOption("ISOLITH_GRASS_WAVE_PROBE",0,0,1)!=0;
+        if(probe && !waves.WaveOps) throw std::runtime_error("Grass wave probe requires WaveOps");
+        if(probe) LOG_INFO("[Grass] DXC cs_6_2 Visibility wave probe enabled, trace column s31");
+        pipelines(probe);
         constexpr U bytes=4097*4097*4;
         heights=allocate(bytes,D3D12_HEAP_TYPE_UPLOAD,L"Mountain distribution seed");
         input.read(static_cast<char*>(map(heights)),bytes);
@@ -341,7 +359,9 @@ class GrassPass {
             rhi::GraphicsDetail time(cmd,"Grass HiZ");
             U w=p.width,h=p.height;
             for(U mip=0;;++mip) {
-                dispatch(1,(w+7)/8,(h+7)/8,mip);
+                // Each fused group writes four levels. The intervening
+                // constants still describe the identical linear mip layout.
+                if(!fusedHiZ || mip%4==0) dispatch(1,(w+7)/8,(h+7)/8,mip);
                 if(w==1 && h==1) break;
                 w=(w+1)/2; h=(h+1)/2;
             }
@@ -420,6 +440,7 @@ class GrassPass {
         for(U i=0;i<8;++i) transition(i,i==5?copy:states[i],D3D12_RESOURCE_STATE_COMMON);
     }
 public:
+    explicit GrassPass(rhi::PipelineManager& p):manager(p) {}
     bool needsMask() const {return mode && real;}
     void add(renderGraph& graph,const RenderContext& ctx,core::masks::View view,VoxelMaskPass::Binding pool) {
         if(!mode) return;

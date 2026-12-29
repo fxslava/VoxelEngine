@@ -1,23 +1,63 @@
 // Positive clip W increases with distance. A background texel must never
 // occlude anything, even when it is the only empty sample under a coarse cell.
-[numthreads(8,8,1)]
-void HiZ(uint3 tid : SV_DispatchThreadID) {
-    if (tid.x >= hizWidth || tid.y >= hizHeight) return;
-    uint address = hizOffset + tid.y*hizWidth + tid.x;
+uint grassDepthValue(uint2 pixel) {
     if (level == 0) {
-        float4 p = worldTex.Load(int3(tid.xy,0));
+        float4 p = worldTex.Load(int3(pixel,0));
         float w = mul(float4(p.xyz,1),vp).w;
-        hiz[address] = asuint(p.w > 0 && w > 0 && isfinite(w) ? w : 1e30f);
-        return;
+        return asuint(p.w > 0 && w > 0 && isfinite(w) ? w : 1e30f);
     }
 
-    uint2 lo = tid.xy*2;
+    uint2 lo = pixel*2;
     uint2 hi = min(lo+1, uint2(prevWidth,prevHeight)-1);
     uint top = hizPrev + prevWidth*lo.y;
     uint bottom = hizPrev + prevWidth*hi.y;
     // IEEE positive floats have the same ordering as their uint bit patterns.
-    hiz[address] = max(max(hiz[top+lo.x],hiz[top+hi.x]),
-                       max(hiz[bottom+lo.x],hiz[bottom+hi.x]));
+    return max(max(hiz[top+lo.x],hiz[top+hi.x]),
+               max(hiz[bottom+lo.x],hiz[bottom+hi.x]));
+}
+
+[numthreads(8,8,1)]
+void HiZ(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= hizWidth || tid.y >= hizHeight) return;
+    hiz[hizOffset + tid.y*hizWidth + tid.x] = grassDepthValue(tid.xy);
+}
+
+// Each group owns complete, aligned 8x8, 4x4, 2x2 and 1x1 tiles. Keep
+// consecutive reductions disjoint so no lane overwrites a neighbour's input.
+// Zero padding is the identity of max on positive depths, equivalent to
+// duplicating the last sample at an odd edge. Padding lanes must still sync.
+groupshared uint grassTile[64+16+4+1];
+[numthreads(8,8,1)]
+void HiZFused(uint3 tid : SV_DispatchThreadID, uint3 local : SV_GroupThreadID,
+              uint3 group : SV_GroupID) {
+    uint2 dim = uint2(hizWidth,hizHeight);
+    uint start = hizOffset;
+    uint value = 0;
+    if (all(tid.xy < dim)) {
+        value = grassDepthValue(tid.xy);
+        hiz[start + tid.y*dim.x + tid.x] = value;
+    }
+    grassTile[local.y*8 + local.x] = value;
+    uint src = 0;
+    [unroll] for (uint side=8; side>1; side>>=1) {
+        GroupMemoryBarrierWithGroupSync();
+        uint dst = src + side*side;
+        uint halfSide = side>>1;
+        start += dim.x*dim.y;
+        bool hasNext = any(dim>1);
+        dim = (dim+1)>>1;
+        if (all(local.xy < halfSide)) {
+            uint a = src + 2*(local.y*side + local.x);
+            uint b = a + side;
+            uint reduced = max(max(grassTile[a],grassTile[a+1]),
+                               max(grassTile[b],grassTile[b+1]));
+            grassTile[dst + local.y*halfSide + local.x] = reduced;
+            uint2 pixel = group.xy*halfSide + local.xy;
+            if (hasNext && all(pixel<dim))
+                hiz[start + pixel.y*dim.x + pixel.x] = reduced;
+        }
+        src = dst;
+    }
 }
 
 // The 16x16 placement lattice repeats exactly at chunk boundaries. Indexing
@@ -77,6 +117,9 @@ groupshared uint grassTotals[8];
 [numthreads(256,1,1)]
 void Visibility(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     uint chunk = group.x;
+#ifdef GRASS_WAVE_PROBE
+    if(chunk==0 && lane==0) stats[31]=WaveGetLaneCount();
+#endif
     uint identity = chunks[chunk].identity;
     if (lane<8) grassTotals[lane] = 0;
     GroupMemoryBarrierWithGroupSync();

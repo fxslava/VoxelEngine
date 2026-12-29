@@ -101,11 +101,15 @@ float geoWavesAt(float3 q,uint octaves) {
         float4 w=geoWaves[j];
         float3 axis=float3(w.x,.45*w.x-.38*w.y,w.y);
         float s,c;
-        sincos(dot(axis,q)*w.z,s,c);
-        float wave=exp(s-1.)*w.w;
+        // APPROXIMATE. Pre-scale the phase and fold 0.8^j into the
+        // exponent. Both coefficients are constant per unrolled step.
+        const float log2E=1.4426950408889634;
+        const float log2Decay=-.32192809488736235;
+        sincos(dot(axis*w.z,q),s,c);
+        float wave=exp2(mad(s,log2E,float(j)*log2Decay-log2E));
         h+=wave;
         norm+=w.w;
-        q-=axis*(wave*c*.38);
+        q=mad(axis*(-.38),wave*c,q);
     }
     return h/norm-.5;
 }
@@ -208,10 +212,10 @@ float geoFissure(GeoPair p,float3 q,uint seed,float chance) {
     float gap=p.b.score-p.a.score;
     if(dice.x>=chance || gap>.9) return 0.;
     float3 normal=(p.b.d-p.a.d)*(p.a.key<p.b.key?1.:-1.);
-    float span=max(.00001,length(normal));
-    normal/=span;
+    float invSpan=rsqrt(max(1.e-10,dot(normal,normal)));
+    normal*=invSpan;
     float3 t=normalize(cross(normal,abs(normal.y)<.8?float3(0,1,0):float3(1,0,0)));
-    float s=gap/(2.*span)*(p.a.key<p.b.key?-1.:1.);
+    float s=gap*(.5*invSpan)*(p.a.key<p.b.key?-1.:1.);
     float offset=dot(.5*(p.a.d+p.b.d),t)+.42*(dice.y-.5);
     float age=abs(s)/(.79*(.48+.52*dice.z));
     // Bound the two value noises by .0365 together, and width by
@@ -221,7 +225,7 @@ float geoFissure(GeoPair p,float3 q,uint seed,float chance) {
     float kink=.054*(geoNoise(q*7.5,key)-.5)+.019*(geoNoise(q*23.,key)-.5);
     float width=.019*max(.16,1.-.84*age);
     float cut=saturate(1.-abs(lineDistance-kink)/width);
-    float guard=smoothstep(.245,.395,min(length(p.a.d),length(p.b.d)));
+    float guard=smoothstep(.245,.395,sqrt(min(dot(p.a.d,p.a.d),dot(p.b.d,p.b.d))));
     return cut*(1.-smoothstep(.028,.115,s))*(1.-smoothstep(.42,1.,age))*
         guard*smoothstep(0.,.14,p.third-p.b.score);
 }
@@ -245,7 +249,8 @@ GeoObject geoLayer(float3 world,uint seed,uint octaves,GeoControls controls) {
     [branch] if(overlap>0.)
 #endif
     {
-        float bh=geoBlockHeight(pair.b,warp,octaves)-.055*pow(1.-overlap,1.5);
+        float distance=1.-overlap;
+        float bh=geoBlockHeight(pair.b,warp,octaves)-.055*distance*sqrt(distance);
         float bWeight=overlap*exp2(clamp((bh-rock.h)/.012,-48.,48.));
         rock.h=lerp(rock.h,bh,bWeight/(1.+bWeight));
     }
@@ -413,11 +418,13 @@ GeoObject geoDeposit(float3 p,GeoObject rock,float loose,float rounding,float sa
     float frequency=rate/(1.94*1.94);
     [loop] for(uint j=0;j<7;++j) {
 #ifndef GEO_UNPRUNED
+        // Preserve the original stop rule when the key is zero
+        // (also used as the empty sentinel in this loop).
         if(best.h>(best.key==0?1.:maxStone)/frequency+1.e-7) break;
 #endif
         float gain=j==0?saturate(loose-sand):(j==1?loose:1.);
 #ifndef GEO_UNPRUNED
-        if(gain>0.)
+        if(gain>0. && (best.key==0 || best.h<=maxStone*gain/frequency+1.e-7))
 #endif
         {
             GeoObject stone=geoStone(p,seed+0xaed3cb29u*j,j%5,frequency,rounding,warpAmount,gaps);
@@ -428,6 +435,14 @@ GeoObject geoDeposit(float3 p,GeoObject rock,float loose,float rounding,float sa
         if(j>=2) gaps*=.48;
     }
     best.h+=substrate;
+#ifndef GEO_UNPRUNED
+    // At most .135 from the three bank noises. Skip them when even
+    // the highest bank cannot retain grains on this stone.
+    [branch] if(best.h>max(bed,topBound)+1.9*grainSize+1.e-6) {
+        if(rock.h>=best.h) return rock;
+        return best;
+    }
+#endif
     float3 q=p*rate;
     float bank=.153*(geoNoise(q*.225,seed+5)-.5)+.085*(geoNoise(q*.79,seed+14)-.5)
               +.032*(geoNoise(q*2.7,seed+31)-.5);

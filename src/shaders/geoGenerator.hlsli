@@ -397,6 +397,12 @@ GeoObject geoDeposit(float3 p,GeoObject rock,float loose,float rounding,float sa
     [loop] for(uint j=0;j<7;++j) {
 #ifndef GEO_UNPRUNED
         if(best.h>1./frequency+1.e-7) break;
+        // A saturated cap is at most 1/frequency. Later frequencies
+        // only increase, and all later gains are at most one. Once rock
+        // beats this tighter bound, neither stones nor infill can win.
+        float remaining=max(best.h,1./frequency);
+        float upper=max(substrate+remaining,topBound)+.85*grainSize;
+        [branch] if(rock.h>upper+1.e-6) return rock;
 #endif
         float gain=j==0?saturate(loose-sand):(j==1?loose:1.);
 #ifndef GEO_UNPRUNED
@@ -411,6 +417,11 @@ GeoObject geoDeposit(float3 p,GeoObject rock,float loose,float rounding,float sa
         if(j>=2) gaps*=.48;
     }
     best.h+=substrate;
+#ifndef GEO_UNPRUNED
+    // Also cover the loop's final iteration and early breaks. If
+    // level + .136 is negative, depth is zero and infill is inactive.
+    [branch] if(rock.h>max(best.h,topBound)+.85*grainSize+1.e-6) return rock;
+#endif
     float3 q=p*rate;
     float bank=.153*(geoNoise(q*.225,seed+5)-.5)+.085*(geoNoise(q*.79,seed+14)-.5)
               +.032*(geoNoise(q*2.7,seed+31)-.5);

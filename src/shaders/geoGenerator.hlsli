@@ -38,6 +38,13 @@ uint geoKey(int3 p,uint stream) {
 float3 geoRandom(uint h) {
     return float3(uint3(h,h>>10,h>>20)&1023u)*(1./1024.);
 }
+// APPROXIMATE. Requires native 16-bit arithmetic. Integer lattice keys,
+// world positions, site anchors, wave recurrences and height remain wide.
+// Every component of the original random vector is a multiple of 2^-10.
+typedef vector<float16_t,3> GeoHalf3;
+GeoHalf3 geoLocalJitter(uint key,float16_t scale) {
+    return scale*(GeoHalf3(geoRandom(key))-.5h);
+}
 float geoUnit(uint h) { return float(h>>8)*(1./16777216.); }
 float geoNoise(float3 q,uint stream) {
     int3 i=int3(floor(q));
@@ -135,7 +142,7 @@ void geoBlocks(inout GeoPair pair,float3 q,uint seed,bool slab) {
     float stride=slab?2.5:1.;
     float3 grid=q/stride;
     int3 origin=int3(floor(grid));
-    float3 local=frac(grid)-.5;
+    GeoHalf3 local=GeoHalf3(frac(grid)-.5);
     [loop] for(int z=-1;z<=1;++z)
 #ifdef GEO_UNROLL_BLOCK
     [unroll]
@@ -147,8 +154,9 @@ void geoBlocks(inout GeoPair pair,float3 q,uint seed,bool slab) {
         int3 offset=int3(x,y,z);
         GeoSite c;
         c.key=geoOffsetKey(origin,offset,seed);
-        c.d=(float3(offset)-local+(geoRandom(c.key)-.5)*(slab?.42:.24))*stride;
-        c.score=dot(c.d,c.d);
+        GeoHalf3 d=(GeoHalf3(offset)-local+geoLocalJitter(c.key,slab?.42h:.24h))*(slab?2.5h:1.0h);
+        c.d=float3(d);
+        c.score=float(dot(d,d));
         if(slab) c.score-=6.*pow(geoUnit(geoAvalanche(c.key^0x79aaf893u)),23./15.625);
         geoConsider(pair,c);
     }
@@ -284,7 +292,7 @@ float2 geoBedding(float3 p,float h,uint seed) {
 // sqrt(3)*.715 < 1.285 lattice units. Contraction clips unsupported cells.
 GeoSite geoNearest(float3 q,uint stream,out int3 owner) {
     int3 base=int3(floor(q));
-    float3 local=frac(q)-.5;
+    GeoHalf3 local=GeoHalf3(frac(q)-.5);
     GeoSite hit;
     hit.score=100.;
     hit.key=0;
@@ -300,11 +308,11 @@ GeoSite geoNearest(float3 q,uint stream,out int3 owner) {
     [unroll] for(int x=-1;x<=1;++x) {
         int3 offset=int3(x,y,z);
         uint key=geoOffsetKey(base,offset,stream);
-        float3 delta=float3(offset)-local+.43*(geoRandom(key)-.5);
-        float score=dot(delta,delta);
+        GeoHalf3 delta=GeoHalf3(offset)-local+geoLocalJitter(key,.43h);
+        float score=float(dot(delta,delta));
         bool best=score<hit.score;
         hit.key=best?key:hit.key;
-        hit.d=best?delta:hit.d;
+        hit.d=best?float3(delta):hit.d;
         owner=best?base+offset:owner;
         hit.score=min(hit.score,score);
     }
@@ -340,6 +348,7 @@ GeoObject geoStone(float3 p,uint stream,uint band,float rate,float rounded,float
     result.anchor=mul(geoRotate((float3(owner)+.5+jitter-float3(15.17,7.53,29.89))*(128./rate),axis*float2(1.,-1.)),geoFrame);
     if(dice.x<gaps) return result;
     float3 r=-site.d;
+    GeoHalf3 halfR=GeoHalf3(r),halfJitter=geoLocalJitter(site.key,.43h);
     float peak=0.,total=0.;
     [loop] for(int z=-1;z<=1;++z)
 #ifdef GEO_UNROLL_PLANE
@@ -351,10 +360,12 @@ GeoObject geoStone(float3 p,uint stream,uint band,float rate,float rounded,float
     [unroll] for(int x=-1;x<=1;++x) {
         int3 offset=int3(x,y,z);
         uint h=geoOffsetKey(owner,offset,stream);
-        float3 d=float3(offset)+.43*(geoRandom(h)-.5)-jitter;
-        float plane=max(0.,2.*dot(d,r)/max(dot(d,d),1.e-6));
-        peak=max(peak,plane);
-        float cube=plane*plane*plane;
+        GeoHalf3 d=GeoHalf3(offset)+geoLocalJitter(h,.43h)-halfJitter;
+        // The owner has zero numerator. Distinct lattice sites differ
+        // by at least 1-.43 on one axis. Keep the reciprocal in range.
+        float16_t plane=max(0.0h,2.0h*dot(d,halfR)/max(dot(d,d),.25h));
+        peak=max(peak,float(plane));
+        float cube=float(plane*plane*plane);
         total+=cube*cube;
     }
     float rho=peak/(.89*(.78+.29*dice.y));

@@ -36,7 +36,7 @@ void Detail(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     int3 local=int3(lane&3,(lane>>2)&3,lane>>4);
     float pitch=w6Grid.w*float(1u<<lod);
     float scale=32./(pitch*geoBump.w);
-    float3 grad=0;
+    uint packedGradient=0;
     float occ=0;
     uint count=geoQuality==2?9:3;
     [loop] for(uint j=0;j<count;j++) {
@@ -44,22 +44,25 @@ void Detail(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
         float a=neighbor(local+d,-1.),b=neighbor(local-d,-1.);
         if(j<3) {
             float diff=(a>=0 && b>=0) ? (a-b)*.5 : a>=0 ? a-h : b>=0 ? h-b : 0.;
-            grad[j]=diff*scale;
+            float grad=diff*scale;
+            uint channel=uint(round(clamp(grad*.25,-1.,1.)*127.+128.));
+            packedGradient|=channel<<(8*j);
         }
         if(!geoQuality || min(a,b)<0) continue;
-        float2 horizon=float2(a-h,b-h);
+        float forward=a-h,backward=b-h;
         float invLen=j<3?1.:.70710678;
         [unroll] for(int stepSize=2;stepSize<=4;stepSize*=2) {
             if(pitch*stepSize<=geoAO.z*invLen) {
-                float2 sampleH=float2(neighbor(local+d*stepSize,-1.),neighbor(local-d*stepSize,-1.));
-                horizon=max(horizon,lerp(horizon,(sampleH-h)/stepSize,step(0,sampleH)));
+                float plus=neighbor(local+d*stepSize,-1.);
+                float minus=neighbor(local-d*stepSize,-1.);
+                forward=max(forward,lerp(forward,(plus-h)/stepSize,step(0,plus)));
+                backward=max(backward,lerp(backward,(minus-h)/stepSize,step(0,minus)));
             }
         }
         // Opposite signed horizons cancel the slope of a planar ramp.
-        float slope=max(0.,.5*(horizon.x+horizon.y)*scale*invLen);
+        float slope=max(0.,.5*(forward+backward)*scale*invLen);
         occ+=slope*rsqrt(1.+slope*slope)*saturate(geoAO.z*invLen/pitch);
     }
     float visibility=exp(-.23*occ*(8./count));
-    uint3 encoded=uint3(round(clamp(grad*.25,-1.,1.)*127.+128.));
-    RWRawBuffers[materialId].Store(index*16+4,encoded.x|(encoded.y<<8)|(encoded.z<<16)|(uint(visibility*255+.5)<<24));
+    RWRawBuffers[materialId].Store(index*16+4,packedGradient|(uint(visibility*255+.5)<<24));
 }

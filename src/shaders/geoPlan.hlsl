@@ -147,13 +147,13 @@ void GPMerge(uint i:SV_DispatchThreadID) {
     }
     gpFail(8u);
 }
-void gpOffer(int4 key,uint token,uint bin,bool direct) {
+bool gpOffer(int4 key,uint token,uint bin,bool direct) {
     // At coarse levels many visible keys share support. Combine uniform
-    // contributions inside the active wave before contending globally.
-    if(uint(key.w)+3>=gpRoot() && all(WaveActiveAllEqual(key))) {
-        bin=WaveActiveMin(bin);
+    // contributions with identical priorities. The chosen lane must
+    // propagate the winning priority into the next level itself.
+    if(uint(key.w)+3>=gpRoot() && all(WaveActiveAllEqual(key)) && WaveActiveAllEqual(bin)) {
         direct=WaveActiveAnyTrue(direct);
-        if(!WaveIsFirstLane()) return;
+        if(!WaveIsFirstLane()) return false;
     }
     uint h=w6Hash(key.xyz,key.w);
     [loop] for(uint j=0;j<64;j++) {
@@ -164,16 +164,18 @@ void gpOffer(int4 key,uint token,uint bin,bool direct) {
         uint2 observed=GP_STATE.Load2(addr);
         if(observed.x) {
             if(any(gpResolve(observed.x)!=key)) continue;
-            if(observed.y<=bin && !direct) return;
+            if(observed.y<=bin && !direct) return false;
         } else {
             GP_STATE.InterlockedCompareExchange(addr,0,token,old);
             if(old) { if(any(gpResolve(old)!=key)) continue; }
         }
         GP_STATE.InterlockedMin(addr+4,bin,old);
+        bool improved=bin<old;
         if(direct) GP_STATE.InterlockedOr(GP_ORD+4*b,0x80000000u,old);
-        return;
+        return improved;
     }
     gpFail(16u);
+    return false;
 }
 
 [numthreads(256,1,1)]
@@ -213,12 +215,19 @@ void GPExpand(uint i:SV_DispatchThreadID) {
         int3 lo=key.xyz>>shift;
         int3 hi=lo+int3((key.xyz&((1<<shift)-1))!=0);
         uint bin=active && level==root ? 0u : priority;
+        bool propagate=false;
         [loop] for(int z=0;z<=hi.z-lo.z;z++)
         [loop] for(int y=0;y<=hi.y-lo.y;y++)
         [loop] for(int x=0;x<=hi.x-lo.x;x++) {
             uint token=1u+((source<<7)|(level<<3)|uint(x+2*y+4*z));
-            gpOffer(int4(lo+int3(x,y,z),int(level)),token,bin,active && level==uint(key.w));
+            if(gpOffer(int4(lo+int3(x,y,z),int(level)),token,bin,active && level==uint(key.w)))
+                propagate=true;
         }
+        // Floor/ceil projection composes. Each winning contributor at
+        // this level covers every coarser tap of its winning corner.
+        // If all corners already won elsewhere at equal or better bins,
+        // none of this source's remaining offers could improve the map.
+        if(!propagate) break;
     }
 }
 

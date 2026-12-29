@@ -24,6 +24,20 @@ float4 geoFieldWeights(float3 world) {
     uint first=geoFind(base>>2,mask);
     if(!first && all((base>>2)==((base+1)>>2))) return 0;
     float4 v=0;
+    // An interior trilinear footprint consists of four contiguous X pairs.
+    // Preserve the original XYZ interpolation and accumulation order.
+    [branch] if(all((base>>2)==((base+1)>>2))) {
+        uint3 t=asuint(base)&3;
+        uint start=first+t.x+4*t.z+16*t.y;
+        [unroll] for(uint j=0;j<4;j++) {
+            uint2 pairData=Fields.Load2(4*(start+16*(j&1)+4*(j>>1)));
+            [unroll] for(uint x=0;x<2;x++) {
+                uint a=pairData[x];
+                float3 k=lerp(1-f,f,float3(x,j&1,j>>1));
+                v+=float4(uint4(a,a>>8,a>>16,a>>24)&255)*(k.x*k.y*k.z/255.);
+            }
+        }
+    } else
     [loop] for(uint i=0;i<8;i++) {
         int3 d=int3(i&1,(i>>1)&1,i>>2);
         int3 q=base+d;

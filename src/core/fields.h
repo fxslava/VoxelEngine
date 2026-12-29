@@ -76,6 +76,10 @@ struct Overlay {
     bool isolate=true, section=false;
     int axis=2;
     float plane=0; // world coordinate
+    bool keepPositive=true; // keep (world[axis] - plane) * clipSign() >= 0
+    bool fieldOnly=false;   // explicitly inspect field data even in air
+    bool clips() const { return section && !fieldOnly; }
+    float clipSign() const { return keepPositive ? 1.f : -1.f; }
 };
 Overlay& overlay();
 struct Residency {

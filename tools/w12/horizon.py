@@ -65,7 +65,10 @@ def compare(out,archive):
         art=Image.open(archive/"visuals"/f"ISOLITH-Bed-Cracks-{suffix}.jpg")
         source=matched(out/("ref"+suffix+".bin"),zoom,False)
         fast=matched(out/("tuned"+suffix+".bin"),zoom,False)
-        native=matched(out/(name+".bin"),zoom)
+        nativePath=out/(name+".bin")
+        if not nativePath.exists():
+            nativePath=out/("sandstone-fast.bin" if suffix=="Wide" else "matchedDetail.bin")
+        native=matched(nativePath,zoom)
         group=[("Original supplied preview",art),("DX12 study + AO + shadow",source[3][1]),
                ("DX12 volume + AO + shadow",native[3][1])]
         panel(group+native[:3],3,(480,320),out/("matched"+suffix+".png"))

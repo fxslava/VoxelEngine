@@ -96,7 +96,7 @@ void VirtualGeometryManager::initializeResources(rhi::graphicsDevice& dev) {
         if (!sectionTrace_) throw std::runtime_error("Cannot open section trace");
         sectionTrace_ << "tick,axis,plane,positive,vista_us,roots,rejected_roots,rejected_children,"
                          "feedback_ids,clipped_ids,invalid_ids,requested,parents,missing_requests,"
-                         "resident,visible,fallback,uncovered,fills_total,evictions_total,refreshes_total,vista_cull\n";
+                         "resident,visible,fallback,uncovered,fills_total,evictions_total,refreshes_total,vista_cull,box_sign,lo_x,lo_y,lo_z,hi_x,hi_y,hi_z\n";
     }
     packet.world = source_.config();
     if (!vista_.initialize(packet.world)) throw std::runtime_error("Invalid vista");
@@ -477,7 +477,7 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
     const bool cutMoved = !(cut == section_);
     // Reorienting or disabling a cut changes which surfaces are useful.
     // Numeric offsets and live drags keep normal delayed feedback flowing.
-    if (cut.axis != section_.axis || cut.positive != section_.positive)
+    if (!cut.sameOrientation(section_))
         packet.resetFeedback();
     section_ = cut;
     const bool moved = vista_.update(eye.x, eye.y, eye.z);
@@ -533,7 +533,7 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
     if (pendingRevision_) residency_.retainForHandoff(visible_,needed,minimumLod_);
     // A cut just beyond the world can briefly leave no draw demands.
     // Keep the normal 24-tick idle grace period for a reverse drag too.
-    const bool retain = AdaptiveResidency::enabled() && (!needed.empty() || section_.axis >= 0) &&
+    const bool retain = AdaptiveResidency::enabled() && (!needed.empty() || section_.axis >= 0 || section_.boxSign) &&
         !minimumLod_ && stats_.gpu.requiredVertices < (device_->integratedProfile() ? .65f : .80f)*capacity_;
     VoxelChunkKey tip;
     const auto focus = edits_ && edits_->terrain().previewFocus(tip)
@@ -601,7 +601,10 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
                       << ',' << invalidIds_ << ',' << stats_.requested << ',' << stats_.dependencies
                       << ',' << plan_.additions().size() << ',' << stats_.resident << ',' << visible_.size()
                       << ',' << stats_.fallback << ',' << stats_.uncovered << ',' << fills << ','
-                      << evictions << ',' << refreshes << ',' << cullSectionBounds() << '\n';
+                      << evictions << ',' << refreshes << ',' << cullSectionBounds() << ',' << section_.boxSign;
+        for (float v : view.box.bounds.lo) sectionTrace_ << ',' << v;
+        for (float v : view.box.bounds.hi) sectionTrace_ << ',' << v;
+        sectionTrace_ << '\n';
     }
     vgtrace::mark("Geometry return",tick_);
     return tick_;

@@ -275,6 +275,9 @@ namespace renderer {
                 voxelData.voxelSize       = config.getVoxelSizeX();
 #ifdef VOXEL_DX12_ONLY
                 voxelData.sectionClip = dxcompute::sectionClip();
+                const dxcompute::BoxClip box(core::fields::overlay().box);
+                voxelData.isolationLo = box.lo;
+                voxelData.isolationHi = box.hi;
                 const auto clip = voxelData.sectionClip;
                 const bool section = clip.x || clip.y || clip.z;
 #endif

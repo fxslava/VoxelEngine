@@ -274,6 +274,9 @@ namespace renderer {
                 voxelData.coarseCascadeMask = bands.coarseCascadeMask;
 #ifdef VOXEL_DX12_ONLY
                 voxelData.sectionClip = dxcompute::sectionClip();
+                const dxcompute::BoxClip box(core::fields::overlay().box);
+                voxelData.isolationLo = box.lo;
+                voxelData.isolationHi = box.hi;
 #endif
 
                 ctx.bindComputeVoxelWorldData(cmdList, voxelData);

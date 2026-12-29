@@ -116,7 +116,12 @@ cbuffer VoxelWorldData : register(b4)
 
     float4 lodMaxWorldRows[3];
     float4 sectionClip; // dot(sectionClip, float4(world,1)) >= 0
+    float4 isolationLo, isolationHi;
 };
+
+bool retainedByBox(float3 world) {
+    return isolationLo.w==0 || (all(world>=isolationLo.xyz) && all(world<=isolationHi.xyz))==(isolationLo.w>0);
+}
 
 float LodMaxWorld(uint lod)
 {

@@ -1,4 +1,5 @@
 ﻿#pragma once
+#include "editor/workspace.h"
 #include "editor/input/editorShortcuts.h"
 #include "editor/panels/sectionGizmo.h"
 #include "core/engineContext.h"
@@ -103,7 +104,9 @@ namespace editor {
             setSculptMode(enabled);
             fieldMode = enabled;
         }
-        bool showFields = false;
+        Workspace workspace;
+        bool& showFields = workspace.showFields;
+        bool showDetails=true;
 #ifdef VOXEL_DX12_ONLY
         SectionGizmo sectionGizmo;
 #endif

@@ -69,6 +69,18 @@ public:
 // Shared editor/render thread state. Scene replacement resets the active library.
 Library& library();
 enum class Display { Off, Gray, RGB, Red, Green, Blue, Alpha };
+struct WorldBounds {
+    Point lo{}, hi{};
+    bool contains(Point p) const {
+        for(int i=0;i<3;++i) if(p[i]<lo[i] || p[i]>hi[i]) return false;
+        return true;
+    }
+};
+struct IsolationBox {
+    WorldBounds bounds;
+    bool enabled=false, inverted=false;
+    bool retains(Point p) const { return !enabled || bounds.contains(p)!=inverted; }
+};
 struct Overlay {
     Id selected=0;
     Display display=Display::Off;
@@ -78,6 +90,7 @@ struct Overlay {
     float plane=0; // world coordinate
     bool keepPositive=true; // keep (world[axis] - plane) * clipSign() >= 0
     bool fieldOnly=false;   // explicitly inspect field data even in air
+    IsolationBox box;
     bool clips() const { return section && !fieldOnly; }
     float clipSign() const { return keepPositive ? 1.f : -1.f; }
 };

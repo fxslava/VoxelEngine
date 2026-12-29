@@ -25,7 +25,10 @@ class MaterialPass {
     using Key=wave6::Key;
     using Sample=wave6::Sample;
     using Batch=wave6::Batch;
-    static constexpr U capacity=65536, feedbackBytes=(capacity+5)*4;
+    // Feedback follows the targeted visible footprint, independently of physical slots.
+    // Power-of-two capacities keep linear probing and the clear dispatch exact.
+    const U capacity=65536u << core::graphicsOption("ISOLITH_MATERIAL_FEEDBACK_SHIFT",0,0,2);
+    const U feedbackBytes=(capacity+5)*4;
     static constexpr U batchSize=2048;
     static constexpr auto psRead=D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE; // Deferred shading and probe radiance hits
     static constexpr auto csRead=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -139,10 +142,10 @@ class MaterialPass {
             atlas.observeResidency(traceMaterial<0>,traceMaterial<1>,traceMaterial<2>);
         auto path=core::getAssetFullPath(L"shaders/w6Feedback.hlsl");
         policy=core::graphicsOption("ISOLITH_MATERIAL_POLICY",1,0,1)!=0;
+        std::vector<rhi::ShaderMacro> feedbackDefines={{L"W6_KEY_COUNT",std::to_wstring(capacity)}};
         if(core::graphicsOption("ISOLITH_MATERIAL_COVERAGE",0,0,1))
-            inspect=manager->getComputePSO("W12Inspect",{path,L"Inspect",L"cs_6_2",{}});
-        clear=manager->getComputePSO("W6Clear",{path,L"Clear",L"cs_6_2",{}});
-        std::vector<rhi::ShaderMacro> feedbackDefines;
+            inspect=manager->getComputePSO("W12Inspect",{path,L"Inspect",L"cs_6_2",feedbackDefines});
+        clear=manager->getComputePSO("W6Clear",{path,L"Clear",L"cs_6_2",feedbackDefines});
         if(core::renderingOption("ISOLITH_W6_COALESCE", device->integratedProfile()))
             feedbackDefines.push_back({L"W6_COALESCE",L"1"});
         gather=manager->getComputePSO("W6Gather",{path,L"Gather",L"cs_6_2",feedbackDefines});
@@ -589,7 +592,7 @@ public:
         struct Data {rgResourceHandle world,hash,list;};
         graph.addPass<Data>("Material_Residency",[&](rgBuilder& builder,Data& data){
             data.world=builder.getTexture("GBuffer_WorldPos");builder.readCompute(data.world);
-            data.hash=builder.createBuffer("MaterialHash",bufferDesc::structured(131072,4,true));
+            data.hash=builder.createBuffer("MaterialHash",bufferDesc::structured(capacity*2,4,true));
             data.list=builder.createBuffer("MaterialKeys",bufferDesc::structured(capacity+5,4,true));
             builder.writeCompute(data.hash);builder.writeCompute(data.list);
         },[this,ctx,slot,batch,reset](const Data& data,rgExecutionContext& rg,d3d12CommandList& list){
@@ -605,7 +608,7 @@ public:
                            ctx.renderWidth|(ctx.renderHeight<<16)};
             cmd->SetComputeRoot32BitConstants(0,4,constants,0);
             rhi::GraphicsDetail feedbackQuery(cmd,"Material feedback");
-            cmd->SetPipelineState(clear);vgtrace::dispatch(cmd,1024,1,1);
+            cmd->SetPipelineState(clear);vgtrace::dispatch(cmd,capacity/64,1,1);
             D3D12_RESOURCE_BARRIER uav{};uav.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;vgtrace::barriers(cmd,1,&uav);
             cmd->SetPipelineState(gather);vgtrace::dispatch(cmd,(ctx.renderWidth+7)/8,(ctx.renderHeight+7)/8,1);
             feedbackQuery.finish();

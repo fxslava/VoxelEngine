@@ -1,12 +1,17 @@
 #include "common.hlsli"
 #include "w6Address.hlsli"
+#ifndef W6_KEY_COUNT
+#define W6_KEY_COUNT 65536
+#endif
+static const uint keyCount=W6_KEY_COUNT;
+static const uint coverageOffset=keyCount+2;
 // Compact camera-relative signed feedback. Zero denotes an unused bucket.
 // Only visible terrain pixels submit requests, including trilinear support.
 [numthreads(128,1,1)]
 void Clear(uint tid:SV_DispatchThreadID) {
     RWUintBuffers[chunkId][tid]=0;
     if(tid<2)RWUintBuffers[materialId][tid]=0;
-    if(tid<3)RWUintBuffers[materialId][65538+tid]=0;
+    if(tid<3)RWUintBuffers[materialId][coverageOffset+tid]=0;
 }
 #ifdef W6_COALESCE
 groupshared uint tileTags[128];
@@ -34,12 +39,12 @@ void requestBrick(int3 key,uint lod,int3 origin) {
 #endif
     for(uint i=0;i<32;++i){
         uint old;
-        InterlockedCompareExchange(RWUintBuffers[chunkId][(h+i)&131071],0,id,old);
+        InterlockedCompareExchange(RWUintBuffers[chunkId][(h+i)&(2*keyCount-1)],0,id,old);
         if(old==id)return;
         if(!old) {
             uint index;
             InterlockedAdd(RWUintBuffers[materialId][0],1,index);
-            if(index<65536)RWUintBuffers[materialId][2+index]=id;
+            if(index<keyCount)RWUintBuffers[materialId][2+index]=id;
             else InterlockedAdd(RWUintBuffers[materialId][1],1);
             return;
         }
@@ -99,8 +104,8 @@ void Inspect(uint3 tid:SV_DispatchThreadID) {
     uint b=WaveActiveCountBits(covered && !exact);
     uint c=WaveActiveCountBits(!covered);
     if(WaveIsFirstLane()) {
-        if(a) InterlockedAdd(RWUintBuffers[materialId][65538],a);
-        if(b) InterlockedAdd(RWUintBuffers[materialId][65539],b);
-        if(c) InterlockedAdd(RWUintBuffers[materialId][65540],c);
+        if(a) InterlockedAdd(RWUintBuffers[materialId][coverageOffset],a);
+        if(b) InterlockedAdd(RWUintBuffers[materialId][coverageOffset+1],b);
+        if(c) InterlockedAdd(RWUintBuffers[materialId][coverageOffset+2],c);
     }
 }

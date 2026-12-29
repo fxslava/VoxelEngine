@@ -466,7 +466,7 @@ namespace renderer {
     void OutputPass::initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
         globalRootSignature = globalRS;
 #ifdef VOXEL_DX12_ONLY
-        grassPass=std::make_shared<GrassPass>();
+        grassPass=std::make_shared<GrassPass>(*pManager);
         masks=std::make_shared<VoxelMaskPass>(device, globalRS, pManager);
 #else
         (void)device;

@@ -25,6 +25,13 @@ namespace rhi {
 
         ID3D12RootSignature* getGlobalRootSignature() const { return globalRootSignature.Get(); }
 
+        // For passes whose root signature differs from the global one.
+        Microsoft::WRL::ComPtr<IDxcBlob> getShaderBytecode(const ShaderDesc& desc) {
+            CachedShader* cached = sCache.getOrCompile(desc);
+            if (!cached) return {};
+            return cached->blob;
+        }
+
         const shaderReflector* getShaderReflector(const ShaderDesc& desc) {
             CachedShader* cached = sCache.getOrCompile(desc);
             return cached ? &cached->reflector : nullptr;

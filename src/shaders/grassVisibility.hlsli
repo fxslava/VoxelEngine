@@ -77,6 +77,9 @@ groupshared uint grassTotals[8];
 [numthreads(256,1,1)]
 void Visibility(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     uint chunk = group.x;
+#ifdef GRASS_WAVE_PROBE
+    if(chunk==0 && lane==0) stats[31]=WaveGetLaneCount();
+#endif
     uint identity = chunks[chunk].identity;
     if (lane<8) grassTotals[lane] = 0;
     GroupMemoryBarrierWithGroupSync();

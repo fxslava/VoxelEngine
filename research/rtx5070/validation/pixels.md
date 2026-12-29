@@ -1,0 +1,26 @@
+# Terrain owner and depth traces
+
+These switches are diagnostic, disabled by default, and read at native DX12 process startup. Run a fresh editor process for each configuration. Use the same scene, pose, geometry settings, viewport and publication budget. Gather data only under the slot's benchmark lock. Timings from diagnostic launches include extra work and should be excluded from performance claims.
+
+| Environment setting | Effect |
+|---|---|
+| `ISOLITH_GEO_OWNERS=1` | Record source and winding of the surviving terrain fragment and OR the source masks per gathered key. Requires `ISOLITH_MATERIAL_COVERAGE=1`, a fixed render resolution and `ISOLITH_MATERIAL_TRACE` pointing to the private materials.csv. |
+| `ISOLITH_GEO_DEPTH=1` | In addition to ownership, measure closest raster depth for Vista and detail independently. Intended for separate diagnostic launches. |
+| `ISOLITH_GEO_FREEZE_JITTER=1` | Pin the terrain, geometry and cinematic camera to the first Halton phase. This preserves the TAA setting and scene clocks. The control can run without owner or depth recording. |
+
+A selected [page](../../../src/dxcompute/virtualGeometry.cpp) is classified by membership in the actual Vista root set (1), a strictly coarser ancestor (9), or the other, refined part of the partition (2). The shader adds 4 if the surviving raster fragment is back-facing by winding. Native Vista can include LOD0. An old handoff page outside the current root set and its ancestors would be in the residual class as well. This classification describes partition membership at draw time, independent of when the page was first admitted.
+
+Range splits preserve order within each LOD range, including the near-first variant. The [solid shader](../../../src/shaders/voxel_shell.hlsl) changes only the diagnostic terrain marker in WorldPos.w. Its low bits preserve the existing rounded per-pixel LOD tag. The normal terrain and section-cap thresholds are unchanged. Terrain depth writes retain the existing [D32 format](../../../src/rhi/device/graphicsDevice.cpp), winding, culling and strict LESS. The owner bit describes surviving raster winding only. It cannot classify culled geometry or the sign of a perturbed lighting normal.
+
+The [feedback shader](../../../src/shaders/w6Feedback.hlsl) tags the exact existing request footprint. Duplicate requests OR their owner into the matched global bucket even when the first inserter has yet to append its compact index. Diagnostic mode bypasses optional tile-local coalescing so a second owner cannot be lost. The default discrete adapter configuration has it off already. Coverage remains the normal post-publication Inspect result. The existing per-ring transfer includes both tails and no new fence waits. The owner sidecar is described in [ownership.md](ownership.md).
+
+Depth mode adds an opt-in render graph UAV with two D32 bit patterns per pixel, cleared to UINT_MAX before terrain drawing. Pixel shader atomic minima record fragments that reach the shader, including those subsequently rejected by depth. This capture adds a clear and GPU ordering and may force late depth testing. Compare the resulting owner and LOD digests with an owner-only run. The winner always comes from the actual G-buffer. The two minima indicate overlap along one screen ray, which can include legitimate occluded cave surfaces. An exact tie or a small ULP gap identifies a risk. It cannot by itself prove visible fighting. Changes between equal jitter phases at a fixed camera, especially repeated winner reversals near ties with unchanged geometry, are stronger evidence. Pairs straddling a cut or motion require separate interpretation.
+
+## Evidence format and validation
+
+`materials.csv.pixels` contains unordered little-endian records, one per material frame. A uint32 header gives the frame, width, height and words per pixel. Contiguous row-major pixels follow. The first uint32 packs the mask in bits 0–3, raster LOD in 4–7, and coverage in 8–9 (1 exact, 2 fallback, 3 uncovered). Background is zero. In depth runs bits 10–31 hold zero for no cross-class overlap or 1 plus the absolute difference in D32 bit patterns, saturated at 4,194,303. A second word records the closest terrain depth bits, with UINT_MAX for background.
+
+Run `python -B research/rtx5070/validation/pixels.py RUN --frames 24 48` after the editor exits. [The reducer](pixels.py) checks for missing frames, malformed masks, depth and coverage mismatches. It writes pixels.csv and optional PNGs. Green indicates detail, blue native Vista, violet an ancestor, amber overlap, red overlap within four ULP, magenta surviving back faces and dark gray background.
+
+Each CSV row reports pixel counts. The near4 and near16 columns include ties. The prev columns compare to the preceding frame. The phase columns compare to 16 frames earlier. For a switch only the Vista/detail class changes, regardless of material fallback or LOD. The tie_switch and near4_switch columns require a qualifying gap in either endpoint of the switch. Temporal counts exclude sky except for gained and lost. Missing comparison frames and unavailable depth observations remain blank. The raster digest covers ownership, winding and geometric LOD. The depth digest covers each nearest D32 bit pattern. Neither digest includes material state.
+

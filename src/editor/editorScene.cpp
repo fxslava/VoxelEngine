@@ -531,7 +531,7 @@ namespace editor {
     }
 
     void EditorScene::clear() {
-        if (fileBusy() || (prepareEdits && !prepareEdits())) {
+        if (fileBusy() || core::fields::painter().active() || (prepareEdits && !prepareEdits())) {
             message = "Finish pending file or brush work before creating a scene.";
             return;
         }
@@ -1039,7 +1039,7 @@ namespace editor {
                         const bool scalar=std::string(demo)=="weight";
                         if (f.name!=(scalar ? "Mountain / mineral weight" : "Mountain / formations")) continue;
                         display={f.id,scalar ? core::fields::Display::Gray : core::fields::Display::RGB,
-                                 1,true,std::string(demo)!="surface",2,19.53f};
+                                 1,std::string(demo)!="surface",std::string(demo)!="surface",2,19.53f};
                         if (std::string(demo)=="off") display.display=core::fields::Display::Off;
                     }
                 }

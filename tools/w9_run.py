@@ -41,6 +41,10 @@ def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots
         env['ISOLITH_MATERIAL_DUMP']=str(out/'material.bin')
     if trace:
         env['ISOLITH_MATERIAL_TRACE']=str(out/'materials.csv')
+    if os.getenv('ISOLITH_MOUNTAIN_FIELDS'):
+        env['ISOLITH_MOUNTAIN_FIELDS']=os.environ['ISOLITH_MOUNTAIN_FIELDS']
+        if trace:
+            env['ISOLITH_FIELD_TRACE']=str(out/'fields.csv')
     if capacity:
         env['ISOLITH_MASK_CAPACITY']=str(capacity)
     if trace:

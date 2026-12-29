@@ -1,3 +1,4 @@
+#include "core/fields.h"
 #include "editor/terrainScript.h"
 #include "editor/brushAlphas.h"
 #include "compute/svo/brushInfluence.h"
@@ -180,6 +181,56 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         if (!parent || scene.displayName(parent->entity)!=action.at("name").get<std::string>())
             throw std::runtime_error("Wrong selected layer");
         LOG_INFO("[ModelSelection] {} picked {}",index,scene.displayName(parent->entity));
+        return ++index==commands->list.size();
+    }
+    if (op=="fieldView" || op=="fieldDab" || op=="fieldUndo" || op=="fieldRedo") {
+        namespace vf=core::fields;
+        auto& db=vf::library();
+        auto& display=vf::overlay();
+        auto& brush=vf::painter();
+        if(op=="fieldUndo" || op=="fieldRedo") {
+            if(!(op=="fieldUndo" ? brush.undo() : brush.redo())) throw std::runtime_error("No field history");
+            scene.markDirty();
+        } else {
+            const auto name=action.at("field").get<std::string>();
+            vf::Desc d;
+            for(auto& row:db.list()) if(row.name==name) d=row;
+            if(!d.id && op=="fieldDab" && action.contains("role")) {
+                d.name=name;
+                d.role=vf::Role(action.at("role").get<unsigned>());
+                d.format=vf::Format(action.at("format").get<unsigned>());
+                if(d.role==vf::Role::Vegetation) d.fallback[0]=.5f;
+                d.id=db.create(d);
+            }
+            if(!d.id) throw std::invalid_argument("Unknown field "+name);
+            if(op=="fieldView") {
+                if(action.contains("gpuPages") || action.contains("format")) {
+                    d.gpuPages=action.value("gpuPages",d.gpuPages);
+                    d.format=vf::Format(action.value("format",unsigned(d.format)));
+                    if(!db.update(d,action.value("confirmLoss",false))) throw std::runtime_error(db.error());
+                    scene.markDirty();
+                }
+                display.selected=d.id;
+                display.display=vf::channels(d.role)>1 ? vf::Display::RGB : vf::Display::Gray;
+                display.section=action.value("section",true);
+                display.isolate=action.value("isolate",display.section);
+                display.axis=std::clamp(action.value("axis",2),0,2);
+                display.plane=action.value("plane",19.53f);
+                if(!action.value("visible",true)) display.display=vf::Display::Off;
+            } else {
+                vf::Brush settings;
+                settings.mode=vf::Mode::Volume;
+                settings.radius=action.value("radius",1.f);
+                settings.value=action.at("value").get<vf::Value>();
+                if(!brush.begin(d.id,settings) || !brush.move(action.at("center").get<vf::Point>()) ||
+                   !brush.end()) {
+                    brush.end(true);
+                    throw std::runtime_error("Field stroke rejected");
+                }
+                scene.markDirty();
+            }
+        }
+        LOG_INFO("[FieldScript] {} frame {} {}",op,frame,action.dump());
         return ++index==commands->list.size();
     }
     if (op=="materialGain") {

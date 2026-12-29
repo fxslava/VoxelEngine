@@ -25,7 +25,6 @@ float3 rotateGrass(float4 q,float3 v) {
     return v+2*cross(q.xyz,cross(q.xyz,v)+q.w*v);
 }
 #undef MASK_BUFFER
-#undef bucketCount
 #include "colorSample.hlsli"
 #include "grassDistribution.hlsli"
 #include "grassVisibility.hlsli"

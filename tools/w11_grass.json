@@ -1,0 +1,9 @@
+[
+  {"op":"capture","atFrame":54,"label":"source"},
+  {"op":"fieldDab","atFrame":56,"field":"Blade tint","role":5,"format":6,"center":[-105.47,30.3,21],"radius":4,"value":[1,0,0.12,1]},
+  {"op":"capture","atFrame":100,"label":"tinted"},
+  {"op":"fieldDab","atFrame":102,"field":"Grass weight","role":4,"format":4,"center":[-105.47,30.3,21],"radius":4,"value":[0,0,0,0]},
+  {"op":"capture","atFrame":118,"label":"suppressed"},
+  {"op":"fieldUndo","atFrame":120},
+  {"op":"capture","atFrame":159,"label":"regrown"}
+]

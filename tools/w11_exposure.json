@@ -1,0 +1,17 @@
+[
+  {"op":"capture","atFrame":42,"label":"color-section"},
+  {"op":"fieldUndo","atFrame":46},
+  {"op":"capture","atFrame":54,"label":"undo-vein"},
+  {"op":"fieldRedo","atFrame":56},
+  {"op":"capture","atFrame":64,"label":"redo-vein"},
+  {"op":"fieldView","field":"Mountain / mineral weight","atFrame":66},
+  {"op":"capture","atFrame":75,"label":"weight"},
+  {"op":"fieldView","field":"Mountain / formations","atFrame":77,"section":false},
+  {"op":"capture","atFrame":92,"label":"intact"},
+  {"op":"voxel","atFrame":94,"dabs":[{"tool":"subtract","center":[-105.47,30.3,17.1],"radius":5.5,"strength":1}]},
+  {"op":"capture","atFrame":161,"label":"excavated"},
+  {"op":"fieldView","field":"Mountain / formations","atFrame":163,"gpuPages":128},
+  {"op":"fieldView","field":"Mountain / formations","atFrame":174,"plane":20.53},
+  {"op":"fieldView","field":"Mountain / formations","atFrame":184,"gpuPages":8192},
+  {"op":"capture","atFrame":200,"label":"restored"}
+]

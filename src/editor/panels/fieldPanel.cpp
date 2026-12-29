@@ -20,7 +20,7 @@ constexpr const char* formats[]={"R8_UNORM","R16_UNORM","RGBA8_UNORM","BC1","BC4
 constexpr const char* roles[]={"Scalar","Two channels","Color","Four weights","Vegetation","Colormap"};
 constexpr auto accent=IM_COL32(93,220,217,255);
 constexpr auto clampInput=ImGuiSliderFlags_AlwaysClamp;
-constexpr Point mountain{-105.47f,30.58f,20.f};
+constexpr Point mountain{-105.47f,30.58f,19.53f};
 bool color(Role r) { return r==Role::Color || r==Role::Colormap; }
 bool compatible(Role r, Format f) {
     if(channels(r)==1) return f==Format::R8 || f==Format::R16 || f==Format::BC4;
@@ -534,8 +534,8 @@ void FieldPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& vie
         const auto* main=ImGui::GetMainViewport();
         if(!opened) {
             ImGui::SetNextWindowFocus();
-            ImGui::SetNextWindowSize({362,std::min(688.f,main->WorkSize.y-32)},ImGuiCond_FirstUseEver);
-            ImGui::SetNextWindowPos({main->WorkPos.x+14,main->WorkPos.y+14},ImGuiCond_FirstUseEver);
+            ImGui::SetNextWindowSize({362,std::min(688.f,main->WorkSize.y-76)},ImGuiCond_FirstUseEver);
+            ImGui::SetNextWindowPos({main->WorkPos.x+14,main->WorkPos.y+62},ImGuiCond_FirstUseEver);
         }
         ImGui::SetNextWindowSizeConstraints({300,190},{FLT_MAX,FLT_MAX});
         ImGui::PushStyleColor(ImGuiCol_TabSelectedOverline,accent);

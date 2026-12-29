@@ -20,7 +20,7 @@ class GrassFields {
     static_assert(sizeof(Bucket)==16);
     uint64_t cursor=0;
     float eyeX=0,eyeZ=0;
-    bool limited=false;
+    bool limited=false,limitedMask=false;
     std::vector<U> tintRevisions;
     std::vector<core::fields::Change> tintChanges;
     U serial=0;
@@ -31,6 +31,7 @@ class GrassFields {
         const auto limit=std::min(d.gpuPages,16384u);
         if(pages.size()>limit) {
             limited=true;
+            if(d.role==core::fields::Role::Vegetation) limitedMask=true;
             auto distance=[&](Key k) {
                 const float x=d.origin[0]+(4*k.x+2.f)*d.pitch()-eyeX;
                 const float z=d.origin[2]+(4*k.z+2.f)*d.pitch()-eyeZ;
@@ -70,7 +71,10 @@ public:
         using namespace core::fields;
         auto& db=library();
         bool rebuild=limited && (std::abs(eyeX-x)>2 || std::abs(eyeZ-z)>2);
-        if(rebuild) { zones.reset(); tintRevisions.clear(); }
+        if(rebuild) {
+            if(limitedMask) zones.reset();
+            tintChanges.push_back({0,Role::Colormap,0,{-1.e30f,0,-1.e30f},{1.e30f,0,1.e30f}});
+        }
         for(const auto& edit:db.changes(cursor)) {
             if(edit.role==Role::Vegetation)
                 zones.invalidate(edit.lo[0],edit.lo[2],edit.hi[0],edit.hi[2]);
@@ -79,7 +83,7 @@ public:
             rebuild=true;
         }
         if(!rebuild) return false;
-        limited=false;
+        limited=limitedMask=false;
         eyeX=x; eyeZ=z;
         bytes.clear();
         vegetation={}; color={};

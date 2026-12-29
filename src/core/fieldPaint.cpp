@@ -48,7 +48,7 @@ struct Painter::Impl {
             if(inserted && !db.read(field.id,key,it->second)) valid=false;
             return it->second[(x-4*key.x)+4*(z-4*key.z)+16*(y-4*key.y)];
         };
-        std::vector<Write> writes;
+        std::vector<Write> writes, newlyTouched;
         for(int ky=owner(a[1]);ky<=owner(b[1]);++ky)
         for(int kz=owner(a[2]);kz<=owner(b[2]);++kz)
         for(int kx=owner(a[0]);kx<=owner(b[0]);++kx) {
@@ -84,15 +84,19 @@ struct Painter::Impl {
                 }
             }
             if(page!=prior) {
-                originals.try_emplace(key,prior);
-                if(originals.size()>maxStrokePages) return false;
+                if(!originals.count(key)) newlyTouched.push_back({key,prior});
+                if(originals.size()+newlyTouched.size()>maxStrokePages) return false;
                 writes.push_back({key,page});
             }
         }
-        return valid && (writes.empty() || db.apply(field.id,writes));
+        if(!valid || (!writes.empty() && !db.apply(field.id,writes))) return false;
+        for(auto& page:newlyTouched) originals.emplace(page.key,page.data);
+        return true;
     }
     bool replay(std::deque<Stroke>& from,std::deque<Stroke>& to,bool backwards) {
-        if(running || from.empty()) return false;
+        if(running) return false;
+        while(!from.empty() && !db.get(from.back().id).id) from.pop_back();
+        if(from.empty()) return false;
         auto& stroke=from.back();
         if(!db.apply(stroke.id,backwards ? stroke.before : stroke.after)) return false;
         to.push_back(std::move(stroke));

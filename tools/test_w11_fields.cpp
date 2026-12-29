@@ -201,6 +201,17 @@ void brushes() {
     CHECK(db.sample(id,{3.5f,.5f,.5f})[1]==1);
     tool.end(true);
     CHECK(!tool.active() && db.sample(id,{3.5f,.5f,.5f})[1]==0);
+    Desc tiny=d;
+    tiny.name="one page";
+    tiny.diskPages=1;
+    auto single=db.create(tiny);
+    brush.radius=3;
+    CHECK(single && tool.begin(single,brush) && !tool.move({0,0,0}));
+    tool.end(true);
+    CHECK(!tool.active() && !db.stats(single).pages);
+    brush.radius=.9f;
+    CHECK(tool.begin(single,brush) && tool.move({1.5f,1.5f,1.5f}) && tool.end());
+    CHECK(db.remove(single) && tool.undo() && tool.redo());
     std::vector<double> times;
     brush.radius=4;
     for(int i=0;i<200;++i) {

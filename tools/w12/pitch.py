@@ -99,14 +99,34 @@ def summarize(case,regions):
         output["regions"][key]=dict(n=int(valid.sum()),distanceM=q(case["distance"][valid]),
             level=q(lod),pitchMm=q(case["pitch"][valid]*1000),pixelsPerVoxel=q(px),
             floorLevelFraction=float(np.mean(lod<.03)),over2px=float(np.mean(px>2)),
-            over4px=float(np.mean(px>4)),over8px=float(np.mean(px>8)),contrast={})
-    for label in ("lit","bumpao","bump","direct","albedo","ao","clay","detail","combined"):
+            over4px=float(np.mean(px>4)),over8px=float(np.mean(px>8)),
+            voxelsPerSandGrain=q((128/(.86*6*18*32))/case["pitch"][valid]),
+            contrast={})
+    for label in ("lit","bumpao","bump","ambient","direct","albedo","ao","clay","detail","combined"):
         if label not in case["paths"]: continue
         data=pixels(case["paths"][label])
         for key in ("near","all","lower"):
             if key not in output["regions"]: continue
             output["regions"][key]["contrast"][label]=contrast(data,regions[key]&case["valid"])
     return output
+
+
+def model(cases,regions):
+    # Hold the distance buffer and camera fixed. Absolute projection remains
+    # measured by the shader, so no assumption about the FoV is needed.
+    first=cases[0]
+    projectedPerMetre=first["projected"]/first["pitch"]
+    distance=first["distance"]
+    results=[]
+    for threshold in (170,280):
+        for refine in (0,1,2):
+            pitch=2000/(4096*16*(2**refine))
+            requested=np.clip(distance/threshold,pitch,pitch*128)
+            px=requested*projectedPerMetre
+            results.append(dict(density=threshold,refinement=refine,basePitchMm=pitch*1000,
+                                regions={name:dict(projectedPx=q(px[mask]),pitchMm=q(requested[mask]*1000))
+                                         for name,mask in regions.items() if mask.any()}))
+    return results
 
 
 def draw(out,cases):
@@ -167,7 +187,8 @@ def main():
     for low,high in ((0,2),(2,5),(5,10),(10,20),(20,50),(50,1e5)):
         regions[f"{low}-{high}m"]=common&(distance>low)&(distance<=high)
     rows=[summarize(c,regions) for c in cases]
-    result=dict(nearMaxM=cut,commonExact=int(common.sum()),cases=rows)
+    result=dict(nearMaxM=cut,commonExact=int(common.sum()),cases=rows,
+                predictedAtSamePose=model(cases,regions))
     (args.out/"pitch.json").write_text(json.dumps(result,indent=2))
     with (args.out/"pitch.csv").open("w",newline="") as f:
         writer=csv.writer(f)

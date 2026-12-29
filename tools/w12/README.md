@@ -66,3 +66,15 @@ The global recommendation is **20 octaves**. The first six settings, 3, 4, 5, 6,
 - Across 21 axis tests, P95 relief differences were under 0.5 mm at 0.244 mm separation. Isolated steep contacts remain, up to 75.8 mm across that separation and 11.87 m across 15.625 mm in the sandstone fixture. Motion aliasing at under-resolved contacts requires separate in-editor review.
 - The native sand image yielded 111,666 visible grain keys, with frequencies of 38.012%, 21.733%, 10.998%, 6.033%, 9.971% and 13.254%. Maximum deviation from the six Sand18 probabilities was 0.267 percentage point. No individual observed key used multiple palette IDs in any of the seven image fixtures.
 - The original GLSL pair produced identical raw readbacks after DX12 translation at the two tested views. The 480×320 ABBA medians were 27.616 and 21.758 ms. Source-to-volume morphology is a visual comparison. End-to-end residency stability, latency, anti-aliasing and artistic signoff cannot be inferred from these microbenchmarks.
+
+## Foreground softness and requested pitch
+
+Use lossless, unresized scene frames from the same headless pose and camera parameters. Each run needs the coverage diagnostic (21) and pitch diagnostic (23), its actions.json and run.json. The script also compares lit, albedo, bump, ambient and AO frames when present.
+
+```powershell
+py -3.12 -B tools/w12/pitch.py --out $comparison $caseA $caseB $caseC
+```
+
+The RGB diagnostic stores fractional level divided by seven, log₂ projected pixels per voxel mapped from [−4, 8], and log₂ camera distance mapped from [−4, 12]. Postprocessing must preserve those bytes. The approximate quantization half-widths are 0.014 level, 1.65% in projected pitch and 2.2% in distance. The script intersects the exact coverage masks before comparing runs. The foreground is the nearest distance quartile of those common samples, including ties at the quantized boundary. A separate lower-third statistic helps when camera pitch puts a steep ridge near the top of the frame.
+
+The measured level maps to a nominal physical pitch of 2000/(4096×16×2^refinement) metres times 2^level for Mountain. The screen-space footprint is a projected reference length, not an anisotropic surface derivative. The LOD blend uses smoothstep and two trilinear footprints. The physical central gradient also smooths high-frequency features. A camera can therefore have 100% exact cache coverage while the requested footprint still spans several pixels. The CSV gives median and tail pitch, the fraction at the level floor, and display-luma gradient RMS. Higher RMS can indicate aliasing as well as added detail. The JSON reports all measured cases separately from threshold/refinement predictions at the same camera. Predictions assume full availability and do not estimate cache pressure.

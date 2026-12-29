@@ -122,7 +122,8 @@ namespace editor {
         auto& store=provider->terrain();
         const bool busy=scene->fileBusy() || world->voxelizeRunning() || terrain->busy() ||
             ui->shortcuts().strokeDown() || ui->shortcuts().modalActive();
-        terrain->refreshLayers(*scene);
+        terrain->refreshLayers(*scene,refreshRequested);
+        if(!busy) refreshRequested=false;
         const auto& rows=terrain->sculptLayers();
         const auto find=[&](uint64_t id)->const TerrainLayerInfo* {
             for(const auto& item:rows) if(item.id==id) return &item;
@@ -206,6 +207,10 @@ namespace editor {
                     ImGui::EndDisabled();
                     if(immutable) ImGui::TextWrapped("Read-only geometry. Create a sculpt layer above this source to edit.");
                     ImGui::SeparatorText("Storage");
+                    if(!immutable && !busy && ImGui::SmallButton("Refresh statistics")) {
+                        // Defer invalidating the vector until this frame releases its row references.
+                        refreshRequested=true;
+                    }
                     ImGui::Text("%llu %s",static_cast<unsigned long long>(item->pages),
                                 immutable?"stored pages":"modified L0 pages");
                     ImGui::Text("Payload %.2f MiB   RAM %.2f MiB",item->payloadBytes/1048576.,item->residentBytes/1048576.);

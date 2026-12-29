@@ -15,6 +15,7 @@ $study="$slotDir/reports/field-reproduction"
 py -3.12 -B tools/w12_mountain.py $study
 py -3.12 -B tools/test_w12_support.py "$study/Mountain.vvf"
 ./tools/test_w12_fields.ps1 -Output "out/field-test" -Archive "$study/Mountain.vvf"
+./tools/test_w12_source.ps1 -Output "out/source-test" -Archive "$study/Mountain.vvf"
 ```
 
 Set `ISOLITH_GEO_FIELDS` to the absolute path of `Mountain.vvf` before starting the editor. The seed loads only for mapped Mountain and MountainCaves inputs with no existing volumetric fields. Invalid archives fail scene loading. A local save takes precedence, including after deleting all four fields. Use Save As for an independent snapshot.
@@ -52,6 +53,8 @@ The RGB16 inspection found median yellow excess 0.08463 and a 90th percentile of
 ## Independent checks
 
 The Python support test decodes the archive, verifies its checksum and inspects both Y owners at all 16,777,216 L0 positions per field. For the default seed it found zero mismatches against the occupied column weights. The test checks vertical coverage and registration, without evaluating the artistic choices or GPU residency. The native test samples each populated page, paints interior XYZ page boundaries, verifies the filter halo in the change log, exercises undo and redo, and reopens the edited VVF1 with a vegetation field present.
+
+The source test reads the CPU buffer through the hash and lane order specified in `geoBake.hlsl`. It checked 3,234,368 channel values in the default seed with a maximum UNORM8 error of 0.00196081. It also checks warm reuse, grass tint exclusion, regional edits on signed keys, channel preservation and layer removal. A passing result verifies the generated source bytes. The device replay below separately exercises the editor.
 
 After building the integrated editor and resolving assets, run the following command inside the slot benchmark lock.
 

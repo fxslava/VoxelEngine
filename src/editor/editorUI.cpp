@@ -575,7 +575,7 @@ namespace editor {
 #ifdef VOXEL_DX12_ONLY
         // Upgrade pre-workspace layouts in place. Never overwrite a saved
         // floating window, or replace a user's split tree to add new tabs.
-        if (ImGui::GetFrameCount()==1 && kProceduralEditor) {
+        if (kProceduralEditor && !ImGui::FindWindowByName("Viewport")) {
             auto appendTab=[](const char* name, const char* first, const char* fallback) {
                 if (ImGui::FindWindowSettingsByID(ImHashStr(name))) return;
                 for (auto anchor : {first,fallback}) {
@@ -655,13 +655,13 @@ namespace editor {
 
         if (ImGui::BeginMenu("Edit")) {
             const bool editable = (currentMode == EditorMode::Edit);
-            const bool terrain = viewportPanel.isSculptMode();
+            const bool editingTerrain = viewportPanel.isSculptMode();
             const auto item = [&](EditorAction action, const char* label, const char* detail, bool available) {
                 std::string text = label;
                 if (viewportPanel.isFieldMode()) text += " field stroke";
-                else if (terrain) text += " terrain edit";
+                else if (editingTerrain) text += " terrain edit";
                 else if (detail) text += std::string(" ") + detail;
-                if (ImGui::MenuItem(text.c_str(), keyboard.labelFor(action), false, editable && (terrain || available)))
+                if (ImGui::MenuItem(text.c_str(), keyboard.labelFor(action), false, editable && (editingTerrain || available)))
                     menuHistory = action;
             };
             item(EditorAction::Undo, "Undo", undo ? undo->undoName() : nullptr, undo && undo->canUndo());

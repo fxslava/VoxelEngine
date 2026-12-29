@@ -291,7 +291,7 @@ void FieldPanel::sectionControls(const Desc& d,const EditorCamera& camera) {
     ImGui::PopItemWidth();
 }
 
-void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const EditorCamera& camera) {
+void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const EditorCamera&) {
     auto& data=library();
     auto& view=overlay();
     auto rows=data.list();

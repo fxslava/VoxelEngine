@@ -13,7 +13,10 @@ def window(ini, name):
 
 
 def dock(ini, name):
-    return re.search(r'DockId=(0x\w+)', window(ini, name))[1]
+    match = re.search(r'DockId=(0x\w+)', window(ini, name))
+    if not match:
+        raise RuntimeError(f'{name} has no saved dock')
+    return match[1]
 
 
 def preferences(ini):

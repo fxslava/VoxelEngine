@@ -33,7 +33,12 @@ void ResetGrass(uint3 tid:SV_DispatchThreadID) {
     uint i=tid.x;
     if(i<3*bitWords) bits[i]=0;
     if(i<32) stats[i]=0;
-    if(i<3) args.Store4(i*16,uint4(displayMode<3?6:vertexCount[i],0,0,0));
+    if(i<3) {
+        uint references=bladeCount[i]*(15u-6u*i);
+        uint offset=i*(indexedDraw ? 20u : 16u);
+        args.Store4(offset,uint4(displayMode<3?6:references,0,0,0));
+        if(indexedDraw) args.Store(offset+16,0);
+    }
 }
 
 cbuffer DrawInfo : register(b1) { uint drawLod; float2 outputSize; }

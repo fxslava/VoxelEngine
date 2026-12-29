@@ -11,7 +11,7 @@
 // Instance stages [numthreads(256,1,1)] one group per chunk dispatch(chunkCount,1,1).
 // Visibility counts over live instances regardless of geometry readiness.
 // Compact appends uint instanceIndex at refs[lod*patchCount+offset], increments
-// args draw instanceCount at lod*16+4. Main clears bitsets, feedback, args,
+// args instanceCount at lod*stride+4 (20 bytes indexed, 16 otherwise). Main clears bitsets, feedback, args,
 // and binds resources. Indirect triangles (point debug as 2 triangles).
 #ifdef __cplusplus
 #pragma once
@@ -37,7 +37,7 @@ cbuffer Grass : register(b0) {
     uint buckets,stride; float tolerance; uint pad0;
     float patchRadius,tintStrength,tintFalloff,darkness;
     uint3 bladeCount; uint pad1; // 24/8/3, max 30/10/3
-    uint3 vertexCount; uint pad2; // per patch = bladeCount * (15,9,3)
+    uint3 vertexCount; uint indexedDraw; // unique vertices per patch when indexed
     uint3 vertexBase; uint pad3; // computed from actual per-LOD slot counts
     uint patchCount,bitWords; float lod0End,lod1End;
     float rangeM,thinStart,thinPower,thinFloor;

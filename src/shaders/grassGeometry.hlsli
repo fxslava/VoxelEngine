@@ -94,11 +94,13 @@ void emitGrassBlade(Instance plant,uint address,uint lod,uint seed,uint rootXZ,u
             BladeVertex nextRight=grassVertex(plant.quat,rootXZ,albedo,center+span,rgb,t);
             geometry[address]=left;
             geometry[address+1]=right;
-            geometry[address+2]=nextLeft;
-            geometry[address+3]=nextLeft;
-            geometry[address+4]=right;
-            geometry[address+5]=nextRight;
-            address+=6;
+            if(!indexedDraw) {
+                geometry[address+2]=nextLeft;
+                geometry[address+3]=nextLeft;
+                geometry[address+4]=right;
+                geometry[address+5]=nextRight;
+            }
+            address+=indexedDraw ? 2 : 6;
             left=nextLeft;
             right=nextRight;
         }
@@ -151,7 +153,7 @@ void Generate(uint3 groupId : SV_GroupID,uint lane : SV_GroupIndex) {
             }
         }
         uint address=vertexBase[lod]+(slot*256u+lane)*vertexCount[lod];
-        uint perBlade=15u-6u*lod;
+        uint perBlade=indexedDraw ? 7u-2u*lod : 15u-6u*lod;
         float widening=clamp(float(bladeCount.x)/float(max(1u,bladeCount[lod])),1.f,6.6f);
         uint3 samples=0;
         [loop] for(uint i=0;i<bladeCount[lod];++i) {

@@ -183,7 +183,7 @@ void Compact(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
         }
         if (total) {
             uint start;
-            args.InterlockedAdd(lane*16+4,total,start);
+            args.InterlockedAdd(lane*(indexedDraw ? 20u : 16u)+4,total,start);
             InterlockedAdd(stats[13+lane],total);
             [unroll] for (uint k=0; k<8; ++k)
                 grassPrefixes[8*lane+k] += start;

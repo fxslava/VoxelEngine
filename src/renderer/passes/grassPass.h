@@ -26,7 +26,7 @@ class GrassPass {
         U buckets,stride; float tolerance; U pad;
         float radius,tint,falloff,darkness;
         U counts[3],pad1;
-        U vertices[3],pad2;
+        U vertices[3],indexed;
         U bases[3],pad3;
         U patchCount,bitWords; float lod0,lod1;
         float rangeM,thinStart,thinPower,thinFloor;
@@ -78,12 +78,16 @@ class GrassPass {
         layout.counts[0]=core::graphicsOption("ISOLITH_GRASS_BLADES0",24,1,30);
         layout.counts[1]=core::graphicsOption("ISOLITH_GRASS_BLADES1",8,1,10);
         layout.counts[2]=core::graphicsOption("ISOLITH_GRASS_BLADES2",3,1,3);
-        constexpr U perBlade[]={15,9,3};
+        layout.indexed=indexed;
+        constexpr U references[]={15,9,3};
+        constexpr U unique[]={7,5,3};
         U total=0;
         for(U l=0;l<3;++l) {
             layout.bases[l]=total;
-            layout.vertices[l]=layout.counts[l]*perBlade[l];
-            const U slotBytes=256*layout.vertices[l]*16;
+            layout.vertices[l]=layout.counts[l]*(indexed ? unique[l] : references[l]);
+            // Preserve slot counts for existing budget presets, including
+            // dense Mountain. Index reuse returns the savings to the adapter.
+            const U slotBytes=256*layout.counts[l]*references[l]*16;
             const auto key=std::string("ISOLITH_GRASS_POOL_MIB")+std::to_string(l);
             // The small-window default must not preallocate a geometry
             // copy of the complete patch lattice. Above 256K there is no
@@ -123,7 +127,30 @@ class GrassPass {
     Ptr<ID3D12RootSignature> root;
     Ptr<ID3D12CommandSignature> indirect;
     Ptr<ID3D12PipelineState> cs[6],draw;
-    Buffer buffers[8],heights;
+    Buffer buffers[8],heights,indices;
+    const bool indexed=mode>=3 && core::graphicsOption("ISOLITH_GRASS_INDEXED",1,0,1);
+    const U argStride=indexed ? sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) : sizeof(D3D12_DRAW_ARGUMENTS);
+    D3D12_INDEX_BUFFER_VIEW indexViews[3]{};
+
+    void createBladeIndices() {
+        // One tiny immutable R16 list per LOD for every patch instance.
+        // Each quad shares its upper pair with the next quad or the tip.
+        std::vector<uint16_t> data;
+        for(U lod=0;lod<3;++lod) {
+            U start=U(data.size());
+            for(U blade=0;blade<layout.counts[lod];++blade) {
+                U base=blade*(7-2*lod);
+                for(U q=0;q<2-lod;++q,base+=2)
+                    for(U offset:{0u,1u,2u,2u,1u,3u}) data.push_back(uint16_t(base+offset));
+                for(U offset=0;offset<3;++offset) data.push_back(uint16_t(base+offset));
+            }
+            indexViews[lod]={2ull*start,2u*(U(data.size())-start),DXGI_FORMAT_R16_UINT};
+        }
+        indices=allocate(data.size()*2,D3D12_HEAP_TYPE_UPLOAD,L"Grass blade index templates");
+        std::memcpy(map(indices),data.data(),data.size()*2);
+        indices->Unmap(0,nullptr);
+        for(auto& view:indexViews) view.BufferLocation+=indices->GetGPUVirtualAddress();
+    }
     static constexpr U chunkOffset=32*256;
     static void check(HRESULT hr) {
         if(FAILED(hr)) throw std::runtime_error("Grass DX12 error "+std::to_string(hr));
@@ -195,8 +222,8 @@ class GrassPass {
         check(D3D12SerializeRootSignature(&desc,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr));
         check(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&root)));
         D3D12_INDIRECT_ARGUMENT_DESC arg{};
-        arg.Type=D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
-        D3D12_COMMAND_SIGNATURE_DESC sig{16,1,&arg,0};
+        arg.Type=indexed ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+        D3D12_COMMAND_SIGNATURE_DESC sig{argStride,1,&arg,0};
         check(device->CreateCommandSignature(&sig,nullptr,IID_PPV_ARGS(&indirect)));
         const char* names[]={"ResetGrass",fusedHiZ?"HiZFused":"HiZ","Distribute","Visibility","Generate","Compact"};
         for(U i=0;i<6;++i) {
@@ -254,14 +281,15 @@ class GrassPass {
         heights->Unmap(0,nullptr);
         if(!input) throw std::runtime_error("Truncated Mountain.grass.f32");
         const U geometry=configure();
+        if(indexed) createBladeIndices();
         const U sizes[]={layout.patchCount*48,geometry,3*layout.bitWords*4,votes,
-                         3*layout.patchCount*4,48,0,128};
+                         3*layout.patchCount*4,3*argStride,0,128};
         for(U i=0;i<8;++i) if(sizes[i])
             buffers[i]=allocate(sizes[i],D3D12_HEAP_TYPE_DEFAULT,L"Grass persistent storage");
         frames.resize(ctx.device->getSettings().frameCount);
         for(auto& f:frames) {
             f.upload=allocate(chunkOffset+chunkCount*sizeof(grass::Chunk),D3D12_HEAP_TYPE_UPLOAD,L"Grass plan");
-            f.readback=allocate(votes+176,D3D12_HEAP_TYPE_READBACK,L"Grass demand");
+            f.readback=allocate(votes+128+3*argStride,D3D12_HEAP_TYPE_READBACK,L"Grass demand");
         }
         if(auto path=std::getenv("ISOLITH_GRASS_TRACE")) {
             trace.open(path);
@@ -269,7 +297,7 @@ class GrassPass {
             for(U i=0;i<32;++i) trace<<",s"<<i;
             trace<<",draw0,draw1,draw2";
             for(U i=0;i<3;++i) trace<<",resident"<<i<<",evicted"<<i<<",denied"<<i;
-            trace<<",capacity0,capacity1,capacity2";
+            trace<<",capacity0,capacity1,capacity2,indexed";
             trace<<'\n';
         }
     }
@@ -282,9 +310,10 @@ class GrassPass {
             if(trace.is_open()) {
                 trace<<f.number;
                 for(U i=0;i<32;++i) trace<<','<<v[votes/4+i];
-                for(U i=0;i<3;++i) trace<<','<<v[votes/4+33+i*4];
+                for(U i=0;i<3;++i) trace<<','<<v[votes/4+33+i*(argStride/4)];
                 for(auto& s:f.pools) trace<<','<<s.resident<<','<<s.evicted<<','<<s.denied;
                 for(U capacity:capacities) trace<<','<<capacity;
+                trace<<','<<U(indexed);
                 trace<<'\n';
             }
             f.readback->Unmap(0,nullptr);
@@ -465,7 +494,8 @@ class GrassPass {
             rhi::GraphicsDetail drawTime(cmd,labels[lod],true);
             struct {U lod;float width,height;} constants{lod,viewport.Width,viewport.Height};
             cmd->SetGraphicsRoot32BitConstants(18,3,&constants,0);
-            cmd->ExecuteIndirect(indirect.Get(),1,buffers[5].Get(),lod*16,nullptr,0);
+            if(indexed) cmd->IASetIndexBuffer(&indexViews[lod]);
+            cmd->ExecuteIndirect(indirect.Get(),1,buffers[5].Get(),lod*argStride,nullptr,0);
             if(vgtrace::recording) {
                 ++vgtrace::recording->indirect;
                 ++vgtrace::recording->limit;
@@ -474,7 +504,7 @@ class GrassPass {
         time.finish();
         rhi::GraphicsDetail release(cmd,"Grass feedback and release");
         transition(5,indirectState,copy);
-        cmd->CopyBufferRegion(f.readback.Get(),votes+128,buffers[5].Get(),0,48);
+        cmd->CopyBufferRegion(f.readback.Get(),votes+128,buffers[5].Get(),0,3*argStride);
         for(U i=0;i<8;++i) transition(i,i==5?copy:states[i],D3D12_RESOURCE_STATE_COMMON);
     }
 public:

@@ -267,6 +267,20 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         LOG_INFO("[FieldScript] {} frame {} {}",op,frame,action.dump());
         return ++index==commands->list.size();
     }
+    if (op=="geology") {
+        auto& m=wave6::settings;
+        if(!m.enabled || !m.geology) throw std::invalid_argument("Geology must be enabled");
+        m.view=std::clamp(action.value("view",m.view),0,22);
+        m.normals=action.value("normals",m.normals);
+        m.evaluation=action.value("evaluation",m.evaluation);
+        m.aoStrength=std::clamp(action.value("ao",m.aoStrength),0.f,3.f);
+        m.aoQuality=std::clamp(action.value("quality",m.aoQuality),0,2);
+        m.aoDirect=std::clamp(action.value("direct",m.aoDirect),0.f,1.f);
+        m.specular=std::clamp(action.value("specular",m.specular),0.f,1.f);
+        m.azimuth=std::clamp(action.value("azimuth",m.azimuth),-180.f,180.f);
+        LOG_INFO("[TerrainScript] {} geology ok=true frame {} {}",index,frame,action.dump());
+        return ++index==commands->list.size();
+    }
     if (op=="materialGain") {
         const float gain=action.at("gain").get<float>();
         if (!(gain>=0.f && gain<=3.f) || !wave6::settings.enabled)

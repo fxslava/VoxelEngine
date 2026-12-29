@@ -118,6 +118,8 @@ namespace renderer {
         uint32_t useProbes;
         DirectX::XMFLOAT4 cine[24];
         uint32_t captureGrid;
+        uint32_t geoHeight,geoQuality,geoIsolated;
+        DirectX::XMFLOAT4 geoLight,geoBump,geoLayerBump,geoAO;
     };
 
     static_assert(offsetof(LightingData, cine)==512, "Cinematic shader constants drifted");

@@ -119,6 +119,7 @@ float4 PSMain(VSOutput input) : SV_Target {
     float ao = emissiveAo.a;
 
     int diag=int(cine[3].x);
+    if(geoIsolated && worldPos.w<.5) return w6Diagnostic(float3(.07,.08,.094));
     // A diagnostic cut has no physical material. Keep it independent of the
     // cascaded shadow map, including the occluders removed from the camera.
     [branch] if(worldPos.w==1.25 && diag==0 && lightingView==0) {
@@ -148,12 +149,44 @@ float4 PSMain(VSOutput input) : SV_Target {
             float level;
             W6Material m=w6Resolve(worldPos.xyz,missing,level);
             normalRough=Textures[ld_normalTexIdx].Load(int3(input.position.xy,0));
-            float3 geo=w6SurfaceNormal(input.uv,worldPos.xyz,normalize(2*normalRough.rgb-1),visibility);
-            // Remove the normal component so even a vertical excavated face
-            // responds to a true tangent-space derivative of the volume.
-            float3 g=1.42*(2*m.relief.xyz-1)+w6Microfacet(worldPos.xyz,m,geo);
-            N=normalize(geo-(g-geo*dot(geo,g)));
-            if(w6View!=0) return w6Debug(m,N,worldPos.xyz,missing,level);
+            float3 geometric=normalize(2*normalRough.rgb-1);
+            [branch] if(w6Enabled==2) {
+                bool resident=m.slot!=~0u;
+                float4 weights=resident?m.masks:0;
+                float influence=dot(weights,geoLayerBump)+saturate(1-dot(weights,1.))*geoBump.y;
+                float3 gradient=resident?(m.relief.xyz*255.-128.)*(4./127.):0;
+                float3 tangent=gradient-geometric*dot(geometric,gradient);
+                N=normalize(geometric-geoBump.x*influence*tangent);
+                float occlusion=resident?pow(max(m.relief.a,.001),geoAO.x):1;
+                if(w6View==16) return w6Diagnostic(.5+.5*geometric);
+                if(w6View==17) return w6Diagnostic(.5+.5*normalize(geometric-tangent));
+                if(w6View==18) return w6Diagnostic(weights.x*float3(1,.27,.12)+weights.y*float3(.15,.43,1)
+                    +weights.z*float3(1,.74,.12)+weights.w*float3(.1,.78,.62));
+                if(w6View==19) return w6Diagnostic(m.light.rgb);
+                if(w6View==20) return w6Diagnostic(frac(float(m.palette)*float3(.618,.377,.193)));
+                if(w6View==21) return w6Diagnostic(!resident?float3(.88,.02,.02):
+                    missing?float3(.91,.52,.06):float3(.06,.68,.34));
+                if(w6View==4) return w6Diagnostic(m.rawHeight.xxx);
+                if(w6View==6) return w6Diagnostic(occlusion.xxx);
+                if(w6View!=0 && w6View!=22) return w6Debug(m,N,worldPos.xyz,missing,level);
+                if(geoIsolated) {
+                    float3 base=w6View==22 ? .44 : m.color.rgb;
+                    float3 V=normalize(cameraPos.xyz-worldPos.xyz);
+                    float nl=saturate(dot(N,geoLight.xyz));
+                    float spec=pow(saturate(dot(N,normalize(geoLight.xyz+V))),22.);
+                    float3 ambient=float3(.38,.411,.459)*occlusion;
+                    float3 direct=float3(1.05,1.,.945)*nl*lerp(1,occlusion,geoAO.y);
+                    return w6Diagnostic(base*ambient+(base+geoLight.w*spec)*direct);
+                }
+                m.color.a=.73;
+                m.masks=float4(0,occlusion,0,.4);
+                m.light=0;
+            } else {
+                float3 geo=w6SurfaceNormal(input.uv,worldPos.xyz,geometric,visibility);
+                float3 g=1.42*(2*m.relief.xyz-1)+w6Microfacet(worldPos.xyz,m,geo);
+                N=normalize(geo-(g-geo*dot(geo,g)));
+                if(w6View!=0) return w6Debug(m,N,worldPos.xyz,missing,level);
+            }
             albedo=m.color.rgb;
             roughness=max(.08,m.color.a);
             metallic=m.masks.x;

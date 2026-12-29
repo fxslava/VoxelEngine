@@ -859,6 +859,56 @@ namespace editor {
         return true;
     }
 
+    static bool drawGeology(wave6::Settings& s) {
+        constexpr auto clamp=ImGuiSliderFlags_AlwaysClamp;
+        auto slider=[&](const char* label,float& v,float limit,float lo=0.f) {
+            return ImGui::SliderFloat(label,&v,lo,limit,"%.3f",clamp);
+        };
+        bool bake=ImGui::Checkbox("Reddish Granite on ridges", &s.granite);
+        ImGui::TextDisabled("Ridge preset    %s",s.granite?"Reddish Granite":"Sandstone");
+        bake |= ImGui::Combo("Distribution",&s.preset,
+            "Bound fields\0Rock 07\0Ridge preset\0Talus\0Sand\0Rounded gravel\0");
+        bake |= ImGui::SliderInt("Global octaves",&s.octaves,1,20,"%d",clamp);
+        bake |= ImGui::InputInt("Site seed",&s.seed);
+        constexpr const char* labels[]={"Relief","Warp","Bedding","Infill"};
+        for(int i=0;i<4;i++) bake |= slider(labels[i],s.params[i],i==1?1.5f:2.f);
+        if(ImGui::TreeNode("Field influence")) {
+            const char* fields[]={"Ridge","Talus","Sand","Gravel"};
+            for(int i=0;i<4;i++) bake |= slider(fields[i],s.support[i],2);
+            ImGui::TreePop();
+        }
+        if(bake) ++s.source;
+        bool changed=bake;
+        changed |= ImGui::SliderInt("Pages per frame",&s.geoBatch,1,2048,"%d",clamp);
+        changed |= ImGui::Checkbox("Material normals",&s.normals);
+        changed |= slider("Bump strength",s.bump,5);
+        if(ImGui::TreeNode("Bump by material")) {
+            const char* names[]={"Rock 07",s.granite?"Granite":"Sandstone","Talus","Sand","Gravel"};
+            for(int i=0;i<5;i++) changed |= slider(names[i],s.intensity[i],4);
+            ImGui::TreePop();
+        }
+        changed |= slider("Baked AO",s.aoStrength,3);
+        changed |= slider("AO radius (m, max 4 steps)",s.aoRadius,16,.01f);
+        changed |= ImGui::Combo("AO quality",&s.aoQuality,"Off\0Axial\0Diagonal\0");
+        changed |= slider("Direct light AO",s.aoDirect,1);
+        changed |= ImGui::Checkbox("Isolate lighting",&s.evaluation);
+        if(s.evaluation) {
+            changed |= slider("Light azimuth",s.azimuth,180,-180);
+            changed |= slider("Light elevation",s.elevation,90,-90);
+            changed |= slider("Specular",s.specular,1);
+        }
+        const char* views[]={"Shaded","Albedo","Raw height","Geometric normals","Detail normals",
+            "Combined normals","Baked AO","Weights","Cell ID","Palette ID","Residency","Fallback","Clay","Material LOD"};
+        constexpr int ids[]={0,1,4,16,17,14,6,18,19,20,21,13,22,15};
+        int selected=0;
+        for(int i=0;i<IM_ARRAYSIZE(ids);i++) if(s.view==ids[i]) selected=i;
+        if(ImGui::Combo("View",&selected,views,IM_ARRAYSIZE(views))) {
+            s.view=ids[selected];
+            changed=true;
+        }
+        return changed;
+    }
+
     void EditorUI::drawMaterials() {
         ImGui::SetNextWindowSize({365.f, 484.f}, ImGuiCond_FirstUseEver);
         if (!ImGui::Begin("Virtual Materials", &showMaterials)) {
@@ -871,6 +921,14 @@ namespace editor {
         ImGui::Checkbox("Decode misses", &s.decode);
         if (!s.decode)
             ImGui::TextDisabled("Frozen cache. Existing bricks remain visible.");
+        ImGui::SeparatorText("Geology");
+        if(ImGui::Checkbox("Procedural geology", &s.geology)) {
+            ++s.source;
+            s.view=0;
+            changed=true;
+        }
+        if(s.geology) changed |= drawGeology(s);
+        else {
         ImGui::SeparatorText("Source");
         ImGui::TextWrapped("%s", s.field.empty() ? "Procedural crystal" : s.field.c_str());
         if (ImGui::Button("Open field...")) {
@@ -910,6 +968,7 @@ namespace editor {
         changed |= ImGui::Combo("View", &s.view, "Shaded\0Base color\0Roughness\0Microgradient\0"
             "Microheight\0Metallic\0Ambient occlusion\0Coat\0Coat roughness\0Emission\0Transmission\0"
             "Latent color\0Active bricks\0Misses\0Normals\0Material LOD\0");
+        }
         if (s.enabled) {
             ImGui::Text("Requested %u    Hits %u", s.requested, s.hits);
             ImGui::Text("Active %u    New %u    Pending %u", s.active, s.generated, s.pending);

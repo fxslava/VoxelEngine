@@ -1,5 +1,6 @@
 #pragma once
 #include "core/lightingSettings.h"
+#include "material/contract.h"
 #include "renderer/passes/renderContext.h"
 #include "rhi/pipeline/pipelineManager.h"
 #include "core/logger.h"
@@ -91,7 +92,7 @@ public:
 
     template<class Draw> void capture(const RenderContext& ctx, rhi::d3d12CommandList& cmd, bool stableCover, Draw draw) {
         using namespace DirectX;
-        if (isGBufferDebugMode(ctx.viewMode)) return;
+        if (isGBufferDebugMode(ctx.viewMode) || wave6::settings.isolated()) return;
         begin(ctx,cmd);
         static const auto reuse=core::renderingOption("ISOLITH_CAPTURE_REUSE", ctx.device->integratedProfile(), 3);
         // No cache hit across skipped render frames, scene resets or new mesh publication.

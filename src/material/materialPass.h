@@ -3,6 +3,7 @@
 #include "material/atlas.h"
 #ifdef VOXEL_DX12_ONLY
 #include "dxcompute/sectionClip.h"
+#include "material/geologySource.h"
 #endif
 #include "material/terrainMaterialView.h"
 #include "core/graphicsOptions.h"
@@ -36,6 +37,7 @@ class MaterialPass {
     struct Record {
         U frame=0,requested=0,active=0,hits=0,generated=0,pending=0,traffic=0,overflows=0;
         float micros=0;
+        U repaired=0;
         U exact=0,exactHits=0,roots=0,unfunded=0,evicted=0,invalidated=0,refreshed=0;
     };
     struct Ring {
@@ -45,12 +47,27 @@ class MaterialPass {
         DirectX::XMFLOAT4 camera{};
         U scene=0,geometry=0,source=0;
         Record row;
+#ifdef VOXEL_DX12_ONLY
+        Buffer fields,repairs;
+        rhi::bindlessIndex fieldView,repairView;
+        uint64_t fieldRevision=0;
+#endif
     };
     graphicsDevice* device;
     ID3D12RootSignature* root;
     rhi::PipelineManager* manager;
     ID3D12PipelineState *clear=nullptr,*gather=nullptr,*decode=nullptr,*inspect=nullptr;
     bool policy=true;
+#ifdef VOXEL_DX12_ONLY
+    wave6::GeologySource fieldSource;
+    Buffer heights;
+    rhi::bindlessIndex heightRead,heightWrite;
+    ID3D12PipelineState *bake=nullptr,*detail=nullptr;
+    int quality=-1;
+    float radius=0;
+    std::vector<Key> repairs;
+    std::vector<U> repairStamp;
+#endif
     Microsoft::WRL::ComPtr<ID3D12QueryHeap> queries;
     uint64_t frequency=1;
     std::vector<std::unique_ptr<Ring>> frames;
@@ -153,7 +170,7 @@ class MaterialPass {
             trace.open(p);
             trace<<"frame,requested,active,hits,generated,pending,misses,gpu_us,latent_bytes,decoded_bytes,index_bytes,scratch_bytes,traffic_bytes,feedback_overflow,"
                    "exact_requests,exact_hits,roots,capacity_deficit,evicted,invalidated,refreshed,"
-                   "visible_pixels,exact_pixels,fallback_pixels,uncovered_pixels\n";
+                   "visible_pixels,exact_pixels,fallback_pixels,uncovered_pixels,detail_pages,height_bytes\n";
         }
         if(auto p=std::getenv("ISOLITH_MATERIAL_FREEZE"))freeze=U(std::atoi(p));
     }
@@ -195,7 +212,7 @@ class MaterialPass {
                  <<pool.getSize()<<','<<tableBytes<<','<<(scratch+cudaScratch)<<','<<r.traffic<<','<<r.overflows<<','
                  <<r.exact<<','<<r.exactHits<<','<<r.roots<<','<<r.unfunded<<','<<r.evicted<<','
                  <<r.invalidated<<','<<r.refreshed<<','<<exact+fallback+holes<<','<<exact<<','
-                 <<fallback<<','<<holes<<'\n';
+                 <<fallback<<','<<holes<<','<<r.repaired<<','<<heightBytes()<<'\n';
         }
         r={};
     }
@@ -264,12 +281,108 @@ class MaterialPass {
         barrier(cmd,table.getNative(),copyDst,psRead);
         f.row.traffic+=tableBytes;
     }
+    size_t heightBytes() const {
+#ifdef VOXEL_DX12_ONLY
+        return heights.getSize();
+#else
+        return 0;
+#endif
+    }
+#ifdef VOXEL_DX12_ONLY
+    void prepareGeology() {
+        if(!bake) {
+            bake=manager->getComputePSO("GeoBake",{core::getAssetFullPath(L"shaders/geoBake.hlsl"),L"Bake",L"cs_6_2",{}});
+            detail=manager->getComputePSO("GeoDetail",{core::getAssetFullPath(L"shaders/geoDetail.hlsl"),L"Detail",L"cs_6_2",{}});
+            if(!bake || !detail) throw std::runtime_error("Geology pipeline unavailable");
+            const auto slots=atlas.decoded.capacity();
+            allocate("Geology height",heights,slots*256,local,psRead,true);
+            heightRead=raw(heights);
+            heightWrite=raw(heights,true);
+            repairStamp.resize(slots);
+            for(auto& ring:frames) {
+                allocate("Detail owners",ring->repairs,slots*16,upload,D3D12_RESOURCE_STATE_GENERIC_READ);
+                ring->repairView=raw(ring->repairs);
+                scratch+=ring->repairs.getSize();
+            }
+            LOG_INFO("[Geology] {} slots, {} bytes albedo/detail and {} bytes heights",slots,pool.getSize(),heights.getSize());
+        }
+        fieldSource.sync(wave6::settings);
+    }
+    void uploadFields(Ring& f) {
+        if(f.fieldRevision==fieldSource.generation) return;
+        const U bytes=U(fieldSource.words.size())*4;
+        if(f.fields.getSize()<bytes) {
+            if(f.fields.getSize()) {
+                // readDemand retired this ring on the graphics fence.
+                scratch-=f.fields.getSize();
+                device->getRegistry()->free(f.fieldView);
+                descriptors.erase(std::remove_if(descriptors.begin(),descriptors.end(),
+                    [&](auto v){return v.index==f.fieldView.index;}),descriptors.end());
+                f.fields.destroy();
+            }
+            allocate("Geology fields",f.fields,(bytes+65535u)&~65535u,upload,D3D12_RESOURCE_STATE_GENERIC_READ);
+            f.fieldView=raw(f.fields);
+            scratch+=f.fields.getSize();
+        }
+        memcpy(f.fields.map(),fieldSource.words.data(),bytes);
+        f.fields.unmap();
+        f.fieldRevision=fieldSource.generation;
+        f.row.traffic+=bytes;
+    }
+    // A changed owner affects finite differences and horizons in nearby
+    // resident bricks. Each such brick is dispatched once, without re-baking.
+    void repairDetails(List* cmd,Ring& f) {
+        const auto& s=wave6::settings;
+        repairs.clear();
+        auto queue=[&](Key k,U slot) {
+            if(slot==~0u || repairStamp[slot]==frame) return;
+            repairStamp[slot]=frame;
+            k.lod=int((slot<<4)|U(k.lod+4));
+            repairs.push_back(k);
+        };
+        auto neighbors=[&](Key k) {
+            for(int z=-1;z<=1;z++) for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {
+                int axes=(x!=0)+(y!=0)+(z!=0);
+                if(axes>(s.aoQuality==2 ? 2 : 1)) continue;
+                Key n{k.x+x,k.y+y,k.z+z,k.lod};
+                queue(n,atlas.decoded.slotOf(n));
+            }
+        };
+        if(quality!=s.aoQuality || radius!=s.aoRadius) {
+            quality=s.aoQuality;
+            radius=s.aoRadius;
+            atlas.decoded.resident(queue);
+        } else {
+            for(auto& j:atlas.jobs) neighbors(j.key);
+            for(auto& k:atlas.removed) neighbors(k);
+        }
+        if(repairs.empty()) return;
+        f.row.repaired=U(repairs.size());
+        f.row.traffic+=f.row.repaired*16;
+        memcpy(f.repairs.map(),repairs.data(),repairs.size()*16);
+        f.repairs.unmap();
+        barrier(cmd,pool.getNative(),psRead,write);
+        cmd->SetPipelineState(detail);
+        rhi::GraphicsDetail time(cmd,"Geology gradients and AO");
+        for(U offset=0;offset<repairs.size();offset+=65535) {
+            U constants[]={f.repairView.index,0,poolWrite.index,offset};
+            cmd->SetComputeRoot32BitConstants(0,4,constants,0);
+            vgtrace::dispatch(cmd,std::min(65535u,U(repairs.size())-offset),1,1);
+        }
+        barrier(cmd,pool.getNative(),write,psRead);
+    }
+#endif
     void generate(List* cmd,Ring& f,U slot,const Batch& b){
         if(!b.count)return;
         U bytes=0;
         for(auto u:atlas.updates)bytes+=2*u.count;
         f.row.traffic+=bytes+b.count*sizeof(wave6::Job);
 #ifdef VOXEL_DX12_ONLY
+        const bool geology=wave6::settings.geology;
+        if(geology) {
+            uploadFields(f);
+            barrier(cmd,heights.getNative(),psRead,write);
+        } else {
         // Layout edits retire the old descriptor and resource on this
         // frame's graphics fence. The common 32-wide case costs 5 MiB.
         if(!latent || latent->getSize()!=b.halfCapacity*2){
@@ -292,17 +405,19 @@ class MaterialPass {
             }
             f.staging.unmap();barrier(cmd,latent->getNative(),copyDst,csRead);
         }
+        }
         memcpy(f.jobs.map(),b.jobs,b.count*sizeof(wave6::Job));f.jobs.unmap();
         barrier(cmd,pool.getNative(),psRead,write);
-        U constants[]={f.jobView.index,latentView.index,poolWrite.index,0};
+        U constants[]={f.jobView.index,geology?f.fieldView.index:latentView.index,poolWrite.index,geology?heightWrite.index:0u};
         cmd->SetComputeRoot32BitConstants(0,4,constants,0);
-        cmd->SetPipelineState(decode);
+        cmd->SetPipelineState(geology?bake:decode);
         cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2*slot);
         {
             rhi::GraphicsDetail decodeQuery(cmd,"Material decode");
             vgtrace::dispatch(cmd,b.count,1,1);
         }
         cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2*slot+1);
+        if(geology) barrier(cmd,heights.getNative(),write,psRead);
         cmd->ResolveQueryData(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2*slot,2,f.time.getNative(),0);
         barrier(cmd,pool.getNative(),write,psRead);
 #else
@@ -352,6 +467,19 @@ public:
         auto& s=wave6::settings;
         l.w6Pool=poolView.index;l.w6Table=tableView.index;
         l.w6Enabled=s.enabled;l.w6View=U(s.view);l.w6Grid={s.ox,s.oy,s.oz,s.step/16.f};
+#ifdef VOXEL_DX12_ONLY
+        if(s.geology && s.enabled) {
+            l.w6Enabled=2;
+            l.geoHeight=heightRead.index;
+            l.geoQuality=U(s.aoQuality);
+            l.geoIsolated=s.isolated();
+            auto az=s.azimuth*.01745329252f,el=s.elevation*.01745329252f;
+            l.geoLight={std::sin(az)*std::cos(el),std::sin(el),std::cos(az)*std::cos(el),s.specular};
+            l.geoBump={s.normals?s.bump:0,s.intensity[0],0,0};
+            l.geoLayerBump=DirectX::XMFLOAT4(s.intensity.data()+1);
+            l.geoAO={s.aoStrength,s.aoDirect,s.aoRadius,0};
+        }
+#endif
     }
     TerrainMaterialView materialView() const {
         const auto& s=wave6::settings;
@@ -372,7 +500,9 @@ public:
         LightingData light{};
         auto inv=DirectX::XMMatrixInverse(nullptr,ctx.viewMatrix);
         DirectX::XMStoreFloat4(&light.cameraPos,inv.r[3]);bind(light,slot);
-        // Resolve field source bindings and queue affected world regions here.
+#ifdef VOXEL_DX12_ONLY
+        if(s.geology) prepareGeology();
+#endif
         const bool current=readDemand(f,light);
         ++frame;
         if(freeze&&frame>=freeze)s.decode=false;
@@ -425,7 +555,13 @@ public:
             feedbackQuery.finish();
             generate(cmd,target,slot,batch);
             atlas.publish();
-            if(reset||batch.count)updateIndex(cmd,target);
+            if(reset||batch.count) {
+                rhi::GraphicsDetail publishQuery(cmd,"Material index publication");
+                updateIndex(cmd,target);
+            }
+#ifdef VOXEL_DX12_ONLY
+            if(wave6::settings.geology) repairDetails(cmd,target);
+#endif
             if(inspect) {
                 // Optional measurement after publication, before lighting.
                 // No extra per-pixel table probes in the normal profile.

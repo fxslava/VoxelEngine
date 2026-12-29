@@ -55,8 +55,8 @@ float3 bounce(float3 p,float3 n) {
         bool missing;
         float level;
         W6Material m=w6Resolve(p,missing,level);
-        base=m.color.rgb*(1-m.masks.x);
-        emission=m.light.rgb;
+        base=m.color.rgb*(w6Enabled==2?1:1-m.masks.x);
+        emission=w6Enabled==2?0:m.light.rgb;
     }
     uint tile;
     float cosine=saturate(dot(n,lightDir.xyz));

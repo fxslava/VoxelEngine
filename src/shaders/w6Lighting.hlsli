@@ -13,6 +13,10 @@ struct W6Material {
     float4 masks;    // metal, AO, coat, coat roughness
     float4 light;    // linear emission, transmission
     uint slot;
+#ifndef W6_RESOLVE_ONLY
+    float rawHeight;
+    uint palette;
+#endif
 };
 
 float4 w6Bytes(uint packed) {
@@ -73,6 +77,16 @@ bool w6Filter(float3 world,uint lod,out W6Material result) {
         result.color+=color*weight;
         result.relief+=w6Bytes(bits.y)*weight;
         result.masks+=w6Bytes(bits.z)*weight;
+#ifndef W6_RESOLVE_ONLY
+        if(w6Enabled==2) {
+            // Diagnostics use nearest identity, never an interpolation of IDs.
+            if(all(offset==int3(step(.5,t))))
+                result.light=w6Bytes(bits.w);
+            if(all(offset==int3(step(.5,t)))) result.palette=bits.x>>24;
+            [branch] if(w6View==4)
+                result.rawHeight+=asfloat(RawBuffers[geoHeight].Load((slot*64+index)*4))*weight;
+        } else
+#endif
         result.light+=w6Bytes(bits.w)*weight;
     }
     return true;
@@ -95,6 +109,12 @@ W6Material w6Resolve(float3 world,out bool missing,out float level) {
             a.color=lerp(a.color,b.color,f);
             a.relief=lerp(a.relief,b.relief,f);
             a.masks=lerp(a.masks,b.masks,f);
+#ifndef W6_RESOLVE_ONLY
+            a.rawHeight=lerp(a.rawHeight,b.rawHeight,f);
+            if(w6Enabled==2) {
+                if(f>.5) { a.light=b.light; a.palette=b.palette; }
+            } else
+#endif
             a.light=lerp(a.light,b.light,f);
             return a;
         }

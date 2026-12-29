@@ -41,8 +41,16 @@ inline std::string variable(const char* key) {
 
 inline void validate(const wave6::Settings& s) {
     if (s.lod<5 || s.lod>7 || (s.components!=32 && s.components!=256) ||
-        s.view<0 || s.view>15 || !(s.gain>=0 && s.gain<=3))
+        s.view<0 || s.view>22 || !(s.gain>=0 && s.gain<=3))
         throw std::runtime_error("Invalid material settings");
+    if(!(s.aoStrength>=0 && s.aoStrength<=3 && s.aoRadius>=.01f && s.aoRadius<=16 && s.aoDirect>=0 && s.aoDirect<=1) ||
+       s.aoQuality<0 || s.aoQuality>2 || s.octaves<1 || s.octaves>20 || s.preset<0 || s.preset>5 || s.geoBatch<1 || s.geoBatch>2048 ||
+       !(s.bump>=0 && s.bump<=5 && s.specular>=0 && s.specular<=1 &&
+         s.elevation>=-90 && s.elevation<=90 && s.azimuth>=-180 && s.azimuth<=180))
+        throw std::runtime_error("Invalid geology settings");
+    for(float v:s.intensity) if(!(v>=0 && v<=4)) throw std::runtime_error("Invalid bump");
+    for(float v:s.params) if(!(v>=0 && v<=2)) throw std::runtime_error("Invalid generator parameters");
+    for(float v:s.support) if(!(v>=0 && v<=2)) throw std::runtime_error("Invalid layer strength");
     validateField(s.field);
 }
 
@@ -86,6 +94,24 @@ inline void load(const std::string& scene, const nlohmann::json& embedded = null
             next.seed = j.value("seed",next.seed);
             next.gain = j.value("gain",next.gain);
             next.view = j.value("view",next.view);
+            next.aoStrength=j.value("aoStrength",next.aoStrength);
+            next.aoRadius=j.value("aoRadius",next.aoRadius);
+            next.aoDirect=j.value("aoDirect",next.aoDirect);
+            next.aoQuality=j.value("aoQuality",next.aoQuality);
+            next.geology=j.value("geology",next.geology);
+            next.granite=j.value("granite",next.granite);
+            next.evaluation=j.value("evaluation",next.evaluation);
+            next.normals=j.value("normals",next.normals);
+            next.octaves=j.value("octaves",next.octaves);
+            next.geoBatch=j.value("geoBatch",next.geoBatch);
+            next.preset=j.value("preset",next.preset);
+            next.bump=j.value("bump",next.bump);
+            next.specular=j.value("specular",next.specular);
+            next.azimuth=j.value("azimuth",next.azimuth);
+            next.elevation=j.value("elevation",next.elevation);
+            next.intensity=j.value("intensity",next.intensity);
+            next.params=j.value("params",next.params);
+            next.support=j.value("support",next.support);
             auto field = j.value("field",std::string{});
             if (!field.empty()) next.field = core::assetInput((path.parent_path()/field).lexically_normal()).string();
             authored = true;
@@ -100,6 +126,22 @@ inline void load(const std::string& scene, const nlohmann::json& embedded = null
         number("ISOLITH_MATERIAL_COMPONENTS",next.components);
         if (auto v=variable("ISOLITH_MATERIAL_GAIN"); !v.empty()) next.gain=std::stof(v);
         if (auto v=variable("ISOLITH_MATERIAL_FIELD"); !v.empty()) next.field=fs::absolute(v).string();
+        auto flag=[](const char* key,bool& out) {
+            if(auto v=variable(key); !v.empty()) out=std::stoi(v)!=0;
+        };
+        flag("ISOLITH_GEO_ENABLE",next.geology);
+        flag("ISOLITH_GEO_GRANITE",next.granite);
+        flag("ISOLITH_GEO_EVAL",next.evaluation);
+        flag("ISOLITH_GEO_NORMALS",next.normals);
+        number("ISOLITH_GEO_OCTAVES",next.octaves);
+        number("ISOLITH_GEO_BATCH",next.geoBatch);
+        number("ISOLITH_GEO_PRESET",next.preset);
+        if(auto v=variable("ISOLITH_GEO_BUMP"); !v.empty()) next.bump=std::stof(v);
+        if(auto v=variable("ISOLITH_GEO_AZIMUTH"); !v.empty()) next.azimuth=std::stof(v);
+        number("ISOLITH_GEO_AO_QUALITY",next.aoQuality);
+        if(auto v=variable("ISOLITH_GEO_AO"); !v.empty()) next.aoStrength=std::stof(v);
+        if(auto v=variable("ISOLITH_GEO_AO_DIRECT"); !v.empty()) next.aoDirect=std::stof(v);
+        if(auto v=variable("ISOLITH_GEO_AO_RADIUS"); !v.empty()) next.aoRadius=std::stof(v);
         validate(next);
     } catch (const std::exception& e) {
         next = {};
@@ -131,6 +173,24 @@ inline nlohmann::json capture(const std::string& scene) {
         field = (rel.empty() ? source : rel).generic_string();
     }
     return {
+        {"aoStrength",s.aoStrength},
+        {"aoRadius",s.aoRadius},
+        {"aoDirect",s.aoDirect},
+        {"aoQuality",s.aoQuality},
+        {"geology",s.geology},
+        {"granite",s.granite},
+        {"evaluation",s.evaluation},
+        {"normals",s.normals},
+        {"octaves",s.octaves},
+        {"geoBatch",s.geoBatch},
+        {"preset",s.preset},
+        {"bump",s.bump},
+        {"specular",s.specular},
+        {"azimuth",s.azimuth},
+        {"elevation",s.elevation},
+        {"intensity",s.intensity},
+        {"params",s.params},
+        {"support",s.support},
         {"version",1},{"enabled",s.enabled},{"field",field},{"lod",s.lod},
         {"components",s.components},{"seed",s.seed},{"gain",s.gain},{"view",s.view}
     };

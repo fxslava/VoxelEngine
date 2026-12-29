@@ -99,6 +99,8 @@ cbuffer LightingData : register(b3)
     uint useProbes;
     float4 cine[24];
     uint captureGrid;
+    uint geoHeight,geoQuality,geoIsolated;
+    float4 geoLight,geoBump,geoLayerBump,geoAO;
 };
 
 #ifndef CUSTOM_FRAME_DATA

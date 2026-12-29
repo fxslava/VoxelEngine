@@ -33,7 +33,7 @@ core::DebugVariable g_taaEnabled("r_taa", true, "Enable Temporal Anti-Aliasing")
 
 namespace renderer {
     static bool cinematic(const RenderContext& ctx) {
-        return !isGBufferDebugMode(ctx.viewMode) && gLightingSettings.enabled &&
+        return !wave6::settings.isolated() && !isGBufferDebugMode(ctx.viewMode) && gLightingSettings.enabled &&
                gLightingSettings.view==0 && g_viewMode.asEnum()==4 &&
                (!wave6::settings.enabled || wave6::settings.view==0);
     }
@@ -253,7 +253,7 @@ namespace renderer {
                             std::cos(XMConvertToRadians(gCameraLight.outerAngle))};
                     }
                 } else v[20]={-1,0,-1,0};
-                if(gLightingSettings.enabled) prepareAtmosphere(gLightingSettings,lightData.cameraPos.y,v[3].y,
+                if(gLightingSettings.enabled && !wave6::settings.isolated()) prepareAtmosphere(gLightingSettings,lightData.cameraPos.y,v[3].y,
                     v,lightData.lightColor,lightData.sky);
 
                 lightData.albedoTexIdx = rgCtx.getSrvIndex(data.albedo);
@@ -541,11 +541,11 @@ namespace renderer {
                                 c.bloomStrength,float(c.thresholdFree),float(diag)};
                 output.cine[1]={meterActive(ctx)?float(rgCtx.getSrvIndex(data.eye)):-1.f,
                                 float(c.autoExposure),0,0};
-                output.cine[2].x=float(gShadowReview.view);
+                output.cine[2].x=wave6::settings.isolated()?0.f:float(gShadowReview.view);
                 ctx.bindLightingData(cmdList,output);
-                float gain = std::exp2(gLightingSettings.exposure);
+                float gain = wave6::settings.isolated() ? 1.f : std::exp2(gLightingSettings.exposure);
                 std::memcpy(&constants.chunkId,&gain,sizeof(gain));
-                constants.materialId = gLightingSettings.toneMap;
+                constants.materialId = wave6::settings.isolated() ? 0 : gLightingSettings.toneMap;
                 cmdList.pushGraphicsConstants(constants);
 
                 cmdList.drawInstanced(3, 1, 0, 0);
@@ -553,12 +553,14 @@ namespace renderer {
         );
 
 #ifdef VOXEL_DX12_ONLY
+        if(!wave6::settings.isolated()) {
         auto view=core::masks::view();
         masks->add(graph,ctx,view,grassPass->needsMask());
         colormap->add(graph,ctx,view,grassPass->needsColor());
         const bool lit=terrainView && !isGBufferDebugMode(ctx.viewMode);
         grassPass->add(graph,ctx,view,masks->channelZero(),lit ? *terrainView : TerrainMaterialView{},
                        colormap->channelZero());
+        }
         fields->add(graph,ctx);
 #endif
         if (outputTarget == OutputTarget::Offscreen) {

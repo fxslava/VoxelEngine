@@ -5,6 +5,9 @@
 #include "core/logger.h"
 #include "core/pageIdFeedback.h"
 #include "core/renderContracts.h"
+#ifdef VOXEL_DX12_ONLY
+#include "dxcompute/sectionClip.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -183,6 +186,7 @@ namespace renderer {
     }
 
     void PageIdFeedbackPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
+        vgtrace::Scope prepare("Prepare PageID");
         // This projection belongs to the same viewport as the PageIDs.
         // Consume it on the next camera sweep, without a GPU readback.
         const float focal = .5f * ctx.renderHeight * DirectX::XMVectorGetY(ctx.projMatrix.r[1]);
@@ -244,6 +248,7 @@ namespace renderer {
             [this, ctx, tilesX, tilesY, tiles, words, slot](const FeedbackData& data,
                                                      rgExecutionContext& rgCtx,
                                                      d3d12CommandList& cmdList) {
+                vgtrace::Scope record("Record PageID");
                 cmdList.setPipelineState(pso.Get());
                 cmdList.setComputeRootSignature(rootSignature);
                 cmdList.bindComputeBindlessHeaps(ctx.device->getRegistry()->getHeap());
@@ -267,6 +272,9 @@ namespace renderer {
                 }
 
                 voxelData.coarseCascadeMask = bands.coarseCascadeMask;
+#ifdef VOXEL_DX12_ONLY
+                voxelData.sectionClip = dxcompute::sectionClip();
+#endif
 
                 ctx.bindComputeVoxelWorldData(cmdList, voxelData);
 

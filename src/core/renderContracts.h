@@ -159,8 +159,10 @@ namespace renderer {
         uint32_t coarseCascadeMask = 0u;
 
         float lodMaxWorld[12] = {};
+        DirectX::XMFLOAT4 sectionClip{}; // signed world plane, disabled when zero
     };
 
+    static_assert(offsetof(VoxelWorldData, sectionClip) == 96, "section plane must follow all LOD rows");
     static_assert(offsetof(VoxelWorldData, cameraPos) == 32,
                   "VoxelWorldData::cameraPos has drifted from cbuffer VoxelWorldData in common.hlsli");
     static_assert(offsetof(VoxelWorldData, coarseCascadeMask) == 44,

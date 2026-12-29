@@ -385,7 +385,7 @@ namespace dxcompute {
         return true;
     }
 
-    bool RawLayer::occupied(const Page& p) const {
+    bool RawLayer::occupied(const Page& p, bool includeSolid) const {
         const auto* grid = space_.cascade(p.lod);
         if (!grid) return false;
         const auto summary = std::atomic_load(&summary_);
@@ -402,7 +402,7 @@ namespace dxcompute {
             const auto& sides = summary->sides[p.lod];
             const auto it = sides.find(index);
             signs |= it == sides.end() ? 1 : it->second[h];
-            if (signs == 3) return true;
+            if (signs == 3 || (includeSolid && (signs & 2))) return true;
         }
         return false;
     }

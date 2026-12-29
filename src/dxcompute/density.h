@@ -78,7 +78,7 @@ namespace dxcompute {
         const compute::svo::SvoWorldConfig& config() const { return config_; }
         const core::GlobalVoxelSettings& settings() const { return settings_; }
         compute::svo::WorldBounds bounds() const { return bounds_; }
-        bool occupied(const Page& page) const;
+        bool occupied(const Page& page, bool includeSolid = false) const;
 
     private:
         // Executable code is immutable. No queue, uploads or buffers are shared.

@@ -1,6 +1,9 @@
 #pragma once
 #include "rhi/device/gpuTimestampProfiler.h"
 #include "material/atlas.h"
+#ifdef VOXEL_DX12_ONLY
+#include "dxcompute/sectionClip.h"
+#endif
 #include "material/terrainMaterialView.h"
 #include "core/graphicsOptions.h"
 #include "compute/svo/wave41Trace.h"
@@ -201,6 +204,23 @@ class MaterialPass {
                 int((v>>19)&1023)-512+int(std::floor((cam.z-s.oz)/pitch)),l-4});
         }
         f.feedback.unmapAfterRead();
+#ifdef VOXEL_DX12_ONLY
+        // W6 Gather already rejects cap pixels via the terrain marker.
+        // On ring retirement a moved cut can also hide a previously seen
+        // brick. Include the low halo sampled by Gather's (q+1)>>2 tap.
+        const auto plane = dxcompute::sectionClip();
+        if (plane.x != 0 || plane.y != 0 || plane.z != 0) {
+            const float sign = plane.x + plane.y + plane.z;
+            const float origin = plane.x*s.ox + plane.y*s.oy + plane.z*s.oz;
+            const float support = sign > 0 ? 1.f : .25f;
+            demand.erase(std::remove_if(demand.begin(),demand.end(),[&](Key k) {
+                const float position = plane.x*k.x + plane.y*k.y + plane.z*k.z;
+                const float pitch = (s.step/16.f) * float(4 << (k.lod+4));
+                return origin + plane.w + (position + support)*pitch < -pitch*.001f;
+            }),demand.end());
+            vgtrace::mark("Section material rejects",count-demand.size());
+        }
+#endif
     }
     void updateIndex(List* cmd,Ring& f) {
         std::fill(index.begin(),index.end(),0u);

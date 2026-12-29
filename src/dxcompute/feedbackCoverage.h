@@ -6,6 +6,17 @@
 #include <unordered_set>
 
 namespace dxcompute {
+// Inverse of pageid_feedback.hlsl for the all-coarse DX12 packet.
+// Never interpret an unknown LOD or invalid flattened offset as a key.
+inline compute::svo::PageKey feedbackKey(uint32_t id, unsigned gridX, unsigned gridY, unsigned gridZ) {
+    using namespace compute::svo;
+    const auto l = core::pageIdLod(id), i = core::pageIdChunk(id);
+    if (l >= SVO_MAX_LODS) return kInvalidPageKey;
+    const auto g = coarseGridFor(gridX,gridY,gridZ,l);
+    if (i >= g.cells()) return kInvalidPageKey;
+    return makePageKey(i % g.x, i / g.x / g.z, (i / g.x) % g.z, l);
+}
+
 // PageIDs name cascade units. Split only a Vista root actually touched by a
 // finer observation. Never draw the root and a requested descendant together.
 // The normal ancestor expansion keeps a complete parent until every occupied
@@ -20,11 +31,8 @@ unsigned refineVista(const std::vector<compute::svo::NeededChunk>& roots,
     if (observations.empty() || roots.empty()) return 0;
     std::unordered_set<PageKey> split;
     for (auto id : observations) {
-        const auto l = core::pageIdLod(id), i = core::pageIdChunk(id);
-        if (l >= SVO_MAX_LODS) continue;
-        const auto g = coarseGridFor(gridX,gridY,gridZ,l);
-        if (i >= g.cells()) continue;
-        auto k = makePageKey(i % g.x, i / g.x / g.z, (i / g.x) % g.z, l);
+        auto k = feedbackKey(id,gridX,gridY,gridZ);
+        if (k == kInvalidPageKey) continue;
         while (pageKeyLod(k)+1 < SVO_MAX_LODS) {
             k = parentKeyOf(k);
             if (!split.insert(k).second) break;

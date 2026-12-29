@@ -1049,6 +1049,30 @@ bool TerrainStore::Transaction::eraseLayer(uint64_t layer) {
         for(auto& l:pair.second.pages) if(l.d.layer==layer && !erase(l.d)) return false;
     return true;
 }
+bool TerrainStore::Transaction::duplicateLayer(uint64_t source,uint64_t target,const std::atomic<bool>& cancel) {
+    if(!s || s->failed || s->interactive || !source || source==target || !s->delta.empty()) return false;
+    auto& owner=s->owner;
+    const auto policy=owner.settings.find(source);
+    if(owner.settings.count(target) || (policy!=owner.settings.end() &&
+        (policy->second.locked || !policy->second.visible))) return false;
+    int32_t order=0;
+    if(!nextLayerOrder(target,order)) return false;
+    // The writer pins live until commit. Walk its immutable shards while put()
+    // edits next, keeping only one decoded page outside the journal at a time.
+    TerrainPage page;
+    for(const auto& shard:owner.live->shards) if(shard)
+        for(const auto& column:*shard) for(const auto& loc:column.second.pages) {
+            if(loc.d.layer!=source) continue;
+            if(cancel || !owner.readPage(s->source,s->file.get(),loc,page)) {
+                s->failed=true;
+                return false;
+            }
+            page.desc.layer=target;
+            page.desc.order=order;
+            if(!put(page)) return false;
+        }
+    return !s->delta.empty();
+}
 VoxelRead TerrainStore::Transaction::lookup(uint64_t layer,TerrainKind k,VoxelChunkKey q,TerrainPage& out) const {
     if(!s || s->failed) return VoxelRead::Failed;
     auto* l=s->next->find(layer,k,q);

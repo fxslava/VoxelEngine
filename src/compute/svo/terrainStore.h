@@ -4,6 +4,7 @@
 #include <vector>
 #include <mutex>
 #include <array>
+#include <atomic>
 #include <optional>
 #include <string>
 #include <map>
@@ -97,6 +98,8 @@ public:
         bool put(const TerrainPage&);
         bool erase(const TerrainDesc&);
         bool eraseLayer(uint64_t layer);
+        // Copy every authored level to an unused top layer, in this transaction.
+        bool duplicateLayer(uint64_t source, uint64_t target, const std::atomic<bool>& cancel);
         VoxelRead lookup(uint64_t layer, TerrainKind, VoxelChunkKey, TerrainPage& out) const; // read own writes
         // Publish the current uncommitted tail. Destruction withdraws every preview.
         bool preview(uint64_t* outRevision=nullptr, const TerrainBounds* samples=nullptr,

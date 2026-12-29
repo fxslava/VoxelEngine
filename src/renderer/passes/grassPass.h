@@ -1,6 +1,7 @@
 #pragma once
 #include "renderer/passes/voxelMaskPass.h"
 #include "renderer/passes/grassEdits.h"
+#include "renderer/passes/grassFields.h"
 #include "renderer/passes/grassPools.h"
 #include "material/terrainMaterialView.h"
 #include <d3dcompiler.h>
@@ -48,8 +49,9 @@ class GrassPass {
         float tolerance=1,refinement=0;
         float fallback[3]{};
         U pad=0;
+        grass::Correction vegetation,color;
     };
-    static_assert(sizeof(ColorParams)==48);
+    static_assert(sizeof(ColorParams)==112);
     static constexpr U colorOffset=31*256;
     float lastRefinement=-1,overrideRefinement=-1;
     U lastSource=0,lastMaterial=0,lastColor=0,revision=0;
@@ -118,7 +120,7 @@ class GrassPass {
         return total*16;
     }
     struct Frame {
-        Buffer upload,readback,pyramid,depth;
+        Buffer upload,readback,pyramid,depth,corrections;
         Ptr<ID3D12DescriptorHeap> dsv;
         Stats pools;
         U number=0;
@@ -131,6 +133,8 @@ class GrassPass {
     grass::GrassZones zones;
     grass::GrassPools pools;
     grass::GrassEdits edits;
+    grass::GrassFields fields;
+    Buffer corrections;
     std::vector<Frame> frames;
     std::ofstream trace;
     ID3D12Device* device=nullptr;
@@ -203,7 +207,7 @@ class GrassPass {
     }
     void pipelines(bool waveProbe) {
         // b0, two texture tables, t2..8, u0..7, three b1 draw constants.
-        D3D12_ROOT_PARAMETER p[25]{};
+        D3D12_ROOT_PARAMETER p[26]{};
         D3D12_DESCRIPTOR_RANGE ranges[3]{};
         p[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;
         for(U i=0;i<2;++i) {
@@ -235,7 +239,9 @@ class GrassPass {
         ranges[2]={D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,12,0,0};
         p[24].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         p[24].DescriptorTable={1,&ranges[2]};
-        D3D12_ROOT_SIGNATURE_DESC desc{25,p,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+        p[25].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
+        p[25].Descriptor={13,0};
+        D3D12_ROOT_SIGNATURE_DESC desc{26,p,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
         Ptr<ID3DBlob> blob;
         check(D3D12SerializeRootSignature(&desc,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr));
         check(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&root)));
@@ -319,9 +325,21 @@ class GrassPass {
             trace<<'\n';
         }
     }
-    void plan(const RenderContext& ctx,Frame& f,const Params& p,const ColorParams& colors) {
+    void plan(const RenderContext& ctx,Frame& f,const Params& p,ColorParams colors) {
         edits.update(ctx,zones,p.eye.x,p.eye.z,p.spacing);
+        if(fields.update(zones,p.eye.x,p.eye.z)) {
+            corrections.Reset();
+            if(!fields.bytes.empty()) {
+                corrections=allocate(U(fields.bytes.size()),D3D12_HEAP_TYPE_UPLOAD,L"Grass field corrections");
+                std::memcpy(map(corrections),fields.bytes.data(),fields.bytes.size());
+                corrections->Unmap(0,nullptr);
+            }
+        }
+        f.corrections=corrections;
+        colors.vegetation=fields.vegetation;
+        colors.color=fields.color;
         auto chunks=zones.plan(p.eye.x,p.eye.z,p.spacing,p.frame);
+        fields.tag(chunks,16*p.spacing);
         auto* v=f.valid?static_cast<const U*>(map(f.readback,true)):nullptr;
         pools.plan(chunks,v,p.frame);
         if(v) {
@@ -449,6 +467,7 @@ class GrassPass {
         cmd->SetComputeRootShaderResourceView(20,terrain.table?terrain.table:height);
         cmd->SetComputeRootShaderResourceView(22,color.address?color.address:height);
         cmd->SetComputeRootConstantBufferView(23,cb+colorOffset);
+        cmd->SetComputeRootShaderResourceView(25,corrections ? corrections->GetGPUVirtualAddress() : height);
         auto atlas=color.atlas.isValid() ? color.atlas : rhi::bindlessIndex{resources.getSrvIndex(data.world)};
         cmd->SetComputeRootDescriptorTable(24,registry->getGpuHandle(atlas));
         cmd->SetComputeRoot32BitConstants(21,sizeof(tint)/4,&tint,0);

@@ -28,6 +28,7 @@ set(SOURCE_ROOT
 # fields with PODs would let engine_core drop both include paths.
 # ============================================================================
 set(SOURCE_CORE
+    src/core/fields.h src/core/fields.cpp src/core/fieldPaint.cpp src/core/fieldDemo.cpp src/core/fieldCodec.h
     src/core/voxelMasks.h src/core/voxelMasks.cpp src/core/voxelMaskView.cpp
     src/core/logger.h src/core/logger.cpp
     src/core/window.h src/core/window.cpp

@@ -64,6 +64,10 @@ uint bakeGrassRoot(Instance plant,uint rootXZ,uint old,inout uint3 samples,
     if(!distributionPixel(pos,pixel)) InterlockedAdd(stats[attached ? 32 : 33],1);
 #endif
     if(!attached) rgb=sceneFallback;
+    [branch] if(albedoEdit.buckets) {
+        float4 edit=correction(albedoEdit,pos,0);
+        rgb=lerp(rgb,edit.rgb,edit.a);
+    }
     bool refined=false;
     [branch] if(materialRefinement>0 && w6Grid.w>0 && !rejected) {
         refined=refineRoot(pos,rgb);
@@ -192,7 +196,7 @@ void Generate(uint3 groupId : SV_GroupID,uint lane : SV_GroupIndex) {
         [branch] if(bake) {
             uint band=1;
             if(w6Grid.w>0 && materialRefinement>0) band+=uint(round(w6Level(plant.pos)*4));
-            ready=((materialRevision<<8)&0x00ffff00u) | band;
+            ready=(((materialRevision+chunk.reserved)<<8)&0x00ffff00u) | band;
             waiting=ready | ((1u+materialPublication%255u)<<24);
             if(previous==ready || previous==waiting) {
                 InterlockedAdd(stats[previous==ready ? 28 : 29],1);

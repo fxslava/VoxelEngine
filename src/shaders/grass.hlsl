@@ -7,12 +7,19 @@ Texture2D<float4> colorAtlas : register(t12);
 static const uint surface=1,channel=0;
 #include "maskSample.hlsli"
 #undef pitch
+#undef bucketCount
+#include "grassFields.hlsli"
 float sampleMask(float3 p) {
     [branch] if(!realMask) return 1.0;
     if(!buckets) return 0;
     float coverage,dy;
     bool missing,attached;
-    return maskSample((p-maskOrigin)/maskPitch,coverage,dy,missing,attached);
+    float base=maskSample((p-maskOrigin)/maskPitch,coverage,dy,missing,attached);
+    [branch] if(vegetationEdit.buckets) {
+        float v=correction(vegetationEdit,p,127.f/255.f).x*255.f/127.f-1;
+        base=lerp(base,step(0,v),saturate(abs(v)));
+    }
+    return base;
 }
 float3 rotateGrass(float4 q,float3 v) {
     return v+2*cross(q.xyz,cross(q.xyz,v)+q.w*v);

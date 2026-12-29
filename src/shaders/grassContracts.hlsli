@@ -47,10 +47,12 @@ cbuffer GrassMaterial : register(b2) {
     uint materialRevision,materialPublication,legacyTint; float grassInfluence;
     float3 grassColor; float grassBrightness;
 };
+struct FieldInfo { float3 origin; float pitch; uint offset,buckets,linearFilter,padding; };
 cbuffer GrassColormap : register(b3) {
     float3 colorOrigin; float colorPitch;
     uint colorBuckets,colorStride; float colorTolerance,materialRefinement;
     float3 sceneFallback; uint colorPad;
+    FieldInfo vegetationEdit,albedoEdit;
 };
 ByteAddressBuffer colorData : register(t11);
 ByteAddressBuffer terrainPool : register(t9);

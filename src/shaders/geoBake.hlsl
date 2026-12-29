@@ -47,6 +47,14 @@ uint geoPack(float4 v) {
     uint4 b=uint4(saturate(v)*255+.5);
     return b.x|(b.y<<8)|(b.z<<16)|(b.w<<24);
 }
+// Experimental two-dispatch ABI. The first 256 bytes per page form
+// the original height plane. An appended 36 bytes per sample carry
+// unquantized field weights, blended height, anchor and cell key.
+// Fields[64] is the page capacity in slots. Order Rock before Bake
+// with a UAV barrier on extraData.
+uint geoScratch(uint address) {
+    return Fields.Load(64)*256u+address*36u;
+}
 [numthreads(64,1,1)]
 void Bake(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     uint start=group.x*112;
@@ -56,9 +64,16 @@ void Bake(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     float pitch=grid.w*float(1u<<(k.w+4))/16.;
     int3 coord=k.xyz*4+int3(lane&3,(lane>>2)&3,lane>>4);
     float3 p=grid.xyz+float3(coord)*pitch;
-    float4 w=geoFieldWeights(p);
-    GeoSample s=geoGenerate(p*geoBump.w,w,meta.y,Fields.Load(8),asfloat(Fields.Load4(16)));
     uint address=64*meta.x+lane;
+    uint scratch=geoScratch(address);
+    float4 w=asfloat(RWRawBuffers[extraData].Load4(scratch));
+    float4 ha=asfloat(RWRawBuffers[extraData].Load4(scratch+16));
+    GeoObject rock;
+    rock.h=ha.x;
+    rock.anchor=ha.yzw;
+    rock.key=RWRawBuffers[extraData].Load(scratch+32);
+    rock.component=0;
+    GeoSample s=geoGenerate(p*geoBump.w,w,meta.y,rock,asfloat(Fields.Load4(16)));
     uint color=geoPack(float4(pow(saturate(s.albedo),1./2.2),0))|(s.paletteID<<24);
     RWRawBuffers[materialId].Store4(address*16,uint4(color,0xff808080,geoPack(w),s.cellID));
     RWRawBuffers[extraData].Store(address*4,asuint(s.height));

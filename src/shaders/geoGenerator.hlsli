@@ -499,12 +499,10 @@ float4 geoFoliation(float3 p,float h,uint key,uint seed,uint mode) {
           +c*float4(.28,.00094,.70,.48);
 }
 
-GeoSample geoGenerate(float3 world,float4 weights,uint seed,uint octaves,float4 params) {
+GeoObject geoRockLayers(float3 world,float4 weights,uint seed,uint octaves,float4 params) {
     float4 w=max(0.,weights);
     w/=max(1.,dot(w,1.));
     GeoControls controls=geoControls(w,params);
-    float bedding=controls.bedding;
-    float3 p=world/128.;
     octaves=clamp(octaves,1u,20u);
     GeoObject a=geoLayer(world,seed,octaves,controls);
     GeoObject b=geoLayer(world,seed^0x7552649du,octaves,controls);
@@ -513,6 +511,15 @@ GeoSample geoGenerate(float3 world,float4 weights,uint seed,uint octaves,float4 
     if(b.h>rock.h) rock=b;
     float t=saturate(1.-abs(a.h-b.h)/.006);
     rock.h+=.001*t*t*t;
+    return rock;
+}
+
+GeoSample geoGenerate(float3 world,float4 weights,uint seed,GeoObject rock,float4 params) {
+    float4 w=max(0.,weights);
+    w/=max(1.,dot(w,1.));
+    GeoControls controls=geoControls(w,params);
+    float bedding=controls.bedding;
+    float3 p=world/128.;
     float weak=0.;
     if(bedding>0.) {
         float2 beds=geoBedding(p,rock.h,seed);

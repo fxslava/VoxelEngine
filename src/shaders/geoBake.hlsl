@@ -48,13 +48,19 @@ uint geoPack(float4 v) {
     return b.x|(b.y<<8)|(b.z<<16)|(b.w<<24);
 }
 [numthreads(64,1,1)]
-void Bake(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
+void Bake(uint3 group:SV_GroupID,uint threadID:SV_GroupIndex) {
+    // Morton order puts each consecutive eight threads in a 2x2x2 cube,
+    // and sixteen in a 4x2x2 slab. Keep the atlas and height indices XYZ.
+    uint x=(threadID&1)|((threadID>>2)&2);
+    uint y=((threadID>>1)&1)|((threadID>>3)&2);
+    uint z=((threadID>>2)&1)|((threadID>>4)&2);
+    uint lane=x+4*y+16*z;
     uint start=group.x*112;
     int4 k=asint(RawBuffers[vbIdx].Load4(start));
     uint2 meta=RawBuffers[vbIdx].Load2(start+16);
     float4 grid=asfloat(RawBuffers[vbIdx].Load4(start+80));
     float pitch=grid.w*float(1u<<(k.w+4))/16.;
-    int3 coord=k.xyz*4+int3(lane&3,(lane>>2)&3,lane>>4);
+    int3 coord=k.xyz*4+int3(x,y,z);
     float3 p=grid.xyz+float3(coord)*pitch;
     float4 w=geoFieldWeights(p);
     GeoSample s=geoGenerate(p*geoBump.w,w,meta.y,Fields.Load(8),asfloat(Fields.Load4(16)));

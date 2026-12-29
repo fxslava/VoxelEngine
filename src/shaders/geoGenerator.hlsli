@@ -123,6 +123,33 @@ void geoBlocks(inout GeoPair pair,float3 q,uint seed,bool slab) {
     float3 grid=q/stride;
     int3 origin=int3(floor(grid));
     float3 local=frac(grid)-.5;
+    // A coherent wave has one slab lattice origin. Assign each of the
+    // nine sites in a z plane to a lane and broadcast its key and power.
+    // The fallback also handles short or partially active waves.
+    if(slab) {
+        bool ready=(WaveActiveBallot(true).x&511u)==511u;
+        bool sameX=WaveActiveAllEqual(origin.x);
+        bool sameY=WaveActiveAllEqual(origin.y);
+        bool sameZ=WaveActiveAllEqual(origin.z);
+        [branch] if(ready && sameX && sameY && sameZ) {
+            uint lane=WaveGetLaneIndex();
+            int2 site=int2(lane%3,lane/3)-1;
+            [loop] for(int z=-1;z<=1;++z) {
+                uint key=geoKey(origin+int3(site,z),seed);
+                float power=pow(geoUnit(geoAvalanche(key^0x79aaf893u)),23./15.625);
+                [unroll] for(int y=-1;y<=1;++y)
+                [unroll] for(int x=-1;x<=1;++x) {
+                    int i=(y+1)*3+x+1;
+                    GeoSite c;
+                    c.key=WaveReadLaneAt(key,i);
+                    c.d=(float3(x,y,z)-local+(geoRandom(c.key)-.5)*.42)*stride;
+                    c.score=dot(c.d,c.d)-6.*WaveReadLaneAt(power,i);
+                    geoConsider(pair,c);
+                }
+            }
+            return;
+        }
+    }
     [loop] for(int z=-1;z<=1;++z)
 #ifdef GEO_UNROLL_BLOCK
     [unroll]

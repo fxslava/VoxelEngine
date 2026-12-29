@@ -99,3 +99,33 @@ constrain the endpoint line through zero and endpoint p-bits are zero to
 protect absent channels. A nonzero scalar can reach 254/255. Multi-channel
 blocks use a principal direction and cannot preserve all independent signals
 exactly. Compare against RGBA8 before relying on thresholds for a new group.
+
+## Virtual Voxel Colormap
+
+Mountain scenes also receive a separate `voxelColormap` binding. The registered RGB16 source is decoded to linear light before filtering. The converter averages complete 8×8 source footprints for L2, then groups 2×2 floating-point L2 values for L3 before either is quantized. Each source footprint is half-open and the last edge at pixel 8192 closes the grid. The same conservative height procedure runs across **every** XZ column, including bare rock, black albedo and snow. The vegetation weights do not participate. Both original Mountain VVM files retained their prior SHA-256 digests.
+
+The scene stores `version` 1, a sibling `file` such as `Mountain.Color.L2.vvc`, and `fallback`, a linear RGB triple. By default this is the measured spatial mean (0.10719439, 0.10456146, 0.07450734). Conversion accepts `--color-fallback R G B` in the range [0,1]. The scene's W6 field remains independent.
+
+The VVC1 file uses the VVM1 layout with its own four-byte magic, one group and height attachment enabled. Each occupied cell holds straight linear RGB and coverage alpha. In RGBA8 the alpha is 255 when supported and 0 otherwise. A supported black texel is valid. The 64-bit support field remains authoritative for sparse addressing. Decoder interpolation weights each valid color by coverage then divides by the accumulated coverage.
+
+~~~powershell
+python -B tools/voxel_masks.py --output $migration --color-bc7
+python -B tools/w101_color_check.py $migration
+python -B tools/w9_fidelity.py --colormaps "$migration/assets/scenes" --output "$reports/color-fidelity.json"
+python -B tools/w9_map.py $migration --color-lod 3
+~~~
+
+Both RGBA8 levels are always produced. Omit `--color-bc7` during ordinary conversion to skip the experimental encodings. To bind an encoded copy, also supply `--color-bc7` to the mapping tool. Its `--color-lod` is separate from the distribution mask's `--lod`. The source check uses the resolved runtime's inputs.json, with `--runtime` available for a subset migration. It compares all covered samples against direct FP64 integration of the original RGB16 map and verifies the mask mapping stays fixed. The fidelity check uses Pillow's independent BC7 decoder and checks page CRCs, keys, support and heights before comparing texels.
+
+| Measured field | L2 | L3 |
+| --- | ---: | ---: |
+| XZ columns | 1,048,576 | 262,144 |
+| Supported cells | 1,385,020 | 341,365 |
+| Pages | 83,838 | 20,543 |
+| RGBA8 bytes with directory and attachment | 26,492,848 | 6,491,628 |
+| BC7 bytes with directory and attachment | 10,395,952 | 2,547,372 |
+| Mean absolute RGBA8 RGB error vs linear source average | 0.000976 | 0.000978 |
+| Mean absolute BC7 RGB error vs RGBA8 | 0.00495 | 0.00438 |
+| Maximum absolute BC7 R/G/B error in byte levels | 25 / 16 / 9 | 22 / 13 / 8 |
+
+The RGBA8 reference stayed within 0.001961 per linear channel. On both grids BC7 reduced stored bytes by about 61%, with zero nonzero texels outside support. Its supported alpha is 254, and its 99th-percentile absolute RGB errors reached 8 / 5 / 4 byte levels. The default stays RGBA8 to preserve the measured root colors. These measurements describe the offline field, before runtime surface rejection or page residency.

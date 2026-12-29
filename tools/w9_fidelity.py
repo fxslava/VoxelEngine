@@ -91,11 +91,11 @@ def synthetic():
                          bc7_bytes=encoded.nbytes)
 
 
-def read_dataset(path, codec):
+def read_dataset(path, codec, magic=b"VVM1"):
     header = struct.Struct("<4s3I4f2I")
     with path.open("rb") as stream:
         values = header.unpack(stream.read(header.size))
-    if values[0] != b"VVM1" or values[3] != codec:
+    if values[0] != magic or values[3] != codec:
         raise ValueError(f"{path}: wrong header")
     count = values[8]
     dtype = np.dtype([("key", "<i4", 4), ("crc", "<u4")])
@@ -111,12 +111,17 @@ def read_dataset(path, codec):
     return values[:3] + values[4:], index["key"], pages
 
 
-def compare(directory, lod):
-    base = f"Mountain.L{lod}"
-    ref = directory / (base + ".rgba8.vvm")
-    bc = directory / (base + ".vvm")
-    desc, keys, pages = read_dataset(ref, 0)
-    other, compressed_keys, encoded = read_dataset(bc, 1)
+def compare(directory, lod, *, colormap=False):
+    if colormap:
+        magic = b"VVC1"
+        ref = directory / f"Mountain.Color.L{lod}.vvc"
+        bc = directory / f"Mountain.Color.L{lod}.bc7.vvc"
+    else:
+        magic = b"VVM1"
+        ref = directory / f"Mountain.L{lod}.rgba8.vvm"
+        bc = directory / f"Mountain.L{lod}.vvm"
+    desc, keys, pages = read_dataset(ref, 0, magic)
+    other, compressed_keys, encoded = read_dataset(bc, 1, magic)
     if desc != other or desc[1] != lod or not np.array_equal(keys, compressed_keys):
         raise ValueError("reference and BC7 datasets have different layouts")
     raw, gated, supported = Metrics(), Metrics(), Metrics()
@@ -129,6 +134,8 @@ def compare(directory, lod):
         actual = decode(b["pixels"])
         if reference[~mask].any():
             raise ValueError("reference has data outside support")
+        if colormap and not np.all(reference[mask, 3] == 255):
+            raise ValueError("colormap alpha disagrees with support")
         raw.add(reference, actual)
         gated.add(reference, np.where(mask[:, None], actual, 0))
         supported.add(reference[mask], actual[mask])
@@ -139,6 +146,7 @@ def compare(directory, lod):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scenes", type=Path, help="directory with Mountain.L{2,3}[.rgba8].vvm")
+    parser.add_argument("--colormaps", type=Path, help="directory with Mountain.Color.L{2,3}[.bc7].vvc")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     known = np.frombuffer(bytes.fromhex("40c01ff40302fe1f1132547698badcfe"), dtype=np.uint8)
@@ -149,6 +157,9 @@ def main():
     if args.scenes:
         for lod in (2, 3):
             report[f"Mountain.L{lod}"] = compare(args.scenes, lod)
+    if args.colormaps:
+        for lod in (2, 3):
+            report[f"Mountain.Color.L{lod}"] = compare(args.colormaps, lod, colormap=True)
     text = json.dumps(report, indent=2, allow_nan=False)
     if args.output:
         args.output.write_text(text + "\n", encoding="utf-8")

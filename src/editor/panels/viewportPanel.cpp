@@ -544,6 +544,29 @@ namespace editor {
             if (splines && manipulationEnabled && splines->toolbar()) {
                 sculptMode = pickMode = false;
             }
+#ifndef VOXEL_DX12_ONLY
+            const auto modeButton = [this](const char* label, int operation, const char* tooltip, EditorAction action) {
+                const bool active = (!splines || !splines->active()) && gizmoOperation == operation;
+                if (active) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+                }
+                if (ImGui::Button(label)) {
+                    if (splines) splines->finish();
+                    gizmoOperation = operation;
+                }
+                if (active) ImGui::PopStyleColor();
+
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s    %s", tooltip, keys->labelFor(action));
+                ImGui::SameLine();
+            };
+
+            modeButton("Move",   kGizmoTranslate, "Translate", EditorAction::GizmoTranslate);
+            modeButton("Rotate", kGizmoRotate,    "Rotate", EditorAction::GizmoRotate);
+            modeButton("Scale",  kGizmoScale,     "Scale", EditorAction::GizmoScale);
+
+            ImGui::TextDisabled("|");
+            ImGui::SameLine();
+#endif
             ImGui::BeginDisabled(gizmoOperation == kGizmoScale && !(splines && splines->active()));
             if (ImGui::Button(localSpace ? "Local" : "World")) {
                 localSpace = !localSpace;
@@ -555,6 +578,34 @@ namespace editor {
             ImGui::Checkbox("Snap", &snapping);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Snap to increments    %s", keys->labelFor(EditorAction::ToggleSnap));
 
+#ifndef VOXEL_DX12_ONLY
+            ImGui::SameLine();
+            ImGui::TextDisabled("|");
+            ImGui::SameLine();
+
+            ImGui::BeginDisabled(!sculptAvailable);
+
+            const bool activeBrush = sculptMode && !isFieldMode();
+            if (activeBrush) {
+                ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(241,113,30,255));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(255,156,80,255));
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(241,113,30,255));
+                ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(22,20,19,255));
+            }
+            if (ImGui::Button("Sculpt")) {
+                setSculptMode(!activeBrush);
+            }
+            if (activeBrush) ImGui::PopStyleColor(4);
+
+            ImGui::EndDisabled();
+
+            if (ImGui::IsItemHovered()) {
+                if (sculptAvailable)
+                    ImGui::SetTooltip("Activate sculpt    %s\nApply brush    %s", keys->labelFor(EditorAction::Activate),
+                                      keys->labelFor(EditorAction::Stroke));
+                else ImGui::SetTooltip("The authoring cache is unavailable.");
+            }
+#endif
 #endif
             if (!kProceduralEditor) drawTraceControls();
         }

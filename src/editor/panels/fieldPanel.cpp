@@ -650,14 +650,14 @@ void FieldPanel::drawDetails(EditorScene& scene,ViewportPanel& viewport,bool blo
             const auto gpu=residency(d.id);
             ImGui::TextWrapped("%s",color(d.role) ? "Linear RGB + coverage" :
                 channels(d.role)==1 ? "R weight" : channels(d.role)==2 ? "R, G weights" : "Independent RGBA weights");
-        ImGui::SeparatorText("Residency");
-        ImGui::Text("GPU  %u / %u pages    %u pending",gpu.resident,d.gpuPages,gpu.pending);
-        ImGui::ProgressBar(std::min(1.f,float(gpu.resident)/d.gpuPages),{-1,4},"");
-        ImGui::TextDisabled("GPU %.2f   RAM %.2f   Disk %.2f MiB",gpu.gpuBytes/1048576.,stats.ramBytes/1048576.,stats.diskBytes/1048576.);
-        ImGui::SetItemTooltip("%u pages, %u constant\n%llu uploads, %llu GPU evictions, %llu RAM evictions",
-            stats.pages,stats.constants,static_cast<unsigned long long>(gpu.uploads),
-            static_cast<unsigned long long>(gpu.evictions),static_cast<unsigned long long>(stats.evictions));
-    }
+            ImGui::SeparatorText("Residency");
+            ImGui::Text("GPU  %u / %u pages    %u pending",gpu.resident,d.gpuPages,gpu.pending);
+            ImGui::ProgressBar(std::min(1.f,float(gpu.resident)/d.gpuPages),{-1,4},"");
+            ImGui::TextDisabled("GPU %.2f   RAM %.2f   Disk %.2f MiB",gpu.gpuBytes/1048576.,stats.ramBytes/1048576.,stats.diskBytes/1048576.);
+            ImGui::SetItemTooltip("%u pages, %u constant\n%llu uploads, %llu GPU evictions, %llu RAM evictions",
+                stats.pages,stats.constants,static_cast<unsigned long long>(gpu.uploads),
+                static_cast<unsigned long long>(gpu.evictions),static_cast<unsigned long long>(stats.evictions));
+        }
     }
     ImGui::End();
 }
@@ -718,7 +718,8 @@ void FieldPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& vie
             }
         }
         if(view.selected && w.details==DetailsKind::Object && !scene.hasSelection()) {
-            w.inspect(DetailsKind::Field);
+            w.details=DetailsKind::Field;
+            w.revealDetails=viewport.showDetails;
             w.revealFields=w.showFields;
         }
     }

@@ -75,7 +75,7 @@ def launcher(scene):
              'for /f "tokens=1 delims==" %%v in (\'set ISOLITH_ 2^>nul\') do set "%%v="',
              'if not exist private mkdir private', 'if not exist private exit /b 1']
     lines += [f'set "{key}=%CD%\\private"' for key in ('TMP', 'TEMP', 'APPDATA', 'LOCALAPPDATA')]
-    values = dict(PRESET=9, QUALITY=2, CAMERA_LIGHT=1, EV=0, VSYNC=0, FIELDS_PANEL=1)
+    values = dict(PRESET=9, QUALITY=2, CAMERA_LIGHT=1, EV=0, VSYNC=0)
     if scene == 'Mountain':
         values['MOUNTAIN_FIELDS'] = 'section'
     lines += [f'set "ISOLITH_{key}={value}"' for key, value in values.items()]

@@ -572,6 +572,27 @@ namespace editor {
                                       mainViewport->WorkSize.y - reserved));
         }
 
+#ifdef VOXEL_DX12_ONLY
+        // Upgrade pre-workspace layouts in place. Never overwrite a saved
+        // floating window, or replace a user's split tree to add new tabs.
+        if (ImGui::GetFrameCount()==1 && kProceduralEditor) {
+            auto appendTab=[](const char* name, const char* first, const char* fallback) {
+                if (ImGui::FindWindowSettingsByID(ImHashStr(name))) return;
+                for (auto anchor : {first,fallback}) {
+                    auto* saved=ImGui::FindWindowSettingsByID(ImHashStr(anchor));
+                    if (saved && saved->DockId && ImGui::DockBuilderGetNode(saved->DockId)) {
+                        ImGui::DockBuilderDockWindow(name,saved->DockId);
+                        return;
+                    }
+                }
+            };
+            appendTab("Sculpt Layers","World Outliner","Details");
+            appendTab("Voxel Fields","World Outliner","Details");
+            appendTab("Sculpt Brushes","Sculpt","Console");
+            appendTab("Paint Brushes","Sculpt Brushes","Console");
+            appendTab("Inspection","Sculpt Brushes","Console");
+        }
+#endif
         ImGui::DockSpace(dockspaceId, ImVec2(0.0f, -reserved), ImGuiDockNodeFlags_None);
 
         drawStatusBar();

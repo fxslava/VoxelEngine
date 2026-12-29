@@ -44,7 +44,7 @@ Instance distributionSeed(int2 chunkKey, uint lane) {
     float s,c;
     sincos(3.14159265*distributionRandom(root.id,0x38caf21bu),s,c);
     root.quat=float4(c*tilt.x-s*tilt.z,s*tilt.w,s*tilt.x+c*tilt.z,c*tilt.w);
-    root.tint=float3(.10,.12,.065);
+    if(legacyTint) root.stamps=asuint(float3(.10,.12,.065));
     return root;
 }
 
@@ -113,7 +113,7 @@ bool distributionSurface(inout Instance root,bool dirty,out bool inView,out bool
             if(!distributionPlane(pixel,q.xyz,anchor.xz,y) || abs(y-anchor.y)>limit) continue;
         }
         root.pos.y=y;
-        root.tint=albedoTex.Load(int3(pixel,0)).rgb;
+        if(legacyTint) root.stamps=asuint(albedoTex.Load(int3(pixel,0)).rgb);
         return true;
     }
     return false;
@@ -164,7 +164,7 @@ void Distribute(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex) {
     if(inView) InterlockedAdd(distributionCounts[0],1);
     if(matched) InterlockedAdd(distributionCounts[1],1);
     // Refresh visible roots even without an edit. Streamed mask pages can
-    // arrive at any time and the base material can change independently.
+    // arrive at any time. Material sampling is independent, in Generate.
     [branch] if(dirty || inView || fringe) {
         root.weight=0;
         if(inside && (!inView || matched)) {

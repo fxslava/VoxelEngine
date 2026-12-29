@@ -42,8 +42,15 @@ cbuffer Grass : register(b0) {
     uint patchCount,bitWords; float lod0End,lod1End;
     float rangeM,thinStart,thinPower,thinFloor;
 };
+cbuffer GrassMaterial : register(b2) {
+    float4 w6Grid;
+    uint materialRevision,materialPublication,legacyTint; float grassInfluence;
+    float3 grassColor; float grassBrightness;
+};
+ByteAddressBuffer terrainPool : register(t9);
+ByteAddressBuffer terrainTable : register(t10);
 struct Chunk { int2 key; uint identity,dirty; uint3 slot; uint reserved; };
-struct Instance { float3 pos; float weight; float4 quat; float3 tint; uint id; };
+struct Instance { float3 pos; float weight; float4 quat; uint3 stamps; uint id; };
 struct BladeVertex { uint xy,z,rootXZ,color; }; // packed RGBA8 low byte red
 Texture2D<float4> worldTex : register(t0); // world.xyz w=2 terrain
 Texture2D<float4> albedoTex : register(t1);
@@ -59,7 +66,8 @@ RWByteAddressBuffer args : register(u5);
 RWStructuredBuffer<uint> hiz : register(u6); // linear clip.w, max pyramid including sky
 RWStructuredBuffer<uint> stats : register(u7); // 32 counters, main clears
 // Packed BladeVertex.xy stores half2 vertex offset relative to the blade root,
-// z stores low half Z, rootXZ stores half2 world horizontal offset of blade
+// z stores low half Z and high RGB555 + validity for the root's unlit
+// terrain sample. rootXZ stores half2 world horizontal offset of blade
 // root from patch center, color RGBA8 linear intrinsic RGB and normalized
 // height in alpha. Compute offsets already oriented by patch quaternion.
 // Main supplies float3 bladeRoot(Instance patchData,float2 xz) to VS.

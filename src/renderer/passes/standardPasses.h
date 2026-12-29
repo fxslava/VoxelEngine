@@ -3,6 +3,7 @@
 #include "rhi/pipeline/pipelineManager.h"
 #include "scene/components.h"
 #include "core/lightingSettings.h"
+#include "material/terrainMaterialView.h"
 
 namespace renderer {
     class ComputeTessellationPass : public iRenderPass {
@@ -28,6 +29,9 @@ namespace renderer {
         std::shared_ptr<class ExposureMeter> meter;
     public:
         std::shared_ptr<class TerrainLighting> lighting;
+#ifdef VOXEL_DX12_ONLY
+        std::shared_ptr<TerrainMaterialView> terrainView=std::make_shared<TerrainMaterialView>();
+#endif
         LightingPass() : iRenderPass("LightingPass") {}
         void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) override;
         void addToGraph(renderGraph& graph, const RenderContext& ctx) override;
@@ -89,6 +93,9 @@ namespace renderer {
         std::shared_ptr<class VoxelMaskPass> masks;
 #endif
     public:
+#ifdef VOXEL_DX12_ONLY
+        std::shared_ptr<TerrainMaterialView> terrainView;
+#endif
         explicit OutputPass(OutputTarget target = OutputTarget::SwapChain)
             : iRenderPass("OutputPass"), outputTarget(target) {}
         void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) override;

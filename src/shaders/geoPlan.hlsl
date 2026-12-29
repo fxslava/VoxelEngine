@@ -1,0 +1,324 @@
+#include "common.hlsli"
+#include "w6Address.hlsli"
+#include "geoPlan.hlsli"
+
+// vbIdx = wide Gather, chunkId = persistent plan, materialId = previous
+// flat resident index, extraData = Bake jobs. UAV order between passes.
+#define GP_STATE RWRawBuffers[chunkId]
+#define GP_INDEX RWRawBuffers[materialId]
+#define GP_KEYS RWUintBuffers[vbIdx]
+#define GP_JOBS RWRawBuffers[extraData]
+static const uint GP_N=524288u, GP_HASH=2097152u;
+static const uint GP_INVALID=0xffffffffu;
+static const uint GP_STAMP=GP_SLOT_BASE+16*GP_MAX_SLOTS;
+static const uint GP_VICTIM=GP_STAMP+4*GP_MAX_SLOTS;
+static const uint GP_ORDER=GP_REMOVED_BASE+16*GP_MAX_JOBS;
+static const uint GP_TARGET=GP_ORDER+16*GP_MAX_JOBS;
+static const uint GP_COUNT=13200000u, GP_PREFIX=GP_COUNT+4096;
+static const uint GP_SRC=14u<<20, GP_KEEP=38u<<20; // 2N and N records of 24 bytes
+static const uint GP_MERGE=50u<<20, GP_REQ=66u<<20; // 2M pairs per hash
+static const uint GP_ORD=82u<<20;
+static const uint GP_COLD=48u*13u, GP_FREE=64u*13u;
+uint gpFrame() { return uint(cine[3].x); }
+uint gpPool() { return uint(cine[3].y); }
+uint gpRoot() { return 7u+uint(geoFootprint.z); }
+uint gpBudget() { return min(uint(cine[3].z),GP_MAX_JOBS); }
+void gpFail(uint bit) {
+    uint old;
+    GP_STATE.InterlockedOr(12,bit,old);
+}
+// Caller supplies a uniform address across the active lanes.
+uint gpAppend(uint address) {
+    uint count=WaveActiveCountBits(true);
+    uint prefix=WavePrefixCountBits(true);
+    uint first=0;
+    if(WaveIsFirstLane()) GP_STATE.InterlockedAdd(address,count,first);
+    return WaveReadLaneFirst(first)+prefix;
+}
+uint gpRank(uint bin) {
+    uint addr=GP_COUNT+4*bin, ordinal;
+    if(WaveActiveAllEqual(bin)) return gpAppend(addr);
+    GP_STATE.InterlockedAdd(addr,1,ordinal);
+    return ordinal;
+}
+uint gpResident(int4 key) {
+    uint mask=GP_INDEX.Load(0);
+    uint h=w6Hash(key.xyz,uint(key.w));
+    [loop] for(uint j=0;j<128;j++) {
+        uint4 row=GP_INDEX.Load4(16+16*((h+j)&mask));
+        if(!row.w) return GP_INVALID;
+        if((row.w&15)==uint(key.w) && all(row.xyz==asuint(key.xyz))) {
+            uint slot=(row.w>>4)-1;
+            if(slot<gpPool()) return slot;
+            break;
+        }
+    }
+    // A long cluster is not proof of absence. Do not duplicate its slot.
+    gpFail(2u);
+    return GP_INVALID;
+}
+int4 gpSource(uint n) {
+    return asint(GP_STATE.Load4(GP_SRC+24*n));
+}
+// A token addresses an immutable source and a projected support corner.
+// Publish it in one CAS. No lane ever waits for another lane's stores.
+int4 gpResolve(uint token) {
+    uint v=token-1, level=(v>>3)&15, corner=v&7;
+    int4 k=gpSource(v>>7);
+    int3 delta=int3(corner&1,(corner>>1)&1,corner>>2);
+    return int4((k.xyz>>(int(level)-k.w))+delta,int(level));
+}
+uint gpBucket(uint h,uint i) {
+    return (h+((i*(i+1u))>>1))&(GP_HASH-1);
+}
+
+[numthreads(256,1,1)]
+void GPInit(uint i:SV_DispatchThreadID) {
+    GP_STATE.Store4(GP_SLOT_BASE+16*i,uint4(0,0,0,GP_INVALID));
+    GP_STATE.Store(GP_STAMP+4*i,0);
+    GP_STATE.Store(GP_KEEP+24*i+12,GP_INVALID);
+}
+
+[numthreads(256,1,1)]
+void GPClear(uint i:SV_DispatchThreadID) {
+    GP_STATE.Store2(GP_MERGE+8*i,uint2(0,GP_INVALID));
+    GP_STATE.Store2(GP_REQ+8*i,uint2(0,GP_INVALID));
+    GP_STATE.Store(GP_ORD+4*i,0);
+    if(i<1024) GP_STATE.Store(GP_COUNT+4*i,0);
+    if(i<32) {
+        uint value=0;
+        if(i==3 && (GP_KEYS[1]!=0 || GP_KEYS[0]>GP_N || gpPool()>GP_MAX_SLOTS ||
+                    gpRoot()>12 || uint(cine[3].z)>GP_MAX_JOBS)) value=1;
+        if(i==4) value=min(GP_N,GP_KEYS[0]);
+        GP_STATE.Store(4*i,value);
+    }
+}
+
+[numthreads(256,1,1)]
+void GPDirect(uint i:SV_DispatchThreadID) {
+    uint src=GP_SRC+24*i;
+    if(i<GP_STATE.Load(16)) {
+        uint xz=GP_KEYS[2+2*i],yl=GP_KEYS[3+2*i];
+        int3 d=int3(asint(xz<<16)>>16,asint(yl<<16)>>16,asint(xz)>>16);
+        uint level=(yl>>16)-1u;
+        if(level>gpRoot()) {
+            gpFail(4u);
+            GP_STATE.Store(src+12,GP_INVALID);
+        } else {
+            float pitch=w6Grid.w*float(4u<<level);
+            int3 pos=d+int3(floor((cameraPos.xyz-w6Grid.xyz)/pitch));
+            GP_STATE.Store4(src,uint4(asuint(pos),level));
+            GP_STATE.Store2(src+16,uint2(gpFrame(),gpFrame()));
+        }
+    } else GP_STATE.Store(src+12,GP_INVALID);
+    uint prev=GP_KEEP+24*i;
+    src+=24*GP_N;
+    uint4 prior=GP_STATE.Load4(prev);
+    if(prior.w!=GP_INVALID) {
+        uint2 times=GP_STATE.Load2(prev+16);
+        if(gpFrame()-times.y<16 && gpResident(asint(prior))==GP_INVALID) {
+            GP_STATE.Store4(src,prior);
+            GP_STATE.Store2(src+16,times);
+        } else GP_STATE.Store(src+12,GP_INVALID);
+        GP_STATE.Store(prev+12,GP_INVALID);
+    } else GP_STATE.Store(src+12,GP_INVALID);
+}
+
+// Union current and outstanding demand. A current token always sorts
+// before its stale duplicate. The earlier origin survives either winner.
+[numthreads(256,1,1)]
+void GPMerge(uint i:SV_DispatchThreadID) {
+    int4 key=gpSource(i);
+    if(key.w<0) return;
+    uint h=w6Hash(key.xyz,key.w);
+    [loop] for(uint j=0;j<64;j++) {
+        uint addr=GP_MERGE+8*gpBucket(h,j),old;
+        GP_STATE.InterlockedCompareExchange(addr,0,i+1,old);
+        if(old) { if(any(gpSource(old-1)!=key)) continue; }
+        if(old>i+1) GP_STATE.InterlockedMin(addr,i+1,old);
+        uint birth=GP_STATE.Load(GP_SRC+24*i+16);
+        GP_STATE.InterlockedMin(addr+4,birth,old);
+        return;
+    }
+    gpFail(8u);
+}
+void gpOffer(int4 key,uint token,uint bin,bool direct) {
+    // At coarse levels many visible keys share support. Combine uniform
+    // contributions inside the active wave before contending globally.
+    if(uint(key.w)+3>=gpRoot() && all(WaveActiveAllEqual(key))) {
+        bin=WaveActiveMin(bin);
+        direct=WaveActiveAnyTrue(direct);
+        if(!WaveIsFirstLane()) return;
+    }
+    uint h=w6Hash(key.xyz,key.w);
+    [loop] for(uint j=0;j<64;j++) {
+        uint b=gpBucket(h,j),addr=GP_REQ+8*b,old;
+        GP_STATE.InterlockedCompareExchange(addr,0,token,old);
+        if(old) { if(any(gpResolve(old)!=key)) continue; }
+        GP_STATE.InterlockedMin(addr+4,bin,old);
+        if(direct) GP_STATE.InterlockedOr(GP_ORD+4*b,0x80000000u,old);
+        return;
+    }
+    gpFail(16u);
+}
+
+[numthreads(256,1,1)]
+void GPExpand(uint i:SV_DispatchThreadID) {
+    uint2 row=GP_STATE.Load2(GP_MERGE+8*i);
+    if(!row.x) return;
+    uint source=row.x-1;
+    int4 key=gpSource(source);
+    uint last=GP_STATE.Load(GP_SRC+24*source+20);
+    bool active=source<GP_N;
+    bool ready=gpResident(key)!=GP_INVALID;
+    if(active && ready) gpAppend(32);
+    if(!active) gpAppend(36);
+    if(!ready) {
+        uint dst=source;
+        if(!active) dst=GP_STATE.Load(16)+gpAppend(48);
+        if(dst<GP_N) {
+            GP_STATE.Store4(GP_KEEP+24*dst,asuint(key));
+            GP_STATE.Store2(GP_KEEP+24*dst+16,uint2(row.y,last));
+        } else { gpAppend(40); return; }
+    }
+    float3 center=w6Grid.xyz+(float3(key.xyz)+.5)*(w6Grid.w*float(4u<<key.w));
+    float metres=distance(center,cameraPos.xyz);
+    uint age=min(64u,gpFrame()-row.y);
+    // Primary requests have bins 1..47. After 64 frames the oldest tier
+    // is reached regardless of distance. Absent taps use spare bins only.
+    uint priority=active ? 1u+uint(clamp(12.f+4.f*log2(max(.125f,metres))-float(age),0.f,46.f))
+                         : 48u+min(15u,gpFrame()-last);
+    uint root=gpRoot();
+    [loop] for(uint level=uint(key.w);level<=root;level++) {
+        int shift=int(level)-key.w;
+        int3 lo=key.xyz>>shift;
+        int3 hi=lo+int3((key.xyz&((1<<shift)-1))!=0);
+        uint bin=active && level==root ? 0u : priority;
+        [loop] for(int z=0;z<=hi.z-lo.z;z++)
+        [loop] for(int y=0;y<=hi.y-lo.y;y++)
+        [loop] for(int x=0;x<=hi.x-lo.x;x++) {
+            uint token=1u+((source<<7)|(level<<3)|uint(x+2*y+4*z));
+            gpOffer(int4(lo+int3(x,y,z),int(level)),token,bin,active && level==uint(key.w));
+        }
+    }
+}
+
+// Lower bin wins. Within each bin coarser levels precede finer ones.
+// Projecting floor and ceil at every ratio includes the entire transitive
+// closure. A shared ancestor's minimum bin cannot trail a child.
+uint gpPriority(uint priority,int lod) {
+    return 13*priority+(12u-uint(lod));
+}
+[numthreads(256,1,1)]
+void GPCount(uint i:SV_DispatchThreadID) {
+    uint2 row=GP_STATE.Load2(GP_REQ+8*i);
+    if(!row.x) return;
+    int4 k=gpResolve(row.x);
+    uint slot=gpResident(k);
+    if(slot!=GP_INVALID) {
+        gpAppend(8);
+        if(row.y<48) GP_STATE.Store(GP_STAMP+4*slot,gpFrame());
+        GP_STATE.Store(GP_ORD+4*i,GP_INVALID);
+        return;
+    }
+    uint addr=GP_ORD+4*i;
+    uint ordinal=gpRank(gpPriority(row.y,k.w));
+    GP_STATE.Store(addr,GP_STATE.Load(addr)|ordinal);
+}
+
+[numthreads(256,1,1)]
+void GPEvict(uint i:SV_DispatchThreadID) {
+    if(i>=min(gpPool(),GP_MAX_SLOTS)) return;
+    uint lod=GP_STATE.Load(GP_SLOT_BASE+16*i+12);
+    uint stamp=GP_STATE.Load(GP_STAMP+4*i);
+    uint bin=GP_FREE;
+    if(lod!=GP_INVALID) {
+        if(lod>gpRoot()) gpFail(32u);
+        if(lod>gpRoot() || stamp==gpFrame()) {
+            GP_STATE.Store(GP_VICTIM+4*i,GP_INVALID);
+            return;
+        }
+        // Unpinned children precede their parents regardless of recency.
+        // Oldest age band first within each level, recent owners last.
+        uint age=gpFrame()-stamp;
+        bin+=1+4*lod+(age>24 ? 0u : age>16 ? 1u : age>2 ? 2u : 3u);
+    }
+    GP_STATE.Store(GP_VICTIM+4*i,(bin<<20)|gpRank(bin));
+}
+
+// Scan 1024 bins in one group. There is no dependency on wave width,
+// persistent workgroups or CPU dispatches between levels.
+groupshared uint gpSums[256];
+[numthreads(256,1,1)]
+void GPScan(uint lane:SV_GroupIndex) {
+    uint4 counts=GP_STATE.Load4(GP_COUNT+16*lane);
+    uint4 local=uint4(0,counts.x,counts.x+counts.y,counts.x+counts.y+counts.z);
+    uint sum=local.w+counts.w;
+    gpSums[lane]=sum;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for(uint offset=1;offset<256;offset*=2) {
+        uint add=0;
+        if(lane>=offset) add=gpSums[lane-offset];
+        GroupMemoryBarrierWithGroupSync();
+        gpSums[lane]+=add;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    GP_STATE.Store4(GP_PREFIX+16*lane,local+(gpSums[lane]-sum));
+    DeviceMemoryBarrierWithGroupSync();
+    if(lane==0) {
+        uint misses=GP_STATE.Load(GP_PREFIX+4*GP_FREE);
+        uint current=GP_STATE.Load(GP_PREFIX+4*GP_COLD);
+        uint empty=GP_STATE.Load(GP_COUNT+4*GP_FREE);
+        uint supply=gpSums[255]-misses;
+        // A retained-only chain may only consume spare empty slots. When
+        // eviction is necessary, only demanded chains may advance.
+        uint count=min(gpBudget(),min(supply,min(misses,max(current,empty))));
+        if(GP_STATE.Load(12)) count=0;
+        GP_STATE.Store(0,count);
+        GP_STATE.Store(4,misses+GP_STATE.Load(8));
+        GP_STATE.Store(20,supply);
+        GP_STATE.Store(24,count-min(count,empty));
+        GP_STATE.Store(28,misses);
+    }
+}
+
+[numthreads(256,1,1)]
+void GPPick(uint i:SV_DispatchThreadID) {
+    uint count=GP_STATE.Load(0);
+    if(!count) return;
+    if(i<gpPool()) {
+        uint victim=GP_STATE.Load(GP_VICTIM+4*i);
+        if(victim!=GP_INVALID) {
+            uint rank=GP_STATE.Load(GP_PREFIX+4*(victim>>20))+(victim&0xfffffu)-GP_STATE.Load(28);
+            if(rank<count) GP_STATE.Store(GP_TARGET+4*rank,i);
+        }
+    }
+    uint2 row=GP_STATE.Load2(GP_REQ+8*i);
+    uint order=GP_STATE.Load(GP_ORD+4*i);
+    if(!row.x || order==GP_INVALID) return;
+    uint level=((row.x-1)>>3)&15;
+    uint rank=GP_STATE.Load(GP_PREFIX+4*gpPriority(row.y,int(level)))+(order&0x7fffffffu);
+    if(rank>=count) return;
+    if(order&0x80000000u) gpAppend(44);
+    GP_STATE.Store4(GP_ORDER+16*rank,asuint(gpResolve(row.x)));
+}
+
+[numthreads(256,1,1)]
+void GPCommit(uint i:SV_DispatchThreadID) {
+    if(i>=GP_STATE.Load(0)) return;
+    uint slot=GP_STATE.Load(GP_TARGET+4*i), address=GP_SLOT_BASE+16*slot;
+    uint4 key=GP_STATE.Load4(GP_ORDER+16*i);
+    GP_STATE.Store4(GP_REMOVED_BASE+16*i,GP_STATE.Load4(address));
+    GP_STATE.Store4(address,key);
+    GP_STATE.Store(GP_STAMP+4*slot,gpFrame());
+    // Job ABI: signed logical LOD at byte 12 and base step at byte 92.
+    // The slot directory retains the biased GPU level.
+    uint job=i*112;
+    GP_JOBS.Store4(job,uint4(key.xyz,key.w-4u));
+    GP_JOBS.Store4(job+16,uint4(slot,asuint(cine[3].w),5,32));
+    GP_JOBS.Store4(job+32,0);
+    GP_JOBS.Store4(job+48,0);
+    GP_JOBS.Store4(job+64,0);
+    GP_JOBS.Store4(job+80,asuint(float4(w6Grid.xyz,w6Grid.w*16.f)));
+    GP_JOBS.Store4(job+96,uint4(asuint(1.f),1,0,0));
+}

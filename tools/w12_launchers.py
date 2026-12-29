@@ -14,11 +14,16 @@ def main():
     if json.loads((runtime/'inputs.json').read_text())['commit']!=commit:
         raise ValueError('Resolve the current commit with tools/isolith_dev.py')
     for scene,views in poses.items():
-        for label,scale,refine,density in [('Open',8,0,170),('Inspect',8,2,280),('Reference',1,0,170)]:
+        # Automatic 8x review and the old, matched distance control stay separate.
+        for label,scale,refine,budget,target in [('Open',8,3,256,.5),('Inspect',8,5,512,1),
+                                                ('Distance',8,0,256,0),('Reference',1,0,256,0)]:
             settings=dict(PRESET=9,QUALITY=2,CAMERA_LIGHT=1,EV=0,GRASS_MODE=0,MATERIALS=1,
-                          MATERIAL_POOL_MIB=256,MATERIAL_FEEDBACK_SHIFT=int(density>170),GEO_ENABLE=1,GEO_EVAL=1,GEO_GRANITE=1,
+                          MATERIAL_POOL_MIB=budget,MATERIAL_FEEDBACK_SHIFT=3 if target==1 else 2 if target else 0,
+                          MATERIAL_CHUNK=4 if target else 0,MATERIAL_WIDE=int(bool(target)),
+                          INDIRECTION_MIB=64,GEO_AUTOMATIC=int(bool(target)),GEO_TEXELS=target or 1,
+                          GEO_LOD_BIAS=0,GEO_ENABLE=1,GEO_EVAL=1,GEO_GRANITE=1,
                           GEO_TILING=scale,GEO_BATCH=2048,GEO_OCTAVES=20,
-                          GEO_DENSITY=density,GEO_REFINEMENT=refine)
+                          GEO_DENSITY=170,GEO_REFINEMENT=refine)
             pose=' '.join(map(str,views[0]))
             switches=''.join(f'set "ISOLITH_{k}={v}"\n' for k,v in settings.items())
             cmd=fr"""@echo off

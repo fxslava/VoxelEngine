@@ -13,7 +13,9 @@ FRAMES = 125 + TAIL
 
 
 def settings(mib, fields):
-    flags = dict(MATERIALS='1', MATERIAL_POLICY='1', SECTION_TRACE='1', MATERIAL_COVERAGE='1')
+    # Preserve the original flat, narrow, non-refined control for this comparison.
+    flags = dict(MATERIALS='1', MATERIAL_POLICY='1', MATERIAL_WIDE='0', MATERIAL_CHUNK='0',
+                 SECTION_TRACE='1', MATERIAL_COVERAGE='1')
     if mib:
         flags.update(GEO_ENABLE='1', GEO_TILING='8', GEO_FIELDS=str(fields.resolve()), GEO_BATCH='1536', GEO_EVAL='1',
                      MATERIAL_POOL_MIB=str(mib), GRASS_MODE='0', GRASS_PROFILE='1')

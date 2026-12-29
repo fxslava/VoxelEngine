@@ -493,6 +493,7 @@ struct TerrainPanel::Impl {
         TerrainPoint point;
         bool hit=false;
         float weight=0;
+        std::array<float,4> sample{};
     } probe;
     std::future<MaskProbe> pendingProbe;
     double nextProbe=0;
@@ -500,47 +501,74 @@ struct TerrainPanel::Impl {
     void masksUI(const EditorScene& scene) {
         using namespace core::masks;
         const auto viewState=view();
-        const auto& store=viewState.store;
         const auto* binding=scene.registry().ctx().find<Binding>();
-        if(!binding || !store) {
-            ImGui::TextWrapped("This scene has no voxel mask dataset.");
+        const auto* colorBinding=scene.registry().ctx().find<ColorBinding>();
+        const bool hasMask=binding && viewState.store;
+        const bool hasColor=colorBinding && viewState.colormap;
+        if(!hasMask && !hasColor) {
+            ImGui::TextWrapped("This scene has no voxel mask or colormap.");
             return;
         }
-        const auto h=store->header();
+
         auto settings=viewState.options;
-        ImGui::Text("L%u    %.3f m    %s    %u chunks",h.lod,h.pitch,h.codec ? "BC7" : "RGBA8",h.count);
-        ImGui::SetItemTooltip("%s\nWorld origin    %.2f   %.2f   %.2f m",binding->file.c_str(),
-                              h.origin[0],h.origin[1],h.origin[2]);
-        if(!h.count) ImGui::TextDisabled("Empty dataset. All weights are zero.");
-        ImGui::PushItemWidth(-88);
-        const auto channelLabel=[&](uint32_t i) {
-            const auto group=std::to_string(i/4+1)+"."+"RGBA"[i%4];
-            if(i<binding->channelNames.size() && !binding->channelNames[i].empty())
-                return group+"   "+binding->channelNames[i];
-            return group+"   Unnamed";
-        };
         bool changed=false;
-        if(ImGui::BeginCombo("Channel",channelLabel(settings.channel).c_str())) {
-            for(uint32_t i=0;i<h.groups*4;++i) {
-                ImGui::PushID(int(i));
-                if(ImGui::Selectable(channelLabel(i).c_str(),settings.channel==i)) {
-                    settings.channel=i;
+        ImGui::PushItemWidth(-88);
+        static constexpr const char* labels[]={
+            "Off","Grayscale","Green overlay","Chunk boundaries","Residency",
+            "Surface intersection","Coverage","Colormap RGB","Colormap coverage","Colormap residency"};
+        static_assert(IM_ARRAYSIZE(labels)==int(Mode::ColorResidency)+1);
+        if(settings.mode>Mode::ColorResidency ||
+           (settings.mode!=Mode::Off && !(settings.mode>=Mode::Color ? hasColor : hasMask))) {
+            settings.mode=Mode::Off;
+            changed=true;
+        }
+        if(ImGui::BeginCombo("Display",labels[int(settings.mode)])) {
+            for(int i=0;i<IM_ARRAYSIZE(labels);++i) {
+                if(i && !(i>=int(Mode::Color) ? hasColor : hasMask)) continue;
+                if(ImGui::Selectable(labels[i],settings.mode==Mode(i))) {
+                    settings.mode=Mode(i);
                     changed=true;
                 }
-                if(settings.channel==i) ImGui::SetItemDefaultFocus();
-                ImGui::PopID();
+                if(settings.mode==Mode(i)) ImGui::SetItemDefaultFocus();
             }
             ImGui::EndCombo();
         }
-        int mode=int(settings.mode);
-        if(ImGui::Combo("Display",&mode,"Off\0Grayscale\0Green overlay\0Chunk boundaries\0Residency\0Surface intersection\0Coverage\0")) {
-            settings.mode=Mode(mode);
-            changed=true;
+        const bool color=hasColor && (!hasMask || settings.mode>=Mode::Color);
+        const auto& store=color ? viewState.colormap : viewState.store;
+        const auto h=store->header();
+        ImGui::Text("%s   L%u    %.3f m    %s    %u chunks",color ? "Color" : "Mask",
+                    h.lod,h.pitch,h.codec ? "BC7" : "RGBA8",h.count);
+        ImGui::SetItemTooltip("%s\nWorld origin    %.2f   %.2f   %.2f m",
+                              color ? colorBinding->file.c_str() : binding->file.c_str(),
+                              h.origin[0],h.origin[1],h.origin[2]);
+        if(color) {
+            const auto& fallback=viewState.fallback;
+            ImGui::Text("Fallback RGB    %.3f   %.3f   %.3f",fallback[0],fallback[1],fallback[2]);
+        } else {
+            if(!h.count) ImGui::TextDisabled("Empty dataset. All weights are zero.");
+            const auto channelLabel=[&](uint32_t i) {
+                const auto group=std::to_string(i/4+1)+"."+"RGBA"[i%4];
+                if(i<binding->channelNames.size() && !binding->channelNames[i].empty())
+                    return group+"   "+binding->channelNames[i];
+                return group+"   Unnamed";
+            };
+            if(ImGui::BeginCombo("Channel",channelLabel(settings.channel).c_str())) {
+                for(uint32_t i=0;i<h.groups*4;++i) {
+                    ImGui::PushID(int(i));
+                    if(ImGui::Selectable(channelLabel(i).c_str(),settings.channel==i)) {
+                        settings.channel=i;
+                        changed=true;
+                    }
+                    if(settings.channel==i) ImGui::SetItemDefaultFocus();
+                    ImGui::PopID();
+                }
+                ImGui::EndCombo();
+            }
         }
         if(h.surface) {
             if(ImGui::SliderFloat("Tolerance",&settings.tolerance,0.f,4.f,"%.2f m",ImGuiSliderFlags_AlwaysClamp))
                 changed=true;
-            ImGui::SetItemTooltip("Maximum vertical distance from the baked surface within mask support.");
+            ImGui::SetItemTooltip("Maximum vertical distance from the baked surface for masks and color.");
         }
         ImGui::PopItemWidth();
         if(changed) setOptions(settings);
@@ -553,6 +581,15 @@ struct TerrainPanel::Impl {
         case Mode::Intersection:
             ImGui::TextWrapped(h.surface ? "Green is attached, red above and blue below. Orange is pending."
                                          : "Green marks volume support. Orange is pending.");
+            break;
+        case Mode::Color:
+            ImGui::TextWrapped("Unlit color. Missing or detached samples use the scene fallback.");
+            break;
+        case Mode::ColorCoverage:
+            ImGui::TextWrapped("White is full coverage, black is empty, blue is detached and orange is pending.");
+            break;
+        case Mode::ColorResidency:
+            ImGui::TextWrapped("Teal marks resident support, orange pending pages and dark empty space.");
             break;
         case Mode::Coverage: ImGui::TextWrapped("Red to green shows increasing support. Blue adds weight. Orange is pending."); break;
         }
@@ -567,13 +604,16 @@ struct TerrainPanel::Impl {
         const double now=ImGui::GetTime();
         if(!pendingProbe.valid() && (!sameStore || now>=nextProbe)) {
             nextProbe=now+.2;
-            pendingProbe=std::async(std::launch::async,[store,settings,hit,point] {
+            pendingProbe=std::async(std::launch::async,[store,settings,hit,point,color] {
                 MaskProbe result;
                 result.store=store;
                 result.options=settings;
                 result.hit=hit;
                 result.point=point;
-                if(hit) result.weight=store->sample(point.x,point.y,point.z,settings.channel,settings.tolerance);
+                if(hit && color)
+                    result.sample=store->sampleColor(point.x,point.y,point.z,settings.tolerance);
+                else if(hit)
+                    result.weight=store->sample(point.x,point.y,point.z,settings.channel,settings.tolerance);
                 result.stats=store->stats();
                 return result;
             });
@@ -582,11 +622,16 @@ struct TerrainPanel::Impl {
         if(hit) {
             ImGui::Text("Chunk    %.0f   %.0f   %.0f",std::floor((point.x-h.origin[0])/(4*h.pitch)),
                         std::floor((point.y-h.origin[1])/(4*h.pitch)),std::floor((point.z-h.origin[2])/(4*h.pitch)));
-            if(current) ImGui::Text("CPU weight    %.4f",probe.weight);
+            if(current && color) {
+                const auto& c=probe.sample;
+                if(c[3]>0) ImGui::Text("CPU linear RGB    %.3f   %.3f   %.3f",c[0],c[1],c[2]);
+                else ImGui::TextDisabled("No attached colormap sample");
+                ImGui::Text("CPU coverage    %.3f",c[3]);
+            } else if(current) ImGui::Text("CPU weight    %.4f",probe.weight);
             else ImGui::TextDisabled("Sampling...");
         } else ImGui::TextDisabled("Pause the pointer over terrain to inspect.");
         ImGui::SeparatorText("Residency");
-        const auto gpu=counters();
+        const auto gpu=color ? colorCounters() : counters();
         constexpr double mib=1024.*1024.;
         if(gpu.capacity) {
             char label[80];

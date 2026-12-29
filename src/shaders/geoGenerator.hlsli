@@ -104,11 +104,11 @@ void geoConsider(inout GeoPair pair,GeoSite c) {
     // Swap only on strict improvement so tied payloads keep scan order.
     pair.third=min(pair.third,max(pair.b.score,c.score));
     if(c.score<pair.a.score) {
-        GeoSite displaced=pair.a;
+        pair.b=pair.a;
         pair.a=c;
-        c=displaced;
+    } else if(c.score<pair.b.score) {
+        pair.b=c;
     }
-    if(c.score<pair.b.score) pair.b=c;
 }
 
 // Stratify Rock 07 sites into a dense chip lattice and an independent

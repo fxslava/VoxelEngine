@@ -101,6 +101,7 @@ class GrassPass {
     struct Data {rgResourceHandle world,albedo,output;};
     U mode=core::graphicsOption("ISOLITH_GRASS_MODE",0,0,5);
     bool real=core::graphicsOption("ISOLITH_GRASS_REAL",0,0,1)!=0;
+    bool fusedHiZ=core::graphicsOption("ISOLITH_GRASS_FUSED_HIZ",1,0,1)!=0;
     grass::GrassZones zones;
     grass::GrassPools pools;
     grass::GrassEdits edits;
@@ -179,7 +180,7 @@ class GrassPass {
         arg.Type=D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
         D3D12_COMMAND_SIGNATURE_DESC sig{16,1,&arg,0};
         check(device->CreateCommandSignature(&sig,nullptr,IID_PPV_ARGS(&indirect)));
-        const char* names[]={"ResetGrass","HiZ","Distribute","Visibility","Generate","Compact"};
+        const char* names[]={"ResetGrass",fusedHiZ?"HiZFused":"HiZ","Distribute","Visibility","Generate","Compact"};
         for(U i=0;i<6;++i) {
             D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
             d.pRootSignature=root.Get();
@@ -358,7 +359,9 @@ class GrassPass {
             rhi::GraphicsDetail time(cmd,"Grass HiZ");
             U w=p.width,h=p.height;
             for(U mip=0;;++mip) {
-                dispatch(1,(w+7)/8,(h+7)/8,mip);
+                // Each fused group writes four levels. The intervening
+                // constants still describe the identical linear mip layout.
+                if(!fusedHiZ || mip%4==0) dispatch(1,(w+7)/8,(h+7)/8,mip);
                 if(w==1 && h==1) break;
                 w=(w+1)/2; h=(h+1)/2;
             }

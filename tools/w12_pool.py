@@ -15,7 +15,7 @@ FRAMES = 125 + TAIL
 def settings(mib, fields):
     flags = dict(MATERIALS='1', MATERIAL_POLICY='1', SECTION_TRACE='1', MATERIAL_COVERAGE='1')
     if mib:
-        flags.update(GEO_ENABLE='1', GEO_FIELDS=str(fields.resolve()), GEO_BATCH='1536', GEO_EVAL='1',
+        flags.update(GEO_ENABLE='1', GEO_TILING='8', GEO_FIELDS=str(fields.resolve()), GEO_BATCH='1536', GEO_EVAL='1',
                      MATERIAL_POOL_MIB=str(mib), GRASS_MODE='0', GRASS_PROFILE='1')
     else:
         flags.update(GEO_ENABLE='0', MATERIAL_MIB='8')
@@ -41,6 +41,7 @@ def run(folder, fields, budgets):
         subprocess.run([sys.executable,'-B','tools/w9_run.py',out,'--trace','--frames',
                         str(frames),'--script',path], check=True, env=env)
         receipt=json.loads((out/'Mountain/run.json').read_text())
+        flags['ISOLITH_SECTION_TRACE']=str(out/'Mountain/section.csv')
         if not receipt['ok'] or not flags.items()<=receipt['env'].items():
             raise RuntimeError(f'Replay receipt mismatch in {out}')
 

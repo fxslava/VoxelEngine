@@ -10,7 +10,7 @@ from w12_residency import PHASES, frame_ms, route, stats
 
 MIB=1024**2
 FEEDBACK=(65536+5)*4
-WINDOWS=PHASES+[('route',1,125),('tail_a',126,157),('tail_b',158,FRAMES),('tail',126,FRAMES),
+WINDOWS=PHASES+[('route',1,125),('feedback',3,125),('tail_a',126,157),('tail_b',158,FRAMES),('tail',126,FRAMES),
                ('all',1,FRAMES)]
 
 
@@ -102,7 +102,9 @@ def analyze(root,mib):
     folder=root/f'pool{mib}'/'Mountain'
     run=json.loads((folder/'run.json').read_text())
     assert run['ok'] and json.loads((folder/'actions.json').read_text())==route()
-    assert settings(mib,Path(run['env']['ISOLITH_GEO_FIELDS'])).items()<=run['env'].items()
+    flags=settings(mib,Path(run['env']['ISOLITH_GEO_FIELDS']))
+    flags['ISOLITH_SECTION_TRACE']=str(Path(run['env']['ISOLITH_MATERIAL_TRACE']).with_name('section.csv'))
+    assert flags.items()<=run['env'].items()
     material=counters(read(folder,'materials.csv'))
     geometry=read(folder,'section.csv')
     assert [int(r['tick']) for r in geometry]==list(range(1,FRAMES+1))
@@ -142,7 +144,11 @@ th{font-size:14px;color:#99b2bf}td:first-child,th:first-child{text-align:left}td
         r=p['timing_ms'].get(k)
         return f"{r['p50']:.3f} / {r['p95']:.3f}" if r else '—'
 
-    doc.append('<h2>Repeated final view</h2><p>GPU median / P95 in ms. A covers frames 126–157 and B covers 158–189. Counts use complete GPU spans. The profiler retains a rolling window and asynchronous queries can omit trailing frames.</p>')
+    doc.append('<h2>Cold and steady GPU frames</h2><p>Durations in ms. Cold covers frames 1–12, steady covers 126–189. A short cold interval makes P95 and P99 coincide. The final column counts uncovered geometry pages at the worst tick.</p>')
+    table(['Cold P50','Cold P95','Cold P99','Steady P50','Steady P95','Steady P99','Geometry gaps'],
+          lambda m,p:[f"{p[key]['timing_ms']['GPU frame'][stat]:.3f}" for key in ('cold','tail') for stat in ('p50','p95','p99')]
+                     +[str(all_runs[m['mib']]['geometry_max_uncovered'])])
+    doc.append('<h2>Repeated final view</h2><p>GPU median / P95 in ms. A covers frames 126–157 and B covers 158–189. Counts use complete GPU spans. Asynchronous queries can omit trailing frames.</p>')
     table(['GPU n<br>A / B','Frame A','Frame B','Residency A','Residency B','Lighting A','Lighting B'],
         lambda m,p:[' / '.join(str(p[k]['timing_ms']['GPU frame']['n']) for k in ('tail_a','tail_b'))]+
         [timing(p[k],metric) for metric in ('GPU frame','Material_Residency','Lighting_Pass') for k in ('tail_a','tail_b')])
@@ -150,7 +156,7 @@ th{font-size:14px;color:#99b2bf}td:first-child,th:first-child{text-align:left}td
         lambda m,p:[timing(p['tail'],metric) for metric in ('CPU frame','Material pixel coverage','Material feedback')]+
         [f"{p['tail']['totals'][k]:,}" for k in ('generated','detail_pages','index_patches')]+
         [f"{p['tail']['totals']['traffic_bytes']/64/1024:.2f}"])
-    doc.append('''<h2>Physical memory</h2><p>Each owner reserves 1,024 bytes for albedo and detail plus 256 bytes for FP32 heights. Capacity rounds down in groups of 256 owners. The pool budget covers these two planes. The directory, staging and host metadata are reported separately.</p>''')
+    doc.append('''<h2>Physical memory</h2><p>Each owner reserves 1,024 bytes for albedo and detail plus 256 bytes for FP32 heights. Capacity rounds down in groups of 256 owners. The pool budget covers these two planes. The directory, staging and host metadata are reported separately. Asynchronous geometry publication after the sculpt may change the peak number of active pages across runs.</p>''')
     table(['Slots','Peak active','Albedo + detail<br>MiB','Height<br>MiB','Unused budget<br>KiB','Directory<br>MiB','Total padding<br>bytes'],
         lambda m,p:[f"{m['slots']:,}",f"{m['peak_active']:,}",mb(m['allocation']['pool']),mb(m['allocation']['height']),
                     f"{m['unspent']/1024:,.0f}",mb(m['allocation']['table']),f"{sum(m['padding'].values()):,}"])
@@ -165,8 +171,8 @@ th{font-size:14px;color:#99b2bf}td:first-child,th:first-child{text-align:left}td
           [mb(p['route']['totals'][k]) for k in ('patch_bytes','traffic_bytes')]+[f"{p['route']['dispatch_us_per_page']:.3f}"])
     doc.append('''<p>Traffic covers 262,164 bytes of feedback per frame, 112 bytes per generation job, 16 bytes per detail repair, 24 bytes per changed bucket and field uploads. It excludes on-device sampling and the initial directory clear. Bake time uses the native dispatch timestamp divided by generated pages. Detailed GPU event distributions in the JSON file use frames retained by the profiler.</p>
 <h2>Visible terrain coverage</h2>
-<p>Percentages are weighted by terrain pixels. Exact means all requested trilinear support is resident. Fallback means a usable alternate level exists. Uncovered means no usable level. The cold start contributes to the full route.</p>''')
-    for key,label in (('route','Route'),('teleport','Camera cut'),('sculpt','Sculpt'),('return','Return'),('tail','Stationary tail')):
+<p>Percentages are weighted by terrain pixels. Exact means all requested trilinear support is resident. Fallback means a usable alternate level exists. Uncovered means no usable level. The first two frames have no retired feedback and contribute to the full route. A second row group isolates the interval after the first feedback retirement.</p>''')
+    for key,label in (('route','Route'),('feedback','After first feedback'),('teleport','Camera cut'),('sculpt','Sculpt'),('return','Return'),('tail','Stationary tail')):
         doc.append(f'<h3>{label}</h3>')
         table(['Exact','Fallback','Uncovered','Pending P50','Unfunded P50','Feedback overflows'],
               lambda m,p:[f'{v:.5%}' for v in p[key]['coverage'].values()]+

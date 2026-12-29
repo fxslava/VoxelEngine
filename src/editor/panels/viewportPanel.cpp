@@ -126,7 +126,15 @@ namespace editor {
                     if (sculptMode || pickMode || !manipulationEnabled) splines->finish();
                     else splines->overlay(view * projection, imageTopLeft, imageSize, viewportState.hovered);
                 }
-                drawGizmo(view, projection);
+#ifdef VOXEL_DX12_ONLY
+                if (core::fields::overlay().section && showFields && !pickMode && !gizmoWasUsing &&
+                    !(splines && splines->active()) && scene && !scene->fileBusy()) {
+                    const bool allow = viewportState.hovered && !(keys && (keys->strokeDown() || keys->modalActive()));
+                    viewportState.gizmoActive |= sectionGizmo.draw(view, projection, imageTopLeft, imageSize, allow);
+                } else sectionGizmo.reset();
+                if (!viewportState.gizmoActive)
+#endif
+                    drawGizmo(view, projection);
 #else
 
                 (void)view;
@@ -143,6 +151,9 @@ namespace editor {
             viewportState.height = 0;
         }
 
+#ifdef VOXEL_DX12_ONLY
+        if (!viewportState.isVisible()) sectionGizmo.reset();
+#endif
         ImGui::End();
     }
 

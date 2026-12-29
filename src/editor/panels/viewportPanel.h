@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include "editor/input/editorShortcuts.h"
+#include "editor/panels/sectionGizmo.h"
 #include "core/engineContext.h"
 #include "core/renderContracts.h"
 
@@ -103,6 +104,9 @@ namespace editor {
             fieldMode = enabled;
         }
         bool showFields = false;
+#ifdef VOXEL_DX12_ONLY
+        SectionGizmo sectionGizmo;
+#endif
 
         bool canSculpt() const { return sculptAvailable; }
         void setSculptAvailable(bool available) { sculptAvailable = available; }

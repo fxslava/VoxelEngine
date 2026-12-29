@@ -277,7 +277,7 @@ namespace {
     };
 
     void footprint(const TerrainHit& hit, const TerrainDab& brush, bool voxel,
-                   const EditorCamera& camera, const ViewportPanel& viewport) {
+                   const EditorCamera& camera, const ViewportPanel& viewport, bool sphere=false, bool field=false) {
         using namespace DirectX;
         const auto origin=viewport.imageOrigin(),size=viewport.imageExtent();
         const auto matrix=camera.getViewMatrix()*camera.getProjectionMatrix();
@@ -296,6 +296,38 @@ namespace {
         if (!window) return;
         auto* draw=window->DrawList;
         draw->PushClipRect(origin,{origin.x+size.x,origin.y+size.y},true);
+        if(field) {
+            // Clip each segment before projection so the near side of a
+            // large sphere cannot wrap around behind the camera.
+            auto ring=[&](XMVECTOR a,XMVECTOR b,float radius,ImU32 color,float width) {
+                if(radius<=0) return;
+                ImVec2 last;
+                bool connected=false;
+                for(int i=0;i<=64;++i) {
+                    const float angle=XM_2PI*i/64;
+                    const auto q=p+radius*(a*std::cos(angle)+b*std::sin(angle));
+                    const bool visible=XMVectorGetW(XMVector3Transform(q,matrix))>=camera.getNearPlane();
+                    if(visible) {
+                        auto screen=project(q);
+                        if(connected) draw->AddLine(last,screen,color,width);
+                        last=screen;
+                    }
+                    connected=visible;
+                }
+            };
+            if(sphere) {
+                constexpr ImU32 extent=IM_COL32(255,199,112,215);
+                ring(right,normal,brush.radius,extent,1.5f);
+                ring(up,normal,brush.radius,extent,1.5f);
+            }
+            ring(right,up,brush.radius,IM_COL32(13,25,33,210),4.5f);
+            ring(right,up,brush.radius,IM_COL32(92,225,249,255),2.f);
+            if(brush.hardness<1)
+                ring(right,up,brush.radius*brush.hardness,IM_COL32(222,255,255,204),1.25f);
+            draw->AddCircleFilled(project(p),3,IM_COL32_WHITE);
+            draw->PopClipRect();
+            return;
+        }
         for(float radius:{brush.radius,brush.radius*brush.hardness}) {
             if(radius<=0) continue;
             const int count=brush.square?4:64;
@@ -839,7 +871,7 @@ struct TerrainPanel::Impl {
         if(viewport.isFieldMode()) {
             TerrainHit hit{};
             TerrainDab shape;
-            if(fields.preview(hit,shape)) footprint(hit,shape,true,camera,viewport);
+            if(fields.preview(hit,shape)) footprint(hit,shape,true,camera,viewport,fields.spherePreview(),true);
         }
 #endif
         if(!current || scene.fileBusy() || !viewport.isSculptMode() || viewport.isFieldMode()) {

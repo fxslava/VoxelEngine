@@ -149,11 +149,20 @@ void FieldPanel::properties(EditorScene& scene,const Desc& active) {
     ImGui::EndPopup();
 }
 
-void FieldPanel::brushControls(const Desc& d) {
+void FieldPanel::brushControls(const Desc& d,const EditorCamera& camera) {
     auto& view=overlay();
     ImGui::PushItemWidth(-84);
-    if(combo("Target",brush.mode,"Surface\0Free volume\0Cross-section\0"))
+    if(combo("Target",brush.mode,"Surface\0Free volume\0Cross-section\0")) {
         view.section=brush.mode==Mode::Section;
+        if(view.section) {
+            view.isolate=false;
+            SectionGizmo::recenter(camera,!explicitAxis);
+        }
+    }
+    if(brush.mode!=Mode::Surface) {
+        ImGui::Checkbox("Show 3D brush extent",&sphere);
+        ImGui::SetItemTooltip("Draw the full spherical brush, including both sides of the section.");
+    }
     if(brush.mode==Mode::Volume) {
         ImGui::DragFloat("Ray depth",&depth,.05f,.01f,100000.f,"%.2f m",clampInput);
         ImGui::SetItemTooltip("Distance from the camera along each ray, even inside solid rock.");
@@ -181,7 +190,65 @@ void FieldPanel::brushControls(const Desc& d) {
     ImGui::PopItemWidth();
 }
 
-void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport) {
+void FieldPanel::sectionControls(const Desc& d,const EditorCamera& camera) {
+    auto& view=overlay();
+    if(ImGui::Checkbox("Cross-section",&view.section)) {
+        if(view.section) {
+            view.isolate=false;
+            SectionGizmo::recenter(camera,!explicitAxis);
+        }
+        brush.mode=view.section ? Mode::Section : Mode::Surface;
+    }
+    ImGui::SetItemTooltip("Place a section in front of the camera. Drag its cyan handle in the viewport.");
+    if(!view.section) {
+        if(brush.mode==Mode::Section) brush.mode=Mode::Surface;
+        return;
+    }
+    brush.mode=Mode::Section;
+    ImGui::PushItemWidth(-80);
+    int axis=view.axis;
+    if(ImGui::Combo("Axis",&axis,"X\0Y\0Z\0")) {
+        explicitAxis=true;
+        view.axis=axis;
+        SectionGizmo::recenter(camera,false);
+    }
+    ImGui::DragFloat("Offset",&view.plane,d.pitch()*.25f,0,0,"%.3f m");
+    ImGui::SetItemTooltip("World coordinate. Drag to move the plane or Ctrl-click to enter a value.");
+    if(ImGui::SmallButton("- Cell")) view.plane-=d.pitch();
+    ImGui::SameLine();
+    if(ImGui::SmallButton("+ Cell")) view.plane+=d.pitch();
+    if(d.id) {
+        ImGui::SameLine();
+        if(ImGui::SmallButton("Through field")) {
+            auto entries=library().directory(d.id);
+            if(entries.empty()) view.plane=d.origin[axis];
+            else {
+                auto coord=[axis](Key k){return axis==0 ? k.x : axis==1 ? k.y : k.z;};
+                auto bounds=std::minmax_element(entries.begin(),entries.end(),
+                    [&](const auto& a,const auto& b){return coord(a.key)<coord(b.key);});
+                view.plane=d.origin[axis]+(float(coord(bounds.first->key))+float(coord(bounds.second->key))+1)*2*d.pitch();
+            }
+        }
+    }
+    if(ImGui::Button("Recenter to camera")) SectionGizmo::recenter(camera,false);
+    ImGui::SetItemTooltip("Move the selected axis plane to the camera focus and retain the far side.");
+    if(d.id) {
+        ImGui::SameLine();
+        ImGui::Checkbox("Field only",&view.fieldOnly);
+        ImGui::SetItemTooltip("Inspect the raw field, including air and cavities. Disables terrain clipping.");
+    } else view.fieldOnly=false;
+    ImGui::BeginDisabled(view.fieldOnly);
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("Keep %c","XYZ"[axis]);
+    ImGui::SameLine();
+    if(ImGui::RadioButton("Positive",view.keepPositive)) view.keepPositive=true;
+    ImGui::SameLine();
+    if(ImGui::RadioButton("Negative",!view.keepPositive)) view.keepPositive=false;
+    ImGui::EndDisabled();
+    ImGui::PopItemWidth();
+}
+
+void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const EditorCamera& camera) {
     auto& data=library();
     auto& view=overlay();
     auto rows=data.list();
@@ -262,6 +329,7 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport) {
         ImGui::EndChild();
     }
     const auto d=data.get(view.selected);
+    if(!d.id) sectionControls(d,camera);
     if(d.id) {
         const auto stats=data.stats(d.id);
         const auto gpu=residency(d.id);
@@ -272,33 +340,8 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport) {
         ImGui::SliderFloat("Opacity",&view.opacity,0,1,"%.2f",clampInput);
         ImGui::Checkbox("Isolate",&view.isolate);
         ImGui::SameLine();
-        if(ImGui::Checkbox("Cross-section",&view.section))
-            brush.mode=view.section ? Mode::Section : Mode::Surface;
-        if(view.section) {
-            brush.mode=Mode::Section;
-            int axis=view.axis;
-            if(ImGui::Combo("Axis",&axis,"X\0Y\0Z\0")) {
-                view.axis=axis;
-                if(cursor) view.plane=point(cursor->point)[axis];
-            }
-            ImGui::DragFloat("Offset",&view.plane,d.pitch()*.25f,0,0,"%.3f m");
-            ImGui::SetItemTooltip("World coordinate. Drag to move the plane or Ctrl-click to enter a value.");
-            if(ImGui::SmallButton("- Cell")) view.plane-=d.pitch();
-            ImGui::SameLine();
-            if(ImGui::SmallButton("+ Cell")) view.plane+=d.pitch();
-            ImGui::SameLine();
-            if(ImGui::SmallButton("Through field")) {
-                auto entries=data.directory(d.id);
-                if(entries.empty()) view.plane=d.origin[axis];
-                else {
-                    auto coord=[axis](Key k){return axis==0 ? k.x : axis==1 ? k.y : k.z;};
-                    auto bounds=std::minmax_element(entries.begin(),entries.end(),
-                        [&](const auto& a,const auto& b){return coord(a.key)<coord(b.key);});
-                    view.plane=d.origin[axis]+(float(coord(bounds.first->key))+float(coord(bounds.second->key))+1)*2*d.pitch();
-                }
-            }
-        } else if(brush.mode==Mode::Section) brush.mode=Mode::Surface;
         ImGui::PopItemWidth();
+        sectionControls(d,camera);
         ImGui::Separator();
         const bool armed=viewport.isFieldMode() && !placing;
         if(armed) ImGui::PushStyleColor(ImGuiCol_Button,IM_COL32(19,113,112,255));
@@ -315,7 +358,7 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport) {
         ImGui::SameLine();
         if(ImGui::Button("Redo")) history(scene,true);
         ImGui::BeginDisabled(d.locked || !d.visible);
-        brushControls(d);
+        brushControls(d,camera);
         ImGui::EndDisabled();
         ImGui::SeparatorText("Residency");
         ImGui::Text("GPU  %u / %u pages    %u pending",gpu.resident,d.gpuPages,gpu.pending);
@@ -361,7 +404,7 @@ bool FieldPanel::preview(Hit& hit,TerrainDab& shape) const {
     if(!cursor) return false;
     hit=*cursor;
     shape.radius=brush.radius;
-    shape.hardness=1-brush.falloff;
+    shape.hardness=brush.op==Op::Fill ? 1.f : 1-brush.falloff;
     return true;
 }
 
@@ -423,6 +466,12 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
     const bool aim=v.hovered && v.isVisible() && !v.gizmoActive && !io.WantTextInput &&
         !io.MouseDown[1] && !io.MouseDown[2] &&
         camera.screenPointToRay((io.MousePos.x-o.x)*2/s.x-1,1-(io.MousePos.y-o.y)*2/s.y,eye,dir);
+    // screenPointToRay returns a near-to-far segment. Depth and the
+    // terrain ray marcher both use metres along a unit direction.
+    if(aim) {
+        DirectX::XMStoreFloat3(&dir,DirectX::XMVector3Normalize(DirectX::XMLoadFloat3(&dir)));
+        eye=camera.getPosition();
+    }
     const Ray ray{{eye.x,eye.y,eye.z},{dir.x,dir.y,dir.z},camera.getFarPlane()};
     const bool surface=placing || brush.mode==Mode::Surface;
     const auto current=editsOf(scene.registry());
@@ -545,8 +594,8 @@ void FieldPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& vie
         if(ImGui::Begin("Voxel Masks",&viewport.showFields)) {
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{5,3});
             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{5,5});
-            ImGui::BeginDisabled(blocked || busy());
-            controls(scene,viewport);
+            ImGui::BeginDisabled(blocked || busy() || viewport.sectionGizmo.dragging());
+            controls(scene,viewport,camera);
             ImGui::EndDisabled();
             ImGui::PopStyleVar(2);
         }
@@ -556,6 +605,7 @@ void FieldPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& vie
     if(opened && !viewport.showFields) {
         if(viewport.isFieldMode()) viewport.setFieldMode(false);
         overlay().display=Display::Off;
+        overlay().section=false;
     }
     opened=viewport.showFields;
     if(!viewport.isFieldMode() || blocked) {

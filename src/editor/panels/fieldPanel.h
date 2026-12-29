@@ -14,6 +14,7 @@ public:
               const TerrainPanel::Factory&, bool terrainBusy);
     void shutdown();
     bool busy() const;
+    bool spherePreview() const { return sphere && brush.mode!=core::fields::Mode::Surface && !placing; }
     bool preview(compute::svo::TerrainHit&, compute::svo::TerrainDab&) const;
 private:
     using Point = core::fields::Point;
@@ -21,9 +22,10 @@ private:
     using Hit = compute::svo::TerrainHit;
     struct Ray { Point origin,direction; float range; };
     struct Pick { compute::svo::TerrainRay state; Hit hit; };
-    void controls(EditorScene&,ViewportPanel&);
+    void controls(EditorScene&,ViewportPanel&,const EditorCamera&);
+    void sectionControls(const Desc&,const EditorCamera&);
     void properties(EditorScene&, const Desc&);
-    void brushControls(const Desc&);
+    void brushControls(const Desc&,const EditorCamera&);
     void send(EditorScene&,const Hit&);
     void cancel();
     void gestures(EditorScene&, EditorCamera&, ViewportPanel&, EditorShortcuts&, const TerrainPanel::Factory&);
@@ -35,7 +37,7 @@ private:
     Desc draft;
     core::fields::Brush brush;
     std::string message;
-    bool confirmLoss=false;
+    bool confirmLoss=false, sphere=false, explicitAxis=false;
     float depth=6;
     std::optional<Hit> cursor, previous;
     std::optional<Ray> queued,hover;

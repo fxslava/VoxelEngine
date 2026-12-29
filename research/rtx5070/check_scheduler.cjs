@@ -52,7 +52,9 @@ for(const image of images)for(const mode of ['view','heat']){
   controls.swap.onclick()
   assert.equal(controls.imgB.file,image[mode])
   controls.compare.onclick()
+  assert.equal(controls.leftShader.value,'P7a')
+  assert.equal(controls.rightShader.value,'P14b')
+  assert.equal(controls.left.value,controls.right.value)
   controls.swipe.oninput()
 }
 console.log(stats.length,'windows,',api.data.distance.length,'distance records and',images.length*2,'captures checked.')
-

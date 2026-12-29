@@ -50,9 +50,9 @@ uint geoPack(float4 v) {
 [numthreads(64,1,1)]
 void Bake(uint3 group:SV_GroupID,uint threadID:SV_GroupIndex) {
     // Morton order puts each consecutive eight threads in a 2x2x2 cube,
-    // and sixteen in a 4x2x2 slab. Keep the atlas and height indices XYZ.
-    uint x=(threadID&1)|((threadID>>2)&2);
-    uint y=((threadID>>1)&1)|((threadID>>3)&2);
+    // and sixteen in a 2x4x2 slab. Keep the atlas and height indices XYZ.
+    uint y=(threadID&1)|((threadID>>2)&2);
+    uint x=((threadID>>1)&1)|((threadID>>3)&2);
     uint z=((threadID>>2)&1)|((threadID>>4)&2);
     uint lane=x+4*y+16*z;
     uint start=group.x*112;

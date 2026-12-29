@@ -28,7 +28,7 @@ def fly(start, eye, through):
             point = [a+(b-a)*t for a,b in zip(eye, through)]
         else:
             point = [a+(b-a)*(2-t) for a,b in zip(eye, through)]
-            point[0] += 14*(1-abs(t-1.5)*2)
+            point[0] += 22*(1-abs(t-1.5)*2)
         path.append(dict(op='teleport', atFrame=start+i+int(i>8), eye=point))
         if i == 8:
             path.append(shot(start+9, 'within isolation'))
@@ -93,8 +93,29 @@ def audit(folder):
         r'\[IsolationScript\] frame (\d+) (\{.*\})',log)]
     if [a for _,a in recorded] != [a for a in actions if a['op']=='isolation']:
         errors.append('box command sequence')
-    if log.count('teleport ok=true') != sum(a['op']=='teleport' for a in actions):
-        errors.append('camera path incomplete')
+    path = [(int(f), [float(x) for x in xyz.split()]) for f,xyz in re.findall(
+        r'teleport ok=true frame (\d+) eye ([\d.eE+ -]+)',log)]
+    expected = [a['eye'] for a in actions if a['op']=='teleport']
+    if (len(path)!=len(expected) or any(len(p)!=3 or any(abs(x-y)>.001 for x,y in zip(p,q))
+                                      for (_,p),q in zip(path,expected))):
+        errors.append('camera path mismatch')
+    # Check that the input camera really crosses both Z faces in order,
+    # including at least one sample within all six retained half-spaces.
+    def position(f,p):
+        row = series.get(f)
+        if not row or int(row['box_sign'])!=1 or len(p)!=3:
+            return 'missing'
+        if p[2]<float(row['lo_z']):
+            return 'before'
+        if p[2]>float(row['hi_z']):
+            return 'beyond'
+        inside = all(float(row['lo_'+axis])<=v<=float(row['hi_'+axis]) for axis,v in zip('xy',p))
+        return 'inside' if inside else 'beside'
+
+    track = [position(f,p) for f,p in path]
+    result['camera_path'] = track
+    if not re.search('before.*inside.*beyond.*beside.*before',' '.join(track)) or 'missing' in track:
+        errors.append('camera did not cross and return around the box')
     for f,a in recorded:
         expected = 0 if not a.get('enabled',True) else -1 if a.get('inverted') else 1
         row = series.get(f)
@@ -175,4 +196,3 @@ def main():
 
 if __name__=='__main__':
     main()
-

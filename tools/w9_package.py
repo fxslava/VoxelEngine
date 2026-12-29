@@ -46,12 +46,19 @@ def package(runtime, migration, stage):
             sources[key]=inputs[key]
             mask=Path(key).with_name(entry['dataset']).as_posix()
             sources[mask]=inputs[mask]
+            if 'colormap' in entry:
+                field=Path(key).with_name(entry['colormap']).as_posix()
+                sources[field]=inputs[field]
             for sidecar in entry['sidecars']:
                 if sidecar.startswith('assets/scenes/'):
                     sources[sidecar]=inputs[sidecar]
         # L3 has a separate launch descriptor sharing the existing immutable
         # geometry through the same logical scene name in a private asset map.
         sources['assets/scenes/Mountain.L3.vvm']=migration/'assets/scenes/Mountain.L3.vvm'
+        if 'colormap' in report:
+            color='assets/scenes/Mountain.Color.L3.vvc'
+            check(sha(migration/color)==report['datasets']['Mountain.Color.L3']['sha256'],color)
+            sources[color]=migration/color
         hashes={}
         with zipfile.ZipFile(stage/(name+'.zip'),'x',allowZip64=True) as archive:
             for key,source in sorted(sources.items()):
@@ -72,6 +79,8 @@ def package(runtime, migration, stage):
                 if level==3:
                     doc=read(sources[target])
                     doc['voxelMasks']['file']='Mountain.L3.vvm'
+                    if 'voxelColormap' in doc:
+                        doc['voxelColormap']['file']='Mountain.Color.L3.vvc'
                     target=f'assets/scenes/{scene}L3.scene'
                     embed(target,json.dumps(doc,indent=2))
                     lines+=['set "ISOLITH_ASSET_MAP=%CD%\\L3.tsv"']

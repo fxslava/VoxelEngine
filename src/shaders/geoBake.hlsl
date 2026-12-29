@@ -48,7 +48,9 @@ uint geoPack(float4 v) {
     return b.x|(b.y<<8)|(b.z<<16)|(b.w<<24);
 }
 [numthreads(64,1,1)]
-void Bake(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
+void Bake(uint3 group:SV_GroupID,uint tid:SV_GroupIndex) {
+    // Pack a 4x2x2 wave in consecutive eight-sample rows.
+    uint lane=(tid&39u)|((tid&8u)<<1)|((tid&16u)>>1);
     uint start=group.x*112;
     int4 k=asint(RawBuffers[vbIdx].Load4(start));
     uint2 meta=RawBuffers[vbIdx].Load2(start+16);

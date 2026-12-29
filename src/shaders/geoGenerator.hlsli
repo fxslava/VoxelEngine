@@ -158,23 +158,13 @@ struct GeoObject {
 // bands. The endpoints retain the Wave 12 presets. A contact between
 // talus and intact rock has extra exposed faces, without moving the sites.
 struct GeoControls {
-    float loose, rounding, sand, deposit;
-    float warp, bedding, foliation, infill;
+    float warp;
     float fractureDepth, fractureChance, overlap;
 };
-GeoControls geoControls(float4 w,float4 params) {
+GeoControls geoControls(float talus,float loose,float granite,float warp) {
     GeoControls c;
-    float granite=geoGranite()?w.x:0.;
-    float sandstone=w.x-granite;
-    c.sand=w.z;
-    c.rounding=w.z+w.w;
-    c.loose=w.y+c.rounding;
-    c.deposit=saturate(sandstone+c.loose);
-    c.warp=clamp(params.y,0.,1.5);
-    c.bedding=sandstone*max(0.,params.z);
-    c.foliation=granite*max(0.,params.z);
-    c.infill=max(0.,params.w);
-    float contact=4.*w.y*saturate(1.-c.loose);
+    c.warp=clamp(warp,0.,1.5);
+    float contact=4.*talus*saturate(1.-loose);
     c.fractureDepth=1.+2.*granite+contact;
     c.fractureChance=lerp(.76,1.,contact);
     c.overlap=1.55*(1.32-1.)*(1.-.5*contact);
@@ -211,13 +201,15 @@ GeoObject geoLayer(float3 world,uint seed,uint octaves,GeoControls controls) {
     pair.a.score=pair.b.score=pair.third=1.e5;
     geoBlocks(pair,q,seed,false);
     geoBlocks(pair,q,seed^0x9fe5a9c7u,true);
+    // Consume q and all three scores before entering either wave chain.
+    float fissure=geoFissure(pair,q,seed,controls.fractureChance);
+    float gap=pair.b.score-pair.a.score;
+    float overlap=saturate(1.-gap/controls.overlap);
     GeoObject rock;
     rock.h=geoBlockHeight(pair.a,warp,octaves);
     rock.key=pair.a.key;
     rock.anchor=world+(pair.a.d+warp)*(128./10.);
     rock.component=0;
-    float gap=pair.b.score-pair.a.score;
-    float overlap=saturate(1.-gap/controls.overlap);
 #ifndef GEO_UNPRUNED
     [branch] if(overlap>0.)
 #endif
@@ -226,7 +218,7 @@ GeoObject geoLayer(float3 world,uint seed,uint octaves,GeoControls controls) {
         float bWeight=overlap*exp2(clamp((bh-rock.h)/.012,-48.,48.));
         rock.h=lerp(rock.h,bh,bWeight/(1.+bWeight));
     }
-    rock.h-=controls.fractureDepth*.0045*geoFissure(pair,q,seed,controls.fractureChance);
+    rock.h-=controls.fractureDepth*.0045*fissure;
     return rock;
 }
 // STRATA 2. Dip on the horizontal reference plane, with genuine vertical
@@ -502,9 +494,10 @@ float4 geoFoliation(float3 p,float h,uint key,uint seed,uint mode) {
 GeoSample geoGenerate(float3 world,float4 weights,uint seed,uint octaves,float4 params) {
     float4 w=max(0.,weights);
     w/=max(1.,dot(w,1.));
-    GeoControls controls=geoControls(w,params);
-    float bedding=controls.bedding;
-    float3 p=world/128.;
+    float granite=geoGranite()?w.x:0.;
+    float rounding=w.z+w.w;
+    float loose=w.y+rounding;
+    GeoControls controls=geoControls(w.y,loose,granite,params.y);
     octaves=clamp(octaves,1u,20u);
     GeoObject a=geoLayer(world,seed,octaves,controls);
     GeoObject b=geoLayer(world,seed^0x7552649du,octaves,controls);
@@ -513,6 +506,9 @@ GeoSample geoGenerate(float3 world,float4 weights,uint seed,uint octaves,float4 
     if(b.h>rock.h) rock=b;
     float t=saturate(1.-abs(a.h-b.h)/.006);
     rock.h+=.001*t*t*t;
+    float3 p=world/128.;
+    float sandstone=w.x-granite;
+    float bedding=sandstone*max(0.,params.z);
     float weak=0.;
     if(bedding>0.) {
         float2 beds=geoBedding(p,rock.h,seed);
@@ -526,9 +522,8 @@ GeoSample geoGenerate(float3 world,float4 weights,uint seed,uint octaves,float4 
 #else
     const uint mode=0;
 #endif
-    float strength=controls.foliation;
+    float strength=granite*max(0.,params.z);
 #ifdef GEO_TEST_BANDS
-    float granite=geoGranite()?w.x:0.;
     // Rejected pattern retained exclusively in the isolated comparison PSO.
     if(granite>0. && mode==5) {
         GeoObject crystal=geoGrain(p,seed^0x35781afbu,382.);
@@ -553,16 +548,17 @@ GeoSample geoGenerate(float3 world,float4 weights,uint seed,uint octaves,float4 
         rock.h-=bands.y;
     }
     GeoObject winner=rock;
-    if(controls.deposit>0.) {
+    float deposit=saturate(sandstone+loose);
+    if(deposit>0.) {
         // Previously a partial loose weight L lifted the rock by
         // .17*(1-L-L*L), suppressing most mixed scree and sand. Interpolate
         // erosion directly. Fade the winning relief from the intact rock
         // as support tends to zero, retaining discrete material identities.
         GeoObject eroded=rock;
-        eroded.h-=.17*controls.loose;
-        winner=geoDeposit(p,eroded,controls.loose,controls.rounding,controls.sand,
-                          controls.infill,controls.warp,seed+37);
-        winner.h=lerp(rock.h,winner.h,controls.deposit)+.017*controls.loose;
+        eroded.h-=.17*loose;
+        winner=geoDeposit(p,eroded,loose,rounding,w.z,
+                          max(0.,params.w),controls.warp,seed+37);
+        winner.h=lerp(rock.h,winner.h,deposit)+.017*loose;
     }
     GeoSample result;
     result.cellID=winner.key;

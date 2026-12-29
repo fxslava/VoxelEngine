@@ -135,7 +135,7 @@ def main():
         analyze(args.base,args.root,case,stats,distance,raw,bands,receipts)
     assert len({r['exe'] for r in receipts})==1
     assert len({r['hashes']['actions.json'] for r in receipts})==2
-    assert len(stats)==66 and len(distance)==396
+    assert len(stats)==42 and len(distance)==252
     for name,rows in [('stats.csv',stats),('distance.csv',distance),('frames.csv.gz',raw),('bands.csv.gz',bands)]:
         tabular(OUT/name,rows)
     (OUT/'receipts.json.gz').write_bytes(gzip.compress(json.dumps(receipts).encode(),mtime=0))

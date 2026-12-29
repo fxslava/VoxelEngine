@@ -26,9 +26,9 @@ trace.open(p);
             telemetry.open(std::string(p)+".keys",std::ios::binary);
             if(!telemetry) throw std::runtime_error("Cannot open streaming probe");
 '@
-Add-Probe 'const bool current=readDemand(f,light);' @'
+Add-Probe 'const bool current=gpuDriven?(finish(f),false):readDemand(f,light);' @'
 const auto probeStart=Clock::now();
-        const bool current=readDemand(f,light);
+        const bool current=gpuDriven?(finish(f),false):readDemand(f,light);
         probeRead=microsSince(probeStart);
         probeDemand=U(demand.size());
 '@

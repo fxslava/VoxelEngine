@@ -28,6 +28,11 @@ def deploy(runtime,base,name,exe,source=SOURCE):
     return runtime
 
 
+def adaptive(base):
+    for name in ['P7a','P14b']:
+        deploy(base/'interactive'/('Adaptive-'+name),base,name,SOURCE/'EditorDx12.exe')
+
+
 def interactive(base):
     for name in ['P7a','P14b']:
         folder=deploy(base/'interactive'/name,base,name,base/'frozen-runtime/EditorDx12.exe',base/'frozen-runtime')
@@ -38,4 +43,6 @@ def interactive(base):
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root',type=Path)
-    interactive(parser.parse_args().root.resolve())
+    parser.add_argument('--adaptive', action='store_true')
+    args=parser.parse_args()
+    (adaptive if args.adaptive else interactive)(args.root.resolve())

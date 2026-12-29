@@ -4,7 +4,7 @@
 static constexpr U gpuHeaderBytes=144;
 static constexpr U gpuTableBytes=16+1048576u*16;
 static constexpr U gpuStateBytes=128u<<20;
-U gpuTraceBytes(const Record& r) const { return gpuHeaderBytes+r.readBytes-words*4; }
+U gpuTraceBytes(const Record& r) const { return gpuHeaderBytes+r.readBytes-words*4+(r.decision.targetUs?36u:0u); }
 
 #ifdef VOXEL_DX12_ONLY
 const bool gpuDriven=core::graphicsOption("ISOLITH_GEO_GPU",0,0,1)!=0;
@@ -93,6 +93,10 @@ void executeStream(List* cmd,Ring& target,U listUav,bool reset) {
     auto invoke=[&](U offset) {
         cmd->ExecuteIndirect(stream.signature.Get(),1,stream.args.getNative(),offset,nullptr,0);
     };
+    const bool timing=target.row.decision.targetUs!=0;
+    auto stamp=[&](U i) {
+        if(timing) cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,target.row.queryIndex+i);
+    };
     uploadFields(target);
     barrier(cmd,table.getNative(),psRead,write);
     {
@@ -118,7 +122,9 @@ void executeStream(List* cmd,Ring& target,U listUav,bool reset) {
         rhi::GraphicsDetail time(cmd,"Material decode");
         bindArgs(stream.jobRead.index,target.fieldView.index,poolWrite.index,heightWrite.index);
         cmd->SetPipelineState(bake);
+        stamp(0);
         invoke(0);
+        stamp(1);
     }
     barrier(cmd,heights.getNative(),write,psRead);
     barrier(cmd,stream.args.getNative(),indirect,write);
@@ -134,6 +140,7 @@ void executeStream(List* cmd,Ring& target,U listUav,bool reset) {
         rhi::GraphicsDetail time(cmd,"Geology gradients and AO");
         bindArgs(stream.jobRead.index,stream.state.index,stream.repairWrite.index,stream.argWrite.index);
         if(stream.audit) run(stream.audit,(atlas.decoded.capacity()+255)/256);
+        stamp(2);
         run(stream.repair,target.row.budget);
         run(stream.detailArgs,1);
         barrier(cmd,stream.args.getNative(),write,indirect);
@@ -142,6 +149,14 @@ void executeStream(List* cmd,Ring& target,U listUav,bool reset) {
         for(U offset=0,i=0;offset<atlas.decoded.capacity();offset+=65535,++i) {
             bindArgs(stream.repairRead.index,0,poolWrite.index,offset);
             invoke(16*i);
+        }
+        stamp(3);
+        if(timing) {
+            auto* retired=target.time.getNative();
+            cmd->ResolveQueryData(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,target.row.queryIndex,4,retired,0);
+            barrier(cmd,stream.plan.getNative(),write,copySrc);
+            cmd->CopyBufferRegion(retired,32,stream.plan.getNative(),0,4);
+            barrier(cmd,stream.plan.getNative(),copySrc,write);
         }
         barrier(cmd,pool.getNative(),write,psRead);
         barrier(cmd,stream.args.getNative(),indirect,write);

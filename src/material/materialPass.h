@@ -1,6 +1,7 @@
 #pragma once
 #include "rhi/device/gpuTimestampProfiler.h"
 #include "material/atlas.h"
+#include "material/streamPolicy.h"
 #include "material/pageIndex.h"
 #ifdef VOXEL_DX12_ONLY
 #include "dxcompute/sectionClip.h"
@@ -37,7 +38,12 @@ class MaterialPass {
     const U words=capacity*(wide?2u:1u);
     const U scheduler=core::graphicsOption("ISOLITH_GEO_SCHEDULER",0,0,2);
     const bool distanceTrace=core::graphicsOption("ISOLITH_GEO_DISTANCE",0,0,1)!=0;
-    const U bandWords=distanceTrace?32u*6*12:0;
+    const bool strategies=core::graphicsOption("ISOLITH_GEO_GPU",0,0,1)!=0 &&
+        (std::getenv("ISOLITH_GEO_STRATEGY") || std::getenv("ISOLITH_GEO_BUDGET_US") ||
+         std::getenv("ISOLITH_GEO_POLICY_FILE"));
+    const U bandWords=distanceTrace?32u*6*(strategies?16:12):0;
+    wave6::streaming::Controller controller;
+    std::ofstream motionBands,policyLog;
     U feedbackBytes=(words+5+bandWords)*4;
     U heatBytes=0;
     std::unordered_set<U> heatFrames;
@@ -73,6 +79,9 @@ class MaterialPass {
         U exact=0,exactHits=0,roots=0,unfunded=0,evicted=0,invalidated=0,refreshed=0;
         U completeChains=0,readyChains=0,readBytes=0;
         uint64_t chainUs=0;
+        wave6::streaming::Decision decision;
+        U queryIndex=0;
+        float detailUs=0;
     };
     struct Ring {
         Buffer feedback, staging, jobs, table, time, chunkStarts;
@@ -174,7 +183,7 @@ class MaterialPass {
                 Plane==0 ? "surface" : Plane==1 ? "solid" : "decoded",
                 event,k.lod,k.x,k.y,k.z,slot,generation);
     }
-    #include "material/geoStream.inl"
+#include "material/geoStream.inl"
     const bool chainTrace=core::graphicsOption("ISOLITH_GEO_CHAINS",0,0,1)!=0;
     void initialize(){
         if (compute::svo::wave41Tracing())
@@ -184,6 +193,10 @@ class MaterialPass {
         std::vector<rhi::ShaderMacro> feedbackDefines={{L"W6_KEY_COUNT",std::to_wstring(capacity)}};
         if(traceTerrainOwners()) feedbackDefines.push_back({L"ISOLITH_GEO_OWNERS",L"1"});
         if(traceTerrainDepth()) feedbackDefines.push_back({L"ISOLITH_GEO_DEPTH",L"1"});
+        if(strategies) {
+            controller.initialize();
+            feedbackDefines.push_back({L"W6_MOTION",L"1"});
+        }
         if(distanceTrace) feedbackDefines.push_back({L"ISOLITH_GEO_DISTANCE",L"1"});
         if(wide) feedbackDefines.push_back({L"W6_WIDE_KEYS",L"1"});
         if(distanceTrace || core::graphicsOption("ISOLITH_MATERIAL_COVERAGE",0,0,1))
@@ -216,7 +229,7 @@ class MaterialPass {
         U count=device->getSettings().frameCount;
 #ifdef VOXEL_DX12_ONLY
         decode=manager->getComputePSO("W6Decode",{core::getAssetFullPath(L"shaders/w6Material.hlsl"),L"Decode",L"cs_6_2",{}});
-        D3D12_QUERY_HEAP_DESC q{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,2*count,0};
+        D3D12_QUERY_HEAP_DESC q{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,(strategies?4u:2u)*count,0};
         core::throwIfFailed(device->getNativeDevice()->CreateQueryHeap(&q,IID_PPV_ARGS(&queries)),__FILE__,__LINE__);
         device->getMainQueue()->getNativeQueue()->GetTimestampFrequency(&frequency);
 #endif
@@ -228,6 +241,7 @@ class MaterialPass {
                 allocate("Material f.feedback",f.feedback,feedbackBytes+heatBytes,readback,copyDst);
 
 #ifdef VOXEL_DX12_ONLY
+            if(strategies) allocate("Retired generation cost",f.time,40,readback,copyDst);
             if(!gpuDriven) {
             allocate("Material f.jobs",f.jobs,batchSize*sizeof(wave6::Job),upload,D3D12_RESOURCE_STATE_GENERIC_READ);
             f.jobView=raw(f.jobs);
@@ -240,6 +254,16 @@ class MaterialPass {
         }
         if(auto p=std::getenv("ISOLITH_MATERIAL_TRACE")){
             trace.open(p);
+            if(strategies) {
+                policyLog.open(std::string(p)+".policy.csv");
+                if(!policyLog) throw std::runtime_error("Cannot log adaptive policy");
+                policyLog<<"frame,policy,budget_us,capacity,pages,bake_us,detail_us,estimate_us,linear_mps,angular_rps,pixels_per_s,bias\n";
+                if(distanceTrace) {
+                    motionBands.open(std::string(p)+".motion.csv");
+                    if(!motionBands) throw std::runtime_error("Cannot log target footprint");
+                    motionBands<<"frame,band,target_q8,covered_target_q8,target_deficit_q8,resolved_at_least_target\n";
+                }
+            }
             if(distanceTrace) {
                 heatPrefix=p;
                 bands.open(heatPrefix+".bands.csv");
@@ -309,6 +333,16 @@ class MaterialPass {
                     else values[k]+=block[k];
                 }
             }
+            if(strategies) {
+                uint64_t extra[4]{};
+                for(U stripe=0;stripe<32;++stripe) {
+                    const U* block=src+32*6*12+4*(stripe*6+band);
+                    for(U k=0;k<4;++k)extra[k]+=block[k];
+                }
+                motionBands<<r.frame<<','<<band;
+                for(auto v:extra)motionBands<<','<<v;
+                motionBands<<'\n';
+            }
             bands<<r.frame<<','<<band;
             for(auto value:values) bands<<','<<value;
             bands<<','<<r.completeChains<<','<<r.readyChains<<','<<r.chainUs<<'\n';
@@ -331,7 +365,24 @@ class MaterialPass {
         auto& r=f.row;
         if(!r.frame)return;
 #ifdef VOXEL_DX12_ONLY
-        if(r.generated){
+        if(strategies && r.decision.targetUs) {
+            // The editor already retired this graphics frame before ring reuse.
+            // These are only historical observations. No wait or query polling.
+            const auto* ticks=static_cast<const uint64_t*>(f.time.mapForRead(36));
+            if(!ticks) throw std::runtime_error("Retired generation costs unavailable");
+            const auto count=static_cast<const U*>(static_cast<const void*>(ticks+4))[0];
+            r.micros=float(double(ticks[1]-ticks[0])*1.e6/frequency);
+            r.detailUs=float(double(ticks[3]-ticks[2])*1.e6/frequency);
+            f.time.unmapAfterRead();
+            if(count>r.budget) throw std::runtime_error("Generation count exceeded grant");
+            controller.retire(count,r.micros+r.detailUs,r.budget,r.decision.targetUs);
+            if(policyLog.is_open()) {
+                const auto& d=r.decision;
+                policyLog<<r.frame<<','<<U(d.policy)<<','<<d.targetUs<<','<<d.capacity<<','<<count
+                         <<','<<r.micros<<','<<r.detailUs<<','<<d.estimate<<','<<d.motion.linear
+                         <<','<<d.motion.angular<<','<<d.motion.pixels<<','<<d.bias<<'\n';
+            }
+        } else if(!gpuDriven && r.generated){
             auto ticks=static_cast<const uint64_t*>(f.time.mapForRead(16));
             if(ticks){
                 r.micros=float(double(ticks[1]-ticks[0])*1.e6/frequency);
@@ -808,6 +859,8 @@ public:
                 !core::virtualPages::cut(f.camera.x-eye.x,f.camera.y-eye.y,f.camera.z-eye.z,s.step*.25f);
         }
 #endif
+        wave6::streaming::Decision decision;
+        uint64_t controllerUs=0;
         U budget=batchSize;
 #ifdef VOXEL_DX12_ONLY
         if(s.geology) {
@@ -816,10 +869,22 @@ public:
             const bool moving=frame>1 && !reset &&
                 (core::virtualPages::cut(eye.x-previousEye.x,eye.y-previousEye.y,eye.z-previousEye.z,.0001f) ||
                  core::virtualPages::cut(axis.x-previousAxis.x,axis.y-previousAxis.y,axis.z-previousAxis.z,.00001f));
+            if(strategies) {
+                const auto start=Clock::now();
+                auto length=[](const auto& a,const auto& b) {
+                    float x=a.x-b.x,y=a.y-b.y,z=a.z-b.z;
+                    return std::sqrt(x*x+y*y+z*z);
+                };
+                float angle=2.f*std::asin(std::min(1.f,.5f*length(axis,previousAxis)));
+                float focal=.5f*ctx.renderHeight*std::abs(DirectX::XMVectorGetY(ctx.projMatrix.r[1]));
+                decision=controller.decide(frame,dispatchPages,length(eye,previousEye),angle,focal,reset);
+                controllerUs=microsSince(start);
+            }
             previousEye=eye;
             previousAxis=axis;
             budget=s.geoBatch?U(s.geoBatch):atlas.decoded.capacity();
             if(moving && movingBudget) budget=std::min(budget,movingBudget);
+            if(strategies && decision.targetUs) budget=decision.capacity;
             camera.frame=frame;
             camera.feedbackFrame=current && (retain || trace.is_open())?feedbackFrame:0;
             camera.continuous=current && !moving && !reset && !changed && f.geometry==s.geometry && camera.remember &&
@@ -843,7 +908,10 @@ public:
         if(heatBytes && heatFrames.count(frame)) f.row.traffic+=heatBytes;
         f.row.readBytes=f.row.traffic;
         if(gpuDriven) f.row.traffic=trace.is_open()?gpuTraceBytes(f.row):0;
-        f.row.planUs=gpuDriven?0:planUs;
+        f.row.planUs=gpuDriven?controllerUs:planUs;
+        f.row.decision=decision;
+        f.row.queryIndex=slot*4;
+        if(decision.targetUs) f.row.traffic+=36;
         f.row.budget=budget;
         f.row.admitted=atlas.admitted;
         f.row.feedbackFrames=current?frame-feedbackFrame:0;
@@ -891,6 +959,7 @@ public:
             DirectX::XMStoreFloat4(&light.cine[1],DirectX::XMVectorScale(viewInverse.r[0],1/DirectX::XMVectorGetX(ctx.projMatrix.r[0])));
             DirectX::XMStoreFloat4(&light.cine[2],DirectX::XMVectorScale(viewInverse.r[1],1/DirectX::XMVectorGetY(ctx.projMatrix.r[1])));
             if(gpuDriven) {
+                light.cine[4]={float(U(target.row.decision.policy)),target.row.decision.bias,0.f,0.f};
                 light.cine[3]={float(target.row.frame),float(atlas.decoded.capacity()),
                                wave6::settings.decode?float(target.row.budget):0.f,0.f};
                 memcpy(&light.cine[3].w,&wave6::settings.seed,sizeof(U));

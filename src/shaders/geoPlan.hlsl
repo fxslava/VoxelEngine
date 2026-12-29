@@ -311,6 +311,9 @@ void GPEvict(uint i:SV_DispatchThreadID) {
         uint age=gpFrame()-stamp;
         uint band=age>=GP_RETAIN ? 0u : age>=48 ? 1u : age>=32 ? 2u :
                   age>=24 ? 3u : age>=16 ? 4u : age>=11 ? 5u : 16u-age;
+        // Distinguish stale owners beyond one sampling cycle. The longest
+        // history spans sparse Halton revisits. Never change Legacy order.
+        if(cine[4].x>0.f) band=13u-min(13u,uint(firstbithigh(age)));
         bin+=1+13*band+lod;
     }
     GP_STATE.Store(GP_VICTIM+4*i,(bin<<20)|gpRank(bin));

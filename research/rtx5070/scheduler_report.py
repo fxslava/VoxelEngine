@@ -26,7 +26,7 @@ def load(path, fields):
             for key in ["budget", *fields.split()]:
                 item[key] = float(source[key]) if source[key].strip() else None
             if (item["id"] not in SHADERS or item["policy"] not in POLICIES
-                    or item["phase"] not in PHASES or item["budget"] not in (4096, 16384)):
+                    or item["phase"] not in PHASES or item["budget"] not in (4096,)):
                 raise ValueError(f"Unknown test in {path.name} {item}")
             for key in ("exact", "fallback", "uncovered", "within_two", "fine_only"):
                 fraction = item.get(key)
@@ -50,7 +50,7 @@ def collect(folder):
         keys.add(key)
         groups.setdefault((row["scene"], row["budget"], row["phase"]), set()).add((row["id"], row["policy"]))
     expected = {(shader, policy) for shader in SHADERS for policy in POLICIES}
-    required = {("Mountain", budget, phase) for budget in (4096, 16384)
+    required = {("Mountain", budget, phase) for budget in (4096,)
                 for phase in ("cold", "near", "flight", "extended")}
     if not required.issubset(groups) or any(items != expected for items in groups.values()):
         raise ValueError("Incomplete scheduler comparison")

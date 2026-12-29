@@ -139,7 +139,7 @@ def retention():
     assert not queue and 8 in resident
 
 
-def pressure():
+def pressure(band=band):
     rng = random.Random(42)
     for age in range(3, 256):
         assert 0 <= band(age + 1) <= band(age) <= 13
@@ -214,5 +214,6 @@ if __name__ == '__main__':
     policies()
     retention()
     pressure()
+    pressure(lambda age: 13-min(13,age.bit_length()-1))
     if args.owners:
         capacity(args.owners)

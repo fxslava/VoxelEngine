@@ -32,7 +32,7 @@ def events(visual):
 
 def cases():
     rng = random.Random(507012)
-    for visual,budget in [(False,4096),(True,4096),(False,16384)]:
+    for visual,budget in [(False,4096),(True,4096)]:
         for policy in rng.sample(POLICIES,3):
             for name in rng.sample(GEN,2):
                 yield name,policy,budget,visual

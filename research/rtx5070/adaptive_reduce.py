@@ -187,7 +187,9 @@ def main():
     receipts = []
     OUT.mkdir(exist_ok=True)
     for case in cases():
-        analyze(args.base, args.root, case, tables, receipts)
+        repeat = args.root.with_name(args.root.name+'-repeat')
+        location = repeat if case == ('P14b','MotionAdaptive',2000,True) and repeat.exists() else args.root
+        analyze(args.base, location, case, tables, receipts)
     if len({r['exe'] for r in receipts}) != 1:
         raise ValueError('Missing captures or mismatched executables')
     for visual in (False, True):

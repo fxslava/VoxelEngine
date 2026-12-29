@@ -92,7 +92,17 @@ namespace editor {
 
         void pickAtPointer();
         bool isSculptMode() const { return sculptMode; }
-        void setSculptMode(bool enabled) { sculptMode = enabled; if (enabled) pickMode = false; }
+        void setSculptMode(bool enabled) {
+            sculptMode = enabled;
+            fieldMode = false;
+            if (enabled) pickMode = false;
+        }
+        bool isFieldMode() const { return sculptMode && fieldMode; }
+        void setFieldMode(bool enabled) {
+            setSculptMode(enabled);
+            fieldMode = enabled;
+        }
+        bool showFields = false;
 
         bool canSculpt() const { return sculptAvailable; }
         void setSculptAvailable(bool available) { sculptAvailable = available; }
@@ -194,7 +204,7 @@ namespace editor {
         bool dropPending = false;
         std::string droppedUri;
 
-        bool sculptMode = false;
+        bool sculptMode = false, fieldMode = false;
         bool sculptAvailable = false;
         core::GeometryTraceStatus traceStatus;
         TraceUiRequest            traceRequest;

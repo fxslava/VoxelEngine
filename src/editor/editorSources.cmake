@@ -80,6 +80,7 @@ set(EDITOR_SOURCES
     panels/splineEditor.h    panels/splineEditor.cpp
     panels/sceneHierarchy.h  panels/sceneHierarchy.cpp
     panels/viewportPanel.h   panels/viewportPanel.cpp
+    panels/fieldPanel.h      panels/fieldPanel.cpp
 
     # The Gantt timeline over core::Profiler's ring. Owns nothing: it copies one
     # frame out per draw and renders the copy, which is what makes Pause mean

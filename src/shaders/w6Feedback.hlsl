@@ -347,6 +347,11 @@ void recordBand(uint2 tid,uint band,uint state,uint request,uint resolved,float 
 // pixel needs both adjacent levels unless the fine level has unit weight.
 [numthreads(8,8,1)]
 void Inspect(uint3 tid:SV_DispatchThreadID) {
+#ifdef W6_DEMO_COVERAGE
+    // A rotating point in each 8x8 tile, independent of feedback admission.
+    uint phase=uint(cine[3].x)*29u;
+    tid.xy=tid.xy*8+uint2(phase&7u,(phase>>3)&7u);
+#endif
     if(tid.x>=(extraData&65535)||tid.y>=(extraData>>16))return;
     float4 p=Textures[vbIdx][tid.xy];
 #ifdef ISOLITH_GEO_DISTANCE

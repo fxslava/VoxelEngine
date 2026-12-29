@@ -2,6 +2,7 @@
 #include "rhi/device/gpuTimestampProfiler.h"
 #include "material/atlas.h"
 #include "material/streamPolicy.h"
+#include "material/flightReadout.h"
 #include "material/pageIndex.h"
 #ifdef VOXEL_DX12_ONLY
 #include "dxcompute/sectionClip.h"
@@ -41,6 +42,7 @@ class MaterialPass {
     const bool strategies=core::graphicsOption("ISOLITH_GEO_GPU",0,0,1)!=0 &&
         (std::getenv("ISOLITH_GEO_STRATEGY") || std::getenv("ISOLITH_GEO_BUDGET_US") ||
          std::getenv("ISOLITH_GEO_POLICY_FILE"));
+    const bool demo=strategies && wave6::readout::label() && !distanceTrace;
     const U bandWords=distanceTrace?32u*6*(strategies?16:12):0;
     wave6::streaming::Controller controller;
     std::ofstream motionBands,policyLog;
@@ -199,7 +201,8 @@ class MaterialPass {
         }
         if(distanceTrace) feedbackDefines.push_back({L"ISOLITH_GEO_DISTANCE",L"1"});
         if(wide) feedbackDefines.push_back({L"W6_WIDE_KEYS",L"1"});
-        if(distanceTrace || core::graphicsOption("ISOLITH_MATERIAL_COVERAGE",0,0,1))
+        if(demo) feedbackDefines.push_back({L"W6_DEMO_COVERAGE",L"1"});
+        if(demo || distanceTrace || core::graphicsOption("ISOLITH_MATERIAL_COVERAGE",0,0,1))
             inspect=manager->getComputePSO("W12Inspect",{path,L"Inspect",L"cs_6_2",feedbackDefines});
         clear=manager->getComputePSO("W6Clear",{path,L"Clear",L"cs_6_2",feedbackDefines});
 #ifdef VOXEL_DX12_ONLY
@@ -241,7 +244,7 @@ class MaterialPass {
                 allocate("Material f.feedback",f.feedback,feedbackBytes+heatBytes,readback,copyDst);
 
 #ifdef VOXEL_DX12_ONLY
-            if(strategies) allocate("Retired generation cost",f.time,40,readback,copyDst);
+            if(strategies) allocate("Retired generation cost",f.time,demo?48:40,readback,copyDst);
             if(!gpuDriven) {
             allocate("Material f.jobs",f.jobs,batchSize*sizeof(wave6::Job),upload,D3D12_RESOURCE_STATE_GENERIC_READ);
             f.jobView=raw(f.jobs);
@@ -368,11 +371,17 @@ class MaterialPass {
         if(strategies && r.decision.targetUs) {
             // The editor already retired this graphics frame before ring reuse.
             // These are only historical observations. No wait or query polling.
-            const auto* ticks=static_cast<const uint64_t*>(f.time.mapForRead(36));
+            const auto* ticks=static_cast<const uint64_t*>(f.time.mapForRead(demo?48:36));
             if(!ticks) throw std::runtime_error("Retired generation costs unavailable");
             const auto count=static_cast<const U*>(static_cast<const void*>(ticks+4))[0];
             r.micros=float(double(ticks[1]-ticks[0])*1.e6/frequency);
             r.detailUs=float(double(ticks[3]-ticks[2])*1.e6/frequency);
+            if(demo) {
+                const auto* bins=static_cast<const U*>(static_cast<const void*>(ticks+4))+1;
+                const U visible=bins[0]+bins[1]+bins[2];
+                wave6::readout::validPercent=visible?100.f*(bins[0]+bins[1])/visible:-1.f;
+                wave6::readout::generationUs=r.micros+r.detailUs;
+            }
             f.time.unmapAfterRead();
             if(count>r.budget) throw std::runtime_error("Generation count exceeded grant");
             controller.retire(count,r.micros+r.detailUs,r.budget,r.decision.targetUs);
@@ -1026,7 +1035,14 @@ public:
                 cmd->SetComputeRootConstantBufferView(3,cb.gpuAddress);
                 cmd->SetComputeRoot32BitConstants(0,4,constants,0);
                 cmd->SetPipelineState(inspect);
-                vgtrace::dispatch(cmd,(ctx.renderWidth+7)/8,(ctx.renderHeight+7)/8,1);
+                const U tile=demo?64:8;
+                vgtrace::dispatch(cmd,(ctx.renderWidth+tile-1)/tile,(ctx.renderHeight+tile-1)/tile,1);
+                if(demo) {
+                    auto* counters=rg.getResource(data.list)->getNative();
+                    barrier(cmd,counters,write,copySrc);
+                    cmd->CopyBufferRegion(target.time.getNative(),36,counters,(words+2)*4,12);
+                    barrier(cmd,counters,copySrc,write);
+                }
             }
             if(gpuDriven && !trace.is_open()) return;
             auto src=rg.getResource(data.list)->getNative();

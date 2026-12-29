@@ -1,6 +1,6 @@
 # ISOLITH • RTX 5070 handoff
 
-[Continuous flight graphs](flight.html) · [Results and controls](report.html) · [Matched visuals and heatmaps](adaptive.html) · [Reproduction](workflow.md)
+[Six visual demonstrations](demonstrations.md) · [Continuous flight graphs](flight.html) · [Results and controls](report.html) · [Matched visuals and heatmaps](adaptive.html) · [Reproduction](workflow.md)
 
 ## Decision for manual evaluation
 

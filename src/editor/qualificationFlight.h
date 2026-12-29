@@ -1,5 +1,6 @@
 #pragma once
 #include "core/profiler.h"
+#include "material/flightReadout.h"
 #include "editor/editorCamera.h"
 #include <algorithm>
 #include <array>
@@ -22,6 +23,7 @@ class QualificationFlight {
     std::array<double,61> distance{};
     Clock::time_point start{};
     std::ofstream trace;
+    bool visual=false;
     core::ProfileFrame history;
     struct Sample { double time,speed; DirectX::XMFLOAT3 pos; float yaw; };
     Sample samples[lag]{};
@@ -68,17 +70,21 @@ public:
             }
             distance[i]=distance[i-1]+std::sqrt(sq);
         }
+        visual=wave6::readout::label()!=nullptr;
+        if(visual)return;
         trace.exceptions(std::ios::failbit|std::ios::badbit);
         trace.open(std::string(path)+".csv");
         trace<<"frame,t,speed,x,y,z,yaw,gpu_ms,cpu_ms\n"<<std::setprecision(15);
     }
     template<class Limit>
     bool apply(EditorCamera& camera,uint64_t frame,Limit& limit) {
-        if(!trace.is_open()) return false;
+        if(!visual && !trace.is_open()) return false;
         const auto now=Clock::now();
-        if(frame<=warmup) start=now;
-        if(frame>=warmup+lag) save(frame-lag);
-        const double t=std::chrono::duration<double>(now-start).count();
+        if(frame<=warmup) start=now+(visual?std::chrono::milliseconds(2500):std::chrono::milliseconds(0));
+        if(!visual && frame>=warmup+lag) save(frame-lag);
+        const double seconds=std::chrono::duration<double>(now-start).count();
+        if(visual)wave6::readout::elapsed=seconds;
+        const double t=std::max(0.,seconds);
         const double v=distance.back()/(length-ramp);
         const double tail=std::max(0.,length-t);
         const double speed=v*std::min({1.,t/ramp,tail/ramp});

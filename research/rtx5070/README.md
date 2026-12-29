@@ -1,6 +1,6 @@
 # ISOLITH geological generator · RTX 5070 qualification
 
-[Continuous flight graphs](flight.html) · [Engineering handoff](handoff.md) · [Adaptive scheduling](adaptive.html) · [GPU feedback](feedback.html) · [100 FPS reference](adaptive/fps.md)
+[Visual player](demonstrations.md) · [Continuous flight graphs](flight.html) · [Engineering handoff](handoff.md) · [Adaptive scheduling](adaptive.html) · [GPU feedback](feedback.html) · [100 FPS reference](adaptive/fps.md)
 
 [Open the interactive comparison](report.html) · [Hardware measurements](hardware/README.md) · [Editor runs](editor.csv) · [All 196 matched timing rows](comparison.csv) · [Intel archive](../uhd630/README.md)
 

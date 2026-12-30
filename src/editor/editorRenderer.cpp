@@ -2,6 +2,9 @@
 #include "compute/svo/wave41Trace.h"
 #include "editor/editorRenderer.h"
 #include "editor/input/sectionReplay.h"
+#ifdef VOXEL_DX12_ONLY
+#include "editor/materialPreviewPass.h"
+#endif
 #include "editor/input/cinematicPresets.h"
 #include "editor/input/shortcutReplay.h"
 #include "editor/input/splineReplay.h"
@@ -29,6 +32,9 @@
 #include <unordered_map>
 
 namespace {
+#ifdef VOXEL_DX12_ONLY
+    editor::materialPreview::PreviewPass previewPass;
+#endif
     constexpr DXGI_FORMAT kSwapChainFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 
     constexpr DXGI_FORMAT kSceneFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -406,6 +412,9 @@ namespace editor {
         {
             PROFILE_CPU_LANE(core::ProfileLane::Render, "Editor UI");
             PROFILE_GPU_D3D12(&gpuProfiler, "Editor UI", nativeList);
+#ifdef VOXEL_DX12_ONLY
+            previewPass.render(device,pipelineManager,dynamicBuffers,frameList,frameIndex);
+#endif
 
             rhi::gpuTexture& backBuffer = backBuffers[frameIndex];
             frameList.transitionBarrier(&backBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -557,6 +566,9 @@ namespace editor {
         gpuProfiler.destroy();
 
         thumbnails.destroy();
+#ifdef VOXEL_DX12_ONLY
+        previewPass.destroy();
+#endif
 
         assets.destroy();
         staging.destroy();

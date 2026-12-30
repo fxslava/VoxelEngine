@@ -38,6 +38,7 @@ namespace renderer {
         std::shared_ptr<MaterialPass> terrain,geologyStream;
         std::shared_ptr<class CinematicEffects> effects;
         std::shared_ptr<class ExposureMeter> meter;
+        std::shared_ptr<class MotionBlur> motionBlur;
     public:
         std::shared_ptr<class TerrainLighting> lighting;
         const core::virtualPages::Vista* materialVista=nullptr;
@@ -60,6 +61,7 @@ namespace renderer {
             geologyStream.reset();
             effects.reset();
             meter.reset();
+            motionBlur.reset();
 #ifdef VOXEL_DX12_ONLY
             vegetation.reset();
 #endif

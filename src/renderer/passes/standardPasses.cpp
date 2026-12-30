@@ -23,6 +23,7 @@ core::fields::Residency core::fields::residency(Id id) {
 #include "core/atmosphere.h"
 #include "renderer/cinematicEffects.h"
 #include "renderer/exposureMeter.h"
+#include "renderer/motionBlur.h"
 
 static core::DebugVariable g_viewMode("r_viewMode",
     core::EnumData{ 4, { "Albedo", "Normals", "Emissive / AO", "Depth (WIP)", "Final Lighting", "Velocity" } },
@@ -146,6 +147,8 @@ namespace renderer {
         effects->initialize(globalRS,pManager);
         meter=std::make_shared<ExposureMeter>();
         meter->initialize(globalRS,pManager);
+        motionBlur=std::make_shared<MotionBlur>();
+        motionBlur->initialize(globalRS,pManager);
         registry=device->getRegistry();
         for(UINT i=0;i<device->getSettings().frameCount;++i)
             pointLightsByFrame.push_back(registry->allocate());
@@ -171,6 +174,7 @@ namespace renderer {
         const auto& settings=gLightingSettings.cine;
         bool ao=cinematic(ctx) && (settings.ao || settings.diagnostic==4) && effects->ao(graph,ctx);
         bool readEye=meterActive(ctx) && meter->historyValid(ctx);
+        const float shutter=motionBlur->prepare(ctx,cinematic(ctx) && !settings.diagnostic && !gShadowReview.view);
         bool foliage=false;
 #ifdef VOXEL_DX12_ONLY
         if(vegetation && vegetation->hdr(ctx)) foliage=vegetation->add(graph,ctx,*terrainView,true);
@@ -200,7 +204,7 @@ namespace renderer {
                 }
 
                 textureDesc finalDesc = textureDesc::renderTarget(ctx.renderWidth, ctx.renderHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, 0,0,0,1);
-                data.finalColor = builder.createTexture("SceneColor", finalDesc);
+                data.finalColor = builder.createTexture(shutter>0 ? "MotionSource" : "SceneColor", finalDesc);
 
                 if(ao) {
                     data.aoMap=builder.getTexture("CineAO");
@@ -351,6 +355,7 @@ namespace renderer {
                 lighting->end(ctx,cmdList);
             }
         );
+        if(shutter>0) motionBlur->schedule(graph,ctx,foliage,shutter);
         // Sample before grid, brush, guides and the editor overlay enter the graph.
         if(meterActive(ctx)) meter->schedule(graph,ctx);
         if(bloomActive(ctx)) effects->bloom(graph,ctx,"SceneColor");

@@ -1,4 +1,5 @@
 #include "compute/svo/terrainAuthoring.h"
+#include "compute/svo/terrainRepresentation.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
@@ -50,6 +51,122 @@ protected:
         return h;
     }
 };
+
+TEST_F(TerrainHeightTest, ChunkDiagnosticsSeparateSlopesCavesAndDetachedRoofs) {
+    patch(10);
+    using Kind=ChunkRepresentation;
+    representation::Column column;
+    EXPECT_EQ(column.inspect(store,store,1,1,1,false),Kind::Height);
+    EXPECT_EQ(column.inspect(store,store,1,1,1,true),Kind::Protected);
+    constexpr size_t n=VoxelDataProvider::pageBytes;
+    auto tx=store.begin();
+    ASSERT_TRUE(tx);
+    for(int x=0;x<3;++x) {
+        TerrainPage page{{2,{0,x,1,1},1,1,TerrainKind::Voxel,TerrainOp::Masked},
+                         std::vector<uint8_t>(2*n)};
+        for(int i=0;i<1024;++i) {
+            for(int y=7;y<=16;++y) {
+                auto k=i+1024*y;
+                page.bytes[k]=terrainHeight(10.f+(i%32)*.125f,float(y),1.f);
+                page.bytes[n+k]=255;
+            }
+            if(x==1) {
+                // A horizontal cave floor with a roof above.
+                page.bytes[i+1024*8]=0;
+            }
+            if(x==2) {
+                // A floating solid above the visible terrain.
+                page.bytes[i+1024*22]=255;
+                page.bytes[n+i+1024*22]=255;
+            }
+        }
+        ASSERT_TRUE(tx->put(page));
+    }
+    ASSERT_TRUE(tx->commit());
+    EXPECT_EQ(column.inspect(store,store,1,0,1,false),Kind::Convertible);
+    EXPECT_NEAR(column.surface[24],13,.02);
+    EXPECT_EQ(column.inspect(store,store,1,1,1,false),Kind::Protected);
+    EXPECT_EQ(column.inspect(store,store,1,2,1,false),Kind::Protected);
+    TerrainLayerSettings lock;
+    lock.locked=true;
+    ASSERT_TRUE(store.configureLayer(2,lock));
+    EXPECT_EQ(column.inspect(store,store,1,0,1,false),Kind::Protected);
+}
+
+TEST_F(TerrainHeightTest, MixedChunkStrokeConvertsOnlySafeSamplesWithAtomicHistory) {
+    patch(10);
+    constexpr size_t n=VoxelDataProvider::pageBytes;
+    auto tx=store.begin();
+    ASSERT_TRUE(tx);
+    TerrainPage slope{{2,{0,0,1,1},1,1,TerrainKind::Voxel,TerrainOp::Masked},
+                      std::vector<uint8_t>(2*n)};
+    for(int y=7;y<=16;++y) {
+        auto k=31+32*10+1024*y;
+        slope.bytes[k]=terrainHeight(12,float(y),1);
+        slope.bytes[n+k]=255;
+    }
+    TerrainPage parent{{2,{1,0,0,0},0,1,TerrainKind::Voxel,TerrainOp::Masked},
+                       std::vector<uint8_t>(2*n)};
+    parent.bytes[n+15+32*21+1024*21]=255;
+    TerrainPage cave{{2,{0,1,1,1},1,1,TerrainKind::Voxel,TerrainOp::Masked},
+                     std::vector<uint8_t>(2*n)};
+    cave.bytes[n+32*10+1024*3]=255;
+    ASSERT_TRUE(tx->put(slope));
+    ASSERT_TRUE(tx->put(parent));
+    ASSERT_TRUE(tx->put(cave));
+    ASSERT_TRUE(tx->commit());
+    const auto revision=store.generation();
+    auto& d=stroke.dabs.front();
+    d.center={-1,12,10};
+    d.radius=5;
+    d.hardness=1;
+    d.strength=1;
+    bool converted=false,protectedArea=false;
+    stroke.heightGuard.report=[&](const auto& cell) {
+        converted|=cell.kind==ChunkRepresentation::Converted;
+        protectedArea|=cell.kind==ChunkRepresentation::Protected;
+    };
+    ASSERT_TRUE(sculptHeight(store,stroke,progress)) << progress.message;
+    EXPECT_TRUE(converted);
+    EXPECT_TRUE(protectedArea);
+    EXPECT_EQ(store.generation(),revision+1);
+    EXPECT_NEAR(sample(-1,10),13,.02);
+    EXPECT_FLOAT_EQ(sample(0,10),10);
+    TerrainPage restored;
+    EXPECT_EQ(store.lookup(2,TerrainKind::Voxel,slope.desc.key,restored),VoxelRead::Missing);
+    EXPECT_EQ(store.lookup(2,TerrainKind::Voxel,parent.desc.key,restored),VoxelRead::Missing);
+    ASSERT_EQ(store.lookup(2,TerrainKind::Voxel,cave.desc.key,restored),VoxelRead::Ready);
+    EXPECT_EQ(restored.bytes,cave.bytes);
+    ASSERT_TRUE(store.undo());
+    EXPECT_FLOAT_EQ(sample(-1,10),10);
+    ASSERT_EQ(store.lookup(2,TerrainKind::Voxel,slope.desc.key,restored),VoxelRead::Ready);
+    EXPECT_EQ(restored.bytes,slope.bytes);
+    ASSERT_TRUE(store.redo());
+    EXPECT_NEAR(sample(-1,10),13,.02);
+}
+
+TEST_F(TerrainHeightTest, RoofAcrossVerticalPageBoundaryIsProtected) {
+    patch(30);
+    constexpr size_t n=VoxelDataProvider::pageBytes;
+    auto tx=store.begin();
+    ASSERT_TRUE(tx);
+    TerrainPage roof{{2,{0,1,2,1},2,1,TerrainKind::Voxel,TerrainOp::Masked},
+                     std::vector<uint8_t>(2*n)};
+    roof.bytes[0]=roof.bytes[n]=255;
+    ASSERT_TRUE(tx->put(roof));
+    ASSERT_TRUE(tx->commit());
+    representation::Column column;
+    EXPECT_EQ(column.inspect(store,store,1,1,1,false),ChunkRepresentation::Protected);
+    auto& d=stroke.dabs.front();
+    d.center={12,30,10};
+    d.strength=1;
+    d.radius=4;
+    stroke.heightGuard.external=[](int,int){return false;};
+    auto generation=store.generation();
+    EXPECT_FALSE(sculptHeight(store,stroke,progress));
+    EXPECT_EQ(store.generation(),generation);
+    EXPECT_FLOAT_EQ(sample(12,10),30);
+}
 
 TEST_F(TerrainHeightTest, StationaryFramesAreLocalImmediateAndDurableOnce) {
     patch(10);

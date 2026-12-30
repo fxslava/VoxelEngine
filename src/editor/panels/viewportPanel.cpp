@@ -943,6 +943,9 @@ namespace editor {
 #endif
         ImGui::SetNextItemWidth(overlayActive ? 185.f : 110.f);
         if (ImGui::BeginCombo("##viewMode", label, ImGuiComboFlags_HeightLarge)) {
+            ImGui::Checkbox("Chunk representations",&chunkDiagnostics);
+            ImGui::SetItemTooltip("Show nearby authored height and voxel columns. Protected columns require voxel sculpting.");
+            ImGui::Separator();
             for (size_t i = 0; i < static_cast<size_t>(renderer::ViewportRenderMode::Count); ++i) {
                 if (kProceduralEditor && renderer::isPageFeedbackMode(static_cast<renderer::ViewportRenderMode>(i))) continue;
                 const bool selected = !overlayActive && (i == current);

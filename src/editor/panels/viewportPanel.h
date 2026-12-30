@@ -122,6 +122,7 @@ namespace editor {
                 brushes->select(BrushController::Family::Scalar);
             } else brushes->disable(true);
         }
+        bool chunkDiagnostics=false;
         bool placerOpen=false, revealPlacer=false;
         Workspace workspace;
         bool& showFields = workspace.showFields;

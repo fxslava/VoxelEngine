@@ -3,6 +3,7 @@
 #include "editor/terrainPanel.h"
 #include "editor/sculptPalette.h"
 #include "editor/sculptTargets.h"
+#include "editor/chunkDiagnostics.h"
 #include "editor/brushAlphas.h"
 #include <fstream>
 #include "compute/svo/terrainTiming.h"
@@ -111,6 +112,18 @@ namespace {
         TerrainHit hit{};
         uint64_t id=0;
         unsigned delay=0, missAt=0;
+        HeightGuard guard;
+        chunks::Columns columns;
+        bool showColumns=false;
+        void note(const ChunkDiagnostic& cell) {
+            if(cell.kind==ChunkRepresentation::Missing) return;
+            std::lock_guard lock(mutex);
+            showColumns|=cell.kind!=ChunkRepresentation::Height;
+            if(columns.size()>=256) columns.erase(columns.begin());
+            auto& previous=columns[{cell.x,cell.z}];
+            if(previous.kind!=ChunkRepresentation::Converted || cell.kind==ChunkRepresentation::Protected)
+                previous=cell;
+        }
 
         bool push(const Ray& r) {
             std::lock_guard lock(mutex);
@@ -147,7 +160,14 @@ namespace {
             auto& p=path.progress;
             auto& store=source->terrain();
             if(!path.stroke.dispatch) { p.message="Private GPU brush unavailable"; return false; }
-            auto tx=store.beginInteractive();
+            // A conversion may remove the final masked sample from a brick.
+            // Use the ordinary journal transaction with a reversible tail
+            // for those gestures. Put-only strokes retain the RAM fast path.
+            if(!voxel) {
+                path.stroke.heightGuard=guard;
+                path.stroke.heightGuard.report=[this](const auto& cell){ note(cell); };
+            }
+            auto tx=!voxel && guard.mixed ? store.begin() : store.beginInteractive();
             if(!tx) { p.message="Terrain busy or changed"; return false; }
             // Keep the last valid footprint through a suspended pick. The
             // store tracks unacknowledged edits separately across release.
@@ -224,6 +244,7 @@ namespace {
                 }
                 if(voxel ? !stageVoxel(store,*tx,path.stroke,base,p)
                          : !stageHeight(store,*tx,path.stroke,p)) return false;
+                if(!voxel && !p.finePages && (guard.mixed || !p.message.empty())) continue;
                 // Quantized or already-flat samples still publish their
                 // frame's support, without adding no-op journal records.
                 if(!p.hasBounds) { p.changed=support.changed; p.hasBounds=true; }
@@ -266,7 +287,10 @@ namespace {
                          tip.normal.x,tip.normal.y,tip.normal.z,center.x,center.y,center.z,
                          path.stroke.layer,dab.strength,dab.invert,dab.radius);
             }
-            if(!fine || p.cancel) { p.message="No samples changed."; return false; }
+            if(!fine || p.cancel) {
+                if(p.message.empty()) p.message="No samples changed.";
+                return false;
+            }
             const auto start=nowUs();
             if(!tx->commit()) { p.message="Terrain commit failed"; return false; }
             p.finePages=fine;
@@ -429,6 +453,7 @@ struct TerrainPanel::Impl : BrushController {
     char path[1024]{};
     bool replace=false, focusImport=false, importTab=false, focusBrush=false;
     std::shared_ptr<Drag> drag;
+    chunks::Inspector diagnostics;
     bool& resolved=preview.visible;
     std::string status;
     Ray last{};
@@ -795,7 +820,7 @@ struct TerrainPanel::Impl : BrushController {
         }
         ImGui::EndDisabled();
     }
-    void input(EditorCamera& camera,ViewportPanel& viewport,const SceneEdits& current,const Factory& factory,
+    void input(EditorScene& scene,EditorCamera& camera,ViewportPanel& viewport,const SceneEdits& current,const Factory& factory,
                const EditorShortcuts& keys,BrushController::Input gesture) {
         const bool press=gesture.event==Event::Begin;
         const auto& io=ImGui::GetIO();
@@ -849,6 +874,7 @@ struct TerrainPanel::Impl : BrushController {
             if(begin) {
                 drag=std::make_shared<Drag>();
                 drag->id=pendingPress;
+                if(!voxel) drag->guard=chunks::guard(scene,current,layerRows);
                 pendingPress=0;
                 if(replay) {
                     drag->delay=replayValue("ISOLITH_PENDING_PICKS");
@@ -1074,6 +1100,15 @@ struct TerrainPanel::Impl : BrushController {
         blocked |= fields.busy() || viewport.sectionGizmo.dragging() || viewport.boxGizmo.dragging();
 #endif
         settings(scene,viewport,factory,keys,current,blocked);
+        chunks::Columns liveColumns;
+        if(recording && drag && keys.strokeDown()) {
+            std::lock_guard lock(drag->mutex);
+            if(drag->showColumns || viewport.chunkDiagnostics) liveColumns=drag->columns;
+        }
+        if(viewport.chunkDiagnostics || !liveColumns.empty()) {
+            auto* focus=resolved && preview.ray==TerrainRay::Hit ? &preview.hit : nullptr;
+            diagnostics.draw(scene,current,layerRows,targets.get(false).id,viewport,camera,focus,liveColumns);
+        }
         if(!current || scene.fileBusy() || !viewport.isSculptMode() || viewport.isFieldMode()) {
             if(!painting()) abortAdjustment(keys);
             gridReady=false;
@@ -1124,7 +1159,7 @@ struct TerrainPanel::Impl : BrushController {
             task.wait();
             poll(scene,current);
         }
-        input(camera,viewport,current,factory,keys,gesture);
+        input(scene,camera,viewport,current,factory,keys,gesture);
         if(adjustment.active())
             adjustmentOverlay(viewport,keys,adjustment.current(),palette.brush,anchor,resolved && preview.ray==TerrainRay::Hit);
         else if(ImGui::GetTime()<noticeUntil && viewport.state().hovered) {

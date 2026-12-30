@@ -80,6 +80,8 @@ public:
     std::shared_ptr<const PreviewFrame> capturePreview() const;
     uint64_t revision(VoxelChunkKey, const PreviewFrame* frame=nullptr) const; // local, includes removal
     bool occupied(VoxelChunkKey) const;
+    // Visible contributors in one XZ column, without reading payloads.
+    std::vector<TerrainDesc> columnLayers(int32_t x,int32_t z) const;
     // Includes positive sample owners, excludes only proven uniform interiors.
     bool mayCross(VoxelChunkKey) const;
     VoxelRead read(VoxelChunkKey, TerrainStack& out, bool wait=false) const;

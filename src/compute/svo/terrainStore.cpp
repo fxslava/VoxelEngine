@@ -673,6 +673,16 @@ uint64_t TerrainStore::revision(VoxelChunkKey q,const PreviewFrame* frame) const
         for(auto& stamp:e->stamps) if(stamp.lo<=q.y && q.y<=stamp.hi) r=(std::max)(r,stamp.revision);
     return r;
 }
+std::vector<TerrainDesc> TerrainStore::columnLayers(int32_t x,int32_t z) const {
+    std::vector<TerrainDesc> result;
+    std::lock_guard lock(m->mutex);
+    if(auto* e=m->live ? m->live->get({0,x,0,z}) : nullptr)
+        for(auto& loc:e->pages) if(m->visible(loc.d.layer)) {
+            result.push_back(loc.d);
+            result.back().order=m->order(loc.d);
+        }
+    return result;
+}
 bool TerrainStore::occupied(VoxelChunkKey q) const {
     std::lock_guard lock(m->mutex);
     if(auto* e=m->live ? m->live->get(q) : nullptr)

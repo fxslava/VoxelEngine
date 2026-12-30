@@ -1,5 +1,6 @@
 #include "compute/svo/terrainAuthoring.h"
 #include "compute/svo/terrainTiming.h"
+#include "compute/svo/terrainRepresentation.h"
 #include "brushInfluence.h"
 #include <cstring>
 #include <memory>
@@ -99,6 +100,9 @@ bool stageHeight(TerrainStore& store, Tx& tx, const TerrainStroke& stroke, Terra
     const auto g=store.grid();
     const double span=double(g.pitch)*32;
     std::set<std::pair<int,int>> dirty;
+    representation::Dirty converted;
+    const auto& guard=stroke.heightGuard;
+    bool protectedArea=false;
     const auto* batch=stroke.dispatch.target<TerrainDabBatch>();
     const unsigned limit=batch ? batch->heightLimit : 1;
     if(!limit || limit>TerrainDabBatch::maxBricks) return fail("Invalid private height batch");
@@ -107,6 +111,7 @@ bool stageHeight(TerrainStore& store, Tx& tx, const TerrainStroke& stroke, Terra
         Tile src;
         std::array<float,1152> input;
         int x,z;
+        representation::Column column;
     };
     auto work=std::make_unique<Work[]>(limit);
     std::array<TerrainKernelInput,TerrainDabBatch::maxBricks> commands{};
@@ -174,6 +179,12 @@ bool stageHeight(TerrainStore& store, Tx& tx, const TerrainStroke& stroke, Terra
                     changed=true;
                 }
                 if (!changed) continue;
+                auto& column=work[k].column;
+                if(column.diagnostic.kind==ChunkRepresentation::Convertible) {
+                    if(!column.migrate(tx,page,converted))
+                        return fail("Cannot migrate this voxel column. No changes were committed.");
+                    if(guard.report) guard.report(column.diagnostic);
+                }
                 if (!putHeightTile(tx,g,page)) return fail("Failed to stage height data");
                 dirty.emplace(txi,tz);
             }
@@ -187,6 +198,16 @@ bool stageHeight(TerrainStore& store, Tx& tx, const TerrainStroke& stroke, Terra
                 auto& item=work[queued];
                 auto& page=item.page;
                 item.x=txi; item.z=tz;
+                if(guard.report || guard.external) {
+                    const auto kind=item.column.inspect(store,tx,stroke.layer,txi,tz,
+                        guard.external && guard.external(txi,tz));
+                    if(guard.report) guard.report(item.column.diagnostic);
+                    if(kind==ChunkRepresentation::Protected || kind==ChunkRepresentation::Voxel) {
+                        protectedArea=true;
+                        if(smooth) { stencil.left.fill(TerrainHole); frontier[txi-ax].fill(TerrainHole); }
+                        continue;
+                    }
+                }
                 const auto status=tx.lookup(stroke.layer,TerrainKind::Height,{0,txi,0,tz},page);
                 if (status==VoxelRead::Missing) {
                     if (smooth) { stencil.left.fill(TerrainHole); frontier[txi-ax].fill(TerrainHole); }
@@ -195,6 +216,8 @@ bool stageHeight(TerrainStore& store, Tx& tx, const TerrainStroke& stroke, Terra
                 if (status!=VoxelRead::Ready || page.bytes.size()!=sizeof(Tile))
                     return fail("Could not read the height tile. Check the terrain journal");
                 auto& src=item.src;
+                if(item.column.diagnostic.kind==ChunkRepresentation::Convertible)
+                    std::memcpy(page.bytes.data(),item.column.surface.data(),sizeof(Tile));
                 std::memcpy(src.data(),page.bytes.data(),sizeof(src));
                 if (smooth) {
                     if (tz>az) stencil.up=frontier[txi-ax];
@@ -229,11 +252,14 @@ bool stageHeight(TerrainStore& store, Tx& tx, const TerrainStroke& stroke, Terra
             }
         }
         if (!flush()) return false;
-        if (!supported)
+        if (!supported && !protectedArea)
             return fail("No editable patch at this point. Select its height layer or use voxel mode");
         progress.fraction=.8f*float(++done)/float(stroke.dabs.size());
     }
-    if (dirty.empty()) return true;
+    if (dirty.empty()) {
+        if(protectedArea) progress.message="Protected voxel surface. Use the voxel brush here.";
+        return true;
+    }
     std::vector<VoxelChunkKey> keys;
     keys.reserve(dirty.size());
     for (auto [x,z]:dirty) keys.push_back({0,x,0,z});
@@ -242,6 +268,8 @@ bool stageHeight(TerrainStore& store, Tx& tx, const TerrainStroke& stroke, Terra
     TerrainStageTimer timer(terrainTiming.filter);
     if (!filterHeightAncestors(tx,g,stroke.layer,keys,progress))
         return fail("Could not rebuild height levels");
+    if(!representation::filter(tx,g,stroke.layer,converted,progress))
+        return fail("Cannot preserve the neighboring voxel levels");
     return !progress.cancel;
 }
 

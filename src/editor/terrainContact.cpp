@@ -1,4 +1,8 @@
 #include "editor/terrainContact.h"
+#ifdef VOXEL_DX12_ONLY
+#include "dxcompute/density.h"
+#include "dxcompute/terrainSampler.h"
+#endif
 #include "compute/svo/csgTree.h"
 #include "editor/collisionEmitter.h"
 #include "editor/editorCamera.h"
@@ -45,11 +49,35 @@ Double3 minus(Double3 a, Double3 b) { return {a.x-b.x,a.y-b.y,a.z-b.z}; }
 Double3 plus(Double3 a, Double3 b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
 Double3 scale(Double3 a,double f) { return {a.x*f,a.y*f,a.z*f}; }
 double length(Double3 a) { return std::hypot(a.x,a.y,a.z); }
+// Every task retains its source and snapshot until publication or rejection.
+// Frozen layers are not CSG primitives. Their bounds cannot be inferred from
+// the live tree, and the journal alone omits them from the final density.
+struct Snapshot {
+    compute::svo::TerrainSampler live;
+#ifdef VOXEL_DX12_ONLY
+    dxcompute::HaloSampler halo;
+#endif
+    explicit operator bool() const {
+#ifdef VOXEL_DX12_ONLY
+        if (halo) return true;
+#endif
+        return bool(live);
+    }
+    bool read(const SceneEdits& source,ChunkKey k,uint64_t revision,CollisionSamples& out) const {
+#ifdef VOXEL_DX12_ONLY
+        if (halo) {
+            return collisionRevision(*source,k)==revision && halo({k.lod,k.x,k.y,k.z},out) &&
+                   collisionRevision(*source,k)==revision;
+        }
+#endif
+        return collisionSamples(*source,k,revision,out,live);
+    }
+};
 struct Task {
     SceneEdits source;
     TerrainTicket ticket;
     uint64_t rawRevision;
-    compute::svo::TerrainSampler composed;
+    Snapshot composed;
     Double3 origin;
     double step;
     int probe;
@@ -79,14 +107,14 @@ class Workers {
     static void generate(const Task& t, CollisionEmitter& emitter, Result& r) {
         const auto key = t.ticket.key;
         auto samples = std::make_unique<CollisionSamples>();
-        if (!collisionSamples(*t.source,key,t.rawRevision,*samples,t.composed)) return;
+        if (!t.composed.read(t.source,key,t.rawRevision,*samples)) return;
         if (t.probe >= 0) {
             r.tested = true;
             if (t.composed) {
                 const auto i=unsigned(t.probe);
                 ChunkKey child{key.x*2+int(i&1),key.y*2+int((i>>1)&1),key.z*2+int(i>>2),key.lod-1};
                 CollisionSamples fine;
-                r.tested=collisionSamples(*t.source,child,collisionRevision(*t.source,child),fine,t.composed);
+                r.tested=t.composed.read(t.source,child,collisionRevision(*t.source,child),fine);
                 r.loss=r.tested && collisionTopologyLoss(*samples,fine,i,float(t.step*.5));
             } else r.loss = collisionTopologyLoss(*t.source,key,*samples,unsigned(t.probe));
         }
@@ -181,9 +209,20 @@ struct TerrainContact::Runtime {
     DemandPolicy policy;
     DemandGrid grid{};
     compute::svo::CsgTree model;
-    compute::svo::TerrainSampler composed;
+    Snapshot composed;
     uint64_t serial=0, samplerTerrain=0, samplerEdits=0;
     bool modelChanged=false, globalChange=false;
+#ifdef VOXEL_DX12_ONLY
+    dxcompute::LayerSet frozen;
+    std::shared_ptr<dxcompute::SamplerQueue> queue=dxcompute::makeSamplerQueue();
+    ID3D12Device* native=nullptr;
+#endif
+    bool needsSnapshot(ChunkKey key) const {
+#ifdef VOXEL_DX12_ONLY
+        if (!frozen.empty()) return true;
+#endif
+        return model.mayAffect(footprint(key));
+    }
     compute::svo::WorldBounds footprint(ChunkKey key) const {
         Double3 a,b;
         terrainPageBounds(grid,key,a,b);
@@ -216,7 +255,37 @@ struct TerrainContact::Runtime {
         auto prior=model.version(), mask=model.stackMaskSignature();
         model.rebuild(scene,compute::svo::csgContextFromSettings(settings));
         globalChange=mask!=model.stackMaskSignature();
+#ifdef VOXEL_DX12_ONLY
+        // Match Density::refresh. A hide, reorder or replacement of immutable
+        // backing assets changes the expression even without journal edits.
+        auto visible=dxcompute::Density::sources(scene,true);
+        globalChange |= visible!=frozen;
+        frozen=std::move(visible);
+#endif
         modelChanged=globalChange || prior!=model.version();
+#ifdef VOXEL_DX12_ONLY
+        if (!frozen.empty()) {
+            if (modelChanged) composed={};
+            if (!composed) {
+                try {
+                    // Density::stage reads current immutable journal versions
+                    // for the eight owners on each request. Local edits need
+                    // new tickets, but not a fresh queue or CSG capture.
+                    auto sample=dxcompute::captureHaloSampler(queue,native,scene,source.get());
+                    if (sample) {
+                        composed.halo=[sample=std::move(sample),gate=std::make_shared<std::mutex>()]
+                                     (compute::svo::VoxelChunkKey key,CollisionSamples& out) {
+                            std::lock_guard lock(*gate);
+                            return sample(key,out);
+                        };
+                    }
+                } catch (const std::exception& e) {
+                    if (modelChanged) LOG_WARN("[Contact] Cannot capture frozen layers. {}",e.what());
+                }
+            }
+            return;
+        }
+#endif
         const auto terrain=source->terrain().generation(), edits=source->generation();
         if (modelChanged || terrain!=samplerTerrain || edits!=samplerEdits) composed={};
         if (!composed && !model.layerStack().empty() && capture) {
@@ -229,7 +298,7 @@ struct TerrainContact::Runtime {
             if (!sampler) return;
             // Each snapshot owns mutable GPU scratch. Only workers enter this
             // gate. The editor never waits on the collision readback fence.
-            composed=[sample=std::move(sampler),gate=std::make_shared<std::mutex>()]
+            composed.live=[sample=std::move(sampler),gate=std::make_shared<std::mutex>()]
                      (compute::svo::VoxelChunkKey k,uint8_t* out) {
                 std::lock_guard lock(*gate);
                 return sample(k,out);
@@ -247,8 +316,15 @@ struct TerrainContact::Runtime {
     uint64_t terrainVersion=0, editVersion=0;
     double totalMs=0, maxMs=0;
     Double3 centre{}, route{}, goal{};
-    bool adaptive=false, useRoute=false, probe=false;
+    bool adaptive=false, useRoute=false, probe=false, localProbe=false;
     BodyHandle ball;
+    uint64_t replacements=0;
+    double sphereRadius() const { return localProbe ? .45 : 2.; }
+    void resetBall() {
+        if (ball.isValid()) world.destroyBody(ball);
+        ball={};
+        accumulator=0;
+    }
     double accumulator=0, routeSpeed=15;
     Workers workers; // join and destroy all pending shapes before closing Jolt
 
@@ -277,23 +353,32 @@ struct TerrainContact::Runtime {
         if (auto* raw=std::getenv("ISOLITH_CONTACT_SPEED")) {
             if (sscanf_s(raw,"%lf",&routeSpeed)!=1 || !(routeSpeed>0 && routeSpeed<=2000)) return false;
         }
-        probe=std::getenv("ISOLITH_CONTACT_BODY")!=nullptr;
+        if (auto* mode=std::getenv("ISOLITH_CONTACT_BODY")) {
+            probe=std::string_view(mode)!="0";
+            localProbe=std::string_view(mode)=="local";
+        }
+        LOG_INFO("[Contact] Jolt initialized fixedHz={} defaultPlane=false",1.f/world.getFixedTimeStep());
+#ifdef VOXEL_DX12_ONLY
+        native=static_cast<ID3D12Device*>(device);
+#endif
         workers.start(device);
         return true;
     }
     void clear() {
-        if (ball.isValid()) world.destroyBody(ball);
-        ball={};
+        resetBall();
+        replacements=0;
         for (const auto& entry:pages) bridge.releaseChunk(entry.first);
         pages.clear();
         publication.replaceScene();
         hints.clear();
         policy.refine.clear();
         composed={};
+#ifdef VOXEL_DX12_ONLY
+        frozen.clear();
+#endif
         model=compute::svo::CsgTree{};
         source.reset();
         bytes=0;
-        accumulator=0;
     }
 
     void publish() {
@@ -313,6 +398,21 @@ struct TerrainContact::Runtime {
                 if (kind==Occupancy::Mesh) {
                     if (!bridge.install(key,r.shape)) return false;
                 } else bridge.releaseChunk(key);
+                // Replacing a static shape does not wake sleeping Jolt bodies.
+                // Recheck local support after edits, including a removed floor.
+                if (publication.state(key).stale) {
+                    ++replacements;
+                    BodyState body;
+                    Double3 a,b;
+                    if (ball.isValid() && world.getBodyState(ball,body) && !body.isActive &&
+                        terrainPageBounds(grid,key,a,b)) {
+                        const auto point=body.position;
+                        const Double3 nearest{std::clamp(point.x,a.x,b.x),std::clamp(point.y,a.y,b.y),
+                                              std::clamp(point.z,a.z,b.z)};
+                        if (length(minus(point,nearest))<=sphereRadius()+grid.pitch)
+                            world.activateBody(ball);
+                    }
+                }
                 bytes=bytes-page.bytes+cost;
                 peak=std::max(peak,bytes);
                 page.bytes=cost;
@@ -392,7 +492,7 @@ struct TerrainContact::Runtime {
             if (state.guarded || state.stale) ++missing;
             if (publication.outstanding()==TerrainPublication::maxOutstanding ||
                 pages.at(d.key).retryAfter>frame) continue;
-            const bool live=model.mayAffect(footprint(d.key));
+            const bool live=needsSnapshot(d.key);
             if (live && !composed) continue;
             const auto ticket=publication.request(d.key);
             if (!ticket) continue;
@@ -409,7 +509,7 @@ struct TerrainContact::Runtime {
                 child=(closest.x>=midpoint.x)+2*(closest.y>=midpoint.y)+4*(closest.z>=midpoint.z);
             }
             workers.submit({source,*ticket,pages.at(d.key).rawRevision,
-                            live?composed:compute::svo::TerrainSampler{},low,step,child,Clock::now()});
+                            live?composed:Snapshot{},low,step,child,Clock::now()});
         }
         // A distant shortfall cannot veto an independently verified local sweep.
         return true;
@@ -440,7 +540,7 @@ struct TerrainContact::Runtime {
                     auto s=publication.state(k);
                     if (s.guarded || s.installed==Occupancy::Missing || s.installedRevision!=it->second.token ||
                         it->second.rawRevision!=collisionRevision(*source,k)) {
-                        if (reason && (it->second.retryAfter>frame || (!composed && model.mayAffect(footprint(k)))))
+                        if (reason && (it->second.retryAfter>frame || (!composed && needsSnapshot(k))))
                             *reason=Status::Unavailable;
                         return false;
                     }
@@ -458,16 +558,24 @@ struct TerrainContact::Runtime {
         const auto v=scale(request,1/dt);
         bodies.insert(bodies.begin(),{centre,v,capsule});
         BodyState state{};
-        constexpr Double3 extent{2,2,2};
-        if (!probe && ball.isValid()) {world.destroyBody(ball); ball={}; accumulator=0;}
+        const Double3 extent{sphereRadius(),sphereRadius(),sphereRadius()};
+        if (!probe && ball.isValid()) resetBall();
         if (probe && !ball.isValid()) {
             contactSteps=bodyClamps=0;
             BodyDesc sphere;
-            sphere.radius=2;
+            sphere.radius=float(sphereRadius());
             sphere.continuous=true;
-            sphere.position={grid.low.x+.75*(grid.high.x-grid.low.x),grid.high.y-12,
-                             grid.low.z+.75*(grid.high.z-grid.low.z)};
+            sphere.position=localProbe ? centre : Double3{
+                grid.low.x+.75*(grid.high.x-grid.low.x),grid.high.y-12,
+                grid.low.z+.75*(grid.high.z-grid.low.z)};
             ball=world.createBody(sphere);
+            if (!ball.isValid()) {
+                LOG_ERROR("[Contact] Could not create dynamic sphere");
+                probe=false;
+            } else {
+                LOG_INFO("[Contact] sphere start={},{},{} radius={} CCD=true",sphere.position.x,
+                         sphere.position.y,sphere.position.z,sphere.radius);
+            }
         }
         const bool active=ball.isValid() && world.getBodyState(ball,state);
         if (active) {
@@ -509,7 +617,7 @@ struct TerrainContact::Runtime {
                 if (!world.getBodyState(ball,state)) break;
                 const auto vel=state.linearVelocity;
                 auto next=plus(state.position,scale({vel.x,vel.y-9.81*fixed,vel.z},fixed));
-                if (!covered(state.position,next,extent)) { ++bodyClamps; break; }
+                if (!covered(state.position,next,extent,false)) { ++bodyClamps; break; }
                 world.step(float(fixed));
                 contactSteps+=bridge.hadTerrainContact(ball);
             }
@@ -519,11 +627,11 @@ struct TerrainContact::Runtime {
             std::array<unsigned,5> bins{};
             for (auto& p:pages) if(p.first.lod<5) ++bins[p.first.lod];
             if (active) world.getBodyState(ball,state);
-            LOG_INFO("[Contact] frame={} mode={} pos={:.5f},{:.5f},{:.5f} pages={} pending={} bins={},{},{},{},{} generated={} meanMs={:.4f} maxMs={:.3f} peak={} tests={} losses={} hints={} clamps={} blocks={} failures={} rejected={} bodyY={:.4f} bodyClamps={} exhausted={} meshes={} bodyVy={:.4f} bodyXZ={:.4f},{:.4f} active={} contactSteps={}",
+            LOG_INFO("[Contact] frame={} mode={} pos={:.5f},{:.5f},{:.5f} pages={} pending={} bins={},{},{},{},{} generated={} meanMs={:.4f} maxMs={:.3f} peak={} tests={} losses={} hints={} clamps={} blocks={} failures={} rejected={} bodyY={:.4f} bodyClamps={} exhausted={} meshes={} bodyVy={:.4f} bodyXZ={:.4f},{:.4f} active={} contactSteps={} replacements={} cameraReady={}",
                 frame,!policy.nested?"baseline":adaptive?"adaptive":"nested",centre.x,centre.y,centre.z,
                 pages.size(),missing,bins[0],bins[1],bins[2],bins[3],bins[4],generated,totalMs/std::max<uint64_t>(1,generated),
                 maxMs,peak,tests,losses,hints.size(),clamps,blocks,failures,publication.rejected(),state.position.y,
-                bodyClamps,exhausted,meshCount,state.linearVelocity.y,state.position.x,state.position.z,state.isActive,contactSteps);
+                bodyClamps,exhausted,meshCount,state.linearVelocity.y,state.position.x,state.position.z,state.isActive,contactSteps,replacements,stateAtEye==Status::Ready);
         }
         return stateAtEye;
     }
@@ -541,10 +649,18 @@ struct TerrainContact::Runtime {
                 ImGui::PopID();
             }
         }
-        ImGui::Checkbox("Distant test sphere",&probe);
-        BodyState body;
-        if (probe && ball.isValid() && world.getBodyState(ball,body))
-            ImGui::Text("Sphere Y %.2f m | %.2f m/s",body.position.y,body.linearVelocity.y);
+        ImGui::Checkbox("Dynamic test sphere",&probe);
+        if (probe) {
+            if (ImGui::Checkbox("Drop at camera",&localProbe)) resetBall();
+            ImGui::SameLine();
+            if (ImGui::Button("Drop again")) resetBall();
+            BodyState body;
+            if (ball.isValid() && world.getBodyState(ball,body)) {
+                ImGui::Text("Sphere Y %.2f m | %.2f m/s",body.position.y,body.linearVelocity.y);
+                ImGui::Text("X %.2f m  Z %.2f m  |  contact steps %llu",
+                            body.position.x,body.position.z,(unsigned long long)contactSteps);
+            }
+        }
         ImGui::Text("%zu pages | %zu pending | %zu jobs",pages.size(),missing,publication.outstanding());
         ImGui::Text("Clamps %llu | contacts %llu | failures %llu",
             (unsigned long long)clamps,(unsigned long long)blocks,(unsigned long long)failures);
@@ -568,6 +684,8 @@ void TerrainContact::configure(bool headless) {
         enabled=std::string_view(mode)=="baseline" || std::string_view(mode)=="nested" ||
                 std::string_view(mode)=="adaptive";
     else enabled=!headless && loadCameraCollision(cameraProfile());
+    if (auto* body=std::getenv("ISOLITH_CONTACT_BODY"))
+        showPanel=!headless && std::string_view(body)=="local";
     status=enabled ? Status::Pending : Status::Off;
     LOG_INFO("[Contact] camera collision requested={}",enabled);
 }
@@ -597,7 +715,7 @@ const char* TerrainContact::description() const {
     case Status::Off: return "Off. Free flight.";
     case Status::Ready: return "On. Capsule collision is active.";
     case Status::Pending: return "On. Waiting for local terrain coverage. Travel is guarded.";
-    case Status::Unsupported: return "Unavailable. This scene needs a terrain journal without legacy heightmaps or frozen layers.";
+    case Status::Unsupported: return "Unavailable. Check the terrain journal and voxel sources. Legacy heightmaps are unsupported.";
     case Status::Replay: return "Unavailable during camera replay.";
     case Status::Outside: return "Camera outside the terrain grid. Turn collision off to reposition.";
     case Status::Embedded: return "Capsule inside solid terrain. Turn collision off to reposition.";
@@ -651,10 +769,15 @@ void TerrainContact::update(void* device,EditorScene& scene,EditorCamera& camera
     auto edits=editsOf(registry);
     const auto settings=core::SceneSerializer::voxelSettingsOf(registry);
     const auto g=edits ? edits->terrain().grid() : compute::svo::VoxelEditGrid{};
-    if (!edits || !(g.pitch>0) ||
-        !registry.view<core::VoxelLayerComponent>().empty() || !settings.heightmapUri.empty()) {
+    const auto layers=registry.view<core::VoxelLayerComponent>();
+#ifdef VOXEL_DX12_ONLY
+    const bool unsupportedLayers=layers.size()!=dxcompute::Density::sources(registry).size();
+#else
+    const bool unsupportedLayers=!layers.empty();
+#endif
+    if (!edits || !(g.pitch>0) || unsupportedLayers || !settings.heightmapUri.empty()) {
         if (status!=Status::Unsupported)
-            LOG_WARN("[Contact] Capsule requires a terrain journal without legacy heightmap or frozen entity layers.");
+            LOG_WARN("[Contact] Capsule requires a bound terrain journal and supported voxel sources.");
         suspend(Status::Unsupported);
         return;
     }
@@ -681,7 +804,8 @@ void TerrainContact::update(void* device,EditorScene& scene,EditorCamera& camera
         s.centre=driven?target:start;
         s.goal=plus(s.centre,s.route);
         status=Status::Pending;
-        LOG_INFO("[Contact] binding scene={}",scene.currentPath());
+        LOG_INFO("[Contact] binding scene={} voxelLayers={} terrainRevision={} pitch={}",
+                 scene.currentPath(),layers.size(),edits->terrain().generation(),g.pitch);
     }
     s.syncModel(registry,settings,capture);
     auto delta=minus(target,s.centre);

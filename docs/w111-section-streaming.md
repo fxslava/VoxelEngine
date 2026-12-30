@@ -29,12 +29,12 @@ PageID dispatch each bind this plane on the last used row of
    moving the plane briefly outside the world retains recently drawn pages
    for the usual 24-tick grace window. This grants no additional slots.
    The renderer takes its section data from the post-fallback draw cover.
-4. The depth-tested cap writes a diagnostic G-buffer marker of 1.25.
-   PageID rejects this marker. During a cut it accepts only retained
-   terrain pixels with the terrain marker of 2 or greater. W6 material
-   feedback already requires a marker of at least 1.5. Both passes see
-   the depth-tested world positions, so an occluded surface behind an
-   opaque section does not become a request.
+4. As of Wave 13.1 the depth-tested cap marker of 1.25 identifies a
+   solid cut in PageID and procedural geology. It can contribute to
+   the current Vista without admitting the sky, raw field slices, empty
+   cavities or a hidden surface behind an opaque cut. The ordinary terrain
+   marker is 2 or greater. Other consumers, including grass, can still
+   distinguish the two surfaces. See [cut shading](w131-cuts.md).
 5. The usual fenced PageID readbacks continue during drags. Validate LOD
    and flattened index before constructing the key and reject fully hidden
    delayed hits before path refinement. An orientation change, side flip,
@@ -56,7 +56,7 @@ GPU waits. Each row describes one geometry tick.
 | vista_us | Host time for the Vista sweep, occupancy, budget and feedback refinement, ending before dependency expansion |
 | roots, rejected_roots | Funded roots and wholly clipped candidates before occupancy. Repeated counts describe the cached partition |
 | rejected_children | Refinement candidates culled before occupancy this tick |
-| feedback_ids, clipped_ids, invalid_ids | Delayed unique observations, valid but now hidden IDs, and malformed or out-of-grid IDs. Sky and cap pixels never enter the compact list |
+| feedback_ids, clipped_ids, invalid_ids | Delayed unique observations, valid but now hidden IDs, and malformed or out-of-grid IDs. Sky pixels never enter the compact list. Solid cap pixels qualify during inspection |
 | requested, parents, missing_requests | Desired leaves, extra ancestors, and outstanding admission candidates including dependencies |
 | resident, visible, fallback, uncovered | Allocated slots, CPU-selected draw keys, covering parents and unresolved leaves |
 | fills_total, evictions_total, refreshes_total | Cumulative ledger operations across all levels. Difference consecutive rows for churn. A fill reserves a slot and may await terrain I/O |

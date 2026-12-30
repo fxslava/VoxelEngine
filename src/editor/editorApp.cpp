@@ -806,6 +806,12 @@ namespace editor {
 #ifdef VOXEL_DX12_ONLY
         if (runOptions.headless && ParameterReplay::holdCamera(frameIndex)) return true;
         if (!runOptions.headless && std::getenv("ISOLITH_PRESENT_FLIGHT")) {
+            static const auto qualificationFov=std::getenv("ISOLITH_REVIEW_FOV");
+            if(qualificationFov) {
+                float degrees=float(std::atof(qualificationFov));
+                if(degrees>=10 && degrees<=125)
+                    camera.setLens(degrees*.01745329252f,camera.getNearPlane(),camera.getFarPlane());
+            }
             static route::QualificationFlight flight(std::getenv("ISOLITH_GEO_FLIGHT"));
             runOptions.exitAfterFrame=391;
             return flight.apply(camera,frameIndex,runOptions.exitAfterFrame);

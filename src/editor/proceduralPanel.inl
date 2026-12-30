@@ -679,7 +679,7 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
             if(color) {
                 draft.layer=mat::newId();
                 rows.push_back({draft.layer,"Colorization",0,rgb?d.id:0});
-            } else assign(rgb?0:d.id,distribution);
+            } else assign(rgb || (distribution && w.details!=DetailsKind::Field) ? 0 : d.id,distribution);
             inspect();
         }
         ImGui::EndDisabled();

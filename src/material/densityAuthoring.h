@@ -34,6 +34,14 @@ inline bool needsPrivateMask(const Stack& s,const Assignment& row,bool all,const
 }
 inline bool prepareDensity(Stack& s,Id selected,bool all,core::fields::Library& db) {
     using namespace core::fields;
+    bool needed=false;
+    for(auto& row:s.distributions) {
+        if((all || row.id==selected) && canAuthorDensity(row,db) && needsPrivateMask(s,row,all,db)) {
+            needed=true;
+            break;
+        }
+    }
+    if(!needed) return true;
     auto draft=s.distributions;
     std::vector<Id> created;
     std::set<std::string> names;

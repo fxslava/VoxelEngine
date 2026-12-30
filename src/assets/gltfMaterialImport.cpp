@@ -2,6 +2,7 @@
 
 #include "assets/materialLibrary.h"
 #include "core/logger.h"
+#include "core/assetInput.h"
 
 #if defined(_MSC_VER)
 #pragma warning(push)
@@ -60,7 +61,10 @@ namespace core {
         cgltf_options options = {};
         cgltf_data* data = nullptr;
 
-        if (cgltf_parse_file(&options, filepath.c_str(), &data) != cgltf_result_success) {
+        // Resolve only the read. Keep persisted texture URIs relative to the
+        // logical document so a moved scene can use its own asset map.
+        const auto sourcePath=core::assetInput(filepath).string();
+        if (cgltf_parse_file(&options, sourcePath.c_str(), &data) != cgltf_result_success) {
             if (data) cgltf_free(data);
             return false;
         }

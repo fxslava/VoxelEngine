@@ -2076,6 +2076,9 @@ namespace editor {
                 }
 
 #ifdef VOXEL_DX12_ONLY
+                if(frameCount==28 && sectionReplay().enabled() && std::getenv("ISOLITH_PLACER_INPUT") &&
+                   std::getenv("ISOLITH_GEO_PLACER_MESH"))
+                    editorUI.hierarchy().droppedAsset="file://assets/DamagedHelmet.gltf";
                 placer.tick(scene,undoHistory,camera,editorUI.viewportControls(),editorUI.contentBrowser(),
                     editorUI.hierarchy().droppedAsset,
                     *renderer.getAssets(),editorUI.shortcuts(),editorUI.hierarchy().modelQuery.capture,

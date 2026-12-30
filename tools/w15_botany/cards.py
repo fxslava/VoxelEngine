@@ -81,6 +81,37 @@ def raster(mesh, texture, width, height, layers, bounds, yaw, pitch=0, light=Fal
     return [Image.fromarray(row) for row in result]
 
 
+def box_projection(mesh, texture, radius, height, folder):
+    # The simplified rock spans unrelated islands of the author's UV chart.
+    # Choose the closest of six orthographic views per face and reproject its
+    # corners, avoiding stretched triangles between unrelated source islands.
+    middle = height * .5
+    scale = radius * 1.15
+    centered = {**mesh, "xyz":mesh["xyz"] - [0, 0, middle]}
+    axes = [(0, 0), (math.pi/2, 0), (math.pi, 0), (-math.pi/2, 0),
+            (0, math.pi/2), (0, -math.pi/2)]
+    atlas = Image.new("RGBA", (3*256, 2*256))
+    screens = []
+    for i, (yaw, pitch) in enumerate(axes):
+        c, s = math.cos(yaw), math.sin(yaw)
+        cp, sp = math.cos(pitch), math.sin(pitch)
+        screens.append([[c, s, 0], [-s*sp, c*sp, cp], [s*cp, -c*cp, sp]])
+        view = raster(centered, texture, 256, 256, 1, (-scale, scale, -scale, scale, scale), yaw, pitch)[0]
+        pixels = np.array(view)
+        nearest = ndimage.distance_transform_edt(pixels[:, :, 3] < 115, return_distances=False, return_indices=True)
+        atlas.paste(Image.fromarray(pixels[tuple(nearest)]), (i%3*256, i//3*256))
+    screens = np.array(screens)
+    for level, size in enumerate([144, 96, 64]):
+        data = np.load(temp / ("Rock" + str(level) + ".npz"))
+        points = data["xyz"][data["tris"]] - [0, 0, middle]
+        normals = np.cross(*np.diff(points, axis=1).transpose(1, 0, 2))
+        face = (normals @ screens[:, 2, :].T).argmax(axis=1)
+        tile = points @ screens[face, :2].transpose(0, 2, 1) / (2*scale) + .5
+        uv = (tile + np.column_stack((face % 3, 1-face//3))[:, None, :]) / [3, 2]
+        np.save(temp / f"rock_uv{level}.npy", uv)
+        atlas.resize((size*3, size*2), Image.Resampling.LANCZOS).save(folder / f"lod{level}.png")
+
+
 def generate(name):
     folder = dest / name
     folder.mkdir(exist_ok=True, parents=True)
@@ -91,8 +122,7 @@ def generate(name):
     height = xyz[:, 2].max()
     meta = {"source":len(mesh["tris"]), "radius":float(radius), "height":float(height)}
     if name == "Rock":
-        for i, size in enumerate([256, 128, 64]):
-            texture.resize((size, size), Image.Resampling.LANCZOS).save(folder / f"lod{i}.png")
+        box_projection(mesh, texture, radius, height, folder)
         return meta
 
     # Group texels by depth, then project from two perpendicular directions.
@@ -114,6 +144,13 @@ def generate(name):
                 rgba = np.array(tile)
                 boost = (1.7 if name in ["ShortGrass", "TallGrass", "Wildflower", "DryGrass"] else 1.15)
                 rgba[:, :, 3] = np.minimum(255, rgba[:, :, 3]*boost*(1+level*.2))
+                if name == "FloweringGrass":
+                    # The source contains a disconnected floating leaf. Reject
+                    # isolated islands in the lower half, retaining plume heads.
+                    alpha = rgba[:, :, 3]
+                    labels, _ = ndimage.label(ndimage.maximum_filter(alpha, 5) >= 115)
+                    keep = np.bincount(labels.flatten())[labels] > .025 * size**2
+                    alpha[(~keep) & (np.arange(alpha.shape[0])[:, None] > size*.45)] = 0
                 atlas.paste(Image.fromarray(rgba), (i*size+2, axis*size+2))
         rgba = np.array(atlas)
         # Fill edge colors into transparent gutters so filtering cannot create black halos.
@@ -129,3 +166,4 @@ if __name__ == "__main__":
         print(plant, flush=True)
         manifest[plant] = generate(plant)
     (temp / "fit.json").write_text(json.dumps(manifest), encoding="utf-8")
+

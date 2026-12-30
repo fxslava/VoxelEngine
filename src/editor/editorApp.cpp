@@ -1881,6 +1881,8 @@ namespace editor {
 #ifdef VOXEL_DX12_ONLY
         ResizeReplay resizeReplay;
         const bool exerciseResize=core::graphicsOption("ISOLITH_GEO_RESIZE_TEST",0,0,1)!=0;
+#else
+        constexpr bool exerciseResize=false;
 #endif
         while (mainWindow.processMessages()) {
             const auto clockUs=[] {
@@ -2299,7 +2301,9 @@ namespace editor {
             uint32_t viewportHeight = 0;
             bool viewportResized = editorUI.consumeViewportResize(viewportWidth, viewportHeight);
 
-            if (runOptions.headless) {
+            // --exit-after-frame selects a fixed headless resolution. The resize
+            // replay still needs the actual dock dimensions between target sweeps.
+            if (runOptions.headless && !exerciseResize) {
                 viewportWidth  = runOptions.headlessWidth;
                 viewportHeight = runOptions.headlessHeight;
                 static const bool stress=std::getenv("ISOLITH_CINE_RESIZE_TEST")!=nullptr;

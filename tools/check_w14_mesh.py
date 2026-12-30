@@ -19,7 +19,9 @@ def oriented_triangles(mesh):
 
 
 def inspect_mesh(path):
-    mesh = trimesh.load_mesh(path, process=False)
+    # Keep authored position indices at UV and per-face normal seams.
+    # Otherwise Trimesh splits shared positions into rendering vertices.
+    mesh = trimesh.load_mesh(path, process=False, maintain_order=True)
     edges = np.bincount(mesh.edges_unique_inverse)
     report = {
         "path": str(path),

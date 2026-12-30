@@ -1,5 +1,6 @@
 // Standalone CPU checks, C++17. Link with src/geometry/mesh.cpp.
 // test_w14_mesh <new-output-directory>
+// test_w14_mesh --roundtrip <in.obj> <new-output-directory>
 // test_w14_mesh --import <in.obj> <out.isomesh> <report.json>
 #include "geometry/mesh.h"
 #include <nlohmann/json.hpp>
@@ -9,6 +10,10 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#endif
 
 using namespace geometry;
 using json=nlohmann::json;
@@ -173,6 +178,8 @@ void run(const fs::path& dir) {
     check(report.nonManifoldEdges>0 && report.components==1,"Missing non-manifold edge.");
     malformed=cube;
     addBox(malformed,1,1,1,1);
+    expect("unwelded-point-contact",malformed,false);
+    check(report.error.find("intersection")!=std::string::npos,"Missed a coincident unshared vertex.");
     MeshOptions weld=solid();
     weld.weld=true;
     expect("nonmanifold-vertex",malformed,false,weld);
@@ -184,6 +191,10 @@ void run(const fs::path& dir) {
     malformed=cube;
     addBox(malformed,-.25f,1,-.25f,.5f);
     expect("coplanar-overlap",malformed,false);
+    malformed=cube;
+    malformed.positions[0]={.5f,.5f,-1};
+    expect("coplanar-fold",malformed,false);
+    check(report.error.find("intersection")!=std::string::npos,"Missed overlap across a shared edge.");
     malformed=cube;
     malformed.positions.push_back(malformed.positions[0]);
     malformed.indices[0]=8;
@@ -229,20 +240,100 @@ void run(const fs::path& dir) {
         check(!importObj(path,{},concave,report) && concave.id==original && !report.error.empty(),
               std::string("Accepted malformed OBJ. ")+bad);
     }
-    auto large=parametric(true,256,128);
+    auto custom=solid();
+    custom.triangleLimit=65536;
+    auto previous=parametric(true,256,128);
+    expect("explicit-65536",previous,true,custom);
+    auto large=parametric(true,250,200);
     expect("limit",large,true);
-    auto over=parametric(true,257,128);
+    check(report.triangles==defaultSolidTriangleLimit,"Default triangle limit changed.");
+    expect("explicit-65536-reject",large,false,custom);
+    auto asset=dir/"limit.isomesh";
+    check(saveMesh(asset,large,error),error);
+    Mesh restored;
+    check(!loadMesh(asset,restored,report,custom.triangleLimit),"Custom asset load limit ignored.");
+    check(loadMesh(asset,restored,report) && restored.id==large.id,"Default asset limit mismatch.");
+    check(!decodeMesh(encodeMesh(large),restored,report,custom.triangleLimit) &&
+          restored.id==large.id,"Custom embedded limit ignored or load was not transactional.");
+    auto over=parametric(true,251,200);
     expect("over-limit",over,false);
     expect("over-limit-static",over,true,{});
-    auto custom=solid();
-    custom.triangleLimit=66000;
+    custom.triangleLimit=101000;
     expect("over-limit-explicit",over,true,custom);
     writeJson(dir/"validation.json",results);
 }
 
+void roundTripFile(const fs::path& input,const fs::path& dir) {
+    check(fs::create_directories(dir),"Use a fresh output directory.");
+    Mesh m;
+    MeshReport report;
+    auto start=Clock::now();
+    bool valid=importObj(input,solid(),m,report);
+    const auto importMs=elapsed(start);
+    auto result=encodeReport(report);
+    result["id"]=m.id;
+    result["importIncludingValidationMs"]=importMs;
+    result["inputBytes"]=fs::file_size(input);
+    result["defaultTriangleLimit"]=defaultSolidTriangleLimit;
+    auto stage=[&](const std::string& name) {
+        result["timingMs"][name]=elapsed(start);
+#ifdef _WIN32
+        PROCESS_MEMORY_COUNTERS_EX usage{};
+        check(GetProcessMemoryInfo(GetCurrentProcess(),reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&usage),
+                                  sizeof(usage))!=0,"Cannot read process memory counters.");
+        result["cumulativePeakWorkingSetBytes"][name]=usage.PeakWorkingSetSize;
+        result["cumulativePeakCommitBytes"][name]=usage.PeakPagefileUsage;
+#endif
+    };
+    stage("importWithValidation");
+    const auto path=dir/"roundtrip.json";
+    writeJson(path,result);
+    check(valid,report.error);
+    auto asset=dir/"roundtrip.isomesh";
+    std::string error;
+    start=Clock::now();
+    check(saveMesh(asset,m,error),error);
+    stage("writeAsset");
+    result["assetBytes"]=fs::file_size(asset);
+    auto id=m.id;
+    auto volume=report.volume;
+    m={};
+    start=Clock::now();
+    check(loadMesh(asset,m,report),report.error);
+    stage("readAssetWithValidation");
+    check(m.id==id && report.volume==volume,"Saved mesh changed on load.");
+    start=Clock::now();
+    check(prepareMesh(m,solid(),report),report.error);
+    stage("validateInMemory");
+    check(m.id==id && report.volume==volume,"Mesh changed on repeated validation.");
+    start=Clock::now();
+    auto embedded=encodeMesh(m);
+    stage("encodeSceneValue");
+    m={};
+    start=Clock::now();
+    check(decodeMesh(embedded,m,report),report.error);
+    stage("decodeSceneValueWithValidation");
+    check(m.id==id && report.volume==volume,"Embedded mesh changed on load.");
+    embedded.clear();
+    auto obj=dir/"roundtrip.obj";
+    start=Clock::now();
+    check(exportObj(obj,m,error),error);
+    stage("exportObj");
+    m={};
+    start=Clock::now();
+    check(importObj(obj,solid(),m,report),report.error);
+    stage("reimportObjWithValidation");
+    check(m.id==id && report.volume==volume,"OBJ changed mesh identity or volume.");
+    result["unchangedIdAndVolume"]=true;
+    writeJson(path,result);
+    std::cout<<result.dump(2)<<'\n';
+}
+
 int main(int argc,char** argv) {
     try {
-        if (argc==5 && std::string(argv[1])=="--import") {
+        if (argc==4 && std::string(argv[1])=="--roundtrip") {
+            roundTripFile(fs::u8path(argv[2]),fs::u8path(argv[3]));
+        } else if (argc==5 && std::string(argv[1])=="--import") {
             Mesh mesh;
             MeshReport report;
             auto start=Clock::now();

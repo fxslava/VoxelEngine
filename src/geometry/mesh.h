@@ -7,6 +7,8 @@
 #include <vector>
 
 namespace geometry {
+    inline constexpr uint32_t defaultSolidTriangleLimit = 100'000;
+
     // Position topology is never split at OBJ normal, texture or group seams.
     // Index streams are either absent or parallel to indices, with UINT32_MAX
     // denoting a missing attribute at an individual corner.
@@ -32,7 +34,7 @@ namespace geometry {
         bool orient = false;  // Consistent winding, inward on odd nesting levels.
         bool zUp = false;     // OBJ Z up to engine Y up, preserving handedness.
         float scale = 1;
-        uint32_t triangleLimit = 65536;
+        uint32_t triangleLimit = defaultSolidTriangleLimit;
     };
 
     struct MeshReport {
@@ -54,7 +56,7 @@ namespace geometry {
 
     nlohmann::json encodeReport(const MeshReport&);
     nlohmann::json encodeMesh(const Mesh&);
-    bool decodeMesh(const nlohmann::json&, Mesh&, MeshReport&, uint32_t triangleLimit = 65536);
+    bool decodeMesh(const nlohmann::json&, Mesh&, MeshReport&, uint32_t triangleLimit = defaultSolidTriangleLimit);
     bool saveMesh(const std::filesystem::path&, const Mesh&, std::string& error);
-    bool loadMesh(const std::filesystem::path&, Mesh&, MeshReport&, uint32_t triangleLimit = 65536);
+    bool loadMesh(const std::filesystem::path&, Mesh&, MeshReport&, uint32_t triangleLimit = defaultSolidTriangleLimit);
 }

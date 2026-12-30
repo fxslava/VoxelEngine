@@ -1,6 +1,7 @@
 #pragma once
 #include <nlohmann/json.hpp>
 #include <map>
+#include <chrono>
 #include <memory>
 #include <string>
 #include <vector>
@@ -27,7 +28,8 @@ namespace editor {
         std::map<std::string,std::vector<uint64_t>> namedSelections;
         Json staged;
         uint64_t baseRevision = 0;
-        std::string groupName;
+        std::string groupName, owner;
+        std::chrono::steady_clock::time_point expires;
         uint64_t operation = 0;
         std::string pendingPath, fileError;
         bool replacing = false;

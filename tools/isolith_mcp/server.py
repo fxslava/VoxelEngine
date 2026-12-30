@@ -8,6 +8,7 @@ import struct
 import sys
 import threading
 import time
+import uuid
 
 TOOLS = {
     "inspect": "Discover this editor's capabilities and command schemas. Start with empty arguments.",
@@ -116,6 +117,7 @@ def descriptions():
 class Server:
     def __init__(self, instance, timeout, transport=exchange):
         self.instance = instance_name(instance)
+        self.client = uuid.uuid4().hex
         self.timeout = timeout
         self.transport = transport
         self.pending = {}
@@ -197,7 +199,7 @@ class Server:
             if ident in self.pending or len(self.pending) >= 64:
                 return self.send(ident, error=(-32001, "Duplicate id or queue full"))
             cancelled = self.pending[ident] = threading.Event()
-            self.pool.submit(self.call, ident, dict(tool=name, args=args), cancelled,
+            self.pool.submit(self.call, ident, dict(tool=name, args=args, client=self.client), cancelled,
                              time.monotonic() + self.timeout)
 
     def run(self):

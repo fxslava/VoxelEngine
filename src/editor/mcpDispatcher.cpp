@@ -2,6 +2,8 @@
 #include "editor/editorApp.h"
 #include "scene/sceneSerializer.h"
 #include <filesystem>
+#include <utility>
+#include "core/assetInput.h"
 #include <stdexcept>
 
 namespace editor {
@@ -29,6 +31,7 @@ std::string scenePath(const Json& args) {
 }
 
 void McpDispatcher::tick() {
+    if (!staged.is_null() && std::chrono::steady_clock::now() >= expires) staged=nullptr;
     if (pendingPath.empty() || app.scene.fileBusy()) return;
     fileError=app.scene.diagnostic();
     if (fileError.empty() && app.scene.currentPath()!=pendingPath)
@@ -83,7 +86,7 @@ Json McpDispatcher::document(const Json& args) {
         namespace fs=std::filesystem;
         if (path.empty() || fs::path(path).parent_path()!=fs::path("assets/scenes") ||
             !fs::exists(fs::path(path).parent_path()) ||
-            fs::is_symlink(path) || (op!="save" && (fs::exists(path) || path==scene.currentPath())))
+            fs::is_symlink(path) || (op!="save" && (fs::exists(core::assetInput(fs::path(path))) || path==scene.currentPath())))
             throw std::invalid_argument("Use Save As with a fresh private scene filename");
         if (op=="save" && !fs::exists(path))
             throw std::invalid_argument("Use Save As before writing a mapped scene");
@@ -182,6 +185,13 @@ Json McpDispatcher::dispatch(const Json& request) {
         return result;
     }
     if (app.mode!=EditorMode::Edit) throw std::runtime_error("Stop simulation first");
+    const auto client=request.value("client","in-process");
+    if (!staged.is_null() && client!=owner && tool!="get" && tool!="query")
+        throw std::runtime_error("Another client has a pending transaction");
+    if (tool=="history" && args.value("op","")=="begin" && staged.is_null()) {
+        owner=client;
+        expires=std::chrono::steady_clock::now()+std::chrono::minutes(2);
+    }
     if (tool=="scene") return document(args);
     if (tool=="history") return history(args);
     if (app.scene.fileBusy()) throw std::runtime_error("Scene file busy");

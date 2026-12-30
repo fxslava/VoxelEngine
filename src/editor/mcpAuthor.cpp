@@ -1130,11 +1130,8 @@ nlohmann::json McpDispatcher::author(const std::string& tool, const nlohmann::js
         return resultFor(scene,e);
     }
     if (tool == "asset" && op == "duplicate") {
-        if (r.all_of<core::VoxelNodeComponent>(e)) return resultFor(scene,undo.duplicateTree(e));
-        auto copy = scene.duplicate(e);
+        auto copy = app.editorUI.hierarchy().duplicateWithUndo(e);
         require(copy != entt::null,"Duplicate rejected");
-        undo.recordCreate(copy,"Duplicate mesh");
-        scene.select(copy);
         return resultFor(scene,copy);
     }
     if (tool == "delete") {

@@ -601,7 +601,7 @@ namespace editor {
 #ifdef VOXEL_DX12_ONLY
         if (std::exchange(viewportPanel.exportBox,false)) geometryPanel.inspectBox();
         if (std::exchange(sceneHierarchy.exportMesh,false)) geometryPanel.exportSelection(*scene);
-        geometryPanel.draw(*scene, *undo);
+        geometryPanel.draw(*scene, assetBrowser, showContentBrowser);
 #endif
         drawToolbar();
 
@@ -702,7 +702,7 @@ namespace editor {
             if (ImGui::MenuItem("Save Scene As...", keyboard.labelFor(EditorAction::SaveSceneAs))) saveScene( true);
             ImGui::Separator();
 #ifdef VOXEL_DX12_ONLY
-            geometryPanel.menu(*scene);
+            geometryPanel.menu(*scene, assetBrowser);
             ImGui::Separator();
 #endif
             if (ImGui::MenuItem("Exit", "Alt+F4")) exitRequested = true;

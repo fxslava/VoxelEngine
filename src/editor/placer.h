@@ -1,5 +1,6 @@
 #pragma once
 #include "editor/placerGeometry.h"
+#include "editor/geometryPlacement.h"
 #include "editor/commands/editorUndo.h"
 #include "editor/modelQuery.h"
 #include "editor/panels/viewportPanel.h"
@@ -15,6 +16,8 @@ class Placer {
     using Mode=ViewportPanel::Mode;
     using A=EditorAction;
     Geometry geometry;
+    ::geometry::Asset embedded;
+    int operation=0;
     std::shared_ptr<core::AssetHandle> handle;
     Kind kind=Kind::Box;
     std::string uri="technical://Box",name="Box";
@@ -44,21 +47,24 @@ class Placer {
     void assign(const AssetEntry& asset,core::AssetManager& assets,ViewportPanel& view) {
         Kind next=Kind::Count;
         for(unsigned i=0;i<unsigned(Kind::Count);i++)
-            if(asset.uri==std::string("technical://")+core::kVoxelPrimitiveKindNames[i])
+            if(i!=unsigned(Kind::Mesh) && asset.uri==std::string("technical://")+core::kVoxelPrimitiveKindNames[i])
                 next=core::toVoxelPrimitiveKind(i);
-        if(next==Kind::Count && asset.kind!=AssetKind::Mesh) return;
+        if(!asset.embedded && next==Kind::Count && asset.kind!=AssetKind::Mesh) return;
         view.switchMode(Mode::Placer);
         if(view.editMode()!=Mode::Placer) return;
         cancel();
-        if(asset.uri==uri && !geometry.indices.empty()) return;
+        if(asset.uri==uri && asset.embedded==embedded && !geometry.indices.empty()) return;
+        embedded=asset.embedded;
+        operation=0;
         uri=asset.uri;
         name=asset.displayName;
         kind=next;
         handle.reset(); geometry={}; settings={}; zoom=1;
         refit=true;
         status.clear();
-        loading=kind==Kind::Count;
-        if(!loading) geometry.primitive(kind);
+        loading=!embedded && kind==Kind::Count;
+        if(embedded) geometry.mesh(embedded->positions,embedded->indices);
+        else if(!loading) geometry.primitive(kind);
         else handle=assets.loadMeshAsync(uri);
     }
     void assignUri(const std::string& id,const AssetBrowser& browser,core::AssetManager& assets,ViewportPanel& view) {
@@ -74,7 +80,7 @@ class Placer {
             if(geometry.indices.empty()) status="Mesh unavailable or empty";
         }
         if(refit && !geometry.indices.empty()) {
-            fitted=fit(handle?handle->previewVertices:geometry.vertices,settings,radius);
+            fitted=fit(embedded?embedded->positions:handle?handle->previewVertices:geometry.vertices,settings,radius);
             refit=false;
         }
     }
@@ -135,7 +141,7 @@ class Placer {
             ImGui::SetNextItemWidth(-1);
             if(ImGui::BeginCombo("##asset",name.c_str())) {
                 for(const auto& item:browser.entries()) {
-                    if(item.kind!=AssetKind::Mesh && item.uri.rfind("technical://",0)!=0) continue;
+                    if(!item.embedded && item.kind!=AssetKind::Mesh && item.uri.rfind("technical://",0)!=0) continue;
                     ImGui::PushID(item.uri.c_str());
                     if(ImGui::Selectable(item.displayName.c_str(),item.uri==uri)) assign(item,assets,view);
                     ImGui::PopID();
@@ -148,6 +154,15 @@ class Placer {
                 if(auto* p=ImGui::AcceptDragDropPayload(kAssetDragDropId))
                     assignUri(static_cast<const char*>(p->Data),browser,assets,view);
                 ImGui::EndDragDropTarget();
+            }
+            if(embedded && embedded->solid) {
+                ImGui::SetNextItemWidth(-87);
+                if(ImGui::Combo("CSG",&operation,core::kVoxelBlendModeNames,int(core::VoxelBlendMode::Count))) {
+                    // A cutter must straddle the hit plane to remove material.
+                    settings.anchor=(operation==0 || operation==3) ? 0 : 1;
+                    refit=true;
+                    cancel();
+                }
             }
             if(ImGui::RadioButton("Stamp",!rotate)) { rotate=false; cancel(); }
             ImGui::SameLine();
@@ -181,28 +196,35 @@ class Placer {
     }
 
     void commit(EditorScene& scene,EditorUndo& undo,ViewportPanel& view) {
-        if(kind!=Kind::Count && !scene.canAddNodes(2,true)) {
+        if((kind!=Kind::Count || (embedded && embedded->solid)) && !scene.canAddNodes(2,true)) {
             status="DX12 node or primitive limit reached.";
             return;
         }
         const auto transform=fitted.place(frame,angle);
-        const auto e=kind==Kind::Count ? scene.instantiateMesh(uri,name,transform.position)
-                                       : scene.instantiateCsgPrimitive(kind,name,transform.position);
-        if(e==entt::null) return;
-        scene.registry().get<core::transform>(e)=transform;
-        if(kind==Kind::Rock) scene.registry().get<core::VoxelRockComponent>(e).seed=Geometry::rockSeed;
-        if(kind!=Kind::Count) {
-            auto root=scene.wrapInProceduralLayer(e);
-            auto& order=scene.registry().get<core::ProceduralLayerComponent>(root).layerOrder;
-            for(auto layer:scene.registry().view<core::ProceduralLayerComponent>()) {
-                auto existing=scene.registry().get<core::ProceduralLayerComponent>(layer).layerOrder;
-                if(layer!=root && existing>=order) order=existing==INT32_MAX?existing:existing+1;
+        if(embedded) {
+            if(instantiateGeometry(scene,undo,embedded->id,transform,core::toVoxelBlendMode(operation),name)==entt::null) {
+                status="Cannot place this asset in the current scene.";
+                return;
             }
-            scene.select(e);
-            undo.recordCreateWrapped(e,root,"Place primitive");
         } else {
-            scene.select(e);
-            undo.recordCreate(e,"Place mesh");
+            const auto e=kind==Kind::Count ? scene.instantiateMesh(uri,name,transform.position)
+                                           : scene.instantiateCsgPrimitive(kind,name,transform.position);
+            if(e==entt::null) return;
+            scene.registry().get<core::transform>(e)=transform;
+            if(kind==Kind::Rock) scene.registry().get<core::VoxelRockComponent>(e).seed=Geometry::rockSeed;
+            if(kind!=Kind::Count) {
+                auto root=scene.wrapInProceduralLayer(e);
+                auto& order=scene.registry().get<core::ProceduralLayerComponent>(root).layerOrder;
+                for(auto layer:scene.registry().view<core::ProceduralLayerComponent>()) {
+                    auto existing=scene.registry().get<core::ProceduralLayerComponent>(layer).layerOrder;
+                    if(layer!=root && existing>=order) order=existing==INT32_MAX?existing:existing+1;
+                }
+                scene.select(e);
+                undo.recordCreateWrapped(e,root,"Place primitive");
+            } else {
+                scene.select(e);
+                undo.recordCreate(e,"Place mesh");
+            }
         }
         view.workspace.inspect(DetailsKind::Object);
         scene.markDirty();
@@ -240,12 +262,28 @@ class Placer {
 
 public:
     Placer() { geometry.primitive(kind); }
+    void replayTransform(bool cut) {
+        if (!embedded || !embedded->solid) throw std::runtime_error("Placer did not receive Mesh Solid");
+        operation=cut?1:0;
+        settings.anchor=1;
+        settings.scale={1.12f,1.5f,.93f};
+        settings.degrees.y=18;
+        radius=4.2f;
+        refit=true;
+    }
     void shutdown() { query.shutdown(); sampler={}; handle.reset(); }
 
     void tick(EditorScene& scene,EditorUndo& undo,EditorCamera& camera,ViewportPanel& view,
               AssetBrowser& browser,std::string& outlinerDrop,core::AssetManager& assets,EditorShortcuts& keys,
               const ModelQuery::Factory& capture,bool blocked) {
         blocked|=scene.fileBusy() || view.manipulating() || keys.modalActive() || keys.strokeDown();
+        if(embedded && geometryLibrary(scene).resolve(uri)!=embedded) {
+            cancel();
+            embedded.reset();
+            geometry={};
+            name="Choose an asset";
+            uri.clear();
+        }
         AssetEntry request;
         std::string dropped;
         if(!blocked) {

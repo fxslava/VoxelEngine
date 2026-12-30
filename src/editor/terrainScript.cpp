@@ -325,6 +325,17 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         return ++index==commands->list.size();
     }
 #ifdef VOXEL_DX12_ONLY
+    if (op=="geometryMotion") {
+        auto e=scene.selection();
+        auto& world=scene.registry();
+        if (!world.valid(e) || !world.all_of<core::VoxelMeshComponent>(e))
+            throw std::runtime_error("Expected selected Mesh Solid");
+        auto& pose=world.get<core::transform>(e);
+        pose.position.x+=.125f;
+        pose.rotation.y+=.015f;
+        scene.markDirty();
+        return ++index==commands->list.size();
+    }
     if (op=="geometryTest") {
         geometryTest::run(scene,history,factory(true),action,eye,geometryDevice);
         previewGeometry = action.value("preview",false);
@@ -537,7 +548,7 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
             auto kind=core::VoxelPrimitiveKind::Count;
             for (unsigned i=0;i<unsigned(core::VoxelPrimitiveKind::Mesh);++i)
                 if (shape==core::kVoxelPrimitiveKindNames[i]) kind=core::toVoxelPrimitiveKind(i);
-            if (kind==core::VoxelPrimitiveKind::Count) throw std::invalid_argument("Unknown primitive");
+            if (kind==core::VoxelPrimitiveKind::Count || kind==core::VoxelPrimitiveKind::Mesh) throw std::invalid_argument("Unknown primitive");
             auto e=scene.instantiateCsgPrimitive(kind,shape,vector(action.at("center")));
             if (e==entt::null) throw std::runtime_error("Cannot instantiate "+name);
             auto& t=world.get<core::transform>(e);

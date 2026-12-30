@@ -7,15 +7,15 @@
 
 namespace editor {
     class EditorScene;
-    class EditorUndo;
+    class AssetBrowser;
 
     class GeometryPanel {
         enum class Page { Import, Library, Terrain, Box };
         Page page = Page::Library;
         bool open = false, focus = false, region = false, saveSolid = false;
-        float yaw = -.65f, pitch = .6f;
+        std::string added;
         uint64_t sceneVersion = 0;
-        int lod = 0, axis = 0, blend = 0;
+        int lod = 0, axis = 0;
         float scale = 1;
         std::string selected, message;
         std::deque<std::filesystem::path> dropped;
@@ -33,17 +33,17 @@ namespace editor {
         void show(Page target);
         void accept(EditorScene&, geometry::Mesh);
         void importFile(EditorScene&, const std::filesystem::path&);
-        void drawAssets(EditorScene&, EditorUndo&);
+        void drawAssets(EditorScene&, AssetBrowser&);
         void drawTerrain(EditorScene&);
     public:
         ~GeometryPanel() { shutdown(); }
         std::function<dxcompute::TerrainSampler()> capture;
-        void menu(EditorScene&);
+        void menu(EditorScene&, const AssetBrowser&);
         void exportSelection(EditorScene&);
         void inspectAssets() { if (!job.valid()) show(Page::Library); }
         void inspectBox() { if (!job.valid()) show(Page::Box); }
         void drop(const std::wstring&);
-        void draw(EditorScene&, EditorUndo&);
+        void draw(EditorScene&, AssetBrowser&, bool& showBrowser);
         void shutdown();
     };
 }

@@ -2095,13 +2095,23 @@ namespace editor {
                 }
 
 #ifdef VOXEL_DX12_ONLY
+                auto& library=geometryLibrary(scene);
+                editorUI.contentBrowser().syncGeometry(library);
+                const bool geometryReplay=sectionReplay().enabled() && std::getenv("ISOLITH_PLACER_INPUT") &&
+                    std::getenv("ISOLITH_GEO_DIRECT");
+                if(geometryReplay && frameCount==28) {
+                    auto solid=std::find_if(library.assets.begin(),library.assets.end(),[](auto& item){return item.second->solid;});
+                    if(solid==library.assets.end() || !editorUI.contentBrowser().selectGeometry(solid->first,true))
+                        throw std::runtime_error("Mesh Solid absent in Asset Manager");
+                }
+                if(geometryReplay && (frameCount==32 || frameCount==66)) placer.replayTransform(frameCount==66);
                 if(frameCount==28 && sectionReplay().enabled() && std::getenv("ISOLITH_PLACER_INPUT") &&
                    std::getenv("ISOLITH_GEO_PLACER_MESH"))
                     editorUI.hierarchy().droppedAsset="file://assets/DamagedHelmet.gltf";
                 placer.tick(scene,undoHistory,camera,editorUI.viewportControls(),editorUI.contentBrowser(),
                     editorUI.hierarchy().droppedAsset,
                     *renderer.getAssets(),editorUI.shortcuts(),editorUI.hierarchy().modelQuery.capture,
-                    terrainPanel.busy() || !runOptions.terrainScript.empty() || editorUI.mode()!=EditorMode::Edit);
+                    terrainPanel.busy() || (!geometryReplay && !runOptions.terrainScript.empty()) || editorUI.mode()!=EditorMode::Edit);
 #endif
                 processEditorActions();
 #ifdef VOXEL_DX12_ONLY

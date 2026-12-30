@@ -117,6 +117,7 @@ namespace editor {
 
     void AssetBrowser::rescan() {
         catalogue.clear();
+        firstMesh.reset(); meshCount=0;
         scanError.clear();
         scanned = true;
 
@@ -139,7 +140,9 @@ namespace editor {
             if (!find(entry.uri)) catalogue.push_back(std::move(entry));
         }
 #ifdef VOXEL_DX12_ONLY
-        for (const auto* name : core::kVoxelPrimitiveKindNames) {
+        for (unsigned i=0; i<unsigned(core::VoxelPrimitiveKind::Count); ++i) {
+            if (core::toVoxelPrimitiveKind(i)==core::VoxelPrimitiveKind::Mesh) continue;
+            const auto* name = core::kVoxelPrimitiveKindNames[i];
             AssetEntry entry;
             entry.displayName = name;
             entry.kind = AssetKind::Technical;
@@ -162,6 +165,41 @@ namespace editor {
             rescan();
         }
         selectedUri = uri;
+    }
+
+    void AssetBrowser::syncGeometry(const geometry::Library& library) {
+        // Scene libraries are append-only and their assets are immutable.
+        auto first = library.assets.empty() ? nullptr : library.assets.begin()->second;
+        if (meshCount==library.assets.size() && firstMesh==first) return;
+        firstMesh=first;
+        meshCount=library.assets.size();
+        catalogue.erase(std::remove_if(catalogue.begin(),catalogue.end(),
+            [](const AssetEntry& e) { return bool(e.embedded); }), catalogue.end());
+        for (auto& [id,asset] : library.assets) {
+            AssetEntry entry;
+            entry.embedded=asset;
+            entry.uri="geometry://"+id;
+            entry.relativePath=asset->source+"   "+id;
+            entry.displayName=fs::u8path(asset->source).stem().u8string()+
+                (asset->solid ? " (Solid) " : " (Static) ")+id.substr(id.size()-6);
+            entry.kind=asset->solid ? AssetKind::Technical : AssetKind::Mesh;
+            catalogue.push_back(std::move(entry));
+        }
+        if (selectedUri.rfind("geometry://",0)==0 && !find(selectedUri)) selectedUri.clear();
+        if (spawnRequest.embedded && library.resolve(spawnRequest.uri)!=spawnRequest.embedded) {
+            spawnPending=false;
+            spawnRequest={};
+        }
+    }
+
+    bool AssetBrowser::selectGeometry(const std::string& id, bool place) {
+        const auto* item=find("geometry://"+id);
+        if (!item) return false;
+        selectedUri=item->uri;
+        filter=int(item->kind)+1;
+        searchBuffer[0]=0;
+        if (place) { spawnRequest=*item; spawnPending=true; }
+        return true;
     }
 
     void AssetBrowser::refreshDocument() {
@@ -193,7 +231,7 @@ namespace editor {
     }
 
     void AssetBrowser::requestLoad(const AssetEntry& entry) {
-        if (!assets) return;
+        if (!assets || entry.embedded) return;
 
         switch (entry.kind) {
         case AssetKind::Geology:
@@ -229,7 +267,7 @@ namespace editor {
     }
 
     bool AssetBrowser::matchesFilter(const AssetEntry& entry) const {
-        if (filter && int(entry.kind)+1 != filter) return false;
+        if (filter && int(entry.kind)+1 != filter && !(entry.embedded && filter==int(AssetKind::Mesh)+1)) return false;
         if (searchBuffer[0] == '\0') return true;
         return toLower(entry.displayName).find(toLower(searchBuffer)) != std::string::npos;
     }
@@ -295,8 +333,18 @@ namespace editor {
         if (ImGui::GetContentRegionAvail().x > 615) ImGui::SameLine();
         if (ImGui::Button("Open...")) {
             const auto path = openFileDialog(ImGui::GetMainViewport()->PlatformHandleRaw,"Open asset",
-                "Assets\0*.isomat;*.glb;*.gltf;*.mat;*.png;*.jpg;*.jpeg;*.bmp;*.tga;*.r16;*.r32;*.raw\0");
+#ifdef VOXEL_DX12_ONLY
+                "Assets\0*.obj;*.isomesh;"
+#else
+                "Assets\0"
+#endif
+                "*.isomat;*.glb;*.gltf;*.mat;*.png;*.jpg;*.jpeg;*.bmp;*.tga;*.r16;*.r32;*.raw\0");
             if (!path.empty()) {
+                auto ext=toLower(fs::u8path(path).extension().string());
+                if (ext==".obj" || ext==".isomesh") {
+                    geometryPath=path;
+                    return;
+                }
                 remember(path);
                 if (const auto* entry = find(selectedUri)) {
                     requestLoad(*entry);
@@ -328,6 +376,7 @@ namespace editor {
     }
 
     ImTextureID AssetBrowser::previewFor(const AssetEntry& entry, bool hovered) {
+        if (entry.embedded) return 0;
         if (!thumbnails) return 0;
 
         constexpr uintmax_t kPreviewLoadLimitBytes = 32ull * 1024 * 1024;
@@ -426,8 +475,11 @@ namespace editor {
             }
             if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                 requestLoad(entry);
-                spawnRequest = entry;
-                spawnPending = entry.kind==AssetKind::Mesh || entry.kind==AssetKind::Technical;
+                if (entry.embedded) selectGeometry(entry.embedded->id,true);
+                else {
+                    spawnRequest = entry;
+                    spawnPending = entry.kind==AssetKind::Mesh || entry.kind==AssetKind::Technical;
+                }
             }
 
             const bool draggable = entry.kind == AssetKind::Mesh
@@ -473,7 +525,7 @@ namespace editor {
                                   3.0f, 0, 2.0f);
             }
 
-            const char* kindText = kindLabel(entry.kind);
+            const char* kindText = entry.embedded ? (entry.embedded->solid ? "SOLID" : "STATIC") : kindLabel(entry.kind);
             const ImVec2 kindSize = ImGui::CalcTextSize(kindText);
 
             {
@@ -485,7 +537,7 @@ namespace editor {
                                   IM_COL32(255, 255, 255, 210), kindText);
             }
 
-            const StateBadge badge = entry.geologyId || entry.kind==AssetKind::Technical ?
+            const StateBadge badge = entry.embedded || entry.geologyId || entry.kind==AssetKind::Technical ?
                 StateBadge{"Ready",{.42f,.76f,.45f,1.f}} : stateBadge(assets, entry.uri);
             drawList->AddCircleFilled(ImVec2(iconMax.x - 9.0f, iconMin.y + 9.0f), 4.0f,
                                       ImGui::GetColorU32(badge.color));

@@ -1,8 +1,10 @@
 #pragma once
 #include <cstdint>
+#include "geometry/library.h"
 #include <imgui.h>
 #include <string>
 #include <vector>
+#include <utility>
 
 namespace core { class AssetManager; class MaterialLibrary; }
 
@@ -29,6 +31,7 @@ namespace editor {
         AssetKind kind = AssetKind::Other;
         uintmax_t sizeBytes = 0;
         uint64_t geologyId = 0;
+        geometry::Asset embedded;
     };
 
     class AssetBrowser {
@@ -40,6 +43,10 @@ namespace editor {
 
         void rescan();
         void refreshDocument();
+        void syncGeometry(const geometry::Library&);
+        bool selectGeometry(const std::string& id, bool place);
+        const std::string& selection() const { return selectedUri; }
+        std::string takeGeometryPath() { return std::exchange(geometryPath, {}); }
         void remember(const std::string& path);
         std::string takeGeology() { std::string out; out.swap(geologyRequest); return out; }
         void showGeology() { filter = 1; searchBuffer[0]=0; }
@@ -71,7 +78,9 @@ namespace editor {
 
         std::vector<AssetEntry> catalogue;
 
-        std::string selectedUri;
+        std::string selectedUri, geometryPath;
+        geometry::Asset firstMesh;
+        size_t meshCount = 0;
         char searchBuffer[128] = {};
 
         float tileSize = 78.0f;

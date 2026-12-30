@@ -24,12 +24,20 @@ struct Model {
     std::vector<uint32_t> normalTint;
     std::vector<float> depth;
 };
+// A separate Y-axis projection, in metres relative to the planted pivot.
+// Row zero is min Z, column zero min X. Alpha is fractional coverage,
+// independent of the camera billboard cutoff. Empty mips mean unavailable.
+struct Footprint {
+    float width=0,depth=0,centerX=0,centerZ=0;
+    std::vector<Model> mips; // straight linear RGBA8, normal/tint, relative depth
+};
 struct Asset {
     std::string uri,name;
     std::array<Model,3> lod;
     Model billboard; // quad XY at Z=0, facing +Z. Atlas columns in yaw order.
     uint32_t mode=0,views=1,seed=1; // 0 mesh, 1 facing, 2 crossed, 3 multi-view
     float scaleMin=1,scaleMax=1,yawMin=0,yawMax=360,align=1,inheritance=.5f;
+    Footprint footprint;
     float radius=1,cutoff=.45f; // maximum pivot distance before scale
 };
 // Published on editor thread. Null for unknown references. Hold until upload.

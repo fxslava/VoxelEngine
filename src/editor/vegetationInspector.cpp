@@ -13,15 +13,19 @@ struct State {
     Document d;
     bool visible=false, dirty=true, baked=false;
     int level=0,mode=3,views=8,view=0,channel=0;
-    float yaw=0;
+    float yaw=0, ground[3]={.38f,.32f,.25f};
+    int topChannel=2,mip=0;
+    bool patchDirty=true;
+    Model patchView;
     Model preview;
     std::string message;
     void change() {
-        dirty=true;
+        dirty=patchDirty=true;
         baked=false;
         message.clear();
     }
     void invalidateBake() {
+        d.asset.footprint={};
         d.asset.billboard={};
         d.asset.mode=0;
         change();
@@ -43,8 +47,7 @@ fs::path choose() {
 }
 // Display a bounded thumbnail of the GPU targets. ImGui owns the frame's
 // vertices, so closing the inspector cannot invalidate a queued texture.
-void preview(const Model& m,int view,int channel) {
-    constexpr int n=104;
+void preview(const Model& m,int view,int channel,int n=104) {
     const auto p=ImGui::GetCursorScreenPos();
     float side=std::clamp(ImGui::GetContentRegionAvail().x,100.f,320.f);
     auto* list=ImGui::GetWindowDrawList();
@@ -73,6 +76,95 @@ void preview(const Model& m,int view,int channel) {
     ImGui::Dummy({side,side});
 }
 
+void displayTop(const Footprint& f) {
+    auto& mip=f.mips.at(panel.mip);
+    float side=std::clamp(ImGui::GetContentRegionAvail().x,100.f,320.f);
+    const float scale=side/std::max(f.width,f.depth);
+    const float w=scale*f.width,h=scale*f.depth;
+    // Keep both previews below the 16-bit ImDrawIdx limit. Restore the
+    // physical X/Z aspect in the display even though the map is square.
+    const uint32_t n=std::min(mip.width,64u);
+    auto p=ImGui::GetCursorScreenPos();
+    auto* list=ImGui::GetWindowDrawList();
+    for(uint32_t y=0;y<n;y++) for(uint32_t x=0;x<n;x++) {
+        // Area average, so blades remain visible in the reduced thumbnail.
+        const uint32_t step=mip.width/n;
+        float color[3]{},alpha=0;
+        for(uint32_t j=0;j<step;j++) for(uint32_t i=0;i<step;i++) {
+            auto k=(y*step+j)*mip.width+x*step+i;
+            auto texel=mip.albedo[k];
+            float a=float(texel>>24)/255.f;
+            alpha+=a;
+            if(panel.topChannel==4) texel=mip.normalTint[k];
+            for(int l=0;l<3;l++) color[l]+=a*float((texel>>(8*l))&255)/255.f;
+        }
+        auto channel=[&](int l) {
+            float v=alpha>0 ? color[l]/alpha : 0;
+            float a=alpha/(step*step);
+            if(panel.topChannel==3) v=a;
+            else if(panel.topChannel!=4) {
+                if(panel.topChannel==5) v=v*a+(1-a)*std::pow(panel.ground[l],2.2f);
+                v=std::pow(v,1/2.2f);
+            }
+            return int(255*std::clamp(v,0.f,1.f)+.5f);
+        };
+        list->AddRectFilled({p.x+x*w/n,p.y+y*h/n},{p.x+(x+1)*w/n,p.y+(y+1)*h/n},
+            IM_COL32(channel(0),channel(1),channel(2),255));
+    }
+    ImGui::Dummy({w,h});
+}
+
+void footprintControls(Document& d) {
+    auto& r=d.recipe;
+    auto& f=d.asset.footprint;
+    bool stale=ImGui::Checkbox("Procedural cluster",&r.cluster);
+    if(r.cluster) {
+        stale|=ImGui::SliderFloat("Bake density",&r.density,.01f,2,"%.2fx",ImGuiSliderFlags_AlwaysClamp);
+        stale|=ImGui::SliderInt("Instance count",&r.count,1,128,"%d",ImGuiSliderFlags_AlwaysClamp);
+        stale|=ImGui::DragFloat("Patch width (m)",&r.width,.01f,.01f,1000,"%.2f",ImGuiSliderFlags_AlwaysClamp);
+        stale|=ImGui::DragFloat("Patch depth (m)",&r.depth,.01f,.01f,1000,"%.2f",ImGuiSliderFlags_AlwaysClamp);
+        stale|=ImGui::InputScalar("Patch seed",ImGuiDataType_U32,&r.seed);
+        stale|=ImGui::SliderFloat("Yaw variation",&r.rotation,0,180,"+/- %.0f deg",ImGuiSliderFlags_AlwaysClamp);
+        stale|=ImGui::SliderFloat("Scale variation",&r.scale,0,.95f,"+/- %.2f",ImGuiSliderFlags_AlwaysClamp);
+        stale|=ImGui::SliderFloat("Position jitter",&r.jitter,0,1,"%.2f",ImGuiSliderFlags_AlwaysClamp);
+        stale|=ImGui::Combo("Pattern",&r.pattern,"Stratified\0Scatter\0");
+        ImGui::TextDisabled("Bake %d plants after density adjustment",r.instances());
+    }
+    int index=0;
+    while((32<<index)<r.resolution) ++index;
+    if(ImGui::Combo("Top resolution",&index,"32\0""64\0""128\0""256\0""512\0")) {
+        r.resolution=32<<index;
+        stale=true;
+    }
+    stale|=ImGui::SliderFloat("Edge padding",&r.padding,0,1,"%.3f",ImGuiSliderFlags_AlwaysClamp);
+    if(stale) { f={}; panel.patchDirty=true; panel.message.clear(); }
+    if(ImGui::Button("Bake top-down")) {
+        bakeFootprint(d);
+        panel.mip=0;
+        if(panel.topChannel<2) panel.topChannel=2;
+        panel.message="Top-down capture ready. Save to publish.";
+    }
+    if(f.mips.empty()) ImGui::TextDisabled("Missing or stale. Save will capture from LOD 0.");
+    if(ImGui::Combo("Top preview",&panel.topChannel,
+                 "Original LOD 0\0Generated patch\0Albedo\0Alpha coverage\0Normals\0Over terrain\0")) panel.patchDirty=true;
+    if(panel.topChannel<2) {
+        if(ImGui::SliderAngle("Patch orbit",&panel.yaw,0,360)) panel.dirty=panel.patchDirty=true;
+        if(panel.patchDirty) {
+            panel.patchView=panel.topChannel ? previewPatch(d,panel.yaw) :
+                rasterize(transform(d).lod[0],128,1,panel.yaw,d.asset.cutoff,false);
+            panel.patchDirty=false;
+        }
+        preview(panel.patchView,0,0,64);
+    } else if(!f.mips.empty()) {
+        panel.mip=std::clamp(panel.mip,0,int(f.mips.size())-1);
+        ImGui::SliderInt("Footprint mip",&panel.mip,0,int(f.mips.size())-1,"%d",ImGuiSliderFlags_AlwaysClamp);
+        if(panel.topChannel==5) ImGui::ColorEdit3("Terrain preview",panel.ground);
+        const auto& mip=f.mips[panel.mip];
+        ImGui::Text("%.3f x %.3f m   %u px   %.2f%% coverage",f.width,f.depth,mip.width,100*footprint::coverage(mip));
+        displayTop(f);
+    }
+}
+
 void draw(const AssetBrowser& browser) {
     auto& d=panel.d;
     auto& a=d.asset;
@@ -86,7 +178,7 @@ void draw(const AssetBrowser& browser) {
         if(panel.baked && a.views>1) ImGui::SliderInt("View",&panel.view,0,int(a.views)-1);
     }
     if(!panel.baked) {
-        if(ImGui::SliderAngle("Orbit",&panel.yaw,0,360)) panel.dirty=true;
+        if(ImGui::SliderAngle("Orbit",&panel.yaw,0,360)) panel.dirty=panel.patchDirty=true;
         if(panel.dirty) {
             auto snapshot=transform(d);
             int level=panel.level;
@@ -173,9 +265,12 @@ void draw(const AssetBrowser& browser) {
             panel.message="Baked. Save to publish the atlas.";
         }
         if(a.mode) ImGui::TextDisabled("Current bake   %u x %u   %u view(s)",a.billboard.width,a.billboard.height,a.views);
-    } else if(a.mode) panel.invalidateBake();
+    } else if(a.mode) { a.mode=0; a.billboard={}; panel.change(); }
+    if(ImGui::CollapsingHeader("Top-down material footprint"))
+        footprintControls(d);
     ImGui::Separator();
     if(ImGui::Button("Save Distribution Asset")) {
+        if(a.footprint.mips.empty()) bakeFootprint(d);
         publish(d);
         panel.message="Saved to the distribution library.";
     }

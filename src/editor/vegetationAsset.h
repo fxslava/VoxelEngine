@@ -1,5 +1,5 @@
 #pragma once
-#include "material/vegetation.h"
+#include "editor/vegetationFootprint.h"
 #include "geometry/mesh.h"
 #include <map>
 
@@ -14,6 +14,8 @@ struct Document {
     float scale=1, tint=1;
     int resolution=128;
     std::array<std::string,3> sources;
+    FootprintRecipe recipe;
+    uint64_t bakedSource=0;
 };
 const std::map<std::string,Document>& library();
 Model convert(const geometry::Mesh&,fs::path source={});
@@ -21,6 +23,8 @@ void assign(Document&,int level,const fs::path&);
 Document fromStatic(const geometry::Mesh&);
 Asset transform(const Document&);
 void publish(Document);
+void bakeFootprint(Document&);
+Model previewPatch(const Document&,float yaw);
 Document load(const fs::path&);
 void initialize();
 Model rasterize(const Model&,int resolution,int views,float yaw,float cutoff,bool crossed);

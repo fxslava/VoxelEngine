@@ -5,7 +5,7 @@ import numpy as np
 
 def verify(path):
     d=cbor2.loads(path.read_bytes())
-    assert d['version']==1 and d['uri']=='dist://'+path.stem
+    assert d['version'] in (1,2) and d['uri']=='dist://'+path.stem
     tris=[]
     for level,m in enumerate(d['models'][:3]):
         vertices=np.frombuffer(m['vertices'],dtype='<f4').reshape(-1,12)

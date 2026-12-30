@@ -7,6 +7,10 @@ cbuffer VegetationAsset : register(b4) {
     float2 assetScale,assetYaw;
     float alignSurface,assetTint,modelRadius,alphaCutoff;
     uint normalTexture;
+#ifdef GRASS_HDR
+    uint3 modelPad;
+    uint4 modelMipTable,modelMipCount;
+#endif
 }
 ByteAddressBuffer modelData : register(t14);
 
@@ -159,10 +163,56 @@ MeshPixel MeshVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
 }
 
 #ifdef GRASS_HDR
+struct FilteredLeaf {
+    float4 albedo;
+    float4 normalTint;
+};
+
+// Column-local bilinear interpolation avoids borrowing a neighboring
+// impostor's colors. Keep all channels premultiplied through the LOD blend.
+FilteredLeaf sampleLeaf(MeshPixel i,uint mip) {
+    uint columns=drawLod==3 ? viewCount : 1;
+    uint4 desc=uint4(modelTexture[drawLod],drawLod==3 ? normalTexture : 0,
+                     modelWidth[drawLod]/columns,modelHeight[drawLod]);
+    if(mip) desc=modelData.Load4(modelMipTable[drawLod]+16*(mip-1));
+    float2 uv=saturate(i.uvTint.xy)*float2(desc.zw)-.5;
+    int2 cell=int2(floor(uv));
+    float2 f=frac(uv);
+    FilteredLeaf leafSample=(FilteredLeaf)0;
+    [unroll] for(uint j=0;j<4;++j) {
+        int2 delta=int2(j&1,j>>1);
+        uint2 tap=uint2(clamp(cell+delta,0,int2(desc.zw)-1));
+        float2 weight=lerp(1-f,f,float2(delta));
+        uint offset=4*((tap.y*columns+i.column)*desc.z+tap.x);
+        float4 rgba=unpackVegetation(modelData.Load(desc.x+offset));
+        float alpha=mip ? rgba.a*step(alphaCutoff,i.base.a) : step(alphaCutoff,rgba.a*i.base.a);
+        float coverage=alpha*weight.x*weight.y;
+        leafSample.albedo+=float4(rgba.rgb,1)*coverage;
+        if(desc.y) leafSample.normalTint+=unpackVegetation(modelData.Load(desc.y+offset))*coverage;
+    }
+    return leafSample;
+}
+
 FoliageOutput MeshPS(MeshPixel i) {
+    float2 size=float2(modelWidth[drawLod]/(drawLod==3 ? viewCount : 1),modelHeight[drawLod]);
+    float2 dx=ddx(i.uvTint.xy)*size,dy=ddy(i.uvTint.xy)*size;
+    float lod=clamp(.5*log2(max(1.,max(dot(dx,dx),dot(dy,dy)))),0.,float(modelMipCount[drawLod]));
+    if(hiddenByTerrain(i.p.xy,i.clipW,.015)) discard;
+    FilteredLeaf value=sampleLeaf(i,uint(lod));
+    [branch] if(frac(lod)>0) {
+        FilteredLeaf next=sampleLeaf(i,uint(lod)+1);
+        value.albedo=lerp(value.albedo,next.albedo,frac(lod));
+        value.normalTint=lerp(value.normalTint,next.normalTint,frac(lod));
+    }
+    // Keep the hard source cutoff for individual texels. Fractional coverage
+    // resolves spatially and advances through eight phases only with TAA.
+    float noise=frac(52.982*frac(dot(floor(i.p.xy),float2(.06711056,.00583715))));
+    float phase=cine[3].z>0 ? (frame&7u)*.375 : 0;
+    if(value.albedo.a<=frac(noise+phase)) discard;
+    float4 color=float4(i.base.rgb*value.albedo.rgb/value.albedo.a,1);
+    float4 filteredNormals=value.normalTint/value.albedo.a;
 #else
 float4 MeshPS(MeshPixel i):SV_Target {
-#endif
     if(hiddenByTerrain(i.p.xy,i.clipW,.015)) discard;
     uint w=modelWidth[drawLod], h=modelHeight[drawLod];
     uint tile=drawLod==3 ? w/viewCount : w;
@@ -171,18 +221,20 @@ float4 MeshPS(MeshPixel i):SV_Target {
     uint offset=4*(uv.y*w+i.column*tile+uv.x);
     float4 color=i.base*unpackVegetation(modelData.Load(modelTexture[drawLod]+offset));
     clip(color.a-alphaCutoff);
+#endif
     float tint=i.uvTint.z;
     float3 n=i.normal;
     [branch] if(drawLod==3 && normalTexture) {
-        float4 baked=unpackVegetation(modelData.Load(normalTexture+offset));
-        tint=baked.a;
 #ifdef GRASS_HDR
+        float4 baked=filteredNormals;
         // Atlas normals are in the capture basis, including when the
         // planting axis follows a wall or a downward-facing surface.
         float3 right=safeLeafNormal(cross(i.plantUp,n),float3(1,0,0));
 #else
+        float4 baked=unpackVegetation(modelData.Load(normalTexture+offset));
         float3 right=normalize(float3(n.z,0,-n.x)+float3(1e-6,0,0));
 #endif
+        tint=baked.a;
         float3 t=2*baked.xyz-1;
         n=right*t.x+cross(n,right)*t.y+n*t.z;
     }

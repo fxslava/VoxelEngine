@@ -151,6 +151,7 @@ class GrassPass {
         bool valid=false;
     };
     struct Data {rgResourceHandle world,albedo,output,velocity;};
+    const bool filterAlpha=core::graphicsOption("ISOLITH_GRASS_MIPS",1,0,1)!=0;
     const bool enableHDR=core::graphicsOption("ISOLITH_GRASS_HDR",1,0,1)!=0;
     const U overrideTransmission=core::graphicsOption("ISOLITH_GRASS_TRANSMISSION",101,0,100);
     const U overrideGather=core::graphicsOption("ISOLITH_GRASS_LIGHT_QUALITY",2,0,1);
@@ -188,6 +189,7 @@ class GrassPass {
     struct CachedModel {
         std::shared_ptr<const isolith::vegetation::Asset> asset;
         grass::MeshParams params;
+        U baseBytes=0;
         Buffer data;
     };
     std::map<std::string,CachedModel> models;
@@ -397,15 +399,18 @@ class GrassPass {
         f.meshBytes=0;
         std::map<std::string,CachedModel> next;
         constexpr U budget=64u<<20;
+        // Extra mip space must never displace an admitted model.
+        U originalBytes=0,mipBudget=enableHDR && filterAlpha ? 24u<<20 : 0;
         for(const auto& layer:fields.meshes) {
             auto& current=next[layer.uri];
             if(!current.asset) {
                 auto source=veg::resolve(layer.uri);
                 if(!source) continue;
-                U available=budget-f.meshBytes;
+                U available=budget-originalBytes;
                 auto it=models.find(layer.uri);
                 if(it!=models.end() && it->second.asset==source &&
-                   it->second.data->GetDesc().Width<=available) {
+                   it->second.baseBytes<=available &&
+                   it->second.data->GetDesc().Width-it->second.baseBytes<=mipBudget) {
                     current=it->second;
                 } else {
                     std::vector<uint8_t> bytes;
@@ -414,11 +419,15 @@ class GrassPass {
                         next.erase(layer.uri);
                         continue;
                     }
+                    current.baseBytes=U(bytes.size());
+                    if(mipBudget) grass::appendCutouts(*source,mipBudget,current.params,bytes);
                     current.data=allocate(bytes.size(),D3D12_HEAP_TYPE_UPLOAD,L"Distribution model");
                     std::memcpy(map(current.data),bytes.data(),bytes.size());
                     current.data->Unmap(0,nullptr);
                     current.asset=std::move(source);
                 }
+                originalBytes+=current.baseBytes;
+                mipBudget-=U(current.data->GetDesc().Width)-current.baseBytes;
                 f.meshBytes+=U(current.data->GetDesc().Width);
             }
             auto params=current.params;

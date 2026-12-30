@@ -100,6 +100,7 @@ namespace core {
         field("galaxyExposure",e.galaxyExposure,-6,6);
         field("bounce",e.bounce,0,2);
         field("bounceStrength",e.bounceStrength,0,4);
+        field("groundBounce",e.groundBounce,0,1);
     }
 
     template<class Fields>

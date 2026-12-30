@@ -106,3 +106,16 @@ TEST(EnvironmentLighting, TwilightIsMonotoneAndNoSolarLightSurvivesAtNight) {
         EXPECT_GT(sky.z,0.f);
     }
 }
+
+TEST(EnvironmentLighting, GroundHemisphereIsBoundedAndDoesNotEnableLegacyScenes) {
+    auto s=core::readLighting({{"environment",{{"groundBounce",3}}}});
+    DirectX::XMFLOAT4 v[8]{};
+    prepareEnvironment(s,v);
+    EXPECT_EQ(v[7].y,0.f);
+    EXPECT_EQ(s.environment.groundBounce,1.f);
+    s.environment.enabled=true;
+    s.environment.groundBounce=.17f;
+    auto roundTrip=core::readLighting(core::writeLighting(s));
+    prepareEnvironment(roundTrip,v);
+    EXPECT_FLOAT_EQ(v[7].y,.17f);
+}

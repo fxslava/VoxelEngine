@@ -56,6 +56,7 @@ float3 environmentSky(float3 world,float3 normal,float3 geom,IndirectSample prob
     float3 receiver=world+geom*volume.w*.55;
     [branch] if(environment[0].x>0) {
         float measured=0;
+        float exterior=0;
         // A distant lit receiver may supply a reduced fallback outside the
         // grid. The shadow map must actually contain an opaque sample.
         float edge=1;
@@ -63,13 +64,20 @@ float3 environmentSky(float3 world,float3 normal,float3 geom,IndirectSample prob
             float2 offset=abs(world.xz-cameraPos.xz)/spacing;
             edge=smoothstep(48,62,max(offset.x,offset.y));
             float open=min(exteriorColumn(receiver),skyExposure(receiver));
+            exterior=open;
             measured=max(probes.flux.a,open*hemisphere*(useProbes ? .65 : 1));
         }
         [branch] if(edge>0 && cascadeCount>0) {
             float sun=shaftVisibility(world+geom*.08,range,0);
+            exterior=lerp(exterior,.65*sun,edge);
             measured=lerp(measured,.65*sun*hemisphere,edge);
         }
-        return sky.rgb*sky.w*measured;
+        // Reuse the measured visibility of the exterior. Fill only the
+        // downward lobe still missing after probe gathering. No new ray,
+        // visibility trace or unoccluded constant in a closed volume.
+        float ground=environment[7].y*(1.-hemisphere)*exterior;
+        float available=saturate(1.-measured);
+        return sky.rgb*sky.w*(measured+float3(1.,.87,.71)*min(ground,available));
     }
     if(useProbes) {
         float coverage=1-smoothstep(40,60,range/spacing);

@@ -229,6 +229,8 @@ namespace editor::lighting {
             if (!e.enabled || !s.gi)
                 ImGui::TextWrapped("Enable Day / night environment and Global illumination to use sky bounce.");
             changed |= ImGui::Combo("Sky transport",&e.bounce,"Off\0One column\0Filtered columns\0");
+            changed |= ImGui::SliderFloat("Ground hemisphere",&e.groundBounce,0,1,"%.2f",clamp);
+            ImGui::SetItemTooltip("Diffuse lower hemisphere in exterior light. Zero retains the original sky response.");
             changed |= ImGui::SliderFloat("Sky bounce gain",&e.bounceStrength,0,4,"%.2f x",clamp);
             ImGui::TextWrapped("Adds one diffuse reflection to probe hits exposed to the sky. Global illumination controls the update budget and probe spacing.");
         }

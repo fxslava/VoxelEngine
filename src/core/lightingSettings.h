@@ -24,6 +24,7 @@ struct EnvironmentSettings {
     float galaxySaturation=1, galaxyExposure=0;
     int bounce = 1; // 0 off, 1 column, 2 filtered columns
     float bounceStrength = 1;
+    float groundBounce = 0; // diffuse lower hemisphere, zero in legacy scenes
 
     std::array<float,3> moonDirection() const {
         constexpr float rad = .01745329252f;

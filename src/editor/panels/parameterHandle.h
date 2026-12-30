@@ -25,6 +25,10 @@ struct Handle {
     // describe a plane. Three track the pointer in the view plane.
     Vec axes{};
     float value = 0;
+    Kind constraint() const {
+        const int count=(axes.x!=0)+(axes.y!=0)+(axes.z!=0);
+        return count==1 ? Kind::Axis : count==2 ? Kind::Plane : Kind::Point;
+    }
     bool matches(const Handle& h) const {
         return owner == h.owner && kind == h.kind && index == h.index && field == h.field;
     }
@@ -49,6 +53,19 @@ inline float dot(Pixel a,Pixel b) { return a.x*b.x+a.y*b.y; }
 inline float cross(Pixel a,Pixel b) { return a.x*b.y-a.y*b.x; }
 inline float snap(float x,float step) { return step>0 ? std::round(x/step)*step : x; }
 
+// Screen-space profile grips use a fractional change in the displayed
+// lever length. Angle grips use degrees. Snap the change, preserving the
+// artist's unsnapped starting value even during multi-point editing.
+inline float profileDrag(Kind kind,float start,float change,float step) {
+    const float result=start+snap(kind==Kind::Angle ? change : start*change,step);
+    if(!std::isfinite(result)) return start;
+    return kind==Kind::Angle ? result : std::clamp(result,.01f,10000.f);
+}
+inline Vec pointDrag(Kind kind,Vec start,Vec shift,float lever=1) {
+    const auto result=add(start,kind==Kind::Direction ? mul(shift,lever) : shift);
+    return finite(result) ? result : start;
+}
+
 // Freeze the Jacobian and camera on press. The perspective division below
 // recovers finite displacement from the tangent-space solution. This avoids
 // inverting a sheared parent into Euler angles or accumulating per-frame drift.
@@ -71,7 +88,7 @@ struct Projection {
         int axes[3]{}, count=0;
         for(int i=0;i<3;++i) if(get(h.axes,i)!=0) axes[count++]=i;
         Vec result{};
-        if(count==3) {
+        if(h.constraint()==Kind::Point) {
             // For a point/corner the third degree of freedom is held at
             // constant clip W. Transform a difference, never a world position.
             using namespace DirectX;
@@ -87,7 +104,7 @@ struct Projection {
             const float uu=dot(u,u), vv=dot(v,v), det=cross(u,v);
             // At grazing angles collapse to the better-conditioned axis.
             // Never divide by a nearly invisible projection.
-            if(count==2 && std::min(uu,vv)>.01f && det*det>.025f*uu*vv) {
+            if(h.constraint()==Kind::Plane && std::min(uu,vv)>.01f && det*det>.025f*uu*vv) {
                 at(result,a)=cross(offset,v)/det;
                 at(result,b)=cross(u,offset)/det;
             } else if(uu>=vv && uu>.01f) at(result,a)=dot(offset,u)/uu;

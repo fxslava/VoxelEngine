@@ -27,7 +27,11 @@ namespace editor {
         const char* redoName() const { return history.redoName(); }
 
         void clear();
-        void recordApplied(std::unique_ptr<IEditorCommand> command) { history.push(std::move(command)); }
+        // Synchronous group. The caller must not yield to interactive editing.
+        void beginGroup();
+        bool finishGroup(const std::string& label, bool commit);
+        size_t groupSize() const { return stepsInGroup.size(); }
+        void recordApplied(std::unique_ptr<IEditorCommand> command) { recordStep(std::move(command)); }
 
         size_t depth() const { return history.undoDepth(); }
 
@@ -46,7 +50,7 @@ namespace editor {
                               const char* label) {
             if (uuid == 0) return;
 
-            history.push(std::make_unique<ComponentValueCommand<Component>>(
+            recordStep(std::make_unique<ComponentValueCommand<Component>>(
                              label, uuid, before, after),
                           false);
         }
@@ -98,7 +102,7 @@ namespace editor {
 
             if (steps.empty()) return;
 
-            history.push(std::make_unique<CsgCompositeCommand>(label, primary, std::move(steps)),
+            recordStep(std::make_unique<CsgCompositeCommand>(label, primary, std::move(steps)),
                           false);
         }
 
@@ -145,13 +149,16 @@ namespace editor {
             const uint64_t uuid = uuidOf(entity);
             if (uuid == 0) return;
 
-            history.push(std::make_unique<ComponentPresenceCommand<Component>>(
+            recordStep(std::make_unique<ComponentPresenceCommand<Component>>(
                              label, sense, uuid, value),
                           false);
         }
 
         EditorScene* scene = nullptr;
         CommandHistory history;
+        bool grouping = false;
+        std::vector<std::unique_ptr<IEditorCommand>> stepsInGroup;
+        void recordStep(std::unique_ptr<IEditorCommand> command, bool merge = false);
 
         std::unique_ptr<IEditorCommand> pending;
         uint64_t pendingKey = 0;

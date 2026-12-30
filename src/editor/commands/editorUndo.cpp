@@ -54,7 +54,35 @@ namespace editor {
         return true;
     }
 
+    void EditorUndo::recordStep(std::unique_ptr<IEditorCommand> command, bool merge) {
+        if (!command) return;
+        if (grouping) stepsInGroup.push_back(std::move(command));
+        else history.push(std::move(command), merge);
+    }
+
+    void EditorUndo::beginGroup() {
+        if (grouping || pending) throw std::logic_error("Finish the current editor gesture first");
+        grouping = true;
+    }
+
+    bool EditorUndo::finishGroup(const std::string& label, bool commit) {
+        if (!grouping) return false;
+        grouping = false;
+        if (stepsInGroup.empty()) return true;
+        const auto target = stepsInGroup.front()->targetUuid();
+        auto command = std::make_unique<CsgCompositeCommand>(label.c_str(), target, std::move(stepsInGroup));
+        stepsInGroup.clear();
+        if (commit) {
+            history.push(std::move(command));
+            return true;
+        }
+        auto ctx = context();
+        return command->revert(ctx);
+    }
+
     void EditorUndo::clear() {
+        grouping = false;
+        stepsInGroup.clear();
         pending.reset();
         pendingKey = 0;
         history.clear();
@@ -65,7 +93,7 @@ namespace editor {
 
         if (auto command = EntityLifetimeCommand::capture(
                 label, EntityLifetimeCommand::Sense::Create, *scene, entity)) {
-            history.push(std::move(command),  false);
+            recordStep(std::move(command),  false);
         }
     }
 
@@ -117,7 +145,7 @@ namespace editor {
 
         if (steps.empty()) return;
 
-        history.push(std::make_unique<CsgCompositeCommand>(label, primary, std::move(steps)),
+        recordStep(std::make_unique<CsgCompositeCommand>(label, primary, std::move(steps)),
                       false);
     }
 
@@ -197,7 +225,7 @@ namespace editor {
             for (auto it=steps.rbegin();it!=steps.rend();++it) (*it)->revert(ctx);
             return entt::null;
         }
-        history.push(std::make_unique<CsgCompositeCommand>("Group selection",parent,std::move(steps)));
+        recordStep(std::make_unique<CsgCompositeCommand>("Group selection",parent,std::move(steps)));
         scene->select(group);
         scene->markDirty();
         return group;
@@ -237,7 +265,7 @@ namespace editor {
             steps.push_back(EntityLifetimeCommand::capture("Duplicate",EntityLifetimeCommand::Sense::Create,*scene,e));
         }
         const auto id=mapped(scene->uuidOf(root));
-        history.push(std::make_unique<CsgCompositeCommand>("Duplicate hierarchy",id,std::move(steps)));
+        recordStep(std::make_unique<CsgCompositeCommand>("Duplicate hierarchy",id,std::move(steps)));
         scene->select(scene->findByUUID(id));
         return scene->selection();
     }
@@ -258,14 +286,14 @@ namespace editor {
                 scene->setDiagnostic("Cannot preserve this transform. Detach first or use uniform group scale.");
                 return false;
             }
-            history.push(std::make_unique<CsgCompositeCommand>("Change group",node,std::move(steps)));
+            recordStep(std::make_unique<CsgCompositeCommand>("Change group",node,std::move(steps)));
             scene->markDirty();
             return true;
         }
         auto command = ReparentCsgNodeCommand::capture(*scene, node, newParent, newSlot);
         if (!command) return false;
 
-        history.push(std::move(command),  false);
+        recordStep(std::move(command),  false);
         return true;
     }
 
@@ -284,11 +312,11 @@ namespace editor {
             *scene, uuid, parent, slot, ReparentCsgNodeCommand::Placement::KeepLocal);
 
         if (!reparent) {
-            if (lifetime) history.push(std::move(lifetime),  false);
+            if (lifetime) recordStep(std::move(lifetime),  false);
             return;
         }
         if (!lifetime) {
-            history.push(std::move(reparent),  false);
+            recordStep(std::move(reparent),  false);
             return;
         }
 
@@ -296,7 +324,7 @@ namespace editor {
         steps.push_back(std::move(lifetime));
         steps.push_back(std::move(reparent));
 
-        history.push(std::make_unique<CsgCompositeCommand>(label, uuid, std::move(steps)),
+        recordStep(std::make_unique<CsgCompositeCommand>(label, uuid, std::move(steps)),
                       false);
     }
 
@@ -310,8 +338,8 @@ namespace editor {
             label, EntityLifetimeCommand::Sense::Create, *scene, node);
 
         if (!layerStep || !nodeStep) {
-            if (layerStep) history.push(std::move(layerStep),  false);
-            if (nodeStep)  history.push(std::move(nodeStep),   false);
+            if (layerStep) recordStep(std::move(layerStep),  false);
+            if (nodeStep)  recordStep(std::move(nodeStep),   false);
             return;
         }
 
@@ -319,7 +347,7 @@ namespace editor {
         steps.push_back(std::move(layerStep));
         steps.push_back(std::move(nodeStep));
 
-        history.push(std::make_unique<CsgCompositeCommand>(label, scene->uuidOf(node),
+        recordStep(std::make_unique<CsgCompositeCommand>(label, scene->uuidOf(node),
                                                            std::move(steps)),
                       false);
     }
@@ -354,7 +382,7 @@ namespace editor {
             return;
         }
 
-        history.push(std::move(pending),  true);
+        recordStep(std::move(pending),  true);
         pendingKey = 0;
     }
 }

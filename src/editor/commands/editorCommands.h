@@ -179,7 +179,7 @@ namespace editor {
                             std::vector<std::unique_ptr<IEditorCommand>> parts)
             : label(label), uuid(primaryUuid), steps(std::move(parts)) {}
 
-        const char* name() const override { return label; }
+        const char* name() const override { return label.c_str(); }
 
         uint64_t targetUuid() const override { return uuid; }
 
@@ -198,7 +198,7 @@ namespace editor {
         }
 
     private:
-        const char* label;
+        std::string label;
         uint64_t uuid;
         std::vector<std::unique_ptr<IEditorCommand>> steps;
     };

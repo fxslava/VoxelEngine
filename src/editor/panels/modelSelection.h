@@ -1,5 +1,6 @@
 #pragma once
 #include "compute/svo/csgTree.h"
+#include "geometry/mesh.h"
 #include "editor/editorScene.h"
 #include <imgui.h>
 
@@ -53,7 +54,16 @@ inline void drawModelSelection(const EditorScene& scene, DirectX::FXMMATRIX view
         };
         const float h=.5f*s.height, r=s.radius;
         if(n.kind==Kind::Spline) continue; // SplineEditor draws resolved frames and the path.
-        if(n.kind==Kind::Box) {
+        if (n.kind==Kind::Mesh) {
+            const auto* asset = scene.registry().try_get<core::VoxelMeshComponent>(n.entity);
+            if (!asset || !asset->mesh) continue;
+            const auto lo=asset->mesh->minimum, hi=asset->mesh->maximum;
+            auto corner=[&](int i) {
+                return XMFLOAT3{(i&1)?hi.x:lo.x,(i&2)?hi.y:lo.y,(i&4)?hi.z:lo.z};
+            };
+            for(int i=0;i<8;++i) for(int bit : {1,2,4})
+                if(!(i&bit)) line(corner(i),corner(i|bit));
+        } else if(n.kind==Kind::Box) {
             auto corner=[&](int i) {
                 return XMFLOAT3{s.extents[0]*((i&1)?.5f:-.5f),
                                 s.extents[1]*((i&2)?.5f:-.5f),

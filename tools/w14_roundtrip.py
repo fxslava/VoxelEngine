@@ -27,7 +27,7 @@ def execute(name, folder, reload=False):
     def check(step, frame=0, **kw):
         return dict(op="geometryTest", directory=str(folder), step=step, atFrame=frame, **kw)
 
-    script = [check("reload", 15)] if reload else [
+    script = [check("reload", 15, preview=True)] if reload else [
         check("locate", x=x, z=z),
         check("extract", 48),
         check("import"),

@@ -116,6 +116,7 @@ add_executable(NativeVoxelTests
     tests/suites/test_terrain_import.cpp
     tests/suites/test_terrain_store.cpp
     tests/dxcompute/editorScene.cpp
+    tests/dxcompute/geometryScene.cpp
     tests/suites/test_dx12_residency.cpp
     tests/suites/test_vista_priority.cpp
     tests/suites/test_voxel_data_provider.cpp
@@ -143,6 +144,15 @@ target_sources(NativeVoxelTests PRIVATE src/editor/commands/editorUndo.cpp)
 target_include_directories(NativeVoxelTests PRIVATE ${imgui_SOURCE_DIR})
 target_link_libraries(NativeVoxelTests PRIVATE voxel_dx12_scene GTest::gtest)
 add_test(NAME NativeVoxelContracts COMMAND NativeVoxelTests)
+
+# Device-free diagnostics. The mesh and export drivers accept a private
+# output directory for their fixtures, so they are run explicitly.
+foreach(kind mesh density export)
+    add_executable(Geometry_${kind} EXCLUDE_FROM_ALL tools/test_w14_${kind}.cpp)
+    target_link_libraries(Geometry_${kind} PRIVATE voxel_dx12_density)
+    engine_target_defaults(Geometry_${kind})
+endforeach()
+add_custom_target(GeometryChecks DEPENDS Geometry_mesh Geometry_density Geometry_export)
 
 add_executable(MeshGpuTests tests/dxcompute/meshGpu.cpp src/dxcompute/mesh.cpp)
 target_include_directories(MeshGpuTests PRIVATE src)

@@ -14,6 +14,7 @@ namespace editor {
         size_t index=0;
         bool capture=false, picking=false;
     public:
+        bool previewGeometry = false;
         void* geometryDevice = nullptr;
         bool consumeCapture() { return std::exchange(capture,false); }
         bool busy() const { return job.valid(); }

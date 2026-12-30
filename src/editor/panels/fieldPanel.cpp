@@ -767,6 +767,8 @@ void FieldPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& vie
             sectionControls(library().get(overlay().selected),camera);
             ImGui::Separator();
             viewport.boxGizmo.controls(camera);
+            if (overlay().box.enabled && ImGui::Button("Export Isolation Box..."))
+                viewport.exportBox = true;
             ImGui::EndDisabled();
         }
         ImGui::End();

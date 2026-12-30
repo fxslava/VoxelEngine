@@ -560,6 +560,8 @@ namespace editor {
 
         drawMenuBar();
 #ifdef VOXEL_DX12_ONLY
+        if (std::exchange(viewportPanel.exportBox,false)) geometryPanel.inspectBox();
+        if (std::exchange(sceneHierarchy.exportMesh,false)) geometryPanel.exportSelection(*scene);
         geometryPanel.draw(*scene, *undo);
 #endif
         drawToolbar();

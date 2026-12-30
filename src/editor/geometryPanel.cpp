@@ -4,6 +4,8 @@
 #include "editor/sceneEdits.h"
 #include "scene/sceneSerializer.h"
 #include <imgui.h>
+#include <algorithm>
+#include <chrono>
 
 namespace editor {
 namespace {
@@ -11,6 +13,59 @@ namespace {
     constexpr char objFilter[] = "Wavefront OBJ\0*.obj\0";
     constexpr char meshFilter[] = "ISOLITH mesh\0*.isomesh\0";
     void* owner() { return ImGui::GetMainViewport()->PlatformHandleRaw; }
+
+    // Orthographic inspection only. Never submits meshes to terrain rendering.
+    void preview(const Mesh& mesh, float& yaw, float& pitch) {
+        using namespace DirectX;
+        const auto origin = ImGui::GetCursorScreenPos();
+        const float width = (std::max)(120.f, ImGui::GetContentRegionAvail().x);
+        constexpr float height = 214;
+        ImGui::InvisibleButton("Orbit mesh", {width, height});
+        if (ImGui::IsItemActive()) {
+            const auto delta = ImGui::GetIO().MouseDelta;
+            yaw += delta.x * .012f;
+            pitch = std::clamp(pitch + delta.y * .012f, -1.55f, 1.55f);
+        }
+        ImGui::SetItemTooltip("Drag to orbit");
+        auto* draw = ImGui::GetWindowDrawList();
+        const ImVec2 end{origin.x+width, origin.y+height};
+        draw->AddRectFilled(origin, end, IM_COL32(23,29,35,255), 4);
+        draw->PushClipRect(origin, end, true);
+        const auto lo = XMLoadFloat3(&mesh.minimum), hi = XMLoadFloat3(&mesh.maximum);
+        const auto center = XMVectorLerp(lo, hi, .5f);
+        const auto rotation = XMMatrixRotationY(yaw) * XMMatrixRotationX(pitch);
+        const float span = XMVectorGetX(XMVector3Length(XMVectorSubtract(hi, lo)));
+        const float zoom = .99f * (std::min)(width,height) / (std::max)(1e-10f,span);
+        struct Face { ImVec2 points[3]; float depth; ImU32 color; };
+        std::vector<Face> faces;
+        const size_t count = mesh.indices.size()/3;
+        const auto stride = (count + 65535)/65536;
+        faces.reserve((std::min)(count,size_t(65536)));
+        for (size_t i=0; i<count; i+=stride) {
+            XMVECTOR p[3];
+            Face f{};
+            for (int j=0; j<3; ++j) {
+                auto v = XMLoadFloat3(&mesh.positions[mesh.indices[3*i+j]]);
+                p[j] = XMVector3TransformNormal(XMVectorSubtract(v, center), rotation);
+                f.depth += XMVectorGetZ(p[j]);
+                f.points[j] = {origin.x + width*.5f + XMVectorGetX(p[j])*zoom,
+                               origin.y + height*.5f - XMVectorGetY(p[j])*zoom};
+            }
+            auto normal = XMVector3Normalize(XMVector3Cross(XMVectorSubtract(p[1],p[0]),XMVectorSubtract(p[2],p[0])));
+            if (XMVectorGetZ(normal)>0) normal = XMVectorNegate(normal);
+            const float light = .44f + .56f * (std::max)(0.f, XMVectorGetX(
+                XMVector3Dot(normal, XMVectorSet(-.42f, .73f, -.53f, 0))));
+            f.color = IM_COL32(int(147*light),int(205*light),int(211*light),255);
+            faces.push_back(f);
+        }
+        std::sort(faces.begin(), faces.end(), [](const Face& a,const Face& b){return a.depth>b.depth;});
+        const auto flags = draw->Flags;
+        draw->Flags &= ~ImDrawListFlags_AntiAliasedFill;
+        for (auto& f:faces) draw->AddTriangleFilled(f.points[0], f.points[1], f.points[2], f.color);
+        draw->Flags = flags;
+        draw->PopClipRect();
+        if (stride>1) ImGui::TextDisabled("Sampled preview of large static mesh");
+    }
 
     void repairs(MeshOptions& options) {
         ImGui::Checkbox("Weld identical positions", &options.weld);
@@ -44,10 +99,20 @@ void GeometryPanel::show(Page target) {
     message.clear();
 }
 
+void GeometryPanel::exportSelection(EditorScene& scene) {
+    if (job.valid()) return;
+    if (auto asset = selection(scene, geometryLibrary(scene))) {
+        show(Page::Library);
+        selected = asset->id;
+        exportMesh(*asset, message, false);
+    }
+}
+
 void GeometryPanel::menu(EditorScene& scene) {
     auto& library = geometryLibrary(scene);
     auto asset = selection(scene, library);
     if (!asset) asset = library.find(selected);
+    if (!asset && library.assets.size() == 1) asset = library.assets.begin()->second;
     ImGui::BeginDisabled(job.valid() || scene.fileBusy());
     if (ImGui::MenuItem("Import OBJ...")) show(Page::Import);
     if (ImGui::MenuItem("Export Selected Mesh...", nullptr, false, bool(asset))) {
@@ -130,6 +195,7 @@ void GeometryPanel::drawAssets(EditorScene& scene, EditorUndo& undo) {
         ImGui::EndCombo();
     }
     selected = asset->id;
+    preview(*asset, yaw, pitch);
     ImGui::TextWrapped("%s", asset->source.c_str());
     ImGui::Text("%s     %zu vertices     %zu triangles", asset->solid ? "Mesh Solid" : "Static Mesh",
         asset->positions.size(), asset->indices.size()/3);
@@ -202,6 +268,7 @@ void GeometryPanel::drawTerrain(EditorScene& scene) {
     destination = saveFileDialog(owner(), "Export Terrain", objFilter, "obj");
     if (destination.empty()) return;
     auto sampler = capture();
+    sceneVersion = scene.editVersion();
     source = editsOf(scene.registry());
     if (!source || !sampler) throw std::runtime_error("Terrain is unavailable.");
     auto config = output;
@@ -229,8 +296,9 @@ void GeometryPanel::shutdown() {
 
 void GeometryPanel::draw(EditorScene& scene, EditorUndo& undo) {
     if (!open && !job.valid()) return;
+    if (job.valid() && scene.editVersion() != sceneVersion) cancel = true;
     if (focus) { ImGui::SetNextWindowFocus(); focus = false; }
-    ImGui::SetNextWindowSize({505, 490}, ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize({520, 600}, ImGuiCond_FirstUseEver);
     const bool visible = ImGui::Begin("Geometry", job.valid() ? nullptr : &open);
     try {
         if (job.valid() && job.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
@@ -245,6 +313,7 @@ void GeometryPanel::draw(EditorScene& scene, EditorUndo& undo) {
                 else message = "OBJ saved. " + report.error;
             } else message = "Wrote " + std::to_string(result.triangles) + " triangles to " + destination.u8string();
             source.reset();
+            if (!dropped.empty()) page = Page::Import;
         }
         if (visible && job.valid()) {
             ImGui::ProgressBar(float(done) / float((std::max)(uint64_t(1),total.load())));
@@ -266,6 +335,9 @@ void GeometryPanel::draw(EditorScene& scene, EditorUndo& undo) {
                 ImGui::Text("%llu components    %llu boundary edges    %llu non-manifold edges",
                     report.components, report.boundaryEdges, report.nonManifoldEdges);
                 ImGui::Text("Volume %.5g m^3    Estimated %.2f MiB", report.volume, report.memoryBytes/1048576.);
+                if (report.weldedVertices || report.flippedTriangles)
+                    ImGui::Text("Welded %llu vertices and reversed %llu triangles",
+                        report.weldedVertices, report.flippedTriangles);
             }
         }
     } catch (const std::exception& e) { message = e.what(); }

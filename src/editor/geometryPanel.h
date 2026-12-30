@@ -13,6 +13,8 @@ namespace editor {
         enum class Page { Import, Library, Terrain, Box };
         Page page = Page::Library;
         bool open = false, focus = false, region = false, saveSolid = false;
+        float yaw = -.65f, pitch = .6f;
+        uint64_t sceneVersion = 0;
         int lod = 0, axis = 0, blend = 0;
         float scale = 1;
         std::string selected, message;
@@ -34,8 +36,12 @@ namespace editor {
         void drawAssets(EditorScene&, EditorUndo&);
         void drawTerrain(EditorScene&);
     public:
+        ~GeometryPanel() { shutdown(); }
         std::function<dxcompute::TerrainSampler()> capture;
         void menu(EditorScene&);
+        void exportSelection(EditorScene&);
+        void inspectAssets() { if (!job.valid()) show(Page::Library); }
+        void inspectBox() { if (!job.valid()) show(Page::Box); }
         void drop(const std::wstring&);
         void draw(EditorScene&, EditorUndo&);
         void shutdown();

@@ -325,6 +325,7 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
 #ifdef VOXEL_DX12_ONLY
     if (op=="geometryTest") {
         geometryTest::run(scene,history,factory(true),action,eye,geometryDevice);
+        previewGeometry = action.value("preview",false);
         return ++index==commands->list.size();
     }
 #endif

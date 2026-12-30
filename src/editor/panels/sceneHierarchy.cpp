@@ -965,6 +965,13 @@ namespace editor {
         if (!ImGui::BeginPopupContextItem("##csgContext")) return;
 
         if (!scene->isSelected(node.entity)) scene->select(node.entity);
+#ifdef VOXEL_DX12_ONLY
+        if (scene->registry().all_of<core::VoxelMeshComponent>(node.entity) &&
+            ImGui::MenuItem("Export Selected Mesh...")) {
+            scene->select(node.entity);
+            exportMesh = true;
+        }
+#endif
         auto& flags=scene->registry().get<core::VoxelNodeComponent>(node.entity);
         if (ImGui::MenuItem(flags.locked ? "Unlock" : "Lock")) {
             const auto prior=flags;
@@ -1117,6 +1124,11 @@ namespace editor {
         if (!ImGui::BeginPopupContextItem("##entityContext")) return;
 
         scene->select(entity);
+#ifdef VOXEL_DX12_ONLY
+        if (auto* mesh = scene->registry().try_get<core::MeshAssetComponent>(entity);
+            mesh && mesh->meshUri.rfind("geometry://",0)==0 && ImGui::MenuItem("Export Selected Mesh..."))
+            exportMesh = true;
+#endif
 
         if (ImGui::MenuItem("Rename", keys->labelFor(EditorAction::Rename))) {
             beginRename(entity);

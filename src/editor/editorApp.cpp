@@ -2067,6 +2067,10 @@ namespace editor {
                                 editorUI.confirmVoxelizeWithoutPrompting(ids.front());
                             }, undoHistory, editorUI.hierarchy()))
                             runOptions.terrainScript.clear();
+#ifdef VOXEL_DX12_ONLY
+                        if (std::exchange(terrainScript.previewGeometry,false))
+                            editorUI.geometryPanel.inspectAssets();
+#endif
                         // Replay a requested pose through the same controller as viewport
                         // navigation. Headless runs apply their poses in applyHeadlessCamera.
                         if (!runOptions.headless && (eye[0]!=prior.x || eye[1]!=prior.y || eye[2]!=prior.z))

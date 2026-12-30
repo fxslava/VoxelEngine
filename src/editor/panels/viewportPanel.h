@@ -111,6 +111,7 @@ namespace editor {
 #ifdef VOXEL_DX12_ONLY
         SectionGizmo sectionGizmo;
         BoxGizmo boxGizmo;
+        bool exportBox = false;
 #endif
 
         bool canSculpt() const { return sculptAvailable; }

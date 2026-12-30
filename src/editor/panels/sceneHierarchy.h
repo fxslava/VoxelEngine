@@ -60,6 +60,7 @@ namespace editor {
         void drawOutliner(bool* open);
         void drawInspector(bool* open);
 
+        bool exportMesh = false;
         ModelQuery modelQuery;
         SplineEditor splines;
         void selectAt(float ndcX,float ndcY,bool toggle,bool cycle);

@@ -1,0 +1,59 @@
+# Wave 14 geometry exchange
+
+## Try the editor
+
+Use the S04 development build from `feature/geometry-io`. Run either command from integration in PowerShell 7.3 or later. Each launcher waits for the editor to exit under the shared adapter lock. If the lock is busy, leave the other session running and retry after it finishes.
+
+```powershell
+./tools/w14_launch.ps1 Mountain
+./tools/w14_launch.ps1 MountainCaves
+```
+
+The demonstrations open the verified standalone snapshots in the sibling reports directory with a camera aimed at the subtraction. In World Outliner, toggle **Layer: Isolation cut** to compare the original surface, select its child to edit the transform, or select the layer to change blend mode. Use Save As for experiments. These are private development files. The scene and its adjacent layers directory must travel together. Exported OBJ and ISOLITH mesh files can be moved independently.
+
+- **File → Import OBJ** or drop an OBJ on the window. Choose scale and up axis, then select Static Mesh or Mesh Solid. The file picker also accepts a saved `.isomesh`. Drop queues files for confirmation. No drop creates a viewport object.
+- **Geometry → Scene meshes** lists imports, including unused assets. Drag the preview to orbit. The preview sorts faces by average depth and samples static meshes above 65,536 triangles. For accurate geometry use the exported OBJ. Save asset writes a reusable `.isomesh`. File → Export Selected Mesh and the outliner context action write object-space geometry, without instance transforms or geological materials.
+- **File → Create Mesh Solid** opens the asset view. Convert an open-ended Static Mesh import only if validation passes. Optional exact welding and orientation repair are explicit. Choose the layer operation and create a node at authored coordinates. Placement by cursor remains Placer's responsibility.
+- **File → Export Terrain** uses the entire world by default. Choose a region in metres for smaller output. Select extraction LOD independently of the camera. The estimate assumes one sheet. Complex terrain can exceed it. Leave the scene unchanged while streaming. Cancel discards staging files.
+- **Inspection → Export Isolation Box** or the matching File action uses the inspection bounds, including when previewing the outside. Surface Only leaves the clipped edges open. Closed Solid caps the intersection and always welds seams. Check validation to register the result in the current scene. The OBJ remains available on validation failure. Choose region-local coordinates for a reusable part near the origin. Lower LOD numbers retain finer detail. The 65,536-triangle budget applies to solid import only.
+
+## Ownership and Wave 13.1 contract
+
+Based on the documented Placer and asset interfaces in the separate Wave 13.1 branch. No source from that branch is required. After Git integration, the owning editor should use the following adapter points.
+
+| Owner | Calls and data |
+| --- | --- |
+| Import or future MCP command | `geometry::importObj`, `prepareMesh` or `loadMesh` returns a new validated value and structured report. On success register with `editor::geometryLibrary(scene).add(std::move(mesh))`, mark the scene dirty and use the returned immutable asset. |
+| Asset Manager | Enumerate the scene library by ID. Display the source label, intent, bounds and triangle count. Library entries own geometry, including UV and normal seams. The URI is `geometry://` plus the stable ID. A scene switch invalidates lookups in the previous library. Do not treat the URI as a disk path. |
+| Placer preview | Resolve the URI with `Library::resolve`. Use positions and indices for the existing preview, radius, pivot and support calculation. Use the same ID for repeated instances. External file drops enter import. Internal drag payloads carry the registered URI. |
+| Placer commit | Pass the resolved ID, final `core::transform` in metres and radians, layer blend and display name to `editor::instantiateGeometry(scene, history, id, pose, blend, name)` on the scene thread. A null entity means the operation could not commit. The function owns selection and the single undo command. Do not wrap it a second time. |
+| Static Mesh | The normal mesh entity and `AssetManager::registerGeometry` upload use the referenced asset. Render corner seams expand only in GPU buffers. No density leaf is registered. |
+| Mesh Solid | The normal procedural layer owns the operation. Its child owns the transform, primitive tag and immutable mesh reference. The terrain compiler shares a BVH per asset. No stamp, ghost, or direct triangle drawing contributes to density. |
+| Snapshot and undo | Scene JSON embeds each library entry once under `geometry`. Entities reference IDs through `meshSolid` or mesh URI. The decoder verifies contents, intent and links before replacing the registry. Entity undo records retain IDs and resolve them within the same scene. Imported assets persist after deleting their last instance. |
+
+For changes to the immutable payload, validate a new value and publish its new ID. Repointing an instance must participate in editor history. The Wave 13.1 integration should keep one external file-drop handler and route recognized extensions to the corresponding importer. Existing material assets, brush semantics and layer registration stay with their respective owners.
+
+## Algorithms and verification
+
+- [OBJ parsing, identity and validation](w14-mesh.md)
+- [Terrain extraction, numerical conventions and bounded storage](w14-terrain-export.md)
+- [Acceleration, density, invalidation and measured CPU costs](w14-density.md)
+
+The native CMake targets `GeometryChecks` and `NativeVoxelTests` build the focused drivers and existing contract suite. Run `Geometry_mesh.exe` and `Geometry_export.exe` with separate new scratch directories. Run `Geometry_density.exe` without arguments. The scene test covers removal of external input, static and solid references, undo, sharing and malformed snapshots.
+
+Use Python 3.12 and the private verified asset map. The replay needs psutil. The independent analysis uses NumPy and Trimesh. Use fresh output directories for new replays. In the integration checkout, set the slot and session from this lease.
+
+```powershell
+$env:W14_OUTPUT = (Join-Path (Split-Path $PWD) 'replay')
+./tools/isolith_slot.ps1 benchmark -Slot $slot -Session $session -Run {
+    foreach ($name in 'Mountain','MountainCaves') {
+        py -3.12 -B tools/w14_roundtrip.py $env:W14_OUTPUT $name
+        if ($LASTEXITCODE) {throw "Replay failed for $name"}
+    }
+}
+py -3.12 -B tools/check_w14_roundtrip.py "$env:W14_OUTPUT/Mountain" "$env:W14_OUTPUT/MountainCaves"
+```
+
+The replay samples two columns 64 cells apart, clips the first at LOD 0, imports a closed local OBJ, and subtracts it from the second. It captures the actual density, positive halo and DX12 collision triangle emitter before and after the edit. The command history removes and restores the layer. The script tests a coarser extraction and saves a standalone scene. A second process reopens it with both source files renamed. The independent checker verifies open edges lie on clipping planes, checks volume and winding, measures corresponding vertex displacement and compares before/undo and after/reload OBJ bytes. A zero difference between exports does not imply a continuous SDF can preserve detail below voxel pitch.
+
+Working set is the peak reported by the process during each run. DXGI figures are the largest logged local plus nonlocal usage at frame 1 and every 30 frames. They include editor and scene resources and can miss transient allocations. The measurements do not isolate the cost of the mesh shader. The CPU timing table separates BVH construction and evaluation.

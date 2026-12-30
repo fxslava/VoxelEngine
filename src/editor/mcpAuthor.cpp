@@ -170,9 +170,37 @@ using Shape = std::variant<core::VoxelSphereComponent,core::VoxelRockComponent,c
                            core::VoxelCylinderComponent,core::VoxelCapsuleComponent,core::VoxelConeComponent,
                            core::VoxelTorusComponent,core::VoxelSplineComponent>;
 
+bool shapeField(Kind kind,const std::string& key) {
+    switch (kind) {
+    case Kind::Box: return key == "size" || key == "cornerRadius";
+    case Kind::Cylinder: return key == "radius" || key == "height" || key == "cornerRadius";
+    case Kind::Capsule: return key == "radius" || key == "height";
+    case Kind::Sphere: return key == "radius";
+    case Kind::Cone:
+    case Kind::TruncatedCone: return key == "lowerRadius" || key == "upperRadius" || key == "height";
+    case Kind::Torus: return key == "majorRadius" || key == "minorRadius";
+    case Kind::Rock: return key == "radius" || key == "seed" || key == "ridge" || key == "warp" || key == "frequency";
+    case Kind::Spline: return key == "points" || key == "closed" || key == "profile" || key == "smooth" ||
+                              key == "width" || key == "height" || key == "radius";
+    default: return false;
+    }
+}
+
 Shape shapeOf(Kind kind, const Json& a, entt::registry* r = nullptr, Entity e = entt::null) {
+    for (auto it = a.begin(); it != a.end(); ++it) {
+        const auto& key = it.key();
+        if (key == "op" || key == "id" || key == "name" || key == "csg" || key == "blendRadius") continue;
+        if (r && key == "enabled") continue;
+        if (!r && (key == "position" || key == "normal" || key == "rotation" || key == "pivot" || key == "scale")) continue;
+        require(shapeField(kind,key),"Unsupported property for this shape: "+key);
+    }
     using namespace core;
-    auto read = [&](auto value) { return r ? r->get<decltype(value)>(e) : value; };
+    auto read = [&](auto value) {
+        if (!r) return value;
+        auto* current = r->try_get<decltype(value)>(e);
+        require(current != nullptr,"Missing primitive properties");
+        return *current;
+    };
     switch (kind) {
     case Kind::Box: {
         auto b = read(VoxelBoxComponent{});
@@ -256,6 +284,11 @@ Shape shapeOf(Kind kind, const Json& a, entt::registry* r = nullptr, Entity e = 
                 }
                 s.points.push_back(knot);
             }
+        }
+        if (!a.contains("points")) for (auto& knot : s.points) {
+            knot.radius = field(a,"radius",knot.radius,.05f,100);
+            knot.width = field(a,"width",knot.width,.1f,200);
+            knot.height = field(a,"height",knot.height,.1f,200);
         }
         require(s.points.size() >= (s.closed ? 3u : 2u), "Too few spline points");
         return s;
@@ -482,6 +515,8 @@ std::string typeOf(entt::registry& r, Entity e) {
 }
 
 Json page(const Json& a, Json rows) {
+    for (auto key : {"limit","offset"}) if (a.contains(key))
+        require(a.at(key).is_number_integer() && a.at(key) >= 0 && a.at(key) <= INT32_MAX,"Invalid page index");
     const auto limit = a.value("limit",32);
     const auto offset = a.value("offset",0);
     require(limit >= 1 && limit <= 128 && offset >= 0,"Invalid page");
@@ -638,11 +673,12 @@ void setProperties(EditorScene& scene, EditorUndo& undo, Entity e, const Json& a
         edit(e,material(a,*m));
     }
     if (auto* p = r.try_get<core::VoxelPrimitiveComponent>(e); p && p->kind != Kind::Mesh) {
-        bool change = false;
-        for (auto key : {"size","cornerRadius","radius","height","lowerRadius","upperRadius","majorRadius",
-                         "minorRadius","points","profile","closed","smooth","seed","ridge","frequency","warp"})
-            change |= a.contains(key);
-        if (change) std::visit([&](const auto& value) { edit(e,value); },shapeOf(p->kind,a,&r,e));
+        auto shape = shapeOf(p->kind,a,&r,e);
+        for (auto it = a.begin(); it != a.end(); ++it) {
+            if (!shapeField(p->kind,it.key())) continue;
+            std::visit([&](const auto& value) { edit(e,value); },shape);
+            break;
+        }
     }
     require(!edits.empty(),"No writable properties supplied. Use transform for pose changes");
     // All values are checked before the first command is applied.
@@ -1009,7 +1045,13 @@ nlohmann::json McpDispatcher::author(const std::string& tool, const nlohmann::js
     auto& browser = app.editorUI.contentBrowser();
     auto& r = scene.registry();
     auto op = args.value("op","");
-    if (tool == "inspect") return authorSchemas();
+    if (tool == "inspect") {
+        auto schema = authorSchemas();
+        auto target = args.value("target",op);
+        if (target == "author" || target.empty()) return schema;
+        require(schema.contains(target),"Unknown authoring schema");
+        return {{"ok",true},{target,schema.at(target)}};
+    }
     require(!scene.fileBusy(),"Scene I/O in progress");
     if (tool == "get" && op == "list") return catalog(scene,browser,args,false);
     if (tool == "get" && (op == "fields" || op == "materials" || op == "distributions" ||
@@ -1063,6 +1105,7 @@ nlohmann::json McpDispatcher::author(const std::string& tool, const nlohmann::js
         return ids;
     };
     if (tool == "select") {
+        require(op.empty() || op == "replace" || op == "current" || op == "clear","Unknown selection operation");
         const auto name = args.value("saveAs","");
         require(name != "current" && name.size() <= 120,"Invalid selection name");
         require(name.empty() || namedSelections.count(name) || namedSelections.size() < 128,"Selection limit reached");
@@ -1095,6 +1138,7 @@ nlohmann::json McpDispatcher::author(const std::string& tool, const nlohmann::js
         return resultFor(scene,copy);
     }
     if (tool == "delete") {
+        require(op.empty() || op == "delete","Unknown deletion operation");
         auto plan = scene.planCsgDeletion(e);
         require(!plan.entities.empty(),"No removable entity");
         for (auto node : plan.entities) {

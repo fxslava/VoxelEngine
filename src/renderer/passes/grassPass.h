@@ -137,8 +137,10 @@ class GrassPass {
             if(row.uri==isolith::materials::grassUri && row.enabled && row.weight>0) return mode!=0;
         return false;
     }
-    U mode=core::graphicsOption("ISOLITH_GRASS_MODE",4,0,5);
-    bool real=core::graphicsOption("ISOLITH_GRASS_REAL",automatic?1:0,0,1)!=0;
+    // Both automatic Grass and explicitly shaded blades use Mountain
+    // suitability. LOD and residency colors require diagnostic modes 4/5.
+    U mode=core::graphicsOption("ISOLITH_GRASS_MODE",3,0,5);
+    bool real=core::graphicsOption("ISOLITH_GRASS_REAL",mode==3?1:0,0,1)!=0;
     bool fusedHiZ=core::graphicsOption("ISOLITH_GRASS_FUSED_HIZ",1,0,1)!=0;
     grass::GrassZones zones;
     grass::GrassPools pools;

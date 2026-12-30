@@ -2,11 +2,116 @@
 #include "material/proceduralAssets.h"
 #include "material/terrainColor.h"
 #include "material/stackUpload.h"
+#include "renderer/passes/grassFields.h"
 #include <gtest/gtest.h>
 
 namespace {
 using namespace core::fields;
 namespace pm=isolith::materials;
+struct GrassRuntime : testing::Test {
+    Library prior=library();
+    pm::Stack original=pm::current(),stack=pm::migrate();
+    renderer::grass::GrassZones zones;
+    renderer::grass::GrassFields fields;
+    void SetUp() override {
+        library()=Library{};
+        zones.configure(16);
+        stack.distributions.push_back({80,"Grass",0,0,0,1,true,false,pm::grassUri});
+        stack.colors.push_back({81,"Surface color",0,0,0,1,false});
+        stack.colors.back().blend=pm::Blend::LowFrequency;
+        pm::replaceDocument(stack);
+    }
+    void TearDown() override {
+        library()=std::move(prior);
+        pm::replaceDocument(std::move(original));
+    }
+    Id colormap(float x=0) {
+        Desc d;
+        d.role=Role::Colormap;
+        d.format=Format::RGBA8;
+        d.name=x==0 ? "Tint" : "Second tint";
+        d.origin[0]=x;
+        return library().create(d);
+    }
+    void paint(Id id,float red) {
+        Page page{};
+        page.fill({red,.4f,.1f,1});
+        ASSERT_TRUE(library().apply(id,{{{},page}}));
+    }
+    // Keep the eye in the same resident chunk. Color-only changes may
+    // advance the tint stamp but must never regenerate blade geometry.
+    uint32_t centerStamp(unsigned frame) {
+        auto chunks=zones.plan(.1f,.1f,.25f,frame);
+        fields.tag(chunks,4.f);
+        uint32_t stamp=0;
+        for(const auto& chunk:chunks) {
+            if(frame>1) EXPECT_EQ(chunk.dirty,0u);
+            if(chunk.x==0 && chunk.z==0) stamp=chunk.reserved;
+            if(chunk.x==-2 && chunk.z==-2) EXPECT_EQ(chunk.reserved,0u);
+        }
+        return stamp;
+    }
+};
+TEST_F(GrassRuntime, DetachedMaskNeverInvertsMountainSuitability) {
+    Desc mask;
+    mask.name="Distribution";
+    auto& row=stack.distributions.front();
+    row.field=library().create(mask);
+    ASSERT_NE(row.field,0u);
+    row.invert=true;
+    auto expectFlags=[&](uint32_t expected) {
+        pm::publish(stack);
+        ASSERT_TRUE(fields.update(zones,0,0));
+        ASSERT_EQ(fields.vegetation.pad,1u);
+        ASSERT_GE(fields.bytes.size(),48u);
+        // grass.hlsl reads the flags in rule.y after the 32-byte grid.
+        uint32_t flags=0;
+        std::memcpy(&flags,fields.bytes.data()+36,sizeof(flags));
+        EXPECT_EQ(flags,expected);
+    };
+    expectFlags(3);
+    row.field=0; // Older documents retain invert when the mask is detached.
+    expectFlags(0);
+}
+TEST_F(GrassRuntime, MigratedSurfaceKeepsLocalColormapAndCameraReuse) {
+    auto id=colormap();
+    paint(id,.6f);
+    ASSERT_TRUE(fields.update(zones,0,0));
+    ASSERT_NE(fields.color.buckets,0u);
+    auto first=centerStamp(1);
+    EXPECT_FALSE(fields.update(zones,.1f,.1f));
+    EXPECT_EQ(centerStamp(2),first);
+    paint(id,.8f);
+    ASSERT_TRUE(fields.update(zones,.1f,.1f));
+    EXPECT_NE(centerStamp(3),first);
+}
+TEST_F(GrassRuntime, BoundColorsNeverApplyTwiceOrLeakWhenHidden) {
+    auto id=colormap();
+    paint(id,.6f);
+    ASSERT_TRUE(fields.update(zones,0,0));
+    auto initial=centerStamp(1);
+    stack.colors.push_back({82,"Authored",0,id,0,1,false});
+    pm::publish(stack);
+    ASSERT_TRUE(fields.update(zones,0,0));
+    EXPECT_EQ(fields.color.buckets,0u);
+    auto detached=centerStamp(2);
+    EXPECT_NE(detached,initial);
+    paint(id,.7f);
+    fields.update(zones,0,0);
+    EXPECT_EQ(fields.color.buckets,0u);
+    EXPECT_EQ(centerStamp(3),detached);
+    stack.colors.back().enabled=true;
+    pm::publish(stack);
+    paint(id,.8f);
+    fields.update(zones,0,0);
+    EXPECT_EQ(fields.color.buckets,0u);
+    EXPECT_NE(centerStamp(4),detached);
+    auto legacy=colormap(4);
+    paint(legacy,.4f);
+    ASSERT_TRUE(fields.update(zones,0,0));
+    EXPECT_NE(fields.color.buckets,0u);
+    EXPECT_EQ(fields.color.origin[0],4.f);
+}
 struct Editing : testing::Test {
     Library db;
     Painter tool{db};

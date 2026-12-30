@@ -341,6 +341,32 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         return ++index==commands->list.size();
     }
 #ifdef VOXEL_DX12_ONLY
+    if (op=="importSolid") {
+        // Replay the same OBJ validation, Asset Manager registration and undoable
+        // Placer commit used by the editor. The next save embeds the mesh.
+        const auto source=std::filesystem::u8path(action.at("file").get<std::string>());
+        const auto name=action.value("name",source.stem().u8string());
+        const auto center=point(action.at("center"));
+        geometry::MeshOptions options;
+        options.solid=true;
+        options.scale=action.value("scale",1.f);
+        options.orient=action.value("orient",false);
+        options.weld=action.value("weld",false);
+        geometry::Mesh mesh;
+        geometry::MeshReport report;
+        if(!geometry::importObj(source,options,mesh,report)) throw std::runtime_error(report.error);
+        auto& library=geometryLibrary(scene);
+        const bool existed=bool(library.find(mesh.id));
+        auto asset=library.add(std::move(mesh));
+        core::transform pose;
+        pose.position={center.x,center.y,center.z};
+        if(instantiateGeometry(scene,history,asset->id,pose,core::VoxelBlendMode::Union,name)==entt::null) {
+            if(!existed) library.assets.erase(asset->id);
+            throw std::runtime_error("Unable to place Mesh Solid");
+        }
+        LOG_INFO("[ModelScript] importSolid {} id={} triangles={} frame={}",name,asset->id,report.triangles,frame);
+        return ++index==commands->list.size();
+    }
     if (op=="geometryMotion") {
         auto e=scene.selection();
         auto& world=scene.registry();

@@ -5,8 +5,8 @@ import json
 from math import pi
 import os
 from pathlib import Path
-from statistics import median
-from PIL import Image, ImageStat
+from statistics import median, pstdev
+import subprocess
 
 from w9_run import run
 
@@ -72,10 +72,32 @@ def commands():
     yield shot(604, "Residency")
 
 
-def center(root, n):
-    with Image.open(root/f"frame-{n+1}.png") as image:
-        x, y = image.width//2, image.height//2
-        return image.convert("RGB").crop((x-32, y-32, x+32, y+32))
+def samples(root, frames):
+    # The workstation runtime provides System.Drawing. Read a central 32x32
+    # grid of original RGB values and leave the captures unchanged.
+    script = r"""
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.Drawing
+foreach ($path in ([Console]::In.ReadToEnd() | ConvertFrom-Json)) {
+    $bmp=[System.Drawing.Bitmap]::new($path)
+    try {
+        $pixels=foreach ($v in -16..15) {
+            foreach ($u in -16..15) {
+                $c=$bmp.GetPixel([int]($bmp.Width/2+2*$u),[int]($bmp.Height/2+2*$v))
+                $c.R
+                $c.G
+                $c.B
+            }
+        }
+        ConvertTo-Json -Compress -InputObject $pixels
+    } finally { $bmp.Dispose() }
+}
+"""
+    paths = [str(root/f"frame-{n+1}.png") for n in frames]
+    result = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+                            text=True, input=json.dumps(paths), check=True, stdout=subprocess.PIPE)
+    return {n: [rgb[i::3] for i in range(3)]
+            for n, rgb in zip(frames, map(json.loads, result.stdout.splitlines()), strict=True)}
 
 
 def check(root):
@@ -93,19 +115,20 @@ def check(root):
     if not after or not max(int(r["requested"]) for r in after):
         raise RuntimeError("No material feedback under isolation")
     report = {"box_feedback_median": median(visible), "centers": {}}
+    pixels = samples(root, [*range(411, 512, 20), 538, 595, 604])
     for i, (axis, sign, _, _) in enumerate(FACES + [(2, -1, 0, 0)]):
         n = 411+i*20 if i < 6 else 538
-        rgb = ImageStat.Stat(center(root, n)).median
+        rgb = list(map(median, pixels[n]))
         report["centers"][n+1] = rgb
         print(n+1, rgb)
         # World-space geometric normal, encoded as (N+1)/2 and gamma corrected.
         if (abs(rgb[axis]-(255 if sign > 0 else 0)) > 32 or
                 any(abs(rgb[c]-186) > 24 for c in range(3) if c != axis)):
             raise RuntimeError(f"Bad cap normal at {n+1} {rgb}")
-    report["texture_stddev"] = ImageStat.Stat(center(root, 595)).stddev
+    report["texture_stddev"] = list(map(pstdev, pixels[595]))
     if max(report["texture_stddev"]) < 1:
         raise RuntimeError("Uniform color instead of geological relief")
-    red, green, blue = ImageStat.Stat(center(root, 604)).median
+    red, green, blue = map(median, pixels[604])
     if green <= 120 or blue <= 20:
         raise RuntimeError(f"Missing cut material residency {red,green,blue}")
     (root/"cuts.json").write_text(json.dumps(report, indent=2))

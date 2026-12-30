@@ -1994,7 +1994,7 @@ namespace editor {
 
 #ifdef VOXEL_DX12_ONLY
             commands.tick();
-            transport.pump([&](const nlohmann::json& request) { return commands.dispatch(request); });
+            if (frameCount) transport.pump([&](const nlohmann::json& request) { return commands.dispatch(request); });
 #endif
             {
                 if (frameCount == 30 && !runOptions.switchScene.empty())

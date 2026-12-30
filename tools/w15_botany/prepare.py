@@ -49,7 +49,7 @@ def make_mesh(name, meta, level):
     label = name + " · " + stem.upper()
     if name == "Rock":
         raw = np.load(temp / ("Rock" + str(level) + ".npz"))
-        verts, faces, uv = raw["xyz"].tolist(), raw["tris"].tolist(), raw["uv"].tolist()
+        verts, faces, uv = raw["xyz"].tolist(), raw["tris"].tolist(), np.load(temp / f"rock_uv{level}.npy").tolist()
     else:
         verts, faces, uv = cutouts(meta, level)
     mesh = bpy.data.meshes.new(label)
@@ -120,4 +120,5 @@ for name, meta in manifest.items():
     print(name, counts)
     assert counts[0] > counts[1] > counts[2]
 bpy.data.libraries.write(str(temp / "Wave15Vegetation.blend"), {library}, fake_user=True, compress=True)
+
 

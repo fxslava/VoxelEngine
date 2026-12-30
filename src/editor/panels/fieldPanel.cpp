@@ -3,6 +3,7 @@
 #include "editor/alphaMappingControls.h"
 #include "core/geologyFields.h"
 #include "editor/input/sectionReplay.h"
+#include "editor/input/fieldReplay.h"
 #include "editor/panels/viewportPanel.h"
 #include "editor/editorScene.h"
 #include "editor/editorCamera.h"
@@ -414,6 +415,7 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
                     if(d.id==view.selected) select(0);
                     else { select(d.id); inspect(); }
                 }
+                if(d.id==view.selected) fieldReplay().capture(FieldReplay::Row);
                 if(ImGui::BeginPopupContextItem("options")) {
                     if(ImGui::MenuItem("Deselect",nullptr,false,d.id==view.selected)) select(0);
                     if(ImGui::MenuItem("Show Details")) { if(view.selected!=d.id) select(d.id); inspect(); }

@@ -1,4 +1,5 @@
 ﻿#include "editor/panels/viewportPanel.h"
+#include "editor/input/fieldReplay.h"
 
 #include "editor/commands/editorUndo.h"
 #include "compute/svo/csgTree.h"
@@ -924,12 +925,14 @@ namespace editor {
                 if (selected) ImGui::SetItemDefaultFocus();
 #ifdef VOXEL_DX12_ONLY
                 if (i==size_t(renderer::ViewportRenderMode::Lit)) {
+                    fieldReplay().capture(FieldReplay::Lit);
                     for(int j=0;j<2;++j) {
                         auto choice=j ? Visualization::Composite : Visualization::Selected;
                         if(ImGui::Selectable(fieldModes[j],mode==choice)) {
                             viewMode=renderer::ViewportRenderMode::Lit;
                             fields.visualize(choice);
                         }
+                        fieldReplay().capture(j ? FieldReplay::Composite : FieldReplay::Selected);
                         if(mode==choice) ImGui::SetItemDefaultFocus();
                     }
                     ImGui::Separator();
@@ -938,6 +941,9 @@ namespace editor {
             }
             ImGui::EndCombo();
         }
+#ifdef VOXEL_DX12_ONLY
+        fieldReplay().capture(FieldReplay::View);
+#endif
         ImGui::SetItemTooltip("Choose Lit to clear overlays without changing the brush, selection or cut.");
     }
 }

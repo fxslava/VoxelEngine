@@ -95,6 +95,7 @@ void archive(json& j,Document& d,bool read) {
             size_t(m.width)*m.height==m.albedo.size() &&
             m.vertices.size()%3==0 && m.vertices.size()<=300000 &&
             (i || !m.vertices.empty()),"Invalid mesh data.");
+        if(i==3) for(float z:m.depth) check(z>=0 && z<=1,"Invalid billboard depth.");
         if(i==3 && a.mode) check(m.normalTint.size()==m.albedo.size() && m.depth.size()==m.albedo.size() &&
             m.vertices.size()==(a.mode==2?12:6) && m.width==m.height*a.views,"Invalid billboard payload.");
         for(auto& v:m.vertices) {
@@ -210,20 +211,23 @@ Document load(const fs::path& path) {
     archive(j,d,true);
     return d;
 }
-void publish(Document d) {
+void assignTexture(Model& m,const fs::path& path) { texture(m,path); }
+void writeAsset(Document d,const fs::path& path) {
     json j;
     archive(j,d,false);
     auto encoded=json::to_cbor(j);
     check(encoded.size()<=96*1024*1024,"Oversized distribution.");
-    fs::create_directories(directory());
-    auto path=directory()/(d.asset.uri.substr(7)+".isodist");
     auto tmp=path;
-    tmp+=".tmp";
+    tmp+="."+core::uuidToString(core::makeUUID())+".tmp";
     std::ofstream out(tmp,std::ios::binary);
     out.write(reinterpret_cast<const char*>(encoded.data()),encoded.size());
     out.close();
     check(bool(out),"Distribution write failed.");
     fs::rename(tmp,path);
+}
+void publish(Document d) {
+    fs::create_directories(directory());
+    writeAsset(d,directory()/(d.asset.uri.substr(7)+".isodist"));
     install(std::move(d));
 }
 }

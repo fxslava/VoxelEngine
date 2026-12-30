@@ -299,7 +299,7 @@ namespace editor {
     void AssetBrowser::draw(bool* open) {
         refreshDocument();
 #ifdef VOXEL_DX12_ONLY
-        flora::drawInspector();
+        flora::drawInspector(*this);
 #endif
         if (!ImGui::Begin(title, open)) {
             ImGui::End();
@@ -398,7 +398,7 @@ namespace editor {
         if (ImGui::Button("New...")) ImGui::OpenPopup("Asset types");
         if (ImGui::BeginPopup("Asset types")) {
 #ifdef VOXEL_DX12_ONLY
-            if (ImGui::MenuItem("Distribution Asset from mesh...")) flora::open();
+            if (ImGui::MenuItem("Distribution Asset from mesh or file...")) flora::open();
             if (ImGui::MenuItem("Geological material")) geologyRequest="new";
 #endif
             if (ImGui::MenuItem("Surface material")) createMaterial();

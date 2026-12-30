@@ -3,6 +3,7 @@
 #include "geometry/mesh.h"
 #include <map>
 
+namespace editor {class AssetBrowser;}
 namespace editor::flora {
 using namespace isolith::vegetation;
 using Point = DirectX::XMFLOAT3;
@@ -23,7 +24,9 @@ void publish(Document);
 Document load(const fs::path&);
 void initialize();
 Model rasterize(const Model&,int resolution,int views,float yaw,float cutoff,bool crossed);
-void drawInspector();
+void drawInspector(const AssetBrowser&);
+void assignTexture(Model&,const fs::path&);
+void writeAsset(Document,const fs::path&);
 void inspect(const std::string&);
 void inspect(const geometry::Mesh&);
 void open();

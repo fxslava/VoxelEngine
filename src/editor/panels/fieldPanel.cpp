@@ -55,7 +55,7 @@ std::string FieldPanel::workspaceState() const {
     Json bank=Json::array();
     for(const Brush* b : {&brush,&presets[0],&presets[1],&presets[2]})
         bank.push_back({int(b->op),int(b->mode),b->radius,b->strength,b->falloff,b->spacing,b->mask,b->value,
-                        b->exponent,b->invert,b->alphaIndex,b->rotation,b->scale,b->invertAlpha});
+                        b->exponent,b->invert,b->alphaIndex,b->rotation,b->scale,b->invertAlpha,owner.palette.maskName(b->alpha)});
     return Json{{"preset",preset},{"depth",depth},{"sphere",sphere},{"bank",bank}}.dump();
 }
 
@@ -81,7 +81,7 @@ void FieldPanel::restoreWorkspace(const std::string& text) {
             b.exponent=number(s.at(8),.1f,5.f);
             b.invert=s.at(9).get<bool>();
             b.alphaIndex=int(number(s.at(10),0,builtinAlphaCount-1));
-            b.alpha=builtinAlpha(b.alphaIndex);
+            b.alpha=s.size()>14 ? owner.palette.maskNamed(s.at(14).get<std::string>()) : owner.palette.maskAt(b.alphaIndex);
             b.rotation=number(s.at(11),-6.284f,6.284f);
             b.scale=number(s.at(12),.1f,10.f);
             b.invertAlpha=s.at(13).get<bool>();
@@ -254,13 +254,16 @@ void FieldPanel::brushControls(const Desc& d,const EditorCamera& camera) {
     ImGui::SliderFloat("Falloff",&brush.exponent,.1f,5.f,"%.2f",clampInput);
     ImGui::Checkbox("Invert",&brush.invert);
     if(ImGui::BeginCombo("Alpha",brush.alpha?brush.alpha->name.c_str():"Solid")) {
-        for(int i=0;i<builtinAlphaCount;i++) {
-            const auto mask=builtinAlpha(i);
-            if(ImGui::Selectable(mask?mask->name.c_str():"Solid",brush.alphaIndex==i)) {
-                brush.alphaIndex=i;
+        for(size_t i=0;i<owner.palette.maskCount();i++) {
+            const auto& mask=owner.palette.maskAt(i);
+            ImGui::PushID(int(i));
+            if(ImGui::Selectable(mask?mask->name.c_str():"Solid",brush.alpha==mask)) {
+                brush.alphaIndex=i<builtinAlphaCount ? int(i) : 0;
                 brush.alpha=mask;
             }
+            ImGui::PopID();
         }
+        ImGui::TextDisabled("Import PNG in Sculpt Brushes");
         ImGui::EndCombo();
     }
     if(brush.alpha) {
@@ -816,6 +819,12 @@ void FieldPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& vie
             w.revealFields=w.showFields;
         }
     }
+    // Removing a shared alpha keeps an in-flight stroke alive until release.
+    if(!busy()) for(auto* setting:{&brush,&presets[0],&presets[1],&presets[2]})
+        if(setting->alpha && owner.palette.maskName(setting->alpha)=="builtin/0") {
+            setting->alpha.reset();
+            setting->alphaIndex=0;
+        }
     const bool blocked=scene.fileBusy() || terrainBusy;
     const bool captured=blocked || busy() || viewport.sectionGizmo.dragging() || viewport.boxGizmo.dragging();
     ImGui::PushStyleColor(ImGuiCol_TabSelectedOverline,accent);

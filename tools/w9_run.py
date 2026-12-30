@@ -63,6 +63,13 @@ def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots
             env['ISOLITH_COMPACT_WINDOW']='1'
         if section_input=='brush':
             env['ISOLITH_BRUSH_INPUT']='1'
+        if section_input in ('materials','reopen'):
+            # The normal launcher intentionally isolates inherited OS handles.
+            # Run its DX12 child directly to collect validation stdout.
+            if backend!='dx12':
+                raise ValueError('Material replay requires DX12')
+            cmd=[runtime/'EditorDx12.exe',*cmd[3:]]
+            env['ISOLITH_REPLAY_LAYOUT']=str(prefs/'material.ini')
         if section_input=='reopen':
             env['ISOLITH_MATERIAL_RELOAD']='1'
         if section_input=='materials':

@@ -77,6 +77,16 @@ public:
     void restoreWorkspace(const std::string&);
     bool importAlpha(const std::filesystem::path& path);
     bool removeAlpha();
+    size_t maskCount() const { return alphas.size(); }
+    const Alpha& maskAt(size_t i) const { return alphas.at(i).mask; }
+    std::string maskName(const Alpha& mask) const {
+        for(const auto& item:alphas) if(item.mask==mask) return item.id;
+        return alphas.front().id;
+    }
+    Alpha maskNamed(const std::string& id) const {
+        for(const auto& item:alphas) if(item.id==id) return item.mask;
+        return {};
+    }
     const std::string& profileMessage() const { return feedback; }
 
     Dab brush;

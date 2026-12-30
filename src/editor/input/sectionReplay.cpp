@@ -65,6 +65,10 @@ void SectionReplay::enqueueBrush(ImGuiIO& io) {
 }
 
 void SectionReplay::input(uint64_t n,EditorRenderer& renderer,ViewportPanel& viewport) {
+    if(std::getenv("ISOLITH_MATERIAL_RELOAD")) {
+        renderer.replayMouse({1,1},false,false,false,false);
+        return;
+    }
     if(n==1) viewport.showFields=true;
     const int f=int(n);
     if(!boxRoute && !brushRoute && !materialRoute && f==106) viewport.workspace.revealInspection=true;
@@ -79,7 +83,7 @@ void SectionReplay::input(uint64_t n,EditorRenderer& renderer,ViewportPanel& vie
         if(f<33) { pos=targets[Paint]; left=f==28; }
         if(f>=37 && f<74 && (f-37)%10>=3)
             pos.x+=(f<47 || f>=67)?60.f:-60.f;
-        left=(f>=93 && f<=98) || (f>=103 && f<108);
+        left=left || (f>=93 && f<=98) || (f>=103 && f<108);
     } else if(workspaceRoute) {
         if(f==48) viewport.workspace.showPaint=false;
         if(f==73) viewport.workspace.showSculpt=false;

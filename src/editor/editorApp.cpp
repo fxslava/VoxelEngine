@@ -238,7 +238,14 @@ namespace editor {
         if (runOptions.exerciseSculpt || runOptions.exerciseShortcuts || runOptions.exerciseCamera || runOptions.exerciseSplines) ImGui::GetIO().IniFilename=nullptr;
 
 #ifdef VOXEL_DX12_ONLY
-        if (sectionReplay().enabled()) ImGui::GetIO().IniFilename=nullptr;
+        if (sectionReplay().enabled()) {
+            // The save and cold-open processes share only a private replay layout.
+            static const auto layout=[]() -> std::string {
+                const auto* file=std::getenv("ISOLITH_REPLAY_LAYOUT");
+                return file?file:"";
+            }();
+            ImGui::GetIO().IniFilename=layout.empty()?nullptr:layout.c_str();
+        }
 #endif
         mainWindow.setRenderer(&renderer);
 

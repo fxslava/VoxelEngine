@@ -132,6 +132,7 @@ inline Json encode(const Stack& stack) {
                 data["slope"]={row.slopeMin,row.slopeMax};
                 data["elevation"]={row.elevationMin,row.elevationMax};
                 data["inheritance"]=row.inheritance;
+                data["surfaceAlignment"]=row.surfaceAlignment;
             }
             else data["asset"]=core::uuidToString(row.asset);
             array.push_back(std::move(data));
@@ -142,6 +143,7 @@ inline Json encode(const Stack& stack) {
             {"assets",std::move(assets)},{"layers",encodeRows(stack.layers,false)},
             {"distributions",encodeRows(stack.distributions,true)},
             {"colors",encodeRows(stack.colors,false,true)},{"normalize",stack.normalize},
+            {"voxelPlacement",stack.voxelPlacement},
             {"baseGain",stack.baseCalibration.gain},{"baseBias",stack.baseCalibration.bias}};
 }
 inline Stack readStack(const Json& source,const fs::path& scene) {
@@ -166,6 +168,7 @@ inline Stack readStack(const Json& source,const fs::path& scene) {
         } else result.assets.push_back(decode(item));
     }
     result.normalize=source.value("normalize",true);
+    result.voxelPlacement=source.value("voxelPlacement",false);
     result.baseCalibration.gain=source.value("baseGain",result.baseCalibration.gain);
     result.baseCalibration.bias=source.value("baseBias",result.baseCalibration.bias);
     auto decodeRow=[](const Json& row,bool distribution,bool color=false) {
@@ -193,6 +196,7 @@ inline Stack readStack(const Json& source,const fs::path& scene) {
             range("slope",item.slopeMin,item.slopeMax);
             range("elevation",item.elevationMin,item.elevationMax);
             item.inheritance=row.value("inheritance",item.inheritance);
+            item.surfaceAlignment=row.value("surfaceAlignment",item.surfaceAlignment);
         }
         if(color) {
             item.mask=identity(row.at("mask"),true);

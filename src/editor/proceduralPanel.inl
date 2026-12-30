@@ -191,9 +191,10 @@ void ProceduralPanel::assign(Id field,bool distribution) {
     if(distribution ? draft.stack.distributions.size()>=1024 : draft.stack.layers.size()>=mat::maxLayers) return;
     const auto& asset=*mat::find(draft.stack,draft.asset);
     draft.layer=mat::newId();
-    if(distribution)
+    if(distribution) {
+        if(draft.stack.distributions.empty()) draft.stack.voxelPlacement=true;
         draft.stack.distributions.insert(draft.stack.distributions.begin(),Assignment{draft.layer,"Grass",0,field,0,1,true,false,mat::grassUri});
-    else draft.stack.layers.insert(draft.stack.layers.begin(),Assignment{draft.layer,asset.name,asset.id,field});
+    } else draft.stack.layers.insert(draft.stack.layers.begin(),Assignment{draft.layer,asset.name,asset.id,field});
     ImGui::MarkIniSettingsDirty();
 }
 
@@ -772,6 +773,8 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
         }
         dropDistribution(row.uri);
         ImGui::SetItemTooltip("Convert a static mesh in Asset Manager, then drag the Distribution Asset here.");
+        ImGui::Checkbox("Voxel surfaces (all layers)",&draft.stack.voxelPlacement);
+        ImGui::SetItemTooltip("Place on the composed terrain, including caves and walls. Disable for the original Mountain height seed.");
         ImGui::Checkbox("Lock painting",&row.locked);
         auto& db=core::fields::library();
         const auto tint=db.get(row.vegetationColor);
@@ -838,7 +841,9 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
         brush(PaintTool::Density,"Paint density","Create density mask");
         brush(PaintTool::VegetationColor,"Paint vegetation color","Create vegetation color field");
         ImGui::EndDisabled();
-        if(!row.field) ImGui::TextWrapped("An assigned mask replaces source suitability. New masks start empty.");
+        if(!row.field) ImGui::TextWrapped("%s",draft.stack.voxelPlacement
+            ? "No mask. Density applies to every eligible surface. New masks start empty."
+            : "An assigned mask replaces Mountain suitability. New masks start empty.");
         if(!viewport.workspace.paintNotice.empty()) ImGui::TextWrapped("%s",viewport.workspace.paintNotice.c_str());
         if(ImGui::CollapsingHeader("Placement and tint",ImGuiTreeNodeFlags_DefaultOpen)) {
             auto range=[](const char* label,float& lo,float& hi,float step,float floor,float ceiling) {
@@ -849,14 +854,24 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
             ImGui::PushItemWidth(-113);
             range("Scale",row.scaleMin,row.scaleMax,.01f,.01f,100.f);
             range("Yaw (deg)",row.yawMin,row.yawMax,1,-360,360);
-            range("Slope (deg)",row.slopeMin,row.slopeMax,.5f,0,90);
+            range("Slope (deg)",row.slopeMin,row.slopeMax,.5f,0,180);
+            ImGui::SetItemTooltip("Measured from world up. Floors are 0 degrees, walls 90 and ceilings 180.");
             range("Elevation (m)",row.elevationMin,row.elevationMax,.25f,-100000,100000);
+            if(draft.stack.voxelPlacement) {
+                bool custom=row.surfaceAlignment>=0;
+                if(ImGui::Checkbox("Override surface alignment",&custom)) row.surfaceAlignment=custom ? 1.f : -1.f;
+                ImGui::SetItemTooltip("Off uses the asset setting. Built-in grass follows the surface normal by default.");
+                if(custom) {
+                    ImGui::SliderFloat("Alignment",&row.surfaceAlignment,0,1,"%.2f",ImGuiSliderFlags_AlwaysClamp);
+                    ImGui::SetItemTooltip("0 points up in world space. 1 follows the outward surface normal.");
+                }
+            }
             ImGui::SliderFloat("Terrain tint",&row.inheritance,0,1,"%.2f",ImGuiSliderFlags_AlwaysClamp);
             ImGui::PopItemWidth();
         }
     }
     if(distribution && row.uri==mat::grassUri && ImGui::CollapsingHeader("Grass tint")) {
-        ImGui::TextWrapped("Built-in Grass layers share the blade lattice and these material settings. View in Full lighting.");
+        ImGui::TextWrapped("Built-in Grass layers share the blade lattice and these material settings.");
         drawGrassControls(grass);
     }
     const auto index=size_t(&row-rows.data());

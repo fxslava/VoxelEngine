@@ -55,6 +55,24 @@ void streamingHold() {
         for(size_t j=0;j<16;++j) if(i!=j) CHECK(back[j].identity==initial[j].identity);
     }
 }
+void newPageBudget() {
+    GrassVolume v;
+    Source src;
+    auto plan=[&] {return v.plan(24,{-6,-6,-6},.25f,60,24,src,nullptr,2);};
+    auto first=plan();
+    CHECK(v.stats().generated==16);
+    ++src.pages[0].revision;
+    src.pages.push_back({2,0,0,3,3});
+    v.revise(src,{-6,-6,-6},{-6,-6,-6});
+    unsigned n=0;
+    for(unsigned tick=0;tick<6;++tick) {
+        auto now=plan();
+        CHECK(v.stats().generated<=2);
+        if(!tick) CHECK(first[0].identity!=now[0].identity && now[0].identity);
+        n+=v.stats().generated;
+    }
+    CHECK(n==9 && !v.stats().deferred);
+}
 void localized() {
     GrassVolume volume;
     GrassPools pools;
@@ -259,6 +277,7 @@ void timings() {
 }
 }
 int main() {
+    newPageBudget();
     streamingHold();
     localized();
     residency();

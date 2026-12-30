@@ -55,6 +55,9 @@ public:
         if(!surface.localChange) return;
         const auto& b=*surface.localChange;
         if(b.low[0]>b.high[0]) return;
+        for(const auto& r:surface.additionalChanges)
+            volume_.invalidate({float(r.low[0]),float(r.low[1]),float(r.low[2])},
+                               {float(r.high[0]),float(r.high[1]),float(r.high[2])},15);
         volume_.revise(surface,{float(b.low[0]),float(b.low[1]),float(b.low[2])},
                                {float(b.high[0]),float(b.high[1]),float(b.high[2])});
     }

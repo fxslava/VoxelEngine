@@ -172,6 +172,7 @@ public:
     unsigned tested=0,candidates=0,removed=0,submitted=0,deferred=0;
     bool rangeLimited=false;
     std::optional<compute::svo::TerrainBounds> localChange;
+    std::vector<compute::svo::TerrainBounds> additionalChanges;
     bool touches(const Key& k) const {
         if(!localChange) return true;
         if(localChange->low[0]>localChange->high[0]) return false;
@@ -193,6 +194,7 @@ public:
     }
     void prepare(const RenderContext& ctx,DirectX::XMFLOAT3 eye,float range) {
         localChange.reset();
+        additionalChanges.clear();
         jobs.clear();
         tested=removed=submitted=deferred=0;
         auto* device=ctx.device->getNativeDevice();
@@ -235,14 +237,20 @@ public:
         legacyGeneration=legacy;
         reset|=current<generation;
         const bool edited=current!=generation;
-        if(!edited && !reset && !dirty.isEmpty() && regions.size()==1) {
-            // Local CSG dirty bounds include the shape's support. Include
-            // the two-sample density band as well as the cube normal halo.
-            const auto& r=regions.front();
+        // A primitive and its procedural layer can both publish support
+        // boxes. Never clear the space between disjoint changed operands.
+        // Fall back to page dependencies for large or unbounded changes.
+        if(!edited && !reset && !dirty.isEmpty() && !regions.empty() && regions.size()<=64) {
             const double pad=pagePitch/16.;
-            localChange=compute::svo::TerrainBounds{
-                {r.min.x-pad,r.min.y-pad,r.min.z-pad},
-                {r.max.x+pad,r.max.y+pad,r.max.z+pad}};
+            for(const auto& r:regions) {
+                compute::svo::TerrainBounds box{
+                    {r.min.x-pad,r.min.y-pad,r.min.z-pad},
+                    {r.max.x+pad,r.max.y+pad,r.max.z+pad}};
+                if(!localChange) localChange=box;
+                else if(box.low!=localChange->low || box.high!=localChange->high)
+                    additionalChanges.push_back(box);
+            }
+            vgtrace::Scope bounds("Grass CSG bounds",regions.size());
         }
         generation=current;
         const float dx=eye.x-lastEye.x,dy=eye.y-lastEye.y,dz=eye.z-lastEye.z;

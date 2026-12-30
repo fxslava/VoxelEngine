@@ -42,6 +42,7 @@ class GrassVolume {
     std::vector<U> free_, index_;
     Point origin_{}, center_{}, brush_{}, brushLo_{}, brushHi_{};
     bool recovering_=false;
+    U feedbackTail_=0;
     int n_=0;
     float pitch_=0, range_=0;
     U serial_=0;
@@ -169,6 +170,7 @@ public:
         free_.clear();
         n_=0;
         recovering_=false;
+        feedbackTail_=0;
         stats_={};
         changed_=true;
         // Do not reset serial_ while previous frame feedback can still arrive.
@@ -308,7 +310,8 @@ public:
                 if(r.key[a]>brushHi_[a] || r.key[a]+1<brushLo_[a]) return false;
             return true;
         };
-        if(center_!=center || range_!=range || changed_) {
+        const bool cameraChanged=center_!=center || range_!=range;
+        if(cameraChanged || changed_) {
             center_=center;
             range_=range;
             rank();
@@ -331,7 +334,14 @@ public:
                 });
             }
         }
-        U brushGrants=0;
+        // A newly nominated halo page can introduce work outside the
+        // sample box. Include that churn and the two-frame vacancy feedback
+        // in the edit limit. Moving the camera releases unrelated backlog.
+        if(recovering_) feedbackTail_=3;
+        if(feedbackTail_) {
+            budget=std::min(budget,brushBudget);
+            if(cameraChanged || !recovering_) --feedbackTail_;
+        }
         bool pendingBrush=false;
         stats_.pressure=U(clipped_);
         for(auto& r:requests_) {
@@ -339,7 +349,7 @@ public:
             if(r.slot==missing || (cache_[r.slot].dirty&1)) {
                 // Never expose old geometry when a grant was deferred.
                 const bool local=priority(r);
-                if(r.pageSlot==missing || stats_.generated>=budget || (local && brushGrants>=brushBudget)) {
+                if(r.pageSlot==missing || stats_.generated>=budget) {
                     pendingBrush|=local;
                     // Retain only the reservation. Zero identity suppresses
                     // projection, all draws and delayed feedback.
@@ -347,7 +357,6 @@ public:
                     ++stats_.deferred;
                     continue;
                 }
-                if(local) ++brushGrants;
                 if(r.slot==missing) {
                     r.slot=free_.back();
                     free_.pop_back();
@@ -370,7 +379,8 @@ public:
             c.dirty=0;
             ++stats_.resident;
         }
-        if(!pendingBrush) recovering_=false;
+        if(!pendingBrush && (cameraChanged || !stats_.deferred)) recovering_=false;
+        if(!cameraChanged && feedbackTail_ && stats_.generated) feedbackTail_=3;
         return chunks;
     }
 };

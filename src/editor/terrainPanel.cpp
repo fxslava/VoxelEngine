@@ -1327,6 +1327,10 @@ const std::vector<TerrainLayerInfo>& TerrainPanel::sculptLayers() const {
     return state->layerRows;
 }
 uint64_t TerrainPanel::sculptTarget() const { return state->target().id; }
+bool TerrainPanel::pendingVoxelTarget(uint64_t id) const {
+    const auto& t=state->targets.get(true);
+    return id==t.id && t.pending && t.ready();
+}
 std::string TerrainPanel::targetLabel() const {
     const auto& t=state->target();
     if(t.blocked) return t.blocked;
@@ -1385,6 +1389,26 @@ void TerrainPanel::modifyLayer(EditorScene& scene,uint64_t id,bool duplicate) {
             return false;
         }
         progress.message=copy ? "Layer duplicated" : "Layer removed";
+        return true;
+    });
+}
+void TerrainPanel::mergeLayers(EditorScene& scene,std::vector<uint64_t> ids) {
+    const auto doc=editsOf(scene.registry());
+    if(!doc || busy() || doc!=state->targetDocument.lock() || scene.fileBusy()) return;
+    if(state->task.valid()) {
+        state->task.wait();
+        state->poll(scene,doc);
+    }
+    state->layerJob=true;
+    state->publish(doc,[ids=std::move(ids),expected=state->layerGeneration,revision=state->layerRevision]
+                    (TerrainStore& store,TerrainProgress& progress) {
+        auto tx=store.begin(expected);
+        if(!tx || revision!=store.layerRevision() || !tx->mergeVoxelLayers(ids,progress.cancel) ||
+           progress.cancel || !tx->commit()) {
+            progress.message="Merge cancelled. Choose visible unlocked voxel layers. Include intervening layers where they overlap.";
+            return false;
+        }
+        progress.message="Merged sculpt layers. Use Sculpt Undo to restore them.";
         return true;
     });
 }

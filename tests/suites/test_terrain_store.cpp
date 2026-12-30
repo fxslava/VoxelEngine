@@ -41,6 +41,95 @@ protected:
         return status;
     }
 };
+TEST_F(TerrainStoreTest, MergePreservesMaskedAirSeamsAncestorsHistoryAndReload) {
+    constexpr auto count=VoxelDataProvider::pageBytes;
+    auto tx=store.begin();
+    ASSERT_TRUE(tx);
+    const VoxelChunkKey k{0,2,1,1}, next{0,3,1,1}, coarse{1,1,0,0};
+    auto put=[&](uint64_t id,VoxelChunkKey key,size_t i,uint8_t value) {
+        TerrainPage page{{id,key,key.y,int32_t(id),TerrainKind::Voxel,TerrainOp::Masked},
+                         std::vector<uint8_t>(2*count)};
+        page.bytes[i]=value;
+        page.bytes[count+i]=255;
+        if(id==2) {page.bytes[1]=181;page.bytes[count+1]=255;}
+        ASSERT_TRUE(tx->put(page));
+    };
+    put(2,k,31,255);
+    put(3,k,31,60);
+    put(4,k,31,0);
+    put(4,next,0,211);
+    put(4,coarse,8,55);
+    put(5,k,7,128);
+    ASSERT_TRUE(tx->commit());
+    const auto revision=store.revision(k);
+    std::atomic<bool> cancel{false};
+    tx=store.begin();
+    ASSERT_TRUE(tx);
+    ASSERT_TRUE(tx->mergeVoxelLayers({4,2,3},cancel));
+    ASSERT_TRUE(tx->commit());
+    EXPECT_GT(store.revision(k),revision);
+    auto check=[&] {
+        TerrainPage page;
+        ASSERT_EQ(store.lookup(2,TerrainKind::Voxel,k,page),VoxelRead::Ready);
+        EXPECT_EQ(page.bytes[31],0);
+        EXPECT_EQ(page.bytes[count+31],255);
+        EXPECT_EQ(page.bytes[1],181);
+        EXPECT_EQ(page.bytes[count+7],0);
+        ASSERT_EQ(store.lookup(2,TerrainKind::Voxel,next,page),VoxelRead::Ready);
+        EXPECT_EQ(page.bytes[0],211);
+        ASSERT_EQ(store.lookup(2,TerrainKind::Voxel,coarse,page),VoxelRead::Ready);
+        EXPECT_EQ(page.bytes[8],55);
+        EXPECT_EQ(store.lookup(3,TerrainKind::Voxel,k,page),VoxelRead::Missing);
+        EXPECT_EQ(store.lookup(4,TerrainKind::Voxel,k,page),VoxelRead::Missing);
+        ASSERT_EQ(store.lookup(5,TerrainKind::Voxel,k,page),VoxelRead::Ready);
+        EXPECT_EQ(page.bytes[7],128);
+    };
+    check();
+    ASSERT_TRUE(store.undo());
+    TerrainPage page;
+    ASSERT_EQ(store.lookup(2,TerrainKind::Voxel,k,page),VoxelRead::Ready);
+    EXPECT_EQ(page.bytes[31],255);
+    EXPECT_EQ(store.lookup(2,TerrainKind::Voxel,next,page),VoxelRead::Missing);
+    EXPECT_EQ(store.lookup(3,TerrainKind::Voxel,k,page),VoxelRead::Ready);
+    EXPECT_EQ(store.lookup(4,TerrainKind::Voxel,coarse,page),VoxelRead::Ready);
+    ASSERT_TRUE(store.redo());
+    check();
+    store.close();
+    ASSERT_TRUE(store.open(dir,8192,1));
+    ASSERT_TRUE(store.bindGrid(grid));
+    check();
+}
+TEST_F(TerrainStoreTest, RejectsPartialConflictingLockedAndCancelledMerges) {
+    constexpr auto count=VoxelDataProvider::pageBytes;
+    auto tx=store.begin();
+    ASSERT_TRUE(tx);
+    for(int id=2;id<=4;++id) {
+        TerrainPage page{{uint64_t(id),{0,0,0,0},0,id,TerrainKind::Voxel,TerrainOp::Masked},
+                         std::vector<uint8_t>(2*count)};
+        page.bytes[0]=uint8_t(100*id);
+        page.bytes[count]=255;
+        ASSERT_TRUE(tx->put(page));
+    }
+    ASSERT_TRUE(tx->commit());
+    std::atomic<bool> cancel{false};
+    auto reject=[&](std::vector<uint64_t> ids) {
+        auto attempt=store.begin();
+        ASSERT_TRUE(attempt);
+        EXPECT_FALSE(attempt->mergeVoxelLayers(ids,cancel));
+        EXPECT_FALSE(attempt->commit());
+        EXPECT_EQ(store.generation(),1u);
+    };
+    reject({2,4});
+    reject({2,3,4,5});
+    cancel=true;
+    reject({2,3,4});
+    cancel=false;
+    TerrainLayerSettings lock;
+    lock.locked=true;
+    ASSERT_TRUE(store.configureLayer(2,lock));
+    reject({2,3,4});
+}
+
 TEST_F(TerrainStoreTest, DuplicateLayerPreservesEveryLevelAndHasSeparateHistory) {
     auto tx=store.begin();
     ASSERT_TRUE(tx);

@@ -225,6 +225,13 @@ namespace dxcompute {
         return true;
     }
 
+    void Density::stageBakeBase(const Page& page, const uint8_t* samples) {
+        clearStaging();
+        auto& snapshot=staged_[page.slot];
+        snapshot.key=haloKey(page,0);
+        snapshot.bytes[0].assign(samples,samples+SVO_PAGE_BYTES);
+    }
+
     bool Density::occupied(const Page& p, bool includeSolid) const {
         if (p.lod >= SVO_MAX_LODS) return false;
         // Revisions include tombstones. Only active contributors can

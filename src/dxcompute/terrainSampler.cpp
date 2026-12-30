@@ -82,13 +82,15 @@ namespace {
             resourceTrace::track(readback.Get(), "Terrain sampler");
         }
 
-        bool sample(compute::svo::VoxelChunkKey key, uint8_t* dst, bool terrain, bool halo = false) {
+        bool sample(compute::svo::VoxelChunkKey key, uint8_t* dst, bool terrain, bool halo = false,
+                    const uint8_t* overrideBase = nullptr) {
             // A failed Signal or wait leaves the submission unretired. A
             // queued request must never reset its allocator or remap its upload.
             if (inFlight || !dst || key.lod >= compute::svo::SVO_MAX_LODS) return false;
             const Page p{key.x,key.y,key.z,key.lod,0,0};
             uint64_t version;
-            if (!source.stage(p,version,halo,true,terrain)) return false;
+            if (overrideBase) source.stageBakeBase(p,overrideBase);
+            else if (!source.stage(p,version,halo,true,terrain)) return false;
             check(allocator->Reset(),"Reset");
             check(list->Reset(allocator.Get(),nullptr),"Reset");
             timestamps.begin(queue.Get(),list.Get());
@@ -143,6 +145,25 @@ HaloSampler captureHaloSampler(const std::shared_ptr<SamplerQueue>& queue, ID3D1
             sampler->initialize(gpu.Get(),*queue);
         }
         return sampler->sample(key,samples.data(),true,true);
+    };
+}
+
+BakeCheck captureBakeCheck(const std::shared_ptr<SamplerQueue>& queue, ID3D12Device* device,
+                           const entt::registry& scene, compute::svo::VoxelDataProvider* provider,
+                           const compute::svo::CsgTree& remaining) {
+    if (!device || !queue || !provider) return {};
+    auto full=captureSampler(queue,device,scene,provider);
+    auto after=std::make_shared<Sampler>();
+    after->source.captureContact(scene,&remaining);
+    return [full,after,queue,gpu=ComPtr<ID3D12Device>(device)](auto key,const uint8_t* baked) {
+        if (!after->readback) {
+            after->source.prepareContact(gpu.Get());
+            after->initialize(gpu.Get(),*queue);
+        }
+        constexpr auto bytes=compute::svo::VoxelDataProvider::pageBytes;
+        std::array<uint8_t,bytes> expected, actual;
+        return full(key,expected.data()) && after->sample(key,actual.data(),false,false,baked) &&
+               expected==actual;
     };
 }
 

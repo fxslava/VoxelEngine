@@ -7,7 +7,26 @@ import cbor2
 import numpy as np
 
 
-def verify(source, output):
+def check_stats(f, rgba):
+    stats = f['stats']
+    alpha = rgba[..., 3]
+    rgb = rgba[..., :3]
+    size = f['resolution']
+    avg = (rgb * alpha[..., None]).sum(axis=(0, 1)) / alpha.sum()
+    variance = ((rgb-avg)**2 * alpha[..., None]).sum(axis=(0, 1)) / alpha.sum()
+    dx = np.diff(alpha, axis=1) * size / f['extentX']
+    dz = np.diff(alpha, axis=0) * size / f['extentZ']
+    energy = ((alpha-alpha.mean())**2).sum()
+    freq = np.sqrt(((dx**2).sum() + (dz**2).sum()) / energy) / (2*np.pi) if energy else 0
+    side = np.sqrt(f['extentX'] * f['extentZ']) / (1+2*f['padding'])
+    assert np.allclose(stats['meanAlbedo'], avg)
+    assert np.allclose(stats['variance'], variance)
+    assert np.isclose(stats['coverage'], alpha.mean())
+    assert np.isclose(stats['clusterSize'], side)
+    assert np.isclose(stats['frequency'], freq)
+
+
+def verify(source, output, require_stats=False):
     originals = {}
     for path in source.glob('*.isodist'):
         d = cbor2.loads(path.read_bytes())
@@ -45,6 +64,9 @@ def verify(source, output):
                 reference = (alpha.mean(), color)
                 assert active.any() and not active.all(), uri
                 assert ((0 < alpha) & (alpha < 1)).any()
+                if require_stats or 'stats' in f:
+                    assert entry['stats'] == f['stats']
+                    check_stats(f, rgba)
             # Two independent UNORM roundings, including the 1x1 mip.
             assert abs(alpha.mean() - reference[0]) <= 1/255.
             assert np.max(abs(color - reference[1])) <= 2/255.
@@ -57,5 +79,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('source', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--require-stats', action='store_true')
     args = parser.parse_args()
-    verify(args.source, args.output)
+    verify(args.source, args.output, args.require_stats)

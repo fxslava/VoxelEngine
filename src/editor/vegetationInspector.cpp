@@ -161,6 +161,11 @@ void footprintControls(Document& d) {
         if(panel.topChannel==5) ImGui::ColorEdit3("Terrain preview",panel.ground);
         const auto& mip=f.mips[panel.mip];
         ImGui::Text("%.3f x %.3f m   %u px   %.2f%% coverage",f.width,f.depth,mip.width,100*footprint::coverage(mip));
+        const auto& mean=f.stats.meanAlbedo;
+        const auto& variance=f.stats.variance;
+        ImGui::TextDisabled("Mean linear RGB   %.3f   %.3f   %.3f",mean[0],mean[1],mean[2]);
+        ImGui::TextDisabled("Color variance   %.5f   %.5f   %.5f",variance[0],variance[1],variance[2]);
+        ImGui::TextDisabled("Cluster %.3f m   Alpha frequency %.2f cycles/m",f.stats.clusterSize,f.frequency);
         displayTop(f);
     }
 }

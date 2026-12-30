@@ -4,7 +4,7 @@ import csv
 import json
 import math
 import statistics
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 
@@ -29,7 +29,13 @@ COSTS = ("camera_bake_us", "shared_detail_us", "edit_bake_us", "edit_dispatch_us
 PROFILE_SCOPES = {"Material decode": "profile_decode_ms", "Geology gradients and AO": "profile_detail_ms",
                   "Material GPU planning": "profile_plan_ms", "Material index publication": "profile_publish_ms",
                   "Material_Residency": "profile_residency_ms", "Lighting_Pass": "profile_lighting_ms",
-                  "Render_Voxel_Shells_And_Tiles": "profile_shells_ms"}
+                  "Render_Voxel_Shells_And_Tiles": "profile_shells_ms", "TAA_Pass": "profile_taa_ms"}
+
+# Distance from eye to world position, as partitioned by w6Feedback.hlsl::Inspect.
+BANDS = ("0–2 m", "2–5 m", "5–15 m", "15–50 m", "50–200 m", "200 m and up")
+BAND_FIELDS = ("visible", "exact", "fine_only", "coarse", "uncovered", "requested_q8",
+               "covered_requested_q8", "resolved_q8", "deficit_q8")
+NEAR = ("near_share_pct", "near_exact_pct", "near_requested_lod", "near_resolved_lod", "near_deficit_lod")
 
 # Keep the layout in pipeline order. Empty fields denote unavailable measurements.
 ADMISSION = (
@@ -46,7 +52,7 @@ ADMISSION = (
     "same_owner_regenerated", "recent_rebake", "camera_reloads_after_eviction",
     "camera_bake_us", "edit_bake_us", "edit_dispatch_us", "shared_detail_us", "detail_pages",
     "generation_us", "camera_charge_us", "gpu_plan_us", "invalidate_us",
-    *PIXELS, "valid_pct", "exact_pct", "fallback_pct", "uncovered_pct", "deficit_lod",
+    *PIXELS, "valid_pct", "exact_pct", "fallback_pct", "uncovered_pct", "deficit_lod", *NEAR,
 )
 
 
@@ -89,20 +95,61 @@ def profiler(path):
     return times
 
 
-def deficits(path):
-    """Sum Q8 positive LOD losses before dividing by the covered pixel count."""
+def distances(path):
+    """Keep integer pixel and Q8 totals until the final division."""
     groups = defaultdict(dict)
     if path.exists():
         for r in records(path):
             f, band = int(r["frame"]), int(r["band"])
             if band in groups[f]:
                 raise ValueError(f"{path} has duplicate band {band} at frame {f}")
-            groups[f][band] = int(r["deficit_q8"])
-    return {f: sum(rows.values()) / 256 for f, rows in groups.items() if set(rows) == set(range(6))}
+            groups[f][band] = Counter({k: int(r[k]) for k in BAND_FIELDS if k in r})
+    return {f: rows for f, rows in groups.items() if set(rows) == set(range(len(BANDS)))}
 
 
 def ratio(top, bottom, factor=1):
     return factor * top / bottom if bottom else None
+
+
+def band_metrics(counts, total):
+    visible = counts["visible"]
+    covered = visible - counts["uncovered"]
+    return dict(visible=visible, share_pct=ratio(visible, total, 100),
+                exact_pct=ratio(counts["exact"], visible, 100),
+                fine_only_pct=ratio(counts["fine_only"], visible, 100),
+                coarse_pct=ratio(counts["coarse"], visible, 100),
+                uncovered_pct=ratio(counts["uncovered"], visible, 100),
+                requested_lod=ratio(counts["requested_q8"], 256 * visible),
+                covered_requested_lod=ratio(counts["covered_requested_q8"], 256 * covered),
+                resolved_lod=ratio(counts["resolved_q8"], 256 * covered),
+                deficit_lod=ratio(counts["deficit_q8"], 256 * covered))
+
+
+def distance_summary(rows, bands):
+    totals = [Counter() for _ in BANDS]
+    for r in rows:
+        group = bands.get(r["frame"])
+        if not group or any(not set(BAND_FIELDS) <= counts.keys() for counts in group.values()):
+            return None
+        for i, counts in group.items():
+            totals[i].update(counts)
+    visible = sum(r["visible_pixels"] for r in rows)
+    return {label: band_metrics(counts, visible) for label, counts in zip(BANDS, totals)}
+
+
+def recovery_thresholds(rows):
+    """First crossing only. Count CPU frame wall time including the crossing frame."""
+    hold = [r for r in rows if r["phase"] == "recovery"]
+    result = {}
+    for key in ("exact_pct", "near_exact_pct"):
+        result[key] = hits = {}
+        elapsed = 0
+        for r in hold:
+            elapsed = elapsed + r["cpu_ms"] if elapsed is not None and r["cpu_ms"] else None
+            for threshold in (50, 90, 99):
+                if r[key] is not None and r[key] >= threshold and threshold not in hits:
+                    hits[threshold] = dict(frame=r["frame"], cpu_ms=elapsed)
+    return result
 
 
 def distribution(values):
@@ -188,7 +235,7 @@ def admission(source, row, previous, folder):
     return {k: m[k] for k in ADMISSION}
 
 
-def summarize(rows):
+def summarize(rows, bands=None):
     if not rows:
         return None
 
@@ -223,7 +270,8 @@ def summarize(rows):
                  within_target_pct=ratio(sum(r["camera_charge_us"] <= r["target_us"] for r in targeted),
                                          len(targeted), 100),
                  overflow_frames=sum(bool(r["feedback_overflow"]) for r in rows))
-    for key in (*PAGES, "supply_free", "supply_evictable", *COSTS, *PROFILE_SCOPES.values(),
+    stats["distance"] = distance_summary(rows, bands) if bands else None
+    for key in (*PAGES, "supply_free", "supply_evictable", *COSTS, *PROFILE_SCOPES.values(), *NEAR,
                 "generation_us", "deficit_lod",
                 "cpu_ms", "gpu_ms", "cpu_step_ms", "gpu_step_ms"):
         stats[key] = distribution(r.get(key) for r in rows)
@@ -234,7 +282,7 @@ def read_run(folder):
     materials = indexed(folder / "materials.csv")
     camera = indexed(folder / "flight.bin.csv")
     profile = profiler(folder / "profile.csv.frames.csv")
-    losses = deficits(folder / "materials.csv.bands.csv")
+    bands = distances(folder / "materials.csv.bands.csv")
     warnings = []
     frames = sorted(camera)
     if frames[0] != 101 or frames != list(range(101, frames[-1] + 1)):
@@ -272,13 +320,22 @@ def read_run(folder):
         timed = row["target_us"] > 0 or any(float(m[k]) for k in ("camera_bake_us", "shared_detail_us"))
         for key in COSTS:
             row[key] = float(m[key]) if timed else None
+        group = bands.get(frame)
+        loss = sum(c["deficit_q8"] for c in group.values()) / 256 if group else None
+        row.update(dict.fromkeys(NEAR))
+        if group and all(set(BAND_FIELDS) <= counts.keys() for counts in group.values()):
+            counts = sum(group.values(), Counter())
+            if (counts["visible"], counts["exact"], counts["fine_only"] + counts["coarse"],
+                    counts["uncovered"]) != tuple(row[k] for k in PIXELS):
+                raise ValueError(f"{folder} has inconsistent coverage by distance at frame {frame}")
+            near = band_metrics(group[0] + group[1] + group[2], visible)
+            row.update({k: near[k.removeprefix("near_")] for k in NEAR})
         row.update(generation_us=(row["camera_bake_us"] + row["edit_bake_us"] +
                                   row["shared_detail_us"]) if timed else None,
                    valid_pct=ratio(covered, visible, 100), exact_pct=ratio(row["exact_pixels"], visible, 100),
                    fallback_pct=ratio(row["fallback_pixels"], visible, 100),
                    uncovered_pct=ratio(row["uncovered_pixels"], visible, 100),
-                   loss=losses.get(frame),
-                   deficit_lod=ratio(losses[frame], covered) if frame in losses else None)
+                   loss=loss, deficit_lod=ratio(loss, covered) if loss is not None else None)
         admissions.append(admission(m, row, rows[-1] if rows else None, folder))
         rows.append(row)
 
@@ -299,8 +356,9 @@ def read_run(folder):
     if any(r["cpu_ms"] is None or r["gpu_ms"] is None for r in moving):
         warnings.append("Some moving frames lack CPU or GPU measurements.")
     settings = {k: sorted({float(r[k]) for r in materials.values()}) for k in SETTINGS}
-    summary = {k: summarize([r for r in rows if k == "all" or r["phase"] == k]) for k in PHASES}
-    summary.update(settings=settings, warnings=warnings, excluded_tail=len(materials) - len(rows))
+    summary = {k: summarize([r for r in rows if k == "all" or r["phase"] == k], bands) for k in PHASES}
+    summary.update(settings=settings, warnings=warnings, excluded_tail=len(materials) - len(rows),
+                   first_crossings=recovery_thresholds(rows))
     with (folder / "admission.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=ADMISSION)
         writer.writeheader()
@@ -412,6 +470,11 @@ svg text{font-size:15px}th,td{padding:8px}#pin{min-width:95px}}
 <h2 id="window"></h2>
 <div class="tablebox" id="overview"></div>
 <p class="note sectionnote">Page counts are per frame. Grant use divides total camera jobs by total camera grants. Coverage and exact detail are weighted by visible terrain pixels.</p>
+<details id="distance"><summary>Detail by distance · selected phase</summary>
+<div class="tablebox" id="bands"></div>
+<p class="note">Share is the fraction of visible terrain in each distance band. Exact, fine-only, coarser and missing fractions are measured within that band. Fine-only means the fine level was complete but its blend neighbor was missing. Requested LOD uses all visible pixels. Resolved LOD and mean positive deficit use covered pixels. Larger levels are coarser.</p></details>
+<details><summary>Recovery from the first stationary frame</summary><div id="crossings" class="tablebox"></div>
+<p class="note">The first frame to reach each exact-detail threshold after movement. Time sums the measured CPU frame intervals from the start of the hold through that frame. A dash indicates missing data or a threshold never reached. Detail can fall again after crossing.</p></details>
 <div id="scrubber"><output for="scrub" id="frameReadout"></output>
 <input id="scrub" type="range" step="1" aria-label="Inspect frame on all charts">
 <button id="pin" aria-pressed="false">Pin frame</button></div>
@@ -501,6 +564,21 @@ function controls(){
   table("overview",["Revision","Generated avg","Pending p95","Grant use","Valid","Exact","Bake µs/page","CPU p95 ms","GPU p95 ms"],
     runs.map(({v,stats:s})=>[tag(v),fmt(s.generated.mean),fmt(s.pending.p95,0),pct(s.grant_used_pct),
       pct(s.valid_pct,3),pct(s.exact_pct,2),fmt(s.camera_bake_us_per_page,3),fmt(s.cpu_ms.p95,2),fmt(s.gpu_ms.p95,2)]));
+  const bands=[...new Set(runs.flatMap(r=>Object.keys(r.stats.distance||{})))];
+  byId("distance").hidden=!bands.length;
+  table("bands",["Distance","Revision","Share","Exact","Fine only","Coarser","Missing","Requested","Resolved","Deficit"],
+    bands.flatMap(b=>runs.map(({v,stats:s})=>{
+      const d=s.distance?.[b]||{};
+      return [b,tag(v),pct(d.share_pct,2),pct(d.exact_pct,3),pct(d.fine_only_pct,3),pct(d.coarse_pct,3),
+        pct(d.uncovered_pct,3),fmt(d.requested_lod,3),fmt(d.resolved_lod,3),fmt(d.deficit_lod,3)];
+    })));
+  table("crossings",["Revision","Terrain","50% exact","90% exact","99% exact"],
+    runs.flatMap(({v,report})=>Object.entries(report.first_crossings).map(([k,hits])=>[
+      tag(v),k==="exact_pct"?"All distances":"Under 15 m",...[50,90,99].map(q=>{
+        const hit=hits[q];
+        return hit?"F"+hit.frame+" · "+fmt(hit.cpu_ms,0)+" ms":"—";
+      })
+    ])));
   table("stability",["Revision","Lane","Samples","Mean ms","p50 ms","p95 ms","p99 ms","Peak ms","p95 step ms"],
     runs.flatMap(({v,stats:s})=>["cpu","gpu"].map(k=>{
       const t=s[k+"_ms"];
@@ -519,6 +597,8 @@ const metrics=[
   ["evicted","Evictions","pages / frame","Occupied slots reassigned to newly admitted camera jobs.",0],
   ["valid_pct","Valid coverage","% of visible pixels","Includes fallback. The vertical scale expands to show small changes near 100%.",3],
   ["exact_pct","Exact detail","% of visible pixels","Complete filtering at requested density. Higher values indicate sharper residency.",2],
+  ["near_exact_pct","Exact detail within 15 m","% of nearby pixels","Gaps indicate no nearby terrain samples. Exactness excludes fallback.",2],
+  ["near_resolved_lod","Detail within 15 m","LOD levels","Solid shows resolved levels. Dashed shows requests. Higher values mean coarser detail.",3,"near_requested_lod"],
   ["generation_us","GPU generation","µs / frame","Both bake domains and shared repair. Planning and publication are separate.",1],
   ["camera_charge_us","Camera generation cost","µs / frame","Camera bake plus its share of repair. Dashed shows the soft time target.",1,"target_us"],
   ["cpu_ms","CPU frame","ms","Recorded CPU duration, including time waiting for work to finish.",2],
@@ -531,6 +611,7 @@ const metrics=[
   ["shared_detail_us","Shared repair","µs / frame","Recompute gradients and ambient occlusion around changed owners.",1],
   ["profile_residency_ms","Material residency pass","ms","Aggregate GPU pass including planning, generation, publication and feedback.",2],
   ["profile_lighting_ms","Lighting pass","ms","GPU lighting pass in the selected rendering mode.",2],
+  ["profile_taa_ms","Temporal anti-aliasing","ms","A recorded TAA pass confirms it ran. Timing cannot measure the contribution from image history.",2],
   ["profile_shells_ms","Voxel shells and tiles","ms","GPU time spent rendering terrain shells and tiles.",2],
   ["profile_decode_ms","Profiler · material decode","ms","Broader graphics event for the generation commands.",2],
   ["profile_detail_ms","Profiler · detail","ms","Broader graphics event for repairs, gradients and ambient occlusion.",2],
@@ -545,7 +626,7 @@ const W=600,H=196,L=72,R=13,T=16,B=28;
 const x=f=>L+(W-L-R)*(f-first)/Math.max(1,last-first);
 function at(run,f){return run.rows[f-run.stats.first]}
 function plot([key,title,unit,note,digits,second]){
-  if(key.startsWith("profile_")&&runs.every(r=>r.stats.generation_us.n>0))return;
+  if(["profile_decode_ms","profile_detail_ms"].includes(key)&&runs.every(r=>r.stats.generation_us.n>0))return;
   if(second==="target_us"&&runs.every(r=>r.rows.every(row=>!row.target_us)))second=null;
   const keys=second?[key,second]:[key];
   const values=runs.flatMap(r=>r.rows.flatMap(row=>keys.map(k=>row[k]))).filter(Number.isFinite);
@@ -553,7 +634,7 @@ function plot([key,title,unit,note,digits,second]){
   const card=document.createElement("article");
   const min=Math.min(...values),max=Math.max(...values);
   let lo=0,hi=max>0?max*1.04:1;
-  if(key==="exact_pct")hi=100;
+  if(key==="exact_pct"||key==="near_exact_pct")hi=100;
   if(key==="valid_pct"){hi=100;lo=Math.max(0,100-Math.max(.01,(100-min)*1.12))}
   const step=(hi-lo)/4, precision=Math.max(0,Math.min(6,1-Math.floor(Math.log10(step))));
   const y=v=>T+(hi-v)/(hi-lo)*(H-T-B);

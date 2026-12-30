@@ -2,9 +2,7 @@
 #include "material/contract.h"
 #include "core/geologyFields.h"
 #include "material/proceduralAssetIO.h"
-#if __has_include("editor/materialPreview.h")
 #include "editor/materialPreview.h"
-#endif
 #include <sstream>
 
 namespace editor {
@@ -50,6 +48,20 @@ void slider(const char* label,float& value,float minimum=0,float maximum=2) {
 }
 
 void ProceduralPanel::read(const char* line) {
+    if(!std::strncmp(line,"MaterialView=",13)) {
+        auto& sample=materialPreview::request;
+        materialPreview::Camera c;
+        float radius;
+        std::istringstream input(line+13);
+        if(input>>c.yaw>>c.pitch>>c.azimuth>>c.elevation>>radius &&
+           std::abs(c.yaw)<=3.142f && std::abs(c.pitch)<=1.571f &&
+           std::abs(c.azimuth)<=3.142f && std::abs(c.elevation)<=1.571f &&
+           radius>=1 && radius<=64) {
+            sample.camera=c;
+            sample.radius=radius;
+        }
+        return;
+    }
     if(std::strncmp(line,"Procedural=",11)) return;
     std::istringstream input(line+11);
     bool show, preview;
@@ -69,6 +81,9 @@ void ProceduralPanel::read(const char* line) {
 void ProceduralPanel::write(ImGuiTextBuffer* buffer) const {
     buffer->appendf("\nProcedural=%d %d %llu %llu %d %u",int(open),int(live),
         static_cast<unsigned long long>(draft.asset),static_cast<unsigned long long>(draft.layer),tab,expanded);
+    const auto& sample=materialPreview::request;
+    const auto& c=sample.camera;
+    buffer->appendf("\nMaterialView=%.6f %.6f %.6f %.6f %.6f",c.yaw,c.pitch,c.azimuth,c.elevation,sample.radius);
 }
 
 void ProceduralPanel::menu() {
@@ -534,9 +549,13 @@ void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPane
             ImGui::Combo("Generator",&wave6::settings.generator,generators,3);
             browser(viewport);
             if(!notice.empty()) ImGui::TextWrapped("%s",notice.c_str());
-#if __has_include("editor/materialPreview.h")
-            if(section(0,"Preview")) drawMaterialPreview(selected());
-#endif
+            if(section(0,"Preview")) {
+                const auto& sample=materialPreview::request;
+                const auto camera=sample.camera;
+                const float radius=sample.radius;
+                drawMaterialPreview(selected());
+                if(!(camera==sample.camera) || radius!=sample.radius) ImGui::MarkIniSettingsDirty();
+            }
             const char* tabs[]={"Parameters","Layers","Palette"};
             for(int i=0;i<3;i++) {
                 if(i) ImGui::SameLine();

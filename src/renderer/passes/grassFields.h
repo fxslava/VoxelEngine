@@ -285,9 +285,10 @@ public:
             }
             if(index<vegetation.pad && (rule.hasPaint || rule.transform || rule.inherit!=1))
                 color.pad=1; // optional blade shading and transform path
+            if(row.exterior && (!row.field || row.densityOverride)) rule.flags|=8u;
             if(!row.field) continue;
             const auto d=db.get(row.field);
-            rule.flags=2u|unsigned(row.invert)|(row.densityOverride?4u:0u);
+            rule.flags|=2u|unsigned(row.invert)|(row.densityOverride?4u:0u);
             if(!d.id || !d.visible || d.role==Role::Color || d.role==Role::Colormap || row.channel>=unsigned(channels(d.role))) {rule.density=0; continue;}
             rule.channel=row.channel;
             rule.fallback=d.fallback[row.channel];

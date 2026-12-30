@@ -534,6 +534,7 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         if(!m.enabled || !m.geology) throw std::invalid_argument("Geology must be enabled");
         m.view=std::clamp(action.value("view",m.view),0,36);
         wave6::reviewMaterialLevel=std::clamp(action.value("forceLevel",wave6::reviewMaterialLevel),-1,12);
+        m.vistaMode=std::clamp(action.value("vistaMode",m.vistaMode),0,2);
         wave6::reviewVegetationView=std::clamp(action.value("coverageProbe",wave6::reviewVegetationView),-1,14);
         m.geoBatch=std::clamp(action.value("batch",m.geoBatch),0,65535);
         m.automaticLod=action.value("automatic",m.automaticLod);

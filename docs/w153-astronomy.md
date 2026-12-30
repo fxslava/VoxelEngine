@@ -1,0 +1,16 @@
+# Celestial data • Wave 15.3
+
+The runtime reads one derived binary in Git LFS. No original astronomical image, database dump or online service is needed at launch.
+
+## Credits and redistribution
+
+* The first section is a modified extract of [HYG v4.1](https://github.com/astronexus/HYG-Database/tree/main/hyg/CURRENT), David Nash / Astronomy Nexus. The catalog data and this derived table are licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) per the [HYG license](https://github.com/astronexus/HYG-Database/blob/main/hyg/CURRENT/LICENSE). Preserve attribution, identification of the changes and the same license for redistributed adaptations of this table. The Sun is excluded. Only the 8,920 entries through apparent magnitude 6.5 are retained. Equatorial coordinates, B−V indices and V magnitudes are converted to directional and photometric data. The [HEASARC Yale copy](https://heasarc.gsfc.nasa.gov/W3Browse/catalog/bsc5p.html) has research-use restrictions and supplies no runtime records.
+* The separate image section derives from [NASA Scientific Visualization Studio, Deep Star Maps 2020](https://svs.gsfc.nasa.gov/4851/), visualization by Ernie Wright (USRA), Gaia DR2 data courtesy Gaia team / ESA. Use the [NASA media guidelines](https://www.nasa.gov/nasa-brand-center/images-and-media/) for reproduction and credit. This computer graphics simulation is independent of NASA and ESA. No endorsement is implied. The NASA background is separate from the CC BY-SA catalog. Keep these credits with any distributed copy.
+
+## Reproduce the data
+
+Download [hygdata_v41.csv](https://raw.githubusercontent.com/astronexus/HYG-Database/main/hyg/CURRENT/hygdata_v41.csv) and [milkyway_2020_8k.exr](https://assets.science.nasa.gov/content/dam/science/cds/svs/a000000/a004800/a004851/milkyway_2020_8k.exr) to a private input directory. With Python 3.11+, NumPy and OpenEXR 3.5.5 run `python -B tools/w153_astronomy.py <directory> <new-file>`. The script checks both SHA-256 values and validates Sirius and normalized colors. The image is NASA's equatorial diffuse product with the Hipparcos/Tycho foreground already omitted. Very faint catalog stars outside HYG's magnitude cut are not all restored individually.
+
+AST1 has a 16-byte little-endian header (magic, count, width, height) and two independent sections. Each 32-byte FP32 entry holds direction, flux, RGB and a reserved zero. World Y is north before rotation. RA grows from +X toward +Z. V flux relative to magnitude zero is 10 raised to −0.4 times magnitude. Color approximates a blackbody at three broad bands relative to daylight, with neutral solar B−V as the missing-value fallback. It is not spectrophotometric calibration.
+
+The second section stores linear RGBA16F from 4096 × 2048 through 1 × 1. Longitude wraps, zero hours sits at the center, RA increases left and north is at the top. The offline filter averages 2 × 2 samples and applies gain 1.5 before generating the remaining pyramid. A full 8K half-float RGBA pyramid would occupy about 341 MiB and 16K about 1,365 MiB. With foreground points rendered independently and the 1080p/1440p target, the 85.3 MiB diffuse pyramid is a deliberate bandwidth compromise. The 16K source was assessed by footprint only.

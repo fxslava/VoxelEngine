@@ -104,12 +104,19 @@ cbuffer LightingData : register(b3)
     float4 environment[8]; // see prepareEnvironment in core/atmosphere.h
     uint4 vegViews; // page SRV, page UAV, field SRV, enabled (1+diagnostic view)
     float4 vegDistance; // near, far, first physical level, strength
-    float4 vegControls; // variation, normal, roughness, reserved
+    float4 vegControls; // variation, normal, roughness, signed Vista mode
     float4 vegBoost; // first LOD, last LOD, endpoint multiplier, grazing gain
     uint4 vegTexture; // raw descriptor, resolution, level count, vegetation style
     float4 vegGrainParams; // texel scale, grain, cluster mix, pigment variation
     float4 vegMorph; // soft normals, relief suppression, inverse metres, mean tile alpha
     float4 vegStatsParams; // far LOD, extreme LOD, soil influence, hue variation
+    float4 vistaContact; // intensity, radius, falloff, density
+    float4 vistaSurface; // cluster, visibility floor, leaf AO, roughness variation
+    uint4 astroView; // star bins, HDR texture, viewport width and height
+    uint4 astroMeta; // texture width, stars, tile count, mip count
+    float4 astroAxis; // cos/sin of sidereal rotation and tilt
+    float4 astroGain; // star/galaxy radiance, star/galaxy chroma
+    float4 astroOptics; // halo and spike fractions, scintillation, extinction
 };
 
 #ifndef CUSTOM_FRAME_DATA

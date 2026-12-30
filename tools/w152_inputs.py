@@ -17,6 +17,7 @@ def bind(tree):
         raise ValueError('Refresh asset map first')
     subset={k:v for k,v in manifest['assets'].items() if not k.endswith('.scene') or
             k in ('assets/scenes/Mountain.scene','assets/scenes/MountainCaves.scene')}
+    subset.pop('assets/sky/astronomy.bin',None)  # Independent of terrain conversion.
     work=tree/'out/w11'
     work.mkdir(exist_ok=True)
     (work/'inputs.json').write_text(json.dumps(dict(commit=manifest['commit'],assets=subset)))

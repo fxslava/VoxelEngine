@@ -79,7 +79,7 @@ def private_scene(source,out,home,cfg,name):
     cfg.pop('MEADOW',None)
     return scene
 
-def run(case,manual=False):
+def run(case,manual=False,*,reference=slot,configure=None):
     parts=case.split('-')
     name=parts[0]
     control='base' in parts
@@ -89,10 +89,12 @@ def run(case,manual=False):
     revision=subprocess.check_output(['git','-C',tree,'rev-parse','HEAD'],text=True).strip()
     if revision!=json.loads((home/'inputs.json').read_text())['commit']: raise ValueError('Rebind assets')
     out=slot/('manual' if manual else 'reports')/(case+'-'+str(time.time_ns()) if manual else case)
-    prefs=out/'prefs'
-    prefs.mkdir(parents=True)
+    out.mkdir(parents=True)
+    shared=manual and configure is not None
+    prefs=(slot/'manual' if shared else out)/'prefs'
+    prefs.mkdir(parents=True,exist_ok=shared)
     env={k:v for k,v in os.environ.items() if not k.startswith('ISOLITH_')}
-    env.update(APPDATA=str(prefs),LOCALAPPDATA=str(prefs),TEMP=str(prefs),TMP=str(prefs))
+    env.update(APPDATA=str(prefs),LOCALAPPDATA=str(prefs),TEMP=str(out),TMP=str(out))
     scene='assets/scenes/Mountain.scene'
     camera=[-105.47,32.24,17,.22,3]
     cfg=dict(DRED=1,ASSET_MAP=home/'assets.tsv',PROFILE='integrated',CAMERA_LIGHT=1,PRESET=9,QUALITY=2,
@@ -153,7 +155,7 @@ def run(case,manual=False):
                     continue
                 actions.append(move([-105.47,32.24+135*t*t,17-42*t,.22+t*(.35 if name=='angle' else 1.25)],f))
     if name in ('tour','inside','stacked','lower','ceiling','wall','upper','sculpt','roof'):
-        scene=demo/'Understory.scene'
+        scene=reference/'demos/Understory.scene'
         camera=POSES.get(name,POSES['lower'])
         if name=='ceiling' and (demo/'calcite').exists(): cfg['DISTRIBUTIONS']=demo/'calcite'
         if name=='tour':
@@ -211,7 +213,7 @@ def run(case,manual=False):
                     continue
                 actions.append(move([-105.47+8*t,32.24+190*t*t,17-52*t,.22+t*(.29 if name=='oblique' else 1.25)],f))
     if name=='survey':
-        scene=private_scene(slot/'reports/seed/Meadow.scene',out,home,cfg,'survey'+parts[1])
+        scene=private_scene(reference/'reports/seed/Meadow.scene',out,home,cfg,'survey'+parts[1])
         cfg.update(GEO_VEGETATION=1,CAMERA_LIGHT=0,REVIEW_FOV=57)
         if 'single' in parts: cfg['DISTRIBUTIONS']=slot/'individual'
         if 'early' in parts: cfg.update(GEO_VEG_NEAR=18,GEO_VEG_FAR=48)
@@ -228,7 +230,7 @@ def run(case,manual=False):
         frames=f+122
     if name in ('texture','speed','soil'):
         import math
-        scene=private_scene(slot/'reports/seed/Meadow.scene',out,home,cfg,'meadowReview')
+        scene=private_scene(reference/'reports/seed/Meadow.scene',out,home,cfg,'meadowReview')
         cfg.update(GEO_VEGETATION=int(case.split('-')[:2]!=['speed','A']),CAMERA_LIGHT=0,REVIEW_FOV=57,
                    GEO_VEG_NEAR=0,GEO_VEG_FAR=1,GEO_VEG_LOD=0,GRASS_MODE=0,
                    GEO_VEG_STRENGTH=.56,GEO_VEG_BOOST=1.14,GEO_VEG_BOOST_START=3,GEO_VEG_BOOST_END=7,
@@ -289,7 +291,7 @@ def run(case,manual=False):
         # Same terrain and area as the overhead survey. Keep all six stack
         # edits and the oblique route in one editor process.
         import math
-        scene=private_scene(slot/'reports/seed/Meadow.scene',out,home,cfg,'meadowReview')
+        scene=private_scene(reference/'reports/seed/Meadow.scene',out,home,cfg,'meadowReview')
         rows=json.loads(scene.read_text())['proceduralMaterials']['distributions']
         cfg.update(GEO_VEGETATION=1,CAMERA_LIGHT=0,REVIEW_FOV=57)
         def at(d):
@@ -334,7 +336,8 @@ def run(case,manual=False):
         cfg.update(GEO_VEGETATION=1,GEO_VEG_VIEW=int(parts[1]),GEO_VEG_NEAR=0,GEO_VEG_FAR=1,GEO_VEG_LOD=0)
         camera=[-105,74,6,.88,55]
     if name in ('dense','sparse','mixed','rocky','forest','cave','entrance','author','production'):
-        scene=demo/'Understory.scene'
+        scene=(reference/'reports/seed/Meadow.scene' if name=='production' and configure
+               else reference/'demos/Understory.scene')
         camera=POSES.get(dict(cave='lower',entrance='stacked',rocky='solid').get(name,'meadow'))
         if name=='author': scene=slot/'reports/layers-save/Meadow.scene'
         cfg.update(GEO_VEGETATION=1)
@@ -356,7 +359,7 @@ def run(case,manual=False):
         cfg.update(GEO_VEGETATION=1,GEO_VEG_VIEW=3,GRASS_MODE=0)
     if 'unlit' in parts: cfg['GRASS_MODE']=1
     if name=='views':
-        scene=private_scene(slot/'reports/seed/Meadow.scene',out,home,cfg,'meadowReview')
+        scene=private_scene(reference/'reports/seed/Meadow.scene',out,home,cfg,'meadowReview')
         cfg.update(GEO_VEGETATION=1,GEO_EVAL=1,GEO_VEG_NEAR=0,GEO_VEG_FAR=1,GRASS_MODE=0)
         camera=[-105.47,43,20,1.13,10]
         for i,label in enumerate(('coverage','geology','composite','transition','eligibility','level','density','alpha')):
@@ -399,26 +402,30 @@ def run(case,manual=False):
     if name=='handles' and 'save' in parts: args+=['--save-after',381,'--save-scene',out/'Handles.scene']
     if name=='reopen': scene=slot/'reports/handles-save/Handles.scene'
     if name=='reload' and 'save' in parts: scene=slot/'reports/layers-save/Meadow.scene'
+    if name=='inspect' and configure:
+        scene=private_scene(reference/'reports/seed/Meadow.scene',out,home,cfg,'production')
     if name in ('lower','wall','ceiling','tour','inside','cave','entrance','stacked','upper','roof','sculpt','production','dense','sparse','mixed','forest','rocky','author','reload','reopen','compare'):
-        if name=='compare': scene=slot/'reports/seed/Meadow.scene'
+        if name=='compare': scene=reference/'reports/seed/Meadow.scene'
         scene=private_scene(scene,out,home,cfg,name)
     if name in ('mips','return','extended','oblique','hills','vista','film','coverflight','colorflight',
                 'flight','angle','geometry','solo','lighting','shading','horizon','diagnostics','grazing','long'):
-        scene=private_scene(slot/'reports/seed/Meadow.scene',out,home,cfg,'meadowReview')
+        scene=private_scene(reference/'reports/seed/Meadow.scene',out,home,cfg,'meadowReview')
     if name=='shading' and 'cave' in parts:
         camera=POSES['lower']
         scene=private_scene(demo/'Understory.scene',out,home,cfg,'cave')
     if name in ('return','extended','oblique','hills','grazing','long','geometry'):
         actions.insert(0,sky(1))
-    if manual and name not in ('flight','angle','return','hills'):
+    if manual and name not in ('flight','angle','return','hills','film'):
         if name in ('day','night','high','combined','material'):
-            scene=private_scene(slot/'reports/seed/Meadow.scene',out,home,cfg,name)
+            scene=private_scene(reference/'reports/seed/Meadow.scene',out,home,cfg,name)
         actions=[sky(4 if name=='night' else 5 if name=='cave' else 1,14)] if name in ('day','night','cave','production','material','combined','high','geometry','solo') else []
     if manual and not control:
         cfg.setdefault('VEGETATION_TILE',slot/'tiles/meadow-0-1024.isotile')
         if cfg['DISTRIBUTIONS']==slot/'clusters' and (slot/'clusters-stats').is_dir():
             cfg['DISTRIBUTIONS']=slot/'clusters-stats'
         actions=[a for a in actions if a['op']!='capture']
+    if configure:
+        scene,camera,frames,actions=configure(case,manual,out,cfg,camera,frames,actions,scene,args)
     if actions:
         write(out/'actions.json',actions)
         args+=['--terrain-script',out/'actions.json']

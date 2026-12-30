@@ -1,4 +1,6 @@
 ﻿#include "common.hlsli"
+#include "solarFlare.hlsli"
+#include "nightGrade.hlsli"
 
 struct PSInput {
     float4 position : SV_POSITION;
@@ -30,6 +32,8 @@ float4 PSMain(PSInput input) : SV_Target0 {
         else if(cine[0].z>0) hdrColor=lerp(hdrColor,glare,saturate(cine[0].y));
         else hdrColor+=glare*cine[0].y;
     }
+    // The lens responds to the source once, outside bloom and auto EV history.
+    [branch] if(cine[6].x>0.) hdrColor+=solarFlare(input.uv);
     float gain=asfloat(chunkId);
     if(cine[1].x>=0) {
         uint eye=uint(cine[1].x);
@@ -45,6 +49,7 @@ float4 PSMain(PSInput input) : SV_Target0 {
         }
     }
     hdrColor=max(0,hdrColor)*gain;
+    [branch] if(cine[8].x>0.) hdrColor=applyNightGrade(hdrColor);
 
     float a = 2.51f;
     float b = 0.03f;

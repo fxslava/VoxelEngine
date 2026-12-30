@@ -208,11 +208,29 @@ namespace editor::lighting {
             changed |= ImGui::ColorEdit3("Horizon",e.horizon.data(),ImGuiColorEditFlags_Float);
             changed |= ImGui::SliderFloat("Brightness",&e.nightBrightness,0,4,"%.3f",logScale);
             changed |= ImGui::SliderFloat("Stars",&e.stars,0,8,"%.2f x",clamp);
+            if(ImGui::TreeNode("Astronomical sky")) {
+                changed |= ImGui::SliderFloat("Celestial rotation",&e.skyRotation,0.0f,360.0f,"%.2f deg",clamp);
+                changed |= ImGui::SliderFloat("Polar tilt",&e.skyTilt,-90.0f,90.0f,"%.2f deg",clamp);
+                changed |= ImGui::SliderFloat("Sidereal time",&e.siderealTime,0.0f,24.0f,"%.3f h",clamp);
+                changed |= ImGui::SliderFloat("Horizon extinction",&e.skyExtinction,0.0f,4.0f,"%.2f x",clamp);
+                changed |= ImGui::SliderFloat("Stellar halo",&e.starHalo,0.0f,0.6f,"%.2f",clamp);
+                changed |= ImGui::SliderFloat("Diffraction spikes",&e.starSpikes,0.0f,0.3f,"%.2f",clamp);
+                changed |= ImGui::SliderFloat("Scintillation",&e.scintillation,0.0f,1.0f,"%.2f",clamp);
+                changed |= ImGui::SliderFloat("Star saturation",&e.stellarSaturation,0.0f,2.0f,"%.2f",clamp);
+                changed |= ImGui::SliderFloat("Star exposure",&e.stellarExposure,-6.0f,6.0f,"%.2f EV",clamp);
+                changed |= ImGui::SliderFloat("Milky Way",&e.milkyWay,0.0f,8.0f,"%.2f x",clamp);
+                changed |= ImGui::SliderFloat("Galaxy saturation",&e.galaxySaturation,0.0f,2.0f,"%.2f",clamp);
+                changed |= ImGui::SliderFloat("Galaxy exposure",&e.galaxyExposure,-6.0f,6.0f,"%.2f EV",clamp);
+                ImGui::TextWrapped("Both layers rotate together. The reference meridian advances by 15 degrees per sidereal hour.");
+                ImGui::TreePop();
+            }
         }
         if (ImGui::CollapsingHeader("Sky bounce")) {
             if (!e.enabled || !s.gi)
                 ImGui::TextWrapped("Enable Day / night environment and Global illumination to use sky bounce.");
             changed |= ImGui::Combo("Sky transport",&e.bounce,"Off\0One column\0Filtered columns\0");
+            changed |= ImGui::SliderFloat("Ground hemisphere",&e.groundBounce,0,1,"%.2f",clamp);
+            ImGui::SetItemTooltip("Diffuse lower hemisphere in exterior light. Zero retains the original sky response.");
             changed |= ImGui::SliderFloat("Sky bounce gain",&e.bounceStrength,0,4,"%.2f x",clamp);
             ImGui::TextWrapped("Adds one diffuse reflection to probe hits exposed to the sky. Global illumination controls the update budget and probe spacing.");
         }
@@ -316,6 +334,19 @@ namespace editor::lighting {
             changed |= ImGui::SliderFloat("AO strength", &c.aoStrength, 0, 3, "%.2f", clamp);
             changed |= ImGui::SliderFloat("AO falloff", &c.aoFalloff, 0, 1, "%.2f", clamp);
         }
+        if (ImGui::CollapsingHeader("Solar lens flare")) {
+            changed |= ImGui::Checkbox("Lens flare", &c.flare);
+            ImGui::SetItemTooltip("Requires a visible solar disk and Full lighting. Depth and cutout foliage gate the HDR source.");
+            ImGui::BeginDisabled(!c.flare);
+            changed |= ImGui::SliderFloat("Flare energy", &c.flareIntensity, 0, 2, "%.2f", clamp);
+            changed |= ImGui::SliderFloat("Glare falloff", &c.flareFalloff, .25f, 4, "%.2f", clamp);
+            changed |= ImGui::SliderFloat("Lens ghosts", &c.flareGhosts, 0, 2, "%.2f", clamp);
+            changed |= ImGui::SliderInt("Aperture blades", &c.flareAperture, 3, 12, "%d", clamp);
+            changed |= ImGui::SliderFloat("Chromatic dispersion", &c.flareDispersion, 0, 1, "%.2f", clamp);
+            changed |= ImGui::SliderFloat("Anamorphic streak", &c.flareStreak, 0, 2, "%.2f", clamp);
+            changed |= ImGui::SliderFloat("Streak length", &c.flareLength, .1f, 4, "%.2f", clamp);
+            ImGui::EndDisabled();
+        }
         if (ImGui::CollapsingHeader("Bloom")) {
             changed |= ImGui::Checkbox("HDR bloom", &c.bloom);
             changed |= ImGui::SliderFloat("Bloom energy", &c.bloomStrength, 0, 1, "%.3f", clamp);
@@ -326,6 +357,18 @@ namespace editor::lighting {
                 changed |= ImGui::SliderFloat("Threshold", &c.bloomThreshold, 0, 32, "%.2f", logScale);
                 changed |= ImGui::SliderFloat("Soft knee", &c.bloomKnee, 0, 1, "%.2f", clamp);
             }
+        }
+        if (ImGui::CollapsingHeader("Night color grading")) {
+            changed |= ImGui::Checkbox("Night grade", &c.nightGrade);
+            ImGui::SetItemTooltip("Fades in as the sun descends from +2 to -8 degrees. Applied after metering.");
+            ImGui::BeginDisabled(!c.nightGrade);
+            changed |= ImGui::SliderFloat("Grade mix", &c.nightMix, 0, 1, "%.2f", clamp);
+            changed |= ImGui::ColorEdit3("Shadow tint", c.nightShadows.data(), ImGuiColorEditFlags_Float);
+            changed |= ImGui::ColorEdit3("Midtone tint", c.nightMidtones.data(), ImGuiColorEditFlags_Float);
+            changed |= ImGui::SliderFloat("Night saturation", &c.nightSaturation, 0, 1.5f, "%.2f", clamp);
+            changed |= ImGui::SliderFloat("Night contrast", &c.nightContrast, .65f, 1.4f, "%.2f", clamp);
+            changed |= ImGui::SliderFloat("Night exposure", &c.nightEV, -3, 3, "%+.2f EV", clamp);
+            ImGui::EndDisabled();
         }
         if (ImGui::CollapsingHeader("Exposure")) {
             changed |= ImGui::Checkbox("Automatic exposure", &c.autoExposure);

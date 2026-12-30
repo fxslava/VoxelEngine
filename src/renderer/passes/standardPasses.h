@@ -31,13 +31,16 @@ namespace renderer {
     class MaterialPass;
     class LightingPass : public iRenderPass {
     private:
-        Microsoft::WRL::ComPtr<ID3D12PipelineState> pso, terrainCoveragePSO, cachedCoveragePSO;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> pso, terrainCoveragePSO, cachedCoveragePSO, vistaPSO, vistaFieldsPSO;
         ID3D12RootSignature* globalRootSignature = nullptr;
         rhi::bindlessRegistry* registry = nullptr;
         std::vector<rhi::bindlessIndex> pointLightsByFrame;
+        std::shared_ptr<class AstronomicalSky> astronomy;
         std::shared_ptr<MaterialPass> terrain,geologyStream;
         std::shared_ptr<class CinematicEffects> effects;
         std::shared_ptr<class ExposureMeter> meter;
+        std::shared_ptr<class SolarMeter> solar;
+        std::shared_ptr<class MotionBlur> motionBlur;
     public:
         std::shared_ptr<class TerrainLighting> lighting;
         const core::virtualPages::Vista* materialVista=nullptr;
@@ -51,13 +54,18 @@ namespace renderer {
         void destroy() override {
             for(auto srv:pointLightsByFrame) registry->free(srv);
             pointLightsByFrame.clear();
+            astronomy.reset();
             pso.Reset();
             terrainCoveragePSO.Reset();
             cachedCoveragePSO.Reset();
+            vistaPSO.Reset();
+            vistaFieldsPSO.Reset();
             terrain.reset();
             geologyStream.reset();
             effects.reset();
             meter.reset();
+            solar.reset();
+            motionBlur.reset();
 #ifdef VOXEL_DX12_ONLY
             vegetation.reset();
 #endif
@@ -89,6 +97,7 @@ namespace renderer {
         uint32_t width = 0, height = 0, lastSlot = 0, scene = 0, geometry = 0;
         LightingSettings previous{};
         CameraLightSettings previousLamp{};
+        bool previousShutter=false;
         TAAPass() : iRenderPass("TAAPass") {}
         void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) override;
         void addToGraph(renderGraph& graph, const RenderContext& ctx) override;

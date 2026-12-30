@@ -51,6 +51,15 @@ struct Settings {
     float vegetationNear=24,vegetationFar=55,vegetationStrength=1,vegetationVariation=.65f;
     float vegetationNormal=.3f,vegetationRough=.4f;
     int vegetationStyle=0;
+    int vistaMode=0; // 0 legacy, 1 projected, 2 automatic
+    float contactAmount=0.68f;
+    float contactRadius=0.17f;
+    float contactFalloff=1.5f;
+    float contactDensity=0.85f;
+    float contactCluster=0.7f;
+    float contactFloor=0.38f;
+    float canopyAO=0.75f;
+    float canopyRough=0.42f;
     float vegetationFarLod=5,vegetationExtremeLod=9,soilInfluence=0,hueVariation=.18f;
     float granuleSize=2.8f,granuleIntensity=.46f,clusterVariation=.46f,albedoVariation=.29f;
     float vegetationMicro=.38f,geologySuppression=1.f;

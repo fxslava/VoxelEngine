@@ -109,6 +109,15 @@ namespace editor {
         scene   = editorScene;
         undo    = undoHistory;
 
+        persistMotion=useGraphicsProfile;
+        auto& shutter=core::motion;
+        shutter=persistMotion ? loadMotion(graphicsProfile()) : core::MotionSettings{};
+        shutter.enabled=core::graphicsOption("ISOLITH_MOTION_BLUR",shutter.enabled,0,1)!=0;
+        shutter.angle=int(core::graphicsOption("ISOLITH_SHUTTER_ANGLE",shutter.angle,0,360));
+        shutter.radius=int(core::graphicsOption("ISOLITH_MOTION_RADIUS",shutter.radius,1,64));
+        shutter.samples=int(core::graphicsOption("ISOLITH_MOTION_SAMPLES",shutter.samples,4,32));
+        shutter.fps=int(core::graphicsOption("ISOLITH_SHUTTER_FPS",shutter.fps,24,120));
+
         const auto evaluation = core::graphicsOption("ISOLITH_GEO_EVAL", 2, 0, 1);
         lighting::modePreference.initialize(wave6::settings, graphicsProfile(), useGraphicsProfile,
             evaluation == 2 ? std::optional<bool>{} : std::optional<bool>{evaluation != 0});
@@ -416,6 +425,23 @@ namespace editor {
                 ImGui::TextDisabled("ISOLITH_VSYNC=%s overrides the saved preference at startup.", overrideValue);
             if (graphicsSaveFailed)
                 ImGui::TextColored(ImVec4(1,.65f,.32f,1), "VSync changed for this session. Could not save graphics.json.");
+            auto& shutter=core::motion;
+            bool saveShutter=ImGui::Checkbox("Motion blur",&shutter.enabled);
+            ImGui::SetItemTooltip("Full lighting only. Excludes guides, brush controls and UI.");
+            if(shutter.enabled) {
+                auto control=[&](const char* label,int& value,int lo,int hi,const char* format){
+                    ImGui::SliderInt(label,&value,lo,hi,format,ImGuiSliderFlags_AlwaysClamp);
+                    saveShutter |= ImGui::IsItemDeactivatedAfterEdit();
+                };
+                control("Shutter angle",shutter.angle,0,360,"%d deg");
+                control("Exposure reference",shutter.fps,24,120,"%d fps");
+                control("Blur radius limit",shutter.radius,1,64,"%d px");
+                control("Motion samples",shutter.samples,4,32,"%d");
+                ImGui::TextDisabled("%.2f ms exposure at any rendering rate",1000.0*shutter.angle/(360*shutter.fps));
+            }
+            if(saveShutter && persistMotion) motionSaveFailed=!saveMotion(graphicsProfile(),shutter);
+            if(motionSaveFailed)
+                ImGui::TextColored(ImVec4(1,.65f,.32f,1), "Motion blur changed for this session. Could not save graphics.json.");
 #ifdef VOXEL_DX12_ONLY
             ImGui::SeparatorText("Grass material");
             drawGrassControls(grass);
@@ -1107,6 +1133,19 @@ namespace editor {
             ImGui::SetItemTooltip("Smoothly increase optical coverage between these physical material levels, including Vista and parent fallback.");
             changed |= slider("Grazing angle gain",s.vegetationGrazing,4);
             ImGui::SetItemTooltip("Increase coverage toward silhouettes according to the geometric normal. Zero disables compensation.");
+            changed |= ImGui::Combo("Vista Vegetation",&s.vistaMode,"Wave 15.2\0Projected clusters\0Statistical Vista\0");
+            ImGui::SetItemTooltip("Use Automatic by material LOD for the full grain hierarchy. Coverage diagnostics retain the original calibration.");
+            if(s.vistaMode && ImGui::TreeNode("Ground and canopy")) {
+                changed |= slider("Ground occlusion",s.contactAmount,1.0f,0.0f);
+                changed |= slider("Contact radius (m)",s.contactRadius,1.0f,0.01f);
+                changed |= slider("Contact falloff",s.contactFalloff,5.0f,0.25f);
+                changed |= slider("Density response",s.contactDensity,4.0f,0.0f);
+                changed |= slider("Cluster influence",s.contactCluster,1.0f,0.0f);
+                changed |= slider("Minimum indirect visibility",s.contactFloor,1.0f,0.0f);
+                changed |= slider("Canopy occlusion",s.canopyAO,1.0f,0.0f);
+                changed |= slider("Roughness variation",s.canopyRough,1.0f,0.0f);
+                ImGui::TreePop();
+            }
             const int previousStyle=s.vegetationStyle;
             if(ImGui::Combo("Meadow surface",&s.vegetationStyle,
                  "A  Footprints only\0B  Cluster tile\0C  Cluster and grain\0D  Filter rock normals\0E  Full canopy\0"

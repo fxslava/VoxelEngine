@@ -1,4 +1,5 @@
 #pragma once
+#include "core/motionSettings.h"
 #include <filesystem>
 #include <optional>
 
@@ -8,6 +9,8 @@ namespace editor {
 // Shared editor preference, separate from scene data and keymap imports.
 std::filesystem::path graphicsProfile();
 std::optional<bool> loadVsync(const std::filesystem::path& path);
+core::MotionSettings loadMotion(const std::filesystem::path& path);
+bool saveMotion(const std::filesystem::path& path, const core::MotionSettings& settings);
 bool saveVsync(const std::filesystem::path& path, bool enabled);
 
 // Startup overrides are session-only. An explicit menu choice can replace

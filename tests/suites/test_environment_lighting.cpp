@@ -54,6 +54,45 @@ TEST(EnvironmentLighting, LegacyDefaultsAndPartialCommandsAreBounded) {
     EXPECT_EQ(s.environment.moonDiameter,.1f);
 }
 
+TEST(EnvironmentLighting, LensFlareIsOptionalBoundedAndPersistent) {
+    auto s=core::readLighting({{"environment",{{"preset",2}}}});
+    EXPECT_FALSE(s.cine.flare);
+    s=core::readLighting({{"cine",{{"flare",true},{"flareIntensity",.52},{"flareAperture",2},
+        {"flareLength",0},{"flareFalloff",.6},{"flareDispersion",10},{"flareGhosts",.7},{"flareStreak",.4}}}},s);
+    EXPECT_TRUE(s.cine.flare);
+    EXPECT_EQ(s.cine.flareAperture,3);
+    EXPECT_FLOAT_EQ(s.cine.flareLength,.1f);
+    EXPECT_FLOAT_EQ(s.cine.flareIntensity,.52f);
+    EXPECT_FLOAT_EQ(s.cine.flareDispersion,1.f);
+    EXPECT_FLOAT_EQ(s.cine.flareFalloff,.6f);
+    EXPECT_FLOAT_EQ(s.cine.flareGhosts,.7f);
+    EXPECT_FLOAT_EQ(s.cine.flareStreak,.4f);
+    auto saved=core::writeLighting(s);
+    EXPECT_EQ(saved,core::writeLighting(core::readLighting(saved)));
+}
+
+TEST(EnvironmentLighting, NightGradeFollowsSolarElevationAndSurvivesSceneReload) {
+    auto s=core::readLighting({{"environment",{{"preset",4}}}});
+    EXPECT_FALSE(s.cine.nightGrade);
+    s=core::readLighting({{"cine",{{"nightGrade",true},{"nightMix",.8},{"nightEV",4},
+        {"nightContrast",0},{"nightSaturation",.5},{"nightShadows",{.5,.7,1}},{"nightMidtones",{.8,.85,1}}}}},s);
+    EXPECT_TRUE(s.cine.nightGrade);
+    EXPECT_FLOAT_EQ(s.cine.nightEV,3.f);
+    EXPECT_FLOAT_EQ(s.cine.nightContrast,.65f);
+    EXPECT_FLOAT_EQ(s.cine.nightSaturation,.5f);
+    EXPECT_FLOAT_EQ(s.cine.nightShadows[1],.7f);
+    EXPECT_FLOAT_EQ(s.cine.nightMidtones[0],.8f);
+    EXPECT_FLOAT_EQ(s.cine.nightMix*s.nightWeight(),.8f);
+    s.elevation=-3;
+    EXPECT_FLOAT_EQ(s.cine.nightMix*s.nightWeight(),.4f);
+    s.elevation=2;
+    EXPECT_FLOAT_EQ(s.cine.nightMix*s.nightWeight(),0.f);
+    entt::registry edited,reopened;
+    edited.ctx().insert_or_assign(s);
+    ASSERT_TRUE(SceneSerializer::fromJson(reopened,SceneSerializer::toJson(edited)));
+    EXPECT_EQ(core::writeLighting(s),core::writeLighting(reopened.ctx().get<LightingSettings>()));
+}
+
 TEST(EnvironmentLighting, LunarDiskAndIrradianceAreIndependent) {
     LightingSettings s;
     s.applyEnvironment(4);
@@ -105,4 +144,17 @@ TEST(EnvironmentLighting, TwilightIsMonotoneAndNoSolarLightSurvivesAtNight) {
         EXPECT_GT(sky.z,sky.x);
         EXPECT_GT(sky.z,0.f);
     }
+}
+
+TEST(EnvironmentLighting, GroundHemisphereIsBoundedAndDoesNotEnableLegacyScenes) {
+    auto s=core::readLighting({{"environment",{{"groundBounce",3}}}});
+    DirectX::XMFLOAT4 v[8]{};
+    prepareEnvironment(s,v);
+    EXPECT_EQ(v[7].y,0.f);
+    EXPECT_EQ(s.environment.groundBounce,1.f);
+    s.environment.enabled=true;
+    s.environment.groundBounce=.17f;
+    auto roundTrip=core::readLighting(core::writeLighting(s));
+    prepareEnvironment(roundTrip,v);
+    EXPECT_FLOAT_EQ(v[7].y,.17f);
 }

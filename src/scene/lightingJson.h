@@ -56,6 +56,14 @@ namespace core {
         field("bloomThreshold", c.bloomThreshold, 0, 32);
         field("bloomKnee", c.bloomKnee, 0, 1);
         field("anamorphic", c.anamorphic, .25, 4);
+        field("flare", c.flare, 0, 1);
+        field("flareAperture", c.flareAperture, 3, 12);
+        field("flareIntensity", c.flareIntensity, 0, 2);
+        field("flareFalloff", c.flareFalloff, .25, 4);
+        field("flareGhosts", c.flareGhosts, 0, 2);
+        field("flareDispersion", c.flareDispersion, 0, 1);
+        field("flareStreak", c.flareStreak, 0, 2);
+        field("flareLength", c.flareLength, .1, 4);
         field("compensation", c.compensation, -8, 8);
         field("minEV", c.minEV, -8, 8);
         field("maxEV", c.maxEV, -8, 8);
@@ -63,6 +71,13 @@ namespace core {
         field("highPercentile", c.highPercentile, .01, 1);
         field("brightenSpeed", c.brightenSpeed, .05, 12);
         field("darkenSpeed", c.darkenSpeed, .05, 12);
+        field("nightGrade", c.nightGrade, 0, 1);
+        field("nightMix", c.nightMix, 0, 1);
+        field("nightEV", c.nightEV, -3, 3);
+        field("nightContrast", c.nightContrast, .65, 1.4);
+        field("nightSaturation", c.nightSaturation, 0, 1.5);
+        field("nightShadows", c.nightShadows, 0, 1);
+        field("nightMidtones", c.nightMidtones, 0, 1);
     }
 
     template<class Settings, class Visitor>
@@ -86,8 +101,21 @@ namespace core {
         field("horizon",e.horizon,0,1);
         field("nightBrightness",e.nightBrightness,0,4);
         field("stars",e.stars,0,8);
+        field("skyRotation",e.skyRotation,0,360);
+        field("skyTilt",e.skyTilt,-90,90);
+        field("siderealTime",e.siderealTime,0,24);
+        field("skyExtinction",e.skyExtinction,0,4);
+        field("starHalo",e.starHalo,0,0.6);
+        field("starSpikes",e.starSpikes,0,0.3);
+        field("scintillation",e.scintillation,0,1);
+        field("stellarSaturation",e.stellarSaturation,0,2);
+        field("stellarExposure",e.stellarExposure,-6,6);
+        field("milkyWay",e.milkyWay,0,8);
+        field("galaxySaturation",e.galaxySaturation,0,2);
+        field("galaxyExposure",e.galaxyExposure,-6,6);
         field("bounce",e.bounce,0,2);
         field("bounceStrength",e.bounceStrength,0,4);
+        field("groundBounce",e.groundBounce,0,1);
     }
 
     template<class Fields>

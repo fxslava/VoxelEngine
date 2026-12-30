@@ -22,6 +22,7 @@ inline void prepareEnvironment(const LightingSettings& s, DirectX::XMFLOAT4 (&v)
     v[5]={b*e.horizon[0],b*e.horizon[1],b*e.horizon[2],night};
     v[6]={e.sunHaloRadius*rad,e.sunHaloFalloff,e.moonVisible ? intensity : 0.f,s.cine.halo};
     // Interpolate towards lunar CSM visibility after the solar disk sets.
+    v[7].y=e.groundBounce;
     v[7].x=s.sunIntensity==0 ? 1.f : std::clamp(-s.elevation-.5f,0.f,1.f);
 }
 

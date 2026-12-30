@@ -265,10 +265,10 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
         uint3 masks=VegInput.Load3(row);
         if(masks.z&32u) continue;
         eligible=1.;
-        float admission=base;
+        float admission=(masks.z&64)?((masks.z&128)?(source?base:0.):1.):base;
         [branch] if(masks.x) {
             float4 v=vegField(masks.x,world,false,geom,pitch);
-            admission=(masks.z&8) ? v.r+base*(1.-v.g) : v[masks.z&3u];
+            admission=(masks.z&8) ? v.r+admission*(1.-v.g) : v[masks.z&3u];
             if(masks.z&4) admission=1.-admission;
         }
         admission=saturate(admission*gate.x);

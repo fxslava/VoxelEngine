@@ -1,6 +1,7 @@
 #pragma once
 #include "material/geologySource.h"
-#include "material/vegetation.h"
+#include "material/vistaMix.h"
+#include "material/exteriorMask.h"
 #include "core/grassSettings.h"
 #include <cstdlib>
 
@@ -23,37 +24,6 @@ class VegetationUpload {
     float lastPitch=0;
     std::shared_ptr<core::masks::Store> surface;
     std::vector<U> heightMask;
-    // Only the legacy heightfield mode uses the original VVM1 suitability
-    // source. Keep its attachment height so a passage below a meadow cannot
-    // inherit meadow coverage. No visible near-grass buffer is referenced.
-    void readSurface() {
-        heightMask.clear();
-        if(!surface || !surface->header().surface || surface->index().empty()) return;
-        const auto h=surface->header();
-        int x0=INT32_MAX,z0=INT32_MAX,x1=INT32_MIN,z1=INT32_MIN;
-        for(auto& item:surface->index()) if(!item.key.group) {
-            x0=std::min(x0,item.key.x); z0=std::min(z0,item.key.z);
-            x1=std::max(x1,item.key.x); z1=std::max(z1,item.key.z);
-        }
-        if(x1<x0 || z1<z0) return;
-        const int64_t nx=4*(int64_t(x1)-x0+1),nz=4*(int64_t(z1)-z0+1);
-        if(nx>16384 || nz>16384 || nx*nz>8388608) return;
-        heightMask={bits(h.origin[0]+x0*4.f*h.pitch),bits(h.origin[2]+z0*4.f*h.pitch),bits(h.pitch),
-                    bits(core::masks::view().options.tolerance),U(nx),U(nz)};
-        heightMask.resize(6+2*nx*nz);
-        for(auto& item:surface->index()) {
-            auto k=item.key;
-            if(k.group) continue;
-            core::masks::Page p;
-            if(!surface->read(k,p)) { heightMask.clear(); return; }
-            for(U i=0;i<64;++i) if(p.support&(uint64_t(1)<<i)) {
-                U x=4*(k.x-x0)+(i&3),z=4*(k.z-z0)+((i>>2)&3);
-                U index=6+2*(x+U(nx)*z);
-                heightMask[index]=256|(core::masks::unpackColor(p,h.codec!=0,i)&255u);
-                heightMask[index+1]=bits(h.origin[1]+h.pitch*(4.f*k.y+p.height[i&15]/1024.f));
-            }
-        }
-    }
     float reach=0;
     static U bits(float f) { U v; std::memcpy(&v,&f,4); return v; }
     static float cosine(float degrees) {
@@ -119,6 +89,11 @@ class VegetationUpload {
             words[i]=U(words.size());
             for(size_t t=0;t<m.albedo.size();++t)
                 words.insert(words.end(),{m.albedo[t],m.normalTint[t]});
+            if(!m.vista.empty()) {
+                if(m.vista.size()!=m.albedo.size()) throw std::invalid_argument("Invalid Vista channel");
+                words[i+3]=U(words.size());
+                words.insert(words.end(),m.vista.begin(),m.vista.end());
+            }
             i+=4;
         }
         return start;
@@ -217,6 +192,7 @@ class VegetationUpload {
 public:
     // 32 FP32 optical moments, support-proof epoch, four grain words.
     static constexpr U stride=148;
+    bool compact=false;
     std::vector<U> words;
     uint64_t generation=0;
     template<class Resolve>
@@ -236,13 +212,19 @@ public:
             grass.brightness*grass.grassColor[1],grass.brightness*grass.grassColor[2]};
         const char* overrideMode=std::getenv("ISOLITH_GRASS_VOXEL");
         const bool voxelMode=overrideMode ? std::atoi(overrideMode)!=0 : pm::current().voxelPlacement;
-        auto store=voxelMode ? std::shared_ptr<core::masks::Store>() : core::masks::view().store;
-        if(auto real=std::getenv("ISOLITH_GRASS_REAL"); real && !std::atoi(real)) store.reset();
+        const bool exterior=voxelMode && std::any_of(rows.begin(),rows.end(),[](const auto& r){
+            return r.enabled && r.weight>0 && r.exterior && (!r.field || r.densityOverride);
+        });
+        auto store=voxelMode && !exterior ? std::shared_ptr<core::masks::Store>() : core::masks::view().store;
+        if(auto real=std::getenv("ISOLITH_GRASS_REAL"); !exterior && real && !std::atoi(real)) store.reset();
         const float pagePitch=32*s.step*float(1u<<s.refinement);
         const bool reset=lastPitch!=pagePitch || !enabled || document!=pm::document() || assets!=assetVersion ||
                          voxel!=voxelMode || surface!=store;
         if(reset) integrals.clear();
-        if(surface!=store) { surface=store; readSurface(); }
+        if(surface!=store || voxel!=voxelMode) {
+            surface=store;
+            heightMask=pm::exteriorMask(surface,voxelMode?1.f:core::masks::view().options.tolerance);
+        }
         voxel=voxelMode; lastPitch=pagePitch;
         if(!reset && changes.empty() && lastColor==rgb && previous==rows) return;
         // Structural changes can alter the meaning of every slot. Brush
@@ -284,7 +266,22 @@ public:
         std::set<Id> used;
         std::map<std::string,U> images;
         if(rebound || reset) ++supportEpoch;
-        words.assign(36+32*32+1,0);
+        // At byte 4240 keep the proof epoch. The following words select
+        // the per-assignment table and the pre-integrated slope intervals.
+        words.assign(36+32*32+8,0);
+        struct Layer {
+            const isolith::vegetation::Footprint* fp;
+            std::shared_ptr<const Asset> owner;
+            VistaMix::V rgb;
+            float slope,depth,weight;
+            bool blade;
+        };
+        std::vector<Layer> layers;
+        std::set<float> slopes;
+        compact=voxel;
+        words[1066]=exterior;
+        float bladeWeight=0;
+        float minY=-1e30f,maxY=1e30f;
         words[36+32*32]=supportEpoch;
         const float spacing=voxel ? pagePitch/(16*std::clamp(std::round(pagePitch/(16*latticePitch())),1.f,32.f)) : latticePitch();
         if(!heightMask.empty()) {
@@ -310,6 +307,7 @@ public:
             v[1]=mask(r.vegetationColor,true,0,used,refresh);
             v[2]=r.channel | ((r.field && !v[0])?32u:0u) | (r.invert?4u:0u) | (r.densityOverride?8u:0u) | (blade?16u:0u);
             if(voxel) v[2]|=64u;
+            if(voxel && r.exterior && (!r.field || r.densityOverride)) v[2]|=128u;
             v[3]=blade ? U(r.id) : a->seed;
             v[4]=bits(r.weight); v[5]=bits(cosine(r.slopeMax)); v[6]=bits(cosine(r.slopeMin));
             v[7]=bits(r.surfaceAlignment>=0 ? r.surfaceAlignment : blade?1:a->align);
@@ -345,11 +343,63 @@ public:
             reach=std::max(reach,size*(blade?.2f:std::hypot(.5f*fp.width+std::abs(fp.centerX),
                                                            .5f*fp.depth+std::abs(fp.centerZ))));
             const U index=words[0]++;
+            auto unpack=[](U u){float x; std::memcpy(&x,&u,4);return x;};
+            auto square=[](float a,float b){return (a*a+b*b+a*b)/3.f;};
+            const float area=blade?.058f:fp.width*fp.depth*unpack(v[26]);
+            const float depth=area*square(r.scaleMin,r.scaleMax)*square(unpack(v[18]),unpack(v[19]))/(spacing*spacing);
+            VistaMix::V pigment{};
+            for(int k=0;k<3;k++) pigment[k]=blade?float((words[2]>>(8*k))&255)/255:unpack(v[29+k]);
+            float admission=1;
+            if(v[0]) {
+                auto& m=masks.at(r.field);
+                if(!m.pages.empty()) compact=false;
+                auto& base=m.desc.fallback;
+                admission=r.densityOverride?base[0]+1-base[1]:base[r.channel];
+                if(r.invert) admission=1-admission;
+            }
+            if(v[2]&32) admission=0;
+            if(exterior && admission>0) {
+                // Factor a common exterior density out of all mass terms
+                // only when clamping, overrides and blade order commute.
+                if(blade) bladeWeight+=r.weight;
+                if(!(v[2]&128) || r.weight>1 || r.field || bladeWeight>1) compact=false;
+            }
+            // Only fold spatially uniform rules. Any field publication
+            // re-evaluates this proof before the next ring is bound.
+            if(v[1] || r.slopeMin!=0 || r.elevationMin> -100000 || r.elevationMax<100000)
+                compact=false;
+            minY=std::max(minY,r.elevationMin);
+            maxY=std::min(maxY,r.elevationMax);
+            layers.push_back({&fp,a,pigment,unpack(v[5]),depth,std::clamp(admission*r.weight,0.f,1.f),blade});
+            slopes.insert(unpack(v[5]));
             // A conservative signed normal lookup avoids scanning every
             // species on wall and ceiling pixels. Exact limits follow in PS.
             for(U i=0;i<32;i++) if((i+1)/16.f-1>=cosine(r.slopeMax) && i/16.f-1<=cosine(r.slopeMin))
                 words[4+i]|=1u<<index;
             std::copy(v.begin(),v.end(),words.begin()+36+32*index);
+        }
+        words[1061]=U(words.size())*4;
+        for(U i=0;i<layers.size();++i) {
+            auto& l=layers[i];
+            VistaMix mix;
+            mix.add(*l.fp,l.rgb,l.depth,144+128*i,l.blade);
+            mix.append(words);
+        }
+        words[1062]=U(words.size())*4;
+        words[1063]=U(slopes.size());
+        words[1064]=bits(minY); words[1065]=bits(maxY);
+        if(compact) for(float gate:slopes) {
+            VistaMix mix;
+            float grass=0;
+            for(U i=0;i<layers.size();++i) {
+                auto& l=layers[i];
+                if(l.slope>gate) continue;
+                float w=l.weight;
+                if(l.blade) { w=std::min(w,1-grass); grass+=w; }
+                mix.add(*l.fp,l.rgb,l.depth*w,144+128*i,l.blade);
+            }
+            mix.append(words);
+            words[words.size()-VistaMix::words+17]=bits(gate);
         }
         for(auto it=masks.begin();it!=masks.end();)
             if(!used.count(it->first)) it=masks.erase(it); else ++it;

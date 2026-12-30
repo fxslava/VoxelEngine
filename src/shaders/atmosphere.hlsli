@@ -8,22 +8,7 @@ float airPhase(float mu, float g) {
     return .07957747 * (1 - g*g) * rsqrt(q) / q;
 }
 
-// Sparse world-direction lattice. No pole or longitude seam. Gaussian
-// footprint expands with the pixel and conserves approximate peak energy.
-float3 nightStars(float3 dir,float pixel) {
-    float3 p=dir*92;
-    uint3 k=asuint(int3(floor(p)));
-    uint v=k.x*0x9e3779b9u+k.y*0x85ebca6bu+k.z*0xc2b2ae35u;
-    v=(v^(v>>16))*0x7feb352du;
-    v=(v^(v>>15))*0x846ca68bu;
-    v^=v>>16;
-    float3 offset=frac(p)-(.28+.44*(float3(uint3(v,v>>8,v>>16)&255u)/255));
-    float width=clamp(92*pixel*.72,.068,.16);
-    float energy=exp2(-dot(offset,offset)/(width*width))*.007/(width*width);
-    float tint=float(v>>24)/255;
-    return lerp(float3(.55,.74,1),float3(1,.85,.65),tint)*energy*
-           (.28+1.8*tint*tint)*smoothstep(0,.16,dir.y);
-}
+#include "astronomicalSky.hlsli"
 
 float diskHalo(float chord,float radius,float falloff) {
     return pow(saturate(1-chord/(2*sin(.5*radius))),falloff);
@@ -34,8 +19,8 @@ float3 celestialSky(float3 day,float3 dir,float pixel,bool includeDisk) {
     float3 dark=lerp(environment[5].rgb,environment[4].rgb,smoothstep(0,.85,dir.y));
     float3 value=lerp(day,dark,night);
     if(!includeDisk) return value;
-    [branch] if(night>0 && environment[4].w>0)
-        value+=night*environment[4].w*nightStars(dir,pixel);
+    [branch] if(night>0 && astroMeta.x>0 && dir.y>0)
+        value+=night*nightRadiance(dir,pixel);
     float sunChord=length(dir-lightDir.xyz);
     float sunDisk=1-smoothstep(cine[6].w-.6*pixel,cine[6].w+.6*pixel,sunChord);
     float sunGlow=diskHalo(sunChord,environment[6].x,environment[6].y);

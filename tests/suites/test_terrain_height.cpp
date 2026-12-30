@@ -132,6 +132,7 @@ TEST_F(TerrainHeightTest, MixedChunkStrokeConvertsOnlySafeSamplesWithAtomicHisto
     ASSERT_TRUE(sculptHeight(store,stroke,progress)) << progress.message;
     EXPECT_TRUE(converted);
     EXPECT_TRUE(protectedArea);
+    EXPECT_GE(progress.scratchPeak,2*n);
     EXPECT_EQ(store.generation(),revision+1);
     EXPECT_NEAR(sample(-1,10),13,.02);
     EXPECT_FLOAT_EQ(sample(0,10),10);

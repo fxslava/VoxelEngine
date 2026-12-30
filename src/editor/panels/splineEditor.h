@@ -22,6 +22,7 @@ public:
                     ModelQuery& query, EditorShortcuts& shortcuts);
     bool active() const { return editing; }
     bool dragging() const { return gesture.part != Part::None; }
+    void editSelected() { if(!editing && target()) toggle(); }
     void finish();
     void cancelDrag() { endDrag(true); }
     static void icon(ImVec2 p, float size, ImU32 color);

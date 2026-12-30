@@ -1083,6 +1083,12 @@ namespace editor {
             ImGui::SetItemTooltip("Physical level zero is the finest page in this scene. Contribution fades up over one level.");
             changed |= slider("Transition start (m)",s.vegetationNear,s.vegetationFar-.01f);
             changed |= slider("Transition end (m)",s.vegetationFar,2000,s.vegetationNear+.01f);
+            changed |= slider("Boost start LOD",s.vegetationBoostStart,s.vegetationBoostEnd-.1f);
+            changed |= slider("Boost end LOD",s.vegetationBoostEnd,12,s.vegetationBoostStart+.1f);
+            changed |= slider("Coarse coverage multiplier",s.vegetationBoost,8,1);
+            ImGui::SetItemTooltip("Smoothly increase optical coverage between these physical material levels, including Vista and parent fallback.");
+            changed |= slider("Grazing angle gain",s.vegetationGrazing,4);
+            ImGui::SetItemTooltip("Increase coverage toward silhouettes according to the geometric normal. Zero disables compensation.");
             changed |= slider("Leaf normals",s.vegetationNormal,1);
             changed |= slider("Leaf roughness mix",s.vegetationRough,1);
             ImGui::Combo("Coverage view",&s.vegetationView,

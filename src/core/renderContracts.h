@@ -122,7 +122,7 @@ namespace renderer {
         DirectX::XMFLOAT4 geoLight,geoBump,geoLayerBump,geoAO,geoFootprint;
         DirectX::XMFLOAT4 environment[8];
         DirectX::XMUINT4 vegViews;
-        DirectX::XMFLOAT4 vegDistance,vegControls;
+        DirectX::XMFLOAT4 vegDistance,vegControls,vegBoost;
     };
 
     static_assert(offsetof(LightingData, cine)==512, "Cinematic shader constants drifted");

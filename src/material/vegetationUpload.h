@@ -76,6 +76,33 @@ class VegetationUpload {
         return a==b;
     }
     static U linear(float x) { return U(std::clamp(x,0.f,1.f)*255+.5f); }
+    // Integrate once at full resolution. The RGBA8 mip tail may have
+    // alpha zero even though many fine texels carry a non-zero fraction.
+    struct Moments {
+        U albedo=0,normalTint=0;
+        float alpha=0;
+    };
+    std::map<std::string,Moments> integrals;
+    static Moments integrate(const isolith::vegetation::Model& m) {
+        if(m.albedo.empty() || m.normalTint.size()!=m.albedo.size())
+            throw std::invalid_argument("Invalid top-down material channels");
+        uint64_t mass=0;
+        uint64_t rgb[3]{},nt[4]{};
+        for(size_t i=0;i<m.albedo.size();i++) {
+            const U a=m.albedo[i]>>24;
+            mass+=a;
+            for(int j=0;j<3;j++) rgb[j]+=a*((m.albedo[i]>>(8*j))&255);
+            for(int j=0;j<4;j++) nt[j]+=a*((m.normalTint[i]>>(8*j))&255);
+        }
+        Moments result;
+        if(mass) {
+            result.alpha=float(double(mass)/(255.*m.albedo.size()));
+            result.albedo=linear(result.alpha)<<24;
+            for(int i=0;i<3;i++) result.albedo|=U((rgb[i]+mass/2)/mass)<<(8*i);
+            for(int i=0;i<4;i++) result.normalTint|=U((nt[i]+mass/2)/mass)<<(8*i);
+        }
+        return result;
+    }
     U appendImage(const isolith::vegetation::Footprint& fp) {
         // Skip source levels finer than 256. The complete original and all
         // offline levels remain in the asset, never modified by this upload.
@@ -154,6 +181,7 @@ public:
         const float pagePitch=32*s.step*float(1u<<s.refinement);
         const bool reset=lastPitch!=pagePitch || !enabled || document!=pm::document() || assets!=assetVersion ||
                          voxel!=voxelMode || surface!=store;
+        if(reset) integrals.clear();
         if(surface!=store) { surface=store; readSurface(); }
         voxel=voxelMode; lastPitch=pagePitch;
         if(!reset && changes.empty() && lastColor==rgb && previous==rows) return;
@@ -237,8 +265,11 @@ public:
                 v[20]=start;
                 for(auto& m:fp.mips) if(m.width<=256 && m.height<=256) ++v[21];
                 if(!v[21]) continue;
-                v[22]=fp.mips.back().albedo[0];
-                v[23]=fp.mips.back().normalTint[0];
+                auto [it,fresh]=integrals.try_emplace(r.uri);
+                if(fresh) it->second=integrate(fp.mips.front());
+                v[22]=it->second.albedo;
+                v[23]=it->second.normalTint;
+                v[26]=bits(it->second.alpha);
                 v[24]=bits(a->yawMin*rad); v[25]=bits(a->yawMax*rad);
             }
             const float size=r.scaleMax*(blade?1.f:a->scaleMax);

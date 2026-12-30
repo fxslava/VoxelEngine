@@ -38,24 +38,22 @@ void vegetationBake(uint slot,uint lane,float3 lo,float pitch) {
         // Include all taps for which this slot can be the lower owner.
         if(lo.y+4*pitch>=elevation.x && lo.y<=elevation.y) {
             float spacing=asfloat(VegInput.Load(4));
-            uint mean=VegInput.Load(row+88);
             float area;
             if(flags&16) {
                 // Analytic crossed blade area per tuft, in square metres.
-                mean=VegInput.Load(8);
                 area=.058;
             } else {
-                // The final offline mip is a coverage-weighted mean. Fold
-                // the physical capture area back in so padding is neutral.
+                // Full-resolution integral, independent of the RGBA8 tail.
+                // Multiply by capture area to cancel transparent padding.
                 float2 size=asfloat(VegInput.Load2(row+48));
-                area=size.x*size.y*(float(mean>>24)/255.);
+                area=size.x*size.y*asfloat(VegInput.Load(row+104));
             }
             float scale2=vegMeanSquare(asfloat(VegInput.Load2(row+72)))*vegMeanSquare(elevation.zw);
             float depth=area*scale2/(spacing*spacing);
-            // Log encoding retains thin blades as well as large clusters.
-            uint optical=uint(clamp(round(log2(1.+depth*16.)*8.),0.,127.));
-            if(vegAbsent(VegInput.Load(row),flags,lo,lo+4.*pitch)) optical|=128u;
-            record=(mean&0xffffffu)|(optical<<24);
+            // Store the full nonnegative FP32 moment. Its sign bit holds
+            // the support proof. The immutable row owns the matching mean RGB.
+            record=asuint(depth);
+            if(vegAbsent(VegInput.Load(row),flags,lo,lo+4.*pitch)) record|=0x80000000u;
         }
     }
     RWRawBuffers[vegViews.y].Store(slot*132+lane*4,record);

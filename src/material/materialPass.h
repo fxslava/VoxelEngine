@@ -928,6 +928,7 @@ public:
                     l.vegViews={vegetationRead.index,vegetationWrite.index,f.foliageView.index,U(1+s.vegetationView)};
                     l.vegDistance={s.vegetationNear,s.vegetationFar,float(s.vegetationLod),s.vegetationStrength};
                     l.vegControls={s.vegetationVariation,s.vegetationNormal,s.vegetationRough,0};
+                    l.vegBoost={s.vegetationBoostStart,s.vegetationBoostEnd,s.vegetationBoost,s.vegetationGrazing};
                 }
             }
             l.geoQuality=U(s.aoQuality);

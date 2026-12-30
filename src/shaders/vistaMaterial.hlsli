@@ -137,7 +137,14 @@ VistaPatch vistaProject(uint row,float3 p,float3 n,float pitch,float gain) {
     float4 var=asfloat(VistaIn.Load4(row+64));
     float2 scale=asfloat(VistaIn.Load2(row+40));
     float2 yaw=asfloat(VistaIn.Load2(row+96));
-    float3 root=vegRoot(p,n,asfloat(VistaIn.Load(4)),flags.y,(flags.x&64)!=0,seed,confidence);
+    // A cluster occupies several planting cells. Sampling its center at every
+    // blade pitch prints a regular lattice into otherwise dense foliage.
+    float span=.65*min(bounds.x,bounds.y)*.25*(scale.x+scale.y)*(var.z+var.w);
+    float cell=max(asfloat(VistaIn.Load(4)),span);
+    // Offset the representative domain continuously. Keep the patch itself
+    // rigid in its local tangent frame and evaluate eligibility at p.
+    float3 warp=.41*cell*sin((p.yzx+.37*p.zxy)*(1.27/cell));
+    float3 root=vegRoot(p+warp,n,cell,flags.y,(flags.x&64)!=0,seed,confidence)-warp;
     float size=lerp(scale.x,scale.y,vegRand(seed,0x5ba38aafu))*lerp(var.z,var.w,vegRand(seed,0x5599d5a5u));
     float s,c;
     sincos(lerp(yaw.x,yaw.y,vegRand(seed,0x38caf21bu))+lerp(var.x,var.y,vegRand(seed,0x142faa15u)),s,c);
@@ -219,7 +226,12 @@ float3 vistaBlend(float3 p,float3 n,inout W6Material m,float level,inout float3 
     geoAOValue=lerp(geoAOValue,1.,amount*vegMorph.y);
     float rough=saturate(surface.y-vistaSurface.w*variation*.45);
     m.color.a=lerp(m.color.a,rough,amount*vegControls.z);
-    leaf+=vegGrainParams.w*variation*leaf+vegStatsParams.w*(mix.palette-mix.pigment.rgb);
+    // The last quantile may contain a very bright flower or a stone. Avoid
+    // turning its entire coarse sediment lobe into a highlight.
+    float3 chroma=mix.palette-mix.pigment.rgb;
+    float knee=.06+2.*dot(mix.pigment.rgb,float3(.2126,.7152,.0722));
+    float peak=max(abs(chroma.x),max(abs(chroma.y),abs(chroma.z)));
+    leaf+=vegGrainParams.w*variation*leaf+vegStatsParams.w*chroma*(knee/(knee+peak));
     leaf+=vegControls.x*(patch.pigment.rgb-a*leaf);
     float3 soil=m.color.rgb;
     if(vegStatsParams.z>0) {

@@ -50,6 +50,35 @@ protected:
     }
 };
 
+TEST_F(Shortcuts, ManipulatorClaimsAHitBeforeEitherBrushAndOwnsItsRelease) {
+    using M=BrushManager;
+    using O=M::Owner;
+    EXPECT_EQ(M::pointer(true,false,true,true),O::Manipulator);
+    EXPECT_EQ(M::pointer(false,true,true,true),O::Brush);
+    EXPECT_EQ(M::pointer(false,false,true,false),O::Camera);
+    EXPECT_EQ(M::pointer(false,false,false,true),O::UI);
+    c.captured=true;
+    press(ImGuiKey_MouseLeft);
+    EXPECT_FALSE(keys.strokeDown());
+    EXPECT_FALSE(keys.consume(A::Stroke));
+    keys.dispatch({},c);
+    c.captured=false;
+    M manager;
+    manager.select(M::Family::Sculpt);
+    manager.select(M::Family::Scalar);
+    M::Target target{M::Family::Scalar,7,true};
+    press(ImGuiKey_MouseLeft);
+    EXPECT_EQ(manager.route(keys,target).event,M::Event::Begin);
+    keys.dispatch({},c);
+    EXPECT_EQ(manager.route(keys,target).event,M::Event::Complete);
+    manager.disable(true);
+    EXPECT_TRUE(manager.painting());
+    EXPECT_FALSE(manager.canSwitch());
+    manager.finish();
+    manager.disable(true);
+    EXPECT_EQ(manager.family(),M::Family::Sculpt);
+}
+
 TEST_F(Shortcuts, BrushAdjustmentsKeepWorldPositionAcrossDelayedSamples) {
     BrushManager manager;
     manager.select(BrushManager::Family::Sculpt);
@@ -149,10 +178,11 @@ TEST_F(Shortcuts, IndependentBrushAndObjectModesRetainTheCapturedTarget) {
 TEST_F(Shortcuts, PaintAndSplineHaveSeparateCommands) {
     press(ImGuiKey_K);
     EXPECT_TRUE(keys.consume(A::SplineEdit));
-#ifdef VOXEL_DX12_ONLY
     press(ImGuiKey_P);
     EXPECT_TRUE(keys.consume(A::ActivatePaint));
-#endif
+    c.paintAvailable=false;
+    press(ImGuiKey_P);
+    EXPECT_FALSE(keys.consume(A::ActivatePaint));
     press(ImGuiKey_B);
     EXPECT_TRUE(keys.consume(A::Activate));
     c.navigating=true;
@@ -477,7 +507,7 @@ TEST_F(Shortcuts, GlobalModeChordsRespectCaptureAndCamera) {
     for(bool brush:{false,true}) for(bool viewport:{false,true}) {
         for(auto pair:std::vector<std::pair<ImGuiKey,A>>{{ImGuiKey_W,A::GizmoTranslate},
             {ImGuiKey_E,A::GizmoRotate},{ImGuiKey_R,A::GizmoScale},{ImGuiKey_S,A::SelectMode},
-            {ImGuiKey_B,A::Activate}}) {
+            {ImGuiKey_B,A::Activate},{ImGuiKey_P,A::ActivatePaint}}) {
             c={}; c.sculpt=brush; c.viewport=viewport;
             press(pair.first);
             EXPECT_TRUE(keys.consume(pair.second));

@@ -63,14 +63,32 @@ def check_brush(rows):
         check(val(n,'mode')==1 and val(n,'operationId')==op, f'Transform at {n}')
     for n in (176,186,213,238):
         check(val(n,'mode')==0, f'Selection at {n}')
+    if 'paint_enabled' in rows[92]:
+        target=rows[92]['paint_target']
+        check(target!='0','Missing paint target')
+        check(all(val(n,'paint_enabled') and rows[n]['paint_target']==target for n in range(92,258)),
+              'Object mode or sculpt activation discarded the independent paint target')
+        for n in (181,186,233,238,243,248):
+            check(val(n,'sculpt_enabled') and val(n,'sculpt') and not val(n,'paint'),
+                  f'Expected both brushes and a single sculpt writer at {n}')
+        for n in (200,255):
+            check(not val(n,'sculpt_enabled') and val(n,'paint'),f'Missing paint restoration at {n}')
+        check(not val(260,'paint_enabled') and val(263,'paint_enabled'), 'P toggle')
+        for begin,end in ((37,43),(47,53),(57,63),(67,72)):
+            samples=[tuple(val(n,'anchor_'+axis) for axis in 'xyz') for n in range(begin,end)
+                     if val(n,'adjusting') and val(n,'anchor_valid')]
+            check(len(samples)>=2 and len(set(samples))==1, f'Moving or missing world anchor at {begin}')
+    else:
+        for n in (181,200,233):
+            check(val(n,'paint') and val(n,'field')==val(92,'field'), f'Restore paint at {n}')
+        check(val(255,'sculpt'), 'Restore sculpt')
     for n in (181,200,233):
-        check(val(n,'paint') and val(n,'field')==val(92,'field') and
-              val(n,'radius')==val(92,'radius') and val(n,'operation')==2, f'Restore paint at {n}')
+        check(val(n,'radius')==val(92,'radius') and val(n,'operation')==2, f'Paint settings lost at {n}')
     check(all(val(n,'paint') for n in range(189,200)), 'Camera keys changed mode')
     check(val(200,'yaw')!=val(188,'yaw') and val(200,'x')!=val(188,'x'), 'No flight')
     check(all(val(n,'section') and val(n,'view')==3 for n in range(210,257)),
           'Mode reset inspection or visualization')
-    check(val(243,'sculpt') and val(248,'mode')==1 and val(255,'sculpt'), 'Restore sculpt')
+    check(val(243,'sculpt') and val(248,'mode')==1, 'Toolbar sculpt and move')
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
@@ -92,7 +110,7 @@ def main():
         if case=='workspace':
             check(all(rows[n][k]=='1' for n,k in [(36,'sculpt'),(57,'paint'),(84,'sculpt'),(103,'section')]),
                   'Reopen failed')
-            check(all(r['sculpt']!=r['paint'] for n,r in rows.items() if n>110),'Non-exclusive selection')
+            check(all(r['sculpt']!=r['paint'] for n,r in rows.items() if n>110),'Expected exactly one stroke writer')
             check(sum(rows[n]['sculpt']!=rows[n-1]['sculpt'] for n in range(112,160))>=14,
                   'Repeated palette selection lost')
         elif case=='brush':

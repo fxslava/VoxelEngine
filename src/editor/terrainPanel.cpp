@@ -538,6 +538,7 @@ struct TerrainPanel::Impl : BrushController {
         }
         importedHeight=duplicateId=0;
         layerJob=false;
+        if(writing && lifecycle()==Phase::Finishing) finish();
         writing=historyWriting=false;
         progress.reset();
     }
@@ -806,6 +807,7 @@ struct TerrainPanel::Impl : BrushController {
             if(pendingPress) {
                 LOG_INFO("[SculptTerminal] stroke={} reason=release-before-pick",pendingPress);
                 pendingPress=0;
+                finish();
             }
             // A release owns the open transaction even off the image.
             if(recording) {

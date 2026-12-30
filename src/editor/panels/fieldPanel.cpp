@@ -154,6 +154,10 @@ void FieldPanel::syncSelection(EditorScene& scene,ViewportPanel& viewport) {
         }
     }
     if(w.details==DetailsKind::Field || w.details==DetailsKind::TerrainLayer) scene.clearSelection();
+    if(w.details==DetailsKind::TerrainLayer && !d.id && !busy()) {
+        viewport.setFieldMode(false);
+        owner.paint.target=0;
+    }
     view.selected=d.id;
     if(d.id && !busy()) {
         if(owner.paint.target!=d.id || targetLayer!=choice.layer || targetChannel!=choice.channel) {
@@ -874,6 +878,8 @@ void FieldPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& vie
             viewport.clearPrimary();
         if(w.automaticFieldView) overlay().visualize(Visualization::Lit);
         w.automaticFieldView=false;
+        if(const auto configured=library().get(overlay().selected); configured.id && std::getenv("ISOLITH_MOUNTAIN_FIELDS"))
+            select(viewport,configured.id);
         if(fieldReplay().enabled && !w.selection.field)
             for(const auto& row:library().list()) if(row.visible && !row.locked) { select(viewport,row.id); break; }
     }

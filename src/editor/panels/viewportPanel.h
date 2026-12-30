@@ -105,7 +105,7 @@ namespace editor {
         void inspectWorld();
         bool brushHistory() const { return isSculptMode() && !brushes->objectHistory; }
         void setSculptMode(bool enabled) {
-            if(!brushes) return;
+            if(!brushes || !brushes->canSwitch()) return;
             if(enabled) {
                 pickMode=false;
                 workspace.selectSculptTarget=true;
@@ -114,7 +114,7 @@ namespace editor {
             } else brushes->disable(false);
         }
         void setFieldMode(bool enabled) {
-            if(!brushes) return;
+            if(!brushes || !brushes->canSwitch()) return;
             if(enabled) {
                 pickMode=false;
                 workspace.brushes(true,!isFieldMode());

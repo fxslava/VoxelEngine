@@ -37,7 +37,7 @@ void SectionReplay::start() {
         return;
     }
     if(workspaceRoute) {
-        trace<<"frame,sculpt,paint,sculptPanel,paintPanel,sculptTab,paintTab,focus,section,field,details,stroke,revision,sdock,pdock\n";
+        trace<<"frame,sculpt,paint,sculptPanel,paintPanel,sculptTab,paintTab,focus,section,field,details,stroke,revision,sdock,pdock,sculpt_enabled,paint_enabled,paint_target\n";
         return;
     }
     if(boxRoute) {
@@ -82,6 +82,7 @@ void SectionReplay::enqueueBrush(ImGuiIO& io) {
     io.AddKeyEvent(ImGuiKey_R,f==168);
     io.AddKeyEvent(ImGuiKey_S,f==173 || f==196);
     io.AddKeyEvent(ImGuiKey_B,f==178 || f==187 || f==252);
+    io.AddKeyEvent(ImGuiKey_P,f==258 || f==261);
 }
 
 void SectionReplay::input(uint64_t n,EditorRenderer& renderer,ViewportPanel& viewport) {
@@ -233,7 +234,8 @@ void SectionReplay::sample(uint64_t n,const ViewportPanel& viewport,const Editor
         trace<<n<<','<<(viewport.isSculptMode() && !viewport.isFieldMode())<<','<<viewport.isFieldMode()
              <<','<<w.showSculpt<<','<<w.showPaint<<','<<(sculpt && !sculpt->Hidden)<<','<<(paint && !paint->Hidden)
              <<','<<state.focused<<','<<view.section<<','<<view.selected<<','<<int(w.details)
-             <<','<<painter().active()<<','<<stats.revision<<','<<(sculpt?sculpt->DockId:0)<<','<<(paint?paint->DockId:0)<<'\n';
+             <<','<<painter().active()<<','<<stats.revision<<','<<(sculpt?sculpt->DockId:0)<<','<<(paint?paint->DockId:0)
+             <<','<<viewport.sculptEnabled()<<','<<viewport.paintEnabled()<<','<<viewport.brushOwner().paint.target<<'\n';
         return;
     }
     if(boxRoute) {

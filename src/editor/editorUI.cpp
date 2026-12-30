@@ -476,6 +476,7 @@ namespace editor {
             input.tool = "Paint";
         }
         input.sculptAvailable = viewportPanel.canSculpt();
+        input.paintAvailable = kProceduralEditor && input.sculptAvailable;
         input.picking = viewportPanel.isPickMode();
         if (!input.sculpt)
             input.tool = input.picking ? "Picker" : sceneHierarchy.splines.active() ? "Spline" : "";
@@ -723,7 +724,7 @@ namespace editor {
 
         if (ImGui::BeginMenu("Edit")) {
             const bool editable = (currentMode == EditorMode::Edit);
-            const bool editingTerrain = viewportPanel.isSculptMode();
+            const bool editingTerrain = viewportPanel.brushHistory();
             const auto item = [&](EditorAction action, const char* label, const char* detail, bool available) {
                 std::string text = label;
 #ifdef VOXEL_DX12_ONLY
@@ -734,7 +735,7 @@ namespace editor {
                     return;
                 }
 #endif
-                if (viewportPanel.isFieldMode()) text += " field stroke";
+                if (editingTerrain && viewportPanel.isFieldMode()) text += " field stroke";
                 else if (editingTerrain) text += " terrain edit";
                 else if (detail) text += std::string(" ") + detail;
                 if (ImGui::MenuItem(text.c_str(), keyboard.labelFor(action), false, editable && (editingTerrain || available)))
@@ -816,8 +817,11 @@ namespace editor {
                 ImGui::TextUnformatted("Change the layer blend in Details to add or subtract a shape.");
                 ImGui::Separator();
                 ImGui::TextDisabled("Right-click a root procedural layer to voxelize it.");
-                ImGui::TextDisabled("Play, asset placement, picking,");
-                ImGui::TextDisabled("trace replay and PageID feedback are unavailable.");
+                ImGui::Text("Sculpt    %s     Paint    %s     Spline points    %s",
+                    keyboard.labelFor(EditorAction::Activate),keyboard.labelFor(EditorAction::ActivatePaint),
+                    keyboard.labelFor(EditorAction::SplineEdit));
+                ImGui::TextDisabled("Both brushes can stay on. The last activated brush receives strokes.");
+                ImGui::TextDisabled("Drag a manipulator to transform. Click a selected row to clear it.");
             } else {
                 ImGui::MenuItem("Documentation", nullptr, false, false);
             }

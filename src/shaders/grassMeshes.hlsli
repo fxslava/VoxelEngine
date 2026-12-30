@@ -107,6 +107,11 @@ struct MeshPixel {
     nointerpolation float4 paint : TEXCOORD2;
     float3 normal : TEXCOORD3;
     nointerpolation uint column : TEXCOORD4;
+#ifdef GRASS_HDR
+    float3 world : TEXCOORD6;
+    nointerpolation float3 support : TEXCOORD7;
+    nointerpolation float3 plantUp : TEXCOORD8;
+#endif
 };
 
 MeshPixel MeshVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
@@ -142,11 +147,22 @@ MeshPixel MeshVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
     o.normal=rotateGrass(tilt,normal);
     float3 world=pos+transform.x*rotateGrass(tilt,v.xyz);
     o.p=mul(float4(world,1),vp);
+#ifdef GRASS_HDR
+    o.world=world;
+    o.plantUp=up;
+    uint index=(record-4*patchCount)/8;
+    o.support=voxelMode ? surfaceNormal(roots[index]) : up;
+    o.p.xy+=foliageJitter*o.p.w;
+#endif
     o.clipW=o.p.w;
     return o;
 }
 
+#ifdef GRASS_HDR
+FoliageOutput MeshPS(MeshPixel i) {
+#else
 float4 MeshPS(MeshPixel i):SV_Target {
+#endif
     if(hiddenByTerrain(i.p.xy,i.clipW,.015)) discard;
     uint w=modelWidth[drawLod], h=modelHeight[drawLod];
     uint tile=drawLod==3 ? w/viewCount : w;
@@ -160,15 +176,26 @@ float4 MeshPS(MeshPixel i):SV_Target {
     [branch] if(drawLod==3 && normalTexture) {
         float4 baked=unpackVegetation(modelData.Load(normalTexture+offset));
         tint=baked.a;
+#ifdef GRASS_HDR
+        // Atlas normals are in the capture basis, including when the
+        // planting axis follows a wall or a downward-facing surface.
+        float3 right=safeLeafNormal(cross(i.plantUp,n),float3(1,0,0));
+#else
         float3 right=normalize(float3(n.z,0,-n.x)+float3(1e-6,0,0));
+#endif
         float3 t=2*baked.xyz-1;
         n=right*t.x+cross(n,right)*t.y+n*t.z;
     }
-    float diffuse=.57+.43*abs(dot(normalize(n),float3(.36,.86,.36)));
+
     float3 albedo=lerp(color.rgb,i.terrain.rgb,assetTint*i.terrain.a*tint);
     albedo=lerp(albedo,i.paint.rgb,i.paint.a*tint);
+#ifdef GRASS_HDR
+    return shadeFoliage(i.p.xy,i.world,albedo,n,i.support);
+#else
+    float diffuse=.57+.43*abs(dot(normalize(n),float3(.36,.86,.36)));
     float3 result=sqrt(saturate(diffuse*albedo));
     if(displayMode==4) result=drawLod==0?float3(.2,1,.38):drawLod==1?float3(1,.65,.1):
         drawLod==2?float3(.28,.65,1):float3(.96,.2,.9);
     return float4(result,1);
+#endif
 }

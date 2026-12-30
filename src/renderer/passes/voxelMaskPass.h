@@ -310,7 +310,7 @@ public:
         return {active->gpu.getGpuAddress(),U(active->table.size()),active->stride,
                 std::shared_ptr<const U>(active,&active->publication),revision,active->atlas.srv};
     }
-    void add(renderGraph& graph, const RenderContext& ctx, const core::masks::View& view,bool consumer=false) {
+    void add(renderGraph& graph, const RenderContext& ctx, const core::masks::View& view,bool consumer=false,bool hdr=false) {
         frames[ctx.frameIndex].reset();
         const auto& store=color ? view.colormap : view.store;
         auto options=view.options;
@@ -336,7 +336,9 @@ public:
         graph.addPass<Data>(color ? "VoxelColormap_Overlay" : "VoxelMask_Overlay",
             [&](rgBuilder& builder, Data& data) {
                 data.world=builder.getTexture("GBuffer_WorldPos");
-                data.output=builder.getTexture("BackBuffer");
+                // The HDR consumer requests streaming only. Mask visualization
+                // continues to use the display target after tone mapping.
+                data.output=builder.getTexture(hdr ? "SceneColor" : "BackBuffer");
                 builder.read(data.world);
                 builder.writeRenderTarget(data.output,false);
             },

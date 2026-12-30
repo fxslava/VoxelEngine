@@ -35,6 +35,7 @@ struct PointLight
     float intensity;
 };
 
+#ifndef GRASS_HDR
 cbuffer PushConstants : register(b0)
 {
     uint vbIdx;
@@ -74,6 +75,10 @@ cbuffer MaterialData : register(b2)
 };
 
 cbuffer LightingData : register(b3)
+#else
+// Forward vegetation uses the same frame ABI with a private root signature.
+cbuffer LightingData : register(b5)
+#endif
 {
     float4 cameraPos;
     float4 lightDir;
@@ -104,6 +109,11 @@ cbuffer LightingData : register(b3)
     float4 environment[8]; // see prepareEnvironment in core/atmosphere.h
 };
 
+#ifdef GRASS_HDR
+Texture2D<float4> Textures[] : register(t0, space6);
+ByteAddressBuffer RawBuffers[] : register(t0, space7);
+StructuredBuffer<PointLight> BindlessPointLights[] : register(t0, space8);
+#else
 #ifndef CUSTOM_FRAME_DATA
 cbuffer VoxelWorldData : register(b4)
 {
@@ -172,5 +182,6 @@ float2 CalculateVelocity(float4 currentClipPos, float4 prevClipPos)
 
     return velocity;
 }
+#endif // GRASS_HDR
 
 #endif

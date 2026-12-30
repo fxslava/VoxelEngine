@@ -39,6 +39,7 @@ namespace renderer {
             auto output=std::make_unique<OutputPass>(outputTarget);
 #ifdef VOXEL_DX12_ONLY
             output->terrainView=lightingPass->terrainView;
+            output->vegetation=lightingPass->vegetation=std::make_shared<VegetationPipeline>();
             if (vManager) lightingPass->materialVista=&vManager->materialVista;
 #endif
             passes.push_back(std::move(lightingPass));

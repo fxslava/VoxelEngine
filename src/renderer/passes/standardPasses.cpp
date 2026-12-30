@@ -96,6 +96,22 @@ namespace renderer {
         );
     }
 
+#ifdef VOXEL_DX12_ONLY
+    bool VegetationPipeline::hdr(const RenderContext& ctx) const {
+        return grass && grass->hdr() && gLightingSettings.enabled &&
+               !wave6::settings.isolated() && !isGBufferDebugMode(ctx.viewMode) &&
+               core::masks::view().options.mode==core::masks::Mode::Off;
+    }
+    void VegetationPipeline::add(renderGraph& graph,const RenderContext& ctx,TerrainMaterialView terrain,bool full) {
+        if(wave6::settings.isolated() && !(grass->voxel() && wave6::settings.view==0)) return;
+        auto view=core::masks::view();
+        masks->add(graph,ctx,view,grass->needsMask(),full);
+        colormap->add(graph,ctx,view,grass->needsColor(),full);
+        grass->add(graph,ctx,view,masks->channelZero(),terrain,colormap->channelZero(),
+                   full ? &lighting : nullptr,full && g_taaEnabled.asBool());
+    }
+#endif
+
     void LightingPass::initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) {
         globalRootSignature = globalRS;
         std::wstring path = core::getAssetFullPath(L"shaders/lighting.hlsl");
@@ -275,6 +291,10 @@ namespace renderer {
 
                 selected->bind(lightData,ctx.frameIndex);
                 lighting->integrate(ctx,cmdList,lightData);
+#ifdef VOXEL_DX12_ONLY
+                // Both passes execute on the direct queue, in graph order.
+                if(vegetation) vegetation->lighting=lightData;
+#endif
                 rhi::GraphicsDetail composition(cmdList.getGraphicsCommandList(),"Deferred composition");
                 cmdList.setPipelineState(pso.Get());
                 ctx.bindLightingData(cmdList, lightData);
@@ -283,6 +303,9 @@ namespace renderer {
                 lighting->end(ctx,cmdList);
             }
         );
+#ifdef VOXEL_DX12_ONLY
+        if(vegetation && vegetation->hdr(ctx)) vegetation->add(graph,ctx,*terrainView,true);
+#endif
         // Sample before grid, brush, guides and the editor overlay enter the graph.
         if(meterActive(ctx)) meter->schedule(graph,ctx);
         if(bloomActive(ctx)) effects->bloom(graph,ctx,"SceneColor");
@@ -484,9 +507,10 @@ namespace renderer {
         globalRootSignature = globalRS;
 #ifdef VOXEL_DX12_ONLY
         fields=std::make_shared<FieldPass>(device, globalRS, pManager);
-        grassPass=std::make_shared<GrassPass>(*pManager);
-        masks=std::make_shared<VoxelMaskPass>(device, globalRS, pManager);
-        colormap=std::make_shared<VoxelMaskPass>(device, globalRS, pManager,true);
+        if(!vegetation) vegetation=std::make_shared<VegetationPipeline>();
+        vegetation->grass=std::make_shared<GrassPass>(*pManager);
+        vegetation->masks=std::make_shared<VoxelMaskPass>(device, globalRS, pManager);
+        vegetation->colormap=std::make_shared<VoxelMaskPass>(device, globalRS, pManager,true);
 #else
         (void)device;
 #endif
@@ -560,13 +584,9 @@ namespace renderer {
         );
 
 #ifdef VOXEL_DX12_ONLY
-        if(!wave6::settings.isolated() || (grassPass->voxel() && wave6::settings.view==0)) {
-        auto view=core::masks::view();
-        masks->add(graph,ctx,view,grassPass->needsMask());
-        colormap->add(graph,ctx,view,grassPass->needsColor());
-        const bool lit=terrainView && !isGBufferDebugMode(ctx.viewMode);
-        grassPass->add(graph,ctx,view,masks->channelZero(),lit ? *terrainView : TerrainMaterialView{},
-                       colormap->channelZero());
+        if(!vegetation->hdr(ctx)) {
+            const bool lit=terrainView && !isGBufferDebugMode(ctx.viewMode);
+            vegetation->add(graph,ctx,lit ? *terrainView : TerrainMaterialView{},false);
         }
         fields->add(graph,ctx);
 #endif

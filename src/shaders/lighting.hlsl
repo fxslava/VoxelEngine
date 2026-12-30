@@ -8,21 +8,6 @@
 
 float meterLuma(float3 c) { return dot(max(0,c),float3(.2126,.7152,.0722)); }
 
-float3 editorLight(float3 albedo,float3 N,float3 V,float range) {
-    if(cine[20].w==0 || cine[3].x!=0 || range>=cine[22].x) return 0;
-    float d=range/max(.001,cine[22].x);
-    float falloff=pow(saturate(1-d*d),cine[22].y)/(1+3*d*d);
-    float scale=1;
-    if(cine[20].w==2)
-        scale=smoothstep(cine[22].w,max(cine[22].w+.0001,cine[22].z),dot(-V,cine[0].xyz));
-    if(cine[20].w==3) {
-        scale=0;
-        if(cine[20].z>=0) scale=Textures[uint(cine[20].z)].Load(int3(0,0,0)).g;
-    }
-    return albedo*cine[21].rgb*cine[21].w*scale*falloff*(.15+.85*saturate(dot(N,V)));
-}
-
-
 struct VSOutput {
     float4 position : SV_POSITION;
     float2 uv       : TEXCOORD;

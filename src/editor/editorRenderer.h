@@ -23,6 +23,7 @@
 #include <imgui.h>
 #include "editor/input/strokeReplay.h"
 #include <memory>
+#include <future>
 #include <vector>
 
 namespace editor {
@@ -59,6 +60,7 @@ namespace editor {
         bool render(entt::registry& registry, uint64_t waitSimValue = 0, uint64_t signalSimValue = 0) override;
 
         bool renderLoadingFrame();
+        std::future<void> captureViewport(const std::string& path, unsigned maxWidth);
         void captureNextFrame(const std::string& path) { capturePath = path; }
 
         void resize(int width, int height) override;
@@ -179,6 +181,8 @@ namespace editor {
 
         bool imguiInitialized = false;
         bool deviceLost = false;
+        struct ViewportCapture;
+        std::shared_ptr<ViewportCapture> viewportCapture;
         std::string capturePath;
         int shortcutFrame = -1;
         bool cameraReplay = false;

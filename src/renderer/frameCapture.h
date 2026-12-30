@@ -12,6 +12,8 @@ namespace renderer {
         void record(rhi::graphicsDevice&, rhi::d3d12CommandList&, rhi::gpuResource&,
                     D3D12_RESOURCE_STATES restore);
         void save(rhi::graphicsDevice&, const std::string& path,bool review=false);
+        // Worker-safe after the caller has checked this capture's queue fence.
+        void savePngAfterFence(const std::string& path, unsigned maxWidth);
         // Requires completion of this command list (the paired PNG save flushes it).
         void saveShadowStats(const std::string& path, unsigned side, unsigned count);
         void saveDepthAfterFlush(const std::string& path);

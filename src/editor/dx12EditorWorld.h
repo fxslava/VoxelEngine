@@ -21,6 +21,9 @@ namespace editor {
         void attach(core::EngineContext&, const entt::registry&);
         uint64_t tick(entt::registry&, DirectX::XMFLOAT3 eye, const std::string& scenePath);
         const dxcompute::GeometryStats& geometryStats() const { return geometry->stats(); }
+        bool memoryUsage(DXGI_MEMORY_SEGMENT_GROUP segment, DXGI_QUERY_VIDEO_MEMORY_INFO& info) const {
+            return adapter && SUCCEEDED(adapter->QueryVideoMemoryInfo(0, segment, &info));
+        }
         void setFeedbackEnabled(bool enabled) { geometry->packet.enableFeedback(enabled); }
         void endFrame();
         void finish();

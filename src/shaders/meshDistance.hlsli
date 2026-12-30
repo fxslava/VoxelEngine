@@ -92,13 +92,22 @@ MF_FN MfVec mfLoad(MF_BASE data,uint pos,MfVec p) {
     return mfVec(MF_F(pos)-p.x,MF_F(pos+4)-p.y,MF_F(pos+8)-p.z);
 }
 MF_FN float meshField(MF_BASE data,uint count,float reach,float x,float y,float z) {
+    // Only the root can carry an axis tag. Its triangles and bounds have
+    // already undergone the same cyclic permutation during preprocessing.
+    uint axis=MF_U(28)>>30;
     MfVec p=mfVec(x,y,z);
+    if (axis==1u) p=mfVec(y,z,x);
+    if (axis==2u) p=mfVec(z,x,y);
+    MfVec rootLo=mfLoad(data,0,p),rootHi=mfLoad(data,16,p);
+    bool possibleInside=rootLo.x<=0.f && rootLo.y<=0.f && rootLo.z<=0.f &&
+                        rootHi.x>=0.f && rootHi.y>=0.f && rootHi.z>=0.f;
     float best=reach*reach;
     uint parity=0;
-    MF_LOOP for (uint i=0;i<count;) {
+    MF_LOOP for (uint i=0;i<count && best>0.f;) {
         uint at=i*32;
         MfVec lo=mfLoad(data,at,p),hi=mfLoad(data,at+16,p);
-        bool ray=hi.x>0.f && lo.y<=0.f && hi.y>=0.f && lo.z<=0.f && hi.z>=0.f;
+        // Half-open bounds match mfPositive: negative infinitesimal Y,Z.
+        bool ray=possibleInside && hi.x>0.f && lo.y<0.f && hi.y>=0.f && lo.z<0.f && hi.z>=0.f;
         MfVec delta=mfVec(MF_MAX(0.f,MF_MAX(lo.x,-hi.x)),MF_MAX(0.f,MF_MAX(lo.y,-hi.y)),
                           MF_MAX(0.f,MF_MAX(lo.z,-hi.z)));
         bool closer=mfDot(delta,delta)<best;

@@ -51,6 +51,34 @@ static void fields() {
     check(f->distance({-4,0,0})==.5f,"filled gap");
 }
 
+static void rotatedSlabs() {
+    // All three shortest-axis choices. Rotate the source triangles themselves,
+    // including nearly edge-on projections. Compare with an analytic box.
+    for (unsigned axis=0;axis<3;++axis) for (float angle:{0.f,1e-6f,.37f,.78539816f,1.570796327f}) {
+        auto mesh=std::make_shared<Mesh>();
+        cube(*mesh,1);
+        auto map=[&](P v) {
+            const float a=std::cos(angle),b=std::sin(angle);
+            P p{a*v.x-b*v.y,b*v.x+a*v.y,v.z};
+            return axis==0 ? p : axis==1 ? P{p.z,p.x,p.y} : P{p.y,p.z,p.x};
+        };
+        for (auto& vertex:mesh->positions) vertex=map({vertex.x,4*vertex.y,3*vertex.z});
+        auto f=MeshField::acquire(mesh);
+        check(f->representation()==MeshRepresentation::DirectMesh,"expected Direct Mesh");
+        const auto lo=f->minimum(),hi=f->maximum();
+        for (auto v:mesh->positions)
+            check(v.x>=lo.x && v.y>=lo.y && v.z>=lo.z && v.x<=hi.x && v.y<=hi.y && v.z<=hi.z,
+                  "permuted world bounds");
+        for (int j=-17;j<=17;++j) for (int k=-13;k<=13;++k) for (int i=-5;i<=5;++i) {
+            P p{i*.25f,j*.25f,k*.25f};
+            float x=std::abs(p.x)-1,y=std::abs(p.y)-4,z=std::abs(p.z)-3;
+            float exact=std::min(0.f,std::max({x,y,z}))+
+                std::hypot(std::max(0.f,x),std::max(0.f,y),std::max(0.f,z));
+            check(std::abs(f->distance(map(p))-exact)<1e-4f,"rotated slab field mismatch");
+        }
+    }
+}
+
 static void composition() {
     auto m=std::make_shared<Mesh>();
     cube(*m,2);
@@ -168,12 +196,65 @@ static void benchmark(int depth,bool pair=false) {
         std::chrono::duration<double,std::nano>(end-ready).count()/32768,total);
 }
 
-int main() try {
+// Ground truth for the unmodified test_w14_export slab. No remeshing or
+// coalescing of coplanar faces. Hit projected shared edges and vertices
+// exactly as well as almost parallel alignment with the query axis.
+static void wide(const char* path) {
+    using Clock=std::chrono::steady_clock;
+    auto mesh=std::make_shared<Mesh>();
+    geometry::MeshOptions options;
+    options.solid=true;
+    options.triangleLimit=94080;
+    geometry::MeshReport report;
+    auto begin=Clock::now();
+    if (!geometry::importObj(path,options,*mesh,report)) throw std::runtime_error(report.error);
+    check(report.triangles==94080 && std::abs(report.volume-13824)<1e-5,"wrong wide slab");
+    auto imported=Clock::now();
+    auto field=MeshField::acquire(mesh);
+    auto built=Clock::now();
+    check(bool(field),"wide rejected");
+    std::printf("wide triangles=%llu vertices=%llu volume=%.3f validated_ms=%.4f build_ms=%.4f packed_bytes=%zu nodes=%u\n",
+        (unsigned long long)report.triangles,(unsigned long long)report.vertices,report.volume,
+        std::chrono::duration<double,std::milli>(imported-begin).count(),
+        std::chrono::duration<double,std::milli>(built-imported).count(),field->bytes().size(),field->nodeCount());
+    std::puts("angle_rad,band,samples,ns_per_sample,max_error,sign_errors,checksum");
+    for (float angle:{0.f,0.00001f,0.37f,1.570796327f}) {
+        const float cosine=std::cos(angle), sine=std::sin(angle);
+        for (float band:{.25f,2.f,1e9f}) {
+            const int stride=band>100 ? 8 : 1;
+            double sum=0;
+            float error=0;
+            unsigned count=0, signs=0;
+            const auto start=Clock::now();
+            for (float y:{-1.25f,-1.f,-.75f,-.5f,-.25f,0.f,.25f,.5f,.75f})
+                for (int z=-48;z<=48;z+=stride) for (int x=-48;x<=48;x+=stride) {
+                    const P p{x*cosine-z*sine,y,z*cosine+x*sine};
+                    const float u=std::abs(p.x)-48,v=std::abs(p.y+.25f)-.75f,w=std::abs(p.z)-48;
+                    const float exact=std::min(0.f,std::max({u,v,w}))+
+                        std::hypot(std::max(0.f,u),std::max(0.f,v),std::max(0.f,w));
+                    const float d=field->distance(p,band);
+                    check(std::isfinite(d),"nonfinite slab distance");
+                    error=std::max(error,std::abs(d-std::clamp(exact,-band,band)));
+                    signs+=std::abs(exact)>1e-5f && (d<0)!=(exact<0);
+                    ++count;
+                    sum+=d;
+                }
+            const auto end=Clock::now();
+            std::printf("%.8f,%.2g,%u,%.2f,%.8g,%u,%.4f\n",angle,band,count,
+                std::chrono::duration<double,std::nano>(end-start).count()/count,error,signs,sum);
+            check(!signs && error<1e-4f,"wide slab query mismatch");
+        }
+    }
+}
+
+int main(int argc,char** argv) try {
     fields();
+    rotatedSlabs();
     composition();
     std::puts("triangles,bvh_bytes,preprocess_ms,ns_per_sample,checksum");
     for (int depth:{2,3,4,5,6}) benchmark(depth);
     benchmark(6,true);
+    if (argc>1) wide(argv[1]);
 } catch(const std::exception& e) {
     std::fprintf(stderr,"%s\n",e.what());
     return 1;

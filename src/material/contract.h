@@ -50,6 +50,10 @@ struct Settings {
     int vegetationView=0,vegetationLod=0;
     float vegetationNear=24,vegetationFar=55,vegetationStrength=1,vegetationVariation=.65f;
     float vegetationNormal=.3f,vegetationRough=.4f;
+    int vegetationStyle=0;
+    float vegetationFarLod=5,vegetationExtremeLod=9,soilInfluence=0,hueVariation=.18f;
+    float granuleSize=2.8f,granuleIntensity=.46f,clusterVariation=.46f,albedoVariation=.29f;
+    float vegetationMicro=.38f,geologySuppression=1.f;
     float vegetationBoostStart=3,vegetationBoostEnd=7,vegetationBoost=1,vegetationGrazing=0;
     bool automaticLod=false;
     float texelsPerPixel=1, lodBias=0;

@@ -1,6 +1,8 @@
 // One wave compiles a resident brick's coverage moments. This runs inside
 // both geology generators, under the normal camera or BrushFirst grant.
 // All data is independent of the current camera and visible instance list.
+#include "geoVegetationGrainMode.hlsli"
+#include "geoMeadowBake.hlsli"
 #define VegInput RawBuffers[vegViews.z]
 float vegMeanSquare(float2 scales) {
     return (dot(scales,scales)+scales.x*scales.y)/3.;
@@ -33,7 +35,44 @@ bool vegAbsent(uint field,uint flags,float3 lo,float3 hi,float pitch) {
     }
     return false;
 }
-void vegetationBake(uint slot,uint lane,float3 lo,float pitch) {
+// Take only the signed lattice construction and avalanche used by the
+// sediment generator's geoNoise and geoNearest. No owner search, site
+// jitter, warped stones or sediment morphology. Unit = two texels at
+// refinement five, so all shared child and parent nodes have equal keys.
+uint vegGrainWord(int4 key,uint lane,bool reduced) {
+    const uint stream=0x361e421du;
+    uint shift=uint(key.w+9)-uint(geoFootprint.z);
+    int3 origin=asint(asuint(key.xyz)<<(shift+1));
+    int interval=1<<shift;
+    uint3 a=geoAxisKeys(origin,0),c=geoAxisKeys(origin,2*interval);
+    uint bits=0;
+    [branch] if(reduced) {
+        // The sediment lattice uses six axis products and
+        // four shared XY combinations. Pack all eight corners into one word.
+        uint4 xy=uint4(a.x,c.x,a.x,c.x)^uint4(a.yy,c.yy);
+        [unroll] for(uint i=0;i<8;i++) {
+            uint code=geoAvalanche(xy[i&3]^(i<4?a.z:c.z)^stream)>>28;
+            bits|=code<<(4*i);
+        }
+        return bits;
+    }
+    // Three 3x3 planes of four-bit samples. Each plane's first eight
+    // nodes fit one word. The fourth packs all three (+X,+Y) overflows.
+    uint3 b=geoAxisKeys(origin,interval);
+    uint3 z=uint3(a.z,b.z,c.z);
+    if(lane==3) {
+        [unroll] for(uint k=0;k<3;k++)
+            bits|=(geoAvalanche(c.x^c.y^z[k]^stream)>>28)<<(4*k);
+    } else {
+        uint3 x=uint3(a.x,b.x,c.x);
+        uint3 y=uint3(a.y,b.y,c.y);
+        uint plane=z[min(lane,2u)]^stream;
+        [unroll] for(uint i=0;i<8;i++)
+            bits|=(geoAvalanche(x[i%3]^y[i/3]^plane)>>28)<<(4*i);
+    }
+    return bits;
+}
+void vegetationBake(uint slot,uint lane,int4 key,float3 lo,float pitch) {
     uint record=0;
     if(lane<VegInput.Load(0)) {
         uint row=144+128*lane;
@@ -60,7 +99,19 @@ void vegetationBake(uint slot,uint lane,float3 lo,float pitch) {
             if(vegAbsent(VegInput.Load(row),flags,lo,lo+4.*pitch,pitch)) record|=0x80000000u;
         }
     }
-    RWRawBuffers[vegViews.y].Store(slot*132+lane*4,record);
-    if(lane==0) RWRawBuffers[vegViews.y].Store(slot*132+128,VegInput.Load(4240));
+    uint address=slot*148;
+    RWRawBuffers[vegViews.y].Store(address+lane*4,record);
+    if(lane==0) RWRawBuffers[vegViews.y].Store(address+128,VegInput.Load(4240));
+    [branch] if(vegBakedMeadow(float(key.w+4))) {
+        [branch] if(lane<3)
+            RWRawBuffers[vegViews.y].Store(address+132+lane*4,meadowRow(key,lane,pitch));
+        // Use the spare word to break repeating clusters in automatic mode.
+        if(lane==3 && vegTexture.w==7u)
+            RWRawBuffers[vegViews.y].Store(address+144,vegGrainWord(key,lane,true));
+    } else if(vegHasGrain() && lane<4) {
+        bool reduced=vegReducedGrain(float(key.w+4));
+        [branch] if(!reduced || lane==0)
+            RWRawBuffers[vegViews.y].Store(address+132+lane*4,vegGrainWord(key,lane,reduced));
+    }
 }
 #undef VegInput

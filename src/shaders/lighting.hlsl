@@ -236,7 +236,7 @@ float4 PSMain(VSOutput input) : SV_Target {
                 // Only shaded real terrain shells. The cross-section cap is a
                 // diagnostic surface and must not carry vegetation.
                 [branch] if(vegViews.w && w6View==0 && worldPos.w>1.5 && resident) {
-                    float3 diagnostic=vegBlend(worldPos.xyz,geometric,m,level,N);
+                    float3 diagnostic=vegBlend(worldPos.xyz,geometric,m,level,N,occlusion);
                     // Probe 9 encodes coverage, actual resolved level and
                     // exact/parent provenance. Probe 10 is premultiplied RGB.
                     if(vegViews.w==10) return w6Diagnostic(float3(diagnostic.x,level/12.,missing?.5:1.));

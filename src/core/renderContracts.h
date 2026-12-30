@@ -123,10 +123,13 @@ namespace renderer {
         DirectX::XMFLOAT4 environment[8];
         DirectX::XMUINT4 vegViews;
         DirectX::XMFLOAT4 vegDistance,vegControls,vegBoost;
+        DirectX::XMUINT4 vegTexture;
+        DirectX::XMFLOAT4 vegGrainParams,vegMorph,vegStatsParams;
     };
 
     static_assert(offsetof(LightingData, cine)==512, "Cinematic shader constants drifted");
     static_assert(offsetof(LightingData, vegViews)==1120, "Vegetation material constants drifted");
+    static_assert(offsetof(LightingData, vegTexture)==1184, "Vegetation survey constants drifted");
     static_assert(offsetof(LightingData, environment)==992, "Environment shader constants drifted");
 
     struct alignas(256) MaterialData {

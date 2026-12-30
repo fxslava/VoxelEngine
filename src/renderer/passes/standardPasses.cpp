@@ -129,6 +129,9 @@ namespace renderer {
         };
 #ifdef VOXEL_DX12_ONLY
         terrainCoveragePSO=createLighting("LightingTerrainCoverage");
+        defines.push_back({L"CACHED_COVERAGE",L"1"});
+        cachedCoveragePSO=createLighting("LightingCachedCoverage");
+        defines.pop_back();
 #endif
         defines.push_back({L"WITHOUT_COVERAGE",L"1"});
         pso=createLighting("LightingPSO");
@@ -326,7 +329,13 @@ namespace renderer {
                 }
 #endif
                 rhi::GraphicsDetail composition(cmdList.getGraphicsCommandList(),"Deferred composition");
-                cmdList.setPipelineState(lightData.vegViews.w && terrainCoveragePSO ? terrainCoveragePSO.Get() : pso.Get());
+                auto* pixel=pso.Get();
+                if(lightData.vegViews.w && terrainCoveragePSO) {
+                    // Projection inspection always requests the real filtered footprint.
+                    pixel=lightData.vegTexture.w>=5 && lightData.vegViews.w!=9 && cachedCoveragePSO
+                        ? cachedCoveragePSO.Get() : terrainCoveragePSO.Get();
+                }
+                cmdList.setPipelineState(pixel);
                 ctx.bindLightingData(cmdList, lightData);
                 cmdList.pushGraphicsConstants(leaves);
 				cmdList.drawInstanced(3, 1, 0, 0);

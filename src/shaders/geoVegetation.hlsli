@@ -1,5 +1,6 @@
 #ifndef GEO_VEGETATION
 #define GEO_VEGETATION
+#include "geoMeadow.hlsli"
 #define VegInput RawBuffers[vegViews.z]
 
 // The same signed, independently filtered 4^3 fields as GrassFields. RGB is
@@ -221,7 +222,8 @@ void vegProject(uint row,float3 p,float3 geom,float pitch,float spacingM,float i
 }
 
 float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 albedo,
-                  inout float3 normal,inout float rough) {
+                  inout float3 normal,inout float rough,out float projected) {
+    projected=0;
     uint view=vegViews.w-1;
     float strength=vegDistance.w;
     float distanceWeight=smoothstep(vegDistance.x,vegDistance.y,distance(world,cameraPos.xyz));
@@ -235,10 +237,10 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
     float weight=distanceWeight*distanceWeight*(1.+(1.-grazing)*(1.-distanceWeight))*lodWeight;
     if(view==2) return albedo;
     if(view==4) return float3(1.-weight,weight,0);
-    if(weight<=0. && view==0) return 0;
+    [branch] if(weight<=0. && view==0) return 0;
     uint band=min(31u,uint(saturate(geom.y*.5+.5)*32.));
     uint remaining=VegInput.Load(16+4*band);
-    bool currentProof=RawBuffers[vegViews.x].Load(slot*132+128)==VegInput.Load(4240);
+    bool currentProof=RawBuffers[vegViews.x].Load(slot*148+128)==VegInput.Load(4240);
     float pitch=w6Grid.w*exp2(level);
     float spacingM=asfloat(VegInput.Load(4));
     uint source=4*VegInput.Load(12);
@@ -252,7 +254,7 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
     [loop] while(remaining) {
         uint i=firstbitlow(remaining);
         remaining&=remaining-1;
-        uint packed=RawBuffers[vegViews.x].Load(slot*132+4*i);
+        uint packed=RawBuffers[vegViews.x].Load(slot*148+4*i);
         if(currentProof && (packed&0x80000000u) && view!=5) continue;
         float moment=asfloat(packed&0x7fffffffu);
         if(moment<=0.) continue;
@@ -275,6 +277,8 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
         if(admission<=0.) continue;
         density+=admission;
         float3 color=w6Bytes(VegInput.Load(blade?8:row+88)).rgb;
+        if(!blade && vegTexture.w>=5u)
+            color=asfloat(VegInput.Load3(row+116));
         float paint=0.;
         [branch] if(masks.y) {
             float4 tint=vegField(masks.y,world,true,geom,pitch);
@@ -304,10 +308,14 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
     float3 leaf=pigment/optical;
     float3 detail=0;
     float alpha=0;
-    [branch] if(choice) {
-        float variation=(view==8?1.:vegControls.x)*(1.-painted)*strongest/optical;
+#ifndef CACHED_COVERAGE
+    // The automatic and timing modes use actual page data only.
+    float projection=vegTexture.w<5u ? 1. : 0.;
+    [branch] if(choice && (projection>0. || view==8)) {
+        float variation=(view==8?1.:vegControls.x*projection)*(1.-painted)*strongest/optical;
         vegProject(choice,world,geom,pitch,spacingM,variation,leaf,optical,detail,alpha);
     }
+#endif
     // Camera and artist controls never enter resident moments. Keep tiny
     // clusters linear where 1-exp(-x) would round to zero in float.
     float coarse=smoothstep(vegBoost.x,vegBoost.y,level);
@@ -315,12 +323,28 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
     leaf+=(bladeSide-leaf*bladeArea)*(extra/((1.+extra)*max(optical,1.e-8)));
     float tau=optical*strength*lerp(1.,vegBoost.z,coarse)*(1.+extra)*weight;
     float coverage=tau<.001 ? tau*(1.-.5*tau) : 1.-exp(-tau);
+    detail*=vegControls.y;
+    [branch] if(vegTexture.w && coverage>0.) {
+        // The built-in blade color is a uniform interpolation of two endpoints.
+        float3 spread=float3(.055,.089,.009)*.288675;
+        if(choice) spread=lerp(w6Bytes(VegInput.Load(choice+112)).rgb,spread,saturate(bladeArea/optical));
+        meadowSurface(slot,world,geom,level,pitch,1.-painted,spread,coverage,leaf,detail);
+    }
+    projected=coverage;
     if(view==9 || view==12) return coverage.xxx;
     if(view==10) return saturate(leaf)*coverage;
+    // Optional, luminance-matched color spill only on exposed soil. Leave
+    // unlit probes, the asset, GI and the actual coverage term untouched.
+    if(vegStatsParams.z>0 && (view==0 || view==14)) {
+        const float3 lum=float3(.2126,.7152,.0722);
+        float3 soil=saturate(leaf*(dot(albedo,lum)/max(.02,dot(leaf,lum))));
+        albedo=lerp(albedo,soil,vegStatsParams.z*coverage);
+    }
     albedo=lerp(albedo,saturate(leaf),coverage);
     // Filter the covered rock relief out even after footprint detail
     // has reached its mean. Leave the exposed part and macro slope intact.
-    normal=normalize(lerp(normal,geom+detail,coverage*vegControls.y));
+    float eraseRelief=vegTexture.w>=3 && vegTexture.w<=7 ? max(vegControls.y,vegMorph.y) : vegControls.y;
+    normal=normalize(lerp(normal,geom,coverage*eraseRelief)+coverage*detail);
     rough=lerp(rough,.55,coverage*vegControls.z);
     if(view==1) return coverage.xxx;
     if(view==8) return alpha.xxx;
@@ -329,20 +353,32 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
 // Exactly the material resolver's trilinear weight. On a missing fine
 // footprint w6ResolveLevel returns a complete integral parent level. On a
 // missing blend neighbor it returns the fine level, also integral.
-float3 vegBlend(float3 world,float3 geom,inout W6Material m,float level,inout float3 normal) {
+float3 vegBlend(float3 world,float3 geom,inout W6Material m,float level,inout float3 normal,inout float occlusion) {
     if(vegViews.w==7) return float3(level/12.,frac(level),1.-level/12.);
     float f=smoothstep(0.,1.,frac(level));
     float3 result=0,shaded=0;
     float4 mixed=0;
+    float projected=0;
     [loop] for(uint i=0;i<(f>0.?2u:1u);++i) {
         uint slot=i?m.coarseSlot:m.slot;
         float3 n=normal;
         float4 color=m.color;
         color.rgb+=(float(i)-f)*m.albedoDelta;
         float weight=i?f:1.-f;
-        result+=weight*vegResolve(world,geom,slot,floor(level)+i,color.rgb,n,color.a);
+        float amount;
+        result+=weight*vegResolve(world,geom,slot,floor(level)+i,color.rgb,n,color.a,amount);
+        projected+=weight*amount;
         mixed+=weight*color;
         shaded+=weight*n;
+    }
+    if(vegTexture.w>=4 && vegTexture.w<=7) {
+        float canopy=projected*vegMorph.y;
+        // Suppress fine-scale rock occlusion only under leaves. Keep the
+        // broad slope, shadows and visibility in the normal lighting pass.
+        occlusion=lerp(occlusion,1.,canopy);
+        // Downweight fine contrast using the resident parent only within
+        // the actual blend. Both endpoints remain exact and independent.
+        if(f>0.) mixed.rgb+=m.albedoDelta*(f*(1.-f)*canopy*(1.-projected));
     }
     m.color=mixed;
     normal=normalize(shaded);

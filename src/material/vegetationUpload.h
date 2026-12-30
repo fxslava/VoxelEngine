@@ -215,8 +215,8 @@ class VegetationUpload {
         return m.location;
     }
 public:
-    // One packed optical moment per lane and a support-proof epoch.
-    static constexpr U stride=132;
+    // 32 FP32 optical moments, support-proof epoch, four grain words.
+    static constexpr U stride=148;
     std::vector<U> words;
     uint64_t generation=0;
     template<class Resolve>
@@ -329,7 +329,16 @@ public:
                 if(fresh) it->second=integrate(fp.mips.front());
                 v[22]=it->second.albedo;
                 v[23]=it->second.normalTint;
-                v[26]=bits(it->second.alpha);
+                // Previously baked v2 documents derive the same statistics
+                // on load. Keep the reference integral for old in-memory assets.
+                const auto& stats=fp.stats;
+                v[26]=bits(stats.coverage>0?stats.coverage:it->second.alpha);
+                v[27]=bits(stats.clusterSize);
+                for(int k=0;k<3;++k) {
+                    v[28]|=linear(std::sqrt(stats.variance[k]))<<(8*k);
+                    v[29+k]=bits(stats.coverage>0 ? stats.meanAlbedo[k] :
+                        float((v[22]>>(8*k))&255u)/255.f);
+                }
                 v[24]=bits(a->yawMin*rad); v[25]=bits(a->yawMax*rad);
             }
             const float size=r.scaleMax*(blade?1.f:a->scaleMax);

@@ -1107,6 +1107,39 @@ namespace editor {
             ImGui::SetItemTooltip("Smoothly increase optical coverage between these physical material levels, including Vista and parent fallback.");
             changed |= slider("Grazing angle gain",s.vegetationGrazing,4);
             ImGui::SetItemTooltip("Increase coverage toward silhouettes according to the geometric normal. Zero disables compensation.");
+            const int previousStyle=s.vegetationStyle;
+            if(ImGui::Combo("Meadow surface",&s.vegetationStyle,
+                 "A  Footprints only\0B  Cluster tile\0C  Cluster and grain\0D  Filter rock normals\0E  Full canopy\0"
+                "Statistical granules\0Mean and coarse variation\0Automatic by material LOD\0Baked projection\0Reduced projection\0")) {
+                if(previousStyle!=s.vegetationStyle) ++s.source;
+                changed=true;
+            }
+            ImGui::SetItemTooltip("Use the launch tile for clusters. Automatic thresholds refer to refinement 5. Material pages blend at both crossovers.");
+            changed |= slider("Vegetation influence on exposed soil",s.soilInfluence,1);
+            ImGui::SetItemTooltip("Artistic diffuse bleed on uncovered soil only. Zero keeps the physical lighting path unchanged.");
+            ImGui::BeginDisabled(s.vegetationStyle==0);
+            if(s.vegetationStyle==7) {
+                if(slider("Procedural from LOD",s.vegetationFarLod,std::min(11.f,s.vegetationExtremeLod-.5f))) {
+                    ++s.source;
+                    changed=true;
+                }
+                if(slider("Mean variation from LOD",s.vegetationExtremeLod,12,std::max(1.f,s.vegetationFarLod+.5f))) {
+                    ++s.source;
+                    changed=true;
+                }
+            }
+            changed |= slider("Hue variation",s.hueVariation,1);
+            changed |= slider("Cluster variation",s.clusterVariation,1);
+            changed |= slider("Albedo variation",s.albedoVariation,1);
+            changed |= slider("Vegetation normal strength",s.vegetationMicro,1);
+            ImGui::BeginDisabled(s.vegetationStyle<2);
+            changed |= slider("Granule size (texels)",s.granuleSize,4,2);
+            changed |= slider("Granule intensity",s.granuleIntensity,1);
+            ImGui::EndDisabled();
+            ImGui::BeginDisabled(s.vegetationStyle<3);
+            changed |= slider("Geological detail suppression",s.geologySuppression,1);
+            ImGui::EndDisabled();
+            ImGui::EndDisabled();
             changed |= slider("Leaf normals",s.vegetationNormal,1);
             changed |= slider("Leaf roughness mix",s.vegetationRough,1);
             ImGui::Combo("Coverage view",&s.vegetationView,

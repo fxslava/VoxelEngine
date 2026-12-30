@@ -8,6 +8,7 @@
 #include "dxcompute/sectionClip.h"
 #include "material/geologySource.h"
 #include "material/vegetationUpload.h"
+#include "material/meadowTile.h"
 #endif
 #include "material/terrainMaterialView.h"
 #include "core/graphicsOptions.h"
@@ -129,7 +130,11 @@ class MaterialPass {
     bool policy=true;
 #ifdef VOXEL_DX12_ONLY
     wave6::GeologySource fieldSource;
-    Buffer heights, vegetationPages;
+    Buffer heights, vegetationPages, meadowGpu, meadowStaging;
+    wave6::MeadowTile tile;
+    rhi::bindlessIndex tileView;
+    bool triedTile=false;
+    Ring* tileFence=nullptr;
     wave6::VegetationUpload vegetation;
     rhi::bindlessIndex vegetationRead,vegetationWrite;
     rhi::bindlessIndex heightRead,heightWrite;
@@ -700,7 +705,36 @@ class MaterialPass {
         }
     }
     void uploadVegetation(List* cmd,Ring& f) {
-        if(vegetation.words.empty() || f.vegetationRevision==vegetation.generation) return;
+        if(tileFence==&f) {
+            // Reusing this allocator proves its upload has retired.
+            scratch-=meadowStaging.getSize();
+            meadowStaging.destroy();
+            tileFence=nullptr;
+        }
+        if(vegetation.words.empty()) return;
+        if(!triedTile && wave6::settings.vegetationStyle>0 && wave6::settings.vegetationStyle!=5 && wave6::settings.vegetationStyle!=6) {
+            triedTile=true;
+            const char* path=std::getenv("ISOLITH_VEGETATION_TILE");
+            if(path && *path) {
+                try { tile=wave6::MeadowTile::load(path); }
+                catch(const std::exception& e) { LOG_WARN("[Meadow] {}. Keeping the analytic footprint.",e.what()); }
+            }
+            if(tile.side) {
+                const U bytes=U(4*tile.payload.size());
+                allocate("Meadow source",meadowStaging,bytes,upload,D3D12_RESOURCE_STATE_GENERIC_READ);
+                allocate("Meadow tile",meadowGpu,bytes,local,copyDst);
+                tileView=raw(meadowGpu);
+                scratch+=meadowGpu.getSize()+meadowStaging.getSize();
+                memcpy(meadowStaging.map(),tile.payload.data(),bytes);
+                meadowStaging.unmap();
+                cmd->CopyBufferRegion(meadowGpu.getNative(),0,meadowStaging.getNative(),0,bytes);
+                barrier(cmd,meadowGpu.getNative(),copyDst,psRead);
+                tileFence=&f;
+                std::vector<U>().swap(tile.payload);
+                LOG_INFO("[Meadow] tile={} levels={} alpha={} localBytes={}",tile.side,tile.levels,tile.alpha,bytes);
+            } else LOG_WARN("[Meadow] No cluster tile loaded. Analytic coverage remains available.");
+        }
+        if(f.vegetationRevision==vegetation.generation) return;
         // The retired ring can resize. Keep pixel shader texture taps local
         // even on discrete GPUs. No fence, CPU readback or descriptor reuse
         // across in-flight frames.
@@ -929,6 +963,10 @@ public:
                     l.vegDistance={s.vegetationNear,s.vegetationFar,float(s.vegetationLod),s.vegetationStrength};
                     l.vegControls={s.vegetationVariation,s.vegetationNormal,s.vegetationRough,0};
                     l.vegBoost={s.vegetationBoostStart,s.vegetationBoostEnd,s.vegetationBoost,s.vegetationGrazing};
+                    l.vegTexture={tile.side?tileView.index:0u,tile.side,tile.levels,U(s.vegetationStyle)};
+                    l.vegGrainParams={s.granuleSize,s.granuleIntensity,s.clusterVariation,s.albedoVariation};
+                    l.vegMorph={s.vegetationMicro,s.geologySuppression,tile.inverseWidth,tile.alpha};
+                    l.vegStatsParams={s.vegetationFarLod,s.vegetationExtremeLod,s.soilInfluence,s.hueVariation};
                 }
             }
             l.geoQuality=U(s.aoQuality);

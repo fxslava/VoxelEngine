@@ -106,6 +106,10 @@ cbuffer LightingData : register(b3)
     float4 vegDistance; // near, far, first physical level, strength
     float4 vegControls; // variation, normal, roughness, reserved
     float4 vegBoost; // first LOD, last LOD, endpoint multiplier, grazing gain
+    uint4 vegTexture; // raw descriptor, resolution, level count, vegetation style
+    float4 vegGrainParams; // texel scale, grain, cluster mix, pigment variation
+    float4 vegMorph; // soft normals, relief suppression, inverse metres, mean tile alpha
+    float4 vegStatsParams; // far LOD, extreme LOD, soil influence, hue variation
 };
 
 #ifndef CUSTOM_FRAME_DATA

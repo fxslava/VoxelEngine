@@ -10,6 +10,7 @@
 #include "compute/svo/svoWorldConfig.h"
 #include "core/engineContext.h"
 #include "editor/commands/editorUndo.h"
+#include "editor/pointLightPlacement.h"
 #include "editor/editorCamera.h"
 #include "editor/editorScene.h"
 #include "editor/panels/assetBrowser.h"
@@ -297,6 +298,12 @@ namespace editor {
     }
 
     void SceneHierarchy::drawAddObjectMenu() {
+        if (ImGui::MenuItem("Point light",nullptr,false,camera && undo)) {
+            modelQuery.begin(*scene,*camera,0,0,[this](const modeling::Ray& ray) {
+                const auto e = placePointLight(*scene,*undo,"Point light",ray.point,{});
+                if (e != entt::null) revealSelection = scene->uuidOf(e);
+            });
+        }
         if (kProceduralEditor) {
             drawAddCsgMenu();
             return;
@@ -1287,6 +1294,17 @@ namespace editor {
         splines.inspector();
         drawTransformSection(entity);
         drawMeshSection(entity);
+        if (auto* light = scene->registry().try_get<core::PointLightComponent>(entity);
+            light && ImGui::CollapsingHeader("Point light",ImGuiTreeNodeFlags_DefaultOpen)) {
+            auto edit = undo->trackComponent(entity,*light,"Point light");
+            bool changed = ImGui::ColorEdit3("Linear color",&light->color.x);
+            edit.track();
+            changed |= ImGui::DragFloat("Intensity",&light->intensity,.1f,0,10000,"%.2f",ImGuiSliderFlags_AlwaysClamp);
+            edit.track();
+            changed |= ImGui::DragFloat("Radius",&light->radius,.05f,.05f,250,"%.2f m",ImGuiSliderFlags_AlwaysClamp);
+            edit.track();
+            if (changed) scene->markDirty();
+        }
 
         // Placer selects the solid leaf. Its procedural wrapper or binary
         // parent owns the actual operation, including its undo target.

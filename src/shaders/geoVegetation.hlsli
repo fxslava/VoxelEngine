@@ -257,6 +257,8 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
         vegProject(choice,world,geom,w6Grid.w*exp2(level),spacingM,variation,leaf,optical,detail,alpha);
     }
     float coverage=(1.-exp(-optical*strength))*weight;
+    if(view==9) return coverage.xxx;
+    if(view==10) return saturate(leaf)*coverage;
     albedo=lerp(albedo,saturate(leaf),coverage);
     normal=normalize(normal+detail*coverage*vegControls.y);
     rough=lerp(rough,.55,coverage*vegControls.z);

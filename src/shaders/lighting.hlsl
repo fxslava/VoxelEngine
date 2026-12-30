@@ -120,6 +120,7 @@ float4 PSMain(VSOutput input) : SV_Target {
     float ao = emissiveAo.a;
 
     int diag=int(cine[3].x);
+    if(vegViews.w>=10 && worldPos.w<=1.5) return float4(0,0,0,1);
     if(w6Enabled==2 && w6View>=23 && w6View<=36 && !w6MaterialPixel(worldPos.w)) return float4(0,0,0,1);
     if(geoIsolated && worldPos.w<.5) return w6Diagnostic(float3(.07,.08,.094));
     // Keep diagnostic contours for renderers without procedural geology.
@@ -198,8 +199,12 @@ float4 PSMain(VSOutput input) : SV_Target {
                 // diagnostic surface and must not carry vegetation.
                 [branch] if(vegViews.w && w6View==0 && worldPos.w>1.5 && resident) {
                     float3 diagnostic=vegResolve(worldPos.xyz,geometric,m.slot,level,m.color.rgb,N,m.color.a);
+                    // Probe 9 encodes coverage, actual resolved level and
+                    // exact/parent provenance. Probe 10 is premultiplied RGB.
+                    if(vegViews.w==10) return w6Diagnostic(float3(diagnostic.x,level/12.,missing?.5:1.));
                     if(vegViews.w>1) return w6Diagnostic(diagnostic);
                 }
+                if(vegViews.w>=10) return float4(0,0,0,1);
                 if(geoIsolated) {
                     float3 base=w6View==22 ? .44 : m.color.rgb;
                     return inspectionLight(worldPos.xyz,N,base,occlusion,geoLight.www,22.,0);

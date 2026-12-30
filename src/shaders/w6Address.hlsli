@@ -45,6 +45,9 @@ float3 w6Derivative(float3 p,float4 left,float4 right,float limit2) {
 // throughout: no brick rounding, repeating material phase or page-table UV.
 float w6ScreenLevel(float3 p,int2 pixel,uint tex,out float rho) {
     rho=0;
+    // Drive both GPU demand and lookup with the same absolute level in a
+    // review pass. Keep the real parent walk, generation limits and eviction.
+    if(w6Enabled==2 && geoFootprint.w<0) return min(-1.-geoFootprint.w,float(w6MaxLevel()));
     [branch] if(w6Enabled!=2 || (geoFootprint.w==0 && w6View!=26)) return w6Level(p);
     uint width,height;
     Textures[tex].GetDimensions(width,height);

@@ -6,6 +6,9 @@
 #include <string>
 namespace wave6 {
 using U = uint32_t;
+// Process-local replay controls. Excluded from settings, cache keys and scene IO.
+inline int reviewMaterialLevel=-1;
+inline int reviewVegetationView=-1;
 struct Key {
     int x,y,z,lod; // signed brick coordinates at spacing 2^lod base steps
     bool operator==(const Key& k) const {return x==k.x && y==k.y && z==k.z && lod==k.lod;}

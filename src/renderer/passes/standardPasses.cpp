@@ -461,7 +461,9 @@ namespace renderer {
         const auto& s=gLightingSettings;
         const auto& c=s.cine;
         const auto& old=previous.cine;
-        bool reset=width!=ctx.renderWidth || height!=ctx.renderHeight || cameraCut(ctx) ||
+        const bool shutter=core::motion.enabled && core::motion.angle>0;
+        const bool cut=shutter ? MotionBlur::shutterCut(ctx) : cameraCut(ctx);
+        bool reset=width!=ctx.renderWidth || height!=ctx.renderHeight || cut || shutter!=previousShutter ||
             lastFrame+1!=ctx.absoluteFrameCount || (lastSlot+1)%ctx.device->getSettings().frameCount!=ctx.frameIndex ||
             std::abs(previous.azimuth-s.azimuth)>3 || std::abs(previous.elevation-s.elevation)>3 ||
             std::abs(previous.sunIntensity-s.sunIntensity)>.5f || std::abs(previous.exposure-s.exposure)>.5f ||
@@ -473,6 +475,7 @@ namespace renderer {
         geometry=wave6::settings.geometry;
         previous=s;
         previousLamp=gCameraLight;
+        previousShutter=shutter;
         width=ctx.renderWidth;
         height=ctx.renderHeight;
         lastFrame=ctx.absoluteFrameCount;

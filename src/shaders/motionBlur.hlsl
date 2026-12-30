@@ -54,13 +54,16 @@ void CSMain(uint3 tid:SV_DispatchThreadID) {
     float3 color=center.rgb;
     float weight=1.;
     [branch] if(radius>=.5) {
-        // A pair per stratum with a symmetric half-strength end sample.
-        // Point fetches keep a bilinear footprint from pulling background
-        // radiance across a rejected depth edge. Normalize after rejection.
-        uint pairs=min(maxTaps/2u,(uint)ceil(radius));
+        // Integrate each tap's overlap with a box shutter. Endpoints fade
+        // in continuously without rescaling all offsets on each new tap.
+        // Once the tap budget fills, stretch the strata to cover the span.
+        uint limit=maxTaps/2u;
+        float halfWidth=min(radius,float(limit)+.5);
+        uint pairs=min(limit,(uint)floor(halfWidth+.5));
+        float2 stride=span/halfWidth;
         [loop] for(uint i=1;i<=pairs;++i) {
-            float t=(float)i/pairs;
-            int2 offset=int2(round(span*t));
+            int2 offset=int2(round(stride*i));
+            float overlap=saturate(halfWidth+.5-float(i));
             [unroll] for(int side=-1;side<=1;side+=2) {
                 int2 q=p+offset*side;
                 if(any(q<0) || any(q>=int2(width,height))) continue;
@@ -69,9 +72,8 @@ void CSMain(uint3 tid:SV_DispatchThreadID) {
                 float tolerance=max(.005,.015*z);
                 float w=1.-smoothstep(.35,1.,abs(other-z)/tolerance);
                 if(w<=0) continue;
-                // Fade the first pixel smoothly rather than switching on
-                // an entire neighboring pixel at the half-pixel threshold.
-                w*=min(1.,max(0.,radius-.5))*(i==pairs?.5:1.);
+                // Point loads protect the rejected side of a silhouette.
+                w*=overlap;
                 color+=w*Textures[vbIdx].Load(int3(q,0)).rgb;
                 weight+=w;
             }

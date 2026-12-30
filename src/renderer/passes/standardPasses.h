@@ -93,6 +93,7 @@ namespace renderer {
         uint32_t width = 0, height = 0, lastSlot = 0, scene = 0, geometry = 0;
         LightingSettings previous{};
         CameraLightSettings previousLamp{};
+        bool previousShutter=false;
         TAAPass() : iRenderPass("TAAPass") {}
         void initialize(graphicsDevice* device, ID3D12RootSignature* globalRS, rhi::PipelineManager* pManager) override;
         void addToGraph(renderGraph& graph, const RenderContext& ctx) override;

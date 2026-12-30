@@ -65,6 +65,9 @@ struct TerrainDab {
     TerrainTool tool=TerrainTool::Raise;
     bool invert=false, square=false;
     BrushProjection projection;
+    // Surface-picked Clay advances the current interface. Explicit density
+    // dabs remain available for old scripts which can grow solid from air.
+    bool surfaceClay=false;
 };
 // Interactive tools use metres/s or a response rate in inverse seconds.
 // Scripted dabs and discrete stamps retain their explicit per-dab strength.

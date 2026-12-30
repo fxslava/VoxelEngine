@@ -39,11 +39,52 @@ and a three-component `normal` on volumetric tools.
 The spherical kernel uses squared world-space distance from the live hit.
 The default radial weight is max(0, 1 − distance² / radius²) cubed.
 Hardness specifies a full-strength inner radius fraction. Falloff sets the
-exponent. A positive strength of 1 adds 127 density units per second at
-full weight. Values above 127 are solid. Clamp once to the byte range,
-carrying signed rounding error into the next update in the same transaction.
-Exact arithmetic at a fixed point is independent of the number of frames.
-Live moving surfaces can change the next hit as the brush builds.
+exponent. Values above 127 are solid. Explicit script dabs retain the legacy
+integrated offset of 127 density units per strength unit at full weight,
+including the ability to create volume in air.
+
+Interactive Clay Build advances the live density surface. For each axis
+take the larger of zero and the two signed neighbor differences. Build
+uses neighbor minus center and cut reverses it. Multiply the length of this
+three-component slope by twice the integrated strength, radial weight and
+linear mask. Apply the result with the selected sign, clamp to byte range
+and carry signed rounding error within the transaction. This gives about
+two voxel pitches per second at unit strength in the linear density band.
+Discrete transport can diffuse sharp edges. Projected alpha and hardness
+change the local speed, so a held cursor continues to build or cut.
+
+The old uniform offset changed fully solid samples far ahead of the cut.
+They crossed the isovalue together after roughly one strength unit, even
+when the visible surface had hardly moved. There is no stored clay plane.
+The live hit anchors the footprint and each sweep obtains its support
+from the immutable pre-dab density, including across brick boundaries.
+Saturated interiors now have zero slope. The ordinary CSG tools are
+unchanged. A visible input interval is capped at 125 ms and divided among
+spatial dabs with further time subdivision for a maximum half-pitch step.
+The first hit after a gap receives at most one nominal sample.
+
+### Reproducing the surface measurements
+
+From a private checkout in an x64 MSVC developer shell, set TEMP and TMP
+inside the lease and choose an unused report folder. The device-free
+driver exercises the production path, CPU stencil, interactive page
+transaction and live surface sampler. It replays the original density
+offset on identical input for comparison. The report checks final
+displacement spread at multiple input frequencies and spacings. Its
+frequency is the simulated input rate, independent of GPU throughput.
+
+```powershell
+$src=$PWD.Path
+Push-Location $env:TMP
+cl /nologo /std:c++17 /EHsc /O2 /MD /DNOMINMAX /I "$src/src" "$src/tools/clay_response.cpp" "$src/src/compute/svo/terrainVoxel.cpp" "$src/src/compute/svo/terrainStore.cpp" "$src/src/editor/brushAlphas.cpp" /Fe:clay_response.exe
+if ($LASTEXITCODE) {throw 'Build failed'}
+./clay_response.exe ../reports/clay-curves
+if ($LASTEXITCODE) {throw 'Measurement failed'}
+py -3.12 -B "$src/tools/clay_response.py" ../reports/clay-curves
+Pop-Location
+```
+
+### Smoothing
 
 Voxel Smooth uses six face neighbors and the center twice. It blends
 toward that unrounded mean with response 1 − exp(−rate × seconds),

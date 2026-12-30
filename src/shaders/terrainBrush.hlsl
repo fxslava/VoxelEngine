@@ -5,6 +5,15 @@ RWByteAddressBuffer dst : register(u0);
 uint sampleByte(uint index) {
     return (src.Load(index & ~3u) >> ((index & 3u)*8)) & 255u;
 }
+uint neighborByte(uint3 xyz,uint i,uint f,uint before) {
+    uint axis=f/2;
+    uint stride=axis==0?1:axis==1?1024:32;
+    bool plus=(f&1)!=0;
+    if(xyz[axis]!=(plus?31:0)) return sampleByte(plus?i+stride:i-stride);
+    if((neighbors&(1u<<f))==0) return before;
+    uint j=axis==0?xyz.z+32*xyz.y:axis==1?xyz.x+32*xyz.z:xyz.x+32*xyz.y;
+    return sampleByte(5*32768+1024*f+j);
+}
 // Accumulate byte offsets without losing small changes to a large base.
 // The transient residual follows the packed density plane.
 uint accumulateOffset(uint i,uint before,float amount) {
@@ -27,10 +36,21 @@ uint brush(uint i) {
         d2=max(0,d2+h*h*axialWarp);
         if(maskSize.x!=0) alpha=abs(h)>depth ? 0 : alphaAt(delta);
     }
-    [branch] if(tool==12) {
+    [branch] if(tool==12 || tool==13) {
         float t2=saturate((1-d2*invRadiusSq)/max(1-hardness*hardness,1e-6));
         float radial=falloff==3 ? t2*t2*t2 : pow(t2,clamp(falloff,.01,16.));
-        return accumulateOffset(i,before,polarity*127*strength*radial*alpha);
+        float rate=127;
+        [branch] if(tool==13 && radial*alpha>0) {
+            // Upwind normal motion. Uniform solid and air cannot build up
+            // hidden density offsets ahead of a moving surface.
+            float3 slope=0;
+            [unroll] for(uint f=0;f<6;f++) {
+                float step=polarity*(float(neighborByte(xyz,i,f,before))-float(before));
+                slope[f/2]=max(slope[f/2],step);
+            }
+            rate=2*length(slope);
+        }
+        return accumulateOffset(i,before,polarity*rate*strength*radial*alpha);
     }
     float3 a=abs(delta);
     float t=(square!=0?max(a.x,max(a.y,a.z)):sqrt(d2))/radius;
@@ -45,18 +65,7 @@ uint brush(uint i) {
     float result=float(before);
     if(tool==2) {
         uint sum=2*before;
-        [unroll] for(int f=0;f<6;f++) {
-            uint axis=f/2;
-            uint stride=axis==0?1:axis==1?1024:32;
-            bool plus=(f&1)!=0;
-            if(xyz[axis]!=(plus?31:0))
-                sum+=sampleByte(plus?i+stride:i-stride);
-            else if((neighbors&(1u<<f))!=0) {
-                uint j=axis==0?xyz.z+32*xyz.y:axis==1?xyz.x+32*xyz.z:xyz.x+32*xyz.y;
-                sum+=sampleByte(5*32768+1024*f+j);
-            }
-            else sum+=before;
-        }
+        [unroll] for(uint f=0;f<6;f++) sum+=neighborByte(xyz,i,f,before);
         return accumulateOffset(i,before,polarity*(float(sum)*.125-float(before))*w);
     } else if(tool==3) {
         result+=polarity*(floor(clamp(127.5-(pos.y-reference)/(2*pitch)*127.,0.,255.))-float(before));

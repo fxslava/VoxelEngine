@@ -334,7 +334,8 @@ def run(case,manual=False,*,reference=slot,configure=None):
         cfg.update(GEO_VEGETATION=1,GEO_VEG_VIEW=int(parts[1]),GEO_VEG_NEAR=0,GEO_VEG_FAR=1,GEO_VEG_LOD=0)
         camera=[-105,74,6,.88,55]
     if name in ('dense','sparse','mixed','rocky','forest','cave','entrance','author','production'):
-        scene=reference/'demos/Understory.scene'
+        scene=(reference/'reports/seed/Meadow.scene' if name=='production' and configure
+               else reference/'demos/Understory.scene')
         camera=POSES.get(dict(cave='lower',entrance='stacked',rocky='solid').get(name,'meadow'))
         if name=='author': scene=slot/'reports/layers-save/Meadow.scene'
         cfg.update(GEO_VEGETATION=1)
@@ -420,7 +421,7 @@ def run(case,manual=False,*,reference=slot,configure=None):
             cfg['DISTRIBUTIONS']=slot/'clusters-stats'
         actions=[a for a in actions if a['op']!='capture']
     if configure:
-        camera,frames,actions=configure(case,manual,out,cfg,camera,frames,actions)
+        scene,camera,frames,actions=configure(case,manual,out,cfg,camera,frames,actions,scene,args)
     if actions:
         write(out/'actions.json',actions)
         args+=['--terrain-script',out/'actions.json']

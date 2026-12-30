@@ -13,6 +13,10 @@
 #include "dxcompute/workerTimestamps.h"
 #include "core/graphicsOptions.h"
 #include <wrl/client.h>
+#ifdef ISOLITH_BUILT_BRUSH
+#include "terrainHeight.inc"
+#include "terrainBrush.inc"
+#endif
 #else
 #include "compute/cudaManager.h"
 #endif
@@ -167,6 +171,12 @@ struct Worker {
         return true;
     }
     bool compile(bool height) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+        pso.pRootSignature=root.Get();
+#ifdef ISOLITH_BUILT_BRUSH
+        if(height) pso.CS={terrainHeightBytecode,sizeof(terrainHeightBytecode)};
+        else pso.CS={terrainBrushBytecode,sizeof(terrainBrushBytecode)};
+#else
         vgtrace::Scope compiler("Brush HLSL compile",height);
         wchar_t exe[32768];
         auto len=GetModuleFileNameW(nullptr,exe,32768);
@@ -180,10 +190,9 @@ struct Worker {
             return false;
         }
         compiler.finish();
-        vgtrace::Scope pipeline("Brush pipeline creation");
-        D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
-        pso.pRootSignature=root.Get();
         pso.CS={blob->GetBufferPointer(),blob->GetBufferSize()};
+#endif
+        vgtrace::Scope pipeline("Brush pipeline creation");
         return SUCCEEDED(device->CreateComputePipelineState(&pso,IID_PPV_ARGS(&program[height])));
     }
     bool run(const TerrainKernelInput* cmds,unsigned count,Parameters p,unsigned bytesIn,unsigned bytesOut) {
@@ -423,6 +432,11 @@ TerrainDispatch makeTerrainDispatch(void* device, bool integratedProfile) {
                                           1,TerrainDabBatch::maxBricks);
     const auto heightLimit=core::graphicsOption("ISOLITH_HEIGHT_BATCH",limit,1,TerrainDabBatch::maxBricks);
     worker->batchLimit=(std::max)(limit,heightLimit);
+#ifdef ISOLITH_BUILT_BRUSH
+    // At editor initialization, before a preview can depend on this queue.
+    // This does not dispatch a dummy stroke or change the measurement start.
+    if(!worker->init() || !worker->compile(false)) worker->failed=true;
+#endif
     if(worker->batchLimit>1) return TerrainDabBatch{limit,[worker](const TerrainKernelInput* cmds,unsigned count) {
         return worker->execute(cmds,count);
     },heightLimit};

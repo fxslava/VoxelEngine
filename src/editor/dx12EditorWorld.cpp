@@ -14,6 +14,9 @@ namespace editor {
     bool Dx12EditorWorld::initialize(rhi::graphicsDevice& device, const entt::registry& scene) {
         sampling = dxcompute::makeSamplerQueue();
         try {
+            // Create this world's queue outside interactive graphics submission.
+            // Each captured revision still has its own allocator and scratch.
+            dxcompute::submissionQueue(*sampling,device.getNativeDevice());
             Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
             DX_CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
             DX_CHECK(factory->EnumAdapterByLuid(device.getNativeDevice()->GetAdapterLuid(),

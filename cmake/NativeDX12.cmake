@@ -49,6 +49,31 @@ add_library(voxel_dx12_density STATIC
     src/compute/svo/voxelLayerFile.cpp
     src/compute/streaming/packetContainer.cpp)
 engine_target_defaults(voxel_dx12_density)
+# The very first drag synchronously consumes its brush preview. Compile the
+# exact SM5.1 kernels at build time so FXC is never on that input path.
+# Keep runtime compilation for developer environments without SDK tools.
+find_program(ISOLITH_FXC NAMES fxc.exe fxc)
+if(ISOLITH_FXC)
+    set(_brush_dir "${CMAKE_CURRENT_BINARY_DIR}/brush")
+    file(MAKE_DIRECTORY "${_brush_dir}")
+    foreach(_kernel IN ITEMS voxel height)
+        if(_kernel STREQUAL "voxel")
+            set(_brush_source terrainBrush)
+        else()
+            set(_brush_source terrainHeight)
+        endif()
+        set(_header "${_brush_dir}/${_brush_source}.inc")
+        set(_shader "${CMAKE_SOURCE_DIR}/src/shaders/${_brush_source}.hlsl")
+        add_custom_command(OUTPUT "${_header}"
+            COMMAND "${ISOLITH_FXC}" /nologo /Ges /T cs_5_1 /E terrain_${_kernel}_brush
+                    /Vn ${_brush_source}Bytecode /Fh "${_header}" "${_shader}"
+            DEPENDS "${_shader}" "${CMAKE_SOURCE_DIR}/src/shaders/terrainProjection.hlsli"
+            VERBATIM)
+        target_sources(voxel_dx12_density PRIVATE "${_header}")
+    endforeach()
+    target_include_directories(voxel_dx12_density PRIVATE "${_brush_dir}")
+    target_compile_definitions(voxel_dx12_density PRIVATE ISOLITH_BUILT_BRUSH)
+endif()
 target_link_libraries(voxel_dx12_density PUBLIC voxel_dx12_shared nlohmann_json::nlohmann_json PRIVATE d3d12 d3dcompiler)
 
 add_library(voxel_dx12_scene STATIC ${SOURCE_ASSETS}

@@ -29,3 +29,11 @@ A five-bit-per-channel histogram keeps unrounded weighted sums. Farthest-point i
 Eight is the default. Choose sixteen for a diverse plant or flower mixture. These values isolate palette quantization and exclude material filtering, lighting and overlap.
 
 Use the [existing offline batch](w152-footprints.md#offline-batch-and-verification) with a new private output library. Run `python -B tests/w153_baker.py <source-library> <output-library> --study` for JSON measurements, payload checks, mip integrals and palette errors. The study switch also accepts archived v2 output for color comparisons. The standalone C++17 test `tests/w153_vista.cpp` covers the disk integral, exposed ground, recessed leaves, opposing normals, sparse colors and cooperative cancellation. Compile with assertions enabled.
+
+## Outdoor rows and caves
+
+Under **Terrain Layers → Placement and tint**, select **Original exterior only** on each outdoor voxel distribution. The optional scene field is `exterior`. Older scenes and new rows default to unrestricted voxel placement. Leave this clear on deliberate wall, roof and cave plantings. Direct masks already define their own three-dimensional support.
+
+When enabled, the original VVM1 channel-zero density supplies the procedural base within one metre above or below the bilinearly interpolated original height. Only supported columns contribute height. Unsupported taps contribute zero density. Unavailable or invalid reference data leaves the base empty. A painted override still contributes its explicit density at independent underground anchors. The signed slope and elevation limits always apply.
+
+The immutable attachment is sampled once for each newly generated root and retained in the unused fourth component of its voxel normal. Blades, LOD meshes and cards share the result. Changing the reference store invalidates those roots. Local brush edits continue to update admissions independently. This inexpensive gate cannot distinguish two surfaces inside the same two-metre band. It performs no vertical sky or cave exposure query.

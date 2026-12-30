@@ -237,6 +237,19 @@ namespace geometry::detail {
             }
         }
         r.components=seeds.size();
+        if (r.nonManifoldEdges) {
+            // The orientation graph only pairs the first two faces of an
+            // invalid edge. Count all incident faces in diagnostics.
+            Fans connected(seeds.size());
+            for (uint32_t c=0; c<m.indices.size(); ++c) {
+                auto a=m.indices[c], b=m.indices[next(c)];
+                auto key=(uint64_t(std::min(a,b))<<32) | std::max(a,b);
+                const auto& edge=edges.at(key);
+                if (edge.uses>2) connected.join(component[c/3],component[edge.first/3]);
+            }
+            r.components=0;
+            for (uint32_t i=0; i<seeds.size(); ++i) r.components+=connected.root(i)==i;
+        }
         require(!r.degenerateTriangles,"Zero-area triangle. Fix collapsed edges in the source mesh.");
         if (!options.solid) return;
         require(!r.duplicateTriangles,"Duplicate triangle. Remove repeated faces.");

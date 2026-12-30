@@ -75,8 +75,12 @@ namespace {
         size_t next=0;
         for (auto& g:m.groups) {
             require(g.firstTriangle>=next && g.firstTriangle<m.indices.size()/3,"Invalid group range.");
-            for (auto* label:{&g.object,&g.group})
+            for (auto* label:{&g.object,&g.group}) {
                 require(label->find_first_of("\r\n#\0",0,4)==std::string::npos,"Invalid object or group name.");
+                // Reject invalid UTF-8 before registration. A scene containing
+                // such a label could not be saved with the JSON serializer.
+                (void)json(*label).dump();
+            }
             next=size_t(g.firstTriangle)+1;
         }
     }
@@ -239,7 +243,10 @@ namespace {
         row.imbue(std::locale::classic());
         size_t lineNumber=0;
         try {
-            while (std::getline(input,line)) {
+            std::vector<char> buffer(1024*1024+2);
+            while (input.getline(buffer.data(),std::streamsize(buffer.size()))) {
+                const auto length=input.gcount()-(input.eof() ? 0 : 1);
+                line.assign(buffer.data(),size_t(length));
                 ++lineNumber;
                 require(line.size()<=1024*1024 && line.find('\0')==line.npos,"Malformed or oversized line.");
                 if (lineNumber==1 && line.compare(0,3,"\xef\xbb\xbf")==0) line.erase(0,3);
@@ -296,7 +303,7 @@ namespace {
                     throw std::runtime_error("Unsupported OBJ statement '"+command.substr(0,40)+"'.");
                 }
             }
-            require(input.eof(),"OBJ read error.");
+            require(input.eof(),"OBJ read error or line exceeds 1 MiB.");
         } catch (const std::exception& e) {
             throw std::runtime_error("OBJ line "+std::to_string(lineNumber)+". "+e.what());
         }

@@ -69,6 +69,23 @@ int main(int argc,char** argv) try {
     legacyStack.erase("distributions");
     check(m::io::readStack(legacyStack,{})==stack);
     stack.distributions.push_back({m::newId(),"Forest",0,103,0,.4f,true,false,"technical://cube"});
+    auto previous=m::io::encode(stack);
+    for(const char* key:{"vegetationColor","scale","yaw","slope","elevation","inheritance"})
+        previous["distributions"][0].erase(key);
+    check(m::io::readStack(previous,{})==stack);
+    auto& forest=stack.distributions.front();
+    forest.uri="dist://wild";
+    forest.vegetationColor=999;
+    forest.scaleMin=.3f; forest.scaleMax=1.5f;
+    forest.yawMin=-170; forest.yawMax=90;
+    forest.slopeMin=5; forest.slopeMax=45;
+    forest.elevationMin=-12; forest.elevationMax=230;
+    forest.inheritance=.7f;
+    auto malformed=m::io::encode(stack);
+    malformed["distributions"][0]["slope"]={0,91};
+    reject([&]{m::io::readStack(malformed,{});});
+    malformed["distributions"][0]["slope"]={8};
+    reject([&]{m::io::readStack(malformed,{});});
     stack.assets.push_back(granite);
     stack.layers[0].asset=stack.layers[1].asset=granite.id;
     stack.layers.push_back({m::newId(),"Reuse",granite.id,101,2,.75f,true,true});

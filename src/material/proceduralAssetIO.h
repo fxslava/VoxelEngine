@@ -124,7 +124,15 @@ inline Json encode(const Stack& stack) {
                 data["reach"]=row.reach;
                 data["falloff"]=row.falloff;
             }
-            else if(distributions) data["uri"]=row.uri;
+            else if(distributions) {
+                data["uri"]=row.uri;
+                data["vegetationColor"]=core::uuidToString(row.vegetationColor);
+                data["scale"]={row.scaleMin,row.scaleMax};
+                data["yaw"]={row.yawMin,row.yawMax};
+                data["slope"]={row.slopeMin,row.slopeMax};
+                data["elevation"]={row.elevationMin,row.elevationMax};
+                data["inheritance"]=row.inheritance;
+            }
             else data["asset"]=core::uuidToString(row.asset);
             array.push_back(std::move(data));
         }
@@ -169,6 +177,23 @@ inline Stack readStack(const Json& source,const fs::path& scene) {
         item.locked=row.value("locked",false);
         item.calibration.gain=row.value("gain",item.calibration.gain);
         item.calibration.bias=row.value("bias",item.calibration.bias);
+        if(distribution) {
+            // Previous v2 documents had only URI, mask, weight and inversion.
+            if(row.contains("vegetationColor")) item.vegetationColor=identity(row.at("vegetationColor"),true);
+            auto range=[&](const char* name,float& lo,float& hi) {
+                if(!row.contains(name)) return;
+                const auto& values=row.at(name);
+                if(!values.is_array() || values.size()!=2)
+                    throw std::invalid_argument("Invalid distribution range");
+                lo=values.at(0).get<float>();
+                hi=values.at(1).get<float>();
+            };
+            range("scale",item.scaleMin,item.scaleMax);
+            range("yaw",item.yawMin,item.yawMax);
+            range("slope",item.slopeMin,item.slopeMax);
+            range("elevation",item.elevationMin,item.elevationMax);
+            item.inheritance=row.value("inheritance",item.inheritance);
+        }
         if(color) {
             item.mask=identity(row.at("mask"),true);
             item.material=identity(row.at("material"),true);

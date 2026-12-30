@@ -105,9 +105,10 @@ struct Assignment {
     Id vegetationColor=0;
     float scaleMin=1,scaleMax=1,yawMin=0,yawMax=0;
     float slopeMin=0,slopeMax=90,elevationMin=-100000,elevationMax=100000,inheritance=1;
+    float surfaceAlignment=-1; // -1 follows the asset, otherwise 0 is upright and 1 follows the normal.
     auto values() const { return std::tie(id,name,asset,field,channel,weight,enabled,invert,uri,
         locked,calibration,mask,material,blend,chroma,luminance,reach,falloff,exclude,
-        vegetationColor,scaleMin,scaleMax,yawMin,yawMax,slopeMin,slopeMax,elevationMin,elevationMax,inheritance); }
+        vegetationColor,scaleMin,scaleMax,yawMin,yawMax,slopeMin,slopeMax,elevationMin,elevationMax,inheritance,surfaceAlignment); }
 };
 struct Stack {
     std::vector<Asset> assets;
@@ -117,7 +118,8 @@ struct Stack {
     std::vector<Assignment> colors;
     Calibration baseCalibration;
     bool normalize=true;
-    auto values() const { return std::tie(assets,layers,fallback,distributions,colors,baseCalibration,normalize); }
+    bool voxelPlacement=false; // Existing scenes use Mountain's outdoor sampling.
+    auto values() const { return std::tie(assets,layers,fallback,distributions,colors,baseCalibration,normalize,voxelPlacement); }
 };
 inline bool operator==(const Asset& a,const Asset& b) {return a.values()==b.values();}
 inline bool operator!=(const Asset& a,const Asset& b) {return !(a==b);}
@@ -186,7 +188,8 @@ inline bool valid(const Stack& stack) {
     for(const auto& row:stack.distributions)
         if(!validRow(row) || row.asset || !(row.scaleMin>0 && row.scaleMin<=row.scaleMax && row.scaleMax<=100 &&
             row.yawMin>=-360 && row.yawMin<=row.yawMax && row.yawMax<=360 &&
-            row.slopeMin>=0 && row.slopeMin<=row.slopeMax && row.slopeMax<=90 &&
+            row.slopeMin>=0 && row.slopeMin<=row.slopeMax && row.slopeMax<=180 &&
+            (row.surfaceAlignment==-1 || (row.surfaceAlignment>=0 && row.surfaceAlignment<=1)) &&
             row.elevationMin>=-100000 && row.elevationMin<=row.elevationMax && row.elevationMax<=100000 &&
             row.inheritance>=0 && row.inheritance<=1) || row.uri.size()>4096 || row.uri.find('\0')!=std::string::npos) return false;
     return true;

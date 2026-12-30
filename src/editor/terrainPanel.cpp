@@ -1277,7 +1277,7 @@ void TerrainPanel::toolbar(EditorCamera& camera,ViewportPanel& v,EditorShortcuts
     ImGui::SameLine();
     paintIcon(PaintTool::Colorize,4,SectionReplay::ColorBrush,"Paint or erase color and coverage in Lit.");
     ImGui::SameLine();
-    paintIcon(PaintTool::Density,5,SectionReplay::DensityBrush,"Paint or erase distribution density. Use Full lighting to view vegetation.");
+    paintIcon(PaintTool::Density,5,SectionReplay::DensityBrush,"Paint or erase distribution density in the selected layer.");
     ImGui::SameLine();
     paintIcon(PaintTool::VegetationColor,6,SectionReplay::VegetationColorBrush,"Paint or erase vegetation tint without changing density.");
     group("Inspect");

@@ -70,7 +70,8 @@ int main(int argc,char** argv) try {
     check(m::io::readStack(legacyStack,{})==stack);
     stack.distributions.push_back({m::newId(),"Forest",0,103,0,.4f,true,false,"technical://cube"});
     auto previous=m::io::encode(stack);
-    for(const char* key:{"vegetationColor","scale","yaw","slope","elevation","inheritance"})
+    previous.erase("voxelPlacement");
+    for(const char* key:{"vegetationColor","scale","yaw","slope","elevation","inheritance","surfaceAlignment"})
         previous["distributions"][0].erase(key);
     check(m::io::readStack(previous,{})==stack);
     auto& forest=stack.distributions.front();
@@ -78,11 +79,18 @@ int main(int argc,char** argv) try {
     forest.vegetationColor=999;
     forest.scaleMin=.3f; forest.scaleMax=1.5f;
     forest.yawMin=-170; forest.yawMax=90;
-    forest.slopeMin=5; forest.slopeMax=45;
+    stack.voxelPlacement=true;
+    forest.surfaceAlignment=.75f;
+    forest.slopeMin=115; forest.slopeMax=180;
     forest.elevationMin=-12; forest.elevationMax=230;
     forest.inheritance=.7f;
     auto malformed=m::io::encode(stack);
-    malformed["distributions"][0]["slope"]={0,91};
+    malformed["distributions"][0]["surfaceAlignment"]=-.5;
+    reject([&]{m::io::readStack(malformed,{});});
+    malformed["distributions"][0]["surfaceAlignment"]=1.01;
+    reject([&]{m::io::readStack(malformed,{});});
+    malformed["distributions"][0]["surfaceAlignment"]=1;
+    malformed["distributions"][0]["slope"]={0,181};
     reject([&]{m::io::readStack(malformed,{});});
     malformed["distributions"][0]["slope"]={8};
     reject([&]{m::io::readStack(malformed,{});});

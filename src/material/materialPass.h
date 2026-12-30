@@ -660,6 +660,9 @@ class MaterialPass {
         memcpy(dst,fieldSource.words.data(),fieldSource.words.size()*4);
         if(!tail.empty()) memcpy(dst+fieldSource.words.size(),tail.data(),tail.size()*4);
         f.fields.unmap();
+        if(!f.fieldRevision && std::getenv("ISOLITH_GEO_AUDIT"))
+            LOG_INFO("[LayerUpload] fields={} stack={} buffer={} bytes",fieldSource.words.size()*4,
+                     tail.size()*4,f.fields.getSize());
         f.fieldRevision=fieldSource.generation;
         f.row.traffic+=bytes;
     }

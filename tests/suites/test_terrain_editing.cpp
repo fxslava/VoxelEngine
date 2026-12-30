@@ -1,5 +1,7 @@
 #include "core/fields.h"
 #include "material/proceduralAssets.h"
+#include "material/terrainColor.h"
+#include "material/stackUpload.h"
 #include <gtest/gtest.h>
 
 namespace {
@@ -77,6 +79,44 @@ TEST_F(Editing, SoftColorDoesNotDarkenOrPaintSingleSlice) {
     brush.op=Op::Erase;
     stamp(a);
     EXPECT_EQ(db.sample(a,p),Value{});
+}
+TEST_F(Editing, CalibrationPreservesIntervalsAndRejectsSparseCoverage) {
+    auto source=pm::preset(0);
+    pm::Moments target;
+    target.add({.4f,.42f,.5f},12);
+    EXPECT_EQ(pm::match(source,target,true),pm::Calibration{});
+    target.add({.08f,.1f,.14f},48);
+    auto transform=pm::match(source,target,true);
+    auto result=pm::calibrated(source,transform);
+    EXPECT_NE(source.palette,result.palette);
+    EXPECT_EQ(source,pm::preset(0));
+    for(int k=0;k<4;k++) for(size_t j=0;j<source.palette[k].size();j++)
+        EXPECT_EQ(source.palette[k][j].probability,result.palette[k][j].probability);
+    for(float gain:pm::match(source,target,false).gain) EXPECT_EQ(gain,1.f);
+}
+TEST_F(Editing, ColorEditInvalidatesOnlyBoundFootprint) {
+    auto& lib=library();
+    lib=Library{};
+    d.role=Role::Colormap; d.format=Format::RGBA8; d.name="wash";
+    auto field=lib.create(d);
+    auto s=pm::migrate();
+    s.colors.push_back({45,"Color",0,field});
+    pm::replaceDocument(s);
+    uint64_t cursor=0;
+    wave6::StackUpload upload;
+    std::vector<WorldBounds> boxes;
+    auto dirty=[&](Point lo,Point hi){boxes.push_back({lo,hi});};
+    ASSERT_TRUE(upload.sync({},true,lib.changes(cursor),dirty));
+    ASSERT_NE(upload.words[3],0u);
+    boxes.clear();
+    Page page{};
+    page[3]={.3f,.6f,.2f,1};
+    ASSERT_TRUE(lib.apply(field,{{{1,2,3},page}}));
+    ASSERT_TRUE(upload.sync({},true,lib.changes(cursor),dirty));
+    ASSERT_EQ(boxes.size(),1u);
+    EXPECT_TRUE(boxes[0].contains({1.5f,2.5f,3.5f}));
+    EXPECT_FALSE(boxes[0].contains({0,0,0}));
+    lib=Library{};
 }
 TEST_F(Editing, LocalOverridesRoundTrip) {
     auto stack=pm::migrate({44,0,0,0});

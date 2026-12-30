@@ -2,6 +2,14 @@
 #include "w6Address.hlsli"
 #define W6_TABLE RawBuffers[w6Table]
 #include "w6Slots.hlsli"
+#ifdef GEO_AUTHORED
+#define Fields RawBuffers[chunkId]
+#define GEO_DETAIL_ONLY
+#include "geoFieldWeights.hlsli"
+#include "geoAsset.hlsli"
+#else
+#include "geoTuning.hlsli"
+#endif
 
 // Reuse heights, never evaluate geology here. The whole 4^3 page and
 // the addresses of its 26 potential neighbors fit in 364 bytes of LDS.
@@ -42,7 +50,7 @@ float axialGradient(int lane,int stride,int coord,int face,float h,
     if(geoQuality && min(a,b)>=0.) {
         float forward=a-h,backward=b-h;
         [unroll] for(int stepSize=2;stepSize<=4;stepSize*=2) {
-            if(pitch*stepSize<=geoAO.z) {
+            if(pitch*stepSize<=(geoAO.z*GEO_FACTOR(shade.z))) {
                 float plus=axialHeight(lane,stride,coord,stepSize,up);
                 float minus=axialHeight(lane,stride,coord,-stepSize,down);
                 forward=max(forward,lerp(forward,(plus-h)/stepSize,step(0,plus)));
@@ -50,7 +58,7 @@ float axialGradient(int lane,int stride,int coord,int face,float h,
             }
         }
         float slope=max(0.,.5*(forward+backward)*scale);
-        occ+=slope*rsqrt(1.+slope*slope)*saturate(geoAO.z/pitch);
+        occ+=slope*rsqrt(1.+slope*slope)*saturate((geoAO.z*GEO_FACTOR(shade.z))/pitch);
     }
     return diff*scale;
 }
@@ -72,6 +80,9 @@ void Detail(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     GroupMemoryBarrierWithGroupSync();
     int3 local=int3(lane&3,(lane>>2)&3,lane>>4);
     float pitch=w6Grid.w*float(1u<<lod);
+#ifdef GEO_AUTHORED
+    geoBlend(w6Grid.xyz+float3(k.xyz*4+local)*pitch);
+#endif
     float scale=32./(pitch*geoBump.w);
     float occ=0;
     float3 grad;
@@ -85,7 +96,7 @@ void Detail(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
         float2 horizon=float2(a-h,b-h);
         float invLen=.70710678;
         [unroll] for(int stepSize=2;stepSize<=4;stepSize*=2) {
-            if(pitch*stepSize<=geoAO.z*invLen) {
+            if(pitch*stepSize<=(geoAO.z*GEO_FACTOR(shade.z))*invLen) {
                 // One page away, each tap retains this thread's local index.
                 float2 sampleH;
                 if(stepSize==4) sampleH=float2(pageHeight(d,lane,-1.),pageHeight(-d,lane,-1.));
@@ -95,9 +106,10 @@ void Detail(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
         }
         // Opposite signed horizons cancel the slope of a planar ramp.
         float slope=max(0.,.5*(horizon.x+horizon.y)*scale*invLen);
-        occ+=slope*rsqrt(1.+slope*slope)*saturate(geoAO.z*invLen/pitch);
+        occ+=slope*rsqrt(1.+slope*slope)*saturate((geoAO.z*GEO_FACTOR(shade.z))*invLen/pitch);
     }
-    float visibility=exp(-.23*occ*(8./count));
+    grad*=GEO_FACTOR(shade.x);
+    float visibility=exp(-.23*occ*GEO_FACTOR(shade.y)*(8./count));
     uint3 encoded=uint3(round(clamp(grad*.25,-1.,1.)*127.+128.));
     RWRawBuffers[materialId].Store(index*16+4,encoded.x|(encoded.y<<8)|(encoded.z<<16)|(uint(visibility*255+.5)<<24));
 }

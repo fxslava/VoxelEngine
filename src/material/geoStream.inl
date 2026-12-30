@@ -129,7 +129,7 @@ void executeStream(List* cmd,Ring& target,U listUav,bool reset) {
     {
         rhi::GraphicsDetail time(cmd,"Material decode");
         bindArgs(stream.jobRead.index,target.fieldView.index,poolWrite.index,heightWrite.index);
-        cmd->SetPipelineState(bake);
+        cmd->SetPipelineState(fieldSource.stack.active()?authoredBake:bake);
         stamp(0);
         invoke(0);
         stamp(1);
@@ -153,9 +153,9 @@ void executeStream(List* cmd,Ring& target,U listUav,bool reset) {
         run(stream.detailArgs,1);
         barrier(cmd,stream.args.getNative(),write,indirect);
         barrier(cmd,stream.repairs.getNative(),write,csRead);
-        cmd->SetPipelineState(detail);
+        cmd->SetPipelineState(fieldSource.stack.active()?authoredDetail:detail);
         for(U offset=0,i=0;offset<atlas.decoded.capacity();offset+=65535,++i) {
-            bindArgs(stream.repairRead.index,0,poolWrite.index,offset);
+            bindArgs(stream.repairRead.index,target.fieldView.index,poolWrite.index,offset);
             invoke(16*i);
         }
         stamp(3);

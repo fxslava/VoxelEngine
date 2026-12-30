@@ -3,6 +3,7 @@
 // Bed-Cracks / Math volume adaptation. A study unit spans 128 world metres.
 // The caller supplies geoWeights at arbitrary world anchors and geoPalette.
 // The fused result is independent of brick, LOD, view and dispatch order.
+#include "geoTuning.hlsli"
 struct GeoSample {
     float3 albedo;
     float height; // 0.5 is zero relief. One normalized unit spans 32 metres.
@@ -110,6 +111,10 @@ static const float4 geoWaves[20]={
     float4(-0.9659912394,-0.2585747964,23.21443611,0.01441151881)
 };
 float geoWavesAt(float3 q,uint octaves) {
+#ifdef GEO_AUTHORED
+    q/=geoTuning.detail.y;
+    float amplitude=1.;
+#endif
     float h=0.,norm=0.;
 #if (!defined(GEO_UNPRUNED) || defined(GEO_MATCH_LOOPS)) && !defined(GEO_LOOP_WAVES)
     [unroll(20)]
@@ -118,6 +123,10 @@ float geoWavesAt(float3 q,uint octaves) {
 #endif
     for(uint j=0;j<octaves;++j) {
         float4 w=geoWaves[j];
+#ifdef GEO_AUTHORED
+        w.w*=amplitude;
+        amplitude*=.85+.15*geoTuning.detail.z;
+#endif
         float3 axis=float3(w.x,.45*w.x-.38*w.y,w.y);
         float s,c;
         sincos(dot(axis,q)*w.z,s,c);
@@ -178,9 +187,9 @@ void geoBlocks(inout GeoPair pair,float3 q,uint seed,bool slab) {
         int3 offset=side*corner;
         GeoSite c;
         c.key=geoOffsetKey(origin,offset,seed);
-        c.d=(float3(offset)-local+(geoRandom(c.key)-.5)*(slab?.42:.24))*stride;
+        c.d=(float3(offset)-local+(geoRandom(c.key)-.5)*(slab?.42:.24)*GEO_FACTOR(morph.y))*stride;
         c.score=dot(c.d,c.d)+dot(float3(corner),penalty);
-        if(slab) c.score-=6.*pow(geoUnit(geoAvalanche(c.key^0x79aaf893u)),23./15.625);
+        if(slab) c.score-=6.*GEO_FACTOR(morph.x)*pow(geoUnit(geoAvalanche(c.key^0x79aaf893u)),23./15.625);
         geoConsider(pair,c);
     }
 }
@@ -189,7 +198,7 @@ float geoBlockHeight(GeoSite c,float3 warp,uint octaves) {
     float3 slope=geoRandom(geoAvalanche(c.key^0xe2c43aebu))*2.-1.;
     float elevation=(geoUnit(geoAvalanche(c.key^0x34cf751du))-.5)*.024;
     float3 q=local*18.+geoRandom(geoAvalanche(c.key^0xb2ee967fu))*50.;
-    return dot(local,slope)*.34+elevation+.12*geoWavesAt(q,octaves);
+    return dot(local,slope)*.34*GEO_FACTOR(morph.w)+elevation+.12*geoWavesAt(q,octaves);
 }
 struct GeoObject {
     float h;
@@ -208,18 +217,30 @@ struct GeoControls {
 };
 GeoControls geoControls(float4 w,float4 params) {
     GeoControls c;
+#ifdef GEO_AUTHORED
+    float granite=min(w.x,geoTuning.granite);
+    params.z*=geoTuning.deposits.y;
+    params.w*=geoTuning.deposits.w;
+#else
     float granite=geoGranite()?w.x:0.;
+#endif
     float sandstone=w.x-granite;
+#ifdef GEO_AUTHORED
+    c.sand=saturate(w.z*geoTuning.gravel.w);
+    c.rounding=saturate((c.sand+w.w)*geoTuning.gravel.z);
+    c.loose=saturate(w.y*geoTuning.deposits.z+c.sand+w.w);
+#else
     c.sand=w.z;
     c.rounding=w.z+w.w;
     c.loose=w.y+c.rounding;
+#endif
     c.deposit=saturate(sandstone+c.loose);
     c.warp=clamp(params.y,0.,1.5);
     c.bedding=sandstone*max(0.,params.z);
     c.foliation=granite*max(0.,params.z);
     c.infill=max(0.,params.w);
     float contact=4.*w.y*saturate(1.-c.loose);
-    c.fractureDepth=1.+2.*granite+contact;
+    c.fractureDepth=(1.+2.*granite+contact)*GEO_FACTOR(deposits.x);
     c.fractureChance=lerp(.76,1.,contact);
     c.overlap=1.55*(1.32-1.)*(1.-.5*contact);
     return c;
@@ -251,7 +272,7 @@ float geoFissure(GeoPair p,float3 q,uint seed,float chance) {
         guard*smoothstep(0.,.14,p.third-p.b.score);
 }
 GeoObject geoLayer(float3 world,uint seed,uint octaves,GeoControls controls) {
-    float3 p=world*(10./128.);
+    float3 p=world*(10./128.)/GEO_FACTOR(morph.z);
     float3 warp=(float3(geoNoise(p*1.2,seed+7),geoNoise(p*1.2,seed+19),
                         geoNoise(p*1.2,seed+47))-.5)*(.39*controls.warp);
     float3 q=p+warp;
@@ -262,7 +283,7 @@ GeoObject geoLayer(float3 world,uint seed,uint octaves,GeoControls controls) {
     GeoObject rock;
     rock.h=geoBlockHeight(pair.a,warp,octaves);
     rock.key=pair.a.key;
-    rock.anchor=world+(pair.a.d+warp)*(128./10.);
+    rock.anchor=world+(pair.a.d+warp)*(128./10.)*GEO_FACTOR(morph.z);
     rock.component=0;
     float gap=pair.b.score-pair.a.score;
     float overlap=saturate(1.-gap/controls.overlap);
@@ -392,7 +413,7 @@ GeoObject geoStone(float3 p,uint stream,uint band,float rate,float rounded,float
     float3 shape=geoRandom(geoAvalanche(site.key+16));
     float chip=(.16+.34*shape.x)*facet+.25*dot(shape-.5,r)*max(0.,1.-rho);
     float radius=.31+.29*shape.y;
-    float stretch=1.03+.35*shape.z;
+    float stretch=1.03+.35*shape.z*GEO_FACTOR(gravel.y);
     float3 v=r*float3(1./stretch,1.,stretch)/radius;
     float power6=pow(max(0.,total),1./3.)/(.89*.89);
     float t=1.+.095*n+.036*m-.77*power6-.23*dot(v,v);
@@ -415,13 +436,13 @@ GeoObject geoGrain(float3 p,uint stream,float rate) {
 
 GeoObject geoDeposit(float3 p,GeoObject rock,float loose,float rounding,float sand,
                      float infill,float warpAmount,uint seed) {
-    const float rate=.86*6.*18.;
-    const float grainSize=1./(rate*32.);
+    float rate=.86*6.*18./GEO_FACTOR(gravel.x);
+    float grainSize=1./(rate*32.);
     float pockets=geoNoise(p*3.3,seed+291);
     float flow=geoNoise(p*float3(9.,6.,4.),seed+315);
     float bed=-.023+.047*(pockets-.5)+.020*(flow-.5);
     float dust=.0007*(geoFineNoise(p*207.,seed+2)-.5)+.0003*(geoFineNoise(p*440.,seed+83)-.5);
-    float substrate=bed+dust/.86;
+    float substrate=bed+dust/.86*GEO_FACTOR(detail.x);
     float level=lerp(.103,-.041,loose)+.166*sand;
     level*=infill;
     // Including the containing cell gives |r| <= sqrt(3)*.715.
@@ -611,17 +632,21 @@ GeoSample geoGenerate(float3 world,float4 weights,uint seed,uint octaves,float4 
     }
     GeoSample result;
     result.cellID=winner.key;
-    result.height=saturate(.5+4.*winner.h*params.x);
+    result.height=saturate(.5+4.*winner.h*params.x*GEO_FACTOR(detail.w));
     // A cut with zero authored support must not inherit a distant ridge.
     // Where support exists the entire cell still uses one anchor decision.
+#ifdef GEO_AUTHORED
+    result.albedo=geoAssetPalette(winner.anchor,winner.component,winner.key,result.paletteID);
+#else
     float4 localWeights=0.;
     [branch] if(any(w>0.)) localWeights=geoWeights(winner.anchor);
     result.albedo=geoPalette(localWeights,winner.component,winner.key,result.paletteID);
+#endif
     if(winner.component==0) {
         float weather=geoNoise(p*4.8,seed+821);
         float bleach=geoFineNoise(p*21.6,seed+157);
         float fleck=geoFineNoise(p*95.7,seed+199);
-        pigment+=.36*(weather-.5)+.22*(bleach-.5)+.17*(fleck-.5);
+        pigment+=.36*(weather-.5)+.22*(bleach-.5)+.17*(fleck-.5)*GEO_FACTOR(detail.x);
         result.albedo*=clamp(pigment+bands.x,.32,1.8)*lerp(1.,float3(.75,.595,.445),saturate(weak));
         result.albedo*=1.+float3(1.,1.4,1.62)*saturate(bands.z);
         result.albedo*=1.-.84*saturate(bands.w);

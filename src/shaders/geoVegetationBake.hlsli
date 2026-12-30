@@ -5,6 +5,30 @@
 float vegMeanSquare(float2 scales) {
     return (dot(scales,scales)+scales.x*scales.y)/3.;
 }
+// The page owns every point between its first sample and the next page.
+// Only prove an absence when the entire trilinear halo is unsupported.
+bool vegAbsent(uint field,uint flags,float3 lo,float3 hi) {
+    if(!field || (flags&8u)) return false;
+    uint h=4*field;
+    float fallback=asfloat(VegInput.Load(h+32+4*(flags&3u)));
+    if((flags&4u) ? fallback<1. : fallback>0.) return false;
+    uint3 info=VegInput.Load3(h+16);
+    uint box=4*info.z;
+    if(any(hi<asfloat(VegInput.Load3(box))) || any(lo>asfloat(VegInput.Load3(box+12)))) return true;
+    float4 grid=asfloat(VegInput.Load4(h));
+    float halo=info.y?.5:0.;
+    int3 first=int3(floor((lo-grid.xyz)/grid.w-halo))>>2;
+    int3 last=int3(floor((hi-grid.xyz)/grid.w+halo))>>2;
+    if(any(first!=last)) return false;
+    uint3 k=asuint(first);
+    uint hash=(k.x*73856093u ^ k.y*19349663u ^ k.z*83492791u)&info.x;
+    [loop] for(uint i=0;i<=info.x;i++) {
+        uint4 entry=VegInput.Load4(h+48+16*((hash+i)&info.x));
+        if(!entry.w) return true;
+        if(all(entry.xyz==k)) return false;
+    }
+    return false;
+}
 void vegetationBake(uint slot,uint lane,float3 lo,float pitch) {
     uint record=0;
     if(lane<VegInput.Load(0)) {
@@ -29,10 +53,12 @@ void vegetationBake(uint slot,uint lane,float3 lo,float pitch) {
             float scale2=vegMeanSquare(asfloat(VegInput.Load2(row+72)))*vegMeanSquare(elevation.zw);
             float depth=area*scale2/(spacing*spacing);
             // Log encoding retains thin blades as well as large clusters.
-            uint optical=uint(clamp(round(log2(1.+depth*16.)*16.),0.,255.));
+            uint optical=uint(clamp(round(log2(1.+depth*16.)*8.),0.,127.));
+            if(vegAbsent(VegInput.Load(row),flags,lo,lo+4.*pitch)) optical|=128u;
             record=(mean&0xffffffu)|(optical<<24);
         }
     }
-    RWRawBuffers[vegViews.y].Store(slot*128+lane*4,record);
+    RWRawBuffers[vegViews.y].Store(slot*132+lane*4,record);
+    if(lane==0) RWRawBuffers[vegViews.y].Store(slot*132+128,VegInput.Load(4240));
 }
 #undef VegInput

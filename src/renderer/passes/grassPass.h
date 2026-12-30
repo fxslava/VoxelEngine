@@ -9,6 +9,7 @@
 #include "material/terrainMaterialView.h"
 #include <d3dcompiler.h>
 #include <filesystem>
+#include <chrono>
 
 namespace renderer {
 // Direct-queue compute and indirect raster. No readback wait: votes are
@@ -130,6 +131,7 @@ class GrassPass {
     struct Frame {
         std::vector<Buffer> meshModels;
         U meshBytes=0,densityPages=0,colorPages=0,dirtyChunks=0;
+        double fieldUpdateUs=0;
         Buffer upload,readback,pyramid,depth,corrections;
         Ptr<ID3D12DescriptorHeap> dsv;
         Stats pools;
@@ -417,12 +419,14 @@ class GrassPass {
             trace<<",draw0,draw1,draw2";
             for(U i=0;i<3;++i) trace<<",resident"<<i<<",evicted"<<i<<",denied"<<i;
             trace<<",capacity0,capacity1,capacity2,indexed,instanceBytes,offscreenColor,offscreenFallback,blending,refineMiss";
-            trace<<",mesh0,mesh1,mesh2,billboards,meshBytes,meshLayers,densityPages,colorPages,admissionChunks";
+            trace<<",mesh0,mesh1,mesh2,billboards,meshBytes,meshLayers,densityPages,colorPages,admissionChunks,fieldUpdateUs";
             trace<<'\n';
         }
     }
     void plan(const RenderContext& ctx,Frame& f,const Params& p,ColorParams colors) {
         edits.update(ctx,zones,p.eye.x,p.eye.z,p.spacing);
+        using Clock=std::chrono::steady_clock;
+        const auto start=trace.is_open()?Clock::now():Clock::time_point{};
         if(fields.update(zones,p.eye.x,p.eye.z)) {
             corrections.Reset();
             if(!fields.bytes.empty()) {
@@ -431,6 +435,7 @@ class GrassPass {
                 corrections->Unmap(0,nullptr);
             }
         }
+        const auto elapsed=trace.is_open()?std::chrono::duration<double,std::micro>(Clock::now()-start).count():0;
         f.corrections=corrections;
         colors.vegetation=fields.vegetation;
         colors.color=fields.color;
@@ -458,13 +463,14 @@ class GrassPass {
                     trace<<','<<count;
                 }
                 trace<<','<<f.meshBytes<<','<<f.meshModels.size()<<','<<f.densityPages
-                     <<','<<f.colorPages<<','<<f.dirtyChunks;
+                     <<','<<f.colorPages<<','<<f.dirtyChunks<<','<<f.fieldUpdateUs;
                 trace<<'\n';
             }
             f.readback->Unmap(0,nullptr);
         }
         f.pools=pools.stats();
         f.number=p.frame;
+        f.fieldUpdateUs=elapsed;
         f.densityPages=fields.densityPages;
         f.colorPages=fields.colorPages;
         if(trace.is_open())

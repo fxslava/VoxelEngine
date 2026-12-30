@@ -45,18 +45,25 @@ def run(name):
         ISOLITH_GRASS_TRACE=str(out/'grass.csv'))
     if demo:
         env.update(ISOLITH_DISTRIBUTIONS=str(slot/'Wave15Vegetation'/'library'),ISOLITH_MEADOW='1')
+    if 'inspect' in name: env['ISOLITH_INSPECT_ASSET']='dist://FloweringGrass'
     if 'import' in name:
         env['ISOLITH_IMPORT_MEADOW']=str(root/'Wave15Vegetation')
     cam=[-105.47,32.24,17,.22,3]
     cmd=[home/'EditorDx12.exe','--no-splash','--scene','assets/scenes/'+scene+'.scene']
-    if paint:
+    if 'inspect' in name:
+        cmd+=['--initial-camera',*cam,'--exit-after-frame',48]
+    elif paint:
         env.update(ISOLITH_TRACE_INPUT='1',ISOLITH_VEGETATION_INPUT='1',
                    ISOLITH_SECTION_INPUT_TRACE=str(out/'input.csv'))
         cmd+=['--initial-camera',*cam,'--exit-after-frame',200]
+        if name=='paint-timed': cmd+=['--save-after',197,'--save-scene',out/'Meadow.scene']
     else:
         frames=116
-        if 'import' in name: frames=45
-        if 'entrance' in name:
+        if 'reload' in name:
+            cmd[3]=str(reports/'paint-timed'/'Meadow.scene')
+        if 'reload' in name:
+            frames=85
+        elif 'entrance' in name:
             cam=[468,32,-349,.8,30]
             frames=80
         else:
@@ -87,6 +94,14 @@ def run(name):
     if r.returncode or 'Frame limit reached' not in text or '[error]' in text or '[critical]' in text:
         raise RuntimeError(f'{name} exit={r.returncode} check logs')
     if not (out/'grass.csv').stat().st_size: raise ValueError('No grass data')
+    if demo:
+        import csv
+        with (out/'grass.csv').open() as f:
+            trace=list(csv.DictReader(f))
+        if not trace or int(trace[-1]['meshLayers'])!=10: raise ValueError('Missing distribution bindings')
+    if paint:
+        from w15_paint import analyze
+        (out/'latency.json').write_text(json.dumps(analyze(out/'input.csv'),indent=2))
     receipt.update(exit=r.returncode,end=datetime.now().isoformat())
     (out/'run.json').write_text(json.dumps(receipt,indent=2))
     print('OK',name,receipt['end'],flush=True)

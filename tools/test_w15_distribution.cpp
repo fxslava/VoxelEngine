@@ -80,6 +80,55 @@ static void edits() {
     for(auto& c:zones.plan(.1f,.1f,.25f,7)) CHECK(c.dirty==16);
 }
 
+static void voxelRules() {
+    using namespace core::fields;
+    auto stack=pm::migrate();
+    Desc paint;
+    paint.name="Ceiling tint";
+    paint.role=Role::Color;
+    paint.format=Format::RGBA8;
+    const auto pigment=library().create(paint);
+    CHECK(pigment);
+    stack.voxelPlacement=true;
+    pm::Assignment blades{pm::newId(),"Wall",0,0,0,1,true,false,pm::grassUri};
+    blades.slopeMin=blades.slopeMax=90;
+    blades.surfaceAlignment=.625f;
+    blades.vegetationColor=pigment;
+    stack.distributions.push_back(blades);
+    pm::Assignment asset{pm::newId(),"Ceiling",0,0,0,1,true,false,"dist://fern"};
+    asset.slopeMin=90;
+    asset.slopeMax=180;
+    asset.elevationMin=-8;
+    asset.elevationMax=-3;
+    stack.distributions.push_back(asset);
+    pm::replaceDocument(stack);
+    grass::GrassZones zones;
+    grass::GrassFields fields;
+    CHECK(fields.update(zones,.1f,.1f,-4.f));
+    CHECK(fields.meshes.size()==1 && fields.meshes.front().address==144);
+    auto read=[&](size_t address) {
+        float value;
+        CHECK(address+sizeof(value)<=fields.bytes.size());
+        std::memcpy(&value,fields.bytes.data()+address,sizeof(value));
+        return value;
+    };
+    CHECK(read(48)==0 && read(52)==0 && read(140)==.625f);
+    CHECK(read(144+48)==-1 && read(144+52)==0 && read(144+140)==-1);
+    CHECK(read(144+56)==-8 && read(144+60)==-3);
+    Write dab{};
+    dab.key={1,-4,1};
+    dab.data.fill({1,.3f,0,1});
+    CHECK(library().apply(pigment,{dab}));
+    CHECK(fields.update(zones,.1f,.1f,-4.f));
+    CHECK(fields.colorPages==1 && !fields.densityPages);
+    std::vector<grass::Chunk> chunks(2);
+    chunks[0].y=1;
+    chunks[1].y=3;
+    const float origin[3]={0,-8,0};
+    fields.tag(chunks,4,origin);
+    CHECK(chunks[0].reserved && !chunks[1].reserved);
+}
+
 static void models() {
     isolith::vegetation::Asset a;
     grass::MeshParams p;
@@ -108,6 +157,7 @@ static void models() {
 
 int main() try {
     edits();
+    voxelRules();
     models();
     std::cout<<"Distribution upload, boundaries, mask erasure, tint isolation, mesh budgets and LOD aliases passed.\n";
 } catch(const std::exception& e) {

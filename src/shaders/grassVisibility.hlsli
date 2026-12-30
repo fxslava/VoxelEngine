@@ -77,10 +77,10 @@ float grassBayer16(uint lane) {
 // The complete blade, including rotation, fits a 1.15 metre sphere at the
 // root. Its support along each clip coordinate is the corresponding VP
 // column length. Interval division bounds both signs of the numerator.
-uint grassDepthTest(float3 root) {
-    if (!keepGrass(root,1.15)) return 2;
+uint grassDepthTest(float3 root,float radius) {
+    if (!keepGrass(root,radius)) return 2;
     float4 c = mul(float4(root,1),vp);
-    float4 r = 1.15*sqrt(vp[0]*vp[0]+vp[1]*vp[1]+vp[2]*vp[2]);
+    float4 r = radius*sqrt(vp[0]*vp[0]+vp[1]*vp[1]+vp[2]*vp[2]);
     float4 lo = c-r, hi = c+r;
     if (hi.w <= 0 || hi.z < 0 || lo.z > hi.w ||
         any(lo.xy > hi.w) || any(hi.xy < -hi.w)) return 2;
@@ -140,7 +140,7 @@ void Visibility(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
             float keep=lerp(thinFloor,1,pow(fade,thinPower));
             reason = 4;
             if (grassBayer16((lane*149u+73u)&255u)<keep)
-                reason = grassDepthTest(plant.pos);
+                reason = grassDepthTest(plant.pos,1.15*bladeScale);
         }
         if (reason) {
             InterlockedAdd(grassTotals[reason],1);

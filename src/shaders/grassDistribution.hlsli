@@ -75,12 +75,12 @@ bool distributionPlane(int2 pixel,float3 p,float2 xz,out float y) {
 // Refine from the immutable world anchor, never from last frame's corrected Y.
 // An oblique camera may project an excavated surface well away from its old
 // pixel. Probe the projected vertical interval on misses only.
-bool distributionSurface(inout Instance root,bool dirty,out bool inView,out bool fringe) {
+bool distributionSurface(inout Instance root,bool dirty,float radiusM,out bool inView,out bool fringe) {
     inView=false;
     fringe=false;
     float limit=realMask ? max(.1,tolerance+.15) : 1.0;
     float4 h=mul(float4(root.pos,1),vp);
-    float4 radius=1.15*sqrt(vp[0]*vp[0]+vp[1]*vp[1]+vp[2]*vp[2]);
+    float4 radius=radiusM*sqrt(vp[0]*vp[0]+vp[1]*vp[1]+vp[2]*vp[2]);
     fringe=h.w+radius.w>0 && all(abs(h.xy)<=h.w+radius.w+radius.xy);
     if(!fringe && any(abs(h.xy)>h.w+2*limit*(abs(vp[1].xy)+abs(vp[1].w)))) return false;
     float3 anchor=root.pos;
@@ -176,17 +176,24 @@ void Distribute(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex) {
     float2 previous=float2(root.pos.y,root.weight);
     bool inside=all(abs(root.pos.xz)<1000.0);
     bool inView=false, matched=false, fringe=false;
-    [branch] if(inside) matched=distributionSurface(root,dirty,inView,fringe);
+    [branch] if(inside) matched=distributionSurface(root,dirty,1.15*bladeScale,inView,fringe);
     if(inView) InterlockedAdd(distributionCounts[0],1);
     if(matched) InterlockedAdd(distributionCounts[1],1);
     // Refresh visible roots even without an edit. Streamed mask pages can
     // arrive at any time. Material sampling is independent, in Generate.
-    [branch] if(dirty || inView || fringe) {
+    [branch] if(dirty || (chunk.dirty&16u) || inView || fringe) {
         root.weight=0;
         if(inside && (!inView || matched)) {
-            float weight=saturate(sampleMask(root.pos));
-            if(realMask==0 || distributionRandom(root.id,0x602c7f1du)<weight)
-                root.weight=weight;
+            float base=suitability(root.pos);
+            float threshold=distributionRandom(root.id,0x602c7f1du);
+            // Preserve a single admission lottery across overlapping Grass
+            // layers. A positive weight identifies the winning appearance.
+            if(!vegetationEdit.padding) root.weight=!onlyMesh && threshold<base ? 1 : 0;
+            float up=saturate(rotateGrass(root.quat,float3(0,1,0)).y);
+            [loop] for(uint j=0;j<vegetationEdit.padding;j++) {
+                threshold-=ruleDensity(ruleBytes*j,root.pos,up,base);
+                if(threshold<0) {root.weight=float(j+1); break;}
+            }
             InterlockedAdd(distributionCounts[2],1);
         }
         // The entire record is immutable except for projected height,

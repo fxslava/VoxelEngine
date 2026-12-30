@@ -14,7 +14,7 @@ class GrassZones {
     struct Resident {
         int32_t x=0, z=0;
         uint32_t identity=0;
-        bool dirty=false;
+        uint32_t dirty=0;
     };
     int count_=1024, width_=32, height_=32;
     std::vector<Resident> cache_=std::vector<Resident>(1024);
@@ -53,11 +53,11 @@ public:
     }
     // Called with closed XZ bounds of a published or previewed edit. Include
     // one L0 cell of support for derivative and height reconstruction.
-    void invalidate(float minX,float minZ,float maxX,float maxZ) noexcept {
+    void invalidate(float minX,float minZ,float maxX,float maxZ,uint32_t flags=15u) noexcept {
         constexpr float halo=2000.f/4096.f;
         for(auto& c:cache_) {
             if(c.identity && float(c.x)*edge_ <= maxX+halo && float(c.x+1)*edge_ >= minX-halo &&
-               float(c.z)*edge_ <= maxZ+halo && float(c.z+1)*edge_ >= minZ-halo) c.dirty=true;
+               float(c.z)*edge_ <= maxZ+halo && float(c.z+1)*edge_ >= minZ-halo) c.dirty|=flags;
         }
     }
 
@@ -85,9 +85,9 @@ public:
                         const auto i=slotOf(cx,cz);
                         auto& c=cache_[i];
                         const uint32_t tag=(uint32_t(cz+32768)<<16) | uint32_t(cx+32768);
-                        const bool regenerate=c.dirty || c.identity!=tag || edge!=edge_;
+                        const auto dirty=c.identity!=tag || edge!=edge_ ? 15u : c.dirty;
                         c={cx,cz,tag,false};
-                        chunks[i]={cx,cz,tag,regenerate?15u:0u,{missing,missing,missing},0};
+                        chunks[i]={cx,cz,tag,dirty,{missing,missing,missing},0};
                     }
                 }
             }

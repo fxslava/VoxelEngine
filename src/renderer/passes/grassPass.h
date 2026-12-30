@@ -2,6 +2,7 @@
 #include "renderer/passes/voxelMaskPass.h"
 #include "renderer/passes/grassEdits.h"
 #include "renderer/passes/grassFields.h"
+#include "renderer/passes/grassModels.h"
 #include "core/fields.h"
 #include "dxcompute/sectionClip.h"
 #include "renderer/passes/grassPools.h"
@@ -53,8 +54,10 @@ class GrassPass {
         U terrainRefinement=0;
         grass::Correction vegetation,color;
         dxcompute::BoxClip box;
+        float bladeScale=1;
+        U onlyMesh=0,pad[2]{};
     };
-    static_assert(sizeof(ColorParams)==144);
+    static_assert(sizeof(ColorParams)==160);
     static constexpr U colorOffset=31*256;
     float lastRefinement=-1,overrideRefinement=-1;
     U lastSource=0,lastMaterial=0,lastColor=0,revision=0;
@@ -122,7 +125,11 @@ class GrassPass {
                  capacities[0],capacities[1],capacities[2],total*16,real?"VVM":"constant");
         return total*16;
     }
+    static constexpr U meshCapacity=grass::GrassFields::maxMeshLayers;
+    static constexpr U meshArguments=4*sizeof(D3D12_DRAW_ARGUMENTS);
     struct Frame {
+        std::vector<Buffer> meshModels;
+        U meshBytes=0,densityPages=0,colorPages=0,dirtyChunks=0;
         Buffer upload,readback,pyramid,depth,corrections;
         Ptr<ID3D12DescriptorHeap> dsv;
         Stats pools;
@@ -134,7 +141,8 @@ class GrassPass {
     bool active() const {
         if(!automatic) return mode!=0;
         for(auto& row:isolith::materials::current().distributions)
-            if(row.uri==isolith::materials::grassUri && row.enabled && row.weight>0) return mode!=0;
+            if(row.enabled && row.weight>0 &&
+               (row.uri==isolith::materials::grassUri || row.uri.compare(0,7,"dist://")==0)) return mode!=0;
         return false;
     }
     // Both automatic Grass and explicitly shaded blades use Mountain
@@ -154,6 +162,15 @@ class GrassPass {
     Ptr<ID3D12RootSignature> root;
     Ptr<ID3D12CommandSignature> indirect;
     Ptr<ID3D12PipelineState> cs[6],draw;
+    struct CachedModel {
+        std::shared_ptr<const isolith::vegetation::Asset> asset;
+        grass::MeshParams params;
+        Buffer data;
+    };
+    std::map<std::string,CachedModel> models;
+    Buffer meshScratch,meshArgs;
+    Ptr<ID3D12CommandSignature> meshIndirect;
+    Ptr<ID3D12PipelineState> meshCull,meshDraw;
     Buffer buffers[8],heights,indices;
     const bool indexed=mode>=3 && core::graphicsOption("ISOLITH_GRASS_INDEXED",1,0,1);
     const U argStride=indexed ? sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) : sizeof(D3D12_DRAW_ARGUMENTS);
@@ -219,7 +236,7 @@ class GrassPass {
     }
     void pipelines(bool waveProbe) {
         // b0, two texture tables, t2..8, u0..7, three b1 draw constants.
-        D3D12_ROOT_PARAMETER p[26]{};
+        D3D12_ROOT_PARAMETER p[28]{};
         D3D12_DESCRIPTOR_RANGE ranges[3]{};
         p[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;
         for(U i=0;i<2;++i) {
@@ -253,7 +270,11 @@ class GrassPass {
         p[24].DescriptorTable={1,&ranges[2]};
         p[25].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
         p[25].Descriptor={13,0};
-        D3D12_ROOT_SIGNATURE_DESC desc{26,p,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+        p[26].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;
+        p[26].Descriptor={4,0};
+        p[27].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
+        p[27].Descriptor={14,0};
+        D3D12_ROOT_SIGNATURE_DESC desc{28,p,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
         Ptr<ID3DBlob> blob;
         check(D3D12SerializeRootSignature(&desc,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr));
         check(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&root)));
@@ -280,7 +301,10 @@ class GrassPass {
             }
             check(device->CreateComputePipelineState(&d,IID_PPV_ARGS(&cs[i])));
         }
-        auto vs=compile("GrassVS","vs_5_1"), ps=compile("GrassPS","ps_5_1");
+        createDrawPipeline("GrassVS","GrassPS",draw);
+    }
+    void createDrawPipeline(const char* vertex,const char* pixel,Ptr<ID3D12PipelineState>& result) {
+        auto vs=compile(vertex,"vs_5_1"), ps=compile(pixel,"ps_5_1");
         auto state=rhi::RenderStateDesc::Opaque();
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
         d.pRootSignature=root.Get();
@@ -296,7 +320,65 @@ class GrassPass {
         d.DSVFormat=DXGI_FORMAT_D32_FLOAT;
         d.NumRenderTargets=1;
         d.RTVFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
-        check(device->CreateGraphicsPipelineState(&d,IID_PPV_ARGS(&draw)));
+        check(device->CreateGraphicsPipelineState(&d,IID_PPV_ARGS(&result)));
+    }
+    void initMeshes() {
+        createDrawPipeline("MeshVS","MeshPS",meshDraw);
+        D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+        d.pRootSignature=root.Get();
+        auto code=compile("MeshVisibility","cs_5_1");
+        d.CS={code->GetBufferPointer(),code->GetBufferSize()};
+        check(device->CreateComputePipelineState(&d,IID_PPV_ARGS(&meshCull)));
+        D3D12_INDIRECT_ARGUMENT_DESC arg{};
+        arg.Type=D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+        D3D12_COMMAND_SIGNATURE_DESC sig{sizeof(D3D12_DRAW_ARGUMENTS),1,&arg,0};
+        check(device->CreateCommandSignature(&sig,nullptr,IID_PPV_ARGS(&meshIndirect)));
+        meshScratch=allocate(layout.patchCount*48,D3D12_HEAP_TYPE_DEFAULT,L"Distribution visible instances");
+        meshArgs=allocate(meshArguments,D3D12_HEAP_TYPE_DEFAULT,L"Distribution counts");
+    }
+    U meshUploadOffset() const { return (chunkOffset+chunkCount*U(sizeof(grass::Chunk))+255u)&~255u; }
+    U meshTraceOffset() const { return votes+144+3*argStride; }
+
+    void planMeshes(Frame& f,uint8_t* upload) {
+        namespace veg=isolith::vegetation;
+        f.meshModels.clear();
+        f.meshBytes=0;
+        std::map<std::string,CachedModel> next;
+        constexpr U budget=64u<<20;
+        for(const auto& layer:fields.meshes) {
+            auto& current=next[layer.uri];
+            if(!current.asset) {
+                auto source=veg::resolve(layer.uri);
+                if(!source) continue;
+                U available=budget-f.meshBytes;
+                auto it=models.find(layer.uri);
+                if(it!=models.end() && it->second.asset==source &&
+                   it->second.data->GetDesc().Width<=available) {
+                    current=it->second;
+                } else {
+                    std::vector<uint8_t> bytes;
+                    if(!grass::packModel(*source,available,current.params,bytes)) {
+                        LOG_WARN("[Distribution] Invalid model or 64 MiB payload limit exceeded: {}",layer.uri);
+                        next.erase(layer.uri);
+                        continue;
+                    }
+                    current.data=allocate(bytes.size(),D3D12_HEAP_TYPE_UPLOAD,L"Distribution model");
+                    std::memcpy(map(current.data),bytes.data(),bytes.size());
+                    current.data->Unmap(0,nullptr);
+                    current.asset=std::move(source);
+                }
+                f.meshBytes+=U(current.data->GetDesc().Width);
+            }
+            auto params=current.params;
+            params.rule=layer.address;
+            std::memcpy(upload+meshUploadOffset()+f.meshModels.size()*sizeof(params),&params,sizeof(params));
+            f.meshModels.push_back(current.data);
+        }
+        // Fenced frames hold the old model generations until the adapter has
+        // consumed all outstanding draws. Never overwrite an uploaded model.
+        models=std::move(next);
+        if(!f.meshModels.empty() && !meshScratch) initMeshes();
+        if(meshScratch) f.meshBytes+=layout.patchCount*48+meshArguments;
     }
     void init(const RenderContext& ctx) {
         std::ifstream input(core::getAssetFullPath("Mountain.grass.f32"),std::ios::binary);
@@ -324,8 +406,8 @@ class GrassPass {
             buffers[i]=allocate(sizes[i],D3D12_HEAP_TYPE_DEFAULT,L"Grass persistent storage");
         frames.resize(ctx.device->getSettings().frameCount);
         for(auto& f:frames) {
-            f.upload=allocate(chunkOffset+chunkCount*sizeof(grass::Chunk),D3D12_HEAP_TYPE_UPLOAD,L"Grass plan");
-            f.readback=allocate(votes+144+3*argStride,D3D12_HEAP_TYPE_READBACK,L"Grass demand");
+            f.upload=allocate(meshUploadOffset()+meshCapacity*sizeof(grass::MeshParams),D3D12_HEAP_TYPE_UPLOAD,L"Grass plan");
+            f.readback=allocate(meshTraceOffset()+meshCapacity*meshArguments,D3D12_HEAP_TYPE_READBACK,L"Grass demand");
         }
         if(auto path=std::getenv("ISOLITH_GRASS_TRACE")) {
             trace.open(path);
@@ -334,6 +416,7 @@ class GrassPass {
             trace<<",draw0,draw1,draw2";
             for(U i=0;i<3;++i) trace<<",resident"<<i<<",evicted"<<i<<",denied"<<i;
             trace<<",capacity0,capacity1,capacity2,indexed,instanceBytes,offscreenColor,offscreenFallback,blending,refineMiss";
+            trace<<",mesh0,mesh1,mesh2,billboards,meshBytes,meshLayers,densityPages,colorPages,admissionChunks";
             trace<<'\n';
         }
     }
@@ -350,6 +433,8 @@ class GrassPass {
         f.corrections=corrections;
         colors.vegetation=fields.vegetation;
         colors.color=fields.color;
+        colors.bladeScale=fields.bladeScale;
+        colors.onlyMesh=!fields.vegetation.pad && !fields.meshes.empty();
         auto chunks=zones.plan(p.eye.x,p.eye.z,p.spacing,p.frame);
         fields.tag(chunks,16*p.spacing);
         auto* v=f.valid?static_cast<const U*>(map(f.readback,true)):nullptr;
@@ -365,14 +450,27 @@ class GrassPass {
                 const U seeded=v[votes/4+2];
                 trace<<','<<U(indexed)<<','<<(legacy ? 48*stores : 48*seeded+8*(stores-seeded));
                 for(U i=0;i<4;++i) trace<<','<<v[votes/4+32+i];
+                for(U lod=0;lod<4;++lod) {
+                    U count=0;
+                    for(U j=0;j<f.meshModels.size();++j)
+                        count+=v[(meshTraceOffset()+j*meshArguments)/4+lod*4+1];
+                    trace<<','<<count;
+                }
+                trace<<','<<f.meshBytes<<','<<f.meshModels.size()<<','<<f.densityPages
+                     <<','<<f.colorPages<<','<<f.dirtyChunks;
                 trace<<'\n';
             }
             f.readback->Unmap(0,nullptr);
         }
         f.pools=pools.stats();
         f.number=p.frame;
+        f.densityPages=fields.densityPages;
+        f.colorPages=fields.colorPages;
+        if(trace.is_open())
+            f.dirtyChunks=U(std::count_if(chunks.begin(),chunks.end(),[](auto& c){return c.dirty&16u;}));
         f.valid=true;
         auto* data=static_cast<uint8_t*>(map(f.upload));
+        planMeshes(f,data);
         std::memcpy(data+chunkOffset,chunks.data(),chunks.size()*sizeof(grass::Chunk));
         std::memcpy(data+colorOffset,&colors,sizeof(colors));
         auto mip=p;
@@ -563,6 +661,7 @@ class GrassPass {
         cmd->SetGraphicsRootConstantBufferView(0,cb);
         cmd->SetGraphicsRootConstantBufferView(23,cb+colorOffset);
         cmd->SetGraphicsRootShaderResourceView(3,cb+chunkOffset);
+        cmd->SetGraphicsRootShaderResourceView(25,corrections ? corrections->GetGPUVirtualAddress() : height);
         cmd->SetGraphicsRootShaderResourceView(6,addr(0));
         cmd->SetGraphicsRootShaderResourceView(7,addr(1));
         cmd->SetGraphicsRootShaderResourceView(8,addr(4));
@@ -587,6 +686,55 @@ class GrassPass {
             }
         }
         time.finish();
+        // Mesh layers execute serially on this command list. Only immutable
+        // source meshes scale with layer count. Reuse the same bounded visible
+        // scratch, HiZ pyramid and depth target for every layer.
+        if(!f.meshModels.empty()) {
+            rhi::GraphicsDetail distributionTime(cmd,"Distribution meshes");
+            auto barrier=[&](Buffer& buffer,State from,State to) {
+                D3D12_RESOURCE_BARRIER b{};
+                b.Transition={buffer.Get(),D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,from,to};
+                cmd->ResourceBarrier(1,&b);
+            };
+            constexpr auto common=D3D12_RESOURCE_STATE_COMMON;
+            constexpr auto dest=D3D12_RESOURCE_STATE_COPY_DEST;
+            for(U layer=0;layer<f.meshModels.size();++layer) {
+                U offset=meshUploadOffset()+layer*U(sizeof(grass::MeshParams));
+                barrier(meshArgs,common,dest);
+                cmd->CopyBufferRegion(meshArgs.Get(),0,f.upload.Get(),offset+offsetof(grass::MeshParams,draws),meshArguments);
+                barrier(meshArgs,dest,ua);
+                barrier(meshScratch,common,ua);
+                transition(6,pixel,ua);
+                cmd->SetComputeRootConstantBufferView(0,cb);
+                cmd->SetComputeRootConstantBufferView(26,cb+offset);
+                cmd->SetComputeRootUnorderedAccessView(14,meshScratch->GetGPUVirtualAddress());
+                cmd->SetComputeRootUnorderedAccessView(15,meshArgs->GetGPUVirtualAddress());
+                list.setPipelineState(meshCull.Get());
+                cmd->Dispatch(chunkCount,1,1);
+                transition(6,ua,pixel);
+                barrier(meshScratch,ua,vs);
+                barrier(meshArgs,ua,indirectState);
+                list.setPipelineState(meshDraw.Get());
+                cmd->SetGraphicsRootConstantBufferView(26,cb+offset);
+                cmd->SetGraphicsRootShaderResourceView(27,f.meshModels[layer]->GetGPUVirtualAddress());
+                cmd->SetGraphicsRootShaderResourceView(8,meshScratch->GetGPUVirtualAddress());
+                for(U lod=0;lod<4;++lod) {
+                    struct {U lod;float width,height;} constants{lod,viewport.Width,viewport.Height};
+                    cmd->SetGraphicsRoot32BitConstants(18,3,&constants,0);
+                    cmd->ExecuteIndirect(meshIndirect.Get(),1,meshArgs.Get(),lod*sizeof(D3D12_DRAW_ARGUMENTS),nullptr,0);
+                    if(vgtrace::recording) {
+                        ++vgtrace::recording->indirect;
+                        ++vgtrace::recording->limit;
+                    }
+                }
+                if(trace.is_open()) {
+                    barrier(meshArgs,indirectState,copy);
+                    cmd->CopyBufferRegion(f.readback.Get(),meshTraceOffset()+layer*meshArguments,meshArgs.Get(),0,meshArguments);
+                    barrier(meshArgs,copy,common);
+                } else barrier(meshArgs,indirectState,common);
+                barrier(meshScratch,vs,common);
+            }
+        }
         rhi::GraphicsDetail release(cmd,"Grass feedback and release");
         transition(5,indirectState,copy);
         cmd->CopyBufferRegion(f.readback.Get(),votes+144,buffers[5].Get(),0,3*argStride);

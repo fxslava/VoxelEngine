@@ -700,8 +700,8 @@ class MaterialPass {
             allocate("Vegetation material page records",vegetationPages,bytes,local,psRead,true);
             vegetationRead=raw(vegetationPages);
             vegetationWrite=raw(vegetationPages,true);
-            LOG_INFO("[VegetationMaterial] {} bytes, {} layers, {} input bytes",bytes,
-                     vegetation.words.front(),vegetation.words.size()*4);
+            LOG_INFO("[VegetationMaterial] {} bytes, {} layers, {} input bytes, compact={} mode={}",bytes,
+                     vegetation.words.front(),vegetation.words.size()*4,vegetation.compact,settings.vistaMode);
         }
     }
     void uploadVegetation(List* cmd,Ring& f) {

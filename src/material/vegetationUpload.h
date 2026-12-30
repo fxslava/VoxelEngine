@@ -1,6 +1,7 @@
 #pragma once
 #include "material/geologySource.h"
 #include "material/vistaMix.h"
+#include "material/exteriorMask.h"
 #include "core/grassSettings.h"
 #include <cstdlib>
 
@@ -23,37 +24,6 @@ class VegetationUpload {
     float lastPitch=0;
     std::shared_ptr<core::masks::Store> surface;
     std::vector<U> heightMask;
-    // Only the legacy heightfield mode uses the original VVM1 suitability
-    // source. Keep its attachment height so a passage below a meadow cannot
-    // inherit meadow coverage. No visible near-grass buffer is referenced.
-    void readSurface() {
-        heightMask.clear();
-        if(!surface || !surface->header().surface || surface->index().empty()) return;
-        const auto h=surface->header();
-        int x0=INT32_MAX,z0=INT32_MAX,x1=INT32_MIN,z1=INT32_MIN;
-        for(auto& item:surface->index()) if(!item.key.group) {
-            x0=std::min(x0,item.key.x); z0=std::min(z0,item.key.z);
-            x1=std::max(x1,item.key.x); z1=std::max(z1,item.key.z);
-        }
-        if(x1<x0 || z1<z0) return;
-        const int64_t nx=4*(int64_t(x1)-x0+1),nz=4*(int64_t(z1)-z0+1);
-        if(nx>16384 || nz>16384 || nx*nz>8388608) return;
-        heightMask={bits(h.origin[0]+x0*4.f*h.pitch),bits(h.origin[2]+z0*4.f*h.pitch),bits(h.pitch),
-                    bits(core::masks::view().options.tolerance),U(nx),U(nz)};
-        heightMask.resize(6+2*nx*nz);
-        for(auto& item:surface->index()) {
-            auto k=item.key;
-            if(k.group) continue;
-            core::masks::Page p;
-            if(!surface->read(k,p)) { heightMask.clear(); return; }
-            for(U i=0;i<64;++i) if(p.support&(uint64_t(1)<<i)) {
-                U x=4*(k.x-x0)+(i&3),z=4*(k.z-z0)+((i>>2)&3);
-                U index=6+2*(x+U(nx)*z);
-                heightMask[index]=256|(core::masks::unpackColor(p,h.codec!=0,i)&255u);
-                heightMask[index+1]=bits(h.origin[1]+h.pitch*(4.f*k.y+p.height[i&15]/1024.f));
-            }
-        }
-    }
     float reach=0;
     static U bits(float f) { U v; std::memcpy(&v,&f,4); return v; }
     static float cosine(float degrees) {
@@ -242,13 +212,19 @@ public:
             grass.brightness*grass.grassColor[1],grass.brightness*grass.grassColor[2]};
         const char* overrideMode=std::getenv("ISOLITH_GRASS_VOXEL");
         const bool voxelMode=overrideMode ? std::atoi(overrideMode)!=0 : pm::current().voxelPlacement;
-        auto store=voxelMode ? std::shared_ptr<core::masks::Store>() : core::masks::view().store;
-        if(auto real=std::getenv("ISOLITH_GRASS_REAL"); real && !std::atoi(real)) store.reset();
+        const bool exterior=voxelMode && std::any_of(rows.begin(),rows.end(),[](const auto& r){
+            return r.enabled && r.weight>0 && r.exterior && (!r.field || r.densityOverride);
+        });
+        auto store=voxelMode && !exterior ? std::shared_ptr<core::masks::Store>() : core::masks::view().store;
+        if(auto real=std::getenv("ISOLITH_GRASS_REAL"); !exterior && real && !std::atoi(real)) store.reset();
         const float pagePitch=32*s.step*float(1u<<s.refinement);
         const bool reset=lastPitch!=pagePitch || !enabled || document!=pm::document() || assets!=assetVersion ||
                          voxel!=voxelMode || surface!=store;
         if(reset) integrals.clear();
-        if(surface!=store) { surface=store; readSurface(); }
+        if(surface!=store || voxel!=voxelMode) {
+            surface=store;
+            heightMask=pm::exteriorMask(surface,voxelMode?1.f:core::masks::view().options.tolerance);
+        }
         voxel=voxelMode; lastPitch=pagePitch;
         if(!reset && changes.empty() && lastColor==rgb && previous==rows) return;
         // Structural changes can alter the meaning of every slot. Brush
@@ -302,7 +278,9 @@ public:
         };
         std::vector<Layer> layers;
         std::set<float> slopes;
-        compact=voxel && heightMask.empty();
+        compact=voxel;
+        words[1066]=exterior;
+        float bladeWeight=0;
         float minY=-1e30f,maxY=1e30f;
         words[36+32*32]=supportEpoch;
         const float spacing=voxel ? pagePitch/(16*std::clamp(std::round(pagePitch/(16*latticePitch())),1.f,32.f)) : latticePitch();
@@ -329,6 +307,7 @@ public:
             v[1]=mask(r.vegetationColor,true,0,used,refresh);
             v[2]=r.channel | ((r.field && !v[0])?32u:0u) | (r.invert?4u:0u) | (r.densityOverride?8u:0u) | (blade?16u:0u);
             if(voxel) v[2]|=64u;
+            if(voxel && r.exterior && (!r.field || r.densityOverride)) v[2]|=128u;
             v[3]=blade ? U(r.id) : a->seed;
             v[4]=bits(r.weight); v[5]=bits(cosine(r.slopeMax)); v[6]=bits(cosine(r.slopeMin));
             v[7]=bits(r.surfaceAlignment>=0 ? r.surfaceAlignment : blade?1:a->align);
@@ -379,6 +358,12 @@ public:
                 if(r.invert) admission=1-admission;
             }
             if(v[2]&32) admission=0;
+            if(exterior && admission>0) {
+                // Factor a common exterior density out of all mass terms
+                // only when clamping, overrides and blade order commute.
+                if(blade) bladeWeight+=r.weight;
+                if(!(v[2]&128) || r.weight>1 || r.field || bladeWeight>1) compact=false;
+            }
             // Only fold spatially uniform rules. Any field publication
             // re-evaluates this proof before the next ring is bound.
             if(v[1] || r.slopeMin!=0 || r.elevationMin> -100000 || r.elevationMax<100000)

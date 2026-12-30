@@ -31,6 +31,10 @@ VistaLocal vistaMixture(float3 p,float3 n,float pitch,float grain) {
     }
     if(!addr) return m;
     m.pigment=asfloat(VistaIn.Load4(addr));
+    if(VistaIn.Load(4264)) {
+        uint map=4*VistaIn.Load(12);
+        m.pigment.w*=map?vegSuitability(map,p):0.;
+    }
     m.side=asfloat(VistaIn.Load4(addr+16));
     m.response=asfloat(VistaIn.Load4(addr+32));
     m.surface=asfloat(VistaIn.Load4(addr+48));
@@ -49,10 +53,10 @@ VistaLocal vistaMixture(float3 p,float3 n,float pitch,float grain) {
         float2 height=asfloat(VistaIn.Load2(row+32));
         uint3 masks=VistaIn.Load3(row);
         if((masks.z&32) || n.y<gate.y || n.y>gate.z || p.y<height.x || p.y>height.y) continue;
-        float w=base;
+        float w=(masks.z&64)?((masks.z&128)?(source?base:0.):1.):base;
         if(masks.x) {
             float4 v=vegField(masks.x,p,false,n,pitch);
-            w=(masks.z&8)?v.x+base*(1-v.y):v[masks.z&3];
+            w=(masks.z&8)?v.x+w*(1-v.y):v[masks.z&3];
             if(masks.z&4) w=1-w;
         }
         w=saturate(w*gate.x);

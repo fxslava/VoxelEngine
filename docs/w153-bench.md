@@ -45,3 +45,26 @@ The default workload covers 8,192 signed virtual bricks at level five. Each bric
 The material combinations are controlled research shaders. They use a constant three-species density ratio, synthetic directions, a flat receiver and a single projection mip. The harness omits geometry, streaming, distribution mask traversal, terrain shadows, full sky transport and postprocessing. Some stages share inputs and intermediate operations. Their times cannot be summed into per-feature frame costs. Each output is observable through validation, so compiler dead-code elimination can remove unrelated calculations. The cost of output bandwidth and dispatch overhead can dominate these small kernels.
 
 The version 3 input path uses saved visibility, roughness, variance and reflectance coefficients. Palette tests resample the saved weighted palette at three quantile resolutions. Version 2 uses the measured untinted colors, normals, coverage and dimensions with neutral visibility, fixed roughness and the shared response defaults. Its quantiles come from coverage-weighted texels. The version 2 path is useful for timing channel access and cannot establish AO quality. The benchmark does not alter the source library or replace the editor's palette extraction.
+
+## RTX 5070 observation
+
+The S08 reports/bench-full run used the v3 S08 clusters-stats library, the 128² ShortGrass mip, training matrices in reports/optics, 8,192 bricks, 524,288 receivers and 24 measured rounds. The build used the front-lit phase term in the integration shader (vistaOptics SHA-256 prefix 6ffcffd0). The generation control took 6.02 µs for the entire batch. Writing the real moments and grain took 14.18 µs. Both use identical output sizes. These times exclude geology generation.
+
+| Receiver | Median µs | P95 µs |
+| --- | ---: | ---: |
+| Ref | 5.84 | 7.39 |
+| Generate | 5.79 | 6.75 |
+| Cluster | 12.56 | 14.36 |
+| Grain | 10.85 | 11.56 |
+| AO | 10.19 | 11.60 |
+| Normal | 11.04 | 12.27 |
+| Reflectance | 6.94 | 8.03 |
+| Table | 16.54 | 17.63 |
+| Palette4 | 12.02 | 14.13 |
+| Palette8 | 11.94 | 12.95 |
+| Palette16 | 11.94 | 13.99 |
+| Statistical | 16.93 | 18.14 |
+| StatisticalTable | 27.14 | 28.13 |
+| Projected | 26.78 | 28.06 |
+
+All 14 variants wrote deterministic data. The peak sampled transfer differences from CPU reference were 6.03 × 10⁻⁸ or less for the analytic shader and 1.12 × 10⁻⁷ or less for the table. The directional table increased the median cost of the combined statistical receiver by 60%. It also requires 720 bytes per species compared with 16 bytes for four FP32 coefficients. The table remains useful as a higher-quality reference. The three palette resolutions were within 1% on this workload. The AO kernel outputs the scalar grain and visibility, allowing DXC to omit unused derivatives. Its lower time than Grain does not imply a negative AO cost.

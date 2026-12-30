@@ -182,15 +182,15 @@ namespace core {
         void reset();
 
     private:
-        Profiler() = default;
+        Profiler();
 
         ProfileFrame*       slotFor(uint64_t frameIndex);
         const ProfileFrame* slotFor(uint64_t frameIndex) const;
 
         mutable std::mutex m_mutex;
 
-        std::array<ProfileFrame, kRingFrames> m_ring;
-        std::array<int64_t, kRingFrames>      m_originNs{};
+        std::vector<ProfileFrame> m_ring;
+        std::vector<int64_t> m_originNs;
 
         std::vector<std::string> m_names;
         std::vector<uint32_t>    m_colours;

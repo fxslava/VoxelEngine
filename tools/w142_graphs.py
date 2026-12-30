@@ -1,4 +1,4 @@
-"""Build the offline Wave 14 material and frame comparison from retired traces."""
+"""Write graphs.html, graphs.json and one admission.csv per Wave 14 flight."""
 import argparse
 import csv
 import json
@@ -21,12 +21,33 @@ SETTINGS = ("width", "height", "uma", "generator", "policy", "target_us", "pool_
             "density", "tiling", "auto_lod", "tpp", "lod_bias", "refinement", "octaves", "reduction")
 PAGES = ("requested", "generated", "pending", "camera_grant", "camera_jobs", "edit_grant",
          "edit_jobs", "direct_published", "evicted", "active", "dirty_remaining", "current_misses",
-         "retained_misses", "raw_grant", "limit_grant", "deadband_grant", "ramped_grant", "supply")
+         "retained_misses", "raw_grant", "limit_grant", "deadband_grant", "ramped_grant", "supply",
+         "request_keys", "misses", "recent_rebake")
 PIXELS = ("visible_pixels", "exact_pixels", "fallback_pixels", "uncovered_pixels")
 COSTS = ("camera_bake_us", "shared_detail_us", "edit_bake_us", "edit_dispatch_us",
          "camera_charge_us", "gpu_plan_us", "estimate_us")
 PROFILE_SCOPES = {"Material decode": "profile_decode_ms", "Geology gradients and AO": "profile_detail_ms",
-                  "Material GPU planning": "profile_plan_ms", "Material index publication": "profile_publish_ms"}
+                  "Material GPU planning": "profile_plan_ms", "Material index publication": "profile_publish_ms",
+                  "Material_Residency": "profile_residency_ms", "Lighting_Pass": "profile_lighting_ms",
+                  "Render_Voxel_Shells_And_Tiles": "profile_shells_ms"}
+
+# Keep the layout in pipeline order. Empty fields denote unavailable measurements.
+ADMISSION = (
+    "frame", "phase", "t", "cpu_ms", "gpu_ms", "feedback_overflow", "reset", "decode",
+    "unique_direct_requests", "direct_hits", "direct_missing", "retained_sources", "retained_dropped",
+    "unique_expanded_requests", "hits", "misses", "current_misses", "retained_misses",
+    "target_us", "available_us", "estimate_us", "prior_grant", "raw_grant", "limit_grant",
+    "deadband_grant", "ramped_grant", "camera_grant", "camera_after_misses", "pool_slots",
+    "occupied_before", "supply_free", "supply_evictable", "supply", "camera_jobs",
+    "current_jobs", "direct_published", "support_jobs",
+    "retained_published", "camera_pending", "edit_regions", "dirty_candidates", "edit_grant",
+    "renew_limit", "support_reserve", "edit_jobs", "dirty_evicted", "dirty_remaining", "pending",
+    "admitted", "generated", "published", "evicted", "occupied_after", "free_after",
+    "same_owner_regenerated", "recent_rebake", "camera_reloads_after_eviction",
+    "camera_bake_us", "edit_bake_us", "edit_dispatch_us", "shared_detail_us", "detail_pages",
+    "generation_us", "camera_charge_us", "gpu_plan_us", "invalidate_us",
+    *PIXELS, "valid_pct", "exact_pct", "fallback_pct", "uncovered_pct", "deficit_lod",
+)
 
 
 def records(path):
@@ -98,6 +119,75 @@ def distribution(values):
                 p95=quantile(.95), p99=quantile(.99), max=xs[-1])
 
 
+def admission(source, row, previous, folder):
+    """Reconcile the retired geoPlan.hlsl and geoPublish.hlsl counters."""
+    m = {key: int(source[key]) for key in (
+        "reset", "decode", "pool_slots", "exact_requests", "exact_hits", "hits", "retained_pending",
+        "capacity_deficit", "current_jobs", "support_jobs", "retained_published", "dirty_candidates",
+        "renew_limit", "support_reserve", "dirty_evicted", "refreshed", "admitted", "published",
+        "budget", "edit_regions", "detail_pages", "prior_grant")}
+    m.update(row)
+    camera, edits = m["camera_jobs"], m["edit_jobs"]
+    capacity, occupied = m["pool_slots"], m["active"]
+    victims, misses = m["evicted"], m["misses"]
+    after_misses = min(m["camera_grant"], misses) if m["decode"] else 0
+
+    def check(value, label):
+        if not value:
+            raise ValueError(f"{folder} has inconsistent {label} at frame {m['frame']}")
+
+    check(m["budget"] == m["camera_grant"] + m["edit_grant"] <= 16384, "job limits")
+    check(camera <= m["camera_grant"] and edits <= m["edit_grant"], "grants")
+    check(camera + edits == m["generated"] == m["published"] == m["admitted"], "job counts")
+    check(m["pending"] == misses - camera + m["dirty_remaining"], "pending count")
+    check(m["recent_rebake"] <= edits == m["refreshed"], "edit refreshes")
+
+    # GPScan ranks every empty slot ahead of every eligible occupied victim.
+    # Scatter reports post-commit occupancy. Edits renew in place, so only
+    # camera jobs without evictions change occupancy. Validate independently
+    # against the preceding Scatter (or the empty directory after reset).
+    before = occupied - camera + victims
+    free = capacity - before
+    evictable = m["supply"] - free
+    if m["feedback_overflow"]:
+        before = free = evictable = after_misses = None
+    else:
+        check(0 <= before <= occupied <= capacity and 0 <= evictable <= before, "slot supply")
+        check(victims == max(0, camera - free), "victim count")
+        if m["reset"] or not previous:
+            check(before == 0, "initial occupancy")
+        elif not previous["feedback_overflow"]:
+            check(before == previous["active"], "occupancy between frames")
+        check(m["request_keys"] == m["exact_requests"] >= m["exact_hits"], "direct requests")
+        check(m["requested"] - m["hits"] == misses == m["current_misses"] + m["retained_misses"],
+              "expanded requests")
+        check(m["direct_published"] <= m["request_keys"] - m["exact_hits"] <= m["current_misses"],
+              "direct misses")
+        check(camera == min(after_misses, m["supply"]), "camera admission")
+        check(min(camera, m["current_misses"]) == m["current_jobs"] ==
+              m["direct_published"] + m["support_jobs"] == camera - m["retained_published"],
+              "camera job split")
+        check(m["renew_limit"] == (min(m["dirty_candidates"], m["edit_grant"]) if m["decode"] else 0)
+              and max(edits, m["support_reserve"]) <= m["renew_limit"], "BrushFirst limit")
+        check(m["dirty_candidates"] == edits + m["dirty_remaining"] + m["dirty_evicted"]
+              and m["dirty_evicted"] <= victims, "dirty owners")
+
+    row.update(supply_free=free, supply_evictable=evictable)
+    m.update(supply_free=free, supply_evictable=evictable, camera_after_misses=after_misses,
+             unique_direct_requests=m["request_keys"], direct_hits=m["exact_hits"],
+             direct_missing=m["request_keys"] - m["exact_hits"], retained_sources=m["retained_pending"],
+             retained_dropped=m["capacity_deficit"], unique_expanded_requests=m["requested"],
+             occupied_before=before, occupied_after=occupied, free_after=capacity - occupied,
+             camera_pending=misses - camera, same_owner_regenerated=edits,
+             camera_reloads_after_eviction=None, available_us=float(source["available_us"]),
+             invalidate_us=float(source["invalidate_us"]) if row["gpu_plan_us"] is not None else None)
+    if not row["target_us"]:
+        for key in ("available_us", "estimate_us", "prior_grant", "raw_grant", "limit_grant",
+                    "deadband_grant", "ramped_grant"):
+            m[key] = None
+    return {k: m[k] for k in ADMISSION}
+
+
 def summarize(rows):
     if not rows:
         return None
@@ -109,9 +199,19 @@ def summarize(rows):
     covered = visible - total("uncovered_pixels")
     timed = [r for r in rows if r["generation_us"] is not None]
     targeted = [r for r in timed if r["target_us"] > 0]
+    # CPU frame time is elapsed wall time between Profiler::beginFrame and
+    # endFrame. Pair both lanes with the same page counts. Route t is synthetic.
+    paired = [r for r in rows if r["cpu_ms"] and r["gpu_ms"]]
+    pages = sum(r["generated"] for r in paired)
+    cpu_seconds = sum(r["cpu_ms"] for r in paired) / 1000
+    gpu_seconds = sum(r["gpu_ms"] for r in paired) / 1000
     stats = dict(first=rows[0]["frame"], last=rows[-1]["frame"], n=len(rows),
                  generated_total=total("generated"), camera_total=total("camera_jobs"),
                  edit_total=total("edit_jobs"), evicted_total=total("evicted"),
+                 repeated_edit_64_total=total("recent_rebake"), camera_reloads_after_eviction=None,
+                 paired_frames=len(paired), paired_pages=pages, paired_cpu_seconds=cpu_seconds,
+                 paired_gpu_seconds=gpu_seconds, pages_per_cpu_second=ratio(pages, cpu_seconds),
+                 pages_per_gpu_second=ratio(pages, gpu_seconds),
                  grant_used_pct=ratio(total("camera_jobs"), total("camera_grant"), 100),
                  exact_pct=ratio(total("exact_pixels"), visible, 100),
                  valid_pct=ratio(covered, visible, 100),
@@ -123,7 +223,8 @@ def summarize(rows):
                  within_target_pct=ratio(sum(r["camera_charge_us"] <= r["target_us"] for r in targeted),
                                          len(targeted), 100),
                  overflow_frames=sum(bool(r["feedback_overflow"]) for r in rows))
-    for key in (*PAGES, *COSTS, *PROFILE_SCOPES.values(), "generation_us", "deficit_lod",
+    for key in (*PAGES, "supply_free", "supply_evictable", *COSTS, *PROFILE_SCOPES.values(),
+                "generation_us", "deficit_lod",
                 "cpu_ms", "gpu_ms", "cpu_step_ms", "gpu_step_ms"):
         stats[key] = distribution(r.get(key) for r in rows)
     return stats
@@ -142,6 +243,7 @@ def read_run(folder):
         raise ValueError(f"{folder} has missing material samples")
     route = {}
     rows = []
+    admissions = []
     # Exclude the unseen profiler-drain tail. Camera samples already include the lag correction.
     for frame in range(1, frames[-1] + 1):
         m = materials[frame]
@@ -162,10 +264,6 @@ def read_run(folder):
         for key in (*PAGES, *PIXELS, "feedback_overflow", "stack_bytes"):
             row[key] = int(m[key])
         row["target_us"] = int(m["target_us"])
-        if (row["generated"] != row["camera_jobs"] + row["edit_jobs"] or
-                row["camera_jobs"] > row["camera_grant"] or row["edit_jobs"] > row["edit_grant"] or
-                row["generated"] != int(m["published"])):
-            raise ValueError(f"{folder} has inconsistent job counts at frame {frame}")
         visible = row["visible_pixels"]
         covered = visible - row["uncovered_pixels"]
         if covered != row["exact_pixels"] + row["fallback_pixels"]:
@@ -181,6 +279,7 @@ def read_run(folder):
                    uncovered_pct=ratio(row["uncovered_pixels"], visible, 100),
                    loss=losses.get(frame),
                    deficit_lod=ratio(losses[frame], covered) if frame in losses else None)
+        admissions.append(admission(m, row, rows[-1] if rows else None, folder))
         rows.append(row)
 
     moving = [r for r in rows if r["phase"] == "motion"]
@@ -189,7 +288,8 @@ def read_run(folder):
     if not any(r["phase"] == "recovery" for r in rows):
         warnings.append("No recovery was recorded.")
     if any(r["feedback_overflow"] for r in rows):
-        warnings.append("Feedback or planner error flags were recorded.")
+        warnings.append("Feedback or planner error flags were recorded. Treat flagged counts as "
+                        "unverified. Derived supply is blank on those frames.")
     if any(r["edit_jobs"] or r["dirty_remaining"] for r in rows):
         warnings.append("Edit or repair work overlapped this flight.")
     if any(r["stack_bytes"] for r in rows):
@@ -201,6 +301,10 @@ def read_run(folder):
     settings = {k: sorted({float(r[k]) for r in materials.values()}) for k in SETTINGS}
     summary = {k: summarize([r for r in rows if k == "all" or r["phase"] == k]) for k in PHASES}
     summary.update(settings=settings, warnings=warnings, excluded_tail=len(materials) - len(rows))
+    with (folder / "admission.csv").open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=ADMISSION)
+        writer.writeheader()
+        writer.writerows(admissions)
     return rows, summary, route
 
 
@@ -315,8 +419,16 @@ svg text{font-size:15px}th,td{padding:8px}#pin{min-width:95px}}
 <h2>Frame stability</h2>
 <div class="tablebox" id="stability"></div>
 <p class="note sectionnote">The p95 step is the 95th percentile of the absolute change from one frame to the next within each phase. Smaller steps mean steadier timing. CPU and GPU intervals can overlap.</p>
+<h2>Generated pages per measured second</h2>
+<div class="tablebox" id="throughput"></div>
+<p class="note sectionnote">Both rates divide the same total generated pages by summed frame durations. Only frames with both timings count. CPU measures wall time inside the frame, including waits. GPU measures the graphics span for the whole frame. Neither rate uses simulated route time.</p>
 <details open><summary>Selected frame · camera limits and work</summary><div id="pipeline" class="tablebox"></div>
 <p class="note">The controller turns the cost estimate into a page limit. Deadband suppresses small increases and the ramp bounds larger increases. The final camera grant is a ceiling. Misses and available slots constrain the GPU further. Edits use a separate grant. Empty stages in a fixed run have no adaptive limit.</p></details>
+<details><summary>Admission CSV field guide</summary>
+<p>Each linked CSV covers the full recorded run through the last camera sample. Direct requests count unique keys in the reduced feedback. Expanded requests include projected support and retained demand. Hits count existing owners, including stale pages. Retained sources can include hits. Dropped retained entries exceeded the request list limit.</p>
+<p>Misses are counted before scheduling. Camera jobs take current requests first, then retained misses. Pending counts the remaining misses plus dirty owners awaiting BrushFirst. BrushFirst uses its own edit grant. A dirty owner selected for eviction loses its refresh.</p>
+<p>Free slots before admission equal capacity minus occupied slots after publication plus camera jobs minus evictions. Subtracting these free slots from the GPU supply gives evictable owners. The exporter checks this calculation against occupancy on the previous frame and accounts for resets.</p>
+<p>Admitted, generated and published share the GPU job counter. They describe the same batch, without an independent completion check. Same-owner regeneration counts every in-place edit. Recent rebakes count the subset with another edit refresh of that owner in the preceding 64 frames. The trace lacks per-key eviction history, so camera reloads after eviction are unknown and stay blank.</p></details>
 <details><summary>How to read the traces</summary>
 <p>Hover or tap a plot to inspect a frame across all charts. Click to pin it, or focus the slider and use the arrow keys. Select one phase to change the statistics and chart range. Revision checkboxes change which series are drawn.</p>
 <p>The initial stationary view occupies frames 1–100. The camera advances at 16 route steps per simulated second through the 15-second movement, then holds the final pose. Route time cannot measure FPS. The graphs use one-based material frames, exclude the profiler drain after the last camera record and leave missing measurements blank.</p>
@@ -394,10 +506,14 @@ function controls(){
       const t=s[k+"_ms"];
       return [tag(v),k.toUpperCase(),t.n,...[t.mean,t.p50,t.p95,t.p99,t.max,s[k+"_step_ms"].p95].map(x=>fmt(x,2))];
     })));
+  table("throughput",["Revision","Paired frames","Pages","CPU wall s","GPU s","Pages / CPU s","Pages / GPU s","Full run"],
+    runs.map(({v,stats:s})=>[tag(v),s.paired_frames+" / "+s.n,fmt(s.paired_pages,0),fmt(s.paired_cpu_seconds,3),
+      fmt(s.paired_gpu_seconds,3),fmt(s.pages_per_cpu_second,0),fmt(s.pages_per_gpu_second,0),
+      '<a href="'+v+'/'+mode+'/admission.csv">Admission CSV</a>']));
 }
 // Each entry controls units, precision and the optional second (dashed) line.
 const metrics=[
-  ["generated","Pages generated","pages / frame","All camera and edit jobs completed on this frame.",0],
+  ["generated","Pages generated","pages / frame","Camera and edit jobs in the retired GPU batch.",0],
   ["pending","Pending material requests","pages","Unfunded misses plus outstanding dirty owners after scheduling.",0],
   ["camera_jobs","Camera execution","pages / frame","Solid shows jobs executed. Dashed shows the camera grant. Equal lines overlap.",0,"camera_grant"],
   ["evicted","Evictions","pages / frame","Occupied slots reassigned to newly admitted camera jobs.",0],
@@ -413,10 +529,17 @@ const metrics=[
   ["uncovered_pct","Uncovered pixels","% of visible pixels","Visible terrain with no complete footprint at any available level.",4],
   ["gpu_plan_us","GPU planning","µs / frame","Includes region invalidation. The camera generation target excludes this cost.",1],
   ["shared_detail_us","Shared repair","µs / frame","Recompute gradients and ambient occlusion around changed owners.",1],
+  ["profile_residency_ms","Material residency pass","ms","Aggregate GPU pass including planning, generation, publication and feedback.",2],
+  ["profile_lighting_ms","Lighting pass","ms","GPU lighting pass in the selected rendering mode.",2],
+  ["profile_shells_ms","Voxel shells and tiles","ms","GPU time spent rendering terrain shells and tiles.",2],
   ["profile_decode_ms","Profiler · material decode","ms","Broader graphics event for the generation commands.",2],
   ["profile_detail_ms","Profiler · detail","ms","Broader graphics event for repairs, gradients and ambient occlusion.",2],
   ["edit_jobs","Edit execution","pages / frame","Solid shows edit jobs. Dashed shows the separate BrushFirst allowance.",0,"edit_grant"],
   ["active","Occupied pool slots","slots","Includes reserved owners that may still await refresh.",0],
+  ["request_keys","Unique requests","pages","Direct keys in reduced feedback. Dashed includes support and retained requests.",0,"requested"],
+  ["misses","Missing pages","pages","All expanded requests without owners. Dashed shows current misses alone.",0,"current_misses"],
+  ["supply_free","Free slots","slots","Empty slots before the camera batch uses any of them.",0],
+  ["supply_evictable","Evictable owners","slots","Occupied slots eligible for replacement after touch and grace checks.",0],
 ];
 const W=600,H=196,L=72,R=13,T=16,B=28;
 const x=f=>L+(W-L-R)*(f-first)/Math.max(1,last-first);
@@ -495,11 +618,11 @@ function seek(f){
   const row=runs.map(run=>at(run,frame)).find(Boolean);
   byId("frameReadout").textContent="F"+frame+" · "+phases[row.phase]+(row.t==null?"":" · "+fmt(row.t,3)+" s");
   for(const update of charts)update(frame);
-  table("pipeline",["Revision","Frame","Raw","Clamped","Deadband","Ramped","Granted","Executed","Current misses","Retained misses","Supply","Edit jobs"],
+  table("pipeline",["Revision","Frame","Raw","Clamped","Deadband","Ramped","Granted","Executed","Current misses","Retained misses","Free","Evictable","Edit jobs"],
     runs.map(run=>{
       const row=at(run,frame)||{};
       return [tag(run.v),frame,...["raw_grant","limit_grant","deadband_grant","ramped_grant","camera_grant","camera_jobs",
-        "current_misses","retained_misses","supply","edit_jobs"].map((k,i)=>i<4&&!row.target_us?"—":fmt(row[k],0))];
+        "current_misses","retained_misses","supply_free","supply_evictable","edit_jobs"].map((k,i)=>i<4&&!row.target_us?"—":fmt(row[k],0))];
     }));
 }
 function pin(value){
@@ -530,7 +653,7 @@ def main():
     embedded = json.dumps(report, allow_nan=False, separators=(",", ":")).replace("<", "\\u003c")
     (root / "graphs.json").write_text(json.dumps(summary, allow_nan=False, indent=2) + "\n", encoding="utf-8")
     (root / "graphs.html").write_text(HTML.replace("__REPORT__", embedded), encoding="utf-8")
-    print(f"Wrote {root / 'graphs.html'} and graphs.json for {sum(map(len, data.values()))} flights")
+    print(f"Wrote {root / 'graphs.html'}, graphs.json and {sum(map(len, data.values()))} admission CSVs")
 
 
 if __name__ == "__main__":

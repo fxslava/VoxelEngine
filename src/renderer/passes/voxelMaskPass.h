@@ -338,9 +338,11 @@ public:
                 data.world=builder.getTexture("GBuffer_WorldPos");
                 // The HDR consumer requests streaming only. Mask visualization
                 // continues to use the display target after tone mapping.
-                data.output=builder.getTexture(hdr ? "SceneColor" : "BackBuffer");
                 builder.read(data.world);
-                builder.writeRenderTarget(data.output,false);
+                if(!hdr) {
+                    data.output=builder.getTexture("BackBuffer");
+                    builder.writeRenderTarget(data.output,false);
+                }
             },
             [this,ctx,options,fallback=view.fallback,pool=active](const Data& data,rgExecutionContext& resources,d3d12CommandList& list) {
                 auto* cmd=list.getGraphicsCommandList();

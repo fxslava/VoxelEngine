@@ -40,7 +40,13 @@ class FoliageChecks(unittest.TestCase):
 
     def test_hdr_order(self):
         source = (ROOT / 'src/renderer/passes/standardPasses.cpp').read_text()
-        self.assertLess(source.index('lighting->integrate('), source.index('vegetation->add('))
+        self.assertLess(source.index('vegetation->add('), source.index('graph.addPass<LightGraphData>'))
+        self.assertLess(source.index('lighting->integrate('), source.index('cmdList.pushGraphicsConstants(leaves)'))
+        receiver = (ROOT / 'src/shaders/foliageLighting.hlsli').read_text()
+        self.assertNotIn('gatherLight(', receiver)
+        shader = (ROOT / 'src/shaders/lighting.hlsl').read_text()
+        self.assertLess(shader.index('if(hit.a>0)'), shader.index('probes=gatherLight('))
+        self.assertEqual(shader.count('probes=gatherLight('), 1)
         self.assertLess(source.index('vegetation->add('), source.index('meter->schedule('))
         self.assertLess(source.index('vegetation->add('), source.index('effects->bloom('))
         pipeline = (ROOT / 'src/renderer/passes/hybridPipeline.h').read_text()

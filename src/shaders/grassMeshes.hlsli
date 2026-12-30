@@ -207,7 +207,7 @@ FoliageOutput MeshPS(MeshPixel i) {
     // Keep the hard source cutoff for individual texels. Fractional coverage
     // resolves spatially and advances through eight phases only with TAA.
     float noise=frac(52.982*frac(dot(floor(i.p.xy),float2(.06711056,.00583715))));
-    float phase=cine[3].z>0 ? (frame&7u)*.375 : 0;
+    float phase=foliageTemporal!=0 ? (frame&7u)*.375 : 0;
     if(value.albedo.a<=frac(noise+phase)) discard;
     float4 color=float4(i.base.rgb*value.albedo.rgb/value.albedo.a,1);
     float4 filteredNormals=value.normalTint/value.albedo.a;
@@ -242,7 +242,7 @@ float4 MeshPS(MeshPixel i):SV_Target {
     float3 albedo=lerp(color.rgb,i.terrain.rgb,assetTint*i.terrain.a*tint);
     albedo=lerp(albedo,i.paint.rgb,i.paint.a*tint);
 #ifdef GRASS_HDR
-    return shadeFoliage(i.p.xy,i.world,albedo,n,i.support);
+    return storeFoliage(i.p.xy,i.clipW,i.world,albedo,n,i.support);
 #else
     float diffuse=.57+.43*abs(dot(normalize(n),float3(.36,.86,.36)));
     float3 result=sqrt(saturate(diffuse*albedo));

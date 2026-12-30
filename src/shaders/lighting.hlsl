@@ -92,6 +92,14 @@ float4 inspectionLight(float3 position, float3 N, float3 base, float occlusion,
     return w6Diagnostic(base*ambient+(base+highlight*spec)*direct+emission);
 }
 
+// Octahedral encoding stores the facing and support normals separately.
+float3 unpackLeafNormal(float2 uv) {
+    float2 p=2*uv-1;
+    float3 n=float3(p,1-abs(p.x)-abs(p.y));
+    if(n.z<0) n.xy=(1-abs(p.yx))*float2(p.x<0?-1:1,p.y<0?-1:1);
+    return normalize(n);
+}
+
 float4 PSMain(VSOutput input) : SV_Target {
 #ifdef W6_FILTER
     float4 worldPos = Textures[ld_worldPosTexIdx].Load(int3(input.position.xy,0));
@@ -110,6 +118,25 @@ float4 PSMain(VSOutput input) : SV_Target {
     float4 worldPos    = Textures[ld_worldPosTexIdx].Load(int3(input.position.xy,0));
 #endif
 
+    // Preserve opaque world position for feedback, picking and HiZ. Only
+    // replace this receiver after depth and alpha select a surviving leaf.
+    bool leaf=false;
+    float3 leafSupport=0;
+    [branch] if(extraData&1u) {
+        int3 pixel=int3(input.position.xy,0);
+        float4 hit=Textures[vbIdx].Load(pixel);
+        [branch] if(hit.a>0) {
+            leaf=true;
+            float2 ndc=input.uv*float2(2,-2)+float2(-1,1)-float2(cine[0].w,cine[1].w);
+            float3 ray=cine[0].xyz+ndc.x*cine[1].xyz+ndc.y*cine[2].xyz;
+            worldPos=float4(cameraPos.xyz+hit.a*ray,1);
+            albedoMetal=float4(hit.rgb,0);
+            float4 basis=Textures[chunkId].Load(pixel);
+            normalRough=float4(.5+.5*unpackLeafNormal(basis.xy),1);
+            leafSupport=unpackLeafNormal(basis.zw);
+            emissiveAo=float4(0,0,0,1);
+        }
+    }
     float3 albedo = albedoMetal.rgb;
     float metallic = albedoMetal.a;
     float3 N = normalRough.rgb * 2.0 - 1.0;
@@ -138,7 +165,7 @@ float4 PSMain(VSOutput input) : SV_Target {
     if(diag==2) return float4(saturate(log2(1+distance(worldPos.xyz,cameraPos.xyz))/12).xxx,1);
     if(diag==3) return float4(normalRough.rgb,1);
     float contact=1;
-    [branch] if(cine[20].x>=0)
+    [branch] if(!leaf && cine[20].x>=0)
         contact=Textures[uint(cine[20].x)].Load(int3(input.position.xy,0)).r;
     if(diag==4) return float4(contact.xxx,1);
     [branch] if(worldPos.w==1 && w6Enabled==2 && geoIsolated && w6View==0 &&
@@ -148,7 +175,7 @@ float4 PSMain(VSOutput input) : SV_Target {
                                lerp(96.,6.,roughness),emissive);
     }
     bool terrain=false;
-    float coat=0, coatRough=.36, transmission=0, visibility=1;
+    float coat=0, coatRough=.36, transmission=leaf ? asfloat(materialId) : 0, visibility=1;
     [branch] if(w6Enabled!=0) {
         if(worldPos.w<.5) return float4(w6View==0?w6Sky(input.uv):float3(.009,.013,.018),1);
         terrain=w6MaterialPixel(worldPos.w);
@@ -222,7 +249,7 @@ float4 PSMain(VSOutput input) : SV_Target {
         N=w6SurfaceNormal(input.uv,worldPos.xyz,normalize(N),visibility);
     float3 V = normalize(cameraPos.xyz - worldPos.xyz);
     float3 L = normalize(lightDir.xyz);
-    if(any(fixture.xyz)) {
+    if(!leaf && any(fixture.xyz)) {
         albedo=fixtureColor(worldPos.xyz);
         roughness=ao=1;
         metallic=transmission=coat=0;
@@ -230,7 +257,7 @@ float4 PSMain(VSOutput input) : SV_Target {
         N=normalize(normalRough.rgb*2-1);
     }
     uint cascade;
-    float3 geom=normalize(normalRough.rgb*2-1);
+    float3 geom=leaf ? leafSupport : normalize(normalRough.rgb*2-1);
     float sun=sunVisibility(worldPos.xyz,geom,pcf,cascade);
     [branch] if(lightingView==13) return float4(inspectSun(worldPos.xyz,geom,N,sun,cascade),1);
     if(lightingView==1) return float4(albedo,1);
@@ -247,7 +274,9 @@ float4 PSMain(VSOutput input) : SV_Target {
     float3 Lo = float3(0.0, 0.0, 0.0);
     float NdotL = max(dot(N, L), 0.0);
 
-    if (NdotL > 0.0) {
+    [branch] if(leaf) {
+        Lo=albedo*lightColor.rgb*(lightDir.w*NdotL*sun/PI);
+    } else if (NdotL > 0.0) {
         float NDF = DistributionGGX(N, H, roughness);
         float G   = GeometrySmith(N, V, L, roughness);
         float3 F  = fresnelSchlick(max(dot(H, V), 0.0), F0);
@@ -285,7 +314,9 @@ float4 PSMain(VSOutput input) : SV_Target {
 
         float NdotL_pl = max(dot(N, L_pl), 0.0);
 
-        if (NdotL_pl > 0.0) {
+        [branch] if(leaf) {
+            Lo+=albedo*radiance*((NdotL_pl+transmission*saturate(-dot(N,L_pl)))/PI);
+        } else if (NdotL_pl > 0.0) {
             float NDF = DistributionGGX(N, H_pl, roughness);
             float G   = GeometrySmith(N, V, L_pl, roughness);
             float3 F  = fresnelSchlick(max(dot(H_pl, V), 0.0), F0);
@@ -303,7 +334,7 @@ float4 PSMain(VSOutput input) : SV_Target {
     Lo+=albedo*(1-metallic)*environmentMoon(worldPos.xyz,N,geom,transmission,sun);
     if(lightingView==3) return float4(Lo,1);
     IndirectSample probes=(IndirectSample)0;
-    if(useProbes) probes=gatherLight(worldPos.xyz,N,geom);
+    [branch] if(useProbes && (!leaf || (extraData&2u))) probes=gatherLight(worldPos.xyz,N,geom);
     float3 indirect=diffuse*probes.flux.rgb*indirectScale;
     float3 skylight=environmentSky(worldPos.xyz,N,geom,probes);
     if(lightingView>=7) return float4(probeDebug(probes),1);

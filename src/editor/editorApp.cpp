@@ -2,6 +2,10 @@
 #include "editor/headlessRoute.h"
 #include "editor/qualificationFlight.h"
 #include "editor/editorApp.h"
+#ifdef VOXEL_DX12_ONLY
+#include "editor/mcpDispatcher.h"
+#include "editor/mcpTransport.h"
+#endif
 #include "editor/brushValidation.h"
 #include "editor/input/shortcutReplay.h"
 #include "editor/input/cinematicPresets.h"
@@ -804,6 +808,7 @@ namespace editor {
 
     bool EditorApp::applyHeadlessCamera(uint64_t frameIndex) {
 #ifdef VOXEL_DX12_ONLY
+        if (runOptions.headless && std::getenv("ISOLITH_MCP_INSTANCE") && frameIndex > 0) return true;
         if (runOptions.headless && ParameterReplay::holdCamera(frameIndex)) return true;
         if (runOptions.headless || std::getenv("ISOLITH_PRESENT_FLIGHT")) {
             static const auto qualificationFov=std::getenv("ISOLITH_REVIEW_FOV");
@@ -1885,6 +1890,16 @@ namespace editor {
     void EditorApp::run() {
         uint64_t frameCount = 0;
 #ifdef VOXEL_DX12_ONLY
+        McpDispatcher commands(*this);
+        McpTransport transport;
+        if (const auto* instance = std::getenv("ISOLITH_MCP_INSTANCE")) {
+            try { transport.start(instance); }
+            catch (const std::exception& e) {
+                LOG_ERROR("[MCP] {}", e.what());
+                bootStage = BootStage::Failed;
+                return;
+            }
+        }
         ParameterReplay parameters;
 #endif
         SplineReplay splineReplay;
@@ -1977,6 +1992,10 @@ namespace editor {
                 continue;
             }
 
+#ifdef VOXEL_DX12_ONLY
+            commands.tick();
+            transport.pump([&](const nlohmann::json& request) { return commands.dispatch(request); });
+#endif
             {
                 if (frameCount == 30 && !runOptions.switchScene.empty())
                     scene.beginOpen(runOptions.switchScene);

@@ -206,6 +206,7 @@ namespace editor {
     };
 
     class EditorApp {
+        friend class McpDispatcher;
     public:
         EditorApp();
         ~EditorApp();

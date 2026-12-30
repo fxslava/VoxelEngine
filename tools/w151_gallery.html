@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ISOLITH · Distribution field study</title>
+<style>
+:root{color-scheme:dark;--rule:#313f3b;--fg:#e7efe8;--muted:#a2b3ab;--a:#f6b877;--b:#86e0bc}
+*{box-sizing:border-box}body{background:#101715;color:var(--fg);font:15px/1.55 "Segoe UI",sans-serif;max-width:1300px;margin:auto;padding:0 4vw 64px}
+nav,.row{display:flex;align-items:center;gap:14px;flex-wrap:wrap}nav{border-bottom:1px solid var(--rule);padding:18px 0}
+nav b{letter-spacing:.22em;margin-right:auto}a{color:var(--b);text-underline-offset:4px}nav a{text-decoration:none}
+small,.kicker,th{font:12px/1.5 Consolas,monospace;letter-spacing:.085em;text-transform:uppercase;color:var(--muted)}
+h1,h2{font-weight:530;letter-spacing:-.044em;line-height:1.08;margin:8px 0 22px}h1{font-size:clamp(38px,5vw,64px)}h2{font-size:36px}
+section{padding-top:44px}.kicker{color:var(--b)}p{color:var(--muted);margin:12px 0}
+select,button{font:inherit;color:var(--fg);background:#19231f;border:1px solid #42564c;padding:8px 12px;border-radius:6px;max-width:100%;cursor:pointer}
+button:hover,select:hover,.chosen{border-color:var(--b)}input{accent-color:var(--b)}
+#stage{position:relative;overflow:hidden;margin-top:18px;background:#080e0c;border-radius:8px;--split:50%}
+#base{width:100%;display:block;max-height:72vh;object-fit:contain}#over{position:absolute;inset:0;height:100%;width:100%;object-fit:contain;clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+#divide{position:absolute;top:0;bottom:0;left:var(--split);border-left:2px solid #fff;box-shadow:0 0 8px #000}
+#divide:after{content:'◂ ▸';position:absolute;top:50%;width:39px;line-height:39px;background:white;border-radius:50%;color:#142019;text-align:center;transform:translate(-50%,-50%)}
+#swipe{position:absolute;inset:0;opacity:0;width:100%;height:100%;margin:0;cursor:ew-resize;touch-action:none}
+#stage:focus-within{outline:2px solid var(--b)}#strip{display:flex;gap:9px;overflow:auto;padding:12px 0}
+#strip button{padding:4px;flex:none;font-size:13px}#strip img{width:116px;height:65px;display:block;object-fit:cover}
+#caption{margin-left:auto}#links{margin-top:10px}#links span{display:inline-flex;gap:12px;margin-right:20px}
+.a,.a a{color:var(--a)}.b,.b a{color:var(--b)}#chart,.table{background:#151f1b;border:1px solid var(--rule);border-radius:9px;margin:15px 0;overflow:auto}
+#chart svg{width:100%;display:block;min-width:630px}#chart p{padding:12px}
+table{border-collapse:collapse;width:100%;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+td,th{padding:8px 13px;border-bottom:1px solid var(--rule)}td:first-child,th:first-child{text-align:left}
+th{background:#1c2823;position:sticky;top:0;z-index:2}tr:hover{background:#20372e}.table{max-height:510px}
+details{margin:15px 0;padding:15px 0;border-block:1px solid var(--rule)}summary{cursor:pointer}
+#numbers{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:8px}#numbers div{background:#1b2722;padding:14px;border-radius:6px}
+#numbers strong{display:block;font-size:20px;letter-spacing:-.02em;font-weight:500}
+[hidden]{display:none!important}.alert{color:var(--a)}
+</style>
+<nav><b>ISOLITH</b><a href="#gallery">Captures</a><a href="#performance">Performance</a><a href="#editing">Brushes</a><a id="library">Specimens ↗</a></nav>
+<section id="gallery">
+<div class="kicker">Field study &nbsp; / &nbsp; Wave 15.1 &nbsp; / &nbsp; Native DX12</div>
+<h1>Voxel-native distribution</h1>
+<div class="row"><select id="group" aria-label="Scene"></select><label><input type="checkbox" id="ui"> Editor UI</label>
+<button id="prev" aria-label="Previous shot">←</button><button id="next" aria-label="Next shot">→</button><b id="caption"></b></div>
+<div id="stage"><img id="base" alt="Scene capture"><img id="over" alt="Control capture"><div id="divide"></div>
+<input aria-label="Control share" type="range" id="swipe" value="50"></div>
+<div id="links" class="row"></div><p id="note"></p><div id="strip"></div>
+</section>
+<section id="performance"><div class="kicker">RTX 5070 &nbsp; / &nbsp; Release &nbsp; / &nbsp; Uncapped</div>
+<h2>Frame timings</h2>
+<div class="row"><select id="test" aria-label="Benchmark"></select><select id="segment" aria-label="Motion"><option value="flight">Flight</option><option value="ground">Stationary ground</option><option value="all">Entire sample</option></select>
+<select id="metric" aria-label="Chart metric"></select></div>
+<p id="match"></p><div id="numbers"></div><div id="chart"></div>
+<div class="row" id="legend"></div>
+<p>Amber shows Wave 15. Mint shows Wave 15.1. An em dash indicates unavailable data. The chart uses individual frames. Table percentiles use the selected window.</p>
+<div id="stats"></div><div id="memory"></div>
+<details><summary>All generation frames and measurement notes</summary><p>Generation statistics cover all frames with new candidate slots and GPU timings, including warm-up.</p><div id="active"></div><div id="definitions"></div></details>
+</section>
+<section id="editing"><div class="kicker">Interactive replay</div><h2>Brush response</h2>
+<select id="edit" aria-label="Paint replay"></select><div id="edits"></div></section>
+<nav id="archive"></nav>
+<script>
+const data=/*PAYLOAD*/, m=data.metrics, groups=data.groups;
+const $=id=>document.getElementById(id), esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const sides=['control','voxel'], names=['Wave 15','Wave 15.1'], classes=['a','b'];
+const link=(url,text)=>'<a target="_blank" rel="noopener" href="'+esc(url)+'">'+esc(text)+' ↗</a>';
+const options=(id,list)=>$(id).innerHTML=list.map(([v,t])=>'<option value="'+esc(v)+'">'+esc(t)+'</option>').join('');
+$('library').href=data.slot+'/integration/docs/w15-botany/index.html?bakes=../../../Wave15Vegetation/library';
+$('archive').innerHTML=link(data.reports+'/','Run folders')+(data.hasMetrics?link(data.reports+'/metrics.json','Metrics JSON'):'')+
+(data.demos?link(data.slot+'/demos/runs.json','Demo manifest'):'')+link(data.slot+'/integration/docs/w151-residency.md','Residency');
+let index=0;
+function shot(delta=0){
+ const g=groups[+$('group').value], shots=g.shots;
+ index=(index+delta+shots.length)%shots.length;
+ const [label,a,b]=shots[index], both=!!(a&&b);
+ const url=i=>i&&($('ui').checked&&i[1]||i[0]);
+ $('base').src=url(b||a);
+ $('over').hidden=$('divide').hidden=$('swipe').hidden=!both;
+ if(both)$('over').src=url(a);
+ $('caption').textContent=label+'   ·   '+(index+1)+' / '+shots.length;
+ $('links').innerHTML=[a,b].map((i,n)=>i?'<span class="'+classes[n]+'">'+link(url(i),names[n]+(both?(n?' · right':' · left'):'')+($('ui').checked&&i[1]?' · UI':''))+link(i[2],'Receipt')+'</span>':'').join('');
+ $('note').textContent=g.note+(both?' · Drag the divider or use arrow keys to compare.':'');
+ const buttons=$('strip').querySelectorAll('button');
+ buttons.forEach((b,i)=>b.className=i===index?'chosen':'');
+ const btt=buttons[index], strip=$('strip');
+ strip.scrollLeft=btt.offsetLeft-strip.offsetLeft-(strip.clientWidth-btt.offsetWidth)/2;
+}
+function scene(){
+ const g=groups[+$('group').value]; index=0;
+ $('ui').checked=g.ui;
+ $('strip').innerHTML=g.shots.map(([label,a,b])=>'<button><img loading="lazy" alt="" src="'+esc((b||a)[0])+'">'+esc(label)+'</button>').join('');
+ $('strip').querySelectorAll('button').forEach((b,i)=>b.onclick=()=>{index=i;shot()});
+ shot();
+}
+if(groups.length){
+ options('group',groups.map((g,i)=>[i,g.title]));
+ $('group').onchange=scene;
+ $('ui').onchange=()=>shot();
+ $('prev').onclick=()=>shot(-1);$('next').onclick=()=>shot(1);
+ const split=()=>$('stage').style.setProperty('--split',$('swipe').value+'%');
+ $('swipe').oninput=split;
+ const move=e=>{const r=$('stage').getBoundingClientRect();$('swipe').value=(e.clientX-r.left)*100/r.width;split()};
+ $('swipe').onpointerdown=e=>{e.preventDefault();$('swipe').focus();$('swipe').setPointerCapture(e.pointerId);move(e)};
+ $('swipe').onpointermove=e=>{if($('swipe').hasPointerCapture(e.pointerId))move(e)};
+ scene()
+}else $('gallery').hidden=true;
+const fmt=x=>Number.isFinite(x)?x.toLocaleString('en-US',{maximumFractionDigits:Math.abs(x)<.01?6:3}):'—';
+const union=lists=>[...new Set(lists.flat())];
+const table=(header,rows)=>'<div class="table"><table><thead><tr>'+header.map(h=>'<th>'+esc(h)+'</th>').join('')+'</tr></thead><tbody>'+
+rows.map(row=>'<tr>'+row.map((v,i)=>'<td class="'+(i?classes[(i-1)%2]:'')+'">'+v+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
+function summary(pair){
+ const keys=union(pair.map(o=>Object.keys(o||{}).filter(k=>Array.isArray(o[k]))));
+ if(!keys.length)return '';
+ const rows=keys.map(k=>[esc(k),...[0,1,2,3].flatMap(q=>pair.map(o=>fmt(o?.[k]?.[q]))),...pair.map(o=>fmt(o?.[k]?o.samples?.[k]??o.n:null))]);
+ return table(['Counter',...['P50','P95','P99','Max','N'].flatMap(k=>[k+' · 15',k+' · 15.1'])],rows)
+}
+function scalars(pair){
+ const keys=union(pair.map(o=>Object.keys(o||{}).filter(k=>Number.isFinite(o[k]))));
+ return table(['Metric',...names],keys.map(k=>[esc(k),...pair.map(o=>fmt(o?.[k]))]))
+}
+const labels={gpu:'GPU frame',cpu:'CPU frame',scene:'Scene',vegetation:'Vegetation',density:'Surface density',placement:'Placement'};
+const title=k=>labels[k]?labels[k]+' (ms)':k;
+function chart(runs,k,lo,hi){
+ const lines=runs.map(r=>(r?.series||[]).filter(v=>v.frame>=lo&&v.frame<=hi&&Number.isFinite(v[k])));
+ const max=Math.max(...lines.flat().map(v=>v[k]),.001)*1.08;
+ const X=f=>96+860*(f-lo)/(hi-lo),Y=v=>238-209*v/max;
+ let s='<svg viewBox="0 0 1000 280" role="img" aria-label="'+esc(title(k))+' by frame"><g fill="#a2b3ab" font-size="14" font-family="Consolas,monospace">';
+ for(let i=0;i<=4;i++){
+  const y=Y(i*max/4), f=Math.round(lo+(hi-lo)*i/4);
+  s+='<path stroke="#30423a" d="M96 '+y+'h860"/><text x="84" y="'+(y+5)+'" text-anchor="end">'+fmt(i*max/4)+'</text><text x="'+X(f)+'" y="263" text-anchor="middle">'+f+'</text>';
+ }
+ lines.forEach((line,i)=>{
+  const color=i?'#86e0bc':'#f6b877';
+  s+='<path stroke="'+color+'" fill="none" stroke-width="2.3" d="'+line.map((v,j)=>(line[j-1]?.frame===v.frame-1?'L':'M')+X(v.frame)+' '+Y(v[k])).join(' ')+'"/>';
+  s+=line.map(v=>'<circle fill="'+color+'" cx="'+X(v.frame)+'" cy="'+Y(v[k])+'" r="3"><title>'+names[i]+' · Frame '+v.frame+' · '+fmt(v[k])+'</title></circle>').join('');
+ });
+ $('chart').innerHTML=lines.flat().length?s+'</g></svg>':'<p>No samples in this window.</p>';
+}
+function benchmark(){
+ const key=$('test').value,c=m.cases[key], runs=sides.map(side=>c[side]);
+ const windowName=$('segment').value, [lo,hi]=m.windows[windowName], pair=runs.map(r=>r?.[windowName]);
+ const metric=$('metric').value||'gpu';
+ const keys=union(runs.flatMap(r=>(r?.series||[]).map(v=>Object.keys(v)))).filter(k=>k!=='frame');
+ options('metric',keys.map(k=>[k,title(k)]));
+ $('metric').value=keys.includes(metric)?metric:'gpu';
+ const status=c.matched?'Matched replay':runs.every(Boolean)?'Unmatched runs':'Single run';
+ $('match').className=c.matched?'':'alert';
+ $('match').textContent=[status,c.scene,c.mode,c.lighting,c.width+' × '+c.height,'Frames '+lo+'–'+hi,...c.issues,
+ c.control&&!c.control.grassActive?'Wave 15 vegetation inactive':'',key.startsWith('legacy')?'Wave 15.1 height mode':''].filter(Boolean).join(' · ');
+ $('numbers').innerHTML=['gpu','cpu','vegetation','visible'].map(k=>'<div><small>'+title(k)+' · P50</small><strong>'+pair.map((r,i)=>'<span class="'+classes[i]+'">'+fmt(r?.[k]?.[0])+'</span>').join(' / ')+'</strong></div>').join('');
+ chart(runs,$('metric').value,lo,hi);
+ $('legend').innerHTML=runs.map((r,i)=>r?'<span class="'+classes[i]+'">'+link(data.reports+'/'+sides[i]+'/'+key+'/run.json',names[i]+' · '+r.commit.slice(0,8))+' · '+fmt(pair[i]?.fps)+' FPS</span>':'').join('');
+ $('stats').innerHTML=summary(pair);
+ $('memory').innerHTML='<h3>Run allocation and throughput</h3>'+scalars(runs);
+ $('active').innerHTML=summary(runs.map(r=>r?.active));
+}
+const cases=Object.keys(m.cases||{});
+if(cases.length){
+ options('test',cases.map(k=>[k,k]));
+ $('test').value=cases.includes('mixed-full-1080')?'mixed-full-1080':cases[0];
+ $('test').onchange=$('segment').onchange=$('metric').onchange=benchmark;
+ $('definitions').innerHTML=Object.entries(m.definitions).map(([k,v])=>'<p><b>'+esc(k)+'</b> · '+esc(v)+'</p>').join('');
+ benchmark();
+}else $('performance').hidden=true;
+function edit(){
+ const pair=sides.map(x=>m.edits[$('edit').value][x]);
+ $('edits').innerHTML='<p>Injected press to first revised field sample and renderer return. Times exclude display scanout.</p>'+
+ ['density','erase','color'].map(k=>'<h3>'+k.toUpperCase()+'</h3>'+scalars(pair.map(o=>o?.latency?.[k]))).join('')+
+ ['density','color'].map(k=>{const v=pair.map(o=>o?.[k]);return '<details><summary>'+k.toUpperCase()+' · changed frames</summary>'+scalars(v)+summary(v)+'</details>'}).join('');
+}
+if(Object.keys(m.edits||{}).length){options('edit',Object.keys(m.edits).map(k=>[k,k]));$('edit').onchange=edit;edit()}
+else $('editing').hidden=true;
+</script>
+</html>

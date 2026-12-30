@@ -1,5 +1,6 @@
 #include "core/vgTrace.h"
 #pragma once
+#include "core/assetInput.h"
 #include "renderer/passes/voxelMaskPass.h"
 #include "renderer/passes/grassEdits.h"
 #include "renderer/passes/grassSurface.h"
@@ -431,7 +432,10 @@ class GrassPass {
     }
     bool loadSeed() {
         if(heights) return true;
-        std::ifstream input(core::getAssetFullPath("Mountain.grass.f32"),std::ios::binary);
+        auto file=std::filesystem::path(core::getAssetFullPath("Mountain.grass.f32"));
+        if(!std::filesystem::is_regular_file(file))
+            file=core::assetInput("assets/distributions/Mountain.grass.f32");
+        std::ifstream input(file,std::ios::binary);
         if(!input) return false;
         constexpr U bytes=4097*4097*4;
         heights=allocate(bytes,D3D12_HEAP_TYPE_UPLOAD,L"Mountain distribution seed");

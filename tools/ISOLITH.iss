@@ -6,7 +6,7 @@
 #define Product "ISOLITH Editor"
 #define ProductId "ISOLITH.Editor"
 #define Editor "EditorApp.exe"
-#define Startup "--backend dx12 --scene assets/scenes/Mountain.scene --initial-camera 0 69.94 -30 0.30 6"
+#define Startup "--backend dx12 --scene assets/scenes/Mountain.scene --initial-camera -105.47 32.24 17 .22 3"
 
 [Setup]
 AppId={code:InstallIdentity}

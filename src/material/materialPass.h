@@ -9,6 +9,7 @@
 #include "material/geologySource.h"
 #include "material/vegetationUpload.h"
 #include "material/meadowTile.h"
+#include "core/assetInput.h"
 #endif
 #include "material/terrainMaterialView.h"
 #include "core/graphicsOptions.h"
@@ -715,8 +716,10 @@ class MaterialPass {
         if(!triedTile && wave6::settings.vegetationStyle>0 && wave6::settings.vegetationStyle!=5 && wave6::settings.vegetationStyle!=6) {
             triedTile=true;
             const char* path=std::getenv("ISOLITH_VEGETATION_TILE");
-            if(path && *path) {
-                try { tile=wave6::MeadowTile::load(path); }
+            const auto source=path ? std::filesystem::path(path)
+                : core::assetInput("assets/distributions/meadow-0-1024.isotile");
+            if((path && *path) || (!path && wave6::settings.vistaMode && std::filesystem::is_regular_file(source))) {
+                try { tile=wave6::MeadowTile::load(source); }
                 catch(const std::exception& e) { LOG_WARN("[Meadow] {}. Keeping the analytic footprint.",e.what()); }
             }
             if(tile.side) {

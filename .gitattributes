@@ -36,3 +36,10 @@ Wave15Vegetation/*/lod*.json filter=lfs diff=lfs merge=lfs -text
 Wave15Vegetation/*/*.png filter=lfs diff=lfs merge=lfs -text
 Wave15Vegetation/library/*.isodist filter=lfs diff=lfs merge=lfs -text
 assets/sky/*.bin filter=lfs diff=lfs merge=lfs -text
+assets/scenes/Mountain.scene text eol=lf
+assets/scenes/**/*.vvc filter=lfs diff=lfs merge=lfs -text
+assets/scenes/**/*.vvm filter=lfs diff=lfs merge=lfs -text
+assets/scenes/**/*.vvf filter=lfs diff=lfs merge=lfs -text
+assets/distributions/*.isodist filter=lfs diff=lfs merge=lfs -text
+assets/distributions/*.isotile filter=lfs diff=lfs merge=lfs -text
+assets/distributions/*.f32 filter=lfs diff=lfs merge=lfs -text

@@ -39,5 +39,20 @@
       -50.0,
       -1000.0
     ]
+  },
+  "voxelColormap": {
+    "version": 1,
+    "file": "Mountain.Color.L2.vvc",
+    "fallback": [
+      0.10719438757817912,
+      0.1045614595996156,
+      0.07450734063167985
+    ]
+  },
+  "voxelMasks": {
+    "file": "Mountain.L2.vvm",
+    "channelNames": [
+      "Vegetation"
+    ]
   }
 }

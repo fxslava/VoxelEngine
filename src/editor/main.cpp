@@ -428,6 +428,15 @@ namespace {
 int editor::runNativeEditor(Microsoft::WRL::ComPtr<ID3D12InfoQueue>* debugQueue) {
     auto options = parseCommandLine();
     if (options.startupScene.empty()) options.startupScene = "assets/scenes/Mountain.scene";
+    if (options.startupScene=="assets/scenes/Mountain.scene" && !options.headlessCameraSet &&
+        !options.headless && options.terrainScript.empty() && !options.exerciseCamera && !options.exerciseSculpt) {
+        options.headlessCameraSet=true;
+        options.headlessEye[0]=-105.47f;
+        options.headlessEye[1]=32.24f;
+        options.headlessEye[2]=17.f;
+        options.headlessPitch=.22f;
+        options.headlessPivot=3.f;
+    }
     if (renderer::isPageFeedbackMode(options.viewMode))
         throw std::invalid_argument("PageID feedback views require the CUDA editor");
     if (options.exerciseDeviceRemoval && (!options.headless || options.exitAfterFrame < 65))

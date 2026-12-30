@@ -28,6 +28,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#ifdef VOXEL_DX12_ONLY
+#include "editor/proceduralPanel.inl"
+#endif
 
 namespace {
     bool sameVoxelSettings(const core::GlobalVoxelSettings& a,
@@ -115,6 +118,7 @@ namespace editor {
         };
         h.ReadLineFn=[](ImGuiContext*,ImGuiSettingsHandler*,void* entry,const char* line) {
             auto& ui=*static_cast<EditorUI*>(entry);
+            ui.procedural.read(line);
             auto flags=ui.workspaceFlags();
             if(std::strncmp(line,"Panels=",7)==0 && std::strlen(line+7)==flags.size()) {
                 for(size_t i=0;i<flags.size();++i)
@@ -130,6 +134,7 @@ namespace editor {
             auto& ui=*static_cast<EditorUI*>(handler->UserData);
             buffer->append("[Isolith][Workspace]\nPanels=");
             for(auto* flag:ui.workspaceFlags()) buffer->append(*flag ? "1" : "0");
+            ui.procedural.write(buffer);
             if(ui.terrain) {
                 buffer->append("\nSculpt=");
                 buffer->append(ui.terrain->workspaceState(false).c_str());
@@ -341,6 +346,9 @@ namespace editor {
         if(scene && (scene->selection()!=before ||
            (sceneHierarchy.isOutlinerFocused() && ImGui::IsMouseClicked(0)))) w.details=DetailsKind::Object;
         w.frameDetails=w.details;
+#ifdef VOXEL_DX12_ONLY
+        if(scene) procedural.draw(*scene,terrain,viewportPanel,currentMode==EditorMode::Edit && !input.busy);
+#endif
         if(showDetails && w.frameDetails==DetailsKind::Object) sceneHierarchy.drawInspector(&showDetails);
         if (sceneHierarchy.splines.active()) {
             viewportPanel.setSculptMode(false);
@@ -461,6 +469,12 @@ namespace editor {
         input.hasSelection = viewportPanel.workspace.details==DetailsKind::Object && scene && scene->hasSelection();
         input.canUndo = undo && undo->canUndo();
         input.canRedo = undo && undo->canRedo();
+#ifdef VOXEL_DX12_ONLY
+        if(procedural.ownsHistory()) {
+            input.canUndo=procedural.canHistory(false);
+            input.canRedo=procedural.canHistory(true);
+        }
+#endif
         input.canPlay = !kProceduralEditor;
         input.captured |= view.gizmoActive || (scene && scene->fileBusy());
         static const bool trace = std::getenv("ISOLITH_TRACE_INPUT") != nullptr;
@@ -498,6 +512,12 @@ namespace editor {
             keyboard.invoke(menuHistory, input);
             menuHistory = EditorAction::None;
         }
+#ifdef VOXEL_DX12_ONLY
+        if(procedural.ownsHistory() && scene) {
+            if(keyboard.consume(EditorAction::Undo)) procedural.history(false,*scene);
+            if(keyboard.consume(EditorAction::Redo)) procedural.history(true,*scene);
+        }
+#endif
         if (keyboard.consume(EditorAction::Settings)) {
             showEditorSettings = true;
             ImGui::SetWindowFocus("Editor Settings");
@@ -598,6 +618,7 @@ namespace editor {
             appendTab("Sculpt Brushes","Sculpt","Console");
             appendTab("Paint Brushes","Sculpt Brushes","Console");
             appendTab("Inspection","Sculpt Brushes","Console");
+            appendTab("Procedural Materials","Sculpt Brushes","Console");
         }
 #endif
         ImGui::DockSpace(dockspaceId, ImVec2(0.0f, -reserved), ImGuiDockNodeFlags_None);
@@ -625,6 +646,7 @@ namespace editor {
             ImGui::DockBuilderDockWindow("Sculpt Brushes",left);
             ImGui::DockBuilderDockWindow("Paint Brushes",left);
             ImGui::DockBuilderDockWindow("Inspection",left);
+            ImGui::DockBuilderDockWindow("Procedural Materials",left);
             ImGui::DockBuilderDockWindow("Sculpt Layers",rightTop);
             ImGui::DockBuilderDockWindow("Voxel Fields",rightTop);
         }
@@ -665,6 +687,14 @@ namespace editor {
             const bool editingTerrain = viewportPanel.isSculptMode();
             const auto item = [&](EditorAction action, const char* label, const char* detail, bool available) {
                 std::string text = label;
+#ifdef VOXEL_DX12_ONLY
+                if(procedural.ownsHistory()) {
+                    text+=" material edit";
+                    if(ImGui::MenuItem(text.c_str(),keyboard.labelFor(action),false,
+                       editable && procedural.canHistory(action==EditorAction::Redo))) menuHistory=action;
+                    return;
+                }
+#endif
                 if (viewportPanel.isFieldMode()) text += " field stroke";
                 else if (editingTerrain) text += " terrain edit";
                 else if (detail) text += std::string(" ") + detail;
@@ -690,6 +720,7 @@ namespace editor {
             ImGui::MenuItem("Sculpt Brushes", nullptr, &w.showSculpt);
             ImGui::MenuItem("Paint Brushes", nullptr, &w.showPaint);
             ImGui::MenuItem("Inspection", nullptr, &w.showInspection);
+            procedural.menu();
             ImGui::MenuItem("Toolbar labels", nullptr, &w.captions);
 #endif
             ImGui::MenuItem("Details",           nullptr, &showDetails);
@@ -871,7 +902,17 @@ namespace editor {
         auto slider=[&](const char* label,float& v,float limit,float lo=0.f) {
             return ImGui::SliderFloat(label,&v,lo,limit,"%.3f",clamp);
         };
+#ifdef VOXEL_DX12_ONLY
+        // Explicit material assignments control the ridge selection in bound mode.
+        const bool bound=s.preset==0 && !isolith::materials::current().layers.empty();
+        ImGui::BeginDisabled(bound);
+#endif
         bool bake=ImGui::Checkbox("Reddish Granite on ridges", &s.granite);
+#ifdef VOXEL_DX12_ONLY
+        ImGui::EndDisabled();
+        if(bound) ImGui::TextDisabled("Edit layers in Procedural Materials");
+        else
+#endif
         ImGui::TextDisabled("Ridge preset    %s",s.granite?"Reddish Granite":"Sandstone");
         bake |= ImGui::Combo("Distribution",&s.preset,
             "Bound fields\0Rock 07\0Ridge preset\0Talus\0Sand\0Rounded gravel\0");

@@ -2,7 +2,7 @@
 #include <imgui_internal.h>
 
 namespace editor {
-enum class DetailsKind { Object, Sculpt, Field };
+enum class DetailsKind { Object, Sculpt, Field, Material };
 
 struct Workspace {
     DetailsKind details = DetailsKind::Object, frameDetails = DetailsKind::Object;

@@ -126,6 +126,8 @@ namespace renderer {
         DirectX::XMUINT4 vegTexture;
         DirectX::XMFLOAT4 vegGrainParams,vegMorph,vegStatsParams;
         DirectX::XMFLOAT4 vistaContact,vistaSurface;
+        DirectX::XMUINT4 astroView,astroMeta;
+        DirectX::XMFLOAT4 astroAxis,astroGain,astroOptics;
     };
 
     static_assert(offsetof(LightingData, cine)==512, "Cinematic shader constants drifted");

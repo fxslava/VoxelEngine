@@ -208,6 +208,22 @@ namespace editor::lighting {
             changed |= ImGui::ColorEdit3("Horizon",e.horizon.data(),ImGuiColorEditFlags_Float);
             changed |= ImGui::SliderFloat("Brightness",&e.nightBrightness,0,4,"%.3f",logScale);
             changed |= ImGui::SliderFloat("Stars",&e.stars,0,8,"%.2f x",clamp);
+            if(ImGui::TreeNode("Astronomical sky")) {
+                changed |= ImGui::SliderFloat("Celestial rotation",&e.skyRotation,0.0f,360.0f,"%.2f deg",clamp);
+                changed |= ImGui::SliderFloat("Polar tilt",&e.skyTilt,-90.0f,90.0f,"%.2f deg",clamp);
+                changed |= ImGui::SliderFloat("Sidereal time",&e.siderealTime,0.0f,24.0f,"%.3f h",clamp);
+                changed |= ImGui::SliderFloat("Horizon extinction",&e.skyExtinction,0.0f,4.0f,"%.2f x",clamp);
+                changed |= ImGui::SliderFloat("Stellar halo",&e.starHalo,0.0f,0.6f,"%.2f",clamp);
+                changed |= ImGui::SliderFloat("Diffraction spikes",&e.starSpikes,0.0f,0.3f,"%.2f",clamp);
+                changed |= ImGui::SliderFloat("Scintillation",&e.scintillation,0.0f,1.0f,"%.2f",clamp);
+                changed |= ImGui::SliderFloat("Star saturation",&e.stellarSaturation,0.0f,2.0f,"%.2f",clamp);
+                changed |= ImGui::SliderFloat("Star exposure",&e.stellarExposure,-6.0f,6.0f,"%.2f EV",clamp);
+                changed |= ImGui::SliderFloat("Milky Way",&e.milkyWay,0.0f,8.0f,"%.2f x",clamp);
+                changed |= ImGui::SliderFloat("Galaxy saturation",&e.galaxySaturation,0.0f,2.0f,"%.2f",clamp);
+                changed |= ImGui::SliderFloat("Galaxy exposure",&e.galaxyExposure,-6.0f,6.0f,"%.2f EV",clamp);
+                ImGui::TextWrapped("Both layers rotate together. The reference meridian advances by 15 degrees per sidereal hour.");
+                ImGui::TreePop();
+            }
         }
         if (ImGui::CollapsingHeader("Sky bounce")) {
             if (!e.enabled || !s.gi)

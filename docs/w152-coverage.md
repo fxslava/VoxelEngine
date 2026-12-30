@@ -60,8 +60,17 @@ times admission weight the linear pigment sum. Apply explicit color edits
 according to the paint response before averaging. Underlying geology stays
 available to near vegetation and contributes through uncovered ground.
 Optical depth sums across overlapping layers. The shader converts that sum
-to coverage using 1 − exp(−depth × strength × level gain × grazing gain),
-with a stable small-argument expansion, then applies the representation ramp.
+to coverage using 1 − exp(−depth × strength × level gain × grazing gain × ramp),
+with a stable small-argument expansion. The ramp operates on projected area before
+overlap. If d is the smooth distance ramp and g is one minus the absolute view
+cosine, the area ramp is d² × (1 + (1 − d) × (1 − g)), multiplied by the LOD ramp.
+This delays filling gaps at shallow angles. The grazing multiplier is
+1 + gain × g × (1 + g) / 2. Extra projected blade area uses the two stem vertices
+and one tip of the actual procedural triangle for its average pigment. This leaves
+the orthographic footprint and the persistent asset colors unchanged. The normal
+slider mixes the covered part of the geological perturbation toward the terrain
+surface normal plus the projected leaf detail. This continues after the normal
+map itself has filtered to its mean.
 Neither gain writes into material residency or changes brush density.
 
 For authored volume masks the upload also builds sparse 4×4, 16×16 and

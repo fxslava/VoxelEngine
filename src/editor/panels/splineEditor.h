@@ -22,11 +22,13 @@ public:
                     ModelQuery& query, EditorShortcuts& shortcuts);
     bool active() const { return editing; }
     bool dragging() const { return gesture.part != Part::None; }
+    void editSelected() { if(!editing && target()) toggle(); }
     void finish();
     void cancelDrag() { endDrag(true); }
     static void icon(ImVec2 p, float size, ImU32 color);
     bool toolbar();
-    void overlay(DirectX::FXMMATRIX viewProjection, ImVec2 origin, ImVec2 size, bool hovered);
+    void overlay(DirectX::FXMMATRIX viewProjection, ImVec2 origin, ImVec2 size, bool hovered,
+                 float distanceStep=0,float angleStep=0);
     void translate(const DirectX::XMFLOAT4X4& view, const DirectX::XMFLOAT4X4& projection,
                    bool hovered, bool local, float snap);
     ImVec2 tangentHandle() const { return tangentPoint; }
@@ -83,6 +85,7 @@ private:
     std::weak_ptr<compute::svo::VoxelDataProvider> vistaSource;
     uint64_t vistaHandle = 0;
     ImVec2 origin{}, size{}, press{};
+    float profileSnap=0,rollSnap=0;
     DirectX::XMFLOAT4X4 screenToObject{};
 };
 }

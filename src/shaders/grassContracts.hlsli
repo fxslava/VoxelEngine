@@ -48,6 +48,10 @@ cbuffer GrassMaterial : register(b2) {
     float4 w6Grid;
     uint materialRevision,materialPublication,legacyTint; float grassInfluence;
     float3 grassColor; float grassBrightness;
+#ifdef GRASS_HDR
+    float2 foliageJitter; uint foliageTemporal, foliagePad;
+    row_major float4x4 foliagePreviousVP;
+#endif
 };
 struct FieldInfo { float3 origin; float pitch; uint offset,buckets,linearFilter,padding; };
 cbuffer GrassColormap : register(b3) {

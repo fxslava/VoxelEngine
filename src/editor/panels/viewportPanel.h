@@ -4,6 +4,7 @@
 #include "editor/input/editorShortcuts.h"
 #include "editor/panels/sectionGizmo.h"
 #include "editor/panels/boxGizmo.h"
+#include "editor/panels/parameterGizmo.h"
 #include "core/engineContext.h"
 #include "core/renderContracts.h"
 
@@ -119,6 +120,7 @@ namespace editor {
             workspace.brushes(true,!isFieldMode() || workspace.paintTool!=tool);
             workspace.selectPaintTarget=true;
             workspace.paintTool=tool;
+            if(distributionTool(tool)) workspace.revealTerrainLayers=true;
             workspace.paintNotice.clear();
             using Family=BrushController::Family;
             brushes->select(distributionTool(tool) ? Family::Distribution : colorTool(tool) ? Family::Color : Family::Scalar);
@@ -149,7 +151,8 @@ namespace editor {
 
         using Mode = BrushController::Mode;
         Mode editMode() const { return brushes?brushes->mode():Mode::Selection; }
-        bool manipulating() const { return gizmoWasUsing || cancellingGizmo; }
+        ParameterGizmo parameters;
+        bool manipulating() const { return gizmoWasUsing || cancellingGizmo || parameters.dragging(); }
         void switchMode(Mode mode,int operation=0);
         void temporarySelection(bool held) { if(brushes) brushes->temporarySelection(held); }
         int operation() const { return brushes?brushes->operation():kGizmoTranslate; }

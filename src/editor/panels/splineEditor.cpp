@@ -1,4 +1,5 @@
 #include "editor/panels/splineEditor.h"
+#include "editor/panels/parameterHandle.h"
 #include "compute/svo/splineField.h"
 #include "editor/commands/editorUndo.h"
 #include "editor/input/editorShortcuts.h"
@@ -307,18 +308,19 @@ void SplineEditor::drag(Spline& spline) {
 void SplineEditor::applyDrag(Spline& spline, Vec offset, ImVec2 mouse) {
     if (!before) before = spline;
     if (spline.points.size()!=before->points.size()) { endDrag(); return; }
-    const float scale = 1+dot(mouse,gesture.axis)/std::max(1.f,dot(gesture.axis,gesture.axis));
+    using parameter::Kind;
+    const float change=dot(mouse,gesture.axis)/std::max(1.f,dot(gesture.axis,gesture.axis));
     for (auto index : selection) {
         const auto& old = before->points[index];
         auto& p = spline.points[index];
-        if (gesture.part==Part::Knot) p.position = add(old.position,offset);
+        if (gesture.part==Part::Knot) p.position=parameter::pointDrag(Kind::Point,old.position,offset);
         if (gesture.part==Part::Tangent)
-            p.tangent = add(SplineSweep::tangent(*before,index),offset,3.f);
-        if (gesture.part==Part::Roll) p.roll = old.roll+mouse.x*.5f;
+            p.tangent=parameter::pointDrag(Kind::Direction,SplineSweep::tangent(*before,index),offset,3.f);
+        if (gesture.part==Part::Roll) p.roll=parameter::profileDrag(Kind::Angle,old.roll,mouse.x*.5f,rollSnap);
         if (gesture.part==Part::Width || gesture.part==Part::Height) {
-            if (spline.profile==Profile::Circle) p.radius = std::clamp(old.radius*scale,.01f,10000.f);
-            else if (gesture.part==Part::Width) p.width = std::clamp(old.width*scale,.01f,10000.f);
-            else p.height = std::clamp(old.height*scale,.01f,10000.f);
+            if (spline.profile==Profile::Circle) p.radius=parameter::profileDrag(Kind::Radius,old.radius,change,profileSnap);
+            else if (gesture.part==Part::Width) p.width=parameter::profileDrag(Kind::Profile,old.width,change,profileSnap);
+            else p.height=parameter::profileDrag(Kind::Profile,old.height,change,profileSnap);
         }
     }
     // Refine the handle neighbourhood during direct manipulation. Long
@@ -546,7 +548,12 @@ void customOutline(const compute::svo::CsgNode& node, const compute::svo::Spline
 }
 }
 
-void SplineEditor::overlay(FXMMATRIX viewProjection, ImVec2 topLeft, ImVec2 extent, bool hovered) {
+void SplineEditor::overlay(FXMMATRIX viewProjection, ImVec2 topLeft, ImVec2 extent, bool hovered,
+                           float distanceStep,float angleStep) {
+    if(!dragging()) {
+        profileSnap=distanceStep;
+        rollSnap=angleStep;
+    }
     hit = {};
     tangentPoint = {};
     for (auto& point : scalarPoints) point = {};
@@ -642,7 +649,22 @@ void SplineEditor::overlay(FXMMATRIX viewProjection, ImVec2 topLeft, ImVec2 exte
                 bool over = hovered && dot(d,d)<100.f && !dragging();
                 if (over) hit = {part,i,.5f,axis,w};
                 draw->AddCircleFilled(at,radius+2,ink);
-                draw->AddCircleFilled(at,radius,over ? IM_COL32_WHITE : color);
+                const bool captured=dragging() && gesture.index==i && gesture.part==part;
+                draw->AddCircleFilled(at,radius,captured ? gold : over ? IM_COL32_WHITE : color);
+                if(captured) {
+                    draw->AddCircle(at,radius+4,gold,18,1.5f);
+                    const auto& point=spline->points[i];
+                    if(part==Part::Roll) ImGui::SetTooltip("Roll  %.2f deg",point.roll);
+                    else if(part==Part::Width || part==Part::Height) {
+                        if(path.profile==Profile::Circle) ImGui::SetTooltip("Radius  %.3f m",point.radius);
+                        else ImGui::SetTooltip("Profile  %.3f x %.3f m",point.width,point.height);
+                    } else {
+                        const bool tangent=part==Part::Tangent;
+                        const auto value=tangent ? SplineSweep::tangent(*spline,i) : point.position;
+                        ImGui::SetTooltip("%s  %.3f  %.3f  %.3f m",tangent?"Tangent":"Point",
+                                          value.x,value.y,value.z);
+                    }
+                }
             };
             if (main) {
                 const auto frame = node.sweep->controlFrame(i);

@@ -179,6 +179,24 @@ TEST_F(GrassRuntime, MaterialFootprintsAreSparseIndependentAndSigned) {
     sync(3);
     EXPECT_TRUE(data.words.empty());
 }
+TEST_F(GrassRuntime, ZeroDensityDoesNotReactivateImplicitGrass) {
+    auto refresh=[&] {
+        pm::publish(stack);
+        ASSERT_TRUE(fields.update(zones,0,0));
+    };
+    stack.distributions.front().weight=0;
+    refresh();
+    EXPECT_TRUE(fields.suppressImplicitGrass());
+    stack.distributions.front().weight=1;
+    refresh();
+    EXPECT_FALSE(fields.suppressImplicitGrass());
+    stack.distributions.front().enabled=false;
+    refresh();
+    EXPECT_TRUE(fields.suppressImplicitGrass());
+    stack.distributions.clear();
+    refresh();
+    EXPECT_FALSE(fields.suppressImplicitGrass());
+}
 TEST_F(GrassRuntime, DetachedMaskNeverInvertsMountainSuitability) {
     Desc mask;
     mask.name="Distribution";

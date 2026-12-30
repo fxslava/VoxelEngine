@@ -227,7 +227,12 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
     float distanceWeight=smoothstep(vegDistance.x,vegDistance.y,distance(world,cameraPos.xyz));
     float firstLevel=min(vegDistance.z,float(w6MaxLevel()));
     float lodWeight=firstLevel>0?smoothstep(firstLevel-1.,firstLevel,level):1.;
-    float weight=distanceWeight*lodWeight;
+    // Fade the projected area before overlap. At a grazing angle the near
+    // silhouette stays closed longer. Delay its material replacement so
+    // sparse, independently thinned tufts do not fill the same gaps twice.
+    float3 viewRay=cameraPos.xyz-world;
+    float grazing=1.-saturate(abs(dot(geom,viewRay))/max(1.e-6,length(viewRay)));
+    float weight=distanceWeight*distanceWeight*(1.+(1.-grazing)*(1.-distanceWeight))*lodWeight;
     if(view==2) return albedo;
     if(view==4) return float3(1.-weight,weight,0);
     if(weight<=0. && view==0) return 0;
@@ -240,7 +245,8 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
     float base=1.;
     [branch] if(source) base=vegSuitability(source,world);
     float eligible=0.,density=0.,optical=0.,grassMass=0.;
-    float3 pigment=0;
+    float3 pigment=0,bladeSide=0;
+    float bladeArea=0;
     float strongest=0.,painted=0.;
     uint choice=0;
     [loop] while(remaining) {
@@ -281,6 +287,14 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
             choice=row;
             painted=paint;
         }
+        if(blade) {
+            // The side of a tapered procedural blade has two occluded base
+            // vertices and one tip (grassGeometry + GrassVS). Only the added
+            // side projection uses their mean. Asset pigments stay untinted.
+            const float3 profile=(2.*.42*.42+float3(1.34,1.14,1.))/3.;
+            bladeArea+=amount;
+            bladeSide+=amount*color*lerp(profile,1.,paint);
+        }
         pigment+=amount*color;
         optical+=amount;
     }
@@ -297,13 +311,16 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
     // Camera and artist controls never enter resident moments. Keep tiny
     // clusters linear where 1-exp(-x) would round to zero in float.
     float coarse=smoothstep(vegBoost.x,vegBoost.y,level);
-    float3 viewRay=cameraPos.xyz-world;
-    float grazing=1.-saturate(abs(dot(geom,viewRay))/max(1.e-6,length(viewRay)));
-    strength*=lerp(1.,vegBoost.z,coarse)*(1.+vegBoost.w*grazing*grazing);
-    float tau=optical*strength;
-    float coverage=(tau<.001 ? tau*(1.-.5*tau) : 1.-exp(-tau))*weight;
+    float extra=vegBoost.w*grazing*(.5+.5*grazing);
+    leaf+=(bladeSide-leaf*bladeArea)*(extra/((1.+extra)*max(optical,1.e-8)));
+    float tau=optical*strength*lerp(1.,vegBoost.z,coarse)*(1.+extra)*weight;
+    float coverage=tau<.001 ? tau*(1.-.5*tau) : 1.-exp(-tau);
+    if(view==9 || view==12) return coverage.xxx;
+    if(view==10) return saturate(leaf)*coverage;
     albedo=lerp(albedo,saturate(leaf),coverage);
-    normal=normalize(normal+detail*coverage*vegControls.y);
+    // Filter the covered rock relief out even after footprint detail
+    // has reached its mean. Leave the exposed part and macro slope intact.
+    normal=normalize(lerp(normal,geom+detail,coverage*vegControls.y));
     rough=lerp(rough,.55,coverage*vegControls.z);
     if(view==1) return coverage.xxx;
     if(view==8) return alpha.xxx;

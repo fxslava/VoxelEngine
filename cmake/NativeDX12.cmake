@@ -137,6 +137,7 @@ add_dependencies(EditorApp EditorDx12 deploy_hlsl_EditorApp)
 add_executable(NativeVoxelTests
     tests/suites/test_voxel_masks.cpp
     tests/suites/test_terrain_contract.cpp
+    tests/suites/test_environment_lighting.cpp
     tests/suites/test_terrain_height.cpp
     tests/suites/test_sculpt_path.cpp
     tests/suites/test_terrain_voxel.cpp
@@ -157,6 +158,7 @@ add_executable(NativeVoxelTests
     tests/suites/test_backend_selection.cpp
     tests/suites/test_camera_state.cpp
     tests/suites/test_editor_camera_ray.cpp
+    tests/suites/test_parameter_handle.cpp
     tests/suites/test_frame_sync.cpp
     tests/suites/test_engine_config.cpp
     tests/suites/test_page_id_feedback.cpp

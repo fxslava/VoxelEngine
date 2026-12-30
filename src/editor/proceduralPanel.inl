@@ -578,6 +578,7 @@ void ProceduralPanel::colors() {
 }
 
 void ProceduralPanel::assignments(ViewportPanel& viewport) {
+    distributionHit=false;
     auto& stack=draft.stack;
     ImGui::SetNextItemWidth(-78);
     chooseAsset("Default",stack.fallback);
@@ -678,7 +679,7 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
             if(color) {
                 draft.layer=mat::newId();
                 rows.push_back({draft.layer,"Colorization",0,rgb?d.id:0});
-            } else assign(rgb?0:d.id,distribution);
+            } else assign(rgb || (distribution && w.details!=DetailsKind::Field) ? 0 : d.id,distribution);
             inspect();
         }
         ImGui::EndDisabled();
@@ -698,7 +699,12 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
             ImGui::SameLine();
             ImGui::AlignTextToFramePadding();
             const bool linked=row.id==w.selection.layer;
-            const bool clicked=ImGui::Selectable(row.name.c_str(),linked);
+            // Resolve on press, before an unbound row can look like empty
+            // space to another dock. A drag must not retarget an open stroke.
+            const bool painting=distribution && viewport.isFieldMode() && distributionTool(w.paintTool);
+            const bool clicked=ImGui::Selectable(row.name.c_str(),linked,
+                painting ? ImGuiSelectableFlags_SelectOnClick : ImGuiSelectableFlags_None);
+            if(painting && (ImGui::IsItemHovered() || ImGui::IsItemActive())) distributionHit=true;
             if(linked && w.scrollLayer) { ImGui::SetScrollHereY(.5f); w.scrollLayer=false; }
             const bool assigned=!color && (distribution ? dropDistribution(row.uri) : dropMaterial(row.asset));
             if(distribution && &row==&rows.front()) sectionReplay().widget(SectionReplay::DistributionOne);
@@ -710,6 +716,10 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
             } else if(clicked || assigned) {
                 draft.layer=row.id;
                 inspect();
+                if(painting) {
+                    w.scrollLayer=true;
+                    w.focusViewport=true;
+                }
             }
             const auto field=core::fields::library().get(row.field);
             ImGui::SetItemTooltip("%s  /  %s  [%s]",color ? "Colorization" : distribution ? row.uri.c_str() :
@@ -1136,7 +1146,7 @@ void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPane
             ImGui::BeginDisabled(!idle);
             if(w.selection.layer && w.inspectTab(DetailsKind::TerrainLayer)) w.scrollLayer=true;
             assignments(viewport);
-            if(idle && Workspace::emptyClick()) viewport.clearPrimary();
+            if(idle && !distributionHit && Workspace::emptyClick()) viewport.clearPrimary();
             ImGui::EndDisabled();
         }
         ImGui::End();

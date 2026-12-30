@@ -108,12 +108,23 @@ bool hiddenByTerrain(float2 pixel,float clipW,float toleranceM) {
     uint2 uv=min(uint2(pixel/outputSize*float2(width,height)),uint2(width,height)-1);
     return clipW>asfloat(depths[uv.y*width+uv.x])+toleranceM;
 }
-struct Pixel {float4 p:SV_Position; float3 color:COLOR; float clipW:TEXCOORD0;};
+#ifdef GRASS_HDR
+#include "foliageLighting.hlsli"
+#endif
+struct Pixel {
+    float4 p:SV_Position;
+    float3 color:COLOR;
+    float clipW:TEXCOORD0;
+#ifdef GRASS_HDR
+    float3 world:TEXCOORD1;
+    nointerpolation float3 support:TEXCOORD2;
+#endif
+};
 
 Pixel GrassVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
     uint index=visible[drawLod*patchCount+iid];
     Instance r=roots[index];
-    Pixel o;
+    Pixel o=(Pixel)0;
     // Clip by actual blade root, not patch center. Keep the cached instances intact.
     if(displayMode<3) {
         float4 p=mul(float4(r.pos,1),vp);
@@ -202,14 +213,31 @@ Pixel GrassVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
         }
         shaded=albedo*grassBrightness*lerp(.42,1,color.a);
     }
+#ifdef GRASS_HDR
+    o.world=base+local;
+    o.support=surfaceNormal(r);
+    o.p.xy+=foliageJitter*o.p.w;
+    o.color=shaded;
+#else
     o.color=sqrt(saturate(shaded));
     if(displayMode==4) o.color=drawLod==0?float3(.2,1,.38):drawLod==1?float3(1,.65,.1):float3(.28,.65,1);
     if(displayMode==5) o.color=(info.dirty&(2u<<drawLod))?float3(1,.08,.23):.25+.75*frac(float3(.618,.377,.781)*(slot+1));
+#endif
     o.clipW=o.p.w;
     return o;
 }
+#ifdef GRASS_HDR
+FoliageOutput GrassPS(Pixel i) {
+    float3 geometric=cross(ddy(i.world),ddx(i.world));
+    if(hiddenByTerrain(i.p.xy,i.clipW,.015)) discard;
+    float3 normal=safeLeafNormal(geometric,i.support);
+    // A soft curvature bias approximates the rolled cross-section of blades.
+    return storeFoliage(i.p.xy,i.clipW,i.world,i.color,normal+.22*i.support,i.support);
+}
+#else
 float4 GrassPS(Pixel i):SV_Target {
     if(hiddenByTerrain(i.p.xy,i.clipW,displayMode==1?.09:.015)) discard;
     return float4(i.color,1);
 }
+#endif
 #include "grassMeshes.hlsli"

@@ -39,6 +39,9 @@ class GrassFields {
     std::map<uint64_t,Selection> assigned;
     uint64_t document=0,revision=0;
 public:
+    // An explicit stack with no active rules is a deliberate empty surface.
+    // Only old documents with no distribution rows get implicit grass.
+    bool suppressImplicitGrass() const { return !vegetation.pad && !distributions.empty(); }
     static constexpr U maxMeshLayers=16;
     struct MeshLayer {
         std::string uri;

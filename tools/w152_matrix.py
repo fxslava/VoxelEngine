@@ -17,12 +17,16 @@ def collect(reports, suffix):
         raise ValueError('Expected a survey suffix such as final or single-final')
     rows = []
     for density in DENSITIES:
-        folder = reports / f'survey-{density}-{suffix}-visual'
-        doc = json.loads((folder / 'survey.json').read_text(encoding='utf-8-sig'))
+        oblique=suffix.startswith('raking')
+        shared=oblique or suffix.startswith('vertical')
+        folder = reports / (suffix+'-visual' if shared else f'survey-{density}-{suffix}-visual')
+        filename_json = f'surveyx{density}.json' if shared else 'survey.json'
+        doc = json.loads((folder / filename_json).read_text(encoding='utf-8-sig'))
         receipt = folder / 'run.json'
         run = json.loads(receipt.read_text(encoding='utf-8-sig')) if receipt.exists() else {}
         settings = run.get('settings', {})
-        for pos, y in POSITIONS.items():
+        positions=dict(zip(POSITIONS,(13,37,85,186))) if oblique else POSITIONS
+        for pos, y in positions.items():
             entry = doc[pos]
             for key in ('albedo', 'lit', 'display'):
                 if len(entry[key]) != 3 or not all(map(math.isfinite, entry[key])):
@@ -36,7 +40,7 @@ def collect(reports, suffix):
                     raise ValueError(f'Expected a local PNG name in {folder.name} {pos}')
                 if not (folder / filename).is_file():
                     raise FileNotFoundError(folder / filename)
-            rows.append(dict(entry, folder=folder.name, density=density, pos=pos, y=y,
+            rows.append(dict(entry, survey=filename_json, folder=folder.name, density=density, pos=pos, y=y,
                              ev=settings.get('ISOLITH_EV'), fov=settings.get('ISOLITH_REVIEW_FOV'),
                              commit=run.get('commit', '')[:8]))
     return rows
@@ -267,7 +271,7 @@ function renderPair(){
       <select data-key="key" aria-label="${side} channel">${options(Object.entries(views).map(([k,v])=>[k,v[0]]),key)}</select></div>
       <dl>${fields.map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>
       <div class="row"><a href="${url}" target="_blank">Open original PNG ↗</a>
-      <a href="${r.folder}/survey.json" target="_blank">Survey JSON ↗</a></div>`;
+      <a href="${r.folder}/${r.survey}" target="_blank">Survey JSON ↗</a></div>`;
     pane.onchange=e=>{
       const {value,dataset}=e.target;
       const field=dataset.key;
@@ -305,9 +309,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('suffix', help='Name between the density and -visual, e.g. final')
     reports = Path.cwd().parent / 'reports'
-    rows = collect(reports, parser.parse_args().suffix)
-    path = reports / 'matrix.html'
-    path.write_text(render(rows), encoding='utf-8')
+    suffix=parser.parse_args().suffix
+    rows=collect(reports,suffix)
+    page=render(rows)
+    if suffix.startswith('raking'):
+        path=reports/'raking.html'
+        page=page.replace('camera height','slant distance').replace('Vegetation density survey','Oblique density survey')
+        page=page.replace('looks down at the meadow from four world Y coordinates.',
+                          'looks across the meadow at 0.38 radians below horizontal from four nominal slant distances. Occluded cells are excluded.')
+        page=page.replace('<small>Y ', '<small>Range ')
+        link='<a href="matrix.html">Overhead survey ↗</a>'
+    else:
+        path=reports/'matrix.html'
+        link='<a href="raking.html">Oblique survey ↗</a>'
+    path.write_text(page.replace('</nav>',link+'</nav>'),encoding='utf-8')
     print(f'{path} ({len(rows)} observations, {len(rows) * len(CHANNELS)} captures)')
 
 

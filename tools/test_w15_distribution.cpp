@@ -129,6 +129,42 @@ static void voxelRules() {
     CHECK(chunks[0].reserved && !chunks[1].reserved);
 }
 
+static void cutoutCoverage() {
+    using U=uint32_t;
+    isolith::vegetation::Asset a;
+    grass::MeshParams p;
+    std::vector<uint8_t> bytes;
+    a.lod[0].vertices.resize(3);
+    a.lod[0].width=5;
+    a.lod[0].albedo={0x200000ff,0x000000ff,0xff00ff00,0x000000ff,0x000000ff};
+    a.billboard.vertices.resize(6);
+    a.billboard.width=4; a.billboard.height=2;
+    a.mode=3; a.views=2;
+    // L0 has one visible green texel out of five. The two independent
+    // impostors have 25% blue and 75% red coverage over a bright matte.
+    a.billboard.albedo={0xffff0000,0x00ffffff,0xff0000ff,0xff0000ff,
+                        0x00ffffff,0x00ffffff,0x00ffffff,0xff0000ff};
+    a.billboard.normalTint={0x12345678,0,0xabcdef01,0xabcdef01,0,0,0,0xabcdef01};
+    CHECK(grass::packModel(a,8192,p,bytes));
+    auto original=bytes;
+    grass::appendCutouts(a,8,p,bytes);
+    CHECK(bytes==original && !p.mipCount[0] && !p.mipCount[3]);
+    grass::appendCutouts(a,8192,p,bytes);
+    CHECK(p.mipCount[0]==2 && p.mipCount[3]==1);
+    CHECK(p.mipTable[0]==p.mipTable[1] && p.mipTable[0]==p.mipTable[2]);
+    auto word=[&](U offset) {
+        CHECK(offset+4<=bytes.size());
+        U x;
+        std::memcpy(&x,bytes.data()+offset,4);
+        return x;
+    };
+    auto last=word(p.mipTable[0]+16);
+    CHECK(word(last)==0x3300ff00);
+    auto rgb=word(p.mipTable[3]),nt=word(p.mipTable[3]+4);
+    CHECK(word(rgb)==0x40ff0000 && word(rgb+4)==0xbf0000ff);
+    CHECK(word(nt)==0x12345678 && word(nt+4)==0xabcdef01);
+}
+
 static void models() {
     isolith::vegetation::Asset a;
     grass::MeshParams p;
@@ -159,6 +195,7 @@ int main() try {
     edits();
     voxelRules();
     models();
+    cutoutCoverage();
     std::cout<<"Distribution upload, boundaries, mask erasure, tint isolation, mesh budgets and LOD aliases passed.\n";
 } catch(const std::exception& e) {
     std::cerr<<e.what()<<'\n';

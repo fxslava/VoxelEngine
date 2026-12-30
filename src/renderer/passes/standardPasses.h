@@ -18,10 +18,20 @@ namespace renderer {
         void destroy() override { computeTessPSO.Reset(); }
     };
 
+#ifdef VOXEL_DX12_ONLY
+    // Exactly one vegetation submission per frame. Lighting owns HDR, Output
+    // owns overlays and the lightweight comparison path. Both share residency.
+    struct VegetationPipeline {
+        std::shared_ptr<class GrassPass> grass;
+        std::shared_ptr<class VoxelMaskPass> masks,colormap;
+        bool hdr(const RenderContext&) const;
+        bool add(renderGraph&,const RenderContext&,TerrainMaterialView,bool);
+    };
+#endif
     class MaterialPass;
     class LightingPass : public iRenderPass {
     private:
-        Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> pso, terrainCoveragePSO;
         ID3D12RootSignature* globalRootSignature = nullptr;
         rhi::bindlessRegistry* registry = nullptr;
         std::vector<rhi::bindlessIndex> pointLightsByFrame;
@@ -32,6 +42,7 @@ namespace renderer {
         std::shared_ptr<class TerrainLighting> lighting;
         const core::virtualPages::Vista* materialVista=nullptr;
 #ifdef VOXEL_DX12_ONLY
+        std::shared_ptr<VegetationPipeline> vegetation;
         std::shared_ptr<TerrainMaterialView> terrainView=std::make_shared<TerrainMaterialView>();
 #endif
         LightingPass() : iRenderPass("LightingPass") {}
@@ -41,10 +52,14 @@ namespace renderer {
             for(auto srv:pointLightsByFrame) registry->free(srv);
             pointLightsByFrame.clear();
             pso.Reset();
+            terrainCoveragePSO.Reset();
             terrain.reset();
             geologyStream.reset();
             effects.reset();
             meter.reset();
+#ifdef VOXEL_DX12_ONLY
+            vegetation.reset();
+#endif
         }
 
         bool isEnabled(const RenderContext& ctx) const override;
@@ -93,11 +108,11 @@ namespace renderer {
         OutputTarget outputTarget = OutputTarget::SwapChain;
 #ifdef VOXEL_DX12_ONLY
         std::shared_ptr<class FieldPass> fields;
-        std::shared_ptr<class GrassPass> grassPass;
-        std::shared_ptr<class VoxelMaskPass> masks,colormap;
+
 #endif
     public:
 #ifdef VOXEL_DX12_ONLY
+        std::shared_ptr<VegetationPipeline> vegetation;
         std::shared_ptr<TerrainMaterialView> terrainView;
 #endif
         explicit OutputPass(OutputTarget target = OutputTarget::SwapChain)
@@ -107,9 +122,7 @@ namespace renderer {
         void destroy() override {
 #ifdef VOXEL_DX12_ONLY
             fields.reset();
-            grassPass.reset();
-            masks.reset();
-            colormap.reset();
+            vegetation.reset();
 #endif
             pso.Reset();
         }

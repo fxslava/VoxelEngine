@@ -935,6 +935,24 @@ namespace editor {
             ImGui::SameLine();
             tool("Scale",Mode::Transform,kGizmoScale,EditorAction::GizmoScale,SectionReplay::Scale);
             ImGui::SameLine();
+            const bool parameters=viewportPanel.editMode()==Mode::Parameters;
+            if(parameters) ImGui::PushStyleColor(ImGuiCol_Button,rgba(24,124,134));
+            if(ImGui::Button("##Parameters",{34,32}))
+                viewportPanel.switchMode(parameters ? Mode::Selection : Mode::Parameters);
+            if(parameters) ImGui::PopStyleColor();
+            {
+                const auto o=ImGui::GetItemRectMin();
+                auto* draw=ImGui::GetWindowDrawList();
+                const auto ink=ImGui::GetColorU32(ImGuiCol_Text);
+                draw->AddRect({o.x+8,o.y+8},{o.x+26,o.y+24},ink,0,0,1.5f);
+                for(float y:{8.f,24.f}) for(float x:{8.f,26.f})
+                    draw->AddRectFilled({o.x+x-2.5f,o.y+y-2.5f},{o.x+x+2.5f,o.y+y+2.5f},ink);
+                draw->AddCircleFilled({o.x+17,o.y+16},2.7f,IM_COL32(255,196,80,255));
+            }
+            ImGui::SetItemTooltip("Edit shape parameters\nSelect an unlocked primitive, then drag a handle.\n"
+                "Shift resizes both sides. Ctrl keeps box and mesh proportions. Escape cancels.\n"
+                "Select a spline for point, tangent and profile handles.");
+            ImGui::SameLine();
             const bool sculpt=viewportPanel.sculptEnabled();
             if(sculpt) ImGui::PushStyleColor(ImGuiCol_Button,rgba(166,76,15));
             if(ImGui::Button("Sculpt",{0,32})) viewportPanel.setSculptMode(!sculpt);
@@ -1285,6 +1303,7 @@ namespace editor {
             } else
 #endif
             ImGui::TextDisabled("%s",currentMode == EditorMode::Play ? "Simulating" :
+                viewportPanel.editMode()==ViewportPanel::Mode::Parameters ? "Parameters" :
                 viewportPanel.editMode()==ViewportPanel::Mode::Placer ? "Placer" :
                 viewportPanel.editMode()==ViewportPanel::Mode::Transform ?
                 (viewportPanel.operation()==kGizmoTranslate?"Move":viewportPanel.operation()==kGizmoRotate?"Rotate":"Scale") : "Selection");

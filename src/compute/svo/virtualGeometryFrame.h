@@ -189,7 +189,8 @@ namespace compute::svo {
                            uint32_t macroAnchorMask = UINT32_MAX,
                            const std::unordered_set<PageKey>* selected = nullptr,
                            const std::unordered_set<PageKey>* handoff = nullptr,
-                           bool groupFocus = false);
+                           bool groupFocus = false,
+                           const std::unordered_set<PageKey>* coverage = nullptr);
         const std::vector<AdditionCandidate>& refreshes() const { return m_refreshes; }
 
         // A nonblocking source can decline a grant after matching. Preserve

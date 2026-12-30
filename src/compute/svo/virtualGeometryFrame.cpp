@@ -233,7 +233,8 @@ namespace compute::svo {
 
     size_t VirtualGeometryFrame::takeRefresh(size_t limit, PageKey focus, uint32_t macroAnchorMask,
                                              const std::unordered_set<PageKey>* selected,
-                                             const std::unordered_set<PageKey>* handoff, bool groupFocus) {
+                                             const std::unordered_set<PageKey>* handoff, bool groupFocus,
+                                             const std::unordered_set<PageKey>* coverage) {
         auto count = std::min(limit, m_refreshes.size());
         constexpr size_t octet = 2 * 2 * 2;
         // With no active interest or tip (e.g. undo), keep previously drawn
@@ -273,6 +274,22 @@ namespace compute::svo {
                 m_refreshes.insert(m_refreshes.end(),level.begin(),level.end());
             }
         }
+        // The native ledger nominates only existing parents of dirty
+        // visible draws. Mix these into the same dispatch, never charge
+        // them to admissions or bypass an explicit higher priority.
+        // Leave alternate focus-family ticks and FIFO progress intact.
+        size_t reservedCover=0;
+        if (coverage && !coverage->empty() && count>=3 && count<m_refreshes.size() &&
+            !(groupFocus && focus!=kInvalidPageKey && (m_epoch&1))) {
+            const unsigned priority=m_refreshes.front().demand.priority;
+            for (auto i=m_refreshes.begin();i!=m_refreshes.end() && reservedCover<count/3;++i) {
+                if (i->demand.priority!=priority) break;
+                if (!coverage->count(i->key)) continue;
+                i->fallback=true;
+                std::rotate(m_refreshes.begin()+reservedCover,i,i+1);
+                ++reservedCover;
+            }
+        }
         if (siblings && count < m_refreshes.size()) {
             const auto& next = m_refreshes[count];
             while (count && next.siblings) {
@@ -281,6 +298,16 @@ namespace compute::svo {
                     parentKeyOf(last.key) != parentKeyOf(next.key)) break;
                 --count;
             }
+        }
+        // If a full sibling octet did not fit alongside the reserved
+        // coverage, alternate complete octets with their covering parents.
+        if (reservedCover && count==reservedCover && !(m_epoch&1u)) {
+            auto first=m_refreshes.begin()+reservedCover;
+            auto last=std::find_if(first+1,m_refreshes.end(),[&](const auto& c) {
+                return !c.siblings || c.batch!=first->batch || parentKeyOf(c.key)!=parentKeyOf(first->key);
+            });
+            count=static_cast<size_t>(last-first);
+            std::rotate(m_refreshes.begin(),first,last);
         }
         m_refreshGranted = count;
         const bool explicitWork = count && m_refreshes.front().demand.priority < 255;

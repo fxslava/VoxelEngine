@@ -32,6 +32,9 @@ public:
         bool refreshedWhileHidden = false;
         uint64_t required = 0; // latest local sample dependency, including the positive halo
         unsigned deferred = 0;
+        // A procedural transform has no TerrainStore revision. Track the
+        // geometry submissions at the local edit and the latest rebuild.
+        uint64_t changedAt = 0, bakedAt = 0;
     };
     using Table = std::unordered_map<Key, Entry>;
     struct Counters {
@@ -69,13 +72,17 @@ public:
             return;
         }
         if (dirty.isEmpty()) return;
+        newInvalidation_ = true;
         core::virtualPages::refresh(current_,[&](Key key) {
             const auto query=csgCoarseQueryBounds(
                     world, pageKeyX(key), pageKeyY(key), pageKeyZ(key), pageKeyLod(key));
             return boundsOverlap(dirty,query) && (regions.empty() ||
                     std::any_of(regions.begin(),regions.end(),
                                 [&](const auto& box){ return boundsOverlap(box,query); }));
-        }, [](Key, Entry& entry){ entry.dirty = true; });
+        }, [&](Key, Entry& entry){
+            entry.dirty = true;
+            entry.changedAt = lastSubmission_+1;
+        });
     }
 
     // Only the just-completed GPU readback establishes which levels of
@@ -93,6 +100,7 @@ public:
         }
     }
 
+    bool newInvalidation() const { return newInvalidation_; }
     bool isResident(Key key) const override { return current_.count(key) != 0; }
     bool needsRefresh(Key key) const override {
         const auto it = current_.find(key);
@@ -105,9 +113,14 @@ public:
 
     // Compare only overlapping runs. A revision elsewhere in a coarser
     // brick cannot make an already current finer page stale.
-    bool wouldRegress(Key candidate, uint64_t previous) const {
+    bool wouldRegress(Key candidate, uint64_t previous, uint64_t previousBake=0) const {
         const auto& e = current_.at(candidate);
-        return e.dirty && e.revision < std::min(e.required, previous);
+        return e.dirty && (e.revision < std::min(e.required, previous) ||
+                           e.bakedAt < std::min(e.changedAt, previousBake));
+    }
+    bool regressesFrom(Key candidate,Key previous) const {
+        const auto& e=current_.at(previous);
+        return wouldRegress(candidate,e.revision,e.bakedAt);
     }
 
     bool readyForHandoff(Key key) const {
@@ -115,7 +128,19 @@ public:
         const auto it = handoff_.find(key);
         if (it == handoff_.end() || !needsRefresh(key) || !drawable(it->second)) return true;
         return current_.at(key).refreshedWhileHidden &&
-               !wouldRegress(key, current_.at(it->second).revision);
+               !regressesFrom(key,it->second);
+    }
+
+    // Only request a temporary coarser cover when it is already clean.
+    // selectCover then replaces the entire sibling family in one step.
+    // Never climb to arbitrarily distant LODs solely for an edit.
+    bool readyForEditCover(Key key) const {
+        using namespace compute::svo;
+        if (!readyForHandoff(key)) return false;
+        if (!needsRefresh(key) || pageKeyLod(key)+1>=SVO_MAX_LODS) return true;
+        const auto parent=parentKeyOf(key);
+        return !drawable(parent) || needsRefresh(parent) ||
+               current_.at(parent).bakedAt<current_.at(key).changedAt;
     }
 
     // If camera refinement contracts while a coarser run is dirty,
@@ -152,7 +177,7 @@ public:
                 a=parentKeyOf(a);
                 if (!selected.count(a)) continue;
                 if (!drawable(k)) incomplete.insert(a);
-                else if (wouldRegress(a, current_.at(k).revision)) hold.insert(a);
+                else if (regressesFrom(a,k)) hold.insert(a);
                 break;
             }
         }
@@ -185,7 +210,8 @@ public:
               const std::vector<compute::svo::NeededChunk>& needed, unsigned budget,
               unsigned refreshBudget = 8, uint64_t retainSince = UINT64_MAX,
               Key focus = compute::svo::kInvalidPageKey,
-              const std::unordered_set<Key>* selected = nullptr, bool groupFocus = false, unsigned frameLimit = UINT_MAX) {
+              const std::unordered_set<Key>* selected = nullptr, bool groupFocus = false,
+              unsigned frameLimit = UINT_MAX, bool editCoverage=false) {
         using namespace compute::svo;
         frame.phase1(needed, *this);
         if (frameLimit != UINT_MAX) {
@@ -236,13 +262,27 @@ public:
             if (nearParentAxis(pageKeyX(focus),pageKeyX(parent)) && nearParentAxis(pageKeyY(focus),pageKeyY(parent)) &&
                 nearParentAxis(pageKeyZ(focus),pageKeyZ(parent))) nearTip.insert(c.key);
         }
-        const size_t count = frame.takeRefresh(refreshBudget, focus, UINT32_MAX, selected, &nearTip, groupFocus);
+        std::unordered_set<Key> coverage;
+        if (editCoverage && selected && frame.refreshes().size()>refreshBudget) {
+            for (const auto& c:frame.refreshes()) {
+                if (!selected->count(c.key) || pageKeyLod(c.key)+1>=SVO_MAX_LODS) continue;
+                // The selected level might itself cover an incomplete
+                // family. Service it directly before asking for ancestors.
+                if (pageKeyLod(c.key)) coverage.insert(c.key);
+                const auto parent=parentKeyOf(c.key);
+                if (needsRefresh(parent)) coverage.insert(parent);
+            }
+        }
+        const size_t count = frame.takeRefresh(refreshBudget, focus, UINT32_MAX, selected, &nearTip, groupFocus,
+                                               editCoverage?&coverage:nullptr);
         for (size_t i = 0; i < count; ++i)
             refresh_.push_back(frame.refreshes()[i].key);
     }
 
-    void apply(const std::vector<compute::svo::GeometryOperation>& ops, uint64_t) {
+    void apply(const std::vector<compute::svo::GeometryOperation>& ops, uint64_t tick) {
         using namespace compute::svo;
+        newInvalidation_ = false;
+        lastSubmission_ = tick;
         next_ = current_;
         const auto release = [&](Key key, const char* reason) {
             if (auto it = next_.find(key); it != next_.end()) {
@@ -272,6 +312,7 @@ public:
     void dirtyIfChanged(Key key, uint64_t revision) {
         auto it = current_.find(key);
         if (it == current_.end()) return;
+        if (it->second.required!=revision) it->second.changedAt=lastSubmission_+1;
         it->second.required = revision;
         if (it->second.revision != revision) it->second.dirty = true;
     }
@@ -279,8 +320,11 @@ public:
     void stage(Key key, uint64_t revision, bool ready, bool addition,
                compute::svo::VirtualGeometryFrame* frame = nullptr) {
         auto& e = next_.at(key);
-        if (ready) e.required = e.revision = revision;
-        else {
+        if (ready) {
+            e.required = e.revision = revision;
+            e.bakedAt = lastSubmission_;
+            e.changedAt = 0;
+        } else {
             e.dirty = true;
             if (addition) e.ready = false;
             else {
@@ -317,6 +361,8 @@ public:
 
 private:
     Table current_, next_;
+    uint64_t lastSubmission_ = 0;
+    bool newInvalidation_ = false;
     unsigned limit_;
     std::unordered_map<Key,Key> handoff_;
     std::vector<Key> retire_, refresh_;

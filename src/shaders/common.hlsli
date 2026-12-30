@@ -110,6 +110,7 @@ cbuffer LightingData : register(b5)
     uint4 vegViews; // page SRV, page UAV, field SRV, enabled (1+diagnostic view)
     float4 vegDistance; // near, far, first physical level, strength
     float4 vegControls; // variation, normal, roughness, reserved
+    float4 vegBoost; // first LOD, last LOD, endpoint multiplier, grazing gain
 };
 
 #ifdef GRASS_HDR

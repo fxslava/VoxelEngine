@@ -159,6 +159,7 @@ void vegProject(uint row,float3 p,float3 geom,float pitch,float spacingM,float i
     float3 delta=p-root;
     float2 uv=.5+(float2(dot(delta,right),dot(delta,forward))-bounds.zw*size)/dimensions;
     float4 mean=w6Bytes(mips.z);
+    mean.a=asfloat(VegInput.Load(row+104));
     alpha=mean.a;
     float span=max(dimensions.x,dimensions.y);
     float factor=confidence*influence*(1.-smoothstep(.35,1.,pitch/max(.0001,span)));
@@ -210,8 +211,8 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
         remaining&=remaining-1;
         uint packed=RawBuffers[vegViews.x].Load(slot*132+4*i);
         if(currentProof && (packed&0x80000000u) && view!=5) continue;
-        uint opticalCode=(packed>>24)&127u;
-        if(!opticalCode) continue;
+        float moment=asfloat(packed&0x7fffffffu);
+        if(moment<=0.) continue;
         uint row=144+128*i;
         float4 gate=asfloat(VegInput.Load4(row+16));
         float2 heightRange=asfloat(VegInput.Load2(row+32));
@@ -230,14 +231,14 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
         if(blade) { admission=min(admission,1.-grassMass); grassMass+=admission; }
         if(admission<=0.) continue;
         density+=admission;
-        float3 color=w6Bytes(blade?VegInput.Load(8):packed).rgb;
+        float3 color=w6Bytes(VegInput.Load(blade?8:row+88)).rgb;
         float paint=0.;
         [branch] if(masks.y) {
             float4 tint=vegField(masks.y,world,true);
             paint=tint.a*(blade?1.:w6Bytes(VegInput.Load(row+92)).a);
             color=lerp(color,tint.rgb,paint);
         }
-        float amount=(exp2(float(opticalCode)/8.)-1.)*(admission/16.);
+        float amount=moment*admission;
         if(!blade && amount>strongest) {
             strongest=amount;
             choice=row;
@@ -256,7 +257,14 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
         float variation=(view==8?1.:vegControls.x)*(1.-painted)*strongest/optical;
         vegProject(choice,world,geom,w6Grid.w*exp2(level),spacingM,variation,leaf,optical,detail,alpha);
     }
-    float coverage=(1.-exp(-optical*strength))*weight;
+    // Camera and artist controls never enter resident moments. Keep tiny
+    // clusters linear where 1-exp(-x) would round to zero in float.
+    float coarse=smoothstep(vegBoost.x,vegBoost.y,level);
+    float3 viewRay=cameraPos.xyz-world;
+    float grazing=1.-saturate(abs(dot(geom,viewRay))/max(1.e-6,length(viewRay)));
+    strength*=lerp(1.,vegBoost.z,coarse)*(1.+vegBoost.w*grazing*grazing);
+    float tau=optical*strength;
+    float coverage=(tau<.001 ? tau*(1.-.5*tau) : 1.-exp(-tau))*weight;
     if(view==9) return coverage.xxx;
     if(view==10) return saturate(leaf)*coverage;
     albedo=lerp(albedo,saturate(leaf),coverage);

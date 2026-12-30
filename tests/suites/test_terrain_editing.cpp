@@ -105,6 +105,10 @@ TEST_F(GrassRuntime, MaterialFootprintsAreSparseIndependentAndSigned) {
     s.vegetationFar=82;
     s.vegetationLod=4;
     s.vegetationStrength=.75f;
+    s.vegetationBoostStart=2;
+    s.vegetationBoostEnd=6;
+    s.vegetationBoost=1.75f;
+    s.vegetationGrazing=.45f;
     sync();
     EXPECT_EQ(source,s.source);
     EXPECT_EQ(generation,data.generation);
@@ -131,8 +135,23 @@ TEST_F(GrassRuntime, MaterialFootprintsAreSparseIndependentAndSigned) {
     sync(2);
     EXPECT_GT(s.source,source);
     EXPECT_EQ(data.words[base+22],mip.albedo[0]);
+    // One minimally covered pixel survives a completely empty RGBA8 tail.
+    mip.albedo[0]=0;
+    auto fine=mip;
+    fine.width=fine.height=4;
+    fine.albedo.assign(16,0xffffff);
+    fine.normalTint.assign(16,0);
+    fine.albedo[7]=0x010a2040;
+    fine.normalTint[7]=0x807fff7f;
+    asset->footprint.mips.insert(asset->footprint.mips.begin(),fine);
+    sync(3);
+    float alpha=0;
+    std::memcpy(&alpha,&data.words[base+26],sizeof(alpha));
+    EXPECT_FLOAT_EQ(alpha,1.f/(16*255));
+    EXPECT_EQ(data.words[base+22],0x000a2040u);
+    EXPECT_EQ(data.words[base+23],0x807fff7fu);
     s.vegetation=false;
-    sync(2);
+    sync(3);
     EXPECT_TRUE(data.words.empty());
 }
 TEST_F(GrassRuntime, DetachedMaskNeverInvertsMountainSuitability) {

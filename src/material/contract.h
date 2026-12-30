@@ -50,6 +50,7 @@ struct Settings {
     int vegetationView=0,vegetationLod=0;
     float vegetationNear=24,vegetationFar=55,vegetationStrength=1,vegetationVariation=.65f;
     float vegetationNormal=.3f,vegetationRough=.4f;
+    float vegetationBoostStart=3,vegetationBoostEnd=7,vegetationBoost=1,vegetationGrazing=0;
     bool automaticLod=false;
     float texelsPerPixel=1, lodBias=0;
     float bump=1, specular=.04f, azimuth=-44, elevation=37;

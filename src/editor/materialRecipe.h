@@ -47,6 +47,8 @@ inline void validate(const wave6::Settings& s) {
     if(!(s.vegetationLod>=0 && s.vegetationLod<=12 && s.vegetationView>=0 && s.vegetationView<=8 &&
          s.vegetationNear>=0 && s.vegetationNear<s.vegetationFar && s.vegetationFar<=2000 &&
          s.vegetationStrength>=0 && s.vegetationStrength<=8 && s.vegetationVariation>=0 && s.vegetationVariation<=1 &&
+         s.vegetationBoost>=1 && s.vegetationBoost<=8 && s.vegetationGrazing>=0 && s.vegetationGrazing<=4 &&
+         s.vegetationBoostStart>=0 && s.vegetationBoostStart<s.vegetationBoostEnd && s.vegetationBoostEnd<=12 &&
          s.vegetationNormal>=0 && s.vegetationNormal<=1 && s.vegetationRough>=0 && s.vegetationRough<=1))
         throw std::runtime_error("Invalid distant vegetation controls");
     if (s.lod<5 || s.lod>7 || (s.components!=32 && s.components!=256) ||
@@ -134,6 +136,10 @@ inline void load(const std::string& scene, const nlohmann::json& embedded = null
             next.vegetationStrength=j.value("vegetationStrength",next.vegetationStrength);
             next.vegetationVariation=j.value("vegetationVariation",next.vegetationVariation);
             next.vegetationNormal=j.value("vegetationNormal",next.vegetationNormal);
+            next.vegetationBoost=j.value("vegetationBoost",next.vegetationBoost);
+            next.vegetationBoostStart=j.value("vegetationBoostStart",next.vegetationBoostStart);
+            next.vegetationBoostEnd=j.value("vegetationBoostEnd",next.vegetationBoostEnd);
+            next.vegetationGrazing=j.value("vegetationGrazing",next.vegetationGrazing);
             next.vegetationRough=j.value("vegetationRough",next.vegetationRough);
             next.tiling=j.value("tiling",next.tiling);
             next.density=j.value("density",next.density);
@@ -177,6 +183,10 @@ inline void load(const std::string& scene, const nlohmann::json& embedded = null
         flag("ISOLITH_GEO_VEGETATION",next.vegetation);
         number("ISOLITH_GEO_VEG_VIEW",next.vegetationView);
         number("ISOLITH_GEO_VEG_LOD",next.vegetationLod);
+        if(auto v=variable("ISOLITH_GEO_VEG_BOOST"); !v.empty()) next.vegetationBoost=std::stof(v);
+        if(auto v=variable("ISOLITH_GEO_VEG_BOOST_START"); !v.empty()) next.vegetationBoostStart=std::stof(v);
+        if(auto v=variable("ISOLITH_GEO_VEG_BOOST_END"); !v.empty()) next.vegetationBoostEnd=std::stof(v);
+        if(auto v=variable("ISOLITH_GEO_VEG_GRAZING"); !v.empty()) next.vegetationGrazing=std::stof(v);
         if(auto v=variable("ISOLITH_GEO_VEG_NEAR"); !v.empty()) next.vegetationNear=std::stof(v);
         if(auto v=variable("ISOLITH_GEO_VEG_FAR"); !v.empty()) next.vegetationFar=std::stof(v);
         if(auto v=variable("ISOLITH_GEO_VEG_STRENGTH"); !v.empty()) next.vegetationStrength=std::stof(v);
@@ -241,6 +251,10 @@ inline nlohmann::json capture(const std::string& scene) {
         {"vegetation",s.vegetation},{"vegetationLod",s.vegetationLod},
         {"vegetationNear",s.vegetationNear},{"vegetationFar",s.vegetationFar},
         {"vegetationStrength",s.vegetationStrength},{"vegetationVariation",s.vegetationVariation},
+        {"vegetationBoost",s.vegetationBoost},
+        {"vegetationBoostStart",s.vegetationBoostStart},
+        {"vegetationBoostEnd",s.vegetationBoostEnd},
+        {"vegetationGrazing",s.vegetationGrazing},
         {"vegetationNormal",s.vegetationNormal},{"vegetationRough",s.vegetationRough},
         {"tiling",s.tiling},{"density",s.density},
         {"automaticLod",s.automaticLod},{"texelsPerPixel",s.texelsPerPixel},

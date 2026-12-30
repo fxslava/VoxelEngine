@@ -59,6 +59,7 @@ public:
     std::vector<Entry> directory(Id) const;
     Stats stats(Id) const;
     bool read(Id,Key,Page&) const; // missing -> fallback, true
+    bool readRevision(Id,const Entry&,Page&) const; // stale or erased -> false
     Value sample(Id,Point world) const;
     bool apply(Id,const std::vector<Write>&); // atomic, revisioned
     std::vector<Change> changes(uint64_t& cursor) const;

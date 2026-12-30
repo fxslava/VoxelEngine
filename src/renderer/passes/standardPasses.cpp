@@ -642,6 +642,22 @@ namespace renderer {
                     output.cine[7]={c.flareDispersion,c.flareStreak,c.flareLength,
                                     bloomActive(ctx)?1.f/(1.f+3.f*c.bloomStrength):1.f};
                 }
+                if(c.nightGrade && cinematic(ctx) && !diag && !gShadowReview.view) {
+                    const float amount=c.nightMix*gLightingSettings.nightWeight();
+                    auto tint=[](const std::array<float,3>& rgb) {
+                        const float y=.2126f*rgb[0]+.7152f*rgb[1]+.0722f*rgb[2];
+                        if(y<.001f) return DirectX::XMFLOAT4{1,1,1,0};
+                        return DirectX::XMFLOAT4{rgb[0]/y,rgb[1]/y,rgb[2]/y,0};
+                    };
+                    output.cine[8]={amount,c.nightSaturation,(c.nightContrast-1)*amount,std::exp2(c.nightEV*amount)};
+                    output.cine[9]=tint(c.nightShadows);
+                    output.cine[10]=tint(c.nightMidtones);
+                    const auto& e=gLightingSettings.environment;
+                    const auto& m=e.moonColor;
+                    const float sum=m[0]+m[1]+m[2];
+                    if(e.enabled && (e.moonLighting || e.moonVisible) && e.moonIntensity>0 && sum>.001f)
+                        output.cine[11]={m[0]/sum,m[1]/sum,m[2]/sum,1};
+                }
                 ctx.bindLightingData(cmdList,output);
                 float gain = wave6::settings.isolated() ? 1.f : std::exp2(gLightingSettings.exposure);
                 std::memcpy(&constants.chunkId,&gain,sizeof(gain));

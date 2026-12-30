@@ -358,6 +358,18 @@ namespace editor::lighting {
                 changed |= ImGui::SliderFloat("Soft knee", &c.bloomKnee, 0, 1, "%.2f", clamp);
             }
         }
+        if (ImGui::CollapsingHeader("Night color grading")) {
+            changed |= ImGui::Checkbox("Night grade", &c.nightGrade);
+            ImGui::SetItemTooltip("Fades in as the sun descends from +2 to -8 degrees. Applied after metering.");
+            ImGui::BeginDisabled(!c.nightGrade);
+            changed |= ImGui::SliderFloat("Grade mix", &c.nightMix, 0, 1, "%.2f", clamp);
+            changed |= ImGui::ColorEdit3("Shadow tint", c.nightShadows.data(), ImGuiColorEditFlags_Float);
+            changed |= ImGui::ColorEdit3("Midtone tint", c.nightMidtones.data(), ImGuiColorEditFlags_Float);
+            changed |= ImGui::SliderFloat("Night saturation", &c.nightSaturation, 0, 1.5f, "%.2f", clamp);
+            changed |= ImGui::SliderFloat("Night contrast", &c.nightContrast, .65f, 1.4f, "%.2f", clamp);
+            changed |= ImGui::SliderFloat("Night exposure", &c.nightEV, -3, 3, "%+.2f EV", clamp);
+            ImGui::EndDisabled();
+        }
         if (ImGui::CollapsingHeader("Exposure")) {
             changed |= ImGui::Checkbox("Automatic exposure", &c.autoExposure);
             if (c.autoExposure) {

@@ -1,5 +1,6 @@
 ﻿#include "common.hlsli"
 #include "solarFlare.hlsli"
+#include "nightGrade.hlsli"
 
 struct PSInput {
     float4 position : SV_POSITION;
@@ -48,6 +49,7 @@ float4 PSMain(PSInput input) : SV_Target0 {
         }
     }
     hdrColor=max(0,hdrColor)*gain;
+    [branch] if(cine[8].x>0.) hdrColor=applyNightGrade(hdrColor);
 
     float a = 2.51f;
     float b = 0.03f;

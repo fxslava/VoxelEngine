@@ -43,7 +43,7 @@ uint vegGrainWord(int4 key,uint lane,bool reduced) {
     const uint stream=0x361e421du;
     uint shift=uint(key.w+9)-uint(geoFootprint.z);
     int3 origin=asint(asuint(key.xyz)<<(shift+1));
-    int interval=1<<shift;
+    int interval=int(1u<<shift);
     uint3 a=geoAxisKeys(origin,0),c=geoAxisKeys(origin,2*interval);
     uint bits=0;
     [branch] if(reduced) {

@@ -1119,14 +1119,14 @@ namespace editor {
             ImGui::SetItemTooltip("Artistic diffuse bleed on uncovered soil only. Zero keeps the physical lighting path unchanged.");
             ImGui::BeginDisabled(s.vegetationStyle==0);
             if(s.vegetationStyle==7) {
-                if(slider("Procedural from LOD",s.vegetationFarLod,std::min(11.f,s.vegetationExtremeLod-.5f))) {
+                // Only the integer layout boundary changes stored page data.
+                // Continuous adjustments inside a band affect shading alone.
+                const auto previousFar=std::ceil(s.vegetationFarLod);
+                const auto previousExtreme=std::ceil(s.vegetationExtremeLod);
+                changed |= slider("Procedural from LOD",s.vegetationFarLod,std::min(11.f,s.vegetationExtremeLod-.5f));
+                changed |= slider("Mean variation from LOD",s.vegetationExtremeLod,12,std::max(1.f,s.vegetationFarLod+.5f));
+                if(previousFar!=std::ceil(s.vegetationFarLod) || previousExtreme!=std::ceil(s.vegetationExtremeLod))
                     ++s.source;
-                    changed=true;
-                }
-                if(slider("Mean variation from LOD",s.vegetationExtremeLod,12,std::max(1.f,s.vegetationFarLod+.5f))) {
-                    ++s.source;
-                    changed=true;
-                }
             }
             changed |= slider("Hue variation",s.hueVariation,1);
             changed |= slider("Cluster variation",s.clusterVariation,1);

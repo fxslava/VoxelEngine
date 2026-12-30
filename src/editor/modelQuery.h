@@ -22,10 +22,18 @@ public:
         finish={};
     }
 
-    void begin(EditorScene& scene, const EditorCamera& camera, float x, float y, Action apply, bool withNormal=false) {
+    void begin(EditorScene& scene, const EditorCamera& camera, float x, float y, Action apply, bool withNormal=false,
+               bool frameBox=false) {
         if(busy() || scene.fileBusy()) return;
         modeling::Ray ray;
         if(!ray.aim(camera,x,y,fallbackMetres)) return;
+        auto lower=ray;
+        if(frameBox) {
+            lower.aim(camera,x,-.45f,fallbackMetres);
+            // The new box is only a provisional fallback. Resolve the visible
+            // pre-box surface, retaining any previously active cross section.
+            lower.inspection.box.enabled=ray.inspection.box.enabled=false;
+        }
         const auto edits=editsOf(scene.registry());
         try {
             auto sampler=capture ? capture() : nullptr;
@@ -39,18 +47,24 @@ public:
                 return;
             }
             const auto serial=scene.editVersion(),revision=edits->contentGeneration();
-            finish=[&scene,edits,serial,revision,withNormal,apply=std::move(apply)](const auto& result) {
-                if(result.inspection!=InspectionPick::capture() || scene.fileBusy() || serial!=scene.editVersion() || editsOf(scene.registry())!=edits ||
+            finish=[&scene,edits,serial,revision,withNormal,frameBox,apply=std::move(apply)](const auto& result) {
+                auto inspection=InspectionPick::capture();
+                if(frameBox) inspection.box.enabled=false;
+                if(result.inspection!=inspection || scene.fileBusy() || serial!=scene.editVersion() || editsOf(scene.registry())!=edits ||
                    revision!=edits->contentGeneration()) return;
                 if(result.result==compute::svo::TerrainRay::Pending) {
-                    scene.setDiagnostic("Surface sampling did not complete. Try again when the scene is ready.");
+                    if(!frameBox) scene.setDiagnostic("Surface sampling did not complete. Try again when the scene is ready.");
                     return;
                 }
                 if(!withNormal) scene.refreshCsgTree();
                 apply(result);
             };
-            task=std::async(std::launch::async,[ray,grid,withNormal,sample=std::move(sampler)]() mutable {
+            task=std::async(std::launch::async,[ray,lower,grid,withNormal,frameBox,sample=std::move(sampler)]() mutable {
                 ray.cast(grid,sample,withNormal);
+                if(frameBox && ray.result==compute::svo::TerrainRay::Miss) {
+                    lower.cast(grid,sample,withNormal);
+                    return lower;
+                }
                 return ray;
             });
         } catch(const std::exception& e) { finish={}; scene.setDiagnostic(e.what()); }

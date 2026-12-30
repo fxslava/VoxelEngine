@@ -32,7 +32,7 @@ def run(root, demos, reports, manifest, case, dry_run):
            "--terrain-script", cfg["script"], "--headless-size", 1920, 1080,
            "--initial-camera", *cfg["camera"], "--exit-after-frame", cfg["frames"],
            "--profile-dump", out / "profile.csv"]
-    visual = case in ("tour", "move", "excavate")
+    visual = case in ("tour", "move", "excavate", "calcite")
     if visual:
         cmd += ["--capture-dir", out]
     if case == "build":

@@ -31,7 +31,8 @@ def run(side,name):
     demo=not name.startswith('grass')
     tree=slot/'workers/control' if baseline else root
     home=tree/'out/dev/src/editor'
-    out=reports/side/name
+    audit=name.startswith('audit')
+    out=reports/('checks' if audit else side)/name
     out.mkdir(parents=True)
     prefs=out/'prefs'
     prefs.mkdir()
@@ -74,7 +75,11 @@ def run(side,name):
             cam=[468,32,-349,.8,30]
             frames=80
         else:
-            if 'stability' in name:
+            if audit:
+                eyes=[cam[:3]]+[a['eye'] for a in route(False)]
+                actions=[dict(op='cameraAudit',atFrame=25,label='outdoor',eyes=eyes,radii=[.22]*len(eyes))]
+                frames=47
+            elif 'stability' in name:
                 # Move vertically into air, well outside the residency radius.
                 frames=246
                 actions=[dict(op='teleport',atFrame=f,eye=[-105.47,y,17],pitch=p)
@@ -89,6 +94,16 @@ def run(side,name):
                     dict(op='capture',atFrame=109,label='settled')]
             else:
                 actions=route(shots)
+                if 'saturation' in name:
+                    if baseline: raise ValueError('Requires the layer editing script op')
+                    # Intentional overlap across all nine independent species.
+                    # This pressure case cannot serve as a visual quality reference.
+                    names=['ShortGrass','TallGrass','Wildflower','FloweringGrass','Fern',
+                           'Broadleaf','Shrub','DryGrass','Rock']
+                    actions=[dict(op='distribution',name=species,density=1.,slope=[0,180],
+                                  atFrame=10+i) for i,species in enumerate(names)]+actions
+                    if 'native' not in name:
+                        env.update(ISOLITH_GRASS_LOD0='7',ISOLITH_GRASS_LOD1='16')
             (out/'actions.json').write_text(json.dumps(actions))
             cmd+=['--terrain-script',out/'actions.json']
         cmd+=['--headless-size',*( (2560,1440) if '1440' in name else (1920,1080) ),'--headless-camera',*cam[:3],
@@ -111,6 +126,12 @@ def run(side,name):
     text=(out/'engine.log').read_text(encoding='utf-8-sig',errors='replace')
     if r.returncode or 'Frame limit reached' not in text or '[error]' in text or '[critical]' in text:
         raise RuntimeError(f'{name} exit={r.returncode} check logs')
+    if audit:
+        checks=[json.loads(line.split('[CameraAudit] outdoor ',1)[1]) for line in text.splitlines()
+                if '[CameraAudit] outdoor ' in line]
+        (out/'audit.json').write_text(json.dumps(checks,indent=2))
+        if len(checks)!=len(eyes) or not all(r['clear'] for r in checks):
+            raise ValueError('Terrain clearance not confirmed')
     if not ('simple' in name and baseline) and not (out/'grass.csv').stat().st_size: raise ValueError('No grass data')
     if demo and not ('simple' in name and baseline):
         import csv

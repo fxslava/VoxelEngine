@@ -3,6 +3,7 @@
 Only writes input files. Run the editor separately under the adapter lease.
 """
 import argparse
+import struct
 from itertools import pairwise
 import json
 from pathlib import Path
@@ -147,7 +148,12 @@ def verify(scene, log):
         if edit["op"] == "distribution":
             layer = layers[edit["name"]]
             for key in ("slope", "elevation", "surfaceAlignment"):
-                if key in edit and layer[key] != edit[key]:
+                if key not in edit:
+                    continue
+                # Normalize authored decimal literals to the editor's stored float32.
+                values = edit[key] if isinstance(edit[key],list) else [edit[key]]
+                actual = layer[key] if isinstance(layer[key],list) else [layer[key]]
+                if actual != [struct.unpack("<f",struct.pack("<f",v))[0] for v in values]:
                     raise ValueError(f"Wrong {key} on {edit['name']}")
         elif edit["op"] == "primitive" and "proceduralLayer" not in geometry[edit["name"]]:
             raise ValueError(f"Missing primitive {edit['name']}")

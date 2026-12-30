@@ -78,7 +78,8 @@ struct Column {
     }
 
     template<class Reader>
-    Kind inspect(TerrainStore& store,Reader& reader,uint64_t height,int x,int z,bool external) {
+    Kind inspect(TerrainStore& store,Reader& reader,uint64_t height,int x,int z,bool external,
+                 TerrainPage* destination=nullptr) {
         diagnostic={x,z};
         bricks.clear();
         const auto grid=store.grid();
@@ -105,7 +106,8 @@ struct Column {
         diagnostic.kind=Kind::Protected;
         if(conflict || store.layerSettings(base->layer).locked ||
            (voxel && store.layerSettings(voxel).locked)) return diagnostic.kind;
-        TerrainPage tile;
+        TerrainPage scratch;
+        auto& tile=destination ? *destination : scratch;
         if(reader.lookup(base->layer,TerrainKind::Height,base->key,tile)!=VoxelRead::Ready ||
            tile.bytes.size()!=sizeof(Tile)) return diagnostic.kind;
         std::memcpy(original.data(),tile.bytes.data(),sizeof(Tile));

@@ -85,7 +85,7 @@ def visual_case(folder, variant):
             raise ValueError(f"Different poses in {folder.name} for {first} and {second}")
     cmd = run["command"]
     i = cmd.index("--headless-size")+1
-    return dict(title=TITLES.get(variant, "Noise control "+variant), folder=folder.name,
+    return dict(title=TITLES[variant], folder=folder.name,
                 files=files, commit=run["commit"][:8], scene=run.get("scene"), size=cmd[i:i+2],
                 fov=run["settings"].get("ISOLITH_REVIEW_FOV"),
                 poses={key: cameras[key] for key in required},
@@ -225,12 +225,13 @@ def timed_case(folder):
         raise ValueError(f"Incomplete frames {start}–{end} in {folder.name}")
     generation = [float(r["gpu_us"]) for r in materials.values()]
     pages = sum(int(r["generated"]) for r in materials.values())
+    active = [float(r["gpu_us"]) for r in materials.values() if int(r["generated"]) > 0]
     local = [int(s) for s in re.findall(r"DXGI local (\d+) MiB", log)]
     return dict(folder=folder.name, commit=run["commit"][:8], frames=[start, end],
                 uncapped="syncInterval=0" in log and "frameLimiter=none" in log,
                 times={k: dist(v.values()) for k, v in times.items()},
                 generationUs=dist(generation), generated=pages,
-                usPerPage=round(sum(generation)/pages, 6) if pages else None,
+                batches=len(active), usPerPage=round(sum(active)/pages, 6) if pages else None,
                 perSecond=round(1000*pages/sum(times["cpu"].values()), 1),
                 peakPending=max(int(r["pending"]) for r in materials.values()),
                 endPending=int(materials[end]["pending"]), localMiB=max(local, default=None))
@@ -240,7 +241,7 @@ def evaluate(root, strict):
     cases, timed, warnings = {}, {}, []
     for folder in sorted(root.glob("texture-*-visual")):
         key = folder.name[8:-7]
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
+        if key not in TITLES:
             continue
         try:
             case = visual_case(folder, key)
@@ -255,11 +256,17 @@ def evaluate(root, strict):
             warnings.append(str(error))
     if not cases:
         raise ValueError("No usable texture-*-visual captures. "+str(warnings))
+    route = None
     for key in cases:
         folder = root/f"texture-{key}-timed"
         if key == "reference" and not folder.is_dir():
             continue
         try:
+            actions = read_json(folder/"actions.json")
+            camera = [e for e in actions if e["op"] == "teleport"]
+            if not camera or (route is not None and route != camera):
+                raise ValueError(f"Unmatched timing route in {folder.name}")
+            route = camera
             timed[key] = timed_case(folder)
         except (OSError, ValueError) as error:
             if strict:
@@ -273,6 +280,8 @@ def evaluate(root, strict):
     views = {}
     for view in VIEWS:
         views[view] = measure_view(root, cases, view)
+        pose = next(iter(cases.values()))["poses"]["lit"+view]
+        views[view]["targetMetres"] = round(math.dist(pose[:3], (-105.47, 31, 20)), 2)
         print(view, "shared pixels", views[view]["all"], "vegetation pixels", views[view]["vegetation"], flush=True)
     for key, case in cases.items():
         measure_motion(root, case)
@@ -318,10 +327,11 @@ td button{padding:4px 8px;font-size:13px}td a{margin-right:10px}.bar{display:inl
 kbd{color:var(--ink);border:1px solid var(--line);border-radius:4px;padding:1px 5px}summary{cursor:pointer;color:var(--teal)}
 @media(max-width:680px){main{padding-top:12px}section{padding:10px}.caption{font-size:11px;padding:3px 5px}#choose{grid-template-columns:1fr}#choose button{justify-self:start}#contact{gap:4px}#contact span{font-size:11px;padding:4px}.group button{font-size:12px;padding:6px}nav a{margin-left:0}}
 </style></head><body><main>
-<nav><strong class="teal kicker">ISOLITH &nbsp; / &nbsp; WAVE 15.2</strong><div class="group"><a href="index.html">← Review gallery</a><a href="performance.html">Performance</a><a href="granularity.json">Measurements JSON</a></div></nav>
+<nav><strong class="teal kicker">ISOLITH &nbsp; / &nbsp; WAVE 15.2</strong><div class="group"><a href="index.html">← Review gallery</a><a href="crossover.html">LOD crossover</a><a href="performance.html">Performance</a><a href="granularity.json">Measurements JSON</a></div></nav>
 <h1>Distant vegetation detail</h1>
 <p>Compare the existing overlay, cluster textures and granular shading with extended grass geometry. Variant E adds ambient occlusion and contrast suppression. F uses the complete shading model with a 2048 tile. Each view uses the same scripted camera across variants.</p>
 <p id="warning"></p>
+<p id="referenceNote"></p>
 <section id="viewer">
 <div class="row"><div class="group" id="shortcuts"></div><button id="compareRef">Compare right with geometry</button></div>
 <div id="choose"><label><span class="kicker amber">Left</span><select id="left"></select></label>
@@ -338,6 +348,7 @@ kbd{color:var(--ink);border:1px solid var(--line);border-radius:4px;padding:1px 
 <section>
 <div class="row"><h2>Color and local contrast</h2><div id="region" class="group"></div></div>
 <p id="sample"></p>
+<p id="rangeNote" class="amber"></p>
 <div class="scroll" id="colorTable"></div>
 <p>RGB is mean linear albedo, decoded from the diagnostic PNG with a power of 2.2. Local variance averages population variance within 8 × 8 pixel blocks over RGB channels and blocks. The distance column is Euclidean distance between mean colors and extended geometry. Higher variance may reflect useful detail, geological shading or noise.</p>
 <p>Common blocks require valid receivers in all 64 pixels across every variant. The vegetation subset uses this same support and requires at least 5% mean material cover (red minus green) in one or more overlays. Results are screen-space measurements for each camera.</p>
@@ -351,7 +362,7 @@ kbd{color:var(--ink);border:1px solid var(--line);border-radius:4px;padding:1px 
 <section>
 <div class="row"><h2>Generation and frame cost</h2><div id="rank" class="group"></div></div>
 <div id="timing" class="scroll"></div>
-<p>Separate runs without synchronous captures. Profiler frames 35–310 correspond to material records 36–311. Generation uses the material GPU timer. Cost per page divides total generation time by total generated pages. Throughput uses total CPU frame time. Memory is the highest logged process-local DXGI sample across the run.</p>
+<p>Separate runs without synchronous captures. Profiler frames 35–310 correspond to material records 36–311. Generation uses the per-frame material GPU timer. Cost per page divides GPU time on frames with generated pages by total generated pages. Throughput uses total CPU frame time. Memory is the highest logged process-local DXGI sample across the run.</p>
 <p>Graphics time spans the first start through the last end of top-level D3D12 graphics scopes. Residency and lighting include nested work. P50 is the median. P95 and P99 use nearest rank.</p>
 </section>
 <section>
@@ -371,6 +382,7 @@ const channels={lit:'Lit',albedo:'Albedo',mask:'Mask'};
 const ranks={mean:'Mean',p50:'P50',p95:'P95',p99:'P99'};
 let angle='oblique',scale='',channel='lit',region='all',rank='p50',motion=null;
 let zoom=1,focusX=50,focusY=50;
+const referenceRange=Number(cases.reference?.settings?.ISOLITH_GRASS_DISTANCE);
 const label=k=>k==='reference'?'Geometry':k;
 const title=k=>k==='reference'?cases[k].title:k+' · '+cases[k].title;
 const view=()=>angle+scale;
@@ -402,6 +414,8 @@ function nameCell(k){
 function spatial(){
   buttons('region',{all:'Common blocks',vegetation:'Vegetation subset'},region,k=>{region=k;spatial()});
   const n=data.views[view()][region];
+  $('rangeNote').textContent=data.views[view()].targetMetres>referenceRange?
+    'The target is beyond the reference draw range. Compare geometry coverage before interpreting color differences.':'';
   $('sample').textContent=angles[angle]+' · '+scales[scale]+' · '+number(n,0)+' matched pixels';
   const list=keys.map(k=>cases[k].views[view()][region]);
   const top=Math.max(0,...list.filter(Boolean).map(o=>o.variance));
@@ -443,7 +457,7 @@ function evidence(){
       return [nameCell(k),esc(c.commit),raw('run.json')+raw('actions.json')+raw('engine.log'),
         Object.keys(channels).map(key=>link(source(k,key+view()),key)).join(''),
         data.motion.map(key=>link(source(k,key),key)).join(''),
-        t?['run.json','materials.csv','profile.csv.frames.csv','engine.log'].map(file=>link(t.folder+'/'+file,file)).join(''):'—'];
+        t?['run.json','actions.json','materials.csv','profile.csv.frames.csv','engine.log'].map(file=>link(t.folder+'/'+file,file)).join(''):'—'];
     }));
 }
 function sheet(){
@@ -484,7 +498,7 @@ function viewer(){
   }else{
     setImage('first',left(),channel+view(),title(left()));
     setImage('second',right(),channel+view(),title(right()));
-    $('viewName').textContent=angles[angle]+' · '+scales[scale]+' · '+channels[channel]+' · '+v.width+' × '+v.height;
+    $('viewName').textContent=angles[angle]+' · '+scales[scale]+' · '+v.targetMetres+' m to target · '+channels[channel]+' · '+v.width+' × '+v.height;
   }
   magnify();
 }
@@ -541,6 +555,8 @@ for(const [i,j] of [['A','E'],['A','B'],['B','C'],['C','D'],['D','E'],['E','F'],
   $('shortcuts').append(button);
 }
 $('warning').textContent=data.warnings.join(' · ');
+$('referenceNote').textContent=Number.isFinite(referenceRange)?
+  'A through F isolate the material overlay. The geometry reference disables material coverage and draws vegetation out to '+referenceRange+' m.':'';
 choose(cases.A?'A':keys[0],cases.E?'E':keys.at(-1));
 </script></body></html>"""
 

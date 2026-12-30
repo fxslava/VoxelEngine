@@ -4,11 +4,11 @@ from w152_stats import reports, images, np, rgb
 
 DENSITIES=(0,10,25,50,75,100)
 RANGES=('near','mid','far','vista')
-def measure(folder):
+def measure(folder,suffix=""):
     paths=images(folder)
     result={}
     for pos in RANGES:
-        files={channel:paths[channel+pos] for channel in ('world','coverage','linear','lit','albedo')}
+        files={channel:paths[channel+pos+suffix] for channel in ('world','coverage','linear','lit','albedo')}
         def read(channel): return rgb(folder/files[channel])
         world=read('world')
         x,z=(world[...,:2]*20.-10.).transpose(2,0,1)
@@ -17,7 +17,10 @@ def measure(folder):
         # foliage twice when looking over a sloped receiver.
         bins=(np.floor(z[mask]+3)*10+np.floor(x[mask]+5)).astype(int)
         counts=np.bincount(bins,minlength=60)
-        if not mask.any(): raise ValueError((folder,pos,'no world hits'))
+        if not mask.any():
+            if not suffix: raise ValueError((folder,pos,'no world hits'))
+            result[pos]=dict(files=files,samples=0,cells=0)
+            continue
         def avg(data):
             if data.ndim==3: return [avg(d) for d in data.transpose(2,0,1)]
             sums=np.bincount(bins,weights=data[mask],minlength=60)
@@ -32,7 +35,10 @@ def measure(folder):
         for key in ('albedo','lit'):
             result[pos][key+'Delta']=round(float(np.linalg.norm(np.subtract(result[pos][key],result['near'][key]))),6)
         print(folder.name,pos,mask.sum(),(counts>0).sum(),coverage,result[pos]['geometry'],albedo,linear,flush=True)
-    (folder/'survey.json').write_text(json.dumps(result,indent=2))
+    (folder/('survey'+suffix+'.json')).write_text(json.dumps(result,indent=2))
     return result
 if __name__=='__main__':
-    for case in sys.argv[1:]: measure(reports/case)
+    for case in sys.argv[1:]:
+        if case.startswith(('raking','vertical')):
+            for density in DENSITIES: measure(reports/case,'x'+str(density))
+        else: measure(reports/case)

@@ -1,6 +1,6 @@
 #requires -Version 7.3
 [CmdletBinding()]
-param([string[]]$Cases,[string]$Launch,[switch]$Prepare,[switch]$Check,[switch]$Botany)
+param([string[]]$Cases,[string]$Launch,[switch]$Prepare,[switch]$Check,[switch]$Botany,[switch]$Review)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 $tree=Split-Path $PSScriptRoot
@@ -31,12 +31,24 @@ if($Prepare) {
         Set-Content -Path "$leaseRoot/Launch$label.cmd" -Value $cmd -Encoding ascii
     }
 }
+if($Review) {
+    python -B tools/w152_stats.py
+    python -B tools/w152_matrix.py vertical-revised
+    python -B tools/w152_matrix.py raking-revised
+    python -B tools/w152_performance.py
+    python -B tools/w152_gallery.py
+    python -B tools/w152_tables.py
+    python -B tools/w152_audit.py
+}
 if($Check) {
     & $slotScript build @identity -Run {
         $sources='D:/Projects/DX12Project/out/build/release/_deps'
         ./tools/w151_check.ps1 -Sources $sources
         cl.exe /nologo /std:c++17 /EHsc /Isrc tests/w152_footprint.cpp /Foout/dev/w152_footprint.obj /Feout/dev/w152_footprint.exe
         ./out/dev/w152_footprint.exe
+        python -B tools/test_w152_foliage.py
+        python -B tools/w152_verify_footprints.py ../Wave15Vegetation/library ../clusters
+        python -B tools/w152_verify_footprints.py ../Wave15Vegetation/library ../individual
     }
 }
 if($Check -or $Cases -or $Launch -or $Botany){
@@ -50,7 +62,7 @@ if($Check -or $Cases -or $Launch -or $Botany){
             $blender=(Get-ChildItem "$env:ProgramFiles/Blender Foundation/*/blender.exe" | Sort-Object FullName -Descending | Select-Object -First 1).FullName
             & $blender --background --factory-startup --python-exit-code 1 --python tools/w152_cluster.py -- $leaseRoot
         }
-        if($Cases) { python -B tools/w152_run.py @Cases }
+        if($Cases) { python -B tools/w152_batch.py @Cases }
         if($Launch) {
             if(!$variants.Contains($Launch)){throw "Unknown view $Launch"}
             python -B -c 'from w152_run import run; import sys; run(sys.argv[1],True)' $variants[$Launch]

@@ -50,6 +50,8 @@ def private_scene(source,out,home,cfg,name):
                     'temperature','indirectIntensity','colorOverride','cine','view'):
             doc['lighting'].pop(key,None)
         cfg['CAMERA_LIGHT']=0
+    if name in ('meadowReview','combined','high','material','production') or name.startswith('survey'):
+        recipe['vegetationNormal']=1.
     write(scene,doc)
     write(scene.with_suffix('.w6.json'),recipe)
     bindings=[]
@@ -96,6 +98,7 @@ def run(case,manual=False):
         cfg.update(BAKE_FOOTPRINTS=lib,FOOTPRINT_CLUSTER=int(name=='clusters'),DISTRIBUTIONS=slot/name)
         frames=8
     if name in ('paint','layers','seed'):
+        if 'material' in parts: cfg.update(GEO_VEGETATION=1)
         if not manual and name!='seed':
             cfg.update(TRACE_INPUT=1,VEGETATION_INPUT=1,SECTION_INPUT_TRACE=out/'input.csv')
             if name=='layers': cfg.update(LAYER_INPUT=1)
@@ -210,6 +213,32 @@ def run(case,manual=False):
                 actions+=[dict(op='geology',atFrame=f+73+11*j,coverageProbe=view),cap(channel+label,f+82+11*j)]
             actions.append(dict(op='geology',atFrame=f+117,coverageProbe=0))
         frames=f+122
+    if name in ('raking','vertical'):
+        # Same terrain and area as the overhead survey. Keep all six stack
+        # edits and the oblique route in one editor process.
+        import math
+        scene=private_scene(slot/'reports/seed/Meadow.scene',out,home,cfg,'meadowReview')
+        rows=json.loads(scene.read_text())['proceduralMaterials']['distributions']
+        cfg.update(GEO_VEGETATION=1,CAMERA_LIGHT=0,REVIEW_FOV=57)
+        def at(d):
+            if name=='vertical': return [-105.47,31+d,20,1.56]
+            return [-105.47,31+d*math.sin(.38),20-d*math.cos(.38),.38]
+        camera=at(13)+[13]
+        actions=[sky(1)]
+        f=16
+        for density in (100,75,50,25,10,0):
+            if density!=100:
+                for r in rows:
+                    actions.append(dict(op='distribution',name=r['name'],density=r['weight']*density*.01,atFrame=f))
+                    f+=1
+            for label,d in zip(('near','mid','far','vista'),(11,37,85,186) if name=='vertical' else (13,37,85,186)):
+                suffix=label+'x'+str(density)
+                actions+=[move(at(d),f),cap('lit'+suffix,f+58)]
+                for j,(channel,view) in enumerate([('world',11),('coverage',12),('albedo',13),('linear',14)]):
+                    actions+=[dict(op='geology',atFrame=f+59+10*j,coverageProbe=view),cap(channel+suffix,f+67+10*j)]
+                actions.append(dict(op='geology',atFrame=f+98,coverageProbe=0))
+                f+=101
+        frames=f+10
     if name=='film':
         import math
         frames=560
@@ -239,12 +268,12 @@ def run(case,manual=False):
         cfg.update(GEO_VEGETATION=1)
     # Meadow calibration uses distribution weights and original linear pigment.
     # Keep the isolated forced-level and explicit variant experiments independent.
-    calibrated=name in ('return','extended','oblique','hills','vista','film','coverflight','colorflight',
+    calibrated=name in ('vertical','raking','return','extended','oblique','hills','vista','film','coverflight','colorflight',
                         'flight','angle','combined','material','high','solo','production','grazing','long') or (
                         name=='survey' and 'final' in parts)
     if calibrated and 'unboosted' not in parts:
         cfg.update(GEO_VEG_STRENGTH=.56,GEO_VEG_BOOST=1.14,GEO_VEG_BOOST_START=3,GEO_VEG_BOOST_END=7,
-                   GEO_VEG_GRAZING=3.5)
+                   GEO_VEG_GRAZING=4)
         if name not in ('solo','vista'): cfg.update(GEO_VEG_NEAR=20,GEO_VEG_FAR=51)
     if 'fallback' in parts: cfg['GRASS_HDR']=0
     if 'wide' in parts: cfg['REVIEW_FOV']=72
@@ -254,7 +283,28 @@ def run(case,manual=False):
     if name in ('flight','angle','geometry','solo') and 'albedo' in parts:
         cfg.update(GEO_VEGETATION=1,GEO_VEG_VIEW=3,GRASS_MODE=0)
     if 'unlit' in parts: cfg['GRASS_MODE']=1
+    if name=='views':
+        scene=private_scene(slot/'reports/seed/Meadow.scene',out,home,cfg,'meadowReview')
+        cfg.update(GEO_VEGETATION=1,GEO_EVAL=1,GEO_VEG_NEAR=0,GEO_VEG_FAR=1,GRASS_MODE=0)
+        camera=[-105.47,43,20,1.13,10]
+        for i,label in enumerate(('coverage','geology','composite','transition','eligibility','level','density','alpha')):
+            f=60+i*18
+            actions+=[dict(op='geology',atFrame=f,coverageProbe=i+1),cap(label,f+12)]
+        frames=214
+    if name=='signed':
+        scene=private_scene(demo/'Understory.scene',out,home,cfg,'signed')
+        cfg.update(GEO_VEGETATION=1,GEO_VEG_NEAR=0,GEO_VEG_FAR=1,GRASS_MODE=0,GEO_EVAL=1)
+        camera=POSES['lower']
+        for i,label in enumerate(('lower','wall','ceiling')):
+            f=14+i*80
+            actions+=[move(POSES[label],f),dict(op='geology',atFrame=f+1,coverageProbe=1),cap(label,f+60),
+                      dict(op='geology',atFrame=f+62,coverageProbe=5),cap('gate'+label,f+73)]
+        frames=265
+    if name=='backlit':
+        actions=[dict(sky(1,14),azimuth=90,elevation=14)]
+        if 'off' in parts:cfg['GRASS_TRANSMISSION']=0
     if name=='spline':
+        camera=[92,185,-344,0,40]
         args+=['--exercise-spline-gizmos']
         frames=592
     if name=='blades':
@@ -270,7 +320,8 @@ def run(case,manual=False):
     if name=='floorproof':
         scene=private_scene(demo/'Understory.scene',out,home,cfg,'floorproof')
         camera=POSES['ceiling']
-        actions=[sky(5)]
+        actions=[sky(5),cap('ceiling',122),move(POSES['roof'],133),cap('roof',210)]
+        frames=218
         if 'off' in parts: cfg['GRASS_MODE']=0
 
     if name=='handles' and 'save' in parts: args+=['--save-after',381,'--save-scene',out/'Handles.scene']
@@ -297,7 +348,10 @@ def run(case,manual=False):
         args+=['--headless-size',*((2560,1440) if '1440' in parts else (1920,1080)),
                '--headless-camera',*camera[:3],'--headless-pitch',camera[3],'--headless-pivot',camera[4]]
     if not manual: args+=['--exit-after-frame',frames,'--profile-dump',out/'profile.csv']
-    if shots: args+=['--capture-dir',out]
+    if shots:
+        args+=['--capture-dir',out]
+        if not control and name not in ('layers','handles','paint','spline','inspect'):
+            cfg['REVIEW_EXPORT']=1
     cmd=list(map(str,[exe,'--no-splash','--scene',scene,*args]))
     env.update({'ISOLITH_'+k:str(v) for k,v in cfg.items()})
     receipt=dict(commit=revision,command=cmd,settings={k:v for k,v in env.items() if k.startswith('ISOLITH_')},

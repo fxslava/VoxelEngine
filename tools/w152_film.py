@@ -10,9 +10,16 @@ def film(case):
     index=folder/'sequence.txt'
     index.write_text(''.join(f"file '{p.name}'\n" for p in files))
     output=folder/'flight.mp4'
-    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(),'-hide_banner','-v','warning','-n','-f','concat','-safe','1',
-                    '-r','24','-i',str(index),'-an','-c:v','libx264','-threads','4','-crf','15','-pix_fmt','yuv420p',
-                    '-movflags','+faststart',str(output)],check=True)
-    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(),'-v','error','-xerror','-i',str(output),'-f','null','-'],check=True)
+    ffmpeg=imageio_ffmpeg.get_ffmpeg_exe()
+    with subprocess.Popen([ffmpeg,'-hide_banner','-v','error','-n','-f','image2pipe','-framerate','24',
+                           '-c:v','png','-i','pipe:0','-an','-c:v','libx264','-threads','4','-crf','15',
+                           '-pix_fmt','yuv420p','-movflags','+faststart',str(output)],stdin=subprocess.PIPE) as proc:
+        for image in files: proc.stdin.write(image.read_bytes())
+        proc.stdin.close()
+        if proc.wait(): raise RuntimeError('Flight encode failed')
+    verify=subprocess.check_output([ffmpeg,'-v','error','-xerror','-progress','pipe:1','-i',str(output),
+                                    '-f','null','-'],text=True)
+    if 'frame=241' not in verify.splitlines(): raise ValueError('Incomplete decode')
+    print('Decoded all 241 samples at 24 fps',output)
 
 if __name__=='__main__': film(sys.argv[1])

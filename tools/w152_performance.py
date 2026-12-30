@@ -423,7 +423,7 @@ for(const name of names){
   const other=name.replace('-base','');
   if(names.includes(other))presets.push([name,other]);
 }
-for(const [a,b] of [['compare-full-1080','compare-enhanced-full-1080'],['compare-full-1440','compare-enhanced-full-1440'],['return-billboards','return'],['paint-base','paint'],['compare-lit-direct','compare-lit']]){
+for(const [a,b] of [['compare-full-release-1080','compare-enhanced-full-1080'],['compare-base-full-1080','compare-full-release-1080'],['compare-full-1440','compare-enhanced-full-1440'],['return-billboards','return'],['paint-base','paint-timed'],['compare-lit-direct-1080','compare-lit-bounce-1080']]){
   if(names.includes(a)&&names.includes(b)&&!presets.some(p=>p[1]===b))presets.push([a,b]);
 }
 for(const [a,b] of presets){
@@ -433,7 +433,7 @@ for(const [a,b] of presets){
   btn.onclick=()=>choose(names.indexOf(a),names.indexOf(b));
   $('presets').append(btn);
 }
-const initial=presets.find(p=>p[1]==='compare-full-1080')||presets[0];
+const initial=presets.find(p=>p[1]==='compare-full-release-1080')||presets[0];
 choose(...(initial?initial.map(k=>names.indexOf(k)):[0,Math.min(1,runs.length-1)]));
 window.addEventListener('resize',plotHistory);
 </script></body></html>

@@ -29,6 +29,7 @@ def stats(folder):
     if name.startswith('paint'):a,b=35,195
     if name.startswith(('return','extended','long','oblique')):a,b=48,388
     data=timings(folder)
+    if not data or min(data)>a or max(data)<b: return
     window=[data[f] for f in range(a,b+1)]
     if not all('gpu' in x and 'cpu' in x for x in window):return
     summary={k:dist([v[k] for v in window if k in v]) for k in sorted(set().union(*window))}
@@ -97,7 +98,8 @@ def main():
                 results[folder.name]=row
                 print(folder.name,'CPU',row['cpu'],'GPU',row['gpu'],'veg',row.get('vegetation'),flush=True)
         if folder.name.startswith(('mips','vista','coverflight')) and (folder/'engine.log').exists():
-            summary=probe(folder)
+            saved=folder/'coverage.json'
+            summary=json.loads(saved.read_text()) if saved.exists() else probe(folder)
             (folder/'coverage.json').write_text(json.dumps(summary,indent=2))
             for r in summary:print(folder.name,r['label'],r['resolved'],r['exact'],r['coverage'],r.get('rgb'))
     (reports/'statistics.json').write_text(json.dumps(results,indent=2))

@@ -73,6 +73,7 @@ float4 geoBlend(float3 world) {
     return weights*scale;
 }
 #ifndef GEO_DETAIL_ONLY
+#include "geoAssetPalette.hlsli"
 // Choose an assignment once at the stable geological site. The same
 // random variate then chooses one mineral within that interval. No color
 // interpolation or per-assignment generator evaluation is required.
@@ -96,15 +97,6 @@ float3 geoAssetPalette(float3 anchor,uint component,uint cellID,out uint palette
     }
     uint mode=Fields.Load(chosen+80+4*component);
     float multiplier=asfloat(Fields.Load(chosen+96+4*component));
-    uint2 span=geoModes[mode*4+component];
-    float extra=(multiplier-1.)*geoCDF[span.x].y;
-    r*=1.+extra;
-    paletteID=0;
-    [loop] for(uint k=0;k<span.y;++k) {
-        float2 item=geoCDF[span.x+k];
-        paletteID=uint(item.x);
-        if(k+1==span.y || r<width*(item.y+extra)) break;
-    }
-    return geoColors[paletteID];
+    return geoChooseMineral(mode,component,multiplier,r,width,paletteID);
 }
 #endif

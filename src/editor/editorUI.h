@@ -283,6 +283,8 @@ namespace editor {
         std::filesystem::path keymapPath;
         bool showEditorSettings = false;
         bool graphicsSaveFailed = false;
+        bool motionSaveFailed = false;
+        bool persistMotion = false;
         EditorAction menuHistory = EditorAction::None;
 
         renderer::GridSettings grid;

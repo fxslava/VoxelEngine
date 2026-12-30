@@ -118,6 +118,41 @@ bool saveVsync(const fs::path& path, bool enabled) {
     return saveGraphicsFlag(path, "vsync", enabled);
 }
 
+core::MotionSettings loadMotion(const fs::path& path) {
+    try {
+        if (path.empty() || !fs::exists(path)) return {};
+        const auto j=readDocument(path).at("motionBlur");
+        core::MotionSettings m;
+        m.enabled=j.at("enabled").get<bool>();
+        auto read=[&](const char* key,int fallback) {
+            if(!j.contains(key)) return fallback;
+            const auto& v=j.at(key);
+            if(!v.is_number_integer() || v<0 || v>360) throw std::invalid_argument(key);
+            return v.get<int>();
+        };
+        m.angle=read("angle",m.angle);
+        m.radius=read("radius",m.radius);
+        m.samples=read("samples",m.samples);
+        m.fps=read("fps",m.fps);
+        if (m.valid()) return m;
+    } catch (const std::exception&) {}
+    return {};
+}
+
+bool saveMotion(const fs::path& path,const core::MotionSettings& m) {
+    if(path.empty() || !m.valid()) return false;
+    try {
+        auto doc=fs::exists(path) ? readDocument(path) : Json::object();
+        if(!doc.is_object()) return false;
+        doc["motionBlur"]={{"enabled",m.enabled},{"angle",m.angle},{"radius",m.radius},
+                           {"samples",m.samples},{"fps",m.fps}};
+        writeDocument(path,doc.dump(2)+"\n");
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
 void LightingPreference::initialize(wave6::Settings& settings, const fs::path& path,
                                     bool interactive, std::optional<bool> startup) {
     profile = path;

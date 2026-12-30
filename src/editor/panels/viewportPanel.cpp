@@ -639,11 +639,13 @@ namespace editor {
             ImGui::TextDisabled("|");
             ImGui::SameLine();
 
+            ImGui::BeginDisabled(manipulating() || (brushes && !brushes->canSwitch()));
             if (splines && manipulationEnabled && splines->toolbar()) {
                 if(splines->active()) inspectWorld();
-                if(brushes) brushes->deactivate();
+                if(brushes) brushes->enterSpline();
                 pickMode=false;
             }
+            ImGui::EndDisabled();
 #ifndef VOXEL_DX12_ONLY
             const auto modeButton = [this](const char* label, int operation, const char* tooltip, EditorAction action) {
                 const bool active = (!splines || !splines->active()) && editMode()==Mode::Transform && this->operation()==operation;

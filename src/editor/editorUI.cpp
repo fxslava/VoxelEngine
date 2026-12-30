@@ -364,7 +364,7 @@ namespace editor {
 #endif
         if(showDetails && w.frameDetails==DetailsKind::Object) sceneHierarchy.drawInspector(&showDetails);
         if (sceneHierarchy.splines.active()) {
-            if(terrain && terrain->controller().armed()) terrain->controller().deactivate();
+            if(terrain) terrain->controller().enterSpline();
             viewportPanel.setPickMode(false);
         }
         if (showContentBrowser)   assetBrowser.draw(&showContentBrowser);
@@ -543,7 +543,7 @@ namespace editor {
         if(sceneHierarchy.splines.active()) {
             if(enteringSpline) viewportPanel.inspectWorld();
             else if(viewportPanel.workspace.details!=DetailsKind::Object) sceneHierarchy.splines.finish();
-            if(terrain && terrain->controller().armed()) terrain->controller().deactivate();
+            if(terrain) terrain->controller().enterSpline();
         }
         const bool toggle = keyboard.consume(EditorAction::ToggleObject);
         const bool cycle = keyboard.consume(EditorAction::CycleObject);

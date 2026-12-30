@@ -82,6 +82,11 @@ public:
     int operation() const { return transform; }
     void selectPlacer() { if(canSwitch()) { deactivate(); currentMode=Mode::Placer; } }
     void selectObject() { if(canSwitch()) currentMode=Mode::Selection; }
+    void enterSpline() {
+        if(!canSwitch()) return;
+        if(currentMode==Mode::Placer) currentMode=Mode::Selection;
+        if(sculptOn || paintOn) deactivate();
+    }
     void selectTransform(int operation) {
         if(!canSwitch()) return;
         transform=operation;

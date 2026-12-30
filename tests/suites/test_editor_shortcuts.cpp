@@ -173,6 +173,12 @@ TEST_F(Shortcuts, IndependentBrushAndObjectModesRetainTheCapturedTarget) {
     EXPECT_EQ(manager.family(),F::Sculpt);
     manager.disable(false);
     EXPECT_FALSE(manager.armed());
+    manager.selectPlacer();
+    manager.enterSpline();
+    EXPECT_EQ(manager.mode(),M::Selection);
+    manager.select(F::Scalar);
+    manager.enterSpline();
+    EXPECT_FALSE(manager.armed());
 }
 
 TEST_F(Shortcuts, PaintAndSplineHaveSeparateCommands) {

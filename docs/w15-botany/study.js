@@ -81,4 +81,3 @@ for (const name of keys) {
 }
 byId("wipe").oninput = event => byId("viewer").style.setProperty("--split", event.target.value + "%");
 select(keys.includes(location.hash.slice(1)) ? location.hash.slice(1) : "FloweringGrass");
-

@@ -43,6 +43,22 @@ def exercise(runtime, out, case):
     else:
         check('inverted=true' in text and 'reason=commit' in text, 'Missing committed cut')
 
+def check_brush(rows):
+    def val(n,k):
+        return float(rows[n][k])
+    check(all(val(n,'adjusting') for n in (41,51,61,71)), 'Modal input lost')
+    check(val(45,'radius')>val(35,'radius') and val(55,'strength')<val(45,'strength')
+          and val(65,'hardness')<val(55,'hardness'), 'F / Shift F / Ctrl F')
+    check(val(74,'radius')==val(65,'radius')<val(77,'radius')<val(85,'radius'),
+          'Escape, bracket or radius wheel')
+    check(val(77,'strength')>val(81,'strength')<val(88,'strength'), 'Strength steps')
+    check(val(92,'operation')==2 and val(94,'stroke') and not val(99,'stroke'),
+          'Contextual Add or Escape')
+    check(val(117,'stroke') and not val(131,'stroke'), 'Incomplete field stroke')
+    check(all(val(a,'revision')<val(b,'revision') for a,b in
+              ((111,132),(132,138),(138,144),(144,150),(150,156))), 'Field history lost')
+    check(val(161,'sculpt') and val(168,'sculpt'), 'B reactivation')
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('out',type=Path)
@@ -55,7 +71,7 @@ def main():
             exercise(runtime,out,case)
             continue
         pose=[0,69.94,-30,.30,6]
-        frames=165 if case=='workspace' else 142
+        frames={'workspace':165, 'brush':172}.get(case,142)
         check(run(runtime,out,'assets/scenes/Mountain.scene',frames,pose,
                   section_input=case,shots=True), str(out))
         with (out/'input.csv').open() as f:
@@ -66,6 +82,8 @@ def main():
             check(all(r['sculpt']!=r['paint'] for n,r in rows.items() if n>110),'Non-exclusive selection')
             check(sum(rows[n]['sculpt']!=rows[n-1]['sculpt'] for n in range(112,160))>=14,
                   'Repeated palette selection lost')
+        elif case=='brush':
+            check_brush(rows)
         elif case=='section':
             check(any(r['stroke']=='1' for r in rows.values()),'No routed section stroke')
         elif case=='box':

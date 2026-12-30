@@ -14,6 +14,7 @@ class EditorCamera;
 class SectionReplay {
 public:
     bool enabled() const { return trace.is_open(); }
+    bool sectionOnly() const { return enabled() && !boxRoute && !workspaceRoute && !brushRoute && !materialRoute && !reloadRoute; }
     void start();
     void enqueueBrush(ImGuiIO&);
     void input(uint64_t,EditorRenderer&,ViewportPanel&);
@@ -22,7 +23,7 @@ public:
     void widget(Widget);
 private:
     int brushFrame=0;
-    bool brushRoute=false, materialRoute=false;
+    bool brushRoute=false, materialRoute=false, reloadRoute=false;
     bool boxRoute=false, workspaceRoute=false;
     ImVec2 anchorMouse{}, axis{};
     std::ofstream trace;

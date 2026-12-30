@@ -794,8 +794,7 @@ void FieldPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& vie
     if(!initialized) {
         const auto* show=std::getenv("ISOLITH_FIELDS_PANEL");
         if(show && *show=='1') w.showFields=w.revealFields=true;
-        if(sectionReplay().enabled() && std::getenv("ISOLITH_SECTION_INPUT_TRACE") &&
-           !std::getenv("ISOLITH_WORKSPACE_INPUT")) brush.mode=Mode::Section;
+        if(sectionReplay().sectionOnly()) brush.mode=Mode::Section;
         initialized=true;
     }
     auto current=editsOf(scene.registry());
@@ -812,6 +811,13 @@ void FieldPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& vie
                 view.selected=row.id;
                 break;
             }
+        }
+        // An automatic first selection must be able to reach at least one
+        // cell center, including when a coarse field opens under a fine brush.
+        if(const auto d=library().get(view.selected); d.id) {
+            if(brush.radius<.5f*d.pitch()) brush.radius=d.pitch();
+            brush.radius=std::min(brush.radius,24*d.pitch());
+            if(!(brush.mask & ((1u<<channels(d.role))-1))) brush.mask=1;
         }
         if(view.selected && w.details==DetailsKind::Object && !scene.hasSelection()) {
             w.details=DetailsKind::Field;

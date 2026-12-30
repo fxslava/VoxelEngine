@@ -39,7 +39,15 @@ def actions():
         yield dict(op="fieldDab", field=COLOR, atFrame=241+i,
                    center=[SITE[0]+(i-6)*.5,*SITE[1:]], radius=3, value=[0,1,0,1])
     yield shot(253, "green")
-    yield shot(266, "color settled")
+    yield shot(266, "color under pressure")
+    yield dict(op="fieldUndo", atFrame=268)
+    yield shot(270, "color undo")
+    yield dict(op="fieldRedo", atFrame=272)
+    yield shot(274, "color redo")
+    # Restore a capacity that can hold both sides of the entire cut.
+    yield dict(op="fieldView", field=COLOR, section=True, fieldOnly=True, axis=1, plane=SITE[1],
+               atFrame=277, gpuPages=1024)
+    yield shot(310, "color settled")
 
 
 if __name__ == "__main__":
@@ -49,10 +57,16 @@ if __name__ == "__main__":
     args = parser.parse_args()
     folder = args.out.resolve()
     os.environ["ISOLITH_GEO_AUDIT"] = "1"
-    if not run(args.runtime.resolve(), folder, "assets/scenes/Mountain.scene", 272, EYE,
+    if not run(args.runtime.resolve(), folder, "assets/scenes/Mountain.scene", 320, EYE,
                script=list(actions()), shots=True, trace=True):
         raise SystemExit(1)
     with (folder/"materials.csv").open() as source:
-        for record in csv.DictReader(source):
-            if 133 <= int(record['frame']) <= 154:
-                print(*(record[k] for k in ("frame", "active", "invalidated", "refreshed", "feedback_overflow")))
+        rows={int(r["frame"]):r for r in csv.DictReader(source)}
+    for frame in (*range(137,147),148,150,152):
+        record=rows[frame]
+        print(*(record[k] for k in ("frame", "active", "invalidated", "refreshed", "feedback_overflow")))
+        if (int(record["active"]) < .9*int(rows[136]["active"]) or not int(record["invalidated"])
+                or not int(record["refreshed"]) or int(record["feedback_overflow"])):
+            raise SystemExit(f"Lost regional refresh at {frame}")
+    if any(int(rows[f]["pending"]) for f in (311,319)):
+        raise SystemExit("Material refresh has not converged")

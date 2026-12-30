@@ -23,6 +23,7 @@ void SectionReplay::start() {
     trace.open(path);
     if(!trace) throw std::runtime_error("Cannot open section replay trace");
     trace.precision(9);
+    reloadRoute=std::getenv("ISOLITH_MATERIAL_RELOAD")!=nullptr;
     materialRoute=std::getenv("ISOLITH_MATERIAL_DEMO")!=nullptr;
     brushRoute=std::getenv("ISOLITH_BRUSH_INPUT")!=nullptr;
     if(brushRoute || materialRoute) {
@@ -50,8 +51,8 @@ void SectionReplay::widget(Widget id) {
 void SectionReplay::enqueueBrush(ImGuiIO& io) {
     if(!brushRoute) return;
     const int f=brushFrame;
-    io.AddKeyEvent(ImGuiMod_Shift,(f>=46 && f<=50) || f==78 || f==86 || (f>=103 && f<108));
-    io.AddKeyEvent(ImGuiMod_Ctrl,(f>=56 && f<=60) || f==82 || f==114 || f==119);
+    io.AddKeyEvent(ImGuiMod_Shift,(f>=46 && f<=50) || f==78 || f==86 || f==152 || (f>=103 && f<108));
+    io.AddKeyEvent(ImGuiMod_Ctrl,(f>=56 && f<=60) || f==82 || f==134 || f==140 || f==146 || f==152);
     io.AddKeyEvent(ImGuiKey_F,f==37 || f==47 || f==57 || f==67);
     io.AddKeyEvent(ImGuiKey_Enter,f==43 || f==53 || f==63);
     io.AddKeyEvent(ImGuiKey_Escape,f==72 || f==96);
@@ -59,13 +60,13 @@ void SectionReplay::enqueueBrush(ImGuiIO& io) {
     io.AddKeyEvent(ImGuiKey_LeftBracket,f==78);
     if(f==82 || f==86) io.AddMouseWheelEvent(0,1);
     io.AddKeyEvent(ImGuiKey_3,f==89);
-    io.AddKeyEvent(ImGuiKey_Z,f==114);
-    io.AddKeyEvent(ImGuiKey_Y,f==119);
-    io.AddKeyEvent(ImGuiKey_B,f==126 || f==132);
+    io.AddKeyEvent(ImGuiKey_Z,f==134 || f==146 || f==152);
+    io.AddKeyEvent(ImGuiKey_Y,f==140);
+    io.AddKeyEvent(ImGuiKey_B,f==158 || f==164);
 }
 
 void SectionReplay::input(uint64_t n,EditorRenderer& renderer,ViewportPanel& viewport) {
-    if(std::getenv("ISOLITH_MATERIAL_RELOAD")) {
+    if(reloadRoute) {
         renderer.replayMouse({1,1},false,false,false,false);
         return;
     }
@@ -83,7 +84,8 @@ void SectionReplay::input(uint64_t n,EditorRenderer& renderer,ViewportPanel& vie
         if(f<33) { pos=targets[Paint]; left=f==28; }
         if(f>=37 && f<74 && (f-37)%10>=3)
             pos.x+=(f<47 || f>=67)?60.f:-60.f;
-        left=left || (f>=93 && f<=98) || (f>=103 && f<108);
+        left=left || (f>=93 && f<=98) || (f>=103 && f<108) || (f>=113 && f<=122);
+        if(f>=113) pos.x+=float(std::clamp(f-116,-3,6))*9.f;
     } else if(workspaceRoute) {
         if(f==48) viewport.workspace.showPaint=false;
         if(f==73) viewport.workspace.showSculpt=false;

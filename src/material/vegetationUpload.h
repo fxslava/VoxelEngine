@@ -123,6 +123,65 @@ class VegetationUpload {
         }
         return start;
     }
+    // Each record is four independently filtered slices normal to a
+    // planting axis. Reduce the two tangent dimensions only. Reducing a
+    // full volume would erase thin masks and paint the opposite wall.
+    void appendPlanes(const StackUpload::Mask& m,bool color) {
+        using Slice=std::array<float,4>;
+        using Tile=std::array<Slice,4>;
+        using Plane=std::map<core::fields::Key,Tile>;
+        const float coarsePitch=lastPitch/4;
+        const float fieldPitch=m.desc.pitch();
+        if(m.pages.empty() || coarsePitch<=fieldPitch) return;
+        U levels=0;
+        for(float width=fieldPitch;width<coarsePitch && levels<8;width*=4) ++levels;
+        const U table=U(words.size());
+        words[m.location+7]=table;
+        words.push_back(levels);
+        words.resize(table+1+6*levels);
+        Slice base=m.desc.fallback;
+        if(color) for(int c=0;c<3;c++) base[c]*=base[3];
+        for(int axis=0;axis<3;++axis) {
+            Plane tiles;
+            for(const auto& [k,p]:m.pages) {
+                const int q[]={k.x,k.y,k.z};
+                auto& tile=tiles[{q[(axis+1)%3],q[(axis+2)%3],q[axis]}];
+                for(int j=0;j<64;j++) {
+                    const int layer[]={j&3,j>>4,(j>>2)&3};
+                    const U data=p.data[j];
+                    const float alpha=(data>>24)/255.f;
+                    for(int c=0;c<4;c++) {
+                        const float v=((data>>(8*c))&255u)/255.f;
+                        tile[layer[axis]][c]+=((color && c<3 ? v*alpha : v)-base[c])/16;
+                    }
+                }
+            }
+            for(U level=0;level<levels;level++) {
+                U capacity=2;
+                while(capacity<2*tiles.size()) capacity*=2;
+                const U start=U(words.size());
+                const U index=table+1+2*(axis*levels+level);
+                words[index]=start;
+                words[index+1]=capacity-1;
+                words.resize(start+4*capacity);
+                Plane parents;
+                for(const auto& [k,tile]:tiles) {
+                    U bucket=(U(k.x)*73856093u ^ U(k.y)*19349663u ^ U(k.z)*83492791u)&(capacity-1);
+                    while(words[start+4*bucket+3]) bucket=(bucket+1)&(capacity-1);
+                    const U entry=start+4*bucket;
+                    words[entry]=U(k.x); words[entry+1]=U(k.y); words[entry+2]=U(k.z);
+                    words[entry+3]=U(words.size());
+                    Tile* parent=level+1<levels ? &parents[{k.x>>2,k.y>>2,k.z}] : nullptr;
+                    for(int j=0;j<4;j++) for(int c=0;c<4;c++) {
+                        // Missing children contribute the field default.
+                        words.push_back(bits(base[c]+tile[j][c]));
+                        if(parent) (*parent)[j][c]+=tile[j][c]/16;
+                    }
+                }
+                tiles.swap(parents);
+            }
+        }
+    }
     U mask(Id id,bool color,unsigned lane,std::set<Id>& used,const std::set<Id>& refresh) {
         using namespace core::fields;
         if(!id) return 0;
@@ -149,6 +208,7 @@ class VegetationUpload {
             }
             for(auto v:lo) words.push_back(bits(v));
             for(auto v:hi) words.push_back(bits(v));
+            appendPlanes(m,color);
         }
         const auto& m=masks.at(id);
         if(color && m.pages.empty() && d.fallback[3]==0) return 0;

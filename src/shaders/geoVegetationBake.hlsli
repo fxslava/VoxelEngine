@@ -7,11 +7,15 @@ float vegMeanSquare(float2 scales) {
 }
 // The page owns every point between its first sample and the next page.
 // Only prove an absence when the entire trilinear halo is unsupported.
-bool vegAbsent(uint field,uint flags,float3 lo,float3 hi) {
+bool vegAbsent(uint field,uint flags,float3 lo,float3 hi,float pitch) {
     if(!field || (flags&8u)) return false;
     uint h=4*field;
     float fallback=asfloat(VegInput.Load(h+32+4*(flags&3u)));
     if((flags&4u) ? fallback<1. : fallback>0.) return false;
+    // A coarse tangent-plane mask can draw support from adjacent tiles.
+    // Read its immutable hierarchy directly in shading. A cached empty
+    // proof would become stale after an edit in a neighboring region.
+    if(pitch>asfloat(VegInput.Load(h+12))) return false;
     uint3 info=VegInput.Load3(h+16);
     uint box=4*info.z;
     if(any(hi<asfloat(VegInput.Load3(box))) || any(lo>asfloat(VegInput.Load3(box+12)))) return true;
@@ -53,7 +57,7 @@ void vegetationBake(uint slot,uint lane,float3 lo,float pitch) {
             // Store the full nonnegative FP32 moment. Its sign bit holds
             // the support proof. The immutable row owns the matching mean RGB.
             record=asuint(depth);
-            if(vegAbsent(VegInput.Load(row),flags,lo,lo+4.*pitch)) record|=0x80000000u;
+            if(vegAbsent(VegInput.Load(row),flags,lo,lo+4.*pitch,pitch)) record|=0x80000000u;
         }
     }
     RWRawBuffers[vegViews.y].Store(slot*132+lane*4,record);

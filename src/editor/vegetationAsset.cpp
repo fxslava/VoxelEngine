@@ -1,0 +1,230 @@
+#include "editor/vegetationAsset.h"
+#include "scene/uuid.h"
+#include "core/logger.h"
+#include <nlohmann/json.hpp>
+#include <stb_image.h>
+#include <stb_image_write.h>
+#include <fstream>
+#include <algorithm>
+#include <cmath>
+
+namespace {
+using namespace editor::flora;
+using namespace DirectX;
+using json=nlohmann::json;
+std::map<std::string,Document> documents;
+std::map<std::string,std::shared_ptr<const Asset>> runtime;
+uint64_t serial=1;
+void check(bool ok,const char* why) { if(!ok) throw std::runtime_error(why); }
+fs::path directory() {
+    if(auto p=std::getenv("ISOLITH_DISTRIBUTIONS")) return fs::u8path(p);
+    return "assets/distributions";
+}
+uint32_t pack(Point color,uint32_t alpha=255) {
+    auto channel=[](float x){ return uint32_t(std::clamp(x,0.f,1.f)*255+.5f); };
+    return channel(color.x)|(channel(color.y)<<8)|(channel(color.z)<<16)|(alpha<<24);
+}
+void texture(Model& m,const fs::path& path) {
+    int w,h,n;
+    auto file=path.string();
+    check(stbi_info(file.c_str(),&w,&h,&n) && w>0 && h>0 && w<=2048 && h<=2048,"Invalid texture or over 2048 px.");
+    std::unique_ptr<stbi_uc,decltype(&stbi_image_free)> pixels(
+        stbi_load(file.c_str(),&w,&h,&n,4),stbi_image_free);
+    check(bool(pixels),"Failed reading vegetation texture.");
+    m.width=w; m.height=h; m.albedo.resize(size_t(w)*h);
+    auto linear=[](uint8_t v){return std::pow(v/255.f,2.2f);};
+    for(size_t i=0;i<m.albedo.size();i++) {
+        const auto* p=pixels.get()+4*i;
+        m.albedo[i]=pack({linear(p[0]),linear(p[1]),linear(p[2])},p[3]);
+    }
+}
+template<class T> void stream(json& j,const char* key,std::vector<T>& data,bool read) {
+    if(read) {
+        const auto& b=j.at(key).get_binary();
+        check(b.size()%sizeof(T)==0,"Invalid asset stream.");
+        data.resize(b.size()/sizeof(T));
+        if(!b.empty()) std::memcpy(data.data(),b.data(),b.size());
+    } else {
+        std::vector<uint8_t> b(data.size()*sizeof(T));
+        if(!b.empty()) std::memcpy(b.data(),data.data(),b.size());
+        j[key]=json::binary(std::move(b));
+    }
+}
+void archive(json& j,Document& d,bool read) {
+    auto field=[&](const char* name,auto& value) {
+        if(read) j.at(name).get_to(value);
+        else j[name]=value;
+    };
+    auto point=[&](const char* name,Point& p) {
+        std::array<float,3> xyz={p.x,p.y,p.z};
+        field(name,xyz);
+        p={xyz[0],xyz[1],xyz[2]};
+        for(float x:xyz) check(std::abs(x)<=100000,"Invalid transform.");
+    };
+    auto& a=d.asset;
+    int version=1;
+    field("version",version);
+    check(version==1,"Unknown distribution version.");
+    field("uri",a.uri); field("name",a.name); field("sources",d.sources);
+    field("scale",d.scale); field("tint",d.tint); field("resolution",d.resolution);
+    point("pivot",d.pivot); point("rotation",d.rotation); point("offset",d.offset);
+    field("minScale",a.scaleMin); field("maxScale",a.scaleMax);
+    field("minYaw",a.yawMin); field("maxYaw",a.yawMax);
+    field("align",a.align); field("inheritance",a.inheritance);
+    field("mode",a.mode); field("views",a.views); field("seed",a.seed); field("cutoff",a.cutoff);
+    check(a.uri.size()>7 && a.uri.size()<=80 && a.uri.rfind("dist://",0)==0 &&
+        a.uri.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-",7)==std::string::npos &&
+        !a.name.empty() && a.name.size()<=256,"Invalid distribution identity.");
+    check(a.mode<=3 && a.views>=1 && a.views<=16 && d.resolution>=32 && d.resolution<=512 &&
+        a.scaleMin>0 && a.scaleMin<=a.scaleMax && a.scaleMax<=100 &&
+        a.yawMin>=-360 && a.yawMin<=a.yawMax && a.yawMax<=360 &&
+        d.scale>0 && d.scale<=1000 && d.tint>=0 && d.tint<=1 && a.align>=0 && a.align<=1 &&
+        a.inheritance>=0 && a.inheritance<=1 && a.cutoff>0 && a.cutoff<=1,"Invalid placement or bake settings.");
+    for(int i=0;i<4;i++) {
+        auto& m=i==3?a.billboard:a.lod[i];
+        auto& node=j["models"][i];
+        if(read) {
+            node.at("w").get_to(m.width);
+            node.at("h").get_to(m.height);
+        } else node={{"w",m.width},{"h",m.height}};
+        stream(node,"vertices",m.vertices,read);
+        stream(node,"color",m.albedo,read);
+        stream(node,"normals",m.normalTint,read);
+        stream(node,"depth",m.depth,read);
+        check(m.width && m.height && m.width<=8192 && m.height<=2048 &&
+            size_t(m.width)*m.height==m.albedo.size() &&
+            m.vertices.size()%3==0 && m.vertices.size()<=300000 &&
+            (i || !m.vertices.empty()),"Invalid mesh data.");
+        if(i==3 && a.mode) check(m.normalTint.size()==m.albedo.size() && m.depth.size()==m.albedo.size() &&
+            m.vertices.size()==(a.mode==2?12:6) && m.width==m.height*a.views,"Invalid billboard payload.");
+        for(auto& v:m.vertices) {
+            check(v.tint>=0 && v.tint<=1,"Invalid tint.");
+            for(float x:{v.x,v.y,v.z,v.u,v.v,v.nx,v.ny,v.nz}) check(std::abs(x)<=1e6f,"Invalid vertex.");
+        }
+    }
+}
+void install(Document d) {
+    auto uri=d.asset.uri;
+    auto snapshot=std::make_shared<const Asset>(transform(d));
+    documents[uri]=std::move(d);
+    runtime[uri]=std::move(snapshot);
+    ++serial;
+}
+}
+
+namespace isolith::vegetation {
+uint64_t revision() {return serial;}
+std::shared_ptr<const Asset> resolve(const std::string& uri) {
+    auto it=runtime.find(uri);
+    return it==runtime.end()?nullptr:it->second;
+}
+}
+
+namespace editor::flora {
+const std::map<std::string,Document>& library() {return documents;}
+
+Model convert(const geometry::Mesh& mesh,fs::path source) {
+    check(!mesh.indices.empty() && mesh.indices.size()<=300000,"Distribution LOD limit is 100,000 triangles.");
+    Model m;
+    std::vector<float> tint;
+    auto colors=mesh.colors;
+    if(!source.empty()) {
+        auto attributes=source;
+        attributes.replace_extension(".json");
+        if(fs::is_regular_file(attributes)) {
+            auto data=json::parse(std::ifstream(attributes));
+            if(data.contains("tint")) data.at("tint").get_to(tint);
+            if(data.contains("color")) {
+                colors.clear();
+                for(auto& c:data.at("color")) colors.push_back({c.at(0),c.at(1),c.at(2)});
+            }
+        }
+        source.replace_extension(".png");
+        if(fs::is_regular_file(source)) texture(m,source);
+    }
+    check((colors.empty()||colors.size()==mesh.positions.size()) &&
+        (tint.empty()||tint.size()==mesh.positions.size()),"Attribute count differs from position count.");
+    m.vertices.reserve(mesh.indices.size());
+    for(size_t face=0;face<mesh.indices.size();face+=3) {
+        auto pos=[&](int i){return XMLoadFloat3(&mesh.positions[mesh.indices[face+i]]);};
+        auto n=XMVector3Normalize(XMVector3Cross(pos(1)-pos(0),pos(2)-pos(0)));
+        for(size_t i=face;i<face+3;i++) {
+            auto idx=mesh.indices[i];
+            auto p=mesh.positions[idx];
+            Point normal,uv{};
+            XMStoreFloat3(&normal,n);
+            if(!mesh.normalIndices.empty() && mesh.normalIndices[i]!=UINT32_MAX)
+                normal=mesh.normals[mesh.normalIndices[i]];
+            if(!mesh.texcoordIndices.empty() && mesh.texcoordIndices[i]!=UINT32_MAX)
+                uv=mesh.texcoords[mesh.texcoordIndices[i]];
+            float height=(p.y-mesh.minimum.y)/std::max(.00001f,mesh.maximum.y-mesh.minimum.y);
+            float weight=tint.empty()?1.f-std::clamp(height,0.f,1.f):tint[idx];
+            m.vertices.push_back({p.x,p.y,p.z,weight,normal.x,normal.y,normal.z,0,
+                uv.x,1-uv.y,colors.empty()?0xffffffffu:pack(colors[idx]),0});
+        }
+    }
+    return m;
+}
+Document fromStatic(const geometry::Mesh& mesh) {
+    Document d;
+    d.asset.name=fs::u8path(mesh.source).stem().u8string();
+    if(d.asset.name.empty()) d.asset.name="Vegetation";
+    d.asset.uri="dist://"+core::uuidToString(core::makeUUID());
+    d.asset.lod[0]=convert(mesh);
+    d.sources[0]=mesh.source;
+    d.pivot={(mesh.minimum.x+mesh.maximum.x)*.5f,mesh.minimum.y,(mesh.minimum.z+mesh.maximum.z)*.5f};
+    return d;
+}
+void assign(Document& d,int level,const fs::path& path) {
+    geometry::Mesh mesh;
+    geometry::MeshReport report;
+    bool ok=path.extension()==".isomesh"?geometry::loadMesh(path,mesh,report):geometry::importObj(path,{},mesh,report);
+    if(!ok) throw std::runtime_error(path.filename().string()+": "+report.error);
+    d.asset.lod.at(level)=convert(mesh,path);
+    d.sources.at(level)=path.filename().u8string();
+    if(!level) { d.asset.billboard={}; d.asset.mode=0; }
+}
+Asset transform(const Document& d) {
+    auto a=d.asset;
+    a.radius=.001f;
+    auto r=XMMatrixRotationRollPitchYaw(XMConvertToRadians(d.rotation.x),
+        XMConvertToRadians(d.rotation.y),XMConvertToRadians(d.rotation.z));
+    for(auto& m:a.lod) for(auto& v:m.vertices) {
+        auto p=XMVectorSet(v.x,v.y,v.z,0)-XMLoadFloat3(&d.pivot);
+        p=XMVector3TransformNormal(p*d.scale,r)+XMLoadFloat3(&d.offset);
+        Point q,n;
+        XMStoreFloat3(&q,p);
+        XMStoreFloat3(&n,XMVector3Normalize(XMVector3TransformNormal(XMVectorSet(v.nx,v.ny,v.nz,0),r)));
+        v.x=q.x; v.y=q.y; v.z=q.z;
+        v.nx=n.x; v.ny=n.y; v.nz=n.z;
+        v.tint*=d.tint;
+        a.radius=std::max(a.radius,XMVectorGetX(XMVector3Length(p)));
+    }
+    for(auto& v:a.billboard.vertices) a.radius=std::max(a.radius,std::sqrt(v.x*v.x+v.y*v.y+v.z*v.z));
+    return a;
+}
+Document load(const fs::path& path) {
+    check(fs::file_size(path)<=96*1024*1024,"Oversized distribution.");
+    auto j=json::from_cbor(std::ifstream(path,std::ios::binary));
+    Document d;
+    archive(j,d,true);
+    return d;
+}
+void publish(Document d) {
+    json j;
+    archive(j,d,false);
+    auto encoded=json::to_cbor(j);
+    check(encoded.size()<=96*1024*1024,"Oversized distribution.");
+    fs::create_directories(directory());
+    auto path=directory()/(d.asset.uri.substr(7)+".isodist");
+    auto tmp=path;
+    tmp+=".tmp";
+    std::ofstream out(tmp,std::ios::binary);
+    out.write(reinterpret_cast<const char*>(encoded.data()),encoded.size());
+    out.close();
+    check(bool(out),"Distribution write failed.");
+    fs::rename(tmp,path);
+    install(std::move(d));
+}
+}
+

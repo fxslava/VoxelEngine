@@ -58,12 +58,15 @@ if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("--runtime", type=Path, default=Path("out/dev/src/editor"))
+    parser.add_argument("--timing", action="store_true", help="Omit PNG compression and integrity scan")
     args = parser.parse_args()
     folder = args.out.resolve()
-    os.environ["ISOLITH_GEO_EDIT_CAPTURES"] = "1"
-    os.environ["ISOLITH_GEO_AUDIT"] = "1"
+    if not args.timing:
+        os.environ["ISOLITH_GEO_EDIT_CAPTURES"] = "1"
+        os.environ["ISOLITH_GEO_AUDIT"] = "1"
     if not run(args.runtime.resolve(), folder, "assets/scenes/Mountain.scene", 374, EYE,
-               script=list(actions()), shots=True, trace=True):
+               script=[a for a in actions() if not args.timing or a["op"]!="capture"],
+               shots=not args.timing, trace=True):
         raise SystemExit(1)
     with (folder/"materials.csv").open() as source:
         rows={int(r["frame"]):r for r in csv.DictReader(source)}
@@ -71,7 +74,7 @@ if __name__ == "__main__":
         record=rows[frame]
         print(*(record[k] for k in ("frame", "active", "invalidated", "refreshed", "feedback_overflow")))
         if (int(record["active"]) < .9*int(rows[136]["active"]) or not int(record["invalidated"])
-                or not int(record["refreshed"]) or int(record["feedback_overflow"])):
+                or not int(record["visible_refreshed"]) or int(record["published_edit_frame"])!=frame or int(record["feedback_overflow"])):
             raise SystemExit(f"Lost regional refresh at {frame}")
     if any(int(rows[f]["dirty_remaining"]) for f in (311,319,370)):
         raise SystemExit("Material refresh has not converged")

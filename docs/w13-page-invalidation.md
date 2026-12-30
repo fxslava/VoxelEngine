@@ -81,3 +81,56 @@ Build `tools/test_w13_support.cpp` with C++17, `src/core/fields.cpp` and
 the `src` include directory. It exercises negative coordinates, faces,
 edges, corners, all thirteen supported levels, AO thresholds, enlarged
 presets, restoration, painting, erasure and the bounded region list.
+
+## BrushFirst and camera work
+
+The GPU has one resident directory and two admission budgets. Each owner
+has one outstanding edit record. GPInvalidate updates its latest frame
+before new camera requests are reduced. The first dirty frame and latest
+core hit survive overlapping edits. The previous visibility flags are
+refreshed from direct and projected taps. An edit does not manufacture a
+request or extend a hidden page's eviction grace period.
+
+GPScan funds CoverageFirst and BrushFirst separately. GPPick reserves up
+to a third of edit capacity for visible coarser support when available.
+The other slots first serve direct taps within the brush, then recent
+trajectory, then direct filtering neighbors. Quantized distance from the
+changed box center clusters nearby trilinear taps, with a bias for age.
+The planner uses edited field bounds and recent shading visibility as
+proxies for cursor position and visible resolution. Large rectangular
+edits can claim more pages than the exact brush shape. Hidden owners
+follow visible work. All levels can refresh within one frame. A camera
+eviction cancels any refresh of the recycled address. In the absence of
+a replacement slot, the original owner stays mapped with a stale bit.
+Lighting skips stale footprints and looks for a clean coarser level.
+
+Two indirect dispatches share the generator, job buffer, page pool and
+field snapshot. The GPU supplies the second dispatch's offset. Only the
+committed version is exposed to lighting, after repair. Queue order and
+frame-owned uploads prevent a late bake of an older version from passing
+a newer one. A stroke can produce several successive valid bakes of the
+same page. The recent rebake counter measures repeated work within 64
+frames, including necessary changes. It does not imply identical inputs.
+
+| Environment variable | Default µs | Purpose |
+| --- | ---: | --- |
+| ISOLITH_GEO_BUDGET_US | 600 | Existing camera target |
+| ISOLITH_GEO_EDIT_US | 3000 | Interactive generation |
+| ISOLITH_GEO_EDIT_PREP_US | 800 | Invalidation and estimated edit share of shared repairs |
+| ISOLITH_GEO_TOTAL_US | 6500 | Predicted combined generation, tagging and shared detail allowance |
+
+The total is a pacing target for the variable work. It excludes the
+fixed planner, lighting and other render passes. Mandatory tagging runs
+even under pressure. A small progress allowance prevents starvation.
+Only retired timestamp and job-count data feed the controller. No
+synchronous feedback is required. The header copied for optional traces
+contains counts and ages, never the dirty keys. A zero camera target
+disables adaptive timing as in the older controller.
+
+Run `tools/w13_pages.py <new-directory>` under the slot lock for PNGs
+and the GPU integrity audit. Repeat with `--timing` in a fresh directory
+for CPU-frame and queue timings without captures. Summarize the result
+using `tools/w13_metrics.py <directory>`. For the live material replay
+use `--panel` on its session directory. The frame profiler retains a
+limited history, so old UI frames can lack timestamps. In that case
+the JSON contains nulls. See [Wave 13 results](w13-regression.md).

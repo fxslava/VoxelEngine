@@ -285,7 +285,8 @@ namespace editor {
         editorUI.initialize(&context, &scene, &undoHistory,
                             renderer.getAssets(), renderer.getMaterials(), renderer.getThumbnails(),
                             &camera, contentRoot, !runOptions.exerciseShortcuts && !runOptions.exerciseCamera &&
-                                                  !runOptions.exerciseSculpt && !runOptions.exerciseSplines);
+                                                  !runOptions.exerciseSculpt && !runOptions.exerciseSplines,
+                            !scripted && runOptions.terrainScript.empty());
 
 #ifndef VOXEL_DX12_ONLY
         wireTraceControls();

@@ -187,7 +187,7 @@ def duration(row, prefix):
 
 def analyse(folder, manual):
     label = folder.parent.name+'/'+folder.name.removeprefix('windowPresent')
-    mode = folder.name[-2:]
+    mode = '01' if folder.name=='windowManualTrace' else folder.name[-2:]
     log = read_trace(folder)
     calls = [r for r in log if r['event'] == 'present']
     # Loading calls have profiler_frame == 0. Keep the final zero preceding render frame 2.
@@ -312,6 +312,20 @@ def report(root):
              'Times are milliseconds. Triples show median / p95 / max. A dash means unavailable or no events.']
     manual = baseline(root, lines)
     frames, intervals, info, cohorts, peaks, missing = [], [], [], [], [], []
+    repeat = root/'141/windowManualTrace'
+    if (repeat/'ok.json').is_file():
+        live, spans, item, _ = analyse(repeat, manual)
+        write(repeat/'timing.csv', live)
+        write(repeat/'timing-intervals.csv', spans)
+        zoom = [row for row in live if row['max']]
+        lines.extend(['', '## Second manual session', '',
+            f"The operator did not see a blackout over {len(live)} active frames. "
+            f"The second run used interval zero and the tearing flag. Graphics events {item['events']}. "
+            f"Device reason errors {item['reason']}. Nonzero operation results {item['hr']}. "
+            "The manual camera records material GPU timings only. See 141/windowManualTrace/timing.csv."])
+        table(lines, 'Manual presentation timing', ('Subset', 'N', 'Same-size gap', 'Present', 'Ring', 'Plan', 'Bake'),
+              [[title, len(cohort), *(series(cohort, key) for key in ('stable_gap','present','ring','plan_ms','bake_ms'))]
+               for title, cohort in [('render',live),('maximized',zoom)]])
     reference = extent = None
     for rev in ('141', '142'):
         for mode in ('00', '01', '10', '11'):

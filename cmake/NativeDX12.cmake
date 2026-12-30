@@ -85,7 +85,9 @@ if(MSVC)
     endforeach()
 endif()
 target_compile_definitions(EditorDx12 PRIVATE ENGINE_EDITOR)
-target_sources(EditorDx12 PRIVATE src/editor/collisionDx12.cpp src/editor/geometryPanel.cpp)
+target_sources(EditorDx12 PRIVATE src/editor/collisionDx12.cpp src/editor/geometryPanel.cpp
+    src/editor/vegetationAsset.cpp src/editor/vegetationBake.cpp src/editor/vegetationInspector.cpp)
+target_link_libraries(EditorDx12 PRIVATE d3d11)
 engine_target_defaults(EditorDx12)
 target_include_directories(EditorDx12 PRIVATE ${cgltf_SOURCE_DIR} ${stb_SOURCE_DIR})
 target_link_libraries(EditorDx12 PRIVATE voxel_dx12_scene engine_physics engine_rhi imgui_backends_vendor imguizmo_vendor

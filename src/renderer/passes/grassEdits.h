@@ -1,5 +1,6 @@
 #pragma once
 #include "compute/svo/terrainStore.h"
+#include "compute/svo/meshEdit.h"
 #include "renderer/passes/grassZones.h"
 #include "renderer/passes/renderContext.h"
 #include <algorithm>
@@ -14,10 +15,20 @@ namespace renderer::grass {
 class GrassEdits {
     using Provider=compute::svo::VoxelDataProvider;
     std::weak_ptr<Provider> source_;
-    uint64_t generation_=0;
+    uint64_t generation_=0, meshSerial_=0;
     bool bound_=false;
 public:
     void update(const RenderContext& ctx, GrassZones& zones,float x,float z,float spacing=.24f) {
+        const auto* mesh=ctx.registry ? ctx.registry->ctx().find<compute::svo::MeshEdit>() : nullptr;
+        const auto serial=mesh ? mesh->serial : 0;
+        if (serial!=meshSerial_) {
+            // If grass was hidden for several edits only the most recent
+            // footprint survives. Withdraw all retained candidates then.
+            if (!mesh || serial!=meshSerial_+1) zones.reset();
+            else zones.invalidate(mesh->bounds.min.x,mesh->bounds.min.z,
+                                  mesh->bounds.max.x,mesh->bounds.max.z);
+            meshSerial_=serial;
+        }
         const auto* handle=ctx.registry ? ctx.registry->ctx().find<std::shared_ptr<Provider>>() : nullptr;
         if(!handle || !*handle) {
             if(bound_) {

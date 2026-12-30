@@ -1,4 +1,6 @@
 #include "editor/dx12EditorWorld.h"
+#include "compute/svo/meshEdit.h"
+#include "material/contract.h"
 #include "editor/commands/editorUndo.h"
 #include "core/logger.h"
 #include "rhi/dxHelper.h"
@@ -183,7 +185,21 @@ namespace editor {
         bindEdits(scene);
         pollBake(scene);
         if (authoring && !authoring->idle()) authoring->update();
-        geometry->refresh(scene);
+        // CSG edits leave the TerrainStore journal untouched. Forward the
+        // accepted old/new footprint, including global intersection changes.
+        const auto dirty = geometry->refresh(scene);
+        if (!dirty.isEmpty()) {
+            auto* edit = scene.ctx().find<compute::svo::MeshEdit>();
+            if (!edit) edit = &scene.ctx().emplace<compute::svo::MeshEdit>();
+            edit->bounds = dirty;
+            ++edit->serial;
+            auto& material = wave6::settings;
+            ++material.geometry;
+            if (material.enabled) {
+                material.dirty.push_back({dirty.min.x,dirty.min.y,dirty.min.z,
+                                          dirty.max.x,dirty.max.y,dirty.max.z});
+            }
+        }
         const auto signal = geometry->tick(eye, scenePath);
         const auto& metrics = geometry->stats();
         if (metrics.frame == 1 || metrics.frame % 30 == 0) {

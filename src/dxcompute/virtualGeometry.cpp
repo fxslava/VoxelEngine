@@ -85,6 +85,7 @@ void VirtualGeometryManager::initialize(rhi::graphicsDevice& dev, const std::fil
 
 void VirtualGeometryManager::initialize(rhi::graphicsDevice& dev, const entt::registry& registry) {
     source_.initialize(dev.getNativeDevice(), registry);
+    hadMeshSolid_ = !registry.view<const core::VoxelMeshComponent>().empty();
     initializeResources(dev);
 }
 
@@ -271,7 +272,7 @@ void VirtualGeometryManager::invalidateMesh() {
     packet.ranges.clear();
 }
 
-void VirtualGeometryManager::refresh(const entt::registry& registry) {
+WorldBounds VirtualGeometryManager::refresh(const entt::registry& registry) {
     std::vector<compute::svo::WorldBounds> regions;
     const auto dirty = source_.refresh(registry,&regions);
     const auto& a = packet.world;
@@ -283,7 +284,7 @@ void VirtualGeometryManager::refresh(const entt::registry& registry) {
                        !equal(a.worldMin, b.worldMin) || !equal(a.worldMax, b.worldMax);
     const bool retry = FAILED(stats_.allocationResult) && (reset || (tick_ && firstFrame_ > tick_));
     const bool reconfigure = retry || stats_.requestedBudgetMB != requestedMeshMB();
-    if (!reset && !reconfigure && dirty.isEmpty()) return;
+    if (!reset && !reconfigure && dirty.isEmpty()) return {};
     if (reset) {
         if (!vista_.initialize(b)) throw std::runtime_error("Invalid editor vista");
         packet.world = b;
@@ -294,6 +295,11 @@ void VirtualGeometryManager::refresh(const entt::registry& registry) {
     if (reset || reconfigure) invalidateMesh();
     residency_.invalidate(b, dirty, reset || reconfigure, regions);
     vista_.invalidate(); // also re-test occupied pages while the camera is still
+    if (dirty.isEmpty()) return {};
+    const bool present = !registry.view<const core::VoxelMeshComponent>().empty();
+    const bool publish = hadMeshSolid_ || present;
+    hadMeshSolid_ = present;
+    return publish ? dirty : WorldBounds{};
 }
 
 core::DensityArenaMetrics VirtualGeometryManager::densityMetrics() const {

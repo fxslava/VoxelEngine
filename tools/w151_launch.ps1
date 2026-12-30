@@ -10,7 +10,7 @@ if($record.branch -ne (git -C $tree branch --show-current) -or
 $stock='Meadow','Grass','MountainCaves','LOD','Inspector','Painted','Simple','Stress'
 $tour=Get-Content "$lease/demos/poses.json" -Raw | ConvertFrom-Json -AsHashtable
 $replays='Flight','Excavate','Move','Tour'
-$variants=@('Stalactites') + $stock + @($stock | ForEach-Object {"Control$_"}) + @($tour.Keys | Where-Object {$_ -ne 'meadow'}) + $replays
+$variants=@('Stalactites','Saturation') + $stock + @($stock | ForEach-Object {"Control$_"}) + @($tour.Keys | Where-Object {$_ -ne 'meadow'}) + $replays
 $stamp="$lease/reports/evaluation.json"
 function Get-EditorReceipt([string]$root) {
     $runtime="$root/out/dev/src/editor"
@@ -47,7 +47,7 @@ if(@(Get-ChildItem "$library/*.isodist").Count -ne 9){throw 'Expected all nine b
 $scene='assets/scenes/Mountain.scene'
 $camera=@(-105.47,32.24,17,.22,3)
 $vars=@{ASSET_MAP="$runtime/assets.tsv";PROFILE='integrated';CAMERA_LIGHT='1';GEO_EVAL='0';GEO_DIRECT='1';MESH_MIB='512';VG_ALLOCATOR='2';DRED='1';DISTRIBUTIONS=$library;VSYNC='0';PRESET='9';QUALITY='2';EV='0'}
-if($name -in $stock) {
+if($name -in $stock -or $name -eq 'Saturation') {
     if(!$base) { $vars.GRASS_VOXEL='1' }
     if($name -notin 'Grass','Painted') { $vars.MEADOW='1' }
     if($name -eq 'Simple') {$vars.GEO_EVAL='1'}
@@ -55,7 +55,11 @@ if($name -in $stock) {
     if($name -eq 'Painted') {$scene="$lease/reports/$side/paint-timed/Meadow.scene"}
     if($name -eq 'Inspector') {$vars.INSPECT_ASSET='dist://FloweringGrass'}
     if($name -eq 'LOD') {$vars.GRASS_MODE='4';$vars.GRASS_REAL='1'}
-    if($name -eq 'Stress') {
+    if($name -in 'Stress','Saturation') {
+        if($name -eq 'Saturation') {
+            $cfg=@{script="$lease/reports/voxel/stress-saturation-native-1080/actions.json"; frames=116}
+            if(!(Test-Path $cfg.script)){throw 'Missing saturation actions'}
+        }
         $vars.GRASS_MAX_PATCHES='1048576';$vars.GRASS_DENSITY='90';$vars.GRASS_THIN_FLOOR='1'
         $vars.GRASS_POOL_MIB0='576';$vars.GRASS_POOL_MIB1='224';$vars.GRASS_POOL_MIB2='90'
         $vars.GRASS_CUBES_PER_FRAME='768'
@@ -84,10 +88,22 @@ foreach($key in @($start.Environment.Keys)){if($key -like 'ISOLITH_*'){[void]$st
 foreach($key in 'APPDATA','LOCALAPPDATA','TMP','TEMP'){$start.Environment[$key]=$profile}
 foreach($entry in $vars.GetEnumerator()){$start.Environment["ISOLITH_"+$entry.Key]=$entry.Value}
 foreach($arg in @('--no-splash','--scene',$scene,'--initial-camera')+$camera){$start.ArgumentList.Add([string]$arg)}
-if($name -in $replays) {
+# The fixed viewport applies each scripted pitch. Interactive navigation
+# deliberately preserves user rotation when moving the camera.
+if($name -in 'Tour','Flight','Saturation') {
+    $factor=if($Smoke){1}elseif($name -eq 'Tour'){6}else{4}
+    $actions=Get-Content -LiteralPath $cfg.script -Raw | ConvertFrom-Json
+    foreach($a in $actions){$a.atFrame*=$factor}
+    $play=Join-Path $profile "preview-$name-$PID.json"
+    $actions | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $play
+    foreach($arg in '--terrain-script',$play,'--exit-after-frame',($cfg.frames*$factor)){
+        $start.ArgumentList.Add([string]$arg)
+    }
+    $start.Environment['ISOLITH_FIXED_REPLAY']='1'
+} elseif($name -in $replays) {
     foreach($arg in '--terrain-script',$cfg.script){$start.ArgumentList.Add($arg)}
 }
-if($Smoke){foreach($arg in '--exit-after-frame','70'){ $start.ArgumentList.Add($arg) }}
+if($Smoke -and $name -notin 'Tour','Flight','Saturation'){foreach($arg in '--exit-after-frame','70'){ $start.ArgumentList.Add($arg) }}
 Set-Location $tree
 & "$HOME/.codex/skills/isolith-workspace/scripts/isolith_slot.ps1" benchmark -Slot (Split-Path $lease -Leaf) -Session $record.session -Run {
     $process=[Diagnostics.Process]::Start($start)

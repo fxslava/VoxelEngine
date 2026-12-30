@@ -11,7 +11,7 @@ namespace editor {
 class BrushController {
     using A = EditorAction;
 public:
-    enum class Mode { Selection, Transform, Brushes, Placer };
+    enum class Mode { Selection, Transform, Placer=3 };
     enum class Family { None, Sculpt, Scalar, Color, Material, Distribution };
     enum class Phase { Idle, Armed, Suspended, Drawing, Finishing };
     enum class Event { None, Begin, Update, Complete, Cancel };
@@ -48,43 +48,55 @@ public:
         }
     } paint;
 #endif
-    Mode mode() const { return currentMode; }
+    Mode mode() const { return heldSelection?Mode::Selection:currentMode; }
     Family family() const { return armed()?selected:Family::None; }
-    Family lastBrush() const { return selected; }
-    bool armed() const { return currentMode==Mode::Brushes; }
+    bool sculptEnabled() const { return sculptOn; }
+    bool paintEnabled() const { return paintOn; }
+    bool armed() const { return (sculptOn || paintOn) && !heldSelection; }
+    bool painting() const { return armed() && selected!=Family::Sculpt; }
     int operation() const { return transform; }
-    void selectPlacer() { deactivate(); currentMode=Mode::Placer; }
+    void selectPlacer() { if(canSwitch()) { deactivate(); currentMode=Mode::Placer; } }
+    void selectObject() { if(canSwitch()) currentMode=Mode::Selection; }
     void selectTransform(int operation) {
-        deactivate();
+        if(!canSwitch()) return;
         transform=operation;
         currentMode=Mode::Transform;
     }
     void temporarySelection(bool held) {
-        if(held && currentMode!=Mode::Selection && !drawing() && !adjustment.active()) {
-            const auto prior=currentMode;
-            deactivate();
-            restoreMode=prior;
-        } else if(!held && restoreMode!=Mode::Selection) {
-            if(restoreMode==Mode::Transform) selectTransform(transform);
-            else if(restoreMode==Mode::Placer) selectPlacer();
-            else select(selected);
-        }
+        if(canSwitch()) heldSelection=held;
     }
-    bool painting() const { return armed() && (selected==Family::Scalar || selected==Family::Color); }
+    bool canSwitch() const { return !drawing() && !adjustment.active(); }
     bool drawing() const { return phase==Phase::Drawing; }
     Phase lifecycle() const { return phase; }
     uint64_t activation() const { return epoch; }
+    // Both families retain settings and targets. Only the most recently
+    // activated family may open the next transaction. Never transfer a drag.
     void select(Family next) {
-        adjustment.finish(false);
+        if(!canSwitch()) return;
+        heldSelection=false;
+        if(next==Family::None) sculptOn=paintOn=false;
+        else {
+            if(currentMode==Mode::Placer) currentMode=Mode::Selection;
+            if(next==Family::Sculpt) sculptOn=true;
+            else paintOn=true;
+            selected=next;
+        }
         preview={};
         history=0;
-        restoreMode=Mode::Selection;
-        currentMode=next==Family::None?Mode::Selection:Mode::Brushes;
-        if(armed()) selected=next;
+        objectHistory=false;
         phase=armed()?Phase::Armed:Phase::Idle;
         ++epoch;
     }
+    void disable(bool paintFamily) {
+        if(!canSwitch()) return;
+        auto& enabled=paintFamily ? paintOn : sculptOn;
+        if(!enabled) return;
+        enabled=false;
+        if((selected!=Family::Sculpt)==paintFamily)
+            select(sculptOn?Family::Sculpt:paintOn?Family::Scalar:Family::None);
+    }
     void deactivate() { select(Family::None); }
+    bool objectHistory=false;
     void requestHistory(bool redo) { if(armed() && !drawing()) history=redo?1:-1; }
     int takeHistory() { const int result=history; history=0; return result; }
     void finish(bool pending=false) {
@@ -107,6 +119,7 @@ public:
             input.event=keys.strokeDown()?Event::Update:Event::Complete;
             if(input.event==Event::Complete) finish(true);
         } else if(press && !keys.modalActive()) {
+            objectHistory=false;
             captured=target;
             phase=Phase::Drawing;
             input.event=Event::Begin;
@@ -125,7 +138,8 @@ public:
         else if(keys.consume(A::ConfirmModal)) adjustment.finish(true);
     }
 private:
-    Mode currentMode=Mode::Selection,restoreMode=Mode::Selection;
+    Mode currentMode=Mode::Selection;
+    bool heldSelection=false,sculptOn=false,paintOn=false;
     int transform=7; // ImGuizmo translation. Verified in viewportPanel.cpp.
     Family selected=Family::Sculpt;
     Phase phase=Phase::Idle;

@@ -980,7 +980,7 @@ struct TerrainPanel::Impl : BrushController {
         auto current=editsOf(scene.registry());
         poll(scene,current);
         viewport.setSculptAvailable(bool(current));
-        if(armed() && !busy()) {
+        if(armed() && !objectHistory && !busy()) {
             if(keys.consume(Action::Undo)) requestHistory(false);
             if(keys.consume(Action::Redo)) requestHistory(true);
         }

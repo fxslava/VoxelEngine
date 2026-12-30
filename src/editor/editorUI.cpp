@@ -357,7 +357,7 @@ namespace editor {
 #endif
         if(showDetails && w.frameDetails==DetailsKind::Object) sceneHierarchy.drawInspector(&showDetails);
         if (sceneHierarchy.splines.active()) {
-            viewportPanel.setSculptMode(false);
+            if(terrain) terrain->controller().deactivate();
             viewportPanel.setPickMode(false);
         }
         if (showContentBrowser)   assetBrowser.draw(&showContentBrowser);
@@ -531,6 +531,7 @@ namespace editor {
             ImGui::SetWindowFocus("Editor Settings");
         }
         sceneHierarchy.splines.route();
+        if(sceneHierarchy.splines.active() && terrain) terrain->controller().deactivate();
         const bool toggle = keyboard.consume(EditorAction::ToggleObject);
         const bool cycle = keyboard.consume(EditorAction::CycleObject);
         if (keyboard.consume(EditorAction::SelectObject) || toggle || cycle) {
@@ -550,7 +551,10 @@ namespace editor {
 #ifdef VOXEL_DX12_ONLY
         if (keyboard.consume(EditorAction::Placer)) viewportPanel.switchMode(Mode::Placer);
 #endif
-        if (keyboard.consume(EditorAction::Activate)) viewportPanel.switchMode(Mode::Brushes);
+        if (keyboard.consume(EditorAction::Activate)) viewportPanel.setSculptMode(!viewportPanel.sculptEnabled());
+#ifdef VOXEL_DX12_ONLY
+        if (keyboard.consume(EditorAction::ActivatePaint)) viewportPanel.setFieldMode(!viewportPanel.paintEnabled());
+#endif
         if (keyboard.consume(EditorAction::Rename)) sceneHierarchy.renameSelection();
 
         if (keyboard.consume(EditorAction::NewScene))    newScene();
@@ -859,7 +863,36 @@ namespace editor {
                     ImGui::PushStyleColor(ImGuiCol_Button,rgba(88,213,205));
                     ImGui::PushStyleColor(ImGuiCol_Text,rgba(10,25,29));
                 }
-                if(ImGui::Button(title)) viewportPanel.switchMode(mode,operation);
+                bool pressed=false;
+                if(mode==Mode::Placer) pressed=ImGui::Button(title);
+                else {
+                    ImGui::PushID(title);
+                    pressed=ImGui::Button("##mode",{34,32});
+                    auto* draw=ImGui::GetWindowDrawList();
+                    const auto o=ImGui::GetItemRectMin();
+                    const auto ink=ImGui::GetColorU32(ImGuiCol_Text);
+                    auto p=[o](float x,float y){return ImVec2{o.x+x,o.y+y};};
+                    auto line=[&](int a,int b,int x,int y){draw->AddLine(p(a,b),p(x,y),ink,1.8f);};
+                    if(!operation) {
+                        draw->AddTriangleFilled(p(8,5),p(12,25),p(25,17),ink);
+                        line(16,18,22,27);
+                    } else if(operation==kGizmoTranslate) {
+                        line(6,16,28,16); line(17,5,17,27);
+                        for(int sign:{-1,1}) {
+                            line(6,16,10,16+sign*4); line(28,16,24,16+sign*4);
+                            line(17,5,17+sign*4,9); line(17,27,17+sign*4,23);
+                        }
+                    } else if(operation==kGizmoRotate) {
+                        draw->PathArcTo(p(17,16),9,.4f,5.75f,24);
+                        draw->PathStroke(ink,0,2);
+                        draw->AddTriangleFilled(p(27,14),p(20,12),p(26,6),ink);
+                    } else {
+                        draw->AddRect(p(7,16),p(17,26),ink,0,0,1.8f);
+                        line(15,18,26,7); line(18,7,26,7); line(26,7,26,15);
+                    }
+                    ImGui::PopID();
+                }
+                if(pressed) viewportPanel.switchMode(mode,operation);
                 if(on) ImGui::PopStyleColor(2);
                 sectionReplay().widget(id);
                 ImGui::SetItemTooltip("%s    %s",title,keyboard.labelFor(key));
@@ -872,7 +905,23 @@ namespace editor {
             ImGui::SameLine();
             tool("Scale",Mode::Transform,kGizmoScale,EditorAction::GizmoScale,SectionReplay::Scale);
             ImGui::SameLine();
-            tool("Brushes",Mode::Brushes,0,EditorAction::Activate,SectionReplay::Brushes);
+            auto toggle=[&](bool paint,EditorAction key) {
+                const bool on=paint?viewportPanel.paintEnabled():viewportPanel.sculptEnabled();
+                if(on) ImGui::PushStyleColor(ImGuiCol_Button,paint?rgba(24,118,116):rgba(166,76,15));
+                const bool clicked=ImGui::Button(paint?"Paint":"Sculpt",{0,32});
+                if(on) ImGui::PopStyleColor();
+                if(clicked) {
+                    sceneHierarchy.splines.finish();
+                    if(paint) viewportPanel.setFieldMode(!on);
+                    else viewportPanel.setSculptMode(!on);
+                }
+                ImGui::SetItemTooltip("Toggle %s    %s\nWhen both are on, the last activated brush receives strokes.",
+                                      paint?"paint":"sculpt",keyboard.labelFor(key));
+            };
+            toggle(false,EditorAction::Activate);
+            sectionReplay().widget(SectionReplay::Brushes);
+            ImGui::SameLine();
+            toggle(true,EditorAction::ActivatePaint);
             ImGui::SameLine();
             tool("Placer",Mode::Placer,0,EditorAction::Placer,SectionReplay::Placer);
             bool wasBrushing=viewportPanel.isSculptMode();
@@ -1202,9 +1251,9 @@ namespace editor {
                 ImGui::TextDisabled("%s radius   %s strength   %s hardness   %s cancel",
                     keyboard.labelFor(A::AdjustRadius),keyboard.labelFor(A::AdjustStrength),
                     keyboard.labelFor(A::AdjustHardness),keyboard.labelFor(A::Cancel));
-            else ImGui::TextDisabled("%s select   %s move   %s rotate   %s scale   %s brushes",
+            else ImGui::TextDisabled("%s select   %s move   %s rotate   %s scale   %s sculpt   %s paint",
                 keyboard.labelFor(A::SelectMode),keyboard.labelFor(A::GizmoTranslate),keyboard.labelFor(A::GizmoRotate),
-                keyboard.labelFor(A::GizmoScale),keyboard.labelFor(A::Activate));
+                keyboard.labelFor(A::GizmoScale),keyboard.labelFor(A::Activate),keyboard.labelFor(A::ActivatePaint));
 
             ImGui::SameLine();
             ImGui::TextDisabled("|");

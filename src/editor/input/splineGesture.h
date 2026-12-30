@@ -36,7 +36,7 @@ struct SplineGesture {
         const bool multi=running && trial().kind==Multi;
         const bool pick=multi || (running && trial().kind==Tangent);
         io.AddMousePosEvent(point.x,point.y);
-        io.AddKeyEvent(ImGuiKey_P,init==3);
+        io.AddKeyEvent(ImGuiKey_K,init==3);
         io.AddKeyEvent(ImGuiMod_Shift,init>=9 && init<=11);
         io.AddKeyEvent(ImGuiMod_Ctrl,(init>=14 && init<=20) || (multi && t<=2) ||
             (running && !cancel && t>=r+2 && t<=r+4));

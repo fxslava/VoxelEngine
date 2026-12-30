@@ -99,13 +99,16 @@ namespace editor {
         void bindBrushes(BrushController& owner) { brushes=&owner; }
         bool isSculptMode() const { return brushes && brushes->armed(); }
         bool isFieldMode() const { return brushes && brushes->painting(); }
+        bool sculptEnabled() const { return brushes && brushes->sculptEnabled(); }
+        bool paintEnabled() const { return brushes && brushes->paintEnabled(); }
+        bool brushHistory() const { return isSculptMode() && !brushes->objectHistory; }
         void setSculptMode(bool enabled) {
             if(!brushes) return;
             if(enabled) {
                 pickMode=false;
                 brushes->select(BrushController::Family::Sculpt);
                 workspace.brushes(false,true);
-            } else brushes->deactivate();
+            } else brushes->disable(false);
         }
         void setFieldMode(bool enabled) {
             if(!brushes) return;
@@ -113,7 +116,7 @@ namespace editor {
                 pickMode=false;
                 workspace.brushes(true,!isFieldMode());
                 brushes->select(BrushController::Family::Scalar);
-            } else brushes->deactivate();
+            } else brushes->disable(true);
         }
         bool placerOpen=false, revealPlacer=false;
         Workspace workspace;

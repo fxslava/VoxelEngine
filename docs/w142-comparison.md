@@ -36,3 +36,21 @@ For the recovery run use revision 142, followed by the two report generators wit
 Run `py -3.12 -B tools/w142_sharpness.py ../reports` after the paired sequence. The script requires a complete sequence and an exact scene extent match. The harness independently compares frame time on the route, eye coordinates and yaw. Report the two-dimensional gradient magnitude and the RMS four-neighbour Laplacian in display luma, directly on the 8-bit scene output. A ratio below one indicates weaker edge contrast. Lighting, object position and new occlusion can also affect this statistic. Compare only the same lighting and camera here.
 
 The 16 × 9 tile check excludes reference tiles with mean gradient at most one. Count tiles where the candidate loses or gains more than 10% contrast. The lower 252 rows and central 640 × 252 region isolate screen position. The GPU feedback bands give actual depth ranges. A low full-frame difference could still hide a local loss, so inspect the slider at the edge of the foreground, in fast camera turns and on the stationary tail. Keep separate still, moving and stopping phases. The PNG run includes readback work and contributes no timing statistics.
+
+## Display interruption investigation
+
+Use the private Wave 14.1 comparison checkout for the four instrumented cases. The original executable and launch receipt are retained under `reports/141/diagnostic-original` and `reports/141/windowManual`. The enhanced comparison overlay is `reports/present-comparison.patch` against 00a34547. It supersedes the earlier instrumentation patch. Rebuild only after the previous run exits. Never start multiple editor instances on this adapter.
+
+```powershell
+& $tool benchmark @lease -Run {
+    py -3.12 -B -u tools/w142_cases.py 141:windowPresent00 141:windowPresent10 141:windowPresent11 141:windowPresent01
+    if ($LASTEXITCODE) {throw 'Inspect device evidence before restarting'}
+}
+py -3.12 -B tools/w142_present.py ../reports
+```
+
+The suffix is VSync and the swap chain's ALLOW_TEARING option, in that order. The Present flag is set only at interval zero on a tearing-capable chain. Both synchronized runs use Present(1,0). Distinguish the creation flag from the per-call flag. A disjoint frame statistics query immediately after a mode change cannot be read as a failed presentation.
+
+The desktop stays at native resolution. Reuse integrated profile quality, Mountain, automatic distributions, full lighting and the exact client sizes from the operator run. Use the same validated camera flight across flag combinations, keeping camera speed and timing samples identical. The manual log recorded only periodic camera positions and did not store continuous aim. The controlled flight reproduces the rendering workload and size changes without claiming an exact replay of that user's aim. The script posts Windows maximize/restore commands on the editor thread during the flight and sizes the restored client to 902 × 900 and 902 × 523. The docked scene target changes after the frame which referenced its previous SRV. This accounts for a single scene-size lag after a client transition.
+
+The trace joins per-call HRESULT, device reason, pre/post fence values and query results to graphics elapsed time by frame. QPC anchors CPU calls, ring waits and system composition samples. DwmGetCompositionTimingInfo describes the desktop. It cannot certify light output at the panel. Keep exact human observations separate from inferred timing events. Do not infer a TDR from a dark screen alone or infer its absence solely from a clean Close.

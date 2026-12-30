@@ -35,6 +35,8 @@ CASES = {
     "combined": ("Mountain", "Combined color", "Compare local palette calibration and the surface correction under full lighting."),
     "isolated": ("Mountain", "Isolated geology", "The evaluation view isolates geology from the full lighting and grass paths."),
     "caves": ("Mountain", "Mountain Caves", "Inspect lighting, openings and ground cover around the cave."),
+    "clayPrior": ("Authoring", "Disable edit coverage", "Canyon in Wave 14.1 with the old handoff switch off. Compare with the Clay case at the same frames."),
+    "editPrior": ("Authoring", "Legacy material edit order", "Same dabs, no material edit coverage priority. This flag has no effect on geometry."),
     "edit": ("Authoring", "Field and terrain edits", "Match each capture by its recorded action. Compare the selected field, the Lit terrain, and geometry immediately after the cut and at rest."),
     "fieldUI": ("Authoring", "Field controls", "Check field selection, overlay, cuts and return to Lit. Check the initial selection against a normal editor launch."),
     "section": ("Authoring", "Cross section", "Inspect the plane, cap and brush response on the retained terrain."),
@@ -94,7 +96,7 @@ def collect(root, output):
             if not case.is_dir():
                 continue
             live = case.name.startswith("window")
-            labels = read_json(case / "ok.json") if case.name == "edit" else {}
+            labels = read_json(case / "ok.json") if case.name in ("edit", "editPrior") else {}
             events = {str(n): label for label, n in labels.items() if str(n).isdigit()}
             shots = {}
             for image in sorted(case.glob("*.png")):
@@ -115,7 +117,7 @@ def collect(root, output):
                 item["ui" if match[3] else "scene"] = [relative(image, output), *size]
             if not shots:
                 continue
-            files = {name: relative(case / name, output) for name in ("run.json", "ok.json", "input.csv", "fields.csv")
+            files = {name: relative(case / name, output) for name in ("run.json", "ok.json", "input.csv", "fields.csv", "summary.json", "placement.csv", "graphics-events.json", "engine.log")
                      if (case / name).is_file()}
             runs[f"{revision}/{case.name}"] = {
                 "version": version, "case": case.name, "shots": shots, "links": files,
@@ -132,7 +134,8 @@ def generate(root, output):
     docs = root.parent / "integration" / "docs"
     if not docs.is_dir():
         docs = Path(__file__).resolve().parents[1] / "docs"
-    links = {"Performance graphs": root / "graphs.html", "Input hashes": root / "matching-inputs.json"}
+    links = {"Performance graphs": root / "graphs.html", "Input hashes": root / "matching-inputs.json",
+             "Edge contrast": root / "sharpness.json", "Full lighting contrast": root / "full-sharpness.json"}
     for report in sorted(docs.glob("w142*.md")):
         title = report.stem.removeprefix("w142-").replace("-", " ").capitalize()
         links[title] = report
@@ -291,7 +294,7 @@ function choosePair(reset=false){
         const block=document.createElement('nav');
         block.textContent=key;
         for(const [name,url] of Object.entries(runs[key].links)) link(block,name,url);
-        if(!runs[key].links['ok.json']) block.append(' · No completion receipt');
+        if(!runs[key].links['ok.json'] && !runs[key].links['summary.json']) block.append(' · No completion receipt');
         captions.append(block);
     }
     buildSheet(reset);

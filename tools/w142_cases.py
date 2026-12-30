@@ -101,6 +101,12 @@ def case(rev,kind):
     env=start_env(home,out)
     scene='MountainCaves' if kind=='caves' else 'Mountain'
     cmd=[home/'EditorDx12.exe','--no-splash','--scene','assets/scenes/'+scene+'.scene']
+    if kind=='clayPrior':
+        kind='clay'
+        env['ISOLITH_GEO_EDIT_COVERAGE']='0'
+    if kind=='editPrior':
+        kind='edit'
+        env['ISOLITH_MATERIAL_EDIT_COVERAGE']='0'
     live=kind.startswith('window')
     if not live:
         simple=kind in ('audit','flight','sequence','edit','clay','isolated','fixed','fieldUI','box','section')
@@ -169,11 +175,26 @@ def case(rev,kind):
         if kind!='windowStock':
             env.update(ISOLITH_PROFILE='integrated',ISOLITH_CAMERA_LIGHT='1',ISOLITH_GEO_DIRECT='1',
                        ISOLITH_VG_ALLOCATOR='2',ISOLITH_MESH_MIB='512')
-            if kind=='windowFull' or (kind=='windowLaunch' and rev=='141'):env['ISOLITH_GEO_EVAL']='0'
+            if kind.startswith('windowManual') or kind=='windowFull' or (kind=='windowLaunch' and rev=='141'):env['ISOLITH_GEO_EVAL']='0'
             if kind=='windowSimple':env['ISOLITH_GEO_EVAL']='1'
+            if rev=='141' and kind in ('windowFull','windowReopen','windowStream'):
+                # Following the reported manual blackouts on interval zero with tearing,
+                # exercise the second, non-tearing presentation configuration.
+                env['ISOLITH_TEARING']='0'
             if kind=='windowStream':
                 env.update(ISOLITH_GEO_EVAL='0', ISOLITH_QUALITY='2', ISOLITH_EV='0')
+        if kind.startswith('windowPresent'):
+            from w142_dwm import sample
+            vsync,tearing=kind[-2:]
+            assert vsync in ('0','1') and tearing in ('0','1')
+            env.update(ISOLITH_GEO_EVAL='0',ISOLITH_VSYNC=vsync,ISOLITH_TEARING=tearing,
+                       ISOLITH_PRESENT_TRACE=str(out/'present.csv'), ISOLITH_PRESENT_FLIGHT='1',
+                       ISOLITH_GEO_FLIGHT=str(out/'flight.bin'),ISOLITH_AUDIT_SEQUENCE='1')
+            cmd+=['--profile-dump',out/'profile.csv']
+            shutil.copyfile(reports/rev/'flight/flight.bin',out/'flight.bin')
+            shutil.copyfile(reports/'141'/'windowSimple'/'editorLayoutDx12.ini',home/'editorLayoutDx12.ini')
         if kind=='windowReopen':
+            env['ISOLITH_GEO_EVAL']='0'
             old=reports/rev/'windowFull/prefs'
             shutil.copytree(old,out/'prefs',dirs_exist_ok=True)
             ini=old.parent/'maximized.ini'
@@ -190,8 +211,17 @@ def case(rev,kind):
                 info.dwFlags|=subprocess.STARTF_USESHOWWINDOW
                 info.wShowWindow=3
             p=subprocess.Popen(cmd,cwd=home,env=env,stdout=stream,stderr=stream,startupinfo=info)
-            if live: interact(p,out,kind)
-            result=p.wait(timeout=310)
+            if kind.startswith('windowPresent'):
+                sample(p,out)
+                result=p.wait()
+            elif kind.startswith('windowManual'):
+                print('manual process',p.pid,flush=True)
+                (out/'pid.txt').write_text(str(p.pid))
+                observe(p,out)
+                result=p.wait()
+            else:
+                if live: interact(p,out,kind)
+                result=p.wait(timeout=310)
     finally:
         log=logcopy(home,out)
         if live or 'device removed' in log.lower() or p.returncode:
@@ -216,6 +246,30 @@ def case(rev,kind):
     labels=dict(re.findall(r'\[ModelCapture\] (\S+) frame (\d+)',log))
     (out/'ok.json').write_text(json.dumps(labels))
     print('PASS',rev,kind,flush=True)
+
+def observe(proc,out):
+    user=C.windll.user32
+    user.SetProcessDPIAware()
+    prev=None
+    with (out/'manual-window.csv').open('w',buffering=1) as log:
+        print("local_time,client_width,client_height,maximized,minimized",file=log)
+        @C.WINFUNCTYPE(W.BOOL,W.HWND,W.LPARAM)
+        def item(hwnd,_):
+            nonlocal prev
+            pid=W.DWORD()
+            user.GetWindowThreadProcessId(hwnd,C.byref(pid))
+            if proc.pid==pid.value and user.IsWindowVisible(hwnd):
+                r=W.RECT()
+                user.GetClientRect(hwnd,C.byref(r))
+                state=r.right,r.bottom,int(bool(user.IsZoomed(hwnd))),int(bool(user.IsIconic(hwnd)))
+                if prev!=state:
+                    prev=state
+                    print(datetime.datetime.now().isoformat(),*state,sep=',',file=log)
+                    print('manual editor',state,flush=True)
+            return True
+        while proc.poll() is None:
+            user.EnumWindows(item,0)
+            time.sleep(.25)
 
 def interact(proc,out,kind):
     user=C.windll.user32

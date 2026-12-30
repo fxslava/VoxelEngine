@@ -42,6 +42,11 @@ struct Settings {
     int aoQuality=1, refinement=0;
     float ambient=1, tiling=1;
     int density=170;
+    // Separate representation. View and distance settings never enter a page key.
+    bool vegetation=false;
+    int vegetationView=0,vegetationLod=0;
+    float vegetationNear=24,vegetationFar=55,vegetationStrength=1,vegetationVariation=.65f;
+    float vegetationNormal=.3f,vegetationRough=.4f;
     bool automaticLod=false;
     float texelsPerPixel=1, lodBias=0;
     float bump=1, specular=.04f, azimuth=-44, elevation=37;

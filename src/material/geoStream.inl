@@ -132,6 +132,7 @@ void executeStream(rhi::d3d12CommandList& list,Ring& target,U listUav,bool reset
     barrier(cmd,stream.jobs.getNative(),write,csRead);
     barrier(cmd,pool.getNative(),psRead,write);
     barrier(cmd,heights.getNative(),psRead,write);
+    if(!vegetation.words.empty()) barrier(cmd,vegetationPages.getNative(),psRead,write);
     {
         rhi::GraphicsDetail time(cmd,"Material decode");
         bindArgs(stream.jobRead.index,target.fieldView.index,poolWrite.index,heightWrite.index);
@@ -150,6 +151,7 @@ void executeStream(rhi::d3d12CommandList& list,Ring& target,U listUav,bool reset
         stamp(5);
     }
     barrier(cmd,heights.getNative(),write,psRead);
+    if(!vegetation.words.empty()) barrier(cmd,vegetationPages.getNative(),write,psRead);
     barrier(cmd,stream.args.getNative(),indirect,write);
     {
         rhi::GraphicsDetail time(cmd,"Material index publication");

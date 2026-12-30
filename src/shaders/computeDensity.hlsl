@@ -3,7 +3,7 @@
 // the adjacent stored page at this cascade, including the edge and corner cases.
 ByteAddressBuffer source : register(t0);
 RWByteAddressBuffer density : register(u0);
-cbuffer Grid : register(b0) { float3 worldMin; float baseStep; float3 center; float radiusDab; float strength; uint flattenDab; uint stencil; uint smoothPass; uint jobBase; }
+cbuffer Grid : register(b0) { float3 worldMin; float baseStep; float3 center; float radiusDab; float strength; uint flattenDab; uint stencil; uint smoothPass; uint jobBase; uint jobCount; uint sourceBytes; uint poolSlots; }
 
 float smoothMin(float a, float b, float k) {
     float result = min(a, b);
@@ -238,14 +238,17 @@ void Generate(uint3 id : SV_DispatchThreadID) {
     id.y = id.x / padded;
     id.x %= padded;
 #endif
-    if (id.x >= count) return;
+    if (id.x >= count || jobBase+id.y >= jobCount) return;
 
     uint addressJob = (jobBase + id.y) * 32;
     uint4 page = source.Load4(addressJob);
     uint4 job = source.Load4(addressJob + 16);
+    if (page.w >= poolSlots || job.z > sourceBytes || job.w > (sourceBytes-job.z)/40u) return;
     float stepSize = asfloat(job.x);
     float band = 2.0f * stepSize;
     uint3 local = uint3(id.x % dim, id.x / (dim*dim), (id.x / dim) % dim);
+    uint value = 0;
+#if !FROZEN_ONLY
     if (smoothPass != 0) {
         if (any(local >= 32)) return;
         uint before = density.Load((page.w*count + id.x)*4) & 255;
@@ -278,10 +281,10 @@ void Generate(uint3 id : SV_DispatchThreadID) {
         density.Store((source.Load(stencil)*count+id.x)*4,result | (before!=result ? 256u : 0u));
         return;
     }
-    uint value = 0;
     if (job.z == 1) {
         value = density.Load((page.w * count + id.x) * 4) & 255;
     }
+#endif
     uint halo = (local.x >> 5) | ((local.z >> 5) << 1) | ((local.y >> 5) << 2);
     uint index = (local.x & 31) + (local.z & 31)*32 + (local.y & 31)*1024;
     [loop] for (uint i = 0; i < job.w; ++i) {
@@ -292,11 +295,14 @@ void Generate(uint3 id : SV_DispatchThreadID) {
             continue;
         }
         uint mode = source.Load(address);
+#if !FROZEN_ONLY
         [branch] if (mode == 0xfffffffeu) {
             precise float y = worldMin.y + float(asint(page.y)*32 + int(local.y))*stepSize;
             value = terrainRow(offset, value, index, y, stepSize);
             continue;
         }
+#endif
+        if (offset > sourceBytes || sourceBytes-offset < 32768u) continue;
         uint packed = source.Load(offset + (index & ~3u));
         uint sampleByte = (packed >> ((index & 3) * 8)) & 255;
         value = mode == 0xffffffffu ? sampleByte : blend(mode, value, sampleByte, asfloat(source.Load(address + 4)), band);
@@ -307,6 +313,7 @@ void Generate(uint3 id : SV_DispatchThreadID) {
         value = proceduralDensity(job.y, position, stepSize, band, value);
     }
 #endif
+#if !FROZEN_ONLY
     if (stencil == 0 && radiusDab > 0 && stepSize == baseStep) {
         float3 pos = worldMin + float3(asint(page.xyz) * 32 + int3(local)) * stepSize;
         float d = distance(center, pos) - radiusDab;
@@ -317,5 +324,6 @@ void Generate(uint3 id : SV_DispatchThreadID) {
             value = changed | (changed != value ? 256u : 0u);
         }
     }
+#endif
     density.Store((page.w * count + id.x) * 4, value);
 }

@@ -16,7 +16,7 @@ def read(path):
 
 def record(path, data):
     path.write_text(json.dumps(data, indent=2))
-    print(path, data, flush=True)
+    print(path, flush=True)
 
 
 def check(condition, message):
@@ -24,7 +24,7 @@ def check(condition, message):
         raise RuntimeError(message)
 
 
-def session(folder, stage, name, commands, frames, pose, replay=False, save=False, reload=False, trace=False):
+def session(folder, stage, name, commands, frames, pose, replay=False, save=False, reload=False, trace=False, static=False):
     out = folder / stage
     (out / "private").mkdir(parents=True)
     (out / "actions.json").write_text(json.dumps(commands, indent=2))
@@ -34,8 +34,12 @@ def session(folder, stage, name, commands, frames, pose, replay=False, save=Fals
            "--exit-after-frame", frames, "--terrain-script", out / "actions.json",
            "--capture-dir", out, "--profile-dump", out / "profile.csv"]
     env = dict(ISOLITH_VSYNC="0", ISOLITH_FIXED_REPLAY="1")
+    if static:
+        env["ISOLITH_GEO_STATIC"] = "1"
     if replay:
-        env.update(ISOLITH_PLACER_INPUT="1", ISOLITH_GEO_DIRECT="1", ISOLITH_FIELDS_PANEL="1",
+        # Scripted teleports can cross terrain. Keep camera contact from stopping
+        # them mid-flight. Collision probes still run the native DX12 emitter.
+        env.update(ISOLITH_CONTACT="off", ISOLITH_PLACER_INPUT="1", ISOLITH_GEO_DIRECT="1", ISOLITH_FIELDS_PANEL="1",
                    ISOLITH_TRACE_INPUT="1", ISOLITH_SECTION_INPUT_TRACE=str(out / "input.csv"))
     else:
         cmd.extend(["--headless-size", 960, 600])
@@ -77,7 +81,7 @@ def measure(folder):
                              probe=data["density"], chunk=data["key"])
     with (out/"profile.csv.frames.csv").open(encoding="utf-8-sig") as stream:
         rows = list(csv.DictReader(stream))
-    for label, low, high in (("original", 35, 70), ("placed", 103, 138), ("moving", 145, 180)):
+    for label, low, high in (("original", 48, 82), ("placed", 130, 164), ("moving", 171, 205)):
         selected = [r for r in rows if low <= int(r["frame"]) < high and r["depth"] == "0"]
         gpu = {}
         for r in selected:
@@ -89,22 +93,38 @@ def measure(folder):
     record(folder/"performance.json", result)
 
 
-def verify(folder, name):
+def verify(folder, name, static):
     text = (folder/"place/engine.log").read_text(encoding="utf8", errors="replace")
     commits = re.findall(r"\[Placer\] commit geometry://(\S+) angle=(\S+)", text)
-    asset = read(folder/"validation.json")["id"]
+    asset = read(folder/("static.json" if static else "validation.json"))["id"]
     check([c[0] for c in commits] == [asset, asset] and abs(float(commits[1][1]))>.25, f"Placer {commits}")
     history = [int(x) for x in re.findall(r"\[Placer\] frame=\d+ history=(\d+)", text)]
     check(len(history)==3 and history[0]==history[1]+1==history[2], f"History {history}")
     with (folder/"place/input.csv").open() as stream:
         modes = {int(r["frame"]):int(r["mode"]) for r in csv.DictReader(stream)}
     check(modes[45]==modes[98]==3 and modes[132]==0, "Global Placer mode")
+    document = read(folder/(name+".scene"))
+    if static:
+        entities = [e for e in document["entities"] if e.get("mesh",{}).get("meshUri")=="geometry://"+asset]
+        check(len(entities)==2 and len(document["geometry"])==2 and all("meshSolid" not in e for e in entities),
+              "Static mesh and solid should remain distinct")
+        for step in ("union","cut","undo","after","reload"):
+            for ext in (".obj","-collision.json"):
+                check((folder/(step+ext)).read_bytes()==(folder/("before"+ext)).read_bytes(), "Static mesh affected density")
+        record(folder/"placement.json", dict(asset=asset, history=history, commits=commits,
+                                             staticTransforms=[e["transform"] for e in entities]))
+        return
+    poses = {e["uuid"]:e["transform"] for e in document["entities"] if e.get("meshSolid")==asset}
+    layers = [e["proceduralLayer"] for e in document["entities"] if e.get("proceduralLayer",{}).get("content") in poses]
+    check(len(poses)==2 and asset in document["geometry"] and sorted(layer["blendMode"] for layer in layers)==[0,1],
+          "Expected one embedded asset and two distinct instances with union and subtraction")
+    check(all(len(set(p["scale"]))>1 and any(p["rotation"]) for p in poses.values()), "Missing local transforms")
     runs = {}
     for step in ("before","union","cut","undo","after","reload"):
         pages = read(folder/(step+"-collision.json"))
         runs[step] = dict(occupied=sum(p["occupied"] for p in pages), faces=sum(p["triangles"] for p in pages),
                           surface=hashlib.sha256((folder/(step+".obj")).read_bytes()).hexdigest())
-    record(folder/"placement.json", dict(asset=asset, history=history, commits=commits, probes=runs))
+    record(folder/"placement.json", dict(asset=asset, history=history, commits=commits, poses=poses, layers=layers, probes=runs))
     check(runs["union"]==runs["undo"] and runs["cut"]==runs["after"]==runs["reload"], "History or scene mismatch")
     check(runs["before"]["occupied"] < runs["union"]["occupied"] > runs["cut"]["occupied"], "Union or subtraction failed")
     check(runs["before"]["faces"] != runs["union"]["faces"] != runs["cut"]["faces"], "Collision unchanged")
@@ -114,6 +134,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("name", choices=[*columns, "wide"])
+    parser.add_argument("--static", action="store_true")
     parser.add_argument("--wide", type=Path)
     parser.add_argument("--verify-only", action="store_true")
     parser.add_argument("--reload-only", action="store_true")
@@ -121,7 +142,7 @@ def main():
     folder = args.out.resolve()/args.name
     name = "MountainCaves" if args.name=="wide" else args.name
     x,z = columns[name]
-    pose = [0,140,-14,.76,18] if name=="Mountain" else [453.125,29.89,-357.75,.76,18]
+    pose = [0,104.11328,-14,.76,18] if name=="Mountain" else [453.125,29.89,-357.75,.76,18]
 
     def step(kind, at=0, **kw):
         return dict(op="geometryTest", step=kind, atFrame=at, directory=str(folder), **kw)
@@ -134,21 +155,21 @@ def main():
             check(args.wide and args.wide.is_file(), "Pass original wide.obj with --wide")
             digest = hashlib.sha256(args.wide.read_bytes()).hexdigest()
             check(digest=="de6e0f37c8fb44e17c16302eaa0b508ed9ef26108498935b38202160d306615d", "Unexpected input")
-            actions = [step("locate", x=x, z=z), step("sample", 22, label="base", solid=False),
-                       step("wide", 75, file=str(args.wide.resolve())), step("sample", 98, label="direct", solid=True)]
-            actions.extend(dict(op="geometryMotion", atFrame=f) for f in range(142,182))
-            session(folder, "stress", name, actions, 196, pose, trace=True)
+            actions = [step("locate", x=x, z=z), dict(op="isolation", enabled=False), step("sample", 22, label="base", solid=False),
+                       step("wide", 90, file=str(args.wide.resolve())), step("sample", 117, label="direct", solid=True)]
+            actions.extend(dict(op="geometryMotion", atFrame=f) for f in range(168,208))
+            session(folder, "stress", name, actions, 225, pose, trace=True)
         measure(folder)
         return
     if not args.verify_only:
         if not args.reload_only:
             actions = [step("locate", x=x, z=z), dict(op="capture", label="Isolation Box", atFrame=22),
-                       step("extract", 24), step("import"), probe("before", 35), probe("union", 56),
+                       step("extract", 24), step("import", includeStatic=args.static), probe("before", 35), probe("union", 56),
                        probe("cut", 114), probe("undo", 140), probe("after", 148)]
-            session(folder, "place", name, actions, 176, pose, replay=True, save=True)
+            session(folder, "place", name, actions, 176, pose, replay=True, save=True, static=args.static)
         moved = []
         try:
-            for file in ("isolated.obj","isolated.isomesh"):
+            for file in ("isolated.obj","isolated.isomesh","surface.obj"):
                 path = folder / file
                 path.rename(path.with_suffix(path.suffix+".offline"))
                 moved.append(path)
@@ -156,7 +177,7 @@ def main():
         finally:
             for path in moved:
                 path.with_suffix(path.suffix+".offline").rename(path)
-    verify(folder, name)
+    verify(folder, name, args.static)
 
 
 if __name__=="__main__":

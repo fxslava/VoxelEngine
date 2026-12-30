@@ -9,7 +9,7 @@ $homeSlot = Split-Path $root
 $id = Split-Path $homeSlot -Leaf
 $metadata = Get-Content "$homeSlot.lease.json" -Raw | ConvertFrom-Json
 $runtime = Join-Path $root 'out/dev/src/editor'
-$folder = Join-Path $homeSlot "reports/$Demo"
+$folder = Join-Path $homeSlot "reports/production/$Demo"
 $scene = Join-Path $folder "$Demo.scene"
 if (!(Test-Path -LiteralPath $scene)) {throw "Missing demo snapshot $scene"}
 $target = (Get-Content "$folder/centres.json" -Raw | ConvertFrom-Json).target
@@ -18,7 +18,7 @@ $options = @('--no-splash', '--scene', $scene, '--initial-camera') + $pose
 if ($Verify) {
     $proof = Join-Path $folder 'preview'
     [void][IO.Directory]::CreateDirectory($proof)
-    $command = @{op='geometryTest'; step='reload'; atFrame=15; directory=$folder; preview=$true}
+    $command = @{op='geometryTest'; step='probe'; label='smoke'; atFrame=15; directory=$folder}
     ConvertTo-Json -InputObject @($command) | Set-Content "$proof/actions.json"
     $options += @('--headless-size', 960, 600, '--terrain-script', "$proof/actions.json",
                   '--capture-dir', $proof, '--exit-after-frame', 65)
@@ -37,6 +37,7 @@ try {
             $env:LOCALAPPDATA = $env:APPDATA = $env:TMP = $env:TEMP = $privateDir
             $env:ISOLITH_ASSET_MAP = "$runtime/assets.tsv"
             $env:ISOLITH_PROFILE = 'integrated'
+            $env:ISOLITH_GEO_DIRECT = '1'
             $env:ISOLITH_CAMERA_LIGHT = '1'
             $env:ISOLITH_MESH_MIB = '512'
             $env:ISOLITH_VG_ALLOCATOR = '2'
@@ -46,7 +47,7 @@ try {
                 Copy-Item logs/engine.log "$proof/engine.log"
                 if (!(Select-String -Quiet 'Frame limit reached' "$proof/engine.log") -or
                     !(Test-Path "$proof/frame-65.png.ui.png") -or
-                    (Get-FileHash "$folder/reload.obj").Hash -ne (Get-FileHash "$folder/after.obj").Hash) {
+                    (Get-FileHash "$folder/smoke.obj").Hash -ne (Get-FileHash "$folder/after.obj").Hash) {
                     throw 'Demo replay or capture failed.'
                 }
             }

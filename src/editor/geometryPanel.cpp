@@ -115,7 +115,7 @@ void GeometryPanel::drawAssets(EditorScene& scene, AssetBrowser& browser) {
         repairs(options);
         if (!dropped.empty()) {
             ImGui::TextWrapped("%s", dropped.front().u8string().c_str());
-            if (ImGui::Button("Import dropped OBJ")) {
+            if (ImGui::Button("Import selected file")) {
                 importFile(scene, dropped.front());
                 if (report.error.empty()) dropped.pop_front();
                 if (!dropped.empty()) page = Page::Import;

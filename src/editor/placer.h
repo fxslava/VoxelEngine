@@ -263,8 +263,9 @@ class Placer {
 public:
     Placer() { geometry.primitive(kind); }
     void replayTransform(bool cut) {
-        if (!embedded || !embedded->solid) throw std::runtime_error("Placer did not receive Mesh Solid");
-        operation=cut?1:0;
+        if (!embedded) throw std::runtime_error("Placer did not receive imported asset");
+        operation=embedded->solid && cut ? 1 : 0;
+        settings.offset.y=embedded->solid ? 0.f : 2.f;
         settings.anchor=1;
         settings.scale={1.12f,1.5f,.93f};
         settings.degrees.y=18;

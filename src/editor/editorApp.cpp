@@ -2100,9 +2100,11 @@ namespace editor {
                 const bool geometryReplay=sectionReplay().enabled() && std::getenv("ISOLITH_PLACER_INPUT") &&
                     std::getenv("ISOLITH_GEO_DIRECT");
                 if(geometryReplay && frameCount==28) {
-                    auto solid=std::find_if(library.assets.begin(),library.assets.end(),[](auto& item){return item.second->solid;});
-                    if(solid==library.assets.end() || !editorUI.contentBrowser().selectGeometry(solid->first,true))
-                        throw std::runtime_error("Mesh Solid absent in Asset Manager");
+                    const bool wantSolid=!std::getenv("ISOLITH_GEO_STATIC");
+                    auto entry=std::find_if(library.assets.begin(),library.assets.end(),
+                        [wantSolid](const auto& item){return item.second->solid==wantSolid;});
+                    if(entry==library.assets.end() || !editorUI.contentBrowser().selectGeometry(entry->first,true))
+                        throw std::runtime_error("Imported mesh absent in Asset Manager");
                 }
                 if(geometryReplay && (frameCount==32 || frameCount==66)) placer.replayTransform(frameCount==66);
                 if(frameCount==28 && sectionReplay().enabled() && std::getenv("ISOLITH_PLACER_INPUT") &&

@@ -114,6 +114,12 @@ inline void run(EditorScene& scene, EditorUndo& history, const dxcompute::Terrai
             throw std::runtime_error(error);
         write("validation.json", validation);
         geometryLibrary(scene).add(std::move(mesh));
+        if (action.value("includeStatic",false)) {
+            Mesh surface;
+            if (!importObj(dir/"surface.obj",MeshOptions{},surface,report)) throw std::runtime_error(report.error);
+            write("static.json",{{"id",surface.id},{"triangles",report.triangles}});
+            geometryLibrary(scene).add(std::move(surface));
+        }
         scene.markDirty();
         return;
     }

@@ -92,9 +92,9 @@ compares these revisions, republishes affected tickets and captures a fresh
 sampler for collision extraction.
 
 For scenes with a current or previous Mesh Solid, the editor forwards the
-accepted dirty hull from DX12 residency to material geometry feedback and
+accepted dirty regions from DX12 residency to material geometry feedback and
 the virtual material dirty list. A scene-local `MeshEdit` serial gives grass
-the XZ footprint. After missing multiple edits, grass resets all retained
+the XZ footprints. After missing multiple edits, grass resets all retained
 candidates. This covers undo of the last mesh without a second tree build.
 It does not author vegetation masks, change the grass distribution seed or
 create a parallel collision system.

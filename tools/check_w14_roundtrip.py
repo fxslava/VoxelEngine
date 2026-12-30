@@ -45,19 +45,29 @@ def compare(folder):
                  rmsPositionDeviationMetres=float(np.sqrt((displacement**2).mean())),
                  exportMiBPerSecond=meta["bytes"]*1000/(1048576*meta["exportMs"]),
                  exportTrianglesPerSecond=len(source.faces)*1000/meta["exportMs"])
-    for stem in ["surface", "before", "after", "coarse"]:
+    placed = (folder/"place").is_dir()
+    steps = ["surface", "before", "after"] + (["union","cut"] if placed else ["coarse"])
+    for stem in steps:
         stats[stem] = verify_surface(stem)
-    for a,b in [("before","undo"),("after","reload")]:
+    pairs = [("union","undo"),("cut","after"),("after","reload")] if placed else [("before","undo"),("after","reload")]
+    for a,b in pairs:
         assert (folder/(a+".obj")).read_bytes() == (folder/(b+".obj")).read_bytes()
         left, right = [read(folder/(stem+"-collision.json")) for stem in (a,b)]
-        for field in ("key","density","triangles"):
-            assert left[field] == right[field]
-    stats["undoMatchesOriginal"] = stats["reloadMatchesSubtraction"] = True
-    stats["collision"] = {s:read(folder/(s+"-collision.json")) for s in ("before","after")}
-    assert stats["collision"]["before"]["density"] > 127 >= stats["collision"]["after"]["density"]
-    assert stats["collision"]["before"]["triangles"] != stats["collision"]["after"]["triangles"]
+        if placed:
+            assert left == right
+        else:
+            for field in ("key","density","triangles"):
+                assert left[field] == right[field]
+    stats["undoMatchesUnion" if placed else "undoMatchesOriginal"] = stats["reloadMatchesSubtraction"] = True
+    stats["collision"] = {s:read(folder/(s+"-collision.json")) for s in (("before","union","after") if placed else ("before","after"))}
+    if placed:
+        qty = [sum(page["occupied"] for page in data) for data in stats["collision"].values()]
+        assert qty[0] < qty[1] > qty[2]
+    else:
+        assert stats["collision"]["before"]["density"] > 127 >= stats["collision"]["after"]["density"]
+        assert stats["collision"]["before"]["triangles"] != stats["collision"]["after"]["triangles"]
     stats["validation"] = read(folder/"validation.json")
-    stats["editor"] = [read(folder / s / "run.json") for s in ("create", "reload")]
+    stats["editor"] = [read(folder / s / "run.json") for s in (("place","reopen") if placed else ("create", "reload"))]
     (folder/"comparison.json").write_text(json.dumps(stats, indent=2))
     print(folder, stats["maxPositionDeviationMetres"], stats["volume"])
 

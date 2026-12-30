@@ -9,17 +9,18 @@ Use the S04 development build from `feature/geometry-io`. Run either command fro
 ./tools/w14_launch.ps1 MountainCaves
 ```
 
-The demonstrations open the verified standalone snapshots in the sibling reports directory with a camera aimed at the subtraction. In World Outliner, toggle **Layer: Isolation cut** to compare the original surface, select its child to edit the transform, or select the layer to change blend mode. Use Save As for experiments. These are private development files. The scene and its adjacent layers directory must travel together. Exported OBJ and ISOLITH mesh files can be moved independently.
+The demonstrations open standalone snapshots in the sibling reports directory. The two placed solids share the same closed OBJ asset. Select a child in World Outliner to inspect its transform, source dimensions and parent operation in Details. Toggle either layer for a comparison. Use Save As for experiments. Move a scene together with its adjacent layers directory. The exported OBJ and ISOLITH mesh files are independent.
 
 - **File → Import OBJ** or drop an OBJ on the window. Choose scale and up axis, then select Static Mesh or Mesh Solid. The file picker also accepts a saved `.isomesh`. Drop queues files for confirmation. No drop creates a viewport object.
-- **Geometry → Scene meshes** lists imports, including unused assets. Drag the preview to orbit. The preview sorts faces by average depth and samples static meshes above 65,536 triangles. For accurate geometry use the exported OBJ. Save asset writes a reusable `.isomesh`. File → Export Selected Mesh and the outliner context action write object-space geometry, without instance transforms or geological materials.
-- **File → Create Mesh Solid** opens the asset view. Convert an open-ended Static Mesh import only if validation passes. Optional exact welding and orientation repair are explicit. Choose the layer operation and create a node at authored coordinates. Placement by cursor remains Placer's responsibility.
+- **Asset Manager** accepts OBJ or saved mesh files through Open. Select an imported tile under Meshes. Technical Assets also contains validated solids. Each tile has a unique ID and reports its source, bounds and triangle count. File → Export Selected Mesh and the outliner context action write object-space geometry without instance transforms or geological materials.
+- **File → Create Mesh Solid** opens diagnostics for the selected asset. Validate a Static Mesh to produce a separate reusable solid. Welding and orientation repair are explicit. Save asset writes an independent `.isomesh`.
+- **Placer** accepts a double-click in Asset Manager, an internal drag or its own asset combo. Orbit the preview, adjust radius, scale and rotation, and choose a CSG operation. Subtract defaults to a centered anchor so the cutter intersects the hit surface. Select Place and Rotate to pin the contact on the first click and commit the angle on the second. Escape cancels. Undo removes one instance and its procedural wrapper. The normal global modes, Details, undo and scene save are shared with other Technical Assets.
 - **File → Export Terrain** uses the entire world by default. Choose a region in metres for smaller output. Select extraction LOD independently of the camera. The estimate assumes one sheet. Complex terrain can exceed it. Leave the scene unchanged while streaming. Cancel discards staging files.
-- **Inspection → Export Isolation Box** or the matching File action uses the inspection bounds, including when previewing the outside. Surface Only leaves the clipped edges open. Closed Solid caps the intersection and always welds seams. Check validation to register the result in the current scene. The OBJ remains available on validation failure. Choose region-local coordinates for a reusable part near the origin. Lower LOD numbers retain finer detail. The 65,536-triangle budget applies to solid import only.
+- **Inspection → Export Isolation Box** or the matching File action uses the inspection bounds, including when previewing the outside. Surface Only leaves the clipped edges open. Closed Solid caps the intersection and always welds seams. Check validation to register the result in the current scene. The OBJ remains available on validation failure. Choose region-local coordinates for a reusable part near the origin. Lower LOD numbers retain finer detail. The default 100,000-triangle budget applies to solid import only. Neither export mode cuts the source. Subtraction is a subsequent Placer operation.
 
 ## Ownership and Wave 13.1 contract
 
-Based on the documented Placer and asset interfaces in the separate Wave 13.1 branch. No source from that branch is required. After Git integration, the owning editor should use the following adapter points.
+Integrated against Wave 13.1 at `3ce4977e`. The branch incorporates this revision through merge `aa5c177a` after the Wave 14 checkpoint `0409da0e`.
 
 | Owner | Calls and data |
 | --- | --- |
@@ -31,7 +32,7 @@ Based on the documented Placer and asset interfaces in the separate Wave 13.1 br
 | Mesh Solid | The normal procedural layer owns the operation. Its child owns the transform, primitive tag and immutable mesh reference. The terrain compiler shares a BVH per asset. No stamp, ghost, or direct triangle drawing contributes to density. |
 | Snapshot and undo | Scene JSON embeds each library entry once under `geometry`. Entities reference IDs through `meshSolid` or mesh URI. The decoder verifies contents, intent and links before replacing the registry. Entity undo records retain IDs and resolve them within the same scene. Imported assets persist after deleting their last instance. |
 
-For changes to the immutable payload, validate a new value and publish its new ID. Repointing an instance must participate in editor history. The Wave 13.1 integration should keep one external file-drop handler and route recognized extensions to the corresponding importer. Existing material assets, brush semantics and layer registration stay with their respective owners.
+For changes to the immutable payload, validate a new value and publish its new ID. Repointing an instance must participate in editor history. External drop and Asset Manager Open both route to the geometry import dialog. Existing material assets, brush semantics and layer registration stay with their respective owners.
 
 ## Algorithms and verification
 
@@ -58,7 +59,7 @@ The replay samples two columns 64 cells apart, clips the first at LOD 0, imports
 
 Working set is the peak reported by the process during each run. DXGI figures are the largest logged local plus nonlocal usage at frame 1 and every 30 frames. They include editor and scene resources and can miss transient allocations. The measurements do not isolate the cost of the mesh shader. The CPU timing table separates BVH construction and evaluation.
 
-## Intel UHD 630 results
+## Checkpoint results on Intel UHD 630
 
 The private native Release run used a 960 × 600 scene target. Each test clipped a 9.765625 m cube spanning eight LOD 0 chunks at 0.48828125 m pitch. Both solids passed validation without repairs. Trimesh 5.2.6 independently confirmed watertightness, orientation, positive volume and zero non-manifold edges. Every open edge of the surface-only outputs lay on a clipping plane.
 
@@ -80,6 +81,6 @@ The private native Release run used a 960 × 600 scene target. Each test clipped
 
 Undo and reload comparisons were byte-identical in both tests. Mountain's cut through two steep surfaces left nine small detached pieces at LOD 0. These disappeared in the LOD 1 extraction. No smoothing or automatic removal was applied. MountainCaves used a surface column near the entrance. The separate synthetic tests exercise enclosed cavities and disconnected shells.
 
-The collision check measures the production density samples and emitted triangles. It does not simulate a moving rigid body. Grass and virtual material updates consume the accepted dirty bounds. There was no separate vegetation distribution benchmark. The tests do not cover the CUDA runtime, a full-resolution export of the entire Mountain world, or the concurrent Placer branch. The whole-world driver uses a bounded synthetic world.
+The collision check measures the production density samples and emitted triangles. It does not simulate a moving rigid body. Grass and virtual material updates consume the accepted dirty bounds. There was no separate vegetation distribution benchmark. These checkpoint tests predate the integrated Placer run. They exclude CUDA and a full-resolution export of the entire Mountain world. The whole-world driver uses a bounded synthetic world.
 
 Use `tools/w14_report.py` with the reports directory after the independent comparisons and preview captures to rebuild the local HTML comparison. The CPU test directory contains the full native contract log, validation JSON, acceleration CSV and synthetic export examples. The native suite passed all 508 tests, including the geometry scene test.

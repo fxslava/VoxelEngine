@@ -4,6 +4,7 @@
 #include "material/densityAuthoring.h"
 #include "material/stackUpload.h"
 #include "material/vegetationUpload.h"
+#include "material/exteriorMask.h"
 #include "renderer/passes/grassFields.h"
 #include <gtest/gtest.h>
 
@@ -217,6 +218,43 @@ TEST_F(GrassRuntime, DetachedMaskNeverInvertsMountainSuitability) {
     expectFlags(3);
     row.field=0; // Older documents retain invert when the mask is detached.
     expectFlags(0);
+}
+TEST_F(GrassRuntime, ExteriorOnlyRestrictsProceduralBase) {
+    stack.voxelPlacement=true;
+    auto legacy=pm::io::encode(stack);
+    EXPECT_FALSE(legacy["distributions"][0].contains("exterior"));
+    EXPECT_FALSE(pm::io::readStack(legacy,{}).distributions.front().exterior);
+    EXPECT_TRUE(pm::exteriorMask({},1.f).empty());
+
+    Desc mask;
+    mask.name="Local density";
+    mask.role=Role::Pair;
+    mask.format=Format::RGBA8;
+    auto id=library().create(mask);
+    ASSERT_NE(id,0u);
+    auto& rows=stack.distributions;
+    rows[0].exterior=true;
+    rows.push_back({82,"Outside or painted",0,id,0,.5f,true,false,"dist://outside"});
+    rows.back().exterior=rows.back().densityOverride=true;
+    rows.push_back({83,"Direct mask",0,id,0,.5f,true,false,"dist://direct"});
+    rows.back().exterior=true;
+    rows.push_back({84,"Cave ceiling",0,0,0,.5f,true,false,"dist://ceiling"});
+    rows.back().slopeMin=125;
+    rows.back().slopeMax=180;
+    ASSERT_EQ(pm::io::readStack(pm::io::encode(stack),{}),stack);
+    pm::publish(stack);
+    ASSERT_TRUE(fields.update(zones,0,0,0));
+    ASSERT_EQ(fields.meshes.size(),3u);
+    ASSERT_GE(fields.bytes.size(),4*144u);
+    auto flags=[&](unsigned address) {
+        uint32_t value=0;
+        std::memcpy(&value,fields.bytes.data()+address+36,sizeof(value));
+        return value;
+    };
+    EXPECT_EQ(flags(0),8u);
+    EXPECT_EQ(flags(fields.meshes[0].address),8u|4u|2u);
+    EXPECT_EQ(flags(fields.meshes[1].address),2u);
+    EXPECT_EQ(flags(fields.meshes[2].address),0u);
 }
 TEST_F(GrassRuntime, MigratedSurfaceKeepsLocalColormapAndCameraReuse) {
     auto id=colormap();

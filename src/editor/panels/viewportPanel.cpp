@@ -132,7 +132,8 @@ namespace editor {
                     // Own the release/cancel frame as well, including Escape.
                     viewportState.gizmoActive = splines->dragging();
                     if (pickMode || !manipulationEnabled) splines->finish();
-                    else splines->overlay(view * projection, imageTopLeft, imageSize, viewportState.hovered);
+                    else splines->overlay(view * projection, imageTopLeft, imageSize, viewportState.hovered,
+                                          snapping?translateSnap:0.f,snapping?rotateSnap:0.f);
                 }
 #ifdef VOXEL_DX12_ONLY
                 if(scene && undo && (editMode()==Mode::Parameters || parameters.dragging())) {

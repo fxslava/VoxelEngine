@@ -1,4 +1,6 @@
-#include "editor/panels/parameterHandle.h"
+#include "editor/panels/primitiveHandles.h"
+#include "editor/commands/editorUndo.h"
+#include "scene/sceneSerializer.h"
 #include <gtest/gtest.h>
 
 namespace {
@@ -54,8 +56,6 @@ TEST(ParameterHandle, SnapAndInvisibleAxis) {
     EXPECT_EQ(p.displacement(h,{100,100},0,true).z,0);
 }
 }
-
-#include "editor/panels/primitiveHandles.h"
 
 namespace {
 Handle handle(const Value& v, Field field,unsigned index=0,Bounds mesh={}) {
@@ -142,5 +142,54 @@ TEST(ParameterHandle, NoOpsAndStableTargetKeys) {
             EXPECT_TRUE(different(v,edit(v,h,{mul(h.axes,.25f)})));
         }
     }
+}
+}
+
+namespace {
+TEST(ParameterHandle, AngularProfileAndDirectionConstraints) {
+    EXPECT_EQ(profileDrag(Kind::Angle,2,19,15),17);
+    EXPECT_EQ(profileDrag(Kind::Profile,2,.23f,.25f),2.5f);
+    EXPECT_EQ(profileDrag(Kind::Radius,2,-1.5f,0),.01f);
+    EXPECT_TRUE(same(pointDrag(Kind::Direction,{1,2,3},{1,0,0},3),{4,2,3}));
+}
+
+TEST(ParameterHandle, DistinctTransactionsDuplicationAndSceneReload) {
+    editor::EditorScene scene;
+    editor::EditorUndo history;
+    history.initialize(&scene);
+    auto e=scene.instantiateCsgPrimitive(core::VoxelPrimitiveKind::Box,"Cutter",{1,2,3});
+    ASSERT_NE(e,entt::entity(entt::null));
+    auto id=scene.uuidOf(e);
+    auto layer=scene.instantiateProceduralLayer(core::VoxelBlendMode::Subtract,"Cut",id);
+    ASSERT_NE(layer,entt::entity(entt::null));
+    auto& r=scene.registry();
+    using Box=core::VoxelBoxComponent;
+    const auto initial=r.get<Box>(e);
+    for(int i=0;i<2;++i) {
+        const auto prior=r.get<Box>(e);
+        const auto h=handle(prior,Field::Bounds,14);
+        for(float d:{.1f,.3f,.5f,1.f}) r.get<Box>(e)=std::get<Box>(edit(prior,h,{{d,0,0}}));
+        history.recordChangeById(id,prior,r.get<Box>(e),h.label);
+    }
+    EXPECT_EQ(history.depth(),2u);
+    ASSERT_TRUE(history.undo());
+    EXPECT_EQ(r.get<Box>(e).extents.x,initial.extents.x+1);
+    ASSERT_TRUE(history.undo());
+    EXPECT_FALSE(different(r.get<Box>(e),initial));
+    ASSERT_TRUE(history.redo());
+    ASSERT_TRUE(history.redo());
+    const auto expected=r.get<Box>(e);
+    EXPECT_EQ(expected.centreOffset.x,1);
+    auto copy=scene.duplicate(e);
+    ASSERT_NE(copy,entt::entity(entt::null));
+    EXPECT_FALSE(different(r.get<Box>(copy),expected));
+    entt::registry restored;
+    ASSERT_TRUE(core::SceneSerializer::fromJson(restored,core::SceneSerializer::toJson(r,"Parameters")));
+    ASSERT_EQ(restored.view<Box>().size(),2u);
+    for(auto entity:restored.view<Box>()) EXPECT_FALSE(different(restored.get<Box>(entity),expected));
+    ASSERT_EQ(restored.view<core::ProceduralLayerComponent>().size(),1u);
+    const auto& cut=restored.get<core::ProceduralLayerComponent>(restored.view<core::ProceduralLayerComponent>().front());
+    EXPECT_EQ(cut.content,id);
+    EXPECT_EQ(cut.blendMode,core::VoxelBlendMode::Subtract);
 }
 }

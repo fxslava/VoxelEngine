@@ -54,6 +54,7 @@ public:
     void reviseVolume(const Surface& surface) {
         if(!surface.localChange) return;
         const auto& b=*surface.localChange;
+        if(b.low[0]>b.high[0]) return;
         volume_.revise(surface,{float(b.low[0]),float(b.low[1]),float(b.low[2])},
                                {float(b.high[0]),float(b.high[1]),float(b.high[2])});
     }

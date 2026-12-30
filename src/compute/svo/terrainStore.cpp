@@ -1247,7 +1247,9 @@ bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBound
         o.counts.peakPreviewBytes=(std::max)(o.counts.peakPreviewBytes,p.previewBytes);
         o.view=revision;
         if(voxel && samples && p.interactive) {
-            o.voxelSamples=*samples;
+            // An empty sample interval certifies a quantized no-op. Geometry
+            // keeps its original support stamps and scheduling policy.
+            o.voxelSamples=interest.revision ? *samples : TerrainBounds{{1,1,1},{0,0,0}};
             o.voxelView=revision;
         }
         if(focus) {

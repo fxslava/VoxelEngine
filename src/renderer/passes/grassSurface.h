@@ -174,6 +174,7 @@ public:
     std::optional<compute::svo::TerrainBounds> localChange;
     bool touches(const Key& k) const {
         if(!localChange) return true;
+        if(localChange->low[0]>localChange->high[0]) return false;
         // The private page stores samples [0,32] including its positive halo.
         // Pad one lattice site for roundoff at a shared endpoint.
         const double origin[]={worldMin.x,worldMin.y,worldMin.z};
@@ -306,6 +307,14 @@ public:
         if(edits && edits->contentGeneration()!=generation) {
             localChange.reset();
             pending.clear();
+            // A promoted pending slot may already contain the NEXT edit.
+            // Its earlier local footprint cannot certify those samples.
+            for(auto& page:pages) if(std::any_of(jobs.begin(),jobs.end(),
+                [&](const auto& j) { return j.slot==page.slot; })) {
+                if(++publication==0) ++publication;
+                page.revision=publication;
+                live.at({page.x,page.y,page.z}).page=page;
+            }
             auto stale=[&](const SurfacePage& p) {
                 const Key k{p.x,p.y,p.z};
                 auto it=live.find(k);

@@ -58,6 +58,7 @@ cbuffer GrassColormap : register(b3) {
     float4 boxLo,boxHi;
     float bladeScale; uint onlyMesh, subdivisions, voxelMode;
     float3 volumeMin; float pagePitch;
+    uint meshRules;
 };
 // Expand the accepted region for conservative patch visibility. Use zero
 // margin for actual root tests so an edit never invalidates blade caches.
@@ -86,7 +87,7 @@ RWStructuredBuffer<uint> feedback : register(u3);
 RWStructuredBuffer<uint> refs : register(u4);
 RWByteAddressBuffer args : register(u5);
 RWStructuredBuffer<uint> hiz : register(u6); // linear clip.w, max pyramid including sky
-RWStructuredBuffer<uint> stats : register(u7); // 40 diagnostic counters
+RWStructuredBuffer<uint> stats : register(u7); // 44 diagnostic counters
 // Packed BladeVertex.xy stores half2 vertex offset relative to the blade root,
 // z stores low half Z and high RGB555 + validity for the root's unlit
 // terrain sample. rootXZ stores half2 world horizontal offset of blade

@@ -36,7 +36,10 @@ class GrassPools {
                 // Same-key replacements regenerate all mapped LODs this tick.
                 if(owner.chunk<chunks.size()) {
                     const auto& c=chunks[owner.chunk];
-                    if((c.dirty&15)==15 && c.pad0==owner.identity) owner.identity=c.identity;
+                    if(c.pad0==owner.identity) {
+                        if(!c.identity) continue; // pending, still evictable under pressure
+                        if(c.dirty&1) owner.identity=c.identity;
+                    }
                 }
                 // The toroidal instance cache can reuse a physical index
                 // while old GPU feedback for a different coordinate is in flight.

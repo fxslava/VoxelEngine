@@ -292,7 +292,7 @@ namespace {
                 return false;
             }
             const auto start=nowUs();
-            if(!tx->commit(0,voxel && p.hasBounds ? &p.changed : nullptr)) { p.message="Terrain commit failed"; return false; }
+            if(!tx->commit()) { p.message="Terrain commit failed"; return false; }
             p.finePages=fine;
             p.ancestors=ancestors;
             p.fraction=1;

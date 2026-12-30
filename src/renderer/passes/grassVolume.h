@@ -40,7 +40,7 @@ class GrassVolume {
     std::vector<Entry> cache_;
     std::vector<Request> requests_;
     std::vector<U> free_, index_;
-    Point origin_{}, center_{}, brush_{};
+    Point origin_{}, center_{}, brush_{}, brushLo_{}, brushHi_{};
     bool recovering_=false;
     int n_=0;
     float pitch_=0, range_=0;
@@ -224,7 +224,11 @@ public:
         invalidate(lo,hi,15);
         recovering_=true;
         changed_=true;
-        for(int a=0;a<3;++a) brush_[a]=(.5f*(lo[a]+hi[a])-origin_[a])*n_/pitch_;
+        for(int a=0;a<3;++a) {
+            brush_[a]=(.5f*(lo[a]+hi[a])-origin_[a])*n_/pitch_;
+            brushLo_[a]=(lo[a]-origin_[a]-pitch_/16)*n_/pitch_;
+            brushHi_[a]=(hi[a]-origin_[a]+pitch_/16)*n_/pitch_;
+        }
         for(const auto& src:source.pages) {
             const Key k={src.x,src.y,src.z};
             auto it=pages_.find(k);
@@ -297,6 +301,13 @@ public:
                 ++it;
             }
         }
+        const auto priority=[&](const Request& r) {
+            if(!recovering_) return false;
+            if(r.slot!=missing && (cache_[r.slot].dirty&1)) return true;
+            for(int a=0;a<3;++a)
+                if(r.key[a]>brushHi_[a] || r.key[a]+1<brushLo_[a]) return false;
+            return true;
+        };
         if(center_!=center || range_!=range || changed_) {
             center_=center;
             range_=range;
@@ -312,18 +323,31 @@ public:
                     return d;
                 };
                 std::sort(requests_.begin(),requests_.end(),[&](const Request& a,const Request& b) {
+                    const bool xFirst=priority(a),yFirst=priority(b);
+                    if(xFirst!=yFirst) return xFirst;
+                    if(!xFirst) return a<b;
                     const float x=distance(a),y=distance(b);
                     return x!=y ? x<y : a<b;
                 });
             }
         }
-        if(recovering_) budget=std::min(budget,brushBudget);
+        U brushGrants=0;
+        bool pendingBrush=false;
         stats_.pressure=U(clipped_);
         for(auto& r:requests_) {
             U previous=0;
             if(r.slot==missing || (cache_[r.slot].dirty&1)) {
                 // Never expose old geometry when a grant was deferred.
-                if(r.pageSlot==missing || stats_.generated>=budget) { ++stats_.deferred; continue; }
+                const bool local=priority(r);
+                if(r.pageSlot==missing || stats_.generated>=budget || (local && brushGrants>=brushBudget)) {
+                    pendingBrush|=local;
+                    // Retain only the reservation. Zero identity suppresses
+                    // projection, all draws and delayed feedback.
+                    if(r.slot!=missing) chunks[r.slot].pad0=cache_[r.slot].identity;
+                    ++stats_.deferred;
+                    continue;
+                }
+                if(local) ++brushGrants;
                 if(r.slot==missing) {
                     r.slot=free_.back();
                     free_.pop_back();
@@ -346,7 +370,7 @@ public:
             c.dirty=0;
             ++stats_.resident;
         }
-        if(!stats_.deferred) recovering_=false;
+        if(!pendingBrush) recovering_=false;
         return chunks;
     }
 };

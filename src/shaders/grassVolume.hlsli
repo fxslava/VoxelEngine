@@ -132,6 +132,17 @@ void placeVolume(Chunk chunk,uint index,uint lane) {
         InterlockedAdd(stats[36],1);
         InterlockedXor(stats[37],h);
         InterlockedAdd(stats[38],a);
+        if(all(abs(plant.pos-float3(-113.5,36.7,18))<2.5)) {
+            InterlockedAdd(stats[40],1);
+            if(signedUp(surfaceNormal(plant))>0) InterlockedAdd(stats[41],1);
+            if(signedUp(surfaceNormal(plant))<0) InterlockedAdd(stats[42],1);
+        }
+        uint meshHash=h;
+        [loop] for(uint m=0;m<meshRules;++m) {
+            float d=ruleDensity(ruleBytes*(vegetationEdit.padding+m),plant.pos,surfaceNormal(plant),1);
+            meshHash=distributionMix(meshHash^asuint(d));
+        }
+        InterlockedAdd(stats[43],meshHash);
     }
 #else
     // Unordered reduction over the same world box before admission, independent

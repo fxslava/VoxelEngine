@@ -24,6 +24,37 @@ size_t find(const Chunks& rows,Key k) {
     for(size_t i=0;i<rows.size();++i) if(rows[i].identity && key(rows[i])==k) return i;
     return rows.size();
 }
+void streamingHold() {
+    for(unsigned lod=0;lod<3;++lod) {
+        GrassVolume volume;
+        GrassPools pools;
+        Source source;
+        std::vector<uint32_t> votes(64);
+        auto run=[&](unsigned f) {
+            auto c=volume.plan(16,{-6,-6,-6},.25f,60,16,source,votes.data(),1);
+            pools.plan(c,votes.data(),f);
+            return c;
+        };
+        auto initial=run(1);
+        const auto i=find(initial,{0,0,0});
+        CHECK(i<16);
+        votes[4*i]=initial[i].identity;
+        votes[4*i+1+lod]=4;
+        auto warm=run(2);
+        CHECK(warm[i].slot[lod]!=~0u);
+        source.pages[0].slot=~0u;
+        ++source.pages[0].revision;
+        volume.revise(source,{-6,-6,-6},{-6,-6,-6});
+        auto held=run(3);
+        CHECK(!held[i].identity && held[i].slot[lod]==~0u && volume.stats().deferred==1);
+        source.pages[0].slot=3;
+        auto back=run(4);
+        CHECK(back[i].identity && back[i].identity!=initial[i].identity);
+        CHECK(back[i].slot[lod]==warm[i].slot[lod] && (back[i].dirty&(2u<<lod)));
+        CHECK(pools.stats()[lod].generated==1 && !pools.stats()[lod].requested);
+        for(size_t j=0;j<16;++j) if(i!=j) CHECK(back[j].identity==initial[j].identity);
+    }
+}
 void localized() {
     GrassVolume volume;
     GrassPools pools;
@@ -228,6 +259,7 @@ void timings() {
 }
 }
 int main() {
+    streamingHold();
     localized();
     residency();
     pressure();

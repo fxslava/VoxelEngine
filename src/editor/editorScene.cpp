@@ -7,6 +7,7 @@
 #include "editor/materialRecipe.h"
 #include "material/proceduralAssetIO.h"
 #include "material/terrainColor.h"
+#include "material/vegetation.h"
 #include "editor/sceneEdits.h"
 
 #include "compute/svo/csgTree.h"
@@ -1109,6 +1110,37 @@ namespace editor {
                 if(!authored && world.ctx().contains<material::MountainSample>() && reader && color) {
                     namespace pm=isolith::materials;
                     stack.distributions.push_back({pm::newId(),"Grass",0,0,0,1,true,false,pm::grassUri});
+                    // Only explicitly requested demonstrations create fields.
+                    // An authored scene always retains its original assignments.
+                    const auto& samples=isolith::vegetation::sampleUris;
+                    if(!samples.empty()) {
+                        namespace vf=core::fields;
+                        vf::Desc mask;
+                        mask.name="Meadow / density";
+                        mask.resolution=.25f;
+                        auto density=fields.create(mask);
+                        vf::Desc paint;
+                        paint.name="Meadow / tint";
+                        paint.role=vf::Role::Color;
+                        paint.format=vf::Format::RGBA8;
+                        auto pigment=fields.create(paint);
+                        if(!density || !pigment) throw std::runtime_error(fields.error());
+                        pm::Assignment stroke{pm::newId(),"Paint wildflowers",0,density,0,.45f,true,false,samples.front()};
+                        stroke.vegetationColor=pigment;
+                        stack.distributions.insert(stack.distributions.begin(),stroke);
+                        for(auto& uri:samples) {
+                            auto name=uri.substr(7);
+                            float amount=name=="Shrub"?.009f:name=="Rock"?.015f:name=="Fern"?.022f:
+                                name=="TallGrass"?.04f:name=="ShortGrass"?.11f:.035f;
+                            pm::Assignment layer{pm::newId(),name,0,0,0,amount,true,false,uri};
+                            layer.scaleMin=.82f;
+                            layer.scaleMax=1.18f;
+                            layer.slopeMax=60;
+                            layer.vegetationColor=pigment;
+                            stack.distributions.push_back(layer);
+                        }
+                        markDirty();
+                    }
                     stack.colors.push_back({pm::newId(),"Surface color",0,0,0,1,false});
                     auto& row=stack.colors.back();
                     row.blend=pm::Blend::LowFrequency;

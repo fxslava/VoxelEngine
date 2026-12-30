@@ -20,6 +20,7 @@ namespace editor {
         Material,
         Texture,
         Heightmap,
+        Distribution,
         Other
     };
 
@@ -85,7 +86,7 @@ namespace editor {
 
         float tileSize = 78.0f;
         int filter = 0;
-        uint64_t documentRevision = 0;
+        uint64_t documentRevision = 0, distributionRevision = 0;
         std::vector<std::string> imports;
         std::string geologyRequest;
 

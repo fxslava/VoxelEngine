@@ -228,3 +228,57 @@ void publish(Document d) {
 }
 }
 
+namespace editor::flora {
+namespace {
+void atlasPng(const Model& m,const fs::path& out) {
+    auto pixels=m.albedo;
+    for(auto& c:pixels) {
+        auto srgb=[](uint32_t x){return std::pow((x&255)/255.f,1/2.2f);};
+        c=pack({srgb(c),srgb(c>>8),srgb(c>>16)},c>>24);
+    }
+    check(stbi_write_png(out.string().c_str(),m.width,m.height,4,pixels.data(),4*m.width)!=0,"Preview write failed.");
+}
+}
+void initialize() {
+    sampleUris.clear();
+    if(fs::is_directory(directory())) {
+        for(auto& file:fs::directory_iterator(directory())) {
+            if(file.path().extension()!=".isodist") continue;
+            try { install(load(file.path())); }
+            catch(const std::exception& e) {LOG_WARN("[Distribution] {} {}",file.path().string(),e.what());}
+        }
+    }
+    // Explicit qualification import. Publish once to a fresh library. Later
+    // interactive runs load those exact documents, including their baked data.
+    std::vector<std::string> names={"Wildflower","ShortGrass","TallGrass","Broadleaf","FloweringGrass",
+                                    "Fern","Shrub","DryGrass","Rock"};
+    if(auto source=std::getenv("ISOLITH_IMPORT_MEADOW")) {
+        uint32_t i=0;
+        for(auto& name:names) {
+            Document d;
+            auto& a=d.asset;
+            a.uri="dist://"+name;
+            a.name=name;
+            a.seed=4049+1021*i++;
+            a.align=name=="Rock"?.9f:.35f;
+            a.inheritance=.35f;
+            for(int lod=0;lod<3;lod++) assign(d,lod,fs::u8path(source)/name/("lod"+std::to_string(lod)+".obj"));
+            a.mode=name=="ShortGrass"?1:name=="DryGrass"?2:3;
+            a.views=a.mode==3?8:1;
+            a.billboard=rasterize(transform(d).lod[0],d.resolution,a.views,0,a.cutoff,a.mode==2);
+            check(std::any_of(a.billboard.albedo.begin(),a.billboard.albedo.end(),[](auto p){return p>>24;}),"Empty bake.");
+            publish(d);
+            atlasPng(a.billboard,directory()/(name+"-atlas.png"));
+            LOG_INFO("[Distribution] Baked {} views={} vertices={}/{}/{}",name,a.views,
+                a.lod[0].vertices.size(),a.lod[1].vertices.size(),a.lod[2].vertices.size());
+        }
+    }
+    if(std::getenv("ISOLITH_MEADOW")) {
+        for(auto& name:names) {
+            auto uri="dist://"+name;
+            if(!runtime.count(uri)) throw std::runtime_error("Missing meadow sample "+uri);
+            sampleUris.push_back(uri);
+        }
+    }
+}
+}

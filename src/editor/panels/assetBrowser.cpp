@@ -8,6 +8,7 @@
 #include "scene/sceneComponents.h"
 #ifdef VOXEL_DX12_ONLY
 #include "material/proceduralAssets.h"
+#include "editor/vegetationAsset.h"
 #endif
 #include <cmath>
 #include <tuple>
@@ -45,6 +46,7 @@ namespace {
 
     const char* kindLabel(editor::AssetKind kind) {
         switch (kind) {
+        case editor::AssetKind::Distribution: return "DIST";
         case editor::AssetKind::Geology:   return "GEO";
         case editor::AssetKind::Technical: return "CSG";
         case editor::AssetKind::Mesh:      return "MESH";
@@ -58,6 +60,7 @@ namespace {
 
     ImU32 kindColor(editor::AssetKind kind) {
         switch (kind) {
+        case editor::AssetKind::Distribution: return IM_COL32(45,126,83,255);
         case editor::AssetKind::Geology:   return IM_COL32(122,99,81,255);
         case editor::AssetKind::Technical: return IM_COL32(50,119,124,255);
         case editor::AssetKind::Mesh:      return IM_COL32( 62, 116, 168, 255);
@@ -112,6 +115,9 @@ namespace editor {
         materials = materialLibrary;
         thumbnails = thumbnailCache;
         root = std::move(contentRoot);
+#ifdef VOXEL_DX12_ONLY
+        flora::initialize();
+#endif
         rescan();
     }
 
@@ -121,7 +127,7 @@ namespace editor {
         scanError.clear();
         scanned = true;
 
-        documentRevision = 0;
+        documentRevision = distributionRevision = 0;
         auto paths = core::AssetManager::catalogueFiles(root);
         paths.insert(paths.end(), imports.begin(), imports.end());
         for (const auto& path : paths) {
@@ -205,6 +211,19 @@ namespace editor {
     void AssetBrowser::refreshDocument() {
 #ifdef VOXEL_DX12_ONLY
         namespace mat = isolith::materials;
+        if (distributionRevision != isolith::vegetation::revision()) {
+            distributionRevision=isolith::vegetation::revision();
+            catalogue.erase(std::remove_if(catalogue.begin(),catalogue.end(),
+                [](const AssetEntry& e){return e.kind==AssetKind::Distribution;}),catalogue.end());
+            for(auto& [uri,d]:flora::library()) {
+                AssetEntry entry;
+                entry.uri=uri;
+                entry.kind=AssetKind::Distribution;
+                entry.displayName=d.asset.name;
+                entry.relativePath=uri;
+                catalogue.push_back(std::move(entry));
+            }
+        }
         if (documentRevision == mat::revision()) return;
         documentRevision = mat::revision();
         catalogue.erase(std::remove_if(catalogue.begin(),catalogue.end(),
@@ -234,6 +253,11 @@ namespace editor {
         if (!assets || entry.embedded) return;
 
         switch (entry.kind) {
+        case AssetKind::Distribution:
+#ifdef VOXEL_DX12_ONLY
+            flora::inspect(entry.uri);
+#endif
+            break;
         case AssetKind::Geology:
             geologyRequest = entry.uri;
             break;
@@ -274,6 +298,9 @@ namespace editor {
 
     void AssetBrowser::draw(bool* open) {
         refreshDocument();
+#ifdef VOXEL_DX12_ONLY
+        flora::drawInspector();
+#endif
         if (!ImGui::Begin(title, open)) {
             ImGui::End();
             return;
@@ -324,7 +351,7 @@ namespace editor {
 
     void AssetBrowser::drawToolbar() {
         static const char* types[] = {"All assets", "Geological materials", "Technical Assets",
-                                      "Meshes", "Materials", "Textures", "Heightmaps"};
+                                      "Meshes", "Materials", "Textures", "Heightmaps", "Distribution Assets"};
         ImGui::SetNextItemWidth(168);
         ImGui::Combo("##type",&filter,types,IM_ARRAYSIZE(types));
         ImGui::SameLine();
@@ -359,10 +386,19 @@ namespace editor {
         }
         ImGui::SameLine();
         if (ImGui::Button("Rescan")) rescan();
+#ifdef VOXEL_DX12_ONLY
+        if(auto* item=find(selectedUri); item && (item->embedded || item->kind==AssetKind::Distribution)) {
+            ImGui::SameLine();
+            if(item->embedded) {
+                if(ImGui::Button("Convert to Distribution")) flora::inspect(*item->embedded);
+            } else if(ImGui::Button("Inspect Distribution")) flora::inspect(item->uri);
+        }
+#endif
         ImGui::SameLine();
         if (ImGui::Button("New...")) ImGui::OpenPopup("Asset types");
         if (ImGui::BeginPopup("Asset types")) {
 #ifdef VOXEL_DX12_ONLY
+            if (ImGui::MenuItem("Distribution Asset from mesh...")) flora::open();
             if (ImGui::MenuItem("Geological material")) geologyRequest="new";
 #endif
             if (ImGui::MenuItem("Surface material")) createMaterial();
@@ -390,6 +426,7 @@ namespace editor {
         case AssetKind::Material:
             return thumbnails->request(entry.uri, ThumbnailKind::Material, hovered);
         case AssetKind::Geology:
+        case AssetKind::Distribution:
         case AssetKind::Technical:
         case AssetKind::Heightmap:
         case AssetKind::Other:
@@ -405,6 +442,12 @@ namespace editor {
         const auto c=p(.5f,.44f);
         const float r=size*.26f;
 #ifdef VOXEL_DX12_ONLY
+        if(entry.kind==AssetKind::Distribution) {
+            draw->AddLine(p(.38f,.76f),p(.62f,.25f),white,size*.04f);
+            draw->AddTriangleFilled(p(.47f,.6f),p(.14f,.31f),p(.4f,.35f),white);
+            draw->AddTriangleFilled(p(.47f,.59f),p(.75f,.52f),p(.87f,.27f),white);
+            return;
+        }
         if(entry.geologyId) {
             if(auto* a=isolith::materials::find(isolith::materials::current(),entry.geologyId)) {
                 draw->AddRectFilled(origin,p(1,1),IM_COL32(38,42,49,255),4);
@@ -482,7 +525,7 @@ namespace editor {
                 }
             }
 
-            const bool draggable = entry.kind == AssetKind::Mesh
+            const bool draggable = entry.kind == AssetKind::Distribution || entry.kind == AssetKind::Mesh
                                 || entry.kind == AssetKind::Geology
                                 || entry.kind == AssetKind::Technical
                                 || entry.kind == AssetKind::Material
@@ -494,6 +537,7 @@ namespace editor {
                                           entry.uri.size() + 1);
                 ImGui::Text("%s", entry.displayName.c_str());
                 ImGui::TextDisabled("%s", entry.kind == AssetKind::Geology ? "Drop on an existing terrain layer or its material" :
+                    entry.kind == AssetKind::Distribution ? "Drop on a Distribution layer" :
                     entry.kind == AssetKind::Mesh || entry.kind == AssetKind::Technical ?
                     "Drop on the viewport, Placer or a distribution layer" : "Drop onto an entity material");
                 ImGui::EndDragDropSource();
@@ -537,7 +581,7 @@ namespace editor {
                                   IM_COL32(255, 255, 255, 210), kindText);
             }
 
-            const StateBadge badge = entry.embedded || entry.geologyId || entry.kind==AssetKind::Technical ?
+            const StateBadge badge = entry.embedded || entry.geologyId || entry.kind==AssetKind::Distribution || entry.kind==AssetKind::Technical ?
                 StateBadge{"Ready",{.42f,.76f,.45f,1.f}} : stateBadge(assets, entry.uri);
             drawList->AddCircleFilled(ImVec2(iconMax.x - 9.0f, iconMin.y + 9.0f), 4.0f,
                                       ImGui::GetColorU32(badge.color));
@@ -567,7 +611,9 @@ namespace editor {
                         mesh.maximum.y-mesh.minimum.y,mesh.maximum.z-mesh.minimum.z);
                 } else ImGui::TextDisabled("%s  |  %s", kindLabel(entry.kind), sizeText);
                 ImGui::TextColored(badge.color, "%s", badge.text);
-                if (entry.kind == AssetKind::Geology) {
+                if (entry.kind == AssetKind::Distribution) {
+                    ImGui::TextDisabled("Double-click to inspect and bake, or drag onto a Distribution layer.");
+                } else if (entry.kind == AssetKind::Geology) {
                     ImGui::TextDisabled("Double-click to edit, or drag onto a terrain layer.");
                 } else if (entry.kind == AssetKind::Mesh || entry.kind == AssetKind::Technical) {
                     ImGui::Separator();

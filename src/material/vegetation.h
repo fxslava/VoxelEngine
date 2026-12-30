@@ -36,5 +36,7 @@ struct Asset {
 // URI is dist://<id>. Missing mesh LODs are empty, use preceding nonempty LOD.
 std::shared_ptr<const Asset> resolve(const std::string& uri);
 uint64_t revision();
+// IDs installed by the optional Mountain sample loader before scene startup.
+inline std::vector<std::string> sampleUris;
 }
 

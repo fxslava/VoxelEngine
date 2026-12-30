@@ -148,10 +148,9 @@ float3 bladeRoot(Instance patchData,float2 xz) {
 // Every jittered root lies inside its chunk's XZ rectangle. Only skip
 // retained chunks. Newly seeded chunks still initialize every instance.
 bool grassOutsideRange(Chunk chunk) {
-    if(voxelMode) return !chunk.identity;
     float edge=16.f*spacing;
     float2 delta=max(abs(eye.xz-(float2(chunk.key)+.5f)*edge)-.5f*edge,0);
-    return !(chunk.dirty&1u) && dot(delta,delta)>(rangeM+.01f)*(rangeM+.01f);
+    return voxelMode ? !chunk.identity : (!(chunk.dirty&1u) && dot(delta,delta)>(rangeM+.01f)*(rangeM+.01f));
 }
 
 // Counters 0..7: resident chunks, regenerated chunks, generated candidates,

@@ -2,6 +2,7 @@
 #include "editor/sculptPalette.h"
 #include "editor/brushController.h"
 #include "editor/workspace.h"
+#include "editor/sculptPath.h"
 #include "editor/placement.h"
 #include "editor/input/cameraPreference.h"
 #include "editor/input/graphicsPreference.h"
@@ -48,6 +49,47 @@ protected:
         palette.handleCommands(keys);
     }
 };
+
+TEST_F(Shortcuts, BrushAdjustmentsKeepWorldPositionAcrossDelayedSamples) {
+    BrushManager manager;
+    manager.select(BrushManager::Family::Sculpt);
+    manager.preview.visible=true;
+    manager.preview.ray=compute::svo::TerrainRay::Hit;
+    manager.preview.hit.point={3.f,4.f,5.f};
+    press(ImGuiKey_F);
+    float radius=2.f;
+    manager.adjust(keys,{&radius,.1f,20.f,"Radius"," m"},{9,12});
+    compute::svo::TerrainHit late{};
+    late.point={7.f,8.f,9.f};
+    manager.adjustment.move(96);
+    EXPECT_FLOAT_EQ(radius,4);
+    EXPECT_FLOAT_EQ(manager.handleCenter(late).point.x,3);
+    manager.adjustment.finish(false);
+    EXPECT_FLOAT_EQ(radius,2);
+    EXPECT_FLOAT_EQ(manager.handleCenter(late).point.x,7);
+}
+
+TEST_F(Shortcuts, ProjectedStrokeSubdivisionRefusesClippedAndMissingSegments) {
+    using namespace compute::svo;
+    sculpt::Ray a{},b{};
+    a.direction=b.direction={0,0,1};
+    b.origin={4,0,0};
+    TerrainHit start{},end{};
+    end.point=b.origin;
+    const char* gap=nullptr;
+    auto trace=[](const sculpt::Ray& r,TerrainHit& h){ h.point=r.origin; return true; };
+    int count=0;
+    auto emit=[&](const sculpt::Ray&,const TerrainHit&){++count;return true;};
+    EXPECT_TRUE(sculpt::resample(a,start,b,end,1,gap,trace,emit));
+    EXPECT_EQ(count,4);
+    auto miss=[](const sculpt::Ray&,TerrainHit&){return false;};
+    EXPECT_FALSE(sculpt::resample(a,start,b,end,1,gap,miss,emit));
+    b.inspection.box.enabled=b.inspection.box.inverted=true;
+    b.inspection.box.bounds={{1,-1,-1},{2,1,1}};
+    EXPECT_FALSE(sculpt::resample(a,start,b,end,1,gap,trace,emit));
+    EXPECT_STREQ(gap,"clipped");
+    EXPECT_EQ(count,4);
+}
 
 TEST_F(Shortcuts, PrimarySelectionLinksWithoutReassigningSharedMasks) {
     struct Row { uint64_t id,field,mask; unsigned channel; bool locked=false; };

@@ -339,7 +339,7 @@ namespace {
                 auto v=right*std::cos(angle)+up*std::sin(angle);
                 draw->PathLineTo(project(p+v*radius*(brush.square?1.414214f:1.f)));
             }
-            draw->PathStroke(IM_COL32(92,225,249,230),ImDrawFlags_Closed,1.6f);
+            draw->PathStroke(IM_COL32(255,159,74,240),ImDrawFlags_Closed,1.9f);
         }
         draw->AddLine(project(p),project(p+n*brush.radius*.4f),IM_COL32(255,215,100,255),2);
         draw->PopClipRect();
@@ -385,6 +385,24 @@ namespace {
         draw->AddText({left+line,top+2.5f*line},IM_COL32(197,205,216,255),help.c_str());
         draw->PopClipRect();
     }
+}
+
+bool BrushManager::aim(const EditorCamera& camera,const ViewportPanel& viewport,Point& eye,Point& direction) const {
+    const auto& io=ImGui::GetIO();
+    const auto& v=viewport.state();
+    if(!v.isVisible() || (!v.hovered && !adjustment.active()) || v.gizmoActive ||
+       io.WantTextInput || io.MouseDown[1] || io.MouseDown[2]) return false;
+    const auto o=viewport.imageOrigin(),s=viewport.imageExtent();
+    const auto point=adjustment.active()?anchor:io.MousePos;
+    DirectX::XMFLOAT3 start{},dir{};
+    if(!camera.screenPointToRay((point.x-o.x)*2/s.x-1,1-(point.y-o.y)*2/s.y,start,dir)) return false;
+    const auto ray=DirectX::XMLoadFloat3(&dir);
+    if(!(DirectX::XMVectorGetX(DirectX::XMVector3LengthSq(ray))>0)) return false;
+    DirectX::XMStoreFloat3(&dir,DirectX::XMVector3Normalize(ray));
+    start=camera.getPosition();
+    eye={start.x,start.y,start.z};
+    direction={dir.x,dir.y,dir.z};
+    return true;
 }
 
 struct TerrainPanel::Impl : BrushController {
@@ -803,10 +821,12 @@ struct TerrainPanel::Impl : BrushController {
         const bool voxel=palette.voxel;
         const float spacing=palette.spacing;
         if((over && !drag) || recording) {
-            DirectX::XMFLOAT3 eye{},dir{};
-            const auto point=adjustment.active() ? anchor : io.MousePos;
-            const bool aiming=over && !io.MouseDown[1] && !io.MouseDown[2] &&
-                camera.screenPointToRay((point.x-o.x)*2/s.x-1,1-(point.y-o.y)*2/s.y,eye,dir);
+            if(adjustment.active() && worldAnchor) {
+                drawHandles(*worldAnchor,camera,viewport);
+                return;
+            }
+            TerrainPoint eye{},dir{};
+            const bool aiming=aim(camera,viewport,eye,dir);
             if(!aiming && !recording) return;
             Ray r{{eye.x,eye.y,eye.z},{dir.x,dir.y,dir.z},camera.getFarPlane(),
                   gesture.inverse,gesture.smooth,inputUs,frame,io.DeltaTime};
@@ -866,7 +886,7 @@ struct TerrainPanel::Impl : BrushController {
                 }
             }
             if(resolved && preview.ray==TerrainRay::Hit)
-                footprint(preview.hit,brush,voxel,camera,viewport);
+                drawHandles(handleCenter(preview.hit),camera,viewport);
             if(!task.valid() && !drag && (!resolved || moved || preview.ray==TerrainRay::Pending)) {
                 last=r;
                 const bool normal=brush.tool!=Tool::ClayBuild || brush.projection.oriented();
@@ -886,6 +906,20 @@ struct TerrainPanel::Impl : BrushController {
                 return worker->run(current,path,vol,underlying);
             });
         }
+    }
+
+    void drawHandles(const TerrainHit& hit,const EditorCamera& camera,const ViewportPanel& viewport) {
+        // The inactive family reuses the visible hit. It gets an outline but
+        // never a second sampler, stroke transaction or history entry.
+        if(sculptEnabled()) footprint(hit,palette.brush,palette.voxel,camera,viewport);
+#ifdef VOXEL_DX12_ONLY
+        if(paintEnabled()) {
+            TerrainDab shape;
+            shape.radius=paint.brush.radius;
+            shape.hardness=paint.brush.op==core::fields::Op::Fill?1.f:1-paint.brush.falloff;
+            footprint(hit,shape,true,camera,viewport,fields.spherePreview(),true);
+        }
+#endif
     }
 
     void settings(EditorScene& scene,ViewportPanel& viewport,const Factory& factory,EditorShortcuts& keys,
@@ -1019,11 +1053,12 @@ struct TerrainPanel::Impl : BrushController {
         if(viewport.isFieldMode()) {
             TerrainHit hit{};
             TerrainDab shape;
-            const bool visible=fields.preview(hit,shape);
+            const bool visible=fields.preview(hit,shape) || (adjustment.active() && worldAnchor);
             preview.visible=visible;
+            preview.ray=visible?TerrainRay::Hit:TerrainRay::Miss;
             if(visible) {
-                preview.hit=hit;
-                footprint(hit,shape,true,camera,viewport,fields.spherePreview(),true);
+                preview.hit=handleCenter(hit);
+                drawHandles(preview.hit,camera,viewport);
             }
             if(adjustment.active()) {
                 shape.radius=paint.brush.radius;

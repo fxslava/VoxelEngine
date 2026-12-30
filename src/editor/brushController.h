@@ -1,14 +1,17 @@
 #pragma once
 #include "editor/sculptPalette.h"
 #include "editor/sculptTargets.h"
+#include <optional>
 #ifdef VOXEL_DX12_ONLY
 #include "core/fields.h"
 #endif
 
 namespace editor {
+class EditorCamera;
+class ViewportPanel;
 // One owner per editor. Render panels never own activation or decide which
 // family receives history. Backend transactions can outlive a button release.
-class BrushController {
+class BrushManager {
     using A = EditorAction;
 public:
     enum class Mode { Selection, Transform, Placer=3 };
@@ -28,6 +31,17 @@ public:
     SculptTargets targets;
     BrushAdjustment adjustment;
     ImVec2 anchor{};
+    using Hit=compute::svo::TerrainHit;
+    using Point=compute::svo::TerrainPoint;
+    // Keep the resolved hit, not just its screen projection. Late async
+    // picks, changing dock extents and camera updates cannot move it.
+    std::optional<Hit> worldAnchor;
+    const Hit& handleCenter(const Hit& current) {
+        if(!adjustment.active()) return current;
+        if(!worldAnchor) worldAnchor=current;
+        return *worldAnchor;
+    }
+    bool aim(const EditorCamera&,const ViewportPanel&,Point& eye,Point& direction) const;
     double noticeUntil=0;
     bool available=false;
     int history=0;
@@ -132,6 +146,8 @@ public:
     void adjust(EditorShortcuts& keys,BrushAdjustment::Parameter param,ImVec2 origin) {
         if(!keys.modalActive()) { adjustment.finish(false); return; }
         if(!adjustment.active()) {
+            worldAnchor=preview.visible && preview.ray==compute::svo::TerrainRay::Hit ?
+                std::optional<Hit>(preview.hit):std::nullopt;
             adjustment.begin(param);
             anchor=origin;
         }
@@ -148,4 +164,5 @@ private:
     uint64_t epoch=0;
     Target captured{};
 };
+using BrushController=BrushManager;
 }

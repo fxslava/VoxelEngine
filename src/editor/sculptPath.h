@@ -26,6 +26,24 @@ namespace editor::sculpt {
 
     // Subdivide actual viewport rays. A segment that crosses empty space or a
     // discontinuity must never stamp the straight chord between its endpoints.
+    template<class Trace,class Visit>
+    bool resample(const Ray& a,const TerrainHit& from,const Ray& b,const TerrainHit& to,
+                  float step,const char*& gap,Trace& trace,Visit& visit,int depth=0) {
+        if(b.inspection.crossesHole(from.point,to.point)) { gap="clipped"; return false; }
+        if(distance(from.point,to.point)<=step) return visit(b,to);
+        if(depth>=14) { gap="discontinuity"; return false; }
+        Ray m=b;
+        m.direction=mid(a.direction,b.direction);
+        m.origin=mid(a.origin,b.origin);
+        const auto norm=distance(m.direction,{});
+        if(norm<=1.e-6f) { gap="direction"; return false; }
+        m.direction={m.direction.x/norm,m.direction.y/norm,m.direction.z/norm};
+        TerrainHit p;
+        return trace(m,p) &&
+            resample(a,from,m,p,step,gap,trace,visit,depth+1) &&
+            resample(m,p,b,to,step,gap,trace,visit,depth+1);
+    }
+
     struct Path {
         VoxelEditGrid grid;
         const TerrainSampler& sample;
@@ -65,21 +83,10 @@ namespace editor::sculpt {
             stroke.dabs.push_back(next);
             return true;
         }
-        bool segment(Ray a,TerrainHit from,Ray b,TerrainHit to,int depth=0) {
-            const float length=distance(from.point,to.point);
-            if(b.inspection.crossesHole(from.point,to.point)) { gap="clipped"; return false; }
-            if (length>step) {
-                if (depth>=14) { gap="discontinuity"; return false; }
-                Ray m=b;
-                m.direction=mid(a.direction,b.direction);
-                m.origin=mid(a.origin,b.origin);
-                const auto norm=distance(m.direction,{});
-                if (norm<=1.e-6f) { gap="direction"; return false; }
-                m.direction={m.direction.x/norm,m.direction.y/norm,m.direction.z/norm};
-                TerrainHit p;
-                return trace(m,p) && segment(a,from,m,p,depth+1) && segment(m,p,b,to,depth+1);
-            }
-            return dab(b,to);
+        bool segment(const Ray& a,const TerrainHit& from,const Ray& b,const TerrainHit& to) {
+            auto sampleAt=[&](const Ray& r,TerrainHit& h){return trace(r,h);};
+            auto emit=[&](const Ray& r,const TerrainHit& h){return dab(r,h);};
+            return resample(a,from,b,to,step,gap,sampleAt,emit);
         }
         bool extend(const Ray& r,TerrainHit& tip,bool voxel) {
             stroke.dabs.clear();

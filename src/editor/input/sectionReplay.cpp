@@ -29,7 +29,7 @@ void SectionReplay::start() {
     brushRoute=std::getenv("ISOLITH_BRUSH_INPUT")!=nullptr;
     placerRoute=std::getenv("ISOLITH_PLACER_INPUT")!=nullptr;
     if(placerRoute || brushRoute || materialRoute) {
-        trace<<"frame,sculpt,paint,hover,field,stroke,revision,operation,radius,strength,hardness,adjusting,phase,mode,operationId,section,box,view,x,y,z,yaw,focused\n";
+        trace<<"frame,sculpt,paint,hover,field,stroke,revision,operation,radius,strength,hardness,adjusting,phase,mode,operationId,section,box,view,x,y,z,yaw,focused,sculpt_enabled,paint_enabled,paint_target,anchor_valid,anchor_x,anchor_y,anchor_z\n";
         return;
     }
     if(workspaceRoute && fieldReplay().enabled) {
@@ -214,7 +214,10 @@ void SectionReplay::sample(uint64_t n,const ViewportPanel& viewport,const Editor
              <<','<<int(b.op)<<','<<b.radius<<','<<b.strength<<','<<1-b.falloff
              <<','<<c.adjustment.active()<<','<<int(c.lifecycle())<<','<<int(c.mode())<<','<<c.operation()
              <<','<<view.section<<','<<view.box.enabled<<','<<int(viewport.renderMode())<<','
-             <<eye.x<<','<<eye.y<<','<<eye.z<<','<<camera.getYaw()<<','<<state.focused<<'\n';
+             <<eye.x<<','<<eye.y<<','<<eye.z<<','<<camera.getYaw()<<','<<state.focused
+             <<','<<c.sculptEnabled()<<','<<c.paintEnabled()<<','<<c.paint.target
+             <<','<<(c.adjustment.active() && c.worldAnchor)<<','<<(c.worldAnchor?c.worldAnchor->point.x:0)
+             <<','<<(c.worldAnchor?c.worldAnchor->point.y:0)<<','<<(c.worldAnchor?c.worldAnchor->point.z:0)<<'\n';
         return;
     }
     if(workspaceRoute && fieldReplay().enabled) {

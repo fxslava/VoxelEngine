@@ -52,6 +52,19 @@ public:
         if(active() && !confirm) *field.value = original;
         field = {};
     }
+    template<class ParameterFor>
+    static void steps(EditorShortcuts& keys,ParameterFor parameterFor) {
+        auto amount=[&](Action action) { return keys.consume(action)?keys.value(action):0.f; };
+        auto apply=[&](Action action,float delta) {
+            if(!delta) return;
+            BrushAdjustment edit;
+            edit.begin(parameterFor(action));
+            edit.move(12.f*delta);
+            edit.finish(true);
+        };
+        apply(Action::AdjustRadius,amount(Action::IncreaseRadius)-amount(Action::DecreaseRadius)+amount(Action::WheelRadius));
+        apply(Action::AdjustStrength,amount(Action::IncreaseStrength)-amount(Action::DecreaseStrength)+amount(Action::WheelStrength));
+    }
     static void step(Action action, Dab& dab, bool voxel, float amount) {
         BrushAdjustment edit;
         edit.begin(action, dab, voxel);

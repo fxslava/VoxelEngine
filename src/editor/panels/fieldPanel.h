@@ -26,7 +26,7 @@ public:
     void drawDetails(EditorScene&,ViewportPanel&,bool blocked);
     void drawBrushes(EditorScene&,ViewportPanel&,const EditorCamera&,bool blocked);
     bool busy() const;
-    bool spherePreview() const { return sphere && brush.mode!=core::fields::Mode::Surface && !placing; }
+    bool spherePreview() const { return sphere; }
     bool preview(compute::svo::TerrainHit&, compute::svo::TerrainDab&) const;
 private:
     using Point = core::fields::Point;
@@ -39,7 +39,13 @@ private:
         core::fields::Op op;
         float radius;
     };
-    struct Pick { compute::svo::TerrainRay state; Hit hit; InspectionPick inspection; };
+    struct Pick {
+        compute::svo::TerrainRay state;
+        Hit hit;
+        InspectionPick inspection;
+        std::vector<Hit> path;
+        bool gap=false;
+    };
     void controls(EditorScene&,ViewportPanel&,const EditorCamera&);
     void sectionControls(const Desc&,const EditorCamera&);
     void properties(EditorScene&, ViewportPanel&, const Desc&);
@@ -51,10 +57,9 @@ private:
     void syncSelection(EditorScene&,ViewportPanel&);
     core::fields::Id targetLayer=0;
     unsigned targetChannel=0;
-    void demo(EditorScene&, Point);
     void history(EditorScene&,bool redo);
     void failed(const char* fallback);
-    bool initialized=false, placing=false, creating=false;
+    bool initialized=false, creating=false;
     std::weak_ptr<compute::svo::VoxelDataProvider> document;
     BrushController& owner;
     int& preset=owner.paint.preset;
@@ -65,7 +70,7 @@ private:
     bool confirmLoss=false, sphere=false, explicitAxis=false;
     float depth=6;
     std::optional<Hit> cursor, previous;
-    std::optional<Ray> queued,hover;
+    std::optional<Ray> queued,hover,previousRay;
     std::future<Pick> query;
     bool stamping=false;
     compute::svo::TerrainSampler sampler;

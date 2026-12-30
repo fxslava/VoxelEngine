@@ -1,4 +1,5 @@
 #include "editor/proceduralPanel.h"
+#include "editor/panels/grassControls.h"
 #include "material/contract.h"
 #include "material/terrainColor.h"
 #include "core/geologyFields.h"
@@ -580,7 +581,7 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
     }
 }
 
-void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport) {
+void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport,renderer::GrassSettings& grass) {
     auto* active=activeRow();
     if(!active) {
         ImGui::TextDisabled("Select a terrain layer.");
@@ -649,7 +650,7 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
     auto& maskId=color ? row.mask : row.field;
     auto mask=core::fields::library().get(maskId);
     if(ImGui::BeginCombo("Mask",mask.id?mask.name.c_str():(maskId?"Missing field":"None"))) {
-        if(ImGui::Selectable("None",!maskId)) { maskId=0; row.channel=0; }
+        if(ImGui::Selectable("None",!maskId)) { maskId=0; row.channel=0; row.invert=false; }
         for(const auto& field:core::fields::library().list()) {
             if(isColor(field.role) || (!distribution && field.role==core::fields::Role::Vegetation)) continue;
             ImGui::PushID(core::uuidToString(field.id).c_str());
@@ -674,6 +675,10 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
     ImGui::EndDisabled();
     if((maskId || (!distribution && !color)) && (!count || int(row.channel)>=count)) ImGui::TextDisabled("Select a mask and a valid channel.");
     slider(color?"Opacity":distribution?"Density":"Weight",row.weight,0,color?1.f:16.f);
+    if(distribution && row.uri==mat::grassUri && ImGui::CollapsingHeader("Grass tint")) {
+        ImGui::TextWrapped("Shared by all built-in Grass layers. View in Full lighting.");
+        drawGrassControls(grass);
+    }
     const auto index=size_t(&row-rows.data());
     ImGui::BeginDisabled(index==0);
     if(ImGui::Button("Up") && index) std::swap(rows[index],rows[index-1]);
@@ -850,7 +855,7 @@ void ProceduralPanel::replay(EditorScene& scene,TerrainPanel* terrain,ViewportPa
     ++replayStep;
 }
 
-void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPanel& viewport,AssetBrowser& assets,bool editable) {
+void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPanel& viewport,AssetBrowser& assets,renderer::GrassSettings& grass,bool editable) {
     sync();
     catalogue=&assets;
     catalogue->refreshDocument();
@@ -952,7 +957,7 @@ void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPane
             track();
             ImGui::BeginDisabled(!idle);
             if(w.frameDetails==DetailsKind::Material) details();
-            else layerDetails(terrain,viewport);
+            else layerDetails(terrain,viewport,grass);
             if(!notice.empty() && !open) ImGui::TextWrapped("%s",notice.c_str());
             ImGui::EndDisabled();
         }

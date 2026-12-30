@@ -1,5 +1,6 @@
 #pragma once
 #include "material/proceduralAssets.h"
+#include "core/grassSettings.h"
 #include <imgui.h>
 #include <map>
 
@@ -57,7 +58,7 @@ class ProceduralPanel {
     bool section(unsigned,const char*);
     void browser(ViewportPanel&);
     void assignments(ViewportPanel&);
-    void layerDetails(TerrainPanel*,ViewportPanel&);
+    void layerDetails(TerrainPanel*,ViewportPanel&,renderer::GrassSettings&);
     void parameters();
     void colors();
     void details();
@@ -67,7 +68,7 @@ public:
     void read(const char*);
     void write(ImGuiTextBuffer*) const;
     void menu();
-    void draw(EditorScene&,TerrainPanel*,ViewportPanel&,AssetBrowser&,bool editable);
+    void draw(EditorScene&,TerrainPanel*,ViewportPanel&,AssetBrowser&,renderer::GrassSettings&,bool editable);
     bool ownsHistory() const { return focused; }
     bool canHistory(bool redo) const;
     void history(bool redo,EditorScene&);

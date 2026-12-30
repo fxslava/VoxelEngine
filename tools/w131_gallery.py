@@ -32,7 +32,7 @@ def pair(title, left, right, note, ui=True):
                     break
             if picture.is_file() and (folder/'run.json').is_file():
                 receipt = json.loads((folder/'run.json').read_text())
-                if case.startswith('contact*/'):
+                if case.startswith(('contact*/','caves*/')):
                     report = folder.parent.parent/'physics.json'
                     if not report.is_file() or receipt.get('exitCode') != 0:
                         continue
@@ -73,16 +73,16 @@ pair('Isolation box',('cuts*',390,'Keep inside'),('cuts*',596,'Keep outside'),
      'Compare the geology on the isolated solid and the outward cut. The cameras differ.',False)
 pair('Stamp and rotate',('placer*',45,'Stamp'),('placer*',94,'Pinned frame'),
      'The translucent placement follows a terrain sample. The fixed frame holds contact while the asset rotates.')
-pair('Mesh placement',('mesh*',45,'Preview'),('mesh*',165,'Transform'),
-     'The mapped mesh uses the same surface fit and scene history as the primitive.')
+pair('Mesh placement',('mesh*',94,'Pinned preview'),('mesh*',165,'Transform'),
+     'The first mesh shows the imported material. The second rotates about its pinned normal before it joins the scene.')
 pair('Brush alpha',('local*/held',125,'Brush local'),('world*/held',125,'World tile'),
      'Stationary subtractive Clay Buildup uses the same brush with two coordinate frames.',False)
 
 pair('Moving Clay',('local*/moving',125,'Brush local'),('world*/moving',125,'World tile'),
      'A continuous inverted stroke moves over the same terrain in both views.',False)
 
-pair('Cave roof',('contact*/MountainCaves/stock',184,'MountainCaves'),
-     ('contact*/MountainCaves/reopened',184,'Cold reopen'),
+pair('Cave roof',('caves*/MountainCaves/stock',184,'MountainCaves'),
+     ('caves*/MountainCaves/reopened',184,'Cold reopen'),
      'The capsule travels upward until it meets the ceiling. Small camera differences reflect collision response.',False)
 
 page = """<!doctype html>

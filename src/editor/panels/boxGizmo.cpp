@@ -1,6 +1,7 @@
 #ifdef VOXEL_DX12_ONLY
 #include "editor/panels/boxGizmo.h"
 #include "editor/editorCamera.h"
+#include "editor/modelQuery.h"
 #include "editor/input/sectionReplay.h"
 #include <algorithm>
 #include <cmath>
@@ -36,7 +37,7 @@ void resize(WorldBounds& b,int i,float value) {
 }
 void place(const EditorCamera& camera,bool initial) {
     const auto eye=XMMatrixInverse(nullptr,camera.getViewMatrix());
-    const float distance=std::clamp(camera.getFocusDistance(),2.f,24.f);
+    const float distance=std::clamp(camera.getFocusDistance(),8.f,32.f);
     const auto p=XMVectorMultiplyAdd(eye.r[2],XMVectorReplicate(distance),eye.r[3]);
     const Point focus{XMVectorGetX(p),XMVectorGetY(p),XMVectorGetZ(p)};
     auto& box=overlay().box;
@@ -57,8 +58,32 @@ ImVec2 shift(ImVec2 p,ImVec2 d,float t) { return {p.x+t*d.x,p.y+t*d.y}; }
 void BoxGizmo::toggle(const EditorCamera& camera) {
     reset();
     auto& box=overlay().box;
-    if(!box.enabled && !valid(box.bounds)) place(camera,true);
+    if(!box.enabled && !valid(box.bounds)) {
+        place(camera,true);
+        pendingFocus=true;
+    }
     box.enabled=!box.enabled && valid(box.bounds);
+}
+
+void BoxGizmo::focusTerrain(EditorScene& scene,ModelQuery& query,const EditorCamera& camera) {
+    if(!pendingFocus) return;
+    pendingFocus=false;
+    const auto fallback=overlay().box;
+    if(!fallback.enabled || query.busy() || dragging()) return;
+    query.begin(scene,camera,0,0,[this,fallback,serial=placement](const modeling::Ray& ray) {
+        auto& box=overlay().box;
+        if(ray.result!=compute::svo::TerrainRay::Hit || serial!=placement || dragging() ||
+           !box.enabled || box.inverted!=fallback.inverted || box.bounds.lo!=fallback.bounds.lo ||
+           box.bounds.hi!=fallback.bounds.hi) return;
+        const auto& p=ray.point;
+        const float distance=std::hypot(p.x-ray.origin.x,p.y-ray.origin.y,p.z-ray.origin.z);
+        const float half=std::clamp(.205f*distance,1.5f,48.f);
+        // Keep the first hit slightly above center to include subsurface
+        // geometry without losing the visible surface at a grazing angle.
+        const WorldBounds bounds{{p.x-half,p.y-1.2f*half,p.z-half},
+                                 {p.x+half,p.y+.8f*half,p.z+half}};
+        if(valid(bounds)) box.bounds=bounds;
+    },true,true);
 }
 
 void BoxGizmo::controls(const EditorCamera& camera) {
@@ -98,10 +123,10 @@ void BoxGizmo::controls(const EditorCamera& camera) {
             }
             ImGui::EndTable();
         }
-        if(ImGui::Button("Recenter")) place(camera,false);
+        if(ImGui::Button("Recenter")) { ++placement; place(camera,false); }
         ImGui::SetItemTooltip("Move to camera focus without resizing.");
         ImGui::SameLine();
-        if(ImGui::Button("Reset box")) place(camera,true);
+        if(ImGui::Button("Reset box")) { ++placement; place(camera,true); pendingFocus=true; }
         ImGui::SetItemTooltip("Restore a camera-sized box and keep its interior.");
         ImGui::TextWrapped("Drag a face dot along its axis. Esc cancels the drag.");
     }
@@ -185,6 +210,7 @@ bool BoxGizmo::draw(const DirectX::XMMATRIX& view,const DirectX::XMMATRIX& proje
             if(grips[i].metresPerPixel && r<nearest) { hover=i; nearest=r; }
         }
         if(hover>=0 && ImGui::IsMouseClicked(0)) {
+            ++placement;
             held=hover;
             press=mouse;
             captured=grips[held];

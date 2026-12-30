@@ -341,6 +341,10 @@ namespace editor {
                                          : core::GeometryTraceStatus{});
 
         if (scene) sceneHierarchy.modelQuery.poll(*scene,currentMode == EditorMode::Edit);
+#ifdef VOXEL_DX12_ONLY
+        if(scene && camera && currentMode==EditorMode::Edit)
+            viewportPanel.boxGizmo.focusTerrain(*scene,sceneHierarchy.modelQuery,*camera);
+#endif
         viewportPanel.draw(sceneTexture, view, projection);
 
         routeTraceRequests();

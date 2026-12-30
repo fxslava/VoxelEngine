@@ -129,6 +129,33 @@ TEST_F(Editing, MinimumInteractiveRadiusReachesAllEightCellsAtPageCorner) {
     EXPECT_TRUE(tool.undo());
     EXPECT_TRUE(db.directory(id).empty());
 }
+TEST_F(Editing, ColorLayerCreationUndoPreservesDataAndStrokeRedoIdentity) {
+    d.role=Role::Color;
+    d.format=Format::RGBA8;
+    const auto id=create("Paint color");
+    Library::EmptyField token;
+    brush.value={.8f,.3f,.1f,.75f};
+    stamp(id);
+    EXPECT_FALSE(db.detachEmpty(id,token));
+    ASSERT_TRUE(tool.undo());
+    ASSERT_TRUE(db.detachEmpty(id,token));
+    EXPECT_FALSE(db.get(id).id);
+    Library unrelated;
+    EXPECT_FALSE(unrelated.restoreEmpty(token));
+    const auto collision=create("Paint color");
+    EXPECT_FALSE(db.restoreEmpty(token));
+    ASSERT_TRUE(db.remove(collision));
+    ASSERT_TRUE(db.restoreEmpty(token));
+    EXPECT_FALSE(db.restoreEmpty(token));
+    EXPECT_EQ(db.get(id).name,"Paint color");
+    ASSERT_TRUE(tool.redo());
+    EXPECT_FLOAT_EQ(db.sample(id,p)[3],.75f);
+    brush.op=Op::Erase;
+    stamp(id);
+    EXPECT_EQ(db.sample(id,p),Value{});
+    ASSERT_TRUE(tool.undo());
+    EXPECT_FLOAT_EQ(db.sample(id,p)[3],.75f);
+}
 TEST_F(Editing, SoftColorDoesNotDarkenOrPaintSingleSlice) {
     d.role=Role::Colormap;
     d.format=Format::RGBA8;

@@ -116,6 +116,7 @@ void ProceduralPanel::menu() {
 
 void ProceduralPanel::sync() {
     if(document==mat::document() && revision==mat::revision()) return;
+    restorePaintSelection=false;
     edits.clear();
     past.clear();
     future.clear();
@@ -207,6 +208,55 @@ void ProceduralPanel::paint(const Assignment& row,TerrainPanel* terrain,Viewport
     notice.clear();
 }
 
+void ProceduralPanel::createPaintLayer(EditorScene& scene,ViewportPanel& viewport) {
+    auto& w=viewport.workspace;
+    if(!viewport.isFieldMode() || w.paintTool!=PaintTool::Colorize) return;
+    if(!idle || draft.stack!=mat::current() || !mat::valid(draft.stack)) {
+        w.paintNotice="Finish the current edit before creating a paint layer.";
+        return;
+    }
+    if(draft.stack.colors.size()>=mat::maxLayers) {
+        w.paintNotice="Colorization is limited to eight layers. Reuse an existing color layer.";
+        return;
+    }
+    auto& data=core::fields::library();
+    auto d=data.get(w.selection.field);
+    const bool bind=d.id && paintColor(d.role) && !w.selection.references;
+    if(bind && (!d.visible || d.locked)) {
+        w.paintNotice="Show and unlock the selected color field before assigning it.";
+        return;
+    }
+    if(!bind) {
+        d={};
+        d.role=core::fields::Role::Color;
+        d.format=core::fields::Format::RGBA8;
+        d.name="Paint color";
+        const auto all=data.list();
+        for(unsigned n=2;std::any_of(all.begin(),all.end(),[&](const auto& f){return f.name==d.name;});++n)
+            d.name="Paint color "+std::to_string(n);
+        d.id=data.create(d);
+        if(!d.id) { w.paintNotice=data.error(); return; }
+    }
+    Assignment row{mat::newId(),d.name,0,d.id};
+    row.blend=mat::Blend::Replace;
+    row.luminance=1;
+    draft.stack.colors.push_back(row);
+    if(!mat::valid(draft.stack)) {
+        draft.stack.colors.pop_back();
+        if(!bind) data.remove(d.id);
+        w.paintNotice="Unable to add this colorization layer.";
+        return;
+    }
+    commit(scene);
+    past.back().paintLayer=row.id;
+    past.back().createdField=bind ? 0 : d.id;
+    draft.layer=row.id;
+    w.chooseLayer(row.id,d.id,0,false);
+    w.paintNotice.clear();
+    w.focusViewport=true;
+    ImGui::MarkIniSettingsDirty();
+}
+
 void ProceduralPanel::apply(EditorScene& scene) {
     if(!mat::valid(selected())) {
         notice="Each component needs a positive occurrence weight.";
@@ -239,6 +289,37 @@ void ProceduralPanel::history(bool redo,EditorScene& scene) {
     if(!canHistory(redo) || scene.fileBusy()) return;
     auto& from=redo ? future : past;
     auto& to=redo ? past : future;
+    auto& transition=from.back();
+    auto& data=core::fields::library();
+    const auto id=transition.createdField;
+    if(id) {
+        if(redo) {
+            if(transition.detachedField && !data.restoreEmpty(transition.detachedField)) {
+                notice=data.error();
+                return;
+            }
+            if(!data.get(id).id) {
+                notice="The generated paint field was deleted.";
+                return;
+            }
+        } else {
+            // Explicit field deletion and populated or locked fields belong to
+            // the field editor. Never discard authored pages on a layer undo.
+            const auto field=data.get(id);
+            if(field.id && !field.locked && !data.stats(id).pages &&
+               !data.detachEmpty(id,transition.detachedField)) {
+                notice=data.error();
+                return;
+            }
+        }
+    }
+    if(transition.paintLayer) {
+        restorePaintSelection=true;
+        restoredLayer=redo ? transition.paintLayer : 0;
+    }
+    std::swap(draft.paintLayer,transition.paintLayer);
+    std::swap(draft.createdField,transition.createdField);
+    std::swap(draft.detachedField,transition.detachedField);
     // Keep uncommitted edits on other assets through layer history.
     for(auto it=edits.begin(); it!=edits.end();) {
         auto* next=mat::find(from.back().stack,it->first);
@@ -866,7 +947,7 @@ void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPane
     catalogue=&assets;
     catalogue->refreshDocument();
     auto& w=viewport.workspace;
-    if(w.details==DetailsKind::Field || w.details==DetailsKind::TerrainLayer) {
+    if(!restorePaintSelection && (w.details==DetailsKind::Field || w.details==DetailsKind::TerrainLayer)) {
         draft.layer=w.selection.layer;
         if(w.details==DetailsKind::TerrainLayer && !activeRow()) viewport.clearPrimary();
     }
@@ -880,6 +961,27 @@ void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPane
     }
     const bool before=open,beforeLayers=showLayers;
     idle=editable && !scene.fileBusy() && !(terrain && terrain->busy());
+    if(w.createPaintLayer) {
+        w.createPaintLayer=false;
+        createPaintLayer(scene,viewport);
+    }
+    if(w.paintLayerHistory) {
+        const bool redo=w.paintLayerHistory>0;
+        w.paintLayerHistory=0;
+        auto& source=redo ? future : past;
+        if(canHistory(redo) && source.back().paintLayer) {
+            history(redo,scene);
+            w.paintNotice=notice;
+        }
+    }
+    if(restorePaintSelection) {
+        restorePaintSelection=false;
+        draft.layer=restoredLayer;
+        if(auto* row=activeRow()) w.chooseLayer(row->id,row->field,row->channel,row->locked);
+        else w.chooseField(0);
+    }
+    w.undoPaintLayer=canHistory(false) && past.back().paintLayer && past.back().paintLayer==w.selection.layer;
+    w.redoPaintLayer=canHistory(true) && future.back().paintLayer;
     if(idle) {
         openRequest(assets.takeGeology(),viewport);
         replay(scene,terrain,viewport);

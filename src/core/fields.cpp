@@ -222,6 +222,7 @@ struct Library::Impl {
     std::mutex guard;
     Fields fields;
     Id next=1;
+    uint64_t generation=nextRevision();
     std::string message;
     std::deque<Change> log;
     uint64_t oldest=0, latest=0;
@@ -318,6 +319,32 @@ bool Library::remove(Id id) {
     if(!field || field->desc.locked) return impl->fail("Unknown or locked field");
     impl->record(field->desc,nextRevision());
     impl->fields.erase(id);
+    return true;
+}
+bool Library::detachEmpty(Id id,EmptyField& token) {
+    std::lock_guard lock(impl->guard);
+    impl->message.clear();
+    auto field=impl->find(id);
+    if(token || !field || field->desc.locked || !field->rows.empty())
+        return impl->fail("Only an empty unlocked field can be detached");
+    token.desc=field->desc;
+    token.generation=impl->generation;
+    impl->record(field->desc,nextRevision());
+    impl->fields.erase(id);
+    return true;
+}
+bool Library::restoreEmpty(EmptyField& token) {
+    std::lock_guard lock(impl->guard);
+    impl->message.clear();
+    if(!token || token.generation!=impl->generation || impl->find(token.desc.id))
+        return impl->fail("Field history does not belong to this document");
+    if(!impl->allowNew(token.desc)) return false;
+    auto field=std::make_unique<Field>();
+    field->desc=token.desc;
+    field->revision=nextRevision();
+    impl->record(field->desc,field->revision);
+    impl->fields.emplace(token.desc.id,std::move(field));
+    token={};
     return true;
 }
 bool Library::update(const Desc& d,bool acceptLoss) {
@@ -666,6 +693,7 @@ bool Library::load(const fs::path& path) {
         f.revision=rev;
         for(auto& row:f.rows) row.second.revision=rev;
     }
+    impl->generation=rev;
     impl->fields.swap(candidate);
     impl->next=next;
     impl->log.clear();

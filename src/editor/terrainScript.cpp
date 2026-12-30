@@ -483,7 +483,11 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         const auto scale=std::clamp(action.value("tiling",m.tiling),1.f,8.f);
         if(scale!=m.tiling) { m.tiling=scale; ++m.source; }
         m.normals=action.value("normals",m.normals);
-        m.evaluation=action.value("evaluation",m.evaluation);
+        if (action.contains("evaluation")) {
+            // A scripted recipe edit supersedes the startup preview for this run.
+            m.evaluation = action.at("evaluation").get<bool>();
+            m.editorEvaluation.reset();
+        }
         m.ambient=std::clamp(action.value("ambient",m.ambient),0.f,2.f);
         m.aoStrength=std::clamp(action.value("ao",m.aoStrength),0.f,3.f);
         m.aoQuality=std::clamp(action.value("quality",m.aoQuality),0,2);

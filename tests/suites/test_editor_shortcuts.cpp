@@ -6,6 +6,7 @@
 #include "editor/placement.h"
 #include "editor/input/cameraPreference.h"
 #include "editor/input/graphicsPreference.h"
+#include "material/contract.h"
 #include "editor/input/cinematicPresets.h"
 #include "scene/lightingJson.h"
 #include <gtest/gtest.h>
@@ -209,6 +210,91 @@ TEST_F(Shortcuts, GraphicsVSyncPreferenceSurvivesToggleAndPreservesOtherFields) 
     std::ofstream(file) << R"({"vsync":true,"vsync":false})";
     EXPECT_FALSE(loadVsync(file).has_value());
     EXPECT_FALSE(saveVsync(file,true));
+}
+
+TEST_F(Shortcuts, ViewportLightingStartupOverrideCanBeReplacedAndPreservesVsync) {
+    wave6::Settings material;
+    material.enabled = material.geology = true;
+    material.evaluation = false;
+    material.source = 17;
+    material.generator = 2;
+    material.aoQuality = 2;
+    material.normals = false;
+    std::ofstream(file) << R"({"other":42,"vsync":true})";
+
+    LightingPreference pref;
+    pref.initialize(material, file, true, std::nullopt);
+    EXPECT_FALSE(material.editorEvaluation.has_value());
+    EXPECT_FALSE(material.isolated());
+    pref.select(material, true);
+    ASSERT_FALSE(pref.saveFailed());
+    EXPECT_TRUE(material.isolated());
+    EXPECT_EQ(loadVsync(file), true);
+    ASSERT_TRUE(saveVsync(file, false));
+
+    // An explicit Full launch overrides the persisted Simplified choice once.
+    pref.initialize(material, file, true, false);
+    EXPECT_TRUE(pref.fromEnvironment());
+    EXPECT_FALSE(material.isolated());
+    pref.initialize(material, file, true, std::nullopt);
+    EXPECT_TRUE(material.isolated());
+    pref.initialize(material, file, true, true);
+    pref.select(material, false);
+    EXPECT_FALSE(pref.fromEnvironment());
+    EXPECT_FALSE(material.isolated());
+    pref.initialize(material, file, true, std::nullopt);
+    EXPECT_EQ(material.editorEvaluation, false);
+    EXPECT_FALSE(material.evaluation);
+    EXPECT_EQ(material.source, 17u);
+    EXPECT_EQ(material.generator, 2);
+    EXPECT_EQ(material.aoQuality, 2);
+    EXPECT_FALSE(material.normals);
+    EXPECT_EQ(loadVsync(file), false);
+    EXPECT_EQ(nlohmann::json::parse(std::ifstream(file)).at("other"), 42);
+}
+
+TEST_F(Shortcuts, ViewportLightingSeparatesMaterialDiagnosticsAndScriptedRuns) {
+    wave6::Settings material;
+    material.enabled = material.geology = true;
+    LightingPreference pref;
+    pref.initialize(material, file, true, std::nullopt);
+    pref.select(material, false);
+    ASSERT_FALSE(pref.saveFailed());
+    material.view = 6;
+    EXPECT_TRUE(material.isolated());
+    EXPECT_FALSE(material.simplifiedLighting());
+    material.view = 0;
+    EXPECT_FALSE(material.isolated());
+
+    pref.initialize(material, file, false, std::nullopt);
+    EXPECT_TRUE(material.isolated()); // Recipe default, independent of user profile.
+    pref.initialize(material, file, false, false);
+    EXPECT_FALSE(material.isolated());
+    pref.select(material, true);
+    EXPECT_TRUE(material.isolated());
+    material.enabled = false;
+    EXPECT_FALSE(material.isolated());
+    material.enabled = true;
+    material.geology = false;
+    EXPECT_FALSE(material.isolated());
+    pref.initialize(material, file, true, std::nullopt);
+    EXPECT_EQ(material.editorEvaluation, false); // Script did not overwrite the user preference.
+}
+
+TEST_F(Shortcuts, ViewportLightingKeepsAmbiguousProfileIntactOnSaveFailure) {
+    constexpr auto broken = R"({"simplifiedLighting":false,"simplifiedLighting":true})";
+    std::ofstream(file) << broken;
+    wave6::Settings material;
+    LightingPreference pref;
+    pref.initialize(material, file, true, std::nullopt);
+    EXPECT_FALSE(material.editorEvaluation.has_value());
+    pref.select(material, false);
+    EXPECT_TRUE(pref.saveFailed());
+    EXPECT_FALSE(material.simplifiedLighting());
+    std::string contents;
+    std::ifstream saved(file);
+    std::getline(saved, contents);
+    EXPECT_EQ(contents, broken);
 }
 
 TEST_F(Shortcuts, CameraLightRemapsAndRespectsCapture) {

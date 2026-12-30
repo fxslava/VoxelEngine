@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <vector>
 #include <string>
 namespace wave6 {
@@ -47,7 +48,11 @@ struct Settings {
     std::array<float,5> intensity{1,1,1,1,1};
     std::array<float,4> params{1,1,1,1}, support{1,1,1,1};
     std::vector<EditRegion> dirty;
-    bool isolated() const { return enabled && geology && (evaluation || view!=0); }
+    // A user preference or startup override survives scene changes. Only
+    // evaluation belongs to the material recipe and travels with the scene.
+    std::optional<bool> editorEvaluation;
+    bool simplifiedLighting() const { return editorEvaluation.value_or(evaluation); }
+    bool isolated() const { return enabled && geology && (simplifiedLighting() || view!=0); }
     int lod=5, seed=7349, view=0, components=32;
     float gain=1;
     float ox=-1000,oy=-50,oz=-1000,step=2000.f/4096;

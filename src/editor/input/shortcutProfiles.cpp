@@ -1,6 +1,7 @@
 #include "editor/input/editorShortcuts.h"
 #include "editor/input/cameraPreference.h"
 #include "editor/input/graphicsPreference.h"
+#include "material/contract.h"
 
 #include <nlohmann/json.hpp>
 #include <windows.h>
@@ -87,25 +88,51 @@ fs::path graphicsProfile() {
     return path;
 }
 
-std::optional<bool> loadVsync(const fs::path& path) {
+static std::optional<bool> loadGraphicsFlag(const fs::path& path, const char* key) {
     try {
         if (path.empty() || !fs::exists(path)) return {};
-        return readDocument(path).at("vsync").get<bool>();
+        return readDocument(path).at(key).get<bool>();
     } catch (const std::exception&) {
         return {};
     }
 }
 
-bool saveVsync(const fs::path& path, bool enabled) {
+static bool saveGraphicsFlag(const fs::path& path, const char* key, bool enabled) {
     if (path.empty()) return false;
     try {
         auto doc = fs::exists(path) ? readDocument(path) : Json::object();
-        doc["vsync"] = enabled;
+        if (!doc.is_object()) return false;
+        doc[key] = enabled;
         writeDocument(path, doc.dump(2) + "\n");
         return true;
     } catch (const std::exception&) {
         return false;
     }
+}
+
+std::optional<bool> loadVsync(const fs::path& path) {
+    return loadGraphicsFlag(path, "vsync");
+}
+
+bool saveVsync(const fs::path& path, bool enabled) {
+    return saveGraphicsFlag(path, "vsync", enabled);
+}
+
+void LightingPreference::initialize(wave6::Settings& settings, const fs::path& path,
+                                    bool interactive, std::optional<bool> startup) {
+    profile = path;
+    persistent = interactive;
+    startupOverride = startup.has_value();
+    failed = false;
+    settings.editorEvaluation = startup;
+    if (persistent && !startupOverride)
+        settings.editorEvaluation = loadGraphicsFlag(profile, "simplifiedLighting");
+}
+
+void LightingPreference::select(wave6::Settings& settings, bool simplified) {
+    settings.editorEvaluation = simplified;
+    startupOverride = false;
+    failed = persistent && !saveGraphicsFlag(profile, "simplifiedLighting", simplified);
 }
 
 fs::path cameraLightProfile() {

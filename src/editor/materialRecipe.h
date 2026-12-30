@@ -163,7 +163,6 @@ inline void load(const std::string& scene, const nlohmann::json& embedded = null
         };
         flag("ISOLITH_GEO_ENABLE",next.geology);
         flag("ISOLITH_GEO_GRANITE",next.granite);
-        flag("ISOLITH_GEO_EVAL",next.evaluation);
         flag("ISOLITH_GEO_NORMALS",next.normals);
         number("ISOLITH_GEO_OCTAVES",next.octaves);
         number("ISOLITH_GEO_BATCH",next.geoBatch);
@@ -188,6 +187,9 @@ inline void load(const std::string& scene, const nlohmann::json& embedded = null
         message = e.what();
         LOG_ERROR("[Materials] {} in {}", message, scene);
     }
+    // ISOLITH_GEO_EVAL is applied once at startup. Reopening or switching
+    // scenes must not undo an interactive lighting choice.
+    next.editorEvaluation = settings.editorEvaluation;
     next.scene = settings.scene+1;
     next.source = settings.source+1;
     settings = std::move(next);
@@ -195,6 +197,9 @@ inline void load(const std::string& scene, const nlohmann::json& embedded = null
         LOG_INFO("[Materials] Scene {} seed {} L{} features {} gain {} view {} field '{}'",
                  settings.scene, settings.seed, settings.lod, settings.components,
                  settings.gain, settings.view, settings.field);
+    if (settings.enabled && settings.geology)
+        LOG_INFO("[Lighting] requested={} materialView={} isolated={}",
+                 settings.simplifiedLighting() ? "Simplified" : "Full", settings.view, settings.isolated());
 }
 
 // Capture on the scene owner. File workers never read mutable renderer state.

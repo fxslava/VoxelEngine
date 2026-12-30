@@ -50,7 +50,8 @@ class GrassPools {
             if(feedback) {
                 for(uint32_t i=0;i<chunks.size();++i) {
                     const auto& c=chunks[i];
-                    const uint32_t count=feedback[4*i+1+lod];
+                    // LOD 0 also carries the volume empty-cube flag in bit 31.
+                    const uint32_t count=feedback[4*i+1+lod]&0x7fffffffu;
                     if(!c.identity || feedback[4*i]!=c.identity || !count) continue;
                     // Retain a warm mapping across small fluctuations in coverage.
                     const uint32_t score=std::min(count,256u)+(c.slot[lod]!=missing ? 2u : 0u);

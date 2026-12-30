@@ -4,6 +4,7 @@
 #include "renderer/passes/grassZones.h"
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -23,7 +24,8 @@ class GrassFields {
     struct Bucket { Key key; U offset; };
     static_assert(sizeof(Bucket)==16);
     uint64_t cursor=0;
-    float eyeX=0,eyeZ=0;
+    float eyeX=0,eyeY=0,eyeZ=0;
+    bool spatial=false,voxelPlacement=false;
     bool limited=false;
     struct Selection {
         core::fields::Desc desc;
@@ -55,9 +57,10 @@ private:
         core::fields::Value neutral{};
         float scaleLo=1,scaleHi=1,yawMin=0,yawMax=0;
         float inherit=1;
-        U hasPaint=0,transform=0,pad=0;
+        U hasPaint=0,transform=0;
+        float alignment=-1;
     };
-    static_assert(sizeof(Rule)==144);
+    static_assert(sizeof(Rule)==144 && offsetof(Rule,alignment)==140);
     void append(Correction& out,const core::fields::Desc& d,Selection& selected,bool signedEdit=false) {
         auto& db=core::fields::library();
         auto pages=db.directory(d.id);
@@ -70,12 +73,16 @@ private:
         if(pages.size()>limit) {
             limited=true;
             auto distance=[&](Key k) {
-                const float x=d.origin[0]+(4*k.x+2.f)*d.pitch()-eyeX;
-                const float z=d.origin[2]+(4*k.z+2.f)*d.pitch()-eyeZ;
-                return x*x+z*z;
+                const float x=d.origin[0]+(4.f*k.x+2.f)*d.pitch()-eyeX;
+                const float y=spatial ? d.origin[1]+(4.f*k.y+2.f)*d.pitch()-eyeY : 0;
+                const float z=d.origin[2]+(4.f*k.z+2.f)*d.pitch()-eyeZ;
+                return x*x+y*y+z*z;
             };
             std::partial_sort(pages.begin(),pages.begin()+limit,pages.end(),
-                [&](const auto& a,const auto& b){return distance(a.key)<distance(b.key);});
+                [&](const auto& a,const auto& b){
+                    const auto lhs=distance(a.key),rhs=distance(b.key);
+                    return lhs==rhs ? a.key<b.key : lhs<rhs;
+                });
             pages.resize(limit);
         }
         selected.desc=d;
@@ -116,14 +123,14 @@ private:
         using namespace core::fields;
         auto dirty=[&](const Desc& d,Key k) {
             const float edge=4*d.pitch(),halo=d.filter==Filter::Linear ? d.pitch() : 0;
-            const float x=d.origin[0]+k.x*edge,z=d.origin[2]+k.z*edge;
+            const float x=d.origin[0]+k.x*edge,y=d.origin[1]+k.y*edge,z=d.origin[2]+k.z*edge;
             if(distribution || d.role==Role::Vegetation) {
                 ++densityPages;
                 // Bit four rechecks admission only. Do not evict geometry.
-                zones.invalidate(x-halo,z-halo,x+edge+halo,z+edge+halo,16);
+                zones.invalidate(x-halo,y-halo,z-halo,x+edge+halo,y+edge+halo,z+edge+halo,16);
             } else {
                 ++colorPages;
-                tintChanges.push_back({d.id,d.role,0,{x-halo,0,z-halo},{x+edge+halo,0,z+edge+halo}});
+                tintChanges.push_back({d.id,d.role,0,{x-halo,y-halo,z-halo},{x+edge+halo,y+edge+halo,z+edge+halo}});
             }
         };
         const auto& a=prior.desc;
@@ -140,19 +147,23 @@ private:
 public:
     Correction vegetation,color;
     std::vector<uint8_t> bytes;
-    bool update(GrassZones& zones,float x,float z) {
+    bool update(GrassZones& zones,float x,float z,float y=std::numeric_limits<float>::quiet_NaN()) {
         densityPages=colorPages=0;
         using namespace core::fields;
         auto& db=library();
-        bool rebuild=limited && (std::abs(eyeX-x)>2 || std::abs(eyeZ-z)>2);
+        const bool useY=std::isfinite(y);
+        bool rebuild=limited && (spatial!=useY || std::abs(eyeX-x)>2 || std::abs(eyeZ-z)>2 ||
+                                 (useY && std::abs(eyeY-y)>2));
         namespace pm=isolith::materials;
         if(revision!=pm::revision()) {
             revision=pm::revision();
             const auto& stack=pm::current();
-            if(distributions!=stack.distributions || document!=pm::document()) {
+            const bool changedMode=voxelPlacement!=stack.voxelPlacement;
+            if(changedMode || distributions!=stack.distributions || document!=pm::document()) {
+                voxelPlacement=stack.voxelPlacement;
                 // Rebinding a color field, or changing terrain influence, does
                 // not change root identity or blade geometry. Drop tint stamps.
-                bool placement=document!=pm::document() || distributions.size()!=stack.distributions.size();
+                bool placement=changedMode || document!=pm::document() || distributions.size()!=stack.distributions.size();
                 if(!placement) {
                     for(size_t i=0;i<distributions.size();++i) {
                         auto& a=distributions[i];
@@ -203,7 +214,8 @@ public:
         if(!rebuild) return false;
         limited=false;
         Selection nextMasks,nextColors;
-        eyeX=x; eyeZ=z;
+        spatial=useY;
+        eyeX=x; eyeY=useY ? y : 0; eyeZ=z;
         bytes.clear();
         vegetation={}; color={};
         meshes.clear();
@@ -231,12 +243,17 @@ public:
             return locations[d.id];
         };
         constexpr float radians=.01745329252f;
+        // An exact zero lets a vertical face pass either inclusive 90-degree boundary.
+        const auto slopeCosine=[&](float degrees) {
+            return degrees==90 ? 0.f : std::cos(degrees*radians);
+        };
         for(size_t index=0;index<active.size();++index) {
             const auto& row=*active[index];
             auto& rule=rules[index];
             rule.density=row.weight;
-            rule.minY=row.slopeMax>=90 ? 0 : std::cos(row.slopeMax*radians);
-            rule.maxY=std::cos(row.slopeMin*radians);
+            rule.minY=slopeCosine(row.slopeMax);
+            rule.maxY=slopeCosine(row.slopeMin);
+            rule.alignment=row.surfaceAlignment;
             rule.bottom=row.elevationMin;
             rule.top=row.elevationMax;
             rule.inherit=row.inheritance;
@@ -276,15 +293,18 @@ public:
         replace(zones,colors,nextColors);
         return true;
     }
-    void tag(std::vector<Chunk>& chunks,float edge) {
+    void tag(std::vector<Chunk>& chunks,float edge,const float* worldMin=nullptr) {
         if(tintRevisions.empty() && tintChanges.empty()) return;
         tintRevisions.resize(chunks.size());
         if(!tintChanges.empty()) ++serial;
         for(size_t i=0;i<chunks.size();++i) {
             auto& c=chunks[i];
             for(auto& edit:tintChanges) {
-                if(c.x*edge<=edit.hi[0]+.25f && (c.x+1)*edge>=edit.lo[0]-.25f &&
-                   c.z*edge<=edit.hi[2]+.25f && (c.z+1)*edge>=edit.lo[2]-.25f) {
+                const auto touches=[&](int cell,unsigned axis) {
+                    const float start=(worldMin ? worldMin[axis] : 0.f)+cell*edge;
+                    return start<=edit.hi[axis]+.25f && start+edge>=edit.lo[axis]-.25f;
+                };
+                if(touches(c.x,0) && touches(c.z,2) && (!worldMin || touches(c.y,1))) {
                     tintRevisions[i]=serial;
                     break;
                 }

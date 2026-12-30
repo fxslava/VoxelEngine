@@ -897,7 +897,6 @@ void FieldPanel::drawBrushes(EditorScene& scene,ViewportPanel& v,const EditorCam
                 if(ImGui::Button(bind ? "Use selected color field" : "Create paint layer"))
                     w.createPaintLayer=true;
                 sectionReplay().widget(SectionReplay::CreateColor);
-                if(!w.paintNotice.empty()) ImGui::TextWrapped("%s",w.paintNotice.c_str());
             } else if(!d.id && tool==PaintTool::Terrain)
                 ImGui::TextWrapped("Choose an enabled geological layer with positive weight and a visible, unlocked mask.");
             else if(!d.id) ImGui::TextWrapped("Select or create a scalar or weight mask in Voxel Fields.");
@@ -906,6 +905,11 @@ void FieldPanel::drawBrushes(EditorScene& scene,ViewportPanel& v,const EditorCam
             else if(mask && !data.stats(d.id).pages)
                 ImGui::TextWrapped("Empty mask. Showing its default value until the first stroke.");
             if(row && d.id) ImGui::TextDisabled("Field   %s",d.name.c_str());
+            if(tool==PaintTool::Colorize) {
+                if(w.undoPaintLayer && ImGui::SmallButton("Undo layer creation")) w.paintLayerHistory=-1;
+                if(w.redoPaintLayer && ImGui::SmallButton("Redo layer creation")) w.paintLayerHistory=1;
+                if(!w.paintNotice.empty()) ImGui::TextWrapped("%s",w.paintNotice.c_str());
+            }
             if(ImGui::Button("Undo")) owner.requestHistory(false);
             ImGui::SameLine();
             if(ImGui::Button("Redo")) owner.requestHistory(true);

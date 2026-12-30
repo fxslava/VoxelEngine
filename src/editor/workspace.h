@@ -49,6 +49,8 @@ struct Workspace {
     bool scrollField=false,scrollLayer=false;
     PaintTool paintTool=PaintTool::Mask;
     bool createPaintLayer=false;
+    int paintLayerHistory=0;
+    bool undoPaintLayer=false, redoPaintLayer=false;
     std::string paintNotice;
     // A docked tab becoming visible changes the inspected view. In split
     // layouts use focus so two visible outliners never fight over Details.

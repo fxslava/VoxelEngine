@@ -59,6 +59,17 @@ public:
     Id create(Desc);
     Id duplicate(Id,const std::string& name);
     bool remove(Id);
+    // Material history may detach a generated, empty field and later restore
+    // the same ID. Tokens are local to one library and one loaded document.
+    class EmptyField {
+        friend class Library;
+        Desc desc;
+        uint64_t generation=0;
+    public:
+        explicit operator bool() const { return desc.id!=0; }
+    };
+    bool detachEmpty(Id,EmptyField&);
+    bool restoreEmpty(EmptyField&);
     bool update(const Desc&,bool acceptLoss=false);
     std::vector<Entry> directory(Id) const;
     Stats stats(Id) const;

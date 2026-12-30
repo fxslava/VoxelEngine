@@ -1,6 +1,7 @@
 #pragma once
 #include "material/proceduralAssets.h"
 #include "core/grassSettings.h"
+#include "core/fields.h"
 #include <imgui.h>
 #include <map>
 
@@ -18,8 +19,13 @@ class ProceduralPanel {
     struct Snapshot {
         Stack stack;
         Id asset=0, layer=0;
+        // These describe the transition to the adjacent stack snapshot.
+        Id paintLayer=0, createdField=0;
+        core::fields::Library::EmptyField detachedField;
     };
     Snapshot draft;
+    bool restorePaintSelection=false;
+    Id restoredLayer=0;
     std::vector<Snapshot> past, future;
     uint64_t document=0, revision=0;
     // Published assets and terrain edits share transaction history. Working
@@ -48,6 +54,7 @@ class ProceduralPanel {
     bool dropMaterial(Id&);
     bool dropDistribution(std::string&);
     void apply(EditorScene&);
+    void createPaintLayer(EditorScene&,ViewportPanel&);
     void stress(EditorScene&,ViewportPanel&);
     void removeRow(size_t);
     void paint(const Assignment&,TerrainPanel*,ViewportPanel&);

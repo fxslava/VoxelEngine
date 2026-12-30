@@ -47,7 +47,7 @@ int main(int argc,char** argv) try {
     granite.palette[1][0].probability=.375f;
     granite.palette[0][0].rgb={.234f,.124f,.078f};
     const auto saved=m::io::encode(granite);
-    check(saved.size()==8 && saved.at("version")==2 && !saved.contains("layers") &&
+    check(saved.size()==9 && saved.at("deposits")==granite.deposits && saved.at("version")==2 && !saved.contains("layers") &&
           !saved.contains("field") && !saved.contains("probability"));
     m::CompiledMinerals runtime;
     auto spans=runtime.add(imported);

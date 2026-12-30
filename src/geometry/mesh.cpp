@@ -40,6 +40,7 @@ namespace {
         stream(m.normalIndices);
         stream(m.texcoords);
         stream(m.texcoordIndices);
+        if (!m.colors.empty()) stream(m.colors); // keep existing uncolored IDs
         for (auto& g:m.groups) {
             bytes(&g.firstTriangle,sizeof(g.firstTriangle));
             stream(g.object);
@@ -56,7 +57,8 @@ namespace {
         require(!m.indices.empty() && m.indices.size()%3==0 && m.indices.size()/3<=maxFaces,
                 "Mesh must contain 1 to 8,000,000 complete triangles.");
         require(std::isfinite(m.sourceScale) && m.sourceScale>0,"Invalid import scale.");
-        for (auto* values:{&m.positions,&m.normals,&m.texcoords}) {
+        require(m.colors.empty() || m.colors.size()==m.positions.size(),"Incomplete vertex colors.");
+        for (auto* values:{&m.positions,&m.normals,&m.texcoords,&m.colors}) {
             require(values->size()<=maxVertices,"Too many attributes.");
             for (auto p:*values)
                 if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
@@ -95,10 +97,18 @@ namespace {
             for (auto v:m.positions) {
                 auto result=unique.try_emplace(vec(v),uint32_t(unique.size()));
                 if (result.second) m.positions[result.first->second]=v;
+                if (!m.colors.empty()) {
+                    auto& dst=m.colors[result.first->second];
+                    auto rgb=m.colors[remap.size()];
+                    require(result.second || (dst.x==rgb.x && dst.y==rgb.y && dst.z==rgb.z),
+                            "Weld would discard a vertex color seam.");
+                    dst=rgb;
+                }
                 remap.push_back(result.first->second);
             }
             for (auto& i:m.indices) i=remap[i];
             m.positions.resize(unique.size());
+            if (!m.colors.empty()) m.colors.resize(unique.size());
             r.weldedVertices=r.vertices-unique.size();
             r.vertices=m.positions.size();
         }
@@ -113,7 +123,7 @@ namespace {
         r.maximum=m.maximum;
         // Resident CPU streams and conservative allowance for solid triangles,
         // spatial index and traversal records, excluding transient import scratch.
-        r.memoryBytes=sizeof(Mesh)+12*(r.vertices+m.normals.size()+m.texcoords.size())+
+        r.memoryBytes=sizeof(Mesh)+12*(r.vertices+m.colors.size()+m.normals.size()+m.texcoords.size())+
             4*(m.indices.size()+m.normalIndices.size()+m.texcoordIndices.size())+
             (options.solid ? 128*r.triangles : 0);
         require(!options.solid || r.triangles<=options.triangleLimit,
@@ -261,10 +271,10 @@ namespace {
                 std::string_view command,token;
                 if (!readToken(command)) continue;
                 if (command=="v" || command=="vn" || command=="vt") {
-                    float values[4]{};
+                    float values[6]{};
                     unsigned count=0;
                     while (readToken(token)) {
-                        require(count<4,"Too many coordinate fields.");
+                        require(count<6,"Too many coordinate fields.");
                         values[count++]=number<float>(token);
                     }
                     Point p{values[0],values[1],values[2]};
@@ -277,7 +287,11 @@ namespace {
                             require(count==3,"Expected vn x y z.");
                             m.normals.push_back(p);
                         } else {
-                            require(count==3 || (count==4 && values[3]!=0),"Expected v x y z [w].");
+                            require(count==3 || (count==4 && values[3]!=0) || count==6,"Expected v x y z [w | r g b].");
+                            if (count==6) {
+                                if (m.colors.empty()) m.colors.resize(m.positions.size(),{1,1,1});
+                                m.colors.push_back({values[3],values[4],values[5]});
+                            } else if (!m.colors.empty()) m.colors.push_back({1,1,1});
                             double scale=double(options.scale)/(count==4 ? values[3] : 1.f);
                             p={float(scale*p.x),float(scale*p.y),float(scale*p.z)};
                             require(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z),
@@ -423,6 +437,7 @@ bool exportObj(const fs::path& path,const Mesh& m,std::string& error) {
             buffer.append(text,converted.ptr);
         };
         auto write=[&](const char* command,const std::vector<Point>& values) {
+            size_t index=0;
             for (auto p:values) {
                 buffer+=command;
                 number(p.x);
@@ -430,6 +445,10 @@ bool exportObj(const fs::path& path,const Mesh& m,std::string& error) {
                 number(p.y);
                 buffer+=' ';
                 number(p.z);
+                if (&values==&m.positions && !m.colors.empty()) {
+                    auto c=m.colors[index++];
+                    for(float v:{c.x,c.y,c.z}) { buffer+=' '; number(v); }
+                }
                 buffer+='\n';
                 if (buffer.size()>=65000) flush();
             }
@@ -483,7 +502,7 @@ json encodeMesh(const Mesh& m) {
         {"format","isolith-mesh-1"},{"id",m.id},{"source",m.source},{"solid",m.solid},
         {"sourceScale",m.sourceScale},{"sourceZUp",m.sourceZUp},
         {"minimum",vec(m.minimum)},{"maximum",vec(m.maximum)},
-        {"positions",encodePoints(m.positions)},{"indices",m.indices},
+        {"colors",encodePoints(m.colors)},{"positions",encodePoints(m.positions)},{"indices",m.indices},
         {"normals",encodePoints(m.normals)},{"normalIndices",m.normalIndices},
         {"texcoords",encodePoints(m.texcoords)},{"texcoordIndices",m.texcoordIndices},
         {"groups",std::move(groups)}
@@ -502,6 +521,7 @@ bool decodeMesh(const json& j,Mesh& dst,MeshReport& report,uint32_t triangleLimi
         options.solid=j.at("solid").get<bool>();
         options.triangleLimit=triangleLimit;
         decodePoints(j.at("positions"),m.positions);
+        if(j.contains("colors")) decodePoints(j.at("colors"),m.colors);
         decodeIndices(j.at("indices"),m.indices);
         decodePoints(j.at("normals"),m.normals);
         decodeIndices(j.at("normalIndices"),m.normalIndices);

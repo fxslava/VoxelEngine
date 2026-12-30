@@ -19,6 +19,7 @@ namespace geometry {
 
     struct Mesh {
         std::vector<DirectX::XMFLOAT3> positions, normals, texcoords;
+        std::vector<DirectX::XMFLOAT3> colors; // optional linear RGB per position
         std::vector<uint32_t> indices, normalIndices, texcoordIndices;
         std::vector<MeshGroup> groups;
         std::string id, source;

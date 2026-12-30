@@ -84,7 +84,7 @@ void residency() {
     src.pages.pop_back();
     next=run();
     CHECK(zones.volumeStats().empty==0 && zones.volumeStats().resident==8);
-    src.pages.push_back({0,0,0,2,15});
+    src.pages.push_back({0,0,0,1,15});
     next=run();
     CHECK(find(next,{0,0,0})<16 && zones.volumeStats().resident==16);
     // Mode changes retire pending volume feedback and still work on plane grids.
@@ -115,8 +115,7 @@ void pressure() {
     auto replacement=zones.planVolume(23.5f,23.5f,23.5f,.05f,2,1,src,noRoot);
     CHECK(zones.volumeStats().empty==1 && key(replacement[0])!=key(corner[0]));
 }
-void timings() {
-    GrassZones zones;
+Source fixture() {
     Source src;
     src.pagePitch=15.625f;
     src.pages.clear();
@@ -124,6 +123,44 @@ void timings() {
         auto i=uint32_t(src.pages.size());
         src.pages.push_back({x,y,z,i,i+1});
     }
+    return src;
+}
+void vacancy() {
+    GrassZones zones;
+    zones.configure(1024);
+    auto src=fixture();
+    std::array<std::vector<uint32_t>,3> ring;
+    for(auto& votes:ring) votes.resize(4*1024);
+    std::set<Key> inspected;
+    for(unsigned frame=0;frame<75;++frame) {
+        // A worst case broad phase, every page is nominated, all miss.
+        auto& votes=ring[frame%ring.size()];
+        const auto rows=zones.planVolume(52,22,54,.24f,128,256,src,votes.data());
+        const auto stats=zones.volumeStats();
+        CHECK(stats.generated<=256 && stats.resident<=1024);
+        std::fill(votes.begin(),votes.end(),0u);
+        for(size_t i=0;i<rows.size();++i) {
+            if(!rows[i].identity) continue;
+            if(rows[i].dirty&1) CHECK(inspected.insert(key(rows[i])).second);
+            votes[4*i]=rows[i].identity;
+            votes[4*i+1]=0x80000000u;
+        }
+    }
+    CHECK(inspected.size()==16384 && zones.volumeStats().empty==16384);
+    CHECK(!zones.volumeStats().resident && !zones.volumeStats().pressure);
+    // An edit at a cube center touches just one cell after the sampling halo.
+    zones.invalidate(-6,-6,-6,-6,-6,-6);
+    auto plan=zones.planVolume(52,22,54,.24f,128,256,src);
+    CHECK(zones.volumeStats().empty==16383 && zones.volumeStats().generated==1);
+    CHECK(find(plan,{0,0,0})<plan.size());
+    // A new publication withdraws the old negative evidence for that page.
+    ++src.pages[1].revision;
+    plan=zones.planVolume(52,22,54,.24f,128,256,src);
+    CHECK(zones.volumeStats().empty==16319 && zones.volumeStats().generated==64);
+}
+void timings() {
+    GrassZones zones;
+    auto src=fixture();
     zones.configure(1024);
     using Clock=std::chrono::steady_clock;
     for(bool moving:{false,true}) {
@@ -146,6 +183,7 @@ void timings() {
 int main() {
     residency();
     pressure();
+    vacancy();
     timings();
     std::cout<<"Volume planner OK\n";
 }

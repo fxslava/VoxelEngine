@@ -3,6 +3,9 @@
 #include "geoDiagnostic.hlsli"
 #ifndef WITHOUT_COVERAGE
 #include "geoVegetation.hlsli"
+#ifdef VISTA
+#include "vistaMaterial.hlsli"
+#endif
 #endif
 #include "sun.hlsli"
 #include "probeSample.hlsli"
@@ -186,6 +189,10 @@ float4 PSMain(VSOutput input) : SV_Target {
         return inspectionLight(worldPos.xyz,normalize(N),albedo,ao,highlight,
                                lerp(96.,6.,roughness),emissive);
     }
+#ifdef VISTA
+    VistaLight canopy=(VistaLight)0;
+    canopy.visibility=1;
+#endif
     bool terrain=false;
     float coat=0, coatRough=.36, transmission=leaf ? asfloat(materialId) : 0, visibility=1;
     [branch] if(w6Enabled!=0) {
@@ -236,7 +243,12 @@ float4 PSMain(VSOutput input) : SV_Target {
                 // Only shaded real terrain shells. The cross-section cap is a
                 // diagnostic surface and must not carry vegetation.
                 [branch] if(vegViews.w && w6View==0 && worldPos.w>1.5 && resident) {
+#ifdef VISTA
+                    float3 diagnostic=vistaBlend(worldPos.xyz,geometric,m,level,N,occlusion,canopy);
+                    if(vegViews.w==11) diagnostic=m.color.rgb*canopy.cover;
+#else
                     float3 diagnostic=vegBlend(worldPos.xyz,geometric,m,level,N,occlusion);
+#endif
                     // Probe 9 encodes coverage, actual resolved level and
                     // exact/parent provenance. Probe 10 is premultiplied RGB.
                     if(vegViews.w==10) return w6Diagnostic(float3(diagnostic.x,level/12.,missing?.5:1.));
@@ -248,6 +260,9 @@ float4 PSMain(VSOutput input) : SV_Target {
 #endif
                 if(geoIsolated) {
                     float3 base=w6View==22 ? .44 : m.color.rgb;
+#ifdef VISTA
+                    occlusion=min(occlusion,canopy.visibility);
+#endif
                     return inspectionLight(worldPos.xyz,N,base,occlusion,geoLight.www,22.,0);
                 }
                 m.masks=float4(0,occlusion,0,.4);
@@ -320,6 +335,17 @@ float4 PSMain(VSOutput input) : SV_Target {
         Lo += reflected * radiance * NdotL * sun;
     }
 
+#ifdef VISTA
+    // Replace covered BRDF energy. The fit includes leaf transmission and
+    // inter-plant shadowing. Terrain sun visibility is still applied once.
+    [branch] if(canopy.cover>0.) {
+        float mu=dot(geom,L);
+        float optical=vistaResponse(canopy.response,saturate(lerp(mu,dot(N,L),.42)),
+                                    saturate(dot(geom,V)),dot(L,V));
+        float3 plant=albedo*lightColor.rgb*(optical*smoothstep(-.17,.03,mu)*lightDir.w*sun/PI);
+        Lo=lerp(Lo,plant,canopy.cover);
+    }
+#endif
     for (uint i = 0; i < pointLightCount; ++i) {
         PointLight light = BindlessPointLights[pointLightsBufferIdx][i];
 
@@ -357,17 +383,33 @@ float4 PSMain(VSOutput input) : SV_Target {
 
     Lo+=transmission*albedo*saturate(-dot(N,L))*lightColor.rgb*sun*lightDir.w/PI;
     float3 diffuse=albedo*(1-metallic)*ao;
+#ifdef VISTA
+    float3 moonDir=environment[1].xyz;
+    float moonTerm=saturate(dot(N,moonDir))+transmission*saturate(-dot(N,moonDir));
+    float moonPlant=vistaResponse(canopy.response,saturate(dot(N,moonDir)),saturate(dot(geom,V)),dot(moonDir,V));
+    moonTerm=lerp(moonTerm,moonPlant*smoothstep(-.17,.03,dot(geom,moonDir)),canopy.cover);
+    Lo+=albedo*(1-metallic)*environmentMoonResponse(worldPos.xyz,geom,moonTerm,sun);
+#else
     Lo+=albedo*(1-metallic)*environmentMoon(worldPos.xyz,N,geom,transmission,sun);
+#endif
     if(lightingView==3) return float4(Lo,1);
     IndirectSample probes=(IndirectSample)0;
     [branch] if(useProbes && (!leaf || (extraData&2u))) probes=gatherLight(worldPos.xyz,N,geom);
     float3 indirect=diffuse*probes.flux.rgb*indirectScale;
     float3 skylight=environmentSky(worldPos.xyz,N,geom,probes);
+#ifdef VISTA
+    // Contact masks compete with geological AO and screen contact instead
+    // of multiplying all three estimates of the same occluder.
+    indirect*=min(1.,canopy.visibility/max(ao,.001));
+#endif
     if(lightingView>=7) return float4(probeDebug(probes),1);
     if(lightingView==6) return float4(indirect,1);
     // Replace the legacy short-range visibility on skylight only. Probe
     // interpolation already measures occlusion along its transport paths.
     if(cine[20].x>=0) visibility=contact;
+#ifdef VISTA
+    visibility=min(visibility,canopy.visibility/max(ao,.001));
+#endif
     float3 color=Lo+indirect+diffuse*skylight*visibility+emissive;
     if(diag==1) return float4(color,1);
     float range=distance(cameraPos.xyz,worldPos.xyz);

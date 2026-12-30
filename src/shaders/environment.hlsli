@@ -18,9 +18,9 @@ float3 editorLight(float3 albedo,float3 N,float3 V,float range) {
     return albedo*cine[21].rgb*cine[21].w*scale*falloff*(.15+.85*saturate(dot(N,V)));
 }
 
-float3 environmentMoon(float3 p,float3 normal,float3 geom,float transmission,float shadow) {
+float3 environmentMoonResponse(float3 p,float3 geom,float response,float shadow) {
     [branch] if(environment[2].w<=0) return 0;
-    float cosine=dot(normal,environment[1].xyz);
+
     float visible=0;
     // One atlas serves the active key. While the sun owns it the secondary
     // moon uses exterior evidence only, never a misdirected shadow lookup.
@@ -31,8 +31,11 @@ float3 environmentMoon(float3 p,float3 normal,float3 geom,float transmission,flo
         else if(cascadeCount==0) visible=1;
         if(environment[0].y>0) visible=lerp(visible,shadow,environment[7].x);
     }
-    return environment[2].rgb*(environment[2].w*visible*.318309886*
-        (saturate(cosine)+transmission*saturate(-cosine)));
+    return environment[2].rgb*(environment[2].w*visible*.318309886*response);
+}
+float3 environmentMoon(float3 p,float3 normal,float3 geom,float transmission,float shadow) {
+    float cosine=dot(normal,environment[1].xyz);
+    return environmentMoonResponse(p,geom,saturate(cosine)+transmission*saturate(-cosine),shadow);
 }
 
 float3 environmentDirect(float3 world,float3 normal,float3 geom,float transmission) {

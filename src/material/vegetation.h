@@ -41,7 +41,7 @@ struct Footprint {
     FootprintStats stats{};
     // Linear RGB and probability. Directional response in vistaOptics.hlsli.
     std::vector<std::array<float,4>> palette;
-    std::array<float,4> response{.68f,.16f,.24f,.18f};
+    std::array<float,4> response{.1714f,.0681f,.0465f,.2894f};
     float frequency=0; // RMS spatial frequency estimate of alpha, cycles per metre
 };
 struct Asset {

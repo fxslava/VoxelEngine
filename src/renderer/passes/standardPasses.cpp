@@ -340,7 +340,7 @@ namespace renderer {
                     // Projection inspection always requests the real filtered footprint.
                     pixel=lightData.vegTexture.w>=5 && lightData.vegViews.w!=9 && cachedCoveragePSO
                         ? cachedCoveragePSO.Get() : terrainCoveragePSO.Get();
-                    if(lightData.vegControls.w!=0 && lightData.vegViews.w!=9 && vistaPSO && vistaFieldsPSO)
+                    if(lightData.vegControls.w!=0 && (lightData.vegViews.w<=2 || lightData.vegViews.w>=10) && vistaPSO && vistaFieldsPSO)
                         pixel=lightData.vegControls.w>0 ? vistaPSO.Get() : vistaFieldsPSO.Get();
                 }
                 cmdList.setPipelineState(pixel);

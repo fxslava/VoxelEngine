@@ -3,14 +3,15 @@
 #include "compute/svo/terrainAuthoring.h"
 #include <cstring>
 #include <map>
-#include <set>
+#include <bitset>
 #include <tuple>
 
 namespace compute::svo::representation {
 using Tile = std::array<float,1024>;
 using Kind = ChunkRepresentation;
 using Cell = std::array<int,3>;
-using Dirty = std::map<uint64_t,std::set<Cell>>;
+using DirtyColumns = std::map<Cell,std::bitset<1024>>;
+using Dirty = std::map<uint64_t,DirtyColumns>;
 constexpr size_t count = VoxelDataProvider::pageBytes;
 
 // A conversion owns one height base and one sparse override. Never flatten
@@ -135,12 +136,12 @@ struct Column {
             bool changed=false;
             for(size_t i=0;i<count;++i) if(brick.bytes[count+i] && edited[i%1024]!=surface[i%1024]) {
                 brick.bytes[count+i]=0;
+                dirty[brick.desc.layer][{diagnostic.x,y,diagnostic.z}].set(i%1024);
                 changed=true;
             }
             if(!changed) continue;
             const bool any=std::any_of(brick.bytes.begin()+count,brick.bytes.end(),[](auto mask){return mask!=0;});
             if(!(any ? tx.put(brick) : tx.erase(brick.desc))) return false;
-            dirty[brick.desc.layer].insert({diagnostic.x,y,diagnostic.z});
             diagnostic.kind=Kind::Converted;
         }
         for(int i=0;i<1024;++i) if(edited[i]==surface[i]) edited[i]=original[i];
@@ -155,9 +156,14 @@ struct Column {
 inline bool filter(TerrainStore::Transaction& tx,const VoxelEditGrid& grid,
                    uint64_t height,Dirty& dirty,TerrainProgress& progress) {
     for(auto& [id,cells]:dirty) for(unsigned lod=1;lod<=10 && !cells.empty();++lod) {
-        std::set<Cell> parents;
-        for(auto c:cells) parents.insert({c[0]/2,c[1]/2,c[2]/2});
-        for(auto p:parents) {
+        DirtyColumns parents;
+        for(const auto& [cell,columns]:cells) {
+            auto& bits=parents[{cell[0]/2,cell[1]/2,cell[2]/2}];
+            const int start=16*((cell[0]&1)+32*(cell[2]&1));
+            for(int j=0;j<1024;++j)
+                if(columns.test(j)) bits.set(start+(j%32)/2+(j/64)*32);
+        }
+        for(const auto& [p,columns]:parents) {
             if(progress.cancel) return false;
             TerrainPage out;
             auto status=tx.lookup(id,TerrainKind::Voxel,{lod,p[0],p[1],p[2]},out);
@@ -177,7 +183,7 @@ inline bool filter(TerrainStore::Transaction& tx,const VoxelEditGrid& grid,
                 int start=16*((c[0]&1)+32*(c[2]&1)+1024*(c[1]&1));
                 for(int y=0;y<16;++y) for(int z=0;z<16;++z) for(int x=0;x<16;++x) {
                     const auto i=x+32*z+1024*y;
-                    if(!out.bytes[count+start+i]) continue;
+                    if(!columns.test((start+i)%1024) || !out.bytes[count+start+i]) continue;
                     unsigned mask=0,sum=0;
                     if(state==VoxelRead::Ready) for(int offset:{0,1,32,33,1024,1025,1056,1057}) {
                         const int j=2*i+offset;

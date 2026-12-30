@@ -108,6 +108,9 @@ TEST_F(TerrainHeightTest, MixedChunkStrokeConvertsOnlySafeSamplesWithAtomicHisto
     TerrainPage parent{{2,{1,0,0,0},0,1,TerrainKind::Voxel,TerrainOp::Masked},
                        std::vector<uint8_t>(2*n)};
     parent.bytes[n+15+32*21+1024*21]=255;
+    const auto unrelated=7+32*22+1024*21;
+    parent.bytes[n+unrelated]=255;
+    parent.bytes[unrelated]=91;
     TerrainPage cave{{2,{0,1,1,1},1,1,TerrainKind::Voxel,TerrainOp::Masked},
                      std::vector<uint8_t>(2*n)};
     cave.bytes[n+32*10+1024*3]=255;
@@ -134,7 +137,10 @@ TEST_F(TerrainHeightTest, MixedChunkStrokeConvertsOnlySafeSamplesWithAtomicHisto
     EXPECT_FLOAT_EQ(sample(0,10),10);
     TerrainPage restored;
     EXPECT_EQ(store.lookup(2,TerrainKind::Voxel,slope.desc.key,restored),VoxelRead::Missing);
-    EXPECT_EQ(store.lookup(2,TerrainKind::Voxel,parent.desc.key,restored),VoxelRead::Missing);
+    ASSERT_EQ(store.lookup(2,TerrainKind::Voxel,parent.desc.key,restored),VoxelRead::Ready);
+    EXPECT_EQ(restored.bytes[n+15+32*21+1024*21],0);
+    EXPECT_EQ(restored.bytes[n+unrelated],255);
+    EXPECT_EQ(restored.bytes[unrelated],91);
     ASSERT_EQ(store.lookup(2,TerrainKind::Voxel,cave.desc.key,restored),VoxelRead::Ready);
     EXPECT_EQ(restored.bytes,cave.bytes);
     ASSERT_TRUE(store.undo());

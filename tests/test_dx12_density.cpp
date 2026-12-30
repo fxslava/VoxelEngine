@@ -156,7 +156,7 @@ namespace {
             row.blendMode=op;
         };
         auto mesh=std::make_shared<geometry::Mesh>();
-        mesh->positions={{0,0,0},{21,0,0},{0,21,0},{0,0,21}};
+        mesh->positions={{0,0,0},{14,0,0},{0,14,0},{0,0,14}};
         mesh->indices={0,2,1,0,1,3,1,2,3,0,3,2};
         geometry::MeshReport report;
         geometry::MeshOptions options;
@@ -167,10 +167,10 @@ namespace {
         scene.emplace<core::VoxelMeshComponent>(solid).mesh=mesh;
         layer(10,core::VoxelBlendMode::Union);
         for(uint64_t id:{20,30}) {
-            float center=id==20 ? 22.f : 8.f;
+            float center=id==20 ? 27.f : 8.f;
             auto sphere=node(id,{center,center,center});
             scene.emplace<core::VoxelPrimitiveComponent>(sphere).kind=core::VoxelPrimitiveKind::Sphere;
-            scene.emplace<core::VoxelSphereComponent>(sphere).radius=id==20 ? 4.5f : 2.5f;
+            scene.emplace<core::VoxelSphereComponent>(sphere).radius=id==20 ? 2.f : 2.5f;
             layer(id,id==20 ? core::VoxelBlendMode::Union : core::VoxelBlendMode::Subtract);
         }
 
@@ -190,26 +190,48 @@ namespace {
         };
         const auto live=extract("live.obj");
         auto value=[&](int c) { return live.first[c+32*c+1024*c]; };
-        if(value(6)<128 || value(8)>=128 || value(22)<128)
+        if(value(6)<128 || value(8)>=128 || value(27)<128)
             throw std::runtime_error("Missing Mesh Solid, cutter or sphere");
-        auto bake=[&](std::vector<uint64_t> ids,uint64_t target) {
+        auto& store=data->terrain();
+        auto bake=[&](std::vector<uint64_t> ids,uint64_t target,bool mustReject=false) {
             editor::ProceduralBake plan;
             std::string reason;
             if(!plan.capture(scene,ids,reason)) throw std::runtime_error(reason);
             auto composed=captureSampler(queue,device,scene,data.get(),true,true,&plan.tree);
             auto base=captureSampler(queue,device,scene,data.get(),true,false);
-            if(!plan.remaining.layerStack().empty())
-                plan.verify=captureBakeCheck(queue,device,scene,data.get(),plan.remaining);
+            unsigned rejectedLod=0;
+            if(!plan.remaining.layerStack().empty()) {
+                auto check=captureBakeCheck(queue,device,scene,data.get(),plan.remaining);
+                plan.verify=[check,&rejectedLod](VoxelChunkKey key,const uint8_t* samples) {
+                    if(check(key,samples)) return true;
+                    rejectedLod=key.lod;
+                    return false;
+                };
+            }
             TerrainProgress progress;
-            if(!plan.run(composed,base,target,progress)) throw std::runtime_error(progress.message);
+            const auto prior=store.generation();
+            const auto committed=plan.run(composed,base,target,progress);
+            if(mustReject) {
+                if(committed || !rejectedLod || store.generation()!=prior || !store.layerList().empty())
+                    throw std::runtime_error("Unsafe split was not withdrawn at a filtered level");
+                std::printf("DX12 overlapping cutter split rejected at L%u, journal unchanged\n",rejectedLod);
+                return;
+            }
+            if(!committed) throw std::runtime_error(progress.message);
             for(auto root:plan.roots) for(auto member:plan.tree.subtree(root))
                 scene.destroy(plan.tree.find(member)->entity);
         };
-        bake({10,20},2);
+        // The live coarse path filters after subtraction. Moving an
+        // overlapping cutter after the filter alters the density and must
+        // roll back even when every L0 sample is unchanged.
+        bake({10,20},2,true);
+        if(extract("rejected.obj")!=live) throw std::runtime_error("Rejected bake changed density or OBJ");
+        // The later sphere is disjoint from the earlier mesh in this same
+        // 32-cubed page. Move it first, then bake the interacting pair.
+        bake({20},2);
         if(extract("partial.obj")!=live) throw std::runtime_error("Partial bake changed density or OBJ");
-        bake({30},3);
+        bake({10,30},3);
         if(extract("baked.obj")!=live) throw std::runtime_error("Bake changed density or OBJ");
-        auto& store=data->terrain();
         auto tx=store.begin();
         std::atomic<bool> cancel{false};
         if(!tx || !tx->mergeVoxelLayers({3,2},cancel) || !tx->commit(42))

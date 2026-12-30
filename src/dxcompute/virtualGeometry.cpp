@@ -546,7 +546,7 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
             if (traceDecisions())
                 Residency::trace("vistaProtected",c.key,{c.demand.effective,0,c.demand.priority});
         }
-    if (pendingRevision_ || (editCoverage_ && (published || stats_.dirty || residency_.newInvalidation())))
+    if (pendingRevision_)
         residency_.retainForHandoff(visible_,needed,minimumLod_);
     // A cut just beyond the world can briefly leave no draw demands.
     // Keep the normal 24-tick idle grace period for a reverse drag too.
@@ -558,7 +558,7 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
     vgtrace::mark("Residency plan",needed.size());
     const auto dirtyLimit = focus == kInvalidPageKey ? grants_.refresh : grants_.sculpt;
     residency_.plan(plan_, needed, grants_.camera, dirtyLimit,
-                    AdaptiveResidency::retainSince(tick_,retain), focus, &visible_, device_->integratedProfile(), grants_.current, editCoverage_);
+                    AdaptiveResidency::retainSince(tick_,retain), focus, &visible_, device_->integratedProfile(), grants_.current);
     if (traceDecisions()) {
         traceVistaPlan(plan_);
         tracePage("vistaPending", {}, unsigned(protected_.size()), pendingRevision_);
@@ -699,7 +699,7 @@ void VirtualGeometryManager::flipTables() {
     front_ = 1-front_;
     residency_.flip();
     const auto ready = [&](Key k){
-        return editCoverage_?residency_.readyForEditCover(k):residency_.readyForHandoff(k);
+        return residency_.readyForHandoff(k);
     };
     unsigned held=0;
     previous_.swap(visible_);

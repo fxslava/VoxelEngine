@@ -105,7 +105,6 @@ namespace dxcompute {
         unsigned vertexBytes_ = 60;
         Mesh mesh_;
         GeometryBudget grants_;
-        const bool editCoverage_=core::graphicsOption("ISOLITH_GEO_EDIT_COVERAGE",1,0,1)!=0;
         Microsoft::WRL::ComPtr<ID3D12QueryHeap> elapsed_;
         uint64_t frequency_ = 0;
         std::unique_ptr<GeometryTrace> trace_;

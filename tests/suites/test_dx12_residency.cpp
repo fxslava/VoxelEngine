@@ -774,7 +774,7 @@ TEST(GeometryBudget, SharedLimitReservesFocusAndCameraProgress) {
     EXPECT_EQ(ledger.refreshes().size(),8u);
 }
 
-TEST_F(Dx12Residency, EditCoverageMixesVisibleFallbackAndFineRefreshes) {
+TEST_F(Dx12Residency, EditRefreshKeepsVisibleFinePagesFirst) {
     using namespace compute::svo;
     std::vector<NeededChunk> leaves;
     std::unordered_set<PageKey> selected;
@@ -790,25 +790,25 @@ TEST_F(Dx12Residency, EditCoverageMixesVisibleFallbackAndFineRefreshes) {
     for(const auto& op:frame.batch()) ledger.stage(op.addKey,1,true,true);
     ledger.flip();
     for(const auto& c:needed) ledger.dirtyIfChanged(c.key,2);
-    ledger.plan(frame,needed,0,3,UINT64_MAX,kInvalidPageKey,&selected,true,UINT_MAX,true);
+    ledger.plan(frame,needed,0,3,UINT64_MAX,kInvalidPageKey,&selected,true,UINT_MAX);
     ASSERT_EQ(ledger.refreshes().size(),3u);
-    EXPECT_EQ(ledger.refreshes()[0],parentKeyOf(left));
+    EXPECT_EQ(pageKeyLod(ledger.refreshes()[0]),0u);
     EXPECT_EQ(pageKeyLod(ledger.refreshes()[1]),0u);
     EXPECT_EQ(pageKeyLod(ledger.refreshes()[2]),0u);
     ledger.apply(frame.batch(),++tick);
     for(auto k:ledger.refreshes()) ledger.stage(k,2,true,false);
     ledger.flip();
     EXPECT_FALSE(ledger.needsRefresh(left));
-    EXPECT_FALSE(ledger.needsRefresh(parentKeyOf(left)));
+    EXPECT_TRUE(ledger.needsRefresh(parentKeyOf(left)));
     EXPECT_TRUE(ledger.needsRefresh(farPage));
 }
 
-TEST_F(Dx12Residency, OnlyFreshParentsMayTemporarilyReplaceDirtyDraws) {
+TEST_F(Dx12Residency, CleanParentDoesNotDisplaceDirtyVisibleSiblings) {
     using namespace compute::svo;
     step({left,right});
     const auto parent=parentKeyOf(left);
     ledger.dirtyIfChanged(left,2);
-    EXPECT_TRUE(ledger.readyForEditCover(left)); // old parent predates the edit
+    EXPECT_TRUE(ledger.readyForHandoff(left));
     ledger.dirtyIfChanged(parent,2);
     std::vector<NeededChunk> cover{{parent}};
     expandNeededAncestors(cover,SVO_MAX_LODS);
@@ -816,16 +816,16 @@ TEST_F(Dx12Residency, OnlyFreshParentsMayTemporarilyReplaceDirtyDraws) {
     ledger.apply(frame.batch(),++tick);
     ledger.stage(parent,2,true,false);
     ledger.flip();
-    EXPECT_FALSE(ledger.readyForEditCover(left));
-    EXPECT_TRUE(ledger.readyForEditCover(parent));
-    const auto ready=[&](PageKey k){return ledger.readyForEditCover(k);};
+    EXPECT_TRUE(ledger.readyForHandoff(left));
+    EXPECT_TRUE(ledger.readyForHandoff(parent));
+    const auto ready=[&](PageKey k){return ledger.readyForHandoff(k);};
     std::unordered_set<PageKey> visible;
     unsigned held=0;
     EXPECT_EQ(AdaptiveResidency::selectCover({{left},{right}},ready,ready,visible,held),0u);
-    EXPECT_EQ(visible,std::unordered_set<PageKey>{parent});
+    EXPECT_EQ(visible,(std::unordered_set<PageKey>{left,right}));
     ledger.invalidate(world,{{4,4,4},{8,8,8}},false);
     EXPECT_TRUE(ledger.regressesFrom(left,parent));
-    EXPECT_FALSE(ledger.readyForEditCover(parent) && !ledger.needsRefresh(parent));
+    EXPECT_TRUE(ledger.needsRefresh(parent));
 }
 
 TEST_F(Dx12Residency, ProceduralHandoffTracksTransformsWithoutTerrainRevision) {
@@ -883,7 +883,7 @@ TEST(GeometryBudget, BrushFirstRotationIsAPermutationAndHiddenOwnersRemainLast) 
         }
 }
 
-TEST_F(Dx12Residency, EditCoverageLeavesFullOctetsTogetherOnEveryGrant) {
+TEST_F(Dx12Residency, EditRefreshNeverSplitsTheVisibleOctet) {
     using namespace compute::svo;
     std::vector<NeededChunk> needed;
     std::unordered_set<PageKey> selected;
@@ -898,16 +898,14 @@ TEST_F(Dx12Residency, EditCoverageLeavesFullOctetsTogetherOnEveryGrant) {
     for(const auto& op:frame.batch()) ledger.stage(op.addKey,1,true,true);
     ledger.flip();
     for(const auto& c:needed) ledger.dirtyIfChanged(c.key,2);
-    unsigned whole=0,parents=0;
+    unsigned whole=0;
     for(int i=0;i<4;++i) {
-        ledger.plan(frame,needed,0,8,UINT64_MAX,kInvalidPageKey,&selected,true,UINT_MAX,true);
+        ledger.plan(frame,needed,0,8,UINT64_MAX,kInvalidPageKey,&selected,true,UINT_MAX);
         const auto& jobs=ledger.refreshes();
         const auto fine=std::count_if(jobs.begin(),jobs.end(),[](auto k){return pageKeyLod(k)==0;});
         EXPECT_TRUE(fine==0 || fine==8);
         if(fine==8) ++whole;
-        else if(std::find(jobs.begin(),jobs.end(),parentKeyOf(left))!=jobs.end()) ++parents;
         EXPECT_LE(jobs.size(),8u);
     }
     EXPECT_GT(whole,0u);
-    EXPECT_GT(parents,0u);
 }

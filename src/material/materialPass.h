@@ -42,7 +42,10 @@ class MaterialPass {
     const U scheduler=core::graphicsOption("ISOLITH_GEO_SCHEDULER",0,0,2);
     const bool distanceTrace=core::graphicsOption("ISOLITH_GEO_DISTANCE",0,0,1)!=0;
     const bool strategies=gpuDriven;
-    const bool editCoverage=core::graphicsOption("ISOLITH_GEO_EDIT_COVERAGE",1,0,1)!=0;
+    // This controls dirty material job order only. Retain the old material
+    // comparison flag for existing replay scripts without coupling mesh refresh.
+    const bool editCoverage=core::graphicsOption(std::getenv("ISOLITH_MATERIAL_EDIT_COVERAGE")
+        ? "ISOLITH_MATERIAL_EDIT_COVERAGE" : "ISOLITH_GEO_EDIT_COVERAGE",1,0,1)!=0;
     const bool demo=strategies && wave6::readout::label() && !distanceTrace;
     const U bandWords=distanceTrace?32u*6*(strategies?16:12):0;
     wave6::streaming::Controller controller;

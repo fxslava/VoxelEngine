@@ -72,7 +72,6 @@ public:
             return;
         }
         if (dirty.isEmpty()) return;
-        newInvalidation_ = true;
         core::virtualPages::refresh(current_,[&](Key key) {
             const auto query=csgCoarseQueryBounds(
                     world, pageKeyX(key), pageKeyY(key), pageKeyZ(key), pageKeyLod(key));
@@ -100,7 +99,6 @@ public:
         }
     }
 
-    bool newInvalidation() const { return newInvalidation_; }
     bool isResident(Key key) const override { return current_.count(key) != 0; }
     bool needsRefresh(Key key) const override {
         const auto it = current_.find(key);
@@ -129,18 +127,6 @@ public:
         if (it == handoff_.end() || !needsRefresh(key) || !drawable(it->second)) return true;
         return current_.at(key).refreshedWhileHidden &&
                !regressesFrom(key,it->second);
-    }
-
-    // Only request a temporary coarser cover when it is already clean.
-    // selectCover then replaces the entire sibling family in one step.
-    // Never climb to arbitrarily distant LODs solely for an edit.
-    bool readyForEditCover(Key key) const {
-        using namespace compute::svo;
-        if (!readyForHandoff(key)) return false;
-        if (!needsRefresh(key) || pageKeyLod(key)+1>=SVO_MAX_LODS) return true;
-        const auto parent=parentKeyOf(key);
-        return !drawable(parent) || needsRefresh(parent) ||
-               current_.at(parent).bakedAt<current_.at(key).changedAt;
     }
 
     // If camera refinement contracts while a coarser run is dirty,
@@ -211,7 +197,7 @@ public:
               unsigned refreshBudget = 8, uint64_t retainSince = UINT64_MAX,
               Key focus = compute::svo::kInvalidPageKey,
               const std::unordered_set<Key>* selected = nullptr, bool groupFocus = false,
-              unsigned frameLimit = UINT_MAX, bool editCoverage=false) {
+              unsigned frameLimit = UINT_MAX) {
         using namespace compute::svo;
         frame.phase1(needed, *this);
         if (frameLimit != UINT_MAX) {
@@ -262,26 +248,13 @@ public:
             if (nearParentAxis(pageKeyX(focus),pageKeyX(parent)) && nearParentAxis(pageKeyY(focus),pageKeyY(parent)) &&
                 nearParentAxis(pageKeyZ(focus),pageKeyZ(parent))) nearTip.insert(c.key);
         }
-        std::unordered_set<Key> coverage;
-        if (editCoverage && selected && frame.refreshes().size()>refreshBudget) {
-            for (const auto& c:frame.refreshes()) {
-                if (!selected->count(c.key) || pageKeyLod(c.key)+1>=SVO_MAX_LODS) continue;
-                // The selected level might itself cover an incomplete
-                // family. Service it directly before asking for ancestors.
-                if (pageKeyLod(c.key)) coverage.insert(c.key);
-                const auto parent=parentKeyOf(c.key);
-                if (needsRefresh(parent)) coverage.insert(parent);
-            }
-        }
-        const size_t count = frame.takeRefresh(refreshBudget, focus, UINT32_MAX, selected, &nearTip, groupFocus,
-                                               editCoverage?&coverage:nullptr);
+        const size_t count = frame.takeRefresh(refreshBudget, focus, UINT32_MAX, selected, &nearTip, groupFocus);
         for (size_t i = 0; i < count; ++i)
             refresh_.push_back(frame.refreshes()[i].key);
     }
 
     void apply(const std::vector<compute::svo::GeometryOperation>& ops, uint64_t tick) {
         using namespace compute::svo;
-        newInvalidation_ = false;
         lastSubmission_ = tick;
         next_ = current_;
         const auto release = [&](Key key, const char* reason) {
@@ -362,7 +335,6 @@ public:
 private:
     Table current_, next_;
     uint64_t lastSubmission_ = 0;
-    bool newInvalidation_ = false;
     unsigned limit_;
     std::unordered_map<Key,Key> handoff_;
     std::vector<Key> retire_, refresh_;

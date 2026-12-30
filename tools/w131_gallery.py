@@ -16,6 +16,13 @@ def pair(title, left, right, note, ui=True):
         # comparisons available while other suites are still running.
         folders = sorted(root.glob(case), key=lambda f:f.stat().st_mtime, reverse=True)
         for folder in folders:
+            # Editor exit is only the first check. Require the semantic
+            # assertions for each replay before presenting it for review.
+            evidence = {'fieldinput*':'visualization.json', 'cuts*':'cuts.json',
+                        'mesh*':'placements.json', 'placer*':'placements.json',
+                        'author*/session':'../validation.json', 'stress2':'stability.json'}
+            if case in evidence and not (folder/evidence[case]).is_file():
+                continue
             picture = folder / (f'frame-{n}.png'+('.ui.png' if ui else ''))
             if picture.is_file() and (folder/'args.json').is_file():
                 log = (folder/'engine.log').read_text(encoding="utf-8-sig",errors="replace")
@@ -43,6 +50,8 @@ pair('Paint and apply',(a,125,'Before painting'),(a,201,'Ridge stroke'),
      'Watch the center of the ridge. Color comes from discrete mineral choices in the assigned material.')
 pair('Generator switch',(a,330,'P7a'),(a,355,'P14b'),
      'Compare the sphere on the left. The terrain is still streaming after each switch.')
+pair('Repeated application',('stress2',540,'Applying'),('stress2',957,'Settled'),
+     'The last Apply was at frame 556. Dirty pages reached zero by frame 802 on this run.')
 pair('Field display',('fieldinput*',45,'Selected field'),('fieldinput*',67,'Composite'),
      'The viewport display changes separately from the active painting target.')
 pair('Painting in Lit',('fieldinput*',67,'Composite'),('fieldinput*',116,'Lit stroke'),
@@ -59,8 +68,11 @@ pair('Stamp and rotate',('placer*',45,'Stamp'),('placer*',94,'Pinned frame'),
      'The translucent placement follows a terrain sample. The fixed frame holds contact while the asset rotates.')
 pair('Mesh placement',('mesh*',45,'Preview'),('mesh*',165,'Transform'),
      'The mapped mesh uses the same surface fit and scene history as the primitive.')
-pair('Brush alpha',('local*/held',110,'Brush local'),('world*/held',110,'World tile'),
+pair('Brush alpha',('local*/held',125,'Brush local'),('world*/held',125,'World tile'),
      'Stationary subtractive Clay Buildup uses the same brush with two coordinate frames.',False)
+
+pair('Moving Clay',('local*/moving',125,'Brush local'),('world*/moving',125,'World tile'),
+     'A continuous inverted stroke moves over the same terrain in both views.',False)
 
 page = """<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -71,7 +83,7 @@ header,footer,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 header{border-bottom:1px solid #344448;padding-bottom:15px}
 header b{letter-spacing:.22em;color:#69ded1}small{color:#9eafaf}
 h1{font-size:clamp(21px,2.1vw,32px);font-weight:550;margin:0 auto 0 0}
-nav{display:flex;gap:8px;overflow-x:auto;padding:17px 0}
+nav{display:flex;gap:8px;flex-wrap:wrap;padding:17px 0}
 button,a{background:#212b2f;color:#d4dfde;border:1px solid #344448;border-radius:6px;cursor:pointer;padding:7px 12px;font:inherit;text-decoration:none;white-space:nowrap}
 a:hover,button:hover,button[aria-pressed=true]{color:#101717;background:#76d6c9;border-color:transparent}
 p{margin:6px 0 16px;color:#b5c5c6}.screen{position:relative;margin:0;background:#060b0d;isolation:isolate}
@@ -99,6 +111,7 @@ function position(n){
 function show(i){
  const item=data[i];
  el('title').textContent=item.title;
+ history.replaceState(null, '', '#'+(i+1));
  el('note').textContent=item.note;
  for(const [id,key,link] of [['top','a','openA'],['bottom','b','openB']]){
   const panel=item[key];
@@ -113,7 +126,8 @@ function show(i){
 data.forEach((v,i)=>{const b=document.createElement('button');b.textContent=v.title;b.onclick=()=>show(i);el('tabs').appendChild(b)});
 el('slider').oninput=e=>position(e.target.value);
 el('left').onclick=()=>position(1000);el('right').onclick=()=>position(0);el('split').onclick=()=>position(500);
-show(0);
+const selected=Number(location.hash.slice(1))-1;
+show(data[selected]?selected:0);
 </script></html>"""
 if not items:
     raise SystemExit("No complete comparison pairs")

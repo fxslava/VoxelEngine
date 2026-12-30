@@ -83,6 +83,12 @@ def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots
             env.update(ISOLITH_MATERIAL_EDITOR='1',ISOLITH_MATERIAL_DEMO='1')
         if section_input=='workspace':
             env['ISOLITH_WORKSPACE_INPUT']='1'
+            if env.get('ISOLITH_GEO_FIELD_INPUT')=='1':
+                # Give the first row an unobstructed target on startup. A new
+                # dock can activate Sculpt Layers before the first frame.
+                layout=prefs/'fields.ini'
+                layout.write_text('[Isolith][Workspace]\nPanels=01110110000000000000\nTerrainLayers=0\n')
+                env['ISOLITH_REPLAY_LAYOUT']=str(layout)
         if section_input=='box':
             env['ISOLITH_BOX_INPUT_TRACE']=env.pop('ISOLITH_SECTION_INPUT_TRACE')
         cmd=cmd[:cmd.index('--headless-size')]+['--exit-after-frame',frames,'--initial-camera',*pose]

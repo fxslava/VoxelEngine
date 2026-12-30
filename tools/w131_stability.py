@@ -26,8 +26,16 @@ def verify(folder, cycles):
     rows = list(csv.DictReader((folder/'materials.csv').open()))
     active = [r for r in rows if int(results[0][0]) <= int(r['frame']) <= int(results[-1][0])+3]
     edits = [r for r in active if int(r['invalidated'])]
-    if len(edits)!=cycles or not any(int(r['edit_jobs']) for r in active):
-        raise RuntimeError(f'Expected one invalidating frame per Apply, observed {len(edits)} for {cycles} applies')
+    applied = [int(result[0]) for result in results]
+    if [int(r['frame']) for r in rows if int(r['invalidated'])] != applied:
+        raise RuntimeError("Invalidations did not match the Apply frames")
+    if any(int(r['published_edit_frame']) != int(r['frame']) for r in edits):
+        raise RuntimeError("Stale edit revision")
+    if not any(int(r['edit_jobs']) for r in active):
+        raise RuntimeError("No dependent pages regenerated")
+    if int(rows[-1]['dirty_remaining']):
+        raise RuntimeError(f"Unfinished regeneration after settling, {rows[-1]['dirty_remaining']} pages left")
+    settled = 1 + max((int(r['frame']) for r in rows if int(r['dirty_remaining'])),default=applied[-1]-1)
     if any(int(r['feedback_overflow']) or int(r['edit_jobs']) > int(r['edit_grant']) or
            int(r['published']) > int(r['budget']) for r in rows):
         raise RuntimeError('Invalid grants or feedback overflow')
@@ -35,7 +43,8 @@ def verify(folder, cycles):
         v = sorted(float(r[key]) for r in active)
         return dict(median=statistics.median(v), p95=v[int(.95*len(v))], peak=v[-1])
     summary = dict(exe=record['exe'], cycles=cycles, first=results[0], last=results[-1],
-                   invalidating_frames=len(edits), frames=len(rows), final_dirty=int(rows[-1]['dirty_remaining']),
+                   invalidating_frames=len(edits), frames=len(rows), settled_frame=settled,
+                   final_dirty=int(rows[-1]['dirty_remaining']),
                    camera_us=stats('camera_bake_us'), edit_us=stats('edit_bake_us'),
                    gpu_frame_ms=record.get('events',{}).get('GPU frame'))
     (folder/'stability.json').write_text(json.dumps(summary, indent=2))

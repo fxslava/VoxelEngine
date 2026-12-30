@@ -67,7 +67,7 @@ struct Painter::Impl {
             }
             if(d.id) lanes.push_back({d.id,row.channel,row.weight,row.invert,row.locked||d.locked,hit});
         }
-        if(b.directMask || !stack.normalize || !target) lanes.clear();
+        if(b.directMask || b.density!=DensityMask::None || !stack.normalize || !target) lanes.clear();
         return lanes.empty() || compatible;
     }
     bool normalize(Key key,const Page& prior,Page& page,Batch& writes,Batch& touched) {
@@ -163,7 +163,8 @@ struct Painter::Impl {
                     radius,true,{p[0],p[1],p[2]}));
                 if(w<=0) continue;
                 Value target=brush.value;
-                if(brush.op==Op::Erase) target=field.fallback;
+                if(brush.op==Op::Erase)
+                    target=brush.density==DensityMask::None ? field.fallback : Value{};
                 if(brush.op==Op::Smooth) {
                     target={};
                     const Value taps[]={at(x-1,y,z),at(x+1,y,z),at(x,y-1,z),at(x,y+1,z),
@@ -186,9 +187,15 @@ struct Painter::Impl {
                 }
                 for(int j=0;j<channels(field.role);++j) if(brush.mask&(1u<<j)) {
                     float& v=page[i][j];
-                    if(brush.op==Op::Add) v=std::min(1.f,v+w*target[j]);
-                    else if(brush.op==Op::Subtract) v=std::max(0.f,v-w*target[j]);
-                    else v=w==1 ? target[j] : v+w*(target[j]-v);
+                    const bool reversed=brush.density==DensityMask::Inverted;
+                    if(brush.op==Op::Add || brush.op==Op::Subtract) {
+                        const float step=(brush.op==Op::Add)!=reversed ? w*target[j] : -w*target[j];
+                        v=std::clamp(v+step,0.f,1.f);
+                    } else {
+                        // Smoothing taps are already expressed in storage space.
+                        const float goal=reversed && brush.op!=Op::Smooth ? 1-target[j] : target[j];
+                        v=w==1 ? goal : v+w*(goal-v);
+                    }
                 }
             }
             if(page!=prior) {
@@ -222,6 +229,8 @@ bool Painter::begin(Id id,const Brush& b) {
     auto& s=*impl;
     if(s.running) return false;
     s.field=s.db.get(id);
+    if(b.density!=DensityMask::None && (s.field.role==Role::Color || s.field.role==Role::Colormap))
+        return false;
     s.plane=overlay();
     if(!s.field.id || s.field.locked || !(b.radius>0 && b.radius<=24*s.field.pitch()) ||
        !(b.spacing>0 && b.spacing<=2) || !(b.falloff>=0 && b.falloff<=1) ||

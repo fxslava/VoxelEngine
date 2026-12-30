@@ -4,12 +4,20 @@
 #include <string>
 
 namespace editor {
-enum class PaintTool { Mask, Terrain, Colorize };
+enum class PaintTool { Mask, Terrain, Colorize, Density, VegetationColor };
+inline bool distributionTool(PaintTool tool) {
+    return tool==PaintTool::Density || tool==PaintTool::VegetationColor;
+}
+inline bool colorTool(PaintTool tool) {
+    return tool==PaintTool::Colorize || tool==PaintTool::VegetationColor;
+}
 inline const char* paintToolName(PaintTool tool) {
     switch(tool) {
         case PaintTool::Mask: return "Voxel Mask Brush";
         case PaintTool::Terrain: return "Terrain Layer Brush";
         case PaintTool::Colorize: return "Colorize Brush";
+        case PaintTool::Density: return "Vegetation Density Brush";
+        case PaintTool::VegetationColor: return "Vegetation Color Brush";
     }
     return "";
 }
@@ -26,7 +34,10 @@ struct PrimarySelection {
     void linkField(const Stack& stack) {
         *this={0,0,field};
         for(const auto& row:stack.layers) resolve(row.id,row.field,row.channel,row.locked);
-        for(const auto& row:stack.distributions) resolve(row.id,row.field,row.channel,row.locked);
+        for(const auto& row:stack.distributions) {
+            resolve(row.id,row.field,row.channel,row.locked);
+            if(row.vegetationColor!=row.field) resolve(row.id,row.vegetationColor,0,row.locked);
+        }
         for(const auto& row:stack.colors) {
             resolve(row.id,row.field,0,row.locked);
             if(row.mask!=row.field) resolve(row.id,row.mask,row.channel,row.locked);
@@ -48,7 +59,7 @@ struct Workspace {
     PrimarySelection selection;
     bool scrollField=false,scrollLayer=false;
     PaintTool paintTool=PaintTool::Mask;
-    bool createPaintLayer=false;
+    bool createPaintLayer=false, revealTerrainLayers=false;
     int paintLayerHistory=0;
     bool undoPaintLayer=false, redoPaintLayer=false;
     std::string paintNotice;

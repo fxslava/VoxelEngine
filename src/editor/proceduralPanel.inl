@@ -210,9 +210,44 @@ void ProceduralPanel::paint(const Assignment& row,TerrainPanel* terrain,Viewport
 
 void ProceduralPanel::createPaintLayer(EditorScene& scene,ViewportPanel& viewport) {
     auto& w=viewport.workspace;
-    if(!viewport.isFieldMode() || w.paintTool!=PaintTool::Colorize) return;
+    if(!viewport.isFieldMode() || (w.paintTool!=PaintTool::Colorize && !distributionTool(w.paintTool))) return;
     if(!idle || draft.stack!=mat::current() || !mat::valid(draft.stack)) {
         w.paintNotice="Finish the current edit before creating a paint layer.";
+        return;
+    }
+    if(distributionTool(w.paintTool)) {
+        auto* row=activeRow();
+        if(!row || paintLayer(w.paintTool,w.selection,draft.stack)!=row ||
+           paintField(w.paintTool,*row) || !row->enabled || row->locked || row->weight<=0 || row->uri.empty()) {
+            w.paintNotice="Choose an enabled, unlocked distribution with an unbound field.";
+            return;
+        }
+        auto& data=core::fields::library();
+        core::fields::Desc d;
+        const bool color=w.paintTool==PaintTool::VegetationColor;
+        const auto stem=(row->name.size()<=200 ? row->name : std::string("Vegetation"))+(color ? " tint" : " density");
+        d.name=stem;
+        const auto all=data.list();
+        for(unsigned n=2;std::any_of(all.begin(),all.end(),[&](const auto& f){return f.name==d.name;});++n)
+            d.name=stem+" "+std::to_string(n);
+        if(color) {
+            d.role=core::fields::Role::Color;
+            d.format=core::fields::Format::RGBA8;
+        }
+        const auto id=data.create(d);
+        if(!id) { w.paintNotice=data.error(); return; }
+        if(color) row->vegetationColor=id;
+        else {
+            row->field=id;
+            row->channel=0;
+            row->invert=false;
+        }
+        commit(scene);
+        past.back().paintLayer=row->id;
+        past.back().createdField=id;
+        selectPaintLayer(w,w.paintTool,*row);
+        w.paintNotice.clear();
+        w.focusViewport=true;
         return;
     }
     if(draft.stack.colors.size()>=mat::maxLayers) {
@@ -402,7 +437,7 @@ bool ProceduralPanel::dropDistribution(std::string& target) {
     if(ImGui::BeginDragDropTarget()) {
         if(auto* payload=ImGui::AcceptDragDropPayload(kAssetDragDropId)) {
             auto* entry=catalogue->find(static_cast<const char*>(payload->Data));
-            if(entry && (entry->kind==AssetKind::Technical || entry->kind==AssetKind::Mesh)) {
+            if(entry && entry->kind==AssetKind::Distribution) {
                 target=entry->uri;
                 changed=true;
             }
@@ -548,7 +583,12 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
     auto& w=viewport.workspace;
     if(w.selection.ambiguous()) ImGui::TextWrapped("Shared mask. Choose a terrain layer to select its channel.");
     auto inspect=[&] {
-        if(auto* row=activeRow()) w.chooseLayer(row->id,row->field,row->channel,row->locked);
+        if(auto* row=activeRow()) {
+            const bool tint=viewport.isFieldMode() && w.paintTool==PaintTool::VegetationColor &&
+                std::any_of(stack.distributions.begin(),stack.distributions.end(),[&](const auto& item){return item.id==row->id;});
+            if(tint) selectPaintLayer(w,w.paintTool,*row);
+            else w.chooseLayer(row->id,row->field,row->channel,row->locked);
+        }
         ImGui::MarkIniSettingsDirty();
     };
     ImGui::Checkbox("Normalize geological weights",&stack.normalize);
@@ -640,7 +680,13 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
         }
         ImGui::EndDisabled();
         ImGui::SameLine();
-        if(distribution) ImGui::TextDisabled("%zu",rows.size());
+        if(distribution) {
+            ImGui::TextDisabled("%zu",rows.size());
+            const auto meshes=std::count_if(rows.begin(),rows.end(),[](const auto& row) {
+                return row.enabled && row.weight>0 && row.uri.rfind("dist://",0)==0;
+            });
+            if(meshes>16) ImGui::TextWrapped("Only sixteen mesh distributions fit the active draw list.");
+        }
         else ImGui::TextDisabled("%zu / %u",rows.size(),limit);
         if(rows.size()>limit) ImGui::TextWrapped("Only the first eight enabled assignments are rendered.");
         for(auto& row:rows) {
@@ -717,7 +763,7 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
             if(ImGui::Selectable("Grass (built-in)",row.uri==mat::grassUri)) row.uri=mat::grassUri;
             if(ImGui::Selectable("None",row.uri.empty())) row.uri.clear();
             for(auto& entry:catalogue->entries()) {
-                if(entry.kind!=AssetKind::Technical && entry.kind!=AssetKind::Mesh) continue;
+                if(entry.kind!=AssetKind::Distribution || entry.uri==mat::grassUri) continue;
                 ImGui::PushID(entry.uri.c_str());
                 if(ImGui::Selectable(entry.displayName.c_str(),row.uri==entry.uri)) row.uri=entry.uri;
                 ImGui::PopID();
@@ -725,6 +771,19 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
             ImGui::EndCombo();
         }
         dropDistribution(row.uri);
+        ImGui::SetItemTooltip("Convert a static mesh in Asset Manager, then drag the Distribution Asset here.");
+        ImGui::Checkbox("Lock painting",&row.locked);
+        auto& db=core::fields::library();
+        const auto tint=db.get(row.vegetationColor);
+        if(ImGui::BeginCombo("Vegetation color",tint.id?tint.name.c_str():(row.vegetationColor?"Missing field":"None"))) {
+            if(ImGui::Selectable("None",!row.vegetationColor)) row.vegetationColor=0;
+            for(const auto& f:db.list()) if(isColor(f.role)) {
+                ImGui::PushID(core::uuidToString(f.id).c_str());
+                if(ImGui::Selectable(f.name.c_str(),row.vegetationColor==f.id)) row.vegetationColor=f.id;
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+        }
     } else {
         ImGui::Checkbox("Lock weight",&row.locked);
         chooseAsset("Material",row.asset);
@@ -736,7 +795,7 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
     }
     auto& maskId=color ? row.mask : row.field;
     auto mask=core::fields::library().get(maskId);
-    if(ImGui::BeginCombo("Mask",mask.id?mask.name.c_str():(maskId?"Missing field":"None"))) {
+    if(ImGui::BeginCombo(distribution ? "Density mask" : "Mask",mask.id?mask.name.c_str():(maskId?"Missing field":"None"))) {
         if(ImGui::Selectable("None",!maskId)) { maskId=0; row.channel=0; row.invert=false; }
         for(const auto& field:core::fields::library().list()) {
             if(isColor(field.role) || (!distribution && field.role==core::fields::Role::Vegetation)) continue;
@@ -766,8 +825,38 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
     ImGui::EndDisabled();
     if((maskId || (!distribution && !color)) && (!count || int(row.channel)>=count)) ImGui::TextDisabled("Select a mask and a valid channel.");
     slider(color?"Opacity":distribution?"Density":"Weight",row.weight,0,color?1.f:16.f);
+    if(distribution) {
+        ImGui::BeginDisabled(!row.enabled || row.locked || row.weight<=0 || row.uri.empty());
+        auto brush=[&](PaintTool tool,const char* paintLabel,const char* createLabel) {
+            const bool bound=paintField(tool,row)!=0;
+            if(ImGui::Button(bound ? paintLabel : createLabel)) {
+                selectPaintLayer(viewport.workspace,tool,row);
+                viewport.selectPaintTool(tool);
+                viewport.workspace.createPaintLayer=!bound;
+            }
+        };
+        brush(PaintTool::Density,"Paint density","Create density mask");
+        brush(PaintTool::VegetationColor,"Paint vegetation color","Create vegetation color field");
+        ImGui::EndDisabled();
+        if(!row.field) ImGui::TextWrapped("An assigned mask replaces source suitability. New masks start empty.");
+        if(!viewport.workspace.paintNotice.empty()) ImGui::TextWrapped("%s",viewport.workspace.paintNotice.c_str());
+        if(ImGui::CollapsingHeader("Placement and tint",ImGuiTreeNodeFlags_DefaultOpen)) {
+            auto range=[](const char* label,float& lo,float& hi,float step,float floor,float ceiling) {
+                ImGui::DragFloatRange2(label,&lo,&hi,step,floor,ceiling,"%.2f",nullptr,ImGuiSliderFlags_AlwaysClamp);
+                lo=std::clamp(lo,floor,ceiling);
+                hi=std::clamp(hi,lo,ceiling);
+            };
+            ImGui::PushItemWidth(-113);
+            range("Scale",row.scaleMin,row.scaleMax,.01f,.01f,100.f);
+            range("Yaw (deg)",row.yawMin,row.yawMax,1,-360,360);
+            range("Slope (deg)",row.slopeMin,row.slopeMax,.5f,0,90);
+            range("Elevation (m)",row.elevationMin,row.elevationMax,.25f,-100000,100000);
+            ImGui::SliderFloat("Terrain tint",&row.inheritance,0,1,"%.2f",ImGuiSliderFlags_AlwaysClamp);
+            ImGui::PopItemWidth();
+        }
+    }
     if(distribution && row.uri==mat::grassUri && ImGui::CollapsingHeader("Grass tint")) {
-        ImGui::TextWrapped("Shared by all built-in Grass layers. View in Full lighting.");
+        ImGui::TextWrapped("Built-in Grass layers share the blade lattice and these material settings. View in Full lighting.");
         drawGrassControls(grass);
     }
     const auto index=size_t(&row-rows.data());
@@ -965,6 +1054,10 @@ void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPane
     }
     const bool before=open,beforeLayers=showLayers;
     idle=editable && !scene.fileBusy() && !(terrain && terrain->busy());
+    if(w.revealTerrainLayers) {
+        w.revealTerrainLayers=false;
+        showLayers=revealLayers=true;
+    }
     if(w.createPaintLayer) {
         w.createPaintLayer=false;
         createPaintLayer(scene,viewport);
@@ -981,8 +1074,10 @@ void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPane
     if(restorePaintSelection) {
         restorePaintSelection=false;
         draft.layer=restoredLayer;
-        if(auto* row=activeRow()) w.chooseLayer(row->id,row->field,row->channel,row->locked);
-        else w.chooseField(0);
+        if(auto* row=activeRow()) {
+            if(distributionTool(w.paintTool) && !row->uri.empty()) selectPaintLayer(w,w.paintTool,*row);
+            else w.chooseLayer(row->id,row->field,row->channel,row->locked);
+        } else w.chooseField(0);
     }
     w.undoPaintLayer=canHistory(false) && past.back().paintLayer && past.back().paintLayer==w.selection.layer;
     w.redoPaintLayer=canHistory(true) && future.back().paintLayer;
@@ -1080,9 +1175,13 @@ void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPane
             auto& choice=w.selection;
             // Keep a directly selected colorization mask while inspecting
             // its parent. Its primary color reference is independently editable.
-            const auto field=choice.field && choice.field==row->mask ? row->mask : row->field;
-            if(choice.layer!=row->id || choice.field!=field || choice.channel!=row->channel || choice.locked!=row->locked)
-                w.chooseLayer(row->id,field,row->channel,row->locked);
+            const bool tint=(choice.field && choice.field==row->vegetationColor) ||
+                (!row->uri.empty() && viewport.isFieldMode() && w.paintTool==PaintTool::VegetationColor);
+            const auto field=tint ? row->vegetationColor :
+                choice.field && choice.field==row->mask ? row->mask : row->field;
+            const auto lane=tint ? 0u : row->channel;
+            if(choice.layer!=row->id || choice.field!=field || choice.channel!=lane || choice.locked!=row->locked)
+                w.chooseLayer(row->id,field,lane,row->locked);
             scene.clearSelection();
         } else viewport.clearPrimary();
     }

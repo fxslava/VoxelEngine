@@ -1213,6 +1213,16 @@ static bool actionIcon(const char* label, int symbol, bool on, ImU32 accent, con
             line(4,y,16,y+6,ink);
             line(16,y+6,28,y,ink);
         }
+    } else if(symbol==5 || symbol==6) {
+        line(15,26,15,12,ink);
+        pen->AddQuadFilled(pt(15,16),pt(16,9),pt(26,5),pt(23,14),cue);
+        pen->AddQuadFilled(pt(15,21),pt(7,19),pt(4,10),pt(13,14),ink);
+        if(symbol==5) {
+            for(int x:{7,15,23}) pen->AddCircleFilled(pt(x,26),2,cue);
+        } else {
+            pen->AddCircleFilled(pt(23,22),4,IM_COL32(255,123,98,255));
+            pen->AddCircleFilled(pt(27,16),3,IM_COL32(250,201,87,255));
+        }
     } else {
         pen->AddCircle(pt(16,16),11,ink,28,1.8f);
         pen->AddCircleFilled(pt(16,10),3,IM_COL32(255,123,98,255));
@@ -1266,6 +1276,10 @@ void TerrainPanel::toolbar(EditorCamera& camera,ViewportPanel& v,EditorShortcuts
     paintIcon(PaintTool::Terrain,3,SectionReplay::LayerBrush,"Paint a geological layer's assigned weight in Lit.");
     ImGui::SameLine();
     paintIcon(PaintTool::Colorize,4,SectionReplay::ColorBrush,"Paint or erase color and coverage in Lit.");
+    ImGui::SameLine();
+    paintIcon(PaintTool::Density,5,SectionReplay::DensityBrush,"Paint or erase distribution density. Use Full lighting to view vegetation.");
+    ImGui::SameLine();
+    paintIcon(PaintTool::VegetationColor,6,SectionReplay::VegetationColorBrush,"Paint or erase vegetation tint without changing density.");
     group("Inspect");
     if(actionIcon("Cross Section",0,mode.section,teal,"Cut terrain at camera focus. Drag the cyan arrow to move the plane.")) {
         fields.toggleSection(camera);

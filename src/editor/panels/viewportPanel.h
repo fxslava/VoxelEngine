@@ -120,7 +120,8 @@ namespace editor {
             workspace.selectPaintTarget=true;
             workspace.paintTool=tool;
             workspace.paintNotice.clear();
-            brushes->select(tool==PaintTool::Colorize ? BrushController::Family::Color : BrushController::Family::Scalar);
+            using Family=BrushController::Family;
+            brushes->select(distributionTool(tool) ? Family::Distribution : colorTool(tool) ? Family::Color : Family::Scalar);
         }
         void setFieldMode(bool enabled) {
             if(enabled) selectPaintTool(workspace.paintTool);

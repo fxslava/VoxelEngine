@@ -55,7 +55,7 @@ private:
     void select(ViewportPanel&,core::fields::Id);
     void syncSelection(EditorScene&,ViewportPanel&);
     PaintVisualization visualization;
-    PrimarySelection remembered[3]{};
+    PrimarySelection remembered[int(PaintTool::VegetationColor)+1]{};
     core::fields::Id lastPrimary=0;
     core::fields::Id targetLayer=0;
     PaintTool currentTool=PaintTool::Mask;

@@ -9,8 +9,7 @@ digits, underscores or hyphens and Windows compares them case-insensitively.
 From the development checkout in PowerShell, with the verified map prepared:
 
 ```powershell
-$env:ISOLITH_MCP_INSTANCE='S03'
-./out/dev/src/editor/LaunchMountain.cmd
+./tools/isolith_mcp/launch.ps1 -Mode MCP -Instance S03
 ```
 
 Add this stdio entry to a client that accepts `mcpServers`. Adjust the checkout
@@ -76,3 +75,62 @@ client at a time for multi-call transactions.
 Run `py -3.12 -B test_protocol.py -v` for device-free lifecycle, discovery,
 cancellation, offline handling and local named pipe framing tests. The pipe test
 uses a temporary peer and does not qualify the native editor.
+
+## Native launcher and bunker
+
+Run the following from the integration worktree with a verified Release build.
+The launcher obtains the workspace adapter lock for the editor lifetime. Run the
+client in a second terminal. The default instance name is the slot ID. Mountain
+and Bunker expose a pipe only with `-EnableMcp`. MCP mode opens stock Mountain
+with the pipe enabled. Use one editor at a time on this workstation.
+
+```powershell
+./tools/isolith_mcp/launch.ps1 -Mode Bunker -EnableMcp
+```
+
+For a new build, prepare the local collection once. Use Blender 5.3's full
+executable path if it isn't on PATH. The inventory and sources must stay
+together in their original locations during conversion. Keep the generated
+assets/terran directory beside assets/scenes in the private runtime. This
+step writes the twelve processed assets and requires no online service.
+
+```powershell
+py -3.12 -B tools/terran_source_audit.py C:/testTripo/Terran_Bunker ../tmp/sources.json
+blender --background --factory-startup --python-exit-code 1 --python tools/terran_blender.py -- ../tmp/sources.json out/dev/src/editor
+```
+
+To reconstruct the bunker, launch in MCP mode with clean Mountain, then run
+the following once with a fresh scene name and evidence directory.
+
+```powershell
+py -3.12 -B tools/isolith_mcp/bunker.py --instance S03 --name SecondBunker.scene --output ../reports/second
+```
+
+Use bunker.py for replay. It generates modular static mesh inputs, resolves
+new asset IDs, samples the actual terrain and waits on specific operations.
+Only public MCP calls change the scene. The resulting requests.jsonl records
+the successful calls and their measured durations. If interrupted, inspect
+the document before starting a fresh run. Scene creation forks the open
+document. Keep the document's layer sidecars and imported textures with it.
+For review, open the default UndergroundBunker with MCP enabled and run
+
+```powershell
+py -3.12 -B tools/isolith_mcp/walk.py --instance S03 --output ../reports/route.json
+py -3.12 -B tools/isolith_mcp/bunker.py --instance S03 --review --output ../reports/review-new
+```
+
+Review checks clearance, saves three viewport captures and exercises Outliner
+duplication, undo and redo. It leaves the object count unchanged and may set
+the dirty flag. Close that test session without saving. Review and walk use
+session-only free flight and restore contact and flight speed. The final pose
+remains in the viewport.
+
+## Command boundaries
+
+See [authoring](../../docs/mcp-author.md) and [spatial operations](../../docs/mcp-spatial.md).
+Use history begin, then up to 128 reversible entity edits, then commit or cancel
+from the same client. Edits are staged until commit, so reads cannot preview
+uncommitted changes. A staging lease expires after two minutes. Prefer a single
+batch for short assemblies. Terrain, field and material histories are separate.
+Use status waits and operation IDs for asynchronous work. Global streaming can
+remain active throughout.

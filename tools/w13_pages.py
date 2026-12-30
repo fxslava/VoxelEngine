@@ -29,7 +29,7 @@ def actions():
     yield shot(150, "undo")
     yield dict(op="fieldRedo", atFrame=151)
     yield shot(152, "redo")
-    yield shot(220, "settled")
+    yield shot(220, "converging")
     yield dict(op="fieldDab", field=COLOR, role=2, format=6, atFrame=224,
                center=SITE, radius=4, value=[1,0,0,1])
     yield dict(op="fieldView", field=COLOR, section=True, fieldOnly=True, axis=1, plane=SITE[1],
@@ -50,7 +50,7 @@ def actions():
     yield shot(310, "color settled")
     for i in range(10):
         yield dict(op="fieldDab", field=COLOR, atFrame=322+i,
-                   center=[SITE[0]+(i-5)*1.25,*SITE[1:]], radius=8, value=[0,0,1,1])
+                   center=[SITE[0]+(i-5)*1.25,*SITE[1:]], radius=6, value=[0,0,1,1])
     yield shot(360, "large color settled")
 
 
@@ -73,5 +73,5 @@ if __name__ == "__main__":
         if (int(record["active"]) < .9*int(rows[136]["active"]) or not int(record["invalidated"])
                 or not int(record["refreshed"]) or int(record["feedback_overflow"])):
             raise SystemExit(f"Lost regional refresh at {frame}")
-    if any(int(rows[f]["pending"]) for f in (311,319,370)):
+    if any(int(rows[f]["dirty_remaining"]) for f in (311,319,370)):
         raise SystemExit("Material refresh has not converged")

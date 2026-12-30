@@ -12,13 +12,14 @@ static const uint GP_MAX_JOBS=16384u;
 static const uint GP_DIRTY=97u<<20;
 static const uint GP_REFRESH_ORD=99u<<20;
 static const uint GP_REFRESH_COUNT=101u<<20;
-static const uint GP_REFRESH_PREFIX=GP_REFRESH_COUNT+256u;
-// Three sets of eight wait-time bins for active brush, trajectory and
+static const uint GP_REFRESH_PREFIX=GP_REFRESH_COUNT+1024u;
+// Three sets of 64 spatial bins for active brush, trajectory and
 // filtering boundaries. Coarse-to-fine support and hidden owners follow.
-static const uint GP_SUPPORT_BIN=24u, GP_HIDDEN_BIN=37u, GP_REFRESH_BINS=50u;
+static const uint GP_SUPPORT_BIN=192u, GP_HIDDEN_BIN=205u, GP_REFRESH_BINS=218u;
 static const uint GP_VISIBILITY=102u<<20; // uint2 last visible closure, direct tap
 static const uint GP_EDIT_HISTORY=106u<<20; // uint2 first dirty, latest core intersection
 static const uint GP_LAST_REBAKE=110u<<20;
+static const uint GP_RADIUS_BIN=113u<<20; // current stroke footprint
 static const uint GP_JOB_VISIBILITY=112u<<20; // per camera admission
 // Header words 36..47. Times refer to the latest coalesced revision in
 // frames. Publication and retirement share a single ordered direct queue.

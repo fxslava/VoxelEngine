@@ -121,11 +121,12 @@ void GPClear(uint i:SV_DispatchThreadID) {
 // One outstanding record per physical owner, independent of stroke length.
 // The latest source always supersedes the earlier one. Keep the first
 // request time for fairness, and the last core hit through trailing halos.
-void gpMarkDirty(uint slot,bool core) {
+void gpMarkDirty(uint slot,bool core,uint radius) {
     uint2 history=GP_STATE.Load2(GP_EDIT_HISTORY+8*slot);
     if(GP_STATE.Load(GP_DIRTY+4*slot)) gpAppend(GP_COALESCED);
     else history=uint2(gpFrame(),0);
     if(core) history.y=gpFrame();
+    if(core || !history.y) GP_STATE.Store(GP_RADIUS_BIN+4*slot,radius);
     GP_STATE.Store2(GP_EDIT_HISTORY+8*slot,history);
     GP_STATE.Store(GP_DIRTY+4*slot,gpFrame());
     gpAppend(64);
@@ -148,18 +149,25 @@ void GPInvalidate(uint i:SV_DispatchThreadID) {
     float radius=geoSupportRadius(pitch,support.x,support.y);
     float3 pad=.00001f*(1.f+abs(w6Grid.xyz)+abs(lo)+radius);
     bool halo=false;
+    uint distanceBin=63;
     [loop] for(uint j=0;j<extraData;++j) {
         float3 a=asfloat(RawBuffers[vbIdx].Load3(32*j));
         float3 b=asfloat(RawBuffers[vbIdx].Load3(32*j+12));
         if(all(hi+radius+pad>=a) && all(lo-radius-pad<=b)) {
+            // Adjacent taps must land together for a complete shading
+            // footprint. Rank concentric shells before arbitrary slot IDs.
+            float extent=max(4.*pitch,max(b.x-a.x,max(b.y-a.y,b.z-a.z)));
+            float dist=length((lo-a)+(hi-b))/extent;
+            uint shell=uint(63.*saturate(dist*.67));
             if(all(hi+pitch+pad>=a) && all(lo-pitch-pad<=b)) {
-                gpMarkDirty(i,true);
+                gpMarkDirty(i,true,shell);
                 return;
             }
+            distanceBin=min(distanceBin,shell);
             halo=true;
         }
     }
-    if(halo) gpMarkDirty(i,false);
+    if(halo) gpMarkDirty(i,false,distanceBin);
 }
 
 [numthreads(256,1,1)]
@@ -362,7 +370,8 @@ uint gpRefreshPriority(uint slot,uint lod) {
     bool trajectory=dirty.y && gpFrame()-dirty.y<GP_RETAIN;
     uint tier=dirty.y==gpFrame()?0u:trajectory?1u:2u;
     uint wait=gpFrame()-dirty.x;
-    return 8u*tier+7u-min(7u,wait);
+    uint shell=GP_STATE.Load(GP_RADIUS_BIN+4*slot);
+    return 64u*tier+shell-min(shell,wait/4u);
 }
 
 [numthreads(256,1,1)]
@@ -438,11 +447,12 @@ void GPScan(uint lane:SV_GroupIndex) {
         bool valid=!GP_STATE.Load(12);
         uint count=valid?min(gpBudget(),min(supply,misses)):0u;
         uint renew=valid?min(dirty,gpEditBudget()):0u;
-        // Restore a small number of last-resort visible roots concurrently
+        // Restore visible fallback footprints concurrently
         // with the direct taps. Never serialize the batch by mip level.
-        uint roots=GP_STATE.Load(GP_REFRESH_COUNT+4*GP_SUPPORT_BIN);
-        uint reserve=renew>=2?max(1u,renew/8u):uint((gpFrame()&7u)==0);
-        GP_STATE.Store(80,min(roots,min(renew,reserve)));
+        uint support=GP_STATE.Load(GP_REFRESH_PREFIX+4*GP_HIDDEN_BIN)
+                    -GP_STATE.Load(GP_REFRESH_PREFIX+4*GP_SUPPORT_BIN);
+        uint reserve=renew>=2?max(1u,renew/3u):uint((gpFrame()&7u)==0);
+        GP_STATE.Store(80,min(support,min(renew,reserve)));
         GP_STATE.Store(68,count);
         GP_STATE.Store(72,dirty);
         GP_STATE.Store(76,renew);
@@ -483,7 +493,10 @@ void GPPick(uint i:SV_DispatchThreadID) {
             // Rotate the reserved prefix ahead of direct work without
             // creating holes or changing the order of the other bins.
             if(bin<GP_SUPPORT_BIN) rank+=reserve;
-            else if(bin==GP_SUPPORT_BIN && ordinal<reserve) rank=ordinal;
+            else {
+                uint offset=rank-GP_STATE.Load(GP_REFRESH_PREFIX+4*GP_SUPPORT_BIN);
+                if(offset<reserve) rank=offset;
+            }
             bool selected=rank<GP_STATE.Load(76);
             if(selected) {
                 uint job=gpAppend(0);

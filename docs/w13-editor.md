@@ -1,8 +1,14 @@
 # Wave 13 editor guide
 
+## Editor modes
+
+The persistent viewport toolbar and configurable keyboard commands use one mode controller. **S** selects objects, **W**, **E** and **R** choose Move, Rotate and Scale. **B** restores the last brush and compatible target. A fresh profile starts with Sculpt as the remembered family. Clicking any brush activates it. Use **Escape** to cancel a captured interaction. With no capture, Escape returns to Selection. **Ctrl+Shift+A** clears object selection. A configurable temporary selection command has no default binding.
+
+While the right mouse button controls navigation, WASD and QE belong to the camera. Text entry, numeric edits, dialogs and captured gestures suppress competing shortcuts. Arrow keys and Page Up or Page Down move the surface picker. Spline snapping uses Shift+S. The controller keeps section and isolation handles independent of object transforms. Changing tools preserves the inspection state, visualization and target selections. During brush editing the object gizmo stays hidden.
+
 ## Terrain brushes
 
-Choose **Sculpt** from the toolbar or press **B** over the viewport. Choose a visible, unlocked row in Sculpt Layers. For a frozen terrain, select Voxel and draw to create the first editable layer. **Tab** changes representation. A deleted or locked target shows a reason in the palette. Choose another layer or create a new one. The selected heightfield, voxel layer and painted field are independent.
+Choose **Sculpt** from the toolbar. Choose a visible, unlocked row in Sculpt Layers. For a frozen terrain, select Voxel and draw to create the first editable layer. **Tab** changes representation. A deleted or locked target shows a reason in the palette. Choose another layer or create a new one. The selected heightfield, voxel layer and painted field are independent.
 
 Select an editable field in **Voxel Fields**, then a paint tool in the toolbar. **Surface** follows terrain hits, **Free volume** places the brush at a ray depth, and **Cross-section** uses the inspection plane. The isolation box and section controls remain independent. Choose the active channels before painting. For a material mask, use the layer's paint action to select its exact field and channel and turn off the diagnostic overlay.
 
@@ -43,4 +49,3 @@ The geological stack is per terrain document. The current editor exposes one ter
 Edits to a shared asset invalidate the union of its mask regions. The CPU bounds populated octants conservatively. A fallback or inverted coverage change can require refreshing the whole visible surface. This keeps edits out of the geometry pipeline. Switching generator invalidates incompatible cached pages. The preview has its own sample texture, lighting pass and controls. The 600 µs production setting is a scheduling target and does not guarantee a hardware execution time.
 
 See [Clay Buildup](architecture/15-clay-and-masks.md), [page publication](w13-page-invalidation.md) and [terrain contact](w13-physics.md) for algorithm and validation details.
-

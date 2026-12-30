@@ -12,7 +12,7 @@ struct MeshParams {
     using U=uint32_t;
     U vertex[4]{},texture[4]{},width[4]{},height[4]{};
     U rule=0,seed=1,mode=0,views=1;
-    float small=1,large=1,yawMin=0,yawMax=0;
+    float scaleLo=1,scaleHi=1,yawMin=0,yawMax=0;
     float align=1,tint=1,radius=1,cutoff=.45f;
     U normal=0,reserved[19]{};
     U draws[4][4]{};
@@ -36,8 +36,8 @@ inline bool packModel(const isolith::vegetation::Asset& asset,uint32_t budget,
     bytes.clear();
     params={};
     params.seed=asset.seed;
-    params.small=asset.scaleMin;
-    params.large=asset.scaleMax;
+    params.scaleLo=asset.scaleMin;
+    params.scaleHi=asset.scaleMax;
     params.align=asset.align;
     params.tint=asset.inheritance;
     params.radius=asset.radius;

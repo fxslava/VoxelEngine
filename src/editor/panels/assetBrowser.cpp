@@ -539,7 +539,7 @@ namespace editor {
                 ImGui::TextDisabled("%s", entry.kind == AssetKind::Geology ? "Drop on an existing terrain layer or its material" :
                     entry.kind == AssetKind::Distribution ? "Drop on a Distribution layer" :
                     entry.kind == AssetKind::Mesh || entry.kind == AssetKind::Technical ?
-                    "Drop on the viewport, Placer or a distribution layer" : "Drop onto an entity material");
+                    "Drop on the viewport or Placer. Convert static meshes before distribution." : "Drop onto an entity material");
                 ImGui::EndDragDropSource();
             }
 

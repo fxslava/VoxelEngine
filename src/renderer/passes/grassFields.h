@@ -52,7 +52,7 @@ private:
         float minY=0,maxY=1,bottom=0,top=0; // cosine of slope, elevation
         Correction paint;
         core::fields::Value neutral{};
-        float small=1,large=1,yawMin=0,yawMax=0;
+        float scaleLo=1,scaleHi=1,yawMin=0,yawMax=0;
         float inherit=1;
         U hasPaint=0,transform=0,pad=0;
     };
@@ -228,8 +228,8 @@ public:
             rule.bottom=row.elevationMin;
             rule.top=row.elevationMax;
             rule.inherit=row.inheritance;
-            rule.small=row.scaleMin;
-            rule.large=row.scaleMax;
+            rule.scaleLo=row.scaleMin;
+            rule.scaleHi=row.scaleMax;
             rule.yawMin=row.yawMin*radians;
             rule.yawMax=row.yawMax*radians;
             rule.transform=row.scaleMin!=1 || row.scaleMax!=1 || row.yawMin!=0 || row.yawMax!=0;

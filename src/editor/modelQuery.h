@@ -22,7 +22,7 @@ public:
         finish={};
     }
 
-    void begin(EditorScene& scene, const EditorCamera& camera, float x, float y, Action apply) {
+    void begin(EditorScene& scene, const EditorCamera& camera, float x, float y, Action apply, bool withNormal=false) {
         if(busy() || scene.fileBusy()) return;
         modeling::Ray ray;
         if(!ray.aim(camera,x,y,fallbackMetres)) return;
@@ -49,8 +49,8 @@ public:
                 scene.refreshCsgTree();
                 apply(result);
             };
-            task=std::async(std::launch::async,[ray,grid,sample=std::move(sampler)]() mutable {
-                ray.cast(grid,sample);
+            task=std::async(std::launch::async,[ray,grid,withNormal,sample=std::move(sampler)]() mutable {
+                ray.cast(grid,sample,withNormal);
                 return ray;
             });
         } catch(const std::exception& e) { finish={}; scene.setDiagnostic(e.what()); }

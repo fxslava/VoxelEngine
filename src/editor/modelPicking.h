@@ -11,7 +11,7 @@ namespace editor::modeling {
 using namespace compute::svo;
 using DirectX::XMFLOAT3;
 struct Ray {
-    XMFLOAT3 origin{}, direction{}, point{};
+    XMFLOAT3 origin{}, direction{}, point{}, normal{};
     float range=0, pitch=0;
     TerrainRay result=TerrainRay::Pending;
     InspectionPick inspection{};
@@ -33,11 +33,12 @@ struct Ray {
         return true;
     }
 
-    void cast(const VoxelEditGrid& grid,const TerrainSampler& sample) {
+    void cast(const VoxelEditGrid& grid,const TerrainSampler& sample,bool withNormal=false) {
         pitch=grid.pitch;
         TerrainHit hit;
         result=inspection.cast(grid,sample,{origin.x,origin.y,origin.z},
-                              {direction.x,direction.y,direction.z},range,hit,false);
+                              {direction.x,direction.y,direction.z},range,hit,withNormal);
+        if(result==TerrainRay::Hit && withNormal) normal={hit.normal.x,hit.normal.y,hit.normal.z};
         if (result==TerrainRay::Hit) point={hit.point.x,hit.point.y,hit.point.z};
     }
 };

@@ -120,6 +120,7 @@ namespace editor {
         h.ReadLineFn=[](ImGuiContext*,ImGuiSettingsHandler*,void* entry,const char* line) {
             auto& ui=*static_cast<EditorUI*>(entry);
             ui.procedural.read(line);
+            if(std::strncmp(line,"Placer=",7)==0) ui.viewportPanel.placerOpen=line[7]=='1';
             auto flags=ui.workspaceFlags();
             if(std::strncmp(line,"Panels=",7)==0 && std::strlen(line+7)==flags.size()) {
                 for(size_t i=0;i<flags.size();++i)
@@ -136,6 +137,7 @@ namespace editor {
             buffer->append("[Isolith][Workspace]\nPanels=");
             for(auto* flag:ui.workspaceFlags()) buffer->append(*flag ? "1" : "0");
             ui.procedural.write(buffer);
+            buffer->append(ui.viewportPanel.placerOpen ? "\nPlacer=1" : "\nPlacer=0");
             if(ui.terrain) {
                 buffer->append("\nSculpt=");
                 buffer->append(ui.terrain->workspaceState(false).c_str());
@@ -302,6 +304,7 @@ namespace editor {
         drawDockHost();
         Workspace::reveal("Sculpt Brushes",w.revealSculpt);
         Workspace::reveal("Paint Brushes",w.revealPaint);
+        Workspace::reveal("Placer",viewportPanel.revealPlacer);
         Workspace::reveal("Inspection",w.revealInspection);
         Workspace::reveal("Voxel Fields",w.revealFields);
         Workspace::reveal("Sculpt Layers",w.revealLayers);
@@ -467,6 +470,7 @@ namespace editor {
         input.picking = viewportPanel.isPickMode();
         if (!input.sculpt)
             input.tool = input.picking ? "Picker" : sceneHierarchy.splines.active() ? "Spline" : "";
+        if(viewportPanel.editMode()==ViewportPanel::Mode::Placer) input.tool="Placer";
         input.hasSelection = viewportPanel.workspace.details==DetailsKind::Object && scene && scene->hasSelection();
         input.canUndo = undo && undo->canUndo();
         input.canRedo = undo && undo->canRedo();
@@ -541,6 +545,7 @@ namespace editor {
         if (keyboard.consume(EditorAction::SelectMode) ||
             (!held && !input.busy && !keyboard.modalActive() && keyboard.consume(EditorAction::Cancel)))
             viewportPanel.switchMode(Mode::Selection);
+        if (keyboard.consume(EditorAction::Placer)) viewportPanel.switchMode(Mode::Placer);
         if (keyboard.consume(EditorAction::Activate)) viewportPanel.switchMode(Mode::Brushes);
         if (keyboard.consume(EditorAction::Rename)) sceneHierarchy.renameSelection();
 
@@ -622,6 +627,7 @@ namespace editor {
             appendTab("Voxel Fields","World Outliner","Details");
             appendTab("Sculpt Brushes","Sculpt","Console");
             appendTab("Paint Brushes","Sculpt Brushes","Console");
+            appendTab("Placer","Sculpt Brushes","Console");
             appendTab("Inspection","Sculpt Brushes","Console");
             appendTab("Procedural Materials","Sculpt Brushes","Console");
         }
@@ -650,6 +656,7 @@ namespace editor {
                 std::clamp(340.f/(size.x*.72f),.22f,.36f),nullptr,&centre);
             ImGui::DockBuilderDockWindow("Sculpt Brushes",left);
             ImGui::DockBuilderDockWindow("Paint Brushes",left);
+            ImGui::DockBuilderDockWindow("Placer",left);
             ImGui::DockBuilderDockWindow("Inspection",left);
             ImGui::DockBuilderDockWindow("Procedural Materials",left);
             ImGui::DockBuilderDockWindow("Sculpt Layers",rightTop);
@@ -723,6 +730,7 @@ namespace editor {
             ImGui::MenuItem("Sculpt Layers", nullptr, &w.showLayers);
             ImGui::MenuItem("Voxel Fields", nullptr, &w.showFields);
             ImGui::MenuItem("Sculpt Brushes", nullptr, &w.showSculpt);
+            if(ImGui::MenuItem("Placer",nullptr,&viewportPanel.placerOpen)) viewportPanel.revealPlacer=viewportPanel.placerOpen;
             ImGui::MenuItem("Paint Brushes", nullptr, &w.showPaint);
             ImGui::MenuItem("Inspection", nullptr, &w.showInspection);
             procedural.menu();
@@ -845,6 +853,8 @@ namespace editor {
             tool("Scale",Mode::Transform,kGizmoScale,EditorAction::GizmoScale,SectionReplay::Scale);
             ImGui::SameLine();
             tool("Brushes",Mode::Brushes,0,EditorAction::Activate,SectionReplay::Brushes);
+            ImGui::SameLine();
+            tool("Placer",Mode::Placer,0,EditorAction::Placer,SectionReplay::Placer);
             bool wasBrushing=viewportPanel.isSculptMode();
             if(terrain && camera) terrain->toolbar(*camera,viewportPanel,keyboard);
             if(!wasBrushing && viewportPanel.isSculptMode()) sceneHierarchy.splines.finish();
@@ -1155,6 +1165,7 @@ namespace editor {
             } else
 #endif
             ImGui::TextDisabled("%s",currentMode == EditorMode::Play ? "Simulating" :
+                viewportPanel.editMode()==ViewportPanel::Mode::Placer ? "Placer" :
                 viewportPanel.editMode()==ViewportPanel::Mode::Transform ?
                 (viewportPanel.operation()==kGizmoTranslate?"Move":viewportPanel.operation()==kGizmoRotate?"Rotate":"Scale") : "Selection");
             ImGui::SameLine();

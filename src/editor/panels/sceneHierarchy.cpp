@@ -21,6 +21,7 @@
 #include "core/logger.h"
 
 #include <imgui.h>
+#include <DirectXCollision.h>
 
 #include <cctype>
 #include <cmath>
@@ -109,8 +110,41 @@ namespace editor {
         modelQuery.begin(*scene,*camera,x,y,[this,toggle,cycle,initial](const modeling::Ray& ray) {
             if (initial!=scene->selection()) return;
             const auto active=scene->hasSelection() ? scene->uuidOf(initial) : 0;
-            const auto id=modeling::pick(scene->csgTree(),ray,cycle,active,
+            auto id=modeling::pick(scene->csgTree(),ray,cycle,active,
                                          [this](auto e) { return scene->locked(e); });
+#ifdef VOXEL_DX12_ONLY
+            // Occlusion is measured along the normalized world ray. Pull the
+            // ray into object space once per instance, preserving its length
+            // conversion for rotated and nonuniformly scaled meshes.
+            auto best=ray.result==compute::svo::TerrainRay::Hit ?
+                XMVectorGetX(XMVector3Length(XMLoadFloat3(&ray.point)-XMLoadFloat3(&ray.origin))) : ray.range;
+            auto& registry=scene->registry();
+            for(auto e:registry.view<core::MeshAssetComponent,core::transform>()) {
+                if(!assets || scene->locked(e)) continue;
+                auto handle=assets->getAsset(registry.get<core::MeshAssetComponent>(e).meshUri);
+                if(!handle || handle->state.load()!=core::AssetState::Ready) continue;
+                auto inverse=XMMatrixInverse(nullptr,registry.get<core::transform>(e).getMatrix());
+                auto origin=XMVector3TransformCoord(XMLoadFloat3(&ray.origin),inverse);
+                auto direction=XMVector3TransformNormal(XMLoadFloat3(&ray.direction),inverse);
+                const float k=XMVectorGetX(XMVector3Length(direction));
+                if(!(k>0 && std::isfinite(k))) continue;
+                direction=XMVector3Normalize(direction);
+                BoundingBox bounds;
+                BoundingBox::CreateFromPoints(bounds,XMLoadFloat3(&handle->aabbMin),XMLoadFloat3(&handle->aabbMax));
+                float t=0;
+                if(!bounds.Intersects(origin,direction,t) || t>k*best) continue;
+                const auto& points=handle->previewVertices;
+                const auto& ix=handle->previewIndices;
+                for(size_t i=0;i+2<ix.size();i+=3) {
+                    if(std::max({ix[i],ix[i+1],ix[i+2]})>=points.size()) continue;
+                    if(TriangleTests::Intersects(origin,direction,XMLoadFloat3(&points[ix[i]]),
+                        XMLoadFloat3(&points[ix[i+1]]),XMLoadFloat3(&points[ix[i+2]]),t) && t<k*best) {
+                        best=t/k;
+                        id=scene->uuidOf(e);
+                    }
+                }
+            }
+#endif
             if (id) scene->select(scene->findByUUID(id),toggle);
             else if (!toggle) scene->clearSelection();
             revealSelection=scene->hasSelection() ? scene->uuidOf(scene->selection()) : 0;
@@ -1143,11 +1177,16 @@ namespace editor {
         const std::string uri = acceptAssetPayload();
         if (uri.empty()) return false;
 
+#ifdef VOXEL_DX12_ONLY
+        droppedAsset=uri;
+        return true;
+#else
         const entt::entity entity = scene->instantiateMesh(uri, nameFromUri(uri), { 0.0f, 0.0f, 0.0f });
         scene->select(entity);
 
         if (undo) undo->recordCreate(entity, "Place Asset");
         return true;
+#endif
     }
 
     void SceneHierarchy::destroyWithUndo(entt::entity entity) {

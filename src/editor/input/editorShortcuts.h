@@ -21,7 +21,8 @@ enum class EditorAction {
     CursorForward, CursorBack, Pick, Settings, Fullscreen, ToggleTerrainContact, ToggleCameraLight,
     SelectObject, ToggleObject, CycleObject,
     SplineEdit, SplinePoint, SplineTogglePoint, SplineInsert, SplineDelete,
-    SplineClose, SplineReverse, SplineSurface, SplineFinish, SelectMode, TemporarySelection, Count
+    SplineClose, SplineReverse, SplineSurface, SplineFinish, SelectMode, TemporarySelection,
+    Placer, Place, PlacerLarger, PlacerSmaller, PlacerWheel, Count
 };
 enum class ShortcutScope { Global, Scene, Outliner, Viewport, Sculpt, Tool, Modal };
 enum class Interaction { Press, Release, Toggle, Continuous, Temporary, Modal, Repeat };

@@ -716,6 +716,10 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
             } else if(clicked || assigned) {
                 draft.layer=row.id;
                 inspect();
+                if(painting) {
+                    w.scrollLayer=true;
+                    w.focusViewport=true;
+                }
             }
             const auto field=core::fields::library().get(row.field);
             ImGui::SetItemTooltip("%s  /  %s  [%s]",color ? "Colorization" : distribution ? row.uri.c_str() :

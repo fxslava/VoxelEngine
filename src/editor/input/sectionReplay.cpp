@@ -95,8 +95,8 @@ void SectionReplay::enqueueBrush(ImGuiIO& io) {
             io.AddKeyEvent(ImGuiMod_Ctrl,f==184 || f==200);
             io.AddKeyEvent(ImGuiKey_Z,f==184);
             io.AddKeyEvent(ImGuiKey_Y,f==200);
-            io.AddKeyEvent(ImGuiKey_2,f==70 || f==140);
-            io.AddKeyEvent(ImGuiKey_1,f==101);
+            io.AddKeyEvent(ImGuiKey_2,f==57 || f==140);
+            io.AddKeyEvent(ImGuiKey_1,f==94);
             return;
         }
         const bool undo=f==104 || f==129 || f==174;

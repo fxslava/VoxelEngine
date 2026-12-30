@@ -11,7 +11,7 @@ namespace editor {
 class BrushController {
     using A = EditorAction;
 public:
-    enum class Mode { Selection, Transform, Brushes };
+    enum class Mode { Selection, Transform, Brushes, Placer };
     enum class Family { None, Sculpt, Scalar, Color, Material, Distribution };
     enum class Phase { Idle, Armed, Suspended, Drawing, Finishing };
     enum class Event { None, Begin, Update, Complete, Cancel };
@@ -53,6 +53,7 @@ public:
     Family lastBrush() const { return selected; }
     bool armed() const { return currentMode==Mode::Brushes; }
     int operation() const { return transform; }
+    void selectPlacer() { deactivate(); currentMode=Mode::Placer; }
     void selectTransform(int operation) {
         deactivate();
         transform=operation;
@@ -65,6 +66,7 @@ public:
             restoreMode=prior;
         } else if(!held && restoreMode!=Mode::Selection) {
             if(restoreMode==Mode::Transform) selectTransform(transform);
+            else if(restoreMode==Mode::Placer) selectPlacer();
             else select(selected);
         }
     }

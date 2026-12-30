@@ -26,7 +26,8 @@ void SectionReplay::start() {
     reloadRoute=std::getenv("ISOLITH_MATERIAL_RELOAD")!=nullptr;
     materialRoute=std::getenv("ISOLITH_MATERIAL_DEMO")!=nullptr;
     brushRoute=std::getenv("ISOLITH_BRUSH_INPUT")!=nullptr;
-    if(brushRoute || materialRoute) {
+    placerRoute=std::getenv("ISOLITH_PLACER_INPUT")!=nullptr;
+    if(placerRoute || brushRoute || materialRoute) {
         trace<<"frame,sculpt,paint,hover,field,stroke,revision,operation,radius,strength,hardness,adjusting,phase,mode,operationId,section,box,view,x,y,z,yaw,focused\n";
         return;
     }
@@ -49,6 +50,14 @@ void SectionReplay::widget(Widget id) {
 }
 
 void SectionReplay::enqueueBrush(ImGuiIO& io) {
+    if(placerRoute) {
+        io.AddKeyEvent(ImGuiKey_Escape,brushFrame==129);
+        io.AddKeyEvent(ImGuiMod_Ctrl,brushFrame==136 || brushFrame==143);
+        io.AddKeyEvent(ImGuiKey_Z,brushFrame==136);
+        io.AddKeyEvent(ImGuiKey_Y,brushFrame==143);
+        io.AddKeyEvent(ImGuiKey_W,brushFrame==151);
+        return;
+    }
     if(!brushRoute) return;
     const int f=brushFrame;
     io.AddKeyEvent(ImGuiMod_Shift,(f>=46 && f<=50) || f==78 || f==86 || f==152 || (f>=103 && f<108));
@@ -77,10 +86,22 @@ void SectionReplay::input(uint64_t n,EditorRenderer& renderer,ViewportPanel& vie
     }
     if(n==1) viewport.showFields=true;
     const int f=int(n);
-    if(!boxRoute && !brushRoute && !materialRoute && f==106) viewport.workspace.revealInspection=true;
+    if(!boxRoute && !brushRoute && !materialRoute && !placerRoute && f==106) viewport.workspace.revealInspection=true;
     const auto o=viewport.imageOrigin(), s=viewport.imageExtent();
     ImVec2 pos{o.x+s.x*.5f,o.y+s.y*.5f};
     bool left=false,right=false;
+    if(placerRoute) {
+        brushFrame=f;
+        if(f<26) { pos=targets[Placer]; left=f==21; }
+        else if(f<57) { pos.x-=s.x*.15f; left=f==49; }
+        else if(f<65) { pos=targets[PlaceRotate]; left=f==61; }
+        else {
+            pos.x+=s.x*.05f+std::clamp(f-82,0,20)*4.f;
+            left=f==79 || f==104 || f==118;
+        }
+        renderer.replayMouse(pos,left);
+        return;
+    }
     if(materialRoute) {
         left=f>=150 && f<=181;
         pos.x+=std::clamp(f-166,-16,16)*5.f;
@@ -167,7 +188,7 @@ void SectionReplay::sample(uint64_t n,const ViewportPanel& viewport,const Editor
     const auto anchor=viewport.sectionGizmo.anchor();
     const auto eye=camera.getPosition();
     const auto stats=library().stats(view.selected);
-    if(brushRoute || materialRoute) {
+    if(placerRoute || brushRoute || materialRoute) {
         const auto& c=viewport.brushOwner();
         const auto& b=c.paint.brush;
         trace<<n<<','<<(viewport.isSculptMode() && !viewport.isFieldMode())<<','<<viewport.isFieldMode()

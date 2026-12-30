@@ -146,6 +146,9 @@ namespace editor {
 
         bootTask.join();
         editorUI.hierarchy().modelQuery.shutdown();
+#ifdef VOXEL_DX12_ONLY
+        placer.shutdown();
+#endif
         contact.shutdown();
         terrainScript.shutdown();
         terrainPanel.shutdown();
@@ -2071,7 +2074,18 @@ namespace editor {
                     }
                 }
 
+#ifdef VOXEL_DX12_ONLY
+                placer.tick(scene,undoHistory,camera,editorUI.viewportControls(),editorUI.contentBrowser(),
+                    editorUI.hierarchy().droppedAsset,
+                    *renderer.getAssets(),editorUI.shortcuts(),editorUI.hierarchy().modelQuery.capture,
+                    terrainPanel.busy() || !runOptions.terrainScript.empty() || editorUI.mode()!=EditorMode::Edit);
+#endif
                 processEditorActions();
+#ifdef VOXEL_DX12_ONLY
+                if(sectionReplay().enabled() && std::getenv("ISOLITH_PLACER_INPUT") &&
+                   (frameCount==132 || frameCount==139 || frameCount==146))
+                    LOG_INFO("[Placer] frame={} history={} selection={}",frameCount,undoHistory.depth(),scene.hasSelection());
+#endif
                 if (runOptions.exerciseCamera && frameCount == 40) {
                     LOG_INFO("[CameraReplay] L mode={} F6 requested={}", gCameraLight.mode, contact.active());
                     if (!gCameraLight.mode || !contact.active())

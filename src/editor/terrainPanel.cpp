@@ -1243,6 +1243,9 @@ std::string TerrainPanel::toolId() const { return state->palette.toolId(); }
 void TerrainPanel::awaitFramePreview() {
     if(state->recording && state->drag && state->writing) state->drag->awaitPreview();
 }
+TerrainSampler TerrainPanel::cacheSurface(EditorScene& scene,TerrainSampler sampler) {
+    return cached(std::move(sampler),editsOf(scene.registry()));
+}
 void TerrainPanel::shutdown() {
 #ifdef VOXEL_DX12_ONLY
     state->fields.shutdown();

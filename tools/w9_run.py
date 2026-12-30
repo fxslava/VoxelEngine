@@ -61,6 +61,8 @@ def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots
         env.update(ISOLITH_FIELDS_PANEL='1',ISOLITH_TRACE_INPUT='1',ISOLITH_SECTION_INPUT_TRACE=str(out/'input.csv'))
         if os.getenv('ISOLITH_COMPACT_WINDOW'):
             env['ISOLITH_COMPACT_WINDOW']='1'
+        if section_input=='placer':
+            env['ISOLITH_PLACER_INPUT']='1'
         if section_input=='brush':
             env['ISOLITH_BRUSH_INPUT']='1'
         if section_input in ('materials','reopen','stress'):

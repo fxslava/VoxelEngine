@@ -350,7 +350,10 @@ namespace editor {
         if(splines && splines->dragging()) return;
         if(splines) splines->finish();
         pickMode=false;
-        if(mode==Mode::Brushes) {
+        if(mode==Mode::Placer) {
+            brushes->selectPlacer();
+            revealPlacer=placerOpen=true;
+        } else if(mode==Mode::Brushes) {
             brushes->select(brushes->lastBrush());
             workspace.brushes(isFieldMode(),true);
         } else if(mode==Mode::Transform) {

@@ -15,6 +15,7 @@ namespace editor {
         using Factory = std::function<compute::svo::TerrainSampler(bool includeProcedural)>;
         TerrainPanel();
         ~TerrainPanel();
+        static compute::svo::TerrainSampler cacheSurface(EditorScene&,compute::svo::TerrainSampler);
         void draw(EditorScene&, EditorCamera&, ViewportPanel&, Factory, compute::svo::TerrainDispatch,
                   uint64_t frame, int64_t inputUs, EditorShortcuts& keys);
         std::string workspaceState(bool paint) const;

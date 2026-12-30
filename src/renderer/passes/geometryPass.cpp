@@ -181,7 +181,7 @@ namespace renderer {
                 cmdList.setPipelineState(wireframe ? classicWireframePSO.Get() : classicPSO.Get());
                 for (auto entity : view) {
                     auto& mesh = view.get<core::MeshComponent>(entity);
-                    if (mesh.pipeline != core::RenderPipeline::ClassicIA) continue;
+                    if (mesh.pipeline != core::RenderPipeline::ClassicIA || !mesh.indexCount) continue;
 
                     auto& tf = view.get<core::transform>(entity);
 

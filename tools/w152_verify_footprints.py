@@ -26,7 +26,24 @@ def check_stats(f, rgba):
     assert np.isclose(stats['frequency'], freq)
 
 
-def verify(source, output, require_stats=False):
+def check_ground(f):
+    """Ground visibility has unit area weight even at transparent texels."""
+    n = f['resolution']
+    assert f['vistaRevision'] == 1
+    def visibility(mip, size):
+        return np.frombuffer(mip['vista'], 'u1').reshape(size, size, 4)[..., 0]
+    base = visibility(f['mips'][0], n)
+    alpha = np.frombuffer(f['mips'][0]['color'], 'u1').reshape(n, n, 4)[..., 3]
+    for level, mip in enumerate(f['mips'][1:], 1):
+        step = 1 << level
+        side = n // step
+        reference = base.reshape(side, step, side, step).mean(axis=(1, 3))
+        assert np.abs(visibility(mip, side)-reference).max() <= .5
+    return np.count_nonzero((alpha == 0) & (base < 255))
+
+
+def verify(source, output, require_stats=False, require_ground=False):
+    occluded_soil = 0
     originals = {}
     for path in source.glob('*.isodist'):
         d = cbor2.loads(path.read_bytes())
@@ -37,7 +54,7 @@ def verify(source, output, require_stats=False):
         uri = entry['uri']
         before = originals.pop(uri)
         after = cbor2.loads((output / (uri[7:] + '.isodist')).read_bytes())
-        assert after['version'] == 2 and after['uri'] == uri
+        assert after['version'] in (2, 3) and after['uri'] == uri
         # Camera-facing/crossed/multi-view billboards and all meshes remain
         # byte-for-byte reusable. The capture has its own allocation and UVs.
         for key in ('pivot', 'rotation', 'offset', 'scale', 'models',
@@ -46,6 +63,10 @@ def verify(source, output, require_stats=False):
         f = after['footprint']
         assert f['revision'] == 1 and f['source'] == entry['source']
         assert f['extentX'] > 0 and f['extentZ'] > 0
+        if after['version'] == 3:
+            occluded_soil += check_ground(f)
+        elif require_ground:
+            raise AssertionError(f"{uri} is missing v3 visibility")
         size = f['resolution']
         assert len(f['mips']) == size.bit_length()
         assert len(entry['coverage']) == len(f['mips'])
@@ -73,6 +94,9 @@ def verify(source, output, require_stats=False):
             size //= 2
         print(uri, entry['instances'], 'instances, mean alpha', round(reference[0], 5))
     assert not originals
+    if require_ground:
+        assert occluded_soil > 0, "No independent occlusion under transparent texels"
+        print(occluded_soil, "transparent texels with ground occlusion")
 
 
 if __name__ == '__main__':
@@ -80,5 +104,6 @@ if __name__ == '__main__':
     parser.add_argument('source', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--require-stats', action='store_true')
+    parser.add_argument('--require-ground', action='store_true')
     args = parser.parse_args()
-    verify(args.source, args.output, args.require_stats)
+    verify(args.source, args.output, args.require_stats, args.require_ground)

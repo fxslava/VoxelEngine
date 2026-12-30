@@ -50,7 +50,7 @@ def sources(folder, scene):
         require(name and all(c.isalnum() or c in "_-" for c in name), "Invalid asset ID")
         raw = (folder / (name + ".isodist")).read_bytes()
         doc = cbor2.loads(raw)
-        require(doc["version"] == 2 and doc["uri"] == uri, f"Missing v2 asset {uri}")
+        require(doc["version"] in (2, 3) and doc["uri"] == uri, f"Missing v2/v3 asset {uri}")
         f = doc["footprint"]
         require(f["revision"] == 1 and not f["cluster"], f"Need individual bake of {uri}")
         n = f["resolution"]

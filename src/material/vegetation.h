@@ -24,12 +24,19 @@ struct Model {
     std::vector<uint32_t> normalTint;
     std::vector<float> depth;
 };
+// Alpha-weighted linear RGB moments of the full-resolution top projection.
+struct FootprintStats {
+    std::array<float,3> meanAlbedo{}, variance{};
+    float coverage=0, clusterSize=0; // mean alpha, unpadded geometric mean side (m)
+};
 // A separate Y-axis projection, in metres relative to the planted pivot.
 // Row zero is min Z, column zero min X. Alpha is fractional coverage,
 // independent of the camera billboard cutoff. Empty mips mean unavailable.
 struct Footprint {
     float width=0,depth=0,centerX=0,centerZ=0;
     std::vector<Model> mips; // straight linear RGBA8, normal/tint, relative depth
+    FootprintStats stats{};
+    float frequency=0; // RMS spatial frequency estimate of alpha, cycles per metre
 };
 struct Asset {
     std::string uri,name;

@@ -96,6 +96,50 @@ inline float coverage(const Model& m) {
     return m.albedo.empty() ? 0 : float(double(sum)/(255.*m.albedo.size()));
 }
 
+// Work in byte units up to the final divisions. The 1x1 color alone loses
+// variance and can round sparse coverage to zero. Transparent gutters contribute
+// no color. Existing v2 assets without metrics use this same path once on load.
+inline void measure(Footprint& f,float padding) {
+    f.stats={};
+    f.frequency=0;
+    if(f.mips.empty()) return;
+    const auto& m=f.mips.front();
+    auto& stats=f.stats;
+    stats.clusterSize=float(std::sqrt(double(f.width)*f.depth)/(1.+2.*padding));
+    uint64_t weight=0,alpha2=0,sum[3]{},square[3]{},dx2=0,dz2=0;
+    for(size_t i=0;i<m.albedo.size();i++) {
+        const uint32_t pixel=m.albedo[i],a=pixel>>24;
+        weight+=a;
+        alpha2+=a*a;
+        auto jump=[&](size_t j) {
+            int delta=int(a)-int(m.albedo[j]>>24);
+            return delta*delta;
+        };
+        if(i%m.width) dx2+=jump(i-1);
+        if(i>=m.width) dz2+=jump(i-m.width);
+        for(int k=0;k<3;k++) {
+            const uint32_t v=(pixel>>(8*k))&255;
+            sum[k]+=a*v;
+            square[k]+=a*v*v;
+        }
+    }
+    if(!weight) return;
+    double count=double(m.albedo.size());
+    stats.coverage=float(weight/(255.*count));
+    for(int k=0;k<3;k++) {
+        const double mean=sum[k]/(255.*weight);
+        stats.meanAlbedo[k]=float(mean);
+        stats.variance[k]=float(std::max(0.,square[k]/(65025.*weight)-mean*mean));
+    }
+    // Finite differences of non-wrapping alpha divided by its AC energy.
+    // Constant coverage has no spatial modulation.
+    const double ac=alpha2-double(weight)*weight/count;
+    if(ac>0 && f.width>0 && f.depth>0) {
+        const double sx=m.width/double(f.width),sz=m.height/double(f.depth);
+        f.frequency=float(std::sqrt((dx2*sx*sx+dz2*sz*sz)/ac)/6.283185307179586);
+    }
+}
+
 // Integrate directly from the supersampled readback at each level. Never
 // accumulate the previous mip's rounded UNORM values or renormalized normals.
 inline Model reduce(const Model& src,uint32_t size) {

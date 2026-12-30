@@ -64,5 +64,23 @@ int main() {
         assert(std::abs(mip.depth[0]-.35f)<1e-6f);
         if(size==4) assert(mip.albedo[4]==255 && mip.albedo[8]==0);
     }
+    // Opaque red, one-third green and two transparent blue gutter texels.
+    Footprint patch;
+    patch.width=3; patch.depth=12;
+    Model m;
+    m.width=m.height=2;
+    m.albedo={0xff0000ff,0x5500ff00,0x00ff0000,0x00ff0000};
+    patch.mips.push_back(m);
+    footprint::measure(patch,.25f);
+    auto& stats=patch.stats;
+    assert(stats.meanAlbedo[0]==.75f && stats.meanAlbedo[1]==.25f && stats.meanAlbedo[2]==0);
+    assert(stats.variance[0]==.1875f && stats.variance[1]==.1875f && stats.variance[2]==0);
+    assert(std::abs(stats.coverage-1.f/3)<1.e-6f && stats.clusterSize==4 && patch.frequency>0);
+    patch.mips.front().albedo.assign(4,0xff0000ff);
+    footprint::measure(patch,.25f);
+    assert(stats.coverage==1 && stats.meanAlbedo[0]==1 && stats.variance[0]==0 && patch.frequency==0);
+    patch.mips.front().albedo.assign(4,0x00ffffff);
+    footprint::measure(patch,.25f);
+    assert(stats.coverage==0 && stats.meanAlbedo[0]==0 && stats.variance[0]==0 && patch.frequency==0);
     std::cout<<"Top-down patch, bounds, coverage, gutters, normals and depth passed.\n";
 }

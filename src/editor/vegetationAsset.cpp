@@ -74,6 +74,10 @@ uint64_t fingerprint(const Document& d) {
 void ensureFootprint(Document& d) {
     if(d.asset.footprint.mips.empty() || d.bakedSource!=fingerprint(d)) bakeFootprint(d);
 }
+json metrics(const Footprint& f) {
+    return {{"meanAlbedo",f.stats.meanAlbedo},{"variance",f.stats.variance},
+            {"coverage",f.stats.coverage},{"clusterSize",f.stats.clusterSize},{"frequency",f.frequency}};
+}
 void archiveFootprint(json& j,Document& d,bool read) {
     auto field=[&](const char* name,auto& value) {
         if(read) j.at(name).get_to(value);
@@ -117,6 +121,20 @@ void archiveFootprint(json& j,Document& d,bool read) {
               mip.normalTint.size()==size*size && mip.depth.size()==size*size,"Invalid footprint streams.");
         for(float z:mip.depth) check(z>=0 && z<=1,"Invalid footprint depth.");
     }
+    if(read && j.contains("stats")) {
+        const auto& stats=j.at("stats");
+        stats.at("meanAlbedo").get_to(f.stats.meanAlbedo);
+        stats.at("variance").get_to(f.stats.variance);
+        stats.at("coverage").get_to(f.stats.coverage);
+        stats.at("clusterSize").get_to(f.stats.clusterSize);
+        f.frequency=stats.value("frequency",0.f);
+    } else if(read) footprint::measure(f,r.padding);
+    else j["stats"]=metrics(f);
+    for(float x:f.stats.meanAlbedo) check(x>=0 && x<=1,"Invalid mean albedo.");
+    for(float x:f.stats.variance) check(x>=0 && x<=.25f,"Invalid color variance.");
+    check(f.stats.coverage>=0 && f.stats.coverage<=1 && f.stats.clusterSize>0 &&
+          std::isfinite(f.stats.clusterSize) && f.frequency>=0 && std::isfinite(f.frequency),
+          "Invalid footprint statistics.");
 }
 void archive(json& j,Document& d,bool read) {
     auto field=[&](const char* name,auto& value) {
@@ -284,6 +302,7 @@ void assignTexture(Model& m,const fs::path& path) { texture(m,path); }
 Footprint captureFootprint(const Document&);
 void bakeFootprint(Document& d) {
     d.asset.footprint=captureFootprint(d);
+    footprint::measure(d.asset.footprint,d.recipe.padding);
     d.bakedSource=fingerprint(d);
 }
 void writeAsset(Document d,const fs::path& path) {
@@ -375,6 +394,7 @@ void initialize() {
             auto saved=load(output);
             auto& f=saved.asset.footprint;
             check(!f.mips.empty() && saved.bakedSource==d.bakedSource,"Footprint failed round trip.");
+            check(metrics(f)==metrics(d.asset.footprint),"Footprint statistics changed after reopening.");
             atlasPng(f.mips.front(),directory()/(id+"-top.png"));
             std::vector<float> coverage;
             for(size_t i=0;i<f.mips.size();i++) {
@@ -387,7 +407,7 @@ void initialize() {
                       "Footprint coverage changed across mip levels.");
             }
             report.push_back({{"uri",d.asset.uri},{"source",d.bakedSource},{"width",f.width},
-                              {"depth",f.depth},{"instances",d.recipe.instances()},{"coverage",coverage}});
+                              {"depth",f.depth},{"instances",d.recipe.instances()},{"coverage",coverage},{"stats",metrics(f)}});
             LOG_INFO("[Distribution] Top-down {} mips={} coverage={}",id,f.mips.size(),coverage.front());
         }
         check(!report.empty(),"No .isodist files found for top-down conversion.");

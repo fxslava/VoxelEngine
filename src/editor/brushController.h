@@ -135,7 +135,8 @@ public:
     // A stroke is bound to the exact target at press. Navigation merely
     // creates a gap in its path. Loss of focus is cancelled by EditorShortcuts.
     Input route(EditorShortcuts& keys,Target target,bool blocked=false) {
-        if(painting() && (target.family==Family::Color || target.family==Family::Scalar))
+        if(painting() && (target.family==Family::Color || target.family==Family::Scalar ||
+                          target.family==Family::Distribution))
             selected=target.family;
         const bool compatible=armed() && target.family==selected && target.compatible && !blocked;
         const bool cancel=keys.consume(A::Cancel);

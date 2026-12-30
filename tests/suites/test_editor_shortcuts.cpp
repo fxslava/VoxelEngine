@@ -273,6 +273,12 @@ TEST_F(Shortcuts, IndependentBrushAndObjectModesRetainTheCapturedTarget) {
     manager.selectPlacer();
     manager.enterSpline();
     EXPECT_EQ(manager.mode(),M::Selection);
+    manager.select(F::Distribution);
+    manager.select(F::Sculpt);
+    manager.disable(false);
+    press(ImGuiKey_MouseLeft);
+    EXPECT_EQ(manager.route(keys,{F::Distribution,19,true}).event,E::Begin);
+    EXPECT_EQ(manager.route(keys,{F::Distribution,20,true}).event,E::Cancel);
     manager.select(F::Scalar);
     manager.enterSpline();
     EXPECT_FALSE(manager.armed());

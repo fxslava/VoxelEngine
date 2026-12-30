@@ -969,6 +969,9 @@ public:
                     l.vegGrainParams={s.granuleSize,s.granuleIntensity,s.clusterVariation,s.albedoVariation};
                     l.vegMorph={s.vegetationMicro,s.geologySuppression,tile.inverseWidth,tile.alpha};
                     l.vegStatsParams={s.vegetationFarLod,s.vegetationExtremeLod,s.soilInfluence,s.hueVariation};
+                    // Isolate the measured patch in projection-only mode.
+                    // Keep the same page layout when toggling statistical detail.
+                    if(s.vistaMode==1) { l.vegGrainParams.y=0; l.vegStatsParams.w=0; }
                 }
             }
             l.geoQuality=U(s.aoQuality);

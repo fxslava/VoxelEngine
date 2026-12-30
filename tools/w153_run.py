@@ -56,7 +56,7 @@ def configure(case,manual,out,cfg,camera,frames,actions,scene,args):
         # One camera, sun and page history. Switch only the resolve PSO.
         cfg.update(GRASS_MODE=0,GEO_VEG_NEAR=0,GEO_VEG_FAR=1,CAMERA_LIGHT=0,REVIEW_FOV=57)
         camera=[-105.47,33.24,14,.36,6]
-        actions=[dict(sky(1),elevation=26,azimuth=-145)]
+        actions=[dict(sky(1),elevation=17,azimuth=225,exposure=.65)]
         for i,label in enumerate(('accepted','projected','statistical')):
             actions.extend([dict(op='geology',vistaMode=i,atFrame=14+80*i),cap(label,88+80*i)])
         frames=256

@@ -361,6 +361,26 @@ namespace editor {
         prevProjMatrix = projMatrix;
     }
 
+    struct EditorRenderer::ViewportCapture {
+        renderer::FrameCapture readback;
+        std::string path;
+        unsigned width = 0;
+        uint64_t fence = 0;
+        std::promise<void> done;
+        // Last member, joins the worker before releasing the readback on shutdown.
+        std::future<void> encoder;
+    };
+
+    std::future<void> EditorRenderer::captureViewport(const std::string& path, unsigned maxWidth) {
+        if (viewportCapture) throw std::runtime_error("Viewport capture busy");
+        if (!sceneTarget.isValid() || !activePipeline) throw std::runtime_error("No viewport");
+        auto request = std::make_shared<ViewportCapture>();
+        request->path = path;
+        request->width = maxWidth;
+        viewportCapture = request;
+        return request->done.get_future();
+    }
+
     bool EditorRenderer::render(entt::registry& registry, uint64_t waitValue, uint64_t signalValue) {
         const auto* sceneLighting = registry.ctx().find<LightingSettings>();
         gLightingSettings = sceneLighting ? *sceneLighting : LightingSettings{};
@@ -387,6 +407,24 @@ namespace editor {
         // Harvest the blocks whose fences have passed before opening this frame's. Nothing
         // in here waits: a block that is not ready is simply skipped and retried.
         gpuProfiler.collect();
+        if (auto* job = viewportCapture.get(); job && job->fence) {
+            if (job->encoder.valid()) {
+                if (job->encoder.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+                    viewportCapture.reset();
+            } else if (device.getMainQueue()->isFenceComplete(job->fence)) {
+                try {
+                    job->encoder = std::async(std::launch::async, [job] {
+                        try {
+                            job->readback.savePngAfterFence(job->path, job->width);
+                            job->done.set_value();
+                        } catch (...) { job->done.set_exception(std::current_exception()); }
+                    });
+                } catch (...) {
+                    job->done.set_exception(std::current_exception());
+                    viewportCapture.reset();
+                }
+            }
+        }
 
         {
             PROFILE_CPU_LANE(core::ProfileLane::Render, "ImGui::Render");
@@ -450,6 +488,15 @@ namespace editor {
 
         // Before close(), because ResolveQueryData is a command like any other.
         gpuProfiler.endFrame(nativeList);
+        if (viewportCapture && !viewportCapture->fence) {
+            try {
+                viewportCapture->readback.record(device, frameList, sceneTarget,
+                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            } catch (...) {
+                viewportCapture->done.set_exception(std::current_exception());
+                viewportCapture.reset();
+            }
+        }
         renderer::FrameCapture capture, uiCapture;
         const bool survey=!capturePath.empty() && core::graphicsOption("ISOLITH_REVIEW_EXPORT",0,0,1);
         std::optional<renderer::FrameCapture> depthCapture, sunCapture;
@@ -481,6 +528,8 @@ namespace editor {
             // Takes the fence value the readback is guarded by. Without this the block is
             // resolved on the device and never collected.
             gpuProfiler.markSubmitted();
+            if (viewportCapture && !viewportCapture->fence)
+                viewportCapture->fence = device.getMainQueue()->signal();
 
             if (signalSimValue > 0) {
                 DX_CHECK(device.getMainQueue()->getNativeQueue()->Signal(device.getSimFence(), signalSimValue));
@@ -589,6 +638,7 @@ namespace editor {
     void EditorRenderer::destroy() {
         device.flush();
 
+        viewportCapture.reset();
         frameGraph.setGpuProfiler(nullptr);
         gpuProfiler.destroy();
 

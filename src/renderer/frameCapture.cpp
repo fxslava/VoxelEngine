@@ -1,5 +1,6 @@
 #include "renderer/frameCapture.h"
 #include <stdexcept>
+#include <algorithm>
 #include <fstream>
 #include <vector>
 #include <cstring>
@@ -112,6 +113,34 @@ namespace renderer {
         stream.write(reinterpret_cast<const char*>(out.data()),std::streamsize(out.size()));
         stream.close();
         return bool(stream);
+    }
+
+    void FrameCapture::savePngAfterFence(const std::string& path, unsigned maxWidth) {
+        const auto& f = layout.Footprint;
+        const auto width = maxWidth && maxWidth < f.Width ? maxWidth : f.Width;
+        const auto height = (std::max)(1u, unsigned(uint64_t(width) * f.Height / f.Width));
+        std::vector<unsigned char> pixels(size_t(width) * height * 4);
+        const auto* data = static_cast<const unsigned char*>(capture.mapForRead(bytes));
+        if (!data) throw std::runtime_error("Viewport readback failed");
+        // Preserve the viewport aspect ratio and average whole source pixels.
+        for (unsigned y = 0; y < height; ++y) {
+            for (unsigned x = 0; x < width; ++x) {
+                unsigned rgb[3]{}, count = 0;
+                for (auto v = y * f.Height / height; v < (y + 1) * f.Height / height; ++v) {
+                    const auto* row = data + layout.Offset + size_t(v) * f.RowPitch;
+                    for (auto u = x * f.Width / width; u < (x + 1) * f.Width / width; ++u) {
+                        for (unsigned i = 0; i < 3; ++i) rgb[i] += row[4*u+i];
+                        ++count;
+                    }
+                }
+                auto* pixel = pixels.data() + 4*(size_t(y)*width+x);
+                for (unsigned i = 0; i < 3; ++i) pixel[i] = static_cast<unsigned char>(rgb[i] / count);
+                pixel[3] = 255;
+            }
+        }
+        capture.unmapAfterRead();
+        if (!stbi_write_png(path.c_str(), width, height, 4, pixels.data(), 4*width))
+            throw std::runtime_error("Viewport PNG write failed");
     }
 
     void FrameCapture::save(rhi::graphicsDevice& device, const std::string& path,bool review) {

@@ -2,6 +2,7 @@
 #include "editor/sculptPalette.h"
 #include "editor/brushController.h"
 #include "editor/workspace.h"
+#include "editor/paintTools.h"
 #include "editor/sculptPath.h"
 #include "editor/placement.h"
 #include "editor/input/cameraPreference.h"
@@ -120,6 +121,47 @@ TEST_F(Shortcuts, ProjectedStrokeSubdivisionRefusesClippedAndMissingSegments) {
     EXPECT_EQ(count,4);
 }
 
+TEST_F(Shortcuts, PaintToolsOwnVisualizationOnlyWhileWriting) {
+    using namespace core::fields;
+    using Mode=renderer::ViewportRenderMode;
+    PaintVisualization visual;
+    Overlay view;
+    view.selected=7;
+    view.opacity=.3f;
+    view.display=Display::Alpha;
+    Desc d;
+    d.id=12;
+    Workspace w;
+    w.chooseField(d.id);
+    auto mode=visual.apply(Mode::Normals,view,false,PaintTool::Mask,d,0);
+    EXPECT_EQ(mode,Mode::Normals);
+    EXPECT_EQ(view.selected,7);
+    EXPECT_EQ(view.display,Display::Alpha);
+    mode=visual.apply(mode,view,true,PaintTool::Mask,d,0);
+    EXPECT_EQ(mode,Mode::Lit);
+    EXPECT_EQ(view.selected,12);
+    EXPECT_EQ(view.display,Display::Gray);
+    EXPECT_EQ(view.visualization(),Visualization::Selected);
+    EXPECT_FALSE(view.section);
+    view.section=true;
+    view.box.enabled=true;
+    d.id=17;
+    d.role=Role::Weights;
+    mode=visual.apply(mode,view,true,PaintTool::Mask,d,2);
+    EXPECT_EQ(view.selected,17);
+    EXPECT_EQ(view.display,Display::Blue);
+    for(auto tool:{PaintTool::Terrain,PaintTool::Colorize}) {
+        mode=visual.apply(mode,view,true,tool,d,2);
+        EXPECT_EQ(mode,Mode::Lit);
+        EXPECT_EQ(view.visualization(),Visualization::Lit);
+    }
+    mode=visual.apply(mode,view,false,PaintTool::Colorize,d,2);
+    EXPECT_EQ(mode,Mode::Normals);
+    EXPECT_EQ(view.selected,7);
+    EXPECT_EQ(view.display,Display::Alpha);
+    EXPECT_FLOAT_EQ(view.opacity,.3f);
+    EXPECT_TRUE(view.section && view.box.enabled);
+}
 TEST_F(Shortcuts, PrimarySelectionLinksWithoutReassigningSharedMasks) {
     struct Row { uint64_t id,field,mask; unsigned channel; bool locked=false; };
     struct Stack { std::vector<Row> layers,distributions,colors; };

@@ -43,6 +43,7 @@ struct PaintVisualization {
     core::fields::Display display=core::fields::Display::Off;
     float opacity=1;
     bool isolate=true;
+    core::fields::Id selected=0;
 
     Mode apply(Mode mode,core::fields::Overlay& view,bool painting,PaintTool tool,
                const core::fields::Desc& field,unsigned channel) {
@@ -53,6 +54,7 @@ struct PaintVisualization {
             view.display=display;
             view.opacity=opacity;
             view.isolate=isolate;
+            if(display!=Display::Off && isolate && selected) view.selected=selected;
             return priorMode;
         }
         if(!active) {
@@ -61,6 +63,7 @@ struct PaintVisualization {
             display=view.display;
             opacity=view.opacity;
             isolate=view.isolate;
+            selected=view.selected;
         }
         view.visualize(Visualization::Lit);
         if(tool==PaintTool::Mask && field.id && field.visible && !paintColor(field.role)) {

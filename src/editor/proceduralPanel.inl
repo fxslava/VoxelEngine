@@ -204,7 +204,6 @@ void ProceduralPanel::paint(const Assignment& row,TerrainPanel* terrain,Viewport
     }
     viewport.workspace.chooseLayer(row.id,row.field,row.channel,row.locked);
     viewport.selectPaintTool(tool);
-    core::fields::overlay().selected=row.field;
     notice.clear();
 }
 
@@ -630,7 +629,7 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
         const auto limit=distribution?1024u:mat::maxLayers;
         ImGui::BeginDisabled(rows.size()>=limit);
         if(ImGui::Button(color?"+ Colorization layer":distribution?"+ Distribution layer":"+ Geological layer")) {
-            auto d=core::fields::library().get(core::fields::overlay().selected);
+            auto d=core::fields::library().get(w.selection.field);
             const bool rgb=d.role==core::fields::Role::Color || d.role==core::fields::Role::Colormap;
             if(color) {
                 draft.layer=mat::newId();
@@ -880,7 +879,7 @@ void ProceduralPanel::replay(EditorScene& scene,TerrainPanel* terrain,ViewportPa
     case 3:
         if(auto* row=activeRow()) {
             paint(*row,terrain,viewport);
-            success=notice.empty() && viewport.isFieldMode() && core::fields::overlay().selected==masks[0];
+            success=notice.empty() && viewport.isFieldMode() && viewport.workspace.selection.field==masks[0];
         } else success=false;
         break;
     case 4: {

@@ -1,4 +1,4 @@
-#include "compute/svo/terrainAuthoring.h"
+#include "compute/svo/terrainNearest.h"
 #include <gtest/gtest.h>
 #include "editor/inspectionPick.h"
 #include "compute/svo/brushInfluence.h"
@@ -531,6 +531,32 @@ TEST_F(VirtualVoxelStroke, LockedAndTransportedFramesOnLiveSurface) {
     ASSERT_TRUE(frame.align(p,hit,2,grid,{}));
     ASSERT_TRUE(frame.align(p,{{},{0,1,0}},2,grid,{}));
     EXPECT_NEAR(p.normal.y,-1,1.e-5);
+}
+
+TEST_F(VirtualVoxelStroke, ClosestTriangleIncludesObliqueFacesAndGridEdges) {
+    TerrainHit h{};
+    // Plane x+y=0.5 crosses a page boundary. Neither cardinal ray
+    // intersects it inside the search sphere.
+    TerrainSampler diagonal=[](VoxelChunkKey key,uint8_t* bytes) {
+        for(int i=0;i<count;++i) {
+            const int x=key.x*32+i%32-32, y=key.y*32+i/1024-32;
+            bytes[i]=uint8_t(std::clamp(128-2*(x+y),0,255));
+        }
+        return true;
+    };
+    const TerrainPoint p{2,1,1.5f};
+    ASSERT_EQ(nearestTerrain(grid,diagonal,p,2,h),TerrainRay::Hit);
+    EXPECT_NEAR(h.distance,std::sqrt(3.125),1e-4);
+    EXPECT_NEAR(h.point.x,.75,1e-4);
+    EXPECT_NEAR(h.point.y,-.25,1e-4);
+    EXPECT_NEAR(h.point.z,1.5,1e-4);
+    EXPECT_NEAR(h.normal.x,std::sqrt(.5),1e-4);
+    EXPECT_NEAR(h.normal.y,std::sqrt(.5),1e-4);
+    EXPECT_EQ(nearestTerrain(grid,diagonal,p,1,h),TerrainRay::Miss);
+    ASSERT_EQ(nearestTerrain(grid,sample,{31.5f,12,0},3,h),TerrainRay::Hit);
+    EXPECT_NEAR(h.point.x,31,1e-4);
+    EXPECT_NEAR(h.point.y,10,1e-4);
+    EXPECT_EQ(nearestTerrain(grid,[](auto,auto*){return false;},p,2,h),TerrainRay::Pending);
 }
 
 TEST_F(VirtualVoxelStroke, NearestSurfaceMissAndPending) {

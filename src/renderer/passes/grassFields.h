@@ -174,7 +174,7 @@ public:
                     }
                 }
                 if(placement) zones.reset();
-                else tintChanges.push_back({0,Role::Color,0,{-1e9f,0,-1e9f},{1e9f,0,1e9f}});
+                else tintChanges.push_back({0,Role::Color,0,{-1e9f,-1e9f,-1e9f},{1e9f,1e9f,1e9f}});
                 distributions=stack.distributions;
                 document=pm::document();
                 rebuild=true;

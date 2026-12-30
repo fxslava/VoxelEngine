@@ -31,7 +31,8 @@ Instance volumeRoot(Chunk chunk,uint lane,out uint crossings,out uint accepted) 
     uint3 key=uint3(chunk.key.x,chunk.y,chunk.key.y);
     uint3 page=key/subdivisions;
     float edge=32./subdivisions;
-    float3 lower=float3(key%subdivisions)*edge;
+    uint3 sub=key%subdivisions;
+    float3 lower=float3(sub)*edge;
     Instance root=(Instance)0;
     root.weight=-1;
     uint best=0xffffffffu;
@@ -48,7 +49,9 @@ Instance volumeRoot(Chunk chunk,uint lane,out uint crossings,out uint accepted) 
             distributionRandom(seed,0x134ab36fu),distributionRandom(seed,0x91c76083u)))*(edge/16);
         uint2 ij=min(uint2(uv),31u);
         float2 f=uv-ij;
-        uint begin=uint(corner.z),end=min(32u,uint(ceil(corner.z+edge)));
+        uint split=axis==0 ? sub.y : axis==1 ? sub.x : sub.z;
+        float boundary=(split+1)*edge;
+        uint begin=uint(corner.z),end=min(32u,uint(ceil(boundary)));
         uint addr=143748u*chunk.pageSlot+ij.x*stride.x+ij.y*stride.y+begin*stride.z;
         float4 a=volumeSlice(addr,stride.x,stride.y);
         float da=bilinearDensity(a,f);
@@ -62,7 +65,7 @@ Instance volumeRoot(Chunk chunk,uint lane,out uint crossings,out uint accepted) 
                 // An exact endpoint belongs to the crossing interval.
                 // A fractional split within an interval belongs to its upper subcube.
                 if((k>=corner.z || depth>=corner.z) &&
-                   (k+1<=corner.z+edge || depth<corner.z+edge)) {
+                   (k+1<=boundary || depth<boundary)) {
                     crossings++;
                     float4 v=lerp(a,b,t);
                     float3 g=float3(lerp(v.y-v.x,v.w-v.z,f.y),lerp(v.z-v.x,v.w-v.y,f.x),db-da);
@@ -110,6 +113,16 @@ void placeVolume(Chunk chunk,uint index,uint lane) {
             if(threshold<0) { plant.weight=float(j+1); break; }
         }
     }
+#ifdef GRASS_TRACE_WRITES
+    // Unordered reduction over the same world box before admission, independent
+    // of view, LOD, slot and draw order. No additional readback or fence.
+    if(plant.weight>=0 && all(abs(plant.pos-float3(-105,30,20))<6.)) {
+        uint h=distributionMix(plant.id ^ volumeHash(asuint(plant.pos)));
+        InterlockedAdd(stats[36],1);
+        InterlockedXor(stats[37],h);
+        InterlockedAdd(stats[38],distributionMix(h^asuint(plant.quat.w)));
+    }
+#endif
     if(generate) instances[index]=plant;
     else if(update) instances[index].weight=plant.weight;
     if(lane<5) volumeTotals[lane]=0;

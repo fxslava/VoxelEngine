@@ -135,7 +135,7 @@ class GrassPass {
         std::vector<Buffer> meshModels;
         U meshBytes=0,densityPages=0,colorPages=0,dirtyChunks=0;
         double fieldUpdateUs=0,discoverUs=0;
-        U pageCount=0,composed=0,tested=0,retired=0,cubeEvictions=0,empty=0,pressure=0;
+        U pageCount=0,composed=0,tested=0,retired=0,cubeEvictions=0,empty=0,pressure=0,deferred=0;
         Buffer upload,readback,pyramid,depth,corrections;
         Ptr<ID3D12DescriptorHeap> dsv;
         Stats pools;
@@ -346,7 +346,8 @@ class GrassPass {
         meshArgs=allocate(meshArguments,D3D12_HEAP_TYPE_DEFAULT,L"Distribution counts");
     }
     U meshUploadOffset() const { return (chunkOffset+chunkCount*U(sizeof(grass::Chunk))+255u)&~255u; }
-    U meshTraceOffset() const { return votes+144+3*argStride; }
+    static constexpr U statsBytes=40*4;
+    U meshTraceOffset() const { return votes+statsBytes+3*argStride; }
 
     void planMeshes(Frame& f,uint8_t* upload) {
         namespace veg=isolith::vegetation;
@@ -414,7 +415,7 @@ class GrassPass {
         const U geometry=configure();
         if(indexed) createBladeIndices();
         const U sizes[]={layout.patchCount*48,geometry,3*layout.bitWords*4,votes,
-                         3*layout.patchCount*4,3*argStride,0,144};
+                         3*layout.patchCount*4,3*argStride,0,statsBytes};
         for(U i=0;i<8;++i) if(sizes[i])
             buffers[i]=allocate(sizes[i],D3D12_HEAP_TYPE_DEFAULT,L"Grass persistent storage");
         frames.resize(ctx.device->getSettings().frameCount);
@@ -429,7 +430,7 @@ class GrassPass {
             trace<<",draw0,draw1,draw2";
             for(U i=0;i<3;++i) trace<<",resident"<<i<<",evicted"<<i<<",denied"<<i;
             trace<<",capacity0,capacity1,capacity2,indexed,instanceBytes,offscreenColor,offscreenFallback,blending,refineMiss";
-            trace<<",mesh0,mesh1,mesh2,billboards,meshBytes,meshLayers,densityPages,colorPages,admissionChunks,fieldUpdateUs,discoverUs,surfacePages,composed,tested,retired,cubeEvictions,empty,pressure,meshTriangles";
+            trace<<",mesh0,mesh1,mesh2,billboards,meshBytes,meshLayers,densityPages,colorPages,admissionChunks,fieldUpdateUs,discoverUs,surfacePages,composed,tested,retired,cubeEvictions,empty,pressure,meshTriangles,anchorCount,anchorXor,anchorSum,deferred";
             trace<<'\n';
         }
     }
@@ -472,7 +473,7 @@ class GrassPass {
             if(trace.is_open()) {
                 trace<<f.number;
                 for(U i=0;i<32;++i) trace<<','<<v[votes/4+i];
-                for(U i=0;i<3;++i) trace<<','<<v[votes/4+37+i*(argStride/4)];
+                for(U i=0;i<3;++i) trace<<','<<v[(votes+statsBytes)/4+1+i*(argStride/4)];
                 for(auto& s:f.pools) trace<<','<<s.resident<<','<<s.evicted<<','<<s.denied;
                 for(U capacity:capacities) trace<<','<<capacity;
                 const U stores=v[votes/4+30];
@@ -495,6 +496,8 @@ class GrassPass {
                     triangles+=uint64_t(args[0]/3)*args[1];
                 }
                 trace<<','<<triangles;
+                for(U i=36;i<39;++i) trace<<','<<v[votes/4+i];
+                trace<<','<<f.deferred;
                 trace<<'\n';
             }
             f.readback->Unmap(0,nullptr);
@@ -512,7 +515,8 @@ class GrassPass {
             f.cubeEvictions=stats.evicted;
             f.empty=stats.empty;
             f.pressure=stats.pressure;
-        } else f.pageCount=f.composed=f.tested=f.retired=f.cubeEvictions=f.empty=f.pressure=0;
+            f.deferred=stats.deferred;
+        } else f.pageCount=f.composed=f.tested=f.retired=f.cubeEvictions=f.empty=f.pressure=f.deferred=0;
         f.densityPages=fields.densityPages;
         f.colorPages=fields.colorPages;
         if(trace.is_open())
@@ -676,7 +680,7 @@ class GrassPass {
         const State states[]={vs,vs,ua,copy,vs,indirectState,pixel,copy};
         for(U i=0;i<8;++i) if(states[i]!=ua) transition(i,ua,states[i]);
         cmd->CopyBufferRegion(f.readback.Get(),0,buffers[3].Get(),0,votes);
-        cmd->CopyBufferRegion(f.readback.Get(),votes,buffers[7].Get(),0,144);
+        cmd->CopyBufferRegion(f.readback.Get(),votes,buffers[7].Get(),0,statsBytes);
         transfer.finish();
         rhi::GraphicsDetail time(cmd,"Grass indirect raster");
         // The visibility pyramid describes opaque terrain. Give blades
@@ -805,7 +809,7 @@ class GrassPass {
         }
         rhi::GraphicsDetail release(cmd,"Grass feedback and release");
         transition(5,indirectState,copy);
-        cmd->CopyBufferRegion(f.readback.Get(),votes+144,buffers[5].Get(),0,3*argStride);
+        cmd->CopyBufferRegion(f.readback.Get(),votes+statsBytes,buffers[5].Get(),0,3*argStride);
         for(U i=0;i<8;++i) transition(i,i==5?copy:states[i],D3D12_RESOURCE_STATE_COMMON);
     }
 public:

@@ -35,6 +35,8 @@ CASES = {
     "combined": ("Mountain", "Combined color", "Compare local palette calibration and the surface correction under full lighting."),
     "isolated": ("Mountain", "Isolated geology", "The evaluation view isolates geology from the full lighting and grass paths."),
     "caves": ("Mountain", "Mountain Caves", "Inspect lighting, openings and ground cover around the cave."),
+    "paintUI": ("Authoring", "Paint tools", "Follow the toolbar and the terrain as the active tool switches between Voxel Mask, Terrain Layer and Colorize. Use the UI view for controls."),
+    "clayRelease": ("Authoring", "Release executable stroke", "The final executable repeats the same drag. Use Canyon clay stroke for the original three-way comparison."),
     "clayPrior": ("Authoring", "Disable edit coverage", "Canyon in Wave 14.1 with the old handoff switch off. Compare with the Clay case at the same frames."),
     "editPrior": ("Authoring", "Legacy material edit order", "Same dabs, no material edit coverage priority. This flag has no effect on geometry."),
     "edit": ("Authoring", "Field and terrain edits", "Match each capture by its recorded action. Compare the selected field, the Lit terrain, and geometry immediately after the cut and at rest."),
@@ -95,9 +97,13 @@ def collect(root, output):
         for case in sorted(folder.iterdir()):
             if not case.is_dir():
                 continue
+            if not (case/"ok.json").exists() and case.name not in ("paintUI","heat"):
+                continue
             live = case.name.startswith("window")
-            labels = read_json(case / "ok.json") if case.name in ("edit", "editPrior", "paintTools") else {}
+            labels = read_json(case / "ok.json") if case.name in ("edit", "editPrior", "paintUI") else {}
             events = {str(n): label for label, n in labels.items() if str(n).isdigit()}
+            if case.name == "paintUI":
+                events = read_json(case/"paint-results.json").get("labels", {})
             shots = {}
             for image in sorted(case.glob("*.png")):
                 match = CAPTURE.fullmatch(image.name)
@@ -134,7 +140,7 @@ def generate(root, output):
     docs = root.parent / "integration" / "docs"
     if not docs.is_dir():
         docs = Path(__file__).resolve().parents[1] / "docs"
-    links = {"Performance graphs": root / "graphs.html", "Presentation timing": root / "presentation.md", "Input hashes": root / "matching-inputs.json",
+    links = {"Active sculpt": root/"sculpt.png", "Sculpt deltas": root/"sculpt.csv", "Performance graphs": root / "graphs.html", "Presentation timing": root / "presentation.md", "Input hashes": root / "matching-inputs.json",
              "Edge contrast": root / "sharpness.json", "Full lighting contrast": root / "full-sharpness.json"}
     for report in sorted(docs.glob("w142*.md")):
         title = report.stem.removeprefix("w142-").replace("-", " ").capitalize()
@@ -268,11 +274,12 @@ function firstAvailable(list, preferred, fallback){
 }
 function chooseCase(){
     const name=pick.value, list=available(name);
+    if(name==='clayRelease') list.unshift('14/clay','141/clay');
     const [,title,description]=cases[name];
     byId('title').textContent=title;
     byId('description').textContent=description;
     const left=firstAvailable(list,['14/grass','14/windowLaunch','14/'+name],list[0]);
-    const right=firstAvailable(list.filter(k=>k!==left),['142/auto','141/auto','142/windowLaunch','141/windowLaunch','142/'+name,'141/'+name],list.at(-1));
+    const right=firstAvailable(list.filter(k=>k!==left),['142/clayRelease','142/auto','141/auto','142/windowLaunch','141/windowLaunch','142/'+name,'141/'+name],list.at(-1));
     const options=list.map(k=>[k,label(k)]);
     fill(A,options,left);
     fill(B,options,right);

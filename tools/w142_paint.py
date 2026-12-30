@@ -2,6 +2,7 @@
 import argparse
 import csv
 import json
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -36,7 +37,7 @@ def run(home, out):
     cmd = list(map(str, [home/"EditorDx12.exe", "--no-splash", "--scene", "assets/scenes/Mountain.scene",
                          "--initial-camera", 0, 69.94, -30, .30, 6, "--exit-after-frame", 335,
                          "--capture-dir", out, "--profile-dump", out/"profile.csv"]))
-    receipt = {"command":cmd, "settings":{k:v for k,v in env.items() if k.startswith("ISOLITH_")}}
+    receipt = {"command":cmd, "exe":hashlib.sha256((home/"EditorDx12.exe").read_bytes()).hexdigest(), "settings":{k:v for k,v in env.items() if k.startswith("ISOLITH_")}}
     with (out/"console.log").open("wb") as stream:
         result = subprocess.run(cmd, env=env, cwd=home, stdout=stream, stderr=stream, timeout=360)
     receipt["exitCode"] = result.returncode

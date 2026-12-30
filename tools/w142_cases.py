@@ -101,6 +101,7 @@ def case(rev,kind):
     env=start_env(home,out)
     scene='MountainCaves' if kind=='caves' else 'Mountain'
     cmd=[home/'EditorDx12.exe','--no-splash','--scene','assets/scenes/'+scene+'.scene']
+    if kind=='clayRelease':kind='clay'
     if kind=='clayPrior':
         kind='clay'
         env['ISOLITH_GEO_EDIT_COVERAGE']='0'
@@ -122,7 +123,7 @@ def case(rev,kind):
             if kind in ('auto','launch','caves'):
                 del env['ISOLITH_GRASS_MODE'],env['ISOLITH_GRASS_REAL']
             if kind=='combined':env['ISOLITH_GEO_MATCH']='combined'
-        if kind=='launch' and rev=='14':env['ISOLITH_GEO_EVAL']='1'
+        if kind=='launch' and rev in ('14','142'):env['ISOLITH_GEO_EVAL']='1'
         script=[]
         frames=100
         cam=eye

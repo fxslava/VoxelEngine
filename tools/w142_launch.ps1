@@ -76,6 +76,14 @@ try {
         Push-Location $runtime
         $saved=@{}
         try {
+            # Interactive evaluation must not inherit a prior diagnostic replay,
+            # capture request or a diagnostic grass mode from the parent shell.
+            foreach($key in [Environment]::GetEnvironmentVariables().Keys) {
+                if($key -like 'ISOLITH_*' -and !$vars.ContainsKey($key)) {
+                    $saved[$key]=[Environment]::GetEnvironmentVariable($key)
+                    [Environment]::SetEnvironmentVariable($key,$null)
+                }
+            }
             foreach($key in $vars.Keys) {
                 $saved[$key]=[Environment]::GetEnvironmentVariable($key)
                 [Environment]::SetEnvironmentVariable($key,$vars[$key])

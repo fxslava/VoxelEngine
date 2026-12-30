@@ -1,5 +1,9 @@
 #ifndef ISOLITH_GEO_PLAN
 #define ISOLITH_GEO_PLAN
+#ifdef __cplusplus
+namespace wave6::editPlan {
+using uint=unsigned;
+#endif
 // Byte offsets. Header bytes 128..143 are reserved for publication.
 // Slot and removal records are int4(world brick xyz, GPU LOD code).
 static const uint GP_BYTES=134217728u;
@@ -31,4 +35,36 @@ static const uint GP_SUPPORT_WAIT=176u, GP_SUPPORT_DONE=180u;
 static const uint GP_HIDDEN_WAIT=184u, GP_LATEST_DONE=188u;
 static const uint GP_EDIT_DISPATCH=192u; // indirect args buffer, after DetailArgs
 static const uint GP_STALE_TAG=0x80000000u;
+
+// The same functions are exercised by device-free native tests. Inputs
+// are bounded by GP_MAX_JOBS and GP_MAX_SLOTS before this allocation.
+#ifdef __cplusplus
+inline
+#endif
+uint gpSupportGrant(uint renew,uint support,uint coarse,uint frame,bool coverage) {
+    if(!renew || !support) return 0u;
+    if(renew==1u) return (frame&7u)==0u?1u:0u;
+    uint reserve=renew<3u?1u:renew/3u;
+    if(coverage) {
+        uint ceiling=(2u*renew)/3u;
+        uint extra=coarse<ceiling?coarse:ceiling;
+        if(extra>reserve) reserve=extra;
+    }
+    return reserve<support?reserve:support;
+}
+
+// The original ordering is [direct, support, hidden]. Rotate only the
+// reserved part of support. No rank disappears or occurs twice.
+#ifdef __cplusplus
+inline
+#endif
+uint gpRefreshRank(uint rank,uint directCount,uint reserve) {
+    if(rank<directCount) return rank+reserve;
+    if(rank-directCount<reserve) return rank-directCount;
+    return rank;
+}
+
+#ifdef __cplusplus
+}
+#endif
 #endif

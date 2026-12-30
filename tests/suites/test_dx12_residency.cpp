@@ -804,6 +804,7 @@ TEST_F(Dx12Residency, EditCoverageMixesVisibleFallbackAndFineRefreshes) {
 }
 
 TEST_F(Dx12Residency, OnlyFreshParentsMayTemporarilyReplaceDirtyDraws) {
+    using namespace compute::svo;
     step({left,right});
     const auto parent=parentKeyOf(left);
     ledger.dirtyIfChanged(left,2);
@@ -828,6 +829,7 @@ TEST_F(Dx12Residency, OnlyFreshParentsMayTemporarilyReplaceDirtyDraws) {
 }
 
 TEST_F(Dx12Residency, ProceduralHandoffTracksTransformsWithoutTerrainRevision) {
+    using namespace compute::svo;
     step({left,right});
     const auto parent=parentKeyOf(left);
     ledger.invalidate(world,{{4,4,4},{8,8,8}},false);
@@ -843,4 +845,69 @@ TEST_F(Dx12Residency, ProceduralHandoffTracksTransformsWithoutTerrainRevision) {
     const std::unordered_set<PageKey> previous{left,right};
     ledger.preserveCover(previous,selected);
     EXPECT_EQ(selected,previous);
+}
+
+#include "shaders/geoPlan.hlsli"
+
+TEST(GeometryBudget, BrushFirstSupportReserveTracksVisibleCoarseDeficit) {
+    using namespace wave6::editPlan;
+    EXPECT_EQ(gpSupportGrant(0,100,100,0,true),0u);
+    EXPECT_EQ(gpSupportGrant(12,100,100,0,false),4u);
+    EXPECT_EQ(gpSupportGrant(12,100,100,0,true),8u);
+    EXPECT_EQ(gpSupportGrant(12,100,5,0,true),5u);
+    EXPECT_EQ(gpSupportGrant(12,100,0,0,true),4u);
+    EXPECT_EQ(gpSupportGrant(12,2,2,0,true),2u);
+    EXPECT_EQ(gpSupportGrant(1,100,100,7,true),0u);
+    EXPECT_EQ(gpSupportGrant(1,100,100,8,true),1u);
+    for(unsigned grant=2;grant<=GP_MAX_JOBS;++grant) {
+        const auto reserved=gpSupportGrant(grant,GP_MAX_SLOTS,GP_MAX_SLOTS,0,true);
+        ASSERT_LE(reserved,2*grant/3);
+        ASSERT_GT(reserved,0u);
+    }
+}
+
+TEST(GeometryBudget, BrushFirstRotationIsAPermutationAndHiddenOwnersRemainLast) {
+    using namespace wave6::editPlan;
+    for(unsigned direct=0;direct<=15;++direct) for(unsigned support=0;support<=15;++support)
+        for(unsigned reserve=0;reserve<=support;++reserve) {
+            const unsigned total=direct+support+3;
+            std::vector<bool> used(total);
+            for(unsigned rank=0;rank<total;++rank) {
+                unsigned next=gpRefreshRank(rank,direct,reserve);
+                ASSERT_LT(next,total);
+                ASSERT_FALSE(used[next]);
+                used[next]=true;
+                if(rank>=direct+support) ASSERT_EQ(rank,next);
+                if(next<reserve) ASSERT_EQ(rank,direct+next);
+            }
+        }
+}
+
+TEST_F(Dx12Residency, EditCoverageLeavesFullOctetsTogetherOnEveryGrant) {
+    using namespace compute::svo;
+    std::vector<NeededChunk> needed;
+    std::unordered_set<PageKey> selected;
+    for(int z=0;z<2;++z) for(int y=0;y<2;++y) for(int x=0;x<2;++x) {
+        auto k=makePageKey(x,y,z,0);
+        selected.insert(k);
+        needed.push_back({k,1.f,true});
+    }
+    expandNeededAncestors(needed,SVO_MAX_LODS);
+    ledger.plan(frame,needed,64);
+    ledger.apply(frame.batch(),++tick);
+    for(const auto& op:frame.batch()) ledger.stage(op.addKey,1,true,true);
+    ledger.flip();
+    for(const auto& c:needed) ledger.dirtyIfChanged(c.key,2);
+    unsigned whole=0,parents=0;
+    for(int i=0;i<4;++i) {
+        ledger.plan(frame,needed,0,8,UINT64_MAX,kInvalidPageKey,&selected,true,UINT_MAX,true);
+        const auto& jobs=ledger.refreshes();
+        const auto fine=std::count_if(jobs.begin(),jobs.end(),[](auto k){return pageKeyLod(k)==0;});
+        EXPECT_TRUE(fine==0 || fine==8);
+        if(fine==8) ++whole;
+        else if(std::find(jobs.begin(),jobs.end(),parentKeyOf(left))!=jobs.end()) ++parents;
+        EXPECT_LE(jobs.size(),8u);
+    }
+    EXPECT_GT(whole,0u);
+    EXPECT_GT(parents,0u);
 }

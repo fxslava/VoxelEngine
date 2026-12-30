@@ -149,6 +149,7 @@ class GrassPass {
     // suitability. LOD and residency colors require diagnostic modes 4/5.
     U mode=core::graphicsOption("ISOLITH_GRASS_MODE",3,0,5);
     bool real=core::graphicsOption("ISOLITH_GRASS_REAL",mode==3?1:0,0,1)!=0;
+    bool profileLayers=core::graphicsOption("ISOLITH_GRASS_PROFILE",0,0,1)!=0;
     bool fusedHiZ=core::graphicsOption("ISOLITH_GRASS_FUSED_HIZ",1,0,1)!=0;
     grass::GrassZones zones;
     grass::GrassPools pools;
@@ -709,16 +710,21 @@ class GrassPass {
                 cmd->SetComputeRootConstantBufferView(26,cb+offset);
                 cmd->SetComputeRootUnorderedAccessView(14,meshScratch->GetGPUVirtualAddress());
                 cmd->SetComputeRootUnorderedAccessView(15,meshArgs->GetGPUVirtualAddress());
+                // Detailed profiling reserves 192 zones. Three optional
+                // timestamp pairs per layer cost at most 48 of those zones.
+                auto* profiled=profileLayers ? cmd : nullptr;
+                rhi::GraphicsDetail visibilityTime(profiled,"Vegetation visibility");
                 list.setPipelineState(meshCull.Get());
                 cmd->Dispatch(chunkCount,1,1);
                 transition(6,ua,pixel);
                 barrier(meshScratch,ua,vs);
                 barrier(meshArgs,ua,indirectState);
+                visibilityTime.finish();
                 list.setPipelineState(meshDraw.Get());
                 cmd->SetGraphicsRootConstantBufferView(26,cb+offset);
                 cmd->SetGraphicsRootShaderResourceView(27,f.meshModels[layer]->GetGPUVirtualAddress());
                 cmd->SetGraphicsRootShaderResourceView(8,meshScratch->GetGPUVirtualAddress());
-                for(U lod=0;lod<4;++lod) {
+                auto issue=[&](U lod) {
                     struct {U lod;float width,height;} constants{lod,viewport.Width,viewport.Height};
                     cmd->SetGraphicsRoot32BitConstants(18,3,&constants,0);
                     cmd->ExecuteIndirect(meshIndirect.Get(),1,meshArgs.Get(),lod*sizeof(D3D12_DRAW_ARGUMENTS),nullptr,0);
@@ -726,6 +732,14 @@ class GrassPass {
                         ++vgtrace::recording->indirect;
                         ++vgtrace::recording->limit;
                     }
+                };
+                {
+                    rhi::GraphicsDetail meshTime(profiled,"Vegetation mesh");
+                    for(U lod=0;lod<3;++lod) issue(lod);
+                }
+                {
+                    rhi::GraphicsDetail cardTime(profiled,"Vegetation billboard");
+                    issue(3);
                 }
                 if(trace.is_open()) {
                     barrier(meshArgs,indirectState,copy);

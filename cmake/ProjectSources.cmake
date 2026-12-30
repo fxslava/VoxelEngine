@@ -72,6 +72,7 @@ set(SOURCE_SCENE_DATA
     src/scene/simComponents.h
     src/scene/sceneComponents.h
     src/scene/uuid.h src/scene/uuid.cpp
+    src/geometry/mesh.cpp
     src/scene/sceneSerializer.h src/scene/sceneSerializer.cpp
 )
 
@@ -789,6 +790,7 @@ set(CUDA_KERNELS
 
 set(HLSL_SHADER_SOURCES
     src/shaders/splineDistance.hlsli
+    src/shaders/meshDistance.hlsli
     src/shaders/w6Geology.hlsli
     src/shaders/w6Material.hlsl
     src/shaders/w6Feedback.hlsl

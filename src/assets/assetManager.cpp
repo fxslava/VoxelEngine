@@ -1,3 +1,4 @@
+#include "geometry/mesh.h"
 #include "core/assetInput.h"
 #include "renderer/vertex.h"
 #include "assets/assetManager.h"
@@ -129,6 +130,54 @@ namespace core {
         loadsStarted.fetch_add(1, std::memory_order_relaxed);
         std::thread(&AssetManager::workerLoadTexture, this, uri, handle).detach();
 
+        return handle;
+    }
+
+    std::shared_ptr<AssetHandle> AssetManager::registerGeometry(const geometry::Mesh& mesh) {
+        const std::string uri = "geometry://" + mesh.id;
+        if (auto existing = getAsset(uri)) return existing;
+        if (mesh.indices.size() > UINT32_MAX / sizeof(renderer::vertex)) return {};
+        auto handle = std::make_shared<AssetHandle>();
+        size_t id = 0;
+        core::hash_combine(id, std::wstring(uri.begin(), uri.end()));
+        handle->uri = uri;
+        handle->id = id;
+        handle->aabbMin = mesh.minimum;
+        handle->aabbMax = mesh.maximum;
+        GPUUploadTask task;
+        task.handle = handle;
+        task.vertexStride = sizeof(renderer::vertex);
+        task.indexCount = static_cast<uint32_t>(mesh.indices.size());
+        task.rawData.resize(mesh.indices.size() * sizeof(renderer::vertex));
+        task.indexData.resize(mesh.indices.size() * sizeof(uint32_t));
+        // Expand attribute seams only in the GPU copy. Keep the welded topology for CSG.
+        using namespace DirectX;
+        for (uint32_t i = 0; i < task.indexCount; i += 3) {
+            const auto point = [&](unsigned j) { return XMLoadFloat3(&mesh.positions[mesh.indices[i+j]]); };
+            const auto n = XMVector3Normalize(XMVector3Cross(XMVectorSubtract(point(1),point(0)),
+                                                             XMVectorSubtract(point(2),point(0))));
+            for (uint32_t j = i; j < i + 3; ++j) {
+                renderer::vertex v{};
+                v.color = {1,1,1,1};
+                v.position = mesh.positions[mesh.indices[j]];
+                if (!mesh.normalIndices.empty() && mesh.normalIndices[j] != UINT32_MAX)
+                    v.normal = mesh.normals[mesh.normalIndices[j]];
+                else XMStoreFloat3(&v.normal, n);
+                if (!mesh.texcoordIndices.empty() && mesh.texcoordIndices[j] != UINT32_MAX) {
+                    const auto& uv = mesh.texcoords[mesh.texcoordIndices[j]];
+                    v.uv = {uv.x, uv.y};
+                }
+                v.tangent.x = 1;
+                memcpy(task.rawData.data() + j * sizeof(v), &v, sizeof(v));
+                memcpy(task.indexData.data() + j * sizeof(j), &j, sizeof(j));
+            }
+        }
+        std::scoped_lock lock(cacheMutex, uploadMutex);
+        auto result = assetCache.emplace(id, handle);
+        if (!result.second) return result.first->second;
+        handle->state = AssetState::UploadingGPU;
+        uploadQueue.push_back(std::move(task));
+        loadsStarted.fetch_add(1, std::memory_order_relaxed);
         return handle;
     }
 

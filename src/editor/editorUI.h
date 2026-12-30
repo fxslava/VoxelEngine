@@ -13,6 +13,9 @@
 #include "editor/panels/toroidalCachePanel.h"
 #include "editor/panels/viewportPanel.h"
 #include "editor/treemapLayout.h"
+#ifdef VOXEL_DX12_ONLY
+#include "editor/geometryPanel.h"
+#endif
 
 #include <DirectXMath.h>
 #include <cstdint>
@@ -37,6 +40,9 @@ namespace editor {
 
     class EditorUI {
     public:
+#ifdef VOXEL_DX12_ONLY
+        GeometryPanel geometryPanel;
+#endif
         void initialize(core::EngineContext* ctx,
                         EditorScene* editorScene,
                         EditorUndo* undoHistory,

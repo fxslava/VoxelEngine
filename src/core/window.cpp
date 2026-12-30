@@ -1,6 +1,7 @@
 ﻿#include "core/window.h"
 #include "input/inputManager.h"
 #include <imgui.h>
+#include <shellapi.h>
 #include <iostream>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -104,6 +105,19 @@ namespace core
 
         switch (uMsg)
         {
+        case WM_DROPFILES: {
+            auto files = reinterpret_cast<HDROP>(wParam);
+            if (pThis && pThis->onFileDrop) {
+                const auto count = DragQueryFileW(files, 0xffffffff, nullptr, 0);
+                for (UINT i = 0; i < count; ++i) {
+                    std::wstring path(DragQueryFileW(files, i, nullptr, 0) + 1, 0);
+                    path.resize(DragQueryFileW(files, i, path.data(), static_cast<UINT>(path.size())));
+                    pThis->onFileDrop(path);
+                }
+            }
+            DragFinish(files);
+            return 0;
+        }
         case WM_ENTERSIZEMOVE:
             if (pThis) pThis->isResizing = true;
             return 0;

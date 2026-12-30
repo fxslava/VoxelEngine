@@ -1,5 +1,6 @@
 #include "scene/maskBinding.h"
 #include "scene/sceneSerializer.h"
+#include "geometry/library.h"
 #include "scene/lightingJson.h"
 
 #include "core/logger.h"
@@ -106,6 +107,9 @@ namespace core {
                 wroteAnything = true;
             }
 
+            if (const auto* shape = registry.try_get<VoxelMeshComponent>(entity)) {
+                if (shape->mesh) record["meshSolid"] = shape->mesh->id;
+            }
             if (const auto* mesh = registry.try_get<MeshAssetComponent>(entity)) {
                 record["mesh"] = {
                     { "meshUri",   mesh->meshUri },
@@ -541,6 +545,10 @@ namespace core {
             { "entities",   std::move(entities) }
         };
 
+        if (const auto* library = registry.ctx().find<geometry::Library>()) {
+            for (const auto& entry : library->assets)
+                document["geometry"][entry.first] = geometry::encodeMesh(*entry.second);
+        }
         if (const auto* binding = registry.ctx().find<masks::Binding>()) {
             document["voxelMasks"] = {{"file",binding->file}, {"channelNames",binding->channelNames}};
             if (binding->snapshot) document["voxelMasks"]["snapshot"] = true;
@@ -583,6 +591,34 @@ namespace core {
         if (entitiesIt == document.end() || !entitiesIt->is_array()) {
             LOG_ERROR("[Scene] No 'entities' array — load aborted.");
             return false;
+        }
+
+        geometry::Library geometryAssets;
+        if (const auto assets = document.find("geometry"); assets != document.end()) {
+            if (!assets->is_object()) return false;
+            for (auto it = assets->begin(); it != assets->end(); ++it) {
+                geometry::Mesh mesh;
+                geometry::MeshReport report;
+                if (!geometry::decodeMesh(it.value(), mesh, report) || it.key() != mesh.id) {
+                    LOG_ERROR("[Scene] Invalid embedded geometry {}. {}", it.key(), report.error);
+                    return false;
+                }
+                geometryAssets.add(std::move(mesh));
+            }
+        }
+        for (const auto& record : *entitiesIt) {
+            const auto shape = record.find("voxelPrimitive");
+            const bool solid = shape != record.end() && shape->is_object() &&
+                readUint(*shape, "kind", 0) == static_cast<uint32_t>(VoxelPrimitiveKind::Mesh);
+            if (solid != record.contains("meshSolid")) return false;
+            if (solid) {
+                const auto asset = geometryAssets.find(readString(record, "meshSolid"));
+                if (!asset || !asset->solid) return false;
+            }
+            if (const auto it = record.find("mesh"); it != record.end() && it->is_object()) {
+                const auto uri = readString(*it, "meshUri");
+                if (uri.compare(0, 11, "geometry://") == 0 && !geometryAssets.resolve(uri)) return false;
+            }
         }
 
         // A bad imported path must not clear the open scene or leave an
@@ -644,6 +680,7 @@ namespace core {
         }
 
         registry.clear();
+        registry.ctx().insert_or_assign(std::move(geometryAssets));
         registry.ctx().erase<masks::ColorBinding>();
         if (!color.file.empty()) registry.ctx().insert_or_assign(std::move(color));
         registry.ctx().erase<masks::Binding>();
@@ -942,6 +979,15 @@ namespace core {
                 VoxelPrimitiveComponent primitive;
                 primitive.kind = toVoxelPrimitiveKind(
                     readUint(*it, "kind", static_cast<uint32_t>(primitive.kind)));
+                if (primitive.kind == VoxelPrimitiveKind::Mesh) {
+                    const auto* library = registry.ctx().find<geometry::Library>();
+                    auto asset = library ? library->find(readString(record, "meshSolid")) : nullptr;
+                    if (!asset || !asset->solid) {
+                        registry.destroy(entity);
+                        return entt::null;
+                    }
+                    registry.emplace<VoxelMeshComponent>(entity, VoxelMeshComponent{asset});
+                }
                 registry.emplace<VoxelPrimitiveComponent>(entity, primitive);
             }
 

@@ -3,6 +3,7 @@
 #include "scene/maskBinding.h"
 #include "core/assetInput.h"
 #include "editor/editorScene.h"
+#include "geometry/library.h"
 #include "editor/materialRecipe.h"
 #include "editor/sceneEdits.h"
 
@@ -268,7 +269,9 @@ namespace editor {
         world.emplace<core::RigidBodyComponent>(entity, core::RigidBodyComponent{});
 
         if (assets) {
-            assets->loadMeshAsync(meshUri);
+            const auto* library = world.ctx().find<geometry::Library>();
+            if (auto asset = library ? library->resolve(meshUri) : nullptr) assets->registerGeometry(*asset);
+            else assets->loadMeshAsync(meshUri);
         }
 
         if (materials) {
@@ -313,6 +316,8 @@ namespace editor {
             world.emplace<core::PointLightComponent>(copy, *light);
         }
 
+        if (const auto* solid = world.try_get<core::VoxelMeshComponent>(source))
+            world.emplace<core::VoxelMeshComponent>(copy, *solid);
         if (const auto* rock = world.try_get<core::VoxelRockComponent>(source)) {
             world.emplace<core::VoxelRockComponent>(copy, *rock);
         }
@@ -622,7 +627,9 @@ namespace editor {
             const core::MeshAssetComponent authored = *meshAsset;
 
             if (!authored.meshUri.empty()) {
-                assets->loadMeshAsync(authored.meshUri);
+                const auto* library = world.ctx().find<geometry::Library>();
+                if (auto asset = library ? library->resolve(authored.meshUri) : nullptr) assets->registerGeometry(*asset);
+                else assets->loadMeshAsync(authored.meshUri);
             }
             if (!authored.albedoUri.empty()) {
                 assets->loadTextureAsync(authored.albedoUri);

@@ -17,6 +17,8 @@
 #include "compute/svo/voxelizer.h"
 #endif
 
+namespace geometry { struct Mesh; }
+
 namespace core {
     enum class AssetState {
         Unloaded,
@@ -149,6 +151,7 @@ namespace core {
         std::shared_ptr<AssetHandle> getAsset(const std::string& uri);
 
         std::shared_ptr<AssetHandle> loadTextureAsync(const std::string& uri);
+        std::shared_ptr<AssetHandle> registerGeometry(const geometry::Mesh& mesh);
         std::shared_ptr<AssetHandle> loadMeshAsync(const std::string& uri);
         std::shared_ptr<AssetHandle> loadHeightmapAsync(const std::string& uri, uint32_t width, uint32_t height);
         std::shared_ptr<AssetHandle> loadGridAsync(const std::string& uri, uint32_t sizeX, uint32_t sizeZ, float width, float depth);

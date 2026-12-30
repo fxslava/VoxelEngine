@@ -331,7 +331,7 @@ namespace editor {
             });
         };
 
-        for (uint32_t index = 0; index < static_cast<uint32_t>(core::VoxelPrimitiveKind::Count); ++index) {
+        for (uint32_t index = 0; index < static_cast<uint32_t>(core::VoxelPrimitiveKind::Mesh); ++index) {
             const auto kind = core::toVoxelPrimitiveKind(index);
             if (kind == core::VoxelPrimitiveKind::Rock) continue;
 
@@ -939,7 +939,7 @@ namespace editor {
             pendingCreate.operatorMode  = mode;
         };
 
-        for (uint32_t index = 0; index < static_cast<uint32_t>(core::VoxelPrimitiveKind::Count); ++index) {
+        for (uint32_t index = 0; index < static_cast<uint32_t>(core::VoxelPrimitiveKind::Mesh); ++index) {
             const auto kind = core::toVoxelPrimitiveKind(index);
 
             if (ImGui::MenuItem(core::kVoxelPrimitiveKindNames[index], nullptr, false, canAddShape)) {

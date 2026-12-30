@@ -559,6 +559,9 @@ namespace editor {
         ImGui::PopStyleVar(3);
 
         drawMenuBar();
+#ifdef VOXEL_DX12_ONLY
+        geometryPanel.draw(*scene, *undo);
+#endif
         drawToolbar();
 
         const ImGuiID dockspaceId = ImGui::GetID("EditorDockSpace");
@@ -650,6 +653,10 @@ namespace editor {
             if (ImGui::MenuItem("Save Scene", keyboard.labelFor(EditorAction::SaveScene))) saveScene( false);
             if (ImGui::MenuItem("Save Scene As...", keyboard.labelFor(EditorAction::SaveSceneAs))) saveScene( true);
             ImGui::Separator();
+#ifdef VOXEL_DX12_ONLY
+            geometryPanel.menu(*scene);
+            ImGui::Separator();
+#endif
             if (ImGui::MenuItem("Exit", "Alt+F4")) exitRequested = true;
             ImGui::EndMenu();
         }

@@ -31,6 +31,7 @@
 
 #include <imgui.h>
 #include <windows.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <chrono>
@@ -147,6 +148,9 @@ namespace editor {
         bootTask.join();
         editorUI.hierarchy().modelQuery.shutdown();
         contact.shutdown();
+#ifdef VOXEL_DX12_ONLY
+        editorUI.geometryPanel.shutdown();
+#endif
         terrainScript.shutdown();
         terrainPanel.shutdown();
         brushDispatch={};
@@ -303,6 +307,14 @@ namespace editor {
                                                  runOptions.voxelizeLayer,
                                                  runOptions.voxelizeAfterFrame });
 #ifdef ENGINE_EDITOR
+#ifdef VOXEL_DX12_ONLY
+        DragAcceptFiles(mainWindow.getHandle(), TRUE);
+        mainWindow.onFileDrop = [this](const std::wstring& path) { editorUI.geometryPanel.drop(path); };
+        editorUI.geometryPanel.capture = [this] {
+            if (!voxelWorld.snapshotReady()) throw std::runtime_error("Finish the pending terrain edit first.");
+            return terrainSampler(true);
+        };
+#endif
         editorUI.hierarchy().modelQuery.capture = [this] { return terrainSampler(true); };
 #endif
         contact.configure(runOptions.headless);
@@ -2046,6 +2058,9 @@ namespace editor {
                     try {
                         auto& eye=runOptions.headlessEye;
                         const DirectX::XMFLOAT3 prior{eye[0],eye[1],eye[2]};
+#ifdef VOXEL_DX12_ONLY
+                        terrainScript.geometryDevice = nativeDevice();
+#endif
                         if (terrainScript.tick(runOptions.terrainScript,frameCount,runOptions.headlessEye,scene,[this](bool live) { return terrainSampler(live); },brushDispatch,
                             [this](const std::vector<uint64_t>& ids) {
                                 voxelizeService.setBakeRoots(ids);

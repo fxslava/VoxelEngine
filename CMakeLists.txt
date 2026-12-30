@@ -155,12 +155,10 @@ target_include_directories(engine_core PUBLIC
 #   spdlog -> logger.h macros, EnTT -> components.h / iRenderer.h,
 #   ImGui -> debugRegistry.h / debugUI.h expose ImGui calls to their callers.
 target_link_libraries(engine_core PUBLIC
+    nlohmann_json::nlohmann_json
     EnTT::EnTT
     spdlog::spdlog
     imgui_core_vendor
-)
-target_link_libraries(engine_core PRIVATE
-    nlohmann_json::nlohmann_json
 )
 
 if(MSVC)

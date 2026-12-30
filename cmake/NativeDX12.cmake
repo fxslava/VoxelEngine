@@ -39,6 +39,7 @@ target_compile_definitions(voxel_dx12_shared PUBLIC VOXEL_DX12_ONLY)
 
 add_library(voxel_dx12_density STATIC
     src/dxcompute/terrainSampler.cpp
+    src/geometry/terrainExport.cpp
     src/compute/svo/terrainDispatch.cpp
     src/dxcompute/authoring.cpp
     src/dxcompute/offlineBake.cpp
@@ -84,7 +85,7 @@ if(MSVC)
     endforeach()
 endif()
 target_compile_definitions(EditorDx12 PRIVATE ENGINE_EDITOR)
-target_sources(EditorDx12 PRIVATE src/editor/collisionDx12.cpp)
+target_sources(EditorDx12 PRIVATE src/editor/collisionDx12.cpp src/editor/geometryPanel.cpp)
 engine_target_defaults(EditorDx12)
 target_include_directories(EditorDx12 PRIVATE ${cgltf_SOURCE_DIR} ${stb_SOURCE_DIR})
 target_link_libraries(EditorDx12 PRIVATE voxel_dx12_scene engine_physics engine_rhi imgui_backends_vendor imguizmo_vendor
@@ -157,6 +158,7 @@ add_custom_target(deploy_gpu_test_shaders
         "${CMAKE_SOURCE_DIR}/src/shaders/terrainBrush.hlsl"
         "${CMAKE_SOURCE_DIR}/src/shaders/terrainProjection.hlsli"
         "${CMAKE_SOURCE_DIR}/src/shaders/splineDistance.hlsli"
+        "${CMAKE_SOURCE_DIR}/src/shaders/meshDistance.hlsli"
         "${CMAKE_SOURCE_DIR}/src/shaders/computeDensity.hlsl"
         "${CMAKE_SOURCE_DIR}/src/shaders/computeMesh.hlsl"
         "${CMAKE_SOURCE_DIR}/src/shaders/mcCases.hlsli"

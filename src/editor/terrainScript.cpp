@@ -1,5 +1,8 @@
 #include "core/fields.h"
 #include "editor/terrainScript.h"
+#ifdef VOXEL_DX12_ONLY
+#include "editor/geometryTest.h"
+#endif
 #include "editor/brushAlphas.h"
 #include "compute/svo/brushInfluence.h"
 #include "editor/editorScene.h"
@@ -319,6 +322,12 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         LOG_INFO("[ModelSelection] {} picked {}",index,scene.displayName(parent->entity));
         return ++index==commands->list.size();
     }
+#ifdef VOXEL_DX12_ONLY
+    if (op=="geometryTest") {
+        geometryTest::run(scene,history,factory(true),action,eye,geometryDevice);
+        return ++index==commands->list.size();
+    }
+#endif
     if (op=="isolation") {
         auto box=core::fields::overlay().box;
         box.enabled=action.value("enabled",true);
@@ -517,7 +526,7 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
             if (name.empty() || root!=entt::null) throw std::invalid_argument("Expected a unique layer name");
             const auto shape=action.at("shape").get<std::string>();
             auto kind=core::VoxelPrimitiveKind::Count;
-            for (unsigned i=0;i<unsigned(core::VoxelPrimitiveKind::Count);++i)
+            for (unsigned i=0;i<unsigned(core::VoxelPrimitiveKind::Mesh);++i)
                 if (shape==core::kVoxelPrimitiveKindNames[i]) kind=core::toVoxelPrimitiveKind(i);
             if (kind==core::VoxelPrimitiveKind::Count) throw std::invalid_argument("Unknown primitive");
             auto e=scene.instantiateCsgPrimitive(kind,shape,vector(action.at("center")));

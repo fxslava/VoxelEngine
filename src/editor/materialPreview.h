@@ -21,7 +21,7 @@ struct Request {
     float radius=12;
     bool submitted=false, failed=false;
     ImTextureID image=0;
-    int rows=0;
+    int rows=0,frame=0,x=0,y=0,widthPixels=0;
 };
 inline Request request;
 }
@@ -42,6 +42,10 @@ inline void drawMaterialPreview(const isolith::materials::Asset& asset) {
                            ImGuiButtonFlags_MouseButtonLeft|ImGuiButtonFlags_MouseButtonRight);
     if(ImGui::IsItemVisible()) {
         q.submitted=true;
+        q.frame=ImGui::GetFrameCount();
+        q.x=int(origin.x+size.x*.5f);
+        q.y=int(origin.y+size.y*.5f);
+        q.widthPixels=int(size.x);
         q.asset=asset;
         auto& c=q.camera;
         if(ImGui::IsItemActive()) {

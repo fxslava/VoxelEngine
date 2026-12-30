@@ -98,8 +98,8 @@ class PreviewPass {
             q.rows+=stripRows;
             if(q.rows<atlas) return;
             list.transitionBarrier(&volume,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            LOG_INFO("[Material preview] {} {} octaves={} radius={}",
-                q.asset.name,p7a?"P7a":"P14b",target.octaves,target.radius);
+            LOG_INFO("[Material preview] {} {} octaves={} radius={} frame={} x={} y={} width={}",
+                q.asset.name,p7a?"P7a":"P14b",target.octaves,target.radius,q.frame,q.x,q.y,q.widthPixels);
         }
         list.transitionBarrier(&output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         list.setPipelineState(light);

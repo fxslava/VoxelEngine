@@ -1,7 +1,9 @@
 #include "common.hlsli"
 #include "w6Lighting.hlsli"
 #include "geoDiagnostic.hlsli"
+#ifndef WITHOUT_COVERAGE
 #include "geoVegetation.hlsli"
+#endif
 #include "sun.hlsli"
 #include "probeSample.hlsli"
 #include "atmosphere.hlsli"
@@ -147,6 +149,7 @@ float4 PSMain(VSOutput input) : SV_Target {
     float ao = emissiveAo.a;
 
     int diag=int(cine[3].x);
+#ifndef WITHOUT_COVERAGE
     // Review-only survey channels, indexed from one. Register actual visible
     // receivers to the same XZ quadrats, including elevated leaves.
     if(vegViews.w==12) return w6Diagnostic(float3(.5+(worldPos.xz-float2(-105.47,20))/20.,
@@ -154,6 +157,7 @@ float4 PSMain(VSOutput input) : SV_Target {
     if(leaf && vegViews.w==13) return w6Diagnostic(float3(1,1,1));
     if(leaf && vegViews.w==14) return w6Diagnostic(albedo);
     if(vegViews.w>=10 && vegViews.w<=14 && worldPos.w<=1.5) return float4(0,0,0,1);
+#endif
     if(w6Enabled==2 && w6View>=23 && w6View<=36 && !w6MaterialPixel(worldPos.w)) return float4(0,0,0,1);
     if(geoIsolated && worldPos.w<.5) return w6Diagnostic(float3(.07,.08,.094));
     // Keep diagnostic contours for renderers without procedural geology.
@@ -228,6 +232,7 @@ float4 PSMain(VSOutput input) : SV_Target {
                 if(w6View==6) return w6Diagnostic(occlusion.xxx);
                 if(w6View!=0 && w6View!=22) return w6Debug(m,N,worldPos.xyz,missing,level);
                 m.color.a=.73;
+#ifndef WITHOUT_COVERAGE
                 // Only shaded real terrain shells. The cross-section cap is a
                 // diagnostic surface and must not carry vegetation.
                 [branch] if(vegViews.w && w6View==0 && worldPos.w>1.5 && resident) {
@@ -240,6 +245,7 @@ float4 PSMain(VSOutput input) : SV_Target {
                     if(vegViews.w>1 && vegViews.w!=15) return w6Diagnostic(diagnostic);
                 }
                 if(vegViews.w>=10 && vegViews.w<=14) return float4(0,0,0,1);
+#endif
                 if(geoIsolated) {
                     float3 base=w6View==22 ? .44 : m.color.rgb;
                     return inspectionLight(worldPos.xyz,N,base,occlusion,geoLight.www,22.,0);
@@ -366,7 +372,9 @@ float4 PSMain(VSOutput input) : SV_Target {
     if(diag==1) return float4(color,1);
     float range=distance(cameraPos.xyz,worldPos.xyz);
     color=environmentAir(color,worldPos.xyz,input.uv);
+#ifndef WITHOUT_COVERAGE
     if(vegViews.w==15) return w6Diagnostic(color*.25);
+#endif
     if(viewMode==4) return float4(color+editorLight(diffuse,N,V,range),meterLuma(color));
 
     if (viewMode == 0) return float4(albedo, 1.0);

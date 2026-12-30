@@ -498,8 +498,11 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
                 auto swatches=[](const Asset& a) {
                     for(auto& m:a.palette.front()) {
                         ImGui::SameLine();
-                        ImGui::ColorButton("##mineral",{std::sqrt(m.rgb[0]),std::sqrt(m.rgb[1]),std::sqrt(m.rgb[2]),1},
-                            ImGuiColorEditFlags_NoTooltip|ImGuiColorEditFlags_NoDragDrop,{12,14});
+                        ImGui::Dummy({12,14});
+                        auto c=m.rgb;
+                        for(auto& v:c) v=v<=.0031308f ? 12.92f*v : 1.055f*std::pow(v,1.f/2.4f)-.055f;
+                        ImGui::GetWindowDrawList()->AddRectFilled(ImGui::GetItemRectMin(),ImGui::GetItemRectMax(),
+                            ImGui::GetColorU32(ImVec4(c[0],c[1],c[2],1)),2);
                     }
                 };
                 ImGui::TextUnformatted("A"); swatches(*source);
@@ -586,6 +589,8 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
     auto isColor=[](auto role){return role==core::fields::Role::Color || role==core::fields::Role::Colormap;};
     if(color) {
         auto d=core::fields::library().get(row.field);
+        if(!row.field && !core::masks::view().colormap)
+            ImGui::TextWrapped("No source colormap. Assign a color field below.");
         if(ImGui::BeginCombo("Color field",d.id?d.name.c_str():(row.field?"Missing":"Source colormap"))) {
             if(ImGui::Selectable("Source colormap",!row.field)) row.field=0;
             for(auto& f:core::fields::library().list()) if(isColor(f.role))
@@ -639,7 +644,7 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
     if(ImGui::BeginCombo("Mask",mask.id?mask.name.c_str():(maskId?"Missing field":"None"))) {
         if(ImGui::Selectable("None",!maskId)) { maskId=0; row.channel=0; }
         for(const auto& field:core::fields::library().list()) {
-            if(isColor(field.role)) continue;
+            if(isColor(field.role) || (!distribution && field.role==core::fields::Role::Vegetation)) continue;
             ImGui::PushID(core::uuidToString(field.id).c_str());
             if(ImGui::Selectable(field.name.c_str(),maskId==field.id)) {
                 maskId=field.id;

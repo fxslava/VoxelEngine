@@ -137,7 +137,7 @@ void FieldPanel::syncSelection(EditorScene& scene,ViewportPanel& viewport) {
     if(w.selectPaintTarget && owner.paintEnabled() && !busy()) {
         w.selectPaintTarget=false;
         if(!d.id || d.locked || !d.visible || choice.locked) {
-            if(!choice.ambiguous() && !choice.layer) for(const auto& candidate:library().list()) {
+            if(!choice.ambiguous()) for(const auto& candidate:library().list()) {
                 if(candidate.locked || !candidate.visible) continue;
                 PrimarySelection test{0,0,candidate.id};
                 test.linkField(stack);
@@ -340,7 +340,7 @@ void FieldPanel::brushControls(const Desc& d,const EditorCamera& camera) {
         if(ImGui::Button("Enable all channels")) brush.mask=(1u<<channels(d.role))-1;
     }
     if(d.role==Role::Vegetation) ImGui::TextWrapped("0 suppresses grass, 0.5 keeps the source and 1 adds grass.");
-    if(d.role==Role::Colormap) ImGui::TextWrapped("Alpha controls the amount of color applied to grass.");
+    if(color(d.role)) ImGui::TextWrapped("Coverage fades the color contribution. Assign this field to a Colorization layer for terrain shading.");
     ImGui::PopItemWidth();
 }
 
@@ -639,7 +639,13 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
         Brush captured=brush;
         captured.mask&=(1u<<channels(d.role))-1;
         captured.op=op;
-        if(!p.begin(d.id,captured)) { owner.finish(); failed("Cannot start this stroke."); return; }
+        if(!p.begin(d.id,captured)) {
+            owner.finish();
+            message=isolith::materials::current().normalize && targetLayer && !color(d.role)
+                ? "Check locked assignments, mask grid origins and voxel spacing. Disable Normalize geological weights for independent edits."
+                : "Cannot start this stroke. Check the target, radius and brush settings.";
+            return;
+        }
         message.clear();
         previous.reset();
     }

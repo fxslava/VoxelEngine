@@ -14,6 +14,7 @@
 #include "editor/sceneEdits.h"
 #include "core/logger.h"
 #include "material/contract.h"
+#include "material/proceduralAssets.h"
 #include "core/debugVariable.h"
 extern core::DebugVariable g_taaEnabled;
 #include <fstream>
@@ -431,6 +432,7 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
                 if(!action.value("visible",true)) display.display=vf::Display::Off;
             } else {
                 vf::Brush settings;
+                if(action.value("erase",false)) settings.op=vf::Op::Erase;
                 settings.mode=action.value("section",false) ? vf::Mode::Section : vf::Mode::Volume;
                 settings.spacing=action.value("spacing",settings.spacing);
                 settings.falloff=action.value("falloff",settings.falloff);
@@ -451,6 +453,17 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
                     throw std::runtime_error("Field movement rejected");
                 }
                 if(!brush.end()) throw std::runtime_error("Empty field stroke");
+                if(action.value("colorLayer",false)) {
+                    namespace pm=isolith::materials;
+                    if(d.role!=vf::Role::Color && d.role!=vf::Role::Colormap)
+                        throw std::invalid_argument("A color layer requires RGB and coverage");
+                    auto stack=pm::current();
+                    stack.colors.push_back({pm::newId(),name,0,d.id});
+                    auto& row=stack.colors.back();
+                    row.blend=pm::Blend::Replace;
+                    row.luminance=1;
+                    pm::publish(std::move(stack));
+                }
                 scene.markDirty();
             }
         }

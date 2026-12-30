@@ -65,6 +65,36 @@ TEST_F(Editing, LockedMassChannelsAndAtomicReject) {
     EXPECT_EQ(db.stats(a).revision,before);
     EXPECT_EQ(db.sample(a,p)[1],.75f);
 }
+TEST_F(Editing, IndependentDistributionAndDisabledNormalization) {
+    auto a=create("A",{.25f}), b=create("B",{.5f}), grass=create("Grass",{.8f});
+    auto stack=pm::migrate({a,b,0,0});
+    stack.distributions.push_back({89,"Grass",0,grass,0,1,true,false,pm::grassUri});
+    pm::replaceDocument(stack);
+    stamp(grass);
+    EXPECT_FLOAT_EQ(db.sample(b,p)[0],.5f);
+    stamp(a);
+    EXPECT_FLOAT_EQ(db.sample(grass,p)[0],1);
+    EXPECT_FLOAT_EQ(db.sample(b,p)[0],0);
+    ASSERT_TRUE(tool.undo());
+    stack.normalize=false;
+    pm::publish(stack);
+    stamp(a);
+    EXPECT_FLOAT_EQ(db.sample(b,p)[0],.5f);
+}
+TEST_F(Editing, InvertedMaskPreservesLockedDefaultAndRejectsMismatchedGrids) {
+    auto a=create("A",{.75f}), b=create("B",{.5f});
+    auto stack=pm::migrate({a,b,0,0});
+    stack.layers[0].invert=true;
+    pm::replaceDocument(stack);
+    brush.value={.25f};
+    stamp(a);
+    EXPECT_NEAR(db.sample(b,p)[0],1.f/6,1.e-6f);
+    ASSERT_TRUE(tool.undo());
+    auto desc=db.get(b);
+    desc.resolution=1;
+    ASSERT_TRUE(db.update(desc));
+    EXPECT_FALSE(tool.begin(a,brush));
+}
 TEST_F(Editing, SoftColorDoesNotDarkenOrPaintSingleSlice) {
     d.role=Role::Colormap;
     d.format=Format::RGBA8;

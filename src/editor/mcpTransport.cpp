@@ -81,6 +81,7 @@ namespace editor {
         std::atomic<bool> closing{false};
         std::mutex gate;
         std::shared_ptr<Request> queued;
+        uint64_t nextTicket = 1;
         std::thread worker;
 
         explicit Listener(const std::string& instance)
@@ -127,6 +128,7 @@ namespace editor {
             const auto timeout = std::clamp(payload.value("timeout_ms", 120000), 1, 600000);
             job->deadline = Clock::now() + std::chrono::milliseconds(timeout);
             job->payload = std::move(payload);
+            job->payload["ticket"] = nextTicket++;
             {
                 std::lock_guard lock(gate);
                 queued = job;

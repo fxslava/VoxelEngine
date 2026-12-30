@@ -1,0 +1,78 @@
+# ISOLITH MCP
+
+Use CPython 3.12 on Windows. The editor enables automation only when
+`ISOLITH_MCP_INSTANCE` is set before startup. Use a distinct instance per editor
+and restrict access to trusted clients running under the same Windows account.
+A second editor cannot claim the same pipe. Names accept 1–48 ASCII letters,
+digits, underscores or hyphens and Windows compares them case-insensitively.
+
+From the development checkout in PowerShell, with the verified map prepared:
+
+```powershell
+$env:ISOLITH_MCP_INSTANCE='S03'
+./out/dev/src/editor/LaunchMountain.cmd
+```
+
+Add this stdio entry to a client that accepts `mcpServers`. Adjust the checkout
+and instance together. No package installation, network service or shell is required.
+
+```json
+{
+  "mcpServers": {
+    "isolith": {
+      "command": "py",
+      "args": ["-3.12", "-B", "C:/ISOLITH/Slots/S03/integration/tools/isolith_mcp/server.py", "--instance", "S03"]
+    }
+  }
+}
+```
+
+## Calling and replaying commands
+
+The server relays editor arguments unchanged. Start with `inspect` to check the
+active editor's schemas, supported values and operations. Use `scene` for documents,
+`view` for cameras and captures, `query` for spatial samples, `select`, `get`
+and `set` for properties, `create`, `transform` and `delete` for entities,
+`asset` for imports and placement, `stroke` for brushes, `history` for grouping
+and undo, and `status` for progress. Use `history` with `op="batch"` and
+`commands=[{"tool":"...", "args":{...}}]` for grouped requests where supported.
+The editor defines transaction behavior. The transport never retries a submitted edit.
+
+Run Python from this directory. The example uses a real child stdio server.
+
+```python
+from client import Client
+
+with Client("S03", journal="session.jsonl") as editor:
+    print(editor.call("inspect"))
+    print(editor.call("status"))
+    print(editor.latency_ms)
+```
+
+The optional journal appends only successful requests and wall-clock latency.
+Choose a fresh file for each run. To replay from the same initial state with the
+same input paths and identifiers, run
+`py -3.12 -B client.py --instance S03 session.jsonl`. Replay stops at the first
+error. It neither resets the scene nor remaps identifiers. Replaying into an
+already modified document can duplicate edits.
+
+## Failure behavior and tests
+
+The server accepts newline-delimited UTF-8 JSON-RPC 2.0. Initialize and send
+`notifications/initialized` before using tools. Calls return compact JSON text,
+plus structured content for protocol versions from 2025-06-18. Check
+`isError` on tool results. The example client raises RuntimeError on failure.
+Requests and native replies are limited to 1 MiB each. Each native frame uses
+a little-endian uint32 byte length followed by UTF-8 JSON on a local byte pipe.
+
+Calls run in order with up to 64 outstanding per server. The default 120-second
+deadline includes queue time. Set `--timeout` in seconds up to 600. Send
+`notifications/cancelled` with `params.requestId` to cancel queued work or
+disconnect from an active request. Cancellation cannot reverse an edit already
+executing on the editor thread. Check the document and operation status before
+retrying after a timeout, disconnection or cancellation. Use one authoring
+client at a time for multi-call transactions.
+
+Run `py -3.12 -B test_protocol.py -v` for device-free lifecycle, discovery,
+cancellation, offline handling and local named pipe framing tests. The pipe test
+uses a temporary peer and does not qualify the native editor.

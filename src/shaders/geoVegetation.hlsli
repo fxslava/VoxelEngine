@@ -5,37 +5,73 @@
 // The same signed, independently filtered 4^3 fields as GrassFields. RGB is
 // premultiplied only during filtering. R,G in an override are already a
 // premultiplied density and an edit coverage, never gamma-encoded.
-float4 vegField(uint address,float3 p,bool color) {
+uint vegLookup(uint directory,uint mask,uint3 k) {
+    uint hash=(k.x*73856093u ^ k.y*19349663u ^ k.z*83492791u)&mask;
+    [loop] for(uint n=0;n<=mask;++n) {
+        uint4 entry=VegInput.Load4(directory+16*((hash+n)&mask));
+        if(!entry.w || all(entry.xyz==k)) return entry.w;
+    }
+    return 0;
+}
+float4 vegField(uint address,float3 p,bool color,float3 geom,float pitch) {
     uint h=4*address;
-    uint3 config=VegInput.Load3(h+16);
+    uint4 config=VegInput.Load4(h+16);
     uint bounds=4*config.z;
     float4 base=asfloat(VegInput.Load4(h+32));
-    if(any(p<asfloat(VegInput.Load3(bounds))) || any(p>asfloat(VegInput.Load3(bounds+12)))) return base;
     float4 grid=asfloat(VegInput.Load4(h));
-    float3 cell=(p-grid.xyz)/grid.w-(config.y?.5:0.);
-    float3 f=frac(cell);
-    float4 value=0.;
-    [loop] for(uint j=0;j<(config.y?8u:1u);++j) {
-        int3 d=int3(j&1,(j>>1)&1,j>>2);
-        int3 q=int3(floor(cell))+d;
-        uint3 k=asuint(q>>2);
-        uint hash=(k.x*73856093u ^ k.y*19349663u ^ k.z*83492791u)&config.x;
-        float4 v=base;
-        [loop] for(uint n=0;n<=config.x;++n) {
-            uint4 entry=VegInput.Load4(h+48+16*((hash+n)&config.x));
-            if(!entry.w) break;
-            if(all(entry.xyz==k)) {
-                uint3 t=asuint(q)&3;
-                v=w6Bytes(VegInput.Load(4*(entry.w+t.x+4*t.z+16*t.y)));
-                break;
-            }
-        }
-        if(color) v.rgb*=v.a;
-        float3 w=lerp(1.-f,f,float3(d));
-        value+=v*(config.y?w.x*w.y*w.z:1.);
+    float radius=config.w && pitch>grid.w ? 6.*pitch : 0.;
+    if(any(p+radius<asfloat(VegInput.Load3(bounds))) || any(p-radius>asfloat(VegInput.Load3(bounds+12)))) return base;
+    float3 cell=(p-grid.xyz)/grid.w;
+    float3 a=abs(geom);
+    uint axis=a.y>=max(a.x,a.z)?1:a.x>=a.z?0:2;
+    uint levels=0;
+    float lod=0.;
+    [branch] if(radius>0.) {
+        levels=VegInput.Load(4*config.w);
+        // Bound tangent filtering on slanted sheets. A box which leaves
+        // the receiver's depth slice must revert to the precise 3D mask.
+        float slope=sqrt(saturate(1.-a[axis]*a[axis]));
+        float width=min(pitch/grid.w,1./max(.00001,slope));
+        lod=min(float(levels),.5*log2(max(1.,width)));
     }
-    if(color) value.rgb/=max(value.a,1e-6);
-    return value;
+    float4 value=0.;
+    [loop] for(uint m=uint(lod);m<=uint(ceil(lod));m++) {
+        float3 q=cell;
+        uint2 table=uint2(h+48,config.x);
+        float4 fallback=base;
+        if(color) fallback.rgb*=fallback.a;
+        if(m) {
+            // The CPU reduced *all* tangent texels including missing
+            // children, with independent 4-cell depth ownership.
+            table=VegInput.Load2(4*(config.w+1)+8*(axis*levels+m-1));
+            table.x*=4;
+            q=axis==0?cell.yzx:axis==1?cell.zxy:cell;
+            q.xy/=float(1u<<(2*m));
+        }
+        q-=config.y?.5:0.;
+        float3 f=frac(q);
+        float4 filtered=0.;
+        [loop] for(uint j=0;j<(config.y?8u:1u);++j) {
+            int3 d=int3(j&1,(j>>1)&1,j>>2);
+            int3 t=int3(floor(q))+d;
+            uint3 k=asuint(m?int3(t.xy,t.z>>2):t>>2);
+            uint block=vegLookup(table.x,table.y,k);
+            float4 v=fallback;
+            if(block) {
+                if(m) v=asfloat(VegInput.Load4(4*block+16*(asuint(t.z)&3)));
+                else {
+                    uint3 local=asuint(t)&3;
+                    v=w6Bytes(VegInput.Load(4*(block+local.x+4*local.z+16*local.y)));
+                    if(color) v.rgb*=v.a;
+                }
+            }
+            float3 w=lerp(1.-f,f,float3(d));
+            filtered+=v*(config.y?w.x*w.y*w.z:1.);
+        }
+        value+=filtered*(1.-abs(lod-float(m)));
+    }
+    if(color) value.rgb/=max(value.a,1e-12);
+    return saturate(value);
 }
 float vegSuitability(uint address,float3 world) {
     float4 grid=asfloat(VegInput.Load4(address));
@@ -198,6 +234,7 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
     uint band=min(31u,uint(saturate(geom.y*.5+.5)*32.));
     uint remaining=VegInput.Load(16+4*band);
     bool currentProof=RawBuffers[vegViews.x].Load(slot*132+128)==VegInput.Load(4240);
+    float pitch=w6Grid.w*exp2(level);
     float spacingM=asfloat(VegInput.Load(4));
     uint source=4*VegInput.Load(12);
     float base=1.;
@@ -222,7 +259,7 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
         eligible=1.;
         float admission=base;
         [branch] if(masks.x) {
-            float4 v=vegField(masks.x,world,false);
+            float4 v=vegField(masks.x,world,false,geom,pitch);
             admission=(masks.z&8) ? v.r+base*(1.-v.g) : v[masks.z&3u];
             if(masks.z&4) admission=1.-admission;
         }
@@ -234,7 +271,7 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
         float3 color=w6Bytes(VegInput.Load(blade?8:row+88)).rgb;
         float paint=0.;
         [branch] if(masks.y) {
-            float4 tint=vegField(masks.y,world,true);
+            float4 tint=vegField(masks.y,world,true,geom,pitch);
             paint=tint.a*(blade?1.:w6Bytes(VegInput.Load(row+92)).a);
             color=lerp(color,tint.rgb,paint);
         }
@@ -255,7 +292,7 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
     float alpha=0;
     [branch] if(choice) {
         float variation=(view==8?1.:vegControls.x)*(1.-painted)*strongest/optical;
-        vegProject(choice,world,geom,w6Grid.w*exp2(level),spacingM,variation,leaf,optical,detail,alpha);
+        vegProject(choice,world,geom,pitch,spacingM,variation,leaf,optical,detail,alpha);
     }
     // Camera and artist controls never enter resident moments. Keep tiny
     // clusters linear where 1-exp(-x) would round to zero in float.

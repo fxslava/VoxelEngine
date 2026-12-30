@@ -114,11 +114,36 @@ TEST_F(GrassRuntime, MaterialFootprintsAreSparseIndependentAndSigned) {
     EXPECT_EQ(generation,data.generation);
     EXPECT_TRUE(geology.regions.empty());
     Page page{};
-    page.fill({0,1,0,0});
+    page[2+4+16*3]={0,1,0,0};
     ASSERT_TRUE(library().apply(row.field,{{{-1,1,1},page}}));
     sync();
     EXPECT_EQ(source,s.source);
     EXPECT_GT(data.generation,generation);
+    // One eraser texel survives both levels at its signed depth only.
+    const auto plane=data.words.at(data.words.at(base)+7);
+    ASSERT_NE(plane,0u);
+    const auto levels=data.words.at(plane);
+    ASSERT_GE(levels,2u);
+    const unsigned depth[]={2,3,1};
+    for(unsigned axis=0;axis<3;axis++) for(unsigned lod=0;lod<2;lod++) {
+        const auto dir=plane+1+2*(axis*levels+lod);
+        const auto start=data.words.at(dir);
+        const auto cap=data.words.at(dir+1)+1;
+        unsigned found=0;
+        for(unsigned j=0;j<cap;j++) {
+            const auto entry=start+j*4;
+            const auto payload=data.words.at(entry+3);
+            if(!payload) continue;
+            ++found;
+            EXPECT_EQ(data.words.at(entry+2),axis==0?~0u:1u);
+            for(unsigned layer=0;layer<4;layer++) {
+                float opacity=0;
+                std::memcpy(&opacity,&data.words.at(payload+layer*4+1),sizeof(opacity));
+                EXPECT_FLOAT_EQ(opacity,depth[axis]==layer?(lod?1.f/256:1.f/16):0.f);
+            }
+        }
+        EXPECT_EQ(found,1u);
+    }
     ASSERT_EQ(geology.regions.size(),1u);
     const auto& bounds=geology.regions.front();
     EXPECT_LT(bounds[0],-1);

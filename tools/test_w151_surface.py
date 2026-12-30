@@ -63,14 +63,23 @@ class SurfaceTests(unittest.TestCase):
         self.assertEqual({tuple(x-h for x, h in zip((4, 2, 8), k)) for k in CORNERS},
                          set(product((3, 4), (1, 2), (7, 8))))
 
-    def test_integer_interval_partition(self):
-        # Non-power-of-two subdivisions still own all 32 intervals exactly
-        # once. The upper sample of the last interval is the positive halo.
+    def test_fractional_cube_ownership(self):
+        # The shader shares an interval on either side of a fractional split.
+        # At integer splits the crossing interval owns its endpoints.
         for n in range(1, 33):
-            split = [(i*32+n-1)//n for i in range(n+1)]
-            intervals = [(cube, j) for cube in range(n)
-                         for j in range(split[cube], split[cube+1])]
-            self.assertEqual(intervals, [(j*n//32, j) for j in range(32)])
+            edge = 32/n
+            for j in range(32):
+                fractions = [0, .3, .5, .99, 1]
+                fractions += [i*edge-j for i in range(n) if j < i*edge < j+1]
+                for t in fractions:
+                    hits = []
+                    for i in range(n):
+                        lo, hi = i*edge, (i+1)*edge
+                        if j < floor(lo) or j >= hi:
+                            continue
+                        if (j >= lo or j+t >= lo) and (j+1 <= hi or j+t < hi):
+                            hits.append(i)
+                    self.assertEqual(len(hits), 1, (n, j, t))
 
     def test_six_normals_and_cube_ownership(self):
         for axis, sign in product(AXES, (-1, 1)):

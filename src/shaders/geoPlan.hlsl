@@ -100,6 +100,9 @@ void GPClear(uint i:SV_DispatchThreadID) {
     GP_STATE.Store2(GP_REQ+8*i,uint2(0,GP_INVALID));
     GP_STATE.Store(GP_ORD+4*i,0);
     if(i<1024) GP_STATE.Store(GP_COUNT+4*i,0);
+    // Stale observations must not classify a dirty page in the new
+    // viewport. GPCount repopulates visibility from this frame's gather.
+    if((uint(cine[4].w)&1u)!=0 && i<gpPool()) GP_STATE.Store2(GP_VISIBILITY+8*i,0);
     if(i<GP_REFRESH_BINS) GP_STATE.Store(GP_REFRESH_COUNT+4*i,0);
     if(i<12) GP_STATE.Store(GP_PUBLISHED+4*i,0);
     if(i<32) {
@@ -194,7 +197,7 @@ void GPDirect(uint i:SV_DispatchThreadID) {
     // A changed screen grid invalidates outstanding screen demand only.
     // Keep occupied slots and pending edit revisions. GPExpand overwrites
     // this list with requests from the new viewport after the UAV barrier.
-    if(uint(cine[4].w)&1u) {
+    if((uint(cine[4].w)&1u)!=0) {
         GP_STATE.Store(src+12,GP_INVALID);
         GP_STATE.Store(prev+12,GP_INVALID);
     } else if(prior.w!=GP_INVALID) {
@@ -462,17 +465,13 @@ void GPScan(uint lane:SV_GroupIndex) {
         // with the direct taps. Never serialize the batch by mip level.
         uint support=GP_STATE.Load(GP_REFRESH_PREFIX+4*GP_HIDDEN_BIN)
                     -GP_STATE.Load(GP_REFRESH_PREFIX+4*GP_SUPPORT_BIN);
-        uint reserve=renew>=2?max(1u,renew/3u):uint((gpFrame()&7u)==0);
-        if(gpEditCoverage() && renew>1) {
-            // Reserve extra work only while the coarser half of visible
-            // support is incomplete. Leave a third of BrushFirst for
-            // direct taps even during repeated invalidation of the roots.
-            uint coarseEnd=GP_SUPPORT_BIN+1u+gpRoot()/2u;
-            uint coarse=GP_STATE.Load(GP_REFRESH_PREFIX+4*coarseEnd)
-                       -GP_STATE.Load(GP_REFRESH_PREFIX+4*GP_SUPPORT_BIN);
-            reserve=max(reserve,min(coarse,(2u*renew)/3u));
-        }
-        GP_STATE.Store(80,min(support,min(renew,reserve)));
+        // Reserve extra work only while the coarser half of visible
+        // support is incomplete. Leave a third of BrushFirst for
+        // direct taps even during repeated invalidation of the roots.
+        uint coarseEnd=GP_SUPPORT_BIN+1u+gpRoot()/2u;
+        uint coarse=GP_STATE.Load(GP_REFRESH_PREFIX+4*coarseEnd)
+                   -GP_STATE.Load(GP_REFRESH_PREFIX+4*GP_SUPPORT_BIN);
+        GP_STATE.Store(80,gpSupportGrant(renew,support,coarse,gpFrame(),gpEditCoverage()));
         GP_STATE.Store(68,count);
         GP_STATE.Store(72,dirty);
         GP_STATE.Store(76,renew);
@@ -510,13 +509,7 @@ void GPPick(uint i:SV_DispatchThreadID) {
             uint bin=packed>>20, ordinal=packed&0xfffffu;
             uint rank=GP_STATE.Load(GP_REFRESH_PREFIX+4*bin)+ordinal;
             uint reserve=GP_STATE.Load(80);
-            // Rotate the reserved prefix ahead of direct work without
-            // creating holes or changing the order of the other bins.
-            if(bin<GP_SUPPORT_BIN) rank+=reserve;
-            else {
-                uint offset=rank-GP_STATE.Load(GP_REFRESH_PREFIX+4*GP_SUPPORT_BIN);
-                if(offset<reserve) rank=offset;
-            }
+            rank=gpRefreshRank(rank,GP_STATE.Load(GP_REFRESH_PREFIX+4*GP_SUPPORT_BIN),reserve);
             bool selected=rank<GP_STATE.Load(76);
             if(selected) {
                 uint job=gpAppend(0);

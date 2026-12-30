@@ -1,7 +1,7 @@
 #requires -Version 7.3
 param([ValidateSet('Mountain','MountainCaves','Canyon')][string]$Scene='Mountain',
       [ValidateSet('geology','source','palette','spatial','combined')][string]$Color='geology',
-      [switch]$Verify)
+      [switch]$Verify,[switch]$CreateLaunchers)
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot
 $slotRoot=Split-Path $root
@@ -13,6 +13,24 @@ try {
     if((git branch --show-current) -ne $metadata.branch -or
        (git rev-parse HEAD) -ne (Get-Content "$runtime/inputs.json" -Raw | ConvertFrom-Json).commit) {
         throw 'Refresh the private asset map and build this checkout before launch.'
+    }
+    if($CreateLaunchers) {
+        if((Split-Path $root -Leaf) -ne 'integration'){throw 'Create launchers from the integration worktree.'}
+        foreach($sample in 'Mountain','MountainCaves','Canyon','MountainCombined') {
+            $name=if($sample -eq 'MountainCombined'){'Mountain'}else{$sample}
+            $match=if($sample -eq 'MountainCombined'){'combined'}else{'geology'}
+            $command='pwsh -NoLogo -NoProfile -File "%~dp0integration\tools\w141_launch.ps1" -Scene '+$name+' -Color '+$match
+            $lines=@('@echo off','setlocal','cd /d "%~dp0integration"',$command,'if errorlevel 1 pause')
+            $target=Join-Path $slotRoot "Launch$sample.cmd"
+            if(Test-Path -LiteralPath $target) {
+                if((Get-Content -LiteralPath $target) -join "`n" -ne ($lines -join "`n")) {
+                    throw "Existing launcher differs at $target"
+                }
+            } else {
+                $lines | Set-Content -LiteralPath $target -Encoding ascii
+            }
+        }
+        return
     }
     & "$PSScriptRoot/isolith_slot.ps1" benchmark -Slot $id -Session $metadata.session -Run {
         Push-Location $runtime

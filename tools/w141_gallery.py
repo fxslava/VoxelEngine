@@ -121,6 +121,22 @@ These are whole shaded frames, including any background. They do not measure pix
             src="../"+folder+"/frame-65.png.ui.png"
             page+=f'<a href="{src}"><img src="{src}" alt="{title}">{title}</a>'
         page+='</div>'
+    for folder in ("paintFinal","paint"):
+        shots=root.parent/folder
+        if not (shots/"summary.json").is_file():
+            continue
+        log=(shots/"engine.log").read_text(encoding="utf-8-sig",errors="replace")
+        frames=dict(re.findall(r"\[ModelCapture\] (\w+) frame (\d+)",log))
+        page+='<h2>Editable color field</h2><p>A red dab over the original geology, followed by full erase and one Undo.</p>'
+        page+='<div style="grid-template-columns:repeat(4,1fr)">'
+        for key,label in (("clean","Geology"),("color","Replace"),("erased","Erase"),("undo","Undo erase")):
+            name=f"frame-{frames[key]}.png"
+            if not (shots/name).is_file():
+                raise RuntimeError(f"Missing stroke capture {name}")
+            src=f"../{folder}/{name}"
+            page+=f'<a href="{src}"><img src="{src}" alt="{label}">{label}</a>'
+        page+=f'</div><p><a href="../{folder}/summary.json">Stroke measurements</a></p>'
+        break
     picker="""<style>
 #compare{max-width:1024px;margin:26px auto}#compare label{display:inline-block;margin:0 10px 12px 0}
 #compare select{background:#263337;color:#faf8ee;border:1px solid #4f6966;border-radius:4px;padding:8px}

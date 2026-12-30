@@ -165,7 +165,9 @@ void FieldPanel::syncSelection(EditorScene& scene,ViewportPanel& viewport) {
             targetLayer=choice.layer;
             targetChannel=choice.channel;
             brush.mask=color(d.role) || !choice.layer ? (1u<<channels(d.role))-1 : (1u<<choice.channel);
-            brush.radius=std::clamp(brush.radius,d.pitch()*.5f,24*d.pitch());
+            // At a lattice corner the nearest sample is sqrt(3)/2 cells
+            // away. One pitch includes it even with a soft spherical edge.
+            brush.radius=std::clamp(brush.radius,d.pitch(),24*d.pitch());
         }
         owner.paint.locked=choice.locked;
     }
@@ -289,7 +291,7 @@ void FieldPanel::brushControls(const Desc& d,const EditorCamera& camera) {
     sectionReplay().widget(SectionReplay::Sphere);
     ImGui::SetItemTooltip("Draw the full spherical brush, including both sides of the section.");
     combo("Operation",brush.op,"Paint / Replace\0Erase to default\0Add\0Subtract\0Smooth\0Fill\0");
-    ImGui::DragFloat("Radius",&brush.radius,.05f*d.pitch(),d.pitch()*.5f,24*d.pitch(),"%.3f m",clampInput);
+    ImGui::DragFloat("Radius",&brush.radius,.05f*d.pitch(),d.pitch(),24*d.pitch(),"%.3f m",clampInput);
     ImGui::SliderFloat("Strength",&brush.strength,0,1,"%.2f",clampInput);
     float hardness=1-brush.falloff;
     if(ImGui::SliderFloat("Hardness",&hardness,0,1,"%.2f",clampInput)) brush.falloff=1-hardness;
@@ -610,7 +612,7 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
     auto& hardness=owner.paint.hardness;
     if(!owner.adjustment.active()) hardness=1-brush.falloff;
     auto param=[&](A action)->BrushAdjustment::Parameter {
-        if(action==A::AdjustRadius) return {&brush.radius,d.pitch()*.5f,d.pitch()*24,"Radius"," m"};
+        if(action==A::AdjustRadius) return {&brush.radius,d.pitch(),d.pitch()*24,"Radius"," m"};
         if(action==A::AdjustStrength) return {&brush.strength,.01f,1,"Strength",""};
         if(action==A::AdjustHardness) return {&hardness,0,1,"Hardness",""};
         return {};
@@ -621,7 +623,7 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
     }
     if(!keys.modalActive()) {
         BrushAdjustment::steps(keys,param);
-        brush.radius=std::clamp(brush.radius,d.pitch()*.5f,d.pitch()*24);
+        brush.radius=std::clamp(brush.radius,d.pitch(),d.pitch()*24);
     }
     const bool press=input.event==Event::Begin;
     Op op=brush.op;

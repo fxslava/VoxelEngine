@@ -95,6 +95,17 @@ TEST_F(Editing, InvertedMaskPreservesLockedDefaultAndRejectsMismatchedGrids) {
     ASSERT_TRUE(db.update(desc));
     EXPECT_FALSE(tool.begin(a,brush));
 }
+TEST_F(Editing, MinimumInteractiveRadiusReachesAllEightCellsAtPageCorner) {
+    d.lod=3;
+    auto id=create("Mask");
+    brush.radius=d.pitch();
+    p={0,0,0};
+    stamp(id);
+    for(float x:{-1.f,1.f}) for(float y:{-1.f,1.f}) for(float z:{-1.f,1.f})
+        EXPECT_GT(db.sample(id,{x,y,z})[0],0.f);
+    EXPECT_TRUE(tool.undo());
+    EXPECT_TRUE(db.directory(id).empty());
+}
 TEST_F(Editing, SoftColorDoesNotDarkenOrPaintSingleSlice) {
     d.role=Role::Colormap;
     d.format=Format::RGBA8;

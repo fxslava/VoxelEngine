@@ -93,6 +93,19 @@ float3 inspectSun(float3 p,float3 n,float3 materialNormal,float sun,uint tile) {
     return smoothstep(.88*splitEnds[tile],splitEnds[tile],length(p-cameraPos.xyz)).xxx;
 }
 
+// Isolated geology bypasses scene exposure. Mesh instances in this view
+// need the same key and fill as their support surface, without entering
+// terrain feedback or acquiring geological material parameters.
+float4 inspectionLight(float3 position, float3 N, float3 base, float occlusion,
+                       float3 highlight, float exponent, float3 emission) {
+    float3 V=normalize(cameraPos.xyz-position);
+    float nl=saturate(dot(N,geoLight.xyz));
+    float spec=pow(saturate(dot(N,normalize(geoLight.xyz+V))),exponent);
+    float3 ambient=float3(.38,.411,.459)*occlusion*geoAO.w;
+    float3 direct=float3(1.05,1.,.945)*nl*lerp(1,occlusion,geoAO.y);
+    return w6Diagnostic(base*ambient+(base+highlight*spec)*direct+emission);
+}
+
 float4 PSMain(VSOutput input) : SV_Target {
 #ifdef W6_FILTER
     float4 worldPos = Textures[ld_worldPosTexIdx].Load(int3(input.position.xy,0));
@@ -142,6 +155,12 @@ float4 PSMain(VSOutput input) : SV_Target {
     [branch] if(cine[20].x>=0)
         contact=Textures[uint(cine[20].x)].Load(int3(input.position.xy,0)).r;
     if(diag==4) return float4(contact.xxx,1);
+    [branch] if(worldPos.w==1 && w6Enabled==2 && geoIsolated && w6View==0 &&
+                diag==0 && lightingView==0 && viewMode==4) {
+        float3 highlight=lerp(float3(.16,.16,.16),albedo,metallic)*(1-.8*roughness);
+        return inspectionLight(worldPos.xyz,normalize(N),albedo,ao,highlight,
+                               lerp(96.,6.,roughness),emissive);
+    }
     bool terrain=false;
     float coat=0, coatRough=.36, transmission=0, visibility=1;
     [branch] if(w6Enabled!=0) {
@@ -189,12 +208,7 @@ float4 PSMain(VSOutput input) : SV_Target {
                 if(w6View!=0 && w6View!=22) return w6Debug(m,N,worldPos.xyz,missing,level);
                 if(geoIsolated) {
                     float3 base=w6View==22 ? .44 : m.color.rgb;
-                    float3 V=normalize(cameraPos.xyz-worldPos.xyz);
-                    float nl=saturate(dot(N,geoLight.xyz));
-                    float spec=pow(saturate(dot(N,normalize(geoLight.xyz+V))),22.);
-                    float3 ambient=float3(.38,.411,.459)*occlusion*geoAO.w;
-                    float3 direct=float3(1.05,1.,.945)*nl*lerp(1,occlusion,geoAO.y);
-                    return w6Diagnostic(base*ambient+(base+geoLight.w*spec)*direct);
+                    return inspectionLight(worldPos.xyz,N,base,occlusion,geoLight.www,22.,0);
                 }
                 m.color.a=.73;
                 m.masks=float4(0,occlusion,0,.4);

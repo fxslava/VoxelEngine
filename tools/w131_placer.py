@@ -58,7 +58,7 @@ if __name__ == '__main__':
     parser.add_argument('--mesh', action='store_true')
     args = parser.parse_args()
     path = args.out.resolve()
-    pose = [0, 76, -31, 1.01, 9] if args.wide else [0, 69.94, -30, .30, 6]
+    pose = [0, 83, -35, 1.01, 16] if args.wide else [0, 69.94, -30, .30, 6]
     os.environ.pop('ISOLITH_GEO_PLACER_MESH', None)
     if args.mesh:
         os.environ['ISOLITH_GEO_PLACER_MESH'] = '1'

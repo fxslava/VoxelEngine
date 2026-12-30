@@ -1,6 +1,7 @@
 #include "assets/materialLibrary.h"
 
 #include "assets/assetManager.h"
+#include "core/assetInput.h"
 #include "core/logger.h"
 
 #include <nlohmann/json.hpp>
@@ -132,7 +133,7 @@ namespace core {
     }
 
     bool loadMaterialFile(const std::string& path, MaterialAsset& outMaterial) {
-        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        std::ifstream file(core::assetInput(path), std::ios::binary | std::ios::ate);
         if (!file) return false;
 
         const std::streamsize size = file.tellg();

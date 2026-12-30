@@ -5,6 +5,8 @@
 #include <iostream>
 #include <fstream>
 #include <algorithm>
+#include <numeric>
+#include <set>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
@@ -20,6 +22,35 @@
 #endif
 
 namespace core {
+    std::vector<std::string> AssetManager::catalogueFiles(const std::string& root) {
+        namespace fs = std::filesystem;
+        std::set<std::string> paths;
+        const fs::path directory = fs::path(root) / "assets";
+        std::error_code ec;
+        for (fs::recursive_directory_iterator it(directory,fs::directory_options::skip_permission_denied,ec), end;
+             it != end; it.increment(ec)) {
+            if (it->is_regular_file(ec))
+                paths.insert(it->path().lexically_relative(root).generic_string());
+        }
+#ifdef _WIN32
+        wchar_t* env = nullptr;
+        size_t length = 0;
+        if (!_wdupenv_s(&env,&length,L"ISOLITH_ASSET_MAP") && env) {
+            const fs::path manifest(env);
+            std::free(env);
+            std::ifstream file(manifest);
+            std::string line;
+            while (std::getline(file,line)) {
+                const auto tab = line.find('\t');
+                if (tab == std::string::npos) continue;
+                auto key = fs::u8path(line.substr(0,tab)).lexically_normal();
+                if (!key.empty() && *key.begin() == "assets") paths.insert(key.generic_string());
+            }
+        }
+#endif
+        return {paths.begin(),paths.end()};
+    }
+
     void AssetManager::initialize(rhi::graphicsDevice* dev, rhi::stagingManager* st, uint32_t fallbackTexIdx) {
         device = dev;
         stager = st;
@@ -171,7 +202,9 @@ namespace core {
             return;
         }
 
-        if (data->meshes_count == 0 || data->meshes[0].primitives_count == 0) {
+        if (cgltf_validate(data) != cgltf_result_success || data->meshes_count == 0 ||
+            data->meshes[0].primitives_count == 0 ||
+            data->meshes[0].primitives[0].type != cgltf_primitive_type_triangles) {
             cgltf_free(data);
             handle->state = AssetState::Failed;
             return;
@@ -234,6 +267,16 @@ namespace core {
             handle->aabbMax = { maxX, maxY, maxZ };
         }
 
+        if (!primitive->indices) {
+            indices.resize(vertices.size());
+            std::iota(indices.begin(), indices.end(), 0u);
+        }
+        if (indices.empty() || indices.size() % 3 ||
+            *std::max_element(indices.begin(), indices.end()) >= vertices.size()) {
+            cgltf_free(data);
+            handle->state = AssetState::Failed;
+            return;
+        }
         if (!tanAcc && !indices.empty() && uvAcc && normAcc) {
             for (size_t i = 0; i < indices.size(); i += 3) {
                 uint32_t i0 = indices[i];
@@ -306,6 +349,12 @@ namespace core {
 
         task.indexData.resize(iSize);
         memcpy(task.indexData.data(), indices.data(), iSize);
+#ifdef VOXEL_DX12_ONLY
+        handle->previewVertices.reserve(vertices.size());
+        for (const auto& v : vertices)
+            handle->previewVertices.push_back({v.position.x, v.position.y, v.position.z});
+        handle->previewIndices = std::move(indices);
+#endif
 
         handle->state = AssetState::UploadingGPU;
 
@@ -373,10 +422,15 @@ namespace core {
                 vb->create(device->getAllocator(), task.rawData.size(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
                 ib->create(device->getAllocator(), task.indexData.size(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
 
-                stager->uploadBuffer(vb.get(), task.rawData.data(), task.rawData.size());
-                stager->uploadBuffer(ib.get(), task.indexData.data(), task.indexData.size());
-
+                const bool uploaded = vb->getNative() && ib->getNative() &&
+                    stager->uploadBuffer(vb.get(), task.rawData.data(), task.rawData.size()) &&
+                    stager->uploadBuffer(ib.get(), task.indexData.data(), task.indexData.size());
                 stager->submitAndWait();
+                if (!uploaded) {
+                    LOG_ERROR("[AssetManager] Mesh upload failed for '{}'.", task.handle->uri);
+                    task.handle->state = AssetState::Failed;
+                    continue;
+                }
 
                 rhi::bindlessRegistry* reg = device->getRegistry();
                 rhi::bindlessIndex vIdx = reg->allocate();

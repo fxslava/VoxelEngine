@@ -212,7 +212,7 @@ float4 PSMain(VSOutput input) : SV_Target {
                 // Only shaded real terrain shells. The cross-section cap is a
                 // diagnostic surface and must not carry vegetation.
                 [branch] if(vegViews.w && w6View==0 && worldPos.w>1.5 && resident) {
-                    float3 diagnostic=vegResolve(worldPos.xyz,geometric,m.slot,level,m.color.rgb,N,m.color.a);
+                    float3 diagnostic=vegBlend(worldPos.xyz,geometric,m,level,N);
                     if(vegViews.w>1) return w6Diagnostic(diagnostic);
                 }
                 if(geoIsolated) {

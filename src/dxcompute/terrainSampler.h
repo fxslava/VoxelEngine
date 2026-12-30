@@ -6,6 +6,7 @@
 #include <memory>
 
 struct ID3D12Device;
+struct ID3D12CommandQueue;
 namespace compute::svo { class CsgTree; }
 
 namespace dxcompute {
@@ -13,6 +14,9 @@ namespace dxcompute {
     // still owns its own command recording, fence, upload and readback.
     class SamplerQueue;
     std::shared_ptr<SamplerQueue> makeSamplerQueue();
+    // Borrow the underlying compute queue. Caller retains the owner or AddRefs
+    // the queue. No allocator, fence or writable buffer is shared.
+    ID3D12CommandQueue* submissionQueue(SamplerQueue& owner, ID3D12Device* device);
 
     // Capture on the scene thread. Run on a single authoring worker.
     // Caller keeps the scene provider alive and checks its generation

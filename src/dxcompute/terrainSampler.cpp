@@ -35,6 +35,10 @@ public:
     }
 };
 
+ID3D12CommandQueue* submissionQueue(SamplerQueue& owner, ID3D12Device* device) {
+    return owner.get(device);
+}
+
 std::shared_ptr<SamplerQueue> makeSamplerQueue() {
     return std::make_shared<SamplerQueue>();
 }

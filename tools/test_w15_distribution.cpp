@@ -1,0 +1,116 @@
+// cl /EHsc /std:c++17 /I src tools/test_w15_distribution.cpp src/core/fields.cpp src/scene/uuid.cpp
+#include "renderer/passes/grassFields.h"
+#include "renderer/passes/grassModels.h"
+#include "renderer/passes/grassPools.h"
+#include <iostream>
+
+#define CHECK(condition) do { if(!(condition)) throw std::runtime_error(#condition); } while(false)
+
+namespace grass=renderer::grass;
+namespace pm=isolith::materials;
+
+static void edits() {
+    using namespace core::fields;
+    Desc scalar;
+    scalar.name="Density";
+    Id mask=library().create(scalar);
+    Desc paint;
+    paint.name="Vegetation paint";
+    paint.role=Role::Color;
+    paint.format=Format::RGBA8;
+    Id color=library().create(paint);
+    CHECK(mask && color);
+    auto stack=pm::migrate();
+    for(auto uri:{pm::grassUri,"dist://flower","dist://fern"}) {
+        pm::Assignment row{pm::newId(),uri,0,mask,0,1,true,false,uri};
+        row.vegetationColor=color;
+        stack.distributions.push_back(row);
+    }
+    pm::replaceDocument(stack);
+    grass::GrassZones zones;
+    grass::GrassFields fields;
+    zones.configure(16);
+    CHECK(fields.update(zones,.1f,.1f));
+    CHECK(fields.vegetation.pad==1 && fields.meshes.size()==2);
+    CHECK(fields.meshes[0].address==144 && fields.meshes[1].address==288);
+    const auto initial=zones.plan(.1f,.1f,.25f,1);
+    Write dab{};
+    dab.data.fill({1,.4f,.3f,1});
+    CHECK(library().apply(mask,{dab}));
+    CHECK(fields.update(zones,.1f,.1f));
+    CHECK(fields.densityPages==1 && !fields.colorPages);
+    auto chunks=zones.plan(.1f,.1f,.25f,2);
+    auto checkAdmission=[&] {
+        for(size_t i=0;i<chunks.size();i++) {
+            const auto& c=chunks[i];
+            CHECK(c.identity==initial[i].identity);
+            const bool edge=c.x>=-1 && c.x<=0 && c.z>=-1 && c.z<=0;
+            CHECK(c.dirty==(edge?16u:0u));
+        }
+    };
+    checkAdmission();
+    CHECK(library().apply(color,{dab}));
+    CHECK(fields.update(zones,.1f,.1f));
+    CHECK(!fields.densityPages && fields.colorPages==1);
+    chunks=zones.plan(.1f,.1f,.25f,3);
+    fields.tag(chunks,4);
+    for(const auto& c:chunks) {
+        CHECK(!c.dirty);
+        const bool edge=c.x>=-1 && c.x<=0 && c.z>=-1 && c.z<=0;
+        CHECK(bool(c.reserved)==edge);
+    }
+    CHECK(!fields.update(zones,.1f,.1f));
+    stack.distributions.front().vegetationColor=0;
+    pm::publish(stack);
+    CHECK(fields.update(zones,.1f,.1f));
+    for(auto& c:zones.plan(.1f,.1f,.25f,4)) CHECK(!c.dirty);
+    CHECK(library().apply(mask,{Write{}}));
+    CHECK(fields.update(zones,.1f,.1f));
+    chunks=zones.plan(.1f,.1f,.25f,5);
+    checkAdmission();
+    auto empty=library().get(mask);
+    empty.visible=false;
+    CHECK(library().update(empty));
+    CHECK(fields.update(zones,.1f,.1f));
+    for(auto& c:zones.plan(.1f,.1f,.25f,6)) CHECK(c.dirty==16);
+    empty.visible=true;
+    empty.fallback[0]=.5f;
+    CHECK(library().update(empty));
+    CHECK(fields.update(zones,.1f,.1f));
+    for(auto& c:zones.plan(.1f,.1f,.25f,7)) CHECK(c.dirty==16);
+}
+
+static void models() {
+    isolith::vegetation::Asset a;
+    grass::MeshParams p;
+    std::vector<uint8_t> bytes;
+    CHECK(!grass::packModel(a,8192,p,bytes));
+    a.lod[0].vertices.resize(9);
+    a.lod[2].vertices.resize(3);
+    a.billboard.vertices.resize(6);
+    a.billboard.width=4;
+    a.billboard.albedo.resize(4);
+    a.billboard.normalTint.resize(4);
+    a.mode=3;
+    a.views=4;
+    CHECK(grass::packModel(a,8192,p,bytes));
+    CHECK(p.vertex[0]==p.vertex[1] && p.vertex[2]!=p.vertex[1]);
+    CHECK(p.draws[0][0]==9 && p.draws[1][0]==9 && p.draws[2][0]==3 && p.draws[3][0]==6);
+    CHECK(bytes.size()==(9+3+6)*48+4*(1+1+4+4));
+    CHECK(p.normal+16==bytes.size());
+    CHECK(!grass::packModel(a,uint32_t(bytes.size()-1),p,bytes));
+    a.views=3;
+    CHECK(!grass::packModel(a,8192,p,bytes));
+    a.views=4;
+    a.billboard.normalTint.resize(2);
+    CHECK(!grass::packModel(a,8192,p,bytes));
+}
+
+int main() try {
+    edits();
+    models();
+    std::cout<<"Distribution upload, boundaries, mask erasure, tint isolation, mesh budgets and LOD aliases passed.\n";
+} catch(const std::exception& e) {
+    std::cerr<<e.what()<<'\n';
+    return 1;
+}

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <set>
 
@@ -180,7 +181,18 @@ public:
         }
         for(const auto& edit:db.changes(cursor)) {
             if(!edit.id || edit.role==Role::Vegetation || edit.role==Role::Colormap) rebuild=true;
-            for(auto& row:distributions) if(row.field==edit.id || row.vegetationColor==edit.id) rebuild=true;
+            for(const auto& row:distributions) {
+                if(edit.id && row.field!=edit.id && row.vegetationColor!=edit.id) continue;
+                rebuild=true;
+                // Field metadata events span the entire domain, even for an
+                // empty page directory. Hiding or removing a mask and changing
+                // the default must retire the previous admission everywhere.
+                if(row.field && (!edit.id || row.field==edit.id) &&
+                   edit.lo[0]==-std::numeric_limits<float>::max()) {
+                    zones.invalidate(edit.lo[0],edit.lo[2],edit.hi[0],edit.hi[2],16);
+                    break;
+                }
+            }
             for(const auto& row:pm::current().colors) {
                 if(!row.enabled || row.weight<=0) continue;
                 if(edit.id && row.field!=edit.id && row.mask!=edit.id) continue;

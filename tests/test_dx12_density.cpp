@@ -4,6 +4,10 @@
 #include "dxcompute/authoring.h"
 #include "dxcompute/terrainSampler.h"
 #include "dxcompute/offlineBake.h"
+#include "editor/proceduralBake.h"
+#include "geometry/mesh.h"
+#include "geometry/terrainExport.h"
+#include <iterator>
 #include <future>
 #include "dxcompute/residency.h"
 #include <chrono>
@@ -122,6 +126,100 @@ namespace {
                 !ledger.refreshes().empty() || counters.fills != pass + 1 || counters.evictions != counters.fills)
                 throw std::runtime_error("Stale density metadata after scene reset");
         }
+    }
+
+    void validateSculptBake(ID3D12Device* device,const fs::path& directory) {
+        entt::registry scene;
+        core::GlobalVoxelSettings w;
+        w.worldMin={0,0,0};
+        w.worldMax={32,32,32};
+        w.gridX=w.gridY=w.gridZ=1;
+        core::SceneSerializer::setVoxelSettings(scene,w);
+        auto data=std::make_shared<VoxelDataProvider>();
+        if(!data->open(directory/"sculpt") || !editor::bindEditGrid(data,w))
+            throw std::runtime_error("Cannot initialize sculpt journal");
+        scene.ctx().emplace<editor::SceneEdits>(data);
+        auto queue=makeSamplerQueue();
+        auto node=[&](uint64_t id,DirectX::XMFLOAT3 center) {
+            auto entity=scene.create();
+            scene.emplace<core::UUIDComponent>(entity,core::UUIDComponent{id});
+            scene.emplace<core::VoxelNodeComponent>(entity);
+            auto& pose=scene.emplace<core::transform>(entity);
+            pose.position=center;
+            pose.currentMatrix=pose.getMatrix();
+            return entity;
+        };
+        auto layer=[&](uint64_t id,core::VoxelBlendMode op) {
+            auto& row=scene.emplace<core::ProceduralLayerComponent>(node(id+1,{}));
+            row.content=id;
+            row.layerOrder=int(id);
+            row.blendMode=op;
+        };
+        auto mesh=std::make_shared<geometry::Mesh>();
+        mesh->positions={{0,0,0},{21,0,0},{0,21,0},{0,0,21}};
+        mesh->indices={0,2,1,0,1,3,1,2,3,0,3,2};
+        geometry::MeshReport report;
+        geometry::MeshOptions options;
+        options.solid=true;
+        if(!geometry::prepareMesh(*mesh,options,report)) throw std::runtime_error(report.error);
+        auto solid=node(10,{4.25f,4.25f,4.25f});
+        scene.emplace<core::VoxelPrimitiveComponent>(solid).kind=core::VoxelPrimitiveKind::Mesh;
+        scene.emplace<core::VoxelMeshComponent>(solid).mesh=mesh;
+        layer(10,core::VoxelBlendMode::Union);
+        for(uint64_t id:{20,30}) {
+            float center=id==20 ? 22.f : 8.f;
+            auto sphere=node(id,{center,center,center});
+            scene.emplace<core::VoxelPrimitiveComponent>(sphere).kind=core::VoxelPrimitiveKind::Sphere;
+            scene.emplace<core::VoxelSphereComponent>(sphere).radius=id==20 ? 4.5f : 2.5f;
+            layer(id,id==20 ? core::VoxelBlendMode::Union : core::VoxelBlendMode::Subtract);
+        }
+
+        // Exercise the same immutable field, OBJ extraction, staged DX12
+        // density and journal paths as the editor, including an interior cut.
+        auto extract=[&](const char* name) {
+            auto sample=captureSampler(queue,device,scene,data.get());
+            std::vector<uint8_t> density(VoxelDataProvider::pageBytes);
+            if(!sample({0,0,0,0},density.data())) throw std::runtime_error("Sculpt probe failed");
+            const auto path=directory/name;
+            const auto result=geometry::exportTerrainObj(path,{w.worldMin,w.worldMax,1,1,1},sample,{});
+            if(!result.ok || !result.triangles) throw std::runtime_error("Sculpt OBJ failed "+result.error);
+            std::ifstream input(path,std::ios::binary);
+            std::string obj{std::istreambuf_iterator<char>(input),std::istreambuf_iterator<char>()};
+            if(obj.empty()) throw std::runtime_error("Missing sculpt OBJ");
+            return std::make_pair(std::move(density),std::move(obj));
+        };
+        const auto live=extract("live.obj");
+        auto value=[&](int c) { return live.first[c+32*c+1024*c]; };
+        if(value(6)<128 || value(8)>=128 || value(22)<128)
+            throw std::runtime_error("Missing Mesh Solid, cutter or sphere");
+        auto bake=[&](std::vector<uint64_t> ids,uint64_t target) {
+            editor::ProceduralBake plan;
+            std::string reason;
+            if(!plan.capture(scene,ids,reason)) throw std::runtime_error(reason);
+            auto composed=captureSampler(queue,device,scene,data.get(),true,true,&plan.tree);
+            auto base=captureSampler(queue,device,scene,data.get(),true,false);
+            if(!plan.remaining.layerStack().empty())
+                plan.verify=captureBakeCheck(queue,device,scene,data.get(),plan.remaining);
+            TerrainProgress progress;
+            if(!plan.run(composed,base,target,progress)) throw std::runtime_error(progress.message);
+            for(auto root:plan.roots) for(auto member:plan.tree.subtree(root))
+                scene.destroy(plan.tree.find(member)->entity);
+        };
+        bake({10,20},2);
+        if(extract("partial.obj")!=live) throw std::runtime_error("Partial bake changed density or OBJ");
+        bake({30},3);
+        if(extract("baked.obj")!=live) throw std::runtime_error("Bake changed density or OBJ");
+        auto& store=data->terrain();
+        auto tx=store.begin();
+        std::atomic<bool> cancel{false};
+        if(!tx || !tx->mergeVoxelLayers({3,2},cancel) || !tx->commit(42))
+            throw std::runtime_error("Failed to merge sculpt layers");
+        tx.reset();
+        if(extract("merged.obj")!=live || !store.undo(42) || extract("undo.obj")!=live ||
+           !store.redo(42) || extract("redo.obj")!=live)
+            throw std::runtime_error("Merge or history changed density or OBJ");
+        std::printf("DX12 Mesh Solid, sphere and cutter exact through bake, merge and history "
+                    "(%zu samples, %zu OBJ bytes)\n",live.first.size(),live.second.size());
     }
 
     void validate(ID3D12Device* device, bool hybridOnly) {
@@ -265,6 +363,7 @@ namespace {
             }
             std::puts("DX12 cone, inverted cone, frustum and torus union and subtraction probes passed");
         }
+        validateSculptBake(device,fixture.directory);
         if (hybridOnly) return;
         readPages(density, {{0,0,0,0,1,1}, {0,0,0,1,0,0}});
         auto expect = [&](unsigned slot, int x, int y, int z, unsigned expected) {

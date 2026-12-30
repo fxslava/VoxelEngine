@@ -90,6 +90,7 @@ namespace dxcompute {
         uint64_t partitionStart_ = 0;
         GeometryStats stats_;
         Density source_;
+        bool hadMeshSolid_ = false;
         compute::svo::VoxelDataProvider* edits_ = nullptr;
         uint64_t generation_ = 0;
         uint64_t pendingRevision_ = 0;
@@ -141,7 +142,9 @@ namespace dxcompute {
             residency_.invalidate(packet.world, {}, true);
             vista_.invalidate();
         }
-        void refresh(const entt::registry&);
+        // Return the accepted CSG footprint for dependent material and
+        // vegetation caches when a Mesh Solid is present or was removed.
+        compute::svo::WorldBounds refresh(const entt::registry&);
         const GeometryStats& stats() const { return stats_; }
         core::DensityArenaMetrics densityMetrics() const;
         unsigned densityCapacity() const { return residency_.capacity(); }

@@ -19,7 +19,10 @@ uint w6Slot(int3 key,uint lod) {
     uint4 header=W6_TABLE.Load4(0);
     uint shift=header.z;
     uint tag=w6Directory(key>>int(shift),lod,header.x);
-    if(!shift) return (tag>>4)-1;
+    // The flat GPU map keeps an unpublished owner's reservation during
+    // edit refresh. A stale tap forces a complete coarser-level footprint.
+    // The chunked CPU map uses the same bit for overflow links below.
+    if(!shift) return (tag&0x80000000u)?~0u:(tag>>4)-1;
     if(!tag) return ~0u;
     uint3 xyz=asuint(key)&((1u<<shift)-1);
     uint cell=xyz.x|(xyz.y<<shift)|(xyz.z<<(2*shift));

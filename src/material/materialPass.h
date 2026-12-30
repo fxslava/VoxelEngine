@@ -95,7 +95,9 @@ class MaterialPass {
         std::vector<Key> removedKeys;
         wave6::Settings layout;
 #ifdef VOXEL_DX12_ONLY
-        Buffer fields,repairs;
+        Buffer fields,repairs,editBounds;
+        rhi::bindlessIndex editView;
+        U editCount=0;
         std::vector<rhi::bindlessIndex> jobSlices;
         rhi::bindlessIndex fieldView,repairView;
         uint64_t fieldRevision=0;
@@ -421,11 +423,12 @@ class MaterialPass {
                 const U* h=counters+2;
                 r.generated=r.published=r.admitted=h[0];
                 r.requested=h[1]; r.hits=h[2]; r.overflows+=h[3]+h[33];
-                r.evicted=h[6]; r.pending=h[7]-r.published;
+                r.invalidated=h[16]; r.refreshed=r.published-h[17];
+                r.evicted=h[6]; r.pending=h[7]+h[18]-r.published;
                 r.exact=uniqueKeys; r.exactHits=h[8]; r.backlog=h[9];
                 r.unfunded=h[10]; r.direct=h[11]; r.retained=h[14];
                 r.repaired=h[32]; r.active=h[34]; r.patches=h[34];
-                if(h[4]!=uniqueKeys || r.published>r.budget || r.published>h[7] ||
+                if(h[4]!=uniqueKeys || r.published>r.budget || r.published>h[7]+h[18] ||
                    r.active>atlas.decoded.capacity() || r.repaired>r.active)
                     throw std::runtime_error("Invalid GPU material counters");
             }
@@ -857,6 +860,13 @@ public:
             if(!s.geology || !wide) throw std::runtime_error("GPU residency requires native wide geology");
             s.dirty.clear();
 #ifdef VOXEL_DX12_ONLY
+            f.editCount=U(fieldSource.regions.size());
+            if(f.editCount) {
+                const U bytes=f.editCount*6*sizeof(float);
+                growUpload(f.editBounds,f.editView,bytes,"Geology changed cell support");
+                memcpy(f.editBounds.map(),fieldSource.regions.data(),bytes);
+                f.editBounds.unmap();
+            }
             reset|=quality!=s.aoQuality || radius!=s.aoRadius;
             quality=s.aoQuality; radius=s.aoRadius;
 #endif
@@ -921,8 +931,10 @@ public:
         const auto planUs=microsSince(planStart);
         // Changes to the field, layout, seed or gain invalidate baked colors.
         // Ordinary residency changes only wake incomplete footprints.
-        reset|=changed;
-        if(reset) ++revision;
+        // Preserve the GPU owner map on local edits. The tint consumer
+        // still needs a new revision even for a same-slot publication.
+        if(!gpuDriven) reset|=changed;
+        if(reset || changed) ++revision;
         if(gpuDriven || reset || batch.count) ++publication;
         f.row={frame,s.requested,s.active,s.hits,s.generated,s.pending,feedbackBytes};
         if(heatBytes && heatFrames.count(frame)) f.row.traffic+=heatBytes;

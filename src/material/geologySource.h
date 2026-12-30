@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <set>
 #include <stdexcept>
 
 namespace wave6 {
@@ -32,7 +33,10 @@ class GeologySource {
             entry[0]=key.x; entry[1]=key.y; entry[2]=key.z; entry[3]=address;
         }
     }
-    void write(Id id,int lane,PageKey key) {
+    struct Bounds {
+        core::fields::Point lo,hi;
+    };
+    void write(Id id,int lane,PageKey key,Bounds* changed=nullptr) {
         core::fields::Page page;
         if(!core::fields::library().read(id,key,page))
             throw std::runtime_error("Unable to read bound geological field");
@@ -42,8 +46,21 @@ class GeologySource {
         if(inserted) words.resize(words.size()+64);
         U* dst=words.data()+it->second;
         const U shift=8*lane;
-        for(int i=0;i<64;i++)
-            dst[i]=(dst[i]&~(255u<<shift))|(U(std::clamp(page[i][0],0.f,1.f)*255.f+.5f)<<shift);
+        for(int i=0;i<64;i++) {
+            const U packed=(dst[i]&~(255u<<shift))|(U(std::clamp(page[i][0],0.f,1.f)*255.f+.5f)<<shift);
+            if(changed && packed!=dst[i]) {
+                // Capture actual UNORM changes, including erasure. A trilinear
+                // sample can depend on this cell one pitch either side of center.
+                const int cell[]={4*key.x+(i&3),4*key.y+(i>>4),4*key.z+((i>>2)&3)};
+                for(int axis=0;axis<3;++axis) {
+                    const float pitch=core::fields::geology::pitch;
+                    const float center=core::fields::geology::origin[axis]+(cell[axis]+.5f)*pitch;
+                    changed->lo[axis]=std::min(changed->lo[axis],center-pitch);
+                    changed->hi[axis]=std::max(changed->hi[axis],center+pitch);
+                }
+            }
+            dst[i]=packed;
+        }
     }
     void rebuild() {
         auto& db=core::fields::library();
@@ -60,7 +77,26 @@ class GeologySource {
 public:
     std::vector<U> words;
     uint64_t generation=0;
+    // Fresh regions for this sync only. The frame ring owns a copy when
+    // recorded. Stale owners persist on the device until rebuilt or evicted.
+    std::vector<std::array<float,6>> regions;
+    void invalidate(Settings& s,const core::fields::Point& lo,const core::fields::Point& hi,
+                    const core::fields::Change* event=nullptr) {
+        // The CPU control uses conservative page bounds and a single halo
+        // for every LOD. GPU support is resolved at sample precision.
+        const auto& a=event?event->lo:lo;
+        const auto& b=event?event->hi:hi;
+        const float halo=48.f+std::ldexp(32.f*s.step,s.refinement);
+        s.dirty.push_back({a[0]-halo,a[1]-halo,a[2]-halo,b[0]+halo,b[1]+halo,b[2]+halo});
+        if(regions.size()<64) {
+            regions.push_back({lo[0],lo[1],lo[2],hi[0],hi[1],hi[2]});
+        } else for(int i=0;i<3;i++) {
+            regions.back()[i]=std::min(regions.back()[i],lo[i]);
+            regions.back()[i+3]=std::max(regions.back()[i+3],hi[i]);
+        }
+    }
     void sync(Settings& s) {
+        regions.clear();
         using namespace core::fields;
         auto& db=library();
         const auto ids=geology::bindings(db);
@@ -72,26 +108,45 @@ public:
             if(full) break;
             auto it=std::find(ids.begin(),ids.end(),event.id);
             if(event.id && it==ids.end()) continue;
-            if(!event.id || event.hi[0]-event.lo[0]>512) { full=true; break; }
-            std::array<float,6> region;
+            if(!event.id || !std::isfinite(event.hi[0]-event.lo[0])) { full=true; break; }
             int lo[3],hi[3];
             for(int j=0;j<3;j++) {
-                // Change already contains one linear-filter radius. Add
-                // the maximum stable anchor reach and coarsest AO footprint.
-                const float halo=48.f+std::ldexp(32.f*s.step,s.refinement);
-                region[j]=event.lo[j]-halo;
-                region[j+3]=event.hi[j]+halo;
                 lo[j]=int(std::floor((event.lo[j]-geology::origin[j])/(4*geology::pitch)));
                 hi[j]=int(std::floor((event.hi[j]-geology::origin[j])/(4*geology::pitch)));
             }
-            if(double(hi[0]-lo[0]+1)*(hi[1]-lo[1]+1)*(hi[2]-lo[2]+1)>4096) {full=true;break;}
-            s.dirty.push_back(region);
+            const int lane=int(it-ids.begin());
             auto count=pages.size();
+            if(double(hi[0]-lo[0]+1)*(hi[1]-lo[1]+1)*(hi[2]-lo[2]+1)>4096) {
+                // Undo or cancel may span a whole long stroke with mostly
+                // empty space. Visit sparse owners, including erased pages,
+                // instead of replacing all unrelated residency.
+                std::set<PageKey> candidates;
+                auto include=[&](PageKey k) {
+                    if(k.x>=lo[0] && k.y>=lo[1] && k.z>=lo[2] &&
+                       k.x<=hi[0] && k.y<=hi[1] && k.z<=hi[2]) candidates.insert(k);
+                };
+                for(const auto& item:pages) include(item.first);
+                for(const auto& entry:db.directory(*it)) include(entry.key);
+                for(const auto& owner:candidates) {
+                    Bounds changed{event.hi,event.lo};
+                    write(*it,lane,owner,&changed);
+                    if(changed.lo[0]<=changed.hi[0]) {
+                        invalidate(s,changed.lo,changed.hi);
+                        upload=true;
+                    }
+                }
+                added|=count!=pages.size();
+                continue;
+            }
+            Bounds changed{event.hi,event.lo};
             for(int z=lo[2];z<=hi[2];z++)
             for(int y=lo[1];y<=hi[1];y++)
-            for(int x=lo[0];x<=hi[0];x++) write(*it,int(it-ids.begin()),{x,y,z});
+            for(int x=lo[0];x<=hi[0];x++) write(*it,lane,{x,y,z},&changed);
             added|=count!=pages.size();
-            upload=true;
+            if(changed.lo[0]<=changed.hi[0]) {
+                invalidate(s,changed.lo,changed.hi,&event);
+                upload=true;
+            }
         }
         if(full || pages.size()*2>=capacity) {
             if(full && scene==s.scene) ++s.source;
@@ -99,7 +154,10 @@ public:
             bound=ids;
             rebuild();
             upload=true;
-        } else if(added) directory(capacity);
+        } else if(added) {
+            directory(capacity);
+            upload=true;
+        }
         if(!upload) return;
         source=s.source;
         words[0]=pages.empty()?0:capacity-1;

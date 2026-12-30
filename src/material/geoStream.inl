@@ -15,7 +15,7 @@ struct StreamBuffers {
     Buffer plan,jobs,repairs,args;
     rhi::bindlessIndex state,jobWrite,jobRead,repairWrite,repairRead,argWrite;
     Microsoft::WRL::ComPtr<ID3D12CommandSignature> signature;
-    ID3D12PipelineState *compact=nullptr,*clearMap=nullptr,*publish=nullptr,*bakeArgs=nullptr,
+    ID3D12PipelineState *invalidate=nullptr,*compact=nullptr,*clearMap=nullptr,*publish=nullptr,*bakeArgs=nullptr,
                         *audit=nullptr,*initStamp=nullptr,*repair=nullptr,*detailArgs=nullptr;
     struct Stage { ID3D12PipelineState* pipeline; U groups; };
     std::vector<Stage> stages;
@@ -38,6 +38,7 @@ void createStream(std::vector<rhi::ShaderMacro> defines) {
     auto stage=[&](const char* name,const wchar_t* entry,U groups) {
         stream.stages.push_back({shader(name,entry,L"shaders/geoPlan.hlsl"),groups});
     };
+    stream.invalidate=shader("GPInvalidate",L"GPInvalidate",L"shaders/geoPlan.hlsl");
     stage("GPInit",L"GPInit",2048);
     stage("GPClear",L"GPClear",8192);
     stage("GPDirect",L"GPDirect",2048);
@@ -109,8 +110,15 @@ void executeStream(List* cmd,Ring& target,U listUav,bool reset) {
             run(stream.initStamp,2048);
         }
         bindArgs(listUav,stream.state.index,tableWrite.index,stream.jobWrite.index);
-        for(size_t i=reset?0:1;i<stream.stages.size();++i)
+        for(size_t i=reset?0:1;i<stream.stages.size();++i) {
+            // After GPClear, before GPDirect. GPInit has no owners to invalidate.
+            if(i==2 && !reset && target.editCount) {
+                bindArgs(target.editView.index,stream.state.index,0,target.editCount);
+                run(stream.invalidate,(atlas.decoded.capacity()+255)/256);
+                bindArgs(listUav,stream.state.index,tableWrite.index,stream.jobWrite.index);
+            }
             run(stream.stages[i].pipeline,stream.stages[i].groups);
+        }
         bindArgs(0,stream.state.index,0,stream.argWrite.index);
         run(stream.bakeArgs,1);
     }

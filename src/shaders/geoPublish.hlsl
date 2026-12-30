@@ -38,10 +38,12 @@ void Scatter(uint slot:SV_DispatchThreadID) {
     uint n=WaveActiveCountBits(active);
     if(WaveIsFirstLane() && n) State.InterlockedAdd(136,n);
     if(!active)return;
+    uint tag=((slot+1)<<4)|data.w;
+    if(State.Load(GP_DIRTY+4*slot)) tag|=GP_STALE_TAG;
     uint h=w6Hash(asint(data.xyz),data.w);
     [loop] for(uint j=0;j<tableSize;++j) {
         uint address=16+16*((h+j)&(tableSize-1)),old;
-        OutputBuffer.InterlockedCompareExchange(address+12,0,((slot+1)<<4)|data.w,old);
+        OutputBuffer.InterlockedCompareExchange(address+12,0,tag,old);
         if(!old) {
             OutputBuffer.Store3(address,data.xyz);
             return;
@@ -97,7 +99,10 @@ void CheckMap(uint slot:SV_DispatchThreadID) {
     uint4 data=State.Load4(GP_SLOT_BASE+16*slot);
     if(data.w==~0u)return;
     int3 k=asint(data.xyz);
-    if(data.w>w6MaxLevel() || w6Slot(k,data.w)!=slot) {
+    uint tag=w6Directory(k,data.w,tableSize-1);
+    bool dirty=State.Load(GP_DIRTY+4*slot)!=0;
+    if(data.w>w6MaxLevel() || ((tag&~GP_STALE_TAG)>>4)!=slot+1 ||
+       ((tag&GP_STALE_TAG)!=0)!=dirty) {
         State.InterlockedOr(132,2u);
         return;
     }
@@ -106,5 +111,5 @@ void CheckMap(uint slot:SV_DispatchThreadID) {
     [loop] for(int z=lo.z;z<=hi.z;++z)
     [loop] for(int y=lo.y;y<=hi.y;++y)
     [loop] for(int x=lo.x;x<=hi.x;++x)
-        if(w6Slot(int3(x,y,z),data.w+1)==~0u)State.InterlockedOr(132,4u);
+        if(!w6Directory(int3(x,y,z),data.w+1,tableSize-1))State.InterlockedOr(132,4u);
 }

@@ -2,6 +2,8 @@
 #include "core/lightingSettings.h"
 #include "editor/editorScene.h"
 #include "editor/input/cameraPreference.h"
+#include "editor/input/graphicsPreference.h"
+#include "core/logger.h"
 #include "editor/input/cinematicPresets.h"
 #include "material/contract.h"
 
@@ -78,9 +80,49 @@ namespace editor::lighting {
         return selected;
     }
 
+    inline LightingPreference modePreference;
+
+    // This control belongs to the editor. Do not mark the scene dirty or
+    // invalidate material pages when switching between the two light paths.
+    inline void drawMode(bool menu = false) {
+        auto& m = wave6::settings;
+        ImGui::PushID("Viewport lighting");
+        auto option = [&](const char* label, bool simplified, const char* hint) {
+            const bool selected = m.simplifiedLighting() == simplified;
+            const bool pressed = menu ? ImGui::MenuItem(label, nullptr, selected)
+                                      : ImGui::RadioButton(label, selected);
+            ImGui::SetItemTooltip("%s", hint);
+            if (!pressed) return;
+            modePreference.select(m, simplified);
+            LOG_INFO("[Lighting] requested={} materialView={} isolated={}", label, m.view, m.isolated());
+            if (modePreference.saveFailed()) LOG_WARN("[Lighting] Cannot save graphics.json");
+        };
+        option("Simplified", true, "Preview geological materials with a single light, material normals and baked AO.");
+        if (!menu) ImGui::SameLine();
+        option("Full", false, "Use scene lighting, shadows and post-processing at the current preview quality.");
+        if (m.enabled && m.view != 0) {
+            ImGui::TextDisabled("Material diagnostic %d overrides lighting.", m.view);
+            ImGui::TextDisabled("Choose Shaded in Virtual Materials.");
+        } else if (m.simplifiedLighting() && (!m.enabled || !m.geology)) {
+            ImGui::TextDisabled("Full is active for this scene.");
+            ImGui::TextDisabled("Simplified requires procedural geology.");
+        }
+        if (modePreference.fromEnvironment() && m.editorEvaluation.has_value())
+            ImGui::TextDisabled("Startup override from ISOLITH_GEO_EVAL");
+        if (modePreference.saveFailed())
+            ImGui::TextColored(ImVec4(1,.65f,.32f,1), "Session only. Cannot save graphics.json.");
+        ImGui::PopID();
+    }
+
     inline bool drawControls(LightingSettings& s) {
         constexpr auto clamp = ImGuiSliderFlags_AlwaysClamp;
         constexpr auto logScale = ImGuiSliderFlags_Logarithmic | clamp;
+        ImGui::SeparatorText("Viewport lighting");
+        drawMode();
+        ImGui::TextWrapped("A manual choice applies across scenes and is saved in your editor profile.");
+        if (wave6::settings.isolated() && !wave6::settings.view)
+            ImGui::TextWrapped("Adjust the preview light in Virtual Materials. Select Full to see scene lighting.");
+        ImGui::SeparatorText("Scene lighting");
         ImGui::Checkbox("Limit preview for integrated GPUs", &preview.limited);
         if (preview.limited) {
             ImGui::TextWrapped("Low preview limits apply before rendering. Controls below edit the saved scene.");
@@ -106,8 +148,6 @@ namespace editor::lighting {
         }
         if (s.view || c.diagnostic)
             ImGui::TextWrapped("A diagnostic is active. Select Final in Diagnostics for the composite.");
-        if (wave6::settings.enabled && wave6::settings.view != 0)
-            ImGui::TextWrapped("Set Virtual Materials > View to Shaded to see lighting.");
         if (ImGui::CollapsingHeader("Sun", ImGuiTreeNodeFlags_DefaultOpen)) {
             changed |= drawSunPad(s);
             changed |= ImGui::SliderFloat("Azimuth", &s.azimuth, 0, 360, "%.1f deg", clamp);

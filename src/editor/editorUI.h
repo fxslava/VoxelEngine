@@ -51,7 +51,8 @@ namespace editor {
                         core::MaterialLibrary* materialLibrary,
                         ThumbnailCache* thumbnailCache,
                         EditorCamera* viewportCamera,
-                        const std::string& contentRoot, bool useUserKeymap);
+                        const std::string& contentRoot, bool useUserKeymap,
+                        bool useGraphicsProfile = true);
 
         void render(const DirectX::XMMATRIX& view, const DirectX::XMMATRIX& projection, EditorContext input);
 

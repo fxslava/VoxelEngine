@@ -103,10 +103,17 @@ namespace editor {
                               core::MaterialLibrary* materialLibrary,
                               ThumbnailCache* thumbnailCache,
                               EditorCamera* viewportCamera,
-                              const std::string& contentRoot, bool useUserKeymap) {
+                              const std::string& contentRoot, bool useUserKeymap,
+                              bool useGraphicsProfile) {
         context = ctx;
         scene   = editorScene;
         undo    = undoHistory;
+
+        const auto evaluation = core::graphicsOption("ISOLITH_GEO_EVAL", 2, 0, 1);
+        lighting::modePreference.initialize(wave6::settings, graphicsProfile(), useGraphicsProfile,
+            evaluation == 2 ? std::optional<bool>{} : std::optional<bool>{evaluation != 0});
+        LOG_INFO("[Lighting] viewport mode source={}", lighting::modePreference.fromEnvironment()
+                 ? "ISOLITH_GEO_EVAL" : wave6::settings.editorEvaluation.has_value() ? "graphics.json" : "material recipe");
 
 #ifdef VOXEL_DX12_ONLY
         // Extend the existing ini. ImGui retains docking IDs for closed windows.
@@ -391,6 +398,8 @@ namespace editor {
             if (!context || !context->device) return;
             auto& device = *context->device;
             bool enabled = device.getSettings().vsync;
+            ImGui::SeparatorText("Viewport lighting");
+            lighting::drawMode();
             ImGui::SeparatorText("Graphics");
             if (ImGui::Checkbox("VSync", &enabled)) {
                 device.setVsync(enabled);
@@ -800,6 +809,20 @@ namespace editor {
             ImGui::EndMenu();
         }
 
+        if (ImGui::BeginMenu("Lighting")) {
+            lighting::drawMode(true);
+            ImGui::Separator();
+            if (ImGui::MenuItem("Lighting panel...")) {
+                showLighting = true;
+                ImGui::SetWindowFocus("Lighting");
+            }
+            if (ImGui::MenuItem("Virtual Materials...")) {
+                showMaterials = true;
+                ImGui::SetWindowFocus("Virtual Materials");
+            }
+            ImGui::EndMenu();
+        }
+
         if (ImGui::BeginMenu("Help")) {
             if (kProceduralEditor) {
                 ImGui::TextUnformatted("DX12 Compute  /  Procedural editing");
@@ -1049,8 +1072,9 @@ namespace editor {
         changed |= slider("AO radius (m, max 4 steps)",s.aoRadius,16,.01f);
         changed |= ImGui::Combo("AO quality",&s.aoQuality,"Off\0Axial\0Diagonal\0");
         changed |= slider("Preview direct AO",s.aoDirect,1);
-        changed |= ImGui::Checkbox("Isolate lighting",&s.evaluation);
-        if(s.evaluation) {
+        ImGui::SeparatorText("Viewport lighting");
+        lighting::drawMode();
+        if(s.simplifiedLighting()) {
             if(!s.automaticLod) changed |= ImGui::SliderInt("Preview LOD density",&s.density,100,480,"%d",clamp);
             changed |= slider("Light azimuth",s.azimuth,180,-180);
             changed |= slider("Light elevation",s.elevation,90,-90);

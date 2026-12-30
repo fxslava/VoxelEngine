@@ -47,6 +47,29 @@ TEST_F(Editing, NormalizedMasksOneUndoAcrossNegativePageBoundary) {
     EXPECT_FALSE(tool.end(true));
     EXPECT_FLOAT_EQ(db.sample(c,p)[0],.1f);
 }
+TEST_F(Editing, DirectMaskHonorsLocksAndLeavesOtherWeightsAndGridsAlone) {
+    auto a=create("A",{.25f}), b=create("B",{.5f});
+    auto stack=pm::migrate({a,b,0,0});
+    pm::replaceDocument(stack);
+    brush.directMask=true;
+    const auto revision=db.stats(b).revision;
+    stamp(a);
+    EXPECT_FLOAT_EQ(db.sample(a,p)[0],1.f);
+    EXPECT_EQ(db.stats(b).revision,revision);
+    ASSERT_TRUE(tool.undo());
+    EXPECT_FLOAT_EQ(db.sample(a,p)[0],.25f);
+    ASSERT_TRUE(tool.redo());
+    EXPECT_EQ(db.stats(b).revision,revision);
+    ASSERT_TRUE(tool.undo());
+    auto other=db.get(b);
+    other.resolution=1;
+    ASSERT_TRUE(db.update(other));
+    stamp(a);
+    ASSERT_TRUE(tool.undo());
+    stack.layers.front().locked=true;
+    pm::publish(stack);
+    EXPECT_FALSE(tool.begin(a,brush));
+}
 TEST_F(Editing, LockedMassChannelsAndAtomicReject) {
     d.role=Role::Weights;
     d.format=Format::RGBA8;

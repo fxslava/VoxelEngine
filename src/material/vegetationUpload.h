@@ -1,0 +1,251 @@
+#pragma once
+#include "material/geologySource.h"
+#include "material/vegetation.h"
+#include "core/grassSettings.h"
+#include <cstdlib>
+
+namespace wave6 {
+// Immutable, word-addressed extension of the fenced material input snapshot.
+// Per-surface orientation and authored tint are deliberately late bound: a
+// volume brick may intersect both sides of the same rock.
+class VegetationUpload {
+    using Assignment=isolith::materials::Assignment;
+    using Id=core::fields::Id;
+    using Point=core::fields::Point;
+    using Asset=isolith::vegetation::Asset;
+    using Row=std::array<U,32>;
+    std::vector<Assignment> previous;
+    std::map<Id,StackUpload::Mask> masks;
+    std::array<float,3> lastColor{};
+    uint64_t assets=0,document=0,cursor=0;
+    bool enabled=false,voxel=false;
+    float lastPitch=0;
+    std::shared_ptr<core::masks::Store> surface;
+    std::vector<U> heightMask;
+    // Only the legacy heightfield mode uses the original VVM1 suitability
+    // source. Keep its attachment height so a passage below a meadow cannot
+    // inherit meadow coverage. No visible near-grass buffer is referenced.
+    void readSurface() {
+        heightMask.clear();
+        if(!surface || !surface->header().surface || surface->index().empty()) return;
+        const auto h=surface->header();
+        int x0=INT32_MAX,z0=INT32_MAX,x1=INT32_MIN,z1=INT32_MIN;
+        for(auto& item:surface->index()) if(!item.key.group) {
+            x0=std::min(x0,item.key.x); z0=std::min(z0,item.key.z);
+            x1=std::max(x1,item.key.x); z1=std::max(z1,item.key.z);
+        }
+        if(x1<x0 || z1<z0) return;
+        const int64_t nx=4*(int64_t(x1)-x0+1),nz=4*(int64_t(z1)-z0+1);
+        if(nx>16384 || nz>16384 || nx*nz>8388608) return;
+        heightMask={bits(h.origin[0]+x0*4.f*h.pitch),bits(h.origin[2]+z0*4.f*h.pitch),bits(h.pitch),
+                    bits(core::masks::view().options.tolerance),U(nx),U(nz)};
+        heightMask.resize(6+2*nx*nz);
+        for(auto& item:surface->index()) {
+            auto k=item.key;
+            if(k.group) continue;
+            core::masks::Page p;
+            if(!surface->read(k,p)) { heightMask.clear(); return; }
+            for(U i=0;i<64;++i) if(p.support&(uint64_t(1)<<i)) {
+                U x=4*(k.x-x0)+(i&3),z=4*(k.z-z0)+((i>>2)&3);
+                U index=6+2*(x+U(nx)*z);
+                heightMask[index]=256|(core::masks::unpackColor(p,h.codec!=0,i)&255u);
+                heightMask[index+1]=bits(h.origin[1]+h.pitch*(4.f*k.y+p.height[i&15]/1024.f));
+            }
+        }
+    }
+    float reach=0;
+    static U bits(float f) { U v; std::memcpy(&v,&f,4); return v; }
+    static float cosine(float degrees) {
+        return degrees==90 ? 0.f : std::cos(degrees*.01745329252f);
+    }
+    static float latticePitch() {
+        if(auto value=std::getenv("ISOLITH_GRASS_DENSITY")) {
+            const float d=std::strtof(value,nullptr);
+            if(d>=.01f && d<=400) return 1/std::sqrt(d);
+        }
+        return .24f;
+    }
+    static bool sameRecipe(Assignment a,const Assignment& b) {
+        // Assignment of an empty overlay, or splitting a shared channel
+        // into an identical private copy, does not change cached coverage.
+        // The sparse masks themselves are sampled from this frame's snapshot.
+        a.field=b.field; a.invert=b.invert; a.channel=b.channel;
+        a.vegetationColor=b.vegetationColor; a.densityOverride=b.densityOverride;
+        a.locked=b.locked; a.name=b.name;
+        return a==b;
+    }
+    static U linear(float x) { return U(std::clamp(x,0.f,1.f)*255+.5f); }
+    U appendImage(const isolith::vegetation::Footprint& fp) {
+        // Skip source levels finer than 256. The complete original and all
+        // offline levels remain in the asset, never modified by this upload.
+        const U start=U(words.size());
+        for(auto& m:fp.mips) {
+            if(m.width>256 || m.height>256) continue;
+            words.insert(words.end(),{0,m.width,m.height,0});
+        }
+        size_t i=start;
+        for(auto& m:fp.mips) {
+            if(m.width>256 || m.height>256) continue;
+            if(size_t(m.width)*m.height!=m.albedo.size() || m.normalTint.size()!=m.albedo.size())
+                throw std::invalid_argument("Invalid top-down material mip");
+            words[i]=U(words.size());
+            for(size_t t=0;t<m.albedo.size();++t)
+                words.insert(words.end(),{m.albedo[t],m.normalTint[t]});
+            i+=4;
+        }
+        return start;
+    }
+    U mask(Id id,bool color,unsigned lane,std::set<Id>& used,const std::set<Id>& refresh) {
+        using namespace core::fields;
+        if(!id) return 0;
+        const auto d=library().get(id);
+        if(!d.id || !d.visible || lane>=unsigned(channels(d.role)) ||
+           (d.role==Role::Color || d.role==Role::Colormap)!=color) return 0;
+        if(used.insert(id).second) {
+            auto [it,added]=masks.try_emplace(id);
+            auto& m=it->second;
+            m.desc=d;
+            if(added || refresh.count(id)) m.refresh();
+            m.append(words);
+            // Most receivers are far from any authored cell. Skip all sparse
+            // taps outside the conservative AABB, preserving the field default.
+            words[m.location+6]=U(words.size());
+            Point lo{1e20f,1e20f,1e20f},hi{-1e20f,-1e20f,-1e20f};
+            for(const auto& item:m.pages) {
+                const auto& k=item.first;
+                const int cell[]={k.x,k.y,k.z};
+                for(int a=0;a<3;a++) {
+                    lo[a]=std::min(lo[a],d.origin[a]+(cell[a]*4.f-1)*d.pitch());
+                    hi[a]=std::max(hi[a],d.origin[a]+(cell[a]*4.f+5)*d.pitch());
+                }
+            }
+            for(auto v:lo) words.push_back(bits(v));
+            for(auto v:hi) words.push_back(bits(v));
+        }
+        const auto& m=masks.at(id);
+        if(color && m.pages.empty() && d.fallback[3]==0) return 0;
+        return m.location;
+    }
+public:
+    static constexpr U stride=128;
+    std::vector<U> words;
+    uint64_t generation=0;
+    template<class Resolve>
+    void sync(Settings& s,GeologySource& source,const renderer::GrassSettings& grass,
+              uint64_t assetVersion,Resolve resolve) {
+        namespace pm=isolith::materials;
+        using namespace core::fields;
+        if(!s.vegetation) {
+            if(enabled) {words.clear(); masks.clear(); ++generation;}
+            enabled=false;
+            return;
+        }
+        auto& db=library();
+        const auto& rows=pm::current().distributions;
+        const auto changes=db.changes(cursor);
+        const std::array<float,3> rgb={grass.brightness*grass.grassColor[0],
+            grass.brightness*grass.grassColor[1],grass.brightness*grass.grassColor[2]};
+        const char* overrideMode=std::getenv("ISOLITH_GRASS_VOXEL");
+        const bool voxelMode=overrideMode ? std::atoi(overrideMode)!=0 : pm::current().voxelPlacement;
+        auto store=voxelMode ? std::shared_ptr<core::masks::Store>() : core::masks::view().store;
+        if(auto real=std::getenv("ISOLITH_GRASS_REAL"); real && !std::atoi(real)) store.reset();
+        const float pagePitch=32*s.step*float(1u<<s.refinement);
+        const bool reset=lastPitch!=pagePitch || !enabled || document!=pm::document() || assets!=assetVersion ||
+                         voxel!=voxelMode || surface!=store;
+        if(surface!=store) { surface=store; readSurface(); }
+        voxel=voxelMode; lastPitch=pagePitch;
+        if(!reset && changes.empty() && lastColor==rgb && previous==rows) return;
+        // Structural changes can alter the meaning of every slot. Brush
+        // publications remain bounded and flow into the existing edit queue.
+        bool structural=reset || previous.size()!=rows.size();
+        if(!structural) for(size_t i=0;i<rows.size();++i)
+            if(!sameRecipe(previous[i],rows[i])) { structural=true; break; }
+        if(structural) ++s.source;
+        if(document!=pm::document()) masks.clear();
+        std::set<Id> refresh;
+        for(auto& e:changes) {
+            if(!e.id) {
+                masks.clear();
+                source.invalidate(s,e.lo,e.hi);
+                continue;
+            }
+            for(const auto& r:rows) if(r.enabled && (r.field==e.id || r.vegetationColor==e.id)) {
+                refresh.insert(e.id);
+                // Metadata-only events use infinite extents. The values are
+                // deferred and change without affecting the page optical data.
+                if(!structural && std::isfinite(e.hi[0]-e.lo[0])) {
+                    auto lo=e.lo,hi=e.hi;
+                    const float pad=reach+db.get(e.id).pitch();
+                    for(int j=0;j<3;++j) {lo[j]-=pad;hi[j]+=pad;}
+                    source.invalidate(s,lo,hi);
+                }
+                break;
+            }
+        }
+        if(!reset && lastColor==rgb && previous==rows && refresh.empty() && std::none_of(changes.begin(),changes.end(),[](const auto& e){ return !e.id; })) return;
+        enabled=true; assets=assetVersion; document=pm::document(); previous=rows; lastColor=rgb;
+        reach=0;
+        std::set<Id> used;
+        std::map<std::string,U> images;
+        words.assign(36+32*32,0);
+        const float spacing=voxel ? pagePitch/(16*std::clamp(std::round(pagePitch/(16*latticePitch())),1.f,32.f)) : latticePitch();
+        if(!heightMask.empty()) {
+            words[3]=U(words.size());
+            words.insert(words.end(),heightMask.begin(),heightMask.end());
+        }
+        words[1]=bits(spacing);
+        words[2]=linear(rgb[0]) | linear(rgb[1])<<8 | linear(rgb[2])<<16;
+        const float rad=.01745329252f;
+        // First reserve the same sixteen mesh assignments supported by the
+        // draw list. Other lanes are available to procedural grass rules.
+        U mesh=0,blades=0;
+        for(const auto& r:rows) {
+            if(!r.enabled || r.uri.empty() || r.weight<=0 || words[0]>=32) continue;
+            const bool blade=r.uri==pm::grassUri;
+            if(blade ? ++blades>16 : ++mesh>16) continue;
+            auto a=blade ? std::shared_ptr<const Asset>() : resolve(r.uri);
+            if(!blade && (!a || a->footprint.mips.empty())) continue;
+            const auto& fp=blade ? empty : a->footprint;
+            Row v{};
+            v[0]=mask(r.field,false,r.channel,used,refresh);
+            // Keep lane indices stable when an assigned field is hidden.
+            v[1]=mask(r.vegetationColor,true,0,used,refresh);
+            v[2]=r.channel | ((r.field && !v[0])?32u:0u) | (r.invert?4u:0u) | (r.densityOverride?8u:0u) | (blade?16u:0u);
+            if(voxel) v[2]|=64u;
+            v[3]=blade ? U(r.id) : a->seed;
+            v[4]=bits(r.weight); v[5]=bits(cosine(r.slopeMax)); v[6]=bits(cosine(r.slopeMin));
+            v[7]=bits(r.surfaceAlignment>=0 ? r.surfaceAlignment : blade?1:a->align);
+            v[8]=bits(r.elevationMin); v[9]=bits(r.elevationMax);
+            v[10]=bits(r.scaleMin); v[11]=bits(r.scaleMax);
+            v[12]=bits(fp.width); v[13]=bits(fp.depth);
+            v[14]=bits(fp.centerX); v[15]=bits(fp.centerZ);
+            v[16]=bits(r.yawMin*rad); v[17]=bits(r.yawMax*rad);
+            v[18]=bits(blade?1:a->scaleMin); v[19]=bits(blade?1:a->scaleMax);
+            if(!blade) {
+                auto& start=images[r.uri];
+                if(!start) start=appendImage(fp);
+                v[20]=start;
+                for(auto& m:fp.mips) if(m.width<=256 && m.height<=256) ++v[21];
+                if(!v[21]) continue;
+                v[22]=fp.mips.back().albedo[0];
+                v[23]=fp.mips.back().normalTint[0];
+                v[24]=bits(a->yawMin*rad); v[25]=bits(a->yawMax*rad);
+            }
+            const float size=r.scaleMax*(blade?1.f:a->scaleMax);
+            reach=std::max(reach,size*(blade?.2f:std::hypot(.5f*fp.width+std::abs(fp.centerX),
+                                                           .5f*fp.depth+std::abs(fp.centerZ))));
+            const U index=words[0]++;
+            // A conservative signed normal lookup avoids scanning every
+            // species on wall and ceiling pixels. Exact limits follow in PS.
+            for(U i=0;i<32;i++) if((i+1)/16.f-1>=cosine(r.slopeMax) && i/16.f-1<=cosine(r.slopeMin))
+                words[4+i]|=1u<<index;
+            std::copy(v.begin(),v.end(),words.begin()+36+32*index);
+        }
+        for(auto it=masks.begin();it!=masks.end();)
+            if(!used.count(it->first)) it=masks.erase(it); else ++it;
+        ++generation;
+    }
+private:
+    isolith::vegetation::Footprint empty;
+};
+}

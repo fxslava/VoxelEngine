@@ -7,6 +7,7 @@
 #ifdef VOXEL_DX12_ONLY
 #include "dxcompute/sectionClip.h"
 #include "material/geologySource.h"
+#include "material/vegetationUpload.h"
 #endif
 #include "material/terrainMaterialView.h"
 #include "core/graphicsOptions.h"
@@ -116,7 +117,9 @@ class MaterialPass {
         U editCount=0;
         std::vector<rhi::bindlessIndex> jobSlices;
         rhi::bindlessIndex fieldView,repairView;
-        uint64_t fieldRevision=0;
+        uint64_t fieldRevision=0, vegetationRevision=0;
+        Buffer foliageStaging, foliage;
+        rhi::bindlessIndex foliageView,foliageUpload;
 #endif
     };
     graphicsDevice* device;
@@ -126,7 +129,9 @@ class MaterialPass {
     bool policy=true;
 #ifdef VOXEL_DX12_ONLY
     wave6::GeologySource fieldSource;
-    Buffer heights;
+    Buffer heights, vegetationPages;
+    wave6::VegetationUpload vegetation;
+    rhi::bindlessIndex vegetationRead,vegetationWrite;
     rhi::bindlessIndex heightRead,heightWrite;
     ID3D12PipelineState *bake=nullptr,*detail=nullptr,*authoredBake=nullptr,*authoredDetail=nullptr;
     int activeGenerator=0;
@@ -644,7 +649,7 @@ class MaterialPass {
 #endif
     }
 #ifdef VOXEL_DX12_ONLY
-    void prepareGeology() {
+    void prepareGeology(const GrassSettings& grass) {
         auto& settings=wave6::settings;
         if(!bake || activeGenerator!=settings.generator) {
             const char* choice=std::getenv("ISOLITH_GEO_GENERATOR");
@@ -683,7 +688,45 @@ class MaterialPass {
             LOG_INFO("[Geology] allocation pool={} height={} table={}",alloc(pool),alloc(heights),alloc(table));
             LOG_INFO("[Geology] {} slots, {} bytes albedo/detail and {} bytes heights",slots,pool.getSize(),heights.getSize());
         }
-        fieldSource.sync(wave6::settings);
+        fieldSource.sync(settings);
+        vegetation.sync(settings,fieldSource,grass,isolith::vegetation::revision(),isolith::vegetation::resolve);
+        if(settings.vegetation && !vegetationPages.getNative()) {
+            const U bytes=wave6::VegetationUpload::stride*atlas.decoded.capacity();
+            allocate("Vegetation material page records",vegetationPages,bytes,local,psRead,true);
+            vegetationRead=raw(vegetationPages);
+            vegetationWrite=raw(vegetationPages,true);
+            LOG_INFO("[VegetationMaterial] {} bytes, {} layers, {} input bytes",bytes,
+                     vegetation.words.front(),vegetation.words.size()*4);
+        }
+    }
+    void uploadVegetation(List* cmd,Ring& f) {
+        if(vegetation.words.empty() || f.vegetationRevision==vegetation.generation) return;
+        // The retired ring can resize. Keep pixel shader texture taps local
+        // even on discrete GPUs. No fence, CPU readback or descriptor reuse
+        // across in-flight frames.
+        if(vegetation.words.size()>(UINT32_MAX-65535u)/4)
+            throw std::length_error("Vegetation snapshot exceeds DX12 address range");
+        const U bytes=U(vegetation.words.size())*4;
+        growUpload(f.foliageStaging,f.foliageUpload,bytes,"Vegetation material staging");
+        memcpy(f.foliageStaging.map(),vegetation.words.data(),bytes);
+        f.foliageStaging.unmap();
+        if(f.foliage.getSize()<bytes) {
+            if(f.foliage.getSize()) {
+                scratch-=f.foliage.getSize();
+                device->getRegistry()->free(f.foliageView);
+                descriptors.erase(std::remove_if(descriptors.begin(),descriptors.end(),
+                    [&](auto v){ return v.index==f.foliageView.index; }),descriptors.end());
+                f.foliage.destroy();
+            }
+            allocate("Vegetation material inputs",f.foliage,U(f.foliageStaging.getSize()),local,copyDst);
+            scratch+=f.foliage.getSize();
+            f.foliageView=raw(f.foliage);
+            LOG_INFO("[VegetationMaterial] frame-ring input {} bytes plus matching staging",f.foliage.getSize());
+        } else barrier(cmd,f.foliage.getNative(),psRead,copyDst);
+        cmd->CopyBufferRegion(f.foliage.getNative(),0,f.foliageStaging.getNative(),0,bytes);
+        barrier(cmd,f.foliage.getNative(),copyDst,psRead);
+        f.vegetationRevision=vegetation.generation;
+        f.row.traffic+=bytes;
     }
     void uploadFields(Ring& f) {
         if(f.fieldRevision==fieldSource.generation) return;
@@ -758,6 +801,7 @@ class MaterialPass {
         if(geology) {
             uploadFields(f);
             barrier(cmd,heights.getNative(),psRead,write);
+            if(!vegetation.words.empty()) barrier(cmd,vegetationPages.getNative(),psRead,write);
         } else {
         // Layout edits retire the old descriptor and resource on this
         // frame's graphics fence. The common 32-wide case costs 5 MiB.
@@ -812,7 +856,10 @@ class MaterialPass {
             }
         }
         cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2*slot+1);
-        if(geology) barrier(cmd,heights.getNative(),write,psRead);
+        if(geology) {
+            barrier(cmd,heights.getNative(),write,psRead);
+            if(!vegetation.words.empty()) barrier(cmd,vegetationPages.getNative(),write,psRead);
+        }
         cmd->ResolveQueryData(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2*slot,2,f.time.getNative(),0);
         barrier(cmd,pool.getNative(),write,psRead);
 #else
@@ -867,7 +914,7 @@ public:
             for(auto& f:frames)finish(*f);
         for(auto i:descriptors)device->getRegistry()->free(i);
     }
-    void bind(LightingData& l,U)const{
+    void bind(LightingData& l,U ring)const{
         auto& s=wave6::settings;
         l.w6Pool=poolView.index;l.w6Table=tableView.index;
         l.w6Enabled=s.enabled;l.w6View=U(s.view);l.w6Grid={s.ox,s.oy,s.oz,s.step/16.f};
@@ -875,6 +922,14 @@ public:
         if(s.geology && s.enabled) {
             l.w6Enabled=2;
             l.geoHeight=heightRead.index;
+            if(s.vegetation && !vegetation.words.empty() && !frames.empty()) {
+                auto& f=*frames[ring%frames.size()];
+                if(f.vegetationRevision==vegetation.generation) {
+                    l.vegViews={vegetationRead.index,vegetationWrite.index,f.foliageView.index,U(1+s.vegetationView)};
+                    l.vegDistance={s.vegetationNear,s.vegetationFar,float(s.vegetationLod),s.vegetationStrength};
+                    l.vegControls={s.vegetationVariation,s.vegetationNormal,s.vegetationRough,0};
+                }
+            }
             l.geoQuality=U(s.aoQuality);
             l.geoIsolated=s.isolated();
             auto az=s.azimuth*.01745329252f,el=s.elevation*.01745329252f;
@@ -956,7 +1011,7 @@ public:
         auto inv=DirectX::XMMatrixInverse(nullptr,ctx.viewMatrix);
         DirectX::XMStoreFloat4(&light.cameraPos,inv.r[3]);bind(light,slot);
 #ifdef VOXEL_DX12_ONLY
-        if(s.geology) prepareGeology();
+        if(s.geology) prepareGeology(ctx.grass);
 #endif
         const U feedbackFrame=f.row.frame;
         const bool current=gpuDriven?(finish(f),false):readDemand(f,light);
@@ -1059,7 +1114,7 @@ public:
             f.row.lodBias=s.lodBias; f.row.refinement=s.refinement; f.row.octaves=s.octaves;
 #ifdef VOXEL_DX12_ONLY
             f.row.generator=traceP7a?2u:1u;
-            f.row.stackBytes=U(4*fieldSource.stack.words.size());
+            f.row.stackBytes=U(4*(fieldSource.stack.words.size()+vegetation.words.size()));
             f.row.editRegions=f.editCount;
 #endif
         }
@@ -1117,6 +1172,9 @@ public:
             auto cmd=list.getGraphicsCommandList();
             list.setComputeRootSignature(root);
             list.bindComputeBindlessHeaps(device->getRegistry()->getHeap());
+#ifdef VOXEL_DX12_ONLY
+            if(wave6::settings.geology) uploadVegetation(cmd,target);
+#endif
             LightingData light{}; light.cameraPos=target.camera; bind(light,slot);
             const auto viewInverse=DirectX::XMMatrixInverse(nullptr,ctx.viewMatrix);
             DirectX::XMStoreFloat4(&light.cine[0],viewInverse.r[2]);

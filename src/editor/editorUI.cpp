@@ -1090,6 +1090,26 @@ namespace editor {
         changed |= slider("AO radius (m, max 4 steps)",s.aoRadius,16,.01f);
         changed |= ImGui::Combo("AO quality",&s.aoQuality,"Off\0Axial\0Diagonal\0");
         changed |= slider("Preview direct AO",s.aoDirect,1);
+#ifdef VOXEL_DX12_ONLY
+        if(ImGui::TreeNode("Distant vegetation")) {
+            changed |= ImGui::Checkbox("Vegetation in terrain materials",&s.vegetation);
+            ImGui::SetItemTooltip("Use baked top-down footprints. Disable for the original geology control.");
+            ImGui::BeginDisabled(!s.vegetation);
+            changed |= slider("Coverage strength",s.vegetationStrength,8);
+            changed |= slider("Footprint variation",s.vegetationVariation,1);
+            changed |= ImGui::SliderInt("First material LOD",&s.vegetationLod,0,12,"%d",clamp);
+            ImGui::SetItemTooltip("Physical level zero is the finest page in this scene. Contribution fades up over one level.");
+            changed |= slider("Transition start (m)",s.vegetationNear,s.vegetationFar-.01f);
+            changed |= slider("Transition end (m)",s.vegetationFar,2000,s.vegetationNear+.01f);
+            changed |= slider("Leaf normals",s.vegetationNormal,1);
+            changed |= slider("Leaf roughness mix",s.vegetationRough,1);
+            ImGui::Combo("Coverage view",&s.vegetationView,
+                "Lit\0Coverage\0Underlying geology\0Composited albedo\0Transition\0Eligible surfaces\0Material LOD\0Density\0Footprint alpha\0");
+            ImGui::EndDisabled();
+            ImGui::TextWrapped("Rebake older Distribution Assets in the inspector. Grass uses analytic coverage. Disable geometric vegetation for a material-only inspection.");
+            ImGui::TreePop();
+        }
+#endif
         ImGui::SeparatorText("Viewport lighting");
         lighting::drawMode();
         if(s.simplifiedLighting()) {

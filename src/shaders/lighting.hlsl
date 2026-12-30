@@ -1,6 +1,7 @@
 #include "common.hlsli"
 #include "w6Lighting.hlsli"
 #include "geoDiagnostic.hlsli"
+#include "geoVegetation.hlsli"
 #include "sun.hlsli"
 #include "probeSample.hlsli"
 #include "atmosphere.hlsli"
@@ -192,11 +193,17 @@ float4 PSMain(VSOutput input) : SV_Target {
                 if(w6View==4) return w6Diagnostic(m.rawHeight.xxx);
                 if(w6View==6) return w6Diagnostic(occlusion.xxx);
                 if(w6View!=0 && w6View!=22) return w6Debug(m,N,worldPos.xyz,missing,level);
+                m.color.a=.73;
+                // Only shaded real terrain shells. The cross-section cap is a
+                // diagnostic surface and must not carry vegetation.
+                [branch] if(vegViews.w && w6View==0 && worldPos.w>1.5 && resident) {
+                    float3 diagnostic=vegResolve(worldPos.xyz,geometric,m.slot,level,m.color.rgb,N,m.color.a);
+                    if(vegViews.w>1) return w6Diagnostic(diagnostic);
+                }
                 if(geoIsolated) {
                     float3 base=w6View==22 ? .44 : m.color.rgb;
                     return inspectionLight(worldPos.xyz,N,base,occlusion,geoLight.www,22.,0);
                 }
-                m.color.a=.73;
                 m.masks=float4(0,occlusion,0,.4);
                 m.light=0;
             } else {

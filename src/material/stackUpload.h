@@ -68,6 +68,7 @@ class StackUpload {
         return n==stack.layers.size();
     }
 
+public: // Shared sparse field encoding for geology and the vegetation page compiler.
     struct Page {
         uint64_t revision=0;
         std::array<U,64> data{};
@@ -117,6 +118,7 @@ class StackUpload {
             }
         }
     };
+private:
     std::map<Id,Mask> masks;
     Stack prior;
     std::shared_ptr<core::masks::Store> surfaceStore;

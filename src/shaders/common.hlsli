@@ -107,6 +107,9 @@ cbuffer LightingData : register(b5)
     uint geoHeight,geoQuality,geoIsolated;
     float4 geoLight,geoBump,geoLayerBump,geoAO,geoFootprint;
     float4 environment[8]; // see prepareEnvironment in core/atmosphere.h
+    uint4 vegViews; // page SRV, page UAV, field SRV, enabled (1+diagnostic view)
+    float4 vegDistance; // near, far, first physical level, strength
+    float4 vegControls; // variation, normal, roughness, reserved
 };
 
 #ifdef GRASS_HDR

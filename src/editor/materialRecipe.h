@@ -44,6 +44,11 @@ inline std::string variable(const char* key) {
 }
 
 inline void validate(const wave6::Settings& s) {
+    if(!(s.vegetationLod>=0 && s.vegetationLod<=12 && s.vegetationView>=0 && s.vegetationView<=8 &&
+         s.vegetationNear>=0 && s.vegetationNear<s.vegetationFar && s.vegetationFar<=2000 &&
+         s.vegetationStrength>=0 && s.vegetationStrength<=8 && s.vegetationVariation>=0 && s.vegetationVariation<=1 &&
+         s.vegetationNormal>=0 && s.vegetationNormal<=1 && s.vegetationRough>=0 && s.vegetationRough<=1))
+        throw std::runtime_error("Invalid distant vegetation controls");
     if (s.lod<5 || s.lod>7 || (s.components!=32 && s.components!=256) ||
         s.view<0 || s.view>36 || !(s.gain>=0 && s.gain<=3))
         throw std::runtime_error("Invalid material settings");
@@ -122,6 +127,14 @@ inline void load(const std::string& scene, const nlohmann::json& embedded = null
             next.aoStrength=j.value("aoStrength",next.aoStrength);
             next.aoRadius=j.value("aoRadius",next.aoRadius);
             next.aoDirect=j.value("aoDirect",next.aoDirect);
+            next.vegetation=j.value("vegetation",false);
+            next.vegetationLod=j.value("vegetationLod",next.vegetationLod);
+            next.vegetationNear=j.value("vegetationNear",next.vegetationNear);
+            next.vegetationFar=j.value("vegetationFar",next.vegetationFar);
+            next.vegetationStrength=j.value("vegetationStrength",next.vegetationStrength);
+            next.vegetationVariation=j.value("vegetationVariation",next.vegetationVariation);
+            next.vegetationNormal=j.value("vegetationNormal",next.vegetationNormal);
+            next.vegetationRough=j.value("vegetationRough",next.vegetationRough);
             next.tiling=j.value("tiling",next.tiling);
             next.density=j.value("density",next.density);
             next.automaticLod=j.value("automaticLod",next.automaticLod);
@@ -161,6 +174,12 @@ inline void load(const std::string& scene, const nlohmann::json& embedded = null
         auto flag=[](const char* key,bool& out) {
             if(auto v=variable(key); !v.empty()) out=std::stoi(v)!=0;
         };
+        flag("ISOLITH_GEO_VEGETATION",next.vegetation);
+        number("ISOLITH_GEO_VEG_VIEW",next.vegetationView);
+        number("ISOLITH_GEO_VEG_LOD",next.vegetationLod);
+        if(auto v=variable("ISOLITH_GEO_VEG_NEAR"); !v.empty()) next.vegetationNear=std::stof(v);
+        if(auto v=variable("ISOLITH_GEO_VEG_FAR"); !v.empty()) next.vegetationFar=std::stof(v);
+        if(auto v=variable("ISOLITH_GEO_VEG_STRENGTH"); !v.empty()) next.vegetationStrength=std::stof(v);
         flag("ISOLITH_GEO_ENABLE",next.geology);
         flag("ISOLITH_GEO_GRANITE",next.granite);
         flag("ISOLITH_GEO_NORMALS",next.normals);
@@ -219,6 +238,10 @@ inline nlohmann::json capture(const std::string& scene) {
         {"aoStrength",s.aoStrength},
         {"aoRadius",s.aoRadius},
         {"aoDirect",s.aoDirect},
+        {"vegetation",s.vegetation},{"vegetationLod",s.vegetationLod},
+        {"vegetationNear",s.vegetationNear},{"vegetationFar",s.vegetationFar},
+        {"vegetationStrength",s.vegetationStrength},{"vegetationVariation",s.vegetationVariation},
+        {"vegetationNormal",s.vegetationNormal},{"vegetationRough",s.vegetationRough},
         {"tiling",s.tiling},{"density",s.density},
         {"automaticLod",s.automaticLod},{"texelsPerPixel",s.texelsPerPixel},
         {"lodBias",s.lodBias},{"refinement",s.refinement},{"ambient",s.ambient},

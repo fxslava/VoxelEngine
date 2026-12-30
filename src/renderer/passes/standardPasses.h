@@ -31,7 +31,7 @@ namespace renderer {
     class MaterialPass;
     class LightingPass : public iRenderPass {
     private:
-        Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> pso, terrainCoveragePSO;
         ID3D12RootSignature* globalRootSignature = nullptr;
         rhi::bindlessRegistry* registry = nullptr;
         std::vector<rhi::bindlessIndex> pointLightsByFrame;
@@ -52,6 +52,7 @@ namespace renderer {
             for(auto srv:pointLightsByFrame) registry->free(srv);
             pointLightsByFrame.clear();
             pso.Reset();
+            terrainCoveragePSO.Reset();
             terrain.reset();
             geologyStream.reset();
             effects.reset();

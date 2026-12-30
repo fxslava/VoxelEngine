@@ -120,14 +120,18 @@ namespace renderer {
         if(probeLookup(device->integratedProfile())) defines.push_back({L"PROBE_LOOKUP",L"1"});
         if(core::renderingOption("ISOLITH_W6_FILTER", device->integratedProfile()))
             defines.push_back({L"W6_FILTER",L"1"});
-        pso = pManager->getGraphicsPSO("LightingPSO",
-            { path, L"VSMain", L"vs_6_2", {} },
-            { path, L"PSMain", L"ps_6_2", defines },
-            {},
-            { DXGI_FORMAT_R16G16B16A16_FLOAT },
-            DXGI_FORMAT_UNKNOWN,
-            rhi::RenderStateDesc::NoDepth()
-        );
+        // Keep the large material projection loops out of scenes that do
+        // not bind the optional sidecar. Both variants shade visible leaves.
+        auto createLighting=[&](const char* name) {
+            return pManager->getGraphicsPSO(name,
+                {path,L"VSMain",L"vs_6_2",{}},{path,L"PSMain",L"ps_6_2",defines},
+                {},{DXGI_FORMAT_R16G16B16A16_FLOAT},DXGI_FORMAT_UNKNOWN,rhi::RenderStateDesc::NoDepth());
+        };
+#ifdef VOXEL_DX12_ONLY
+        terrainCoveragePSO=createLighting("LightingTerrainCoverage");
+#endif
+        defines.push_back({L"WITHOUT_COVERAGE",L"1"});
+        pso=createLighting("LightingPSO");
 
         effects=std::make_shared<CinematicEffects>();
         effects->initialize(globalRS,pManager);
@@ -322,7 +326,7 @@ namespace renderer {
                 }
 #endif
                 rhi::GraphicsDetail composition(cmdList.getGraphicsCommandList(),"Deferred composition");
-                cmdList.setPipelineState(pso.Get());
+                cmdList.setPipelineState(lightData.vegViews.w && terrainCoveragePSO ? terrainCoveragePSO.Get() : pso.Get());
                 ctx.bindLightingData(cmdList, lightData);
                 cmdList.pushGraphicsConstants(leaves);
 				cmdList.drawInstanced(3, 1, 0, 0);

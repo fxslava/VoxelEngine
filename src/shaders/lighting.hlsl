@@ -99,7 +99,7 @@ float4 PSMain(VSOutput input) : SV_Target {
     float4 albedoMetal=0, normalRough=0, emissiveAo=0;
     // The W6 terrain branch replaces all three material inputs, except for
     // the early normal inspection view which still requires filtered normals.
-    [branch] if(!(w6Enabled!=0 && worldPos.w>1.5) || int(cine[3].x)==3) {
+    [branch] if(!(w6Enabled!=0 && w6MaterialPixel(worldPos.w)) || int(cine[3].x)==3) {
         albedoMetal=Textures[ld_albedoTexIdx].SampleLevel(texSampler,input.uv,0);
         normalRough=Textures[ld_normalTexIdx].SampleLevel(texSampler,input.uv,0);
         emissiveAo=Textures[ld_emissiveAoTexIdx].SampleLevel(texSampler,input.uv,0);
@@ -120,11 +120,12 @@ float4 PSMain(VSOutput input) : SV_Target {
     float ao = emissiveAo.a;
 
     int diag=int(cine[3].x);
-    if(w6Enabled==2 && w6View>=23 && w6View<=36 && worldPos.w<=1.5) return float4(0,0,0,1);
+    if(w6Enabled==2 && w6View>=23 && w6View<=36 && !w6MaterialPixel(worldPos.w)) return float4(0,0,0,1);
     if(geoIsolated && worldPos.w<.5) return w6Diagnostic(float3(.07,.08,.094));
-    // A diagnostic cut has no physical material. Keep it independent of the
-    // cascaded shadow map, including the occluders removed from the camera.
-    [branch] if(worldPos.w==1.25 && diag==0 && lightingView==0) {
+    // Keep diagnostic contours for renderers without procedural geology.
+    // Geological cuts resolve at their actual world position and project
+    // the same relief gradient onto the outward-facing cap normal.
+    [branch] if(w6Enabled!=2 && worldPos.w==1.25 && diag==0 && lightingView==0) {
         float3 cut = float3(.018,.035,.055) + emissive;
         return float4(cut,meterLuma(cut));
     }
@@ -145,7 +146,7 @@ float4 PSMain(VSOutput input) : SV_Target {
     float coat=0, coatRough=.36, transmission=0, visibility=1;
     [branch] if(w6Enabled!=0) {
         if(worldPos.w<.5) return float4(w6View==0?w6Sky(input.uv):float3(.009,.013,.018),1);
-        terrain=worldPos.w>1.5;
+        terrain=w6MaterialPixel(worldPos.w);
         if(terrain) {
             bool missing;
             float level,rho;
@@ -217,7 +218,7 @@ float4 PSMain(VSOutput input) : SV_Target {
 
     if (dot(normalRough.rgb, normalRough.rgb) < 0.01) return float4(0.05, 0.05, 0.05, 1.0);
 
-    if(w6Enabled==0 && worldPos.w>1.5 && w6Grid.w>0)
+    if(w6Enabled==0 && w6MaterialPixel(worldPos.w) && w6Grid.w>0)
         N=w6SurfaceNormal(input.uv,worldPos.xyz,normalize(N),visibility);
     float3 V = normalize(cameraPos.xyz - worldPos.xyz);
     float3 L = normalize(lightDir.xyz);

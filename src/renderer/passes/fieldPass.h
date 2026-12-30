@@ -341,8 +341,7 @@ class FieldPass {
         rhi::GraphicsDetail time(list.getGraphicsCommandList(),"Field sampling");
         const auto inverse=XMMatrixInverse(nullptr,ctx.viewMatrix);
         const auto channels=U(field::channels(desc.role));
-        const auto display=view.selected==desc.id ? view.display :
-                           channels==1 ? field::Display::Gray : field::Display::RGB;
+        const auto display=view.channel(desc);
         const bool coverage=desc.role==field::Role::Color || desc.role==field::Role::Colormap;
         const dxcompute::BoxClip box(view.box);
         const bool boxCaps=box.lo.w!=0 && !view.section;

@@ -108,9 +108,10 @@ void FieldPanel::select(Id id) {
     view.selected=d.id;
     creating=confirmLoss=false;
     draft=d;
-    view.display=!d.id ? Display::Off : color(d.role) ? Display::RGB : Display::Gray;
-    brush.mask=(1u<<channels(d.role))-1;
-    brush.radius=std::clamp(brush.radius,d.pitch(),24*d.pitch());
+    if(d.id) {
+        brush.mask=(1u<<channels(d.role))-1;
+        brush.radius=std::clamp(brush.radius,d.pitch(),24*d.pitch());
+    }
     message.clear();
     placing=false;
 }
@@ -327,11 +328,9 @@ void FieldPanel::sectionControls(const Desc& d,const EditorCamera& camera) {
     if(ImGui::Button("Recenter to camera")) SectionGizmo::recenter(camera,false);
     sectionReplay().widget(SectionReplay::Recenter);
     ImGui::SetItemTooltip("Move the selected axis plane to the camera focus and retain the far side.");
-    if(d.id) {
-        ImGui::SameLine();
-        ImGui::Checkbox("Field only",&view.fieldOnly);
-        ImGui::SetItemTooltip("Inspect the raw field, including air and cavities. Disables terrain clipping.");
-    } else view.fieldOnly=false;
+    ImGui::SameLine();
+    ImGui::Checkbox("Field only",&view.fieldOnly);
+    ImGui::SetItemTooltip("Inspect a raw field slice, including air and cavities. Disables terrain clipping.");
     ImGui::BeginDisabled(view.fieldOnly);
     ImGui::AlignTextToFramePadding();
     ImGui::Text("Keep %c","XYZ"[axis]);
@@ -404,10 +403,11 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
                 ImGui::AlignTextToFramePadding();
                 const float width=std::max(20.f,ImGui::GetContentRegionAvail().x-75);
                 if(ImGui::Selectable(d.name.c_str(),d.id==view.selected,0,{width,0})) {
-                    if(d.id!=view.selected) select(d.id);
-                    inspect();
+                    if(d.id==view.selected) select(0);
+                    else { select(d.id); inspect(); }
                 }
                 if(ImGui::BeginPopupContextItem("options")) {
+                    if(ImGui::MenuItem("Deselect",nullptr,false,d.id==view.selected)) select(0);
                     if(ImGui::MenuItem("Show Details")) { if(view.selected!=d.id) select(d.id); inspect(); }
                     if(ImGui::MenuItem("Paint",nullptr,false,d.visible && !d.locked)) {
                         if(view.selected!=d.id) select(d.id);
@@ -430,13 +430,19 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
         ImGui::EndChild();
     }
     const auto d=data.get(view.selected);
-    if(d.id) {
+    if(view.visualization()==Visualization::Lit) {
+        ImGui::TextDisabled("Lit   /   Paint without an overlay");
+        ImGui::SetItemTooltip("Choose Selected Voxel Field or Composite Voxel Fields in the viewport view menu.");
+    } else {
+        if(ImGui::SmallButton("Return to Lit")) view.visualize(Visualization::Lit);
         ImGui::PushItemWidth(-80);
-        combo("Display",view.display,"Off\0Grayscale (R)\0RGB\0Red\0Green\0Blue\0Alpha\0");
+        if(d.id && view.display!=Display::Off) {
+            int channel=int(view.display)-1;
+            if(ImGui::Combo("Channel",&channel,"Grayscale (R)\0RGB\0Red\0Green\0Blue\0Alpha\0Automatic\0"))
+                view.display=Display(channel+1);
+        } else if(view.isolate) ImGui::TextDisabled("Select a visible field.");
         ImGui::SliderFloat("Opacity",&view.opacity,0,1,"%.2f",clampInput);
         ImGui::PopItemWidth();
-        ImGui::Checkbox("Field Solo",&view.isolate);
-        ImGui::SetItemTooltip("Show only the selected field. Off composites visible fields with the selected field last. Terrain clipping is unchanged.");
     }
     if(ImGui::CollapsingHeader("Mountain demonstration",rows.empty() || placing ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
         ImGui::TextWrapped("Add hand-painted rock layers under a surface hit or at the Mountain sample site.");
@@ -469,7 +475,6 @@ bool FieldPanel::activateMask(ViewportPanel& viewport,Id id,unsigned channel) {
     brush.mode=Mode::Surface;
     brush.value[channel]=1;
     activate(viewport,Op::Replace);
-    overlay().display=Display::Off; // Keep the material result visible.
     return true;
 }
 
@@ -717,9 +722,6 @@ void FieldPanel::activate(ViewportPanel& viewport,Op op) {
     brush.op=op;
     viewport.workspace.brushes(true,!viewport.isFieldMode());
     viewport.setFieldMode(true);
-    auto& view=overlay();
-    const auto d=library().get(view.selected);
-    if(d.id && view.display==Display::Off) view.display=color(d.role) ? Display::RGB : Display::Gray;
     viewport.workspace.inspect(DetailsKind::Field);
     if(viewport.workspace.showFields) viewport.workspace.revealFields=true;
 }

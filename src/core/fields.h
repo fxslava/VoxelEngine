@@ -70,7 +70,8 @@ public:
 };
 // Shared editor/render thread state. Scene replacement resets the active library.
 Library& library();
-enum class Display { Off, Gray, RGB, Red, Green, Blue, Alpha };
+enum class Display { Off, Gray, RGB, Red, Green, Blue, Alpha, Automatic };
+enum class Visualization { Lit, Selected, Composite };
 struct WorldBounds {
     Point lo{}, hi{};
     bool contains(Point p) const {
@@ -93,6 +94,22 @@ struct Overlay {
     bool keepPositive=true; // keep (world[axis] - plane) * clipSign() >= 0
     bool fieldOnly=false;   // explicitly inspect field data even in air
     IsolationBox box;
+    Visualization visualization() const {
+        return display==Display::Off ? Visualization::Lit :
+               isolate ? Visualization::Selected : Visualization::Composite;
+    }
+    void visualize(Visualization mode) {
+        if(mode==Visualization::Lit) display=Display::Off;
+        else {
+            if(display==Display::Off) display=Display::Automatic;
+            isolate=mode==Visualization::Selected;
+        }
+    }
+    Display channel(const Desc& d) const {
+        if(display==Display::Off) return display;
+        if(d.id==selected && display!=Display::Automatic) return display;
+        return channels(d.role)==1 ? Display::Gray : Display::RGB;
+    }
     bool clips() const { return section && !fieldOnly; }
     float clipSign() const { return keepPositive ? 1.f : -1.f; }
 };

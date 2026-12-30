@@ -414,7 +414,7 @@ namespace {
 bool BrushManager::aim(const EditorCamera& camera,const ViewportPanel& viewport,Point& eye,Point& direction) const {
     const auto& io=ImGui::GetIO();
     const auto& v=viewport.state();
-    if(!v.isVisible() || (!v.hovered && !adjustment.active()) || v.gizmoActive ||
+    if(!v.isVisible() || (!v.hovered && !adjustment.active()) || (v.gizmoActive && io.MouseDown[0]) ||
        io.WantTextInput || io.MouseDown[1] || io.MouseDown[2]) return false;
     const auto o=viewport.imageOrigin(),s=viewport.imageExtent();
     const auto point=adjustment.active()?anchor:io.MousePos;
@@ -826,7 +826,8 @@ struct TerrainPanel::Impl : BrushController {
         const auto& io=ImGui::GetIO();
         const auto& v=viewport.state();
         const auto o=viewport.imageOrigin(),s=viewport.imageExtent();
-        const bool over=(v.hovered || adjustment.active()) && v.isVisible() && !v.gizmoActive && !io.WantTextInput;
+        const bool over=(v.hovered || adjustment.active()) && v.isVisible() &&
+            !(v.gizmoActive && io.MouseDown[0]) && !io.WantTextInput;
         if(press) pendingPress=keys.pressId();
         if(!keys.strokeDown()) {
             if(pendingPress) {

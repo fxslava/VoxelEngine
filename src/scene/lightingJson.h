@@ -56,6 +56,14 @@ namespace core {
         field("bloomThreshold", c.bloomThreshold, 0, 32);
         field("bloomKnee", c.bloomKnee, 0, 1);
         field("anamorphic", c.anamorphic, .25, 4);
+        field("flare", c.flare, 0, 1);
+        field("flareAperture", c.flareAperture, 3, 12);
+        field("flareIntensity", c.flareIntensity, 0, 2);
+        field("flareFalloff", c.flareFalloff, .25, 4);
+        field("flareGhosts", c.flareGhosts, 0, 2);
+        field("flareDispersion", c.flareDispersion, 0, 1);
+        field("flareStreak", c.flareStreak, 0, 2);
+        field("flareLength", c.flareLength, .1, 4);
         field("compensation", c.compensation, -8, 8);
         field("minEV", c.minEV, -8, 8);
         field("maxEV", c.maxEV, -8, 8);

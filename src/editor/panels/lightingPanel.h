@@ -316,6 +316,19 @@ namespace editor::lighting {
             changed |= ImGui::SliderFloat("AO strength", &c.aoStrength, 0, 3, "%.2f", clamp);
             changed |= ImGui::SliderFloat("AO falloff", &c.aoFalloff, 0, 1, "%.2f", clamp);
         }
+        if (ImGui::CollapsingHeader("Solar lens flare")) {
+            changed |= ImGui::Checkbox("Lens flare", &c.flare);
+            ImGui::SetItemTooltip("Requires a visible solar disk and Full lighting. Depth and cutout foliage gate the HDR source.");
+            ImGui::BeginDisabled(!c.flare);
+            changed |= ImGui::SliderFloat("Flare energy", &c.flareIntensity, 0, 2, "%.2f", clamp);
+            changed |= ImGui::SliderFloat("Glare falloff", &c.flareFalloff, .25f, 4, "%.2f", clamp);
+            changed |= ImGui::SliderFloat("Lens ghosts", &c.flareGhosts, 0, 2, "%.2f", clamp);
+            changed |= ImGui::SliderInt("Aperture blades", &c.flareAperture, 3, 12, "%d", clamp);
+            changed |= ImGui::SliderFloat("Chromatic dispersion", &c.flareDispersion, 0, 1, "%.2f", clamp);
+            changed |= ImGui::SliderFloat("Anamorphic streak", &c.flareStreak, 0, 2, "%.2f", clamp);
+            changed |= ImGui::SliderFloat("Streak length", &c.flareLength, .1f, 4, "%.2f", clamp);
+            ImGui::EndDisabled();
+        }
         if (ImGui::CollapsingHeader("Bloom")) {
             changed |= ImGui::Checkbox("HDR bloom", &c.bloom);
             changed |= ImGui::SliderFloat("Bloom energy", &c.bloomStrength, 0, 1, "%.3f", clamp);

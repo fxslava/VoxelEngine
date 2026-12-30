@@ -25,7 +25,7 @@ struct SplineReplay {
         io.AddKeyEvent(ImGuiKey_Z,f==74 || f==119);
         io.AddKeyEvent(ImGuiKey_Y,f==82);
         io.AddKeyEvent(ImGuiKey_C,f==91 || f==105);
-        io.AddKeyEvent(ImGuiMod_Shift,f>=97 && f<=99);
+        io.AddKeyEvent(ImGuiMod_Shift,f==21 || (f>=97 && f<=99));
         io.AddKeyEvent(ImGuiKey_R,f==98);
         io.AddKeyEvent(ImGuiKey_Delete,f==112);
         io.AddKeyEvent(ImGuiKey_Enter,f==128);

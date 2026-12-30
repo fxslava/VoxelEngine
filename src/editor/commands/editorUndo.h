@@ -129,6 +129,7 @@ namespace editor {
 
         void beginInteraction(uint64_t key, std::unique_ptr<IEditorCommand> command);
         void endInteraction(uint64_t key);
+        void cancelInteraction(uint64_t key);
         bool isInteracting(uint64_t key) const { return pending && pendingKey == key; }
 
         uint64_t uuidOf(entt::entity entity) const;

@@ -147,6 +147,9 @@ namespace editor {
 
         bootTask.join();
         editorUI.hierarchy().modelQuery.shutdown();
+#ifdef VOXEL_DX12_ONLY
+        placer.shutdown();
+#endif
         contact.shutdown();
 #ifdef VOXEL_DX12_ONLY
         editorUI.geometryPanel.shutdown();
@@ -242,7 +245,14 @@ namespace editor {
         if (runOptions.exerciseSculpt || runOptions.exerciseShortcuts || runOptions.exerciseCamera || runOptions.exerciseSplines) ImGui::GetIO().IniFilename=nullptr;
 
 #ifdef VOXEL_DX12_ONLY
-        if (sectionReplay().enabled()) ImGui::GetIO().IniFilename=nullptr;
+        if (sectionReplay().enabled()) {
+            // The save and cold-open processes share only a private replay layout.
+            static const auto layout=[]() -> std::string {
+                const auto* file=std::getenv("ISOLITH_REPLAY_LAYOUT");
+                return file?file:"";
+            }();
+            ImGui::GetIO().IniFilename=layout.empty()?nullptr:layout.c_str();
+        }
 #endif
         mainWindow.setRenderer(&renderer);
 
@@ -324,6 +334,7 @@ namespace editor {
         };
         voxelizeService.setSamplerFactory([this](bool live) { return terrainSampler(live); }, &terrainPanel);
 
+        editorUI.viewportControls().bindBrushes(terrainPanel.controller());
         editorUI.bindWorkspace(&terrainPanel,&camera);
 #ifdef VOXEL_DX12_ONLY
         if(!runOptions.exerciseSculpt && !runOptions.exerciseShortcuts && runOptions.strokeReplay.empty())
@@ -804,7 +815,8 @@ namespace editor {
             camera.setPose(DirectX::XMFLOAT3{ runOptions.headlessEye[0]+dx,
                                               runOptions.headlessEye[1],
                                               runOptions.headlessEye[2] },
-                           yaw, runOptions.headlessPitch, runOptions.headlessPivot);
+                           terrainScript.yaw.value_or(yaw), terrainScript.pitch.value_or(runOptions.headlessPitch),
+                           runOptions.headlessPivot);
             return true;
         }
 
@@ -2082,7 +2094,21 @@ namespace editor {
                     }
                 }
 
+#ifdef VOXEL_DX12_ONLY
+                if(frameCount==28 && sectionReplay().enabled() && std::getenv("ISOLITH_PLACER_INPUT") &&
+                   std::getenv("ISOLITH_GEO_PLACER_MESH"))
+                    editorUI.hierarchy().droppedAsset="file://assets/DamagedHelmet.gltf";
+                placer.tick(scene,undoHistory,camera,editorUI.viewportControls(),editorUI.contentBrowser(),
+                    editorUI.hierarchy().droppedAsset,
+                    *renderer.getAssets(),editorUI.shortcuts(),editorUI.hierarchy().modelQuery.capture,
+                    terrainPanel.busy() || !runOptions.terrainScript.empty() || editorUI.mode()!=EditorMode::Edit);
+#endif
                 processEditorActions();
+#ifdef VOXEL_DX12_ONLY
+                if(sectionReplay().enabled() && std::getenv("ISOLITH_PLACER_INPUT") &&
+                   (frameCount==132 || frameCount==139 || frameCount==146))
+                    LOG_INFO("[Placer] frame={} history={} selection={}",frameCount,undoHistory.depth(),scene.hasSelection());
+#endif
                 if (runOptions.exerciseCamera && frameCount == 40) {
                     LOG_INFO("[CameraReplay] L mode={} F6 requested={}", gCameraLight.mode, contact.active());
                     if (!gCameraLight.mode || !contact.active())
@@ -2316,7 +2342,10 @@ namespace editor {
             const uint64_t frame = frameCount + 1;
             if (!runOptions.captureDir.empty() &&
                 (terrainScript.consumeCapture() ||
+                 (std::getenv("ISOLITH_GEO_EDIT_CAPTURES") && (frame==140 || frame==146 || frame==247 || frame==253 || frame==327 || frame==333)) ||
 #ifdef VOXEL_DX12_ONLY
+                 (sectionReplay().enabled() && std::getenv("ISOLITH_MATERIAL_DEMO") &&
+                  (frame==111 || frame==170 || frame==183 || frame==201 || frame==232 || frame==278 || frame==330 || frame==355 || frame==405)) ||
                  (sectionReplay().enabled() && (frame == 24 || frame == 60 || frame == 67 || frame == 94 || frame == 109 || frame == 116)) ||
 #endif
                  (!runOptions.strokeReplay.empty() && (frame==runOptions.sculptStart-16 || frame==runOptions.sculptStart || frame==runOptions.sculptStart+32 ||

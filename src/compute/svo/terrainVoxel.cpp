@@ -142,7 +142,7 @@ struct Brush {
         residual=float(offset-shift);
         return before+shift;
     }
-    int apply(double x,double y,double z,int before,double smooth,float* residual) const {
+    int apply(double x,double y,double z,int before,double stencil,float* residual) const {
         const auto dx=x-dab.center.x,dy=y-dab.center.y,dz=z-dab.center.z;
         const double r=dab.radius;
         const auto& p=dab.projection;
@@ -155,7 +155,8 @@ struct Brush {
             if(squared>=r*r) return before;
             const double field=(std::min)(1.,(1.-squared/(r*r))/(std::max)(1.e-6,1.-double(dab.hardness)*dab.hardness));
             const double weight=std::pow(field,std::clamp(double(dab.falloff),.01,16.));
-            const double amount=sign*127.*std::abs(dab.strength)*weight*alphaWeight(p,dx,dy,dz,r,false);
+            const double rate=dab.surfaceClay ? 2.*stencil : 127.;
+            const double amount=sign*rate*std::abs(dab.strength)*weight*alphaWeight(p,dx,dy,dz,r,false,dab.center);
             return accumulate(before,amount,*residual);
         }
         const double t=(dab.square && !p.ellipsoid ? (std::max)({std::abs(dx),std::abs(dy),std::abs(dz)}) :
@@ -168,10 +169,10 @@ struct Brush {
         if(t>1 && (!hardCsg || (t-1)*r>=2*pitch)) return before;
         double w=std::clamp(std::abs(double(dab.strength)),0.,1.);
         if(!hardCsg && t>dab.hardness) w*=std::pow((1-t)/(1-dab.hardness),std::clamp(double(dab.falloff),.01,16.));
-        w*=alphaWeight(p,dx,dy,dz,r,false);
+        w*=alphaWeight(p,dx,dy,dz,r,false,dab.center);
         double target=before;
         switch(dab.tool) {
-        case TerrainTool::Smooth: return accumulate(before,sign*(smooth-before)*w,*residual);
+        case TerrainTool::Smooth: return accumulate(before,sign*(stencil-before)*w,*residual);
         case TerrainTool::Flatten: target+=sign*(terrainHeight(dab.reference,float(y),float(pitch))-before); break;
         case TerrainTool::Inflate:
         case TerrainTool::Deflate:
@@ -409,12 +410,16 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
             lo[i]=int(std::clamp(cell(-extent),0.,double(count[i])));
             hi[i]=int(std::clamp(cell(extent),-1.,double(count[i]-1)));
         }
-        // Smooth needs an immutable six-face frontier. Spill the output of one
-        // sweep to an auto-deleted file, then install it into the private journal.
+        // Both stencils need an immutable six-face frontier. If the dab fits
+        // in one batch, every read already precedes the first installation.
         const bool smooth=dab.tool==TerrainTool::Smooth;
+        const bool surface=dab.tool==TerrainTool::ClayBuild && dab.surfaceClay;
+        const bool stencil=smooth || surface;
+        const unsigned width=(smooth || dab.tool==TerrainTool::ClayBuild) ? limit : 1;
+        const auto cells=int64_t(hi[0]-lo[0]+1)*(hi[1]-lo[1]+1)*(hi[2]-lo[2]+1);
         std::unique_ptr<FILE,decltype(&std::fclose)> spill(nullptr,std::fclose);
         size_t pending=0;
-        if(smooth) {
+        if(stencil && cells>width) {
 #ifdef _WIN32
             const auto temp=std::filesystem::temp_directory_path() /
                 ("isolith-sweep-"+std::to_string(reinterpret_cast<uintptr_t>(&tx))+"-"+std::to_string(_getpid()));
@@ -422,9 +427,8 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
 #else
             spill.reset(std::tmpfile());
 #endif
-            if(!spill) return fail("Cannot stage smooth sweep on disk");
+            if(!spill) return fail("Cannot stage brush sweep on disk");
         }
-        const unsigned width=(smooth || dab.tool==TerrainTool::ClayBuild) ? limit : 1;
         unsigned queued=0;
         auto install=[&](Work& item) {
             const auto c=item.coord;
@@ -457,9 +461,9 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
                         return fail("Choose a distinct voxel layer above the existing contributors");
                 }
             }
-            if(smooth) {
+            if(spill) {
                 if(std::fwrite(&c,sizeof(c),1,spill.get())!=1 ||
-                   std::fwrite(page.bytes.data(),2*N,1,spill.get())!=1) return fail("Cannot write smoothing scratch");
+                   std::fwrite(page.bytes.data(),2*N,1,spill.get())!=1) return fail("Cannot write brush scratch");
                 ++pending;
             } else if(!tx.put(page)) return fail("Voxel journal write failed");
             return true;
@@ -474,7 +478,7 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
             if(!resolve(samples,tx,stroke,keyOf(c),item.page,(*area)[0]))
                 return fail("Cannot read composed density or selected voxel layer");
             uint32_t neighbors=0;
-            if(smooth) for(int f=0;f<6;++f) {
+            if(stencil) for(int f=0;f<6;++f) {
                 Coord n=c;
                 const int axis=f/2;
                 n[axis]+=(f&1)?1:-1;
@@ -500,17 +504,21 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
                 const Coord local{j%32,j/1024,(j/32)%32};
                 const int before=(*area)[0][j];
                 double filtered=before;
-                if(smooth) {
+                if(stencil) {
                     int sum=2*before;
+                    double upwind[3]={};
                     constexpr int stride[]={1,1024,32};
                     for(int f=0;f<6;++f) {
                         int axis=f/2, step=(f&1)?1:-1;
                         int k=local[axis]+step;
-                        if(k>=0 && k<32) sum+=(*area)[0][j+step*stride[axis]];
-                        else if(c[axis]+step<0 || c[axis]+step>=count[axis]) sum+=before;
-                        else sum+=(*area)[f+1][j-31*step*stride[axis]];
+                        const int value=k>=0 && k<32 ? (*area)[0][j+step*stride[axis]] :
+                            (neighbors&(1u<<f)) ? (*area)[f+1][j-31*step*stride[axis]] : before;
+                        sum+=value;
+                        // Build propagates denser neighbors, cut propagates
+                        // thinner ones. A saturated plateau has zero velocity.
+                        upwind[axis]=std::max(upwind[axis],brush.sign*(value-before));
                     }
-                    filtered=sum/8.;
+                    filtered=smooth ? sum/8. : std::hypot(upwind[0],upwind[1],upwind[2]);
                 }
                 (*output)[j]=uint8_t(brush.apply(origin[0]+pitch*(32*x+local[0]),origin[1]+pitch*(32*y+local[1]),
                                                 origin[2]+pitch*(32*z+local[2]),before,filtered,residual?residual+j:nullptr));
@@ -528,14 +536,14 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
             queued=0;
         }
         auto& page=work[0].page;
-        if(pending && std::fseek(spill.get(),0,SEEK_SET)) return fail("Cannot rewind smoothing scratch");
+        if(pending && std::fseek(spill.get(),0,SEEK_SET)) return fail("Cannot rewind brush scratch");
         for(size_t i=0;i<pending;++i) {
             Coord c;
             if(progress.cancel.load() || std::fread(&c,sizeof(c),1,spill.get())!=1 ||
-                std::fread(page.bytes.data(),2*N,1,spill.get())!=1) return fail("Cannot read smoothing scratch");
+                std::fread(page.bytes.data(),2*N,1,spill.get())!=1) return fail("Cannot read brush scratch");
             page.desc.key=keyOf(c);
             page.desc.lastY=c[1];
-            if(!tx.put(page)) return fail("Cannot journal smoothed page");
+            if(!tx.put(page)) return fail("Cannot journal brush sweep");
         }
         progress.fraction=.8f*float(++done)/float(stroke.dabs.size());
     }

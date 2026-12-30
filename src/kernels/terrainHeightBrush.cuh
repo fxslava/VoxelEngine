@@ -33,7 +33,7 @@ extern "C" __global__ void terrain_height_brush(const float* input, float* outpu
         return;
     }
     float weight=p.polarity;
-    if(p.width) weight*=terrainAlpha(p,mask,wx-p.cx,0.f,wz-p.cz);
+    if(p.width) weight*=terrainAlpha(p,mask,p.worldMapping?wx:wx-p.cx,0.f,p.worldMapping?wz:wz-p.cz);
     if (t>p.hardness) weight*=powf((1.f-t)/(1.f-p.hardness),p.falloff);
     float shift=0.f, target=h;
     switch (p.tool) {

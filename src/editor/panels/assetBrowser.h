@@ -12,6 +12,8 @@ namespace editor {
     inline constexpr const char* kAssetDragDropId = "EDITOR_ASSET_URI";
 
     enum class AssetKind : uint8_t {
+        Geology,
+        Technical,
         Mesh,
         Material,
         Texture,
@@ -26,6 +28,7 @@ namespace editor {
         std::string extension;
         AssetKind kind = AssetKind::Other;
         uintmax_t sizeBytes = 0;
+        uint64_t geologyId = 0;
     };
 
     class AssetBrowser {
@@ -36,6 +39,11 @@ namespace editor {
                         std::string contentRoot);
 
         void rescan();
+        void refreshDocument();
+        void remember(const std::string& path);
+        std::string takeGeology() { std::string out; out.swap(geologyRequest); return out; }
+        void showGeology() { filter = 1; searchBuffer[0]=0; }
+        static constexpr const char* title = "Asset Manager";
 
         void draw(bool* open);
 
@@ -66,7 +74,11 @@ namespace editor {
         std::string selectedUri;
         char searchBuffer[128] = {};
 
-        float tileSize = 96.0f;
+        float tileSize = 78.0f;
+        int filter = 0;
+        uint64_t documentRevision = 0;
+        std::vector<std::string> imports;
+        std::string geologyRequest;
 
         std::string terrainPath;
         bool spawnPending = false;

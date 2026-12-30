@@ -61,6 +61,7 @@ namespace editor {
         void drawInspector(bool* open);
 
         bool exportMesh = false;
+        std::string droppedAsset;
         ModelQuery modelQuery;
         SplineEditor splines;
         void selectAt(float ndcX,float ndcY,bool toggle,bool cycle);

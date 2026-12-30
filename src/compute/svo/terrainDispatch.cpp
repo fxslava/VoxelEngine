@@ -21,7 +21,7 @@ namespace compute::svo {
 namespace {
 constexpr unsigned brick=32768, outputCapacity=brick*(1+sizeof(float));
 // A one-cell stencil reads six faces, not six complete neighbors. Keep
-// Clay's byte and residual layout and append XZY-ordered faces for Smooth.
+// Clay's byte and residual layout and append faces for both surface sweeps.
 constexpr unsigned face=32*32, inputCapacity=outputCapacity+6*face;
 static_assert(inputCapacity<=7*brick);
 using Parameters=TerrainBrushParams;
@@ -346,7 +346,8 @@ struct Worker {
         for(unsigned i=0;i<count;++i) {
             const auto& c=cmds[i];
             if(!c.input || !c.output || c.height!=cmd.height || c.pitch!=cmd.pitch ||
-               c.dab.tool!=cmd.dab.tool || c.dab.projection.alpha!=cmd.dab.projection.alpha) return false;
+               c.dab.tool!=cmd.dab.tool || c.dab.surfaceClay!=cmd.dab.surfaceClay ||
+               c.dab.projection.alpha!=cmd.dab.projection.alpha) return false;
         }
         const auto& d=cmd.dab;
         const auto& o=cmd.origin;
@@ -361,7 +362,9 @@ struct Worker {
         p.hardness=d.hardness; p.falloff=d.falloff;
         p.reference=d.reference; p.frequency=d.frequency;
         p.polarity=(d.invert!=(d.strength<0))?-1.f:1.f;
-        p.tool=uint32_t(d.tool); p.square=d.square && !ellipsoid;
+        // Opcode 13 is private to the kernels. The persisted tool remains ClayBuild.
+        const bool surface=clay && d.surfaceClay;
+        p.tool=surface ? 13u : uint32_t(d.tool); p.square=d.square && !ellipsoid;
         p.neighbors=cmd.neighbors; p.bottom=cmd.bottom;
         p.invRadiusSq=1.f/(d.radius*d.radius);
         if(ellipsoid || a.alpha) {
@@ -374,10 +377,18 @@ struct Worker {
             if(!p.width || !p.height || p.width>2048 || p.height>2048 ||
                p.width*p.height!=a.alpha->pixels.size() || !(a.scale>0)) return false;
             float angle=a.rotation*(3.141592653589793f/180.f);
-            float uv=.5f/(a.scale*d.radius);
+            if(!a.mapping.valid() || !std::isfinite(a.rotation)) return false;
+            float uv=.5f/(a.scale*(a.mapping.world?1.f:d.radius));
             p.cosScale=uv*std::cos(angle); p.sinScale=uv*std::sin(angle);
-            p.tx=a.tangent.x; p.ty=a.tangent.y; p.tz=a.tangent.z;
-            p.bx=a.bitangent.x; p.by=a.bitangent.y; p.bz=a.bitangent.z;
+            TerrainPoint u,v;
+            a.axes(u,v);
+            p.tx=u.x; p.ty=u.y; p.tz=u.z;
+            p.bx=v.x; p.by=v.y; p.bz=v.z;
+            if(a.mapping.world) {
+                p.worldMapping=1;
+                p.offsetU=a.mapping.offset[0];
+                p.offsetV=a.mapping.offset[1];
+            }
             p.gain=a.inverted ? -a.intensity : a.intensity;
             p.bias=a.inverted ? a.intensity : 0.f;
         }
@@ -385,7 +396,7 @@ struct Worker {
         failed=true;
         const bool smooth=d.tool==TerrainTool::Smooth;
         const unsigned bytesOut=cmd.height?1024*4:((clay || smooth)?outputCapacity:brick);
-        const unsigned bytesIn=cmd.height?1152*4:(smooth?inputCapacity:bytesOut);
+        const unsigned bytesIn=cmd.height?1152*4:((smooth || surface)?inputCapacity:bytesOut);
 #ifdef VOXEL_DX12_ONLY
         if(!run(cmds,count,p,bytesIn,bytesOut)) return false;
 #else

@@ -1,0 +1,227 @@
+#pragma once
+#include "scene/uuid.h"
+#include "material/stockMinerals.h"
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <vector>
+
+// The material stack belongs to the terrain document, independent of the
+// rendering variant. Scalar values multiply the accepted preset constants.
+namespace isolith::materials {
+using Id=uint64_t;
+struct Parameters {
+    float clusters=1, jitter=1, rockScale=1, angularity=1;
+    float fractures=1, stratification=1, scree=1, sediment=1;
+    float gravelScale=1, gravelShape=1, roundness=1, sand=1, fineDetail=1;
+    float noiseScale=1, persistence=1, height=1, normals=1, ao=1, aoRadius=1;
+};
+
+struct Property {
+    const char* key;
+    float Parameters::*member;
+    float minimum=0;
+};
+inline constexpr Property properties[]={
+    {"clusters",&Parameters::clusters}, {"jitter",&Parameters::jitter},
+    {"rockScale",&Parameters::rockScale,.25f}, {"angularity",&Parameters::angularity},
+    {"fractures",&Parameters::fractures}, {"stratification",&Parameters::stratification},
+    {"scree",&Parameters::scree}, {"sediment",&Parameters::sediment},
+    {"gravelScale",&Parameters::gravelScale,.25f}, {"gravelShape",&Parameters::gravelShape},
+    {"roundness",&Parameters::roundness}, {"sand",&Parameters::sand},
+    {"fineDetail",&Parameters::fineDetail}, {"noiseScale",&Parameters::noiseScale,.25f},
+    {"persistence",&Parameters::persistence}, {"height",&Parameters::height},
+    {"normals",&Parameters::normals}, {"ao",&Parameters::ao}, {"aoRadius",&Parameters::aoRadius}
+};
+inline bool operator==(const Parameters& a,const Parameters& b) {
+    for(auto p:properties) if(a.*p.member!=b.*p.member) return false;
+    return true;
+}
+inline bool operator!=(const Parameters& a,const Parameters& b) { return !(a==b); }
+
+// Four independent mineral lists, in linear RGB. They are edited and saved
+// as weights, never as indices into another document's color table.
+inline constexpr unsigned maxMinerals=16, maxLayers=8;
+struct Mineral {
+    std::array<float,3> rgb{};
+    float probability=1;
+    bool operator==(const Mineral& b) const {return rgb==b.rgb && probability==b.probability;}
+};
+using Component=std::vector<Mineral>;
+inline Component stockComponent(unsigned mode,unsigned component,float multiplier=1) {
+    if(mode>=6 || component>=4 || !(multiplier>=0 && multiplier<=2))
+        throw std::invalid_argument("Invalid legacy palette");
+    Component list;
+    for(const auto& item:stock::modes[mode][component])
+        if(item.probability) list.push_back({stock::colors[item.index],item.probability});
+    if(multiplier!=1) {
+        const float total=1+(multiplier-1)*list.front().probability;
+        list.front().probability*=multiplier;
+        for(auto& entry:list) entry.probability/=total;
+    }
+    return list;
+}
+struct Asset {
+    Id id=0;
+    std::string name;
+    unsigned preset=0;
+    Parameters params;
+    std::array<Component,4> palette;
+    unsigned octaves=20;
+    auto values() const { return std::tie(id,name,preset,params,palette,octaves); }
+};
+struct Assignment {
+    Id id=0;
+    std::string name;
+    Id asset=0,field=0;
+    unsigned channel=0;
+    float weight=1;
+    bool enabled=true,invert=false;
+    std::string uri;  // Placeable asset on distribution layers only.
+    auto values() const { return std::tie(id,name,asset,field,channel,weight,enabled,invert,uri); }
+};
+struct Stack {
+    std::vector<Asset> assets;
+    std::vector<Assignment> layers;
+    Id fallback=0;
+    std::vector<Assignment> distributions;
+    auto values() const { return std::tie(assets,layers,fallback,distributions); }
+};
+inline bool operator==(const Asset& a,const Asset& b) {return a.values()==b.values();}
+inline bool operator!=(const Asset& a,const Asset& b) {return !(a==b);}
+inline bool operator==(const Assignment& a,const Assignment& b) {return a.values()==b.values();}
+inline bool operator!=(const Assignment& a,const Assignment& b) {return !(a==b);}
+inline bool operator==(const Stack& a,const Stack& b) {return a.values()==b.values();}
+inline bool operator!=(const Stack& a,const Stack& b) {return !(a==b);}
+
+inline Id newId() { return core::makeUUID(); }
+inline Asset preset(unsigned index) {
+    constexpr const char* names[]={"Bedrock","Sandstone","Talus","Sand","Rounded gravel","Reddish Granite"};
+    if(index>=6) throw std::invalid_argument("Unknown geological preset");
+    Asset asset;
+    asset.id=index+1;
+    asset.name=names[index];
+    asset.preset=index;
+    for(unsigned i=0;i<4;i++) asset.palette[i]=stockComponent(index,i);
+    return asset;
+}
+inline const Asset* find(const Stack& stack,Id id) {
+    for(const auto& a:stack.assets) if(a.id==id) return &a;
+    return nullptr;
+}
+inline bool valid(const Asset& a) {
+    if(!a.id || a.name.empty() || a.name.size()>512 || a.preset>=6) return false;
+    for(auto p:properties) {
+        const float value=a.params.*p.member;
+        if(!(value>=p.minimum && value<=2)) return false;
+    }
+    if(!a.octaves || a.octaves>20) return false;
+    for(const auto& list:a.palette) {
+        if(list.empty() || list.size()>maxMinerals) return false;
+        bool present=false;
+        for(const auto& item:list) {
+            for(float c:item.rgb) if(!(c>=0 && c<=1)) return false;
+            if(!(item.probability>=0 && item.probability<=1)) return false;
+            present|=item.probability>0;
+        }
+        if(!present) return false;
+    }
+    return true;
+}
+inline bool valid(const Stack& stack) {
+    if(stack.layers.size()>1024 || stack.assets.size()>4096) return false;
+    std::set<Id> assets,rows;
+    for(const auto& a:stack.assets)
+        if(!valid(a) || !assets.insert(a.id).second) return false;
+    if(!assets.count(stack.fallback)) return false;
+    auto validRow=[&](const Assignment& row) {
+        return row.id && rows.insert(row.id).second && !row.name.empty() && row.name.size()<=512 &&
+            row.channel<4 && row.weight>=0 && row.weight<=16;
+    };
+    for(const auto& row:stack.layers)
+        if(!validRow(row) || !assets.count(row.asset) || !row.uri.empty()) return false;
+    if(stack.distributions.size()>1024) return false;
+    for(const auto& row:stack.distributions)
+        if(!validRow(row) || row.asset || row.uri.size()>4096 || row.uri.find('\0')!=std::string::npos) return false;
+    return true;
+}
+
+// Compile sparse inclusive CDFs once, outside the per-voxel hot path.
+// Keep local ordering (and separate equal-color intervals) to avoid changing
+// mineral identities at existing sites when a neighboring weight is edited.
+template<class Emit>
+inline void forMinerals(const Component& list,Emit emit) {
+    double total=0;
+    for(const auto& item:list) total+=item.probability;
+    double sum=0;
+    for(const auto& item:list) if(item.probability>0) {
+        sum+=item.probability;
+        emit(item.rgb,float(sum/total));
+    }
+}
+struct PreviewPalette {
+    std::array<unsigned,4> count{};
+    std::array<std::array<float,4>,4*maxMinerals> colors{};
+};
+inline PreviewPalette previewPalette(const Asset& asset) {
+    PreviewPalette result;
+    for(unsigned i=0;i<4;i++) {
+        forMinerals(asset.palette[i],[&](const auto& rgb,float cdf) {
+            if(result.count[i]<maxMinerals)
+                result.colors[i*maxMinerals+result.count[i]++]={rgb[0],rgb[1],rgb[2],cdf};
+        });
+    }
+    return result;
+}
+
+// Legacy tag bindings map directly to the four accepted mask lanes. No
+// new fields are created for the residual bedrock or an absent lane.
+inline Stack migrate(const std::array<Id,4>& bound={},bool granite=true) {
+    Stack result;
+    for(unsigned i=0;i<6;i++) result.assets.push_back(preset(i));
+    result.fallback=result.assets.front().id;
+    for(unsigned i=0;i<4;i++) {
+        if(!bound[i]) continue;
+        const auto& a=result.assets[i==0 && granite?5:i+1];
+        result.layers.push_back({i+1,a.name,a.id,bound[i]});
+    }
+    return result;
+}
+
+// Only the editor/render thread publishes. File workers parse candidates
+// off-thread, with no access to the active document or its history.
+namespace detail {
+struct State {
+    Stack stack=migrate();
+    uint64_t revision=1,document=1;
+};
+inline State& state() {static State state; return state;}
+}
+inline const Stack& current() {return detail::state().stack;}
+inline uint64_t revision() {return detail::state().revision;}
+inline uint64_t document() {return detail::state().document;}
+inline void publish(Stack stack) {
+    if(!valid(stack)) throw std::invalid_argument("Invalid procedural material or assignment");
+    auto& state=detail::state();
+    state.stack=std::move(stack);
+    ++state.revision;
+}
+inline void replaceDocument(Stack stack) {
+    publish(std::move(stack));
+    ++detail::state().document;
+}
+
+inline void saveAsset(const std::filesystem::path&,const Asset&);
+inline Asset loadAsset(const std::filesystem::path&);
+}
+
+
+// Headless source-packing checks use only the model and have no JSON include path.
+#if __has_include(<nlohmann/json.hpp>)
+#include "material/proceduralAssetIO.h"
+#endif

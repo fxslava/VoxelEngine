@@ -1,5 +1,6 @@
 #ifdef VOXEL_DX12_ONLY
 #include "editor/input/sectionReplay.h"
+#include "editor/input/fieldReplay.h"
 #include "editor/editorRenderer.h"
 #include "editor/panels/viewportPanel.h"
 #include "editor/editorCamera.h"
@@ -23,6 +24,18 @@ void SectionReplay::start() {
     trace.open(path);
     if(!trace) throw std::runtime_error("Cannot open section replay trace");
     trace.precision(9);
+    reloadRoute=std::getenv("ISOLITH_MATERIAL_RELOAD")!=nullptr;
+    materialRoute=std::getenv("ISOLITH_MATERIAL_DEMO")!=nullptr;
+    brushRoute=std::getenv("ISOLITH_BRUSH_INPUT")!=nullptr;
+    placerRoute=std::getenv("ISOLITH_PLACER_INPUT")!=nullptr;
+    if(placerRoute || brushRoute || materialRoute) {
+        trace<<"frame,sculpt,paint,hover,field,stroke,revision,operation,radius,strength,hardness,adjusting,phase,mode,operationId,section,box,view,x,y,z,yaw,focused\n";
+        return;
+    }
+    if(workspaceRoute && fieldReplay().enabled) {
+        trace<<"frame,field,visualization,mode,paint,section,box,stroke,revision\n";
+        return;
+    }
     if(workspaceRoute) {
         trace<<"frame,sculpt,paint,sculptPanel,paintPanel,sculptTab,paintTab,focus,section,field,details,stroke,revision,sdock,pdock\n";
         return;
@@ -41,14 +54,92 @@ void SectionReplay::widget(Widget id) {
     targets[id]={(a.x+b.x)*.5f,(a.y+b.y)*.5f};
 }
 
+void SectionReplay::enqueueBrush(ImGuiIO& io) {
+    if(placerRoute) {
+        io.AddKeyEvent(ImGuiKey_Escape,brushFrame==129);
+        io.AddKeyEvent(ImGuiMod_Ctrl,brushFrame==136 || brushFrame==143);
+        io.AddKeyEvent(ImGuiKey_Z,brushFrame==136);
+        io.AddKeyEvent(ImGuiKey_Y,brushFrame==143);
+        io.AddKeyEvent(ImGuiKey_W,brushFrame==151);
+        return;
+    }
+    if(!brushRoute) return;
+    const int f=brushFrame;
+    io.AddKeyEvent(ImGuiMod_Shift,(f>=46 && f<=50) || f==78 || f==86 || f==152 || (f>=103 && f<108));
+    io.AddKeyEvent(ImGuiMod_Ctrl,(f>=56 && f<=60) || f==82 || f==134 || f==140 || f==146 || f==152);
+    io.AddKeyEvent(ImGuiKey_F,f==37 || f==47 || f==57 || f==67);
+    io.AddKeyEvent(ImGuiKey_Enter,f==43 || f==53 || f==63);
+    io.AddKeyEvent(ImGuiKey_Escape,f==72 || f==96 || f==184);
+    io.AddKeyEvent(ImGuiKey_RightBracket,f==75);
+    io.AddKeyEvent(ImGuiKey_LeftBracket,f==78);
+    if(f==82 || f==86) io.AddMouseWheelEvent(0,1);
+    io.AddKeyEvent(ImGuiKey_3,f==89);
+    io.AddKeyEvent(ImGuiKey_Z,f==134 || f==146 || f==152);
+    io.AddKeyEvent(ImGuiKey_Y,f==140);
+    io.AddKeyEvent(ImGuiKey_W,f==94 || f==158 || (f>=189 && f<=192));
+    io.AddKeyEvent(ImGuiKey_E,f==163 || (f>=194 && f<=196));
+    io.AddKeyEvent(ImGuiKey_Q,f==198);
+    io.AddKeyEvent(ImGuiKey_R,f==168);
+    io.AddKeyEvent(ImGuiKey_S,f==173 || f==196);
+    io.AddKeyEvent(ImGuiKey_B,f==178 || f==187 || f==252);
+}
+
 void SectionReplay::input(uint64_t n,EditorRenderer& renderer,ViewportPanel& viewport) {
+    if(reloadRoute) {
+        renderer.replayMouse({1,1},false,false,false,false);
+        return;
+    }
     if(n==1) viewport.showFields=true;
     const int f=int(n);
-    if(!boxRoute && f==106) viewport.workspace.revealInspection=true;
+    if(!boxRoute && !brushRoute && !materialRoute && !placerRoute && f==106) viewport.workspace.revealInspection=true;
     const auto o=viewport.imageOrigin(), s=viewport.imageExtent();
     ImVec2 pos{o.x+s.x*.5f,o.y+s.y*.5f};
     bool left=false,right=false;
-    if(workspaceRoute) {
+    if(placerRoute) {
+        brushFrame=f;
+        if(f<26) { pos=targets[Placer]; left=f==21; }
+        else if(f<57) { pos.x-=s.x*.15f; left=f==49; }
+        else if(f<65) { pos=targets[PlaceRotate]; left=f==61; }
+        else {
+            pos.x+=s.x*.05f+std::clamp(f-82,0,20)*4.f;
+            left=f==79 || f==104 || f==118;
+        }
+        renderer.replayMouse(pos,left);
+        return;
+    }
+    if(materialRoute) {
+        left=f>=150 && f<=181;
+        pos.x+=std::clamp(f-166,-16,16)*5.f;
+    } else if(brushRoute) {
+        brushFrame=f;
+        if(f<33) { pos=targets[Paint]; left=f==28; }
+        if(f>=37 && f<74 && (f-37)%10>=3)
+            pos.x+=(f<47 || f>=67)?60.f:-60.f;
+        left=left || (f>=93 && f<=98) || (f>=103 && f<108) || (f>=113 && f<=122);
+        if(f>=113) pos.x+=float(std::clamp(f-116,-3,6))*9.f;
+        right=f>=189 && f<=198;
+        if(right) pos.x+=float(f-189)*3;
+        if(f==202) viewport.setRenderMode(renderer::ViewportRenderMode::Normals);
+        if(f>=204 && f<249) {
+            constexpr Widget order[]={Toggle,Selection,Move,Rotate,Scale,Brushes,Selection,Sculpt,Move};
+            pos=targets[order[(f-204)/5]];
+            left=(f-204)%5==2;
+        }
+        if(f==257) viewport.setRenderMode(renderer::ViewportRenderMode::Lit);
+    } else if(workspaceRoute && fieldReplay().enabled) {
+        if(f<10) viewport.workspace.showFields=viewport.workspace.revealFields=true;
+        const auto& ui=fieldReplay().targets;
+        if(f<31) pos=ui[FieldReplay::Row];
+        else if(f<39 || (f>=48 && f<55) || (f>=75 && f<81)) pos=ui[FieldReplay::View];
+        else if(f<48) pos=ui[FieldReplay::Selected];
+        else if(f<66) pos=ui[FieldReplay::Composite];
+        else if(f<75 || (f>=89 && f<95)) pos=targets[Toggle];
+        else if(f<89) pos=ui[FieldReplay::Lit];
+        else if(f<104) pos=targets[Paint];
+        else pos.x+=float(std::clamp(f-116,-6,9))*8.f;
+        left=f==17 || f==26 || f==34 || f==41 || f==50 || f==58 ||
+             f==70 || f==77 || f==84 || f==91 || f==98 || (f>=111 && f<125);
+    } else if(workspaceRoute) {
         if(f==48) viewport.workspace.showPaint=false;
         if(f==73) viewport.workspace.showSculpt=false;
         Widget target=f<26 ? Sculpt : f<48 ? Sculpt : f<73 ? Paint : f<91 ? Sculpt : Toggle;
@@ -115,6 +206,23 @@ void SectionReplay::sample(uint64_t n,const ViewportPanel& viewport,const Editor
     const auto anchor=viewport.sectionGizmo.anchor();
     const auto eye=camera.getPosition();
     const auto stats=library().stats(view.selected);
+    if(placerRoute || brushRoute || materialRoute) {
+        const auto& c=viewport.brushOwner();
+        const auto& b=c.paint.brush;
+        trace<<n<<','<<(viewport.isSculptMode() && !viewport.isFieldMode())<<','<<viewport.isFieldMode()
+             <<','<<state.hovered<<','<<view.selected<<','<<painter().active()<<','<<stats.revision
+             <<','<<int(b.op)<<','<<b.radius<<','<<b.strength<<','<<1-b.falloff
+             <<','<<c.adjustment.active()<<','<<int(c.lifecycle())<<','<<int(c.mode())<<','<<c.operation()
+             <<','<<view.section<<','<<view.box.enabled<<','<<int(viewport.renderMode())<<','
+             <<eye.x<<','<<eye.y<<','<<eye.z<<','<<camera.getYaw()<<','<<state.focused<<'\n';
+        return;
+    }
+    if(workspaceRoute && fieldReplay().enabled) {
+        trace<<n<<','<<view.selected<<','<<int(view.visualization())<<','<<int(viewport.brushOwner().mode())
+             <<','<<viewport.isFieldMode()<<','<<view.section<<','<<view.box.enabled
+             <<','<<painter().active()<<','<<stats.revision<<'\n';
+        return;
+    }
     if(workspaceRoute) {
         auto* sculpt=ImGui::FindWindowByName("Sculpt Brushes");
         auto* paint=ImGui::FindWindowByName("Paint Brushes");

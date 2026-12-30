@@ -448,6 +448,13 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     core::Logger::init();
 
     const editor::EditorRunOptions options = parseCommandLine();
+    if (options.debugLayer || std::getenv("ISOLITH_DRED")) {
+        Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedDataSettings> report;
+        if(SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&report)))) {
+            report->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            report->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        }
+    }
     if (options.debugLayer) {
         Microsoft::WRL::ComPtr<ID3D12Debug> debug;
         if (FAILED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) {
@@ -515,6 +522,23 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
                               name(p->pCommandListDebugNameA,p->pCommandListDebugNameW),
                               static_cast<const void*>(p->pCommandList),
                               n,p->BreadcrumbCount,p->pCommandHistory ? int(p->pCommandHistory[n]) : -1);
+                }
+            }
+            Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedData1> extended;
+            D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 events{};
+            if(SUCCEEDED(dred.As(&extended)) && SUCCEEDED(extended->GetAutoBreadcrumbsOutput1(&events))) {
+                for(auto* node=events.pHeadAutoBreadcrumbNode; node; node=node->pNext) {
+                    if(!node->pLastBreadcrumbValue || !node->pBreadcrumbContexts) continue;
+                    const UINT done=*node->pLastBreadcrumbValue;
+                    if(done>=node->BreadcrumbCount) continue;
+                    const D3D12_DRED_BREADCRUMB_CONTEXT* last=nullptr;
+                    for(UINT i=0;i<node->BreadcrumbContextsCount;++i) {
+                        auto& entry=node->pBreadcrumbContexts[i];
+                        if(entry.pContextString && entry.BreadcrumbIndex<=done &&
+                            (!last || entry.BreadcrumbIndex>=last->BreadcrumbIndex)) last=&entry;
+                    }
+                    if(last) LOG_ERROR("DRED list={} marker[{}]={}",static_cast<const void*>(node->pCommandList),
+                                       last->BreadcrumbIndex,narrow(last->pContextString));
                 }
             }
             D3D12_DRED_PAGE_FAULT_OUTPUT fault{};

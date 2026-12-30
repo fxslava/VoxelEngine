@@ -199,7 +199,23 @@ bool EditorShortcuts::loadProfile(const fs::path& path) {
             throw std::runtime_error("Unsupported keymap version.");
         if (!doc.contains("bindings") || !doc.at("bindings").is_object())
             throw std::runtime_error("Expected a bindings object.");
-        const auto& bindings = doc.at("bindings");
+        auto bindings = doc.at("bindings");
+        // Version 1 saved even untouched defaults. Migrate only those exact
+        // rows so unbound and customized commands survive the scope change.
+        if (!bindings.contains("Mode.Selection")) {
+            auto migrate=[&](const char* id,ImGuiKey key) {
+                if(bindings.contains(id) && bindings.at(id)==Json::array({label(key)}))
+                    bindings.erase(id);
+            };
+            migrate("Editor.ClearSelection",ImGuiKey_Escape);
+            migrate("Spline.Surface",ImGuiKey_S);
+            migrate("Picker.Forward",ImGuiKey_W);
+            migrate("Picker.Back",ImGuiKey_S);
+            migrate("Picker.Left",ImGuiKey_A);
+            migrate("Picker.Right",ImGuiKey_D);
+            migrate("Picker.Up",ImGuiKey_E);
+            migrate("Picker.Down",ImGuiKey_Q);
+        }
         std::vector<std::vector<ImGuiKeyChord>> next(commands.size());
         size_t known = 0, skipped = 0;
 

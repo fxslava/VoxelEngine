@@ -272,6 +272,22 @@ namespace {
         for (int h = 1; h != 8; ++h)
             expect(1, (h&1)?32:0, (h&4)?32:0, (h&2)?32:0, 190+h);
         std::puts("DX12 hybrid density: 14/14 samples passed (CSG, RAW, both LODs, all seven halo regions)");
+        {
+            VoxelDataProvider data;
+            entt::registry scene;
+            if (!core::SceneSerializer::loadFromFile(scene,fixture.scene.string()) ||
+                !Density::loadLayers(scene,fixture.directory/"hybrid.layers") ||
+                !data.open(fixture.directory/"contact") || !data.bindGrid({2,2,2,0,0,0,1}))
+                throw std::runtime_error("Contact journal");
+            auto halo=captureHaloSampler(makeSamplerQueue(),device,scene,&data);
+            std::array<uint8_t,volume> page;
+            for (unsigned lod=0;lod<2;++lod) {
+                if (!halo || !halo({lod,0,0,0},page)) throw std::runtime_error("Contact sample failed");
+                for (unsigned i=0;i<volume;++i)
+                    if (page[i]!=samples[(1-lod)*volume+i])
+                        throw std::runtime_error("Frozen contact page disagrees with DX12 density");
+            }
+        }
 
         {
             entt::registry blank;
@@ -535,6 +551,15 @@ namespace {
         core::SceneSerializer::setVoxelSettings(scene, settings);
         Density live;
         live.initialize(device, scene);
+        const auto mesh = scene.create();
+        scene.emplace<core::UUIDComponent>(mesh, core::UUIDComponent{100});
+        scene.emplace<core::MeshAssetComponent>(mesh).meshUri = "file://assets/DamagedHelmet.gltf";
+        scene.emplace<core::transform>(mesh).position = {2,3,4};
+        if (!Density::unsupportedReason(scene).empty() || !live.refresh(scene).isEmpty())
+            throw std::runtime_error("Mesh placement invalidated or rejected terrain");
+        scene.get<core::transform>(mesh).position.y += 1;
+        if (!live.refresh(scene).isEmpty()) throw std::runtime_error("Mesh transform dirtied terrain");
+        std::puts("DX12 mesh coexistence passed");
         for (auto budget : {768u, 1024u, 768u, 1024u}) {
             settings.meshCacheBudgetMB = budget;
             core::SceneSerializer::setVoxelSettings(scene, settings);

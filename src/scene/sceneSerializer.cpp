@@ -127,6 +127,7 @@ namespace core {
                     { "albedoUri",    material->inlineMaterial.albedoUri },
                     { "normalUri",    material->inlineMaterial.normalUri },
                     { "roughnessUri", material->inlineMaterial.roughnessUri },
+                    { "emissiveUri", material->inlineMaterial.emissiveUri },
                     { "baseColor",    writeFloat4(material->inlineMaterial.baseColor) },
                     { "emissive",     writeFloat3(material->inlineMaterial.emissive) },
                     { "roughness",    material->inlineMaterial.roughness },
@@ -851,6 +852,7 @@ namespace core {
                 material.inlineMaterial.albedoUri    = readString(*it, "albedoUri");
                 material.inlineMaterial.normalUri    = readString(*it, "normalUri");
                 material.inlineMaterial.roughnessUri = readString(*it, "roughnessUri");
+                material.inlineMaterial.emissiveUri = readString(*it, "emissiveUri");
                 material.inlineMaterial.baseColor    = readFloat4(*it, "baseColor", material.inlineMaterial.baseColor);
                 material.inlineMaterial.emissive     = readFloat3(*it, "emissive",  material.inlineMaterial.emissive);
                 material.inlineMaterial.roughness    = readFloat(*it, "roughness",  material.inlineMaterial.roughness);

@@ -22,7 +22,7 @@ public:
         finish={};
     }
 
-    void begin(EditorScene& scene, const EditorCamera& camera, float x, float y, Action apply) {
+    void begin(EditorScene& scene, const EditorCamera& camera, float x, float y, Action apply, bool withNormal=false) {
         if(busy() || scene.fileBusy()) return;
         modeling::Ray ray;
         if(!ray.aim(camera,x,y,fallbackMetres)) return;
@@ -39,18 +39,18 @@ public:
                 return;
             }
             const auto serial=scene.editVersion(),revision=edits->contentGeneration();
-            finish=[&scene,edits,serial,revision,apply=std::move(apply)](const auto& result) {
+            finish=[&scene,edits,serial,revision,withNormal,apply=std::move(apply)](const auto& result) {
                 if(result.inspection!=InspectionPick::capture() || scene.fileBusy() || serial!=scene.editVersion() || editsOf(scene.registry())!=edits ||
                    revision!=edits->contentGeneration()) return;
                 if(result.result==compute::svo::TerrainRay::Pending) {
                     scene.setDiagnostic("Surface sampling did not complete. Try again when the scene is ready.");
                     return;
                 }
-                scene.refreshCsgTree();
+                if(!withNormal) scene.refreshCsgTree();
                 apply(result);
             };
-            task=std::async(std::launch::async,[ray,grid,sample=std::move(sampler)]() mutable {
-                ray.cast(grid,sample);
+            task=std::async(std::launch::async,[ray,grid,withNormal,sample=std::move(sampler)]() mutable {
+                ray.cast(grid,sample,withNormal);
                 return ray;
             });
         } catch(const std::exception& e) { finish={}; scene.setDiagnostic(e.what()); }

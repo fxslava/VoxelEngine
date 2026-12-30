@@ -1,0 +1,275 @@
+#pragma once
+#include "material/compiledMinerals.h"
+#include "material/contract.h"
+#include "core/geologyFields.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <set>
+#include <stdexcept>
+
+namespace wave6 {
+// Tail of the immutable geology upload. The original four masks share a
+// single trilinear lookup. Additional masks retain their own grids and filters.
+// All offsets inside this tail are relative word offsets, not descriptors.
+class StackUpload {
+    using Id=core::fields::Id;
+    using Point=core::fields::Point;
+    using Key=core::fields::Key;
+    using Assignment=isolith::materials::Assignment;
+    using Asset=isolith::materials::Asset;
+    using Stack=isolith::materials::Stack;
+    using Lanes=std::array<Id,4>;
+    using Row=std::array<U,32>;
+    static U bits(float f) { U u; std::memcpy(&u,&f,4); return u; }
+    static Row encode(const Asset& a,isolith::materials::CompiledMinerals& palette) {
+        const auto& p=a.params;
+        const float values[]={p.clusters,p.jitter,p.rockScale,p.angularity,
+            p.fractures,p.stratification,p.scree,p.sediment,
+            p.gravelScale,p.gravelShape,p.roundness,p.sand,
+            p.fineDetail,p.noiseScale,p.persistence,p.height,
+            p.normals,p.ao,p.aoRadius};
+        Row row{};
+        std::memcpy(row.data(),values,sizeof values);
+        row[19]=a.preset;
+        const auto& spans=palette.add(a);
+        std::copy(spans.begin(),spans.end(),row.begin()+20);
+        row[24]=a.octaves;
+        return row;
+    }
+    static bool equal(const Asset* a,const Asset* b) {
+        return a && b && a->preset==b->preset && a->params==b->params &&
+            a->octaves==b->octaves && a->palette==b->palette;
+    }
+    static bool standard(const Stack& stack,const Lanes& lanes,bool granite) {
+        using namespace isolith::materials;
+        // A standalone renderer may still consume legacy fields directly,
+        // before any editor document has been published.
+        if(!stack.fallback || revision()==1) return true;
+        auto matches=[&](Id id,unsigned mode) {
+            const auto stock=preset(mode);
+            return equal(find(stack,id),&stock);
+        };
+        if(!matches(stack.fallback,0)) return false;
+        size_t n=0;
+        for(unsigned i=0;i<4;++i) {
+            if(!lanes[i]) continue;
+            if(n>=stack.layers.size()) return false;
+            const auto& a=stack.layers[n++];
+            if(!a.enabled || a.field!=lanes[i] || a.channel || a.invert ||
+               a.weight!=1 || !matches(a.asset,i?i+1:(granite?5:1))) return false;
+        }
+        return n==stack.layers.size();
+    }
+
+    struct Page {
+        uint64_t revision=0;
+        std::array<U,64> data{};
+    };
+    struct Mask {
+        core::fields::Desc desc;
+        std::map<Key,Page> pages;
+        U location=0;
+        // Only changed pages require an authoritative read. Removed pages
+        // vanish from the next sparse directory, including after undo.
+        void refresh() {
+            auto& db=core::fields::library();
+            const auto entries=db.directory(desc.id);
+            std::set<Key> seen;
+            for(const auto& item:entries) {
+                seen.insert(item.key);
+                auto& page=pages[item.key];
+                if(page.revision && page.revision==item.revision) continue;
+                core::fields::Page cells;
+                if(!db.read(desc.id,item.key,cells)) throw std::runtime_error("Cannot read material mask");
+                for(unsigned j=0;j<64;j++) {
+                    U packed=0;
+                    for(unsigned c=0;c<4;c++)
+                        packed|=U(std::clamp(cells[j][c],0.f,1.f)*255.f+.5f)<<(8*c);
+                    page.data[j]=packed;
+                }
+                page.revision=item.revision;
+            }
+            for(auto it=pages.begin();it!=pages.end();)
+                if(!seen.count(it->first)) it=pages.erase(it); else ++it;
+        }
+        void append(std::vector<U>& dst) {
+            location=U(dst.size());
+            U capacity=2;
+            while(capacity<pages.size()*2) capacity*=2;
+            dst.insert(dst.end(),{bits(desc.origin[0]),bits(desc.origin[1]),bits(desc.origin[2]),bits(desc.pitch()),
+                capacity-1,U(desc.filter==core::fields::Filter::Linear),0,0});
+            for(auto f:desc.fallback) dst.push_back(bits(f));
+            const U start=U(dst.size());
+            dst.resize(start+4*capacity);
+            for(const auto& [key,page]:pages) {
+                U bucket=(U(key.x)*73856093u ^ U(key.y)*19349663u ^ U(key.z)*83492791u)&(capacity-1);
+                while(dst[start+4*bucket+3]) bucket=(bucket+1)&(capacity-1);
+                U* row=dst.data()+start+4*bucket;
+                row[0]=key.x; row[1]=key.y; row[2]=key.z; row[3]=U(dst.size());
+                dst.insert(dst.end(),page.data.begin(),page.data.end());
+            }
+        }
+    };
+    std::map<Id,Mask> masks;
+    Stack prior;
+    uint64_t version=0,document=0;
+    Lanes bound{};
+    bool initialized=false,lastGranite=false;
+
+    template<class Invalidate>
+    static void invalidateLayer(const Assignment& layer,Invalidate dirty) {
+        if(!layer.enabled || layer.weight<=0 || !layer.field || layer.channel>=4) return;
+        auto& db=core::fields::library();
+        auto d=db.get(layer.field);
+        if(!d.id || layer.invert || d.fallback[layer.channel]>0) {
+            dirty(Point{-1e20f,-1e20f,-1e20f},Point{1e20f,1e20f,1e20f});
+            return;
+        }
+        // Preserve gaps between disconnected islands of the same mask.
+        // Bound each populated octant separately without reading cell data.
+        struct Box {
+            Point lo{1e20f,1e20f,1e20f},hi{-1e20f,-1e20f,-1e20f};
+            void include(const Key& key) {
+                const int cell[]={key.x,key.y,key.z};
+                for(int axis=0;axis<3;++axis) {
+                    lo[axis]=std::min(lo[axis],float(cell[axis]));
+                    hi[axis]=std::max(hi[axis],float(cell[axis]));
+                }
+            }
+        };
+        const auto entries=db.directory(d.id);
+        auto present=[&](const auto& page){return !page.constant || page.value[layer.channel]>0;};
+        Box all;
+        for(const auto& page:entries) if(present(page)) all.include(page.key);
+        Box islands[8];
+        for(const auto& page:entries) if(present(page)) {
+            const auto& k=page.key;
+            const int octant=int(2.f*k.x>all.lo[0]+all.hi[0]) |
+                            (int(2.f*k.y>all.lo[1]+all.hi[1])<<1) |
+                            (int(2.f*k.z>all.lo[2]+all.hi[2])<<2);
+            islands[octant].include(k);
+        }
+        for(auto& box:islands) if(box.lo[0]<=box.hi[0]) {
+            for(int axis=0;axis<3;++axis) {
+                box.lo[axis]=d.origin[axis]+(4*box.lo[axis]-1)*d.pitch();
+                box.hi[axis]=d.origin[axis]+(4*box.hi[axis]+5)*d.pitch();
+            }
+            dirty(box.lo,box.hi);
+        }
+    }
+    template<class Invalidate>
+    void invalidateChanged(const Stack& next,Invalidate dirty) const {
+        using namespace isolith::materials;
+        // Legacy stacks can contain more than eight enabled assignments.
+        // Toggling a row can move another row across the runtime limit.
+        if(prior.layers.size()>maxLayers || next.layers.size()>maxLayers ||
+           !equal(find(prior,prior.fallback),find(next,next.fallback))) {
+            dirty(Point{-1e20f,-1e20f,-1e20f},Point{1e20f,1e20f,1e20f});
+            return;
+        }
+        // Positions matter for the discrete palette intervals. A shared
+        // asset may appear in several intervals, even on different grids.
+        for(size_t i=0;i<std::max(prior.layers.size(),next.layers.size());i++) {
+            auto* old=i<prior.layers.size()?&prior.layers[i]:nullptr;
+            auto* now=i<next.layers.size()?&next.layers[i]:nullptr;
+            const bool sameMask=old && now && old->field==now->field && old->channel==now->channel &&
+                old->invert==now->invert && old->enabled==now->enabled && old->weight==now->weight;
+            if(sameMask && equal(find(prior,old->asset),find(next,now->asset))) continue;
+            if(old && !sameMask) invalidateLayer(*old,dirty);
+            if(now) invalidateLayer(*now,dirty);
+        }
+    }
+public:
+    std::vector<U> words;
+    bool active() const { return !words.empty(); }
+
+    template<class Invalidate>
+    bool sync(const Lanes& lanes,bool granite,const std::vector<core::fields::Change>& changes,Invalidate dirty) {
+        namespace pm=isolith::materials;
+        auto& db=core::fields::library();
+        const auto& next=pm::current();
+        const bool changed=!initialized || document!=pm::document() || version!=pm::revision() || bound!=lanes || granite!=lastGranite;
+        if(!changed && !active()) return false;
+        bool upload=changed;
+        if(changed) {
+            if(initialized && document==pm::document()) invalidateChanged(next,dirty);
+            if(initialized && document!=pm::document())
+                dirty(Point{-1e20f,-1e20f,-1e20f},Point{1e20f,1e20f,1e20f});
+            if(document!=pm::document()) masks.clear();
+            document=pm::document();
+            version=pm::revision();
+            initialized=true;
+            prior=next;
+            bound=lanes;
+            lastGranite=granite;
+            if(standard(next,lanes,granite)) {
+                const bool was=active();
+                words.clear();
+                masks.clear();
+                return was;
+            }
+        }
+        std::set<Id> refresh;
+        for(const auto& e:changes) {
+            if(!e.id) { masks.clear(); upload=true; continue; }
+            if(std::find(lanes.begin(),lanes.end(),e.id)!=lanes.end()) continue;
+            for(const auto& a:next.layers) if(a.enabled && a.field==e.id && a.weight>0) {
+                dirty(e.lo,e.hi);
+                refresh.insert(e.id);
+                upload=true;
+                break;
+            }
+        }
+        if(!upload) return false;
+        std::set<Id> required;
+        std::vector<Row> rows;
+        pm::CompiledMinerals palette;
+        rows.push_back(encode(*pm::find(next,next.fallback),palette));
+        std::vector<Id> ids{0};
+        for(const auto& layer:next.layers) {
+            if(rows.size()>pm::maxLayers) break;
+            if(!layer.enabled || layer.weight<=0 || !layer.field) continue;
+            const auto d=db.get(layer.field);
+            if(!d.id || !d.visible || layer.channel>=unsigned(core::fields::channels(d.role))) continue;
+            const Asset* asset=pm::find(next,layer.asset);
+            if(!asset) continue;
+            auto row=encode(*asset,palette);
+            const auto lane=std::find(lanes.begin(),lanes.end(),layer.field);
+            if(lane!=lanes.end()) row[29]=U(lane-lanes.begin());
+            else {
+                row[29]=layer.channel;
+                if(required.insert(d.id).second) {
+                    auto [it,inserted]=masks.try_emplace(d.id);
+                    it->second.desc=d;
+                    if(inserted || refresh.count(d.id)) it->second.refresh();
+                }
+            }
+            row[30]=bits(layer.weight);
+            row[31]=layer.invert;
+            rows.push_back(row);
+            ids.push_back(d.id);
+        }
+        words.assign(4+32*rows.size(),0);
+        words[0]=U(rows.size()-1);
+        // Keep palette addresses local to this frame's immutable tail.
+        words[1]=U(words.size());
+        for(const auto& rgb:palette.colors)
+            words.insert(words.end(),{bits(rgb[0]),bits(rgb[1]),bits(rgb[2]),0});
+        words[2]=U(words.size());
+        for(const auto& item:palette.cdf)
+            words.insert(words.end(),{item.color,bits(item.cumulative)});
+        for(auto it=masks.begin();it!=masks.end();) {
+            if(!required.count(it->first)) it=masks.erase(it);
+            else { it->second.append(words); ++it; }
+        }
+        for(size_t i=0;i<rows.size();i++) {
+            const auto it=masks.find(ids[i]);
+            if(it!=masks.end()) rows[i][28]=it->second.location;
+            std::copy(rows[i].begin(),rows[i].end(),words.begin()+4+i*32);
+        }
+        return true;
+    }
+};
+}

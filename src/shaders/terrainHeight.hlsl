@@ -37,7 +37,7 @@ void terrain_height_brush(uint3 id : SV_DispatchThreadID) {
     }
     float h=asfloat(bits);
     float weight=polarity;
-    [branch] if(maskSize.x!=0) weight*=alphaAt(float3(world.x-center.x,0,world.y-center.z));
+    [branch] if(maskSize.x!=0) weight*=alphaAt(worldMapping ? float3(world.x,0,world.y) : float3(world.x-center.x,0,world.y-center.z));
     if (t>hardness) weight*=pow(saturate((1.f-t)/(1.f-hardness)),falloff);
     float shift=0.f;
     float target=h;

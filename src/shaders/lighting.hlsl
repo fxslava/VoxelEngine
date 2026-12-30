@@ -93,13 +93,26 @@ float3 inspectSun(float3 p,float3 n,float3 materialNormal,float sun,uint tile) {
     return smoothstep(.88*splitEnds[tile],splitEnds[tile],length(p-cameraPos.xyz)).xxx;
 }
 
+// Isolated geology bypasses scene exposure. Mesh instances in this view
+// need the same key and fill as their support surface, without entering
+// terrain feedback or acquiring geological material parameters.
+float4 inspectionLight(float3 position, float3 N, float3 base, float occlusion,
+                       float3 highlight, float exponent, float3 emission) {
+    float3 V=normalize(cameraPos.xyz-position);
+    float nl=saturate(dot(N,geoLight.xyz));
+    float spec=pow(saturate(dot(N,normalize(geoLight.xyz+V))),exponent);
+    float3 ambient=float3(.38,.411,.459)*occlusion*geoAO.w;
+    float3 direct=float3(1.05,1.,.945)*nl*lerp(1,occlusion,geoAO.y);
+    return w6Diagnostic(base*ambient+(base+highlight*spec)*direct+emission);
+}
+
 float4 PSMain(VSOutput input) : SV_Target {
 #ifdef W6_FILTER
     float4 worldPos = Textures[ld_worldPosTexIdx].Load(int3(input.position.xy,0));
     float4 albedoMetal=0, normalRough=0, emissiveAo=0;
     // The W6 terrain branch replaces all three material inputs, except for
     // the early normal inspection view which still requires filtered normals.
-    [branch] if(!(w6Enabled!=0 && worldPos.w>1.5) || int(cine[3].x)==3) {
+    [branch] if(!(w6Enabled!=0 && w6MaterialPixel(worldPos.w)) || int(cine[3].x)==3) {
         albedoMetal=Textures[ld_albedoTexIdx].SampleLevel(texSampler,input.uv,0);
         normalRough=Textures[ld_normalTexIdx].SampleLevel(texSampler,input.uv,0);
         emissiveAo=Textures[ld_emissiveAoTexIdx].SampleLevel(texSampler,input.uv,0);
@@ -120,11 +133,12 @@ float4 PSMain(VSOutput input) : SV_Target {
     float ao = emissiveAo.a;
 
     int diag=int(cine[3].x);
-    if(w6Enabled==2 && w6View>=23 && w6View<=36 && worldPos.w<=1.5) return float4(0,0,0,1);
+    if(w6Enabled==2 && w6View>=23 && w6View<=36 && !w6MaterialPixel(worldPos.w)) return float4(0,0,0,1);
     if(geoIsolated && worldPos.w<.5) return w6Diagnostic(float3(.07,.08,.094));
-    // A diagnostic cut has no physical material. Keep it independent of the
-    // cascaded shadow map, including the occluders removed from the camera.
-    [branch] if(worldPos.w==1.25 && diag==0 && lightingView==0) {
+    // Keep diagnostic contours for renderers without procedural geology.
+    // Geological cuts resolve at their actual world position and project
+    // the same relief gradient onto the outward-facing cap normal.
+    [branch] if(w6Enabled!=2 && worldPos.w==1.25 && diag==0 && lightingView==0) {
         float3 cut = float3(.018,.035,.055) + emissive;
         return float4(cut,meterLuma(cut));
     }
@@ -141,11 +155,17 @@ float4 PSMain(VSOutput input) : SV_Target {
     [branch] if(cine[20].x>=0)
         contact=Textures[uint(cine[20].x)].Load(int3(input.position.xy,0)).r;
     if(diag==4) return float4(contact.xxx,1);
+    [branch] if(worldPos.w==1 && w6Enabled==2 && geoIsolated && w6View==0 &&
+                diag==0 && lightingView==0 && viewMode==4) {
+        float3 highlight=lerp(float3(.16,.16,.16),albedo,metallic)*(1-.8*roughness);
+        return inspectionLight(worldPos.xyz,normalize(N),albedo,ao,highlight,
+                               lerp(96.,6.,roughness),emissive);
+    }
     bool terrain=false;
     float coat=0, coatRough=.36, transmission=0, visibility=1;
     [branch] if(w6Enabled!=0) {
         if(worldPos.w<.5) return float4(w6View==0?w6Sky(input.uv):float3(.009,.013,.018),1);
-        terrain=worldPos.w>1.5;
+        terrain=w6MaterialPixel(worldPos.w);
         if(terrain) {
             bool missing;
             float level,rho;
@@ -188,12 +208,7 @@ float4 PSMain(VSOutput input) : SV_Target {
                 if(w6View!=0 && w6View!=22) return w6Debug(m,N,worldPos.xyz,missing,level);
                 if(geoIsolated) {
                     float3 base=w6View==22 ? .44 : m.color.rgb;
-                    float3 V=normalize(cameraPos.xyz-worldPos.xyz);
-                    float nl=saturate(dot(N,geoLight.xyz));
-                    float spec=pow(saturate(dot(N,normalize(geoLight.xyz+V))),22.);
-                    float3 ambient=float3(.38,.411,.459)*occlusion*geoAO.w;
-                    float3 direct=float3(1.05,1.,.945)*nl*lerp(1,occlusion,geoAO.y);
-                    return w6Diagnostic(base*ambient+(base+geoLight.w*spec)*direct);
+                    return inspectionLight(worldPos.xyz,N,base,occlusion,geoLight.www,22.,0);
                 }
                 m.color.a=.73;
                 m.masks=float4(0,occlusion,0,.4);
@@ -217,7 +232,7 @@ float4 PSMain(VSOutput input) : SV_Target {
 
     if (dot(normalRough.rgb, normalRough.rgb) < 0.01) return float4(0.05, 0.05, 0.05, 1.0);
 
-    if(w6Enabled==0 && worldPos.w>1.5 && w6Grid.w>0)
+    if(w6Enabled==0 && w6MaterialPixel(worldPos.w) && w6Grid.w>0)
         N=w6SurfaceNormal(input.uv,worldPos.xyz,normalize(N),visibility);
     float3 V = normalize(cameraPos.xyz - worldPos.xyz);
     float3 L = normalize(lightDir.xyz);

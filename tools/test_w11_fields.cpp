@@ -1,4 +1,5 @@
 #include "core/fieldCodec.h"
+#include "compute/svo/terrainAuthoring.h"
 #include "core/voxelMasks.h"
 
 #include <chrono>
@@ -152,6 +153,33 @@ void storage(const fs::path& out) {
     CHECK(db.update(d) && !db.apply(id,edits) && !db.remove(id));
     std::cout<<"field_ram_bytes="<<db.stats(id).ramBytes<<" field_disk_bytes="<<db.stats(id).diskBytes
              <<" evictions="<<db.stats(id).evictions<<"\n";
+}
+
+void mapping() {
+    using compute::svo::AlphaMask;
+    for(bool world:{false,true}) {
+        Library db;
+        Desc desc;
+        desc.name="mapping";
+        desc.resolution=1;
+        const Id id=db.create(desc);
+        Painter tool(db);
+        Brush b;
+        b.radius=2;
+        b.mode=Mode::Volume;
+        b.mapping.world=world;
+        b.mapping.offset={.5f,0};
+        b.alpha=std::make_shared<AlphaMask>(AlphaMask{"ramp",2,1,{0,65535}});
+        b.falloff=0;
+        b.spacing=.5f;
+        CHECK(tool.begin(id,b));
+        Point c{.5f,.5f,.5f};
+        CHECK(tool.move(c));
+        CHECK(std::abs(db.sample(id,c)[0]-.5f)<1.e-5f);
+        CHECK(tool.move({1.5f,.5f,.5f}) && tool.end());
+        CHECK(std::abs(db.sample(id,c)[0]-(world?.75f:.625f))<1.e-5f);
+        CHECK(tool.undo() && db.sample(id,c)[0]==0 && tool.redo());
+    }
 }
 
 void sphericalSection() {
@@ -379,6 +407,7 @@ int main(int argc,char** argv) try {
     CHECK(argc>=2 && argc<=4);
     formats();
     storage(argv[1]);
+    mapping();
     sphericalSection();
     brushes();
     demo(argv[1]);

@@ -1,4 +1,5 @@
 #include "editor/sculptPalette.h"
+#include "editor/alphaMappingControls.h"
 #include <imgui.h>
 #include "editor/input/sectionReplay.h"
 #include <algorithm>
@@ -44,7 +45,7 @@ constexpr Choice tools[2][9] = {
         {Tool::Deflate, "Sculpt.Deflate", "Deflate", "Shrink the existing surface along its boundary."},
         noise,
         {Tool::Stamp, "Sculpt.Stamp", "Stamp", "Place a single textured volume at the press point."},
-        {Tool::ClayBuild, "Sculpt.ClayBuild", "Clay Build", "Accumulate density at the hit point. Hold in place to build volume."}
+        {Tool::ClayBuild, "Sculpt.ClayBuild", "Clay Build", "Build or cut along the local surface. At full influence each strength unit moves about two voxel pitches per second."}
     }
 };
 
@@ -352,28 +353,29 @@ void SculptPalette::drawAlphas() {
     }
 }
 
-void SculptPalette::draw(const EditorShortcuts& keys) {
+bool SculptPalette::draw(const EditorShortcuts& keys) {
+    bool activated=false;
     auto label = [&](Action action) { return keys.labelFor(action); };
     const auto gap = ImGui::GetStyle().ItemSpacing.x;
     const float width = ImGui::GetContentRegionAvail().x;
     const float half = std::max(1.f,std::floor((width-gap)/2));
-    if(segment("Heightfield", !voxel, half)) setMode(false);
+    if(segment("Heightfield", !voxel, half)) { setMode(false); activated=true; }
     ImGui::SetItemTooltip("Edit the top surface of an imported heightfield layer.\nSwitch mode    %s",label(Action::ToggleRepresentation));
     ImGui::SameLine();
-    if(segment("Voxel", voxel, -1)) setMode(true);
+    if(segment("Voxel", voxel, -1)) { setMode(true); activated=true; }
     ImGui::SetItemTooltip("Sculpt volumes, overhangs and caves on a separate voxel layer.\nSwitch mode    %s",label(Action::ToggleRepresentation));
 
     const int columns = width < ImGui::GetFontSize()*10 ? 2 : 4;
     const float cell = std::max(1.f,std::floor((width-(columns-1)*gap)/columns));
     for(int i=0; i<8; ++i) {
         if(i%columns) ImGui::SameLine();
-        if(tile(tools[voxel][i],cell,i==selected[voxel],label(brushSlot(i)))) choose(voxel,i);
+        if(tile(tools[voxel][i],cell,i==selected[voxel],label(brushSlot(i)))) { choose(voxel,i); activated=true; }
     }
 
     bool browse=false;
     if(voxel) {
         const auto& clay=tools[1][8];
-        if(segment(clay.name,selected[1]==8,half)) choose(true,8);
+        if(segment(clay.name,selected[1]==8,half)) { choose(true,8); activated=true; }
         ImGui::SetItemTooltip("%s    %s\n%s",clay.name,label(brushSlot(8)),clay.hint);
         ImGui::SameLine();
         const auto alpha=std::string("Alpha   ")+(brush.projection.alpha ? brush.projection.alpha->name : "Solid");
@@ -463,10 +465,13 @@ void SculptPalette::draw(const EditorShortcuts& keys) {
     if(browse) ImGui::SetScrollHereY(0);
     drawAlphas();
     if(p.alpha) {
+        ImGui::PushItemWidth(-labelWidth);
+        drawAlphaMapping(p.mapping);
+        ImGui::PopItemWidth();
         field("Rotation");
         ImGui::SliderFloat("##angle",&p.rotation,-180,180,"%.1f deg",flags);
         field("Scale");
-        ImGui::SliderFloat("##scale",&p.scale,.05f,8,"%.2f x",flags|ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("##scale",&p.scale,.05f,8,p.mapping.world?"%.2f m":"%.2f R",flags|ImGuiSliderFlags_Logarithmic);
         field("Intensity");
         ImGui::SliderFloat("##amount",&p.intensity,0,1,"%.2f",flags);
         ImGui::Checkbox("Invert alpha",&p.inverted);
@@ -490,5 +495,6 @@ void SculptPalette::draw(const EditorShortcuts& keys) {
         label(Action::Stroke), stamp ? "stamp" : "sculpt", label(Action::Invert),
         label(Action::TemporarySmooth), label(Action::Cancel));
     ImGui::TextDisabled("Previous    %s    Next    %s",label(Action::PreviousBrush),label(Action::NextBrush));
+    return activated;
 }
 }

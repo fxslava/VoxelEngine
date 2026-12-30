@@ -1,4 +1,5 @@
 #include "core/fields.h"
+#include "compute/svo/brushInfluence.h"
 #include <algorithm>
 #include <cmath>
 #include <deque>
@@ -28,7 +29,22 @@ struct Painter::Impl {
     std::deque<Stroke> history, future;
     explicit Impl(Library& source):db(source) {}
 
+    compute::svo::BrushFrame frame;
     bool stamp(Point p,Point normal) {
+        compute::svo::BrushProjection projection;
+        if(brush.alpha) {
+            projection.alpha=brush.alpha;
+            projection.mapping=brush.mapping;
+            projection.scale=brush.scale;
+            projection.rotation=brush.rotation*(180.f/3.14159265359f);
+            projection.inverted=brush.invertAlpha;
+            auto n=normal;
+            if(brush.mode==Mode::Section) {
+                n={};
+                n[plane.axis]=1;
+            } else if(brush.mode==Mode::Volume || length(n)<1.e-6f) n={0,0,-1};
+            if(!frame.transport(projection,{n[0],n[1],n[2]})) return false;
+        }
         const float h=field.pitch(), radius=brush.radius;
         int a[3],b[3];
         for(int i=0;i<3;++i) {
@@ -65,6 +81,11 @@ struct Painter::Impl {
                 if(t>1) continue;
                 float w=brush.falloff>0 ? std::min(1.f,(1-t)/brush.falloff) : 1;
                 w=brush.strength*(brush.op==Op::Fill ? 1 : w*w*(3-2*w));
+                if(brush.exponent!=1.f && brush.op!=Op::Fill)
+                    w=brush.strength*std::pow(w/std::max(brush.strength,1.e-12f),brush.exponent);
+                if(brush.alpha) w*=float(compute::svo::alphaWeight(projection,d[0],d[1],d[2],
+                    radius,true,{p[0],p[1],p[2]}));
+                if(w<=0) continue;
                 Value target=brush.value;
                 if(brush.op==Op::Erase) target=field.fallback;
                 if(brush.op==Op::Smooth) {
@@ -113,10 +134,22 @@ bool Painter::begin(Id id,const Brush& b) {
        !(b.strength>=0 && b.strength<=1) || s.plane.axis<0 || s.plane.axis>2 ||
        (b.mode==Mode::Section && !std::isfinite(s.plane.plane))) return false;
     for(float v:b.value) if(!(v>=0 && v<=1)) return false;
+    if(!(b.exponent>=.1f && b.exponent<=5 && b.scale>=.1f && b.scale<=10) || !std::isfinite(b.rotation)) return false;
+    if(!b.mapping.valid()) return false;
+    if(b.alpha && (!b.alpha->width || !b.alpha->height ||
+        b.alpha->pixels.size()!=size_t(b.alpha->width)*b.alpha->height)) return false;
+    s.frame={};
     s.brush=b;
     s.running=true;
     gap();
     return true;
+}
+void Painter::tool(Op op,float radius) {
+    auto& s=*impl;
+    if(!s.running || !(radius>0 && radius<=24*s.field.pitch())) return;
+    if(s.brush.radius!=radius) s.remaining*=radius/s.brush.radius;
+    s.brush.radius=radius;
+    s.brush.op=op;
 }
 void Painter::gap() { impl->connected=false; }
 bool Painter::move(Point p,Point normal) {

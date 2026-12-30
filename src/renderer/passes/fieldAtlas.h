@@ -124,6 +124,16 @@ public:
     U tableIndex() const { return directoryView.index; }
     U textureIndex(U fallback) const { return texture ? textureView.index : fallback; }
 
+    // Same-format growth only. Preserve every physical address across the
+    // resize. The frame fence retains the old allocation through the copy.
+    void inherit(ID3D12GraphicsCommandList* cmd,FieldAtlas& old) {
+        if(!old.capacity) return;
+        old.transition(cmd,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        const auto shape=old.texture->GetDesc();
+        const D3D12_BOX box{0,0,0,UINT(shape.Width),shape.Height,1};
+        cmd->CopyTextureRegion(&dst,0,0,0,&old.dst,&box);
+    }
+
     void publish(ID3D12GraphicsCommandList* cmd,U frame,const std::vector<Bucket>& table,
                  const std::vector<Tile>& tiles) {
         rhi::GraphicsDetail time(cmd,"Field publication");

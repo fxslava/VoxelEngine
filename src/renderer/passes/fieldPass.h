@@ -32,6 +32,7 @@ class FieldStream {
     using Owners=std::unordered_map<field::Key,Record,Hash>;
     Owners owners;
     std::vector<field::Key> waiting;
+    std::vector<field::Key> urgent;
     size_t next=0;
     uint64_t revision=0;
     DirectX::XMFLOAT3 lastEye{},lastDirection{};
@@ -77,9 +78,10 @@ class FieldStream {
         const auto vp=ctx.viewMatrix*ctx.projMatrix;
         const float edge=4*desc.pitch();
         const auto boxSign=dxcompute::BoxClip(view.box).lo.w;
-        struct Ranked { float priority; U index; };
+        struct Ranked { float priority; U index; bool edited; };
         std::vector<Ranked> order;
         order.reserve(entries.size());
+        const bool interactive=revision || entries.size()<=FieldAtlas::batchSize || field::painter().active();
         for(U i=0;i<entries.size();++i) {
             const auto key=entries[i].key;
             const float p[3]={desc.origin[0]+(float(key.x)+.5f)*edge,
@@ -107,9 +109,22 @@ class FieldStream {
                 if(view.clips() && view.clipSign()*(p[view.axis]-view.plane)<-radius &&
                    entries.size()>limit) continue;
             }
-            if(view.section && !cap && std::abs(p[view.axis]-view.plane)>radius) priority+=1.e20f;
+            if(view.section && !cap) {
+                if(std::abs(p[view.axis]-view.plane)>radius) priority+=1.e20f;
+                else {
+                    // Rank the two tap owners at equal projected distance. A
+                    // distant camera otherwise fills the pool with only the
+                    // front slice, leaving dark holes in the back slice.
+                    const auto projected=XMVectorSetByIndex(center,view.plane,view.axis);
+                    priority=XMVectorGetX(XMVector3LengthSq(projected-inverse.r[3]))*(visible ? 1.f : 16.f);
+                }
+            }
             if(boxSign && !view.section && !cap) priority+=1.e18f;
-            order.push_back({priority,i});
+            const bool edited=interactive && entries[i].revision>revision;
+            // Do not let a camera-near page outside the brush monopolize a
+            // small pool. Section support outranks non-intersecting edits.
+            if(edited && visible && priority<1.e18f) priority=-1.f/(1.f+priority);
+            order.push_back({priority,i,edited});
         }
         auto closer=[](Ranked a,Ranked b) {
             return a.priority==b.priority ? a.index<b.index : a.priority<b.priority;
@@ -118,13 +133,14 @@ class FieldStream {
             std::nth_element(order.begin(),order.begin()+limit,order.end(),closer);
             order.resize(limit);
         }
-        if(order.size()>FieldAtlas::batchSize)
-            std::partial_sort(order.begin(),order.begin()+FieldAtlas::batchSize,order.end(),closer);
+        std::partial_sort(order.begin(),order.begin()+std::min<size_t>(order.size(),FieldAtlas::batchSize),
+                          order.end(),closer);
 
         Owners admitted;
         admitted.reserve(order.size());
         std::vector<bool> used(atlas->capacity);
         waiting.clear();
+        urgent.clear();
         next=0;
         for(auto item:order) {
             const auto& entry=entries[item.index];
@@ -140,7 +156,10 @@ class FieldStream {
                     used[record.slot]=true;
                     record.ready=prior.ready && prior.target.revision==entry.revision;
                 }
-                if(!record.ready) waiting.push_back(entry.key);
+                if(!record.ready) {
+                    waiting.push_back(entry.key);
+                    if(item.edited) urgent.push_back(entry.key);
+                }
             }
             if(old!=owners.end()) owners.erase(old);
             admitted.emplace(entry.key,record);
@@ -172,13 +191,29 @@ class FieldStream {
             batch.tiles.reserve(jobs.size());
             field::Page page;
             for(const auto& entry:jobs) {
-                if(!source.read(desc.id,entry.key,page)) continue;
+                if(!source.readRevision(desc.id,entry,page)) continue;
                 batch.entries.push_back(entry);
                 field::encodePage(desc,page,batch.tiles.emplace_back().encoded.data());
             }
             batch.encodeUs=micros(start);
             return batch;
         });
+    }
+
+    // Refresh a bounded batch of just-authored tiles on the editor thread,
+    // before waiting for any cold asynchronous batch. Never read the GPU.
+    void refresh(const field::Desc& desc,Batch& batch) {
+        field::Page page;
+        for(auto key:urgent) {
+            if(batch.tiles.size()==FieldAtlas::batchSize) break;
+            auto& record=owners.at(key);
+            if(record.ready || !field::library().readRevision(desc.id,record.target,page)) continue;
+            auto& tile=batch.tiles.emplace_back();
+            tile.slot=record.slot;
+            field::encodePage(desc,page,tile.encoded.data());
+            record.ready=true;
+        }
+        urgent.clear();
     }
 
     void publish(ID3D12GraphicsCommandList* cmd,U frame,const std::vector<FieldAtlas::Tile>& tiles) {
@@ -214,6 +249,18 @@ public:
                (stats.pages!=stats.constants || !atlas->capacity);
     }
 
+    bool inherit(ID3D12GraphicsCommandList* cmd,FieldStream& previous) {
+        if(limit!=previous.limit || format!=previous.format || srgb!=previous.srgb ||
+           atlas->capacity<previous.atlas->capacity) return false;
+        atlas->inherit(cmd,*previous.atlas);
+        owners=std::move(previous.owners);
+        work=std::move(previous.work);
+        revision=previous.revision;
+        counters.uploads=previous.counters.uploads;
+        counters.evictions=previous.counters.evictions;
+        return true;
+    }
+
     FieldStream(graphicsDevice* device,const field::Desc& desc,const field::Stats& stats,U budget)
         : limit(budget),format(desc.format),srgb(desc.srgb) {
         const U explicitPages=stats.pages-stats.constants;
@@ -235,23 +282,27 @@ public:
         }
         const int64_t planUs=changed ? micros(start) : 0;
         Batch ready;
+        refresh(desc,ready);
         if(work.valid() && work.wait_for(0s)==std::future_status::ready) {
-            ready=work.get();
-            size_t accepted=0;
-            for(size_t i=0;i<ready.entries.size();++i) {
-                const auto& entry=ready.entries[i];
+            auto cold=work.get();
+            ready.encodeUs=cold.encodeUs;
+            for(size_t i=0;i<cold.entries.size();++i) {
+                const auto& entry=cold.entries[i];
                 auto it=owners.find(entry.key);
                 // Old async results cannot claim recycled slots or overwrite
                 // new edits, including undo/redo of the same coordinate.
                 if(it==owners.end() || it->second.target.revision!=entry.revision ||
                    it->second.target.constant) continue;
                 auto& record=it->second;
+                if(record.ready) continue;
+                if(ready.tiles.size()==FieldAtlas::batchSize) {
+                    waiting.push_back(entry.key);
+                    continue;
+                }
                 record.ready=true;
-                ready.tiles[i].slot=record.slot;
-                if(i!=accepted) ready.tiles[accepted]=ready.tiles[i];
-                ++accepted;
+                ready.tiles.push_back(cold.tiles[i]);
+                ready.tiles.back().slot=record.slot;
             }
-            ready.tiles.resize(accepted);
         }
         if(changed || !ready.tiles.empty()) publish(cmd,ctx.frameIndex,ready.tiles);
         request(desc);
@@ -290,12 +341,13 @@ class FieldPass {
         rhi::GraphicsDetail time(list.getGraphicsCommandList(),"Field sampling");
         const auto inverse=XMMatrixInverse(nullptr,ctx.viewMatrix);
         const auto channels=U(field::channels(desc.role));
-        const auto display=view.selected==desc.id ? view.display :
-                           channels==1 ? field::Display::Gray : field::Display::RGB;
+        const auto display=view.channel(desc);
         const bool coverage=desc.role==field::Role::Color || desc.role==field::Role::Colormap;
         const dxcompute::BoxClip box(view.box);
         const bool boxCaps=box.lo.w!=0 && !view.section;
-        const bool scalarUnderlay=(view.clips() || boxCaps) && channels==1 && desc.id!=view.selected;
+        // Composite uses all visible fields in library order. Selection is a
+        // paint target, so it must not reorder or recolor this image.
+        const bool scalarUnderlay=!view.isolate && channels==1;
         const U flags=(view.isolate && !view.clips() && !boxCaps ? 1u : coverage ? 2u : 0u)
                       | (view.clips() ? 4u : 0u) | (scalarUnderlay ? 8u : 0u) | (boxCaps ? 16u : 0u);
         Params params{desc.origin,desc.pitch(),world,atlas.tableIndex(),atlas.textureIndex(world),atlas.buckets-1,
@@ -338,7 +390,6 @@ public:
             active.clear();
             return;
         }
-        std::stable_partition(visible.begin(),visible.end(),[&](const auto& desc){return desc.id!=view.selected;});
         if(!pipeline) {
             const auto shader=core::getAssetFullPath(L"shaders/fieldOverlay.hlsl");
             pipeline=manager->getGraphicsPSO("VolumetricFieldOverlay",
@@ -372,8 +423,12 @@ public:
                     stream=std::move(active[desc.id]);
                     const auto stats=field::library().stats(desc.id);
                     const U budget=std::min(share,desc.gpuPages);
-                    if(!stream || !stream->fits(desc,stats,budget))
+                    if(!stream || !stream->fits(desc,stats,budget)) {
+                        auto previous=std::move(stream);
                         stream=std::make_shared<FieldStream>(ctx.device,desc,stats,budget);
+                        if(previous && stream->inherit(cmd,*previous))
+                            frames[ctx.frameIndex].push_back(previous->atlas);
+                    }
                     frames[ctx.frameIndex].push_back(stream->atlas);
                     stream->stream(ctx,cmd,desc,stats,view,trace);
                     diagnostics[desc.id]=stream->counters;

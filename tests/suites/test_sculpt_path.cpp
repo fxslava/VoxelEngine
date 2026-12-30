@@ -26,6 +26,22 @@ struct SculptPath : testing::Test {
     }
 };
 
+TEST_F(SculptPath, HeldClaySubdividesSlowFramesWithoutSpendingStallTime) {
+    path.brush.strength=10;
+    ASSERT_TRUE(pick(0,.8f));
+    ASSERT_EQ(path.stroke.dabs.size(),5u);
+    for(auto& d:path.stroke.dabs) {
+        EXPECT_TRUE(d.surfaceClay);
+        EXPECT_FLOAT_EQ(d.strength,.25f);
+    }
+    EXPECT_EQ(path.totalDabs,5u);
+    ASSERT_TRUE(path.extend({{0,24,.2f},{0,-1,0},64,false,true,0,0,.1f},tip,true));
+    ASSERT_EQ(path.stroke.dabs.size(),1u);
+    EXPECT_EQ(path.stroke.dabs.front().tool,TerrainTool::Smooth);
+    EXPECT_FALSE(path.stroke.dabs.front().surfaceClay);
+    EXPECT_FLOAT_EQ(path.brush.strength,10.f);
+}
+
 TEST_F(SculptPath, PendingBeforeAndDuringStrokeBreaksPathWithoutRollback) {
     pending=true;
     ASSERT_TRUE(pick(-6));

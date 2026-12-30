@@ -1,4 +1,5 @@
 ﻿#include "editor/editorUI.h"
+#include "editor/input/sectionReplay.h"
 #include "editor/terrainPanel.h"
 #include "core/fields.h"
 #include "core/graphicsOptions.h"
@@ -28,6 +29,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#ifdef VOXEL_DX12_ONLY
+#include "editor/proceduralPanel.inl"
+#endif
 
 namespace {
     bool sameVoxelSettings(const core::GlobalVoxelSettings& a,
@@ -115,6 +119,8 @@ namespace editor {
         };
         h.ReadLineFn=[](ImGuiContext*,ImGuiSettingsHandler*,void* entry,const char* line) {
             auto& ui=*static_cast<EditorUI*>(entry);
+            ui.procedural.read(line);
+            if(std::strncmp(line,"Placer=",7)==0) ui.viewportPanel.placerOpen=line[7]=='1';
             auto flags=ui.workspaceFlags();
             if(std::strncmp(line,"Panels=",7)==0 && std::strlen(line+7)==flags.size()) {
                 for(size_t i=0;i<flags.size();++i)
@@ -130,6 +136,8 @@ namespace editor {
             auto& ui=*static_cast<EditorUI*>(handler->UserData);
             buffer->append("[Isolith][Workspace]\nPanels=");
             for(auto* flag:ui.workspaceFlags()) buffer->append(*flag ? "1" : "0");
+            ui.procedural.write(buffer);
+            buffer->append(ui.viewportPanel.placerOpen ? "\nPlacer=1" : "\nPlacer=0");
             if(ui.terrain) {
                 buffer->append("\nSculpt=");
                 buffer->append(ui.terrain->workspaceState(false).c_str());
@@ -146,14 +154,15 @@ namespace editor {
         if (kProceduralEditor) {
             grid.enabled = false;
             showGeometryCache = showStatistics = false;
-            showContentBrowser = false;
+            showContentBrowser = core::graphicsOption("ISOLITH_MATERIAL_EDITOR",0,0,1) ||
+                core::graphicsOption("ISOLITH_MATERIAL_DEMO",0,0,1) ||
+                core::graphicsOption("ISOLITH_MATERIAL_STRESS",0,0,2000);
             showConsole = false;
             showWorldSettings = false;
             showViewportSettings = false;
             showCameraPanel = false;
-        } else {
-            assetBrowser.initialize(assetManager, materialLibrary, thumbnailCache, contentRoot);
         }
+        assetBrowser.initialize(assetManager, materialLibrary, thumbnailCache, contentRoot);
         // Scripted gesture tests always use the published defaults. They
         // must never execute a user's remapped file commands or save a profile.
         if (useUserKeymap) {
@@ -296,6 +305,7 @@ namespace editor {
         drawDockHost();
         Workspace::reveal("Sculpt Brushes",w.revealSculpt);
         Workspace::reveal("Paint Brushes",w.revealPaint);
+        Workspace::reveal("Placer",viewportPanel.revealPlacer);
         Workspace::reveal("Inspection",w.revealInspection);
         Workspace::reveal("Voxel Fields",w.revealFields);
         Workspace::reveal("Sculpt Layers",w.revealLayers);
@@ -341,6 +351,9 @@ namespace editor {
         if(scene && (scene->selection()!=before ||
            (sceneHierarchy.isOutlinerFocused() && ImGui::IsMouseClicked(0)))) w.details=DetailsKind::Object;
         w.frameDetails=w.details;
+#ifdef VOXEL_DX12_ONLY
+        if(scene) procedural.draw(*scene,terrain,viewportPanel,assetBrowser,currentMode==EditorMode::Edit && !input.busy);
+#endif
         if(showDetails && w.frameDetails==DetailsKind::Object) sceneHierarchy.drawInspector(&showDetails);
         if (sceneHierarchy.splines.active()) {
             viewportPanel.setSculptMode(false);
@@ -450,16 +463,27 @@ namespace editor {
         input.outliner = showOutliner && sceneHierarchy.isOutlinerFocused();
         input.editing = currentMode == EditorMode::Edit;
         input.sculpt = viewportPanel.isSculptMode();
-        if (viewportPanel.isFieldMode()) input.brushReady = true;
+        if (viewportPanel.isFieldMode()) {
+            input.brushReady = terrain && terrain->brushReady();
+            input.tool = "Paint";
+        }
         input.sculptAvailable = viewportPanel.canSculpt();
         input.picking = viewportPanel.isPickMode();
         if (!input.sculpt)
             input.tool = input.picking ? "Picker" : sceneHierarchy.splines.active() ? "Spline" : "";
+        if(viewportPanel.editMode()==ViewportPanel::Mode::Placer) input.tool="Placer";
         input.hasSelection = viewportPanel.workspace.details==DetailsKind::Object && scene && scene->hasSelection();
         input.canUndo = undo && undo->canUndo();
         input.canRedo = undo && undo->canRedo();
+#ifdef VOXEL_DX12_ONLY
+        if(procedural.ownsHistory()) {
+            input.canUndo=procedural.canHistory(false);
+            input.canRedo=procedural.canHistory(true);
+        }
+#endif
         input.canPlay = !kProceduralEditor;
-        input.captured |= view.gizmoActive || (scene && scene->fileBusy());
+        input.captured |= viewportPanel.manipulating() || sceneHierarchy.splines.dragging() ||
+            (view.gizmoActive && (ImGui::IsMouseDown(0) || ImGui::IsMouseReleased(0))) || (scene && scene->fileBusy());
         static const bool trace = std::getenv("ISOLITH_TRACE_INPUT") != nullptr;
         static unsigned traceBudget = 16384;
         const auto previous = keyboard.pressId();
@@ -495,6 +519,12 @@ namespace editor {
             keyboard.invoke(menuHistory, input);
             menuHistory = EditorAction::None;
         }
+#ifdef VOXEL_DX12_ONLY
+        if(procedural.ownsHistory() && scene) {
+            if(keyboard.consume(EditorAction::Undo)) procedural.history(false,*scene);
+            if(keyboard.consume(EditorAction::Redo)) procedural.history(true,*scene);
+        }
+#endif
         if (keyboard.consume(EditorAction::Settings)) {
             showEditorSettings = true;
             ImGui::SetWindowFocus("Editor Settings");
@@ -510,7 +540,16 @@ namespace editor {
             sceneHierarchy.selectAt(2*x/size.x-1,1-2*y/size.y,toggle,cycle);
         }
         if (keyboard.consume(EditorAction::Pick)) viewportPanel.pickAtPointer();
-        if (keyboard.consume(EditorAction::Activate)) viewportPanel.setSculptMode(true);
+        using Mode=ViewportPanel::Mode;
+        viewportPanel.temporarySelection(keyboard.active(EditorAction::TemporarySelection));
+        // Active captures receive cancellation before this idle transition.
+        if (keyboard.consume(EditorAction::SelectMode) ||
+            (!held && !input.busy && !keyboard.modalActive() && keyboard.consume(EditorAction::Cancel)))
+            viewportPanel.switchMode(Mode::Selection);
+#ifdef VOXEL_DX12_ONLY
+        if (keyboard.consume(EditorAction::Placer)) viewportPanel.switchMode(Mode::Placer);
+#endif
+        if (keyboard.consume(EditorAction::Activate)) viewportPanel.switchMode(Mode::Brushes);
         if (keyboard.consume(EditorAction::Rename)) sceneHierarchy.renameSelection();
 
         if (keyboard.consume(EditorAction::NewScene))    newScene();
@@ -524,9 +563,9 @@ namespace editor {
             else modeToggleRequested = true;
         }
 
-        if (keyboard.consume(EditorAction::GizmoTranslate)) viewportPanel.setOperation(kGizmoTranslate);
-        if (keyboard.consume(EditorAction::GizmoRotate))    viewportPanel.setOperation(kGizmoRotate);
-        if (keyboard.consume(EditorAction::GizmoScale))     viewportPanel.setOperation(kGizmoScale);
+        if (keyboard.consume(EditorAction::GizmoTranslate)) viewportPanel.switchMode(Mode::Transform,kGizmoTranslate);
+        if (keyboard.consume(EditorAction::GizmoRotate))    viewportPanel.switchMode(Mode::Transform,kGizmoRotate);
+        if (keyboard.consume(EditorAction::GizmoScale))     viewportPanel.switchMode(Mode::Transform,kGizmoScale);
 
         if (keyboard.consume(EditorAction::ToggleGizmoSpace)) {
             viewportPanel.setLocalSpace(!viewportPanel.isLocalSpace());
@@ -594,9 +633,13 @@ namespace editor {
             };
             appendTab("Sculpt Layers","World Outliner","Details");
             appendTab("Voxel Fields","World Outliner","Details");
+            appendTab("Terrain Layers","Voxel Fields","World Outliner");
+            appendTab(AssetBrowser::title,"Content Browser","Console");
             appendTab("Sculpt Brushes","Sculpt","Console");
             appendTab("Paint Brushes","Sculpt Brushes","Console");
+            appendTab("Placer","Sculpt Brushes","Console");
             appendTab("Inspection","Sculpt Brushes","Console");
+            appendTab("Procedural Materials","Sculpt Brushes","Console");
         }
 #endif
         ImGui::DockSpace(dockspaceId, ImVec2(0.0f, -reserved), ImGuiDockNodeFlags_None);
@@ -623,9 +666,12 @@ namespace editor {
                 std::clamp(340.f/(size.x*.72f),.22f,.36f),nullptr,&centre);
             ImGui::DockBuilderDockWindow("Sculpt Brushes",left);
             ImGui::DockBuilderDockWindow("Paint Brushes",left);
+            ImGui::DockBuilderDockWindow("Placer",left);
             ImGui::DockBuilderDockWindow("Inspection",left);
+            ImGui::DockBuilderDockWindow("Procedural Materials",left);
             ImGui::DockBuilderDockWindow("Sculpt Layers",rightTop);
             ImGui::DockBuilderDockWindow("Voxel Fields",rightTop);
+            ImGui::DockBuilderDockWindow("Terrain Layers",rightTop);
         }
         ImGui::DockBuilderDockWindow("Viewport", centre);
         ImGui::DockBuilderDockWindow("World Outliner", rightTop);
@@ -639,7 +685,7 @@ namespace editor {
         // Preserve the viewport toolbar on a fresh layout. A floating cache
         // window would cover both the spline and collision controls on CUDA.
         ImGui::DockBuilderDockWindow("Geometry Cache", bottom);
-        ImGui::DockBuilderDockWindow("Content Browser", bottom);
+        ImGui::DockBuilderDockWindow(AssetBrowser::title, bottom);
         ImGui::DockBuilderDockWindow("Console", bottom);
         ImGui::DockBuilderDockWindow("Performance Profiler", bottom);
 
@@ -668,6 +714,14 @@ namespace editor {
             const bool editingTerrain = viewportPanel.isSculptMode();
             const auto item = [&](EditorAction action, const char* label, const char* detail, bool available) {
                 std::string text = label;
+#ifdef VOXEL_DX12_ONLY
+                if(procedural.ownsHistory()) {
+                    text+=" material edit";
+                    if(ImGui::MenuItem(text.c_str(),keyboard.labelFor(action),false,
+                       editable && procedural.canHistory(action==EditorAction::Redo))) menuHistory=action;
+                    return;
+                }
+#endif
                 if (viewportPanel.isFieldMode()) text += " field stroke";
                 else if (editingTerrain) text += " terrain edit";
                 else if (detail) text += std::string(" ") + detail;
@@ -691,12 +745,14 @@ namespace editor {
             ImGui::MenuItem("Sculpt Layers", nullptr, &w.showLayers);
             ImGui::MenuItem("Voxel Fields", nullptr, &w.showFields);
             ImGui::MenuItem("Sculpt Brushes", nullptr, &w.showSculpt);
+            if(ImGui::MenuItem("Placer",nullptr,&viewportPanel.placerOpen)) viewportPanel.revealPlacer=viewportPanel.placerOpen;
             ImGui::MenuItem("Paint Brushes", nullptr, &w.showPaint);
             ImGui::MenuItem("Inspection", nullptr, &w.showInspection);
+            procedural.menu();
             ImGui::MenuItem("Toolbar labels", nullptr, &w.captions);
 #endif
             ImGui::MenuItem("Details",           nullptr, &showDetails);
-            if (!kProceduralEditor) ImGui::MenuItem("Content Browser", nullptr, &showContentBrowser);
+            ImGui::MenuItem(AssetBrowser::title, nullptr, &showContentBrowser);
             ImGui::MenuItem("Console",           nullptr, &showConsole);
             ImGui::MenuItem("Statistics",        nullptr, &showStatistics);
             ImGui::MenuItem("Viewport Settings", nullptr, &showViewportSettings);
@@ -724,6 +780,10 @@ namespace editor {
                 showOutliner=showDetails=true;
                 if(kProceduralEditor) {
                     viewportPanel.workspace={};
+                    showContentBrowser=true;
+#ifdef VOXEL_DX12_ONLY
+                    procedural.showLayers=true;
+#endif
                     showGeometryCache=showStatistics=showProfiler=showMaterials=showLighting=showConsole=false;
                     showViewportSettings=showCameraPanel=showWorldSettings=false;
                 }
@@ -786,27 +846,34 @@ namespace editor {
 #ifdef VOXEL_DX12_ONLY
             const bool available=terrain && camera && currentMode==EditorMode::Edit &&
                 !terrain->busy() && !(scene && scene->fileBusy()) && !keyboard.modalActive() &&
+                !viewportPanel.manipulating() && !sceneHierarchy.splines.dragging() && !keyboard.strokeDown() &&
+                !ImGui::IsMouseDown(1) && !ImGui::IsMouseDown(2) &&
                 !viewportPanel.sectionGizmo.dragging() && !viewportPanel.boxGizmo.dragging();
             ImGui::BeginDisabled(!available);
-            auto manipulator=[&](const char* title,int operation,EditorAction key) {
-                bool on=!viewportPanel.isSculptMode() && !viewportPanel.isPickMode() &&
-                    !sceneHierarchy.splines.active() && viewportPanel.operation()==operation;
-                if(on) ImGui::PushStyleColor(ImGuiCol_Button,kAccentDim);
-                if(ImGui::Button(title)) {
-                    sceneHierarchy.splines.finish();
-                    viewportPanel.setSculptMode(false);
-                    viewportPanel.setPickMode(false);
-                    viewportPanel.setOperation(operation);
-                    viewportPanel.workspace.focusViewport=true;
+            using Mode=ViewportPanel::Mode;
+            auto tool=[&](const char* title,Mode mode,int operation,EditorAction key,SectionReplay::Widget id) {
+                const bool on=viewportPanel.editMode()==mode && !viewportPanel.isPickMode() &&
+                    !sceneHierarchy.splines.active() && (!operation || viewportPanel.operation()==operation);
+                if(on) {
+                    ImGui::PushStyleColor(ImGuiCol_Button,rgba(88,213,205));
+                    ImGui::PushStyleColor(ImGuiCol_Text,rgba(10,25,29));
                 }
-                if(on) ImGui::PopStyleColor();
+                if(ImGui::Button(title)) viewportPanel.switchMode(mode,operation);
+                if(on) ImGui::PopStyleColor(2);
+                sectionReplay().widget(id);
                 ImGui::SetItemTooltip("%s    %s",title,keyboard.labelFor(key));
             };
-            manipulator("Move",kGizmoTranslate,EditorAction::GizmoTranslate);
+            tool("Selection",Mode::Selection,0,EditorAction::SelectMode,SectionReplay::Selection);
             ImGui::SameLine();
-            manipulator("Rotate",kGizmoRotate,EditorAction::GizmoRotate);
+            tool("Move",Mode::Transform,kGizmoTranslate,EditorAction::GizmoTranslate,SectionReplay::Move);
             ImGui::SameLine();
-            manipulator("Scale",kGizmoScale,EditorAction::GizmoScale);
+            tool("Rotate",Mode::Transform,kGizmoRotate,EditorAction::GizmoRotate,SectionReplay::Rotate);
+            ImGui::SameLine();
+            tool("Scale",Mode::Transform,kGizmoScale,EditorAction::GizmoScale,SectionReplay::Scale);
+            ImGui::SameLine();
+            tool("Brushes",Mode::Brushes,0,EditorAction::Activate,SectionReplay::Brushes);
+            ImGui::SameLine();
+            tool("Placer",Mode::Placer,0,EditorAction::Placer,SectionReplay::Placer);
             bool wasBrushing=viewportPanel.isSculptMode();
             if(terrain && camera) terrain->toolbar(*camera,viewportPanel,keyboard);
             if(!wasBrushing && viewportPanel.isSculptMode()) sceneHierarchy.splines.finish();
@@ -874,13 +941,27 @@ namespace editor {
         auto slider=[&](const char* label,float& v,float limit,float lo=0.f) {
             return ImGui::SliderFloat(label,&v,lo,limit,"%.3f",clamp);
         };
+#ifdef VOXEL_DX12_ONLY
+        // Explicit material assignments control the ridge selection in bound mode.
+        const bool bound=s.preset==0 && !isolith::materials::current().layers.empty();
+        ImGui::BeginDisabled(bound);
+#endif
         bool bake=ImGui::Checkbox("Reddish Granite on ridges", &s.granite);
+#ifdef VOXEL_DX12_ONLY
+        ImGui::EndDisabled();
+        if(bound) ImGui::TextDisabled("Edit assignments in Terrain Layers");
+        else
+#endif
         ImGui::TextDisabled("Ridge preset    %s",s.granite?"Reddish Granite":"Sandstone");
         bake |= ImGui::Combo("Distribution",&s.preset,
             "Bound fields\0Rock 07\0Ridge preset\0Talus\0Sand\0Rounded gravel\0");
         bake |= slider("Global tiling",s.tiling,8,1);
         ImGui::TextDisabled("One study unit = %.2f m",128.f/s.tiling);
-        bake |= ImGui::SliderInt("Global octaves",&s.octaves,1,20,"%d",clamp);
+        const auto* startup=std::getenv("ISOLITH_GEO_GENERATOR");
+        const char* generators[]={startup && !std::strcmp(startup,"P7a") ?
+            "P7a (startup)" : "P14b (startup)","P14b","P7a"};
+        bake |= ImGui::Combo("Generator",&s.generator,generators,3);
+        bake |= ImGui::SliderInt("Octave limit",&s.octaves,1,20,"%d",clamp);
         bake |= ImGui::Combo("Finest material LOD",&s.refinement,
             "0   /   16 per geometry voxel\0-1   /   32\0-2   /   64\0-3   /   128\0-4   /   256\0-5   /   512\0");
         bake |= ImGui::InputInt("Site seed",&s.seed);
@@ -1106,7 +1187,23 @@ namespace editor {
                 } else ImGui::TextColored(rgba(255,156,80),"Sculpt    %s",terrain->targetLabel().c_str());
             } else
 #endif
-            ImGui::TextDisabled(currentMode == EditorMode::Play ? "Simulating" : "Ready");
+            ImGui::TextDisabled("%s",currentMode == EditorMode::Play ? "Simulating" :
+                viewportPanel.editMode()==ViewportPanel::Mode::Placer ? "Placer" :
+                viewportPanel.editMode()==ViewportPanel::Mode::Transform ?
+                (viewportPanel.operation()==kGizmoTranslate?"Move":viewportPanel.operation()==kGizmoRotate?"Rotate":"Scale") : "Selection");
+            ImGui::SameLine();
+            using A=EditorAction;
+            if(ImGui::IsMouseDown(1) && !keyboard.strokeDown() && !keyboard.modalActive())
+                ImGui::TextDisabled("Camera    WASD + QE");
+            else if(keyboard.modalActive())
+                ImGui::TextDisabled("%s confirm   %s cancel",keyboard.labelFor(A::ConfirmModal),keyboard.labelFor(A::CancelModal));
+            else if(viewportPanel.isSculptMode())
+                ImGui::TextDisabled("%s radius   %s strength   %s hardness   %s cancel",
+                    keyboard.labelFor(A::AdjustRadius),keyboard.labelFor(A::AdjustStrength),
+                    keyboard.labelFor(A::AdjustHardness),keyboard.labelFor(A::Cancel));
+            else ImGui::TextDisabled("%s select   %s move   %s rotate   %s scale   %s brushes",
+                keyboard.labelFor(A::SelectMode),keyboard.labelFor(A::GizmoTranslate),keyboard.labelFor(A::GizmoRotate),
+                keyboard.labelFor(A::GizmoScale),keyboard.labelFor(A::Activate));
 
             ImGui::SameLine();
             ImGui::TextDisabled("|");

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <map>
 
 namespace renderer::grass {
 // Independent of the selected diagnostic field. One optional sparse correction
@@ -20,18 +21,21 @@ class GrassFields {
     static_assert(sizeof(Bucket)==16);
     uint64_t cursor=0;
     float eyeX=0,eyeZ=0;
-    bool limited=false,limitedMask=false;
+    bool limited=false;
+    struct Selection {
+        core::fields::Desc desc;
+        std::map<Key,uint64_t> rows;
+    } masks,colors;
     std::vector<U> tintRevisions;
     std::vector<core::fields::Change> tintChanges;
     U serial=0;
-    void append(Correction& out,const core::fields::Desc& d) {
+    void append(Correction& out,const core::fields::Desc& d,Selection& selected) {
         auto& db=core::fields::library();
         auto pages=db.directory(d.id);
         if(pages.empty()) return;
         const auto limit=std::min(d.gpuPages,16384u);
         if(pages.size()>limit) {
             limited=true;
-            if(d.role==core::fields::Role::Vegetation) limitedMask=true;
             auto distance=[&](Key k) {
                 const float x=d.origin[0]+(4*k.x+2.f)*d.pitch()-eyeX;
                 const float z=d.origin[2]+(4*k.z+2.f)*d.pitch()-eyeZ;
@@ -41,6 +45,7 @@ class GrassFields {
                 [&](const auto& a,const auto& b){return distance(a.key)<distance(b.key);});
             pages.resize(limit);
         }
+        selected.desc=d;
         std::copy_n(d.origin.data(),3,out.origin);
         out.pitch=d.pitch();
         out.linear=d.filter==core::fields::Filter::Linear;
@@ -51,9 +56,17 @@ class GrassFields {
         for(auto& page:pages) {
             Key k=page.key;
             U slot=(U(k.x)*73856093u ^ U(k.y)*19349663u ^ U(k.z)*83492791u)&(out.buckets-1);
-            while(bytes[out.offset+slot*16+12]) slot=(slot+1)&(out.buckets-1);
+            // Payloads are 256 bytes. For a table with >=16 buckets the
+            // low byte of every valid offset can be zero.
+            for(;;) {
+                U occupied;
+                std::memcpy(&occupied,bytes.data()+out.offset+slot*16+12,sizeof(occupied));
+                if(!occupied) break;
+                slot=(slot+1)&(out.buckets-1);
+            }
             core::fields::Page payload;
-            if(!db.read(d.id,k,payload)) continue;
+            if(!db.readRevision(d.id,page,payload)) continue;
+            selected.rows.emplace(k,page.revision);
             const Bucket entry{k,U(bytes.size())};
             std::memcpy(bytes.data()+out.offset+slot*16,&entry,sizeof(entry));
             // Four UNORM8 channels. Encode signed density relative to neutral
@@ -64,6 +77,28 @@ class GrassFields {
             }
         }
     }
+    // Diff the admitted pages, including eviction of an old correction
+    // when an edit or a camera move changes the near set.
+    void replace(GrassZones& zones,Selection& prior,Selection& next) {
+        using namespace core::fields;
+        auto dirty=[&](const Desc& d,Key k) {
+            const float edge=4*d.pitch(),halo=d.filter==Filter::Linear ? d.pitch() : 0;
+            const float x=d.origin[0]+k.x*edge,z=d.origin[2]+k.z*edge;
+            if(d.role==Role::Vegetation)
+                zones.invalidate(x-halo,z-halo,x+edge+halo,z+edge+halo);
+            else tintChanges.push_back({d.id,d.role,0,{x-halo,0,z-halo},{x+edge+halo,0,z+edge+halo}});
+        };
+        const auto& a=prior.desc;
+        const auto& b=next.desc;
+        const bool same=a.id==b.id && a.origin==b.origin && a.pitch()==b.pitch() && a.filter==b.filter;
+        for(auto& row:prior.rows)
+            if(!same || !next.rows.count(row.first)) dirty(a,row.first);
+        for(auto& row:next.rows) {
+            auto old=prior.rows.find(row.first);
+            if(!same || old==prior.rows.end() || old->second!=row.second) dirty(b,row.first);
+        }
+        prior=std::move(next);
+    }
 public:
     Correction vegetation,color;
     std::vector<uint8_t> bytes;
@@ -71,26 +106,20 @@ public:
         using namespace core::fields;
         auto& db=library();
         bool rebuild=limited && (std::abs(eyeX-x)>2 || std::abs(eyeZ-z)>2);
-        if(rebuild) {
-            if(limitedMask) zones.reset();
-            tintChanges.push_back({0,Role::Colormap,0,{-1.e30f,0,-1.e30f},{1.e30f,0,1.e30f}});
-        }
-        for(const auto& edit:db.changes(cursor)) {
-            if(edit.role==Role::Vegetation)
-                zones.invalidate(edit.lo[0],edit.lo[2],edit.hi[0],edit.hi[2]);
-            else if(edit.role==Role::Colormap) tintChanges.push_back(edit);
-            else continue;
-            rebuild=true;
-        }
+        for(const auto& edit:db.changes(cursor))
+            if(edit.role==Role::Vegetation || edit.role==Role::Colormap) rebuild=true;
         if(!rebuild) return false;
-        limited=limitedMask=false;
+        limited=false;
+        Selection nextMasks,nextColors;
         eyeX=x; eyeZ=z;
         bytes.clear();
         vegetation={}; color={};
         for(auto& d:db.list()) if(d.visible) {
-            if(d.role==Role::Vegetation && !vegetation.buckets) append(vegetation,d);
-            if(d.role==Role::Colormap && !color.buckets) append(color,d);
+            if(d.role==Role::Vegetation && !vegetation.buckets) append(vegetation,d,nextMasks);
+            if(d.role==Role::Colormap && !color.buckets) append(color,d,nextColors);
         }
+        replace(zones,masks,nextMasks);
+        replace(zones,colors,nextColors);
         return true;
     }
     void tag(std::vector<Chunk>& chunks,float edge) {

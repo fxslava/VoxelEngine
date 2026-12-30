@@ -84,7 +84,7 @@ namespace dxcompute {
         // Executable code is immutable. No queue, uploads or buffers are shared.
         struct Program {
             Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
-            Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+            Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline, frozen;
         };
         std::shared_ptr<Program> program_;
         void createPipeline(ID3D12Device* device);
@@ -117,6 +117,8 @@ namespace dxcompute {
         void updateBounds();
         Microsoft::WRL::ComPtr<ID3D12Device> device_;
         std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 3> uploads_;
+        // Never share writable descriptors with another queue or ring.
+        std::array<Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>, 3> views_;
         std::array<bool, 3> trimOnReuse_{};
     };
 }

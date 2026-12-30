@@ -15,6 +15,7 @@
 #include "editor/treemapLayout.h"
 #ifdef VOXEL_DX12_ONLY
 #include "editor/geometryPanel.h"
+#include "editor/proceduralPanel.h"
 #endif
 
 #include <DirectXMath.h>
@@ -311,6 +312,9 @@ namespace editor {
         bool showCacheTreemap    = false;
         bool showDensityCache    = false;
         bool showMaterials       = false;
+#ifdef VOXEL_DX12_ONLY
+        ProceduralPanel procedural;
+#endif
         void drawMaterials();
         bool showBitstreamCache  = false;
 

@@ -5,6 +5,7 @@
 #include "editor/editorScene.h"
 #include "geometry/library.h"
 #include "editor/materialRecipe.h"
+#include "material/proceduralAssetIO.h"
 #include "editor/sceneEdits.h"
 
 #include "compute/svo/csgTree.h"
@@ -558,6 +559,7 @@ namespace editor {
         clearSelection();
         scenePath.clear();
         material::load({});
+        isolith::materials::replaceDocument(isolith::materials::migrate());
         dirty = false;
     }
 
@@ -928,6 +930,12 @@ namespace editor {
             if (mappedSeed) candidate->ctx().emplace<core::fields::geology::Imported>();
             LOG_INFO("[Geology] Loaded four editable Mountain fields from {}",source.string());
         }
+        // Parse and validate the entire stack before replacing any live state.
+        // Legacy recipes use their effective granite setting after material::load.
+        if (document.contains("proceduralMaterials")) {
+            candidate->ctx().insert_or_assign(
+                isolith::materials::io::readStack(document.at("proceduralMaterials"),path));
+        }
         candidate->ctx().insert_or_assign(std::move(fields));
         auto edits = openEditsIn(directory);
         if (!edits || (document.contains("voxelSnapshot")
@@ -1020,11 +1028,12 @@ namespace editor {
                 recipe = material::capture(path);
             auto text = core::SceneSerializer::toJson(world, fs::path(path).stem().string());
             auto properties=captureLayerSettings(edits);
-            if (!properties.empty()) {
-                auto document=Json::parse(text);
-                document["voxelLayerSettings"]=std::move(properties);
-                text=document.dump();
-            }
+            auto document=Json::parse(text);
+            if (!properties.empty()) document["voxelLayerSettings"]=std::move(properties);
+            // Capture the same UI-thread revision as fields and terrain. No
+            // pointers into mutable editor state escape into the file job.
+            document["proceduralMaterials"]=isolith::materials::io::encode(isolith::materials::current());
+            text=document.dump();
             cancelFile = std::make_shared<std::atomic<bool>>(false);
             fileTask = std::async(std::launch::async, [path, text = std::move(text), edits, masks, colormap, fields=core::fields::library(),
                 recipe = std::move(recipe), revision = edits ? edits->generation() : 0,
@@ -1093,6 +1102,14 @@ namespace editor {
                         if (std::string(demo)=="off") display.display=core::fields::Display::Off;
                     }
                 }
+                auto* authored=world.ctx().find<isolith::materials::Stack>();
+                auto stack=authored ? std::move(*authored) : isolith::materials::migrate(
+                    core::fields::geology::bindings(fields),wave6::settings.granite);
+                LOG_INFO("[Procedural] {} {} assets, {} assignments, fallback={}",
+                         authored?"Loaded":"Migrated",stack.assets.size(),stack.layers.size(),
+                         core::uuidToString(stack.fallback));
+                if (authored) world.ctx().erase<isolith::materials::Stack>();
+                isolith::materials::replaceDocument(std::move(stack));
             } catch (...) {
                 world = std::move(previous);
                 selected = priorSelection;

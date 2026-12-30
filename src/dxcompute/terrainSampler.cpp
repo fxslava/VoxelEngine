@@ -35,6 +35,10 @@ public:
     }
 };
 
+ID3D12CommandQueue* submissionQueue(SamplerQueue& owner, ID3D12Device* device) {
+    return owner.get(device);
+}
+
 std::shared_ptr<SamplerQueue> makeSamplerQueue() {
     return std::make_shared<SamplerQueue>();
 }
@@ -49,6 +53,7 @@ namespace {
         ComPtr<ID3D12Resource> scratch, readback;
         UINT64 signal = 0;
         WorkerTimestamps timestamps;
+        bool inFlight = false;
 
         void initialize(ID3D12Device* device, SamplerQueue& shared) {
             queue = shared.get(device);
@@ -77,11 +82,13 @@ namespace {
             resourceTrace::track(readback.Get(), "Terrain sampler");
         }
 
-        bool sample(compute::svo::VoxelChunkKey key, uint8_t* dst, bool terrain) {
-            if (!dst || key.lod >= compute::svo::SVO_MAX_LODS) return false;
+        bool sample(compute::svo::VoxelChunkKey key, uint8_t* dst, bool terrain, bool halo = false) {
+            // A failed Signal or wait leaves the submission unretired. A
+            // queued request must never reset its allocator or remap its upload.
+            if (inFlight || !dst || key.lod >= compute::svo::SVO_MAX_LODS) return false;
             const Page p{key.x,key.y,key.z,key.lod,0,0};
             uint64_t version;
-            if (!source.stage(p,version,false,true,terrain)) return false;
+            if (!source.stage(p,version,halo,true,terrain)) return false;
             check(allocator->Reset(),"Reset");
             check(list->Reset(allocator.Get(),nullptr),"Reset");
             timestamps.begin(queue.Get(),list.Get());
@@ -96,6 +103,7 @@ namespace {
             check(list->Close(),"Close");
             ID3D12CommandList* lists[]{list.Get()};
             vgtrace::mark("Sampler submit",signal+1);
+            inFlight = true;
             queue->ExecuteCommandLists(1,lists);
             check(queue->Signal(fence.Get(),++signal),"Signal");
             {
@@ -105,18 +113,32 @@ namespace {
                 check(fence->SetEventOnCompletion(signal,nullptr),"SetEventOnCompletion");
             }
             if (fence->GetCompletedValue() != signal) throw std::runtime_error("DX12 sampler fence failed");
+            inFlight = false;
             timestamps.retire("GPU Sampler","Density sample + copy",signal);
             void* mapped;
             check(readback->Map(0,nullptr,&mapped),"Map");
             auto* src = static_cast<const uint32_t*>(mapped);
-            for (unsigned y=0; y<32; ++y)
-                for (unsigned z=0; z<32; ++z)
-                    for (unsigned x=0; x<32; ++x)
-                        dst[x+32*z+1024*y] = uint8_t(src[x+33*z+1089*y]);
+            const unsigned edge=halo ? 33 : 32;
+            for (unsigned y=0; y<edge; ++y)
+                for (unsigned z=0; z<edge; ++z)
+                    for (unsigned x=0; x<edge; ++x)
+                        dst[x+edge*(z+edge*y)] = uint8_t(src[x+33*z+1089*y]);
             const D3D12_RANGE noWrites{};
             readback->Unmap(0,&noWrites);
             return true;
         }
+    };
+}
+
+HaloSampler captureHaloSampler(const std::shared_ptr<SamplerQueue>& queue, ID3D12Device* device,
+                                const entt::registry& scene, compute::svo::VoxelDataProvider* provider) {
+    if (!device || !queue || !provider) return {};
+    auto sampler = std::make_shared<Sampler>();
+    sampler->source.initialize(device,scene);
+    sampler->source.setProvider(provider);
+    return [sampler, queue, gpu=ComPtr<ID3D12Device>(device)](auto key, auto& samples) {
+        if (!sampler->readback) sampler->initialize(gpu.Get(),*queue);
+        return sampler->sample(key,samples.data(),true,true);
     };
 }
 

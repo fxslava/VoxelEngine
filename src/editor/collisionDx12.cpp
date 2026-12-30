@@ -39,7 +39,7 @@ namespace editor {
             return ok;
         }
 
-        // All resources belong to one worker. No renderer queue, command allocator,
+        // Writable resources belong to one worker. No renderer queue, command allocator,
         // frame fence, descriptor heap, density page or mesh handle is shared.
         class Dx12Emitter final : public CollisionEmitter {
             ComPtr<ID3D12CommandQueue> queue;
@@ -80,12 +80,12 @@ namespace editor {
             }
 
         public:
-            bool initialize(ID3D12Device* device) {
-                D3D12_COMMAND_QUEUE_DESC desc{};
-                desc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
-                if (!device || FAILED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue))) ||
-                    FAILED(device->CreateCommandAllocator(desc.Type, IID_PPV_ARGS(&allocator))) ||
-                    FAILED(device->CreateCommandList(0, desc.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&list))) ||
+            bool initialize(ID3D12Device* device, ID3D12CommandQueue* submissions) {
+                constexpr auto type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+                queue = submissions;
+                if (!device || !queue || queue->GetDesc().Type != type ||
+                    FAILED(device->CreateCommandAllocator(type, IID_PPV_ARGS(&allocator))) ||
+                    FAILED(device->CreateCommandList(0, type, allocator.Get(), nullptr, IID_PPV_ARGS(&list))) ||
                     FAILED(list->Close()) ||
                     FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) ||
                     !buffer(device, upload, D3D12_HEAP_TYPE_UPLOAD, uploadBytes) ||
@@ -173,9 +173,9 @@ namespace editor {
         };
     }
 
-    std::unique_ptr<CollisionEmitter> makeCollisionEmitter(void* device) {
+    std::unique_ptr<CollisionEmitter> makeCollisionEmitter(void* device, ID3D12CommandQueue* submissions) {
         auto emitter = std::make_unique<Dx12Emitter>();
-        if (!emitter->initialize(static_cast<ID3D12Device*>(device))) return {};
+        if (!emitter->initialize(static_cast<ID3D12Device*>(device), submissions)) return {};
         return emitter;
     }
 }

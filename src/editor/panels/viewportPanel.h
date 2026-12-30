@@ -95,6 +95,7 @@ namespace editor {
         bool consumeAssetDrop(std::string& outUri);
 
         void pickAtPointer();
+        const BrushController& brushOwner() const { return *brushes; }
         void bindBrushes(BrushController& owner) { brushes=&owner; }
         bool isSculptMode() const { return brushes && brushes->armed(); }
         bool isFieldMode() const { return brushes && brushes->painting(); }

@@ -83,7 +83,7 @@ public:
     float spacing = .25f;
     bool voxel = false;
 
-    void draw(const EditorShortcuts& keys);
+    bool draw(const EditorShortcuts& keys);
     bool quickTools(const EditorShortcuts&,bool active);
     void handleCommands(EditorShortcuts& keys);
     std::string toolId() const;

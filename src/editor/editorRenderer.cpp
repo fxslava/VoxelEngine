@@ -1,6 +1,7 @@
 #include "core/vgTrace.h"
 #include "compute/svo/wave41Trace.h"
 #include "editor/editorRenderer.h"
+#include "editor/input/sectionReplay.h"
 #include "editor/input/cinematicPresets.h"
 #include "editor/input/shortcutReplay.h"
 #include "editor/input/splineReplay.h"
@@ -285,6 +286,9 @@ namespace editor {
                 io.AddMouseButtonEvent(0,replayDown);
                 io.AddMouseButtonEvent(1,replayRight);
                 io.AddKeyEvent(ImGuiKey_D,replayRight);
+#ifdef VOXEL_DX12_ONLY
+                sectionReplay().enqueueBrush(io);
+#endif
             }
             replay=false;
         }

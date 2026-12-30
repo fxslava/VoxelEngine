@@ -352,28 +352,29 @@ void SculptPalette::drawAlphas() {
     }
 }
 
-void SculptPalette::draw(const EditorShortcuts& keys) {
+bool SculptPalette::draw(const EditorShortcuts& keys) {
+    bool activated=false;
     auto label = [&](Action action) { return keys.labelFor(action); };
     const auto gap = ImGui::GetStyle().ItemSpacing.x;
     const float width = ImGui::GetContentRegionAvail().x;
     const float half = std::max(1.f,std::floor((width-gap)/2));
-    if(segment("Heightfield", !voxel, half)) setMode(false);
+    if(segment("Heightfield", !voxel, half)) { setMode(false); activated=true; }
     ImGui::SetItemTooltip("Edit the top surface of an imported heightfield layer.\nSwitch mode    %s",label(Action::ToggleRepresentation));
     ImGui::SameLine();
-    if(segment("Voxel", voxel, -1)) setMode(true);
+    if(segment("Voxel", voxel, -1)) { setMode(true); activated=true; }
     ImGui::SetItemTooltip("Sculpt volumes, overhangs and caves on a separate voxel layer.\nSwitch mode    %s",label(Action::ToggleRepresentation));
 
     const int columns = width < ImGui::GetFontSize()*10 ? 2 : 4;
     const float cell = std::max(1.f,std::floor((width-(columns-1)*gap)/columns));
     for(int i=0; i<8; ++i) {
         if(i%columns) ImGui::SameLine();
-        if(tile(tools[voxel][i],cell,i==selected[voxel],label(brushSlot(i)))) choose(voxel,i);
+        if(tile(tools[voxel][i],cell,i==selected[voxel],label(brushSlot(i)))) { choose(voxel,i); activated=true; }
     }
 
     bool browse=false;
     if(voxel) {
         const auto& clay=tools[1][8];
-        if(segment(clay.name,selected[1]==8,half)) choose(true,8);
+        if(segment(clay.name,selected[1]==8,half)) { choose(true,8); activated=true; }
         ImGui::SetItemTooltip("%s    %s\n%s",clay.name,label(brushSlot(8)),clay.hint);
         ImGui::SameLine();
         const auto alpha=std::string("Alpha   ")+(brush.projection.alpha ? brush.projection.alpha->name : "Solid");
@@ -490,5 +491,6 @@ void SculptPalette::draw(const EditorShortcuts& keys) {
         label(Action::Stroke), stamp ? "stamp" : "sculpt", label(Action::Invert),
         label(Action::TemporarySmooth), label(Action::Cancel));
     ImGui::TextDisabled("Previous    %s    Next    %s",label(Action::PreviousBrush),label(Action::NextBrush));
+    return activated;
 }
 }

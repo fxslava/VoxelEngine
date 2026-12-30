@@ -60,6 +60,10 @@ def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots
         env.update(ISOLITH_FIELDS_PANEL='1',ISOLITH_TRACE_INPUT='1',ISOLITH_SECTION_INPUT_TRACE=str(out/'input.csv'))
         if os.getenv('ISOLITH_COMPACT_WINDOW'):
             env['ISOLITH_COMPACT_WINDOW']='1'
+        if section_input=='brush':
+            env['ISOLITH_BRUSH_INPUT']='1'
+        if section_input=='materials':
+            env.update(ISOLITH_MATERIAL_EDITOR='1',ISOLITH_MATERIAL_DEMO='1')
         if section_input=='workspace':
             env['ISOLITH_WORKSPACE_INPUT']='1'
         if section_input=='box':

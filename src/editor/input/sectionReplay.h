@@ -15,11 +15,14 @@ class SectionReplay {
 public:
     bool enabled() const { return trace.is_open(); }
     void start();
+    void enqueueBrush(ImGuiIO&);
     void input(uint64_t,EditorRenderer&,ViewportPanel&);
     void sample(uint64_t,const ViewportPanel&,const EditorCamera&);
     enum Widget { Toggle, Paint, Sphere, Recenter, Box, InvertBox, Sculpt, Count };
     void widget(Widget);
 private:
+    int brushFrame=0;
+    bool brushRoute=false, materialRoute=false;
     bool boxRoute=false, workspaceRoute=false;
     ImVec2 anchorMouse{}, axis{};
     std::ofstream trace;

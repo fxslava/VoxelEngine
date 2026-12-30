@@ -944,10 +944,7 @@ struct TerrainPanel::Impl : BrushController {
                 if(ImGui::BeginTabItem("Brushes",nullptr,focusBrush ? ImGuiTabItemFlags_SetSelected : 0)) {
                     focusBrush=false;
                     importTab=false;
-                    const auto tool=palette.toolId();
-                    const auto voxel=palette.voxel;
-                    palette.draw(keys);
-                    if(!armed && (tool!=palette.toolId() || voxel!=palette.voxel)) {
+                    if(palette.draw(keys) && !armed) {
                         viewport.setSculptMode(true);
                         w.brushes(false,true);
                     }

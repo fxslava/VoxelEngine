@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 from statistics import median
+import numpy as np
 from PIL import Image, ImageChops, ImageStat
 from w9_run import run
 from w111_run import MOUNTAIN, view, shot
@@ -67,10 +68,16 @@ def gallery(root):
     for key,item in data.items():
         item["extraUploadBytes"]=item["uploadBytes"]-data["geology"]["uploadBytes"]
         item["differenceVsGeology"]={}
+        item["meanLinearDifferenceVsSource"]={}
         for view,img in item["captures"].items():
             with Image.open(root/key/img) as a, Image.open(root/"geology"/data["geology"]["captures"][view]) as b:
                 diff=ImageChops.difference(a.convert("RGB"),b.convert("RGB"))
                 item["differenceVsGeology"][view]=round(sum(ImageStat.Stat(diff).mean)/3,3)
+                with Image.open(root/"source"/data["source"]["captures"][view]) as source:
+                    def mean_linear(image):
+                        encoded=np.asarray(image.convert("RGB"),dtype=np.float64)/255
+                        return (encoded**2.2).mean(axis=(0,1))
+                    item["meanLinearDifferenceVsSource"][view]=round(float(np.abs(mean_linear(a)-mean_linear(source)).mean()),5)
     (root/"summary.json").write_text(json.dumps(data,indent=2))
     table="".join(f'<tr><td>{VARIANTS[v]}</td><td>{d["gpuUsPerPage"]:.3f}</td>'
                   f'<td>{d["extraUploadBytes"]/1048576:.2f}</td><td>{d["editInvalidateUs"]/1000:.2f}</td>'
@@ -99,6 +106,21 @@ A final eight-metre mask edit measures accumulated invalidation and edit work ov
 Upload memory is the allocated field buffer difference across the frame ring. Timings are a single replay per variant.</p>
 <table><tr><th>Variant</th><th>µs / page</th><th>Extra MiB</th><th>Invalidation ms</th><th>Edit jobs</th><th>Edit bake ms</th></tr>"""+table+"""
 </table><p><a href="summary.json">Measurements and frame index</a></p>"""
+    score="".join("<tr><td>"+name+"</td>"+"".join(
+        f'<td>{data[v]["meanLinearDifferenceVsSource"][name]:.3f}</td>'
+        for v in ("geology","palette","spatial","combined"))+"</tr>" for name in VIEWS)
+    page+="""
+<h2>Mean appearance</h2><p>Mean absolute difference between the three frame-average RGB channels
+and the source rendering, after decoding the capture with gamma 2.2. Lower is closer.
+These are whole shaded frames, including any background. They do not measure pixel alignment or raw albedo.</p>
+<table><tr><th>View</th><th>Geology</th><th>Palette</th><th>Colorization</th><th>Combined</th></tr>"""+score+"</table>"
+    previews=[("Wave 14","preview/before"),("Embedded","preview/embedded"),("Detached","preview2/detached")]
+    if all((root.parent/p/"frame-65.png.ui.png").exists() for _,p in previews):
+        page+='<h2>Material preview</h2><div style="grid-template-columns:repeat(3,1fr)">'
+        for title,folder in previews:
+            src="../"+folder+"/frame-65.png.ui.png"
+            page+=f'<a href="{src}"><img src="{src}" alt="{title}">{title}</a>'
+        page+='</div>'
     picker="""<style>
 #compare{max-width:1024px;margin:26px auto}#compare label{display:inline-block;margin:0 10px 12px 0}
 #compare select{background:#263337;color:#faf8ee;border:1px solid #4f6966;border-radius:4px;padding:8px}

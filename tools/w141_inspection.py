@@ -18,11 +18,21 @@ def preview(out, binary, detached):
             f"DetachedPreview={int(detached)}\n")
     (prefs/"material.ini").write_text(layout)
     os.environ.update(ISOLITH_DRED='1',ISOLITH_MATERIAL_STRESS="0")
+    # Select the private ImGui layout used by viewport qualification, with
+    # the scripted window resize sequence explicitly disabled.
+    if detached:
+        os.environ["ISOLITH_GEO_RESIZE_TEST"]="0"
     if not run(binary,out,"assets/scenes/Mountain.scene",65,EYE,shots=True,
                section_input="stress",prefs=prefs):
         raise RuntimeError(out)
     if not (out/"frame-65.png.ui.png").exists():
         raise RuntimeError("Missing material editor screenshot")
+    if detached:
+        import re
+        log=(out/"engine.log").read_text(encoding="utf-8-sig",errors="replace")
+        widths=re.findall(r"\[Material preview\].*width=(\d+)",log)
+        if not widths or max(map(int,widths))<500:
+            raise RuntimeError("Preview did not expand into the requested dock")
 
 
 def spline(out):
@@ -47,9 +57,12 @@ if __name__=="__main__":
     parser.add_argument("out",type=Path)
     parser.add_argument("--baseline",type=Path)
     parser.add_argument("--splines",action="store_true")
+    parser.add_argument("--detached",action="store_true")
     args=parser.parse_args()
     base=args.out.resolve()
-    if args.splines:
+    if args.detached:
+        preview(base/"detached",runtime,True)
+    elif args.splines:
         spline(base/"spline")
     else:
         if args.baseline:

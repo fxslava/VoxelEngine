@@ -1,6 +1,7 @@
 #ifdef VOXEL_DX12_ONLY
 #include "editor/input/sectionReplay.h"
 #include "editor/input/fieldReplay.h"
+#include "editor/paintTools.h"
 #include "editor/editorRenderer.h"
 #include "editor/panels/viewportPanel.h"
 #include "editor/editorCamera.h"
@@ -28,6 +29,12 @@ void SectionReplay::start() {
     materialRoute=std::getenv("ISOLITH_MATERIAL_DEMO")!=nullptr;
     brushRoute=std::getenv("ISOLITH_BRUSH_INPUT")!=nullptr;
     placerRoute=std::getenv("ISOLITH_PLACER_INPUT")!=nullptr;
+    paintRoute=std::getenv("ISOLITH_PAINT_INPUT")!=nullptr;
+    if(paintRoute) {
+        trace<<"frame,paint,tool,field,target,layer,channel,display,visualization,view,section,box,stroke,revision,"
+               "pages,operation,materialRevision,colors,assigned,hover,focus,paintEnabled,locked,role,mask,undoLayer,redoLayer\n";
+        return;
+    }
     if(placerRoute || brushRoute || materialRoute) {
         trace<<"frame,sculpt,paint,hover,field,stroke,revision,operation,radius,strength,hardness,adjusting,phase,mode,operationId,section,box,view,x,y,z,yaw,focused,sculpt_enabled,paint_enabled,paint_target,anchor_valid,anchor_x,anchor_y,anchor_z\n";
         return;
@@ -55,6 +62,16 @@ void SectionReplay::widget(Widget id) {
 }
 
 void SectionReplay::enqueueBrush(ImGuiIO& io) {
+    if(paintRoute) {
+        const int f=brushFrame;
+        const bool undo=f==79 || f==168 || f==244 || f==304;
+        io.AddKeyEvent(ImGuiMod_Ctrl,undo || f==259);
+        io.AddKeyEvent(ImGuiKey_Z,undo);
+        io.AddKeyEvent(ImGuiKey_Y,f==259);
+        io.AddKeyEvent(ImGuiKey_P,f==94 || f==110 || f==320);
+        io.AddKeyEvent(ImGuiKey_2,f==274);
+        return;
+    }
     if(placerRoute) {
         io.AddKeyEvent(ImGuiKey_Escape,brushFrame==129);
         io.AddKeyEvent(ImGuiMod_Ctrl,brushFrame==136 || brushFrame==143);
@@ -92,10 +109,28 @@ void SectionReplay::input(uint64_t n,EditorRenderer& renderer,ViewportPanel& vie
     }
     if(n==1) viewport.showFields=true;
     const int f=int(n);
-    if(!boxRoute && !brushRoute && !materialRoute && !placerRoute && f==106) viewport.workspace.revealInspection=true;
+    if(!boxRoute && !paintRoute && !brushRoute && !materialRoute && !placerRoute && f==106) viewport.workspace.revealInspection=true;
     const auto o=viewport.imageOrigin(), s=viewport.imageExtent();
     ImVec2 pos{o.x+s.x*.5f,o.y+s.y*.5f};
     bool left=false,right=false;
+    if(paintRoute) {
+        // Use the preceding frame's on-screen widget bounds. Nothing in
+        // this route selects a target, edits fields or changes brush state.
+        brushFrame=f;
+        struct Click { int frame; Widget id; };
+        constexpr Click clicks[]={{21,FirstMask},{36,Paint},{49,PaintTarget},{55,SecondMask},
+            {123,LayerBrush},{184,ColorBrush},{198,CreateColor},{212,UndoColor},{218,RedoColor}};
+        for(auto point:clicks) if(f>=point.frame-2 && f<=point.frame+2) {
+            pos=targets[point.id];
+            left=f==point.frame;
+        }
+        for(int start:{63,139,224,278}) if(f>=start && f<start+8) {
+            pos.x+=(f-start-3)*6.f;
+            left=true;
+        }
+        renderer.replayMouse(pos,left);
+        return;
+    }
     if(placerRoute) {
         brushFrame=f;
         if(f<26) { pos=targets[Placer]; left=f==21; }
@@ -136,7 +171,7 @@ void SectionReplay::input(uint64_t n,EditorRenderer& renderer,ViewportPanel& vie
         else if(f<66) pos=ui[FieldReplay::Composite];
         else if(f<75 || (f>=89 && f<95)) pos=targets[Toggle];
         else if(f<89) pos=ui[FieldReplay::Lit];
-        else if(f<104) pos=targets[Paint];
+        else if(f<104) pos=targets[LayerBrush];
         else pos.x+=float(std::clamp(f-116,-6,9))*8.f;
         left=f==17 || f==26 || f==34 || f==41 || f==50 || f==58 ||
              f==70 || f==77 || f==84 || f==91 || f==98 || (f>=111 && f<125);
@@ -207,6 +242,20 @@ void SectionReplay::sample(uint64_t n,const ViewportPanel& viewport,const Editor
     const auto anchor=viewport.sectionGizmo.anchor();
     const auto eye=camera.getPosition();
     const auto stats=library().stats(view.selected);
+    if(paintRoute) {
+        const auto& w=viewport.workspace;
+        const auto& paint=viewport.brushOwner().paint;
+        const auto& stack=isolith::materials::current();
+        auto* row=paintLayer(w.paintTool,w.selection,stack);
+        trace<<n<<','<<viewport.isFieldMode()<<','<<int(w.paintTool)<<','<<view.selected<<','<<paint.target
+             <<','<<w.selection.layer<<','<<w.selection.channel<<','<<int(view.display)<<','<<int(view.visualization())
+             <<','<<int(viewport.renderMode())<<','<<view.section<<','<<view.box.enabled<<','<<painter().active()
+             <<','<<stats.revision<<','<<stats.pages<<','<<int(paint.brush.op)<<','<<isolith::materials::revision()
+             <<','<<stack.colors.size()<<','<<(row?row->field:0)<<','<<state.hovered<<','<<state.focused
+             <<','<<viewport.paintEnabled()<<','<<paint.locked<<','<<int(library().get(paint.target).role)
+             <<','<<paint.brush.mask<<','<<w.undoPaintLayer<<','<<w.redoPaintLayer<<'\n';
+        return;
+    }
     if(placerRoute || brushRoute || materialRoute) {
         const auto& c=viewport.brushOwner();
         const auto& b=c.paint.brush;

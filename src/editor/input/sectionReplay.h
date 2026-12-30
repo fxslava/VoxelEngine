@@ -14,17 +14,18 @@ class EditorCamera;
 class SectionReplay {
 public:
     bool enabled() const { return trace.is_open(); }
-    bool sectionOnly() const { return enabled() && !boxRoute && !workspaceRoute && !brushRoute && !materialRoute && !reloadRoute && !placerRoute; }
+    bool sectionOnly() const { return enabled() && !boxRoute && !workspaceRoute && !paintRoute && !brushRoute && !materialRoute && !reloadRoute && !placerRoute; }
     void start();
     void enqueueBrush(ImGuiIO&);
     void input(uint64_t,EditorRenderer&,ViewportPanel&);
     void sample(uint64_t,const ViewportPanel&,const EditorCamera&);
-    enum Widget { Toggle, Paint, LayerBrush, ColorBrush, CreateColor, Sphere, Recenter, Box, InvertBox, Sculpt, Selection, Move, Rotate, Scale, Brushes, Placer, PlaceRotate, Count };
+    enum Widget { Toggle, Paint, LayerBrush, ColorBrush, CreateColor, UndoColor, RedoColor,
+                  FirstMask, PaintTarget, SecondMask, Sphere, Recenter, Box, InvertBox, Sculpt, Selection, Move, Rotate, Scale, Brushes, Placer, PlaceRotate, Count };
     void widget(Widget);
 private:
     int brushFrame=0;
     bool brushRoute=false, materialRoute=false, reloadRoute=false;
-    bool placerRoute=false;
+    bool placerRoute=false,paintRoute=false;
     bool boxRoute=false, workspaceRoute=false;
     ImVec2 anchorMouse{}, axis{};
     std::ofstream trace;

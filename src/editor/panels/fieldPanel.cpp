@@ -517,6 +517,7 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
                     if(d.id==selected) select(viewport,0);
                     else { select(viewport,d.id); inspect(); }
                 }
+                if(&d==&rows.front()) sectionReplay().widget(SectionReplay::FirstMask);
                 if(d.id==selected && viewport.workspace.scrollField) {
                     ImGui::SetScrollHereY(.5f);
                     viewport.workspace.scrollField=false;
@@ -900,10 +901,12 @@ void FieldPanel::drawBrushes(EditorScene& scene,ViewportPanel& v,const EditorCam
             ImGui::SetNextItemWidth(-1);
             if(ImGui::BeginCombo("##paintTarget",!d.id ? prompt : row ? row->name.c_str() : d.name.c_str())) {
                 if(mask) {
+                    unsigned index=0;
                     for(auto& field:data.list()) {
                         if(color(field.role)) continue;
                         ImGui::PushID(std::to_string(field.id).c_str());
                         if(ImGui::Selectable(field.name.c_str(),d.id==field.id)) select(v,field.id);
+                        if(++index==2) sectionReplay().widget(SectionReplay::SecondMask);
                         ImGui::PopID();
                     }
                 } else {
@@ -921,6 +924,7 @@ void FieldPanel::drawBrushes(EditorScene& scene,ViewportPanel& v,const EditorCam
                 }
                 ImGui::EndCombo();
             }
+            sectionReplay().widget(SectionReplay::PaintTarget);
             if(!d.id && tool==PaintTool::Colorize) {
                 const bool bind=selected.id && color(selected.role) && !w.selection.references;
                 ImGui::TextWrapped("Choose an enabled color layer with an editable color field.");
@@ -936,8 +940,14 @@ void FieldPanel::drawBrushes(EditorScene& scene,ViewportPanel& v,const EditorCam
                 ImGui::TextWrapped("Empty mask. Showing its default value until the first stroke.");
             if(row && d.id) ImGui::TextDisabled("Field   %s",d.name.c_str());
             if(tool==PaintTool::Colorize) {
-                if(w.undoPaintLayer && ImGui::SmallButton("Undo layer creation")) w.paintLayerHistory=-1;
-                if(w.redoPaintLayer && ImGui::SmallButton("Redo layer creation")) w.paintLayerHistory=1;
+                if(w.undoPaintLayer) {
+                    if(ImGui::SmallButton("Undo layer creation")) w.paintLayerHistory=-1;
+                    sectionReplay().widget(SectionReplay::UndoColor);
+                }
+                if(w.redoPaintLayer) {
+                    if(ImGui::SmallButton("Redo layer creation")) w.paintLayerHistory=1;
+                    sectionReplay().widget(SectionReplay::RedoColor);
+                }
                 if(!w.paintNotice.empty()) ImGui::TextWrapped("%s",w.paintNotice.c_str());
             }
             if(ImGui::Button("Undo")) owner.requestHistory(false);

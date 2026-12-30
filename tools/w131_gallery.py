@@ -17,6 +17,12 @@ def pair(title, left, right, note, ui=True):
         folders = sorted(root.glob(case), key=lambda f:f.stat().st_mtime, reverse=True)
         for folder in folders:
             picture = folder / (f'frame-{n}.png'+('.ui.png' if ui else ''))
+            if picture.is_file() and (folder/'args.json').is_file():
+                log = (folder/'engine.log').read_text(encoding="utf-8-sig",errors="replace")
+                if 'Frame limit reached' in log and '[error]' not in log:
+                    paths.append(dict(src=picture.relative_to(root).as_posix(), name=label,
+                                      build='Clay replay', frame=n))
+                    break
             if picture.is_file() and (folder/'run.json').is_file():
                 receipt = json.loads((folder/'run.json').read_text())
                 if not receipt['ok']:

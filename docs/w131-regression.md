@@ -1,0 +1,31 @@
+# Wave 13.1 on Intel UHD 630
+
+This development branch starts at the Wave 13 implementation bf3c2734 and includes the later handoff b1f13343. All seven original worker tips are contained in that history. S02 remains held. The slot manager has no ownership transfer action. The private development checkout is S03, session w131-01a2c677, branch feature/w13.1-material-authoring. The lease records the verified implementation commit as its base. All S03 worktrees were fast-forwarded to the handoff before editing.
+
+## Review
+
+Open the slot's reports/index.html for original images and a movable divider. LaunchMountain.cmd and LaunchMountainCaves.cmd use the normal cameras. MaterialsMountain.cmd opens the material workspace at the ridge. The launchers validate the lease, branch and input manifest, isolate editor settings, enable DRED and acquire the adapter lock. Close one editor before opening another. The build uses Release with VOXEL_ENABLE_CUDA=OFF. Its FetchContent inputs use the read-only S02/deps sources. Preserve S02 for rebuilding. Runtime content resolves through the verified primary and Git LFS input map. Scenes, journals and preferences are private to the development run.
+
+[Controls](w13-editor.md) · [Material authoring](w131-layers.md) · [Palette compilation](w131-assets.md) · [Placer](w131-placer.md) · [Inspection](w131-cuts.md) · [Alpha mapping](w131-alpha.md)
+
+## Data flow
+
+The Asset Manager indexes files, verified mapped inputs, document assets and technical primitives. A geological asset has a portable v2 representation and no terrain references. Scene-level assignments select the fallback, ordered geological rows and distribution records. The preview reads a working copy. Publication copies the selected asset into the terrain document, increments its revision and invalidates affected mask footprints. Only the current revision enters each frame upload. Scene replacement clears per-document history. The same geometry is reused across material changes.
+
+A preview uses a private 96 by 96 interactive texture, 192 by 192 refinement texture and 272 by 168 shaded output. The first update samples a complete interactive atlas. The next four dispatches write 48 rows each. Each visible frame evaluates at most 9,216 generator samples for the preview. Shape, generator, radius or parameter changes supersede unfinished work. A partially refined atlas never reaches the lighting pass. The view and light can move during refinement. A stationary camera and completed sample record no further preview dispatches. The terrain pool, feedback, requests and stamps are independent. GPU resource transitions and ImGui rendering share the ordered graphics command list. No synchronous readback is needed.
+
+On terrain the [Wave 13 publication protocol](w13-page-invalidation.md) still separates camera and BrushFirst work. P14b, CoverageFirst, a 600 µs camera target and 8× feedback per axis remain the defaults. The target covers variable generation work and does not guarantee frame time. Changing the generator requires a new base of compatible pages. An edit spanning a large mask can temporarily expose coarser ancestors.
+
+## Device investigation
+
+The workstation reports Intel UHD Graphics 630 driver 31.0.101.2141. Three S02 failures in reports/brush/brush, reports/physics-final/Mountain/reopened and reports/ordered/Mountain/stock recorded DXGI_ERROR_DEVICE_HUNG (0x887A0006). Each failed during Mountain warm-up. These logs do not establish that a material slider, a collision task or a particular dispatch caused removal. DRED returned 0x887A0004 with no usable list or fault address. The native entry point recognized --dred but ignored the ISOLITH_DRED environment variable used by the physics harness. The variable had been handled only on a different compile path.
+
+The native entry point now accepts either form before device creation, requests breadcrumb context when available, and records the last available marker per incomplete command list. Planning, each generation domain, scatter, repairs, detail and preview sampling have distinct markers. The existing diagnostics also report removal reason, incomplete lists, fault address and live and recently freed allocations. Retain the runtime logs/dx12-errors.log and dx12-session.log along with each failing run. No Windows timeout or driver setting was changed.
+
+* The renderer uses per-backbuffer allocators and dynamic uploads after its graphics fence. The geology ring replaces a grown field view only on reuse of that retired ring. The new preview keeps fixed textures across revisions and transitions them on the direct queue. No per-edit descriptor replacement is necessary. A separate shutdown hazard in asynchronous asset decode was addressed by joining loaders before retiring the upload queue.
+* The planner and repair stages use UAV barriers, and the argument buffer transitions from UAV to indirect and back. The two domains target disjoint slots. The argument writer checks total and camera counts against the two grants before subtraction, and detail dispatches cannot exceed pool capacity. The existing retired counters check grants. Field and page directory probes reject malformed masks that could wrap an inclusive counter. Authored material loops have a bound of eight simultaneous masks and sixteen minerals per component.
+* The comparison build at b1f13343 ran the production slope input route and two material replays with --dred under reports/baseline. Its first camera grant was 2,059 pages and the slope bake took 19.64 ms. This is elevated work, far short of demonstrating a timeout. An intermediate policy that tracked the full measured UMA cost throughout each run restricted the grant to 56 pages on the ridge, delaying visible detail. The delivered policy bounds initial UMA demand with a 3 µs estimate and lets the established CoverageFirst ramp restore throughput. No timeout threshold was raised.
+
+## Verification
+
+The build and device checks use separate intervals. All device tests use the shared adapter lease. The test scripts expect fresh output paths under the slot. The gallery references the original PNGs and identifies the executable digest for each comparison. Intermediate captures retain their original executable identity.

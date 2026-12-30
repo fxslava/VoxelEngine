@@ -73,6 +73,9 @@ def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots
             cmd=[runtime/'EditorDx12.exe',*cmd[3:]]
             env['ISOLITH_REPLAY_LAYOUT']=str(prefs/'material.ini')
         if section_input=='stress':
+            # This route drives draft gestures itself. The default section
+            # replay would move the camera and clip the slope during edits.
+            env.pop('ISOLITH_SECTION_INPUT_TRACE')
             env.update(ISOLITH_MATERIAL_EDITOR='1',ISOLITH_MATERIAL_STRESS=os.environ['ISOLITH_MATERIAL_STRESS'])
         if section_input=='reopen':
             env['ISOLITH_MATERIAL_RELOAD']='1'

@@ -1,4 +1,4 @@
-# Wave 13 editor guide
+# Wave 13.1 editor guide
 
 ## Editor modes
 
@@ -6,11 +6,15 @@ The persistent viewport toolbar and configurable keyboard commands use one mode 
 
 While the right mouse button controls navigation, WASD and QE belong to the camera. Text entry, numeric edits, dialogs and captured gestures suppress competing shortcuts. Arrow keys and Page Up or Page Down move the surface picker. Spline snapping uses Shift+S. The controller keeps section and isolation handles independent of object transforms. Changing tools preserves the inspection state, visualization and target selections. During brush editing the object gizmo stays hidden.
 
+**Shift+P** selects Placer. Double-click a mesh or a primitive in **Asset Manager** to choose a placement asset. Stamp once or repeat at brush spacing. **Place and Rotate** pins the frame on the first click and commits on the second. Move horizontally between clicks. Escape cancels. See [Placer and local transforms](w131-placer.md).
+
+Choose **Lit**, **Selected Voxel Field** or **Composite Voxel Fields** from the viewport view menu. Clicking the selected field again clears its selection. Cross Section and Isolation Box use geological shading on retained solid faces. For mask-only slices through empty space, use **Field only** in Inspection with a field display enabled. See [field views and cuts](w131-cuts.md).
+
 ## Terrain brushes
 
 Choose **Sculpt** from the toolbar. Choose a visible, unlocked row in Sculpt Layers. For a frozen terrain, select Voxel and draw to create the first editable layer. **Tab** changes representation. A deleted or locked target shows a reason in the palette. Choose another layer or create a new one. The selected heightfield, voxel layer and painted field are independent.
 
-Select an editable field in **Voxel Fields**, then a paint tool in the toolbar. **Surface** follows terrain hits, **Free volume** places the brush at a ray depth, and **Cross-section** uses the inspection plane. The isolation box and section controls remain independent. Choose the active channels before painting. For a material mask, use the layer's paint action to select its exact field and channel and turn off the diagnostic overlay.
+Select an editable field in **Voxel Fields**, then a paint tool in the toolbar. **Surface** follows terrain hits, **Free volume** places the brush at a ray depth, and **Cross-section** uses the inspection plane. The isolation box and section controls remain independent. Choose the active channels before painting. For a geological mask, choose **Terrain Layers**, select its row and choose **Paint mask** in Details. The exact field and channel become active. Select **Lit** in the viewport to paint without a field overlay.
 
 | Input in the viewport | Result |
 | --- | --- |
@@ -31,14 +35,17 @@ The existing Sculpt shortcut IDs remain configurable and also drive field gestur
 
 Save settings to the active preset. Old paint settings retain their stored soft-edge width. Missing new settings use a linear falloff exponent, no inversion and a solid mask. Custom masks are restored by profile identifier. Live strokes retain their original masks if a profile changes.
 
+For sculpt and painting masks choose **Brush Local Space** to fit an image across the brush, or **World Space** to repeat the image at a fixed metric scale. [Alpha mapping](w131-alpha.md) explains projection axes, offsets and preset migration.
+
 ## Procedural Materials
 
-1. Open **Window → Procedural Materials**. Select Reddish Granite and choose Duplicate. Give the asset a new name. Save and Load use portable versioned `.isomat` files. Loading an asset whose ID is already in the scene creates a copy.
-2. Drag the sample to rotate it. Right-drag to move the light. Adjust the sample radius to inspect different scales. Preview regeneration takes twelve visible render frames and then reuses the sample for lighting and rotation.
-3. Set fractures to 1.85, stratification to 1.50 and sediment to 0.35. Values are multipliers relative to the accepted preset. Reset one property or restore the preset. The palette tab selects a shared geological palette for each component and adjusts the relative likelihood of its first mineral. Octaves remain global.
-4. In Layers, select a default and add the same asset to the ridge and talus masks. Name, order, enable, invert or reweight each row. Overlapping weights are normalized above unit coverage. Unclaimed coverage uses the default even when the terrain has no fields. Reordering affects discrete mineral selection. Disable or remove all rows to see the default alone.
-5. Use the row's paint control and draw in the viewport. Return to the material tab to inspect the result. Live preview publishes a complete slider gesture on release. Turn it off to compare a draft in the sample before applying it to the terrain. Apply pending changes before saving a scene. Undo and redo operate on the material stack when the material panel or its Details inspector has focus.
-6. Switch the generator between P14b and P7a. Save the scene to a private path and reopen it. The generator is a runtime choice. The saved scene embeds a single copy of each asset, stable references and assignments. A scene can also import relative asset references. Older scenes migrate on opening without rewriting the original files.
+1. Open **Window → Asset Manager** and choose Geological materials. Open Reddish Granite and duplicate it. Adjust the editable draft in **Procedural Materials**. Each of the four component palettes has its own swatches and relative occurrence weights.
+2. Select sphere, cube or plane. Drag to rotate, use the wheel to zoom and right-drag to move the light. Radius changes the sample coordinates. The preview has its own textures and needs no terrain feedback. The first dispatch shades a complete interactive sample. Four more frames refine a stationary draft.
+3. Choose **Save Asset** to export the current draft as a portable .isomat, **Revert** to abandon this draft or **Apply to Terrain** to update the embedded asset and all referencing layers. Save the scene to retain applied revisions. A draft can be edited without ever assigning it to the terrain.
+4. Open **Terrain Layers** alongside the Outliner and Voxel Fields. Choose the independent default. Add a geological row explicitly. Assign a material to the row with the picker or drag it onto the row. Select a field, channel, inversion and weight in Details. Two or more rows may reference the same material. Use row visibility, ordering and the paint action to inspect the result.
+5. The distribution list records separate mask bindings and placement sources. **Virtual Materials** controls terrain shading and streaming, including the P14b and P7a generator choice.
+
+See [material authoring](w131-layers.md) and [asset format and migration](w131-assets.md) for precise file, history and compatibility behavior.
 
 ## Architecture
 

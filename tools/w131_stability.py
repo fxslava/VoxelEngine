@@ -26,8 +26,8 @@ def verify(folder, cycles):
     rows = list(csv.DictReader((folder/'materials.csv').open()))
     active = [r for r in rows if int(results[0][0]) <= int(r['frame']) <= int(results[-1][0])+3]
     edits = [r for r in active if int(r['invalidated'])]
-    if not edits or not any(int(r['edit_jobs']) for r in active):
-        raise RuntimeError('No dependent page work')
+    if len(edits)!=cycles or not any(int(r['edit_jobs']) for r in active):
+        raise RuntimeError(f'Expected one invalidating frame per Apply, observed {len(edits)} for {cycles} applies')
     if any(int(r['feedback_overflow']) or int(r['edit_jobs']) > int(r['edit_grant']) or
            int(r['published']) > int(r['budget']) for r in rows):
         raise RuntimeError('Invalid grants or feedback overflow')
@@ -46,6 +46,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('out', type=Path)
     parser.add_argument('--cycles', type=int, default=64)
+    parser.add_argument('--settle', type=int, default=400)
     parser.add_argument('--debug', action='store_true')
     parser.add_argument('--slope', action='store_true')
     parser.add_argument('--verify-only', action='store_true')
@@ -58,6 +59,6 @@ if __name__ == '__main__':
                           ISOLITH_MATERIAL_STRESS=str(args.cycles),
                           ISOLITH_VALIDATE_DX12=str(int(args.debug)))
         run(Path('out/dev/src/editor').resolve(), base, 'assets/scenes/Mountain.scene',
-            45+8*args.cycles+180, (0,69.94,-30,.30,6) if args.slope else EYE,
+            45+8*args.cycles+args.settle, (0,69.94,-30,.30,6) if args.slope else EYE,
             trace=True, shots=True, section_input='stress')
     verify(base, args.cycles)

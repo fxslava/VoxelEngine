@@ -357,6 +357,15 @@ bool Library::read(Id id,Key key,Page& page) const {
     auto field=impl->find(id);
     return field && field->read(key,page);
 }
+bool Library::readRevision(Id id,const Entry& entry,Page& page) const {
+    // Checking and reading under one lock prevents an encoder from stamping
+    // a newer (or erased) page with a retired job's revision.
+    std::lock_guard lock(impl->guard);
+    auto field=impl->find(id);
+    if(!field) return false;
+    auto it=field->rows.find(entry.key);
+    return it!=field->rows.end() && it->second.revision==entry.revision && field->read(entry.key,page);
+}
 Value Library::sample(Id id,Point world) const {
     std::lock_guard lock(impl->guard);
     auto field=impl->find(id);

@@ -901,21 +901,43 @@ namespace editor {
         const auto current = static_cast<size_t>(viewMode);
         const char* label = renderer::kViewportRenderModeNames[current];
 
-        ImGui::SetNextItemWidth(110.0f);
-        if (ImGui::BeginCombo("##viewMode", label)) {
+        bool overlayActive=false;
+#ifdef VOXEL_DX12_ONLY
+        using core::fields::Visualization;
+        auto& fields=core::fields::overlay();
+        const auto mode=fields.visualization();
+        overlayActive=mode!=Visualization::Lit;
+        constexpr const char* fieldModes[]={"Selected Voxel Field","Composite Voxel Fields"};
+        if(overlayActive) label=fieldModes[mode==Visualization::Selected ? 0 : 1];
+#endif
+        ImGui::SetNextItemWidth(overlayActive ? 185.f : 110.f);
+        if (ImGui::BeginCombo("##viewMode", label, ImGuiComboFlags_HeightLarge)) {
             for (size_t i = 0; i < static_cast<size_t>(renderer::ViewportRenderMode::Count); ++i) {
                 if (kProceduralEditor && renderer::isPageFeedbackMode(static_cast<renderer::ViewportRenderMode>(i))) continue;
-                const bool selected = (i == current);
+                const bool selected = !overlayActive && (i == current);
                 if (ImGui::Selectable(renderer::kViewportRenderModeNames[i], selected)) {
                     viewMode = static_cast<renderer::ViewportRenderMode>(i);
+#ifdef VOXEL_DX12_ONLY
+                    fields.visualize(Visualization::Lit);
+#endif
                 }
                 if (selected) ImGui::SetItemDefaultFocus();
+#ifdef VOXEL_DX12_ONLY
+                if (i==size_t(renderer::ViewportRenderMode::Lit)) {
+                    for(int j=0;j<2;++j) {
+                        auto choice=j ? Visualization::Composite : Visualization::Selected;
+                        if(ImGui::Selectable(fieldModes[j],mode==choice)) {
+                            viewMode=renderer::ViewportRenderMode::Lit;
+                            fields.visualize(choice);
+                        }
+                        if(mode==choice) ImGui::SetItemDefaultFocus();
+                    }
+                    ImGui::Separator();
+                }
+#endif
             }
             ImGui::EndCombo();
         }
-
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("View mode: lit, wireframe, or a single G-buffer channel");
-        }
+        ImGui::SetItemTooltip("Choose Lit to clear overlays without changing the brush, selection or cut.");
     }
 }

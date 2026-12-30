@@ -803,7 +803,8 @@ namespace editor {
             camera.setPose(DirectX::XMFLOAT3{ runOptions.headlessEye[0]+dx,
                                               runOptions.headlessEye[1],
                                               runOptions.headlessEye[2] },
-                           yaw, runOptions.headlessPitch, runOptions.headlessPivot);
+                           terrainScript.yaw.value_or(yaw), terrainScript.pitch.value_or(runOptions.headlessPitch),
+                           runOptions.headlessPivot);
             return true;
         }
 

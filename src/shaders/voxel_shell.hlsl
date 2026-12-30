@@ -450,7 +450,8 @@ GBufferOutput PSSection(SectionVertex input) {
     output.AlbedoMetallic = float4(.27,.29,.32,0);
     output.NormalRoughness = float4(.5-.5*plane.xyz,.95);
     output.EmissiveAO = float4(.07 + edge*float3(.75,.49,.18),1);
-    // 1.25 denotes a diagnostic cap, excluded from material & PageID requests.
+    // 1.25 identifies an exposed solid for PageID and geology feedback.
+    // Retain a distinct marker to exclude caps from grass and raw masks.
     output.WorldPos = float4(pointOnPlane,1.25);
     output.Velocity = CalculateVelocity(mul(float4(pointOnPlane,1),mvp),
                                         mul(float4(pointOnPlane,1),prevMvp));

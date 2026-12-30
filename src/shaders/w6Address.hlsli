@@ -20,14 +20,19 @@ float w6Level(float3 world) {
 }
 
 #ifdef COMMON_HLSLI
+// PSSection is the only writer of 1.25. It has already tested retained
+// bounds, density and depth. Keep grass and object masks on real shells.
+bool w6MaterialPixel(float marker) {
+    return marker>1.5 || (w6Enabled==2 && marker==1.25);
+}
 // Match the compute and pixel shaders even at silhouettes and tile edges.
 // Samples outside the texture read zero. Discard sky, non-terrain and jumps
 // beyond an 8-pixel footprint. At creases prefer the nearer one-sided slope.
 float3 w6Derivative(float3 p,float4 left,float4 right,float limit2) {
     float3 a=p-left.xyz, b=right.xyz-p;
     float aa=dot(a,a), bb=dot(b,b);
-    bool va=left.w>1.5 && aa>0 && aa<=limit2;
-    bool vb=right.w>1.5 && bb>0 && bb<=limit2;
+    bool va=w6MaterialPixel(left.w) && aa>0 && aa<=limit2;
+    bool vb=w6MaterialPixel(right.w) && bb>0 && bb<=limit2;
     if(va && vb) {
         if(dot(a,b)>.5*max(aa,bb)) return .5*(a+b);
         return aa<bb?a:b;

@@ -306,6 +306,21 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         action["layer"]=layer;
         action["order"]=order;
     }
+    if (op=="contactSelect") {
+        scene.clearSelection();
+        const auto label=action.value("name",std::string{});
+        if(!label.empty()) {
+            auto& registry=scene.registry();
+            for(auto e:registry.view<core::ProceduralLayerComponent,core::NameComponent>()) {
+                if(scene.displayName(e)!=label) continue;
+                if(scene.hasSelection()) throw std::invalid_argument("Ambiguous contact selection");
+                scene.select(e);
+            }
+            if(!scene.hasSelection()) throw std::invalid_argument("Missing contact selection");
+        }
+        LOG_INFO("[ContactSelect] frame={} name={}",frame,label);
+        return ++index==commands->list.size();
+    }
     if (op=="selectAt") {
         if (!picking) {
             hierarchy.selectAt(action.value("x",0.f),action.value("y",0.f),

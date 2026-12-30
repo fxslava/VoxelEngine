@@ -54,11 +54,12 @@ struct Painter::Impl {
             a=(a+1)*.5f*(m.width-1);
             t=(t+1)*.5f*(m.height-1);
             const unsigned i=unsigned(a),j=unsigned(t);
+            constexpr auto mix=[](float x0,float x1,float f){return x0+(x1-x0)*f;};
             const auto row=[&](unsigned k) {
                 const auto* p=m.pixels.data()+size_t(k)*m.width;
-                return std::lerp(float(p[i]),float(p[std::min(i+1,m.width-1)]),a-i);
+                return mix(float(p[i]),float(p[std::min(i+1,m.width-1)]),a-i);
             };
-            const float w=std::lerp(row(j),row(std::min(j+1,m.height-1)),t-j)/65535.f;
+            const float w=mix(row(j),row(std::min(j+1,m.height-1)),t-j)/65535.f;
             return b.invertAlpha?1.f-w:w;
         }
     };

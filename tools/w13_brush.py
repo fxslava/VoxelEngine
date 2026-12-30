@@ -1,0 +1,76 @@
+"""Focused editor replays. Invoke from a resolved checkout under the adapter lock."""
+import argparse
+import csv
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from w9_run import run
+
+def check(ok, text):
+    if not ok:
+        raise RuntimeError(text)
+
+def exercise(runtime, out, case):
+    prefs = out/'prefs'
+    prefs.mkdir(parents=True)
+    env = {k:v for k,v in os.environ.items() if not k.startswith('ISOLITH_')}
+    env.update(APPDATA=str(prefs), LOCALAPPDATA=str(prefs), ISOLITH_ASSET_MAP=str(runtime/'assets.tsv'),
+               ISOLITH_ADAPTIVE='1', ISOLITH_VSYNC='0')
+    args = [runtime/'EditorDx12.exe', '--no-splash', '--scene', 'assets/scenes/Canyon.scene']
+    if case=='shortcuts':
+        args += ['--initial-camera',0,556,-48,.55,54,'--exercise-shortcuts']
+    else:
+        args += ['--headless-camera',0,544,-28,'--headless-pitch',.55,'--headless-pivot',30,
+                 '--headless-size',960,540,'--exercise-clay',4,10,'--sculpt-start',55,
+                 '--clay-cut','--exit-after-frame',225]
+        if case=='held':
+            args += ['--stationary-sculpt']
+            env['ISOLITH_VALIDATE_BRUSHES']='1'
+    args += ['--capture-dir',out]
+    args=list(map(str,args))
+    (out/'args.json').write_text(json.dumps(args,indent=2))
+    print('Running',out,flush=True)
+    with (out/'console.log').open('wb') as log:
+        proc=subprocess.run(args,cwd=runtime,env=env,stdout=log,stderr=log,timeout=300)
+    shutil.copyfile(runtime/'logs/engine.log',out/'engine.log')
+    text=(out/'engine.log').read_text(encoding='utf-8-sig',errors='replace')
+    check(proc.returncode==0 and '[error]' not in text and 'Frame limit reached' in text, str(out))
+    if case=='shortcuts':
+        check(text.count('[ShortcutReplay]')==7 and 'event=cancel' in text and '[SculptCommit]' not in text,
+              'Shortcut replay did not release its gesture')
+    else:
+        check('inverted=true' in text and 'reason=commit' in text, 'Missing committed cut')
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('out',type=Path)
+    parser.add_argument('cases',nargs='+',choices=['held','moving','shortcuts','workspace','section','box','brush'])
+    args=parser.parse_args()
+    runtime=Path('out/dev/src/editor').resolve()
+    for case in args.cases:
+        out=args.out.resolve()/case
+        if case in ('held','moving','shortcuts'):
+            exercise(runtime,out,case)
+            continue
+        pose=[0,69.94,-30,.30,6]
+        frames=165 if case=='workspace' else 142
+        check(run(runtime,out,'assets/scenes/Mountain.scene',frames,pose,
+                  section_input=case,shots=True), str(out))
+        with (out/'input.csv').open() as f:
+            rows={int(r['frame']):r for r in csv.DictReader(f)}
+        if case=='workspace':
+            check(all(rows[n][k]=='1' for n,k in [(36,'sculpt'),(57,'paint'),(84,'sculpt'),(103,'section')]),
+                  'Reopen failed')
+            check(all(r['sculpt']!=r['paint'] for n,r in rows.items() if n>110),'Non-exclusive selection')
+            check(sum(rows[n]['sculpt']!=rows[n-1]['sculpt'] for n in range(112,160))>=14,
+                  'Repeated palette selection lost')
+        elif case=='section':
+            check(any(r['stroke']=='1' for r in rows.values()),'No routed section stroke')
+        elif case=='box':
+            check(any(r['captured']=='1' for r in rows.values()),'No routed box input')
+        print('Passed',case,flush=True)
+if __name__=='__main__':
+    main()
+

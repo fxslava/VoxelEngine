@@ -518,4 +518,3 @@ bool loadMesh(const fs::path& path,Mesh& dst,MeshReport& report,uint32_t triangl
     }
 }
 }
-

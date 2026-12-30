@@ -551,6 +551,15 @@ namespace {
         core::SceneSerializer::setVoxelSettings(scene, settings);
         Density live;
         live.initialize(device, scene);
+        const auto mesh = scene.create();
+        scene.emplace<core::UUIDComponent>(mesh, core::UUIDComponent{100});
+        scene.emplace<core::MeshAssetComponent>(mesh).meshUri = "file://assets/DamagedHelmet.gltf";
+        scene.emplace<core::transform>(mesh).position = {2,3,4};
+        if (!Density::unsupportedReason(scene).empty() || !live.refresh(scene).isEmpty())
+            throw std::runtime_error("Mesh placement invalidated or rejected terrain");
+        scene.get<core::transform>(mesh).position.y += 1;
+        if (!live.refresh(scene).isEmpty()) throw std::runtime_error("Mesh transform dirtied terrain");
+        std::puts("DX12 mesh coexistence passed");
         for (auto budget : {768u, 1024u, 768u, 1024u}) {
             settings.meshCacheBudgetMB = budget;
             core::SceneSerializer::setVoxelSettings(scene, settings);

@@ -56,8 +56,8 @@ namespace dxcompute {
                 return "Missing or incompatible frozen voxel files (maximum 16 layers)";
             if (!settings.heightmapUri.empty() || !scene.view<const core::VoxelHeightmapComponent>().empty())
                 return "The DX12 procedural editor does not support heightmaps";
-            if (!scene.view<const core::MeshAssetComponent>().empty())
-                return "The DX12 procedural editor does not support mesh assets";
+            // Mesh instances belong to GeometryPass. They have no density
+            // input, so their presence must not reject save, refresh or picking.
             if (const auto* sculpt = scene.ctx().find<core::SculptLayerData>(); sculpt && !sculpt->deltas.empty())
                 return "The DX12 procedural editor does not support sculpt data";
             if (!settings.gridX || !settings.gridY || !settings.gridZ ||

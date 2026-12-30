@@ -23,10 +23,10 @@ public:
         const auto serial=mesh ? mesh->serial : 0;
         if (serial!=meshSerial_) {
             // If grass was hidden for several edits only the most recent
-            // footprint survives. Withdraw all retained candidates then.
+            // batch survives. Withdraw all retained candidates then.
             if (!mesh || serial!=meshSerial_+1) zones.reset();
-            else zones.invalidate(mesh->bounds.min.x,mesh->bounds.min.z,
-                                  mesh->bounds.max.x,mesh->bounds.max.z);
+            else for (const auto& box : mesh->regions)
+                zones.invalidate(box.min.x,box.min.z,box.max.x,box.max.z);
             meshSerial_=serial;
         }
         const auto* handle=ctx.registry ? ctx.registry->ctx().find<std::shared_ptr<Provider>>() : nullptr;

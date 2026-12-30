@@ -114,6 +114,12 @@ public:
     }
     void sync(Settings& s) {
         regions.clear();
+        // The editor queues CSG footprints before this sync. Geometry changes
+        // have zero palette and AO reach because they do not move field sites.
+        // Both planners still include derivative and lighting interpolation
+        // support. GPU residency consumes regions, while CPU consumes s.dirty.
+        for (const auto& area : s.dirty)
+            if (area[6]==0 && area[7]==0 && regions.size()<32) regions.push_back(area);
         updateSupport(s);
         using namespace core::fields;
         auto& db=library();

@@ -13,6 +13,7 @@
 #include "editor/editorCamera.h"
 #include "editor/editorScene.h"
 #include "editor/panels/assetBrowser.h"
+#include "geometry/library.h"
 #include "scene/components.h"
 #include "scene/sceneComponents.h"
 #include "scene/sceneSerializer.h"
@@ -726,6 +727,12 @@ namespace editor {
             const auto color = ImGui::GetColorU32(ImGuiCol_Text);
             if (node.isPrimitive && node.kind == core::VoxelPrimitiveKind::Spline) {
                 SplineEditor::icon(p, size, color);
+            } else if (node.isPrimitive && node.kind == core::VoxelPrimitiveKind::Mesh) {
+                const ImVec2 a{p.x+.5f*size,p.y+.05f*size}, b{p.x+.08f*size,p.y+.75f*size};
+                const ImVec2 c{p.x+.92f*size,p.y+.75f*size}, d{p.x+.5f*size,p.y+.95f*size};
+                draw->AddQuad(a,b,d,c,color,1.4f);
+                draw->AddLine(a,d,color);
+                draw->AddLine(b,c,color);
             } else if (node.isPrimitive && node.kind == core::VoxelPrimitiveKind::Torus) {
                 draw->AddCircle({p.x + size*.5f, p.y + size*.5f}, size*.34f, color, 24, size*.19f);
             } else if (node.isPrimitive && (node.kind == core::VoxelPrimitiveKind::Cone ||
@@ -1280,6 +1287,21 @@ namespace editor {
         drawTransformSection(entity);
         drawMeshSection(entity);
 
+        // Placer selects the solid leaf. Its procedural wrapper or binary
+        // parent owns the actual operation, including its undo target.
+        if (scene->registry().all_of<core::VoxelMeshComponent>(entity)) {
+            const auto* owner=csgTree->find(csgTree->parentOf(scene->uuidOf(entity)));
+            if (owner && (owner->isProceduralLayer || owner->isOperator)) {
+                ImGui::PushID(static_cast<int>(entt::to_integral(owner->entity)));
+                ImGui::TextDisabled("Parent   %s",scene->displayName(owner->entity).c_str());
+                ImGui::BeginDisabled(scene->locked(owner->entity));
+                if (owner->isProceduralLayer) drawProceduralLayerSection(owner->entity);
+                else drawVoxelOperatorSection(owner->entity);
+                ImGui::EndDisabled();
+                ImGui::PopID();
+            }
+        }
+
         drawVoxelNodeSection(entity);
         drawProceduralLayerSection(entity);
         drawVoxelOperatorSection(entity);
@@ -1379,7 +1401,30 @@ namespace editor {
     }
 
     void SceneHierarchy::drawMeshSection(entt::entity entity) {
-        auto* authored = scene->registry().try_get<core::MeshAssetComponent>(entity);
+        auto& world = scene->registry();
+        const auto* authored = world.try_get<core::MeshAssetComponent>(entity);
+#ifdef VOXEL_DX12_ONLY
+        const auto* solid = world.try_get<core::VoxelMeshComponent>(entity);
+        if (solid || (authored && authored->meshUri.rfind("geometry://",0)==0)) {
+            if (!ImGui::CollapsingHeader(solid ? "Mesh Solid" : "Static Mesh",
+                                         ImGuiTreeNodeFlags_DefaultOpen)) return;
+            const auto* library = world.ctx().find<geometry::Library>();
+            const auto asset = solid ? solid->mesh : (library ? library->resolve(authored->meshUri) : nullptr);
+            if (!asset || (solid && !asset->solid)) {
+                ImGui::TextWrapped("Missing or invalid embedded geometry.");
+                return;
+            }
+            const auto& lo=asset->minimum;
+            const auto& hi=asset->maximum;
+            ImGui::Text("%zu vertices   %zu triangles",asset->positions.size(),asset->indices.size()/3);
+            ImGui::TextDisabled("Local size   %.3g x %.3g x %.3g m",hi.x-lo.x,hi.y-lo.y,hi.z-lo.z);
+            if (!asset->source.empty()) ImGui::TextWrapped("%s",asset->source.c_str());
+            ImGui::TextDisabled("Embedded asset");
+            ImGui::TextWrapped("%s",asset->id.c_str());
+            if (ImGui::Button("Export Selected Mesh...")) exportMesh=true;
+            return;
+        }
+#endif
         if (!authored) return;
 
         if (!ImGui::CollapsingHeader("Mesh", ImGuiTreeNodeFlags_DefaultOpen)) return;
@@ -1678,9 +1723,9 @@ namespace editor {
                          core::kVoxelBlendModeNames,
                          static_cast<int>(core::VoxelBlendMode::Count))) {
             op->op = core::toVoxelBlendMode(static_cast<uint32_t>(current));
+            edit.commitNow();
             edited = true;
         }
-        edit.track();
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("How the two operands combine. Order matters for Subtract:\n"
                               "A is what is carved, B is what carves it.");
@@ -1726,7 +1771,7 @@ namespace editor {
 
     void SceneHierarchy::drawVoxelPrimitiveSection(entt::entity entity) {
         auto* primitive = scene->registry().try_get<core::VoxelPrimitiveComponent>(entity);
-        if (!primitive) return;
+        if (!primitive || primitive->kind == core::VoxelPrimitiveKind::Mesh) return;
 
         if (!ImGui::CollapsingHeader("CSG Primitive", kProceduralEditor ? 0 : ImGuiTreeNodeFlags_DefaultOpen)) return;
 
@@ -1750,9 +1795,9 @@ namespace editor {
                          core::kVoxelBlendModeNames,
                          static_cast<int>(core::VoxelBlendMode::Count))) {
             layer->blendMode = core::toVoxelBlendMode(static_cast<uint32_t>(current));
+            edit.commitNow();
             edited = true;
         }
-        edit.track();
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("How everything in this layer meets the world beneath it.\n\n"
                               "Subtract makes the whole layer a carve -- the natural thing\n"

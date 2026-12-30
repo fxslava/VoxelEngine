@@ -191,18 +191,23 @@ namespace editor {
         std::shared_ptr<Listener::Request> job;
         {
             std::lock_guard lock(listener->gate);
-            job = std::move(listener->queued);
+            job = listener->queued;
             if (!job || Clock::now() >= job->deadline || !connected(listener->pipe.value)) return;
         }
         Json result;
         try {
             result = dispatch(job->payload);
+            // Only a side-effect-free poll can elect to retry on the next frame.
+            if (result.is_object() && result.size() == 1 && result.value("deferred", false)) return;
         } catch (const std::exception& ex) {
             result = error(ex.what());
         } catch (...) {
             result = error("Unknown editor command error");
         }
         std::lock_guard lock(listener->gate);
-        job->result = std::move(result);
+        if (job == listener->queued) {
+            listener->queued.reset();
+            job->result = std::move(result);
+        }
     }
 }

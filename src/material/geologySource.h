@@ -1,6 +1,7 @@
 #pragma once
 #include "core/geologyFields.h"
 #include "material/contract.h"
+#include "material/stackUpload.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -75,6 +76,7 @@ class GeologySource {
         directory(size);
     }
 public:
+    StackUpload stack;
     std::vector<U> words;
     uint64_t generation=0;
     // Fresh regions for this sync only. The frame ring owns a copy when
@@ -103,6 +105,9 @@ public:
         auto changes=db.changes(cursor);
         bool full=words.empty() || scene!=s.scene || ids!=bound;
         bool upload=source!=s.source;
+        upload|=stack.sync(ids,s.granite,changes,[&](const Point& lo,const Point& hi) {
+            invalidate(s,lo,hi);
+        });
         bool added=false;
         for(auto& event:changes) {
             if(full) break;
@@ -168,6 +173,7 @@ public:
         memcpy(words.data()+8,s.support.data(),16);
         memcpy(words.data()+12,geology::origin.data(),12);
         memcpy(words.data()+15,&geology::pitch,4);
+        words[16]=stack.active()?U(words.size()):0;
         ++generation;
     }
 };

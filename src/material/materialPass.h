@@ -112,7 +112,8 @@ class MaterialPass {
     wave6::GeologySource fieldSource;
     Buffer heights;
     rhi::bindlessIndex heightRead,heightWrite;
-    ID3D12PipelineState *bake=nullptr,*detail=nullptr;
+    ID3D12PipelineState *bake=nullptr,*detail=nullptr,*authoredBake=nullptr,*authoredDetail=nullptr;
+    int activeGenerator=0;
     int quality=-1;
     float radius=0;
     std::vector<Key> repairs;
@@ -575,11 +576,14 @@ class MaterialPass {
     }
 #ifdef VOXEL_DX12_ONLY
     void prepareGeology() {
-        if(!bake) {
+        auto& settings=wave6::settings;
+        if(!bake || activeGenerator!=settings.generator) {
             const char* choice=std::getenv("ISOLITH_GEO_GENERATOR");
-            const std::string generator=choice?choice:"P14b";
+            const std::string generator=settings.generator==2?"P7a":settings.generator==1?"P14b":choice?choice:"P14b";
             if(generator!="P14b" && generator!="P7a")
                 throw std::invalid_argument("ISOLITH_GEO_GENERATOR must be P14b or P7a");
+            if(bake) ++settings.source;
+            activeGenerator=settings.generator;
             const auto shader=generator=="P7a"?L"shaders/geoBakeP7a.hlsl":L"shaders/geoBake.hlsl";
             bake=manager->getComputePSO(generator=="P7a"?"GeoBakeP7a":"GeoBake",
                 {core::getAssetFullPath(shader),L"Bake",L"cs_6_2",{}});
@@ -590,7 +594,14 @@ class MaterialPass {
                 atlas.decoded.capacity(),recipe.tiling,recipe.texelsPerPixel,recipe.refinement,
                 gpuDriven?reduction*reduction:1);
             detail=manager->getComputePSO("GeoDetail",{core::getAssetFullPath(L"shaders/geoDetail.hlsl"),L"Detail",L"cs_6_2",{}});
-            if(!bake || !detail) throw std::runtime_error("Geology pipeline unavailable");
+            authoredBake=manager->getComputePSO(generator=="P7a"?"GeoAssetsP7a":"GeoAssets",
+                {core::getAssetFullPath(shader),L"Bake",L"cs_6_2",{{L"GEO_AUTHORED",L"1"}}});
+            authoredDetail=manager->getComputePSO("GeoDetailAssets",
+                {core::getAssetFullPath(L"shaders/geoDetail.hlsl"),L"Detail",L"cs_6_2",{{L"GEO_AUTHORED",L"1"}}});
+            if(!bake || !detail || !authoredBake || !authoredDetail)
+                throw std::runtime_error("Geology pipeline unavailable");
+        }
+        if(!heights.getNative()) {
             const auto slots=atlas.decoded.capacity();
             allocate("Geology height",heights,slots*256,local,psRead,true);
             heightRead=raw(heights);
@@ -606,9 +617,14 @@ class MaterialPass {
     }
     void uploadFields(Ring& f) {
         if(f.fieldRevision==fieldSource.generation) return;
-        const U bytes=U(fieldSource.words.size())*4;
+        const auto& tail=fieldSource.stack.words;
+        const size_t count=fieldSource.words.size()+tail.size();
+        if(count>UINT32_MAX/4) throw std::length_error("Material field buffer exceeds DX12 address range");
+        const U bytes=U(count)*4;
         growUpload(f.fields,f.fieldView,bytes,"Geology fields");
-        memcpy(f.fields.map(),fieldSource.words.data(),bytes);
+        auto dst=static_cast<U*>(f.fields.map());
+        memcpy(dst,fieldSource.words.data(),fieldSource.words.size()*4);
+        if(!tail.empty()) memcpy(dst+fieldSource.words.size(),tail.data(),tail.size()*4);
         f.fields.unmap();
         f.fieldRevision=fieldSource.generation;
         f.row.traffic+=bytes;
@@ -648,10 +664,11 @@ class MaterialPass {
         memcpy(f.repairs.map(),repairs.data(),repairs.size()*16);
         f.repairs.unmap();
         barrier(cmd,pool.getNative(),psRead,write);
-        cmd->SetPipelineState(detail);
+        uploadFields(f);
+        cmd->SetPipelineState(fieldSource.stack.active()?authoredDetail:detail);
         rhi::GraphicsDetail time(cmd,"Geology gradients and AO");
         for(U offset=0;offset<repairs.size();offset+=65535) {
-            U constants[]={f.repairView.index,0,poolWrite.index,offset};
+            U constants[]={f.repairView.index,f.fieldView.index,poolWrite.index,offset};
             cmd->SetComputeRoot32BitConstants(0,4,constants,0);
             vgtrace::dispatch(cmd,std::min(65535u,U(repairs.size())-offset),1,1);
         }
@@ -712,7 +729,7 @@ class MaterialPass {
         barrier(cmd,pool.getNative(),psRead,write);
         U constants[]={f.jobView.index,geology?f.fieldView.index:latentView.index,poolWrite.index,geology?heightWrite.index:0u};
         cmd->SetComputeRoot32BitConstants(0,4,constants,0);
-        cmd->SetPipelineState(geology?bake:decode);
+        cmd->SetPipelineState(geology?(fieldSource.stack.active()?authoredBake:bake):decode);
         cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2*slot);
         {
             rhi::GraphicsDetail decodeQuery(cmd,"Material decode");

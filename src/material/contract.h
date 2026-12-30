@@ -32,6 +32,7 @@ static_assert(sizeof(Sample)==16);
 struct Settings {
     bool enabled=false, decode=true;
     bool geology=false, granite=true, evaluation=true, normals=true;
+    int generator=0; // 0 follows ISOLITH_GEO_GENERATOR, 1 P14b, 2 P7a
     int octaves=20, geoBatch=256, preset=0;
     float aoStrength=1, aoRadius=1, aoDirect=0;
     int aoQuality=1, refinement=0;

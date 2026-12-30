@@ -1,3 +1,4 @@
+#include "core/vgTrace.h"
 #pragma once
 #include "renderer/passes/voxelMaskPass.h"
 #include "renderer/passes/grassEdits.h"
@@ -457,10 +458,11 @@ class GrassPass {
         double discoverUs=0;
         if(colors.voxel) {
             const auto begin=Clock::now();
-            surface.prepare(ctx,p.eye,p.rangeM);
+            { vgtrace::Scope prepare("Grass page preparation"); surface.prepare(ctx,p.eye,p.rangeM); }
             colors.pagePitch=surface.pagePitch;
             colors.volumeMin=surface.worldMin;
             colors.subdivisions=zones.subdivisions(surface.pagePitch,p.spacing);
+            vgtrace::Scope rank("Grass rank and tag");
             chunks=zones.planVolume(p.eye.x,p.eye.y,p.eye.z,p.spacing,p.rangeM,cubeBudget,surface,v);
             fields.tag(chunks,surface.pagePitch/colors.subdivisions,&colors.volumeMin.x);
             discoverUs=std::chrono::duration<double,std::micro>(Clock::now()-begin).count();
@@ -468,7 +470,7 @@ class GrassPass {
             chunks=zones.plan(p.eye.x,p.eye.z,p.spacing,p.frame);
             fields.tag(chunks,16*p.spacing);
         }
-        pools.plan(chunks,v,p.frame);
+        { vgtrace::Scope plan("Grass pool plan"); pools.plan(chunks,v,p.frame); }
         if(v) {
             if(trace.is_open()) {
                 trace<<f.number;
@@ -629,6 +631,7 @@ class GrassPass {
         D3D12_GPU_VIRTUAL_ADDRESS height;
         if(colors.voxel) {
             rhi::GraphicsDetail densityTime(cmd,"Grass surface density");
+            vgtrace::Scope record("Grass composition recording",surface.submitted);
             height=surface.record(cmd,ctx.frameIndex);
         } else height=heights->GetGPUVirtualAddress();
         rhi::GraphicsDetail setup(cmd,"Grass reset and acquire");

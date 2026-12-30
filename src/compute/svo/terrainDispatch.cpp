@@ -90,6 +90,7 @@ struct Worker {
         return ok;
     }
     bool init() {
+        vgtrace::Scope allocation("Brush queue and resources");
         D3D12_COMMAND_QUEUE_DESC desc{};
         desc.Type=D3D12_COMMAND_LIST_TYPE_COMPUTE;
         if(FAILED(device->CreateCommandQueue(&desc,IID_PPV_ARGS(&queue))) ||
@@ -166,6 +167,7 @@ struct Worker {
         return true;
     }
     bool compile(bool height) {
+        vgtrace::Scope compiler("Brush HLSL compile",height);
         wchar_t exe[32768];
         auto len=GetModuleFileNameW(nullptr,exe,32768);
         if(!len || len>=32768) return false;
@@ -177,6 +179,8 @@ struct Worker {
             if(errors) OutputDebugStringA(static_cast<const char*>(errors->GetBufferPointer()));
             return false;
         }
+        compiler.finish();
+        vgtrace::Scope pipeline("Brush pipeline creation");
         D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
         pso.pRootSignature=root.Get();
         pso.CS={blob->GetBufferPointer(),blob->GetBufferSize()};
@@ -187,11 +191,13 @@ struct Worker {
         if((!root && !init()) || (!program[cmd.height] && !compile(cmd.height))) return false;
         void* data=nullptr;
         D3D12_RANGE empty{};
+        vgtrace::Scope uploadSpan("Brush upload",bytesIn*count);
         if(FAILED(input->Map(0,&empty,&data))) return false;
         for(unsigned i=0;i<count;++i)
             pack(static_cast<uint8_t*>(data)+i*bytesIn,cmds[i],bytesIn);
         D3D12_RANGE written{0,bytesIn*count};
         input->Unmap(0,&written);
+        uploadSpan.finish();
         if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),program[cmd.height].Get()))) return false;
         ComPtr<ID3D12Resource> staging; // retain upload through the fence below
         const auto& alpha=cmd.dab.projection.alpha;
@@ -234,6 +240,7 @@ struct Worker {
         }
         timestamps.retire("GPU Brush",cmd.height?"Height kernel + copy":"Voxel kernel + copy",signal);
         D3D12_RANGE read{0,bytesOut*count};
+        vgtrace::Scope download("Brush readback",bytesOut*count);
         if(FAILED(readback->Map(0,&read,&data))) return false;
         for(unsigned i=0;i<count;++i)
             unpack(cmds[i],static_cast<const uint8_t*>(data)+i*bytesOut,bytesOut);
@@ -337,6 +344,7 @@ struct Worker {
         if(!cmds || !count) return false;
         const auto& cmd=cmds[0];
         terrainTiming.dispatches+=count;
+        vgtrace::Scope dispatchSpan("Brush dispatch",count);
         TerrainStageTimer timer(terrainTiming.dispatch);
         std::lock_guard lock(guard);
         if(failed || !(cmd.pitch>0)) return false;

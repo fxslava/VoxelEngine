@@ -1,3 +1,4 @@
+#include "core/vgTrace.h"
 #include "compute/svo/terrainAuthoring.h"
 #include "compute/svo/terrainTiming.h"
 #include <cstdio>
@@ -364,6 +365,7 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
     progress.hasBounds=false;
     progress.finePages=progress.ancestors=0;
     progress.fraction=0;
+    vgtrace::Scope working("Voxel work allocation");
     Samples samples{sampler};
     std::set<Coord> dirty;
     // A group contains distinct coordinates of one dab. Every acquired
@@ -387,6 +389,7 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
     const double pitch=g.pitch;
     const uint64_t workspace=8*sizeof(Samples::Slot)+limit*(sizeof(Work)+2*N)+2*N;
     progress.scratchPeak=workspace;
+    working.finish();
     size_t done=0;
     for(const auto& dab:stroke.dabs) {
         if(progress.cancel.load()) return fail("Cancelled");
@@ -550,15 +553,20 @@ bool stageVoxel(TerrainStore& store, Tx& tx, const TerrainStroke& stroke,const T
     progress.finePages=dirty.size();
     if(dirty.empty()) return true;
     work.reset();
+    vgtrace::Scope filtering("Voxel filter ancestors");
     TerrainStageTimer timer(terrainTiming.filter);
     if(!filter(samples,tx,stroke,std::move(dirty),progress)) return fail("Cannot filter voxel ancestors");
     return !progress.cancel;
 }
 
 bool sculptVoxel(TerrainStore& store,const TerrainStroke& stroke,const TerrainSampler& sampler,TerrainProgress& progress) {
+    vgtrace::Scope startTx("Journal begin");
     auto tx=store.begin();
+    startTx.finish();
     if(!tx) { progress.message="Terrain busy or changed"; return false; }
+    vgtrace::Scope stage("Voxel stage");
     if(!stageVoxel(store,*tx,stroke,sampler,progress)) return false;
+    stage.finish();
     auto fail=[&](const char* msg) { progress.message=progress.cancel.load()?"Cancelled":msg; return false; };
     if(!progress.finePages) return fail("No voxel samples changed");
     if(progress.cancel.load() || !tx->commit()) return fail("Cannot commit voxel stroke");

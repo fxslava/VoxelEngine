@@ -56,6 +56,7 @@ namespace {
         bool inFlight = false;
 
         void initialize(ID3D12Device* device, SamplerQueue& shared) {
+            vgtrace::Scope allocation("Sampler queue and resources");
             queue = shared.get(device);
             const auto type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
             check(device->CreateCommandAllocator(type,IID_PPV_ARGS(&allocator)),"CreateCommandAllocator");
@@ -87,10 +88,14 @@ namespace {
             // A failed Signal or wait leaves the submission unretired. A
             // queued request must never reset its allocator or remap its upload.
             if (inFlight || !dst || key.lod >= compute::svo::SVO_MAX_LODS) return false;
+            vgtrace::Scope total("Sampler total",key.lod);
+            vgtrace::Scope stage("Sampler stage",key.lod);
             const Page p{key.x,key.y,key.z,key.lod,0,0};
             uint64_t version;
             if (overrideBase) source.stageBakeBase(p,overrideBase);
             else if (!source.stage(p,version,halo,true,terrain)) return false;
+            stage.finish();
+            vgtrace::Scope record("Sampler record",key.lod);
             check(allocator->Reset(),"Reset");
             check(list->Reset(allocator.Get(),nullptr),"Reset");
             timestamps.begin(queue.Get(),list.Get());
@@ -104,6 +109,7 @@ namespace {
             timestamps.resolve(list.Get());
             check(list->Close(),"Close");
             ID3D12CommandList* lists[]{list.Get()};
+            record.finish();
             vgtrace::mark("Sampler submit",signal+1);
             inFlight = true;
             queue->ExecuteCommandLists(1,lists);
@@ -118,6 +124,7 @@ namespace {
             inFlight = false;
             timestamps.retire("GPU Sampler","Density sample + copy",signal);
             void* mapped;
+            vgtrace::Scope copy("Sampler readback",stride);
             check(readback->Map(0,nullptr,&mapped),"Map");
             auto* src = static_cast<const uint32_t*>(mapped);
             const unsigned edge=halo ? 33 : 32;

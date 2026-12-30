@@ -1,3 +1,4 @@
+#include "core/vgTrace.h"
 #include "compute/svo/terrainStore.h"
 #include "wave41Trace.h"
 #include "terrainTiming.h"
@@ -39,6 +40,7 @@ bool seek(FILE* f, uint64_t off) {
 #endif
 }
 bool syncFile(FILE* f) {
+    vgtrace::Scope flush("Journal durable flush");
     if (std::fflush(f)) return false;
 #ifdef _WIN32
     return _commit(_fileno(f)) == 0;
@@ -434,6 +436,7 @@ struct TerrainStore::Impl {
         if (!fitsJournal(pos,sizeof(Header))) return false;
         Header marker=header(op,seq+1,grid,{},digest);
         if(!seek(f,pos-baseBytes) || std::fwrite(&marker,sizeof(marker),1,f)!=1 || !syncFile(f)) return false;
+        vgtrace::Scope publicationSpan("Journal publication");
         history.publish(op,std::move(delta));
         std::lock_guard gate(publication);
         std::lock_guard lock(mutex);
@@ -1045,7 +1048,10 @@ std::unique_ptr<TerrainStore::Transaction> TerrainStore::beginInteractive() {
     if(t) t->s->interactive=true;
     return t;
 }
-bool TerrainStore::Transaction::put(const TerrainPage& page) { return s && s->append(page.desc,&page.bytes); }
+bool TerrainStore::Transaction::put(const TerrainPage& page) {
+    vgtrace::Scope putSpan("Journal put");
+    return s && s->append(page.desc,&page.bytes);
+}
 bool TerrainStore::Transaction::erase(const TerrainDesc& d) {
     if(!s || s->failed) return false;
     auto* prior=s->next->find(d.layer,d.kind,d.key);
@@ -1251,6 +1257,7 @@ bool TerrainStore::Transaction::nextLayerOrder(uint64_t newLayer,int32_t& order)
     return true;
 }
 bool TerrainStore::Transaction::commit(uint64_t historyOwner) {
+    vgtrace::Scope commitSpan("Journal commit");
     auto state=std::move(s);
     if(!state || state->failed || state->delta.empty()) return false;
     auto& p=*state;

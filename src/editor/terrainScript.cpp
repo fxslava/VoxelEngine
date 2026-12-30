@@ -1,3 +1,4 @@
+#include "core/vgTrace.h"
 #include "core/fields.h"
 #include "editor/terrainScript.h"
 #ifdef VOXEL_DX12_ONLY
@@ -276,6 +277,7 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
     if(!session) throw std::runtime_error("No terrain provider");
     if(job.valid()) {
         if(job.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return false;
+        vgtrace::mark("Script completion seen",index);
         if(!job.get()) throw std::runtime_error("Terrain command "+std::to_string(index)+" failed: "+progress->message);
         if(session->contentGeneration()!=before) scene.markDirty();
         ++index;
@@ -723,16 +725,21 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
     }
     TerrainSampler sample;
     if(op=="cameraAudit" || op=="voxel" || op=="ray" || op=="sample" || op=="projectTop") {
+        vgtrace::Scope capture("Acquire authoring sampler");
         sample=factory(op!="voxel");
         if(!sample) throw std::runtime_error("Requested backend has no authoring sampler");
     }
     before=session->contentGeneration();
     progress=std::make_shared<TerrainProgress>();
-    job=std::async(std::launch::async,[session,action,sample,dispatch,p=progress,op,n=index] {
+    vgtrace::mark("Script enqueue",index);
+    job=std::async(std::launch::async,[session,action,sample,dispatch,p=progress,op,n=index,frame] {
+        vgtrace::frame=frame;
+        vgtrace::Scope worker("Script execute",n);
         auto start=std::chrono::steady_clock::now();
         auto& store=session->terrain();
         bool ok=execute(action,store,*p,sample,dispatch);
         auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        worker.finish();
         auto s=store.stats();
         LOG_INFO("[TerrainScript] {} {} ok={} {:.3f} ms revision {} fine {} ancestors {} min {} max {} scratch {} hostPeak {} metadata {} disk {} reads {} writes {}",
                  n,op,ok,ms,store.generation(),p->finePages,p->ancestors,p->minimum,p->maximum,

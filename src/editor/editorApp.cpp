@@ -1,3 +1,4 @@
+#include "core/vgTrace.h"
 #include "editor/headlessRoute.h"
 #include "editor/qualificationFlight.h"
 #include "editor/editorApp.h"
@@ -2209,7 +2210,7 @@ namespace editor {
 #ifdef ENGINE_EDITOR
             // Consume this frame's published region before camera planning.
             // Hover, release and durable commit have no frame dependency.
-            terrainPanel.awaitFramePreview();
+            { vgtrace::Scope preview("Await brush preview"); terrainPanel.awaitFramePreview(); }
 #endif
             {
                 auto& s = wave6::settings;

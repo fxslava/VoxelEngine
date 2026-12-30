@@ -63,6 +63,15 @@ class SurfaceTests(unittest.TestCase):
         self.assertEqual({tuple(x-h for x, h in zip((4, 2, 8), k)) for k in CORNERS},
                          set(product((3, 4), (1, 2), (7, 8))))
 
+    def test_integer_interval_partition(self):
+        # Non-power-of-two subdivisions still own all 32 intervals exactly
+        # once. The upper sample of the last interval is the positive halo.
+        for n in range(1, 33):
+            split = [(i*32+n-1)//n for i in range(n+1)]
+            intervals = [(cube, j) for cube in range(n)
+                         for j in range(split[cube], split[cube+1])]
+            self.assertEqual(intervals, [(j*n//32, j) for j in range(32)])
+
     def test_six_normals_and_cube_ownership(self):
         for axis, sign in product(AXES, (-1, 1)):
             for cut in (-8, 0, 8, 32):

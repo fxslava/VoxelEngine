@@ -157,6 +157,7 @@ add_executable(NativeVoxelTests
     tests/suites/test_backend_selection.cpp
     tests/suites/test_camera_state.cpp
     tests/suites/test_editor_camera_ray.cpp
+    tests/suites/test_parameter_handle.cpp
     tests/suites/test_frame_sync.cpp
     tests/suites/test_engine_config.cpp
     tests/suites/test_page_id_feedback.cpp

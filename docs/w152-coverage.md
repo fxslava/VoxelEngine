@@ -93,6 +93,49 @@ available for other layers, hidden roots and unresolved footprints. This
 statistical approximation does not reproduce the near renderer's exact
 multiple-crossing lottery or tessellation.
 
+## Resident granular detail
+
+Modes C through E add the same four words per generated brick in both
+geology generators. Modes A and B skip their generation and evaluation.
+The fixed slot layout reserves the space in every enabled mode. At the
+standard capacity, the additional 16 bytes per slot cost 6,709,248 bytes.
+The shader hashes the 27 nodes of a 3 × 3 × 3 lattice once per generated
+brick, using signed world grid coordinates with a common integer scale
+across refinements. Slot recycling and camera motion do not enter the key.
+Four bits per node encode values symmetric around zero. Opposite sides
+of each shared brick face store identical samples.
+
+Each participating integral level reads one uint4 from its resolved slot.
+Two cubic filters reconstruct value and analytic gradient in the volume.
+One band has nodes every two material texels. The other uses the outer
+corners at a four-texel interval. Its values coincide with the next
+coarser level's two-texel band. The size control moves smoothly between
+the bands with 12.5% minimum weight for either one. This keeps a shared
+frequency through material transitions. Resolve does no noise hashing or
+additional page lookup. The normal term can project the gradient onto
+the signed receiver's tangent plane.
+
+Run `python tools/w152_grain.py` for the offline numerical comparison.
+The reference tests 512 signed bricks per level at 13 levels. Face value
+and derivative discrepancies were zero. Parent-band disagreement was at
+most 5.56 × 10⁻¹⁶ in float64. Across 65,536 signed random positions the
+centered signal had the following statistics.
+
+| Requested width in texels | Mean | Standard deviation | Gradient RMS per axis |
+| --- | ---: | ---: | ---: |
+| 2 | +0.000047 | 0.359046 | 0.313328 |
+| 3 | +0.000957 | 0.308970 | 0.209805 |
+| 4 | +0.001868 | 0.359053 | 0.166975 |
+
+A precomputed 64³ R8 volume, quantized to the same four bits, gave a
+similar standard deviation of 0.310063 at size 3. At an X displacement
+of 128 material texels, correlation was 1 for that tile and 0.001943
+for the hash. The tiled candidate needs a 256 KiB source and 27 node
+fetches per brick. The selected hash trades these fetches for integer
+arithmetic during generation, avoiding the short repetition period.
+These are CPU reference statistics for the noise input. GPU cost and
+the mean of the final composition require the integrated scene measurements.
+
 ## Residency, Vista and costs
 
 `voxel_shell.hlsl` writes the same terrain marker family (at least 2) for
@@ -107,7 +150,7 @@ No resident level means the ordinary missing-material fallback. Near
 geometry, billboard draw lists and transient placement buffers are never
 read. Secondary probe and near grass geology sampling remain uncomposited.
 
-The physical sidecar costs 132 bytes per decoded slot (55,351,296 bytes at
+The physical sidecar costs 148 bytes per decoded slot (62,060,544 bytes at
 419,328 slots), allocated outside the historical geology budget. After
 first activation, each retired frame ring owns a growable input buffer and
 matching staging buffer. Inspect `[VegetationMaterial]` log lines for actual

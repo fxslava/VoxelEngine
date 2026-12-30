@@ -56,8 +56,11 @@ namespace dxcompute {
                 return "Missing or incompatible frozen voxel files (maximum 16 layers)";
             if (!settings.heightmapUri.empty() || !scene.view<const core::VoxelHeightmapComponent>().empty())
                 return "The DX12 procedural editor does not support heightmaps";
-            if (!scene.view<const core::MeshAssetComponent>().empty())
-                return "The DX12 procedural editor does not support mesh assets";
+            for (auto e : scene.view<const core::MeshAssetComponent>()) {
+                const auto& uri = scene.get<core::MeshAssetComponent>(e).meshUri;
+                if (uri.rfind("geometry://", 0) != 0)
+                    return "The DX12 procedural editor requires imported geometry assets";
+            }
             if (const auto* sculpt = scene.ctx().find<core::SculptLayerData>(); sculpt && !sculpt->deltas.empty())
                 return "The DX12 procedural editor does not support sculpt data";
             if (!settings.gridX || !settings.gridY || !settings.gridZ ||
@@ -73,7 +76,7 @@ namespace dxcompute {
                     if (!scene.all_of<core::VoxelNodeComponent>(e)) return true;
                 return false;
             };
-            if (unbound(core::VoxelSphereComponent{}) || unbound(core::VoxelRockComponent{}) ||
+            if (unbound(core::VoxelMeshComponent{}) || unbound(core::VoxelSphereComponent{}) || unbound(core::VoxelRockComponent{}) ||
                 unbound(core::VoxelCaveComponent{}) || unbound(core::VoxelBoxComponent{}) ||
                 unbound(core::VoxelCylinderComponent{}) || unbound(core::VoxelCapsuleComponent{}) ||
                 unbound(core::VoxelConeComponent{}) || unbound(core::VoxelTorusComponent{}) || unbound(core::VoxelSplineComponent{}))
@@ -106,6 +109,8 @@ namespace dxcompute {
             unsigned primitives = 0;
             for (const auto& node : tree.nodes()) {
                 if (node.isPrimitive) ++primitives;
+                if (node.kind == core::VoxelPrimitiveKind::Mesh && node.effectiveEnabled && !node.mesh)
+                    return "Missing or invalid Mesh Solid asset or transform";
                 // The tree drops duplicate claims and self-cycles when assigning
                 // parents. Never feed an excluded edge to the recursive compiler.
                 for (auto child : {node.operandA, node.operandB, node.layerContent})

@@ -1,6 +1,7 @@
 #pragma once
 #include "compute/svo/csgContracts.h"
 #include "compute/svo/splineField.h"
+#include "compute/svo/meshField.h"
 #include <cstring>
 #include <stdexcept>
 
@@ -9,11 +10,28 @@ namespace compute::svo {
     // memory copy. Reuse an immutable payload across every page in a batch.
     class SplineUpload {
         std::unordered_map<uint32_t,uint32_t> offsets;
+        std::unordered_map<const MeshField*,uint32_t> meshOffsets;
     public:
         void relocate(std::vector<uint8_t>& bytes,uint32_t programOffset,
                       const CsgTree& tree,const CsgProgram& program) {
             for (unsigned i=0;i<program.header.leafCount;++i) {
                 auto leaf=program.leaves[i];
+                if (leaf.shapeOp==CSG_OP_PUSH_MESH) {
+                    const auto& mesh=*tree.nodes().at(leaf._pad).mesh;
+                    if (bytes.size()>INT32_MAX) throw std::length_error("CSG batch exceeds 2 GiB");
+                    auto [it,first]=meshOffsets.try_emplace(&mesh,uint32_t(bytes.size()));
+                    if (first) {
+                        const auto& packed=mesh.bytes();
+                        if (packed.size()>INT32_MAX-bytes.size()) throw std::length_error("Mesh payload exceeds 2 GiB");
+                        bytes.insert(bytes.end(),packed.begin(),packed.end());
+                        bytes.resize((bytes.size()+15)&~size_t(15));
+                    }
+                    leaf._pad=it->second-programOffset;
+                    leaf.octaves=mesh.nodeCount();
+                    std::memcpy(bytes.data()+programOffset+offsetof(CsgProgram,leaves)+i*sizeof(leaf),
+                                &leaf,sizeof(leaf));
+                    continue;
+                }
                 if (leaf.shapeOp!=CSG_OP_PUSH_SPLINE) continue;
                 const auto& node=tree.nodes().at(leaf._pad);
                 const auto& path=*node.sweep;

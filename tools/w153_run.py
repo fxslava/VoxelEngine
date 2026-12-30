@@ -52,6 +52,26 @@ def configure(case,manual,out,cfg,camera,frames,actions,scene,args):
                          probe(428,1),cap('redo',470)]
                 frames=505
                 args+=['--save-after',482,'--save-scene',out/'Chamber.scene']
+    if 'motion' in parts:
+        cfg.update(MOTION_BLUR=1,SHUTTER_ANGLE=180,MOTION_RADIUS=24,MOTION_SAMPLES=12,SHUTTER_FPS=60)
+    if 'skies' in parts:
+        cfg.update(CAMERA_LIGHT=0,REVIEW_FOV=64)
+        camera=[-75,88.12,-45,-.26,4]
+        sunset=[-75,38.12,-45,-.064]
+        def heavens(f,on):
+            return dict(sky(4,f),environment=dict(preset=4,bounce=2,moonAzimuth=112,moonElevation=26,
+                moonDiameter=1.4,stars=on*1.1,milkyWay=on*1.5,groundBounce=on*.11,starSpikes=.035),
+                cine=dict(nightGrade=bool(on),nightMix=.82,nightEV=.25,nightContrast=.94,nightSaturation=.68))
+        def evening(f,on):
+            return dict(sky(2,f),azimuth=115,elevation=7,environment=dict(preset=2,bounce=2,groundBounce=on*.11),
+                cine=dict(nightGrade=False,flare=bool(on),flareIntensity=.85,flareGhosts=.8,
+                          flareAperture=6,flareStreak=.55,flareDispersion=.22))
+        if 'visual' in parts:
+            actions=[heavens(10,1),cap('moon',105),move(sunset,111),evening(113,1),cap('sunset',221)]
+            frames=228
+        else:
+            actions=[heavens(10,0),heavens(85,1),move(sunset,159),evening(160,0),evening(235,1)]
+            frames=310
     if 'review' in parts:
         # One camera, sun and page history. Switch only the resolve PSO.
         cfg.update(GRASS_MODE=0,GEO_VEG_NEAR=0,GEO_VEG_FAR=1,CAMERA_LIGHT=0,REVIEW_FOV=57)

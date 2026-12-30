@@ -11,6 +11,8 @@ float distributionRandom(uint id, uint salt) {
     return float(distributionMix(id ^ salt) >> 8) * (1.0 / 16777216.0);
 }
 
+#include "grassVolume.hlsli"
+
 float distributionHeight(float2 xz,out float3 N) {
     const float invPitch=4096.0/2000.0;
     float2 q=clamp((xz+1000)*invPitch,0,4096);
@@ -123,6 +125,7 @@ bool distributionSurface(inout Instance root,bool dirty,float radiusM,out bool i
 // patch tangent first. One coherent world read suffices on planar ground.
 // On changed slopes, solve for the actual vertical hit at this blade's XZ.
 float3 bladeRoot(Instance patchData,float2 xz) {
+    if(voxelMode) return patchData.pos+rotateGrass(patchData.quat,float3(xz.x,0,xz.y));
     float3 n=rotateGrass(patchData.quat,float3(0,1,0));
     float dy=-dot(n.xz,xz)/max(n.y,.01);
     float3 pos=patchData.pos+float3(xz.x,clamp(dy,-.38,.38),xz.y);
@@ -145,6 +148,7 @@ float3 bladeRoot(Instance patchData,float2 xz) {
 // Every jittered root lies inside its chunk's XZ rectangle. Only skip
 // retained chunks. Newly seeded chunks still initialize every instance.
 bool grassOutsideRange(Chunk chunk) {
+    if(voxelMode) return !chunk.identity;
     float edge=16.f*spacing;
     float2 delta=max(abs(eye.xz-(float2(chunk.key)+.5f)*edge)-.5f*edge,0);
     return !(chunk.dirty&1u) && dot(delta,delta)>(rangeM+.01f)*(rangeM+.01f);
@@ -159,6 +163,10 @@ groupshared uint distributionCounts[5];
 void Distribute(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex) {
     Chunk chunk=chunks[groupId.x];
     if(chunk.identity==0) return;
+    [branch] if(voxelMode) {
+        placeVolume(chunk,groupId.x*256u+lane,lane);
+        return;
+    }
     [branch] if(grassOutsideRange(chunk)) {
         if(lane==0) {
             InterlockedAdd(stats[0],1);

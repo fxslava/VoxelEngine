@@ -27,33 +27,44 @@ float2 plantPair(uint p) {
 void MeshVisibility(uint3 group : SV_GroupID,uint lane : SV_GroupIndex) {
     Chunk chunk=chunks[group.x];
     if(!chunk.identity || grassOutsideRange(chunk)) return;
-    int2 cell=chunk.key*16+int2(lane&15u,lane>>4);
-    uint seed=distributionMix(((uint(cell.x)&65535u)|(uint(cell.y)<<16))^meshSeed);
+    Instance root=(Instance)0;
+    float3 normal;
+    uint seed;
+    [branch] if(voxelMode) {
+        root=roots[group.x*256+lane];
+        if(root.weight<0) return;
+        seed=distributionMix(root.id^meshSeed);
+        normal=rotateGrass(root.quat,float3(0,1,0));
+    } else {
+        int2 cell=chunk.key*16+int2(lane&15u,lane>>4);
+        seed=distributionMix(((uint(cell.x)&65535u)|(uint(cell.y)<<16))^meshSeed);
+    }
     float threshold=distributionRandom(seed,0x602c7f1du);
     uint4 rule=fieldEdits.Load4(meshRule+32);
-    // Cheap density upper bound before touching any terrain data. Never
-    // change the position RNG when the admission threshold changes.
     [branch] if(threshold>=asfloat(rule.z)) return;
-    Instance root=(Instance)0;
-    float2 jitter=float2(distributionRandom(seed,0x134ab36fu),distributionRandom(seed,0x91c76083u));
-    root.pos.xz=(float2(cell)+.06+.88*jitter)*spacing;
-    if(any(abs(root.pos.xz)>=1000.)) return;
-    float3 normal;
-    root.pos.y=distributionHeight(root.pos.xz,normal);
+    [branch] if(!voxelMode) {
+        float2 jitter=float2(distributionRandom(seed,0x134ab36fu),distributionRandom(seed,0x91c76083u));
+        root.pos.xz=(float2(cell)+.06+.88*jitter)*spacing;
+        if(any(abs(root.pos.xz)>=1000.)) return;
+        root.pos.y=distributionHeight(root.pos.xz,normal);
+    }
     float4 variation=asfloat(fieldEdits.Load4(meshRule+112));
     float size=lerp(assetScale.x,assetScale.y,distributionRandom(seed,0x5599d5a5u))
               *lerp(variation.x,variation.y,distributionRandom(seed,0x5ba38aafu));
     float radius=modelRadius*size;
-    bool inView,fringe;
-    bool hit=distributionSurface(root,true,radius,inView,fringe);
-    if(!fringe || (inView && !hit) || !keepGrass(root.pos,0)) return;
+    [branch] if(!voxelMode) {
+        bool inView,fringe;
+        bool hit=distributionSurface(root,true,radius,inView,fringe);
+        if(!fringe || (inView && !hit)) return;
+    }
+    if(!keepGrass(root.pos,0)) return;
     float d=distance(eye,root.pos);
     if(d>=rangeM) return;
     float keep=lerp(thinFloor,1,pow(saturate(1-smoothstep(thinStart,rangeM,d)),thinPower));
     if(grassBayer16((lane*149u+73u)&255u)>=keep) return;
     float base=1;
-    [branch] if(!(rule.y&2)) base=suitability(root.pos);
-    if(threshold>=ruleDensity(meshRule,root.pos,normal.y,base)) return;
+    [branch] if(!voxelMode && !(rule.y&2)) base=suitability(root.pos);
+    if(threshold>=ruleDensity(meshRule,root.pos,clamp(normal.y,-1.,1.),base)) return;
     if(grassDepthTest(root.pos,radius)) return;
 
     float t=grassBayer16(lane);
@@ -62,7 +73,8 @@ void MeshVisibility(uint3 group : SV_GroupID,uint lane : SV_GroupIndex) {
     if(cardMode && d>lod1End && t<smoothstep(lod1End,lerp(lod1End,rangeM,.46),d)) lod=3;
     float angle=lerp(assetYaw.x,assetYaw.y,distributionRandom(seed,0x38caf21bu))
                +lerp(variation.z,variation.w,distributionRandom(seed,0x142faa15u));
-    float3 up=normalize(lerp(float3(0,1,0),normal,alignSurface));
+    float3 up=voxelMode ? alignedNormal(normal,ruleAlignment(meshRule,alignSurface))
+                         : normalize(lerp(float3(0,1,0),normal,alignSurface));
     bool missing,attached;
     float coverage,dy;
     float3 terrain=colorSample(root.pos,coverage,dy,missing,attached);
@@ -80,6 +92,7 @@ void MeshVisibility(uint3 group : SV_GroupID,uint lane : SV_GroupIndex) {
     refs[record+4]=bladeHalf2(up.xz);
     refs[record+5]=packVegetation(float4(sqrt(saturate(terrain)),asfloat(fieldEdits.Load(meshRule+128))));
     refs[record+6]=packVegetation(paint);
+    refs[record+7]=asuint(up.y);
     uint drawIndex;
     args.InterlockedAdd(lod*16+4,1,drawIndex);
     refs[lod*patchCount+drawIndex]=record;
@@ -100,8 +113,8 @@ MeshPixel MeshVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
     float3 pos=asfloat(uint3(visible[record],visible[record+1],visible[record+2]));
     float2 transform=plantPair(visible[record+3]);
     float2 xz=plantPair(visible[record+4]);
-    float3 up=float3(xz.x,sqrt(saturate(1-dot(xz,xz))),xz.y);
-    float4 tilt=normalize(float4(up.z,0,-up.x,1+up.y));
+    float3 up=normalize(float3(xz.x,asfloat(visible[record+7]),xz.y));
+    float4 tilt=volumeTilt(up);
     uint start=modelVertex[drawLod]+48*vid;
     float4 v=asfloat(modelData.Load4(start));
     float3 normal=asfloat(modelData.Load3(start+16));

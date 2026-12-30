@@ -17,7 +17,7 @@ float2 bladeFootprint(float2 shift,uint ordinal,uint seed) {
 // The root is horizontal in world space. Only the local ribbon rotates with
 // the patch. The VS resamples each root against the current terrain surface.
 BladeVertex grassVertex(float4 orientation,uint rootXZ,uint albedo,float3 offset,float3 rgb,float height) {
-    float3 v=rotateGrass(orientation,offset);
+    float3 v=voxelMode ? offset : rotateGrass(orientation,offset);
     uint4 rgba=uint4(saturate(float4(rgb,height))*255.f+.5f);
     BladeVertex result;
     result.xy=bladeHalf2(v.xy);
@@ -166,13 +166,13 @@ void Generate(uint3 groupId : SV_GroupID,uint lane : SV_GroupIndex) {
     // Preserve visibility demand while bypassing every material lane.
     if(all(chunk.slot==~0u)) {
         if(lane<3) {
-            uint demand=feedback[4*groupId.x+1+lane];
+            uint demand=feedback[4*groupId.x+1+lane]&0x7fffffffu;
             if(demand) InterlockedAdd(stats[22],demand);
         }
         return;
     }
     if(lane<3) {
-        uint visible=feedback[4*groupId.x+1+lane];
+        uint visible=feedback[4*groupId.x+1+lane]&0x7fffffffu;
         if(visible) InterlockedAdd(stats[chunk.slot[lane]==0xffffffffu ? 22u : 23u],visible);
     }
     uint index=groupId.x*256u+lane;

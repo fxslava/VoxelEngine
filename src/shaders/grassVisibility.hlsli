@@ -113,7 +113,7 @@ uint grassDepthTest(float3 root,float radius) {
 
 // Local totals 0..4: live, out of range, frustum, occluded, thinned.
 // Totals 5..7 request geometry even when no physical slot is available.
-groupshared uint grassTotals[8];
+groupshared uint grassTotals[9];
 
 [numthreads(256,1,1)]
 void Visibility(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
@@ -126,10 +126,11 @@ void Visibility(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
         if(lane<4) feedback[4*chunk+lane]=lane ? 0 : identity;
         return;
     }
-    if (lane<8) grassTotals[lane] = 0;
+    if (lane<9) grassTotals[lane] = 0;
     GroupMemoryBarrierWithGroupSync();
     uint index = chunk*256+lane;
     Instance plant = instances[index];
+    if(voxelMode && plant.weight>=0) InterlockedAdd(grassTotals[8],1);
     if (identity && plant.weight>0) {
         InterlockedAdd(grassTotals[0],1);
         float d = distance(plant.pos,eye);
@@ -154,7 +155,8 @@ void Visibility(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     }
     GroupMemoryBarrierWithGroupSync();
     if (lane==0) feedback[4*chunk] = identity;
-    if (lane<3) feedback[4*chunk+1+lane] = grassTotals[5+lane];
+    if (lane<3) feedback[4*chunk+1+lane] = grassTotals[5+lane] |
+        (voxelMode && lane==0 && !grassTotals[8] ? 0x80000000u : 0u);
     if (lane<5) InterlockedAdd(stats[8+lane],grassTotals[lane]);
 }
 

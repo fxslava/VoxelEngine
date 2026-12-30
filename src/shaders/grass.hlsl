@@ -138,6 +138,17 @@ Pixel GrassVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
             xz=c*xz+s*float2(xz.y,-xz.x);
         }
     }
+    // Voxel blades are cached in local space. Apply layer yaw about the
+    // aligned axis, retaining the true tangent plane for every footprint.
+    [branch] if(voxelMode) {
+        float3 n=rotateGrass(r.quat,float3(0,1,0));
+        float factor=1;
+        if(vegetationEdit.padding) factor=ruleAlignment(address,1.);
+        float sn,cs;
+        sincos(6.2831853*distributionRandom(r.id,0x38caf21bu),sn,cs);
+        local.xz=cs*local.xz+sn*float2(local.z,-local.x);
+        local=rotateGrass(volumeTilt(alignedNormal(n,factor)),local);
+    }
     float3 base=bladeRoot(r,xz);
     o.p=mul(float4(base+local,1),vp);
     if(!keepGrass(base,0)) o.p=float4(0,0,-1,1);

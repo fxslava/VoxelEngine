@@ -560,7 +560,7 @@ namespace renderer {
         );
 
 #ifdef VOXEL_DX12_ONLY
-        if(!wave6::settings.isolated()) {
+        if(!wave6::settings.isolated() || (grassPass->voxel() && wave6::settings.view==0)) {
         auto view=core::masks::view();
         masks->add(graph,ctx,view,grassPass->needsMask());
         colormap->add(graph,ctx,view,grassPass->needsColor());

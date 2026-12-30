@@ -1,6 +1,7 @@
 #pragma once
 #include "renderer/passes/voxelMaskPass.h"
 #include "renderer/passes/grassEdits.h"
+#include "renderer/passes/grassSurface.h"
 #include "renderer/passes/grassFields.h"
 #include "renderer/passes/grassModels.h"
 #include "core/fields.h"
@@ -56,9 +57,11 @@ class GrassPass {
         grass::Correction vegetation,color;
         dxcompute::BoxClip box;
         float bladeScale=1;
-        U onlyMesh=0,pad[2]{};
+        U onlyMesh=0,subdivisions=0,voxel=0;
+        DirectX::XMFLOAT3 volumeMin{};
+        float pagePitch=0;
     };
-    static_assert(sizeof(ColorParams)==160);
+    static_assert(sizeof(ColorParams)==176);
     static constexpr U colorOffset=31*256;
     float lastRefinement=-1,overrideRefinement=-1;
     U lastSource=0,lastMaterial=0,lastColor=0,revision=0;
@@ -131,7 +134,8 @@ class GrassPass {
     struct Frame {
         std::vector<Buffer> meshModels;
         U meshBytes=0,densityPages=0,colorPages=0,dirtyChunks=0;
-        double fieldUpdateUs=0;
+        double fieldUpdateUs=0,discoverUs=0;
+        U pageCount=0,composed=0,tested=0,retired=0,cubeEvictions=0,empty=0,pressure=0;
         Buffer upload,readback,pyramid,depth,corrections;
         Ptr<ID3D12DescriptorHeap> dsv;
         Stats pools;
@@ -153,6 +157,8 @@ class GrassPass {
     bool real=core::graphicsOption("ISOLITH_GRASS_REAL",mode==3?1:0,0,1)!=0;
     bool profileLayers=core::graphicsOption("ISOLITH_GRASS_PROFILE",0,0,1)!=0;
     bool fusedHiZ=core::graphicsOption("ISOLITH_GRASS_FUSED_HIZ",1,0,1)!=0;
+    grass::SurfaceDensity surface;
+    const U cubeBudget=core::graphicsOption("ISOLITH_GRASS_CUBES_PER_FRAME",256,1,4096);
     grass::GrassZones zones;
     grass::GrassPools pools;
     grass::GrassEdits edits;
@@ -383,9 +389,18 @@ class GrassPass {
         if(!f.meshModels.empty() && !meshScratch) initMeshes();
         if(meshScratch) f.meshBytes+=layout.patchCount*48+meshArguments;
     }
-    void init(const RenderContext& ctx) {
+    bool loadSeed() {
+        if(heights) return true;
         std::ifstream input(core::getAssetFullPath("Mountain.grass.f32"),std::ios::binary);
-        if(!input) {mode=0; return;}
+        if(!input) return false;
+        constexpr U bytes=4097*4097*4;
+        heights=allocate(bytes,D3D12_HEAP_TYPE_UPLOAD,L"Mountain distribution seed");
+        input.read(static_cast<char*>(map(heights)),bytes);
+        heights->Unmap(0,nullptr);
+        if(!input) throw std::runtime_error("Truncated Mountain.grass.f32");
+        return true;
+    }
+    void init(const RenderContext& ctx) {
         device=ctx.device->getNativeDevice();
         D3D12_FEATURE_DATA_D3D12_OPTIONS1 waves{};
         if(SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1,&waves,sizeof(waves))))
@@ -396,11 +411,6 @@ class GrassPass {
         if(probe && !waves.WaveOps) throw std::runtime_error("Grass wave probe requires WaveOps");
         if(probe) LOG_INFO("[Grass] DXC cs_6_2 Visibility wave probe enabled, trace column s31");
         pipelines(probe);
-        constexpr U bytes=4097*4097*4;
-        heights=allocate(bytes,D3D12_HEAP_TYPE_UPLOAD,L"Mountain distribution seed");
-        input.read(static_cast<char*>(map(heights)),bytes);
-        heights->Unmap(0,nullptr);
-        if(!input) throw std::runtime_error("Truncated Mountain.grass.f32");
         const U geometry=configure();
         if(indexed) createBladeIndices();
         const U sizes[]={layout.patchCount*48,geometry,3*layout.bitWords*4,votes,
@@ -419,7 +429,7 @@ class GrassPass {
             trace<<",draw0,draw1,draw2";
             for(U i=0;i<3;++i) trace<<",resident"<<i<<",evicted"<<i<<",denied"<<i;
             trace<<",capacity0,capacity1,capacity2,indexed,instanceBytes,offscreenColor,offscreenFallback,blending,refineMiss";
-            trace<<",mesh0,mesh1,mesh2,billboards,meshBytes,meshLayers,densityPages,colorPages,admissionChunks,fieldUpdateUs";
+            trace<<",mesh0,mesh1,mesh2,billboards,meshBytes,meshLayers,densityPages,colorPages,admissionChunks,fieldUpdateUs,discoverUs,surfacePages,composed,tested,retired,cubeEvictions,empty,pressure,meshTriangles";
             trace<<'\n';
         }
     }
@@ -427,7 +437,7 @@ class GrassPass {
         edits.update(ctx,zones,p.eye.x,p.eye.z,p.spacing);
         using Clock=std::chrono::steady_clock;
         const auto start=trace.is_open()?Clock::now():Clock::time_point{};
-        if(fields.update(zones,p.eye.x,p.eye.z)) {
+        if(colors.voxel ? fields.update(zones,p.eye.x,p.eye.z,p.eye.y) : fields.update(zones,p.eye.x,p.eye.z)) {
             corrections.Reset();
             if(!fields.bytes.empty()) {
                 corrections=allocate(U(fields.bytes.size()),D3D12_HEAP_TYPE_UPLOAD,L"Grass field corrections");
@@ -441,9 +451,22 @@ class GrassPass {
         colors.color=fields.color;
         colors.bladeScale=fields.bladeScale;
         colors.onlyMesh=!fields.vegetation.pad && !fields.meshes.empty();
-        auto chunks=zones.plan(p.eye.x,p.eye.z,p.spacing,p.frame);
-        fields.tag(chunks,16*p.spacing);
         auto* v=f.valid?static_cast<const U*>(map(f.readback,true)):nullptr;
+        std::vector<grass::Chunk> chunks;
+        double discoverUs=0;
+        if(colors.voxel) {
+            const auto begin=Clock::now();
+            surface.prepare(ctx,p.eye,p.rangeM);
+            colors.pagePitch=surface.pagePitch;
+            colors.volumeMin=surface.worldMin;
+            colors.subdivisions=zones.subdivisions(surface.pagePitch,p.spacing);
+            chunks=zones.planVolume(p.eye.x,p.eye.y,p.eye.z,p.spacing,p.rangeM,cubeBudget,surface,v);
+            fields.tag(chunks,surface.pagePitch/colors.subdivisions,&colors.volumeMin.x);
+            discoverUs=std::chrono::duration<double,std::micro>(Clock::now()-begin).count();
+        } else {
+            chunks=zones.plan(p.eye.x,p.eye.z,p.spacing,p.frame);
+            fields.tag(chunks,16*p.spacing);
+        }
         pools.plan(chunks,v,p.frame);
         if(v) {
             if(trace.is_open()) {
@@ -463,7 +486,15 @@ class GrassPass {
                     trace<<','<<count;
                 }
                 trace<<','<<f.meshBytes<<','<<f.meshModels.size()<<','<<f.densityPages
-                     <<','<<f.colorPages<<','<<f.dirtyChunks<<','<<f.fieldUpdateUs;
+                     <<','<<f.colorPages<<','<<f.dirtyChunks<<','<<f.fieldUpdateUs
+                     <<','<<f.discoverUs<<','<<f.pageCount<<','<<f.composed<<','<<f.tested
+                     <<','<<f.retired<<','<<f.cubeEvictions<<','<<f.empty<<','<<f.pressure;
+                uint64_t triangles=0;
+                for(U j=0;j<f.meshModels.size();++j) for(U lod=0;lod<4;++lod) {
+                    const auto* args=v+(meshTraceOffset()+j*meshArguments)/4+lod*4;
+                    triangles+=uint64_t(args[0]/3)*args[1];
+                }
+                trace<<','<<triangles;
                 trace<<'\n';
             }
             f.readback->Unmap(0,nullptr);
@@ -471,6 +502,17 @@ class GrassPass {
         f.pools=pools.stats();
         f.number=p.frame;
         f.fieldUpdateUs=elapsed;
+        f.discoverUs=discoverUs;
+        if(colors.voxel) {
+            f.pageCount=U(surface.pages.size());
+            f.composed=surface.submitted;
+            f.tested=surface.tested;
+            f.retired=surface.removed;
+            auto stats=zones.volumeStats();
+            f.cubeEvictions=stats.evicted;
+            f.empty=stats.empty;
+            f.pressure=stats.pressure;
+        } else f.pageCount=f.composed=f.tested=f.retired=f.cubeEvictions=f.empty=f.pressure=0;
         f.densityPages=fields.densityPages;
         f.colorPages=fields.colorPages;
         if(trace.is_open())
@@ -550,9 +592,10 @@ class GrassPass {
         p.height=p.hizHeight=ctx.renderHeight;
         p.frame=U(ctx.absoluteFrameCount);
         p.displayMode=mode;
-        p.realMask=real;
+        colors.voxel=voxel();
+        p.realMask=real && !colors.voxel;
         p.pitch=1;
-        if(real && pool.address) {
+        if(p.realMask && pool.address) {
             const auto h=view.store->header();
             std::memcpy(p.origin,h.origin,sizeof(p.origin));
             p.pitch=h.pitch;
@@ -579,10 +622,14 @@ class GrassPass {
         constexpr auto vs=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         constexpr auto indirectState=D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
         constexpr auto pixel=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        D3D12_GPU_VIRTUAL_ADDRESS height;
+        if(colors.voxel) {
+            rhi::GraphicsDetail densityTime(cmd,"Grass surface density");
+            height=surface.record(cmd,ctx.frameIndex);
+        } else height=heights->GetGPUVirtualAddress();
         rhi::GraphicsDetail setup(cmd,"Grass reset and acquire");
         for(U i=0;i<8;++i) transition(i,D3D12_RESOURCE_STATE_COMMON,ua);
         auto cb=f.upload->GetGPUVirtualAddress();
-        auto height=heights->GetGPUVirtualAddress();
         ID3D12DescriptorHeap* heap=registry->getHeap();
         cmd->SetDescriptorHeaps(1,&heap);
         cmd->SetComputeRootSignature(root.Get());
@@ -714,6 +761,7 @@ class GrassPass {
                 transition(6,pixel,ua);
                 cmd->SetComputeRootConstantBufferView(0,cb);
                 cmd->SetComputeRootConstantBufferView(26,cb+offset);
+                cmd->SetComputeRootShaderResourceView(6,addr(0));
                 cmd->SetComputeRootUnorderedAccessView(14,meshScratch->GetGPUVirtualAddress());
                 cmd->SetComputeRootUnorderedAccessView(15,meshArgs->GetGPUVirtualAddress());
                 // Detailed profiling reserves 192 zones. Three optional
@@ -762,15 +810,18 @@ class GrassPass {
     }
 public:
     explicit GrassPass(rhi::PipelineManager& p):manager(p) {}
+    bool voxel() const {
+        return core::graphicsOption("ISOLITH_GRASS_VOXEL",isolith::materials::current().voxelPlacement?1:0,0,1)!=0;
+    }
     bool needsColor() const {return active() && mode>=3 && !legacy;}
-    bool needsMask() const {return active() && real;}
+    bool needsMask() const {return active() && real && !voxel();}
     void add(renderGraph& graph,const RenderContext& ctx,core::masks::View view,VoxelMaskPass::Binding pool,TerrainMaterialView terrain,VoxelMaskPass::Binding color) {
         if(!active()) return;
         // Unsupported scenes and missing weight groups are maskless. Never
         // substitute the constant diagnostic source for an absent real map.
-        if(real && (!pool.address || !view.store || !view.store->header().surface)) return;
+        if(!voxel() && real && (!pool.address || !view.store || !view.store->header().surface)) return;
         if(!device) init(ctx);
-        if(!mode) return;
+        if(!mode || (!voxel() && !loadSeed())) return;
         graph.addPass<Data>("Grass_Render",
             [](rgBuilder& builder,Data& data) {
                 data.world=builder.getTexture("GBuffer_WorldPos");

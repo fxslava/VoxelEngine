@@ -22,8 +22,10 @@ struct Chunk {
     int32_t x,z;
     uint32_t identity,dirty; // identity 0 inactive, bit0 instances, bits1..3 LOD
     uint32_t slot[3],reserved; // 0xffffffff missing
+    int32_t y;
+    uint32_t pageSlot,pad0,pad1;
 };
-static_assert(sizeof(Chunk)==32);
+static_assert(sizeof(Chunk)==48);
 inline constexpr uint32_t Slots[3]={64,160,384};
 }
 #else
@@ -54,7 +56,8 @@ cbuffer GrassColormap : register(b3) {
     float3 sceneFallback; uint terrainRefinement;
     FieldInfo vegetationEdit,albedoEdit;
     float4 boxLo,boxHi;
-    float bladeScale; uint onlyMesh;
+    float bladeScale; uint onlyMesh, subdivisions, voxelMode;
+    float3 volumeMin; float pagePitch;
 };
 // Expand the accepted region for conservative patch visibility. Use zero
 // margin for actual root tests so an edit never invalidates blade caches.
@@ -68,7 +71,7 @@ bool keepGrass(float3 p,float margin) {
 ByteAddressBuffer colorData : register(t11);
 ByteAddressBuffer terrainPool : register(t9);
 ByteAddressBuffer terrainTable : register(t10);
-struct Chunk { int2 key; uint identity,dirty; uint3 slot; uint reserved; };
+struct Chunk { int2 key; uint identity,dirty; uint3 slot; uint reserved; int y; uint pageSlot, pad0, pad1; };
 struct Instance { float3 pos; float weight; float4 quat; uint3 stamps; uint id; };
 struct BladeVertex { uint xy,z,rootXZ,color; }; // packed RGBA8 low byte red
 Texture2D<float4> worldTex : register(t0); // world.xyz w=2 terrain

@@ -147,13 +147,15 @@ public:
     bool rangeLimited=false;
 
     void prepare(const RenderContext& ctx,DirectX::XMFLOAT3 eye,float range) {
-        pages.clear();
         jobs.clear();
         tested=removed=submitted=deferred=0;
         auto* device=ctx.device->getNativeDevice();
         if(!pool) allocate(device);
         if(!ctx.registry || !std::isfinite(eye.x) || !std::isfinite(eye.y) ||
-           !std::isfinite(eye.z) || !(range>0)) return;
+           !std::isfinite(eye.z) || !(range>0)) {
+            pages.clear();
+            return;
+        }
 
         auto* handle=ctx.registry->ctx().find<std::shared_ptr<Provider>>();
         const auto edits=handle ? *handle : std::shared_ptr<Provider>{};
@@ -188,8 +190,11 @@ public:
            dx*dx+dy*dy+dz*dz>=.0625f*pagePitch*pagePitch) {
             discover(eye,range);
             reconcile(reset,edited,dirty,regions);
+        } else if(live.size()==wanted.size() && pages.size()==live.size()) {
+            return; // The published list and every slot are still current.
         }
 
+        pages.clear();
         // Keep retry pressure bounded as well as successful dispatches. A
         // sector or terrain owner still in flight never forces a CPU wait.
         for(const auto& candidate:wanted) {
@@ -207,6 +212,23 @@ public:
                 it=live.emplace(k,entry).first;
             }
             pages.push_back(it->second.page);
+        }
+        // A brush worker can publish between two valid stage() calls. Recheck
+        // both new and retained owners if the scene advanced during planning.
+        // Leave the generation watermark behind so discovery also runs next tick.
+        if(edits && edits->contentGeneration()!=generation) {
+            auto stale=[&](const SurfacePage& p) {
+                const Key k{p.x,p.y,p.z};
+                auto it=live.find(k);
+                if(it->second.input==source.revision(request(k))) return false;
+                freeSlots.push_back(p.slot);
+                live.erase(it);
+                ++removed;
+                return true;
+            };
+            pages.erase(std::remove_if(pages.begin(),pages.end(),stale),pages.end());
+            auto dropped=[&](const dxcompute::Page& p) { return !live.count(Key{p.x,p.y,p.z}); };
+            jobs.erase(std::remove_if(jobs.begin(),jobs.end(),dropped),jobs.end());
         }
         submitted=unsigned(jobs.size());
     }

@@ -21,9 +21,8 @@ def check(root):
     if not first:
         raise RuntimeError("Missing initial field")
     need(21, field=0, visualization=0)
-    # Standalone fields receive automatic inspection. Linked masks remain Lit.
-    auto = int("associated" in rows[30] and not rows[30]["associated"])
-    need(30, field=first, visualization=auto)
+    # Selection is independent of inspection. The final geological brush stays Lit.
+    need(30, field=first, visualization=0)
     need(45, field=first, visualization=1)
     need(64, field=first, visualization=2)
     need(73, visualization=2, section=1)

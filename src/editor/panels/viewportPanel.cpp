@@ -121,6 +121,13 @@ namespace editor {
                     scene->refreshCsgTree();
                     drawModelSelection(*scene,view*projection,imageTopLeft,imageSize);
                 }
+                if(editMode()==Mode::Parameters && !parameters.dragging() && scene && brushes) {
+                    if(!scene->hasSelection()) brushes->selectObject();
+                    else if(splines && scene->registry().all_of<core::VoxelSplineComponent>(scene->selection())) {
+                        brushes->selectObject();
+                        splines->editSelected();
+                    }
+                }
                 if (splines) {
                     // Own the release/cancel frame as well, including Escape.
                     viewportState.gizmoActive = splines->dragging();
@@ -128,8 +135,16 @@ namespace editor {
                     else splines->overlay(view * projection, imageTopLeft, imageSize, viewportState.hovered);
                 }
 #ifdef VOXEL_DX12_ONLY
+                if(scene && undo && (editMode()==Mode::Parameters || parameters.dragging())) {
+                    if(pickMode || !manipulationEnabled) parameters.cancel(*scene);
+                    else viewportState.gizmoActive |= parameters.draw(*scene,*undo,view*projection,
+                        imageTopLeft,imageSize,viewportState.hovered && !sectionGizmo.dragging() &&
+                        !boxGizmo.dragging() && brushes && brushes->canSwitch() &&
+                        !(keys && (keys->strokeDown() || keys->modalActive())),
+                        localSpace,snapping?translateSnap:0.f);
+                }
                 const auto& inspection=core::fields::overlay();
-                const bool canInspect=!pickMode && !manipulating() && !(splines && splines->active()) &&
+                const bool canInspect=!pickMode && !manipulating() && !viewportState.gizmoActive && !(splines && splines->active()) &&
                     scene && !scene->fileBusy();
                 const bool allow=viewportState.hovered && !(keys && (keys->strokeDown() || keys->modalActive())) &&
                     (!brushes || brushes->canSwitch());
@@ -168,6 +183,12 @@ namespace editor {
 #endif
 #ifdef ENGINE_EDITOR
         if(!viewportState.isVisible()) {
+            if(scene && undo && parameters.dragging()) {
+                // A tab switch can hide the image mid-gesture. Keep the
+                // original projection until the button is released.
+                scene->refreshCsgTree();
+                parameters.draw(*scene,*undo,view*projection,imageTopLeft,{0,0},false,localSpace,0);
+            }
             if(splines && splines->dragging()) splines->cancelDrag();
             if(gizmoWasUsing) {
                 if(undo && gizmoTargetUuid)
@@ -403,7 +424,21 @@ namespace editor {
         if(splines && splines->dragging()) return;
         if(splines) splines->finish();
         pickMode=false;
-        if(mode==Mode::Placer) {
+        if(mode==Mode::Parameters) {
+            if(!scene || !scene->hasSelection() || scene->locked(scene->selection())) {
+                if(scene) scene->setDiagnostic("Select an unlocked procedural shape to edit its parameters.");
+                return;
+            }
+            scene->refreshCsgTree();
+            const auto* node=scene->csgTree().find(scene->uuidOf(scene->selection()));
+            if(!node || !node->isPrimitive || !node->effectiveEnabled) {
+                scene->setDiagnostic("Select the enabled shape inside its layer in the World Outliner.");
+                return;
+            }
+            brushes->selectParameters();
+            inspectWorld();
+            showDetails=true;
+        } else if(mode==Mode::Placer) {
             brushes->selectPlacer();
             revealPlacer=placerOpen=true;
         } else if(mode==Mode::Transform) {
@@ -669,8 +704,8 @@ namespace editor {
             ImGui::TextDisabled("|");
             ImGui::SameLine();
 #endif
-            if(editMode()==Mode::Transform || (splines && splines->active())) {
-            ImGui::BeginDisabled(this->operation() == kGizmoScale && !(splines && splines->active()));
+            if(editMode()==Mode::Transform || editMode()==Mode::Parameters || (splines && splines->active())) {
+            ImGui::BeginDisabled(editMode()==Mode::Transform && this->operation() == kGizmoScale && !(splines && splines->active()));
             if (ImGui::Button(localSpace ? "Local" : "World")) {
                 localSpace = !localSpace;
             }

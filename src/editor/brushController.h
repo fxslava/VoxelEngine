@@ -14,7 +14,7 @@ class ViewportPanel;
 class BrushManager {
     using A = EditorAction;
 public:
-    enum class Mode { Selection, Transform, Placer=3 };
+    enum class Mode { Selection, Transform, Parameters, Placer=3 };
     enum class Family { None, Sculpt, Scalar, Color, Material, Distribution };
     enum class Phase { Idle, Armed, Suspended, Drawing, Finishing };
     // Resolve ownership before calling any manipulator. Existing owners
@@ -80,11 +80,12 @@ public:
     bool armed() const { return (sculptOn || paintOn) && !heldSelection; }
     bool painting() const { return armed() && selected!=Family::Sculpt; }
     int operation() const { return transform; }
+    void selectParameters() { if(canSwitch()) { deactivate(); currentMode=Mode::Parameters; } }
     void selectPlacer() { if(canSwitch()) { deactivate(); currentMode=Mode::Placer; } }
     void selectObject() { if(canSwitch()) currentMode=Mode::Selection; }
     void enterSpline() {
         if(!canSwitch()) return;
-        if(currentMode==Mode::Placer) currentMode=Mode::Selection;
+        if(currentMode==Mode::Placer || currentMode==Mode::Parameters) currentMode=Mode::Selection;
         if(sculptOn || paintOn) deactivate();
     }
     void selectTransform(int operation) {
@@ -106,7 +107,7 @@ public:
         heldSelection=false;
         if(next==Family::None) sculptOn=paintOn=false;
         else {
-            if(currentMode==Mode::Placer) currentMode=Mode::Selection;
+            if(currentMode==Mode::Placer || currentMode==Mode::Parameters) currentMode=Mode::Selection;
             if(next==Family::Sculpt) sculptOn=true;
             else paintOn=true;
             selected=next;

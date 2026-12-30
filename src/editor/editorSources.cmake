@@ -79,6 +79,7 @@ set(EDITOR_SOURCES
     panels/pickerPanel.h     panels/pickerPanel.cpp
     panels/isoTileLayout.h   panels/isoTileLayout.cpp
     panels/splineEditor.h    panels/splineEditor.cpp
+    panels/parameterGizmo.h  panels/parameterGizmo.cpp
     panels/sceneHierarchy.h  panels/sceneHierarchy.cpp
     panels/viewportPanel.h   panels/viewportPanel.cpp
     panels/fieldPanel.h      panels/fieldPanel.cpp

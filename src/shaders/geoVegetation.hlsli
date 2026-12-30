@@ -302,7 +302,7 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
     strength*=lerp(1.,vegBoost.z,coarse)*(1.+vegBoost.w*grazing*grazing);
     float tau=optical*strength;
     float coverage=(tau<.001 ? tau*(1.-.5*tau) : 1.-exp(-tau))*weight;
-    if(view==9) return coverage.xxx;
+    if(view==9 || view==12) return coverage.xxx;
     if(view==10) return saturate(leaf)*coverage;
     albedo=lerp(albedo,saturate(leaf),coverage);
     normal=normalize(normal+detail*coverage*vegControls.y);

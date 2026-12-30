@@ -147,7 +147,13 @@ float4 PSMain(VSOutput input) : SV_Target {
     float ao = emissiveAo.a;
 
     int diag=int(cine[3].x);
-    if(vegViews.w>=10 && worldPos.w<=1.5) return float4(0,0,0,1);
+    // Review-only survey channels, indexed from one. Register actual visible
+    // receivers to the same XZ quadrats, including elevated leaves.
+    if(vegViews.w==12) return w6Diagnostic(float3(.5+(worldPos.xz-float2(-105.47,20))/20.,
+        leaf?1.:(worldPos.w>1.5?.5:0.)));
+    if(leaf && vegViews.w==13) return w6Diagnostic(float3(1,1,1));
+    if(leaf && vegViews.w==14) return w6Diagnostic(albedo);
+    if(vegViews.w>=10 && vegViews.w<=14 && worldPos.w<=1.5) return float4(0,0,0,1);
     if(w6Enabled==2 && w6View>=23 && w6View<=36 && !w6MaterialPixel(worldPos.w)) return float4(0,0,0,1);
     if(geoIsolated && worldPos.w<.5) return w6Diagnostic(float3(.07,.08,.094));
     // Keep diagnostic contours for renderers without procedural geology.
@@ -229,9 +235,11 @@ float4 PSMain(VSOutput input) : SV_Target {
                     // Probe 9 encodes coverage, actual resolved level and
                     // exact/parent provenance. Probe 10 is premultiplied RGB.
                     if(vegViews.w==10) return w6Diagnostic(float3(diagnostic.x,level/12.,missing?.5:1.));
-                    if(vegViews.w>1) return w6Diagnostic(diagnostic);
+                    if(vegViews.w==13) return w6Diagnostic(float3(diagnostic.x,0,1));
+                    if(vegViews.w==14) return w6Diagnostic(m.color.rgb);
+                    if(vegViews.w>1 && vegViews.w!=15) return w6Diagnostic(diagnostic);
                 }
-                if(vegViews.w>=10) return float4(0,0,0,1);
+                if(vegViews.w>=10 && vegViews.w<=14) return float4(0,0,0,1);
                 if(geoIsolated) {
                     float3 base=w6View==22 ? .44 : m.color.rgb;
                     return inspectionLight(worldPos.xyz,N,base,occlusion,geoLight.www,22.,0);
@@ -358,6 +366,7 @@ float4 PSMain(VSOutput input) : SV_Target {
     if(diag==1) return float4(color,1);
     float range=distance(cameraPos.xyz,worldPos.xyz);
     color=environmentAir(color,worldPos.xyz,input.uv);
+    if(vegViews.w==15) return w6Diagnostic(color*.25);
     if(viewMode==4) return float4(color+editorLight(diffuse,N,V,range),meterLuma(color));
 
     if (viewMode == 0) return float4(albedo, 1.0);

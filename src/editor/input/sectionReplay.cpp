@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <imgui_internal.h>
 #include <cstdlib>
+#include <chrono>
 #include <stdexcept>
 
 namespace editor {
@@ -30,6 +31,12 @@ void SectionReplay::start() {
     brushRoute=std::getenv("ISOLITH_BRUSH_INPUT")!=nullptr;
     placerRoute=std::getenv("ISOLITH_PLACER_INPUT")!=nullptr;
     paintRoute=std::getenv("ISOLITH_PAINT_INPUT")!=nullptr;
+    vegetationRoute=std::getenv("ISOLITH_VEGETATION_INPUT")!=nullptr;
+    if(vegetationRoute) {
+        trace<<"frame,paint,tool,layer,density,color,target,field,channel,display,stroke,operation,mask,"
+               "densityRevision,densityPages,colorRevision,colorPages,hover,focus,left,inputUs,sampleUs,renderReturnUs\n";
+        return;
+    }
     if(paintRoute) {
         trace<<"frame,paint,tool,field,target,layer,channel,display,visualization,view,section,box,stroke,revision,"
                "pages,operation,materialRevision,colors,assigned,hover,focus,paintEnabled,locked,role,mask,undoLayer,redoLayer\n";
@@ -61,7 +68,35 @@ void SectionReplay::widget(Widget id) {
     targets[id]={(a.x+b.x)*.5f,(a.y+b.y)*.5f};
 }
 
+static int64_t replayTimeUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool SectionReplay::vegetationShot(uint64_t frame) const {
+    if(!vegetationRoute) return false;
+    for(int shot:{39,52,66,87,98,112,122,136,155,169,181,195})
+        if(frame==uint64_t(shot)) return true;
+    return false;
+}
+
+void SectionReplay::finishVegetationFrame() {
+    if(!awaitingPresent) return;
+    trace<<','<<replayTimeUs()<<'\n';
+    awaitingPresent=false;
+}
+
 void SectionReplay::enqueueBrush(ImGuiIO& io) {
+    if(vegetationRoute) {
+        const int f=brushFrame;
+        const bool undo=f==104 || f==129 || f==174;
+        const bool redo=f==116 || f==187;
+        io.AddKeyEvent(ImGuiMod_Ctrl,undo || redo);
+        io.AddKeyEvent(ImGuiKey_Z,undo);
+        io.AddKeyEvent(ImGuiKey_Y,redo);
+        io.AddKeyEvent(ImGuiKey_2,f==73);
+        return;
+    }
     if(paintRoute) {
         const int f=brushFrame;
         const bool undo=f==79 || f==168 || f==244 || f==304;
@@ -109,10 +144,27 @@ void SectionReplay::input(uint64_t n,EditorRenderer& renderer,ViewportPanel& vie
     }
     if(n==1) viewport.showFields=true;
     const int f=int(n);
-    if(!boxRoute && !paintRoute && !brushRoute && !materialRoute && !placerRoute && f==106) viewport.workspace.revealInspection=true;
+    if(!boxRoute && !paintRoute && !vegetationRoute && !brushRoute && !materialRoute && !placerRoute && f==106) viewport.workspace.revealInspection=true;
     const auto o=viewport.imageOrigin(), s=viewport.imageExtent();
     ImVec2 pos{o.x+s.x*.5f,o.y+s.y*.5f};
     bool left=false,right=false;
+    if(vegetationRoute) {
+        brushFrame=f;
+        // The toolbar resolves real targets. Erase retraces the middle of
+        // the first drag. Undo the erase before painting the same strip.
+        if(f>=23 && f<=27) { pos=targets[DensityBrush]; left=f==25; }
+        else if(f>=139 && f<=143) { pos=targets[VegetationColorBrush]; left=f==141; }
+        else {
+            const int start=f<72 ? 44 : f<110 ? 80 : 148;
+            const int length=start==80 ? 12 : 18;
+            pos.y+=s.y*.085f;
+            pos.x+=s.x*.012f*(std::clamp(f-start,0,length-1)-.5f*(length-1));
+            left=f>=start && f<start+length;
+        }
+        inputUs=replayTimeUs();
+        renderer.replayMouse(pos,left);
+        return;
+    }
     if(paintRoute) {
         // Use the preceding frame's on-screen widget bounds. Nothing in
         // this route selects a target, edits fields or changes brush state.
@@ -242,6 +294,21 @@ void SectionReplay::sample(uint64_t n,const ViewportPanel& viewport,const Editor
     const auto anchor=viewport.sectionGizmo.anchor();
     const auto eye=camera.getPosition();
     const auto stats=library().stats(view.selected);
+    if(vegetationRoute) {
+        const auto& w=viewport.workspace;
+        const auto& p=viewport.brushOwner().paint;
+        const auto* row=paintLayer(PaintTool::Density,w.selection,isolith::materials::current());
+        const auto density=row ? row->field : 0;
+        const auto color=row ? row->vegetationColor : 0;
+        const auto a=library().stats(density),b=library().stats(color);
+        trace<<n<<','<<viewport.isFieldMode()<<','<<int(w.paintTool)<<','<<w.selection.layer
+             <<','<<density<<','<<color<<','<<p.target<<','<<view.selected<<','<<w.selection.channel
+             <<','<<int(view.display)<<','<<painter().active()<<','<<int(p.brush.op)<<','<<p.brush.mask
+             <<','<<a.revision<<','<<a.pages<<','<<b.revision<<','<<b.pages<<','<<state.hovered
+             <<','<<state.focused<<','<<io.MouseDown[0]<<','<<inputUs<<','<<replayTimeUs();
+        awaitingPresent=true;
+        return;
+    }
     if(paintRoute) {
         const auto& w=viewport.workspace;
         const auto& paint=viewport.brushOwner().paint;

@@ -100,6 +100,7 @@ inline bool valid(const Asset& a) {
     return true;
 }
 inline bool valid(const Stack& stack) {
+    if(stack.layers.size()>1024 || stack.assets.size()>4096) return false;
     std::set<Id> assets,rows;
     for(const auto& a:stack.assets)
         if(!valid(a) || !assets.insert(a.id).second) return false;
@@ -152,3 +153,8 @@ inline void saveAsset(const std::filesystem::path&,const Asset&);
 inline Asset loadAsset(const std::filesystem::path&);
 }
 
+
+// Headless source-packing checks use only the model and have no JSON include path.
+#if __has_include(<nlohmann/json.hpp>)
+#include "material/proceduralAssetIO.h"
+#endif

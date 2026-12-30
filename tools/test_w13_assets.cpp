@@ -1,0 +1,73 @@
+#include "material/proceduralAssetIO.h"
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+
+namespace m=isolith::materials;
+namespace fs=std::filesystem;
+static void check(bool present) {
+    if(!present) throw std::runtime_error("Procedural material assertion failed");
+}
+template<typename F> void reject(F attempt) {
+    try { attempt(); }
+    catch(const std::exception&) { return; }
+    throw std::runtime_error("Invalid material accepted");
+}
+int main(int argc,char** argv) {
+    if(argc!=2) return 2;
+    const auto root=fs::path(argv[1]);
+    if(!fs::create_directories(root/"materials")) return 2;
+    auto stack=m::migrate({101,102,103,104},true);
+    check(stack.assets.size()==6 && stack.layers.size()==4 && stack.fallback==1);
+    check(stack.layers.front().asset==6 && m::migrate({101},false).layers.front().asset==2);
+    check(m::valid(m::migrate()) && m::migrate().layers.empty());
+    auto granite=m::preset(5);
+    granite.name="Granite / split";
+    granite.id=m::newId();
+    granite.params.fractures=1.5f;
+    granite.params.stratification=.625f;
+    granite.params.sediment=.25f;
+    granite.palette[3]=3;
+    granite.probability[1]=.375f;
+    stack.assets.push_back(granite);
+    stack.layers[0].asset=stack.layers[1].asset=granite.id;
+    stack.layers.push_back({m::newId(),"Reuse",granite.id,101,2,.75f,true,true});
+    const auto scene=root/"saved.scene";
+    const auto file=root/"materials"/"granite.isomat";
+    m::saveAsset(file,m::preset(5));
+    m::saveAsset(file,granite);
+    check(m::loadAsset(file)==granite);
+    auto embedded=m::io::encode(stack);
+    check(m::io::readStack(embedded,scene)==stack);
+    auto external=embedded;
+    auto& import=external["assets"].back();
+    import={{"id",core::uuidToString(granite.id)},{"ref","materials/granite.isomat"}};
+    check(m::io::readStack(external,scene)==stack);
+    import["id"]=core::uuidToString(m::newId());
+    reject([&]{m::io::readStack(external,scene);});
+    import["ref"]="../escape.isomat";
+    reject([&]{m::io::readStack(external,scene);});
+    m::replaceDocument(stack);
+    const auto revision=m::revision(),document=m::document();
+    auto without=stack;
+    without.layers.clear();
+    m::publish(without);
+    check(m::revision()==revision+1 && m::document()==document && m::current()==without);
+    m::publish(stack);
+    check(m::revision()==revision+2 && m::current()==stack);
+    auto invalid=stack;
+    invalid.assets.back().params.noiseScale=std::numeric_limits<float>::quiet_NaN();
+    reject([&]{m::publish(invalid);});
+    reject([&]{m::saveAsset(file,invalid.assets.back());});
+    check(m::loadAsset(file)==granite && m::current()==stack && m::revision()==revision+2);
+    invalid=stack;
+    invalid.layers.push_back(stack.layers.front());
+    check(!m::valid(invalid));
+    embedded["layers"][0]["asset"]="ffffffffffffffff";
+    reject([&]{m::io::readStack(embedded,scene);});
+    embedded["version"]=2;
+    reject([&]{m::io::readStack(embedded,scene);});
+    m::replaceDocument(m::migrate());
+    check(m::document()==document+1 && m::current().layers.empty());
+    std::cout<<"Asset migration, file and stack round trips, shared assignments, revisions and invalid-input checks passed.\n";
+}

@@ -11,14 +11,15 @@ import time
 from cine_perf import parse_events
 
 def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots=False,
-        capacity=None, backend='dx12', trace=False, tolerance=1.0, no_feedback=False, section_input=False, size=(1280,720)):
+        capacity=None, backend='dx12', trace=False, tolerance=1.0, no_feedback=False, section_input=False, size=(1280,720), save_frame=None, prefs=None):
     out.mkdir(parents=True)
     env = {k:v for k,v in os.environ.items() if not k.startswith('ISOLITH_')}
-    env.update(APPDATA=str(out/'prefs'), LOCALAPPDATA=str(out/'prefs'),
+    prefs=prefs or out/'prefs'
+    env.update(APPDATA=str(prefs), LOCALAPPDATA=str(prefs),
                ISOLITH_PRESET='9', ISOLITH_QUALITY='2', ISOLITH_CAMERA_LIGHT='1',
                ISOLITH_MASK_MODE=str(mode), ISOLITH_MASK_TOLERANCE=str(tolerance),
                ISOLITH_VSYNC=os.getenv('ISOLITH_VSYNC','0'), ISOLITH_FIXED_REPLAY='1')
-    (out/'prefs').mkdir()
+    prefs.mkdir(exist_ok=True)
     env.update({k:v for k,v in os.environ.items() if k.startswith('ISOLITH_GEO_') or k in ('ISOLITH_MATERIAL_COVERAGE','ISOLITH_MATERIAL_POLICY','ISOLITH_INDIRECTION_MIB')})
     if (runtime/'assets.tsv').exists():
         env['ISOLITH_ASSET_MAP']=str(runtime/'assets.tsv')
@@ -62,6 +63,8 @@ def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots
             env['ISOLITH_COMPACT_WINDOW']='1'
         if section_input=='brush':
             env['ISOLITH_BRUSH_INPUT']='1'
+        if section_input=='reopen':
+            env['ISOLITH_MATERIAL_RELOAD']='1'
         if section_input=='materials':
             env.update(ISOLITH_MATERIAL_EDITOR='1',ISOLITH_MATERIAL_DEMO='1')
         if section_input=='workspace':
@@ -74,7 +77,7 @@ def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots
     if shots:
         cmd+=['--capture-dir',out]
     if save:
-        cmd+=['--save-after',max(3,frames-4),'--save-scene',save]
+        cmd+=['--save-after',save_frame or max(3,frames-4),'--save-scene',save]
     if script:
         (out/'actions.json').write_text(json.dumps(script,indent=2))
         cmd+=['--terrain-script',out/'actions.json']

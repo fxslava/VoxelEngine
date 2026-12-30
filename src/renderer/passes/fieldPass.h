@@ -109,7 +109,16 @@ class FieldStream {
                 if(view.clips() && view.clipSign()*(p[view.axis]-view.plane)<-radius &&
                    entries.size()>limit) continue;
             }
-            if(view.section && !cap && std::abs(p[view.axis]-view.plane)>radius) priority+=1.e20f;
+            if(view.section && !cap) {
+                if(std::abs(p[view.axis]-view.plane)>radius) priority+=1.e20f;
+                else {
+                    // Rank the two tap owners at equal projected distance. A
+                    // distant camera otherwise fills the pool with only the
+                    // front slice, leaving dark holes in the back slice.
+                    const auto projected=XMVectorSetByIndex(center,view.plane,view.axis);
+                    priority=XMVectorGetX(XMVector3LengthSq(projected-inverse.r[3]))*(visible ? 1.f : 16.f);
+                }
+            }
             if(boxSign && !view.section && !cap) priority+=1.e18f;
             const bool edited=interactive && entries[i].revision>revision;
             // Do not let a camera-near page outside the brush monopolize a

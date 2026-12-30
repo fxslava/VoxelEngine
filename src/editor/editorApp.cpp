@@ -2299,6 +2299,8 @@ namespace editor {
             if (!runOptions.captureDir.empty() &&
                 (terrainScript.consumeCapture() ||
 #ifdef VOXEL_DX12_ONLY
+                 (sectionReplay().enabled() && std::getenv("ISOLITH_MATERIAL_DEMO") &&
+                  (frame==111 || frame==170 || frame==232 || frame==278 || frame==330 || frame==355 || frame==405)) ||
                  (sectionReplay().enabled() && (frame == 24 || frame == 60 || frame == 67 || frame == 94 || frame == 109 || frame == 116)) ||
 #endif
                  (!runOptions.strokeReplay.empty() && (frame==runOptions.sculptStart-16 || frame==runOptions.sculptStart || frame==runOptions.sculptStart+32 ||

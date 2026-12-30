@@ -1,5 +1,6 @@
 #include "editor/input/editorShortcuts.h"
 #include "editor/sculptPalette.h"
+#include "editor/placement.h"
 #include "editor/input/cameraPreference.h"
 #include "editor/input/graphicsPreference.h"
 #include "editor/input/cinematicPresets.h"
@@ -289,6 +290,55 @@ TEST_F(Shortcuts, SplineGesturesShadowModelAndDeleteOnlyInPointMode) {
     c.tool.clear();
     press(ImGuiKey_Delete);
     EXPECT_TRUE(keys.consume(A::DeleteSelection));
+}
+
+TEST(Placement, TransportAndBottomContactAcrossWalls) {
+    using namespace placement;
+    Frame frame;
+    std::vector<Point> mesh;
+    for(float x:{1.f,4.f}) for(float y:{-2.f,5.f}) for(float z:{3.f,9.f})
+        mesh.push_back({x,y,z});
+    Settings settings;
+    settings.degrees={27,49,12};
+    auto fitted=fit(mesh,settings,3.f);
+    EXPECT_EQ(fitted.scale.x,fitted.scale.y);
+    EXPECT_EQ(fitted.scale.x,fitted.scale.z);
+    for(auto normal:std::vector<Point>{{0,1,0},{1,1,2},{0,0,1},{0,0,-1},{0,-1,0},{1,0,0}}) {
+        frame.follow({14,-35,7},normal);
+        const auto matrix=fitted.place(frame,1.8f).getMatrix();
+        auto n=XMLoadFloat3(&frame.normal);
+        EXPECT_NEAR(XMVectorGetX(XMVector3Dot(XMLoadFloat3(&frame.tangent),n)),0,1e-5);
+        EXPECT_NEAR(frame.tangentDistance(point(XMLoadFloat3(&frame.origin)+n*10)),0,1e-5);
+        float minimum=FLT_MAX,reach=0;
+        for(auto& vertex:mesh) {
+            auto world=XMVector3TransformCoord(XMLoadFloat3(&vertex),matrix);
+            auto d=world-XMLoadFloat3(&frame.origin);
+            minimum=std::min(minimum,XMVectorGetX(XMVector3Dot(d,n)));
+            reach=std::max(reach,frame.tangentDistance(point(world)));
+        }
+        EXPECT_NEAR(minimum,0,1e-4);
+        EXPECT_NEAR(reach,3,1e-4);
+    }
+}
+
+TEST(Placement, PivotOffsetAndAngle) {
+    using namespace placement;
+    Settings settings;
+    settings.anchor=2;
+    settings.pivot={1,1,1};
+    settings.offset={0,.25f,0};
+    settings.scale={1,2,.75f};
+    const std::vector<Point> mesh{{-1,-1,-1},{1,2,3}};
+    const auto fitMesh=fit(mesh,settings,2);
+    Frame frame;
+    frame.follow({2,3,4},{-1,0,0});
+    for(float angle:{0.f,1.f,3.f}) {
+        auto t=fitMesh.place(frame,angle);
+        const auto pivot=point(XMVector3TransformCoord(XMLoadFloat3(&mesh.back()),t.getMatrix()));
+        EXPECT_NEAR(pivot.x,1.75f,1e-4);
+        EXPECT_NEAR(pivot.y,3,1e-4);
+        EXPECT_NEAR(pivot.z,4,1e-4);
+    }
 }
 
 TEST_F(Shortcuts, CompleteRegistryAndUnambiguousDefaults) {

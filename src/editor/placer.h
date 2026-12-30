@@ -29,7 +29,7 @@ class Placer {
     InspectionPick inspection{};
     std::optional<modeling::Ray> hit;
     Frame frame;
-    std::optional<Point> previous;
+    std::optional<Frame> previous;
     std::optional<ImVec2> pressed;
     bool pinned=false;
     float startX=0,angle=0;
@@ -207,7 +207,7 @@ class Placer {
         view.workspace.inspect(DetailsKind::Object);
         scene.markDirty();
         LOG_INFO("[Placer] commit {} angle={} radius={} at {} {} {}",uri,angle,radius,frame.origin.x,frame.origin.y,frame.origin.z);
-        previous=frame.origin;
+        previous=frame;
         pinned=false; angle=0; hit.reset();
     }
 
@@ -277,7 +277,9 @@ public:
             if(step!=0) { radius=std::clamp(radius*std::exp2(step/6),.05f,250.f); refit=true; }
         }
         refresh();
+        const bool sampling=query.busy();
         query.poll(scene,true);
+        const bool completed=sampling && !query.busy();
         const bool aiming=state.hovered && state.isVisible() && !state.gizmoActive &&
             !io.WantTextInput && !io.MouseDown[1] && !io.MouseDown[2] && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup);
         if(!aiming) { previous.reset(); pressed.reset(); return; }
@@ -299,6 +301,17 @@ public:
             return XMVectorGetX(XMVector3LengthSq(XMLoadFloat3(&a)-XMLoadFloat3(&b)))>1.e-12f;
         };
         const bool exact=hit && !differs(hit->direction,aim.direction) && !differs(hit->origin,aim.origin);
+        // Repeat consumes completed surface samples as they arrive. Waiting
+        // for an exact match to a moving cursor would only stamp at rest.
+        // Measure in the old tangent plane so placing an object does not
+        // immediately stamp another one on its top at the same pointer.
+        if(completed && !pressed && !rotate && repeat && previous && keys.active(A::Place) &&
+           hit && hit->result==compute::svo::TerrainRay::Hit &&
+           previous->tangentDistance(frame.origin)>=radius*spacing) {
+            ghost(camera,view);
+            commit(scene,undo,view);
+            return;
+        }
         if(!exact && !query.busy()) {
             query.capture=[this,&scene,capture] {
                 if(!sampler) sampler=TerrainPanel::cacheSurface(scene,capture());
@@ -327,9 +340,6 @@ public:
                 pinned=true;
                 LOG_INFO("[Placer] pinned {} {} {}",frame.origin.x,frame.origin.y,frame.origin.z);
             } else commit(scene,undo,view);
-        } else if(!rotate && repeat && previous && keys.active(A::Place)) {
-            auto d=XMLoadFloat3(&frame.origin)-XMLoadFloat3(&*previous);
-            if(XMVectorGetX(XMVector3Length(d))>=radius*spacing) commit(scene,undo,view);
         }
     }
 };

@@ -24,6 +24,11 @@ struct Frame {
         tangent=point(XMVector3Normalize(XMVector3Cross(y,XMVector3Cross(x,y))));
         normal=point(y);
     }
+    float tangentDistance(Point other) const {
+        auto d=XMLoadFloat3(&other)-XMLoadFloat3(&origin);
+        auto n=XMLoadFloat3(&normal);
+        return XMVectorGetX(XMVector3Length(d-n*XMVector3Dot(d,n)));
+    }
     XMMATRIX rotation() const {
         auto x=XMLoadFloat3(&tangent),y=XMLoadFloat3(&normal);
         return XMMATRIX(x,y,XMVector3Cross(x,y),XMVectorSet(0,0,0,1));
@@ -52,6 +57,7 @@ struct Fitted {
 // One scalar fit before authored local scale. Project the rotated vertices,
 // not the world-aligned box, to avoid large gaps under tilted assets.
 inline Fitted fit(const std::vector<Point>& points,const Settings& settings,float radius) {
+    if(points.empty()) return {};
     auto lo=XMLoadFloat3(&points.front()),hi=lo;
     for(const auto& v:points) {
         auto p=XMLoadFloat3(&v);

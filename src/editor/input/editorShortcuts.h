@@ -22,7 +22,10 @@ enum class EditorAction {
     SelectObject, ToggleObject, CycleObject,
     SplineEdit, SplinePoint, SplineTogglePoint, SplineInsert, SplineDelete,
     SplineClose, SplineReverse, SplineSurface, SplineFinish, SelectMode, TemporarySelection,
-    Placer, Place, PlacerLarger, PlacerSmaller, PlacerWheel, Count
+#ifdef VOXEL_DX12_ONLY
+    Placer, Place, PlacerLarger, PlacerSmaller, PlacerWheel,
+#endif
+    Count
 };
 enum class ShortcutScope { Global, Scene, Outliner, Viewport, Sculpt, Tool, Modal };
 enum class Interaction { Press, Release, Toggle, Continuous, Temporary, Modal, Repeat };

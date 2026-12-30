@@ -545,7 +545,9 @@ namespace editor {
         if (keyboard.consume(EditorAction::SelectMode) ||
             (!held && !input.busy && !keyboard.modalActive() && keyboard.consume(EditorAction::Cancel)))
             viewportPanel.switchMode(Mode::Selection);
+#ifdef VOXEL_DX12_ONLY
         if (keyboard.consume(EditorAction::Placer)) viewportPanel.switchMode(Mode::Placer);
+#endif
         if (keyboard.consume(EditorAction::Activate)) viewportPanel.switchMode(Mode::Brushes);
         if (keyboard.consume(EditorAction::Rename)) sceneHierarchy.renameSelection();
 

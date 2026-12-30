@@ -39,14 +39,14 @@ public:
                 return;
             }
             const auto serial=scene.editVersion(),revision=edits->contentGeneration();
-            finish=[&scene,edits,serial,revision,apply=std::move(apply)](const auto& result) {
+            finish=[&scene,edits,serial,revision,withNormal,apply=std::move(apply)](const auto& result) {
                 if(result.inspection!=InspectionPick::capture() || scene.fileBusy() || serial!=scene.editVersion() || editsOf(scene.registry())!=edits ||
                    revision!=edits->contentGeneration()) return;
                 if(result.result==compute::svo::TerrainRay::Pending) {
                     scene.setDiagnostic("Surface sampling did not complete. Try again when the scene is ready.");
                     return;
                 }
-                scene.refreshCsgTree();
+                if(!withNormal) scene.refreshCsgTree();
                 apply(result);
             };
             task=std::async(std::launch::async,[ray,grid,withNormal,sample=std::move(sampler)]() mutable {

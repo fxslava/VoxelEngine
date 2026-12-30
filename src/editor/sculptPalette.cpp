@@ -1,4 +1,5 @@
 #include "editor/sculptPalette.h"
+#include "editor/alphaMappingControls.h"
 #include <imgui.h>
 #include "editor/input/sectionReplay.h"
 #include <algorithm>
@@ -464,10 +465,13 @@ bool SculptPalette::draw(const EditorShortcuts& keys) {
     if(browse) ImGui::SetScrollHereY(0);
     drawAlphas();
     if(p.alpha) {
+        ImGui::PushItemWidth(-labelWidth);
+        drawAlphaMapping(p.mapping);
+        ImGui::PopItemWidth();
         field("Rotation");
         ImGui::SliderFloat("##angle",&p.rotation,-180,180,"%.1f deg",flags);
         field("Scale");
-        ImGui::SliderFloat("##scale",&p.scale,.05f,8,"%.2f x",flags|ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("##scale",&p.scale,.05f,8,p.mapping.world?"%.2f m":"%.2f R",flags|ImGuiSliderFlags_Logarithmic);
         field("Intensity");
         ImGui::SliderFloat("##amount",&p.intensity,0,1,"%.2f",flags);
         ImGui::Checkbox("Invert alpha",&p.inverted);

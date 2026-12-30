@@ -1,5 +1,5 @@
 #include "core/fields.h"
-#include "compute/svo/terrainAuthoring.h"
+#include "compute/svo/brushInfluence.h"
 #include <algorithm>
 #include <cmath>
 #include <deque>
@@ -29,42 +29,22 @@ struct Painter::Impl {
     std::deque<Stroke> history, future;
     explicit Impl(Library& source):db(source) {}
 
-    // Build an orthonormal frame once per stamp. Free volume uses XY.
-    struct Projection {
-        Point u{},v{};
-        float c=1,s=0;
-        Projection(Point n,const Brush& b) {
-            if(!b.alpha) return;
-            float size=length(n);
-            if(size<1.e-6f) n={0,0,1};
-            else for(auto& d:n) d/=size;
-            u=std::abs(n[1])<.95f ? Point{n[2],0,-n[0]} : Point{n[1],-n[0],0};
-            const float norm=length(u);
-            for(auto& d:u) d/=norm;
-            v={n[1]*u[2]-n[2]*u[1],n[2]*u[0]-n[0]*u[2],n[0]*u[1]-n[1]*u[0]};
-            c=std::cos(b.rotation)/b.scale;
-            s=std::sin(b.rotation)/b.scale;
-        }
-        float sample(const Brush& b,Point d) const {
-            auto dot=[&](Point a){return (d[0]*a[0]+d[1]*a[1]+d[2]*a[2])/b.radius;};
-            const float x=dot(u),y=dot(v);
-            float a=x*c-y*s,t=x*s+y*c;
-            if(std::abs(a)>1 || std::abs(t)>1) return 0;
-            const auto& m=*b.alpha;
-            a=(a+1)*.5f*(m.width-1);
-            t=(t+1)*.5f*(m.height-1);
-            const unsigned i=unsigned(a),j=unsigned(t);
-            constexpr auto mix=[](float x0,float x1,float f){return x0+(x1-x0)*f;};
-            const auto row=[&](unsigned k) {
-                const auto* p=m.pixels.data()+size_t(k)*m.width;
-                return mix(float(p[i]),float(p[std::min(i+1,m.width-1)]),a-i);
-            };
-            const float w=mix(row(j),row(std::min(j+1,m.height-1)),t-j)/65535.f;
-            return b.invertAlpha?1.f-w:w;
-        }
-    };
+    compute::svo::BrushFrame frame;
     bool stamp(Point p,Point normal) {
-        const Projection projection(normal,brush);
+        compute::svo::BrushProjection projection;
+        if(brush.alpha) {
+            projection.alpha=brush.alpha;
+            projection.mapping=brush.mapping;
+            projection.scale=brush.scale;
+            projection.rotation=brush.rotation*(180.f/3.14159265359f);
+            projection.inverted=brush.invertAlpha;
+            auto n=normal;
+            if(brush.mode==Mode::Section) {
+                n={};
+                n[plane.axis]=1;
+            } else if(brush.mode==Mode::Volume || length(n)<1.e-6f) n={0,0,-1};
+            if(!frame.transport(projection,{n[0],n[1],n[2]})) return false;
+        }
         const float h=field.pitch(), radius=brush.radius;
         int a[3],b[3];
         for(int i=0;i<3;++i) {
@@ -103,7 +83,8 @@ struct Painter::Impl {
                 w=brush.strength*(brush.op==Op::Fill ? 1 : w*w*(3-2*w));
                 if(brush.exponent!=1.f && brush.op!=Op::Fill)
                     w=brush.strength*std::pow(w/std::max(brush.strength,1.e-12f),brush.exponent);
-                if(brush.alpha) w*=projection.sample(brush,d);
+                if(brush.alpha) w*=float(compute::svo::alphaWeight(projection,d[0],d[1],d[2],
+                    radius,true,{p[0],p[1],p[2]}));
                 if(w<=0) continue;
                 Value target=brush.value;
                 if(brush.op==Op::Erase) target=field.fallback;
@@ -154,8 +135,10 @@ bool Painter::begin(Id id,const Brush& b) {
        (b.mode==Mode::Section && !std::isfinite(s.plane.plane))) return false;
     for(float v:b.value) if(!(v>=0 && v<=1)) return false;
     if(!(b.exponent>=.1f && b.exponent<=5 && b.scale>=.1f && b.scale<=10) || !std::isfinite(b.rotation)) return false;
+    if(!b.mapping.valid()) return false;
     if(b.alpha && (!b.alpha->width || !b.alpha->height ||
         b.alpha->pixels.size()!=size_t(b.alpha->width)*b.alpha->height)) return false;
+    s.frame={};
     s.brush=b;
     s.running=true;
     gap();

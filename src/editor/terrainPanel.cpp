@@ -1,4 +1,5 @@
 #include "core/vgTrace.h"
+#include "core/graphicsOptions.h"
 #include "editor/terrainPanel.h"
 #include "editor/sculptPalette.h"
 #include "editor/sculptTargets.h"
@@ -1346,8 +1347,10 @@ void TerrainPanel::configureClayReplay(int alpha,float radius,const std::string&
     d.radius=radius;
     d.strength=1.5f;
     d.projection.alpha=builtinAlpha(alpha);
+    d.projection.mapping.world=core::graphicsOption("ISOLITH_ALPHA_WORLD",0,0,1)!=0;
     const auto& mask=d.projection.alpha;
-    LOG_INFO("[ClayReplay] alpha={} radius={} rate={}",mask?mask->name:"Solid",radius,d.strength);
+    LOG_INFO("[ClayReplay] alpha={} radius={} rate={} mapping={}",mask?mask->name:"Solid",radius,d.strength,
+             d.projection.mapping.world?"world":"local");
     if(mask && !captureDir.empty()) {
         std::ofstream out(std::filesystem::path(captureDir)/"alpha.pgm",std::ios::binary);
         out << "P5\n" << mask->width << " " << mask->height << "\n255\n";

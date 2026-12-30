@@ -229,6 +229,8 @@ bool execute(const Json& a, TerrainStore& store, TerrainProgress& p,
         b.square=d.value("square",false);
         auto& mask=b.projection;
         mask.alpha=builtinAlpha(d.value("alpha",0));
+        mask.mapping.world=d.value("worldAlpha",false);
+        mask.mapping.offset=d.value("alphaOffset",mask.mapping.offset);
         mask.rotation=d.value("rotation",0.f);
         mask.scale=d.value("scale",1.f);
         mask.depth=d.value("depth",1.f);
@@ -398,6 +400,12 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
                 settings.falloff=action.value("falloff",settings.falloff);
                 settings.strength=action.value("strength",settings.strength);
                 settings.radius=action.value("radius",1.f);
+                settings.alpha=builtinAlpha(action.value("alpha",0));
+                settings.mapping.world=action.value("worldAlpha",false);
+                settings.mapping.offset=action.value("alphaOffset",settings.mapping.offset);
+                settings.rotation=action.value("rotation",0.f)*.01745329252f;
+                settings.scale=action.value("scale",1.f);
+                settings.invertAlpha=action.value("invertAlpha",false);
                 settings.value=action.at("value").get<vf::Value>();
                 auto picks=action.value("path",std::vector<vf::Point>{});
                 if(picks.empty()) picks.push_back(action.at("center").get<vf::Point>());

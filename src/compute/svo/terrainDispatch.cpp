@@ -377,10 +377,18 @@ struct Worker {
             if(!p.width || !p.height || p.width>2048 || p.height>2048 ||
                p.width*p.height!=a.alpha->pixels.size() || !(a.scale>0)) return false;
             float angle=a.rotation*(3.141592653589793f/180.f);
-            float uv=.5f/(a.scale*d.radius);
+            if(!a.mapping.valid() || !std::isfinite(a.rotation)) return false;
+            float uv=.5f/(a.scale*(a.mapping.world?1.f:d.radius));
             p.cosScale=uv*std::cos(angle); p.sinScale=uv*std::sin(angle);
-            p.tx=a.tangent.x; p.ty=a.tangent.y; p.tz=a.tangent.z;
-            p.bx=a.bitangent.x; p.by=a.bitangent.y; p.bz=a.bitangent.z;
+            TerrainPoint u,v;
+            a.axes(u,v);
+            p.tx=u.x; p.ty=u.y; p.tz=u.z;
+            p.bx=v.x; p.by=v.y; p.bz=v.z;
+            if(a.mapping.world) {
+                p.worldMapping=1;
+                p.offsetU=a.mapping.offset[0];
+                p.offsetV=a.mapping.offset[1];
+            }
             p.gain=a.inverted ? -a.intensity : a.intensity;
             p.bias=a.inverted ? a.intensity : 0.f;
         }

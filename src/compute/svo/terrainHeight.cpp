@@ -65,7 +65,7 @@ double delta(const TerrainDab& d, double x, double z, int i, int j,
     const double t=(d.square ? std::max(dx,dz) : std::sqrt(dx*dx+dz*dz))/d.radius;
     if (t>1.) return 0;
     const double w=t<=d.hardness ? 1. : std::pow((1.-t)/(1.-d.hardness),d.falloff);
-    const double signedWeight=(d.invert ? -w : w)*alphaWeight(d.projection,x-d.center.x,0,z-d.center.z,d.radius,true);
+    const double signedWeight=(d.invert ? -w : w)*alphaWeight(d.projection,x-d.center.x,0,z-d.center.z,d.radius,true,d.center);
     const double h=src[i+32*j];
     double target=h;
     switch (d.tool) {

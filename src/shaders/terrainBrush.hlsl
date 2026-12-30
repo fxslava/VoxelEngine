@@ -34,7 +34,7 @@ uint brush(uint i) {
     [branch] if(maskSize.x!=0 || axialWarp!=0) {
         float h=dot(delta,axisN);
         d2=max(0,d2+h*h*axialWarp);
-        if(maskSize.x!=0) alpha=abs(h)>depth ? 0 : alphaAt(delta);
+        if(maskSize.x!=0) alpha=abs(h)>depth ? 0 : alphaAt(worldMapping ? pos : delta);
     }
     [branch] if(tool==12 || tool==13) {
         float t2=saturate((1-d2*invRadiusSq)/max(1-hardness*hardness,1e-6));

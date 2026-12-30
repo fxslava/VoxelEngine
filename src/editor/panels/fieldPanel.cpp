@@ -1,5 +1,6 @@
 #ifdef VOXEL_DX12_ONLY
 #include "editor/panels/fieldPanel.h"
+#include "editor/alphaMappingControls.h"
 #include "core/geologyFields.h"
 #include "editor/input/sectionReplay.h"
 #include "editor/panels/viewportPanel.h"
@@ -55,7 +56,8 @@ std::string FieldPanel::workspaceState() const {
     Json bank=Json::array();
     for(const Brush* b : {&brush,&presets[0],&presets[1],&presets[2]})
         bank.push_back({int(b->op),int(b->mode),b->radius,b->strength,b->falloff,b->spacing,b->mask,b->value,
-                        b->exponent,b->invert,b->alphaIndex,b->rotation,b->scale,b->invertAlpha,owner.palette.maskName(b->alpha)});
+                        b->exponent,b->invert,b->alphaIndex,b->rotation,b->scale,b->invertAlpha,owner.palette.maskName(b->alpha),
+                        b->mapping.world,b->mapping.offset});
     return Json{{"preset",preset},{"depth",depth},{"sphere",sphere},{"bank",bank}}.dump();
 }
 
@@ -85,6 +87,11 @@ void FieldPanel::restoreWorkspace(const std::string& text) {
             b.rotation=number(s.at(11),-6.284f,6.284f);
             b.scale=number(s.at(12),.1f,10.f);
             b.invertAlpha=s.at(13).get<bool>();
+            if(s.size()>15) {
+                b.mapping.world=s.at(15).get<bool>();
+                b.mapping.offset=s.at(16).get<std::array<float,2>>();
+                if(!b.mapping.valid()) throw std::runtime_error("Invalid alpha offset.");
+            }
         }
         for(int k=0;k<4;++k) b.value[k]=number(s.at(7).at(k),0,1);
     }
@@ -267,8 +274,9 @@ void FieldPanel::brushControls(const Desc& d,const EditorCamera& camera) {
         ImGui::EndCombo();
     }
     if(brush.alpha) {
+        drawAlphaMapping(brush.mapping);
         ImGui::SliderAngle("Rotation",&brush.rotation);
-        ImGui::SliderFloat("Scale",&brush.scale,.1f,10.f,"%.2f",clampInput);
+        ImGui::SliderFloat("Scale",&brush.scale,.1f,10.f,brush.mapping.world?"%.2f m":"%.2f R",clampInput);
         ImGui::Checkbox("Invert alpha",&brush.invertAlpha);
     }
     ImGui::SliderFloat("Spacing",&brush.spacing,.05f,2.f,"%.2f x",clampInput);

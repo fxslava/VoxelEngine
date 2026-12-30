@@ -21,6 +21,12 @@ float value(const Json& slot,const char* key,float lo,float hi) {
     return v;
 }
 
+void readMapping(const Json& slot,core::AlphaMapping& mapping) {
+    mapping.world=slot.value("worldAlpha",false);
+    if(slot.contains("alphaOffset")) mapping.offset=slot.at("alphaOffset").get<std::array<float,2>>();
+    if(!mapping.valid()) throw std::runtime_error("Invalid alpha offset.");
+}
+
 void writeProfile(const fs::path& path,const Json& profile) {
     fs::create_directories(path.parent_path());
     auto temp=path;
@@ -118,6 +124,7 @@ void SculptPalette::restore() {
             d.square=s.at("square").get<bool>() && !(volume && i==8);
             target.spacing=value(s,"spacing",.05f,1);
             auto& p=d.projection;
+            readMapping(s,p.mapping);
             p.rotation=value(s,"rotation",-180,180);
             p.scale=value(s,"scale",.05f,8);
             p.depth=value(s,"depth",.05f,4);
@@ -153,6 +160,7 @@ std::string SculptPalette::workspaceState() const {
             {"falloff",d.falloff},{"reference",d.reference},{"frequency",d.frequency},
             {"invert",d.invert},{"square",d.square},{"spacing",slot.spacing},
             {"alpha",id},{"intensity",p.intensity},{"inverted",p.inverted},
+            {"worldAlpha",p.mapping.world},{"alphaOffset",p.mapping.offset},
             {"rotation",p.rotation},{"scale",p.scale},{"depth",p.depth},
             {"ellipsoid",p.ellipsoid},{"alignment",int(p.alignment)}
         });
@@ -190,6 +198,7 @@ void SculptPalette::restoreWorkspace(const std::string& serialized) {
         d.square=s.at("square").get<bool>() && !(volume && i==8);
         target.spacing=value(s,"spacing",.05f,1);
         auto& p=d.projection;
+        readMapping(s,p.mapping);
         p.rotation=value(s,"rotation",-180,180);
         p.scale=value(s,"scale",.05f,8);
         p.depth=value(s,"depth",.05f,4);
@@ -237,6 +246,7 @@ bool SculptPalette::persist(const Alpha& removed) {
                     {"falloff",d.falloff},{"reference",d.reference},{"frequency",d.frequency},
                     {"invert",d.invert},{"square",d.square},{"spacing",slot.spacing},
                     {"alpha",id},{"intensity",p.intensity},{"inverted",p.inverted},
+                    {"worldAlpha",p.mapping.world},{"alphaOffset",p.mapping.offset},
                     {"rotation",p.rotation},{"scale",p.scale},{"depth",p.depth},
                     {"ellipsoid",p.ellipsoid},{"alignment",int(p.alignment)}
                 });

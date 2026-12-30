@@ -1,4 +1,5 @@
 #pragma once
+#include "core/alphaMapping.h"
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -115,6 +116,7 @@ struct Brush {
     bool invert=false, invertAlpha=false;
     int alphaIndex=0;
     std::shared_ptr<const compute::svo::AlphaMask> alpha;
+    core::AlphaMapping mapping;
 };
 // Begin once per gesture. move interpolates at spacing*radius. gap suspends interpolation.
 class Painter {

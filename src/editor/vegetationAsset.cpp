@@ -72,13 +72,13 @@ uint64_t fingerprint(const Document& d) {
     return hash;
 }
 void ensureFootprint(Document& d) {
-    if(d.asset.footprint.mips.empty() || d.bakedSource!=fingerprint(d)) bakeFootprint(d);
+    bakeFootprint(d);
 }
 json metrics(const Footprint& f) {
     return {{"meanAlbedo",f.stats.meanAlbedo},{"variance",f.stats.variance},
             {"coverage",f.stats.coverage},{"clusterSize",f.stats.clusterSize},{"frequency",f.frequency}};
 }
-void archiveFootprint(json& j,Document& d,bool read) {
+void archiveFootprint(json& j,Document& d,bool read,bool extended) {
     auto field=[&](const char* name,auto& value) {
         if(read) j.at(name).get_to(value);
         else j[name]=value;
@@ -102,6 +102,28 @@ void archiveFootprint(json& j,Document& d,bool read) {
     field("centerX",f.centerX); field("centerZ",f.centerZ);
     check(f.width>0 && f.depth>0 && std::isfinite(f.width) && std::isfinite(f.depth) &&
           std::isfinite(f.centerX) && std::isfinite(f.centerZ),"Invalid footprint bounds.");
+    if(extended) {
+        uint32_t algorithm=vista::revision;
+        field("vistaRevision",algorithm);
+        check(algorithm==vista::revision,"Unsupported Vista bake revision.");
+        auto& options=d.vistaRecipe;
+        field("aoReach",options.reach);
+        field("roughness",options.roughness);
+        field("paletteSize",options.colors);
+        options.validate();
+        field("palette",f.palette);
+        field("response",f.response);
+        check(f.palette.size()<=size_t(options.colors),"Oversized Vista palette.");
+        double sum=0;
+        for(auto& color:f.palette) {
+            for(float x:color) check(x>=0 && x<=1,"Invalid Vista color or probability.");
+            check(color[3]>0,"Empty Vista color.");
+            sum+=color[3];
+        }
+        check(f.palette.empty() || std::abs(sum-1.)<1.e-5,"Invalid Vista weights.");
+        for(float x:f.response) check(x>=0 && x<=8,"Invalid Vista profile.");
+        if(read) { d.hasVista=true; d.bakedVista=options; }
+    }
     size_t count=0;
     for(int size=r.resolution;size;size/=2) ++count;
     if(read) {
@@ -117,10 +139,16 @@ void archiveFootprint(json& j,Document& d,bool read) {
         stream(node,"color",mip.albedo,read);
         stream(node,"normals",mip.normalTint,read);
         stream(node,"depth",mip.depth,read);
+        if(extended) {
+            stream(node,"vista",mip.vista,read);
+            check(mip.vista.size()==size*size,"Invalid Vista stream.");
+        }
         check(mip.width==size && mip.height==size && mip.albedo.size()==size*size &&
               mip.normalTint.size()==size*size && mip.depth.size()==size*size,"Invalid footprint streams.");
         for(float z:mip.depth) check(z>=0 && z<=1,"Invalid footprint depth.");
     }
+    if(extended) check(f.palette.empty()==(footprint::coverage(f.mips.front())==0),
+                       "Vista palette does not match coverage.");
     if(read && j.contains("stats")) {
         const auto& stats=j.at("stats");
         stats.at("meanAlbedo").get_to(f.stats.meanAlbedo);
@@ -148,9 +176,9 @@ void archive(json& j,Document& d,bool read) {
         for(float x:xyz) check(std::abs(x)<=100000,"Invalid transform.");
     };
     auto& a=d.asset;
-    int version=2;
+    int version=3;
     field("version",version);
-    check(version==1 || version==2,"Unknown distribution version.");
+    check(version>=1 && version<=3,"Unknown distribution version.");
     field("uri",a.uri); field("name",a.name); field("sources",d.sources);
     field("scale",d.scale); field("tint",d.tint); field("resolution",d.resolution);
     point("pivot",d.pivot); point("rotation",d.rotation); point("offset",d.offset);
@@ -189,7 +217,7 @@ void archive(json& j,Document& d,bool read) {
             for(float x:{v.x,v.y,v.z,v.u,v.v,v.nx,v.ny,v.nz}) check(std::abs(x)<=1e6f,"Invalid vertex.");
         }
     }
-    if(version==2) archiveFootprint(j["footprint"],d,read);
+    if(version>=2) archiveFootprint(j["footprint"],d,read,version>=3);
 }
 void install(Document d) {
     auto uri=d.asset.uri;
@@ -300,10 +328,38 @@ Document load(const fs::path& path) {
 }
 void assignTexture(Model& m,const fs::path& path) { texture(m,path); }
 Footprint captureFootprint(const Document&);
-void bakeFootprint(Document& d) {
+void prepareFootprint(Document& d) {
+    d.recipe.validate();
+    d.vistaRecipe.validate();
+    const auto key=fingerprint(d);
+    // Version 2 projections lack pre-normalization variance. Recapture once
+    // on explicit conversion. Normal loading never acquires the device.
+    if(!d.asset.footprint.mips.empty() && d.bakedSource==key &&
+       !d.asset.footprint.mips.front().vista.empty()) return;
     d.asset.footprint=captureFootprint(d);
     footprint::measure(d.asset.footprint,d.recipe.padding);
-    d.bakedSource=fingerprint(d);
+    d.bakedSource=key;
+    d.hasVista=false;
+}
+void finishFootprint(Document& d,const std::atomic<bool>* cancel) {
+    auto& f=d.asset.footprint;
+    const auto& now=d.vistaRecipe;
+    const auto& prev=d.bakedVista;
+    bool visibilityChanged=!d.hasVista || prev.reach!=now.reach;
+    if(visibilityChanged) {
+        auto bounds=footprint::fit(transform(d).lod[0],footprint::patch(d.recipe));
+        vista::visibility(f,bounds,now.reach,cancel);
+    }
+    if(visibilityChanged || prev.roughness!=now.roughness)
+        vista::compensate(f,now.roughness);
+    if(!d.hasVista || prev.colors!=now.colors)
+        f.palette=vista::palette(f.mips.front(),now.colors,cancel);
+    d.bakedVista=now;
+    d.hasVista=true;
+}
+void bakeFootprint(Document& d) {
+    prepareFootprint(d);
+    finishFootprint(d);
 }
 void writeAsset(Document d,const fs::path& path) {
     ensureFootprint(d);
@@ -395,13 +451,15 @@ void initialize() {
             auto& f=saved.asset.footprint;
             check(!f.mips.empty() && saved.bakedSource==d.bakedSource,"Footprint failed round trip.");
             check(metrics(f)==metrics(d.asset.footprint),"Footprint statistics changed after reopening.");
+            check(f.palette==d.asset.footprint.palette && f.response==d.asset.footprint.response,
+                  "Vista appearance changed after reopening.");
             atlasPng(f.mips.front(),directory()/(id+"-top.png"));
             std::vector<float> coverage;
             for(size_t i=0;i<f.mips.size();i++) {
                 auto& m=f.mips[i];
                 auto& original=d.asset.footprint.mips.at(i);
                 check(m.albedo==original.albedo && m.normalTint==original.normalTint &&
-                      m.depth==original.depth,"Footprint payload changed after reopening.");
+                      m.depth==original.depth && m.vista==original.vista,"Footprint payload changed after reopening.");
                 coverage.push_back(footprint::coverage(m));
                 check(std::abs(coverage.back()-coverage.front())<=1.f/255+.00001f,
                       "Footprint coverage changed across mip levels.");

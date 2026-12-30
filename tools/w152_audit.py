@@ -95,14 +95,21 @@ def comparison():
             original='compare-base-'+tail
             require(receipt(original)['commit']==control,original)
             ref=reports/original
-            for key in (('compare-full-release-1080' if tail=='full-1080' else 'compare-'+tail),'compare-enhanced-'+tail):
+            cases=['compare-full-release-1080' if tail=='full-1080' else 'compare-'+tail,'compare-enhanced-'+tail]
+            if (reports/('compare-auto-'+tail)/'engine.log').exists():cases.append('compare-auto-'+tail)
+            for key in cases:
                 run=receipt(key)
                 f=reports/key
                 require('--capture-dir' not in run['command'],key)
-                require(read(ref/'actions.json')==read(f/'actions.json') and read(ref/'Meadow.scene')==read(f/'Meadow.scene'),key)
+                originalScene=read(ref/'Meadow.scene')
+                if key.startswith('compare-auto-'):
+                    originalScene['virtualMaterial'].update(vegetationStyle=7,vegetationNormal=.3)
+                    require('[Meadow] tile=1024' in log(f),key)
+                require(read(ref/'actions.json')==read(f/'actions.json') and originalScene==read(f/'Meadow.scene'),key)
                 def anchors(path):
                     return [(r['frame'],r['anchorCount'],r['anchorXor'],r['anchorSum']) for r in rows(path/'grass.csv') if 35<=int(r['frame'])<=110]
                 a,b=anchors(ref),anchors(f)
+                require(len(a)==len(b)==76,(key,'missing samples'))
                 result[key]=dict(samples=len(a),anchorMatches=sum(i==j for i,j in zip(a,b)))
     return result
 def ceiling():

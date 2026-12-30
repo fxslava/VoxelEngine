@@ -239,9 +239,9 @@ th:first-child,td:first-child{text-align:left;padding-left:0}td a{margin-right:1
 #ladder td button{padding:2px 9px}.flag{color:var(--amber)}
 @media(max-width:800px){.grid{grid-template-columns:1fr;gap:0}section,.chart{padding:12px}.caption{font-size:11px}.chart{margin-top:10px}.row{gap:6px}nav a{margin-left:0}}
 </style></head><body><main>
-<nav><strong class="teal kicker">ISOLITH &nbsp; / &nbsp; WAVE 15.2</strong><div class="group"><a href="index.html">← Review gallery</a><a href="granularity.html">Granularity</a><a href="performance.html">Performance</a><a href="crossover.json">Measurements JSON</a></div></nav>
+<nav><strong class="teal kicker">ISOLITH &nbsp; / &nbsp; WAVE 15.2</strong><div class="group"><a href="index.html">← Review gallery</a><a href="granularity.html">Granularity</a><a href="projection.html">Tile signal</a><a href="throughput.html">Large batches</a><a href="performance.html">Performance</a><a href="crossover.json">Measurements JSON</a></div></nav>
 <h1>Material LOD crossover</h1>
-<p>Six vegetation paths compared at thirteen forced material levels. LOD 0 is the finest. The camera stays fixed as material detail changes.</p>
+<p>Six vegetation paths compared at thirteen forced material levels. LOD 0 is the finest. The camera stays fixed as material detail changes. The linked large-batch study expands the terrain area to measure throughput when a fixed pose needs very few coarse pages.</p>
 <section id="decision">
 <div class="row"><h2 id="verdict"></h2><label>Maximum linear RGB MAE <input type="number" id="tolerance" min="0" max="1" step="any"><button id="reset">1 / 255</button></label></div>
 <p id="finding"></p><p id="caution" class="amber"></p>

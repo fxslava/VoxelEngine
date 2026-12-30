@@ -41,6 +41,7 @@ if($Review) {
     if(Test-Path ../reports/texture-reference-visual/run.json){ python -B tools/w152_granularity.py --strict }
     if(Test-Path ../reports/speed-F-timed/run.json){ python -B tools/w152_crossover.py }
     if(Test-Path ../reports/speed-G-visual/run.json){ python -B tools/w152_projection.py }
+    if(Test-Path ../reports/speed-F-load-timed/run.json){ python -B tools/w152_throughput.py }
     python -B tools/w152_gallery.py
     python -B tools/w152_tables.py
     python -B tools/w152_audit.py

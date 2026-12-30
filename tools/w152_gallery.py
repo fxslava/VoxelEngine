@@ -59,6 +59,14 @@ def review():
             for key,r in read(name+'/surveyx100.json').items():
                 for view in ('albedo','lit','coverage'):
                     add('Calibration · '+key+' · '+view,caption,name,r['files'][view])
+    for name,title in [('../individual-stats','One plant'),('../clusters-stats','Cluster')]:
+        if (reports/name/'footprints.json').is_file():
+            for row in read(name+'/footprints.json'):
+                asset=row['uri'].split('/')[-1]
+                stats=row['stats']
+                add('Footprint · '+asset,f"{title} · {stats['coverage']:.2%} alpha",name,asset+'-top.png')
+    for case,title in [('production-auto-visual','Mountain'),('caves-visual','MountainCaves')]:
+        grab('Mountain demos',case,[(125,title)])
     grab('Density brush','layers-v2-visual',[(52,'First distribution'),(87,'Selected erase'),
          (116,'Third distribution'),(169,'Erase all'),(181,'Before undo'),(195,'Undo'),(210,'Redo')],True)
     for k,name in [('paint-base-visual','15.1'),('paint-visual','15.2')]:
@@ -131,7 +139,7 @@ table{width:100%;border-collapse:collapse;font:13px/1.5 Consolas,monospace;text-
 .legend{display:flex;gap:18px;flex-wrap:wrap}.scroll{overflow:auto}.notes{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:22px;margin-top:20px}
 article{padding:20px;background:#15252e;border-radius:6px}.accent{color:#78e2cd}footer{padding:32px 0;color:#809eaa}
 </style>
-<header><b>ISOLITH &nbsp; / &nbsp; 15.2</b><nav><a href="matrix.html">Overhead</a><a href="raking.html">Oblique</a><a href="#flight">Flight</a><a href="#mips">Hierarchy</a><a href="granularity.html">Granularity</a><a href="projection.html">Tile signal</a><a href="crossover.html">GPU crossover</a><a href="performance.html">Timings</a><a href="../integration/docs/w152.md">Guide</a></nav></header>
+<header><b>ISOLITH &nbsp; / &nbsp; 15.2</b><nav><a href="matrix.html">Overhead</a><a href="raking.html">Oblique</a><a href="#flight">Flight</a><a href="#mips">Hierarchy</a><a href="granularity.html">Granularity</a><a href="projection.html">Tile signal</a><a href="crossover.html">GPU crossover</a><a href="throughput.html">Throughput</a><a href="performance.html">Timings</a><a href="../integration/docs/w152.md">Guide</a></nav></header>
 <main><section><div class=tag>Mountain &nbsp; / &nbsp; Native DX12 Release &nbsp; / &nbsp; RTX 5070</div>
 <h1>From grass blades to the horizon</h1>
 <p>Choose a camera or an editor exercise. Drag the divider to compare original captures. The altitude sets follow the same ascent and descent. The oblique run changes lens, angle and resolution.</p>
@@ -142,7 +150,7 @@ article{padding:20px;background:#15252e;border-radius:6px}.accent{color:#78e2cd}
 <input id=wipe type=range value=50 aria-label="Image divider">
 <div class=row><a id=oa target=_blank>Open left PNG ↗</a><small id=files></small><a id=ob target=_blank>Open right PNG ↗</a></div>
 <div class=notes><article><strong>Reading the masks</strong><p>On the blue survey background, white pixels hit a visible leaf. Magenta is vegetation in the terrain material. The red channel is total coverage.</p><a href="matrix.html">Compare the six densities →</a></article>
-<article><strong>Lighting and authoring</strong><p>The set menu includes the lighting presets, chamber, painted masks, inspector and active handle drags. In representation mode green, amber and blue mark mesh levels, pink marks cards.</p><a href="../integration/docs/w152-parameters.md">Parameter controls →</a></article>
+<article><strong>Lighting and authoring</strong><p>The set menu includes lighting, signed surfaces, painted masks, the inspector, individual and clustered top-down captures and handle drags. In representation mode green, amber and blue mark mesh levels, pink marks cards.</p><a href="../integration/docs/w152-parameters.md">Parameter controls →</a> &nbsp; <a href="../clusters-stats/footprints.json">Asset statistics</a></article>
 <article><strong>Measurement</strong><p>Only uncapped runs without screenshot export enter the performance charts. Compare nested GPU scopes and frame totals separately.</p><a href="performance.html">Compare traces →</a> &nbsp; <a href="tables.md">Tables</a></article></div></section>
 <section id=flight><strong>01 / continuous movement</strong><h2>Meadow to ridge and back</h2>
 <video controls preload=metadata src="film-revised-visual/flight.mp4"></video>

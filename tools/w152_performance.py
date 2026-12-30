@@ -425,7 +425,7 @@ for(const name of names){
   const other=name.replace('-base','');
   if(names.includes(other))presets.push([name,other]);
 }
-for(const [a,b] of [['compare-full-release-1080','compare-enhanced-full-1080'],['compare-base-full-1080','compare-full-release-1080'],['compare-full-1440','compare-enhanced-full-1440'],['return-billboards','return'],['paint-base','paint-timed'],['compare-lit-direct-1080','compare-lit-bounce-1080']]){
+for(const [a,b] of [['compare-enhanced-full-1080','compare-auto-full-1080'],['compare-enhanced-full-1440','compare-auto-full-1440'],['compare-full-release-1080','compare-enhanced-full-1080'],['compare-base-full-1080','compare-full-release-1080'],['compare-full-1440','compare-enhanced-full-1440'],['return-billboards','return'],['paint-base','paint-timed'],['compare-lit-direct-1080','compare-lit-bounce-1080']]){
   if(names.includes(a)&&names.includes(b)&&!presets.some(p=>p[1]===b))presets.push([a,b]);
 }
 for(const [a,b] of presets){

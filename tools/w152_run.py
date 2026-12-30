@@ -237,6 +237,11 @@ def run(case,manual=False):
             cfg.update(GRASS_MODE=3,GEO_VEG_STRENGTH=0,GRASS_DISTANCE=320,GRASS_MAX_PATCHES=1048576,
                        GRASS_LOD0=14,GRASS_LOD1=32,GRASS_THIN_START=270,
                        GRASS_POOL_MIB0=576,GRASS_POOL_MIB1=224,GRASS_POOL_MIB2=160)
+            if 'expanded' in parts:
+                # The normal ten-page discovery radius ends at 156.25 m.
+                # Use larger resource limits only for the geometric reference.
+                cfg.update(GRASS_SCAN_PAGES=22,GRASS_SURFACE_PAGES=2048,
+                           GRASS_PAGES_PER_FRAME=64,GRASS_CUBES_PER_FRAME=1024)
         def pose(d,angle,shift=0):
             return [-105.47+shift,31+d*math.sin(angle),20-d*math.cos(angle),angle]
         def probe(f,v,**kw):
@@ -248,6 +253,12 @@ def run(case,manual=False):
             for level in range(12,-1,-1):
                 f=24+(12-level)*78
                 actions.append(probe(f,0,refinement=5,forceLevel=level))
+                if 'load' in parts:
+                    # Hold projected page size roughly constant. Vary the
+                    # observed region between bursts to charge real misses.
+                    distance=min(960.,.56*2**level)
+                    for j,offset in enumerate((0.,.76,-.76)):
+                        actions.append(move(pose(distance+1.,1.56,offset*min(620.,distance)),f+1+25*j))
                 if shots:
                     actions.append(cap('lit'+str(level),f+55))
                     if parts[1]!='A':

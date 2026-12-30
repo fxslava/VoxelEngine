@@ -182,6 +182,48 @@ struct Probe {
         return density[16*1057]>127;
     }
 
+    // Compare every byte, including sub-byte carry, with the polynomial
+    // ramp at an independently calculated UV. Samples cross negative tile
+    // boundaries and the moving cursor visits a non-integral world path.
+    bool maskedCuts(bool world,bool moving) {
+        auto d=sphere();
+        d.radius=9;
+        d.strength=.04f;
+        d.invert=true;
+        auto& p=d.projection;
+        p.alpha=gradient();
+        p.scale=2;
+        p.mapping.world=world;
+        p.mapping.offset={.125f,-.375f};
+        std::fill(density.begin(),density.end(),200);
+        std::fill(carry.begin(),carry.end(),0.f);
+        std::vector<double> expected(count,200.);
+        TerrainKernelInput cmd{d,{-16,0,-16},1,nullptr,nullptr,0,false,0,carry.data()};
+        for(int frame=0;frame<24;frame++) {
+            cmd.dab.center={moving ? -3.125f+.25f*frame : .125f,16,.25f};
+            cmd.input=density.data();
+            cmd.output=result.data();
+            if(!run(cmd)) return false;
+            result.swap(density);
+            for(int i=0;i<count;++i) {
+                const double wx=i%32-16, wz=i/32%32-16;
+                const double x=wx-cmd.dab.center.x, y=i/1024-16, z=wz-cmd.dab.center.z;
+                const double radial=std::max(0.,1.-(x*x+y*y+z*z)/81.);
+                double u=.5+(world ? (wx-.125)/4 : x/36);
+                double v=.5+(world ? (wz+.375)/4 : z/36);
+                if(world) { u-=std::floor(u); v-=std::floor(v); }
+                const double alpha=polynomial(6*u,3*v)/65535.;
+                expected[i]-=127.*d.strength*radial*radial*radial*alpha;
+            }
+        }
+        Error error{world ? (moving?"world_moving_cut":"world_held_cut") :
+                            (moving?"local_moving_cut":"local_held_cut")};
+        for(int i=0;i<count;++i)
+            if(!error.check(i,density[i]+double(carry[i]),expected[i],.001)) return false;
+        error.report();
+        return true;
+    }
+
     bool height(const BrushProjection& projection) {
         std::array<float,1152> src{};
         std::array<float,1024> dst{};
@@ -268,6 +310,8 @@ struct Probe {
             if(!stationary(fps,false) || !stationary(fps,true)) return false;
 
         if(!moving()) return false;
+        for(bool world:{false,true})
+            if(!maskedCuts(world,false) || !maskedCuts(world,true)) return false;
         TerrainDab dab = sphere();
         dab.center = {-1.25f,8.35f,-1.23f};
         dab.radius = 6.9f;

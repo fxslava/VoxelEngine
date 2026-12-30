@@ -63,10 +63,11 @@ extern "C" __global__ void terrain_layer_kernel(
 // terrainProjection.hlsli without hardware's reduced precision filter weights.
 __device__ inline float terrainAlpha(const TerrainBrushParams& p,cudaTextureObject_t mask,
                                      float dx,float dy,float dz) {
-    float x=dx*p.tx+dy*p.ty+dz*p.tz;
-    float y=dx*p.bx+dy*p.by+dz*p.bz;
+    float x=dx*p.tx+dy*p.ty+dz*p.tz-p.offsetU;
+    float y=dx*p.bx+dy*p.by+dz*p.bz-p.offsetV;
     float u=.5f+(x*p.cosScale+y*p.sinScale);
     float v=.5f+(y*p.cosScale-x*p.sinScale);
+    if(p.worldMapping) { u-=floorf(u); v-=floorf(v); }
     if(u<0 || v<0 || u>1 || v>1) return 0;
     u*=p.width-1;
     v*=p.height-1;
@@ -114,7 +115,7 @@ extern "C" __global__ void terrain_voxel_brush(
     if(p.width || p.axialWarp!=0) {
         float h=dx*p.nx+dy*p.ny+dz*p.nz;
         d2=fmaxf(0.f,d2+h*h*p.axialWarp);
-        if(p.width) alpha=fabsf(h)>p.depth ? 0.f : terrainAlpha(p,mask,dx,dy,dz);
+        if(p.width) alpha=fabsf(h)>p.depth ? 0.f : terrainAlpha(p,mask,p.worldMapping?wx:dx,p.worldMapping?wy:dy,p.worldMapping?wz:dz);
     }
     if(p.tool==12 || p.tool==13) {
         float t2=__saturatef((1.f-d2*p.invRadiusSq)/fmaxf(1.f-p.hardness*p.hardness,1e-6f));

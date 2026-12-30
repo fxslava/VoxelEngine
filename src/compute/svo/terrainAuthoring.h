@@ -1,5 +1,6 @@
 #pragma once
 #include "terrainStore.h"
+#include "core/alphaMapping.h"
 #include <atomic>
 #include <functional>
 #include <string>
@@ -57,6 +58,16 @@ struct BrushProjection {
     float rotation=0, scale=1, intensity=1, depth=1;
     bool inverted=false, ellipsoid=false;
     BrushAlignment alignment=BrushAlignment::Averaged;
+    core::AlphaMapping mapping;
+    // A repeating world texture has a metric scale independent of brush
+    // radius. Project on the dominant plane so a wall still uses both axes.
+    void axes(TerrainPoint& u,TerrainPoint& v) const {
+        if(!mapping.world) { u=tangent; v=bitangent; return; }
+        const float x=std::abs(normal.x),y=std::abs(normal.y),z=std::abs(normal.z);
+        if(y>=x && y>=z) { u={1,0,0}; v={0,0,1}; }
+        else if(x>=z) { u={0,0,1}; v={0,1,0}; }
+        else { u={1,0,0}; v={0,1,0}; }
+    }
     bool oriented() const { return alpha || ellipsoid; }
 };
 struct TerrainDab {

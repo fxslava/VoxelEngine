@@ -2,7 +2,7 @@
 #include <cstdint>
 
 // Plain data shared by the PTX entry points and both host dispatchers.
-// Nine 16-byte rows, also mirrored by terrainProjection.hlsli (cs_5_1).
+// Ten 16-byte rows, also mirrored by terrainProjection.hlsli (cs_5_1).
 struct TerrainBrushParams {
     float ox,oy,oz,pitch;
     float cx,cy,cz,radius;
@@ -16,5 +16,7 @@ struct TerrainBrushParams {
     float tx,ty,tz,cosScale;
     float bx,by,bz,sinScale;
     float gain,bias,axialWarp,invRadiusSq;
+    float offsetU,offsetV;
+    uint32_t worldMapping,reserved;
 };
-static_assert(sizeof(TerrainBrushParams)==36*4);
+static_assert(sizeof(TerrainBrushParams)==40*4);

@@ -156,7 +156,7 @@ struct Brush {
             const double field=(std::min)(1.,(1.-squared/(r*r))/(std::max)(1.e-6,1.-double(dab.hardness)*dab.hardness));
             const double weight=std::pow(field,std::clamp(double(dab.falloff),.01,16.));
             const double rate=dab.surfaceClay ? 2.*stencil : 127.;
-            const double amount=sign*rate*std::abs(dab.strength)*weight*alphaWeight(p,dx,dy,dz,r,false);
+            const double amount=sign*rate*std::abs(dab.strength)*weight*alphaWeight(p,dx,dy,dz,r,false,dab.center);
             return accumulate(before,amount,*residual);
         }
         const double t=(dab.square && !p.ellipsoid ? (std::max)({std::abs(dx),std::abs(dy),std::abs(dz)}) :
@@ -169,7 +169,7 @@ struct Brush {
         if(t>1 && (!hardCsg || (t-1)*r>=2*pitch)) return before;
         double w=std::clamp(std::abs(double(dab.strength)),0.,1.);
         if(!hardCsg && t>dab.hardness) w*=std::pow((1-t)/(1-dab.hardness),std::clamp(double(dab.falloff),.01,16.));
-        w*=alphaWeight(p,dx,dy,dz,r,false);
+        w*=alphaWeight(p,dx,dy,dz,r,false,dab.center);
         double target=before;
         switch(dab.tool) {
         case TerrainTool::Smooth: return accumulate(before,sign*(stencil-before)*w,*residual);

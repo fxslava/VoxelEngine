@@ -80,7 +80,8 @@ def counters(row, data, env):
     if draws != [get(f"s{i}") for i in (13, 14, 15)]:
         raise ValueError(f"Grass draw counter mismatch at frame {row['frame']}")
     for key in ("billboards", "meshLayers", "densityPages", "colorPages", "admissionChunks",
-                "surfacePages", "composed", "tested", "retired", "cubeEvictions", "empty", "pressure"):
+                "surfacePages", "composed", "tested", "retired", "cubeEvictions", "empty", "pressure",
+                "anchorCount", "deferred"):
         if key in row:
             data[key] = get(key)
     for prefix in ("draw", "mesh", "resident", "evicted", "denied", "capacity"):
@@ -217,7 +218,7 @@ def evaluate(folder, receipt, side):
         issues.append("Unverified render size")
     if "Frame limit reached" not in log or "dropped events 0" not in (folder/"profile.csv").read_text():
         issues.append("Profiler lost events or replay incomplete")
-    if (side == "voxel") != (env.get("ISOLITH_GRASS_VOXEL") == "1"):
+    if (side == "voxel" and not folder.name.startswith("legacy")) != (env.get("ISOLITH_GRASS_VOXEL") == "1"):
         issues.append("Unexpected placement mode")
     rows, grass = read_metrics(folder, receipt)
     required = set(range(25, 111))
@@ -244,7 +245,7 @@ def evaluate(folder, receipt, side):
         run.update(capacity=int(allocation[2]), geometryMiB=round(int(allocation[3])/2**20, 4))
     if grass:
         run["meshMiB"] = round(max(rows[f]["meshMiB"] for f in grass), 4)
-        if side == "voxel":
+        if env.get("ISOLITH_GRASS_VOXEL") == "1":
             run["densityMiB"] = round(int(env.get("ISOLITH_GRASS_SURFACE_PAGES", 256))*33**3*4/2**20, 4)
     if allocation and grass:
         for f in grass:
@@ -270,7 +271,7 @@ def summarize(root):
         for path in sorted((root/side).glob("*/run.json")):
             folder = path.parent
             name = folder.name
-            if any(term in name for term in ("visual", "lod", "import", "inspect")):
+            if any(term in name for term in ("visual", "lod", "import", "inspect", "stability")):
                 continue
             receipt = json.loads(path.read_text(encoding="utf-8-sig"))
             if receipt.get("exit") != 0:

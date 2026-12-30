@@ -436,8 +436,8 @@ GeoObject geoGrain(float3 p,uint stream,float rate) {
 
 GeoObject geoDeposit(float3 p,GeoObject rock,float loose,float rounding,float sand,
                      float infill,float warpAmount,uint seed) {
-    float rate=.86*6.*18./GEO_FACTOR(gravel.x);
-    float grainSize=1./(rate*32.);
+    const float rate=.86*6.*18./GEO_FACTOR(gravel.x);
+    const float grainSize=1./(rate*32.);
     float pockets=geoNoise(p*3.3,seed+291);
     float flow=geoNoise(p*float3(9.,6.,4.),seed+315);
     float bed=-.023+.047*(pockets-.5)+.020*(flow-.5);

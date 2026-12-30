@@ -619,7 +619,7 @@ class MaterialPass {
         if(f.fieldRevision==fieldSource.generation) return;
         const auto& tail=fieldSource.stack.words;
         const size_t count=fieldSource.words.size()+tail.size();
-        if(count>UINT32_MAX/4) throw std::length_error("Material field buffer exceeds DX12 address range");
+        if(count>(UINT32_MAX-65535u)/4) throw std::length_error("Material field buffer exceeds DX12 address range");
         const U bytes=U(count)*4;
         growUpload(f.fields,f.fieldView,bytes,"Geology fields");
         auto dst=static_cast<U*>(f.fields.map());

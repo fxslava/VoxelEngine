@@ -37,9 +37,10 @@ def verify(instance, obj=None):
             raise AssertionError("Invalid group was accepted")
         assert call("get", op="list")["total"] == baseline
         commands[1]["args"] = dict(op="cylinder", position=center, radius=.3, height=2)
+        commands.append(dict(tool="create", args=dict(op="light", position=center, intensity=7, radius=4)))
         results = call("history", op="batch", commands=commands)["results"]
         ids = [row["id"] for row in results]
-        assert len(set(ids)) == 2 and all(isinstance(item, str) for item in ids)
+        assert len(set(ids)) == 3 and all(isinstance(item, str) for item in ids)
         assert call("select", ids=ids, saveAs="author-test")["ids"] == ids
         call("transform", selection="author-test", relative=True, position=[1, 0, 0])
         call("set", id=ids[0], cornerRadius=.25, name="Edited opening")
@@ -52,6 +53,7 @@ def verify(instance, obj=None):
         assert call("get", op="list")["total"] == baseline
         call("history", op="redo")
         assert call("get", id=ids[0])["position"] == center
+        assert call("get", id=ids[2])["intensity"] == 7
         call("history", op="undo")
         if obj:
             asset = call("asset", op="import", path=str(obj.resolve(strict=True)), **{"async": True})

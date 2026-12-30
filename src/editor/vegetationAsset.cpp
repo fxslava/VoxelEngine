@@ -50,6 +50,74 @@ template<class T> void stream(json& j,const char* key,std::vector<T>& data,bool 
         j[key]=json::binary(std::move(b));
     }
 }
+// Fingerprint the embedded source streams, not external filenames. Replacing
+// the original file has no effect until the user reassigns that mesh/texture.
+uint64_t fingerprint(const Document& d) {
+    uint64_t hash=14695981039346656037ull;
+    auto bytes=[&](const void* src,size_t n) {
+        auto data=static_cast<const unsigned char*>(src);
+        for(size_t i=0;i<n;i++) hash=(hash^data[i])*1099511628211ull;
+    };
+    auto value=[&](auto v){ bytes(&v,sizeof(v)); };
+    const auto& m=d.asset.lod[0];
+    value(m.width); value(m.height);
+    bytes(m.vertices.data(),m.vertices.size()*sizeof(Vertex));
+    bytes(m.albedo.data(),m.albedo.size()*sizeof(uint32_t));
+    for(auto p:{d.pivot,d.rotation,d.offset}) { value(p.x); value(p.y); value(p.z); }
+    value(d.scale); value(d.tint);
+    const auto& r=d.recipe;
+    value(footprint::revision); value(r.cluster); value(r.count); value(r.pattern);
+    value(r.resolution); value(r.seed); value(r.width); value(r.depth); value(r.density);
+    value(r.rotation); value(r.scale); value(r.jitter); value(r.padding);
+    return hash;
+}
+void ensureFootprint(Document& d) {
+    if(d.asset.footprint.mips.empty() || d.bakedSource!=fingerprint(d)) bakeFootprint(d);
+}
+void archiveFootprint(json& j,Document& d,bool read) {
+    auto field=[&](const char* name,auto& value) {
+        if(read) j.at(name).get_to(value);
+        else j[name]=value;
+    };
+    uint32_t revision=footprint::revision;
+    field("revision",revision); field("source",d.bakedSource);
+    auto& r=d.recipe;
+    field("cluster",r.cluster); field("count",r.count); field("pattern",r.pattern);
+    field("resolution",r.resolution); field("seed",r.seed);
+    field("width",r.width); field("depth",r.depth); field("density",r.density);
+    field("rotation",r.rotation); field("scale",r.scale); field("jitter",r.jitter);
+    field("padding",r.padding);
+    r.validate();
+    if(read && (revision!=footprint::revision || fingerprint(d)!=d.bakedSource)) {
+        d.bakedSource=0;
+        LOG_WARN("[Distribution] {} top-down capture is stale. Save or rebake to regenerate.",d.asset.uri);
+        return;
+    }
+    auto& f=d.asset.footprint;
+    field("extentX",f.width); field("extentZ",f.depth);
+    field("centerX",f.centerX); field("centerZ",f.centerZ);
+    check(f.width>0 && f.depth>0 && std::isfinite(f.width) && std::isfinite(f.depth) &&
+          std::isfinite(f.centerX) && std::isfinite(f.centerZ),"Invalid footprint bounds.");
+    size_t count=0;
+    for(int size=r.resolution;size;size/=2) ++count;
+    if(read) {
+        check(j.at("mips").is_array() && j.at("mips").size()==count,"Invalid footprint mip count.");
+        f.mips.resize(count);
+    }
+    check(f.mips.size()==count,"Missing footprint levels.");
+    uint32_t size=r.resolution;
+    for(size_t i=0;i<count;i++,size/=2) {
+        auto& mip=f.mips[i];
+        auto& node=j["mips"][i];
+        if(read) mip.width=mip.height=size;
+        stream(node,"color",mip.albedo,read);
+        stream(node,"normals",mip.normalTint,read);
+        stream(node,"depth",mip.depth,read);
+        check(mip.width==size && mip.height==size && mip.albedo.size()==size*size &&
+              mip.normalTint.size()==size*size && mip.depth.size()==size*size,"Invalid footprint streams.");
+        for(float z:mip.depth) check(z>=0 && z<=1,"Invalid footprint depth.");
+    }
+}
 void archive(json& j,Document& d,bool read) {
     auto field=[&](const char* name,auto& value) {
         if(read) j.at(name).get_to(value);
@@ -62,9 +130,9 @@ void archive(json& j,Document& d,bool read) {
         for(float x:xyz) check(std::abs(x)<=100000,"Invalid transform.");
     };
     auto& a=d.asset;
-    int version=1;
+    int version=2;
     field("version",version);
-    check(version==1,"Unknown distribution version.");
+    check(version==1 || version==2,"Unknown distribution version.");
     field("uri",a.uri); field("name",a.name); field("sources",d.sources);
     field("scale",d.scale); field("tint",d.tint); field("resolution",d.resolution);
     point("pivot",d.pivot); point("rotation",d.rotation); point("offset",d.offset);
@@ -103,6 +171,7 @@ void archive(json& j,Document& d,bool read) {
             for(float x:{v.x,v.y,v.z,v.u,v.v,v.nx,v.ny,v.nz}) check(std::abs(x)<=1e6f,"Invalid vertex.");
         }
     }
+    if(version==2) archiveFootprint(j["footprint"],d,read);
 }
 void install(Document d) {
     auto uri=d.asset.uri;
@@ -183,7 +252,7 @@ void assign(Document& d,int level,const fs::path& path) {
     if(!ok) throw std::runtime_error(path.filename().string()+": "+report.error);
     d.asset.lod.at(level)=convert(mesh,path);
     d.sources.at(level)=path.filename().u8string();
-    if(!level) { d.asset.billboard={}; d.asset.mode=0; }
+    if(!level) { d.asset.footprint={}; d.asset.billboard={}; d.asset.mode=0; }
 }
 Asset transform(const Document& d) {
     auto a=d.asset;
@@ -212,7 +281,13 @@ Document load(const fs::path& path) {
     return d;
 }
 void assignTexture(Model& m,const fs::path& path) { texture(m,path); }
+Footprint captureFootprint(const Document&);
+void bakeFootprint(Document& d) {
+    d.asset.footprint=captureFootprint(d);
+    d.bakedSource=fingerprint(d);
+}
 void writeAsset(Document d,const fs::path& path) {
+    ensureFootprint(d);
     json j;
     archive(j,d,false);
     auto encoded=json::to_cbor(j);
@@ -226,6 +301,7 @@ void writeAsset(Document d,const fs::path& path) {
     fs::rename(tmp,path);
 }
 void publish(Document d) {
+    ensureFootprint(d);
     fs::create_directories(directory());
     writeAsset(d,directory()/(d.asset.uri.substr(7)+".isodist"));
     install(std::move(d));
@@ -245,6 +321,8 @@ void atlasPng(const Model& m,const fs::path& out) {
 }
 void initialize() {
     sampleUris.clear();
+    check(!(std::getenv("ISOLITH_IMPORT_MEADOW") && std::getenv("ISOLITH_BAKE_FOOTPRINTS")),
+          "Select a single import path.");
     if(fs::is_directory(directory())) {
         for(auto& file:fs::directory_iterator(directory())) {
             if(file.path().extension()!=".isodist") continue;
@@ -276,6 +354,47 @@ void initialize() {
             LOG_INFO("[Distribution] Baked {} views={} vertices={}/{}/{}",name,a.views,
                 a.lod[0].vertices.size(),a.lod[1].vertices.size(),a.lod[2].vertices.size());
         }
+    }
+    if(auto source=std::getenv("ISOLITH_BAKE_FOOTPRINTS")) {
+        check(std::getenv("ISOLITH_DISTRIBUTIONS") && !std::getenv("ISOLITH_IMPORT_MEADOW") &&
+              (!fs::exists(directory()) || fs::is_empty(directory())),
+              "Top-down batch requires a fresh private ISOLITH_DISTRIBUTIONS folder.");
+        auto input=fs::u8path(source);
+        const char* clusters=std::getenv("ISOLITH_FOOTPRINT_CLUSTER");
+        json report=json::array();
+        for(auto& file:fs::directory_iterator(input)) {
+            if(file.path().extension()!=".isodist") continue;
+            auto d=load(file.path());
+            auto id=d.asset.uri.substr(7);
+            auto output=directory()/(id+".isodist");
+            check(!runtime.count(d.asset.uri) && !fs::exists(output),"Duplicate distribution identity in batch.");
+            d.recipe.cluster=clusters && std::string(clusters)=="1";
+            d.recipe.seed=d.asset.seed;
+            bakeFootprint(d);
+            publish(d);
+            auto saved=load(output);
+            auto& f=saved.asset.footprint;
+            check(!f.mips.empty() && saved.bakedSource==d.bakedSource,"Footprint failed round trip.");
+            atlasPng(f.mips.front(),directory()/(id+"-top.png"));
+            std::vector<float> coverage;
+            for(size_t i=0;i<f.mips.size();i++) {
+                auto& m=f.mips[i];
+                auto& original=d.asset.footprint.mips.at(i);
+                check(m.albedo==original.albedo && m.normalTint==original.normalTint &&
+                      m.depth==original.depth,"Footprint payload changed after reopening.");
+                coverage.push_back(footprint::coverage(m));
+                check(std::abs(coverage.back()-coverage.front())<=1.f/255+.00001f,
+                      "Footprint coverage changed across mip levels.");
+            }
+            report.push_back({{"uri",d.asset.uri},{"source",d.bakedSource},{"width",f.width},
+                              {"depth",f.depth},{"instances",d.recipe.instances()},{"coverage",coverage}});
+            LOG_INFO("[Distribution] Top-down {} mips={} coverage={}",id,f.mips.size(),coverage.front());
+        }
+        check(!report.empty(),"No .isodist files found for top-down conversion.");
+        std::ofstream summary(directory()/"footprints.json");
+        summary<<report.dump(2);
+        summary.close();
+        check(bool(summary),"Failed to write footprint summary.");
     }
     if(std::getenv("ISOLITH_MEADOW")) {
         for(auto& name:names) {

@@ -202,6 +202,9 @@ bool EditorShortcuts::loadProfile(const fs::path& path) {
         auto bindings = doc.at("bindings");
         // Version 1 saved even untouched defaults. Migrate only those exact
         // rows so unbound and customized commands survive the scope change.
+        if (!bindings.contains("Paint.Activate") && bindings.contains("Spline.Edit")
+            && bindings.at("Spline.Edit")==Json::array({"P"}))
+            bindings.erase("Spline.Edit");
         if (!bindings.contains("Mode.Selection")) {
             auto migrate=[&](const char* id,ImGuiKey key) {
                 if(bindings.contains(id) && bindings.at(id)==Json::array({label(key)}))

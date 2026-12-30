@@ -57,7 +57,7 @@ EditorShortcuts::EditorShortcuts() {
         S::Viewport, {ImGuiKey_L}, I::Toggle);
     add(A::Fullscreen, "Editor.Fullscreen", "Toggle fullscreen", "Viewport", S::Global,
         {ImGuiKey_F11, ImGuiMod_Alt | ImGuiKey_Enter}, I::Toggle);
-    auto gizmo = +[](const C& c) { return !c.sculpt && !c.picking && !c.busy; };
+    auto gizmo = +[](const C& c) { return !c.picking && !c.busy; };
     add(A::GizmoTranslate, "Transform.Translate", "Move", "Modes", S::Global, {ImGuiKey_W});
     add(A::GizmoRotate, "Transform.Rotate", "Rotate", "Modes", S::Global, {ImGuiKey_E});
     add(A::GizmoScale, "Transform.Scale", "Scale", "Modes", S::Global, {ImGuiKey_R});
@@ -73,7 +73,7 @@ EditorShortcuts::EditorShortcuts() {
         {shift | ImGuiKey_MouseLeft}, I::Press, modeling);
 
     add(A::SplineEdit, "Spline.Edit", "Draw or edit spline", "Splines", S::Viewport,
-        {ImGuiKey_P}, I::Toggle, gizmo);
+        {ImGuiKey_K}, I::Toggle, gizmo);
     auto spline = [&](A action, const char* id, const char* title, std::vector<Key> bindings) {
         add(action, std::string("Spline.") + id, title, "Splines", S::Tool, bindings, I::Press,
             [](const C& c) { return !c.busy && !c.sculpt && !c.picking; }, "Spline");
@@ -101,8 +101,12 @@ EditorShortcuts::EditorShortcuts() {
     add(A::Pick, "Picker.Sample", "Pick surface", "Picker", S::Tool, {ImGuiKey_MouseLeft}, I::Press,
         [](const C& c) { return c.hovered && !c.busy; }, "Picker");
 
-    add(A::Activate, "Sculpt.Activate", "Restore last brush", "Modes", S::Global, {ImGuiKey_B}, I::Press,
+    add(A::Activate, "Sculpt.Activate", "Toggle sculpt", "Modes", S::Global, {ImGuiKey_B}, I::Press,
         [](const C& c) { return c.sculptAvailable && !c.busy; });
+#ifdef VOXEL_DX12_ONLY
+    add(A::ActivatePaint, "Paint.Activate", "Toggle paint", "Modes", S::Global, {ImGuiKey_P}, I::Toggle,
+        [](const C& c) { return c.sculptAvailable && !c.busy; });
+#endif
     for (int i = 0; i < 8; ++i) {
         const auto n = std::to_string(i + 1);
         add(A(int(A::SelectBrush1) + i), "Sculpt.SelectBrush." + n, "Select brush " + n,

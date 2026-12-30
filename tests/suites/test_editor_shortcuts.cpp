@@ -1,5 +1,6 @@
 #include "editor/input/editorShortcuts.h"
 #include "editor/sculptPalette.h"
+#include "editor/brushController.h"
 #include "editor/placement.h"
 #include "editor/input/cameraPreference.h"
 #include "editor/input/graphicsPreference.h"
@@ -46,6 +47,45 @@ protected:
         palette.handleCommands(keys);
     }
 };
+
+TEST_F(Shortcuts, IndependentBrushAndObjectModesRetainTheCapturedTarget) {
+    BrushController manager;
+    using F=BrushController::Family;
+    using M=BrushController::Mode;
+    using E=BrushController::Event;
+    manager.select(F::Sculpt);
+    manager.selectTransform(120);
+    manager.select(F::Color);
+    EXPECT_EQ(manager.mode(),M::Transform);
+    EXPECT_TRUE(manager.sculptEnabled());
+    EXPECT_TRUE(manager.paintEnabled());
+    manager.selectObject();
+    EXPECT_EQ(manager.family(),F::Color);
+    press(ImGuiKey_MouseLeft);
+    EXPECT_EQ(manager.route(keys,{F::Color,17,true}).event,E::Begin);
+    manager.disable(true);
+    manager.select(F::Sculpt);
+    EXPECT_TRUE(manager.painting());
+    EXPECT_EQ(manager.route(keys,{F::Color,19,true}).event,E::Cancel);
+    manager.disable(true);
+    EXPECT_EQ(manager.family(),F::Sculpt);
+    manager.disable(false);
+    EXPECT_FALSE(manager.armed());
+}
+
+TEST_F(Shortcuts, PaintAndSplineHaveSeparateCommands) {
+    press(ImGuiKey_K);
+    EXPECT_TRUE(keys.consume(A::SplineEdit));
+#ifdef VOXEL_DX12_ONLY
+    press(ImGuiKey_P);
+    EXPECT_TRUE(keys.consume(A::ActivatePaint));
+#endif
+    press(ImGuiKey_B);
+    EXPECT_TRUE(keys.consume(A::Activate));
+    c.navigating=true;
+    press(ImGuiKey_W);
+    EXPECT_FALSE(keys.consume(A::GizmoTranslate));
+}
 
 TEST_F(Shortcuts, GraphicsVSyncPreferenceSurvivesToggleAndPreservesOtherFields) {
     EXPECT_FALSE(loadVsync(file).has_value());

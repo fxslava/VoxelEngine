@@ -18,7 +18,7 @@ struct SplineReplay {
     static void enqueue(ImGuiIO& io, int f, ImVec2 point) {
         if (f>=SplineGesture::setup) return SplineGesture{f}.enqueue(io,point);
         io.AddMousePosEvent(point.x,point.y);
-        io.AddKeyEvent(ImGuiKey_P,f==16);
+        io.AddKeyEvent(ImGuiKey_K,f==16);
         io.AddKeyEvent(ImGuiKey_S,f==21);
         io.AddMouseButtonEvent(0,f==26 || f==31 || f==36 || (f>=48 && f<=66));
         io.AddKeyEvent(ImGuiMod_Ctrl,(f>=73 && f<=75) || (f>=81 && f<=83) || (f>=118 && f<=120));

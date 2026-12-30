@@ -746,7 +746,7 @@ namespace editor {
         if (keys.consume(EditorAction::Fullscreen)) mainWindow.toggleFullscreen();
         if (keys.consume(EditorAction::ToggleTerrainContact)) contact.toggle(!runOptions.exerciseCamera);
         if (keys.consume(EditorAction::ToggleCameraLight)) toggleCameraLight(!runOptions.exerciseCamera);
-        const bool sculpt = editorUI.viewportControls().isSculptMode();
+        const bool sculpt = editorUI.viewportControls().brushHistory();
         if (keys.consume(EditorAction::Undo)) {
             if (sculpt) terrainPanel.requestHistory(false);
             else undoHistory.undo();

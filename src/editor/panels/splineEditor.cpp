@@ -447,7 +447,7 @@ void SplineEditor::route() {
     if (!editing) return;
     if (keys->consume(Action::SplineFinish) || keys->isTriggered(Action::GizmoTranslate)
         || keys->isTriggered(Action::GizmoRotate) || keys->isTriggered(Action::GizmoScale)
-        || keys->isTriggered(Action::Activate)) {
+        || keys->isTriggered(Action::Activate) || keys->isTriggered(Action::ActivatePaint)) {
         finish();
         return;
     }
@@ -559,7 +559,7 @@ void SplineEditor::overlay(FXMMATRIX viewProjection, ImVec2 topLeft, ImVec2 exte
     if (spline && dragging()) {
         if (ImGui::IsKeyPressed(ImGuiKey_Escape,false)) endDrag(true);
         else if (ImGui::GetIO().AppFocusLost || scene->fileBusy() ||
-                 gesture.index>=spline->points.size()) endDrag();
+                 gesture.index>=spline->points.size()) endDrag(true);
         else if (!translating) drag(*spline);
     }
     if (!editing && !scene->hasSelection()) return;

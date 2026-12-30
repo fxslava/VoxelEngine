@@ -147,6 +147,9 @@ namespace editor {
         const ViewportState& viewport() const { return viewportPanel.state(); }
 
         AssetBrowser&   contentBrowser() { return assetBrowser; }
+#ifdef VOXEL_DX12_ONLY
+        ProceduralPanel& materialPanel() { return procedural; }
+#endif
         void bindWorkspace(TerrainPanel* t,EditorCamera* c) { terrain=t; camera=c; }
         ViewportPanel&  viewportControls() { return viewportPanel; }
         SceneHierarchy& hierarchy() { return sceneHierarchy; }

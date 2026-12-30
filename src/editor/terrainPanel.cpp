@@ -1495,6 +1495,41 @@ void TerrainPanel::configureClayReplay(int alpha,float radius,const std::string&
 void TerrainPanel::cancelStroke() {
     if(state->drag) state->cancel();
 }
+std::string TerrainPanel::lastStrokeMessage() const { return state->status; }
+bool TerrainPanel::submitStroke(EditorScene& scene,TerrainStroke stroke,bool voxel,TerrainSampler sampler) {
+    auto doc=editsOf(scene.registry());
+    if(!doc || busy() || !state->canSwitch() || scene.fileBusy() || !stroke.dispatch ||
+       (voxel && !sampler) || stroke.dabs.empty()) return false;
+    state->poll(scene,doc);
+    if(state->task.valid()) return false; // another private sampler is still running
+    refreshLayers(scene,true);
+    auto targets=state->targets;
+    if(stroke.layer) targets.select(voxel,stroke.layer,stroke.order,voxel);
+    targets.resolve(state->layerRows);
+    auto target=targets.get(voxel);
+    if(!target.ready()) return false;
+    stroke.layer=target.id;
+    stroke.order=target.order;
+    state->status="Queued";
+    state->publish(doc,[voxel,stroke=std::move(stroke),sampler=std::move(sampler)]
+                       (TerrainStore& store,TerrainProgress& progress) {
+        return voxel ? sculptVoxel(store,stroke,sampler,progress) : sculptHeight(store,stroke,progress);
+    });
+    return true;
+}
+bool TerrainPanel::submitHistory(EditorScene& scene,bool redo) {
+    auto doc=editsOf(scene.registry());
+    if(!doc || busy() || !state->canSwitch() || scene.fileBusy()) return false;
+    state->poll(scene,doc);
+    if(state->task.valid()) return false;
+    state->status="Queued";
+    state->publish(doc,[redo](TerrainStore& store,TerrainProgress& progress) {
+        const bool changed=redo ? store.redo() : store.undo();
+        progress.message=changed ? (redo ? "Redone" : "Undone") : "History unavailable or storage error";
+        return changed;
+    });
+    return true;
+}
 void TerrainPanel::requestHistory(bool redo) {
     if(!busy()) state->requestHistory(redo);
 }

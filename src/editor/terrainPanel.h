@@ -32,6 +32,10 @@ namespace editor {
         void awaitFramePreview();
         void shutdown();
         void requestHistory(bool redo);
+        // World-space callers share the interactive writer, progress and cancellation.
+        bool submitStroke(EditorScene&, compute::svo::TerrainStroke, bool voxel, compute::svo::TerrainSampler);
+        bool submitHistory(EditorScene&, bool redo);
+        std::string lastStrokeMessage() const;
         void setReplayBrush(bool voxel);
         void selectVoxelLayer(uint64_t layer,int32_t order);
         void selectSculptLayer(bool voxel,uint64_t id,int32_t order,bool pending=false);

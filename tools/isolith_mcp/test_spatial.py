@@ -36,6 +36,9 @@ class SpatialTest(unittest.TestCase):
         self.assertAlmostEqual(height["distance"], ray["distance"], places=4)
         self.assertAlmostEqual(origin[1] - height["position"][1], ray["distance"], places=4)
         self.assertAlmostEqual(math.hypot(*ray["normal"]), 1., places=4)
+        nearest = self.call("query", op="nearest", origin=ray["position"], distance=voxel["pitch"])
+        self.assertTrue(nearest["hit"])
+        self.assertLess(nearest["distance"], 0.001)
         self.assertEqual(voxel["solid"], voxel["density"] > 127)
         total = sum(row["weight"] for row in geology["layers"]) + geology["fallbackWeight"]
         self.assertAlmostEqual(total, 1., places=5)

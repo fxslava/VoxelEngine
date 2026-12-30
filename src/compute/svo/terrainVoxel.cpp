@@ -1,5 +1,5 @@
 #include "core/vgTrace.h"
-#include "compute/svo/terrainAuthoring.h"
+#include "compute/svo/terrainNearest.h"
 #include "compute/svo/terrainTiming.h"
 #include <cstdio>
 #include <cstring>
@@ -62,6 +62,41 @@ struct uint2 { unsigned x,y; constexpr uint2(unsigned a,unsigned b):x(a),y(b){} 
 #include "shaders/mcCases.hlsli"
 constexpr Vec corners[]={{0,0,0},{1,0,0},{1,0,1},{0,0,1},{0,1,0},{1,1,0},{1,1,1},{0,1,1}};
 constexpr uint2 ends[]={{0,1},{1,2},{2,3},{3,0},{4,5},{5,6},{6,7},{7,4},{0,4},{1,5},{2,6},{3,7}};
+
+// Use identical signs, case tables and edge interpolation for ray hits
+// and closest points. A missing owner cannot be treated as empty space.
+bool sampleCell(Samples& samples,Coord cell,double* d,unsigned& cube) {
+    cube=0;
+    for(int i=0;i<8;++i) {
+        int x=cell[0]+int(corners[i].x), y=cell[1]+int(corners[i].y), z=cell[2]+int(corners[i].z);
+        auto* p=samples.load({0,x/32,y/32,z/32});
+        if(!p) return false;
+        d[i]=p[indexOf(x%32,y%32,z%32)];
+        if(d[i]>127) cube|=1u<<i;
+    }
+    return true;
+}
+
+Vec cellVertex(uint2 edges,const double* d,unsigned i) {
+    auto edge=ends[((i<8?edges.x:edges.y)>>(4*(i&7)))&15];
+    double t=std::clamp((127.-d[edge.x])/(d[edge.y]-d[edge.x]+1e-6),0.,1.);
+    return corners[edge.x]+(corners[edge.y]-corners[edge.x])*t;
+}
+
+Vec closestOnTriangle(Vec p,Vec a,Vec b,Vec c,Vec n) {
+    const auto projection=p-n*((p-a).dot(n)/n.dot(n));
+    auto inside=[&](Vec x,Vec y) { return (y-x).cross(projection-x).dot(n)>=0; };
+    if(inside(a,b) && inside(b,c) && inside(c,a)) return projection;
+    // Outside the face the minimizer is on an edge, including its endpoints.
+    auto edge=[&](Vec x,Vec y) {
+        const auto d=y-x;
+        return x+d*std::clamp((p-x).dot(d)/d.dot(d),0.,1.);
+    };
+    auto distance=[&](Vec q) { return (p-q).dot(p-q); };
+    auto best=edge(a,b);
+    for(auto q:{edge(b,c),edge(c,a)}) if(distance(q)<distance(best)) best=q;
+    return best;
+}
 
 bool intersect(Vec origin,Vec dir,Vec a,Vec b,Vec c,double lo,double& hi,Vec* normal) {
     Vec e=b-a, f=c-a, p=dir.cross(f), delta=origin-a;
@@ -202,6 +237,67 @@ struct Brush {
 };
 } // namespace
 
+TerrainRay nearestTerrain(const VoxelEditGrid& grid,const TerrainSampler& sampler,TerrainPoint origin,
+                          float radius,TerrainHit& out) {
+    if(!validGrid(grid) || !sampler || !(radius>0) || !std::isfinite(radius) ||
+       radius>nearestTerrainPitches*grid.pitch) return TerrainRay::Miss;
+    const Vec base{grid.originX,grid.originY,grid.originZ};
+    const auto p=(vec(origin)-base)*(1./grid.pitch);
+    const double r=double(radius)/grid.pitch;
+    // Sort only the three short axis lists. AABB lower bounds increase
+    // monotonically along each, so a nearby hit prunes whole slabs.
+    struct Interval { int cell; double d2; };
+    auto axis=[&](double v,unsigned chunks) {
+        std::vector<Interval> intervals;
+        const auto end=double(chunks*32-2);
+        if(!std::isfinite(v) || v+r<0 || v-r>end+1) return intervals;
+        const int lo=int((std::max)(0.,std::ceil(v-r)-1));
+        const int hi=int((std::min)(end,std::floor(v+r)));
+        for(int i=lo;i<=hi;++i) {
+            const auto delta=v-std::clamp(v,double(i),double(i+1));
+            intervals.push_back({i,delta*delta});
+        }
+        std::sort(intervals.begin(),intervals.end(),[](Interval a,Interval b) {
+            return a.d2==b.d2 ? a.cell<b.cell : a.d2<b.d2;
+        });
+        return intervals;
+    };
+    auto xs=axis(p.x,grid.x),ys=axis(p.y,grid.y),zs=axis(p.z,grid.z);
+    if(xs.empty() || ys.empty() || zs.empty()) return TerrainRay::Miss;
+    Samples samples{sampler};
+    bool hit=false;
+    double best=r*r;
+    for(auto y:ys) {
+        if(y.d2>best) break;
+        for(auto z:zs) {
+            if(y.d2+z.d2>best) break;
+            for(auto x:xs) {
+                if(y.d2+z.d2+x.d2>best) break;
+                double d[8];
+                unsigned cube;
+                if(!sampleCell(samples,{x.cell,y.cell,z.cell},d,cube)) return TerrainRay::Pending;
+                const auto edges=cases[cube];
+                auto vertex=[&](unsigned i) { return cellVertex(edges,d,i); };
+                const Vec offset{double(x.cell),double(y.cell),double(z.cell)};
+                const auto local=p-offset;
+                for(unsigned j=0;j<(edges.y>>28);j+=3) {
+                    const auto a=vertex(j),b=vertex(j+1),c=vertex(j+2);
+                    const auto n=(b-a).cross(c-a);
+                    if(n.dot(n)<1e-24) continue;
+                    const auto q=closestOnTriangle(local,a,b,c,n);
+                    const auto d2=(q-local).dot(q-local);
+                    if(d2>best || (hit && d2==best)) continue;
+                    hit=true;
+                    best=d2;
+                    out={(base+(offset+q)*grid.pitch).point(),(n*(1/std::sqrt(n.dot(n)))).point(),
+                         float(std::sqrt(d2)*grid.pitch)};
+                }
+            }
+        }
+    }
+    return hit ? TerrainRay::Hit : TerrainRay::Miss;
+}
+
 TerrainRay raycastTerrain(const VoxelEditGrid& grid,const TerrainSampler& sampler,TerrainPoint origin,
                           TerrainPoint direction,float farDistance,TerrainHit& out,bool computeNormal) {
     return raycastTerrainSegment(grid,sampler,origin,direction,{0,farDistance},out,computeNormal);
@@ -243,21 +339,11 @@ TerrainRay raycastTerrainSegment(const VoxelEditGrid& grid,const TerrainSampler&
     // DDA in cell order, then closest two-sided triangle in that cell.
     while(start<=stop) {
         double end=(std::min)({stop,next[0],next[1],next[2]});
-        unsigned cube=0;
+        unsigned cube;
         double d[8];
-        for(int i=0;i<8;++i) {
-            int x=cell[0]+int(corners[i].x), y=cell[1]+int(corners[i].y), z=cell[2]+int(corners[i].z);
-            auto* p=samples.load({0,x/32,y/32,z/32});
-            if(!p) return TerrainRay::Pending;
-            d[i]=p[indexOf(x%32,y%32,z%32)];
-            if(d[i]>127) cube|=1u<<i;
-        }
-        auto edges=cases[cube];
-        auto vertex=[&](unsigned i) {
-            auto edge=ends[((i<8?edges.x:edges.y)>>(4*(i&7)))&15];
-            double t=std::clamp((127.-d[edge.x])/(d[edge.y]-d[edge.x]+1e-6),0.,1.);
-            return corners[edge.x]+(corners[edge.y]-corners[edge.x])*t;
-        };
+        if(!sampleCell(samples,cell,d,cube)) return TerrainRay::Pending;
+        const auto edges=cases[cube];
+        auto vertex=[&](unsigned i) { return cellVertex(edges,d,i); };
         Vec normal{},local=o-Vec{double(cell[0]),double(cell[1]),double(cell[2])};
         auto cap=[&](double t,TerrainPoint face) {
             if(!cube || !(face.x || face.y || face.z)) return false;

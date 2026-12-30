@@ -2,6 +2,7 @@
 #include "editor/editorApp.h"
 #include "editor/input/cinematicPresets.h"
 #include "compute/svo/csgTree.h"
+#include "compute/svo/terrainNearest.h"
 #include "core/fields.h"
 #include "core/profiler.h"
 #include "material/contract.h"
@@ -232,17 +233,15 @@ Json terrain(const Json& a, const VoxelEditGrid& grid, const TerrainSampler& sam
         return out;
     }
     if (op=="nearest") {
-        Json best={{"hit",false},{"method","sixAxes"}};
-        for (int i=0;i<3;++i) for (float sign:{-1.f,1.f}) {
-            Point dir{};
-            dir[i]=sign;
-            auto hit=cast(dir);
-            if (hit["hit"]==true && (!best.contains("distance") || hit["distance"]<best["distance"])) {
-                best=std::move(hit);
-                best["method"]="sixAxes";
-            }
-        }
-        return best;
+        const auto maximum=nearestTerrainPitches*grid.pitch;
+        const auto radius=a.contains("distance") ? range : maximum;
+        if (radius>maximum) throw std::invalid_argument("Nearest radius exceeds 32 voxel pitches");
+        TerrainHit hit{};
+        const auto result=nearestTerrain(grid,sample,{p[0],p[1],p[2]},radius,hit);
+        if (result==TerrainRay::Pending) throw std::runtime_error("Surface pending, retry query");
+        if (result==TerrainRay::Miss) return {{"hit",false},{"radius",radius}};
+        return {{"hit",true},{"position",coords(hit.point)},{"normal",coords(hit.normal)},
+                {"distance",hit.distance},{"radius",radius}};
     }
     throw std::invalid_argument("Unknown query operation");
 }
@@ -369,7 +368,7 @@ Json spatialSchema() {
                          {"section","null | {axis:0..2, plane, positive?}"},
                          {"isolation","null | {min, max, inverted?}"}}}}},
         {"query",{{"raycast","origin direction distance?"},{"height","origin distance? (-Y)"},
-                  {"clearance","origin distance? (+/-Y from air)"},{"nearest","origin distance? (six axes)"},
+                  {"clearance","origin distance? (+/-Y from air)"},{"nearest","origin distance? (maximum 32 voxel pitches)"},
                   {"density","position -> closest LOD0 sample, solid above 127"},{"field","id position"},
                   {"material","position offset? limit?"},{"bounds","id"},{"nearby","position radius offset? limit?"},{"overlap","min max offset? limit?"},
                   {"batch","queries[1..128], ordered, no nesting"}}},

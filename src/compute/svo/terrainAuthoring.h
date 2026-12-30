@@ -113,11 +113,25 @@ struct TerrainDabBatch {
     bool operator()(const TerrainKernelInput& cmd) const { return submit(&cmd,1); }
 };
 TerrainDispatch makeTerrainDispatch(void* device, bool integratedProfile=false);
+enum class ChunkRepresentation { Missing, Height, Voxel, Convertible, Protected, Converted };
+struct ChunkDiagnostic {
+    int x=0,z=0;
+    ChunkRepresentation kind=ChunkRepresentation::Missing;
+    std::array<float,4> heights{};
+};
+struct HeightGuard {
+    std::function<bool(int,int)> external;
+    std::function<void(const ChunkDiagnostic&)> report;
+    bool mixed=false;
+};
 struct TerrainStroke {
     uint64_t layer=1;
     int32_t order=0;
     std::vector<TerrainDab> dabs;
     TerrainDispatch dispatch;
+    // Interactive height edits guard the composed surface. Layer-only
+    // authoring tools may still edit an explicit underlay non-destructively.
+    HeightGuard heightGuard;
 };
 using TerrainSampler = std::function<bool(VoxelChunkKey, uint8_t*)>; // worker, 32^3 final XZY from private GPU
 // Explicitly lossy top-surface projection, never selected implicitly.

@@ -49,7 +49,9 @@ def trace(folder, start, end):
         if row.get("stroke") == "1" and row.get("left") == "1":
             data["inputMs"][frame] = (int(row["renderReturnUs"])-int(row["inputUs"]))/1000
     sizes = set()
-    for frame, row in read_rows(folder/"materials.csv", start, end):
+    # Material trace starts at 1, profiler and grass traces at 0.
+    for material_frame, row in read_rows(folder/"materials.csv", start+1, end+1):
+        frame = material_frame-1
         if row.get("gpu_us"):
             data["materialUs"][frame] = float(row["gpu_us"])
         for key in ("pending", "generated", "active", "evicted", "refreshed"):
@@ -210,7 +212,7 @@ footer{margin-top:20px} .tabletitle{font-size:15px;margin:20px 0 5px}
 <p>Choose A or B on any row to update the comparison. Input latency measures replay input through render return and excludes display scanout. Brush and handle samples represent different interactions.</p>
 </section>
 <section><h2>Trace files</h2><div class="grid" id="sources"></div></section>
-<footer><p>CPU uses the Frame scope. GPU spans the first start through the last end of depth-zero D3D12 graphics scopes, including gaps. Work outside this interval on other queues is unmeasured. P50 is the median. P95 and P99 use nearest rank, so P99 equals the maximum in a 76-frame window. Timing distributions and counts come from statistics.json. History, adapter and allocation details come from the accompanying traces.</p></footer>
+<footer><p>CPU uses the Frame scope. GPU spans the first start through the last end of depth-zero D3D12 graphics scopes, including gaps. Work outside this interval on other queues is unmeasured. P50 is the median. P95 and P99 use nearest rank, so P99 equals the maximum in a 76-frame window. Timing distributions and counts come from statistics.json. History, adapter and allocation details come from the accompanying traces. Material frame 1 corresponds to profiler frame 0.</p></footer>
 </main><script type="application/json" id="data">__DATA__</script>
 <script>
 'use strict';

@@ -6,11 +6,13 @@
 #include <cmath>
 
 namespace editor::materialPreview {
-constexpr int width=272, height=168, atlas=192;
+constexpr int width=272, height=168, atlas=192, quick=96;
 struct Camera {
     float yaw=0, pitch=0, azimuth=-.76f, elevation=.67f;
+    unsigned shape=0;
+    float zoom=1;
     bool operator==(const Camera& v) const {
-        return yaw==v.yaw && pitch==v.pitch && azimuth==v.azimuth && elevation==v.elevation;
+        return yaw==v.yaw && pitch==v.pitch && azimuth==v.azimuth && elevation==v.elevation && shape==v.shape && zoom==v.zoom;
     }
 };
 // The UI passes a snapshot of the draft, even when live terrain editing is
@@ -56,17 +58,27 @@ inline void drawMaterialPreview(const isolith::materials::Asset& asset) {
             x=std::remainder(x+delta.x*.015f,6.2831853f);
             y=std::clamp(y-delta.y*.015f,-1.56f,1.56f);
         }
-        ImGui::SetItemTooltip("Drag to rotate. Right-drag to move the light.");
+        if(ImGui::IsItemHovered()) {
+            ImGui::SetItemKeyOwner(ImGuiKey_MouseWheelY);
+            c.zoom=std::clamp(c.zoom*std::exp(.13f*ImGui::GetIO().MouseWheel),.35f,4.f);
+        }
+        ImGui::SetItemTooltip("Drag to rotate, wheel to zoom, right-drag to move the light.");
         auto* draw=ImGui::GetWindowDrawList();
         if(q.image) draw->AddImageRounded(q.image,origin,end,{0,0},{1,1},IM_COL32_WHITE,5);
         else draw->AddRectFilled(origin,end,IM_COL32(45,52,61,255),5);
         if(q.rows<mp::atlas) {
-            draw->AddText({origin.x+8,origin.y+6},IM_COL32_WHITE,"Sampling...");
+
             draw->AddRectFilled({origin.x,end.y-3},{origin.x+w*q.rows/mp::atlas,end.y},
                                 ImGui::GetColorU32(ImGuiCol_SliderGrabActive));
         }
     }
     ImGui::PushID("materialPreview");
+    int shape=int(q.camera.shape);
+    ImGui::SetNextItemWidth(w*.48f);
+    if(ImGui::Combo("##shape",&shape,"Sphere\0Cube\0Plane\0")) q.camera.shape=unsigned(shape);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(w*.48f);
+    ImGui::SliderFloat("##zoom",&q.camera.zoom,.35f,4.f,"Zoom %.2fx",ImGuiSliderFlags_Logarithmic|ImGuiSliderFlags_AlwaysClamp);
     ImGui::SetNextItemWidth(w*.48f);
     ImGui::SliderAngle("##azimuth",&q.camera.azimuth,-180,180,"Light %.0f deg");
     ImGui::SameLine();

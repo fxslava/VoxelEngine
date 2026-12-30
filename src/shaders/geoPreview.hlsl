@@ -1,5 +1,5 @@
 // The preview shares the authored production generator, palette and seed.
-// Sample the 3D field over a sphere once per asset edit. Rotating the sample
+// Sample the 3D field on each shape once per asset edit. Rotating the sample
 // or moving the light never reruns geology or touches terrain residency.
 #define CUSTOM_FRAME_DATA
 #include "common.hlsli"
@@ -7,13 +7,17 @@ cbuffer PreviewData : register(b4) {
     float4 morphology, deposits, gravel, detail;
     float3 shading;
     uint preset;
-    uint4 palette;
-    float4 probability;
+    uint4 count;
+    float4 colors[64];
     float4 parameters;
     uint seed, octaves;
-    float radius, atlasSize;
+    float radius;
+    uint shape;
     float2 orientation, lightAngles;
+    uint viewShape;
+    float zoom;
     float2 outputSize;
+    float atlasSize;
 };
 
 float2 fold(float2 p) {
@@ -33,11 +37,16 @@ uint2 sampleTexel(float3 n) {
 
 #ifdef PREVIEW_BAKE
 #define GEO_AUTHORED
-#include "geoModes.hlsli"
-#include "geoAssetPalette.hlsli"
 float3 geoAssetPalette(float3 anchor,uint component,uint cellID,out uint paletteID) {
-    return geoChooseMineral(palette[component],component,probability[component],
-                            float(cellID>>8)*(1./16777216.),1.,paletteID);
+    float r=float(cellID>>8)*(1./16777216.);
+    uint base=component*16;
+    uint end=base+clamp(count[component],1u,16u);
+    paletteID=base;
+    [loop] for(uint j=base;j<end;++j) {
+        paletteID=j;
+        if(r<colors[j].w) break;
+    }
+    return colors[paletteID].rgb;
 }
 #ifdef PREVIEW_P7A
 #include "geoGeneratorP7a.hlsli"
@@ -54,7 +63,10 @@ void BakeSample(uint3 id:SV_DispatchThreadID) {
     geoTuning.shade=shading;
     geoTuning.granite=preset==5?1.:0.;
     float4 w=float4(preset==1 || preset==5,preset==2,preset==3,preset==4);
-    float3 position=float3(28.,-16.,36.)+sampleDirection(texel)*radius;
+    float3 local=sampleDirection(texel);
+    if(shape==1) local/=max(max(abs(local.x),abs(local.y)),abs(local.z));
+    if(shape==2) local=float3((float2(texel)+.5)*2./atlasSize-1.,0.);
+    float3 position=float3(28.,-16.,36.)+local*radius;
     GeoSample s=geoGenerate(position,w,seed,octaves,parameters);
     RWTextures[materialId][texel]=float4(s.albedo,s.height);
 }
@@ -69,8 +81,39 @@ float3 toSample(float3 n) {
     n.xz=rotate(n.xz,orientation.x);
     return n;
 }
-float4 surface(float3 n) {
-    return Textures[vbIdx].Load(int3(sampleTexel(toSample(n)),0));
+float3 toView(float3 p) {
+    p.xz=rotate(p.xz,-orientation.x);
+    p.yz=rotate(p.yz,-orientation.y);
+    return p;
+}
+float4 surface(float3 p) {
+    uint2 uv=shape==2 ? uint2(clamp((p.xy*.5+.5)*atlasSize,0.,atlasSize-1.)) : sampleTexel(p);
+    return Textures[vbIdx].Load(int3(uv,0));
+}
+
+// Orthographic ray in the rotated object's local coordinates. Intersect
+// the actual faces so lighting and the mineral sample follow the object.
+bool intersectShape(float2 uv,out float3 p,out float3 n) {
+    float scale=shape==1 ? .65 : shape==2 ? .88 : 1.;
+    float3 origin=toSample(float3(uv/(zoom*scale),0.));
+    float3 ray=toSample(float3(0,0,1));
+    float3 inv=sign(ray+1e-12)/max(abs(ray),.000001);
+    if(shape==2) {
+        p=origin-ray*origin.z*inv.z;
+        n=float3(0,0,sign(ray.z));
+        return abs(ray.z)>.0001 && all(abs(p.xy)<=1.);
+    }
+    if(shape==1) {
+        float3 u=(-1.-origin)*inv,v=(1.-origin)*inv;
+        float3 lo=min(u,v),hi=max(u,v);
+        float t=min(hi.x,min(hi.y,hi.z));
+        p=origin+t*ray;
+        n=(t==hi.x ? float3(1,0,0) : t==hi.y ? float3(0,1,0) : float3(0,0,1))*sign(ray);
+        return max(lo.x,max(lo.y,lo.z))<=t;
+    }
+    float d=1.-dot(origin,origin);
+    p=n=origin+ray*sqrt(max(d,0.));
+    return d>=0.;
 }
 // Tangent derivatives of the same normalized relief used in geoDetail.
 // Reproject taps in 3D so neither the octahedron seams nor silhouette
@@ -91,25 +134,25 @@ void LightSample(uint3 id:SV_DispatchThreadID) {
     float3 bg=lerp(float3(.025,.034,.045),float3(.071,.087,.102),saturate(.6+.42*p.y));
     float2 shadow=float2((p.x-.08)*1.48,(p.y+1.)*10.);
     bg*=1.-.74*exp(-dot(shadow,shadow));
-    float r2=dot(p,p);
+    float3 pointOnShape,n;
     float3 rgb=bg;
-    if(r2<1.) {
-        float3 n=float3(p,sqrt(1.-r2));
-        float4 s=surface(n);
+    if(intersectShape(p,pointOnShape,n)) {
+        float4 s=surface(pointOnShape);
         float3 tangent=normalize(cross(abs(n.y)<.98?float3(0,1,0):float3(0,0,1),n));
         float3 bitangent=cross(n,tangent);
         float occ=0.;
-        float dx=relief(n,tangent,s.a,occ);
-        float dy=relief(n,bitangent,s.a,occ);
-        float3 normal=normalize(n-tangent*dx-bitangent*dy);
+        float dx=relief(pointOnShape,tangent,s.a,occ);
+        float dy=relief(pointOnShape,bitangent,s.a,occ);
+        float3 normal=toView(normalize(n-tangent*dx-bitangent*dy));
+        n=toView(n);
         float visibility=exp(-.92*occ*shading.y);
         float3 light=float3(sin(lightAngles.x)*cos(lightAngles.y),
                             sin(lightAngles.y),cos(lightAngles.x)*cos(lightAngles.y));
         float direct=saturate(dot(normal,light))*saturate(.5+2.*dot(n,light));
         float3 sky=lerp(float3(.11,.09,.08),float3(.31,.36,.44),.5+.5*normal.y);
-        float rim=.22*pow(1.-n.z,3.);
+        float rim=.22*pow(saturate(1.-n.z),3.);
         float3 color=s.rgb*(sky*visibility+float3(1.05,1.,.92)*direct+rim);
-        rgb=lerp(bg,color,saturate((1.-r2)*outputSize.y*.215));
+        rgb=color;
     }
     RWTextures[materialId][id.xy]=float4(pow(saturate(rgb),1./2.2),1.);
 }

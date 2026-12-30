@@ -15,23 +15,23 @@ namespace editor::materialPreview {
 struct BakeData {
     std::array<float,19> params;
     unsigned preset;
-    std::array<unsigned,4> palette;
-    std::array<float,4> probability;
+    isolith::materials::PreviewPalette palette;
     std::array<float,4> global;
     unsigned seed, octaves;
-    float radius, atlasSize;
+    float radius;
+    unsigned shape;
 };
 struct Constants {
     BakeData bake;
     Camera view;
-    float w,h;
+    float w,h,atlasSize;
 };
-static_assert(sizeof(BakeData)==144 && sizeof(Constants)==168);
+static_assert(sizeof(BakeData)==1152 && sizeof(Constants)==1188);
 inline BakeData snapshot() {
     const auto& s=wave6::settings;
     const auto& a=request.asset;
-    BakeData data{{},a.preset,a.palette,a.probability,s.params,
-                  unsigned(s.seed),unsigned(s.octaves),request.radius,float(atlas)};
+    BakeData data{{},a.preset,isolith::materials::previewPalette(a),s.params,
+                  unsigned(s.seed),std::min(unsigned(s.octaves),a.octaves),request.radius,request.camera.shape};
     static_assert(std::size(isolith::materials::properties)==19);
     size_t i=0;
     for(const auto& item:isolith::materials::properties)
@@ -40,7 +40,7 @@ inline BakeData snapshot() {
 }
 
 class PreviewPass {
-    rhi::gpuTexture volume,output;
+    rhi::gpuTexture volume,interactive,output;
     BakeData target{};
     Camera shown{};
     bool p7a=false;
@@ -53,9 +53,10 @@ class PreviewPass {
         const char* env=std::getenv("ISOLITH_GEO_GENERATOR");
         const bool nextP7=s.generator==2 || (!s.generator && env && std::strcmp(env,"P7a")==0);
         const auto data=snapshot();
-        if(!bake || p7a!=nextP7 || std::memcmp(&data,&target,sizeof data)!=0) {
-            // A new draft cancels every unfinished strip. The previous fully
-            // lit image stays visible under a progress indicator until swap.
+        const bool changed=!bake || p7a!=nextP7 || std::memcmp(&data,&target,sizeof data)!=0;
+        if(changed) {
+            // A new revision always shades a complete low-resolution atlas in
+            // this command list. Never publish strips from superseded drafts.
             q.rows=0;
             target=data;
         }
@@ -68,6 +69,7 @@ class PreviewPass {
                 image.setName(name);
             };
             create(volume,atlas,atlas,DXGI_FORMAT_R16G16B16A16_FLOAT,"Material preview samples");
+            create(interactive,quick,quick,DXGI_FORMAT_R16G16B16A16_FLOAT,"Interactive material draft");
             create(output,width,height,DXGI_FORMAT_R8G8B8A8_UNORM,"Material preview lighting");
         }
         if(!bake || p7a!=nextP7) {
@@ -78,32 +80,42 @@ class PreviewPass {
             bake=manager.getComputePSO(p7a?"PreviewP7a":"PreviewP14b",desc);
             light=manager.getComputePSO("PreviewLight",{path,L"LightSample",L"cs_6_2",{}});
         }
-        const Constants dataAndView{data,q.camera,float(width),float(height)};
+        constexpr int strip=atlas/4;
+        static_assert(strip%8==0 && quick%8==0 && strip*atlas==quick*quick);
+        const bool refine=!changed && q.rows<atlas;
+        const bool full=!changed && q.rows+strip>=atlas;
+        const Constants dataAndView{data,q.camera,float(width),float(height),float(changed?quick:atlas)};
         auto cb=buffers.allocate(frame,sizeof dataAndView);
         std::memcpy(cb.cpuAddress,&dataAndView,sizeof dataAndView);
         auto* cmd=list.getGraphicsCommandList();
         cmd->SetComputeRootSignature(manager.getGlobalRootSignature());
         list.bindComputeBindlessHeaps(device.getRegistry()->getHeap());
         list.setComputeRootConstantBufferView(4,cb.gpuAddress);
-        if(q.rows<atlas) {
-            // Bounded work on the editor queue. No CPU readback or waits,
-            // no requests in the terrain streaming queue.
-            constexpr unsigned stripRows=16;
-            static_assert(atlas%stripRows==0);
-            list.transitionBarrier(&volume,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if(changed || refine) {
+            auto& samples=changed?interactive:volume;
+            list.transitionBarrier(&samples,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             list.setPipelineState(bake);
-            const unsigned inputs[]={0,0,volume.getUav().index,unsigned(q.rows)};
+            const unsigned inputs[]={0,0,samples.getUav().index,unsigned(q.rows)};
             list.pushComputeConstants(inputs);
-            list.dispatch(atlas/8,stripRows/8,1);
-            q.rows+=stripRows;
-            if(q.rows<atlas) return;
-            list.transitionBarrier(&volume,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            list.dispatch((changed?quick:atlas)/8,(changed?quick:strip)/8,1);
+            if(refine) q.rows+=strip;
+            list.transitionBarrier(&samples,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            if(refine && !full) {
+                if(shown==q.camera) return;
+                // The partially refined atlas stays private until complete.
+                Constants coarse=dataAndView;
+                coarse.atlasSize=float(quick);
+                auto lightCB=buffers.allocate(frame,sizeof coarse);
+                std::memcpy(lightCB.cpuAddress,&coarse,sizeof coarse);
+                list.setComputeRootConstantBufferView(4,lightCB.gpuAddress);
+            }
+            if(full)
             LOG_INFO("[Material preview] {} {} octaves={} radius={} frame={} x={} y={} width={}",
                 q.asset.name,p7a?"P7a":"P14b",target.octaves,target.radius,q.frame,q.x,q.y,q.widthPixels);
         }
         list.transitionBarrier(&output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         list.setPipelineState(light);
-        const unsigned inputs[]={volume.getSrv().index,0,output.getUav().index,0};
+        const unsigned inputs[]={(full?volume:interactive).getSrv().index,0,output.getUav().index,0};
         list.pushComputeConstants(inputs);
         list.dispatch(width/8,height/8,1);
         list.transitionBarrier(&output,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -125,6 +137,7 @@ public:
     void destroy() {
         output.destroy();
         volume.destroy();
+        interactive.destroy();
         bake=light=nullptr;
         request={};
     }

@@ -136,8 +136,14 @@ class Workers {
     }
     void run(void* device) {
         std::unique_ptr<CollisionEmitter> emitter;
-        try { emitter = makeCollisionEmitter(device); }
-        catch (const std::exception& e) { LOG_ERROR("[Contact] {}",e.what()); }
+        try {
+#ifdef VOXEL_DX12_ONLY
+            auto* native=static_cast<ID3D12Device*>(device);
+            if (native) emitter=makeCollisionEmitter(device,dxcompute::submissionQueue(*submissions,native));
+#else
+            emitter=makeCollisionEmitter(device);
+#endif
+        } catch (const std::exception& e) { LOG_ERROR("[Contact] {}",e.what()); }
         if (!emitter) LOG_ERROR("[Contact] Private emitter failed to initialize");
         for (;;) {
             Task t;
@@ -160,6 +166,13 @@ class Workers {
         }
     }
 public:
+#ifdef VOXEL_DX12_ONLY
+    // Keep density and both emitters on one private compute timeline. This
+    // bounds concurrent GPU submissions during cold terrain activation while
+    // retaining parallel file reads and CPU shape cooking. The render thread
+    // never waits on these fences.
+    const std::shared_ptr<dxcompute::SamplerQueue> submissions=dxcompute::makeSamplerQueue();
+#endif
     void start(void* device) {
         for (int i=0;i<2;++i) threads.emplace_back([this,device]{run(device);});
     }
@@ -214,7 +227,6 @@ struct TerrainContact::Runtime {
     bool modelChanged=false, globalChange=false;
 #ifdef VOXEL_DX12_ONLY
     dxcompute::LayerSet frozen;
-    std::shared_ptr<dxcompute::SamplerQueue> queue=dxcompute::makeSamplerQueue();
     ID3D12Device* native=nullptr;
 #endif
     bool needsSnapshot(ChunkKey key) const {
@@ -271,7 +283,7 @@ struct TerrainContact::Runtime {
                     // Density::stage reads current immutable journal versions
                     // for the eight owners on each request. Local edits need
                     // new tickets, but not a fresh queue or CSG capture.
-                    auto sample=dxcompute::captureHaloSampler(queue,native,scene,source.get());
+                    auto sample=dxcompute::captureHaloSampler(workers.submissions,native,scene,source.get());
                     if (sample) {
                         composed.halo=[sample=std::move(sample),gate=std::make_shared<std::mutex>()]
                                      (compute::svo::VoxelChunkKey key,CollisionSamples& out) {

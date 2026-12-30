@@ -35,6 +35,10 @@ public:
     }
 };
 
+ID3D12CommandQueue* submissionQueue(SamplerQueue& owner, ID3D12Device* device) {
+    return owner.get(device);
+}
+
 std::shared_ptr<SamplerQueue> makeSamplerQueue() {
     return std::make_shared<SamplerQueue>();
 }
@@ -49,6 +53,7 @@ namespace {
         ComPtr<ID3D12Resource> scratch, readback;
         UINT64 signal = 0;
         WorkerTimestamps timestamps;
+        bool inFlight = false;
 
         void initialize(ID3D12Device* device, SamplerQueue& shared) {
             queue = shared.get(device);
@@ -78,7 +83,9 @@ namespace {
         }
 
         bool sample(compute::svo::VoxelChunkKey key, uint8_t* dst, bool terrain, bool halo = false) {
-            if (!dst || key.lod >= compute::svo::SVO_MAX_LODS) return false;
+            // A failed Signal or wait leaves the submission unretired. A
+            // queued request must never reset its allocator or remap its upload.
+            if (inFlight || !dst || key.lod >= compute::svo::SVO_MAX_LODS) return false;
             const Page p{key.x,key.y,key.z,key.lod,0,0};
             uint64_t version;
             if (!source.stage(p,version,halo,true,terrain)) return false;
@@ -96,6 +103,7 @@ namespace {
             check(list->Close(),"Close");
             ID3D12CommandList* lists[]{list.Get()};
             vgtrace::mark("Sampler submit",signal+1);
+            inFlight = true;
             queue->ExecuteCommandLists(1,lists);
             check(queue->Signal(fence.Get(),++signal),"Signal");
             {
@@ -105,6 +113,7 @@ namespace {
                 check(fence->SetEventOnCompletion(signal,nullptr),"SetEventOnCompletion");
             }
             if (fence->GetCompletedValue() != signal) throw std::runtime_error("DX12 sampler fence failed");
+            inFlight = false;
             timestamps.retire("GPU Sampler","Density sample + copy",signal);
             void* mapped;
             check(readback->Map(0,nullptr,&mapped),"Map");

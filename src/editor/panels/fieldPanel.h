@@ -2,6 +2,7 @@
 #ifdef VOXEL_DX12_ONLY
 #include "core/fields.h"
 #include "editor/brushController.h"
+#include "editor/paintTools.h"
 #include "editor/terrainPanel.h"
 #include "editor/inspectionPick.h"
 #include <future>
@@ -21,8 +22,6 @@ public:
     std::string workspaceState() const;
     void restoreWorkspace(const std::string&);
     void toggleSection(const EditorCamera&);
-    void activate(ViewportPanel&,core::fields::Op);
-    core::fields::Op operation() const { return brush.op; }
     void drawDetails(EditorScene&,ViewportPanel&,bool blocked);
     void drawBrushes(EditorScene&,ViewportPanel&,const EditorCamera&,bool blocked);
     bool busy() const;
@@ -55,7 +54,12 @@ private:
     void gestures(EditorScene&, EditorCamera&, ViewportPanel&, EditorShortcuts&, const TerrainPanel::Factory&);
     void select(ViewportPanel&,core::fields::Id);
     void syncSelection(EditorScene&,ViewportPanel&);
+    PaintVisualization visualization;
     core::fields::Id targetLayer=0;
+    PaintTool currentTool=PaintTool::Mask;
+    core::fields::Value colorValue{1.f,.25f,.08f,1.f}, maskValue{1,1,1,1};
+    core::fields::Op maskOperation=core::fields::Op::Replace;
+    core::fields::Op colorOperation=core::fields::Op::Replace;
     unsigned targetChannel=0;
     void history(EditorScene&,bool redo);
     void failed(const char* fallback);

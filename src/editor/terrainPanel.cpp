@@ -1202,24 +1202,22 @@ static bool actionIcon(const char* label, int symbol, bool on, ImU32 accent, con
         pen->AddRect(pt(11,6),pt(26,21),cue,1,0,1.5f);
         for(int x:{6,21}) for(int y:{11,26}) line(x,y,x+5,y-5,ink);
     } else if(symbol==2) {
-        pen->AddQuadFilled(pt(7,18),pt(18,7),pt(24,13),pt(13,24),ink);
-        line(18,7,21,4,cue); line(21,4,27,10,cue); line(27,10,24,13,cue);
-        pen->AddTriangleFilled(pt(6,19),pt(12,25),pt(4,27),cue);
+        // A single highlighted voxel face.
+        pen->AddQuadFilled(pt(5,11),pt(16,5),pt(27,11),pt(16,17),cue);
+        line(5,11,5,21,ink); line(5,21,16,27,ink); line(16,27,27,21,ink);
+        line(16,17,16,27,ink); line(27,11,27,21,ink);
+        line(10,8,21,14,ink); line(11,14,22,8,ink);
     } else if(symbol==3) {
-        pen->AddQuad(pt(5,19),pt(19,5),pt(27,13),pt(13,27),ink,1.8f);
-        line(10,14,18,22,cue); line(8,27,26,27,cue);
-    } else if(symbol==6) {
-        for(int y:{10,16,22})
-            pen->AddBezierCubic(pt(5,y+2),pt(13,y-8),pt(19,y+8),pt(27,y-2),y==16?cue:ink,1.8f);
-    } else if(symbol==7) {
-        pen->AddQuad(pt(5,16),pt(15,6),pt(25,16),pt(15,26),ink,1.8f);
-        line(15,6,9,3,ink);
-        pen->AddTriangleFilled(pt(7,16),pt(23,16),pt(15,24),cue);
-        pen->AddCircleFilled(pt(26,23),2.6f,cue);
+        pen->AddQuadFilled(pt(4,10),pt(16,4),pt(28,10),pt(16,16),cue);
+        for(int y:{15,20}) {
+            line(4,y,16,y+6,ink);
+            line(16,y+6,28,y,ink);
+        }
     } else {
-        pen->AddCircle(pt(16,16),10,ink,24,1.6f);
-        line(10,16,22,16,cue);
-        if(symbol==4) line(16,10,16,22,cue);
+        pen->AddCircle(pt(16,16),11,ink,28,1.8f);
+        pen->AddCircleFilled(pt(16,10),3,IM_COL32(255,123,98,255));
+        pen->AddCircleFilled(pt(10,17),3,cue);
+        pen->AddCircleFilled(pt(19,21),3,IM_COL32(250,201,87,255));
     }
     if(on) pen->AddRectFilled(pt(2,29),pt(30,31),cue);
     if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
@@ -1252,6 +1250,22 @@ void TerrainPanel::toolbar(EditorCamera& camera,ViewportPanel& v,EditorShortcuts
         }
         ImGui::SameLine(0,6);
     };
+    group("Paint");
+    auto paintIcon=[&](PaintTool tool,int symbol,SectionReplay::Widget id,const char* purpose) {
+        const bool active=v.isFieldMode() && w.paintTool==tool;
+        const auto hint=std::string(purpose)+"\n"+keys.labelFor(EditorAction::ActivatePaint)+
+                        " toggles the last paint tool.";
+        if(actionIcon(paintToolName(tool),symbol,active,teal,hint.c_str())) {
+            if(active) v.setFieldMode(false);
+            else v.selectPaintTool(tool);
+        }
+        sectionReplay().widget(id);
+    };
+    paintIcon(PaintTool::Mask,2,SectionReplay::Paint,"Edit a voxel mask directly. Show only that mask on terrain.");
+    ImGui::SameLine();
+    paintIcon(PaintTool::Terrain,3,SectionReplay::LayerBrush,"Paint a geological layer's assigned weight in Lit.");
+    ImGui::SameLine();
+    paintIcon(PaintTool::Colorize,4,SectionReplay::ColorBrush,"Paint or erase color and coverage in Lit.");
     group("Inspect");
     if(actionIcon("Cross Section",0,mode.section,teal,"Cut terrain at camera focus. Drag the cyan arrow to move the plane.")) {
         fields.toggleSection(camera);
@@ -1277,19 +1291,6 @@ void TerrainPanel::toolbar(EditorCamera& camera,ViewportPanel& v,EditorShortcuts
         w.brushes(false,!sculpt);
     }
     ImGui::EndDisabled();
-    group("Paint");
-    constexpr const char* labels[]={"Replace","Erase","Add weight","Subtract weight","Smooth field","Fill"};
-    for(int i=0;i<6;++i) {
-        if(i) ImGui::SameLine();
-        const auto op=core::fields::Op(i);
-        const auto hint=std::string("Paint Brushes    ")+keys.labelFor(EditorAction(int(EditorAction::SelectBrush1)+i))+
-                        " while painting";
-        if(actionIcon(labels[i],i+2,v.isFieldMode() && fields.operation()==op,teal,hint.c_str())) {
-            w.brushes(true,!v.isFieldMode());
-            fields.activate(v,op);
-        }
-        if(!i) sectionReplay().widget(SectionReplay::Paint);
-    }
 }
 #endif
 

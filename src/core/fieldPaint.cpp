@@ -67,7 +67,7 @@ struct Painter::Impl {
             }
             if(d.id) lanes.push_back({d.id,row.channel,row.weight,row.invert,row.locked||d.locked,hit});
         }
-        if(!stack.normalize || !target) lanes.clear();
+        if(b.directMask || !stack.normalize || !target) lanes.clear();
         return lanes.empty() || compatible;
     }
     bool normalize(Key key,const Page& prior,Page& page,Batch& writes,Batch& touched) {

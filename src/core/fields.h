@@ -137,6 +137,9 @@ struct Brush {
     int alphaIndex=0;
     std::shared_ptr<const compute::svo::AlphaMask> alpha;
     core::AlphaMapping mapping;
+    // Direct mask editing still respects locked assignments, but never
+    // redistributes weights to other masks. The default retains layer edits.
+    bool directMask=false;
 };
 // Begin once per gesture. move interpolates at spacing*radius. gap suspends interpolation.
 class Painter {

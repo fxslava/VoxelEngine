@@ -557,7 +557,7 @@ namespace editor {
 #endif
         if (keyboard.consume(EditorAction::Activate)) viewportPanel.setSculptMode(!viewportPanel.sculptEnabled());
 #ifdef VOXEL_DX12_ONLY
-        if (keyboard.consume(EditorAction::ActivatePaint)) viewportPanel.setFieldMode(!viewportPanel.paintEnabled());
+        if (keyboard.consume(EditorAction::ActivatePaint)) viewportPanel.setFieldMode(!viewportPanel.isFieldMode());
 #endif
         if (keyboard.consume(EditorAction::Rename)) sceneHierarchy.renameSelection();
 
@@ -912,23 +912,13 @@ namespace editor {
             ImGui::SameLine();
             tool("Scale",Mode::Transform,kGizmoScale,EditorAction::GizmoScale,SectionReplay::Scale);
             ImGui::SameLine();
-            auto toggle=[&](bool paint,EditorAction key) {
-                const bool on=paint?viewportPanel.paintEnabled():viewportPanel.sculptEnabled();
-                if(on) ImGui::PushStyleColor(ImGuiCol_Button,paint?rgba(24,118,116):rgba(166,76,15));
-                const bool clicked=ImGui::Button(paint?"Paint":"Sculpt",{0,32});
-                if(on) ImGui::PopStyleColor();
-                if(clicked) {
-                    sceneHierarchy.splines.finish();
-                    if(paint) viewportPanel.setFieldMode(!on);
-                    else viewportPanel.setSculptMode(!on);
-                }
-                ImGui::SetItemTooltip("Toggle %s    %s\nWhen both are on, the last activated brush receives strokes.",
-                                      paint?"paint":"sculpt",keyboard.labelFor(key));
-            };
-            toggle(false,EditorAction::Activate);
+            const bool sculpt=viewportPanel.sculptEnabled();
+            if(sculpt) ImGui::PushStyleColor(ImGuiCol_Button,rgba(166,76,15));
+            if(ImGui::Button("Sculpt",{0,32})) viewportPanel.setSculptMode(!sculpt);
+            if(sculpt) ImGui::PopStyleColor();
+            ImGui::SetItemTooltip("Toggle sculpt    %s\nThe last activated brush receives strokes.",
+                                  keyboard.labelFor(EditorAction::Activate));
             sectionReplay().widget(SectionReplay::Brushes);
-            ImGui::SameLine();
-            toggle(true,EditorAction::ActivatePaint);
             ImGui::SameLine();
             tool("Placer",Mode::Placer,0,EditorAction::Placer,SectionReplay::Placer);
             bool wasBrushing=viewportPanel.isSculptMode();

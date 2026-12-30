@@ -36,6 +36,9 @@ class SurfaceDensity {
     std::weak_ptr<Provider> provider;
     Microsoft::WRL::ComPtr<ID3D12Resource> pool;
     std::map<Key,Entry> live;
+    // A pending edit has no readable page slot. Cache consumers may keep
+    // unaffected roots but must not project another candidate until ready.
+    std::map<Key,SurfacePage> pending;
     std::vector<unsigned> freeSlots;
     std::vector<Candidate> wanted;
     std::vector<dxcompute::Page> jobs;
@@ -114,17 +117,28 @@ class SurfaceDensity {
         // contributing owner is ready, no consumer can see the old surface.
         std::map<Key,Entry> keep;
         std::vector<bool> used(capacity);
+        std::map<Key,SurfacePage> waiting;
         if(!reset) for(const auto& candidate:wanted) {
             auto k=candidate.key;
             auto it=live.find(k);
-            if(it==live.end()) continue;
+            if(it==live.end()) {
+                auto old=pending.find(k);
+                if(old!=pending.end() && (localChange || (!edited && dirty.isEmpty())))
+                    waiting.emplace(k,old->second);
+                continue;
+            }
+            auto withdraw=[&] {
+                if(!localChange) return;
+                if(++publication==0) ++publication;
+                waiting.emplace(k,SurfacePage{k[0],k[1],k[2],~0u,publication});
+            };
             auto entry=it->second;
             if(edited) {
                 const auto input=source.revision(request(k));
                 if(input!=entry.input) {
                     // The owner stamp also changes for untouched neighbors.
                     // Advance their dependency only while this snapshot is current.
-                    if(touches(k)) continue;
+                    if(touches(k)) { withdraw(); continue; }
                     const auto owner=provider.lock();
                     if(!owner || owner->contentGeneration()!=generation) continue;
                     entry.input=input;
@@ -134,12 +148,13 @@ class SurfaceDensity {
                 const auto query=csgCoarseQueryBounds(source.config(),k[0],k[1],k[2],0);
                 if(boundsOverlap(query,dirty) && (regions.empty() ||
                    std::any_of(regions.begin(),regions.end(),
-                               [&](const auto& region){ return boundsOverlap(query,region); }))) continue;
+                               [&](const auto& region){ return boundsOverlap(query,region); }))) { withdraw(); continue; }
             }
             keep.emplace(k,entry);
             used[entry.page.slot]=true;
         }
         removed=unsigned(live.size()-keep.size());
+        pending.swap(waiting);
         live.swap(keep);
         freeSlots.clear();
         for(unsigned i=capacity;i>0;--i) if(!used[i-1]) freeSlots.push_back(i-1);
@@ -170,6 +185,11 @@ public:
         return true;
     }
 
+    void coldRebuild() {
+        pending.clear();
+        live.clear();
+        lastRange=-1;
+    }
     void prepare(const RenderContext& ctx,DirectX::XMFLOAT3 eye,float range) {
         localChange.reset();
         jobs.clear();
@@ -214,6 +234,15 @@ public:
         legacyGeneration=legacy;
         reset|=current<generation;
         const bool edited=current!=generation;
+        if(!edited && !reset && !dirty.isEmpty() && regions.size()==1) {
+            // Local CSG dirty bounds include the shape's support. Include
+            // the two-sample density band as well as the cube normal halo.
+            const auto& r=regions.front();
+            const double pad=pagePitch/16.;
+            localChange=compute::svo::TerrainBounds{
+                {r.min.x-pad,r.min.y-pad,r.min.z-pad},
+                {r.max.x+pad,r.max.y+pad,r.max.z+pad}};
+        }
         generation=current;
         const float dx=eye.x-lastEye.x,dy=eye.y-lastEye.y,dz=eye.z-lastEye.z;
         if(reset || edited || !dirty.isEmpty() || range!=lastRange ||
@@ -250,14 +279,23 @@ public:
             const auto k=candidate.key;
             auto it=live.find(k);
             if(it==live.end()) {
-                if(jobs.size()>=budget || deferred>=budget) continue;
+                auto waiting=pending.find(k);
+                auto delay=[&] {
+                    if(waiting!=pending.end()) pages.push_back(waiting->second);
+                    ++deferred;
+                };
+                if(jobs.size()>=budget || deferred>=budget) { delay(); continue; }
                 auto page=request(k,freeSlots.back());
                 uint64_t input=0;
-                if(!source.stage(page,input)) { ++deferred; continue; }
+                if(!source.stage(page,input)) { delay(); continue; }
                 freeSlots.pop_back();
                 jobs.push_back(page);
                 if(++publication==0) ++publication;
                 Entry entry{{page.x,page.y,page.z,page.slot,publication},input};
+                if(waiting!=pending.end()) {
+                    entry.page.revision=waiting->second.revision;
+                    pending.erase(waiting);
+                }
                 it=live.emplace(k,entry).first;
             }
             pages.push_back(it->second.page);
@@ -267,9 +305,11 @@ public:
         // Leave the generation watermark behind so discovery also runs next tick.
         if(edits && edits->contentGeneration()!=generation) {
             localChange.reset();
+            pending.clear();
             auto stale=[&](const SurfacePage& p) {
                 const Key k{p.x,p.y,p.z};
                 auto it=live.find(k);
+                if(it==live.end()) return true;
                 if(it->second.input==source.revision(request(k))) return false;
                 freeSlots.push_back(p.slot);
                 live.erase(it);

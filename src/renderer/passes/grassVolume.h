@@ -193,7 +193,7 @@ public:
         if(!(flags&1)) return;
         for(auto& [k,p]:pages_) if(p.empty && overlaps(k,n_)) {
             // Reopen only the cells touched by the halo. A replacement
-            // publication below still clears its own complete page.
+            // publication without exact bounds clears the complete page.
             U mask=0;
             for(int x=0;x<n_;++x) {
                 const float cx=float(k[0]*n_+x);
@@ -323,7 +323,7 @@ public:
             U previous=0;
             if(r.slot==missing || (cache_[r.slot].dirty&1)) {
                 // Never expose old geometry when a grant was deferred.
-                if(stats_.generated>=budget) { ++stats_.deferred; continue; }
+                if(r.pageSlot==missing || stats_.generated>=budget) { ++stats_.deferred; continue; }
                 if(r.slot==missing) {
                     r.slot=free_.back();
                     free_.pop_back();

@@ -159,6 +159,7 @@ class GrassPass {
     bool profileLayers=core::graphicsOption("ISOLITH_GRASS_PROFILE",0,0,1)!=0;
     bool fusedHiZ=core::graphicsOption("ISOLITH_GRASS_FUSED_HIZ",1,0,1)!=0;
     grass::SurfaceDensity surface;
+    const U coldFrame=core::graphicsOption("ISOLITH_GRASS_COLD_FRAME",0,0,1000000);
     const U brushBudget=core::graphicsOption("ISOLITH_GRASS_BRUSH_CUBES",32,1,4096);
     const U cubeBudget=core::graphicsOption("ISOLITH_GRASS_CUBES_PER_FRAME",256,1,4096);
     grass::GrassZones zones;
@@ -238,7 +239,9 @@ class GrassPass {
         Ptr<ID3DBlob> blob,error;
         auto path=core::getAssetFullPath(L"shaders/grass.hlsl");
         const D3D_SHADER_MACRO traceDefines[]={{"GRASS_TRACE_WRITES","1"},{nullptr,nullptr}};
-        auto* defines=std::getenv("ISOLITH_GRASS_TRACE") ? traceDefines : nullptr;
+        const D3D_SHADER_MACRO auditDefines[]={{"GRASS_TRACE_WRITES","1"},{"GRASS_AUDIT","1"},{nullptr,nullptr}};
+        auto* defines=std::getenv("ISOLITH_GRASS_AUDIT") ? auditDefines :
+                      std::getenv("ISOLITH_GRASS_TRACE") ? traceDefines : nullptr;
         auto hr=D3DCompileFromFile(path.c_str(),defines,D3D_COMPILE_STANDARD_FILE_INCLUDE,
                                    entry,profile,D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&blob,&error);
         if(FAILED(hr) && error) throw std::runtime_error(static_cast<char*>(error->GetBufferPointer()));
@@ -459,6 +462,10 @@ class GrassPass {
         double discoverUs=0;
         if(colors.voxel) {
             const auto begin=Clock::now();
+            if(coldFrame && p.frame==coldFrame && trace.is_open()) {
+                zones.reset();
+                surface.coldRebuild();
+            }
             { vgtrace::Scope prepare("Grass page preparation"); surface.prepare(ctx,p.eye,p.rangeM); }
             colors.pagePitch=surface.pagePitch;
             colors.volumeMin=surface.worldMin;
@@ -519,7 +526,7 @@ class GrassPass {
             f.cubeEvictions=stats.evicted;
             f.empty=stats.empty;
             f.pressure=stats.pressure;
-            f.deferred=stats.deferred;
+            f.deferred=stats.deferred+surface.deferred;
         } else f.pageCount=f.composed=f.tested=f.retired=f.cubeEvictions=f.empty=f.pressure=f.deferred=0;
         f.densityPages=fields.densityPages;
         f.colorPages=fields.colorPages;

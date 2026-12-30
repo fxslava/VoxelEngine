@@ -16,6 +16,7 @@
 #include "dxcompute/terrainSampler.h"
 #include "editor/input/sectionReplay.h"
 #include "editor/input/resizeReplay.h"
+#include "editor/input/parameterReplay.h"
 #include "rhi/dxHelper.h"
 #endif
 
@@ -803,6 +804,7 @@ namespace editor {
 
     bool EditorApp::applyHeadlessCamera(uint64_t frameIndex) {
 #ifdef VOXEL_DX12_ONLY
+        if (runOptions.headless && ParameterReplay::holdCamera(frameIndex)) return true;
         if (!runOptions.headless && std::getenv("ISOLITH_PRESENT_FLIGHT")) {
             static route::QualificationFlight flight(std::getenv("ISOLITH_GEO_FLIGHT"));
             runOptions.exitAfterFrame=391;
@@ -1874,6 +1876,9 @@ namespace editor {
 
     void EditorApp::run() {
         uint64_t frameCount = 0;
+#ifdef VOXEL_DX12_ONLY
+        ParameterReplay parameters;
+#endif
         SplineReplay splineReplay;
         SplineGizmoReplay gizmoReplay;
 
@@ -2062,6 +2067,10 @@ namespace editor {
 #ifdef VOXEL_DX12_ONLY
                 if (sectionReplay().enabled()) sectionReplay().input(frameCount,renderer,editorUI.viewportControls());
                 if (exerciseResize) resizeReplay.input(renderer,editorUI.viewportControls(),frameCount);
+                if(ParameterReplay::mode()) {
+                    inputUs=clockUs();
+                    parameters.input(frameCount,scene,undoHistory,camera,editorUI.viewportControls(),renderer);
+                }
 #endif
                 PROFILE_CPU_LANE(core::ProfileLane::Render, "Renderer::beginFrame");
                 renderer.beginFrame();
@@ -2151,6 +2160,7 @@ namespace editor {
 #endif
                 processEditorActions();
 #ifdef VOXEL_DX12_ONLY
+                parameters.check(frameCount,scene,undoHistory,editorUI.viewportControls());
                 if(sectionReplay().enabled() && std::getenv("ISOLITH_PLACER_INPUT") &&
                    (frameCount==132 || frameCount==139 || frameCount==146))
                     LOG_INFO("[Placer] frame={} history={} selection={}",frameCount,undoHistory.depth(),scene.hasSelection());
@@ -2418,7 +2428,7 @@ namespace editor {
                  terrainScript.consumeCapture() ||
                  (std::getenv("ISOLITH_GEO_EDIT_CAPTURES") && (frame==140 || frame==146 || frame==247 || frame==253 || frame==327 || frame==333)) ||
 #ifdef VOXEL_DX12_ONLY
-                 sectionReplay().vegetationShot(frame) ||
+                 ParameterReplay::capture(frame) || sectionReplay().vegetationShot(frame) ||
                  (sectionReplay().enabled() && std::getenv("ISOLITH_MATERIAL_DEMO") &&
                   (frame==111 || frame==170 || frame==183 || frame==201 || frame==232 || frame==278 || frame==330 || frame==355 || frame==405)) ||
                  (sectionReplay().enabled() && (frame == 24 || frame == 60 || frame == 67 || frame == 94 || frame == 109 || frame == 116)) ||
@@ -2441,6 +2451,8 @@ namespace editor {
 
 #ifdef VOXEL_DX12_ONLY
             sectionReplay().finishVegetationFrame();
+            if(ParameterReplay::exercising(frameCount) && editorUI.viewportControls().parameters.dragging())
+                LOG_INFO("[ParameterReplay] frame={} input_to_render_return_us={}",frameCount,clockUs()-inputUs);
             // Test only this application's D3D device. No adapter reset or TDR.
             if (runOptions.exerciseDeviceRemoval && frameCount==64) {
                 Microsoft::WRL::ComPtr<ID3D12Device5> testDevice;

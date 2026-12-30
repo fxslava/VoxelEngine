@@ -64,5 +64,27 @@ def emit():
         out.append('};')
     return '\n'.join(out)+'\n'
 
+def emit_cpp():
+    def scalar(x):
+        text=f'{x:.10g}'
+        return text+'f' if '.' in text else text+'.f'
+
+    lines=['// Generated from tools/w12_palette.py for preset creation and v1 migration.',
+           '#pragma once', '#include <array>', 'namespace isolith::materials::stock {',
+           'inline constexpr std::array<float,3> colors[] = {']
+    for rgb in colors:
+        lines.append('    {'+', '.join(map(scalar,rgb))+'},')
+    lines += ['};','struct Entry { unsigned index; float probability; };',
+              'inline constexpr Entry modes[6][4][8] = {']
+    for material in modes:
+        lines.append('    {')
+        for component in material:
+            entries=['{'+str(i)+','+scalar(p)+'}' for i,p in normalize(component)]
+            lines.append('        {'+', '.join(entries)+'},')
+        lines.append('    },')
+    return '\n'.join(lines+['};','}', ''])
+
 if __name__=='__main__':
-    (Path(__file__).resolve().parents[1]/'src/shaders/geoModes.hlsli').write_text(emit())
+    root=Path(__file__).resolve().parents[1]/'src'
+    (root/'shaders/geoModes.hlsli').write_text(emit())
+    (root/'material/stockMinerals.h').write_text(emit_cpp())

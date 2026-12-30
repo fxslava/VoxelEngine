@@ -31,10 +31,12 @@ void Bake(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     float3 p=grid.xyz+float3(coord)*pitch;
 #ifdef GEO_AUTHORED
     float4 w=geoBlend(p);
+    uint count=geoOctaves;
 #else
     float4 w=geoFieldWeights(p);
+    uint count=Fields.Load(8);
 #endif
-    GeoSample s=geoGenerate(p*geoBump.w,w,meta.y,Fields.Load(8),asfloat(Fields.Load4(16)));
+    GeoSample s=geoGenerate(p*geoBump.w,w,meta.y,count,asfloat(Fields.Load4(16)));
     uint address=64*meta.x+lane;
     uint color=geoPack(float4(pow(saturate(s.albedo),1./2.2),0))|(s.paletteID<<24);
     RWRawBuffers[materialId].Store4(address*16,uint4(color,0xff808080,geoPack(w),s.cellID));

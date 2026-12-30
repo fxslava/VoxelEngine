@@ -1,4 +1,5 @@
 #include "material/proceduralAssetIO.h"
+#include "material/compiledMinerals.h"
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -27,8 +28,45 @@ int main(int argc,char** argv) {
     granite.params.fractures=1.5f;
     granite.params.stratification=.625f;
     granite.params.sediment=.25f;
-    granite.palette[3]=3;
-    granite.probability[1]=.375f;
+    auto legacy=m::io::encode(granite);
+    legacy["version"]=1;
+    legacy["palette"]={5,5,5,3};
+    legacy["probability"]={1.f,.375f,0.f,1.f};
+    legacy.erase("octaves");
+    auto imported=m::io::decode(legacy);
+    check(imported.palette[3]==m::preset(3).palette[3]);
+    const auto sample=m::previewPalette(imported);
+    check(sample.count[2]==6 && sample.colors[32][0]==granite.palette[2][1].rgb[0]);
+    check(std::abs(sample.colors[16][3]-.18f*.375f/(1-.18f*.625f))<.000001f);
+    legacy["probability"][0]=3;
+    reject([&]{m::io::decode(legacy);});
+    granite.octaves=12;
+    granite.palette[3]=imported.palette[3];
+    granite.palette[1][0].probability=.375f;
+    granite.palette[0][0].rgb={.234f,.124f,.078f};
+    const auto saved=m::io::encode(granite);
+    check(saved.size()==8 && saved.at("version")==2 && !saved.contains("layers") &&
+          !saved.contains("field") && !saved.contains("probability"));
+    m::CompiledMinerals runtime;
+    auto spans=runtime.add(imported);
+    const auto count=runtime.cdf.size();
+    check(runtime.add(imported)==spans && runtime.cdf.size()==count);
+    check((spans[2]&255)==6 && runtime.colors.size()==13);
+    const auto more=runtime.add(granite);
+    check(runtime.colors.size()==14);
+    check(runtime.cdf.at(spans[0]>>8).color!=runtime.cdf.at(more[0]>>8).color);
+    check(runtime.cdf.at(spans[1]>>8).color==runtime.cdf.at(more[1]>>8).color);
+    check(runtime.cdf.at((more[3]>>8)+(more[3]&255)-1).cumulative==1);
+    auto invalidPalette=granite;
+    for(auto& color:invalidPalette.palette[1]) color.probability=0;
+    check(!m::valid(invalidPalette));
+    invalidPalette.palette[1].resize(m::maxMinerals+1);
+    check(!m::valid(invalidPalette));
+    auto legacyStack=m::io::encode(stack);
+    legacyStack["version"]=1;
+    legacyStack.erase("distributions");
+    check(m::io::readStack(legacyStack,{})==stack);
+    stack.distributions.push_back({m::newId(),"Forest",0,103,0,.4f,true,false,"technical://cube"});
     stack.assets.push_back(granite);
     stack.layers[0].asset=stack.layers[1].asset=granite.id;
     stack.layers.push_back({m::newId(),"Reuse",granite.id,101,2,.75f,true,true});
@@ -65,7 +103,7 @@ int main(int argc,char** argv) {
     check(!m::valid(invalid));
     embedded["layers"][0]["asset"]="ffffffffffffffff";
     reject([&]{m::io::readStack(embedded,scene);});
-    embedded["version"]=2;
+    embedded["version"]=3;
     reject([&]{m::io::readStack(embedded,scene);});
     m::replaceDocument(m::migrate());
     check(m::document()==document+1 && m::current().layers.empty());

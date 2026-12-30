@@ -6,15 +6,28 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <chrono>
+#include <future>
 
 namespace editor::flora {
 namespace {
+namespace optics {
+struct float4 { float x,y,z,w; };
+float saturate(float x) { return std::clamp(x,0.f,1.f); }
+// Evaluate the actual runtime model in the inspector.
+#include "shaders/vistaOptics.hlsli"
+}
 struct State {
-    Document d;
+    Document d, original;
+    std::unique_ptr<Document> previous;
+    bool redo=false, applyWhenReady=false;
+    std::future<Document> pending;
+    std::shared_ptr<std::atomic<bool>> cancel;
     bool visible=false, dirty=true, baked=false;
     int level=0,mode=3,views=8,view=0,channel=0;
     float yaw=0, ground[3]={.38f,.32f,.25f};
     int topChannel=2,mip=0;
+    float lightElevation=.45f,lightAzimuth=0,eyeElevation=.28f,eyeAzimuth=3.14f;
     bool patchDirty=true;
     Model patchView;
     Model preview;
@@ -33,13 +46,72 @@ struct State {
 } panel;
 
 void show(Document d) {
+    if(panel.cancel) panel.cancel->store(true);
     panel={};
     panel.visible=true;
-    if(d.asset.mode) {
-        panel.mode=int(d.asset.mode);
-        panel.views=int(d.asset.views);
-    }
+    panel.mode=int(d.asset.mode);
+    if(d.asset.mode==3) panel.views=int(d.asset.views);
+    panel.original=d;
     panel.d=std::move(d);
+}
+// Keep all D3D11 use on the editor thread. The expensive visibility and
+// palette passes own an isolated draft, and only a successful Apply can
+// replace a library snapshot. Cancellation also wins after the final row.
+void updateAtlas(Document& d) {
+    auto& a=d.asset;
+    int views=panel.mode==3 ? panel.views : 1;
+    if(!panel.mode) { a.mode=0; a.views=1; a.billboard={}; return; }
+    if(int(a.mode)==panel.mode && int(a.views)==views && int(a.billboard.height)==d.resolution) return;
+    a.billboard=rasterize(transform(d).lod[0],d.resolution,views,0,a.cutoff,panel.mode==2);
+    a.mode=panel.mode;
+    a.views=views;
+}
+void beginBake(bool apply) {
+    auto next=panel.d;
+    updateAtlas(next);
+    prepareFootprint(next);
+    panel.applyWhenReady=apply;
+    panel.cancel=std::make_shared<std::atomic<bool>>(false);
+    panel.pending=std::async(std::launch::async,[doc=std::move(next),stop=panel.cancel]() mutable {
+        finishFootprint(doc,stop.get());
+        return std::move(doc);
+    });
+    panel.message.clear();
+}
+void advanceBake() {
+    ImGui::TextUnformatted("Filtering visibility, roughness and palette...");
+    if(ImGui::Button("Cancel bake")) panel.cancel->store(true);
+    if(panel.pending.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
+    auto next=panel.pending.get();
+    if(panel.cancel->load()) { panel.message="Vista bake cancelled."; return; }
+    if(panel.applyWhenReady) {
+        auto it=library().find(next.asset.uri);
+        auto old=it==library().end() ? nullptr : std::make_unique<Document>(it->second);
+        publish(next);
+        panel.original=next;
+        panel.previous=std::move(old);
+        panel.redo=false;
+        panel.message="Applied to the distribution library.";
+    } else panel.message="Bake ready in this draft. Apply to publish.";
+    panel.d=std::move(next);
+    panel.mip=0;
+    panel.patchDirty=panel.dirty=true;
+}
+void history(bool undo) {
+    auto old=std::move(panel.previous);
+    bool redo=panel.redo;
+    if(undo) {
+        try { publish(*old); }
+        catch(...) { panel.previous=std::move(old); throw; }
+        auto prior=std::make_unique<Document>(std::move(panel.original));
+        show(library().at(old->asset.uri));
+        panel.previous=std::move(prior);
+        panel.redo=!redo;
+    } else {
+        show(std::move(panel.original));
+        panel.previous=std::move(old);
+        panel.redo=redo;
+    }
 }
 fs::path choose() {
     return fs::u8path(openFileDialog(ImGui::GetMainViewport()->PlatformHandleRaw,"Assign static mesh",
@@ -47,7 +119,7 @@ fs::path choose() {
 }
 // Display a bounded thumbnail of the GPU targets. ImGui owns the frame's
 // vertices, so closing the inspector cannot invalidate a queued texture.
-void preview(const Model& m,int view,int channel,int n=104) {
+void preview(const Model& m,int view,int channel,int n=88) {
     const auto p=ImGui::GetCursorScreenPos();
     float side=std::clamp(ImGui::GetContentRegionAvail().x,100.f,320.f);
     auto* list=ImGui::GetWindowDrawList();
@@ -76,6 +148,25 @@ void preview(const Model& m,int view,int channel,int n=104) {
     ImGui::Dummy({side,side});
 }
 
+// Small deterministic palette study. Smoothly interpolate weighted samples
+// on a local lattice. Scene masks and neighboring species only exist in-world.
+std::array<float,3> samplePalette(const Footprint& f,float x,float y) {
+    if(f.palette.empty()) return f.stats.meanAlbedo;
+    float u=x-std::floor(x),v=y-std::floor(y);
+    u=u*u*(3-2*u); v=v*v*(3-2*v);
+    std::array<float,3> rgb{};
+    for(unsigned i=0;i<4;i++) {
+        unsigned word=(unsigned(x)+(i&1))*0x9e3779b9u^(unsigned(y)+(i>>1))*0x85ebca6bu^panel.d.recipe.seed;
+        word^=word>>16; word*=0x7feb352du; word^=word>>15;
+        word*=0x846ca68bu; word^=word>>16;
+        float q=float(word>>8)/16777216.f;
+        auto chosen=&f.palette.back();
+        for(auto& c:f.palette) if((q-=c[3])<0) { chosen=&c; break; }
+        float weight=(i&1?u:1-u)*(i&2?v:1-v);
+        for(int k=0;k<3;k++) rgb[k]+=weight*(*chosen)[k];
+    }
+    return rgb;
+}
 void displayTop(const Footprint& f) {
     auto& mip=f.mips.at(panel.mip);
     float side=std::clamp(ImGui::GetContentRegionAvail().x,100.f,320.f);
@@ -86,25 +177,52 @@ void displayTop(const Footprint& f) {
     const uint32_t n=std::min(mip.width,64u);
     auto p=ImGui::GetCursorScreenPos();
     auto* list=ImGui::GetWindowDrawList();
+    int mode=panel.topChannel;
+    float muI=std::sin(panel.lightElevation),muO=std::sin(panel.eyeElevation);
+    float phase=muI*muO+std::cos(panel.lightElevation)*std::cos(panel.eyeElevation)*
+                std::cos(panel.lightAzimuth-panel.eyeAzimuth);
+    auto& c=f.response;
+    float directional=optics::vistaResponse({c[0],c[1],c[2],c[3]},muI,muO,phase);
     for(uint32_t y=0;y<n;y++) for(uint32_t x=0;x<n;x++) {
-        // Area average, so blades remain visible in the reduced thumbnail.
         const uint32_t step=mip.width/n;
-        float color[3]{},alpha=0;
+        float color[3]{},alpha=0,ground=0,leaf=0,rough=0,variance=0,depth=0;
         for(uint32_t j=0;j<step;j++) for(uint32_t i=0;i<step;i++) {
             auto k=(y*step+j)*mip.width+x*step+i;
             auto texel=mip.albedo[k];
             float a=float(texel>>24)/255.f;
             alpha+=a;
-            if(panel.topChannel==4) texel=mip.normalTint[k];
+            if(mode==4) texel=mip.normalTint[k];
+            uint32_t channels=mip.vista.empty()?0x0094ffffu:mip.vista[k];
+            ground+=float(channels&255)/255;
+            leaf+=a*float((channels>>8)&255)/255;
+            rough+=a*float((channels>>16)&255)/255;
+            variance+=a*float(channels>>24)/255;
+            depth+=a*mip.depth[k];
             for(int l=0;l<3;l++) color[l]+=a*float((texel>>(8*l))&255)/255.f;
         }
+        if(mode==11) {
+            auto pigment=samplePalette(f,20.f*x/n,20.f*y/n);
+            for(int l=0;l<3;l++) color[l]=pigment[l]*alpha;
+        }
+        float mass=std::max(alpha,1.e-8f);
+        float soil=ground/(step*step);
         auto channel=[&](int l) {
-            float v=alpha>0 ? color[l]/alpha : 0;
+            float v=color[l]/mass;
             float a=alpha/(step*step);
-            if(panel.topChannel==3) v=a;
-            else if(panel.topChannel!=4) {
-                if(panel.topChannel==5) v=v*a+(1-a)*std::pow(panel.ground[l],2.2f);
-                v=std::pow(v,1/2.2f);
+            if(mode==3) v=a;
+            else if(mode==6) v=soil;
+            else if(mode==7) v=leaf/mass;
+            else if(mode==8) v=rough/mass;
+            else if(mode==9) v=variance/mass;
+            else if(mode==10) v=depth/mass;
+            else if(mode!=4) {
+                if(mode==5 || mode==11 || mode==12) {
+                    float direct=mode==12?directional:0;
+                    float ambient=mode==12?.22f:1.f;
+                    float groundLight=(mode==12?muI:0)+ambient*soil;
+                    v=v*a*(direct+ambient*leaf/mass)+(1-a)*std::pow(panel.ground[l],2.2f)*groundLight;
+                }
+                v=std::pow(std::max(0.f,v),1/2.2f);
             }
             return int(255*std::clamp(v,0.f,1.f)+.5f);
         };
@@ -138,15 +256,40 @@ void footprintControls(Document& d) {
     }
     stale|=ImGui::SliderFloat("Edge padding",&r.padding,0,1,"%.3f",ImGuiSliderFlags_AlwaysClamp);
     if(stale) { f={}; panel.patchDirty=true; panel.message.clear(); }
-    if(ImGui::Button("Bake top-down")) {
-        bakeFootprint(d);
-        panel.mip=0;
-        if(panel.topChannel<2) panel.topChannel=2;
-        panel.message="Top-down capture ready. Save to publish.";
+    ImGui::SeparatorText("Visibility and material");
+    auto& v=d.vistaRecipe;
+    ImGui::SliderFloat("AO reach (m)",&v.reach,.01f,8,"%.3f",ImGuiSliderFlags_AlwaysClamp|ImGuiSliderFlags_Logarithmic);
+    ImGui::SliderFloat("Leaf roughness",&v.roughness,.04f,1,"%.2f",ImGuiSliderFlags_AlwaysClamp);
+    int colors=v.colors==4?0:v.colors==8?1:2;
+    if(ImGui::Combo("Palette capacity",&colors,"4\0""8\0""16\0")) v.colors=4<<colors;
+    ImGui::TextDisabled("LOD 0 normals at 4 x 4 samples per texel");
+    if(f.mips.empty() || !d.hasVista || d.bakedVista.reach!=v.reach ||
+       d.bakedVista.roughness!=v.roughness || d.bakedVista.colors!=v.colors)
+        ImGui::TextWrapped("Pending changes. Rebake for a new preview or Apply to bake and publish.");
+    if(ImGui::Button("Rebake")) { beginBake(false); return; }
+    if(!f.palette.empty()) {
+        for(int i=0;i<int(f.palette.size());i++) {
+            auto& c=f.palette[i];
+            ImGui::PushID(i);
+            if(i%8) ImGui::SameLine();
+            ImGui::ColorButton("##VistaColor",{std::pow(c[0],1/2.2f),std::pow(c[1],1/2.2f),std::pow(c[2],1/2.2f),1},
+                               ImGuiColorEditFlags_NoTooltip,{26,20});
+            ImGui::SetItemTooltip("%.2f%%   Linear RGB %.3f  %.3f  %.3f",100*c[3],c[0],c[1],c[2]);
+            ImGui::PopID();
+        }
     }
-    if(f.mips.empty()) ImGui::TextDisabled("Missing or stale. Save will capture from LOD 0.");
+    if(d.hasVista && !f.mips.empty() && ImGui::TreeNode("Directional profile")) {
+        ImGui::SliderFloat("Diffuse",&f.response[0],0,8,"%.3f",ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SliderFloat("Wrap",&f.response[1],0,8,"%.3f",ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SliderFloat("Forward",&f.response[2],0,8,"%.3f",ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SliderFloat("Front-lit gain",&f.response[3],0,8,"%.3f",ImGuiSliderFlags_AlwaysClamp);
+        if(ImGui::Button("Reset profile")) f.response=Footprint{}.response;
+        ImGui::TreePop();
+    }
     if(ImGui::Combo("Top preview",&panel.topChannel,
-                 "Original LOD 0\0Generated patch\0Albedo\0Alpha coverage\0Normals\0Over terrain\0")) panel.patchDirty=true;
+                 "Original LOD 0\0Generated patch\0Albedo\0Alpha coverage\0Normals\0Over terrain\0"
+                 "Ground AO (visibility)\0Vegetation AO (visibility)\0Roughness\0Normal variance\0"
+                 "Relative depth\0Statistical palette\0Reflectance\0")) panel.patchDirty=true;
     if(panel.topChannel<2) {
         if(ImGui::SliderAngle("Patch orbit",&panel.yaw,0,360)) panel.dirty=panel.patchDirty=true;
         if(panel.patchDirty) {
@@ -158,7 +301,18 @@ void footprintControls(Document& d) {
     } else if(!f.mips.empty()) {
         panel.mip=std::clamp(panel.mip,0,int(f.mips.size())-1);
         ImGui::SliderInt("Footprint mip",&panel.mip,0,int(f.mips.size())-1,"%d",ImGuiSliderFlags_AlwaysClamp);
-        if(panel.topChannel==5) ImGui::ColorEdit3("Terrain preview",panel.ground);
+        if(panel.topChannel>=6 && !d.hasVista) {
+            ImGui::TextDisabled("Rebake this legacy asset to inspect Vista products.");
+            return;
+        }
+        if(panel.topChannel==5 || panel.topChannel>=11) ImGui::ColorEdit3("Terrain preview",panel.ground);
+        if(panel.topChannel==12) {
+            ImGui::SliderAngle("Light elevation",&panel.lightElevation,0,90);
+            ImGui::SliderAngle("Light azimuth",&panel.lightAzimuth,0,360);
+            ImGui::SliderAngle("Eye elevation",&panel.eyeElevation,0,90);
+            ImGui::SliderAngle("Eye azimuth",&panel.eyeAzimuth,0,360);
+            ImGui::TextDisabled("Unit white key and 22%% ambient, fixed top projection");
+        }
         const auto& mip=f.mips[panel.mip];
         ImGui::Text("%.3f x %.3f m   %u px   %.2f%% coverage",f.width,f.depth,mip.width,100*footprint::coverage(mip));
         const auto& mean=f.stats.meanAlbedo;
@@ -170,13 +324,9 @@ void footprintControls(Document& d) {
     }
 }
 
-void draw(const AssetBrowser& browser) {
+void geometryControls(const AssetBrowser& browser) {
     auto& d=panel.d;
     auto& a=d.asset;
-    char name[257]{};
-    std::snprintf(name,sizeof(name),"%s",a.name.c_str());
-    if(ImGui::InputText("Name",name,sizeof(name))) a.name=name;
-    ImGui::TextDisabled("%s",a.uri.c_str());
     if(ImGui::Combo("Preview LOD",&panel.level,"Near\0Middle\0Far\0")) panel.change();
     if(a.mode) {
         ImGui::Checkbox("Show baked atlas",&panel.baked);
@@ -248,8 +398,12 @@ void draw(const AssetBrowser& browser) {
         stale|=ImGui::DragFloat3("Rotation (deg)",&d.rotation.x,.5f,-360,360);
         stale|=ImGui::DragFloat("Pre-scale",&d.scale,.005f,.001f,1000);
         stale|=ImGui::SliderFloat("Tint weights",&d.tint,0,1);
-        stale|=ImGui::SliderFloat("Alpha cutoff",&a.cutoff,.01f,1);
         if(stale) panel.invalidateBake();
+        if(ImGui::SliderFloat("Alpha cutoff",&a.cutoff,.01f,1)) {
+            a.billboard={};
+            a.mode=0;
+            panel.change();
+        }
         ImGui::SliderFloat("Terrain color",&a.inheritance,0,1);
         ImGui::SliderFloat("Align to surface",&a.align,0,1);
         ImGui::DragFloatRange2("Scale",&a.scaleMin,&a.scaleMax,.01f,.01f,100);
@@ -267,31 +421,54 @@ void draw(const AssetBrowser& browser) {
             a.billboard=std::move(baked);
             a.mode=panel.mode; a.views=views;
             panel.baked=true; panel.view=0;
-            panel.message="Baked. Save to publish the atlas.";
+            panel.message="Baked. Apply to publish the atlas.";
         }
         if(a.mode) ImGui::TextDisabled("Current bake   %u x %u   %u view(s)",a.billboard.width,a.billboard.height,a.views);
     } else if(a.mode) { a.mode=0; a.billboard={}; panel.change(); }
-    if(ImGui::CollapsingHeader("Top-down material footprint"))
-        footprintControls(d);
-    ImGui::Separator();
-    if(ImGui::Button("Save Distribution Asset")) {
-        if(a.footprint.mips.empty()) bakeFootprint(d);
-        publish(d);
-        panel.message="Saved to the distribution library.";
+}
+void draw(const AssetBrowser& browser) {
+    auto& d=panel.d;
+    auto& a=d.asset;
+    char name[257]{};
+    std::snprintf(name,sizeof(name),"%s",a.name.c_str());
+    if(ImGui::InputText("Name",name,sizeof(name))) a.name=name;
+    ImGui::TextDisabled("%s",a.uri.c_str());
+    if(ImGui::Button("Apply")) { beginBake(true); return; }
+    ImGui::SetItemTooltip("Bake changed products and save this distribution asset.");
+    ImGui::SameLine();
+    if(ImGui::Button("Revert")) { history(false); return; }
+    if(panel.previous) {
+        ImGui::SameLine();
+        if(ImGui::Button(panel.redo?"Redo Apply":"Undo Apply")) { history(true); return; }
     }
     ImGui::SameLine();
     if(ImGui::Button("Export...")) {
         auto path=saveFileDialog(ImGui::GetMainViewport()->PlatformHandleRaw,"Export reusable asset",
             "Distribution Asset\0*.isodist\0","isodist",a.name+".isodist");
-        if(!path.empty()) { writeAsset(d,fs::u8path(path)); panel.message="Exported."; }
+        if(!path.empty()) { auto copy=d; updateAtlas(copy); writeAsset(copy,fs::u8path(path)); panel.message="Exported."; }
     }
     ImGui::SameLine();
     if(ImGui::Button("Duplicate")) {
         auto copy=d;
         copy.asset.uri="dist://"+core::uuidToString(core::makeUUID());
         copy.asset.name+=" copy";
+        updateAtlas(copy);
         publish(copy);
-        show(std::move(copy));
+        show(library().at(copy.asset.uri));
+        return;
+    }
+    if(ImGui::BeginTabBar("Distribution tools")) {
+        if(ImGui::BeginTabItem("Vista baker")) {
+            try { footprintControls(d); }
+            catch(const std::exception& e) { panel.message=e.what(); }
+            ImGui::EndTabItem();
+        }
+        if(ImGui::BeginTabItem("Geometry and billboards")) {
+            try { geometryControls(browser); }
+            catch(const std::exception& e) { panel.message=e.what(); }
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
     }
 }
 }
@@ -327,10 +504,15 @@ void drawInspector(const AssetBrowser& browser) {
     if(!panel.visible) return;
     ImGui::SetNextWindowSize({470,800},ImGuiCond_FirstUseEver);
     if(ImGui::Begin("Distribution Asset",&panel.visible)) {
-        try { if(!panel.d.asset.uri.empty()) draw(browser); }
+        try {
+            if(!panel.visible && panel.cancel) panel.cancel->store(true);
+            if(panel.pending.valid()) advanceBake();
+            else if(!panel.d.asset.uri.empty()) draw(browser);
+        }
         catch(const std::exception& e) {panel.message=e.what();}
         if(!panel.message.empty()) ImGui::TextWrapped("%s",panel.message.c_str());
     }
+    if(!panel.visible && panel.cancel) panel.cancel->store(true);
     ImGui::End();
 }
 }

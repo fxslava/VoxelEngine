@@ -62,12 +62,20 @@ float vegRand(uint id,uint salt) { return float(vegMix(id^salt)>>8)*(1./16777216
 // Reconstruct the dominant-axis tangent sweep at the actual signed terrain
 // receiver. The planar solve approximates the density crossing locally. Its
 // XZ, YZ or XY jitter and layer salts match the native placement lattice.
-float3 vegRoot(float3 p,float3 n,float spacingM,uint ruleSeed,bool voxel,out uint seed) {
+float3 vegRoot(float3 p,float3 n,float spacingM,uint ruleSeed,bool voxel,out uint seed,out float confidence) {
     float3 a=abs(n);
     uint axis=!voxel || a.y>=max(a.x,a.z)?0:a.x>=a.z?1:2;
     float3 local=p-(voxel?w6Grid.xyz:0.);
     float3 q=axis==0?local.xzy:axis==1?local.yzx:local.xyz;
     float3 g=axis==0?n.xzy:axis==1?n.yzx:n.xyz;
+    // Taper the resolved term to the continuous integral where the
+    // representative cell, axial owner or density interval changes.
+    float2 edge=abs(frac(q.xy/spacingM)-.5);
+    confidence=1.-smoothstep(.32,.5,max(edge.x,edge.y));
+    if(voxel) {
+        float3 sorted=abs(g);
+        confidence*=smoothstep(0.,.15,sorted.z-max(sorted.x,sorted.y));
+    }
     uint2 cell=asuint(int2(floor(q.xy/spacingM)));
     uint k=voxel ? vegMix(vegMix(cell.x)^vegMix(cell.y+0x171295edu)^vegMix(axis+0x56a49c5du)) :
         vegMix(((cell.x&65535u)|(cell.y<<16))^ruleSeed);
@@ -75,6 +83,7 @@ float3 vegRoot(float3 p,float3 n,float spacingM,uint ruleSeed,bool voxel,out uin
     float dz=abs(g.z)>.35 ? -dot(offset,g.xy)/g.z : 0;
     float voxelPitch=w6Grid.w*16.*exp2(geoFootprint.z);
     uint slice=asuint(int(floor((q.z+dz)/voxelPitch)));
+    if(voxel) confidence*=1.-smoothstep(.42,.5,abs(frac((q.z+dz)/voxelPitch)-.5));
     seed=voxel ? vegMix(vegMix(k^vegMix(slice+0x9e3779b9u))^ruleSeed) : k;
     float3 delta=float3(offset,dz);
     return p+(axis==0?delta.xzy:axis==1?delta.zxy:delta.xyz);
@@ -127,7 +136,8 @@ void vegProject(uint row,float3 p,float3 geom,float pitch,float spacingM,float i
                 inout float3 rgb,inout float amount,inout float3 detail,out float alpha) {
     uint2 flags=VegInput.Load2(row+8);
     uint seed;
-    float3 root=vegRoot(p,geom,spacingM,flags.y,(flags.x&64u)!=0,seed);
+    float confidence;
+    float3 root=vegRoot(p,geom,spacingM,flags.y,(flags.x&64u)!=0,seed,confidence);
     float4 bounds=asfloat(VegInput.Load4(row+48));
     float4 variation=asfloat(VegInput.Load4(row+64));
     float2 scales=asfloat(VegInput.Load2(row+40));
@@ -151,7 +161,7 @@ void vegProject(uint row,float3 p,float3 geom,float pitch,float spacingM,float i
     float4 mean=w6Bytes(mips.z);
     alpha=mean.a;
     float span=max(dimensions.x,dimensions.y);
-    float factor=influence*(1.-smoothstep(.35,1.,pitch/max(.0001,span)));
+    float factor=confidence*influence*(1.-smoothstep(.35,1.,pitch/max(.0001,span)));
     [branch] if(factor<=0 || abs(dot(delta,up))>.16 || !vegSameSurface(root,geom,pitch)) return;
     VegTap t=(VegTap)0;
     if(all(uv>=0) && all(uv<1)) {
@@ -186,6 +196,7 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
     if(weight<=0. && view==0) return 0;
     uint band=min(31u,uint(saturate(geom.y*.5+.5)*32.));
     uint remaining=VegInput.Load(16+4*band);
+    bool currentProof=RawBuffers[vegViews.x].Load(slot*132+128)==VegInput.Load(4240);
     float spacingM=asfloat(VegInput.Load(4));
     uint source=4*VegInput.Load(12);
     float base=1.;
@@ -197,8 +208,10 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
     [loop] while(remaining) {
         uint i=firstbitlow(remaining);
         remaining&=remaining-1;
-        uint packed=RawBuffers[vegViews.x].Load(slot*128+4*i);
-        if(!(packed>>24)) continue;
+        uint packed=RawBuffers[vegViews.x].Load(slot*132+4*i);
+        if(currentProof && (packed&0x80000000u) && view!=5) continue;
+        uint opticalCode=(packed>>24)&127u;
+        if(!opticalCode) continue;
         uint row=144+128*i;
         float4 gate=asfloat(VegInput.Load4(row+16));
         float2 heightRange=asfloat(VegInput.Load2(row+32));
@@ -224,7 +237,7 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
             paint=tint.a*(blade?1.:w6Bytes(VegInput.Load(row+92)).a);
             color=lerp(color,tint.rgb,paint);
         }
-        float amount=(exp2(float(packed>>24)/16.)-1.)*(admission/16.);
+        float amount=(exp2(float(opticalCode)/8.)-1.)*(admission/16.);
         if(!blade && amount>strongest) {
             strongest=amount;
             choice=row;

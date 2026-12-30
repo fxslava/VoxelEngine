@@ -18,6 +18,7 @@ class VegetationUpload {
     std::map<Id,StackUpload::Mask> masks;
     std::array<float,3> lastColor{};
     uint64_t assets=0,document=0,cursor=0;
+    U supportEpoch=0;
     bool enabled=false,voxel=false;
     float lastPitch=0;
     std::shared_ptr<core::masks::Store> surface;
@@ -127,7 +128,8 @@ class VegetationUpload {
         return m.location;
     }
 public:
-    static constexpr U stride=128;
+    // One packed optical moment per lane and a support-proof epoch.
+    static constexpr U stride=132;
     std::vector<U> words;
     uint64_t generation=0;
     template<class Resolve>
@@ -162,15 +164,21 @@ public:
             if(!sameRecipe(previous[i],rows[i])) { structural=true; break; }
         if(structural) ++s.source;
         if(document!=pm::document()) masks.clear();
+        // Binding changes never require a global reset of the page map.
+        // Old support proofs become unusable, their optical integrals remain
+        // valid. Local writes invalidate only the footprint expansion below.
+        bool rebound=previous!=rows;
         std::set<Id> refresh;
         for(auto& e:changes) {
             if(!e.id) {
+                rebound=true;
                 masks.clear();
                 source.invalidate(s,e.lo,e.hi);
                 continue;
             }
             for(const auto& r:rows) if(r.enabled && (r.field==e.id || r.vegetationColor==e.id)) {
                 refresh.insert(e.id);
+                if(!std::isfinite(e.hi[0]-e.lo[0])) rebound=true;
                 // Metadata-only events use infinite extents. The values are
                 // deferred and change without affecting the page optical data.
                 if(!structural && std::isfinite(e.hi[0]-e.lo[0])) {
@@ -187,7 +195,9 @@ public:
         reach=0;
         std::set<Id> used;
         std::map<std::string,U> images;
-        words.assign(36+32*32,0);
+        if(rebound || reset) ++supportEpoch;
+        words.assign(36+32*32+1,0);
+        words[36+32*32]=supportEpoch;
         const float spacing=voxel ? pagePitch/(16*std::clamp(std::round(pagePitch/(16*latticePitch())),1.f,32.f)) : latticePitch();
         if(!heightMask.empty()) {
             words[3]=U(words.size());

@@ -149,6 +149,7 @@ inline Model reduce(const Model& src,uint32_t size) {
     dst.albedo.assign(size*size,0);
     dst.normalTint.resize(size*size);
     dst.depth.resize(size*size);
+    dst.vista.assign(size*size,0x0000ffffu);
     for(uint32_t y=0;y<size;y++) for(uint32_t x=0;x<size;x++) {
         uint64_t weight=0,rgb[3]{},tint=0;
         double n[3]{},depth=0;
@@ -171,6 +172,10 @@ inline Model reduce(const Model& src,uint32_t size) {
         dst.albedo[k]=uint32_t((weight+side*side/2)/(side*side))<<24;
         dst.normalTint[k]=round(tint)<<24;
         double len=std::sqrt(n[0]*n[0]+n[1]*n[1]+n[2]*n[2]);
+        // Length loss before renormalization measures unresolved variation.
+        // Estimate from the full supersampled stream even at the finest mip.
+        double variance=std::clamp(1.-len/(127.5*weight),0.,1.);
+        dst.vista[k]|=uint32_t(255*variance+.5)<<24;
         for(int l=0;l<3;l++) {
             dst.albedo[k]|=round(rgb[l])<<(8*l);
             double component=len>0 ? n[l]/len : double(l==1);

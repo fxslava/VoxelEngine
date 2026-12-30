@@ -189,11 +189,11 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
     uint view=vegViews.w-1;
     float strength=vegDistance.w;
     float distanceWeight=smoothstep(vegDistance.x,vegDistance.y,distance(world,cameraPos.xyz));
-    float lodWeight=vegDistance.z>0?smoothstep(vegDistance.z-1.,vegDistance.z,level):1.;
+    float firstLevel=min(vegDistance.z,float(w6MaxLevel()));
+    float lodWeight=firstLevel>0?smoothstep(firstLevel-1.,firstLevel,level):1.;
     float weight=distanceWeight*lodWeight;
     if(view==2) return albedo;
     if(view==4) return float3(1.-weight,weight,0);
-    if(view==6) return float3(level/12.,frac(level),1.-level/12.);
     if(weight<=0. && view==0) return 0;
     uint band=min(31u,uint(saturate(geom.y*.5+.5)*32.));
     uint remaining=VegInput.Load(16+4*band);
@@ -273,6 +273,28 @@ float3 vegResolve(float3 world,float3 geom,uint slot,float level,inout float3 al
     if(view==1) return coverage.xxx;
     if(view==8) return alpha.xxx;
     return albedo;
+}
+// Exactly the material resolver's trilinear weight. On a missing fine
+// footprint w6ResolveLevel returns a complete integral parent level. On a
+// missing blend neighbor it returns the fine level, also integral.
+float3 vegBlend(float3 world,float3 geom,inout W6Material m,float level,inout float3 normal) {
+    if(vegViews.w==7) return float3(level/12.,frac(level),1.-level/12.);
+    float f=smoothstep(0.,1.,frac(level));
+    float3 result=0,shaded=0;
+    float4 mixed=0;
+    [loop] for(uint i=0;i<(f>0.?2u:1u);++i) {
+        uint slot=i?m.coarseSlot:m.slot;
+        float3 n=normal;
+        float4 color=m.color;
+        color.rgb+=(float(i)-f)*m.albedoDelta;
+        float weight=i?f:1.-f;
+        result+=weight*vegResolve(world,geom,slot,floor(level)+i,color.rgb,n,color.a);
+        mixed+=weight*color;
+        shaded+=weight*n;
+    }
+    m.color=mixed;
+    normal=normalize(shaded);
+    return result;
 }
 #undef VegInput
 #endif

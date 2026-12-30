@@ -1,0 +1,32 @@
+# Wave 14.2 comparison protocol
+
+Use the leased integration checkout and two private checkouts named `baseline` and `before`. Their base commits are `164b3e7f` and `00a34547`. The two trees have the same diagnostic overlay recorded in `reports/instrumentation.patch`. It extends the existing retired observation, adds an opt-in frame clock to the flight, and routes requests to the editor's existing capture code. It contains no shader, planner or grant policy replacement. Build EditorApp in Release with native DX12, private dependency sources and private verified asset maps. Finish both builds before running the comparisons.
+
+The comparison tool runs from integration under the workstation adapter lease. It uses Python 3.12 with NumPy and Pillow. Use the same lease and workstation tool as for checkout. A completed case has `ok.json`. An interrupted case is preserved for review. Do not retry a device removal on the same hypothesis.
+
+```powershell
+& $tool benchmark @lease -Run {
+    py -3.12 -B -u tools/w142_cases.py 14,141:audit 14,141:flight 14,141:sequence 14,141:launch 14,141:fullFlight
+    if ($LASTEXITCODE) {throw 'Inspect the first failure'}
+    py -3.12 -B -u tools/w142_cases.py 14,141:grass 141:auto 14:lod 14,141:full 14,141:isolated 141:combined 14,141:caves
+    if ($LASTEXITCODE) {throw 'Inspect the first failure'}
+    py -3.12 -B -u tools/w142_cases.py 14,141:edit 14,141:clay 14,141:section 14,141:box 14,141:fieldUI
+    if ($LASTEXITCODE) {throw 'Inspect the first failure'}
+    py -3.12 -B -u tools/w142_cases.py 14,141:windowStock 14,141:windowSimple 14,141:windowFull 14,141:windowReopen
+    if ($LASTEXITCODE) {throw 'Inspect the first failure'}
+}
+py -3.12 -B tools/w142_graphs.py ../reports
+py -3.12 -B tools/w142_gallery.py ../reports --output audit.html
+```
+
+For the recovery run use revision 142, followed by the two report generators without the output override. The gallery reads optional human annotations from `notes.json`. Review the original PNGs at full resolution, including the UI companions. Green process receipts only certify the harness checks. In particular `fieldUI` preselects a target during replay. Compare with a fresh interactive selection in `windowChoose`.
+
+## Controls and interpretation
+
+* The input manifest checks the same 48 mapped asset identities and the hashes of the Mountain scenes, converted mask and color stores, and grass height seed. Historical saved scenes with additional geometry are kept out of the matched workload. Per-case receipts record the executable hash, asset map hash, arguments and overrides.
+* The camera audit samples the composed terrain along every consecutive segment, before any flight. The C++ replay checks the binary points. All measured routes must emit identical float32 time, position and heading samples. The path has a 100-frame settling period, 15 seconds of simulated flight with acceleration and braking, then 2.5 seconds of recovery. The clock advances at 16 samples per simulated second. The GPU and CPU durations measure actual execution. Do not infer frame rate from the simulated clock. Use only retired samples and exclude screenshot runs from performance conclusions.
+* `flight` holds the historical evaluation lighting constant. `fullFlight` holds full lighting constant. Both omit grass. `launch` isolates the actual sample launcher choices on that same route. Distinguish the launcher's lighting and distribution choice from unmodified scene startup in `windowStock`. The controlled rendering uses 1280 × 720, Cinematic Landscape, quality 2, EV 0, camera light 1, P14b, CoverageFirst, 512 MiB of material pages, 8× linear feedback reduction and a 600 µs target. Only `fixed` is a diagnostic exception to the grant controller.
+* The grass view uses the accepted Wave 10.1 launcher pose (−105.47, 32.24, 17), pitch 0.22, pivot 3. Compare mode 3 with real suitability against automatic distribution, explicit mode 4 and terrain alone. The older reference uses the Wave 14 renderer with the accepted tint settings.
+* `windowStock` uses normal editor initialization and a fresh user preferences directory. The live cases use the editor's actual scene target and ImGui swap chain. Window placement comes from Win32 client dimensions and IsZoomed. The engine logs scene target dimensions separately. The application stores ImGui docking in editorLayoutDx12.ini. A maximized reopen combines that layout with Windows startup placement. Compare both window and scene captures and the graphics event records.
+* For `windowChoose`, inspect the current UI capture and write a client-coordinate pair to the case's `click` file for each real control. Use `shot` to capture without clicking and `close` to finish. The controller targets only its own editor process. The host desktop and saved production sessions are outside these tests.
+

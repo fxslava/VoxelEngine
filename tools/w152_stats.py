@@ -35,7 +35,8 @@ def stats(folder):
     summary={k:dist([v[k] for v in window if k in v]) for k in sorted(set().union(*window))}
     summary['samples']={k:sum(k in v for v in window) for k in summary}
     mem=[int(s) for s in re.findall(r'DXGI local (\d+) MiB',message)]
-    material=[r for r in rows(folder/'materials.csv') if a<=int(r['frame'])<=b]
+    # The material trace starts at one. The graphics profiler starts at zero.
+    material=sorted((r for r in rows(folder/'materials.csv') if a<=int(r['frame'])-1<=b),key=lambda r:int(r['frame']))
     foliage=[r for r in rows(folder/'grass.csv') if a<=int(r['frame'])<=b]
     def total(records,key):return sum(int(r[key]) for r in records)
     if material:

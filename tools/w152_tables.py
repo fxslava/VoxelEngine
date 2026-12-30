@@ -31,7 +31,8 @@ def render():
         insert('Overhead meadow' if route=='vertical' else 'Oblique meadow',
           ['Density','View','Pixels','Coverage','Uncovered','Geometry','Linear albedo','Δ RGB','Linear lit','Δ lit'])
         for density in (0,10,25,50,75,100):
-            data=json.loads((reports/(route+'-revised-visual')/f'surveyx{density}.json').read_text())
+            suffix='-auto-visual' if (reports/(route+'-auto-visual')/'surveyx0.json').is_file() else '-revised-visual'
+            data=json.loads((reports/(route+suffix)/f'surveyx{density}.json').read_text())
             for pos,r in data.items():
                 def vec(k):return ', '.join(f'{v:.4f}' for v in r[k])
                 fields=[str(density)+'%',pos,str(r['samples']),*[f'{r[k]:.2%}' for k in ('coverage','exposed','geometry')],

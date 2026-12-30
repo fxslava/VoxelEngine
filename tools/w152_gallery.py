@@ -18,22 +18,29 @@ def grab(group,name,keys,ui=False):
 def read(path):
     return json.loads((reports/path).read_text())
 def review():
-    for name,caption in [('return-revised-visual','Combined'),('extended-final-visual','160 m reference'),
+    for name,caption in [('return-auto-visual','Automatic'),('return-revised-visual','Calibrated'),('extended-final-visual','160 m reference'),
                          ('return-billboards-visual','60 m geometry + cards'),('return-bare-visual','Geology'),
                          ('oblique-wide-1440-revised-visual','Oblique 72° · 1440p'),('coverflight-final-revised-visual','Material mask'),
                          ('colorflight-final-revised-visual','Premultiplied pigment')]:
         if finished(name):
             for label,file in images(reports/name).items():
                 if label.startswith('flight'): add('Altitude · '+label[6:],caption,name,file)
+    for name,caption in [('hills-final-revised-visual','Apparent coverage'),('hills-auto-visual','Automatic')]:
+        if finished(name):
+            for label,file in images(reports/name).items():add('Long view · '+label,caption,name,file)
     for name,group in [('lighting-final-visual','Sun and moon'),('horizon-visual','Sky'),
-        ('inside-visual','Cave lighting'),('tour-visual','Stacked surfaces'),('shading-visual','Light components'),
-        ('hills-final-revised-visual','Ridges and horizon'),('vista-final-revised-visual','Distant material probes'),
+        ('inside-visual','Cave lighting'),('tour-visual','Stacked surfaces'),('shading-visual','Light components'),('shading-cave-visual','Cave light components'),
+        ('hills-auto-visual','Automatic · horizon'),('hills-final-revised-visual','Ridges and horizon'),('vista-final-revised-visual','Distant material probes'),
         ('views-visual','Material views'),('signed-visual','Signed eligibility')]:
         tagged(group,name)
     for name,caption in [('return-final-visual','First resolve'),('return-revised-visual','Revised resolve')]:
         if finished(name):
             for label,file in images(reports/name).items():
                 if label in ('flight48','flight99','flight133','flight218'):add('Relief · '+label,caption,name,file)
+    for name,caption in [('texture-E-visual','Physical only'),('soil-E-visual','Soil influence 35%')]:
+        if finished(name):
+            for label,file in images(reports/name).items():
+                if label.startswith('lit'):add('Exposed soil · '+label[3:],caption,name,file)
     for name,caption in [('floorproof-off-visual','Hidden'),('floorproof-visual','Upper floor')]:
         if finished(name):
             for label,file in images(reports/name).items():add('Depth test · '+label,caption,name,file)
@@ -66,9 +73,10 @@ def review():
         ('Signed eligibility',[('lower-coverage','Floor'),('wall-coverage','Wall'),('ceiling-coverage','Ceiling')]),
         ('Direct light',[('backlit','Backlit'),('backlit-off','Transmission off')])]:
         for key,caption in pairs: grab(group,key+'-visual',[(125,caption)])
-    for case in ('mips-final-revised-visual','mips-p7a-revised-visual'):
+    for case in ('mips-auto-visual','mips-auto-p7a-visual','mips-final-revised-visual','mips-p7a-revised-visual'):
         if not finished(case):continue
         path='P7a' if 'p7a' in case else 'P14b'
+        if 'auto' in case: path+=' automatic'
         for label,file in images(reports/case).items():
             for prefix,desc in [('level','Coverage'),('rgb','Pigment'),('albedo','Albedo'),('parent','Parents')]:
                 if label.startswith(prefix):add(path+' · '+desc,label,case,file)
@@ -77,7 +85,7 @@ def review():
 
 def series():
     values={}
-    for name,caption in [('mips-final-revised-visual','P14b'),('mips-p7a-revised-visual','P7a'),('vista-final-revised-visual','Grazing to Vista'),
+    for name,caption in [('mips-auto-visual','P14b automatic'),('mips-auto-p7a-visual','P7a automatic'),('vista-auto-visual','Automatic Vista'),('mips-final-revised-visual','P14b'),('mips-p7a-revised-visual','P7a'),('vista-final-revised-visual','Grazing to Vista'),
                          ('coverflight-final-revised-visual','Round trip')]:
         p=reports/name/'coverage.json'
         if not p.is_file():continue
@@ -100,6 +108,8 @@ def main():
     data=series()
     (reports/'hierarchy.json').write_text(json.dumps(data,indent=2))
     out=PAGE.replace('IMAGE_DATA',json.dumps(groups,ensure_ascii=False)).replace('SERIES_DATA',json.dumps(data))
+    if (reports/'film-auto-visual/flight.mp4').is_file():
+        out=out.replace('film-revised-visual/','film-auto-visual/').replace('Open MP4</a>','Open MP4</a> &nbsp; <a href="film-revised-visual/flight.mp4">Previous resolve</a>')
     (reports/'index.html').write_text(out,encoding='utf8')
     print(len(groups),'groups,',sum(map(len,groups.values())),'links')
 PAGE=r'''<!doctype html>
@@ -121,7 +131,7 @@ table{width:100%;border-collapse:collapse;font:13px/1.5 Consolas,monospace;text-
 .legend{display:flex;gap:18px;flex-wrap:wrap}.scroll{overflow:auto}.notes{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:22px;margin-top:20px}
 article{padding:20px;background:#15252e;border-radius:6px}.accent{color:#78e2cd}footer{padding:32px 0;color:#809eaa}
 </style>
-<header><b>ISOLITH &nbsp; / &nbsp; 15.2</b><nav><a href="matrix.html">Overhead</a><a href="raking.html">Oblique</a><a href="#flight">Flight</a><a href="#mips">Hierarchy</a><a href="performance.html">Timings</a><a href="../integration/docs/w152.md">Guide</a></nav></header>
+<header><b>ISOLITH &nbsp; / &nbsp; 15.2</b><nav><a href="matrix.html">Overhead</a><a href="raking.html">Oblique</a><a href="#flight">Flight</a><a href="#mips">Hierarchy</a><a href="granularity.html">Granularity</a><a href="projection.html">Tile signal</a><a href="crossover.html">GPU crossover</a><a href="performance.html">Timings</a><a href="../integration/docs/w152.md">Guide</a></nav></header>
 <main><section><div class=tag>Mountain &nbsp; / &nbsp; Native DX12 Release &nbsp; / &nbsp; RTX 5070</div>
 <h1>From grass blades to the horizon</h1>
 <p>Choose a camera or an editor exercise. Drag the divider to compare original captures. The altitude sets follow the same ascent and descent. The oblique run changes lens, angle and resolution.</p>

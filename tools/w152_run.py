@@ -52,6 +52,19 @@ def private_scene(source,out,home,cfg,name):
         cfg['CAMERA_LIGHT']=0
     if name in ('meadowReview','combined','high','material','production') or name.startswith('survey'):
         recipe['vegetationNormal']=1.
+    variant=out.name.split('-')
+    if variant[0] in ('texture','speed','soil'):
+        style=({'A':0,'B':8,'C':9,'D':5,'E':6,'F':7,'G':8} if variant[0]=='speed' else
+               {'A':0,'B':1,'C':2,'D':3,'E':4,'F':4,'reference':0})
+        if variant[:2]==['speed','G']: recipe['clusterVariation']=0.
+        recipe.update(vegetationStyle=style[variant[1]],vegetationNormal=.3,
+                      soilInfluence=.35 if variant[0]=='soil' else 0)
+    if 'auto' in variant or name in ('production','combined','material','high') or (out.parent.name=='manual' and variant[0] in ('flight','angle','solo')):
+        recipe.update(vegetationStyle=7,vegetationNormal=.3)
+    if recipe.get('vegetationStyle',0)>0:
+        side=2048 if variant[:2] in (['texture','F'],['speed','B'],['speed','G']) else 1024
+        cfg['VEGETATION_TILE']=slot/f'tiles/meadow-0-{side}.isotile'
+        cfg['DISTRIBUTIONS']=slot/'clusters-stats'
     write(scene,doc)
     write(scene.with_suffix('.w6.json'),recipe)
     bindings=[]
@@ -95,7 +108,7 @@ def run(case,manual=False):
     if 'ldr' in parts: cfg['GRASS_HDR']=0
     if 'none' in parts: cfg.update(GRASS_MODE=0,GRASS_VOXEL=0)
     if name in ('individual','clusters'):
-        cfg.update(BAKE_FOOTPRINTS=lib,FOOTPRINT_CLUSTER=int(name=='clusters'),DISTRIBUTIONS=slot/name)
+        cfg.update(BAKE_FOOTPRINTS=lib,FOOTPRINT_CLUSTER=int(name=='clusters'),DISTRIBUTIONS=slot/(case if 'stats' in parts else name))
         frames=8
     if name in ('paint','layers','seed'):
         if 'material' in parts: cfg.update(GEO_VEGETATION=1)
@@ -213,6 +226,54 @@ def run(case,manual=False):
                 actions+=[dict(op='geology',atFrame=f+73+11*j,coverageProbe=view),cap(channel+label,f+82+11*j)]
             actions.append(dict(op='geology',atFrame=f+117,coverageProbe=0))
         frames=f+122
+    if name in ('texture','speed','soil'):
+        import math
+        scene=private_scene(slot/'reports/seed/Meadow.scene',out,home,cfg,'meadowReview')
+        cfg.update(GEO_VEGETATION=int(case.split('-')[:2]!=['speed','A']),CAMERA_LIGHT=0,REVIEW_FOV=57,
+                   GEO_VEG_NEAR=0,GEO_VEG_FAR=1,GEO_VEG_LOD=0,GRASS_MODE=0,
+                   GEO_VEG_STRENGTH=.56,GEO_VEG_BOOST=1.14,GEO_VEG_BOOST_START=3,GEO_VEG_BOOST_END=7,
+                   GEO_VEG_GRAZING=4,DISTRIBUTIONS=slot/'clusters-stats',REVIEW_LONG_TRACE=1)
+        if parts[1]=='reference':
+            cfg.update(GRASS_MODE=3,GEO_VEG_STRENGTH=0,GRASS_DISTANCE=320,GRASS_MAX_PATCHES=1048576,
+                       GRASS_LOD0=14,GRASS_LOD1=32,GRASS_THIN_START=270,
+                       GRASS_POOL_MIB0=576,GRASS_POOL_MIB1=224,GRASS_POOL_MIB2=160)
+        def pose(d,angle,shift=0):
+            return [-105.47+shift,31+d*math.sin(angle),20-d*math.cos(angle),angle]
+        def probe(f,v,**kw):
+            return dict(op='geology',atFrame=f,coverageProbe=v,**kw)
+        camera=pose(34,1.56)+[34]
+        actions=[sky(1,12)]
+        if name=='speed':
+            camera=[-105.47,32.24,17,1.15,3]
+            for level in range(12,-1,-1):
+                f=24+(12-level)*78
+                actions.append(probe(f,0,refinement=5,forceLevel=level))
+                if shots:
+                    actions.append(cap('lit'+str(level),f+55))
+                    if parts[1]!='A':
+                        actions.extend([probe(f+56,3),cap('albedo'+str(level),f+69),
+                                        probe(f+70,9),cap('level'+str(level),f+74),probe(f+75,0)])
+            frames=1055
+        elif shots:
+            f=16
+            for scale,d in (('',34),('Far',90),('Horizon',250)):
+                for label,a in (('over',1.56),('oblique',.65),('grazing',.16)):
+                    k=label+scale
+                    actions.extend([move(pose(d,a),f),probe(f+1,0),cap('lit'+k,f+55),
+                                    probe(f+56,13),cap('albedo'+k,f+66),probe(f+67,12),cap('mask'+k,f+77)])
+                    f+=82
+            actions.append(probe(f,0))
+            f+=1
+            for i,shift in enumerate([0,.32,.64,.32,0]):
+                actions+=[move(pose(90,.65,shift),f),cap('motion'+str(i),f+18)]
+                if i in (0,4): actions.append(cap('hold'+str(i),f+34))
+                f+=36
+            frames=f+10
+        else:
+            for frame in range(16,321):
+                t=.5-.5*math.cos(2*math.pi*(frame-16)/304)
+                actions.append(move(pose(34+216*t,1.56-1.4*t),frame))
+            frames=340
     if name in ('raking','vertical'):
         # Same terrain and area as the overhead survey. Keep all six stack
         # edits and the oblique route in one editor process.
@@ -254,7 +315,7 @@ def run(case,manual=False):
         frames=315
         for i,key in enumerate(('day','sunset','twilight','stars')):
             actions+=[sky(i+1,12+i*75),cap(key,76+i*75)]
-    if name=='compare' and 'enhanced' in parts:
+    if name=='compare' and ('enhanced' in parts or 'auto' in parts):
         cfg['GEO_VEGETATION']=1
     if name=='compare' and 'lit' in parts:
         actions.insert(0,sky(1,10,0 if 'direct' in parts else 2))
@@ -333,12 +394,20 @@ def run(case,manual=False):
     if name in ('mips','return','extended','oblique','hills','vista','film','coverflight','colorflight',
                 'flight','angle','geometry','solo','lighting','shading','horizon','diagnostics','grazing','long'):
         scene=private_scene(slot/'reports/seed/Meadow.scene',out,home,cfg,'meadowReview')
+    if name=='shading' and 'cave' in parts:
+        camera=POSES['lower']
+        scene=private_scene(demo/'Understory.scene',out,home,cfg,'cave')
     if name in ('return','extended','oblique','hills','grazing','long','geometry'):
         actions.insert(0,sky(1))
-    if manual and name not in ('flight','angle'):
+    if manual and name not in ('flight','angle','return','hills'):
         if name in ('day','night','high','combined','material'):
             scene=private_scene(slot/'reports/seed/Meadow.scene',out,home,cfg,name)
         actions=[sky(4 if name=='night' else 5 if name=='cave' else 1,14)] if name in ('day','night','cave','production','material','combined','high','geometry','solo') else []
+    if manual and not control:
+        cfg.setdefault('VEGETATION_TILE',slot/'tiles/meadow-0-1024.isotile')
+        if cfg['DISTRIBUTIONS']==slot/'clusters' and (slot/'clusters-stats').is_dir():
+            cfg['DISTRIBUTIONS']=slot/'clusters-stats'
+        actions=[a for a in actions if a['op']!='capture']
     if actions:
         write(out/'actions.json',actions)
         args+=['--terrain-script',out/'actions.json']

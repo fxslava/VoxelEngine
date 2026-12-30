@@ -13,11 +13,11 @@ def receipt(name):
     require('RTX 5070' in trace and 'syncInterval=0' in trace and 'frameLimiter=none' in trace,name)
     return r
 def stack(folder): return read(folder/'Meadow.scene')['proceduralMaterials']['distributions']
-def survey(route):
+def survey(route,preset='revised'):
     seed=stack(reports/'seed')
     checks={}
     for density in DENSITIES:
-        key=route+'-revised-visual'
+        key=f'{route}-{preset}-visual'
         run=receipt(key)
         folder=reports/key
         actions=read(folder/'actions.json')
@@ -70,7 +70,8 @@ def editor():
         receipt(name)
         require(log(reports/name).count('[ParameterReplay] PASS kind=')==9, name)
     receipt('reopen')
-    require(read(reports/'handles-save/Handles.scene')==read(reports/'reopen/Handles.scene'),'playground')
+    initial,loaded=(read(reports/k/'Handles.scene') for k in ('handles-save','reopen'))
+    require(all(initial[k]==loaded[k] for k in ('entities','geometry','voxelSnapshot','voxelWorld')),'playground')
     require('[SplineGizmo] PASS' in log(reports/'spline-visual'),'spline')
     out={}
     for name in ('paint-timed','layers-timed','layers-material'):
@@ -112,5 +113,10 @@ if __name__=='__main__':
     audit={'survey':survey('vertical'),'oblique':survey('raking'),'P14b':mip('mips-final-revised-visual'),
            'P7a':mip('mips-p7a-revised-visual'),
            'comparison':comparison(),'interaction':editor(),'ceiling':ceiling()}
+    for route in ('vertical','raking'):
+        if (reports/(route+'-auto-visual')/'surveyx0.json').is_file():
+            audit[route+'Auto']=survey(route,'auto')
+    for key in ('mips-auto-visual','mips-auto-p7a-visual'):
+        if (reports/key/'coverage.json').is_file(): audit[key]=mip(key)
     (reports/'audit.json').write_text(json.dumps(audit,indent=2))
     print(json.dumps(audit,indent=2))

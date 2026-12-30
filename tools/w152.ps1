@@ -20,7 +20,7 @@ $variants=[ordered]@{
     DistantTransition='flight'; HighAltitude='high'; HighAltitudeFlight='angle'; ProceduralPlayground='handles'
     Control151='mountain-base'; Meadow='dense'; Sparse='sparse'; MixedClusters='mixed'; RockyHillside='rocky'
     ForestFloor='forest'; CaveFloor='cave'; CaveEntrance='entrance'; Walls='wall'; Stalactites='ceiling'
-    MaterialOnly='solo'; GeometryOnly='geometry'; MatchedMountain='mountain'
+    MeadowTransition='return-auto'; MeadowHorizon='hills-auto'; MaterialOnly='solo'; GeometryOnly='geometry'; MatchedMountain='mountain'
 }
 if($Prepare) {
     $pwsh=(Get-Process -Id $PID).Path
@@ -33,9 +33,14 @@ if($Prepare) {
 }
 if($Review) {
     python -B tools/w152_stats.py
-    python -B tools/w152_matrix.py vertical-revised
-    python -B tools/w152_matrix.py raking-revised
+    foreach($name in 'vertical','raking'){
+        if(Test-Path "../reports/$name-auto-visual/surveyx0.json"){python -B tools/w152_matrix.py "$name-auto"}
+        else {python -B tools/w152_matrix.py "$name-revised"}
+    }
     python -B tools/w152_performance.py
+    if(Test-Path ../reports/texture-reference-visual/run.json){ python -B tools/w152_granularity.py --strict }
+    if(Test-Path ../reports/speed-F-timed/run.json){ python -B tools/w152_crossover.py }
+    if(Test-Path ../reports/speed-G-visual/run.json){ python -B tools/w152_projection.py }
     python -B tools/w152_gallery.py
     python -B tools/w152_tables.py
     python -B tools/w152_audit.py
@@ -47,6 +52,15 @@ if($Check) {
         cl.exe /nologo /std:c++17 /EHsc /Isrc tests/w152_footprint.cpp /Foout/dev/w152_footprint.obj /Feout/dev/w152_footprint.exe
         ./out/dev/w152_footprint.exe
         python -B tools/test_w152_foliage.py
+        python -B tools/w152_grain.py
+        if(Test-Path ../tiles/manifest.json) {
+            cl.exe /nologo /std:c++17 /EHsc /Isrc tests/w152_tile.cpp /Foout/dev/w152_tile.obj /Feout/dev/w152_tile.exe
+            ./out/dev/w152_tile.exe ../tiles
+        }
+        if(Test-Path ../clusters-stats) {
+            python -B tools/w152_verify_footprints.py ../Wave15Vegetation/library ../clusters-stats --require-stats
+            python -B tools/w152_verify_footprints.py ../Wave15Vegetation/library ../individual-stats --require-stats
+        }
         python -B tools/w152_verify_footprints.py ../Wave15Vegetation/library ../clusters
         python -B tools/w152_verify_footprints.py ../Wave15Vegetation/library ../individual
     }

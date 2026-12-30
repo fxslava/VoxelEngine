@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <set>
 
 namespace renderer::grass {
 // Independent of the selected diagnostic field. One optional sparse correction
@@ -31,6 +32,7 @@ class GrassFields {
     std::vector<core::fields::Change> tintChanges;
     U serial=0;
     std::vector<isolith::materials::Assignment> distributions;
+    std::set<core::fields::Id> colorSources;
     std::map<uint64_t,Selection> assigned;
     uint64_t document=0,revision=0;
     struct Rule {
@@ -126,12 +128,25 @@ public:
                 zones.reset();
                 rebuild=true;
             }
+            // Surface color (field 0) uses the imported VVC. Only bound
+            // volume fields leave the legacy grass correction path. Reserve
+            // them even when disabled so a hidden layer cannot leak through.
+            std::set<Id> sources;
+            for(const auto& row:stack.colors) if(row.field) sources.insert(row.field);
+            if(sources!=colorSources) {
+                colorSources=std::move(sources);
+                rebuild=true;
+            }
         }
         for(const auto& edit:db.changes(cursor)) {
             if(!edit.id || edit.role==Role::Vegetation || edit.role==Role::Colormap) rebuild=true;
             for(auto& row:distributions) if(row.field==edit.id) rebuild=true;
-            for(auto& row:pm::current().colors) if(row.field==edit.id || row.mask==edit.id)
+            for(const auto& row:pm::current().colors) {
+                if(!row.enabled || row.weight<=0) continue;
+                if(edit.id && row.field!=edit.id && row.mask!=edit.id) continue;
                 tintChanges.push_back(edit);
+                break;
+            }
         }
         if(!rebuild) return false;
         limited=false;
@@ -149,10 +164,11 @@ public:
         for(auto& row:distributions) if(row.enabled && row.uri==pm::grassUri && row.weight>0) {
             auto& rule=rules[index++];
             rule.density=row.weight;
-            rule.flags=unsigned(row.invert);
+            // Old documents can retain invert after detaching a mask.
+            // Unassigned rows always sample the original suitability.
             if(!row.field) continue;
             const auto d=db.get(row.field);
-            rule.flags|=2;
+            rule.flags=2u|unsigned(row.invert);
             if(!d.id || !d.visible || row.channel>=unsigned(channels(d.role))) {rule.density=0; continue;}
             rule.channel=row.channel;
             rule.fallback=d.fallback[row.channel];
@@ -170,7 +186,7 @@ public:
         }
         for(auto& d:db.list()) if(d.visible) {
             if(d.role==Role::Vegetation && !locations.count(d.id) && !vegetation.buckets) append(vegetation,d,nextMasks);
-            if(d.role==Role::Colormap && pm::current().colors.empty() && !color.buckets) append(color,d,nextColors);
+            if(d.role==Role::Colormap && !colorSources.count(d.id) && !color.buckets) append(color,d,nextColors);
         }
         replace(zones,masks,nextMasks);
         replace(zones,colors,nextColors);

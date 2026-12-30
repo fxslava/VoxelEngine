@@ -97,6 +97,11 @@ void ProceduralPanel::sync() {
     if(document==mat::document() && revision==mat::revision()) return;
     past.clear();
     future.clear();
+    if(document!=mat::document() && core::graphicsOption("ISOLITH_MATERIAL_RELOAD",0,0,1)) {
+        const auto json=mat::io::encode(mat::current()).dump();
+        std::printf("[MaterialReload] %s\n",json.c_str());
+        std::fflush(stdout);
+    }
     document=mat::document();
     revision=mat::revision();
     draft.stack=mat::current();
@@ -413,8 +418,8 @@ void ProceduralPanel::details() {
 
 void ProceduralPanel::replay(EditorScene& scene,TerrainPanel* terrain,ViewportPanel& viewport) {
     static const bool enabled=core::graphicsOption("ISOLITH_MATERIAL_DEMO",0,0,1)!=0;
-    constexpr uint64_t frames[]={45,85,125,140,210,240,300,340,365};
-    constexpr const char* steps[]={"new","granite","assign","paint","modify","share","P7a","P14b","remove"};
+    constexpr uint64_t frames[]={45,85,125,140,210,240,300,340,365,410};
+    constexpr const char* steps[]={"new","granite","assign","paint","modify","share","P7a","P14b","remove","restore"};
     const auto frame=static_cast<unsigned long long>(frameCount);
     if(!enabled || replayStep>=std::size(frames) || frame<frames[replayStep]) return;
     const auto masks=core::fields::geology::bindings(core::fields::library());
@@ -473,6 +478,16 @@ void ProceduralPanel::replay(EditorScene& scene,TerrainPanel* terrain,ViewportPa
     case 8:
         while(!draft.stack.layers.empty()) removeRow(draft.stack.layers.size()-1);
         break;
+    case 9: {
+        history(false,scene);
+        bool ridge=false,talus=false;
+        for(const auto& row:draft.stack.layers) if(row.asset==replayGranite && row.enabled) {
+            ridge |= row.field==masks[0];
+            talus |= row.field==masks[1];
+        }
+        success=ridge && talus;
+        break;
+    }
     }
     commit(scene);
     success &= draft.stack==mat::current();

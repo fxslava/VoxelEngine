@@ -1,5 +1,7 @@
 # Wave 13.1 editor guide
 
+For current shortcuts, selection, brush behavior and inspection controls see [Wave 14.1 editor interaction](w141-interaction.md).
+
 ## Editor modes
 
 The persistent viewport toolbar and configurable keyboard commands use one mode controller. **S** selects objects, **W**, **E** and **R** choose Move, Rotate and Scale. **B** restores the last brush and compatible target. A fresh profile starts with Sculpt as the remembered family. Clicking any brush activates it. Use **Escape** to cancel a captured interaction. With no capture, Escape returns to Selection. **Ctrl+Shift+A** clears object selection. A configurable temporary selection command has no default binding.

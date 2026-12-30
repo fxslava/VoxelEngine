@@ -520,7 +520,7 @@ struct TerrainPanel::Impl : BrushController {
                     LOG_INFO("[Sculpt] {} | {} fine pages, {} ancestors, {:.2f} ms",
                              status,progress->finePages,progress->ancestors,
                              std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count());
-                } else {
+                } else if(family()==Family::Sculpt) {
                     preview.hit=result.hit;
                     preview.ray=result.ray;
                     resolved=true;

@@ -23,6 +23,7 @@ public:
     bool active() const { return editing; }
     bool dragging() const { return gesture.part != Part::None; }
     void finish();
+    void cancelDrag() { endDrag(true); }
     static void icon(ImVec2 p, float size, ImU32 color);
     bool toolbar();
     void overlay(DirectX::FXMMATRIX viewProjection, ImVec2 origin, ImVec2 size, bool hovered);

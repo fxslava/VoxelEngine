@@ -166,6 +166,19 @@ namespace editor {
 #ifdef VOXEL_DX12_ONLY
         if (!viewportState.isVisible()) { sectionGizmo.reset(); boxGizmo.reset(); }
 #endif
+#ifdef ENGINE_EDITOR
+        if(!viewportState.isVisible()) {
+            if(splines && splines->dragging()) splines->cancelDrag();
+            if(gizmoWasUsing) {
+                if(undo && gizmoTargetUuid)
+                    undo->cancelInteraction(EditorUndo::interactionKey<core::transform>(gizmoTargetUuid));
+                gizmoWasUsing=false;
+                gizmoTargetUuid=0;
+                ImGuizmo::Enable(false);
+                ImGuizmo::Enable(true);
+            }
+        }
+#endif
         ImGui::End();
     }
 
@@ -346,6 +359,16 @@ namespace editor {
 
 #ifdef ENGINE_EDITOR
 
+    bool ViewportPanel::prepareBrush() {
+        if(manipulating() || (splines && splines->dragging())) return false;
+#ifdef VOXEL_DX12_ONLY
+        if(boxGizmo.dragging() || sectionGizmo.dragging()) return false;
+#endif
+        if(splines && splines->active()) splines->finish();
+        pickMode=false;
+        return true;
+    }
+
     void ViewportPanel::inspectWorld() {
         workspace.inspect(DetailsKind::Object);
 #ifdef VOXEL_DX12_ONLY
@@ -355,6 +378,7 @@ namespace editor {
 
     void ViewportPanel::clearPrimary() {
         if(brushes && !brushes->canSwitch()) return;
+        if(!prepareBrush()) return;
         const auto& choice=workspace.selection;
         if(brushes) {
             if(choice.sculpt && choice.sculpt==brushes->targets.get(brushes->palette.voxel).id)
@@ -616,6 +640,7 @@ namespace editor {
             ImGui::SameLine();
 
             if (splines && manipulationEnabled && splines->toolbar()) {
+                if(splines->active()) inspectWorld();
                 if(brushes) brushes->deactivate();
                 pickMode=false;
             }

@@ -35,6 +35,7 @@ namespace renderer {
         ID3D12RootSignature* globalRootSignature = nullptr;
         rhi::bindlessRegistry* registry = nullptr;
         std::vector<rhi::bindlessIndex> pointLightsByFrame;
+        std::shared_ptr<class AstronomicalSky> astronomy;
         std::shared_ptr<MaterialPass> terrain,geologyStream;
         std::shared_ptr<class CinematicEffects> effects;
         std::shared_ptr<class ExposureMeter> meter;
@@ -51,6 +52,7 @@ namespace renderer {
         void destroy() override {
             for(auto srv:pointLightsByFrame) registry->free(srv);
             pointLightsByFrame.clear();
+            astronomy.reset();
             pso.Reset();
             terrainCoveragePSO.Reset();
             cachedCoveragePSO.Reset();

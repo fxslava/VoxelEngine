@@ -23,6 +23,7 @@ core::fields::Residency core::fields::residency(Id id) {
 #include "core/atmosphere.h"
 #include "renderer/cinematicEffects.h"
 #include "renderer/exposureMeter.h"
+#include "renderer/astronomicalSky.h"
 
 static core::DebugVariable g_viewMode("r_viewMode",
     core::EnumData{ 4, { "Albedo", "Normals", "Emissive / AO", "Depth (WIP)", "Final Lighting", "Velocity" } },
@@ -150,6 +151,7 @@ namespace renderer {
         for(UINT i=0;i<device->getSettings().frameCount;++i)
             pointLightsByFrame.push_back(registry->allocate());
         terrain=std::make_shared<MaterialPass>(device,globalRS,pManager);
+        astronomy=std::make_shared<AstronomicalSky>(globalRS,pManager);
 #ifdef VOXEL_DX12_ONLY
         // Allocation remains lazy. Keep both sets of descriptors valid across
         // scene changes and the editor's geology/latent material toggle.
@@ -334,6 +336,7 @@ namespace renderer {
                     v[1].w=jitter.y;
                 }
 #endif
+                if(cinematic(ctx)) astronomy->record(ctx,cmdList,lightData);
                 rhi::GraphicsDetail composition(cmdList.getGraphicsCommandList(),"Deferred composition");
                 auto* pixel=pso.Get();
                 if(lightData.vegViews.w && terrainCoveragePSO) {

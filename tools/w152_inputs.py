@@ -29,6 +29,25 @@ def bind(tree):
     (runtime/'assets.tsv').write_text(''.join(f'{k}\t{v}\n' for k,v in files.items()),encoding='utf8')
     print('Verified Mountain map and seed',tree)
 
+def calcite():
+    # The original Wave 15 source library and the green meadow remain immutable.
+    import cbor2
+    from w151_dripstone import taper
+    source=slot/'Wave15Vegetation/library'
+    dest=slot/'demos/calcite'
+    dest.mkdir(exist_ok=True)
+    for path in source.glob('*.isodist'):
+        data=path.read_bytes()
+        if path.stem=='Rock':
+            doc=cbor2.loads(data)
+            for model in doc['models'][:3]: model['vertices']=taper(model['vertices'])
+            doc.update(name='Limestone stalactite',mode=0,views=1)
+            doc['models'][3]=dict(w=1,h=1,color=bytes(4),depth=b'',normals=b'',vertices=b'')
+            data=cbor2.dumps(doc)
+        target=dest/path.name
+        if not target.exists(): target.write_bytes(data)
+        if target.read_bytes()!=data: raise ValueError(target)
+
 def plants():
     media=Path(next(line.split('=',1)[1] for line in subprocess.check_output(['git','lfs','env'],text=True).splitlines()
                     if line.startswith('LocalMediaDir=')))

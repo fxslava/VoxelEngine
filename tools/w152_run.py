@@ -26,6 +26,10 @@ def private_scene(source,out,home,cfg,name):
         recipe['field']=str((source.parent/recipe['field']).resolve())
     rows=doc['proceduralMaterials']['distributions']
     doc['proceduralMaterials']['voxelPlacement']=True
+    if name.startswith('survey'):
+        for r in rows:
+            r['weight']*=int(name[6:])*.01
+            if 'pilot' not in out.name: r['inheritance']=0.0
     if name=='floorproof':
         for r in rows:
             r.update(slope=[0,52],elevation=[24,100000])
@@ -38,8 +42,13 @@ def private_scene(source,out,home,cfg,name):
             if name=='forest':
                 r.update(weight=dict(Grass=.25,Fern=.38,Broadleaf=.27,Shrub=.065,Rock=.06).get(r['name'],.01),slope=[0,63])
             if name=='rocky' and r['name']=='Rock': r.update(weight=.32,slope=[0,85],scale=[.8,3.2])
+    if name in ('meadowReview','combined','high','material','production','day','night'):
+        for row in rows: row['inheritance']=0.0
     if name in ('day','night','high','combined','material','production','cave'):
         doc['lighting']['environment']={'preset':4 if name=='night' else 5 if name=='cave' else 1,'bounce':2}
+        for key in ('azimuth','elevation','sunIntensity','skyColor','skyIntensity','exposure',
+                    'temperature','indirectIntensity','colorOverride','cine','view'):
+            doc['lighting'].pop(key,None)
         cfg['CAMERA_LIGHT']=0
     write(scene,doc)
     write(scene.with_suffix('.w6.json'),recipe)
@@ -185,6 +194,32 @@ def run(case,manual=False):
                     if shots: actions.append(cap('flight'+str(f),f))
                     continue
                 actions.append(move([-105.47+8*t,32.24+190*t*t,17-52*t,.22+t*(.29 if name=='oblique' else 1.25)],f))
+    if name=='survey':
+        scene=private_scene(slot/'reports/seed/Meadow.scene',out,home,cfg,'survey'+parts[1])
+        cfg.update(GEO_VEGETATION=1,CAMERA_LIGHT=0,REVIEW_FOV=57)
+        if 'single' in parts: cfg['DISTRIBUTIONS']=slot/'individual'
+        if 'early' in parts: cfg.update(GEO_VEG_NEAR=18,GEO_VEG_FAR=48)
+        if 'gain' in parts: cfg.update(GEO_VEG_BOOST=1.7,GEO_VEG_GRAZING=.8)
+        if 'only' in parts: cfg.update(GRASS_MODE=0,GEO_VEG_NEAR=0,GEO_VEG_FAR=1)
+        camera=[-105.47,42,20,1.56,11]
+        actions=[sky(1)]
+        for i,(label,y) in enumerate([('near',42),('mid',68),('far',116),('vista',217)]):
+            f=14+i*124
+            actions+=[move([-105.47,y,20,1.56],f),cap('lit'+label,f+72)]
+            for j,(channel,view) in enumerate([('world',11),('coverage',12),('albedo',13),('linear',14)]):
+                actions+=[dict(op='geology',atFrame=f+73+11*j,coverageProbe=view),cap(channel+label,f+82+11*j)]
+            actions.append(dict(op='geology',atFrame=f+117,coverageProbe=0))
+        frames=f+122
+    if name=='film':
+        import math
+        frames=560
+        cfg.update(GEO_VEGETATION=1,REVIEW_FOV=62)
+        actions=[sky(1)]
+        for i in range(241):
+            t=math.sin(math.pi*i/240)**2
+            f=52+2*i
+            pose=[-105.47+9*t,32.24+190*t*t,17-92*t,.22+1.18*math.sin(math.pi*t)**2+.045*t]
+            actions+=[move(pose,f),cap('step'+str(i),f+1)]
     if name=='horizon':
         camera=[-105.47,38,17,-.24,12]
         frames=315
@@ -202,6 +237,15 @@ def run(case,manual=False):
         camera=POSES.get(dict(cave='lower',entrance='stacked',rocky='solid').get(name,'meadow'))
         if name=='author': scene=slot/'reports/layers-save/Meadow.scene'
         cfg.update(GEO_VEGETATION=1)
+    # Meadow calibration uses distribution weights and original linear pigment.
+    # Keep the isolated forced-level and explicit variant experiments independent.
+    calibrated=name in ('return','extended','oblique','hills','vista','film','coverflight','colorflight',
+                        'flight','angle','combined','material','high','solo','production','grazing','long') or (
+                        name=='survey' and 'final' in parts)
+    if calibrated and 'unboosted' not in parts:
+        cfg.update(GEO_VEG_STRENGTH=.56,GEO_VEG_BOOST=1.14,GEO_VEG_BOOST_START=3,GEO_VEG_BOOST_END=7,
+                   GEO_VEG_GRAZING=3.5)
+        if name not in ('solo','vista'): cfg.update(GEO_VEG_NEAR=20,GEO_VEG_FAR=51)
     if 'fallback' in parts: cfg['GRASS_HDR']=0
     if 'wide' in parts: cfg['REVIEW_FOV']=72
     if 'narrow' in parts: cfg['REVIEW_FOV']=30
@@ -210,6 +254,9 @@ def run(case,manual=False):
     if name in ('flight','angle','geometry','solo') and 'albedo' in parts:
         cfg.update(GEO_VEGETATION=1,GEO_VEG_VIEW=3,GRASS_MODE=0)
     if 'unlit' in parts: cfg['GRASS_MODE']=1
+    if name=='spline':
+        args+=['--exercise-spline-gizmos']
+        frames=592
     if name=='blades':
         cfg.update(GRASS_MODE=2)
     if name=='lod':
@@ -232,10 +279,15 @@ def run(case,manual=False):
     if name in ('lower','wall','ceiling','tour','inside','cave','entrance','stacked','upper','roof','sculpt','production','dense','sparse','mixed','forest','rocky','author','reload','reopen','compare'):
         if name=='compare': scene=slot/'reports/seed/Meadow.scene'
         scene=private_scene(scene,out,home,cfg,name)
+    if name in ('mips','return','extended','oblique','hills','vista','film','coverflight','colorflight',
+                'flight','angle','geometry','solo','lighting','shading','horizon','diagnostics','grazing','long'):
+        scene=private_scene(slot/'reports/seed/Meadow.scene',out,home,cfg,'meadowReview')
+    if name in ('return','extended','oblique','hills','grazing','long','geometry'):
+        actions.insert(0,sky(1))
     if manual and name not in ('flight','angle'):
         if name in ('day','night','high','combined','material'):
             scene=private_scene(slot/'reports/seed/Meadow.scene',out,home,cfg,name)
-        actions=[]
+        actions=[sky(4 if name=='night' else 5 if name=='cave' else 1,14)] if name in ('day','night','cave','production','material','combined','high','geometry','solo') else []
     if actions:
         write(out/'actions.json',actions)
         args+=['--terrain-script',out/'actions.json']

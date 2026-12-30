@@ -7,7 +7,7 @@ from w151_metrics import dist, timings, SCOPES, read_csv
 
 root=Path.cwd()
 reports=root.parent/'reports'
-SCOPES.update({'Probe Trace':'probe','Deferred composition':'deferred','Material_Residency':'materials',
+SCOPES.update({'Probe Trace':'probe','Deferred composition':'composition','Material_Residency':'materials',
                'Lighting_Pass':'lighting','Material GPU planning':'planning','Material decode':'decode',
                'Vegetation resolve':'foliageResolve','Foliage lighting':'foliageResolve'})
 def log(folder):return (folder/'engine.log').read_text(encoding='utf-8-sig',errors='replace')
@@ -31,7 +31,8 @@ def stats(folder):
     data=timings(folder)
     window=[data[f] for f in range(a,b+1)]
     if not all('gpu' in x and 'cpu' in x for x in window):return
-    summary={k:dist([v.get(k,0) for v in window]) for k in sorted(set().union(*window))}
+    summary={k:dist([v[k] for v in window if k in v]) for k in sorted(set().union(*window))}
+    summary['samples']={k:sum(k in v for v in window) for k in summary}
     mem=[int(s) for s in re.findall(r'DXGI local (\d+) MiB',message)]
     material=[r for r in rows(folder/'materials.csv') if a<=int(r['frame'])<=b]
     foliage=[r for r in rows(folder/'grass.csv') if a<=int(r['frame'])<=b]
@@ -49,11 +50,11 @@ def stats(folder):
         summary['meshDraws']=[total(foliage,'mesh'+str(i)) for i in range(3)]
     inputs=rows(folder/'input.csv')
     if inputs:
-        strokes=[(int(r['renderReturnUs'])-int(r['inputUs']))/1000 for r in inputs if r.get('stroke')=='1' and r['left']=='1']
+        strokes=[(int(r['renderReturnUs'])-int(r['inputUs']))/1000 for r in inputs if a<=int(r['frame'])<=b and r.get('stroke')=='1' and r['left']=='1']
         if strokes:summary.update(inputMs=dist(strokes),strokeSamples=len(strokes))
     drag=re.findall(r'ParameterReplay\] frame=\d+ input_to_render_return_us=(\d+)',message)
     if drag: summary.update(inputMs=dist([int(x)/1000 for x in drag]),strokeSamples=len(drag))
-    summary.update(window=[a,b],localMiB=max(mem,default=0),commit=receipt['commit'][:8],
+    summary.update(window=[a,b],localMiB=max(mem,default=None),commit=receipt['commit'][:8],
         intervalZero='syncInterval=0' in message,uncapped='frameLimiter=none' in message)
     return summary
 
@@ -90,7 +91,7 @@ def main():
     results={}
     for folder in sorted(reports.glob('*')):
         if not (folder/'run.json').exists(): continue
-        if folder.name.startswith(('compare','paint','layers','handles','return','extended','oblique')):
+        if folder.name.startswith(('compare','paint','layers','handles','return','extended','long','oblique')):
             row=stats(folder)
             if row:
                 results[folder.name]=row

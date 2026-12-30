@@ -2137,7 +2137,8 @@ namespace editor {
                         // Replay a requested pose through the same controller as viewport
                         // navigation. Headless runs apply their poses in applyHeadlessCamera.
                         if (!runOptions.headless && (eye[0]!=prior.x || eye[1]!=prior.y || eye[2]!=prior.z))
-                            camera.setPose({eye[0],eye[1],eye[2]},camera.getYaw(),camera.getPitch(),camera.getFocusDistance());
+                            camera.setPose({eye[0],eye[1],eye[2]},terrainScript.yaw.value_or(camera.getYaw()),
+                                           terrainScript.pitch.value_or(camera.getPitch()),camera.getFocusDistance());
                     } catch (const std::exception& e) {
                         LOG_ERROR("[TerrainScript] {}", e.what());
                         bootStage=BootStage::Failed;

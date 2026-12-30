@@ -12,6 +12,7 @@ PALETTE = {
     'vermillion': dict(color=[.62, .065, .018], roughness=.49),
     'strip': dict(color=[.85, .95, 1], emissive=[.66, .93, 1]),
     'amber': dict(color=[1, .31, .035], emissive=[1, .21, .01]),
+    'cyan': dict(color=[.02,.58,.76], emissive=[.02,.61,.89]),
     'glass': dict(color=[.018, .095, .135], metallic=.6, roughness=.18),
 }
 
@@ -130,8 +131,9 @@ def services():
             p[key].pipe(x,3.61,0,.125,6)
             for z in (-2.72,0,2.72):
                 p['zinc' if i!=2 else 'basalt'].pipe(x,3.61,z,.158,.115)
-        p['basalt'].box(d*2.14,.28,0,.26,.56,6)
-        p['amber'].box(d*1.99,.23,0,.04,.055,4.67)
+        for z in (-2.32,2.32):
+            p['basalt'].box(d*2.14,.28,z,.26,.56,1.34)
+            p['amber'].box(d*1.99,.23,z,.04,.055,1.2)
     p['basalt'].box(0,4.06,0,2.64,.18,6)
     for d in (-1,1):
         p['zinc'].box(d*.72,3.93,0,.46,.13,4.1)
@@ -151,6 +153,50 @@ def bulkhead():
     return p
 
 
+def telemetry():
+    # Rack-width evacuation readout, scoped to one instrument bay.
+    p = defaultdict(Part)
+    p['basalt'].box(0,0,0,2.38,.83,.065,bevel=.075)
+    def mark(x,y,w,h,material='cyan',angle=0):
+        p[material].box(x,y,-.041,w,h,.014,angle)
+    mark(-.84,.319,.43,.042,'strip')
+    mark(-.475,.319,.21,.042,'amber')
+    for j in range(5):
+        mark(-.94,-.26+.098*j,.19,.015,'strip')
+        mark(-.62,-.26+.098*j,.11,.015)
+    for i in range(22):
+        h=.07+.12*(1+sin(i*.46))+.055*(1+cos(i*.98))
+        mark(-.38+.041*i,-.229+h/2,.024,h,'amber' if i in (4,5,16) else 'cyan')
+    for i in range(36):
+        a=tau*i/36
+        mark(.805+.225*cos(a),.225*sin(a),.067 if i%3==0 else .03,.013,
+             'amber' if i in range(3,9) else 'cyan',360*i/36)
+    mark(.86,.064,.175,.018,'strip',45)
+    mark(.805,0,.052,.052,'amber')
+    for n in range(10):
+        mark(-.32+n*.088,.31,.053,.019)
+    return p
+
+
+def landing():
+    p = defaultdict(Part)
+    for side in (-1,1):
+        p['ochre'].box(side*1.56,.012,0,.076,.022,8.94)
+        for i in range(12):
+            p['basalt'].box(side*2.35,.007,-4.06+i*.72,.42,.015,.33)
+            for j in range(4):
+                p['zinc'].box(side*2.35,.019,-4.18+i*.72+j*.079,.4,.012,.026)
+        for i in range(6):
+            p['porcelain'].box(side*1.74,.01,-3.87+i*1.5,.15,.02,.4)
+        for i in range(3):
+            p['ochre'].box(side*.29,.011,-2.61+i*.38,.59,.023,.09)
+    p['basalt'].box(0,-1.23,0,9.12,2.12,8.88)
+    for i in range(8):
+        p['zinc'].box(0,-.25-.15*i,-4.73-.38*i,4.62,.2,.4)
+        p['ochre'].box(0,-.146-.15*i,-4.89-.38*i,4.59,.01,.05)
+    return p
+
+
 def library(runtime):
     directory = runtime/'assets/steel'
     directory.mkdir(exist_ok=True, parents=True)
@@ -158,7 +204,7 @@ def library(runtime):
     unit = Part()
     unit.box(0,0,0,1,1,1)
     unit.save(directory/'unit.obj')
-    for generate in (portal, rib, deck, services, bulkhead):
+    for generate in (portal, rib, deck, services, bulkhead, telemetry, landing):
         name = generate.__name__
         kit[name] = []
         for finish, part in generate().items():

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import statistics
 import struct
+import sys
 import subprocess
 import tempfile
 
@@ -22,6 +23,8 @@ VARIANTS = {
     'AO': ['AO'],
     'Normal': ['NORMAL'],
     'Reflectance': ['REFLECTANCE'],
+    'Table': ['REFLECTANCE','TABLE'],
+    'StatisticalTable': ['COMPLETE','TABLE'],
     'Palette4': ['PALETTE', 'BINS=4'],
     'Palette8': ['PALETTE'],
     'Palette16': ['PALETTE', 'BINS=16'],
@@ -51,7 +54,7 @@ def quantiles(fp, n):
                                for col in signal.T]).T, axis=0)
 
 
-def prepare(library, output, pages):
+def prepare(library, output, pages, optics=None):
     import cbor2
     if not 256 <= pages <= 16384:
         raise ValueError('Use 256..16384 pages')
@@ -95,6 +98,21 @@ def prepare(library, output, pages):
             struct.pack_into('<II', data, 4256, side, side)
             data.extend(packed.tobytes())
             manifest[name].update(side=side, measured_channels='vista' in mip)
+    if optics:
+        sys.path.insert(0, str(HERE.parent))
+        from vista_optics_fit import isotropic, nnls, features, y
+        struct.pack_into('<I', data, 4264, len(data))
+        for i, name in enumerate(SPECIES):
+            source = optics/(name+'-train.npz')
+            with np.load(source) as train:
+                response = y(train)
+                c = nnls(features(train, 'h4'), response)
+                lut = isotropic(response).astype('<f2')
+            if lut.shape != (6,6,10) or not np.isfinite(lut).all():
+                raise ValueError('Unexpected LUT for '+name)
+            struct.pack_into('<4f', data, 4288+16*i, *c)
+            data.extend(lut.tobytes())
+            manifest[name]['optics'] = digest(source)
     (output/'jobs.bin').write_bytes(jobs)
     (output/'fields.bin').write_bytes(data)
     return manifest
@@ -103,13 +121,18 @@ def prepare(library, output, pages):
 def build(args):
     root = args.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
-    assets = prepare(args.library, root, args.pages)
+    ids = list(dict.fromkeys(['Ref', *(args.variants or VARIANTS)]))
+    tables = [k for k in ids if 'TABLE' in VARIANTS[k]]
+    if not args.optics:
+        if tables and args.variants:
+            raise ValueError('Table variants require --optics')
+        ids = [k for k in ids if k not in tables]
+    if len(ids) < 2:
+        raise ValueError('Provide at least one candidate')
+    assets = prepare(args.library, root, args.pages, args.optics)
     source = REPO/'tools/evolution/replay.cpp'
     subprocess.run(['cl','/nologo','/O2','/EHsc','/std:c++17',source,
                     '/Foreplay.obj','/Fereplay.exe','d3d12.lib','dxgi.lib'], cwd=root, check=True)
-    ids = list(dict.fromkeys(['Ref', *(args.variants or VARIANTS)]))
-    if len(ids) < 2:
-        raise ValueError('Provide at least one candidate')
     hashes = {}
     for name in ids:
         folder = root/name
@@ -133,7 +156,43 @@ def build(args):
     (root/'bench.json').write_text(json.dumps(meta,indent=2))
 
 
-def validate(raw, pages, name):
+def check_response(values, raw, pages, name, fields):
+    # Reconstruct both response forms independently at sparse probe directions.
+    probes = np.arange(0, pages*64, max(1, pages//4))
+    moments = np.memmap(raw, '<f4', 'r', offset=pages*1024, shape=(pages,37))
+    weights = moments[probes//64, :3] * [.55,.32,.13]
+    weights /= weights.sum(axis=1,keepdims=True)
+    light = values[probes, 1:].astype('f8')
+    k = (probes//64//128 - pages//256)*4 + probes%64//16
+    z = np.mod((k+.81)*(1/32)*.7, 1.)-.5
+    view = np.column_stack([np.full_like(z, -.8), np.full_like(z, .15), z])
+    view /= np.linalg.norm(view, axis=1, keepdims=True)
+    if name == 'Reflectance':
+        coeff = np.memmap(fields, '<f4', 'r', offset=4288, shape=(3,4))
+        cosine = np.einsum('ij,ij->i',light,view)
+        basis = np.column_stack([light[:,1],np.ones_like(z),np.maximum(0.,-cosine)**4,
+                                 (.5+.5*cosine)**2])
+        expected = np.sum(basis*(weights@coeff), axis=1)
+    else:
+        offset = int(np.memmap(fields, '<u4', 'r', offset=4264, shape=1)[0])
+        lut = np.memmap(fields, '<f2', 'r', offset=offset, shape=(3,6,6,10))
+        phi = np.arctan2(light[:,2],light[:,0])-np.arctan2(view[:,2],view[:,0])
+        position = np.column_stack([np.clip(6*view[:,1]-.5,0,5),
+                                    np.clip(6*light[:,1]-.5,0,5),phi*5/np.pi-.5])
+        base = np.floor(position).astype(int)
+        delta = position-base
+        expected = np.zeros_like(z)
+        for bit in np.ndindex(2,2,2):
+            i,j,k = ((base+bit) % [6,6,10]).T
+            coefficient = (weights*lut[:,i,j,k].T).sum(axis=1)
+            expected += np.prod(np.where(bit,delta,1.-delta),axis=1)*coefficient
+    error = float(np.max(abs(expected-values[probes,0])))
+    if not np.isfinite(error) or error > 2e-4:
+        raise ValueError(f'{name} transfer error {error}')
+    return error
+
+
+def validate(raw, pages, name, fields):
     values = np.fromfile(raw, '<f4', count=pages*256).reshape(-1, 4)
     if values.shape != (pages*64, 4) or not np.isfinite(values).all() or np.ptp(values) == 0:
         raise ValueError('Non-finite or empty result for '+name)
@@ -145,10 +204,13 @@ def validate(raw, pages, name):
         raise ValueError('AO outside visibility bounds')
     if name == 'Normal' and not np.allclose(np.linalg.norm(values[:, :3],axis=1), 1., atol=.0001):
         raise ValueError('Invalid normal')
-    if name in ('Statistical','Projected') and values.min() < 0:
+    if name in ('Statistical','StatisticalTable','Projected') and values.min() < 0:
         raise ValueError('Negative light or roughness')
-    return dict(mean=values.mean(axis=0,dtype='f8').tolist(),
-                sha256=hashlib.sha256(values).hexdigest())
+    stats = dict(mean=values.mean(axis=0,dtype='f8').tolist(),
+                 sha256=hashlib.sha256(values).hexdigest())
+    if name in ('Reflectance','Table'):
+        stats['peak_transfer_error'] = check_response(values,raw,pages,name,fields)
+    return stats
 
 
 def measure(args):
@@ -174,7 +236,7 @@ def measure(args):
                 raise ValueError('Missing samples for '+name)
             if any(int(r['unstable_bytes']) for r in subset):
                 raise ValueError('Unwritten bytes or nondeterministic output for '+name)
-            stats = validate(Path(f'{prefix}-{name}.raw'), meta['pages'], name)
+            stats = validate(Path(f'{prefix}-{name}.raw'), meta['pages'], name, root/'fields.bin')
             for stage in ['bake','detail','total']:
                 samples = [float(r[stage+'_us']) for r in subset if int(r['round'])>=0]
                 stats[stage+'_us'] = statistics.median(samples)
@@ -194,6 +256,7 @@ if __name__ == '__main__':
     a = commands.add_parser('build')
     a.add_argument('output', type=Path)
     a.add_argument('library', type=Path)
+    a.add_argument('--optics', type=Path, help='Vista optics training directory')
     a.add_argument('--pages', type=int, default=8192)
     a.add_argument('--variants', nargs='+', choices=VARIANTS)
     a.set_defaults(run=build)

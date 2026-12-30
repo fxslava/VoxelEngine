@@ -74,6 +74,31 @@ float3 palette(float3 weights,float value) {
 float4 profile(uint i) {
     return asfloat(Fields.Load4(profiles+16*i));
 }
+// Experimental 720-byte per-species transfer, in the same axis order
+// and cell-center convention as vista_optics_fit.sample_lut.
+float sampleLut(uint start,float3 q) {
+    uint3 base=uint3(floor(q));
+    float3 f=frac(q);
+    float result=0;
+    [unroll] for(uint i=0;i<8;i++) {
+        uint3 corner=(i>>uint3(0,1,2))&1u;
+        uint3 index=min(base+corner,uint3(5,5,10));
+        uint address=start+2*((index.x*6+index.y)*10+(index.z%10));
+        uint bits=Fields.Load(address&~3u);
+        float3 w=lerp(1.-f,f,float3(corner));
+        result+=w.x*w.y*w.z*f16tof32(bits>>((address&2)*8));
+    }
+    return result;
+}
+float transfer(float3 weights,float3 L,float3 V) {
+    float angle=atan2(L.z,L.x)-atan2(V.z,V.x);
+    float3 q=float3(clamp(6.*float2(V.y,L.y)-.5,0.,5.),
+                    10.*frac(angle*.159154943091895-.05));
+    uint start=Fields.Load(4264);
+    float result=0;
+    [unroll] for(uint i=0;i<3;i++) result+=weights[i]*sampleLut(start+720*i,q);
+    return result;
+}
 float visibility(float mass,float density,float footprint) {
     return max(.27,exp2(-mass*density*(.2+.8*footprint)));
 }
@@ -103,7 +128,11 @@ void Detail(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     float3 L=normalize(float3(uv*2.-1.,.36).xzy);
     float3 V=normalize(float3(-.8,.15,uv.y-.5));
     float4 coeff=profile(0)*blend.x+profile(1)*blend.y+profile(2)*blend.z;
+#if TABLE
+    float light=transfer(blend,L,V);
+#else
     float light=vistaResponse(coeff,saturate(L.y),saturate(V.y),dot(L,V));
+#endif
 #if GRAIN
     result=g;
 #elif CLUSTER
@@ -134,4 +163,3 @@ void Detail(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
 #endif
     Pool.Store4((64*slot+lane)*16,asuint(result));
 }
-

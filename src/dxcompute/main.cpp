@@ -182,7 +182,10 @@ void enableDiagnostics(bool layer, bool validate) {
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dred)))) {
         dred->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
         dred->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-        LOG_INFO("DRED breadcrumbs and page faults enabled");
+        ComPtr<ID3D12DeviceRemovedExtendedDataSettings1> contexts;
+        if (SUCCEEDED(dred.As(&contexts)))
+            contexts->SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        LOG_INFO("DRED breadcrumbs and page faults enabled, contexts={}",bool(contexts));
     } else LOG_WARN("DRED unavailable");
 }
 
@@ -193,7 +196,9 @@ int runSession(int argc, wchar_t** argv) {
     ComPtr<ID3D12InfoQueue> info;
     try {
         // A scene name must never select the legacy read-only viewer.
-        bool mountain = false, debugRequested = false, gpuValidation = false, dred = false;
+        bool mountain = false, debugRequested = false, gpuValidation = false;
+        const char* setting = std::getenv("ISOLITH_DRED");
+        bool dred = setting && std::string_view(setting)=="1";
         for (int i = 1; i < argc; ++i) {
             const std::wstring_view arg = argv[i];
             if (arg == L"--import-mountain") mountain = true;

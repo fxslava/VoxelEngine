@@ -76,7 +76,8 @@ void createStream(std::vector<rhi::ShaderMacro> defines) {
     LOG_INFO("[MaterialGPU] reduction={} aggregate={} rawReadback=0 indirect=true",reduction,aggregate);
 }
 
-void executeStream(List* cmd,Ring& target,U listUav,bool reset) {
+void executeStream(rhi::d3d12CommandList& list,Ring& target,U listUav,bool reset) {
+    auto* cmd=list.getGraphicsCommandList();
     auto bindArgs=[&](U a,U b,U c,U d){
         U constants[]={a,b,c,d};
         cmd->SetComputeRoot32BitConstants(0,4,constants,0);
@@ -98,6 +99,7 @@ void executeStream(List* cmd,Ring& target,U listUav,bool reset) {
     auto stamp=[&](U i) {
         if(timing) cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,target.row.queryIndex+i);
     };
+    list.setMarker(190,130,80,"Material planning");
     uploadFields(target);
     barrier(cmd,table.getNative(),psRead,write);
     {
@@ -135,6 +137,7 @@ void executeStream(List* cmd,Ring& target,U listUav,bool reset) {
         bindArgs(stream.jobRead.index,target.fieldView.index,poolWrite.index,heightWrite.index);
         cmd->SetPipelineState(fieldSource.stack.active()?authoredBake:bake);
         stamp(0);
+        list.setMarker(190,130,80,"Camera generation");
         invoke(0);
         stamp(1);
         // Same generator, immutable field upload and atlas. Partition jobs
@@ -142,6 +145,7 @@ void executeStream(List* cmd,Ring& target,U listUav,bool reset) {
         // GPCommit has assigned disjoint physical slots to each dispatch.
         bindArgs(stream.jobRead.index|0x80000000u,target.fieldView.index,poolWrite.index,heightWrite.index);
         stamp(4);
+        list.setMarker(190,130,80,"BrushFirst generation");
         invoke(192);
         stamp(5);
     }
@@ -152,6 +156,7 @@ void executeStream(List* cmd,Ring& target,U listUav,bool reset) {
         sync();
         bindArgs(0,stream.state.index,tableWrite.index,0);
         run(stream.clearMap,4096);
+        list.setMarker(190,130,80,"Material directory scatter");
         run(stream.publish,(atlas.decoded.capacity()+255)/256);
         barrier(cmd,table.getNative(),write,psRead);
     }
@@ -160,10 +165,12 @@ void executeStream(List* cmd,Ring& target,U listUav,bool reset) {
         bindArgs(stream.jobRead.index,stream.state.index,stream.repairWrite.index,stream.argWrite.index);
         if(stream.audit) run(stream.audit,(atlas.decoded.capacity()+255)/256);
         stamp(2);
+        list.setMarker(190,130,80,"Material repairs");
         run(stream.repair,target.row.budget);
         run(stream.detailArgs,1);
         barrier(cmd,stream.args.getNative(),write,indirect);
         barrier(cmd,stream.repairs.getNative(),write,csRead);
+        list.setMarker(190,130,80,"Material gradients and AO");
         cmd->SetPipelineState(fieldSource.stack.active()?authoredDetail:detail);
         for(U offset=0,i=0;offset<atlas.decoded.capacity();offset+=65535,++i) {
             bindArgs(stream.repairRead.index,target.fieldView.index,poolWrite.index,offset);

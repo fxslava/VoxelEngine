@@ -202,7 +202,10 @@ class MaterialPass {
         if(traceTerrainOwners()) feedbackDefines.push_back({L"ISOLITH_GEO_OWNERS",L"1"});
         if(traceTerrainDepth()) feedbackDefines.push_back({L"ISOLITH_GEO_DEPTH",L"1"});
         if(strategies) {
-            controller.initialize();
+            D3D12_FEATURE_DATA_ARCHITECTURE architecture{};
+            const bool uma=SUCCEEDED(device->getNativeDevice()->CheckFeatureSupport(
+                D3D12_FEATURE_ARCHITECTURE,&architecture,sizeof architecture)) && architecture.UMA;
+            controller.initialize(uma);
             LOG_INFO("[BrushFirst] generation_us={} preparation_us={} combined_us={}",
                      brushFirst.generationUs,brushFirst.preparationUs,brushFirst.combinedUs);
             feedbackDefines.push_back({L"W6_MOTION",L"1"});
@@ -1072,7 +1075,7 @@ public:
                     cmd->SetPipelineState(stream.compact);
                     vgtrace::dispatch(cmd,gx,gy,1);
                 }
-                executeStream(cmd,target,constants[2],reset);
+                executeStream(list,target,constants[2],reset);
             } else
 #endif
             {

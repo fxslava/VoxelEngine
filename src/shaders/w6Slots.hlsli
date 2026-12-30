@@ -3,6 +3,9 @@
 // Zero is the only empty tag. Signed right shifts select negative chunks
 // by floor division. Each level has its own independent sparse directory.
 uint w6Directory(int3 key,uint lod,uint mask) {
+    // Byte offsets address 16-byte entries in a power-of-two table.
+    // Reject malformed masks before the inclusive probe counter can wrap.
+    if(mask>=0x0fffffffu || (mask&(mask+1u))!=0) return 0;
     uint h=w6Hash(key,lod);
     [loop] for(uint n=0;n<=mask;++n) {
         uint4 entry=W6_TABLE.Load4(16+((h+n)&mask)*16);

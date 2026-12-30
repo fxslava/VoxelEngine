@@ -53,6 +53,7 @@ Set-Location -LiteralPath $integrationPath
     [void][IO.Directory]::CreateDirectory($env:TEMP)
     $env:ISOLITH_ASSET_MAP="$runtimePath\assets.tsv"
     $env:ISOLITH_VSYNC='0'
+    $env:ISOLITH_DRED='1'
     if($Mode -eq 'Physics') {
         $env:ISOLITH_CONTACT='nested'
         $env:ISOLITH_CONTACT_BODY='local'

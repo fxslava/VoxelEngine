@@ -524,6 +524,23 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
                               n,p->BreadcrumbCount,p->pCommandHistory ? int(p->pCommandHistory[n]) : -1);
                 }
             }
+            Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedData1> extended;
+            D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 events{};
+            if(SUCCEEDED(dred.As(&extended)) && SUCCEEDED(extended->GetAutoBreadcrumbsOutput1(&events))) {
+                for(auto* node=events.pHeadAutoBreadcrumbNode; node; node=node->pNext) {
+                    if(!node->pLastBreadcrumbValue || !node->pBreadcrumbContexts) continue;
+                    const UINT done=*node->pLastBreadcrumbValue;
+                    if(done>=node->BreadcrumbCount) continue;
+                    const D3D12_DRED_BREADCRUMB_CONTEXT* last=nullptr;
+                    for(UINT i=0;i<node->BreadcrumbContextsCount;++i) {
+                        auto& entry=node->pBreadcrumbContexts[i];
+                        if(entry.pContextString && entry.BreadcrumbIndex<=done &&
+                            (!last || entry.BreadcrumbIndex>=last->BreadcrumbIndex)) last=&entry;
+                    }
+                    if(last) LOG_ERROR("DRED list={} marker[{}]={}",static_cast<const void*>(node->pCommandList),
+                                       last->BreadcrumbIndex,narrow(last->pContextString));
+                }
+            }
             D3D12_DRED_PAGE_FAULT_OUTPUT fault{};
             const auto faultResult = dred->GetPageFaultAllocationOutput(&fault);
             LOG_ERROR("DRED page fault hr={:#x} address={:#x}", unsigned(faultResult),fault.PageFaultVA);

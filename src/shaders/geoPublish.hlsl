@@ -27,7 +27,16 @@ void InitStamp(uint i:SV_DispatchThreadID) {
 [numthreads(1,1,1)]
 void BakeArgs() {
     uint cameraJobs=State.Load(68);
-    uint edits=State.Load(0)-cameraJobs;
+    uint total=State.Load(0);
+    uint cameraLimit=min(uint(cine[3].z),GP_MAX_JOBS);
+    uint editLimit=min(uint(cine[4].z),GP_MAX_JOBS-cameraLimit);
+    // Fail closed on an invalid append counter. Never feed an unsigned
+    // subtraction underflow or an out-of-range start into ExecuteIndirect.
+    if(cameraJobs>cameraLimit || total<cameraJobs || total-cameraJobs>editLimit) {
+        State.InterlockedOr(12,64u);
+        total=cameraJobs=0;
+    }
+    uint edits=total-cameraJobs;
     DispatchBuffer.Store3(0,uint3(cameraJobs,1,1));
     DispatchBuffer.Store3(GP_EDIT_DISPATCH,uint3(edits,1,1));
     State.Store(GP_PUBLISHED,edits);
@@ -90,7 +99,7 @@ void Repairs(uint group:SV_GroupID,uint lane:SV_GroupIndex) {
 
 [numthreads(1,1,1)]
 void DetailArgs() {
-    uint count=State.Load(128);
+    uint count=min(State.Load(128),min(uint(cine[3].y),GP_MAX_SLOTS));
     [unroll] for(uint j=0;j<9;++j) {
         uint first=j*65535u;
         DispatchBuffer.Store3(16*j,uint3(min(65535u,max(first,count)-first),1,1));

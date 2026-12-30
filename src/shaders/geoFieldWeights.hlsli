@@ -1,4 +1,7 @@
 uint geoFind(int3 key,uint mask,uint directory) {
+    // Byte offsets address 16-byte entries in a power-of-two table.
+    // Reject malformed masks before the inclusive probe counter can wrap.
+    if(mask>=0x0fffffffu || (mask&(mask+1u))!=0) return 0;
     uint3 b=asuint(key);
     uint index=(b.x*73856093u^b.y*19349663u^b.z*83492791u)&mask;
     [loop] for(uint j=0;j<=mask;j++) {

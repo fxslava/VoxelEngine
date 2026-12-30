@@ -507,6 +507,23 @@ namespace dxcompute {
         }
     }
 
+    void Density::captureContact(const entt::registry& scene, const CsgTree* model) {
+        settings_ = core::SceneSerializer::voxelSettingsOf(scene);
+        if (auto reason = checkSources(scene, settings_); !reason.empty()) throw std::runtime_error(reason);
+        config_ = {settings_.worldMin, settings_.worldMax, settings_.gridX, settings_.gridY, settings_.gridZ};
+        if (model) tree_ = *model;
+        else tree_.rebuild(scene, csgContextFromSettings(settings_));
+        tree_.detachRegistry();
+        bounds_ = live_ = tree_.worldBounds();
+        layers_ = sources(scene, true);
+        updateBounds();
+    }
+
+    void Density::prepareContact(ID3D12Device* device) {
+        if (auto reason = checkProgram(tree_); !reason.empty()) throw std::runtime_error(reason);
+        createPipeline(device);
+    }
+
     void Density::initializeBake(ID3D12Device* device, const SvoWorldConfig& world,
                                  CsgTree tree, uint64_t layer) {
         config_ = world;

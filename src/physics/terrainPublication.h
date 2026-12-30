@@ -103,6 +103,14 @@ namespace physics {
             count = 0;
         }
 
+        // Called only by the step owner. An obsolete queued request can be
+        // reclaimed without waiting for a worker or dispatching obsolete work.
+        bool current(const TerrainTicket& ticket) {
+            auto* page = owner(ticket);
+            return page && !page->superseded && page->state.inFlight &&
+                   page->state.desiredRevision == ticket.revision && match(ticket);
+        }
+
         // A cancelled or failed producer must return its ticket exactly once.
         bool discard(const TerrainTicket& ticket) {
             auto* job = match(ticket);

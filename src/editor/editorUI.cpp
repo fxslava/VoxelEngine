@@ -1,4 +1,5 @@
 ﻿#include "editor/editorUI.h"
+#include "editor/input/sectionReplay.h"
 #include "editor/terrainPanel.h"
 #include "core/fields.h"
 #include "core/graphicsOptions.h"
@@ -476,7 +477,8 @@ namespace editor {
         }
 #endif
         input.canPlay = !kProceduralEditor;
-        input.captured |= view.gizmoActive || (scene && scene->fileBusy());
+        input.captured |= viewportPanel.manipulating() || sceneHierarchy.splines.dragging() ||
+            (view.gizmoActive && (ImGui::IsMouseDown(0) || ImGui::IsMouseReleased(0))) || (scene && scene->fileBusy());
         static const bool trace = std::getenv("ISOLITH_TRACE_INPUT") != nullptr;
         static unsigned traceBudget = 16384;
         const auto previous = keyboard.pressId();
@@ -533,10 +535,13 @@ namespace editor {
             sceneHierarchy.selectAt(2*x/size.x-1,1-2*y/size.y,toggle,cycle);
         }
         if (keyboard.consume(EditorAction::Pick)) viewportPanel.pickAtPointer();
-        if (keyboard.consume(EditorAction::Activate)) {
-            sceneHierarchy.splines.finish();
-            viewportPanel.setSculptMode(true);
-        }
+        using Mode=ViewportPanel::Mode;
+        viewportPanel.temporarySelection(keyboard.active(EditorAction::TemporarySelection));
+        // Active captures receive cancellation before this idle transition.
+        if (keyboard.consume(EditorAction::SelectMode) ||
+            (!held && !input.busy && !keyboard.modalActive() && keyboard.consume(EditorAction::Cancel)))
+            viewportPanel.switchMode(Mode::Selection);
+        if (keyboard.consume(EditorAction::Activate)) viewportPanel.switchMode(Mode::Brushes);
         if (keyboard.consume(EditorAction::Rename)) sceneHierarchy.renameSelection();
 
         if (keyboard.consume(EditorAction::NewScene))    newScene();
@@ -550,9 +555,9 @@ namespace editor {
             else modeToggleRequested = true;
         }
 
-        if (keyboard.consume(EditorAction::GizmoTranslate)) viewportPanel.setOperation(kGizmoTranslate);
-        if (keyboard.consume(EditorAction::GizmoRotate))    viewportPanel.setOperation(kGizmoRotate);
-        if (keyboard.consume(EditorAction::GizmoScale))     viewportPanel.setOperation(kGizmoScale);
+        if (keyboard.consume(EditorAction::GizmoTranslate)) viewportPanel.switchMode(Mode::Transform,kGizmoTranslate);
+        if (keyboard.consume(EditorAction::GizmoRotate))    viewportPanel.switchMode(Mode::Transform,kGizmoRotate);
+        if (keyboard.consume(EditorAction::GizmoScale))     viewportPanel.switchMode(Mode::Transform,kGizmoScale);
 
         if (keyboard.consume(EditorAction::ToggleGizmoSpace)) {
             viewportPanel.setLocalSpace(!viewportPanel.isLocalSpace());
@@ -814,27 +819,32 @@ namespace editor {
 #ifdef VOXEL_DX12_ONLY
             const bool available=terrain && camera && currentMode==EditorMode::Edit &&
                 !terrain->busy() && !(scene && scene->fileBusy()) && !keyboard.modalActive() &&
+                !viewportPanel.manipulating() && !sceneHierarchy.splines.dragging() && !keyboard.strokeDown() &&
+                !ImGui::IsMouseDown(1) && !ImGui::IsMouseDown(2) &&
                 !viewportPanel.sectionGizmo.dragging() && !viewportPanel.boxGizmo.dragging();
             ImGui::BeginDisabled(!available);
-            auto manipulator=[&](const char* title,int operation,EditorAction key) {
-                bool on=!viewportPanel.isSculptMode() && !viewportPanel.isPickMode() &&
-                    !sceneHierarchy.splines.active() && viewportPanel.operation()==operation;
-                if(on) ImGui::PushStyleColor(ImGuiCol_Button,kAccentDim);
-                if(ImGui::Button(title)) {
-                    sceneHierarchy.splines.finish();
-                    viewportPanel.setSculptMode(false);
-                    viewportPanel.setPickMode(false);
-                    viewportPanel.setOperation(operation);
-                    viewportPanel.workspace.focusViewport=true;
+            using Mode=ViewportPanel::Mode;
+            auto tool=[&](const char* title,Mode mode,int operation,EditorAction key,SectionReplay::Widget id) {
+                const bool on=viewportPanel.editMode()==mode && !viewportPanel.isPickMode() &&
+                    !sceneHierarchy.splines.active() && (!operation || viewportPanel.operation()==operation);
+                if(on) {
+                    ImGui::PushStyleColor(ImGuiCol_Button,rgba(88,213,205));
+                    ImGui::PushStyleColor(ImGuiCol_Text,rgba(10,25,29));
                 }
-                if(on) ImGui::PopStyleColor();
+                if(ImGui::Button(title)) viewportPanel.switchMode(mode,operation);
+                if(on) ImGui::PopStyleColor(2);
+                sectionReplay().widget(id);
                 ImGui::SetItemTooltip("%s    %s",title,keyboard.labelFor(key));
             };
-            manipulator("Move",kGizmoTranslate,EditorAction::GizmoTranslate);
+            tool("Selection",Mode::Selection,0,EditorAction::SelectMode,SectionReplay::Selection);
             ImGui::SameLine();
-            manipulator("Rotate",kGizmoRotate,EditorAction::GizmoRotate);
+            tool("Move",Mode::Transform,kGizmoTranslate,EditorAction::GizmoTranslate,SectionReplay::Move);
             ImGui::SameLine();
-            manipulator("Scale",kGizmoScale,EditorAction::GizmoScale);
+            tool("Rotate",Mode::Transform,kGizmoRotate,EditorAction::GizmoRotate,SectionReplay::Rotate);
+            ImGui::SameLine();
+            tool("Scale",Mode::Transform,kGizmoScale,EditorAction::GizmoScale,SectionReplay::Scale);
+            ImGui::SameLine();
+            tool("Brushes",Mode::Brushes,0,EditorAction::Activate,SectionReplay::Brushes);
             bool wasBrushing=viewportPanel.isSculptMode();
             if(terrain && camera) terrain->toolbar(*camera,viewportPanel,keyboard);
             if(!wasBrushing && viewportPanel.isSculptMode()) sceneHierarchy.splines.finish();
@@ -1144,7 +1154,22 @@ namespace editor {
                 } else ImGui::TextColored(rgba(255,156,80),"Sculpt    %s",terrain->targetLabel().c_str());
             } else
 #endif
-            ImGui::TextDisabled(currentMode == EditorMode::Play ? "Simulating" : "Ready");
+            ImGui::TextDisabled("%s",currentMode == EditorMode::Play ? "Simulating" :
+                viewportPanel.editMode()==ViewportPanel::Mode::Transform ?
+                (viewportPanel.operation()==kGizmoTranslate?"Move":viewportPanel.operation()==kGizmoRotate?"Rotate":"Scale") : "Selection");
+            ImGui::SameLine();
+            using A=EditorAction;
+            if(ImGui::IsMouseDown(1) && !keyboard.strokeDown() && !keyboard.modalActive())
+                ImGui::TextDisabled("Camera    WASD + QE");
+            else if(keyboard.modalActive())
+                ImGui::TextDisabled("%s confirm   %s cancel",keyboard.labelFor(A::ConfirmModal),keyboard.labelFor(A::CancelModal));
+            else if(viewportPanel.isSculptMode())
+                ImGui::TextDisabled("%s radius   %s strength   %s hardness   %s cancel",
+                    keyboard.labelFor(A::AdjustRadius),keyboard.labelFor(A::AdjustStrength),
+                    keyboard.labelFor(A::AdjustHardness),keyboard.labelFor(A::Cancel));
+            else ImGui::TextDisabled("%s select   %s move   %s rotate   %s scale   %s brushes",
+                keyboard.labelFor(A::SelectMode),keyboard.labelFor(A::GizmoTranslate),keyboard.labelFor(A::GizmoRotate),
+                keyboard.labelFor(A::GizmoScale),keyboard.labelFor(A::Activate));
 
             ImGui::SameLine();
             ImGui::TextDisabled("|");

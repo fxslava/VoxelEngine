@@ -555,6 +555,7 @@ struct TerrainPanel::Impl : BrushController {
 
     void masksUI(const EditorScene& scene) {
         using namespace core::masks;
+        using Mode=core::masks::Mode;
         const auto viewState=view();
         const auto* binding=scene.registry().ctx().find<Binding>();
         const auto* colorBinding=scene.registry().ctx().find<ColorBinding>();

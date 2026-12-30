@@ -19,7 +19,7 @@ public:
     void enqueueBrush(ImGuiIO&);
     void input(uint64_t,EditorRenderer&,ViewportPanel&);
     void sample(uint64_t,const ViewportPanel&,const EditorCamera&);
-    enum Widget { Toggle, Paint, Sphere, Recenter, Box, InvertBox, Sculpt, Count };
+    enum Widget { Toggle, Paint, Sphere, Recenter, Box, InvertBox, Sculpt, Selection, Move, Rotate, Scale, Brushes, Count };
     void widget(Widget);
 private:
     int brushFrame=0;

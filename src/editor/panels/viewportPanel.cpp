@@ -128,7 +128,7 @@ namespace editor {
                 }
 #ifdef VOXEL_DX12_ONLY
                 const auto& inspection=core::fields::overlay();
-                const bool canInspect=!pickMode && !gizmoWasUsing && !(splines && splines->active()) &&
+                const bool canInspect=!pickMode && !manipulating() && !(splines && splines->active()) &&
                     scene && !scene->fileBusy();
                 const bool allow=viewportState.hovered && !(keys && (keys->strokeDown() || keys->modalActive()));
                 if (inspection.box.enabled && canInspect)
@@ -342,6 +342,27 @@ namespace editor {
 
 #ifdef ENGINE_EDITOR
 
+    void ViewportPanel::switchMode(Mode mode,int op) {
+        if(!brushes || manipulating() || (keys && (keys->strokeDown() || keys->modalActive()))) return;
+#ifdef VOXEL_DX12_ONLY
+        if(sectionGizmo.dragging() || boxGizmo.dragging()) return;
+#endif
+        if(splines && splines->dragging()) return;
+        if(splines) splines->finish();
+        pickMode=false;
+        if(mode==Mode::Brushes) {
+            brushes->select(brushes->lastBrush());
+            workspace.brushes(isFieldMode(),true);
+        } else if(mode==Mode::Transform) {
+            brushes->selectTransform(op);
+            workspace.inspect(DetailsKind::Object);
+        } else {
+            brushes->deactivate();
+            workspace.inspect(DetailsKind::Object);
+        }
+        workspace.focusViewport=true;
+    }
+
     void ViewportPanel::drawGizmo(const XMMATRIX& view, const XMMATRIX& projection) {
         const auto closeGesture = [this]() {
             if (gizmoWasUsing && undo && gizmoTargetUuid != 0) {
@@ -351,7 +372,25 @@ namespace editor {
             gizmoTargetUuid = 0;
         };
 
-        if (isSculptMode() || pickMode || !scene || !scene->hasSelection() || !manipulationEnabled ||
+        const auto& io=ImGui::GetIO();
+        if(gizmoWasUsing && (io.AppFocusLost || ImGui::IsKeyPressed(ImGuiKey_Escape,false))) {
+            if(undo && gizmoTargetUuid)
+                undo->cancelInteraction(EditorUndo::interactionKey<core::transform>(gizmoTargetUuid));
+            gizmoTargetUuid=0;
+            gizmoWasUsing=false;
+            cancellingGizmo=true;
+            ImGuizmo::Enable(false);
+            ImGuizmo::Enable(true);
+        }
+        if(cancellingGizmo) {
+            cancellingGizmo=io.MouseDown[0];
+            viewportState.gizmoActive=true;
+            return;
+        }
+        if(!gizmoWasUsing && (io.MouseDown[1] || io.MouseDown[2] || io.WantTextInput ||
+           ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup))) return;
+        if ((editMode()!=Mode::Transform && !(splines && splines->active())) ||
+            isSculptMode() || pickMode || !scene || !scene->hasSelection() || !manipulationEnabled ||
             scene->fileBusy() || scene->locked(scene->selection())) {
             closeGesture();
             return;
@@ -405,6 +444,7 @@ namespace editor {
                                   : XMMatrixMultiply(tf->getMatrix(),parentFrame);
         XMStoreFloat4x4(&model,world);
 
+        const int gizmoOperation=this->operation();
         const auto operation = static_cast<ImGuizmo::OPERATION>(gizmoOperation);
 
         const ImGuizmo::MODE mode =
@@ -547,13 +587,13 @@ namespace editor {
             }
 #ifndef VOXEL_DX12_ONLY
             const auto modeButton = [this](const char* label, int operation, const char* tooltip, EditorAction action) {
-                const bool active = (!splines || !splines->active()) && gizmoOperation == operation;
+                const bool active = (!splines || !splines->active()) && editMode()==Mode::Transform && this->operation()==operation;
                 if (active) {
                     ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
                 }
                 if (ImGui::Button(label)) {
                     if (splines) splines->finish();
-                    gizmoOperation = operation;
+                    switchMode(Mode::Transform,operation);
                 }
                 if (active) ImGui::PopStyleColor();
 
@@ -568,7 +608,8 @@ namespace editor {
             ImGui::TextDisabled("|");
             ImGui::SameLine();
 #endif
-            ImGui::BeginDisabled(gizmoOperation == kGizmoScale && !(splines && splines->active()));
+            if(editMode()==Mode::Transform || (splines && splines->active())) {
+            ImGui::BeginDisabled(this->operation() == kGizmoScale && !(splines && splines->active()));
             if (ImGui::Button(localSpace ? "Local" : "World")) {
                 localSpace = !localSpace;
             }
@@ -578,6 +619,7 @@ namespace editor {
             ImGui::SameLine();
             ImGui::Checkbox("Snap", &snapping);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Snap to increments    %s", keys->labelFor(EditorAction::ToggleSnap));
+            }
 
 #ifndef VOXEL_DX12_ONLY
             ImGui::SameLine();

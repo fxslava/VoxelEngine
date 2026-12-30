@@ -57,7 +57,19 @@ def check_brush(rows):
     check(val(117,'stroke') and not val(131,'stroke'), 'Incomplete field stroke')
     check(all(val(a,'revision')<val(b,'revision') for a,b in
               ((111,132),(132,138),(138,144),(144,150),(150,156))), 'Field history lost')
-    check(val(161,'sculpt') and val(168,'sculpt'), 'B reactivation')
+    check(val(94,'paint') and val(95,'paint'), 'Move stole a stroke')
+    for n,op in [(161,7),(166,120),(171,896),(218,7),(223,120),(228,896)]:
+        check(val(n,'mode')==1 and val(n,'operationId')==op, f'Transform at {n}')
+    for n in (176,186,213,238):
+        check(val(n,'mode')==0, f'Selection at {n}')
+    for n in (181,200,233):
+        check(val(n,'paint') and val(n,'field')==val(92,'field') and
+              val(n,'radius')==val(92,'radius') and val(n,'operation')==2, f'Restore paint at {n}')
+    check(all(val(n,'paint') for n in range(189,200)), 'Camera keys changed mode')
+    check(val(200,'yaw')!=val(188,'yaw') and val(200,'x')!=val(188,'x'), 'No flight')
+    check(all(val(n,'section') and val(n,'view')==3 for n in range(210,257)),
+          'Mode reset inspection or visualization')
+    check(val(243,'sculpt') and val(248,'mode')==1 and val(255,'sculpt'), 'Restore sculpt')
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
@@ -71,7 +83,7 @@ def main():
             exercise(runtime,out,case)
             continue
         pose=[0,69.94,-30,.30,6]
-        frames={'workspace':165, 'brush':172}.get(case,142)
+        frames={'workspace':165, 'brush':264}.get(case,142)
         check(run(runtime,out,'assets/scenes/Mountain.scene',frames,pose,
                   section_input=case,shots=True), str(out))
         with (out/'input.csv').open() as f:

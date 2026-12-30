@@ -128,8 +128,12 @@ namespace editor {
         ImVec2 imageOrigin() const { return imageTopLeft; }
         ImVec2 imageExtent() const { return imageSize; }
 
-        void setOperation(int imGuizmoOperation) { gizmoOperation = imGuizmoOperation; }
-        int  operation() const { return gizmoOperation; }
+        using Mode = BrushController::Mode;
+        Mode editMode() const { return brushes?brushes->mode():Mode::Selection; }
+        bool manipulating() const { return gizmoWasUsing || cancellingGizmo; }
+        void switchMode(Mode mode,int operation=0);
+        void temporarySelection(bool held) { if(brushes) brushes->temporarySelection(held); }
+        int operation() const { return brushes?brushes->operation():kGizmoTranslate; }
 
         bool isLocalSpace() const { return localSpace; }
         void setLocalSpace(bool enabled) { localSpace = enabled; }
@@ -194,7 +198,7 @@ namespace editor {
         EditorUndo* undo = nullptr;
         SplineEditor* splines = nullptr;
 
-        bool gizmoWasUsing = false;
+        bool gizmoWasUsing = false, cancellingGizmo=false;
 
         uint64_t gizmoTargetUuid = 0;
 
@@ -204,7 +208,6 @@ namespace editor {
         ImVec2 imageTopLeft{ 0.0f, 0.0f };
         ImVec2 imageSize{ 0.0f, 0.0f };
 
-        int gizmoOperation = 7;
 
         bool localSpace = true;
         bool snapping = false;

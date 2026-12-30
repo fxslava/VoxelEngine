@@ -11,6 +11,7 @@ namespace editor {
 class BrushController {
     using A = EditorAction;
 public:
+    enum class Mode { Selection, Transform, Brushes };
     enum class Family { None, Sculpt, Scalar, Color, Material, Distribution };
     enum class Phase { Idle, Armed, Suspended, Drawing, Finishing };
     enum class Event { None, Begin, Update, Complete, Cancel };
@@ -47,9 +48,27 @@ public:
         }
     } paint;
 #endif
-    Family family() const { return selected; }
-    bool armed() const { return selected!=Family::None; }
-    bool painting() const { return selected==Family::Scalar || selected==Family::Color; }
+    Mode mode() const { return currentMode; }
+    Family family() const { return armed()?selected:Family::None; }
+    Family lastBrush() const { return selected; }
+    bool armed() const { return currentMode==Mode::Brushes; }
+    int operation() const { return transform; }
+    void selectTransform(int operation) {
+        deactivate();
+        transform=operation;
+        currentMode=Mode::Transform;
+    }
+    void temporarySelection(bool held) {
+        if(held && currentMode!=Mode::Selection && !drawing() && !adjustment.active()) {
+            const auto prior=currentMode;
+            deactivate();
+            restoreMode=prior;
+        } else if(!held && restoreMode!=Mode::Selection) {
+            if(restoreMode==Mode::Transform) selectTransform(transform);
+            else select(selected);
+        }
+    }
+    bool painting() const { return armed() && (selected==Family::Scalar || selected==Family::Color); }
     bool drawing() const { return phase==Phase::Drawing; }
     Phase lifecycle() const { return phase; }
     uint64_t activation() const { return epoch; }
@@ -57,7 +76,9 @@ public:
         adjustment.finish(false);
         preview={};
         history=0;
-        selected=next;
+        restoreMode=Mode::Selection;
+        currentMode=next==Family::None?Mode::Selection:Mode::Brushes;
+        if(armed()) selected=next;
         phase=armed()?Phase::Armed:Phase::Idle;
         ++epoch;
     }
@@ -102,7 +123,9 @@ public:
         else if(keys.consume(A::ConfirmModal)) adjustment.finish(true);
     }
 private:
-    Family selected=Family::None;
+    Mode currentMode=Mode::Selection,restoreMode=Mode::Selection;
+    int transform=7; // ImGuizmo translation. Verified in viewportPanel.cpp.
+    Family selected=Family::Sculpt;
     Phase phase=Phase::Idle;
     uint64_t epoch=0;
     Target captured{};

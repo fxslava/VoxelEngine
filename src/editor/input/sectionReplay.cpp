@@ -27,7 +27,7 @@ void SectionReplay::start() {
     materialRoute=std::getenv("ISOLITH_MATERIAL_DEMO")!=nullptr;
     brushRoute=std::getenv("ISOLITH_BRUSH_INPUT")!=nullptr;
     if(brushRoute || materialRoute) {
-        trace<<"frame,sculpt,paint,hover,field,stroke,revision,operation,radius,strength,hardness,adjusting,phase\n";
+        trace<<"frame,sculpt,paint,hover,field,stroke,revision,operation,radius,strength,hardness,adjusting,phase,mode,operationId,section,box,view,x,y,z,yaw,focused\n";
         return;
     }
     if(workspaceRoute) {
@@ -55,14 +55,19 @@ void SectionReplay::enqueueBrush(ImGuiIO& io) {
     io.AddKeyEvent(ImGuiMod_Ctrl,(f>=56 && f<=60) || f==82 || f==134 || f==140 || f==146 || f==152);
     io.AddKeyEvent(ImGuiKey_F,f==37 || f==47 || f==57 || f==67);
     io.AddKeyEvent(ImGuiKey_Enter,f==43 || f==53 || f==63);
-    io.AddKeyEvent(ImGuiKey_Escape,f==72 || f==96);
+    io.AddKeyEvent(ImGuiKey_Escape,f==72 || f==96 || f==184);
     io.AddKeyEvent(ImGuiKey_RightBracket,f==75);
     io.AddKeyEvent(ImGuiKey_LeftBracket,f==78);
     if(f==82 || f==86) io.AddMouseWheelEvent(0,1);
     io.AddKeyEvent(ImGuiKey_3,f==89);
     io.AddKeyEvent(ImGuiKey_Z,f==134 || f==146 || f==152);
     io.AddKeyEvent(ImGuiKey_Y,f==140);
-    io.AddKeyEvent(ImGuiKey_B,f==158 || f==164);
+    io.AddKeyEvent(ImGuiKey_W,f==94 || f==158 || (f>=189 && f<=192));
+    io.AddKeyEvent(ImGuiKey_E,f==163 || (f>=194 && f<=196));
+    io.AddKeyEvent(ImGuiKey_Q,f==198);
+    io.AddKeyEvent(ImGuiKey_R,f==168);
+    io.AddKeyEvent(ImGuiKey_S,f==173 || f==196);
+    io.AddKeyEvent(ImGuiKey_B,f==178 || f==187 || f==252);
 }
 
 void SectionReplay::input(uint64_t n,EditorRenderer& renderer,ViewportPanel& viewport) {
@@ -86,6 +91,15 @@ void SectionReplay::input(uint64_t n,EditorRenderer& renderer,ViewportPanel& vie
             pos.x+=(f<47 || f>=67)?60.f:-60.f;
         left=left || (f>=93 && f<=98) || (f>=103 && f<108) || (f>=113 && f<=122);
         if(f>=113) pos.x+=float(std::clamp(f-116,-3,6))*9.f;
+        right=f>=189 && f<=198;
+        if(right) pos.x+=float(f-189)*3;
+        if(f==202) viewport.setRenderMode(renderer::ViewportRenderMode::Normals);
+        if(f>=204 && f<249) {
+            constexpr Widget order[]={Toggle,Selection,Move,Rotate,Scale,Brushes,Selection,Sculpt,Move};
+            pos=targets[order[(f-204)/5]];
+            left=(f-204)%5==2;
+        }
+        if(f==257) viewport.setRenderMode(renderer::ViewportRenderMode::Lit);
     } else if(workspaceRoute) {
         if(f==48) viewport.workspace.showPaint=false;
         if(f==73) viewport.workspace.showSculpt=false;
@@ -159,7 +173,9 @@ void SectionReplay::sample(uint64_t n,const ViewportPanel& viewport,const Editor
         trace<<n<<','<<(viewport.isSculptMode() && !viewport.isFieldMode())<<','<<viewport.isFieldMode()
              <<','<<state.hovered<<','<<view.selected<<','<<painter().active()<<','<<stats.revision
              <<','<<int(b.op)<<','<<b.radius<<','<<b.strength<<','<<1-b.falloff
-             <<','<<c.adjustment.active()<<','<<int(c.lifecycle())<<'\n';
+             <<','<<c.adjustment.active()<<','<<int(c.lifecycle())<<','<<int(c.mode())<<','<<c.operation()
+             <<','<<view.section<<','<<view.box.enabled<<','<<int(viewport.renderMode())<<','
+             <<eye.x<<','<<eye.y<<','<<eye.z<<','<<camera.getYaw()<<','<<state.focused<<'\n';
         return;
     }
     if(workspaceRoute) {

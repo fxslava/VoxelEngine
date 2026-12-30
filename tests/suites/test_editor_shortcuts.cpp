@@ -310,10 +310,37 @@ TEST_F(Shortcuts, CompleteRegistryAndUnambiguousDefaults) {
         if (keys.validChord(k)) EXPECT_EQ(keys.parseLabel(keys.label(ctrl | shift | k)), ctrl | shift | k);
 }
 
+TEST_F(Shortcuts, GlobalModeChordsRespectCaptureAndCamera) {
+    for(bool brush:{false,true}) for(bool viewport:{false,true}) {
+        for(auto pair:std::vector<std::pair<ImGuiKey,A>>{{ImGuiKey_W,A::GizmoTranslate},
+            {ImGuiKey_E,A::GizmoRotate},{ImGuiKey_R,A::GizmoScale},{ImGuiKey_S,A::SelectMode},
+            {ImGuiKey_B,A::Activate}}) {
+            c={}; c.sculpt=brush; c.viewport=viewport;
+            press(pair.first);
+            EXPECT_TRUE(keys.consume(pair.second));
+            for(auto* capture:{&c.navigating,&c.busy,&c.captured,&c.focusLost}) {
+                *capture=true;
+                press(pair.first);
+                EXPECT_FALSE(keys.consume(pair.second));
+                *capture=false;
+            }
+        }
+    }
+    c={};
+    ASSERT_TRUE(keys.assign(index(A::TemporarySelection),ImGuiKey_T));
+    press(ImGuiKey_T);
+    EXPECT_TRUE(keys.active(A::TemporarySelection));
+    keys.dispatch({},c);
+    EXPECT_FALSE(keys.active(A::TemporarySelection));
+    press(ImGuiKey_Escape);
+    EXPECT_TRUE(keys.consume(A::SelectMode));
+    EXPECT_FALSE(keys.consume(A::ClearSelection));
+}
+
 TEST_F(Shortcuts, ViewportFocusCaptureAndContextPriority) {
     c.viewport = false;
     press(ImGuiKey_B);
-    EXPECT_FALSE(keys.consume(A::Activate));
+    EXPECT_TRUE(keys.consume(A::Activate));
     c.outliner = true;
     press(ImGuiKey_F);
     EXPECT_TRUE(keys.consume(A::FocusSelection));

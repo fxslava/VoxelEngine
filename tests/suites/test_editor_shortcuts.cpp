@@ -273,6 +273,7 @@ TEST_F(Shortcuts, IndependentBrushAndObjectModesRetainTheCapturedTarget) {
     manager.selectPlacer();
     manager.enterSpline();
     EXPECT_EQ(manager.mode(),M::Selection);
+    keys.dispatch(InputFrame{},c); // release the cancelled press
     manager.select(F::Distribution);
     manager.select(F::Sculpt);
     manager.disable(false);

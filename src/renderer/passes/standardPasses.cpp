@@ -131,6 +131,12 @@ namespace renderer {
         terrainCoveragePSO=createLighting("LightingTerrainCoverage");
         defines.push_back({L"CACHED_COVERAGE",L"1"});
         cachedCoveragePSO=createLighting("LightingCachedCoverage");
+        defines.push_back({L"VISTA",L"1"});
+        vistaPSO=createLighting("VistaLighting");
+        defines.push_back({L"VISTA_FIELDS",L"1"});
+        vistaFieldsPSO=createLighting("VistaFieldLighting");
+        defines.pop_back();
+        defines.pop_back();
         defines.pop_back();
 #endif
         defines.push_back({L"WITHOUT_COVERAGE",L"1"});
@@ -334,6 +340,8 @@ namespace renderer {
                     // Projection inspection always requests the real filtered footprint.
                     pixel=lightData.vegTexture.w>=5 && lightData.vegViews.w!=9 && cachedCoveragePSO
                         ? cachedCoveragePSO.Get() : terrainCoveragePSO.Get();
+                    if(lightData.vegControls.w!=0 && lightData.vegViews.w!=9 && vistaPSO && vistaFieldsPSO)
+                        pixel=lightData.vegControls.w>0 ? vistaPSO.Get() : vistaFieldsPSO.Get();
                 }
                 cmdList.setPipelineState(pixel);
                 ctx.bindLightingData(cmdList, lightData);

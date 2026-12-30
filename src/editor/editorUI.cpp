@@ -1107,6 +1107,19 @@ namespace editor {
             ImGui::SetItemTooltip("Smoothly increase optical coverage between these physical material levels, including Vista and parent fallback.");
             changed |= slider("Grazing angle gain",s.vegetationGrazing,4);
             ImGui::SetItemTooltip("Increase coverage toward silhouettes according to the geometric normal. Zero disables compensation.");
+            changed |= ImGui::Combo("Vista Vegetation",&s.vistaMode,"Wave 15.2\0Projected clusters\0Statistical Vista\0");
+            ImGui::SetItemTooltip("Use Automatic by material LOD for the full grain hierarchy. Coverage diagnostics retain the original calibration.");
+            if(s.vistaMode && ImGui::TreeNode("Ground and canopy")) {
+                changed |= slider("Ground occlusion",s.contactAmount,1.0f,0.0f);
+                changed |= slider("Contact radius (m)",s.contactRadius,1.0f,0.01f);
+                changed |= slider("Contact falloff",s.contactFalloff,5.0f,0.25f);
+                changed |= slider("Density response",s.contactDensity,4.0f,0.0f);
+                changed |= slider("Cluster influence",s.contactCluster,1.0f,0.0f);
+                changed |= slider("Minimum indirect visibility",s.contactFloor,1.0f,0.0f);
+                changed |= slider("Canopy occlusion",s.canopyAO,1.0f,0.0f);
+                changed |= slider("Roughness variation",s.canopyRough,1.0f,0.0f);
+                ImGui::TreePop();
+            }
             const int previousStyle=s.vegetationStyle;
             if(ImGui::Combo("Meadow surface",&s.vegetationStyle,
                  "A  Footprints only\0B  Cluster tile\0C  Cluster and grain\0D  Filter rock normals\0E  Full canopy\0"

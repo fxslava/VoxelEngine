@@ -961,7 +961,9 @@ public:
                 if(f.vegetationRevision==vegetation.generation) {
                     l.vegViews={vegetationRead.index,vegetationWrite.index,f.foliageView.index,U(1+(wave6::reviewVegetationView<0 ? s.vegetationView : wave6::reviewVegetationView))};
                     l.vegDistance={s.vegetationNear,s.vegetationFar,float(s.vegetationLod),s.vegetationStrength};
-                    l.vegControls={s.vegetationVariation,s.vegetationNormal,s.vegetationRough,0};
+                    l.vegControls={s.vegetationVariation,s.vegetationNormal,s.vegetationRough,float(vegetation.compact ? s.vistaMode : -s.vistaMode)};
+                    l.vistaContact={s.contactAmount,s.contactRadius,s.contactFalloff,s.contactDensity};
+                    l.vistaSurface={s.contactCluster,s.contactFloor,s.canopyAO,s.canopyRough};
                     l.vegBoost={s.vegetationBoostStart,s.vegetationBoostEnd,s.vegetationBoost,s.vegetationGrazing};
                     l.vegTexture={tile.side?tileView.index:0u,tile.side,tile.levels,U(s.vegetationStyle)};
                     l.vegGrainParams={s.granuleSize,s.granuleIntensity,s.clusterVariation,s.albedoVariation};

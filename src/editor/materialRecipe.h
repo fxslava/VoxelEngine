@@ -54,6 +54,15 @@ inline void validate(const wave6::Settings& s) {
          s.soilInfluence>=0 && s.soilInfluence<=1 &&
          s.hueVariation>=0 && s.hueVariation<=1 &&
          s.vegetationFarLod<s.vegetationExtremeLod &&
+         s.vistaMode>=0 && s.vistaMode<=2 &&
+         s.contactAmount>=0.0f && s.contactAmount<=1.0f &&
+         s.contactRadius>=0.01f && s.contactRadius<=1.0f &&
+         s.contactFalloff>=0.25f && s.contactFalloff<=5.0f &&
+         s.contactDensity>=0.0f && s.contactDensity<=4.0f &&
+         s.contactCluster>=0.0f && s.contactCluster<=1.0f &&
+         s.contactFloor>=0.0f && s.contactFloor<=1.0f &&
+         s.canopyAO>=0.0f && s.canopyAO<=1.0f &&
+         s.canopyRough>=0.0f && s.canopyRough<=1.0f &&
          s.vegetationStyle>=0 && s.vegetationStyle<=9 &&
          s.granuleSize>=2 && s.granuleSize<=4 &&
          s.granuleIntensity>=0 && s.granuleIntensity<=1 &&
@@ -157,6 +166,15 @@ inline void load(const std::string& scene, const nlohmann::json& embedded = null
             next.soilInfluence=j.value("soilInfluence",next.soilInfluence);
             next.hueVariation=j.value("hueVariation",next.hueVariation);
             next.vegetationStyle=j.value("vegetationStyle",next.vegetationStyle);
+            next.vistaMode=j.value("vistaMode",next.vistaMode);
+            next.contactAmount=j.value("contactAmount",next.contactAmount);
+            next.contactRadius=j.value("contactRadius",next.contactRadius);
+            next.contactFalloff=j.value("contactFalloff",next.contactFalloff);
+            next.contactDensity=j.value("contactDensity",next.contactDensity);
+            next.contactCluster=j.value("contactCluster",next.contactCluster);
+            next.contactFloor=j.value("contactFloor",next.contactFloor);
+            next.canopyAO=j.value("canopyAO",next.canopyAO);
+            next.canopyRough=j.value("canopyRough",next.canopyRough);
             next.granuleSize=j.value("granuleSize",next.granuleSize);
             next.granuleIntensity=j.value("granuleIntensity",next.granuleIntensity);
             next.clusterVariation=j.value("clusterVariation",next.clusterVariation);
@@ -204,6 +222,7 @@ inline void load(const std::string& scene, const nlohmann::json& embedded = null
             if(auto v=variable(key); !v.empty()) out=std::stoi(v)!=0;
         };
         flag("ISOLITH_GEO_VEGETATION",next.vegetation);
+        number("ISOLITH_VISTA_MODE",next.vistaMode);
         number("ISOLITH_GEO_VEG_STYLE",next.vegetationStyle);
         number("ISOLITH_GEO_VEG_VIEW",next.vegetationView);
         number("ISOLITH_GEO_VEG_LOD",next.vegetationLod);
@@ -284,6 +303,15 @@ inline nlohmann::json capture(const std::string& scene) {
         {"soilInfluence",s.soilInfluence},
         {"hueVariation",s.hueVariation},
         {"vegetationStyle",s.vegetationStyle},
+        {"vistaMode",s.vistaMode},
+        {"contactAmount",s.contactAmount},
+        {"contactRadius",s.contactRadius},
+        {"contactFalloff",s.contactFalloff},
+        {"contactDensity",s.contactDensity},
+        {"contactCluster",s.contactCluster},
+        {"contactFloor",s.contactFloor},
+        {"canopyAO",s.canopyAO},
+        {"canopyRough",s.canopyRough},
         {"granuleSize",s.granuleSize},
         {"granuleIntensity",s.granuleIntensity},
         {"clusterVariation",s.clusterVariation},

@@ -24,9 +24,8 @@ namespace renderer {
     struct VegetationPipeline {
         std::shared_ptr<class GrassPass> grass;
         std::shared_ptr<class VoxelMaskPass> masks,colormap;
-        LightingData lighting{};
         bool hdr(const RenderContext&) const;
-        void add(renderGraph&,const RenderContext&,TerrainMaterialView,bool);
+        bool add(renderGraph&,const RenderContext&,TerrainMaterialView,bool);
     };
 #endif
     class MaterialPass;

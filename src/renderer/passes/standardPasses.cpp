@@ -102,13 +102,13 @@ namespace renderer {
                !wave6::settings.isolated() && !isGBufferDebugMode(ctx.viewMode) &&
                core::masks::view().options.mode==core::masks::Mode::Off;
     }
-    void VegetationPipeline::add(renderGraph& graph,const RenderContext& ctx,TerrainMaterialView terrain,bool full) {
-        if(wave6::settings.isolated() && !(grass->voxel() && wave6::settings.view==0)) return;
+    bool VegetationPipeline::add(renderGraph& graph,const RenderContext& ctx,TerrainMaterialView terrain,bool full) {
+        if(wave6::settings.isolated() && !(grass->voxel() && wave6::settings.view==0)) return false;
         auto view=core::masks::view();
         masks->add(graph,ctx,view,grass->needsMask(),full);
         colormap->add(graph,ctx,view,grass->needsColor(),full);
-        grass->add(graph,ctx,view,masks->channelZero(),terrain,colormap->channelZero(),
-                   full ? &lighting : nullptr,full && g_taaEnabled.asBool());
+        return grass->add(graph,ctx,view,masks->channelZero(),terrain,colormap->channelZero(),
+                          full,full && g_taaEnabled.asBool(),full && taaRunsThisFrame(ctx));
     }
 #endif
 
@@ -158,7 +158,12 @@ namespace renderer {
         const auto& settings=gLightingSettings.cine;
         bool ao=cinematic(ctx) && (settings.ao || settings.diagnostic==4) && effects->ao(graph,ctx);
         bool readEye=meterActive(ctx) && meter->historyValid(ctx);
+        bool foliage=false;
+#ifdef VOXEL_DX12_ONLY
+        if(vegetation && vegetation->hdr(ctx)) foliage=vegetation->add(graph,ctx,*terrainView,true);
+#endif
         struct LightGraphData {
+            rgResourceHandle foliageColor, foliageNormals;
             rgResourceHandle albedo;
             rgResourceHandle normal;
             rgResourceHandle emissive;
@@ -174,6 +179,12 @@ namespace renderer {
                 data.emissive = builder.getTexture("GBuffer_Emissive");
                 data.worldPos = builder.getTexture("GBuffer_WorldPos");
                 data.velocity = builder.getTexture("GBuffer_Velocity");
+                if(foliage) {
+                    data.foliageColor=builder.getTexture("Foliage_Albedo");
+                    data.foliageNormals=builder.getTexture("Foliage_Normal");
+                    builder.read(data.foliageColor);
+                    builder.read(data.foliageNormals);
+                }
 
                 textureDesc finalDesc = textureDesc::renderTarget(ctx.renderWidth, ctx.renderHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, 0,0,0,1);
                 data.finalColor = builder.createTexture("SceneColor", finalDesc);
@@ -194,7 +205,7 @@ namespace renderer {
 
                 builder.writeRenderTarget(data.finalColor);
             },
-            [this, ctx, ao, readEye, selected](const LightGraphData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
+            [this, ctx, ao, readEye, selected, foliage](const LightGraphData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
                 cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(globalRootSignature);
                 cmdList.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
 
@@ -291,21 +302,34 @@ namespace renderer {
 
                 selected->bind(lightData,ctx.frameIndex);
                 lighting->integrate(ctx,cmdList,lightData);
+                // The fullscreen pass has no vertex buffer. Use its four root
+                // constants for the two leaf descriptors, transmission and flags.
+                PushConstants leaves{};
 #ifdef VOXEL_DX12_ONLY
-                // Both passes execute on the direct queue, in graph order.
-                if(vegetation) vegetation->lighting=lightData;
+                if(foliage) {
+                    static const auto transmission=core::graphicsOption("ISOLITH_GRASS_TRANSMISSION",101,0,100);
+                    static const auto gather=core::graphicsOption("ISOLITH_GRASS_LIGHT_QUALITY",2,0,1);
+                    const float t=transmission>100 ? ctx.grass.transmission : .01f*transmission;
+                    const bool indirect=gather>1 ? ctx.grass.gatherProbes : gather!=0;
+                    leaves.vbIdx=rgCtx.getSrvIndex(data.foliageColor);
+                    leaves.chunkId=rgCtx.getSrvIndex(data.foliageNormals);
+                    std::memcpy(&leaves.materialId,&t,sizeof(t));
+                    leaves.extraData=indirect ? 3u : 1u;
+                    auto jitter=g_taaEnabled.asBool() ? terrainJitter(ctx.absoluteFrameCount,ctx.renderWidth,ctx.renderHeight)
+                                                     : DirectX::XMFLOAT2{0,0};
+                    v[0].w=jitter.x;
+                    v[1].w=jitter.y;
+                }
 #endif
                 rhi::GraphicsDetail composition(cmdList.getGraphicsCommandList(),"Deferred composition");
                 cmdList.setPipelineState(pso.Get());
                 ctx.bindLightingData(cmdList, lightData);
+                cmdList.pushGraphicsConstants(leaves);
 				cmdList.drawInstanced(3, 1, 0, 0);
                 composition.finish();
                 lighting->end(ctx,cmdList);
             }
         );
-#ifdef VOXEL_DX12_ONLY
-        if(vegetation && vegetation->hdr(ctx)) vegetation->add(graph,ctx,*terrainView,true);
-#endif
         // Sample before grid, brush, guides and the editor overlay enter the graph.
         if(meterActive(ctx)) meter->schedule(graph,ctx);
         if(bloomActive(ctx)) effects->bloom(graph,ctx,"SceneColor");

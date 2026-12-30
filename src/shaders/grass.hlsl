@@ -232,7 +232,7 @@ FoliageOutput GrassPS(Pixel i) {
     if(hiddenByTerrain(i.p.xy,i.clipW,.015)) discard;
     float3 normal=safeLeafNormal(geometric,i.support);
     // A soft curvature bias approximates the rolled cross-section of blades.
-    return shadeFoliage(i.p.xy,i.world,i.color,normal+.22*i.support,i.support);
+    return storeFoliage(i.p.xy,i.clipW,i.world,i.color,normal+.22*i.support,i.support);
 }
 #else
 float4 GrassPS(Pixel i):SV_Target {

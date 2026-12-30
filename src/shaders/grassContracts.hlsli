@@ -49,7 +49,7 @@ cbuffer GrassMaterial : register(b2) {
     uint materialRevision,materialPublication,legacyTint; float grassInfluence;
     float3 grassColor; float grassBrightness;
 #ifdef GRASS_HDR
-    float2 foliageJitter; float leafTransmission; uint foliageGather;
+    float2 foliageJitter; uint foliageTemporal, foliagePad;
     row_major float4x4 foliagePreviousVP;
 #endif
 };

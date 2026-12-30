@@ -2305,9 +2305,10 @@ namespace editor {
             const uint64_t frame = frameCount + 1;
             if (!runOptions.captureDir.empty() &&
                 (terrainScript.consumeCapture() ||
+                 (std::getenv("ISOLITH_GEO_EDIT_CAPTURES") && (frame==140 || frame==146 || frame==247 || frame==253 || frame==327 || frame==333)) ||
 #ifdef VOXEL_DX12_ONLY
                  (sectionReplay().enabled() && std::getenv("ISOLITH_MATERIAL_DEMO") &&
-                  (frame==111 || frame==170 || frame==232 || frame==278 || frame==330 || frame==355 || frame==405)) ||
+                  (frame==111 || frame==170 || frame==183 || frame==201 || frame==232 || frame==278 || frame==330 || frame==355 || frame==405)) ||
                  (sectionReplay().enabled() && (frame == 24 || frame == 60 || frame == 67 || frame == 94 || frame == 109 || frame == 116)) ||
 #endif
                  (!runOptions.strokeReplay.empty() && (frame==runOptions.sculptStart-16 || frame==runOptions.sculptStart || frame==runOptions.sculptStart+32 ||

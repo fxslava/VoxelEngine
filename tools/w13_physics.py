@@ -31,7 +31,7 @@ def execute(runtime, folder, name, cold):
     env = {k: v for k, v in os.environ.items() if not k.startswith('ISOLITH_')}
     env.update(APPDATA=str(prefs), LOCALAPPDATA=str(prefs),
                ISOLITH_ASSET_MAP=str(runtime/'assets.tsv'), ISOLITH_VSYNC='0',
-               ISOLITH_CONTACT='nested', ISOLITH_CONTACT_BODY='local',
+               ISOLITH_CONTACT='nested', ISOLITH_CONTACT_BODY='local', ISOLITH_DRED='1',
                ISOLITH_CONTACT_SWEEP=','.join(map(str, sweep)),
                ISOLITH_MATERIAL_TRACE=str(folder/'materials.csv'))
     target = folder.parent/'saved.scene'

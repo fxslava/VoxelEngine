@@ -48,6 +48,10 @@ def actions():
     yield dict(op="fieldView", field=COLOR, section=True, fieldOnly=True, axis=1, plane=SITE[1],
                atFrame=277, gpuPages=1024)
     yield shot(310, "color settled")
+    for i in range(10):
+        yield dict(op="fieldDab", field=COLOR, atFrame=322+i,
+                   center=[SITE[0]+(i-5)*1.25,*SITE[1:]], radius=8, value=[0,0,1,1])
+    yield shot(360, "large color settled")
 
 
 if __name__ == "__main__":
@@ -56,8 +60,9 @@ if __name__ == "__main__":
     parser.add_argument("--runtime", type=Path, default=Path("out/dev/src/editor"))
     args = parser.parse_args()
     folder = args.out.resolve()
+    os.environ["ISOLITH_GEO_EDIT_CAPTURES"] = "1"
     os.environ["ISOLITH_GEO_AUDIT"] = "1"
-    if not run(args.runtime.resolve(), folder, "assets/scenes/Mountain.scene", 320, EYE,
+    if not run(args.runtime.resolve(), folder, "assets/scenes/Mountain.scene", 374, EYE,
                script=list(actions()), shots=True, trace=True):
         raise SystemExit(1)
     with (folder/"materials.csv").open() as source:
@@ -68,5 +73,5 @@ if __name__ == "__main__":
         if (int(record["active"]) < .9*int(rows[136]["active"]) or not int(record["invalidated"])
                 or not int(record["refreshed"]) or int(record["feedback_overflow"])):
             raise SystemExit(f"Lost regional refresh at {frame}")
-    if any(int(rows[f]["pending"]) for f in (311,319)):
+    if any(int(rows[f]["pending"]) for f in (311,319,370)):
         raise SystemExit("Material refresh has not converged")

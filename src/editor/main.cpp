@@ -448,6 +448,13 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     core::Logger::init();
 
     const editor::EditorRunOptions options = parseCommandLine();
+    if (options.debugLayer || std::getenv("ISOLITH_DRED")) {
+        Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedDataSettings> report;
+        if(SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&report)))) {
+            report->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            report->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        }
+    }
     if (options.debugLayer) {
         Microsoft::WRL::ComPtr<ID3D12Debug> debug;
         if (FAILED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) {

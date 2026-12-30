@@ -44,6 +44,8 @@ class MaterialPass {
     const bool demo=strategies && wave6::readout::label() && !distanceTrace;
     const U bandWords=distanceTrace?32u*6*(strategies?16:12):0;
     wave6::streaming::Controller controller;
+    wave6::streaming::BrushFirst brushFirst;
+    static constexpr U timeQueries=10, timingBytes=timeQueries*8+8;
     std::ofstream motionBands,policyLog;
     U feedbackBytes=(words+5+bandWords)*4;
     U heatBytes=0;
@@ -81,7 +83,9 @@ class MaterialPass {
         U completeChains=0,readyChains=0,readBytes=0;
         uint64_t chainUs=0;
         wave6::streaming::Decision decision;
-        U queryIndex=0;
+        U queryIndex=0, cameraGrant=0, editGrant=0;
+        float cameraUs=0,editUs=0,invalidateUs=0,gpuPlanUs=0;
+        U editStats[12]{};
         float detailUs=0;
     };
     struct Ring {
@@ -199,6 +203,8 @@ class MaterialPass {
         if(traceTerrainDepth()) feedbackDefines.push_back({L"ISOLITH_GEO_DEPTH",L"1"});
         if(strategies) {
             controller.initialize();
+            LOG_INFO("[BrushFirst] generation_us={} preparation_us={} combined_us={}",
+                     brushFirst.generationUs,brushFirst.preparationUs,brushFirst.combinedUs);
             feedbackDefines.push_back({L"W6_MOTION",L"1"});
         }
         if(distanceTrace) feedbackDefines.push_back({L"ISOLITH_GEO_DISTANCE",L"1"});
@@ -234,7 +240,7 @@ class MaterialPass {
         U count=device->getSettings().frameCount;
 #ifdef VOXEL_DX12_ONLY
         decode=manager->getComputePSO("W6Decode",{core::getAssetFullPath(L"shaders/w6Material.hlsl"),L"Decode",L"cs_6_2",{}});
-        D3D12_QUERY_HEAP_DESC q{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,(strategies?4u:2u)*count,0};
+        D3D12_QUERY_HEAP_DESC q{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,(strategies?timeQueries:2u)*count,0};
         core::throwIfFailed(device->getNativeDevice()->CreateQueryHeap(&q,IID_PPV_ARGS(&queries)),__FILE__,__LINE__);
         device->getMainQueue()->getNativeQueue()->GetTimestampFrequency(&frequency);
 #endif
@@ -246,7 +252,7 @@ class MaterialPass {
                 allocate("Material f.feedback",f.feedback,feedbackBytes+heatBytes,readback,copyDst);
 
 #ifdef VOXEL_DX12_ONLY
-            if(strategies) allocate("Retired generation cost",f.time,demo?48:40,readback,copyDst);
+            if(strategies) allocate("Retired generation cost",f.time,timingBytes+16,readback,copyDst);
             if(!gpuDriven) {
             allocate("Material f.jobs",f.jobs,batchSize*sizeof(wave6::Job),upload,D3D12_RESOURCE_STATE_GENERIC_READ);
             f.jobView=raw(f.jobs);
@@ -284,7 +290,10 @@ class MaterialPass {
             trace<<"frame,requested,active,hits,generated,pending,misses,gpu_us,latent_bytes,decoded_bytes,index_bytes,scratch_bytes,traffic_bytes,feedback_overflow,"
                    "exact_requests,exact_hits,roots,capacity_deficit,evicted,invalidated,refreshed,"
                    "visible_pixels,exact_pixels,fallback_pixels,uncovered_pixels,detail_pages,height_bytes,pool_slots,index_patches,cpu_metadata_bytes,chunk_edge,chunk_capacity,chunk_live,spill_chunks,spill_pages,chunk_clears,chunk_bytes,spill_bytes,request_keys,request_limit,readback_bytes,"
-                   "budget,admitted,published,direct_published,feedback_frames,latency_sum_frames,latency_max_frames,cpu_plan_us,elapsed_us,useful_published,retained_published,retained_pending\n";
+                   "budget,admitted,published,direct_published,feedback_frames,latency_sum_frames,latency_max_frames,cpu_plan_us,elapsed_us,useful_published,retained_published,retained_pending,"
+                   "camera_grant,edit_grant,camera_bake_us,edit_bake_us,invalidate_us,gpu_plan_us,shared_detail_us,"
+                   "edit_jobs,dirty_remaining,reinvalidated,recent_rebake,visible_dirty,visible_refreshed,visible_age_frames,visible_latency_frames,"
+                   "boundary_pending,boundary_refreshed,hidden_pending,published_edit_frame\n";
         }
         if(traceTerrainOwners() && (!trace.is_open() || !inspect))
             throw std::runtime_error("ISOLITH_GEO_OWNERS requires material coverage and trace");
@@ -373,24 +382,34 @@ class MaterialPass {
         if(strategies && r.decision.targetUs) {
             // The editor already retired this graphics frame before ring reuse.
             // These are only historical observations. No wait or query polling.
-            const auto* ticks=static_cast<const uint64_t*>(f.time.mapForRead(demo?48:36));
+            const auto* ticks=static_cast<const uint64_t*>(f.time.mapForRead(demo?timingBytes+12:timingBytes));
             if(!ticks) throw std::runtime_error("Retired generation costs unavailable");
-            const auto count=static_cast<const U*>(static_cast<const void*>(ticks+4))[0];
-            r.micros=float(double(ticks[1]-ticks[0])*1.e6/frequency);
-            r.detailUs=float(double(ticks[3]-ticks[2])*1.e6/frequency);
+            const auto* jobs=static_cast<const U*>(static_cast<const void*>(ticks+timeQueries));
+            const U count=jobs[0], cameraJobs=jobs[1];
+            if(cameraJobs>count || cameraJobs>r.cameraGrant || count-cameraJobs>r.editGrant)
+                throw std::runtime_error("Generation count exceeded domain grant");
+            auto duration=[&](U i) {return float(double(ticks[i+1]-ticks[i])*1.e6/frequency);};
+            r.cameraUs=duration(0);
+            r.detailUs=duration(2);
+            r.editUs=count>cameraJobs?duration(4):0;
+            r.invalidateUs=f.editCount?duration(6):0;
+            r.gpuPlanUs=duration(8);
+            r.micros=r.cameraUs+r.editUs;
             if(demo) {
-                const auto* bins=static_cast<const U*>(static_cast<const void*>(ticks+4))+1;
+                const auto* bins=jobs+2;
                 const U visible=bins[0]+bins[1]+bins[2];
                 wave6::readout::validPercent=visible?100.f*(bins[0]+bins[1])/visible:-1.f;
                 wave6::readout::generationUs=r.micros+r.detailUs;
             }
             f.time.unmapAfterRead();
             if(count>r.budget) throw std::runtime_error("Generation count exceeded grant");
-            controller.retire(count,r.micros+r.detailUs,r.budget,r.decision.targetUs);
+            brushFirst.retire(cameraJobs,count-cameraJobs,r.cameraUs,r.editUs,r.detailUs,r.invalidateUs);
+            controller.retire(cameraJobs,r.cameraUs+r.detailUs*cameraJobs/std::max(count,1u),
+                              r.cameraGrant,r.decision.targetUs);
             if(policyLog.is_open()) {
                 const auto& d=r.decision;
-                policyLog<<r.frame<<','<<U(d.policy)<<','<<d.targetUs<<','<<d.capacity<<','<<count
-                         <<','<<r.micros<<','<<r.detailUs<<','<<d.estimate<<','<<d.motion.linear
+                policyLog<<r.frame<<','<<U(d.policy)<<','<<d.targetUs<<','<<r.cameraGrant<<','<<cameraJobs
+                         <<','<<r.cameraUs<<','<<r.detailUs*cameraJobs/std::max(count,1u)<<','<<d.estimate<<','<<d.motion.linear
                          <<','<<d.motion.angular<<','<<d.motion.pixels<<','<<d.bias<<'\n';
             }
         } else if(!gpuDriven && r.generated){
@@ -425,7 +444,12 @@ class MaterialPass {
                 r.generated=r.published=r.admitted=h[0];
                 r.requested=h[1]; r.hits=h[2]; r.overflows+=h[3]+h[33];
                 r.invalidated=h[16]; r.refreshed=r.published-h[17];
-                r.evicted=h[6]; r.pending=h[7]+h[18]-r.published;
+                std::copy_n(h+36,12,r.editStats);
+                if(h[17]>r.cameraGrant || r.refreshed>r.editGrant || r.refreshed!=h[36] ||
+                   h[37]!=h[40]+h[44]+h[46] || h[41]+h[45]>h[36] ||
+                   h[36]>h[19] || h[36]+h[37]>h[18] || h[17]>h[7])
+                    throw std::runtime_error("Invalid BrushFirst publication counters");
+                r.evicted=h[6]; r.pending=(h[7]-h[17])+h[37];
                 r.exact=uniqueKeys; r.exactHits=h[8]; r.backlog=h[9];
                 r.unfunded=h[10]; r.direct=h[11]; r.retained=h[14];
                 r.repaired=h[32]; r.active=h[34]; r.patches=h[34];
@@ -453,7 +477,11 @@ class MaterialPass {
                  <<','<<uniqueKeys<<','<<capacity<<','<<(gpuDriven?gpuTraceBytes(r):r.readBytes)
                  <<','<<r.budget<<','<<r.admitted<<','<<r.published<<','<<r.direct<<','<<r.feedbackFrames
                  <<','<<r.latencySum<<','<<r.maxLatency<<','<<r.planUs<<','<<microsSince(started)
-                 <<','<<useful<<','<<r.retained<<','<<r.backlog<<'\n';
+                 <<','<<useful<<','<<r.retained<<','<<r.backlog
+                 <<','<<r.cameraGrant<<','<<r.editGrant<<','<<r.cameraUs<<','<<r.editUs<<','<<r.invalidateUs
+                 <<','<<r.gpuPlanUs<<','<<r.detailUs;
+            for(U value:r.editStats) trace<<','<<value;
+            trace<<'\n';
         }
         r={};
     }
@@ -879,7 +907,7 @@ public:
 #ifdef VOXEL_DX12_ONLY
             f.editCount=U(fieldSource.regions.size());
             if(f.editCount) {
-                const U bytes=f.editCount*6*sizeof(float);
+                const U bytes=f.editCount*sizeof(fieldSource.regions.front());
                 growUpload(f.editBounds,f.editView,bytes,"Geology changed cell support");
                 memcpy(f.editBounds.map(),fieldSource.regions.data(),bytes);
                 f.editBounds.unmap();
@@ -959,9 +987,18 @@ public:
         if(gpuDriven) f.row.traffic=trace.is_open()?gpuTraceBytes(f.row):0;
         f.row.planUs=gpuDriven?controllerUs:planUs;
         f.row.decision=decision;
-        f.row.queryIndex=slot*4;
-        if(decision.targetUs) f.row.traffic+=36;
-        f.row.budget=budget;
+        f.row.queryIndex=slot*timeQueries;
+        if(decision.targetUs) f.row.traffic+=timingBytes;
+#ifdef VOXEL_DX12_ONLY
+        if(gpuDriven) {
+            // Reserve room only when unthrottled camera demand alone could
+            // fill the entire indirect job buffer. Production never hits it.
+            budget=std::min(budget,dispatchPages-1);
+            f.row.editGrant=brushFirst.grant(budget,dispatchPages,f.editCount!=0);
+        }
+#endif
+        f.row.cameraGrant=budget;
+        f.row.budget=budget+f.row.editGrant;
         f.row.admitted=atlas.admitted;
         f.row.feedbackFrames=current?frame-feedbackFrame:0;
         if(policy) {
@@ -1008,9 +1045,10 @@ public:
             DirectX::XMStoreFloat4(&light.cine[1],DirectX::XMVectorScale(viewInverse.r[0],1/DirectX::XMVectorGetX(ctx.projMatrix.r[0])));
             DirectX::XMStoreFloat4(&light.cine[2],DirectX::XMVectorScale(viewInverse.r[1],1/DirectX::XMVectorGetY(ctx.projMatrix.r[1])));
             if(gpuDriven) {
-                light.cine[4]={float(U(target.row.decision.policy)),target.row.decision.bias,0.f,0.f};
+                light.cine[4]={float(U(target.row.decision.policy)),target.row.decision.bias,
+                               wave6::settings.decode?float(target.row.editGrant):0.f,0.f};
                 light.cine[3]={float(target.row.frame),float(atlas.decoded.capacity()),
-                               wave6::settings.decode?float(target.row.budget):0.f,0.f};
+                               wave6::settings.decode?float(target.row.cameraGrant):0.f,0.f};
                 memcpy(&light.cine[3].w,&wave6::settings.seed,sizeof(U));
             }
             auto cb=ctx.dynamicBuffers->allocate(ctx.frameIndex,sizeof(light),256);
@@ -1080,7 +1118,7 @@ public:
                 if(demo) {
                     auto* counters=rg.getResource(data.list)->getNative();
                     barrier(cmd,counters,write,copySrc);
-                    cmd->CopyBufferRegion(target.time.getNative(),36,counters,(words+2)*4,12);
+                    cmd->CopyBufferRegion(target.time.getNative(),timingBytes,counters,(words+2)*4,12);
                     barrier(cmd,counters,copySrc,write);
                 }
             }

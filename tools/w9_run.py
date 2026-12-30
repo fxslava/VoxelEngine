@@ -20,7 +20,7 @@ def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots
                ISOLITH_MASK_MODE=str(mode), ISOLITH_MASK_TOLERANCE=str(tolerance),
                ISOLITH_VSYNC=os.getenv('ISOLITH_VSYNC','0'), ISOLITH_FIXED_REPLAY='1')
     prefs.mkdir(exist_ok=True)
-    env.update({k:v for k,v in os.environ.items() if k.startswith('ISOLITH_GEO_') or k in ('ISOLITH_MATERIAL_COVERAGE','ISOLITH_MATERIAL_POLICY','ISOLITH_INDIRECTION_MIB')})
+    env.update({k:v for k,v in os.environ.items() if k.startswith('ISOLITH_GEO_') or k in ('ISOLITH_DRED','ISOLITH_MATERIAL_COVERAGE','ISOLITH_MATERIAL_POLICY','ISOLITH_INDIRECTION_MIB')})
     if (runtime/'assets.tsv').exists():
         env['ISOLITH_ASSET_MAP']=str(runtime/'assets.tsv')
     if os.environ.get('ISOLITH_GRASS_MODE'):

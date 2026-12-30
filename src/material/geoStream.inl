@@ -1,10 +1,10 @@
 // Included inside MaterialPass. All GPU state belongs to this editor instance.
 // Render graph submits in direct queue order. No fence or map is required to
 // decide what to bake, which slot to use, or which index updates to expose.
-static constexpr U gpuHeaderBytes=144;
+static constexpr U gpuHeaderBytes=192;
 static constexpr U gpuTableBytes=16+1048576u*16;
 static constexpr U gpuStateBytes=128u<<20;
-U gpuTraceBytes(const Record& r) const { return gpuHeaderBytes+r.readBytes-words*4+(r.decision.targetUs?36u:0u); }
+U gpuTraceBytes(const Record& r) const { return gpuHeaderBytes+r.readBytes-words*4+(r.decision.targetUs?timingBytes:0u); }
 
 #ifdef VOXEL_DX12_ONLY
 // Both stream variants are selected by LightingPass at the scene boundary.
@@ -102,6 +102,7 @@ void executeStream(List* cmd,Ring& target,U listUav,bool reset) {
     barrier(cmd,table.getNative(),psRead,write);
     {
         rhi::GraphicsDetail time(cmd,"Material GPU planning");
+        stamp(8);
         sync();
         if(reset) {
             bindArgs(0,stream.state.index,tableWrite.index,0);
@@ -112,15 +113,18 @@ void executeStream(List* cmd,Ring& target,U listUav,bool reset) {
         bindArgs(listUav,stream.state.index,tableWrite.index,stream.jobWrite.index);
         for(size_t i=reset?0:1;i<stream.stages.size();++i) {
             // After GPClear, before GPDirect. GPInit has no owners to invalidate.
+            if(i==2) stamp(6);
             if(i==2 && !reset && target.editCount) {
                 bindArgs(target.editView.index,stream.state.index,0,target.editCount);
                 run(stream.invalidate,(atlas.decoded.capacity()+255)/256);
                 bindArgs(listUav,stream.state.index,tableWrite.index,stream.jobWrite.index);
             }
+            if(i==2) stamp(7);
             run(stream.stages[i].pipeline,stream.stages[i].groups);
         }
         bindArgs(0,stream.state.index,0,stream.argWrite.index);
         run(stream.bakeArgs,1);
+        stamp(9);
     }
     barrier(cmd,stream.args.getNative(),write,indirect);
     barrier(cmd,stream.jobs.getNative(),write,csRead);
@@ -133,6 +137,13 @@ void executeStream(List* cmd,Ring& target,U listUav,bool reset) {
         stamp(0);
         invoke(0);
         stamp(1);
+        // Same generator, immutable field upload and atlas. Partition jobs
+        // in GPU memory and timestamp both domains without reading job IDs.
+        // GPCommit has assigned disjoint physical slots to each dispatch.
+        bindArgs(stream.jobRead.index|0x80000000u,target.fieldView.index,poolWrite.index,heightWrite.index);
+        stamp(4);
+        invoke(192);
+        stamp(5);
     }
     barrier(cmd,heights.getNative(),write,psRead);
     barrier(cmd,stream.args.getNative(),indirect,write);
@@ -161,9 +172,10 @@ void executeStream(List* cmd,Ring& target,U listUav,bool reset) {
         stamp(3);
         if(timing) {
             auto* retired=target.time.getNative();
-            cmd->ResolveQueryData(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,target.row.queryIndex,4,retired,0);
+            cmd->ResolveQueryData(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,target.row.queryIndex,timeQueries,retired,0);
             barrier(cmd,stream.plan.getNative(),write,copySrc);
-            cmd->CopyBufferRegion(retired,32,stream.plan.getNative(),0,4);
+            cmd->CopyBufferRegion(retired,timeQueries*8,stream.plan.getNative(),0,4);
+            cmd->CopyBufferRegion(retired,timeQueries*8+4,stream.plan.getNative(),68,4);
             barrier(cmd,stream.plan.getNative(),copySrc,write);
         }
         barrier(cmd,pool.getNative(),write,psRead);

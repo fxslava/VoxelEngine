@@ -248,6 +248,10 @@ target_include_directories(SplineSweepTests PRIVATE src)
 target_compile_definitions(SplineSweepTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 add_test(NAME SplineSweep COMMAND SplineSweepTests)
 
+add_executable(TerrainEditingTests tests/suites/test_terrain_editing.cpp)
+target_link_libraries(TerrainEditingTests PRIVATE engine_core GTest::gtest_main)
+add_test(NAME TerrainEditing COMMAND TerrainEditingTests)
+
 add_executable(EditorShortcutTests
     tests/suites/test_editor_shortcuts.cpp
     src/editor/input/editorShortcuts.cpp

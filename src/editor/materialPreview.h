@@ -36,7 +36,9 @@ inline void drawMaterialPreview(const isolith::materials::Asset& asset) {
         ImGui::TextDisabled("Material preview unavailable. See editor log.");
         return;
     }
-    const float w=std::clamp(ImGui::GetContentRegionAvail().x,1.f,float(mp::width));
+    const auto available=ImGui::GetContentRegionAvail();
+    const float w=std::max(1.f,std::min(available.x,
+        std::max(100.f,available.y-4*ImGui::GetFrameHeightWithSpacing())*mp::width/mp::height));
     const ImVec2 origin=ImGui::GetCursorScreenPos();
     const ImVec2 size{w,w*mp::height/mp::width};
     const ImVec2 end{origin.x+size.x,origin.y+size.y};

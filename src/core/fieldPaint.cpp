@@ -4,13 +4,15 @@
 #include <cmath>
 #include <deque>
 #include <map>
+#include "material/proceduralAssets.h"
 
 namespace core::fields {
 namespace {
 constexpr size_t maxStrokePages=8192, historyPages=16384;
 struct Stroke {
     Id id=0;
-    std::vector<Write> before, after;
+    Batch before, after;
+    size_t pages=0;
 };
 float length(Point p) { return std::sqrt(p[0]*p[0]+p[1]*p[1]+p[2]*p[2]); }
 int owner(int cell) { return cell>=0 ? cell/4 : (cell+1)/4-1; }
@@ -25,7 +27,83 @@ struct Painter::Impl {
     bool running=false, connected=false;
     Point last{};
     float remaining=0;
-    std::map<Key,Page> originals;
+    std::map<std::pair<Id,Key>,Page> originals;
+    struct Lane {
+        Id id;
+        unsigned channel;
+        float gain;
+        bool invert,locked,target;
+        float weight(const Value& v) const {
+            return gain*(invert ? 1-v[channel] : v[channel]);
+        }
+        void set(Value& v,float w) const {
+            float t=std::clamp(w/gain,0.f,1.f);
+            v[channel]=invert ? 1-t : t;
+        }
+    };
+    std::vector<Lane> lanes;
+    bool configure(const Brush& b) {
+        namespace pm=isolith::materials;
+        lanes.clear();
+        const auto& stack=pm::current();
+        if(field.role==Role::Color || field.role==Role::Colormap || field.role==Role::Vegetation) return true;
+        bool target=false,compatible=true;
+        for(const auto& row:stack.layers) {
+            if(lanes.size()==pm::maxLayers) break;
+            if(!row.enabled || !row.field || row.weight<=0) continue;
+            auto d=db.get(row.field);
+            if(!d.visible || !d.id || d.role==Role::Color || d.role==Role::Colormap ||
+               d.role==Role::Vegetation || row.channel>=unsigned(channels(d.role))) continue;
+            const bool hit=d.id==field.id && (b.mask&(1u<<row.channel));
+            if(hit && row.locked) return false;
+            target|=hit;
+            compatible&=d.origin==field.origin && d.pitch()==field.pitch();
+            for(auto& prev:lanes) if(prev.id==row.field && prev.channel==row.channel) {
+                if(prev.invert!=row.invert) compatible=false;
+                prev.gain+=row.weight;
+                prev.locked|=row.locked || d.locked;
+                d.id=0;
+                break;
+            }
+            if(d.id) lanes.push_back({d.id,row.channel,row.weight,row.invert,row.locked||d.locked,hit});
+        }
+        if(!stack.normalize || !target) lanes.clear();
+        return lanes.empty() || compatible;
+    }
+    bool normalize(Key key,const Page& prior,Page& page,Batch& writes,Batch& touched) {
+        if(lanes.empty()) return true;
+        std::map<Id,Page> others;
+        for(auto& lane:lanes) if(lane.id!=field.id && !others.count(lane.id))
+            if(!db.read(lane.id,key,others[lane.id])) return false;
+        auto initial=others;
+        for(int i=0;i<64;i++) {
+            if(page[i]==prior[i]) continue;
+            float fixed=0,old=0,requested=0,remainingWeight=0;
+            for(const auto& lane:lanes) {
+                float v=lane.weight(lane.id==field.id ? prior[i] : others[lane.id][i]);
+                if(lane.locked) fixed+=v;
+                else if(lane.target) { old+=v; requested+=lane.weight(page[i]); }
+                else remainingWeight+=v;
+            }
+            const float available=std::max(0.f,1-fixed);
+            const float targetScale=requested>available ? available/requested : 1;
+            // Implicit bedrock participates in proportional loss. Decreases
+            // release coverage to bedrock without inflating unrelated masks.
+            const float denominator=std::max(remainingWeight,available-old);
+            const float room=std::max(0.f,available-requested*targetScale);
+            const float scale=denominator>0 ? std::min(1.f,room/denominator) : 1;
+            for(const auto& lane:lanes) if(!lane.locked) {
+                auto& v=lane.id==field.id ? page[i] : others[lane.id][i];
+                float factor=lane.target ? targetScale : scale;
+                if(factor<1) lane.set(v,lane.weight(v)*factor);
+            }
+        }
+        for(const auto& [id,data]:others) if(data!=initial[id]) {
+            if(!originals.count({id,key})) touched[id].push_back({key,initial[id]});
+            writes[id].push_back({key,data});
+        }
+        return true;
+    }
     std::deque<Stroke> history, future;
     explicit Impl(Library& source):db(source) {}
 
@@ -62,7 +140,7 @@ struct Painter::Impl {
             if(inserted && !db.read(field.id,key,it->second)) valid=false;
             return it->second[(x-4*key.x)+4*(z-4*key.z)+16*(y-4*key.y)];
         };
-        std::vector<Write> writes, newlyTouched;
+        Batch writes, newlyTouched;
         for(int ky=owner(a[1]);ky<=owner(b[1]);++ky)
         for(int kz=owner(a[2]);kz<=owner(b[2]);++kz)
         for(int kx=owner(a[0]);kx<=owner(b[0]);++kx) {
@@ -75,8 +153,6 @@ struct Painter::Impl {
                 if(x<a[0] || x>b[0] || y<a[1] || y>b[1] || z<a[2] || z>b[2]) continue;
                 Point d{field.origin[0]+(x+.5f)*h-p[0],field.origin[1]+(y+.5f)*h-p[1],
                         field.origin[2]+(z+.5f)*h-p[2]};
-                if(brush.mode==Mode::Surface &&
-                   std::abs(d[0]*normal[0]+d[1]*normal[1]+d[2]*normal[2])>.85f*h) continue;
                 const float t=length(d)/radius;
                 if(t>1) continue;
                 float w=brush.falloff>0 ? std::min(1.f,(1-t)/brush.falloff) : 1;
@@ -94,6 +170,20 @@ struct Painter::Impl {
                                         at(x,y,z-1),at(x,y,z+1)};
                     for(auto& tap:taps) for(int j=0;j<4;++j) target[j]+=tap[j]/6;
                 }
+                const bool color=field.role==Role::Color || field.role==Role::Colormap;
+                if(color && (brush.op==Op::Replace || brush.op==Op::Fill || brush.op==Op::Erase) &&
+                   (brush.mask&8)) {
+                    // Store straight RGB. A soft dab against empty space
+                    // reduces coverage without darkening the authored hue.
+                    if(brush.op==Op::Erase) target[3]=0;
+                    const float old=page[i][3]*(1-w),added=w*target[3];
+                    const float coverage=old+added;
+                    for(int j=0;j<3;j++) if(brush.mask&(1u<<j))
+                        page[i][j]=coverage>0 ? std::clamp((old*page[i][j]+added*target[j])/coverage,0.f,1.f)
+                                               : field.fallback[j];
+                    page[i][3]=std::clamp(coverage,0.f,1.f);
+                    continue;
+                }
                 for(int j=0;j<channels(field.role);++j) if(brush.mask&(1u<<j)) {
                     float& v=page[i][j];
                     if(brush.op==Op::Add) v=std::min(1.f,v+w*target[j]);
@@ -102,13 +192,17 @@ struct Painter::Impl {
                 }
             }
             if(page!=prior) {
-                if(!originals.count(key)) newlyTouched.push_back({key,prior});
-                if(originals.size()+newlyTouched.size()>maxStrokePages) return false;
-                writes.push_back({key,page});
+                if(!normalize(key,prior,page,writes,newlyTouched)) return false;
+                if(page==prior) continue;
+                if(!originals.count({field.id,key})) newlyTouched[field.id].push_back({key,prior});
+                writes[field.id].push_back({key,page});
             }
         }
-        if(!valid || (!writes.empty() && !db.apply(field.id,writes))) return false;
-        for(auto& page:newlyTouched) originals.emplace(page.key,page.data);
+        size_t count=originals.size();
+        for(auto& item:newlyTouched) count+=item.second.size();
+        if(!valid || count>maxStrokePages || (!writes.empty() && !db.applyBatch(writes))) return false;
+        for(auto& [id,pages]:newlyTouched) for(auto& page:pages)
+            originals.emplace(std::make_pair(id,page.key),page.data);
         return true;
     }
     bool replay(std::deque<Stroke>& from,std::deque<Stroke>& to,bool backwards) {
@@ -116,7 +210,7 @@ struct Painter::Impl {
         while(!from.empty() && !db.get(from.back().id).id) from.pop_back();
         if(from.empty()) return false;
         auto& stroke=from.back();
-        if(!db.apply(stroke.id,backwards ? stroke.before : stroke.after)) return false;
+        if(!db.applyBatch(backwards ? stroke.before : stroke.after)) return false;
         to.push_back(std::move(stroke));
         from.pop_back();
         return true;
@@ -138,6 +232,7 @@ bool Painter::begin(Id id,const Brush& b) {
     if(!b.mapping.valid()) return false;
     if(b.alpha && (!b.alpha->width || !b.alpha->height ||
         b.alpha->pixels.size()!=size_t(b.alpha->width)*b.alpha->height)) return false;
+    if(!s.configure(b)) return false;
     s.frame={};
     s.brush=b;
     s.running=true;
@@ -182,24 +277,26 @@ bool Painter::end(bool cancel) {
     if(!s.running) return false;
     Stroke stroke;
     stroke.id=s.field.id;
-    for(auto& [key,original]:s.originals) {
-        stroke.before.push_back({key,original});
+    stroke.pages=s.originals.size();
+    for(auto& [address,original]:s.originals) {
+        auto [id,key]=address;
+        stroke.before[id].push_back({key,original});
         if(!cancel) {
             Page page;
-            if(!s.db.read(stroke.id,key,page)) cancel=true;
-            else stroke.after.push_back({key,page});
+            if(!s.db.read(id,key,page)) cancel=true;
+            else stroke.after[id].push_back({key,page});
         }
     }
-    if(cancel && !stroke.before.empty() && !s.db.apply(stroke.id,stroke.before)) return false;
+    if(cancel && !stroke.before.empty() && !s.db.applyBatch(stroke.before)) return false;
     s.originals.clear();
     s.running=false;
     if(cancel || stroke.before.empty()) return false;
     s.future.clear();
     s.history.push_back(std::move(stroke));
     size_t pages=0;
-    for(const auto& item:s.history) pages+=item.before.size();
+    for(const auto& item:s.history) pages+=item.pages;
     while(pages>historyPages || s.history.size()>128) {
-        pages-=s.history.front().before.size();
+        pages-=s.history.front().pages;
         s.history.pop_front();
     }
     return true;

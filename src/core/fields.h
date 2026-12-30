@@ -1,6 +1,7 @@
 #pragma once
 #include "core/alphaMapping.h"
 #include <array>
+#include <map>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -41,6 +42,7 @@ struct Key {
 };
 using Page = std::array<Value,64>; // x + 4*z + 16*y. Centers at i+.5
 struct Write { Key key; Page data; };
+using Batch=std::map<Id,std::vector<Write>>;
 struct Entry { Key key; uint64_t revision; bool constant; Value value; };
 struct Stats {
     uint64_t revision=0, ramBytes=0, diskBytes=0, evictions=0;
@@ -64,6 +66,7 @@ public:
     bool readRevision(Id,const Entry&,Page&) const; // stale or erased -> false
     Value sample(Id,Point world) const;
     bool apply(Id,const std::vector<Write>&); // atomic, revisioned
+    bool applyBatch(const Batch&);
     std::vector<Change> changes(uint64_t& cursor) const;
     bool save(const std::filesystem::path&) const;
     bool load(const std::filesystem::path&);

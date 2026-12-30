@@ -104,13 +104,26 @@ inline Json encode(const Stack& stack) {
     if(!valid(stack)) throw std::invalid_argument("Invalid terrain material stack");
     Json assets=Json::array();
     for(const auto& a:stack.assets) assets.push_back(encode(a));
-    auto encodeRows=[](const auto& rows,bool distributions) {
+    auto encodeRows=[](const auto& rows,bool distributions,bool colors=false) {
         Json array=Json::array();
         for(const auto& row:rows) {
             Json data={{"id",core::uuidToString(row.id)},{"name",row.name},
                 {"field",core::uuidToString(row.field)},{"channel",row.channel},
                 {"weight",row.weight},{"enabled",row.enabled},{"invert",row.invert}};
-            if(distributions) data["uri"]=row.uri;
+            data["locked"]=row.locked;
+            data["gain"]=row.calibration.gain;
+            data["bias"]=row.calibration.bias;
+            if(colors) {
+                data["mask"]=core::uuidToString(row.mask);
+                data["material"]=core::uuidToString(row.material);
+                data["exclude"]=row.exclude;
+                data["blend"]=unsigned(row.blend);
+                data["chroma"]=row.chroma;
+                data["luminance"]=row.luminance;
+                data["reach"]=row.reach;
+                data["falloff"]=row.falloff;
+            }
+            else if(distributions) data["uri"]=row.uri;
             else data["asset"]=core::uuidToString(row.asset);
             array.push_back(std::move(data));
         }
@@ -118,7 +131,9 @@ inline Json encode(const Stack& stack) {
     };
     return {{"version",2},{"fallback",core::uuidToString(stack.fallback)},
             {"assets",std::move(assets)},{"layers",encodeRows(stack.layers,false)},
-            {"distributions",encodeRows(stack.distributions,true)}};
+            {"distributions",encodeRows(stack.distributions,true)},
+            {"colors",encodeRows(stack.colors,false,true)},{"normalize",stack.normalize},
+            {"baseGain",stack.baseCalibration.gain},{"baseBias",stack.baseCalibration.bias}};
 }
 inline Stack readStack(const Json& source,const fs::path& scene) {
     const auto& version=source.at("version");
@@ -141,13 +156,34 @@ inline Stack readStack(const Json& source,const fs::path& scene) {
             result.assets.push_back(std::move(asset));
         } else result.assets.push_back(decode(item));
     }
-    auto decodeRow=[](const Json& row,bool distribution) {
-        return Assignment{identity(row.at("id")),row.at("name").get<std::string>(),
-            distribution ? 0 : identity(row.at("asset")),identity(row.at("field"),true),
+    result.normalize=source.value("normalize",true);
+    result.baseCalibration.gain=source.value("baseGain",result.baseCalibration.gain);
+    result.baseCalibration.bias=source.value("baseBias",result.baseCalibration.bias);
+    auto decodeRow=[](const Json& row,bool distribution,bool color=false) {
+        Assignment item{identity(row.at("id")),row.at("name").get<std::string>(),
+            distribution || color ? 0 : identity(row.at("asset")),identity(row.at("field"),true),
             index(row.at("channel"),4),row.at("weight").get<float>(),
             row.at("enabled").get<bool>(),row.at("invert").get<bool>(),
             distribution ? row.at("uri").get<std::string>() : std::string{}};
+        item.locked=row.value("locked",false);
+        item.calibration.gain=row.value("gain",item.calibration.gain);
+        item.calibration.bias=row.value("bias",item.calibration.bias);
+        if(color) {
+            item.mask=identity(row.at("mask"),true);
+            item.material=identity(row.at("material"),true);
+            item.exclude=row.at("exclude").get<bool>();
+            item.blend=Blend(index(row.at("blend"),5));
+            item.chroma=row.at("chroma").get<float>();
+            item.luminance=row.at("luminance").get<float>();
+            item.reach=row.at("reach").get<float>();
+            item.falloff=row.at("falloff").get<float>();
+        }
+        return item;
     };
+    if(source.contains("colors")) {
+        if(!source.at("colors").is_array()) throw std::invalid_argument("Invalid color layers");
+        for(const auto& row:source.at("colors")) result.colors.push_back(decodeRow(row,false,true));
+    }
     for(const auto& row:source.at("layers")) result.layers.push_back(decodeRow(row,false));
     if(version==2)
         for(const auto& row:source.at("distributions")) result.distributions.push_back(decodeRow(row,true));

@@ -25,6 +25,7 @@ class ProceduralPanel {
     // asset copies stay separate, even when a layer is edited mid-draft.
     std::map<Id,Asset> edits;
     AssetBrowser* catalogue=nullptr;
+    bool detached=false;
     bool reveal=false, revealLayers=false, focused=false, idle=true;
     uint64_t stressStart=0,stressRevision=0;
     bool stressOk=true;

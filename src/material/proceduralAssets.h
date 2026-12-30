@@ -25,10 +25,10 @@ struct Parameters {
 struct Property {
     const char* key;
     float Parameters::*member;
-    float minimum=0;
+    float minimum=0, maximum=2;
 };
 inline constexpr Property properties[]={
-    {"clusters",&Parameters::clusters}, {"jitter",&Parameters::jitter},
+    {"clusters",&Parameters::clusters,0,10}, {"jitter",&Parameters::jitter},
     {"rockScale",&Parameters::rockScale,.25f}, {"angularity",&Parameters::angularity},
     {"fractures",&Parameters::fractures}, {"stratification",&Parameters::stratification},
     {"scree",&Parameters::scree}, {"sediment",&Parameters::sediment},
@@ -75,6 +75,18 @@ struct Asset {
     unsigned octaves=20;
     auto values() const { return std::tie(id,name,preset,params,palette,octaves); }
 };
+struct Calibration {
+    std::array<float,3> gain{1,1,1},bias{};
+    bool operator==(const Calibration& b) const {return gain==b.gain && bias==b.bias;}
+    bool operator!=(const Calibration& b) const {return !(*this==b);}
+};
+inline Asset calibrated(Asset a,const Calibration& t) {
+    for(auto& list:a.palette) for(auto& m:list) for(int j=0;j<3;j++)
+        m.rgb[j]=std::clamp(m.rgb[j]*t.gain[j]+t.bias[j],0.f,1.f);
+    return a;
+}
+inline constexpr char grassUri[]="builtin://Grass";
+enum class Blend : unsigned { Multiply, Overlay, Transfer, Replace, LowFrequency };
 struct Assignment {
     Id id=0;
     std::string name;
@@ -83,14 +95,24 @@ struct Assignment {
     float weight=1;
     bool enabled=true,invert=false;
     std::string uri;  // Placeable asset on distribution layers only.
-    auto values() const { return std::tie(id,name,asset,field,channel,weight,enabled,invert,uri); }
+    bool locked=false;
+    Calibration calibration;
+    Id mask=0,material=0;
+    Blend blend=Blend::Transfer;
+    float chroma=1,luminance=0,reach=4,falloff=1;
+    bool exclude=false;
+    auto values() const { return std::tie(id,name,asset,field,channel,weight,enabled,invert,uri,
+        locked,calibration,mask,material,blend,chroma,luminance,reach,falloff,exclude); }
 };
 struct Stack {
     std::vector<Asset> assets;
     std::vector<Assignment> layers;
     Id fallback=0;
     std::vector<Assignment> distributions;
-    auto values() const { return std::tie(assets,layers,fallback,distributions); }
+    std::vector<Assignment> colors;
+    Calibration baseCalibration;
+    bool normalize=true;
+    auto values() const { return std::tie(assets,layers,fallback,distributions,colors,baseCalibration,normalize); }
 };
 inline bool operator==(const Asset& a,const Asset& b) {return a.values()==b.values();}
 inline bool operator!=(const Asset& a,const Asset& b) {return !(a==b);}
@@ -118,7 +140,7 @@ inline bool valid(const Asset& a) {
     if(!a.id || a.name.empty() || a.name.size()>512 || a.preset>=6) return false;
     for(auto p:properties) {
         const float value=a.params.*p.member;
-        if(!(value>=p.minimum && value<=2)) return false;
+        if(!(value>=p.minimum && value<=p.maximum)) return false;
     }
     if(!a.octaves || a.octaves>20) return false;
     for(const auto& list:a.palette) {
@@ -139,12 +161,22 @@ inline bool valid(const Stack& stack) {
     for(const auto& a:stack.assets)
         if(!valid(a) || !assets.insert(a.id).second) return false;
     if(!assets.count(stack.fallback)) return false;
+    auto validTransform=[](const Calibration& t) {
+        for(int i=0;i<3;i++) if(!(t.gain[i]>=0 && t.gain[i]<=8 && t.bias[i]>=-8 && t.bias[i]<=8)) return false;
+        return true;
+    };
+    if(!validTransform(stack.baseCalibration) || stack.colors.size()>maxLayers) return false;
     auto validRow=[&](const Assignment& row) {
-        return row.id && rows.insert(row.id).second && !row.name.empty() && row.name.size()<=512 &&
+        return validTransform(row.calibration) && row.id && rows.insert(row.id).second && !row.name.empty() && row.name.size()<=512 &&
             row.channel<4 && row.weight>=0 && row.weight<=16;
     };
     for(const auto& row:stack.layers)
         if(!validRow(row) || !assets.count(row.asset) || !row.uri.empty()) return false;
+    for(const auto& row:stack.colors)
+        if(!validRow(row) || row.asset || row.weight>1 || unsigned(row.blend)>4 ||
+           (row.material && !assets.count(row.material)) || !(row.chroma>=0 && row.chroma<=1 &&
+           row.luminance>=0 && row.luminance<=1 && row.reach>=0 && row.reach<=256 &&
+           row.falloff>=0 && row.falloff<=1)) return false;
     if(stack.distributions.size()>1024) return false;
     for(const auto& row:stack.distributions)
         if(!validRow(row) || row.asset || row.uri.size()>4096 || row.uri.find('\0')!=std::string::npos) return false;

@@ -405,79 +405,104 @@ Value Library::sample(Id id,Point world) const {
 }
 
 bool Library::apply(Id id,const std::vector<Write>& writes) {
+    return applyBatch({{id,writes}});
+}
+bool Library::applyBatch(const Batch& batch) {
     std::lock_guard lock(impl->guard);
     impl->message.clear();
-    auto f=impl->find(id);
-    if(!f || f->desc.locked) return impl->fail("Unknown or locked field");
-    if(writes.empty()) return true;
-    const auto budget=f->desc.diskPages;
-    if(writes.size()>2ull*budget) return impl->fail("Too many pages in edit");
-    Edits edits;
-    size_t occupied=f->rows.size(), mixed=0;
-    Point lo=farHi,hi=farLo;
-    for(const auto& w:writes) {
-        if(!valid(w.key) || !std::all_of(w.data.begin(),w.data.end(),[](const Value& v){return valid(v);}))
-            return impl->fail("Invalid field page");
-        const bool constant=homogeneous(w.data);
-        const bool erase=constant && w.data.front()==f->desc.fallback;
-        if(!edits.emplace(w.key,erase ? nullptr : &w.data).second)
-            return impl->fail("Duplicate page in edit");
-        occupied-=f->rows.count(w.key);
-        occupied+=!erase;
-        mixed+=!constant;
-        const int xyz[]={w.key.x,w.key.y,w.key.z};
-        for(int i=0;i<3;++i) {
-            // Include the complete filter footprint on both sides of the page.
-            float corner=f->desc.origin[i]+4.f*float(xyz[i])*f->desc.pitch();
-            lo[i]=std::min(lo[i],corner-f->desc.pitch());
-            hi[i]=std::max(hi[i],corner+5.f*f->desc.pitch());
-        }
-    }
-    if(occupied>budget) return impl->fail("Field exceeds its disk page budget");
-    const auto rev=nextRevision();
-    if(f->file.slots-f->file.free.size()+mixed>budget) {
-        // No staging space within the file. Repack live rows into a second,
-        // equally bounded generation, then swap only on complete success.
-        auto copy=copyField(*f,f->desc,rev,edits);
-        if(!copy) return impl->fail("Cannot compact working pages");
-        f=copy.get();
-        impl->fields[id]=std::move(copy);
-    } else {
+    // Keep old pages reachable until every backing store has flushed.
+    struct Plan {
+        Edits edits;
+        std::unique_ptr<Field> copy;
         std::vector<uint32_t> staged;
-        staged.reserve(mixed);
-        auto abortWrite=[&] {
-            f->file.free.insert(f->file.free.end(),staged.begin(),staged.end());
-            return impl->fail("Cannot stage field edits");
-        };
+        uint64_t revision=0;
+        Point lo=farHi,hi=farLo;
+    };
+    std::map<Id,Plan> plans;
+    auto prepare=[&](Id id,const std::vector<Write>& writes,Plan& plan) {
+        auto f=impl->find(id);
+        if(!f || f->desc.locked) return impl->fail("Unknown or locked field");
+        if(writes.empty()) return true;
+        const auto budget=f->desc.diskPages;
+        if(writes.size()>2ull*budget) return impl->fail("Too many pages in edit");
+        auto& edits=plan.edits;
+        size_t occupied=f->rows.size(), mixed=0;
+        auto& lo=plan.lo; auto& hi=plan.hi;
+        for(const auto& w:writes) {
+            if(!valid(w.key) || !std::all_of(w.data.begin(),w.data.end(),[](const Value& v){return valid(v);}))
+                return impl->fail("Invalid field page");
+            const bool constant=homogeneous(w.data);
+            const bool erase=constant && w.data.front()==f->desc.fallback;
+            if(!edits.emplace(w.key,erase ? nullptr : &w.data).second)
+                return impl->fail("Duplicate page in edit");
+            occupied-=f->rows.count(w.key);
+            occupied+=!erase;
+            mixed+=!constant;
+            const int xyz[]={w.key.x,w.key.y,w.key.z};
+            for(int i=0;i<3;++i) {
+                // Include the complete filter footprint on both sides of the page.
+                float corner=f->desc.origin[i]+4.f*float(xyz[i])*f->desc.pitch();
+                lo[i]=std::min(lo[i],corner-f->desc.pitch());
+                hi[i]=std::max(hi[i],corner+5.f*f->desc.pitch());
+            }
+        }
+        if(occupied>budget) return impl->fail("Field exceeds its disk page budget");
+        const auto rev=plan.revision=nextRevision();
+        if(f->file.slots-f->file.free.size()+mixed>budget) {
+            // No staging space within the file. Repack live rows into a second,
+            // equally bounded generation, then swap only on complete success.
+            auto copy=copyField(*f,f->desc,rev,edits);
+            if(!copy) return impl->fail("Cannot compact working pages");
+            plan.copy=std::move(copy);
+            return true;
+        }
+        plan.staged.reserve(mixed);
         for(const auto& [key,page]:edits) {
             if(!page || homogeneous(*page)) continue;
             uint32_t slot;
-            if(!f->file.write(*page,slot)) return abortWrite();
-            staged.push_back(slot);
+            if(!f->file.write(*page,slot)) return impl->fail("Cannot stage field edits");
+            plan.staged.push_back(slot);
         }
-        if(!staged.empty() && !f->file.flush()) return abortWrite();
-        size_t index=0;
-        for(const auto& [key,page]:edits) {
-            auto old=f->rows.find(key);
-            if(old!=f->rows.end()) {
-                auto& row=old->second;
-                if(row.cached) f->cache.erase(row.handle);
-                if(row.slot!=noSlot) f->file.free.push_back(row.slot);
-                f->rows.erase(old);
-            }
-            if(!page) continue;
-            auto& row=f->rows[key];
-            row.revision=rev;
-            if(homogeneous(*page)) row.value=page->front();
-            else {
-                row.slot=staged[index++];
-                f->insert(key,row,*page);
-            }
+        return plan.staged.empty() || f->file.flush() || impl->fail("Cannot flush field edits");
+    };
+    for(const auto& [id,writes]:batch) if(!prepare(id,writes,plans[id])) {
+        for(auto& [key,plan]:plans) if(!plan.staged.empty()) {
+            auto& free=impl->find(key)->file.free;
+            free.insert(free.end(),plan.staged.begin(),plan.staged.end());
         }
-        if(f->file.free.size()==f->file.slots) f->file=Backing{};
-        f->revision=rev;
+        return false;
     }
-    impl->record(f->desc,rev,lo,hi);
+    for(auto& [id,plan]:plans) {
+        if(plan.edits.empty()) continue;
+        auto& edits=plan.edits;
+        auto& staged=plan.staged;
+        auto rev=plan.revision;
+        if(plan.copy) impl->fields[id]=std::move(plan.copy);
+        else {
+            auto f=impl->find(id);
+            size_t index=0;
+            for(const auto& [key,page]:edits) {
+                auto old=f->rows.find(key);
+                if(old!=f->rows.end()) {
+                    auto& row=old->second;
+                    if(row.cached) f->cache.erase(row.handle);
+                    if(row.slot!=noSlot) f->file.free.push_back(row.slot);
+                    f->rows.erase(old);
+                }
+                if(!page) continue;
+                auto& row=f->rows[key];
+                row.revision=rev;
+                if(homogeneous(*page)) row.value=page->front();
+                else {
+                    row.slot=staged[index++];
+                    f->insert(key,row,*page);
+                }
+            }
+            if(f->file.free.size()==f->file.slots) f->file=Backing{};
+            f->revision=rev;
+        }
+        impl->record(impl->find(id)->desc,rev,plan.lo,plan.hi);
+    }
     return true;
 }
 std::vector<Change> Library::changes(uint64_t& cursor) const {

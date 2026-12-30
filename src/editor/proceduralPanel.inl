@@ -50,6 +50,7 @@ void slider(const char* label,float& value,float minimum=0,float maximum=2) {
 }
 
 void ProceduralPanel::read(const char* line) {
+    if(!std::strncmp(line,"DetachedPreview=",16)) { detached=line[16]!='0'; return; }
     if(!std::strncmp(line,"TerrainLayers=",14)) {
         showLayers=line[14]!='0';
         return;
@@ -90,6 +91,7 @@ void ProceduralPanel::read(const char* line) {
 }
 
 void ProceduralPanel::write(ImGuiTextBuffer* buffer) const {
+    buffer->appendf("\nDetachedPreview=%d",int(detached));
     buffer->appendf("\nProcedural=%d %d %llu %llu %d %u",int(open),0,
         static_cast<unsigned long long>(draft.asset),static_cast<unsigned long long>(draft.layer),tab,expanded);
     const auto& sample=materialPreview::request;
@@ -139,6 +141,7 @@ ProceduralPanel::Asset& ProceduralPanel::selected() {
 
 ProceduralPanel::Assignment* ProceduralPanel::activeRow() {
     for(auto& row:draft.stack.layers) if(row.id==draft.layer) return &row;
+    for(auto& row:draft.stack.colors) if(row.id==draft.layer) return &row;
     for(auto& row:draft.stack.distributions) if(row.id==draft.layer) return &row;
     return nullptr;
 }
@@ -392,7 +395,7 @@ void ProceduralPanel::parameters() {
             }
             for(unsigned k=offsets[group];k<offsets[group+1];k++) {
                 const auto p=mat::properties[k];
-                slider(labels[k],asset.params.*p.member,p.minimum);
+                slider(labels[k],asset.params.*p.member,p.minimum,p.maximum);
             }
         }
     }
@@ -756,6 +759,16 @@ void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPane
         }
         ImGui::End();
     }
+    const bool standalone=detached;
+    if(standalone) {
+        ImGui::SetNextWindowSize(ImVec2(540,480),ImGuiCond_FirstUseEver);
+        if(ImGui::Begin("Material Preview",&detached)) {
+            track();
+            if(ImGui::Button("Embed preview")) { detached=false; open=true; }
+            if(mat::valid(selected())) drawMaterialPreview(selected());
+        }
+        ImGui::End();
+    }
     if(open) {
         Workspace::reveal(materialTitle,reveal);
         ImGui::SetNextWindowSize(ImVec2(360,720),ImGuiCond_FirstUseEver);
@@ -779,7 +792,8 @@ void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPane
             ImGui::TextDisabled("%s",dirty?"Draft":"Applied");
             if(!notice.empty()) ImGui::TextWrapped("%s",notice.c_str());
             if(!valid) ImGui::TextWrapped("Give each component a positive occurrence weight.");
-            if(section(0,"Preview") && valid) {
+            if(!standalone && section(0,"Preview") && valid) {
+                if(ImGui::SmallButton("Detach preview")) detached=true;
                 const auto& sample=materialPreview::request;
                 const auto camera=sample.camera;
                 const float radius=sample.radius;
@@ -813,7 +827,7 @@ void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPane
         }
         ImGui::End();
     }
-    if(before!=open || beforeLayers!=showLayers) ImGui::MarkIniSettingsDirty();
+    if(before!=open || beforeLayers!=showLayers || standalone!=detached) ImGui::MarkIniSettingsDirty();
     if(!ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup)) focused=owns;
     // Layer gestures and library additions publish separately from working
     // asset copies. Parameter edits reach this stack only through Apply.

@@ -5,6 +5,7 @@
 #include "editor/paintTools.h"
 #include "material/densityAuthoring.h"
 #include "editor/geometryPlacement.h"
+#include "editor/pointLightPlacement.h"
 #include "compute/svo/csgTree.h"
 #include "assets/gltfMaterialImport.h"
 #include "core/assetInput.h"
@@ -462,7 +463,15 @@ Json instantiate(EditorScene& scene, EditorUndo& undo, core::AssetManager& asset
     return resultFor(scene,e);
 }
 
+core::PointLightComponent lightParams(const Json& args, core::PointLightComponent light = {}) {
+    light.color = vec(args,"color",light.color,0,1);
+    light.radius = field(args,"radius",light.radius,.05f,250);
+    light.intensity = field(args,"intensity",light.intensity,0,10000);
+    return light;
+}
+
 std::string typeOf(entt::registry& r, Entity e) {
+    if (r.all_of<core::PointLightComponent>(e)) return "light";
     if (auto* p = r.try_get<core::VoxelPrimitiveComponent>(e)) return shapes[unsigned(p->kind)];
     if (r.all_of<Layer>(e)) return "layer";
     if (r.all_of<core::VoxelLayerComponent>(e)) return "terrain";
@@ -566,6 +575,11 @@ Json describe(EditorScene& scene, Entity e, const Json& args) {
         if (args.value("verbose",false))
             for (auto& knot : s->points) out["points"].push_back(xyz(knot.position));
     }
+    if (auto* light = r.try_get<core::PointLightComponent>(e)) {
+        out["color"] = xyz(light->color);
+        out["intensity"] = light->intensity;
+        out["radius"] = light->radius;
+    }
     if (auto* mesh = r.try_get<core::MeshAssetComponent>(e)) out["asset"] = mesh->meshUri;
     if (auto* mesh = r.try_get<core::VoxelMeshComponent>(e); mesh && mesh->mesh)
         out["asset"] = "geometry://"+mesh->mesh->id;
@@ -615,7 +629,10 @@ void setProperties(EditorScene& scene, EditorUndo& undo, Entity e, const Json& a
         l.blendRadius = field(a,"blendRadius",l.blendRadius,0,8);
         edit(root,l);
     }
-    if (hasMaterial(a)) {
+    if (auto* light = r.try_get<core::PointLightComponent>(e)) {
+        if (a.contains("color") || a.contains("intensity") || a.contains("radius"))
+            edit(e,lightParams(a,*light));
+    } else if (hasMaterial(a)) {
         auto* m = r.try_get<core::MaterialAssetComponent>(e);
         require(m != nullptr,"Expected a static mesh material");
         edit(e,material(a,*m));
@@ -961,7 +978,9 @@ Json strokeCommand(EditorScene& scene, EditorUI& ui, TerrainPanel& terrain, cons
 Json authorSchemas() {
     return {
         {"ok",true},{"id","decimal UUID string"},{"units","metres, degrees XYZ"},
-        {"create",{{"op",shapes},{"position","XYZ center"},{"csg",blends},{"blendRadius",{0,8}},
+        {"create",{{"op",{"sphere","rock","box","cylinder","capsule","cone","truncatedCone","torus","spline","meshSolid","staticMesh","light"}},
+                   {"light",{{"color","linear RGB 0..1"},{"intensity",{0,10000}},{"radius",{.05,250}}}},
+                   {"position","XYZ center"},{"csg",blends},{"blendRadius",{0,8}},
                    {"size","box XYZ full lengths [0.1,200]"},{"cornerRadius","0 to half minimum dimension"},
                    {"radius",{.05,100}},{"height",{.1,400}},{"rock",{{"radius",{.25,100}},{"seed","uint32"}}},
                    {"cone",{"lowerRadius","upperRadius","height"}},{"torus",{"majorRadius","minorRadius"}},
@@ -1004,6 +1023,8 @@ nlohmann::json McpDispatcher::author(const std::string& tool, const nlohmann::js
         require(!app.terrainPanel.busy(),"Terrain writer busy");
         return authorLayer(scene,app.editorUI,args,tool == "create");
     }
+    if (tool == "create" && op == "light")
+        return resultFor(scene,placePointLight(scene,undo,display(args,"Point light"),vec(args,"position"),lightParams(args)));
     if (tool == "create" && op != "staticMesh" && op != "meshSolid")
         return createPrimitive(scene,undo,Kind(indexOf(shapes,op)),args);
     if (tool == "asset" || tool == "create") {

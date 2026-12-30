@@ -873,6 +873,11 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
             ImGui::SetItemTooltip("Measured from world up. Floors are 0 degrees, walls 90 and ceilings 180.");
             range("Elevation (m)",row.elevationMin,row.elevationMax,.25f,-100000,100000);
             if(draft.stack.voxelPlacement) {
+                ImGui::BeginDisabled(row.locked || (row.field && !row.densityOverride));
+                ImGui::Checkbox("Original exterior only",&row.exterior);
+                ImGui::SetItemTooltip("Use original mask density within 1 m of its height. No base growth without a mask. "
+                                      "Paint overrides and direct masks remain volumetric.");
+                ImGui::EndDisabled();
                 bool custom=row.surfaceAlignment>=0;
                 if(ImGui::Checkbox("Override surface alignment",&custom)) row.surfaceAlignment=custom ? 1.f : -1.f;
                 ImGui::SetItemTooltip("Off uses the asset setting. Built-in grass follows the surface normal by default.");

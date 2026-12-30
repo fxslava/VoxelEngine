@@ -96,7 +96,7 @@ def collect(root, output):
             if not case.is_dir():
                 continue
             live = case.name.startswith("window")
-            labels = read_json(case / "ok.json") if case.name in ("edit", "editPrior") else {}
+            labels = read_json(case / "ok.json") if case.name in ("edit", "editPrior", "paintTools") else {}
             events = {str(n): label for label, n in labels.items() if str(n).isdigit()}
             shots = {}
             for image in sorted(case.glob("*.png")):
@@ -134,7 +134,7 @@ def generate(root, output):
     docs = root.parent / "integration" / "docs"
     if not docs.is_dir():
         docs = Path(__file__).resolve().parents[1] / "docs"
-    links = {"Performance graphs": root / "graphs.html", "Input hashes": root / "matching-inputs.json",
+    links = {"Performance graphs": root / "graphs.html", "Presentation timing": root / "presentation.md", "Input hashes": root / "matching-inputs.json",
              "Edge contrast": root / "sharpness.json", "Full lighting contrast": root / "full-sharpness.json"}
     for report in sorted(docs.glob("w142*.md")):
         title = report.stem.removeprefix("w142-").replace("-", " ").capitalize()

@@ -46,6 +46,7 @@ class MaterialPass {
     const bool demo=strategies && wave6::readout::label() && !distanceTrace;
     const U bandWords=distanceTrace?32u*6*(strategies?16:12):0;
     wave6::streaming::Controller controller;
+    bool traceUma=false, traceP7a=false;
     wave6::streaming::BrushFirst brushFirst;
     static constexpr U timeQueries=10, timingBytes=timeQueries*8+8;
     std::ofstream motionBands,policyLog;
@@ -89,6 +90,11 @@ class MaterialPass {
         U queryIndex=0, cameraGrant=0, editGrant=0;
         float cameraUs=0,editUs=0,invalidateUs=0,gpuPlanUs=0;
         U editStats[12]{};
+        U supply=0,currentMisses=0,cameraJobs=0,dirtyCandidates=0,renew=0,reserve=0;
+        U width=0,height=0,reset=0,editRegions=0,stackBytes=0,generator=0;
+        U density=0,autoLod=0,refinement=0,decode=0,octaves=0;
+        float tiling=0,tpp=0,lodBias=0;
+        float priorEstimate=0,nextEstimate=0,editDispatchUs=0;
         float detailUs=0;
     };
     struct Ring {
@@ -208,6 +214,7 @@ class MaterialPass {
             D3D12_FEATURE_DATA_ARCHITECTURE architecture{};
             const bool uma=SUCCEEDED(device->getNativeDevice()->CheckFeatureSupport(
                 D3D12_FEATURE_ARCHITECTURE,&architecture,sizeof architecture)) && architecture.UMA;
+            traceUma=uma;
             controller.initialize(uma);
             LOG_INFO("[BrushFirst] generation_us={} preparation_us={} combined_us={}",
                      brushFirst.generationUs,brushFirst.preparationUs,brushFirst.combinedUs);
@@ -299,7 +306,12 @@ class MaterialPass {
                    "budget,admitted,published,direct_published,feedback_frames,latency_sum_frames,latency_max_frames,cpu_plan_us,elapsed_us,useful_published,retained_published,retained_pending,"
                    "camera_grant,edit_grant,camera_bake_us,edit_bake_us,invalidate_us,gpu_plan_us,shared_detail_us,"
                    "edit_jobs,dirty_remaining,reinvalidated,recent_rebake,visible_dirty,visible_refreshed,visible_age_frames,visible_latency_frames,"
-                   "boundary_pending,boundary_refreshed,hidden_pending,published_edit_frame\n";
+                   "boundary_pending,boundary_refreshed,hidden_pending,published_edit_frame,"
+                   "uma,generator,stack_bytes,width,height,density,tiling,auto_lod,tpp,lod_bias,refinement,octaves,reduction,"
+                   "decode,reset,edit_regions,policy,target_us,available_us,estimate_us,prior_grant,raw_grant,limit_grant,"
+                   "deadband_grant,ramped_grant,supply,current_misses,retained_misses,camera_jobs,current_jobs,support_jobs,"
+                   "dirty_candidates,renew_limit,support_reserve,dirty_evicted,edit_dispatch_us,camera_charge_us,"
+                   "camera_bake_us_per_page,camera_charge_us_per_page,retire_estimate_before_us,retire_estimate_after_us\n";
         }
         if(traceTerrainOwners() && (!trace.is_open() || !inspect))
             throw std::runtime_error("ISOLITH_GEO_OWNERS requires material coverage and trace");
@@ -397,6 +409,7 @@ class MaterialPass {
             auto duration=[&](U i) {return float(double(ticks[i+1]-ticks[i])*1.e6/frequency);};
             r.cameraUs=duration(0);
             r.detailUs=duration(2);
+            r.editDispatchUs=duration(4);
             r.editUs=count>cameraJobs?duration(4):0;
             r.invalidateUs=f.editCount?duration(6):0;
             r.gpuPlanUs=duration(8);
@@ -410,8 +423,10 @@ class MaterialPass {
             f.time.unmapAfterRead();
             if(count>r.budget) throw std::runtime_error("Generation count exceeded grant");
             brushFirst.retire(cameraJobs,count-cameraJobs,r.cameraUs,r.editUs,r.detailUs,r.invalidateUs);
+            r.priorEstimate=controller.traceEstimate();
             controller.retire(cameraJobs,r.cameraUs+r.detailUs*cameraJobs/std::max(count,1u),
                               r.cameraGrant,r.decision.targetUs);
+            r.nextEstimate=controller.traceEstimate();
             if(policyLog.is_open()) {
                 const auto& d=r.decision;
                 policyLog<<r.frame<<','<<U(d.policy)<<','<<d.targetUs<<','<<r.cameraGrant<<','<<cameraJobs
@@ -455,6 +470,8 @@ class MaterialPass {
                    h[37]!=h[40]+h[44]+h[46] || h[41]+h[45]>h[36] ||
                    h[36]>h[19] || h[36]+h[37]>h[18] || h[17]>h[7])
                     throw std::runtime_error("Invalid BrushFirst publication counters");
+                r.supply=h[5]; r.currentMisses=h[13]; r.cameraJobs=h[17];
+                r.dirtyCandidates=h[18]; r.renew=h[19]; r.reserve=h[20];
                 r.evicted=h[6]; r.pending=(h[7]-h[17])+h[37];
                 r.exact=uniqueKeys; r.exactHits=h[8]; r.backlog=h[9];
                 r.unfunded=h[10]; r.direct=h[11]; r.retained=h[14];
@@ -487,6 +504,21 @@ class MaterialPass {
                  <<','<<r.cameraGrant<<','<<r.editGrant<<','<<r.cameraUs<<','<<r.editUs<<','<<r.invalidateUs
                  <<','<<r.gpuPlanUs<<','<<r.detailUs;
             for(U value:r.editStats) trace<<','<<value;
+            const auto& d=r.decision;
+            const auto charge=r.cameraUs+r.detailUs*r.cameraJobs/std::max(r.generated,1u);
+            const auto pages=float(r.cameraJobs);
+            const U currentJobs=r.cameraJobs-std::min(r.cameraJobs,r.retained);
+            trace<<','<<U(traceUma)<<','<<r.generator<<','<<r.stackBytes<<','<<r.width<<','<<r.height
+                 <<','<<r.density<<','<<r.tiling<<','<<r.autoLod<<','<<r.tpp<<','<<r.lodBias
+                 <<','<<r.refinement<<','<<r.octaves<<','<<reduction<<','<<r.decode<<','<<r.reset<<','<<r.editRegions
+                 <<','<<U(d.policy)<<','<<d.targetUs<<','<<d.availableUs<<','<<d.estimate
+                 <<','<<d.previous<<','<<d.raw<<','<<d.limited<<','<<d.afterBand<<','<<d.capacity
+                 <<','<<r.supply<<','<<r.currentMisses<<','<<(gpuDriven?r.requested-r.hits-r.currentMisses:0u)
+                 <<','<<r.cameraJobs<<','<<currentJobs<<','<<(gpuDriven?currentJobs-r.direct:0u)
+                 <<','<<r.dirtyCandidates<<','<<r.renew<<','<<r.reserve
+                 <<','<<(gpuDriven?r.dirtyCandidates-r.refreshed-r.editStats[1]:0u)
+                 <<','<<r.editDispatchUs<<','<<charge<<','<<(pages?r.cameraUs/pages:0.f)
+                 <<','<<(pages?charge/pages:0.f)<<','<<r.priorEstimate<<','<<r.nextEstimate;
             trace<<'\n';
         }
         r={};
@@ -618,6 +650,7 @@ class MaterialPass {
                 throw std::invalid_argument("ISOLITH_GEO_GENERATOR must be P14b or P7a");
             if(bake) ++settings.source;
             activeGenerator=settings.generator;
+            traceP7a=generator=="P7a";
             const auto shader=generator=="P7a"?L"shaders/geoBakeP7a.hlsl":L"shaders/geoBake.hlsl";
             bake=manager->getComputePSO(generator=="P7a"?"GeoBakeP7a":"GeoBake",
                 {core::getAssetFullPath(shader),L"Bake",L"cs_6_2",{}});
@@ -1015,6 +1048,18 @@ public:
         if(gpuDriven) f.row.traffic=trace.is_open()?gpuTraceBytes(f.row):0;
         f.row.planUs=gpuDriven?controllerUs:planUs;
         f.row.decision=decision;
+        if(trace.is_open()) {
+            f.row.width=ctx.renderWidth; f.row.height=ctx.renderHeight;
+            f.row.decode=s.decode; f.row.reset=reset;
+            f.row.density=s.density; f.row.tiling=s.tiling;
+            f.row.autoLod=s.automaticLod; f.row.tpp=s.texelsPerPixel;
+            f.row.lodBias=s.lodBias; f.row.refinement=s.refinement; f.row.octaves=s.octaves;
+#ifdef VOXEL_DX12_ONLY
+            f.row.generator=traceP7a?2u:1u;
+            f.row.stackBytes=U(4*fieldSource.stack.words.size());
+            f.row.editRegions=f.editCount;
+#endif
+        }
         f.row.queryIndex=slot*timeQueries;
         if(decision.targetUs) f.row.traffic+=timingBytes;
 #ifdef VOXEL_DX12_ONLY

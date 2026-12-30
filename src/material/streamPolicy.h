@@ -42,6 +42,8 @@ struct Decision {
     unsigned targetUs=0,capacity=0;
     float estimate=0,bias=0;
     Observation motion;
+    unsigned previous=0,raw=0,limited=0,afterBand=0;
+    float availableUs=0;
 };
 class Strategy {
 public:
@@ -136,6 +138,7 @@ public:
         refresh();
     }
     const Options& configuration() const { return options; }
+    float traceEstimate() const { return estimate; }
     void retire(unsigned pages,float us,unsigned grant,unsigned budget) {
         if(!budget || pages<128 || !std::isfinite(us) || us<=0) return;
         // Never learn an artificially low marginal cost from an idle dispatch.
@@ -153,11 +156,18 @@ public:
         if(reset || frame==1) { metres=0; radians=0; bias=0; moving=false; prior=0; }
         Observation m{metres/dt,radians/dt,focal*(metres/10.f+radians)/dt,dt};
         unsigned cap=limit;
+        const unsigned previous=prior;
+        unsigned raw=0,limited=0,afterBand=0;
+        float availableUs=0;
         if(options.targetUs) {
             float available=std::max(1.f,options.targetUs*options.headroom-15.f);
             cap=std::clamp(unsigned(available/estimate),1u,limit);
+            availableUs=available;
+            raw=unsigned(available/estimate);
+            limited=afterBand=cap;
             if(prior) {
                 if(cap>prior && cap<prior+prior/25) cap=prior;
+                afterBand=cap;
                 cap=std::min(cap,prior+std::max(1u,prior/8));
             }
         }
@@ -169,7 +179,7 @@ public:
         float tau=desired>bias?.012f:options.response;
         bias+=(desired-bias)*(-std::expm1(-dt/tau));
         if(bias<.01f || options.policy!=Policy::MotionAdaptive) bias=0;
-        return {options.policy,options.targetUs,cap,estimate,bias,m};
+        return {options.policy,options.targetUs,cap,estimate,bias,m,previous,raw,limited,afterBand,availableUs};
     }
 };
 }

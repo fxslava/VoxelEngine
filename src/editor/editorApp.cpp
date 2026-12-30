@@ -798,6 +798,13 @@ namespace editor {
     }
 
     bool EditorApp::applyHeadlessCamera(uint64_t frameIndex) {
+#ifdef VOXEL_DX12_ONLY
+        if (!runOptions.headless && std::getenv("ISOLITH_PRESENT_FLIGHT")) {
+            static route::QualificationFlight flight(std::getenv("ISOLITH_GEO_FLIGHT"));
+            runOptions.exitAfterFrame=391;
+            return flight.apply(camera,frameIndex,runOptions.exitAfterFrame);
+        }
+#endif
         if (!runOptions.headless) return false;
 
         if (runOptions.exerciseSplineGizmos && frameIndex>=SplineGesture::setup) {
@@ -1902,6 +1909,18 @@ namespace editor {
 
 #ifdef VOXEL_DX12_ONLY
             if (exerciseResize) resizeReplay.window(mainWindow.getHandle(),frameCount);
+            if (!bootBusy() && std::getenv("ISOLITH_PRESENT_FLIGHT")) {
+                HWND hwnd=mainWindow.getHandle();
+                if (frameCount==15 || frameCount==132 || frameCount==244 || frameCount==320)
+                    PostMessage(hwnd,WM_SYSCOMMAND,SC_MAXIMIZE,0);
+                if (frameCount==91 || frameCount==206 || frameCount==288)
+                    PostMessage(hwnd,WM_SYSCOMMAND,SC_RESTORE,0);
+                if (frameCount==103 || frameCount==219) {
+                    RECT r{0,0,902,frameCount==103?900:523};
+                    AdjustWindowRectEx(&r,GetWindowLong(hwnd,GWL_STYLE),FALSE,GetWindowLong(hwnd,GWL_EXSTYLE));
+                    SetWindowPos(hwnd,nullptr,0,0,r.right-r.left,r.bottom-r.top,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+                }
+            }
 #endif
             if (mainWindow.getIsMinimized() || mainWindow.getIsResizing()) {
                 core::Profiler::get().endFrame();
@@ -2377,8 +2396,22 @@ namespace editor {
             }
 #endif
             const uint64_t frame = frameCount + 1;
+            if (const char* path = std::getenv("ISOLITH_AUDIT_SHOTS")) {
+                const std::filesystem::path folder(path);
+                if (frame%4==0 && std::filesystem::exists(folder/"request")) {
+                    std::ifstream request(folder/"request");
+                    unsigned index=0;
+                    if(request>>index) {
+                        request.close();
+                        std::filesystem::remove(folder/"request");
+                        renderer.captureNextFrame((folder/("window-"+std::to_string(index)+".png")).string());
+                        LOG_INFO("[Window capture] {} frame {} extent {}x{}",index,frame,renderer.getSceneWidth(),renderer.getSceneHeight());
+                    }
+                }
+            }
             if (!runOptions.captureDir.empty() &&
-                (terrainScript.consumeCapture() ||
+                ((std::getenv("ISOLITH_AUDIT_SEQUENCE") && frame%15==0) ||
+                 terrainScript.consumeCapture() ||
                  (std::getenv("ISOLITH_GEO_EDIT_CAPTURES") && (frame==140 || frame==146 || frame==247 || frame==253 || frame==327 || frame==333)) ||
 #ifdef VOXEL_DX12_ONLY
                  (sectionReplay().enabled() && std::getenv("ISOLITH_MATERIAL_DEMO") &&

@@ -119,6 +119,7 @@ namespace editor {
             workspace.brushes(true,!isFieldMode() || workspace.paintTool!=tool);
             workspace.selectPaintTarget=true;
             workspace.paintTool=tool;
+            if(distributionTool(tool)) workspace.revealTerrainLayers=true;
             workspace.paintNotice.clear();
             using Family=BrushController::Family;
             brushes->select(distributionTool(tool) ? Family::Distribution : colorTool(tool) ? Family::Color : Family::Scalar);

@@ -54,6 +54,7 @@ class ProceduralPanel {
     bool dropMaterial(Id&);
     bool dropDistribution(std::string&);
     void apply(EditorScene&);
+    bool distributionHit=false;
     void createPaintLayer(EditorScene&,ViewportPanel&);
     void stress(EditorScene&,ViewportPanel&);
     void removeRow(size_t);

@@ -578,6 +578,7 @@ void ProceduralPanel::colors() {
 }
 
 void ProceduralPanel::assignments(ViewportPanel& viewport) {
+    distributionHit=false;
     auto& stack=draft.stack;
     ImGui::SetNextItemWidth(-78);
     chooseAsset("Default",stack.fallback);
@@ -698,7 +699,12 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
             ImGui::SameLine();
             ImGui::AlignTextToFramePadding();
             const bool linked=row.id==w.selection.layer;
-            const bool clicked=ImGui::Selectable(row.name.c_str(),linked);
+            // Resolve on press, before an unbound row can look like empty
+            // space to another dock. A drag must not retarget an open stroke.
+            const bool painting=distribution && viewport.isFieldMode() && distributionTool(w.paintTool);
+            const bool clicked=ImGui::Selectable(row.name.c_str(),linked,
+                painting ? ImGuiSelectableFlags_SelectOnClick : ImGuiSelectableFlags_None);
+            if(painting && (ImGui::IsItemHovered() || ImGui::IsItemActive())) distributionHit=true;
             if(linked && w.scrollLayer) { ImGui::SetScrollHereY(.5f); w.scrollLayer=false; }
             const bool assigned=!color && (distribution ? dropDistribution(row.uri) : dropMaterial(row.asset));
             if(distribution && &row==&rows.front()) sectionReplay().widget(SectionReplay::DistributionOne);
@@ -1136,7 +1142,7 @@ void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPane
             ImGui::BeginDisabled(!idle);
             if(w.selection.layer && w.inspectTab(DetailsKind::TerrainLayer)) w.scrollLayer=true;
             assignments(viewport);
-            if(idle && Workspace::emptyClick()) viewport.clearPrimary();
+            if(idle && !distributionHit && Workspace::emptyClick()) viewport.clearPrimary();
             ImGui::EndDisabled();
         }
         ImGui::End();

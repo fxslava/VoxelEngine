@@ -166,6 +166,12 @@ void SectionReplay::input(uint64_t n,EditorRenderer& renderer,ViewportPanel& vie
                         Click{150,EraseAll}}) {
                 if(std::abs(f-c.frame)<=2) {
                     inputUs=replayTimeUs();
+                    if(f==c.frame) {
+                        auto* win=ImGui::GetCurrentContext()->HoveredWindow;
+                        std::printf("[LayerRoute] frame=%d target=%d at=%.1f,%.1f window=%s\n",f,int(c.widget),
+                            targets[c.widget].x,targets[c.widget].y,win ? win->Name : "none");
+                        std::fflush(stdout);
+                    }
                     renderer.replayMouse(targets[c.widget],f==c.frame);
                     return;
                 }

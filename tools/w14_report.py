@@ -4,9 +4,67 @@ import json
 import sys
 
 
+def placed_section(folder, stats):
+    scene = folder.name
+    frames = [("23.png", "Isolation Box"), ("94.png.ui.png", "Placer and Details"),
+              ("60.png", "Union"), ("176.png", "After subtraction")]
+    gallery = "".join(f'<figure><a href="{scene}/place/frame-{frame}"><img alt="{label}" src="{scene}/place/frame-{frame}"></a><figcaption>{label}</figcaption></figure>'
+                      for frame, label in frames)
+    def totals(key):
+        return " → ".join(f"{sum(page[key] for page in stats['collision'][step]):,}" for step in ("before","union","after"))
+
+    return f"""
+    <section id="{scene}">
+      <h2>{scene}</h2>
+      <p>Drag to compare the original terrain on the left with the union and cut on the right.</p>
+      <div class="compare">
+        <img src="{scene}/place/frame-176.png" alt="Union and cut">
+        <img class="before" src="{scene}/place/frame-45.png" alt="Before placement">
+        <i></i><input aria-label="Reveal original surface" type="range" min="0" max="100" value="44">
+      </div>
+      <div class="pair">{gallery}</div>
+      <p><a href="{scene}/surface.obj">Surface Only</a> · <a href="{scene}/isolated.obj">Closed Solid</a> ·
+        <a href="{scene}/isolated.isomesh">Reusable asset</a> · <a href="{scene}/after.obj">Composed terrain</a></p>
+      <table>
+      <tr><th>Watertight OBJ</th><td>{stats['vertices']:,} vertices · {stats['triangles']:,} triangles</td></tr>
+      <tr><th>Volume</th><td>{stats['volume']:.3f} m³</td></tr>
+      <tr><th>OBJ throughput</th><td>{stats['exportMiBPerSecond']:.1f} MiB/s</td></tr>
+      <tr><th>Import with validation</th><td>{stats['validation']['importMs']:.2f} ms</td></tr>
+      <tr><th>Maximum vertex deviation</th><td>{1e6*stats['maxPositionDeviationMetres']:.3f} µm</td></tr>
+      <tr><th>Occupied samples · original → union → cut</th><td>{totals("occupied")}</td></tr>
+      <tr><th>Collision triangles · same four pages</th><td>{totals("triangles")}</td></tr>
+      </table>
+      <p>Undo restored the union. Redo and a fresh launch with source files offline reproduced the cut byte for byte.</p>
+      <a href="{scene}/placement.json">Transforms and history</a> · <a href="{scene}/validation.json">Validation</a> ·
+      <a href="{scene}/comparison.json">Independent comparison</a> · <a href="{scene}/reopen/frame-70.png">Reopened scene</a>
+    </section>"""
+
+
+def direct_section(root):
+    folder = root/"wide"
+    perf = json.loads((folder/"performance.json").read_text())
+    mesh = json.loads((folder/"wide.json").read_text())
+    run = json.loads((folder/"stress/run.json").read_text())
+    return f"""<section id="direct"><h2>Direct Mesh · 94,080 triangles</h2>
+    <p>The editor used the original watertight terrain export without repair or simplification. Each frame window covers 34 intervals at 960 × 600. The moving window changes translation and rotation every frame.</p>
+    <table>
+    <tr><th>Import and validation</th><td>{mesh['importMs']:.1f} ms</td></tr>
+    <tr><th>BVH construction</th><td>{mesh['bvhMs']:.1f} ms · {mesh['packedBytes']/1048576:.2f} MiB</td></tr>
+    <tr><th>GPU density and copy · original → placed</th><td>{perf['base']['gpuDensityCopyMs']['median']:.3f} → {perf['direct']['gpuDensityCopyMs']['median']:.3f} ms per page</td></tr>
+    <tr><th>Viewport · original → placed → moving</th><td>{perf['original']['fps']:.1f} → {perf['placed']['fps']:.1f} → {perf['moving']['fps']:.1f} FPS</td></tr>
+    <tr><th>Peak process working set</th><td>{run['peakWorkingSet']/1048576:,.1f} MiB</td></tr>
+    <tr><th>Largest sampled DXGI reading</th><td>{run['maxLoggedDXGIMiB']:,} MiB</td></tr>
+    </table>
+    <a href="wide/performance.json">Timing distributions</a> · <a href="wide/wide.json">Mesh data</a> ·
+    <a href="cpu/density.csv">CPU probes</a> · <a href="cpu/contracts.log">Native tests</a> ·
+    <a href="cpu/export/wide.obj">94,080-triangle OBJ</a> · <a href="cpu/wide/roundtrip.isomesh">Mesh Solid</a></section>"""
+
+
 def section(root, scene):
     folder = root / scene
     stats = json.loads((folder / "comparison.json").read_text())
+    if "undoMatchesUnion" in stats:
+        return placed_section(folder, stats)
     validation = stats["validation"]
     a, b = [stats["collision"][s] for s in ("before", "after")]
     memory = max(row["peakWorkingSet"] for row in stats["editor"]) / 1048576
@@ -71,6 +129,12 @@ def main(root):
     <p>Native DX12 Release · Intel UHD Graphics 630 · 0.488 m voxel pitch</p>
     <a href="#Mountain">Mountain</a> &nbsp; <a href="#MountainCaves">MountainCaves</a>"""
     page += "".join(section(root, name) for name in ("Mountain","MountainCaves"))
+    if (root/"wide/performance.json").exists():
+        page += direct_section(root)
+    if (root/"static/MountainCaves/placement.json").exists():
+        page += """<section><h2>Static mesh</h2><p>Two independent placements of an open OBJ left the terrain export and collision unchanged.</p>
+        <a href="static/MountainCaves/place/frame-94.png.ui.png">Asset Manager and preview</a> ·
+        <a href="static/MountainCaves/placement.json">Static transforms</a></section>"""
     page += """<p>Memory includes editor resources. DXGI readings are sampled every 30 frames.
     The displacement measurement compares corresponding OBJ vertices before and after import.
     Fine terrain remnants can separate into small components at the extraction resolution.</p>

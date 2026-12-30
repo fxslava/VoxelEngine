@@ -51,7 +51,7 @@ uint gpResident(int4 key) {
         uint4 row=GP_INDEX.Load4(16+16*((h+j)&mask));
         if(!row.w) return GP_INVALID;
         if((row.w&15)==uint(key.w) && all(row.xyz==asuint(key.xyz))) {
-            uint slot=(row.w>>4)-1;
+            uint slot=((row.w&~GP_STALE_TAG)>>4)-1;
             if(slot<gpPool()) return slot;
             break;
         }
@@ -83,6 +83,7 @@ void GPInit(uint i:SV_DispatchThreadID) {
     }
     GP_STATE.Store4(GP_SLOT_BASE+16*i,uint4(0,0,0,GP_INVALID));
     GP_STATE.Store(GP_STAMP+4*i,0);
+    GP_STATE.Store(GP_DIRTY+4*i,0);
     GP_STATE.Store(GP_TOUCH+4*i,0);
     GP_STATE.Store(GP_KEEP+24*i+12,GP_INVALID);
 }
@@ -93,6 +94,7 @@ void GPClear(uint i:SV_DispatchThreadID) {
     GP_STATE.Store2(GP_REQ+8*i,uint2(0,GP_INVALID));
     GP_STATE.Store(GP_ORD+4*i,0);
     if(i<1024) GP_STATE.Store(GP_COUNT+4*i,0);
+    if(i<GP_REFRESH_BINS) GP_STATE.Store(GP_REFRESH_COUNT+4*i,0);
     if(i<32) {
         uint value=0;
         if(i==3 && (GP_KEYS[1]!=0 || GP_KEYS[0]>GP_N || gpPool()>GP_MAX_SLOTS ||
@@ -107,6 +109,30 @@ void GPClear(uint i:SV_DispatchThreadID) {
             GP_STATE.Store4(GP_POSE+16,uint4(asuint(cine[0].xyz),moving ? gpFrame() : axis.w));
         }
         GP_STATE.Store(4*i,value);
+    }
+}
+
+// Direct queue, after GPClear. Mark every persistent owner whose 4^3
+// samples could reach edited support, independent of the current gather
+// phase. Derivatives reach one sample, baked AO up to four at this LOD.
+// Generator anchors use tiled metres, field bounds are in world metres.
+[numthreads(256,1,1)]
+void GPInvalidate(uint i:SV_DispatchThreadID) {
+    if(i>=gpPool()) return;
+    uint4 key=GP_STATE.Load4(GP_SLOT_BASE+16*i);
+    if(key.w==GP_INVALID) return;
+    float pitch=w6Grid.w*float(1u<<key.w);
+    float3 lo=w6Grid.xyz+float3(asint(key.xyz))*(4.*pitch);
+    float3 hi=lo+3.*pitch;
+    float radius=48.f/max(geoBump.w,1.f)+max(pitch,min(4.f*pitch,geoAO.z));
+    [loop] for(uint j=0;j<extraData;++j) {
+        float3 a=asfloat(RawBuffers[vbIdx].Load3(24*j));
+        float3 b=asfloat(RawBuffers[vbIdx].Load3(24*j+12));
+        if(all(hi+radius>=a) && all(lo-radius<=b)) {
+            GP_STATE.Store(GP_DIRTY+4*i,gpFrame());
+            gpAppend(64);
+            return;
+        }
     }
 }
 
@@ -298,6 +324,16 @@ void GPEvict(uint i:SV_DispatchThreadID) {
     uint bin=GP_FREE;
     if(lod!=GP_INVALID) {
         if(lod>gpRoot()) gpFail(32u);
+        if(GP_STATE.Load(GP_DIRTY+4*i)) {
+            // Coverage first, then recent and off-screen owners at each
+            // level. Rank even keys absent from the sparse sample this frame.
+            uint age=gpFrame()-stamp;
+            uint tier=GP_STATE.Load(GP_TOUCH+4*i)==gpFrame()?0u:age<=GP_RETAIN?1u:2u;
+            uint bucket=3u*(12u-min(lod,12u))+tier;
+            uint order;
+            GP_STATE.InterlockedAdd(GP_REFRESH_COUNT+4*bucket,1,order);
+            GP_STATE.Store(GP_REFRESH_ORD+4*i,(bucket<<20)|order);
+        }
         // An owner touched in the preceding two frames has a stamped
         // ancestor closure too. Keep this sparse sample through short gaps.
         if(lod>gpRoot() || gpFrame()-stamp<=GP_GRACE || GP_STATE.Load(GP_TOUCH+4*i)==gpFrame()) {
@@ -345,8 +381,20 @@ void GPScan(uint lane:SV_GroupIndex) {
         uint supply=gpSums[255]-misses;
         // Lower bins serve every current miss first. Retained misses may
         // consume remaining grants under pressure with their support pinned.
-        uint count=min(gpBudget(),min(supply,misses));
-        if(GP_STATE.Load(12)) count=0;
+        uint dirty=0;
+        [loop] for(uint bin=0;bin<GP_REFRESH_BINS;++bin) {
+            GP_STATE.Store(GP_REFRESH_PREFIX+4*bin,dirty);
+            dirty+=GP_STATE.Load(GP_REFRESH_COUNT+4*bin);
+        }
+        // Keep some capacity for new camera demand, including roots. The
+        // combined batch never exceeds the controller's existing grant.
+        uint budget=GP_STATE.Load(12)?0u:gpBudget();
+        uint demand=min(supply,misses);
+        uint renew=min(dirty,budget-min(demand,budget/4));
+        uint count=min(budget-renew,demand);
+        GP_STATE.Store(68,count);
+        GP_STATE.Store(72,dirty);
+        GP_STATE.Store(76,renew);
         GP_STATE.Store(0,count);
         GP_STATE.Store(4,misses+GP_STATE.Load(8));
         GP_STATE.Store(20,supply);
@@ -359,21 +407,34 @@ void GPScan(uint lane:SV_GroupIndex) {
 
 [numthreads(256,1,1)]
 void GPPick(uint i:SV_DispatchThreadID) {
-    uint count=GP_STATE.Load(0);
+    uint count=GP_STATE.Load(68);
     // Never carry partial dependency pins from an overflow into the
     // grace period. A valid frame can touch owners even with zero grants.
     if(i<min(gpPool(),GP_MAX_SLOTS)) {
         if(GP_STATE.Load(GP_TOUCH+4*i)==gpFrame() && !GP_STATE.Load(12))
             GP_STATE.Store(GP_STAMP+4*i,gpFrame());
     }
-    if(!count) return;
     if(i<gpPool()) {
+        bool evicted=false;
         uint victim=GP_STATE.Load(GP_VICTIM+4*i);
         if(victim!=GP_INVALID) {
             uint rank=GP_STATE.Load(GP_PREFIX+4*(victim>>20))+(victim&0xfffffu)-GP_STATE.Load(28);
-            if(rank<count) GP_STATE.Store(GP_TARGET+4*rank,i);
+            evicted=rank<count;
+            if(evicted) GP_STATE.Store(GP_TARGET+4*rank,i);
+        }
+        // Eviction always wins a race with refresh. Append only survivors
+        // so no two jobs can write a slot, even in a completely full pool.
+        if(!evicted && GP_STATE.Load(GP_DIRTY+4*i)) {
+            uint packed=GP_STATE.Load(GP_REFRESH_ORD+4*i);
+            uint rank=GP_STATE.Load(GP_REFRESH_PREFIX+4*(packed>>20))+(packed&0xfffffu);
+            if(rank<GP_STATE.Load(76)) {
+                uint job=gpAppend(0);
+                GP_STATE.Store(GP_TARGET+4*job,i);
+                GP_STATE.Store4(GP_ORDER+16*job,GP_STATE.Load4(GP_SLOT_BASE+16*i));
+            }
         }
     }
+    if(!count) return;
     uint2 row=GP_STATE.Load2(GP_REQ+8*i);
     uint order=GP_STATE.Load(GP_ORD+4*i);
     if(!row.x || order==GP_INVALID) return;
@@ -391,7 +452,9 @@ void GPCommit(uint i:SV_DispatchThreadID) {
     uint4 key=GP_STATE.Load4(GP_ORDER+16*i);
     GP_STATE.Store4(GP_REMOVED_BASE+16*i,GP_STATE.Load4(address));
     GP_STATE.Store4(address,key);
-    GP_STATE.Store(GP_STAMP+4*slot,gpFrame());
+    // Refresh does not promote an invisible child ahead of its parents.
+    if(i<GP_STATE.Load(68)) GP_STATE.Store(GP_STAMP+4*slot,gpFrame());
+    GP_STATE.Store(GP_DIRTY+4*slot,0);
     // Job ABI: signed logical LOD at byte 12 and base step at byte 92.
     // The slot directory retains the biased GPU level.
     uint job=i*112;

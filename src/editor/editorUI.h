@@ -13,6 +13,9 @@
 #include "editor/panels/toroidalCachePanel.h"
 #include "editor/panels/viewportPanel.h"
 #include "editor/treemapLayout.h"
+#ifdef VOXEL_DX12_ONLY
+#include "editor/proceduralPanel.h"
+#endif
 
 #include <DirectXMath.h>
 #include <cstdint>
@@ -305,6 +308,9 @@ namespace editor {
         bool showCacheTreemap    = false;
         bool showDensityCache    = false;
         bool showMaterials       = false;
+#ifdef VOXEL_DX12_ONLY
+        ProceduralPanel procedural;
+#endif
         void drawMaterials();
         bool showBitstreamCache  = false;
 

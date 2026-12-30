@@ -1,5 +1,6 @@
 #pragma once
 #include "core/fields.h"
+#include "material/proceduralAssets.h"
 #include "renderer/passes/grassZones.h"
 #include <algorithm>
 #include <cmath>
@@ -29,6 +30,15 @@ class GrassFields {
     std::vector<U> tintRevisions;
     std::vector<core::fields::Change> tintChanges;
     U serial=0;
+    std::vector<isolith::materials::Assignment> distributions;
+    std::map<uint64_t,Selection> assigned;
+    uint64_t document=0,revision=0;
+    struct Rule {
+        Correction mask;
+        U channel=0,flags=0;
+        float density=0,fallback=0;
+    };
+    static_assert(sizeof(Rule)==48);
     void append(Correction& out,const core::fields::Desc& d,Selection& selected) {
         auto& db=core::fields::library();
         auto pages=db.directory(d.id);
@@ -79,12 +89,12 @@ class GrassFields {
     }
     // Diff the admitted pages, including eviction of an old correction
     // when an edit or a camera move changes the near set.
-    void replace(GrassZones& zones,Selection& prior,Selection& next) {
+    void replace(GrassZones& zones,Selection& prior,Selection& next,bool distribution=false) {
         using namespace core::fields;
         auto dirty=[&](const Desc& d,Key k) {
             const float edge=4*d.pitch(),halo=d.filter==Filter::Linear ? d.pitch() : 0;
             const float x=d.origin[0]+k.x*edge,z=d.origin[2]+k.z*edge;
-            if(d.role==Role::Vegetation)
+            if(distribution || d.role==Role::Vegetation)
                 zones.invalidate(x-halo,z-halo,x+edge+halo,z+edge+halo);
             else tintChanges.push_back({d.id,d.role,0,{x-halo,0,z-halo},{x+edge+halo,0,z+edge+halo}});
         };
@@ -106,17 +116,61 @@ public:
         using namespace core::fields;
         auto& db=library();
         bool rebuild=limited && (std::abs(eyeX-x)>2 || std::abs(eyeZ-z)>2);
-        for(const auto& edit:db.changes(cursor))
-            if(edit.role==Role::Vegetation || edit.role==Role::Colormap) rebuild=true;
+        namespace pm=isolith::materials;
+        if(revision!=pm::revision()) {
+            revision=pm::revision();
+            const auto& stack=pm::current();
+            if(distributions!=stack.distributions || document!=pm::document()) {
+                distributions=stack.distributions;
+                document=pm::document();
+                zones.reset();
+                rebuild=true;
+            }
+        }
+        for(const auto& edit:db.changes(cursor)) {
+            if(!edit.id || edit.role==Role::Vegetation || edit.role==Role::Colormap) rebuild=true;
+            for(auto& row:distributions) if(row.field==edit.id) rebuild=true;
+            for(auto& row:pm::current().colors) if(row.field==edit.id || row.mask==edit.id)
+                tintChanges.push_back(edit);
+        }
         if(!rebuild) return false;
         limited=false;
         Selection nextMasks,nextColors;
         eyeX=x; eyeZ=z;
         bytes.clear();
         vegetation={}; color={};
+        std::vector<Rule> rules;
+        for(auto& row:distributions) if(row.enabled && row.uri==pm::grassUri && row.weight>0)
+            rules.emplace_back();
+        bytes.resize(sizeof(Rule)*rules.size());
+        vegetation.pad=U(rules.size());
+        size_t index=0;
+        std::map<Id,Correction> locations;
+        for(auto& row:distributions) if(row.enabled && row.uri==pm::grassUri && row.weight>0) {
+            auto& rule=rules[index++];
+            rule.density=row.weight;
+            rule.flags=unsigned(row.invert);
+            if(!row.field) continue;
+            const auto d=db.get(row.field);
+            rule.flags|=2;
+            if(!d.id || !d.visible || row.channel>=unsigned(channels(d.role))) {rule.density=0; continue;}
+            rule.channel=row.channel;
+            rule.fallback=d.fallback[row.channel];
+            if(!locations.count(d.id)) {
+                Selection next;
+                append(locations[d.id],d,next);
+                replace(zones,assigned[d.id],next,true);
+            }
+            rule.mask=locations[d.id];
+        }
+        if(!rules.empty()) std::memcpy(bytes.data(),rules.data(),rules.size()*sizeof(Rule));
+        for(auto it=assigned.begin();it!=assigned.end();) {
+            if(!locations.count(it->first)) it=assigned.erase(it);
+            else ++it;
+        }
         for(auto& d:db.list()) if(d.visible) {
-            if(d.role==Role::Vegetation && !vegetation.buckets) append(vegetation,d,nextMasks);
-            if(d.role==Role::Colormap && !color.buckets) append(color,d,nextColors);
+            if(d.role==Role::Vegetation && !locations.count(d.id) && !vegetation.buckets) append(vegetation,d,nextMasks);
+            if(d.role==Role::Colormap && pm::current().colors.empty() && !color.buckets) append(color,d,nextColors);
         }
         replace(zones,masks,nextMasks);
         replace(zones,colors,nextColors);

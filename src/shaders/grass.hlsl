@@ -19,7 +19,25 @@ float sampleMask(float3 p) {
         float v=correction(vegetationEdit,p,127.f/255.f).x*255.f/127.f-1;
         base=lerp(base,step(0,v),saturate(abs(v)));
     }
-    return base;
+    // Explicit distribution masks replace the Mountain suitability channel.
+    if(!vegetationEdit.padding) return base;
+    float density=0.;
+    [loop] for(uint j=0;j<vegetationEdit.padding;j++) {
+        uint address=48*j;
+        uint4 rule=fieldEdits.Load4(address+32);
+        float weight=base;
+        if(rule.y&2) {
+            FieldInfo grid;
+            float4 origin=asfloat(fieldEdits.Load4(address));
+            uint4 info=fieldEdits.Load4(address+16);
+            grid.origin=origin.xyz; grid.pitch=origin.w;
+            grid.offset=info.x; grid.buckets=info.y; grid.linearFilter=info.z; grid.padding=0;
+            weight=asfloat(rule.w);
+            if(info.y) weight=correction(grid,p,weight)[rule.x];
+        }
+        density+=(rule.y&1?1.-weight:weight)*asfloat(rule.z);
+    }
+    return saturate(density);
 }
 float3 rotateGrass(float4 q,float3 v) {
     return v+2*cross(q.xyz,cross(q.xyz,v)+q.w*v);

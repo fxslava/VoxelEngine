@@ -6,6 +6,7 @@
 #include "geometry/library.h"
 #include "editor/materialRecipe.h"
 #include "material/proceduralAssetIO.h"
+#include "material/terrainColor.h"
 #include "editor/sceneEdits.h"
 
 #include "compute/svo/csgTree.h"
@@ -1109,6 +1110,23 @@ namespace editor {
                     namespace pm=isolith::materials;
                     stack.distributions.push_back({pm::newId(),"Grass",0,0,0,1,true,false,pm::grassUri});
                     stack.colors.push_back({pm::newId(),"Surface color",0,0,0,1,false});
+                    auto& row=stack.colors.back();
+                    row.blend=pm::Blend::LowFrequency;
+                    row.chroma=.76f;
+                    row.luminance=.55f;
+                    // Reproducible, opt-in comparisons for the sample only.
+                    if(const char* variant=std::getenv("ISOLITH_GEO_MATCH")) {
+                        std::string choice(variant);
+                        if(choice=="palette" || choice=="combined") {
+                            auto count=pm::calibrate(stack,pm::SourceSurface(*color->store),fields,true);
+                            LOG_INFO("[Calibration] matched {} assignments including residual",count);
+                        }
+                        row.enabled=choice=="combined" || choice=="spatial" || choice=="source";
+                        if(choice=="source") {
+                            row.blend=pm::Blend::Replace;
+                            row.chroma=row.luminance=1;
+                        }
+                    }
                 }
                 LOG_INFO("[Procedural] {} {} assets, {} assignments, fallback={}",
                          authored?"Loaded":"Migrated",stack.assets.size(),stack.layers.size(),

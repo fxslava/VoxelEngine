@@ -130,8 +130,15 @@ class GrassPass {
         bool valid=false;
     };
     struct Data {rgResourceHandle world,albedo,output;};
-    U mode=core::graphicsOption("ISOLITH_GRASS_MODE",0,0,5);
-    bool real=core::graphicsOption("ISOLITH_GRASS_REAL",0,0,1)!=0;
+    bool automatic=!std::getenv("ISOLITH_GRASS_MODE");
+    bool active() const {
+        if(!automatic) return mode!=0;
+        for(auto& row:isolith::materials::current().distributions)
+            if(row.uri==isolith::materials::grassUri && row.enabled && row.weight>0) return mode!=0;
+        return false;
+    }
+    U mode=core::graphicsOption("ISOLITH_GRASS_MODE",4,0,5);
+    bool real=core::graphicsOption("ISOLITH_GRASS_REAL",automatic?1:0,0,1)!=0;
     bool fusedHiZ=core::graphicsOption("ISOLITH_GRASS_FUSED_HIZ",1,0,1)!=0;
     grass::GrassZones zones;
     grass::GrassPools pools;
@@ -585,10 +592,10 @@ class GrassPass {
     }
 public:
     explicit GrassPass(rhi::PipelineManager& p):manager(p) {}
-    bool needsColor() const {return mode>=3 && !legacy;}
-    bool needsMask() const {return mode && real;}
+    bool needsColor() const {return active() && mode>=3 && !legacy;}
+    bool needsMask() const {return active() && real;}
     void add(renderGraph& graph,const RenderContext& ctx,core::masks::View view,VoxelMaskPass::Binding pool,TerrainMaterialView terrain,VoxelMaskPass::Binding color) {
-        if(!mode) return;
+        if(!active()) return;
         // Unsupported scenes and missing weight groups are maskless. Never
         // substitute the constant diagnostic source for an absent real map.
         if(real && (!pool.address || !view.store || !view.store->header().surface)) return;

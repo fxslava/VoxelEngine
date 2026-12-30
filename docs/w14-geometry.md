@@ -57,3 +57,29 @@ py -3.12 -B tools/check_w14_roundtrip.py "$env:W14_OUTPUT/Mountain" "$env:W14_OU
 The replay samples two columns 64 cells apart, clips the first at LOD 0, imports a closed local OBJ, and subtracts it from the second. It captures the actual density, positive halo and DX12 collision triangle emitter before and after the edit. The command history removes and restores the layer. The script tests a coarser extraction and saves a standalone scene. A second process reopens it with both source files renamed. The independent checker verifies open edges lie on clipping planes, checks volume and winding, measures corresponding vertex displacement and compares before/undo and after/reload OBJ bytes. A zero difference between exports does not imply a continuous SDF can preserve detail below voxel pitch.
 
 Working set is the peak reported by the process during each run. DXGI figures are the largest logged local plus nonlocal usage at frame 1 and every 30 frames. They include editor and scene resources and can miss transient allocations. The measurements do not isolate the cost of the mesh shader. The CPU timing table separates BVH construction and evaluation.
+
+## Intel UHD 630 results
+
+The private native Release run used a 960 × 600 scene target. Each test clipped a 9.765625 m cube spanning eight LOD 0 chunks at 0.48828125 m pitch. Both solids passed validation without repairs. Trimesh 5.2.6 independently confirmed watertightness, orientation, positive volume and zero non-manifold edges. Every open edge of the surface-only outputs lay on a clipping plane.
+
+| Measurement | Mountain | MountainCaves |
+| --- | ---: | ---: |
+| Closed vertices / triangles | 3,418 / 6,832 | 3,170 / 6,336 |
+| Enclosed volume (m³) | 422.777 | 470.382 |
+| Closed OBJ bytes | 672,087 | 594,992 |
+| Export (ms) | 20.29 | 23.05 |
+| Export (MiB/s) | 31.59 | 24.61 |
+| Import with validation (ms) | 116.87 | 115.53 |
+| Maximum vertex displacement (µm) | 0.661 | 0.661 |
+| Probe density before → cut | 187 → 0 | 255 → 0 |
+| Collision triangles in probe chunk | 1,544 → 2,436 | 3,106 → 3,150 |
+| Surface triangles before → cut | 11,846 → 18,002 | 11,150 → 13,626 |
+| Cut at LOD 1, triangles | 4,072 | 3,150 |
+| Peak process working set (MiB) | 1,597 | 1,472 |
+| Maximum sampled DXGI usage (MiB) | 1,331 | 1,329 |
+
+Undo and reload comparisons were byte-identical in both tests. Mountain's cut through two steep surfaces left nine small detached pieces at LOD 0. These disappeared in the LOD 1 extraction. No smoothing or automatic removal was applied. MountainCaves used a surface column near the entrance. The separate synthetic tests exercise enclosed cavities and disconnected shells.
+
+The collision check measures the production density samples and emitted triangles. It does not simulate a moving rigid body. Grass and virtual material updates consume the accepted dirty bounds. There was no separate vegetation distribution benchmark. The tests do not cover the CUDA runtime, a full-resolution export of the entire Mountain world, or the concurrent Placer branch. The whole-world driver uses a bounded synthetic world.
+
+Use `tools/w14_report.py` with the reports directory after the independent comparisons and preview captures to rebuild the local HTML comparison. The CPU test directory contains the full native contract log, validation JSON, acceleration CSV and synthetic export examples. The native suite passed all 508 tests, including the geometry scene test.

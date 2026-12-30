@@ -24,7 +24,7 @@ namespace {
         if (ImGui::IsItemActive()) {
             const auto delta = ImGui::GetIO().MouseDelta;
             yaw += delta.x * .012f;
-            pitch = std::clamp(pitch + delta.y * .012f, -1.55f, 1.55f);
+            pitch = std::clamp(pitch - delta.y * .012f, -1.55f, 1.55f);
         }
         ImGui::SetItemTooltip("Drag to orbit");
         auto* draw = ImGui::GetWindowDrawList();
@@ -33,7 +33,7 @@ namespace {
         draw->PushClipRect(origin, end, true);
         const auto lo = XMLoadFloat3(&mesh.minimum), hi = XMLoadFloat3(&mesh.maximum);
         const auto center = XMVectorLerp(lo, hi, .5f);
-        const auto rotation = XMMatrixRotationY(yaw) * XMMatrixRotationX(pitch);
+        const auto rotation = XMMatrixRotationY(yaw) * XMMatrixRotationX(-pitch);
         const float span = XMVectorGetX(XMVector3Length(XMVectorSubtract(hi, lo)));
         const float zoom = .99f * (std::min)(width,height) / (std::max)(1e-10f,span);
         struct Face { ImVec2 points[3]; float depth; ImU32 color; };

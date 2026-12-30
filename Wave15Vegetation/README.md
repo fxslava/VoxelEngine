@@ -1,5 +1,7 @@
 # Wave 15 alpine field collection
 
+Run `git lfs pull --include="Wave15Vegetation/**"` from the repository root to fetch this collection. The [library](library/) contains the nine ready-to-import Distribution Assets and their GPU-baked atlas previews. Open the [comparison with baked atlases](../docs/w15-botany/index.html?bakes=../../Wave15Vegetation/library) locally after downloading.
+
 [Compare the source geometry and mesh LODs](../docs/w15-botany/index.html). Each of the nine specimens has three independently importable OBJ meshes. Keep the same-stem PNG and JSON files alongside the OBJ. The PNG is sRGB with straight alpha and transparent-edge color padding. Use an alpha cutoff of 0.45, double-sided shading and bottom-left OBJ UVs. JSON carries a linear tint weight per position. Higher weights blend toward terrain and painted vegetation colors. Daisy heads and reed plumes have reduced influence. Rock has a constant weight of 0.18.
 
 Coordinates are Y up and distances are metres. The pivot is at ground level. Import scale is 1. In Blender 5.3, append the collection in [Wave15Vegetation.blend](Wave15Vegetation.blend). This library contains 27 meshes with packed textures, UVs and point attributes named Tint. Objects share the origin so any two LODs can be compared in place. Isolate the specimen of interest and toggle its viewport and render visibility. LOD1 and LOD2 start hidden.

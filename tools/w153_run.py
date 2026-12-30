@@ -16,7 +16,7 @@ def configure(case,manual,out,cfg,camera,frames,actions,scene,args):
     if not tile.is_file() or not (library/'FloweringGrass.isodist').is_file():
         raise ValueError('Prepare the calibrated tile and Vista library first')
     cfg.update(VEGETATION_TILE=tile,DISTRIBUTIONS=library,VISTA_MODE=2,GEO_VEG_STYLE=7)
-    if parts[0] in ('production','return','film','inspect') and Path(scene).is_absolute():
+    if (parts[0] in ('production','return','film','inspect') or 'band' in parts) and Path(scene).is_absolute():
         # Only the private, newly initialized Mountain sample changes.
         # Preserve user masks, field IDs, slopes and densities on every row.
         doc=json.loads(scene.read_text())
@@ -97,8 +97,10 @@ def configure(case,manual,out,cfg,camera,frames,actions,scene,args):
         frames=848
     if parts[0]=='inspect':
         cfg.update(GEO_VEGETATION=1,INSPECT_ASSET='dist://FloweringGrass')
-    if manual and parts[0]=='return':
-        actions=[a for a in actions if a['op']!='capture']
+    if manual and parts[0]=='film':
+        # Hold the starting patch after the return for interactive relighting.
+        actions.extend([dict(sky(1,590),azimuth=225,elevation=17,exposure=.65),
+                        dict(sky(2,820),azimuth=112,elevation=9,cine=dict(flare=True))])
     write(out/'vista.json',dict(tile=digest(tile),library={p.name:digest(p) for p in sorted(library.glob('*.isodist'))}))
     return scene,camera,frames,actions
 

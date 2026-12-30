@@ -36,7 +36,7 @@ b{position:absolute;top:12px;padding:6px 10px;font-size:13px;background:#101718d
 input{width:100%;accent-color:var(--green);margin:0 0 12px}
 footer{border-top:1px solid var(--line);padding-top:13px;color:var(--dim)}
 </style><main>
-<header><small>ISOLITH &nbsp; / &nbsp; WAVE 15.3 &nbsp; / &nbsp; 01</small><nav><a href="lighting.html">02 &nbsp; Directional response</a><a href="film-auto-visual/flight.mp4">03 &nbsp; Round trip</a></nav></header>
+<header><small>ISOLITH &nbsp; / &nbsp; WAVE 15.3 &nbsp; / &nbsp; 01</small><nav><a href="lighting.html">02 &nbsp; Directional response</a><a href="film-auto-release-visual/flight.mp4">03 &nbsp; Round trip</a></nav></header>
 <h1>Meadow in grazing light</h1>
 <p>Drag the divider over the slope. Look for exposed soil, changes in canopy texture and the visibility of stone relief. All three captures use the same camera and light with geometry hidden.</p>
 <nav><span>Compare Wave 15.2 Automatic with</span><div><button id="project" aria-pressed="false">Baked clusters</button> <button id="vista" aria-pressed="true">Statistical Vista</button></div></nav>

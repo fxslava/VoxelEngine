@@ -11,7 +11,7 @@ $env:TMP=$env:TEMP="$base/tmp"
 $env:PYTHONUTF8='1'
 $env:PYTHONDONTWRITEBYTECODE='1'
 $env:PYTHONPATH="$base/py;$base/../S07/py;$PWD/tools"
-$views=@{Mountain='production-auto';Baker='inspect-auto';Flight='return-auto'}
+$views=@{Mountain='production-auto';Baker='inspect-auto';Flight='film-auto'}
 if($Prepare) {
     $shell=(Get-Process -Id $PID).Path
     foreach($label in $views.Keys){

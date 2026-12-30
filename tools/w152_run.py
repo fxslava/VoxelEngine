@@ -89,10 +89,12 @@ def run(case,manual=False,*,reference=slot,configure=None):
     revision=subprocess.check_output(['git','-C',tree,'rev-parse','HEAD'],text=True).strip()
     if revision!=json.loads((home/'inputs.json').read_text())['commit']: raise ValueError('Rebind assets')
     out=slot/('manual' if manual else 'reports')/(case+'-'+str(time.time_ns()) if manual else case)
-    prefs=out/'prefs'
-    prefs.mkdir(parents=True)
+    out.mkdir(parents=True)
+    shared=manual and configure is not None
+    prefs=(slot/'manual' if shared else out)/'prefs'
+    prefs.mkdir(parents=True,exist_ok=shared)
     env={k:v for k,v in os.environ.items() if not k.startswith('ISOLITH_')}
-    env.update(APPDATA=str(prefs),LOCALAPPDATA=str(prefs),TEMP=str(prefs),TMP=str(prefs))
+    env.update(APPDATA=str(prefs),LOCALAPPDATA=str(prefs),TEMP=str(out),TMP=str(out))
     scene='assets/scenes/Mountain.scene'
     camera=[-105.47,32.24,17,.22,3]
     cfg=dict(DRED=1,ASSET_MAP=home/'assets.tsv',PROFILE='integrated',CAMERA_LIGHT=1,PRESET=9,QUALITY=2,
@@ -400,6 +402,8 @@ def run(case,manual=False,*,reference=slot,configure=None):
     if name=='handles' and 'save' in parts: args+=['--save-after',381,'--save-scene',out/'Handles.scene']
     if name=='reopen': scene=slot/'reports/handles-save/Handles.scene'
     if name=='reload' and 'save' in parts: scene=slot/'reports/layers-save/Meadow.scene'
+    if name=='inspect' and configure:
+        scene=private_scene(reference/'reports/seed/Meadow.scene',out,home,cfg,'production')
     if name in ('lower','wall','ceiling','tour','inside','cave','entrance','stacked','upper','roof','sculpt','production','dense','sparse','mixed','forest','rocky','author','reload','reopen','compare'):
         if name=='compare': scene=reference/'reports/seed/Meadow.scene'
         scene=private_scene(scene,out,home,cfg,name)
@@ -411,7 +415,7 @@ def run(case,manual=False,*,reference=slot,configure=None):
         scene=private_scene(demo/'Understory.scene',out,home,cfg,'cave')
     if name in ('return','extended','oblique','hills','grazing','long','geometry'):
         actions.insert(0,sky(1))
-    if manual and name not in ('flight','angle','return','hills'):
+    if manual and name not in ('flight','angle','return','hills','film'):
         if name in ('day','night','high','combined','material'):
             scene=private_scene(reference/'reports/seed/Meadow.scene',out,home,cfg,name)
         actions=[sky(4 if name=='night' else 5 if name=='cave' else 1,14)] if name in ('day','night','cave','production','material','combined','high','geometry','solo') else []

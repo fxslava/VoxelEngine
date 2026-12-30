@@ -2,7 +2,7 @@
 from pathlib import Path
 import json
 import numpy as np
-from w152_stats import reports, stats, images, rows, rgb
+from w152_stats import reports, stats, images, rows, rgb, SCOPES, timings, dist
 
 reference=reports.parent.parent/'S07/reports'
 
@@ -52,7 +52,7 @@ def timing():
                 for r in rows(folder/'grass.csv') if 35<=int(r['frame'])<=110}
     for height in (1080,1440):
         label='compare-auto-full-'+str(height)
-        current=reports/(label+('-final' if height==1080 else ''))
+        current=reports/(label+'-release')
         old=reference/label
         group={}
         for name,folder in [('control',old),('vista',current)]:
@@ -66,8 +66,27 @@ def timing():
         result[height]=group
     return result
 
+def optics():
+    SCOPES.update({'Catalog star bins':'bins','SolarVisibility':'disk','MotionBlur_HDR':'shutter',
+                   'Tonemap_Pass':'tonemap'})
+    def trace(label):
+        folder=reports/label
+        receipt=json.loads((folder/'run.json').read_text())
+        assert receipt['exit']==0 and '--capture-dir' not in receipt['command']
+        return timings(folder)
+    motion=trace('compare-auto-full-1080-motion')
+    lighting=trace('production-auto-skies-profile')
+    out=dict(shutter=dist([motion[f]['shutter'] for f in range(36,110)]))
+    # Four 75-frame holds. Skip changes, uploads and the probe warmup.
+    for i,label in enumerate(('dark','moon','sun','flare')):
+        block=[lighting[f] for f in range(40+i*75,80+i*75)]
+        assert all(('bins' in r)==(i==1) and ('disk' in r)==(i==3) for r in block)
+        out[label]={key:dist([r[key] for r in block]) for key in
+                    ('gpu','composition','tonemap','bins','disk') if key in block[0]}
+    return out
+
 if __name__=='__main__':
-    data=dict(excavation=probes(),matched=timing(),coverage=coverage())
+    data=dict(excavation=probes(),matched=timing(),coverage=coverage(),rendering=optics())
     (reports/'qualification.json').write_text(json.dumps(data,indent=2))
     print('Excavation and independent assignment checks passed')
     for h,d in data['matched'].items():

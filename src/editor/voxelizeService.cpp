@@ -110,6 +110,7 @@ namespace editor {
             cachedProvider=provider;
             selectedLayer=removeLayer=0;
         }
+        selectedLayer=workspace.selection.sculpt;
         const bool inspect=viewport.showDetails && workspace.frameDetails==DetailsKind::Sculpt;
         if(!workspace.showLayers && !inspect) return;
         if(!provider) {
@@ -136,7 +137,8 @@ namespace editor {
         auto select=[&](const TerrainLayerInfo& item) {
             selectedLayer=item.id;
             terrain->selectSculptLayer(item.kind==TerrainKind::Voxel,item.id,item.order);
-            workspace.inspect(DetailsKind::Sculpt);
+            workspace.chooseSculpt(selectedLayer);
+            scene->clearSelection();
         };
         // Frozen source files contribute to the stack but cannot own strokes.
         std::vector<TerrainLayerInfo> frozen;
@@ -241,7 +243,8 @@ namespace editor {
             const int order=rows.empty()?1:std::max(1,rows.front().order+1);
             selectedLayer=core::makeUUID();
             terrain->selectSculptLayer(true,selectedLayer,order,true);
-            workspace.inspect(DetailsKind::Sculpt);
+            workspace.chooseSculpt(selectedLayer);
+            scene->clearSelection();
             activate();
         }
         ImGui::SetItemTooltip("Create a new top layer with the first stroke.");
@@ -277,14 +280,18 @@ namespace editor {
             ImGui::SameLine();
             const auto title=layerLabel(item);
             const float width=std::max(18.f,ImGui::GetContentRegionAvail().x-74);
-            if(!immutable && item.id==terrain->sculptTarget())
+            if(!immutable && viewport.sculptEnabled() && item.id==terrain->sculptTarget())
                 ImGui::PushStyleColor(ImGuiCol_Text,IM_COL32(255,172,100,255));
             const bool clicked=ImGui::Selectable(title.c_str(),item.id==selectedLayer,0,{width,0});
-            if(!immutable && item.id==terrain->sculptTarget()) ImGui::PopStyleColor();
+            if(!immutable && viewport.sculptEnabled() && item.id==terrain->sculptTarget()) ImGui::PopStyleColor();
             if(clicked) {
-                if(immutable) {
+                if(item.id==selectedLayer) {
+                    selectedLayer=0;
+                    viewport.clearPrimary();
+                } else if(immutable) {
                     selectedLayer=item.id;
-                    workspace.inspect(DetailsKind::Sculpt);
+                    workspace.chooseSculpt(selectedLayer);
+                    scene->clearSelection();
                 } else select(item);
             }
             ImGui::SetItemTooltip("%s\n%s",title.c_str(),immutable?"Frozen geometry. Inspect only.":
@@ -307,6 +314,7 @@ namespace editor {
         for(const auto& item:rows) row(item,false);
         if(!frozen.empty()) ImGui::SeparatorText("Frozen sources");
         for(const auto& item:frozen) row(item,true);
+        if(!busy && Workspace::emptyClick()) viewport.clearPrimary();
         if(remove) ImGui::OpenPopup("Delete sculpt layer?");
         if(ImGui::BeginPopupModal("Delete sculpt layer?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
             const auto* victim=find(removeLayer);

@@ -1,6 +1,7 @@
 #include "editor/input/editorShortcuts.h"
 #include "editor/sculptPalette.h"
 #include "editor/brushController.h"
+#include "editor/workspace.h"
 #include "editor/placement.h"
 #include "editor/input/cameraPreference.h"
 #include "editor/input/graphicsPreference.h"
@@ -47,6 +48,36 @@ protected:
         palette.handleCommands(keys);
     }
 };
+
+TEST_F(Shortcuts, PrimarySelectionLinksWithoutReassigningSharedMasks) {
+    struct Row { uint64_t id,field,mask; unsigned channel; bool locked=false; };
+    struct Stack { std::vector<Row> layers,distributions,colors; };
+    Stack stack{{{10,7,0,2}},{{11,8,0,0}},{{12,9,13,1}}};
+    Workspace w;
+    w.chooseField(7);
+    w.selection.linkField(stack);
+    EXPECT_EQ(w.selection.layer,10);
+    EXPECT_EQ(w.selection.channel,2);
+    stack.distributions.push_back({14,7,0,3});
+    w.selection.linkField(stack);
+    EXPECT_TRUE(w.selection.ambiguous());
+    EXPECT_TRUE(w.selection.locked);
+    EXPECT_EQ(w.selection.layer,0);
+    w.chooseLayer(14,7,3,false);
+    EXPECT_EQ(w.selection.layer,14);
+    EXPECT_EQ(w.selection.field,7);
+    w.chooseField(13);
+    w.selection.linkField(stack);
+    EXPECT_EQ(w.selection.layer,12);
+    EXPECT_EQ(w.selection.channel,1);
+    w.chooseSculpt(16);
+    EXPECT_EQ(w.selection.field,0);
+    EXPECT_EQ(w.selection.layer,0);
+    EXPECT_EQ(w.selection.sculpt,16);
+    w.inspect(DetailsKind::Object);
+    EXPECT_EQ(w.selection.sculpt,0);
+    EXPECT_EQ(stack.layers[0].field,7);
+}
 
 TEST_F(Shortcuts, IndependentBrushAndObjectModesRetainTheCapturedTarget) {
     BrushController manager;

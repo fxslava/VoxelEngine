@@ -448,8 +448,10 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
     chooseAsset("Default",stack.fallback);
     dropMaterial(stack.fallback);
     ImGui::SetItemTooltip("Fills uncovered terrain. Drop a geological asset here to replace it.");
+    auto& w=viewport.workspace;
+    if(w.selection.ambiguous()) ImGui::TextWrapped("Shared mask. Choose a terrain layer to select its channel.");
     auto inspect=[&] {
-        viewport.workspace.inspect(DetailsKind::TerrainLayer);
+        if(auto* row=activeRow()) w.chooseLayer(row->id,row->field,row->channel,row->locked);
         ImGui::MarkIniSettingsDirty();
     };
     for(bool distribution:{false,true}) {
@@ -471,9 +473,14 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
             ImGui::Checkbox("##enabled",&row.enabled);
             ImGui::SameLine();
             ImGui::AlignTextToFramePadding();
-            const bool clicked=ImGui::Selectable(row.name.c_str(),row.id==draft.layer);
+            const bool linked=row.id==w.selection.layer;
+            const bool clicked=ImGui::Selectable(row.name.c_str(),linked);
+            if(linked && w.scrollLayer) { ImGui::SetScrollHereY(.5f); w.scrollLayer=false; }
             const bool assigned=distribution ? dropDistribution(row.uri) : dropMaterial(row.asset);
-            if(clicked || assigned) {
+            if(clicked && linked && !assigned) {
+                draft.layer=0;
+                viewport.clearPrimary();
+            } else if(clicked || assigned) {
                 draft.layer=row.id;
                 inspect();
             }
@@ -727,6 +734,10 @@ void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPane
     catalogue=&assets;
     catalogue->refreshDocument();
     auto& w=viewport.workspace;
+    if(w.details==DetailsKind::Field || w.details==DetailsKind::TerrainLayer) {
+        draft.layer=w.selection.layer;
+        if(w.details==DetailsKind::TerrainLayer && !activeRow()) viewport.clearPrimary();
+    }
     if(++frameCount==1) {
         const bool demo=core::graphicsOption("ISOLITH_MATERIAL_DEMO",0,0,1)!=0;
         if(demo || core::graphicsOption("ISOLITH_MATERIAL_EDITOR",0,0,1)) open=reveal=true;
@@ -751,7 +762,9 @@ void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPane
         if(ImGui::Begin(layerTitle,&showLayers)) {
             track();
             ImGui::BeginDisabled(!idle);
+            if(w.selection.layer && w.inspectTab(DetailsKind::TerrainLayer)) w.scrollLayer=true;
             assignments(viewport);
+            if(idle && Workspace::emptyClick()) viewport.clearPrimary();
             ImGui::EndDisabled();
         }
         ImGui::End();
@@ -812,6 +825,17 @@ void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPane
             ImGui::EndDisabled();
         }
         ImGui::End();
+    }
+    if(w.details==DetailsKind::TerrainLayer) {
+        if(auto* row=activeRow()) {
+            auto& choice=w.selection;
+            // Keep a directly selected colorization mask while inspecting
+            // its parent. Its primary color reference is independently editable.
+            const auto field=choice.field && choice.field==row->mask ? row->mask : row->field;
+            if(choice.layer!=row->id || choice.field!=field || choice.channel!=row->channel || choice.locked!=row->locked)
+                w.chooseLayer(row->id,field,row->channel,row->locked);
+            scene.clearSelection();
+        } else viewport.clearPrimary();
     }
     if(before!=open || beforeLayers!=showLayers) ImGui::MarkIniSettingsDirty();
     if(!ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup)) focused=owns;

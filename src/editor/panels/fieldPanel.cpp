@@ -2,6 +2,7 @@
 #include "editor/panels/fieldPanel.h"
 #include "editor/alphaMappingControls.h"
 #include "core/geologyFields.h"
+#include "material/proceduralAssets.h"
 #include "editor/input/sectionReplay.h"
 #include "editor/input/fieldReplay.h"
 #include "editor/panels/viewportPanel.h"
@@ -110,18 +111,72 @@ void FieldPanel::failed(const char* fallback) {
     if(message.empty()) message=fallback;
 }
 
-void FieldPanel::select(Id id) {
-    auto& view=overlay();
-    const auto d=library().get(id);
-    view.selected=d.id;
+void FieldPanel::select(ViewportPanel& viewport,Id id) {
+    auto& w=viewport.workspace;
+    if(id) {
+        w.chooseField(id);
+        w.selection.linkField(isolith::materials::current());
+    } else viewport.clearPrimary();
+    overlay().selected=id;
     creating=confirmLoss=false;
-    draft=d;
-    if(d.id) {
-        brush.mask=(1u<<channels(d.role))-1;
-        brush.radius=std::clamp(brush.radius,d.pitch(),24*d.pitch());
-    }
+    draft=library().get(id);
     message.clear();
     placing=false;
+}
+
+void FieldPanel::syncSelection(EditorScene& scene,ViewportPanel& viewport) {
+    auto& w=viewport.workspace;
+    auto& choice=w.selection;
+    const auto& stack=isolith::materials::current();
+    auto& view=overlay();
+    if(w.details==DetailsKind::Field && choice.field) {
+        // Preserve an explicit choice on a shared mask across tab switches.
+        PrimarySelection links{0,0,choice.field};
+        links.linkField(stack);
+        if(!links.ambiguous() || !choice.layer) choice=links;
+    }
+    auto d=library().get(choice.field);
+    if(w.selectPaintTarget && owner.paintEnabled() && !busy()) {
+        w.selectPaintTarget=false;
+        if(!d.id || d.locked || !d.visible || choice.locked) {
+            if(!choice.ambiguous() && !choice.layer) for(const auto& candidate:library().list()) {
+                if(candidate.locked || !candidate.visible) continue;
+                PrimarySelection test{0,0,candidate.id};
+                test.linkField(stack);
+                if(test.locked) continue;
+                select(viewport,candidate.id);
+                d=candidate;
+                break;
+            }
+        }
+        if(!d.id || d.locked || !d.visible || choice.locked) {
+            viewport.setFieldMode(false);
+            message=choice.ambiguous() ? "Shared mask. Choose a layer in Terrain Layers." :
+                "Create or unlock a visible field to paint.";
+        }
+    }
+    if(w.details==DetailsKind::Field || w.details==DetailsKind::TerrainLayer) scene.clearSelection();
+    view.selected=d.id;
+    if(d.id && !busy()) {
+        if(owner.paint.target!=d.id || targetLayer!=choice.layer || targetChannel!=choice.channel) {
+            owner.paint.target=d.id;
+            targetLayer=choice.layer;
+            targetChannel=choice.channel;
+            brush.mask=color(d.role) || !choice.layer ? (1u<<channels(d.role))-1 : (1u<<choice.channel);
+            brush.radius=std::clamp(brush.radius,d.pitch()*.5f,24*d.pitch());
+        }
+        owner.paint.locked=choice.locked;
+    }
+    const bool standalone=d.id && d.visible && !choice.references;
+    if(w.automaticFieldView && !standalone) {
+        if(view.visualization()==Visualization::Selected) view.visualize(Visualization::Lit);
+        w.automaticFieldView=false;
+    }
+    if(!w.explicitView && standalone && view.visualization()==Visualization::Lit &&
+       viewport.renderMode()==renderer::ViewportRenderMode::Lit) {
+        w.automaticFieldView=true;
+        view.visualize(Visualization::Selected);
+    }
 }
 
 void FieldPanel::demo(EditorScene& scene,Point hit) {
@@ -141,7 +196,7 @@ void FieldPanel::history(EditorScene& scene,bool redo) {
     } else message="No field stroke available.";
 }
 
-void FieldPanel::properties(EditorScene& scene,const Desc& active) {
+void FieldPanel::properties(EditorScene& scene,ViewportPanel& viewport,const Desc& active) {
     if(!creating && draft.id!=active.id) { draft=active; confirmLoss=false; }
     ImGui::BeginGroup();
     auto& d=draft;
@@ -220,7 +275,7 @@ void FieldPanel::properties(EditorScene& scene,const Desc& active) {
     if(ImGui::Button(create ? "Create" : "Apply")) {
         const auto id=create ? library().create(d) : library().update(d,confirmLoss) ? d.id : 0;
         if(id) {
-            if(create) select(id);
+            if(create) select(viewport,id);
             else brush.radius=std::clamp(brush.radius,d.pitch(),24*d.pitch());
             scene.markDirty();
             message.clear();
@@ -358,6 +413,7 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
     const auto active=data.get(view.selected);
     auto inspect=[&] { viewport.workspace.inspect(DetailsKind::Field); };
     if(ImGui::Button("+ New")) {
+        viewport.workspace.chooseField(0);
         Desc d;
         d.name="Field "+std::to_string(rows.size()+1);
         draft=d;
@@ -373,7 +429,7 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
         for(unsigned n=2;std::any_of(rows.begin(),rows.end(),[&](const auto& d){return d.name==name;});++n)
             name=active.name+" copy "+std::to_string(n);
         if(const auto id=data.duplicate(active.id,name)) {
-            select(id);
+            select(viewport,id);
             inspect();
             scene.markDirty();
         } else failed("Unable to duplicate.");
@@ -389,7 +445,7 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
         if(ImGui::Button("Delete")) {
             if(data.remove(active.id)) {
                 if(viewport.isFieldMode()) viewport.setFieldMode(false);
-                select(0);
+                select(viewport,0);
                 scene.markDirty();
             } else failed("Unable to delete.");
             ImGui::CloseCurrentPopup();
@@ -412,15 +468,19 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
                 ImGui::AlignTextToFramePadding();
                 const float width=std::max(20.f,ImGui::GetContentRegionAvail().x-75);
                 if(ImGui::Selectable(d.name.c_str(),d.id==view.selected,0,{width,0})) {
-                    if(d.id==view.selected) select(0);
-                    else { select(d.id); inspect(); }
+                    if(d.id==view.selected) select(viewport,0);
+                    else { select(viewport,d.id); inspect(); }
                 }
-                if(d.id==view.selected) fieldReplay().capture(FieldReplay::Row);
+                if(d.id==view.selected && viewport.workspace.scrollField) {
+                    ImGui::SetScrollHereY(.5f);
+                    viewport.workspace.scrollField=false;
+                }
+                if(d.id==view.selected || (!view.selected && &d==&rows.front())) fieldReplay().capture(FieldReplay::Row);
                 if(ImGui::BeginPopupContextItem("options")) {
-                    if(ImGui::MenuItem("Deselect",nullptr,false,d.id==view.selected)) select(0);
-                    if(ImGui::MenuItem("Show Details")) { if(view.selected!=d.id) select(d.id); inspect(); }
+                    if(ImGui::MenuItem("Deselect",nullptr,false,d.id==view.selected)) select(viewport,0);
+                    if(ImGui::MenuItem("Show Details")) { if(view.selected!=d.id) select(viewport,d.id); inspect(); }
                     if(ImGui::MenuItem("Paint",nullptr,false,d.visible && !d.locked)) {
-                        if(view.selected!=d.id) select(d.id);
+                        if(view.selected!=d.id) select(viewport,d.id);
                         viewport.workspace.brushes(true,!viewport.isFieldMode());
                         activate(viewport,brush.op);
                     }
@@ -436,15 +496,29 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
                 }
                 ImGui::PopID();
             }
+            if(Workspace::emptyClick()) select(viewport,0);
         }
         ImGui::EndChild();
     }
     const auto d=data.get(view.selected);
-    if(view.visualization()==Visualization::Lit) {
-        ImGui::TextDisabled("Lit   /   Paint without an overlay");
-        ImGui::SetItemTooltip("Choose Selected Voxel Field or Composite Voxel Fields in the viewport view menu.");
-    } else {
-        if(ImGui::SmallButton("Return to Lit")) view.visualize(Visualization::Lit);
+    if(viewport.workspace.selection.ambiguous())
+        ImGui::TextWrapped("Shared field. Choose a terrain layer to paint its assigned channel.");
+    bool isolate=view.visualization()==Visualization::Selected;
+    if(ImGui::Checkbox("Selected Voxel Field",&isolate)) {
+        viewport.workspace.overrideView();
+        viewport.setRenderMode(renderer::ViewportRenderMode::Lit);
+        view.visualize(isolate?Visualization::Selected:Visualization::Lit);
+    }
+    ImGui::SetItemTooltip("Show only this field. Composite overlays are available in viewport diagnostics.");
+    if(viewport.workspace.explicitView) {
+        ImGui::SameLine();
+        if(ImGui::SmallButton("Auto")) {
+            viewport.workspace.explicitView=false;
+            viewport.setRenderMode(renderer::ViewportRenderMode::Lit);
+            view.visualize(Visualization::Lit);
+        }
+    }
+    if(view.visualization()!=Visualization::Lit) {
         ImGui::PushItemWidth(-80);
         if(view.isolate && d.id && view.display!=Display::Off) {
             int channel=int(view.display)-1;
@@ -454,36 +528,24 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
         ImGui::SliderFloat("Opacity",&view.opacity,0,1,"%.2f",clampInput);
         ImGui::PopItemWidth();
     }
-    if(ImGui::CollapsingHeader("Mountain demonstration",rows.empty() || placing ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
-        ImGui::TextWrapped("Add hand-painted rock layers under a surface hit or at the Mountain sample site.");
-        if(ImGui::Button(placing ? "Cancel placement" : "Pick surface")) {
-            placing=!placing;
-            viewport.setFieldMode(placing);
-        }
-        ImGui::SameLine();
-        if(ImGui::Button("Mountain site")) {
-            demo(scene,mountain);
-            if(viewport.isFieldMode()) viewport.setFieldMode(false);
-        }
-        ImGui::SetItemTooltip("Use X %.2f, Y %.2f, Z %.2f m",mountain[0],mountain[1],mountain[2]);
-    }
+    if(Workspace::emptyClick()) select(viewport,0);
     if(!message.empty()) ImGui::TextWrapped("%s",message.c_str());
 }
 
 bool FieldPanel::ready() const {
     const auto& view=overlay();
-    const auto d=library().get(view.selected);
-    return placing || (d.id && !d.locked && d.visible && (brush.mask & ((1u<<channels(d.role))-1)) &&
+    const auto d=library().get(owner.paint.target);
+    return placing || (d.id && !owner.paint.locked && !d.locked && d.visible && (brush.mask & ((1u<<channels(d.role))-1)) &&
                        (brush.mode!=Mode::Section || view.section));
 }
 
 bool FieldPanel::activateMask(ViewportPanel& viewport,Id id,unsigned channel) {
     const auto d=library().get(id);
     if(!d.id || d.locked || !d.visible || channel>=unsigned(channels(d.role))) return false;
-    select(id);
-    brush.mask=1u<<channel;
-    brush.mode=Mode::Surface;
-    brush.value[channel]=1;
+    if(viewport.workspace.selection.field!=id) select(viewport,id);
+    overlay().selected=id;
+    brush.mask=color(d.role)?15u:(1u<<channel);
+    if(!color(d.role)) brush.value[channel]=1;
     activate(viewport,Op::Replace);
     return true;
 }
@@ -538,7 +600,7 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
     using A=EditorAction;
     auto& p=painter();
     auto& view=overlay();
-    const auto d=library().get(view.selected);
+    const auto d=library().get(owner.paint.target);
     using Family=BrushController::Family;
     using Event=BrushController::Event;
     const auto input=owner.route(keys,{color(d.role)?Family::Color:Family::Scalar,d.id,ready()});
@@ -732,8 +794,8 @@ void FieldPanel::activate(ViewportPanel& viewport,Op op) {
     brush.op=op;
     viewport.workspace.brushes(true,!viewport.isFieldMode());
     viewport.setFieldMode(true);
-    viewport.workspace.inspect(DetailsKind::Field);
-    if(viewport.workspace.showFields) viewport.workspace.revealFields=true;
+    if(viewport.workspace.details!=DetailsKind::TerrainLayer && viewport.workspace.showFields)
+        viewport.workspace.revealFields=true;
 }
 
 void FieldPanel::drawDetails(EditorScene& scene,ViewportPanel& viewport,bool blocked) {
@@ -749,7 +811,7 @@ void FieldPanel::drawDetails(EditorScene& scene,ViewportPanel& viewport,bool blo
             ImGui::SeparatorText(creating ? "New voxel field" : "Voxel field");
             if(!creating && d.locked) ImGui::TextDisabled("Unlock in Voxel Fields to edit.");
             ImGui::BeginDisabled(blocked || (!creating && d.locked));
-            properties(scene,d);
+            properties(scene,viewport,d);
             ImGui::EndDisabled();
         } else ImGui::TextWrapped("Select a field or choose + New in Voxel Fields.");
         if(!creating && d.id) {
@@ -772,7 +834,7 @@ void FieldPanel::drawDetails(EditorScene& scene,ViewportPanel& viewport,bool blo
 void FieldPanel::drawBrushes(EditorScene& scene,ViewportPanel& v,const EditorCamera& camera,bool blocked) {
     if(!v.workspace.showPaint) return;
     if(ImGui::Begin("Paint Brushes",&v.workspace.showPaint,ImGuiWindowFlags_NoFocusOnAppearing)) {
-        const auto d=library().get(overlay().selected);
+        const auto d=library().get(owner.paint.target);
         ImGui::TextWrapped("%s",d.id ? d.name.c_str() : "Select or create a field in Voxel Fields.");
         if(d.locked || !d.visible) ImGui::TextWrapped("Show and unlock the selected field to paint.");
         ImGui::BeginDisabled(blocked || owner.adjustment.active());
@@ -816,27 +878,16 @@ void FieldPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& vie
         draft={};
         creating=confirmLoss=false;
         message.clear();
-        auto& view=overlay();
-        if(!library().get(view.selected).id) {
-            view.selected=0;
-            for(const auto& row:library().list()) if(row.visible && !row.locked) {
-                view.selected=row.id;
-                break;
-            }
-        }
-        // An automatic first selection must be able to reach at least one
-        // cell center, including when a coarse field opens under a fine brush.
-        if(const auto d=library().get(view.selected); d.id) {
-            if(brush.radius<.5f*d.pitch()) brush.radius=d.pitch();
-            brush.radius=std::min(brush.radius,24*d.pitch());
-            if(!(brush.mask & ((1u<<channels(d.role))-1))) brush.mask=1;
-        }
-        if(view.selected && w.details==DetailsKind::Object && !scene.hasSelection()) {
-            w.details=DetailsKind::Field;
-            w.revealDetails=viewport.showDetails;
-            w.revealFields=w.showFields;
-        }
+        owner.paint.target=0;
+        owner.paint.locked=false;
+        if(!library().get(w.selection.field).id && w.details==DetailsKind::Field)
+            viewport.clearPrimary();
+        if(w.automaticFieldView) overlay().visualize(Visualization::Lit);
+        w.automaticFieldView=false;
+        if(fieldReplay().enabled && !w.selection.field)
+            for(const auto& row:library().list()) if(row.visible && !row.locked) { select(viewport,row.id); break; }
     }
+    syncSelection(scene,viewport);
     // Removing a shared alpha keeps an in-flight stroke alive until release.
     if(!busy()) for(auto* setting:{&brush,&presets[0],&presets[1],&presets[2]})
         if(setting->alpha && owner.palette.maskName(setting->alpha)=="builtin/0") {
@@ -853,6 +904,7 @@ void FieldPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& vie
     if(w.showFields) {
         if(ImGui::Begin("Voxel Fields",&w.showFields,ImGuiWindowFlags_NoFocusOnAppearing)) {
             ImGui::BeginDisabled(captured);
+            if(w.selection.field && w.inspectTab(DetailsKind::Field)) w.scrollField=true;
             controls(scene,viewport,camera);
             ImGui::EndDisabled();
         }
@@ -874,6 +926,7 @@ void FieldPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& vie
     }
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(3);
+    syncSelection(scene,viewport);
     if(!viewport.isFieldMode() || blocked) {
         if(busy() || placing || cursor) cancel();
         if(viewport.isFieldMode()) owner.adjustment.finish(false);

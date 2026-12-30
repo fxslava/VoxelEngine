@@ -214,6 +214,7 @@ namespace editor {
             ImGui::InvisibleButton("##emptySpace", remaining);
 
             if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
+                clearedOutliner=true;
                 scene->clearSelection();
             }
             if (ImGui::BeginDragDropTarget()) {
@@ -821,7 +822,7 @@ namespace editor {
         if (!node.effectiveEnabled) ImGui::PopStyleVar();
 
         if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen()) {
-            scene->select(node.entity,ImGui::GetIO().KeyCtrl);
+            scene->select(node.entity,ImGui::GetIO().KeyCtrl || scene->isSelected(node.entity));
         }
         if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
             focusRequested = true;
@@ -1131,7 +1132,7 @@ namespace editor {
         const std::string label = scene->displayName(entity);
 
         if (ImGui::Selectable(label.c_str(), selected)) {
-            scene->select(entity);
+            scene->select(entity,selected || ImGui::GetIO().KeyCtrl);
         }
 
         if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {

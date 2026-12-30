@@ -42,12 +42,15 @@ private:
     struct Pick { compute::svo::TerrainRay state; Hit hit; InspectionPick inspection; };
     void controls(EditorScene&,ViewportPanel&,const EditorCamera&);
     void sectionControls(const Desc&,const EditorCamera&);
-    void properties(EditorScene&, const Desc&);
+    void properties(EditorScene&, ViewportPanel&, const Desc&);
     void brushControls(const Desc&,const EditorCamera&);
     void send(EditorScene&,const Hit&);
     void cancel();
     void gestures(EditorScene&, EditorCamera&, ViewportPanel&, EditorShortcuts&, const TerrainPanel::Factory&);
-    void select(core::fields::Id);
+    void select(ViewportPanel&,core::fields::Id);
+    void syncSelection(EditorScene&,ViewportPanel&);
+    core::fields::Id targetLayer=0;
+    unsigned targetChannel=0;
     void demo(EditorScene&, Point);
     void history(EditorScene&,bool redo);
     void failed(const char* fallback);

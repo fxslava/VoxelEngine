@@ -349,8 +349,11 @@ namespace editor {
 
         const auto before=scene ? scene->selection() : entt::null;
         if (showOutliner) sceneHierarchy.drawOutliner(&showOutliner);
-        if(scene && (scene->selection()!=before ||
-           (sceneHierarchy.isOutlinerFocused() && ImGui::IsMouseClicked(0)))) w.details=DetailsKind::Object;
+        if(std::exchange(sceneHierarchy.clearedOutliner,false)) viewportPanel.clearPrimary();
+        else if(scene && scene->selection()!=before) {
+            if(scene->hasSelection()) viewportPanel.inspectWorld();
+            else viewportPanel.clearPrimary();
+        }
         w.frameDetails=w.details;
 #ifdef VOXEL_DX12_ONLY
         if(scene) procedural.draw(*scene,terrain,viewportPanel,assetBrowser,currentMode==EditorMode::Edit && !input.busy);
@@ -538,7 +541,7 @@ namespace editor {
             const auto point=ImGui::GetIO().MousePos, origin=viewportPanel.imageOrigin();
             const auto size=viewportPanel.imageExtent();
             const float x=std::floor(point.x-origin.x)+.5f,y=std::floor(point.y-origin.y)+.5f;
-            viewportPanel.workspace.details=DetailsKind::Object;
+            viewportPanel.inspectWorld();
             sceneHierarchy.selectAt(2*x/size.x-1,1-2*y/size.y,toggle,cycle);
         }
         if (keyboard.consume(EditorAction::Pick)) viewportPanel.pickAtPointer();
@@ -1231,7 +1234,7 @@ namespace editor {
 #ifdef VOXEL_DX12_ONLY
             if(terrain && viewportPanel.isSculptMode()) {
                 if(viewportPanel.isFieldMode()) {
-                    auto d=core::fields::library().get(core::fields::overlay().selected);
+                    auto d=core::fields::library().get(viewportPanel.brushOwner().paint.target);
                     ImGui::TextColored(rgba(89,225,207),"Paint    %s",!d.id ? "Create or select a voxel field" :
                         d.locked ? "Unlock the field in Voxel Fields" : !d.visible ? "Show the field in Voxel Fields" : d.name.c_str());
                 } else ImGui::TextColored(rgba(255,156,80),"Sculpt    %s",terrain->targetLabel().c_str());

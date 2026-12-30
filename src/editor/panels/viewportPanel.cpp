@@ -345,6 +345,31 @@ namespace editor {
 
 #ifdef ENGINE_EDITOR
 
+    void ViewportPanel::inspectWorld() {
+        workspace.inspect(DetailsKind::Object);
+#ifdef VOXEL_DX12_ONLY
+        core::fields::overlay().selected=0;
+#endif
+    }
+
+    void ViewportPanel::clearPrimary() {
+        if(brushes && !brushes->canSwitch()) return;
+        const auto& choice=workspace.selection;
+        if(brushes) {
+            if(choice.sculpt && choice.sculpt==brushes->targets.get(brushes->palette.voxel).id)
+                brushes->disable(false);
+#ifdef VOXEL_DX12_ONLY
+            if(choice.field && choice.field==brushes->paint.target) {
+                brushes->disable(true);
+                brushes->paint.target=0;
+            }
+#endif
+            brushes->selectObject();
+        }
+        if(scene) scene->clearSelection();
+        inspectWorld();
+    }
+
     void ViewportPanel::switchMode(Mode mode,int op) {
         if(!brushes || manipulating() || (keys && (keys->strokeDown() || keys->modalActive()))) return;
 #ifdef VOXEL_DX12_ONLY
@@ -919,6 +944,7 @@ namespace editor {
                 if (ImGui::Selectable(renderer::kViewportRenderModeNames[i], selected)) {
                     viewMode = static_cast<renderer::ViewportRenderMode>(i);
 #ifdef VOXEL_DX12_ONLY
+                    workspace.overrideView();
                     fields.visualize(Visualization::Lit);
 #endif
                 }
@@ -930,8 +956,10 @@ namespace editor {
                         auto choice=j ? Visualization::Composite : Visualization::Selected;
                         if(ImGui::Selectable(fieldModes[j],mode==choice)) {
                             viewMode=renderer::ViewportRenderMode::Lit;
+                            workspace.overrideView();
                             fields.visualize(choice);
                         }
+                        if(j) ImGui::SetItemTooltip("Advanced diagnostic. Superimposes all visible fields, including unrelated masks.");
                         fieldReplay().capture(j ? FieldReplay::Composite : FieldReplay::Selected);
                         if(mode==choice) ImGui::SetItemDefaultFocus();
                     }

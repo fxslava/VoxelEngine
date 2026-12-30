@@ -101,11 +101,14 @@ namespace editor {
         bool isFieldMode() const { return brushes && brushes->painting(); }
         bool sculptEnabled() const { return brushes && brushes->sculptEnabled(); }
         bool paintEnabled() const { return brushes && brushes->paintEnabled(); }
+        void clearPrimary();
+        void inspectWorld();
         bool brushHistory() const { return isSculptMode() && !brushes->objectHistory; }
         void setSculptMode(bool enabled) {
             if(!brushes) return;
             if(enabled) {
                 pickMode=false;
+                workspace.selectSculptTarget=true;
                 brushes->select(BrushController::Family::Sculpt);
                 workspace.brushes(false,true);
             } else brushes->disable(false);
@@ -115,6 +118,7 @@ namespace editor {
             if(enabled) {
                 pickMode=false;
                 workspace.brushes(true,!isFieldMode());
+                workspace.selectPaintTarget=true;
                 brushes->select(BrushController::Family::Scalar);
             } else brushes->disable(true);
         }

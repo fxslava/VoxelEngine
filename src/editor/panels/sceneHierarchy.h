@@ -57,6 +57,7 @@ namespace editor {
             camera = editorCamera;
         }
 
+        bool clearedOutliner=false;
         void drawOutliner(bool* open);
         void drawInspector(bool* open);
 

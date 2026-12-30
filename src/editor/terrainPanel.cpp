@@ -991,7 +991,27 @@ struct TerrainPanel::Impl : BrushController {
             if(!target().ready() && !target().id && targets.get(!palette.voxel).ready())
                 palette.setMode(!palette.voxel);
         }
-        if(!viewport.workspace.showSculpt) importTab=focusImport=false;
+        auto& workspace=viewport.workspace;
+        if(workspace.selectSculptTarget && sculptEnabled() && !busy()) {
+            workspace.selectSculptTarget=false;
+            if(!target().ready() || (!workspace.selection.sculpt && !target().pending && !replay)) {
+                for(const auto& row:layerRows) if(row.settings.visible && !row.settings.locked) {
+                    const bool volume=row.kind==TerrainKind::Voxel;
+                    targets.select(volume,row.id,row.order);
+                    targets.resolve(layerRows);
+                    palette.setMode(volume);
+                    break;
+                }
+            }
+            if(target().ready()) {
+                scene.clearSelection();
+                workspace.chooseSculpt(target().id);
+            } else {
+                status="Show and unlock a sculpt layer, or create one.";
+                disable(false);
+            }
+        }
+        if(!workspace.showSculpt) importTab=focusImport=false;
 #ifdef VOXEL_DX12_ONLY
         fields.draw(scene,camera,viewport,keys,[&](bool live){
             return cached(factory(live),current,SampleScope::Visible,true);

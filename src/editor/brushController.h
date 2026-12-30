@@ -38,6 +38,8 @@ public:
     } preview;
 #ifdef VOXEL_DX12_ONLY
     struct Paint {
+        core::fields::Id target=0;
+        bool locked=false;
         core::fields::Brush brush, presets[3];
         int preset=1;
         float hardness=.5f;

@@ -1,0 +1,268 @@
+"""Launch from integration under the S07 adapter lock. A case owns fresh preferences and output."""
+import csv, hashlib, json, os, re, shutil, subprocess, sys, time
+from pathlib import Path
+from w152_inputs import digest
+from w151_understory import POSES, edits
+from w151_run import route
+root=Path.cwd()
+slot=root.parent
+lib=slot/'Wave15Vegetation/library'
+demo=slot/'demos'
+def write(path,data):
+    path.write_text(json.dumps(data,indent=2))
+def sky(preset,f=10,bounce=2):
+    return dict(op='lighting',environment=dict(preset=preset,bounce=bounce),cameraMode=0,atFrame=f)
+def cap(label,f):
+    return dict(op='capture',label=label,atFrame=f)
+def move(cam,f):
+    return dict(op='teleport',eye=cam[:3],pitch=cam[3],atFrame=f)
+def private_scene(source,out,home,cfg,name):
+    # One small document per launch. All immutable payloads are resolved by
+    # the asset map. The editor owns its journal, preferences and later saves.
+    doc=json.loads(source.read_text(encoding='utf-8-sig'))
+    scene=out/source.name
+    recipe=doc['virtualMaterial']
+    if recipe.get('field'):
+        recipe['field']=str((source.parent/recipe['field']).resolve())
+    rows=doc['proceduralMaterials']['distributions']
+    doc['proceduralMaterials']['voxelPlacement']=True
+    if name=='floorproof':
+        for r in rows:
+            r.update(slope=[0,52],elevation=[24,100000])
+    if name in ('dense','sparse','forest','rocky','mixed'):
+        for r in rows:
+            if name=='dense' and r['name'] in ('Grass','ShortGrass','Wildflower'): r['weight']=1
+            if name=='sparse': r['weight']*=.16
+            if name=='mixed' and r['name'] in ('TallGrass','DryGrass','Broadleaf','Fern','Wildflower'):
+                r.update(weight=.22,slope=[0,58])
+            if name=='forest':
+                r.update(weight=dict(Grass=.25,Fern=.38,Broadleaf=.27,Shrub=.065,Rock=.06).get(r['name'],.01),slope=[0,63])
+            if name=='rocky' and r['name']=='Rock': r.update(weight=.32,slope=[0,85],scale=[.8,3.2])
+    if name in ('day','night','high','combined','material','production','cave'):
+        doc['lighting']['environment']={'preset':4 if name=='night' else 5 if name=='cave' else 1,'bounce':2}
+        cfg['CAMERA_LIGHT']=0
+    write(scene,doc)
+    write(scene.with_suffix('.w6.json'),recipe)
+    bindings=[]
+    for line in (home/'assets.tsv').read_text(encoding='utf-8-sig').splitlines():
+        key,value=line.split('\t')
+        bindings.append(str(home/key)+'\t'+value)
+    for file in source.with_suffix('.layers').rglob('*'):
+        if file.is_file(): bindings.append(str(out/file.relative_to(source.parent))+'\t'+str(file))
+    table=out/'assets.tsv'
+    table.write_text('\n'.join(bindings)+'\n')
+    cfg['ASSET_MAP']=table
+    cfg.pop('MEADOW',None)
+    return scene
+
+def run(case,manual=False):
+    parts=case.split('-')
+    name=parts[0]
+    control='base' in parts
+    tree=slot/'workers/control' if control else root
+    home=tree/'out/dev/src/editor'
+    exe=home/'EditorDx12.exe'
+    revision=subprocess.check_output(['git','-C',tree,'rev-parse','HEAD'],text=True).strip()
+    if revision!=json.loads((home/'inputs.json').read_text())['commit']: raise ValueError('Rebind assets')
+    out=slot/('manual' if manual else 'reports')/(case+'-'+str(time.time_ns()) if manual else case)
+    prefs=out/'prefs'
+    prefs.mkdir(parents=True)
+    env={k:v for k,v in os.environ.items() if not k.startswith('ISOLITH_')}
+    env.update(APPDATA=str(prefs),LOCALAPPDATA=str(prefs),TEMP=str(prefs),TMP=str(prefs))
+    scene='assets/scenes/Mountain.scene'
+    camera=[-105.47,32.24,17,.22,3]
+    cfg=dict(DRED=1,ASSET_MAP=home/'assets.tsv',PROFILE='integrated',CAMERA_LIGHT=1,PRESET=9,QUALITY=2,
+        EV=0,VSYNC=0,GEO_EVAL=int('simple' in parts),GEO_DIRECT=1,GRASS_MODE=3,GRASS_VOXEL=1,GRASS_REAL=1,
+        VG_ALLOCATOR=2,MESH_MIB=512,DISTRIBUTIONS=lib if control or 'original' in parts else slot/'clusters',MEADOW=1)
+    shots='visual' in parts
+    frames=130
+    args=[]
+    actions=[]
+    if not manual:
+        cfg.update(FIXED_REPLAY=1,GRASS_PROFILE=1,GRASS_TRACE=out/'grass.csv',
+                   MATERIAL_TRACE=out/'materials.csv',RESOURCE_TRACE=out/'resources.csv')
+    if 'ldr' in parts: cfg['GRASS_HDR']=0
+    if 'none' in parts: cfg.update(GRASS_MODE=0,GRASS_VOXEL=0)
+    if name in ('individual','clusters'):
+        cfg.update(BAKE_FOOTPRINTS=lib,FOOTPRINT_CLUSTER=int(name=='clusters'),DISTRIBUTIONS=slot/name)
+        frames=8
+    if name in ('paint','layers','seed'):
+        if not manual and name!='seed':
+            cfg.update(TRACE_INPUT=1,VEGETATION_INPUT=1,SECTION_INPUT_TRACE=out/'input.csv')
+            if name=='layers': cfg.update(LAYER_INPUT=1)
+        frames=225 if name!='seed' else 80
+        if not shots and not manual and (name=='seed' or 'save' in parts): args+=['--save-after',frames-8,'--save-scene',out/'Meadow.scene']
+    if name in ('build','reload'):
+        scene=slot/'reports'/('seed' if name=='build' else 'layers')/'Meadow.scene'
+        if name=='build':
+            demo.mkdir(exist_ok=True)
+            actions=edits(slot/'Wave15Vegetation/Rock/lod0.obj')
+            args+=['--save-after',99,'--save-scene',demo/'Understory.scene']
+    if name in ('mountain','compare','flight','lighting','material','combined','geometry','solo','angle','high','inspect','handles','caves','day','night'):
+        if name=='caves': scene='assets/scenes/MountainCaves.scene'
+        if name=='inspect': cfg['INSPECT_ASSET']='dist://FloweringGrass'
+        if name=='handles':
+            camera[1]=45
+            cfg['PARAMETER_PLAYGROUND']=1 if manual else 2
+            frames=390
+        if name=='compare':
+            actions=route(shots)
+        if name=='lighting':
+            frames=385
+            for i,label in enumerate(('clear','sunset','twilight','night','bounceOff','bounceOn')):
+                f=16+60*i
+                actions.append(sky([1,2,3,4,1,1][i],f,0 if i==4 else 2))
+                if shots: actions.append(cap(label,f+54))
+        if name in ('day','night','combined','material','solo','flight','angle','high'):
+            actions=[sky(4 if name=='night' else 1)]
+        if name in ('combined','material','solo','flight','angle','high'):
+            cfg.update(GEO_VEGETATION=1)
+        if name=='solo': cfg.update(GRASS_MODE=0,GEO_VEG_NEAR=0,GEO_VEG_FAR=1,GEO_VEG_LOD=0)
+        if name=='high': camera=[-105,174,10,1.44,150]
+        if name in ('geometry','flight','solo','angle'):
+            frames=260
+            for f in range(50,236):
+                t=(f-50)/185
+                if f in (50,75,100,125,150,175,200,225,235):
+                    if shots: actions.append(cap('alt'+str(f),f))
+                    continue
+                actions.append(move([-105.47,32.24+135*t*t,17-42*t,.22+t*(.35 if name=='angle' else 1.25)],f))
+    if name in ('tour','inside','stacked','lower','ceiling','wall','upper','sculpt','roof'):
+        scene=demo/'Understory.scene'
+        camera=POSES.get(name,POSES['lower'])
+        if name=='ceiling' and (demo/'calcite').exists(): cfg['DISTRIBUTIONS']=demo/'calcite'
+        if name=='tour':
+            frames=445
+            for i,key in enumerate(('meadow','stacked','upper','lower','wall','ceiling','solid')):
+                actions+=[move(POSES[key],16+60*i),cap(key,70+60*i)]
+        elif name=='inside':
+            frames=310
+            for i,key in enumerate(('off','on','night','cave')):
+                actions+=[sky([1,1,4,5][i],10+i*74,0 if not i else 2),cap(key,78+i*74)]
+    if name in ('mips','vista','return','long','oblique','grazing','hills','extended','coverflight','colorflight','angles'):
+        cfg.update(GEO_VEGETATION=1,GRASS_MODE=0 if name in ('mips','vista','coverflight','colorflight') else 3)
+        if name in ('mips','vista','coverflight','colorflight'):
+            cfg.update(GEO_EVAL=1,GEO_VEG_NEAR=0,GEO_VEG_FAR=1,GEO_VEG_LOD=0)
+        if name=='extended':
+            cfg.update(GEO_VEGETATION=0,GRASS_DISTANCE=160,GRASS_MAX_PATCHES=1048576,
+                       GRASS_LOD0=14,GRASS_LOD1=32,GRASS_THIN_START=110,
+                       GRASS_POOL_MIB0=576,GRASS_POOL_MIB1=224,GRASS_POOL_MIB2=90)
+        if 'bare' in parts: cfg.update(GEO_VEGETATION=0,GRASS_MODE=0)
+        if 'billboards' in parts: cfg['GEO_VEGETATION']=0
+        if 'unboosted' in parts: cfg.update(GEO_VEG_BOOST=1,GEO_VEG_GRAZING=0)
+        if 'p7a' in parts: cfg['GEO_GENERATOR']='P7a'
+        if name=='mips':
+            # Stand still on the meadow. Coarse parents are present when the
+            # next finer request arrives. Verify actual lookup provenance too.
+            camera=[-105.47,32.24,17,1.15,3]
+            f=12
+            for level in range(12,-1,-1):
+                actions.append(dict(op='geology',atFrame=f,refinement=5,forceLevel=level,coverageProbe=9))
+                if level in (6,3,1,0): actions.append(cap('parent'+str(level),f+2))
+                f+=70 if level>=3 else (160 if level else 400)
+                actions+=[cap('level'+str(level),f),
+                          dict(op='geology',atFrame=f+1,coverageProbe=10),cap('rgb'+str(level),f+6),
+                          dict(op='geology',atFrame=f+7,coverageProbe=3),cap('albedo'+str(level),f+12)]
+                f+=15
+            frames=f+10
+        elif name in ('vista','hills','grazing','angles'):
+            frames=325
+            for i,(label,cam) in enumerate([('grazing',[-105,33,16,.045]),('ridge',[-105,90,-125,.22]),
+                                            ('horizon',[-105,195,-320,.19]),('vista',[60,380,-710,.36])]):
+                actions+=[move(cam,10+78*i),cap(label,82+78*i)]
+                if name=='vista':
+                    actions.append(dict(op='geology',atFrame=12+78*i,coverageProbe=9))
+                    actions+=[dict(op='geology',atFrame=83+78*i,coverageProbe=10),cap('rgb'+label,86+78*i)]
+            actions.sort(key=lambda a:a['atFrame'])
+        else:
+            frames=412
+            if name in ('coverflight','colorflight'):
+                cfg.update(GEO_VEG_NEAR=24,GEO_VEG_FAR=55)
+                actions.append(dict(op='geology',atFrame=12,coverageProbe=9 if name=='coverflight' else 10))
+            for f in range(48,389):
+                t=1-abs(f-218)/170
+                if (f-48)%17==0:
+                    if shots: actions.append(cap('flight'+str(f),f))
+                    continue
+                actions.append(move([-105.47+8*t,32.24+190*t*t,17-52*t,.22+t*(.29 if name=='oblique' else 1.25)],f))
+    if name=='horizon':
+        camera=[-105.47,38,17,-.24,12]
+        frames=315
+        for i,key in enumerate(('day','sunset','twilight','stars')):
+            actions+=[sky(i+1,12+i*75),cap(key,76+i*75)]
+    if name=='compare' and 'enhanced' in parts:
+        cfg['GEO_VEGETATION']=1
+    if name=='compare' and 'lit' in parts:
+        actions.insert(0,sky(1,10,0 if 'direct' in parts else 2))
+    if name=='diagnostics':
+        cfg.update(GEO_VEGETATION=1,GEO_VEG_VIEW=int(parts[1]),GEO_VEG_NEAR=0,GEO_VEG_FAR=1,GEO_VEG_LOD=0)
+        camera=[-105,74,6,.88,55]
+    if name in ('dense','sparse','mixed','rocky','forest','cave','entrance','author','production'):
+        scene=demo/'Understory.scene'
+        camera=POSES.get(dict(cave='lower',entrance='stacked',rocky='solid').get(name,'meadow'))
+        if name=='author': scene=slot/'reports/layers-save/Meadow.scene'
+        cfg.update(GEO_VEGETATION=1)
+    if 'fallback' in parts: cfg['GRASS_HDR']=0
+    if 'wide' in parts: cfg['REVIEW_FOV']=72
+    if 'narrow' in parts: cfg['REVIEW_FOV']=30
+    if name in ('flight','angle','geometry','solo') and 'mask' in parts:
+        cfg.update(GEO_VEGETATION=1,GEO_VEG_VIEW=1,GRASS_MODE=0)
+    if name in ('flight','angle','geometry','solo') and 'albedo' in parts:
+        cfg.update(GEO_VEGETATION=1,GEO_VEG_VIEW=3,GRASS_MODE=0)
+    if 'unlit' in parts: cfg['GRASS_MODE']=1
+    if name=='blades':
+        cfg.update(GRASS_MODE=2)
+    if name=='lod':
+        cfg.update(GRASS_MODE=4)
+    if name=='shading':
+        frames=348
+        for i,(label,view) in enumerate([('albedo',1),('direct',3),('shadow',4),('indirect',6),('lit',0)]):
+            actions+=[dict(sky(1,10+i*66),view=view),cap(label,68+i*66)]
+    if name in ('wall','ceiling','lower') and 'coverage' in parts:
+        cfg.update(GEO_VEGETATION=1,GEO_VEG_NEAR=0,GEO_VEG_FAR=1,GEO_VEG_VIEW=1,GRASS_MODE=0)
+    if name=='floorproof':
+        scene=private_scene(demo/'Understory.scene',out,home,cfg,'floorproof')
+        camera=POSES['ceiling']
+        actions=[sky(5)]
+        if 'off' in parts: cfg['GRASS_MODE']=0
+
+    if name=='handles' and 'save' in parts: args+=['--save-after',381,'--save-scene',out/'Handles.scene']
+    if name=='reopen': scene=slot/'reports/handles-save/Handles.scene'
+    if name=='reload' and 'save' in parts: scene=slot/'reports/layers-save/Meadow.scene'
+    if name in ('lower','wall','ceiling','tour','inside','cave','entrance','stacked','upper','roof','sculpt','production','dense','sparse','mixed','forest','rocky','author','reload','reopen','compare'):
+        if name=='compare': scene=slot/'reports/seed/Meadow.scene'
+        scene=private_scene(scene,out,home,cfg,name)
+    if manual and name not in ('flight','angle'):
+        if name in ('day','night','high','combined','material'):
+            scene=private_scene(slot/'reports/seed/Meadow.scene',out,home,cfg,name)
+        actions=[]
+    if actions:
+        write(out/'actions.json',actions)
+        args+=['--terrain-script',out/'actions.json']
+    if manual or name in ('paint','layers','inspect','handles'):
+        args+=['--initial-camera',*camera]
+    else:
+        args+=['--headless-size',*((2560,1440) if '1440' in parts else (1920,1080)),
+               '--headless-camera',*camera[:3],'--headless-pitch',camera[3],'--headless-pivot',camera[4]]
+    if not manual: args+=['--exit-after-frame',frames,'--profile-dump',out/'profile.csv']
+    if shots: args+=['--capture-dir',out]
+    cmd=list(map(str,[exe,'--no-splash','--scene',scene,*args]))
+    env.update({'ISOLITH_'+k:str(v) for k,v in cfg.items()})
+    receipt=dict(commit=revision,command=cmd,settings={k:v for k,v in env.items() if k.startswith('ISOLITH_')},
+                 exe=digest(exe),map=digest(home/'assets.tsv'),start=time.time())
+    if Path(scene).is_absolute(): receipt['scene']=digest(Path(scene))
+    write(out/'run.json',receipt)
+    print(case,flush=True)
+    with (out/'console.log').open('wb') as log:
+        result=subprocess.run(cmd,cwd=home,env=env,stdout=log,stderr=log,timeout=None if manual else 420)
+    for n in ('engine.log','dx12-session.log','dx12-errors.log'):
+        src=home/'logs'/n
+        if src.is_file(): shutil.copyfile(src,out/n)
+    receipt.update(exit=result.returncode,elapsed=time.time()-receipt['start'])
+    write(out/'run.json',receipt)
+    trace=(out/'engine.log').read_text(encoding='utf-8-sig',errors='replace')
+    if result.returncode or (not manual and 'Frame limit reached' not in trace) or re.search(r'\[error\]|\[critical\]|ok=false',trace):
+        raise RuntimeError(f'{case} exit={result.returncode}, inspect {out}')
+    print('passed',round(receipt['elapsed'],1),'s',flush=True)
+if __name__=='__main__':
+    for case in sys.argv[1:]: run(case)

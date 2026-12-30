@@ -33,6 +33,7 @@ enum class Interaction { Press, Release, Toggle, Continuous, Temporary, Modal, R
 struct EditorContext {
     bool editing = true, viewport = false, hovered = false, outliner = false;
     bool sculpt = false, brushReady = true, busy = false, sculptAvailable = true;
+    bool paintAvailable = true;
     bool hasSelection = true, canUndo = true, canRedo = true, canPlay = true;
     bool captured = false, navigating = false, focusLost = false, picking = false;
     std::string tool;

@@ -131,7 +131,8 @@ namespace editor {
                 const auto& inspection=core::fields::overlay();
                 const bool canInspect=!pickMode && !manipulating() && !(splines && splines->active()) &&
                     scene && !scene->fileBusy();
-                const bool allow=viewportState.hovered && !(keys && (keys->strokeDown() || keys->modalActive()));
+                const bool allow=viewportState.hovered && !(keys && (keys->strokeDown() || keys->modalActive())) &&
+                    (!brushes || brushes->canSwitch());
                 if (inspection.box.enabled && canInspect)
                     viewportState.gizmoActive |= boxGizmo.draw(view,projection,imageTopLeft,imageSize,
                                                               allow && !sectionGizmo.dragging(),
@@ -371,7 +372,7 @@ namespace editor {
     }
 
     void ViewportPanel::switchMode(Mode mode,int op) {
-        if(!brushes || manipulating() || (keys && (keys->strokeDown() || keys->modalActive()))) return;
+        if(!brushes || !brushes->canSwitch() || manipulating() || (keys && (keys->strokeDown() || keys->modalActive()))) return;
 #ifdef VOXEL_DX12_ONLY
         if(sectionGizmo.dragging() || boxGizmo.dragging()) return;
 #endif
@@ -413,9 +414,13 @@ namespace editor {
             viewportState.gizmoActive=true;
             return;
         }
-        if(!gizmoWasUsing && !(splines && splines->dragging()) &&
-           ((keys && (keys->strokeDown() || keys->modalActive())) || io.MouseDown[1] || io.MouseDown[2] || io.WantTextInput ||
-           ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup))) return;
+        using Owner=BrushManager::Owner;
+        const auto owner=BrushManager::pointer(gizmoWasUsing || (splines && splines->dragging()),
+            (keys && (keys->strokeDown() || keys->modalActive())) || (brushes && !brushes->canSwitch()),
+            io.MouseDown[1] || io.MouseDown[2],
+            io.AppFocusLost || io.WantTextInput || ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup) ||
+            (io.MouseDown[0] && (!viewportState.hovered || !ImGui::IsMouseClicked(0))));
+        if(owner!=Owner::Free && owner!=Owner::Manipulator) return;
         if ((editMode()!=Mode::Transform && !(splines && splines->active())) ||
             pickMode || !scene || !scene->hasSelection() || !manipulationEnabled ||
             scene->fileBusy() || scene->locked(scene->selection())) {

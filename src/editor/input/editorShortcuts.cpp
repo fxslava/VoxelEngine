@@ -103,10 +103,8 @@ EditorShortcuts::EditorShortcuts() {
 
     add(A::Activate, "Sculpt.Activate", "Toggle sculpt", "Modes", S::Global, {ImGuiKey_B}, I::Press,
         [](const C& c) { return c.sculptAvailable && !c.busy; });
-#ifdef VOXEL_DX12_ONLY
     add(A::ActivatePaint, "Paint.Activate", "Toggle paint", "Modes", S::Global, {ImGuiKey_P}, I::Toggle,
-        [](const C& c) { return c.sculptAvailable && !c.busy; });
-#endif
+        [](const C& c) { return c.paintAvailable && !c.busy; });
     for (int i = 0; i < 8; ++i) {
         const auto n = std::to_string(i + 1);
         add(A(int(A::SelectBrush1) + i), "Sculpt.SelectBrush." + n, "Select brush " + n,

@@ -17,6 +17,15 @@ public:
     enum class Mode { Selection, Transform, Placer=3 };
     enum class Family { None, Sculpt, Scalar, Color, Material, Distribution };
     enum class Phase { Idle, Armed, Suspended, Drawing, Finishing };
+    // Resolve ownership before calling any manipulator. Existing owners
+    // receive release and cancellation even after leaving the image.
+    enum class Owner { Free, Manipulator, Brush, Camera, UI };
+    static Owner pointer(bool manipulating,bool capturedBrush,bool navigating,bool ui) {
+        if(manipulating) return Owner::Manipulator;
+        if(capturedBrush) return Owner::Brush;
+        if(navigating) return Owner::Camera;
+        return ui?Owner::UI:Owner::Free;
+    }
     enum class Event { None, Begin, Update, Complete, Cancel };
     struct Target {
         Family family;
@@ -81,7 +90,7 @@ public:
     void temporarySelection(bool held) {
         if(canSwitch()) heldSelection=held;
     }
-    bool canSwitch() const { return !drawing() && !adjustment.active(); }
+    bool canSwitch() const { return !drawing() && !adjustment.active() && phase!=Phase::Finishing; }
     bool drawing() const { return phase==Phase::Drawing; }
     Phase lifecycle() const { return phase; }
     uint64_t activation() const { return epoch; }
@@ -134,6 +143,9 @@ public:
         } else if(drawing()) {
             input.event=keys.strokeDown()?Event::Update:Event::Complete;
             if(input.event==Event::Complete) finish(true);
+        } else if(phase==Phase::Finishing) {
+            // The backend owns any queued final pick until finish().
+            return input;
         } else if(press && !keys.modalActive()) {
             objectHistory=false;
             captured=target;

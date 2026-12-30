@@ -13,6 +13,7 @@
 #include <deque>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace core {
     struct DensityArenaMetrics;
@@ -142,9 +143,9 @@ namespace dxcompute {
             residency_.invalidate(packet.world, {}, true);
             vista_.invalidate();
         }
-        // Return the accepted CSG footprint for dependent material and
-        // vegetation caches when a Mesh Solid is present or was removed.
-        compute::svo::WorldBounds refresh(const entt::registry&);
+        // Keep separate accepted CSG footprints for material and vegetation.
+        // A mask stack change can still require one world-sized region.
+        std::vector<compute::svo::WorldBounds> refresh(const entt::registry&);
         const GeometryStats& stats() const { return stats_; }
         core::DensityArenaMetrics densityMetrics() const;
         unsigned densityCapacity() const { return residency_.capacity(); }

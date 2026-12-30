@@ -187,17 +187,32 @@ namespace editor {
         if (authoring && !authoring->idle()) authoring->update();
         // CSG edits leave the TerrainStore journal untouched. Forward the
         // accepted old/new footprint, including global intersection changes.
-        const auto dirty = geometry->refresh(scene);
-        if (!dirty.isEmpty()) {
+        auto regions = geometry->refresh(scene);
+        if (!regions.empty()) {
             auto* edit = scene.ctx().find<compute::svo::MeshEdit>();
             if (!edit) edit = &scene.ctx().emplace<compute::svo::MeshEdit>();
-            edit->bounds = dirty;
+            edit->regions = std::move(regions);
             ++edit->serial;
             auto& material = wave6::settings;
             ++material.geometry;
             if (material.enabled) {
-                material.dirty.push_back({dirty.min.x,dirty.min.y,dirty.min.z,
-                                          dirty.max.x,dirty.max.y,dirty.max.z});
+                // The CPU and GPU planners share this list. Reserve at least
+                // half the 64-region upload for simultaneous field edits.
+                for (const auto& box : edit->regions) {
+                    wave6::EditRegion area{box.min.x,box.min.y,box.min.z,
+                                           box.max.x,box.max.y,box.max.z,0,0};
+                    auto& queued = material.dirty;
+                    if (std::any_of(queued.begin(),queued.end(),[&](const auto& prior) {
+                        for (int k=0;k<3;++k)
+                            if (prior[k]>area[k] || prior[k+3]<area[k+3]) return false;
+                        return true;
+                    })) continue;
+                    if (queued.size()<32) queued.push_back(area);
+                    else for (int k=0;k<3;++k) {
+                        queued.back()[k]=std::min(queued.back()[k],area[k]);
+                        queued.back()[k+3]=std::max(queued.back()[k+3],area[k+3]);
+                    }
+                }
             }
         }
         const auto signal = geometry->tick(eye, scenePath);

@@ -272,7 +272,7 @@ void VirtualGeometryManager::invalidateMesh() {
     packet.ranges.clear();
 }
 
-WorldBounds VirtualGeometryManager::refresh(const entt::registry& registry) {
+std::vector<WorldBounds> VirtualGeometryManager::refresh(const entt::registry& registry) {
     std::vector<compute::svo::WorldBounds> regions;
     const auto dirty = source_.refresh(registry,&regions);
     const auto& a = packet.world;
@@ -299,7 +299,9 @@ WorldBounds VirtualGeometryManager::refresh(const entt::registry& registry) {
     const bool present = !registry.view<const core::VoxelMeshComponent>().empty();
     const bool publish = hadMeshSolid_ || present;
     hadMeshSolid_ = present;
-    return publish ? dirty : WorldBounds{};
+    if (!publish) return {};
+    if (regions.empty()) regions.push_back(dirty);
+    return regions;
 }
 
 core::DensityArenaMetrics VirtualGeometryManager::densityMetrics() const {

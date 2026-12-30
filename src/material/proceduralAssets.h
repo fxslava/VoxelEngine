@@ -102,8 +102,12 @@ struct Assignment {
     Blend blend=Blend::Transfer;
     float chroma=1,luminance=0,reach=4,falloff=1;
     bool exclude=false;
+    Id vegetationColor=0;
+    float scaleMin=1,scaleMax=1,yawMin=0,yawMax=0;
+    float slopeMin=0,slopeMax=90,elevationMin=-100000,elevationMax=100000,inheritance=1;
     auto values() const { return std::tie(id,name,asset,field,channel,weight,enabled,invert,uri,
-        locked,calibration,mask,material,blend,chroma,luminance,reach,falloff,exclude); }
+        locked,calibration,mask,material,blend,chroma,luminance,reach,falloff,exclude,
+        vegetationColor,scaleMin,scaleMax,yawMin,yawMax,slopeMin,slopeMax,elevationMin,elevationMax,inheritance); }
 };
 struct Stack {
     std::vector<Asset> assets;
@@ -180,7 +184,11 @@ inline bool valid(const Stack& stack) {
            row.falloff>=0 && row.falloff<=1)) return false;
     if(stack.distributions.size()>1024) return false;
     for(const auto& row:stack.distributions)
-        if(!validRow(row) || row.asset || row.uri.size()>4096 || row.uri.find('\0')!=std::string::npos) return false;
+        if(!validRow(row) || row.asset || !(row.scaleMin>0 && row.scaleMin<=row.scaleMax && row.scaleMax<=100 &&
+            row.yawMin>=-360 && row.yawMin<=row.yawMax && row.yawMax<=360 &&
+            row.slopeMin>=0 && row.slopeMin<=row.slopeMax && row.slopeMax<=90 &&
+            row.elevationMin>=-100000 && row.elevationMin<=row.elevationMax && row.elevationMax<=100000 &&
+            row.inheritance>=0 && row.inheritance<=1) || row.uri.size()>4096 || row.uri.find('\0')!=std::string::npos) return false;
     return true;
 }
 

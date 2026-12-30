@@ -1,0 +1,40 @@
+#pragma once
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+// Runtime snapshot. Engine metres, Y up. Vertex streams are expanded triangle
+// lists after pivot subtraction and pre-transform. UV origin is top left.
+// RGBA8 is linear with R in the low byte. Tint is terrain/paint influence.
+namespace isolith::vegetation {
+struct Vertex {
+    float x,y,z,tint;
+    float nx,ny,nz,pad;
+    float u,v;
+    uint32_t rgba,reserved;
+};
+static_assert(sizeof(Vertex)==48);
+struct Model {
+    std::vector<Vertex> vertices;
+    uint32_t width=1,height=1;
+    std::vector<uint32_t> albedo{0xffffffffu};
+    // XYZ in unsigned RGB, independent tint in A.
+    std::vector<uint32_t> normalTint;
+    std::vector<float> depth;
+};
+struct Asset {
+    std::string uri,name;
+    std::array<Model,3> lod;
+    Model billboard; // quad XY at Z=0, facing +Z. Atlas columns in yaw order.
+    uint32_t mode=0,views=1,seed=1; // 0 mesh, 1 facing, 2 crossed, 3 multi-view
+    float scaleMin=1,scaleMax=1,yawMin=0,yawMax=360,align=1,inheritance=.5f;
+    float radius=1,cutoff=.45f; // maximum pivot distance before scale
+};
+// Published on editor thread. Null for unknown references. Hold until upload.
+// URI is dist://<id>. Missing mesh LODs are empty, use preceding nonempty LOD.
+std::shared_ptr<const Asset> resolve(const std::string& uri);
+uint64_t revision();
+}
+

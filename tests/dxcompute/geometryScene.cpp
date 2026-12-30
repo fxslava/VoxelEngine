@@ -19,12 +19,12 @@ TEST(GeometryScene, EmbeddedInstancesAndHistory) {
     pose.position = {-33,4,-12};
     auto e = editor::instantiateGeometry(scene, history, surface->id, pose,
                                          core::VoxelBlendMode::Union, "Open");
-    ASSERT_NE(e, entt::null);
+    ASSERT_NE(e, entt::entity(entt::null));
     const auto uuid = scene.uuidOf(e);
     ASSERT_TRUE(history.undo());
-    EXPECT_EQ(scene.findByUUID(uuid), entt::null);
+    EXPECT_EQ(scene.findByUUID(uuid), entt::entity(entt::null));
     ASSERT_TRUE(history.redo());
-    ASSERT_NE(scene.findByUUID(uuid), entt::null);
+    ASSERT_NE(scene.findByUUID(uuid), entt::entity(entt::null));
 
     mesh.indices = {0,2,1,0,1,3,1,2,3,0,3,2};
     geometry::MeshOptions options;
@@ -35,7 +35,7 @@ TEST(GeometryScene, EmbeddedInstancesAndHistory) {
         pose.position.x += 3;
         pose.rotation.y += .4f;
         pose.scale = {1,2,3};
-        ASSERT_NE(editor::instantiateGeometry(scene,history,solid->id,pose,op), entt::null);
+        ASSERT_NE(editor::instantiateGeometry(scene,history,solid->id,pose,op), entt::entity(entt::null));
     }
     ASSERT_TRUE(history.undo());
     ASSERT_TRUE(history.redo());

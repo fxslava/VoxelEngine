@@ -59,7 +59,7 @@ std::string FieldPanel::workspaceState() const {
         bank.push_back({int(b->op),int(b->mode),b->radius,b->strength,b->falloff,b->spacing,b->mask,b->value,
                         b->exponent,b->invert,b->alphaIndex,b->rotation,b->scale,b->invertAlpha,owner.palette.maskName(b->alpha),
                         b->mapping.world,b->mapping.offset});
-    const bool colorizing=currentTool==PaintTool::Colorize;
+    const bool colorizing=colorTool(currentTool);
     if(colorizing) {
         bank[0][0]=int(maskOperation);
         bank[0][7]=maskValue;
@@ -116,7 +116,7 @@ void FieldPanel::restoreWorkspace(const std::string& text) {
     maskOperation=brush.op;
     colorValue=rgba;
     colorOperation=operation;
-    if(currentTool==PaintTool::Colorize) {
+    if(colorTool(currentTool)) {
         brush.value=colorValue;
         brush.op=colorOperation;
     }
@@ -154,8 +154,8 @@ void FieldPanel::syncSelection(EditorScene& scene,ViewportPanel& viewport) {
     const auto tool=w.paintTool;
     auto d=db.get(choice.field);
     auto chooseRow=[&](const auto& row) {
-        w.chooseLayer(row.id,row.field,row.channel,row.locked);
-        d=db.get(row.field);
+        selectPaintLayer(w,tool,row);
+        d=db.get(paintField(tool,row));
     };
     bool active=viewport.isFieldMode();
     const bool activating=w.selectPaintTarget || (!visualization.active && choice.sculpt);
@@ -179,7 +179,7 @@ void FieldPanel::syncSelection(EditorScene& scene,ViewportPanel& viewport) {
                     restore(stack.distributions);
                 }
             } else if(auto* layer=paintLayer(tool,retained,stack);
-                      layer && layer->field==retained.field && editablePaintLayer(tool,*layer,db)) {
+                      layer && paintField(tool,*layer)==retained.field && editablePaintLayer(tool,*layer,db)) {
                 chooseRow(*layer);
             }
         }
@@ -201,7 +201,7 @@ void FieldPanel::syncSelection(EditorScene& scene,ViewportPanel& viewport) {
             auto* row=paintLayer(tool,choice,stack);
             if(row) chooseRow(*row);
             else if(!(tool==PaintTool::Colorize && d.id && color(d.role))) {
-                for(const auto& candidate:tool==PaintTool::Terrain ? stack.layers : stack.colors)
+                for(const auto& candidate:paintRows(tool,stack))
                     if(editablePaintLayer(tool,candidate,db)) {chooseRow(candidate); break;}
             }
         }
@@ -213,12 +213,12 @@ void FieldPanel::syncSelection(EditorScene& scene,ViewportPanel& viewport) {
     }
     if(active && !busy()) {
         if(currentTool!=tool) {
-            if(currentTool==PaintTool::Colorize) {
+            if(colorTool(currentTool) && !colorTool(tool)) {
                 colorValue=brush.value;
                 colorOperation=brush.op;
                 brush.value=maskValue;
                 brush.op=maskOperation;
-            } else if(tool==PaintTool::Colorize) {
+            } else if(colorTool(tool) && !colorTool(currentTool)) {
                 maskValue=brush.value;
                 maskOperation=brush.op;
                 brush.value=colorValue;
@@ -229,9 +229,9 @@ void FieldPanel::syncSelection(EditorScene& scene,ViewportPanel& viewport) {
         auto* row=paintLayer(tool,choice,stack);
         const bool direct=tool==PaintTool::Mask;
         const bool compatible=direct ? d.id && !color(d.role) :
-            row && row->field==d.id && editablePaintLayer(tool,*row,db);
+            row && paintField(tool,*row)==d.id && editablePaintLayer(tool,*row,db);
         const Id id=compatible ? d.id : 0;
-        const unsigned channel=tool==PaintTool::Colorize ? 0 : choice.channel;
+        const unsigned channel=colorTool(tool) ? 0 : choice.channel;
         if(owner.paint.target!=id || targetLayer!=choice.layer || targetChannel!=channel || activating) {
             owner.paint.target=id;
             targetLayer=choice.layer;
@@ -241,7 +241,7 @@ void FieldPanel::syncSelection(EditorScene& scene,ViewportPanel& viewport) {
         }
         owner.paint.locked=choice.locked || !compatible;
         if(id && !owner.paint.locked) remembered[int(tool)]=choice;
-        if(tool==PaintTool::Colorize && brush.op!=Op::Erase) brush.op=Op::Replace;
+        if(colorTool(tool) && brush.op!=Op::Erase) brush.op=Op::Replace;
     }
     unsigned lane=choice.layer ? choice.channel : 4;
     if(!choice.layer && channels(d.role)>1)
@@ -362,9 +362,11 @@ void FieldPanel::brushControls(const Desc& d,const EditorCamera& camera) {
     ImGui::Checkbox("Show 3D brush extent",&sphere);
     sectionReplay().widget(SectionReplay::Sphere);
     ImGui::SetItemTooltip("Draw the full spherical brush, including both sides of the section.");
-    if(currentTool==PaintTool::Colorize) {
+    if(colorTool(currentTool)) {
         if(brush.op!=Op::Erase) brush.op=Op::Replace;
         combo("Operation",brush.op,"Replace color\0Erase coverage\0");
+    } else if(currentTool==PaintTool::Density) {
+        combo("Operation",brush.op,"Paint / Replace\0Erase vegetation\0Add\0Subtract\0Smooth\0Fill\0");
     } else combo("Operation",brush.op,"Paint / Replace\0Erase to default\0Add\0Subtract\0Smooth\0Fill\0");
     ImGui::DragFloat("Radius",&brush.radius,.05f*d.pitch(),d.pitch(),24*d.pitch(),"%.3f m",clampInput);
     ImGui::SliderFloat("Strength",&brush.strength,0,1,"%.2f",clampInput);
@@ -395,7 +397,7 @@ void FieldPanel::brushControls(const Desc& d,const EditorCamera& camera) {
     ImGui::SetItemTooltip("Distance between stamps in brush radii.");
     if(brush.op!=Op::Smooth && brush.op!=Op::Erase) {
         if(targetLayer && !color(d.role) && targetChannel<unsigned(channels(d.role)))
-            ImGui::SliderFloat(currentTool==PaintTool::Terrain ? "Weight" : "Value",
+            ImGui::SliderFloat(currentTool==PaintTool::Density ? "Density" : currentTool==PaintTool::Terrain ? "Weight" : "Value",
                                &brush.value[targetChannel],0,1,"%.3f",clampInput);
         else valueControl(color(d.role) ? "Linear RGB" : "Value",brush.value,d.role);
     }
@@ -420,8 +422,12 @@ void FieldPanel::brushControls(const Desc& d,const EditorCamera& camera) {
         ImGui::TextDisabled("Select a channel to paint.");
         if(ImGui::Button("Enable all channels")) brush.mask=(1u<<channels(d.role))-1;
     }
-    if(d.role==Role::Vegetation) ImGui::TextWrapped("0 suppresses grass, 0.5 keeps the source and 1 adds grass.");
-    if(color(d.role)) ImGui::TextWrapped("Coverage controls how strongly the layer affects the terrain.");
+    if(currentTool==PaintTool::Density)
+        ImGui::TextWrapped("Density is multiplied by the layer setting. Erase removes vegetation even on inverted masks.");
+    else if(currentTool==PaintTool::VegetationColor)
+        ImGui::TextWrapped("Coverage blends vegetation color at the roots. Erase reveals the asset and terrain tint.");
+    else if(d.role==Role::Vegetation) ImGui::TextWrapped("0 suppresses grass, 0.5 keeps the source and 1 adds grass.");
+    else if(color(d.role)) ImGui::TextWrapped("Coverage controls how strongly the layer affects the terrain.");
     ImGui::PopItemWidth();
 }
 
@@ -550,7 +556,9 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
                     if(ImGui::MenuItem("Show Details")) { if(selected!=d.id) select(viewport,d.id); inspect(); }
                     if(ImGui::MenuItem("Paint",nullptr,false,d.visible && !d.locked)) {
                         if(selected!=d.id) select(viewport,d.id);
-                        viewport.selectPaintTool(color(d.role) ? PaintTool::Colorize : PaintTool::Mask);
+                        const bool distribution=paintLayer(PaintTool::Density,viewport.workspace.selection,isolith::materials::current());
+                        viewport.selectPaintTool(distribution ? (color(d.role) ? PaintTool::VegetationColor : PaintTool::Density)
+                                                              : (color(d.role) ? PaintTool::Colorize : PaintTool::Mask));
                     }
                     ImGui::EndPopup();
                 }
@@ -654,13 +662,14 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
     const auto d=library().get(owner.paint.target);
     using Family=BrushController::Family;
     using Event=BrushController::Event;
-    const auto input=owner.route(keys,{color(d.role)?Family::Color:Family::Scalar,d.id,ready()});
+    const auto family=distributionTool(currentTool) ? Family::Distribution : color(d.role) ? Family::Color : Family::Scalar;
+    const auto input=owner.route(keys,{family,d.id,ready()});
     if(input.event==Event::Cancel) {
         cancel();
         return;
     }
     if(!busy()) {
-        for(int i=0;i<(currentTool==PaintTool::Colorize ? 2 : 6);++i)
+        for(int i=0;i<(colorTool(currentTool) ? 2 : 6);++i)
             if(keys.consume(A(int(A::SelectBrush1)+i))) {
                 brush.op=Op(i);
                 viewport.workspace.brushes(true,false);
@@ -688,7 +697,7 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
     }
     const bool press=input.event==Event::Begin;
     Op op=brush.op;
-    if(input.smooth && currentTool!=PaintTool::Colorize) op=Op::Smooth;
+    if(input.smooth && !colorTool(currentTool)) op=Op::Smooth;
     else if(input.inverse!=brush.invert) {
         if(op==Op::Add) op=Op::Subtract;
         else if(op==Op::Subtract) op=Op::Add;
@@ -701,6 +710,11 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
     if(press) {
         Brush captured=brush;
         captured.directMask=currentTool==PaintTool::Mask;
+        if(currentTool==PaintTool::Density) {
+            const auto* row=paintLayer(currentTool,viewport.workspace.selection,isolith::materials::current());
+            if(!row || row->field!=d.id) { owner.finish(); return; }
+            captured.density=row->invert ? DensityMask::Inverted : DensityMask::Direct;
+        }
         captured.mask&=(1u<<channels(d.role))-1;
         captured.op=op;
         if(!p.begin(d.id,captured)) {
@@ -916,7 +930,8 @@ void FieldPanel::drawBrushes(EditorScene& scene,ViewportPanel& v,const EditorCam
             const auto d=data.get(owner.paint.target);
             const auto selected=data.get(w.selection.field);
             const bool mask=tool==PaintTool::Mask;
-            const char* prompt=mask ? "Select a mask" : tool==PaintTool::Terrain ? "Select a layer" : "Select a color layer";
+            const char* prompt=mask ? "Select a mask" : distributionTool(tool) ? "Select a distribution layer" :
+                tool==PaintTool::Terrain ? "Select a layer" : "Select a color layer";
             ImGui::SetNextItemWidth(-1);
             if(ImGui::BeginCombo("##paintTarget",!d.id ? prompt : row ? row->name.c_str() : d.name.c_str())) {
                 if(mask) {
@@ -929,11 +944,13 @@ void FieldPanel::drawBrushes(EditorScene& scene,ViewportPanel& v,const EditorCam
                         ImGui::PopID();
                     }
                 } else {
-                    for(auto& layer:tool==PaintTool::Terrain ? stack.layers : stack.colors) {
+                    for(auto& layer:paintRows(tool,stack)) {
                         ImGui::PushID(std::to_string(layer.id).c_str());
-                        ImGui::BeginDisabled(!editablePaintLayer(tool,layer,data));
+                        const bool unbound=distributionTool(tool) && !paintField(tool,layer) &&
+                            layer.enabled && !layer.locked && layer.weight>0 && !layer.uri.empty();
+                        ImGui::BeginDisabled(!unbound && !editablePaintLayer(tool,layer,data));
                         if(ImGui::Selectable(layer.name.c_str(),row==&layer)) {
-                            w.chooseLayer(layer.id,layer.field,layer.channel,layer.locked);
+                            selectPaintLayer(w,tool,layer);
                             message.clear();
                             w.paintNotice.clear();
                         }
@@ -944,7 +961,13 @@ void FieldPanel::drawBrushes(EditorScene& scene,ViewportPanel& v,const EditorCam
                 ImGui::EndCombo();
             }
             sectionReplay().widget(SectionReplay::PaintTarget);
-            if(!d.id && tool==PaintTool::Colorize) {
+            if(!d.id && distributionTool(tool)) {
+                if(row && !paintField(tool,*row) && row->enabled && !row->locked && row->weight>0 && !row->uri.empty()) {
+                    if(ImGui::Button(tool==PaintTool::Density ? "Create density mask" : "Create vegetation color field"))
+                        w.createPaintLayer=true;
+                } else ImGui::TextWrapped("Choose an unlocked, enabled distribution with an asset, positive density and an editable field.");
+                if(ImGui::Button("Show Terrain Layers")) w.revealTerrainLayers=true;
+            } else if(!d.id && tool==PaintTool::Colorize) {
                 const bool bind=selected.id && color(selected.role) && !w.selection.references;
                 ImGui::TextWrapped("Choose an enabled color layer with an editable color field.");
                 if(ImGui::Button(bind ? "Use selected color field" : "Create paint layer"))
@@ -958,13 +981,13 @@ void FieldPanel::drawBrushes(EditorScene& scene,ViewportPanel& v,const EditorCam
             else if(mask && !data.stats(d.id).pages)
                 ImGui::TextWrapped("Empty mask. Showing its default value until the first stroke.");
             if(row && d.id) ImGui::TextDisabled("Field   %s",d.name.c_str());
-            if(tool==PaintTool::Colorize) {
+            if(tool==PaintTool::Colorize || distributionTool(tool)) {
                 if(w.undoPaintLayer) {
-                    if(ImGui::SmallButton("Undo layer creation")) w.paintLayerHistory=-1;
+                    if(ImGui::SmallButton(distributionTool(tool) ? "Undo field creation" : "Undo layer creation")) w.paintLayerHistory=-1;
                     sectionReplay().widget(SectionReplay::UndoColor);
                 }
                 if(w.redoPaintLayer) {
-                    if(ImGui::SmallButton("Redo layer creation")) w.paintLayerHistory=1;
+                    if(ImGui::SmallButton(distributionTool(tool) ? "Redo field creation" : "Redo layer creation")) w.paintLayerHistory=1;
                     sectionReplay().widget(SectionReplay::RedoColor);
                 }
                 if(!w.paintNotice.empty()) ImGui::TextWrapped("%s",w.paintNotice.c_str());

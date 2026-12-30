@@ -9,15 +9,34 @@ inline bool paintColor(core::fields::Role role) {
     return role==core::fields::Role::Color || role==core::fields::Role::Colormap;
 }
 
+inline const auto& paintRows(PaintTool tool,const isolith::materials::Stack& stack) {
+    return distributionTool(tool) ? stack.distributions : tool==PaintTool::Terrain ? stack.layers : stack.colors;
+}
+inline uint64_t paintField(PaintTool tool,const isolith::materials::Assignment& row) {
+    return tool==PaintTool::VegetationColor ? row.vegetationColor : row.field;
+}
+inline void selectPaintLayer(Workspace& w,PaintTool tool,const isolith::materials::Assignment& row) {
+    w.chooseLayer(row.id,paintField(tool,row),colorTool(tool) ? 0 : row.channel,row.locked);
+}
+
 // The color row's channel belongs to its optional mask, never its RGB field.
 // Only bind a material brush to fields actually consumed by the stack.
 template<class Database>
 bool editablePaintLayer(PaintTool tool,const isolith::materials::Assignment& row,const Database& db,
                         const isolith::materials::Stack& stack=isolith::materials::current()) {
     using namespace core::fields;
-    if(!row.enabled || row.locked || row.weight<=0 || !row.field) return false;
-    const auto d=db.get(row.field);
+    const auto field=paintField(tool,row);
+    if(!row.enabled || row.locked || row.weight<=0 || !field) return false;
+    const auto d=db.get(field);
     if(!d.id || !d.visible || d.locked) return false;
+    if(distributionTool(tool)) {
+        if(row.asset || row.uri.empty()) return false;
+        if(tool==PaintTool::Density) return !paintColor(d.role) && row.channel<unsigned(channels(d.role));
+        if(!paintColor(d.role)) return false;
+        if(!row.field) return true;
+        const auto mask=db.get(row.field);
+        return mask.id && mask.visible && !paintColor(mask.role) && row.channel<unsigned(channels(mask.role));
+    }
     if(tool==PaintTool::Terrain) {
         if(!row.asset || paintColor(d.role) || d.role==Role::Vegetation ||
            row.channel>=unsigned(channels(d.role))) return false;
@@ -44,7 +63,7 @@ bool editablePaintLayer(PaintTool tool,const isolith::materials::Assignment& row
 inline const isolith::materials::Assignment* paintLayer(PaintTool tool,const PrimarySelection& choice,
                                                         const isolith::materials::Stack& stack) {
     if(tool==PaintTool::Mask || !choice.layer) return nullptr;
-    for(const auto& row:tool==PaintTool::Terrain ? stack.layers : stack.colors)
+    for(const auto& row:paintRows(tool,stack))
         if(row.id==choice.layer) return &row;
     return nullptr;
 }

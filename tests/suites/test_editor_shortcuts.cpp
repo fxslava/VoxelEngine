@@ -151,7 +151,7 @@ TEST_F(Shortcuts, PaintToolsOwnVisualizationOnlyWhileWriting) {
     mode=visual.apply(mode,view,true,PaintTool::Mask,d,2);
     EXPECT_EQ(view.selected,17);
     EXPECT_EQ(view.display,Display::Blue);
-    for(auto tool:{PaintTool::Terrain,PaintTool::Colorize}) {
+    for(auto tool:{PaintTool::Terrain,PaintTool::Colorize,PaintTool::Density,PaintTool::VegetationColor}) {
         mode=visual.apply(mode,view,true,tool,d,2);
         EXPECT_EQ(mode,Mode::Lit);
         EXPECT_EQ(view.visualization(),Visualization::Lit);
@@ -197,9 +197,22 @@ TEST_F(Shortcuts, PaintTargetsRespectAssignmentChannelsVisibilityAndRendererCapa
     EXPECT_TRUE(editable(PaintTool::Colorize,row));
     db.color.locked=true;
     EXPECT_FALSE(editable(PaintTool::Colorize,row));
+    pm::Assignment plant{12,"Plant",0,1,0,1,true,false,"dist://test"};
+    plant.vegetationColor=2;
+    db.mask.visible=true;
+    EXPECT_TRUE(editable(PaintTool::Density,plant));
+    EXPECT_FALSE(editable(PaintTool::VegetationColor,plant));
+    db.color.locked=false;
+    EXPECT_TRUE(editable(PaintTool::VegetationColor,plant));
+    plant.channel=1;
+    EXPECT_FALSE(editable(PaintTool::Density,plant));
+    EXPECT_FALSE(editable(PaintTool::VegetationColor,plant));
+    plant.field=0;
+    EXPECT_TRUE(editable(PaintTool::VegetationColor,plant));
+    EXPECT_FALSE(editable(PaintTool::Density,plant));
 }
 TEST_F(Shortcuts, PrimarySelectionLinksWithoutReassigningSharedMasks) {
-    struct Row { uint64_t id,field,mask; unsigned channel; bool locked=false; };
+    struct Row { uint64_t id,field,mask; unsigned channel; bool locked=false; uint64_t vegetationColor=0; };
     struct Stack { std::vector<Row> layers,distributions,colors; };
     Stack stack{{{10,7,0,2}},{{11,8,0,0}},{{12,9,13,1}}};
     Workspace w;
@@ -207,6 +220,12 @@ TEST_F(Shortcuts, PrimarySelectionLinksWithoutReassigningSharedMasks) {
     w.selection.linkField(stack);
     EXPECT_EQ(w.selection.layer,10);
     EXPECT_EQ(w.selection.channel,2);
+    stack.distributions.front().vegetationColor=92;
+    w.chooseField(92);
+    w.selection.linkField(stack);
+    EXPECT_EQ(w.selection.layer,11);
+    EXPECT_EQ(w.selection.channel,0);
+    w.chooseField(7);
     stack.distributions.push_back({14,7,0,3});
     w.selection.linkField(stack);
     EXPECT_TRUE(w.selection.ambiguous());

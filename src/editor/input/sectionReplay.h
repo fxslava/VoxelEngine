@@ -19,7 +19,7 @@ public:
     void enqueueBrush(ImGuiIO&);
     void input(uint64_t,EditorRenderer&,ViewportPanel&);
     void sample(uint64_t,const ViewportPanel&,const EditorCamera&);
-    enum Widget { Toggle, Paint, LayerBrush, ColorBrush, CreateColor, UndoColor, RedoColor,
+    enum Widget { Toggle, Paint, LayerBrush, ColorBrush, DensityBrush, VegetationColorBrush, CreateColor, UndoColor, RedoColor,
                   FirstMask, PaintTarget, SecondMask, Sphere, Recenter, Box, InvertBox, Sculpt, Selection, Move, Rotate, Scale, Brushes, Placer, PlaceRotate, Count };
     void widget(Widget);
 private:

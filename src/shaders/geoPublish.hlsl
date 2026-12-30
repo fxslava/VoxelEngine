@@ -26,7 +26,12 @@ void InitStamp(uint i:SV_DispatchThreadID) {
 
 [numthreads(1,1,1)]
 void BakeArgs() {
-    DispatchBuffer.Store3(0,uint3(State.Load(0),1,1));
+    uint cameraJobs=State.Load(68);
+    uint edits=State.Load(0)-cameraJobs;
+    DispatchBuffer.Store3(0,uint3(cameraJobs,1,1));
+    DispatchBuffer.Store3(GP_EDIT_DISPATCH,uint3(edits,1,1));
+    State.Store(GP_PUBLISHED,edits);
+    State.Store(GP_UNFINISHED,State.Load(GP_DIRECT_WAIT)+State.Load(GP_SUPPORT_WAIT)+State.Load(GP_HIDDEN_WAIT));
     State.Store4(128,0);
 }
 

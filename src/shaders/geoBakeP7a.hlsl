@@ -17,10 +17,15 @@ uint geoPack(float4 v) {
 }
 [numthreads(64,1,1)]
 void Bake(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
-    uint start=group.x*112;
-    int4 k=asint(RawBuffers[vbIdx].Load4(start));
-    uint2 meta=RawBuffers[vbIdx].Load2(start+16);
-    float4 grid=asfloat(RawBuffers[vbIdx].Load4(start+80));
+    // Camera and edit batches share one job buffer. The second indirect
+    // dispatch begins after the actual admissions, not the camera grant.
+    uint jobs=vbIdx&0x7fffffffu;
+    uint first=0;
+    [branch] if(vbIdx&0x80000000u) first=RawBuffers[jobs].Load(108);
+    uint start=(group.x+first)*112;
+    int4 k=asint(RawBuffers[jobs].Load4(start));
+    uint2 meta=RawBuffers[jobs].Load2(start+16);
+    float4 grid=asfloat(RawBuffers[jobs].Load4(start+80));
     float pitch=grid.w*float(1u<<(k.w+4))/16.;
     int3 coord=k.xyz*4+int3(lane&3,(lane>>2)&3,lane>>4);
     float3 p=grid.xyz+float3(coord)*pitch;

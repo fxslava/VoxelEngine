@@ -32,6 +32,12 @@ class GrassPools {
             for(uint32_t s=0;s<capacity;++s) {
                 auto& owner=owners[s];
                 if(!owner.identity) continue;
+                // Keep the allocation, never the vertices or visibility votes.
+                // Same-key replacements regenerate all mapped LODs this tick.
+                if(owner.chunk<chunks.size()) {
+                    const auto& c=chunks[owner.chunk];
+                    if((c.dirty&15)==15 && c.pad0==owner.identity) owner.identity=c.identity;
+                }
                 // The toroidal instance cache can reuse a physical index
                 // while old GPU feedback for a different coordinate is in flight.
                 if(owner.chunk>=chunks.size() || chunks[owner.chunk].identity!=owner.identity) {

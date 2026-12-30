@@ -24,6 +24,53 @@ size_t find(const Chunks& rows,Key k) {
     for(size_t i=0;i<rows.size();++i) if(rows[i].identity && key(rows[i])==k) return i;
     return rows.size();
 }
+void localized() {
+    GrassVolume volume;
+    GrassPools pools;
+    Source source;
+    std::vector<uint32_t> votes(64);
+    auto run=[&](unsigned grants=16) {
+        return volume.plan(16,{-6,-6,-6},.25f,60,16,source,votes.data(),grants);
+    };
+    auto before=run();
+    auto low=find(before,{0,0,0}), high=find(before,{1,1,1});
+    CHECK(low<16 && high<16);
+    votes[4*low]=before[low].identity;
+    votes[4*low+1]=8;
+    pools.plan(before,votes.data(),1);
+    auto old=before[low].slot[0];
+    CHECK(old!=~0u);
+    ++source.pages[0].revision;
+    volume.revise(source,{-6,-6,-6},{-6,-6,-6});
+    votes[4*low+1]=0x80000000u;
+    auto changed=run();
+    pools.plan(changed,votes.data(),2);
+    CHECK(volume.stats().generated==1 && volume.stats().empty==0);
+    CHECK(changed[low].identity!=before[low].identity && changed[low].slot[0]==old);
+    CHECK(changed[low].dirty&2);
+    for(size_t i=0;i<16;++i) if(i!=low)
+        CHECK(before[i].identity==changed[i].identity && !changed[i].dirty);
+    // Brush center lies in the far X cube. Both neighbors are affected.
+    ++source.pages[0].revision;
+    volume.revise(source,{-4,-6,-6},{-2,-6,-6});
+    changed=run(1);
+    CHECK(find(changed,{1,0,0})<16 && find(changed,{0,0,0})==16);
+    CHECK(volume.stats().generated==1 && volume.stats().deferred==1);
+    changed=run(1);
+    CHECK(volume.stats().generated==1 && !volume.stats().deferred);
+    votes[4*high]=changed[high].identity;
+    votes[4*high+1]=0x80000000u;
+    run();
+    CHECK(volume.stats().empty==1);
+    ++source.pages[0].revision;
+    ++source.pages[1].revision;
+    volume.revise(source,{-6,0,-6},{-6,0,-6});
+    run();
+    CHECK(volume.stats().empty==1 && volume.stats().generated==2);
+    ++source.pages[0].revision;
+    run();
+    CHECK(!volume.stats().empty && volume.stats().generated==8);
+}
 void residency() {
     GrassZones zones;
     zones.configure(16);
@@ -181,6 +228,7 @@ void timings() {
 }
 }
 int main() {
+    localized();
     residency();
     pressure();
     vacancy();

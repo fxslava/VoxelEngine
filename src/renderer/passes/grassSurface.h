@@ -3,6 +3,7 @@
 #include "core/graphicsOptions.h"
 #include "compute/svo/csgCompiler.h"
 #include "dxcompute/density.h"
+#include "compute/svo/terrainStore.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -38,7 +39,7 @@ class SurfaceDensity {
     std::vector<unsigned> freeSlots;
     std::vector<Candidate> wanted;
     std::vector<dxcompute::Page> jobs;
-    uint64_t generation=0;
+    uint64_t generation=0,legacyGeneration=0;
     unsigned publication=0;
     DirectX::XMFLOAT3 lastEye{};
     float lastRange=-1;
@@ -117,8 +118,18 @@ class SurfaceDensity {
             auto k=candidate.key;
             auto it=live.find(k);
             if(it==live.end()) continue;
-            const auto& entry=it->second;
-            if(edited && source.revision(request(k))!=entry.input) continue;
+            auto entry=it->second;
+            if(edited) {
+                const auto input=source.revision(request(k));
+                if(input!=entry.input) {
+                    // The owner stamp also changes for untouched neighbors.
+                    // Advance their dependency only while this snapshot is current.
+                    if(touches(k)) continue;
+                    const auto owner=provider.lock();
+                    if(!owner || owner->contentGeneration()!=generation) continue;
+                    entry.input=input;
+                }
+            }
             if(!dirty.isEmpty()) {
                 const auto query=csgCoarseQueryBounds(source.config(),k[0],k[1],k[2],0);
                 if(boundsOverlap(query,dirty) && (regions.empty() ||
@@ -145,8 +156,22 @@ public:
     // tested, removed, submitted and deferred count this tick only.
     unsigned tested=0,candidates=0,removed=0,submitted=0,deferred=0;
     bool rangeLimited=false;
+    std::optional<compute::svo::TerrainBounds> localChange;
+    bool touches(const Key& k) const {
+        if(!localChange) return true;
+        // The private page stores samples [0,32] including its positive halo.
+        // Pad one lattice site for roundoff at a shared endpoint.
+        const double origin[]={worldMin.x,worldMin.y,worldMin.z};
+        for(int i=0;i<3;++i) {
+            const double lower=origin[i]+double(k[i])*pagePitch;
+            if(lower-pagePitch/32.>localChange->high[i] ||
+               lower+pagePitch+pagePitch/32.<localChange->low[i]) return false;
+        }
+        return true;
+    }
 
     void prepare(const RenderContext& ctx,DirectX::XMFLOAT3 eye,float range) {
+        localChange.reset();
         jobs.clear();
         tested=removed=submitted=deferred=0;
         auto* device=ctx.device->getNativeDevice();
@@ -181,7 +206,12 @@ public:
         worldMin=grid.worldMin;
         // Native density, CSG bounds and marching cubes all use uniform X pitch.
         pagePitch=32*grid.getVoxelSizeX();
-        const auto current=edits ? edits->contentGeneration() : 0;
+        const uint64_t legacy=edits ? edits->generation() : 0;
+        const uint64_t view=edits ? edits->terrain().viewGeneration() : 0;
+        const auto current=legacy+view;
+        if(edits && !reset && legacy==legacyGeneration && current==generation+1 && dirty.isEmpty())
+            localChange=edits->terrain().voxelChange(view);
+        legacyGeneration=legacy;
         reset|=current<generation;
         const bool edited=current!=generation;
         generation=current;
@@ -190,6 +220,25 @@ public:
            dx*dx+dy*dy+dz*dz>=.0625f*pagePitch*pagePitch) {
             discover(eye,range);
             reconcile(reset,edited,dirty,regions);
+            if(localChange) {
+                // Grant the closest edited pages first within the existing
+                // stage budget. Keep all other requests in camera order.
+                const double origin[]={worldMin.x,worldMin.y,worldMin.z};
+                const auto score=[&](const Candidate& c) {
+                    if(!touches(c.key)) return std::pair{1,double(c.distance2)};
+                    double d=0;
+                    for(int a=0;a<3;++a) {
+                        double v=origin[a]+(c.key[a]+.5)*pagePitch-
+                            .5*(localChange->low[a]+localChange->high[a]);
+                        d+=v*v;
+                    }
+                    return std::pair{0,d};
+                };
+                std::sort(wanted.begin(),wanted.end(),[&](const Candidate& a,const Candidate& b){
+                    auto x=score(a),y=score(b);
+                    return x==y ? a.key<b.key : x<y;
+                });
+            }
         } else if(live.size()==wanted.size() && pages.size()==live.size()) {
             return; // The published list and every slot are still current.
         }
@@ -217,6 +266,7 @@ public:
         // both new and retained owners if the scene advanced during planning.
         // Leave the generation watermark behind so discovery also runs next tick.
         if(edits && edits->contentGeneration()!=generation) {
+            localChange.reset();
             auto stale=[&](const SurfacePage& p) {
                 const Key k{p.x,p.y,p.z};
                 auto it=live.find(k);

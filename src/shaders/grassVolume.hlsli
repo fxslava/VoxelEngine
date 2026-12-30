@@ -114,6 +114,7 @@ void placeVolume(Chunk chunk,uint index,uint lane) {
         }
     }
 #ifdef GRASS_TRACE_WRITES
+    if(plant.weight>0 && rotateGrass(plant.quat,float3(0,1,0)).y<0) InterlockedAdd(stats[39],1);
     // Unordered reduction over the same world box before admission, independent
     // of view, LOD, slot and draw order. No additional readback or fence.
     if(plant.weight>=0 && all(abs(plant.pos-float3(-105,30,20))<6.)) {

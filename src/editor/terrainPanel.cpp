@@ -258,7 +258,7 @@ namespace {
                 const VoxelChunkKey focus{0,cell(center.x,path.grid.originX),cell(center.y,path.grid.originY),
                                           cell(center.z,path.grid.originZ)};
                 uint64_t revision=0;
-                if(p.cancel || !tx->preview(&revision,&p.changed,&focus,id)) {
+                if(p.cancel || !tx->preview(&revision,&p.changed,&focus,id,voxel)) {
                     p.message="Terrain preview failed. Stroke rolled back.";
                     return false;
                 }
@@ -292,7 +292,7 @@ namespace {
                 return false;
             }
             const auto start=nowUs();
-            if(!tx->commit()) { p.message="Terrain commit failed"; return false; }
+            if(!tx->commit(0,voxel && p.hasBounds ? &p.changed : nullptr)) { p.message="Terrain commit failed"; return false; }
             p.finePages=fine;
             p.ancestors=ancestors;
             p.fraction=1;

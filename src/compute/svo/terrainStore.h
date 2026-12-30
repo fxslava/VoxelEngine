@@ -65,6 +65,9 @@ public:
     uint64_t viewGeneration() const; // includes previews and withdrawals, never a save token
     bool previewFocus(VoxelChunkKey&) const; // advisory ordering of dirty work only
     SpatialInterest previewInterest() const;
+    // Exact L0 changed samples for one voxel publication only. A missed
+    // revision, history operation or other mutation must use page stamps.
+    std::optional<TerrainBounds> voxelChange(uint64_t view) const;
     // Handles are scene scoped and never recycled on reopen. Zero means
     // invalid input. Updating a handle cannot transfer it to another owner.
     VistaHandle registerVista(const VistaRequest&);
@@ -108,11 +111,11 @@ public:
         VoxelRead lookup(uint64_t layer, TerrainKind, VoxelChunkKey, TerrainPage& out) const; // read own writes
         // Publish the current uncommitted tail. Destruction withdraws every preview.
         bool preview(uint64_t* outRevision=nullptr, const TerrainBounds* samples=nullptr,
-                     const VoxelChunkKey* focus=nullptr, uint64_t owner=0);
+                     const VoxelChunkKey* focus=nullptr, uint64_t owner=0, bool voxel=false);
         // Find an unused order above all authored layers, without reading any payload.
         bool nextLayerOrder(uint64_t newLayer, int32_t& order) const;
         // A nonzero session owner couples a bake to its scene undo command.
-        bool commit(uint64_t historyOwner=0);
+        bool commit(uint64_t historyOwner=0,const TerrainBounds* voxelSamples=nullptr);
     private:
         friend class TerrainStore;
         friend struct BrushCarry;

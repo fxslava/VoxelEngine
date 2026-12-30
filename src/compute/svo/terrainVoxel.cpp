@@ -569,7 +569,7 @@ bool sculptVoxel(TerrainStore& store,const TerrainStroke& stroke,const TerrainSa
     stage.finish();
     auto fail=[&](const char* msg) { progress.message=progress.cancel.load()?"Cancelled":msg; return false; };
     if(!progress.finePages) return fail("No voxel samples changed");
-    if(progress.cancel.load() || !tx->commit()) return fail("Cannot commit voxel stroke");
+    if(progress.cancel.load() || !tx->commit(0,progress.hasBounds ? &progress.changed : nullptr)) return fail("Cannot commit voxel stroke");
     progress.fraction=1;
     progress.message="Published";
     return true;

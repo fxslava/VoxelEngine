@@ -40,7 +40,8 @@ class GrassVolume {
     std::vector<Entry> cache_;
     std::vector<Request> requests_;
     std::vector<U> free_, index_;
-    Point origin_{}, center_{};
+    Point origin_{}, center_{}, brush_{};
+    bool recovering_=false;
     int n_=0;
     float pitch_=0, range_=0;
     U serial_=0;
@@ -139,7 +140,7 @@ class GrassVolume {
             const U i=index_[bucket(r.key)];
             if(i==missing) continue;
             auto& c=cache_[i];
-            if(c.revision!=r.revision || (c.dirty&1)) continue;
+            if(c.revision!=r.revision || ((c.dirty&1) && !recovering_)) continue;
             r.slot=i;
             c.retained=true;
         }
@@ -167,6 +168,7 @@ public:
         requests_.clear();
         free_.clear();
         n_=0;
+        recovering_=false;
         stats_={};
         changed_=true;
         // Do not reset serial_ while previous frame feedback can still arrive.
@@ -213,9 +215,32 @@ public:
         }
     }
 
+    // A consecutive, exactly bounded L0 edit cannot affect any other
+    // cube. Keep the unaffected roots and empty masks on republished pages.
+    // invalidate() already includes two samples for interpolation and normals.
+    template<class Surface>
+    void revise(const Surface& source,Point lo,Point hi) {
+        if(!active()) return;
+        invalidate(lo,hi,15);
+        recovering_=true;
+        changed_=true;
+        for(int a=0;a<3;++a) brush_[a]=(.5f*(lo[a]+hi[a])-origin_[a])*n_/pitch_;
+        for(const auto& src:source.pages) {
+            const Key k={src.x,src.y,src.z};
+            auto it=pages_.find(k);
+            if(it==pages_.end() || it->second.revision==src.revision) continue;
+            it->second.revision=src.revision;
+            changed_=true;
+        }
+        for(auto& c:cache_) if(c.identity) {
+            const auto [x,y,z]=c.key;
+            c.revision=pages_.at({x/n_,y/n_,z/n_}).revision;
+        }
+    }
+
     template<class Surface>
     std::vector<Chunk> plan(U count,Point eye,float spacing,float range,U budget,
-                            const Surface& source,const U* votes) {
+                            const Surface& source,const U* votes,U brushBudget=~0u) {
         std::vector<Chunk> chunks(count,Chunk{0,0,0,0,{missing,missing,missing},0});
         const Point origin={source.worldMin.x,source.worldMin.y,source.worldMin.z};
         const int n=int(subdivisions(source.pagePitch,spacing));
@@ -276,13 +301,35 @@ public:
             center_=center;
             range_=range;
             rank();
+            // Preserve the exact camera working set. Change only grant order.
+            if(recovering_) {
+                auto distance=[&](const Request& r) {
+                    float d=0;
+                    for(int a=0;a<3;++a) {
+                        const float delta=r.key[a]+.5f-brush_[a];
+                        d+=delta*delta;
+                    }
+                    return d;
+                };
+                std::sort(requests_.begin(),requests_.end(),[&](const Request& a,const Request& b) {
+                    const float x=distance(a),y=distance(b);
+                    return x!=y ? x<y : a<b;
+                });
+            }
         }
+        if(recovering_) budget=std::min(budget,brushBudget);
         stats_.pressure=U(clipped_);
         for(auto& r:requests_) {
-            if(r.slot==missing) {
+            U previous=0;
+            if(r.slot==missing || (cache_[r.slot].dirty&1)) {
+                // Never expose old geometry when a grant was deferred.
                 if(stats_.generated>=budget) { ++stats_.deferred; continue; }
-                r.slot=free_.back();
-                free_.pop_back();
+                if(r.slot==missing) {
+                    r.slot=free_.back();
+                    free_.pop_back();
+                } else {
+                    previous=cache_[r.slot].identity;
+                }
                 if(++serial_==0) ++serial_;
                 cache_[r.slot]={r.key,r.revision,serial_,15};
                 ++stats_.generated;
@@ -294,10 +341,12 @@ public:
             chunk.z=r.key[2];
             chunk.pageSlot=r.pageSlot;
             chunk.identity=c.identity;
+            chunk.pad0=previous; // CPU only, same world cube and physical index
             chunk.dirty=c.dirty;
             c.dirty=0;
             ++stats_.resident;
         }
+        if(!stats_.deferred) recovering_=false;
         return chunks;
     }
 };

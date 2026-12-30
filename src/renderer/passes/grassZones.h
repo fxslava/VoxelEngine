@@ -50,6 +50,13 @@ public:
         std::fill(cache_.begin(),cache_.end(),Resident{});
         edge_=0;
     }
+    template<class Surface>
+    void reviseVolume(const Surface& surface) {
+        if(!surface.localChange) return;
+        const auto& b=*surface.localChange;
+        volume_.revise(surface,{float(b.low[0]),float(b.low[1]),float(b.low[2])},
+                               {float(b.high[0]),float(b.high[1]),float(b.high[2])});
+    }
     bool isVolume() const noexcept { return volume_.active(); }
     const VolumeStats& volumeStats() const noexcept { return volume_.stats(); }
     static uint32_t subdivisions(float pagePitch,float spacing) noexcept {
@@ -57,9 +64,9 @@ public:
     }
     template<class Surface>
     std::vector<Chunk> planVolume(float x,float y,float z,float spacing,float range,
-                                  uint32_t budget,const Surface& surface,const uint32_t* feedback=nullptr) {
+                                  uint32_t budget,const Surface& surface,const uint32_t* feedback=nullptr, uint32_t brushBudget=~0u) {
         if(edge_!=0) reset();
-        return volume_.plan(uint32_t(count_),{x,y,z},spacing,range,budget,surface,feedback);
+        return volume_.plan(uint32_t(count_),{x,y,z},spacing,range,budget,surface,feedback,brushBudget);
     }
     // width >= height. Include the unsnapped part of the camera's chunk.
     float scanRadius(float spacing) const noexcept {

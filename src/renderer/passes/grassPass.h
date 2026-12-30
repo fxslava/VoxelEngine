@@ -159,6 +159,7 @@ class GrassPass {
     bool profileLayers=core::graphicsOption("ISOLITH_GRASS_PROFILE",0,0,1)!=0;
     bool fusedHiZ=core::graphicsOption("ISOLITH_GRASS_FUSED_HIZ",1,0,1)!=0;
     grass::SurfaceDensity surface;
+    const U brushBudget=core::graphicsOption("ISOLITH_GRASS_BRUSH_CUBES",32,1,4096);
     const U cubeBudget=core::graphicsOption("ISOLITH_GRASS_CUBES_PER_FRAME",256,1,4096);
     grass::GrassZones zones;
     grass::GrassPools pools;
@@ -431,7 +432,7 @@ class GrassPass {
             trace<<",draw0,draw1,draw2";
             for(U i=0;i<3;++i) trace<<",resident"<<i<<",evicted"<<i<<",denied"<<i;
             trace<<",capacity0,capacity1,capacity2,indexed,instanceBytes,offscreenColor,offscreenFallback,blending,refineMiss";
-            trace<<",mesh0,mesh1,mesh2,billboards,meshBytes,meshLayers,densityPages,colorPages,admissionChunks,fieldUpdateUs,discoverUs,surfacePages,composed,tested,retired,cubeEvictions,empty,pressure,meshTriangles,anchorCount,anchorXor,anchorSum,deferred";
+            trace<<",mesh0,mesh1,mesh2,billboards,meshBytes,meshLayers,densityPages,colorPages,admissionChunks,fieldUpdateUs,discoverUs,surfacePages,composed,tested,retired,cubeEvictions,empty,pressure,meshTriangles,anchorCount,anchorXor,anchorSum,deferred,downwardBlades";
             trace<<'\n';
         }
     }
@@ -463,7 +464,8 @@ class GrassPass {
             colors.volumeMin=surface.worldMin;
             colors.subdivisions=zones.subdivisions(surface.pagePitch,p.spacing);
             vgtrace::Scope rank("Grass rank and tag");
-            chunks=zones.planVolume(p.eye.x,p.eye.y,p.eye.z,p.spacing,p.rangeM,cubeBudget,surface,v);
+            zones.reviseVolume(surface);
+            chunks=zones.planVolume(p.eye.x,p.eye.y,p.eye.z,p.spacing,p.rangeM,cubeBudget,surface,v,brushBudget);
             fields.tag(chunks,surface.pagePitch/colors.subdivisions,&colors.volumeMin.x);
             discoverUs=std::chrono::duration<double,std::micro>(Clock::now()-begin).count();
         } else {
@@ -499,7 +501,7 @@ class GrassPass {
                 }
                 trace<<','<<triangles;
                 for(U i=36;i<39;++i) trace<<','<<v[votes/4+i];
-                trace<<','<<f.deferred;
+                trace<<','<<f.deferred<<','<<v[votes/4+39];
                 trace<<'\n';
             }
             f.readback->Unmap(0,nullptr);

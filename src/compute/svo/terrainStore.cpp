@@ -362,7 +362,10 @@ struct TerrainStore::Impl {
     }
     std::map<VistaHandle,SpatialInterest> interests;
     PendingVista editing, committed;
+    uint64_t voxelView=0;
+    TerrainBounds voxelSamples{};
     void clearVista() {
+        voxelView=0;
         interests.clear();
         editing.count=committed.count=0;
     }
@@ -432,7 +435,7 @@ struct TerrainStore::Impl {
         if(ec || !f || !seek(f.get(),privateBytes())) f.reset();
         return f;
     }
-    bool finish(FILE* f, Code op, uint64_t pos, uint64_t digest, std::shared_ptr<Index> next, Delta&& delta) {
+    bool finish(FILE* f, Code op, uint64_t pos, uint64_t digest, std::shared_ptr<Index> next, Delta&& delta,const TerrainBounds* samples=nullptr) {
         if (!fitsJournal(pos,sizeof(Header))) return false;
         Header marker=header(op,seq+1,grid,{},digest);
         if(!seek(f,pos-baseBytes) || std::fwrite(&marker,sizeof(marker),1,f)!=1 || !syncFile(f)) return false;
@@ -446,6 +449,10 @@ struct TerrainStore::Impl {
         editing.count=0;
         ++seq;
         ++view;
+        if(samples) {
+            voxelSamples=*samples;
+            voxelView=view;
+        }
         end=pos+sizeof(marker);
         counts.previewBytes=0;
         counts.metadataBytes=sizeof(Index)+live->columns*(sizeof(Entries)+64)+live->pages*sizeof(Location)+
@@ -598,6 +605,11 @@ bool TerrainStore::previewFocus(VoxelChunkKey& out) const {
     if(!m->focusView || m->view!=m->focusView) return false;
     out=m->focus;
     return true;
+}
+std::optional<TerrainBounds> TerrainStore::voxelChange(uint64_t view) const {
+    std::lock_guard lock(m->mutex);
+    if(!view || view!=m->view || m->voxelView!=view) return {};
+    return m->voxelSamples;
 }
 SpatialInterest TerrainStore::previewInterest() const {
     std::lock_guard lock(m->mutex);
@@ -1171,7 +1183,7 @@ VoxelRead TerrainStore::Transaction::lookup(uint64_t layer,TerrainKind k,VoxelCh
     return VoxelRead::Ready;
 }
 bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBounds* samples,
-                                        const VoxelChunkKey* focus,uint64_t owner) {
+                                        const VoxelChunkKey* focus,uint64_t owner,bool voxel) {
     if(!s || s->failed || (s->delta.empty() && !(s->interactive && samples))) return false;
     auto& p=*s;
     auto& o=p.owner;
@@ -1234,6 +1246,10 @@ bool TerrainStore::Transaction::preview(uint64_t* outRevision,const TerrainBound
         o.counts.previewBytes=p.previewBytes;
         o.counts.peakPreviewBytes=(std::max)(o.counts.peakPreviewBytes,p.previewBytes);
         o.view=revision;
+        if(voxel && samples && p.interactive) {
+            o.voxelSamples=*samples;
+            o.voxelView=revision;
+        }
         if(focus) {
             o.focus=*focus;
             o.focusView=revision;
@@ -1256,7 +1272,7 @@ bool TerrainStore::Transaction::nextLayerOrder(uint64_t newLayer,int32_t& order)
     }
     return true;
 }
-bool TerrainStore::Transaction::commit(uint64_t historyOwner) {
+bool TerrainStore::Transaction::commit(uint64_t historyOwner,const TerrainBounds* voxelSamples) {
     vgtrace::Scope commitSpan("Journal commit");
     auto state=std::move(s);
     if(!state || state->failed || state->delta.empty()) return false;
@@ -1283,7 +1299,7 @@ bool TerrainStore::Transaction::commit(uint64_t historyOwner) {
         }
     }
     p.delta.owner=historyOwner;
-    if(!p.owner.finish(p.file.get(),Commit,p.pos,p.digest,std::move(p.next),std::move(p.delta))) return false;
+    if(!p.owner.finish(p.file.get(),Commit,p.pos,p.digest,std::move(p.next),std::move(p.delta),voxelSamples)) return false;
     p.rollback.reset();
     return true;
 }

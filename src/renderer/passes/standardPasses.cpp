@@ -23,6 +23,7 @@ core::fields::Residency core::fields::residency(Id id) {
 #include "core/atmosphere.h"
 #include "renderer/cinematicEffects.h"
 #include "renderer/exposureMeter.h"
+#include "renderer/solarMeter.h"
 
 static core::DebugVariable g_viewMode("r_viewMode",
     core::EnumData{ 4, { "Albedo", "Normals", "Emissive / AO", "Depth (WIP)", "Final Lighting", "Velocity" } },
@@ -146,6 +147,8 @@ namespace renderer {
         effects->initialize(globalRS,pManager);
         meter=std::make_shared<ExposureMeter>();
         meter->initialize(globalRS,pManager);
+        solar=std::make_shared<SolarMeter>();
+        solar->initialize(globalRS,pManager);
         registry=device->getRegistry();
         for(UINT i=0;i<device->getSettings().frameCount;++i)
             pointLightsByFrame.push_back(registry->allocate());
@@ -352,6 +355,7 @@ namespace renderer {
             }
         );
         // Sample before grid, brush, guides and the editor overlay enter the graph.
+        if(auto disk=projectSolarDisk(ctx,cinematic(ctx))) solar->schedule(graph,ctx,disk,foliage);
         if(meterActive(ctx)) meter->schedule(graph,ctx);
         if(bloomActive(ctx)) effects->bloom(graph,ctx,"SceneColor");
     }
@@ -572,7 +576,8 @@ namespace renderer {
     }
 
     void OutputPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
-        struct TonemapData { rgResourceHandle srcHDR, dstLDR, bloom, eye; };
+        const auto disk=projectSolarDisk(ctx,cinematic(ctx));
+        struct TonemapData { rgResourceHandle srcHDR, dstLDR, bloom, eye, solar; };
 
         graph.addPass<TonemapData>("Tonemap_Pass",
             [&](rgBuilder& builder, TonemapData& data) {
@@ -585,6 +590,10 @@ namespace renderer {
                 data.dstLDR = builder.importResource("BackBuffer", ctx.currentBackBuffer,
                                                      ctx.currentBackBuffer->getState());
 
+                if(disk) {
+                    data.solar=builder.getTexture(solarHistory(ctx.absoluteFrameCount));
+                    builder.read(data.solar);
+                }
                 if(bloomActive(ctx)) {
                     data.bloom=builder.getTexture("CineBloom");
                     builder.read(data.bloom);
@@ -596,7 +605,7 @@ namespace renderer {
                 builder.read(data.srcHDR);
                 builder.writeRenderTarget(data.dstLDR);
             },
-            [this, ctx](const TonemapData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
+            [this, ctx, disk](const TonemapData& data, rgExecutionContext& rgCtx, d3d12CommandList& cmdList) {
                 cmdList.getGraphicsCommandList()->SetGraphicsRootSignature(globalRootSignature);
                 cmdList.bindGraphicsBindlessHeaps(ctx.device->getRegistry()->getHeap());
 
@@ -618,6 +627,13 @@ namespace renderer {
                 output.cine[1]={meterActive(ctx)?float(rgCtx.getSrvIndex(data.eye)):-1.f,
                                 float(c.autoExposure),0,0};
                 output.cine[2].x=wave6::settings.isolated()?0.f:float(gShadowReview.view);
+                if(disk) {
+                    output.cine[5]={disk.uv.x,disk.uv.y,float(ctx.displayWidth)/ctx.displayHeight,
+                                    float(rgCtx.getSrvIndex(data.solar))};
+                    output.cine[6]={c.flareIntensity*disk.feather,c.flareFalloff,c.flareGhosts,float(c.flareAperture)};
+                    output.cine[7]={c.flareDispersion,c.flareStreak,c.flareLength,
+                                    bloomActive(ctx)?1.f/(1.f+3.f*c.bloomStrength):1.f};
+                }
                 ctx.bindLightingData(cmdList,output);
                 float gain = wave6::settings.isolated() ? 1.f : std::exp2(gLightingSettings.exposure);
                 std::memcpy(&constants.chunkId,&gain,sizeof(gain));

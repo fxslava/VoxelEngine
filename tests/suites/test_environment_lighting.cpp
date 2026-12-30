@@ -54,6 +54,23 @@ TEST(EnvironmentLighting, LegacyDefaultsAndPartialCommandsAreBounded) {
     EXPECT_EQ(s.environment.moonDiameter,.1f);
 }
 
+TEST(EnvironmentLighting, LensFlareIsOptionalBoundedAndPersistent) {
+    auto s=core::readLighting({{"environment",{{"preset",2}}}});
+    EXPECT_FALSE(s.cine.flare);
+    s=core::readLighting({{"cine",{{"flare",true},{"flareIntensity",.52},{"flareAperture",2},
+        {"flareLength",0},{"flareFalloff",.6},{"flareDispersion",10},{"flareGhosts",.7},{"flareStreak",.4}}}},s);
+    EXPECT_TRUE(s.cine.flare);
+    EXPECT_EQ(s.cine.flareAperture,3);
+    EXPECT_FLOAT_EQ(s.cine.flareLength,.1f);
+    EXPECT_FLOAT_EQ(s.cine.flareIntensity,.52f);
+    EXPECT_FLOAT_EQ(s.cine.flareDispersion,1.f);
+    EXPECT_FLOAT_EQ(s.cine.flareFalloff,.6f);
+    EXPECT_FLOAT_EQ(s.cine.flareGhosts,.7f);
+    EXPECT_FLOAT_EQ(s.cine.flareStreak,.4f);
+    auto saved=core::writeLighting(s);
+    EXPECT_EQ(saved,core::writeLighting(core::readLighting(saved)));
+}
+
 TEST(EnvironmentLighting, LunarDiskAndIrradianceAreIndependent) {
     LightingSettings s;
     s.applyEnvironment(4);

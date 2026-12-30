@@ -55,6 +55,8 @@ private:
     void select(ViewportPanel&,core::fields::Id);
     void syncSelection(EditorScene&,ViewportPanel&);
     PaintVisualization visualization;
+    PrimarySelection remembered[3]{};
+    core::fields::Id lastPrimary=0;
     core::fields::Id targetLayer=0;
     PaintTool currentTool=PaintTool::Mask;
     core::fields::Value colorValue{1.f,.25f,.08f,1.f}, maskValue{1,1,1,1};

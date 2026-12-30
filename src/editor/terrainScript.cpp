@@ -307,6 +307,37 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         action["layer"]=layer;
         action["order"]=order;
     }
+    if (op=="distribution") {
+        // Match the layer, not its shared asset. Validate the entire new stack
+        // before publication so malformed scripts leave the live scene alone.
+        namespace pm=isolith::materials;
+        auto stack=pm::current();
+        const auto name=action.at("name").get<std::string>();
+        pm::Assignment* layer=nullptr;
+        for(auto& row:stack.distributions) if(row.name==name) {
+            if(layer) throw std::invalid_argument("Ambiguous distribution layer "+name);
+            layer=&row;
+        }
+        if(!layer) throw std::invalid_argument("Missing distribution layer "+name);
+        auto range=[&](const char* key,float& lo,float& hi) {
+            if(!action.contains(key)) return;
+            const auto& values=action.at(key);
+            if(!values.is_array() || values.size()!=2) throw std::invalid_argument("Invalid distribution range");
+            lo=values.at(0).get<float>();
+            hi=values.at(1).get<float>();
+        };
+        range("slope",layer->slopeMin,layer->slopeMax);
+        range("elevation",layer->elevationMin,layer->elevationMax);
+        range("scale",layer->scaleMin,layer->scaleMax);
+        range("yaw",layer->yawMin,layer->yawMax);
+        layer->surfaceAlignment=action.value("surfaceAlignment",layer->surfaceAlignment);
+        layer->weight=action.value("density",layer->weight);
+        stack.voxelPlacement=action.value("voxelPlacement",stack.voxelPlacement);
+        pm::publish(std::move(stack));
+        scene.markDirty();
+        LOG_INFO("[ModelScript] distribution {} frame={}",name,frame);
+        return ++index==commands->list.size();
+    }
     if (op=="contactSelect") {
         scene.clearSelection();
         const auto label=action.value("name",std::string{});

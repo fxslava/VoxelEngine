@@ -773,3 +773,74 @@ TEST(GeometryBudget, SharedLimitReservesFocusAndCameraProgress) {
     EXPECT_EQ(frame.batch().size(),1u);
     EXPECT_EQ(ledger.refreshes().size(),8u);
 }
+
+TEST_F(Dx12Residency, EditCoverageMixesVisibleFallbackAndFineRefreshes) {
+    using namespace compute::svo;
+    std::vector<NeededChunk> leaves;
+    std::unordered_set<PageKey> selected;
+    for(int x=0;x<8;++x) {
+        const auto key=makePageKey(x,0,0,0);
+        leaves.push_back({key,float(x),true});
+        selected.insert(key);
+    }
+    auto needed=leaves;
+    expandNeededAncestors(needed,SVO_MAX_LODS);
+    ledger.plan(frame,needed,64);
+    ledger.apply(frame.batch(),++tick);
+    for(const auto& op:frame.batch()) ledger.stage(op.addKey,1,true,true);
+    ledger.flip();
+    for(const auto& c:needed) ledger.dirtyIfChanged(c.key,2);
+    ledger.plan(frame,needed,0,3,UINT64_MAX,kInvalidPageKey,&selected,true,UINT_MAX,true);
+    ASSERT_EQ(ledger.refreshes().size(),3u);
+    EXPECT_EQ(ledger.refreshes()[0],parentKeyOf(left));
+    EXPECT_EQ(pageKeyLod(ledger.refreshes()[1]),0u);
+    EXPECT_EQ(pageKeyLod(ledger.refreshes()[2]),0u);
+    ledger.apply(frame.batch(),++tick);
+    for(auto k:ledger.refreshes()) ledger.stage(k,2,true,false);
+    ledger.flip();
+    EXPECT_FALSE(ledger.needsRefresh(left));
+    EXPECT_FALSE(ledger.needsRefresh(parentKeyOf(left)));
+    EXPECT_TRUE(ledger.needsRefresh(farPage));
+}
+
+TEST_F(Dx12Residency, OnlyFreshParentsMayTemporarilyReplaceDirtyDraws) {
+    step({left,right});
+    const auto parent=parentKeyOf(left);
+    ledger.dirtyIfChanged(left,2);
+    EXPECT_TRUE(ledger.readyForEditCover(left)); // old parent predates the edit
+    ledger.dirtyIfChanged(parent,2);
+    std::vector<NeededChunk> cover{{parent}};
+    expandNeededAncestors(cover,SVO_MAX_LODS);
+    ledger.plan(frame,cover,0,1,0);
+    ledger.apply(frame.batch(),++tick);
+    ledger.stage(parent,2,true,false);
+    ledger.flip();
+    EXPECT_FALSE(ledger.readyForEditCover(left));
+    EXPECT_TRUE(ledger.readyForEditCover(parent));
+    const auto ready=[&](PageKey k){return ledger.readyForEditCover(k);};
+    std::unordered_set<PageKey> visible;
+    unsigned held=0;
+    EXPECT_EQ(AdaptiveResidency::selectCover({{left},{right}},ready,ready,visible,held),0u);
+    EXPECT_EQ(visible,std::unordered_set<PageKey>{parent});
+    ledger.invalidate(world,{{4,4,4},{8,8,8}},false);
+    EXPECT_TRUE(ledger.regressesFrom(left,parent));
+    EXPECT_FALSE(ledger.readyForEditCover(parent) && !ledger.needsRefresh(parent));
+}
+
+TEST_F(Dx12Residency, ProceduralHandoffTracksTransformsWithoutTerrainRevision) {
+    step({left,right});
+    const auto parent=parentKeyOf(left);
+    ledger.invalidate(world,{{4,4,4},{8,8,8}},false);
+    std::vector<NeededChunk> wanted{{left},{right}};
+    expandNeededAncestors(wanted,SVO_MAX_LODS);
+    ledger.plan(frame,wanted,0,1);
+    ASSERT_EQ(ledger.refreshes(),std::vector<PageKey>{left});
+    ledger.apply(frame.batch(),++tick);
+    ledger.stage(left,0,true,false);
+    ledger.flip();
+    EXPECT_TRUE(ledger.regressesFrom(parent,left));
+    std::unordered_set<PageKey> selected{parent};
+    const std::unordered_set<PageKey> previous{left,right};
+    ledger.preserveCover(previous,selected);
+    EXPECT_EQ(selected,previous);
+}

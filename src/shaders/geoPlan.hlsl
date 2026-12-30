@@ -25,6 +25,7 @@ static const uint GP_POSE=96u<<20; // previous position, forward and most recent
 static const uint GP_COLD=48u*13u, GP_FREE=64u*13u;
 uint gpFrame() { return uint(cine[3].x); }
 uint gpPool() { return uint(cine[3].y); }
+bool gpEditCoverage() { return (uint(cine[4].w)&2u)!=0; }
 uint gpRoot() { return 7u+uint(geoFootprint.z); }
 uint gpBudget() { return min(uint(cine[3].z),GP_MAX_JOBS); }
 uint gpEditBudget() { return min(uint(cine[4].z),GP_MAX_JOBS-gpBudget()); }
@@ -193,7 +194,7 @@ void GPDirect(uint i:SV_DispatchThreadID) {
     // A changed screen grid invalidates outstanding screen demand only.
     // Keep occupied slots and pending edit revisions. GPExpand overwrites
     // this list with requests from the new viewport after the UAV barrier.
-    if(cine[4].w!=0.f) {
+    if(uint(cine[4].w)&1u) {
         GP_STATE.Store(src+12,GP_INVALID);
         GP_STATE.Store(prev+12,GP_INVALID);
     } else if(prior.w!=GP_INVALID) {
@@ -377,7 +378,11 @@ uint gpRefreshPriority(uint slot,uint lod) {
     uint tier=dirty.y==gpFrame()?0u:trajectory?1u:2u;
     uint wait=gpFrame()-dirty.x;
     uint shell=GP_STATE.Load(GP_RADIUS_BIN+4*slot);
-    return 64u*tier+shell-min(shell,wait/4u);
+    shell-=min(shell,wait/4u);
+    // Keep neighboring trilinear footprints together. Within each radial
+    // band serve coarser direct taps before their finer dependencies.
+    if(gpEditCoverage()) shell=(shell&60u)+(3u-min(3u,lod/2u));
+    return 64u*tier+shell;
 }
 
 [numthreads(256,1,1)]
@@ -458,6 +463,15 @@ void GPScan(uint lane:SV_GroupIndex) {
         uint support=GP_STATE.Load(GP_REFRESH_PREFIX+4*GP_HIDDEN_BIN)
                     -GP_STATE.Load(GP_REFRESH_PREFIX+4*GP_SUPPORT_BIN);
         uint reserve=renew>=2?max(1u,renew/3u):uint((gpFrame()&7u)==0);
+        if(gpEditCoverage() && renew>1) {
+            // Reserve extra work only while the coarser half of visible
+            // support is incomplete. Leave a third of BrushFirst for
+            // direct taps even during repeated invalidation of the roots.
+            uint coarseEnd=GP_SUPPORT_BIN+1u+gpRoot()/2u;
+            uint coarse=GP_STATE.Load(GP_REFRESH_PREFIX+4*coarseEnd)
+                       -GP_STATE.Load(GP_REFRESH_PREFIX+4*GP_SUPPORT_BIN);
+            reserve=max(reserve,min(coarse,(2u*renew)/3u));
+        }
         GP_STATE.Store(80,min(support,min(renew,reserve)));
         GP_STATE.Store(68,count);
         GP_STATE.Store(72,dirty);

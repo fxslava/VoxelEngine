@@ -97,7 +97,7 @@ void VirtualGeometryManager::initializeResources(rhi::graphicsDevice& dev) {
         if (!sectionTrace_) throw std::runtime_error("Cannot open section trace");
         sectionTrace_ << "tick,axis,plane,positive,vista_us,roots,rejected_roots,rejected_children,"
                          "feedback_ids,clipped_ids,invalid_ids,requested,parents,missing_requests,"
-                         "resident,visible,fallback,uncovered,fills_total,evictions_total,refreshes_total,vista_cull,box_sign,lo_x,lo_y,lo_z,hi_x,hi_y,hi_z\n";
+                         "resident,visible,fallback,uncovered,fills_total,evictions_total,refreshes_total,vista_cull,box_sign,lo_x,lo_y,lo_z,hi_x,hi_y,hi_z,dirty_draws,dirty_wanted,refresh_lods,coverage_grants\n";
     }
     packet.world = source_.config();
     if (!vista_.initialize(packet.world)) throw std::runtime_error("Invalid vista");
@@ -546,7 +546,8 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
             if (traceDecisions())
                 Residency::trace("vistaProtected",c.key,{c.demand.effective,0,c.demand.priority});
         }
-    if (pendingRevision_) residency_.retainForHandoff(visible_,needed,minimumLod_);
+    if (pendingRevision_ || (editCoverage_ && (published || stats_.dirty || residency_.newInvalidation())))
+        residency_.retainForHandoff(visible_,needed,minimumLod_);
     // A cut just beyond the world can briefly leave no draw demands.
     // Keep the normal 24-tick idle grace period for a reverse drag too.
     const bool retain = AdaptiveResidency::enabled() && (!needed.empty() || section_.axis >= 0 || section_.boxSign) &&
@@ -557,7 +558,7 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
     vgtrace::mark("Residency plan",needed.size());
     const auto dirtyLimit = focus == kInvalidPageKey ? grants_.refresh : grants_.sculpt;
     residency_.plan(plan_, needed, grants_.camera, dirtyLimit,
-                    AdaptiveResidency::retainSince(tick_,retain), focus, &visible_, device_->integratedProfile(), grants_.current);
+                    AdaptiveResidency::retainSince(tick_,retain), focus, &visible_, device_->integratedProfile(), grants_.current, editCoverage_);
     if (traceDecisions()) {
         traceVistaPlan(plan_);
         tracePage("vistaPending", {}, unsigned(protected_.size()), pendingRevision_);
@@ -620,7 +621,13 @@ uint64_t VirtualGeometryManager::tick(DirectX::XMFLOAT3 eye, const std::string& 
                       << evictions << ',' << refreshes << ',' << cullSectionBounds() << ',' << section_.boxSign;
         for (float v : view.box.bounds.lo) sectionTrace_ << ',' << v;
         for (float v : view.box.bounds.hi) sectionTrace_ << ',' << v;
-        sectionTrace_ << '\n';
+        unsigned dirtyDraws=0,dirtyWanted=0,refreshLods=0,coverageGrants=0;
+        for(auto k:visible_) dirtyDraws+=residency_.needsRefresh(k);
+        for(const auto& leaf:wanted_) dirtyWanted+=residency_.needsRefresh(leaf.key);
+        for(const auto& job:submitted_) if(job.refresh) refreshLods|=1u<<pageKeyLod(job.key);
+        for(size_t i=0;i<plan_.refreshGranted();++i) coverageGrants+=plan_.refreshes()[i].fallback;
+        sectionTrace_ << ',' << dirtyDraws << ',' << dirtyWanted << ',' << refreshLods << ','
+                      << coverageGrants << '\n';
     }
     vgtrace::mark("Geometry return",tick_);
     return tick_;
@@ -691,7 +698,9 @@ void VirtualGeometryManager::flipTables() {
     // table's results available to graphics, at the compute fence.
     front_ = 1-front_;
     residency_.flip();
-    const auto ready = [&](Key k){ return residency_.readyForHandoff(k); };
+    const auto ready = [&](Key k){
+        return editCoverage_?residency_.readyForEditCover(k):residency_.readyForHandoff(k);
+    };
     unsigned held=0;
     previous_.swap(visible_);
     const unsigned missing=AdaptiveResidency::selectCover(wanted_,ready,ready,visible_,held);
@@ -848,7 +857,7 @@ void VirtualGeometryManager::meshOperations(const Ops&) {
             a = parentKeyOf(a);
             auto it = residency_.pages().find(a);
             if (it == residency_.pages().end() || !it->second.ready ||
-                residency_.wouldRegress(a,residency_.pages().at(k).revision)) continue;
+                residency_.regressesFrom(a,k)) continue;
             masks[it->second.slot] |= Page::Cover;
             masks[slot] |= Page::Available << pageKeyLod(a);
         }

@@ -42,6 +42,7 @@ class MaterialPass {
     const U scheduler=core::graphicsOption("ISOLITH_GEO_SCHEDULER",0,0,2);
     const bool distanceTrace=core::graphicsOption("ISOLITH_GEO_DISTANCE",0,0,1)!=0;
     const bool strategies=gpuDriven;
+    const bool editCoverage=core::graphicsOption("ISOLITH_GEO_EDIT_COVERAGE",1,0,1)!=0;
     const bool demo=strategies && wave6::readout::label() && !distanceTrace;
     const U bandWords=distanceTrace?32u*6*(strategies?16:12):0;
     wave6::streaming::Controller controller;
@@ -1071,8 +1072,9 @@ public:
             DirectX::XMStoreFloat4(&light.cine[1],DirectX::XMVectorScale(viewInverse.r[0],1/DirectX::XMVectorGetX(ctx.projMatrix.r[0])));
             DirectX::XMStoreFloat4(&light.cine[2],DirectX::XMVectorScale(viewInverse.r[1],1/DirectX::XMVectorGetY(ctx.projMatrix.r[1])));
             if(gpuDriven) {
+                const U planFlags=(resized?1u:0u)|(editCoverage?2u:0u);
                 light.cine[4]={float(U(target.row.decision.policy)),target.row.decision.bias,
-                               wave6::settings.decode?float(target.row.editGrant):0.f,resized?1.f:0.f};
+                               wave6::settings.decode?float(target.row.editGrant):0.f,float(planFlags)};
                 light.cine[3]={float(target.row.frame),float(atlas.decoded.capacity()),
                                wave6::settings.decode?float(target.row.cameraGrant):0.f,0.f};
                 memcpy(&light.cine[3].w,&wave6::settings.seed,sizeof(U));

@@ -4,7 +4,6 @@
 #include <array>
 #include <cmath>
 #include <map>
-#include <unordered_map>
 
 namespace renderer::grass {
 struct VolumeStats {
@@ -18,11 +17,6 @@ class GrassVolume {
     using Key=std::array<int,3>;
     using Point=std::array<float,3>;
     static constexpr U missing=~0u;
-    struct KeyHash {
-        size_t operator()(const Key& k) const noexcept {
-            return (U(k[0])*73856093u) ^ (U(k[1])*19349663u) ^ (U(k[2])*83492791u);
-        }
-    };
     struct Page {
         U slot=0, revision=0, empty=0;
         bool current=false;
@@ -31,6 +25,7 @@ class GrassVolume {
     struct Entry {
         Key key{};
         U revision=0, identity=0, dirty=0;
+        bool retained=false;
     };
     struct Request {
         Key key;
@@ -41,9 +36,10 @@ class GrassVolume {
         }
     };
     std::map<Key,Page> pages_;
+    std::vector<std::map<Key,Page>::const_iterator> nearFirst_;
     std::vector<Entry> cache_;
     std::vector<Request> requests_;
-    std::vector<U> free_;
+    std::vector<U> free_, index_;
     Point origin_{}, center_{};
     int n_=0;
     float pitch_=0, range_=0;
@@ -89,7 +85,10 @@ class GrassVolume {
             const float d=std::max({0.f,-x,x-width});
             return d*d;
         };
-        for(auto& [k,p]:pages_) {
+        // SurfaceDensity publishes nearest pages first. Start with those to
+        // tighten the distance cutoff before visiting distant page interiors.
+        for(auto it:nearFirst_) {
+            const auto& [k,p]=*it;
             if(p.empty==U(n_*n_*n_)) continue;
             const int x=k[0]*n_,y=k[1]*n_,z=k[2]*n_;
             const float a=center_[0]-x,b=center_[1]-y,c=center_[2]-z;
@@ -118,26 +117,40 @@ class GrassVolume {
         }
         if(requests_.size()>capacity) trim();
         std::sort(requests_.begin(),requests_.end());
-        std::unordered_map<Key,U,KeyHash> previous;
-        previous.reserve(capacity);
+        // Reuse a flat table with at least twice as many buckets as slots.
+        // A full world key match is required even when the hash collides.
+        U size=2;
+        while(size<2*capacity) size*=2;
+        index_.assign(size,missing);
+        const auto bucket=[&](const Key& k) {
+            U hash=(U(k[0])*73856093u) ^ (U(k[1])*19349663u) ^ (U(k[2])*83492791u);
+            U b=hash&(size-1);
+            while(index_[b]!=missing && cache_[index_[b]].key!=k) b=(b+1)&(size-1);
+            return b;
+        };
         for(U i=0;i<capacity;++i) {
             auto& c=cache_[i];
-            if(c.identity) previous.emplace(c.key,i);
+            c.retained=false;
+            if(c.identity) index_[bucket(c.key)]=i;
         }
         // Keep the same physical index for surviving roots. Never render
         // withdrawn or changed pages while waiting for a new generation grant.
         for(auto& r:requests_) {
-            const auto it=previous.find(r.key);
-            if(it==previous.end()) continue;
-            auto& c=cache_[it->second];
+            const U i=index_[bucket(r.key)];
+            if(i==missing) continue;
+            auto& c=cache_[i];
             if(c.revision!=r.revision || (c.dirty&1)) continue;
-            r.slot=it->second;
-            previous.erase(it);
+            r.slot=i;
+            c.retained=true;
         }
-        stats_.evicted=U(previous.size());
-        for(const auto& old:previous) cache_[old.second]={};
         free_.clear();
-        for(U i=U(capacity);i>0;--i) if(!cache_[i-1].identity) free_.push_back(i-1);
+        for(U i=U(capacity);i>0;--i) {
+            auto& c=cache_[i-1];
+            if(c.retained) continue;
+            if(c.identity) ++stats_.evicted;
+            c={};
+            free_.push_back(i-1);
+        }
         changed_=false;
     }
 public:
@@ -148,6 +161,7 @@ public:
     bool active() const noexcept { return n_!=0; }
     const VolumeStats& stats() const noexcept { return stats_; }
     void reset() noexcept {
+        nearFirst_.clear();
         pages_.clear();
         cache_.clear();
         requests_.clear();
@@ -169,14 +183,34 @@ public:
                 if(float(k[a]*size)>hi[a] || float((k[a]+1)*size)<lo[a]) return false;
             return true;
         };
-        for(auto& c:cache_) if(c.identity && overlaps(c.key,1)) c.dirty|=flags;
+        for(auto& c:cache_) if(c.identity && overlaps(c.key,1)) {
+            c.dirty|=flags;
+            if(flags&1) changed_=true;
+        }
         // Rechecking density admission does not change physical occupancy.
         if(!(flags&1)) return;
         for(auto& [k,p]:pages_) if(p.empty && overlaps(k,n_)) {
-            std::fill(p.rows.begin(),p.rows.end(),rowMask());
-            p.empty=0;
+            // Reopen only the cells touched by the halo. A replacement
+            // publication below still clears its own complete page.
+            U mask=0;
+            for(int x=0;x<n_;++x) {
+                const float cx=float(k[0]*n_+x);
+                if(cx<=hi[0] && cx+1>=lo[0]) mask|=1u<<x;
+            }
+            for(int z=0;z<n_;++z) {
+                const float cz=float(k[2]*n_+z);
+                if(cz>hi[2] || cz+1<lo[2]) continue;
+                for(int y=0;y<n_;++y) {
+                    const float cy=float(k[1]*n_+y);
+                    if(cy>hi[1] || cy+1<lo[1]) continue;
+                    auto& row=p.rows[z*n_+y];
+                    const U restore=mask&~row;
+                    if(restore) changed_=true;
+                    for(U bits=restore;bits;bits&=bits-1) --p.empty;
+                    row|=mask;
+                }
+            }
         }
-        changed_=true;
     }
 
     template<class Surface>
@@ -209,11 +243,15 @@ public:
         }
         stats_={};
         feedback(votes);
+        nearFirst_.clear();
         for(const auto& src:source.pages) {
             const Key k={src.x,src.y,src.z};
             // Density pages are nonnegative and relative to worldMin.
             if(std::any_of(k.begin(),k.end(),[n](int i){return i<0 || i>=INT32_MAX/n;})) continue;
-            auto& p=pages_[k];
+            const auto it=pages_.try_emplace(k).first;
+            auto& p=it->second;
+            if(p.current) continue;
+            nearFirst_.push_back(it);
             if(p.rows.empty() || p.revision!=src.revision) {
                 p.rows.assign(n*n,rowMask());
                 p.revision=src.revision;

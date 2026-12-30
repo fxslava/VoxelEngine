@@ -146,6 +146,25 @@ TEST_F(Editing, ColorEditInvalidatesOnlyBoundFootprint) {
     ASSERT_EQ(boxes.size(),1u);
     EXPECT_TRUE(boxes[0].contains({1.5f,2.5f,3.5f}));
     EXPECT_FALSE(boxes[0].contains({0,0,0}));
+    EXPECT_FALSE(boxes[0].contains({.5f,2.5f,3.5f}));
+    s.colors.push_back({46,"Broad wash",0,field});
+    s.colors.back().blend=pm::Blend::LowFrequency;
+    pm::replaceDocument(s);
+    ASSERT_TRUE(upload.sync({},true,lib.changes(cursor),dirty));
+    boxes.clear();
+    page[3][0]=.8f;
+    ASSERT_TRUE(lib.apply(field,{{{1,2,3},page}}));
+    ASSERT_TRUE(upload.sync({},true,lib.changes(cursor),dirty));
+    ASSERT_EQ(boxes.size(),1u);
+    EXPECT_TRUE(boxes[0].contains({.5f,2.5f,3.5f}));
+    EXPECT_FALSE(boxes[0].contains({0,0,0}));
+    auto words=upload.words;
+    boxes.clear();
+    cursor=UINT64_MAX;
+    ASSERT_TRUE(upload.sync({},true,lib.changes(cursor),dirty));
+    EXPECT_EQ(words,upload.words);
+    ASSERT_EQ(boxes.size(),1u);
+    EXPECT_TRUE(boxes[0].contains({-200,400,700}));
     lib=Library{};
 }
 TEST_F(Editing, LocalOverridesRoundTrip) {

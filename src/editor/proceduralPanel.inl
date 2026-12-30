@@ -466,7 +466,7 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
     ImGui::Checkbox("Normalize geological weights",&stack.normalize);
     ImGui::SetItemTooltip("Redistribute unlocked weights and default coverage on a common voxel grid. Disable for independent grids.");
     if(ImGui::CollapsingHeader("Palette matching")) {
-        struct Candidate { mat::Stack original,matched; int method=0; unsigned count=0; bool preview=false; };
+        struct Candidate { mat::Stack original,matched; int method=0; unsigned count=0; bool preview=false; uint64_t cursor=0; };
         static Candidate candidate;
         static uint64_t owner=0;
         if(owner!=document) {candidate={}; owner=document;}
@@ -475,14 +475,21 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
         auto map=core::masks::view().colormap;
         if(!map) ImGui::TextDisabled("A source surface colormap is required.");
         ImGui::BeginDisabled(!map);
+        auto& fields=core::fields::library();
+        if(candidate.count && !fields.changes(candidate.cursor).empty()) {
+            candidate.count=0;
+            notice="Fields changed. Recalculate before applying the palette.";
+        }
         if(ImGui::Button("Calculate") && map) {
+            fields.changes(candidate.cursor);
             candidate.original=candidate.matched=stack;
             candidate.preview=false;
             candidate.count=0;
             try {
-                candidate.count=mat::calibrate(candidate.matched,mat::SourceSurface(*map),
-                    core::fields::library(),candidate.method!=0);
-                notice=candidate.count ? "" : "Insufficient covered source samples.";
+                mat::SourceSurface source(*map);
+                candidate.count=mat::calibrate(candidate.matched,source,fields,candidate.method!=0);
+                notice=source.error ? source.error :
+                    candidate.count ? "" : "Insufficient covered source samples.";
             } catch(const std::exception& e) {notice=e.what();}
         }
         ImGui::EndDisabled();

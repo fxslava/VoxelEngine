@@ -5,6 +5,7 @@
 #include "core/geologyFields.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <set>
@@ -214,20 +215,34 @@ public:
                 const bool was=active();
                 words.clear();
                 masks.clear();
+                surface.reset();
+                surfaceStore.reset();
                 return was;
             }
         }
         std::set<Id> refresh;
+        bool refreshAll=false;
         for(const auto& e:changes) {
-            if(!e.id) { masks.clear(); upload=true; continue; }
-            for(const auto& a:next.colors) if(a.enabled && (a.field==e.id || a.mask==e.id)) {
+            if(!e.id) {
+                if(!refreshAll) dirty(e.lo,e.hi);
+                refreshAll=true;
+                masks.clear();
+                upload=true;
+                continue;
+            }
+            // Shared fields can drive several rows with different filter
+            // radii. Include the broadest tap footprint regardless of order.
+            float pad=-1;
+            for(const auto& a:next.colors) if(a.enabled && a.weight>0 && (a.field==e.id || a.mask==e.id)) {
+                const bool wide=a.field==e.id && a.blend==pm::Blend::LowFrequency;
+                pad=std::max(pad,wide ? 2*db.get(e.id).pitch() : 0.f);
+            }
+            if(pad>=0) {
                 auto lo=e.lo,hi=e.hi;
-                const float pad=a.blend==pm::Blend::LowFrequency ? 2*db.get(a.field).pitch() : 0;
                 for(int j=0;j<3;j++) {lo[j]-=pad; hi[j]+=pad;}
                 dirty(lo,hi);
                 refresh.insert(e.id);
                 upload=true;
-                break;
             }
             if(std::find(lanes.begin(),lanes.end(),e.id)!=lanes.end()) continue;
             for(const auto& a:next.layers) if(a.enabled && a.field==e.id && a.weight>0) {
@@ -287,9 +302,9 @@ public:
                 if(!d.id || !d.visible || rgb!=color ||
                    (!rgb && c.channel>=unsigned(core::fields::channels(d.role)))) return false;
                 if(required.insert(id).second) {
-                    auto& m=masks[id];
-                    m.desc=d;
-                    if(changed || refresh.count(id)) m.refresh();
+                    auto [it,inserted]=masks.try_emplace(id);
+                    it->second.desc=d;
+                    if(inserted || changed || refresh.count(id)) it->second.refresh();
                 }
                 return true;
             };
@@ -300,10 +315,11 @@ public:
                 if(!store) continue;
                 if(store!=surfaceStore) {
                     surface=std::make_unique<pm::SourceSurface>(*store);
+                    if(surface->error) std::fprintf(stderr,"[Colorization] %s. Skipping source layer.\n",surface->error);
                     surfaceStore=store;
                 }
-                if(surface->pixels.empty()) continue;
                 needSurface=true;
+                if(surface->pixels.empty()) continue;
             }
             colors.push_back(&c);
         }
@@ -337,7 +353,7 @@ public:
                     c->channel,U(c->blend),bits(c->weight),bits(c->chroma),bits(c->luminance),bits(c->reach),
                     bits(c->falloff),include,U(c->material!=0),U(c->exclude),U(c->invert),0,0,0});
             }
-            if(needSurface) {
+            if(needSurface && !surface->pixels.empty()) {
                 const auto& s=*surface;
                 words[words[3]+1]=U(words.size());
                 words.insert(words.end(),{bits(s.x),bits(s.z),bits(s.pitch),s.width,s.depth,0,0,0});

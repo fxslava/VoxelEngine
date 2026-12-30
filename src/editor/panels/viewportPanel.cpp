@@ -116,14 +116,14 @@ namespace editor {
                 drawViewportToolbar();
 
 #ifdef ENGINE_EDITOR
-                if (!sculptMode && !pickMode && scene && scene->hasSelection()) {
+                if (!isSculptMode() && !pickMode && scene && scene->hasSelection()) {
                     scene->refreshCsgTree();
                     drawModelSelection(*scene,view*projection,imageTopLeft,imageSize);
                 }
                 if (splines) {
                     // Own the release/cancel frame as well, including Escape.
                     viewportState.gizmoActive = splines->dragging();
-                    if (sculptMode || pickMode || !manipulationEnabled) splines->finish();
+                    if (isSculptMode() || pickMode || !manipulationEnabled) splines->finish();
                     else splines->overlay(view * projection, imageTopLeft, imageSize, viewportState.hovered);
                 }
 #ifdef VOXEL_DX12_ONLY
@@ -351,7 +351,7 @@ namespace editor {
             gizmoTargetUuid = 0;
         };
 
-        if (sculptMode || pickMode || !scene || !scene->hasSelection() || !manipulationEnabled ||
+        if (isSculptMode() || pickMode || !scene || !scene->hasSelection() || !manipulationEnabled ||
             scene->fileBusy() || scene->locked(scene->selection())) {
             closeGesture();
             return;
@@ -542,7 +542,8 @@ namespace editor {
             ImGui::SameLine();
 
             if (splines && manipulationEnabled && splines->toolbar()) {
-                sculptMode = pickMode = false;
+                setSculptMode(false);
+                pickMode=false;
             }
 #ifndef VOXEL_DX12_ONLY
             const auto modeButton = [this](const char* label, int operation, const char* tooltip, EditorAction action) {
@@ -583,9 +584,9 @@ namespace editor {
             ImGui::TextDisabled("|");
             ImGui::SameLine();
 
-            ImGui::BeginDisabled(!sculptAvailable);
+            ImGui::BeginDisabled(!canSculpt());
 
-            const bool activeBrush = sculptMode && !isFieldMode();
+            const bool activeBrush = isSculptMode() && !isFieldMode();
             if (activeBrush) {
                 ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(241,113,30,255));
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(255,156,80,255));
@@ -600,7 +601,7 @@ namespace editor {
             ImGui::EndDisabled();
 
             if (ImGui::IsItemHovered()) {
-                if (sculptAvailable)
+                if (canSculpt())
                     ImGui::SetTooltip("Activate sculpt    %s\nApply brush    %s", keys->labelFor(EditorAction::Activate),
                                       keys->labelFor(EditorAction::Stroke));
                 else ImGui::SetTooltip("The authoring cache is unavailable.");
@@ -706,7 +707,7 @@ namespace editor {
         if (ImGui::Button("Pick")) {
             pickMode = !pickMode;
             // Two click-to-act modes over the same image would fight for the same button.
-            if (pickMode) sculptMode = false;
+            if (pickMode) setSculptMode(false);
         }
         if (pickMode) ImGui::PopStyleColor(2);
 

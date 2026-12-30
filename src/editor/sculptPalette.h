@@ -32,8 +32,11 @@ public:
     }
 
     void begin(Action action, Dab& dab, bool voxel) {
+        begin(parameter(action,dab,voxel));
+    }
+    void begin(Parameter param) {
         finish(false);
-        field = parameter(action, dab, voxel);
+        field = param;
         if(active()) original = *field.value;
     }
     bool active() const { return field.value != nullptr; }

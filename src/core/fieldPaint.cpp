@@ -1,4 +1,5 @@
 #include "core/fields.h"
+#include "compute/svo/terrainAuthoring.h"
 #include <algorithm>
 #include <cmath>
 #include <deque>
@@ -28,7 +29,41 @@ struct Painter::Impl {
     std::deque<Stroke> history, future;
     explicit Impl(Library& source):db(source) {}
 
+    // Build an orthonormal frame once per stamp. Free volume uses XY.
+    struct Projection {
+        Point u{},v{};
+        float c=1,s=0;
+        Projection(Point n,const Brush& b) {
+            if(!b.alpha) return;
+            float size=length(n);
+            if(size<1.e-6f) n={0,0,1};
+            else for(auto& d:n) d/=size;
+            u=std::abs(n[1])<.95f ? Point{n[2],0,-n[0]} : Point{n[1],-n[0],0};
+            const float norm=length(u);
+            for(auto& d:u) d/=norm;
+            v={n[1]*u[2]-n[2]*u[1],n[2]*u[0]-n[0]*u[2],n[0]*u[1]-n[1]*u[0]};
+            c=std::cos(b.rotation)/b.scale;
+            s=std::sin(b.rotation)/b.scale;
+        }
+        float sample(const Brush& b,Point d) const {
+            auto dot=[&](Point a){return (d[0]*a[0]+d[1]*a[1]+d[2]*a[2])/b.radius;};
+            const float x=dot(u),y=dot(v);
+            float a=x*c-y*s,t=x*s+y*c;
+            if(std::abs(a)>1 || std::abs(t)>1) return 0;
+            const auto& m=*b.alpha;
+            a=(a+1)*.5f*(m.width-1);
+            t=(t+1)*.5f*(m.height-1);
+            const unsigned i=unsigned(a),j=unsigned(t);
+            const auto row=[&](unsigned k) {
+                const auto* p=m.pixels.data()+size_t(k)*m.width;
+                return std::lerp(float(p[i]),float(p[std::min(i+1,m.width-1)]),a-i);
+            };
+            const float w=std::lerp(row(j),row(std::min(j+1,m.height-1)),t-j)/65535.f;
+            return b.invertAlpha?1.f-w:w;
+        }
+    };
     bool stamp(Point p,Point normal) {
+        const Projection projection(normal,brush);
         const float h=field.pitch(), radius=brush.radius;
         int a[3],b[3];
         for(int i=0;i<3;++i) {
@@ -65,6 +100,10 @@ struct Painter::Impl {
                 if(t>1) continue;
                 float w=brush.falloff>0 ? std::min(1.f,(1-t)/brush.falloff) : 1;
                 w=brush.strength*(brush.op==Op::Fill ? 1 : w*w*(3-2*w));
+                if(brush.exponent!=1.f && brush.op!=Op::Fill)
+                    w=brush.strength*std::pow(w/std::max(brush.strength,1.e-12f),brush.exponent);
+                if(brush.alpha) w*=projection.sample(brush,d);
+                if(w<=0) continue;
                 Value target=brush.value;
                 if(brush.op==Op::Erase) target=field.fallback;
                 if(brush.op==Op::Smooth) {
@@ -113,10 +152,20 @@ bool Painter::begin(Id id,const Brush& b) {
        !(b.strength>=0 && b.strength<=1) || s.plane.axis<0 || s.plane.axis>2 ||
        (b.mode==Mode::Section && !std::isfinite(s.plane.plane))) return false;
     for(float v:b.value) if(!(v>=0 && v<=1)) return false;
+    if(!(b.exponent>=.1f && b.exponent<=5 && b.scale>=.1f && b.scale<=10) || !std::isfinite(b.rotation)) return false;
+    if(b.alpha && (!b.alpha->width || !b.alpha->height ||
+        b.alpha->pixels.size()!=size_t(b.alpha->width)*b.alpha->height)) return false;
     s.brush=b;
     s.running=true;
     gap();
     return true;
+}
+void Painter::tool(Op op,float radius) {
+    auto& s=*impl;
+    if(!s.running || !(radius>0 && radius<=24*s.field.pitch())) return;
+    if(s.brush.radius!=radius) s.remaining*=radius/s.brush.radius;
+    s.brush.radius=radius;
+    s.brush.op=op;
 }
 void Painter::gap() { impl->connected=false; }
 bool Painter::move(Point p,Point normal) {

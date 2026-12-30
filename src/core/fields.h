@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+namespace compute::svo { struct AlphaMask; }
 namespace core::fields {
 using Id = uint64_t;
 using Point = std::array<float,3>;
@@ -108,6 +109,11 @@ struct Brush {
     float radius=1, strength=1, falloff=.5f, spacing=.25f;
     uint32_t mask=15;
     Value value{1,1,1,1};
+    // falloff remains the width of the soft edge for historical brushes.
+    float exponent=1, rotation=0, scale=1;
+    bool invert=false, invertAlpha=false;
+    int alphaIndex=0;
+    std::shared_ptr<const compute::svo::AlphaMask> alpha;
 };
 // Begin once per gesture. move interpolates at spacing*radius. gap suspends interpolation.
 class Painter {
@@ -116,6 +122,7 @@ class Painter {
 public:
     explicit Painter(Library&);
     bool begin(Id,const Brush&);
+    void tool(Op,float radius);
     bool move(Point center,Point normal={0,1,0});
     void gap();
     bool end(bool cancel=false);

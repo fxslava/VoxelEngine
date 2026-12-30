@@ -312,6 +312,7 @@ namespace editor {
         };
         voxelizeService.setSamplerFactory([this](bool live) { return terrainSampler(live); }, &terrainPanel);
 
+        editorUI.viewportControls().bindBrushes(terrainPanel.controller());
         editorUI.bindWorkspace(&terrainPanel,&camera);
 #ifdef VOXEL_DX12_ONLY
         if(!runOptions.exerciseSculpt && !runOptions.exerciseShortcuts && runOptions.strokeReplay.empty())

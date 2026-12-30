@@ -44,7 +44,7 @@ constexpr Choice tools[2][9] = {
         {Tool::Deflate, "Sculpt.Deflate", "Deflate", "Shrink the existing surface along its boundary."},
         noise,
         {Tool::Stamp, "Sculpt.Stamp", "Stamp", "Place a single textured volume at the press point."},
-        {Tool::ClayBuild, "Sculpt.ClayBuild", "Clay Build", "Accumulate density at the hit point. Hold in place to build volume."}
+        {Tool::ClayBuild, "Sculpt.ClayBuild", "Clay Build", "Build or cut along the local surface. At full influence each strength unit moves about two voxel pitches per second."}
     }
 };
 

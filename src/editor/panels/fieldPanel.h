@@ -1,6 +1,7 @@
 #pragma once
 #ifdef VOXEL_DX12_ONLY
 #include "core/fields.h"
+#include "editor/brushController.h"
 #include "editor/terrainPanel.h"
 #include "editor/inspectionPick.h"
 #include <future>
@@ -14,12 +15,9 @@ public:
     void draw(EditorScene&, EditorCamera&, ViewportPanel&, EditorShortcuts&,
               const TerrainPanel::Factory&, bool terrainBusy);
     void shutdown();
-    FieldPanel() {
-        presets[0].radius=.25f;
-        presets[0].falloff=.25f;
-        presets[2].radius=4.f;
-        presets[2].falloff=.85f;
-    }
+    explicit FieldPanel(BrushController& controller):owner(controller) {}
+    bool ready() const;
+    bool activateMask(ViewportPanel&,core::fields::Id,unsigned);
     std::string workspaceState() const;
     void restoreWorkspace(const std::string&);
     void toggleSection(const EditorCamera&);
@@ -34,7 +32,13 @@ private:
     using Point = core::fields::Point;
     using Desc = core::fields::Desc;
     using Hit = compute::svo::TerrainHit;
-    struct Ray { Point origin,direction; float range; InspectionPick inspection; };
+    struct Ray {
+        Point origin,direction;
+        float range;
+        InspectionPick inspection;
+        core::fields::Op op;
+        float radius;
+    };
     struct Pick { compute::svo::TerrainRay state; Hit hit; InspectionPick inspection; };
     void controls(EditorScene&,ViewportPanel&,const EditorCamera&);
     void sectionControls(const Desc&,const EditorCamera&);
@@ -49,10 +53,11 @@ private:
     void failed(const char* fallback);
     bool initialized=false, placing=false, creating=false;
     std::weak_ptr<compute::svo::VoxelDataProvider> document;
-    int preset=1;
-    core::fields::Brush presets[3];
+    BrushController& owner;
+    int& preset=owner.paint.preset;
+    core::fields::Brush (&presets)[3]=owner.paint.presets;
     Desc draft;
-    core::fields::Brush brush;
+    core::fields::Brush& brush=owner.paint.brush;
     std::string message;
     bool confirmLoss=false, sphere=false, explicitAxis=false;
     float depth=6;

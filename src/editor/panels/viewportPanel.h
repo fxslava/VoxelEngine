@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include "editor/workspace.h"
+#include "editor/brushController.h"
 #include "editor/input/editorShortcuts.h"
 #include "editor/panels/sectionGizmo.h"
 #include "editor/panels/boxGizmo.h"
@@ -94,16 +95,24 @@ namespace editor {
         bool consumeAssetDrop(std::string& outUri);
 
         void pickAtPointer();
-        bool isSculptMode() const { return sculptMode; }
+        void bindBrushes(BrushController& owner) { brushes=&owner; }
+        bool isSculptMode() const { return brushes && brushes->armed(); }
+        bool isFieldMode() const { return brushes && brushes->painting(); }
         void setSculptMode(bool enabled) {
-            sculptMode = enabled;
-            fieldMode = false;
-            if (enabled) pickMode = false;
+            if(!brushes) return;
+            if(enabled) {
+                pickMode=false;
+                brushes->select(BrushController::Family::Sculpt);
+                workspace.brushes(false,true);
+            } else brushes->deactivate();
         }
-        bool isFieldMode() const { return sculptMode && fieldMode; }
         void setFieldMode(bool enabled) {
-            setSculptMode(enabled);
-            fieldMode = enabled;
+            if(!brushes) return;
+            if(enabled) {
+                pickMode=false;
+                workspace.brushes(true,!isFieldMode());
+                brushes->select(BrushController::Family::Scalar);
+            } else brushes->deactivate();
         }
         Workspace workspace;
         bool& showFields = workspace.showFields;
@@ -113,8 +122,8 @@ namespace editor {
         BoxGizmo boxGizmo;
 #endif
 
-        bool canSculpt() const { return sculptAvailable; }
-        void setSculptAvailable(bool available) { sculptAvailable = available; }
+        bool canSculpt() const { return brushes && brushes->available; }
+        void setSculptAvailable(bool available) { if(brushes) brushes->available = available; }
         ImVec2 imageOrigin() const { return imageTopLeft; }
         ImVec2 imageExtent() const { return imageSize; }
 
@@ -213,8 +222,7 @@ namespace editor {
         bool dropPending = false;
         std::string droppedUri;
 
-        bool sculptMode = false, fieldMode = false;
-        bool sculptAvailable = false;
+        BrushController* brushes=nullptr;
         core::GeometryTraceStatus traceStatus;
         TraceUiRequest            traceRequest;
 

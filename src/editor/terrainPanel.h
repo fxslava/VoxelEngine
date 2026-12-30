@@ -4,6 +4,7 @@
 #include <string>
 
 namespace editor {
+    class BrushController;
     class EditorScene;
     class EditorCamera;
     class ViewportPanel;
@@ -18,6 +19,8 @@ namespace editor {
                   uint64_t frame, int64_t inputUs, EditorShortcuts& keys);
         std::string workspaceState(bool paint) const;
         void restoreWorkspace(bool paint,const std::string&);
+        BrushController& controller();
+        bool activateFieldMask(ViewportPanel&,uint64_t field,unsigned channel);
         void toolbar(EditorCamera&,ViewportPanel&,EditorShortcuts&);
         void prepareInput(EditorScene&,bool replay);
         bool busy() const;

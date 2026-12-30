@@ -450,7 +450,10 @@ namespace editor {
         input.outliner = showOutliner && sceneHierarchy.isOutlinerFocused();
         input.editing = currentMode == EditorMode::Edit;
         input.sculpt = viewportPanel.isSculptMode();
-        if (viewportPanel.isFieldMode()) input.brushReady = true;
+        if (viewportPanel.isFieldMode()) {
+            input.brushReady = terrain && terrain->brushReady();
+            input.tool = "Paint";
+        }
         input.sculptAvailable = viewportPanel.canSculpt();
         input.picking = viewportPanel.isPickMode();
         if (!input.sculpt)
@@ -510,7 +513,10 @@ namespace editor {
             sceneHierarchy.selectAt(2*x/size.x-1,1-2*y/size.y,toggle,cycle);
         }
         if (keyboard.consume(EditorAction::Pick)) viewportPanel.pickAtPointer();
-        if (keyboard.consume(EditorAction::Activate)) viewportPanel.setSculptMode(true);
+        if (keyboard.consume(EditorAction::Activate)) {
+            sceneHierarchy.splines.finish();
+            viewportPanel.setSculptMode(true);
+        }
         if (keyboard.consume(EditorAction::Rename)) sceneHierarchy.renameSelection();
 
         if (keyboard.consume(EditorAction::NewScene))    newScene();

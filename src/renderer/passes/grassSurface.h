@@ -1,0 +1,234 @@
+#pragma once
+#include "renderer/passes/renderContext.h"
+#include "core/graphicsOptions.h"
+#include "compute/svo/csgCompiler.h"
+#include "dxcompute/density.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+namespace renderer::grass {
+// L0 world page, never a draw page. A slot is only an address in this
+// dispatch. Revision identifies the published contents for cache invalidation.
+struct SurfacePage {
+    int x,y,z;
+    unsigned slot,revision;
+};
+
+class SurfaceDensity {
+    using Key=std::array<int,3>;
+    using Provider=compute::svo::VoxelDataProvider;
+    using Bounds=compute::svo::WorldBounds;
+    struct Entry {
+        SurfacePage page;
+        uint64_t input;
+    };
+    struct Candidate {
+        Key key;
+        float distance2;
+    };
+    dxcompute::Density source;
+    std::weak_ptr<Provider> provider;
+    Microsoft::WRL::ComPtr<ID3D12Resource> pool;
+    std::map<Key,Entry> live;
+    std::vector<unsigned> freeSlots;
+    std::vector<Candidate> wanted;
+    std::vector<dxcompute::Page> jobs;
+    uint64_t generation=0;
+    unsigned publication=0;
+    DirectX::XMFLOAT3 lastEye{};
+    float lastRange=-1;
+    bool initialized=false,bound=false;
+
+    void allocate(ID3D12Device* device) {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type=D3D12_HEAP_TYPE_DEFAULT;
+        heap.CreationNodeMask=heap.VisibleNodeMask=1;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width=capacity*bytesPerPage;
+        desc.Height=desc.DepthOrArraySize=desc.MipLevels=desc.SampleDesc.Count=1;
+        desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if(FAILED(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,
+                   D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&pool))))
+            throw std::runtime_error("Cannot allocate vegetation density cache");
+        pool->SetName(L"Vegetation L0 density and positive halos");
+    }
+
+    static dxcompute::Page request(Key k,unsigned slot=0) {
+        return {k[0],k[1],k[2],0,slot,0};
+    }
+    static bool same(DirectX::XMFLOAT3 a,DirectX::XMFLOAT3 b) {
+        return a.x==b.x && a.y==b.y && a.z==b.z;
+    }
+    // Use the same conservative broad phase as native Vista, independently
+    // of the submitted draw partition, section visibility or page ID history.
+    void discover(DirectX::XMFLOAT3 eye,float range) {
+        const auto& grid=source.config();
+        lastEye=eye;
+        lastRange=range;
+        wanted.clear();
+        const float margin=.25f*pagePitch;
+        const float radius=std::min(range+margin,scanRadius*pagePitch);
+        rangeLimited=radius<range+margin;
+        const auto bounds=[&](float p,float origin,unsigned size) {
+            auto index=[&](float value) {
+                return int(std::clamp(std::floor((value-origin)/pagePitch),-1.f,float(size)));
+            };
+            return std::pair<int,int>{std::max(0,index(p-radius)),std::min(int(size)-1,index(p+radius))};
+        };
+        auto [x0,x1]=bounds(eye.x,worldMin.x,grid.gridX);
+        auto [y0,y1]=bounds(eye.y,worldMin.y,grid.gridY);
+        auto [z0,z1]=bounds(eye.z,worldMin.z,grid.gridZ);
+        auto square=[](float x){ return x*x; };
+        auto axis=[&](float p,float origin,int cell) {
+            return square(std::max(0.f,std::abs((p-origin)-(cell+.5f)*pagePitch)-.5f*pagePitch));
+        };
+        for(int y=y0;y<=y1;++y) for(int z=z0;z<=z1;++z) for(int x=x0;x<=x1;++x) {
+            float distance2=axis(eye.x,worldMin.x,x)+axis(eye.y,worldMin.y,y)+axis(eye.z,worldMin.z,z);
+            if(distance2>radius*radius) continue;
+            ++tested;
+            Key key{x,y,z};
+            if(source.occupied(request(key))) wanted.push_back({key,distance2});
+        }
+        auto nearer=[](const Candidate& a,const Candidate& b) {
+            return a.distance2==b.distance2 ? a.key<b.key : a.distance2<b.distance2;
+        };
+        candidates=unsigned(wanted.size());
+        if(wanted.size()>capacity) {
+            std::nth_element(wanted.begin(),wanted.begin()+capacity,wanted.end(),nearer);
+            wanted.resize(capacity);
+        }
+        std::sort(wanted.begin(),wanted.end(),nearer);
+    }
+
+    void reconcile(bool reset,bool edited,const Bounds& dirty,const std::vector<Bounds>& regions) {
+        using namespace compute::svo;
+        // Remove invalid publications before any nonblocking I/O. Until every
+        // contributing owner is ready, no consumer can see the old surface.
+        std::map<Key,Entry> keep;
+        std::vector<bool> used(capacity);
+        if(!reset) for(const auto& candidate:wanted) {
+            auto k=candidate.key;
+            auto it=live.find(k);
+            if(it==live.end()) continue;
+            const auto& entry=it->second;
+            if(edited && source.revision(request(k))!=entry.input) continue;
+            if(!dirty.isEmpty()) {
+                const auto query=csgCoarseQueryBounds(source.config(),k[0],k[1],k[2],0);
+                if(boundsOverlap(query,dirty) && (regions.empty() ||
+                   std::any_of(regions.begin(),regions.end(),
+                               [&](const auto& region){ return boundsOverlap(query,region); }))) continue;
+            }
+            keep.emplace(k,entry);
+            used[entry.page.slot]=true;
+        }
+        removed=unsigned(live.size()-keep.size());
+        live.swap(keep);
+        freeSlots.clear();
+        for(unsigned i=capacity;i>0;--i) if(!used[i-1]) freeSlots.push_back(i-1);
+    }
+
+public:
+    static constexpr unsigned bytesPerPage=33*33*33*sizeof(uint32_t);
+    const unsigned capacity=core::graphicsOption("ISOLITH_GRASS_SURFACE_PAGES",256,1,2048);
+    const unsigned budget=core::graphicsOption("ISOLITH_GRASS_PAGES_PER_FRAME",12,1,64);
+    const unsigned scanRadius=core::graphicsOption("ISOLITH_GRASS_SCAN_PAGES",10,1,32);
+    std::vector<SurfacePage> pages;
+    DirectX::XMFLOAT3 worldMin{};
+    float pagePitch=0;
+    // tested, removed, submitted and deferred count this tick only.
+    unsigned tested=0,candidates=0,removed=0,submitted=0,deferred=0;
+    bool rangeLimited=false;
+
+    void prepare(const RenderContext& ctx,DirectX::XMFLOAT3 eye,float range) {
+        pages.clear();
+        jobs.clear();
+        tested=removed=submitted=deferred=0;
+        auto* device=ctx.device->getNativeDevice();
+        if(!pool) allocate(device);
+        if(!ctx.registry || !std::isfinite(eye.x) || !std::isfinite(eye.y) ||
+           !std::isfinite(eye.z) || !(range>0)) return;
+
+        auto* handle=ctx.registry->ctx().find<std::shared_ptr<Provider>>();
+        const auto edits=handle ? *handle : std::shared_ptr<Provider>{};
+        bool reset=!initialized || bound!=bool(edits) || provider.lock()!=edits;
+        Bounds dirty;
+        std::vector<Bounds> regions;
+        if(!initialized) {
+            source.initialize(device,*ctx.registry);
+            initialized=true;
+        } else {
+            auto before=source.config();
+            dirty=source.refresh(*ctx.registry,&regions);
+            const auto& after=source.config();
+            reset|=before.gridX!=after.gridX || before.gridY!=after.gridY || before.gridZ!=after.gridZ ||
+                   !same(before.worldMin,after.worldMin) || !same(before.worldMax,after.worldMax);
+        }
+        if(reset) {
+            source.setProvider(edits.get());
+            provider=edits;
+            bound=bool(edits);
+        }
+        const auto& grid=source.config();
+        worldMin=grid.worldMin;
+        // Native density, CSG bounds and marching cubes all use uniform X pitch.
+        pagePitch=32*grid.getVoxelSizeX();
+        const auto current=edits ? edits->contentGeneration() : 0;
+        reset|=current<generation;
+        const bool edited=current!=generation;
+        generation=current;
+        const float dx=eye.x-lastEye.x,dy=eye.y-lastEye.y,dz=eye.z-lastEye.z;
+        if(reset || edited || !dirty.isEmpty() || range!=lastRange ||
+           dx*dx+dy*dy+dz*dz>=.0625f*pagePitch*pagePitch) {
+            discover(eye,range);
+            reconcile(reset,edited,dirty,regions);
+        }
+
+        // Keep retry pressure bounded as well as successful dispatches. A
+        // sector or terrain owner still in flight never forces a CPU wait.
+        for(const auto& candidate:wanted) {
+            const auto k=candidate.key;
+            auto it=live.find(k);
+            if(it==live.end()) {
+                if(jobs.size()>=budget || deferred>=budget) continue;
+                auto page=request(k,freeSlots.back());
+                uint64_t input=0;
+                if(!source.stage(page,input)) { ++deferred; continue; }
+                freeSlots.pop_back();
+                jobs.push_back(page);
+                if(++publication==0) ++publication;
+                Entry entry{{page.x,page.y,page.z,page.slot,publication},input};
+                it=live.emplace(k,entry).first;
+            }
+            pages.push_back(it->second.page);
+        }
+        submitted=unsigned(jobs.size());
+    }
+
+    // Record on the direct queue before the grass signature and renderer heap
+    // are bound. The next grass dispatch reads exactly the published slots.
+    // Frame-indexed descriptors/uploads recycle only at the renderer's fence.
+    D3D12_GPU_VIRTUAL_ADDRESS record(ID3D12GraphicsCommandList* cmd,unsigned frameIndex) {
+        if(jobs.empty()) {
+            if(initialized) source.record(cmd,jobs,frameIndex,pool.Get());
+        } else {
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Transition={pool.Get(),D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+            cmd->ResourceBarrier(1,&barrier);
+            source.record(cmd,jobs,frameIndex,pool.Get());
+            std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);
+            cmd->ResourceBarrier(1,&barrier);
+            // Buffers promote implicitly from COMMON on SRV access and decay
+            // at the direct queue's ExecuteCommandLists boundary.
+        }
+        return pool->GetGPUVirtualAddress();
+    }
+};
+}

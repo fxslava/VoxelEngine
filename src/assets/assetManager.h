@@ -3,7 +3,7 @@
 #include <vector>
 #include <memory>
 #include <mutex>
-#include <thread>
+#include <future>
 #include <unordered_map>
 #include <atomic>
 
@@ -111,6 +111,11 @@ namespace core {
         uint32_t fallbackTextureIndex = 0;
 
         std::atomic<uint32_t> loadsStarted{ 0 };
+
+        // Guarded by cacheMutex. Decoders publish only through uploadMutex.
+        std::vector<std::future<void>> decoders;
+        template<class Worker,class... Args>
+        void decode(Worker worker,const std::shared_ptr<AssetHandle>& handle,Args... args);
 
         void workerLoadTexture(std::string uri, std::shared_ptr<AssetHandle> handle);
         void workerLoadGLTF(std::string uri, std::shared_ptr<AssetHandle> handle);

@@ -4,6 +4,7 @@
 #include "core/hash.h"
 #include <iostream>
 #include <fstream>
+#include <chrono>
 #include <algorithm>
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -28,7 +29,36 @@ namespace core {
 
     void AssetManager::destroy() {
         std::lock_guard<std::mutex> lock(cacheMutex);
+        // Wait without holding uploadMutex. A final glTF, thumbnail or
+        // heightmap decode can still be publishing while the editor closes.
+        for (auto& task : decoders) task.wait();
+        decoders.clear();
+        {
+            std::lock_guard<std::mutex> uploads(uploadMutex);
+            for (auto& task : uploadQueue) task.handle->state = AssetState::Failed;
+            uploadQueue.clear();
+        }
         assetCache.clear();
+    }
+
+    template<class Worker,class... Args>
+    void AssetManager::decode(Worker worker,const std::shared_ptr<AssetHandle>& handle,Args... args) {
+        decoders.erase(std::remove_if(decoders.begin(), decoders.end(), [](auto& task) {
+            return task.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        }), decoders.end());
+        try {
+            decoders.push_back(std::async(std::launch::async, [this,worker,handle,args...] {
+                try {
+                    (this->*worker)(handle->uri,handle,args...);
+                } catch (...) {
+                    handle->state = AssetState::Failed;
+                    std::cerr << "[AssetManager] Decode failed: " << handle->uri << std::endl;
+                }
+            }));
+        } catch (...) {
+            handle->state = AssetState::Failed;
+            std::cerr << "[AssetManager] Could not schedule: " << handle->uri << std::endl;
+        }
     }
 
     std::shared_ptr<AssetHandle> AssetManager::registerProceduralAsset(
@@ -127,7 +157,7 @@ namespace core {
         assetCache[id] = handle;
 
         loadsStarted.fetch_add(1, std::memory_order_relaxed);
-        std::thread(&AssetManager::workerLoadTexture, this, uri, handle).detach();
+        decode(&AssetManager::workerLoadTexture, handle);
 
         return handle;
     }
@@ -149,7 +179,7 @@ namespace core {
         assetCache[id] = handle;
 
         loadsStarted.fetch_add(1, std::memory_order_relaxed);
-        std::thread(&AssetManager::workerLoadGLTF, this, uri, handle).detach();
+        decode(&AssetManager::workerLoadGLTF, handle);
 
         return handle;
     }
@@ -499,7 +529,7 @@ namespace core {
 
         assetCache[id] = handle;
         loadsStarted.fetch_add(1, std::memory_order_relaxed);
-        std::thread(&AssetManager::workerLoadHeightmap, this, uri, handle, width, height).detach();
+        decode(&AssetManager::workerLoadHeightmap, handle, width, height);
         return handle;
     }
 
@@ -576,7 +606,7 @@ namespace core {
 
         assetCache[id] = handle;
         loadsStarted.fetch_add(1, std::memory_order_relaxed);
-        std::thread(&AssetManager::workerCreateGrid, this, uri, handle, sizeX, sizeZ, width, depth).detach();
+        decode(&AssetManager::workerCreateGrid, handle, sizeX, sizeZ, width, depth);
         return handle;
     }
 

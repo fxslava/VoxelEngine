@@ -162,6 +162,41 @@ TEST_F(Shortcuts, PaintToolsOwnVisualizationOnlyWhileWriting) {
     EXPECT_FLOAT_EQ(view.opacity,.3f);
     EXPECT_TRUE(view.section && view.box.enabled);
 }
+TEST_F(Shortcuts, PaintTargetsRespectAssignmentChannelsVisibilityAndRendererCapacity) {
+    using namespace core::fields;
+    namespace pm=isolith::materials;
+    struct Data {
+        Desc mask, color;
+        Desc get(Id id) const { return id==1 ? mask : id==2 ? color : Desc{}; }
+    } db;
+    db.mask.id=1;
+    db.color.id=2;
+    db.color.role=Role::Color;
+    pm::Stack stack;
+    for(unsigned i=1;i<=9;++i) stack.layers.push_back({i,"Geology",10,1});
+    auto editable=[&](PaintTool tool,const pm::Assignment& row){return editablePaintLayer(tool,row,db,stack);};
+    EXPECT_TRUE(editable(PaintTool::Terrain,stack.layers[7]));
+    EXPECT_FALSE(editable(PaintTool::Terrain,stack.layers.back()));
+    stack.layers.front().enabled=false;
+    EXPECT_TRUE(editable(PaintTool::Terrain,stack.layers.back()));
+    auto& layer=stack.layers[1];
+    layer.locked=true;
+    EXPECT_FALSE(editable(PaintTool::Terrain,layer));
+    layer.locked=false;
+    layer.channel=1;
+    EXPECT_FALSE(editable(PaintTool::Terrain,layer));
+    pm::Assignment row{11,"Surface"};
+    EXPECT_FALSE(editable(PaintTool::Colorize,row));
+    row.field=2;
+    row.mask=1;
+    EXPECT_TRUE(editable(PaintTool::Colorize,row));
+    db.mask.visible=false;
+    EXPECT_FALSE(editable(PaintTool::Colorize,row));
+    row.mask=0;
+    EXPECT_TRUE(editable(PaintTool::Colorize,row));
+    db.color.locked=true;
+    EXPECT_FALSE(editable(PaintTool::Colorize,row));
+}
 TEST_F(Shortcuts, PrimarySelectionLinksWithoutReassigningSharedMasks) {
     struct Row { uint64_t id,field,mask; unsigned channel; bool locked=false; };
     struct Stack { std::vector<Row> layers,distributions,colors; };

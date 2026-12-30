@@ -86,8 +86,15 @@ def check_brush(rows):
         check(val(n,'radius')==val(92,'radius') and val(n,'operation')==2, f'Paint settings lost at {n}')
     check(all(val(n,'paint') for n in range(189,200)), 'Camera keys changed mode')
     check(val(200,'yaw')!=val(188,'yaw') and val(200,'x')!=val(188,'x'), 'No flight')
-    check(all(val(n,'section') and val(n,'view')==3 for n in range(210,257)),
-          'Mode reset inspection or visualization')
+    if 'visualization' in rows[210]:
+        for n in range(210,257):
+            painting=bool(val(n,'paint'))
+            check(val(n,'section') and val(n,'view')==(0 if painting else 3)
+                  and val(n,'visualization')==int(painting),
+                  f'Mask overlay or restored inspection lost at {n}')
+    else:
+        check(all(val(n,'section') and val(n,'view')==3 for n in range(210,257)),
+              'Mode reset inspection or visualization')
     check(val(243,'sculpt') and val(248,'mode')==1, 'Toolbar sculpt and move')
 
 def main():

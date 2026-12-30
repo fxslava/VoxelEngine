@@ -59,7 +59,13 @@ std::string FieldPanel::workspaceState() const {
         bank.push_back({int(b->op),int(b->mode),b->radius,b->strength,b->falloff,b->spacing,b->mask,b->value,
                         b->exponent,b->invert,b->alphaIndex,b->rotation,b->scale,b->invertAlpha,owner.palette.maskName(b->alpha),
                         b->mapping.world,b->mapping.offset});
-    return Json{{"preset",preset},{"depth",depth},{"sphere",sphere},{"bank",bank}}.dump();
+    const bool colorizing=currentTool==PaintTool::Colorize;
+    if(colorizing) {
+        bank[0][0]=int(maskOperation);
+        bank[0][7]=maskValue;
+    }
+    return Json{{"preset",preset},{"depth",depth},{"sphere",sphere},{"bank",bank},
+                {"color",colorizing?brush.value:colorValue},{"colorOp",int(colorizing?brush.op:colorOperation)}}.dump();
 }
 
 void FieldPanel::restoreWorkspace(const std::string& text) {
@@ -98,10 +104,22 @@ void FieldPanel::restoreWorkspace(const std::string& text) {
     }
     const auto selected=int(number(doc.at("preset"),0,2));
     const auto rayDepth=number(doc.at("depth"),.01f,100000.f);
+    auto rgba=colorValue;
+    if(doc.contains("color"))
+        for(int k=0;k<4;++k) rgba[k]=number(doc.at("color").at(k),0,1);
+    const auto operation=doc.contains("colorOp") ? Op(int(number(doc.at("colorOp"),0,1))) : Op::Replace;
     sphere=doc.at("sphere").get<bool>();
     depth=rayDepth;
     preset=1;
     brush=selected==1?settings[0]:settings[2];
+    maskValue=brush.value;
+    maskOperation=brush.op;
+    colorValue=rgba;
+    colorOperation=operation;
+    if(currentTool==PaintTool::Colorize) {
+        brush.value=colorValue;
+        brush.op=colorOperation;
+    }
     std::copy(settings+1,settings+4,presets);
 }
 
@@ -181,7 +199,7 @@ void FieldPanel::syncSelection(EditorScene& scene,ViewportPanel& viewport) {
             }
         } else if(!choice.ambiguous()) {
             auto* row=paintLayer(tool,choice,stack);
-            if(row && row->field) chooseRow(*row);
+            if(row) chooseRow(*row);
             else if(!(tool==PaintTool::Colorize && d.id && color(d.role))) {
                 for(const auto& candidate:tool==PaintTool::Terrain ? stack.layers : stack.colors)
                     if(editablePaintLayer(tool,candidate,db)) {chooseRow(candidate); break;}
@@ -375,8 +393,12 @@ void FieldPanel::brushControls(const Desc& d,const EditorCamera& camera) {
     }
     ImGui::SliderFloat("Spacing",&brush.spacing,.05f,2.f,"%.2f x",clampInput);
     ImGui::SetItemTooltip("Distance between stamps in brush radii.");
-    if(brush.op!=Op::Smooth && brush.op!=Op::Erase)
-        valueControl(color(d.role) ? "Linear" : "Value",brush.value,d.role);
+    if(brush.op!=Op::Smooth && brush.op!=Op::Erase) {
+        if(targetLayer && !color(d.role) && targetChannel<unsigned(channels(d.role)))
+            ImGui::SliderFloat(currentTool==PaintTool::Terrain ? "Weight" : "Value",
+                               &brush.value[targetChannel],0,1,"%.3f",clampInput);
+        else valueControl(color(d.role) ? "Linear RGB" : "Value",brush.value,d.role);
+    }
     if(channels(d.role)>1 && !color(d.role) && !targetLayer) {
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Channels");
@@ -574,9 +596,6 @@ bool FieldPanel::activateMask(ViewportPanel& viewport,Id id,unsigned channel) {
     const auto d=library().get(id);
     if(!d.id || d.locked || !d.visible || channel>=unsigned(channels(d.role))) return false;
     if(viewport.workspace.selection.field!=id) select(viewport,id);
-    brush.mask=color(d.role)?15u:(1u<<channel);
-    if(!color(d.role)) brush.value[channel]=1;
-    brush.op=Op::Replace;
     viewport.selectPaintTool(color(d.role) ? PaintTool::Colorize : PaintTool::Mask);
     return true;
 }
@@ -953,13 +972,13 @@ void FieldPanel::drawBrushes(EditorScene& scene,ViewportPanel& v,const EditorCam
             if(ImGui::Button("Undo")) owner.requestHistory(false);
             ImGui::SameLine();
             if(ImGui::Button("Redo")) owner.requestHistory(true);
-            ImGui::BeginDisabled(!d.id);
-            ImGui::SeparatorText("Brush");
-            if(ImGui::Button("Save settings")) presets[1]=brush;
-            ImGui::SameLine();
-            if(ImGui::Button("Restore settings")) brush=presets[1];
-            brushControls(d,camera);
-            ImGui::EndDisabled();
+            if(d.id) {
+                ImGui::SeparatorText("Brush");
+                if(ImGui::Button("Save settings")) presets[1]=brush;
+                ImGui::SameLine();
+                if(ImGui::Button("Restore settings")) brush=presets[1];
+                brushControls(d,camera);
+            }
         }
         if(!message.empty()) ImGui::TextWrapped("%s",message.c_str());
         ImGui::EndDisabled();

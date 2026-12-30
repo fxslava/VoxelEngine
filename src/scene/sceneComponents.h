@@ -2,8 +2,11 @@
 #include <DirectXMath.h>
 #include <cstdint>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <vector>
+
+namespace geometry { struct Mesh; }
 
 namespace core {
     struct UUIDComponent {
@@ -228,11 +231,12 @@ namespace core {
         TruncatedCone = 6,
         Torus = 7,
         Spline = 8,
+        Mesh = 9,
         Count
     };
 
     inline constexpr const char* kVoxelPrimitiveKindNames[] = {
-        "Sphere", "Rock", "Box", "Cylinder", "Capsule", "Cone", "Truncated Cone", "Torus", "Spline"
+        "Sphere", "Rock", "Box", "Cylinder", "Capsule", "Cone", "Truncated Cone", "Torus", "Spline", "Mesh Solid"
     };
     static_assert(std::size(kVoxelPrimitiveKindNames) == static_cast<size_t>(VoxelPrimitiveKind::Count),
                   "kVoxelPrimitiveKindNames is out of step with VoxelPrimitiveKind");
@@ -267,6 +271,12 @@ namespace core {
         float rotation = 0; // degrees
         uint64_t profileUuid = 0;
         DirectX::XMFLOAT3 sliceOrigin{}, sliceRotation{}; // local XYZ, Euler degrees
+    };
+
+    // Only immutable assets accepted by the Mesh Solid validator may be bound.
+    // The usual VoxelNode transform and ProceduralLayer own placement and CSG.
+    struct VoxelMeshComponent {
+        std::shared_ptr<const geometry::Mesh> mesh;
     };
 
     struct VoxelBoxComponent {

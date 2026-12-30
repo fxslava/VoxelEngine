@@ -1,4 +1,5 @@
 #include "material/geologySource.h"
+#include "renderer/passes/grassFields.h"
 #include <iostream>
 
 using namespace core::fields;
@@ -18,6 +19,53 @@ static U lookup(const std::vector<U>& words,Key k) {
         bucket=(bucket+1)&mask;
     }
     throw std::runtime_error("No terminating hash bucket");
+}
+
+static void checkCorrections() {
+    using namespace renderer::grass;
+    auto& db=library();
+    db=Library{};
+    Desc d;
+    d.name="Correction collisions";
+    d.role=Role::Vegetation;
+    d.fallback[0]=.5f;
+    const auto id=db.create(d);
+    CHECK(id);
+    std::vector<Write> edits(9);
+    for(int i=0;i<9;++i) {
+        edits[i].key.x=32*i; // force every key into bucket 0
+        edits[i].data[0][0]=1;
+    }
+    CHECK(db.apply(id,edits));
+    auto first=db.directory(id).front();
+    Page page;
+    CHECK(db.readRevision(id,first,page));
+    GrassFields fields;
+    GrassZones zones;
+    CHECK(fields.update(zones,0,0));
+    CHECK(fields.vegetation.buckets==32);
+    for(U i=0;i<9;++i) {
+        U payload=0;
+        std::memcpy(&payload,fields.bytes.data()+16*i+12,4);
+        CHECK(payload==512+256*i && fields.bytes.at(payload)==254);
+    }
+    d=db.get(id);
+    d.gpuPages=1;
+    CHECK(db.update(d) && fields.update(zones,0,0));
+    zones.plan(0,0,.25f,1);
+    CHECK(fields.update(zones,32,0));
+    auto chunks=zones.plan(0,0,.25f,2);
+    int dirty=0;
+    for(auto chunk:chunks) if(chunk.dirty) {
+        CHECK(chunk.x==-1 || chunk.x==0 || chunk.x==7 || chunk.x==8);
+        ++dirty;
+    }
+    CHECK(dirty==8); // both departing and incoming footprints only
+    edits[0].data[0][0]=.25f;
+    CHECK(db.apply(id,{edits[0]}) && !db.readRevision(id,first,page));
+    first=db.directory(id).front();
+    edits[0].data.fill(d.fallback);
+    CHECK(db.apply(id,{edits[0]}) && !db.readRevision(id,first,page));
 }
 
 int main(int argc,char** argv) try {
@@ -110,7 +158,8 @@ int main(int argc,char** argv) try {
     CHECK(db.update(d));
     src.sync(settings);
     CHECK(settings.source!=initialRevision && !geology::bindings(db)[0]);
-    std::cout << "PASS: warm reuse, grass tint exclusion, regional edits, negative ownership, shared channels, layer removal\n";
+    checkCorrections();
+    std::cout << "PASS: grass collisions, camera eviction, revision rejection, warm reuse, grass tint exclusion, regional edits, negative ownership, shared channels, layer removal\n";
     return 0;
 } catch(const std::exception& e) {
     std::cerr << "FAIL: " << e.what() << '\n';

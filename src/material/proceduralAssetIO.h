@@ -24,24 +24,49 @@ inline Json encode(const Asset& asset) {
     if(!valid(asset)) throw std::invalid_argument("Invalid procedural material");
     Json values=Json::object();
     for(auto p:properties) values[p.key]=asset.params.*p.member;
-    return {{"type","ISOLITH.ProceduralMaterial"},{"version",1},
+    Json components=Json::array();
+    for(const auto& list:asset.palette) {
+        Json entries=Json::array();
+        for(const auto& item:list)
+            entries.push_back({{"rgb",item.rgb},{"probability",item.probability}});
+        components.push_back(std::move(entries));
+    }
+    return {{"type","ISOLITH.ProceduralMaterial"},{"version",2},
             {"id",core::uuidToString(asset.id)},{"name",asset.name},{"preset",asset.preset},
-            {"parameters",values},{"palette",asset.palette},{"probability",asset.probability}};
+            {"parameters",values},{"octaves",asset.octaves},{"palette",std::move(components)}};
 }
 inline Asset decode(const Json& source) {
-    if(source.at("type")!="ISOLITH.ProceduralMaterial" || source.at("version")!=1)
+    const auto& version=source.at("version");
+    if(source.at("type")!="ISOLITH.ProceduralMaterial" || (version!=1 && version!=2))
         throw std::invalid_argument("Unsupported procedural material asset");
     Asset asset=preset(index(source.at("preset"),6));
     asset.id=identity(source.at("id"));
     asset.name=source.at("name").get<std::string>();
     for(auto p:properties) asset.params.*p.member=source.at("parameters").at(p.key).get<float>();
     const auto& palette=source.at("palette");
-    const auto& probability=source.at("probability");
-    if(!palette.is_array() || !probability.is_array() || palette.size()!=4 || probability.size()!=4)
-        throw std::invalid_argument("Expected four shared palette references and weights");
-    for(unsigned i=0;i<4;i++) {
-        asset.palette[i]=index(palette.at(i),6);
-        asset.probability[i]=probability.at(i).get<float>();
+    if(!palette.is_array() || palette.size()!=4)
+        throw std::invalid_argument("Expected four mineral lists");
+    if(version==1) {
+        const auto& probability=source.at("probability");
+        if(!probability.is_array() || probability.size()!=4)
+            throw std::invalid_argument("Expected four legacy mineral weights");
+        for(unsigned i=0;i<4;i++)
+            asset.palette[i]=stockComponent(index(palette.at(i),6),i,probability.at(i).get<float>());
+    } else {
+        asset.octaves=index(source.at("octaves"),21);
+        for(unsigned i=0;i<4;i++) {
+            const auto& list=palette.at(i);
+            if(!list.is_array() || list.empty() || list.size()>maxMinerals)
+                throw std::invalid_argument("Invalid mineral count");
+            auto& target=asset.palette[i];
+            target.clear();
+            for(const auto& item:list) {
+                const auto& rgb=item.at("rgb");
+                if(!rgb.is_array() || rgb.size()!=3)
+                    throw std::invalid_argument("Expected a linear RGB color");
+                target.push_back({rgb.get<std::array<float,3>>(),item.at("probability").get<float>()});
+            }
+        }
     }
     if(!valid(asset)) throw std::invalid_argument("Invalid procedural material values");
     return asset;
@@ -77,18 +102,28 @@ namespace io {
 // references, which Save As embeds to avoid dependencies on another project.
 inline Json encode(const Stack& stack) {
     if(!valid(stack)) throw std::invalid_argument("Invalid terrain material stack");
-    Json assets=Json::array(), layers=Json::array();
+    Json assets=Json::array();
     for(const auto& a:stack.assets) assets.push_back(encode(a));
-    for(const auto& row:stack.layers) {
-        layers.push_back({{"id",core::uuidToString(row.id)},{"name",row.name},
-            {"asset",core::uuidToString(row.asset)},{"field",core::uuidToString(row.field)},
-            {"channel",row.channel},{"weight",row.weight},{"enabled",row.enabled},{"invert",row.invert}});
-    }
-    return {{"version",1},{"fallback",core::uuidToString(stack.fallback)},
-            {"assets",std::move(assets)},{"layers",std::move(layers)}};
+    auto encodeRows=[](const auto& rows,bool distributions) {
+        Json array=Json::array();
+        for(const auto& row:rows) {
+            Json data={{"id",core::uuidToString(row.id)},{"name",row.name},
+                {"field",core::uuidToString(row.field)},{"channel",row.channel},
+                {"weight",row.weight},{"enabled",row.enabled},{"invert",row.invert}};
+            if(distributions) data["uri"]=row.uri;
+            else data["asset"]=core::uuidToString(row.asset);
+            array.push_back(std::move(data));
+        }
+        return array;
+    };
+    return {{"version",2},{"fallback",core::uuidToString(stack.fallback)},
+            {"assets",std::move(assets)},{"layers",encodeRows(stack.layers,false)},
+            {"distributions",encodeRows(stack.distributions,true)}};
 }
 inline Stack readStack(const Json& source,const fs::path& scene) {
-    if(source.at("version")!=1 || !source.at("assets").is_array() || !source.at("layers").is_array())
+    const auto& version=source.at("version");
+    if((version!=1 && version!=2) || !source.at("assets").is_array() || !source.at("layers").is_array() ||
+       (version==2 && !source.at("distributions").is_array()))
         throw std::invalid_argument("Unsupported terrain material stack");
     Stack result;
     result.fallback=identity(source.at("fallback"));
@@ -106,11 +141,16 @@ inline Stack readStack(const Json& source,const fs::path& scene) {
             result.assets.push_back(std::move(asset));
         } else result.assets.push_back(decode(item));
     }
-    for(const auto& row:source.at("layers")) {
-        result.layers.push_back({identity(row.at("id")),row.at("name").get<std::string>(),
-            identity(row.at("asset")),identity(row.at("field"),true),index(row.at("channel"),4),
-            row.at("weight").get<float>(),row.at("enabled").get<bool>(),row.at("invert").get<bool>()});
-    }
+    auto decodeRow=[](const Json& row,bool distribution) {
+        return Assignment{identity(row.at("id")),row.at("name").get<std::string>(),
+            distribution ? 0 : identity(row.at("asset")),identity(row.at("field"),true),
+            index(row.at("channel"),4),row.at("weight").get<float>(),
+            row.at("enabled").get<bool>(),row.at("invert").get<bool>(),
+            distribution ? row.at("uri").get<std::string>() : std::string{}};
+    };
+    for(const auto& row:source.at("layers")) result.layers.push_back(decodeRow(row,false));
+    if(version==2)
+        for(const auto& row:source.at("distributions")) result.distributions.push_back(decodeRow(row,true));
     if(!valid(result)) throw std::invalid_argument("Invalid procedural material reference or layer");
     return result;
 }

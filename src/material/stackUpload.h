@@ -1,5 +1,5 @@
 #pragma once
-#include "material/proceduralAssets.h"
+#include "material/compiledMinerals.h"
 #include "material/contract.h"
 #include "core/geologyFields.h"
 #include <algorithm>
@@ -23,7 +23,7 @@ class StackUpload {
     using Lanes=std::array<Id,4>;
     using Row=std::array<U,32>;
     static U bits(float f) { U u; std::memcpy(&u,&f,4); return u; }
-    static Row encode(const Asset& a) {
+    static Row encode(const Asset& a,isolith::materials::CompiledMinerals& palette) {
         const auto& p=a.params;
         const float values[]={p.clusters,p.jitter,p.rockScale,p.angularity,
             p.fractures,p.stratification,p.scree,p.sediment,
@@ -33,14 +33,14 @@ class StackUpload {
         Row row{};
         std::memcpy(row.data(),values,sizeof values);
         row[19]=a.preset;
-        for(int i=0;i<4;i++) {
-            row[20+i]=a.palette[i];
-            row[24+i]=bits(a.probability[i]);
-        }
+        const auto& spans=palette.add(a);
+        std::copy(spans.begin(),spans.end(),row.begin()+20);
+        row[24]=a.octaves;
         return row;
     }
     static bool equal(const Asset* a,const Asset* b) {
-        return a && b && encode(*a)==encode(*b);
+        return a && b && a->preset==b->preset && a->params==b->params &&
+            a->octaves==b->octaves && a->palette==b->palette;
     }
     static bool standard(const Stack& stack,const Lanes& lanes,bool granite) {
         using namespace isolith::materials;
@@ -162,7 +162,10 @@ class StackUpload {
     template<class Invalidate>
     void invalidateChanged(const Stack& next,Invalidate dirty) const {
         using namespace isolith::materials;
-        if(!equal(find(prior,prior.fallback),find(next,next.fallback))) {
+        // Legacy stacks can contain more than eight enabled assignments.
+        // Toggling a row can move another row across the runtime limit.
+        if(prior.layers.size()>maxLayers || next.layers.size()>maxLayers ||
+           !equal(find(prior,prior.fallback),find(next,next.fallback))) {
             dirty(Point{-1e20f,-1e20f,-1e20f},Point{1e20f,1e20f,1e20f});
             return;
         }
@@ -222,15 +225,17 @@ public:
         if(!upload) return false;
         std::set<Id> required;
         std::vector<Row> rows;
-        rows.push_back(encode(*pm::find(next,next.fallback)));
+        pm::CompiledMinerals palette;
+        rows.push_back(encode(*pm::find(next,next.fallback),palette));
         std::vector<Id> ids{0};
         for(const auto& layer:next.layers) {
+            if(rows.size()>pm::maxLayers) break;
             if(!layer.enabled || layer.weight<=0 || !layer.field) continue;
             const auto d=db.get(layer.field);
             if(!d.id || !d.visible || layer.channel>=unsigned(core::fields::channels(d.role))) continue;
             const Asset* asset=pm::find(next,layer.asset);
             if(!asset) continue;
-            auto row=encode(*asset);
+            auto row=encode(*asset,palette);
             const auto lane=std::find(lanes.begin(),lanes.end(),layer.field);
             if(lane!=lanes.end()) row[29]=U(lane-lanes.begin());
             else {
@@ -248,6 +253,13 @@ public:
         }
         words.assign(4+32*rows.size(),0);
         words[0]=U(rows.size()-1);
+        // Keep palette addresses local to this frame's immutable tail.
+        words[1]=U(words.size());
+        for(const auto& rgb:palette.colors)
+            words.insert(words.end(),{bits(rgb[0]),bits(rgb[1]),bits(rgb[2]),0});
+        words[2]=U(words.size());
+        for(const auto& item:palette.cdf)
+            words.insert(words.end(),{item.color,bits(item.cumulative)});
         for(auto it=masks.begin();it!=masks.end();) {
             if(!required.count(it->first)) it=masks.erase(it);
             else { it->second.append(words); ++it; }

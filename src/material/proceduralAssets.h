@@ -1,5 +1,6 @@
 #pragma once
 #include "scene/uuid.h"
+#include "material/stockMinerals.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -43,14 +44,36 @@ inline bool operator==(const Parameters& a,const Parameters& b) {
 }
 inline bool operator!=(const Parameters& a,const Parameters& b) { return !(a==b); }
 
+// Four independent mineral lists, in linear RGB. They are edited and saved
+// as weights, never as indices into another document's color table.
+inline constexpr unsigned maxMinerals=16, maxLayers=8;
+struct Mineral {
+    std::array<float,3> rgb{};
+    float probability=1;
+    bool operator==(const Mineral& b) const {return rgb==b.rgb && probability==b.probability;}
+};
+using Component=std::vector<Mineral>;
+inline Component stockComponent(unsigned mode,unsigned component,float multiplier=1) {
+    if(mode>=6 || component>=4 || !(multiplier>=0 && multiplier<=2))
+        throw std::invalid_argument("Invalid legacy palette");
+    Component list;
+    for(const auto& item:stock::modes[mode][component])
+        if(item.probability) list.push_back({stock::colors[item.index],item.probability});
+    if(multiplier!=1) {
+        const float total=1+(multiplier-1)*list.front().probability;
+        list.front().probability*=multiplier;
+        for(auto& entry:list) entry.probability/=total;
+    }
+    return list;
+}
 struct Asset {
     Id id=0;
     std::string name;
     unsigned preset=0;
     Parameters params;
-    std::array<unsigned,4> palette{};
-    std::array<float,4> probability{1,1,1,1};
-    auto values() const { return std::tie(id,name,preset,params,palette,probability); }
+    std::array<Component,4> palette;
+    unsigned octaves=20;
+    auto values() const { return std::tie(id,name,preset,params,palette,octaves); }
 };
 struct Assignment {
     Id id=0;
@@ -59,13 +82,15 @@ struct Assignment {
     unsigned channel=0;
     float weight=1;
     bool enabled=true,invert=false;
-    auto values() const { return std::tie(id,name,asset,field,channel,weight,enabled,invert); }
+    std::string uri;  // Placeable asset on distribution layers only.
+    auto values() const { return std::tie(id,name,asset,field,channel,weight,enabled,invert,uri); }
 };
 struct Stack {
     std::vector<Asset> assets;
     std::vector<Assignment> layers;
     Id fallback=0;
-    auto values() const { return std::tie(assets,layers,fallback); }
+    std::vector<Assignment> distributions;
+    auto values() const { return std::tie(assets,layers,fallback,distributions); }
 };
 inline bool operator==(const Asset& a,const Asset& b) {return a.values()==b.values();}
 inline bool operator!=(const Asset& a,const Asset& b) {return !(a==b);}
@@ -82,7 +107,7 @@ inline Asset preset(unsigned index) {
     asset.id=index+1;
     asset.name=names[index];
     asset.preset=index;
-    asset.palette.fill(index);
+    for(unsigned i=0;i<4;i++) asset.palette[i]=stockComponent(index,i);
     return asset;
 }
 inline const Asset* find(const Stack& stack,Id id) {
@@ -95,8 +120,17 @@ inline bool valid(const Asset& a) {
         const float value=a.params.*p.member;
         if(!(value>=p.minimum && value<=2)) return false;
     }
-    for(auto p:a.palette) if(p>=6) return false;
-    for(float p:a.probability) if(!(p>=0 && p<=2)) return false;
+    if(!a.octaves || a.octaves>20) return false;
+    for(const auto& list:a.palette) {
+        if(list.empty() || list.size()>maxMinerals) return false;
+        bool present=false;
+        for(const auto& item:list) {
+            for(float c:item.rgb) if(!(c>=0 && c<=1)) return false;
+            if(!(item.probability>=0 && item.probability<=1)) return false;
+            present|=item.probability>0;
+        }
+        if(!present) return false;
+    }
     return true;
 }
 inline bool valid(const Stack& stack) {
@@ -105,11 +139,44 @@ inline bool valid(const Stack& stack) {
     for(const auto& a:stack.assets)
         if(!valid(a) || !assets.insert(a.id).second) return false;
     if(!assets.count(stack.fallback)) return false;
+    auto validRow=[&](const Assignment& row) {
+        return row.id && rows.insert(row.id).second && !row.name.empty() && row.name.size()<=512 &&
+            row.channel<4 && row.weight>=0 && row.weight<=16;
+    };
     for(const auto& row:stack.layers)
-        if(!row.id || !rows.insert(row.id).second || !assets.count(row.asset) ||
-           row.name.empty() || row.name.size()>512 || row.channel>=4 ||
-           !(row.weight>=0 && row.weight<=16)) return false;
+        if(!validRow(row) || !assets.count(row.asset) || !row.uri.empty()) return false;
+    if(stack.distributions.size()>1024) return false;
+    for(const auto& row:stack.distributions)
+        if(!validRow(row) || row.asset || row.uri.size()>4096 || row.uri.find('\0')!=std::string::npos) return false;
     return true;
+}
+
+// Compile sparse inclusive CDFs once, outside the per-voxel hot path.
+// Keep local ordering (and separate equal-color intervals) to avoid changing
+// mineral identities at existing sites when a neighboring weight is edited.
+template<class Emit>
+inline void forMinerals(const Component& list,Emit emit) {
+    double total=0;
+    for(const auto& item:list) total+=item.probability;
+    double sum=0;
+    for(const auto& item:list) if(item.probability>0) {
+        sum+=item.probability;
+        emit(item.rgb,float(sum/total));
+    }
+}
+struct PreviewPalette {
+    std::array<unsigned,4> count{};
+    std::array<std::array<float,4>,4*maxMinerals> colors{};
+};
+inline PreviewPalette previewPalette(const Asset& asset) {
+    PreviewPalette result;
+    for(unsigned i=0;i<4;i++) {
+        forMinerals(asset.palette[i],[&](const auto& rgb,float cdf) {
+            if(result.count[i]<maxMinerals)
+                result.colors[i*maxMinerals+result.count[i]++]={rgb[0],rgb[1],rgb[2],cdf};
+        });
+    }
+    return result;
 }
 
 // Legacy tag bindings map directly to the four accepted mask lanes. No

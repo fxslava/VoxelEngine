@@ -1,14 +1,16 @@
-// One discrete draw for the terrain assignment interval or an isolated sample.
-float3 geoChooseMineral(uint mode,uint component,float multiplier,
-                        float r,float width,out uint paletteID) {
-    uint2 span=geoModes[mode*4+component];
-    float extra=(multiplier-1.)*geoCDF[span.x].y;
-    r*=1.+extra;
-    paletteID=0;
-    [loop] for(uint k=0;k<span.y;++k) {
-        float2 item=geoCDF[span.x+k];
-        paletteID=uint(item.x);
-        if(k+1==span.y || r<width*(item.y+extra)) break;
+// CompiledMinerals stores a sparse inclusive CDF per component.
+// A binary upper bound skips intervals at exact shared boundaries.
+// Keep the original draw in assignment units to avoid division.
+float3 geoChooseMineral(uint tail,uint span,float r,float width,out uint paletteID) {
+    uint2 offsets=Fields.Load2(tail+4);
+    uint base=tail+4*offsets.y+8*(span>>8);
+    uint lo=0, hi=clamp(span&255,1u,16u)-1;
+    [loop] while(lo<hi) {
+        uint mid=(lo+hi)>>1;
+        float cutoff=asfloat(Fields.Load(base+8*mid+4));
+        if(r<width*cutoff) hi=mid;
+        else lo=mid+1;
     }
-    return geoColors[paletteID];
+    paletteID=Fields.Load(base+8*lo);
+    return asfloat(Fields.Load3(tail+4*offsets.x+16*paletteID));
 }

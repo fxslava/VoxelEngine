@@ -35,12 +35,13 @@ float geoContribution(uint tail,uint row,float3 world,float4 lanes) {
     return max(0.,(mask.w?1.-v:v)*asfloat(mask.z));
 }
 static float geoSurfaceMass;
+static uint geoOctaves;
 float4 geoBlend(float3 world) {
     uint tail=4*Fields.Load(64);
-    uint n=Fields.Load(tail);
+    uint n=min(8u,Fields.Load(tail));
     float4 lanes=geoFieldWeights(world);
     float4 weights=0.;
-    float mass=0.;
+    float mass=0., octaves=0.;
     GeoTuning a=(GeoTuning)0;
     // The last interval is the explicit field-free default material.
     [loop] for(uint i=0;i<=n;++i) {
@@ -60,10 +61,12 @@ float4 geoBlend(float3 world) {
             a.gravel+=w*asfloat(Fields.Load4(row+32));
             a.detail+=w*asfloat(Fields.Load4(row+48));
             a.shade+=w*asfloat(Fields.Load3(row+64));
+            octaves+=w*Fields.Load(row+96);
         }
     }
     geoSurfaceMass=mass;
     float scale=rcp(max(1.,mass));
+    geoOctaves=min(Fields.Load(8),uint(round(octaves*scale)));
     geoTuning.granite=a.granite*scale;
     geoTuning.morph=a.morph*scale;
     geoTuning.deposits=a.deposits*scale;
@@ -79,24 +82,30 @@ float4 geoBlend(float3 world) {
 // interpolation or per-assignment generator evaluation is required.
 float3 geoAssetPalette(float3 anchor,uint component,uint cellID,out uint paletteID) {
     uint tail=4*Fields.Load(64);
-    uint n=geoSurfaceMass>0.?Fields.Load(tail):0;
+    uint n=geoSurfaceMass>0.?min(8u,Fields.Load(tail)):0;
     float3 world=anchor/geoBump.w;
     float4 lanes=0.;
     [branch] if(n) lanes=geoFieldWeights(world);
     float total=0.;
-    [loop] for(uint i=1;i<=n;++i)
-        total+=geoContribution(tail,tail+16+128*i,world,lanes);
+    // A custom mask can require eight sparse lookups. Keep the eight
+    // contributions for the interval selection instead of sampling twice.
+    float4 low=0., high=0.;
+    [loop] for(uint i=0;i<n;++i) {
+        float w=geoContribution(tail,tail+16+128*(i+1),world,lanes);
+        if(i<4) low[i&3]=w;
+        else high[i&3]=w;
+        total+=w;
+    }
     float r=float(cellID>>8)*(1./16777216.)*max(1.,total);
     uint chosen=tail+16;
     float width=max(0.,1.-total);
     [loop] for(uint j=1;j<=n;++j) {
         uint row=tail+16+128*j;
-        float w=geoContribution(tail,row,world,lanes);
+        float w=j<=4?low[(j-1)&3]:high[(j-1)&3];
         if(r<w) { chosen=row; width=w; break; }
         r-=w;
     }
-    uint mode=Fields.Load(chosen+80+4*component);
-    float multiplier=asfloat(Fields.Load(chosen+96+4*component));
-    return geoChooseMineral(mode,component,multiplier,r,width,paletteID);
+    uint span=Fields.Load(chosen+80+4*component);
+    return geoChooseMineral(tail,span,r,width,paletteID);
 }
 #endif

@@ -44,7 +44,9 @@ class StackUpload {
     }
     static bool standard(const Stack& stack,const Lanes& lanes,bool granite) {
         using namespace isolith::materials;
-        if(!stack.fallback) return true; // legacy document
+        // A standalone renderer may still consume legacy fields directly,
+        // before any editor document has been published.
+        if(!stack.fallback || revision()==1) return true;
         auto matches=[&](Id id,unsigned mode) {
             const auto stock=preset(mode);
             return equal(find(stack,id),&stock);
@@ -125,16 +127,37 @@ class StackUpload {
             dirty(Point{-1e20f,-1e20f,-1e20f},Point{1e20f,1e20f,1e20f});
             return;
         }
-        Point lo{1e20f,1e20f,1e20f},hi{-1e20f,-1e20f,-1e20f};
-        for(auto& page:db.directory(d.id)) {
-            const int cell[]={page.key.x,page.key.y,page.key.z};
-            for(int axis=0;axis<3;++axis) {
-                const float p=d.origin[axis]+4.f*cell[axis]*d.pitch();
-                lo[axis]=std::min(lo[axis],p-d.pitch());
-                hi[axis]=std::max(hi[axis],p+5*d.pitch());
+        // Preserve gaps between disconnected islands of the same mask.
+        // Bound each populated octant separately without reading cell data.
+        struct Box {
+            Point lo{1e20f,1e20f,1e20f},hi{-1e20f,-1e20f,-1e20f};
+            void include(const Key& key) {
+                const int cell[]={key.x,key.y,key.z};
+                for(int axis=0;axis<3;++axis) {
+                    lo[axis]=std::min(lo[axis],float(cell[axis]));
+                    hi[axis]=std::max(hi[axis],float(cell[axis]));
+                }
             }
+        };
+        const auto entries=db.directory(d.id);
+        auto present=[&](const auto& page){return !page.constant || page.value[layer.channel]>0;};
+        Box all;
+        for(const auto& page:entries) if(present(page)) all.include(page.key);
+        Box islands[8];
+        for(const auto& page:entries) if(present(page)) {
+            const auto& k=page.key;
+            const int octant=int(2.f*k.x>all.lo[0]+all.hi[0]) |
+                            (int(2.f*k.y>all.lo[1]+all.hi[1])<<1) |
+                            (int(2.f*k.z>all.lo[2]+all.hi[2])<<2);
+            islands[octant].include(k);
         }
-        if(lo[0]<=hi[0]) dirty(lo,hi);
+        for(auto& box:islands) if(box.lo[0]<=box.hi[0]) {
+            for(int axis=0;axis<3;++axis) {
+                box.lo[axis]=d.origin[axis]+(4*box.lo[axis]-1)*d.pitch();
+                box.hi[axis]=d.origin[axis]+(4*box.hi[axis]+5)*d.pitch();
+            }
+            dirty(box.lo,box.hi);
+        }
     }
     template<class Invalidate>
     void invalidateChanged(const Stack& next,Invalidate dirty) const {
@@ -212,10 +235,11 @@ public:
             if(lane!=lanes.end()) row[29]=U(lane-lanes.begin());
             else {
                 row[29]=layer.channel;
-                required.insert(d.id);
-                auto [it,inserted]=masks.try_emplace(d.id);
-                it->second.desc=d;
-                if(inserted || refresh.count(d.id)) it->second.refresh();
+                if(required.insert(d.id).second) {
+                    auto [it,inserted]=masks.try_emplace(d.id);
+                    it->second.desc=d;
+                    if(inserted || refresh.count(d.id)) it->second.refresh();
+                }
             }
             row[30]=bits(layer.weight);
             row[31]=layer.invert;

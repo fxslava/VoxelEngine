@@ -11,15 +11,30 @@ inline bool paintColor(core::fields::Role role) {
 
 // The color row's channel belongs to its optional mask, never its RGB field.
 // Only bind a material brush to fields actually consumed by the stack.
-inline bool editablePaintLayer(PaintTool tool,const isolith::materials::Assignment& row,
-                               const core::fields::Library& db) {
+template<class Database>
+bool editablePaintLayer(PaintTool tool,const isolith::materials::Assignment& row,const Database& db,
+                        const isolith::materials::Stack& stack=isolith::materials::current()) {
     using namespace core::fields;
     if(!row.enabled || row.locked || row.weight<=0 || !row.field) return false;
     const auto d=db.get(row.field);
     if(!d.id || !d.visible || d.locked) return false;
-    if(tool==PaintTool::Terrain)
-        return row.asset && !paintColor(d.role) && d.role!=Role::Vegetation &&
-               row.channel<unsigned(channels(d.role));
+    if(tool==PaintTool::Terrain) {
+        if(!row.asset || paintColor(d.role) || d.role==Role::Vegetation ||
+           row.channel>=unsigned(channels(d.role))) return false;
+        // Imported stacks can exceed the editable layer limit. Match the
+        // first eight enabled, visible assignments packed by StackUpload.
+        if(stack.layers.size()>isolith::materials::maxLayers) {
+            unsigned active=0;
+            for(const auto& other:stack.layers) {
+                if(other.id==row.id) break;
+                if(!other.enabled || !other.field || other.weight<=0) continue;
+                const auto mask=db.get(other.field);
+                if(mask.id && mask.visible && other.channel<unsigned(channels(mask.role)) &&
+                   ++active>=isolith::materials::maxLayers) return false;
+            }
+        }
+        return true;
+    }
     if(tool!=PaintTool::Colorize || !paintColor(d.role)) return false;
     if(!row.mask) return true;
     const auto mask=db.get(row.mask);
@@ -65,6 +80,9 @@ struct PaintVisualization {
             isolate=view.isolate;
             selected=view.selected;
         }
+        // An external render-mode request during a gesture takes effect on
+        // release of this writer, without hiding its field in the meantime.
+        if(mode!=Mode::Lit) priorMode=mode;
         view.visualize(Visualization::Lit);
         if(tool==PaintTool::Mask && field.id && field.visible && !paintColor(field.role)) {
             view.selected=field.id;

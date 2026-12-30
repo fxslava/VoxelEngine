@@ -87,6 +87,10 @@ def optics():
 
 if __name__=='__main__':
     data=dict(excavation=probes(),matched=timing(),coverage=coverage(),rendering=optics())
+    band=stats(reports/'compare-auto-full-1080-band')
+    assert band['intervalZero'] and band['uncapped']
+    data['mountain']={k:band[k] for k in ('cpu','gpu','composition','billboards','materialUs','localMiB')}
+    data['mountain']['fps']=1000/band['cpu'][0]
     (reports/'qualification.json').write_text(json.dumps(data,indent=2))
     print('Excavation and independent assignment checks passed')
     for h,d in data['matched'].items():

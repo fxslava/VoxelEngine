@@ -1,183 +1,183 @@
-<!doctype html>
-<html lang="en">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Vista • Directional response</title>
-<style>
-:root{color-scheme:dark;--ink:#f0f4ee;--dim:#a5b4b5;--line:#364345;--green:#c2eb8c;--gold:#f9c377}
-*{box-sizing:border-box}
-body{margin:0;background:#101718;color:var(--ink);font:15px/1.45 "Segoe UI",system-ui,sans-serif}
-main{max-width:1220px;margin:auto;padding:26px 32px}
-header,.row,.legend{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-header{margin-bottom:20px}
-h1{font-size:clamp(24px,3vw,34px);letter-spacing:-.9px;font-weight:550;margin:4px 0}
-p{margin:0;color:var(--dim)}
-small,label,output,.reading{font-variant-numeric:tabular-nums}
-small{font-size:12px;letter-spacing:1.6px;text-transform:uppercase;color:var(--green)}
-select,button{border:1px solid var(--line);color:var(--ink);padding:9px 13px;border-radius:7px;background:#1a2527;cursor:pointer;font:inherit}
-button:hover,select:hover{border-color:var(--dim)}
-button[aria-pressed=true]{color:#202b23;background:var(--green);border-color:var(--green)}
-section{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(300px,.83fr);gap:14px}
-article,aside{background:#162022;border:1px solid var(--line);border-radius:12px;overflow:hidden}
-figure{margin:0;background:#000;display:grid;place-items:center}
-canvas{display:block;width:100%}
-figure canvas{width:min(100%,43vh);aspect-ratio:1}
-article .row{padding:14px 16px}
-h2{font-size:16px;font-weight:550;margin:0}
-.reading{font-size:21px;font-weight:550;color:var(--green)}
-#fit{color:var(--gold)}
-aside{padding:18px;display:flex;flex-direction:column;justify-content:space-between;gap:11px}
-label{display:block}
-input{display:block;width:100%;margin:11px 0 0;accent-color:var(--green);cursor:pointer}
-output{color:var(--green)}
-.preset{display:flex;gap:5px}
-.preset button{flex:1;padding:8px 4px;font-size:14px}
-.info{font-size:13px;color:var(--dim);padding-top:12px;border-top:1px solid var(--line)}
-.legend{justify-content:flex-start;gap:18px;font-size:14px}
-.legend span:before{content:"";display:inline-block;width:17px;height:3px;vertical-align:middle;background:var(--green);margin-right:7px}
-.legend span+span:before{background:var(--gold)}
-#plot{height:140px;margin:10px 0 5px;cursor:crosshair;touch-action:none}
-.chart{margin-top:16px;padding:14px 18px 7px}
-footer{padding-top:14px;font-size:13px;max-width:1050px}
-@media(max-width:920px){section{grid-template-columns:1fr 1fr}aside{grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr}main{padding:18px}article .row{padding:9px}}
-@media(max-width:560px){section{gap:6px}h2{font-size:14px}aside{display:flex}main{padding:12px}.chart{padding:10px}}
-</style>
-<main>
-<header>
-<div><small>ISOLITH &nbsp; / &nbsp; Wave 15.3 &nbsp; / &nbsp; 02</small>
-<h1>How the canopy catches light</h1>
-<p>Move the light around a fixed patch, then change the viewing elevation.</p></div>
-<select id="species" aria-label="Species"><option value="0">Tall grass</option><option value="1">Flowering grass</option><option value="2">Fern</option></select>
-</header>
-<section>
-<article><figure><canvas id="mesh" aria-label="Shaded LOD 0 geometry"></canvas></figure>
-<div class="row"><h2>Geometry · LOD 0</h2><span id="ref" class="reading"></span></div></article>
-<article><figure><canvas id="vista" aria-label="Filtered canopy with fitted response"></canvas></figure>
-<div class="row"><h2>Vista · four-term fit</h2><span id="fit" class="reading"></span></div></article>
-<aside>
-<div class="preset"><button>Daylight</button><button>Grazing</button><button>Backlight</button></div>
-<label><span class="row">Light azimuth <output id="ao"></output></span>
-<input id="az" type="range" min="0" max="360" step=".1"></label>
-<label><span class="row">Light elevation <output id="lo"></output></span>
-<input id="light" type="range" min="0" max="4" step=".01"></label>
-<label><span class="row">View elevation <output id="vo"></output></span>
-<input id="view" type="range" min="0" max="4" step="1" value="1"></label>
-<label><span class="row">Display exposure <output id="eo"></output></span>
-<input id="ev" type="range" min="-1" max="5" value="2.5" step=".1"></label>
-<label><span class="row">Vista filter <output id="fo"></output></span>
-<input id="filter" type="range" min="0" max="3" step="1" value="1"></label>
-<div class="info" id="meta"></div>
-</aside>
-</section>
-<article class="chart">
-<div class="row" style="padding:0"><h2>Directional response by relative azimuth</h2>
-<div class="legend"><span>Geometry</span><span>Vista</span></div></div>
-<canvas id="plot" aria-label="Directional response curve. Drag to move the light."></canvas>
-</article>
-<footer><p>Each number is outgoing luminance × π per unit visible albedo and unit white beam. The reference interpolates 45 CPU depth captures per view from a held-out planting seed. Dots mark the sampled azimuths. The fit shades an adjustable area average of the same unlit projection to isolate directional error. It omits terrain, sky, the editor’s procedural grain and post-processing. Exposure affects both pictures equally. Zero degrees places the source on the viewer’s side.</p></footer>
-</main>
-<script>
-const sources=/*CAPTURES*/;
-const el=id=>document.getElementById(id), rad=Math.PI/180;
-const fmt=x=>x.toFixed(3), degrees=x=>(Math.asin(x)/rad).toFixed(1)+'°';
-const decode=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
-const buttons=[...document.querySelectorAll('button')];
-let asset, view, indices, rgb, factors, average, size, step;
-function load(){
-  asset=sources[+el('species').value]; size=asset.size;
-  view=asset.views[+el('view').value];
-  indices=new Uint16Array(decode(view.pixels).buffer);
-  rgb=decode(view.rgb); factors=decode(view.factors); step=2**el('filter').value;
-  average=new Float32Array(size*size*3/(step*step));
-  const xs=indices.map(p=>p%size), ys=indices.map(p=>Math.floor(p/size));
-  const dx=Math.floor((size-1-Math.max(...xs)-Math.min(...xs))/2);
-  const dy=Math.floor((size-1-Math.max(...ys)-Math.min(...ys))/2);
-  indices=indices.map(p=>p+dx+size*dy);
-  el('fo').textContent=step+' × '+step;
-  for(let i=0;i<indices.length;i++){
-    const p=indices[i], block=Math.floor(p%size/step)+Math.floor(p/size/step)*size/step;
-    for(let k=0;k<3;k++) average[block*3+k]+=rgb[i*3+k]/(step*step);
-  }
-  el('mesh').width=el('mesh').height=size;
-  el('vista').width=el('vista').height=size/step;
-  render();
-}
-function sample(angle){
-  const u=(angle-asset.offset+360)%360/40, t=+el('light').value;
-  const a=Math.floor(u), b=Math.floor(t), j=Math.min(b+1,4), g=u-a, h=t-b;
-  return {ix:[9*b+a,9*b+(a+1)%9,9*j+a,9*j+(a+1)%9],
-          w:[(1-g)*(1-h),g*(1-h),(1-g)*h,g*h]};
-}
-function measured(angle){
-  const {ix,w}=sample(angle);
-  return ix.reduce((s,k,i)=>s+view.reference[k]*w[i],0);
-}
-function fitted(angle){
-  const m=.1+.2*el('light').value, n=.1+.2*el('view').value;
-  const d=m*n+Math.sqrt((1-m*m)*(1-n*n))*Math.cos(angle*rad);
-  const c=asset.c;
-  return c[0]*m+c[1]+c[2]*Math.max(-d,0)**4+c[3]*(.5+.5*d)**2;
-}
-function draw(id,values,scale,locations){
-  const canvas=el(id), ctx=canvas.getContext('2d'), img=ctx.createImageData(canvas.width,canvas.height);
-  const exposure=2**el('ev').value/255;
-  for(let i=0;i<values.length/3;i++){
-    const dest=(locations?locations[i]:i)*4;
-    const gain=scale(i)*exposure;
-    for(let k=0;k<3;k++){
-      const x=values[3*i+k]*gain;
-      img.data[dest+k]=255*(x/(1+x))**(1/2.2);
-    }
-    img.data[dest+3]=255;
-  }
-  ctx.putImageData(img,0,0);
-}
-function chart(){
-  const p=el('plot'), w=p.clientWidth, h=p.clientHeight, d=devicePixelRatio;
-  p.width=Math.round(w*d);p.height=Math.round(h*d);
-  const ctx=p.getContext('2d');ctx.scale(d,d);
-  const X=a=>38+(w-58)*a/360, Y=v=>h-24-(h-34)*v/.75;
-  function line(x,y,u,v,color,width=1){
-    ctx.beginPath();ctx.strokeStyle=color;ctx.lineWidth=width;
-    ctx.moveTo(x,y);ctx.lineTo(u,v);ctx.stroke();
-  }
-  ctx.font='12px Segoe UI, sans-serif';ctx.fillStyle='#a5b4b5';ctx.textAlign='right';
-  for(let v=0;v<=.75;v+=.25){
-    line(X(0),Y(v),X(360),Y(v),'#344244');
-    ctx.fillText(v.toFixed(2),30,Y(v)+4);
-  }
-  ctx.textAlign='center';
-  for(let a=0;a<=360;a+=90)ctx.fillText(a+'°',X(a),h-4);
-  const a=+el('az').value;
-  line(X(a),Y(0),X(a),Y(.75),'#83918e');
-  for(const [f,c] of [[measured,'#c2eb8c'],[fitted,'#f9c377']]){
-    ctx.strokeStyle=ctx.fillStyle=c;ctx.beginPath();ctx.lineWidth=2;
-    for(let x=0;x<=360;x++)ctx.lineTo(X(x),Y(f(x)));ctx.stroke();
-    function dot(x,r){ctx.beginPath();ctx.arc(X(x),Y(f(x)),r,0,2*Math.PI);ctx.fill()}
-    if(f===measured)for(let i=0;i<9;i++)dot(asset.offset+i*40,3);
-    dot(a,5);
-  }
-}
-function render(){
-  const a=+el('az').value, m=measured(a), v=fitted(a), {ix,w}=sample(a);
-  const n=indices.length;
-  draw('mesh',rgb,i=>(w[0]*factors[ix[0]*n+i]+w[1]*factors[ix[1]*n+i]+
-                      w[2]*factors[ix[2]*n+i]+w[3]*factors[ix[3]*n+i])/255,indices);
-  draw('vista',average,()=>v);
-  for(const [id,x] of Object.entries({ao:a.toFixed(1)+'°',lo:degrees(.1+.2*el('light').value),
-      vo:degrees(.1+.2*el('view').value),eo:(+el('ev').value).toFixed(1)+' EV',ref:fmt(m),fit:fmt(v)}))
-    el(id).textContent=x;
-  el('meta').textContent='Absolute error '+fmt(Math.abs(v-m))+'  ·  '+fmt(view.area)+' m² projected';
-  buttons.forEach((b,i)=>b.setAttribute('aria-pressed',a===(i===2?184.4:24.4)&&+el('light').value===(i===0?4:0)));
-  chart();
-}
-buttons.forEach((b,i)=>b.onclick=()=>{el('az').value=i===2?184.4:24.4;el('light').value=i===0?4:0;render()});
-for(const id of ['species','view','filter'])el(id).oninput=load;
-for(const id of ['light','az','ev'])el(id).oninput=render;
-el('plot').onpointerdown=e=>{e.currentTarget.setPointerCapture(e.pointerId);scrub(e)};
-el('plot').onpointermove=e=>{if(e.buttons)scrub(e)};
-function scrub(e){el('az').value=(e.offsetX-38)*360/(e.currentTarget.clientWidth-58);render()}
-window.onresize=chart;
-el('az').value=24.4;el('light').value=4;load();
-</script>
-</html>
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vista • Directional response</title>
+<style>
+:root{color-scheme:dark;--ink:#f0f4ee;--dim:#a5b4b5;--line:#364345;--green:#c2eb8c;--gold:#f9c377}
+*{box-sizing:border-box}
+body{margin:0;background:#101718;color:var(--ink);font:15px/1.45 "Segoe UI",system-ui,sans-serif}
+main{max-width:1220px;margin:auto;padding:26px 32px}
+header,.row,.legend{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{margin-bottom:20px}
+h1{font-size:clamp(24px,3vw,34px);letter-spacing:-.9px;font-weight:550;margin:4px 0}
+p{margin:0;color:var(--dim)}
+small,label,output,.reading{font-variant-numeric:tabular-nums}
+small{font-size:12px;letter-spacing:1.6px;text-transform:uppercase;color:var(--green)}
+select,button{border:1px solid var(--line);color:var(--ink);padding:9px 13px;border-radius:7px;background:#1a2527;cursor:pointer;font:inherit}
+button:hover,select:hover{border-color:var(--dim)}
+button[aria-pressed=true]{color:#202b23;background:var(--green);border-color:var(--green)}
+section{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(300px,.83fr);gap:14px}
+article,aside{background:#162022;border:1px solid var(--line);border-radius:12px;overflow:hidden}
+figure{margin:0;background:#000;display:grid;place-items:center}
+canvas{display:block;width:100%}
+figure canvas{width:min(100%,43vh);aspect-ratio:1}
+article .row{padding:14px 16px}
+h2{font-size:16px;font-weight:550;margin:0}
+.reading{font-size:21px;font-weight:550;color:var(--green)}
+#fit{color:var(--gold)}
+aside{padding:18px;display:flex;flex-direction:column;justify-content:space-between;gap:11px}
+label{display:block}
+input{display:block;width:100%;margin:11px 0 0;accent-color:var(--green);cursor:pointer}
+output{color:var(--green)}
+.preset{display:flex;gap:5px}
+.preset button{flex:1;padding:8px 4px;font-size:14px}
+.info{font-size:13px;color:var(--dim);padding-top:12px;border-top:1px solid var(--line)}
+.legend{justify-content:flex-start;gap:18px;font-size:14px}
+.legend span:before{content:"";display:inline-block;width:17px;height:3px;vertical-align:middle;background:var(--green);margin-right:7px}
+.legend span+span:before{background:var(--gold)}
+#plot{height:140px;margin:10px 0 5px;cursor:crosshair;touch-action:none}
+.chart{margin-top:16px;padding:14px 18px 7px}
+footer{padding-top:14px;font-size:13px;max-width:1050px}
+@media(max-width:920px){section{grid-template-columns:1fr 1fr}aside{grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr}main{padding:18px}article .row{padding:9px}}
+@media(max-width:560px){section{gap:6px}h2{font-size:14px}aside{display:flex}main{padding:12px}.chart{padding:10px}}
+</style>
+<main>
+<header>
+<div><small>ISOLITH &nbsp; / &nbsp; Wave 15.3 &nbsp; / &nbsp; 02</small>
+<h1>How the canopy catches light</h1>
+<p>Move the light around a fixed patch, then change the viewing elevation.</p></div>
+<select id="species" aria-label="Species"><option value="0">Tall grass</option><option value="1">Flowering grass</option><option value="2">Fern</option></select>
+</header>
+<section>
+<article><figure><canvas id="mesh" aria-label="Shaded LOD 0 geometry"></canvas></figure>
+<div class="row"><h2>Geometry · LOD 0</h2><span id="ref" class="reading"></span></div></article>
+<article><figure><canvas id="vista" aria-label="Filtered canopy with fitted response"></canvas></figure>
+<div class="row"><h2>Vista · four-term fit</h2><span id="fit" class="reading"></span></div></article>
+<aside>
+<div class="preset"><button>Daylight</button><button>Grazing</button><button>Backlight</button></div>
+<label><span class="row">Light azimuth <output id="ao"></output></span>
+<input id="az" type="range" min="0" max="360" step=".1"></label>
+<label><span class="row">Light elevation <output id="lo"></output></span>
+<input id="light" type="range" min="0" max="4" step=".01"></label>
+<label><span class="row">View elevation <output id="vo"></output></span>
+<input id="view" type="range" min="0" max="4" step="1" value="1"></label>
+<label><span class="row">Display exposure <output id="eo"></output></span>
+<input id="ev" type="range" min="-1" max="5" value="2.5" step=".1"></label>
+<label><span class="row">Vista filter <output id="fo"></output></span>
+<input id="filter" type="range" min="0" max="3" step="1" value="1"></label>
+<div class="info" id="meta"></div>
+</aside>
+</section>
+<article class="chart">
+<div class="row" style="padding:0"><h2>Directional response by relative azimuth</h2>
+<div class="legend"><span>Geometry</span><span>Vista</span></div></div>
+<canvas id="plot" aria-label="Directional response curve. Drag to move the light."></canvas>
+</article>
+<footer><p>Each number is outgoing luminance × π per unit visible albedo and unit white beam. The reference interpolates 45 CPU depth captures per view from a held-out planting seed. Dots mark the sampled azimuths. The fit shades an adjustable area average of the same unlit projection to isolate directional error. It omits terrain, sky, the editor’s procedural grain and post-processing. Exposure affects both pictures equally. Zero degrees places the source on the viewer’s side.</p></footer>
+</main>
+<script>
+const sources=/*CAPTURES*/;
+const el=id=>document.getElementById(id), rad=Math.PI/180;
+const fmt=x=>x.toFixed(3), degrees=x=>(Math.asin(x)/rad).toFixed(1)+'°';
+const decode=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+const buttons=[...document.querySelectorAll('button')];
+let asset, view, indices, rgb, factors, average, size, step;
+function load(){
+  asset=sources[+el('species').value]; size=asset.size;
+  view=asset.views[+el('view').value];
+  indices=new Uint16Array(decode(view.pixels).buffer);
+  rgb=decode(view.rgb); factors=decode(view.factors); step=2**el('filter').value;
+  average=new Float32Array(size*size*3/(step*step));
+  const xs=indices.map(p=>p%size), ys=indices.map(p=>Math.floor(p/size));
+  const dx=Math.floor((size-1-Math.max(...xs)-Math.min(...xs))/2);
+  const dy=Math.floor((size-1-Math.max(...ys)-Math.min(...ys))/2);
+  indices=indices.map(p=>p+dx+size*dy);
+  el('fo').textContent=step+' × '+step;
+  for(let i=0;i<indices.length;i++){
+    const p=indices[i], block=Math.floor(p%size/step)+Math.floor(p/size/step)*size/step;
+    for(let k=0;k<3;k++) average[block*3+k]+=rgb[i*3+k]/(step*step);
+  }
+  el('mesh').width=el('mesh').height=size;
+  el('vista').width=el('vista').height=size/step;
+  render();
+}
+function sample(angle){
+  const u=(angle-asset.offset+360)%360/40, t=+el('light').value;
+  const a=Math.floor(u), b=Math.floor(t), j=Math.min(b+1,4), g=u-a, h=t-b;
+  return {ix:[9*b+a,9*b+(a+1)%9,9*j+a,9*j+(a+1)%9],
+          w:[(1-g)*(1-h),g*(1-h),(1-g)*h,g*h]};
+}
+function measured(angle){
+  const {ix,w}=sample(angle);
+  return ix.reduce((s,k,i)=>s+view.reference[k]*w[i],0);
+}
+function fitted(angle){
+  const m=.1+.2*el('light').value, n=.1+.2*el('view').value;
+  const d=m*n+Math.sqrt((1-m*m)*(1-n*n))*Math.cos(angle*rad);
+  const c=asset.c;
+  return c[0]*m+c[1]+c[2]*Math.max(-d,0)**4+c[3]*(.5+.5*d)**2;
+}
+function draw(id,values,scale,locations){
+  const canvas=el(id), ctx=canvas.getContext('2d'), img=ctx.createImageData(canvas.width,canvas.height);
+  const exposure=2**el('ev').value/255;
+  for(let i=0;i<values.length/3;i++){
+    const dest=(locations?locations[i]:i)*4;
+    const gain=scale(i)*exposure;
+    for(let k=0;k<3;k++){
+      const x=values[3*i+k]*gain;
+      img.data[dest+k]=255*(x/(1+x))**(1/2.2);
+    }
+    img.data[dest+3]=255;
+  }
+  ctx.putImageData(img,0,0);
+}
+function chart(){
+  const p=el('plot'), w=p.clientWidth, h=p.clientHeight, d=devicePixelRatio;
+  p.width=Math.round(w*d);p.height=Math.round(h*d);
+  const ctx=p.getContext('2d');ctx.scale(d,d);
+  const X=a=>38+(w-58)*a/360, Y=v=>h-24-(h-34)*v/.75;
+  function line(x,y,u,v,color,width=1){
+    ctx.beginPath();ctx.strokeStyle=color;ctx.lineWidth=width;
+    ctx.moveTo(x,y);ctx.lineTo(u,v);ctx.stroke();
+  }
+  ctx.font='12px Segoe UI, sans-serif';ctx.fillStyle='#a5b4b5';ctx.textAlign='right';
+  for(let v=0;v<=.75;v+=.25){
+    line(X(0),Y(v),X(360),Y(v),'#344244');
+    ctx.fillText(v.toFixed(2),30,Y(v)+4);
+  }
+  ctx.textAlign='center';
+  for(let a=0;a<=360;a+=90)ctx.fillText(a+'°',X(a),h-4);
+  const a=+el('az').value;
+  line(X(a),Y(0),X(a),Y(.75),'#83918e');
+  for(const [f,c] of [[measured,'#c2eb8c'],[fitted,'#f9c377']]){
+    ctx.strokeStyle=ctx.fillStyle=c;ctx.beginPath();ctx.lineWidth=2;
+    for(let x=0;x<=360;x++)ctx.lineTo(X(x),Y(f(x)));ctx.stroke();
+    function dot(x,r){ctx.beginPath();ctx.arc(X(x),Y(f(x)),r,0,2*Math.PI);ctx.fill()}
+    if(f===measured)for(let i=0;i<9;i++)dot(asset.offset+i*40,3);
+    dot(a,5);
+  }
+}
+function render(){
+  const a=+el('az').value, m=measured(a), v=fitted(a), {ix,w}=sample(a);
+  const n=indices.length;
+  draw('mesh',rgb,i=>(w[0]*factors[ix[0]*n+i]+w[1]*factors[ix[1]*n+i]+
+                      w[2]*factors[ix[2]*n+i]+w[3]*factors[ix[3]*n+i])/255,indices);
+  draw('vista',average,()=>v);
+  for(const [id,x] of Object.entries({ao:a.toFixed(1)+'°',lo:degrees(.1+.2*el('light').value),
+      vo:degrees(.1+.2*el('view').value),eo:(+el('ev').value).toFixed(1)+' EV',ref:fmt(m),fit:fmt(v)}))
+    el(id).textContent=x;
+  el('meta').textContent='Absolute error '+fmt(Math.abs(v-m))+'  ·  '+fmt(view.area)+' m² projected';
+  buttons.forEach((b,i)=>b.setAttribute('aria-pressed',a===(i===2?184.4:24.4)&&+el('light').value===(i===0?4:0)));
+  chart();
+}
+buttons.forEach((b,i)=>b.onclick=()=>{el('az').value=i===2?184.4:24.4;el('light').value=i===0?4:0;render()});
+for(const id of ['species','view','filter'])el(id).oninput=load;
+for(const id of ['light','az','ev'])el(id).oninput=render;
+el('plot').onpointerdown=e=>{e.currentTarget.setPointerCapture(e.pointerId);scrub(e)};
+el('plot').onpointermove=e=>{if(e.buttons)scrub(e)};
+function scrub(e){el('az').value=(e.offsetX-38)*360/(e.currentTarget.clientWidth-58);render()}
+window.onresize=chart;
+el('az').value=24.4;el('light').value=4;load();
+</script>
+</html>

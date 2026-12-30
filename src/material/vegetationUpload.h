@@ -1,6 +1,6 @@
 #pragma once
 #include "material/geologySource.h"
-#include "material/vegetation.h"
+#include "material/vistaMix.h"
 #include "core/grassSettings.h"
 #include <cstdlib>
 
@@ -119,6 +119,11 @@ class VegetationUpload {
             words[i]=U(words.size());
             for(size_t t=0;t<m.albedo.size();++t)
                 words.insert(words.end(),{m.albedo[t],m.normalTint[t]});
+            if(!m.vista.empty()) {
+                if(m.vista.size()!=m.albedo.size()) throw std::invalid_argument("Invalid Vista channel");
+                words[i+3]=U(words.size());
+                words.insert(words.end(),m.vista.begin(),m.vista.end());
+            }
             i+=4;
         }
         return start;
@@ -217,6 +222,7 @@ class VegetationUpload {
 public:
     // 32 FP32 optical moments, support-proof epoch, four grain words.
     static constexpr U stride=148;
+    bool compact=false;
     std::vector<U> words;
     uint64_t generation=0;
     template<class Resolve>
@@ -284,7 +290,20 @@ public:
         std::set<Id> used;
         std::map<std::string,U> images;
         if(rebound || reset) ++supportEpoch;
-        words.assign(36+32*32+1,0);
+        // At byte 4240 keep the proof epoch. The following words select
+        // the per-assignment table and the pre-integrated slope intervals.
+        words.assign(36+32*32+8,0);
+        struct Layer {
+            const isolith::vegetation::Footprint* fp;
+            std::shared_ptr<const Asset> owner;
+            VistaMix::V rgb;
+            float slope,depth,weight;
+            bool blade;
+        };
+        std::vector<Layer> layers;
+        std::set<float> slopes;
+        compact=voxel && heightMask.empty();
+        float minY=-1e30f,maxY=1e30f;
         words[36+32*32]=supportEpoch;
         const float spacing=voxel ? pagePitch/(16*std::clamp(std::round(pagePitch/(16*latticePitch())),1.f,32.f)) : latticePitch();
         if(!heightMask.empty()) {
@@ -345,11 +364,57 @@ public:
             reach=std::max(reach,size*(blade?.2f:std::hypot(.5f*fp.width+std::abs(fp.centerX),
                                                            .5f*fp.depth+std::abs(fp.centerZ))));
             const U index=words[0]++;
+            auto unpack=[](U u){float x; std::memcpy(&x,&u,4);return x;};
+            auto square=[](float a,float b){return (a*a+b*b+a*b)/3.f;};
+            const float area=blade?.058f:fp.width*fp.depth*unpack(v[26]);
+            const float depth=area*square(r.scaleMin,r.scaleMax)*square(unpack(v[18]),unpack(v[19]))/(spacing*spacing);
+            VistaMix::V pigment{};
+            for(int k=0;k<3;k++) pigment[k]=blade?float((words[2]>>(8*k))&255)/255:unpack(v[29+k]);
+            float admission=1;
+            if(v[0]) {
+                auto& m=masks.at(r.field);
+                if(!m.pages.empty()) compact=false;
+                auto& base=m.desc.fallback;
+                admission=r.densityOverride?base[0]+1-base[1]:base[r.channel];
+                if(r.invert) admission=1-admission;
+            }
+            if(v[2]&32) admission=0;
+            // Only fold spatially uniform rules. Any field publication
+            // re-evaluates this proof before the next ring is bound.
+            if(v[1] || r.slopeMin!=0 || r.elevationMin> -100000 || r.elevationMax<100000)
+                compact=false;
+            minY=std::max(minY,r.elevationMin);
+            maxY=std::min(maxY,r.elevationMax);
+            layers.push_back({&fp,a,pigment,unpack(v[5]),depth,std::clamp(admission*r.weight,0.f,1.f),blade});
+            slopes.insert(unpack(v[5]));
             // A conservative signed normal lookup avoids scanning every
             // species on wall and ceiling pixels. Exact limits follow in PS.
             for(U i=0;i<32;i++) if((i+1)/16.f-1>=cosine(r.slopeMax) && i/16.f-1<=cosine(r.slopeMin))
                 words[4+i]|=1u<<index;
             std::copy(v.begin(),v.end(),words.begin()+36+32*index);
+        }
+        words[1061]=U(words.size())*4;
+        for(U i=0;i<layers.size();++i) {
+            auto& l=layers[i];
+            VistaMix mix;
+            mix.add(*l.fp,l.rgb,l.depth,144+128*i,l.blade);
+            mix.append(words);
+        }
+        words[1062]=U(words.size())*4;
+        words[1063]=U(slopes.size());
+        words[1064]=bits(minY); words[1065]=bits(maxY);
+        if(compact) for(float gate:slopes) {
+            VistaMix mix;
+            float grass=0;
+            for(U i=0;i<layers.size();++i) {
+                auto& l=layers[i];
+                if(l.slope>gate) continue;
+                float w=l.weight;
+                if(l.blade) { w=std::min(w,1-grass); grass+=w; }
+                mix.add(*l.fp,l.rgb,l.depth*w,144+128*i,l.blade);
+            }
+            mix.append(words);
+            words[words.size()-VistaMix::words+17]=bits(gate);
         }
         for(auto it=masks.begin();it!=masks.end();)
             if(!used.count(it->first)) it=masks.erase(it); else ++it;

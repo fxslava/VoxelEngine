@@ -5,6 +5,7 @@
 #include "core/fields.h"
 #include "core/profiler.h"
 #include "material/contract.h"
+#include "material/proceduralAssets.h"
 #include "scene/components.h"
 #include "scene/transform.h"
 #include <algorithm>
@@ -92,8 +93,58 @@ WorldBounds entityBox(EditorScene& scene, entt::entity e) {
     return box;
 }
 
+// Inspect the same first eight visible geology masks as the stack upload.
+// A distribution override is a premultiplied painted contribution and its
+// coverage. The GPU still evaluates slope, exterior and placement rules.
+Json materialAt(const Json& a) {
+    namespace pm = isolith::materials;
+    const auto p=point(a,"position");
+    const auto& stack=pm::current();
+    auto& library=core::fields::library();
+    Json layers=Json::array(), distributions=Json::array();
+    auto assetName=[&](uint64_t id) {
+        const auto* asset=pm::find(stack,id);
+        return asset ? asset->name : std::string{};
+    };
+    float total=0;
+    for (const auto& layer:stack.layers) {
+        if (layers.size()>=pm::maxLayers) break;
+        if (!layer.enabled || layer.weight<=0 || !layer.field) continue;
+        const auto d=library.get(layer.field);
+        if (!d.id || !d.visible || layer.channel>=unsigned(core::fields::channels(d.role))) continue;
+        const auto mask=library.sample(layer.field,p)[layer.channel];
+        const auto weight=(layer.invert ? 1-mask : mask)*layer.weight;
+        total+=weight;
+        layers.push_back({{"id",std::to_string(layer.id)},{"asset",assetName(layer.asset)},
+                          {"field",std::to_string(layer.field)},{"weight",weight}});
+    }
+    for (auto& layer:layers)
+        layer["weight"]=layer.at("weight").get<float>()/(std::max)(1.f,total);
+    const auto offset=a.contains("offset") ? option(a,"offset",0,1024) : 0;
+    const auto limit=a.contains("limit") ? option(a,"limit",1,32) : 8;
+    for (size_t i=offset;i<stack.distributions.size() && i<size_t(offset+limit);++i) {
+        const auto& row=stack.distributions[i];
+        Json entry={{"id",std::to_string(row.id)},{"name",row.name},{"enabled",row.enabled},
+                    {"exterior",row.exterior},{"weight",row.weight},{"override",row.densityOverride}};
+        if (row.field) {
+            const auto d=library.get(row.field);
+            entry["field"]=std::to_string(row.field);
+            if (d.id && d.visible && row.channel<unsigned(core::fields::channels(d.role))) {
+                const auto values=library.sample(row.field,p);
+                entry["mask"]=row.invert ? 1-values[row.channel] : values[row.channel];
+                if (row.densityOverride) entry["coverage"]=values[1];
+            }
+        }
+        distributions.push_back(std::move(entry));
+    }
+    return {{"layers",layers},{"fallback",assetName(stack.fallback)},{"fallbackWeight",(std::max)(0.f,1-total)},
+            {"voxelPlacement",stack.voxelPlacement},{"distributions",distributions},
+            {"distributionCount",stack.distributions.size()}};
+}
+
 Json semantic(EditorScene& scene, const Json& a) {
     const auto op=a.at("op").get<std::string>();
+    if (op=="material") return materialAt(a);
     if (op=="field") {
         auto& library=core::fields::library();
         auto id=idOf(a);
@@ -304,7 +355,9 @@ Json viewState(const EditorCamera& camera, const LightingSettings& s, const Edit
 }
 
 Json spatialSchema() {
-    Json looks=Json::object();
+    Json looks=Json::object(), modes=Json::array();
+    for (unsigned i=0;i<=unsigned(renderer::ViewportRenderMode::Depth);++i)
+        modes.push_back(renderer::kViewportRenderModeNames[i]);
     for (unsigned i=0;i<std::size(lighting::looks);++i) looks[std::to_string(i+1)]=lighting::looks[i];
     return {{"ok",true},{"units","world XYZ metres, Y up, degrees (yaw +Z to +X, pitch down)"},
         {"view",{{"get",true},{"frame","id? or selection"},{"capture","name, width? 32..8192 max, returns PNG path"},
@@ -312,13 +365,13 @@ Json spatialSchema() {
                          {"look",looks},{"cameraLight",{"off","fill","flashlight","auto"}},
                          {"simplified","boolean"},{"quality","0..3"},{"exposure","-8..8 EV"},
                          {"lightingView","0..12"},{"diagnostic","0..8"},
-                         {"mode",renderer::kViewportRenderModeNames},
+                         {"mode",modes},
                          {"section","null | {axis:0..2, plane, positive?}"},
                          {"isolation","null | {min, max, inverted?}"}}}}},
         {"query",{{"raycast","origin direction distance?"},{"height","origin distance? (-Y)"},
                   {"clearance","origin distance? (+/-Y from air)"},{"nearest","origin distance? (six axes)"},
                   {"density","position -> closest LOD0 sample, solid above 127"},{"field","id position"},
-                  {"bounds","id"},{"nearby","position radius offset? limit?"},{"overlap","min max offset? limit?"},
+                  {"material","position offset? limit?"},{"bounds","id"},{"nearby","position radius offset? limit?"},{"overlap","min max offset? limit?"},
                   {"batch","queries[1..128], ordered, no nesting"}}},
         {"status",{{"get",true},{"wait","frame?, revision?, assets?, terrain? (minimum frame/revision)"}}}};
 }
@@ -366,7 +419,7 @@ Json McpDispatcher::spatial(const std::string& tool, const Json& a, uint64_t tic
         // A timed-out or disconnected client no longer owns the worker.
         state.cancel.store(true);
         if (state.work.wait_for(poll)==std::future_status::ready) {
-            state.work={};
+            state.work=std::future<Json>{};
             state.source.reset();
         }
     }
@@ -380,6 +433,11 @@ Json McpDispatcher::spatial(const std::string& tool, const Json& a, uint64_t tic
         const bool editing=app.terrainPanel.busy() || !app.voxelWorld.snapshotReady();
         const bool ready=app.bootStage==BootStage::Ready && !scene.fileBusy() && !renderer.isDeviceLost();
         if (op=="wait") {
+            for (auto key:{"frame","revision"}) {
+                if (a.contains(key) && !a.at(key).is_number_unsigned() &&
+                    (!a.at(key).is_number_integer() || a.at(key).get<int64_t>()<0))
+                    throw std::invalid_argument("Expected nonnegative integer frame or revision");
+            }
             if (!ready || g.frame<a.value("frame",uint64_t{}) || rev<a.value("revision",uint64_t{}) ||
                 (a.value("assets",false) && loading) || (a.value("terrain",false) && (editing || baking)))
                 return deferred();
@@ -438,7 +496,7 @@ Json McpDispatcher::spatial(const std::string& tool, const Json& a, uint64_t tic
         state.work=std::async(std::launch::async,
             [sample=std::move(sample),cancel=&state.cancel,grid,batch,
              queries=std::move(queries),results=std::move(results)]() mutable {
-                TerrainSampler guarded=[&](VoxelChunkKey key, uint8_t* bytes) {
+                compute::svo::TerrainSampler guarded=[&](compute::svo::VoxelChunkKey key, uint8_t* bytes) {
                     return !cancel->load() && sample(key,bytes);
                 };
                 for (size_t i=0;i<queries.size();++i)
@@ -492,9 +550,16 @@ Json McpDispatcher::spatial(const std::string& tool, const Json& a, uint64_t tic
             settings.cine.autoExposure=false;
         }
         if (a.contains("mode")) mode=static_cast<renderer::ViewportRenderMode>(
-            option(a,"mode",0,int(renderer::ViewportRenderMode::Count)-1));
-        if (a.contains("diagnostic")) settings.cine.diagnostic=option(a,"diagnostic",0,8);
-        if (a.contains("lightingView")) settings.view=option(a,"lightingView",0,12);
+            option(a,"mode",0,int(renderer::ViewportRenderMode::Depth)));
+        if (a.contains("diagnostic")) {
+            settings.cine.diagnostic=option(a,"diagnostic",0,8);
+            settings.view=0;
+        }
+        if (a.contains("lightingView")) {
+            if (a.contains("diagnostic")) throw std::invalid_argument("Choose one diagnostic lane");
+            settings.view=option(a,"lightingView",0,12);
+            settings.cine.diagnostic=0;
+        }
         if (a.contains("simplified")) simplified=a.at("simplified").get<bool>();
         if (a.contains("section")) {
             const auto& section=a.at("section");

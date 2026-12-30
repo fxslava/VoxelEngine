@@ -86,6 +86,18 @@ namespace core {
         field("horizon",e.horizon,0,1);
         field("nightBrightness",e.nightBrightness,0,4);
         field("stars",e.stars,0,8);
+        field("skyRotation",e.skyRotation,0,360);
+        field("skyTilt",e.skyTilt,-90,90);
+        field("siderealTime",e.siderealTime,0,24);
+        field("skyExtinction",e.skyExtinction,0,4);
+        field("starHalo",e.starHalo,0,0.6);
+        field("starSpikes",e.starSpikes,0,0.3);
+        field("scintillation",e.scintillation,0,1);
+        field("stellarSaturation",e.stellarSaturation,0,2);
+        field("stellarExposure",e.stellarExposure,-6,6);
+        field("milkyWay",e.milkyWay,0,8);
+        field("galaxySaturation",e.galaxySaturation,0,2);
+        field("galaxyExposure",e.galaxyExposure,-6,6);
         field("bounce",e.bounce,0,2);
         field("bounceStrength",e.bounceStrength,0,4);
     }

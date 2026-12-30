@@ -16,6 +16,12 @@ struct EnvironmentSettings {
     float moonHalo = .35f, moonHaloRadius = 7, moonHaloFalloff = 4;
     std::array<float,3> zenith{.025f,.052f,.14f}, horizon{.13f,.19f,.32f};
     float nightBrightness = .24f, stars = 1;
+    // Sidereal hour and skyRotation both advance the meridian in RA.
+    float skyRotation=176.42f, skyTilt=49, siderealTime=0;
+    float starHalo=.12f, starSpikes=.04f, scintillation=0;
+    float skyExtinction=1, milkyWay=1;
+    float stellarSaturation=1, stellarExposure=0;
+    float galaxySaturation=1, galaxyExposure=0;
     int bounce = 1; // 0 off, 1 column, 2 filtered columns
     float bounceStrength = 1;
 

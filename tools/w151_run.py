@@ -43,11 +43,18 @@ def run(side,name):
         ISOLITH_GRASS_MODE='4' if 'lod' in name else '3',ISOLITH_GRASS_REAL='1',
         ISOLITH_VG_ALLOCATOR='2',ISOLITH_MESH_MIB='512',ISOLITH_GRASS_PROFILE='1',
         ISOLITH_GRASS_TRACE=str(out/'grass.csv'))
-    if not baseline: env['ISOLITH_GRASS_VOXEL']='1'
+    if not baseline and not name.startswith('legacy'): env['ISOLITH_GRASS_VOXEL']='1'
+    if 'stress' in name:
+        env.update(ISOLITH_GRASS_MAX_PATCHES='1048576',ISOLITH_GRASS_DENSITY='90',
+                   ISOLITH_GRASS_THIN_FLOOR='1',ISOLITH_GRASS_POOL_MIB0='576',
+                   ISOLITH_GRASS_POOL_MIB1='224',ISOLITH_GRASS_POOL_MIB2='90',
+                   ISOLITH_GRASS_CUBES_PER_FRAME='768')
     if demo:
         env.update(ISOLITH_DISTRIBUTIONS=str(slot/'Wave15Vegetation'/'library'),ISOLITH_MEADOW='1')
     if 'inspect' in name: env['ISOLITH_INSPECT_ASSET']='dist://FloweringGrass'
     if 'import' in name:
+        if any((slot/'Wave15Vegetation/library').glob('*.isodist')):
+            raise FileExistsError('Bake only into an empty library')
         env['ISOLITH_IMPORT_MEADOW']=str(root/'Wave15Vegetation')
     cam=[-105.47,32.24,17,.22,3]
     cmd=[home/'EditorDx12.exe','--no-splash','--scene','assets/scenes/'+scene+'.scene']
@@ -67,7 +74,12 @@ def run(side,name):
             cam=[468,32,-349,.8,30]
             frames=80
         else:
-            if 'excavate' in name:
+            if 'stability' in name:
+                # Move vertically into air, well outside the residency radius.
+                frames=246
+                actions=[dict(op='teleport',atFrame=f,eye=[-105.47,y,17],pitch=p)
+                         for f,y,p in [(75,48,.65),(98,155,1.2),(142,32.24,.22)]]
+            elif 'excavate' in name:
                 actions=[
                     dict(op='capture',atFrame=49,label='before'),
                     dict(op='voxel',atFrame=55,layer=1410,order=100,dabs=[
@@ -112,6 +124,7 @@ def run(side,name):
     (out/'run.json').write_text(json.dumps(receipt,indent=2))
     print('OK',name,receipt['end'],flush=True)
 if __name__=='__main__':
+    if sys.argv[1] not in ('control','voxel'): raise ValueError('Expected control or voxel')
     cases=sys.argv[2:]
     if 'matrix' in cases:
         cases.remove('matrix')

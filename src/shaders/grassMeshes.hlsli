@@ -30,13 +30,13 @@ void MeshVisibility(uint3 group : SV_GroupID,uint lane : SV_GroupIndex) {
     Instance root=(Instance)0;
     float3 normal;
     uint seed;
+    int2 cell=chunk.key*16+int2(lane&15u,lane>>4);
     [branch] if(voxelMode) {
         root=roots[group.x*256+lane];
         if(root.weight<0) return;
         seed=distributionMix(root.id^meshSeed);
         normal=rotateGrass(root.quat,float3(0,1,0));
     } else {
-        int2 cell=chunk.key*16+int2(lane&15u,lane>>4);
         seed=distributionMix(((uint(cell.x)&65535u)|(uint(cell.y)<<16))^meshSeed);
     }
     float threshold=distributionRandom(seed,0x602c7f1du);

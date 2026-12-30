@@ -120,5 +120,3 @@ for name, meta in manifest.items():
     print(name, counts)
     assert counts[0] > counts[1] > counts[2]
 bpy.data.libraries.write(str(temp / "Wave15Vegetation.blend"), {library}, fake_user=True, compress=True)
-
-

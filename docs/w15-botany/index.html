@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ISOLITH · Alpine field collection</title>
+<link rel="stylesheet" href="study.css">
+<script defer src="specimens.js"></script>
+<script defer src="study.js"></script>
+</head>
+<body>
+<header>
+  <div><b>ISOLITH</b><span> / </span> Wave 15</div>
+  <nav><a href="../../Wave15Vegetation/README.md">Production notes</a>
+    <a id="field" hidden>In-engine results ↗</a></nav>
+</header>
+<main>
+  <aside>
+    <div class="label">Specimens · 09</div>
+    <div id="library" role="group" aria-label="Select specimen"></div>
+  </aside>
+  <section id="detail">
+    <div class="eyebrow"><span id="number"></span><span>ALPINE FIELD COLLECTION</span></div>
+    <h1 id="name"></h1>
+    <div id="sub"></div>
+    <div id="plates">
+      <div id="viewer">
+        <img id="prepared" alt="Optimized model">
+        <img id="source" alt="Source model">
+        <div id="edge"></div>
+        <div id="sourceLabel">Source</div>
+        <div id="levelLabel"></div>
+        <input id="wipe" aria-label="Compare the source on the left with the chosen mesh on the right"
+               type="range" min="0" max="100" step=".1" value="50">
+      </div>
+      <div id="rail">
+        <div class="label">Mesh comparison</div>
+        <div id="levels" role="group" aria-label="Level of detail"></div>
+      </div>
+    </div>
+    <p>Drag the divider to compare silhouettes. Both sides use the same camera and scale. The source and mesh studies are software renders with the original base colors and an alpha cutoff of 0.45.</p>
+    <section id="bake" hidden>
+      <div class="caption"><div class="label">GPU billboard · albedo and coverage</div><a id="atlasFile">Open atlas ↗</a></div>
+      <div id="film"><img id="atlas" alt="GPU-baked billboard views"></div>
+      <p id="bakeNote" role="status"></p>
+    </section>
+  </section>
+</main>
+</body>
+</html>

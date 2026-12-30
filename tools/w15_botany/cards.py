@@ -166,4 +166,3 @@ if __name__ == "__main__":
         print(plant, flush=True)
         manifest[plant] = generate(plant)
     (temp / "fit.json").write_text(json.dumps(manifest), encoding="utf-8")
-

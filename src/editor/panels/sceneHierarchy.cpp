@@ -2136,6 +2136,8 @@ namespace editor {
                                   "Base colour. Multiplied by the tint below.");
         edited |= drawTextureSlot("Normal", material->normalUri,
                                   "Tangent-space normal map.");
+        edited |= drawTextureSlot("Emission", material->emissiveUri,
+                                  "Multiplied by the emissive color.");
         edited |= drawTextureSlot("Metal-Rough", material->roughnessUri,
                                   "One packed map feeding both scalars. Which channel each of "
                                   "them reads is set below -- glTF packs roughness in G and "

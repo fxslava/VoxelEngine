@@ -99,9 +99,13 @@ namespace core {
             }
         }
 
+        material.emissiveUri = textureUri(source.emissive_texture, documentDir);
         material.emissive = { source.emissive_factor[0],
                               source.emissive_factor[1],
                               source.emissive_factor[2] };
+
+        if (source.emissive_texture.texture && material.emissiveUri.empty())
+            material.emissive = {0, 0, 0}; // Embedded image without a resolvable URI
 
         const std::string materialName = source.name ? source.name : "unnamed";
 

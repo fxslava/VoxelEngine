@@ -66,6 +66,7 @@ namespace core {
             { "albedoUri",    material.albedoUri },
             { "normalUri",    material.normalUri },
             { "roughnessUri", material.roughnessUri },
+            { "emissiveUri", material.emissiveUri },
             { "baseColor", json::array({ material.baseColor.x, material.baseColor.y,
                                          material.baseColor.z, material.baseColor.w }) },
             { "emissive",  json::array({ material.emissive.x, material.emissive.y,
@@ -89,6 +90,7 @@ namespace core {
         material.albedoUri    = readString(document, "albedoUri");
         material.normalUri    = readString(document, "normalUri");
         material.roughnessUri = readString(document, "roughnessUri");
+        material.emissiveUri = readString(document, "emissiveUri");
         material.baseColor    = readFloat4(document, "baseColor", material.baseColor);
         material.emissive     = readFloat3(document, "emissive",  material.emissive);
         material.roughness    = readFloat(document, "roughness",  material.roughness);
@@ -185,7 +187,7 @@ namespace core {
     void MaterialLibrary::requestTextures(const MaterialAsset& material) {
         if (!assets) return;
 
-        for (const std::string* uri : { &material.albedoUri, &material.normalUri, &material.roughnessUri }) {
+        for (const std::string* uri : { &material.albedoUri, &material.normalUri, &material.roughnessUri, &material.emissiveUri }) {
             if (!uri->empty()) {
                 assets->loadTextureAsync(*uri);
             }
@@ -225,7 +227,11 @@ namespace core {
         data.metalRoughTexIdx = textureIndex(material.roughnessUri, 0u);
 
         data.aoTexIdx       = 0;
-        data.emissiveTexIdx = 0;
+        data.emissiveTexIdx = textureIndex(material.emissiveUri, 0u);
+        // Until the mask is resident, multiplying by its glTF factor alone
+        // would make the entire surface emit light.
+        if (!material.emissiveUri.empty() && !data.emissiveTexIdx)
+            data.emissiveColor = {0, 0, 0};
         data.heightTexIdx   = 0;
         data.heightScale    = 0.0f;
 

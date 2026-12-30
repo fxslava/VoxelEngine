@@ -55,6 +55,7 @@ namespace core {
 
         TextureChannel roughnessChannel = TextureChannel::R;
         TextureChannel metallicChannel  = TextureChannel::R;
+        std::string emissiveUri;
     };
 
     struct MaterialAssetComponent {

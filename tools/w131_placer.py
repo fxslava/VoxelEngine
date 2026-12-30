@@ -38,12 +38,15 @@ def reopen(folder, mesh, pose):
     check(run(Path('out/dev/src/editor').resolve(),folder/'reopen',saved,110,
               pose, shots=True, save=after), 'Failed to reopen placements')
 
-    def transforms(scene):
+    def placements(scene):
         doc=json.loads(scene.read_text(encoding="utf-8-sig"))
-        return {entity["uuid"]:entity["transform"] for entity in doc["entities"]
+        return {entity["uuid"]:entity for entity in doc["entities"]
                 if ("DamagedHelmet.gltf" in str(entity) if mesh else "voxelPrimitive" in entity)}
-    objects=transforms(saved)
-    check(len(objects)==2 and objects==transforms(after), 'Placement transforms failed to round-trip')
+    objects=placements(saved)
+    if mesh:
+        check(all(o['material'].get('emissiveUri')=='file://assets/Default_emissive.jpg'
+                  for o in objects.values()), 'Missing helmet emission texture')
+    check(len(objects)==2 and objects==placements(after), 'Placement transforms failed to round-trip')
     (folder/'placements.json').write_text(json.dumps(objects,indent=2))
     print("PASS two saved and reopened placement transforms")
 

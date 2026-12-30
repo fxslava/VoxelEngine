@@ -4,6 +4,7 @@
 #include "core/assetInput.h"
 #include "editor/editorScene.h"
 #include "geometry/library.h"
+#include "scene/sceneSnapshot.h"
 #include "editor/materialRecipe.h"
 #include "material/proceduralAssetIO.h"
 #include "material/terrainColor.h"
@@ -732,7 +733,7 @@ namespace editor {
             return names;
         }
 
-        bool writeScene(const fs::path& path, const std::string& text, const Json& recipe, const SceneEdits& edits,
+        bool writeScene(const fs::path& path, core::SceneSnapshot& snapshot, const Json& recipe, const SceneEdits& edits,
                         uint64_t revision, uint64_t terrainRevision, const EditorScene::LayerWriter& writer,
                         std::vector<std::string> names, const core::masks::Reader& masks,
                         const core::masks::Reader& colormap, const core::fields::Library& fields,
@@ -745,7 +746,8 @@ namespace editor {
             }
             if (!edits && fs::exists(core::assetInput(layerRoot(path) / "edits.vxd"))) return false;
 
-            Json document = Json::parse(text);
+            snapshot.encodeGeometry();
+            auto& document = snapshot.document;
             if (!recipe.is_null()) document["virtualMaterial"] = recipe;
             const auto id = core::uuidToString(core::makeUUID());
             SceneTransaction stage;
@@ -805,7 +807,7 @@ namespace editor {
             if (terrainRevision) document["voxelSnapshot"]["terrainRevision"] = terrainRevision;
             stage.temp = path;
             stage.temp += "." + id + ".saving";
-            if (!core::SceneSerializer::writeJsonFile(stage.temp.string(), document.dump(2))
+            if (!core::SceneSerializer::writeJsonFile(stage.temp.string(), document.contains("geometry") ? document.dump() : document.dump(2))
                 || !syncFile(stage.temp) || cancel.load()) return false;
 
             // The one commit point. Failed replacement leaves the old document
@@ -1028,21 +1030,20 @@ namespace editor {
             if (material::authored || material::unresolved || wave6::settings.enabled ||
                 fs::exists(core::assetInput(material::sidecar(path))))
                 recipe = material::capture(path);
-            auto text = core::SceneSerializer::toJson(world, fs::path(path).stem().string());
+            auto captured = core::captureScene(world, fs::path(path).stem().string());
             auto properties=captureLayerSettings(edits);
-            auto document=Json::parse(text);
+            auto& document=captured.document;
             if (!properties.empty()) document["voxelLayerSettings"]=std::move(properties);
             // Capture the same UI-thread revision as fields and terrain. No
             // pointers into mutable editor state escape into the file job.
             document["proceduralMaterials"]=isolith::materials::io::encode(isolith::materials::current());
-            text=document.dump();
             cancelFile = std::make_shared<std::atomic<bool>>(false);
-            fileTask = std::async(std::launch::async, [path, text = std::move(text), edits, masks, colormap, fields=core::fields::library(),
+            fileTask = std::async(std::launch::async, [path, captured = std::move(captured), edits, masks, colormap, fields=core::fields::library(),
                 recipe = std::move(recipe), revision = edits ? edits->generation() : 0,
                 terrainRevision = edits ? edits->terrain().generation() : 0, writer = std::move(writer), names = std::move(names),
-                cancel = cancelFile] {
+                cancel = cancelFile]() mutable {
                 FileResult result{path, {}, nullptr};
-                if (!writeScene(path, text, recipe, edits, revision, terrainRevision, writer, names, masks, colormap, fields, *cancel)) {
+                if (!writeScene(path, captured, recipe, edits, revision, terrainRevision, writer, names, masks, colormap, fields, *cancel)) {
                     result.error = cancel->load() ? "Save cancelled." : "Could not commit " + path;
                 } else if (!recipe.is_null()) {
                     // Older editors need this mirror. The committed scene already

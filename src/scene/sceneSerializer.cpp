@@ -1,5 +1,6 @@
 #include "scene/maskBinding.h"
 #include "scene/sceneSerializer.h"
+#include "scene/sceneSnapshot.h"
 #include "geometry/library.h"
 #include "scene/lightingJson.h"
 
@@ -528,7 +529,7 @@ namespace core {
         registry.ctx().insert_or_assign(settings);
     }
 
-    std::string SceneSerializer::toJson(const entt::registry& registry, const std::string& sceneName) {
+    SceneSnapshot captureScene(const entt::registry& registry, const std::string& sceneName) {
         json entities = json::array();
 
         for (const entt::entity entity : registry.view<entt::entity>()) {
@@ -540,16 +541,12 @@ namespace core {
 
         json document = {
             { "format",     "dx12engine.scene" },
-            { "version",    kFormatVersion },
+            { "version",    SceneSerializer::kFormatVersion },
             { "name",       sceneName },
-            { "voxelWorld", writeVoxelWorld(voxelSettingsOf(registry)) },
+            { "voxelWorld", writeVoxelWorld(SceneSerializer::voxelSettingsOf(registry)) },
             { "entities",   std::move(entities) }
         };
 
-        if (const auto* library = registry.ctx().find<geometry::Library>()) {
-            for (const auto& entry : library->assets)
-                document["geometry"][entry.first] = geometry::encodeMesh(*entry.second);
-        }
         if (const auto* binding = registry.ctx().find<masks::Binding>()) {
             document["voxelMasks"] = {{"file",binding->file}, {"channelNames",binding->channelNames}};
             if (binding->snapshot) document["voxelMasks"]["snapshot"] = true;
@@ -569,7 +566,16 @@ namespace core {
             }
         }
 
-        return document.dump(2);
+        SceneSnapshot snapshot{std::move(document), {}};
+        if (const auto* library = registry.ctx().find<geometry::Library>())
+            snapshot.geometry = *library;
+        return snapshot;
+    }
+
+    std::string SceneSerializer::toJson(const entt::registry& registry, const std::string& sceneName) {
+        auto snapshot = captureScene(registry,sceneName);
+        snapshot.encodeGeometry();
+        return snapshot.document.dump(2);
     }
 
     bool SceneSerializer::fromJson(entt::registry& registry, const std::string& text) {

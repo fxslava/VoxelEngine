@@ -21,7 +21,7 @@ class Timing(C.Structure):
               cRefreshStarted cPixelsReceived cPixelsDrawn cBuffersEmpty""".split()]
 
 
-def sample(proc, out):
+def sample(proc, out, timeout=310):
     user=C.windll.user32
     kernel=C.windll.kernel32
     dwm=C.windll.dwmapi
@@ -39,7 +39,7 @@ def sample(proc, out):
             kernel.QueryPerformanceCounter(C.byref(qpc))
             writer.writerow([datetime.datetime.now().isoformat(),qpc.value,freq.value,hr,
                              user.GetSystemMetrics(0),user.GetSystemMetrics(1),*[getattr(row,k) for k in keys]])
-            if time.monotonic()-start>310:
+            if timeout and time.monotonic()-start>timeout:
                 raise TimeoutError("Please inspect the comparison editor")
             time.sleep(.025)
 

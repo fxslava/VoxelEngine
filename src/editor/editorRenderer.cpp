@@ -75,6 +75,8 @@ namespace {
 
 namespace editor {
     void EditorRenderer::initialize(HWND hwnd, const rhi::graphicsSettings& settings) {
+        editorWindow = hwnd;
+        pendingResize = true;
         DX_CHECK(device.initialize(hwnd, settings) ? S_OK : E_FAIL);
         lighting::preview = lighting::LightingPreview::fromEnvironment(device.integratedProfile());
 
@@ -274,6 +276,7 @@ namespace editor {
     }
 
     void EditorRenderer::beginFrame() {
+        applyPendingResize();
         ImGui_ImplDX12_NewFrame();
         ImGui_ImplWin32_NewFrame();
         if (replay) {
@@ -543,7 +546,17 @@ namespace editor {
     }
 
     void EditorRenderer::resize(int width, int height) {
-        if (width <= 0 || height <= 0) return;
+        // WM_SIZE can run during DXGI calls. Never release a back buffer
+        // inside a window callback. The frame boundary also coalesces events.
+        if (width > 0 && height > 0) pendingResize = true;
+    }
+
+    void EditorRenderer::applyPendingResize() {
+        if (!pendingResize || !editorWindow || IsIconic(editorWindow)) return;
+        RECT client{};
+        if (!GetClientRect(editorWindow, &client) || client.right <= 0 || client.bottom <= 0) return;
+        pendingResize = false;
+        const int width = client.right, height = client.bottom;
         const auto& current=device.getSettings();
         if (width==current.width && height==current.height) return;
 

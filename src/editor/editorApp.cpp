@@ -212,11 +212,13 @@ namespace editor {
 
         settings.width        = mainWindow.getWidth();
         settings.height       = mainWindow.getHeight();
-        if(wave6::readout::label()) {
-            RECT client{};
-            GetClientRect(mainWindow.getHandle(),&client);
-            settings.width=client.right;
-            settings.height=client.bottom;
+        // The first ShowWindow can maximize before WM_SIZE has a renderer.
+        // Match DXGI to the actual client, including restored Windows placement.
+        RECT initialClient{};
+        if (GetClientRect(mainWindow.getHandle(), &initialClient) &&
+            initialClient.right > 0 && initialClient.bottom > 0) {
+            settings.width = initialClient.right;
+            settings.height = initialClient.bottom;
         }
 
         settings.renderWidth  = 1280;

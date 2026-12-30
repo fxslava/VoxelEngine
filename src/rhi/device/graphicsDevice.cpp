@@ -340,9 +340,6 @@ namespace rhi {
         if (settings.width == width && settings.height == height) return;
 
         presentationProbe::Event event("resize", *this, syncInterval(), presentFlags());
-        settings.width = width;
-        settings.height = height;
-
         flush();
 
         event.resizeFlags = allowTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
@@ -351,6 +348,8 @@ namespace rhi {
                                                         event.resizeFlags);
         event.endCall(result);
         DX_CHECK(result);
+        settings.width = width;
+        settings.height = height;
         logPresentation("resize");
 
         currentFrameIndex = swapChain->GetCurrentBackBufferIndex();

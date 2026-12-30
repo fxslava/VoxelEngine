@@ -183,6 +183,9 @@ def case(rev,kind):
                 env['ISOLITH_TEARING']='0'
             if kind=='windowStream':
                 env.update(ISOLITH_GEO_EVAL='0', ISOLITH_QUALITY='2', ISOLITH_EV='0')
+        if kind.startswith('windowManualTrace'):
+            env.update(ISOLITH_PRESENT_TRACE=str(out/'present.csv'), ISOLITH_VSYNC='0', ISOLITH_TEARING='1')
+            shutil.copyfile(reports/'141'/'windowSimple'/'editorLayoutDx12.ini',home/'editorLayoutDx12.ini')
         if kind.startswith('windowPresent'):
             from w142_dwm import sample
             vsync,tearing=kind[-2:]
@@ -217,7 +220,15 @@ def case(rev,kind):
             elif kind.startswith('windowManual'):
                 print('manual process',p.pid,flush=True)
                 (out/'pid.txt').write_text(str(p.pid))
-                observe(p,out)
+                if kind.startswith('windowManualTrace'):
+                    from w142_dwm import sample
+                    import threading
+                    sampler=threading.Thread(target=sample,args=(p,out,None),daemon=True)
+                    sampler.start()
+                    observe(p,out)
+                    sampler.join()
+                else:
+                    observe(p,out)
                 result=p.wait()
             else:
                 if live: interact(p,out,kind)

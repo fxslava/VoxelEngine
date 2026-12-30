@@ -1,6 +1,7 @@
 #include "common.hlsli"
 #include "w6Address.hlsli"
 #include "geoPlan.hlsli"
+#include "geoSupport.hlsli"
 
 // vbIdx = wide Gather, chunkId = persistent plan, materialId = previous
 // flat resident index, extraData = Bake jobs. UAV order between passes.
@@ -124,16 +125,23 @@ void GPInvalidate(uint i:SV_DispatchThreadID) {
     float pitch=w6Grid.w*float(1u<<key.w);
     float3 lo=w6Grid.xyz+float3(asint(key.xyz))*(4.*pitch);
     float3 hi=lo+3.*pitch;
-    float radius=48.f/max(geoBump.w,1.f)+max(pitch,min(4.f*pitch,geoAO.z));
+    // All uploaded regions share the old/new maxima for this revision.
+    float2 support=asfloat(RawBuffers[vbIdx].Load2(24));
+    float radius=geoSupportRadius(pitch,support.x,support.y);
+    float3 pad=.00001f*(1.f+abs(w6Grid.xyz)+abs(lo)+radius);
+    bool halo=false;
     [loop] for(uint j=0;j<extraData;++j) {
-        float3 a=asfloat(RawBuffers[vbIdx].Load3(24*j));
-        float3 b=asfloat(RawBuffers[vbIdx].Load3(24*j+12));
-        if(all(hi+radius>=a) && all(lo-radius<=b)) {
-            GP_STATE.Store(GP_DIRTY+4*i,gpFrame());
-            gpAppend(64);
-            return;
+        float3 a=asfloat(RawBuffers[vbIdx].Load3(32*j));
+        float3 b=asfloat(RawBuffers[vbIdx].Load3(32*j+12));
+        if(all(hi+radius+pad>=a) && all(lo-radius-pad<=b)) {
+            if(all(hi+pitch+pad>=a) && all(lo-pitch-pad<=b)) {
+                gpMarkDirty(i,true);
+                return;
+            }
+            halo=true;
         }
     }
+    if(halo) gpMarkDirty(i,false);
 }
 
 [numthreads(256,1,1)]

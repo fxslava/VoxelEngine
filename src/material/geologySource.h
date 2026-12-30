@@ -1,6 +1,7 @@
 #pragma once
 #include "core/geologyFields.h"
 #include "material/contract.h"
+#include "material/geologySupport.h"
 #include "material/stackUpload.h"
 #include <algorithm>
 #include <cmath>
@@ -18,7 +19,22 @@ class GeologySource {
     using PageKey=core::fields::Key;
     std::array<Id,4> bound{};
     std::map<PageKey,U> pages;
-    uint64_t cursor=0;
+    uint64_t cursor=0,supportVersion=0;
+    GeologySupport activeSupport;
+    float anchorReach=0,aoReach=0;
+    void updateSupport(const Settings& s) {
+        namespace pm=isolith::materials;
+        const auto previous=activeSupport;
+        if(supportVersion!=pm::revision()) {
+            activeSupport=GeologySupport::measure(pm::current());
+            supportVersion=pm::revision();
+        }
+        // A shrinking or removed layer must also retire its old support.
+        anchorReach=std::max(previous.anchorReach(s),activeSupport.anchorReach(s));
+        aoReach=s.aoQuality ? s.aoRadius*std::max(previous.ao,activeSupport.ao) : 0.f;
+        // Allow for fp32 normalization of weights at an exact AO threshold.
+        aoReach*=1.00001f;
+    }
     U scene=0,source=0,capacity=0;
     static constexpr U header=20;
     static U hash(PageKey k) {
@@ -81,24 +97,24 @@ public:
     uint64_t generation=0;
     // Fresh regions for this sync only. The frame ring owns a copy when
     // recorded. Stale owners persist on the device until rebuilt or evicted.
-    std::vector<std::array<float,6>> regions;
-    void invalidate(Settings& s,const core::fields::Point& lo,const core::fields::Point& hi,
-                    const core::fields::Change* event=nullptr) {
-        // The CPU control uses conservative page bounds and a single halo
-        // for every LOD. GPU support is resolved at sample precision.
-        const auto& a=event?event->lo:lo;
-        const auto& b=event?event->hi:hi;
-        const float halo=48.f+std::ldexp(32.f*s.step,s.refinement);
-        s.dirty.push_back({a[0]-halo,a[1]-halo,a[2]-halo,b[0]+halo,b[1]+halo,b[2]+halo});
+    std::vector<EditRegion> regions;
+    void invalidate(Settings& s,const core::fields::Point& lo,const core::fields::Point& hi) {
+        EditRegion region{lo[0],lo[1],lo[2],hi[0],hi[1],hi[2],anchorReach,aoReach};
         if(regions.size()<64) {
-            regions.push_back({lo[0],lo[1],lo[2],hi[0],hi[1],hi[2]});
-        } else for(int i=0;i<3;i++) {
-            regions.back()[i]=std::min(regions.back()[i],lo[i]);
-            regions.back()[i+3]=std::max(regions.back()[i+3],hi[i]);
+            regions.push_back(region);
+            s.dirty.push_back(region);
+        } else {
+            // Keep the frame upload bounded without dropping any stroke tail.
+            for(int i=0;i<3;i++) {
+                regions.back()[i]=std::min(regions.back()[i],lo[i]);
+                regions.back()[i+3]=std::max(regions.back()[i+3],hi[i]);
+            }
+            s.dirty.back()=regions.back();
         }
     }
     void sync(Settings& s) {
         regions.clear();
+        updateSupport(s);
         using namespace core::fields;
         auto& db=library();
         const auto ids=geology::bindings(db);
@@ -149,7 +165,7 @@ public:
             for(int x=lo[0];x<=hi[0];x++) write(*it,lane,{x,y,z},&changed);
             added|=count!=pages.size();
             if(changed.lo[0]<=changed.hi[0]) {
-                invalidate(s,changed.lo,changed.hi,&event);
+                invalidate(s,changed.lo,changed.hi);
                 upload=true;
             }
         }

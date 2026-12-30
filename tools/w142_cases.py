@@ -121,7 +121,7 @@ def case(rev,kind):
         frames=100
         cam=eye
         size=(1280,720)
-        if kind in ('audit','flight','sequence','fullFlight','launch','fixed'):
+        if kind in ('audit','flight','sequence','fullSequence','fullFlight','launch','fixed'):
             pts=np.array(route.corrected_eyes()[23:],dtype='<f4')
             cam=[*pts[0].tolist(),.65,6]
             if kind=='audit':
@@ -134,6 +134,7 @@ def case(rev,kind):
                 env['ISOLITH_GEO_DISTANCE']='1'
                 pts.tofile(out/'flight.bin')
                 env.update(ISOLITH_GEO_FLIGHT=str(out/'flight.bin'),ISOLITH_AUDIT_SEQUENCE='1')
+                if kind=='fullSequence':env['ISOLITH_GEO_HEATMAP']='90,120,165,240,330,341,360,375,380'
                 if kind=='fixed':env.update(ISOLITH_GEO_BUDGET_US='0',ISOLITH_GEO_BATCH='566')
         if kind=='caves':cam=[468,32,-349,.8,30]
         if kind=='edit':
@@ -170,6 +171,8 @@ def case(rev,kind):
                        ISOLITH_VG_ALLOCATOR='2',ISOLITH_MESH_MIB='512')
             if kind=='windowFull' or (kind=='windowLaunch' and rev=='141'):env['ISOLITH_GEO_EVAL']='0'
             if kind=='windowSimple':env['ISOLITH_GEO_EVAL']='1'
+            if kind=='windowStream':
+                env.update(ISOLITH_GEO_EVAL='0', ISOLITH_QUALITY='2', ISOLITH_EV='0')
         if kind=='windowReopen':
             old=reports/rev/'windowFull/prefs'
             shutil.copytree(old,out/'prefs',dirs_exist_ok=True)
@@ -259,9 +262,9 @@ def interact(proc,out,kind):
     if kind=='windowReopen':
         wait_for(lambda:user.IsZoomed(w))
     snap(0)
-    time.sleep(3)
+    if kind!='windowStream':time.sleep(3)
     snap(1)
-    if kind in ('windowFull','windowSimple'):
+    if kind in ('windowFull','windowSimple','windowStream'):
         post(0x112,0xf030)
         wait_for(lambda:user.IsZoomed(w))
         time.sleep(1)
@@ -276,6 +279,14 @@ def interact(proc,out,kind):
         wait_for(lambda:not user.IsZoomed(w))
         time.sleep(1)
         snap(4)
+        if kind=='windowStream':
+            post(0x112,0xf020)
+            wait_for(lambda:user.IsIconic(w))
+            time.sleep(.8)
+            post(0x112,0xf120)
+            wait_for(lambda:not user.IsIconic(w))
+            time.sleep(1)
+            snap(5)
     if kind=='windowReopen':
         snap(3)
     if kind=='windowChoose':

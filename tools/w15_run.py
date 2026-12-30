@@ -61,13 +61,21 @@ def run(name):
         frames=116
         if 'reload' in name:
             cmd[3]=str(reports/'paint-timed'/'Meadow.scene')
-        if 'reload' in name:
             frames=85
         elif 'entrance' in name:
             cam=[468,32,-349,.8,30]
             frames=80
         else:
-            actions=route(shots)
+            if 'excavate' in name:
+                actions=[
+                    dict(op='capture',atFrame=49,label='before'),
+                    dict(op='voxel',atFrame=55,layer=1410,order=100,dabs=[
+                        dict(tool='subtract',radius=1.6,hardness=.8,strength=1,center=[-105.47+i,30.3,21.5])
+                        for i in (-1,0,1)]),
+                    dict(op='capture',atFrame=65,label='cut'),
+                    dict(op='capture',atFrame=109,label='settled')]
+            else:
+                actions=route(shots)
             (out/'actions.json').write_text(json.dumps(actions))
             cmd+=['--terrain-script',out/'actions.json']
         cmd+=['--headless-size',960,540,'--headless-camera',*cam[:3],
@@ -82,6 +90,10 @@ def run(name):
                  map=digest(home/'assets.tsv'),settings={k:v for k,v in env.items() if k.startswith('ISOLITH_')})
     if baseline:
         ref=json.loads(Path('C:/VoxelEngine/out/reports/release.json').read_text())
+        files=json.loads(Path('C:/VoxelEngine/out/reports/runtime-hashes.json').read_text())
+        for path,expected in files.items():
+            if path.startswith('shaders/') or path.endswith(('.dll','.f32')):
+                assert digest(home/path)==expected,path
         assert all(receipt[k].lower()==ref[target].lower() for k,target in [('exe','sha256'),('map','map'),('commit','commit')])
     (out/'run.json').write_text(json.dumps(receipt,indent=2))
     print(name,receipt['start'],flush=True)
@@ -107,4 +119,3 @@ def run(name):
     print('OK',name,receipt['end'],flush=True)
 if __name__=='__main__':
     for name in sys.argv[1:]:run(name)
-

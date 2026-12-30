@@ -451,10 +451,11 @@ namespace editor {
         // Before close(), because ResolveQueryData is a command like any other.
         gpuProfiler.endFrame(nativeList);
         renderer::FrameCapture capture, uiCapture;
+        const bool survey=!capturePath.empty() && core::graphicsOption("ISOLITH_REVIEW_EXPORT",0,0,1);
         std::optional<renderer::FrameCapture> depthCapture, sunCapture;
         if (!capturePath.empty()) {
             capture.record(device, frameList, sceneTarget, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            uiCapture.record(device,frameList,backBuffers[frameIndex],D3D12_RESOURCE_STATE_PRESENT);
+            if(!survey) uiCapture.record(device,frameList,backBuffers[frameIndex],D3D12_RESOURCE_STATE_PRESENT);
             if (core::graphicsOption("ISOLITH_DEPTH_CAPTURE", 0, 0, 1)) {
                 auto* depth = device.getDepthTexture();
                 if (depth->getWidth() != sceneTarget.getWidth() || depth->getHeight() != sceneTarget.getHeight())
@@ -489,11 +490,11 @@ namespace editor {
 
         rtManager.endFrame();
         if (!capturePath.empty()) {
-            capture.save(device, capturePath);
+            capture.save(device,capturePath,survey);
             if (depthCapture) depthCapture->saveDepthAfterFlush(capturePath + ".depth");
             if (sunCapture) sunCapture->saveShadowStats(capturePath+".sun.csv",
                 gLightingSettings.resolution,gLightingSettings.cascades);
-            uiCapture.save(device, capturePath + ".ui.png");
+            if(!survey) uiCapture.save(device, capturePath + ".ui.png");
             capturePath.clear();
         }
 

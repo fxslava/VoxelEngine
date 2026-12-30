@@ -436,7 +436,7 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
     } else {
         if(ImGui::SmallButton("Return to Lit")) view.visualize(Visualization::Lit);
         ImGui::PushItemWidth(-80);
-        if(d.id && view.display!=Display::Off) {
+        if(view.isolate && d.id && view.display!=Display::Off) {
             int channel=int(view.display)-1;
             if(ImGui::Combo("Channel",&channel,"Grayscale (R)\0RGB\0Red\0Green\0Blue\0Alpha\0Automatic\0"))
                 view.display=Display(channel+1);

@@ -1,6 +1,7 @@
 #pragma once
 #include "editor/terrainPanel.h"
 #include <future>
+#include <optional>
 #include <filesystem>
 namespace editor {
     class EditorUndo;
@@ -14,6 +15,8 @@ namespace editor {
         size_t index=0;
         bool capture=false, picking=false;
     public:
+        // Optional scripted orientation for deterministic headless inspections.
+        std::optional<float> yaw, pitch;
         bool consumeCapture() { return std::exchange(capture,false); }
         bool busy() const { return job.valid(); }
         void shutdown();

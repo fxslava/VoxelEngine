@@ -593,6 +593,10 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
     }
     if (op=="teleport") {
         const auto v=point(action.at("eye"));
+        if(action.contains("yaw")) yaw=action.at("yaw").get<float>();
+        if(action.contains("pitch")) pitch=action.at("pitch").get<float>();
+        if(!std::isfinite(yaw.value_or(0)) || !std::isfinite(pitch.value_or(0)))
+            throw std::invalid_argument("Nonfinite camera angle");
         eye[0]=v.x;
         eye[1]=v.y;
         eye[2]=v.z;

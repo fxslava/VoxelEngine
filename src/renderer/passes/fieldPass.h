@@ -345,7 +345,9 @@ class FieldPass {
         const bool coverage=desc.role==field::Role::Color || desc.role==field::Role::Colormap;
         const dxcompute::BoxClip box(view.box);
         const bool boxCaps=box.lo.w!=0 && !view.section;
-        const bool scalarUnderlay=(view.clips() || boxCaps) && channels==1 && desc.id!=view.selected;
+        // Composite uses all visible fields in library order. Selection is a
+        // paint target, so it must not reorder or recolor this image.
+        const bool scalarUnderlay=!view.isolate && channels==1;
         const U flags=(view.isolate && !view.clips() && !boxCaps ? 1u : coverage ? 2u : 0u)
                       | (view.clips() ? 4u : 0u) | (scalarUnderlay ? 8u : 0u) | (boxCaps ? 16u : 0u);
         Params params{desc.origin,desc.pitch(),world,atlas.tableIndex(),atlas.textureIndex(world),atlas.buckets-1,
@@ -388,7 +390,6 @@ public:
             active.clear();
             return;
         }
-        std::stable_partition(visible.begin(),visible.end(),[&](const auto& desc){return desc.id!=view.selected;});
         if(!pipeline) {
             const auto shader=core::getAssetFullPath(L"shaders/fieldOverlay.hlsl");
             pipeline=manager->getGraphicsPSO("VolumetricFieldOverlay",

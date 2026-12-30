@@ -107,7 +107,7 @@ struct Overlay {
     }
     Display channel(const Desc& d) const {
         if(display==Display::Off) return display;
-        if(d.id==selected && display!=Display::Automatic) return display;
+        if(isolate && d.id==selected && display!=Display::Automatic) return display;
         return channels(d.role)==1 ? Display::Gray : Display::RGB;
     }
     bool clips() const { return section && !fieldOnly; }

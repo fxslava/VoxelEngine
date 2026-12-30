@@ -42,7 +42,22 @@
     ],
     "temporal": 0.8500000238418579,
     "toneMap": 0,
-    "updateBudget": 128
+    "updateBudget": 128,
+    "cine": {
+      "quality": 2,
+      "ao": true,
+      "bloom": true,
+      "heightFog": true,
+      "mist": true,
+      "volumetric": true,
+      "aoRadius": 6,
+      "mistBase": -8,
+      "mistDensity": 0.003,
+      "mistFalloff": 0.032,
+      "fogBase": 25,
+      "fogDensity": 0.00022,
+      "fogFalloff": 0.005
+    }
   },
   "name": "Mountain",
   "proceduralMaterials": {
@@ -2071,7 +2086,7 @@
     "heightmapWidth": 4097,
     "lod0MaxDistance": 256.0,
     "lod1MaxDistance": 512.0,
-    "meshCacheBudgetMB": 1024,
+    "meshCacheBudgetMB": 512,
     "renderMode": 1,
     "streamingEnabled": true,
     "streamingEvictMargin": 128.0,

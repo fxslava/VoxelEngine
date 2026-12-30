@@ -1,5 +1,6 @@
 """Resolve a checkout's committed inputs. No smudge, downloads, links or scene copies."""
 import argparse
+import shutil
 import hashlib
 import json
 import os
@@ -41,19 +42,23 @@ def resolve(runtime=None):
             path = objects[oid]
         else:
             oid = blob
-            # A feature branch may add a small scene recipe before the primary
-            # checkout contains it. Keep the committed blob out of assets/ so a
-            # private scene save can still override the read-only mapping.
-            if name.endswith('.w6.json') and not path.exists() and len(data) <= 65536:
-                path = runtime/'recipes'/f'{blob}.w6.json'
-                path.parent.mkdir(parents=True, exist_ok=True)
+            # A sparse or independent clone can have no primary copy.
+            # Publish the pinned document once, keeping the runtime writable.
+            if not path.is_file() or git('-C',str(primary),'hash-object','--path='+name,name).decode().strip()!=blob:
+                common = Path(git('rev-parse','--path-format=absolute','--git-common-dir').decode().strip())
+                cache=common/'isolith-inputs'/blob
+                cache.mkdir(parents=True, exist_ok=True)
+                path=cache/Path(name).name
                 if not path.exists():
-                    with path.open('xb') as recipe:
-                        recipe.write(data)
-                if path.read_bytes() != data:
-                    raise ValueError(f'Corrupt private recipe: {path}')
-            elif not path.is_file() or git('-C',str(primary),'hash-object','--path='+name,name).decode().strip()!=blob:
-                raise ValueError(f'Primary asset differs from HEAD: {name} ({blob})')
+                    import tempfile
+                    with tempfile.NamedTemporaryFile(dir=cache,delete=False) as tmp:
+                        tmp.write(data)
+                    try:
+                        os.rename(tmp.name,path)
+                    except FileExistsError:
+                        os.unlink(tmp.name)
+                if path.read_bytes()!=data:
+                    raise ValueError(f'Corrupt Git input {blob} for {name}')
         inputs[name] = dict(source=str(path),oid=oid)
     return inputs
 
@@ -65,7 +70,17 @@ def prepare(runtime):
     (runtime/'assets.tsv').write_text(''.join(f"{key}\t{item['source']}\n" for key,item in inputs.items()),encoding='utf8')
     (runtime/'inputs.json').write_text(json.dumps(dict(commit=git('rev-parse','HEAD').decode().strip(),
                                                       assets=inputs),indent=2))
-    for scene in ('Canyon','MountainCaves'):
+    # The baker enumerates and edits these files. Never point it at LFS.
+    for name,item in inputs.items():
+        if name.startswith('assets/distributions/') and name.endswith('.isodist'):
+            dest=runtime/name
+            dest.parent.mkdir(exist_ok=True,parents=True)
+            if not dest.exists():
+                with open(item['source'],'rb') as src, dest.open('xb') as dst:
+                    shutil.copyfileobj(src,dst)
+    for scene in ('Canyon','MountainCaves','Mountain'):
+        camera=' --initial-camera -105.47 32.24 17 .22 3' if scene=='Mountain' else ''
+        settings='set ISOLITH_QUALITY=2\nset ISOLITH_CAMERA_LIGHT=0\nset ISOLITH_PROFILE=integrated\nset ISOLITH_VG_ALLOCATOR=2\nset ISOLITH_GEO_DIRECT=1\n' if scene=='Mountain' else ''
         (runtime/f'Launch{scene}.cmd').write_text(fr"""@echo off
 setlocal
 cd /d "%~dp0"
@@ -75,7 +90,7 @@ set "APPDATA=%CD%\private"
 set "TMP=%CD%\private"
 set "TEMP=%CD%\private"
 if not exist private mkdir private
-EditorApp.exe --backend dx12 --scene assets/scenes/{scene}.scene %*
+{settings}EditorApp.exe --backend dx12 --scene assets/scenes/{scene}.scene{camera} %*
 """)
         for name,enabled in (('Wave84',True),('Control',False)):
             settings = dict(PROFILE='integrated',VG_ALLOCATOR=2,MESH_MIB=512,VERTEX_BYTES=24,
@@ -89,6 +104,7 @@ EditorApp.exe --backend dx12 --scene assets/scenes/{scene}.scene %*
             switches=''.join(f'set "ISOLITH_{k}={v}"\n' for k,v in settings.items())
             (runtime/f'{name}{scene}.cmd').write_text(
                 '@echo off\nsetlocal\n'+switches+f'"%~dp0Launch{scene}.cmd" %*\n')
+    (runtime/'LaunchBaker.cmd').write_text('@echo off\nsetlocal\nset "ISOLITH_INSPECT_ASSET=dist://FloweringGrass"\ncall "%~dp0LaunchMountain.cmd" %*\n',encoding='ascii')
     print(len(inputs),'verified inputs',len(set(i['oid'] for i in inputs.values())),'distinct objects',runtime)
 
 

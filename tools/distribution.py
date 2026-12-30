@@ -64,11 +64,17 @@ def release_assets(inputs, revision):
     # Stock Mountain replaces the historical virtual copy. Its old terrain
     # is already bundled for LongRun. Import-only source images stay offline.
     required={k for k in read(repo/'tools/distribution-assets.json') if not k.startswith('MountainVirtual.')}
-    required.update(('Mountain.scene','Mountain.w6.json','Mountain.layers/0123456789abcdef.voxel'))
+    required.update(('Mountain.scene','Mountain.w6.json'))
     names={'assets/scenes/'+k for k in required}
     names.update(k for k in tracking if k.startswith(('assets/Default_', 'assets/DamagedHelmet.',
                                                       'assets/branding/', 'assets/materials/')))
     names.add('assets/mountain_raw.r32')
+    names.update(k for k in tracking if k.startswith('assets/distributions/') and
+                 k.endswith(('.isodist','.isotile','.f32')))
+    names.add('assets/sky/astronomy.bin')
+    check(len([n for n in names if n.endswith('.isodist')])==9,'Incomplete Vista library')
+    check({'assets/distributions/meadow-0-1024.isotile','assets/distributions/Mountain.grass.f32'}<=names,
+          'Missing Mountain tiles or height seed')
     sources, hashes={},{}
     for key in sorted(names):
         blob=tracking[key]
@@ -98,6 +104,8 @@ def release_launches():
     result=dict(launches, Foundry=('Foundry','',0))
     for key in ('Editor','DX12','Mountain','MountainP7a','MountainCaves','MountainCavesP7a'):
         result[key]=('MountainCaves' if 'Caves' in key else 'Mountain',pose,0)
+    for key in ('Editor','DX12','Mountain','MountainP7a','Baker'):
+        result[key]=('Mountain','-105.47 32.24 17 .22 3',0)
     result['CinematicMountain']=('Mountain',*launches['CinematicMountain'][1:])
     return result
 
@@ -124,6 +132,14 @@ def assemble(root,inputs,dx_build=repo/'out/w4-dx',cu_build=repo/'out/w4-cu'):
                     check(folder+entity['uuid']+'.voxel' in scenes,k)
         if k.endswith('.w6.json'):
             check(read(scenes[k])['field'] in expected,k)
+    mountain=read(scenes['Mountain.scene'])
+    check(read(scenes['Mountain.w6.json'])==mountain['virtualMaterial'],'Mountain recipe mismatch')
+    for row in mountain['proceduralMaterials']['distributions']:
+        if row['uri'].startswith('dist://'):
+            check('assets/distributions/'+row['uri'][7:]+'.isodist' in sources,row['uri'])
+    caves=read(scenes['MountainCaves.scene'])
+    for channel in ('voxelColormap','voxelMasks'):
+        check(caves[channel]['file'] in scenes,channel)
     launches=release_launches()
     check(all(scene+'.scene' in expected for scene,_,_ in launches.values()),'Missing launch scene')
     write(root/'Assets/Environments/launches.json',launches)
@@ -160,6 +176,12 @@ def assemble(root,inputs,dx_build=repo/'out/w4-dx',cu_build=repo/'out/w4-cu'):
             cmd='Launch'+key+'.cmd'
             opts=' --initial-camera '+pose if pose else ''
             overrides=['set ISOLITH_ADAPTIVE=1',f'set ISOLITH_PRESET={preset}','set ISOLITH_STAGE=','set ISOLITH_VIEW=0','set ISOLITH_DIAGNOSTIC=0','set ISOLITH_EV=','set ISOLITH_CAMERA_LIGHT='] if preset else []
+            if scene=='Mountain' and not preset:
+                overrides.extend(['set "ISOLITH_PROFILE=integrated"','set "ISOLITH_VG_ALLOCATOR=2"',
+                                  'set "ISOLITH_MESH_MIB=512"','set "ISOLITH_QUALITY=2"',
+                                  'set "ISOLITH_CAMERA_LIGHT=0"','set "ISOLITH_GEO_DIRECT=1"'])
+            if key=='Baker':
+                overrides.append('set "ISOLITH_INSPECT_ASSET=dist://FloweringGrass"')
             if key.endswith('P7a'):
                 overrides.append('set "ISOLITH_GEO_GENERATOR=P7a"')
             command(package/cmd,[*overrides,f'EditorApp.exe --scene assets/scenes/{scene}.scene{opts} %* --backend {backend}'])
@@ -173,6 +195,8 @@ def assemble(root,inputs,dx_build=repo/'out/w4-dx',cu_build=repo/'out/w4-cu'):
             command(root/(cmd+'.cmd'),[f'call "Portable\\{cmd}.cmd"'])
         for doc in ['cinematic-atmosphere.md','cinematic-controls.md','cinematic-effects.md','distribution.md']:
             copy(repo/'docs'/doc,package/doc)
+        for doc in sorted((repo/'docs').glob('w153*.md')):
+            copy(doc,package/doc.name)
         copy(repo/'tools/JoltPhysics-LICENSE.txt',package/'JoltPhysics-LICENSE.txt')
         copy(repo/'tools/CreateProject.cmd',package/'CreateProject.cmd')
         hashes=files(package)

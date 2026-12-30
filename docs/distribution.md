@@ -1,4 +1,8 @@
-# ISOLITH Editor for Windows x64
+# ISOLITH Editor 0.15.3 for Windows x64
+
+LaunchEditor and LaunchMountain open the Vista Vegetation meadow. LaunchBaker opens FloweringGrass. LaunchMountainCaves opens the original cave terrain. The package includes the vegetation library, periodic tile, masks, field snapshots and sky. Use the Lighting panel for Moonlight or Sunset. The first astronomical upload can briefly stall. [Sky credits and redistribution terms](w153-astronomy.md) accompany both editions.
+
+The historical DX12 device hang (0x887A0006) remains unresolved. Release smoke checks target Native DX12. CUDA qualification remains deferred. Preserve the complete extracted folder and back up edited distribution documents as well as scenes before replacing a portable installation. Older user projects take precedence over the installer seeds.
 
 Start **LaunchCinematicMountainCaves.cmd** for the mountain and the authored cave entrance. Move forward and down through the opening. **LaunchCinematicCaves.cmd** starts inside with automatic cave lighting. **L** toggles the camera light and **F6** toggles collision. Window > Lighting contains nine looks and four quality presets. Use the unlit view to distinguish missing geometry from shadow. Teleporting can temporarily outrun terrain residency.
 

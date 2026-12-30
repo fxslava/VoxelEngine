@@ -300,6 +300,36 @@ TEST_F(Shortcuts, PaintAndSplineHaveSeparateCommands) {
     EXPECT_FALSE(keys.consume(A::GizmoTranslate));
 }
 
+TEST_F(Shortcuts, MotionShutterKeepsExposureAndPreservesOtherGraphicsOptions) {
+    auto m=loadMotion(file);
+    EXPECT_FALSE(m.enabled);
+    EXPECT_EQ(m.exposureRatio(1.f/60),0.f);
+    m.enabled=true;
+    EXPECT_NEAR(m.exposureRatio(1.f/60),.5f,.0001f);
+    EXPECT_NEAR(m.exposureRatio(1.f/144)*60,m.exposureRatio(1.f/60)*144,.0001f);
+    EXPECT_EQ(m.exposureRatio(0),0.f);
+    EXPECT_EQ(m.exposureRatio(.5f),0.f);
+    m.angle=315;
+    m.samples=24;
+    m.radius=36;
+    m.fps=30;
+    ASSERT_TRUE(saveVsync(file,true));
+    ASSERT_TRUE(saveMotion(file,m));
+    EXPECT_EQ(loadVsync(file),true);
+    ASSERT_TRUE(saveVsync(file,false));
+    auto restored=loadMotion(file);
+    EXPECT_TRUE(restored.enabled);
+    EXPECT_EQ(restored.angle,315);
+    EXPECT_EQ(restored.samples,24);
+    EXPECT_EQ(restored.radius,36);
+    EXPECT_EQ(restored.fps,30);
+    m.angle=361;
+    EXPECT_FALSE(saveMotion(file,m));
+    EXPECT_EQ(loadMotion(file).angle,315);
+    std::ofstream(file) << R"({"motionBlur":{"enabled":true,"samples":256}})";
+    EXPECT_FALSE(loadMotion(file).enabled);
+}
+
 TEST_F(Shortcuts, GraphicsVSyncPreferenceSurvivesToggleAndPreservesOtherFields) {
     EXPECT_FALSE(loadVsync(file).has_value());
     std::ofstream(file) << R"({"other":42})";

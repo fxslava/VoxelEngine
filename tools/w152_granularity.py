@@ -243,6 +243,8 @@ def evaluate(root, strict):
         key = folder.name[8:-7]
         if key not in TITLES:
             continue
+        if key=="reference" and (root/"texture-reference-expanded-visual/engine.log").exists():
+            folder=root/"texture-reference-expanded-visual"
         try:
             case = visual_case(folder, key)
             if cases:
@@ -415,7 +417,9 @@ function spatial(){
   buttons('region',{all:'Common blocks',vegetation:'Vegetation subset'},region,k=>{region=k;spatial()});
   const n=data.views[view()][region];
   $('rangeNote').textContent=data.views[view()].targetMetres>referenceRange?
-    'The target is beyond the reference draw range. Compare geometry coverage before interpreting color differences.':'';
+    'The target is beyond the reference draw range. Compare geometry coverage before interpreting color differences.':
+    (cases.reference?.views[view()][region]?.geometry<0.005?'Very little reference vegetation is visible here. Its color is not a near-field target.':
+     (scale==='Horizon'?'The extended reference is still limited by surface admission. Check the visible geometry fraction.':''));
   $('sample').textContent=angles[angle]+' · '+scales[scale]+' · '+number(n,0)+' matched pixels';
   const list=keys.map(k=>cases[k].views[view()][region]);
   const top=Math.max(0,...list.filter(Boolean).map(o=>o.variance));
@@ -556,7 +560,7 @@ for(const [i,j] of [['A','E'],['A','B'],['B','C'],['C','D'],['D','E'],['E','F'],
 }
 $('warning').textContent=data.warnings.join(' · ');
 $('referenceNote').textContent=Number.isFinite(referenceRange)?
-  'A through F isolate the material overlay. The geometry reference disables material coverage and draws vegetation out to '+referenceRange+' m.':'';
+  'A through F isolate the material overlay. The geometry reference disables material coverage and requests vegetation out to '+referenceRange+' m.':'';
 choose(cases.A?'A':keys[0],cases.E?'E':keys.at(-1));
 </script></body></html>"""
 

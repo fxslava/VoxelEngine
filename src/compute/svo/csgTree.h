@@ -44,10 +44,17 @@ namespace compute::svo {
         bool valid = false;
     };
 
+    class MeshField;
     class SplineSweep;
     struct SplineSlice;
 
     struct CsgNode {
+        std::shared_ptr<const MeshField> mesh;
+        float meshDistance(DirectX::XMFLOAT3 p) const;
+        bool usableMask() const {
+            return effectiveEnabled && !profileOnly &&
+                   (shape.valid || (kind!=core::VoxelPrimitiveKind::Spline && kind!=core::VoxelPrimitiveKind::Mesh));
+        }
         bool profileOnly = false;
         uint64_t sweepKey = 0, sliceKey = 0;
         std::shared_ptr<const SplineSweep> sweep;
@@ -224,6 +231,7 @@ namespace compute::svo {
             uint64_t sweepKey = 0, sliceKey = 0;
             std::shared_ptr<const SplineSweep> sweep;
             std::shared_ptr<const SplineSlice> slice;
+            std::shared_ptr<const MeshField> mesh;
         };
         std::unordered_map<uint64_t, PreviousState> m_previous;
 

@@ -33,7 +33,7 @@ void SectionReplay::start() {
         return;
     }
     if(workspaceRoute && fieldReplay().enabled) {
-        trace<<"frame,field,visualization,mode,paint,section,box,stroke,revision\n";
+        trace<<"frame,field,visualization,mode,paint,section,box,stroke,revision,associated,ambiguous\n";
         return;
     }
     if(workspaceRoute) {
@@ -224,7 +224,8 @@ void SectionReplay::sample(uint64_t n,const ViewportPanel& viewport,const Editor
     if(workspaceRoute && fieldReplay().enabled) {
         trace<<n<<','<<view.selected<<','<<int(view.visualization())<<','<<int(viewport.brushOwner().mode())
              <<','<<viewport.isFieldMode()<<','<<view.section<<','<<view.box.enabled
-             <<','<<painter().active()<<','<<stats.revision<<'\n';
+             <<','<<painter().active()<<','<<stats.revision<<','<<viewport.workspace.selection.references
+             <<','<<viewport.workspace.selection.ambiguous()<<'\n';
         return;
     }
     if(workspaceRoute) {

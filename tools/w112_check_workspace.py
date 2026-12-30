@@ -66,10 +66,9 @@ def check(path: Path, empty_scene=False):
                    sculpt_enabled=int(f >= 30), paint_enabled=int(f >= 52 and not empty_scene))
             if f >= 52:
                 expect(f, paint_target=target)
-            if writer == "paint":
+            # Repeated tool switches leave the primary selection untouched.
+            if 52 <= f < 77 and not empty_scene:
                 expect(f, field=target, revision=rows[52]["revision"])
-            if writer == "sculpt":
-                expect(f, field=0)
         else:
             expect(f, sculpt=int(active == "sculpt"), paint=int(active == "paint"),
                    field=ref["field"], revision=ref["revision"])

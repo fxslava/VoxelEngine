@@ -364,7 +364,7 @@ namespace editor {
 #endif
         if(showDetails && w.frameDetails==DetailsKind::Object) sceneHierarchy.drawInspector(&showDetails);
         if (sceneHierarchy.splines.active()) {
-            if(terrain) terrain->controller().deactivate();
+            if(terrain && terrain->controller().armed()) terrain->controller().deactivate();
             viewportPanel.setPickMode(false);
         }
         if (showContentBrowser)   assetBrowser.draw(&showContentBrowser);
@@ -538,8 +538,13 @@ namespace editor {
             showEditorSettings = true;
             ImGui::SetWindowFocus("Editor Settings");
         }
+        const bool enteringSpline=keyboard.isTriggered(EditorAction::SplineEdit);
         sceneHierarchy.splines.route();
-        if(sceneHierarchy.splines.active() && terrain) terrain->controller().deactivate();
+        if(sceneHierarchy.splines.active()) {
+            if(enteringSpline) viewportPanel.inspectWorld();
+            else if(viewportPanel.workspace.details!=DetailsKind::Object) sceneHierarchy.splines.finish();
+            if(terrain && terrain->controller().armed()) terrain->controller().deactivate();
+        }
         const bool toggle = keyboard.consume(EditorAction::ToggleObject);
         const bool cycle = keyboard.consume(EditorAction::CycleObject);
         if (keyboard.consume(EditorAction::SelectObject) || toggle || cycle) {

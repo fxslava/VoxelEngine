@@ -4,6 +4,7 @@ Run with blender --background --factory-startup --python-exit-code 1
 --python tools/terran_blender.py -- <sources.json> <editor-runtime>.
 The source report is produced by terran_source_audit.py. No scene file is modified.
 """
+import hashlib
 import json
 import shutil
 import sys
@@ -32,6 +33,8 @@ def convert(root, runtime, item):
     height, sideways = PROFILE[key]
     variant = item["smart"][-1]
     src = root / variant["source"]
+    if hashlib.sha256(src.read_bytes()).hexdigest() != variant["sha256"]:
+        raise ValueError(f"{key} source changed after inventory")
     color = root / variant["external_maps"]["BaseColor"]
     path = Path("assets/terran") / (key + ".obj")
     albedo = path.with_suffix(color.suffix)
@@ -74,7 +77,7 @@ def convert(root, runtime, item):
         np.savetxt(out, faces, fmt="f %d/%d/%d %d/%d/%d %d/%d/%d")
     shutil.copyfile(color, runtime / albedo)
     return dict(id=key, name=item["name"], path=path.as_posix(), albedo=albedo.as_posix(),
-                source=variant["source"], dimensions=np.ptp(xyz, axis=0).round(5).tolist(),
+                source=variant["source"], dimensions=np.ptp(xyz, axis=0).astype(float).round(5).tolist(),
                 triangles=len(faces), invalid_faces_removed=int((~valid).sum()),
                 zero_uv_triangles=int((valid & flat).sum()), origin="base center", units="m",
                 uv_range=[uv.min(0).tolist(), uv.max(0).tolist()])
@@ -91,4 +94,3 @@ if output.resolve().is_relative_to(root.resolve()):
 output.mkdir(exist_ok=True, parents=True)
 inventory = [convert(root, runtime, a) for a in data["assets"] if a["id"] in PROFILE]
 (output / "inventory.json").write_text(json.dumps(inventory, indent=2) + "\n", encoding="utf-8")
-

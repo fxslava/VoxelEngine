@@ -118,4 +118,3 @@ if __name__ == "__main__":
           report["verified_maps"], "verified texture maps,",
           len(report["archives"]), "verified archives,",
           len(report["unlisted"]), "uncatalogued models")
-

@@ -9,7 +9,7 @@ namespace geometry {
         std::optional<core::fields::WorldBounds> bounds; // nullopt covers the full world
         uint32_t lod = 0;
         double scale = 1;
-        bool closed = false, local = false, weld = true;
+        bool closed = false, local = false, weld = true; // Closed solids always weld.
         enum class Axis { YUp, ZUp, FlipZ };
         Axis axis = Axis::YUp;
         // Worker callback. False aborts and leaves the destination unchanged.

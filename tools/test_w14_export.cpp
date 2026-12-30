@@ -150,6 +150,15 @@ int main(int argc,char** argv) try {
     run("subvoxel",full,.75*.25*.25);
     o.bounds=core::fields::WorldBounds{{-4.1f,-3.28f,-5.7f},{4.84f,3.8f,5.91f}};
     run("fractional",plane);
+    o.bounds=core::fields::WorldBounds{{-2,-1,-1},{2,.5f,1}};
+    run("surface_on_face",plane,12);
+    o.bounds=core::fields::WorldBounds{{-2,.5f,-1},{2,2,1}};
+    o.closed=false;
+    require(run("surface_back",plane).open>0,"Exterior contact should remain visible in surface mode");
+    o.closed=true;
+    // Thirty-two chunks, many collinear page edges, and more than the solid asset limit.
+    o.bounds=core::fields::WorldBounds{{-48,-1,-48},{48,1,48}};
+    run("wide",plane,13824);
     o={};
     o.lod=2;
     o.closed=true;
@@ -173,4 +182,3 @@ int main(int argc,char** argv) try {
     std::cerr<<e.what()<<"\n";
     return 1;
 }
-

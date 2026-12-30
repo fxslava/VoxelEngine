@@ -83,7 +83,7 @@ struct Region {
         // No camera or GPU page counters enter this rough planning estimate.
         double faces = 8.*cells[0]*cells[2];
         if (o.closed) faces += 4.*(double(cells[0])*cells[1]+double(cells[1])*cells[2]+double(cells[0])*cells[2]);
-        const double bytes = faces*(o.weld ? 120. : 210.);
+        const double bytes = faces*((o.weld || o.closed) ? 120. : 210.);
         estimate.estimatedBytes = bytes >= double(UINT64_MAX) ? UINT64_MAX : uint64_t(bytes);
     }
 
@@ -187,7 +187,7 @@ struct Writer {
     std::string buffer;
 
     Writer(const Region& region, const TerrainExportOptions& options, TerrainExportResult& report, const fs::path& dir)
-        : r(region), o(options), result(report), seams(dir,o.weld && r.estimate.chunks>1) {
+        : r(region), o(options), result(report), seams(dir,(o.closed || o.weld) && r.estimate.chunks>1) {
         out.exceptions(std::ios::badbit|std::ios::failbit);
         out.open(dir/"mesh.obj",std::ios::binary);
         buffer.reserve(65536);
@@ -222,7 +222,7 @@ struct Writer {
         return p;
     }
     uint64_t vertex(const Point& key, const Point& p) {
-        if (o.weld) {
+        if (o.closed || o.weld) {
             auto entry = seams.ids.emplace(key,result.vertices+1);
             if (!entry.second) return entry.first->second;
             if (seams.data.is_open()) for (int i=0; i<3; ++i)
@@ -262,7 +262,7 @@ struct Writer {
 // tetrahedron the scalar field is affine, so clipping its convex volume first
 // and intersecting the resulting faces produces precisely matching cap edges.
 struct Polygon {
-    Point p[12];
+    Point p[12]{};
     int count=0;
 
     void add(const Point& v) {
@@ -397,6 +397,9 @@ struct Cut {
             for (int j=0; j<face.count; ++j) {
                 const Point b=face.p[j];
                 const double db=value(b);
+                // A surface may just graze a clipping plane from the discarded
+                // side. Retain its exact patch in surface mode only.
+                if (!w.o.closed && db==0) contour.add(b);
                 if ((da>0)!=(db>0)) {
                     const Point& pos=da>0 ? a : b;
                     const Point& neg=da>0 ? b : a;
@@ -414,7 +417,7 @@ struct Cut {
             }
             if (cap) part.emit(w,cell,n);
         }
-        if (positive && contour.count>=3) {
+        if ((positive || !w.o.closed) && contour.count>=3) {
             contour.order(outward);
             contour.emit(w,cell,outward);
         }
@@ -549,4 +552,3 @@ TerrainExportResult exportTerrainObj(const fs::path& path, const World& world,
     return report;
 }
 }
-

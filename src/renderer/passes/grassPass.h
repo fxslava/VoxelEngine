@@ -53,8 +53,10 @@ class GrassPass {
         U terrainRefinement=0;
         grass::Correction vegetation,color;
         dxcompute::BoxClip box;
+        float bladeScale=1;
+        U onlyMesh=0,pad[2]{};
     };
-    static_assert(sizeof(ColorParams)==144);
+    static_assert(sizeof(ColorParams)==160);
     static constexpr U colorOffset=31*256;
     float lastRefinement=-1,overrideRefinement=-1;
     U lastSource=0,lastMaterial=0,lastColor=0,revision=0;
@@ -350,6 +352,8 @@ class GrassPass {
         f.corrections=corrections;
         colors.vegetation=fields.vegetation;
         colors.color=fields.color;
+        colors.bladeScale=fields.bladeScale;
+        colors.onlyMesh=!fields.vegetation.pad && !fields.meshes.empty();
         auto chunks=zones.plan(p.eye.x,p.eye.z,p.spacing,p.frame);
         fields.tag(chunks,16*p.spacing);
         auto* v=f.valid?static_cast<const U*>(map(f.readback,true)):nullptr;
@@ -563,6 +567,7 @@ class GrassPass {
         cmd->SetGraphicsRootConstantBufferView(0,cb);
         cmd->SetGraphicsRootConstantBufferView(23,cb+colorOffset);
         cmd->SetGraphicsRootShaderResourceView(3,cb+chunkOffset);
+        cmd->SetGraphicsRootShaderResourceView(25,corrections ? corrections->GetGPUVirtualAddress() : height);
         cmd->SetGraphicsRootShaderResourceView(6,addr(0));
         cmd->SetGraphicsRootShaderResourceView(7,addr(1));
         cmd->SetGraphicsRootShaderResourceView(8,addr(4));

@@ -35,17 +35,37 @@ class GrassFields {
     std::set<core::fields::Id> colorSources;
     std::map<uint64_t,Selection> assigned;
     uint64_t document=0,revision=0;
+public:
+    static constexpr U maxMeshLayers=16;
+    struct MeshLayer {
+        std::string uri;
+        U address;
+    };
+    std::vector<MeshLayer> meshes;
+    float bladeScale=1;
+    U densityPages=0,colorPages=0;
+private:
     struct Rule {
         Correction mask;
         U channel=0,flags=0;
         float density=0,fallback=0;
+        float minY=0,maxY=1,bottom=0,top=0; // cosine of slope, elevation
+        Correction paint;
+        core::fields::Value neutral{};
+        float small=1,large=1,yawMin=0,yawMax=0;
+        float inherit=1;
+        U hasPaint=0,transform=0,pad=0;
     };
-    static_assert(sizeof(Rule)==48);
-    void append(Correction& out,const core::fields::Desc& d,Selection& selected) {
+    static_assert(sizeof(Rule)==144);
+    void append(Correction& out,const core::fields::Desc& d,Selection& selected,bool signedEdit=false) {
         auto& db=core::fields::library();
         auto pages=db.directory(d.id);
         if(pages.empty()) return;
-        const auto limit=std::min(d.gpuPages,16384u);
+        // Each page costs at most 4 hash entries and 256 data bytes.
+        // Leave the original selection pending when the frame budget is full.
+        constexpr U budget=64u<<20;
+        const auto limit=std::min({d.gpuPages,16384u,(budget-U(bytes.size()))/320u});
+        if(!limit) return;
         if(pages.size()>limit) {
             limited=true;
             auto distance=[&](Key k) {
@@ -84,7 +104,7 @@ class GrassFields {
             // Four UNORM8 channels. Encode signed density relative to neutral
             // using a symmetric scale so the midpoint stays exact.
             for(auto& value:payload) {
-                if(d.role==core::fields::Role::Vegetation) value[0]*=254.f/255.f;
+                if(signedEdit) value[0]*=254.f/255.f;
                 for(float v:value) bytes.push_back(uint8_t(v*255+.5f));
             }
         }
@@ -96,9 +116,14 @@ class GrassFields {
         auto dirty=[&](const Desc& d,Key k) {
             const float edge=4*d.pitch(),halo=d.filter==Filter::Linear ? d.pitch() : 0;
             const float x=d.origin[0]+k.x*edge,z=d.origin[2]+k.z*edge;
-            if(distribution || d.role==Role::Vegetation)
-                zones.invalidate(x-halo,z-halo,x+edge+halo,z+edge+halo);
-            else tintChanges.push_back({d.id,d.role,0,{x-halo,0,z-halo},{x+edge+halo,0,z+edge+halo}});
+            if(distribution || d.role==Role::Vegetation) {
+                ++densityPages;
+                // Bit four rechecks admission only. Do not evict geometry.
+                zones.invalidate(x-halo,z-halo,x+edge+halo,z+edge+halo,16);
+            } else {
+                ++colorPages;
+                tintChanges.push_back({d.id,d.role,0,{x-halo,0,z-halo},{x+edge+halo,0,z+edge+halo}});
+            }
         };
         const auto& a=prior.desc;
         const auto& b=next.desc;
@@ -115,6 +140,7 @@ public:
     Correction vegetation,color;
     std::vector<uint8_t> bytes;
     bool update(GrassZones& zones,float x,float z) {
+        densityPages=colorPages=0;
         using namespace core::fields;
         auto& db=library();
         bool rebuild=limited && (std::abs(eyeX-x)>2 || std::abs(eyeZ-z)>2);
@@ -123,9 +149,22 @@ public:
             revision=pm::revision();
             const auto& stack=pm::current();
             if(distributions!=stack.distributions || document!=pm::document()) {
+                // Rebinding a color field, or changing terrain influence, does
+                // not change root identity or blade geometry. Drop tint stamps.
+                bool placement=document!=pm::document() || distributions.size()!=stack.distributions.size();
+                if(!placement) {
+                    for(size_t i=0;i<distributions.size();++i) {
+                        auto& a=distributions[i];
+                        const auto& b=stack.distributions[i];
+                        a.vegetationColor=b.vegetationColor;
+                        a.inheritance=b.inheritance;
+                        if(a!=b) {placement=true; break;}
+                    }
+                }
+                if(placement) zones.reset();
+                else tintChanges.push_back({0,Role::Color,0,{-1e9f,0,-1e9f},{1e9f,0,1e9f}});
                 distributions=stack.distributions;
                 document=pm::document();
-                zones.reset();
                 rebuild=true;
             }
             // Surface color (field 0) uses the imported VVC. Only bound
@@ -133,6 +172,7 @@ public:
             // them even when disabled so a hidden layer cannot leak through.
             std::set<Id> sources;
             for(const auto& row:stack.colors) if(row.field) sources.insert(row.field);
+            for(const auto& row:distributions) if(row.vegetationColor) sources.insert(row.vegetationColor);
             if(sources!=colorSources) {
                 colorSources=std::move(sources);
                 rebuild=true;
@@ -140,7 +180,7 @@ public:
         }
         for(const auto& edit:db.changes(cursor)) {
             if(!edit.id || edit.role==Role::Vegetation || edit.role==Role::Colormap) rebuild=true;
-            for(auto& row:distributions) if(row.field==edit.id) rebuild=true;
+            for(auto& row:distributions) if(row.field==edit.id || row.vegetationColor==edit.id) rebuild=true;
             for(const auto& row:pm::current().colors) {
                 if(!row.enabled || row.weight<=0) continue;
                 if(edit.id && row.field!=edit.id && row.mask!=edit.id) continue;
@@ -154,30 +194,62 @@ public:
         eyeX=x; eyeZ=z;
         bytes.clear();
         vegetation={}; color={};
-        std::vector<Rule> rules;
-        for(auto& row:distributions) if(row.enabled && row.uri==pm::grassUri && row.weight>0)
-            rules.emplace_back();
-        bytes.resize(sizeof(Rule)*rules.size());
-        vegetation.pad=U(rules.size());
-        size_t index=0;
-        std::map<Id,Correction> locations;
+        meshes.clear();
+        bladeScale=1;
+        std::vector<const pm::Assignment*> active;
         for(auto& row:distributions) if(row.enabled && row.uri==pm::grassUri && row.weight>0) {
-            auto& rule=rules[index++];
-            rule.density=row.weight;
-            // Old documents can retain invert after detaching a mask.
-            // Unassigned rows always sample the original suitability.
-            if(!row.field) continue;
-            const auto d=db.get(row.field);
-            rule.flags=2u|unsigned(row.invert);
-            if(!d.id || !d.visible || row.channel>=unsigned(channels(d.role))) {rule.density=0; continue;}
-            rule.channel=row.channel;
-            rule.fallback=d.fallback[row.channel];
+            active.push_back(&row);
+            bladeScale=std::max(bladeScale,row.scaleMax);
+        }
+        vegetation.pad=U(active.size());
+        for(auto& row:distributions) {
+            if(!row.enabled || row.weight<=0 || row.uri.compare(0,7,"dist://") || meshes.size()>=maxMeshLayers) continue;
+            meshes.push_back({row.uri,U(active.size()*sizeof(Rule))});
+            active.push_back(&row);
+        }
+        std::vector<Rule> rules(active.size());
+        bytes.resize(sizeof(Rule)*rules.size());
+        std::map<Id,Correction> locations;
+        auto bind=[&](const Desc& d,bool density) {
             if(!locations.count(d.id)) {
                 Selection next;
                 append(locations[d.id],d,next);
-                replace(zones,assigned[d.id],next,true);
+                replace(zones,assigned[d.id],next,density);
             }
-            rule.mask=locations[d.id];
+            return locations[d.id];
+        };
+        constexpr float radians=.01745329252f;
+        for(size_t index=0;index<active.size();++index) {
+            const auto& row=*active[index];
+            auto& rule=rules[index];
+            rule.density=row.weight;
+            rule.minY=row.slopeMax>=90 ? 0 : std::cos(row.slopeMax*radians);
+            rule.maxY=std::cos(row.slopeMin*radians);
+            rule.bottom=row.elevationMin;
+            rule.top=row.elevationMax;
+            rule.inherit=row.inheritance;
+            rule.small=row.scaleMin;
+            rule.large=row.scaleMax;
+            rule.yawMin=row.yawMin*radians;
+            rule.yawMax=row.yawMax*radians;
+            rule.transform=row.scaleMin!=1 || row.scaleMax!=1 || row.yawMin!=0 || row.yawMax!=0;
+            if(row.vegetationColor) {
+                const auto d=db.get(row.vegetationColor);
+                if(d.id && d.visible && (d.role==Role::Color || d.role==Role::Colormap)) {
+                    rule.hasPaint=1;
+                    rule.paint=bind(d,false);
+                    rule.neutral=d.fallback;
+                }
+            }
+            if(index<vegetation.pad && (rule.hasPaint || rule.transform || rule.inherit!=1))
+                color.pad=1; // optional blade shading and transform path
+            if(!row.field) continue;
+            const auto d=db.get(row.field);
+            rule.flags=2u|unsigned(row.invert);
+            if(!d.id || !d.visible || d.role==Role::Color || d.role==Role::Colormap || row.channel>=unsigned(channels(d.role))) {rule.density=0; continue;}
+            rule.channel=row.channel;
+            rule.fallback=d.fallback[row.channel];
+            rule.mask=bind(d,true);
         }
         if(!rules.empty()) std::memcpy(bytes.data(),rules.data(),rules.size()*sizeof(Rule));
         for(auto it=assigned.begin();it!=assigned.end();) {
@@ -185,7 +257,7 @@ public:
             else ++it;
         }
         for(auto& d:db.list()) if(d.visible) {
-            if(d.role==Role::Vegetation && !locations.count(d.id) && !vegetation.buckets) append(vegetation,d,nextMasks);
+            if(d.role==Role::Vegetation && !locations.count(d.id) && !vegetation.buckets) append(vegetation,d,nextMasks,true);
             if(d.role==Role::Colormap && !colorSources.count(d.id) && !color.buckets) append(color,d,nextColors);
         }
         replace(zones,masks,nextMasks);

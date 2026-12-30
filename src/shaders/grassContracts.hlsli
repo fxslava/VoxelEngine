@@ -54,6 +54,7 @@ cbuffer GrassColormap : register(b3) {
     float3 sceneFallback; uint terrainRefinement;
     FieldInfo vegetationEdit,albedoEdit;
     float4 boxLo,boxHi;
+    float bladeScale; uint onlyMesh;
 };
 // Expand the accepted region for conservative patch visibility. Use zero
 // margin for actual root tests so an edit never invalidates blade caches.
@@ -91,7 +92,7 @@ RWStructuredBuffer<uint> stats : register(u7); // 36 diagnostic counters
 // Main supplies float3 bladeRoot(Instance patchData,float2 xz) to VS.
 // Bounds fit 1.15 m with radius <= .23 m and max blade length .66 m.
 // Functions defined by main before includes
-float sampleMask(float3 worldPosition);
+
 float3 rotateGrass(float4 q,float3 v);
 // Includes by main in order grassDistribution.hlsli (B Distribute),
 // grassVisibility.hlsli (D HiZ, Visibility, Compact), grassGeometry.hlsli (C Generate).

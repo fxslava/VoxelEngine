@@ -9,7 +9,7 @@ static const uint surface=1,channel=0;
 #undef pitch
 #undef bucketCount
 #include "grassFields.hlsli"
-float sampleMask(float3 p) {
+float suitability(float3 p) {
     [branch] if(!realMask) return 1.0;
     if(!buckets) return 0;
     float coverage,dy;
@@ -19,26 +19,41 @@ float sampleMask(float3 p) {
         float v=correction(vegetationEdit,p,127.f/255.f).x*255.f/127.f-1;
         base=lerp(base,step(0,v),saturate(abs(v)));
     }
-    // Explicit distribution masks replace the Mountain suitability channel.
-    if(!vegetationEdit.padding) return base;
-    float density=0.;
-    [loop] for(uint j=0;j<vegetationEdit.padding;j++) {
-        uint address=48*j;
-        uint4 rule=fieldEdits.Load4(address+32);
-        float weight=base;
-        if(rule.y&2) {
-            FieldInfo grid;
-            float4 origin=asfloat(fieldEdits.Load4(address));
-            uint4 info=fieldEdits.Load4(address+16);
-            grid.origin=origin.xyz; grid.pitch=origin.w;
-            grid.offset=info.x; grid.buckets=info.y; grid.linearFilter=info.z; grid.padding=0;
-            weight=asfloat(rule.w);
-            if(info.y) weight=correction(grid,p,weight)[rule.x];
-        }
-        density+=(rule.y&1?1.-weight:weight)*asfloat(rule.z);
-    }
-    return saturate(density);
+    return base;
 }
+
+// Shared with GrassFields::Rule. Mesh rules follow the blade rules in the
+// same fenced upload generation. All sparse addresses are byte offsets.
+static const uint ruleBytes=144;
+FieldInfo distributionGrid(uint address) {
+    FieldInfo grid;
+    float4 origin=asfloat(fieldEdits.Load4(address));
+    uint4 info=fieldEdits.Load4(address+16);
+    grid.origin=origin.xyz; grid.pitch=origin.w;
+    grid.offset=info.x; grid.buckets=info.y; grid.linearFilter=info.z; grid.padding=0;
+    return grid;
+}
+
+float ruleDensity(uint address,float3 p,float up,float base) {
+    float4 limits=asfloat(fieldEdits.Load4(address+48));
+    if(up<limits.x || up>limits.y || p.y<limits.z || p.y>limits.w) return 0;
+    uint4 rule=fieldEdits.Load4(address+32);
+    float weight=base;
+    if(rule.y&2) {
+        FieldInfo grid=distributionGrid(address);
+        weight=asfloat(rule.w);
+        if(grid.buckets) weight=correction(grid,p,weight)[rule.x];
+    }
+    return (rule.y&1?1.-weight:weight)*asfloat(rule.z);
+}
+float4 distributionPaint(uint address,float3 pos) {
+    if(!fieldEdits.Load(address+132)) return 0;
+    FieldInfo grid=distributionGrid(address+64);
+    float4 value=asfloat(fieldEdits.Load4(address+96));
+    if(grid.buckets) value=correction(grid,pos,value);
+    return value;
+}
+
 float3 rotateGrass(float4 q,float3 v) {
     return v+2*cross(q.xyz,cross(q.xyz,v)+q.w*v);
 }
@@ -108,6 +123,21 @@ Pixel GrassVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
     float4 color=float4((v.color>>uint4(0,8,16,24))&255)/255;
     float2 xz=f16tof32(uint2(v.rootXZ,v.rootXZ>>16)&65535u);
     float3 local=f16tof32(uint3(v.xy,v.xy>>16,v.z)&65535u);
+    uint address=(max(1u,uint(r.weight))-1u)*ruleBytes;
+    float inheritance=1;
+    [branch] if(albedoEdit.padding) {
+        inheritance=asfloat(fieldEdits.Load(address+128));
+        if(fieldEdits.Load(address+136)) {
+            float4 transform=asfloat(fieldEdits.Load4(address+112));
+            float size=lerp(transform.x,transform.y,distributionRandom(r.id,0x939ebe54));
+            float angle=lerp(transform.z,transform.w,distributionRandom(r.id,0x82aaea31));
+            float s,c;
+            sincos(angle,s,c);
+            local.xz=c*local.xz+s*float2(local.z,-local.x);
+            local*=size;
+            xz=c*xz+s*float2(xz.y,-xz.x);
+        }
+    }
     float3 base=bladeRoot(r,xz);
     o.p=mul(float4(base+local,1),vp);
     if(!keepGrass(base,0)) o.p=float4(0,0,-1,1);
@@ -128,9 +158,13 @@ Pixel GrassVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
         float3 grassAlbedo=color.rgb*(grassColor/float3(.0455,.1425,.0265));
         float3 encoded=float3((v.z>>uint3(16,21,26))&31u)/31;
         bool valid=(v.z&0x80000000u)!=0;
-        float3 terrainAlbedo=lerp(grassAlbedo,encoded*encoded,valid?tintStrength:0);
+        float3 terrainAlbedo=lerp(grassAlbedo,encoded*encoded,valid?tintStrength*inheritance:0);
         float t=pow(saturate(color.a),tintFalloff);
         float3 albedo=lerp(terrainAlbedo,grassAlbedo,t*grassInfluence);
+        [branch] if(albedoEdit.padding) {
+            float4 edit=distributionPaint(address,base);
+            albedo=lerp(albedo,edit.rgb,edit.a);
+        }
         shaded=albedo*grassBrightness*lerp(.42,1,color.a);
     }
     o.color=sqrt(saturate(shaded));

@@ -489,7 +489,7 @@ class GrassPass {
         colors.color=fields.color;
         colors.bladeScale=fields.bladeScale;
         colors.meshRules=U(fields.meshes.size());
-        colors.onlyMesh=!fields.vegetation.pad && !fields.meshes.empty();
+        colors.onlyMesh=fields.suppressImplicitGrass();
         auto* v=f.valid?static_cast<const U*>(map(f.readback,true)):nullptr;
         std::vector<grass::Chunk> chunks;
         double discoverUs=0;

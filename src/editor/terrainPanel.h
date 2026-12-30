@@ -4,7 +4,8 @@
 #include <string>
 
 namespace editor {
-    class BrushController;
+    class BrushManager;
+    using BrushController=BrushManager;
     class EditorScene;
     class EditorCamera;
     class ViewportPanel;

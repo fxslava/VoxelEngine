@@ -248,14 +248,7 @@ void SculptPalette::handleCommands(EditorShortcuts& keys) {
     if(keys.consume(Action::CycleNormalMode))
         setAlignment(Alignment((int(brush.projection.alignment)+1)%IM_ARRAYSIZE(normalModes)));
 
-    auto amount = [&](Action action) {
-        const float delta = keys.value(action);
-        return keys.consume(action) ? delta : 0.f;
-    };
-    const float radius = amount(Action::IncreaseRadius) - amount(Action::DecreaseRadius) + amount(Action::WheelRadius);
-    const float strength = amount(Action::IncreaseStrength) - amount(Action::DecreaseStrength) + amount(Action::WheelStrength);
-    if(radius) BrushAdjustment::step(Action::AdjustRadius,brush,voxel,radius);
-    if(strength) BrushAdjustment::step(Action::AdjustStrength,brush,voxel,strength);
+    BrushAdjustment::steps(keys,[&](Action a){ return BrushAdjustment::parameter(a,brush,voxel); });
 }
 
 SculptPalette::Tile::Tile(Alpha source,std::string key)

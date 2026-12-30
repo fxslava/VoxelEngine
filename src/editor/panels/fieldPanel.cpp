@@ -26,7 +26,6 @@ constexpr const char* formats[]={"R8_UNORM","R16_UNORM","RGBA8_UNORM","BC1","BC4
 constexpr const char* roles[]={"Scalar","Two channels","Color","Four weights","Vegetation","Colormap"};
 constexpr auto accent=IM_COL32(93,220,217,255);
 constexpr auto clampInput=ImGuiSliderFlags_AlwaysClamp;
-constexpr Point mountain{-105.47f,30.58f,19.53f};
 bool color(Role r) { return r==Role::Color || r==Role::Colormap; }
 bool compatible(Role r, Format f) {
     if(channels(r)==1) return f==Format::R8 || f==Format::R16 || f==Format::BC4;
@@ -101,8 +100,8 @@ void FieldPanel::restoreWorkspace(const std::string& text) {
     const auto rayDepth=number(doc.at("depth"),.01f,100000.f);
     sphere=doc.at("sphere").get<bool>();
     depth=rayDepth;
-    preset=selected;
-    brush=settings[0];
+    preset=1;
+    brush=selected==1?settings[0]:settings[2];
     std::copy(settings+1,settings+4,presets);
 }
 
@@ -121,7 +120,6 @@ void FieldPanel::select(ViewportPanel& viewport,Id id) {
     creating=confirmLoss=false;
     draft=library().get(id);
     message.clear();
-    placing=false;
 }
 
 void FieldPanel::syncSelection(EditorScene& scene,ViewportPanel& viewport) {
@@ -177,16 +175,6 @@ void FieldPanel::syncSelection(EditorScene& scene,ViewportPanel& viewport) {
         w.automaticFieldView=true;
         view.visualize(Visualization::Selected);
     }
-}
-
-void FieldPanel::demo(EditorScene& scene,Point hit) {
-    if(mountainDemo(hit)) {
-        scene.markDirty();
-        brush.mode=Mode::Section;
-        brush.mask=15;
-        message="Mountain layers added. Drag the section offset to inspect.";
-    } else failed("Unable to create the Mountain layers.");
-    placing=false;
 }
 
 void FieldPanel::history(EditorScene& scene,bool redo) {
@@ -292,24 +280,10 @@ void FieldPanel::properties(EditorScene& scene,ViewportPanel& viewport,const Des
 }
 
 void FieldPanel::brushControls(const Desc& d,const EditorCamera& camera) {
-    auto& view=overlay();
     ImGui::PushItemWidth(-84);
-    if(combo("Target",brush.mode,"Surface\0Free volume\0Cross-section\0")) {
-        if(brush.mode==Mode::Section && !view.section) toggleSection(camera);
-    }
-    if(brush.mode==Mode::Section && !view.section) {
-        ImGui::TextWrapped("Enable Cross Section to paint at the cut.");
-        if(ImGui::Button("Enable Cross Section")) toggleSection(camera);
-    }
-    if(brush.mode!=Mode::Surface) {
-        ImGui::Checkbox("Show 3D brush extent",&sphere);
-        sectionReplay().widget(SectionReplay::Sphere);
-        ImGui::SetItemTooltip("Draw the full spherical brush, including both sides of the section.");
-    }
-    if(brush.mode==Mode::Volume) {
-        ImGui::DragFloat("Ray depth",&depth,.05f,.01f,100000.f,"%.2f m",clampInput);
-        ImGui::SetItemTooltip("Distance from the camera along each ray, even inside solid rock.");
-    }
+    ImGui::Checkbox("Show 3D brush extent",&sphere);
+    sectionReplay().widget(SectionReplay::Sphere);
+    ImGui::SetItemTooltip("Draw the full spherical brush, including both sides of the section.");
     combo("Operation",brush.op,"Paint / Replace\0Erase to default\0Add\0Subtract\0Smooth\0Fill\0");
     ImGui::DragFloat("Radius",&brush.radius,.05f*d.pitch(),d.pitch()*.5f,24*d.pitch(),"%.3f m",clampInput);
     ImGui::SliderFloat("Strength",&brush.strength,0,1,"%.2f",clampInput);
@@ -340,7 +314,7 @@ void FieldPanel::brushControls(const Desc& d,const EditorCamera& camera) {
     ImGui::SetItemTooltip("Distance between stamps in brush radii.");
     if(brush.op!=Op::Smooth && brush.op!=Op::Erase)
         valueControl(color(d.role) ? "Linear" : "Value",brush.value,d.role);
-    if(channels(d.role)>1) {
+    if(channels(d.role)>1 && !color(d.role) && !targetLayer) {
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Channels");
         const char* labels[]={"R","G","B","A"};
@@ -348,6 +322,14 @@ void FieldPanel::brushControls(const Desc& d,const EditorCamera& camera) {
             ImGui::SameLine();
             ImGui::CheckboxFlags(labels[i],&brush.mask,1u<<i);
         }
+    }
+    if(color(d.role)) {
+        brush.mask=15;
+        if(brush.op==Op::Replace || brush.op==Op::Fill)
+            ImGui::SliderFloat("Coverage",&brush.value[3],0,1,"%.2f",clampInput);
+    } else if(targetLayer && targetChannel<unsigned(channels(d.role))) {
+        brush.mask=1u<<targetChannel;
+        ImGui::TextDisabled("Assigned channel   %c","RGBA"[targetChannel]);
     }
     if(!(brush.mask & ((1u<<channels(d.role))-1))) {
         ImGui::TextDisabled("Select a channel to paint.");
@@ -533,10 +515,8 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
 }
 
 bool FieldPanel::ready() const {
-    const auto& view=overlay();
     const auto d=library().get(owner.paint.target);
-    return placing || (d.id && !owner.paint.locked && !d.locked && d.visible && (brush.mask & ((1u<<channels(d.role))-1)) &&
-                       (brush.mode!=Mode::Section || view.section));
+    return d.id && !owner.paint.locked && !d.locked && d.visible && (brush.mask & ((1u<<channels(d.role))-1));
 }
 
 bool FieldPanel::activateMask(ViewportPanel& viewport,Id id,unsigned channel) {
@@ -554,8 +534,10 @@ bool FieldPanel::busy() const { return painter().active() || stamping || queued.
 
 void FieldPanel::cancel() {
     if(painter().active()) painter().end(true);
-    placing=stamping=false;
+    if(owner.painting()) owner.finish();
+    stamping=false;
     previous.reset();
+    previousRay.reset();
     queued.reset();
     cursor.reset();
 }
@@ -575,7 +557,6 @@ bool FieldPanel::preview(Hit& hit,TerrainDab& shape) const {
 }
 
 void FieldPanel::send(EditorScene& scene,const Hit& hit) {
-    if(placing) { demo(scene,point(hit.point)); return; }
     auto& p=painter();
     if(!p.active()) return;
     if(previous) {
@@ -617,6 +598,8 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
     }
     if(const auto direction=owner.takeHistory()) {history(scene,direction>0); return;}
     if(!ready()) { owner.adjustment.finish(false); cancel(); return; }
+    if(color(d.role)) brush.mask=15;
+    else if(targetLayer) brush.mask=1u<<targetChannel;
     auto& hardness=owner.paint.hardness;
     if(!owner.adjustment.active()) hardness=1-brush.falloff;
     auto param=[&](A action)->BrushAdjustment::Parameter {
@@ -625,20 +608,12 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
         if(action==A::AdjustHardness) return {&hardness,0,1,"Hardness",""};
         return {};
     };
-    if(!placing && !busy()) {
+    if(!busy()) {
         owner.adjust(keys,param(keys.modal()),ImGui::GetMousePos());
         brush.falloff=1-hardness;
     }
-    if(!placing && !keys.modalActive()) {
-        const auto step=[&](A action,float delta) {
-            if(!delta) return;
-            BrushAdjustment edit;
-            edit.begin(param(action));
-            edit.move(12*delta);
-            edit.finish(true);
-        };
-        step(A::AdjustRadius,keys.value(A::IncreaseRadius)-keys.value(A::DecreaseRadius)+keys.value(A::WheelRadius));
-        step(A::AdjustStrength,keys.value(A::IncreaseStrength)-keys.value(A::DecreaseStrength)+keys.value(A::WheelStrength));
+    if(!keys.modalActive()) {
+        BrushAdjustment::steps(keys,param);
         brush.radius=std::clamp(brush.radius,d.pitch()*.5f,d.pitch()*24);
     }
     const bool press=input.event==Event::Begin;
@@ -650,31 +625,26 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
         else if(op==Op::Erase) op=Op::Replace;
         else op=Op::Erase;
     }
-    if(press && !placing) {
+    // Clipped terrain raycasts include the exposed cut face. Only an
+    // explicit raw field slice can place stamps in air.
+    brush.mode=view.section && (view.fieldOnly || sectionReplay().sectionOnly())?Mode::Section:Mode::Surface;
+    if(press) {
         Brush captured=brush;
         captured.mask&=(1u<<channels(d.role))-1;
         captured.op=op;
-        if(!p.begin(d.id,captured)) { failed("Cannot start this stroke."); return; }
+        if(!p.begin(d.id,captured)) { owner.finish(); failed("Cannot start this stroke."); return; }
         message.clear();
         previous.reset();
     }
 
-    const auto& io=ImGui::GetIO();
+    if(owner.adjustment.active() && owner.worldAnchor) return;
     const auto& v=viewport.state();
     const auto o=viewport.imageOrigin(),s=viewport.imageExtent();
-    DirectX::XMFLOAT3 eye{},dir{};
-    const bool aim=v.hovered && v.isVisible() && !v.gizmoActive && !io.WantTextInput &&
-        !io.MouseDown[1] && !io.MouseDown[2] &&
-        camera.screenPointToRay((io.MousePos.x-o.x)*2/s.x-1,1-(io.MousePos.y-o.y)*2/s.y,eye,dir);
-    // screenPointToRay returns a near-to-far segment. Depth and the
-    // terrain ray marcher both use metres along a unit direction.
-    if(aim) {
-        DirectX::XMStoreFloat3(&dir,DirectX::XMVector3Normalize(DirectX::XMLoadFloat3(&dir)));
-        eye=camera.getPosition();
-    }
+    TerrainPoint eye{},dir{};
+    const bool aim=owner.aim(camera,viewport,eye,dir);
     const Ray ray{{eye.x,eye.y,eye.z},{dir.x,dir.y,dir.z},camera.getFarPlane(),InspectionPick::capture(),op,brush.radius};
     if(hover && hover->inspection!=ray.inspection) { cursor.reset(); hover.reset(); }
-    const bool surface=placing || brush.mode==Mode::Surface;
+    const bool surface=brush.mode==Mode::Surface;
     const auto current=editsOf(scene.registry());
     if(!aim) { cursor.reset(); hover.reset(); }
     if(query.valid() && query.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
@@ -687,10 +657,15 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
             if(result.state==TerrainRay::Hit) {
                 if(aim) cursor=result.hit;
                 if(stamp) {
-                    const bool create=placing;
                     if(hover) p.tool(hover->op,hover->radius);
-                    send(scene,result.hit);
-                    if(create) { viewport.setFieldMode(false); return; }
+                    if(result.gap) { p.gap(); previous.reset(); }
+                    for(const auto& hit:result.path) {
+                        send(scene,hit);
+                        if(!p.active()) return;
+                    }
+                    if(result.path.empty()) send(scene,result.hit);
+                    if(!p.active()) return;
+                    previousRay=hover;
                 }
             } else {
                 cursor.reset();
@@ -706,7 +681,7 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
         hover->range!=ray.range || source.lock()!=current || serial!=scene.editVersion() ||
         (current && generation!=current->contentGeneration());
     if(!aim) {
-        if(p.active()) p.gap();
+        if(p.active()) { p.gap(); previous.reset(); previousRay.reset(); }
     } else if(surface) {
         // Preserve the initial ray even when the pointer is released before
         // a hover query retires. Coalesce motion while GPU sampling catches up.
@@ -714,7 +689,7 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
             queued=ray;
     } else {
         const int axis=view.axis;
-        const float t=brush.mode==Mode::Volume ? depth :
+        const float t=
             std::abs(ray.direction[axis])<1.e-6f ? -1.f : (view.plane-ray.origin[axis])/ray.direction[axis];
         if(t>0 && t<=ray.range) {
             Point pos{},normal{};
@@ -755,11 +730,36 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
         hover=next;
         stamping=queued.has_value();
         queued.reset();
-        query=std::async(std::launch::async,[next,current,sample=sampler]{
+        // Interpolate projected rays on the worker, using exactly the sculpt
+        // clipping and discontinuity rules. Painter retains sub-step carry.
+        const auto step=std::max(next.radius*brush.spacing,d.pitch()*.1f);
+        query=std::async(std::launch::async,[next,current,sample=sampler,step,
+                          from=previous,start=previousRay,stamp=stamping]{
             Pick result{};
             result.inspection=next.inspection;
-            result.state=next.inspection.cast(current->terrain().grid(),sample,terrain(next.origin),
+            const auto grid=current->terrain().grid();
+            result.state=next.inspection.cast(grid,sample,terrain(next.origin),
                                         terrain(next.direction),next.range,result.hit,true);
+            if(!stamp || !from || !start || result.state!=TerrainRay::Hit) return result;
+            auto project=[](const Ray& r) {
+                sculpt::Ray ray{terrain(r.origin),terrain(r.direction),r.range,false,false};
+                ray.inspection=r.inspection;
+                return ray;
+            };
+            auto trace=[&](const sculpt::Ray& r,Hit& hit) {
+                return result.path.size()<256 &&
+                    r.inspection.cast(grid,sample,r.origin,r.direction,r.range,hit,true)==TerrainRay::Hit;
+            };
+            auto visit=[&](const sculpt::Ray&,const Hit& hit) {
+                result.path.push_back(hit);
+                return result.path.size()<=256;
+            };
+            const char* gap=nullptr;
+            if(start->inspection!=next.inspection ||
+               !sculpt::resample(project(*start),*from,project(next),result.hit,step,gap,trace,visit)) {
+                result.gap=true;
+                result.path.clear();
+            }
             return result;
         });
     }
@@ -772,8 +772,7 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
         auto* window=ImGui::FindWindowByName("Viewport");
         if(!window) return;
         auto* draw=window->DrawList;
-        const std::string label=placing ? "Pick a surface for Mountain layers" :
-            (brush.mode==Mode::Section ? "Section   /   " : surface ? "Surface   /   " : "Volume   /   ")+d.name;
+        const std::string label=(view.section ? "Section   /   " : "Surface   /   ")+d.name;
         const auto size=ImGui::CalcTextSize(label.c_str());
         draw->PushClipRect(o,{o.x+s.x,o.y+s.y},true);
         const ImVec2 origin{o.x+12,o.y+s.y-size.y-26};
@@ -790,7 +789,6 @@ void FieldPanel::toggleSection(const EditorCamera& camera) {
 }
 
 void FieldPanel::activate(ViewportPanel& viewport,Op op) {
-    placing=false;
     brush.op=op;
     viewport.workspace.brushes(true,!viewport.isFieldMode());
     viewport.setFieldMode(true);
@@ -844,17 +842,10 @@ void FieldPanel::drawBrushes(EditorScene& scene,ViewportPanel& v,const EditorCam
             ImGui::SameLine();
             if(ImGui::Button("Redo")) owner.requestHistory(true);
         }
-        ImGui::SeparatorText("Preset");
-        const char* names[]={"Detail","Standard","Broad"};
-        for(int i=0;i<3;++i) {
-            if(i) ImGui::SameLine();
-            if(ImGui::RadioButton(names[i],preset==i)) {
-                preset=i;
-                brush=presets[i];
-            }
-        }
-        if(ImGui::Button("Save preset")) presets[preset]=brush;
-        ImGui::SeparatorText("Stroke");
+        ImGui::SeparatorText("Standard");
+        if(ImGui::Button("Save settings")) presets[1]=brush;
+        ImGui::SameLine();
+        if(ImGui::Button("Restore settings")) brush=presets[1];
         brushControls(d,camera);
         if(!message.empty()) ImGui::TextWrapped("%s",message.c_str());
         ImGui::EndDisabled();
@@ -868,7 +859,6 @@ void FieldPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& vie
     if(!initialized) {
         const auto* show=std::getenv("ISOLITH_FIELDS_PANEL");
         if(show && *show=='1') w.showFields=w.revealFields=true;
-        if(sectionReplay().sectionOnly()) brush.mode=Mode::Section;
         initialized=true;
     }
     auto current=editsOf(scene.registry());
@@ -928,7 +918,7 @@ void FieldPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& vie
     ImGui::PopStyleColor(3);
     syncSelection(scene,viewport);
     if(!viewport.isFieldMode() || blocked) {
-        if(busy() || placing || cursor) cancel();
+        if(busy() || cursor) cancel();
         if(viewport.isFieldMode()) owner.adjustment.finish(false);
         sampler={};
         source.reset();

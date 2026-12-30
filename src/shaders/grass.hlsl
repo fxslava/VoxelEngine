@@ -34,9 +34,18 @@ FieldInfo distributionGrid(uint address) {
     return grid;
 }
 
-float ruleDensity(uint address,float3 p,float up,float base) {
+// Eligibility uses the unaligned outward normal. Slope is measured from
+// world up across the entire sphere. Asset tilt and yaw are applied later.
+float signedUp(float3 outward) {
+    return clamp(dot(outward,float3(0,1,0)),-1.,1.);
+}
+bool eligibleSurface(float4 limits,float3 p,float3 outward) {
+    float up=signedUp(outward);
+    return up>=limits.x && up<=limits.y && p.y>=limits.z && p.y<=limits.w;
+}
+float ruleDensity(uint address,float3 p,float3 outward,float base) {
     float4 limits=asfloat(fieldEdits.Load4(address+48));
-    if(up<limits.x || up>limits.y || p.y<limits.z || p.y>limits.w) return 0;
+    if(!eligibleSurface(limits,p,outward)) return 0;
     uint4 rule=fieldEdits.Load4(address+32);
     float weight=base;
     if(rule.y&2) {
@@ -90,7 +99,13 @@ StructuredBuffer<Instance> roots : register(t5);
 StructuredBuffer<BladeVertex> blades : register(t6);
 StructuredBuffer<uint> visible : register(t7);
 StructuredBuffer<uint> depths : register(t8);
-struct Pixel {float4 p:SV_Position; float3 color:COLOR;};
+// Interpolate clip W explicitly, in the units stored by HiZ level zero.
+// Share the fragment test across procedural blades and all mesh LODs.
+bool hiddenByTerrain(float2 pixel,float clipW,float toleranceM) {
+    uint2 uv=min(uint2(pixel/outputSize*float2(width,height)),uint2(width,height)-1);
+    return clipW>asfloat(depths[uv.y*width+uv.x])+toleranceM;
+}
+struct Pixel {float4 p:SV_Position; float3 color:COLOR; float clipW:TEXCOORD0;};
 
 Pixel GrassVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
     uint index=visible[drawLod*patchCount+iid];
@@ -99,7 +114,7 @@ Pixel GrassVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
     // Clip by actual blade root, not patch center. Keep the cached instances intact.
     if(displayMode<3) {
         float4 p=mul(float4(r.pos,1),vp);
-        float4 q=mul(float4(r.pos+rotateGrass(r.quat,float3(0,.52,0)),1),vp);
+        float4 q=mul(float4(r.pos+.52*surfaceNormal(r),1),vp);
         static const float2 corners[6]={float2(-1,0),float2(1,0),float2(-1,1),float2(-1,1),float2(1,0),float2(1,1)};
         float2 corner=corners[vid];
         o.p=p;
@@ -114,6 +129,12 @@ Pixel GrassVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
             o.color=lerp(float3(0,.8,1),float3(1,.9,.13),corner.y);
         }
         if(!keepGrass(r.pos,0)) o.p=float4(0,0,-1,1);
+        if(voxelMode && displayMode==2) {
+            float up=signedUp(surfaceNormal(r));
+            float3 tip=up>.5 ? float3(.1,1,.24) : up<-.5 ? float3(1,.18,.34) : float3(1,.72,.06);
+            o.color=lerp(.15*tip,tip,corner.y);
+        }
+        o.clipW=o.p.w;
         return o;
     }
     Chunk info=chunks[index>>8];
@@ -141,7 +162,7 @@ Pixel GrassVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
     // Voxel blades are cached in local space. Apply layer yaw about the
     // aligned axis, retaining the true tangent plane for every footprint.
     [branch] if(voxelMode) {
-        float3 n=rotateGrass(r.quat,float3(0,1,0));
+        float3 n=surfaceNormal(r);
         float factor=1;
         if(vegetationEdit.padding) factor=ruleAlignment(address,1.);
         float sn,cs;
@@ -181,12 +202,11 @@ Pixel GrassVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
     o.color=sqrt(saturate(shaded));
     if(displayMode==4) o.color=drawLod==0?float3(.2,1,.38):drawLod==1?float3(1,.65,.1):float3(.28,.65,1);
     if(displayMode==5) o.color=(info.dirty&(2u<<drawLod))?float3(1,.08,.23):.25+.75*frac(float3(.618,.377,.781)*(slot+1));
+    o.clipW=o.p.w;
     return o;
 }
 float4 GrassPS(Pixel i):SV_Target {
-    uint2 uv=min(uint2(i.p.xy/outputSize*float2(width,height)),uint2(width,height)-1);
-    float depth=asfloat(depths[uv.y*width+uv.x]);
-    if(1/i.p.w>depth+(displayMode==1?.09:.015)) discard;
+    if(hiddenByTerrain(i.p.xy,i.clipW,displayMode==1?.09:.015)) discard;
     return float4(i.color,1);
 }
 #include "grassMeshes.hlsli"

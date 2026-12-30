@@ -59,7 +59,7 @@ uint bakeGrassRoot(Instance plant,uint rootXZ,uint old,inout uint3 samples,
     float3 pos=bladeRoot(plant,xz);
     bool rejected=any(abs(pos-plant.pos)>.65);
     if(rejected) {
-        float3 n=rotateGrass(plant.quat,float3(0,1,0));
+        float3 n=surfaceNormal(plant);
         pos=plant.pos+float3(xz.x,clamp(-dot(n.xz,xz)/max(n.y,.01),-.38,.38),xz.y);
     }
     bool missing,attached;

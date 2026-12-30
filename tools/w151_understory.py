@@ -35,7 +35,7 @@ def edits(obj):
         layer("Grass", voxelPlacement=True, slope=[0, 52], density=.74, surfaceAlignment=.86),
         layer("Fern", slope=[60, 120], scale=[.85, 1.45], density=.27, surfaceAlignment=1),
         layer("Broadleaf", slope=[58, 123], scale=[.85, 1.3], density=.35, surfaceAlignment=1),
-        layer("ShortGrass", slope=[55, 125], density=.48, surfaceAlignment=1),
+        layer("ShortGrass", slope=[0, 55], density=.48, surfaceAlignment=1),
         layer("Rock", slope=[126, 180], scale=[1.25, 3.4], density=.14, surfaceAlignment=1),
         layer("Wildflower", elevation=[24, 100000], density=.14),
         layer("FloweringGrass", elevation=[10, 20], density=.15),

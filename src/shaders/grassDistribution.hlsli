@@ -125,7 +125,7 @@ bool distributionSurface(inout Instance root,bool dirty,float radiusM,out bool i
 // patch tangent first. One coherent world read suffices on planar ground.
 // On changed slopes, solve for the actual vertical hit at this blade's XZ.
 float3 bladeRoot(Instance patchData,float2 xz) {
-    if(voxelMode) return patchData.pos+rotateGrass(patchData.quat,float3(xz.x,0,xz.y));
+    if(voxelMode) return patchData.pos+rotateGrass(volumeTilt(surfaceNormal(patchData)),float3(xz.x,0,xz.y));
     float3 n=rotateGrass(patchData.quat,float3(0,1,0));
     float dy=-dot(n.xz,xz)/max(n.y,.01);
     float3 pos=patchData.pos+float3(xz.x,clamp(dy,-.38,.38),xz.y);
@@ -196,9 +196,9 @@ void Distribute(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex) {
             // Preserve a single admission lottery across overlapping Grass
             // layers. A positive weight identifies the winning appearance.
             if(!vegetationEdit.padding) root.weight=!onlyMesh && threshold<base ? 1 : 0;
-            float up=saturate(rotateGrass(root.quat,float3(0,1,0)).y);
+            float3 outward=surfaceNormal(root);
             [loop] for(uint j=0;j<vegetationEdit.padding;j++) {
-                threshold-=ruleDensity(ruleBytes*j,root.pos,up,base);
+                threshold-=ruleDensity(ruleBytes*j,root.pos,outward,base);
                 if(threshold<0) {root.weight=float(j+1); break;}
             }
             InterlockedAdd(distributionCounts[2],1);

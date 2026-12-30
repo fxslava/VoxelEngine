@@ -1,5 +1,10 @@
 // Sample the same positive halo and iso value as the native L0 mesher.
 // The page address is ephemeral. Only world lattice coordinates feed RNG.
+// The same 16-byte instance field stores a legacy height quaternion or
+// the voxel surface normal. Never derive eligibility from an asset transform.
+float3 surfaceNormal(Instance r) {
+    return voxelMode ? r.quat.xyz : rotateGrass(r.quat,float3(0,1,0));
+}
 float4 volumeTilt(float3 n) {
     return n.y<-.999999 ? float4(1,0,0,0) : normalize(float4(n.z,0,-n.x,1+n.y));
 }
@@ -69,6 +74,8 @@ Instance volumeRoot(Chunk chunk,uint lane,out uint crossings,out uint accepted) 
                     crossings++;
                     float4 v=lerp(a,b,t);
                     float3 g=float3(lerp(v.y-v.x,v.w-v.z,f.y),lerp(v.z-v.x,v.w-v.y,f.x),db-da);
+                    // The mesher classifies rho>127 as solid. Differentiate the
+                    // trilinear interpolant at the hit and point toward air.
                     float3 n=-(axis==0 ? g.xzy : axis==1 ? g.zxy : g);
                     float3 w=abs(n);
                     uint owner=w.y>=max(w.x,w.z) ? 0 : w.x>=w.z ? 1 : 2;
@@ -83,7 +90,7 @@ Instance volumeRoot(Chunk chunk,uint lane,out uint crossings,out uint accepted) 
                             root.id=id;
                             float3 q=float3(uv,depth);
                             root.pos=volumeMin+(float3(page*32)+(axis==0 ? q.xzy : axis==1 ? q.zxy : q))*(pagePitch/32.);
-                            root.quat=volumeTilt(normalize(n));
+                            root.quat=float4(normalize(n),0);
                         }
                     }
                 }
@@ -106,23 +113,36 @@ void placeVolume(Chunk chunk,uint index,uint lane) {
     bool update=generate || (chunk.dirty&16u);
     if(update && plant.weight>=0) {
         float threshold=distributionRandom(plant.id,0x602c7f1du);
-        plant.weight=(!vegetationEdit.padding && !onlyMesh) ? 1 : 0;
-        float up=clamp(rotateGrass(plant.quat,float3(0,1,0)).y,-1.,1.);
+        float3 outward=surfaceNormal(plant);
+        plant.weight=(!vegetationEdit.padding && !onlyMesh &&
+                      eligibleSurface(float4(0,1,-1.e30,1.e30),plant.pos,outward)) ? 1 : 0;
         [loop] for(uint j=0;j<vegetationEdit.padding;j++) {
-            threshold-=ruleDensity(ruleBytes*j,plant.pos,up,1.);
+            threshold-=ruleDensity(ruleBytes*j,plant.pos,outward,1.);
             if(threshold<0) { plant.weight=float(j+1); break; }
         }
     }
 #ifdef GRASS_TRACE_WRITES
-    if(plant.weight>0 && rotateGrass(plant.quat,float3(0,1,0)).y<0) InterlockedAdd(stats[39],1);
+    if(plant.weight>0 && signedUp(surfaceNormal(plant))<0) InterlockedAdd(stats[39],1);
+#ifdef GRASS_AUDIT
+    // Opt-in whole-cache digest. It is independent of physical indices,
+    // draw order, occlusion, camera jitter and the age of demand feedback.
+    if(plant.weight>=0) {
+        uint h=distributionMix(plant.id^volumeHash(asuint(plant.pos)));
+        uint a=distributionMix(h^volumeHash(asuint(surfaceNormal(plant)))^asuint(plant.weight));
+        InterlockedAdd(stats[36],1);
+        InterlockedXor(stats[37],h);
+        InterlockedAdd(stats[38],a);
+    }
+#else
     // Unordered reduction over the same world box before admission, independent
     // of view, LOD, slot and draw order. No additional readback or fence.
     if(plant.weight>=0 && all(abs(plant.pos-float3(-105,30,20))<6.)) {
         uint h=distributionMix(plant.id ^ volumeHash(asuint(plant.pos)));
         InterlockedAdd(stats[36],1);
         InterlockedXor(stats[37],h);
-        InterlockedAdd(stats[38],distributionMix(h^asuint(plant.quat.w)));
+        InterlockedAdd(stats[38],distributionMix(h^asuint(volumeTilt(surfaceNormal(plant)).w)));
     }
+#endif
 #endif
     if(generate) instances[index]=plant;
     else if(update) instances[index].weight=plant.weight;

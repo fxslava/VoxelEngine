@@ -35,7 +35,7 @@ void MeshVisibility(uint3 group : SV_GroupID,uint lane : SV_GroupIndex) {
         root=roots[group.x*256+lane];
         if(root.weight<0) return;
         seed=distributionMix(root.id^meshSeed);
-        normal=rotateGrass(root.quat,float3(0,1,0));
+        normal=surfaceNormal(root);
     } else {
         seed=distributionMix(((uint(cell.x)&65535u)|(uint(cell.y)<<16))^meshSeed);
     }
@@ -64,7 +64,7 @@ void MeshVisibility(uint3 group : SV_GroupID,uint lane : SV_GroupIndex) {
     if(grassBayer16((lane*149u+73u)&255u)>=keep) return;
     float base=1;
     [branch] if(!voxelMode && !(rule.y&2)) base=suitability(root.pos);
-    if(threshold>=ruleDensity(meshRule,root.pos,clamp(normal.y,-1.,1.),base)) return;
+    if(threshold>=ruleDensity(meshRule,root.pos,normal,base)) return;
     if(grassDepthTest(root.pos,radius)) return;
 
     float t=grassBayer16(lane);
@@ -100,6 +100,7 @@ void MeshVisibility(uint3 group : SV_GroupID,uint lane : SV_GroupIndex) {
 
 struct MeshPixel {
     float4 p : SV_Position;
+    float clipW : TEXCOORD5;
     float3 uvTint : TEXCOORD0;
     float4 base : COLOR0;
     nointerpolation float4 terrain : TEXCOORD1;
@@ -141,12 +142,12 @@ MeshPixel MeshVS(uint vid:SV_VertexID,uint iid:SV_InstanceID) {
     o.normal=rotateGrass(tilt,normal);
     float3 world=pos+transform.x*rotateGrass(tilt,v.xyz);
     o.p=mul(float4(world,1),vp);
+    o.clipW=o.p.w;
     return o;
 }
 
 float4 MeshPS(MeshPixel i):SV_Target {
-    uint2 pixel=min(uint2(i.p.xy/outputSize*float2(width,height)),uint2(width,height)-1);
-    if(1/i.p.w>asfloat(depths[pixel.y*width+pixel.x])+.015) discard;
+    if(hiddenByTerrain(i.p.xy,i.clipW,.015)) discard;
     uint w=modelWidth[drawLod], h=modelHeight[drawLod];
     uint tile=drawLod==3 ? w/viewCount : w;
     uint2 resolution=uint2(tile,h);

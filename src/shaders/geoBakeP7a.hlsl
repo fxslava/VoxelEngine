@@ -1,5 +1,4 @@
 #include "common.hlsli"
-#include "geoVegetationBake.hlsli"
 #define Fields RawBuffers[chunkId]
 bool geoGranite() { return Fields.Load(4)!=0; }
 #include "geoPalette.hlsli"
@@ -13,6 +12,7 @@ bool geoGranite() { return Fields.Load(4)!=0; }
 // Sample the editable field back in world metres, never in tiled coordinates.
 float4 geoWeights(float3 site) { return geoFieldWeights(site/geoBump.w); }
 #include "geoGeneratorP7a.hlsli"
+#include "geoVegetationBake.hlsli"
 uint geoPack(float4 v) {
     uint4 b=uint4(saturate(v)*255+.5);
     return b.x|(b.y<<8)|(b.z<<16)|(b.w<<24);

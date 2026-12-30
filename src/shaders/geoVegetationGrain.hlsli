@@ -1,5 +1,6 @@
 #ifndef GEO_VEGETATION_GRAIN
 #define GEO_VEGETATION_GRAIN
+#include "geoVegetationGrainMode.hlsli"
 
 // Extract an XY quad at either one or two lattice intervals. Only its
 // upper-right corner can straddle the word, for a single conditional move.
@@ -10,7 +11,7 @@ float4 vegGrainPlane(uint bits,uint overflow,uint first,uint stepSize) {
     return float4(code)*(2./15.)-1.;
 }
 
-// Cubic value interpolation with its analytic spatial gradient. At a
+// Sediment geoNoise cubic weights with an analytic spatial gradient. At a
 // shared face, both pages give the same value and tangential derivatives,
 // and the derivative along the crossing axis tends to zero on both sides.
 float4 vegGrainBand(float4 low,float4 high,float3 f,float inverseWidth) {
@@ -28,12 +29,21 @@ float4 vegGrainBand(float4 low,float4 high,float3 f,float inverseWidth) {
 }
 
 // For a complete integral material level, return a symmetric scalar in
-// [-1,1] and its XYZ gradient per texel. Resolve only in modes C through E.
+// [-1,1] and its XYZ gradient per texel. The reduced path decodes
+// the same four-texel band as the full lattice from one word.
 // Use the same fractional coordinates as w6Filter, even for negative keys.
 float4 vegGrain(uint slot,float3 world,float level,float size) {
-    uint4 packed=RawBuffers[vegViews.x].Load4(148*slot+132);
+    if(!vegHasGrain()) return 0;
+    uint address=148*slot+132;
     float3 q=(world-w6Grid.xyz)/(w6Grid.w*float(1u<<uint(level)));
     float3 phase=frac(q*.25);
+    [branch] if(vegReducedGrain(level)) {
+        uint bits=RawBuffers[vegViews.x].Load(address);
+        float4 low=float4((bits>>uint4(0,4,8,12))&15u)*(2./15.)-1.;
+        float4 high=float4((bits>>uint4(16,20,24,28))&15u)*(2./15.)-1.;
+        return vegGrainBand(low,high,phase,.25);
+    }
+    uint4 packed=RawBuffers[vegViews.x].Load4(address);
     uint3 cell=min(uint3(phase*2.),1u);
     uint2 planes=cell.z?packed.yz:packed.xy;
     uint corner=packed.w>>(4*cell.z);
@@ -46,6 +56,9 @@ float4 vegGrain(uint slot,float3 world,float level,float size) {
                              phase,.25);
     // The wide band is the next level's narrow band. Retain a little of
     // both even at the size endpoints, then let the material blend levels.
-    return lerp(narrow,wide,.125+.75*smoothstep(2.,4.,size));
+    float mix=.125+.75*smoothstep(2.,4.,size);
+    // Favor shared corner values just before the single-band boundary.
+    if(vegTexture.w==7u) mix=lerp(mix,1.,smoothstep(vegStatsParams.y-3.,vegStatsParams.y,level));
+    return lerp(narrow,wide,mix);
 }
 #endif

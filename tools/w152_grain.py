@@ -7,13 +7,17 @@ import numpy as np
 
 def noise(p):
     """Quantized spatial hash for signed, refinement-independent sample keys."""
-    x, y, z = np.asarray(p, dtype=np.uint32).T
-    h = 0x361e421d + x*0x8da6b343 + y*0xd8163841 + z*0xcb1ab31f
+    prime = np.array([0x9e3779b9, 0x85ebca77, 0xc2b2ae3d], dtype=np.uint32)
+    salt = np.array([0x4275aad3, 0xc147a175, 0x153fa881], dtype=np.uint32)
+    site = np.asarray(p, dtype=np.uint32)
+    signs = (site.view(np.int32) >> 31).view(np.uint32)
+    x, y, z = ((site*prime) ^ (signs & salt)).T
+    h = 0x361e421d ^ x ^ y ^ z
     h ^= h >> 16
     h *= 0x7feb352d
     h ^= h >> 15
     h *= 0x846ca68b
-    return h >> 28
+    return (h ^ (h >> 16)) >> 28
 
 
 def bake(brick, level, sample=noise):
@@ -29,6 +33,29 @@ def bake(brick, level, sample=noise):
             else:
                 words[:, 3] |= code << (4*z)
     return words
+
+
+def reduced_words(brick, level):
+    packed = np.zeros(len(brick), dtype=np.uint32)
+    for i in range(8):
+        corner = [i & 1, (i >> 1) & 1, i >> 2]
+        packed |= noise((brick+corner) << (level+1)) << (4*i)
+    return packed
+
+
+def reduced(packed, phase):
+    # Expand the eight nibbles into the wide corner addresses of the
+    # reference interpolator. The real shader uses them directly.
+    expanded = np.zeros((len(packed), 4), dtype=np.uint32)
+    for i in range(8):
+        value = (packed >> (4*i)) & 15
+        xy = i & 3
+        z = 2*(i >> 2)
+        if xy == 3:
+            expanded[:, 3] |= value << (4*z)
+        else:
+            expanded[:, z] |= value << (0, 8, 24)[xy]
+    return band(expanded, phase, 2)
 
 
 def plane(bits, overflow, first, step):
@@ -81,12 +108,16 @@ def main():
     for level in range(13):
         brick, t = keys[:512], phase[:512]
         packed = bake(brick, level)
+        simple = reduced_words(brick, level)
+        assert np.array_equal(reduced(simple, t), band(packed, t, 2))
         for axis in range(3):
             shift = np.eye(3, dtype=int)[axis]
             left = t.copy()
             left[:, axis] = 1
             right = left-shift
             difference = grain(packed, left) - grain(bake(brick+shift, level), right)
+            adjacent = reduced_words(brick+shift, level)
+            assert np.array_equal(reduced(simple, left), reduced(adjacent, right))
             face_error = max(face_error, np.max(np.abs(difference)))
         if level < 12:
             parent = bake(brick >> 1, level+1)
@@ -103,6 +134,11 @@ def main():
         print(f'{size} texels   mean {value.mean():+.6f}   SD {value.std():.6f}   gradient RMS/axis {rms:.6f}')
         assert abs(value.mean()) < .006 and .22 < value.std() < .43
         assert abs(value).max() <= 1
+    simple = reduced(reduced_words(keys, 0), phase)
+    value = simple[:, 0]
+    rms = np.sqrt(np.mean(simple[:, 1:]**2))
+    print(f'Reduced    mean {value.mean():+.6f}   SD {value.std():.6f}   gradient RMS/axis {rms:.6f}')
+    assert abs(value.mean()) < .006 and .35 < value.std() < .43
     # Compare an offline 64^3 tile, sampled on exactly the same lattice and
     # packed into the same sidecar. Translate in X by one tile (128 texels).
     tile = rng.integers(0, 16, (64, 64, 64), dtype=np.uint8)

@@ -3,6 +3,7 @@
 #include "material/terrainColor.h"
 #include "material/densityAuthoring.h"
 #include "material/stackUpload.h"
+#include "material/vegetationUpload.h"
 #include "renderer/passes/grassFields.h"
 #include <gtest/gtest.h>
 
@@ -53,6 +54,87 @@ struct GrassRuntime : testing::Test {
         return stamp;
     }
 };
+TEST_F(GrassRuntime, MaterialFootprintsAreSparseIndependentAndSigned) {
+    namespace veg=isolith::vegetation;
+    wave6::Settings s;
+    s.vegetation=true;
+    s.geology=true;
+    s.tiling=8;
+    stack.voxelPlacement=true;
+    stack.distributions.front().slopeMax=52;
+    stack.distributions.push_back({82,"Down",0,0,0,.5f,true,false,"dist://ceiling"});
+    auto& row=stack.distributions.back();
+    row.slopeMin=125;
+    row.slopeMax=180;
+    Desc mask;
+    mask.name="Suppress";
+    mask.role=Role::Pair;
+    mask.format=Format::RGBA8;
+    row.field=library().create(mask);
+    row.densityOverride=true;
+    mask.name="Separate pigment";
+    mask.role=Role::Color;
+    row.vegetationColor=library().create(mask);
+    pm::replaceDocument(stack);
+    auto asset=std::make_shared<veg::Asset>();
+    asset->footprint.width=.6f;
+    asset->footprint.depth=.8f;
+    asset->footprint.mips.emplace_back();
+    auto& mip=asset->footprint.mips.back();
+    mip.albedo={0x80403020u};
+    mip.normalTint={0x807fff7fu};
+    wave6::VegetationUpload data;
+    wave6::GeologySource geology;
+    auto sync=[&](uint64_t revision=1) {
+        s.dirty.clear();
+        geology.sync(s);
+        data.sync(s,geology,{},revision,[&](const std::string&){return asset;});
+    };
+    sync();
+    ASSERT_GE(data.words.size(),36+64);
+    EXPECT_EQ(data.words[0],2u);
+    EXPECT_EQ(data.words[4],2u); // downward band
+    EXPECT_EQ(data.words[35],1u); // upward band
+    constexpr unsigned base=36+32;
+    ASSERT_NE(data.words[base],0u);
+    ASSERT_TRUE(data.words[base+2]&8u);
+    EXPECT_EQ(data.words[base+22],mip.albedo[0]);
+    EXPECT_EQ(data.words[base+23],mip.normalTint[0]);
+    const auto generation=data.generation;
+    const auto source=s.source;
+    s.vegetationFar=82;
+    s.vegetationLod=4;
+    s.vegetationStrength=.75f;
+    sync();
+    EXPECT_EQ(source,s.source);
+    EXPECT_EQ(generation,data.generation);
+    EXPECT_TRUE(geology.regions.empty());
+    Page page{};
+    page.fill({0,1,0,0});
+    ASSERT_TRUE(library().apply(row.field,{{{-1,1,1},page}}));
+    sync();
+    EXPECT_EQ(source,s.source);
+    EXPECT_GT(data.generation,generation);
+    ASSERT_EQ(geology.regions.size(),1u);
+    const auto& bounds=geology.regions.front();
+    EXPECT_LT(bounds[0],-1);
+    EXPECT_GT(bounds[3],0);
+    EXPECT_GT(bounds[0],-5);
+    EXPECT_LT(bounds[3],5);
+    page.fill({1,.25f,0,1});
+    ASSERT_TRUE(library().apply(row.vegetationColor,{{{3,-1,2},page}}));
+    sync();
+    ASSERT_EQ(geology.regions.size(),1u);
+    EXPECT_NE(data.words[base+1],0u);
+    EXPECT_EQ(source,s.source);
+    mip.albedo[0]=0x90603010u;
+    sync(2);
+    EXPECT_GT(s.source,source);
+    EXPECT_EQ(data.words[base+22],mip.albedo[0]);
+    s.vegetation=false;
+    sync(2);
+    EXPECT_TRUE(data.words.empty());
+}
 TEST_F(GrassRuntime, DetachedMaskNeverInvertsMountainSuitability) {
     Desc mask;
     mask.name="Distribution";

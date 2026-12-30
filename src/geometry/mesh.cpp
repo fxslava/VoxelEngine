@@ -236,29 +236,34 @@ namespace {
         require(std::isfinite(options.scale) && options.scale>0,"Import scale must be finite and positive.");
         m.sourceScale=options.scale;
         m.sourceZUp=options.zUp;
-        std::string line,command,token;
         MeshGroup current;
         std::vector<Corner> face;
-        std::istringstream row;
-        row.imbue(std::locale::classic());
         size_t lineNumber=0;
         try {
             std::vector<char> buffer(1024*1024+2);
             while (input.getline(buffer.data(),std::streamsize(buffer.size()))) {
                 const auto length=input.gcount()-(input.eof() ? 0 : 1);
-                line.assign(buffer.data(),size_t(length));
+                std::string_view line(buffer.data(),size_t(length));
                 ++lineNumber;
                 require(line.size()<=1024*1024 && line.find('\0')==line.npos,"Malformed or oversized line.");
-                if (lineNumber==1 && line.compare(0,3,"\xef\xbb\xbf")==0) line.erase(0,3);
+                if (lineNumber==1 && line.compare(0,3,"\xef\xbb\xbf")==0) line.remove_prefix(3);
                 auto comment=line.find('#');
-                if (comment!=line.npos) line.resize(comment);
-                row.clear();
-                row.str(line);
-                if (!(row>>command)) continue;
+                line=line.substr(0,comment);
+                constexpr auto space=" \t\r\v\f";
+                auto readToken=[&](std::string_view& token) {
+                    auto start=line.find_first_not_of(space);
+                    if (start==line.npos) return false;
+                    line.remove_prefix(start);
+                    token=line.substr(0,line.find_first_of(space));
+                    line.remove_prefix(token.size());
+                    return true;
+                };
+                std::string_view command,token;
+                if (!readToken(command)) continue;
                 if (command=="v" || command=="vn" || command=="vt") {
                     float values[4]{};
                     unsigned count=0;
-                    while (row>>token) {
+                    while (readToken(token)) {
                         require(count<4,"Too many coordinate fields.");
                         values[count++]=number<float>(token);
                     }
@@ -284,7 +289,7 @@ namespace {
                             "Too many OBJ attributes.");
                 } else if (command=="f") {
                     face.clear();
-                    while (row>>token) {
+                    while (readToken(token)) {
                         require(face.size()<maxPolygon,"Face exceeds 4096 corners. Triangulate before import.");
                         face.push_back(parseCorner(m,token));
                     }
@@ -295,12 +300,11 @@ namespace {
                     }
                     triangulate(m,face);
                 } else if (command=="o" || command=="g") {
-                    std::string name;
-                    std::getline(row>>std::ws,name);
-                    name.erase(name.find_last_not_of(" \t\r")+1);
-                    (command=="o" ? current.object : current.group)=name;
+                    line=line.substr(0,line.find_last_not_of(space)+1);
+                    if (!line.empty()) line.remove_prefix(line.find_first_not_of(space));
+                    (command=="o" ? current.object : current.group)=line;
                 } else if (command!="s" && command!="usemtl" && command!="mtllib") {
-                    throw std::runtime_error("Unsupported OBJ statement '"+command.substr(0,40)+"'.");
+                    throw std::runtime_error("Unsupported OBJ statement '"+std::string(command.substr(0,40))+"'.");
                 }
             }
             require(input.eof(),"OBJ read error or line exceeds 1 MiB.");
@@ -406,9 +410,29 @@ bool importObj(const fs::path& path,const MeshOptions& options,Mesh& dst,MeshRep
 bool exportObj(const fs::path& path,const Mesh& m,std::string& error) {
     return writeFile(path,error,[&](std::ostream& out) {
         validateStreams(m);
-        out<<std::setprecision(std::numeric_limits<float>::max_digits10);
+        std::string buffer;
+        buffer.reserve(65536);
+        auto flush=[&] {
+            out.write(buffer.data(),std::streamsize(buffer.size()));
+            buffer.clear();
+        };
+        auto number=[&](auto value) {
+            char text[64];
+            auto converted=std::to_chars(text,text+sizeof(text),value);
+            require(converted.ec==std::errc{},"Cannot format OBJ value.");
+            buffer.append(text,converted.ptr);
+        };
         auto write=[&](const char* command,const std::vector<Point>& values) {
-            for (auto p:values) out<<command<<p.x<<' '<<p.y<<' '<<p.z<<'\n';
+            for (auto p:values) {
+                buffer+=command;
+                number(p.x);
+                buffer+=' ';
+                number(p.y);
+                buffer+=' ';
+                number(p.z);
+                buffer+='\n';
+                if (buffer.size()>=65000) flush();
+            }
         };
         write("v ",m.positions);
         write("vt ",m.texcoords);
@@ -417,19 +441,25 @@ bool exportObj(const fs::path& path,const Mesh& m,std::string& error) {
         for (size_t i=0; i<m.indices.size(); i+=3) {
             if (group<m.groups.size() && m.groups[group].firstTriangle==i/3) {
                 const auto& g=m.groups[group++];
-                out<<"o "<<g.object<<"\ng "<<g.group<<'\n';
+                buffer+="o "+g.object+"\ng "+g.group+"\n";
             }
-            out<<'f';
+            buffer+='f';
             for (size_t c=i; c<i+3; ++c) {
                 const auto t=m.texcoordIndices.empty() ? UINT32_MAX : m.texcoordIndices[c];
                 const auto n=m.normalIndices.empty() ? UINT32_MAX : m.normalIndices[c];
-                out<<' '<<m.indices[c]+1;
-                if (t!=UINT32_MAX || n!=UINT32_MAX) out<<'/';
-                if (t!=UINT32_MAX) out<<t+1;
-                if (n!=UINT32_MAX) out<<'/'<<n+1;
+                buffer+=' ';
+                number(m.indices[c]+1);
+                if (t!=UINT32_MAX || n!=UINT32_MAX) buffer+='/';
+                if (t!=UINT32_MAX) number(t+1);
+                if (n!=UINT32_MAX) {
+                    buffer+='/';
+                    number(n+1);
+                }
             }
-            out<<'\n';
+            buffer+='\n';
+            if (buffer.size()>=65000) flush();
         }
+        flush();
     });
 }
 

@@ -1,13 +1,15 @@
 #pragma once
 #include "geometry/meshPredicates.h"
 #include <numeric>
-#include <set>
-#include <unordered_map>
 #include <map>
 #include <stdexcept>
 
 namespace geometry::detail {
     inline void require(bool ok, const std::string& message) {
+        if (!ok) throw std::runtime_error(message);
+    }
+
+    inline void require(bool ok, const char* message) {
         if (!ok) throw std::runtime_error(message);
     }
 
@@ -71,6 +73,47 @@ namespace geometry::detail {
         }
     };
 
+    // When two bounds just touch, every point common to both triangles
+    // must lie on each separating plane. A convex combination can reach
+    // an extremum only through vertices on that plane. Intersect these
+    // vertex masks first, including on coplanar grids and clipped caps.
+    inline bool intersects(const Face& a,const Face& b,const Box& boxA,const Box& boxB) {
+        unsigned maskA=7, maskB=7;
+        for (int d=0; d<3; ++d) {
+            double plane;
+            if (boxA.lo[d]==boxB.hi[d]) plane=boxA.lo[d];
+            else if (boxA.hi[d]==boxB.lo[d]) plane=boxA.hi[d];
+            else continue;
+            for (int k=0; k<3; ++k) {
+                if (a.p[k][d]!=plane) maskA&=~(1u<<k);
+                if (b.p[k][d]!=plane) maskB&=~(1u<<k);
+            }
+            if (!maskA || !maskB) return false;
+        }
+        // Contact entirely contained in the common indexed edge or vertex
+        // is legal. Coincident coordinates alone do not count as shared.
+        int common=0, uniqueA=0;
+        for (int i=0; i<3; ++i) {
+            if (a.ids[i]!=b.ids[0] && a.ids[i]!=b.ids[1] && a.ids[i]!=b.ids[2]) {
+                uniqueA=i;
+                continue;
+            }
+            ++common;
+            maskA&=~(1u<<i);
+            for (int j=0; j<3; ++j) if (a.ids[i]==b.ids[j]) maskB&=~(1u<<j);
+        }
+        if (!maskA || !maskB) return false;
+        if (common==2) {
+            // Non-coplanar triangles sharing an edge can only meet on it.
+            // In one plane, the opposite vertices must lie on opposite sides.
+            int uniqueB=maskB==1 ? 0 : (maskB==2 ? 1 : 2);
+            if (orient3(a.p[0],a.p[1],a.p[2],b.p[uniqueB])) return false;
+            Vec x=a.p[(uniqueA+1)%3], y=a.p[(uniqueA+2)%3];
+            return orient2(x,y,a.p[uniqueA],a.axis)==orient2(x,y,b.p[uniqueB],a.axis);
+        }
+        return a.cuts(b) || b.cuts(a);
+    }
+
     // Median BVH for validation. No dependence on renderer residency or GPU
     // preprocessing. Queries stream candidates without building a pair list.
     class FaceTree {
@@ -131,7 +174,7 @@ namespace geometry::detail {
                 query(boxes[i],[&](uint32_t j) {
                     if (j<=i) return;
                     const Face b(mesh,j);
-                    if (a.cuts(b) || b.cuts(a))
+                    if (intersects(a,b,boxes[i],boxes[j]))
                         throw std::runtime_error("Self-intersection or touching shells at triangles "+
                             std::to_string(i+1)+" and "+std::to_string(j+1));
                 });
@@ -174,46 +217,65 @@ namespace geometry::detail {
 
     inline void topology(Mesh& m, const MeshOptions& options, MeshReport& r) {
         const auto count=uint32_t(m.indices.size()/3);
-        struct Edge { uint32_t first, uses; };
         struct Neighbor { uint32_t face=UINT32_MAX; bool reverse=false; };
-        std::unordered_map<uint64_t,Edge> edges;
         std::vector<Neighbor> adjacent(m.indices.size());
-        std::vector<bool> bad(m.positions.size());
-        Fans fans(m.indices.size());
-        std::set<std::array<uint32_t,3>> seen;
-        auto next=[](uint32_t c){ return c%3==2 ? c-2 : c+1; };
-        for (uint32_t i=0; i<count; ++i) {
-            Face f(m,i);
-            if (!orient2(f.p[0],f.p[1],f.p[2],f.axis)) ++r.degenerateTriangles;
-            std::sort(f.ids.begin(),f.ids.end());
-            if (!seen.insert(f.ids).second) ++r.duplicateTriangles;
-            for (uint32_t c=i*3; c<i*3+3; ++c) {
-                auto a=m.indices[c], b=m.indices[next(c)];
-                auto key=(uint64_t(std::min(a,b))<<32) | std::max(a,b);
-                auto& edge=edges.try_emplace(key,Edge{c,0}).first->second;
-                if (++edge.uses==2) {
-                    auto d=edge.first;
-                    bool reverse=m.indices[d]==a;
-                    r.inconsistentEdges+=reverse;
-                    adjacent[c]={d/3,reverse};
-                    adjacent[d]={c/3,reverse};
-                    fans.join(c, reverse ? d : next(d));
-                    fans.join(next(c), reverse ? next(d) : d);
-                } else if (edge.uses==3) {
-                    ++r.nonManifoldEdges;
-                    bad[a]=bad[b]=true;
+        std::vector<std::pair<uint32_t,uint32_t>> surplus;
+        {
+            // Sorted contiguous keys stay bounded on large meshes. Drop all
+            // temporary edge and fan storage before constructing the BVH.
+            struct Edge { uint64_t key; uint32_t corner; };
+            std::vector<Edge> edges;
+            edges.reserve(m.indices.size());
+            std::vector<std::array<uint32_t,3>> faces;
+            faces.reserve(count);
+            auto next=[](uint32_t c){ return c%3==2 ? c-2 : c+1; };
+            for (uint32_t i=0; i<count; ++i) {
+                Face f(m,i);
+                if (!orient2(f.p[0],f.p[1],f.p[2],f.axis)) ++r.degenerateTriangles;
+                std::sort(f.ids.begin(),f.ids.end());
+                faces.push_back(f.ids);
+                for (uint32_t c=i*3; c<i*3+3; ++c) {
+                    auto a=m.indices[c], b=m.indices[next(c)];
+                    edges.push_back({(uint64_t(std::min(a,b))<<32) | std::max(a,b),c});
                 }
             }
+            std::sort(faces.begin(),faces.end());
+            for (size_t i=1; i<faces.size(); ++i)
+                if (faces[i]==faces[i-1]) ++r.duplicateTriangles;
+            std::sort(edges.begin(),edges.end(),[](Edge a,Edge b) {
+                return a.key<b.key || (a.key==b.key && a.corner<b.corner);
+            });
+            Fans fans(m.indices.size());
+            std::vector<bool> bad(m.positions.size());
+            for (size_t i=0,end; i<edges.size(); i=end) {
+                end=i+1;
+                while (end<edges.size() && edges[end].key==edges[i].key) ++end;
+                if (end==i+1) {
+                    ++r.boundaryEdges;
+                    continue;
+                }
+                auto d=edges[i].corner, c=edges[i+1].corner;
+                bool reverse=m.indices[d]==m.indices[c];
+                r.inconsistentEdges+=reverse;
+                adjacent[c]={d/3,reverse};
+                adjacent[d]={c/3,reverse};
+                fans.join(c, reverse ? d : next(d));
+                fans.join(next(c), reverse ? next(d) : d);
+                if (end>i+2) {
+                    ++r.nonManifoldEdges;
+                    bad[m.indices[c]]=bad[m.indices[next(c)]]=true;
+                    for (size_t j=i+2; j<end; ++j) surplus.emplace_back(d/3,edges[j].corner/3);
+                }
+            }
+            std::vector<uint32_t> firstFan(m.positions.size(),UINT32_MAX);
+            for (uint32_t c=0; c<m.indices.size(); ++c) {
+                auto vertex=m.indices[c];
+                auto& first=firstFan[vertex];
+                if (first==UINT32_MAX) first=fans.root(c);
+                if (first!=fans.root(c)) bad[vertex]=true;
+            }
+            r.nonManifoldVertices=std::count(bad.begin(),bad.end(),true);
         }
-        for (auto& pair:edges) r.boundaryEdges+=pair.second.uses==1;
-        std::vector<uint32_t> firstFan(m.positions.size(),UINT32_MAX);
-        for (uint32_t c=0; c<m.indices.size(); ++c) {
-            auto vertex=m.indices[c];
-            auto& first=firstFan[vertex];
-            if (first==UINT32_MAX) first=fans.root(c);
-            if (first!=fans.root(c)) bad[vertex]=true;
-        }
-        r.nonManifoldVertices=std::count(bad.begin(),bad.end(),true);
         std::vector<uint32_t> component(count,UINT32_MAX), seeds, queue;
         std::vector<bool> flip(count);
         bool conflict=false;
@@ -241,12 +303,7 @@ namespace geometry::detail {
             // The orientation graph only pairs the first two faces of an
             // invalid edge. Count all incident faces in diagnostics.
             Fans connected(seeds.size());
-            for (uint32_t c=0; c<m.indices.size(); ++c) {
-                auto a=m.indices[c], b=m.indices[next(c)];
-                auto key=(uint64_t(std::min(a,b))<<32) | std::max(a,b);
-                const auto& edge=edges.at(key);
-                if (edge.uses>2) connected.join(component[c/3],component[edge.first/3]);
-            }
+            for (auto [a,b]:surplus) connected.join(component[a],component[b]);
             r.components=0;
             for (uint32_t i=0; i<seeds.size(); ++i) r.components+=connected.root(i)==i;
         }

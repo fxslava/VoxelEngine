@@ -1,7 +1,8 @@
 // Sample the same positive halo and iso value as the native L0 mesher.
 // The page address is ephemeral. Only world lattice coordinates feed RNG.
 // The same 16-byte instance field stores a legacy height quaternion or
-// the voxel surface normal. Never derive eligibility from an asset transform.
+// the voxel surface normal and original exterior density. Never derive
+// eligibility from an asset transform.
 float3 surfaceNormal(Instance r) {
     return voxelMode ? r.quat.xyz : rotateGrass(r.quat,float3(0,1,0));
 }
@@ -99,6 +100,7 @@ Instance volumeRoot(Chunk chunk,uint lane,out uint crossings,out uint accepted) 
             da=db;
         }
     }
+    [branch] if(root.weight>=0) root.quat.w=originalExterior(root.pos);
     return root;
 }
 
@@ -117,7 +119,7 @@ void placeVolume(Chunk chunk,uint index,uint lane) {
         plant.weight=(!vegetationEdit.padding && !onlyMesh &&
                       eligibleSurface(float4(0,1,-1.e30,1.e30),plant.pos,outward)) ? 1 : 0;
         [loop] for(uint j=0;j<vegetationEdit.padding;j++) {
-            threshold-=ruleDensity(ruleBytes*j,plant.pos,outward,1.);
+            threshold-=ruleDensity(ruleBytes*j,plant.pos,outward,plant.quat.w);
             if(threshold<0) { plant.weight=float(j+1); break; }
         }
     }
@@ -139,7 +141,7 @@ void placeVolume(Chunk chunk,uint index,uint lane) {
         }
         uint meshHash=h;
         [loop] for(uint m=0;m<meshRules;++m) {
-            float d=ruleDensity(ruleBytes*(vegetationEdit.padding+m),plant.pos,surfaceNormal(plant),1);
+            float d=ruleDensity(ruleBytes*(vegetationEdit.padding+m),plant.pos,surfaceNormal(plant),plant.quat.w);
             meshHash=distributionMix(meshHash^asuint(d));
         }
         InterlockedAdd(stats[43],meshHash);

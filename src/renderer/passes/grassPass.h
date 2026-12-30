@@ -10,6 +10,7 @@
 #include "dxcompute/sectionClip.h"
 #include "renderer/passes/grassPools.h"
 #include "material/terrainMaterialView.h"
+#include "material/exteriorMask.h"
 #include <d3dcompiler.h>
 #include <filesystem>
 #include <chrono>
@@ -142,7 +143,7 @@ class GrassPass {
         U meshBytes=0,densityPages=0,colorPages=0,dirtyChunks=0;
         double fieldUpdateUs=0,discoverUs=0;
         U pageCount=0,composed=0,tested=0,retired=0,cubeEvictions=0,empty=0,pressure=0,deferred=0;
-        Buffer upload,readback,pyramid,depth,corrections;
+        Buffer upload,readback,pyramid,depth,corrections,exterior;
         Ptr<ID3D12DescriptorHeap> dsv;
         Stats pools;
         U number=0;
@@ -173,7 +174,8 @@ class GrassPass {
     grass::GrassPools pools;
     grass::GrassEdits edits;
     grass::GrassFields fields;
-    Buffer corrections;
+    Buffer corrections,exterior;
+    std::shared_ptr<core::masks::Store> exteriorSource;
     std::vector<Frame> frames;
     std::ofstream trace;
     ID3D12Device* device=nullptr;
@@ -471,6 +473,30 @@ class GrassPass {
             trace<<'\n';
         }
     }
+    void updateExterior(const core::masks::View& view,Params& p,Frame& f,bool voxelMode) {
+        // t4 is free in voxel mode. Keep the immutable reference separate
+        // from sparse brush data and camera-driven diagnostic residency.
+        const auto& rows=isolith::materials::current().distributions;
+        const bool use=voxelMode && std::any_of(rows.begin(),rows.end(),[](const auto& r) {
+            return r.enabled && r.weight>0 && r.exterior && (!r.field || r.densityOverride);
+        });
+        auto source=use ? view.store : std::shared_ptr<core::masks::Store>{};
+        if(source!=exteriorSource) {
+            auto data=isolith::materials::exteriorMask(source,1.f);
+            Buffer next;
+            if(!data.empty()) {
+                const auto size=U(data.size()*sizeof(U));
+                next=allocate(size,D3D12_HEAP_TYPE_UPLOAD,L"Original distribution height and density");
+                std::memcpy(map(next),data.data(),size);
+                next->Unmap(0,nullptr);
+            }
+            exterior=std::move(next);
+            exteriorSource=std::move(source);
+            zones.reset(); // cached roots contain samples of the old reference
+        }
+        f.exterior=exterior; // hold each prior upload through its frame fence
+        if(voxelMode) p.buckets=exterior ? 1u : 0u;
+    }
     void plan(const RenderContext& ctx,Frame& f,const Params& p,ColorParams colors) {
         edits.update(ctx,zones,p.eye.x,p.eye.z,p.spacing);
         using Clock=std::chrono::steady_clock;
@@ -665,6 +691,7 @@ class GrassPass {
         auto& f=frames[ctx.frameIndex];
         {
             vgtrace::Scope residency("Grass CPU residency");
+            updateExterior(view,p,f,colors.voxel!=0);
             plan(ctx,f,p,colors);
         }
         f.pyramid=buffers[6];
@@ -697,7 +724,8 @@ class GrassPass {
         cmd->SetComputeRootDescriptorTable(2,registry->getGpuHandle(rhi::bindlessIndex{resources.getSrvIndex(data.albedo)}));
         cmd->SetComputeRootShaderResourceView(3,cb+chunkOffset);
         cmd->SetComputeRootShaderResourceView(4,height);
-        cmd->SetComputeRootShaderResourceView(5,pool.address?pool.address:height);
+        cmd->SetComputeRootShaderResourceView(5,f.exterior ? f.exterior->GetGPUVirtualAddress() :
+                                              (pool.address?pool.address:height));
         cmd->SetComputeRootShaderResourceView(19,terrain.pool?terrain.pool:height);
         cmd->SetComputeRootShaderResourceView(20,terrain.table?terrain.table:height);
         cmd->SetComputeRootShaderResourceView(22,color.address?color.address:height);

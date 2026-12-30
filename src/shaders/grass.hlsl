@@ -22,6 +22,27 @@ float suitability(float3 p) {
     return base;
 }
 
+// Voxel mode reuses t4 for the immutable VVM1 attachment. This load runs
+// once per newly admitted candidate, never once per mesh layer or draw.
+float originalExterior(float3 p) {
+    [branch] if(!buckets) return 0;
+    float4 grid=asfloat(maskData.Load4(0));
+    uint2 dims=maskData.Load2(16);
+    float2 cell=(p.xz-grid.xy)/grid.z-.5;
+    float2 f=frac(cell);
+    float3 sum=0;
+    [unroll] for(uint i=0;i<4;i++) {
+        int2 d=int2(i&1,i>>1);
+        int2 c=int2(floor(cell))+d;
+        if(all(uint2(c)<dims)) {
+            uint2 tap=maskData.Load2(24+8*(c.x+c.y*dims.x));
+            float2 w=lerp(1.-f,f,float2(d));
+            if(tap.x) sum+=w.x*w.y*float3((tap.x&255)/255.,asfloat(tap.y),1.);
+        }
+    }
+    return abs(p.y-sum.y/max(1.e-6,sum.z))<=grid.w ? sum.x : 0.;
+}
+
 // Shared with GrassFields::Rule. Mesh rules follow the blade rules in the
 // same fenced upload generation. All sparse addresses are byte offsets.
 static const uint ruleBytes=144;
@@ -47,6 +68,9 @@ float ruleDensity(uint address,float3 p,float3 outward,float base) {
     float4 limits=asfloat(fieldEdits.Load4(address+48));
     if(!eligibleSurface(limits,p,outward)) return 0;
     uint4 rule=fieldEdits.Load4(address+32);
+    // Only constrain procedural suitability. A painted Pair contributes
+    // its premultiplied amount even far from the original surface.
+    if(voxelMode && !(rule.y&8u)) base=1.;
     float weight=base;
     if(rule.y&2) {
         FieldInfo grid=distributionGrid(address);

@@ -1,9 +1,8 @@
 #include "editor/proceduralPanel.h"
 #include "material/contract.h"
+#include "core/geologyFields.h"
 #include "material/proceduralAssetIO.h"
-#if __has_include("editor/materialPreview.h")
 #include "editor/materialPreview.h"
-#endif
 #include <sstream>
 
 namespace editor {
@@ -49,6 +48,20 @@ void slider(const char* label,float& value,float minimum=0,float maximum=2) {
 }
 
 void ProceduralPanel::read(const char* line) {
+    if(!std::strncmp(line,"MaterialView=",13)) {
+        auto& sample=materialPreview::request;
+        materialPreview::Camera c;
+        float radius;
+        std::istringstream input(line+13);
+        if(input>>c.yaw>>c.pitch>>c.azimuth>>c.elevation>>radius &&
+           std::abs(c.yaw)<=3.142f && std::abs(c.pitch)<=1.571f &&
+           std::abs(c.azimuth)<=3.142f && std::abs(c.elevation)<=1.571f &&
+           radius>=1 && radius<=64) {
+            sample.camera=c;
+            sample.radius=radius;
+        }
+        return;
+    }
     if(std::strncmp(line,"Procedural=",11)) return;
     std::istringstream input(line+11);
     bool show, preview;
@@ -68,6 +81,9 @@ void ProceduralPanel::read(const char* line) {
 void ProceduralPanel::write(ImGuiTextBuffer* buffer) const {
     buffer->appendf("\nProcedural=%d %d %llu %llu %d %u",int(open),int(live),
         static_cast<unsigned long long>(draft.asset),static_cast<unsigned long long>(draft.layer),tab,expanded);
+    const auto& sample=materialPreview::request;
+    const auto& c=sample.camera;
+    buffer->appendf("\nMaterialView=%.6f %.6f %.6f %.6f %.6f",c.yaw,c.pitch,c.azimuth,c.elevation,sample.radius);
 }
 
 void ProceduralPanel::menu() {
@@ -81,6 +97,11 @@ void ProceduralPanel::sync() {
     if(document==mat::document() && revision==mat::revision()) return;
     past.clear();
     future.clear();
+    if(document!=mat::document() && core::graphicsOption("ISOLITH_MATERIAL_RELOAD",0,0,1)) {
+        const auto json=mat::io::encode(mat::current()).dump();
+        std::printf("[MaterialReload] %s\n",json.c_str());
+        std::fflush(stdout);
+    }
     document=mat::document();
     revision=mat::revision();
     draft.stack=mat::current();
@@ -111,6 +132,26 @@ void ProceduralPanel::insert(Asset asset,ViewportPanel& viewport) {
     if(mat::find(draft.stack,asset.id)) asset.id=mat::newId();
     draft.stack.assets.push_back(std::move(asset));
     select(draft.stack.assets.back().id,viewport);
+}
+
+void ProceduralPanel::create(ViewportPanel& viewport) {
+    auto asset=mat::preset(0);
+    asset.id=mat::newId();
+    asset.name="New material";
+    insert(std::move(asset),viewport);
+}
+
+void ProceduralPanel::duplicate(Asset asset,ViewportPanel& viewport) {
+    if(asset.name.size()<=507) asset.name+=" copy";
+    insert(std::move(asset),viewport);
+}
+
+void ProceduralPanel::removeRow(size_t index) {
+    auto& rows=draft.stack.layers;
+    if(index>=rows.size()) return;
+    if(draft.layer==rows[index].id) draft.layer=0;
+    rows.erase(rows.begin()+index);
+    ImGui::MarkIniSettingsDirty();
 }
 
 void ProceduralPanel::assign(Id field) {
@@ -182,18 +223,9 @@ bool ProceduralPanel::chooseAsset(const char* label,Id& asset) {
 void ProceduralPanel::browser(ViewportPanel& viewport) {
     ImGui::SetNextItemWidth(-1);
     if(chooseAsset("##Assets",draft.asset)) select(draft.asset,viewport);
-    if(ImGui::Button("New")) {
-        auto asset=mat::preset(0);
-        asset.id=mat::newId();
-        asset.name="New material";
-        insert(std::move(asset),viewport);
-    }
+    if(ImGui::Button("New")) create(viewport);
     ImGui::SameLine();
-    if(ImGui::Button("Duplicate")) {
-        auto asset=selected();
-        if(asset.name.size()<=507) asset.name+=" copy";
-        insert(std::move(asset),viewport);
-    }
+    if(ImGui::Button("Duplicate")) duplicate(selected(),viewport);
     auto* owner=ImGui::GetMainViewport()->PlatformHandleRaw;
     try {
         ImGui::SameLine();
@@ -264,7 +296,9 @@ void ProceduralPanel::colors() {
     ImGui::TextWrapped("Shared terrain palette. The weight adjusts the first mineral's occurrence relative to the others.");
     for(unsigned i=0;i<4;i++) {
         ImGui::PushID(int(i));
-        ImGui::SeparatorText(("Component "+std::to_string(i+1)).c_str());
+        constexpr const char* names[]={"Rock","Coarse gravel","Fine gravel","Sand and grains"};
+        ImGui::SeparatorText(names[i]);
+        ImGui::SetNextItemWidth(-128);
         presetList("Palette",a.palette[i]);
         ImGui::SameLine();
         if(ImGui::SmallButton("Reset")) a.palette[i]=a.preset;
@@ -343,10 +377,7 @@ void ProceduralPanel::assignments(TerrainPanel* terrain,ViewportPanel& viewport)
     if(ImGui::Button("Down") && index+1<rows.size()) std::swap(rows[index],rows[index+1]);
     ImGui::EndDisabled();
     ImGui::SameLine();
-    if(ImGui::Button("Remove")) {
-        rows.erase(rows.begin()+index);
-        draft.layer=0;
-    }
+    if(ImGui::Button("Remove")) removeRow(index);
     ImGui::PopID();
 }
 
@@ -385,39 +416,49 @@ void ProceduralPanel::details() {
     if(!count) ImGui::TextDisabled("No mask assignments");
 }
 
-void ProceduralPanel::replay(TerrainPanel* terrain,ViewportPanel& viewport) {
+void ProceduralPanel::replay(EditorScene& scene,TerrainPanel* terrain,ViewportPanel& viewport) {
     static const bool enabled=core::graphicsOption("ISOLITH_MATERIAL_DEMO",0,0,1)!=0;
-    constexpr int frames[]={45,85,125,140,210,240,300,340,365};
-    constexpr const char* steps[]={"new","granite","assign","paint","modify","share","P7a","P14b","remove"};
-    const int frame=ImGui::GetFrameCount();
+    constexpr uint64_t frames[]={45,85,125,140,210,240,300,340,365,410};
+    constexpr const char* steps[]={"new","granite","assign","paint","modify","share","P7a","P14b","remove","restore"};
+    const auto frame=static_cast<unsigned long long>(frameCount);
     if(!enabled || replayStep>=std::size(frames) || frame<frames[replayStep]) return;
-    auto& rows=draft.stack.layers;
-    if(rows.empty() && replayStep<4) return;
+    const auto masks=core::fields::geology::bindings(core::fields::library());
+    if(!masks[0] || !masks[1]) {
+        std::printf("[MaterialDemo] frame=%llu status=missing-ridge-or-talus\n",frame);
+        replayStep=unsigned(std::size(frames));
+        return;
+    }
     live=true;
     open=true;
+    const auto previous=mat::current();
+    bool success=true;
     switch(replayStep) {
-    case 0: {
-        auto a=mat::preset(0);
-        a.id=mat::newId();
-        a.name="New material";
-        insert(std::move(a),viewport);
+    case 0:
+        create(viewport);
         tab=0;
         break;
-    }
-    case 1: {
-        auto a=mat::preset(5);
-        a.name="Weathered granite";
-        insert(std::move(a),viewport);
+    case 1:
+        if(const auto* granite=mat::find(draft.stack,mat::preset(5).id)) {
+            duplicate(*granite,viewport);
+            selected().name="Weathered granite";
+            replayGranite=draft.asset;
+        } else success=false;
         break;
-    }
     case 2:
-        assign(rows.front().field);
+        assign(masks[0]);
         tab=1;
         break;
     case 3:
-        if(auto* row=activeRow()) paint(*row,terrain,viewport);
+        if(auto* row=activeRow()) {
+            paint(*row,terrain,viewport);
+            success=notice.empty() && viewport.isFieldMode() && core::fields::overlay().selected==masks[0];
+        } else success=false;
         break;
     case 4: {
+        if(draft.asset!=replayGranite || selected().preset!=5) {
+            success=false;
+            break;
+        }
         auto& p=selected().params;
         p.fractures=1.85f;
         p.stratification=1.5f;
@@ -429,23 +470,41 @@ void ProceduralPanel::replay(TerrainPanel* terrain,ViewportPanel& viewport) {
         break;
     }
     case 5:
-        for(const auto& row:rows) if(row.field && row.field!=rows.front().field) {
-            const Id field=row.field;
-            assign(field);
-            break;
-        }
+        assign(masks[1]);
         tab=1;
         break;
     case 6: wave6::settings.generator=2; break;
     case 7: wave6::settings.generator=1; break;
     case 8:
-        rows.clear();
-        draft.layer=0;
+        while(!draft.stack.layers.empty()) removeRow(draft.stack.layers.size()-1);
+        break;
+    case 9: {
+        history(false,scene);
+        bool ridge=false,talus=false;
+        for(const auto& row:draft.stack.layers) if(row.asset==replayGranite && row.enabled) {
+            ridge |= row.field==masks[0];
+            talus |= row.field==masks[1];
+        }
+        success=ridge && talus;
         break;
     }
-    std::printf("[MaterialDemo] frame=%d action=%s asset=%s layers=%zu field=%s status=%s\n",
-        frame,steps[replayStep],selected().name.c_str(),rows.size(),
-        core::uuidToString(activeRow()?activeRow()->field:0).c_str(),notice.empty()?"ok":notice.c_str());
+    }
+    commit(scene);
+    success &= draft.stack==mat::current();
+    if(replayStep==4 || replayStep==5) {
+        const auto applied=mat::current();
+        const auto start=mat::revision();
+        history(false,scene);
+        success &= mat::current()==previous;
+        history(true,scene);
+        success &= mat::current()==applied && mat::revision()==start+2;
+        std::printf("[MaterialHistory] action=%s undo-redo=%s\n",steps[replayStep],success?"ok":"failed");
+    }
+    const auto field=core::fields::library().get(activeRow()?activeRow()->field:0);
+    std::printf("[MaterialDemo] frame=%llu action=%s asset=%s layers=%zu field=%s status=%s revision=%llu mask=%s\n",
+        frame,steps[replayStep],selected().name.c_str(),draft.stack.layers.size(),
+        core::uuidToString(field.id).c_str(),success?"ok":"failed",
+        static_cast<unsigned long long>(mat::revision()),field.name.c_str());
     std::fflush(stdout);
     ++replayStep;
 }
@@ -453,10 +512,16 @@ void ProceduralPanel::replay(TerrainPanel* terrain,ViewportPanel& viewport) {
 void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPanel& viewport,bool editable) {
     sync();
     auto& w=viewport.workspace;
-    if(ImGui::GetFrameCount()==1 && (core::graphicsOption("ISOLITH_MATERIAL_EDITOR",0,0,1)
-        || core::graphicsOption("ISOLITH_MATERIAL_DEMO",0,0,1))) open=reveal=true;
+    if(++frameCount==1) {
+        const bool demo=core::graphicsOption("ISOLITH_MATERIAL_DEMO",0,0,1)!=0;
+        if(demo || core::graphicsOption("ISOLITH_MATERIAL_EDITOR",0,0,1)) open=reveal=true;
+        if(demo) {
+            std::printf("[MaterialDemo] frame=1 ImGui=%d action=open status=ok\n",ImGui::GetFrameCount());
+            std::fflush(stdout);
+        }
+    }
     idle=editable && !scene.fileBusy() && !(terrain && terrain->busy());
-    if(idle) replay(terrain,viewport);
+    if(idle) replay(scene,terrain,viewport);
     const bool showDetails=viewport.showDetails && w.frameDetails==DetailsKind::Material;
     if(!open && !showDetails && draft.stack==mat::current()) {
         focused=false;
@@ -493,12 +558,19 @@ void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPane
                 }
                 ImGui::EndDisabled();
             }
-            ImGui::Combo("Generator",&wave6::settings.generator,"Startup default\0P14b\0P7a\0");
+            const auto* startup=std::getenv("ISOLITH_GEO_GENERATOR");
+            const char* generators[]={startup && !std::strcmp(startup,"P7a") ?
+                "P7a (startup)" : "P14b (startup)","P14b","P7a"};
+            ImGui::Combo("Generator",&wave6::settings.generator,generators,3);
             browser(viewport);
             if(!notice.empty()) ImGui::TextWrapped("%s",notice.c_str());
-#if __has_include("editor/materialPreview.h")
-            if(section(0,"Preview")) drawMaterialPreview(selected());
-#endif
+            if(section(0,"Preview")) {
+                const auto& sample=materialPreview::request;
+                const auto camera=sample.camera;
+                const float radius=sample.radius;
+                drawMaterialPreview(selected());
+                if(!(camera==sample.camera) || radius!=sample.radius) ImGui::MarkIniSettingsDirty();
+            }
             const char* tabs[]={"Parameters","Layers","Palette"};
             for(int i=0;i<3;i++) {
                 if(i) ImGui::SameLine();

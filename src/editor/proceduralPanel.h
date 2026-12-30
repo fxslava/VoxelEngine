@@ -24,16 +24,21 @@ class ProceduralPanel {
     int tab=0;
     std::string notice;
     unsigned replayStep=0;
+    uint64_t frameCount=0;
+    Id replayGranite=0;
 
     void sync();
     void select(Id,ViewportPanel&);
     void insert(Asset,ViewportPanel&);
+    void create(ViewportPanel&);
+    void duplicate(Asset,ViewportPanel&);
     void assign(Id);
+    void removeRow(size_t);
     void paint(const Assignment&,TerrainPanel*,ViewportPanel&);
     Asset& selected();
     Assignment* activeRow();
     void commit(EditorScene&);
-    void replay(TerrainPanel*,ViewportPanel&);
+    void replay(EditorScene&,TerrainPanel*,ViewportPanel&);
     bool section(unsigned,const char*);
     void browser(ViewportPanel&);
     void assignments(TerrainPanel*,ViewportPanel&);

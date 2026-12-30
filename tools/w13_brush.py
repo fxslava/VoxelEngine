@@ -17,7 +17,8 @@ def exercise(runtime, out, case):
     prefs.mkdir(parents=True)
     env = {k:v for k,v in os.environ.items() if not k.startswith('ISOLITH_')}
     env.update(APPDATA=str(prefs), LOCALAPPDATA=str(prefs), ISOLITH_ASSET_MAP=str(runtime/'assets.tsv'),
-               ISOLITH_ADAPTIVE='1', ISOLITH_VSYNC='0')
+               ISOLITH_ADAPTIVE='1', ISOLITH_VSYNC='0', ISOLITH_DRED='1',
+               ISOLITH_ALPHA_WORLD=os.getenv('ISOLITH_ALPHA_WORLD','0'))
     args = [runtime/'EditorDx12.exe', '--no-splash', '--scene', 'assets/scenes/Canyon.scene']
     if case=='shortcuts':
         args += ['--initial-camera',0,556,-48,.55,54,'--exercise-shortcuts']

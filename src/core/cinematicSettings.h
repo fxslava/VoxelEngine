@@ -28,6 +28,9 @@ struct CinematicSettings {
     float flareDispersion = .25f, flareStreak = .32f, flareLength = 1.f;
     float compensation = 0, minEV = -3, maxEV = 3;
     float lowPercentile = .05f, highPercentile = .95f, brightenSpeed = 1.25f, darkenSpeed = 3;
+    bool nightGrade = false;
+    float nightMix = .78f, nightEV = 0, nightContrast = .94f, nightSaturation = .72f;
+    std::array<float,3> nightShadows{.56f,.74f,1}, nightMidtones{.75f,.86f,1};
 };
 
 // Editor preference only. Never put this in the scene registry.

@@ -71,6 +71,13 @@ namespace core {
         field("highPercentile", c.highPercentile, .01, 1);
         field("brightenSpeed", c.brightenSpeed, .05, 12);
         field("darkenSpeed", c.darkenSpeed, .05, 12);
+        field("nightGrade", c.nightGrade, 0, 1);
+        field("nightMix", c.nightMix, 0, 1);
+        field("nightEV", c.nightEV, -3, 3);
+        field("nightContrast", c.nightContrast, .65, 1.4);
+        field("nightSaturation", c.nightSaturation, 0, 1.5);
+        field("nightShadows", c.nightShadows, 0, 1);
+        field("nightMidtones", c.nightMidtones, 0, 1);
     }
 
     template<class Settings, class Visitor>

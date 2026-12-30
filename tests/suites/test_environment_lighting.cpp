@@ -71,6 +71,28 @@ TEST(EnvironmentLighting, LensFlareIsOptionalBoundedAndPersistent) {
     EXPECT_EQ(saved,core::writeLighting(core::readLighting(saved)));
 }
 
+TEST(EnvironmentLighting, NightGradeFollowsSolarElevationAndSurvivesSceneReload) {
+    auto s=core::readLighting({{"environment",{{"preset",4}}}});
+    EXPECT_FALSE(s.cine.nightGrade);
+    s=core::readLighting({{"cine",{{"nightGrade",true},{"nightMix",.8},{"nightEV",4},
+        {"nightContrast",0},{"nightSaturation",.5},{"nightShadows",{.5,.7,1}},{"nightMidtones",{.8,.85,1}}}}},s);
+    EXPECT_TRUE(s.cine.nightGrade);
+    EXPECT_FLOAT_EQ(s.cine.nightEV,3.f);
+    EXPECT_FLOAT_EQ(s.cine.nightContrast,.65f);
+    EXPECT_FLOAT_EQ(s.cine.nightSaturation,.5f);
+    EXPECT_FLOAT_EQ(s.cine.nightShadows[1],.7f);
+    EXPECT_FLOAT_EQ(s.cine.nightMidtones[0],.8f);
+    EXPECT_FLOAT_EQ(s.cine.nightMix*s.nightWeight(),.8f);
+    s.elevation=-3;
+    EXPECT_FLOAT_EQ(s.cine.nightMix*s.nightWeight(),.4f);
+    s.elevation=2;
+    EXPECT_FLOAT_EQ(s.cine.nightMix*s.nightWeight(),0.f);
+    entt::registry edited,reopened;
+    edited.ctx().insert_or_assign(s);
+    ASSERT_TRUE(SceneSerializer::fromJson(reopened,SceneSerializer::toJson(edited)));
+    EXPECT_EQ(core::writeLighting(s),core::writeLighting(reopened.ctx().get<LightingSettings>()));
+}
+
 TEST(EnvironmentLighting, LunarDiskAndIrradianceAreIndependent) {
     LightingSettings s;
     s.applyEnvironment(4);

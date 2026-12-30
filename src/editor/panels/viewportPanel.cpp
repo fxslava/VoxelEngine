@@ -1,4 +1,5 @@
 ﻿#include "editor/panels/viewportPanel.h"
+#include "editor/input/fieldReplay.h"
 
 #include "editor/commands/editorUndo.h"
 #include "compute/svo/csgTree.h"
@@ -116,21 +117,38 @@ namespace editor {
                 drawViewportToolbar();
 
 #ifdef ENGINE_EDITOR
-                if (!sculptMode && !pickMode && scene && scene->hasSelection()) {
+                if (!pickMode && scene && scene->hasSelection()) {
                     scene->refreshCsgTree();
                     drawModelSelection(*scene,view*projection,imageTopLeft,imageSize);
+                }
+                if(editMode()==Mode::Parameters && !parameters.dragging() && scene && brushes) {
+                    if(!scene->hasSelection()) brushes->selectObject();
+                    else if(splines && scene->registry().all_of<core::VoxelSplineComponent>(scene->selection())) {
+                        brushes->selectObject();
+                        splines->editSelected();
+                    }
                 }
                 if (splines) {
                     // Own the release/cancel frame as well, including Escape.
                     viewportState.gizmoActive = splines->dragging();
-                    if (sculptMode || pickMode || !manipulationEnabled) splines->finish();
-                    else splines->overlay(view * projection, imageTopLeft, imageSize, viewportState.hovered);
+                    if (pickMode || !manipulationEnabled) splines->finish();
+                    else splines->overlay(view * projection, imageTopLeft, imageSize, viewportState.hovered,
+                                          snapping?translateSnap:0.f,snapping?rotateSnap:0.f);
                 }
 #ifdef VOXEL_DX12_ONLY
+                if(scene && undo && (editMode()==Mode::Parameters || parameters.dragging())) {
+                    if(pickMode || !manipulationEnabled) parameters.cancel(*scene);
+                    else viewportState.gizmoActive |= parameters.draw(*scene,*undo,view*projection,
+                        imageTopLeft,imageSize,viewportState.hovered && !sectionGizmo.dragging() &&
+                        !boxGizmo.dragging() && brushes && brushes->canSwitch() &&
+                        !(keys && (keys->strokeDown() || keys->modalActive())),
+                        localSpace,snapping?translateSnap:0.f);
+                }
                 const auto& inspection=core::fields::overlay();
-                const bool canInspect=!pickMode && !gizmoWasUsing && !(splines && splines->active()) &&
+                const bool canInspect=!pickMode && !manipulating() && !viewportState.gizmoActive && !(splines && splines->active()) &&
                     scene && !scene->fileBusy();
-                const bool allow=viewportState.hovered && !(keys && (keys->strokeDown() || keys->modalActive()));
+                const bool allow=viewportState.hovered && !(keys && (keys->strokeDown() || keys->modalActive())) &&
+                    (!brushes || brushes->canSwitch());
                 if (inspection.box.enabled && canInspect)
                     viewportState.gizmoActive |= boxGizmo.draw(view,projection,imageTopLeft,imageSize,
                                                               allow && !sectionGizmo.dragging(),
@@ -140,8 +158,10 @@ namespace editor {
                     viewportState.gizmoActive |= sectionGizmo.draw(view,projection,imageTopLeft,imageSize,
                                                                   allow && !viewportState.gizmoActive);
                 else sectionGizmo.reset();
-                if (!viewportState.gizmoActive)
 #endif
+                // A captured spline must keep receiving Manipulate every frame,
+                // including mouse-up. Only competing owners skip this pass.
+                if (!viewportState.gizmoActive || (splines && splines->dragging()))
                     drawGizmo(view, projection);
 #else
 
@@ -161,6 +181,25 @@ namespace editor {
 
 #ifdef VOXEL_DX12_ONLY
         if (!viewportState.isVisible()) { sectionGizmo.reset(); boxGizmo.reset(); }
+#endif
+#ifdef ENGINE_EDITOR
+        if(!viewportState.isVisible()) {
+            if(scene && undo && parameters.dragging()) {
+                // A tab switch can hide the image mid-gesture. Keep the
+                // original projection until the button is released.
+                scene->refreshCsgTree();
+                parameters.draw(*scene,*undo,view*projection,imageTopLeft,{0,0},false,localSpace,0);
+            }
+            if(splines && splines->dragging()) splines->cancelDrag();
+            if(gizmoWasUsing) {
+                if(undo && gizmoTargetUuid)
+                    undo->cancelInteraction(EditorUndo::interactionKey<core::transform>(gizmoTargetUuid));
+                gizmoWasUsing=false;
+                gizmoTargetUuid=0;
+                ImGuizmo::Enable(false);
+                ImGuizmo::Enable(true);
+            }
+        }
 #endif
         ImGui::End();
     }
@@ -342,6 +381,75 @@ namespace editor {
 
 #ifdef ENGINE_EDITOR
 
+    bool ViewportPanel::prepareBrush() {
+        if(manipulating() || (splines && splines->dragging())) return false;
+#ifdef VOXEL_DX12_ONLY
+        if(boxGizmo.dragging() || sectionGizmo.dragging()) return false;
+#endif
+        if(splines && splines->active()) splines->finish();
+        pickMode=false;
+        return true;
+    }
+
+    void ViewportPanel::inspectWorld() {
+        workspace.inspect(DetailsKind::Object);
+#ifdef VOXEL_DX12_ONLY
+        core::fields::overlay().selected=0;
+#endif
+    }
+
+    void ViewportPanel::clearPrimary() {
+        if(brushes && !brushes->canSwitch()) return;
+        if(!prepareBrush()) return;
+        const auto& choice=workspace.selection;
+        if(brushes) {
+            if(choice.sculpt && choice.sculpt==brushes->targets.get(brushes->palette.voxel).id)
+                brushes->disable(false);
+#ifdef VOXEL_DX12_ONLY
+            if(brushes->painting() || (choice.field && choice.field==brushes->paint.target)) {
+                setFieldMode(false);
+                brushes->paint.target=0;
+            }
+#endif
+            brushes->selectObject();
+        }
+        if(scene) scene->clearSelection();
+        inspectWorld();
+    }
+
+    void ViewportPanel::switchMode(Mode mode,int op) {
+        if(!brushes || !brushes->canSwitch() || manipulating() || (keys && (keys->strokeDown() || keys->modalActive()))) return;
+#ifdef VOXEL_DX12_ONLY
+        if(sectionGizmo.dragging() || boxGizmo.dragging()) return;
+#endif
+        if(splines && splines->dragging()) return;
+        if(splines) splines->finish();
+        pickMode=false;
+        if(mode==Mode::Parameters) {
+            if(!scene || !scene->hasSelection() || scene->locked(scene->selection())) {
+                if(scene) scene->setDiagnostic("Select an unlocked procedural shape to edit its parameters.");
+                return;
+            }
+            scene->refreshCsgTree();
+            const auto* node=scene->csgTree().find(scene->uuidOf(scene->selection()));
+            if(!node || !node->isPrimitive || !node->effectiveEnabled) {
+                scene->setDiagnostic("Select the enabled shape inside its layer in the World Outliner.");
+                return;
+            }
+            brushes->selectParameters();
+            inspectWorld();
+            showDetails=true;
+        } else if(mode==Mode::Placer) {
+            brushes->selectPlacer();
+            revealPlacer=placerOpen=true;
+        } else if(mode==Mode::Transform) {
+            brushes->selectTransform(op);
+        } else {
+            brushes->selectObject();
+        }
+        workspace.focusViewport=true;
+    }
+
     void ViewportPanel::drawGizmo(const XMMATRIX& view, const XMMATRIX& projection) {
         const auto closeGesture = [this]() {
             if (gizmoWasUsing && undo && gizmoTargetUuid != 0) {
@@ -351,7 +459,30 @@ namespace editor {
             gizmoTargetUuid = 0;
         };
 
-        if (sculptMode || pickMode || !scene || !scene->hasSelection() || !manipulationEnabled ||
+        const auto& io=ImGui::GetIO();
+        if(gizmoWasUsing && (io.AppFocusLost || ImGui::IsKeyPressed(ImGuiKey_Escape,false))) {
+            if(undo && gizmoTargetUuid)
+                undo->cancelInteraction(EditorUndo::interactionKey<core::transform>(gizmoTargetUuid));
+            gizmoTargetUuid=0;
+            gizmoWasUsing=false;
+            cancellingGizmo=true;
+            ImGuizmo::Enable(false);
+            ImGuizmo::Enable(true);
+        }
+        if(cancellingGizmo) {
+            cancellingGizmo=io.MouseDown[0];
+            viewportState.gizmoActive=true;
+            return;
+        }
+        using Owner=BrushManager::Owner;
+        const auto owner=BrushManager::pointer(gizmoWasUsing || (splines && splines->dragging()),
+            (keys && (keys->strokeDown() || keys->modalActive())) || (brushes && !brushes->canSwitch()),
+            io.MouseDown[1] || io.MouseDown[2],
+            io.AppFocusLost || io.WantTextInput || ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup) ||
+            (io.MouseDown[0] && (!viewportState.hovered || !ImGui::IsMouseClicked(0))));
+        if(owner!=Owner::Free && owner!=Owner::Manipulator) return;
+        if ((editMode()!=Mode::Transform && !(splines && splines->active())) ||
+            pickMode || !scene || !scene->hasSelection() || !manipulationEnabled ||
             scene->fileBusy() || scene->locked(scene->selection())) {
             closeGesture();
             return;
@@ -375,7 +506,7 @@ namespace editor {
 
         // A modified selection click must also work over a coincident axis
         // handle. Resolve the current bindings before ImGuizmo takes the drag.
-        if (!gizmoWasUsing && viewportState.hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        if (!gizmoWasUsing && !isSculptMode() && viewportState.hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             const auto chord=ImGuiKey_MouseLeft | ImGui::GetIO().KeyMods;
             for (auto id : {"Model.Toggle","Model.Cycle"}) {
                 const auto* cmd=keys->find(id);
@@ -405,6 +536,7 @@ namespace editor {
                                   : XMMatrixMultiply(tf->getMatrix(),parentFrame);
         XMStoreFloat4x4(&model,world);
 
+        const int gizmoOperation=this->operation();
         const auto operation = static_cast<ImGuizmo::OPERATION>(gizmoOperation);
 
         const ImGuizmo::MODE mode =
@@ -427,11 +559,13 @@ namespace editor {
             nullptr,
             snapping ? snapValues : nullptr);
 
-        viewportState.gizmoActive = ImGuizmo::IsOver() || ImGuizmo::IsUsing();
+        viewportState.gizmoActive = gizmoWasUsing || ImGuizmo::IsUsing() ||
+            (io.MouseDown[0] && ImGuizmo::IsOver());
 
         const bool usingNow = ImGuizmo::IsUsing();
 
         if (usingNow && !gizmoWasUsing && undo) {
+            if(brushes) brushes->objectHistory=true;
             gizmoTargetUuid = undo->uuidOf(scene->selection());
             if (gizmoTargetUuid != 0) {
                 const char* label = (gizmoOperation == kGizmoRotate) ? "Rotate"
@@ -541,18 +675,22 @@ namespace editor {
             ImGui::TextDisabled("|");
             ImGui::SameLine();
 
+            ImGui::BeginDisabled(manipulating() || (brushes && !brushes->canSwitch()));
             if (splines && manipulationEnabled && splines->toolbar()) {
-                sculptMode = pickMode = false;
+                if(splines->active()) inspectWorld();
+                if(brushes) brushes->enterSpline();
+                pickMode=false;
             }
+            ImGui::EndDisabled();
 #ifndef VOXEL_DX12_ONLY
             const auto modeButton = [this](const char* label, int operation, const char* tooltip, EditorAction action) {
-                const bool active = (!splines || !splines->active()) && gizmoOperation == operation;
+                const bool active = (!splines || !splines->active()) && editMode()==Mode::Transform && this->operation()==operation;
                 if (active) {
                     ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
                 }
                 if (ImGui::Button(label)) {
                     if (splines) splines->finish();
-                    gizmoOperation = operation;
+                    switchMode(Mode::Transform,operation);
                 }
                 if (active) ImGui::PopStyleColor();
 
@@ -567,7 +705,8 @@ namespace editor {
             ImGui::TextDisabled("|");
             ImGui::SameLine();
 #endif
-            ImGui::BeginDisabled(gizmoOperation == kGizmoScale && !(splines && splines->active()));
+            if(editMode()==Mode::Transform || editMode()==Mode::Parameters || (splines && splines->active())) {
+            ImGui::BeginDisabled(editMode()==Mode::Transform && this->operation() == kGizmoScale && !(splines && splines->active()));
             if (ImGui::Button(localSpace ? "Local" : "World")) {
                 localSpace = !localSpace;
             }
@@ -577,15 +716,16 @@ namespace editor {
             ImGui::SameLine();
             ImGui::Checkbox("Snap", &snapping);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Snap to increments    %s", keys->labelFor(EditorAction::ToggleSnap));
+            }
 
 #ifndef VOXEL_DX12_ONLY
             ImGui::SameLine();
             ImGui::TextDisabled("|");
             ImGui::SameLine();
 
-            ImGui::BeginDisabled(!sculptAvailable);
+            ImGui::BeginDisabled(!canSculpt());
 
-            const bool activeBrush = sculptMode && !isFieldMode();
+            const bool activeBrush = isSculptMode() && !isFieldMode();
             if (activeBrush) {
                 ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(241,113,30,255));
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(255,156,80,255));
@@ -600,7 +740,7 @@ namespace editor {
             ImGui::EndDisabled();
 
             if (ImGui::IsItemHovered()) {
-                if (sculptAvailable)
+                if (canSculpt())
                     ImGui::SetTooltip("Activate sculpt    %s\nApply brush    %s", keys->labelFor(EditorAction::Activate),
                                       keys->labelFor(EditorAction::Stroke));
                 else ImGui::SetTooltip("The authoring cache is unavailable.");
@@ -706,7 +846,7 @@ namespace editor {
         if (ImGui::Button("Pick")) {
             pickMode = !pickMode;
             // Two click-to-act modes over the same image would fight for the same button.
-            if (pickMode) sculptMode = false;
+            if (pickMode && brushes) brushes->deactivate();
         }
         if (pickMode) ImGui::PopStyleColor(2);
 
@@ -855,21 +995,57 @@ namespace editor {
         const auto current = static_cast<size_t>(viewMode);
         const char* label = renderer::kViewportRenderModeNames[current];
 
-        ImGui::SetNextItemWidth(110.0f);
-        if (ImGui::BeginCombo("##viewMode", label)) {
+        bool overlayActive=false;
+#ifdef VOXEL_DX12_ONLY
+        using core::fields::Visualization;
+        auto& fields=core::fields::overlay();
+        const auto mode=fields.visualization();
+        overlayActive=mode!=Visualization::Lit;
+        constexpr const char* fieldModes[]={"Selected Voxel Field","Composite Voxel Fields"};
+        if(overlayActive) label=fieldModes[mode==Visualization::Selected ? 0 : 1];
+#endif
+        // The active paint tool owns the visualization until painting ends.
+        ImGui::BeginDisabled(isFieldMode());
+        ImGui::SetNextItemWidth(overlayActive ? 185.f : 110.f);
+        if (ImGui::BeginCombo("##viewMode", label, ImGuiComboFlags_HeightLarge)) {
+            ImGui::Checkbox("Chunk representations",&chunkDiagnostics);
+            ImGui::SetItemTooltip("Show nearby authored height and voxel columns. Protected columns require voxel sculpting.");
+            ImGui::Separator();
             for (size_t i = 0; i < static_cast<size_t>(renderer::ViewportRenderMode::Count); ++i) {
                 if (kProceduralEditor && renderer::isPageFeedbackMode(static_cast<renderer::ViewportRenderMode>(i))) continue;
-                const bool selected = (i == current);
+                const bool selected = !overlayActive && (i == current);
                 if (ImGui::Selectable(renderer::kViewportRenderModeNames[i], selected)) {
                     viewMode = static_cast<renderer::ViewportRenderMode>(i);
+#ifdef VOXEL_DX12_ONLY
+                    fields.visualize(Visualization::Lit);
+#endif
                 }
                 if (selected) ImGui::SetItemDefaultFocus();
+#ifdef VOXEL_DX12_ONLY
+                if (i==size_t(renderer::ViewportRenderMode::Lit)) {
+                    fieldReplay().capture(FieldReplay::Lit);
+                    for(int j=0;j<2;++j) {
+                        auto choice=j ? Visualization::Composite : Visualization::Selected;
+                        if(ImGui::Selectable(fieldModes[j],mode==choice)) {
+                            viewMode=renderer::ViewportRenderMode::Lit;
+                            fields.visualize(choice);
+                        }
+                        if(j) ImGui::SetItemTooltip("Advanced diagnostic. Superimposes all visible fields, including unrelated masks.");
+                        fieldReplay().capture(j ? FieldReplay::Composite : FieldReplay::Selected);
+                        if(mode==choice) ImGui::SetItemDefaultFocus();
+                    }
+                    ImGui::Separator();
+                }
+#endif
             }
             ImGui::EndCombo();
         }
-
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("View mode: lit, wireframe, or a single G-buffer channel");
-        }
+#ifdef VOXEL_DX12_ONLY
+        fieldReplay().capture(FieldReplay::View);
+#endif
+        ImGui::EndDisabled();
+        if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("%s",isFieldMode() ? "Leave painting to change viewport diagnostics." :
+                "Lit clears field diagnostics without changing the selection or cut.");
     }
 }

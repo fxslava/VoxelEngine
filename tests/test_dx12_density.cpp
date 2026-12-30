@@ -4,6 +4,10 @@
 #include "dxcompute/authoring.h"
 #include "dxcompute/terrainSampler.h"
 #include "dxcompute/offlineBake.h"
+#include "editor/proceduralBake.h"
+#include "geometry/mesh.h"
+#include "geometry/terrainExport.h"
+#include <iterator>
 #include <future>
 #include "dxcompute/residency.h"
 #include <chrono>
@@ -124,6 +128,122 @@ namespace {
         }
     }
 
+    void validateSculptBake(ID3D12Device* device,const fs::path& directory) {
+        entt::registry scene;
+        core::GlobalVoxelSettings w;
+        w.worldMin={0,0,0};
+        w.worldMax={32,32,32};
+        w.gridX=w.gridY=w.gridZ=1;
+        core::SceneSerializer::setVoxelSettings(scene,w);
+        auto data=std::make_shared<VoxelDataProvider>();
+        if(!data->open(directory/"sculpt") || !editor::bindEditGrid(data,w))
+            throw std::runtime_error("Cannot initialize sculpt journal");
+        scene.ctx().emplace<editor::SceneEdits>(data);
+        auto queue=makeSamplerQueue();
+        auto node=[&](uint64_t id,DirectX::XMFLOAT3 center) {
+            auto entity=scene.create();
+            scene.emplace<core::UUIDComponent>(entity,core::UUIDComponent{id});
+            scene.emplace<core::VoxelNodeComponent>(entity);
+            auto& pose=scene.emplace<core::transform>(entity);
+            pose.position=center;
+            pose.currentMatrix=pose.getMatrix();
+            return entity;
+        };
+        auto layer=[&](uint64_t id,core::VoxelBlendMode op) {
+            auto& row=scene.emplace<core::ProceduralLayerComponent>(node(id+1,{}));
+            row.content=id;
+            row.layerOrder=int(id);
+            row.blendMode=op;
+        };
+        auto mesh=std::make_shared<geometry::Mesh>();
+        mesh->positions={{0,0,0},{14,0,0},{0,14,0},{0,0,14}};
+        mesh->indices={0,2,1,0,1,3,1,2,3,0,3,2};
+        geometry::MeshReport report;
+        geometry::MeshOptions options;
+        options.solid=true;
+        if(!geometry::prepareMesh(*mesh,options,report)) throw std::runtime_error(report.error);
+        auto solid=node(10,{4.25f,4.25f,4.25f});
+        scene.emplace<core::VoxelPrimitiveComponent>(solid).kind=core::VoxelPrimitiveKind::Mesh;
+        scene.emplace<core::VoxelMeshComponent>(solid).mesh=mesh;
+        layer(10,core::VoxelBlendMode::Union);
+        for(uint64_t id:{20,30}) {
+            float center=id==20 ? 27.f : 8.f;
+            auto sphere=node(id,{center,center,center});
+            scene.emplace<core::VoxelPrimitiveComponent>(sphere).kind=core::VoxelPrimitiveKind::Sphere;
+            scene.emplace<core::VoxelSphereComponent>(sphere).radius=id==20 ? 2.f : 2.5f;
+            layer(id,id==20 ? core::VoxelBlendMode::Union : core::VoxelBlendMode::Subtract);
+        }
+
+        // Exercise the same immutable field, OBJ extraction, staged DX12
+        // density and journal paths as the editor, including an interior cut.
+        auto extract=[&](const char* name) {
+            auto sample=captureSampler(queue,device,scene,data.get());
+            std::vector<uint8_t> density(VoxelDataProvider::pageBytes);
+            if(!sample({0,0,0,0},density.data())) throw std::runtime_error("Sculpt probe failed");
+            const auto path=directory/name;
+            const auto result=geometry::exportTerrainObj(path,{w.worldMin,w.worldMax,1,1,1},sample,{});
+            if(!result.ok || !result.triangles) throw std::runtime_error("Sculpt OBJ failed "+result.error);
+            std::ifstream input(path,std::ios::binary);
+            std::string obj{std::istreambuf_iterator<char>(input),std::istreambuf_iterator<char>()};
+            if(obj.empty()) throw std::runtime_error("Missing sculpt OBJ");
+            return std::make_pair(std::move(density),std::move(obj));
+        };
+        const auto live=extract("live.obj");
+        auto value=[&](int c) { return live.first[c+32*c+1024*c]; };
+        if(value(6)<128 || value(8)>=128 || value(27)<128)
+            throw std::runtime_error("Missing Mesh Solid, cutter or sphere");
+        auto& store=data->terrain();
+        auto bake=[&](std::vector<uint64_t> ids,uint64_t target,bool mustReject=false) {
+            editor::ProceduralBake plan;
+            std::string reason;
+            if(!plan.capture(scene,ids,reason)) throw std::runtime_error(reason);
+            auto composed=captureSampler(queue,device,scene,data.get(),true,true,&plan.tree);
+            auto base=captureSampler(queue,device,scene,data.get(),true,false);
+            unsigned rejectedLod=0;
+            if(!plan.remaining.layerStack().empty()) {
+                auto check=captureBakeCheck(queue,device,scene,data.get(),plan.remaining);
+                plan.verify=[check,&rejectedLod](VoxelChunkKey key,const uint8_t* samples) {
+                    if(check(key,samples)) return true;
+                    rejectedLod=key.lod;
+                    return false;
+                };
+            }
+            TerrainProgress progress;
+            const auto prior=store.generation();
+            const auto committed=plan.run(composed,base,target,progress);
+            if(mustReject) {
+                if(committed || !rejectedLod || store.generation()!=prior || !store.layerList().empty())
+                    throw std::runtime_error("Unsafe split was not withdrawn at a filtered level");
+                std::printf("DX12 overlapping cutter split rejected at L%u, journal unchanged\n",rejectedLod);
+                return;
+            }
+            if(!committed) throw std::runtime_error(progress.message);
+            for(auto root:plan.roots) for(auto member:plan.tree.subtree(root))
+                scene.destroy(plan.tree.find(member)->entity);
+        };
+        // The live coarse path filters after subtraction. Moving an
+        // overlapping cutter after the filter alters the density and must
+        // roll back even when every L0 sample is unchanged.
+        bake({10,20},2,true);
+        if(extract("rejected.obj")!=live) throw std::runtime_error("Rejected bake changed density or OBJ");
+        // The later sphere is disjoint from the earlier mesh in this same
+        // 32-cubed page. Move it first, then bake the interacting pair.
+        bake({20},2);
+        if(extract("partial.obj")!=live) throw std::runtime_error("Partial bake changed density or OBJ");
+        bake({10,30},3);
+        if(extract("baked.obj")!=live) throw std::runtime_error("Bake changed density or OBJ");
+        auto tx=store.begin();
+        std::atomic<bool> cancel{false};
+        if(!tx || !tx->mergeVoxelLayers({3,2},cancel) || !tx->commit(42))
+            throw std::runtime_error("Failed to merge sculpt layers");
+        tx.reset();
+        if(extract("merged.obj")!=live || !store.undo(42) || extract("undo.obj")!=live ||
+           !store.redo(42) || extract("redo.obj")!=live)
+            throw std::runtime_error("Merge or history changed density or OBJ");
+        std::printf("DX12 Mesh Solid, sphere and cutter exact through bake, merge and history "
+                    "(%zu samples, %zu OBJ bytes)\n",live.first.size(),live.second.size());
+    }
+
     void validate(ID3D12Device* device, bool hybridOnly) {
         validateSceneReset();
         Fixture fixture;
@@ -193,11 +313,22 @@ namespace {
                     throw std::runtime_error("Missed live edit invalidation");
                 auto sampler = captureSampler(sampling,device,scene,&data);
                 snapshots.push_back(sampler);
+                CsgTree model;
+                model.rebuild(scene,csgContextFromSettings(w));
+                auto contact = captureHaloSampler(sampling,device,scene,&data,&model);
+                model.selectBakeRoots({});
+                auto verifyBake = captureBakeCheck(sampling,device,scene,&data,model);
+                model = CsgTree{}; // verify the worker does not borrow the editor model
                 for (int row : ref::rows) {
                     const std::vector<Page> pair{{4,1,row,0,0,1},{5,1,row,0,1,1}};
                     if (stage == ref::Sphere && !live.occupied(pair.front()))
                         throw std::runtime_error("Live cavity lost during classification");
                     readPages(live,pair);
+                    std::array<uint8_t,volume> halo;
+                    if (!contact || !contact({0,4,1,row},halo))
+                        throw std::runtime_error("Procedural contact capture failed");
+                    for (size_t j=0;j<halo.size();++j)
+                        if (halo[j]!=samples[j]) throw std::runtime_error("Contact halo differs from density");
                     for (int i=0;i<2;++i) {
                         // Include positive face of left page, then owner.
                         ref::verify("DX12",stage,row,4+i,i==0 ? 33 : 32,[&](int x,int y,int z) {
@@ -206,6 +337,8 @@ namespace {
                         std::array<uint8_t,ref::pageBytes> queried;
                         if (!sampler({0,4+i,1,row},queried.data()))
                             throw std::runtime_error("Hybrid sampler failure");
+                        if (!verifyBake || !verifyBake({0,4+i,1,row},queried.data()))
+                            throw std::runtime_error("Tentative bake changed final density");
                         ref::verify("DX12 private",stage,row,4+i,32,[&](int x,int y,int z) {
                             return queried[x+32*z+1024*y];
                         });
@@ -252,6 +385,7 @@ namespace {
             }
             std::puts("DX12 cone, inverted cone, frustum and torus union and subtraction probes passed");
         }
+        validateSculptBake(device,fixture.directory);
         if (hybridOnly) return;
         readPages(density, {{0,0,0,0,1,1}, {0,0,0,1,0,0}});
         auto expect = [&](unsigned slot, int x, int y, int z, unsigned expected) {
@@ -272,6 +406,22 @@ namespace {
         for (int h = 1; h != 8; ++h)
             expect(1, (h&1)?32:0, (h&4)?32:0, (h&2)?32:0, 190+h);
         std::puts("DX12 hybrid density: 14/14 samples passed (CSG, RAW, both LODs, all seven halo regions)");
+        {
+            VoxelDataProvider data;
+            entt::registry scene;
+            if (!core::SceneSerializer::loadFromFile(scene,fixture.scene.string()) ||
+                !Density::loadLayers(scene,fixture.directory/"hybrid.layers") ||
+                !data.open(fixture.directory/"contact") || !data.bindGrid({2,2,2,0,0,0,1}))
+                throw std::runtime_error("Contact journal");
+            auto halo=captureHaloSampler(makeSamplerQueue(),device,scene,&data);
+            std::array<uint8_t,volume> page;
+            for (unsigned lod=0;lod<2;++lod) {
+                if (!halo || !halo({lod,0,0,0},page)) throw std::runtime_error("Contact sample failed");
+                for (unsigned i=0;i<volume;++i)
+                    if (page[i]!=samples[(1-lod)*volume+i])
+                        throw std::runtime_error("Frozen contact page disagrees with DX12 density");
+            }
+        }
 
         {
             entt::registry blank;
@@ -535,6 +685,15 @@ namespace {
         core::SceneSerializer::setVoxelSettings(scene, settings);
         Density live;
         live.initialize(device, scene);
+        const auto mesh = scene.create();
+        scene.emplace<core::UUIDComponent>(mesh, core::UUIDComponent{100});
+        scene.emplace<core::MeshAssetComponent>(mesh).meshUri = "file://assets/DamagedHelmet.gltf";
+        scene.emplace<core::transform>(mesh).position = {2,3,4};
+        if (!Density::unsupportedReason(scene).empty() || !live.refresh(scene).isEmpty())
+            throw std::runtime_error("Mesh placement invalidated or rejected terrain");
+        scene.get<core::transform>(mesh).position.y += 1;
+        if (!live.refresh(scene).isEmpty()) throw std::runtime_error("Mesh transform dirtied terrain");
+        std::puts("DX12 mesh coexistence passed");
         for (auto budget : {768u, 1024u, 768u, 1024u}) {
             settings.meshCacheBudgetMB = budget;
             core::SceneSerializer::setVoxelSettings(scene, settings);

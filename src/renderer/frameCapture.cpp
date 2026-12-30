@@ -1,6 +1,8 @@
 #include "renderer/frameCapture.h"
 #include <stdexcept>
 #include <fstream>
+#include <vector>
+#include <cstring>
 #pragma warning(push)
 #pragma warning(disable: 4996)
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -68,12 +70,64 @@ namespace renderer {
         if (!out) throw std::runtime_error("Depth write failed");
     }
 
-    void FrameCapture::save(rhi::graphicsDevice& device, const std::string& path) {
+    // Opt-in review sequences trade file size for short, deterministic
+    // export stalls. One unfiltered RGBA row per stored DEFLATE block.
+    // The ordinary screenshot path and the global stb encoder settings
+    // remain unchanged. All sources use the same row pitch as stbi_write_png.
+    static bool reviewPng(const std::string& path, unsigned width,unsigned height,
+                          unsigned pitch,const unsigned char* pixels) {
+        const unsigned bytes=4*width;
+        const unsigned len=bytes+1;
+        const unsigned payload=6+height*(5+len);
+        std::vector<unsigned char> out;
+        out.reserve(size_t(payload)+64);
+        auto big=[&](unsigned v) {
+            for(int shift=24;shift>=0;shift-=8) out.push_back(static_cast<unsigned char>(v>>shift));
+        };
+        auto chunk=[&](unsigned n) { big(stbiw__crc32(out.data()+out.size()-n-4,int(n+4))); };
+        big(0x89504e47); big(0x0d0a1a0a);
+        big(13); big(0x49484452); big(width); big(height);
+        out.insert(out.end(),{8,6,0,0,0}); chunk(13);
+        big(payload); big(0x49444154);
+        out.push_back(0x78); out.push_back(1);
+        unsigned sum=1;
+        uint64_t cumulative=0;
+        for(unsigned y=0;y<height;++y) {
+            out.push_back(y+1==height?1:0);
+            for(unsigned x:{len,~len}) {
+                out.push_back(static_cast<unsigned char>(x));
+                out.push_back(static_cast<unsigned char>(x>>8));
+            }
+            out.push_back(0);
+            const auto* row=pixels+size_t(y)*pitch;
+            out.insert(out.end(),row,row+bytes);
+            cumulative+=sum;
+            for(unsigned x=0;x<bytes;++x) { sum+=row[x]; cumulative+=sum; }
+            sum%=65521;
+            cumulative%=65521;
+        }
+        big(unsigned(cumulative<<16)|sum); chunk(payload);
+        big(0); big(0x49454e44); chunk(0);
+        std::ofstream stream(path,std::ios::binary);
+        stream.write(reinterpret_cast<const char*>(out.data()),std::streamsize(out.size()));
+        stream.close();
+        return bool(stream);
+    }
+
+    void FrameCapture::save(rhi::graphicsDevice& device, const std::string& path,bool review) {
         device.flush();
         const auto* data = capture.mapForRead(bytes);
         if (!data) throw std::runtime_error("Screenshot readback failed");
         const auto& f = layout.Footprint;
-        const int written = stbi_write_png(path.c_str(), f.Width, f.Height, 4, data, f.RowPitch);
+        int written=0;
+        try {
+            written=review && f.Width<=16383 && f.Height<=16384
+                ? reviewPng(path,f.Width,f.Height,f.RowPitch,static_cast<const unsigned char*>(data)+layout.Offset)
+                : stbi_write_png(path.c_str(), f.Width, f.Height, 4, data, f.RowPitch);
+        } catch(...) {
+            capture.unmapAfterRead();
+            throw;
+        }
         capture.unmapAfterRead();
         if (!written) throw std::runtime_error("Screenshot write failed");
     }

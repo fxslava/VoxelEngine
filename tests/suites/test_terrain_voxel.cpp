@@ -5,6 +5,7 @@
 #include "editor/smoothValidation.h"
 #include "editor/sculptTargets.h"
 #include "editor/proceduralBake.h"
+#include "scene/transform.h"
 #include <chrono>
 #include <cstring>
 
@@ -250,6 +251,113 @@ TEST_F(VirtualVoxelStroke, LayerOverridesReorderAndHideWithoutJournalWrites) {
     tx.reset();
     EXPECT_EQ(atlas.generation(),1u);
     ASSERT_TRUE(edits->close());
+    std::error_code ec;
+    std::filesystem::remove(dir/"edits.vxd",ec);
+}
+
+TEST_F(VirtualVoxelStroke, DisjointBakeUsesSampleSupportInsteadOfPageGranularity) {
+    entt::registry scene;
+    scene.ctx().emplace<editor::SceneEdits>(std::make_shared<VoxelDataProvider>());
+    core::GlobalVoxelSettings w;
+    w.worldMin={0,0,0};
+    w.worldMax={64,64,64};
+    w.gridX=w.gridY=w.gridZ=2;
+    core::SceneSerializer::setVoxelSettings(scene,w);
+    const auto node=[&](uint64_t id,float x,float y,float z) {
+        auto e=scene.create();
+        scene.emplace<core::UUIDComponent>(e,core::UUIDComponent{id});
+        scene.emplace<core::VoxelNodeComponent>(e);
+        auto& transform=scene.emplace<core::transform>(e);
+        transform.position={x,y,z};
+        transform.updateHistory();
+        return e;
+    };
+    auto sphere=[&](uint64_t id,float x) {
+        auto item=node(id,x,16,16);
+        scene.emplace<core::VoxelPrimitiveComponent>(item).kind=core::VoxelPrimitiveKind::Sphere;
+        scene.emplace<core::VoxelSphereComponent>(item).radius=2;
+        auto wrapper=node(id+1,0,0,0);
+        auto& op=scene.emplace<core::ProceduralLayerComponent>(wrapper);
+        op.blendMode=core::VoxelBlendMode::Union;
+        op.content=id;
+        op.layerOrder=int(id);
+        return wrapper;
+    };
+    auto first=sphere(10,6);
+    sphere(20,25);
+    std::string reason;
+    editor::ProceduralBake plan;
+    ASSERT_TRUE(plan.capture(scene,{21},reason)) << reason;
+    EXPECT_EQ(plan.remaining.layerStack(),std::vector<uint64_t>{11});
+    auto& operation=scene.get<core::ProceduralLayerComponent>(first);
+    operation.blendMode=core::VoxelBlendMode::SmoothUnion;
+    operation.blendRadius=15;
+    editor::ProceduralBake conflicting;
+    EXPECT_FALSE(conflicting.capture(scene,{21},reason));
+    editor::ProceduralBake together;
+    ASSERT_TRUE(together.capture(scene,{21,11},reason)) << reason;
+    EXPECT_EQ(together.roots,(std::vector<uint64_t>{11,21}));
+}
+
+TEST_F(VirtualVoxelStroke, RepeatedBakePreservesDestinationAndExtractedSurface) {
+    store.close();
+    editor::ProceduralBake plan;
+    plan.edits=std::make_shared<VoxelDataProvider>();
+    ASSERT_TRUE(plan.edits->open(dir,2,1));
+    ASSERT_TRUE(plan.edits->bindGrid(grid));
+    auto& atlas=plan.edits->terrain();
+    auto tx=atlas.begin();
+    ASSERT_TRUE(tx);
+    TerrainPage prior{{2,{0,0,1,0},1,1,TerrainKind::Voxel,TerrainOp::Masked},
+                      std::vector<uint8_t>(2*count)};
+    prior.bytes[count]=255;
+    prior.bytes[0]=201;
+    ASSERT_TRUE(tx->put(prior));
+    ASSERT_TRUE(tx->commit());
+    plan.terrainGeneration=atlas.generation();
+    plan.footprint.valid=true;
+    plan.footprint.box[0]={0,1,0,0,1,0,false};
+    plan.owner=902;
+    ASSERT_EQ(plan.mainTarget(atlas.layerList()),2u);
+    auto base=[&](VoxelChunkKey key,uint8_t* out) {
+        std::fill_n(out,count,uint8_t(0));
+        TerrainPage page;
+        if(atlas.lookup(2,TerrainKind::Voxel,key,page)==VoxelRead::Ready)
+            for(int i=0;i<count;++i) if(page.bytes[count+i]) out[i]=page.bytes[i];
+        return true;
+    };
+    auto shape=[&](VoxelChunkKey key,uint8_t* out) {
+        base(key,out);
+        if(key.y==1 && !key.x && !key.z)
+            for(int z=5;z<20;++z) for(int x=5;x<20;++x) for(int y=3;y<=11;++y)
+                out[idx(x,y,z)]=255;
+        return true;
+    };
+    TerrainHit before,after;
+    auto hit=[&](const TerrainSampler& sampler,TerrainHit& h) {
+        return raycastTerrain(grid,sampler,{-20,20,-20},{0,-1,0},20,h,false);
+    };
+    ASSERT_EQ(hit(shape,before),TerrainRay::Hit);
+    plan.verify=[](auto,auto){return false;};
+    ASSERT_FALSE(plan.run(shape,base,2,progress));
+    EXPECT_EQ(atlas.generation(),plan.terrainGeneration);
+    plan.verify={};
+    ASSERT_TRUE(plan.run(shape,base,2,progress)) << progress.message;
+    EXPECT_EQ(atlas.layerList().size(),1u);
+    EXPECT_EQ(plan.order,1);
+    ASSERT_EQ(hit(base,after),TerrainRay::Hit);
+    EXPECT_FLOAT_EQ(before.point.y,after.point.y);
+    TerrainPage baked;
+    ASSERT_EQ(atlas.lookup(2,TerrainKind::Voxel,prior.desc.key,baked),VoxelRead::Ready);
+    EXPECT_EQ(baked.bytes[0],201);
+    EXPECT_EQ(baked.bytes[count],255);
+    EXPECT_EQ(baked.bytes[idx(10,8,10)],255);
+    EXPECT_FALSE(atlas.undo(2));
+    ASSERT_TRUE(atlas.undo(902));
+    ASSERT_EQ(atlas.lookup(2,TerrainKind::Voxel,prior.desc.key,baked),VoxelRead::Ready);
+    EXPECT_EQ(baked.bytes,prior.bytes);
+    ASSERT_TRUE(atlas.redo(902));
+    ASSERT_TRUE(plan.edits->close());
     std::error_code ec;
     std::filesystem::remove(dir/"edits.vxd",ec);
 }

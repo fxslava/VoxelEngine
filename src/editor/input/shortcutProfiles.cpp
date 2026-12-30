@@ -1,6 +1,7 @@
 #include "editor/input/editorShortcuts.h"
 #include "editor/input/cameraPreference.h"
 #include "editor/input/graphicsPreference.h"
+#include "material/contract.h"
 
 #include <nlohmann/json.hpp>
 #include <windows.h>
@@ -87,25 +88,51 @@ fs::path graphicsProfile() {
     return path;
 }
 
-std::optional<bool> loadVsync(const fs::path& path) {
+static std::optional<bool> loadGraphicsFlag(const fs::path& path, const char* key) {
     try {
         if (path.empty() || !fs::exists(path)) return {};
-        return readDocument(path).at("vsync").get<bool>();
+        return readDocument(path).at(key).get<bool>();
     } catch (const std::exception&) {
         return {};
     }
 }
 
-bool saveVsync(const fs::path& path, bool enabled) {
+static bool saveGraphicsFlag(const fs::path& path, const char* key, bool enabled) {
     if (path.empty()) return false;
     try {
         auto doc = fs::exists(path) ? readDocument(path) : Json::object();
-        doc["vsync"] = enabled;
+        if (!doc.is_object()) return false;
+        doc[key] = enabled;
         writeDocument(path, doc.dump(2) + "\n");
         return true;
     } catch (const std::exception&) {
         return false;
     }
+}
+
+std::optional<bool> loadVsync(const fs::path& path) {
+    return loadGraphicsFlag(path, "vsync");
+}
+
+bool saveVsync(const fs::path& path, bool enabled) {
+    return saveGraphicsFlag(path, "vsync", enabled);
+}
+
+void LightingPreference::initialize(wave6::Settings& settings, const fs::path& path,
+                                    bool interactive, std::optional<bool> startup) {
+    profile = path;
+    persistent = interactive;
+    startupOverride = startup.has_value();
+    failed = false;
+    settings.editorEvaluation = startup;
+    if (persistent && !startupOverride)
+        settings.editorEvaluation = loadGraphicsFlag(profile, "simplifiedLighting");
+}
+
+void LightingPreference::select(wave6::Settings& settings, bool simplified) {
+    settings.editorEvaluation = simplified;
+    startupOverride = false;
+    failed = persistent && !saveGraphicsFlag(profile, "simplifiedLighting", simplified);
 }
 
 fs::path cameraLightProfile() {
@@ -199,7 +226,26 @@ bool EditorShortcuts::loadProfile(const fs::path& path) {
             throw std::runtime_error("Unsupported keymap version.");
         if (!doc.contains("bindings") || !doc.at("bindings").is_object())
             throw std::runtime_error("Expected a bindings object.");
-        const auto& bindings = doc.at("bindings");
+        auto bindings = doc.at("bindings");
+        // Version 1 saved even untouched defaults. Migrate only those exact
+        // rows so unbound and customized commands survive the scope change.
+        if (!bindings.contains("Paint.Activate") && bindings.contains("Spline.Edit")
+            && bindings.at("Spline.Edit")==Json::array({"P"}))
+            bindings.erase("Spline.Edit");
+        if (!bindings.contains("Mode.Selection")) {
+            auto migrate=[&](const char* id,ImGuiKey key) {
+                if(bindings.contains(id) && bindings.at(id)==Json::array({label(key)}))
+                    bindings.erase(id);
+            };
+            migrate("Editor.ClearSelection",ImGuiKey_Escape);
+            migrate("Spline.Surface",ImGuiKey_S);
+            migrate("Picker.Forward",ImGuiKey_W);
+            migrate("Picker.Back",ImGuiKey_S);
+            migrate("Picker.Left",ImGuiKey_A);
+            migrate("Picker.Right",ImGuiKey_D);
+            migrate("Picker.Up",ImGuiKey_E);
+            migrate("Picker.Down",ImGuiKey_Q);
+        }
         std::vector<std::vector<ImGuiKeyChord>> next(commands.size());
         size_t known = 0, skipped = 0;
 

@@ -1,3 +1,4 @@
+#include "core/vgTrace.h"
 #include "editor/headlessRoute.h"
 #include "editor/qualificationFlight.h"
 #include "editor/editorApp.h"
@@ -14,6 +15,8 @@
 #ifdef VOXEL_DX12_ONLY
 #include "dxcompute/terrainSampler.h"
 #include "editor/input/sectionReplay.h"
+#include "editor/input/resizeReplay.h"
+#include "editor/input/parameterReplay.h"
 #include "rhi/dxHelper.h"
 #endif
 
@@ -31,6 +34,7 @@
 
 #include <imgui.h>
 #include <windows.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <chrono>
@@ -146,7 +150,13 @@ namespace editor {
 
         bootTask.join();
         editorUI.hierarchy().modelQuery.shutdown();
+#ifdef VOXEL_DX12_ONLY
+        placer.shutdown();
+#endif
         contact.shutdown();
+#ifdef VOXEL_DX12_ONLY
+        editorUI.geometryPanel.shutdown();
+#endif
         terrainScript.shutdown();
         terrainPanel.shutdown();
         brushDispatch={};
@@ -204,11 +214,13 @@ namespace editor {
 
         settings.width        = mainWindow.getWidth();
         settings.height       = mainWindow.getHeight();
-        if(wave6::readout::label()) {
-            RECT client{};
-            GetClientRect(mainWindow.getHandle(),&client);
-            settings.width=client.right;
-            settings.height=client.bottom;
+        // The first ShowWindow can maximize before WM_SIZE has a renderer.
+        // Match DXGI to the actual client, including restored Windows placement.
+        RECT initialClient{};
+        if (GetClientRect(mainWindow.getHandle(), &initialClient) &&
+            initialClient.right > 0 && initialClient.bottom > 0) {
+            settings.width = initialClient.right;
+            settings.height = initialClient.bottom;
         }
 
         settings.renderWidth  = 1280;
@@ -238,7 +250,14 @@ namespace editor {
         if (runOptions.exerciseSculpt || runOptions.exerciseShortcuts || runOptions.exerciseCamera || runOptions.exerciseSplines) ImGui::GetIO().IniFilename=nullptr;
 
 #ifdef VOXEL_DX12_ONLY
-        if (sectionReplay().enabled()) ImGui::GetIO().IniFilename=nullptr;
+        if (sectionReplay().enabled() || std::getenv("ISOLITH_GEO_RESIZE_TEST")) {
+            // The save and cold-open processes share only a private replay layout.
+            static const auto layout=[]() -> std::string {
+                const auto* file=std::getenv("ISOLITH_REPLAY_LAYOUT");
+                return file?file:"";
+            }();
+            ImGui::GetIO().IniFilename=layout.empty()?nullptr:layout.c_str();
+        }
 #endif
         mainWindow.setRenderer(&renderer);
 
@@ -268,7 +287,8 @@ namespace editor {
         editorUI.initialize(&context, &scene, &undoHistory,
                             renderer.getAssets(), renderer.getMaterials(), renderer.getThumbnails(),
                             &camera, contentRoot, !runOptions.exerciseShortcuts && !runOptions.exerciseCamera &&
-                                                  !runOptions.exerciseSculpt && !runOptions.exerciseSplines);
+                                                  !runOptions.exerciseSculpt && !runOptions.exerciseSplines,
+                            !scripted && runOptions.terrainScript.empty());
 
 #ifndef VOXEL_DX12_ONLY
         wireTraceControls();
@@ -303,6 +323,14 @@ namespace editor {
                                                  runOptions.voxelizeLayer,
                                                  runOptions.voxelizeAfterFrame });
 #ifdef ENGINE_EDITOR
+#ifdef VOXEL_DX12_ONLY
+        DragAcceptFiles(mainWindow.getHandle(), TRUE);
+        mainWindow.onFileDrop = [this](const std::wstring& path) { editorUI.geometryPanel.drop(path); };
+        editorUI.geometryPanel.capture = [this] {
+            if (!voxelWorld.snapshotReady()) throw std::runtime_error("Finish the pending terrain edit first.");
+            return terrainSampler(true);
+        };
+#endif
         editorUI.hierarchy().modelQuery.capture = [this] { return terrainSampler(true); };
 #endif
         contact.configure(runOptions.headless);
@@ -312,6 +340,7 @@ namespace editor {
         };
         voxelizeService.setSamplerFactory([this](bool live) { return terrainSampler(live); }, &terrainPanel);
 
+        editorUI.viewportControls().bindBrushes(terrainPanel.controller());
         editorUI.bindWorkspace(&terrainPanel,&camera);
 #ifdef VOXEL_DX12_ONLY
         if(!runOptions.exerciseSculpt && !runOptions.exerciseShortcuts && runOptions.strokeReplay.empty())
@@ -723,7 +752,7 @@ namespace editor {
         if (keys.consume(EditorAction::Fullscreen)) mainWindow.toggleFullscreen();
         if (keys.consume(EditorAction::ToggleTerrainContact)) contact.toggle(!runOptions.exerciseCamera);
         if (keys.consume(EditorAction::ToggleCameraLight)) toggleCameraLight(!runOptions.exerciseCamera);
-        const bool sculpt = editorUI.viewportControls().isSculptMode();
+        const bool sculpt = editorUI.viewportControls().brushHistory();
         if (keys.consume(EditorAction::Undo)) {
             if (sculpt) terrainPanel.requestHistory(false);
             else undoHistory.undo();
@@ -774,6 +803,22 @@ namespace editor {
     }
 
     bool EditorApp::applyHeadlessCamera(uint64_t frameIndex) {
+#ifdef VOXEL_DX12_ONLY
+        if (runOptions.headless && ParameterReplay::holdCamera(frameIndex)) return true;
+        if (runOptions.headless || std::getenv("ISOLITH_PRESENT_FLIGHT")) {
+            static const auto qualificationFov=std::getenv("ISOLITH_REVIEW_FOV");
+            if(qualificationFov) {
+                float degrees=float(std::atof(qualificationFov));
+                if(degrees>=10 && degrees<=125)
+                    camera.setLens(degrees*.01745329252f,camera.getNearPlane(),camera.getFarPlane());
+            }
+        }
+        if (!runOptions.headless && std::getenv("ISOLITH_PRESENT_FLIGHT")) {
+            static route::QualificationFlight flight(std::getenv("ISOLITH_GEO_FLIGHT"));
+            runOptions.exitAfterFrame=391;
+            return flight.apply(camera,frameIndex,runOptions.exitAfterFrame);
+        }
+#endif
         if (!runOptions.headless) return false;
 
         if (runOptions.exerciseSplineGizmos && frameIndex>=SplineGesture::setup) {
@@ -792,7 +837,8 @@ namespace editor {
             camera.setPose(DirectX::XMFLOAT3{ runOptions.headlessEye[0]+dx,
                                               runOptions.headlessEye[1],
                                               runOptions.headlessEye[2] },
-                           yaw, runOptions.headlessPitch, runOptions.headlessPivot);
+                           terrainScript.yaw.value_or(yaw), terrainScript.pitch.value_or(runOptions.headlessPitch),
+                           runOptions.headlessPivot);
             return true;
         }
 
@@ -1838,6 +1884,9 @@ namespace editor {
 
     void EditorApp::run() {
         uint64_t frameCount = 0;
+#ifdef VOXEL_DX12_ONLY
+        ParameterReplay parameters;
+#endif
         SplineReplay splineReplay;
         SplineGizmoReplay gizmoReplay;
 
@@ -1853,6 +1902,12 @@ namespace editor {
         bool sawVoxelizeStart = false;
         bool saving = false;
 
+#ifdef VOXEL_DX12_ONLY
+        ResizeReplay resizeReplay;
+        const bool exerciseResize=core::graphicsOption("ISOLITH_GEO_RESIZE_TEST",0,0,1)!=0;
+#else
+        constexpr bool exerciseResize=false;
+#endif
         while (mainWindow.processMessages()) {
             const auto clockUs=[] {
                 return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1869,6 +1924,21 @@ namespace editor {
                 context.executeCommands();
             }
 
+#ifdef VOXEL_DX12_ONLY
+            if (exerciseResize) resizeReplay.window(mainWindow.getHandle(),frameCount);
+            if (!bootBusy() && std::getenv("ISOLITH_PRESENT_FLIGHT")) {
+                HWND hwnd=mainWindow.getHandle();
+                if (frameCount==15 || frameCount==132 || frameCount==244 || frameCount==320)
+                    PostMessage(hwnd,WM_SYSCOMMAND,SC_MAXIMIZE,0);
+                if (frameCount==91 || frameCount==206 || frameCount==288)
+                    PostMessage(hwnd,WM_SYSCOMMAND,SC_RESTORE,0);
+                if (frameCount==103 || frameCount==219) {
+                    RECT r{0,0,902,frameCount==103?900:523};
+                    AdjustWindowRectEx(&r,GetWindowLong(hwnd,GWL_STYLE),FALSE,GetWindowLong(hwnd,GWL_EXSTYLE));
+                    SetWindowPos(hwnd,nullptr,0,0,r.right-r.left,r.bottom-r.top,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+                }
+            }
+#endif
             if (mainWindow.getIsMinimized() || mainWindow.getIsResizing()) {
                 core::Profiler::get().endFrame();
                 Sleep(10);
@@ -2004,6 +2074,11 @@ namespace editor {
                 }
 #ifdef VOXEL_DX12_ONLY
                 if (sectionReplay().enabled()) sectionReplay().input(frameCount,renderer,editorUI.viewportControls());
+                if (exerciseResize) resizeReplay.input(renderer,editorUI.viewportControls(),frameCount);
+                if(ParameterReplay::mode()) {
+                    inputUs=clockUs();
+                    parameters.input(frameCount,scene,undoHistory,camera,editorUI.viewportControls(),renderer);
+                }
 #endif
                 PROFILE_CPU_LANE(core::ProfileLane::Render, "Renderer::beginFrame");
                 renderer.beginFrame();
@@ -2046,16 +2121,24 @@ namespace editor {
                     try {
                         auto& eye=runOptions.headlessEye;
                         const DirectX::XMFLOAT3 prior{eye[0],eye[1],eye[2]};
+#ifdef VOXEL_DX12_ONLY
+                        terrainScript.geometryDevice = nativeDevice();
+#endif
                         if (terrainScript.tick(runOptions.terrainScript,frameCount,runOptions.headlessEye,scene,[this](bool live) { return terrainSampler(live); },brushDispatch,
                             [this](const std::vector<uint64_t>& ids) {
                                 voxelizeService.setBakeRoots(ids);
                                 editorUI.confirmVoxelizeWithoutPrompting(ids.front());
                             }, undoHistory, editorUI.hierarchy()))
                             runOptions.terrainScript.clear();
+#ifdef VOXEL_DX12_ONLY
+                        if (std::exchange(terrainScript.previewGeometry,false))
+                            editorUI.geometryPanel.inspectAssets();
+#endif
                         // Replay a requested pose through the same controller as viewport
                         // navigation. Headless runs apply their poses in applyHeadlessCamera.
                         if (!runOptions.headless && (eye[0]!=prior.x || eye[1]!=prior.y || eye[2]!=prior.z))
-                            camera.setPose({eye[0],eye[1],eye[2]},camera.getYaw(),camera.getPitch(),camera.getFocusDistance());
+                            camera.setPose({eye[0],eye[1],eye[2]},terrainScript.yaw.value_or(camera.getYaw()),
+                                           terrainScript.pitch.value_or(camera.getPitch()),camera.getFocusDistance());
                     } catch (const std::exception& e) {
                         LOG_ERROR("[TerrainScript] {}", e.what());
                         bootStage=BootStage::Failed;
@@ -2063,7 +2146,34 @@ namespace editor {
                     }
                 }
 
+#ifdef VOXEL_DX12_ONLY
+                auto& library=geometryLibrary(scene);
+                editorUI.contentBrowser().syncGeometry(library);
+                const bool geometryReplay=sectionReplay().enabled() && std::getenv("ISOLITH_PLACER_INPUT") &&
+                    std::getenv("ISOLITH_GEO_DIRECT");
+                if(geometryReplay && frameCount==28) {
+                    const bool wantSolid=!std::getenv("ISOLITH_GEO_STATIC");
+                    auto entry=std::find_if(library.assets.begin(),library.assets.end(),
+                        [wantSolid](const auto& item){return item.second->solid==wantSolid;});
+                    if(entry==library.assets.end() || !editorUI.contentBrowser().selectGeometry(entry->first,true))
+                        throw std::runtime_error("Imported mesh absent in Asset Manager");
+                }
+                if(geometryReplay && (frameCount==32 || frameCount==66)) placer.replayTransform(frameCount==66);
+                if(frameCount==28 && sectionReplay().enabled() && std::getenv("ISOLITH_PLACER_INPUT") &&
+                   std::getenv("ISOLITH_GEO_PLACER_MESH"))
+                    editorUI.hierarchy().droppedAsset="file://assets/DamagedHelmet.gltf";
+                placer.tick(scene,undoHistory,camera,editorUI.viewportControls(),editorUI.contentBrowser(),
+                    editorUI.hierarchy().droppedAsset,
+                    *renderer.getAssets(),editorUI.shortcuts(),editorUI.hierarchy().modelQuery.capture,
+                    terrainPanel.busy() || (!geometryReplay && !runOptions.terrainScript.empty()) || editorUI.mode()!=EditorMode::Edit);
+#endif
                 processEditorActions();
+#ifdef VOXEL_DX12_ONLY
+                parameters.check(frameCount,scene,undoHistory,editorUI.viewportControls());
+                if(sectionReplay().enabled() && std::getenv("ISOLITH_PLACER_INPUT") &&
+                   (frameCount==132 || frameCount==139 || frameCount==146))
+                    LOG_INFO("[Placer] frame={} history={} selection={}",frameCount,undoHistory.depth(),scene.hasSelection());
+#endif
                 if (runOptions.exerciseCamera && frameCount == 40) {
                     LOG_INFO("[CameraReplay] L mode={} F6 requested={}", gCameraLight.mode, contact.active());
                     if (!gCameraLight.mode || !contact.active())
@@ -2119,7 +2229,7 @@ namespace editor {
 #ifdef ENGINE_EDITOR
             // Consume this frame's published region before camera planning.
             // Hover, release and durable commit have no frame dependency.
-            terrainPanel.awaitFramePreview();
+            { vgtrace::Scope preview("Await brush preview"); terrainPanel.awaitFramePreview(); }
 #endif
             {
                 auto& s = wave6::settings;
@@ -2233,7 +2343,9 @@ namespace editor {
             uint32_t viewportHeight = 0;
             bool viewportResized = editorUI.consumeViewportResize(viewportWidth, viewportHeight);
 
-            if (runOptions.headless) {
+            // --exit-after-frame selects a fixed headless resolution. The resize
+            // replay still needs the actual dock dimensions between target sweeps.
+            if (runOptions.headless && !exerciseResize) {
                 viewportWidth  = runOptions.headlessWidth;
                 viewportHeight = runOptions.headlessHeight;
                 static const bool stress=std::getenv("ISOLITH_CINE_RESIZE_TEST")!=nullptr;
@@ -2246,7 +2358,19 @@ namespace editor {
                     LOG_INFO("[CineResize] {} x {}",viewportWidth,viewportHeight);
                 viewportResized = true;
             }
-            if (viewportResized) {
+#ifdef VOXEL_DX12_ONLY
+            if (exerciseResize) {
+                if (resizeReplay.request(renderer,frameCount,viewportWidth,viewportHeight))
+                    viewportResized=true;
+                else if (frameCount==90) {
+                    const auto& viewport=editorUI.viewportControls().state();
+                    viewportWidth=viewport.width;
+                    viewportHeight=viewport.height;
+                    viewportResized=true;
+                }
+            }
+#endif
+            if (viewportResized && viewportWidth && viewportHeight) {
                 // Keep UI layout, normalized picking and the camera tied to the display.
                 viewportWidth = core::sceneDimension(viewportWidth);
                 viewportHeight = core::sceneDimension(viewportHeight);
@@ -2295,9 +2419,27 @@ namespace editor {
             }
 #endif
             const uint64_t frame = frameCount + 1;
+            if (const char* path = std::getenv("ISOLITH_AUDIT_SHOTS")) {
+                const std::filesystem::path folder(path);
+                if (frame%4==0 && std::filesystem::exists(folder/"request")) {
+                    std::ifstream request(folder/"request");
+                    unsigned index=0;
+                    if(request>>index) {
+                        request.close();
+                        std::filesystem::remove(folder/"request");
+                        renderer.captureNextFrame((folder/("window-"+std::to_string(index)+".png")).string());
+                        LOG_INFO("[Window capture] {} frame {} extent {}x{}",index,frame,renderer.getSceneWidth(),renderer.getSceneHeight());
+                    }
+                }
+            }
             if (!runOptions.captureDir.empty() &&
-                (terrainScript.consumeCapture() ||
+                ((std::getenv("ISOLITH_AUDIT_SEQUENCE") && frame%15==0) ||
+                 terrainScript.consumeCapture() ||
+                 (std::getenv("ISOLITH_GEO_EDIT_CAPTURES") && (frame==140 || frame==146 || frame==247 || frame==253 || frame==327 || frame==333)) ||
 #ifdef VOXEL_DX12_ONLY
+                 ParameterReplay::capture(frame) || sectionReplay().vegetationShot(frame) ||
+                 (sectionReplay().enabled() && std::getenv("ISOLITH_MATERIAL_DEMO") &&
+                  (frame==111 || frame==170 || frame==183 || frame==201 || frame==232 || frame==278 || frame==330 || frame==355 || frame==405)) ||
                  (sectionReplay().enabled() && (frame == 24 || frame == 60 || frame == 67 || frame == 94 || frame == 109 || frame == 116)) ||
 #endif
                  (!runOptions.strokeReplay.empty() && (frame==runOptions.sculptStart-16 || frame==runOptions.sculptStart || frame==runOptions.sculptStart+32 ||
@@ -2317,6 +2459,9 @@ namespace editor {
             }
 
 #ifdef VOXEL_DX12_ONLY
+            sectionReplay().finishVegetationFrame();
+            if(ParameterReplay::exercising(frameCount) && editorUI.viewportControls().parameters.dragging())
+                LOG_INFO("[ParameterReplay] frame={} input_to_render_return_us={}",frameCount,clockUs()-inputUs);
             // Test only this application's D3D device. No adapter reset or TDR.
             if (runOptions.exerciseDeviceRemoval && frameCount==64) {
                 Microsoft::WRL::ComPtr<ID3D12Device5> testDevice;
@@ -2335,9 +2480,11 @@ namespace editor {
                 LOG_INFO("[Editor] First editor frame presented.");
             }
 
-            if (viewportResized) {
-                renderer.resizeSceneTarget(viewportWidth, viewportHeight);
-            }
+            // This frame still holds the old SRV in ImGui draw data. Replace
+            // the target only after submission and keep zero-sized tabs idle.
+            if (viewportResized && viewportWidth && viewportHeight &&
+                !renderer.resizeSceneTarget(viewportWidth, viewportHeight))
+                throw std::runtime_error("Editor viewport resize failed");
 
             {
                 PROFILE_CPU("Input::update");

@@ -13,6 +13,7 @@ inline float primitiveDistance(const CsgNode& node, const ResolvedTransform& fra
     using Kind=core::VoxelPrimitiveKind;
     float d=0;
     switch(node.kind) {
+    case Kind::Mesh: d=node.meshDistance(p); break;
     case Kind::Spline: d=node.splineDistance(p); break;
     case Kind::Sphere: d=std::hypot(radial,p.y)-r; break;
     case Kind::Rock:

@@ -1,8 +1,8 @@
 """Check a full editor workspace replay recorded by w9_run.run(section_input='workspace').
 
 Use ISOLITH_MOUNTAIN_FIELDS=surface on Mountain and a minimum of 125 frames.
-For a document without fields, pass --empty-scene. The UI can arm Paint but
-the trace must then stay unedited with field ID zero.
+For a document without fields, pass --empty-scene. The trace must stay
+unedited with field ID zero. Dual activation tracks primary and target separately.
 """
 import argparse
 import csv
@@ -20,6 +20,10 @@ def check(path: Path, empty_scene=False):
 
     with path.open(newline="", encoding="utf-8-sig") as src:
         reader = csv.DictReader(src)
+        dual = "paint_enabled" in (reader.fieldnames or [])
+        if dual:
+            flags += ["sculpt_enabled", "paint_enabled"]
+            ids += ["paint_target"]
         require(set(flags + ids).issubset(reader.fieldnames or []), "wrong input trace schema")
         rows = {}
         last = -1
@@ -41,7 +45,8 @@ def check(path: Path, empty_scene=False):
     ref = rows[24]
     dock = ref["sdock"]
     require(dock != 0 and dock == ref["pdock"], "brushes must begin in one dock group")
-    require((ref["field"] == 0) == empty_scene, "unexpected initial field selection")
+    if not dual:
+        require((ref["field"] == 0) == empty_scene, "unexpected initial field selection")
     require(not empty_scene or ref["revision"] == 0, "missing field has a revision")
     expect(24, sculpt=0, paint=0, section=0, sculptPanel=1, paintPanel=1)
 
@@ -53,15 +58,28 @@ def check(path: Path, empty_scene=False):
 
     for f in range(24, last + 1):
         active = next((name for release, name in reversed(switches) if f >= release), "")
-        expect(f, sculpt=int(active == "sculpt"), paint=int(active == "paint"),
-               section=int(f >= 97), stroke=0, field=ref["field"], revision=ref["revision"],
+        if dual:
+            target = rows[52]["paint_target"]
+            require((target == 0) == empty_scene, "first editable paint target")
+            writer = "sculpt" if empty_scene and active else active
+            expect(f, sculpt=int(writer == "sculpt"), paint=int(writer == "paint"),
+                   sculpt_enabled=int(f >= 30), paint_enabled=int(f >= 52 and not empty_scene))
+            if f >= 52:
+                expect(f, paint_target=target)
+            # Repeated tool switches leave the primary selection untouched.
+            if 52 <= f < 77 and not empty_scene:
+                expect(f, field=target, revision=rows[52]["revision"])
+        else:
+            expect(f, sculpt=int(active == "sculpt"), paint=int(active == "paint"),
+                   field=ref["field"], revision=ref["revision"])
+        expect(f, section=int(f >= 97), stroke=0,
                paintPanel=int(not 48 <= f < 52), sculptPanel=int(not 73 <= f < 77))
         if rows[f]["sculptPanel"]:
             expect(f, sdock=dock)
         if rows[f]["paintPanel"]:
             expect(f, pdock=dock)
-        if f >= 52:
-            expect(f, details=2)  # DetailsKind::Field, independent of armed sculpt tool
+        if f >= 52 and not dual:
+            expect(f, details=2)
 
     # Leave room for ImGui to submit reopened windows and activate their
     # tabs. Inspection occupies the same dock group after Cross Section.

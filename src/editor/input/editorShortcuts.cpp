@@ -38,7 +38,16 @@ EditorShortcuts::EditorShortcuts() {
     add(A::DeleteSelection, "Editor.Delete", "Delete selection", "Edit", S::Global, {ImGuiKey_Delete}, I::Press, selection);
     add(A::Rename, "Editor.Rename", "Rename selection", "Edit", S::Outliner, {ImGuiKey_F2}, I::Press, selection);
     add(A::FocusSelection, "Editor.FocusSelection", "Frame selection", "Viewport", S::Scene, {ImGuiKey_F}, I::Press, selection);
-    add(A::ClearSelection, "Editor.ClearSelection", "Clear selection", "Edit", S::Scene, {ImGuiKey_Escape}, I::Press, selection);
+    add(A::ClearSelection, "Editor.ClearSelection", "Clear selection", "Edit", S::Scene, {ctrl | shift | ImGuiKey_A}, I::Press, selection);
+    add(A::SelectMode, "Mode.Selection", "Selection", "Modes", S::Global, {ImGuiKey_S,ImGuiKey_Escape});
+#ifdef VOXEL_DX12_ONLY
+    add(A::Placer, "Mode.Placer", "Placer", "Modes", S::Global, {shift | ImGuiKey_P});
+    add(A::Place, "Placer.Place", "Place asset", "Placer", S::Tool, {ImGuiKey_MouseLeft}, I::Temporary, nullptr, "Placer");
+    add(A::PlacerLarger, "Placer.Larger", "Increase radius", "Placer", S::Tool, {ImGuiKey_RightBracket}, I::Repeat, nullptr, "Placer");
+    add(A::PlacerSmaller, "Placer.Smaller", "Decrease radius", "Placer", S::Tool, {ImGuiKey_LeftBracket}, I::Repeat, nullptr, "Placer");
+    add(A::PlacerWheel, "Placer.Wheel", "Step radius", "Placer", S::Tool, {ctrl | ImGuiKey_MouseWheelY}, I::Press, nullptr, "Placer");
+#endif
+    add(A::TemporarySelection, "Mode.HoldSelection", "Hold for selection", "Modes", S::Global, {}, I::Temporary);
     add(A::TogglePlay, "Editor.TogglePlay", "Play or stop", "Simulation", S::Global, {ctrl | ImGuiKey_P}, I::Toggle,
         [](const C& c) { return c.canPlay && !c.busy; });
     add(A::Settings, "Editor.Settings", "Keyboard shortcuts", "Edit", S::Global, {ctrl | ImGuiKey_Comma});
@@ -48,14 +57,14 @@ EditorShortcuts::EditorShortcuts() {
         S::Viewport, {ImGuiKey_L}, I::Toggle);
     add(A::Fullscreen, "Editor.Fullscreen", "Toggle fullscreen", "Viewport", S::Global,
         {ImGuiKey_F11, ImGuiMod_Alt | ImGuiKey_Enter}, I::Toggle);
-    auto gizmo = +[](const C& c) { return !c.sculpt && !c.picking && !c.busy; };
-    add(A::GizmoTranslate, "Transform.Translate", "Move", "Transform", S::Viewport, {ImGuiKey_W}, I::Press, gizmo);
-    add(A::GizmoRotate, "Transform.Rotate", "Rotate", "Transform", S::Viewport, {ImGuiKey_E}, I::Press, gizmo);
-    add(A::GizmoScale, "Transform.Scale", "Scale", "Transform", S::Viewport, {ImGuiKey_R}, I::Press, gizmo);
+    auto gizmo = +[](const C& c) { return !c.picking && !c.busy; };
+    add(A::GizmoTranslate, "Transform.Translate", "Move", "Modes", S::Global, {ImGuiKey_W});
+    add(A::GizmoRotate, "Transform.Rotate", "Rotate", "Modes", S::Global, {ImGuiKey_E});
+    add(A::GizmoScale, "Transform.Scale", "Scale", "Modes", S::Global, {ImGuiKey_R});
     add(A::ToggleGizmoSpace, "Transform.ToggleSpace", "Local or world axes", "Transform", S::Viewport, {ImGuiKey_X}, I::Toggle, gizmo);
     add(A::ToggleSnap, "Transform.ToggleSnap", "Toggle snap", "Transform", S::Viewport, {ImGuiKey_V}, I::Toggle, gizmo);
 
-    auto modeling = +[](const C& c) { return c.hovered && !c.sculpt && !c.picking && !c.busy; };
+    auto modeling = +[](const C& c) { return c.hovered && c.tool!="Placer" && !c.sculpt && !c.picking && !c.busy; };
     add(A::SelectObject, "Model.Select", "Select visible surface", "Modeling", S::Viewport,
         {ImGuiKey_MouseLeft}, I::Press, modeling);
     add(A::ToggleObject, "Model.Toggle", "Add or remove from selection", "Modeling", S::Viewport,
@@ -64,7 +73,7 @@ EditorShortcuts::EditorShortcuts() {
         {shift | ImGuiKey_MouseLeft}, I::Press, modeling);
 
     add(A::SplineEdit, "Spline.Edit", "Draw or edit spline", "Splines", S::Viewport,
-        {ImGuiKey_P}, I::Toggle, gizmo);
+        {ImGuiKey_K}, I::Toggle, gizmo);
     auto spline = [&](A action, const char* id, const char* title, std::vector<Key> bindings) {
         add(action, std::string("Spline.") + id, title, "Splines", S::Tool, bindings, I::Press,
             [](const C& c) { return !c.busy && !c.sculpt && !c.picking; }, "Spline");
@@ -75,25 +84,27 @@ EditorShortcuts::EditorShortcuts() {
     spline(A::SplineDelete, "Delete", "Delete selected points", {ImGuiKey_Delete});
     spline(A::SplineClose, "Close", "Close or open path", {ImGuiKey_C});
     spline(A::SplineReverse, "Reverse", "Reverse direction", {shift | ImGuiKey_R});
-    spline(A::SplineSurface, "Surface", "Snap placement to surface", {ImGuiKey_S});
+    spline(A::SplineSurface, "Surface", "Snap placement to surface", {shift | ImGuiKey_S});
     spline(A::SplineFinish, "Finish", "Finish editing points", {ImGuiKey_Enter, ImGuiKey_Escape});
 
     auto cursor = [&](A a, const char* direction, Key key) {
         add(a, std::string("Picker.") + direction, std::string("Move cursor ") + direction,
             "Picker", S::Tool, {key}, I::Repeat, nullptr, "Picker");
     };
-    cursor(A::CursorLeft, "Left", ImGuiKey_A);
-    cursor(A::CursorRight, "Right", ImGuiKey_D);
-    cursor(A::CursorUp, "Up", ImGuiKey_E);
-    cursor(A::CursorDown, "Down", ImGuiKey_Q);
-    cursor(A::CursorForward, "Forward", ImGuiKey_W);
-    cursor(A::CursorBack, "Back", ImGuiKey_S);
+    cursor(A::CursorLeft, "Left", ImGuiKey_LeftArrow);
+    cursor(A::CursorRight, "Right", ImGuiKey_RightArrow);
+    cursor(A::CursorUp, "Up", ImGuiKey_PageUp);
+    cursor(A::CursorDown, "Down", ImGuiKey_PageDown);
+    cursor(A::CursorForward, "Forward", ImGuiKey_UpArrow);
+    cursor(A::CursorBack, "Back", ImGuiKey_DownArrow);
 
     add(A::Pick, "Picker.Sample", "Pick surface", "Picker", S::Tool, {ImGuiKey_MouseLeft}, I::Press,
         [](const C& c) { return c.hovered && !c.busy; }, "Picker");
 
-    add(A::Activate, "Sculpt.Activate", "Activate sculpt", "Sculpt", S::Viewport, {ImGuiKey_B}, I::Press,
+    add(A::Activate, "Sculpt.Activate", "Toggle sculpt", "Modes", S::Global, {ImGuiKey_B}, I::Press,
         [](const C& c) { return c.sculptAvailable && !c.busy; });
+    add(A::ActivatePaint, "Paint.Activate", "Toggle paint", "Modes", S::Global, {ImGuiKey_P}, I::Toggle,
+        [](const C& c) { return c.paintAvailable && !c.busy; });
     for (int i = 0; i < 8; ++i) {
         const auto n = std::to_string(i + 1);
         add(A(int(A::SelectBrush1) + i), "Sculpt.SelectBrush." + n, "Select brush " + n,
@@ -235,7 +246,7 @@ void EditorShortcuts::dispatch(const InputFrame& frame, const C& c) {
     if (strokeDown()) {
         // The image retains its drag while the pointer is outside or the
         // camera moves. The panel suspends sampling until it can aim again.
-        blockCamera = lost || !c.navigating;
+        blockCamera = true;
         if (lost) emit(A::Cancel, 1);
         else if (!frame.held(strokeKey)) strokeKey = ImGuiKey_None;
         else {
@@ -315,11 +326,11 @@ void EditorShortcuts::dispatch(const InputFrame& frame, const C& c) {
             cmd = resolve(chord, focused);
             if (cmd && !isStroke(cmd->action)) continue;
         }
-        if (!cmd && !c.viewport && c.tool == "Spline" && c.hovered && key == ImGuiKey_MouseLeft) {
+        if (!cmd && !c.viewport && (c.tool == "Spline" || c.tool == "Placer") && c.hovered && key == ImGuiKey_MouseLeft) {
             auto focused = c;
             focused.viewport = true;
             cmd = resolve(chord, focused);
-            if (cmd && cmd->tool != "Spline") continue;
+            if (cmd && cmd->tool != c.tool) continue;
         }
         if (!cmd) continue;
         const bool wheel = key == ImGuiKey_MouseWheelY;
@@ -344,6 +355,7 @@ void EditorShortcuts::dispatch(const InputFrame& frame, const C& c) {
             heldActions[size_t(cmd->action)] = true;
         }
         cmd->execute(wheel ? frame.wheel : 1.f);
+        if(cmd->category=="Modes") break;
     }
 }
 

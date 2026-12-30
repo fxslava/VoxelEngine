@@ -32,6 +32,15 @@ class GrassPools {
             for(uint32_t s=0;s<capacity;++s) {
                 auto& owner=owners[s];
                 if(!owner.identity) continue;
+                // Keep the allocation, never the vertices or visibility votes.
+                // Same-key replacements regenerate all mapped LODs this tick.
+                if(owner.chunk<chunks.size()) {
+                    const auto& c=chunks[owner.chunk];
+                    if(c.pad0==owner.identity) {
+                        if(!c.identity) continue; // pending, still evictable under pressure
+                        if(c.dirty&1) owner.identity=c.identity;
+                    }
+                }
                 // The toroidal instance cache can reuse a physical index
                 // while old GPU feedback for a different coordinate is in flight.
                 if(owner.chunk>=chunks.size() || chunks[owner.chunk].identity!=owner.identity) {
@@ -50,7 +59,8 @@ class GrassPools {
             if(feedback) {
                 for(uint32_t i=0;i<chunks.size();++i) {
                     const auto& c=chunks[i];
-                    const uint32_t count=feedback[4*i+1+lod];
+                    // LOD 0 also carries the volume empty-cube flag in bit 31.
+                    const uint32_t count=feedback[4*i+1+lod]&0x7fffffffu;
                     if(!c.identity || feedback[4*i]!=c.identity || !count) continue;
                     // Retain a warm mapping across small fluctuations in coverage.
                     const uint32_t score=std::min(count,256u)+(c.slot[lod]!=missing ? 2u : 0u);

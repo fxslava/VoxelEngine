@@ -4,10 +4,142 @@
 #include "rhi/device/graphicsDevice.h"
 #include "rhi/dxHelper.h"
 #include <stdexcept>
+#include <cstdio>
 #include <cstdlib>
 #include <string_view>
 
 namespace rhi {
+    namespace presentationProbe {
+        void watch(d3d12CommandQueue* queue) noexcept;
+        void snapshot(uint64_t& issued, uint64_t& completed) noexcept;
+
+        static long long counter() noexcept {
+            LARGE_INTEGER value{};
+            QueryPerformanceCounter(&value);
+            return value.QuadPart;
+        }
+
+        // DXGI queries and file output stay on the window thread. Nested
+        // events retain their parent sequence even if they finish first.
+        struct Trace {
+            FILE* file{};
+            graphicsDevice* device{};
+            HWND hwnd{};
+            UINT creationFlags{};
+            bool supported{};
+            long long frequency{};
+            uint64_t sequence{}, active{}, presents{};
+        };
+        static thread_local Trace trace;
+
+        static void openTrace(graphicsDevice* device, HWND hwnd) {
+            const auto* path = _wgetenv(L"ISOLITH_PRESENT_TRACE");
+            if (!path || !*path) return;
+            if (_wfopen_s(&trace.file, path, L"wb") || !trace.file) {
+                LOG_WARN("[DX12] Cannot open ISOLITH_PRESENT_TRACE");
+                return;
+            }
+            LARGE_INTEGER frequency{};
+            QueryPerformanceFrequency(&frequency);
+            trace.frequency = frequency.QuadPart;
+            trace.device = device;
+            trace.hwnd = hwnd;
+            watch(device->getMainQueue());
+            std::fputs("event,seq,parent_seq,present_number,profiler_frame,pid,tid,utc_filetime_100ns,qpc_hz,"
+                       "hwnd,client_ok,client_w,client_h,maximized,minimized,swap_w,swap_h,scene_w,scene_h,"
+                       "next_swap_w,next_swap_h,next_scene_w,next_scene_h,buffer,next_buffer,"
+                       "vsync,tearing_supported,creation_flags,resize_flags,interval,present_flags,pipeline_frames,"
+                       "qpc_begin,qpc_call_begin,qpc_call_end,qpc_wait_begin,qpc_wait_end,qpc_end,"
+                       "submitted_before,completed_before,submitted_after_call,completed_after_call,"
+                       "frame_signal,wait_target,submitted_after,completed_after,hr,device_reason,"
+                       "qpc_query_begin,qpc_query_end,last_hr,last_count,stats_hr,stats_count,"
+                       "stats_refresh,stats_sync_refresh,stats_sync_qpc,stats_sync_gpu\n", trace.file);
+            std::fflush(trace.file);
+        }
+
+        struct Event {
+            const char* name;
+            graphicsDevice& device;
+            const bool enabled, isPresent;
+            uint64_t sequence{}, parent{}, ordinal{}, frame{}, wall{};
+            uint64_t issued{}, complete{}, callIssued{}, callComplete{}, signal{}, target{};
+            long long begin{}, callBegin{}, callEnd{}, waitBegin{}, waitEnd{};
+            UINT buffer{}, interval{}, flags{}, resizeFlags{};
+            graphicsSettings before{};
+            RECT client{};
+            BOOL clientOk{}, zoomed{}, iconic{};
+            HRESULT hr = E_PENDING;
+
+            Event(const char* type, graphicsDevice& owner, UINT sync, UINT options, bool present = false) noexcept
+                : name(type), device(owner), enabled(trace.file && trace.device == &owner), isPresent(present),
+                  interval(sync), flags(options) {
+                if (!enabled) return;
+                parent = trace.active;
+                sequence = trace.active = ++trace.sequence;
+                ordinal = present ? ++trace.presents : trace.presents;
+                frame = vgtrace::frame;
+                buffer = device.getFrameIndex();
+                before = device.getSettings();
+                clientOk = GetClientRect(trace.hwnd, &client);
+                zoomed = IsZoomed(trace.hwnd);
+                iconic = IsIconic(trace.hwnd);
+                snapshot(issued, complete);
+                FILETIME time{};
+                GetSystemTimePreciseAsFileTime(&time);
+                wall = (uint64_t(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+                begin = counter();
+            }
+
+            void startCall() noexcept {
+                if (enabled) callBegin = counter();
+            }
+            void endCall(HRESULT result) noexcept {
+                if (!enabled) return;
+                callEnd = counter();
+                hr = result;
+                snapshot(callIssued, callComplete);
+            }
+            ~Event() noexcept {
+                if (!enabled) return;
+                const auto end = counter();
+                uint64_t finalIssued{}, finalComplete{};
+                snapshot(finalIssued, finalComplete);
+                const auto after = device.getSettings();
+                const auto next = device.getFrameIndex();
+                const auto queryBegin = counter();
+                const HRESULT reason = device.getNativeDevice()->GetDeviceRemovedReason();
+                UINT count{};
+                DXGI_FRAME_STATISTICS stats{};
+                HRESULT lastHr = E_PENDING, statsHr = E_PENDING;
+                if (isPresent && !parent && SUCCEEDED(reason) && device.getSwapChain()) {
+                    lastHr = device.getSwapChain()->GetLastPresentCount(&count);
+                    statsHr = device.getSwapChain()->GetFrameStatistics(&stats);
+                }
+                const auto queryEnd = counter();
+                FILE* out = trace.file;
+                std::fprintf(out, "%s,%llu,%llu,%llu,%llu,%lu,%lu,%llu,%lld,0x%llx,"
+                             "%d,%ld,%ld,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%u,%u,"
+                             "%d,%d,0x%x,0x%x,%u,0x%x,%d,%lld,%lld,%lld,%lld,%lld,%lld,"
+                             "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,0x%08lx,0x%08lx,"
+                             "%lld,%lld,0x%08lx,%u,0x%08lx,%u,%u,%u,%lld,%lld\n",
+                             name, sequence, parent, ordinal, frame, GetCurrentProcessId(), GetCurrentThreadId(),
+                             wall, trace.frequency, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(trace.hwnd)),
+                             clientOk != 0, client.right, client.bottom, zoomed != 0, iconic != 0,
+                             before.width, before.height, before.renderWidth, before.renderHeight,
+                             after.width, after.height, after.renderWidth, after.renderHeight, buffer, next,
+                             before.vsync, trace.supported, trace.creationFlags, resizeFlags, interval, flags, before.pipelineFrames,
+                             begin, callBegin, callEnd, waitBegin, waitEnd, end,
+                             issued, complete, callIssued, callComplete, signal, target, finalIssued, finalComplete,
+                             static_cast<unsigned long>(hr), static_cast<unsigned long>(reason), queryBegin, queryEnd,
+                             static_cast<unsigned long>(lastHr), count, static_cast<unsigned long>(statsHr),
+                             stats.PresentCount, stats.PresentRefreshCount, stats.SyncRefreshCount,
+                             stats.SyncQPCTime.QuadPart, stats.SyncGPUTime.QuadPart);
+                if (hr != S_OK || reason != S_OK || !waitEnd || !(ordinal % 16)) std::fflush(out);
+                trace.active = parent;
+            }
+        };
+    }
+
     void graphicsDevice::createDepthBuffer() {
          depthBuffer.destroy();
 
@@ -91,6 +223,7 @@ namespace rhi {
 
         globalRegistry.initialize(d3dDevice.Get());
 
+        presentationProbe::openTrace(this, hwnd);
         if (!directQueue.initialize(d3dDevice.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT)) return false;
 
         DXGI_SWAP_CHAIN_DESC1 swapChainDesc = {};
@@ -120,6 +253,10 @@ namespace rhi {
         fsDesc.Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
 
         Microsoft::WRL::ComPtr<IDXGISwapChain1> tempSwapChain;
+        if (presentationProbe::trace.device == this) {
+            presentationProbe::trace.creationFlags = swapChainDesc.Flags;
+            presentationProbe::trace.supported = tearingSupported;
+        }
         DX_CHECK(dxgiFactory->CreateSwapChainForHwnd(
             directQueue.getNativeQueue(), hwnd, &swapChainDesc, &fsDesc, nullptr, &tempSwapChain));
 
@@ -139,6 +276,10 @@ namespace rhi {
 
         currentFrameIndex = swapChain->GetCurrentBackBufferIndex();
 
+        if (presentationProbe::trace.device == this) {
+            presentationProbe::Event creation("created", *this, syncInterval(), presentFlags());
+            creation.hr = S_OK;
+        }
         createDepthBuffer();
         return true;
     }
@@ -159,14 +300,22 @@ namespace rhi {
 
     bool graphicsDevice::present() {
         vgtrace::mark("Swap present",currentFrameIndex);
+        presentationProbe::Event event("present", *this, syncInterval(), presentFlags(), true);
+        event.startCall();
         HRESULT hr = swapChain->Present(syncInterval(), presentFlags());
+        event.endCall(hr);
 
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) return false;
 
         if (settings.pipelineFrames) {
             frameFences[currentFrameIndex] = directQueue.signal();
+            if (event.enabled) event.signal = frameFences[currentFrameIndex];
             currentFrameIndex = swapChain->GetCurrentBackBufferIndex();
             vgtrace::Scope ring("Graphics ring wait",frameFences[currentFrameIndex]);
+            if (event.enabled) {
+                event.target = frameFences[currentFrameIndex];
+                event.waitBegin = presentationProbe::counter();
+            }
 #if defined(ENGINE_PROFILING)
             static const bool profileRing = core::graphicsOption("ISOLITH_GEO_DISTANCE", 0, 0, 1) != 0;
             if (profileRing) {
@@ -175,8 +324,11 @@ namespace rhi {
             } else
 #endif
             directQueue.waitForFence(frameFences[currentFrameIndex]);
+            if (event.enabled) event.waitEnd = presentationProbe::counter();
         } else {
+            if (event.enabled) event.waitBegin = presentationProbe::counter();
             flush();
+            if (event.enabled) event.waitEnd = presentationProbe::counter();
             currentFrameIndex = swapChain->GetCurrentBackBufferIndex();
         }
         return SUCCEEDED(hr);
@@ -187,29 +339,46 @@ namespace rhi {
 
         if (settings.width == width && settings.height == height) return;
 
-        settings.width = width;
-        settings.height = height;
-
+        presentationProbe::Event event("resize", *this, syncInterval(), presentFlags());
         flush();
 
-        DX_CHECK(swapChain->ResizeBuffers(settings.frameCount, width, height, DXGI_FORMAT_R8G8B8A8_UNORM,
-                                          allowTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0));
+        event.resizeFlags = allowTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+        event.startCall();
+        const HRESULT result = swapChain->ResizeBuffers(settings.frameCount, width, height, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                                        event.resizeFlags);
+        event.endCall(result);
+        DX_CHECK(result);
+        settings.width = width;
+        settings.height = height;
         logPresentation("resize");
 
         currentFrameIndex = swapChain->GetCurrentBackBufferIndex();
     }
 
     void graphicsDevice::setRenderResolution(int rWidth, int rHeight) {
+        presentationProbe::Event event("resolution", *this, syncInterval(), presentFlags());
         settings.renderWidth = rWidth;
         settings.renderHeight = rHeight;
+        event.startCall();
         createDepthBuffer();
+        event.endCall(S_OK);
     }
 
-    void graphicsDevice::flush() { directQueue.flush(); }
+    void graphicsDevice::flush() {
+        presentationProbe::Event event("flush", *this, syncInterval(), presentFlags());
+        event.startCall();
+        directQueue.flush();
+        event.endCall(S_OK);
+    }
 
     void graphicsDevice::destroy() {
         flush();
 
+        if (presentationProbe::trace.device == this) {
+            presentationProbe::watch(nullptr);
+            std::fclose(presentationProbe::trace.file);
+            presentationProbe::trace = {};
+        }
         allocator.Reset();
     }
 

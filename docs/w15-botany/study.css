@@ -1,0 +1,65 @@
+:root {
+    color-scheme: light;
+    color: #233528;
+    background: #f7f6f1;
+    font: 15px/1.5 "Segoe UI", sans-serif;
+    --paper: #e7ebe1;
+    --rule: 1px solid #d5dacd;
+    --accent: #286044;
+}
+* { box-sizing: border-box }
+body, h1, p { margin: 0 }
+header, main { width: min(94vw, 1340px); margin: auto }
+header, nav, .eyebrow, .caption { display: flex; align-items: center; gap: 1.25rem }
+header { height: 68px; border-bottom: var(--rule); justify-content: space-between }
+header b { letter-spacing: .19em; font-weight: 800 }
+header span { margin: 0 8px; color: #91a28a }
+a { color: var(--accent); text-underline-offset: 4px }
+main { display: grid; grid-template-columns: minmax(175px, 20%) minmax(0, 1fr); gap: 4%; padding: 2rem 0 }
+.label, .eyebrow { font-size: .73rem; font-weight: 700; color: #687365; text-transform: uppercase; letter-spacing: .12em }
+#number { color: var(--accent); border-right: var(--rule); padding-right: 1.25rem }
+h1 { margin: .4rem 0; font: 400 clamp(2.4rem, 4vw, 4.5rem)/1.07 Georgia, serif; letter-spacing: -.04em }
+#sub, p { color: #536052 }
+#sub { font-size: 1rem; font-variant-numeric: tabular-nums }
+button { font: inherit; background: none; cursor: pointer; color: inherit; text-align: left; border: 0; padding: 0 }
+button:hover { background: #e6ecdf }
+button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px }
+button[aria-pressed=true] { background: #d7e6d4; color: #173c26 }
+#library { margin-top: 16px; border-top: var(--rule) }
+#library button { display: flex; align-items: center; gap: .7rem; width: 100%; padding: 6px; border-bottom: var(--rule); font-weight: 600 }
+#library img { width: min(4vw, 56px); background: #fff9; border-radius: 2px }
+#plates { margin: 22px 0 10px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(143px, 23%); gap: 2.5% }
+#viewer { --split: 50%; min-height: 340px; height: clamp(350px, 51vh, 570px); position: relative; overflow: hidden; background: var(--paper) }
+#viewer img, #wipe { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; margin: 0 }
+#wipe { opacity: 0; cursor: col-resize; touch-action: pan-y }
+#viewer:focus-within { outline: 2px solid var(--accent) }
+#source { background: var(--paper); clip-path: inset(0 calc(100% - var(--split)) 0 0) }
+#edge { position: absolute; left: var(--split); top: 0; height: 100%; width: 1px; background: #2946309c }
+#edge::after { content: '↔'; display: grid; place-items: center; position: absolute; bottom: 14px; left: -17px; width: 35px; height: 35px; border-radius: 50%; background: #214f38; color: white; font-size: 21px }
+#sourceLabel, #levelLabel { position: absolute; top: 14px; font-size: .85rem; background: #fffB; padding: 3px 8px }
+#sourceLabel { left: 14px }
+#levelLabel { right: 14px }
+#rail { display: flex; flex-direction: column; min-width: 0 }
+#levels { display: grid; grid-template-rows: repeat(3, 1fr); flex: 1; gap: 9px; margin-top: .6rem }
+#levels button { display: flex; gap: 4%; align-items: center; border: var(--rule); padding: 6px; font-size: .85rem; font-variant-numeric: tabular-nums }
+#levels b { display: block; font-size: 1rem }
+#levels img { width: 45% }
+p { font-size: .89rem; max-width: 88ch; margin-top: .75rem }
+#bake { border-top: var(--rule); margin-top: 1.5rem; padding-top: 1rem }
+.caption { justify-content: space-between }
+#film { margin-top: .8rem; background: var(--paper); padding: 10px }
+#atlas { display: block; width: 100%; height: auto; max-height: 240px; object-fit: contain }
+@media (max-width: 900px) {
+    main { grid-template-columns: minmax(0,1fr); gap: 20px; padding-top: 1rem }
+    #library { display: flex; overflow: auto; margin-top: 6px }
+    #library button { min-width: max-content; padding-right: 12px }
+    #library img { width: 40px }
+}
+@media (max-width: 610px) {
+    header { height: auto; padding: 15px 0; font-size: 13px }
+    nav { flex-direction: column; gap: 4px; align-items: end }
+    #plates { grid-template-columns: minmax(0,1fr); gap: 14px }
+    #levels { grid-template-columns: repeat(3,1fr); grid-template-rows: auto }
+    #levels button { flex-direction: column; text-align: center }
+    #levels img { width: 60% }
+}

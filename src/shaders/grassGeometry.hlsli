@@ -17,7 +17,7 @@ float2 bladeFootprint(float2 shift,uint ordinal,uint seed) {
 // The root is horizontal in world space. Only the local ribbon rotates with
 // the patch. The VS resamples each root against the current terrain surface.
 BladeVertex grassVertex(float4 orientation,uint rootXZ,uint albedo,float3 offset,float3 rgb,float height) {
-    float3 v=rotateGrass(orientation,offset);
+    float3 v=voxelMode ? offset : rotateGrass(orientation,offset);
     uint4 rgba=uint4(saturate(float4(rgb,height))*255.f+.5f);
     BladeVertex result;
     result.xy=bladeHalf2(v.xy);
@@ -59,17 +59,17 @@ uint bakeGrassRoot(Instance plant,uint rootXZ,uint old,inout uint3 samples,
     float3 pos=bladeRoot(plant,xz);
     bool rejected=any(abs(pos-plant.pos)>.65);
     if(rejected) {
-        float3 n=rotateGrass(plant.quat,float3(0,1,0));
+        float3 n=surfaceNormal(plant);
         pos=plant.pos+float3(xz.x,clamp(-dot(n.xz,xz)/max(n.y,.01),-.38,.38),xz.y);
     }
     bool missing,attached;
     float coverage,dy;
     float3 rgb=colorSample(pos,coverage,dy,missing,attached);
     pending=pending || missing;
-#ifdef GRASS_TRACE_WRITES
+    // Keep Generate identical with and without CSV output. On the RTX 5070
+    // the counter-free variant failed at DX12 pipeline creation.
     int2 pixel;
     if(!distributionPixel(pos,pixel)) InterlockedAdd(stats[attached ? 32 : 33],1);
-#endif
     if(!attached) rgb=sceneFallback;
     [branch] if(albedoEdit.buckets) {
         float4 edit=correction(albedoEdit,pos,0);
@@ -79,9 +79,7 @@ uint bakeGrassRoot(Instance plant,uint rootXZ,uint old,inout uint3 samples,
     [branch] if(materialRefinement>0 && w6Grid.w>0 && !rejected) {
         refined=refineRoot(pos,rgb);
         pending=pending || !refined;
-#ifdef GRASS_TRACE_WRITES
         if(!refined) InterlockedAdd(stats[35],1);
-#endif
     }
     if(refined) samples.x++;
     else if(attached) samples.y++;
@@ -166,13 +164,13 @@ void Generate(uint3 groupId : SV_GroupID,uint lane : SV_GroupIndex) {
     // Preserve visibility demand while bypassing every material lane.
     if(all(chunk.slot==~0u)) {
         if(lane<3) {
-            uint demand=feedback[4*groupId.x+1+lane];
+            uint demand=feedback[4*groupId.x+1+lane]&0x7fffffffu;
             if(demand) InterlockedAdd(stats[22],demand);
         }
         return;
     }
     if(lane<3) {
-        uint visible=feedback[4*groupId.x+1+lane];
+        uint visible=feedback[4*groupId.x+1+lane]&0x7fffffffu;
         if(visible) InterlockedAdd(stats[chunk.slot[lane]==0xffffffffu ? 22u : 23u],visible);
     }
     uint index=groupId.x*256u+lane;
@@ -238,9 +236,7 @@ void Generate(uint3 groupId : SV_GroupID,uint lane : SV_GroupIndex) {
         }
         if(!legacyTint) {
             uint stamp=blending ? 0 : (pending ? waiting : ready);
-#ifdef GRASS_TRACE_WRITES
             if(blending) InterlockedAdd(stats[34],1);
-#endif
             if(lod==0) plant.stamps.x=stamp;
             else if(lod==1) plant.stamps.y=stamp;
             else plant.stamps.z=stamp;

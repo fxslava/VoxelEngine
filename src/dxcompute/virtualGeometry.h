@@ -13,6 +13,7 @@
 #include <deque>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace core {
     struct DensityArenaMetrics;
@@ -90,6 +91,7 @@ namespace dxcompute {
         uint64_t partitionStart_ = 0;
         GeometryStats stats_;
         Density source_;
+        bool hadMeshSolid_ = false;
         compute::svo::VoxelDataProvider* edits_ = nullptr;
         uint64_t generation_ = 0;
         uint64_t pendingRevision_ = 0;
@@ -141,7 +143,9 @@ namespace dxcompute {
             residency_.invalidate(packet.world, {}, true);
             vista_.invalidate();
         }
-        void refresh(const entt::registry&);
+        // Keep separate accepted CSG footprints for material and vegetation.
+        // A mask stack change can still require one world-sized region.
+        std::vector<compute::svo::WorldBounds> refresh(const entt::registry&);
         const GeometryStats& stats() const { return stats_; }
         core::DensityArenaMetrics densityMetrics() const;
         unsigned densityCapacity() const { return residency_.capacity(); }

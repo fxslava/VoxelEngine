@@ -28,3 +28,10 @@ assets/scenes/Section.scene text eol=lf
 assets/scenes/Section.w6.json text eol=lf
 assets/scenes/SplineGallery.scene text eol=lf
 assets/scenes/SplineGallery.w6.json text eol=lf
+
+# Wave 15 vegetation sources, per-vertex tint data and reusable GPU bakes.
+Wave15Vegetation/*.blend filter=lfs diff=lfs merge=lfs -text
+Wave15Vegetation/*/lod*.obj filter=lfs diff=lfs merge=lfs -text
+Wave15Vegetation/*/lod*.json filter=lfs diff=lfs merge=lfs -text
+Wave15Vegetation/*/*.png filter=lfs diff=lfs merge=lfs -text
+Wave15Vegetation/library/*.isodist filter=lfs diff=lfs merge=lfs -text

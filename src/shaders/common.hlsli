@@ -101,6 +101,15 @@ cbuffer LightingData : register(b3)
     uint captureGrid;
     uint geoHeight,geoQuality,geoIsolated;
     float4 geoLight,geoBump,geoLayerBump,geoAO,geoFootprint;
+    float4 environment[8]; // see prepareEnvironment in core/atmosphere.h
+    uint4 vegViews; // page SRV, page UAV, field SRV, enabled (1+diagnostic view)
+    float4 vegDistance; // near, far, first physical level, strength
+    float4 vegControls; // variation, normal, roughness, reserved
+    float4 vegBoost; // first LOD, last LOD, endpoint multiplier, grazing gain
+    uint4 vegTexture; // raw descriptor, resolution, level count, vegetation style
+    float4 vegGrainParams; // texel scale, grain, cluster mix, pigment variation
+    float4 vegMorph; // soft normals, relief suppression, inverse metres, mean tile alpha
+    float4 vegStatsParams; // far LOD, extreme LOD, soil influence, hue variation
 };
 
 #ifndef CUSTOM_FRAME_DATA

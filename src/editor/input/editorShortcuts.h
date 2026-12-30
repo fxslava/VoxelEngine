@@ -12,7 +12,7 @@ enum class EditorAction {
     None, NewScene, OpenScene, SaveScene, SaveSceneAs, Undo, Redo,
     DeleteSelection, DuplicateSelection, Rename, FocusSelection, ClearSelection,
     GizmoTranslate, GizmoRotate, GizmoScale, ToggleGizmoSpace, ToggleSnap, TogglePlay,
-    Activate, SelectBrush1, SelectBrush2, SelectBrush3, SelectBrush4, SelectBrush5,
+    Activate, ActivatePaint, SelectBrush1, SelectBrush2, SelectBrush3, SelectBrush4, SelectBrush5,
     SelectBrush6, SelectBrush7, SelectBrush8, SelectBrush9, PreviousBrush, NextBrush,
     AdjustRadius, AdjustStrength, AdjustHardness, IncreaseRadius, DecreaseRadius,
     IncreaseStrength, DecreaseStrength, WheelRadius, WheelStrength, Stroke, Invert,
@@ -21,7 +21,11 @@ enum class EditorAction {
     CursorForward, CursorBack, Pick, Settings, Fullscreen, ToggleTerrainContact, ToggleCameraLight,
     SelectObject, ToggleObject, CycleObject,
     SplineEdit, SplinePoint, SplineTogglePoint, SplineInsert, SplineDelete,
-    SplineClose, SplineReverse, SplineSurface, SplineFinish, Count
+    SplineClose, SplineReverse, SplineSurface, SplineFinish, SelectMode, TemporarySelection,
+#ifdef VOXEL_DX12_ONLY
+    Placer, Place, PlacerLarger, PlacerSmaller, PlacerWheel,
+#endif
+    Count
 };
 enum class ShortcutScope { Global, Scene, Outliner, Viewport, Sculpt, Tool, Modal };
 enum class Interaction { Press, Release, Toggle, Continuous, Temporary, Modal, Repeat };
@@ -29,6 +33,7 @@ enum class Interaction { Press, Release, Toggle, Continuous, Temporary, Modal, R
 struct EditorContext {
     bool editing = true, viewport = false, hovered = false, outliner = false;
     bool sculpt = false, brushReady = true, busy = false, sculptAvailable = true;
+    bool paintAvailable = true;
     bool hasSelection = true, canUndo = true, canRedo = true, canPlay = true;
     bool captured = false, navigating = false, focusLost = false, picking = false;
     std::string tool;

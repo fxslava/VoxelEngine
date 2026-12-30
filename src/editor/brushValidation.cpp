@@ -182,6 +182,48 @@ struct Probe {
         return density[16*1057]>127;
     }
 
+    // Compare every byte, including sub-byte carry, with the polynomial
+    // ramp at an independently calculated UV. Samples cross negative tile
+    // boundaries and the moving cursor visits a non-integral world path.
+    bool maskedCuts(bool world,bool moving) {
+        auto d=sphere();
+        d.radius=9;
+        d.strength=.04f;
+        d.invert=true;
+        auto& p=d.projection;
+        p.alpha=gradient();
+        p.scale=2;
+        p.mapping.world=world;
+        p.mapping.offset={.125f,-.375f};
+        std::fill(density.begin(),density.end(),200);
+        std::fill(carry.begin(),carry.end(),0.f);
+        std::vector<double> expected(count,200.);
+        TerrainKernelInput cmd{d,{-16,0,-16},1,nullptr,nullptr,0,false,0,carry.data()};
+        for(int frame=0;frame<24;frame++) {
+            cmd.dab.center={moving ? -3.125f+.25f*frame : .125f,16,.25f};
+            cmd.input=density.data();
+            cmd.output=result.data();
+            if(!run(cmd)) return false;
+            result.swap(density);
+            for(int i=0;i<count;++i) {
+                const double wx=i%32-16, wz=i/32%32-16;
+                const double x=wx-cmd.dab.center.x, y=i/1024-16, z=wz-cmd.dab.center.z;
+                const double radial=std::max(0.,1.-(x*x+y*y+z*z)/81.);
+                double u=.5+(world ? (wx-.125)/4 : x/36);
+                double v=.5+(world ? (wz+.375)/4 : z/36);
+                if(world) { u-=std::floor(u); v-=std::floor(v); }
+                const double alpha=polynomial(6*u,3*v)/65535.;
+                expected[i]-=127.*d.strength*radial*radial*radial*alpha;
+            }
+        }
+        Error error{world ? (moving?"world_moving_cut":"world_held_cut") :
+                            (moving?"local_moving_cut":"local_held_cut")};
+        for(int i=0;i<count;++i)
+            if(!error.check(i,density[i]+double(carry[i]),expected[i],.001)) return false;
+        error.report();
+        return true;
+    }
+
     bool height(const BrushProjection& projection) {
         std::array<float,1152> src{};
         std::array<float,1024> dst{};
@@ -229,11 +271,47 @@ struct Probe {
         return true;
     }
 
+    // At a solid-air jump, a quarter-pitch sweep must transport exactly
+    // 254/4 bytes into the receiving side. A half mask halves this again.
+    // The donor lies in a different page and the next plane is saturated.
+    bool surfaceClay() {
+        std::vector<uint8_t> region(count*7);
+        auto half=std::make_shared<AlphaMask>();
+        half->width=half->height=1;
+        half->pixels={32768};
+        Error error{"surface_clay"};
+        for(bool cut:{false,true}) for(bool masked:{false,true}) {
+            auto d=sphere();
+            d.surfaceClay=true;
+            d.strength=.125f;
+            d.invert=cut;
+            d.center.y=cut?31.f:0.f;
+            if(masked) d.projection.alpha=half;
+            const int face=cut?3:2;
+            const int before=cut?254:0;
+            std::fill(region.begin(),region.end(),uint8_t(before));
+            std::fill_n(region.begin()+count*(face+1),count,uint8_t(254-before));
+            std::fill(carry.begin(),carry.end(),0.f);
+            TerrainKernelInput cmd{d,{},1,region.data(),result.data(),1u<<face,false,0,carry.data()};
+            if(!run(cmd)) return false;
+            const int center=16*33+1024*int(d.center.y);
+            const int interior=center+(cut?-1024:1024);
+            const double move=63.5*(cut?-1:1)*(masked ? 32768./65535 : 1.);
+            if(!error.check(center,result[center]+carry[center],before+move,.001) ||
+               !error.check(interior,result[interior]+carry[interior],before,0)) return false;
+        }
+        error.report();
+        return true;
+    }
+
     bool test() {
+        if(!surfaceClay()) return false;
         for(int fps : {30,60,120})
             if(!stationary(fps,false) || !stationary(fps,true)) return false;
 
         if(!moving()) return false;
+        for(bool world:{false,true})
+            if(!maskedCuts(world,false) || !maskedCuts(world,true)) return false;
         TerrainDab dab = sphere();
         dab.center = {-1.25f,8.35f,-1.23f};
         dab.radius = 6.9f;

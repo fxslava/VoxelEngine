@@ -6,6 +6,7 @@
 #include "density_csg.cuh"
 using uint = uint32_t;
 #include "../shaders/splineDistance.hlsli"
+#include "../shaders/meshDistance.hlsli"
 #include "compute/svo/csgProfile.h"
 #include "rock_sdf.cuh"
 
@@ -21,6 +22,7 @@ using uint = uint32_t;
 #define CSG_OP_PUSH_CONE      10u
 #define CSG_OP_PUSH_TORUS     11u
 #define CSG_OP_PUSH_SPLINE    12u
+#define CSG_OP_PUSH_MESH      13u
 #define CSG_READS_DENSITY     2u
 
 #define CSG_OP_BINARY_BASE      16u
@@ -110,6 +112,9 @@ __device__ __forceinline__ float csgEvalLeaf(const uint8_t* blob, const CsgLeaf&
 
     float dLocal;
     switch (op) {
+    case CSG_OP_PUSH_MESH:
+        dLocal = meshField(blob+int32_t(leaf._pad),leaf.octaves,CSG_FAR_AWAY,ox,oy,oz);
+        break;
     case CSG_OP_PUSH_SPLINE:
         dLocal = sweepField(blob+int32_t(leaf._pad),leaf.octaves,leaf.seed,leaf.cornerRadius,
                             leaf.halfHeight,leaf.extents[0],leaf.extents[1],leaf.radius,ox,oy,oz);

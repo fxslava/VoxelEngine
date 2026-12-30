@@ -36,6 +36,7 @@ namespace {
         case core::VoxelPrimitiveKind::Capsule:  return CSG_OP_PUSH_CAPSULE;
         case core::VoxelPrimitiveKind::Cone:
         case core::VoxelPrimitiveKind::TruncatedCone: return CSG_OP_PUSH_CONE;
+        case core::VoxelPrimitiveKind::Mesh: return CSG_OP_PUSH_MESH;
         case core::VoxelPrimitiveKind::Spline: return CSG_OP_PUSH_SPLINE;
         case core::VoxelPrimitiveKind::Torus: return CSG_OP_PUSH_TORUS;
         case core::VoxelPrimitiveKind::Count:
@@ -166,6 +167,8 @@ namespace {
             return leaf.radius >= 0 && leaf.secondaryRadius >= 0
                 && leaf.radius + leaf.secondaryRadius > 0 && leaf.halfHeight > 0;
 
+        case core::VoxelPrimitiveKind::Mesh:
+            return node.mesh != nullptr;
         case core::VoxelPrimitiveKind::Spline:
             leaf.radius = node.sweepBand;
             return node.sweep != nullptr;
@@ -362,8 +365,7 @@ namespace {
                 // space. Skipping it would restore A in every page outside B.
                 if (layer->isProceduralLayer && layer->op == core::VoxelBlendMode::Intersect) {
                     const auto* content = m_tree.find(layer->layerContent);
-                    if (content && content->effectiveEnabled && !content->profileOnly &&
-                        (content->kind!=core::VoxelPrimitiveKind::Spline || content->shape.valid)) {
+                    if (content && content->usableMask()) {
                         accumulator = kNoNode;
                         if (m_seedDensity) {
                             // A seeded intersection with air must write air.
@@ -436,6 +438,14 @@ namespace {
         if (m_seedDensity && !m_onlyLayer) header.flags |= kCsgFlagReadsDensity;
         header.programBytes  = csgProgramBytes(m_leafCount);
 
+        // Preserve the full reach of smooth blends on the way to the final
+        // quantiser, including later layers outside the immediate subtree.
+        float smoothReach = 0;
+        for (uint32_t i = 0; i < m_opCount; ++i) smoothReach += m_build.program.kTable[i];
+        for (uint32_t i = 0; i < m_leafCount; ++i) {
+            auto& leaf = m_build.program.leaves[i];
+            if (leaf.shapeOp == CSG_OP_PUSH_MESH) leaf.radius = smoothReach;
+        }
         uint32_t hash = 2166136261u;
         for (uint32_t i = 0; i < m_opCount; ++i) {
             mixHash(hash, m_build.program.ops[i]);

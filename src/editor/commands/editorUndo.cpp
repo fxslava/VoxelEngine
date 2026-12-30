@@ -333,6 +333,14 @@ namespace editor {
         pendingKey = key;
     }
 
+    void EditorUndo::cancelInteraction(uint64_t key) {
+        if (!isInteracting(key)) return;
+        auto ctx=context();
+        pending->revert(ctx);
+        pending.reset();
+        pendingKey=0;
+    }
+
     void EditorUndo::endInteraction(uint64_t key) {
         if (!pending || pendingKey != key) return;
 

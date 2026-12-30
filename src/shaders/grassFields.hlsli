@@ -1,6 +1,10 @@
 // Sparse, scene-local edits over the immutable Mountain sources. Addresses are
 // byte offsets into a fenced upload generation shared between distribution and tint.
 ByteAddressBuffer fieldEdits : register(t13);
+float ruleAlignment(uint address,float fallback) {
+    float value=asfloat(fieldEdits.Load(address+140));
+    return value<0 ? fallback : value;
+}
 float4 correctionTap(FieldInfo info,int3 c,float4 neutral) {
     int3 k=c>>2;
     uint h=(uint(k.x)*73856093u ^ uint(k.y)*19349663u ^ uint(k.z)*83492791u)&(info.buckets-1);

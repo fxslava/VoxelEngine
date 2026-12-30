@@ -1,5 +1,9 @@
+#include "core/vgTrace.h"
 #include "core/fields.h"
 #include "editor/terrainScript.h"
+#ifdef VOXEL_DX12_ONLY
+#include "editor/geometryTest.h"
+#endif
 #include "editor/brushAlphas.h"
 #include "compute/svo/brushInfluence.h"
 #include "editor/editorScene.h"
@@ -11,6 +15,7 @@
 #include "editor/sceneEdits.h"
 #include "core/logger.h"
 #include "material/contract.h"
+#include "material/proceduralAssets.h"
 #include "core/debugVariable.h"
 extern core::DebugVariable g_taaEnabled;
 #include <fstream>
@@ -229,6 +234,8 @@ bool execute(const Json& a, TerrainStore& store, TerrainProgress& p,
         b.square=d.value("square",false);
         auto& mask=b.projection;
         mask.alpha=builtinAlpha(d.value("alpha",0));
+        mask.mapping.world=d.value("worldAlpha",false);
+        mask.mapping.offset=d.value("alphaOffset",mask.mapping.offset);
         mask.rotation=d.value("rotation",0.f);
         mask.scale=d.value("scale",1.f);
         mask.depth=d.value("depth",1.f);
@@ -270,6 +277,7 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
     if(!session) throw std::runtime_error("No terrain provider");
     if(job.valid()) {
         if(job.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return false;
+        vgtrace::mark("Script completion seen",index);
         if(!job.get()) throw std::runtime_error("Terrain command "+std::to_string(index)+" failed: "+progress->message);
         if(session->contentGeneration()!=before) scene.markDirty();
         ++index;
@@ -301,6 +309,52 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         action["layer"]=layer;
         action["order"]=order;
     }
+    if (op=="distribution") {
+        // Match the layer, not its shared asset. Validate the entire new stack
+        // before publication so malformed scripts leave the live scene alone.
+        namespace pm=isolith::materials;
+        auto stack=pm::current();
+        const auto name=action.at("name").get<std::string>();
+        pm::Assignment* layer=nullptr;
+        for(auto& row:stack.distributions) if(row.name==name) {
+            if(layer) throw std::invalid_argument("Ambiguous distribution layer "+name);
+            layer=&row;
+        }
+        if(!layer) throw std::invalid_argument("Missing distribution layer "+name);
+        auto range=[&](const char* key,float& lo,float& hi) {
+            if(!action.contains(key)) return;
+            const auto& values=action.at(key);
+            if(!values.is_array() || values.size()!=2) throw std::invalid_argument("Invalid distribution range");
+            lo=values.at(0).get<float>();
+            hi=values.at(1).get<float>();
+        };
+        range("slope",layer->slopeMin,layer->slopeMax);
+        range("elevation",layer->elevationMin,layer->elevationMax);
+        range("scale",layer->scaleMin,layer->scaleMax);
+        range("yaw",layer->yawMin,layer->yawMax);
+        layer->surfaceAlignment=action.value("surfaceAlignment",layer->surfaceAlignment);
+        layer->weight=action.value("density",layer->weight);
+        stack.voxelPlacement=action.value("voxelPlacement",stack.voxelPlacement);
+        pm::publish(std::move(stack));
+        scene.markDirty();
+        LOG_INFO("[ModelScript] distribution {} frame={}",name,frame);
+        return ++index==commands->list.size();
+    }
+    if (op=="contactSelect") {
+        scene.clearSelection();
+        const auto label=action.value("name",std::string{});
+        if(!label.empty()) {
+            auto& registry=scene.registry();
+            for(auto e:registry.view<core::ProceduralLayerComponent,core::NameComponent>()) {
+                if(scene.displayName(e)!=label) continue;
+                if(scene.hasSelection()) throw std::invalid_argument("Ambiguous contact selection");
+                scene.select(e);
+            }
+            if(!scene.hasSelection()) throw std::invalid_argument("Missing contact selection");
+        }
+        LOG_INFO("[ContactSelect] frame={} name={}",frame,label);
+        return ++index==commands->list.size();
+    }
     if (op=="selectAt") {
         if (!picking) {
             hierarchy.selectAt(action.value("x",0.f),action.value("y",0.f),
@@ -319,6 +373,50 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         LOG_INFO("[ModelSelection] {} picked {}",index,scene.displayName(parent->entity));
         return ++index==commands->list.size();
     }
+#ifdef VOXEL_DX12_ONLY
+    if (op=="importSolid") {
+        // Replay the same OBJ validation, Asset Manager registration and undoable
+        // Placer commit used by the editor. The next save embeds the mesh.
+        const auto source=std::filesystem::u8path(action.at("file").get<std::string>());
+        const auto name=action.value("name",source.stem().u8string());
+        const auto center=point(action.at("center"));
+        geometry::MeshOptions options;
+        options.solid=true;
+        options.scale=action.value("scale",1.f);
+        options.orient=action.value("orient",false);
+        options.weld=action.value("weld",false);
+        geometry::Mesh mesh;
+        geometry::MeshReport report;
+        if(!geometry::importObj(source,options,mesh,report)) throw std::runtime_error(report.error);
+        auto& library=geometryLibrary(scene);
+        const bool existed=bool(library.find(mesh.id));
+        auto asset=library.add(std::move(mesh));
+        core::transform pose;
+        pose.position={center.x,center.y,center.z};
+        if(instantiateGeometry(scene,history,asset->id,pose,core::VoxelBlendMode::Union,name)==entt::null) {
+            if(!existed) library.assets.erase(asset->id);
+            throw std::runtime_error("Unable to place Mesh Solid");
+        }
+        LOG_INFO("[ModelScript] importSolid {} id={} triangles={} frame={}",name,asset->id,report.triangles,frame);
+        return ++index==commands->list.size();
+    }
+    if (op=="geometryMotion") {
+        auto e=scene.selection();
+        auto& world=scene.registry();
+        if (!world.valid(e) || !world.all_of<core::VoxelMeshComponent>(e))
+            throw std::runtime_error("Expected selected Mesh Solid");
+        auto& pose=world.get<core::transform>(e);
+        pose.position.x+=.125f;
+        pose.rotation.y+=.015f;
+        scene.markDirty();
+        return ++index==commands->list.size();
+    }
+    if (op=="geometryTest") {
+        geometryTest::run(scene,history,factory(true),action,eye,geometryDevice);
+        previewGeometry = action.value("preview",false);
+        return ++index==commands->list.size();
+    }
+#endif
     if (op=="isolation") {
         auto box=core::fields::overlay().box;
         box.enabled=action.value("enabled",true);
@@ -393,11 +491,18 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
                 if(!action.value("visible",true)) display.display=vf::Display::Off;
             } else {
                 vf::Brush settings;
+                if(action.value("erase",false)) settings.op=vf::Op::Erase;
                 settings.mode=action.value("section",false) ? vf::Mode::Section : vf::Mode::Volume;
                 settings.spacing=action.value("spacing",settings.spacing);
                 settings.falloff=action.value("falloff",settings.falloff);
                 settings.strength=action.value("strength",settings.strength);
                 settings.radius=action.value("radius",1.f);
+                settings.alpha=builtinAlpha(action.value("alpha",0));
+                settings.mapping.world=action.value("worldAlpha",false);
+                settings.mapping.offset=action.value("alphaOffset",settings.mapping.offset);
+                settings.rotation=action.value("rotation",0.f)*.01745329252f;
+                settings.scale=action.value("scale",1.f);
+                settings.invertAlpha=action.value("invertAlpha",false);
                 settings.value=action.at("value").get<vf::Value>();
                 auto picks=action.value("path",std::vector<vf::Point>{});
                 if(picks.empty()) picks.push_back(action.at("center").get<vf::Point>());
@@ -407,6 +512,17 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
                     throw std::runtime_error("Field movement rejected");
                 }
                 if(!brush.end()) throw std::runtime_error("Empty field stroke");
+                if(action.value("colorLayer",false)) {
+                    namespace pm=isolith::materials;
+                    if(d.role!=vf::Role::Color && d.role!=vf::Role::Colormap)
+                        throw std::invalid_argument("A color layer requires RGB and coverage");
+                    auto stack=pm::current();
+                    stack.colors.push_back({pm::newId(),name,0,d.id});
+                    auto& row=stack.colors.back();
+                    row.blend=pm::Blend::Replace;
+                    row.luminance=1;
+                    pm::publish(std::move(stack));
+                }
                 scene.markDirty();
             }
         }
@@ -417,6 +533,8 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         auto& m=wave6::settings;
         if(!m.enabled || !m.geology) throw std::invalid_argument("Geology must be enabled");
         m.view=std::clamp(action.value("view",m.view),0,36);
+        wave6::reviewMaterialLevel=std::clamp(action.value("forceLevel",wave6::reviewMaterialLevel),-1,12);
+        wave6::reviewVegetationView=std::clamp(action.value("coverageProbe",wave6::reviewVegetationView),-1,14);
         m.geoBatch=std::clamp(action.value("batch",m.geoBatch),0,65535);
         m.automaticLod=action.value("automatic",m.automaticLod);
         m.texelsPerPixel=std::clamp(action.value("texels",m.texelsPerPixel),.125f,4.f);
@@ -426,7 +544,11 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         const auto scale=std::clamp(action.value("tiling",m.tiling),1.f,8.f);
         if(scale!=m.tiling) { m.tiling=scale; ++m.source; }
         m.normals=action.value("normals",m.normals);
-        m.evaluation=action.value("evaluation",m.evaluation);
+        if (action.contains("evaluation")) {
+            // A scripted recipe edit supersedes the startup preview for this run.
+            m.evaluation = action.at("evaluation").get<bool>();
+            m.editorEvaluation.reset();
+        }
         m.ambient=std::clamp(action.value("ambient",m.ambient),0.f,2.f);
         m.aoStrength=std::clamp(action.value("ao",m.aoStrength),0.f,3.f);
         m.aoQuality=std::clamp(action.value("quality",m.aoQuality),0,2);
@@ -517,9 +639,9 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
             if (name.empty() || root!=entt::null) throw std::invalid_argument("Expected a unique layer name");
             const auto shape=action.at("shape").get<std::string>();
             auto kind=core::VoxelPrimitiveKind::Count;
-            for (unsigned i=0;i<unsigned(core::VoxelPrimitiveKind::Count);++i)
+            for (unsigned i=0;i<unsigned(core::VoxelPrimitiveKind::Mesh);++i)
                 if (shape==core::kVoxelPrimitiveKindNames[i]) kind=core::toVoxelPrimitiveKind(i);
-            if (kind==core::VoxelPrimitiveKind::Count) throw std::invalid_argument("Unknown primitive");
+            if (kind==core::VoxelPrimitiveKind::Count || kind==core::VoxelPrimitiveKind::Mesh) throw std::invalid_argument("Unknown primitive");
             auto e=scene.instantiateCsgPrimitive(kind,shape,vector(action.at("center")));
             if (e==entt::null) throw std::runtime_error("Cannot instantiate "+name);
             auto& t=world.get<core::transform>(e);
@@ -593,6 +715,10 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
     }
     if (op=="teleport") {
         const auto v=point(action.at("eye"));
+        if(action.contains("yaw")) yaw=action.at("yaw").get<float>();
+        if(action.contains("pitch")) pitch=action.at("pitch").get<float>();
+        if(!std::isfinite(yaw.value_or(0)) || !std::isfinite(pitch.value_or(0)))
+            throw std::invalid_argument("Nonfinite camera angle");
         eye[0]=v.x;
         eye[1]=v.y;
         eye[2]=v.z;
@@ -601,16 +727,21 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
     }
     TerrainSampler sample;
     if(op=="cameraAudit" || op=="voxel" || op=="ray" || op=="sample" || op=="projectTop") {
+        vgtrace::Scope capture("Acquire authoring sampler");
         sample=factory(op!="voxel");
         if(!sample) throw std::runtime_error("Requested backend has no authoring sampler");
     }
     before=session->contentGeneration();
     progress=std::make_shared<TerrainProgress>();
-    job=std::async(std::launch::async,[session,action,sample,dispatch,p=progress,op,n=index] {
+    vgtrace::mark("Script enqueue",index);
+    job=std::async(std::launch::async,[session,action,sample,dispatch,p=progress,op,n=index,frame] {
+        vgtrace::frame=frame;
+        vgtrace::Scope worker("Script execute",n);
         auto start=std::chrono::steady_clock::now();
         auto& store=session->terrain();
         bool ok=execute(action,store,*p,sample,dispatch);
         auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        worker.finish();
         auto s=store.stats();
         LOG_INFO("[TerrainScript] {} {} ok={} {:.3f} ms revision {} fine {} ancestors {} min {} max {} scratch {} hostPeak {} metadata {} disk {} reads {} writes {}",
                  n,op,ok,ms,store.generation(),p->finePages,p->ancestors,p->minimum,p->maximum,

@@ -1,4 +1,5 @@
 #include "material/geologySource.h"
+#include "renderer/passes/grassFields.h"
 #include <iostream>
 
 using namespace core::fields;
@@ -18,6 +19,53 @@ static U lookup(const std::vector<U>& words,Key k) {
         bucket=(bucket+1)&mask;
     }
     throw std::runtime_error("No terminating hash bucket");
+}
+
+static void checkCorrections() {
+    using namespace renderer::grass;
+    auto& db=library();
+    db=Library{};
+    Desc d;
+    d.name="Correction collisions";
+    d.role=Role::Vegetation;
+    d.fallback[0]=.5f;
+    const auto id=db.create(d);
+    CHECK(id);
+    std::vector<Write> edits(9);
+    for(int i=0;i<9;++i) {
+        edits[i].key.x=32*i; // force every key into bucket 0
+        edits[i].data[0][0]=1;
+    }
+    CHECK(db.apply(id,edits));
+    auto first=db.directory(id).front();
+    Page page;
+    CHECK(db.readRevision(id,first,page));
+    GrassFields fields;
+    GrassZones zones;
+    CHECK(fields.update(zones,0,0));
+    CHECK(fields.vegetation.buckets==32);
+    for(U i=0;i<9;++i) {
+        U payload=0;
+        std::memcpy(&payload,fields.bytes.data()+16*i+12,4);
+        CHECK(payload==512+256*i && fields.bytes.at(payload)==254);
+    }
+    d=db.get(id);
+    d.gpuPages=1;
+    CHECK(db.update(d) && fields.update(zones,0,0));
+    zones.plan(0,0,.25f,1);
+    CHECK(fields.update(zones,32,0));
+    auto chunks=zones.plan(0,0,.25f,2);
+    int dirty=0;
+    for(auto chunk:chunks) if(chunk.dirty) {
+        CHECK(chunk.x==-1 || chunk.x==0 || chunk.x==7 || chunk.x==8);
+        ++dirty;
+    }
+    CHECK(dirty==8); // both departing and incoming footprints only
+    edits[0].data[0][0]=.25f;
+    CHECK(db.apply(id,{edits[0]}) && !db.readRevision(id,first,page));
+    first=db.directory(id).front();
+    edits[0].data.fill(d.fallback);
+    CHECK(db.apply(id,{edits[0]}) && !db.readRevision(id,first,page));
 }
 
 int main(int argc,char** argv) try {
@@ -73,11 +121,15 @@ int main(int argc,char** argv) try {
         src.sync(settings);
         CHECK(src.generation==before+1 && settings.source==initialRevision);
         CHECK(settings.dirty.size()==1);
+        CHECK(src.regions.size()==1);
+        const int xyz[]={1,3,2}; // cell 57 = x + 4z + 16y
         for(int i=0;i<3;i++) {
-            const float edge=geology::origin[i]+4.f*(i-3)*geology::pitch;
-            CHECK(settings.dirty[0][i]<=edge-geology::pitch-48.f);
-            CHECK(settings.dirty[0][i+3]>=edge+5*geology::pitch+48.f);
+            const float center=geology::origin[i]+(4*(i-3)+xyz[i]+.5f)*geology::pitch;
+            CHECK(src.regions[0][i]==center-geology::pitch);
+            CHECK(src.regions[0][i+3]==center+geology::pitch);
         }
+        CHECK(settings.dirty[0]==src.regions[0]);
+        CHECK(settings.dirty[0][6]>=35.f && settings.dirty[0][6]<48.f);
         settings.dirty.clear();
         const auto ptr=lookup(words,key);
         return ptr ? words.at(ptr+57) : 0u;
@@ -86,11 +138,25 @@ int main(int argc,char** argv) try {
     CHECK(modify(.5f,3)==0x800000ffu);
     CHECK(modify(0.f,0)==0x80000000u);
     CHECK(modify(0.f,3)==0);
+    src.sync(settings);
+    CHECK(src.regions.empty());
+    // Repeated edits in a single render frame must publish only the final
+    // authoritative value. A newer revision at the same address wins.
+    for(int i=0;i<32;++i) {
+        Write edit{};
+        edit.key=key;
+        edit.data[57][0]=float(i+1)/32;
+        CHECK(db.apply(ids[0],{edit}));
+    }
+    src.sync(settings);
+    CHECK(settings.source==initialRevision && src.regions.size()==1);
+    CHECK(words.at(lookup(words,key)+57)==255);
     auto d=db.get(ids[0]); d.visible=false;
     CHECK(db.update(d));
     src.sync(settings);
     CHECK(settings.source!=initialRevision && !geology::bindings(db)[0]);
-    std::cout << "PASS: warm reuse, grass tint exclusion, regional edits, negative ownership, shared channels, layer removal\n";
+    checkCorrections();
+    std::cout << "PASS: grass collisions, camera eviction, revision rejection, warm reuse, grass tint exclusion, regional edits, negative ownership, shared channels, layer removal\n";
     return 0;
 } catch(const std::exception& e) {
     std::cerr << "FAIL: " << e.what() << '\n';

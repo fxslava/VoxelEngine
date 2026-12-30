@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ISOLITH / Meadow study</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#e5ebe2;background:#111713;font:16px/1.5 "Segoe UI",sans-serif}main{max-width:1220px;margin:auto;padding:2vw 4vw 6rem}
+header,nav,.line,.strip{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{padding-bottom:18px;border-bottom:1px solid #3b463d}header strong{letter-spacing:.22em}header span,.eyebrow,small{font:12px/1.5 Consolas,monospace;text-transform:uppercase;letter-spacing:.09em;color:#9daea1}
+a{color:#cbec98;text-decoration:none}a:hover{text-decoration:underline}h1,h2{font-family:Georgia,serif;font-weight:400;line-height:1.04;margin:16px 0}
+h1{font-size:clamp(38px,5.5vw,76px)}h2{font-size:36px;margin-top:55px}p{color:#b4c1b6;max-width:87ch}nav{justify-content:start;gap:6px;margin:25px 0 12px}
+button{color:inherit;background:#222d25;border:1px solid transparent;cursor:pointer;padding:9px 16px;border-radius:4px;font:inherit;font-size:14px}
+button:hover{border-color:#a9c49b}button[aria-pressed=true]{color:#142014;background:#cbe998}
+#stage{position:relative;overflow:hidden;--split:42%;background:#21281e;border-radius:5px}
+#stage img{width:100%;display:block}#left{position:absolute;inset:0;height:100%;clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+#stage:after{content:'';position:absolute;left:var(--split);background:white;top:0;bottom:0;width:2px;box-shadow:0 0 10px #000;pointer-events:none}
+#stage input{position:absolute;inset:0;width:100%;height:100%;opacity:0;margin:0;cursor:ew-resize}
+#stage:focus-within{outline:2px solid #cbe998}.tag{position:absolute;top:12px;padding:5px 12px;border-radius:3px;background:#101913da;color:white;font-size:13px;pointer-events:none}
+#l{left:12px}#r{right:12px}#choices{display:flex;overflow:auto;gap:8px;margin:12px 0}#choices button{padding:5px 10px;white-space:nowrap;min-width:60px}
+.strip{align-items:flex-start}.strip p{margin:0}.strip a{font-size:14px}
+table{width:100%;border-collapse:collapse;white-space:nowrap;font-variant-numeric:tabular-nums}th,td{text-align:right;border-bottom:1px solid #324036;padding:11px 8px}th:first-child,td:first-child{text-align:left}th{font-size:12px;color:#a0bda6;text-transform:uppercase;letter-spacing:.06em}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(360px,100%),1fr));gap:26px;margin:28px 0}
+article{border-top:1px solid #728575;padding-top:12px}article svg{width:100%;margin:12px 0;background:#19231c}article p{margin:.5rem 0}select{font:inherit;background:#273a29;color:inherit;padding:8px}
+.legend span{font-size:13px;margin-right:18px}footer{margin-top:45px;padding:20px 0;border-top:1px solid #3e503f}#editor{width:100%;border-radius:4px}small{display:block}
+@media(max-width:620px){main{padding:18px}button{padding:7px 10px}.tag{font-size:11px}header span{display:none}}
+</style>
+<main>
+<header><strong>ISOLITH</strong><span>15 / Procedural distribution</span><a href="integration/docs/w15-botany/index.html?bakes=../../../Wave15Vegetation/library&amp;field=../../../index.html">Explore all nine assets ↗</a></header>
+<h1>Mountain meadow</h1>
+<p>Compare the accepted grass renderer with a mixed planting of fescue, reeds, daisies, ferns, hazel and limestone. Drag across the image to reveal each pass. Select a frame below to follow the camera or brush.</p>
+<nav id="tabs"></nav>
+<div id="stage"><img id="right" alt="Selected editor capture"><img id="left" alt="Reference editor capture">
+<input id="split" type="range" min="0" max="100" value="42" aria-label="Comparison split"><b class="tag" id="l"></b><b class="tag" id="r"></b></div>
+<div id="choices"></div>
+<div class="strip"><p id="note"></p><a id="raw" target="_blank">Full frame ↗</a><a id="ui" target="_blank">Editor UI ↗</a></div>
+<div class="line"><h2>Flight measurements</h2><select id="scene" aria-label="Measurement scene"><option>Mountain</option><option>MountainCaves</option></select></div>
+<small>Intel UHD 630 · DX12 Release · Full lighting · 960 × 540 · frames 36–110</small>
+<div style="overflow:auto"><table><thead><tr><th>Variant</th><th>GPU pass</th><th>p95</th><th>Scene GPU</th><th>FPS</th><th>Patches</th><th>Plants¹</th><th>Local MiB</th></tr></thead><tbody id="rows"></tbody></table></div>
+<p>Time in milliseconds. Values are medians except the 95th percentile, FPS from mean frame time, and peak sampled process-local DXGI usage. ¹ Includes rocks and billboards. Procedural blade patches are counted separately.</p>
+<div class="grid"><article><div class="eyebrow">Vegetation GPU time · ms</div><div id="times"></div><p id="resources"></p></article>
+<article><div class="eyebrow">Mesh and billboard submissions · instances</div><div id="lods"></div><p id="stability"></p></article></div>
+<h2>Painting response</h2>
+<p id="latency"></p><p id="cost"></p>
+<h2>Distribution Asset inspector</h2>
+<p>In Asset Manager, double-click a distribution to inspect it. Use the channel picker to check surface normals, depth, cutout coverage or tint weights. Each sample has three independent meshes.</p>
+<a href="reports/inspect-visual/frame-45.png.ui.png"><img alt="Distribution inspector with the flowering grass preview" id="editor" loading="lazy" src="reports/inspect-visual/frame-45.png.ui.png"></a>
+<footer><div class="line"><a href="reports/summary.json">Measurement data ↗</a><a href="integration/docs/w15-paint.md">Brush guide ↗</a><a href="integration/docs/w15-vegetation.md">Method and limitations ↗</a></div></footer>
+</main>
+<script>
+const data=/*METRICS*/{}, $=id=>document.getElementById(id)
+const flight=[36,45,50,66,82,85,98,111], strokes=[39,52,66,87,98,112,122,136,155,169,181,195]
+const events=['Before','Painting','Density','Erasing','Erased','Undo','Redo','Restore','Tinting','Tint','Undo tint','Redo tint']
+const views=[
+['Flight','142-visual','import-visual','14.2 grass','15 meadow',flight,'Matched camera position. All specimens use the original Mountain suitability field.'],
+['LOD','import-visual','meadow-lod','Shaded','LOD diagnostic',flight,'Green, orange and blue are near, middle and far. Magenta marks the billboard range.'],
+['Brush','paint-visual','paint-visual','Before','Mountain',strokes,'Follow the wildflowers in the centre of the frame. The orange tint is shared across the mesh layers.'],
+['Caves','142-caves-visual','meadow-caves-visual','14.2 grass','15 meadow',flight,'MountainCaves at the same surface coordinates as the Mountain flight.'],
+['Cave brush','paint-caves-visual','paint-caves-visual','Before','MountainCaves',strokes,'A second editor replay with the MountainCaves snapshot.'],
+['Entrance','142-caves-entrance-visual','meadow-caves-entrance-visual','14.2 entrance','15 entrance',[45,80],'The placement source is the outdoor height surface. No new roots are seeded inside caves.'],
+['Excavation','excavate-visual','excavate-visual','Before cut','Edited surface',[66,85,110],'A subtract stroke cuts the existing surface. Roots are checked against the visible edited terrain.'],
+['Reload','import-visual','reload-visual','Original','Saved and reopened',[85],'The saved scene restores both painted fields and ten mesh assignments.']]
+function button(title,fn){const b=document.createElement('button');b.textContent=title;b.onclick=fn;return b}
+function mark(node,i){Array.from(node.children).forEach((b,j)=>b.setAttribute('aria-pressed',j===i))}
+function frame(dir,n){return 'reports/'+dir+'/frame-'+n+'.png'}
+function view(i){
+ const [title,a,b,al,bl,list,note]=views[i];mark($('tabs'),i);$('choices').replaceChildren()
+ function choose(j){
+ const n=list[j],isPaint=list===strokes
+ const ref=isPaint?([3,4].includes(j)?66:j>=8?136:39):i===6?50:i===7?36:n
+ $('left').src=frame(a,ref);$('right').src=frame(b,n)
+ $('l').textContent=isPaint?events[strokes.indexOf(ref)]:al
+ $('r').textContent=isPaint?events[j]+' · '+n:bl+' · '+n
+ $('raw').href=frame(b,n);$('ui').href=frame(b,n)+'.ui.png'
+ $('note').textContent=note;mark($('choices'),j)}
+ list.forEach((f,j)=>$('choices').append(button(list===strokes?events[j]:String(f),()=>choose(j))))
+ choose(list===strokes?9:i===1?3:0)
+ $('scene').selectedIndex=[3,4,5].includes(i)?1:0;stats()
+}
+$('split').oninput=e=>$('stage').style.setProperty('--split',e.target.value+'%')
+const names=['14.2 grass','15 grass','15 meadow']
+function plot(target,series,labels,colors){
+ const peak=Math.ceil(Math.max(...series.flat())),line=v=>v.map((y,i)=>[35+i*454/(v.length-1),143-127*y/peak].join(',')).join(' ')
+ $(target).innerHTML='<svg viewBox="0 0 504 168" role="img" aria-label="'+labels.join(', ')+'"><path stroke="#425246" d="M35 16H489 M35 79H489 M35 143H489"/><g fill="#b9c9b8" font-size="10"><text x="4" y="19">'+Math.ceil(peak)+'</text><text x="15" y="145">0</text><text x="35" y="158">36</text><text x="239" y="158">Frame</text><text x="472" y="158">110</text></g>'+series.map((v,i)=>'<polyline points="'+line(v)+'" fill="none" stroke="'+colors[i]+'" stroke-width="1.8"/>').join('')+'</svg><div class="legend">'+labels.map((n,i)=>'<span style="color:'+colors[i]+'">● '+n+'</span>').join('')+'</div>'
+}
+function stats(){
+ const a=data[$('scene').value],m=a[2],t=m.zones
+ $('rows').innerHTML=a.map((r,i)=>'<tr>'+[names[i],r.zones.Grass_Render.median.toFixed(2),r.zones.Grass_Render.p95.toFixed(2),r.zones.Scene.median.toFixed(2),r.fps,r.patches.median,r.instances.median,r.localMiB].map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')
+ plot('times',a.map(r=>r.passSeries),names,['#9dabab','#77ccff','#c6ed88'])
+ plot('lods',m.lods,['LOD 0','LOD 1','LOD 2','Billboards'],['#80e19d','#ffc355','#67b8ff','#ec86df'])
+ $('resources').textContent='The mixed pass adds '+m.meshMiB.toFixed(2)+' MiB of model and scratch buffers. Billboard draws take '+t['Vegetation billboard'].median.toFixed(3)+' ms at the median.'
+ $('stability').textContent='The median absolute change between adjacent frames is '+m.step.median+' instances. This includes changes in visibility. Each accepted candidate selects one representation.'
+ const cave=$('scene').selectedIndex===1, p=cave?data.cavePainting:data.painting
+ $('latency').textContent=(cave?'Without capture on MountainCaves':'Without capture on Mountain')+', first field changes after density, erase and color presses took '+['density','erase','color'].map(k=>p[k].press_to_first_revision_sample_ms.toFixed(1)).join(' / ')+' ms respectively. The timestamps measure editor response before display scanout.'
+ $('cost').textContent='Density and erase affected up to '+p.density.regional_chunks.peak+' of 1,024 chunks. Median field processing and upload took '+(p.density.processing_us.median/1000).toFixed(2)+' ms for density and '+(p.color.processing_us.median/1000).toFixed(2)+' ms for tint. Color changes invalidated '+p.color.regional_chunks.peak+' density chunks.'
+}
+$('scene').onchange=stats
+views.forEach((v,i)=>$('tabs').append(button(v[0],()=>view(i))))
+view(0)
+</script></html>

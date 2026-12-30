@@ -1,10 +1,10 @@
 // Included inside MaterialPass. All GPU state belongs to this editor instance.
 // Render graph submits in direct queue order. No fence or map is required to
 // decide what to bake, which slot to use, or which index updates to expose.
-static constexpr U gpuHeaderBytes=144;
+static constexpr U gpuHeaderBytes=192;
 static constexpr U gpuTableBytes=16+1048576u*16;
 static constexpr U gpuStateBytes=128u<<20;
-U gpuTraceBytes(const Record& r) const { return gpuHeaderBytes+r.readBytes-words*4+(r.decision.targetUs?36u:0u); }
+U gpuTraceBytes(const Record& r) const { return gpuHeaderBytes+r.readBytes-words*4+(r.decision.targetUs?timingBytes:0u); }
 
 #ifdef VOXEL_DX12_ONLY
 // Both stream variants are selected by LightingPass at the scene boundary.
@@ -15,7 +15,7 @@ struct StreamBuffers {
     Buffer plan,jobs,repairs,args;
     rhi::bindlessIndex state,jobWrite,jobRead,repairWrite,repairRead,argWrite;
     Microsoft::WRL::ComPtr<ID3D12CommandSignature> signature;
-    ID3D12PipelineState *compact=nullptr,*clearMap=nullptr,*publish=nullptr,*bakeArgs=nullptr,
+    ID3D12PipelineState *invalidate=nullptr,*compact=nullptr,*clearMap=nullptr,*publish=nullptr,*bakeArgs=nullptr,
                         *audit=nullptr,*initStamp=nullptr,*repair=nullptr,*detailArgs=nullptr;
     struct Stage { ID3D12PipelineState* pipeline; U groups; };
     std::vector<Stage> stages;
@@ -38,6 +38,7 @@ void createStream(std::vector<rhi::ShaderMacro> defines) {
     auto stage=[&](const char* name,const wchar_t* entry,U groups) {
         stream.stages.push_back({shader(name,entry,L"shaders/geoPlan.hlsl"),groups});
     };
+    stream.invalidate=shader("GPInvalidate",L"GPInvalidate",L"shaders/geoPlan.hlsl");
     stage("GPInit",L"GPInit",2048);
     stage("GPClear",L"GPClear",8192);
     stage("GPDirect",L"GPDirect",2048);
@@ -75,7 +76,8 @@ void createStream(std::vector<rhi::ShaderMacro> defines) {
     LOG_INFO("[MaterialGPU] reduction={} aggregate={} rawReadback=0 indirect=true",reduction,aggregate);
 }
 
-void executeStream(List* cmd,Ring& target,U listUav,bool reset) {
+void executeStream(rhi::d3d12CommandList& list,Ring& target,U listUav,bool reset) {
+    auto* cmd=list.getGraphicsCommandList();
     auto bindArgs=[&](U a,U b,U c,U d){
         U constants[]={a,b,c,d};
         cmd->SetComputeRoot32BitConstants(0,4,constants,0);
@@ -97,10 +99,12 @@ void executeStream(List* cmd,Ring& target,U listUav,bool reset) {
     auto stamp=[&](U i) {
         if(timing) cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,target.row.queryIndex+i);
     };
+    list.setMarker(190,130,80,"Material planning");
     uploadFields(target);
     barrier(cmd,table.getNative(),psRead,write);
     {
         rhi::GraphicsDetail time(cmd,"Material GPU planning");
+        stamp(8);
         sync();
         if(reset) {
             bindArgs(0,stream.state.index,tableWrite.index,0);
@@ -109,30 +113,52 @@ void executeStream(List* cmd,Ring& target,U listUav,bool reset) {
             run(stream.initStamp,2048);
         }
         bindArgs(listUav,stream.state.index,tableWrite.index,stream.jobWrite.index);
-        for(size_t i=reset?0:1;i<stream.stages.size();++i)
+        for(size_t i=reset?0:1;i<stream.stages.size();++i) {
+            // After GPClear, before GPDirect. GPInit has no owners to invalidate.
+            if(i==2) stamp(6);
+            if(i==2 && !reset && target.editCount) {
+                bindArgs(target.editView.index,stream.state.index,0,target.editCount);
+                run(stream.invalidate,(atlas.decoded.capacity()+255)/256);
+                bindArgs(listUav,stream.state.index,tableWrite.index,stream.jobWrite.index);
+            }
+            if(i==2) stamp(7);
             run(stream.stages[i].pipeline,stream.stages[i].groups);
+        }
         bindArgs(0,stream.state.index,0,stream.argWrite.index);
         run(stream.bakeArgs,1);
+        stamp(9);
     }
     barrier(cmd,stream.args.getNative(),write,indirect);
     barrier(cmd,stream.jobs.getNative(),write,csRead);
     barrier(cmd,pool.getNative(),psRead,write);
     barrier(cmd,heights.getNative(),psRead,write);
+    if(!vegetation.words.empty()) barrier(cmd,vegetationPages.getNative(),psRead,write);
     {
         rhi::GraphicsDetail time(cmd,"Material decode");
         bindArgs(stream.jobRead.index,target.fieldView.index,poolWrite.index,heightWrite.index);
-        cmd->SetPipelineState(bake);
+        cmd->SetPipelineState(fieldSource.stack.active()?authoredBake:bake);
         stamp(0);
+        list.setMarker(190,130,80,"Camera generation");
         invoke(0);
         stamp(1);
+        // Same generator, immutable field upload and atlas. Partition jobs
+        // in GPU memory and timestamp both domains without reading job IDs.
+        // GPCommit has assigned disjoint physical slots to each dispatch.
+        bindArgs(stream.jobRead.index|0x80000000u,target.fieldView.index,poolWrite.index,heightWrite.index);
+        stamp(4);
+        list.setMarker(190,130,80,"BrushFirst generation");
+        invoke(192);
+        stamp(5);
     }
     barrier(cmd,heights.getNative(),write,psRead);
+    if(!vegetation.words.empty()) barrier(cmd,vegetationPages.getNative(),write,psRead);
     barrier(cmd,stream.args.getNative(),indirect,write);
     {
         rhi::GraphicsDetail time(cmd,"Material index publication");
         sync();
         bindArgs(0,stream.state.index,tableWrite.index,0);
         run(stream.clearMap,4096);
+        list.setMarker(190,130,80,"Material directory scatter");
         run(stream.publish,(atlas.decoded.capacity()+255)/256);
         barrier(cmd,table.getNative(),write,psRead);
     }
@@ -141,21 +167,24 @@ void executeStream(List* cmd,Ring& target,U listUav,bool reset) {
         bindArgs(stream.jobRead.index,stream.state.index,stream.repairWrite.index,stream.argWrite.index);
         if(stream.audit) run(stream.audit,(atlas.decoded.capacity()+255)/256);
         stamp(2);
+        list.setMarker(190,130,80,"Material repairs");
         run(stream.repair,target.row.budget);
         run(stream.detailArgs,1);
         barrier(cmd,stream.args.getNative(),write,indirect);
         barrier(cmd,stream.repairs.getNative(),write,csRead);
-        cmd->SetPipelineState(detail);
+        list.setMarker(190,130,80,"Material gradients and AO");
+        cmd->SetPipelineState(fieldSource.stack.active()?authoredDetail:detail);
         for(U offset=0,i=0;offset<atlas.decoded.capacity();offset+=65535,++i) {
-            bindArgs(stream.repairRead.index,0,poolWrite.index,offset);
+            bindArgs(stream.repairRead.index,target.fieldView.index,poolWrite.index,offset);
             invoke(16*i);
         }
         stamp(3);
         if(timing) {
             auto* retired=target.time.getNative();
-            cmd->ResolveQueryData(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,target.row.queryIndex,4,retired,0);
+            cmd->ResolveQueryData(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,target.row.queryIndex,timeQueries,retired,0);
             barrier(cmd,stream.plan.getNative(),write,copySrc);
-            cmd->CopyBufferRegion(retired,32,stream.plan.getNative(),0,4);
+            cmd->CopyBufferRegion(retired,timeQueries*8,stream.plan.getNative(),0,4);
+            cmd->CopyBufferRegion(retired,timeQueries*8+4,stream.plan.getNative(),68,4);
             barrier(cmd,stream.plan.getNative(),copySrc,write);
         }
         barrier(cmd,pool.getNative(),write,psRead);

@@ -13,6 +13,10 @@
 #include "dxcompute/workerTimestamps.h"
 #include "core/graphicsOptions.h"
 #include <wrl/client.h>
+#ifdef ISOLITH_BUILT_BRUSH
+#include "terrainHeight.inc"
+#include "terrainBrush.inc"
+#endif
 #else
 #include "compute/cudaManager.h"
 #endif
@@ -21,7 +25,7 @@ namespace compute::svo {
 namespace {
 constexpr unsigned brick=32768, outputCapacity=brick*(1+sizeof(float));
 // A one-cell stencil reads six faces, not six complete neighbors. Keep
-// Clay's byte and residual layout and append XZY-ordered faces for Smooth.
+// Clay's byte and residual layout and append faces for both surface sweeps.
 constexpr unsigned face=32*32, inputCapacity=outputCapacity+6*face;
 static_assert(inputCapacity<=7*brick);
 using Parameters=TerrainBrushParams;
@@ -90,6 +94,7 @@ struct Worker {
         return ok;
     }
     bool init() {
+        vgtrace::Scope allocation("Brush queue and resources");
         D3D12_COMMAND_QUEUE_DESC desc{};
         desc.Type=D3D12_COMMAND_LIST_TYPE_COMPUTE;
         if(FAILED(device->CreateCommandQueue(&desc,IID_PPV_ARGS(&queue))) ||
@@ -166,6 +171,13 @@ struct Worker {
         return true;
     }
     bool compile(bool height) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+        pso.pRootSignature=root.Get();
+#ifdef ISOLITH_BUILT_BRUSH
+        if(height) pso.CS={terrainHeightBytecode,sizeof(terrainHeightBytecode)};
+        else pso.CS={terrainBrushBytecode,sizeof(terrainBrushBytecode)};
+#else
+        vgtrace::Scope compiler("Brush HLSL compile",height);
         wchar_t exe[32768];
         auto len=GetModuleFileNameW(nullptr,exe,32768);
         if(!len || len>=32768) return false;
@@ -177,9 +189,10 @@ struct Worker {
             if(errors) OutputDebugStringA(static_cast<const char*>(errors->GetBufferPointer()));
             return false;
         }
-        D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
-        pso.pRootSignature=root.Get();
+        compiler.finish();
         pso.CS={blob->GetBufferPointer(),blob->GetBufferSize()};
+#endif
+        vgtrace::Scope pipeline("Brush pipeline creation");
         return SUCCEEDED(device->CreateComputePipelineState(&pso,IID_PPV_ARGS(&program[height])));
     }
     bool run(const TerrainKernelInput* cmds,unsigned count,Parameters p,unsigned bytesIn,unsigned bytesOut) {
@@ -187,11 +200,13 @@ struct Worker {
         if((!root && !init()) || (!program[cmd.height] && !compile(cmd.height))) return false;
         void* data=nullptr;
         D3D12_RANGE empty{};
+        vgtrace::Scope uploadSpan("Brush upload",bytesIn*count);
         if(FAILED(input->Map(0,&empty,&data))) return false;
         for(unsigned i=0;i<count;++i)
             pack(static_cast<uint8_t*>(data)+i*bytesIn,cmds[i],bytesIn);
         D3D12_RANGE written{0,bytesIn*count};
         input->Unmap(0,&written);
+        uploadSpan.finish();
         if(FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),program[cmd.height].Get()))) return false;
         ComPtr<ID3D12Resource> staging; // retain upload through the fence below
         const auto& alpha=cmd.dab.projection.alpha;
@@ -234,6 +249,7 @@ struct Worker {
         }
         timestamps.retire("GPU Brush",cmd.height?"Height kernel + copy":"Voxel kernel + copy",signal);
         D3D12_RANGE read{0,bytesOut*count};
+        vgtrace::Scope download("Brush readback",bytesOut*count);
         if(FAILED(readback->Map(0,&read,&data))) return false;
         for(unsigned i=0;i<count;++i)
             unpack(cmds[i],static_cast<const uint8_t*>(data)+i*bytesOut,bytesOut);
@@ -337,6 +353,7 @@ struct Worker {
         if(!cmds || !count) return false;
         const auto& cmd=cmds[0];
         terrainTiming.dispatches+=count;
+        vgtrace::Scope dispatchSpan("Brush dispatch",count);
         TerrainStageTimer timer(terrainTiming.dispatch);
         std::lock_guard lock(guard);
         if(failed || !(cmd.pitch>0)) return false;
@@ -346,7 +363,8 @@ struct Worker {
         for(unsigned i=0;i<count;++i) {
             const auto& c=cmds[i];
             if(!c.input || !c.output || c.height!=cmd.height || c.pitch!=cmd.pitch ||
-               c.dab.tool!=cmd.dab.tool || c.dab.projection.alpha!=cmd.dab.projection.alpha) return false;
+               c.dab.tool!=cmd.dab.tool || c.dab.surfaceClay!=cmd.dab.surfaceClay ||
+               c.dab.projection.alpha!=cmd.dab.projection.alpha) return false;
         }
         const auto& d=cmd.dab;
         const auto& o=cmd.origin;
@@ -361,7 +379,9 @@ struct Worker {
         p.hardness=d.hardness; p.falloff=d.falloff;
         p.reference=d.reference; p.frequency=d.frequency;
         p.polarity=(d.invert!=(d.strength<0))?-1.f:1.f;
-        p.tool=uint32_t(d.tool); p.square=d.square && !ellipsoid;
+        // Opcode 13 is private to the kernels. The persisted tool remains ClayBuild.
+        const bool surface=clay && d.surfaceClay;
+        p.tool=surface ? 13u : uint32_t(d.tool); p.square=d.square && !ellipsoid;
         p.neighbors=cmd.neighbors; p.bottom=cmd.bottom;
         p.invRadiusSq=1.f/(d.radius*d.radius);
         if(ellipsoid || a.alpha) {
@@ -374,10 +394,18 @@ struct Worker {
             if(!p.width || !p.height || p.width>2048 || p.height>2048 ||
                p.width*p.height!=a.alpha->pixels.size() || !(a.scale>0)) return false;
             float angle=a.rotation*(3.141592653589793f/180.f);
-            float uv=.5f/(a.scale*d.radius);
+            if(!a.mapping.valid() || !std::isfinite(a.rotation)) return false;
+            float uv=.5f/(a.scale*(a.mapping.world?1.f:d.radius));
             p.cosScale=uv*std::cos(angle); p.sinScale=uv*std::sin(angle);
-            p.tx=a.tangent.x; p.ty=a.tangent.y; p.tz=a.tangent.z;
-            p.bx=a.bitangent.x; p.by=a.bitangent.y; p.bz=a.bitangent.z;
+            TerrainPoint u,v;
+            a.axes(u,v);
+            p.tx=u.x; p.ty=u.y; p.tz=u.z;
+            p.bx=v.x; p.by=v.y; p.bz=v.z;
+            if(a.mapping.world) {
+                p.worldMapping=1;
+                p.offsetU=a.mapping.offset[0];
+                p.offsetV=a.mapping.offset[1];
+            }
             p.gain=a.inverted ? -a.intensity : a.intensity;
             p.bias=a.inverted ? a.intensity : 0.f;
         }
@@ -385,7 +413,7 @@ struct Worker {
         failed=true;
         const bool smooth=d.tool==TerrainTool::Smooth;
         const unsigned bytesOut=cmd.height?1024*4:((clay || smooth)?outputCapacity:brick);
-        const unsigned bytesIn=cmd.height?1152*4:(smooth?inputCapacity:bytesOut);
+        const unsigned bytesIn=cmd.height?1152*4:((smooth || surface)?inputCapacity:bytesOut);
 #ifdef VOXEL_DX12_ONLY
         if(!run(cmds,count,p,bytesIn,bytesOut)) return false;
 #else
@@ -404,6 +432,11 @@ TerrainDispatch makeTerrainDispatch(void* device, bool integratedProfile) {
                                           1,TerrainDabBatch::maxBricks);
     const auto heightLimit=core::graphicsOption("ISOLITH_HEIGHT_BATCH",limit,1,TerrainDabBatch::maxBricks);
     worker->batchLimit=(std::max)(limit,heightLimit);
+#ifdef ISOLITH_BUILT_BRUSH
+    // At editor initialization, before a preview can depend on this queue.
+    // This does not dispatch a dummy stroke or change the measurement start.
+    if(!worker->init() || !worker->compile(false)) worker->failed=true;
+#endif
     if(worker->batchLimit>1) return TerrainDabBatch{limit,[worker](const TerrainKernelInput* cmds,unsigned count) {
         return worker->execute(cmds,count);
     },heightLimit};

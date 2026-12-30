@@ -7,9 +7,12 @@
 #ifdef VOXEL_DX12_ONLY
 #include "dxcompute/sectionClip.h"
 #include "material/geologySource.h"
+#include "material/vegetationUpload.h"
+#include "material/meadowTile.h"
 #endif
 #include "material/terrainMaterialView.h"
 #include "core/graphicsOptions.h"
+#include "core/pageIdFeedback.h"
 #include "compute/svo/wave41Trace.h"
 #include "renderer/passes/iRenderPass.h"
 #include "renderer/terrainDiagnostics.h"
@@ -41,9 +44,16 @@ class MaterialPass {
     const U scheduler=core::graphicsOption("ISOLITH_GEO_SCHEDULER",0,0,2);
     const bool distanceTrace=core::graphicsOption("ISOLITH_GEO_DISTANCE",0,0,1)!=0;
     const bool strategies=gpuDriven;
+    // This controls dirty material job order only. Retain the old material
+    // comparison flag for existing replay scripts without coupling mesh refresh.
+    const bool editCoverage=core::graphicsOption(std::getenv("ISOLITH_MATERIAL_EDIT_COVERAGE")
+        ? "ISOLITH_MATERIAL_EDIT_COVERAGE" : "ISOLITH_GEO_EDIT_COVERAGE",1,0,1)!=0;
     const bool demo=strategies && wave6::readout::label() && !distanceTrace;
     const U bandWords=distanceTrace?32u*6*(strategies?16:12):0;
     wave6::streaming::Controller controller;
+    bool traceUma=false, traceP7a=false;
+    wave6::streaming::BrushFirst brushFirst;
+    static constexpr U timeQueries=10, timingBytes=timeQueries*8+8;
     std::ofstream motionBands,policyLog;
     U feedbackBytes=(words+5+bandWords)*4;
     U heatBytes=0;
@@ -51,6 +61,7 @@ class MaterialPass {
     std::string heatPrefix;
     std::ofstream bands;
     U pixelWidth=0,pixelHeight=0,pixelWords=0;
+    U viewportPixels=0;
     static constexpr U batchSize=2048; // Legacy latent and CUDA storage.
     static constexpr U dispatchPages=16384;
     const U movingBudget=core::graphicsOption("ISOLITH_GEO_MOVING_BATCH",0,1,65535);
@@ -81,7 +92,14 @@ class MaterialPass {
         U completeChains=0,readyChains=0,readBytes=0;
         uint64_t chainUs=0;
         wave6::streaming::Decision decision;
-        U queryIndex=0;
+        U queryIndex=0, cameraGrant=0, editGrant=0;
+        float cameraUs=0,editUs=0,invalidateUs=0,gpuPlanUs=0;
+        U editStats[12]{};
+        U supply=0,currentMisses=0,cameraJobs=0,dirtyCandidates=0,renew=0,reserve=0;
+        U width=0,height=0,reset=0,editRegions=0,stackBytes=0,generator=0;
+        U density=0,autoLod=0,refinement=0,decode=0,octaves=0;
+        float tiling=0,tpp=0,lodBias=0;
+        float priorEstimate=0,nextEstimate=0,editDispatchUs=0;
         float detailUs=0;
     };
     struct Ring {
@@ -95,10 +113,14 @@ class MaterialPass {
         std::vector<Key> removedKeys;
         wave6::Settings layout;
 #ifdef VOXEL_DX12_ONLY
-        Buffer fields,repairs;
+        Buffer fields,repairs,editBounds;
+        rhi::bindlessIndex editView;
+        U editCount=0;
         std::vector<rhi::bindlessIndex> jobSlices;
         rhi::bindlessIndex fieldView,repairView;
-        uint64_t fieldRevision=0;
+        uint64_t fieldRevision=0, vegetationRevision=0;
+        Buffer foliageStaging, foliage;
+        rhi::bindlessIndex foliageView,foliageUpload;
 #endif
     };
     graphicsDevice* device;
@@ -108,9 +130,16 @@ class MaterialPass {
     bool policy=true;
 #ifdef VOXEL_DX12_ONLY
     wave6::GeologySource fieldSource;
-    Buffer heights;
+    Buffer heights, vegetationPages, meadowGpu, meadowStaging;
+    wave6::MeadowTile tile;
+    rhi::bindlessIndex tileView;
+    bool triedTile=false;
+    Ring* tileFence=nullptr;
+    wave6::VegetationUpload vegetation;
+    rhi::bindlessIndex vegetationRead,vegetationWrite;
     rhi::bindlessIndex heightRead,heightWrite;
-    ID3D12PipelineState *bake=nullptr,*detail=nullptr;
+    ID3D12PipelineState *bake=nullptr,*detail=nullptr,*authoredBake=nullptr,*authoredDetail=nullptr;
+    int activeGenerator=0;
     int quality=-1;
     float radius=0;
     std::vector<Key> repairs;
@@ -195,7 +224,13 @@ class MaterialPass {
         if(traceTerrainOwners()) feedbackDefines.push_back({L"ISOLITH_GEO_OWNERS",L"1"});
         if(traceTerrainDepth()) feedbackDefines.push_back({L"ISOLITH_GEO_DEPTH",L"1"});
         if(strategies) {
-            controller.initialize();
+            D3D12_FEATURE_DATA_ARCHITECTURE architecture{};
+            const bool uma=SUCCEEDED(device->getNativeDevice()->CheckFeatureSupport(
+                D3D12_FEATURE_ARCHITECTURE,&architecture,sizeof architecture)) && architecture.UMA;
+            traceUma=uma;
+            controller.initialize(uma);
+            LOG_INFO("[BrushFirst] generation_us={} preparation_us={} combined_us={}",
+                     brushFirst.generationUs,brushFirst.preparationUs,brushFirst.combinedUs);
             feedbackDefines.push_back({L"W6_MOTION",L"1"});
         }
         if(distanceTrace) feedbackDefines.push_back({L"ISOLITH_GEO_DISTANCE",L"1"});
@@ -231,7 +266,7 @@ class MaterialPass {
         U count=device->getSettings().frameCount;
 #ifdef VOXEL_DX12_ONLY
         decode=manager->getComputePSO("W6Decode",{core::getAssetFullPath(L"shaders/w6Material.hlsl"),L"Decode",L"cs_6_2",{}});
-        D3D12_QUERY_HEAP_DESC q{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,(strategies?4u:2u)*count,0};
+        D3D12_QUERY_HEAP_DESC q{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,(strategies?timeQueries:2u)*count,0};
         core::throwIfFailed(device->getNativeDevice()->CreateQueryHeap(&q,IID_PPV_ARGS(&queries)),__FILE__,__LINE__);
         device->getMainQueue()->getNativeQueue()->GetTimestampFrequency(&frequency);
 #endif
@@ -243,7 +278,7 @@ class MaterialPass {
                 allocate("Material f.feedback",f.feedback,feedbackBytes+heatBytes,readback,copyDst);
 
 #ifdef VOXEL_DX12_ONLY
-            if(strategies) allocate("Retired generation cost",f.time,demo?48:40,readback,copyDst);
+            if(strategies) allocate("Retired generation cost",f.time,timingBytes+16,readback,copyDst);
             if(!gpuDriven) {
             allocate("Material f.jobs",f.jobs,batchSize*sizeof(wave6::Job),upload,D3D12_RESOURCE_STATE_GENERIC_READ);
             f.jobView=raw(f.jobs);
@@ -281,7 +316,15 @@ class MaterialPass {
             trace<<"frame,requested,active,hits,generated,pending,misses,gpu_us,latent_bytes,decoded_bytes,index_bytes,scratch_bytes,traffic_bytes,feedback_overflow,"
                    "exact_requests,exact_hits,roots,capacity_deficit,evicted,invalidated,refreshed,"
                    "visible_pixels,exact_pixels,fallback_pixels,uncovered_pixels,detail_pages,height_bytes,pool_slots,index_patches,cpu_metadata_bytes,chunk_edge,chunk_capacity,chunk_live,spill_chunks,spill_pages,chunk_clears,chunk_bytes,spill_bytes,request_keys,request_limit,readback_bytes,"
-                   "budget,admitted,published,direct_published,feedback_frames,latency_sum_frames,latency_max_frames,cpu_plan_us,elapsed_us,useful_published,retained_published,retained_pending\n";
+                   "budget,admitted,published,direct_published,feedback_frames,latency_sum_frames,latency_max_frames,cpu_plan_us,elapsed_us,useful_published,retained_published,retained_pending,"
+                   "camera_grant,edit_grant,camera_bake_us,edit_bake_us,invalidate_us,gpu_plan_us,shared_detail_us,"
+                   "edit_jobs,dirty_remaining,reinvalidated,recent_rebake,visible_dirty,visible_refreshed,visible_age_frames,visible_latency_frames,"
+                   "boundary_pending,boundary_refreshed,hidden_pending,published_edit_frame,"
+                   "uma,generator,stack_bytes,width,height,density,tiling,auto_lod,tpp,lod_bias,refinement,octaves,reduction,"
+                   "decode,reset,edit_regions,policy,target_us,available_us,estimate_us,prior_grant,raw_grant,limit_grant,"
+                   "deadband_grant,ramped_grant,supply,current_misses,retained_misses,camera_jobs,current_jobs,support_jobs,"
+                   "dirty_candidates,renew_limit,support_reserve,dirty_evicted,edit_dispatch_us,camera_charge_us,"
+                   "camera_bake_us_per_page,camera_charge_us_per_page,retire_estimate_before_us,retire_estimate_after_us\n";
         }
         if(traceTerrainOwners() && (!trace.is_open() || !inspect))
             throw std::runtime_error("ISOLITH_GEO_OWNERS requires material coverage and trace");
@@ -370,24 +413,37 @@ class MaterialPass {
         if(strategies && r.decision.targetUs) {
             // The editor already retired this graphics frame before ring reuse.
             // These are only historical observations. No wait or query polling.
-            const auto* ticks=static_cast<const uint64_t*>(f.time.mapForRead(demo?48:36));
+            const auto* ticks=static_cast<const uint64_t*>(f.time.mapForRead(demo?timingBytes+12:timingBytes));
             if(!ticks) throw std::runtime_error("Retired generation costs unavailable");
-            const auto count=static_cast<const U*>(static_cast<const void*>(ticks+4))[0];
-            r.micros=float(double(ticks[1]-ticks[0])*1.e6/frequency);
-            r.detailUs=float(double(ticks[3]-ticks[2])*1.e6/frequency);
+            const auto* jobs=static_cast<const U*>(static_cast<const void*>(ticks+timeQueries));
+            const U count=jobs[0], cameraJobs=jobs[1];
+            if(cameraJobs>count || cameraJobs>r.cameraGrant || count-cameraJobs>r.editGrant)
+                throw std::runtime_error("Generation count exceeded domain grant");
+            auto duration=[&](U i) {return float(double(ticks[i+1]-ticks[i])*1.e6/frequency);};
+            r.cameraUs=duration(0);
+            r.detailUs=duration(2);
+            r.editDispatchUs=duration(4);
+            r.editUs=count>cameraJobs?duration(4):0;
+            r.invalidateUs=f.editCount?duration(6):0;
+            r.gpuPlanUs=duration(8);
+            r.micros=r.cameraUs+r.editUs;
             if(demo) {
-                const auto* bins=static_cast<const U*>(static_cast<const void*>(ticks+4))+1;
+                const auto* bins=jobs+2;
                 const U visible=bins[0]+bins[1]+bins[2];
                 wave6::readout::validPercent=visible?100.f*(bins[0]+bins[1])/visible:-1.f;
                 wave6::readout::generationUs=r.micros+r.detailUs;
             }
             f.time.unmapAfterRead();
             if(count>r.budget) throw std::runtime_error("Generation count exceeded grant");
-            controller.retire(count,r.micros+r.detailUs,r.budget,r.decision.targetUs);
+            brushFirst.retire(cameraJobs,count-cameraJobs,r.cameraUs,r.editUs,r.detailUs,r.invalidateUs);
+            r.priorEstimate=controller.traceEstimate();
+            controller.retire(cameraJobs,r.cameraUs+r.detailUs*cameraJobs/std::max(count,1u),
+                              r.cameraGrant,r.decision.targetUs);
+            r.nextEstimate=controller.traceEstimate();
             if(policyLog.is_open()) {
                 const auto& d=r.decision;
-                policyLog<<r.frame<<','<<U(d.policy)<<','<<d.targetUs<<','<<d.capacity<<','<<count
-                         <<','<<r.micros<<','<<r.detailUs<<','<<d.estimate<<','<<d.motion.linear
+                policyLog<<r.frame<<','<<U(d.policy)<<','<<d.targetUs<<','<<r.cameraGrant<<','<<cameraJobs
+                         <<','<<r.cameraUs<<','<<r.detailUs*cameraJobs/std::max(count,1u)<<','<<d.estimate<<','<<d.motion.linear
                          <<','<<d.motion.angular<<','<<d.motion.pixels<<','<<d.bias<<'\n';
             }
         } else if(!gpuDriven && r.generated){
@@ -421,11 +477,19 @@ class MaterialPass {
                 const U* h=counters+2;
                 r.generated=r.published=r.admitted=h[0];
                 r.requested=h[1]; r.hits=h[2]; r.overflows+=h[3]+h[33];
-                r.evicted=h[6]; r.pending=h[7]-r.published;
+                r.invalidated=h[16]; r.refreshed=r.published-h[17];
+                std::copy_n(h+36,12,r.editStats);
+                if(h[17]>r.cameraGrant || r.refreshed>r.editGrant || r.refreshed!=h[36] ||
+                   h[37]!=h[40]+h[44]+h[46] || h[41]+h[45]>h[36] ||
+                   h[36]>h[19] || h[36]+h[37]>h[18] || h[17]>h[7])
+                    throw std::runtime_error("Invalid BrushFirst publication counters");
+                r.supply=h[5]; r.currentMisses=h[13]; r.cameraJobs=h[17];
+                r.dirtyCandidates=h[18]; r.renew=h[19]; r.reserve=h[20];
+                r.evicted=h[6]; r.pending=(h[7]-h[17])+h[37];
                 r.exact=uniqueKeys; r.exactHits=h[8]; r.backlog=h[9];
                 r.unfunded=h[10]; r.direct=h[11]; r.retained=h[14];
                 r.repaired=h[32]; r.active=h[34]; r.patches=h[34];
-                if(h[4]!=uniqueKeys || r.published>r.budget || r.published>h[7] ||
+                if(h[4]!=uniqueKeys || r.published>r.budget || r.published>h[7]+h[18] ||
                    r.active>atlas.decoded.capacity() || r.repaired>r.active)
                     throw std::runtime_error("Invalid GPU material counters");
             }
@@ -449,7 +513,26 @@ class MaterialPass {
                  <<','<<uniqueKeys<<','<<capacity<<','<<(gpuDriven?gpuTraceBytes(r):r.readBytes)
                  <<','<<r.budget<<','<<r.admitted<<','<<r.published<<','<<r.direct<<','<<r.feedbackFrames
                  <<','<<r.latencySum<<','<<r.maxLatency<<','<<r.planUs<<','<<microsSince(started)
-                 <<','<<useful<<','<<r.retained<<','<<r.backlog<<'\n';
+                 <<','<<useful<<','<<r.retained<<','<<r.backlog
+                 <<','<<r.cameraGrant<<','<<r.editGrant<<','<<r.cameraUs<<','<<r.editUs<<','<<r.invalidateUs
+                 <<','<<r.gpuPlanUs<<','<<r.detailUs;
+            for(U value:r.editStats) trace<<','<<value;
+            const auto& d=r.decision;
+            const auto charge=r.cameraUs+r.detailUs*r.cameraJobs/std::max(r.generated,1u);
+            const auto pages=float(r.cameraJobs);
+            const U currentJobs=r.cameraJobs-std::min(r.cameraJobs,r.retained);
+            trace<<','<<U(traceUma)<<','<<r.generator<<','<<r.stackBytes<<','<<r.width<<','<<r.height
+                 <<','<<r.density<<','<<r.tiling<<','<<r.autoLod<<','<<r.tpp<<','<<r.lodBias
+                 <<','<<r.refinement<<','<<r.octaves<<','<<reduction<<','<<r.decode<<','<<r.reset<<','<<r.editRegions
+                 <<','<<U(d.policy)<<','<<d.targetUs<<','<<d.availableUs<<','<<d.estimate
+                 <<','<<d.previous<<','<<d.raw<<','<<d.limited<<','<<d.afterBand<<','<<d.capacity
+                 <<','<<r.supply<<','<<r.currentMisses<<','<<(gpuDriven?r.requested-r.hits-r.currentMisses:0u)
+                 <<','<<r.cameraJobs<<','<<currentJobs<<','<<(gpuDriven?currentJobs-r.direct:0u)
+                 <<','<<r.dirtyCandidates<<','<<r.renew<<','<<r.reserve
+                 <<','<<(gpuDriven?r.dirtyCandidates-r.refreshed-r.editStats[1]:0u)
+                 <<','<<r.editDispatchUs<<','<<charge<<','<<(pages?r.cameraUs/pages:0.f)
+                 <<','<<(pages?charge/pages:0.f)<<','<<r.priorEstimate<<','<<r.nextEstimate;
+            trace<<'\n';
         }
         r={};
     }
@@ -571,12 +654,16 @@ class MaterialPass {
 #endif
     }
 #ifdef VOXEL_DX12_ONLY
-    void prepareGeology() {
-        if(!bake) {
+    void prepareGeology(const GrassSettings& grass) {
+        auto& settings=wave6::settings;
+        if(!bake || activeGenerator!=settings.generator) {
             const char* choice=std::getenv("ISOLITH_GEO_GENERATOR");
-            const std::string generator=choice?choice:"P14b";
+            const std::string generator=settings.generator==2?"P7a":settings.generator==1?"P14b":choice?choice:"P14b";
             if(generator!="P14b" && generator!="P7a")
                 throw std::invalid_argument("ISOLITH_GEO_GENERATOR must be P14b or P7a");
+            if(bake) ++settings.source;
+            activeGenerator=settings.generator;
+            traceP7a=generator=="P7a";
             const auto shader=generator=="P7a"?L"shaders/geoBakeP7a.hlsl":L"shaders/geoBake.hlsl";
             bake=manager->getComputePSO(generator=="P7a"?"GeoBakeP7a":"GeoBake",
                 {core::getAssetFullPath(shader),L"Bake",L"cs_6_2",{}});
@@ -587,7 +674,14 @@ class MaterialPass {
                 atlas.decoded.capacity(),recipe.tiling,recipe.texelsPerPixel,recipe.refinement,
                 gpuDriven?reduction*reduction:1);
             detail=manager->getComputePSO("GeoDetail",{core::getAssetFullPath(L"shaders/geoDetail.hlsl"),L"Detail",L"cs_6_2",{}});
-            if(!bake || !detail) throw std::runtime_error("Geology pipeline unavailable");
+            authoredBake=manager->getComputePSO(generator=="P7a"?"GeoAssetsP7a":"GeoAssets",
+                {core::getAssetFullPath(shader),L"Bake",L"cs_6_2",{{L"GEO_AUTHORED",L"1"}}});
+            authoredDetail=manager->getComputePSO("GeoDetailAssets",
+                {core::getAssetFullPath(L"shaders/geoDetail.hlsl"),L"Detail",L"cs_6_2",{{L"GEO_AUTHORED",L"1"}}});
+            if(!bake || !detail || !authoredBake || !authoredDetail)
+                throw std::runtime_error("Geology pipeline unavailable");
+        }
+        if(!heights.getNative()) {
             const auto slots=atlas.decoded.capacity();
             allocate("Geology height",heights,slots*256,local,psRead,true);
             heightRead=raw(heights);
@@ -599,14 +693,89 @@ class MaterialPass {
             LOG_INFO("[Geology] allocation pool={} height={} table={}",alloc(pool),alloc(heights),alloc(table));
             LOG_INFO("[Geology] {} slots, {} bytes albedo/detail and {} bytes heights",slots,pool.getSize(),heights.getSize());
         }
-        fieldSource.sync(wave6::settings);
+        fieldSource.sync(settings);
+        vegetation.sync(settings,fieldSource,grass,isolith::vegetation::revision(),isolith::vegetation::resolve);
+        if(settings.vegetation && !vegetationPages.getNative()) {
+            const U bytes=wave6::VegetationUpload::stride*atlas.decoded.capacity();
+            allocate("Vegetation material page records",vegetationPages,bytes,local,psRead,true);
+            vegetationRead=raw(vegetationPages);
+            vegetationWrite=raw(vegetationPages,true);
+            LOG_INFO("[VegetationMaterial] {} bytes, {} layers, {} input bytes",bytes,
+                     vegetation.words.front(),vegetation.words.size()*4);
+        }
+    }
+    void uploadVegetation(List* cmd,Ring& f) {
+        if(tileFence==&f) {
+            // Reusing this allocator proves its upload has retired.
+            scratch-=meadowStaging.getSize();
+            meadowStaging.destroy();
+            tileFence=nullptr;
+        }
+        if(vegetation.words.empty()) return;
+        if(!triedTile && wave6::settings.vegetationStyle>0 && wave6::settings.vegetationStyle!=5 && wave6::settings.vegetationStyle!=6) {
+            triedTile=true;
+            const char* path=std::getenv("ISOLITH_VEGETATION_TILE");
+            if(path && *path) {
+                try { tile=wave6::MeadowTile::load(path); }
+                catch(const std::exception& e) { LOG_WARN("[Meadow] {}. Keeping the analytic footprint.",e.what()); }
+            }
+            if(tile.side) {
+                const U bytes=U(4*tile.payload.size());
+                allocate("Meadow source",meadowStaging,bytes,upload,D3D12_RESOURCE_STATE_GENERIC_READ);
+                allocate("Meadow tile",meadowGpu,bytes,local,copyDst);
+                tileView=raw(meadowGpu);
+                scratch+=meadowGpu.getSize()+meadowStaging.getSize();
+                memcpy(meadowStaging.map(),tile.payload.data(),bytes);
+                meadowStaging.unmap();
+                cmd->CopyBufferRegion(meadowGpu.getNative(),0,meadowStaging.getNative(),0,bytes);
+                barrier(cmd,meadowGpu.getNative(),copyDst,psRead);
+                tileFence=&f;
+                std::vector<U>().swap(tile.payload);
+                LOG_INFO("[Meadow] tile={} levels={} alpha={} localBytes={}",tile.side,tile.levels,tile.alpha,bytes);
+            } else LOG_WARN("[Meadow] No cluster tile loaded. Analytic coverage remains available.");
+        }
+        if(f.vegetationRevision==vegetation.generation) return;
+        // The retired ring can resize. Keep pixel shader texture taps local
+        // even on discrete GPUs. No fence, CPU readback or descriptor reuse
+        // across in-flight frames.
+        if(vegetation.words.size()>(UINT32_MAX-65535u)/4)
+            throw std::length_error("Vegetation snapshot exceeds DX12 address range");
+        const U bytes=U(vegetation.words.size())*4;
+        growUpload(f.foliageStaging,f.foliageUpload,bytes,"Vegetation material staging");
+        memcpy(f.foliageStaging.map(),vegetation.words.data(),bytes);
+        f.foliageStaging.unmap();
+        if(f.foliage.getSize()<bytes) {
+            if(f.foliage.getSize()) {
+                scratch-=f.foliage.getSize();
+                device->getRegistry()->free(f.foliageView);
+                descriptors.erase(std::remove_if(descriptors.begin(),descriptors.end(),
+                    [&](auto v){ return v.index==f.foliageView.index; }),descriptors.end());
+                f.foliage.destroy();
+            }
+            allocate("Vegetation material inputs",f.foliage,U(f.foliageStaging.getSize()),local,copyDst);
+            scratch+=f.foliage.getSize();
+            f.foliageView=raw(f.foliage);
+            LOG_INFO("[VegetationMaterial] frame-ring input {} bytes plus matching staging",f.foliage.getSize());
+        } else barrier(cmd,f.foliage.getNative(),psRead,copyDst);
+        cmd->CopyBufferRegion(f.foliage.getNative(),0,f.foliageStaging.getNative(),0,bytes);
+        barrier(cmd,f.foliage.getNative(),copyDst,psRead);
+        f.vegetationRevision=vegetation.generation;
+        f.row.traffic+=bytes;
     }
     void uploadFields(Ring& f) {
         if(f.fieldRevision==fieldSource.generation) return;
-        const U bytes=U(fieldSource.words.size())*4;
+        const auto& tail=fieldSource.stack.words;
+        const size_t count=fieldSource.words.size()+tail.size();
+        if(count>(UINT32_MAX-65535u)/4) throw std::length_error("Material field buffer exceeds DX12 address range");
+        const U bytes=U(count)*4;
         growUpload(f.fields,f.fieldView,bytes,"Geology fields");
-        memcpy(f.fields.map(),fieldSource.words.data(),bytes);
+        auto dst=static_cast<U*>(f.fields.map());
+        memcpy(dst,fieldSource.words.data(),fieldSource.words.size()*4);
+        if(!tail.empty()) memcpy(dst+fieldSource.words.size(),tail.data(),tail.size()*4);
         f.fields.unmap();
+        if(!f.fieldRevision && std::getenv("ISOLITH_GEO_AUDIT"))
+            LOG_INFO("[LayerUpload] fields={} stack={} buffer={} bytes",fieldSource.words.size()*4,
+                     tail.size()*4,f.fields.getSize());
         f.fieldRevision=fieldSource.generation;
         f.row.traffic+=bytes;
     }
@@ -645,10 +814,11 @@ class MaterialPass {
         memcpy(f.repairs.map(),repairs.data(),repairs.size()*16);
         f.repairs.unmap();
         barrier(cmd,pool.getNative(),psRead,write);
-        cmd->SetPipelineState(detail);
+        uploadFields(f);
+        cmd->SetPipelineState(fieldSource.stack.active()?authoredDetail:detail);
         rhi::GraphicsDetail time(cmd,"Geology gradients and AO");
         for(U offset=0;offset<repairs.size();offset+=65535) {
-            U constants[]={f.repairView.index,0,poolWrite.index,offset};
+            U constants[]={f.repairView.index,f.fieldView.index,poolWrite.index,offset};
             cmd->SetComputeRoot32BitConstants(0,4,constants,0);
             vgtrace::dispatch(cmd,std::min(65535u,U(repairs.size())-offset),1,1);
         }
@@ -665,6 +835,7 @@ class MaterialPass {
         if(geology) {
             uploadFields(f);
             barrier(cmd,heights.getNative(),psRead,write);
+            if(!vegetation.words.empty()) barrier(cmd,vegetationPages.getNative(),psRead,write);
         } else {
         // Layout edits retire the old descriptor and resource on this
         // frame's graphics fence. The common 32-wide case costs 5 MiB.
@@ -709,7 +880,7 @@ class MaterialPass {
         barrier(cmd,pool.getNative(),psRead,write);
         U constants[]={f.jobView.index,geology?f.fieldView.index:latentView.index,poolWrite.index,geology?heightWrite.index:0u};
         cmd->SetComputeRoot32BitConstants(0,4,constants,0);
-        cmd->SetPipelineState(geology?bake:decode);
+        cmd->SetPipelineState(geology?(fieldSource.stack.active()?authoredBake:bake):decode);
         cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2*slot);
         {
             rhi::GraphicsDetail decodeQuery(cmd,"Material decode");
@@ -719,7 +890,10 @@ class MaterialPass {
             }
         }
         cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2*slot+1);
-        if(geology) barrier(cmd,heights.getNative(),write,psRead);
+        if(geology) {
+            barrier(cmd,heights.getNative(),write,psRead);
+            if(!vegetation.words.empty()) barrier(cmd,vegetationPages.getNative(),write,psRead);
+        }
         cmd->ResolveQueryData(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2*slot,2,f.time.getNative(),0);
         barrier(cmd,pool.getNative(),write,psRead);
 #else
@@ -774,7 +948,7 @@ public:
             for(auto& f:frames)finish(*f);
         for(auto i:descriptors)device->getRegistry()->free(i);
     }
-    void bind(LightingData& l,U)const{
+    void bind(LightingData& l,U ring)const{
         auto& s=wave6::settings;
         l.w6Pool=poolView.index;l.w6Table=tableView.index;
         l.w6Enabled=s.enabled;l.w6View=U(s.view);l.w6Grid={s.ox,s.oy,s.oz,s.step/16.f};
@@ -782,13 +956,26 @@ public:
         if(s.geology && s.enabled) {
             l.w6Enabled=2;
             l.geoHeight=heightRead.index;
+            if(s.vegetation && !vegetation.words.empty() && !frames.empty()) {
+                auto& f=*frames[ring%frames.size()];
+                if(f.vegetationRevision==vegetation.generation) {
+                    l.vegViews={vegetationRead.index,vegetationWrite.index,f.foliageView.index,U(1+(wave6::reviewVegetationView<0 ? s.vegetationView : wave6::reviewVegetationView))};
+                    l.vegDistance={s.vegetationNear,s.vegetationFar,float(s.vegetationLod),s.vegetationStrength};
+                    l.vegControls={s.vegetationVariation,s.vegetationNormal,s.vegetationRough,0};
+                    l.vegBoost={s.vegetationBoostStart,s.vegetationBoostEnd,s.vegetationBoost,s.vegetationGrazing};
+                    l.vegTexture={tile.side?tileView.index:0u,tile.side,tile.levels,U(s.vegetationStyle)};
+                    l.vegGrainParams={s.granuleSize,s.granuleIntensity,s.clusterVariation,s.albedoVariation};
+                    l.vegMorph={s.vegetationMicro,s.geologySuppression,tile.inverseWidth,tile.alpha};
+                    l.vegStatsParams={s.vegetationFarLod,s.vegetationExtremeLod,s.soilInfluence,s.hueVariation};
+                }
+            }
             l.geoQuality=U(s.aoQuality);
             l.geoIsolated=s.isolated();
             auto az=s.azimuth*.01745329252f,el=s.elevation*.01745329252f;
             l.geoLight={std::sin(az)*std::cos(el),std::sin(el),std::cos(az)*std::cos(el),s.specular};
             l.geoBump={s.normals?s.bump:0,s.intensity[0],float(s.density),s.tiling};
             l.geoLayerBump=DirectX::XMFLOAT4(s.intensity.data()+1);
-            l.geoFootprint={s.texelsPerPixel,s.lodBias,float(s.refinement),s.automaticLod?1.f:0.f};
+            l.geoFootprint={s.texelsPerPixel,s.lodBias,float(s.refinement),wave6::reviewMaterialLevel>=0 ? -1.f-wave6::reviewMaterialLevel : s.automaticLod?1.f:0.f};
             l.geoAO={s.aoStrength,s.aoDirect,s.aoRadius,s.ambient};
         }
 #endif
@@ -808,8 +995,20 @@ public:
         }
         if(!wide && s.geology && s.refinement)
             throw std::invalid_argument("Extended geology LODs require wide material feedback");
-        if(traceTerrainOwners() || distanceTrace) {
-            if(frames.empty()) {
+        const core::FeedbackGrid grid{ctx.renderWidth,ctx.renderHeight,gpuDriven?reduction:1u};
+        if(!grid.valid()) throw std::invalid_argument("Invalid material feedback grid");
+        const bool resized=viewportPixels!=grid.packedPixels();
+        viewportPixels=grid.packedPixels();
+        // Render resolution changes only after the direct queue has drained.
+        // Consume trace rows with the *producing* dimensions. Never reuse
+        // previous-view requests in the CPU planner after a resize.
+        if(resized && (!gpuDriven || traceTerrainOwners() || distanceTrace)) {
+            for(auto& prior:frames) finish(*prior);
+            demand.clear();
+        }
+        if(resized && (traceTerrainOwners() || distanceTrace)) {
+            const size_t oldBytes=feedbackBytes+heatBytes;
+            {
                 pixelWidth=ctx.renderWidth;
                 pixelHeight=ctx.renderHeight;
                 pixelWords=traceTerrainOwners()?(traceTerrainDepth()?2u:1u):0u;
@@ -828,14 +1027,21 @@ public:
                         p=parsed.ptr+(parsed.ptr!=end);
                     }
                 }
-                const uint64_t bytes=feedbackBytes+(pixelWords?4*(3*capacity+area*pixelWords):0);
+                const uint64_t bytes=(words+5ull+bandWords)*4+(pixelWords?4*(3*capacity+area*pixelWords):0);
                 const uint64_t extra=heatFrames.empty()?0:4*area;
                 if(bytes+extra>UINT32_MAX) throw std::invalid_argument("Material trace too large");
                 feedbackBytes=U(bytes);
                 heatBytes=U(extra);
             }
-            if(pixelWidth!=ctx.renderWidth || pixelHeight!=ctx.renderHeight)
-                throw std::invalid_argument("Material source tracing requires a fixed resolution");
+            const size_t newBytes=feedbackBytes+heatBytes;
+            if(!frames.empty()) {
+                scratch=scratch-oldBytes+newBytes;
+                for(auto& prior:frames) if(prior->feedback.getSize()<newBytes) {
+                    scratch=scratch-prior->feedback.getSize()+newBytes;
+                    prior->feedback.destroy();
+                    allocate("Material f.feedback",prior->feedback,U(newBytes),readback,copyDst);
+                }
+            }
         }
         if(frames.empty()) { initialize(); started=Clock::now(); }
         U slot=ctx.frameIndex%U(frames.size());
@@ -844,7 +1050,7 @@ public:
         auto inv=DirectX::XMMatrixInverse(nullptr,ctx.viewMatrix);
         DirectX::XMStoreFloat4(&light.cameraPos,inv.r[3]);bind(light,slot);
 #ifdef VOXEL_DX12_ONLY
-        if(s.geology) prepareGeology();
+        if(s.geology) prepareGeology(ctx.grass);
 #endif
         const U feedbackFrame=f.row.frame;
         const bool current=gpuDriven?(finish(f),false):readDemand(f,light);
@@ -857,6 +1063,13 @@ public:
             if(!s.geology || !wide) throw std::runtime_error("GPU residency requires native wide geology");
             s.dirty.clear();
 #ifdef VOXEL_DX12_ONLY
+            f.editCount=U(fieldSource.regions.size());
+            if(f.editCount) {
+                const U bytes=f.editCount*sizeof(fieldSource.regions.front());
+                growUpload(f.editBounds,f.editView,bytes,"Geology changed cell support");
+                memcpy(f.editBounds.map(),fieldSource.regions.data(),bytes);
+                f.editBounds.unmap();
+            }
             reset|=quality!=s.aoQuality || radius!=s.aoRadius;
             quality=s.aoQuality; radius=s.aoRadius;
 #endif
@@ -921,8 +1134,10 @@ public:
         const auto planUs=microsSince(planStart);
         // Changes to the field, layout, seed or gain invalidate baked colors.
         // Ordinary residency changes only wake incomplete footprints.
-        reset|=changed;
-        if(reset) ++revision;
+        // Preserve the GPU owner map on local edits. The tint consumer
+        // still needs a new revision even for a same-slot publication.
+        if(!gpuDriven) reset|=changed;
+        if(reset || changed) ++revision;
         if(gpuDriven || reset || batch.count) ++publication;
         f.row={frame,s.requested,s.active,s.hits,s.generated,s.pending,feedbackBytes};
         if(heatBytes && heatFrames.count(frame)) f.row.traffic+=heatBytes;
@@ -930,9 +1145,30 @@ public:
         if(gpuDriven) f.row.traffic=trace.is_open()?gpuTraceBytes(f.row):0;
         f.row.planUs=gpuDriven?controllerUs:planUs;
         f.row.decision=decision;
-        f.row.queryIndex=slot*4;
-        if(decision.targetUs) f.row.traffic+=36;
-        f.row.budget=budget;
+        if(trace.is_open()) {
+            f.row.width=ctx.renderWidth; f.row.height=ctx.renderHeight;
+            f.row.decode=s.decode; f.row.reset=reset;
+            f.row.density=s.density; f.row.tiling=s.tiling;
+            f.row.autoLod=s.automaticLod; f.row.tpp=s.texelsPerPixel;
+            f.row.lodBias=s.lodBias; f.row.refinement=s.refinement; f.row.octaves=s.octaves;
+#ifdef VOXEL_DX12_ONLY
+            f.row.generator=traceP7a?2u:1u;
+            f.row.stackBytes=U(4*(fieldSource.stack.words.size()+vegetation.words.size()));
+            f.row.editRegions=f.editCount;
+#endif
+        }
+        f.row.queryIndex=slot*timeQueries;
+        if(decision.targetUs) f.row.traffic+=timingBytes;
+#ifdef VOXEL_DX12_ONLY
+        if(gpuDriven) {
+            // Reserve room only when unthrottled camera demand alone could
+            // fill the entire indirect job buffer. Production never hits it.
+            budget=std::min(budget,dispatchPages-1);
+            f.row.editGrant=brushFirst.grant(budget,dispatchPages,f.editCount!=0);
+        }
+#endif
+        f.row.cameraGrant=budget;
+        f.row.budget=budget+f.row.editGrant;
         f.row.admitted=atlas.admitted;
         f.row.feedbackFrames=current?frame-feedbackFrame:0;
         if(policy) {
@@ -961,40 +1197,46 @@ public:
         graph.addPass<Data>("Material_Residency",[&](rgBuilder& builder,Data& data){
             data.world=builder.getTexture("GBuffer_WorldPos");builder.readCompute(data.world);
             data.hash=builder.createBuffer("MaterialHash",bufferDesc::structured(words*2,4,true));
-            const auto samples=gpuDriven?((ctx.renderWidth+reduction-1)/reduction)*((ctx.renderHeight+reduction-1)/reduction):0;
-            data.list=builder.createBuffer("MaterialKeys",bufferDesc::structured(feedbackBytes/4+std::max(heatBytes/4,4u*samples),4,true));
+            const uint64_t tail=std::max<uint64_t>(heatBytes/4,gpuDriven?4ull*grid.area():0ull);
+            const uint64_t elements=feedbackBytes/4+tail;
+            if(elements>UINT32_MAX/4) throw std::invalid_argument("Material feedback exceeds address range");
+            data.list=builder.createBuffer("MaterialKeys",bufferDesc::structured(U(elements),4,true));
             if(traceTerrainDepth()) {
                 data.depth=builder.getBuffer("TraceOwnerDepth");
                 builder.writeCompute(data.depth);
             }
             builder.writeCompute(data.hash);builder.writeCompute(data.list);
-        },[this,ctx,slot,batch,reset](const Data& data,rgExecutionContext& rg,d3d12CommandList& list){
+        },[this,ctx,slot,batch,reset,grid,resized](const Data& data,rgExecutionContext& rg,d3d12CommandList& list){
             auto& target=*frames[slot];
             auto cmd=list.getGraphicsCommandList();
             list.setComputeRootSignature(root);
             list.bindComputeBindlessHeaps(device->getRegistry()->getHeap());
+#ifdef VOXEL_DX12_ONLY
+            if(wave6::settings.geology) uploadVegetation(cmd,target);
+#endif
             LightingData light{}; light.cameraPos=target.camera; bind(light,slot);
             const auto viewInverse=DirectX::XMMatrixInverse(nullptr,ctx.viewMatrix);
             DirectX::XMStoreFloat4(&light.cine[0],viewInverse.r[2]);
             DirectX::XMStoreFloat4(&light.cine[1],DirectX::XMVectorScale(viewInverse.r[0],1/DirectX::XMVectorGetX(ctx.projMatrix.r[0])));
             DirectX::XMStoreFloat4(&light.cine[2],DirectX::XMVectorScale(viewInverse.r[1],1/DirectX::XMVectorGetY(ctx.projMatrix.r[1])));
             if(gpuDriven) {
-                light.cine[4]={float(U(target.row.decision.policy)),target.row.decision.bias,0.f,0.f};
+                const U planFlags=(resized?1u:0u)|(editCoverage?2u:0u);
+                light.cine[4]={float(U(target.row.decision.policy)),target.row.decision.bias,
+                               wave6::settings.decode?float(target.row.editGrant):0.f,float(planFlags)};
                 light.cine[3]={float(target.row.frame),float(atlas.decoded.capacity()),
-                               wave6::settings.decode?float(target.row.budget):0.f,0.f};
+                               wave6::settings.decode?float(target.row.cameraGrant):0.f,0.f};
                 memcpy(&light.cine[3].w,&wave6::settings.seed,sizeof(U));
             }
             auto cb=ctx.dynamicBuffers->allocate(ctx.frameIndex,sizeof(light),256);
             memcpy(cb.cpuAddress,&light,sizeof(light));
             cmd->SetComputeRootConstantBufferView(3,cb.gpuAddress);
             U constants[]={rg.getSrvIndex(data.world),rg.getUavIndex(data.hash),rg.getUavIndex(data.list),
-                           ctx.renderWidth|(ctx.renderHeight<<16)};
+                           grid.packedPixels()};
             cmd->SetComputeRoot32BitConstants(0,4,constants,0);
             rhi::GraphicsDetail feedbackQuery(cmd,"Material feedback");
             cmd->SetPipelineState(clear);vgtrace::dispatch(cmd,capacity/64,1,1);
             D3D12_RESOURCE_BARRIER uav{};uav.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;vgtrace::barriers(cmd,1,&uav);
-            const U width=8*(gpuDriven?reduction:1);
-            const U gx=(ctx.renderWidth+width-1)/width,gy=(ctx.renderHeight+width-1)/width;
+            const U gx=grid.groupsX(),gy=grid.groupsY();
             cmd->SetPipelineState(gather);vgtrace::dispatch(cmd,gx,gy,1);
             feedbackQuery.finish();
 #ifdef VOXEL_DX12_ONLY
@@ -1005,7 +1247,7 @@ public:
                     cmd->SetPipelineState(stream.compact);
                     vgtrace::dispatch(cmd,gx,gy,1);
                 }
-                executeStream(cmd,target,constants[2],reset);
+                executeStream(list,target,constants[2],reset);
             } else
 #endif
             {
@@ -1051,7 +1293,7 @@ public:
                 if(demo) {
                     auto* counters=rg.getResource(data.list)->getNative();
                     barrier(cmd,counters,write,copySrc);
-                    cmd->CopyBufferRegion(target.time.getNative(),36,counters,(words+2)*4,12);
+                    cmd->CopyBufferRegion(target.time.getNative(),timingBytes,counters,(words+2)*4,12);
                     barrier(cmd,counters,copySrc,write);
                 }
             }

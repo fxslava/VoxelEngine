@@ -16,6 +16,8 @@ struct W6Material {
 #ifndef W6_RESOLVE_ONLY
     float rawHeight;
     uint palette;
+    uint coarseSlot;
+    float3 albedoDelta;
 #endif
 };
 
@@ -106,6 +108,12 @@ W6Material w6ResolveLevel(float3 world,float request,out bool missing,out float 
         if(w6Filter(world,coarse,b)) {
             if(!valid) { level=float(coarse); return b; }
             f=smoothstep(0,1,f);
+#ifndef W6_RESOLVE_ONLY
+            // Both owners are known complete. Retain them so each level
+            // composes vegetation with its own underlying material.
+            a.coarseSlot=b.slot;
+            a.albedoDelta=b.color.rgb-a.color.rgb;
+#endif
             a.color=lerp(a.color,b.color,f);
             a.relief=lerp(a.relief,b.relief,f);
             a.masks=lerp(a.masks,b.masks,f);

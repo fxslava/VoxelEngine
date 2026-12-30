@@ -65,9 +65,35 @@ namespace core {
         field("darkenSpeed", c.darkenSpeed, .05, 12);
     }
 
-    inline void readCinematic(const nlohmann::json& j, CinematicSettings& c) {
+    template<class Settings, class Visitor>
+    void environmentFields(Settings& e, Visitor field) {
+        field("enabled",e.enabled,0,1);
+        field("sunHaloRadius",e.sunHaloRadius,.1,90);
+        field("sunHaloFalloff",e.sunHaloFalloff,.1,12);
+        field("attenuation",e.attenuation,0,4);
+        field("moonAzimuth",e.moonAzimuth,0,360);
+        field("moonElevation",e.moonElevation,-90,90);
+        field("moonDiameter",e.moonDiameter,.1,15);
+        field("moonColor",e.moonColor,0,1);
+        field("moonVisible",e.moonVisible,0,1);
+        field("moonLighting",e.moonLighting,0,1);
+        field("moonIntensity",e.moonIntensity,0,8);
+        field("phase",e.phase,0,1);
+        field("moonHalo",e.moonHalo,0,5);
+        field("moonHaloRadius",e.moonHaloRadius,.1,90);
+        field("moonHaloFalloff",e.moonHaloFalloff,.1,12);
+        field("zenith",e.zenith,0,1);
+        field("horizon",e.horizon,0,1);
+        field("nightBrightness",e.nightBrightness,0,4);
+        field("stars",e.stars,0,8);
+        field("bounce",e.bounce,0,2);
+        field("bounceStrength",e.bounceStrength,0,4);
+    }
+
+    template<class Fields>
+    void readLightingFields(const nlohmann::json& j, Fields fields) {
         if (!j.is_object()) return;
-        cinematicFields(c, [&](const char* key, auto& value, double lo, double hi) {
+        fields([&](const char* key, auto& value, double lo, double hi) {
             using T = std::decay_t<decltype(value)>;
             auto it = j.find(key);
             if (it == j.end()) return;
@@ -89,16 +115,21 @@ namespace core {
                 value = next;
             }
         });
+    }
+
+    inline void readCinematic(const nlohmann::json& j, CinematicSettings& c) {
+        readLightingFields(j,[&](auto visit){ cinematicFields(c,visit); });
         c.fogNear = (std::min)(c.fogNear, c.fogDistance - 1);
         c.minEV = (std::min)(c.minEV, c.maxEV);
         c.lowPercentile = (std::min)(c.lowPercentile, c.highPercentile - .01f);
     }
 
     inline nlohmann::json writeLighting(const LightingSettings& s) {
-        nlohmann::json cine;
+        nlohmann::json cine, environment;
+        environmentFields(s.environment,[&](const char* key,const auto& v,double,double){ environment[key]=v; });
         cinematicFields(s.cine, [&](const char* key, const auto& value, double, double) { cine[key] = value; });
         return {
-            {"cine", std::move(cine)},
+            {"cine", std::move(cine)}, {"environment",std::move(environment)},
             {"enabled", s.enabled}, {"azimuth", s.azimuth}, {"elevation", s.elevation}, {"sunIntensity", s.sunIntensity},
             {"temperature", s.temperature}, {"colorOverride", s.colorOverride}, {"sunColor", s.sunColor},
             {"shadows", s.shadows}, {"resolution", s.resolution}, {"cascades", s.cascades},
@@ -139,6 +170,12 @@ namespace core {
             }
             values = next;
         };
+        if (auto it=j.find("environment"); it!=j.end() && it->is_object()) {
+            // A preset is a one-time edit. Persist the resulting parameters.
+            if (auto id=it->find("preset"); id!=it->end() && id->is_number_integer() && *id>=1 && *id<=5)
+                s.applyEnvironment(id->get<int>());
+            readLightingFields(*it,[&](auto visit){ environmentFields(s.environment,visit); });
+        }
         scalar("azimuth", s.azimuth, 0, 360);
         scalar("elevation", s.elevation, -12, 90);
         if (auto cine = j.find("cine"); cine != j.end()) readCinematic(*cine, s.cine);

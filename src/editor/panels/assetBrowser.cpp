@@ -3,6 +3,15 @@
 #include "assets/assetManager.h"
 #include "assets/materialLibrary.h"
 #include "core/logger.h"
+#include "core/assetInput.h"
+#include "editor/fileDialog.h"
+#include "scene/sceneComponents.h"
+#ifdef VOXEL_DX12_ONLY
+#include "material/proceduralAssets.h"
+#include "editor/vegetationAsset.h"
+#endif
+#include <cmath>
+#include <tuple>
 #include "editor/thumbnailCache.h"
 
 #include <imgui.h>
@@ -24,6 +33,9 @@ namespace {
 
     editor::AssetKind classify(const std::string& extension) {
         if (extension == ".gltf" || extension == ".glb")  return editor::AssetKind::Mesh;
+#ifdef VOXEL_DX12_ONLY
+        if (extension == ".isomat") return editor::AssetKind::Geology;
+#endif
         if (extension == ".mat")                          return editor::AssetKind::Material;
         if (extension == ".png"  || extension == ".jpg"  ||
             extension == ".jpeg" || extension == ".tga"  ||
@@ -34,6 +46,9 @@ namespace {
 
     const char* kindLabel(editor::AssetKind kind) {
         switch (kind) {
+        case editor::AssetKind::Distribution: return "DIST";
+        case editor::AssetKind::Geology:   return "GEO";
+        case editor::AssetKind::Technical: return "CSG";
         case editor::AssetKind::Mesh:      return "MESH";
         case editor::AssetKind::Material:  return "MAT";
         case editor::AssetKind::Texture:   return "TEX";
@@ -45,6 +60,9 @@ namespace {
 
     ImU32 kindColor(editor::AssetKind kind) {
         switch (kind) {
+        case editor::AssetKind::Distribution: return IM_COL32(45,126,83,255);
+        case editor::AssetKind::Geology:   return IM_COL32(122,99,81,255);
+        case editor::AssetKind::Technical: return IM_COL32(50,119,124,255);
         case editor::AssetKind::Mesh:      return IM_COL32( 62, 116, 168, 255);
         case editor::AssetKind::Material:  return IM_COL32(168, 122,  62, 255);
         case editor::AssetKind::Texture:   return IM_COL32(140,  98, 168, 255);
@@ -97,70 +115,132 @@ namespace editor {
         materials = materialLibrary;
         thumbnails = thumbnailCache;
         root = std::move(contentRoot);
+#ifdef VOXEL_DX12_ONLY
+        flora::initialize();
+#endif
         rescan();
     }
 
     void AssetBrowser::rescan() {
         catalogue.clear();
+        firstMesh.reset(); meshCount=0;
         scanError.clear();
         scanned = true;
 
-        const fs::path assetRoot = fs::path(root) / "assets";
-
-        std::error_code error;
-        if (!fs::exists(assetRoot, error) || !fs::is_directory(assetRoot, error)) {
-            scanError = "No 'assets' directory under " + fs::absolute(fs::path(root), error).string();
-            LOG_WARN("[Editor] Asset browser: {}", scanError);
-            return;
-        }
-
-        fs::recursive_directory_iterator it(
-            assetRoot, fs::directory_options::skip_permission_denied, error);
-        const fs::recursive_directory_iterator end;
-
-        for (; it != end; it.increment(error)) {
-            if (error) {
-                LOG_WARN("[Editor] Asset browser: skipping an unreadable entry ({}).", error.message());
-                error.clear();
-                continue;
-            }
-
-            if (!it->is_regular_file(error) || error) {
-                error.clear();
-                continue;
-            }
-
-            const fs::path& path = it->path();
-
+        documentRevision = distributionRevision = 0;
+        auto paths = core::AssetManager::catalogueFiles(root);
+        paths.insert(paths.end(), imports.begin(), imports.end());
+        for (const auto& path : paths) {
+            const fs::path file(path);
             AssetEntry entry;
-            entry.extension   = toLower(path.extension().string());
-            entry.kind        = classify(entry.extension);
-            entry.displayName = path.stem().string();
-            entry.sizeBytes   = it->file_size(error);
-            if (error) {
-                entry.sizeBytes = 0;
-                error.clear();
-            }
-
-            fs::path relative = fs::relative(path, fs::path(root), error);
-            if (error) {
-                relative = path;
-                error.clear();
-            }
-
-            entry.relativePath = relative.generic_string();
-            entry.uri          = "file://" + entry.relativePath;
-
+            entry.extension = toLower(file.extension().string());
+            entry.kind = classify(entry.extension);
+            // Scene archives and private journals are not runtime assets.
+            if (entry.kind == AssetKind::Other) continue;
+            entry.displayName = file.stem().string();
+            std::error_code ec;
+            entry.sizeBytes = fs::file_size(core::assetInput(fs::path(root) / file),ec);
+            if (ec) entry.sizeBytes = 0;
+            entry.relativePath = file.generic_string();
+            entry.uri = "file://" + entry.relativePath;
+            if (!find(entry.uri)) catalogue.push_back(std::move(entry));
+        }
+#ifdef VOXEL_DX12_ONLY
+        for (unsigned i=0; i<unsigned(core::VoxelPrimitiveKind::Count); ++i) {
+            if (core::toVoxelPrimitiveKind(i)==core::VoxelPrimitiveKind::Mesh) continue;
+            const auto* name = core::kVoxelPrimitiveKindNames[i];
+            AssetEntry entry;
+            entry.displayName = name;
+            entry.kind = AssetKind::Technical;
+            entry.uri = std::string("technical://") + name;
+            entry.relativePath = "Technical Assets";
             catalogue.push_back(std::move(entry));
         }
-
-        std::sort(catalogue.begin(), catalogue.end(), [](const AssetEntry& a, const AssetEntry& b) {
-            if (a.kind != b.kind) return static_cast<int>(a.kind) < static_cast<int>(b.kind);
-            return toLower(a.displayName) < toLower(b.displayName);
+        refreshDocument();
+#else
+        std::sort(catalogue.begin(),catalogue.end(),[](const auto& a, const auto& b) {
+            return std::tie(a.kind,a.displayName)<std::tie(b.kind,b.displayName);
         });
+#endif
+    }
 
-        LOG_INFO("[Editor] Asset browser catalogued {} file(s) under '{}'.",
-                 catalogue.size(), assetRoot.generic_string());
+    void AssetBrowser::remember(const std::string& path) {
+        const auto uri = "file://" + fs::path(path).generic_string();
+        if (!find(uri)) {
+            imports.push_back(path);
+            rescan();
+        }
+        selectedUri = uri;
+    }
+
+    void AssetBrowser::syncGeometry(const geometry::Library& library) {
+        // Scene libraries are append-only and their assets are immutable.
+        auto first = library.assets.empty() ? nullptr : library.assets.begin()->second;
+        if (meshCount==library.assets.size() && firstMesh==first) return;
+        firstMesh=first;
+        meshCount=library.assets.size();
+        catalogue.erase(std::remove_if(catalogue.begin(),catalogue.end(),
+            [](const AssetEntry& e) { return bool(e.embedded); }), catalogue.end());
+        for (auto& [id,asset] : library.assets) {
+            AssetEntry entry;
+            entry.embedded=asset;
+            entry.uri="geometry://"+id;
+            entry.relativePath=asset->source+"   "+id;
+            entry.displayName=fs::u8path(asset->source).stem().u8string()+
+                (asset->solid ? " (Solid) " : " (Static) ")+id.substr(id.size()-6);
+            entry.kind=asset->solid ? AssetKind::Technical : AssetKind::Mesh;
+            catalogue.push_back(std::move(entry));
+        }
+        if (selectedUri.rfind("geometry://",0)==0 && !find(selectedUri)) selectedUri.clear();
+        if (spawnRequest.embedded && library.resolve(spawnRequest.uri)!=spawnRequest.embedded) {
+            spawnPending=false;
+            spawnRequest={};
+        }
+    }
+
+    bool AssetBrowser::selectGeometry(const std::string& id, bool place) {
+        const auto* item=find("geometry://"+id);
+        if (!item) return false;
+        selectedUri=item->uri;
+        filter=int(item->kind)+1;
+        searchBuffer[0]=0;
+        if (place) { spawnRequest=*item; spawnPending=true; }
+        return true;
+    }
+
+    void AssetBrowser::refreshDocument() {
+#ifdef VOXEL_DX12_ONLY
+        namespace mat = isolith::materials;
+        if (distributionRevision != isolith::vegetation::revision()) {
+            distributionRevision=isolith::vegetation::revision();
+            catalogue.erase(std::remove_if(catalogue.begin(),catalogue.end(),
+                [](const AssetEntry& e){return e.kind==AssetKind::Distribution;}),catalogue.end());
+            for(auto& [uri,d]:flora::library()) {
+                AssetEntry entry;
+                entry.uri=uri;
+                entry.kind=AssetKind::Distribution;
+                entry.displayName=d.asset.name;
+                entry.relativePath=uri;
+                catalogue.push_back(std::move(entry));
+            }
+        }
+        if (documentRevision == mat::revision()) return;
+        documentRevision = mat::revision();
+        catalogue.erase(std::remove_if(catalogue.begin(),catalogue.end(),
+            [](const AssetEntry& e) { return e.geologyId != 0; }), catalogue.end());
+        for (const auto& asset : mat::current().assets) {
+            AssetEntry entry;
+            entry.displayName = asset.name;
+            entry.kind = AssetKind::Geology;
+            entry.uri = "geology://" + core::uuidToString(asset.id);
+            entry.geologyId = asset.id;
+            entry.relativePath = "Embedded in scene";
+            catalogue.push_back(std::move(entry));
+        }
+        std::sort(catalogue.begin(),catalogue.end(),[](const auto& a, const auto& b) {
+            return std::tie(a.kind,a.displayName)<std::tie(b.kind,b.displayName);
+        });
+#endif
     }
 
     const AssetEntry* AssetBrowser::find(const std::string& uri) const {
@@ -170,9 +250,19 @@ namespace editor {
     }
 
     void AssetBrowser::requestLoad(const AssetEntry& entry) {
-        if (!assets) return;
+        if (!assets || entry.embedded) return;
 
         switch (entry.kind) {
+        case AssetKind::Distribution:
+#ifdef VOXEL_DX12_ONLY
+            flora::inspect(entry.uri);
+#endif
+            break;
+        case AssetKind::Geology:
+            geologyRequest = entry.uri;
+            break;
+        case AssetKind::Technical:
+            break;
         case AssetKind::Mesh:
             assets->loadMeshAsync(entry.uri);
             break;
@@ -184,7 +274,7 @@ namespace editor {
             break;
         case AssetKind::Heightmap:
             // The import panel owns validation and the explicit replacement decision.
-            terrainPath = (fs::path(root) / entry.relativePath).string();
+            terrainPath = core::assetInput(fs::path(root) / entry.relativePath).string();
             break;
         case AssetKind::Other:
             LOG_WARN("[Editor] No loader for '{}'.", entry.extension);
@@ -201,12 +291,17 @@ namespace editor {
     }
 
     bool AssetBrowser::matchesFilter(const AssetEntry& entry) const {
+        if (filter && int(entry.kind)+1 != filter && !(entry.embedded && filter==int(AssetKind::Mesh)+1)) return false;
         if (searchBuffer[0] == '\0') return true;
         return toLower(entry.displayName).find(toLower(searchBuffer)) != std::string::npos;
     }
 
     void AssetBrowser::draw(bool* open) {
-        if (!ImGui::Begin("Content Browser", open)) {
+        refreshDocument();
+#ifdef VOXEL_DX12_ONLY
+        flora::drawInspector(*this);
+#endif
+        if (!ImGui::Begin(title, open)) {
             ImGui::End();
             return;
         }
@@ -255,34 +350,69 @@ namespace editor {
     }
 
     void AssetBrowser::drawToolbar() {
-        if (ImGui::Button("Rescan")) {
-            rescan();
+        static const char* types[] = {"All assets", "Geological materials", "Technical Assets",
+                                      "Meshes", "Materials", "Textures", "Heightmaps", "Distribution Assets"};
+        ImGui::SetNextItemWidth(168);
+        ImGui::Combo("##type",&filter,types,IM_ARRAYSIZE(types));
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(148);
+        ImGui::InputTextWithHint("##search","Search assets",searchBuffer,sizeof searchBuffer);
+        if (ImGui::GetContentRegionAvail().x > 615) ImGui::SameLine();
+        if (ImGui::Button("Open...")) {
+            const auto path = openFileDialog(ImGui::GetMainViewport()->PlatformHandleRaw,"Open asset",
+#ifdef VOXEL_DX12_ONLY
+                "Assets\0*.obj;*.isomesh;"
+#else
+                "Assets\0"
+#endif
+                "*.isomat;*.glb;*.gltf;*.mat;*.png;*.jpg;*.jpeg;*.bmp;*.tga;*.r16;*.r32;*.raw\0");
+            if (!path.empty()) {
+                auto ext=toLower(fs::u8path(path).extension().string());
+                if (ext==".obj" || ext==".isomesh") {
+                    geometryPath=path;
+                    return;
+                }
+                remember(path);
+                if (const auto* entry = find(selectedUri)) {
+                    requestLoad(*entry);
+                    filter = int(entry->kind)+1;
+                    searchBuffer[0]=0;
+                    if (entry->kind==AssetKind::Mesh) {
+                        spawnRequest=*entry;
+                        spawnPending=true;
+                    }
+                }
+            }
         }
-
         ImGui::SameLine();
-        if (ImGui::Button("New Material")) {
-            createMaterial();
+        if (ImGui::Button("Rescan")) rescan();
+#ifdef VOXEL_DX12_ONLY
+        if(auto* item=find(selectedUri); item && (item->embedded || item->kind==AssetKind::Distribution)) {
+            ImGui::SameLine();
+            if(item->embedded) {
+                if(ImGui::Button("Convert to Distribution")) flora::inspect(*item->embedded);
+            } else if(ImGui::Button("Inspect Distribution")) flora::inspect(item->uri);
         }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Create a default material under assets/materials/, "
-                              "then drag it onto an entity.");
+#endif
+        ImGui::SameLine();
+        if (ImGui::Button("New...")) ImGui::OpenPopup("Asset types");
+        if (ImGui::BeginPopup("Asset types")) {
+#ifdef VOXEL_DX12_ONLY
+            if (ImGui::MenuItem("Distribution Asset from mesh or file...")) flora::open();
+            if (ImGui::MenuItem("Geological material")) geologyRequest="new";
+#endif
+            if (ImGui::MenuItem("Surface material")) createMaterial();
+            ImGui::EndPopup();
         }
-
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(200.0f);
-        ImGui::InputTextWithHint("##search", "Search", searchBuffer, sizeof(searchBuffer));
-
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(120.0f);
-        ImGui::SliderFloat("##tilesize", &tileSize, 56.0f, 160.0f, "%.0f px");
-
-        ImGui::SameLine();
-        ImGui::TextDisabled("|");
-        ImGui::SameLine();
-        ImGui::TextDisabled("%zu asset%s", catalogue.size(), catalogue.size() == 1 ? "" : "s");
+        if (ImGui::GetContentRegionAvail().x > 580) {
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(88);
+            ImGui::SliderFloat("##tilesize", &tileSize, 56.0f, 160.0f, "%.0f px");
+        }
     }
 
     ImTextureID AssetBrowser::previewFor(const AssetEntry& entry, bool hovered) {
+        if (entry.embedded) return 0;
         if (!thumbnails) return 0;
 
         constexpr uintmax_t kPreviewLoadLimitBytes = 32ull * 1024 * 1024;
@@ -295,11 +425,72 @@ namespace editor {
             return thumbnails->request(entry.uri, ThumbnailKind::Mesh, mayLoad);
         case AssetKind::Material:
             return thumbnails->request(entry.uri, ThumbnailKind::Material, hovered);
+        case AssetKind::Geology:
+        case AssetKind::Distribution:
+        case AssetKind::Technical:
         case AssetKind::Heightmap:
         case AssetKind::Other:
             break;
         }
         return 0;
+    }
+
+    static void drawAssetIcon(ImDrawList* draw,const AssetEntry& entry,ImVec2 origin,float size) {
+        const auto p=[&](float x,float y) { return ImVec2(origin.x+size*x,origin.y+size*y); };
+        const ImU32 white=IM_COL32(232,246,252,238);
+        const ImU32 shadow=IM_COL32(31,43,51,170);
+        const auto c=p(.5f,.44f);
+        const float r=size*.26f;
+#ifdef VOXEL_DX12_ONLY
+        if(entry.kind==AssetKind::Distribution) {
+            draw->AddLine(p(.38f,.76f),p(.62f,.25f),white,size*.04f);
+            draw->AddTriangleFilled(p(.47f,.6f),p(.14f,.31f),p(.4f,.35f),white);
+            draw->AddTriangleFilled(p(.47f,.59f),p(.75f,.52f),p(.87f,.27f),white);
+            return;
+        }
+        if(entry.geologyId) {
+            if(auto* a=isolith::materials::find(isolith::materials::current(),entry.geologyId)) {
+                draw->AddRectFilled(origin,p(1,1),IM_COL32(38,42,49,255),4);
+                for(unsigned i=0;i<4;i++) {
+                    const auto& palette=a->palette[i];
+                    float total=0;
+                    for(const auto& m:palette) total+=m.probability;
+                    float left=.06f;
+                    for(const auto& m:palette) {
+                        auto rgb=m.rgb;
+                        for(auto& channel:rgb) channel=std::pow(channel,1.f/2.2f);
+                        const float right=left+.88f*m.probability/total;
+                        draw->AddRectFilled(p(left,.07f+i*.17f),p(right,.22f+i*.17f),
+                            ImGui::GetColorU32(ImVec4(rgb[0],rgb[1],rgb[2],1)));
+                        left=right;
+                    }
+                }
+                return;
+            }
+        }
+#endif
+        const auto& name=entry.displayName;
+        if(entry.kind==AssetKind::Heightmap || entry.kind==AssetKind::Texture || name=="Cone") {
+            draw->AddTriangleFilled(p(.17f,.68f),p(.5f,.18f),p(.83f,.68f),white);
+            if(name!="Cone") draw->AddTriangleFilled(p(.38f,.68f),p(.63f,.37f),p(.87f,.68f),shadow);
+        } else if(name=="Torus" || name=="Sphere" || name=="Rock" || entry.kind==AssetKind::Material) {
+            draw->AddCircleFilled(c,r,white,name=="Rock"?7:32);
+            draw->AddCircleFilled(name=="Torus"?c:p(.56f,.49f),r*(name=="Torus"?.51f:.72f),shadow);
+        } else if(name=="Capsule") {
+            draw->AddLine(p(.38f,.56f),p(.64f,.30f),white,.29f*size);
+            draw->AddCircleFilled(p(.38f,.56f),.145f*size,white);
+            draw->AddCircleFilled(p(.64f,.30f),.145f*size,white);
+        } else if(name=="Cylinder" || name=="Truncated Cone") {
+            const float dx=name=="Cylinder"?.24f:.12f;
+            draw->AddQuadFilled(p(.5f-dx,.25f),p(.5f+dx,.25f),p(.74f,.68f),p(.26f,.68f),white);
+            draw->AddEllipseFilled(p(.5f,.25f),ImVec2(size*dx,size*.08f),shadow);
+        } else if(name=="Spline") {
+            draw->AddBezierCubic(p(.21f,.68f),p(.14f,-.2f),p(.76f,1.08f),p(.82f,.19f),white,4);
+        } else {
+            draw->AddQuadFilled(p(.2f,.29f),p(.5f,.15f),p(.8f,.29f),p(.5f,.45f),white);
+            draw->AddQuadFilled(p(.2f,.31f),p(.5f,.47f),p(.5f,.72f),p(.2f,.56f),shadow);
+            draw->AddQuad(p(.8f,.31f),p(.5f,.47f),p(.5f,.72f),p(.8f,.56f),white,2);
+        }
     }
 
     void AssetBrowser::drawGrid() {
@@ -327,22 +518,28 @@ namespace editor {
             }
             if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                 requestLoad(entry);
-                spawnRequest = entry;
-                spawnPending = (entry.kind == AssetKind::Mesh);
+                if (entry.embedded) selectGeometry(entry.embedded->id,true);
+                else {
+                    spawnRequest = entry;
+                    spawnPending = entry.kind==AssetKind::Mesh || entry.kind==AssetKind::Technical;
+                }
             }
 
-            const bool draggable = entry.kind == AssetKind::Mesh
+            const bool draggable = entry.kind == AssetKind::Distribution || entry.kind == AssetKind::Mesh
+                                || entry.kind == AssetKind::Geology
+                                || entry.kind == AssetKind::Technical
                                 || entry.kind == AssetKind::Material
                                 || entry.kind == AssetKind::Texture;
 
             if (draggable && ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
-                ImGui::SetDragDropPayload(kAssetDragDropId,
+                ImGui::SetDragDropPayload(entry.kind==AssetKind::Geology ? "ISOLITH_GEO_URI" : kAssetDragDropId,
                                           entry.uri.c_str(),
                                           entry.uri.size() + 1);
                 ImGui::Text("%s", entry.displayName.c_str());
-                ImGui::TextDisabled("%s", entry.kind == AssetKind::Mesh
-                                        ? "Drop into the viewport or the outliner"
-                                        : "Drop onto an entity's Material section");
+                ImGui::TextDisabled("%s", entry.kind == AssetKind::Geology ? "Drop on an existing terrain layer or its material" :
+                    entry.kind == AssetKind::Distribution ? "Drop on a Distribution layer" :
+                    entry.kind == AssetKind::Mesh || entry.kind == AssetKind::Technical ?
+                    "Drop on the viewport or Placer. Convert static meshes before distribution." : "Drop onto an entity material");
                 ImGui::EndDragDropSource();
             }
 
@@ -350,12 +547,19 @@ namespace editor {
             const ImVec2 iconMin = tileTopLeft;
             const ImVec2 iconMax(tileTopLeft.x + tileSize, tileTopLeft.y + tileSize);
 
+            if (!ImGui::IsItemVisible() && !hovered) {
+                ImGui::EndGroup();
+                ImGui::PopID();
+                if (++column<columns) ImGui::SameLine(); else column=0;
+                continue;
+            }
             const ImTextureID preview = previewFor(entry, hovered);
 
             if (preview != 0) {
                 drawList->AddImage(preview, iconMin, iconMax);
             } else {
                 drawList->AddRectFilled(iconMin, iconMax, kindColor(entry.kind), 3.0f);
+                drawAssetIcon(drawList, entry, iconMin, tileSize);
             }
 
             if (selected || hovered) {
@@ -365,23 +569,20 @@ namespace editor {
                                   3.0f, 0, 2.0f);
             }
 
-            const char* kindText = kindLabel(entry.kind);
+            const char* kindText = entry.embedded ? (entry.embedded->solid ? "SOLID" : "STATIC") : kindLabel(entry.kind);
             const ImVec2 kindSize = ImGui::CalcTextSize(kindText);
 
-            if (preview != 0) {
+            {
                 const ImVec2 tagMin(iconMin.x + 4.0f, iconMax.y - kindSize.y - 6.0f);
                 const ImVec2 tagMax(tagMin.x + kindSize.x + 8.0f, iconMax.y - 2.0f);
 
                 drawList->AddRectFilled(tagMin, tagMax, IM_COL32(10, 11, 13, 170), 2.0f);
                 drawList->AddText(ImVec2(tagMin.x + 4.0f, tagMin.y + 1.0f),
                                   IM_COL32(255, 255, 255, 210), kindText);
-            } else {
-                drawList->AddText(ImVec2(iconMin.x + (tileSize - kindSize.x) * 0.5f,
-                                         iconMin.y + (tileSize - kindSize.y) * 0.5f),
-                                  IM_COL32(255, 255, 255, 210), kindText);
             }
 
-            const StateBadge badge = stateBadge(assets, entry.uri);
+            const StateBadge badge = entry.embedded || entry.geologyId || entry.kind==AssetKind::Distribution || entry.kind==AssetKind::Technical ?
+                StateBadge{"Ready",{.42f,.76f,.45f,1.f}} : stateBadge(assets, entry.uri);
             drawList->AddCircleFilled(ImVec2(iconMax.x - 9.0f, iconMin.y + 9.0f), 4.0f,
                                       ImGui::GetColorU32(badge.color));
 
@@ -403,9 +604,18 @@ namespace editor {
                 ImGui::TextUnformatted(entry.displayName.c_str());
                 ImGui::Separator();
                 ImGui::TextDisabled("%s", entry.relativePath.c_str());
-                ImGui::TextDisabled("%s  |  %s", kindLabel(entry.kind), sizeText);
+                if (entry.embedded) {
+                    const auto& mesh=*entry.embedded;
+                    ImGui::Text("%zu vertices   %zu triangles",mesh.positions.size(),mesh.indices.size()/3);
+                    ImGui::TextDisabled("%.3g x %.3g x %.3g m",mesh.maximum.x-mesh.minimum.x,
+                        mesh.maximum.y-mesh.minimum.y,mesh.maximum.z-mesh.minimum.z);
+                } else ImGui::TextDisabled("%s  |  %s", kindLabel(entry.kind), sizeText);
                 ImGui::TextColored(badge.color, "%s", badge.text);
-                if (entry.kind == AssetKind::Mesh) {
+                if (entry.kind == AssetKind::Distribution) {
+                    ImGui::TextDisabled("Double-click to inspect and bake, or drag onto a Distribution layer.");
+                } else if (entry.kind == AssetKind::Geology) {
+                    ImGui::TextDisabled("Double-click to edit, or drag onto a terrain layer.");
+                } else if (entry.kind == AssetKind::Mesh || entry.kind == AssetKind::Technical) {
                     ImGui::Separator();
                     ImGui::TextDisabled("Double-click to load and place, or drag into the scene.");
                 } else if (entry.kind == AssetKind::Heightmap) {

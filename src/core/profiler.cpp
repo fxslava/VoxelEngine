@@ -2,6 +2,7 @@
 #include "core/vgTrace.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -10,6 +11,12 @@
 #include <tuple>
 
 namespace core {
+    // A fixed-camera sweep spans 13 independent page requests. Reserve a
+    // longer trace only in that measurement process, before any callbacks.
+    Profiler::Profiler() :
+        m_ring(std::getenv("ISOLITH_REVIEW_LONG_TRACE") ? 1200u : kRingFrames),
+        m_originNs(m_ring.size()) {}
+
 
     namespace {
         // Per (thread, lane) nesting. A thread emits into more than one lane -- render
@@ -111,7 +118,7 @@ namespace core {
         m_frameOrigin  = nowNs();
         m_recording    = true;
 
-        const uint32_t slot = static_cast<uint32_t>(frameIndex % kRingFrames);
+        const uint32_t slot = static_cast<uint32_t>(frameIndex % m_ring.size());
         m_ring[slot].clear();
         m_ring[slot].index = frameIndex;
         m_ring[slot].valid = true;
@@ -123,7 +130,7 @@ namespace core {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_recording) return;
 
-        const uint32_t slot = static_cast<uint32_t>(m_currentFrame % kRingFrames);
+        const uint32_t slot = static_cast<uint32_t>(m_currentFrame % m_ring.size());
         if (m_ring[slot].index != m_currentFrame) return;
 
         m_ring[slot].cpuFrameMs =
@@ -136,7 +143,7 @@ namespace core {
 
     int64_t Profiler::frameOriginNs(uint64_t frameIndex) const {
         std::lock_guard<std::mutex> lock(m_mutex);
-        const uint32_t slot = static_cast<uint32_t>(frameIndex % kRingFrames);
+        const uint32_t slot = static_cast<uint32_t>(frameIndex % m_ring.size());
         if (!m_ring[slot].valid || m_ring[slot].index != frameIndex) return 0;
         return m_originNs[slot];
     }
@@ -190,7 +197,7 @@ namespace core {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_recording) return;
 
-        const uint32_t slot = static_cast<uint32_t>(m_currentFrame % kRingFrames);
+        const uint32_t slot = static_cast<uint32_t>(m_currentFrame % m_ring.size());
         ProfileFrame& frame = m_ring[slot];
         if (!frame.valid || frame.index != m_currentFrame) return;
 
@@ -218,7 +225,7 @@ namespace core {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_enabled) return;
 
-        const uint32_t slot = static_cast<uint32_t>(frameIndex % kRingFrames);
+        const uint32_t slot = static_cast<uint32_t>(frameIndex % m_ring.size());
         ProfileFrame& frame = m_ring[slot];
 
         // The ring has already reused this slot for a newer frame. A late result is worth
@@ -263,14 +270,14 @@ namespace core {
     }
 
     ProfileFrame* Profiler::slotFor(uint64_t frameIndex) {
-        const uint32_t slot = static_cast<uint32_t>(frameIndex % kRingFrames);
+        const uint32_t slot = static_cast<uint32_t>(frameIndex % m_ring.size());
         ProfileFrame& frame = m_ring[slot];
         if (!frame.valid || frame.index != frameIndex) return nullptr;
         return &frame;
     }
 
     const ProfileFrame* Profiler::slotFor(uint64_t frameIndex) const {
-        const uint32_t slot = static_cast<uint32_t>(frameIndex % kRingFrames);
+        const uint32_t slot = static_cast<uint32_t>(frameIndex % m_ring.size());
         const ProfileFrame& frame = m_ring[slot];
         if (!frame.valid || frame.index != frameIndex) return nullptr;
         return &frame;
@@ -291,7 +298,7 @@ namespace core {
         std::lock_guard<std::mutex> lock(m_mutex);
 
         out.clear();
-        out.reserve(kRingFrames);
+        out.reserve(m_ring.size());
 
         for (const ProfileFrame& frame : m_ring) {
             ProfileFrameSummary summary;
@@ -428,7 +435,7 @@ namespace core {
     void Profiler::reset() {
         std::lock_guard<std::mutex> lock(m_mutex);
         for (ProfileFrame& frame : m_ring) frame.clear();
-        m_originNs.fill(0);
+        std::fill(m_originNs.begin(),m_originNs.end(),0);
         m_currentFrame  = 0;
         m_newestClosed  = 0;
         m_recording     = false;

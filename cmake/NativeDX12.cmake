@@ -39,6 +39,7 @@ target_compile_definitions(voxel_dx12_shared PUBLIC VOXEL_DX12_ONLY)
 
 add_library(voxel_dx12_density STATIC
     src/dxcompute/terrainSampler.cpp
+    src/geometry/terrainExport.cpp
     src/compute/svo/terrainDispatch.cpp
     src/dxcompute/authoring.cpp
     src/dxcompute/offlineBake.cpp
@@ -48,6 +49,31 @@ add_library(voxel_dx12_density STATIC
     src/compute/svo/voxelLayerFile.cpp
     src/compute/streaming/packetContainer.cpp)
 engine_target_defaults(voxel_dx12_density)
+# The very first drag synchronously consumes its brush preview. Compile the
+# exact SM5.1 kernels at build time so FXC is never on that input path.
+# Keep runtime compilation for developer environments without SDK tools.
+find_program(ISOLITH_FXC NAMES fxc.exe fxc)
+if(ISOLITH_FXC)
+    set(_brush_dir "${CMAKE_CURRENT_BINARY_DIR}/brush")
+    file(MAKE_DIRECTORY "${_brush_dir}")
+    foreach(_kernel IN ITEMS voxel height)
+        if(_kernel STREQUAL "voxel")
+            set(_brush_source terrainBrush)
+        else()
+            set(_brush_source terrainHeight)
+        endif()
+        set(_header "${_brush_dir}/${_brush_source}.inc")
+        set(_shader "${CMAKE_SOURCE_DIR}/src/shaders/${_brush_source}.hlsl")
+        add_custom_command(OUTPUT "${_header}"
+            COMMAND "${ISOLITH_FXC}" /nologo /Ges /T cs_5_1 /E terrain_${_kernel}_brush
+                    /Vn ${_brush_source}Bytecode /Fh "${_header}" "${_shader}"
+            DEPENDS "${_shader}" "${CMAKE_SOURCE_DIR}/src/shaders/terrainProjection.hlsli"
+            VERBATIM)
+        target_sources(voxel_dx12_density PRIVATE "${_header}")
+    endforeach()
+    target_include_directories(voxel_dx12_density PRIVATE "${_brush_dir}")
+    target_compile_definitions(voxel_dx12_density PRIVATE ISOLITH_BUILT_BRUSH)
+endif()
 target_link_libraries(voxel_dx12_density PUBLIC voxel_dx12_shared nlohmann_json::nlohmann_json PRIVATE d3d12 d3dcompiler)
 
 add_library(voxel_dx12_scene STATIC ${SOURCE_ASSETS}
@@ -84,7 +110,9 @@ if(MSVC)
     endforeach()
 endif()
 target_compile_definitions(EditorDx12 PRIVATE ENGINE_EDITOR)
-target_sources(EditorDx12 PRIVATE src/editor/collisionDx12.cpp)
+target_sources(EditorDx12 PRIVATE src/editor/collisionDx12.cpp src/editor/geometryPanel.cpp
+    src/editor/vegetationAsset.cpp src/editor/vegetationBake.cpp src/editor/vegetationInspector.cpp)
+target_link_libraries(EditorDx12 PRIVATE d3d11)
 engine_target_defaults(EditorDx12)
 target_include_directories(EditorDx12 PRIVATE ${cgltf_SOURCE_DIR} ${stb_SOURCE_DIR})
 target_link_libraries(EditorDx12 PRIVATE voxel_dx12_scene engine_physics engine_rhi imgui_backends_vendor imguizmo_vendor
@@ -109,12 +137,14 @@ add_dependencies(EditorApp EditorDx12 deploy_hlsl_EditorApp)
 add_executable(NativeVoxelTests
     tests/suites/test_voxel_masks.cpp
     tests/suites/test_terrain_contract.cpp
+    tests/suites/test_environment_lighting.cpp
     tests/suites/test_terrain_height.cpp
     tests/suites/test_sculpt_path.cpp
     tests/suites/test_terrain_voxel.cpp
     tests/suites/test_terrain_import.cpp
     tests/suites/test_terrain_store.cpp
     tests/dxcompute/editorScene.cpp
+    tests/dxcompute/geometryScene.cpp
     tests/suites/test_dx12_residency.cpp
     tests/suites/test_vista_priority.cpp
     tests/suites/test_voxel_data_provider.cpp
@@ -128,6 +158,7 @@ add_executable(NativeVoxelTests
     tests/suites/test_backend_selection.cpp
     tests/suites/test_camera_state.cpp
     tests/suites/test_editor_camera_ray.cpp
+    tests/suites/test_parameter_handle.cpp
     tests/suites/test_frame_sync.cpp
     tests/suites/test_engine_config.cpp
     tests/suites/test_page_id_feedback.cpp
@@ -143,6 +174,15 @@ target_include_directories(NativeVoxelTests PRIVATE ${imgui_SOURCE_DIR})
 target_link_libraries(NativeVoxelTests PRIVATE voxel_dx12_scene GTest::gtest)
 add_test(NAME NativeVoxelContracts COMMAND NativeVoxelTests)
 
+# Device-free diagnostics. The mesh and export drivers accept a private
+# output directory for their fixtures, so they are run explicitly.
+foreach(kind mesh density export)
+    add_executable(Geometry_${kind} EXCLUDE_FROM_ALL tools/test_w14_${kind}.cpp)
+    target_link_libraries(Geometry_${kind} PRIVATE voxel_dx12_density)
+    engine_target_defaults(Geometry_${kind})
+endforeach()
+add_custom_target(GeometryChecks DEPENDS Geometry_mesh Geometry_density Geometry_export)
+
 add_executable(MeshGpuTests tests/dxcompute/meshGpu.cpp src/dxcompute/mesh.cpp)
 target_include_directories(MeshGpuTests PRIVATE src)
 target_compile_definitions(MeshGpuTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN VOXEL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
@@ -157,6 +197,7 @@ add_custom_target(deploy_gpu_test_shaders
         "${CMAKE_SOURCE_DIR}/src/shaders/terrainBrush.hlsl"
         "${CMAKE_SOURCE_DIR}/src/shaders/terrainProjection.hlsli"
         "${CMAKE_SOURCE_DIR}/src/shaders/splineDistance.hlsli"
+        "${CMAKE_SOURCE_DIR}/src/shaders/meshDistance.hlsli"
         "${CMAKE_SOURCE_DIR}/src/shaders/computeDensity.hlsl"
         "${CMAKE_SOURCE_DIR}/src/shaders/computeMesh.hlsl"
         "${CMAKE_SOURCE_DIR}/src/shaders/mcCases.hlsli"

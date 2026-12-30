@@ -32,8 +32,11 @@ public:
     }
 
     void begin(Action action, Dab& dab, bool voxel) {
+        begin(parameter(action,dab,voxel));
+    }
+    void begin(Parameter param) {
         finish(false);
-        field = parameter(action, dab, voxel);
+        field = param;
         if(active()) original = *field.value;
     }
     bool active() const { return field.value != nullptr; }
@@ -48,6 +51,19 @@ public:
     void finish(bool confirm) {
         if(active() && !confirm) *field.value = original;
         field = {};
+    }
+    template<class ParameterFor>
+    static void steps(EditorShortcuts& keys,ParameterFor parameterFor) {
+        auto amount=[&](Action action) { return keys.consume(action)?keys.value(action):0.f; };
+        auto apply=[&](Action action,float delta) {
+            if(!delta) return;
+            BrushAdjustment edit;
+            edit.begin(parameterFor(action));
+            edit.move(12.f*delta);
+            edit.finish(true);
+        };
+        apply(Action::AdjustRadius,amount(Action::IncreaseRadius)-amount(Action::DecreaseRadius)+amount(Action::WheelRadius));
+        apply(Action::AdjustStrength,amount(Action::IncreaseStrength)-amount(Action::DecreaseStrength)+amount(Action::WheelStrength));
     }
     static void step(Action action, Dab& dab, bool voxel, float amount) {
         BrushAdjustment edit;
@@ -74,13 +90,23 @@ public:
     void restoreWorkspace(const std::string&);
     bool importAlpha(const std::filesystem::path& path);
     bool removeAlpha();
+    size_t maskCount() const { return alphas.size(); }
+    const Alpha& maskAt(size_t i) const { return alphas.at(i).mask; }
+    std::string maskName(const Alpha& mask) const {
+        for(const auto& item:alphas) if(item.mask==mask) return item.id;
+        return alphas.front().id;
+    }
+    Alpha maskNamed(const std::string& id) const {
+        for(const auto& item:alphas) if(item.id==id) return item.mask;
+        return {};
+    }
     const std::string& profileMessage() const { return feedback; }
 
     Dab brush;
     float spacing = .25f;
     bool voxel = false;
 
-    void draw(const EditorShortcuts& keys);
+    bool draw(const EditorShortcuts& keys);
     bool quickTools(const EditorShortcuts&,bool active);
     void handleCommands(EditorShortcuts& keys);
     std::string toolId() const;

@@ -1,0 +1,32 @@
+# Top-down material footprints
+
+## Bake and inspect
+
+1. Open a Distribution Asset from the Asset Browser. Assign LOD 0, its optional RGBA albedo and vertex attributes. Set the planting pivot, pre-scale, orientation and offset first.
+2. Open **Top-down material footprint** below the ordinary GPU billboard controls. The default is the individual LOD 0 mesh. Enable **Procedural cluster** to scatter copies across the specified root rectangle in metres. The actual instance count is the rounded product of count and bake density, clamped to at least one. Set seed, yaw and scale ranges, pattern and position jitter. At full jitter, Stratified fills one location per grid cell and Scatter samples the whole rectangle independently.
+3. Choose a power-of-two resolution between 32 and 512. **Edge padding** is the additional fraction per side. The camera always expands for geometry outside the planting rectangle. **Bake top-down** captures a preview. Use **Top preview** for original geometry, the generated patch, unlit albedo, fractional coverage, normals and composition on an adjustable terrain color. Select individual mips and compare mean coverage. Geometry previews orbit about the planting axis. The 64-sample-wide thumbnail restores the map's physical aspect.
+4. **Save Distribution Asset** publishes to the active private library. Save and export regenerate missing or stale footprints. Saving preserves the identity and publishes a new asset revision. The ordinary camera billboard stays independently editable. Changing the terrain preview color, inheritance or scene lighting has no effect on the stored colors.
+
+## Capture and data contract
+
+The editor's offline GPU baker uses its own D3D11 device and readback staging, separate from the DX12 renderer. Explicit capture, save with stale data and the inspector's mesh previews can block the UI. An ordinary runtime load or camera flight does no capture or mip generation.
+
+Local +Y is the planting axis. The camera looks down from +Y and depth testing picks the upper visible surface at each supersample. The fit uses the transformed LOD 0 vertices of every instance including rotation and scale. The physical center remains relative to the pivot. The texture's left edge is minimum X, its top is minimum Z. For local coordinates in metres, UV is 0.5 plus (local XZ minus center XZ) divided by (extent X, extent Z). Placements supply their own outer rotation and scale.
+
+The source is the linear vertex albedo times the linear RGBA texture. Bilinear texture interpolation uses premultiplied RGB. A fixed per-triangle and per-instance threshold sequence converts source alpha into visibility at 4 × 4 subpixels, retaining geometry below open areas. This path ignores the ordinary cutout threshold. Each mip is integrated independently from the same readback. The CPU sums premultiplied colors and coverage, divides only on nonzero support, renormalizes covered normals, and adds a one-texel straight-color gutter without changing alpha. A completely edge-on card has zero projected area. Very thin features are limited by the finite sample grid. UNORM8 coverage can round to zero at the coarsest scales.
+
+Version 2 CBOR adds a footprint object with the recipe, algorithm revision, embedded-source fingerprint, fitted center and extents. Each level down to 1 × 1 stores straight linear RGBA8 with fractional coverage, unsigned local RGB normals with tint weight in A, and normalized float capture depth (smaller is higher). Tint is metadata only. No terrain color, scene tint, direct light, atmosphere or shadow is baked. Roughness is not present in the mesh source. Version 1 still loads with empty footprint mips. Missing or stale maps leave the original representations available until explicit conversion. The fingerprint tracks the embedded LOD 0, texture, transform, tint weight and recipe. Reassign external files to refresh the embedded source.
+
+## Offline batch and verification
+
+Use a fresh private output folder. Run once under the slot benchmark lock after builds have completed, with the usual mapped inputs and private working directory. Set ISOLITH_BAKE_FOOTPRINTS to a verified directory of .isodist inputs and ISOLITH_DISTRIBUTIONS to the empty output folder. Optionally set ISOLITH_FOOTPRINT_CLUSTER=1 to use cluster mode. Start the editor once with a frame limit. This converts each asset using its own seed, saves and reopens the result, compares every mip payload and checks mean coverage. The folder contains the .isodist assets, a top PNG per asset and footprints.json. Keep the new ISOLITH_DISTRIBUTIONS path for review and clear both batch switches before restarting. Do not combine the batch with ISOLITH_IMPORT_MEADOW.
+
+Run tools/w152_verify_footprints.py with the source and output directories using Python with cbor2 and NumPy to verify mesh and camera billboard preservation, normals and mean premultiplied color across mips for the Wave 15 collection. Under the build lock, compile tests/w152_footprint.cpp with C++17 and the src include directory for standalone deterministic layout, camera bounds, coverage and color tests.
+
+## Asset statistics
+
+Each new or resaved version 2 footprint includes a stats object. The inspector displays the original LOD 0 mean linear albedo, population variance per color channel, unpadded representative size in metres, and alpha spatial frequency. The mean and variance weight each straight RGB texel by its fractional coverage at the finest saved resolution. Transparent gutters contribute no color. The coverage statistic is the mean alpha over the entire capture including padding. Cluster size is the geometric mean of the fitted X and Z extents after removing capture padding. A single asset uses its own fitted extents.
+
+The optional frequency estimate takes the square root of the ratio of alpha gradient energy to mean-subtracted alpha energy and divides by 2π. Forward differences use the two physical texel pitches and omit wrap edges. This yields a measure in cycles per metre approximating RMS frequency, with reduced sensitivity near Nyquist. Empty coverage gives zero RGB moments and constant coverage gives zero frequency.
+
+Version 2 files without statistics are measured once on load directly from the stored capture. There is no GPU recapture on load. Pass --require-stats to tools/w152_verify_footprints.py to independently recalculate and compare saved values and the batch report.

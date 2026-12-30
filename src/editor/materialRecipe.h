@@ -44,6 +44,25 @@ inline std::string variable(const char* key) {
 }
 
 inline void validate(const wave6::Settings& s) {
+    if(!(s.vegetationLod>=0 && s.vegetationLod<=12 && s.vegetationView>=0 && s.vegetationView<=8 &&
+         s.vegetationNear>=0 && s.vegetationNear<s.vegetationFar && s.vegetationFar<=2000 &&
+         s.vegetationStrength>=0 && s.vegetationStrength<=8 && s.vegetationVariation>=0 && s.vegetationVariation<=1 &&
+         s.vegetationBoost>=1 && s.vegetationBoost<=8 && s.vegetationGrazing>=0 && s.vegetationGrazing<=4 &&
+         s.vegetationBoostStart>=0 && s.vegetationBoostStart<s.vegetationBoostEnd && s.vegetationBoostEnd<=12 &&
+         s.vegetationFarLod>=0 && s.vegetationFarLod<=11 &&
+         s.vegetationExtremeLod>=1 && s.vegetationExtremeLod<=12 &&
+         s.soilInfluence>=0 && s.soilInfluence<=1 &&
+         s.hueVariation>=0 && s.hueVariation<=1 &&
+         s.vegetationFarLod<s.vegetationExtremeLod &&
+         s.vegetationStyle>=0 && s.vegetationStyle<=9 &&
+         s.granuleSize>=2 && s.granuleSize<=4 &&
+         s.granuleIntensity>=0 && s.granuleIntensity<=1 &&
+         s.clusterVariation>=0 && s.clusterVariation<=1 &&
+         s.albedoVariation>=0 && s.albedoVariation<=1 &&
+         s.vegetationMicro>=0 && s.vegetationMicro<=1 &&
+         s.geologySuppression>=0 && s.geologySuppression<=1 &&
+         s.vegetationNormal>=0 && s.vegetationNormal<=1 && s.vegetationRough>=0 && s.vegetationRough<=1))
+        throw std::runtime_error("Invalid distant vegetation controls");
     if (s.lod<5 || s.lod>7 || (s.components!=32 && s.components!=256) ||
         s.view<0 || s.view>36 || !(s.gain>=0 && s.gain<=3))
         throw std::runtime_error("Invalid material settings");
@@ -122,6 +141,29 @@ inline void load(const std::string& scene, const nlohmann::json& embedded = null
             next.aoStrength=j.value("aoStrength",next.aoStrength);
             next.aoRadius=j.value("aoRadius",next.aoRadius);
             next.aoDirect=j.value("aoDirect",next.aoDirect);
+            next.vegetation=j.value("vegetation",false);
+            next.vegetationLod=j.value("vegetationLod",next.vegetationLod);
+            next.vegetationNear=j.value("vegetationNear",next.vegetationNear);
+            next.vegetationFar=j.value("vegetationFar",next.vegetationFar);
+            next.vegetationStrength=j.value("vegetationStrength",next.vegetationStrength);
+            next.vegetationVariation=j.value("vegetationVariation",next.vegetationVariation);
+            next.vegetationNormal=j.value("vegetationNormal",next.vegetationNormal);
+            next.vegetationBoost=j.value("vegetationBoost",next.vegetationBoost);
+            next.vegetationBoostStart=j.value("vegetationBoostStart",next.vegetationBoostStart);
+            next.vegetationBoostEnd=j.value("vegetationBoostEnd",next.vegetationBoostEnd);
+            next.vegetationGrazing=j.value("vegetationGrazing",next.vegetationGrazing);
+            next.vegetationFarLod=j.value("vegetationFarLod",next.vegetationFarLod);
+            next.vegetationExtremeLod=j.value("vegetationExtremeLod",next.vegetationExtremeLod);
+            next.soilInfluence=j.value("soilInfluence",next.soilInfluence);
+            next.hueVariation=j.value("hueVariation",next.hueVariation);
+            next.vegetationStyle=j.value("vegetationStyle",next.vegetationStyle);
+            next.granuleSize=j.value("granuleSize",next.granuleSize);
+            next.granuleIntensity=j.value("granuleIntensity",next.granuleIntensity);
+            next.clusterVariation=j.value("clusterVariation",next.clusterVariation);
+            next.albedoVariation=j.value("albedoVariation",next.albedoVariation);
+            next.vegetationMicro=j.value("vegetationMicro",next.vegetationMicro);
+            next.geologySuppression=j.value("geologySuppression",next.geologySuppression);
+            next.vegetationRough=j.value("vegetationRough",next.vegetationRough);
             next.tiling=j.value("tiling",next.tiling);
             next.density=j.value("density",next.density);
             next.automaticLod=j.value("automaticLod",next.automaticLod);
@@ -161,9 +203,19 @@ inline void load(const std::string& scene, const nlohmann::json& embedded = null
         auto flag=[](const char* key,bool& out) {
             if(auto v=variable(key); !v.empty()) out=std::stoi(v)!=0;
         };
+        flag("ISOLITH_GEO_VEGETATION",next.vegetation);
+        number("ISOLITH_GEO_VEG_STYLE",next.vegetationStyle);
+        number("ISOLITH_GEO_VEG_VIEW",next.vegetationView);
+        number("ISOLITH_GEO_VEG_LOD",next.vegetationLod);
+        if(auto v=variable("ISOLITH_GEO_VEG_BOOST"); !v.empty()) next.vegetationBoost=std::stof(v);
+        if(auto v=variable("ISOLITH_GEO_VEG_BOOST_START"); !v.empty()) next.vegetationBoostStart=std::stof(v);
+        if(auto v=variable("ISOLITH_GEO_VEG_BOOST_END"); !v.empty()) next.vegetationBoostEnd=std::stof(v);
+        if(auto v=variable("ISOLITH_GEO_VEG_GRAZING"); !v.empty()) next.vegetationGrazing=std::stof(v);
+        if(auto v=variable("ISOLITH_GEO_VEG_NEAR"); !v.empty()) next.vegetationNear=std::stof(v);
+        if(auto v=variable("ISOLITH_GEO_VEG_FAR"); !v.empty()) next.vegetationFar=std::stof(v);
+        if(auto v=variable("ISOLITH_GEO_VEG_STRENGTH"); !v.empty()) next.vegetationStrength=std::stof(v);
         flag("ISOLITH_GEO_ENABLE",next.geology);
         flag("ISOLITH_GEO_GRANITE",next.granite);
-        flag("ISOLITH_GEO_EVAL",next.evaluation);
         flag("ISOLITH_GEO_NORMALS",next.normals);
         number("ISOLITH_GEO_OCTAVES",next.octaves);
         number("ISOLITH_GEO_BATCH",next.geoBatch);
@@ -188,6 +240,9 @@ inline void load(const std::string& scene, const nlohmann::json& embedded = null
         message = e.what();
         LOG_ERROR("[Materials] {} in {}", message, scene);
     }
+    // ISOLITH_GEO_EVAL is applied once at startup. Reopening or switching
+    // scenes must not undo an interactive lighting choice.
+    next.editorEvaluation = settings.editorEvaluation;
     next.scene = settings.scene+1;
     next.source = settings.source+1;
     settings = std::move(next);
@@ -195,6 +250,9 @@ inline void load(const std::string& scene, const nlohmann::json& embedded = null
         LOG_INFO("[Materials] Scene {} seed {} L{} features {} gain {} view {} field '{}'",
                  settings.scene, settings.seed, settings.lod, settings.components,
                  settings.gain, settings.view, settings.field);
+    if (settings.enabled && settings.geology)
+        LOG_INFO("[Lighting] requested={} materialView={} isolated={}",
+                 settings.simplifiedLighting() ? "Simplified" : "Full", settings.view, settings.isolated());
 }
 
 // Capture on the scene owner. File workers never read mutable renderer state.
@@ -214,6 +272,25 @@ inline nlohmann::json capture(const std::string& scene) {
         {"aoStrength",s.aoStrength},
         {"aoRadius",s.aoRadius},
         {"aoDirect",s.aoDirect},
+        {"vegetation",s.vegetation},{"vegetationLod",s.vegetationLod},
+        {"vegetationNear",s.vegetationNear},{"vegetationFar",s.vegetationFar},
+        {"vegetationStrength",s.vegetationStrength},{"vegetationVariation",s.vegetationVariation},
+        {"vegetationBoost",s.vegetationBoost},
+        {"vegetationBoostStart",s.vegetationBoostStart},
+        {"vegetationBoostEnd",s.vegetationBoostEnd},
+        {"vegetationGrazing",s.vegetationGrazing},
+        {"vegetationFarLod",s.vegetationFarLod},
+        {"vegetationExtremeLod",s.vegetationExtremeLod},
+        {"soilInfluence",s.soilInfluence},
+        {"hueVariation",s.hueVariation},
+        {"vegetationStyle",s.vegetationStyle},
+        {"granuleSize",s.granuleSize},
+        {"granuleIntensity",s.granuleIntensity},
+        {"clusterVariation",s.clusterVariation},
+        {"albedoVariation",s.albedoVariation},
+        {"vegetationMicro",s.vegetationMicro},
+        {"geologySuppression",s.geologySuppression},
+        {"vegetationNormal",s.vegetationNormal},{"vegetationRough",s.vegetationRough},
         {"tiling",s.tiling},{"density",s.density},
         {"automaticLod",s.automaticLod},{"texelsPerPixel",s.texelsPerPixel},
         {"lodBias",s.lodBias},{"refinement",s.refinement},{"ambient",s.ambient},

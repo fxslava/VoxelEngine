@@ -13,6 +13,10 @@
 #include "editor/panels/toroidalCachePanel.h"
 #include "editor/panels/viewportPanel.h"
 #include "editor/treemapLayout.h"
+#ifdef VOXEL_DX12_ONLY
+#include "editor/geometryPanel.h"
+#include "editor/proceduralPanel.h"
+#endif
 
 #include <DirectXMath.h>
 #include <cstdint>
@@ -37,6 +41,9 @@ namespace editor {
 
     class EditorUI {
     public:
+#ifdef VOXEL_DX12_ONLY
+        GeometryPanel geometryPanel;
+#endif
         void initialize(core::EngineContext* ctx,
                         EditorScene* editorScene,
                         EditorUndo* undoHistory,
@@ -44,7 +51,8 @@ namespace editor {
                         core::MaterialLibrary* materialLibrary,
                         ThumbnailCache* thumbnailCache,
                         EditorCamera* viewportCamera,
-                        const std::string& contentRoot, bool useUserKeymap);
+                        const std::string& contentRoot, bool useUserKeymap,
+                        bool useGraphicsProfile = true);
 
         void render(const DirectX::XMMATRIX& view, const DirectX::XMMATRIX& projection, EditorContext input);
 
@@ -305,6 +313,9 @@ namespace editor {
         bool showCacheTreemap    = false;
         bool showDensityCache    = false;
         bool showMaterials       = false;
+#ifdef VOXEL_DX12_ONLY
+        ProceduralPanel procedural;
+#endif
         void drawMaterials();
         bool showBitstreamCache  = false;
 

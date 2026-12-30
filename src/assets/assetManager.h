@@ -3,7 +3,7 @@
 #include <vector>
 #include <memory>
 #include <mutex>
-#include <thread>
+#include <future>
 #include <unordered_map>
 #include <atomic>
 
@@ -16,6 +16,8 @@
 #ifndef VOXEL_DX12_ONLY
 #include "compute/svo/voxelizer.h"
 #endif
+
+namespace geometry { struct Mesh; }
 
 namespace core {
     enum class AssetState {
@@ -38,6 +40,12 @@ namespace core {
         std::atomic<uint32_t> vbIndex{0};
         std::atomic<uint32_t> ibIndex{0};
         uint32_t indexCount = 0;
+#ifdef VOXEL_DX12_ONLY
+        // Immutable after publishing Ready. Positions use the same local
+        // coordinate frame as the mesh bounds and index buffer.
+        std::vector<DirectX::XMFLOAT3> previewVertices;
+        std::vector<uint32_t> previewIndices;
+#endif
 
         D3D12_VERTEX_BUFFER_VIEW vbView{};
         D3D12_INDEX_BUFFER_VIEW ibView{};
@@ -112,6 +120,11 @@ namespace core {
 
         std::atomic<uint32_t> loadsStarted{ 0 };
 
+        // Guarded by cacheMutex. Decoders publish only through uploadMutex.
+        std::vector<std::future<void>> decoders;
+        template<class Worker,class... Args>
+        void decode(Worker worker,const std::shared_ptr<AssetHandle>& handle,Args... args);
+
         void workerLoadTexture(std::string uri, std::shared_ptr<AssetHandle> handle);
         void workerLoadGLTF(std::string uri, std::shared_ptr<AssetHandle> handle);
         void workerLoadHeightmap(std::string uri, std::shared_ptr<AssetHandle> handle, uint32_t width, uint32_t height);
@@ -130,6 +143,9 @@ namespace core {
             return fallbackTextureIndex;
         }
 
+        // Merge local and mapped inputs by logical path. Never expose the
+        // object store path as the persistent URI or a writable destination.
+        static std::vector<std::string> catalogueFiles(const std::string& root);
         void update();
         void garbageCollect();
 
@@ -149,6 +165,7 @@ namespace core {
         std::shared_ptr<AssetHandle> getAsset(const std::string& uri);
 
         std::shared_ptr<AssetHandle> loadTextureAsync(const std::string& uri);
+        std::shared_ptr<AssetHandle> registerGeometry(const geometry::Mesh& mesh);
         std::shared_ptr<AssetHandle> loadMeshAsync(const std::string& uri);
         std::shared_ptr<AssetHandle> loadHeightmapAsync(const std::string& uri, uint32_t width, uint32_t height);
         std::shared_ptr<AssetHandle> loadGridAsync(const std::string& uri, uint32_t sizeX, uint32_t sizeZ, float width, float depth);

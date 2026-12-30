@@ -77,10 +77,10 @@ float grassBayer16(uint lane) {
 // The complete blade, including rotation, fits a 1.15 metre sphere at the
 // root. Its support along each clip coordinate is the corresponding VP
 // column length. Interval division bounds both signs of the numerator.
-uint grassDepthTest(float3 root) {
-    if (!keepGrass(root,1.15)) return 2;
+uint grassDepthTest(float3 root,float radius) {
+    if (!keepGrass(root,radius)) return 2;
     float4 c = mul(float4(root,1),vp);
-    float4 r = 1.15*sqrt(vp[0]*vp[0]+vp[1]*vp[1]+vp[2]*vp[2]);
+    float4 r = radius*sqrt(vp[0]*vp[0]+vp[1]*vp[1]+vp[2]*vp[2]);
     float4 lo = c-r, hi = c+r;
     if (hi.w <= 0 || hi.z < 0 || lo.z > hi.w ||
         any(lo.xy > hi.w) || any(hi.xy < -hi.w)) return 2;
@@ -113,7 +113,7 @@ uint grassDepthTest(float3 root) {
 
 // Local totals 0..4: live, out of range, frustum, occluded, thinned.
 // Totals 5..7 request geometry even when no physical slot is available.
-groupshared uint grassTotals[8];
+groupshared uint grassTotals[9];
 
 [numthreads(256,1,1)]
 void Visibility(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
@@ -126,10 +126,11 @@ void Visibility(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
         if(lane<4) feedback[4*chunk+lane]=lane ? 0 : identity;
         return;
     }
-    if (lane<8) grassTotals[lane] = 0;
+    if (lane<9) grassTotals[lane] = 0;
     GroupMemoryBarrierWithGroupSync();
     uint index = chunk*256+lane;
     Instance plant = instances[index];
+    if(voxelMode && plant.weight>=0) InterlockedAdd(grassTotals[8],1);
     if (identity && plant.weight>0) {
         InterlockedAdd(grassTotals[0],1);
         float d = distance(plant.pos,eye);
@@ -140,7 +141,7 @@ void Visibility(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
             float keep=lerp(thinFloor,1,pow(fade,thinPower));
             reason = 4;
             if (grassBayer16((lane*149u+73u)&255u)<keep)
-                reason = grassDepthTest(plant.pos);
+                reason = grassDepthTest(plant.pos,1.15*bladeScale);
         }
         if (reason) {
             InterlockedAdd(grassTotals[reason],1);
@@ -154,7 +155,8 @@ void Visibility(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     }
     GroupMemoryBarrierWithGroupSync();
     if (lane==0) feedback[4*chunk] = identity;
-    if (lane<3) feedback[4*chunk+1+lane] = grassTotals[5+lane];
+    if (lane<3) feedback[4*chunk+1+lane] = grassTotals[5+lane] |
+        (voxelMode && lane==0 && !grassTotals[8] ? 0x80000000u : 0u);
     if (lane<5) InterlockedAdd(stats[8+lane],grassTotals[lane]);
 }
 

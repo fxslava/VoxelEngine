@@ -1,5 +1,7 @@
 #pragma once
 #include <windows.h>
+#include <functional>
+#include <string>
 #include "core/iRenderer.h"
 #include <entt/entt.hpp>
 
@@ -38,6 +40,7 @@ namespace core
 
         bool initialize(LPCSTR title, bool visible = true);
         bool processMessages();
+        std::function<void(const std::wstring&)> onFileDrop;
 
         HWND getHandle() const { return hwnd; }
         int getWidth() const { return width; }

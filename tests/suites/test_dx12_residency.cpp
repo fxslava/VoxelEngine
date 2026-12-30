@@ -773,3 +773,139 @@ TEST(GeometryBudget, SharedLimitReservesFocusAndCameraProgress) {
     EXPECT_EQ(frame.batch().size(),1u);
     EXPECT_EQ(ledger.refreshes().size(),8u);
 }
+
+TEST_F(Dx12Residency, EditRefreshKeepsVisibleFinePagesFirst) {
+    using namespace compute::svo;
+    std::vector<NeededChunk> leaves;
+    std::unordered_set<PageKey> selected;
+    for(int x=0;x<8;++x) {
+        const auto key=makePageKey(x,0,0,0);
+        leaves.push_back({key,float(x),true});
+        selected.insert(key);
+    }
+    auto needed=leaves;
+    expandNeededAncestors(needed,SVO_MAX_LODS);
+    ledger.plan(frame,needed,64);
+    ledger.apply(frame.batch(),++tick);
+    for(const auto& op:frame.batch()) ledger.stage(op.addKey,1,true,true);
+    ledger.flip();
+    for(const auto& c:needed) ledger.dirtyIfChanged(c.key,2);
+    ledger.plan(frame,needed,0,3,UINT64_MAX,kInvalidPageKey,&selected,true,UINT_MAX);
+    ASSERT_EQ(ledger.refreshes().size(),3u);
+    EXPECT_EQ(pageKeyLod(ledger.refreshes()[0]),0u);
+    EXPECT_EQ(pageKeyLod(ledger.refreshes()[1]),0u);
+    EXPECT_EQ(pageKeyLod(ledger.refreshes()[2]),0u);
+    ledger.apply(frame.batch(),++tick);
+    for(auto k:ledger.refreshes()) ledger.stage(k,2,true,false);
+    ledger.flip();
+    EXPECT_FALSE(ledger.needsRefresh(left));
+    EXPECT_TRUE(ledger.needsRefresh(parentKeyOf(left)));
+    EXPECT_TRUE(ledger.needsRefresh(farPage));
+}
+
+TEST_F(Dx12Residency, CleanParentDoesNotDisplaceDirtyVisibleSiblings) {
+    using namespace compute::svo;
+    step({left,right});
+    const auto parent=parentKeyOf(left);
+    ledger.dirtyIfChanged(left,2);
+    EXPECT_TRUE(ledger.readyForHandoff(left));
+    ledger.dirtyIfChanged(parent,2);
+    std::vector<NeededChunk> cover{{parent}};
+    expandNeededAncestors(cover,SVO_MAX_LODS);
+    ledger.plan(frame,cover,0,1,0);
+    ledger.apply(frame.batch(),++tick);
+    ledger.stage(parent,2,true,false);
+    ledger.flip();
+    EXPECT_TRUE(ledger.readyForHandoff(left));
+    EXPECT_TRUE(ledger.readyForHandoff(parent));
+    const auto ready=[&](PageKey k){return ledger.readyForHandoff(k);};
+    std::unordered_set<PageKey> visible;
+    unsigned held=0;
+    EXPECT_EQ(AdaptiveResidency::selectCover({{left},{right}},ready,ready,visible,held),0u);
+    EXPECT_EQ(visible,(std::unordered_set<PageKey>{left,right}));
+    ledger.invalidate(world,{{4,4,4},{8,8,8}},false);
+    EXPECT_TRUE(ledger.regressesFrom(left,parent));
+    EXPECT_TRUE(ledger.needsRefresh(parent));
+}
+
+TEST_F(Dx12Residency, ProceduralHandoffTracksTransformsWithoutTerrainRevision) {
+    using namespace compute::svo;
+    step({left,right});
+    const auto parent=parentKeyOf(left);
+    ledger.invalidate(world,{{4,4,4},{8,8,8}},false);
+    std::vector<NeededChunk> wanted{{left},{right}};
+    expandNeededAncestors(wanted,SVO_MAX_LODS);
+    ledger.plan(frame,wanted,0,1);
+    ASSERT_EQ(ledger.refreshes(),std::vector<PageKey>{left});
+    ledger.apply(frame.batch(),++tick);
+    ledger.stage(left,0,true,false);
+    ledger.flip();
+    EXPECT_TRUE(ledger.regressesFrom(parent,left));
+    std::unordered_set<PageKey> selected{parent};
+    const std::unordered_set<PageKey> previous{left,right};
+    ledger.preserveCover(previous,selected);
+    EXPECT_EQ(selected,previous);
+}
+
+#include "shaders/geoPlan.hlsli"
+
+TEST(GeometryBudget, BrushFirstSupportReserveTracksVisibleCoarseDeficit) {
+    using namespace wave6::editPlan;
+    EXPECT_EQ(gpSupportGrant(0,100,100,0,true),0u);
+    EXPECT_EQ(gpSupportGrant(12,100,100,0,false),4u);
+    EXPECT_EQ(gpSupportGrant(12,100,100,0,true),8u);
+    EXPECT_EQ(gpSupportGrant(12,100,5,0,true),5u);
+    EXPECT_EQ(gpSupportGrant(12,100,0,0,true),4u);
+    EXPECT_EQ(gpSupportGrant(12,2,2,0,true),2u);
+    EXPECT_EQ(gpSupportGrant(1,100,100,7,true),0u);
+    EXPECT_EQ(gpSupportGrant(1,100,100,8,true),1u);
+    for(unsigned grant=2;grant<=GP_MAX_JOBS;++grant) {
+        const auto reserved=gpSupportGrant(grant,GP_MAX_SLOTS,GP_MAX_SLOTS,0,true);
+        ASSERT_LE(reserved,2*grant/3);
+        ASSERT_GT(reserved,0u);
+    }
+}
+
+TEST(GeometryBudget, BrushFirstRotationIsAPermutationAndHiddenOwnersRemainLast) {
+    using namespace wave6::editPlan;
+    for(unsigned direct=0;direct<=15;++direct) for(unsigned support=0;support<=15;++support)
+        for(unsigned reserve=0;reserve<=support;++reserve) {
+            const unsigned total=direct+support+3;
+            std::vector<bool> used(total);
+            for(unsigned rank=0;rank<total;++rank) {
+                unsigned next=gpRefreshRank(rank,direct,reserve);
+                ASSERT_LT(next,total);
+                ASSERT_FALSE(used[next]);
+                used[next]=true;
+                if(rank>=direct+support) ASSERT_EQ(rank,next);
+                if(next<reserve) ASSERT_EQ(rank,direct+next);
+            }
+        }
+}
+
+TEST_F(Dx12Residency, EditRefreshNeverSplitsTheVisibleOctet) {
+    using namespace compute::svo;
+    std::vector<NeededChunk> needed;
+    std::unordered_set<PageKey> selected;
+    for(int z=0;z<2;++z) for(int y=0;y<2;++y) for(int x=0;x<2;++x) {
+        auto k=makePageKey(x,y,z,0);
+        selected.insert(k);
+        needed.push_back({k,1.f,true});
+    }
+    expandNeededAncestors(needed,SVO_MAX_LODS);
+    ledger.plan(frame,needed,64);
+    ledger.apply(frame.batch(),++tick);
+    for(const auto& op:frame.batch()) ledger.stage(op.addKey,1,true,true);
+    ledger.flip();
+    for(const auto& c:needed) ledger.dirtyIfChanged(c.key,2);
+    unsigned whole=0;
+    for(int i=0;i<4;++i) {
+        ledger.plan(frame,needed,0,8,UINT64_MAX,kInvalidPageKey,&selected,true,UINT_MAX);
+        const auto& jobs=ledger.refreshes();
+        const auto fine=std::count_if(jobs.begin(),jobs.end(),[](auto k){return pageKeyLod(k)==0;});
+        EXPECT_TRUE(fine==0 || fine==8);
+        if(fine==8) ++whole;
+        EXPECT_LE(jobs.size(),8u);
+    }
+    EXPECT_GT(whole,0u);
+}

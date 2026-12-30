@@ -1,5 +1,7 @@
 #pragma once
 #include "contract.h"
+#include "shaders/geoSupport.hlsli"
+#include <cmath>
 #include "core/virtualResidency.h"
 #include <tuple>
 
@@ -33,12 +35,17 @@ inline bool supported(Key k,const Settings& s) {
 inline float span(const Settings& s, int lod) {
     return (s.step/16.f)*float(4 << (lod+4));
 }
-inline bool overlaps(Key k, const Settings& s, const core::virtualPages::Bounds& box) {
-    const auto width=span(s,k.lod);
-    const float p[]={s.ox+k.x*width,s.oy+k.y*width,s.oz+k.z*width};
-    // Include a sample on both faces for the filter and normal stencil.
-    for (int i=0;i<3;++i)
-        if (p[i]+width < box[i] || p[i]-.25f*width > box[i+3]) return false;
+inline bool overlaps(Key k,const Settings& s,const EditRegion& box) {
+    const float pitch=.25f*span(s,k.lod);
+    const float radius=geoSupportRadius(pitch,box[6],box[7]);
+    const int key[]={k.x,k.y,k.z};
+    const float grid[]={s.ox,s.oy,s.oz};
+    for(int i=0;i<3;++i) {
+        const float lo=grid[i]+key[i]*(4.f*pitch);
+        const float hi=lo+3.f*pitch;
+        const float pad=.00001f*(1.f+std::abs(grid[i])+std::abs(lo)+radius);
+        if(hi+radius+pad<box[i] || lo-radius-pad>box[i+3]) return false;
+    }
     return true;
 }
 

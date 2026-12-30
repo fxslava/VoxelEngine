@@ -32,22 +32,26 @@ uint DesiredLodFor(float3 worldPos)
 [numthreads(8, 8, 1)]
 void CSMain(uint3 tid : SV_DispatchThreadID)
 {
-    const uint tilesX = extraData & 0xFFFFu;
-    const uint tilesY = extraData >> 16;
-    if (tid.x >= tilesX || tid.y >= tilesY) return;
+    const uint2 dimensions = uint2(extraData & 0xFFFFu, extraData >> 16);
+    const uint2 base = tid.xy * 8u;
+    if (any(base >= dimensions)) return;
+    const uint outIndex = tid.y * ((dimensions.x + 7u) / 8u) + tid.x;
 
-    const uint outIndex = tid.y * tilesX + tid.x;
-
+    // Scale each Halton phase over the valid portion of the final tile.
+    // Full 8x8 tiles retain the exact original sample sequence.
     const uint2 jitter = uint2(materialId & 0xFFFFu, materialId >> 16);
-    const uint2 pixel  = uint2(tid.x * 8u + jitter.x, tid.y * 8u + jitter.y);
+    const uint2 pixel = base + jitter * min(dimensions - base, 8u) / 8u;
 
     const float4 worldPos = Textures[vbIdx][pixel];
 
-    // A cap (1.25) is a diagnostic intersection and has no terrain ID.
-    // Preserve legacy geometry markers outside a cut. During a section,
-    // only retained terrain (2+, including optional raster LOD tags) counts.
+    // The depth-tested cap is part of the current Vista cover even where
+    // solid pages contain no marching-cubes surface. PSSection has already
+    // clipped the other planes and tested solid occupancy. In particular,
+    // a face of an inverted box is valid on its closed boundary.
     const bool section = any(sectionClip.xyz != 0.0f) || isolationLo.w!=0;
-    if (worldPos.w <= 0.0f || worldPos.w == 1.25f || (section && (worldPos.w < 1.5f || !retainedByBox(worldPos.xyz) ||
+    const bool cap = worldPos.w == 1.25f;
+    if (worldPos.w <= 0.0f || (cap && !section) ||
+        (section && !cap && (worldPos.w < 1.5f || !retainedByBox(worldPos.xyz) ||
         !(dot(sectionClip, float4(worldPos.xyz, 1)) >= 0.0f))))
     {
         RWUintBuffers[chunkId][outIndex] = kNoPage;
@@ -55,8 +59,11 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
     }
 
     const float chunkSize = voxelSize * (float) voxelPageSize;
-    const int3  chunk     = (int3) floor((worldPos.xyz - worldMin) / chunkSize);
-
+    const float3 location = (worldPos.xyz - worldMin) / chunkSize;
+    int3 chunk = (int3) floor(location);
+    // Closed contacts at the upper world boundary belong to the last
+    // in-grid page. Never clamp arbitrary outside observations to an edge.
+    if(cap) chunk -= int3(location==float3(gridDimensions));
     if (any(chunk < 0) || chunk.x >= (int) gridDimensions.x ||
         chunk.y >= (int) gridDimensions.y || chunk.z >= (int) gridDimensions.z)
     {
@@ -112,9 +119,12 @@ void CSDedupClear(uint3 tid : SV_DispatchThreadID)
 void CSDedup(uint3 tid : SV_DispatchThreadID)
 {
     const uint tiles = extraData;
-    if (tid.x >= tiles) return;
+    // A 16384-square target needs 65536 groups, one more than a
+    // single dispatch axis can address.
+    const uint tile = tid.y * (65535u * 64u) + tid.x;
+    if (tile >= tiles) return;
 
-    const uint value = RWUintBuffers[vbIdx][tid.x];
+    const uint value = RWUintBuffers[vbIdx][tile];
     if (value == kNoPage) return;
 
     uint slot = PageIdHash(value) & (kPageIdHashSlots - 1u);

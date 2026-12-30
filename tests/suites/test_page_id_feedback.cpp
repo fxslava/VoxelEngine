@@ -55,3 +55,37 @@ TEST(PageIdFeedbackTest, TheCompactListIsSizedAgainstTheProbeTable) {
 
     EXPECT_EQ(kPageIdHashSlots & (kPageIdHashSlots - 1u), 0u);
 }
+
+TEST(PageIdFeedbackTest, ClippedTilesAndPartialGroupsStayInBounds) {
+    constexpr uint32_t sizes[][2]={{1,1},{7,8},{8,9},{1279,719},{1281,721},{1365,767},
+                                   {1919,1079},{1921,1081},{16384,16384}};
+    for(const auto& size:sizes) for(uint32_t side:{1u,2u,4u,8u}) {
+        const FeedbackGrid grid{size[0],size[1],side};
+        ASSERT_TRUE(grid.valid());
+        EXPECT_EQ(grid.packedPixels()&65535u,size[0]);
+        EXPECT_EQ(grid.packedPixels()>>16,size[1]);
+        EXPECT_EQ(grid.groupsX(),1+(size[0]-1)/(8*side));
+        EXPECT_EQ(grid.groupsY(),1+(size[1]-1)/(8*side));
+        EXPECT_EQ(grid.area(),(1+(size[0]-1)/side)*(1+(size[1]-1)/side));
+        if(side==8)
+            EXPECT_EQ(grid.pageWords(true),grid.area()+grid.columns()*size[1]+4);
+        for(uint32_t edge:size) {
+            const uint32_t base=((edge-1)/side)*side;
+            unsigned hits[8]={};
+            for(uint32_t phase=0;phase<side;++phase) {
+                const uint32_t offset=phase*(edge-base)/side;
+                ASSERT_LT(base+offset,edge);
+                ++hits[offset];
+            }
+            for(uint32_t i=0;i<edge-base;++i) EXPECT_NE(hits[i],0u);
+        }
+    }
+}
+
+TEST(PageIdFeedbackTest, InvalidViewportOrReductionCannotDispatch) {
+    EXPECT_FALSE((FeedbackGrid{0,720,8}.valid()));
+    EXPECT_FALSE((FeedbackGrid{1280,0,8}.valid()));
+    EXPECT_FALSE((FeedbackGrid{1280,720,0}.valid()));
+    EXPECT_FALSE((FeedbackGrid{1280,720,3}.valid()));
+    EXPECT_FALSE((FeedbackGrid{16385,720,8}.valid()));
+}

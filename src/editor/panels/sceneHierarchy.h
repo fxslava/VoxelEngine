@@ -57,9 +57,12 @@ namespace editor {
             camera = editorCamera;
         }
 
+        bool clearedOutliner=false;
         void drawOutliner(bool* open);
         void drawInspector(bool* open);
 
+        bool exportMesh = false;
+        std::string droppedAsset;
         ModelQuery modelQuery;
         SplineEditor splines;
         void selectAt(float ndcX,float ndcY,bool toggle,bool cycle);

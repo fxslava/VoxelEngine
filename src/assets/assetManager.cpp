@@ -1,10 +1,14 @@
+#include "geometry/mesh.h"
 #include "core/assetInput.h"
 #include "renderer/vertex.h"
 #include "assets/assetManager.h"
 #include "core/hash.h"
 #include <iostream>
 #include <fstream>
+#include <chrono>
 #include <algorithm>
+#include <numeric>
+#include <set>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
@@ -20,6 +24,35 @@
 #endif
 
 namespace core {
+    std::vector<std::string> AssetManager::catalogueFiles(const std::string& root) {
+        namespace fs = std::filesystem;
+        std::set<std::string> paths;
+        const fs::path directory = fs::path(root) / "assets";
+        std::error_code ec;
+        for (fs::recursive_directory_iterator it(directory,fs::directory_options::skip_permission_denied,ec), end;
+             it != end; it.increment(ec)) {
+            if (it->is_regular_file(ec))
+                paths.insert(it->path().lexically_relative(root).generic_string());
+        }
+#ifdef _WIN32
+        wchar_t* env = nullptr;
+        size_t length = 0;
+        if (!_wdupenv_s(&env,&length,L"ISOLITH_ASSET_MAP") && env) {
+            const fs::path manifest(env);
+            std::free(env);
+            std::ifstream file(manifest);
+            std::string line;
+            while (std::getline(file,line)) {
+                const auto tab = line.find('\t');
+                if (tab == std::string::npos) continue;
+                auto key = fs::u8path(line.substr(0,tab)).lexically_normal();
+                if (!key.empty() && *key.begin() == "assets") paths.insert(key.generic_string());
+            }
+        }
+#endif
+        return {paths.begin(),paths.end()};
+    }
+
     void AssetManager::initialize(rhi::graphicsDevice* dev, rhi::stagingManager* st, uint32_t fallbackTexIdx) {
         device = dev;
         stager = st;
@@ -28,7 +61,36 @@ namespace core {
 
     void AssetManager::destroy() {
         std::lock_guard<std::mutex> lock(cacheMutex);
+        // Wait without holding uploadMutex. A final glTF, thumbnail or
+        // heightmap decode can still be publishing while the editor closes.
+        for (auto& task : decoders) task.wait();
+        decoders.clear();
+        {
+            std::lock_guard<std::mutex> uploads(uploadMutex);
+            for (auto& task : uploadQueue) task.handle->state = AssetState::Failed;
+            uploadQueue.clear();
+        }
         assetCache.clear();
+    }
+
+    template<class Worker,class... Args>
+    void AssetManager::decode(Worker worker,const std::shared_ptr<AssetHandle>& handle,Args... args) {
+        decoders.erase(std::remove_if(decoders.begin(), decoders.end(), [](auto& task) {
+            return task.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        }), decoders.end());
+        try {
+            decoders.push_back(std::async(std::launch::async, [this,worker,handle,args...] {
+                try {
+                    (this->*worker)(handle->uri,handle,args...);
+                } catch (...) {
+                    handle->state = AssetState::Failed;
+                    std::cerr << "[AssetManager] Decode failed: " << handle->uri << std::endl;
+                }
+            }));
+        } catch (...) {
+            handle->state = AssetState::Failed;
+            std::cerr << "[AssetManager] Could not schedule: " << handle->uri << std::endl;
+        }
     }
 
     std::shared_ptr<AssetHandle> AssetManager::registerProceduralAsset(
@@ -127,8 +189,56 @@ namespace core {
         assetCache[id] = handle;
 
         loadsStarted.fetch_add(1, std::memory_order_relaxed);
-        std::thread(&AssetManager::workerLoadTexture, this, uri, handle).detach();
+        decode(&AssetManager::workerLoadTexture, handle);
 
+        return handle;
+    }
+
+    std::shared_ptr<AssetHandle> AssetManager::registerGeometry(const geometry::Mesh& mesh) {
+        const std::string uri = "geometry://" + mesh.id;
+        if (auto existing = getAsset(uri)) return existing;
+        if (mesh.indices.size() > UINT32_MAX / sizeof(renderer::vertex)) return {};
+        auto handle = std::make_shared<AssetHandle>();
+        size_t id = 0;
+        core::hash_combine(id, std::wstring(uri.begin(), uri.end()));
+        handle->uri = uri;
+        handle->id = id;
+        handle->aabbMin = mesh.minimum;
+        handle->aabbMax = mesh.maximum;
+        GPUUploadTask task;
+        task.handle = handle;
+        task.vertexStride = sizeof(renderer::vertex);
+        task.indexCount = static_cast<uint32_t>(mesh.indices.size());
+        task.rawData.resize(mesh.indices.size() * sizeof(renderer::vertex));
+        task.indexData.resize(mesh.indices.size() * sizeof(uint32_t));
+        // Expand attribute seams only in the GPU copy. Keep the welded topology for CSG.
+        using namespace DirectX;
+        for (uint32_t i = 0; i < task.indexCount; i += 3) {
+            const auto point = [&](unsigned j) { return XMLoadFloat3(&mesh.positions[mesh.indices[i+j]]); };
+            const auto n = XMVector3Normalize(XMVector3Cross(XMVectorSubtract(point(1),point(0)),
+                                                             XMVectorSubtract(point(2),point(0))));
+            for (uint32_t j = i; j < i + 3; ++j) {
+                renderer::vertex v{};
+                v.color = {1,1,1,1};
+                v.position = mesh.positions[mesh.indices[j]];
+                if (!mesh.normalIndices.empty() && mesh.normalIndices[j] != UINT32_MAX)
+                    v.normal = mesh.normals[mesh.normalIndices[j]];
+                else XMStoreFloat3(&v.normal, n);
+                if (!mesh.texcoordIndices.empty() && mesh.texcoordIndices[j] != UINT32_MAX) {
+                    const auto& uv = mesh.texcoords[mesh.texcoordIndices[j]];
+                    v.uv = {uv.x, uv.y};
+                }
+                v.tangent.x = 1;
+                memcpy(task.rawData.data() + j * sizeof(v), &v, sizeof(v));
+                memcpy(task.indexData.data() + j * sizeof(j), &j, sizeof(j));
+            }
+        }
+        std::scoped_lock lock(cacheMutex, uploadMutex);
+        auto result = assetCache.emplace(id, handle);
+        if (!result.second) return result.first->second;
+        handle->state = AssetState::UploadingGPU;
+        uploadQueue.push_back(std::move(task));
+        loadsStarted.fetch_add(1, std::memory_order_relaxed);
         return handle;
     }
 
@@ -149,7 +259,7 @@ namespace core {
         assetCache[id] = handle;
 
         loadsStarted.fetch_add(1, std::memory_order_relaxed);
-        std::thread(&AssetManager::workerLoadGLTF, this, uri, handle).detach();
+        decode(&AssetManager::workerLoadGLTF, handle);
 
         return handle;
     }
@@ -171,7 +281,9 @@ namespace core {
             return;
         }
 
-        if (data->meshes_count == 0 || data->meshes[0].primitives_count == 0) {
+        if (cgltf_validate(data) != cgltf_result_success || data->meshes_count == 0 ||
+            data->meshes[0].primitives_count == 0 ||
+            data->meshes[0].primitives[0].type != cgltf_primitive_type_triangles) {
             cgltf_free(data);
             handle->state = AssetState::Failed;
             return;
@@ -234,6 +346,16 @@ namespace core {
             handle->aabbMax = { maxX, maxY, maxZ };
         }
 
+        if (!primitive->indices) {
+            indices.resize(vertices.size());
+            std::iota(indices.begin(), indices.end(), 0u);
+        }
+        if (indices.empty() || indices.size() % 3 ||
+            *std::max_element(indices.begin(), indices.end()) >= vertices.size()) {
+            cgltf_free(data);
+            handle->state = AssetState::Failed;
+            return;
+        }
         if (!tanAcc && !indices.empty() && uvAcc && normAcc) {
             for (size_t i = 0; i < indices.size(); i += 3) {
                 uint32_t i0 = indices[i];
@@ -306,6 +428,12 @@ namespace core {
 
         task.indexData.resize(iSize);
         memcpy(task.indexData.data(), indices.data(), iSize);
+#ifdef VOXEL_DX12_ONLY
+        handle->previewVertices.reserve(vertices.size());
+        for (const auto& v : vertices)
+            handle->previewVertices.push_back({v.position.x, v.position.y, v.position.z});
+        handle->previewIndices = std::move(indices);
+#endif
 
         handle->state = AssetState::UploadingGPU;
 
@@ -373,10 +501,15 @@ namespace core {
                 vb->create(device->getAllocator(), task.rawData.size(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
                 ib->create(device->getAllocator(), task.indexData.size(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
 
-                stager->uploadBuffer(vb.get(), task.rawData.data(), task.rawData.size());
-                stager->uploadBuffer(ib.get(), task.indexData.data(), task.indexData.size());
-
+                const bool uploaded = vb->getNative() && ib->getNative() &&
+                    stager->uploadBuffer(vb.get(), task.rawData.data(), task.rawData.size()) &&
+                    stager->uploadBuffer(ib.get(), task.indexData.data(), task.indexData.size());
                 stager->submitAndWait();
+                if (!uploaded) {
+                    LOG_ERROR("[AssetManager] Mesh upload failed for '{}'.", task.handle->uri);
+                    task.handle->state = AssetState::Failed;
+                    continue;
+                }
 
                 rhi::bindlessRegistry* reg = device->getRegistry();
                 rhi::bindlessIndex vIdx = reg->allocate();
@@ -499,7 +632,7 @@ namespace core {
 
         assetCache[id] = handle;
         loadsStarted.fetch_add(1, std::memory_order_relaxed);
-        std::thread(&AssetManager::workerLoadHeightmap, this, uri, handle, width, height).detach();
+        decode(&AssetManager::workerLoadHeightmap, handle, width, height);
         return handle;
     }
 
@@ -576,7 +709,7 @@ namespace core {
 
         assetCache[id] = handle;
         loadsStarted.fetch_add(1, std::memory_order_relaxed);
-        std::thread(&AssetManager::workerCreateGrid, this, uri, handle, sizeX, sizeZ, width, depth).detach();
+        decode(&AssetManager::workerCreateGrid, handle, sizeX, sizeZ, width, depth);
         return handle;
     }
 

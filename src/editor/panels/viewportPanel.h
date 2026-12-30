@@ -1,8 +1,10 @@
 ﻿#pragma once
 #include "editor/workspace.h"
+#include "editor/brushController.h"
 #include "editor/input/editorShortcuts.h"
 #include "editor/panels/sectionGizmo.h"
 #include "editor/panels/boxGizmo.h"
+#include "editor/panels/parameterGizmo.h"
 #include "core/engineContext.h"
 #include "core/renderContracts.h"
 
@@ -94,32 +96,66 @@ namespace editor {
         bool consumeAssetDrop(std::string& outUri);
 
         void pickAtPointer();
-        bool isSculptMode() const { return sculptMode; }
+        const BrushController& brushOwner() const { return *brushes; }
+        void bindBrushes(BrushController& owner) { brushes=&owner; }
+        bool isSculptMode() const { return brushes && brushes->armed(); }
+        bool isFieldMode() const { return brushes && brushes->painting(); }
+        bool sculptEnabled() const { return brushes && brushes->sculptEnabled(); }
+        bool paintEnabled() const { return brushes && brushes->paintEnabled(); }
+        void clearPrimary();
+        void inspectWorld();
+        bool prepareBrush();
+        bool brushHistory() const { return isSculptMode() && !brushes->objectHistory; }
         void setSculptMode(bool enabled) {
-            sculptMode = enabled;
-            fieldMode = false;
-            if (enabled) pickMode = false;
+            if(!brushes || !brushes->canSwitch()) return;
+            if(enabled) {
+                if(!prepareBrush()) return;
+                workspace.selectSculptTarget=!sculptEnabled();
+                brushes->select(BrushController::Family::Sculpt);
+                workspace.brushes(false,true);
+            } else brushes->disable(false);
         }
-        bool isFieldMode() const { return sculptMode && fieldMode; }
+        void selectPaintTool(PaintTool tool) {
+            if(!brushes || !brushes->canSwitch() || !prepareBrush()) return;
+            workspace.brushes(true,!isFieldMode() || workspace.paintTool!=tool);
+            workspace.selectPaintTarget=true;
+            workspace.paintTool=tool;
+            if(distributionTool(tool)) workspace.revealTerrainLayers=true;
+            workspace.paintNotice.clear();
+            using Family=BrushController::Family;
+            brushes->select(distributionTool(tool) ? Family::Distribution : colorTool(tool) ? Family::Color : Family::Scalar);
+        }
         void setFieldMode(bool enabled) {
-            setSculptMode(enabled);
-            fieldMode = enabled;
+            if(enabled) selectPaintTool(workspace.paintTool);
+            else if(brushes && brushes->canSwitch()) {
+                workspace.selectPaintTarget=false;
+                workspace.createPaintLayer=false;
+                brushes->disable(true);
+            }
         }
+        bool chunkDiagnostics=false;
+        bool placerOpen=false, revealPlacer=false;
         Workspace workspace;
         bool& showFields = workspace.showFields;
         bool showDetails=true;
 #ifdef VOXEL_DX12_ONLY
         SectionGizmo sectionGizmo;
         BoxGizmo boxGizmo;
+        bool exportBox = false;
 #endif
 
-        bool canSculpt() const { return sculptAvailable; }
-        void setSculptAvailable(bool available) { sculptAvailable = available; }
+        bool canSculpt() const { return brushes && brushes->available; }
+        void setSculptAvailable(bool available) { if(brushes) brushes->available = available; }
         ImVec2 imageOrigin() const { return imageTopLeft; }
         ImVec2 imageExtent() const { return imageSize; }
 
-        void setOperation(int imGuizmoOperation) { gizmoOperation = imGuizmoOperation; }
-        int  operation() const { return gizmoOperation; }
+        using Mode = BrushController::Mode;
+        Mode editMode() const { return brushes?brushes->mode():Mode::Selection; }
+        ParameterGizmo parameters;
+        bool manipulating() const { return gizmoWasUsing || cancellingGizmo || parameters.dragging(); }
+        void switchMode(Mode mode,int operation=0);
+        void temporarySelection(bool held) { if(brushes) brushes->temporarySelection(held); }
+        int operation() const { return brushes?brushes->operation():kGizmoTranslate; }
 
         bool isLocalSpace() const { return localSpace; }
         void setLocalSpace(bool enabled) { localSpace = enabled; }
@@ -184,7 +220,7 @@ namespace editor {
         EditorUndo* undo = nullptr;
         SplineEditor* splines = nullptr;
 
-        bool gizmoWasUsing = false;
+        bool gizmoWasUsing = false, cancellingGizmo=false;
 
         uint64_t gizmoTargetUuid = 0;
 
@@ -194,7 +230,6 @@ namespace editor {
         ImVec2 imageTopLeft{ 0.0f, 0.0f };
         ImVec2 imageSize{ 0.0f, 0.0f };
 
-        int gizmoOperation = 7;
 
         bool localSpace = true;
         bool snapping = false;
@@ -213,8 +248,7 @@ namespace editor {
         bool dropPending = false;
         std::string droppedUri;
 
-        bool sculptMode = false, fieldMode = false;
-        bool sculptAvailable = false;
+        BrushController* brushes=nullptr;
         core::GeometryTraceStatus traceStatus;
         TraceUiRequest            traceRequest;
 

@@ -40,6 +40,10 @@ namespace editor {
             if (!edits || edits != editsOf(scene)) return {};
             return dxcompute::captureSampler(sampling,native,scene,edits.get(),true,true,&tree);
         }
+        dxcompute::BakeCheck captureBakeCheck(const entt::registry& scene, const compute::svo::CsgTree& remaining) {
+            if (!edits || edits != editsOf(scene)) return {};
+            return dxcompute::captureBakeCheck(sampling,native,scene,edits.get(),remaining);
+        }
         bool canSculpt() const { return authoring != nullptr; }
         bool snapshotReady() const { return prepareEdits(); }
         bool prepareEdits() const { return !authoring || authoring->idle(); }

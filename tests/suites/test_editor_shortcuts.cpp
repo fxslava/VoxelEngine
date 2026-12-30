@@ -1,7 +1,13 @@
 #include "editor/input/editorShortcuts.h"
 #include "editor/sculptPalette.h"
+#include "editor/brushController.h"
+#include "editor/workspace.h"
+#include "editor/paintTools.h"
+#include "editor/sculptPath.h"
+#include "editor/placement.h"
 #include "editor/input/cameraPreference.h"
 #include "editor/input/graphicsPreference.h"
+#include "material/contract.h"
 #include "editor/input/cinematicPresets.h"
 #include "scene/lightingJson.h"
 #include <gtest/gtest.h>
@@ -46,6 +52,254 @@ protected:
     }
 };
 
+TEST_F(Shortcuts, ManipulatorClaimsAHitBeforeEitherBrushAndOwnsItsRelease) {
+    using M=BrushManager;
+    using O=M::Owner;
+    EXPECT_EQ(M::pointer(true,false,true,true),O::Manipulator);
+    EXPECT_EQ(M::pointer(false,true,true,true),O::Brush);
+    EXPECT_EQ(M::pointer(false,false,true,false),O::Camera);
+    EXPECT_EQ(M::pointer(false,false,false,true),O::UI);
+    c.captured=true;
+    press(ImGuiKey_MouseLeft);
+    EXPECT_FALSE(keys.strokeDown());
+    EXPECT_FALSE(keys.consume(A::Stroke));
+    keys.dispatch({},c);
+    c.captured=false;
+    M manager;
+    manager.select(M::Family::Sculpt);
+    manager.select(M::Family::Scalar);
+    M::Target target{M::Family::Scalar,7,true};
+    press(ImGuiKey_MouseLeft);
+    EXPECT_EQ(manager.route(keys,target).event,M::Event::Begin);
+    keys.dispatch({},c);
+    EXPECT_EQ(manager.route(keys,target).event,M::Event::Complete);
+    manager.disable(true);
+    EXPECT_TRUE(manager.painting());
+    EXPECT_FALSE(manager.canSwitch());
+    manager.finish();
+    manager.disable(true);
+    EXPECT_EQ(manager.family(),M::Family::Sculpt);
+}
+
+TEST_F(Shortcuts, BrushAdjustmentsKeepWorldPositionAcrossDelayedSamples) {
+    BrushManager manager;
+    manager.select(BrushManager::Family::Sculpt);
+    manager.preview.visible=true;
+    manager.preview.ray=compute::svo::TerrainRay::Hit;
+    manager.preview.hit.point={3.f,4.f,5.f};
+    press(ImGuiKey_F);
+    float radius=2.f;
+    manager.adjust(keys,{&radius,.1f,20.f,"Radius"," m"},{9,12});
+    compute::svo::TerrainHit late{};
+    late.point={7.f,8.f,9.f};
+    manager.adjustment.move(96);
+    EXPECT_FLOAT_EQ(radius,4);
+    EXPECT_FLOAT_EQ(manager.handleCenter(late).point.x,3);
+    manager.adjustment.finish(false);
+    EXPECT_FLOAT_EQ(radius,2);
+    EXPECT_FLOAT_EQ(manager.handleCenter(late).point.x,7);
+}
+
+TEST_F(Shortcuts, ProjectedStrokeSubdivisionRefusesClippedAndMissingSegments) {
+    using namespace compute::svo;
+    sculpt::Ray a{},b{};
+    a.direction=b.direction={0,0,1};
+    b.origin={4,0,0};
+    TerrainHit start{},end{};
+    end.point=b.origin;
+    const char* gap=nullptr;
+    auto trace=[](const sculpt::Ray& r,TerrainHit& h){ h.point=r.origin; return true; };
+    int count=0;
+    auto emit=[&](const sculpt::Ray&,const TerrainHit&){++count;return true;};
+    EXPECT_TRUE(sculpt::resample(a,start,b,end,1,gap,trace,emit));
+    EXPECT_EQ(count,4);
+    auto miss=[](const sculpt::Ray&,TerrainHit&){return false;};
+    EXPECT_FALSE(sculpt::resample(a,start,b,end,1,gap,miss,emit));
+    b.inspection.box.enabled=b.inspection.box.inverted=true;
+    b.inspection.box.bounds={{1,-1,-1},{2,1,1}};
+    EXPECT_FALSE(sculpt::resample(a,start,b,end,1,gap,trace,emit));
+    EXPECT_STREQ(gap,"clipped");
+    EXPECT_EQ(count,4);
+}
+
+TEST_F(Shortcuts, PaintToolsOwnVisualizationOnlyWhileWriting) {
+    using namespace core::fields;
+    using Mode=renderer::ViewportRenderMode;
+    PaintVisualization visual;
+    Overlay view;
+    view.selected=7;
+    view.opacity=.3f;
+    view.display=Display::Alpha;
+    Desc d;
+    d.id=12;
+    Workspace w;
+    w.chooseField(d.id);
+    auto mode=visual.apply(Mode::Normals,view,false,PaintTool::Mask,d,0);
+    EXPECT_EQ(mode,Mode::Normals);
+    EXPECT_EQ(view.selected,7);
+    EXPECT_EQ(view.display,Display::Alpha);
+    mode=visual.apply(mode,view,true,PaintTool::Mask,d,0);
+    EXPECT_EQ(mode,Mode::Lit);
+    EXPECT_EQ(view.selected,12);
+    EXPECT_EQ(view.display,Display::Gray);
+    EXPECT_EQ(view.visualization(),Visualization::Selected);
+    EXPECT_FALSE(view.section);
+    view.section=true;
+    view.box.enabled=true;
+    d.id=17;
+    d.role=Role::Weights;
+    mode=visual.apply(mode,view,true,PaintTool::Mask,d,2);
+    EXPECT_EQ(view.selected,17);
+    EXPECT_EQ(view.display,Display::Blue);
+    for(auto tool:{PaintTool::Terrain,PaintTool::Colorize,PaintTool::Density,PaintTool::VegetationColor}) {
+        mode=visual.apply(mode,view,true,tool,d,2);
+        EXPECT_EQ(mode,Mode::Lit);
+        EXPECT_EQ(view.visualization(),Visualization::Lit);
+    }
+    mode=visual.apply(mode,view,false,PaintTool::Colorize,d,2);
+    EXPECT_EQ(mode,Mode::Normals);
+    EXPECT_EQ(view.selected,7);
+    EXPECT_EQ(view.display,Display::Alpha);
+    EXPECT_FLOAT_EQ(view.opacity,.3f);
+    EXPECT_TRUE(view.section && view.box.enabled);
+}
+TEST_F(Shortcuts, PaintTargetsRespectAssignmentChannelsVisibilityAndRendererCapacity) {
+    using namespace core::fields;
+    namespace pm=isolith::materials;
+    struct Data {
+        Desc mask, color;
+        Desc get(Id id) const { return id==1 ? mask : id==2 ? color : Desc{}; }
+    } db;
+    db.mask.id=1;
+    db.color.id=2;
+    db.color.role=Role::Color;
+    pm::Stack stack;
+    for(unsigned i=1;i<=9;++i) stack.layers.push_back({i,"Geology",10,1});
+    auto editable=[&](PaintTool tool,const pm::Assignment& row){return editablePaintLayer(tool,row,db,stack);};
+    EXPECT_TRUE(editable(PaintTool::Terrain,stack.layers[7]));
+    EXPECT_FALSE(editable(PaintTool::Terrain,stack.layers.back()));
+    stack.layers.front().enabled=false;
+    EXPECT_TRUE(editable(PaintTool::Terrain,stack.layers.back()));
+    auto& layer=stack.layers[1];
+    layer.locked=true;
+    EXPECT_FALSE(editable(PaintTool::Terrain,layer));
+    layer.locked=false;
+    layer.channel=1;
+    EXPECT_FALSE(editable(PaintTool::Terrain,layer));
+    pm::Assignment row{11,"Surface"};
+    EXPECT_FALSE(editable(PaintTool::Colorize,row));
+    row.field=2;
+    row.mask=1;
+    EXPECT_TRUE(editable(PaintTool::Colorize,row));
+    db.mask.visible=false;
+    EXPECT_FALSE(editable(PaintTool::Colorize,row));
+    row.mask=0;
+    EXPECT_TRUE(editable(PaintTool::Colorize,row));
+    db.color.locked=true;
+    EXPECT_FALSE(editable(PaintTool::Colorize,row));
+    pm::Assignment plant{12,"Plant",0,1,0,1,true,false,"dist://test"};
+    plant.vegetationColor=2;
+    db.mask.visible=true;
+    EXPECT_TRUE(editable(PaintTool::Density,plant));
+    EXPECT_FALSE(editable(PaintTool::VegetationColor,plant));
+    db.color.locked=false;
+    EXPECT_TRUE(editable(PaintTool::VegetationColor,plant));
+    plant.channel=1;
+    EXPECT_FALSE(editable(PaintTool::Density,plant));
+    EXPECT_FALSE(editable(PaintTool::VegetationColor,plant));
+    plant.field=0;
+    EXPECT_TRUE(editable(PaintTool::VegetationColor,plant));
+    EXPECT_FALSE(editable(PaintTool::Density,plant));
+}
+TEST_F(Shortcuts, PrimarySelectionLinksWithoutReassigningSharedMasks) {
+    struct Row { uint64_t id,field,mask; unsigned channel; bool locked=false; uint64_t vegetationColor=0; };
+    struct Stack { std::vector<Row> layers,distributions,colors; };
+    Stack stack{{{10,7,0,2}},{{11,8,0,0}},{{12,9,13,1}}};
+    Workspace w;
+    w.chooseField(7);
+    w.selection.linkField(stack);
+    EXPECT_EQ(w.selection.layer,10);
+    EXPECT_EQ(w.selection.channel,2);
+    stack.distributions.front().vegetationColor=92;
+    w.chooseField(92);
+    w.selection.linkField(stack);
+    EXPECT_EQ(w.selection.layer,11);
+    EXPECT_EQ(w.selection.channel,0);
+    w.chooseField(7);
+    stack.distributions.push_back({14,7,0,3});
+    w.selection.linkField(stack);
+    EXPECT_TRUE(w.selection.ambiguous());
+    EXPECT_TRUE(w.selection.locked);
+    EXPECT_EQ(w.selection.layer,0);
+    w.chooseLayer(14,7,3,false);
+    EXPECT_EQ(w.selection.layer,14);
+    EXPECT_EQ(w.selection.field,7);
+    w.chooseField(13);
+    w.selection.linkField(stack);
+    EXPECT_EQ(w.selection.layer,12);
+    EXPECT_EQ(w.selection.channel,1);
+    w.chooseSculpt(16);
+    EXPECT_EQ(w.selection.field,0);
+    EXPECT_EQ(w.selection.layer,0);
+    EXPECT_EQ(w.selection.sculpt,16);
+    w.inspect(DetailsKind::Object);
+    EXPECT_EQ(w.selection.sculpt,0);
+    EXPECT_EQ(stack.layers[0].field,7);
+}
+
+TEST_F(Shortcuts, IndependentBrushAndObjectModesRetainTheCapturedTarget) {
+    BrushController manager;
+    using F=BrushController::Family;
+    using M=BrushController::Mode;
+    using E=BrushController::Event;
+    manager.select(F::Sculpt);
+    manager.selectTransform(120);
+    manager.select(F::Color);
+    EXPECT_EQ(manager.mode(),M::Transform);
+    EXPECT_TRUE(manager.sculptEnabled());
+    EXPECT_TRUE(manager.paintEnabled());
+    manager.selectObject();
+    EXPECT_EQ(manager.family(),F::Color);
+    press(ImGuiKey_MouseLeft);
+    EXPECT_EQ(manager.route(keys,{F::Color,17,true}).event,E::Begin);
+    manager.disable(true);
+    manager.select(F::Sculpt);
+    EXPECT_TRUE(manager.painting());
+    EXPECT_EQ(manager.route(keys,{F::Color,19,true}).event,E::Cancel);
+    manager.disable(true);
+    EXPECT_EQ(manager.family(),F::Sculpt);
+    manager.disable(false);
+    EXPECT_FALSE(manager.armed());
+    manager.selectPlacer();
+    manager.enterSpline();
+    EXPECT_EQ(manager.mode(),M::Selection);
+    keys.dispatch(InputFrame{},c); // release the cancelled press
+    manager.select(F::Distribution);
+    manager.select(F::Sculpt);
+    manager.disable(false);
+    press(ImGuiKey_MouseLeft);
+    EXPECT_EQ(manager.route(keys,{F::Distribution,19,true}).event,E::Begin);
+    EXPECT_EQ(manager.route(keys,{F::Distribution,20,true}).event,E::Cancel);
+    manager.select(F::Scalar);
+    manager.enterSpline();
+    EXPECT_FALSE(manager.armed());
+}
+
+TEST_F(Shortcuts, PaintAndSplineHaveSeparateCommands) {
+    press(ImGuiKey_K);
+    EXPECT_TRUE(keys.consume(A::SplineEdit));
+    press(ImGuiKey_P);
+    EXPECT_TRUE(keys.consume(A::ActivatePaint));
+    c.paintAvailable=false;
+    press(ImGuiKey_P);
+    EXPECT_FALSE(keys.consume(A::ActivatePaint));
+    press(ImGuiKey_B);
+    EXPECT_TRUE(keys.consume(A::Activate));
+    c.navigating=true;
+    press(ImGuiKey_W);
+    EXPECT_FALSE(keys.consume(A::GizmoTranslate));
+}
+
 TEST_F(Shortcuts, GraphicsVSyncPreferenceSurvivesToggleAndPreservesOtherFields) {
     EXPECT_FALSE(loadVsync(file).has_value());
     std::ofstream(file) << R"({"other":42})";
@@ -59,6 +313,91 @@ TEST_F(Shortcuts, GraphicsVSyncPreferenceSurvivesToggleAndPreservesOtherFields) 
     std::ofstream(file) << R"({"vsync":true,"vsync":false})";
     EXPECT_FALSE(loadVsync(file).has_value());
     EXPECT_FALSE(saveVsync(file,true));
+}
+
+TEST_F(Shortcuts, ViewportLightingStartupOverrideCanBeReplacedAndPreservesVsync) {
+    wave6::Settings material;
+    material.enabled = material.geology = true;
+    material.evaluation = false;
+    material.source = 17;
+    material.generator = 2;
+    material.aoQuality = 2;
+    material.normals = false;
+    std::ofstream(file) << R"({"other":42,"vsync":true})";
+
+    LightingPreference pref;
+    pref.initialize(material, file, true, std::nullopt);
+    EXPECT_FALSE(material.editorEvaluation.has_value());
+    EXPECT_FALSE(material.isolated());
+    pref.select(material, true);
+    ASSERT_FALSE(pref.saveFailed());
+    EXPECT_TRUE(material.isolated());
+    EXPECT_EQ(loadVsync(file), true);
+    ASSERT_TRUE(saveVsync(file, false));
+
+    // An explicit Full launch overrides the persisted Simplified choice once.
+    pref.initialize(material, file, true, false);
+    EXPECT_TRUE(pref.fromEnvironment());
+    EXPECT_FALSE(material.isolated());
+    pref.initialize(material, file, true, std::nullopt);
+    EXPECT_TRUE(material.isolated());
+    pref.initialize(material, file, true, true);
+    pref.select(material, false);
+    EXPECT_FALSE(pref.fromEnvironment());
+    EXPECT_FALSE(material.isolated());
+    pref.initialize(material, file, true, std::nullopt);
+    EXPECT_EQ(material.editorEvaluation, false);
+    EXPECT_FALSE(material.evaluation);
+    EXPECT_EQ(material.source, 17u);
+    EXPECT_EQ(material.generator, 2);
+    EXPECT_EQ(material.aoQuality, 2);
+    EXPECT_FALSE(material.normals);
+    EXPECT_EQ(loadVsync(file), false);
+    EXPECT_EQ(nlohmann::json::parse(std::ifstream(file)).at("other"), 42);
+}
+
+TEST_F(Shortcuts, ViewportLightingSeparatesMaterialDiagnosticsAndScriptedRuns) {
+    wave6::Settings material;
+    material.enabled = material.geology = true;
+    LightingPreference pref;
+    pref.initialize(material, file, true, std::nullopt);
+    pref.select(material, false);
+    ASSERT_FALSE(pref.saveFailed());
+    material.view = 6;
+    EXPECT_TRUE(material.isolated());
+    EXPECT_FALSE(material.simplifiedLighting());
+    material.view = 0;
+    EXPECT_FALSE(material.isolated());
+
+    pref.initialize(material, file, false, std::nullopt);
+    EXPECT_TRUE(material.isolated()); // Recipe default, independent of user profile.
+    pref.initialize(material, file, false, false);
+    EXPECT_FALSE(material.isolated());
+    pref.select(material, true);
+    EXPECT_TRUE(material.isolated());
+    material.enabled = false;
+    EXPECT_FALSE(material.isolated());
+    material.enabled = true;
+    material.geology = false;
+    EXPECT_FALSE(material.isolated());
+    pref.initialize(material, file, true, std::nullopt);
+    EXPECT_EQ(material.editorEvaluation, false); // Script did not overwrite the user preference.
+}
+
+TEST_F(Shortcuts, ViewportLightingKeepsAmbiguousProfileIntactOnSaveFailure) {
+    constexpr auto broken = R"({"simplifiedLighting":false,"simplifiedLighting":true})";
+    std::ofstream(file) << broken;
+    wave6::Settings material;
+    LightingPreference pref;
+    pref.initialize(material, file, true, std::nullopt);
+    EXPECT_FALSE(material.editorEvaluation.has_value());
+    pref.select(material, false);
+    EXPECT_TRUE(pref.saveFailed());
+    EXPECT_FALSE(material.simplifiedLighting());
+    std::string contents;
+    std::ifstream saved(file);
+    std::getline(saved, contents);
+    EXPECT_EQ(contents, broken);
 }
 
 TEST_F(Shortcuts, CameraLightRemapsAndRespectsCapture) {
@@ -291,6 +630,55 @@ TEST_F(Shortcuts, SplineGesturesShadowModelAndDeleteOnlyInPointMode) {
     EXPECT_TRUE(keys.consume(A::DeleteSelection));
 }
 
+TEST(Placement, TransportAndBottomContactAcrossWalls) {
+    using namespace placement;
+    Frame frame;
+    std::vector<Point> mesh;
+    for(float x:{1.f,4.f}) for(float y:{-2.f,5.f}) for(float z:{3.f,9.f})
+        mesh.push_back({x,y,z});
+    Settings settings;
+    settings.degrees={27,49,12};
+    auto fitted=fit(mesh,settings,3.f);
+    EXPECT_EQ(fitted.scale.x,fitted.scale.y);
+    EXPECT_EQ(fitted.scale.x,fitted.scale.z);
+    for(auto normal:std::vector<Point>{{0,1,0},{1,1,2},{0,0,1},{0,0,-1},{0,-1,0},{1,0,0}}) {
+        frame.follow({14,-35,7},normal);
+        const auto matrix=fitted.place(frame,1.8f).getMatrix();
+        auto n=XMLoadFloat3(&frame.normal);
+        EXPECT_NEAR(XMVectorGetX(XMVector3Dot(XMLoadFloat3(&frame.tangent),n)),0,1e-5);
+        EXPECT_NEAR(frame.tangentDistance(point(XMLoadFloat3(&frame.origin)+n*10)),0,1e-5);
+        float minimum=FLT_MAX,reach=0;
+        for(auto& vertex:mesh) {
+            auto world=XMVector3TransformCoord(XMLoadFloat3(&vertex),matrix);
+            auto d=world-XMLoadFloat3(&frame.origin);
+            minimum=std::min(minimum,XMVectorGetX(XMVector3Dot(d,n)));
+            reach=std::max(reach,frame.tangentDistance(point(world)));
+        }
+        EXPECT_NEAR(minimum,0,1e-4);
+        EXPECT_NEAR(reach,3,1e-4);
+    }
+}
+
+TEST(Placement, PivotOffsetAndAngle) {
+    using namespace placement;
+    Settings settings;
+    settings.anchor=2;
+    settings.pivot={1,1,1};
+    settings.offset={0,.25f,0};
+    settings.scale={1,2,.75f};
+    const std::vector<Point> mesh{{-1,-1,-1},{1,2,3}};
+    const auto fitMesh=fit(mesh,settings,2);
+    Frame frame;
+    frame.follow({2,3,4},{-1,0,0});
+    for(float angle:{0.f,1.f,3.f}) {
+        auto t=fitMesh.place(frame,angle);
+        const auto pivot=point(XMVector3TransformCoord(XMLoadFloat3(&mesh.back()),t.getMatrix()));
+        EXPECT_NEAR(pivot.x,1.75f,1e-4);
+        EXPECT_NEAR(pivot.y,3,1e-4);
+        EXPECT_NEAR(pivot.z,4,1e-4);
+    }
+}
+
 TEST_F(Shortcuts, CompleteRegistryAndUnambiguousDefaults) {
     std::set<std::string> ids;
     std::set<A> actions;
@@ -310,10 +698,37 @@ TEST_F(Shortcuts, CompleteRegistryAndUnambiguousDefaults) {
         if (keys.validChord(k)) EXPECT_EQ(keys.parseLabel(keys.label(ctrl | shift | k)), ctrl | shift | k);
 }
 
+TEST_F(Shortcuts, GlobalModeChordsRespectCaptureAndCamera) {
+    for(bool brush:{false,true}) for(bool viewport:{false,true}) {
+        for(auto pair:std::vector<std::pair<ImGuiKey,A>>{{ImGuiKey_W,A::GizmoTranslate},
+            {ImGuiKey_E,A::GizmoRotate},{ImGuiKey_R,A::GizmoScale},{ImGuiKey_S,A::SelectMode},
+            {ImGuiKey_B,A::Activate},{ImGuiKey_P,A::ActivatePaint}}) {
+            c={}; c.sculpt=brush; c.viewport=viewport;
+            press(pair.first);
+            EXPECT_TRUE(keys.consume(pair.second));
+            for(auto* capture:{&c.navigating,&c.busy,&c.captured,&c.focusLost}) {
+                *capture=true;
+                press(pair.first);
+                EXPECT_FALSE(keys.consume(pair.second));
+                *capture=false;
+            }
+        }
+    }
+    c={};
+    ASSERT_TRUE(keys.assign(index(A::TemporarySelection),ImGuiKey_T));
+    press(ImGuiKey_T);
+    EXPECT_TRUE(keys.active(A::TemporarySelection));
+    keys.dispatch({},c);
+    EXPECT_FALSE(keys.active(A::TemporarySelection));
+    press(ImGuiKey_Escape);
+    EXPECT_TRUE(keys.consume(A::SelectMode));
+    EXPECT_FALSE(keys.consume(A::ClearSelection));
+}
+
 TEST_F(Shortcuts, ViewportFocusCaptureAndContextPriority) {
     c.viewport = false;
     press(ImGuiKey_B);
-    EXPECT_FALSE(keys.consume(A::Activate));
+    EXPECT_TRUE(keys.consume(A::Activate));
     c.outliner = true;
     press(ImGuiKey_F);
     EXPECT_TRUE(keys.consume(A::FocusSelection));

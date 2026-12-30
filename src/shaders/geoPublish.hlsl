@@ -26,7 +26,21 @@ void InitStamp(uint i:SV_DispatchThreadID) {
 
 [numthreads(1,1,1)]
 void BakeArgs() {
-    DispatchBuffer.Store3(0,uint3(State.Load(0),1,1));
+    uint cameraJobs=State.Load(68);
+    uint total=State.Load(0);
+    uint cameraLimit=min(uint(cine[3].z),GP_MAX_JOBS);
+    uint editLimit=min(uint(cine[4].z),GP_MAX_JOBS-cameraLimit);
+    // Fail closed on an invalid append counter. Never feed an unsigned
+    // subtraction underflow or an out-of-range start into ExecuteIndirect.
+    if(cameraJobs>cameraLimit || total<cameraJobs || total-cameraJobs>editLimit) {
+        State.InterlockedOr(12,64u);
+        total=cameraJobs=0;
+    }
+    uint edits=total-cameraJobs;
+    DispatchBuffer.Store3(0,uint3(cameraJobs,1,1));
+    DispatchBuffer.Store3(GP_EDIT_DISPATCH,uint3(edits,1,1));
+    State.Store(GP_PUBLISHED,edits);
+    State.Store(GP_UNFINISHED,State.Load(GP_DIRECT_WAIT)+State.Load(GP_SUPPORT_WAIT)+State.Load(GP_HIDDEN_WAIT));
     State.Store4(128,0);
 }
 
@@ -38,10 +52,12 @@ void Scatter(uint slot:SV_DispatchThreadID) {
     uint n=WaveActiveCountBits(active);
     if(WaveIsFirstLane() && n) State.InterlockedAdd(136,n);
     if(!active)return;
+    uint tag=((slot+1)<<4)|data.w;
+    if(State.Load(GP_DIRTY+4*slot)) tag|=GP_STALE_TAG;
     uint h=w6Hash(asint(data.xyz),data.w);
     [loop] for(uint j=0;j<tableSize;++j) {
         uint address=16+16*((h+j)&(tableSize-1)),old;
-        OutputBuffer.InterlockedCompareExchange(address+12,0,((slot+1)<<4)|data.w,old);
+        OutputBuffer.InterlockedCompareExchange(address+12,0,tag,old);
         if(!old) {
             OutputBuffer.Store3(address,data.xyz);
             return;
@@ -78,12 +94,16 @@ void Repairs(uint group:SV_GroupID,uint lane:SV_GroupIndex) {
     uint n=WaveActiveCountBits(true),start=0;
     if(WaveIsFirstLane())State.InterlockedAdd(128,n,start);
     uint dst=WaveReadLaneFirst(start)+offset;
+    if(dst>=min(uint(cine[3].y),GP_MAX_SLOTS)) {
+        State.InterlockedOr(132,8u);
+        return;
+    }
     OutputBuffer.Store4(repairBase+dst*16,uint4(asuint(p),(slot<<4)|k.w));
 }
 
 [numthreads(1,1,1)]
 void DetailArgs() {
-    uint count=State.Load(128);
+    uint count=min(State.Load(128),min(uint(cine[3].y),GP_MAX_SLOTS));
     [unroll] for(uint j=0;j<9;++j) {
         uint first=j*65535u;
         DispatchBuffer.Store3(16*j,uint3(min(65535u,max(first,count)-first),1,1));
@@ -97,7 +117,10 @@ void CheckMap(uint slot:SV_DispatchThreadID) {
     uint4 data=State.Load4(GP_SLOT_BASE+16*slot);
     if(data.w==~0u)return;
     int3 k=asint(data.xyz);
-    if(data.w>w6MaxLevel() || w6Slot(k,data.w)!=slot) {
+    uint tag=w6Directory(k,data.w,tableSize-1);
+    bool dirty=State.Load(GP_DIRTY+4*slot)!=0;
+    if(data.w>w6MaxLevel() || ((tag&~GP_STALE_TAG)>>4)!=slot+1 ||
+       ((tag&GP_STALE_TAG)!=0)!=dirty) {
         State.InterlockedOr(132,2u);
         return;
     }
@@ -106,5 +129,5 @@ void CheckMap(uint slot:SV_DispatchThreadID) {
     [loop] for(int z=lo.z;z<=hi.z;++z)
     [loop] for(int y=lo.y;y<=hi.y;++y)
     [loop] for(int x=lo.x;x<=hi.x;++x)
-        if(w6Slot(int3(x,y,z),data.w+1)==~0u)State.InterlockedOr(132,4u);
+        if(!w6Directory(int3(x,y,z),data.w+1,tableSize-1))State.InterlockedOr(132,4u);
 }

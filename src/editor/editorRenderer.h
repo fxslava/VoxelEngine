@@ -117,6 +117,9 @@ namespace editor {
         void initThumbnailPipeline();
 
         void attachBackBuffers();
+        void applyPendingResize();
+        HWND editorWindow = nullptr;
+        bool pendingResize = true;
 
         void renderScene(entt::registry& registry, rhi::gpuResource** sunDepth);
 

@@ -1,4 +1,5 @@
 #include "editor/sculptPalette.h"
+#include "compute/svo/brushInfluence.h"
 #include <gtest/gtest.h>
 #include <fstream>
 #include <set>
@@ -58,6 +59,58 @@ protected:
         ASSERT_EQ(palette.brush.tool,compute::svo::TerrainTool::ClayBuild);
     }
 };
+
+TEST_F(BrushAlphas, LocalAndWorldProjectionOnHorizontalAndVerticalSurfaces) {
+    using namespace compute::svo;
+    BrushProjection p;
+    p.alpha=std::make_shared<AlphaMask>(AlphaMask{"ramp",2,1,{0,65535}});
+    // A translated stamp keeps its own centered ramp, at any radius.
+    EXPECT_DOUBLE_EQ(alphaWeight(p,0,0,0,7,false,{283,7,5}),.5);
+    EXPECT_DOUBLE_EQ(alphaWeight(p,2,0,0,4,false,{283,7,5}),.75);
+    EXPECT_DOUBLE_EQ(alphaWeight(p,1,0,0,2,false,{-29,0,7}),.75);
+    p.mapping.world=true;
+    p.mapping.offset={-2,3};
+    // Same physical sample, different centers and radii, negative repeat.
+    EXPECT_DOUBLE_EQ(alphaWeight(p,1,0,0,4,false,{-4.5f,0,7}),.75);
+    EXPECT_DOUBLE_EQ(alphaWeight(p,-.5,0,0,2,false,{-3,0,7}),.75);
+    p.rotation=90;
+    EXPECT_NEAR(alphaWeight(p,0,0,0,2,false,{-2,0,3.5f}),.75,1.e-6);
+    BrushFrame frame;
+    ASSERT_TRUE(frame.transport(p,{1,0,0}));
+    EXPECT_NEAR(alphaWeight(p,0,0,0,2,false,{0,3.5f,-2}),.75,1.e-6);
+    p.mapping.world=false;
+    p.rotation=0;
+    for(int i=0;i<=180;++i) {
+        const float angle=i*.01745329252f;
+        const auto previous=p.tangent;
+        ASSERT_TRUE(frame.transport(p,{std::cos(angle),std::sin(angle),0}));
+        EXPECT_NEAR(alphaWeight(p,p.tangent.x,p.tangent.y,p.tangent.z,2,false,{}),.75,1.e-6);
+        EXPECT_GT(previous.x*p.tangent.x+previous.y*p.tangent.y+previous.z*p.tangent.z,.999f);
+    }
+}
+
+TEST_F(BrushAlphas, WorldMaskSurvivesPresetAndWorkspaceRestore) {
+    SculptPalette palette(profile);
+    selectClay(palette);
+    auto& p=palette.brush.projection;
+    p.alpha=builtinAlpha(1);
+    p.mapping.world=true;
+    p.mapping.offset={-3.25f,.125f};
+    p.rotation=32;
+    p.scale=2;
+    ASSERT_TRUE(palette.savePreset());
+    SculptPalette restarted(profile);
+    selectClay(restarted);
+    EXPECT_TRUE(restarted.brush.projection.mapping.world);
+    EXPECT_EQ(restarted.brush.projection.mapping.offset,p.mapping.offset);
+    const auto workspace=palette.workspaceState();
+    restarted.brush.projection.mapping={};
+    restarted.restoreWorkspace(workspace);
+    EXPECT_TRUE(restarted.brush.projection.mapping.world);
+    EXPECT_EQ(restarted.brush.projection.mapping.offset,p.mapping.offset);
+    EXPECT_FLOAT_EQ(restarted.brush.projection.rotation,32);
+    EXPECT_FLOAT_EQ(restarted.brush.projection.scale,2);
+}
 
 TEST_F(BrushAlphas, BuiltinsAreDistinctAndReusable) {
     EXPECT_FALSE(builtinAlpha(0));

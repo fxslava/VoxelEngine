@@ -3,7 +3,11 @@
 #include "scene/maskBinding.h"
 #include "core/assetInput.h"
 #include "editor/editorScene.h"
+#include "geometry/library.h"
 #include "editor/materialRecipe.h"
+#include "material/proceduralAssetIO.h"
+#include "material/terrainColor.h"
+#include "material/vegetation.h"
 #include "editor/sceneEdits.h"
 
 #include "compute/svo/csgTree.h"
@@ -268,7 +272,9 @@ namespace editor {
         world.emplace<core::RigidBodyComponent>(entity, core::RigidBodyComponent{});
 
         if (assets) {
-            assets->loadMeshAsync(meshUri);
+            const auto* library = world.ctx().find<geometry::Library>();
+            if (auto asset = library ? library->resolve(meshUri) : nullptr) assets->registerGeometry(*asset);
+            else assets->loadMeshAsync(meshUri);
         }
 
         if (materials) {
@@ -313,6 +319,8 @@ namespace editor {
             world.emplace<core::PointLightComponent>(copy, *light);
         }
 
+        if (const auto* solid = world.try_get<core::VoxelMeshComponent>(source))
+            world.emplace<core::VoxelMeshComponent>(copy, *solid);
         if (const auto* rock = world.try_get<core::VoxelRockComponent>(source)) {
             world.emplace<core::VoxelRockComponent>(copy, *rock);
         }
@@ -553,6 +561,7 @@ namespace editor {
         clearSelection();
         scenePath.clear();
         material::load({});
+        isolith::materials::replaceDocument(isolith::materials::migrate());
         dirty = false;
     }
 
@@ -622,7 +631,9 @@ namespace editor {
             const core::MeshAssetComponent authored = *meshAsset;
 
             if (!authored.meshUri.empty()) {
-                assets->loadMeshAsync(authored.meshUri);
+                const auto* library = world.ctx().find<geometry::Library>();
+                if (auto asset = library ? library->resolve(authored.meshUri) : nullptr) assets->registerGeometry(*asset);
+                else assets->loadMeshAsync(authored.meshUri);
             }
             if (!authored.albedoUri.empty()) {
                 assets->loadTextureAsync(authored.albedoUri);
@@ -921,6 +932,12 @@ namespace editor {
             if (mappedSeed) candidate->ctx().emplace<core::fields::geology::Imported>();
             LOG_INFO("[Geology] Loaded four editable Mountain fields from {}",source.string());
         }
+        // Parse and validate the entire stack before replacing any live state.
+        // Legacy recipes use their effective granite setting after material::load.
+        if (document.contains("proceduralMaterials")) {
+            candidate->ctx().insert_or_assign(
+                isolith::materials::io::readStack(document.at("proceduralMaterials"),path));
+        }
         candidate->ctx().insert_or_assign(std::move(fields));
         auto edits = openEditsIn(directory);
         if (!edits || (document.contains("voxelSnapshot")
@@ -1013,11 +1030,12 @@ namespace editor {
                 recipe = material::capture(path);
             auto text = core::SceneSerializer::toJson(world, fs::path(path).stem().string());
             auto properties=captureLayerSettings(edits);
-            if (!properties.empty()) {
-                auto document=Json::parse(text);
-                document["voxelLayerSettings"]=std::move(properties);
-                text=document.dump();
-            }
+            auto document=Json::parse(text);
+            if (!properties.empty()) document["voxelLayerSettings"]=std::move(properties);
+            // Capture the same UI-thread revision as fields and terrain. No
+            // pointers into mutable editor state escape into the file job.
+            document["proceduralMaterials"]=isolith::materials::io::encode(isolith::materials::current());
+            text=document.dump();
             cancelFile = std::make_shared<std::atomic<bool>>(false);
             fileTask = std::async(std::launch::async, [path, text = std::move(text), edits, masks, colormap, fields=core::fields::library(),
                 recipe = std::move(recipe), revision = edits ? edits->generation() : 0,
@@ -1086,6 +1104,67 @@ namespace editor {
                         if (std::string(demo)=="off") display.display=core::fields::Display::Off;
                     }
                 }
+                auto* authored=world.ctx().find<isolith::materials::Stack>();
+                auto stack=authored ? std::move(*authored) : isolith::materials::migrate(
+                    core::fields::geology::bindings(fields),wave6::settings.granite);
+                if(!authored && world.ctx().contains<material::MountainSample>() && reader && color) {
+                    namespace pm=isolith::materials;
+                    stack.distributions.push_back({pm::newId(),"Grass",0,0,0,1,true,false,pm::grassUri});
+                    // Only explicitly requested demonstrations create fields.
+                    // An authored scene always retains its original assignments.
+                    const auto& samples=isolith::vegetation::sampleUris;
+                    if(!samples.empty()) {
+                        namespace vf=core::fields;
+                        vf::Desc mask;
+                        mask.name="Meadow / density";
+                        mask.resolution=.25f;
+                        auto density=fields.create(mask);
+                        vf::Desc paint;
+                        paint.name="Meadow / tint";
+                        paint.role=vf::Role::Color;
+                        paint.format=vf::Format::RGBA8;
+                        auto pigment=fields.create(paint);
+                        if(!density || !pigment) throw std::runtime_error(fields.error());
+                        pm::Assignment stroke{pm::newId(),"Paint wildflowers",0,density,0,.45f,true,false,samples.front()};
+                        stroke.vegetationColor=pigment;
+                        stack.distributions.insert(stack.distributions.begin(),stroke);
+                        for(auto& uri:samples) {
+                            auto name=uri.substr(7);
+                            float amount=name=="Shrub"?.009f:name=="Rock"?.015f:name=="Fern"?.022f:
+                                name=="TallGrass"?.04f:name=="ShortGrass"?.11f:.035f;
+                            pm::Assignment layer{pm::newId(),name,0,0,0,amount,true,false,uri};
+                            layer.scaleMin=.82f;
+                            layer.scaleMax=1.18f;
+                            layer.slopeMax=60;
+                            layer.vegetationColor=pigment;
+                            stack.distributions.push_back(layer);
+                        }
+                        markDirty();
+                    }
+                    stack.colors.push_back({pm::newId(),"Surface color",0,0,0,1,false});
+                    auto& row=stack.colors.back();
+                    row.blend=pm::Blend::LowFrequency;
+                    row.chroma=.76f;
+                    row.luminance=.55f;
+                    // Reproducible, opt-in comparisons for the sample only.
+                    if(const char* variant=std::getenv("ISOLITH_GEO_MATCH")) {
+                        std::string choice(variant);
+                        if(choice=="palette" || choice=="combined") {
+                            auto count=pm::calibrate(stack,pm::SourceSurface(*color->store),fields,true);
+                            LOG_INFO("[Calibration] matched {} assignments including residual",count);
+                        }
+                        row.enabled=choice=="combined" || choice=="spatial" || choice=="source";
+                        if(choice=="source") {
+                            row.blend=pm::Blend::Replace;
+                            row.chroma=row.luminance=1;
+                        }
+                    }
+                }
+                LOG_INFO("[Procedural] {} {} assets, {} assignments, fallback={}",
+                         authored?"Loaded":"Migrated",stack.assets.size(),stack.layers.size(),
+                         core::uuidToString(stack.fallback));
+                if (authored) world.ctx().erase<isolith::materials::Stack>();
+                isolith::materials::replaceDocument(std::move(stack));
             } catch (...) {
                 world = std::move(previous);
                 selected = priorSelection;

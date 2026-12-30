@@ -72,6 +72,31 @@ namespace {
         }
     };
 
+    TEST_F(MaterialPersistence, ViewportLightingSurvivesSceneChangesWithoutRewritingRecipes) {
+        auto& current = wave6::settings;
+        struct RestoreOverride {
+            std::optional<bool> saved;
+            ~RestoreOverride() { wave6::settings.editorEvaluation = saved; }
+        } restore{current.editorEvaluation};
+        const auto recipe = nlohmann::json{
+            {"version",1}, {"enabled",true}, {"geology",true}, {"evaluation",true}, {"view",0}
+        };
+        current.editorEvaluation = false;
+        editor::material::load(copy, recipe);
+        ASSERT_TRUE(current.evaluation);
+        EXPECT_FALSE(current.isolated());
+        EXPECT_EQ(editor::material::capture(copy).at("evaluation"), true);
+        editor::material::load({});
+        EXPECT_EQ(current.editorEvaluation, false);
+        current.editorEvaluation = true;
+        auto other = recipe;
+        other["evaluation"] = false;
+        editor::material::load(copy, other);
+        ASSERT_FALSE(current.evaluation);
+        EXPECT_TRUE(current.isolated());
+        EXPECT_EQ(editor::material::capture(copy).at("evaluation"), false);
+    }
+
     TEST_F(MaterialPersistence, SaveAsThenShutdownCapturesRecipeWithVoxelGeneration) {
         namespace fs = std::filesystem;
         using namespace editor::material;

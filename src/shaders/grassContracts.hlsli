@@ -22,8 +22,10 @@ struct Chunk {
     int32_t x,z;
     uint32_t identity,dirty; // identity 0 inactive, bit0 instances, bits1..3 LOD
     uint32_t slot[3],reserved; // 0xffffffff missing
+    int32_t y;
+    uint32_t pageSlot,pad0,pad1;
 };
-static_assert(sizeof(Chunk)==32);
+static_assert(sizeof(Chunk)==48);
 inline constexpr uint32_t Slots[3]={64,160,384};
 }
 #else
@@ -46,6 +48,10 @@ cbuffer GrassMaterial : register(b2) {
     float4 w6Grid;
     uint materialRevision,materialPublication,legacyTint; float grassInfluence;
     float3 grassColor; float grassBrightness;
+#ifdef GRASS_HDR
+    float2 foliageJitter; uint foliageTemporal, foliagePad;
+    row_major float4x4 foliagePreviousVP;
+#endif
 };
 struct FieldInfo { float3 origin; float pitch; uint offset,buckets,linearFilter,padding; };
 cbuffer GrassColormap : register(b3) {
@@ -54,6 +60,9 @@ cbuffer GrassColormap : register(b3) {
     float3 sceneFallback; uint terrainRefinement;
     FieldInfo vegetationEdit,albedoEdit;
     float4 boxLo,boxHi;
+    float bladeScale; uint onlyMesh, subdivisions, voxelMode;
+    float3 volumeMin; float pagePitch;
+    uint meshRules;
 };
 // Expand the accepted region for conservative patch visibility. Use zero
 // margin for actual root tests so an edit never invalidates blade caches.
@@ -67,7 +76,7 @@ bool keepGrass(float3 p,float margin) {
 ByteAddressBuffer colorData : register(t11);
 ByteAddressBuffer terrainPool : register(t9);
 ByteAddressBuffer terrainTable : register(t10);
-struct Chunk { int2 key; uint identity,dirty; uint3 slot; uint reserved; };
+struct Chunk { int2 key; uint identity,dirty; uint3 slot; uint reserved; int y; uint pageSlot, pad0, pad1; };
 struct Instance { float3 pos; float weight; float4 quat; uint3 stamps; uint id; };
 struct BladeVertex { uint xy,z,rootXZ,color; }; // packed RGBA8 low byte red
 Texture2D<float4> worldTex : register(t0); // world.xyz w=2 terrain
@@ -82,7 +91,7 @@ RWStructuredBuffer<uint> feedback : register(u3);
 RWStructuredBuffer<uint> refs : register(u4);
 RWByteAddressBuffer args : register(u5);
 RWStructuredBuffer<uint> hiz : register(u6); // linear clip.w, max pyramid including sky
-RWStructuredBuffer<uint> stats : register(u7); // 36 diagnostic counters
+RWStructuredBuffer<uint> stats : register(u7); // 44 diagnostic counters
 // Packed BladeVertex.xy stores half2 vertex offset relative to the blade root,
 // z stores low half Z and high RGB555 + validity for the root's unlit
 // terrain sample. rootXZ stores half2 world horizontal offset of blade
@@ -91,7 +100,7 @@ RWStructuredBuffer<uint> stats : register(u7); // 36 diagnostic counters
 // Main supplies float3 bladeRoot(Instance patchData,float2 xz) to VS.
 // Bounds fit 1.15 m with radius <= .23 m and max blade length .66 m.
 // Functions defined by main before includes
-float sampleMask(float3 worldPosition);
+
 float3 rotateGrass(float4 q,float3 v);
 // Includes by main in order grassDistribution.hlsli (B Distribute),
 // grassVisibility.hlsli (D HiZ, Visibility, Compact), grassGeometry.hlsli (C Generate).

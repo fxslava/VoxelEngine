@@ -155,12 +155,10 @@ target_include_directories(engine_core PUBLIC
 #   spdlog -> logger.h macros, EnTT -> components.h / iRenderer.h,
 #   ImGui -> debugRegistry.h / debugUI.h expose ImGui calls to their callers.
 target_link_libraries(engine_core PUBLIC
+    nlohmann_json::nlohmann_json
     EnTT::EnTT
     spdlog::spdlog
     imgui_core_vendor
-)
-target_link_libraries(engine_core PRIVATE
-    nlohmann_json::nlohmann_json
 )
 
 if(MSVC)
@@ -249,6 +247,10 @@ add_executable(SplineSweepTests tests/spline_sweep.cpp)
 target_include_directories(SplineSweepTests PRIVATE src)
 target_compile_definitions(SplineSweepTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 add_test(NAME SplineSweep COMMAND SplineSweepTests)
+
+add_executable(TerrainEditingTests tests/suites/test_terrain_editing.cpp)
+target_link_libraries(TerrainEditingTests PRIVATE engine_core GTest::gtest_main)
+add_test(NAME TerrainEditing COMMAND TerrainEditingTests)
 
 add_executable(EditorShortcutTests
     tests/suites/test_editor_shortcuts.cpp

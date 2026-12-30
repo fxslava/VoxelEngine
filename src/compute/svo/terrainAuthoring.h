@@ -1,5 +1,6 @@
 #pragma once
 #include "terrainStore.h"
+#include "core/alphaMapping.h"
 #include <atomic>
 #include <functional>
 #include <string>
@@ -57,6 +58,16 @@ struct BrushProjection {
     float rotation=0, scale=1, intensity=1, depth=1;
     bool inverted=false, ellipsoid=false;
     BrushAlignment alignment=BrushAlignment::Averaged;
+    core::AlphaMapping mapping;
+    // A repeating world texture has a metric scale independent of brush
+    // radius. Project on the dominant plane so a wall still uses both axes.
+    void axes(TerrainPoint& u,TerrainPoint& v) const {
+        if(!mapping.world) { u=tangent; v=bitangent; return; }
+        const float x=std::abs(normal.x),y=std::abs(normal.y),z=std::abs(normal.z);
+        if(y>=x && y>=z) { u={1,0,0}; v={0,0,1}; }
+        else if(x>=z) { u={0,0,1}; v={0,1,0}; }
+        else { u={1,0,0}; v={0,1,0}; }
+    }
     bool oriented() const { return alpha || ellipsoid; }
 };
 struct TerrainDab {
@@ -65,6 +76,9 @@ struct TerrainDab {
     TerrainTool tool=TerrainTool::Raise;
     bool invert=false, square=false;
     BrushProjection projection;
+    // Surface-picked Clay advances the current interface. Explicit density
+    // dabs remain available for old scripts which can grow solid from air.
+    bool surfaceClay=false;
 };
 // Interactive tools use metres/s or a response rate in inverse seconds.
 // Scripted dabs and discrete stamps retain their explicit per-dab strength.
@@ -99,11 +113,25 @@ struct TerrainDabBatch {
     bool operator()(const TerrainKernelInput& cmd) const { return submit(&cmd,1); }
 };
 TerrainDispatch makeTerrainDispatch(void* device, bool integratedProfile=false);
+enum class ChunkRepresentation { Missing, Height, Voxel, Convertible, Protected, Converted };
+struct ChunkDiagnostic {
+    int x=0,z=0;
+    ChunkRepresentation kind=ChunkRepresentation::Missing;
+    std::array<float,4> heights{};
+};
+struct HeightGuard {
+    std::function<bool(int,int)> external;
+    std::function<void(const ChunkDiagnostic&)> report;
+    bool mixed=false;
+};
 struct TerrainStroke {
     uint64_t layer=1;
     int32_t order=0;
     std::vector<TerrainDab> dabs;
     TerrainDispatch dispatch;
+    // Interactive height edits guard the composed surface. Layer-only
+    // authoring tools may still edit an explicit underlay non-destructively.
+    HeightGuard heightGuard;
 };
 using TerrainSampler = std::function<bool(VoxelChunkKey, uint8_t*)>; // worker, 32^3 final XZY from private GPU
 // Explicitly lossy top-surface projection, never selected implicitly.

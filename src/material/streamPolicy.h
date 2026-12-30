@@ -42,6 +42,8 @@ struct Decision {
     unsigned targetUs=0,capacity=0;
     float estimate=0,bias=0;
     Observation motion;
+    unsigned previous=0,raw=0,limited=0,afterBand=0;
+    float availableUs=0;
 };
 class Strategy {
 public:
@@ -64,6 +66,42 @@ public:
         return o.maxBias*std::min(1.f,std::log2(1.f+rate)/2.f);
     }
 };
+// BrushFirst has a separate allowance. Retired direct-queue observations
+// affect future grants only. GPU page ownership never depends on CPU feedback.
+class BrushFirst {
+    using U=unsigned;
+    float bakePerPage=4.f, preparePerPage=.45f, cameraPerPage=4.f, invalidation=80.f, recentCamera=566.f;
+    static void update(float& mean,float sample) {
+        if(std::isfinite(sample) && sample>0)
+            mean+=std::clamp(sample-mean,-mean*.40f,mean*3.f)*(sample>mean?.55f:.15f);
+    }
+public:
+    const U generationUs=core::graphicsOption("ISOLITH_GEO_EDIT_US",3000,100,8000);
+    const U preparationUs=core::graphicsOption("ISOLITH_GEO_EDIT_PREP_US",800,100,5000);
+    const U combinedUs=core::graphicsOption("ISOLITH_GEO_TOTAL_US",6500,500,16000);
+    // Keep room for the original camera policy. When a frame is over
+    // target still make bounded forward progress on the oldest dirty set.
+    U grant(U camera,U limit,bool fresh) const {
+        if(camera>=limit) return 0;
+        const float tag=fresh?invalidation:0.f;
+        const float bake=.88f*generationUs/std::max(.05f,bakePerPage);
+        const float prepare=(preparationUs-std::min(.75f*preparationUs,tag))/std::max(.02f,preparePerPage);
+        const float cameraReserve=std::min(float(camera),std::max(32.f,recentCamera));
+        const float total=(combinedUs-cameraReserve*cameraPerPage-tag)/std::max(.07f,bakePerPage+preparePerPage);
+        return std::min(limit-camera,U(std::max(1.f,std::min({bake,prepare,std::max(8.f,total)}))));
+    }
+    void retire(U camera,U edited,float cameraUs,float editUs,float detailUs,float tagUs) {
+        const float detail=detailUs/std::max(1u,camera+edited);
+        recentCamera+=.3f*(float(camera)-recentCamera);
+        if(camera>=32) update(cameraPerPage,cameraUs/camera+detail);
+        if(tagUs>0) update(invalidation,tagUs);
+        if(edited) {
+            update(bakePerPage,editUs/edited);
+            update(preparePerPage,detail);
+        }
+    }
+};
+
 class Controller {
     using Clock=std::chrono::steady_clock;
     Clock::time_point last{};
@@ -89,13 +127,18 @@ class Controller {
         options=next;
     }
 public:
-    void initialize() {
+    void initialize(bool unifiedMemory=false) {
+        // UMA cold starts compete with scene uploads and physics. The first
+        // grants precede retired observations. Start at ~150 instead of
+        // ~2,060 pages, then use the normal 12.5% CoverageFirst ramp.
+        if(unifiedMemory) estimate=3.f;
         options=Options::environment();
         fixedUs=core::graphicsOption("ISOLITH_GEO_TICK_US",0,0,1000000);
         if(const auto* file=std::getenv("ISOLITH_GEO_POLICY_FILE"))liveFile=file;
         refresh();
     }
     const Options& configuration() const { return options; }
+    float traceEstimate() const { return estimate; }
     void retire(unsigned pages,float us,unsigned grant,unsigned budget) {
         if(!budget || pages<128 || !std::isfinite(us) || us<=0) return;
         // Never learn an artificially low marginal cost from an idle dispatch.
@@ -113,11 +156,18 @@ public:
         if(reset || frame==1) { metres=0; radians=0; bias=0; moving=false; prior=0; }
         Observation m{metres/dt,radians/dt,focal*(metres/10.f+radians)/dt,dt};
         unsigned cap=limit;
+        const unsigned previous=prior;
+        unsigned raw=0,limited=0,afterBand=0;
+        float availableUs=0;
         if(options.targetUs) {
             float available=std::max(1.f,options.targetUs*options.headroom-15.f);
             cap=std::clamp(unsigned(available/estimate),1u,limit);
+            availableUs=available;
+            raw=unsigned(available/estimate);
+            limited=afterBand=cap;
             if(prior) {
                 if(cap>prior && cap<prior+prior/25) cap=prior;
+                afterBand=cap;
                 cap=std::min(cap,prior+std::max(1u,prior/8));
             }
         }
@@ -129,7 +179,7 @@ public:
         float tau=desired>bias?.012f:options.response;
         bias+=(desired-bias)*(-std::expm1(-dt/tau));
         if(bias<.01f || options.policy!=Policy::MotionAdaptive) bias=0;
-        return {options.policy,options.targetUs,cap,estimate,bias,m};
+        return {options.policy,options.targetUs,cap,estimate,bias,m,previous,raw,limited,afterBand,availableUs};
     }
 };
 }

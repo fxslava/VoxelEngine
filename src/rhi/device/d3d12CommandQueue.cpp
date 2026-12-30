@@ -1,8 +1,33 @@
 #include "compute/svo/wave41Trace.h"
 #include "rhi/device/d3d12CommandQueue.h"
 #include <stdexcept>
+#include <atomic>
 
 namespace rhi {
+    namespace presentationProbe {
+        // Only the editor's graphics queue is enrolled. An asset upload may
+        // signal it on another thread. Mirror successful signals while the
+        // existing lock still orders them, never poll currentFenceValue.
+        static std::atomic<d3d12CommandQueue*> monitored{nullptr};
+        static std::atomic<uint64_t> lastSignal{0};
+        static ID3D12Fence* trackedFence = nullptr; // borrowed on the device owner thread
+
+        void watch(d3d12CommandQueue* queue) noexcept {
+            trackedFence = nullptr;
+            lastSignal.store(0, std::memory_order_relaxed);
+            monitored.store(queue, std::memory_order_release);
+        }
+
+        bool watching(d3d12CommandQueue* queue) noexcept {
+            return monitored.load(std::memory_order_acquire) == queue;
+        }
+
+        void snapshot(uint64_t& issued, uint64_t& completed) noexcept {
+            completed = trackedFence ? trackedFence->GetCompletedValue() : 0;
+            issued = lastSignal.load(std::memory_order_acquire);
+        }
+    }
+
     d3d12CommandQueue::~d3d12CommandQueue() {
         if (queue && fence) flush();
     }
@@ -21,6 +46,7 @@ namespace rhi {
         }
 
         currentFenceValue = 0;
+        if (presentationProbe::watching(this)) presentationProbe::trackedFence = fence.Get();
         return true;
     }
 
@@ -35,6 +61,8 @@ namespace rhi {
         std::lock_guard lock(signalMutex);
         const auto next = currentFenceValue + 1;
         DX_CHECK(queue->Signal(fence.Get(), next));
+        if (presentationProbe::watching(this))
+            presentationProbe::lastSignal.store(next, std::memory_order_release);
         return currentFenceValue = next;
     }
 

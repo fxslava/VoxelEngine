@@ -2,6 +2,7 @@
 #include "compute/svo/primitiveDistance.h"
 #include "compute/svo/csgCompiler.h"
 #include "compute/svo/splineField.h"
+#include "compute/svo/meshField.h"
 
 #include "compute/svo/rockContracts.h"
 #include "core/logger.h"
@@ -191,6 +192,9 @@ namespace {
 
     bool inferPrimitiveKind(const entt::registry& registry, entt::entity entity,
                             core::VoxelPrimitiveKind& outKind) {
+        if (registry.all_of<core::VoxelMeshComponent>(entity)) {
+            outKind = core::VoxelPrimitiveKind::Mesh; return true;
+        }
         if (registry.all_of<core::VoxelSplineComponent>(entity)) {
             outKind = core::VoxelPrimitiveKind::Spline; return true;
         }
@@ -236,6 +240,10 @@ namespace {
         return true;
     }
 
+}
+
+float CsgNode::meshDistance(XMFLOAT3 p) const {
+    return mesh ? mesh->distance(p) : kCsgFarAway;
 }
 
 float CsgNode::splineDistance(XMFLOAT3 p) const {
@@ -587,6 +595,20 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
         const float      band    = m_context.bandMetres;
 
         switch (node.kind) {
+        case core::VoxelPrimitiveKind::Mesh:
+            if (const auto* binding=registry.try_get<core::VoxelMeshComponent>(node.entity))
+                node.mesh=MeshField::acquire(binding->mesh);
+            if (node.mesh) {
+                node.shape.valid=true;
+                float reach=band;
+                for (auto* n=&node; n; n=n->parent ? &m_nodes[indexOf(n->parent)] : nullptr)
+                    reach+=csgInfluenceDilation(n->joinOp,band,n->joinBlendRadius);
+                // Expand before transforming. Nonuniform scales and sheared
+                // parent frames use the conservative local distance metric.
+                const WorldBounds box{node.mesh->minimum(),node.mesh->maximum()};
+                m_solid[index]=mapBox(toWorld,boundsDilate(box,reach/m_globals[index].lipschitz));
+            }
+            break;
         case core::VoxelPrimitiveKind::Spline:
             if (auto* path=registry.try_get<core::VoxelSplineComponent>(node.entity)) {
                 const auto it=m_previous.find(node.uuid);
@@ -744,6 +766,7 @@ void CsgTree::rebuild(const entt::registry& registry, const CsgTreeContext& cont
         state.signature = nodeSignature(i);
         state.sweepKey=node.sweepKey;
         state.sliceKey=node.sliceKey;
+        state.mesh=node.mesh;
         state.sweep=node.sweep;
         state.slice=node.slice;
 
@@ -787,8 +810,7 @@ uint64_t CsgTree::computeStackMaskSignature() const {
         if (!layer || !layer->isProceduralLayer || layer->op != core::VoxelBlendMode::Intersect)
             continue;
         const auto* operand = find(layer->layerContent);
-        if (!operand || !operand->effectiveEnabled || operand->profileOnly ||
-            (operand->kind==core::VoxelPrimitiveKind::Spline && !operand->shape.valid)) continue;
+        if (!operand || !operand->usableMask()) continue;
         if (!hash) hash = 1469598103934665603ull;
         mix(hash, uuid);
         mix(hash, static_cast<uint64_t>(static_cast<int64_t>(layer->layerOrder)));
@@ -801,6 +823,7 @@ uint64_t CsgTree::nodeSignature(size_t index) const {
     uint64_t hash = 1469598103934665603ull;
     mix(hash, node.parent);
     mix(hash, node.profileOnly);
+    if (node.mesh) mix(hash,node.mesh->key());
     mix(hash,node.sliceKey);
     mix(hash,floatBits(node.sweepBand));
     mix(hash, static_cast<uint64_t>(node.slot + 1));

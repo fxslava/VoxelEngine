@@ -1,6 +1,10 @@
 #include "core/vgTrace.h"
 #include "compute/svo/wave41Trace.h"
 #include "editor/editorRenderer.h"
+#include "editor/input/sectionReplay.h"
+#ifdef VOXEL_DX12_ONLY
+#include "editor/materialPreviewPass.h"
+#endif
 #include "editor/input/cinematicPresets.h"
 #include "editor/input/shortcutReplay.h"
 #include "editor/input/splineReplay.h"
@@ -28,6 +32,9 @@
 #include <unordered_map>
 
 namespace {
+#ifdef VOXEL_DX12_ONLY
+    editor::materialPreview::PreviewPass previewPass;
+#endif
     constexpr DXGI_FORMAT kSwapChainFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 
     constexpr DXGI_FORMAT kSceneFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -68,6 +75,8 @@ namespace {
 
 namespace editor {
     void EditorRenderer::initialize(HWND hwnd, const rhi::graphicsSettings& settings) {
+        editorWindow = hwnd;
+        pendingResize = true;
         DX_CHECK(device.initialize(hwnd, settings) ? S_OK : E_FAIL);
         lighting::preview = lighting::LightingPreview::fromEnvironment(device.integratedProfile());
 
@@ -123,8 +132,9 @@ namespace editor {
 
         initImGui(hwnd);
 
-        resizeSceneTarget(core::sceneDimension(settings.renderWidth),
-                          core::sceneDimension(settings.renderHeight));
+        if (!resizeSceneTarget(core::sceneDimension(settings.renderWidth),
+                               core::sceneDimension(settings.renderHeight)))
+            throw std::runtime_error("Editor viewport initialization failed");
 
         device.flush();
     }
@@ -216,10 +226,18 @@ namespace editor {
             return true;
         }
 
-        device.flush();
-        sceneTarget.destroy();
+        if (width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+            height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) return false;
 
+        // ImGui has submitted the last image referencing this SRV. Wait
+        // before recycling any descriptor, and stop if removal ended the wait.
+        device.flush();
+        DX_CHECK(device.getNativeDevice()->GetDeviceRemovedReason());
+#ifdef VOXEL_DX12_ONLY
+        if (voxelRenderer) voxelRenderer->resetFeedback();
+#endif
         frameGraph.clear();
+        sceneTarget.destroy();
         rtManager.retireAllTransients();
 
         device.setRenderResolution(static_cast<int>(width), static_cast<int>(height));
@@ -258,6 +276,7 @@ namespace editor {
     }
 
     void EditorRenderer::beginFrame() {
+        applyPendingResize();
         ImGui_ImplDX12_NewFrame();
         ImGui_ImplWin32_NewFrame();
         if (replay) {
@@ -285,6 +304,9 @@ namespace editor {
                 io.AddMouseButtonEvent(0,replayDown);
                 io.AddMouseButtonEvent(1,replayRight);
                 io.AddKeyEvent(ImGuiKey_D,replayRight);
+#ifdef VOXEL_DX12_ONLY
+                sectionReplay().enqueueBrush(io);
+#endif
             }
             replay=false;
         }
@@ -402,6 +424,9 @@ namespace editor {
         {
             PROFILE_CPU_LANE(core::ProfileLane::Render, "Editor UI");
             PROFILE_GPU_D3D12(&gpuProfiler, "Editor UI", nativeList);
+#ifdef VOXEL_DX12_ONLY
+            previewPass.render(device,pipelineManager,dynamicBuffers,frameList,frameIndex);
+#endif
 
             rhi::gpuTexture& backBuffer = backBuffers[frameIndex];
             frameList.transitionBarrier(&backBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -426,10 +451,11 @@ namespace editor {
         // Before close(), because ResolveQueryData is a command like any other.
         gpuProfiler.endFrame(nativeList);
         renderer::FrameCapture capture, uiCapture;
+        const bool survey=!capturePath.empty() && core::graphicsOption("ISOLITH_REVIEW_EXPORT",0,0,1);
         std::optional<renderer::FrameCapture> depthCapture, sunCapture;
         if (!capturePath.empty()) {
             capture.record(device, frameList, sceneTarget, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            uiCapture.record(device,frameList,backBuffers[frameIndex],D3D12_RESOURCE_STATE_PRESENT);
+            if(!survey) uiCapture.record(device,frameList,backBuffers[frameIndex],D3D12_RESOURCE_STATE_PRESENT);
             if (core::graphicsOption("ISOLITH_DEPTH_CAPTURE", 0, 0, 1)) {
                 auto* depth = device.getDepthTexture();
                 if (depth->getWidth() != sceneTarget.getWidth() || depth->getHeight() != sceneTarget.getHeight())
@@ -464,11 +490,11 @@ namespace editor {
 
         rtManager.endFrame();
         if (!capturePath.empty()) {
-            capture.save(device, capturePath);
+            capture.save(device,capturePath,survey);
             if (depthCapture) depthCapture->saveDepthAfterFlush(capturePath + ".depth");
             if (sunCapture) sunCapture->saveShadowStats(capturePath+".sun.csv",
                 gLightingSettings.resolution,gLightingSettings.cascades);
-            uiCapture.save(device, capturePath + ".ui.png");
+            if(!survey) uiCapture.save(device, capturePath + ".ui.png");
             capturePath.clear();
         }
 
@@ -521,9 +547,22 @@ namespace editor {
     }
 
     void EditorRenderer::resize(int width, int height) {
-        if (width <= 0 || height <= 0) return;
+        // WM_SIZE can run during DXGI calls. Never release a back buffer
+        // inside a window callback. The frame boundary also coalesces events.
+        if (width > 0 && height > 0) pendingResize = true;
+    }
+
+    void EditorRenderer::applyPendingResize() {
+        if (!pendingResize || !editorWindow || IsIconic(editorWindow)) return;
+        RECT client{};
+        if (!GetClientRect(editorWindow, &client) || client.right <= 0 || client.bottom <= 0) return;
+        pendingResize = false;
+        const int width = client.right, height = client.bottom;
+        const auto& current=device.getSettings();
+        if (width==current.width && height==current.height) return;
 
         device.flush();
+        DX_CHECK(device.getNativeDevice()->GetDeviceRemovedReason());
 
         for (auto& backBuffer : backBuffers) {
             backBuffer.destroy();
@@ -539,6 +578,7 @@ namespace editor {
     }
 
     void EditorRenderer::retirePipeline() {
+        voxelRenderer = nullptr;
         frameGraph.clear();
         if (activePipeline) {
             activePipeline->destroy();
@@ -553,6 +593,9 @@ namespace editor {
         gpuProfiler.destroy();
 
         thumbnails.destroy();
+#ifdef VOXEL_DX12_ONLY
+        previewPass.destroy();
+#endif
 
         assets.destroy();
         staging.destroy();

@@ -5,6 +5,27 @@
 #include <cmath>
 #include <cstdint>
 
+// Disabled in legacy scenes. All RGB values are linear, angles are degrees.
+struct EnvironmentSettings {
+    bool enabled = false;
+    float sunHaloRadius = 12, sunHaloFalloff = 3, attenuation = 1;
+    float moonAzimuth = 225, moonElevation = 40, moonDiameter = .52f;
+    std::array<float,3> moonColor{.56f,.73f,1};
+    bool moonVisible = true, moonLighting = true;
+    float moonIntensity = .35f, phase = 1; // illuminated fraction
+    float moonHalo = .35f, moonHaloRadius = 7, moonHaloFalloff = 4;
+    std::array<float,3> zenith{.025f,.052f,.14f}, horizon{.13f,.19f,.32f};
+    float nightBrightness = .24f, stars = 1;
+    int bounce = 1; // 0 off, 1 column, 2 filtered columns
+    float bounceStrength = 1;
+
+    std::array<float,3> moonDirection() const {
+        constexpr float rad = .01745329252f;
+        const float h = std::cos(moonElevation*rad);
+        return {h*std::cos(moonAzimuth*rad),std::sin(moonElevation*rad),h*std::sin(moonAzimuth*rad)};
+    }
+};
+
 // Scene-owned. Distances are in metres, angles in degrees, colors in linear RGB.
 struct LightingSettings {
     bool enabled = true;
@@ -32,6 +53,50 @@ struct LightingSettings {
                   // 6 indirect, 7 positions, 8 LOD, 9 validity, 10 irradiance, 11 visibility, 12 age
 
     CinematicSettings cine;
+    EnvironmentSettings environment;
+
+    // Keep the solar ephemeris independent from the one shadow atlas.
+    bool moonCastsShadows() const {
+        const auto& e=environment;
+        return e.enabled && e.moonLighting && e.moonIntensity>0 && e.phase>0 &&
+               e.moonElevation>0 && (elevation<=-.5f || sunIntensity==0);
+    }
+
+    float nightWeight() const {
+        float x=std::clamp((2.f-elevation)/10.f,0.f,1.f);
+        return x*x*(3-2*x);
+    }
+
+    // Preset IDs are shared by the Lighting panel and sparse scene commands.
+    // Keep existing shadow, GI and post-processing quality budgets.
+    void applyEnvironment(int preset) {
+        if (preset<1 || preset>5) return;
+        environment={};
+        environment.enabled=true;
+        enabled=gi=shadows=cine.atmosphere=true;
+        colorOverride=false;
+        view=cine.diagnostic=0;
+        cine.autoExposure=false;
+        cine.rayleigh=cine.absorption=cine.halo=1;
+        cine.sunRadius=.27f;
+        cine.mie=preset==2 ? 1.5f : .6f;
+        cine.haze=preset==5 ? .12f : .35f;
+        skyColor={.55f,.72f,1};
+        skyIntensity=.4f;
+        azimuth=310;
+        temperature=6000;
+        sunIntensity=5;
+        exposure=0;
+        indirectIntensity=1;
+        switch (preset) {
+        case 1: elevation=52; break;
+        case 2: elevation=6; temperature=4650; exposure=.6f; break;
+        case 3: elevation=-4; exposure=1; environment.phase=.55f; break;
+        case 4: elevation=-12; exposure=1.3f; break;
+        case 5: elevation=40; environment.bounce=2; environment.bounceStrength=1.6f;
+                indirectIntensity=1.4f; exposure=1; break;
+        }
+    }
 
     // Frame-only preview settings, excluded from scene serialization.
     uint32_t captureGrid = 256, bloomDivisor = 1;

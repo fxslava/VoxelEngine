@@ -29,6 +29,7 @@ struct Page {
     uint8_t bytes[256]{}; // 4 XZ planes in Y order. BC7 uses first 64 bytes.
 };
 static_assert(sizeof(Header)==40 && sizeof(Index)==20 && sizeof(Page)==296);
+uint32_t unpackColor(const Page&,bool bc7,unsigned cell);
 struct Stats { uint64_t disk=0,index=0,ram=0,reads=0,hits=0,errors=0,evictions=0; };
 class Store {
     struct Impl;

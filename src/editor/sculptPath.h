@@ -26,6 +26,24 @@ namespace editor::sculpt {
 
     // Subdivide actual viewport rays. A segment that crosses empty space or a
     // discontinuity must never stamp the straight chord between its endpoints.
+    template<class Trace,class Visit>
+    bool resample(const Ray& a,const TerrainHit& from,const Ray& b,const TerrainHit& to,
+                  float step,const char*& gap,Trace& trace,Visit& visit,int depth=0) {
+        if(b.inspection.crossesHole(from.point,to.point)) { gap="clipped"; return false; }
+        if(distance(from.point,to.point)<=step) return visit(b,to);
+        if(depth>=14) { gap="discontinuity"; return false; }
+        Ray m=b;
+        m.direction=mid(a.direction,b.direction);
+        m.origin=mid(a.origin,b.origin);
+        const auto norm=distance(m.direction,{});
+        if(norm<=1.e-6f) { gap="direction"; return false; }
+        m.direction={m.direction.x/norm,m.direction.y/norm,m.direction.z/norm};
+        TerrainHit p;
+        return trace(m,p) &&
+            resample(a,from,m,p,step,gap,trace,visit,depth+1) &&
+            resample(m,p,b,to,step,gap,trace,visit,depth+1);
+    }
+
     struct Path {
         VoxelEditGrid grid;
         const TerrainSampler& sample;
@@ -65,21 +83,10 @@ namespace editor::sculpt {
             stroke.dabs.push_back(next);
             return true;
         }
-        bool segment(Ray a,TerrainHit from,Ray b,TerrainHit to,int depth=0) {
-            const float length=distance(from.point,to.point);
-            if(b.inspection.crossesHole(from.point,to.point)) { gap="clipped"; return false; }
-            if (length>step) {
-                if (depth>=14) { gap="discontinuity"; return false; }
-                Ray m=b;
-                m.direction=mid(a.direction,b.direction);
-                m.origin=mid(a.origin,b.origin);
-                const auto norm=distance(m.direction,{});
-                if (norm<=1.e-6f) { gap="direction"; return false; }
-                m.direction={m.direction.x/norm,m.direction.y/norm,m.direction.z/norm};
-                TerrainHit p;
-                return trace(m,p) && segment(a,from,m,p,depth+1) && segment(m,p,b,to,depth+1);
-            }
-            return dab(b,to);
+        bool segment(const Ray& a,const TerrainHit& from,const Ray& b,const TerrainHit& to) {
+            auto sampleAt=[&](const Ray& r,TerrainHit& h){return trace(r,h);};
+            auto emit=[&](const Ray& r,const TerrainHit& h){return dab(r,h);};
+            return resample(a,from,b,to,step,gap,sampleAt,emit);
         }
         bool extend(const Ray& r,TerrainHit& tip,bool voxel) {
             stroke.dabs.clear();
@@ -117,8 +124,24 @@ namespace editor::sculpt {
             // The interval before reacquisition belongs to a suspended
             // gesture. Use at most one nominal sample on the first new hit.
             const float seconds=resuming ? (std::min)(r.seconds,1.f/60) : r.seconds;
-            const float dt=seconds/float(stroke.dabs.size());
-            for(auto& d:stroke.dabs) d.strength=frameStrength(d,voxel,dt);
+            const bool clay=voxel && stroke.dabs.front().tool==Tool::ClayBuild;
+            // A stall must not discharge several seconds of clay in one hit.
+            // Split the exposure, not the strength of the saved brush. At two
+            // pitches per unit a step then moves at most half a sample, below
+            // the 3-D upwind stability bound of 1/sqrt(3).
+            const float dt=(clay ? std::clamp(seconds,0.f,.125f) : seconds)/float(stroke.dabs.size());
+            const int steps=clay ? int(std::ceil(std::clamp(4.f*std::abs(brush.strength)*dt,1.f,5.f))) : 1;
+            for(auto& d:stroke.dabs) {
+                d.surfaceClay=clay;
+                d.strength=frameStrength(d,voxel,dt/steps);
+            }
+            if(steps>1) {
+                auto dabs=std::move(stroke.dabs);
+                totalDabs+=(steps-1)*dabs.size();
+                if(totalDabs>65536) return false;
+                stroke.dabs.clear();
+                for(const auto& d:dabs) stroke.dabs.insert(stroke.dabs.end(),steps,d);
+            }
             return true;
         }
     };

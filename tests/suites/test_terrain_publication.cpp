@@ -13,6 +13,25 @@ namespace {
         return false;
     };
 
+    TEST(TerrainPublication, RetainedSurfaceRequiresDisjointSweptCoverageAcrossAllPendingEdits) {
+        TerrainSweepGuard guard;
+        const Double3 a{1,1,1},b{2,2,2};
+        EXPECT_FALSE(guard.unchanged(a,b));
+        guard.include({4,4,4},{6,6,6},1);
+        EXPECT_TRUE(guard.unchanged(a,b));
+        EXPECT_FALSE(guard.unchanged(a,{3,3,3})); // includes halo
+        EXPECT_FALSE(guard.unchanged(a,{10,10,10})); // sweep, not just endpoint
+        guard.include({1,1,1},{2,2,2},1);
+        EXPECT_FALSE(guard.unchanged(a,b));
+        EXPECT_FALSE(guard.unchanged({5,5,5},{6,6,6}));
+        EXPECT_TRUE(guard.unchanged({9,9,9},{10,10,10}));
+        guard.invalidateAll();
+        guard.include({1,1,1},{2,2,2},1);
+        EXPECT_FALSE(guard.unchanged({9,9,9},{10,10,10}));
+        guard={};
+        EXPECT_FALSE(guard.unchanged(a,b));
+    }
+
     TEST(TerrainPublication, ChangedSourceCoalescesAndPreservesLastCoverage) {
         TerrainPublication tracker;
         EXPECT_TRUE(tracker.state(cave).guarded);
@@ -43,6 +62,33 @@ namespace {
         EXPECT_EQ(tracker.publish(*latest, Occupancy::Solid, accept), Result::Installed);
         EXPECT_EQ(tracker.state(cave).installed, Occupancy::Solid);
         EXPECT_FALSE(tracker.state(cave).stale);
+        EXPECT_EQ(tracker.outstanding(), 0u);
+    }
+
+    TEST(TerrainPublication, CancelQueuedEditsAndWithdrawalsWithoutDroppingCurrentWork) {
+        TerrainPublication tracker;
+        tracker.demand(cave, 1);
+        auto ticket = tracker.request(cave);
+        ASSERT_TRUE(ticket);
+        EXPECT_TRUE(tracker.current(*ticket));
+        tracker.demand(cave, 2);
+        tracker.demand(cave, 1);
+        EXPECT_FALSE(tracker.current(*ticket));
+        EXPECT_TRUE(tracker.discard(*ticket));
+        auto replacement = tracker.request(cave);
+        ASSERT_TRUE(replacement);
+        EXPECT_TRUE(tracker.current(*replacement));
+        EXPECT_FALSE(tracker.discard(*ticket));
+        tracker.withdraw(cave);
+        EXPECT_FALSE(tracker.current(*replacement));
+        tracker.demand(cave, 1);
+        auto next = tracker.request(cave);
+        ASSERT_TRUE(next);
+        EXPECT_TRUE(tracker.discard(*replacement));
+        EXPECT_TRUE(tracker.current(*next));
+        tracker.replaceScene();
+        EXPECT_FALSE(tracker.current(*next));
+        EXPECT_TRUE(tracker.discard(*next));
         EXPECT_EQ(tracker.outstanding(), 0u);
     }
 

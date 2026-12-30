@@ -59,10 +59,26 @@ float3 bounce(float3 p,float3 n) {
         emission=w6Enabled==2?0:m.light.rgb;
     }
     uint tile;
-    float cosine=saturate(dot(n,lightDir.xyz));
-    if(cosine<=0) return emission;
-    float sun=sunVisibility(p,n,min(pcf,1u),tile);
-    return emission+base*lightColor.rgb*(.96/3.14159265)*cosine*sun*lightDir.w;
+    bool lunar=environment[0].y>0;
+    float cosine=saturate(dot(n,shadowDirection()));
+    float3 reflected=0;
+    [branch] if(cosine>0) {
+        float shadow=sunVisibility(p,n,min(pcf,1u),tile);
+        float3 source=lunar ? environment[2].rgb : lightColor.rgb;
+        float power=lunar ? environment[2].w*environment[7].x : lightDir.w;
+        reflected=base*source*(.96/3.14159265)*cosine*shadow*power;
+    }
+    // A surface hit with exterior evidence reflects a hemisphere of sky
+    // through its own albedo. Miss visibility remains separate in alpha.
+    [branch] if(environment[0].z>0 && environment[0].w>0) {
+        float3 receiver=p+n*(volume.w*.55);
+        float open=exteriorColumn(receiver);
+        [branch] if(environment[0].z>1 && open>0)
+            open=min(open,skyExposure(receiver));
+        float hemisphere=saturate(.5+.5*n.y);
+        reflected+=.96*base*sky.rgb*sky.w*(open*hemisphere*environment[0].w);
+    }
+    return emission+reflected;
 }
 // Amanatides-Woo cell traversal. No density value is used as a step length.
 float4 incoming(float3 p,float3 d,out float lengthHit) {

@@ -8,6 +8,61 @@ float airPhase(float mu, float g) {
     return .07957747 * (1 - g*g) * rsqrt(q) / q;
 }
 
+// Sparse world-direction lattice. No pole or longitude seam. Gaussian
+// footprint expands with the pixel and conserves approximate peak energy.
+float3 nightStars(float3 dir,float pixel) {
+    float3 p=dir*92;
+    uint3 k=asuint(int3(floor(p)));
+    uint v=k.x*0x9e3779b9u+k.y*0x85ebca6bu+k.z*0xc2b2ae35u;
+    v=(v^(v>>16))*0x7feb352du;
+    v=(v^(v>>15))*0x846ca68bu;
+    v^=v>>16;
+    float3 offset=frac(p)-(.28+.44*(float3(uint3(v,v>>8,v>>16)&255u)/255));
+    float width=clamp(92*pixel*.72,.068,.16);
+    float energy=exp2(-dot(offset,offset)/(width*width))*.007/(width*width);
+    float tint=float(v>>24)/255;
+    return lerp(float3(.55,.74,1),float3(1,.85,.65),tint)*energy*
+           (.28+1.8*tint*tint)*smoothstep(0,.16,dir.y);
+}
+
+float diskHalo(float chord,float radius,float falloff) {
+    return pow(saturate(1-chord/(2*sin(.5*radius))),falloff);
+}
+
+float3 celestialSky(float3 day,float3 dir,float pixel,bool includeDisk) {
+    float night=environment[5].w;
+    float3 dark=lerp(environment[5].rgb,environment[4].rgb,smoothstep(0,.85,dir.y));
+    float3 value=lerp(day,dark,night);
+    if(!includeDisk) return value;
+    [branch] if(night>0 && environment[4].w>0)
+        value+=night*environment[4].w*nightStars(dir,pixel);
+    float sunChord=length(dir-lightDir.xyz);
+    float sunDisk=1-smoothstep(cine[6].w-.6*pixel,cine[6].w+.6*pixel,sunChord);
+    float sunGlow=diskHalo(sunChord,environment[6].x,environment[6].y);
+    value+=lightColor.rgb*lightDir.w*(12*sunDisk+.28*environment[6].w*sunGlow);
+
+    [branch] if(environment[6].z>0) {
+        float3 moon=environment[1].xyz;
+        float radius=environment[1].w;
+        float chord=length(dir-moon);
+        float disk=1-smoothstep(radius-.6*pixel,radius+.6*pixel,chord);
+        float phase=environment[3].w;
+        float halo=diskHalo(chord,environment[3].y,environment[3].z);
+        // The illuminated fraction sets the terminator of a sphere.
+        float3 east=normalize(cross(abs(moon.y)>.999 ? float3(0,0,1) : float3(0,1,0),moon));
+        float2 xy=float2(dot(dir,east),dot(dir,cross(moon,east)))/radius;
+        float limb=sqrt(saturate(1-xy.y*xy.y));
+        float aa=.6*pixel/radius;
+        float lit=phase<=0 ? 0 : phase>=1 ? 1 :
+            smoothstep(-aa,aa,xy.x-(1-2*phase)*limb);
+        float3 radiance=environment[2].rgb*environment[6].z;
+        // Occlude the stars on the shadowed portion of the disk.
+        value=lerp(value,day*(1-night)+radiance*(.035+8*lit),disk);
+        value+=radiance*environment[3].x*phase*halo;
+    }
+    return value;
+}
+
 float3 skyRadiance(float3 dir, bool includeDisk) {
     float mu = clamp(dot(dir,lightDir.xyz),-1,1);
     float h = saturate(dir.y);
@@ -30,10 +85,12 @@ float3 skyRadiance(float3 dir, bool includeDisk) {
     float3 direct = source*incident*(lightDir.w*1.85);
     float3 diffuse = sky.rgb*sky.w*(r+.9*m)*(.95-.62*horizon);
     float3 result = opacity*(direct+diffuse)/depth;
-    if(!includeDisk) return result;
+    if(!includeDisk)
+        return environment[0].x>0 ? celestialSky(result,dir,0,false) : result;
     uint width,height;
     Textures[ld_worldPosTexIdx].GetDimensions(width,height);
     float pixel = length(cine[2].xyz)*2/max(1u,height);
+    if(environment[0].x>0) return celestialSky(result,dir,pixel,true);
     float radius = cine[6].w;
     float disk = 1-smoothstep(radius-.6*pixel,radius+.6*pixel,length(dir-lightDir.xyz));
     if(radius>0) result += 12*disk*lightDir.w*lightColor.rgb;
@@ -99,6 +156,8 @@ float3 throughAir(float3 color,float3 dir,float range,float2 uv,bool background)
     float mu = clamp(dot(dir,lightDir.xyz),-1,1);
     float3 skyLight = sky.rgb*sky.w;
     float3 beam = lightColor.rgb*lightDir.w*airPhase(mu,cine[13].y)*cine[13].z;
+    if(environment[0].y>0)
+        beam=environment[2].rgb*environment[2].w*airPhase(dot(dir,environment[1].xyz),cine[13].y)*cine[13].z;
     float3 T = 1, scatter = 0;
     // Atmospheric perspective is already present on a sky ray. Integrate
     // only the additional near-field media in that case.
@@ -160,6 +219,11 @@ float3 cinematicSky(float2 uv) {
     float3 dir = normalize(cine[0].xyz+ndc.x*cine[1].xyz+ndc.y*cine[2].xyz);
     float3 radiance = cine[14].x>0 ? skyRadiance(dir,true) :
         sky.rgb*sky.w*lerp(.6,2.1,smoothstep(0,.65,uv.y));
+    if(cine[14].x==0 && environment[0].x>0) {
+        uint width,height;
+        Textures[ld_worldPosTexIdx].GetDimensions(width,height);
+        radiance=celestialSky(radiance,dir,length(cine[2].xyz)*2/max(1u,height),true);
+    }
     return throughAir(radiance,dir,cine[9].w,uv,true);
 }
 

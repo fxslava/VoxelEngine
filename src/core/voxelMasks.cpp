@@ -52,6 +52,13 @@ float decode(const Page& page, bool bc7, unsigned cell, unsigned c) {
 }
 }
 
+uint32_t unpackColor(const Page& page,bool bc7,unsigned cell) {
+    if(cell>=64) return 0;
+    uint32_t rgba=0;
+    for(unsigned c=0;c<4;c++) rgba|=uint32_t(decode(page,bc7,cell,c)*255.f+.5f)<<(8*c);
+    return rgba;
+}
+
 struct Store::Impl {
     Header info;
     std::vector<Index> directory;

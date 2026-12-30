@@ -18,14 +18,14 @@ struct SplineReplay {
     static void enqueue(ImGuiIO& io, int f, ImVec2 point) {
         if (f>=SplineGesture::setup) return SplineGesture{f}.enqueue(io,point);
         io.AddMousePosEvent(point.x,point.y);
-        io.AddKeyEvent(ImGuiKey_P,f==16);
+        io.AddKeyEvent(ImGuiKey_K,f==16);
         io.AddKeyEvent(ImGuiKey_S,f==21);
         io.AddMouseButtonEvent(0,f==26 || f==31 || f==36 || (f>=48 && f<=66));
         io.AddKeyEvent(ImGuiMod_Ctrl,(f>=73 && f<=75) || (f>=81 && f<=83) || (f>=118 && f<=120));
         io.AddKeyEvent(ImGuiKey_Z,f==74 || f==119);
         io.AddKeyEvent(ImGuiKey_Y,f==82);
         io.AddKeyEvent(ImGuiKey_C,f==91 || f==105);
-        io.AddKeyEvent(ImGuiMod_Shift,f>=97 && f<=99);
+        io.AddKeyEvent(ImGuiMod_Shift,f==21 || (f>=97 && f<=99));
         io.AddKeyEvent(ImGuiKey_R,f==98);
         io.AddKeyEvent(ImGuiKey_Delete,f==112);
         io.AddKeyEvent(ImGuiKey_Enter,f==128);

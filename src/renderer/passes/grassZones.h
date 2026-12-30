@@ -1,5 +1,5 @@
 #pragma once
-#include "shaders/grassContracts.hlsli"
+#include "renderer/passes/grassVolume.h"
 #include <algorithm>
 #include <cmath>
 
@@ -14,11 +14,12 @@ class GrassZones {
     struct Resident {
         int32_t x=0, z=0;
         uint32_t identity=0;
-        bool dirty=false;
+        uint32_t dirty=0;
     };
     int count_=1024, width_=32, height_=32;
     std::vector<Resident> cache_=std::vector<Resident>(1024);
     float edge_=0;
+    GrassVolume volume_;
 
     static int blockOf(int c) noexcept { return c >= 0 ? c/perBlock : (c+1)/perBlock-1; }
     static int wrap(int value,int modulus) noexcept {
@@ -37,6 +38,7 @@ public:
     void configure(uint32_t chunkCount) {
         const int next=int(std::clamp(chunkCount,1u,4096u));
         if(next==count_) return;
+        volume_.reset();
         cache_.assign(next,Resident{});
         count_=next;
         width_=int(std::ceil(std::sqrt(double(count_))));
@@ -44,8 +46,31 @@ public:
         edge_=0;
     }
     void reset() noexcept {
+        volume_.reset();
         std::fill(cache_.begin(),cache_.end(),Resident{});
         edge_=0;
+    }
+    template<class Surface>
+    void reviseVolume(const Surface& surface) {
+        if(!surface.localChange) return;
+        const auto& b=*surface.localChange;
+        if(b.low[0]>b.high[0]) return;
+        for(const auto& r:surface.additionalChanges)
+            volume_.invalidate({float(r.low[0]),float(r.low[1]),float(r.low[2])},
+                               {float(r.high[0]),float(r.high[1]),float(r.high[2])},15);
+        volume_.revise(surface,{float(b.low[0]),float(b.low[1]),float(b.low[2])},
+                               {float(b.high[0]),float(b.high[1]),float(b.high[2])});
+    }
+    bool isVolume() const noexcept { return volume_.active(); }
+    const VolumeStats& volumeStats() const noexcept { return volume_.stats(); }
+    static uint32_t subdivisions(float pagePitch,float spacing) noexcept {
+        return GrassVolume::subdivisions(pagePitch,spacing);
+    }
+    template<class Surface>
+    std::vector<Chunk> planVolume(float x,float y,float z,float spacing,float range,
+                                  uint32_t budget,const Surface& surface,const uint32_t* feedback=nullptr, uint32_t brushBudget=~0u) {
+        if(edge_!=0) reset();
+        return volume_.plan(uint32_t(count_),{x,y,z},spacing,range,budget,surface,feedback,brushBudget);
     }
     // width >= height. Include the unsnapped part of the camera's chunk.
     float scanRadius(float spacing) const noexcept {
@@ -53,15 +78,25 @@ public:
     }
     // Called with closed XZ bounds of a published or previewed edit. Include
     // one L0 cell of support for derivative and height reconstruction.
-    void invalidate(float minX,float minZ,float maxX,float maxZ) noexcept {
+    void invalidate(float minX,float minZ,float maxX,float maxZ,uint32_t flags=15u) noexcept {
+        if(isVolume()) {
+            volume_.invalidate({minX,-INFINITY,minZ},{maxX,INFINITY,maxZ},flags);
+            return;
+        }
         constexpr float halo=2000.f/4096.f;
         for(auto& c:cache_) {
             if(c.identity && float(c.x)*edge_ <= maxX+halo && float(c.x+1)*edge_ >= minX-halo &&
-               float(c.z)*edge_ <= maxZ+halo && float(c.z+1)*edge_ >= minZ-halo) c.dirty=true;
+               float(c.z)*edge_ <= maxZ+halo && float(c.z+1)*edge_ >= minZ-halo) c.dirty|=flags;
         }
     }
 
+    void invalidate(float minX,float minY,float minZ,float maxX,float maxY,float maxZ,
+                    uint32_t flags=15u) noexcept {
+        if(isVolume()) volume_.invalidate({minX,minY,minZ},{maxX,maxY,maxZ},flags);
+        else invalidate(minX,minZ,maxX,maxZ,flags);
+    }
     std::vector<Chunk> plan(float x,float z,float spacing,uint32_t /*frame*/) {
+        if(isVolume()) reset();
         std::vector<Chunk> chunks(count_, Chunk{0,0,0,0,{missing,missing,missing},0});
         const float edge=spacing*perChunk;
         // Keep signed 16-bit chunk coordinates lossless in the feedback tag.
@@ -85,9 +120,9 @@ public:
                         const auto i=slotOf(cx,cz);
                         auto& c=cache_[i];
                         const uint32_t tag=(uint32_t(cz+32768)<<16) | uint32_t(cx+32768);
-                        const bool regenerate=c.dirty || c.identity!=tag || edge!=edge_;
+                        const auto dirty=c.identity!=tag || edge!=edge_ ? 15u : c.dirty;
                         c={cx,cz,tag,false};
-                        chunks[i]={cx,cz,tag,regenerate?15u:0u,{missing,missing,missing},0};
+                        chunks[i]={cx,cz,tag,dirty,{missing,missing,missing},0};
                     }
                 }
             }

@@ -10,5 +10,7 @@ namespace renderer {
         float brightness = 1.f;
         float grassInfluence = .6f;
         float materialRefinement = .35f;
+        float transmission = .38f;
+        bool gatherProbes = true;
     };
 }

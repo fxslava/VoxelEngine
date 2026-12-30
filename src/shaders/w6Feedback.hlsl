@@ -30,7 +30,10 @@ static const uint bucketOffset=coverageOffset+3+bandWords+motionWords;
 // duplicate can arrive before the first claimant has allocated its index.
 static const uint maskOffset=bucketOffset+keyCount;
 static const uint pixelOffset=maskOffset+2*keyCount;
-uint ownership(float marker) { return uint(round((marker-2.f)*512.f))&15u; }
+uint ownership(float marker) {
+    // A solid cap has no mesh owner. Clamp before float-to-uint conversion.
+    return uint(round(max(0.,marker-2.f)*512.f))&15u;
+}
 #endif
 
 [numthreads(8,8,1)]
@@ -199,7 +202,7 @@ void GatherSamples(uint3 tid:SV_DispatchThreadID) {
     uint dst=bucketOffset+tid.y*size.x+tid.x;
     uint2 pixel=feedbackPixel(tid.xy);
     float4 p=Textures[vbIdx][pixel];
-    if(p.w<=1.5) {
+    if(!w6MaterialPixel(p.w)) {
         RWUintBuffers[materialId][dst]=0;
         return;
     }
@@ -266,7 +269,7 @@ void Gather(uint3 tid:SV_DispatchThreadID,uint lane:SV_GroupIndex) {
 #endif
     if(tid.x>=(extraData&65535)||tid.y>=(extraData>>16))return;
     float4 p=Textures[vbIdx][tid.xy];
-    if(p.w<=1.5)return;
+    if(!w6MaterialPixel(p.w))return;
     float rho;
     float level=w6ScreenLevel(p.xyz,int2(tid.xy),vbIdx,rho);
     uint owner=0;
@@ -365,7 +368,7 @@ void Inspect(uint3 tid:SV_DispatchThreadID) {
 #endif
 #endif
     heat+=tid.y*(extraData&65535)+tid.x;
-    if(capture && p.w<=1.5) RWUintBuffers[materialId][heat]=0;
+    if(capture && !w6MaterialPixel(p.w)) RWUintBuffers[materialId][heat]=0;
 #endif
 #ifdef ISOLITH_GEO_OWNERS
     uint pixel=tid.y*(extraData&65535)+tid.x;
@@ -374,7 +377,7 @@ void Inspect(uint3 tid:SV_DispatchThreadID) {
 #else
     uint address=pixelOffset+pixel;
 #endif
-    if(p.w<=1.5) {
+    if(!w6MaterialPixel(p.w)) {
         RWUintBuffers[materialId][address]=0;
 #ifdef ISOLITH_GEO_DEPTH
         RWUintBuffers[materialId][address+1]=~0u;
@@ -382,7 +385,7 @@ void Inspect(uint3 tid:SV_DispatchThreadID) {
         return;
     }
 #else
-    if(p.w<=1.5)return;
+    if(!w6MaterialPixel(p.w))return;
 #endif
     float rho;
     float level=w6ScreenLevel(p.xyz,int2(tid.xy),vbIdx,rho);
@@ -411,7 +414,8 @@ void Inspect(uint3 tid:SV_DispatchThreadID) {
     [loop] for(uint i=lod+1;!covered && i<=w6MaxLevel();++i)covered=completeLevel(p.xyz,i);
 #endif
 #ifdef ISOLITH_GEO_OWNERS
-    uint tag=ownership(p.w)|((uint(round((p.w-2.f)*16.f))-1u)<<4)
+    uint rasterLod=uint(round(max(0.,p.w-2.f)*16.f));
+    uint tag=ownership(p.w)|(((rasterLod-1u)&15u)<<4)
         |((exact?1u:covered?2u:3u)<<8);
 #ifdef ISOLITH_GEO_DEPTH
     uint depthIndex=chunkId&0x7fffffffu;

@@ -21,7 +21,8 @@ function(compile_kernels_to_ptx KERNEL_SOURCES PTX_OUT_LIST)
 
     # The fallback dependency set for generators that cannot consume a depfile.
     file(GLOB _kernel_headers "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/*.cuh"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/splineDistance.hlsli")
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/splineDistance.hlsli"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/meshDistance.hlsli")
 
     foreach(KERNEL_PATH ${KERNEL_SOURCES})
         get_filename_component(_abs_source "${CMAKE_CURRENT_SOURCE_DIR}/${KERNEL_PATH}" ABSOLUTE)

@@ -40,6 +40,11 @@ namespace dxcompute {
     class Density {
     public:
         void initialize(ID3D12Device* device, const std::filesystem::path& scene);
+        // A contact capture does not use the renderer's spatial index. Copy
+        // resolved CSG and immutable sources on the scene thread. Program
+        // validation and GPU setup run on the consumer before its first read.
+        void captureContact(const entt::registry& scene, const compute::svo::CsgTree* model);
+        void prepareContact(ID3D12Device* device);
         void initializeBake(ID3D12Device* device, const compute::svo::SvoWorldConfig& world,
                             compute::svo::CsgTree tree, uint64_t layer);
         static bool loadLayers(entt::registry&, const std::filesystem::path& directory);
@@ -64,6 +69,9 @@ namespace dxcompute {
         // Stage immutable copies only for jobs funded by the caller.
         bool stage(const Page& page, uint64_t& revision, bool includeHalo = true,
                    bool wait = false, bool includeTerrain = true);
+        // A private bake verifier supplies the exact pre-CSG page the
+        // edited stack would produce without publishing the transaction.
+        void stageBakeBase(const Page& page, const uint8_t* samples);
         void clearStaging() { staged_.clear(); terrainBytes_ = 0; }
         static constexpr size_t TerrainStageLimit = 16u << 20;
         size_t terrainStagedBytes() const { return terrainBytes_; }
@@ -84,7 +92,7 @@ namespace dxcompute {
         // Executable code is immutable. No queue, uploads or buffers are shared.
         struct Program {
             Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
-            Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+            Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline, frozen;
         };
         std::shared_ptr<Program> program_;
         void createPipeline(ID3D12Device* device);
@@ -117,6 +125,8 @@ namespace dxcompute {
         void updateBounds();
         Microsoft::WRL::ComPtr<ID3D12Device> device_;
         std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 3> uploads_;
+        // Never share writable descriptors with another queue or ring.
+        std::array<Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>, 3> views_;
         std::array<bool, 3> trimOnReuse_{};
     };
 }

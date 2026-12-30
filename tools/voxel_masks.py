@@ -135,7 +135,11 @@ def write_vvm(path, lod, origin, pitch, keys, support, heights, pixels,
 def mountain_sources(assets, *, color_l2=None):
     # Keep the 16-bit albedo precision. The green excess in Mountain is
     # subtle, particularly on the shaded side of the ridge.
-    from torchvision.io import read_file, decode_png
+    try:
+        import pyspng
+    except ImportError:
+        pyspng = None
+        from torchvision.io import read_file, decode_png
 
     raw = np.memmap(assets[HEIGHT]["source"], dtype="<f4", mode="r", shape=(8193, 8193))
     low, high = float(raw.min()), float(raw.max())
@@ -150,7 +154,8 @@ def mountain_sources(assets, *, color_l2=None):
         for v in (j, k):
             elevation += (raw[np.ix_(u, v)] - low) / (high - low)
     elevation *= 300 / 4  # metres above the world origin
-    rgb = decode_png(read_file(assets[COLOR]["source"])).numpy()
+    rgb = (pyspng.load(Path(assets[COLOR]["source"]).read_bytes())[:, :, :3].transpose(2, 0, 1)
+           if pyspng else decode_png(read_file(assets[COLOR]["source"])).numpy())
     if rgb.shape != (3, 8193, 8193) or rgb.dtype != np.uint16:
         raise ValueError("Expected registered Mountain RGB16 albedo")
     linear = ((np.arange(65536, dtype=np.float64) / 65535) ** 2.2).astype(np.float32)

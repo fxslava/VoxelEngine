@@ -82,7 +82,8 @@ public:
         const auto now=Clock::now();
         if(frame<=warmup) start=now+(visual?std::chrono::milliseconds(2500):std::chrono::milliseconds(0));
         if(!visual && frame>=warmup+lag) save(frame-lag);
-        const double seconds=std::chrono::duration<double>(now-start).count();
+        const double seconds=std::getenv("ISOLITH_AUDIT_SEQUENCE") ?
+            (double(frame)-warmup)/16. : std::chrono::duration<double>(now-start).count();
         if(visual)wave6::readout::elapsed=seconds;
         const double t=std::max(0.,seconds);
         const double v=distance.back()/(length-ramp);

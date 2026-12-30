@@ -68,6 +68,7 @@ namespace renderer {
         std::vector<std::unique_ptr<rhi::gpuBuffer>> readbackRing;
 
         uint32_t readbackCapacity = 0;
+        uint32_t viewportPixels = 0;
 
         std::vector<bool> ringPrimed;
         std::vector<uint64_t> epochs;

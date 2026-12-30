@@ -1,11 +1,14 @@
 #pragma once
+#include "core/alphaMapping.h"
 #include <array>
+#include <map>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
 
+namespace compute::svo { struct AlphaMask; }
 namespace core::fields {
 using Id = uint64_t;
 using Point = std::array<float,3>;
@@ -39,6 +42,7 @@ struct Key {
 };
 using Page = std::array<Value,64>; // x + 4*z + 16*y. Centers at i+.5
 struct Write { Key key; Page data; };
+using Batch=std::map<Id,std::vector<Write>>;
 struct Entry { Key key; uint64_t revision; bool constant; Value value; };
 struct Stats {
     uint64_t revision=0, ramBytes=0, diskBytes=0, evictions=0;
@@ -55,12 +59,25 @@ public:
     Id create(Desc);
     Id duplicate(Id,const std::string& name);
     bool remove(Id);
+    // Material history may detach a generated, empty field and later restore
+    // the same ID. Tokens are local to one library and one loaded document.
+    class EmptyField {
+        friend class Library;
+        Desc desc;
+        uint64_t generation=0;
+    public:
+        explicit operator bool() const { return desc.id!=0; }
+    };
+    bool detachEmpty(Id,EmptyField&);
+    bool restoreEmpty(EmptyField&);
     bool update(const Desc&,bool acceptLoss=false);
     std::vector<Entry> directory(Id) const;
     Stats stats(Id) const;
     bool read(Id,Key,Page&) const; // missing -> fallback, true
+    bool readRevision(Id,const Entry&,Page&) const; // stale or erased -> false
     Value sample(Id,Point world) const;
     bool apply(Id,const std::vector<Write>&); // atomic, revisioned
+    bool applyBatch(const Batch&);
     std::vector<Change> changes(uint64_t& cursor) const;
     bool save(const std::filesystem::path&) const;
     bool load(const std::filesystem::path&);
@@ -68,7 +85,8 @@ public:
 };
 // Shared editor/render thread state. Scene replacement resets the active library.
 Library& library();
-enum class Display { Off, Gray, RGB, Red, Green, Blue, Alpha };
+enum class Display { Off, Gray, RGB, Red, Green, Blue, Alpha, Automatic };
+enum class Visualization { Lit, Selected, Composite };
 struct WorldBounds {
     Point lo{}, hi{};
     bool contains(Point p) const {
@@ -91,6 +109,22 @@ struct Overlay {
     bool keepPositive=true; // keep (world[axis] - plane) * clipSign() >= 0
     bool fieldOnly=false;   // explicitly inspect field data even in air
     IsolationBox box;
+    Visualization visualization() const {
+        return display==Display::Off ? Visualization::Lit :
+               isolate ? Visualization::Selected : Visualization::Composite;
+    }
+    void visualize(Visualization mode) {
+        if(mode==Visualization::Lit) display=Display::Off;
+        else {
+            if(display==Display::Off) display=Display::Automatic;
+            isolate=mode==Visualization::Selected;
+        }
+    }
+    Display channel(const Desc& d) const {
+        if(display==Display::Off) return display;
+        if(isolate && d.id==selected && display!=Display::Automatic) return display;
+        return channels(d.role)==1 ? Display::Gray : Display::RGB;
+    }
     bool clips() const { return section && !fieldOnly; }
     float clipSign() const { return keepPositive ? 1.f : -1.f; }
 };
@@ -102,12 +136,30 @@ struct Residency {
 Residency residency(Id);
 enum class Op { Replace, Erase, Add, Subtract, Smooth, Fill };
 enum class Mode { Surface, Volume, Section };
+// Distribution tools express edits as occupancy, independent of how the
+// assigned mask stores the lane. A raw voxel-mask brush keeps storage semantics.
+enum class DensityMask { None, Direct, Inverted, Override };
+struct DensityTarget {
+    Id field;
+    unsigned channel;
+    DensityMask mode;
+};
 struct Brush {
     Op op=Op::Replace;
     Mode mode=Mode::Surface;
     float radius=1, strength=1, falloff=.5f, spacing=.25f;
     uint32_t mask=15;
     Value value{1,1,1,1};
+    // falloff remains the width of the soft edge for historical brushes.
+    float exponent=1, rotation=0, scale=1;
+    bool invert=false, invertAlpha=false;
+    int alphaIndex=0;
+    std::shared_ptr<const compute::svo::AlphaMask> alpha;
+    core::AlphaMapping mapping;
+    // Direct mask editing still respects locked assignments, but never
+    // redistributes weights to other masks. The default retains layer edits.
+    bool directMask=false;
+    DensityMask density=DensityMask::None;
 };
 // Begin once per gesture. move interpolates at spacing*radius. gap suspends interpolation.
 class Painter {
@@ -115,7 +167,8 @@ class Painter {
     std::shared_ptr<Impl> impl;
 public:
     explicit Painter(Library&);
-    bool begin(Id,const Brush&);
+    bool begin(Id,const Brush&,const std::vector<DensityTarget>& eraseTargets={});
+    void tool(Op,float radius);
     bool move(Point center,Point normal={0,1,0});
     void gap();
     bool end(bool cancel=false);

@@ -56,8 +56,8 @@ namespace dxcompute {
                 return "Missing or incompatible frozen voxel files (maximum 16 layers)";
             if (!settings.heightmapUri.empty() || !scene.view<const core::VoxelHeightmapComponent>().empty())
                 return "The DX12 procedural editor does not support heightmaps";
-            if (!scene.view<const core::MeshAssetComponent>().empty())
-                return "The DX12 procedural editor does not support mesh assets";
+            // Mesh instances belong to GeometryPass. They have no density
+            // input, so their presence must not reject save, refresh or picking.
             if (const auto* sculpt = scene.ctx().find<core::SculptLayerData>(); sculpt && !sculpt->deltas.empty())
                 return "The DX12 procedural editor does not support sculpt data";
             if (!settings.gridX || !settings.gridY || !settings.gridZ ||
@@ -73,7 +73,7 @@ namespace dxcompute {
                     if (!scene.all_of<core::VoxelNodeComponent>(e)) return true;
                 return false;
             };
-            if (unbound(core::VoxelSphereComponent{}) || unbound(core::VoxelRockComponent{}) ||
+            if (unbound(core::VoxelMeshComponent{}) || unbound(core::VoxelSphereComponent{}) || unbound(core::VoxelRockComponent{}) ||
                 unbound(core::VoxelCaveComponent{}) || unbound(core::VoxelBoxComponent{}) ||
                 unbound(core::VoxelCylinderComponent{}) || unbound(core::VoxelCapsuleComponent{}) ||
                 unbound(core::VoxelConeComponent{}) || unbound(core::VoxelTorusComponent{}) || unbound(core::VoxelSplineComponent{}))
@@ -106,6 +106,8 @@ namespace dxcompute {
             unsigned primitives = 0;
             for (const auto& node : tree.nodes()) {
                 if (node.isPrimitive) ++primitives;
+                if (node.kind == core::VoxelPrimitiveKind::Mesh && node.effectiveEnabled && !node.mesh)
+                    return "Missing or invalid Mesh Solid asset or transform";
                 // The tree drops duplicate claims and self-cycles when assigning
                 // parents. Never feed an excluded edge to the recursive compiler.
                 for (auto child : {node.operandA, node.operandB, node.layerContent})
@@ -221,6 +223,13 @@ namespace dxcompute {
             staged_[p.slot] = std::move(snapshot);
         }
         return true;
+    }
+
+    void Density::stageBakeBase(const Page& page, const uint8_t* samples) {
+        clearStaging();
+        auto& snapshot=staged_[page.slot];
+        snapshot.key=haloKey(page,0);
+        snapshot.bytes[0].assign(samples,samples+SVO_PAGE_BYTES);
     }
 
     bool Density::occupied(const Page& p, bool includeSolid) const {
@@ -505,6 +514,23 @@ namespace dxcompute {
         }
     }
 
+    void Density::captureContact(const entt::registry& scene, const CsgTree* model) {
+        settings_ = core::SceneSerializer::voxelSettingsOf(scene);
+        if (auto reason = checkSources(scene, settings_); !reason.empty()) throw std::runtime_error(reason);
+        config_ = {settings_.worldMin, settings_.worldMax, settings_.gridX, settings_.gridY, settings_.gridZ};
+        if (model) tree_ = *model;
+        else tree_.rebuild(scene, csgContextFromSettings(settings_));
+        tree_.detachRegistry();
+        bounds_ = live_ = tree_.worldBounds();
+        layers_ = sources(scene, true);
+        updateBounds();
+    }
+
+    void Density::prepareContact(ID3D12Device* device) {
+        if (auto reason = checkProgram(tree_); !reason.empty()) throw std::runtime_error(reason);
+        createPipeline(device);
+    }
+
     void Density::initializeBake(ID3D12Device* device, const SvoWorldConfig& world,
                                  CsgTree tree, uint64_t layer) {
         config_ = world;
@@ -523,10 +549,17 @@ namespace dxcompute {
         if ((program_ = cached.lock())) return;
         program_ = std::make_shared<Program>();
         D3D12_ROOT_PARAMETER params[3]{};
-        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        // Raw root addresses have no size. Give the driver the exact valid
+        // range of both streams, including the final halo of the last job.
+        D3D12_DESCRIPTOR_RANGE ranges[2]{};
+        for(unsigned i=0;i<2;++i) {
+            ranges[i].RangeType=i ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            ranges[i].NumDescriptors=1;
+            params[i].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[i].DescriptorTable={1,&ranges[i]};
+        }
         params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[2].Constants.Num32BitValues = 13;
+        params[2].Constants.Num32BitValues = 16;
         D3D12_ROOT_SIGNATURE_DESC desc{};
         desc.NumParameters = 3;
         desc.pParameters = params;
@@ -550,6 +583,17 @@ namespace dxcompute {
         pso.pRootSignature = program_->root.Get();
         pso.CS = {blob->GetBufferPointer(), blob->GetBufferSize()};
         check(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&program_->pipeline)), "Density pipeline");
+        // The Mountain warm-up dispatch needs only packed layer bytes.
+        // Exclude the unrelated CSG interpreter, spline traversal, smooth
+        // stencil and virtual terrain decoders from this permutation.
+        const D3D_SHADER_MACRO frozenFlags[] = {
+            {"LIVE_CSG","0"}, {"FROZEN_ONLY","1"},
+            {"ISOLITH_FLAT_GROUPS",flatGroups() ? "1" : "0"}, {}};
+        hr=D3DCompileFromFile(shader.c_str(),frozenFlags,D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                              "Generate","cs_5_1",D3DCOMPILE_ENABLE_STRICTNESS,0,&blob,&errors);
+        check(hr,"Compile frozen density shader",errors.Get());
+        pso.CS={blob->GetBufferPointer(),blob->GetBufferSize()};
+        check(device->CreateComputePipelineState(&pso,IID_PPV_ARGS(&program_->frozen)), "Frozen density pipeline");
         cached = program_;
     }
 
@@ -573,6 +617,11 @@ namespace dxcompute {
             trimOnReuse_[frameIndex] = false;
         }
         if (batch.empty()) { clearStaging(); return; }
+        const UINT64 outputBytes=density->GetDesc().Width;
+        constexpr UINT stride=33*33*33*sizeof(UINT);
+        if(outputBytes>UINT32_MAX || (smooth && smooth->output>=outputBytes/stride))
+            throw std::invalid_argument("Invalid density output range");
+        bool frozen=!smooth && !dab.reuseFine && dab.radius==0;
         std::vector<uint8_t> bytes(sizeof(Job) * batch.size());
         std::unordered_map<const uint8_t*, unsigned> uploaded;
         SplineUpload splines;
@@ -581,6 +630,7 @@ namespace dxcompute {
         std::vector<Blend> blends;
         for (size_t n = 0; n != batch.size(); ++n) {
             const auto& p = batch[n];
+            if (p.slot>=outputBytes/stride) throw std::invalid_argument("Density slot outside UAV");
             if (p.lod >= SVO_MAX_LODS) throw std::invalid_argument("Invalid density cascade");
             const float step = coarseWorldStep(config_.getVoxelSizeX(), p.lod);
             Job job{p.x, p.y, p.z, p.slot, step, 0, 0, 0};
@@ -677,9 +727,11 @@ namespace dxcompute {
                         any = true;
                     }
                     if (!any) break;
+                    frozen=false;
                     blends.push_back(row);
                 }
             }
+            if(job.program) frozen=false;
             if (!blends.empty()) {
                 job.layers = append(bytes, blends.data(), blends.size() * sizeof(Blend));
                 job.layerCount = static_cast<unsigned>(blends.size());
@@ -716,18 +768,51 @@ namespace dxcompute {
         std::memcpy(mapped, bytes.data(), bytes.size());
         const D3D12_RANGE written{0, bytes.size()};
         upload->Unmap(0, &written);
-        if (traceDensityDispatches)
-            LOG_INFO("[Density] list={} slot={} pages={} upload={} sweepBytes={} maxNodes={}",
-                     static_cast<void*>(list), frameIndex, batch.size(), bytes.size(), sweepBytes, maxNodes);
+        auto& views=views_[frameIndex];
+        if(!views) {
+            D3D12_DESCRIPTOR_HEAP_DESC desc{};
+            desc.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            desc.NumDescriptors=2;
+            desc.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+            check(device_->CreateDescriptorHeap(&desc,IID_PPV_ARGS(&views)),"Density views");
+            views->SetName(L"Fenced density inputs and pool");
+        }
+        // The caller retired this upload slot before staging. Only its
+        // descriptor pair can be written here. Other lists keep their views.
+        auto cpu=views->GetCPUDescriptorHandleForHeapStart();
+        auto gpu=views->GetGPUDescriptorHandleForHeapStart();
+        const auto increment=device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format=DXGI_FORMAT_R32_TYPELESS;
+        srv.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;
+        srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Buffer.NumElements=UINT(bytes.size()/4);
+        srv.Buffer.Flags=D3D12_BUFFER_SRV_FLAG_RAW;
+        device_->CreateShaderResourceView(upload.Get(),&srv,cpu);
+        cpu.ptr+=increment;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+        uav.Format=DXGI_FORMAT_R32_TYPELESS;
+        uav.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;
+        uav.Buffer.NumElements=UINT(outputBytes/4);
+        uav.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_RAW;
+        device_->CreateUnorderedAccessView(density,nullptr,&uav,cpu);
+        if(traceDensityDispatches)
+            LOG_INFO("[Density] list={} slot={} pages={} upload={} sweepBytes={} maxNodes={} frozen={} src={:#x} dst={:#x} size={}",
+                     static_cast<void*>(list), frameIndex, batch.size(), bytes.size(), sweepBytes, maxNodes, frozen,
+                     upload->GetGPUVirtualAddress(),density->GetGPUVirtualAddress(),outputBytes);
         list->SetComputeRootSignature(program_->root.Get());
-        list->SetPipelineState(program_->pipeline.Get());
-        list->SetComputeRootShaderResourceView(0, upload->GetGPUVirtualAddress());
-        list->SetComputeRootUnorderedAccessView(1, density->GetGPUVirtualAddress());
+        list->SetPipelineState(frozen ? program_->frozen.Get() : program_->pipeline.Get());
+        ID3D12DescriptorHeap* heaps[]={views.Get()};
+        list->SetDescriptorHeaps(1,heaps);
+        list->SetComputeRootDescriptorTable(0,gpu);
+        gpu.ptr+=increment;
+        list->SetComputeRootDescriptorTable(1,gpu);
         const float grid[] = {config_.worldMin.x, config_.worldMin.y, config_.worldMin.z, config_.getVoxelSizeX(),
                               dab.center.x, dab.center.y, dab.center.z, dab.radius, dab.strength};
         list->SetComputeRoot32BitConstants(2, 9, grid, 0);
-        const unsigned controls[]{unsigned(dab.flatten),stencil,0,0};
-        list->SetComputeRoot32BitConstants(2,4,controls,9);
+        const unsigned controls[]{unsigned(dab.flatten),stencil,0,0,
+                                  UINT(batch.size()),UINT(bytes.size()),UINT(outputBytes/stride)};
+        list->SetComputeRoot32BitConstants(2,7,controls,9);
         static const unsigned width = core::graphicsOption("ISOLITH_DENSITY_BATCH", 0, 0, 64);
         dispatchPages(list, 2, 12, static_cast<unsigned>(batch.size()), (33*33*33 + 127) / 128, width);
         if (smooth) {

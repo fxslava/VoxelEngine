@@ -44,10 +44,17 @@ namespace compute::svo {
         bool valid = false;
     };
 
+    class MeshField;
     class SplineSweep;
     struct SplineSlice;
 
     struct CsgNode {
+        std::shared_ptr<const MeshField> mesh;
+        float meshDistance(DirectX::XMFLOAT3 p) const;
+        bool usableMask() const {
+            return effectiveEnabled && !profileOnly &&
+                   (shape.valid || (kind!=core::VoxelPrimitiveKind::Spline && kind!=core::VoxelPrimitiveKind::Mesh));
+        }
         bool profileOnly = false;
         uint64_t sweepKey = 0, sliceKey = 0;
         std::shared_ptr<const SplineSweep> sweep;
@@ -115,6 +122,10 @@ namespace compute::svo {
         const CsgTreeContext& context() const { return m_context; }
 
         const entt::registry* registry() const { return m_registry; }
+
+        // Detached expressions retain resolved transforms and shared immutable
+        // mesh/sweep payloads without borrowing a scene on the worker thread.
+        void detachRegistry() { m_registry = nullptr; }
 
         size_t nodeCount() const { return m_nodes.size(); }
 
@@ -224,6 +235,7 @@ namespace compute::svo {
             uint64_t sweepKey = 0, sliceKey = 0;
             std::shared_ptr<const SplineSweep> sweep;
             std::shared_ptr<const SplineSlice> slice;
+            std::shared_ptr<const MeshField> mesh;
         };
         std::unordered_map<uint64_t, PreviousState> m_previous;
 

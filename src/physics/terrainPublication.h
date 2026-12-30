@@ -2,7 +2,9 @@
 
 #include "physics/voxelCollisionBridge.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <optional>
 
 namespace physics {
@@ -26,6 +28,35 @@ namespace physics {
         bool stale = false;
         bool guarded = true; // Missing or potentially newly occupied. Clamp entry.
         bool inFlight = false;
+    };
+
+    // Region where a retained collider may differ from the latest expression.
+    // Accumulate all superseding edits until a replacement is installed.
+    // Unbounded source changes must never be relaxed by a later local edit.
+    class TerrainSweepGuard {
+    public:
+        void invalidateAll() { unbounded=true; }
+        void include(Double3 a,Double3 b,double margin) {
+            if(unbounded) return;
+            if(!std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(a.z) ||
+               !std::isfinite(b.x) || !std::isfinite(b.y) || !std::isfinite(b.z) ||
+               !std::isfinite(margin) || !(margin>0) || a.x>b.x || a.y>b.y || a.z>b.z) {
+                invalidateAll();
+                return;
+            }
+            a={a.x-margin,a.y-margin,a.z-margin};
+            b={b.x+margin,b.y+margin,b.z+margin};
+            if(!bounded) { low=a; high=b; bounded=true; return; }
+            low={(std::min)(low.x,a.x),(std::min)(low.y,a.y),(std::min)(low.z,a.z)};
+            high={(std::max)(high.x,b.x),(std::max)(high.y,b.y),(std::max)(high.z,b.z)};
+        }
+        bool unchanged(Double3 a,Double3 b) const {
+            return bounded && !unbounded &&
+                (a.x>high.x || a.y>high.y || a.z>high.z || b.x<low.x || b.y<low.y || b.z<low.z);
+        }
+    private:
+        bool bounded=false,unbounded=false;
+        Double3 low{},high{};
     };
 
     // Single owner. Workers receive ticket copies and immutable input snapshots.
@@ -101,6 +132,14 @@ namespace physics {
         void replaceScene() {
             ++epoch;
             count = 0;
+        }
+
+        // Called only by the step owner. An obsolete queued request can be
+        // reclaimed without waiting for a worker or dispatching obsolete work.
+        bool current(const TerrainTicket& ticket) {
+            auto* page = owner(ticket);
+            return page && !page->superseded && page->state.inFlight &&
+                   page->state.desiredRevision == ticket.revision && match(ticket);
         }
 
         // A cancelled or failed producer must return its ticket exactly once.

@@ -3,6 +3,26 @@
 #include <cstdint>
 
 namespace core {
+    // All screen-space feedback is addressed in *actual* render pixels.
+    // The dispatch may cover an incomplete tile and an incomplete group.
+    // Bound the products below by the maximum D3D12 texture edge.
+    struct FeedbackGrid {
+        uint32_t width, height, side;
+        constexpr bool valid() const {
+            return width && height && width <= 16384u && height <= 16384u &&
+                side && side <= 8 && !(side & (side-1));
+        }
+        constexpr uint32_t columns() const { return (width+side-1)/side; }
+        constexpr uint32_t rows() const { return (height+side-1)/side; }
+        constexpr uint32_t area() const { return columns()*rows(); }
+        constexpr uint32_t groupsX() const { return (columns()+7)/8; }
+        constexpr uint32_t groupsY() const { return (rows()+7)/8; }
+        constexpr uint32_t packedPixels() const { return width | (height<<16); }
+        constexpr uint32_t pageWords(bool trace) const {
+            return area() + (trace ? columns()*height+4u : 0u);
+        }
+    };
+
     inline constexpr uint32_t kPageIdChunkBits = 28u;
     inline constexpr uint32_t kPageIdChunkMask = (1u << kPageIdChunkBits) - 1u;
 

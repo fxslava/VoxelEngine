@@ -14,6 +14,7 @@
 #ifdef VOXEL_DX12_ONLY
 #include "dxcompute/terrainSampler.h"
 #include "editor/input/sectionReplay.h"
+#include "editor/input/resizeReplay.h"
 #include "rhi/dxHelper.h"
 #endif
 
@@ -245,7 +246,7 @@ namespace editor {
         if (runOptions.exerciseSculpt || runOptions.exerciseShortcuts || runOptions.exerciseCamera || runOptions.exerciseSplines) ImGui::GetIO().IniFilename=nullptr;
 
 #ifdef VOXEL_DX12_ONLY
-        if (sectionReplay().enabled()) {
+        if (sectionReplay().enabled() || std::getenv("ISOLITH_GEO_RESIZE_TEST")) {
             // The save and cold-open processes share only a private replay layout.
             static const auto layout=[]() -> std::string {
                 const auto* file=std::getenv("ISOLITH_REPLAY_LAYOUT");
@@ -1877,6 +1878,10 @@ namespace editor {
         bool sawVoxelizeStart = false;
         bool saving = false;
 
+#ifdef VOXEL_DX12_ONLY
+        ResizeReplay resizeReplay;
+        const bool exerciseResize=core::graphicsOption("ISOLITH_GEO_RESIZE_TEST",0,0,1)!=0;
+#endif
         while (mainWindow.processMessages()) {
             const auto clockUs=[] {
                 return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1893,6 +1898,9 @@ namespace editor {
                 context.executeCommands();
             }
 
+#ifdef VOXEL_DX12_ONLY
+            if (exerciseResize) resizeReplay.window(mainWindow.getHandle(),frameCount);
+#endif
             if (mainWindow.getIsMinimized() || mainWindow.getIsResizing()) {
                 core::Profiler::get().endFrame();
                 Sleep(10);
@@ -2028,6 +2036,7 @@ namespace editor {
                 }
 #ifdef VOXEL_DX12_ONLY
                 if (sectionReplay().enabled()) sectionReplay().input(frameCount,renderer,editorUI.viewportControls());
+                if (exerciseResize) resizeReplay.input(renderer,editorUI.viewportControls(),frameCount);
 #endif
                 PROFILE_CPU_LANE(core::ProfileLane::Render, "Renderer::beginFrame");
                 renderer.beginFrame();
@@ -2303,7 +2312,19 @@ namespace editor {
                     LOG_INFO("[CineResize] {} x {}",viewportWidth,viewportHeight);
                 viewportResized = true;
             }
-            if (viewportResized) {
+#ifdef VOXEL_DX12_ONLY
+            if (exerciseResize) {
+                if (resizeReplay.request(renderer,frameCount,viewportWidth,viewportHeight))
+                    viewportResized=true;
+                else if (frameCount==90) {
+                    const auto& viewport=editorUI.viewportControls().state();
+                    viewportWidth=viewport.width;
+                    viewportHeight=viewport.height;
+                    viewportResized=true;
+                }
+            }
+#endif
+            if (viewportResized && viewportWidth && viewportHeight) {
                 // Keep UI layout, normalized picking and the camera tied to the display.
                 viewportWidth = core::sceneDimension(viewportWidth);
                 viewportHeight = core::sceneDimension(viewportHeight);
@@ -2395,9 +2416,11 @@ namespace editor {
                 LOG_INFO("[Editor] First editor frame presented.");
             }
 
-            if (viewportResized) {
-                renderer.resizeSceneTarget(viewportWidth, viewportHeight);
-            }
+            // This frame still holds the old SRV in ImGui draw data. Replace
+            // the target only after submission and keep zero-sized tabs idle.
+            if (viewportResized && viewportWidth && viewportHeight &&
+                !renderer.resizeSceneTarget(viewportWidth, viewportHeight))
+                throw std::runtime_error("Editor viewport resize failed");
 
             {
                 PROFILE_CPU("Input::update");

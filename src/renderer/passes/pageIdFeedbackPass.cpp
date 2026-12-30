@@ -187,6 +187,15 @@ namespace renderer {
 
     void PageIdFeedbackPass::addToGraph(renderGraph& graph, const RenderContext& ctx) {
         vgtrace::Scope prepare("Prepare PageID");
+        const core::FeedbackGrid grid{ctx.renderWidth,ctx.renderHeight,kTileSize};
+        if (!grid.valid()) return;
+        // A -> B -> A can reuse the same ring slot. Invalidate *all*
+        // observations, even when B fits the existing allocation.
+        if (viewportPixels != grid.packedPixels()) {
+            viewportPixels = grid.packedPixels();
+            std::fill(ringPrimed.begin(),ringPrimed.end(),false);
+            std::fill(tilePrimed.begin(),tilePrimed.end(),false);
+        }
         // This projection belongs to the same viewport as the PageIDs.
         // Consume it on the next camera sweep, without a GPU readback.
         const float focal = .5f * ctx.renderHeight * DirectX::XMVectorGetY(ctx.projMatrix.r[1]);
@@ -195,10 +204,8 @@ namespace renderer {
 #else
         voxelManager->geometry()->setFocalPixels(focal);
 #endif
-        const uint32_t tilesX = (ctx.renderWidth  + kTileSize - 1) / kTileSize;
-        const uint32_t tilesY = (ctx.renderHeight + kTileSize - 1) / kTileSize;
-        const uint32_t tiles  = tilesX * tilesY;
-        if (tiles == 0) return;
+        const uint32_t tilesX = grid.columns(), tilesY = grid.rows();
+        const uint32_t tiles = grid.area();
 
         const uint32_t frameCount = ctx.device->getSettings().frameCount;
         if (!ensureReadback(ctx.device, frameCount)) return;
@@ -212,7 +219,7 @@ namespace renderer {
             vgtrace::Scope drain("Read PageID",vgtrace::stream() ? producingFrames[slot] : 0);
             drainReadback(slot);
         }
-        const uint32_t words = tiles + (rasterPso ? tilesX * ctx.renderHeight + 4 : 0u);
+        const uint32_t words = grid.pageWords(rasterPso.Get() != nullptr);
 #ifdef VOXEL_DX12_ONLY
         const bool captureTiles = rasterPso.Get() != nullptr;
 #else
@@ -245,7 +252,7 @@ namespace renderer {
                 builder.writeCompute(data.hashTable);
                 builder.writeCompute(data.unique);
             },
-            [this, ctx, tilesX, tilesY, tiles, words, slot](const FeedbackData& data,
+            [this, ctx, grid, tilesX, tilesY, tiles, words, slot](const FeedbackData& data,
                                                      rgExecutionContext& rgCtx,
                                                      d3d12CommandList& cmdList) {
                 vgtrace::Scope record("Record PageID");
@@ -290,11 +297,11 @@ namespace renderer {
                 constants.vbIdx      = rgCtx.getSrvIndex(data.worldPos);
                 constants.chunkId    = rgCtx.getUavIndex(data.pageIds);
                 constants.materialId = jx | (jy << 16);
-                constants.extraData  = tilesX | (tilesY << 16);
+                constants.extraData  = grid.packedPixels();
                 cmdList.getGraphicsCommandList()->SetComputeRoot32BitConstants(
                     0, sizeof(PushConstants) / 4, &constants, 0);
 
-                cmdList.dispatch((tilesX + 7) / 8, (tilesY + 7) / 8, 1);
+                cmdList.dispatch(grid.groupsX(), grid.groupsY(), 1);
 
                 if (rasterPso) {
                     // Independent, disjoint writes. The existing UAV barrier below
@@ -339,7 +346,8 @@ namespace renderer {
                 cmdList.setPipelineState(dedupPso.Get());
                 cmdList.getGraphicsCommandList()->SetComputeRoot32BitConstants(
                     0, sizeof(PushConstants) / 4, &dedupConstants, 0);
-                cmdList.dispatch((tiles + 63) / 64, 1, 1);
+                const uint32_t groups = (tiles + 63) / 64;
+                cmdList.dispatch(std::min(65535u, groups), (groups + 65534u) / 65535u, 1);
 
                 gpuResource* src = uniqueRes;
                 if (slot >= readbackRing.size()) return;

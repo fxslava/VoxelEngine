@@ -10,6 +10,7 @@
 #endif
 #include "material/terrainMaterialView.h"
 #include "core/graphicsOptions.h"
+#include "core/pageIdFeedback.h"
 #include "compute/svo/wave41Trace.h"
 #include "renderer/passes/iRenderPass.h"
 #include "renderer/terrainDiagnostics.h"
@@ -53,6 +54,7 @@ class MaterialPass {
     std::string heatPrefix;
     std::ofstream bands;
     U pixelWidth=0,pixelHeight=0,pixelWords=0;
+    U viewportPixels=0;
     static constexpr U batchSize=2048; // Legacy latent and CUDA storage.
     static constexpr U dispatchPages=16384;
     const U movingBudget=core::graphicsOption("ISOLITH_GEO_MOVING_BATCH",0,1,65535);
@@ -859,8 +861,20 @@ public:
         }
         if(!wide && s.geology && s.refinement)
             throw std::invalid_argument("Extended geology LODs require wide material feedback");
-        if(traceTerrainOwners() || distanceTrace) {
-            if(frames.empty()) {
+        const core::FeedbackGrid grid{ctx.renderWidth,ctx.renderHeight,gpuDriven?reduction:1u};
+        if(!grid.valid()) throw std::invalid_argument("Invalid material feedback grid");
+        const bool resized=viewportPixels!=grid.packedPixels();
+        viewportPixels=grid.packedPixels();
+        // Render resolution changes only after the direct queue has drained.
+        // Consume trace rows with the *producing* dimensions. Never reuse
+        // previous-view requests in the CPU planner after a resize.
+        if(resized && (!gpuDriven || traceTerrainOwners() || distanceTrace)) {
+            for(auto& prior:frames) finish(*prior);
+            demand.clear();
+        }
+        if(resized && (traceTerrainOwners() || distanceTrace)) {
+            const size_t oldBytes=feedbackBytes+heatBytes;
+            {
                 pixelWidth=ctx.renderWidth;
                 pixelHeight=ctx.renderHeight;
                 pixelWords=traceTerrainOwners()?(traceTerrainDepth()?2u:1u):0u;
@@ -879,14 +893,21 @@ public:
                         p=parsed.ptr+(parsed.ptr!=end);
                     }
                 }
-                const uint64_t bytes=feedbackBytes+(pixelWords?4*(3*capacity+area*pixelWords):0);
+                const uint64_t bytes=(words+5ull+bandWords)*4+(pixelWords?4*(3*capacity+area*pixelWords):0);
                 const uint64_t extra=heatFrames.empty()?0:4*area;
                 if(bytes+extra>UINT32_MAX) throw std::invalid_argument("Material trace too large");
                 feedbackBytes=U(bytes);
                 heatBytes=U(extra);
             }
-            if(pixelWidth!=ctx.renderWidth || pixelHeight!=ctx.renderHeight)
-                throw std::invalid_argument("Material source tracing requires a fixed resolution");
+            const size_t newBytes=feedbackBytes+heatBytes;
+            if(!frames.empty()) {
+                scratch=scratch-oldBytes+newBytes;
+                for(auto& prior:frames) if(prior->feedback.getSize()<newBytes) {
+                    scratch=scratch-prior->feedback.getSize()+newBytes;
+                    prior->feedback.destroy();
+                    allocate("Material f.feedback",prior->feedback,U(newBytes),readback,copyDst);
+                }
+            }
         }
         if(frames.empty()) { initialize(); started=Clock::now(); }
         U slot=ctx.frameIndex%U(frames.size());
@@ -1030,14 +1051,16 @@ public:
         graph.addPass<Data>("Material_Residency",[&](rgBuilder& builder,Data& data){
             data.world=builder.getTexture("GBuffer_WorldPos");builder.readCompute(data.world);
             data.hash=builder.createBuffer("MaterialHash",bufferDesc::structured(words*2,4,true));
-            const auto samples=gpuDriven?((ctx.renderWidth+reduction-1)/reduction)*((ctx.renderHeight+reduction-1)/reduction):0;
-            data.list=builder.createBuffer("MaterialKeys",bufferDesc::structured(feedbackBytes/4+std::max(heatBytes/4,4u*samples),4,true));
+            const uint64_t tail=std::max<uint64_t>(heatBytes/4,gpuDriven?4ull*grid.area():0ull);
+            const uint64_t elements=feedbackBytes/4+tail;
+            if(elements>UINT32_MAX/4) throw std::invalid_argument("Material feedback exceeds address range");
+            data.list=builder.createBuffer("MaterialKeys",bufferDesc::structured(U(elements),4,true));
             if(traceTerrainDepth()) {
                 data.depth=builder.getBuffer("TraceOwnerDepth");
                 builder.writeCompute(data.depth);
             }
             builder.writeCompute(data.hash);builder.writeCompute(data.list);
-        },[this,ctx,slot,batch,reset](const Data& data,rgExecutionContext& rg,d3d12CommandList& list){
+        },[this,ctx,slot,batch,reset,grid,resized](const Data& data,rgExecutionContext& rg,d3d12CommandList& list){
             auto& target=*frames[slot];
             auto cmd=list.getGraphicsCommandList();
             list.setComputeRootSignature(root);
@@ -1049,7 +1072,7 @@ public:
             DirectX::XMStoreFloat4(&light.cine[2],DirectX::XMVectorScale(viewInverse.r[1],1/DirectX::XMVectorGetY(ctx.projMatrix.r[1])));
             if(gpuDriven) {
                 light.cine[4]={float(U(target.row.decision.policy)),target.row.decision.bias,
-                               wave6::settings.decode?float(target.row.editGrant):0.f,0.f};
+                               wave6::settings.decode?float(target.row.editGrant):0.f,resized?1.f:0.f};
                 light.cine[3]={float(target.row.frame),float(atlas.decoded.capacity()),
                                wave6::settings.decode?float(target.row.cameraGrant):0.f,0.f};
                 memcpy(&light.cine[3].w,&wave6::settings.seed,sizeof(U));
@@ -1058,13 +1081,12 @@ public:
             memcpy(cb.cpuAddress,&light,sizeof(light));
             cmd->SetComputeRootConstantBufferView(3,cb.gpuAddress);
             U constants[]={rg.getSrvIndex(data.world),rg.getUavIndex(data.hash),rg.getUavIndex(data.list),
-                           ctx.renderWidth|(ctx.renderHeight<<16)};
+                           grid.packedPixels()};
             cmd->SetComputeRoot32BitConstants(0,4,constants,0);
             rhi::GraphicsDetail feedbackQuery(cmd,"Material feedback");
             cmd->SetPipelineState(clear);vgtrace::dispatch(cmd,capacity/64,1,1);
             D3D12_RESOURCE_BARRIER uav{};uav.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;vgtrace::barriers(cmd,1,&uav);
-            const U width=8*(gpuDriven?reduction:1);
-            const U gx=(ctx.renderWidth+width-1)/width,gy=(ctx.renderHeight+width-1)/width;
+            const U gx=grid.groupsX(),gy=grid.groupsY();
             cmd->SetPipelineState(gather);vgtrace::dispatch(cmd,gx,gy,1);
             feedbackQuery.finish();
 #ifdef VOXEL_DX12_ONLY

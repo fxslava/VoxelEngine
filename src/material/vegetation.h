@@ -23,6 +23,9 @@ struct Model {
     // XYZ in unsigned RGB, independent tint in A.
     std::vector<uint32_t> normalTint;
     std::vector<float> depth;
+    // Top projections only. RGBA8 ground visibility, leaf visibility,
+    // perceptual roughness, normal variance. R is independent of alpha.
+    std::vector<uint32_t> vista;
 };
 // Alpha-weighted linear RGB moments of the full-resolution top projection.
 struct FootprintStats {
@@ -36,6 +39,9 @@ struct Footprint {
     float width=0,depth=0,centerX=0,centerZ=0;
     std::vector<Model> mips; // straight linear RGBA8, normal/tint, relative depth
     FootprintStats stats{};
+    // Linear RGB and probability. Directional response in vistaOptics.hlsli.
+    std::vector<std::array<float,4>> palette;
+    std::array<float,4> response{.68f,.16f,.24f,.18f};
     float frequency=0; // RMS spatial frequency estimate of alpha, cycles per metre
 };
 struct Asset {

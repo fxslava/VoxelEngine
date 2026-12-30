@@ -85,6 +85,7 @@ namespace editor::lighting {
         fresh.aoHalf = c.aoHalf;
         fresh.bloomLevels = c.bloomLevels;
         c = fresh;
+        s.environment.enabled = false;
         c.ao = c.atmosphere = c.bloom = true;
         s.enabled = s.shadows = s.gi = true;
         s.view = s.toneMap = 0;

@@ -1,5 +1,5 @@
 #pragma once
-#include "core/lightingSettings.h"
+#include "core/atmosphere.h"
 #include "material/contract.h"
 #include "renderer/passes/renderContext.h"
 #include "rhi/pipeline/pipelineManager.h"
@@ -75,6 +75,7 @@ public:
         d.lightDir={L[0],L[1],L[2],s.sunIntensity};
         d.lightColor={rgb[0],rgb[1],rgb[2],1};
         d.sky={s.skyColor[0],s.skyColor[1],s.skyColor[2],s.skyIntensity};
+        if (!wave6::settings.isolated()) prepareEnvironment(s,d.environment);
         d.fixture=DirectX::XMFLOAT4(gLightingFixture.data());
         d.lightingView=s.view;
         d.lightingFrame=UINT(ctx.absoluteFrameCount);
@@ -126,7 +127,7 @@ public:
             if(ctx.captureSunDepth) *ctx.captureSunDepth=depth.get();
             captureData.shadowMap=depth->getSrv().index;
             captureData.cascadeCount=s.cascades;
-            auto L=s.sunDirection();
+            auto L=s.moonCastsShadows() ? s.environment.moonDirection() : s.sunDirection();
             auto dir=XMVectorSet(L[0],L[1],L[2],0);
             auto up=std::abs(L[1])>.99f ? XMVectorSet(0,0,1,0) : XMVectorSet(0,1,0,0);
             auto basis=XMMatrixLookToLH(XMVectorZero(),-dir,up);

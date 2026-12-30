@@ -1,9 +1,12 @@
 // The only visibility interface used by surface shading and transport.
 // The atlas has four independent viewports. Clamp taps inside the selected tile.
+float3 shadowDirection() {
+    return environment[0].y>0 ? environment[1].xyz : lightDir.xyz;
+}
 float sunTile(float3 p,float3 n,uint tile,int radius) {
     float pitch=shadowPitch[tile];
-    float slope=1-saturate(dot(n,lightDir.xyz));
-    p+=pitch*(n*normalBias*sqrt(slope)+lightDir.xyz*depthBias);
+    float slope=1-saturate(dot(n,shadowDirection()));
+    p+=pitch*(n*normalBias*sqrt(slope)+shadowDirection()*depthBias);
     float3 q=mul(float4(p,1),lightVP[tile]).xyz;
     float2 uv=q.xy*float2(.5,-.5)+.5;
     int2 origin=int2(tile&1,tile>>1)*shadowSize;
@@ -19,7 +22,7 @@ float sunTile(float3 p,float3 n,uint tile,int radius) {
     // The Y direction flips between the projection and texture coordinates.
     float2 dz=0;
     [branch] if(cine[23].z>0) {
-        float mu=saturate(dot(n,lightDir.xyz));
+        float mu=saturate(dot(n,shadowDirection()));
         float3 projected=mul(float4(n,0),lightVP[tile]).xyz;
         // Bound the near-parallel case. At grazing angles this fades the
         // correction to zero instead of extrapolating across distant casters.

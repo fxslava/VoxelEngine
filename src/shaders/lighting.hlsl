@@ -4,6 +4,7 @@
 #include "sun.hlsli"
 #include "probeSample.hlsli"
 #include "atmosphere.hlsli"
+#include "environment.hlsli"
 
 float meterLuma(float3 c) { return dot(max(0,c),float3(.2126,.7152,.0722)); }
 
@@ -66,12 +67,12 @@ float3 inspectSun(float3 p,float3 n,float3 materialNormal,float sun,uint tile) {
     if(forceTile>=0) tile=uint(forceTile);
     if(mode==10) return .5+.5*n;
     if(mode==11) return .5+.5*materialNormal;
-    if(mode==12) return saturate(dot(n,lightDir.xyz)).xxx;
+    if(mode==12) return saturate(dot(n,shadowDirection())).xxx;
     if(tile>=cascadeCount) return float3(1,0,1);
     float pitch=shadowPitch[tile];
-    float slope=1-saturate(dot(n,lightDir.xyz));
+    float slope=1-saturate(dot(n,shadowDirection()));
     float3 offset=n*normalBias*sqrt(slope)*pitch;
-    float3 shift=offset+lightDir.xyz*depthBias*pitch;
+    float3 shift=offset+shadowDirection()*depthBias*pitch;
     float3 q=mul(float4(p+shift,1),lightVP[tile]).xyz;
     float2 uv=q.xy*float2(.5,-.5)+.5;
     if(forceTile>=0 && (any(uv<0)||any(uv>=1))) return float3(1,0,1);
@@ -145,7 +146,7 @@ float4 PSMain(VSOutput input) : SV_Target {
     if(worldPos.w<.5 && w6View==0) {
         if(lightingView!=0 || diag==1 || diag==3) return 0;
         if(diag==2 || diag==4) return 1;
-        float3 bg=cine[20].y>0 ? cinematicSky(input.uv) :
+        float3 bg=(cine[20].y>0 || environment[0].x>0) ? cinematicSky(input.uv) :
             sky.rgb*sky.w*lerp(.6,2.1,smoothstep(0,.65,input.uv.y));
         return float4(bg,meterLuma(bg));
     }
@@ -314,29 +315,12 @@ float4 PSMain(VSOutput input) : SV_Target {
 
     Lo+=transmission*albedo*saturate(-dot(N,L))*lightColor.rgb*sun*lightDir.w/PI;
     float3 diffuse=albedo*(1-metallic)*ao;
-    float3 skylight=sky.rgb*sky.w*saturate(.5+.5*N.y);
-    float3 indirect=0;
+    Lo+=albedo*(1-metallic)*environmentMoon(worldPos.xyz,N,geom,transmission,sun);
     if(lightingView==3) return float4(Lo,1);
     IndirectSample probes=(IndirectSample)0;
-    if(useProbes) {
-        probes=gatherLight(worldPos.xyz,N,geom);
-        indirect=diffuse*probes.flux.rgb*indirectScale;
-        float coverage=1-smoothstep(40,60,length(cameraPos.xyz-worldPos.xyz)/spacing);
-        // Where interpolation has no support, use a measured open column
-        // for the sky term. A missing column contributes no visibility.
-        float open=skyExposure(worldPos.xyz+geom*volume.w*.55);
-        float skyFactor=max(probes.flux.a,open*saturate(.5+.5*N.y)*.65);
-        skylight=lerp(skylight,sky.rgb*sky.w*skyFactor,coverage);
-    }
-    else if(cine[20].y>0 && volume.w>0) {
-        float open=skyExposure(worldPos.xyz+geom*volume.w*.55);
-        skylight*=lerp(open,skyExposure(cameraPos.xyz),smoothstep(80,125,distance(worldPos.xyz,cameraPos.xyz)/(spacing*.5)));
-    }
-    else if(cine[20].y>0 && cascadeCount>0) {
-        // With probes disabled a missing depth sample does not certify
-        // exterior skylight. Use only a measured, illuminated receiver.
-        skylight*=shaftVisibility(worldPos.xyz+geom*.08,distance(cameraPos.xyz,worldPos.xyz),0);
-    }
+    if(useProbes) probes=gatherLight(worldPos.xyz,N,geom);
+    float3 indirect=diffuse*probes.flux.rgb*indirectScale;
+    float3 skylight=environmentSky(worldPos.xyz,N,geom,probes);
     if(lightingView>=7) return float4(probeDebug(probes),1);
     if(lightingView==6) return float4(indirect,1);
     // Replace the legacy short-range visibility on skylight only. Probe
@@ -345,11 +329,7 @@ float4 PSMain(VSOutput input) : SV_Target {
     float3 color=Lo+indirect+diffuse*skylight*visibility+emissive;
     if(diag==1) return float4(color,1);
     float range=distance(cameraPos.xyz,worldPos.xyz);
-    if(cine[20].y>0) color=cinematicAir(color,worldPos.xyz,input.uv);
-    else {
-        float fog=1-exp(-max(range-100,0)*.00008);
-        color=lerp(color,sky.rgb*sky.w*1.7,fog);
-    }
+    color=environmentAir(color,worldPos.xyz,input.uv);
     if(viewMode==4) return float4(color+editorLight(diffuse,N,V,range),meterLuma(color));
 
     if (viewMode == 0) return float4(albedo, 1.0);

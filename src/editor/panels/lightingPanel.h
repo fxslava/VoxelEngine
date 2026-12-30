@@ -137,6 +137,15 @@ namespace editor::lighting {
         }
         ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * .56f);
         auto& c = s.cine;
+        const int environmentPreset=selectPreset("Environment",{
+            "Clear daylight","Warm sunset","Twilight","Moonlit night","Cave interior"});
+        if (environmentPreset>=0) {
+            s.applyEnvironment(environmentPreset+1);
+            changed=true;
+        }
+        auto& e=s.environment;
+        changed |= ImGui::Checkbox("Day / night environment", &e.enabled);
+        ImGui::SetItemTooltip("Off restores the previous Full lighting model with current scene values.");
         if (ImGui::BeginCombo("Artistic look", "Apply preset...")) {
             for (int i = 0; i < 9; ++i) {
                 if (ImGui::Selectable(looks[i])) {
@@ -159,6 +168,53 @@ namespace editor::lighting {
             changed |= ImGui::Checkbox("Color override", &s.colorOverride);
             if (s.colorOverride)
                 changed |= ImGui::ColorEdit3("Sun RGB", s.sunColor.data(), ImGuiColorEditFlags_Float);
+            const auto sun=s.sunDirection();
+            ImGui::TextDisabled("Direction  %.3f  %.3f  %.3f",sun[0],sun[1],sun[2]);
+            float diameter=c.sunRadius*2;
+            if (ImGui::SliderFloat("Sun diameter",&diameter,.1f,6,"%.2f deg",clamp)) {
+                c.sunRadius=.5f*diameter;
+                changed=true;
+            }
+            changed |= ImGui::SliderFloat("Sun halo",&c.halo,0,5,"%.2f x",clamp);
+            ImGui::BeginDisabled(!e.enabled);
+            changed |= ImGui::SliderFloat("Halo radius",&e.sunHaloRadius,.1f,90,"%.2f deg",logScale);
+            changed |= ImGui::SliderFloat("Halo falloff",&e.sunHaloFalloff,.1f,12,"%.2f",clamp);
+            changed |= ImGui::SliderFloat("Attenuation",&e.attenuation,0,4,"%.2f x",clamp);
+            ImGui::SetItemTooltip("Optical depth along the sunlight path when physical sky is enabled.");
+            ImGui::EndDisabled();
+        }
+        if (ImGui::CollapsingHeader("Moon")) {
+            if (!e.enabled) ImGui::TextWrapped("Enable Day / night environment to see the moon.");
+            ImGui::PushID("Moon");
+            changed |= ImGui::Checkbox("Show moon",&e.moonVisible);
+            changed |= ImGui::Checkbox("Illuminate surfaces",&e.moonLighting);
+            changed |= ImGui::SliderFloat("Azimuth",&e.moonAzimuth,0,360,"%.1f deg",clamp);
+            changed |= ImGui::SliderFloat("Elevation",&e.moonElevation,-90,90,"%.1f deg",clamp);
+            const auto moon=e.moonDirection();
+            ImGui::TextDisabled("Direction  %.3f  %.3f  %.3f",moon[0],moon[1],moon[2]);
+            changed |= ImGui::SliderFloat("Diameter",&e.moonDiameter,.1f,15,"%.2f deg",logScale);
+            changed |= ImGui::ColorEdit3("Moon RGB",e.moonColor.data(),ImGuiColorEditFlags_Float);
+            changed |= ImGui::SliderFloat("Intensity",&e.moonIntensity,0,8,"%.3f",logScale);
+            changed |= ImGui::SliderFloat("Lit fraction",&e.phase,0,1,"%.2f",clamp);
+            changed |= ImGui::SliderFloat("Halo",&e.moonHalo,0,5,"%.2f x",clamp);
+            changed |= ImGui::SliderFloat("Halo radius",&e.moonHaloRadius,.1f,90,"%.2f deg",logScale);
+            changed |= ImGui::SliderFloat("Halo falloff",&e.moonHaloFalloff,.1f,12,"%.2f",clamp);
+            ImGui::PopID();
+        }
+        if (ImGui::CollapsingHeader("Night sky")) {
+            if (!e.enabled) ImGui::TextWrapped("Enable Day / night environment to see the night sky.");
+            ImGui::TextWrapped("Lower the sun from +2 to -8 degrees to transition into night.");
+            changed |= ImGui::ColorEdit3("Zenith",e.zenith.data(),ImGuiColorEditFlags_Float);
+            changed |= ImGui::ColorEdit3("Horizon",e.horizon.data(),ImGuiColorEditFlags_Float);
+            changed |= ImGui::SliderFloat("Brightness",&e.nightBrightness,0,4,"%.3f",logScale);
+            changed |= ImGui::SliderFloat("Stars",&e.stars,0,8,"%.2f x",clamp);
+        }
+        if (ImGui::CollapsingHeader("Sky bounce")) {
+            if (!e.enabled || !s.gi)
+                ImGui::TextWrapped("Enable Day / night environment and Global illumination to use sky bounce.");
+            changed |= ImGui::Combo("Sky transport",&e.bounce,"Off\0One column\0Filtered columns\0");
+            changed |= ImGui::SliderFloat("Sky bounce gain",&e.bounceStrength,0,4,"%.2f x",clamp);
+            ImGui::TextWrapped("Adds one diffuse reflection to probe hits exposed to the sky. Global illumination controls the update budget and probe spacing.");
         }
         if (ImGui::CollapsingHeader("Shadows")) {
             changed |= ImGui::Checkbox("Enable shadows", &s.shadows);
@@ -217,8 +273,6 @@ namespace editor::lighting {
             changed |= ImGui::SliderFloat("Mie", &c.mie, 0, 8, "%.2f x", clamp);
             changed |= ImGui::SliderFloat("Absorption", &c.absorption, 0, 5, "%.2f x", clamp);
             changed |= ImGui::SliderFloat("Haze", &c.haze, 0, 8, "%.2f x", clamp);
-            changed |= ImGui::SliderFloat("Sun radius", &c.sunRadius, .05f, 3, "%.2f deg", clamp);
-            changed |= ImGui::SliderFloat("Halo", &c.halo, 0, 5, "%.2f x", clamp);
             ImGui::EndDisabled();
         }
         if (ImGui::CollapsingHeader("Height Fog")) {

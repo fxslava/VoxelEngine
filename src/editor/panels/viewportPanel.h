@@ -114,14 +114,21 @@ namespace editor {
                 workspace.brushes(false,true);
             } else brushes->disable(false);
         }
+        void selectPaintTool(PaintTool tool) {
+            if(!brushes || !brushes->canSwitch() || !prepareBrush()) return;
+            workspace.brushes(true,!isFieldMode() || workspace.paintTool!=tool);
+            workspace.selectPaintTarget=true;
+            workspace.paintTool=tool;
+            workspace.paintNotice.clear();
+            brushes->select(tool==PaintTool::Colorize ? BrushController::Family::Color : BrushController::Family::Scalar);
+        }
         void setFieldMode(bool enabled) {
-            if(!brushes || !brushes->canSwitch()) return;
-            if(enabled) {
-                if(!prepareBrush()) return;
-                workspace.brushes(true,!isFieldMode());
-                workspace.selectPaintTarget=!paintEnabled();
-                brushes->select(BrushController::Family::Scalar);
-            } else brushes->disable(true);
+            if(enabled) selectPaintTool(workspace.paintTool);
+            else if(brushes && brushes->canSwitch()) {
+                workspace.selectPaintTarget=false;
+                workspace.createPaintLayer=false;
+                brushes->disable(true);
+            }
         }
         bool chunkDiagnostics=false;
         bool placerOpen=false, revealPlacer=false;

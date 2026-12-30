@@ -1,4 +1,5 @@
 #include "editor/proceduralPanel.h"
+#include "editor/paintTools.h"
 #include "material/contract.h"
 #include "material/terrainColor.h"
 #include "core/geologyFields.h"
@@ -195,9 +196,15 @@ void ProceduralPanel::assign(Id field,bool distribution) {
 }
 
 void ProceduralPanel::paint(const Assignment& row,TerrainPanel* terrain,ViewportPanel& viewport) {
-    if(!terrain || !terrain->activateFieldMask(viewport,row.field,row.channel))
-        notice="Select a visible, unlocked mask and a valid channel.";
-    else notice.clear();
+    const auto tool=row.asset ? PaintTool::Terrain : PaintTool::Colorize;
+    if(!terrain || terrain->busy() || !editablePaintLayer(tool,row,core::fields::library())) {
+        notice="Select an enabled layer with positive weight and a visible, unlocked field.";
+        return;
+    }
+    viewport.workspace.chooseLayer(row.id,row.field,row.channel,row.locked);
+    viewport.selectPaintTool(tool);
+    core::fields::overlay().selected=row.field;
+    notice.clear();
 }
 
 void ProceduralPanel::apply(EditorScene& scene) {
@@ -670,7 +677,11 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
     ImGui::SameLine();
     ImGui::Checkbox("Invert",&row.invert);
     ImGui::SameLine();
-    if(ImGui::Button("Paint mask") && terrain) terrain->activateFieldMask(viewport,maskId,row.channel);
+    if(ImGui::Button("Paint mask") && terrain) {
+        viewport.workspace.chooseLayer(row.id,maskId,row.channel,row.locked);
+        terrain->activateFieldMask(viewport,maskId,row.channel);
+    }
+    if(!color && !distribution && ImGui::Button("Paint layer")) paint(row,terrain,viewport);
     ImGui::EndDisabled();
     if((maskId || (!distribution && !color)) && (!count || int(row.channel)>=count)) ImGui::TextDisabled("Select a mask and a valid channel.");
     slider(color?"Opacity":distribution?"Density":"Weight",row.weight,0,color?1.f:16.f);

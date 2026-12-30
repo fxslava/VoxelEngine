@@ -384,8 +384,8 @@ namespace editor {
             if(choice.sculpt && choice.sculpt==brushes->targets.get(brushes->palette.voxel).id)
                 brushes->disable(false);
 #ifdef VOXEL_DX12_ONLY
-            if(choice.field && choice.field==brushes->paint.target) {
-                brushes->disable(true);
+            if(brushes->painting() || (choice.field && choice.field==brushes->paint.target)) {
+                setFieldMode(false);
                 brushes->paint.target=0;
             }
 #endif
@@ -968,6 +968,8 @@ namespace editor {
         constexpr const char* fieldModes[]={"Selected Voxel Field","Composite Voxel Fields"};
         if(overlayActive) label=fieldModes[mode==Visualization::Selected ? 0 : 1];
 #endif
+        // The active paint tool owns the visualization until painting ends.
+        ImGui::BeginDisabled(isFieldMode());
         ImGui::SetNextItemWidth(overlayActive ? 185.f : 110.f);
         if (ImGui::BeginCombo("##viewMode", label, ImGuiComboFlags_HeightLarge)) {
             ImGui::Checkbox("Chunk representations",&chunkDiagnostics);
@@ -979,7 +981,6 @@ namespace editor {
                 if (ImGui::Selectable(renderer::kViewportRenderModeNames[i], selected)) {
                     viewMode = static_cast<renderer::ViewportRenderMode>(i);
 #ifdef VOXEL_DX12_ONLY
-                    workspace.overrideView();
                     fields.visualize(Visualization::Lit);
 #endif
                 }
@@ -991,7 +992,6 @@ namespace editor {
                         auto choice=j ? Visualization::Composite : Visualization::Selected;
                         if(ImGui::Selectable(fieldModes[j],mode==choice)) {
                             viewMode=renderer::ViewportRenderMode::Lit;
-                            workspace.overrideView();
                             fields.visualize(choice);
                         }
                         if(j) ImGui::SetItemTooltip("Advanced diagnostic. Superimposes all visible fields, including unrelated masks.");
@@ -1007,6 +1007,9 @@ namespace editor {
 #ifdef VOXEL_DX12_ONLY
         fieldReplay().capture(FieldReplay::View);
 #endif
-        ImGui::SetItemTooltip("Choose Lit to clear overlays without changing the brush, selection or cut.");
+        ImGui::EndDisabled();
+        if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("%s",isFieldMode() ? "Leave painting to change viewport diagnostics." :
+                "Lit clears field diagnostics without changing the selection or cut.");
     }
 }

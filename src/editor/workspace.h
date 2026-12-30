@@ -1,8 +1,18 @@
 #pragma once
 #include <imgui_internal.h>
 #include <cstdint>
+#include <string>
 
 namespace editor {
+enum class PaintTool { Mask, Terrain, Colorize };
+inline const char* paintToolName(PaintTool tool) {
+    switch(tool) {
+        case PaintTool::Mask: return "Voxel Mask Brush";
+        case PaintTool::Terrain: return "Terrain Layer Brush";
+        case PaintTool::Colorize: return "Colorize Brush";
+    }
+    return "";
+}
 enum class DetailsKind { Object, Sculpt, Field, Material, TerrainLayer };
 
 // This state is session-only. Layer/field are alternative views of a single
@@ -37,8 +47,9 @@ struct PrimarySelection {
 struct Workspace {
     PrimarySelection selection;
     bool scrollField=false,scrollLayer=false;
-    bool explicitView=false,automaticFieldView=false;
-    void overrideView() { explicitView=true; automaticFieldView=false; }
+    PaintTool paintTool=PaintTool::Mask;
+    bool createPaintLayer=false;
+    std::string paintNotice;
     // A docked tab becoming visible changes the inspected view. In split
     // layouts use focus so two visible outliners never fight over Details.
     bool inspectTab(DetailsKind kind) {

@@ -38,6 +38,12 @@ namespace core {
         std::atomic<uint32_t> vbIndex{0};
         std::atomic<uint32_t> ibIndex{0};
         uint32_t indexCount = 0;
+#ifdef VOXEL_DX12_ONLY
+        // Immutable after publishing Ready. Positions use the same local
+        // coordinate frame as the mesh bounds and index buffer.
+        std::vector<DirectX::XMFLOAT3> previewVertices;
+        std::vector<uint32_t> previewIndices;
+#endif
 
         D3D12_VERTEX_BUFFER_VIEW vbView{};
         D3D12_INDEX_BUFFER_VIEW ibView{};
@@ -130,6 +136,9 @@ namespace core {
             return fallbackTextureIndex;
         }
 
+        // Merge local and mapped inputs by logical path. Never expose the
+        // object store path as the persistent URI or a writable destination.
+        static std::vector<std::string> catalogueFiles(const std::string& root);
         void update();
         void garbageCollect();
 

@@ -1,8 +1,10 @@
 #pragma once
 #include "material/proceduralAssets.h"
 #include <imgui.h>
+#include <map>
 
 namespace editor {
+class AssetBrowser;
 class EditorScene;
 class TerrainPanel;
 class ViewportPanel;
@@ -19,7 +21,13 @@ class ProceduralPanel {
     Snapshot draft;
     std::vector<Snapshot> past, future;
     uint64_t document=0, revision=0;
-    bool live=true, reveal=false, focused=false, idle=true;
+    // Published assets and terrain edits share transaction history. Working
+    // asset copies stay separate, even when a layer is edited mid-draft.
+    std::map<Id,Asset> edits;
+    AssetBrowser* catalogue=nullptr;
+    bool reveal=false, revealLayers=false, focused=false, idle=true;
+    uint64_t stressStart=0,stressRevision=0;
+    bool stressOk=true;
     unsigned expanded=5;
     int tab=0;
     std::string notice;
@@ -32,7 +40,13 @@ class ProceduralPanel {
     void insert(Asset,ViewportPanel&);
     void create(ViewportPanel&);
     void duplicate(Asset,ViewportPanel&);
-    void assign(Id);
+    void assign(Id,bool distribution=false);
+    void openRequest(const std::string&,ViewportPanel&);
+    Id resolve(const std::string&);
+    bool dropMaterial(Id&);
+    bool dropDistribution(std::string&);
+    void apply(EditorScene&);
+    void stress(EditorScene&,ViewportPanel&);
     void removeRow(size_t);
     void paint(const Assignment&,TerrainPanel*,ViewportPanel&);
     Asset& selected();
@@ -41,17 +55,18 @@ class ProceduralPanel {
     void replay(EditorScene&,TerrainPanel*,ViewportPanel&);
     bool section(unsigned,const char*);
     void browser(ViewportPanel&);
-    void assignments(TerrainPanel*,ViewportPanel&);
+    void assignments(ViewportPanel&);
+    void layerDetails(TerrainPanel*,ViewportPanel&);
     void parameters();
     void colors();
     void details();
     bool chooseAsset(const char*,Id&);
 public:
-    bool open=false;
+    bool open=false,showLayers=true;
     void read(const char*);
     void write(ImGuiTextBuffer*) const;
     void menu();
-    void draw(EditorScene&,TerrainPanel*,ViewportPanel&,bool editable);
+    void draw(EditorScene&,TerrainPanel*,ViewportPanel&,AssetBrowser&,bool editable);
     bool ownsHistory() const { return focused; }
     bool canHistory(bool redo) const;
     void history(bool redo,EditorScene&);

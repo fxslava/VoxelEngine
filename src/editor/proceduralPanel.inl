@@ -4,10 +4,12 @@
 #include "material/proceduralAssetIO.h"
 #include "editor/materialPreview.h"
 #include <sstream>
+#include "core/assetInput.h"
 
 namespace editor {
 namespace mat = isolith::materials;
 namespace {
+constexpr char layerTitle[]="Terrain Layers";
 constexpr char materialTitle[]="Procedural Materials";
 constexpr char materialFilter[]="Procedural material (*.isomat)\0*.isomat\0JSON (*.json)\0*.json\0";
 constexpr const char* channelNames[]={"R","G","B","A"};
@@ -48,6 +50,10 @@ void slider(const char* label,float& value,float minimum=0,float maximum=2) {
 }
 
 void ProceduralPanel::read(const char* line) {
+    if(!std::strncmp(line,"TerrainLayers=",14)) {
+        showLayers=line[14]!='0';
+        return;
+    }
     if(!std::strncmp(line,"MaterialView=",13)) {
         auto& sample=materialPreview::request;
         materialPreview::Camera c;
@@ -57,6 +63,12 @@ void ProceduralPanel::read(const char* line) {
            std::abs(c.yaw)<=3.142f && std::abs(c.pitch)<=1.571f &&
            std::abs(c.azimuth)<=3.142f && std::abs(c.elevation)<=1.571f &&
            radius>=1 && radius<=64) {
+            unsigned shape;
+            float zoom;
+            if(input>>shape>>zoom && shape<=2 && zoom>=.05f && zoom<=20) {
+                c.shape=shape;
+                c.zoom=zoom;
+            }
             sample.camera=c;
             sample.radius=radius;
         }
@@ -70,23 +82,28 @@ void ProceduralPanel::read(const char* line) {
     unsigned groups;
     if(input>>show>>preview>>asset>>layer>>page>>groups && page>=0 && page<3) {
         open=show;
-        live=preview;
         draft.asset=asset;
         draft.layer=layer;
-        tab=page;
+        tab=page==2 ? 2 : 0;
         expanded=groups;
     }
 }
 
 void ProceduralPanel::write(ImGuiTextBuffer* buffer) const {
-    buffer->appendf("\nProcedural=%d %d %llu %llu %d %u",int(open),int(live),
+    buffer->appendf("\nProcedural=%d %d %llu %llu %d %u",int(open),0,
         static_cast<unsigned long long>(draft.asset),static_cast<unsigned long long>(draft.layer),tab,expanded);
     const auto& sample=materialPreview::request;
     const auto& c=sample.camera;
-    buffer->appendf("\nMaterialView=%.6f %.6f %.6f %.6f %.6f",c.yaw,c.pitch,c.azimuth,c.elevation,sample.radius);
+    buffer->appendf("\nTerrainLayers=%d",int(showLayers));
+    buffer->appendf("\nMaterialView=%.6f %.6f %.6f %.6f %.6f %u %.6f",
+        c.yaw,c.pitch,c.azimuth,c.elevation,sample.radius,c.shape,c.zoom);
 }
 
 void ProceduralPanel::menu() {
+    if(ImGui::MenuItem(layerTitle,nullptr,&showLayers)) {
+        revealLayers=showLayers;
+        ImGui::MarkIniSettingsDirty();
+    }
     if(ImGui::MenuItem(materialTitle,nullptr,&open)) {
         reveal=open;
         ImGui::MarkIniSettingsDirty();
@@ -95,6 +112,7 @@ void ProceduralPanel::menu() {
 
 void ProceduralPanel::sync() {
     if(document==mat::document() && revision==mat::revision()) return;
+    edits.clear();
     past.clear();
     future.clear();
     if(document!=mat::document() && core::graphicsOption("ISOLITH_MATERIAL_RELOAD",0,0,1)) {
@@ -111,13 +129,17 @@ void ProceduralPanel::sync() {
 }
 
 ProceduralPanel::Asset& ProceduralPanel::selected() {
-    for(auto& asset:draft.stack.assets) if(asset.id==draft.asset) return asset;
-    draft.asset=draft.stack.assets.front().id;
-    return draft.stack.assets.front();
+    const auto* asset=mat::find(draft.stack,draft.asset);
+    if(!asset) {
+        draft.asset=draft.stack.fallback;
+        asset=mat::find(draft.stack,draft.asset);
+    }
+    return edits.try_emplace(draft.asset,*asset).first->second;
 }
 
 ProceduralPanel::Assignment* ProceduralPanel::activeRow() {
     for(auto& row:draft.stack.layers) if(row.id==draft.layer) return &row;
+    for(auto& row:draft.stack.distributions) if(row.id==draft.layer) return &row;
     return nullptr;
 }
 
@@ -129,6 +151,10 @@ void ProceduralPanel::select(Id id,ViewportPanel& viewport) {
 }
 
 void ProceduralPanel::insert(Asset asset,ViewportPanel& viewport) {
+    if(!mat::valid(asset) || draft.stack.assets.size()>=4096) {
+        notice="Correct the material or check the library size.";
+        return;
+    }
     if(mat::find(draft.stack,asset.id)) asset.id=mat::newId();
     draft.stack.assets.push_back(std::move(asset));
     select(draft.stack.assets.back().id,viewport);
@@ -154,10 +180,13 @@ void ProceduralPanel::removeRow(size_t index) {
     ImGui::MarkIniSettingsDirty();
 }
 
-void ProceduralPanel::assign(Id field) {
-    const auto& asset=selected();
+void ProceduralPanel::assign(Id field,bool distribution) {
+    if(distribution ? draft.stack.distributions.size()>=1024 : draft.stack.layers.size()>=mat::maxLayers) return;
+    const auto& asset=*mat::find(draft.stack,draft.asset);
     draft.layer=mat::newId();
-    draft.stack.layers.insert(draft.stack.layers.begin(),Assignment{draft.layer,asset.name,asset.id,field});
+    if(distribution)
+        draft.stack.distributions.insert(draft.stack.distributions.begin(),Assignment{draft.layer,"Vegetation",0,field});
+    else draft.stack.layers.insert(draft.stack.layers.begin(),Assignment{draft.layer,asset.name,asset.id,field});
     ImGui::MarkIniSettingsDirty();
 }
 
@@ -165,6 +194,16 @@ void ProceduralPanel::paint(const Assignment& row,TerrainPanel* terrain,Viewport
     if(!terrain || !terrain->activateFieldMask(viewport,row.field,row.channel))
         notice="Select a visible, unlocked mask and a valid channel.";
     else notice.clear();
+}
+
+void ProceduralPanel::apply(EditorScene& scene) {
+    if(!mat::valid(selected())) {
+        notice="Each component needs a positive occurrence weight.";
+        return;
+    }
+    for(auto& asset:draft.stack.assets) if(asset.id==draft.asset) asset=selected();
+    notice.clear();
+    commit(scene);
 }
 
 void ProceduralPanel::commit(EditorScene& scene) {
@@ -189,6 +228,13 @@ void ProceduralPanel::history(bool redo,EditorScene& scene) {
     if(!canHistory(redo) || scene.fileBusy()) return;
     auto& from=redo ? future : past;
     auto& to=redo ? past : future;
+    // Keep uncommitted edits on other assets through layer history.
+    for(auto it=edits.begin(); it!=edits.end();) {
+        auto* next=mat::find(from.back().stack,it->first);
+        auto* previous=mat::find(draft.stack,it->first);
+        if(!next || !previous || *previous!=*next) it=edits.erase(it);
+        else ++it;
+    }
     to.push_back(std::move(draft));
     draft=std::move(from.back());
     from.pop_back();
@@ -220,6 +266,60 @@ bool ProceduralPanel::chooseAsset(const char* label,Id& asset) {
     return changed;
 }
 
+ProceduralPanel::Id ProceduralPanel::resolve(const std::string& uri) {
+    auto* entry=catalogue->find(uri);
+    if(!entry || entry->kind!=AssetKind::Geology) return 0;
+    if(entry->geologyId) return mat::find(draft.stack,entry->geologyId) ? entry->geologyId : 0;
+    try {
+        auto asset=mat::loadAsset(core::assetInput(entry->relativePath));
+        if(const auto* existing=mat::find(draft.stack,asset.id)) {
+            if(*existing==asset) return existing->id;
+            asset.id=mat::newId();
+        }
+        if(draft.stack.assets.size()>=4096) throw std::runtime_error("Material library is full.");
+        draft.stack.assets.push_back(std::move(asset));
+        return draft.stack.assets.back().id;
+    } catch(const std::exception& e) { notice=e.what(); }
+    return 0;
+}
+
+void ProceduralPanel::openRequest(const std::string& uri,ViewportPanel& viewport) {
+    if(uri.empty()) return;
+    open=reveal=true;
+    if(uri=="new") create(viewport);
+    else if(auto id=resolve(uri)) select(id,viewport);
+    ImGui::MarkIniSettingsDirty();
+}
+
+bool ProceduralPanel::dropMaterial(Id& target) {
+    bool changed=false;
+    if(ImGui::BeginDragDropTarget()) {
+        if(auto* payload=ImGui::AcceptDragDropPayload("ISOLITH_GEO_URI")) {
+            if(auto id=resolve(static_cast<const char*>(payload->Data))) {
+                target=id;
+                changed=true;
+            }
+        }
+        ImGui::EndDragDropTarget();
+    }
+    return changed;
+}
+
+bool ProceduralPanel::dropDistribution(std::string& target) {
+    bool changed=false;
+    if(ImGui::BeginDragDropTarget()) {
+        if(auto* payload=ImGui::AcceptDragDropPayload(kAssetDragDropId)) {
+            auto* entry=catalogue->find(static_cast<const char*>(payload->Data));
+            if(entry && (entry->kind==AssetKind::Technical || entry->kind==AssetKind::Mesh)) {
+                target=entry->uri;
+                changed=true;
+            }
+        }
+        ImGui::EndDragDropTarget();
+    }
+    return changed;
+}
+
 void ProceduralPanel::browser(ViewportPanel& viewport) {
     ImGui::SetNextItemWidth(-1);
     if(chooseAsset("##Assets",draft.asset)) select(draft.asset,viewport);
@@ -229,21 +329,24 @@ void ProceduralPanel::browser(ViewportPanel& viewport) {
     auto* owner=ImGui::GetMainViewport()->PlatformHandleRaw;
     try {
         ImGui::SameLine();
-        if(ImGui::Button("Save...")) {
-            auto path=saveFileDialog(owner,"Save material",materialFilter,"isomat","Material.isomat");
-            if(!path.empty()) {
-                mat::saveAsset(path,selected());
-                notice="Material saved.";
-            }
-        }
-        ImGui::SameLine();
         if(ImGui::Button("Load...")) {
             auto path=openFileDialog(owner,"Open material",materialFilter);
             if(!path.empty()) {
                 auto asset=mat::loadAsset(path);
-                const bool copy=mat::find(draft.stack,asset.id)!=nullptr;
+                catalogue->remember(path);
                 insert(std::move(asset),viewport);
-                if(copy) notice="Asset ID already in use. Imported a copy.";
+            }
+        }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!mat::valid(selected()));
+        const bool save=ImGui::Button("Save Asset");
+        ImGui::EndDisabled();
+        if(save) {
+            auto path=saveFileDialog(owner,"Save material",materialFilter,"isomat","Material.isomat");
+            if(!path.empty()) {
+                mat::saveAsset(path,selected());
+                catalogue->remember(path);
+                notice="Saved to file. Apply to update the scene.";
             }
         }
     } catch(const std::exception& e) { notice=e.what(); }
@@ -272,8 +375,7 @@ void ProceduralPanel::parameters() {
         base.name=asset.name;
         asset=std::move(base);
     }
-    ImGui::SameLine();
-    ImGui::TextDisabled("Octaves %d (global)",wave6::settings.octaves);
+
     constexpr const char* titles[]={"Voronoi and rock","Fractures and deposits","Gravel and sand",
                                      "Fractal noise","Height and occlusion"};
     constexpr const char* labels[]={"Clusters","Jitter","Rock scale","Angularity","Fractures","Stratification",
@@ -283,6 +385,11 @@ void ProceduralPanel::parameters() {
     static_assert(std::size(labels)==std::size(mat::properties));
     for(unsigned group=0;group<std::size(titles);group++) {
         if(section(group+1,titles[group])) {
+            if(group==3) {
+                int octaves=int(asset.octaves);
+                if(ImGui::SliderInt("Octaves",&octaves,1,20,"%d",ImGuiSliderFlags_AlwaysClamp))
+                    asset.octaves=unsigned(octaves);
+            }
             for(unsigned k=offsets[group];k<offsets[group+1];k++) {
                 const auto p=mat::properties[k];
                 slider(labels[k],asset.params.*p.member,p.minimum);
@@ -293,55 +400,126 @@ void ProceduralPanel::parameters() {
 
 void ProceduralPanel::colors() {
     auto& a=selected();
-    ImGui::TextWrapped("Shared terrain palette. The weight adjusts the first mineral's occurrence relative to the others.");
+    constexpr const char* names[]={"Rock","Coarse gravel","Fine gravel","Sand and grains"};
+    ImGui::TextDisabled("Color   /   Relative occurrence   /   Chance");
     for(unsigned i=0;i<4;i++) {
         ImGui::PushID(int(i));
-        constexpr const char* names[]={"Rock","Coarse gravel","Fine gravel","Sand and grains"};
-        ImGui::SeparatorText(names[i]);
-        ImGui::SetNextItemWidth(-128);
-        presetList("Palette",a.palette[i]);
-        ImGui::SameLine();
-        if(ImGui::SmallButton("Reset")) a.palette[i]=a.preset;
-        slider("Occurrence",a.probability[i]);
+        auto& palette=a.palette[i];
+        if(ImGui::CollapsingHeader(names[i],i==0 ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
+            float total=0;
+            for(auto& m:palette) total+=m.probability;
+            size_t remove=palette.size();
+            for(size_t j=0;j<palette.size();j++) {
+                ImGui::PushID(int(j));
+                auto& m=palette[j];
+                auto rgb=m.rgb;
+                // The picker works in sRGB. Store the shader's linear values.
+                for(auto& c:rgb) c=c<=.0031308f ? 12.92f*c : 1.055f*std::pow(c,1.f/2.4f)-.055f;
+                if(ImGui::ColorEdit3("##rgb",rgb.data(),ImGuiColorEditFlags_NoInputs|ImGuiColorEditFlags_NoLabel)) {
+                    for(auto& c:rgb) c=c<=.04045f ? c/12.92f : std::pow((c+.055f)/1.055f,2.4f);
+                    for(auto& c:rgb) c=std::clamp(c,0.f,1.f);
+                    m.rgb=rgb;
+                }
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(-112);
+                ImGui::SliderFloat("##weight",&m.probability,0,1,"%.4f",ImGuiSliderFlags_AlwaysClamp);
+                ImGui::SameLine();
+                ImGui::Text("%5.1f%%",total>0?100*m.probability/total:0);
+                ImGui::SameLine();
+                ImGui::BeginDisabled(palette.size()==1);
+                if(ImGui::SmallButton("-")) remove=j;
+                ImGui::EndDisabled();
+                ImGui::PopID();
+            }
+            if(remove<palette.size()) palette.erase(palette.begin()+remove);
+            ImGui::BeginDisabled(palette.size()>=mat::maxMinerals);
+            if(ImGui::Button("+ Mineral")) palette.push_back({{.5f,.5f,.5f},.1f});
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if(ImGui::Button("Reset palette")) palette=mat::preset(a.preset).palette[i];
+        }
         ImGui::PopID();
     }
 }
 
-void ProceduralPanel::assignments(TerrainPanel* terrain,ViewportPanel& viewport) {
-    auto& rows=draft.stack.layers;
-    chooseAsset("Default",draft.stack.fallback);
-    ImGui::SetItemTooltip("Fills the area without effective mask coverage.");
-    if(ImGui::Button("Assign selected material")) {
-        const auto mask=core::fields::overlay().selected;
-        assign(core::fields::library().get(mask).id);
-    }
-    ImGui::SameLine();
-    ImGui::TextDisabled("%zu layers",rows.size());
-    if(rows.empty()) {
-        ImGui::TextWrapped("The default material covers the terrain.");
-        return;
-    }
-    if(!activeRow()) draft.layer=rows.front().id;
-    if(ImGui::BeginChild("Layers",ImVec2(0,ImGui::GetTextLineHeightWithSpacing()*4.6f),ImGuiChildFlags_Borders)) {
+void ProceduralPanel::assignments(ViewportPanel& viewport) {
+    auto& stack=draft.stack;
+    ImGui::SetNextItemWidth(-78);
+    chooseAsset("Default",stack.fallback);
+    dropMaterial(stack.fallback);
+    ImGui::SetItemTooltip("Fills uncovered terrain. Drop a geological asset here to replace it.");
+    auto inspect=[&] {
+        viewport.workspace.inspect(DetailsKind::TerrainLayer);
+        ImGui::MarkIniSettingsDirty();
+    };
+    for(bool distribution:{false,true}) {
+        auto& rows=distribution ? stack.distributions : stack.layers;
+        ImGui::PushID(int(distribution));
+        const auto limit=distribution?1024u:mat::maxLayers;
+        ImGui::BeginDisabled(rows.size()>=limit);
+        if(ImGui::Button(distribution?"+ Distribution layer":"+ Geological layer")) {
+            assign(core::fields::library().get(core::fields::overlay().selected).id,distribution);
+            inspect();
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if(distribution) ImGui::TextDisabled("%zu",rows.size());
+        else ImGui::TextDisabled("%zu / %u",rows.size(),limit);
+        if(rows.size()>limit) ImGui::TextWrapped("Only the first eight enabled assignments are rendered.");
         for(auto& row:rows) {
             ImGui::PushID(core::uuidToString(row.id).c_str());
             ImGui::Checkbox("##enabled",&row.enabled);
             ImGui::SameLine();
             ImGui::AlignTextToFramePadding();
-            if(ImGui::Selectable(row.name.c_str(),row.id==draft.layer)) {
+            const bool clicked=ImGui::Selectable(row.name.c_str(),row.id==draft.layer);
+            const bool assigned=distribution ? dropDistribution(row.uri) : dropMaterial(row.asset);
+            if(clicked || assigned) {
                 draft.layer=row.id;
-                select(row.asset,viewport);
+                inspect();
             }
-            ImGui::SetItemTooltip("%s  /  %s  [%s]",mat::find(draft.stack,row.asset)->name.c_str(),
-                core::fields::library().get(row.field).name.c_str(),channelNames[row.channel]);
+            const auto field=core::fields::library().get(row.field);
+            ImGui::SetItemTooltip("%s  /  %s  [%s]",distribution ? row.uri.c_str() :
+                mat::find(stack,row.asset)->name.c_str(),field.id?field.name.c_str():"Unbound",channelNames[row.channel]);
             ImGui::PopID();
         }
+        ImGui::PopID();
     }
-    ImGui::EndChild();
-    auto& row=*activeRow();
+}
+
+void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport) {
+    auto* active=activeRow();
+    if(!active) {
+        ImGui::TextDisabled("Select a terrain layer.");
+        return;
+    }
+    auto& row=*active;
+    const bool distribution=!row.asset;
+    auto& rows=distribution?draft.stack.distributions:draft.stack.layers;
+    ImGui::SeparatorText(distribution?"Distribution layer":"Geological layer");
     ImGui::PushID(core::uuidToString(row.id).c_str());
     editName("Layer",row.name);
-    if(chooseAsset("Material",row.asset)) select(row.asset,viewport);
+    if(distribution) {
+        const auto* asset=catalogue->find(row.uri);
+        const char* label=asset?asset->displayName.c_str():(row.uri.empty()?"None":row.uri.c_str());
+        if(ImGui::BeginCombo("Asset",label)) {
+            if(ImGui::Selectable("None",row.uri.empty())) row.uri.clear();
+            for(auto& entry:catalogue->entries()) {
+                if(entry.kind!=AssetKind::Technical && entry.kind!=AssetKind::Mesh) continue;
+                ImGui::PushID(entry.uri.c_str());
+                if(ImGui::Selectable(entry.displayName.c_str(),row.uri==entry.uri)) row.uri=entry.uri;
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+        }
+        dropDistribution(row.uri);
+    } else {
+        chooseAsset("Material",row.asset);
+        dropMaterial(row.asset);
+        if(ImGui::SmallButton("Edit material")) {
+            select(row.asset,viewport);
+            open=reveal=true;
+        }
+    }
     auto mask=core::fields::library().get(row.field);
     if(ImGui::BeginCombo("Mask",mask.id?mask.name.c_str():(row.field?"Missing field":"None"))) {
         if(ImGui::Selectable("None",!row.field)) { row.field=0; row.channel=0; }
@@ -377,43 +555,73 @@ void ProceduralPanel::assignments(TerrainPanel* terrain,ViewportPanel& viewport)
     if(ImGui::Button("Down") && index+1<rows.size()) std::swap(rows[index],rows[index+1]);
     ImGui::EndDisabled();
     ImGui::SameLine();
-    if(ImGui::Button("Remove")) removeRow(index);
+    if(ImGui::Button("Remove")) {
+        rows.erase(rows.begin()+index);
+        draft.layer=0;
+        ImGui::MarkIniSettingsDirty();
+    }
     ImGui::PopID();
 }
 
 void ProceduralPanel::details() {
     const auto& a=selected();
-    ImGui::SeparatorText("Procedural material");
+    ImGui::SeparatorText("Geological material");
     ImGui::TextWrapped("%s",a.name.c_str());
     ImGui::TextDisabled("%s   /   %s",mat::preset(a.preset).name.c_str(),core::uuidToString(a.id).c_str());
     if(ImGui::Button("Edit material")) {
         open=reveal=true;
-        tab=0;
         ImGui::MarkIniSettingsDirty();
     }
-    ImGui::SameLine();
-    ImGui::BeginDisabled(a.id==draft.stack.fallback);
-    if(ImGui::Button("Make default")) draft.stack.fallback=a.id;
-    ImGui::EndDisabled();
-    if(!live && draft.stack!=mat::current()) ImGui::TextWrapped("Apply pending edits in Procedural Materials.");
-    ImGui::SeparatorText("Terrain assignments");
+    if(a!=*mat::find(draft.stack,draft.asset)) ImGui::TextDisabled("Draft pending");
+    ImGui::SeparatorText("Terrain references");
     if(a.id==draft.stack.fallback) ImGui::TextDisabled("Default for uncovered terrain");
     int count=0;
     for(const auto& row:draft.stack.layers) if(row.asset==a.id) {
         ++count;
-        ImGui::PushID(core::uuidToString(row.id).c_str());
-        if(ImGui::Selectable(row.name.c_str(),draft.layer==row.id)) {
-            draft.layer=row.id;
-            tab=1;
-            open=reveal=true;
-            ImGui::MarkIniSettingsDirty();
-        }
+        ImGui::TextWrapped("%s",row.name.c_str());
         const auto field=core::fields::library().get(row.field);
         ImGui::TextDisabled("%s [%s]   /   %s%.2f",field.id?field.name.c_str():"Unbound",
             channelNames[row.channel],row.enabled?"":"Off   ",row.weight);
-        ImGui::PopID();
     }
     if(!count) ImGui::TextDisabled("No mask assignments");
+}
+
+void ProceduralPanel::stress(EditorScene& scene,ViewportPanel& viewport) {
+    static const unsigned cycles=unsigned(core::graphicsOption("ISOLITH_MATERIAL_STRESS",0,0,2000));
+    if(!cycles || frameCount<45) return;
+    if(!stressStart) {
+        stressStart=frameCount;
+        select(draft.stack.layers.empty()?draft.stack.fallback:draft.stack.layers.front().asset,viewport);
+        stressRevision=mat::revision();
+        open=reveal=true;
+        catalogue->showGeology();
+    }
+    const auto step=frameCount-stressStart;
+    const unsigned cycle=unsigned(step/8);
+    if(cycle>=cycles) return;
+    stressOk &= mat::revision()==stressRevision;
+    auto& a=selected();
+    auto& c=materialPreview::request.camera;
+    c.shape=cycle%3;
+    c.yaw=std::remainder(.06f*float(step),6.2831853f);
+    tab=(cycle%2)?2:0;
+    a.params.fractures=.25f+1.6f*float(step%11)/10.f;
+    a.params.rockScale=.5f+float(step%9)/8.f;
+    a.palette[0][0].rgb[0]=float(step%17)/16.f;
+    if(step%8==7) {
+        apply(scene);
+        stressOk &= mat::revision()==++stressRevision;
+        if((cycle%5)==4) {
+            history(false,scene);
+            history(true,scene);
+            stressRevision+=2;
+        }
+        stressOk &= mat::revision()==stressRevision && draft.stack==mat::current();
+        std::printf("[MaterialStress] frame=%llu cycles=%u/%u revision=%llu status=%s\n",
+            static_cast<unsigned long long>(frameCount),cycle+1,cycles,
+            static_cast<unsigned long long>(stressRevision),stressOk?"ok":"failed");
+        std::fflush(stdout);
+    }
 }
 
 void ProceduralPanel::replay(EditorScene& scene,TerrainPanel* terrain,ViewportPanel& viewport) {
@@ -428,13 +636,13 @@ void ProceduralPanel::replay(EditorScene& scene,TerrainPanel* terrain,ViewportPa
         replayStep=unsigned(std::size(frames));
         return;
     }
-    live=true;
     open=true;
     const auto previous=mat::current();
     bool success=true;
     switch(replayStep) {
     case 0:
         create(viewport);
+        catalogue->showGeology();
         tab=0;
         break;
     case 1:
@@ -446,7 +654,8 @@ void ProceduralPanel::replay(EditorScene& scene,TerrainPanel* terrain,ViewportPa
         break;
     case 2:
         assign(masks[0]);
-        tab=1;
+        viewport.workspace.inspect(DetailsKind::TerrainLayer);
+        showLayers=revealLayers=true;
         break;
     case 3:
         if(auto* row=activeRow()) {
@@ -464,6 +673,7 @@ void ProceduralPanel::replay(EditorScene& scene,TerrainPanel* terrain,ViewportPa
         p.stratification=1.5f;
         p.sediment=.35f;
         expanded=5;
+        materialPreview::request.camera.shape=1;
         tab=0;
         reveal=true;
         select(draft.asset,viewport);
@@ -471,9 +681,12 @@ void ProceduralPanel::replay(EditorScene& scene,TerrainPanel* terrain,ViewportPa
     }
     case 5:
         assign(masks[1]);
-        tab=1;
+        materialPreview::request.camera.shape=2;
+        viewport.workspace.inspect(DetailsKind::TerrainLayer);
+        showLayers=revealLayers=true;
+        tab=2;
         break;
-    case 6: wave6::settings.generator=2; break;
+    case 6: materialPreview::request.camera.shape=0; wave6::settings.generator=2; break;
     case 7: wave6::settings.generator=1; break;
     case 8:
         while(!draft.stack.layers.empty()) removeRow(draft.stack.layers.size()-1);
@@ -489,7 +702,7 @@ void ProceduralPanel::replay(EditorScene& scene,TerrainPanel* terrain,ViewportPa
         break;
     }
     }
-    commit(scene);
+    apply(scene);
     success &= draft.stack==mat::current();
     if(replayStep==4 || replayStep==5) {
         const auto applied=mat::current();
@@ -509,8 +722,10 @@ void ProceduralPanel::replay(EditorScene& scene,TerrainPanel* terrain,ViewportPa
     ++replayStep;
 }
 
-void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPanel& viewport,bool editable) {
+void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPanel& viewport,AssetBrowser& assets,bool editable) {
     sync();
+    catalogue=&assets;
+    catalogue->refreshDocument();
     auto& w=viewport.workspace;
     if(++frameCount==1) {
         const bool demo=core::graphicsOption("ISOLITH_MATERIAL_DEMO",0,0,1)!=0;
@@ -520,88 +735,88 @@ void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPane
             std::fflush(stdout);
         }
     }
+    const bool before=open,beforeLayers=showLayers;
     idle=editable && !scene.fileBusy() && !(terrain && terrain->busy());
-    if(idle) replay(scene,terrain,viewport);
-    const bool showDetails=viewport.showDetails && w.frameDetails==DetailsKind::Material;
-    if(!open && !showDetails && draft.stack==mat::current()) {
-        focused=false;
-        return;
+    if(idle) {
+        openRequest(assets.takeGeology(),viewport);
+        replay(scene,terrain,viewport);
+        stress(scene,viewport);
     }
-    const bool before=open;
     bool owns=false;
     const auto track=[&] {
         owns|=ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
     };
+    if(showLayers) {
+        Workspace::reveal(layerTitle,revealLayers);
+        if(ImGui::Begin(layerTitle,&showLayers)) {
+            track();
+            ImGui::BeginDisabled(!idle);
+            assignments(viewport);
+            ImGui::EndDisabled();
+        }
+        ImGui::End();
+    }
     if(open) {
         Workspace::reveal(materialTitle,reveal);
         ImGui::SetNextWindowSize(ImVec2(360,720),ImGuiCond_FirstUseEver);
         if(ImGui::Begin(materialTitle,&open)) {
             track();
             ImGui::BeginDisabled(!idle);
-            if(ImGui::Checkbox("Live preview",&live)) ImGui::MarkIniSettingsDirty();
-            ImGui::SameLine();
-            ImGui::BeginDisabled(!canHistory(false));
-            if(ImGui::Button("Undo")) history(false,scene);
-            ImGui::EndDisabled();
-            ImGui::SameLine();
-            ImGui::BeginDisabled(!canHistory(true));
-            if(ImGui::Button("Redo")) history(true,scene);
-            ImGui::EndDisabled();
-            if(!live) {
-                ImGui::BeginDisabled(draft.stack==mat::current());
-                if(ImGui::Button("Apply to terrain")) commit(scene);
-                ImGui::SameLine();
-                if(ImGui::Button("Revert")) {
-                    draft.stack=mat::current();
-                    if(!mat::find(draft.stack,draft.asset)) draft.asset=draft.stack.fallback;
-                    notice.clear();
-                }
-                ImGui::EndDisabled();
-            }
-            const auto* startup=std::getenv("ISOLITH_GEO_GENERATOR");
-            const char* generators[]={startup && !std::strcmp(startup,"P7a") ?
-                "P7a (startup)" : "P14b (startup)","P14b","P7a"};
-            ImGui::Combo("Generator",&wave6::settings.generator,generators,3);
             browser(viewport);
+            const bool valid=mat::valid(selected());
+            const bool dirty=selected()!=*mat::find(draft.stack,draft.asset);
+            ImGui::BeginDisabled(!dirty || !valid);
+            if(ImGui::Button("Apply to Terrain")) apply(scene);
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!dirty);
+            if(ImGui::Button("Revert")) {
+                edits.erase(draft.asset);
+                notice.clear();
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s",dirty?"Draft":"Applied");
             if(!notice.empty()) ImGui::TextWrapped("%s",notice.c_str());
-            if(section(0,"Preview")) {
+            if(!valid) ImGui::TextWrapped("Give each component a positive occurrence weight.");
+            if(section(0,"Preview") && valid) {
                 const auto& sample=materialPreview::request;
                 const auto camera=sample.camera;
                 const float radius=sample.radius;
                 drawMaterialPreview(selected());
                 if(!(camera==sample.camera) || radius!=sample.radius) ImGui::MarkIniSettingsDirty();
             }
-            const char* tabs[]={"Parameters","Layers","Palette"};
-            for(int i=0;i<3;i++) {
+            const char* tabs[]={"Parameters","Palette"};
+            for(int i:{0,2}) {
                 if(i) ImGui::SameLine();
                 if(tab==i) ImGui::PushStyleColor(ImGuiCol_Button,ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
-                const bool click=ImGui::Button(tabs[i]);
+                const bool click=ImGui::Button(tabs[i/2]);
                 if(tab==i) ImGui::PopStyleColor();
                 if(click) {
                     tab=i;
                     ImGui::MarkIniSettingsDirty();
                 }
             }
-            if(tab==0) parameters();
-            else if(tab==1) assignments(terrain,viewport);
-            else colors();
+            if(tab==0) parameters(); else colors();
             ImGui::EndDisabled();
         }
         ImGui::End();
     }
-    if(showDetails) {
+    if(viewport.showDetails && (w.frameDetails==DetailsKind::Material || w.frameDetails==DetailsKind::TerrainLayer)) {
         if(ImGui::Begin("Details",&viewport.showDetails)) {
             track();
             ImGui::BeginDisabled(!idle);
-            details();
+            if(w.frameDetails==DetailsKind::Material) details();
+            else layerDetails(terrain,viewport);
+            if(!notice.empty() && !open) ImGui::TextWrapped("%s",notice.c_str());
             ImGui::EndDisabled();
         }
         ImGui::End();
     }
-    if(before!=open) ImGui::MarkIniSettingsDirty();
+    if(before!=open || beforeLayers!=showLayers) ImGui::MarkIniSettingsDirty();
     if(!ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup)) focused=owns;
-    // Edits stay local during a drag. A release commits the entire gesture
-    // as one revision and one history entry, even when the asset is shared.
-    if(idle && live && !ImGui::IsAnyItemActive()) commit(scene);
+    // Layer gestures and library additions publish separately from working
+    // asset copies. Parameter edits reach this stack only through Apply.
+    if(idle && !ImGui::IsAnyItemActive()) commit(scene);
 }
 }

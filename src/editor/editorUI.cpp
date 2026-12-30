@@ -152,14 +152,15 @@ namespace editor {
         if (kProceduralEditor) {
             grid.enabled = false;
             showGeometryCache = showStatistics = false;
-            showContentBrowser = false;
+            showContentBrowser = core::graphicsOption("ISOLITH_MATERIAL_EDITOR",0,0,1) ||
+                core::graphicsOption("ISOLITH_MATERIAL_DEMO",0,0,1) ||
+                core::graphicsOption("ISOLITH_MATERIAL_STRESS",0,0,2000);
             showConsole = false;
             showWorldSettings = false;
             showViewportSettings = false;
             showCameraPanel = false;
-        } else {
-            assetBrowser.initialize(assetManager, materialLibrary, thumbnailCache, contentRoot);
         }
+        assetBrowser.initialize(assetManager, materialLibrary, thumbnailCache, contentRoot);
         // Scripted gesture tests always use the published defaults. They
         // must never execute a user's remapped file commands or save a profile.
         if (useUserKeymap) {
@@ -348,7 +349,7 @@ namespace editor {
            (sceneHierarchy.isOutlinerFocused() && ImGui::IsMouseClicked(0)))) w.details=DetailsKind::Object;
         w.frameDetails=w.details;
 #ifdef VOXEL_DX12_ONLY
-        if(scene) procedural.draw(*scene,terrain,viewportPanel,currentMode==EditorMode::Edit && !input.busy);
+        if(scene) procedural.draw(*scene,terrain,viewportPanel,assetBrowser,currentMode==EditorMode::Edit && !input.busy);
 #endif
         if(showDetails && w.frameDetails==DetailsKind::Object) sceneHierarchy.drawInspector(&showDetails);
         if (sceneHierarchy.splines.active()) {
@@ -620,6 +621,8 @@ namespace editor {
             };
             appendTab("Sculpt Layers","World Outliner","Details");
             appendTab("Voxel Fields","World Outliner","Details");
+            appendTab("Terrain Layers","Voxel Fields","World Outliner");
+            appendTab(AssetBrowser::title,"Content Browser","Console");
             appendTab("Sculpt Brushes","Sculpt","Console");
             appendTab("Paint Brushes","Sculpt Brushes","Console");
             appendTab("Inspection","Sculpt Brushes","Console");
@@ -654,6 +657,7 @@ namespace editor {
             ImGui::DockBuilderDockWindow("Procedural Materials",left);
             ImGui::DockBuilderDockWindow("Sculpt Layers",rightTop);
             ImGui::DockBuilderDockWindow("Voxel Fields",rightTop);
+            ImGui::DockBuilderDockWindow("Terrain Layers",rightTop);
         }
         ImGui::DockBuilderDockWindow("Viewport", centre);
         ImGui::DockBuilderDockWindow("World Outliner", rightTop);
@@ -667,7 +671,7 @@ namespace editor {
         // Preserve the viewport toolbar on a fresh layout. A floating cache
         // window would cover both the spline and collision controls on CUDA.
         ImGui::DockBuilderDockWindow("Geometry Cache", bottom);
-        ImGui::DockBuilderDockWindow("Content Browser", bottom);
+        ImGui::DockBuilderDockWindow(AssetBrowser::title, bottom);
         ImGui::DockBuilderDockWindow("Console", bottom);
         ImGui::DockBuilderDockWindow("Performance Profiler", bottom);
 
@@ -729,7 +733,7 @@ namespace editor {
             ImGui::MenuItem("Toolbar labels", nullptr, &w.captions);
 #endif
             ImGui::MenuItem("Details",           nullptr, &showDetails);
-            if (!kProceduralEditor) ImGui::MenuItem("Content Browser", nullptr, &showContentBrowser);
+            ImGui::MenuItem(AssetBrowser::title, nullptr, &showContentBrowser);
             ImGui::MenuItem("Console",           nullptr, &showConsole);
             ImGui::MenuItem("Statistics",        nullptr, &showStatistics);
             ImGui::MenuItem("Viewport Settings", nullptr, &showViewportSettings);
@@ -757,6 +761,10 @@ namespace editor {
                 showOutliner=showDetails=true;
                 if(kProceduralEditor) {
                     viewportPanel.workspace={};
+                    showContentBrowser=true;
+#ifdef VOXEL_DX12_ONLY
+                    procedural.showLayers=true;
+#endif
                     showGeometryCache=showStatistics=showProfiler=showMaterials=showLighting=showConsole=false;
                     showViewportSettings=showCameraPanel=showWorldSettings=false;
                 }
@@ -920,7 +928,7 @@ namespace editor {
         bool bake=ImGui::Checkbox("Reddish Granite on ridges", &s.granite);
 #ifdef VOXEL_DX12_ONLY
         ImGui::EndDisabled();
-        if(bound) ImGui::TextDisabled("Edit layers in Procedural Materials");
+        if(bound) ImGui::TextDisabled("Edit assignments in Terrain Layers");
         else
 #endif
         ImGui::TextDisabled("Ridge preset    %s",s.granite?"Reddish Granite":"Sandstone");
@@ -928,7 +936,11 @@ namespace editor {
             "Bound fields\0Rock 07\0Ridge preset\0Talus\0Sand\0Rounded gravel\0");
         bake |= slider("Global tiling",s.tiling,8,1);
         ImGui::TextDisabled("One study unit = %.2f m",128.f/s.tiling);
-        bake |= ImGui::SliderInt("Global octaves",&s.octaves,1,20,"%d",clamp);
+        const auto* startup=std::getenv("ISOLITH_GEO_GENERATOR");
+        const char* generators[]={startup && !std::strcmp(startup,"P7a") ?
+            "P7a (startup)" : "P14b (startup)","P14b","P7a"};
+        bake |= ImGui::Combo("Generator",&s.generator,generators,3);
+        bake |= ImGui::SliderInt("Octave limit",&s.octaves,1,20,"%d",clamp);
         bake |= ImGui::Combo("Finest material LOD",&s.refinement,
             "0   /   16 per geometry voxel\0-1   /   32\0-2   /   64\0-3   /   128\0-4   /   256\0-5   /   512\0");
         bake |= ImGui::InputInt("Site seed",&s.seed);

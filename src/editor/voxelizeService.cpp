@@ -24,16 +24,16 @@
 
 namespace {
     // A terrain-only undo must not expose both a live expression and its bake.
-    // The transaction's unique layer id pairs these two undo histories in memory.
+    // Every bake gets its own history token, even on a reused destination.
     struct BakeCommand final : editor::IEditorCommand {
-        uint64_t layer = 0, source = 0;
+        uint64_t owner = 0, source = 0;
         std::vector<std::unique_ptr<editor::EntityLifetimeCommand>> removals;
         const char* name() const override { return "Bake to Voxel Layer"; }
         uint64_t targetUuid() const override { return source; }
         bool retryable() const override { return true; }
 
         bool capture(editor::EditorScene& doc,uint64_t root,uint64_t target) {
-            layer = target;
+            owner = target;
             if (!source) source = root;
             auto plan = doc.planCsgDeletion(doc.findByUUID(root));
             if (plan.slotHolder != entt::null || plan.entities.empty()) return false;
@@ -53,7 +53,7 @@ namespace {
 
         bool apply(editor::CommandContext& ctx) override {
             auto edits = editor::editsOf(ctx.scene->registry());
-            if (!edits || !edits->terrain().redo(layer)) {
+            if (!edits || !edits->terrain().redo(owner)) {
                 ctx.scene->setDiagnostic("Cannot redo bake after a conflicting terrain change.");
                 return false;
             }
@@ -63,14 +63,14 @@ namespace {
 
         bool revert(editor::CommandContext& ctx) override {
             auto edits = editor::editsOf(ctx.scene->registry());
-            if (!edits || !edits->terrain().undo(layer)) {
+            if (!edits || !edits->terrain().undo(owner)) {
                 ctx.scene->setDiagnostic("Undo later terrain edits in Sculpt mode before undoing the bake.");
                 return false;
             }
             for (auto it=removals.rbegin(); it!=removals.rend(); ++it) {
                 if ((*it)->revert(ctx)) continue;
                 remove(*ctx.scene);
-                edits->terrain().redo(layer);
+                edits->terrain().redo(owner);
                 return false;
             }
             return true;
@@ -109,6 +109,8 @@ namespace editor {
         if(cachedProvider.lock()!=provider) {
             cachedProvider=provider;
             selectedLayer=removeLayer=0;
+            bakeTarget=0;
+            mergeSelection.clear();
         }
         const bool inspect=viewport.showDetails && workspace.frameDetails==DetailsKind::Sculpt;
         if(!workspace.showLayers && !inspect) return;
@@ -135,6 +137,7 @@ namespace editor {
         };
         auto select=[&](const TerrainLayerInfo& item) {
             selectedLayer=item.id;
+            bakeTarget=item.kind==TerrainKind::Voxel ? item.id : 0;
             terrain->selectSculptLayer(item.kind==TerrainKind::Voxel,item.id,item.order);
             workspace.inspect(DetailsKind::Sculpt);
         };
@@ -239,7 +242,7 @@ namespace editor {
         ImGui::BeginDisabled(!rows.empty() && rows.front().order==INT32_MAX);
         if(ImGui::Button("+ New")) {
             const int order=rows.empty()?1:std::max(1,rows.front().order+1);
-            selectedLayer=core::makeUUID();
+            bakeTarget=selectedLayer=core::makeUUID();
             terrain->selectSculptLayer(true,selectedLayer,order,true);
             workspace.inspect(DetailsKind::Sculpt);
             activate();
@@ -267,6 +270,63 @@ namespace editor {
         ImGui::EndDisabled();
         if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
             ImGui::SetTooltip("Bake live objects or groups selected in World Outliner. Include overlapping earlier operations to preserve order.");
+        // A bake destination survives choosing a live object in the World
+        // Outliner. Terrain masks, frozen sources and height rows never qualify.
+        auto* destination=find(bakeTarget);
+        const auto label=!bakeTarget ? std::string("Main sculpt layer") :
+            destination ? layerLabel(*destination) : std::string("Pending or removed layer");
+        ImGui::SetNextItemWidth(-100);
+        if(ImGui::BeginCombo("Bake into",label.c_str())) {
+            if(ImGui::Selectable("Main sculpt layer",!bakeTarget)) bakeTarget=0;
+            for(const auto& item:rows) if(item.kind==TerrainKind::Voxel && editable(&item)) {
+                ImGui::PushID(core::uuidToString(item.id).c_str());
+                if(ImGui::Selectable(layerLabel(item).c_str(),bakeTarget==item.id)) bakeTarget=item.id;
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+        }
+        auto voxel=[&](const TerrainLayerInfo* item) {
+            return editable(item) && item->kind==TerrainKind::Voxel;
+        };
+        const auto* lower=active && active!=&rows.back() ? active+1 : nullptr;
+        ImGui::BeginDisabled(!voxel(active) || !voxel(lower));
+        if(ImGui::Button("Merge down")) {
+            select(*lower);
+            terrain->mergeLayers(*scene,{active->id,lower->id});
+        }
+        ImGui::EndDisabled();
+        if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Merge into the adjacent lower editable voxel layer. Undo in Sculpt mode.");
+        ImGui::SameLine();
+        if(ImGui::Button("Merge selected...")) {
+            mergeSelection.clear();
+            if(voxel(active)) mergeSelection.push_back(active->id);
+            ImGui::OpenPopup("Merge sculpt layers");
+        }
+        if(ImGui::BeginPopupModal("Merge sculpt layers",nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted("Select layers to merge into the lowest checked layer.");
+            ImGui::TextDisabled("Include overlapping layers between them. Undo in Sculpt mode.");
+            const TerrainLayerInfo* bottom=nullptr;
+            std::vector<uint64_t> checked;
+            for(const auto& item:rows) if(voxel(&item)) {
+                ImGui::PushID(core::uuidToString(item.id).c_str());
+                bool include=std::find(mergeSelection.begin(),mergeSelection.end(),item.id)!=mergeSelection.end();
+                ImGui::Checkbox(layerLabel(item).c_str(),&include);
+                if(include) { checked.push_back(item.id); bottom=&item; }
+                ImGui::PopID();
+            }
+            mergeSelection=std::move(checked);
+            ImGui::BeginDisabled(mergeSelection.size()<2);
+            if(ImGui::Button("Merge") && bottom) {
+                select(*bottom);
+                terrain->mergeLayers(*scene,mergeSelection);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if(ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
         auto row=[&](const TerrainLayerInfo& item,bool immutable) {
             auto props=item.settings;
             ImGui::PushID(core::uuidToString(item.id).c_str());
@@ -406,6 +466,21 @@ namespace editor {
             selectedRoots.clear();
             if (roots.empty()) roots.push_back(sourceUuid);
             if (!plan.capture(scene->registry(),roots,reason)) return refuse(reason);
+            auto rows=plan.edits->terrain().layerList();
+            const auto destination=bakeTarget && cachedProvider.lock()==plan.edits ?
+                bakeTarget : ProceduralBake::mainTarget(rows);
+            const auto current=std::find_if(rows.begin(),rows.end(),[&](const auto& item) {
+                return item.id==destination;
+            });
+            if(current!=rows.end() && (current->kind!=compute::svo::TerrainKind::Voxel ||
+                current->settings.locked || !current->settings.visible))
+                return refuse("Choose an unlocked, visible voxel sculpt layer.");
+            if(current==rows.end() && bakeTarget && destination==bakeTarget &&
+               (!terrain || terrain->sculptTarget()!=destination || !terrain->pendingVoxelTarget(destination)))
+                return refuse("The chosen bake destination was removed. Choose a layer in Sculpt Layers.");
+            if(scene->findByUUID(destination)!=entt::null)
+                return refuse("The destination collides with a scene object. Choose another sculpt layer.");
+            plan.owner=voxelizedUuid;
             auto command = std::make_unique<BakeCommand>();
             for(auto id:plan.roots) {
                 for(auto child:plan.tree.subtree(id))
@@ -433,24 +508,28 @@ namespace editor {
             try {
                 auto composed = world->captureBakeSampler(scene->registry(),plan.tree);
                 auto base = sampler(false);
+#ifdef VOXEL_DX12_ONLY
+                if(!plan.remaining.layerStack().empty()) {
+                    plan.verify=world->captureBakeCheck(scene->registry(),plan.remaining);
+                    if(!plan.verify) return refuse("Cannot validate the remaining procedural layers.");
+                }
+#endif
                 // Keep scene commands and file snapshots behind the same barrier.
                 // All GPU readbacks and journal writes run on the private worker.
                 auto worker = std::async(std::launch::async,[&] {
-                    return plan.run(composed,base,voxelizedUuid,progress);
+                    return plan.run(composed,base,destination,progress);
                 });
                 if (!worker.get()) return refuse(progress.message);
             } catch (const std::exception& e) {
                 return refuse(e.what());
             }
-            compute::svo::TerrainLayerSettings info;
+            auto info=plan.edits->terrain().layerSettings(destination);
             info.baked=true;
-            info.name=scene->displayName(scene->findByUUID(plan.roots.front()));
-            if (plan.roots.size()>1) info.name+=" + "+std::to_string(plan.roots.size()-1);
-            info.name.resize((std::min)(info.name.size(),size_t(500)));
-            plan.edits->terrain().configureLayer(voxelizedUuid,info);
+            if(!plan.existing && info.name.empty() && destination==2) info.name="Main sculpt layer";
+            plan.edits->terrain().configureLayer(destination,info);
             command->remove(*scene);
             history->recordApplied(std::move(command));
-            selectedLayer = bakedLayer = voxelizedUuid;
+            selectedLayer = bakedLayer = destination;
             bakedOrder = plan.order;
             if (terrain) terrain->selectVoxelLayer(bakedLayer,bakedOrder);
             scene->dismissDiagnostic();

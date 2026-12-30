@@ -1073,6 +1073,79 @@ bool TerrainStore::Transaction::duplicateLayer(uint64_t source,uint64_t target,c
         }
     return !s->delta.empty();
 }
+bool TerrainStore::Transaction::mergeVoxelLayers(const std::vector<uint64_t>& ids,
+                                                 const std::atomic<bool>& cancel) {
+    if(!s || s->failed || s->interactive || !s->delta.empty()) return false;
+    auto fail=[&] { s->failed=true; return false; };
+    if(cancel || ids.size()<2) return fail();
+    auto& owner=s->owner;
+    using Rank=std::pair<int32_t,uint64_t>;
+    std::set<uint64_t> selected(ids.begin(),ids.end());
+    if(selected.size()!=ids.size() || selected.count(0)) return fail();
+    // Validate all levels, including pages owned only by the destination.
+    // The writer pins live and settings until commit or withdrawal.
+    std::map<uint64_t,int32_t> orders;
+    for(const auto& shard:owner.live->shards) if(shard)
+        for(const auto& column:*shard) for(const auto& loc:column.second.pages) {
+            const auto& d=loc.d;
+            if(!selected.count(d.layer)) continue;
+            auto props=owner.settings.find(d.layer);
+            if(cancel || !owner.visible(d.layer) ||
+               (props!=owner.settings.end() && props->second.locked) ||
+               d.kind!=TerrainKind::Voxel || d.op!=TerrainOp::Masked) return fail();
+            const auto order=owner.order(d);
+            if(orders.emplace(d.layer,order).first->second!=order) return fail();
+        }
+    if(orders.size()!=ids.size()) return fail();
+    std::vector<Rank> ranks;
+    for(auto [id,order]:orders) ranks.emplace_back(order,id);
+    std::sort(ranks.begin(),ranks.end());
+    const auto target=ranks.front();
+    constexpr auto count=VoxelDataProvider::pageBytes;
+    TerrainPage merged, input;
+    std::vector<uint8_t> blocked(count);
+    for(const auto& shard:owner.live->shards) if(shard) for(const auto& column:*shard) {
+        const auto& pages=column.second.pages;
+        std::set<int32_t> levels;
+        for(const auto& item:pages)
+            if(item.d.layer!=target.second && selected.count(item.d.layer)) levels.insert(item.d.key.y);
+        for(auto y:levels) {
+            if(cancel) return fail();
+            const auto [lod,x,z]=column.first;
+            const VoxelChunkKey key{lod,x,y,z};
+            merged.desc={target.second,key,y,target.first,TerrainKind::Voxel,TerrainOp::Masked};
+            merged.bytes.assign(2*count,0);
+            std::fill(blocked.begin(),blocked.end(),0);
+            std::vector<const Location*> stack;
+            auto rank=[&](const Location* l) { return Rank{owner.order(l->d),l->d.layer}; };
+            for(const auto& item:pages)
+                if(covers(item.d,y) && rank(&item)>=target && rank(&item)<=ranks.back())
+                    stack.push_back(&item);
+            std::sort(stack.begin(),stack.end(),[&](auto a,auto b){ return rank(a)<rank(b); });
+            for(auto* loc:stack) {
+                if(!owner.readPage(s->source,s->file.get(),*loc,input)) return fail();
+                if(!selected.count(loc->d.layer)) {
+                    // Moving a selected sample below an intervening operation
+                    // is safe only when that operation has no support here.
+                    if(loc->d.kind==TerrainKind::Height) std::fill(blocked.begin(),blocked.end(),1);
+                    else for(size_t i=0;i<count;++i) blocked[i]|=input.bytes[count+i];
+                    continue;
+                }
+                for(size_t i=0;i<count;++i) if(input.bytes[count+i]) {
+                    if(blocked[i]) return fail();
+                    merged.bytes[i]=input.bytes[i];
+                    merged.bytes[count+i]=input.bytes[count+i];
+                }
+                // Erase first so a full 16-contributor stack can accept a
+                // newly introduced destination page, including during redo.
+                if(loc->d.layer!=target.second && !erase(loc->d)) return fail();
+            }
+            if(!put(merged)) return fail();
+        }
+    }
+    if(cancel || s->delta.empty()) return fail();
+    return true;
+}
 VoxelRead TerrainStore::Transaction::lookup(uint64_t layer,TerrainKind k,VoxelChunkKey q,TerrainPage& out) const {
     if(!s || s->failed) return VoxelRead::Failed;
     auto* l=s->next->find(layer,k,q);

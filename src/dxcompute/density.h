@@ -69,6 +69,9 @@ namespace dxcompute {
         // Stage immutable copies only for jobs funded by the caller.
         bool stage(const Page& page, uint64_t& revision, bool includeHalo = true,
                    bool wait = false, bool includeTerrain = true);
+        // A private bake verifier supplies the exact pre-CSG page the
+        // edited stack would produce without publishing the transaction.
+        void stageBakeBase(const Page& page, const uint8_t* samples);
         void clearStaging() { staged_.clear(); terrainBytes_ = 0; }
         static constexpr size_t TerrainStageLimit = 16u << 20;
         size_t terrainStagedBytes() const { return terrainBytes_; }

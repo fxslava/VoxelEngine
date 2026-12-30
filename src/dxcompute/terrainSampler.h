@@ -33,6 +33,10 @@ namespace dxcompute {
     HaloSampler captureHaloSampler(const std::shared_ptr<SamplerQueue>&, ID3D12Device*,
                                    const entt::registry&, compute::svo::VoxelDataProvider*,
                                    const compute::svo::CsgTree* model = nullptr);
+    using BakeCheck = std::function<bool(compute::svo::VoxelChunkKey,const uint8_t*)>;
+    BakeCheck captureBakeCheck(const std::shared_ptr<SamplerQueue>&, ID3D12Device*,
+                               const entt::registry&, compute::svo::VoxelDataProvider*,
+                               const compute::svo::CsgTree& remaining);
     // Standalone tools without an editor world own a private queue.
     inline TerrainSampler captureSampler(ID3D12Device* device, const entt::registry& scene,
                                          compute::svo::VoxelDataProvider* provider, bool terrain = true,

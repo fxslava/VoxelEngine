@@ -196,6 +196,8 @@ namespace {
                 CsgTree model;
                 model.rebuild(scene,csgContextFromSettings(w));
                 auto contact = captureHaloSampler(sampling,device,scene,&data,&model);
+                model.selectBakeRoots({});
+                auto verifyBake = captureBakeCheck(sampling,device,scene,&data,model);
                 model = CsgTree{}; // verify the worker does not borrow the editor model
                 for (int row : ref::rows) {
                     const std::vector<Page> pair{{4,1,row,0,0,1},{5,1,row,0,1,1}};
@@ -215,6 +217,8 @@ namespace {
                         std::array<uint8_t,ref::pageBytes> queried;
                         if (!sampler({0,4+i,1,row},queried.data()))
                             throw std::runtime_error("Hybrid sampler failure");
+                        if (!verifyBake || !verifyBake({0,4+i,1,row},queried.data()))
+                            throw std::runtime_error("Tentative bake changed final density");
                         ref::verify("DX12 private",stage,row,4+i,32,[&](int x,int y,int z) {
                             return queried[x+32*z+1024*y];
                         });

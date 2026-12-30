@@ -36,9 +36,11 @@ namespace editor {
         void selectSculptLayer(bool voxel,uint64_t id,int32_t order,bool pending=false);
         const std::vector<compute::svo::TerrainLayerInfo>& sculptLayers() const;
         uint64_t sculptTarget() const;
+        bool pendingVoxelTarget(uint64_t id) const;
         std::string targetLabel() const;
         void refreshLayers(EditorScene&,bool force=false);
         void modifyLayer(EditorScene&,uint64_t id,bool duplicate);
+        void mergeLayers(EditorScene&,std::vector<uint64_t> ids);
         void configureClayReplay(int alpha,float radius,const std::string& captureDir, bool directSmooth=false);
         void cancelStroke();
         void selectImport(const std::string& path);

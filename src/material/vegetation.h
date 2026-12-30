@@ -39,4 +39,3 @@ uint64_t revision();
 // IDs installed by the optional Mountain sample loader before scene startup.
 inline std::vector<std::string> sampleUris;
 }
-

@@ -234,4 +234,3 @@ void drawInspector(const AssetBrowser& browser) {
     ImGui::End();
 }
 }
-

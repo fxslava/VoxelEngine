@@ -177,4 +177,3 @@ Model rasterize(const Model& src,int res,int views,float yaw,float cutoff,bool c
     return out;
 }
 }
-

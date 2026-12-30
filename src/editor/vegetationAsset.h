@@ -31,4 +31,3 @@ void inspect(const std::string&);
 void inspect(const geometry::Mesh&);
 void open();
 }
-

@@ -30,6 +30,18 @@ public:
             {core::getAssetFullPath(L"shaders/motionBlur.hlsl"),L"CSMain",L"cs_6_2",{}});
     }
 
+    static bool shutterCut(const RenderContext& c) {
+        using namespace DirectX;
+        if(!XMVector4Equal(c.projMatrix.r[0],c.prevProjMatrix.r[0]) ||
+           !XMVector4Equal(c.projMatrix.r[1],c.prevProjMatrix.r[1])) return true;
+        const auto a=XMMatrixInverse(nullptr,c.viewMatrix);
+        const auto b=XMMatrixInverse(nullptr,c.prevViewMatrix);
+        // A stricter threshold than auto-exposure, including camera roll.
+        return XMVectorGetX(XMVector3LengthSq(a.r[3]-b.r[3]))>16.f ||
+           XMVectorGetX(XMVector3Dot(a.r[2],b.r[2]))<.97815f ||
+           XMVectorGetX(XMVector3Dot(a.r[0],b.r[0]))<.97815f;
+    }
+
     float prepare(const RenderContext& c,bool eligible) {
         if(!eligible || !core::motion.enabled || !core::motion.angle) {
             frame=UINT64_MAX;
@@ -47,14 +59,7 @@ public:
         height=c.renderHeight;
         scene=wave6::settings.scene;
         geometry=wave6::settings.geometry;
-        if(!continuous || cameraCut(c)) return 0;
-        using namespace DirectX;
-        const auto a=XMMatrixInverse(nullptr,c.viewMatrix);
-        const auto b=XMMatrixInverse(nullptr,c.prevViewMatrix);
-        // A stricter threshold than auto-exposure, including camera roll.
-        if(XMVectorGetX(XMVector3LengthSq(a.r[3]-b.r[3]))>16.f ||
-           XMVectorGetX(XMVector3Dot(a.r[2],b.r[2]))<.97815f ||
-           XMVectorGetX(XMVector3Dot(a.r[0],b.r[0]))<.97815f) return 0;
+        if(!continuous || shutterCut(c)) return 0;
         return core::motion.exposureRatio(dt);
     }
 

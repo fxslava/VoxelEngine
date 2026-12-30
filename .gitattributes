@@ -35,3 +35,4 @@ Wave15Vegetation/*/lod*.obj filter=lfs diff=lfs merge=lfs -text
 Wave15Vegetation/*/lod*.json filter=lfs diff=lfs merge=lfs -text
 Wave15Vegetation/*/*.png filter=lfs diff=lfs merge=lfs -text
 Wave15Vegetation/library/*.isodist filter=lfs diff=lfs merge=lfs -text
+assets/sky/*.bin filter=lfs diff=lfs merge=lfs -text

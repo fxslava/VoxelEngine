@@ -1,6 +1,8 @@
 """Excavate and fit out a new scene from the stock Mountain using only public MCP tools."""
 from argparse import ArgumentParser
+from contextlib import contextmanager
 import json
+import math
 from pathlib import Path
 import shutil
 import time
@@ -33,12 +35,32 @@ def check(q, report):
             raise RuntimeError(f"Check clearance {row}")
 
 
+@contextmanager
+def free_flight(q):
+    original=q('view')
+    if original['contact']:
+        q('view',op='set',contact=False)
+    try:
+        yield
+    finally:
+        q('view',op='set',contact=original['contact'],flySpeed=original['flySpeed'])
+
+
 def capture(q, output, report):
+    with free_flight(q):
+        capture_views(q, output, report)
+
+
+def capture_views(q, output, report):
     report['shots'] = {}
     for name,eye,target,fov in SHOTS:
         q('view',op='set',position=pt(*eye),target=pt(*target),fov=fov,
           cameraLight=0,simplified=False)
         q('status',op='wait',frame=q('status')['frame']+35,terrain=True,assets=True)
+        actual=q('view')['position']
+        if math.dist(actual,pt(*eye)) > .01:
+            raise RuntimeError(f'{name} camera drifted to {actual}')
+        report.setdefault('poses',{})[name]=actual
         samples = []
         for _ in range(5):
             samples.append(q('status'))

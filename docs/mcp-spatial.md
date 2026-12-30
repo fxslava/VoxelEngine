@@ -40,3 +40,11 @@ png = c.call("view", op="capture", name="approach", width=480)["path"]
 `status()` reports readiness, scene revision, pending terrain and assets, geometry and material activity, and process and DXGI memory in bytes. CPU wall and GPU graphics milliseconds have separate profiler frame indices. GPU samples can arrive late. `status(op="wait")` waits for readiness and optional minimum frame, revision or completion of terrain edits and asset loads. Continuous geometry streaming may remain active. Use a transport timeout for bounded waits.
 
 Under the adapter lock, launch a dedicated Mountain editor and set `ISOLITH_TEST_INSTANCE` to that editor's instance. Run `py -3.12 -B tools/isolith_mcp/test_spatial.py`. The test restores the camera pose and retains a single small PNG.
+
+## Interactive camera collision
+
+Read `view` to obtain `contact` and `flySpeed` (0.05 to 500 metres per second).
+For a camera cut through solid terrain, pass `contact=False` to `view` with
+`op="set"`. Restore the previous value after the cut or capture. This setting
+only affects the current session. Free flight makes no claim about walkable
+clearance. Use terrain queries and inspect static mesh bounds separately.

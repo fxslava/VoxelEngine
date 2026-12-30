@@ -361,6 +361,7 @@ Json spatialSchema() {
     return {{"ok",true},{"units","world XYZ metres, Y up, degrees (yaw +Z to +X, pitch down)"},
         {"view",{{"get",true},{"frame","id? or selection"},{"capture","name, width? 32..8192 max, returns PNG path"},
                  {"set",{{"pose","position?, target? | id? | yaw? pitch?, fov? 5.01..169.99"},
+                         {"contact","bool, session only"},{"flySpeed","0.05..500 m/s"},
                          {"look",looks},{"cameraLight",{"off","fill","flashlight","auto"}},
                          {"simplified","boolean"},{"quality","0..3"},{"exposure","-8..8 EV"},
                          {"lightingView","0..12"},{"diagnostic","0..8"},
@@ -537,6 +538,9 @@ Json McpDispatcher::spatial(const std::string& tool, const Json& a, uint64_t tic
         // Stage every option before mutating session or scene state.
         auto camera=app.camera;
         setCamera(camera,scene,a,op=="frame");
+        const bool contact=a.value("contact",app.contact.active());
+        if (a.contains("flySpeed"))
+            camera.setFlySpeed(number(a.at("flySpeed"),.05f,500.f));
         auto light=gCameraLight;
         auto overlay=core::fields::overlay();
         auto mode=viewport.renderMode();
@@ -588,6 +592,7 @@ Json McpDispatcher::spatial(const std::string& tool, const Json& a, uint64_t tic
         if (changed || a.contains("diagnostic") || a.contains("lightingView"))
             context.insert_or_assign(settings);
         app.camera=camera;
+        if (contact!=app.contact.active()) app.contact.toggle(false);
         gCameraLight=light;
         viewport.setRenderMode(mode);
         core::fields::overlay()=overlay;
@@ -595,6 +600,8 @@ Json McpDispatcher::spatial(const std::string& tool, const Json& a, uint64_t tic
     } else if (op!="get") throw std::invalid_argument("Unknown view operation");
     auto result=viewState(app.camera,settings,renderer);
     result["mode"]=int(viewport.renderMode());
+    result["contact"]=app.contact.active();
+    result["flySpeed"]=app.camera.getFlySpeed();
     return result;
 }
 } // namespace editor

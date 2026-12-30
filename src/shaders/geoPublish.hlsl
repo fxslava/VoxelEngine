@@ -94,6 +94,10 @@ void Repairs(uint group:SV_GroupID,uint lane:SV_GroupIndex) {
     uint n=WaveActiveCountBits(true),start=0;
     if(WaveIsFirstLane())State.InterlockedAdd(128,n,start);
     uint dst=WaveReadLaneFirst(start)+offset;
+    if(dst>=min(uint(cine[3].y),GP_MAX_SLOTS)) {
+        State.InterlockedOr(132,8u);
+        return;
+    }
     OutputBuffer.Store4(repairBase+dst*16,uint4(asuint(p),(slot<<4)|k.w));
 }
 

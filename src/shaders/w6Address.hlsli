@@ -26,7 +26,7 @@ bool w6MaterialPixel(float marker) {
     return marker>1.5 || (w6Enabled==2 && marker==1.25);
 }
 // Match the compute and pixel shaders even at silhouettes and tile edges.
-// Samples outside the texture read zero. Discard sky, non-terrain and jumps
+// Clamp boundary taps to the center (zero-length slope). Discard sky and jumps
 // beyond an 8-pixel footprint. At creases prefer the nearer one-sided slope.
 float3 w6Derivative(float3 p,float4 left,float4 right,float limit2) {
     float3 a=p-left.xyz, b=right.xyz-p;
@@ -51,10 +51,11 @@ float w6ScreenLevel(float3 p,int2 pixel,uint tex,out float rho) {
     float z=max(.0001,dot(p-cameraPos.xyz,cine[0].xyz));
     float nominal=2*z*max(.0001,length(cine[2].xyz))/height;
     float limit2=64*nominal*nominal;
-    float3 dx=w6Derivative(p,Textures[tex].Load(int3(pixel-int2(1,0),0)),
-                             Textures[tex].Load(int3(pixel+int2(1,0),0)),limit2);
-    float3 dy=w6Derivative(p,Textures[tex].Load(int3(pixel-int2(0,1),0)),
-                             Textures[tex].Load(int3(pixel+int2(0,1),0)),limit2);
+    int2 last=int2(width,height)-1;
+    float3 dx=w6Derivative(p,Textures[tex].Load(int3(max(pixel-int2(1,0),0),0)),
+                             Textures[tex].Load(int3(min(pixel+int2(1,0),last),0)),limit2);
+    float3 dy=w6Derivative(p,Textures[tex].Load(int3(max(pixel-int2(0,1),0),0)),
+                             Textures[tex].Load(int3(min(pixel+int2(0,1),last),0)),limit2);
     float a=dot(dx,dx), b=dot(dx,dy), c=dot(dy,dy);
     float lambda=.5*(a+c+sqrt((a-c)*(a-c)+4*b*b));
     rho=max(nominal,sqrt(lambda));

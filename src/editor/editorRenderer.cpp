@@ -130,8 +130,9 @@ namespace editor {
 
         initImGui(hwnd);
 
-        resizeSceneTarget(core::sceneDimension(settings.renderWidth),
-                          core::sceneDimension(settings.renderHeight));
+        if (!resizeSceneTarget(core::sceneDimension(settings.renderWidth),
+                               core::sceneDimension(settings.renderHeight)))
+            throw std::runtime_error("Editor viewport initialization failed");
 
         device.flush();
     }
@@ -223,10 +224,18 @@ namespace editor {
             return true;
         }
 
-        device.flush();
-        sceneTarget.destroy();
+        if (width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+            height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) return false;
 
+        // ImGui has submitted the last image referencing this SRV. Wait
+        // before recycling any descriptor, and stop if removal ended the wait.
+        device.flush();
+        DX_CHECK(device.getNativeDevice()->GetDeviceRemovedReason());
+#ifdef VOXEL_DX12_ONLY
+        if (voxelRenderer) voxelRenderer->resetFeedback();
+#endif
         frameGraph.clear();
+        sceneTarget.destroy();
         rtManager.retireAllTransients();
 
         device.setRenderResolution(static_cast<int>(width), static_cast<int>(height));
@@ -535,8 +544,11 @@ namespace editor {
 
     void EditorRenderer::resize(int width, int height) {
         if (width <= 0 || height <= 0) return;
+        const auto& current=device.getSettings();
+        if (width==current.width && height==current.height) return;
 
         device.flush();
+        DX_CHECK(device.getNativeDevice()->GetDeviceRemovedReason());
 
         for (auto& backBuffer : backBuffers) {
             backBuffer.destroy();
@@ -552,6 +564,7 @@ namespace editor {
     }
 
     void EditorRenderer::retirePipeline() {
+        voxelRenderer = nullptr;
         frameGraph.clear();
         if (activePipeline) {
             activePipeline->destroy();

@@ -190,7 +190,13 @@ void GPDirect(uint i:SV_DispatchThreadID) {
     uint prev=GP_KEEP+24*i;
     src+=24*GP_N;
     uint4 prior=GP_STATE.Load4(prev);
-    if(prior.w!=GP_INVALID) {
+    // A changed screen grid invalidates outstanding screen demand only.
+    // Keep occupied slots and pending edit revisions. GPExpand overwrites
+    // this list with requests from the new viewport after the UAV barrier.
+    if(cine[4].w!=0.f) {
+        GP_STATE.Store(src+12,GP_INVALID);
+        GP_STATE.Store(prev+12,GP_INVALID);
+    } else if(prior.w!=GP_INVALID) {
         uint2 times=GP_STATE.Load2(prev+16);
         // Do not extend unseen in-flight work to a whole sparse cycle
         // just because the camera stopped. Fresh taps renew their window.

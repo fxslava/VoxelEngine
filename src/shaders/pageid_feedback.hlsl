@@ -32,14 +32,15 @@ uint DesiredLodFor(float3 worldPos)
 [numthreads(8, 8, 1)]
 void CSMain(uint3 tid : SV_DispatchThreadID)
 {
-    const uint tilesX = extraData & 0xFFFFu;
-    const uint tilesY = extraData >> 16;
-    if (tid.x >= tilesX || tid.y >= tilesY) return;
+    const uint2 dimensions = uint2(extraData & 0xFFFFu, extraData >> 16);
+    const uint2 base = tid.xy * 8u;
+    if (any(base >= dimensions)) return;
+    const uint outIndex = tid.y * ((dimensions.x + 7u) / 8u) + tid.x;
 
-    const uint outIndex = tid.y * tilesX + tid.x;
-
+    // Scale each Halton phase over the valid portion of the final tile.
+    // Full 8x8 tiles retain the exact original sample sequence.
     const uint2 jitter = uint2(materialId & 0xFFFFu, materialId >> 16);
-    const uint2 pixel  = uint2(tid.x * 8u + jitter.x, tid.y * 8u + jitter.y);
+    const uint2 pixel = base + jitter * min(dimensions - base, 8u) / 8u;
 
     const float4 worldPos = Textures[vbIdx][pixel];
 
@@ -118,9 +119,12 @@ void CSDedupClear(uint3 tid : SV_DispatchThreadID)
 void CSDedup(uint3 tid : SV_DispatchThreadID)
 {
     const uint tiles = extraData;
-    if (tid.x >= tiles) return;
+    // A 16384-square target needs 65536 groups, one more than a
+    // single dispatch axis can address.
+    const uint tile = tid.y * (65535u * 64u) + tid.x;
+    if (tile >= tiles) return;
 
-    const uint value = RWUintBuffers[vbIdx][tid.x];
+    const uint value = RWUintBuffers[vbIdx][tile];
     if (value == kNoPage) return;
 
     uint slot = PageIdHash(value) & (kPageIdHashSlots - 1u);

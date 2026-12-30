@@ -2,6 +2,9 @@
 
 #include "compute/svo/terrainRepresentation.h"
 #include "compute/svo/csgTree.h"
+#ifdef VOXEL_DX12_ONLY
+#include "dxcompute/density.h"
+#endif
 #include "editor/editorCamera.h"
 #include "editor/editorScene.h"
 #include "editor/sceneEdits.h"
@@ -127,14 +130,36 @@ struct Inspector {
         if(!pending.valid() && (!valid || revision!=last.revision ||
            std::abs(last.x-x)>2 || std::abs(last.z-z)>2)) {
             auto rules=guard(scene,current,rows);
-            pending=std::async(std::launch::async,[rules,current,revision,edit,height,x,z] {
+            std::function<bool(int,int,ChunkDiagnostic&)> frozen;
+#ifdef VOXEL_DX12_ONLY
+            // The immutable file index reports mixed occupancy including
+            // halo owners without reading any payloads on the scene thread.
+            auto sources=dxcompute::Density::sources(scene.registry(),true);
+            if(!sources.empty()) frozen=[sources=std::move(sources),grid](int u,int v,ChunkDiagnostic& out) {
+                if(u<0 || v<0 || unsigned(u)>=grid.x || unsigned(v)>=grid.z) return false;
+                for(auto& asset:sources) {
+                    auto& src=*asset->source;
+                    auto& h=src.header();
+                    if(h.minCy>h.maxCy || h.maxCy>=grid.y || h.maxCy-h.minCy>=1024) continue;
+                    for(int y=int(h.maxCy);y>=int(h.minCy);--y) {
+                        if(!src.occupied({u,y,v,0,0,0})) continue;
+                        out={u,v,Kind::Voxel};
+                        out.heights.fill(grid.originY+(32.f*y+16.f)*grid.pitch);
+                        return true;
+                    }
+                }
+                return false;
+            };
+#endif
+            pending=std::async(std::launch::async,[rules,current,revision,edit,height,x,z,frozen] {
                 Result next{current,revision,edit,height,x,z};
                 auto& store=current->terrain();
                 for(int dz=-5;dz<=5;++dz) for(int dx=-5;dx<=5;++dx) {
                     const int u=x+dx,v=z+dz;
                     representation::Column column;
                     auto kind=column.inspect(store,store,height,u,v,rules.external(u,v));
-                    if(kind!=Kind::Missing) next.columns[{u,v}]=column.diagnostic;
+                    if(kind!=Kind::Missing || (frozen && frozen(u,v,column.diagnostic)))
+                        next.columns[{u,v}]=column.diagnostic;
                 }
                 return next;
             });

@@ -117,8 +117,24 @@ namespace editor::sculpt {
             // The interval before reacquisition belongs to a suspended
             // gesture. Use at most one nominal sample on the first new hit.
             const float seconds=resuming ? (std::min)(r.seconds,1.f/60) : r.seconds;
-            const float dt=seconds/float(stroke.dabs.size());
-            for(auto& d:stroke.dabs) d.strength=frameStrength(d,voxel,dt);
+            const bool clay=voxel && stroke.dabs.front().tool==Tool::ClayBuild;
+            // A stall must not discharge several seconds of clay in one hit.
+            // Split the exposure, not the strength of the saved brush. At two
+            // pitches per unit a step then moves at most half a sample, below
+            // the 3-D upwind stability bound of 1/sqrt(3).
+            const float dt=(clay ? std::clamp(seconds,0.f,.125f) : seconds)/float(stroke.dabs.size());
+            const int steps=clay ? int(std::ceil(std::clamp(4.f*std::abs(brush.strength)*dt,1.f,5.f))) : 1;
+            for(auto& d:stroke.dabs) {
+                d.surfaceClay=clay;
+                d.strength=frameStrength(d,voxel,dt/steps);
+            }
+            if(steps>1) {
+                auto dabs=std::move(stroke.dabs);
+                totalDabs+=(steps-1)*dabs.size();
+                if(totalDabs>65536) return false;
+                stroke.dabs.clear();
+                for(const auto& d:dabs) stroke.dabs.insert(stroke.dabs.end(),steps,d);
+            }
             return true;
         }
     };

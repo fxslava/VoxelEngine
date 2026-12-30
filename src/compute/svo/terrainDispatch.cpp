@@ -21,7 +21,7 @@ namespace compute::svo {
 namespace {
 constexpr unsigned brick=32768, outputCapacity=brick*(1+sizeof(float));
 // A one-cell stencil reads six faces, not six complete neighbors. Keep
-// Clay's byte and residual layout and append XZY-ordered faces for Smooth.
+// Clay's byte and residual layout and append faces for both surface sweeps.
 constexpr unsigned face=32*32, inputCapacity=outputCapacity+6*face;
 static_assert(inputCapacity<=7*brick);
 using Parameters=TerrainBrushParams;
@@ -346,7 +346,8 @@ struct Worker {
         for(unsigned i=0;i<count;++i) {
             const auto& c=cmds[i];
             if(!c.input || !c.output || c.height!=cmd.height || c.pitch!=cmd.pitch ||
-               c.dab.tool!=cmd.dab.tool || c.dab.projection.alpha!=cmd.dab.projection.alpha) return false;
+               c.dab.tool!=cmd.dab.tool || c.dab.surfaceClay!=cmd.dab.surfaceClay ||
+               c.dab.projection.alpha!=cmd.dab.projection.alpha) return false;
         }
         const auto& d=cmd.dab;
         const auto& o=cmd.origin;
@@ -361,7 +362,9 @@ struct Worker {
         p.hardness=d.hardness; p.falloff=d.falloff;
         p.reference=d.reference; p.frequency=d.frequency;
         p.polarity=(d.invert!=(d.strength<0))?-1.f:1.f;
-        p.tool=uint32_t(d.tool); p.square=d.square && !ellipsoid;
+        // Opcode 13 is private to the kernels. The persisted tool remains ClayBuild.
+        const bool surface=clay && d.surfaceClay;
+        p.tool=surface ? 13u : uint32_t(d.tool); p.square=d.square && !ellipsoid;
         p.neighbors=cmd.neighbors; p.bottom=cmd.bottom;
         p.invRadiusSq=1.f/(d.radius*d.radius);
         if(ellipsoid || a.alpha) {
@@ -385,7 +388,7 @@ struct Worker {
         failed=true;
         const bool smooth=d.tool==TerrainTool::Smooth;
         const unsigned bytesOut=cmd.height?1024*4:((clay || smooth)?outputCapacity:brick);
-        const unsigned bytesIn=cmd.height?1152*4:(smooth?inputCapacity:bytesOut);
+        const unsigned bytesIn=cmd.height?1152*4:((smooth || surface)?inputCapacity:bytesOut);
 #ifdef VOXEL_DX12_ONLY
         if(!run(cmds,count,p,bytesIn,bytesOut)) return false;
 #else

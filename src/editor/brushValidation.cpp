@@ -229,7 +229,41 @@ struct Probe {
         return true;
     }
 
+    // At a solid-air jump, a quarter-pitch sweep must transport exactly
+    // 254/4 bytes into the receiving side. A half mask halves this again.
+    // The donor lies in a different page and the next plane is saturated.
+    bool surfaceClay() {
+        std::vector<uint8_t> region(count*7);
+        auto half=std::make_shared<AlphaMask>();
+        half->width=half->height=1;
+        half->pixels={32768};
+        Error error{"surface_clay"};
+        for(bool cut:{false,true}) for(bool masked:{false,true}) {
+            auto d=sphere();
+            d.surfaceClay=true;
+            d.strength=.125f;
+            d.invert=cut;
+            d.center.y=cut?31.f:0.f;
+            if(masked) d.projection.alpha=half;
+            const int face=cut?3:2;
+            const int before=cut?254:0;
+            std::fill(region.begin(),region.end(),uint8_t(before));
+            std::fill_n(region.begin()+count*(face+1),count,uint8_t(254-before));
+            std::fill(carry.begin(),carry.end(),0.f);
+            TerrainKernelInput cmd{d,{},1,region.data(),result.data(),1u<<face,false,0,carry.data()};
+            if(!run(cmd)) return false;
+            const int center=16*33+1024*int(d.center.y);
+            const int interior=center+(cut?-1024:1024);
+            const double move=63.5*(cut?-1:1)*(masked ? 32768./65535 : 1.);
+            if(!error.check(center,result[center]+carry[center],before+move,.001) ||
+               !error.check(interior,result[interior]+carry[interior],before,0)) return false;
+        }
+        error.report();
+        return true;
+    }
+
     bool test() {
+        if(!surfaceClay()) return false;
         for(int fps : {30,60,120})
             if(!stationary(fps,false) || !stationary(fps,true)) return false;
 

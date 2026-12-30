@@ -29,6 +29,9 @@ struct Batch {
 };
 struct Sample { U color, relief, masks, emission; };
 static_assert(sizeof(Sample)==16);
+// World-space interpolation bounds (min xyz, max xyz), anchor and AO reach.
+using EditRegion=std::array<float,8>;
+static_assert(sizeof(EditRegion)==32);
 struct Settings {
     bool enabled=false, decode=true;
     bool geology=false, granite=true, evaluation=true, normals=true;
@@ -43,7 +46,7 @@ struct Settings {
     float bump=1, specular=.04f, azimuth=-44, elevation=37;
     std::array<float,5> intensity{1,1,1,1,1};
     std::array<float,4> params{1,1,1,1}, support{1,1,1,1};
-    std::vector<std::array<float,6>> dirty;
+    std::vector<EditRegion> dirty;
     bool isolated() const { return enabled && geology && (evaluation || view!=0); }
     int lod=5, seed=7349, view=0, components=32;
     float gain=1;

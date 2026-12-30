@@ -128,11 +128,8 @@ int main(int argc,char** argv) try {
             CHECK(src.regions[0][i]==center-geology::pitch);
             CHECK(src.regions[0][i+3]==center+geology::pitch);
         }
-        for(int i=0;i<3;i++) {
-            const float edge=geology::origin[i]+4.f*(i-3)*geology::pitch;
-            CHECK(settings.dirty[0][i]<=edge-geology::pitch-48.f);
-            CHECK(settings.dirty[0][i+3]>=edge+5*geology::pitch+48.f);
-        }
+        CHECK(settings.dirty[0]==src.regions[0]);
+        CHECK(settings.dirty[0][6]>=35.f && settings.dirty[0][6]<48.f);
         settings.dirty.clear();
         const auto ptr=lookup(words,key);
         return ptr ? words.at(ptr+57) : 0u;

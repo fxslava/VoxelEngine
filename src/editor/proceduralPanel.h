@@ -77,6 +77,23 @@ public:
     void write(ImGuiTextBuffer*) const;
     void menu();
     void draw(EditorScene&,TerrainPanel*,ViewportPanel&,AssetBrowser&,renderer::GrassSettings&,bool editable);
+    // Do not publish over an unfinished property edit or an asset draft.
+    bool applyStack(EditorScene& scene,Stack stack) {
+        sync();
+        if(!idle || draft.stack!=isolith::materials::current() ||
+           !isolith::materials::valid(stack)) return false;
+        for(auto& [id,asset]:edits) {
+            auto* before=isolith::materials::find(draft.stack,id);
+            auto* after=isolith::materials::find(stack,id);
+            if(!before || !after || (*before!=*after && *before!=asset)) return false;
+        }
+        for(auto& [id,asset]:edits)
+            if(asset==*isolith::materials::find(draft.stack,id))
+                asset=*isolith::materials::find(stack,id);
+        draft.stack=std::move(stack);
+        commit(scene);
+        return true;
+    }
     bool ownsHistory() const { return focused; }
     bool canHistory(bool redo) const;
     void history(bool redo,EditorScene&);

@@ -1,5 +1,9 @@
 #include "editor/mcpDispatcher.h"
 #include "editor/editorApp.h"
+#include "editor/brushAlphas.h"
+#include "editor/brushController.h"
+#include "editor/paintTools.h"
+#include "material/densityAuthoring.h"
 #include "editor/geometryPlacement.h"
 #include "compute/svo/csgTree.h"
 #include "assets/gltfMaterialImport.h"
@@ -665,6 +669,295 @@ Json moveEntities(EditorScene& scene, EditorUndo& undo, const std::vector<uint64
     return {{"ok",true},{"count",changes.size()}};
 }
 
+namespace pm = isolith::materials;
+namespace vf = core::fields;
+constexpr const char* fieldRoles[] = {"scalar","pair","color","weights","vegetation","colormap"};
+constexpr const char* terrainBrushes[] = {"raise","lower","smooth","flatten","level","noise","terrace",
+                                         "stamp","add","subtract","inflate","deflate","clayBuild"};
+constexpr const char* paintOperations[] = {"replace","erase","add","subtract","smooth","fill"};
+constexpr const char* paintBrushes[] = {"mask","terrain","colorize","distribution","vegetationColor"};
+
+Json layers(TerrainPanel& terrain, EditorScene& scene, const std::string& op, const Json& args) {
+    auto& stack = pm::current();
+    Json rows = Json::array();
+    if (op == "brush") return {{"ok",true},{"busy",terrain.busy()},{"message",terrain.lastStrokeMessage()}};
+    if (op == "sculptLayers") {
+        terrain.refreshLayers(scene);
+        for (auto& row : terrain.sculptLayers()) {
+            rows.push_back({{"id",std::to_string(row.id)},{"name",layerLabel(row)},{"order",row.order},
+                            {"visible",row.settings.visible},{"locked",row.settings.locked},
+                            {"type",row.kind == compute::svo::TerrainKind::Voxel ? "voxel" : "height"}});
+        }
+    } else if (op == "fields") {
+        for (auto& d : vf::library().list()) rows.push_back({
+            {"id",std::to_string(d.id)},{"name",d.name},{"role",fieldRoles[unsigned(d.role)]},
+            {"pitch",d.pitch()},{"locked",d.locked},{"visible",d.visible},{"channels",vf::channels(d.role)}});
+    } else if (op == "materials") {
+        for (auto& asset : stack.assets) {
+            Json row{{"id",std::to_string(asset.id)},{"name",asset.name},{"preset",asset.preset}};
+            if (args.value("verbose",false))
+                for (auto& p : pm::properties) row[p.key] = asset.params.*p.member;
+            rows.push_back(std::move(row));
+        }
+    } else {
+        const auto& source = op == "distributions" ? stack.distributions : op == "colors" ? stack.colors : stack.layers;
+        for (auto& r : source) {
+            Json row{{"id",std::to_string(r.id)},{"name",r.name},{"enabled",r.enabled},{"locked",r.locked},
+                     {"weight",r.weight},{"field",std::to_string(r.field)},{"channel",r.channel}};
+            if (op == "distributions") {
+                row["uri"] = r.uri;
+                row["exterior"] = r.exterior;
+                row["voxelPlacement"] = stack.voxelPlacement;
+            } else if (op == "layers") row["asset"] = std::to_string(r.asset);
+            rows.push_back(std::move(row));
+        }
+    }
+    if (args.contains("id")) {
+        auto id = std::to_string(uuid(args.at("id")));
+        for (auto& row : rows) if (row.at("id") == id) { row["ok"] = true; return row; }
+        throw std::invalid_argument("Unknown layer, field or material");
+    }
+    return page(args,std::move(rows));
+}
+
+Json authorLayer(EditorScene& scene, EditorUI& ui, const Json& args, bool create) {
+    const auto op = args.at("op").get<std::string>();
+    auto& db = vf::library();
+    auto id = create ? pm::newId() : uuid(args.at("id"));
+    if (op == "field") {
+        auto fieldDesc = create ? vf::Desc{} : db.get(id);
+        if (create) {
+            fieldDesc.name = display(args,"Mask");
+            fieldDesc.role = vf::Role(indexOf(fieldRoles,args.value("role","scalar")));
+            if (vf::channels(fieldDesc.role)>1) fieldDesc.format = vf::Format::RGBA8;
+            if (fieldDesc.role == vf::Role::Vegetation) fieldDesc.fallback[0] = .5f;
+            fieldDesc.resolution = field(args,"resolution",.25f,.00001f,100000);
+            id = db.create(fieldDesc);
+            require(id != 0,db.error());
+        } else {
+            require(fieldDesc.id && !fieldDesc.locked,"Unknown or locked field");
+            fieldDesc.name = display(args,fieldDesc.name);
+            fieldDesc.visible = args.value("visible",fieldDesc.visible);
+            if (!db.update(fieldDesc)) throw std::runtime_error(db.error());
+        }
+        scene.markDirty();
+        return {{"ok",true},{"id",std::to_string(id)}};
+    }
+    pm::Stack draft = pm::current();
+    if (op == "material") {
+        if (create) {
+            auto preset = pm::preset(args.value("preset",0u));
+            preset.id = id;
+            draft.assets.push_back(std::move(preset));
+        }
+        auto it = std::find_if(draft.assets.begin(),draft.assets.end(),[&](auto& material){ return material.id == id; });
+        require(it != draft.assets.end(),"Unknown geological material");
+        it->name = display(args,it->name);
+        for (auto& p : pm::properties)
+            it->params.*p.member = field(args,p.key,it->params.*p.member,p.minimum,p.maximum);
+    } else {
+        auto& rows = op == "distribution" ? draft.distributions : op == "colorLayer" ? draft.colors : draft.layers;
+        if (create) rows.push_back({id,op});
+        auto it = std::find_if(rows.begin(),rows.end(),[&](auto& row){return row.id == id;});
+        require(it != rows.end() && !it->locked,"Unknown or locked layer");
+        it->name = display(args,it->name);
+        it->enabled = args.value("enabled",it->enabled);
+        it->weight = field(args,"weight",it->weight,0,op=="colorLayer"?1.f:16.f);
+        if (args.contains("field")) {
+            auto d = db.get(uuid(args.at("field")));
+            require(d.id && paintColor(d.role) == (op == "colorLayer"),"Incompatible layer field");
+            it->field = d.id;
+            it->channel = args.value("channel",0u);
+            require(it->channel < unsigned(vf::channels(d.role)),"Invalid channel");
+            it->densityOverride = false;
+        }
+        if (op == "distribution") {
+            if (create || args.contains("uri")) {
+                auto uri = args.at("uri").get<std::string>();
+                auto* item = ui.contentBrowser().find(uri);
+                require(item && item->kind == AssetKind::Distribution,"Unknown distribution asset");
+                it->uri = uri;
+            }
+            it->exterior = args.value("exterior",it->exterior);
+            draft.voxelPlacement = args.value("voxelPlacement",draft.voxelPlacement);
+        } else {
+            if (op == "terrainLayer" && (create || args.contains("asset"))) it->asset = uuid(args.at("asset"));
+            if (create) require(it->field != 0,"A paint field is required");
+        }
+    }
+    require(ui.materialPanel().applyStack(scene,std::move(draft)),"Invalid assignment or unfinished UI material edit");
+    return {{"ok",true},{"id",std::to_string(id)}};
+}
+
+std::vector<Vec> readPath(const Json& args) {
+    auto& path = args.at("path");
+    require(path.is_array() && !path.empty() && path.size() <= 512,"Expected 1..512 world XYZ points");
+    std::vector<Vec> points;
+    for (auto& point : path) points.push_back(vec(Json{{"p",point}},"p"));
+    return points;
+}
+
+Json paintPath(EditorScene& scene, EditorUI& ui, const Json& args, PaintTool tool, bool erase) {
+    const auto path = readPath(args);
+    const auto id = uuid(args.at("id"));
+    auto& db = vf::library();
+    auto fieldId = id;
+    auto n = vec(args,"normal",{0,1,0});
+    vf::Brush brush;
+    brush.directMask = tool == PaintTool::Mask;
+    brush.op = erase ? vf::Op::Erase : vf::Op(indexOf(paintOperations,args.value("operation","replace")));
+    brush.mode = args.value("volume",false) ? vf::Mode::Volume : vf::Mode::Surface;
+    brush.radius = field(args,"radius",1,.001f,100);
+    brush.strength = field(args,"strength",1,0,1);
+    brush.spacing = field(args,"spacing",.25f,.05f,2);
+    brush.falloff = 1 - field(args,"hardness",.5f,0,1);
+    brush.alphaIndex = args.value("alpha",0);
+    require(brush.alphaIndex >= 0 && brush.alphaIndex < builtinAlphaCount,"Unknown alpha");
+    brush.alpha = builtinAlpha(brush.alphaIndex);
+    if (args.contains("value")) {
+        auto& v = args.at("value");
+        if (v.is_number()) brush.value.fill(number(v,0,1,"value"));
+        else {
+            require(v.is_array() && (v.size()==3 || v.size()==4),"Expected linear RGB or RGBA");
+            for (size_t i=0; i<v.size(); ++i) brush.value[i] = number(v[i],0,1,"value");
+        }
+    }
+    // Bound work before entering the synchronous field painter.
+    double stamps = 1;
+    for (size_t i=1; i<path.size(); ++i) {
+        using namespace DirectX;
+        stamps += XMVectorGetX(XMVector3Length(XMLoadFloat3(&path[i])-XMLoadFloat3(&path[i-1]))) /
+                  (brush.radius*brush.spacing);
+    }
+    require(stamps <= 512, "Split a long paint stroke into shorter paths");
+    if (brush.directMask) {
+        auto d = db.get(id);
+        require(d.id && d.visible && !d.locked,"Unknown, invisible or locked field");
+        auto channel = args.value("channel",0u);
+        require(channel < unsigned(vf::channels(d.role)),"Invalid channel");
+        brush.mask = 1u << channel;
+    } else {
+        auto draft = pm::current();
+        if (tool == PaintTool::Density) {
+            require(pm::prepareDensity(draft,id,false,db),"Cannot prepare independent density mask");
+            if (draft != pm::current() && !ui.materialPanel().applyStack(scene,draft)) {
+                for (auto& row : draft.distributions) if (row.id == id) db.remove(row.field);
+                throw std::runtime_error("Finish the current material edit first");
+            }
+        }
+        auto& rows = paintRows(tool,draft);
+        auto it = std::find_if(rows.begin(),rows.end(),[&](auto& row){ return row.id == id; });
+        require(it != rows.end() && editablePaintLayer(tool,*it,db,draft),"Layer cannot be painted");
+        fieldId = paintField(tool,*it);
+        brush.mask = colorTool(tool) ? 15u : 1u << it->channel;
+        if (tool == PaintTool::Density) brush.density = pm::densityMode(*it);
+    }
+    auto& painter = vf::painter();
+    require(painter.begin(fieldId,brush),"Brush rejected. Check locks and radius <= 24 times field pitch");
+    try {
+        for (auto p : path)
+            require(painter.move({p.x,p.y,p.z},{n.x,n.y,n.z}),"Paint stroke rejected");
+        require(painter.end(),"No field samples changed");
+    } catch (...) {
+        if (painter.active()) painter.end(true);
+        throw;
+    }
+    scene.markDirty();
+    return {{"ok",true},{"field",std::to_string(fieldId)}};
+}
+Json sculptPath(TerrainPanel& terrain, EditorScene& scene, const Json& args, const std::string& op,
+                compute::svo::TerrainDispatch dispatch, const TerrainPanel::Factory& sample) {
+    using namespace compute::svo;
+    using namespace DirectX;
+    auto path = readPath(args);
+    TerrainStroke stroke;
+    const auto selected = TerrainTool(indexOf(terrainBrushes,op));
+    const bool volume = args.value("voxel",selected != TerrainTool::Raise && selected != TerrainTool::Lower &&
+                                  selected != TerrainTool::Level && selected != TerrainTool::Terrace);
+    require(volume ? selected != TerrainTool::Raise && selected != TerrainTool::Lower &&
+                     selected != TerrainTool::Level && selected != TerrainTool::Terrace : selected <= TerrainTool::Stamp,
+            "Brush is incompatible with the requested sculpt representation");
+    stroke.layer = args.contains("layer") ? uuid(args.at("layer")) : 0;
+    stroke.order = args.value("order",1);
+    stroke.dispatch = std::move(dispatch);
+    TerrainDab dab;
+    dab.tool = selected;
+    const bool clay = selected == TerrainTool::ClayBuild;
+    dab.surfaceClay = clay && args.value("surface",true);
+    dab.radius = field(args,"radius",1,.01f,32);
+    dab.strength = field(args,"strength",1,0,100);
+    dab.hardness = field(args,"hardness",clay ? 0.f : .25f,0,1);
+    dab.falloff = field(args,"falloff",clay ? 3.f : 1.f,.1f,5);
+    dab.invert = args.value("invert",false);
+    dab.reference = field(args,"reference",path.front().y,-1.e6f,1.e6f);
+    dab.frequency = field(args,"frequency",1,.01f,100);
+    auto alpha = args.value("alpha",0);
+    require(alpha >= 0 && alpha < builtinAlphaCount,"Unknown alpha");
+    dab.projection.alpha = builtinAlpha(alpha);
+    dab.projection.ellipsoid = args.value("ellipsoid",false);
+    if (args.contains("normal")) {
+        auto n = vec(args,"normal");
+        require(XMVectorGetX(XMVector3LengthSq(XMLoadFloat3(&n))) > 1.e-8f,"Zero normal");
+        placement::Frame frame;
+        frame.follow({},n);
+        auto b = placement::point(frame.rotation().r[2]);
+        dab.projection.normal = {frame.normal.x,frame.normal.y,frame.normal.z};
+        dab.projection.tangent = {frame.tangent.x,frame.tangent.y,frame.tangent.z};
+        dab.projection.bitangent = {b.x,b.y,b.z};
+    }
+
+    auto append = [&](Vec point) {
+        require(stroke.dabs.size() < 4096,"Split a stroke exceeding 4096 dabs");
+        dab.center = {point.x,point.y,point.z};
+        stroke.dabs.push_back(dab);
+    };
+    append(path.front());
+    const float step = field(args,"spacing",.25f,.05f,2)*dab.radius;
+    float remaining = step;
+    for (size_t i = 1; i < path.size(); ++i) {
+        auto start = XMLoadFloat3(&path[i-1]);
+        auto delta = XMLoadFloat3(&path[i])-start;
+        float length = XMVectorGetX(XMVector3Length(delta));
+        for (; remaining <= length && length > 0; remaining += step)
+            append(placement::point(start + delta*(remaining/length)));
+        remaining -= length;
+    }
+    const auto count = stroke.dabs.size();
+    require(terrain.submitStroke(scene,std::move(stroke),volume,volume ? sample(false) : TerrainSampler{}),
+            "Brush busy or no editable sculpt target");
+    return {{"ok",true},{"state","queued"},{"dabs",count}};
+}
+
+Json strokeCommand(EditorScene& scene, EditorUI& ui, TerrainPanel& terrain, const Json& args,
+                   compute::svo::TerrainDispatch dispatch, const TerrainPanel::Factory& sample) {
+    auto op = args.at("op").get<std::string>();
+    require(!terrain.busy() && terrain.controller().canSwitch(),"Brush Manager is busy");
+    if (op == "undo" || op == "redo") {
+        const auto family = args.at("family").get<std::string>();
+        const bool redo = op == "redo";
+        if (family == "terrain") {
+            require(terrain.submitHistory(scene,redo),"Terrain writer busy");
+            return {{"ok",true},{"state","queued"}};
+        }
+        if (family == "field") {
+            auto& painter = vf::painter();
+            require(redo ? painter.redo() : painter.undo(),"Field history unavailable");
+            scene.markDirty();
+        } else {
+            auto& panel = ui.materialPanel();
+            require(family == "material" && panel.canHistory(redo),"Material history unavailable");
+            auto revision = pm::revision();
+            panel.history(redo,scene);
+            require(pm::revision() != revision,"Material history rejected");
+        }
+        return {{"ok",true}};
+    }
+    if (op == "eraseVegetation") return paintPath(scene,ui,args,PaintTool::Density,true);
+    if (std::find(std::begin(paintBrushes),std::end(paintBrushes),op) != std::end(paintBrushes))
+        return paintPath(scene,ui,args,PaintTool(indexOf(paintBrushes,op)),false);
+    return sculptPath(terrain,scene,args,op,std::move(dispatch),sample);
+}
+
 Json authorSchemas() {
     return {
         {"ok",true},{"id","decimal UUID string"},{"units","metres, degrees XYZ"},
@@ -673,7 +966,11 @@ Json authorSchemas() {
                    {"radius",{.05,100}},{"height",{.1,400}},{"rock",{{"radius",{.25,100}},{"seed","uint32"}}},
                    {"cone",{"lowerRadius","upperRadius","height"}},{"torus",{"majorRadius","minorRadius"}},
                    {"spline",{{"points","local XYZ[2..128]"},{"profile",{"Circle","Ellipse","Rectangle","Rounded rectangle","Trapezoid","Arch","Ribbon"}}}}}},
-        {"get",{{"op",{"list","get"}},{"filter",{"name","type","offset","limit"}},{"read",{"id","fields","verbose","space"}}}},
+        {"stroke",{{"sculpt",terrainBrushes},{"paint",paintBrushes},{"operation",paintOperations},
+                   {"path","1..512 world XYZ points"},{"spacing",{.05,2}},{"alpha",{0,9}},
+                   {"extra",{"eraseVegetation","undo","redo"}}}},
+        {"layers",{{"createOrSet",{"field","terrainLayer","material","distribution","colorLayer"}},{"roles",fieldRoles}}},
+        {"get",{{"op",{"list","get","fields","materials","distributions","colors","layers","sculptLayers","brush"}},{"filter",{"name","type","offset","limit"}},{"read",{"id","fields","verbose","space"}}}},
         {"select",{{"op",{"replace","current","clear"}},{"targets",{"id","ids","selection"}},{"saveAs","selection name"}}},
         {"set",{"id","name","enabled","csg","blendRadius","shape parameters","material parameters"}},
         {"delete",{"id","subtree (required for hierarchy)"}},
@@ -696,6 +993,17 @@ nlohmann::json McpDispatcher::author(const std::string& tool, const nlohmann::js
     if (tool == "inspect") return authorSchemas();
     require(!scene.fileBusy(),"Scene I/O in progress");
     if (tool == "get" && op == "list") return catalog(scene,browser,args,false);
+    if (tool == "get" && (op == "fields" || op == "materials" || op == "distributions" ||
+                          op == "colors" || op == "layers" || op == "sculptLayers" || op == "brush"))
+        return layers(app.terrainPanel,scene,op,args);
+    if (tool == "stroke")
+        return strokeCommand(scene,app.editorUI,app.terrainPanel,args,app.brushDispatch,
+                             [&](bool live) { return app.terrainSampler(live); });
+    if ((tool == "create" || tool == "set") && (op == "field" || op == "material" || op == "distribution" ||
+                                                op == "terrainLayer" || op == "colorLayer")) {
+        require(!app.terrainPanel.busy(),"Terrain writer busy");
+        return authorLayer(scene,app.editorUI,args,tool == "create");
+    }
     if (tool == "create" && op != "staticMesh" && op != "meshSolid")
         return createPrimitive(scene,undo,Kind(indexOf(shapes,op)),args);
     if (tool == "asset" || tool == "create") {

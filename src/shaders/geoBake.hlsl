@@ -6,6 +6,7 @@ bool geoGranite() { return Fields.Load(4)!=0; }
 #include "geoFieldWeights.hlsli"
 #ifdef GEO_AUTHORED
 #include "geoAsset.hlsli"
+#include "geoAlbedo.hlsli"
 #endif
 // The generator and its site anchors share one scaled coordinate system.
 // Sample the editable field back in world metres, never in tiled coordinates.
@@ -43,6 +44,9 @@ void Bake(uint3 group:SV_GroupID,uint threadID:SV_GroupIndex) {
     uint count=Fields.Load(8);
 #endif
     GeoSample s=geoGenerate(p*geoBump.w,w,meta.y,count,asfloat(Fields.Load4(16)));
+#ifdef GEO_AUTHORED
+    s.albedo=terrainColor(s.albedo,p);
+#endif
     uint address=64*meta.x+lane;
     uint color=geoPack(float4(pow(saturate(s.albedo),1./2.2),0))|(s.paletteID<<24);
     RWRawBuffers[materialId].Store4(address*16,uint4(color,0xff808080,geoPack(w),s.cellID));

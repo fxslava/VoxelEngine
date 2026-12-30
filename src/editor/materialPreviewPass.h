@@ -20,13 +20,14 @@ struct BakeData {
     unsigned seed, octaves;
     float radius;
     unsigned shape;
+    std::array<float,4> deposits;
 };
 struct Constants {
     BakeData bake;
     Camera view;
     float w,h,atlasSize;
 };
-static_assert(sizeof(BakeData)==1152 && sizeof(Constants)==1188);
+static_assert(sizeof(BakeData)==1168 && sizeof(Constants)==1204);
 inline BakeData snapshot() {
     const auto& s=wave6::settings;
     const auto& a=request.asset;
@@ -36,6 +37,7 @@ inline BakeData snapshot() {
     size_t i=0;
     for(const auto& item:isolith::materials::properties)
         data.params[i++]=a.params.*item.member;
+    for(int j=0;j<3;j++) data.deposits[j]=a.deposits[j]?1.f:0.f;
     return data;
 }
 

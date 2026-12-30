@@ -62,12 +62,14 @@ float4 geoBlend(float3 world) {
             a.detail+=w*asfloat(Fields.Load4(row+48));
             a.shade+=w*asfloat(Fields.Load3(row+64));
             octaves+=w*Fields.Load(row+96);
+            a.enabled+=w*asfloat(Fields.Load3(row+100));
         }
     }
     geoSurfaceMass=mass;
     float scale=rcp(max(1.,mass));
     geoOctaves=min(Fields.Load(8),uint(round(octaves*scale)));
     geoTuning.granite=a.granite*scale;
+    geoTuning.enabled=a.enabled*scale;
     geoTuning.morph=a.morph*scale;
     geoTuning.deposits=a.deposits*scale;
     geoTuning.gravel=a.gravel*scale;

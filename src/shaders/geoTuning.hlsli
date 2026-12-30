@@ -10,6 +10,7 @@ struct GeoTuning {
     float4 detail;    // fine detail, noise scale, persistence, height
     float3 shade;     // normal strength, AO strength, AO radius
     float granite;
+    float3 enabled;
 };
 static GeoTuning geoTuning;
 #define GEO_FACTOR(member) geoTuning.member

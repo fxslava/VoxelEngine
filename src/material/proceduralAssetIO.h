@@ -33,7 +33,7 @@ inline Json encode(const Asset& asset) {
     }
     return {{"type","ISOLITH.ProceduralMaterial"},{"version",2},
             {"id",core::uuidToString(asset.id)},{"name",asset.name},{"preset",asset.preset},
-            {"parameters",values},{"octaves",asset.octaves},{"palette",std::move(components)}};
+            {"parameters",values},{"deposits",asset.deposits},{"octaves",asset.octaves},{"palette",std::move(components)}};
 }
 inline Asset decode(const Json& source) {
     const auto& version=source.at("version");
@@ -41,6 +41,7 @@ inline Asset decode(const Json& source) {
         throw std::invalid_argument("Unsupported procedural material asset");
     Asset asset=preset(index(source.at("preset"),6));
     asset.id=identity(source.at("id"));
+    asset.deposits=source.value("deposits",asset.deposits);
     asset.name=source.at("name").get<std::string>();
     for(auto p:properties) asset.params.*p.member=source.at("parameters").at(p.key).get<float>();
     const auto& palette=source.at("palette");

@@ -465,6 +465,13 @@ GeoObject geoDeposit(float3 p,GeoObject rock,float loose,float rounding,float sa
         if(best.h>(best.key==0?1.:maxStone)/frequency+1.e-7) break;
 #endif
         float gain=j==0?saturate(loose-sand):(j==1?loose:1.);
+#ifdef GEO_AUTHORED
+        if((j%5==0 ? geoTuning.enabled.x : geoTuning.enabled.y)<=0.) {
+            frequency*=1.94;
+            if(j>=2) gaps*=.48;
+            continue;
+        }
+#endif
 #ifndef GEO_UNPRUNED
         if(gain>0.)
 #endif
@@ -483,7 +490,7 @@ GeoObject geoDeposit(float3 p,GeoObject rock,float loose,float rounding,float sa
     float depth=max(0.,level+bank)/rate;
     float top=bed+depth;
     float exposed=max(0.,best.h-top);
-    if(depth>0. && exposed<1.9*grainSize) {
+    if(depth>0. && exposed<1.9*grainSize && GEO_FACTOR(enabled.z)>0. && GEO_FACTOR(gravel.w)>0.) {
         float fill=smoothstep(-.4,.4,(top-best.h)/grainSize);
         float retention=1.-smoothstep(.0,1.9,exposed/grainSize);
         float rise=0.;
@@ -619,7 +626,11 @@ GeoSample geoGenerate(float3 world,float4 weights,uint seed,uint octaves,float4 
         rock.h-=bands.y;
     }
     GeoObject winner=rock;
-    if(controls.deposit>0.) {
+    if(controls.deposit>0. && GEO_FACTOR(deposits.w)>0.
+#ifdef GEO_AUTHORED
+       && any(geoTuning.enabled>0.)
+#endif
+    ) {
         // Previously a partial loose weight L lifted the rock by
         // .17*(1-L-L*L), suppressing most mixed scree and sand. Interpolate
         // erosion directly. Fade the winning relief from the intact rock

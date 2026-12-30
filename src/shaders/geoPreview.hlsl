@@ -13,6 +13,7 @@ cbuffer PreviewData : register(b4) {
     uint seed, octaves;
     float radius;
     uint shape;
+    float4 enabledDeposits;
     float2 orientation, lightAngles;
     uint viewShape;
     float zoom;
@@ -61,6 +62,7 @@ void BakeSample(uint3 id:SV_DispatchThreadID) {
     geoTuning.gravel=gravel;
     geoTuning.detail=detail;
     geoTuning.shade=shading;
+    geoTuning.enabled=enabledDeposits.xyz;
     geoTuning.granite=preset==5?1.:0.;
     float4 w=float4(preset==1 || preset==5,preset==2,preset==3,preset==4);
     float3 local=sampleDirection(texel);

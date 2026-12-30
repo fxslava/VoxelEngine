@@ -73,7 +73,8 @@ struct Asset {
     Parameters params;
     std::array<Component,4> palette;
     unsigned octaves=20;
-    auto values() const { return std::tie(id,name,preset,params,palette,octaves); }
+    std::array<bool,3> deposits{true,true,true};
+    auto values() const { return std::tie(id,name,preset,params,palette,octaves,deposits); }
 };
 struct Calibration {
     std::array<float,3> gain{1,1,1},bias{};

@@ -1105,6 +1105,11 @@ namespace editor {
                 auto* authored=world.ctx().find<isolith::materials::Stack>();
                 auto stack=authored ? std::move(*authored) : isolith::materials::migrate(
                     core::fields::geology::bindings(fields),wave6::settings.granite);
+                if(!authored && world.ctx().contains<material::MountainSample>() && reader && color) {
+                    namespace pm=isolith::materials;
+                    stack.distributions.push_back({pm::newId(),"Grass",0,0,0,1,true,false,pm::grassUri});
+                    stack.colors.push_back({pm::newId(),"Surface color",0,0,0,1,false});
+                }
                 LOG_INFO("[Procedural] {} {} assets, {} assignments, fallback={}",
                          authored?"Loaded":"Migrated",stack.assets.size(),stack.layers.size(),
                          core::uuidToString(stack.fallback));

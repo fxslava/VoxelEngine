@@ -13,6 +13,25 @@ namespace {
         return false;
     };
 
+    TEST(TerrainPublication, RetainedSurfaceRequiresDisjointSweptCoverageAcrossAllPendingEdits) {
+        TerrainSweepGuard guard;
+        const Double3 a{1,1,1},b{2,2,2};
+        EXPECT_FALSE(guard.unchanged(a,b));
+        guard.include({4,4,4},{6,6,6},1);
+        EXPECT_TRUE(guard.unchanged(a,b));
+        EXPECT_FALSE(guard.unchanged(a,{3,3,3})); // includes halo
+        EXPECT_FALSE(guard.unchanged(a,{10,10,10})); // sweep, not just endpoint
+        guard.include({1,1,1},{2,2,2},1);
+        EXPECT_FALSE(guard.unchanged(a,b));
+        EXPECT_FALSE(guard.unchanged({5,5,5},{6,6,6}));
+        EXPECT_TRUE(guard.unchanged({9,9,9},{10,10,10}));
+        guard.invalidateAll();
+        guard.include({1,1,1},{2,2,2},1);
+        EXPECT_FALSE(guard.unchanged({9,9,9},{10,10,10}));
+        guard={};
+        EXPECT_FALSE(guard.unchanged(a,b));
+    }
+
     TEST(TerrainPublication, ChangedSourceCoalescesAndPreservesLastCoverage) {
         TerrainPublication tracker;
         EXPECT_TRUE(tracker.state(cave).guarded);

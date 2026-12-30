@@ -219,6 +219,7 @@ public:
 };
 
 struct Page {
+    TerrainSweepGuard changes;
     uint64_t rawRevision=0, token=0;
     size_t bytes = 0;
     uint64_t retryAfter = 0;
@@ -280,6 +281,18 @@ struct TerrainContact::Runtime {
     void observe(ChunkKey key,Page& page,bool invalidate) {
         const auto raw=collisionRevision(*source,key);
         if (!page.token || invalidate || page.rawRevision!=raw) {
+            if(!page.token || page.rawRevision!=raw || globalChange) page.changes.invalidateAll();
+            else if(invalidate) {
+                const auto domain=footprint(key);
+                // The old-to-new CSG hull includes the smooth blend and density
+                // band. Also protect adjacent cells and the positive owners.
+                const auto margin=2*std::ldexp(grid.pitch,int(key.lod));
+                for(const auto& region:model.dirtyRects()) {
+                    if(!compute::svo::boundsOverlap(domain,region)) continue;
+                    auto a=region.min,b=region.max;
+                    page.changes.include({a.x,a.y,a.z},{b.x,b.y,b.z},margin);
+                }
+            }
             page.rawRevision=raw;
             page.token=++serial;
             page.retryAfter=0;
@@ -465,6 +478,7 @@ struct TerrainContact::Runtime {
                 peak=std::max(peak,bytes);
                 page.bytes=cost;
                 page.field=std::move(r.field);
+                page.changes={};
                 return true;
             });
             gate.unlock();
@@ -592,7 +606,12 @@ struct TerrainContact::Runtime {
                     auto it=pages.find(k);
                     if (it==pages.end()) return false;
                     auto s=publication.state(k);
-                    if (s.guarded || s.installed==Occupancy::Missing || s.installedRevision!=it->second.token ||
+                    // A sub-page procedural edit cannot freeze travel elsewhere
+                    // in this page. Sweep against the retained shape only where
+                    // every change since installation has disjoint support.
+                    const bool retained=s.stale && it->second.changes.unchanged(lo,hi);
+                    if (s.installed==Occupancy::Missing ||
+                        (!retained && (s.guarded || s.installedRevision!=it->second.token)) ||
                         it->second.rawRevision!=collisionRevision(*source,k)) {
                         if (reason && (it->second.retryAfter>frame || (!composed && needsSnapshot(k))))
                             *reason=Status::Unavailable;

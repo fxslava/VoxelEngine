@@ -560,7 +560,12 @@ namespace editor {
                 ImGui::TextUnformatted(entry.displayName.c_str());
                 ImGui::Separator();
                 ImGui::TextDisabled("%s", entry.relativePath.c_str());
-                ImGui::TextDisabled("%s  |  %s", kindLabel(entry.kind), sizeText);
+                if (entry.embedded) {
+                    const auto& mesh=*entry.embedded;
+                    ImGui::Text("%zu vertices   %zu triangles",mesh.positions.size(),mesh.indices.size()/3);
+                    ImGui::TextDisabled("%.3g x %.3g x %.3g m",mesh.maximum.x-mesh.minimum.x,
+                        mesh.maximum.y-mesh.minimum.y,mesh.maximum.z-mesh.minimum.z);
+                } else ImGui::TextDisabled("%s  |  %s", kindLabel(entry.kind), sizeText);
                 ImGui::TextColored(badge.color, "%s", badge.text);
                 if (entry.kind == AssetKind::Geology) {
                     ImGui::TextDisabled("Double-click to edit, or drag onto a terrain layer.");

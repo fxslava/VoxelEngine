@@ -48,10 +48,22 @@ def execute(name, folder, reload=False):
            "--terrain-script", script_path, "--capture-dir", stage]
     if not reload:
         cmd += ["--save-scene", scene, "--save-after", 101]
+    run_editor(cmd, stage, name, mode)
+    if reload:
+        assert (folder / "after.obj").read_bytes() == (folder / "reload.obj").read_bytes()
+    else:
+        assert scene.exists()
+        assert (folder / "before.obj").read_bytes() == (folder / "undo.obj").read_bytes()
+        assert (folder / "before.obj").read_bytes() != (folder / "after.obj").read_bytes()
+
+
+def run_editor(cmd, stage, name, mode, **extra):
+    private = stage / "private"
     env = {k:v for k,v in os.environ.items() if not k.startswith("ISOLITH_")}
     env.update(TEMP=str(private), TMP=str(private), LOCALAPPDATA=str(private), APPDATA=str(private),
                ISOLITH_ASSET_MAP=str(runtime / "assets.tsv"), ISOLITH_PROFILE="integrated",
                ISOLITH_MESH_MIB="512", ISOLITH_CAMERA_LIGHT="1", ISOLITH_VG_ALLOCATOR="2")
+    env.update(extra)
     start = time.monotonic()
     peak = 0
     with (stage / "console.txt").open("wb") as stream:
@@ -73,12 +85,6 @@ def execute(name, folder, reload=False):
     (stage / "run.json").write_text(json.dumps(stats, indent=2))
     if child.returncode or "Frame limit reached" not in text or "[error]" in text:
         raise RuntimeError(f"Check {stage}/engine.log")
-    if reload:
-        assert (folder / "after.obj").read_bytes() == (folder / "reload.obj").read_bytes()
-    else:
-        assert scene.exists()
-        assert (folder / "before.obj").read_bytes() == (folder / "undo.obj").read_bytes()
-        assert (folder / "before.obj").read_bytes() != (folder / "after.obj").read_bytes()
 
 
 def main():

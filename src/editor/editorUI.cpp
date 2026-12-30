@@ -154,7 +154,8 @@ namespace editor {
         if (kProceduralEditor) {
             grid.enabled = false;
             showGeometryCache = showStatistics = false;
-            showContentBrowser = core::graphicsOption("ISOLITH_MATERIAL_EDITOR",0,0,1) ||
+            showContentBrowser = core::graphicsOption("ISOLITH_GEO_DIRECT",0,0,1) ||
+                core::graphicsOption("ISOLITH_MATERIAL_EDITOR",0,0,1) ||
                 core::graphicsOption("ISOLITH_MATERIAL_DEMO",0,0,1) ||
                 core::graphicsOption("ISOLITH_MATERIAL_STRESS",0,0,2000);
             showConsole = false;

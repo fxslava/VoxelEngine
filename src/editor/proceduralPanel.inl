@@ -1,5 +1,6 @@
 #include "editor/proceduralPanel.h"
 #include "material/contract.h"
+#include "material/terrainColor.h"
 #include "core/geologyFields.h"
 #include "material/proceduralAssetIO.h"
 #include "editor/materialPreview.h"
@@ -188,7 +189,7 @@ void ProceduralPanel::assign(Id field,bool distribution) {
     const auto& asset=*mat::find(draft.stack,draft.asset);
     draft.layer=mat::newId();
     if(distribution)
-        draft.stack.distributions.insert(draft.stack.distributions.begin(),Assignment{draft.layer,"Vegetation",0,field});
+        draft.stack.distributions.insert(draft.stack.distributions.begin(),Assignment{draft.layer,"Grass",0,field,0,1,true,false,mat::grassUri});
     else draft.stack.layers.insert(draft.stack.layers.begin(),Assignment{draft.layer,asset.name,asset.id,field});
     ImGui::MarkIniSettingsDirty();
 }
@@ -388,6 +389,11 @@ void ProceduralPanel::parameters() {
     static_assert(std::size(labels)==std::size(mat::properties));
     for(unsigned group=0;group<std::size(titles);group++) {
         if(section(group+1,titles[group])) {
+            if(group==2) {
+                ImGui::Checkbox("Coarse gravel",&asset.deposits[0]);
+                ImGui::Checkbox("Fine gravel",&asset.deposits[1]);
+                ImGui::Checkbox("Sand and grains",&asset.deposits[2]);
+            }
             if(group==3) {
                 int octaves=int(asset.octaves);
                 if(ImGui::SliderInt("Octaves",&octaves,1,20,"%d",ImGuiSliderFlags_AlwaysClamp))
@@ -457,13 +463,81 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
         if(auto* row=activeRow()) w.chooseLayer(row->id,row->field,row->channel,row->locked);
         ImGui::MarkIniSettingsDirty();
     };
-    for(bool distribution:{false,true}) {
-        auto& rows=distribution ? stack.distributions : stack.layers;
-        ImGui::PushID(int(distribution));
+    ImGui::Checkbox("Normalize geological weights",&stack.normalize);
+    ImGui::SetItemTooltip("Redistribute unlocked weights and default coverage on a common voxel grid. Disable for independent grids.");
+    if(ImGui::CollapsingHeader("Palette matching")) {
+        struct Candidate { mat::Stack original,matched; int method=0; unsigned count=0; bool preview=false; };
+        static Candidate candidate;
+        static uint64_t owner=0;
+        if(owner!=document) {candidate={}; owner=document;}
+        if(ImGui::Combo("Method",&candidate.method,"Mean color matching\0Color distribution matching\0"))
+            candidate.count=0;
+        auto map=core::masks::view().colormap;
+        if(!map) ImGui::TextDisabled("A source surface colormap is required.");
+        ImGui::BeginDisabled(!map);
+        if(ImGui::Button("Calculate") && map) {
+            candidate.original=candidate.matched=stack;
+            candidate.preview=false;
+            candidate.count=0;
+            try {
+                candidate.count=mat::calibrate(candidate.matched,mat::SourceSurface(*map),
+                    core::fields::library(),candidate.method!=0);
+                notice=candidate.count ? "" : "Insufficient covered source samples.";
+            } catch(const std::exception& e) {notice=e.what();}
+        }
+        ImGui::EndDisabled();
+        const bool ready=candidate.count && candidate.original==stack;
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!ready);
+        ImGui::Checkbox("Preview",&candidate.preview);
+        if(ready && candidate.preview) {
+            ImGui::TextDisabled("%u matched. Source palette / calibrated",candidate.count);
+            auto compare=[&](Id id,const mat::Calibration& t,const char* name) {
+                auto source=mat::find(stack,id);
+                ImGui::TextUnformatted(name);
+                auto swatches=[](const Asset& a) {
+                    for(auto& m:a.palette.front()) {
+                        ImGui::SameLine();
+                        ImGui::ColorButton("##mineral",{std::sqrt(m.rgb[0]),std::sqrt(m.rgb[1]),std::sqrt(m.rgb[2]),1},
+                            ImGuiColorEditFlags_NoTooltip|ImGuiColorEditFlags_NoDragDrop,{12,14});
+                    }
+                };
+                ImGui::TextUnformatted("A"); swatches(*source);
+                ImGui::TextUnformatted("B"); swatches(mat::calibrated(*source,t));
+            };
+            compare(stack.fallback,candidate.matched.baseCalibration,"Default");
+            for(auto& a:candidate.matched.layers) compare(a.asset,a.calibration,a.name.c_str());
+        }
+        if(ImGui::Button("Apply calibration") && ready) {stack=candidate.matched; candidate.count=0;}
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if(ImGui::Button("Reset")) {mat::resetCalibration(stack); candidate.count=0;}
+        if(ImGui::Button("Bake into copies")) {
+            auto bake=[&](Id& id,mat::Calibration& t) {
+                if(t==mat::Calibration{} || stack.assets.size()>=4096) return;
+                auto asset=mat::calibrated(*mat::find(stack,id),t);
+                id=asset.id=mat::newId();
+                asset.name=asset.name.substr(0,490)+" (calibrated)";
+                stack.assets.push_back(std::move(asset));
+                t={};
+            };
+            bake(stack.fallback,stack.baseCalibration);
+            for(auto& row:stack.layers) bake(row.asset,row.calibration);
+        }
+    }
+    for(int kind=0;kind<3;kind++) {
+        const bool distribution=kind==1,color=kind==2;
+        auto& rows=color?stack.colors:distribution ? stack.distributions : stack.layers;
+        ImGui::PushID(kind);
         const auto limit=distribution?1024u:mat::maxLayers;
         ImGui::BeginDisabled(rows.size()>=limit);
-        if(ImGui::Button(distribution?"+ Distribution layer":"+ Geological layer")) {
-            assign(core::fields::library().get(core::fields::overlay().selected).id,distribution);
+        if(ImGui::Button(color?"+ Colorization layer":distribution?"+ Distribution layer":"+ Geological layer")) {
+            auto d=core::fields::library().get(core::fields::overlay().selected);
+            const bool rgb=d.role==core::fields::Role::Color || d.role==core::fields::Role::Colormap;
+            if(color) {
+                draft.layer=mat::newId();
+                rows.push_back({draft.layer,"Colorization",0,rgb?d.id:0});
+            } else assign(rgb?0:d.id,distribution);
             inspect();
         }
         ImGui::EndDisabled();
@@ -479,7 +553,7 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
             const bool linked=row.id==w.selection.layer;
             const bool clicked=ImGui::Selectable(row.name.c_str(),linked);
             if(linked && w.scrollLayer) { ImGui::SetScrollHereY(.5f); w.scrollLayer=false; }
-            const bool assigned=distribution ? dropDistribution(row.uri) : dropMaterial(row.asset);
+            const bool assigned=!color && (distribution ? dropDistribution(row.uri) : dropMaterial(row.asset));
             if(clicked && linked && !assigned) {
                 draft.layer=0;
                 viewport.clearPrimary();
@@ -488,7 +562,7 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
                 inspect();
             }
             const auto field=core::fields::library().get(row.field);
-            ImGui::SetItemTooltip("%s  /  %s  [%s]",distribution ? row.uri.c_str() :
+            ImGui::SetItemTooltip("%s  /  %s  [%s]",color ? "Colorization" : distribution ? row.uri.c_str() :
                 mat::find(stack,row.asset)->name.c_str(),field.id?field.name.c_str():"Unbound",channelNames[row.channel]);
             ImGui::PopID();
         }
@@ -503,15 +577,44 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
         return;
     }
     auto& row=*active;
-    const bool distribution=!row.asset;
-    auto& rows=distribution?draft.stack.distributions:draft.stack.layers;
-    ImGui::SeparatorText(distribution?"Distribution layer":"Geological layer");
+    const bool color=std::any_of(draft.stack.colors.begin(),draft.stack.colors.end(),[&](auto& a){return &a==active;});
+    const bool distribution=!row.asset && !color;
+    auto& rows=color?draft.stack.colors:distribution?draft.stack.distributions:draft.stack.layers;
+    ImGui::SeparatorText(color?"Colorization layer":distribution?"Distribution layer":"Geological layer");
     ImGui::PushID(core::uuidToString(row.id).c_str());
     editName("Layer",row.name);
-    if(distribution) {
+    auto isColor=[](auto role){return role==core::fields::Role::Color || role==core::fields::Role::Colormap;};
+    if(color) {
+        auto d=core::fields::library().get(row.field);
+        if(ImGui::BeginCombo("Color field",d.id?d.name.c_str():(row.field?"Missing":"Source colormap"))) {
+            if(ImGui::Selectable("Source colormap",!row.field)) row.field=0;
+            for(auto& f:core::fields::library().list()) if(isColor(f.role))
+                if(ImGui::Selectable(f.name.c_str(),row.field==f.id)) row.field=f.id;
+            ImGui::EndCombo();
+        }
+        if(row.field && ImGui::Button("Paint color")) paint(row,terrain,viewport);
+        int mode=int(row.blend);
+        if(ImGui::Combo("Blend",&mode,"Multiply\0Overlay\0Transfer color\0Replace\0Low-frequency match\0")) {
+            row.blend=mat::Blend(mode);
+            row.luminance=mode==2?0.f:1.f;
+        }
+        slider("Color strength",row.chroma,0,1);
+        if(mode!=2) slider("Luminance",row.luminance,0,1);
+        if(!row.field) {
+            slider("Depth (m)",row.reach,0,256);
+            slider("Edge falloff",row.falloff,0,1);
+        }
+        bool materialFilterActive=row.material!=0;
+        if(ImGui::Checkbox("Filter material",&materialFilterActive)) row.material=materialFilterActive?draft.stack.fallback:0;
+        if(row.material) {
+            chooseAsset("Material",row.material);
+            ImGui::Checkbox("Exclude",&row.exclude);
+        }
+    } else if(distribution) {
         const auto* asset=catalogue->find(row.uri);
         const char* label=asset?asset->displayName.c_str():(row.uri.empty()?"None":row.uri.c_str());
         if(ImGui::BeginCombo("Asset",label)) {
+            if(ImGui::Selectable("Grass (built-in)",row.uri==mat::grassUri)) row.uri=mat::grassUri;
             if(ImGui::Selectable("None",row.uri.empty())) row.uri.clear();
             for(auto& entry:catalogue->entries()) {
                 if(entry.kind!=AssetKind::Technical && entry.kind!=AssetKind::Mesh) continue;
@@ -523,6 +626,7 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
         }
         dropDistribution(row.uri);
     } else {
+        ImGui::Checkbox("Lock weight",&row.locked);
         chooseAsset("Material",row.asset);
         dropMaterial(row.asset);
         if(ImGui::SmallButton("Edit material")) {
@@ -530,32 +634,34 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
             open=reveal=true;
         }
     }
-    auto mask=core::fields::library().get(row.field);
-    if(ImGui::BeginCombo("Mask",mask.id?mask.name.c_str():(row.field?"Missing field":"None"))) {
-        if(ImGui::Selectable("None",!row.field)) { row.field=0; row.channel=0; }
+    auto& maskId=color ? row.mask : row.field;
+    auto mask=core::fields::library().get(maskId);
+    if(ImGui::BeginCombo("Mask",mask.id?mask.name.c_str():(maskId?"Missing field":"None"))) {
+        if(ImGui::Selectable("None",!maskId)) { maskId=0; row.channel=0; }
         for(const auto& field:core::fields::library().list()) {
+            if(isColor(field.role)) continue;
             ImGui::PushID(core::uuidToString(field.id).c_str());
-            if(ImGui::Selectable(field.name.c_str(),row.field==field.id)) {
-                row.field=field.id;
+            if(ImGui::Selectable(field.name.c_str(),maskId==field.id)) {
+                maskId=field.id;
                 row.channel=0;
             }
             ImGui::PopID();
         }
-        mask=core::fields::library().get(row.field);
+        mask=core::fields::library().get(maskId);
         ImGui::EndCombo();
     }
     const int count=mask.id?core::fields::channels(mask.role):0;
-    ImGui::BeginDisabled(count==0);
+    ImGui::BeginDisabled(count==0 || row.locked);
     int channel=int(row.channel);
     ImGui::SetNextItemWidth(60);
     if(ImGui::Combo("##Channel",&channel,channelNames,count)) row.channel=unsigned(channel);
     ImGui::SameLine();
     ImGui::Checkbox("Invert",&row.invert);
     ImGui::SameLine();
-    if(ImGui::Button("Paint mask")) paint(row,terrain,viewport);
+    if(ImGui::Button("Paint mask") && terrain) terrain->activateFieldMask(viewport,maskId,row.channel);
     ImGui::EndDisabled();
-    if(!count || int(row.channel)>=count) ImGui::TextDisabled("Select a mask and a valid channel.");
-    slider("Weight",row.weight,0,16);
+    if((maskId || (!distribution && !color)) && (!count || int(row.channel)>=count)) ImGui::TextDisabled("Select a mask and a valid channel.");
+    slider(color?"Opacity":distribution?"Density":"Weight",row.weight,0,color?1.f:16.f);
     const auto index=size_t(&row-rows.data());
     ImGui::BeginDisabled(index==0);
     if(ImGui::Button("Up") && index) std::swap(rows[index],rows[index-1]);

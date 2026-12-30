@@ -66,10 +66,10 @@ uint bakeGrassRoot(Instance plant,uint rootXZ,uint old,inout uint3 samples,
     float coverage,dy;
     float3 rgb=colorSample(pos,coverage,dy,missing,attached);
     pending=pending || missing;
-#ifdef GRASS_TRACE_WRITES
+    // Keep Generate identical with and without CSV output. On the RTX 5070
+    // the counter-free variant failed at DX12 pipeline creation.
     int2 pixel;
     if(!distributionPixel(pos,pixel)) InterlockedAdd(stats[attached ? 32 : 33],1);
-#endif
     if(!attached) rgb=sceneFallback;
     [branch] if(albedoEdit.buckets) {
         float4 edit=correction(albedoEdit,pos,0);
@@ -79,9 +79,7 @@ uint bakeGrassRoot(Instance plant,uint rootXZ,uint old,inout uint3 samples,
     [branch] if(materialRefinement>0 && w6Grid.w>0 && !rejected) {
         refined=refineRoot(pos,rgb);
         pending=pending || !refined;
-#ifdef GRASS_TRACE_WRITES
         if(!refined) InterlockedAdd(stats[35],1);
-#endif
     }
     if(refined) samples.x++;
     else if(attached) samples.y++;
@@ -238,9 +236,7 @@ void Generate(uint3 groupId : SV_GroupID,uint lane : SV_GroupIndex) {
         }
         if(!legacyTint) {
             uint stamp=blending ? 0 : (pending ? waiting : ready);
-#ifdef GRASS_TRACE_WRITES
             if(blending) InterlockedAdd(stats[34],1);
-#endif
             if(lod==0) plant.stamps.x=stamp;
             else if(lod==1) plant.stamps.y=stamp;
             else plant.stamps.z=stamp;

@@ -209,8 +209,8 @@ class GrassPass {
         for(auto& view:indexViews) view.BufferLocation+=indices->GetGPUVirtualAddress();
     }
     static constexpr U chunkOffset=32*256;
-    static void check(HRESULT hr) {
-        if(FAILED(hr)) throw std::runtime_error("Grass DX12 error "+std::to_string(hr));
+    static void check(HRESULT hr,const char* operation="resource") {
+        if(FAILED(hr)) throw std::runtime_error(std::string("Grass DX12 ")+operation+" failed "+std::to_string(hr));
     }
     Buffer allocate(size_t size,D3D12_HEAP_TYPE type,const wchar_t* name) {
         D3D12_HEAP_PROPERTIES heap{};
@@ -246,7 +246,7 @@ class GrassPass {
         auto hr=D3DCompileFromFile(path.c_str(),defines,D3D_COMPILE_STANDARD_FILE_INCLUDE,
                                    entry,profile,D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&blob,&error);
         if(FAILED(hr) && error) throw std::runtime_error(static_cast<char*>(error->GetBufferPointer()));
-        check(hr);
+        check(hr,entry);
         return blob;
     }
     void pipelines(bool waveProbe) {
@@ -314,7 +314,7 @@ class GrassPass {
                 code=compile(names[i],"cs_5_1");
                 d.CS={code->GetBufferPointer(),code->GetBufferSize()};
             }
-            check(device->CreateComputePipelineState(&d,IID_PPV_ARGS(&cs[i])));
+            check(device->CreateComputePipelineState(&d,IID_PPV_ARGS(&cs[i])),names[i]);
         }
         createDrawPipeline("GrassVS","GrassPS",draw);
     }
@@ -335,7 +335,7 @@ class GrassPass {
         d.DSVFormat=DXGI_FORMAT_D32_FLOAT;
         d.NumRenderTargets=1;
         d.RTVFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
-        check(device->CreateGraphicsPipelineState(&d,IID_PPV_ARGS(&result)));
+        check(device->CreateGraphicsPipelineState(&d,IID_PPV_ARGS(&result)),pixel);
     }
     void initMeshes() {
         createDrawPipeline("MeshVS","MeshPS",meshDraw);
@@ -343,7 +343,7 @@ class GrassPass {
         d.pRootSignature=root.Get();
         auto code=compile("MeshVisibility","cs_5_1");
         d.CS={code->GetBufferPointer(),code->GetBufferSize()};
-        check(device->CreateComputePipelineState(&d,IID_PPV_ARGS(&meshCull)));
+        check(device->CreateComputePipelineState(&d,IID_PPV_ARGS(&meshCull)),"MeshVisibility");
         D3D12_INDIRECT_ARGUMENT_DESC arg{};
         arg.Type=D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
         D3D12_COMMAND_SIGNATURE_DESC sig{sizeof(D3D12_DRAW_ARGUMENTS),1,&arg,0};

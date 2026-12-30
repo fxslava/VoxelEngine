@@ -10,6 +10,11 @@ foreach($name in 'Distribute','Visibility','Generate','Compact','MeshVisibility'
     $profile=if($name.EndsWith('VS')){'vs_5_1'}elseif($name.EndsWith('PS')){'ps_5_1'}else{'cs_5_1'}
     fxc.exe /nologo /O3 /D GRASS_TRACE_WRITES=1 /T $profile /E $name /Fo "$dest/$name.cso" src/shaders/grass.hlsl
 }
+# The retail and instrumented blade generation paths must use the same PSO.
+fxc.exe /nologo /O3 /T cs_5_1 /E Generate /Fo "$dest/GenerateRetail.cso" src/shaders/grass.hlsl
+if((Get-FileHash "$dest/GenerateRetail.cso").Hash -ne (Get-FileHash "$dest/Generate.cso").Hash) {
+    throw 'Generate bytecode diverged between retail and traced runs'
+}
 $flags=@('/nologo','/std:c++17','/EHsc','/O2','/Isrc',"/I$Sources/json-src/include","/Fo$dest\")
 cl.exe @flags "/Fe$dest/volume.exe" tests/w151_volume.cpp
 & "$dest/volume.exe"

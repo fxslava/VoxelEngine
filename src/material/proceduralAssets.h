@@ -106,9 +106,10 @@ struct Assignment {
     float scaleMin=1,scaleMax=1,yawMin=0,yawMax=0;
     float slopeMin=0,slopeMax=90,elevationMin=-100000,elevationMax=100000,inheritance=1;
     float surfaceAlignment=-1; // -1 follows the asset, otherwise 0 is upright and 1 follows the normal.
+    bool densityOverride=false; // Pair: premultiplied density and coverage over procedural suitability.
     auto values() const { return std::tie(id,name,asset,field,channel,weight,enabled,invert,uri,
         locked,calibration,mask,material,blend,chroma,luminance,reach,falloff,exclude,
-        vegetationColor,scaleMin,scaleMax,yawMin,yawMax,slopeMin,slopeMax,elevationMin,elevationMax,inheritance,surfaceAlignment); }
+        vegetationColor,scaleMin,scaleMax,yawMin,yawMax,slopeMin,slopeMax,elevationMin,elevationMax,inheritance,surfaceAlignment,densityOverride); }
 };
 struct Stack {
     std::vector<Asset> assets;

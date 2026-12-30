@@ -59,6 +59,7 @@ struct Workspace {
     PrimarySelection selection;
     bool scrollField=false,scrollLayer=false;
     PaintTool paintTool=PaintTool::Mask;
+    bool eraseAllVegetation=false;
     bool createPaintLayer=false, revealTerrainLayers=false;
     int paintLayerHistory=0;
     bool undoPaintLayer=false, redoPaintLayer=false;

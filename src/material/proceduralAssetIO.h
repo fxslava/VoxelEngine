@@ -126,6 +126,7 @@ inline Json encode(const Stack& stack) {
             }
             else if(distributions) {
                 data["uri"]=row.uri;
+                if(row.densityOverride) data["densityOverride"]=true;
                 data["vegetationColor"]=core::uuidToString(row.vegetationColor);
                 data["scale"]={row.scaleMin,row.scaleMax};
                 data["yaw"]={row.yawMin,row.yawMax};
@@ -182,6 +183,7 @@ inline Stack readStack(const Json& source,const fs::path& scene) {
         item.calibration.bias=row.value("bias",item.calibration.bias);
         if(distribution) {
             // Previous v2 documents had only URI, mask, weight and inversion.
+            item.densityOverride=row.value("densityOverride",false);
             if(row.contains("vegetationColor")) item.vegetationColor=identity(row.at("vegetationColor"),true);
             auto range=[&](const char* name,float& lo,float& hi) {
                 if(!row.contains(name)) return;

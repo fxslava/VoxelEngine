@@ -22,10 +22,11 @@ public:
     void input(uint64_t,EditorRenderer&,ViewportPanel&);
     void sample(uint64_t,const ViewportPanel&,const EditorCamera&);
     enum Widget { Toggle, Paint, LayerBrush, ColorBrush, DensityBrush, VegetationColorBrush, CreateColor, UndoColor, RedoColor,
-                  FirstMask, PaintTarget, SecondMask, Sphere, Recenter, Box, InvertBox, Sculpt, Selection, Move, Rotate, Scale, Brushes, Placer, PlaceRotate, Count };
+                  FirstMask, PaintTarget, SecondMask, Sphere, Recenter, Box, InvertBox, Sculpt, Selection, Move, Rotate, Scale, Brushes, Placer, PlaceRotate, DistributionOne, DistributionTwo, DistributionThree, EraseAll, Count };
     void widget(Widget);
 private:
     int brushFrame=0;
+    bool layerRoute=false;
     bool brushRoute=false, materialRoute=false, reloadRoute=false;
     bool placerRoute=false,paintRoute=false,vegetationRoute=false;
     int64_t inputUs=0;

@@ -32,7 +32,9 @@ void SectionReplay::start() {
     placerRoute=std::getenv("ISOLITH_PLACER_INPUT")!=nullptr;
     paintRoute=std::getenv("ISOLITH_PAINT_INPUT")!=nullptr;
     vegetationRoute=std::getenv("ISOLITH_VEGETATION_INPUT")!=nullptr;
+    layerRoute=std::getenv("ISOLITH_LAYER_INPUT")!=nullptr;
     if(vegetationRoute) {
+        if(layerRoute) trace<<"all,firstRev,secondRev,thirdRev,";
         trace<<"frame,paint,tool,layer,density,color,target,field,channel,display,stroke,operation,mask,"
                "densityRevision,densityPages,colorRevision,colorPages,hover,focus,left,inputUs,sampleUs,renderReturnUs\n";
         return;
@@ -89,6 +91,14 @@ void SectionReplay::finishVegetationFrame() {
 void SectionReplay::enqueueBrush(ImGuiIO& io) {
     if(vegetationRoute) {
         const int f=brushFrame;
+        if(layerRoute) {
+            io.AddKeyEvent(ImGuiMod_Ctrl,f==184 || f==200);
+            io.AddKeyEvent(ImGuiKey_Z,f==184);
+            io.AddKeyEvent(ImGuiKey_Y,f==200);
+            io.AddKeyEvent(ImGuiKey_2,f==70 || f==140);
+            io.AddKeyEvent(ImGuiKey_1,f==101);
+            return;
+        }
         const bool undo=f==104 || f==129 || f==174;
         const bool redo=f==116 || f==187;
         io.AddKeyEvent(ImGuiMod_Ctrl,undo || redo);
@@ -150,6 +160,25 @@ void SectionReplay::input(uint64_t n,EditorRenderer& renderer,ViewportPanel& vie
     bool left=false,right=false;
     if(vegetationRoute) {
         brushFrame=f;
+        if(layerRoute) {
+            struct Click { int frame; Widget widget; };
+            for(auto c:{Click{25,DensityBrush},Click{64,DistributionTwo},Click{97,DistributionThree},
+                        Click{150,EraseAll}}) {
+                if(std::abs(f-c.frame)<=2) {
+                    inputUs=replayTimeUs();
+                    renderer.replayMouse(targets[c.widget],f==c.frame);
+                    return;
+                }
+            }
+            for(int start:{40,77,110,160}) if(f>=start-3 && f<=start+16) {
+                pos.y+=s.y*.085f;
+                pos.x+=s.x*.012f*(std::clamp(f-start,0,13)-6.5f);
+                left=f>=start && f<start+14;
+            }
+            inputUs=replayTimeUs();
+            renderer.replayMouse(pos,left);
+            return;
+        }
         // The toolbar resolves real targets. Erase retraces the middle of
         // the first drag. Undo the erase before painting the same strip.
         if(f>=23 && f<=27) { pos=targets[DensityBrush]; left=f==25; }
@@ -301,6 +330,11 @@ void SectionReplay::sample(uint64_t n,const ViewportPanel& viewport,const Editor
         const auto density=row ? row->field : 0;
         const auto color=row ? row->vegetationColor : 0;
         const auto a=library().stats(density),b=library().stats(color);
+        if(layerRoute) {
+            const auto& rows=isolith::materials::current().distributions;
+            trace<<w.eraseAllVegetation<<',';
+            for(unsigned i=0;i<3;++i) trace<<(i<rows.size()?library().stats(rows[i].field).revision:0)<<',';
+        }
         trace<<n<<','<<viewport.isFieldMode()<<','<<int(w.paintTool)<<','<<w.selection.layer
              <<','<<density<<','<<color<<','<<p.target<<','<<view.selected<<','<<w.selection.channel
              <<','<<int(view.display)<<','<<painter().active()<<','<<int(p.brush.op)<<','<<p.brush.mask

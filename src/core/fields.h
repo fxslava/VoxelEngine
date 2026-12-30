@@ -138,7 +138,12 @@ enum class Op { Replace, Erase, Add, Subtract, Smooth, Fill };
 enum class Mode { Surface, Volume, Section };
 // Distribution tools express edits as occupancy, independent of how the
 // assigned mask stores the lane. A raw voxel-mask brush keeps storage semantics.
-enum class DensityMask { None, Direct, Inverted };
+enum class DensityMask { None, Direct, Inverted, Override };
+struct DensityTarget {
+    Id field;
+    unsigned channel;
+    DensityMask mode;
+};
 struct Brush {
     Op op=Op::Replace;
     Mode mode=Mode::Surface;
@@ -162,7 +167,7 @@ class Painter {
     std::shared_ptr<Impl> impl;
 public:
     explicit Painter(Library&);
-    bool begin(Id,const Brush&);
+    bool begin(Id,const Brush&,const std::vector<DensityTarget>& eraseTargets={});
     void tool(Op,float radius);
     bool move(Point center,Point normal={0,1,0});
     void gap();

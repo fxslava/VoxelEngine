@@ -63,7 +63,7 @@ void MeshVisibility(uint3 group : SV_GroupID,uint lane : SV_GroupIndex) {
     float keep=lerp(thinFloor,1,pow(saturate(1-smoothstep(thinStart,rangeM,d)),thinPower));
     if(grassBayer16((lane*149u+73u)&255u)>=keep) return;
     float base=1;
-    [branch] if(!voxelMode && !(rule.y&2)) base=suitability(root.pos);
+    [branch] if(!voxelMode && (!(rule.y&2) || (rule.y&4))) base=suitability(root.pos);
     if(threshold>=ruleDensity(meshRule,root.pos,normal,base)) return;
     if(grassDepthTest(root.pos,radius)) return;
 

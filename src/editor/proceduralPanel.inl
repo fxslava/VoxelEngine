@@ -1,6 +1,8 @@
 #include "editor/proceduralPanel.h"
 #include "editor/panels/grassControls.h"
 #include "editor/paintTools.h"
+#include "material/densityAuthoring.h"
+#include "editor/input/sectionReplay.h"
 #include "material/contract.h"
 #include "material/terrainColor.h"
 #include "core/geologyFields.h"
@@ -699,7 +701,10 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
             const bool clicked=ImGui::Selectable(row.name.c_str(),linked);
             if(linked && w.scrollLayer) { ImGui::SetScrollHereY(.5f); w.scrollLayer=false; }
             const bool assigned=!color && (distribution ? dropDistribution(row.uri) : dropMaterial(row.asset));
-            if(clicked && linked && !assigned) {
+            if(distribution && &row==&rows.front()) sectionReplay().widget(SectionReplay::DistributionOne);
+            if(distribution && rows.size()>1 && &row==&rows[1]) sectionReplay().widget(SectionReplay::DistributionTwo);
+            if(distribution && rows.size()>2 && &row==&rows[2]) sectionReplay().widget(SectionReplay::DistributionThree);
+            if(clicked && linked && !assigned && !(distribution && viewport.isFieldMode() && distributionTool(w.paintTool))) {
                 draft.layer=0;
                 viewport.clearPrimary();
             } else if(clicked || assigned) {
@@ -799,11 +804,12 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
     auto& maskId=color ? row.mask : row.field;
     auto mask=core::fields::library().get(maskId);
     if(ImGui::BeginCombo(distribution ? "Density mask" : "Mask",mask.id?mask.name.c_str():(maskId?"Missing field":"None"))) {
-        if(ImGui::Selectable("None",!maskId)) { maskId=0; row.channel=0; row.invert=false; }
+        if(ImGui::Selectable("None",!maskId)) { maskId=0; row.channel=0; row.invert=false; row.densityOverride=false; }
         for(const auto& field:core::fields::library().list()) {
             if(isColor(field.role) || (!distribution && field.role==core::fields::Role::Vegetation)) continue;
             ImGui::PushID(core::uuidToString(field.id).c_str());
             if(ImGui::Selectable(field.name.c_str(),maskId==field.id)) {
+                if(maskId!=field.id) row.densityOverride=false;
                 maskId=field.id;
                 row.channel=0;
             }
@@ -813,7 +819,7 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
         ImGui::EndCombo();
     }
     const int count=mask.id?core::fields::channels(mask.role):0;
-    ImGui::BeginDisabled(count==0 || row.locked);
+    ImGui::BeginDisabled(count==0 || row.locked || row.densityOverride);
     int channel=int(row.channel);
     ImGui::SetNextItemWidth(60);
     if(ImGui::Combo("##Channel",&channel,channelNames,count)) row.channel=unsigned(channel);
@@ -835,15 +841,14 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
             if(ImGui::Button(bound ? paintLabel : createLabel)) {
                 selectPaintLayer(viewport.workspace,tool,row);
                 viewport.selectPaintTool(tool);
-                viewport.workspace.createPaintLayer=!bound;
+                viewport.workspace.createPaintLayer=!bound && tool!=PaintTool::Density;
             }
         };
-        brush(PaintTool::Density,"Paint density","Create density mask");
+        brush(PaintTool::Density,"Paint density","Paint density overrides");
         brush(PaintTool::VegetationColor,"Paint vegetation color","Create vegetation color field");
         ImGui::EndDisabled();
-        if(!row.field) ImGui::TextWrapped("%s",draft.stack.voxelPlacement
-            ? "No mask. Density applies to every eligible surface. New masks start empty."
-            : "An assigned mask replaces Mountain suitability. New masks start empty.");
+        if(!row.field || row.densityOverride)
+            ImGui::TextWrapped("Paint local density overrides. Unpainted space keeps procedural density.");
         if(!viewport.workspace.paintNotice.empty()) ImGui::TextWrapped("%s",viewport.workspace.paintNotice.c_str());
         if(ImGui::CollapsingHeader("Placement and tint",ImGuiTreeNodeFlags_DefaultOpen)) {
             auto range=[](const char* label,float& lo,float& hi,float step,float floor,float ceiling) {
@@ -1072,6 +1077,25 @@ void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPane
     if(w.revealTerrainLayers) {
         w.revealTerrainLayers=false;
         showLayers=revealLayers=true;
+    }
+    if(idle && viewport.isFieldMode() && w.paintTool==PaintTool::Density && !restorePaintSelection &&
+       draft.stack==mat::current() && !ImGui::IsAnyItemActive()) {
+        const auto* row=paintLayer(w.paintTool,w.selection,draft.stack);
+        auto& db=core::fields::library();
+        if(row && mat::canAuthorDensity(*row,db)) {
+            const auto selected=row->id;
+            // On a normal paint stroke even an erase-all session must isolate
+            // the selected lane from other editable consumers.
+            const bool all=w.eraseAllVegetation && viewport.brushOwner().paint.brush.op==core::fields::Op::Erase;
+            if(!mat::prepareDensity(draft.stack,selected,all,db)) {
+                w.paintNotice="Cannot prepare independent density fields. Check the field budget.";
+            } else if(draft.stack!=mat::current()) {
+                draft.layer=selected;
+                commit(scene);
+                selectPaintLayer(w,w.paintTool,*activeRow());
+                w.paintNotice="Local overrides preserve procedural density outside the stroke.";
+            }
+        }
     }
     if(w.createPaintLayer) {
         w.createPaintLayer=false;

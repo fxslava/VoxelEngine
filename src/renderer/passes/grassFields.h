@@ -155,6 +155,7 @@ public:
         bool rebuild=limited && (spatial!=useY || std::abs(eyeX-x)>2 || std::abs(eyeZ-z)>2 ||
                                  (useY && std::abs(eyeY-y)>2));
         namespace pm=isolith::materials;
+        std::set<Id> newOverrides;
         if(revision!=pm::revision()) {
             revision=pm::revision();
             const auto& stack=pm::current();
@@ -170,6 +171,15 @@ public:
                         const auto& b=stack.distributions[i];
                         a.vegetationColor=b.vegetationColor;
                         a.inheritance=b.inheritance;
+                        // Binding a zero-coverage overlay leaves old admissions valid.
+                        // The directory diff invalidates just written voxels.
+                        if(!a.field && b.densityOverride && b.field && db.get(b.field).role==Role::Pair) {
+                            newOverrides.insert(b.field);
+                            a.field=b.field;
+                            a.densityOverride=true;
+                            a.invert=b.invert;
+                            a.channel=b.channel;
+                        }
                         if(a!=b) {placement=true; break;}
                     }
                 }
@@ -199,7 +209,7 @@ public:
                 // empty page directory. Hiding or removing a mask and changing
                 // the default must retire the previous admission everywhere.
                 if(row.field && (!edit.id || row.field==edit.id) &&
-                   edit.lo[0]==-std::numeric_limits<float>::max()) {
+                   !newOverrides.count(edit.id) && edit.lo[0]==-std::numeric_limits<float>::max()) {
                     zones.invalidate(edit.lo[0],edit.lo[2],edit.hi[0],edit.hi[2],16);
                     break;
                 }
@@ -274,7 +284,7 @@ public:
                 color.pad=1; // optional blade shading and transform path
             if(!row.field) continue;
             const auto d=db.get(row.field);
-            rule.flags=2u|unsigned(row.invert);
+            rule.flags=2u|unsigned(row.invert)|(row.densityOverride?4u:0u);
             if(!d.id || !d.visible || d.role==Role::Color || d.role==Role::Colormap || row.channel>=unsigned(channels(d.role))) {rule.density=0; continue;}
             rule.channel=row.channel;
             rule.fallback=d.fallback[row.channel];

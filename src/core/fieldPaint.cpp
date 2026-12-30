@@ -123,10 +123,33 @@ struct Painter::Impl {
             } else if(brush.mode==Mode::Volume || length(n)<1.e-6f) n={0,0,-1};
             if(!frame.transport(projection,{n[0],n[1],n[2]})) return false;
         }
-        const float h=field.pitch(), radius=brush.radius;
+        Batch writes, newlyTouched;
+        // One transported alpha frame and one publication for every grid.
+        if(brush.op==Op::Erase && !erasers.empty()) {
+            for(auto& [id,g]:erasers)
+                if(!stage(g.desc,p,projection,g.mask,g.inverted,g.overlay,writes,newlyTouched)) return false;
+        } else if(!stage(field,p,projection,brush.mask,brush.density==DensityMask::Inverted ? brush.mask : 0,
+                         brush.density==DensityMask::Override,writes,newlyTouched)) return false;
+        size_t count=originals.size();
+        for(auto& item:newlyTouched) count+=item.second.size();
+        if(count>maxStrokePages || (!writes.empty() && !db.applyBatch(writes))) return false;
+        for(auto& [id,pages]:newlyTouched) for(auto& page:pages)
+            originals.emplace(std::make_pair(id,page.key),page.data);
+        return true;
+    }
+    struct EraseGrid {
+        Desc desc;
+        unsigned mask=0, inverted=0;
+        bool overlay=false;
+    };
+    std::map<Id,EraseGrid> erasers;
+    bool stage(const Desc& grid,Point p,const compute::svo::BrushProjection& projection,
+               unsigned mask,unsigned inverted,bool overlay,Batch& writes,Batch& newlyTouched) {
+        const float h=grid.pitch(), radius=brush.radius;
+        if(radius>48*h) return false;
         int a[3],b[3];
         for(int i=0;i<3;++i) {
-            const float c=(p[i]-field.origin[i])/h;
+            const float c=(p[i]-grid.origin[i])/h;
             if(!(std::abs(c)<1.e8f)) return false;
             a[i]=int(std::floor(c-radius/h));
             b[i]=int(std::floor(c+radius/h));
@@ -137,22 +160,21 @@ struct Painter::Impl {
         auto at=[&](int x,int y,int z)->Value {
             Key key{owner(x),owner(y),owner(z)};
             auto [it,inserted]=reads.try_emplace(key);
-            if(inserted && !db.read(field.id,key,it->second)) valid=false;
+            if(inserted && !db.read(grid.id,key,it->second)) valid=false;
             return it->second[(x-4*key.x)+4*(z-4*key.z)+16*(y-4*key.y)];
         };
-        Batch writes, newlyTouched;
         for(int ky=owner(a[1]);ky<=owner(b[1]);++ky)
         for(int kz=owner(a[2]);kz<=owner(b[2]);++kz)
         for(int kx=owner(a[0]);kx<=owner(b[0]);++kx) {
             Key key{kx,ky,kz};
             Page page;
-            if(!db.read(field.id,key,page)) return false;
+            if(!db.read(grid.id,key,page)) return false;
             const auto prior=page;
             for(int i=0;i<64;++i) {
                 const int x=kx*4+i%4,y=ky*4+i/16,z=kz*4+(i/4)%4;
                 if(x<a[0] || x>b[0] || y<a[1] || y>b[1] || z<a[2] || z>b[2]) continue;
-                Point d{field.origin[0]+(x+.5f)*h-p[0],field.origin[1]+(y+.5f)*h-p[1],
-                        field.origin[2]+(z+.5f)*h-p[2]};
+                Point d{grid.origin[0]+(x+.5f)*h-p[0],grid.origin[1]+(y+.5f)*h-p[1],
+                        grid.origin[2]+(z+.5f)*h-p[2]};
                 const float t=length(d)/radius;
                 if(t>1) continue;
                 float w=brush.falloff>0 ? std::min(1.f,(1-t)/brush.falloff) : 1;
@@ -164,14 +186,14 @@ struct Painter::Impl {
                 if(w<=0) continue;
                 Value target=brush.value;
                 if(brush.op==Op::Erase)
-                    target=brush.density==DensityMask::None ? field.fallback : Value{};
+                    target=brush.density==DensityMask::None ? grid.fallback : Value{};
                 if(brush.op==Op::Smooth) {
                     target={};
                     const Value taps[]={at(x-1,y,z),at(x+1,y,z),at(x,y-1,z),at(x,y+1,z),
                                         at(x,y,z-1),at(x,y,z+1)};
                     for(auto& tap:taps) for(int j=0;j<4;++j) target[j]+=tap[j]/6;
                 }
-                const bool color=field.role==Role::Color || field.role==Role::Colormap;
+                const bool color=grid.role==Role::Color || grid.role==Role::Colormap;
                 if(color && (brush.op==Op::Replace || brush.op==Op::Fill || brush.op==Op::Erase) &&
                    (brush.mask&8)) {
                     // Store straight RGB. A soft dab against empty space
@@ -181,13 +203,25 @@ struct Painter::Impl {
                     const float coverage=old+added;
                     for(int j=0;j<3;j++) if(brush.mask&(1u<<j))
                         page[i][j]=coverage>0 ? std::clamp((old*page[i][j]+added*target[j])/coverage,0.f,1.f)
-                                               : field.fallback[j];
+                                               : grid.fallback[j];
                     page[i][3]=std::clamp(coverage,0.f,1.f);
                     continue;
                 }
-                for(int j=0;j<channels(field.role);++j) if(brush.mask&(1u<<j)) {
+                if(overlay) {
+                    auto& v=page[i];
+                    if(brush.op==Op::Add || brush.op==Op::Subtract) {
+                        const float delta=w*target[0];
+                        v[0]=std::clamp(v[0]+(brush.op==Op::Add?delta:-delta),0.f,1.f);
+                        v[1]=std::min(1.f,v[1]+delta);
+                    } else {
+                        v[0]+=w*(target[0]-v[0]);
+                        v[1]+=w*((brush.op==Op::Smooth ? target[1] : 1.f)-v[1]);
+                    }
+                    continue;
+                }
+                for(int j=0;j<channels(grid.role);++j) if(mask&(1u<<j)) {
                     float& v=page[i][j];
-                    const bool reversed=brush.density==DensityMask::Inverted;
+                    const bool reversed=(inverted&(1u<<j))!=0;
                     if(brush.op==Op::Add || brush.op==Op::Subtract) {
                         const float step=(brush.op==Op::Add)!=reversed ? w*target[j] : -w*target[j];
                         v=std::clamp(v+step,0.f,1.f);
@@ -201,16 +235,11 @@ struct Painter::Impl {
             if(page!=prior) {
                 if(!normalize(key,prior,page,writes,newlyTouched)) return false;
                 if(page==prior) continue;
-                if(!originals.count({field.id,key})) newlyTouched[field.id].push_back({key,prior});
-                writes[field.id].push_back({key,page});
+                if(!originals.count({grid.id,key})) newlyTouched[grid.id].push_back({key,prior});
+                writes[grid.id].push_back({key,page});
             }
         }
-        size_t count=originals.size();
-        for(auto& item:newlyTouched) count+=item.second.size();
-        if(!valid || count>maxStrokePages || (!writes.empty() && !db.applyBatch(writes))) return false;
-        for(auto& [id,pages]:newlyTouched) for(auto& page:pages)
-            originals.emplace(std::make_pair(id,page.key),page.data);
-        return true;
+        return valid;
     }
     bool replay(std::deque<Stroke>& from,std::deque<Stroke>& to,bool backwards) {
         if(running) return false;
@@ -225,7 +254,7 @@ struct Painter::Impl {
 };
 Painter::Painter(Library& db):impl(std::make_shared<Impl>(db)) {}
 bool Painter::active() const { return impl->running; }
-bool Painter::begin(Id id,const Brush& b) {
+bool Painter::begin(Id id,const Brush& b,const std::vector<DensityTarget>& eraseTargets) {
     auto& s=*impl;
     if(s.running) return false;
     s.field=s.db.get(id);
@@ -242,6 +271,26 @@ bool Painter::begin(Id id,const Brush& b) {
     if(b.alpha && (!b.alpha->width || !b.alpha->height ||
         b.alpha->pixels.size()!=size_t(b.alpha->width)*b.alpha->height)) return false;
     if(!s.configure(b)) return false;
+    s.erasers.clear();
+    if(b.density==DensityMask::Override && s.field.role!=Role::Pair) return false;
+    for(const auto& target:eraseTargets) {
+        if(b.density==DensityMask::None || target.mode==DensityMask::None) return false;
+        auto& g=s.erasers[target.field];
+        g.desc=s.db.get(target.field);
+        const auto role=g.desc.role;
+        if(!g.desc.id || g.desc.locked || !g.desc.visible || role==Role::Color || role==Role::Colormap ||
+           target.channel>=unsigned(channels(role))) return false;
+        const unsigned bit=1u<<target.channel;
+        const bool inverted=target.mode==DensityMask::Inverted;
+        const bool overlay=target.mode==DensityMask::Override;
+        if((overlay && (role!=Role::Pair || target.channel!=0)) ||
+           (g.mask && g.overlay!=overlay) ||
+           ((g.mask&bit) && bool(g.inverted&bit)!=inverted)) return false;
+        g.mask|=bit;
+        if(inverted) g.inverted|=bit;
+        g.overlay=overlay;
+    }
+    if(!s.erasers.empty() && !s.erasers.count(id)) return false;
     s.frame={};
     s.brush=b;
     s.running=true;

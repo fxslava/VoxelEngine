@@ -3,6 +3,7 @@
 #include "editor/alphaMappingControls.h"
 #include "core/geologyFields.h"
 #include "material/proceduralAssets.h"
+#include "material/densityAuthoring.h"
 #include "editor/input/sectionReplay.h"
 #include "editor/input/fieldReplay.h"
 #include "editor/panels/viewportPanel.h"
@@ -202,7 +203,7 @@ void FieldPanel::syncSelection(EditorScene& scene,ViewportPanel& viewport) {
             if(row) chooseRow(*row);
             else if(!(tool==PaintTool::Colorize && d.id && color(d.role))) {
                 for(const auto& candidate:paintRows(tool,stack))
-                    if(editablePaintLayer(tool,candidate,db)) {chooseRow(candidate); break;}
+                    if(editablePaintLayer(tool,candidate,db) || (tool==PaintTool::Density && isolith::materials::canAuthorDensity(candidate,db))) {chooseRow(candidate); break;}
             }
         }
     }
@@ -709,15 +710,28 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
     brush.mode=view.section && (view.fieldOnly || sectionReplay().sectionOnly())?Mode::Section:Mode::Surface;
     if(press) {
         Brush captured=brush;
+        std::vector<DensityTarget> targets;
         captured.directMask=currentTool==PaintTool::Mask;
         if(currentTool==PaintTool::Density) {
             const auto* row=paintLayer(currentTool,viewport.workspace.selection,isolith::materials::current());
             if(!row || row->field!=d.id) { owner.finish(); return; }
-            captured.density=row->invert ? DensityMask::Inverted : DensityMask::Direct;
+            namespace pm=isolith::materials;
+            captured.density=pm::densityMode(*row);
+            const bool all=viewport.workspace.eraseAllVegetation && op==Op::Erase;
+            const auto& stack=pm::current();
+            for(auto& r:stack.distributions) {
+                if((!all && r.id!=row->id) || !pm::canAuthorDensity(r,library())) continue;
+                if(pm::needsPrivateMask(stack,r,all,library())) {
+                    owner.finish();
+                    message="Wait for independent masks, or check the field budget.";
+                    return;
+                }
+                if(all) targets.push_back({r.field,r.channel,pm::densityMode(r)});
+            }
         }
         captured.mask&=(1u<<channels(d.role))-1;
         captured.op=op;
-        if(!p.begin(d.id,captured)) {
+        if(!p.begin(d.id,captured,targets)) {
             owner.finish();
             message=currentTool==PaintTool::Terrain && isolith::materials::current().normalize
                 ? "Check locked assignments, mask grid origins and voxel spacing. Disable Normalize geological weights for independent edits."
@@ -963,8 +977,8 @@ void FieldPanel::drawBrushes(EditorScene& scene,ViewportPanel& v,const EditorCam
             sectionReplay().widget(SectionReplay::PaintTarget);
             if(!d.id && distributionTool(tool)) {
                 if(row && !paintField(tool,*row) && row->enabled && !row->locked && row->weight>0 && !row->uri.empty()) {
-                    if(ImGui::Button(tool==PaintTool::Density ? "Create density mask" : "Create vegetation color field"))
-                        w.createPaintLayer=true;
+                    if(tool==PaintTool::Density) ImGui::TextWrapped("Preparing local density overrides...");
+                    else if(ImGui::Button("Create vegetation color field")) w.createPaintLayer=true;
                 } else ImGui::TextWrapped("Choose an unlocked, enabled distribution with an asset, positive density and an editable field.");
                 if(ImGui::Button("Show Terrain Layers")) w.revealTerrainLayers=true;
             } else if(!d.id && tool==PaintTool::Colorize) {
@@ -1000,6 +1014,11 @@ void FieldPanel::drawBrushes(EditorScene& scene,ViewportPanel& v,const EditorCam
                 if(ImGui::Button("Save settings")) presets[1]=brush;
                 ImGui::SameLine();
                 if(ImGui::Button("Restore settings")) brush=presets[1];
+                if(tool==PaintTool::Density && brush.op==Op::Erase) {
+                    ImGui::Checkbox("Erase all vegetation",&w.eraseAllVegetation);
+                    sectionReplay().widget(SectionReplay::EraseAll);
+                    ImGui::SetItemTooltip("Erase enabled, unlocked distributions in a single undo step.");
+                }
                 brushControls(d,camera);
             }
         }

@@ -51,7 +51,10 @@ float ruleDensity(uint address,float3 p,float3 outward,float base) {
     if(rule.y&2) {
         FieldInfo grid=distributionGrid(address);
         weight=asfloat(rule.w);
-        if(grid.buckets) weight=correction(grid,p,weight)[rule.x];
+        if(rule.y&4) {
+            float2 edit=grid.buckets ? correction(grid,p,0).rg : 0;
+            weight=saturate(edit.x+base*(1-edit.y));
+        } else if(grid.buckets) weight=correction(grid,p,weight)[rule.x];
     }
     return (rule.y&1?1.-weight:weight)*asfloat(rule.z);
 }

@@ -1,6 +1,7 @@
 #include "core/fields.h"
 #include "material/proceduralAssets.h"
 #include "material/terrainColor.h"
+#include "material/densityAuthoring.h"
 #include "material/stackUpload.h"
 #include "renderer/passes/grassFields.h"
 #include <gtest/gtest.h>
@@ -221,6 +222,42 @@ TEST_F(Editing, DistributionDabsBypassNormalizationAndEraseToZeroOccupancy) {
     stamp(a);
     EXPECT_FLOAT_EQ(db.sample(a,p)[0],0);
     EXPECT_EQ(db.stats(b).revision,revision);
+}
+TEST_F(Editing, IndependentMasksAndAtomicDistributionErase) {
+    auto shared=create("Geology",{.8f});
+    auto stack=pm::migrate({shared,0,0,0});
+    stack.distributions={{81,"Grass",0,0,0,1,true,false,pm::grassUri},
+                         {82,"A",0,shared,0,1,true,false,"dist://fern"},
+                         {83,"B",0,shared,0,1,true,false,"dist://fern"},
+                         {84,"Stone",0,shared,0,1,true,false,"dist://rock",true}};
+    auto& rows=stack.distributions;
+    ASSERT_TRUE(pm::prepareDensity(stack,81,true,db));
+    EXPECT_TRUE(rows[0].densityOverride);
+    EXPECT_NE(rows[1].field,shared);
+    EXPECT_EQ(rows[2].field,rows[1].field);
+    EXPECT_EQ(rows[3].field,shared);
+    const Id overlay=rows[0].field, a=rows[1].field;
+    pm::replaceDocument(stack);
+    brush.density=DensityMask::Override;
+    brush.op=Op::Erase;
+    brush.strength=.5f;
+    brush.falloff=0;
+    ASSERT_TRUE(tool.begin(overlay,brush,{{overlay,0,DensityMask::Override},
+                    {a,0,DensityMask::Direct},{a,0,DensityMask::Direct}}));
+    ASSERT_TRUE(tool.move(p));
+    ASSERT_TRUE(tool.end());
+    EXPECT_NEAR(db.sample(overlay,p)[1],.5f,.003f);
+    EXPECT_NEAR(db.sample(a,p)[0],.4f,.001f);
+    EXPECT_FLOAT_EQ(db.sample(shared,p)[0],.8f);
+    EXPECT_EQ(db.sample(overlay,{5,5,5}),Value{});
+    ASSERT_TRUE(tool.undo());
+    EXPECT_EQ(db.sample(overlay,p),Value{});
+    EXPECT_NEAR(db.sample(a,p)[0],.8f,.001f);
+    ASSERT_TRUE(tool.redo());
+    EXPECT_NEAR(db.sample(a,p)[0],.4f,.001f);
+    EXPECT_NEAR(db.sample(overlay,p)[1],.5f,.003f);
+    ASSERT_TRUE(pm::prepareDensity(stack,82,false,db));
+    EXPECT_NE(rows[1].field,rows[2].field);
 }
 TEST_F(Editing, IndependentDistributionAndDisabledNormalization) {
     auto a=create("A",{.25f}), b=create("B",{.5f}), grass=create("Grass",{.8f});

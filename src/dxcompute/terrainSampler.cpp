@@ -162,8 +162,14 @@ BakeCheck captureBakeCheck(const std::shared_ptr<SamplerQueue>& queue, ID3D12Dev
         }
         constexpr auto bytes=compute::svo::VoxelDataProvider::pageBytes;
         std::array<uint8_t,bytes> expected, actual;
-        return full(key,expected.data()) && after->sample(key,actual.data(),false,false,baked) &&
-               expected==actual;
+        if(!full(key,expected.data()) || !after->sample(key,actual.data(),false,false,baked))
+            throw std::runtime_error("Cannot validate the tentative bake against live density");
+        for(size_t i=0;i<bytes;++i) if(expected[i]!=actual[i]) {
+            LOG_INFO("[Bake] Split changes L{} page ({},{},{}) sample ({},{},{}) from {} to {}",
+                     key.lod,key.x,key.y,key.z,i%32,i/1024,(i/32)%32,int(expected[i]),int(actual[i]));
+            return false;
+        }
+        return true;
     };
 }
 

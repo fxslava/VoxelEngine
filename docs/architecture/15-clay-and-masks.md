@@ -63,6 +63,29 @@ unchanged. A visible input interval is capped at 125 ms and divided among
 spatial dabs with further time subdivision for a maximum half-pitch step.
 The first hit after a gap receives at most one nominal sample.
 
+### Reproducing the surface measurements
+
+From a private checkout in an x64 MSVC developer shell, set TEMP and TMP
+inside the lease and choose an unused report folder. The device-free
+driver exercises the production path, CPU stencil, interactive page
+transaction and live surface sampler. It replays the original density
+offset on identical input for comparison. The report checks final
+displacement spread at multiple input frequencies and spacings. Its
+frequency is the simulated input rate, independent of GPU throughput.
+
+```powershell
+$src=$PWD.Path
+Push-Location $env:TMP
+cl /nologo /std:c++17 /EHsc /O2 /MD /DNOMINMAX /I "$src/src" "$src/tools/clay_response.cpp" "$src/src/compute/svo/terrainVoxel.cpp" "$src/src/compute/svo/terrainStore.cpp" "$src/src/editor/brushAlphas.cpp" /Fe:clay_response.exe
+if ($LASTEXITCODE) {throw 'Build failed'}
+./clay_response.exe ../reports/clay-curves
+if ($LASTEXITCODE) {throw 'Measurement failed'}
+py -3.12 -B "$src/tools/clay_response.py" ../reports/clay-curves
+Pop-Location
+```
+
+### Smoothing
+
 Voxel Smooth uses six face neighbors and the center twice. It blends
 toward that unrounded mean with response 1 − exp(−rate × seconds),
 weighted by falloff and alpha. Each sweep reads the same pre-dab bytes,

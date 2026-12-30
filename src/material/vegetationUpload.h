@@ -215,8 +215,8 @@ class VegetationUpload {
         return m.location;
     }
 public:
-    // One packed optical moment per lane and a support-proof epoch.
-    static constexpr U stride=132;
+    // 32 FP32 optical moments, support-proof epoch, four grain words.
+    static constexpr U stride=148;
     std::vector<U> words;
     uint64_t generation=0;
     template<class Resolve>

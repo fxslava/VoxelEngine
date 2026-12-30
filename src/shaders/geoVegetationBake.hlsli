@@ -33,7 +33,29 @@ bool vegAbsent(uint field,uint flags,float3 lo,float3 hi,float pitch) {
     }
     return false;
 }
-void vegetationBake(uint slot,uint lane,float3 lo,float pitch) {
+// The same physical node always uses the same integer key. In units
+// of two texels at refinement five, a child corner and the corresponding
+// parent midpoint coincide. Do not seed by slot, dispatch order or eye.
+uint vegGrainNode(uint3 p) {
+    uint h=0x361e421du+p.x*0x8da6b343u+p.y*0xd8163841u+p.z*0xcb1ab31fu;
+    h^=h>>16; h*=0x7feb352du; h^=h>>15; h*=0x846ca68bu;
+    return h>>28;
+}
+// Three 3x3 planes of 4-bit samples. Each plane's first eight nodes
+// fit one word. The last word stores all three (+X,+Y) overflows.
+uint vegGrainWord(int4 key,uint lane) {
+    uint shift=uint(key.w+9)-uint(geoFootprint.z);
+    uint3 origin=asuint(key.xyz)*2u;
+    uint bits=0;
+    [unroll] for(uint i=0;i<8;i++) {
+        uint xy=lane==3?8u:i;
+        uint z=lane==3?i:lane;
+        uint3 node=origin+uint3(xy%3u,xy/3u,z);
+        if(z<3) bits|=vegGrainNode(node<<shift)<<(4*i);
+    }
+    return bits;
+}
+void vegetationBake(uint slot,uint lane,int4 key,float3 lo,float pitch) {
     uint record=0;
     if(lane<VegInput.Load(0)) {
         uint row=144+128*lane;
@@ -60,7 +82,10 @@ void vegetationBake(uint slot,uint lane,float3 lo,float pitch) {
             if(vegAbsent(VegInput.Load(row),flags,lo,lo+4.*pitch,pitch)) record|=0x80000000u;
         }
     }
-    RWRawBuffers[vegViews.y].Store(slot*132+lane*4,record);
-    if(lane==0) RWRawBuffers[vegViews.y].Store(slot*132+128,VegInput.Load(4240));
+    uint address=slot*148;
+    RWRawBuffers[vegViews.y].Store(address+lane*4,record);
+    if(lane==0) RWRawBuffers[vegViews.y].Store(address+128,VegInput.Load(4240));
+    [branch] if(vegTexture.w>=2u && lane<4)
+        RWRawBuffers[vegViews.y].Store(address+132+lane*4,vegGrainWord(key,lane));
 }
 #undef VegInput

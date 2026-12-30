@@ -29,7 +29,7 @@ void Bake(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     uint2 meta=RawBuffers[jobs].Load2(start+16);
     float4 grid=asfloat(RawBuffers[jobs].Load4(start+80));
     float pitch=grid.w*float(1u<<(k.w+4))/16.;
-    [branch] if(vegViews.w && lane<32) vegetationBake(meta.x,lane,grid.xyz+float3(k.xyz*4)*pitch,pitch);
+    [branch] if(vegViews.w && lane<32) vegetationBake(meta.x,lane,k,grid.xyz+float3(k.xyz*4)*pitch,pitch);
     int3 coord=k.xyz*4+int3(lane&3,(lane>>2)&3,lane>>4);
     float3 p=grid.xyz+float3(coord)*pitch;
 #ifdef GEO_AUTHORED

@@ -925,7 +925,7 @@ public:
             if(s.vegetation && !vegetation.words.empty() && !frames.empty()) {
                 auto& f=*frames[ring%frames.size()];
                 if(f.vegetationRevision==vegetation.generation) {
-                    l.vegViews={vegetationRead.index,vegetationWrite.index,f.foliageView.index,U(1+(reviewVegetationView<0 ? s.vegetationView : reviewVegetationView))};
+                    l.vegViews={vegetationRead.index,vegetationWrite.index,f.foliageView.index,U(1+(wave6::reviewVegetationView<0 ? s.vegetationView : wave6::reviewVegetationView))};
                     l.vegDistance={s.vegetationNear,s.vegetationFar,float(s.vegetationLod),s.vegetationStrength};
                     l.vegControls={s.vegetationVariation,s.vegetationNormal,s.vegetationRough,0};
                 }
@@ -936,7 +936,7 @@ public:
             l.geoLight={std::sin(az)*std::cos(el),std::sin(el),std::cos(az)*std::cos(el),s.specular};
             l.geoBump={s.normals?s.bump:0,s.intensity[0],float(s.density),s.tiling};
             l.geoLayerBump=DirectX::XMFLOAT4(s.intensity.data()+1);
-            l.geoFootprint={s.texelsPerPixel,s.lodBias,float(s.refinement),reviewMaterialLevel>=0 ? -1.f-reviewMaterialLevel : s.automaticLod?1.f:0.f};
+            l.geoFootprint={s.texelsPerPixel,s.lodBias,float(s.refinement),wave6::reviewMaterialLevel>=0 ? -1.f-wave6::reviewMaterialLevel : s.automaticLod?1.f:0.f};
             l.geoAO={s.aoStrength,s.aoDirect,s.aoRadius,s.ambient};
         }
 #endif

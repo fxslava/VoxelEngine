@@ -79,7 +79,8 @@ def main():
            "--scene", "assets/scenes/Mountain.scene", "--headless-size", "800", "450",
            "--headless-camera", "92", "162", "-350", "--headless-pitch", "0",
            "--headless-pivot", "40", "--terrain-script", script,
-           "--capture-dir", folder, "--exit-after-frame", "144"]
+           # Default screenshot readbacks at 45, 85 and 125 distort frame timing.
+           "--exit-after-frame", "144"]
     with (folder/"console.log").open("wb") as stream:
         process = subprocess.run(cmd, cwd=runtime, env=env, stdout=stream, stderr=stream)
     shutil.copyfile(runtime/"logs/engine.log", folder/"engine.log")

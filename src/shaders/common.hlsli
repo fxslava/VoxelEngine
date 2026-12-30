@@ -101,6 +101,7 @@ cbuffer LightingData : register(b3)
     uint captureGrid;
     uint geoHeight,geoQuality,geoIsolated;
     float4 geoLight,geoBump,geoLayerBump,geoAO,geoFootprint;
+    float4 environment[8]; // see prepareEnvironment in core/atmosphere.h
 };
 
 #ifndef CUSTOM_FRAME_DATA

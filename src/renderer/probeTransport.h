@@ -178,6 +178,16 @@ public:
         for(auto v:s.skyColor)mix(v);
         mix(float(s.cine.atmosphere));
         if(s.cine.atmosphere) for(auto v:{s.cine.rayleigh,s.cine.mie,s.cine.absorption}) mix(v);
+        const auto& e=s.environment;
+        if (e.enabled) {
+            // Visibility of a disk, stars and halos never changes GI.
+            mix(1);
+            for(auto v:{e.moonAzimuth,e.moonElevation,e.moonIntensity,e.phase,float(e.moonLighting),
+                        e.attenuation,e.nightBrightness,float(e.bounce),e.bounceStrength}) mix(v);
+            for(auto v:e.moonColor) mix(v);
+            for(auto v:e.zenith) mix(v);
+            for(auto v:e.horizon) mix(v);
+        }
         for(auto v:gLightingFixture)mix(v);
         for(float v:{s.azimuth,s.elevation,s.sunIntensity,s.skyIntensity,s.shadowDistance,
                      float(s.shadows),float(s.pcf),float(s.resolution),float(s.cascades),s.normalBias,s.depthBias})mix(v);
@@ -194,7 +204,7 @@ public:
             // Above the probe domain the vertical column projection can
             // still see terrain. Keep that evidence for sky and fog only.
             const auto& c=s.cine;
-            if(!(c.atmosphere||c.mist||c.heightFog||c.localFog||c.volumetric||c.diagnostic==5||c.diagnostic==6)) return;
+            if(!(e.enabled||c.atmosphere||c.mist||c.heightFog||c.localFog||c.volumetric||c.diagnostic==5||c.diagnostic==6)) return;
         } else {
             f.table.upload(scheduler.table.data(),sizeof(scheduler.table));
             f.jobs.upload(scheduler.updates.data(),stats.updates*sizeof(ProbeUpdate));
@@ -233,7 +243,7 @@ public:
         cmd.transitionBarrier(&cells->data,D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
     }
     void integrate(const RenderContext& ctx,rhi::d3d12CommandList& cmd,LightingData& d,const LightingData& capture) {
-        if(!gLightingSettings.gi || (scheduler.updates.empty() && d.cine[20].y==0)) return;
+        if(!gLightingSettings.gi || (scheduler.updates.empty() && d.cine[20].y==0 && !gLightingSettings.environment.enabled)) return;
         auto& f=*ring[ctx.frameIndex];
         d.spacing=capture.spacing;
         d.volume=capture.volume;

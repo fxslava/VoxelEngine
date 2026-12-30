@@ -1,5 +1,6 @@
 #ifdef VOXEL_DX12_ONLY
 #include "editor/input/sectionReplay.h"
+#include "editor/input/fieldReplay.h"
 #include "editor/editorRenderer.h"
 #include "editor/panels/viewportPanel.h"
 #include "editor/editorCamera.h"
@@ -28,6 +29,10 @@ void SectionReplay::start() {
     brushRoute=std::getenv("ISOLITH_BRUSH_INPUT")!=nullptr;
     if(brushRoute || materialRoute) {
         trace<<"frame,sculpt,paint,hover,field,stroke,revision,operation,radius,strength,hardness,adjusting,phase,mode,operationId,section,box,view,x,y,z,yaw,focused\n";
+        return;
+    }
+    if(workspaceRoute && fieldReplay().enabled) {
+        trace<<"frame,field,visualization,mode,paint,section,box,stroke,revision\n";
         return;
     }
     if(workspaceRoute) {
@@ -100,6 +105,19 @@ void SectionReplay::input(uint64_t n,EditorRenderer& renderer,ViewportPanel& vie
             left=(f-204)%5==2;
         }
         if(f==257) viewport.setRenderMode(renderer::ViewportRenderMode::Lit);
+    } else if(workspaceRoute && fieldReplay().enabled) {
+        if(f<10) viewport.workspace.showFields=viewport.workspace.revealFields=true;
+        const auto& ui=fieldReplay().targets;
+        if(f<31) pos=ui[FieldReplay::Row];
+        else if(f<39 || (f>=48 && f<55) || (f>=75 && f<81)) pos=ui[FieldReplay::View];
+        else if(f<48) pos=ui[FieldReplay::Selected];
+        else if(f<66) pos=ui[FieldReplay::Composite];
+        else if(f<75 || (f>=89 && f<95)) pos=targets[Toggle];
+        else if(f<89) pos=ui[FieldReplay::Lit];
+        else if(f<104) pos=targets[Paint];
+        else pos.x+=float(std::clamp(f-116,-6,9))*8.f;
+        left=f==17 || f==26 || f==34 || f==41 || f==50 || f==58 ||
+             f==70 || f==77 || f==84 || f==91 || f==98 || (f>=111 && f<125);
     } else if(workspaceRoute) {
         if(f==48) viewport.workspace.showPaint=false;
         if(f==73) viewport.workspace.showSculpt=false;
@@ -176,6 +194,12 @@ void SectionReplay::sample(uint64_t n,const ViewportPanel& viewport,const Editor
              <<','<<c.adjustment.active()<<','<<int(c.lifecycle())<<','<<int(c.mode())<<','<<c.operation()
              <<','<<view.section<<','<<view.box.enabled<<','<<int(viewport.renderMode())<<','
              <<eye.x<<','<<eye.y<<','<<eye.z<<','<<camera.getYaw()<<','<<state.focused<<'\n';
+        return;
+    }
+    if(workspaceRoute && fieldReplay().enabled) {
+        trace<<n<<','<<view.selected<<','<<int(view.visualization())<<','<<int(viewport.brushOwner().mode())
+             <<','<<viewport.isFieldMode()<<','<<view.section<<','<<view.box.enabled
+             <<','<<painter().active()<<','<<stats.revision<<'\n';
         return;
     }
     if(workspaceRoute) {

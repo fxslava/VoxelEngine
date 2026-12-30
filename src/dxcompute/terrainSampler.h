@@ -31,7 +31,8 @@ namespace dxcompute {
     // on collision workers while retaining the provider and checking revisions.
     using HaloSampler = std::function<bool(compute::svo::VoxelChunkKey, std::array<uint8_t,33*33*33>&)>;
     HaloSampler captureHaloSampler(const std::shared_ptr<SamplerQueue>&, ID3D12Device*,
-                                   const entt::registry&, compute::svo::VoxelDataProvider*);
+                                   const entt::registry&, compute::svo::VoxelDataProvider*,
+                                   const compute::svo::CsgTree* model = nullptr);
     // Standalone tools without an editor world own a private queue.
     inline TerrainSampler captureSampler(ID3D12Device* device, const entt::registry& scene,
                                          compute::svo::VoxelDataProvider* provider, bool terrain = true,

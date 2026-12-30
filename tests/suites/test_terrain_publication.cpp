@@ -46,6 +46,33 @@ namespace {
         EXPECT_EQ(tracker.outstanding(), 0u);
     }
 
+    TEST(TerrainPublication, CancelQueuedEditsAndWithdrawalsWithoutDroppingCurrentWork) {
+        TerrainPublication tracker;
+        tracker.demand(cave, 1);
+        auto ticket = tracker.request(cave);
+        ASSERT_TRUE(ticket);
+        EXPECT_TRUE(tracker.current(*ticket));
+        tracker.demand(cave, 2);
+        tracker.demand(cave, 1);
+        EXPECT_FALSE(tracker.current(*ticket));
+        EXPECT_TRUE(tracker.discard(*ticket));
+        auto replacement = tracker.request(cave);
+        ASSERT_TRUE(replacement);
+        EXPECT_TRUE(tracker.current(*replacement));
+        EXPECT_FALSE(tracker.discard(*ticket));
+        tracker.withdraw(cave);
+        EXPECT_FALSE(tracker.current(*replacement));
+        tracker.demand(cave, 1);
+        auto next = tracker.request(cave);
+        ASSERT_TRUE(next);
+        EXPECT_TRUE(tracker.discard(*replacement));
+        EXPECT_TRUE(tracker.current(*next));
+        tracker.replaceScene();
+        EXPECT_FALSE(tracker.current(*next));
+        EXPECT_TRUE(tracker.discard(*next));
+        EXPECT_EQ(tracker.outstanding(), 0u);
+    }
+
     TEST(TerrainPublication, CancelledPreviewCannotReuseEarlierToken) {
         TerrainPublication tracker;
         tracker.demand(cave, 17);

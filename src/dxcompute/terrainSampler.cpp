@@ -131,13 +131,17 @@ namespace {
 }
 
 HaloSampler captureHaloSampler(const std::shared_ptr<SamplerQueue>& queue, ID3D12Device* device,
-                                const entt::registry& scene, compute::svo::VoxelDataProvider* provider) {
+                                const entt::registry& scene, compute::svo::VoxelDataProvider* provider,
+                                const compute::svo::CsgTree* model) {
     if (!device || !queue || !provider) return {};
     auto sampler = std::make_shared<Sampler>();
-    sampler->source.initialize(device,scene);
+    sampler->source.captureContact(scene,model);
     sampler->source.setProvider(provider);
     return [sampler, queue, gpu=ComPtr<ID3D12Device>(device)](auto key, auto& samples) {
-        if (!sampler->readback) sampler->initialize(gpu.Get(),*queue);
+        if (!sampler->readback) {
+            sampler->source.prepareContact(gpu.Get());
+            sampler->initialize(gpu.Get(),*queue);
+        }
         return sampler->sample(key,samples.data(),true,true);
     };
 }

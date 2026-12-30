@@ -40,6 +40,11 @@ namespace dxcompute {
     class Density {
     public:
         void initialize(ID3D12Device* device, const std::filesystem::path& scene);
+        // A contact capture does not use the renderer's spatial index. Copy
+        // resolved CSG and immutable sources on the scene thread. Program
+        // validation and GPU setup run on the consumer before its first read.
+        void captureContact(const entt::registry& scene, const compute::svo::CsgTree* model);
+        void prepareContact(ID3D12Device* device);
         void initializeBake(ID3D12Device* device, const compute::svo::SvoWorldConfig& world,
                             compute::svo::CsgTree tree, uint64_t layer);
         static bool loadLayers(entt::registry&, const std::filesystem::path& directory);

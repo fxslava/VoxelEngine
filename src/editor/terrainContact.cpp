@@ -1,4 +1,5 @@
 #include "editor/terrainContact.h"
+#include "compute/svo/terrainTiming.h"
 #ifdef VOXEL_DX12_ONLY
 #include "dxcompute/density.h"
 #include "dxcompute/terrainSampler.h"
@@ -35,6 +36,9 @@ using namespace physics;
 namespace {
 using Clock = std::chrono::steady_clock;
 using Occupancy = TerrainOccupancy;
+double elapsedMs(Clock::time_point start) {
+    return std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+}
 constexpr Double3 capsule{.35,.90,.35};
 constexpr size_t residentLimit = 96u << 20;
 // Six additional octree splits cost at most 42 leaves, leaving the contact
@@ -90,7 +94,7 @@ struct Result {
     std::unique_ptr<CollisionSamples> field;
     bool loss = false;
     bool tested = false;
-    double ms = 0;
+    double ms = 0, fenceMs = 0, queuedMs = 0;
     Clock::time_point submitted;
 };
 
@@ -158,9 +162,13 @@ class Workers {
             r.ticket = t.ticket;
             r.submitted = t.submitted;
             const auto start = Clock::now();
+            r.queuedMs = elapsedMs(r.submitted);
+            const auto prior = compute::svo::terrainTiming.sampleWait;
             try { if (emitter) generate(t,*emitter,r); }
             catch (const std::exception& e) { LOG_WARN("[Contact] {}",e.what()); }
-            r.ms = std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+            r.ms = elapsedMs(start);
+            r.fenceMs = std::chrono::duration<double,std::milli>(
+                compute::svo::terrainTiming.sampleWait-prior).count();
             std::lock_guard guard(lock);
             ready.push_back(std::move(r));
         }
@@ -184,6 +192,22 @@ public:
     void submit(Task task) {
         { std::lock_guard guard(lock); queue.push_back(std::move(task)); }
         wake.notify_one();
+    }
+    size_t cancelObsolete(TerrainPublication& publication) {
+        // Only the owner inspects publication. Once dequeued by a worker, a
+        // ticket remains charged until its completion returns to publish().
+        std::vector<Task> retired;
+        {
+            std::lock_guard guard(lock);
+            for (auto it=queue.begin();it!=queue.end();) {
+                if (publication.current(it->ticket)) { ++it; continue; }
+                publication.discard(it->ticket);
+                retired.push_back(std::move(*it));
+                it=queue.erase(it);
+            }
+        }
+        // Release source references outside the mailbox lock.
+        return retired.size();
     }
     bool take(Result& result) {
         std::lock_guard guard(lock);
@@ -276,14 +300,16 @@ struct TerrainContact::Runtime {
 #endif
         modelChanged=globalChange || prior!=model.version();
 #ifdef VOXEL_DX12_ONLY
-        if (!frozen.empty()) {
-            if (modelChanged) composed={};
+        // Each live page needs the complete 33-cubed halo. The ordinary
+        // 32-cubed brush sampler would submit and wait for eight dispatches.
+        if (modelChanged) composed={};
+        if (!frozen.empty() || !model.layerStack().empty()) {
             if (!composed) {
                 try {
                     // Density::stage reads current immutable journal versions
                     // for the eight owners on each request. Local edits need
                     // new tickets, but not a fresh queue or CSG capture.
-                    auto sample=dxcompute::captureHaloSampler(workers.submissions,native,scene,source.get());
+                    auto sample=dxcompute::captureHaloSampler(workers.submissions,native,scene,source.get(),&model);
                     if (sample) {
                         composed.halo=[sample=std::move(sample),gate=std::make_shared<std::mutex>()]
                                      (compute::svo::VoxelChunkKey key,CollisionSamples& out) {
@@ -295,9 +321,8 @@ struct TerrainContact::Runtime {
                     if (modelChanged) LOG_WARN("[Contact] Cannot capture frozen layers. {}",e.what());
                 }
             }
-            return;
         }
-#endif
+#else
         const auto terrain=source->terrain().generation(), edits=source->generation();
         if (modelChanged || terrain!=samplerTerrain || edits!=samplerEdits) composed={};
         if (!composed && !model.layerStack().empty() && capture) {
@@ -318,6 +343,7 @@ struct TerrainContact::Runtime {
             samplerTerrain=terrain;
             samplerEdits=edits;
         }
+#endif
     }
     SceneEdits source;
     std::map<ChunkKey,Page,Order> pages;
@@ -327,6 +353,15 @@ struct TerrainContact::Runtime {
     uint64_t exhausted=0, bodyClamps=0, meshCount=0, contactSteps=0;
     uint64_t terrainVersion=0, editVersion=0;
     double totalMs=0, maxMs=0;
+    uint64_t cancelled=0;
+    double gateMs=0, publishMs=0, peakGateMs=0, peakCpuMs=0, peakFrameMs=0;
+    double peakFenceMs=0, peakQueueMs=0;
+    auto publicationLock() {
+        const auto start=Clock::now();
+        auto gate=source->terrain().holdPublication();
+        gateMs+=elapsedMs(start);
+        return gate;
+    }
     Double3 centre{}, route{}, goal{};
     bool adaptive=false, useRoute=false, probe=false, localProbe=false;
     BodyHandle ball;
@@ -382,6 +417,7 @@ struct TerrainContact::Runtime {
         for (const auto& entry:pages) bridge.releaseChunk(entry.first);
         pages.clear();
         publication.replaceScene();
+        cancelled+=workers.cancelObsolete(publication);
         hints.clear();
         policy.refine.clear();
         composed={};
@@ -400,7 +436,7 @@ struct TerrainContact::Runtime {
             const auto key=r.ticket.key;
             auto p=pages.find(key);
             // An obsolete job from an earlier scene cannot mutate a new key.
-            auto gate=source->terrain().holdPublication();
+            auto gate=publicationLock();
             if (p!=pages.end()) observe(key,p->second,false);
             const auto status=publication.publish(r.ticket,r.kind,[&](const auto&,Occupancy kind) {
                 if (p==pages.end()) return false;
@@ -431,6 +467,9 @@ struct TerrainContact::Runtime {
                 page.field=std::move(r.field);
                 return true;
             });
+            gate.unlock();
+            peakFenceMs=std::max(peakFenceMs,r.fenceMs);
+            peakQueueMs=std::max(peakQueueMs,r.queuedMs);
             if (status==TerrainPublishResult::Failed) {
                 if (p!=pages.end()) p->second.retryAfter=frame+15;
                 if (++failures<=4) LOG_WARN("[Contact] Page failed L{} ({},{},{})",key.lod,key.x,key.y,key.z);
@@ -497,7 +536,10 @@ struct TerrainContact::Runtime {
         if (modelChanged && useRoute)
             LOG_INFO("[Contact] model frame={} refreshed={} retained={} global={}",
                      frame,refreshed,retained,globalChange);
+        const auto beforePublish=Clock::now();
+        cancelled+=workers.cancelObsolete(publication);
         publish();
+        publishMs=elapsedMs(beforePublish);
         missing=0;
         for (const auto& d:wanted.pages) {
             auto state=publication.state(d.key);
@@ -597,7 +639,7 @@ struct TerrainContact::Runtime {
         if (bodies.size()>32) { bodies.resize(32); ++exhausted; }
         const bool valid=plan(bodies);
         // Keep authoring publication outside the query and installation windows.
-        auto gate=source->terrain().holdPublication();
+        auto gate=publicationLock();
         Status stateAtEye=Status::Unavailable;
         if (valid && covered(centre,centre,capsule,true,&stateAtEye)) {
             stateAtEye=Status::Ready;
@@ -677,6 +719,9 @@ struct TerrainContact::Runtime {
         ImGui::Text("Clamps %llu | contacts %llu | failures %llu",
             (unsigned long long)clamps,(unsigned long long)blocks,(unsigned long long)failures);
         ImGui::Text("Payload %.2f MiB | %.2f ms/page",bytes/1048576.,totalMs/std::max<uint64_t>(1,generated));
+        ImGui::Text("Peak CPU %.2f ms | lock %.3f ms",peakCpuMs,peakGateMs);
+        ImGui::Text("Peak worker queue %.2f ms | density fence %.2f ms",peakQueueMs,peakFenceMs);
+        ImGui::Text("Superseded before dispatch %llu",static_cast<unsigned long long>(cancelled));
     }
 };
 
@@ -776,8 +821,15 @@ void TerrainContact::drawPanel(const char* shortcut) {
 
 void TerrainContact::update(void* device,EditorScene& scene,EditorCamera& camera,
                             Double3 start,float dt,bool driven,const std::vector<DemandBody>& bodies) {
-    if (!enabled) return;
+    static const bool timing=std::getenv("ISOLITH_CONTACT_TIMING")!=nullptr;
+    const auto startCpu=Clock::now();
     auto& registry=scene.registry();
+    const auto procedural=[&] { return scene.hasSelection() &&
+        registry.all_of<core::VoxelNodeComponent>(scene.selection()); };
+    if (!enabled) {
+        if (timing) LOG_INFO("[ContactTiming] enabled=false frameMs={:.3f} selected={}",1000.*dt,procedural());
+        return;
+    }
     auto edits=editsOf(registry);
     const auto settings=core::SceneSerializer::voxelSettingsOf(registry);
     const auto g=edits ? edits->terrain().grid() : compute::svo::VoxelEditGrid{};
@@ -819,14 +871,30 @@ void TerrainContact::update(void* device,EditorScene& scene,EditorCamera& camera
         LOG_INFO("[Contact] binding scene={} voxelLayers={} terrainRevision={} pitch={}",
                  scene.currentPath(),layers.size(),edits->terrain().generation(),g.pitch);
     }
+    s.gateMs=s.publishMs=0;
     s.syncModel(registry,settings,capture);
+    const auto syncMs=elapsedMs(startCpu);
     auto delta=minus(target,s.centre);
     if (driven && s.useRoute) {
         delta=minus(s.goal,s.centre);
         if (length(delta)>s.routeSpeed/60.) delta=scale(delta,s.routeSpeed/(60.*length(delta)));
     }
     const auto previous=status;
+    const auto before=s.centre;
+    const auto clamps=s.clamps, blocks=s.blocks;
     status=s.tick(delta,driven?1./60.:std::clamp(double(dt),.001,.1),bodies);
+    const auto cpuMs=elapsedMs(startCpu);
+    s.peakCpuMs=std::max(s.peakCpuMs,cpuMs);
+    s.peakGateMs=std::max(s.peakGateMs,s.gateMs);
+    s.peakFrameMs=std::max(s.peakFrameMs,1000.*dt);
+    if (timing)
+        LOG_INFO("[ContactTiming] enabled=true frame={} frameMs={:.3f} selected={} modelChanged={} "
+                 "cpuMs={:.3f} syncMs={:.3f} publishMs={:.3f} lockMs={:.4f} "
+                 "peakFrameMs={:.3f} peakCpuMs={:.3f} peakLockMs={:.4f} peakWorkerFenceMs={:.3f} "
+                 "peakQueueMs={:.3f} cancelled={} requested={:.4f} moved={:.4f} guarded={} blocked={}",
+                 s.frame,1000.*dt,procedural(),s.modelChanged,cpuMs,syncMs,s.publishMs,s.gateMs,
+                 s.peakFrameMs,s.peakCpuMs,s.peakGateMs,s.peakFenceMs,s.peakQueueMs,s.cancelled,
+                 length(delta),length(minus(s.centre,before)),s.clamps!=clamps,s.blocks!=blocks);
     if (status!=previous && !driven) LOG_INFO("[Contact] {}",description());
     camera.setPose({float(s.centre.x),float(s.centre.y),float(s.centre.z)},
                    camera.getYaw(),camera.getPitch(),camera.getFocusDistance());

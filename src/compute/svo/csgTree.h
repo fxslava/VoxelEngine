@@ -123,6 +123,10 @@ namespace compute::svo {
 
         const entt::registry* registry() const { return m_registry; }
 
+        // Detached expressions retain resolved transforms and shared immutable
+        // mesh/sweep payloads without borrowing a scene on the worker thread.
+        void detachRegistry() { m_registry = nullptr; }
+
         size_t nodeCount() const { return m_nodes.size(); }
 
         const std::vector<CsgNode>& nodes() const { return m_nodes; }

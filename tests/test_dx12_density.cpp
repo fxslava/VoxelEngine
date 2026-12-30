@@ -193,11 +193,20 @@ namespace {
                     throw std::runtime_error("Missed live edit invalidation");
                 auto sampler = captureSampler(sampling,device,scene,&data);
                 snapshots.push_back(sampler);
+                CsgTree model;
+                model.rebuild(scene,csgContextFromSettings(w));
+                auto contact = captureHaloSampler(sampling,device,scene,&data,&model);
+                model = CsgTree{}; // verify the worker does not borrow the editor model
                 for (int row : ref::rows) {
                     const std::vector<Page> pair{{4,1,row,0,0,1},{5,1,row,0,1,1}};
                     if (stage == ref::Sphere && !live.occupied(pair.front()))
                         throw std::runtime_error("Live cavity lost during classification");
                     readPages(live,pair);
+                    std::array<uint8_t,volume> halo;
+                    if (!contact || !contact({0,4,1,row},halo))
+                        throw std::runtime_error("Procedural contact capture failed");
+                    for (size_t j=0;j<halo.size();++j)
+                        if (halo[j]!=samples[j]) throw std::runtime_error("Contact halo differs from density");
                     for (int i=0;i<2;++i) {
                         // Include positive face of left page, then owner.
                         ref::verify("DX12",stage,row,4+i,i==0 ? 33 : 32,[&](int x,int y,int z) {

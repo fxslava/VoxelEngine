@@ -193,6 +193,35 @@ TEST_F(Editing, LockedMassChannelsAndAtomicReject) {
     EXPECT_EQ(db.stats(a).revision,before);
     EXPECT_EQ(db.sample(a,p)[1],.75f);
 }
+TEST_F(Editing, DistributionDabsBypassNormalizationAndEraseToZeroOccupancy) {
+    auto a=create("Shared",{.25f}), b=create("Geology",{.5f});
+    auto stack=pm::migrate({a,b,0,0});
+    stack.distributions.push_back({89,"Plant",0,a,0,1,true,true,"dist://test"});
+    pm::replaceDocument(stack);
+    const auto revision=db.stats(b).revision;
+    brush.density=DensityMask::Inverted;
+    brush.falloff=0;
+    uint64_t cursor=0;
+    db.changes(cursor);
+    ASSERT_TRUE(tool.begin(a,brush));
+    ASSERT_TRUE(tool.move(p));
+    EXPECT_FLOAT_EQ(db.sample(a,p)[0],0);
+    EXPECT_FALSE(db.changes(cursor).empty());
+    ASSERT_TRUE(tool.move({-1.125f,p[1],p[2]}));
+    EXPECT_FALSE(db.changes(cursor).empty());
+    ASSERT_TRUE(tool.end());
+    brush.op=Op::Erase;
+    stamp(a);
+    EXPECT_FLOAT_EQ(db.sample(a,p)[0],1);
+    ASSERT_TRUE(tool.undo());
+    EXPECT_FLOAT_EQ(db.sample(a,p)[0],0);
+    ASSERT_TRUE(tool.redo());
+    EXPECT_FLOAT_EQ(db.sample(a,p)[0],1);
+    brush.density=DensityMask::Direct;
+    stamp(a);
+    EXPECT_FLOAT_EQ(db.sample(a,p)[0],0);
+    EXPECT_EQ(db.stats(b).revision,revision);
+}
 TEST_F(Editing, IndependentDistributionAndDisabledNormalization) {
     auto a=create("A",{.25f}), b=create("B",{.5f}), grass=create("Grass",{.8f});
     auto stack=pm::migrate({a,b,0,0});

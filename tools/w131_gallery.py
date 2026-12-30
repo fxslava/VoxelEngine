@@ -32,7 +32,14 @@ def pair(title, left, right, note, ui=True):
                     break
             if picture.is_file() and (folder/'run.json').is_file():
                 receipt = json.loads((folder/'run.json').read_text())
-                if not receipt['ok']:
+                if case.startswith('contact*/'):
+                    report = folder.parent.parent/'physics.json'
+                    if not report.is_file() or receipt.get('exitCode') != 0:
+                        continue
+                    tests = json.loads(report.read_text())
+                    if tests['failures'] or case.split('/',1)[1] not in tests['results']:
+                        continue
+                elif not receipt['ok']:
                     continue
                 paths.append(dict(src=picture.relative_to(root).as_posix(), name=label,
                                   build=receipt['exe'][:10], frame=n))
@@ -74,6 +81,10 @@ pair('Brush alpha',('local*/held',125,'Brush local'),('world*/held',125,'World t
 pair('Moving Clay',('local*/moving',125,'Brush local'),('world*/moving',125,'World tile'),
      'A continuous inverted stroke moves over the same terrain in both views.',False)
 
+pair('Cave roof',('contact*/MountainCaves/stock',184,'MountainCaves'),
+     ('contact*/MountainCaves/reopened',184,'Cold reopen'),
+     'The capsule travels upward until it meets the ceiling. Small camera differences reflect collision response.',False)
+
 page = """<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ISOLITH · Wave 13.1 review</title>
@@ -111,7 +122,7 @@ function position(n){
 function show(i){
  const item=data[i];
  el('title').textContent=item.title;
- history.replaceState(null, '', '#'+(i+1));
+ if(location.hash!=='#'+(i+1)) location.hash=String(i+1);
  el('note').textContent=item.note;
  for(const [id,key,link] of [['top','a','openA'],['bottom','b','openB']]){
   const panel=item[key];
@@ -126,8 +137,12 @@ function show(i){
 data.forEach((v,i)=>{const b=document.createElement('button');b.textContent=v.title;b.onclick=()=>show(i);el('tabs').appendChild(b)});
 el('slider').oninput=e=>position(e.target.value);
 el('left').onclick=()=>position(1000);el('right').onclick=()=>position(0);el('split').onclick=()=>position(500);
-const selected=Number(location.hash.slice(1))-1;
-show(data[selected]?selected:0);
+function readHash(){
+ const selected=Number(location.hash.slice(1))-1;
+ show(data[selected]?selected:0);
+}
+window.onhashchange=readHash;
+readHash();
 </script></html>"""
 if not items:
     raise SystemExit("No complete comparison pairs")

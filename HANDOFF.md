@@ -1,3 +1,11 @@
+# ISOLITH Wave 13.1 review
+
+The successor branch is `feature/w13.1-material-authoring` in `C:\ISOLITH\Slots\S03\integration`. The user requested a new lease when transfer was unavailable. The S03 lease belongs to session `w131-01a2c677`. Read the [device investigation, architecture and regression report](docs/w131-regression.md) and [editor guide](docs/w13-editor.md) first. Use the S03 launchers and reports/index.html. Keep the S03 integration tree, workers, evidence and S02 dependency sources in place for manual review. Neither publication nor integration into develop is authorized.
+
+The following handoff describes the original S02 checkpoint b1f13343. Its lease and build instructions apply to that earlier session only.
+
+---
+
 # ISOLITH Wave 13 handoff
 
 Prepared 2026-12-30 on the Intel UHD 630 workstation. Implementation has stopped. Resume this same work only after the previous session has ended. Manual acceptance and further implementation are pending. Do not merge into develop, push, publish, prune, retire workers or release S02.

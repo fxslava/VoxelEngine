@@ -63,13 +63,15 @@ def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots
             env['ISOLITH_COMPACT_WINDOW']='1'
         if section_input=='brush':
             env['ISOLITH_BRUSH_INPUT']='1'
-        if section_input in ('materials','reopen'):
+        if section_input in ('materials','reopen','stress'):
             # The normal launcher intentionally isolates inherited OS handles.
             # Run its DX12 child directly to collect validation stdout.
             if backend!='dx12':
                 raise ValueError('Material replay requires DX12')
             cmd=[runtime/'EditorDx12.exe',*cmd[3:]]
             env['ISOLITH_REPLAY_LAYOUT']=str(prefs/'material.ini')
+        if section_input=='stress':
+            env.update(ISOLITH_MATERIAL_EDITOR='1',ISOLITH_MATERIAL_STRESS=os.environ['ISOLITH_MATERIAL_STRESS'])
         if section_input=='reopen':
             env['ISOLITH_MATERIAL_RELOAD']='1'
         if section_input=='materials':
@@ -88,6 +90,8 @@ def run(runtime, out, scene, frames, pose, mode=0, script=None, save=None, shots
     if script:
         (out/'actions.json').write_text(json.dumps(script,indent=2))
         cmd+=['--terrain-script',out/'actions.json']
+    if os.getenv('ISOLITH_VALIDATE_DX12')=='1' and backend=='dx12':
+        cmd+=['--debug-layer']
     cmd=list(map(str,cmd))
     receipt=dict(command=cmd,env={k:v for k,v in env.items() if k.startswith('ISOLITH_')},
                  exe=hashlib.sha256((runtime/('EditorDx12.exe' if backend=='dx12' else 'EditorCuda.exe')).read_bytes()).hexdigest())

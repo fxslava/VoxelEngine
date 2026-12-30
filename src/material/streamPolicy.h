@@ -109,7 +109,7 @@ class Controller {
     FullDensity full;
     MotionAdaptive adaptive;
     bool moving=false;
-    float bias=0,estimate=.22f, maximumCost=.8f;
+    float bias=0,estimate=.22f;
     unsigned prior=0;
     // A malformed or partially written update leaves the last policy intact.
     void refresh() {
@@ -126,13 +126,10 @@ class Controller {
     }
 public:
     void initialize(bool unifiedMemory=false) {
-        // The original discrete-GPU cost ceiling forced at least 566 pages
-        // at 600 us even when retired measurements exceeded 4 us per page.
-        // On UMA the initial two grants also compete with scene streaming.
-        if(unifiedMemory) {
-            estimate=3.f;
-            maximumCost=8.f;
-        }
+        // UMA cold starts compete with scene uploads and physics. The first
+        // grants precede retired observations. Start at ~150 instead of
+        // ~2,060 pages, then use the normal 12.5% CoverageFirst ramp.
+        if(unifiedMemory) estimate=3.f;
         options=Options::environment();
         fixedUs=core::graphicsOption("ISOLITH_GEO_TICK_US",0,0,1000000);
         if(const auto* file=std::getenv("ISOLITH_GEO_POLICY_FILE"))liveFile=file;
@@ -140,10 +137,10 @@ public:
     }
     const Options& configuration() const { return options; }
     void retire(unsigned pages,float us,unsigned grant,unsigned budget) {
-        if(!budget || pages<16 || !std::isfinite(us) || us<=0) return;
+        if(!budget || pages<128 || !std::isfinite(us) || us<=0) return;
         // Never learn an artificially low marginal cost from an idle dispatch.
         // Charge a small fixed cost separately. React faster to overshoot.
-        float sample=std::clamp((us-15.f)/float(pages),.025f,maximumCost);
+        float sample=std::clamp((us-15.f)/float(pages),.025f,.8f);
         if(pages<grant/4 && sample<estimate) return;
         const float weight=sample>estimate ? (us>float(budget)?.55f:.28f) : .09f;
         estimate+=weight*(sample-estimate);

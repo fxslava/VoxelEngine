@@ -47,21 +47,21 @@ def visual(session, engine, steps):
                          r" frame=(\d+) x=(\d+) y=(\d+) width=(\d+)", engine)
     require(records, "No completed preview dispatch reported")
     granite = [row for row in records if row[0] == "Weathered granite"]
-    require([row[1] for row in granite][:4] == ["P14b", "P14b", "P7a", "P14b"],
+    require([row[1] for row in granite][:5] == ["P14b", "P14b", "P14b", "P7a", "P14b"],
             f"Missing duplicated, edited or generator-switched granite previews {granite}")
     files = {int(p.name.split(".")[0].split("-")[1]): p for p in session.glob("frame-*.png.ui.png")}
     jobs = []
-    for row, start, end in zip(granite, ("granite", "modify", "P7a", "P14b"),
-                                ("paint", "P7a", "P14b", "remove")):
-        frames = [n for n in files if steps[start]["frame"] + 13 <= n < steps[end]["frame"]]
+    for row, start, end in zip(granite, ("granite", "modify", "share", "P7a", "P14b"),
+                                ("paint", "share", "P7a", "P14b", "remove")):
+        frames = [n for n in files if steps[start]["frame"] + 6 <= n < steps[end]["frame"]]
         require(frames, f"No settled {start} screenshot")
         path = files[max(frames)]
         jobs.append(dict(path=str(path), x=int(row[5]), y=int(row[6]), step=int(row[7]) / 96))
     images = sample_pixels(jobs)
-    require(len(images) == 4, "Expected four settled preview measurements")
+    require(len(images) == 5, "Expected five settled preview measurements")
     contrast = [statistics.pstdev(pixels) for pixels in images]
     require(min(contrast) > 3, f"Flat or obscured preview {contrast}")
-    delta = statistics.mean(abs(a-b) for a, b in zip(images[0], images[1]))
+    delta = statistics.mean(abs(a-b) for a, b in zip(images[0], images[4]))
     require(delta > .1, "Granite edits left the visible preview unchanged")
     return dict(captures=[Path(j["path"]).name for j in jobs],
                 brightness_deviation=contrast, edit_mean_abs_difference=delta,
@@ -102,9 +102,12 @@ def check(folder):
     reopened_stacks = re.findall(r"\[MaterialReload\] (.+)", read(reopened/"console.log"))
     require(reopened_stacks and json.loads(reopened_stacks[-1]) == stack, "Live reloaded stack mismatch")
     assets = {asset["name"]: asset for asset in stack["assets"]}
-    require(stack["version"] == 1 and "New material" in assets, "Missing new material")
+    require(stack["version"] == 2 and "New material" in assets, "Missing new material")
     granite = assets["Weathered granite"]
     require(granite["preset"] == 5 and granite["id"] != assets["Reddish Granite"]["id"], "Duplicate id")
+    require(granite["version"]==2 and len(granite["palette"])==4 and
+            all(group and all(len(m["rgb"])==3 and m["probability"]>=0 for m in group)
+                for group in granite["palette"]), "Missing local palette")
     for key, value in (("fractures", 1.85), ("stratification", 1.5), ("sediment", .35)):
         require(math.isclose(granite["parameters"][key], value, abs_tol=1e-6), key)
     assignments = {row["field"] for row in stack["layers"] if row["asset"] == granite["id"]

@@ -6,15 +6,16 @@
 
 namespace m=isolith::materials;
 namespace fs=std::filesystem;
-static void check(bool present) {
-    if(!present) throw std::runtime_error("Procedural material assertion failed");
+static void verify(bool present,int line) {
+    if(!present) throw std::runtime_error("Procedural material assertion failed at "+std::to_string(line));
 }
+#define check(expr) verify((expr),__LINE__)
 template<typename F> void reject(F attempt) {
     try { attempt(); }
     catch(const std::exception&) { return; }
     throw std::runtime_error("Invalid material accepted");
 }
-int main(int argc,char** argv) {
+int main(int argc,char** argv) try {
     if(argc!=2) return 2;
     const auto root=fs::path(argv[1]);
     if(!fs::create_directories(root/"materials")) return 2;
@@ -40,6 +41,7 @@ int main(int argc,char** argv) {
     check(std::abs(sample.colors[16][3]-.18f*.375f/(1-.18f*.625f))<.000001f);
     legacy["probability"][0]=3;
     reject([&]{m::io::decode(legacy);});
+    granite.id=m::newId(); // A second library entry, distinct from the imported asset.
     granite.octaves=12;
     granite.palette[3]=imported.palette[3];
     granite.palette[1][0].probability=.375f;
@@ -108,4 +110,4 @@ int main(int argc,char** argv) {
     m::replaceDocument(m::migrate());
     check(m::document()==document+1 && m::current().layers.empty());
     std::cout<<"Asset migration, file and stack round trips, shared assignments, revisions and invalid-input checks passed.\n";
-}
+} catch(const std::exception& e) { std::cerr<<e.what()<<"\n"; return 1; }

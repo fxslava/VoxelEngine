@@ -76,14 +76,18 @@ float2 rotate(float2 p,float a) {
     sincos(a,s,c);
     return float2(p.x*c-p.y*s,p.x*s+p.y*c);
 }
+// A cube initially shows three faces, even with zero orbit in an old profile.
+float2 orbit() {
+    return orientation+(shape==1 ? float2(.64,-.43) : float2(0,0));
+}
 float3 toSample(float3 n) {
-    n.yz=rotate(n.yz,orientation.y);
-    n.xz=rotate(n.xz,orientation.x);
+    n.yz=rotate(n.yz,orbit().y);
+    n.xz=rotate(n.xz,orbit().x);
     return n;
 }
 float3 toView(float3 p) {
-    p.xz=rotate(p.xz,-orientation.x);
-    p.yz=rotate(p.yz,-orientation.y);
+    p.xz=rotate(p.xz,-orbit().x);
+    p.yz=rotate(p.yz,-orbit().y);
     return p;
 }
 float4 surface(float3 p) {

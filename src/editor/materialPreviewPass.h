@@ -94,6 +94,7 @@ class PreviewPass {
         if(changed || refine) {
             auto& samples=changed?interactive:volume;
             list.transitionBarrier(&samples,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list.setMarker(90,190,170,"Geology preview sample");
             list.setPipelineState(bake);
             const unsigned inputs[]={0,0,samples.getUav().index,unsigned(q.rows)};
             list.pushComputeConstants(inputs);
@@ -109,8 +110,7 @@ class PreviewPass {
                 std::memcpy(lightCB.cpuAddress,&coarse,sizeof coarse);
                 list.setComputeRootConstantBufferView(4,lightCB.gpuAddress);
             }
-            if(full)
-            LOG_INFO("[Material preview] {} {} octaves={} radius={} frame={} x={} y={} width={}",
+            if(full) LOG_INFO("[Material preview] {} {} octaves={} radius={} frame={} x={} y={} width={}",
                 q.asset.name,p7a?"P7a":"P14b",target.octaves,target.radius,q.frame,q.x,q.y,q.widthPixels);
         }
         list.transitionBarrier(&output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);

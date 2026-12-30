@@ -5,6 +5,8 @@
 #include "renderer/passes/grassSurface.h"
 #include "renderer/passes/grassFields.h"
 #include "renderer/passes/grassModels.h"
+#include "renderer/probeTransport.h"
+#include "renderer/terrainDiagnostics.h"
 #include "core/fields.h"
 #include "dxcompute/sectionClip.h"
 #include "renderer/passes/grassPools.h"
@@ -45,8 +47,12 @@ class GrassPass {
         U revision,publication,legacy;
         float grassInfluence;
         float grassColor[3],brightness;
+        DirectX::XMFLOAT2 jitter{};
+        float transmission=0;
+        U gather=1;
+        DirectX::XMFLOAT4X4 previousVP{};
     };
-    static_assert(sizeof(TintParams)==48);
+    static_assert(sizeof(TintParams)==128);
     bool legacy=core::graphicsOption("ISOLITH_GRASS_LEGACY_TINT",0,0,1)!=0;
     U chunkCount=0,votes=0;
     struct ColorParams {
@@ -144,7 +150,11 @@ class GrassPass {
         U number=0;
         bool valid=false;
     };
-    struct Data {rgResourceHandle world,albedo,output;};
+    struct Data {rgResourceHandle world,albedo,output,velocity;};
+    const bool enableHDR=core::graphicsOption("ISOLITH_GRASS_HDR",1,0,1)!=0;
+    const U overrideTransmission=core::graphicsOption("ISOLITH_GRASS_TRANSMISSION",101,0,100);
+    const U overrideGather=core::graphicsOption("ISOLITH_GRASS_LIGHT_QUALITY",2,0,1);
+    bool lookup=false;
     bool automatic=!std::getenv("ISOLITH_GRASS_MODE");
     bool active() const {
         if(!automatic) return mode!=0;
@@ -183,7 +193,7 @@ class GrassPass {
     std::map<std::string,CachedModel> models;
     Buffer meshScratch,meshArgs;
     Ptr<ID3D12CommandSignature> meshIndirect;
-    Ptr<ID3D12PipelineState> meshCull,meshDraw;
+    Ptr<ID3D12PipelineState> meshCull,meshDraw,drawHDR,meshHDR;
     Buffer buffers[8],heights,indices;
     const bool indexed=mode>=3 && core::graphicsOption("ISOLITH_GRASS_INDEXED",1,0,1);
     const U argStride=indexed ? sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) : sizeof(D3D12_DRAW_ARGUMENTS);
@@ -251,8 +261,8 @@ class GrassPass {
     }
     void pipelines(bool waveProbe) {
         // b0, two texture tables, t2..8, u0..7, three b1 draw constants.
-        D3D12_ROOT_PARAMETER p[28]{};
-        D3D12_DESCRIPTOR_RANGE ranges[3]{};
+        D3D12_ROOT_PARAMETER p[30]{};
+        D3D12_DESCRIPTOR_RANGE ranges[6]{};
         p[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;
         for(U i=0;i<2;++i) {
             ranges[i]={D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,i,0,0};
@@ -274,8 +284,10 @@ class GrassPass {
             p[19+i].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
             p[19+i].Descriptor={9+i,0};
         }
-        p[21].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        p[21].Constants={2,0,sizeof(TintParams)/4};
+        // Keep lighting and material on aligned CBVs. The extended root
+        // signature fits the hardware limit without duplicating the heap.
+        p[21].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;
+        p[21].Descriptor={2,0};
         p[22].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
         p[22].Descriptor={11,0};
         p[23].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;
@@ -289,7 +301,16 @@ class GrassPass {
         p[26].Descriptor={4,0};
         p[27].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
         p[27].Descriptor={14,0};
-        D3D12_ROOT_SIGNATURE_DESC desc{28,p,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+        p[28].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;
+        p[28].Descriptor={5,0};
+        p[28].ShaderVisibility=D3D12_SHADER_VISIBILITY_PIXEL;
+        // Each unbounded SRV table aliases the start of the existing global
+        // heap. Distinct spaces separate textures, raw probes and light lists.
+        for(U i=0;i<3;++i) ranges[3+i]={D3D12_DESCRIPTOR_RANGE_TYPE_SRV,UINT_MAX,0,6+i,0};
+        p[29].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        p[29].DescriptorTable={3,ranges+3};
+        p[29].ShaderVisibility=D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_ROOT_SIGNATURE_DESC desc{30,p,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
         Ptr<ID3DBlob> blob;
         check(D3D12SerializeRootSignature(&desc,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr));
         check(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&root)));
@@ -318,13 +339,27 @@ class GrassPass {
         }
         createDrawPipeline("GrassVS","GrassPS",draw);
     }
-    void createDrawPipeline(const char* vertex,const char* pixel,Ptr<ID3D12PipelineState>& result) {
-        auto vs=compile(vertex,"vs_5_1"), ps=compile(pixel,"ps_5_1");
+    void createDrawPipeline(const char* vertex,const char* pixel,Ptr<ID3D12PipelineState>& result,bool full=false) {
+        Ptr<ID3DBlob> vs,ps;
+        Ptr<IDxcBlob> vsHDR,psHDR;
         auto state=rhi::RenderStateDesc::Opaque();
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
         d.pRootSignature=root.Get();
-        d.VS={vs->GetBufferPointer(),vs->GetBufferSize()};
-        d.PS={ps->GetBufferPointer(),ps->GetBufferSize()};
+        if(full) {
+            const auto path=core::getAssetFullPath(L"shaders/grass.hlsl");
+            std::vector<rhi::ShaderMacro> defines{{L"GRASS_HDR",L"1"}};
+            if(lookup) defines.push_back({L"PROBE_LOOKUP",L"1"});
+            std::string v=vertex,f=pixel;
+            vsHDR=manager.getShaderBytecode({path,std::wstring(v.begin(),v.end()),L"vs_6_2",defines});
+            psHDR=manager.getShaderBytecode({path,std::wstring(f.begin(),f.end()),L"ps_6_2",defines});
+            if(!vsHDR || !psHDR) throw std::runtime_error("Vegetation HDR shader compilation failed");
+            d.VS={vsHDR->GetBufferPointer(),vsHDR->GetBufferSize()};
+            d.PS={psHDR->GetBufferPointer(),psHDR->GetBufferSize()};
+        } else {
+            vs=compile(vertex,"vs_5_1"); ps=compile(pixel,"ps_5_1");
+            d.VS={vs->GetBufferPointer(),vs->GetBufferSize()};
+            d.PS={ps->GetBufferPointer(),ps->GetBufferSize()};
+        }
         d.RasterizerState=state.rasterizer;
         d.RasterizerState.CullMode=D3D12_CULL_MODE_NONE;
         d.BlendState=state.blend;
@@ -333,8 +368,9 @@ class GrassPass {
         d.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         d.DepthStencilState=state.depthStencil;
         d.DSVFormat=DXGI_FORMAT_D32_FLOAT;
-        d.NumRenderTargets=1;
-        d.RTVFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.NumRenderTargets=full ? 2 : 1;
+        d.RTVFormats[0]=full ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+        if(full) d.RTVFormats[1]=DXGI_FORMAT_R16G16_FLOAT;
         check(device->CreateGraphicsPipelineState(&d,IID_PPV_ARGS(&result)),pixel);
     }
     void initMeshes() {
@@ -417,6 +453,7 @@ class GrassPass {
         const bool probe=core::graphicsOption("ISOLITH_GRASS_WAVE_PROBE",0,0,1)!=0;
         if(probe && !waves.WaveOps) throw std::runtime_error("Grass wave probe requires WaveOps");
         if(probe) LOG_INFO("[Grass] DXC cs_6_2 Visibility wave probe enabled, trace column s31");
+        lookup=probeLookup(ctx.device->integratedProfile());
         pipelines(probe);
         const U geometry=configure();
         if(indexed) createBladeIndices();
@@ -558,7 +595,8 @@ class GrassPass {
             buffers[6]=allocate(bytes,D3D12_HEAP_TYPE_DEFAULT,L"Grass farthest depth");
     }
     void run(const RenderContext& ctx,const core::masks::View& view,VoxelMaskPass::Binding pool,
-             TerrainMaterialView terrain,VoxelMaskPass::Binding color,const Data& data,rgExecutionContext& resources,d3d12CommandList& list) {
+             TerrainMaterialView terrain,VoxelMaskPass::Binding color,const Data& data,rgExecutionContext& resources,d3d12CommandList& list,
+             const LightingData* lighting,bool jitter) {
         using namespace DirectX;
         Params p=layout;
         const auto& section=core::fields::overlay();
@@ -589,8 +627,18 @@ class GrassPass {
             lastColor=published;
             lastPublication=materialPublication;
         }
-        const TintParams tint{terrain.grid,revision,retry,U(legacy),
+        TintParams tint{terrain.grid,revision,retry,U(legacy),
                               g.grassInfluence,{g.grassColor[0],g.grassColor[1],g.grassColor[2]},g.brightness};
+        const U targetWidth=lighting ? ctx.renderWidth : ctx.displayWidth;
+        const U targetHeight=lighting ? ctx.renderHeight : ctx.displayHeight;
+        if(lighting) {
+            if(jitter) tint.jitter=terrainJitter(ctx.absoluteFrameCount,ctx.renderWidth,ctx.renderHeight);
+            tint.transmission=overrideTransmission>100 ? g.transmission : .01f*overrideTransmission;
+            tint.gather=overrideGather>1 ? U(g.gatherProbes) : overrideGather;
+            XMStoreFloat4x4(&tint.previousVP,ctx.prevViewMatrix*ctx.prevProjMatrix);
+        }
+        auto material=ctx.dynamicBuffers->allocate(ctx.frameIndex,sizeof(tint),256);
+        std::memcpy(material.cpuAddress,&tint,sizeof(tint));
         ColorParams colors{};
         colors.box=dxcompute::BoxClip(section.box);
         colors.refinement=refinement;
@@ -664,7 +712,7 @@ class GrassPass {
         cmd->SetComputeRootShaderResourceView(25,corrections ? corrections->GetGPUVirtualAddress() : height);
         auto atlas=color.atlas.isValid() ? color.atlas : rhi::bindlessIndex{resources.getSrvIndex(data.world)};
         cmd->SetComputeRootDescriptorTable(24,registry->getGpuHandle(atlas));
-        cmd->SetComputeRoot32BitConstants(21,sizeof(tint)/4,&tint,0);
+        cmd->SetComputeRootConstantBufferView(21,material.gpuAddress);
         for(U i=0;i<8;++i) cmd->SetComputeRootUnorderedAccessView(10+i,addr(i));
         auto dispatch=[&](U i,U x,U y=1,U level=0) {
             cmd->SetComputeRootConstantBufferView(0,cb+256*level);
@@ -698,11 +746,10 @@ class GrassPass {
         cmd->CopyBufferRegion(f.readback.Get(),votes,buffers[7].Get(),0,statsBytes);
         transfer.finish();
         rhi::GraphicsDetail time(cmd,"Grass indirect raster");
-        // The visibility pyramid describes opaque terrain. Give blades
-        // their own depth test at display resolution, independent of terrain
-        // render scale, so indirect append order cannot change occlusion.
-        if(!f.depth || f.depth->GetDesc().Width!=ctx.displayWidth ||
-           f.depth->GetDesc().Height!=ctx.displayHeight) {
+        // All layers share depth at their actual target resolution. Opaque
+        // surfaces still use the explicit clip-W test against level zero.
+        if(!f.depth || f.depth->GetDesc().Width!=targetWidth ||
+           f.depth->GetDesc().Height!=targetHeight) {
             f.depth.Reset();
             f.dsv.Reset();
             D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_DSV,1};
@@ -711,8 +758,8 @@ class GrassPass {
             heapProperties.Type=D3D12_HEAP_TYPE_DEFAULT;
             D3D12_RESOURCE_DESC d{};
             d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            d.Width=ctx.displayWidth;
-            d.Height=ctx.displayHeight;
+            d.Width=targetWidth;
+            d.Height=targetHeight;
             d.Format=DXGI_FORMAT_D32_FLOAT;
             d.DepthOrArraySize=d.MipLevels=1;
             d.SampleDesc.Count=1;
@@ -725,9 +772,10 @@ class GrassPass {
             device->CreateDepthStencilView(f.depth.Get(),nullptr,f.dsv->GetCPUDescriptorHandleForHeapStart());
         }
         auto depth=f.dsv->GetCPUDescriptorHandleForHeapStart();
-        auto target=resources.getRtv(data.output);
+        D3D12_CPU_DESCRIPTOR_HANDLE targets[2]{resources.getRtv(data.output)};
+        if(lighting) targets[1]=resources.getRtv(data.velocity);
         cmd->ClearDepthStencilView(depth,D3D12_CLEAR_FLAG_DEPTH,1,0,0,nullptr);
-        cmd->OMSetRenderTargets(1,&target,FALSE,&depth);
+        cmd->OMSetRenderTargets(lighting ? 2 : 1,targets,FALSE,&depth);
         cmd->SetGraphicsRootSignature(root.Get());
         cmd->SetGraphicsRootDescriptorTable(1,registry->getGpuHandle(rhi::bindlessIndex{resources.getSrvIndex(data.world)}));
         cmd->SetGraphicsRootDescriptorTable(2,registry->getGpuHandle(rhi::bindlessIndex{resources.getSrvIndex(data.albedo)}));
@@ -739,11 +787,17 @@ class GrassPass {
         cmd->SetGraphicsRootShaderResourceView(7,addr(1));
         cmd->SetGraphicsRootShaderResourceView(8,addr(4));
         cmd->SetGraphicsRootShaderResourceView(9,addr(6));
-        cmd->SetGraphicsRoot32BitConstants(21,sizeof(tint)/4,&tint,0);
-        list.setPipelineState(draw.Get());
+        cmd->SetGraphicsRootConstantBufferView(21,material.gpuAddress);
+        if(lighting) {
+            auto frame=ctx.dynamicBuffers->allocate(ctx.frameIndex,sizeof(*lighting),256);
+            std::memcpy(frame.cpuAddress,lighting,sizeof(*lighting));
+            cmd->SetGraphicsRootConstantBufferView(28,frame.gpuAddress);
+            cmd->SetGraphicsRootDescriptorTable(29,heap->GetGPUDescriptorHandleForHeapStart());
+        }
+        list.setPipelineState(lighting ? drawHDR.Get() : draw.Get());
         list.setPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        D3D12_VIEWPORT viewport{0,0,float(ctx.displayWidth),float(ctx.displayHeight),0,1};
-        D3D12_RECT rect{0,0,LONG(ctx.displayWidth),LONG(ctx.displayHeight)};
+        D3D12_VIEWPORT viewport{0,0,float(targetWidth),float(targetHeight),0,1};
+        D3D12_RECT rect{0,0,LONG(targetWidth),LONG(targetHeight)};
         cmd->RSSetViewports(1,&viewport);
         cmd->RSSetScissorRects(1,&rect);
         for(U lod=0;lod<3;++lod) {
@@ -793,7 +847,7 @@ class GrassPass {
                 barrier(meshScratch,ua,vs);
                 barrier(meshArgs,ua,indirectState);
                 visibilityTime.finish();
-                list.setPipelineState(meshDraw.Get());
+                list.setPipelineState(lighting ? meshHDR.Get() : meshDraw.Get());
                 cmd->SetGraphicsRootConstantBufferView(26,cb+offset);
                 cmd->SetGraphicsRootShaderResourceView(27,f.meshModels[layer]->GetGPUVirtualAddress());
                 cmd->SetGraphicsRootShaderResourceView(8,meshScratch->GetGPUVirtualAddress());
@@ -832,26 +886,36 @@ public:
     bool voxel() const {
         return core::graphicsOption("ISOLITH_GRASS_VOXEL",isolith::materials::current().voxelPlacement?1:0,0,1)!=0;
     }
+    bool hdr() const {return enableHDR && mode==3;}
     bool needsColor() const {return active() && mode>=3 && !legacy;}
     bool needsMask() const {return active() && real && !voxel();}
-    void add(renderGraph& graph,const RenderContext& ctx,core::masks::View view,VoxelMaskPass::Binding pool,TerrainMaterialView terrain,VoxelMaskPass::Binding color) {
+    void add(renderGraph& graph,const RenderContext& ctx,core::masks::View view,VoxelMaskPass::Binding pool,TerrainMaterialView terrain,VoxelMaskPass::Binding color,
+             const LightingData* lighting,bool jitter) {
         if(!active()) return;
         // Unsupported scenes and missing weight groups are maskless. Never
         // substitute the constant diagnostic source for an absent real map.
         if(!voxel() && real && (!pool.address || !view.store || !view.store->header().surface)) return;
         if(!device) init(ctx);
         if(!mode || (!voxel() && !loadSeed())) return;
+        if(lighting && !drawHDR) {
+            createDrawPipeline("GrassVS","GrassPS",drawHDR,true);
+            createDrawPipeline("MeshVS","MeshPS",meshHDR,true);
+        }
         graph.addPass<Data>("Grass_Render",
-            [](rgBuilder& builder,Data& data) {
+            [lighting](rgBuilder& builder,Data& data) {
                 data.world=builder.getTexture("GBuffer_WorldPos");
                 data.albedo=builder.getTexture("GBuffer_Albedo");
-                data.output=builder.getTexture("BackBuffer");
+                data.output=builder.getTexture(lighting ? "SceneColor" : "BackBuffer");
                 builder.readCompute(data.world);
                 builder.readCompute(data.albedo);
                 builder.writeRenderTarget(data.output,false);
+                if(lighting) {
+                    data.velocity=builder.getTexture("GBuffer_Velocity");
+                    builder.writeRenderTarget(data.velocity,false);
+                }
             },
-            [this,ctx,view,pool,terrain,color](const Data& data,rgExecutionContext& resources,d3d12CommandList& list){
-                run(ctx,view,pool,terrain,color,data,resources,list);
+            [this,ctx,view,pool,terrain,color,lighting,jitter](const Data& data,rgExecutionContext& resources,d3d12CommandList& list){
+                run(ctx,view,pool,terrain,color,data,resources,list,lighting,jitter);
             });
     }
 };

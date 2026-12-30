@@ -1,6 +1,15 @@
 #ifndef ISOLITH_ATMOSPHERE
 #define ISOLITH_ATMOSPHERE
 
+void airDimensions(out uint w,out uint h) {
+#ifdef GRASS_HDR
+    // World positions are currently NON_PIXEL_SHADER_RESOURCE for HiZ.
+    w=width; h=height;
+#else
+    Textures[ld_worldPosTexIdx].GetDimensions(w,h);
+#endif
+}
+
 // CPU packing and optical units in core/atmosphere.h. Direction points
 // outwards from the camera, so forward-scattered light peaks toward the sun.
 float airPhase(float mu, float g) {
@@ -88,7 +97,7 @@ float3 skyRadiance(float3 dir, bool includeDisk) {
     if(!includeDisk)
         return environment[0].x>0 ? celestialSky(result,dir,0,false) : result;
     uint width,height;
-    Textures[ld_worldPosTexIdx].GetDimensions(width,height);
+    airDimensions(width,height);
     float pixel = length(cine[2].xyz)*2/max(1u,height);
     if(environment[0].x>0) return celestialSky(result,dir,pixel,true);
     float radius = cine[6].w;
@@ -171,7 +180,7 @@ float3 throughAir(float3 color,float3 dir,float range,float2 uv,bool background)
     if(path>0 && (cine[14].z>0 || any(haze>0))) {
         uint count = shafts ? uint(cine[13].w) : (cine[14].z>0 ? 8u : 1u);
         uint w,h;
-        Textures[ld_worldPosTexIdx].GetDimensions(w,h);
+        airDimensions(w,h);
         float2 pixel = floor(uv*float2(w,h));
         float random = frac(52.982*frac(dot(pixel,float2(.06711056,.00583715))));
         float offset = cine[3].z>0 ? frac(random+cine[3].w*.618034) : .3+.4*random;
@@ -221,7 +230,7 @@ float3 cinematicSky(float2 uv) {
         sky.rgb*sky.w*lerp(.6,2.1,smoothstep(0,.65,uv.y));
     if(cine[14].x==0 && environment[0].x>0) {
         uint width,height;
-        Textures[ld_worldPosTexIdx].GetDimensions(width,height);
+        airDimensions(width,height);
         radiance=celestialSky(radiance,dir,length(cine[2].xyz)*2/max(1u,height),true);
     }
     return throughAir(radiance,dir,cine[9].w,uv,true);

@@ -16,6 +16,10 @@ inline void drawGrassControls(renderer::GrassSettings& grass) {
     ImGui::SliderFloat("Tip color influence", &grass.grassInfluence, 0.f, 1.f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
     ImGui::SliderFloat("Material refinement", &grass.materialRefinement, 0.f, 1.f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
     ImGui::SetItemTooltip("Mix already resident terrain albedo into the voxel colormap. Zero uses only the colormap.");
+    ImGui::SliderFloat("Leaf transmission", &grass.transmission, 0.f, 1.f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::SetItemTooltip("Back lighting on two-sided blades, distribution meshes and billboards in Full mode.");
+    ImGui::Checkbox("Vegetation probe lighting", &grass.gatherProbes);
+    ImGui::SetItemTooltip("Sample the local indirect-light probes. Sun, moon, point lights and sky remain active when disabled.");
     if (ImGui::Button("Reset grass material")) grass = {};
 }
 }

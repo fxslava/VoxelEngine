@@ -54,3 +54,93 @@ TEST(ParameterHandle, SnapAndInvisibleAxis) {
     EXPECT_EQ(p.displacement(h,{100,100},0,true).z,0);
 }
 }
+
+#include "editor/panels/primitiveHandles.h"
+
+namespace {
+Handle handle(const Value& v, Field field,unsigned index=0,Bounds mesh={}) {
+    for(auto& h:describe(17,v,mesh)) if(h.field==field && h.index==index) return h;
+    ADD_FAILURE() << "No such handle";
+    return {};
+}
+TEST(ParameterHandle, AllFacesEdgesCornersAndOffsetLimits) {
+    core::VoxelBoxComponent box;
+    box.centreOffset={-1,99,-8};
+    box.extents={8,12,5};
+    int counts[4]{};
+    for(const auto& h:describe(42,box)) {
+        if(h.field!=Field::Bounds) continue;
+        const auto s=h.axes;
+        ++counts[(s.x!=0)+(s.y!=0)+(s.z!=0)];
+        for(float k:{4.f,-800.f}) {
+            const auto out=std::get<core::VoxelBoxComponent>(edit(box,h,{mul(s,k)}));
+            for(int i=0;i<3;++i) {
+                const auto q=get(s,i);
+                EXPECT_NEAR(get(box.centreOffset,i)-.5f*q*get(box.extents,i),
+                            get(out.centreOffset,i)-.5f*q*get(out.extents,i),.0001f);
+                EXPECT_LE(std::abs(get(out.centreOffset,i)),100.f);
+                EXPECT_GE(get(out.extents,i),.09999f);
+            }
+        }
+    }
+    EXPECT_EQ(counts[1],6);
+    EXPECT_EQ(counts[2],12);
+    EXPECT_EQ(counts[3],8);
+    const auto h=handle(box,Field::Bounds,14);
+    const auto out=std::get<core::VoxelBoxComponent>(edit(box,h,{{4,0,0},true,true}));
+    EXPECT_TRUE(same(out.extents,{16,24,10}));
+    EXPECT_TRUE(same(out.centreOffset,box.centreOffset));
+    EXPECT_FALSE(different(box,edit(box,h,{})));
+}
+
+TEST(ParameterHandle, ProfilesAndHeightLimits) {
+    core::VoxelCylinderComponent cylinder;
+    auto bottom=handle(cylinder,Field::Height);
+    auto c=std::get<core::VoxelCylinderComponent>(edit(cylinder,bottom,{{0,-6,0}}));
+    EXPECT_EQ(c.height,22.f);
+    EXPECT_EQ(c.centreOffset.y,-3.f);
+    core::VoxelCapsuleComponent capsule;
+    auto top=handle(capsule,Field::Height,1);
+    auto e=std::get<core::VoxelCapsuleComponent>(edit(capsule,top,{{0,-20,0}}));
+    EXPECT_EQ(e.height,0.f);
+    EXPECT_EQ(e.centreOffset.y,-6.f);
+    core::VoxelConeComponent cone;
+    auto upper=handle(cone,Field::Upper,1);
+    auto k=std::get<core::VoxelConeComponent>(edit(cone,upper,{{2,0,0}}));
+    EXPECT_EQ(k.upperRadius,2.f);
+    EXPECT_EQ(k.lowerRadius,cone.lowerRadius);
+    core::VoxelTorusComponent torus;
+    auto tube=handle(torus,Field::Tube);
+    auto t=std::get<core::VoxelTorusComponent>(edit(torus,tube,{{0,20,0}}));
+    EXPECT_LT(t.minorRadius,t.majorRadius);
+}
+
+TEST(ParameterHandle, NonCentredRotatedMeshKeepsOppositeFaceFixed) {
+    core::transform instance;
+    instance.rotation={.1f,.4f,.2f};
+    instance.scale={1.9f,1,3};
+    Bounds b{{1,3,2},{8,4,3}};
+    const auto h=handle(instance,Field::Bounds,14,b);
+    const auto out=std::get<core::transform>(edit(instance,h,{{2,0,0}},b));
+    EXPECT_FLOAT_EQ(out.scale.x,instance.scale.x*1.25f);
+    EXPECT_EQ(out.scale.z,instance.scale.z);
+    const auto p=XMVectorSet(-3,0,0,1);
+    auto diff=XMVectorSubtract(XMVector3Transform(p,out.getMatrix()),XMVector3Transform(p,instance.getMatrix()));
+    EXPECT_LT(XMVectorGetX(XMVector3Length(diff)),1.e-5f);
+}
+
+TEST(ParameterHandle, NoOpsAndStableTargetKeys) {
+    const Value values[]={core::VoxelRockComponent{},core::VoxelSphereComponent{},core::VoxelCaveComponent{},
+        core::VoxelCylinderComponent{},core::VoxelCapsuleComponent{},core::VoxelTorusComponent{},
+        core::VoxelConeComponent{},core::VoxelBoxComponent{}};
+    for(const auto& v:values) {
+        auto list=describe(92,v);
+        ASSERT_FALSE(list.empty());
+        for(const auto& h:list) {
+            EXPECT_EQ(1,std::count_if(list.begin(),list.end(),[&](const Handle& k){return h.matches(k);}));
+            EXPECT_FALSE(different(v,edit(v,h,{})));
+            EXPECT_TRUE(different(v,edit(v,h,{mul(h.axes,.25f)})));
+        }
+    }
+}
+}

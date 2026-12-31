@@ -43,3 +43,10 @@ assets/scenes/**/*.vvf filter=lfs diff=lfs merge=lfs -text
 assets/distributions/*.isodist filter=lfs diff=lfs merge=lfs -text
 assets/distributions/*.isotile filter=lfs diff=lfs merge=lfs -text
 assets/distributions/*.f32 filter=lfs diff=lfs merge=lfs -text
+
+# Wave 16 editable bunker and processed equipment. Snapshot layers use the rules above.
+assets/scenes/UndergroundBunker.scene filter=lfs diff=lfs merge=lfs -text
+assets/scenes/UndergroundBunker.w6.json filter=lfs diff=lfs merge=lfs -text
+assets/terran/*.jpg filter=lfs diff=lfs merge=lfs -text
+assets/terran/*.obj filter=lfs diff=lfs merge=lfs -text
+assets/terran/inventory.json filter=lfs diff=lfs merge=lfs -text

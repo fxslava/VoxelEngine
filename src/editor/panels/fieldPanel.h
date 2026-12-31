@@ -48,6 +48,20 @@ private:
     void controls(EditorScene&,ViewportPanel&,const EditorCamera&);
     void sectionControls(const Desc&,const EditorCamera&);
     void properties(EditorScene&, ViewportPanel&, const Desc&);
+    void updateCapture(EditorScene&,ViewportPanel&,const EditorCamera&,const TerrainPanel::Factory&,bool blocked);
+    struct Capture {
+        bool hybrid=false, requested=false, both=true;
+        int radius=8; // L0 voxels
+        float pitch=0, thickness=1, feather=.1f;
+        core::fields::Value inside{1,1,1,1};
+        uint64_t edit=0, generation=0;
+        Desc field;
+        std::future<core::fields::HeightField> result;
+    } capture;
+    bool volumePaint=false;
+    uint64_t inspectedRevision=0;
+    core::fields::Id inspectedField=0;
+    size_t overrideCount=0;
     void brushControls(const Desc&,const EditorCamera&);
     void send(EditorScene&,const Hit&);
     void cancel();

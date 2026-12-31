@@ -10,6 +10,9 @@
 #include "editor/editorScene.h"
 #include "editor/editorCamera.h"
 #include "editor/sceneEdits.h"
+#include "editor/modelPicking.h"
+#include <chrono>
+#include <stdexcept>
 #include "editor/sculptPath.h"
 #include "scene/sceneSerializer.h"
 #include <imgui_internal.h>
@@ -51,6 +54,46 @@ void valueControl(const char* label,Value& v,Role role) {
 }
 Point point(TerrainPoint p) { return {p.x,p.y,p.z}; }
 TerrainPoint terrain(Point p) { return {p[0],p[1],p[2]}; }
+
+// Use the same triangle intersections as sculpt picking. Sample once at
+// fine XZ cell centers. Missing columns remain holes, never infinite prisms.
+HeightField sampleSheet(modeling::Ray ray,VoxelEditGrid grid,TerrainSampler source,
+                        Desc desc,Value inside,int radius,float thickness,float feather,bool both) {
+    ray.cast(grid,source);
+    if(ray.result!=TerrainRay::Hit)
+        throw std::runtime_error("Aim the viewport center at a visible terrain surface and retry.");
+    HeightField sheet;
+    sheet.below=thickness;
+    sheet.above=both ? thickness : 0.f;
+    sheet.feather=feather;
+    const float step=desc.pitch();
+    const int cx=int(std::floor((ray.point.x-desc.origin[0])/step));
+    const int cz=int(std::floor((ray.point.z-desc.origin[2])/step));
+    const float reach=grid.pitch*float(radius+1);
+    const int half=4*radius;
+    const unsigned count=unsigned(channels(desc.role));
+    for(int z=std::max(0,cz-half);z<=cz+half;++z) {
+        for(int x=std::max(0,cx-half);x<=cx+half;++x) {
+            const int dx=x-cx,dz=z-cz;
+            if(dx*dx+dz*dz>half*half) continue;
+            const TerrainPoint top{desc.origin[0]+(x+.5f)*step,ray.point.y+reach,
+                                   desc.origin[2]+(z+.5f)*step};
+            TerrainHit hit{};
+            const auto state=raycastTerrain(grid,source,top,{0,-1,0},2*reach,hit,true);
+            if(state==TerrainRay::Pending) throw std::runtime_error("Terrain unavailable during capture. Retry.");
+            // A trace starting inside a cliff can exit through its ceiling.
+            // Leave these cases for explicit volume paint.
+            if(state!=TerrainRay::Hit || hit.normal.y<=0) continue;
+            auto& tile=sheet.tiles.try_emplace(Key{x>>4,0,z>>4},count).first->second;
+            const unsigned i=unsigned((x&15)+16*(z&15));
+            tile.heights[i]=hit.point.y;
+            for(unsigned c=0;c<count;++c)
+                tile.values[count*i+c]=uint8_t(std::clamp(inside[c],0.f,1.f)*255.f+.5f);
+        }
+    }
+    if(sheet.tiles.empty()) throw std::runtime_error("No upward-facing surface found. Try a 3D field for walls.");
+    return sheet;
+}
 }
 
 std::string FieldPanel::workspaceState() const {
@@ -230,11 +273,14 @@ void FieldPanel::syncSelection(EditorScene& scene,ViewportPanel& viewport) {
         }
         auto* row=paintLayer(tool,choice,stack);
         const bool direct=tool==PaintTool::Mask;
+        const bool unboundColor=tool==PaintTool::Colorize && !choice.references && d.id &&
+            color(d.role) && db.heightfield(d.id);
         const bool compatible=direct ? d.id && !color(d.role) :
-            row && paintField(tool,*row)==d.id && editablePaintLayer(tool,*row,db);
+            unboundColor || (row && paintField(tool,*row)==d.id && editablePaintLayer(tool,*row,db));
         const Id id=compatible ? d.id : 0;
         const unsigned channel=colorTool(tool) ? 0 : choice.channel;
         if(owner.paint.target!=id || targetLayer!=choice.layer || targetChannel!=channel || activating) {
+            if(owner.paint.target!=id) volumePaint=false;
             owner.paint.target=id;
             targetLayer=choice.layer;
             targetChannel=channel;
@@ -250,6 +296,11 @@ void FieldPanel::syncSelection(EditorScene& scene,ViewportPanel& viewport) {
         for(unsigned i=0;i<4;i++) if(brush.mask==(1u<<i)) lane=i;
     const bool returning=visualization.active && !active;
     viewport.setRenderMode(visualization.apply(viewport.renderMode(),view,active,tool,d,lane));
+    if(active && tool==PaintTool::Colorize && !choice.references && d.id && d.visible && db.heightfield(d.id)) {
+        view.visualize(Visualization::Selected);
+        view.display=Display::RGB;
+        view.opacity=1;
+    }
     // A manually inspected field can differ from the last brush target.
     // Keep that diagnostic until the user next changes primary selection.
     if(active || view.display==Display::Off || (!returning && lastPrimary!=d.id) ||
@@ -264,12 +315,56 @@ void FieldPanel::history(EditorScene& scene,bool redo) {
     } else message="No field stroke available.";
 }
 
+void FieldPanel::updateCapture(EditorScene& scene,ViewportPanel& viewport,const EditorCamera& camera,
+                               const TerrainPanel::Factory& factory,bool blocked) {
+    const auto current=editsOf(scene.registry());
+    try {
+        if(current && !capture.result.valid() && (!capture.pitch || creating)) {
+            const auto& settings=core::SceneSerializer::voxelSettingsOf(scene.registry());
+            capture.pitch=settings.gridX ? (settings.worldMax.x-settings.worldMin.x)/(32.f*settings.gridX) : 0.f;
+        }
+        if(capture.requested) {
+            capture.requested=false;
+            modeling::Ray ray;
+            if(!creating || blocked || !factory || !current ||
+               !bindEditGrid(current,core::SceneSerializer::voxelSettingsOf(scene.registry())) ||
+               !ray.aim(camera,0,0,1.f))
+                throw std::runtime_error("Finish the active edit and aim at the terrain.");
+            const auto grid=current->terrain().grid();
+            auto sample=factory(true); // TerrainPanel supplies a private composed L0 cache.
+            if(!sample || !(grid.pitch>0)) throw std::runtime_error("Terrain sampler unavailable.");
+            capture.field=draft;
+            capture.field.origin={grid.originX,grid.originY,grid.originZ};
+            capture.field.resolution=.25f*grid.pitch;
+            capture.field.lod=0;
+            capture.edit=scene.editVersion();
+            capture.generation=current->contentGeneration();
+            capture.result=std::async(std::launch::async,sampleSheet,ray,grid,std::move(sample),
+                capture.field,capture.inside,capture.radius,capture.thickness,capture.feather,capture.both);
+            message="Capturing frozen heights at the viewport center...";
+        }
+        if(!capture.result.valid() ||
+           capture.result.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
+        auto data=capture.result.get();
+        if(!creating || blocked || !current || current->contentGeneration()!=capture.generation ||
+           scene.editVersion()!=capture.edit)
+            throw std::runtime_error("Scene changed during sampling. No field was created.");
+        const auto id=library().createHeightfield(capture.field,std::move(data));
+        if(!id) {failed("Cannot store this hybrid field. Check the name and page budgets.");return;}
+        select(viewport,id);
+        viewport.workspace.scrollField=true;
+        scene.markDirty();
+        message="Captured a frozen height band. Paint in Volume mode to add coverage outside it.";
+    } catch(const std::exception& e) { message=e.what(); }
+}
+
 void FieldPanel::properties(EditorScene& scene,ViewportPanel& viewport,const Desc& active) {
     if(!creating && draft.id!=active.id) { draft=active; confirmLoss=false; }
     ImGui::BeginGroup();
     auto& d=draft;
     const bool create=!d.id;
-    const bool populated=!create && library().stats(d.id).pages;
+    const bool hybrid=create ? capture.hybrid : bool(library().heightfield(d.id));
+    const bool populated=!create && (hybrid || library().stats(d.id).pages);
     ImGui::PushItemWidth(-102);
     char name[256]{},description[4097]{};
     std::snprintf(name,sizeof(name),"%s",d.name.c_str());
@@ -290,7 +385,7 @@ void FieldPanel::properties(EditorScene& scene,ViewportPanel& viewport,const Des
         d.fallback={d.role==Role::Vegetation ? .5f : 0.f,0,0,0};
     }
     ImGui::EndDisabled();
-    if(d.role==Role::Scalar) {
+    if(d.role==Role::Scalar && !hybrid) {
         const bool compatible=!populated || geology::compatibleGrid(d);
         ImGui::BeginDisabled(!compatible && !binding);
         if(ImGui::Combo("Geology",&binding,"None\0Reddish Granite / ridge\0Talus\0Sand\0Rounded gravel\0"))
@@ -314,14 +409,32 @@ void FieldPanel::properties(EditorScene& scene,ViewportPanel& viewport,const Des
     if(color(d.role)) ImGui::Checkbox("sRGB storage",&d.srgb);
     ImGui::BeginDisabled(binding!=0);
     combo("Sampling",d.filter,"Nearest\0Trilinear\0");
-    ImGui::BeginDisabled(populated);
-    ImGui::DragFloat3("Origin",d.origin.data(),.1f,0,0,"%.2f");
-    ImGui::DragFloat("Resolution",&d.resolution,.005f,.00001f,100000.f,"%.5f m",clampInput);
-    int level=int(d.lod);
-    if(ImGui::SliderInt("LOD",&level,0,16,"%d",clampInput)) d.lod=uint32_t(level);
-    ImGui::EndDisabled();
-    if(populated) ImGui::TextDisabled("Grid fixed while the field contains data.");
-    ImGui::TextDisabled("Cell pitch   %.5g m",d.pitch());
+    if(create && hybrid) {
+        ImGui::SeparatorText("Frozen height band");
+        ImGui::TextWrapped("Center the viewport on terrain. Capture the first upward-facing surface per XZ column in a local patch.");
+        const float fine=.25f*capture.pitch;
+        ImGui::SliderInt("Radius (L0)",&capture.radius,1,16,"%d voxels",clampInput);
+        ImGui::TextDisabled("Radius %.4g m   Fine pitch %.5g m",capture.radius*capture.pitch,fine);
+        ImGui::TextDisabled("4x finer than terrain L0 (two levels)");
+        const float low=std::max(.00001f,2*fine);
+        capture.thickness=std::clamp(capture.thickness,low,16*low);
+        ImGui::DragFloat("Thickness",&capture.thickness,low*.02f,low,16*low,"%.4g m",clampInput);
+        ImGui::Checkbox("Two-sided",&capture.both);
+        ImGui::SetItemTooltip("Below only, or the same thickness above and below the captured heights.");
+        capture.feather=std::clamp(capture.feather,.01f*low,capture.thickness);
+        ImGui::DragFloat("Feather",&capture.feather,low*.01f,.01f*low,capture.thickness,"%.4g m",clampInput);
+        valueControl("Inside",capture.inside,d.role);
+        ImGui::TextWrapped("The field returns its default beyond the band. Sculpting does not move the sampled heights.");
+    } else {
+        ImGui::BeginDisabled(populated);
+        ImGui::DragFloat3("Origin",d.origin.data(),.1f,0,0,"%.2f");
+        ImGui::DragFloat("Resolution",&d.resolution,.005f,.00001f,100000.f,"%.5f m",clampInput);
+        int level=int(d.lod);
+        if(ImGui::SliderInt("LOD",&level,0,16,"%d",clampInput)) d.lod=uint32_t(level);
+        ImGui::EndDisabled();
+        if(populated) ImGui::TextDisabled("Grid fixed while the field contains data.");
+        ImGui::TextDisabled("Cell pitch   %.5g m",d.pitch());
+    }
     if(d.role==Role::Vegetation) ImGui::TextDisabled("Default 0.5 preserves the source mask.");
     else if(d.role==Role::Colormap) ImGui::TextDisabled("Zero alpha preserves the source color.");
     else valueControl("Default",d.fallback,d.role);
@@ -340,7 +453,9 @@ void FieldPanel::properties(EditorScene& scene,ViewportPanel& viewport,const Des
     }
     if(!message.empty()) ImGui::TextWrapped("%s",message.c_str());
     ImGui::BeginDisabled(d.name.empty() || (convert && !confirmLoss));
-    if(ImGui::Button(create ? "Create" : "Apply")) {
+    if(create && hybrid) {
+        if(ImGui::Button("Capture and create")) capture.requested=true;
+    } else if(ImGui::Button(create ? "Create" : "Apply")) {
         const auto id=create ? library().create(d) : library().update(d,confirmLoss) ? d.id : 0;
         if(id) {
             if(create) select(viewport,id);
@@ -361,6 +476,11 @@ void FieldPanel::properties(EditorScene& scene,ViewportPanel& viewport,const Des
 
 void FieldPanel::brushControls(const Desc& d,const EditorCamera& camera) {
     ImGui::PushItemWidth(-84);
+    if(library().heightfield(d.id)) {
+        ImGui::Checkbox("Volume paint",&volumePaint);
+        ImGui::TextWrapped(volumePaint ? "A 3D stamp can coat cave walls or exposed rock outside the band." :
+            "Paint only inside the frozen band. Enable Volume paint for caves.");
+    }
     ImGui::Checkbox("Show 3D brush extent",&sphere);
     sectionReplay().widget(SectionReplay::Sphere);
     ImGui::SetItemTooltip("Draw the full spherical brush, including both sides of the section.");
@@ -488,10 +608,19 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
     const auto& selected=viewport.workspace.selection.field;
     const auto active=data.get(selected);
     auto inspect=[&] { viewport.workspace.inspect(DetailsKind::Field); };
-    if(ImGui::Button("+ New")) {
+    const bool plain=ImGui::Button("+ New");
+    ImGui::SameLine();
+    const bool hybrid=ImGui::Button("+ Hybrid");
+    ImGui::SetItemTooltip("Create a frozen height band with sparse 3D paint overrides.");
+    if(plain || hybrid) {
+        capture.hybrid=hybrid;
+        capture.both=true;
+        capture.thickness=std::max(1.f,capture.pitch);
+        capture.feather=std::max(.01f,.25f*capture.pitch);
+        capture.inside={1,1,1,1};
         viewport.workspace.chooseField(0);
         Desc d;
-        d.name="Field "+std::to_string(rows.size()+1);
+        d.name=std::string(hybrid ? "Height band " : "Field ")+std::to_string(rows.size()+1);
         draft=d;
         creating=true;
         confirmLoss=false;
@@ -610,7 +739,9 @@ bool FieldPanel::activateMask(ViewportPanel& viewport,Id id,unsigned channel) {
     return true;
 }
 
-bool FieldPanel::busy() const { return painter().active() || stamping || queued.has_value(); }
+bool FieldPanel::busy() const {
+    return painter().active() || stamping || queued.has_value() || capture.requested || capture.result.valid();
+}
 
 void FieldPanel::cancel() {
     if(painter().active()) painter().end(true);
@@ -625,6 +756,9 @@ void FieldPanel::cancel() {
 void FieldPanel::shutdown() {
     cancel();
     if(query.valid()) query.wait();
+    if(capture.result.valid()) capture.result.wait();
+    capture.result={};
+    capture.requested=false;
     sampler={};
 }
 
@@ -644,7 +778,7 @@ void FieldPanel::send(EditorScene& scene,const Hit& hit) {
         if(delta<1.e-6f) return;
         // Never paint a chord across an occlusion or a depth discontinuity.
         if(InspectionPick::capture().crossesHole(previous->point,hit.point) ||
-           (brush.mode==Mode::Surface && std::abs(previous->distance-hit.distance)>2*brush.radius))
+           (brush.mode!=Mode::Section && std::abs(previous->distance-hit.distance)>2*brush.radius))
             p.gap();
     }
     if(!p.move(point(hit.point),point(hit.normal))) {
@@ -708,7 +842,8 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
     }
     // Clipped terrain raycasts include the exposed cut face. Only an
     // explicit raw field slice can place stamps in air.
-    brush.mode=view.section && (view.fieldOnly || sectionReplay().sectionOnly())?Mode::Section:Mode::Surface;
+    brush.mode=view.section && (view.fieldOnly || sectionReplay().sectionOnly()) ? Mode::Section :
+        volumePaint && library().heightfield(d.id) ? Mode::Volume : Mode::Surface;
     if(press) {
         Brush captured=brush;
         std::vector<DensityTarget> targets;
@@ -750,7 +885,9 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
     const bool aim=owner.aim(camera,viewport,eye,dir);
     const Ray ray{{eye.x,eye.y,eye.z},{dir.x,dir.y,dir.z},camera.getFarPlane(),InspectionPick::capture(),op,brush.radius};
     if(hover && hover->inspection!=ray.inspection) { cursor.reset(); hover.reset(); }
-    const bool surface=brush.mode==Mode::Surface;
+    // Volume changes stamp support, not the pick ray. Keep targeting visible
+    // voxel surfaces inside caves and across arbitrary overhangs.
+    const bool surface=brush.mode!=Mode::Section;
     const auto current=editsOf(scene.registry());
     if(!aim) { cursor.reset(); hover.reset(); }
     if(query.valid() && query.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
@@ -915,6 +1052,16 @@ void FieldPanel::drawDetails(EditorScene& scene,ViewportPanel& viewport,bool blo
             const auto gpu=residency(d.id);
             ImGui::TextWrapped("%s",color(d.role) ? "Linear RGB + coverage" :
                 channels(d.role)==1 ? "R weight" : channels(d.role)==2 ? "R, G weights" : "Independent RGBA weights");
+            if(auto sheet=data.heightfield(d.id)) {
+                if(inspectedField!=d.id || inspectedRevision!=stats.revision) {
+                    overrideCount=data.overrides(d.id).size();
+                    inspectedField=d.id;
+                    inspectedRevision=stats.revision;
+                }
+                ImGui::SeparatorText("Hybrid storage");
+                ImGui::Text("Frozen XZ tiles   %zu    3D overrides   %zu",sheet->tiles.size(),overrideCount);
+                ImGui::TextDisabled("Below %.4g m   Above %.4g m   Feather %.4g m",sheet->below,sheet->above,sheet->feather);
+            }
             ImGui::SeparatorText("Residency");
             ImGui::Text("GPU  %u / %u pages    %u pending",gpu.resident,d.gpuPages,gpu.pending);
             ImGui::ProgressBar(std::min(1.f,float(gpu.resident)/d.gpuPages),{-1,4},"");
@@ -982,6 +1129,9 @@ void FieldPanel::drawBrushes(EditorScene& scene,ViewportPanel& v,const EditorCam
                     else if(ImGui::Button("Create vegetation color field")) w.createPaintLayer=true;
                 } else ImGui::TextWrapped("Choose an unlocked, enabled distribution with an asset, positive density and an editable field.");
                 if(ImGui::Button("Show Terrain Layers")) w.revealTerrainLayers=true;
+            } else if(d.id && !row && tool==PaintTool::Colorize && !w.selection.references) {
+                ImGui::TextWrapped("Editing the standalone field. Create a color layer to affect terrain.");
+                if(ImGui::Button("Use selected color field")) w.createPaintLayer=true;
             } else if(!d.id && tool==PaintTool::Colorize) {
                 const bool bind=selected.id && color(selected.role) && !w.selection.references;
                 ImGui::TextWrapped("Choose an enabled color layer with an editable color field.");
@@ -993,7 +1143,7 @@ void FieldPanel::drawBrushes(EditorScene& scene,ViewportPanel& v,const EditorCam
             else if(!d.id) ImGui::TextWrapped("Select or create a scalar or weight mask in Voxel Fields.");
             else if(w.selection.ambiguous()) ImGui::TextWrapped("Shared mask. Choose its assignment in Terrain Layers.");
             else if(d.locked || !d.visible || owner.paint.locked) ImGui::TextWrapped("Show and unlock the field and its assignment to paint.");
-            else if(mask && !data.stats(d.id).pages)
+            else if(mask && !data.stats(d.id).pages && !data.heightfield(d.id))
                 ImGui::TextWrapped("Empty mask. Showing its default value until the first stroke.");
             if(row && d.id) ImGui::TextDisabled("Field   %s",d.name.c_str());
             if(tool==PaintTool::Colorize || distributionTool(tool)) {
@@ -1041,6 +1191,10 @@ void FieldPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& vie
     if(document.lock()!=current) {
         cancel();
         document=current;
+        capture.requested=false;
+        capture.pitch=0;
+        volumePaint=false;
+        inspectedField=0;
         draft={};
         creating=confirmLoss=false;
         message.clear();
@@ -1066,6 +1220,7 @@ void FieldPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& vie
             setting->alphaIndex=0;
         }
     const bool blocked=scene.fileBusy() || terrainBusy;
+    updateCapture(scene,viewport,camera,factory,blocked);
     const bool captured=blocked || busy() || viewport.sectionGizmo.dragging() || viewport.boxGizmo.dragging();
     ImGui::PushStyleColor(ImGuiCol_TabSelectedOverline,accent);
     ImGui::PushStyleColor(ImGuiCol_CheckMark,accent);
@@ -1098,6 +1253,7 @@ void FieldPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& vie
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(3);
     syncSelection(scene,viewport);
+    if(capture.requested || capture.result.valid()) return;
     if(!viewport.isFieldMode() || blocked) {
         if(busy() || cursor) cancel();
         if(viewport.isFieldMode()) owner.adjustment.finish(false);

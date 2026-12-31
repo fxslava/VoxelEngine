@@ -2,6 +2,10 @@
 
 The integration starts at `origin/feature/editor-mcp-w16-01a2c940` commit `6655838487735d352f47be6deeffffb2d9453b8f`. This includes the supplied `b5966b95` checkpoint, the UndergroundBunker assets and their verified input resolution. The editor MCP files and existing scene inputs are unchanged.
 
+## Production Mountain
+
+From the held slot root, **LaunchMountain.cmd** opens the standard scene with the LOD graph. **LaunchFullMountain.cmd** opens the saved full reconstruction at altitude. See [material switches and LOD authoring](w17-ground-detail.md) and [full Mountain measurements and repro steps](w17-full-mountain.md). The smaller fixtures below are preserved for comparisons.
+
 ## Start in a resolved slot
 
 Use the normal sparse checkout and shared LFS input workflow. Run `python -B tools/isolith_dev.py` at the intended revision, then build `EditorApp,GraphTests` in Native DX12 Release with `tools/isolith_build.ps1` under the slot build lock. The deployment step refreshes engine HLSL. It seeds missing example graphs and PBR sets without overwriting local edits. Add project nodes directly under `out/dev/src/editor/assets/nodes`. Those files survive deployment.
@@ -14,7 +18,7 @@ In `out/dev/src/editor` run one launcher at a time. Each one acquires the adapte
 | LaunchHybridMountain.cmd | Inspect soil and rock in Terrain Layers, change a mask weight, then paint the mask. Save the scene under a new name to keep the initial Mountain fixture available. |
 | LaunchExcavation.cmd | The script subtracts a sphere after frame 600. Look into the cut and use terrain undo and redo. The mask stays in the original volume. |
 
-The default demo stores both masks as hybrid height tiles at 0.12207 m intervals. This is four times finer in each horizontal direction than the original Mountain coating grid. The initial coating is confined to a small part of Mountain. Approaching an edge can reveal the finite mask support. The measured views disable vegetation only for image inspection. The three graph launchers above keep it enabled at reduced density.
+The small Hybrid Mountain demo stores both masks as hybrid height tiles at 0.12207 m intervals. This is four times finer in each horizontal direction than the original Mountain coating grid. The initial coating is confined to a small part of Mountain. Approaching an edge can reveal the finite mask support. The measured views disable vegetation only for image inspection. The three graph launchers above keep it enabled at reduced density.
 
 ## Vegetation scenes
 

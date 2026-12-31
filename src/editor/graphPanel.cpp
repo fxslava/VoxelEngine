@@ -304,7 +304,7 @@ struct Probe {
                 const auto& value = request.at("value");
                 auto& n = node(doc.graph, id);
                 if (doc.instance() && p.isStatic) throw std::runtime_error("Static specialization belongs to graph");
-                if (p.type == "Texture2D") {
+                if ((p.type == "Texture2D" || p.type == "TextureIndex")) {
                     auto asset = value.get<string>();
                     doc.checkpoint();
                     n.textures[p.id] = std::move(asset);
@@ -376,7 +376,7 @@ Point minus(Point a, Point b) { return {a.x-b.x,a.y-b.y}; }
 Point scale(Point a, float m) { return {a.x*m,a.y*m}; }
 ImU32 pinColor(const string& type) {
     if (type == "SurfaceMaterial") return IM_COL32(236,178,88,255);
-    if (type == "Texture2D" || type == "SamplerState") return IM_COL32(200,149,240,255);
+    if (type == "Texture2D" || type == "TextureIndex" || type == "SamplerState") return IM_COL32(200,149,240,255);
     if (type == "float") return IM_COL32(105,211,179,255);
     if (type == "float2") return IM_COL32(120,189,253,255);
     if (type == "float3") return IM_COL32(253,148,133,255);
@@ -818,7 +818,7 @@ struct Panel {
                     doc.checkpoint();
                     for(const auto& p:def->inputs) {
                         if(p.isStatic && doc.instance()) continue;
-                        if(p.editor.rfind("pbr.",0)==0 && p.type=="Texture2D")
+                        if(p.editor.rfind("pbr.",0)==0 && (p.type=="Texture2D" || p.type=="TextureIndex"))
                             n.textures[p.id]=path.generic_string()+"#"+p.editor.substr(4);
                         if(p.editor=="tileWidth" && !n.values.count(p.id)) n.values[p.id]={width};
                     }
@@ -865,7 +865,7 @@ struct Panel {
             } else if (!p.semantic.empty()) {
                 ImGui::TextDisabled("Context / %s",p.semantic.c_str());
             } else {
-                const bool texture = p.type == "Texture2D";
+                const bool texture = (p.type == "Texture2D" || p.type == "TextureIndex");
                 auto v = n.values.count(p.id) ? n.values.at(p.id) : p.value;
                 auto t = n.textures.count(p.id) ? n.textures.at(p.id) : p.texture;
                 const auto key = n.id+"."+p.id;

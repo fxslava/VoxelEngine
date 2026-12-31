@@ -9,6 +9,7 @@ inline Product generateMaterial(const Graph& graph,const Registry& library,int v
          {"Slope","(1-abs(ctx.normal.y))"},{"LOD","ctx.lod"},{"Seed","ctx.seed"},{"Context","ctx"}},{}};
     d.binding=[](const Slot& s,size_t index)->std::string {
         std::string load="sgParam("+std::to_string(index)+")";
+        if(s.type=="TextureIndex") return "uint("+load+".x)";
         if(s.type=="Texture2D") return "Textures[uint("+load+".x)]";
         if(s.type=="SamplerState") return "texSampler";
         if(s.type=="bool") return "("+load+".x!=0)";

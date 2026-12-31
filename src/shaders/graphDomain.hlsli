@@ -1,4 +1,7 @@
 #include "common.hlsli"
+// A reflected reference to a live texture, for nonuniform selection before
+// sampling. It serializes as a URI like Texture2D, never as a heap index.
+typedef uint TextureIndex;
 struct MaterialContext {
     float3 position;
     float3 normal;

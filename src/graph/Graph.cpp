@@ -113,7 +113,7 @@ bool flag(const string& value) {
 }
 
 void readDefault(Port& port, View text) {
-    if (port.type == "Texture2D") {
+    if (port.type == "Texture2D" || port.type == "TextureIndex") {
         port.texture = string(text);
         return;
     }
@@ -542,7 +542,7 @@ string bind(const Domain& domain, Product& product, const Node& node, const Port
         return context->second;
     }
     Slot slot{node.id, p.id, p.type, p.value, p.texture};
-    if (p.type == "Texture2D") {
+    if (p.type == "Texture2D" || p.type == "TextureIndex") {
         slot.texture = get(node.textures, p.id, p.texture);
         check(!slot.texture.empty(), "Missing Texture2D resource for " + p.id);
     } else if (p.type != "SamplerState") {

@@ -58,7 +58,7 @@ private:
         Desc field;
         std::future<core::fields::HeightField> result;
     } capture;
-    bool volumePaint=false;
+    bool volumePaint=false, inspectMask=false;
     uint64_t inspectedRevision=0;
     core::fields::Id inspectedField=0;
     size_t overrideCount=0;

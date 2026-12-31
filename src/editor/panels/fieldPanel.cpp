@@ -246,8 +246,13 @@ void FieldPanel::syncSelection(EditorScene& scene,ViewportPanel& viewport) {
             auto* row=paintLayer(tool,choice,stack);
             if(row) chooseRow(*row);
             else if(!(tool==PaintTool::Colorize && d.id && color(d.role))) {
-                for(const auto& candidate:paintRows(tool,stack))
-                    if(editablePaintLayer(tool,candidate,db) || (tool==PaintTool::Density && isolith::materials::canAuthorDensity(candidate,db))) {chooseRow(candidate); break;}
+                auto chooseFirst=[&](const auto& rows) {
+                    for(const auto& candidate:rows)
+                        if(editablePaintLayer(tool,candidate,db) || (tool==PaintTool::Density &&
+                           isolith::materials::canAuthorDensity(candidate,db))) {chooseRow(candidate); return true;}
+                    return false;
+                };
+                if(!chooseFirst(paintRows(tool,stack)) && tool==PaintTool::Terrain) chooseFirst(stack.surfaces);
             }
         }
     }
@@ -280,8 +285,10 @@ void FieldPanel::syncSelection(EditorScene& scene,ViewportPanel& viewport) {
         const Id id=compatible ? d.id : 0;
         const unsigned channel=colorTool(tool) ? 0 : choice.channel;
         if(owner.paint.target!=id || targetLayer!=choice.layer || targetChannel!=channel || activating) {
-            if(owner.paint.target!=id) volumePaint=false;
+            if(owner.paint.target!=id && !(tool==PaintTool::Terrain && targetLayer && id))
+                volumePaint=false;
             owner.paint.target=id;
+            if(targetLayer!=choice.layer || activating) inspectMask=false;
             targetLayer=choice.layer;
             targetChannel=channel;
             brush.mask=color(d.role) ? 15u : choice.layer && channel<4 ? 1u<<channel : (1u<<channels(d.role))-1;
@@ -295,7 +302,11 @@ void FieldPanel::syncSelection(EditorScene& scene,ViewportPanel& viewport) {
     if(!choice.layer && channels(d.role)>1)
         for(unsigned i=0;i<4;i++) if(brush.mask==(1u<<i)) lane=i;
     const bool returning=visualization.active && !active;
-    viewport.setRenderMode(visualization.apply(viewport.renderMode(),view,active,tool,d,lane));
+    // A layer's field is a write target. Only explicit inspection borrows
+    // the raw mask view, without switching tools or changing stroke routing.
+    if(!active || tool!=PaintTool::Terrain || targetLayer!=choice.layer) inspectMask=false;
+    const auto displayTool=inspectMask ? PaintTool::Mask : tool;
+    viewport.setRenderMode(visualization.apply(viewport.renderMode(),view,active,displayTool,d,lane));
     if(active && tool==PaintTool::Colorize && !choice.references && d.id && d.visible && db.heightfield(d.id)) {
         view.visualize(Visualization::Selected);
         view.display=Display::RGB;
@@ -847,7 +858,10 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
     if(press) {
         Brush captured=brush;
         std::vector<DensityTarget> targets;
-        captured.directMask=currentTool==PaintTool::Mask;
+        // Surface channels are independent coverages. Never redistribute
+        // them as geological weights, including when the same field is shared.
+        captured.directMask=currentTool==PaintTool::Mask || (currentTool==PaintTool::Terrain &&
+            surfaceLayer(targetLayer,isolith::materials::current()));
         if(currentTool==PaintTool::Density) {
             const auto* row=paintLayer(currentTool,viewport.workspace.selection,isolith::materials::current());
             if(!row || row->field!=d.id) { owner.finish(); return; }
@@ -869,7 +883,7 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
         captured.op=op;
         if(!p.begin(d.id,captured,targets)) {
             owner.finish();
-            message=currentTool==PaintTool::Terrain && isolith::materials::current().normalize
+            message=currentTool==PaintTool::Terrain && !captured.directMask && isolith::materials::current().normalize
                 ? "Check locked assignments, mask grid origins and voxel spacing. Disable Normalize geological weights for independent edits."
                 : "Cannot start this stroke. Check the target, radius and brush settings.";
             return;
@@ -1106,7 +1120,7 @@ void FieldPanel::drawBrushes(EditorScene& scene,ViewportPanel& v,const EditorCam
                         ImGui::PopID();
                     }
                 } else {
-                    for(auto& layer:paintRows(tool,stack)) {
+                    auto item=[&](const auto& layer) {
                         ImGui::PushID(std::to_string(layer.id).c_str());
                         const bool unbound=distributionTool(tool) && !paintField(tool,layer) &&
                             layer.enabled && !layer.locked && layer.weight>0 && !layer.uri.empty();
@@ -1118,11 +1132,21 @@ void FieldPanel::drawBrushes(EditorScene& scene,ViewportPanel& v,const EditorCam
                         }
                         ImGui::EndDisabled();
                         ImGui::PopID();
+                    };
+                    if(tool==PaintTool::Terrain && !stack.surfaces.empty()) {
+                        ImGui::SeparatorText("Surface materials");
+                        for(const auto& layer:stack.surfaces) item(layer);
+                        if(!stack.layers.empty()) ImGui::SeparatorText("Geology");
                     }
+                    for(const auto& layer:paintRows(tool,stack)) item(layer);
                 }
                 ImGui::EndCombo();
             }
             sectionReplay().widget(SectionReplay::PaintTarget);
+            if(tool==PaintTool::Terrain && row && d.id) {
+                ImGui::Checkbox("Inspect mask",&inspectMask);
+                ImGui::SetItemTooltip("Inspect the linked channel. Turn off to paint the material in Lit.");
+            }
             if(!d.id && distributionTool(tool)) {
                 if(row && !paintField(tool,*row) && row->enabled && !row->locked && row->weight>0 && !row->uri.empty()) {
                     if(tool==PaintTool::Density) ImGui::TextWrapped("Preparing local density overrides...");
@@ -1139,7 +1163,7 @@ void FieldPanel::drawBrushes(EditorScene& scene,ViewportPanel& v,const EditorCam
                     w.createPaintLayer=true;
                 sectionReplay().widget(SectionReplay::CreateColor);
             } else if(!d.id && tool==PaintTool::Terrain)
-                ImGui::TextWrapped("Choose an enabled geological layer with positive weight and a visible, unlocked mask.");
+                ImGui::TextWrapped("Choose an enabled surface or geological layer with positive weight and a visible, unlocked mask.");
             else if(!d.id) ImGui::TextWrapped("Select or create a scalar or weight mask in Voxel Fields.");
             else if(w.selection.ambiguous()) ImGui::TextWrapped("Shared mask. Choose its assignment in Terrain Layers.");
             else if(d.locked || !d.visible || owner.paint.locked) ImGui::TextWrapped("Show and unlock the field and its assignment to paint.");

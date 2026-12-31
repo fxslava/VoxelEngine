@@ -12,6 +12,10 @@ inline bool paintColor(core::fields::Role role) {
 inline const auto& paintRows(PaintTool tool,const isolith::materials::Stack& stack) {
     return distributionTool(tool) ? stack.distributions : tool==PaintTool::Terrain ? stack.layers : stack.colors;
 }
+inline bool surfaceLayer(uint64_t id,const isolith::materials::Stack& stack) {
+    for(const auto& row:stack.surfaces) if(row.id==id) return true;
+    return false;
+}
 inline uint64_t paintField(PaintTool tool,const isolith::materials::Assignment& row) {
     return tool==PaintTool::VegetationColor ? row.vegetationColor : row.field;
 }
@@ -38,8 +42,10 @@ bool editablePaintLayer(PaintTool tool,const isolith::materials::Assignment& row
         return mask.id && mask.visible && !paintColor(mask.role) && row.channel<unsigned(channels(mask.role));
     }
     if(tool==PaintTool::Terrain) {
-        if(!row.asset || paintColor(d.role) || d.role==Role::Vegetation ||
-           row.channel>=unsigned(channels(d.role))) return false;
+        if(paintColor(d.role) || d.role==Role::Vegetation || row.channel>=unsigned(channels(d.role)))
+            return false;
+        if(surfaceLayer(row.id,stack)) return true;
+        if(!row.asset) return false;
         // Imported stacks can exceed the editable layer limit. Match the
         // first eight enabled, visible assignments packed by StackUpload.
         if(stack.layers.size()>isolith::materials::maxLayers) {
@@ -63,6 +69,8 @@ bool editablePaintLayer(PaintTool tool,const isolith::materials::Assignment& row
 inline const isolith::materials::Assignment* paintLayer(PaintTool tool,const PrimarySelection& choice,
                                                         const isolith::materials::Stack& stack) {
     if(tool==PaintTool::Mask || !choice.layer) return nullptr;
+    if(tool==PaintTool::Terrain)
+        for(const auto& row:stack.surfaces) if(row.id==choice.layer) return &row;
     for(const auto& row:paintRows(tool,stack))
         if(row.id==choice.layer) return &row;
     return nullptr;

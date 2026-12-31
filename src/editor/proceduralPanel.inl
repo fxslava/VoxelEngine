@@ -219,8 +219,8 @@ void ProceduralPanel::assign(Id field,bool distribution) {
 }
 
 void ProceduralPanel::paint(const Assignment& row,TerrainPanel* terrain,ViewportPanel& viewport) {
-    const auto tool=row.asset ? PaintTool::Terrain : PaintTool::Colorize;
-    if(!terrain || terrain->busy() || !editablePaintLayer(tool,row,core::fields::library())) {
+    const auto tool=row.asset || surfaceLayer(row.id,draft.stack) ? PaintTool::Terrain : PaintTool::Colorize;
+    if(!terrain || terrain->busy() || !editablePaintLayer(tool,row,core::fields::library(),draft.stack)) {
         notice="Select an enabled layer with positive weight and a visible, unlocked field.";
         return;
     }
@@ -723,7 +723,9 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
             const bool linked=row.id==w.selection.layer;
             // Resolve on press, before an unbound row can look like empty
             // space to another dock. A drag must not retarget an open stroke.
-            const bool painting=distribution && viewport.isFieldMode() && distributionTool(w.paintTool);
+            const bool materialRow=surface || (!distribution && !color);
+            const bool painting=viewport.isFieldMode() &&
+                ((distribution && distributionTool(w.paintTool)) || materialRow);
             const bool clicked=ImGui::Selectable(row.name.c_str(),linked,
                 painting ? ImGuiSelectableFlags_SelectOnClick : ImGuiSelectableFlags_None);
             if(painting && (ImGui::IsItemHovered() || ImGui::IsItemActive())) distributionHit=true;
@@ -732,13 +734,15 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
             if(distribution && &row==&rows.front()) sectionReplay().widget(SectionReplay::DistributionOne);
             if(distribution && rows.size()>1 && &row==&rows[1]) sectionReplay().widget(SectionReplay::DistributionTwo);
             if(distribution && rows.size()>2 && &row==&rows[2]) sectionReplay().widget(SectionReplay::DistributionThree);
-            if(clicked && linked && !assigned && !(distribution && viewport.isFieldMode() && distributionTool(w.paintTool))) {
+            if(clicked && linked && !assigned && !painting) {
                 draft.layer=0;
                 viewport.clearPrimary();
             } else if(clicked || assigned) {
                 draft.layer=row.id;
                 inspect();
                 if(painting) {
+                    if(materialRow && w.paintTool!=PaintTool::Terrain)
+                        viewport.selectPaintTool(PaintTool::Terrain);
                     w.scrollLayer=true;
                     w.focusViewport=true;
                 }
@@ -887,11 +891,13 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
     ImGui::SameLine();
     ImGui::Checkbox("Invert",&row.invert);
     ImGui::SameLine();
-    if(ImGui::Button("Paint mask") && terrain) {
+    if(!color && !distribution) {
+        if(ImGui::Button("Paint layer")) paint(row,terrain,viewport);
+        ImGui::SetItemTooltip("Paint in Lit. Enable Inspect mask in Paint Brushes to see the linked channel.");
+    } else if(ImGui::Button("Paint mask") && terrain) {
         viewport.workspace.chooseLayer(row.id,maskId,row.channel,row.locked);
         terrain->activateFieldMask(viewport,maskId,row.channel);
     }
-    if(!surface && !color && !distribution && ImGui::Button("Paint layer")) paint(row,terrain,viewport);
     if(surface && count==4 && !row.channel) ImGui::Checkbox("GBA stores normal",&row.surfaceNormals);
     ImGui::EndDisabled();
     if((maskId || (!distribution && !color)) && (!count || int(row.channel)>=count)) ImGui::TextDisabled("Select a mask and a valid channel.");

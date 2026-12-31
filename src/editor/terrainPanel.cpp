@@ -1273,7 +1273,7 @@ void TerrainPanel::toolbar(EditorCamera& camera,ViewportPanel& v,EditorShortcuts
     };
     paintIcon(PaintTool::Mask,2,SectionReplay::Paint,"Edit a voxel mask directly. Show only that mask on terrain.");
     ImGui::SameLine();
-    paintIcon(PaintTool::Terrain,3,SectionReplay::LayerBrush,"Paint a geological layer's assigned weight in Lit.");
+    paintIcon(PaintTool::Terrain,3,SectionReplay::LayerBrush,"Paint a surface material or geological layer in Lit.");
     ImGui::SameLine();
     paintIcon(PaintTool::Colorize,4,SectionReplay::ColorBrush,"Paint or erase color and coverage in Lit.");
     ImGui::SameLine();

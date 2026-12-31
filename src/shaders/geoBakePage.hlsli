@@ -17,6 +17,11 @@ void geoBakePage(uint group,uint lane,uint3 local) {
     uint surfaces=0;
 #ifdef ISOLITH_GRAPH
     GraphSite site=(GraphSite)0;
+    // A UAV barrier separates the diagnostic replay from publication.
+    // Read the just-published owner to replay the exact same Vista mode
+    // without charging the mask classification to the vegetation timer.
+    [branch] if(phase==1 && graphViews.w && (Fields.Load(72)&4u))
+        projectedVista=RWRawBuffers[graphViews.z].Load(4*meta.x)>=4u;
     [branch] if(phase!=1 && graphViews.w) {
         site=graphClassify(lane,local,p,corner,pitch);
         skip=site.skip;

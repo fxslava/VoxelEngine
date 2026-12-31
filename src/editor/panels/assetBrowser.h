@@ -23,6 +23,7 @@ namespace editor {
         Distribution,
         Graph,
         GraphInstance,
+        PbrSet,
         Other
     };
 

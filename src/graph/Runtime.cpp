@@ -43,13 +43,15 @@ struct Binding {
     Textures images;
     std::vector<Value> values;
     int mode=0;
+    bool reused=false;
 };
 struct Draft {
     Preview ui;
     Graph graph;
     int mode=-1;
     bool requested=false,dirty=true;
-    string fingerprint,attempt;
+    string fingerprint;
+    Clock::time_point changedAt{};
     Product product;
     std::future<Binding> worker;
     Ptr<Binding> live;
@@ -169,6 +171,11 @@ void refresh(Runtime& r) {
         std::istringstream input(p);
         for(string path;std::getline(input,path,';');) if(!path.empty()) paths.emplace_back(path);
     }
+    // Weak references pin neither old shader revisions nor texture resources.
+    for(auto i=r.pipelines.begin();i!=r.pipelines.end();)
+        if(i->second.expired()) i=r.pipelines.erase(i); else ++i;
+    for(auto i=r.images.begin();i!=r.images.end();)
+        if(i->second.expired()) i=r.images.erase(i); else ++i;
     auto latest=discover(paths);
     const bool libraryChange=latest.sources!=r.library.sources || latest.diagnostics!=r.library.diagnostics;
     if(libraryChange) r.library=std::move(latest);
@@ -199,6 +206,7 @@ bool same(const Product& a,const Product& b) {
     return true;
 }
 Binding build(Product p,int mode,Ptr<Pipeline> shader,Textures images,ID3D12Device* dev,ID3D12RootSignature* root) {
+    const bool reused=bool(shader);
     if(!shader) {
         shader=std::make_shared<Pipeline>();
         shader->source=p.source;
@@ -210,7 +218,7 @@ Binding build(Product p,int mode,Ptr<Pipeline> shader,Textures images,ID3D12Devi
         require(SUCCEEDED(dev->CreateComputePipelineState(&desc,IID_PPV_ARGS(&shader->pso))),"Graph PSO creation failed");
     }
     Binding result;
-    result.shader=shader;result.mode=mode;
+    result.shader=shader;result.mode=mode;result.reused=reused;
     for(auto& s:p.slots) {
         result.values.push_back(s.value);
         if(s.texture.empty() || result.images.count(s.texture)) continue;
@@ -228,11 +236,17 @@ Binding build(Product p,int mode,Ptr<Pipeline> shader,Textures images,ID3D12Devi
 void update(Runtime& r,Draft& d,Device& dev,rhi::PipelineManager& pm,List& list,Frame& frame) {
     if(!d.requested) return;
     if(d.dirty) {
+        d.changedAt=Clock::now();
         d.dirty=false;
         try {
             if(d.mode>=0) {
                 r.stamps.clear();
-                for(const auto& p:{Path(r.path),baseGraph(r.path)}) r.stamps[p]=fs::last_write_time(p);
+                auto watch=[&](const Path& p) {
+                    std::error_code ec;
+                    r.stamps[p]=fs::last_write_time(p,ec);
+                };
+                watch(r.path);
+                watch(baseGraph(r.path));
                 d.graph=loadAsset(r.path);
             }
             auto next=generateMaterial(d.graph,r.library,d.mode);
@@ -270,7 +284,10 @@ void update(Runtime& r,Draft& d,Device& dev,rhi::PipelineManager& pm,List& list,
                 auto& shader=*binding->shader;
                 r.pipelines[shader.source]=binding->shader;
                 auto key=std::to_string(std::hash<string>{}(shader.source));
-                d.ui.status="ready "+key+" "+std::to_string(++d.revision)+" "+shader.status.substr(0,shader.status.find('\n'));
+                const auto dt=std::chrono::duration<double,std::milli>(Clock::now()-d.changedAt).count();
+                auto detail=binding->reused ? "reused PSO "+std::to_string(dt)+" ms to publish" :
+                    shader.status.substr(0,shader.status.find('\n'));
+                d.ui.status="ready "+key+" "+std::to_string(++d.revision)+" "+detail;
                 d.ui.pending=false;
                 d.live=std::move(binding);
                 LOG_INFO("[Graph] {} mode={} parameters={}",d.ui.status,d.mode,d.live->values.size());
@@ -355,7 +372,7 @@ void render(Device& dev,rhi::PipelineManager& manager,rhi::dynamicBufferManager&
     } catch(const std::exception& e) {
         LOG_ERROR("[Graph render] {}",e.what());
         r.preview.ui.error=e.what();
-        r.pageIndex=0;
+        if(!frame.terrain) r.pageIndex=0;
     }
 }
 void shutdown() {state.reset();}
@@ -394,7 +411,7 @@ void assign(const string& path) {
 string assigned() {return runtime().path;}
 void apply(const string& path) {
     auto& r=runtime();
-    if(r.path==path || baseGraph(r.path)==Path(path)) r.land.dirty=true;
+    if(r.path==path || r.stamps.count(Path(path))) r.land.dirty=true;
 }
 }
 

@@ -807,6 +807,40 @@ struct Panel {
         ImGui::SetItemTooltip("%s  /  %s:%zu",n.id.c_str(),def->file.generic_string().c_str(),def->line);
         if (!def->doc.empty()) ImGui::TextWrapped("%s",def->doc.c_str());
         if (doc.instance()) ImGui::TextDisabled("Instance of %s",doc.base.filename().string().c_str());
+        // Plane names and scale controls belong to the reflected resource
+        // schema. The UI needs no knowledge of the sampling function.
+        if (std::any_of(def->inputs.begin(),def->inputs.end(),[](auto& p){return p.editor.rfind("pbr.",0)==0;})) {
+            auto bindSet=[&](const Path& path) {
+                attempt([&]{
+                    const auto info=Json::parse(std::ifstream(path));
+                    float width=info.at("metres").get<float>();
+                    if(info.at("version")!=1 || !(width>0)) throw std::runtime_error("Invalid scan dimensions");
+                    doc.checkpoint();
+                    for(const auto& p:def->inputs) {
+                        if(p.isStatic && doc.instance()) continue;
+                        if(p.editor.rfind("pbr.",0)==0 && p.type=="Texture2D")
+                            n.textures[p.id]=path.generic_string()+"#"+p.editor.substr(4);
+                        if(p.editor=="tileWidth" && !n.values.count(p.id)) n.values[p.id]={width};
+                    }
+                });
+            };
+            ImGui::SetNextItemWidth(-1);
+            if(ImGui::BeginCombo("##set","PBR texture set")) {
+                std::error_code ec;
+                for(const auto& f:fs::recursive_directory_iterator("assets/materials",ec))
+                    if(f.path().extension()==".isopbr" && ImGui::Selectable(f.path().generic_string().c_str()))
+                        bindSet(f.path());
+                ImGui::EndCombo();
+            }
+            if(ImGui::BeginDragDropTarget()) {
+                if(const auto* payload=ImGui::AcceptDragDropPayload("ISOLITH_PBR_SET")) {
+                    string uri=static_cast<const char*>(payload->Data);
+                    if(uri.rfind("file://",0)==0) bindSet(uri.substr(7));
+                }
+                ImGui::EndDragDropTarget();
+            }
+            ImGui::SetItemTooltip("Bind all packed planes. Preserve authored tiling or use the scan width.");
+        }
         for (const auto& p : def->outputs) {
             if (p.type != "SurfaceMaterial" || doc.instance()) continue;
             ImGui::PushID(p.id.c_str());
@@ -952,7 +986,12 @@ struct Panel {
         if (frame.image) ImGui::Image(ImTextureID(frame.image),{size,size});
         else ImGui::TextDisabled("Waiting for GPU preview");
         if (frame.pending) ImGui::TextColored({1,.77f,.4f,1},"Compiling...");
-        else ImGui::TextWrapped("%s",frame.status.c_str());
+        else if(frame.status.rfind("ready ",0)==0) {
+            ImGui::TextColored({.48f,.85f,.69f,1},"Ready");
+            ImGui::SameLine();
+            ImGui::TextDisabled("Shader and cache details");
+            ImGui::SetItemTooltip("%s",frame.status.c_str());
+        } else ImGui::TextWrapped("%s",frame.status.c_str());
         ImGui::BeginDisabled(frame.pending || !frame.error.empty() || !frame.image);
         if (ImGui::Button("Apply")) {
             if (doc.path.empty() || doc.path.parent_path() != "assets/materials")

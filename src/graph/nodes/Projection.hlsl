@@ -2,7 +2,13 @@
 
 // @node id="Material.PBR" name="PBR Texture Set" category="Material" domain="Material"
 // @doc "Sample an albedo + height, XY normal and packed ambient occlusion / roughness / metallic triplet."
+// @input pigment editor="pbr.pigment"
+// @input relief editor="pbr.relief"
+// @input arm editor="pbr.arm"
 // @input uv semantic="UV"
+// @input u default="1,0,0"
+// @input v default="0,0,1"
+// @input intensity default=1
 // @input n semantic="SurfaceNormal"
 SurfaceMaterial sgPBR(Texture2D pigment,Texture2D relief,Texture2D arm,SamplerState wrapMode,
                       float2 uv,float mip,float3 n,float3 u,float3 v,float intensity) {
@@ -18,10 +24,13 @@ SurfaceMaterial sgPBR(Texture2D pigment,Texture2D relief,Texture2D arm,SamplerSt
 }
 
 // @node id="Material.Triplanar" name="Triplanar Projection" category="Material" domain="Material"
+// @input pigment editor="pbr.pigment"
+// @input relief editor="pbr.relief"
+// @input arm editor="pbr.arm"
 // @input p semantic="WorldPosition"
 // @input n semantic="SurfaceNormal"
 // @input footprint semantic="Footprint"
-// @input metres default=1.3 min=0.001 max=200
+// @input metres editor="tileWidth" default=1.3 min=0.001 max=200
 // @input rotation min=-360 max=360
 // @input sharpness default=3 min=0.1 max=20
 // @input contrast default=1.6 min=0 max=8

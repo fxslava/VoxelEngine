@@ -40,6 +40,7 @@ namespace {
         if (extension == ".isomat") return editor::AssetKind::Geology;
 #endif
 #ifdef ISOLITH_GRAPH_RUNTIME
+        if (extension == ".isopbr") return editor::AssetKind::PbrSet;
         if (extension == ".isograph") return editor::AssetKind::Graph;
         if (extension == ".isoinstance") return editor::AssetKind::GraphInstance;
 #endif
@@ -57,6 +58,7 @@ namespace {
 
     const char* kindLabel(editor::AssetKind kind) {
         switch (kind) {
+        case editor::AssetKind::PbrSet: return "PBR";
         case editor::AssetKind::Graph: return "GRAPH";
         case editor::AssetKind::GraphInstance: return "INST";
         case editor::AssetKind::Distribution: return "DIST";
@@ -73,6 +75,7 @@ namespace {
 
     ImU32 kindColor(editor::AssetKind kind) {
         switch (kind) {
+        case editor::AssetKind::PbrSet: return IM_COL32(144,95,48,255);
         case editor::AssetKind::Graph: return IM_COL32(27,119,120,255);
         case editor::AssetKind::GraphInstance: return IM_COL32(72,102,142,255);
         case editor::AssetKind::Distribution: return IM_COL32(45,126,83,255);
@@ -268,6 +271,11 @@ namespace editor {
         if (!assets || entry.embedded) return;
 
         switch (entry.kind) {
+        case AssetKind::PbrSet:
+#ifdef ISOLITH_GRAPH_RUNTIME
+            sg::openGraphPanel();
+#endif
+            break;
         case AssetKind::Graph:
         case AssetKind::GraphInstance:
 #ifdef ISOLITH_GRAPH_RUNTIME
@@ -374,7 +382,7 @@ namespace editor {
         static const char* types[] = {"All assets", "Geological materials", "Technical Assets",
                                       "Meshes", "Materials", "Textures", "Heightmaps", "Distribution Assets"
 #ifdef ISOLITH_GRAPH_RUNTIME
-                                      , "Material graphs", "Material instances"
+                                      , "Material graphs", "Material instances", "PBR texture sets"
 #endif
         };
         ImGui::SetNextItemWidth(168);
@@ -391,7 +399,7 @@ namespace editor {
                 "Assets\0"
 #endif
 #ifdef ISOLITH_GRAPH_RUNTIME
-                "*.isograph;*.isoinstance;"
+                "*.isograph;*.isoinstance;*.isopbr;"
 #endif
                 "*.isomat;*.glb;*.gltf;*.mat;*.png;*.jpg;*.jpeg;*.bmp;*.tga;*.r16;*.r32;*.raw\0");
             if (!path.empty()) {
@@ -458,6 +466,7 @@ namespace editor {
             return thumbnails->request(entry.uri, ThumbnailKind::Material, hovered);
         case AssetKind::Graph:
         case AssetKind::GraphInstance:
+        case AssetKind::PbrSet:
         case AssetKind::Geology:
         case AssetKind::Distribution:
         case AssetKind::Technical:
@@ -566,19 +575,19 @@ namespace editor {
                 }
             }
 
-            const bool draggable = graphAsset(entry.kind) || entry.kind == AssetKind::Distribution || entry.kind == AssetKind::Mesh
+            const bool draggable = entry.kind==AssetKind::PbrSet || graphAsset(entry.kind) || entry.kind == AssetKind::Distribution || entry.kind == AssetKind::Mesh
                                 || entry.kind == AssetKind::Geology
                                 || entry.kind == AssetKind::Technical
                                 || entry.kind == AssetKind::Material
                                 || entry.kind == AssetKind::Texture;
 
             if (draggable && ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
-                ImGui::SetDragDropPayload(graphAsset(entry.kind) ? "ISOLITH_GRAPH_URI" :
+                ImGui::SetDragDropPayload(entry.kind==AssetKind::PbrSet ? "ISOLITH_PBR_SET" : graphAsset(entry.kind) ? "ISOLITH_GRAPH_URI" :
                                           entry.kind==AssetKind::Geology ? "ISOLITH_GEO_URI" : kAssetDragDropId,
                                           entry.uri.c_str(),
                                           entry.uri.size() + 1);
                 ImGui::Text("%s", entry.displayName.c_str());
-                ImGui::TextDisabled("%s", graphAsset(entry.kind) ? "Drop on a surface material layer" :
+                ImGui::TextDisabled("%s", entry.kind==AssetKind::PbrSet ? "Drop on the PBR set selector in a graph node" : graphAsset(entry.kind) ? "Drop on a surface material layer" :
                     entry.kind == AssetKind::Geology ? "Drop on an existing terrain layer or its material" :
                     entry.kind == AssetKind::Distribution ? "Drop on a Distribution layer" :
                     entry.kind == AssetKind::Mesh || entry.kind == AssetKind::Technical ?
@@ -624,7 +633,7 @@ namespace editor {
                                   IM_COL32(255, 255, 255, 210), kindText);
             }
 
-            const StateBadge badge = graphAsset(entry.kind) ? StateBadge{"Source asset",{.43f,.82f,.82f,1.f}} :
+            const StateBadge badge = (entry.kind==AssetKind::PbrSet || graphAsset(entry.kind)) ? StateBadge{"Source asset",{.43f,.82f,.82f,1.f}} :
                 entry.embedded || entry.geologyId || entry.kind==AssetKind::Distribution || entry.kind==AssetKind::Technical ?
                 StateBadge{"Ready",{.42f,.76f,.45f,1.f}} : stateBadge(assets, entry.uri);
             drawList->AddCircleFilled(ImVec2(iconMax.x - 9.0f, iconMin.y + 9.0f), 4.0f,
@@ -655,7 +664,9 @@ namespace editor {
                         mesh.maximum.y-mesh.minimum.y,mesh.maximum.z-mesh.minimum.z);
                 } else ImGui::TextDisabled("%s  |  %s", kindLabel(entry.kind), sizeText);
                 ImGui::TextColored(badge.color, "%s", badge.text);
-                if (graphAsset(entry.kind)) {
+                if (entry.kind==AssetKind::PbrSet) {
+                    ImGui::TextDisabled("Drag to the PBR texture set control in a graph node.");
+                } else if (graphAsset(entry.kind)) {
                     ImGui::TextDisabled("Double-click to edit, or drag onto a surface material layer.");
                 } else if (entry.kind == AssetKind::Distribution) {
                     ImGui::TextDisabled("Double-click to inspect and bake, or drag onto a Distribution layer.");

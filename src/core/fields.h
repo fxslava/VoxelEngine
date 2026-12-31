@@ -43,6 +43,22 @@ struct Key {
 using Page = std::array<Value,64>; // x + 4*z + 16*y. Centers at i+.5
 struct Write { Key key; Page data; };
 using Batch=std::map<Id,std::vector<Write>>;
+enum class Storage { Empty, Constant, Heightfield2D, SparseVolume3D };
+// Each XZ tile covers 16x16 fine cells. Heights are world Y at cell
+// centers, sampled once before sculpting. Values are linear UNORM8 per channel.
+struct HeightTile {
+    static constexpr float hole=-3.402823466e+38F;
+    std::array<float,256> heights;
+    std::vector<uint8_t> values; // interleaved channels(role), X fastest
+    explicit HeightTile(unsigned channels=1) : values(256*channels) { heights.fill(hole); }
+};
+struct HeightField {
+    float below=1, above=1, feather=.25f;
+    std::map<Key,HeightTile> tiles; // (cellX>>4,0,cellZ>>4)
+    // Coverage at a world-space center is saturate(min(y-h+below,h+above-y)/feather).
+    // Blend each channel from fallback to stored value using coverage.
+    Value cell(const Desc&,int x,int y,int z) const;
+};
 struct Entry { Key key; uint64_t revision; bool constant; Value value; };
 struct Stats {
     uint64_t revision=0, ramBytes=0, diskBytes=0, evictions=0;
@@ -71,7 +87,11 @@ public:
     bool detachEmpty(Id,EmptyField&);
     bool restoreEmpty(EmptyField&);
     bool update(const Desc&,bool acceptLoss=false);
-    std::vector<Entry> directory(Id) const;
+    Id createHeightfield(Desc, HeightField);
+    std::shared_ptr<const HeightField> heightfield(Id) const;
+    Storage storage(Id,Key) const;
+    std::vector<Entry> overrides(Id) const; // explicit rows only, includes constant erase overrides
+    std::vector<Entry> directory(Id) const; // includes virtual pages in finite height support
     Stats stats(Id) const;
     bool read(Id,Key,Page&) const; // missing -> fallback, true
     bool readRevision(Id,const Entry&,Page&) const; // stale or erased -> false

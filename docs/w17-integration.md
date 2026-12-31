@@ -18,7 +18,7 @@ The default demo stores both masks as hybrid height tiles at 0.12207 m intervals
 
 ## Vegetation scenes
 
-The slot root has five additional launchers. Run one at a time. Each opens the native editor under the adapter lock. The vegetation examples use the production spacing of 0.24 m, blade LOD ends of 14, 32 and 60 m, and the billboard settings embedded in the distribution assets.
+The slot root has five vegetation launchers plus the local calibration and control where available. Run one at a time. Each opens the native editor under the adapter lock. The vegetation examples use the production spacing of 0.24 m, blade LOD ends of 14, 32 and 60 m, and the billboard settings embedded in the distribution assets.
 
 | Launcher | Scene |
 | --- | --- |
@@ -26,13 +26,15 @@ The slot root has five additional launchers. Run one at a time. Each opens the n
 | LaunchMixedVegetation.cmd | Mountain with the Understory distribution settings and MixedClusters weight and slope edits from 15.2. The 15.3 exterior test protects newly exposed floors. |
 | LaunchHybridVegetation.cmd | Dense grass, mixed outdoor plants, soil and rock graph, authored color, automatic Vista with a 20–51 m transition, and environmental lighting. The two coating fields cover the starting patch. |
 | LaunchMountainCaves.cmd | The original MountainCaves terrain and external masks with the exterior Meadow rules. |
+| LaunchCalibratedMountain.cmd | Eight private Megascans presets with two active choices per sample, mixed vegetation, Vista and the captured-sheet optimization. See the [execution study](w17-hierarchy.md). |
+| LaunchWave17Control.cmd | Preserved Hybrid Mountain build from before the painting and execution changes. |
 | LaunchVistaFlight.cmd | The 15.3 flight from the meadow to altitude and back, followed by the two archived lighting changes. |
 
 The resolver creates a small private scene document per launcher under the slot’s **vegetation** directory. Relaunching preserves manual saves. The scene and its asset map use this revision’s shared inputs. The distribution editor works on the nine writable local assets. Running the input resolver restores the launchers without resetting the scene documents. The Vista flight retains the original pigment settings. The hybrid example enables terrain tint and uses full material refinement.
 
 For a vegetation stroke, select **Paint wildflowers** and paint or erase **Meadow / density**. This explicit field is independent of the exterior test. To inspect the ground, toggle the vegetation layers. Excavate near the starting point as described in the [surface guide](w17-surface.md). The exterior mask stays at its authored height.
 
-The page generator keeps the geological fallback intact. On a covered tap it evaluates the coating, mixes it with geology, then applies authored color to that mixture. Both root refinement and deferred lighting filter this same color. The receiver applies Vista pigment, normals and occlusion afterwards. The lighting pass uses the resulting surface. The optional grass audit reports **coatedRoots** for successful blade refinements with nonzero filtered coating coverage. It counts samples and can include repeat visits to a root.
+The page generator computes geology on uncovered and partially covered taps. A fully opaque page with certified neighboring support can skip geological generation. On a covered tap the generator applies authored color after combining the eligible terrain finishes with any visible geology. Both root refinement and deferred lighting filter this same color. The receiver applies Vista pigment, normals and occlusion afterwards. The lighting pass uses the resulting surface. The optional grass audit reports **coatedRoots** for successful blade refinements with nonzero filtered coating coverage. It counts samples and can include repeat visits to a root.
 
 ## Where the interfaces meet
 
@@ -43,7 +45,7 @@ The [node extension guide](w17-shader-graphs.md) explains the ProceduralPlanet c
 - Each tiled scan has three GPU planes. Diffuse data uses sRGB with linear displacement in alpha. XY normals support GL and DX conventions. AO, roughness and metal share a linear plane. Scalar files can override individual packed channels. Omitted maps use defaults. Refer to [scan credits](../src/graph/examples/ScanCredits.md). Each scan uses about 16 MiB at 1K across the three RGBA8 mip chains. BC formats would reduce this footprint but require derived data generation and separate channel quality checks, particularly for normals and height.
 - The soil scales span 0.57, 1.97 and 7.13 metres. Rock uses 0.86, 2.91 and 9.71 metres. One deterministic low-frequency signal changes the relative scale weights. A single normalized height rule combines eligible axes, then scales, then finishes. It rejects zero weights, reduces the priority of vanishing inputs and returns an empty result for an entirely excluded blend. Set contrast to zero for linear weighting.
 - Absolute positions on the default projection path retain the signed page site, grid origin and world spacing. For distant repeats, the shader reduces each signed site in byte-sized pieces modulo one tile before adding the origin phase. The shader requires no double precision. Explicitly transformed positions, mask coordinates and arbitrary user functions that consume a plain float3 still have floating-point limits. World positions outside signed 32-bit grid addressing are outside the tested contract.
-- A terrain stack uses up to eight spatial assignments routed to two inputs of a shared graph. This bounds PSO count and preserves single-pass indirect scheduling. Combining unrelated programs requires composing their functions into the graph. Zero coverage skips the graph. A covered site can evaluate both branches even where only one finish contributes. Coarser LODs use explicit texture mip levels and the same graph. All geological page data stays available, including under opaque coatings.
+- A terrain stack uses up to eight spatial assignments routed to two inputs of a shared graph. This bounds PSO count and preserves single-pass indirect scheduling. Combining unrelated programs requires composing their functions into the graph. Zero coverage skips the graph. A covered site can evaluate both branches even where only one finish contributes. Coarser LODs use explicit texture mip levels and the same graph. BrushFirst regenerates geological data for newly exposed pages. The [execution study](w17-hierarchy.md) describes eligibility, the [Lit painting checks](w17-layer-paint.md) and the [measured scan families](w17-mountain-substrates.md).
 - A separate 3D slot plane prevents a 2D projection from conflating vertically stacked surfaces. It shares page eviction with geology. The measured 419,328 slots allocate 216,373,248 bytes of fragments and occupancy, plus the reset buffer. This trades memory for deterministic ownership. Independent eviction would require a second feedback and replacement policy. Mask occupancy is sparse, fragment allocation is capacity based. A band thinner than the field or virtual page spacing can disappear or become soft at coarse resolution.
 
 ## Reproduce the checks
@@ -64,6 +66,8 @@ GPU frame time is the span of recorded graphics scopes. Lighting includes other 
 
 ## Qualification on the RTX 5070
 
+For the latest matched execution measurements see the [hierarchy study](w17-hierarchy.md). The [batch breakdown](w17-bake-timing.md) explains the historical 2.67 µs figure below.
+
 The shader workload comparison used the original coarse masks at revision `0aabb172`, before the hybrid field change. The camera cases each generated 3,410 pages over frames 1002 through 1540 at 960×540. Each row is one replay with the integrated quality preset. The timings include the original geological generator and uncovered bricks. The later field experiment below uses the final shared field sampler and a different camera interval.
 
 | Shader workload | Bake µs per page | M sites/s | Median GPU span ms | Median lighting ms |
@@ -77,7 +81,7 @@ The shader workload comparison used the original coarse masks at revision `0aabb
 
 G combined excavation, a field dab and undo and redo. The largest recorded visible edit latency was nine frames. Its 228,586 generated pages came in much larger batches, so it should be compared only to other edit replays. The roughly equal frame spans in A and F do not establish equal shader cost. The page timestamps include dispatch overhead. Neither rendering measurements nor cache timings predict Intel UHD 630 performance. That adapter was unavailable.
 
-The post-launch check used the executable with SHA-256 `2fe616a4c552ddec0ec0c3ed9e53a71b919bd2894040afd2eef34fd2296c8b93`. The albedo mean fell from 117.54 to 62.58 after the new node was wired to gain. Reopening produced identical pixels. A source edit raised the mean to 99.94. The subsequent scalar, tile width and compatible texture edits reused the PSO and published in 3.01, 2.07 and 2.04 ms respectively, including waiting for the next render update. An intentional undeclared function call tested diagnostics and image retention. These observations come from the panel's live command interface with GPU readbacks, without simulating mouse drags.
+The earlier post-launch check used the executable with SHA-256 `2fe616a4c552ddec0ec0c3ed9e53a71b919bd2894040afd2eef34fd2296c8b93`. The albedo mean fell from 117.54 to 62.58 after the new node was wired to gain. Reopening produced identical pixels. A source edit raised the mean to 99.94. The subsequent scalar, tile width and compatible texture edits reused the PSO and published in 3.01, 2.07 and 2.04 ms respectively, including waiting for the next render update. An intentional undeclared function call tested diagnostics and image retention. These observations come from the panel's live command interface with GPU readbacks, without simulating mouse drags.
 
 ### Interpreting the field comparison
 

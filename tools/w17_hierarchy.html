@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mountain • Surface evaluation</title>
+<style>
+*{box-sizing:border-box} body{margin:0 auto;padding:4vh 3vw 8vh;max-width:1536px;background:#101514;color:#e6ebe6;font:16px/1.5 "Segoe UI",sans-serif}
+header,nav,footer{display:flex;justify-content:space-between;align-items:baseline;gap:1em;flex-wrap:wrap}
+header{padding-bottom:1em;border-bottom:1px solid #45514a;color:#c4d8bd;letter-spacing:.14em;font-size:.82rem}
+h1{font-size:clamp(2em,3vw,3em);font-weight:500;letter-spacing:-.04em;line-height:1.15;margin:.7em 0 .2em}
+p{color:#b9c3bc;margin:.2em 0 1.2em;max-width:92ch}
+nav{margin:.6em 0;justify-content:start;gap:.5em}
+button,a{color:#d9ebd0;font:inherit;text-underline-offset:4px}
+button{background:none;border:1px solid #526059;border-radius:5px;padding:.5em 1em;cursor:pointer}
+button[aria-pressed=true]{background:#c4dfb1;color:#152411;border-color:transparent}
+figure{margin:0;position:relative;aspect-ratio:16/9;--split:50%;background:#26322b;overflow:hidden;border-radius:5px}
+img,figure input{position:absolute;inset:0;width:100%;height:100%;margin:0}
+#left{clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+figure:focus-within{outline:2px solid #e7ffa8}
+figure input{opacity:0;cursor:ew-resize}
+i{position:absolute;background:#fff;box-shadow:0 0 7px #192016;left:var(--split);height:100%;width:2px}
+i::after{content:"↔";font:22px/36px system-ui;position:absolute;top:50%;width:36px;text-align:center;background:#17241c;border-radius:50%;transform:translate(-50%,-50%)}
+footer{margin-top:1em} small{color:#a7b9ae}
+</style>
+<header><strong>ISOLITH &nbsp; / &nbsp; WAVE 17</strong><span>DX12 &nbsp; · &nbsp; RTX 5070 &nbsp; · &nbsp; 1440 × 810</span></header>
+<h1>Mountain surface study</h1>
+<nav><button>01 &nbsp; Mountain colormap and scans</button><button>02 &nbsp; Painting and excavation</button></nav>
+<p id="note"></p>
+<nav id="edits"><button>Before and after painting</button><button>Painted surface and cut</button></nav>
+<figure><img id="right"><img id="left"><i></i>
+<input type="range" min="0" max="100" step=".1" value="50" aria-label="Left image share"></figure>
+<footer><a target="_blank" rel="noopener"></a><small>Drag the divider or focus it and use the arrow keys. Select a label to open the full frame.</small><a target="_blank" rel="noopener"></a></footer>
+<script>
+const sources = __CAPTURES__;
+const pairs = [
+ ['original','calibrated','The original Mountain color field at full replacement and the calibrated scan graph share the same view, sky and vegetation rules. Compare the exposed slope above the grass.'],
+ ['calibrated','painted','At the center of the frame a 2.6 m brush removes the first finish and paints the second. The surrounding vegetation remains enabled.'],
+ ['painted','excavated','A 2.8 m subtraction exposes geology beneath the frozen coating. The remaining band shows vertical stretching at the rim.']
+];
+const labels={original:'Original colormap',calibrated:'Calibrated Megascans',painted:'After painting',excavated:'After excavation'};
+const buttons=document.querySelectorAll('button'),split=document.querySelector('input');
+function update(){split.parentNode.style.setProperty('--split',split.value+'%')}
+function view(index){
+ const pair=pairs[index];
+ document.getElementById('note').textContent=pair[2];
+ document.getElementById('edits').style.display=index?'flex':'none';
+ buttons.forEach((b,i)=>b.setAttribute('aria-pressed',String([!index,!!index,index===1,index===2][i])));
+ document.querySelectorAll('a').forEach((a,i)=>{
+  const img=document.getElementById(i?'right':'left');
+  a.textContent=img.alt=labels[pair[i]];
+  img.src=a.href=sources[pair[i]];
+ });
+ split.value=50;update()
+}
+buttons.forEach((b,i)=>b.onclick=()=>view([0,1,1,2][i]));
+split.oninput=update;view(0)
+</script></html>

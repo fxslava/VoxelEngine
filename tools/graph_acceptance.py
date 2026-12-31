@@ -54,6 +54,7 @@ class Driver:
                            node=str(self.asset), frames={}, requests=0)
         self.start = time.monotonic()
         self.previous_tag_time = 0
+        self.expected_view = ["0", "1"]
         self.log_path = self.evidence / "requests.jsonl"
 
     def log(self, **event):
@@ -111,7 +112,7 @@ class Driver:
             # alone cannot distinguish an old sphere frame from plane albedo.
             if (before == after and text_path.stat().st_mtime_ns == tag_stamp and
                     len(pixels) == RGBA_SIZE and before.startswith("ready ") and
-                    before.split()[-2:] == ["0", "1"]):
+                    before.split()[-2:] == self.expected_view):
                 return describe(before), pixels
         except (OSError, ValueError, RuntimeError):
             pass

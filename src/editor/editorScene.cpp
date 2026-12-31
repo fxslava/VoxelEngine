@@ -8,6 +8,7 @@
 #include "editor/materialRecipe.h"
 #include "material/proceduralAssetIO.h"
 #include "material/terrainColor.h"
+#include "material/surfaceBand.h"
 #include "material/vegetation.h"
 #include "editor/sceneEdits.h"
 
@@ -1161,6 +1162,16 @@ namespace editor {
                         }
                     }
                 }
+#ifdef VOXEL_DX12_ONLY
+                const char* demo=std::getenv("ISOLITH_COATING");
+                if(demo && std::string(demo)=="1" && result.snapshot=="fdcac5c0c5b5e6dd" &&
+                   fs::path(result.path).stem()=="Mountain" && reader && *reader && stack.surfaces.empty()) {
+                    if(isolith::materials::seedMountainSurface(stack,fields,**reader)) {
+                        markDirty();
+                        LOG_INFO("[Surface] Mountain fixture has {} editable surface masks",stack.surfaces.size());
+                    } else LOG_WARN("[Surface] Mountain coating could not be initialized");
+                }
+#endif
                 LOG_INFO("[Procedural] {} {} assets, {} assignments, fallback={}",
                          authored?"Loaded":"Migrated",stack.assets.size(),stack.layers.size(),
                          core::uuidToString(stack.fallback));

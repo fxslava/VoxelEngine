@@ -2094,7 +2094,8 @@ namespace editor {
                     LOG_INFO("[SculptInput] {} mouse {:.2f} {:.2f} left {}",frameCount,point.x,point.y,down);
                 }
 #ifdef VOXEL_DX12_ONLY
-                if (sectionReplay().enabled()) sectionReplay().input(frameCount,renderer,editorUI.viewportControls());
+                if (collection::testing()) collection::replayInput(renderer,int(frameCount+1));
+                else if (sectionReplay().enabled()) sectionReplay().input(frameCount,renderer,editorUI.viewportControls());
                 if (exerciseResize) resizeReplay.input(renderer,editorUI.viewportControls(),frameCount);
                 if(ParameterReplay::mode()) {
                     inputUs=clockUs();
@@ -2118,7 +2119,8 @@ namespace editor {
                 if(const auto title=wave6::readout::label())
                     drawFlightPlayer(renderer.getSceneTextureId(),title,mainWindow.getHandle());
                 else editorUI.render(camera.getViewMatrix(), camera.getProjectionMatrix(), input);
-                if (!runOptions.headless) voxelizeService.drawLayers();
+                // --exit-after-frame selects headless even for a UI layout replay.
+                if (!runOptions.headless || collection::testing()) voxelizeService.drawLayers();
             }
 
 #ifdef ENGINE_EDITOR

@@ -54,12 +54,34 @@ inline int replay() {
     return ImGui::GetFrameCount()-origin;
 }
 
+// The private replay uses the second-last row reached by a linked
+// selection. This exercises actual hit testing inside scrolled children.
+inline ImVec2 clickAt{-1,-1};
+inline void rememberRow() {
+    if(ImGui::IsItemVisible()) {
+        const auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();
+        clickAt={(a.x+b.x)*.5f,(a.y+b.y)*.5f};
+    }
+}
+template<class Renderer>
+inline void replayInput(Renderer& renderer,int frame) {
+    if(frame==47 || frame==103) clickAt={-1,-1};
+    for(int press : {52,108}) if(frame>=press-2 && frame<=press+2) {
+        renderer.replayMouse(clickAt,frame==press);
+        return;
+    }
+    renderer.replayMouse({-1,-1},false);
+}
+
 // The body is the last item below fixed controls. In a collapsed dock
 // too small for one row, use the parent scroll range instead of nesting.
 class Body {
     bool child, visible=true, changed;
     const char* title;
     size_t count;
+    uint64_t selectedId=0;
+    const char* selectedType="";
+    bool selectionVisible=false;
 public:
     Body(const char* label,size_t rows,ImGuiID selection=0):title(label),count(rows) {
         child=ImGui::GetContentRegionAvail().y>=ImGui::GetFrameHeight();
@@ -71,8 +93,15 @@ public:
     }
     explicit operator bool() const { return visible; }
     bool newSelection() const { return changed; }
-    void reveal(bool selected,bool requested=false) const {
-        if(selected && (changed || requested)) revealItem();
+    void reveal(bool selected,bool requested=false,uint64_t id=0,const char* type="") {
+        if(!selected) return;
+        if(changed || requested) revealItem();
+        if(replay()) {
+            selectedId=id;
+            selectedType=type;
+            const auto clip=ImGui::GetCurrentWindow()->ClipRect;
+            selectionVisible=ImGui::GetItemRectMin().y>=clip.Min.y && ImGui::GetItemRectMax().y<=clip.Max.y;
+        }
     }
     static void revealItem() {
         const auto clip=ImGui::GetCurrentWindow()->ClipRect;
@@ -83,12 +112,13 @@ public:
         if(replay()) {
             static std::ofstream trace(std::getenv("ISOLITH_COLLECTION_TRACE"));
             if(trace.tellp()==std::streampos(0))
-                trace<<"frame,panel,rows,docked,child,panelWidth,panelHeight,bodyWidth,bodyHeight,contentHeight,scrollY,maxScroll,parentScroll\n";
+                trace<<"frame,panel,rows,docked,child,panelWidth,panelHeight,bodyWidth,bodyHeight,contentHeight,scrollY,maxScroll,parentScroll,selectedId,selectedType,selectionVisible\n";
             const auto* window=ImGui::GetCurrentWindow();
             const auto* parent=child?window->ParentWindow:window;
             trace<<replay()<<','<<title<<','<<count<<','<<bool(parent->DockId)<<','<<child
                  <<','<<parent->Size.x<<','<<parent->Size.y<<','<<window->Size.x<<','<<window->Size.y
-                 <<','<<window->ContentSize.y<<','<<window->Scroll.y<<','<<window->ScrollMax.y<<','<<parent->ScrollMax.y<<'\n';
+                 <<','<<window->ContentSize.y<<','<<window->Scroll.y<<','<<window->ScrollMax.y<<','<<parent->ScrollMax.y
+                 <<','<<selectedId<<','<<selectedType<<','<<selectionVisible<<'\n';
         }
         if(child) ImGui::EndChild();
     }

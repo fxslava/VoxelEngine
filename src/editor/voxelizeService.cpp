@@ -347,7 +347,7 @@ namespace editor {
                     if(!immutable && viewport.sculptEnabled() && item.id==terrain->sculptTarget())
                         ImGui::PushStyleColor(ImGuiCol_Text,IM_COL32(255,172,100,255));
                     const bool clicked=ImGui::Selectable(title.c_str(),item.id==selectedLayer,0,{columns.name,0});
-                    list.reveal(item.id==selectedLayer);
+                    list.reveal(item.id==selectedLayer,false,item.id,immutable?"Frozen":"Editable");
                     if(!immutable && viewport.sculptEnabled() && item.id==terrain->sculptTarget()) ImGui::PopStyleColor();
                     if(clicked) {
                         if(item.id==selectedLayer) {

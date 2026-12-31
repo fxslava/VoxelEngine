@@ -697,8 +697,12 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
         ImGui::SeparatorText("No fields");
         ImGui::TextWrapped("Create a field to paint through terrain. Field edits leave the terrain shape intact.");
     } else {
+        const int step=collection::replay();
+        if(step==47) select(viewport,rows.back().id);
+        if(step==61) viewport.workspace.scrollField=true;
         collection::Body list("Fields",rows.size(),collection::key(selected));
         if(list) {
+            if(step==56) ImGui::SetScrollY(0);
             for(auto& d:rows) {
                 ImGui::PushID(std::to_string(d.id).c_str());
                 bool changed=ImGui::Checkbox("##visible",&d.visible);
@@ -710,7 +714,8 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
                     else { select(viewport,d.id); inspect(); }
                 }
                 if(&d==&rows.front()) sectionReplay().widget(SectionReplay::FirstMask);
-                list.reveal(d.id==selected,viewport.workspace.scrollField);
+                list.reveal(d.id==selected,viewport.workspace.scrollField,d.id,"Field");
+                if(step==49 && rows.size()>1 && &d==&rows[rows.size()-2]) collection::rememberRow();
                 if(d.id==selected) viewport.workspace.scrollField=false;
                 if(d.id==selected || (!selected && &d==&rows.front())) fieldReplay().capture(FieldReplay::Row);
                 if(ImGui::BeginPopupContextItem("options")) {

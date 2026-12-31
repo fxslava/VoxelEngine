@@ -327,7 +327,7 @@ namespace editor {
         // A private layout replay exercises the actual dock builder, child
         // windows and tab switches without writing normal editor preferences.
         const int sample=collection::replay();
-        if(sample==38 || sample==68 || sample==278) layoutResetRequested=true;
+        if(sample==38 || sample==68 || sample==94 || sample==126 || sample==278) layoutResetRequested=true;
         drawDockHost();
         if(sample==8 || sample==42 || sample==72 || sample==282) w.revealFields=true;
         if(sample==98) {
@@ -733,7 +733,8 @@ namespace editor {
         ImGuiID rightTop = ImGui::DockBuilderSplitNode(centre, ImGuiDir_Right,
                                                        kProceduralEditor ? std::clamp(370.f/size.x,.22f,.295f) : 0.22f, nullptr, &centre);
         const int sample=collection::replay();
-        const float fraction=sample==38 ? .80f : sample==68 || sample==278 ? .18f : .55f;
+        const float fraction=sample==38 ? .80f : sample==94 ? .68f :
+                             sample==68 || sample==278 ? .18f : .55f;
         const ImGuiID rightBottom = ImGui::DockBuilderSplitNode(rightTop, ImGuiDir_Down, fraction, nullptr, &rightTop);
         const ImGuiID bottom = ImGui::DockBuilderSplitNode(centre, ImGuiDir_Down,
                                                            kProceduralEditor ? 0.24f : 0.28f, nullptr, &centre);

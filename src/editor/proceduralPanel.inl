@@ -642,9 +642,17 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
     collection::next(collection::buttonWidth("Normalize geological weights")+ImGui::GetFrameHeight());
     ImGui::Checkbox("Normalize geological weights",&stack.normalize);
     ImGui::SetItemTooltip("Redistribute unlocked weights and default coverage on a common voxel grid. Disable for independent grids.");
+    const int step=collection::replay();
+    if(step==103 && !stack.distributions.empty()) {
+        const auto& row=stack.distributions.back();
+        draft.layer=row.id;
+        w.chooseLayer(row.id,row.field,row.channel,row.locked);
+    }
+    if(step==119) w.scrollLayer=true;
     collection::Body list("Terrain",stack.layers.size()+stack.distributions.size()+stack.colors.size()+stack.surfaces.size(),
                           collection::key(w.selection.layer));
     if(!list) return;
+    if(step==112) ImGui::SetScrollY(0);
     if(ImGui::CollapsingHeader("Palette matching")) {
         struct Candidate { mat::Stack original,matched; int method=0; unsigned count=0; bool preview=false; uint64_t cursor=0; };
         static Candidate candidate;
@@ -747,7 +755,8 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
             const bool clicked=ImGui::Selectable(row.name.c_str(),linked,
                 painting ? ImGuiSelectableFlags_SelectOnClick : ImGuiSelectableFlags_None,{columns.name,0});
             if(painting && (ImGui::IsItemHovered() || ImGui::IsItemActive())) distributionHit=true;
-            list.reveal(linked,w.scrollLayer);
+            list.reveal(linked,w.scrollLayer,row.id,distribution?"Distribution":color?"Color":surface?"Surface":"Geology");
+            if(step==105 && distribution && rows.size()>1 && &row==&rows[rows.size()-2]) collection::rememberRow();
             if(linked) w.scrollLayer=false;
             const bool assigned=surface ? surfaceDrop(stack.surfaceGraph) : !color && (distribution ? dropDistribution(row.uri) : dropMaterial(row.asset));
             if(distribution && &row==&rows.front()) sectionReplay().widget(SectionReplay::DistributionOne);

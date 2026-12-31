@@ -11,11 +11,38 @@ The band tool takes a bounded, background snapshot of the composed L0 voxel surf
 
 Excavation is nondestructive to mask data. Cutting below the band reveals the underlying geological material. Undoing the cut restores coverage at the same world coordinates. Repainting or regenerating the band inside a cave is an explicit choice. Ordinary scalar fields supply a gradient for projection, with +Y as the fallback for constant regions. Generated bands retain the original outward normal in GBA. For a steep new wall, initialize a new band on the wall.
 
+## Capture a hybrid field
+
+Choose **Voxel Fields → + Hybrid** for a patch with one upward-facing interface per XZ column. Center the viewport on the patch. Set **Radius (L0)**, **Thickness**, **Two-sided**, **Feather**, **Inside** and **Default**. The snapshot samples the first upward-facing surface at one quarter of the L0 voxel pitch. The thickness applies below the frozen height and optionally above it. The feather fades from the inside value toward the default at each band edge.
+
+Assign the resulting field to a surface row through **Mask**. Ordinary surface paint is restricted to the captured band. Enable **Volume paint** for a 3D stroke on a cave wall, ceiling or newly exposed face. To coat several surfaces stacked in the same column, use explicit strokes or the three-dimensional **Initialize surface band** tool. Sculpting moves the visible surface through these fields while the authored samples stay in place.
+
 ## Mountain fixture
 
-Setting `ISOLITH_COATING=1` on the stock Mountain snapshot creates **Surface / soil** and **Surface / rock** in the editable document, leaving the source scene untouched. This one-time initializer reads Mountain's existing exterior height samples. The two fields cover a disk of radius 36 m around X = -105.47 m, Z = 19.53 m with a feathered edge and approximately 1.3 m depth on either side in Y. After initialization both fields use the same 3D world-space path as hand-painted masks. A saved scene reopens with its authored data without the environment flag.
+Setting `ISOLITH_COATING=1` on the stock Mountain snapshot creates **Surface / soil** and **Surface / rock** in the editable document, leaving the source scene untouched. This one-time initializer reads Mountain's existing exterior height samples. The two fields cover a disk of radius 36 m around X = -105.47 m, Z = 19.53 m with a feathered edge and approximately 1.3 m depth on either side in Y. Both fields retain the captured height and outward normal even in columns where their initial coating weight is zero. This allows painting either finish across the supported patch. A saved scene reopens with its authored data without the environment flag.
 
 For a quick check, disable both coating rows to inspect the underlying geology, re-enable them and subtract a sphere of radius 2.8 m centered near (-105.47, 29.8, 21). Inspect the floor below the band, undo and redo, then save and reopen. To test parameter changes, edit **metres** on a triplanar node in the [graph editor](w17-graph-editor.md) and apply. A value-only change should reuse the compiled program. The [node guide](w17-shader-graphs.md) covers HLSL extension.
+
+### Compare field storage
+
+Set `ISOLITH_FIELD_CASE` when opening the original Mountain fixture with `ISOLITH_COATING=1`. These letters select field storage independently of the shader workload letters below.
+
+| Field case | Cell pitch | Initialization |
+| --- | --- | --- |
+| A | 0.48828125 m | Original coarse 3D coating |
+| B | 0.1220703125 m | Materialize the fine band as explicit 4³ pages |
+| C or unset | 0.1220703125 m | Frozen height tiles |
+| D | 0.1220703125 m | Same as C, followed by separate excavation and volume-paint actions |
+
+B and C use the same resampled height, inside value, feather and coverage rules. B writes only pages in the finite band, in bounded batches with a limit of 131,072 pages per field. C stores the original XZ samples until painting adds explicit pages. D requires an actual edit to exercise an override. Check that excavation alone leaves the override count unchanged, then paint below the band, undo, redo, save and reopen.
+
+## Field resolution at a sample
+
+The CPU field library and `voxelFieldSample.hlsli` resolve storage at each grid tap before nearest or trilinear filtering. A signed 4³ brick can override the entire local volume with a constant or 64 values. An explicit default-valued brick suppresses the base, which is necessary for erasing a coating. With no override, a 16×16 XZ tile supplies the frozen world height and inside value. Missing tiles or holes return the field default.
+
+For a center at height `y` and captured height `h`, the interpolation weight from the default to the inside value is `saturate(min(y - h + below, h + above - y) / feather)`. Thus even a valid tile returns the default outside its finite Y support. Filtering can cross both brick and tile boundaries.
+
+Surface coatings and authored geological weights and colors use `StackUpload::Mask` and the shared shader sampler. The packed tile uses a float height and four UNORM8 lanes per XZ sample. A 3D page stores four UNORM8 lanes per site. Fine explicit and hybrid masks can differ slightly near the feather because the packed explicit path quantizes after coverage, while the tile path evaluates coverage in the shader. Existing vegetation consumers can still request synthesized 3D pages through the field library.
 
 ## Residency and execution
 

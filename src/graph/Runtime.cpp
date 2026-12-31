@@ -414,4 +414,3 @@ void apply(const string& path) {
     if(r.path==path || r.stamps.count(Path(path))) r.land.dirty=true;
 }
 }
-

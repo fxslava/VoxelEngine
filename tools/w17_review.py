@@ -84,4 +84,3 @@ if __name__ == '__main__':
         print(path)
         for name, row in results['cases'].items():
             print(name,row['pages'],round(row['us_per_page'],3),row['median_ms'])
-

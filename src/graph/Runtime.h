@@ -24,4 +24,3 @@ struct Preview {
 const Preview& preview(const Graph& draft,int geometry,int channel);
 void apply(const std::string& path); // refresh assigned if it or its base was saved
 }
-

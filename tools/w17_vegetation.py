@@ -42,6 +42,10 @@ def install(runtime):
             from w17_spatial import install_full
             install_full(SLOT/'full',runtime)
             choices.append('FullMountain')
+    (SLOT/'LaunchMountain.cmd').write_text(
+        f'@echo off\n"{shell}" -NoProfile -File '
+        '"%~dp0integration\\tools\\w17_launch.ps1" -Demo Mountain %*\n'
+        'if errorlevel 1 exit /b 1\n', encoding='utf8')
     for demo in choices:
         prepare(demo, SLOT/'vegetation'/demo)
         path = SLOT/f'Launch{demo}.cmd'
@@ -254,6 +258,11 @@ def launch(demo,smoke):
         write(out/'actions.json',actions)
         cmd += ['--terrain-script',out/'actions.json']
     env = {k:v for k,v in os.environ.items() if not k.startswith('ISOLITH_')}
+    if not smoke:
+        for option in ('SURFACE_MATERIALS','GEOLOGICAL_BASE','GEO_VEGETATION'):
+            name='ISOLITH_'+option
+            if name in os.environ:
+                env[name]=os.environ[name]
     env.update(APPDATA=str(prefs),LOCALAPPDATA=str(prefs),TMP=str(out),TEMP=str(out))
     env.update({'ISOLITH_'+k:str(v) for k,v in cfg.items()})
     print(demo,out,flush=True)

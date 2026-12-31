@@ -81,6 +81,17 @@ def prepare(runtime):
     for scene in ('Canyon','MountainCaves','Mountain'):
         camera=' --initial-camera -105.47 32.24 17 .22 3' if scene=='Mountain' else ''
         settings='set ISOLITH_QUALITY=2\nset ISOLITH_CAMERA_LIGHT=0\nset ISOLITH_PROFILE=integrated\nset ISOLITH_VG_ALLOCATOR=2\nset ISOLITH_GEO_DIRECT=1\n' if scene=='Mountain' else ''
+        if scene=='Mountain':
+            # A fixture request is distinct from the saved visibility switch.
+            # Explicit controls, benchmark launchers and author choices win.
+            settings += r"""if not defined ISOLITH_COATING (
+  set "ISOLITH_COATING=1"
+  if not defined ISOLITH_COATING_GRAPH if exist "assets\materials\MountainLOD.isograph" if exist "assets\materials\FullMountain.bin" (
+    set "ISOLITH_COATING_GRAPH=assets/materials/MountainLOD.isograph"
+    set "ISOLITH_FULL_MOUNTAIN=assets/materials/FullMountain.bin"
+  )
+)
+"""
         (runtime/f'Launch{scene}.cmd').write_text(fr"""@echo off
 setlocal
 cd /d "%~dp0"
@@ -99,12 +110,14 @@ if not exist private mkdir private
             if not enabled:
                 for option in ('CULL','PROBE_LOOKUP','CAPTURE_REUSE','NEAR_FIRST','W6_COALESCE','W6_FILTER'):
                     settings[option]=0
+            if scene=='Mountain':
+                settings['COATING']=0
             if scene=='MountainCaves':
                 settings['CAMERA_LIGHT']=1
             switches=''.join(f'set "ISOLITH_{k}={v}"\n' for k,v in settings.items())
             (runtime/f'{name}{scene}.cmd').write_text(
                 '@echo off\nsetlocal\n'+switches+f'"%~dp0Launch{scene}.cmd" %*\n')
-    (runtime/'LaunchBaker.cmd').write_text('@echo off\nsetlocal\nset "ISOLITH_INSPECT_ASSET=dist://FloweringGrass"\ncall "%~dp0LaunchMountain.cmd" %*\n',encoding='ascii')
+    (runtime/'LaunchBaker.cmd').write_text('@echo off\nsetlocal\nset "ISOLITH_COATING=0"\nset "ISOLITH_INSPECT_ASSET=dist://FloweringGrass"\ncall "%~dp0LaunchMountain.cmd" %*\n',encoding='ascii')
     for demo in ("MaterialGraph","HybridMountain","Excavation"):
         shell = shutil.which("pwsh") or "pwsh"
         launcher = Path(__file__).resolve().with_name("w17_launch.ps1")

@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "metres": 1.3,
+  "normalConvention": "GL",
+  "baseColor": "tiles/brown_mud_leaves_01_diff_1k.jpg",
+  "normal": "tiles/brown_mud_leaves_01_nor_gl_1k.jpg",
+  "height": "tiles/brown_mud_leaves_01_disp_1k.jpg",
+  "arm": "tiles/brown_mud_leaves_01_arm_1k.jpg"
+}

@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "metres": 1.39,
+  "normalConvention": "GL",
+  "baseColor": "tiles/rock_boulder_cracked_diff_1k.jpg",
+  "normal": "tiles/rock_boulder_cracked_nor_gl_1k.jpg",
+  "height": "tiles/rock_boulder_cracked_disp_1k.jpg",
+  "arm": "tiles/rock_boulder_cracked_arm_1k.jpg"
+}

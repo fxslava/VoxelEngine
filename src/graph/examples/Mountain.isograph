@@ -1,0 +1,267 @@
+{
+  "version": 1,
+  "id": "mountain-coatings-v1",
+  "root": "out",
+  "nodes": [
+    {
+      "id": "variation",
+      "type": "Variation.Noise",
+      "x": 100,
+      "y": 1450,
+      "values": {
+        "frequency": 0.095
+      },
+      "textures": {}
+    },
+    {
+      "id": "Soil",
+      "type": "Material.Scales",
+      "x": 430,
+      "y": 300,
+      "values": {},
+      "textures": {}
+    },
+    {
+      "id": "Soil0",
+      "type": "Material.Triplanar",
+      "x": 50,
+      "y": 0,
+      "values": {
+        "metres": 0.57,
+        "rotation": 13,
+        "intensity": 0.74,
+        "offset": [
+          0,
+          0
+        ],
+        "tint": [
+          1,
+          1,
+          1
+        ]
+      },
+      "textures": {
+        "pigment": "assets/materials/Soil.isopbr#pigment",
+        "relief": "assets/materials/Soil.isopbr#relief",
+        "arm": "assets/materials/Soil.isopbr#arm"
+      }
+    },
+    {
+      "id": "Soil1",
+      "type": "Material.Triplanar",
+      "x": 50,
+      "y": 470,
+      "values": {
+        "metres": 1.97,
+        "rotation": 72,
+        "intensity": 1,
+        "offset": [
+          0.13,
+          0.23
+        ],
+        "tint": [
+          1,
+          1,
+          1
+        ]
+      },
+      "textures": {
+        "pigment": "assets/materials/Soil.isopbr#pigment",
+        "relief": "assets/materials/Soil.isopbr#relief",
+        "arm": "assets/materials/Soil.isopbr#arm"
+      }
+    },
+    {
+      "id": "Soil2",
+      "type": "Material.Triplanar",
+      "x": 50,
+      "y": 940,
+      "values": {
+        "metres": 7.13,
+        "rotation": -31,
+        "intensity": 0.37,
+        "offset": [
+          0.26,
+          0.46
+        ],
+        "tint": [
+          1,
+          1,
+          1
+        ]
+      },
+      "textures": {
+        "pigment": "assets/materials/Soil.isopbr#pigment",
+        "relief": "assets/materials/Soil.isopbr#relief",
+        "arm": "assets/materials/Soil.isopbr#arm"
+      }
+    },
+    {
+      "id": "Rock",
+      "type": "Material.Scales",
+      "x": 430,
+      "y": 1840,
+      "values": {},
+      "textures": {}
+    },
+    {
+      "id": "Rock0",
+      "type": "Material.Triplanar",
+      "x": 50,
+      "y": 1540,
+      "values": {
+        "metres": 0.86,
+        "rotation": 13,
+        "intensity": 0.74,
+        "offset": [
+          0,
+          0
+        ],
+        "tint": [
+          0.82,
+          0.86,
+          0.91
+        ]
+      },
+      "textures": {
+        "pigment": "assets/materials/Rock.isopbr#pigment",
+        "relief": "assets/materials/Rock.isopbr#relief",
+        "arm": "assets/materials/Rock.isopbr#arm"
+      }
+    },
+    {
+      "id": "Rock1",
+      "type": "Material.Triplanar",
+      "x": 50,
+      "y": 2010,
+      "values": {
+        "metres": 2.91,
+        "rotation": 72,
+        "intensity": 1,
+        "offset": [
+          0.13,
+          0.23
+        ],
+        "tint": [
+          0.82,
+          0.86,
+          0.91
+        ]
+      },
+      "textures": {
+        "pigment": "assets/materials/Rock.isopbr#pigment",
+        "relief": "assets/materials/Rock.isopbr#relief",
+        "arm": "assets/materials/Rock.isopbr#arm"
+      }
+    },
+    {
+      "id": "Rock2",
+      "type": "Material.Triplanar",
+      "x": 50,
+      "y": 2480,
+      "values": {
+        "metres": 9.71,
+        "rotation": -31,
+        "intensity": 0.37,
+        "offset": [
+          0.26,
+          0.46
+        ],
+        "tint": [
+          0.82,
+          0.86,
+          0.91
+        ]
+      },
+      "textures": {
+        "pigment": "assets/materials/Rock.isopbr#pigment",
+        "relief": "assets/materials/Rock.isopbr#relief",
+        "arm": "assets/materials/Rock.isopbr#arm"
+      }
+    },
+    {
+      "id": "blend",
+      "type": "Material.Height",
+      "x": 780,
+      "y": 695,
+      "values": {},
+      "textures": {}
+    },
+    {
+      "id": "out",
+      "type": "Material.Output",
+      "x": 1110,
+      "y": 715,
+      "values": {},
+      "textures": {}
+    }
+  ],
+  "edges": [
+    {
+      "from": "Soil0",
+      "to": "Soil",
+      "input": "micro",
+      "output": "result"
+    },
+    {
+      "from": "Soil1",
+      "to": "Soil",
+      "input": "middle",
+      "output": "result"
+    },
+    {
+      "from": "Soil2",
+      "to": "Soil",
+      "input": "macro",
+      "output": "result"
+    },
+    {
+      "from": "variation",
+      "to": "Soil",
+      "input": "variation",
+      "output": "result"
+    },
+    {
+      "from": "Soil",
+      "to": "blend",
+      "input": "a",
+      "output": "result"
+    },
+    {
+      "from": "Rock0",
+      "to": "Rock",
+      "input": "micro",
+      "output": "result"
+    },
+    {
+      "from": "Rock1",
+      "to": "Rock",
+      "input": "middle",
+      "output": "result"
+    },
+    {
+      "from": "Rock2",
+      "to": "Rock",
+      "input": "macro",
+      "output": "result"
+    },
+    {
+      "from": "variation",
+      "to": "Rock",
+      "input": "variation",
+      "output": "result"
+    },
+    {
+      "from": "Rock",
+      "to": "blend",
+      "input": "b",
+      "output": "result"
+    },
+    {
+      "from": "blend",
+      "to": "out",
+      "input": "m",
+      "output": "result"
+    }
+  ]
+}

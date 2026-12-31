@@ -20,6 +20,38 @@ class SurfaceUpload {
     static U bits(float f) { U u; std::memcpy(&u,&f,4); return u; }
 public:
     std::vector<U> words;
+    // Only re-snapshot when a quantized window changes. Re-bake entering
+    // strips so a cached coarse page cannot hide the newly resident detail.
+    template<class Invalidate>
+    bool stream(float eyeX,float eyeZ,Invalidate dirty) {
+        if(words.empty()) return false;
+        bool changed=false;
+        for(auto& [id,m]:masks) {
+            if(!m.tiles || !m.base || !m.base->grid) continue;
+            auto* h=words.data()+m.tiles;
+            const int width=int(h[10]),last=int(h[3])-width;
+            const float pitch=m.desc.pitch()*4;
+            auto origin=[&](float eye,float start) {
+                float q=std::clamp((eye-start)/pitch,0.f,float(last+width));
+                return std::clamp(int(q+64-width/2)/128*128,0,last);
+            };
+            const int x=origin(eyeX,m.desc.origin[0]),z=origin(eyeZ,m.desc.origin[2]);
+            const int oldX=int(h[8]),oldZ=int(h[9]);
+            if(x==oldX && z==oldZ) continue;
+            auto strip=[&](int a,int b,int c,int d) {
+                if(a>=c || b>=d) return;
+                dirty(Point{m.desc.origin[0]+a*pitch-pitch,m.lo[1],m.desc.origin[2]+b*pitch-pitch},
+                      Point{m.desc.origin[0]+c*pitch+pitch,m.hi[1],m.desc.origin[2]+d*pitch+pitch});
+            };
+            strip(x,z,std::min(x+width,oldX),z+width);
+            strip(std::max(x,oldX+width),z,x+width,z+width);
+            strip(x,z,x+width,std::min(z+width,oldZ));
+            strip(x,std::max(z,oldZ+width),x+width,z+width);
+            m.stream(words,x,z);
+            changed=true;
+        }
+        return changed;
+    }
     template<class Invalidate>
     bool sync(uint64_t revision,const std::vector<core::fields::Change>& changes,Invalidate dirty) {
         namespace pm=isolith::materials;
@@ -117,7 +149,17 @@ public:
         if(rebuild) {
             words.clear();
             words.resize(8+4*rows.size());
-            for(auto& [id,m]:masks) m.appendTiles(words);
+            std::map<const core::fields::BandGrid*,U> grids;
+            for(auto& [id,m]:masks) {
+                const auto* grid=m.base?m.base->grid.get():nullptr;
+                if(grid && grids.count(grid)) {
+                    m.tiles=grids.at(grid);
+                    m.tileMask=0x80000000u | U(m.base->secondary);
+                } else {
+                    m.appendTiles(words);
+                    if(grid) grids.emplace(grid,m.tiles);
+                }
+            }
             prefix=words.size();
         } else words.resize(prefix);
         for(int i=0;i<3;i++) {

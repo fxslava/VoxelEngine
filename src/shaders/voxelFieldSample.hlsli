@@ -6,6 +6,53 @@
 float4 vfUnpack(uint packed) {
     return float4(uint4(packed,packed>>8,packed>>16,packed>>24)&255u)/255.;
 }
+// Decode a 32-cell tiled vertex grid. The directory holds relative word
+// offsets. High relief leaves retain full precision outside the near window.
+uint2 vfGridColumn(uint tiles,uint mask,int2 cell,float pitch) {
+    int extent=int(Fields.Load(tiles+12))*4;
+    if(any(cell < -1) || any(cell > extent)) return uint2(0xff7fffffu,0);
+    int2 coord=clamp(cell,0,extent-1);
+    uint4 geom=Fields.Load4(tiles+16);
+    uint4 window=Fields.Load4(tiles+32);
+    int2 delta=(coord>>2)-int2(window.xy);
+    uint stride,offset;
+    float2 t=((coord&3)+.5)*.25;
+    float edge=pitch*4;
+    [branch] if(all(delta>=0) && all(delta<int(window.z))) {
+        stride=window.z+1;
+        offset=window.w+delta.x+delta.y*stride;
+    } else {
+        uint2 block=uint2(coord)>>4;
+        uint leaf=Fields.Load(tiles+4*(geom.w+block.x+block.y*(geom.z-1)));
+        [branch] if(leaf) {
+            uint2 local=(uint2(coord)>>2)&3;
+            stride=5;
+            offset=leaf+local.x+local.y*5;
+        } else {
+            stride=geom.z;
+            offset=12+block.x+stride*block.y;
+            edge*=4;
+            t=((coord&15)+.5)/16.;
+        }
+    }
+    uint4 taps=uint4(Fields.Load2(tiles+4*offset),Fields.Load2(tiles+4*(offset+stride)));
+    float4 h=float4(taps&65535u)*asfloat(geom.y);
+    float dx=lerp(h.y-h.x,h.w-h.z,t.y);
+    float dz=lerp(h.z-h.x,h.w-h.y,t.x);
+    float y=asfloat(geom.x)+lerp(h.x,h.z,t.y)+dx*t.x;
+    uint3 n=uint3(255.*saturate(.5+.5*normalize(float3(-dx,edge,-dz)))+.5);
+    uint w=taps.x>>16;
+    return uint2(asuint(y),((mask&1)?w:255u-w)|(n.x<<8)|(n.y<<16)|(n.z<<24));
+}
+uint vfFindTile(int3 key,uint mask,uint tiles) {
+    [branch] if(mask&0x80000000u) return 0;
+    return geoFind(key,mask,tiles+16);
+}
+uint2 vfReadColumn(uint tail,uint tiles,uint mask,int2 cell,float pitch,uint tile) {
+    [branch] if(mask&0x80000000u) return vfGridColumn(tiles,mask,cell,pitch);
+    if(!tile) return uint2(0xff7fffffu,0);
+    return Fields.Load2(tail+4*tile+8*((cell.x&15)+16*(cell.y&15)));
+}
 float4 sampleVoxelField(uint tail,uint offset,float3 world,uint channel,bool storedNormal,
                         bool premultiply,out float3 normal) {
     uint header=tail+4*offset;
@@ -29,7 +76,7 @@ float4 sampleVoxelField(uint tail,uint offset,float3 world,uint channel,bool sto
     float3 band=0;
     [branch] if(info.z) {
         band=asfloat(Fields.Load3(tiles));
-        firstTile=geoFind(firstKey,info.w,tiles+16);
+        firstTile=vfFindTile(firstKey,info.w,tiles);
     }
     // Both Y taps use a single height and value. Override ownership can
     // differ across Y or XZ page seams, so resolve before interpolation.
@@ -47,9 +94,9 @@ float4 sampleVoxelField(uint tail,uint offset,float3 world,uint channel,bool sto
         [branch] if(info.z && (!page || !nextPage)) {
             int3 key=int3(q.x>>4,0,q.z>>4);
             uint tile=firstTile;
-            [branch] if(any(key!=firstKey)) tile=geoFind(key,info.w,tiles+16);
-            [branch] if(tile) {
-                uint2 column=Fields.Load2(tail+4*tile+8*((q.x&15)+16*(q.z&15)));
+            [branch] if(any(key!=firstKey)) tile=vfFindTile(key,info.w,tiles);
+            [branch] if(tile || (info.w&0x80000000u)) {
+                uint2 column=vfReadColumn(tail,tiles,info.w,q.xz,grid.w,tile);
                 if(column.x!=0xff7fffffu) { // HeightTile::hole
                     height=asfloat(column.x);
                     stored=vfUnpack(column.y);

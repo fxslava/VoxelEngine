@@ -59,5 +59,19 @@ def install(folder, runtime=HOME):
     return graph
 
 
+def install_full(folder, runtime=HOME):
+    dest=runtime/'assets/materials'
+    for name in ('FullFamilies.png','FullMountain.bin'):
+        if not (dest/name).exists():
+            shutil.copyfile(folder/name,dest/name)
+    graph=dest/'FullMountain.isograph'
+    if not graph.exists():
+        doc=pair_graph(read(SLOT/'calibration/palette.json'))
+        doc['id']='mountain-exterior-v1'
+        pair=next(node for node in doc['nodes'] if node['id']=='Pair')
+        pair['textures']['families']='assets/materials/FullFamilies.png'
+        write(graph,doc)
+
+
 if __name__=='__main__':
     print(install(SLOT/'calibration'))

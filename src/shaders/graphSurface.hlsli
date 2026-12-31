@@ -40,14 +40,13 @@ bool graphColumn(uint tail,uint count,float2 xz,float2 range,out float anchor) {
         float2 interval=(float2(ys)+.5)*grid.w;
         float h=0,v=0;
         int3 key=int3(q.x>>4,0,q.y>>4);
-        uint first=geoFind(key,info.w,base+16);
+        uint first=vfFindTile(key,info.w,base);
         [loop] for(int i=0;i<4;++i) {
             int2 d=int2(i&1,i>>1),t=q+d;
             int3 k=int3(t.x>>4,0,t.y>>4);
             uint tile=first;
-            [branch] if(any(k!=key)) tile=geoFind(k,info.w,base+16);
-            if(!tile) return false;
-            uint2 sampleData=Fields.Load2(tail+4*tile+8*((t.x&15)+16*(t.y&15)));
+            [branch] if(any(k!=key)) tile=vfFindTile(k,info.w,base);
+            uint2 sampleData=vfReadColumn(tail,base,info.w,t,grid.w,tile);
             if(sampleData.x==0xff7fffffu || ((sampleData.y>>16)&255u)<192u) return false;
             float height=asfloat(sampleData.x);
             float2 dy=(grid.y-height)+interval;
@@ -84,9 +83,8 @@ bool graphOpaqueColumn(uint tail,uint count,float4 grid,int2 cell,int2 ys) {
         uint4 info=Fields.Load4(header+16);
         if(!info.z || !info.y || any(asfloat(Fields.Load4(header))!=grid)) return false;
         uint base=tail+4*info.z;
-        uint tile=geoFind(int3(cell.x>>4,0,cell.y>>4),info.w,base+16);
-        if(!tile) return false;
-        uint2 data=Fields.Load2(tail+4*tile+8*((cell.x&15)+16*(cell.y&15)));
+        uint tile=vfFindTile(int3(cell.x>>4,0,cell.y>>4),info.w,base);
+        uint2 data=vfReadColumn(tail,base,info.w,cell,grid.w,tile);
         if(data.x==0xff7fffffu) return false;
         float3 band=asfloat(Fields.Load3(base));
         float2 dy=(grid.y-asfloat(data.x))+(float2(ys)+.5)*grid.w;

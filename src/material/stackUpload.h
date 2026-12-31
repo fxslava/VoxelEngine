@@ -82,10 +82,50 @@ public: // Shared sparse field encoding for geology and the vegetation page comp
         U tiles=0,tileMask=0;
         bool bounds=false;
 
+        // Shared compact XZ payload. Stream 32-cell blocks into a bounded
+        // window. A global 4:1 mip and sparse relief corrections cover misses.
+        void stream(std::vector<U>& dst,int x,int z) const {
+            const auto& g=*base->grid;
+            const U size=std::min(g.cells,512u);
+            auto* h=dst.data()+tiles;
+            h[8]=x; h[9]=z;
+            U* out=h+h[11];
+            for(U j=0;j<=size;++j) for(U i=0;i<=size;++i)
+                *out++=g.at(x+i,z+j);
+        }
+        void appendGrid(std::vector<U>& dst) {
+            const auto& g=*base->grid;
+            tileMask=0x80000000u | U(base->secondary);
+            const U n=g.cells,side=n/4+1,window=std::min(n,512u);
+            dst.insert(dst.end(),{bits(base->below),bits(base->above),bits(base->feather),n,
+                bits(g.y0),bits(g.range/65535.f),side,0,0,0,window,0});
+            for(U j=0;j<=n;j+=4) for(U i=0;i<=n;i+=4) dst.push_back(g.at(i,j));
+            // A missing high-relief tile must not leave an uncoated ridge.
+            // Pin only 4x4 leaves exceeding 0.50 m interpolation error.
+            U table=U(dst.size());
+            dst[tiles+7]=table-tiles;
+            dst.resize(table+(side-1)*(side-1));
+            for(U z=0;z<n;z+=4) for(U x=0;x<n;x+=4) {
+                const float a=float(g.at(x,z)&65535),b=float(g.at(x+4,z)&65535);
+                const float c=float(g.at(x,z+4)&65535),d=float(g.at(x+4,z+4)&65535);
+                float error=0;
+                for(U j=0;j<=4;j++) for(U i=0;i<=4;i++) {
+                    const float p=(a*(4-i)+b*i)*(4-j)+(c*(4-i)+d*i)*j;
+                    error=std::max(error,std::abs(p/16-float(g.at(x+i,z+j)&65535)));
+                }
+                if(error*g.range<=.50f*65535.f) continue;
+                dst[table+z/4*(side-1)+x/4]=U(dst.size())-tiles;
+                for(U j=0;j<=4;j++) for(U i=0;i<=4;i++) dst.push_back(g.at(x+i,z+j));
+            }
+            dst[tiles+11]=U(dst.size())-tiles;
+            dst.resize(dst.size()+(window+1)*(window+1));
+            stream(dst,0,0);
+        }
         void appendTiles(std::vector<U>& dst) {
             tiles=tileMask=0;
             if(!base || !bounds) return;
             tiles=U(dst.size());
+            if(base->grid) { appendGrid(dst); return; }
             U capacity=2;
             while(capacity<2*base->tiles.size()) capacity*=2;
             tileMask=capacity-1;
@@ -176,6 +216,13 @@ public:
         float lo=1e30f,hi=-1e30f;
         Point lower{1e30f,0,1e30f},upper{-1e30f,0,-1e30f};
         const float pitch=d.pitch();
+        if(h.grid) {
+            const auto& g=*h.grid;
+            const float span=g.cells*4*pitch;
+            include(Point{d.origin[0]-2*pitch,g.y0-h.below-pitch,d.origin[2]-2*pitch},
+                    Point{d.origin[0]+span+2*pitch,g.y0+g.range+h.above+pitch,d.origin[2]+span+2*pitch});
+            return;
+        }
         for(const auto& [key,tile]:h.tiles) {
             for(float y:tile.heights) if(y!=core::fields::HeightTile::hole) {
                 lo=std::min(lo,y);

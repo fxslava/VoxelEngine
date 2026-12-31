@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <map>
+#include <fstream>
 
 namespace isolith::materials {
 // The mask is a snapshot in world metres. Its normal is kept independently
@@ -101,9 +102,49 @@ inline Id expandMountainBand(core::fields::Library& db,core::fields::Desc desc,
 
 // Freeze the Mountain exterior once. C and D retain only XZ samples until a
 // user edits a 3D brick. A keeps the original coarse volume for comparison.
+inline bool loadExterior(Stack& stack,core::fields::Library& db,const char* file) {
+    namespace vf=core::fields;
+    auto grid=std::make_shared<vf::BandGrid>();
+    grid->cells=4096;
+    grid->y0=-50;
+    grid->range=300;
+    std::ifstream in(std::filesystem::path(file),std::ios::binary);
+    if(!in) return false;
+    grid->blocks.resize(grid->stride()*grid->stride());
+    std::vector<uint32_t> row(grid->cells+1);
+    for(unsigned z=0;z<=grid->cells;z++) {
+        if(!in.read(reinterpret_cast<char*>(row.data()),row.size()*4)) return false;
+        for(unsigned x=0;x<=grid->cells;x++) grid->at(x,z)=row[x];
+    }
+    if(in.peek()!=std::char_traits<char>::eof()) return false;
+    auto layer=[&](bool secondary) {
+        SurfaceBand band({-1000,-50,-1000},2000.f/16384,secondary?"Surface / secondary":"Surface / primary");
+        band.uniqueName(db);
+        vf::HeightField base;
+        base.grid=grid;
+        base.secondary=secondary;
+        base.below=base.above=1.3f;
+        base.feather=band.desc.pitch();
+        return db.createHeightfield(band.desc,std::move(base));
+    };
+    const auto primary=layer(false);
+    if(!primary) return false;
+    const auto secondary=layer(true);
+    if(!secondary) { db.remove(primary); return false; }
+    for(unsigned i=0;i<2;i++) {
+        Assignment r{newId(),i?"Mountain secondary":"Mountain primary",0,i?secondary:primary};
+        r.surfaceInput=i;
+        r.surfaceNormals=true;
+        stack.surfaces.push_back(r);
+    }
+    return true;
+}
+
 inline bool seedMountainSurface(Stack& stack,core::fields::Library& fields,const core::masks::Store& source) {
     const auto h=source.header();
     if(!stack.surfaces.empty() || !h.surface || !h.count || !(h.pitch>0)) return false;
+    if(const char* file=std::getenv("ISOLITH_FULL_MOUNTAIN"))
+        return loadExterior(stack,fields,file);
     const char* mode=std::getenv("ISOLITH_FIELD_CASE");
     // With spatial selection the family map provides the initial preference.
     // Both editable biases begin neutral, retaining the finite exterior band.

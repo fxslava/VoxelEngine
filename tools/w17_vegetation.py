@@ -38,6 +38,10 @@ def install(runtime):
         from w17_spatial import install as spatial
         spatial(SLOT/'calibration',runtime)
         choices.append('CalibratedMountain')
+        if (SLOT/'full/FullMountain.bin').is_file() and (SLOT/'full/FullFamilies.png').is_file():
+            from w17_spatial import install_full
+            install_full(SLOT/'full',runtime)
+            choices.append('FullMountain')
     for demo in choices:
         prepare(demo, SLOT/'vegetation'/demo)
         path = SLOT/f'Launch{demo}.cmd'
@@ -77,15 +81,15 @@ def document(demo, assets):
         for key in ('proceduralMaterials','volumetricFields','virtualMaterial'):
             caves[key] = doc[key]
         doc = caves
-    if demo not in ('HybridVegetation','CalibratedMountain'):
+    if demo not in ('HybridVegetation','CalibratedMountain','FullMountain'):
         doc['lighting'] = read(Path(__file__).with_name('w17_meadow_lighting.json'))
     if demo == 'Grass':
         rows[:] = [r for r in rows if r['uri']=='builtin://Grass']
         rows[0]['inheritance'] = 1.
         doc['virtualMaterial']['vegetation'] = False  # Original blades-only launch
-    elif demo in ('MixedVegetation','HybridVegetation','CalibratedMountain'):
+    elif demo in ('MixedVegetation','HybridVegetation','CalibratedMountain','FullMountain'):
         mixed(rows)
-        if demo in ('HybridVegetation','CalibratedMountain'):
+        if demo in ('HybridVegetation','CalibratedMountain','FullMountain'):
             # Dense grass under the mixed population, with outdoor rocks.
             for row in rows:
                 if row['name']=='Grass':
@@ -166,7 +170,7 @@ def verify(demo,out):
     result = {k:peak(k) for k in ('draw0','mesh0','billboards','meshLayers','s24','coatedRoots')}
     if not result['draw0'] or (demo!='Grass' and not result['mesh0']):
         raise RuntimeError(f'Missing vegetation draws {result}')
-    if demo in ('HybridVegetation','CalibratedMountain'):
+    if demo in ('HybridVegetation','CalibratedMountain','FullMountain'):
         for pattern in (r'\[VegetationMaterial\].*11 layers.*mode=2',r'\[Surface\].*mask words',
                         r'\[Graph\] ready',r'\[ModelCapture\] combined'):
             if not re.search(pattern,log):
@@ -199,7 +203,7 @@ def verify(demo,out):
 
 
 def launch(demo,smoke):
-    hybrid = demo in ('HybridVegetation','CalibratedMountain')
+    hybrid = demo in ('HybridVegetation','CalibratedMountain','FullMountain')
     out = SLOT/('reports' if smoke else 'vegetation')/(f'vegetation-{time.time_ns()}' if smoke else demo)
     scene,table,tile = prepare(demo,out)
     prefs = out/'prefs'
@@ -212,6 +216,11 @@ def launch(demo,smoke):
     if hybrid:
         camera = [-105.47,32.9,15,.34,5]
         cfg.update(COATING=1,GRASS_REFINEMENT=1)
+        if demo=='FullMountain':
+            camera=[0,2130,-320,1.45,6]
+            cfg.update(SPATIAL_PAIRS=1,SURFACE_EXECUTION=1,REVIEW_FOV=60,
+                       COATING_GRAPH='assets/materials/FullMountain.isograph',
+                       FULL_MOUNTAIN=HOME/'assets/materials/FullMountain.bin')
         if demo=='CalibratedMountain':
             camera=[-99.4,35.9,14,.56,6]
             cfg.update(SPATIAL_PAIRS=1,SURFACE_EXECUTION=7,
@@ -251,7 +260,7 @@ def launch(demo,smoke):
 
 if __name__=='__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('demo',choices=DEMOS+('CalibratedMountain',))
+    parser.add_argument('demo',choices=DEMOS+('CalibratedMountain','FullMountain'))
     parser.add_argument('--smoke',action='store_true')
     args = parser.parse_args()
     if read(SLOT.with_suffix('.lease.json'))['state'].lower()!='benchmarking':

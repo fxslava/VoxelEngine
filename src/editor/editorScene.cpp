@@ -1176,7 +1176,7 @@ namespace editor {
                     const auto stats=fields.stats(row.field);
                     const auto sheet=fields.heightfield(row.field);
                     LOG_INFO("[FieldCase] id={} pitch={} tiles={} overrides={} ram={} backing={}",
-                        row.field,fields.get(row.field).pitch(),sheet?sheet->tiles.size():0,
+                        row.field,fields.get(row.field).pitch(),sheet?sheet->tileCount():0,
                         fields.overrides(row.field).size(),stats.ramBytes,stats.diskBytes);
                 }
 #endif

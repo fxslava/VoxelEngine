@@ -712,7 +712,7 @@ class MaterialPass {
 #endif
     }
 #ifdef VOXEL_DX12_ONLY
-    void prepareGeology(const GrassSettings& grass) {
+    void prepareGeology(const GrassSettings& grass,const DirectX::XMFLOAT4& eye) {
         auto& settings=wave6::settings;
         if(!bake || activeGenerator!=settings.generator) {
             const char* choice=std::getenv("ISOLITH_GEO_GENERATOR");
@@ -755,6 +755,11 @@ class MaterialPass {
         const auto& stack=isolith::materials::current();
         if(!stack.surfaces.empty() && sg::assigned()!=stack.surfaceGraph) sg::assign(stack.surfaceGraph);
         fieldSource.sync(settings,stack.surfaces.empty()?0:sg::revision());
+        if(fieldSource.surface.stream(eye.x,eye.z,[&](auto lo,auto hi){fieldSource.invalidateSurface(settings,lo,hi);})) {
+            ++fieldSource.generation;
+            if(std::getenv("ISOLITH_GEO_AUDIT")) LOG_INFO("[MaskStream] frame {} snapshot {} bytes",
+                frame,fieldSource.surface.words.size()*4);
+        }
         ID3D12PipelineState* ready=nullptr;
         // Disabled or erased layers drain through BrushFirst. Retain the
         // previous SRV until each replaced owner has a geological payload.
@@ -1175,7 +1180,7 @@ public:
         auto inv=DirectX::XMMatrixInverse(nullptr,ctx.viewMatrix);
         DirectX::XMStoreFloat4(&light.cameraPos,inv.r[3]);bind(light,slot);
 #ifdef VOXEL_DX12_ONLY
-        if(s.geology) prepareGeology(ctx.grass);
+        if(s.geology) prepareGeology(ctx.grass,light.cameraPos);
 #endif
         const U feedbackFrame=f.row.frame;
         const bool current=gpuDriven?(finish(f),false):readDemand(f,light);

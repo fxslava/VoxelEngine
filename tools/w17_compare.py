@@ -23,6 +23,8 @@ exe = home / 'EditorDx12.exe'
 SCOPES.update({'Deferred composition':'composition', 'Lighting_Pass':'lighting',
                'Material_Residency':'material', 'Material GPU planning':'planning'})
 labels = {
+    'X':'Field A, original volume',
+    'Y':'Field B, fine explicit volume',
     'A':'Geology',
     'B':'Single planar soil',
     'C':'Single triplanar soil',
@@ -136,13 +138,20 @@ def reduce(out, case, frames, log, visual):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--cases', default='ABCDEFG')
+    cli.add_argument('--fields', action='store_true',
+                     help='Compare field storage and capture the three graph pairs on one fixture.')
     cli.add_argument('--frames', type=int, default=1050)
     cli.add_argument('--visual', action='store_true')
     cli.add_argument('--roundtrip', action='store_true')
     cli.add_argument('--width', type=int, default=768)
     cli.add_argument('--profile', choices=['integrated','auto','authored'], default='integrated')
     args = cli.parse_args()
-    if (args.frames<36 or args.width<320 or not args.cases or set(args.cases)-set('ABCDELFG')
+    if args.fields:
+        if args.frames<1050:
+            cli.error('Allow at least 1050 frames for the field trace')
+        args.visual=args.roundtrip=True
+        args.cases='XYFCDLG'
+    if (args.frames<36 or args.width<320 or not args.cases or set(args.cases)-set('ABCDELFGXY')
             or len(set(args.cases))!=len(args.cases)):
         cli.error('Use distinct letters A-G or L, at least 36 frames and 320 pixels.')
     lease = json.loads(slot.with_suffix('.lease.json').read_text(encoding='utf-8-sig'))
@@ -179,6 +188,18 @@ def main():
             write(path,variant(template,case,token))
             cfg.update(COATING=1,COATING_GRAPH=path.relative_to(home).as_posix())
         actions,frames = route(case,args.frames,args.visual)
+        if args.fields:
+            cfg['FIELD_CASE']={'X':'A','Y':'B','G':'D','R':'D'}.get(case,'C')
+            if case=='G':
+                # After the clean-cut capture, deliberately paint below the
+                # original sheet on the floor of the excavated sphere.
+                dab=next(a for a in actions if a['op']=='fieldDab')
+                dab.update(center=[-105.47,27.,21.],radius=.85)
+            if case in 'XYFCDL':
+                # Finish the camera track well before export, with an exact
+                # return to the starting eye for all three image pairs.
+                track,_=route(case,args.frames-120,False)
+                actions=track+[dict(op='teleport',eye=pose[:3],pitch=pose[3],atFrame=args.frames-116)]+actions
         saved = report/'G'/'Excavated.scene'
         cmd = [exe,'--no-splash','--scene',saved if case=='R' else scene,
                '--headless-size',args.width,args.width*9//16,'--headless-camera',*pose[:3],
@@ -214,6 +235,39 @@ def main():
             if len(stack['surfaces'])!=2 or stack['surfaceGraph']!=cfg['COATING_GRAPH']:
                 raise ValueError('Incomplete surface snapshot')
         result = reduce(out,case,args.frames,message,args.visual)
+        if args.fields:
+            result['field_case']=cfg['FIELD_CASE']
+            result['fields']=[dict(id=int(i),pitch_m=float(p),tiles=int(t),overrides=int(o),
+                                   ram=int(r),backing=int(b))
+                              for i,p,t,o,r,b in re.findall(
+                r'\[FieldCase\] id=(\d+) pitch=(\S+) tiles=(\d+) overrides=(\d+) ram=(\d+) backing=(\d+)',message)]
+            if len(result['fields'])!=2:
+                raise ValueError('Expected two loaded masks')
+            if case in 'XYF':
+                with (out/'materials.csv').open(newline='') as trace:
+                    rows=[r for r in csv.DictReader(trace) if args.frames-120 > int(r['frame']) >= args.frames*2//3]
+                if not all(int(r['graph_active']) and not int(r['refreshed']) for r in rows):
+                    raise ValueError('Unexpected shader activation or refresh in field trace')
+                work=[r for r in rows if int(r['generated'])]
+                count=sum(int(r['generated']) for r in work)
+                cost=sum(float(r['camera_bake_us'])+float(r['edit_bake_us']) for r in work)
+                result['camera']=dict(pages=count,us_per_page=cost/count,frames=len(rows),
+                                      mask_bytes=max(int(r['surface_mask_bytes']) for r in rows))
+            if case=='G':
+                dab=re.search(r'\[FieldDab\] id=(\d+) us=(\S+) overrides=(\d+) ram=(\d+) backing=(\d+)',message)
+                if not dab or int(dab[3])<=0:
+                    raise ValueError('No localized volume painting in hybrid run')
+                result['paint']=dict(id=int(dab[1]),us=float(dab[2]),overrides=int(dab[3]),
+                                     ram=int(dab[4]),backing=int(dab[5]))
+                with (out/'materials.csv').open(newline='') as trace:
+                    edits=[r for r in csv.DictReader(trace) if args.frames+102<=int(r['frame'])<=args.frames+153]
+                result['paint']['mask_bytes']=max(int(r['surface_mask_bytes']) for r in edits)
+                result['paint']['max_visible_latency_frames']=max(int(r['visible_latency_frames']) for r in edits)
+            if case=='R':
+                dab=summary['cases']['G']['paint']
+                if not any(f['id']==dab['id'] and f['overrides']==dab['overrides'] and f['tiles']
+                           for f in result['fields']):
+                    raise ValueError('Reopened field does not retain the original sheet and edited pages')
         result['label'] = labels[case]
         write(out/'measures.json',result)
         summary['cases'][case] = result

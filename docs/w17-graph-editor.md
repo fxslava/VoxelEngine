@@ -37,7 +37,7 @@ A material graph returns one `SurfaceMaterial`. The first node with a compatible
 
 Local saves go under `assets/materials` in the private content root. Graphs and instances loaded from other directories require **Save As** before local editing. A graph stores topology, editor positions, defaults and logical texture paths. A material instance stores a base graph reference and per-node overrides. Start from a saved graph and use **Instance** to create a variant. Change its scalar, vector, color or texture properties, then save. The instance locks topology and static specializations. Use **Save As** to turn the resolved variant into an independent graph.
 
-Drop a PBR set onto the triplanar inspector to bind all three planes and the physical tile width. Individual texture inputs accept a texture dragged from Asset Manager or a logical path. The PBR set uses separate packed planes, for example `assets/materials/Soil.isopbr#pigment`, `#relief` and `#arm` on the same set path. Include the set and each referenced source texture when moving a graph. A compatible texture replacement leaves the program key unchanged.
+Drop a PBR set onto the triplanar inspector to bind all three planes. The scan width initializes an unauthored tile size. Existing tiling is preserved. Individual texture inputs accept a texture dragged from Asset Manager or a logical path. The PBR set uses separate packed planes, for example `assets/materials/Soil.isopbr#pigment`, `#relief` and `#arm` on the same set path. Include the set and each referenced source texture when moving a graph. A compatible texture replacement leaves the program key unchanged.
 
 ## Live acceptance run
 

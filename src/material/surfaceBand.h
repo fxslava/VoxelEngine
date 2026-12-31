@@ -2,7 +2,9 @@
 #include "core/fields.h"
 #include "core/voxelMasks.h"
 #include "material/proceduralAssets.h"
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <map>
 
 namespace isolith::materials {
@@ -31,13 +33,16 @@ struct SurfaceBand {
         v[0]=std::min(1.f,weight);
         for(int i=0;i<3;++i) v[i+1]=std::clamp(.5f+.5f*n[i],0.f,1.f);
     }
-    // Publish only complete snapshots. Never overwrite a user mask.
-    Id publish(core::fields::Library& db) {
-        if(pages.empty()) return 0;
+    void uniqueName(core::fields::Library& db) {
         const auto stem=desc.name;
         const auto all=db.list();
         for(int i=2;std::any_of(all.begin(),all.end(),[&](auto& d){return d.name==desc.name;});++i)
             desc.name=stem+" "+std::to_string(i);
+    }
+    // Publish only complete snapshots. Never overwrite a user mask.
+    Id publish(core::fields::Library& db) {
+        if(pages.empty()) return 0;
+        uniqueName(db);
         std::vector<core::fields::Write> writes;
         writes.reserve(pages.size());
         for(auto& [k,p]:pages) writes.push_back({k,p});
@@ -48,12 +53,63 @@ struct SurfaceBand {
     }
 };
 
-// The stock Mountain fixture already contains an immutable exterior height
-// source. Resample once at L0 and paint two independent volumetric masks.
-// This deliberately never projects a height map during page generation.
+// Comparison B materializes exactly the same finite band as C and D. Build
+// complete XZ tiles in bounded batches. Every explicit 4^3 brick belongs to
+// one tile, so no later batch can overwrite a partially populated brick.
+inline Id expandMountainBand(core::fields::Library& db,core::fields::Desc desc,
+                             const core::fields::HeightField& source) {
+    namespace vf=core::fields;
+    constexpr unsigned limit=131072;
+    desc.diskPages=limit;
+    const auto id=db.create(desc);
+    if(!id) return 0;
+    std::vector<vf::Write> writes;
+    unsigned count=0;
+    auto flush=[&] {
+        if(writes.empty()) return true;
+        if(!db.apply(id,writes)) return false;
+        writes.clear();
+        return true;
+    };
+    for(const auto& [key,tile]:source.tiles) {
+        std::map<vf::Key,vf::Page> pages;
+        for(int i=0;i<256;++i) {
+            const float h=tile.heights[i];
+            if(h==vf::HeightTile::hole) continue;
+            const double center=(double(h)-desc.origin[1])/desc.pitch()-.5;
+            if(!std::isfinite(center) || std::abs(center)>1.e8) { db.remove(id); return 0; }
+            const int lo=int(std::floor(center-source.below/desc.pitch()));
+            const int hi=int(std::ceil(center+source.above/desc.pitch()));
+            const int x=16*key.x+(i&15), z=16*key.z+(i>>4);
+            for(int y=lo;y<=hi;++y) {
+                const auto value=source.cell(desc,x,y,z);
+                if(value==desc.fallback) continue;
+                auto [it,fresh]=pages.try_emplace(vf::Key{x>>2,y>>2,z>>2});
+                if(fresh) {
+                    if(++count>limit) { db.remove(id); return 0; }
+                    it->second.fill(desc.fallback);
+                }
+                it->second[(x&3)+4*(z&3)+16*(y&3)]=value;
+            }
+        }
+        for(const auto& [k,page]:pages) writes.push_back({k,page});
+        if(writes.size()>=2048 && !flush()) { db.remove(id); return 0; }
+    }
+    if(!count || !flush()) { db.remove(id); return 0; }
+    return id;
+}
+
+// Freeze the Mountain exterior once. C and D retain only XZ samples until a
+// user edits a 3D brick. A keeps the original coarse volume for comparison.
 inline bool seedMountainSurface(Stack& stack,core::fields::Library& fields,const core::masks::Store& source) {
     const auto h=source.header();
     if(!stack.surfaces.empty() || !h.surface || !h.count || !(h.pitch>0)) return false;
+    const char* mode=std::getenv("ISOLITH_FIELD_CASE");
+    const bool coarse=mode && std::string(mode)=="A";
+    const bool dense=mode && std::string(mode)=="B";
+    const int subdivision=coarse?4:16;
+    const float step=h.pitch/subdivision;
+    if(!(step>=.0625f)) return false; // bound explicit band depth on unexpected source grids
     constexpr float cx=-105.47f,cz=19.53f;
     constexpr int half=20,side=2*half+2;
     const int x0=int(std::floor((cx-h.origin[0])/h.pitch))-half;
@@ -73,13 +129,27 @@ inline bool seedMountainSurface(Stack& stack,core::fields::Library& fields,const
             has[ix][iz]=true;
         }
     }
-    const float step=.25f*h.pitch;
     const SurfaceBand::Point origin{h.origin[0]+(x0+.5f)*h.pitch,h.origin[1],h.origin[2]+(z0+.5f)*h.pitch};
     SurfaceBand soil(origin,step,"Surface / soil"),rock(origin,step,"Surface / rock");
-    for(int i=0;i<(side-1)*4;++i) for(int j=0;j<(side-1)*4;++j) {
-        const int x=i/4,z=j/4;
+    core::fields::HeightField ground,stone;
+    for(auto* field:{&ground,&stone}) {
+        field->below=field->above=1.3f;
+        field->feather=step;
+    }
+    auto freeze=[](auto& field,int i,int j,float y,float weight,const auto& normal) {
+        auto quantize=[](float v){ return uint8_t(255.f*std::clamp(v,0.f,1.f)+.5f); };
+        const auto coverage=quantize(weight);
+        if(!coverage) return;
+        auto& tile=field.tiles.try_emplace(core::fields::Key{i>>4,0,j>>4},4).first->second;
+        const int index=(i&15)+16*(j&15);
+        tile.heights[index]=y;
+        tile.values[4*index]=coverage;
+        for(int c=0;c<3;c++) tile.values[4*index+1+c]=quantize(.5f+.5f*normal[c]);
+    };
+    for(int i=0;i<(side-1)*subdivision;++i) for(int j=0;j<(side-1)*subdivision;++j) {
+        const int x=i/subdivision,z=j/subdivision;
         if(!has[x][z] || !has[x+1][z] || !has[x][z+1] || !has[x+1][z+1]) continue;
-        float u=((i&3)+.5f)*.25f,v=((j&3)+.5f)*.25f;
+        float u=(i%subdivision+.5f)/subdivision,v=(j%subdivision+.5f)/subdivision;
         float a=heights[x][z],b=heights[x+1][z],c=heights[x][z+1],d=heights[x+1][z+1];
         const float y=(a+(b-a)*u)*(1-v)+(c+(d-c)*u)*v;
         const float dx=((b-a)*(1-v)+(d-c)*v)/h.pitch,dz=((c-a)*(1-u)+(d-b)*u)/h.pitch;
@@ -89,6 +159,11 @@ inline bool seedMountainSurface(Stack& stack,core::fields::Library& fields,const
         const float edge=std::clamp((36.f-std::sqrt(wx*wx+wz*wz))*.25f,0.f,1.f);
         float split=.45f+2.5f*(.92f-ny)+.48f*std::sin(.6f*wx+.4f*wz)+.31f*std::sin(1.37f*wz-.16f*wx);
         split=std::clamp(split,0.f,1.f);
+        if(!coarse) {
+            freeze(ground,i,j,y,edge*(1-split),normal);
+            freeze(stone,i,j,y,edge*split,normal);
+            continue;
+        }
         const int center=int(std::floor((y-origin[1])/step));
         for(int k=center-3;k<=center+3;++k) {
             float w=edge*std::clamp((1.3f-std::abs(origin[1]+(k+.5f)*step-y))/step,0.f,1.f);
@@ -96,9 +171,16 @@ inline bool seedMountainSurface(Stack& stack,core::fields::Library& fields,const
             rock.set(i,k,j,w*split,normal);
         }
     }
-    const auto first=soil.publish(fields);
+    auto publish=[&](SurfaceBand& band,core::fields::HeightField& sourceBand) -> Id {
+        if(coarse) return band.publish(fields);
+        if(sourceBand.tiles.empty()) return 0;
+        band.uniqueName(fields);
+        if(dense) return expandMountainBand(fields,band.desc,sourceBand);
+        return fields.createHeightfield(band.desc,std::move(sourceBand));
+    };
+    const auto first=publish(soil,ground);
     if(!first) return false;
-    const auto second=rock.publish(fields);
+    const auto second=publish(rock,stone);
     if(!second) { fields.remove(first); return false; }
     for(unsigned i=0;i<2;++i) {
         Assignment row{newId(),i?"Triplanar rock":"Triplanar soil",0,i?second:first};

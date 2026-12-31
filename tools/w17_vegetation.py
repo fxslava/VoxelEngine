@@ -206,6 +206,10 @@ def launch(demo,smoke):
     hybrid = demo in ('HybridVegetation','CalibratedMountain','FullMountain')
     out = SLOT/('reports' if smoke else 'vegetation')/(f'vegetation-{time.time_ns()}' if smoke else demo)
     scene,table,tile = prepare(demo,out)
+    saved = out/'FullMountain.scene'
+    native = demo=='FullMountain' and not smoke and saved.is_file()
+    if native:
+        scene=saved
     prefs = out/'prefs'
     prefs.mkdir(exist_ok=True)
     cfg = dict(ASSET_MAP=table,PROFILE='integrated',CAMERA_LIGHT=int(not hybrid),PRESET=9,QUALITY=2,
@@ -217,10 +221,14 @@ def launch(demo,smoke):
         camera = [-105.47,32.9,15,.34,5]
         cfg.update(COATING=1,GRASS_REFINEMENT=1)
         if demo=='FullMountain':
-            camera=[0,2130,-320,1.45,6]
-            cfg.update(SPATIAL_PAIRS=1,SURFACE_EXECUTION=1,REVIEW_FOV=60,
-                       COATING_GRAPH='assets/materials/FullMountain.isograph',
-                       FULL_MOUNTAIN=HOME/'assets/materials/FullMountain.bin')
+            if not smoke:
+                camera=[0,2130,-320,1.45,6]
+            cfg.update(SURFACE_EXECUTION=1,REVIEW_FOV=60)
+            if native:
+                del cfg['COATING']
+            else:
+                cfg.update(COATING_GRAPH='assets/materials/FullMountain.isograph',
+                           FULL_MOUNTAIN=HOME/'assets/materials/FullMountain.bin')
         if demo=='CalibratedMountain':
             camera=[-99.4,35.9,14,.56,6]
             cfg.update(SPATIAL_PAIRS=1,SURFACE_EXECUTION=7,

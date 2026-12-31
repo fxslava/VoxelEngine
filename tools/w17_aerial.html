@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ISOLITH · Mountain exterior</title>
+<style>
+*{box-sizing:border-box}
+body{background:#121615;color:#ecf2ed;font:16px/1.5 system-ui;margin:0}
+main{width:min(96vw,1440px,calc((100vh - 190px)*16/9));min-width:min(96vw,720px);margin:20px auto}
+header,nav,footer{display:flex;align-items:center;gap:10px 16px;flex-wrap:wrap}
+header,footer{justify-content:space-between}
+h1{font-size:24px;line-height:1.2;letter-spacing:-.6px;margin:0}
+small,footer{color:#b1bcb7;font-size:14px}
+nav{margin:14px 0;gap:6px}
+button,a{font:inherit;color:inherit;cursor:pointer;border-radius:5px}
+button{border:1px solid #444d49;background:#1f2522;padding:6px 14px;font-size:14px}
+button[aria-pressed=true]{background:#b8e4ce;color:#19271f;border-color:#b8e4ce}
+a{color:#b8e4ce;text-underline-offset:4px}
+a:hover,button:hover{filter:brightness(1.24)}
+figure{margin:0;position:relative;aspect-ratio:16/9;background:#252925;overflow:hidden;border-radius:6px}
+img{display:block;width:100%;position:absolute;inset:0}
+#overlay{clip-path:inset(0 0 0 var(--split))}
+#cut{position:absolute;left:var(--split);top:0;bottom:0;border-left:2px solid white;pointer-events:none}
+#cut:after{content:"‹  ›";position:absolute;top:50%;transform:translate(-50%,-50%);font-size:18px;text-align:center;width:42px;line-height:40px;border:1px solid white;border-radius:30px;background:#111b}
+input{position:absolute;inset:0;width:100%;height:100%;margin:0;cursor:ew-resize;opacity:0}
+figure:focus-within{outline:3px solid #91c5ff}
+footer{margin-top:9px}
+[hidden]{display:none}
+</style>
+<main>
+<header><h1>Mountain exterior</h1><small>ISOLITH &nbsp; / &nbsp; 2 × 2 km &nbsp; / &nbsp; 60° vertical field of view</small></header>
+<nav aria-label="Aerial views">
+<button>Original colormap</button><button>Megascans</button><button>Megascans + Vista</button>
+<button>Original ↔ Megascans</button><button>Megascans ↔ Vista</button>
+</nav>
+<figure>
+<img id="base" alt="" src="original-replace.png">
+<img id="overlay" alt="" src="scans.png">
+<div id="cut"></div>
+<input type="range" min="0" max="100" value="50" aria-label="Comparison divider">
+</figure>
+<footer><span id="caption" aria-live="polite"></span><a href="flight.mp4">Play the 6-second descent ↗</a></footer>
+</main>
+<script>
+const files=['original-replace.png','scans.png','scans-vista.png']
+const titles=['Original Mountain colormap','Megascans without vegetation','Megascans with Vista Vegetation']
+const controls=[...document.querySelectorAll('button')]
+const slider=document.querySelector('input')
+const base=document.querySelector('#base'), overlay=document.querySelector('#overlay')
+function position(){slider.parentElement.style.setProperty('--split',slider.value+'%')}
+function select(view){
+  const [a,b]=[[0],[1],[2],[0,1],[1,2]][view]
+  controls.forEach((item,i)=>item.setAttribute('aria-pressed',i===view))
+  base.src=files[a]
+  base.alt=titles[a]
+  overlay.hidden=slider.hidden=document.querySelector('#cut').hidden=b===undefined
+  let caption=titles[a]
+  if(b!==undefined){
+    overlay.src=files[b]
+    overlay.alt=titles[b]
+    caption+='   /   '+titles[b]+'   ·   Drag the divider'
+    position()
+  }
+  document.querySelector('#caption').textContent=caption
+}
+controls.forEach((item,i)=>item.onclick=()=>select(i))
+slider.oninput=position
+select(3)
+</script>
+</html>

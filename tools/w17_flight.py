@@ -185,3 +185,5 @@ if __name__=='__main__':
     for case in args.cases:
         index['cases'][case] = run(case,report,args.width)
         write(report/'flight.json',index)
+    if set(args.cases)>=set('OSV'):
+        shutil.copyfile(Path(__file__).with_name('w17_aerial.html'),report/'Mountain.html')

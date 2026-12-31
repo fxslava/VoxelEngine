@@ -72,6 +72,33 @@ namespace {
         }
     };
 
+    TEST_F(MaterialPersistence, SurfaceVisibilityDefaultsOnAndInspectionDoesNotOverwriteRecipe) {
+        auto& current = wave6::settings;
+        ASSERT_TRUE(current.surfaceMaterials);
+        ASSERT_TRUE(current.geologicalBase);
+        current.geology = true;
+        current.surfaceMaterials = false;
+        current.vegetation = true;
+        current.surfaceOverride = true;
+        current.baseOverride = false;
+        ASSERT_TRUE(current.surfacesOn());
+        ASSERT_FALSE(current.baseOn());
+        ASSERT_TRUE(scene.saveToFile(copy)) << scene.diagnostic();
+        ASSERT_TRUE(scene.loadFromFile(copy)) << scene.diagnostic();
+        EXPECT_FALSE(current.surfaceMaterials);
+        EXPECT_TRUE(current.geologicalBase);
+        EXPECT_TRUE(current.vegetation);
+        EXPECT_FALSE(current.surfacesOn());
+        EXPECT_TRUE(current.baseOn());
+        current.surfaceMaterials = true;
+        current.geologicalBase = false;
+        ASSERT_TRUE(editor::material::save(copy));
+        ASSERT_TRUE(scene.loadFromFile(copy)) << scene.diagnostic();
+        EXPECT_TRUE(current.surfacesOn());
+        EXPECT_FALSE(current.baseOn());
+        EXPECT_TRUE(current.vegetation);
+    }
+
     TEST_F(MaterialPersistence, ViewportLightingSurvivesSceneChangesWithoutRewritingRecipes) {
         auto& current = wave6::settings;
         struct RestoreOverride {

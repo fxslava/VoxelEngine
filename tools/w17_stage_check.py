@@ -3,6 +3,9 @@ import csv
 import os
 import subprocess
 import time
+import shutil
+import sys
+from pathlib import Path
 from w17_vegetation import HOME,SLOT,read,write
 
 
@@ -24,7 +27,16 @@ def run():
          '--terrain-script',str(out/'actions.json'),'--exit-after-frame','6950']
     with (out/'console.log').open('wb') as log:
         subprocess.run(cmd,cwd=HOME,env=env,stdout=log,stderr=log,timeout=380,check=True)
-    text=(out/'console.log').read_text(errors='replace')
+    # EditorApp launches the DX12 child with a separate console.
+    shutil.copyfile(HOME/'logs/engine.log',out/'engine.log')
+    verify(out)
+
+
+def verify(out):
+    steps=[('default',0,True,True,True)]+[
+        (name,op['atFrame'],op['geologicalBase'],op['surfaceMaterials'],op['vegetation'])
+        for name,op in zip(('rock','coating','vista','combined'),read(out/'actions.json'),strict=True)]
+    text=(out/'engine.log').read_text(errors='replace')
     assert 'Frame limit reached' in text and 'ok=false' not in text
     assert 'surfaceMaterials=true' in text and 'graph assets/materials/MountainLOD.isograph' in text
     with (out/'materials.csv').open() as f:
@@ -41,8 +53,9 @@ def run():
         assert bool(data['graph_active'])==bool(data['surface_mask_bytes'])==s
         assert bool(data['surface_pages'])==s and bool(data['geological_pages'])==g
         assert bool(data['vista_pages'])==v
+        assert not data['uncovered_pixels'] and not data['pending']
     write(out/'stages.json',results)
 
 
 if __name__=='__main__':
-    run()
+    verify(Path(sys.argv[1])) if len(sys.argv)>1 else run()

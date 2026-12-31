@@ -67,9 +67,9 @@ class GrassPass {
         U onlyMesh=0,subdivisions=0,voxel=0;
         DirectX::XMFLOAT3 volumeMin{};
         float pagePitch=0;
-        U meshRules=0;
+        U meshRules=0,coatingOffset=0;
     };
-    static_assert(sizeof(ColorParams)==180);
+    static_assert(sizeof(ColorParams)==184);
     static constexpr U colorOffset=31*256;
     float lastRefinement=-1,overrideRefinement=-1;
     U lastSource=0,lastMaterial=0,lastColor=0,revision=0;
@@ -261,7 +261,7 @@ class GrassPass {
     }
     void pipelines(bool waveProbe) {
         // b0, two texture tables, t2..8, u0..7, three b1 draw constants.
-        D3D12_ROOT_PARAMETER p[28]{};
+        D3D12_ROOT_PARAMETER p[29]{};
         D3D12_DESCRIPTOR_RANGE ranges[3]{};
         p[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;
         for(U i=0;i<2;++i) {
@@ -299,7 +299,9 @@ class GrassPass {
         p[26].Descriptor={4,0};
         p[27].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
         p[27].Descriptor={14,0};
-        D3D12_ROOT_SIGNATURE_DESC desc{28,p,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+        p[28].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
+        p[28].Descriptor={15,0};
+        D3D12_ROOT_SIGNATURE_DESC desc{29,p,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
         Ptr<ID3DBlob> blob;
         check(D3D12SerializeRootSignature(&desc,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr));
         check(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&root)));
@@ -666,6 +668,7 @@ class GrassPass {
         colors.box=dxcompute::BoxClip(section.box);
         colors.refinement=refinement;
         colors.terrainRefinement=terrain.refinement;
+        colors.coatingOffset=terrain.coatingOffset;
         std::copy_n(view.fallback.data(),3,colors.fallback);
         if(color.address && view.colormap) {
             const auto h=view.colormap->header();
@@ -732,6 +735,7 @@ class GrassPass {
                                               (pool.address?pool.address:height));
         cmd->SetComputeRootShaderResourceView(19,terrain.pool?terrain.pool:height);
         cmd->SetComputeRootShaderResourceView(20,terrain.table?terrain.table:height);
+        cmd->SetComputeRootShaderResourceView(28,terrain.coatings?terrain.coatings:height);
         cmd->SetComputeRootShaderResourceView(22,color.address?color.address:height);
         cmd->SetComputeRootConstantBufferView(23,cb+colorOffset);
         cmd->SetComputeRootShaderResourceView(25,corrections ? corrections->GetGPUVirtualAddress() : height);

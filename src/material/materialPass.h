@@ -1063,8 +1063,15 @@ public:
     TerrainMaterialView materialView() const {
         const auto& s=wave6::settings;
         if(!s.enabled || frames.empty()) return {};
-        return {pool.getGpuAddress(),table.getGpuAddress(),
+        TerrainMaterialView view{pool.getGpuAddress(),table.getGpuAddress(),
                 {s.ox,s.oy,s.oz,s.step/16.f}, revision, publication, s.geology ? U(s.refinement) : 0u};
+#ifdef ISOLITH_GRAPH_RUNTIME
+        if(s.geology && coatingBake) {
+            view.coatings=coatings.getGpuAddress();
+            view.coatingOffset=atlas.decoded.capacity()*4u;
+        }
+#endif
+        return view;
     }
     void schedule(renderGraph& graph,const RenderContext& ctx,
                   const core::virtualPages::Vista* vista=nullptr){

@@ -9,7 +9,7 @@ groupshared uint graphCovered;
 groupshared uint graphOpaque;
 // The separate plane shares exactly the 3D slot lifetime and key. Header
 // words classify the resident brick, never its projected screen footprint.
-void graphBake(uint slot,uint lane,float3 corner,float3 world,int lod,float pitch,uint seed,int3 site,float3 origin) {
+void graphBake(uint slot,uint lane,float3 corner,float3 world,int lod,float pitch,uint seed,int3 site,float3 origin,float3 geology) {
     uint tail=4*Fields.Load(68);
     if(!graphViews.w || !tail) return;
     uint4 box=Fields.Load4(tail);
@@ -43,7 +43,13 @@ void graphBake(uint slot,uint lane,float3 corner,float3 world,int lod,float pitc
         if(coverage>=1.) InterlockedAdd(graphOpaque,1);
         ctx.normal=dot(axis,axis)>1.e-6 ? normalize(axis) : float3(0,1,0);
         SurfaceMaterial coat=EvaluateMaterial(ctx);
-        fragment.x=geoPack(float4(pow(saturate(coat.albedo),1./2.2),coverage));
+        // Color operations such as overlay are nonlinear. Apply them once to
+        // the mixture, keeping the independent geology plane for fallback.
+        float3 composed=lerp(geology,coat.albedo,coverage);
+#ifdef GEO_AUTHORED
+        composed=terrainColor(composed,world);
+#endif
+        fragment.x=geoPack(float4(pow(saturate(composed),1./2.2),coverage));
         // Tangent perturbation, reprojected at the actual visible surface so a
         // flat map remains flat on an overhang or a freshly exposed cut.
         float3 tangent=coat.normal-ctx.normal*dot(ctx.normal,coat.normal);

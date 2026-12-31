@@ -80,17 +80,24 @@ bool w6Filter(float3 world,uint lod,out W6Material result) {
         color.rgb=pow(color.rgb,2.2);
 #ifndef W6_RESOLVE_ONLY
         float substance=1.;
-        [branch] if(w6Enabled==2 && graphViews.w)
-        [branch] if(RawBuffers[graphViews.y].Load(4*slot)) {
-            uint2 packed=RawBuffers[graphViews.y].Load2(graphViews.w+(slot*64+index)*8);
+#define W6_COAT_BUFFER RawBuffers[graphViews.y]
+#define W6_COAT_OFFSET (w6Enabled==2 ? graphViews.w : 0u)
+#endif
+#ifdef W6_COAT_BUFFER
+        // Grass and lighting read identical pre-Vista color per resident tap.
+        [branch] if(W6_COAT_OFFSET)
+        [branch] if(W6_COAT_BUFFER.Load(4*slot)) {
+            uint2 packed=W6_COAT_BUFFER.Load2(W6_COAT_OFFSET+(slot*64+index)*8);
             float4 coat=w6Bytes(packed.x);
-            color.rgb=lerp(color.rgb,pow(coat.rgb,2.2),coat.a);
+            if(coat.a>0) color.rgb=pow(coat.rgb,2.2);
+#ifndef W6_RESOLVE_ONLY
             substance=1.-coat.a;
             uint b=packed.y;
             float3 perturbation=(float3(uint3(b,b>>5,b>>10)&31u)-16.)/15.;
             result.coating+=float4(perturbation,1)*(weight*coat.a);
             result.finish+=float3((b>>15)&31,(b>>20)&15,(b>>24)&7)/float3(31,15,7)*(weight*coat.a);
             if(w6View==4) result.rawHeight+=(b>>27)*(weight*coat.a/31.);
+#endif
         }
 #endif
         result.color+=color*weight;

@@ -103,6 +103,8 @@ float3 rotateGrass(float4 q,float3 v) {
 #define W6_FILTER
 #define W6_POOL terrainPool
 #define W6_TABLE terrainTable
+#define W6_COAT_BUFFER terrainCoatings
+#define W6_COAT_OFFSET coatingOffset
 #define cameraPos eye
 #include "w6Lighting.hlsli"
 #undef cameraPos

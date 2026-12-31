@@ -62,7 +62,7 @@ cbuffer GrassColormap : register(b3) {
     float4 boxLo,boxHi;
     float bladeScale; uint onlyMesh, subdivisions, voxelMode;
     float3 volumeMin; float pagePitch;
-    uint meshRules;
+    uint meshRules, coatingOffset;
 };
 // Expand the accepted region for conservative patch visibility. Use zero
 // margin for actual root tests so an edit never invalidates blade caches.
@@ -76,6 +76,7 @@ bool keepGrass(float3 p,float margin) {
 ByteAddressBuffer colorData : register(t11);
 ByteAddressBuffer terrainPool : register(t9);
 ByteAddressBuffer terrainTable : register(t10);
+ByteAddressBuffer terrainCoatings : register(t15);
 struct Chunk { int2 key; uint identity,dirty; uint3 slot; uint reserved; int y; uint pageSlot, pad0, pad1; };
 struct Instance { float3 pos; float weight; float4 quat; uint3 stamps; uint id; };
 struct BladeVertex { uint xy,z,rootXZ,color; }; // packed RGBA8 low byte red

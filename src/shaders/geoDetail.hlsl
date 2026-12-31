@@ -66,6 +66,12 @@ float axialGradient(int lane,int stride,int coord,int face,float h,
 void Detail(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     int4 k=asint(RawBuffers[vbIdx].Load4((group.x+extraData)*16));
     uint slot=uint(k.w)>>4, lod=k.w&15;
+    // This classification belongs to the resident slot, which can be older
+    // than the current graph revision while BrushFirst drains pending edits.
+    [branch] if(graphViews.w) {
+        uint mode=RawBuffers[graphViews.y].Load(4*slot);
+        if(mode==3u || mode==5u) return;
+    }
     uint index=slot*64+lane;
     float h=asfloat(RawBuffers[geoHeight].Load(index*4));
     tile[lane]=h;

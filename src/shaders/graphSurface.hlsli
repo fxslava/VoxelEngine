@@ -5,43 +5,156 @@ float graphMaskSample(uint tail, uint4 row, float3 world, out float3 normal) {
     return saturate(((row.w&256)?1.-value:value)*asfloat(row.z));
 }
 
-groupshared uint graphCovered;
-groupshared uint graphOpaque;
-// The separate plane shares exactly the 3D slot lifetime and key. Header
-// words classify the resident brick, never its projected screen footprint.
-void graphBake(uint slot,uint lane,float3 corner,float3 world,int lod,float pitch,uint seed,int3 site,float3 origin,float3 geology) {
+// One physical allocation owns the old or the new record, including the
+// storage mode. A pending BrushFirst edit never consults a newer field to
+// interpret the previous resident record.
+struct GraphSite {
+    float4 mask;
+    float3 normal;
+    float coverage,height;
+    uint covered,mode;
+    bool skip,projected;
+};
+groupshared uint graphCovered,graphOpaque,graphAllowed;
+
+// Prove a full vertical interval by checking the support of every XZ tap.
+// All contributing masks must be independent of Y over the whole interval.
+// Reject holes, side walls, inversions and crossing sparse override pages.
+// Use the frozen interpolated height as the world-space projection anchor.
+bool graphColumn(uint tail,uint count,float2 xz,float2 range,out float anchor) {
+    anchor=0;
+    float weight=0;
+    [loop] for(uint j=0;j<count;j++) {
+        uint4 row=Fields.Load4(tail+32+16*j);
+        if((row.w&768u)!=512u || row.y!=0) return false;
+        uint header=tail+4*row.x;
+        uint4 info=Fields.Load4(header+16);
+        if(!info.z || !info.y) return false;
+        float4 grid=asfloat(Fields.Load4(header));
+        float2 uv=(xz-grid.xz)/grid.w-.5;
+        int2 q=int2(floor(uv));
+        float2 fracXZ=frac(uv);
+        uint base=tail+4*info.z;
+        float3 profile=asfloat(Fields.Load3(base));
+        int2 ys=int2(floor((range-grid.y)/grid.w-.5))+int2(0,1);
+        float2 interval=(float2(ys)+.5)*grid.w;
+        float h=0,v=0;
+        int3 key=int3(q.x>>4,0,q.y>>4);
+        uint first=geoFind(key,info.w,base+16);
+        [loop] for(int i=0;i<4;++i) {
+            int2 d=int2(i&1,i>>1),t=q+d;
+            int3 k=int3(t.x>>4,0,t.y>>4);
+            uint tile=first;
+            [branch] if(any(k!=key)) tile=geoFind(k,info.w,base+16);
+            if(!tile) return false;
+            uint2 sampleData=Fields.Load2(tail+4*tile+8*((t.x&15)+16*(t.y&15)));
+            if(sampleData.x==0xff7fffffu || ((sampleData.y>>16)&255u)<192u) return false;
+            float height=asfloat(sampleData.x);
+            float2 dy=(grid.y-height)+interval;
+            if(min(dy.x+profile.x,profile.y-dy.y)<profile.z) return false;
+            [branch] if(info.x) {
+                int2 pages=ys>>2;
+                if(pages.y-pages.x>8) return false;
+                [loop] for(int y=pages.x;y<=pages.y;y++)
+                    if(geoFind(int3(t.x>>2,y,t.y>>2),info.x,header+48)) return false;
+            }
+            float2 w=lerp(1.-fracXZ,fracXZ,float2(d));
+            h+=height*w.x*w.y;
+            v+=float(sampleData.y&255u)*w.x*w.y;
+        }
+        if(j && abs(anchor-h)>.001*grid.w) return false;
+        anchor=h;
+        weight+=min(255.,v*asfloat(row.z));
+    }
+    // Account only for FP32 roundoff in a sum of packed unit weights.
+    return weight>=254.9999;
+}
+
+GraphSite graphClassify(uint lane,uint3 local,float3 world,float3 corner,float pitch) {
+    GraphSite site=(GraphSite)0;
     uint tail=4*Fields.Load(68);
-    if(!graphViews.w || !tail) return;
+    if(!tail) return site;
     uint4 box=Fields.Load4(tail);
     float3 lo=asfloat(box.xyz),hi=asfloat(Fields.Load3(tail+16));
-    if(any(corner>hi) || any(corner+3*pitch<lo)) {
-        if(!lane) RWRawBuffers[graphViews.z].Store(4*slot,0);
-        return;
+    if(any(corner>hi) || any(corner+3*pitch<lo)) return site;
+    uint flags=Fields.Load(72);
+    if(!lane) {
+        graphCovered=0;
+        graphOpaque=0;
+        graphAllowed=flags&3u;
+#ifdef GEO_AUTHORED
+        // An authored color operation can vary through the vertical span.
+        if(Fields.Load(4*Fields.Load(64)+12)) graphAllowed&=1u;
+#endif
     }
-    if(!lane) {graphCovered=0;graphOpaque=0;}
     GroupMemoryBarrierWithGroupSync();
-    MaterialContext ctx=(MaterialContext)0;
-    ctx.position=world;
-    ctx.lod=lod;
-    ctx.footprint=pitch;
-    ctx.seed=seed;
-    ctx.site=site;
-    ctx.origin=origin;
-    ctx.spacing=pitch;
-    float3 axis=0;
-    [loop] for(uint i=0;i<min(box.w,8u);++i) {
+    uint count=min(box.w,8u);
+    [loop] for(uint i=0;i<count;++i) {
         uint4 row=Fields.Load4(tail+32+16*i);
         float3 n;
         float weight=graphMaskSample(tail,row,world,n);
-        ctx.mask[row.w&1]+=weight;
-        axis+=weight*n;
+        site.mask[row.w&1]+=weight;
+        site.normal+=weight*n;
     }
-    float coverage=saturate(ctx.mask.x+ctx.mask.y);
+    site.coverage=saturate(site.mask.x+site.mask.y);
+    if(site.coverage>0) InterlockedAdd(graphCovered,1);
+    if(site.coverage>=.9999996) InterlockedAdd(graphOpaque,1);
+    GroupMemoryBarrierWithGroupSync();
+    site.covered=graphCovered;
+    bool full=graphOpaque==64;
+    site.mode=full ? 2u : (site.covered ? 1u : 0u);
+    [branch] if(full && (flags&3u)) {
+        // Full pages are opaque at all 64 samples. First prove the core
+        // columns for projection. The detail stencil separately requires
+        // four neighboring samples and one trilinear guard sample.
+        if(local.y==0 && !graphColumn(tail,count,world.xz,corner.y+float2(0,3)*pitch,site.height))
+            InterlockedAnd(graphAllowed,0u);
+        GroupMemoryBarrierWithGroupSync();
+        uint allowed=graphAllowed;
+        [branch] if(allowed&1u) {
+            [loop] for(uint n=lane;n<196;n+=64) {
+                float2 xz=corner.xz+(float2(n%14,n/14)-5.)*pitch;
+                float unused;
+                if(!graphColumn(tail,count,xz,corner.y+float2(-5,8)*pitch,unused)) {
+                    InterlockedAnd(graphAllowed,~1u);
+                    break;
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        site.skip=(graphAllowed&1u)!=0;
+        site.projected=(graphAllowed&2u)!=0;
+        site.mode+=uint(site.skip)+2u*uint(site.projected);
+    }
+    return site;
+}
+
+// 0 empty, 1 partial, 2 full 3D, 3 full 3D without geology,
+// 4 full XZ, 5 full XZ without geology. All modes share one slot key.
+void graphBake(uint slot,uint lane,float3 world,int lod,float pitch,uint seed,int3 coord,float3 origin,
+               float3 geology,GraphSite site) {
+    if(!lane) RWRawBuffers[graphViews.z].Store(4*slot,site.mode);
+    if(!site.covered) return;
+    if(site.projected) {
+        if(lane&12u) return;
+        world.y=site.height;
+        origin.y=site.height;
+        coord.y=0;
+        lane=(lane&3u)+4*(lane>>4);
+    }
+    float coverage=site.coverage;
     uint2 fragment=0;
     [branch] if(coverage>0) {
-        InterlockedAdd(graphCovered,1);
-        if(coverage>=1.) InterlockedAdd(graphOpaque,1);
-        ctx.normal=dot(axis,axis)>1.e-6 ? normalize(axis) : float3(0,1,0);
+        MaterialContext ctx=(MaterialContext)0;
+        ctx.position=world;
+        ctx.lod=lod;
+        ctx.footprint=pitch;
+        ctx.seed=seed;
+        ctx.site=coord;
+        ctx.origin=origin;
+        ctx.spacing=pitch;
+        ctx.mask=site.mask;
+        ctx.normal=dot(site.normal,site.normal)>1.e-6 ? normalize(site.normal) : float3(0,1,0);
         SurfaceMaterial coat=EvaluateMaterial(ctx);
         // Color operations such as overlay are nonlinear. Apply them once to
         // the mixture, keeping the independent geology plane for fallback.
@@ -58,7 +171,5 @@ void graphBake(uint slot,uint lane,float3 corner,float3 world,int lod,float pitc
                   |(uint(round(15*saturate(coat.ao)))<<20)|(uint(round(7*saturate(coat.metallic)))<<24)
                   |(uint(round(31*saturate(coat.height)))<<27);
     }
-    GroupMemoryBarrierWithGroupSync();
-    if(!lane) RWRawBuffers[graphViews.z].Store(4*slot,graphOpaque==64 ? 2u : (graphCovered ? 1u : 0u));
-    if(graphCovered) RWRawBuffers[graphViews.z].Store2(graphViews.w+(slot*64+lane)*8,fragment);
+    RWRawBuffers[graphViews.z].Store2(graphViews.w+(slot*64+lane)*8,fragment);
 }

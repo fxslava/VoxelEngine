@@ -20,6 +20,7 @@ uint geoPack(float4 v) {
 #ifdef ISOLITH_GRAPH
 #include "graphSurface.hlsli"
 #endif
+#include "geoBakePage.hlsli"
 [numthreads(64,1,1)]
 void Bake(uint3 group:SV_GroupID,uint threadID:SV_GroupIndex) {
     // Morton order puts each consecutive eight threads in a 2x2x2 cube,
@@ -28,35 +29,6 @@ void Bake(uint3 group:SV_GroupID,uint threadID:SV_GroupIndex) {
     uint y=((threadID>>1)&1)|((threadID>>3)&2);
     uint z=((threadID>>2)&1)|((threadID>>4)&2);
     uint lane=x+4*y+16*z;
-    // Camera and edit batches share one job buffer. The second indirect
-    // dispatch begins after the actual admissions, not the camera grant.
-    uint jobs=vbIdx&0x7fffffffu;
-    uint first=0;
-    [branch] if(vbIdx&0x80000000u) first=RawBuffers[jobs].Load(108);
-    uint start=(group.x+first)*112;
-    int4 k=asint(RawBuffers[jobs].Load4(start));
-    uint2 meta=RawBuffers[jobs].Load2(start+16);
-    float4 grid=asfloat(RawBuffers[jobs].Load4(start+80));
-    float pitch=grid.w*float(1u<<(k.w+4))/16.;
-    [branch] if(vegViews.w && lane<32) vegetationBake(meta.x,lane,k,grid.xyz+float3(k.xyz*4)*pitch,pitch);
-    int3 coord=k.xyz*4+int3(x,y,z);
-    float3 p=grid.xyz+float3(coord)*pitch;
-#ifdef GEO_AUTHORED
-    float4 w=geoBlend(p);
-    uint count=geoOctaves;
-#else
-    float4 w=geoFieldWeights(p);
-    uint count=Fields.Load(8);
-#endif
-    GeoSample s=geoGenerate(p*geoBump.w,w,meta.y,count,asfloat(Fields.Load4(16)));
-#ifdef ISOLITH_GRAPH
-    graphBake(meta.x,lane,grid.xyz+float3(k.xyz*4)*pitch,p,k.w,pitch,meta.y,coord,grid.xyz,s.albedo);
-#endif
-#ifdef GEO_AUTHORED
-    s.albedo=terrainColor(s.albedo,p);
-#endif
-    uint address=64*meta.x+lane;
-    uint color=geoPack(float4(pow(saturate(s.albedo),1./2.2),0))|(s.paletteID<<24);
-    RWRawBuffers[materialId].Store4(address*16,uint4(color,0xff808080,geoPack(w),s.cellID));
-    RWRawBuffers[extraData].Store(address*4,asuint(s.height));
+    uint3 local=uint3(x,y,z);
+    geoBakePage(group.x,lane,local);
 }

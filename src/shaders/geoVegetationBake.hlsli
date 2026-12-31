@@ -72,7 +72,36 @@ uint vegGrainWord(int4 key,uint lane,bool reduced) {
     }
     return bits;
 }
-void vegetationBake(uint slot,uint lane,int4 key,float3 lo,float pitch) {
+// A fully covered heightfield already supplies a unique XZ substrate.
+// Compute only its signed XZ lattice knots. Repeat the row bits, preserving
+// the existing Vista decoder, derivative convention and page-edge phase.
+uint vegColumnGrain(int4 key,uint lane,bool reduced) {
+    uint shift=uint(key.w+9)-uint(geoFootprint.z);
+    int3 origin=asint(asuint(int3(key.x,0,key.z))<<(shift+1));
+    int stepSize=int(1u<<shift);
+    uint3 a=geoAxisKeys(origin,0),c=geoAxisKeys(origin,2*stepSize);
+    const uint stream=0x361e421du;
+    [branch] if(reduced) {
+        uint4 hash=uint4(a.x,c.x,a.x,c.x)^uint4(a.zz,c.zz)^stream;
+        uint4 code=uint4(geoAvalanche(hash.x),geoAvalanche(hash.y),geoAvalanche(hash.z),geoAvalanche(hash.w))>>28;
+        uint low=code.x|(code.y<<4),high=code.z|(code.w<<4);
+        return (low|(low<<8))|((high|(high<<8))<<16);
+    }
+    uint3 b=geoAxisKeys(origin,stepSize);
+    uint3 z=uint3(a.z,b.z,c.z);
+    uint row=0;
+    [unroll] for(uint j=0;j<3;++j) {
+        uint3 x=uint3(a.x,b.x,c.x);
+        uint hash=lane==3 ? (c.x^z[j]) : (x[j]^z[min(lane,2u)]);
+        row|=(geoAvalanche(hash^stream)>>28)<<(4*j);
+    }
+    return lane==3 ? row : row|(row<<12)|(row<<24);
+}
+uint vegBakeGrain(int4 key,uint lane,bool reduced,bool projected) {
+    [branch] if(projected) return vegColumnGrain(key,lane,reduced);
+    return vegGrainWord(key,lane,reduced);
+}
+void vegetationBake(uint slot,uint lane,int4 key,float3 lo,float pitch,bool projected) {
     uint record=0;
     if(lane<VegInput.Load(0)) {
         uint row=144+128*lane;
@@ -107,11 +136,11 @@ void vegetationBake(uint slot,uint lane,int4 key,float3 lo,float pitch) {
             RWRawBuffers[vegViews.y].Store(address+132+lane*4,meadowRow(key,lane,pitch));
         // Use the spare word to break repeating clusters in automatic mode.
         if(lane==3 && vegTexture.w==7u)
-            RWRawBuffers[vegViews.y].Store(address+144,vegGrainWord(key,lane,true));
+            RWRawBuffers[vegViews.y].Store(address+144,vegBakeGrain(key,lane,true,projected));
     } else if(vegHasGrain() && lane<4) {
         bool reduced=vegReducedGrain(float(key.w+4));
         [branch] if(!reduced || lane==0)
-            RWRawBuffers[vegViews.y].Store(address+132+lane*4,vegGrainWord(key,lane,reduced));
+            RWRawBuffers[vegViews.y].Store(address+132+lane*4,vegBakeGrain(key,lane,reduced,projected));
     }
 }
 #undef VegInput

@@ -88,9 +88,11 @@ bool w6Filter(float3 world,uint lod,out W6Material result) {
 #endif
 #ifdef W6_COAT_BUFFER
         // Grass and lighting read identical pre-Vista color per resident tap.
-        [branch] if(W6_COAT_OFFSET)
-        [branch] if(W6_COAT_BUFFER.Load(4*slot)) {
-            uint2 packed=W6_COAT_BUFFER.Load2(W6_COAT_OFFSET+(slot*64+index)*8);
+        uint storage=0;
+        [branch] if(W6_COAT_OFFSET) storage=W6_COAT_BUFFER.Load(4*slot);
+        [branch] if(storage) {
+            uint tapIndex=storage>=4u ? local.x+4*local.z : index;
+            uint2 packed=W6_COAT_BUFFER.Load2(W6_COAT_OFFSET+(slot*64+tapIndex)*8);
             float4 coat=w6Bytes(packed.x);
             if(coat.a>0) color.rgb=pow(coat.rgb,2.2);
 #ifdef GRASS_AUDIT

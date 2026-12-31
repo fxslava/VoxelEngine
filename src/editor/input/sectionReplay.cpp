@@ -33,6 +33,14 @@ void SectionReplay::start() {
     paintRoute=std::getenv("ISOLITH_PAINT_INPUT")!=nullptr;
     vegetationRoute=std::getenv("ISOLITH_VEGETATION_INPUT")!=nullptr;
     layerRoute=std::getenv("ISOLITH_LAYER_INPUT")!=nullptr;
+    surfaceRoute=std::getenv("ISOLITH_SURFACE_PAINT_INPUT")!=nullptr;
+    if(surfaceRoute) {
+        if(auto* offset=std::getenv("ISOLITH_SURFACE_PAINT_START"))
+            surfaceStart=std::clamp(std::atoi(offset),0,20000);
+        trace<<"frame,step,paint,tool,layer,target,assigned,channel,mask,view,visualization,display,stroke,"
+               "operation,radius,strength,falloff,spacing,first,second,firstRev,secondRev,firstHash,secondHash,hover,focus,left\n";
+        return;
+    }
     if(vegetationRoute) {
         if(layerRoute) trace<<"all,firstRev,secondRev,thirdRev,";
         trace<<"frame,paint,tool,layer,density,color,target,field,channel,display,stroke,operation,mask,"
@@ -89,6 +97,13 @@ void SectionReplay::finishVegetationFrame() {
 }
 
 void SectionReplay::enqueueBrush(ImGuiIO& io) {
+    if(surfaceRoute) {
+        io.AddKeyEvent(ImGuiKey_2,brushFrame==85);
+        io.AddKeyEvent(ImGuiMod_Ctrl,brushFrame==121 || brushFrame==137);
+        io.AddKeyEvent(ImGuiKey_Z,brushFrame==121);
+        io.AddKeyEvent(ImGuiKey_Y,brushFrame==137);
+        return;
+    }
     if(vegetationRoute) {
         const int f=brushFrame;
         if(layerRoute) {
@@ -154,10 +169,29 @@ void SectionReplay::input(uint64_t n,EditorRenderer& renderer,ViewportPanel& vie
     }
     if(n==1) viewport.showFields=true;
     const int f=int(n);
-    if(!boxRoute && !paintRoute && !vegetationRoute && !brushRoute && !materialRoute && !placerRoute && f==106) viewport.workspace.revealInspection=true;
+    if(!surfaceRoute && !boxRoute && !paintRoute && !vegetationRoute && !brushRoute && !materialRoute && !placerRoute && f==106) viewport.workspace.revealInspection=true;
     const auto o=viewport.imageOrigin(), s=viewport.imageExtent();
     ImVec2 pos{o.x+s.x*.5f,o.y+s.y*.5f};
     bool left=false,right=false;
+    if(surfaceRoute) {
+        // Navigate the real toolbar, layer picker and explicit mask switch.
+        // No test-only target assignment or direct painter calls.
+        brushFrame=f-surfaceStart;
+        struct Click { int at; Widget widget; };
+        constexpr Click clicks[]={{22,LayerBrush},{35,PaintTarget},{43,SurfaceTwo},
+                                  {148,PaintTarget},{156,SurfaceOne},{195,SurfaceInspect},
+                                  {211,SurfaceInspect},{224,Paint}};
+        for(auto c:clicks) if(std::abs(brushFrame-c.at)<=2) {
+            renderer.replayMouse(targets[c.widget],brushFrame==c.at);
+            return;
+        }
+        for(int first:{55,92,168}) if(brushFrame>=first-4 && brushFrame<=first+18) {
+            pos.x+=s.x*.008f*(std::clamp(brushFrame-first,0,15)-7.5f);
+            left=brushFrame>=first && brushFrame<first+16;
+        }
+        renderer.replayMouse(pos,left);
+        return;
+    }
     if(vegetationRoute) {
         brushFrame=f;
         if(layerRoute) {
@@ -329,6 +363,42 @@ void SectionReplay::sample(uint64_t n,const ViewportPanel& viewport,const Editor
     const auto anchor=viewport.sectionGizmo.anchor();
     const auto eye=camera.getPosition();
     const auto stats=library().stats(view.selected);
+    if(surfaceRoute) {
+        // Only inspect changed overrides, with no GPU synchronization. A
+        // digest distinguishes undo of an erasure from an unrelated edit.
+        struct Stamp { Id id=0; uint64_t revision=0,hash=0; };
+        static Stamp stamp[2];
+        const auto& stack=isolith::materials::current();
+        const auto& w=viewport.workspace;
+        const auto& p=viewport.brushOwner().paint;
+        for(unsigned i=0;i<2;++i) {
+            const Id id=i<stack.surfaces.size()?stack.surfaces[i].field:0;
+            const auto revision=library().stats(id).revision;
+            auto& value=stamp[i];
+            if(value.id==id && value.revision==revision) continue;
+            value={id,revision,14695981039346656037ull};
+            auto hash=[&](const auto& data) {
+                const auto* bytes=reinterpret_cast<const unsigned char*>(&data);
+                for(size_t j=0;j<sizeof(data);++j)
+                    value.hash=(value.hash^bytes[j])*1099511628211ull;
+            };
+            for(const auto& entry:library().overrides(id)) {
+                Page page{};
+                if(!library().readRevision(id,entry,page)) throw std::runtime_error("Stale surface replay page");
+                hash(entry.key);
+                hash(page);
+            }
+        }
+        const auto* row=paintLayer(PaintTool::Terrain,w.selection,stack);
+        trace<<n<<','<<brushFrame<<','<<viewport.isFieldMode()<<','<<int(w.paintTool)<<','<<w.selection.layer
+             <<','<<p.target<<','<<(row?row->field:0)<<','<<w.selection.channel<<','<<p.brush.mask
+             <<','<<int(viewport.renderMode())<<','<<int(view.visualization())<<','<<int(view.display)
+             <<','<<painter().active()<<','<<int(p.brush.op)<<','<<p.brush.radius<<','<<p.brush.strength
+             <<','<<p.brush.falloff<<','<<p.brush.spacing<<','<<stamp[0].id<<','<<stamp[1].id
+             <<','<<stamp[0].revision<<','<<stamp[1].revision<<','<<stamp[0].hash<<','<<stamp[1].hash
+             <<','<<state.hovered<<','<<state.focused<<','<<io.MouseDown[0]<<'\n';
+        return;
+    }
     if(vegetationRoute) {
         const auto& w=viewport.workspace;
         const auto& p=viewport.brushOwner().paint;

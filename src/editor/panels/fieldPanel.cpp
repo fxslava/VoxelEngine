@@ -1130,6 +1130,12 @@ void FieldPanel::drawBrushes(EditorScene& scene,ViewportPanel& v,const EditorCam
                             message.clear();
                             w.paintNotice.clear();
                         }
+                        if(tool==PaintTool::Terrain) {
+                            if(!stack.surfaces.empty() && &layer==&stack.surfaces.front())
+                                sectionReplay().widget(SectionReplay::SurfaceOne);
+                            if(stack.surfaces.size()>1 && &layer==&stack.surfaces[1])
+                                sectionReplay().widget(SectionReplay::SurfaceTwo);
+                        }
                         ImGui::EndDisabled();
                         ImGui::PopID();
                     };
@@ -1145,6 +1151,7 @@ void FieldPanel::drawBrushes(EditorScene& scene,ViewportPanel& v,const EditorCam
             sectionReplay().widget(SectionReplay::PaintTarget);
             if(tool==PaintTool::Terrain && row && d.id) {
                 ImGui::Checkbox("Inspect mask",&inspectMask);
+                sectionReplay().widget(SectionReplay::SurfaceInspect);
                 ImGui::SetItemTooltip("Inspect the linked channel. Turn off to paint the material in Lit.");
             }
             if(!d.id && distributionTool(tool)) {

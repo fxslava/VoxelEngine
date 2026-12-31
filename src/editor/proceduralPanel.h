@@ -1,5 +1,6 @@
 #pragma once
 #include "material/proceduralAssets.h"
+#include "editor/surfaceAuthoring.h"
 #include "core/grassSettings.h"
 #include "core/fields.h"
 #include <imgui.h>
@@ -72,6 +73,14 @@ class ProceduralPanel {
     void details();
     bool chooseAsset(const char*,Id&);
 public:
+    SurfaceAuthoring band;
+    template<class Factory>
+    void updateBand(EditorScene& scene,const EditorCamera& camera,const Factory& capture) {
+        if(!band.requested && !band.job.valid()) return;
+        band.update(scene,camera,capture,draft.stack,idle,notice);
+        if(idle && !band.job.valid() && draft.stack!=isolith::materials::current() &&
+           !ImGui::IsAnyItemActive()) commit(scene);
+    }
     bool open=false,showLayers=true;
     void read(const char*);
     void write(ImGuiTextBuffer*) const;

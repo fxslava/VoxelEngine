@@ -381,6 +381,7 @@ namespace editor {
         w.frameDetails=w.details;
 #ifdef VOXEL_DX12_ONLY
         if(scene) procedural.draw(*scene,terrain,viewportPanel,assetBrowser,grass,currentMode==EditorMode::Edit && !input.busy);
+        if(scene && camera) procedural.updateBand(*scene,*camera,sceneHierarchy.modelQuery.capture);
 #endif
         if(showDetails && w.frameDetails==DetailsKind::Object) sceneHierarchy.drawInspector(&showDetails);
         if (sceneHierarchy.splines.active()) {

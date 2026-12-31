@@ -1,4 +1,7 @@
 #include "editor/proceduralPanel.h"
+#ifdef ISOLITH_GRAPH_RUNTIME
+#include "graph/Runtime.h"
+#endif
 #include "editor/panels/grassControls.h"
 #include "editor/paintTools.h"
 #include "material/densityAuthoring.h"
@@ -37,6 +40,20 @@ bool presetList(const char* label,unsigned& index) {
         ImGui::EndCombo();
     }
     return changed;
+}
+
+bool surfaceDrop(std::string& path) {
+#ifdef ISOLITH_GRAPH_RUNTIME
+    if(ImGui::BeginDragDropTarget()) {
+        const auto* payload=ImGui::AcceptDragDropPayload("ISOLITH_GRAPH_URI");
+        ImGui::EndDragDropTarget();
+        if(payload && payload->DataSize>7) {
+            std::string uri(static_cast<const char*>(payload->Data),payload->DataSize-1);
+            if(uri.rfind("file://assets/materials/",0)==0) { path=uri.substr(7); return true; }
+        }
+    }
+#endif
+    return false;
 }
 
 void slider(const char* label,float& value,float minimum=0,float maximum=2) {
@@ -148,6 +165,7 @@ ProceduralPanel::Asset& ProceduralPanel::selected() {
 ProceduralPanel::Assignment* ProceduralPanel::activeRow() {
     for(auto& row:draft.stack.layers) if(row.id==draft.layer) return &row;
     for(auto& row:draft.stack.colors) if(row.id==draft.layer) return &row;
+    for(auto& row:draft.stack.surfaces) if(row.id==draft.layer) return &row;
     for(auto& row:draft.stack.distributions) if(row.id==draft.layer) return &row;
     return nullptr;
 }
@@ -667,16 +685,20 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
             for(auto& row:stack.layers) bake(row.asset,row.calibration);
         }
     }
-    for(int kind=0;kind<3;kind++) {
-        const bool distribution=kind==1,color=kind==2;
-        auto& rows=color?stack.colors:distribution ? stack.distributions : stack.layers;
+    for(int kind=0;kind<4;kind++) {
+        const bool distribution=kind==1,color=kind==2,surface=kind==3;
+        auto& rows=surface?stack.surfaces:color?stack.colors:distribution ? stack.distributions : stack.layers;
         ImGui::PushID(kind);
         const auto limit=distribution?1024u:mat::maxLayers;
         ImGui::BeginDisabled(rows.size()>=limit);
-        if(ImGui::Button(color?"+ Colorization layer":distribution?"+ Distribution layer":"+ Geological layer")) {
+        if(ImGui::Button(surface?"+ Surface Material":color?"+ Colorization layer":distribution?"+ Distribution layer":"+ Geological layer")) {
             auto d=core::fields::library().get(w.selection.field);
             const bool rgb=d.role==core::fields::Role::Color || d.role==core::fields::Role::Colormap;
-            if(color) {
+            if(surface) {
+                draft.layer=mat::newId();
+                rows.push_back({draft.layer,"Surface Material",0,rgb?0:d.id});
+                rows.back().surfaceInput=unsigned((rows.size()-1)%2);
+            } else if(color) {
                 draft.layer=mat::newId();
                 rows.push_back({draft.layer,"Colorization",0,rgb?d.id:0});
             } else assign(rgb || (distribution && w.details!=DetailsKind::Field) ? 0 : d.id,distribution);
@@ -706,7 +728,7 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
                 painting ? ImGuiSelectableFlags_SelectOnClick : ImGuiSelectableFlags_None);
             if(painting && (ImGui::IsItemHovered() || ImGui::IsItemActive())) distributionHit=true;
             if(linked && w.scrollLayer) { ImGui::SetScrollHereY(.5f); w.scrollLayer=false; }
-            const bool assigned=!color && (distribution ? dropDistribution(row.uri) : dropMaterial(row.asset));
+            const bool assigned=surface ? surfaceDrop(stack.surfaceGraph) : !color && (distribution ? dropDistribution(row.uri) : dropMaterial(row.asset));
             if(distribution && &row==&rows.front()) sectionReplay().widget(SectionReplay::DistributionOne);
             if(distribution && rows.size()>1 && &row==&rows[1]) sectionReplay().widget(SectionReplay::DistributionTwo);
             if(distribution && rows.size()>2 && &row==&rows[2]) sectionReplay().widget(SectionReplay::DistributionThree);
@@ -722,7 +744,7 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
                 }
             }
             const auto field=core::fields::library().get(row.field);
-            ImGui::SetItemTooltip("%s  /  %s  [%s]",color ? "Colorization" : distribution ? row.uri.c_str() :
+            ImGui::SetItemTooltip("%s  /  %s  [%s]",surface?stack.surfaceGraph.c_str():color ? "Colorization" : distribution ? row.uri.c_str() :
                 mat::find(stack,row.asset)->name.c_str(),field.id?field.name.c_str():"Unbound",channelNames[row.channel]);
             ImGui::PopID();
         }
@@ -738,13 +760,39 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
     }
     auto& row=*active;
     const bool color=std::any_of(draft.stack.colors.begin(),draft.stack.colors.end(),[&](auto& a){return &a==active;});
-    const bool distribution=!row.asset && !color;
-    auto& rows=color?draft.stack.colors:distribution?draft.stack.distributions:draft.stack.layers;
-    ImGui::SeparatorText(color?"Colorization layer":distribution?"Distribution layer":"Geological layer");
+    const bool surface=std::any_of(draft.stack.surfaces.begin(),draft.stack.surfaces.end(),[&](auto& a){return &a==active;});
+    const bool distribution=!row.asset && !color && !surface;
+    auto& rows=surface?draft.stack.surfaces:color?draft.stack.colors:distribution?draft.stack.distributions:draft.stack.layers;
+    ImGui::SeparatorText(surface?"Surface Material":color?"Colorization layer":distribution?"Distribution layer":"Geological layer");
     ImGui::PushID(core::uuidToString(row.id).c_str());
     editName("Layer",row.name);
     auto isColor=[](auto role){return role==core::fields::Role::Color || role==core::fields::Role::Colormap;};
-    if(color) {
+    if(surface) {
+        auto& graph=draft.stack.surfaceGraph;
+#ifdef ISOLITH_GRAPH_RUNTIME
+        if(ImGui::BeginCombo("Graph or instance",graph.c_str())) {
+            for(const auto& path:sg::assets())
+                if(ImGui::Selectable(path.c_str(),path==graph)) graph=path;
+            ImGui::EndCombo();
+        }
+        surfaceDrop(graph);
+        ImGui::SetItemTooltip("Drop a graph or instance here. All surface rows share the selected program.");
+#endif
+        ImGui::TextWrapped("Shared graph. Each layer contributes to one mask input.");
+        int lane=int(row.surfaceInput);
+        if(ImGui::Combo("Graph input",&lane,"X / Soil\0Y / Rock\0")) row.surfaceInput=unsigned(lane);
+        ImGui::Checkbox("Lock painting",&row.locked);
+        if(ImGui::CollapsingHeader("Initialize surface band")) {
+            ImGui::TextWrapped("Aim the viewport center at terrain. The tool snapshots nearby surfaces into a new mask.");
+            ImGui::DragFloat("Radius (m)",&band.radius,.1f,.01f,128.f,"%.2f",ImGuiSliderFlags_AlwaysClamp);
+            ImGui::DragFloat("Depth per side (m)",&band.depth,.05f,.01f,64.f,"%.2f",ImGuiSliderFlags_AlwaysClamp);
+            ImGui::Checkbox("Both sides",&band.both);
+            ImGui::SetItemTooltip("Off confines coverage to the solid side.");
+            ImGui::BeginDisabled(row.locked || band.job.valid());
+            if(ImGui::Button("Create band at viewport center")) band.requested=row.id;
+            ImGui::EndDisabled();
+        }
+    } else if(color) {
         auto d=core::fields::library().get(row.field);
         if(!row.field && !core::masks::view().colormap)
             ImGui::TextWrapped("No source colormap. Assign a color field below.");
@@ -814,12 +862,12 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
     auto& maskId=color ? row.mask : row.field;
     auto mask=core::fields::library().get(maskId);
     if(ImGui::BeginCombo(distribution ? "Density mask" : "Mask",mask.id?mask.name.c_str():(maskId?"Missing field":"None"))) {
-        if(ImGui::Selectable("None",!maskId)) { maskId=0; row.channel=0; row.invert=false; row.densityOverride=false; }
+        if(ImGui::Selectable("None",!maskId)) { maskId=0; row.channel=0; row.invert=false; row.densityOverride=false; row.surfaceNormals=false; }
         for(const auto& field:core::fields::library().list()) {
             if(isColor(field.role) || (!distribution && field.role==core::fields::Role::Vegetation)) continue;
             ImGui::PushID(core::uuidToString(field.id).c_str());
             if(ImGui::Selectable(field.name.c_str(),maskId==field.id)) {
-                if(maskId!=field.id) row.densityOverride=false;
+                if(maskId!=field.id) { row.densityOverride=false; row.surfaceNormals=false; }
                 maskId=field.id;
                 row.channel=0;
             }
@@ -832,7 +880,10 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
     ImGui::BeginDisabled(count==0 || row.locked || row.densityOverride);
     int channel=int(row.channel);
     ImGui::SetNextItemWidth(60);
-    if(ImGui::Combo("##Channel",&channel,channelNames,count)) row.channel=unsigned(channel);
+    if(ImGui::Combo("##Channel",&channel,channelNames,count)) {
+        row.channel=unsigned(channel);
+        if(channel) row.surfaceNormals=false;
+    }
     ImGui::SameLine();
     ImGui::Checkbox("Invert",&row.invert);
     ImGui::SameLine();
@@ -840,7 +891,8 @@ void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport
         viewport.workspace.chooseLayer(row.id,maskId,row.channel,row.locked);
         terrain->activateFieldMask(viewport,maskId,row.channel);
     }
-    if(!color && !distribution && ImGui::Button("Paint layer")) paint(row,terrain,viewport);
+    if(!surface && !color && !distribution && ImGui::Button("Paint layer")) paint(row,terrain,viewport);
+    if(surface && count==4 && !row.channel) ImGui::Checkbox("GBA stores normal",&row.surfaceNormals);
     ImGui::EndDisabled();
     if((maskId || (!distribution && !color)) && (!count || int(row.channel)>=count)) ImGui::TextDisabled("Select a mask and a valid channel.");
     slider(color?"Opacity":distribution?"Density":"Weight",row.weight,0,color?1.f:16.f);

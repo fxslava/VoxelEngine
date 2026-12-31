@@ -155,6 +155,7 @@ namespace editor {
         bootTask.join();
         editorUI.hierarchy().modelQuery.shutdown();
 #ifdef VOXEL_DX12_ONLY
+        editorUI.materialPanel().band.shutdown();
         placer.shutdown();
 #endif
         contact.shutdown();

@@ -70,6 +70,53 @@ bool graphColumn(uint tail,uint count,float2 xz,float2 range,out float anchor) {
     return weight>=254.9999;
 }
 
+// Certify the whole halo in field space, once per distinct XZ tap.
+// Each row is saturate(nonnegative weight * sample), concave on [0,1].
+// For aligned trilinear grids the sum after filtering is therefore at
+// least the filtered sum. If every tap is opaque, the whole footprint is.
+// Reject unsupported grids, holes and edits instead of guessing at support.
+bool graphOpaqueColumn(uint tail,uint count,float4 grid,int2 cell,int2 ys) {
+    float weight=0;
+    [loop] for(uint i=0;i<count;i++) {
+        uint4 row=Fields.Load4(tail+32+16*i);
+        if(row.y || (row.w&256u)) return false;
+        uint header=tail+4*row.x;
+        uint4 info=Fields.Load4(header+16);
+        if(!info.z || !info.y || any(asfloat(Fields.Load4(header))!=grid)) return false;
+        uint base=tail+4*info.z;
+        uint tile=geoFind(int3(cell.x>>4,0,cell.y>>4),info.w,base+16);
+        if(!tile) return false;
+        uint2 data=Fields.Load2(tail+4*tile+8*((cell.x&15)+16*(cell.y&15)));
+        if(data.x==0xff7fffffu) return false;
+        float3 band=asfloat(Fields.Load3(base));
+        float2 dy=(grid.y-asfloat(data.x))+(float2(ys)+.5)*grid.w;
+        if(min(dy.x+band.x,band.y-dy.y)<band.z) return false;
+        [branch] if(info.x) {
+            [loop] for(int y=ys.x>>2;y<=(ys.y>>2);y++)
+                if(geoFind(int3(cell.x>>2,y,cell.y>>2),info.x,header+48)) return false;
+        }
+        weight+=min(255.,float(data.y&255u)*asfloat(row.z));
+    }
+    return weight>=255.;
+}
+
+bool graphOpaqueHalo(uint tail,uint count,uint lane,float3 corner,float pitch) {
+    float4 grid=asfloat(Fields.Load4(tail+4*Fields.Load(tail+32)));
+    float3 low=(corner-5.*pitch-grid.xyz)/grid.w-.5;
+    float3 high=(corner+8.*pitch-grid.xyz)/grid.w-.5;
+    // Keep the signed ranges narrow and bound work for coarse requests.
+    if(any(abs(low)>16777216.) || any(abs(high)>16777216.)) return false;
+    int3 first=int3(floor(low)),last=int3(floor(high))+1;
+    int3 extent=last-first+1;
+    if(any(extent>16)) return false;
+    uint width=uint(extent.x);
+    [loop] for(uint i=lane;i<width*uint(extent.z);i+=64u) {
+        int2 cell=first.xz+int2(i%width,i/width);
+        if(!graphOpaqueColumn(tail,count,grid,cell,int2(first.y,last.y))) return false;
+    }
+    return true;
+}
+
 GraphSite graphClassify(uint lane,uint3 local,float3 world,float3 corner,float pitch) {
     GraphSite site=(GraphSite)0;
     uint tail=4*Fields.Load(68);
@@ -104,22 +151,15 @@ GraphSite graphClassify(uint lane,uint3 local,float3 world,float3 corner,float p
     bool full=graphOpaque==64;
     site.mode=full ? 2u : (site.covered ? 1u : 0u);
     [branch] if(full && (flags&3u)) {
-        // Full pages are opaque at all 64 samples. First prove the core
-        // columns for projection. The detail stencil separately requires
-        // four neighboring samples and one trilinear guard sample.
-        if(local.y==0 && !graphColumn(tail,count,world.xz,corner.y+float2(0,3)*pitch,site.height))
-            InterlockedAnd(graphAllowed,0u);
-        GroupMemoryBarrierWithGroupSync();
-        uint allowed=graphAllowed;
-        [branch] if(allowed&1u) {
-            [loop] for(uint n=lane;n<196;n+=64) {
-                float2 xz=corner.xz+(float2(n%14,n/14)-5.)*pitch;
-                float unused;
-                if(!graphColumn(tail,count,xz,corner.y+float2(-5,8)*pitch,unused)) {
-                    InterlockedAnd(graphAllowed,~1u);
-                    break;
-                }
-            }
+        // Projection and geological rejection are independent. No lane
+        // branches on graphAllowed while other lanes can still modify it.
+        [branch] if((flags&2u) && local.y==0) {
+            if(!graphColumn(tail,count,world.xz,corner.y+float2(0,3)*pitch,site.height))
+                InterlockedAnd(graphAllowed,~2u);
+        }
+        [branch] if(flags&1u) {
+            if(!graphOpaqueHalo(tail,count,lane,corner,pitch))
+                InterlockedAnd(graphAllowed,~1u);
         }
         GroupMemoryBarrierWithGroupSync();
         site.skip=(graphAllowed&1u)!=0;

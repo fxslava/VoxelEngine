@@ -421,8 +421,12 @@ public:
                 for(const auto& desc:visible) {
                     auto& stream=current[desc.id];
                     stream=std::move(active[desc.id]);
-                    const auto stats=field::library().stats(desc.id);
+                    auto stats=field::library().stats(desc.id);
                     const U budget=std::min(share,desc.gpuPages);
+                    // The implicit sheet does not enumerate its entire 3D
+                    // support. Reserve bounded atlas tiles for the local plan.
+                    if(auto base=field::library().heightfield(desc.id);base && base->grid)
+                        stats.pages=stats.constants+budget+1;
                     if(!stream || !stream->fits(desc,stats,budget)) {
                         auto previous=std::move(stream);
                         stream=std::make_shared<FieldStream>(ctx.device,desc,stats,budget);

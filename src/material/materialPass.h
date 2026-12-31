@@ -757,8 +757,8 @@ class MaterialPass {
         fieldSource.sync(settings,stack.surfaces.empty()?0:sg::revision());
         if(fieldSource.surface.stream(eye.x,eye.z,[&](auto lo,auto hi){fieldSource.invalidateSurface(settings,lo,hi);})) {
             ++fieldSource.generation;
-            if(std::getenv("ISOLITH_GEO_AUDIT")) LOG_INFO("[MaskStream] frame {} snapshot {} bytes",
-                frame,fieldSource.surface.words.size()*4);
+            if(std::getenv("ISOLITH_MASK_TRACE")) LOG_INFO("[MaskStream] frame {} snapshot {} bytes {} rings",
+                frame,fieldSource.surface.words.size()*4,frames.size());
         }
         ID3D12PipelineState* ready=nullptr;
         // Disabled or erased layers drain through BrushFirst. Retain the

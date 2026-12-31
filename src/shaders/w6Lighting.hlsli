@@ -53,6 +53,18 @@ bool w6Filter(float3 world,uint lod,out W6Material result) {
         if(opposite==~0u)return false;
     }
 #endif
+#ifdef W6_RESOLVE_ONLY
+#ifdef W6_COAT_BUFFER
+#define W6_SHEET_FILTER
+#endif
+#else
+#define W6_SHEET_FILTER
+#endif
+#ifdef W6_SHEET_FILTER
+    float sheetMass=0;
+    float4 band=0;
+    float3 sheetDelta=0;
+#endif
     // Share an owner for taps in the same 4^3 payload. A boundary sample
     // fetches the neighbor's own payload, with no privately duplicated halo.
     [loop] for(uint i=0;i<8;i++) {
@@ -94,7 +106,13 @@ bool w6Filter(float3 world,uint lod,out W6Material result) {
             uint tapIndex=storage>=4u ? local.x+4*local.z : index;
             uint2 packed=W6_COAT_BUFFER.Load2(W6_COAT_OFFSET+(slot*64+tapIndex)*8);
             float4 coat=w6Bytes(packed.x);
-            if(coat.a>0) color.rgb=pow(coat.rgb,2.2);
+            if(storage==6u) {
+                // Interpolate the original altitude before the depth test,
+                // independent of the Y spacing of the resident 3D atlas.
+                band+=weight*asfloat(W6_COAT_BUFFER.Load4(W6_COAT_OFFSET+slot*512+128+16*tapIndex));
+                sheetMass+=weight;
+                sheetDelta+=weight*(pow(coat.rgb,2.2)-color.rgb);
+            } else if(coat.a>0) color.rgb=pow(coat.rgb,2.2);
 #ifdef GRASS_AUDIT
             result.coated+=weight*coat.a;
 #endif
@@ -123,6 +141,28 @@ bool w6Filter(float3 world,uint lod,out W6Material result) {
 #endif
         result.light+=w6Bytes(bits.w)*weight;
     }
+#ifdef W6_SHEET_FILTER
+    if(sheetMass>0) {
+        band/=sheetMass;
+        float delta=world.y-band.x;
+        // The visible mesh and the material cache filter independently.
+        // Allow for the coarse horizontal footprint at distance. No change
+        // to authored thickness, fine sampling or the geological payload.
+        float uncertainty=min(6.,max(0.,w6Grid.w*float(1u<<lod)-.5));
+        float coverage=saturate((min(delta+band.y,band.z-delta)+uncertainty)/
+                                max(band.w+.35*uncertainty,.0001));
+        result.color.rgb+=sheetDelta*coverage;
+#ifdef GRASS_AUDIT
+        result.coated-=sheetMass*(1-coverage);
+#endif
+#ifndef W6_RESOLVE_ONLY
+        float scale=saturate(1-sheetMass*(1-coverage)/max(result.coating.a,1e-6));
+        result.coating*=scale;
+        result.finish*=scale;
+#endif
+    }
+#undef W6_SHEET_FILTER
+#endif
     return true;
 }
 

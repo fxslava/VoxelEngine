@@ -16,7 +16,7 @@ from w151_metrics import SCOPES, dist, timings
 from w17_vegetation import HOME, SLOT, prepare, read, sky, write
 
 SCOPES.update({'Deferred composition':'composition','Lighting_Pass':'lighting','Material_Residency':'material'})
-START, FPS, SAMPLES = 1300, 30, 180
+START, FPS, SAMPLES = 2750, 30, 180
 OVERVIEW = (0., 2130., -320., 1.45)
 GROUND = (-99.4, 35.9, 14., .56)
 LABELS = {'O':'original-replace', 'S':'scans', 'V':'scans-vista'}
@@ -128,7 +128,9 @@ def run(case,report,width):
     color = doc['proceduralMaterials']['colors'][0]
     color.update(enabled=case=='O')
     if case=='O':
-        color.update(blend=3,chroma=1,luminance=1)
+        # Reference only. Keep the full original pigment visible at sparse
+        # aerial LOD taps on either side of the exterior.
+        color.update(blend=3,chroma=1,luminance=1,reach=64.,falloff=.05)
     vista = case in 'VT'
     doc['virtualMaterial']['vegetation'] = vista
     write(scene,doc)
@@ -138,7 +140,7 @@ def run(case,report,width):
                DISTRIBUTIONS=HOME/'assets/distributions',VEGETATION_TILE=tile,MATERIAL_TRACE=out/'materials.csv')
     if case!='O':
         cfg.update(COATING=1,SPATIAL_PAIRS=1,COATING_GRAPH='assets/materials/FullMountain.isograph',
-                   FULL_MOUNTAIN=HOME/'assets/materials/FullMountain.bin',SURFACE_EXECUTION=1)
+                   MASK_TRACE=1,FIELD_CASE="D",FULL_MOUNTAIN=HOME/'assets/materials/FullMountain.bin',SURFACE_EXECUTION=1)
     if vista:
         cfg.update(GRASS_PROFILE=1,GRASS_TRACE=out/'grass.csv')
     if case=='V':

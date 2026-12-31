@@ -115,12 +115,59 @@ bool graphOpaqueHalo(uint tail,uint count,uint lane,float3 corner,float pitch) {
     return true;
 }
 
+// At distant LODs an XYZ tap can miss the entire finite coating. Keep
+// geology in the slot and evaluate the coating at its captured height.
+// w6Filter tests the vertical interval at the receiver after interpolation.
+bool graphDistant(uint tail,float3 corner,float pitch) {
+    uint occupancy=Fields.Load(tail+28);
+    if(!occupancy || pitch<.22) return false;
+#ifdef GEO_AUTHORED
+    if(Fields.Load(4*Fields.Load(64)+12)) return false;
+#endif
+    uint header=tail+4*Fields.Load(tail+32);
+    float4 grid=asfloat(Fields.Load4(header));
+    uint tiles=tail+4*Fields.Load(header+24);
+    int side=int(Fields.Load(tiles+12))/32;
+    float2 q=(corner.xz-grid.xz)/(128*grid.w);
+    int2 lo=clamp(int2(floor(q-pitch/(128*grid.w))),0,side-1);
+    int2 hi=clamp(int2(floor(q+4*pitch/(128*grid.w))),0,side-1);
+    [loop] for(int z=lo.y;z<=hi.y;z++) [loop] for(int x=lo.x;x<=hi.x;x++)
+        if(Fields.Load(tail+4*(occupancy+x+side*z))) return false;
+    return true;
+}
+
 GraphSite graphClassify(uint lane,uint3 local,float3 world,float3 corner,float pitch) {
     GraphSite site=(GraphSite)0;
     uint tail=4*Fields.Load(68);
     if(!tail) return site;
     uint4 box=Fields.Load4(tail);
     float3 lo=asfloat(box.xyz),hi=asfloat(Fields.Load3(tail+16));
+    if(any(corner>hi+pitch) || any(corner+4*pitch<lo)) return site;
+    [branch] if(graphDistant(tail,corner,pitch)) {
+        if(!lane) graphCovered=0;
+        GroupMemoryBarrierWithGroupSync();
+        if(local.y==0) {
+            uint header=tail+4*Fields.Load(tail+32);
+            float4 grid=asfloat(Fields.Load4(header));
+            uint tiles=tail+4*Fields.Load(header+24);
+            int2 q=int2(floor((world.xz-grid.xz)/grid.w));
+            int extent=4*int(Fields.Load(tiles+12));
+            uint2 sampleData=vfGridColumn(tiles,0,clamp(q,0,extent-1),grid.w);
+            site.height=asfloat(sampleData.x);
+            float4 packed=vfUnpack(sampleData.y);
+            site.normal=normalize(2*packed.yzw-1);
+            site.mask.xy=float2(packed.x,1-packed.x);
+            site.coverage=1;
+            float reach=2*pitch+max(asfloat(Fields.Load(tiles)),asfloat(Fields.Load(tiles+4)));
+            if(site.height>=corner.y-reach && site.height<=corner.y+3*pitch+reach)
+                InterlockedAdd(graphCovered,1);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        site.projected=graphCovered>0;
+        site.covered=site.projected?16u:0u;
+        site.mode=site.projected?6u:0u;
+        return site;
+    }
     if(any(corner>hi) || any(corner+3*pitch<lo)) return site;
     uint flags=Fields.Load(72);
     if(!lane) {
@@ -179,6 +226,12 @@ void graphBake(uint slot,uint lane,float3 world,int lod,float pitch,uint seed,in
         origin.y=site.height;
         coord.y=0;
         lane=(lane&3u)+4*(lane>>4);
+        if(site.mode==6u) {
+            uint tail=4*Fields.Load(68);
+            uint tiles=tail+4*Fields.Load(tail+4*Fields.Load(tail+32)+24);
+            uint address=graphViews.w+slot*512+128+16*lane;
+            RWRawBuffers[graphViews.z].Store4(address,uint4(asuint(site.height),Fields.Load3(tiles)));
+        }
     }
     float coverage=site.coverage;
     uint2 fragment=0;

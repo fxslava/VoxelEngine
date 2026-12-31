@@ -170,6 +170,29 @@ public:
         for(auto& [id,m]:masks) {
             m.appendHybrid(words);
         }
+        // Only an unmodified complementary pair on the same immutable
+        // exterior can use receiver-tested coarse sheets. Exclude the local
+        // footprint of every explicit brick, including erased overrides.
+        words[7]=0;
+        if(active.size()==2) {
+            auto& a=masks.at(active[0]->field);
+            auto& b=masks.at(active[1]->field);
+            auto eligible=[](const Mask& m,const Row& r,unsigned input){
+                return m.base && m.base->grid && m.base->secondary==bool(input) &&
+                    m.desc.filter==core::fields::Filter::Linear && r.surfaceInput==input &&
+                    r.channel==0 && r.weight==1 && r.surfaceNormals && !r.invert;
+            };
+            if(eligible(a,*active[0],0) && eligible(b,*active[1],1) && a.tiles==b.tiles) {
+                const U side=a.base->grid->cells/32;
+                const U first=U(words.size());
+                words[7]=first;
+                words.resize(first+side*side);
+                for(const auto* m:{&a,&b}) for(const auto& [key,page]:m->pages) {
+                    if(key.x>=0 && key.z>=0 && U(key.x/32)<side && U(key.z/32)<side)
+                        words[first+U(key.x/32)+side*U(key.z/32)]=1;
+                }
+            }
+        }
         size_t dst=8;
         for(const auto* r:active) {
             auto& m=masks.at(r->field);

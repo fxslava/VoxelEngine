@@ -25,7 +25,7 @@ public:
         const bool replaced=document!=pm::document();
         const bool shader=revision!=program || stack.surfaceGraph!=path;
         const bool edited=rows!=prior;
-        bool upload=replaced || shader || edited;
+        bool upload=replaced || edited;
         if(replaced) masks.clear();
         if(!replaced && (shader || edited)) {
             // Invalidate both endpoints of a mask reassignment, including
@@ -35,7 +35,7 @@ public:
                     if(shader || std::find(b.begin(),b.end(),r)==b.end())
                         StackUpload::invalidateLayer(r,dirty);
             };
-            include(prior,rows);
+            if(edited) include(prior,rows);
             include(rows,prior);
         }
         std::set<Id> refresh;
@@ -46,16 +46,21 @@ public:
                 continue;
             }
             for(const auto& r:rows) if(r.enabled && r.weight>0 && r.field==change.id) {
-                dirty(change.lo,change.hi);
+                // A newly generated field reports creation as a global
+                // change. Rebinding already covers its entire sparse support.
+                if(!edited || std::find(prior.begin(),prior.end(),r)!=prior.end())
+                    dirty(change.lo,change.hi);
                 refresh.insert(r.field);
                 upload=true;
                 break;
             }
         }
-        if(!upload) return false;
+        // Runtime parameter, texture and code revisions change results, not
+        // the sparse mask payload. Keep all retired ring uploads reusable.
         program=revision;
-        document=pm::document();
         path=stack.surfaceGraph;
+        if(!upload) return false;
+        document=pm::document();
         prior=rows;
         const bool was=!words.empty();
         words.clear();

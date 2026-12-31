@@ -86,6 +86,7 @@ class MaterialPass {
     static constexpr auto readback=D3D12_HEAP_TYPE_READBACK;
     struct Record {
         U frame=0,requested=0,active=0,hits=0,generated=0,pending=0,traffic=0,overflows=0;
+        U graphActive=0,surfaceBytes=0,surfaceMaskBytes=0;
         float micros=0;
         U repaired=0,patches=0;
         U chunks=0,spillChunks=0,spillPages=0,cleared=0;
@@ -349,7 +350,7 @@ class MaterialPass {
                    "decode,reset,edit_regions,policy,target_us,available_us,estimate_us,prior_grant,raw_grant,limit_grant,"
                    "deadband_grant,ramped_grant,supply,current_misses,retained_misses,camera_jobs,current_jobs,support_jobs,"
                    "dirty_candidates,renew_limit,support_reserve,dirty_evicted,edit_dispatch_us,camera_charge_us,"
-                   "camera_bake_us_per_page,camera_charge_us_per_page,retire_estimate_before_us,retire_estimate_after_us\n";
+                   "camera_bake_us_per_page,camera_charge_us_per_page,retire_estimate_before_us,retire_estimate_after_us,graph_active,surface_bytes,surface_mask_bytes\n";
         }
         if(traceTerrainOwners() && (!trace.is_open() || !inspect))
             throw std::runtime_error("ISOLITH_GEO_OWNERS requires material coverage and trace");
@@ -556,7 +557,8 @@ class MaterialPass {
                  <<','<<r.dirtyCandidates<<','<<r.renew<<','<<r.reserve
                  <<','<<(gpuDriven?r.dirtyCandidates-r.refreshed-r.editStats[1]:0u)
                  <<','<<r.editDispatchUs<<','<<charge<<','<<(pages?r.cameraUs/pages:0.f)
-                 <<','<<(pages?charge/pages:0.f)<<','<<r.priorEstimate<<','<<r.nextEstimate;
+                 <<','<<(pages?charge/pages:0.f)<<','<<r.priorEstimate<<','<<r.nextEstimate
+                 <<','<<r.graphActive<<','<<r.surfaceBytes<<','<<r.surfaceMaskBytes;
             trace<<'\n';
         }
         r={};
@@ -885,7 +887,15 @@ class MaterialPass {
     }
 #endif
     void generate(List* cmd,Ring& f,U slot,const Batch& b){
-        if(!b.count)return;
+        if(!b.count) {
+#ifdef VOXEL_DX12_ONLY
+            if(coatingBake && resetCoverage && wave6::settings.geology) {
+                beginCoating(cmd);
+                endCoating(cmd);
+            }
+#endif
+            return;
+        }
         U bytes=0;
         for(auto u:atlas.updates)bytes+=2*u.count;
         f.row.traffic+=bytes+b.count*sizeof(wave6::Job);
@@ -1223,6 +1233,9 @@ public:
             f.row.lodBias=s.lodBias; f.row.refinement=s.refinement; f.row.octaves=s.octaves;
 #ifdef VOXEL_DX12_ONLY
             f.row.generator=traceP7a?2u:1u;
+            f.row.graphActive=s.geology && coatingBake;
+            f.row.surfaceBytes=U(coatings.getSize());
+            f.row.surfaceMaskBytes=U(4*fieldSource.surface.words.size());
             f.row.stackBytes=U(4*(fieldSource.stack.words.size()+vegetation.words.size()));
             f.row.editRegions=f.editCount;
 #endif

@@ -62,6 +62,7 @@ class MaterialPass {
     const U surfaceMode=core::graphicsOption("ISOLITH_SURFACE_EXECUTION",1,0,7);
     const bool auditBake=gpuDriven && std::getenv("ISOLITH_MATERIAL_TRACE") &&
                          core::graphicsOption("ISOLITH_BAKE_AUDIT",0,0,1);
+    const U auditThrough=core::graphicsOption("ISOLITH_BAKE_AUDIT_END",1000000,1,1000000);
     static constexpr U timeQueries=16, timingBytes=timeQueries*8+8;
     static constexpr U auditOffset=timingBytes+16, auditBytes=32;
     std::ofstream motionBands,policyLog;
@@ -132,6 +133,7 @@ class MaterialPass {
         std::vector<rhi::bindlessIndex> jobSlices;
         rhi::bindlessIndex fieldView,repairView;
         uint64_t fieldRevision=0, vegetationRevision=0;
+        bool auditEnabled=false;
         Buffer foliageStaging, foliage;
         rhi::bindlessIndex foliageView,foliageUpload;
 #endif
@@ -473,7 +475,7 @@ class MaterialPass {
             r.editUs=count>cameraJobs?duration(4):0;
             r.invalidateUs=f.editCount?duration(6):0;
             r.gpuPlanUs=duration(8);
-            if(auditBake) {
+            if(auditBake && r.frame<=auditThrough) {
                 r.vistaReplayUs=duration(10);
                 r.geologyReplayUs=duration(12);
                 r.substrateReplayUs=duration(14);
@@ -854,7 +856,9 @@ class MaterialPass {
         f.row.traffic+=bytes;
     }
     void uploadFields(Ring& f) {
-        if(f.fieldRevision==fieldSource.generation) return;
+        const bool audit=auditBake && f.row.frame<=auditThrough;
+        if(f.fieldRevision==fieldSource.generation && f.auditEnabled==audit) return;
+        f.auditEnabled=audit;
         const auto& tail=fieldSource.stack.words;
         const auto& masks=fieldSource.surface.words;
         const size_t count=fieldSource.words.size()+tail.size()+masks.size();
@@ -864,7 +868,7 @@ class MaterialPass {
         auto dst=static_cast<U*>(f.fields.map());
         memcpy(dst,fieldSource.words.data(),fieldSource.words.size()*4);
         dst[18]=surfaceMode;
-        dst[19]=auditBake ? stageWrite.index : 0u;
+        dst[19]=audit ? stageWrite.index : 0u;
         if(!tail.empty()) memcpy(dst+fieldSource.words.size(),tail.data(),tail.size()*4);
         if(!masks.empty()) memcpy(dst+fieldSource.words.size()+tail.size(),masks.data(),masks.size()*4);
         f.fields.unmap();

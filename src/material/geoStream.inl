@@ -96,6 +96,7 @@ void executeStream(rhi::d3d12CommandList& list,Ring& target,U listUav,bool reset
         cmd->ExecuteIndirect(stream.signature.Get(),1,stream.args.getNative(),offset,nullptr,0);
     };
     const bool timing=target.row.decision.targetUs!=0;
+    const bool replay=auditBake && target.row.frame<=auditThrough;
     auto stamp=[&](U i) {
         if(timing) cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,target.row.queryIndex+i);
     };
@@ -131,7 +132,7 @@ void executeStream(rhi::d3d12CommandList& list,Ring& target,U listUav,bool reset
     barrier(cmd,stream.args.getNative(),write,indirect);
     barrier(cmd,stream.jobs.getNative(),write,csRead);
     barrier(cmd,pool.getNative(),psRead,write);
-    if(auditBake) {
+    if(replay) {
         cmd->CopyBufferRegion(stageCounters.getNative(),0,zeroCounters.getNative(),0,auditBytes);
         barrier(cmd,stageCounters.getNative(),copyDst,write);
     }
@@ -157,7 +158,7 @@ void executeStream(rhi::d3d12CommandList& list,Ring& target,U listUav,bool reset
     }
     // Diagnostic replays use identical job IDs and stores. Camera and
     // BrushFirst policy timing above only includes the production dispatch.
-    if(auditBake && timing) {
+    if(replay && timing) {
         for(U phase=1;phase<=3;++phase) {
             sync();
             const U encoded=stream.jobRead.index|(phase<<28);
@@ -169,7 +170,7 @@ void executeStream(rhi::d3d12CommandList& list,Ring& target,U listUav,bool reset
             stamp(9+2*phase);
         }
     }
-    if(auditBake) {
+    if(replay) {
         barrier(cmd,stageCounters.getNative(),write,copySrc);
         cmd->CopyBufferRegion(target.time.getNative(),auditOffset,stageCounters.getNative(),0,auditBytes);
         barrier(cmd,stageCounters.getNative(),copySrc,copyDst);
@@ -206,7 +207,7 @@ void executeStream(rhi::d3d12CommandList& list,Ring& target,U listUav,bool reset
         stamp(3);
         if(timing) {
             auto* retired=target.time.getNative();
-            cmd->ResolveQueryData(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,target.row.queryIndex,auditBake?timeQueries:10u,retired,0);
+            cmd->ResolveQueryData(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,target.row.queryIndex,replay?timeQueries:10u,retired,0);
             barrier(cmd,stream.plan.getNative(),write,copySrc);
             cmd->CopyBufferRegion(retired,timeQueries*8,stream.plan.getNative(),0,4);
             cmd->CopyBufferRegion(retired,timeQueries*8+4,stream.plan.getNative(),68,4);

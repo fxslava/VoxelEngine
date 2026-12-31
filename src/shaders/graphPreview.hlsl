@@ -23,7 +23,7 @@ void Bake(uint3 pixel:SV_DispatchThreadID) {
         n=normalize(float3(-1.68*cos(t),1,.91*sin(7*q.y)-2.52*cos(t)*cos(3*q.y)));
     }
     float rock=smoothstep(-.45,.45,p.x+.23*sin(5*p.z)+.13*n.y);
-    MaterialContext c={p*2.65,n,0,5.3/384,float4(1-rock,rock,0,0),123u};
+    MaterialContext c={p*2.65,n,0,5.3/384,float4(1-rock,rock,0,0),123u,int3(0,0,0),float3(0,0,0),0};
     SurfaceMaterial m=EvaluateMaterial(c);
     float3 l=normalize(float3(-.6,1,.53));
     float3 v=vbIdx==1?float3(0,0,1):float3(0,1,0);

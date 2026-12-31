@@ -169,6 +169,8 @@ float Probe{self.run_id}(float factor)
     return {expression};
 }}
 """
+        if label == "boundary":
+            text = '#include "Projection.hlsl"\n' + text
         (self.evidence / (label+".hlsl")).write_text(text, encoding="utf-8")
         atomic_write(self.asset, text)
         self.log(source=label, expression=expression)
@@ -265,6 +267,23 @@ float Probe{self.run_id}(float factor)
         self.command("open", path=instance)
         actual = self.frame("instance", after="original", expected_key=plain["key"])
         check(actual["sha256"] == texture["sha256"], "Instance override failed to round-trip")
+        # A real GPU shader probes signed coordinates beyond 24 bits, two
+        # representations of one site, and excluded projection inputs.
+        self.command("open", path=self.graph)
+        self.source("boundary", """
+            all(sgPriority(0, float3(1,0,1), 4, .1) == 0)
+            && all(sgPriority(float3(0,1,0), float3(1,0,1), 4, .1) == float3(0,1,0))
+            && sgPriority(float3(1.e-6,1,0), float3(1,0,0), 4, .1).x < .001
+            && abs(frac(sgLatticePhase(int3(67108865,0,0),float3(factor,0,0)))-.25)<.001
+            && abs(frac(sgLatticePhase(int3(-67108865,0,0),float3(factor,0,0)))-.75)<.001
+            && abs(frac(sgLatticePhase(int3(134217730,0,0),float3(factor*.5,0,0)))-.25)<.001
+            ? 1 : 0""")
+        try:
+            valid = self.frame("boundary", after="instance", changed_key=True)
+            check(valid["sha256"] == baseline["sha256"], "GPU blend or lattice identity failed")
+        finally:
+            self.source("recovered", "factor * 0.2")
+        self.frame("recovered", after="boundary", expected_key=plain["key"])
         check(digest(exe.read_bytes()) == before, "Editor executable changed during qualification")
         check(digest(graph_file.read_bytes()) == self.result["saved_sha256"], "Draft edits mutated disk")
         self.result["view"] = dict(geometry="plane", channel="albedo", width=384, height=384,

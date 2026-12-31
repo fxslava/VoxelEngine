@@ -30,7 +30,7 @@ float sgLerp(float a, float b, float t) { return lerp(a,b,t); }
 float sgSmoothstep(float lo, float hi, float x) { return smoothstep(lo,hi,x); }
 
 // @node id="Math.Remap" name="Remap" category="Math"
-float sgRemap(float x, float a, float b, float c, float d) { return lerp(c,d,(x-a)/max(1e-8,b-a)); }
+float sgRemap(float x, float a, float b, float c, float d) { return abs(b-a)<1e-8 ? c : lerp(c,d,(x-a)/(b-a)); }
 
 // @node id="Parameter.Scalar" name="Scalar Parameter" category="Parameters"
 float sgScalar(float value) { return value; }

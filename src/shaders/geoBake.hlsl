@@ -53,7 +53,7 @@ void Bake(uint3 group:SV_GroupID,uint threadID:SV_GroupIndex) {
     s.albedo=terrainColor(s.albedo,p);
 #endif
 #ifdef ISOLITH_GRAPH
-    graphBake(meta.x,lane,grid.xyz+float3(k.xyz*4)*pitch,p,k.w,pitch,meta.y);
+    graphBake(meta.x,lane,grid.xyz+float3(k.xyz*4)*pitch,p,k.w,pitch,meta.y,coord,grid.xyz);
 #endif
     uint address=64*meta.x+lane;
     uint color=geoPack(float4(pow(saturate(s.albedo),1./2.2),0))|(s.paletteID<<24);

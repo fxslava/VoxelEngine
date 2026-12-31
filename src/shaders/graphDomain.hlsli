@@ -6,6 +6,10 @@ struct MaterialContext {
     float footprint;
     float4 mask;
     uint seed;
+    // The page lattice remains exact even where adjacent float positions coincide.
+    int3 site;
+    float3 origin;
+    float spacing;
 };
 struct SurfaceMaterial {
     float3 albedo;

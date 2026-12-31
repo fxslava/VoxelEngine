@@ -41,7 +41,7 @@ groupshared uint graphCovered;
 groupshared uint graphOpaque;
 // The separate plane shares exactly the 3D slot lifetime and key. Header
 // words classify the resident brick, never its projected screen footprint.
-void graphBake(uint slot,uint lane,float3 corner,float3 world,int lod,float pitch,uint seed) {
+void graphBake(uint slot,uint lane,float3 corner,float3 world,int lod,float pitch,uint seed,int3 site,float3 origin) {
     uint tail=4*Fields.Load(68);
     if(!graphViews.w || !tail) return;
     uint4 box=Fields.Load4(tail);
@@ -57,6 +57,9 @@ void graphBake(uint slot,uint lane,float3 corner,float3 world,int lod,float pitc
     ctx.lod=lod;
     ctx.footprint=pitch;
     ctx.seed=seed;
+    ctx.site=site;
+    ctx.origin=origin;
+    ctx.spacing=pitch;
     float3 axis=0;
     [loop] for(uint i=0;i<min(box.w,8u);++i) {
         uint4 row=Fields.Load4(tail+32+16*i);

@@ -2453,7 +2453,8 @@ namespace editor {
                 }
             }
             if (!runOptions.captureDir.empty() &&
-                ((std::getenv("ISOLITH_AUDIT_SEQUENCE") && frame%15==0) ||
+                (std::getenv("ISOLITH_SCRIPT_CAPTURE_ONLY") ? terrainScript.consumeCapture() :
+                 (std::getenv("ISOLITH_AUDIT_SEQUENCE") && frame%15==0) ||
                  terrainScript.consumeCapture() ||
                  (std::getenv("ISOLITH_GEO_EDIT_CAPTURES") && (frame==140 || frame==146 || frame==247 || frame==253 || frame==327 || frame==333)) ||
 #ifdef VOXEL_DX12_ONLY

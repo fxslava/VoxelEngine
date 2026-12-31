@@ -36,16 +36,23 @@ float grassMaterialLevel(float3 pos) {
 
 // Read the same trilinear footprint as deferred lighting. Missing taps
 // simply leave the coarse field in control. No feedback or page admission.
-bool refineRoot(float3 pos,inout float3 rgb) {
+bool refineRoot(float3 pos,inout float3 rgb,out float covered) {
+    covered=0;
     float level=grassMaterialLevel(pos);
     uint lod=uint(level)+terrainRefinement;
     W6Material fine,coarse;
     if(!w6Filter(pos,lod,fine)) return false;
     float f=frac(level);
     float3 value=fine.color.rgb;
+#ifdef GRASS_AUDIT
+    covered=fine.coated;
+#endif
     if(f>0) {
         if(!w6Filter(pos,lod+1,coarse)) return false;
         value=lerp(value,coarse.color.rgb,smoothstep(0,1,f));
+#ifdef GRASS_AUDIT
+        covered=lerp(covered,coarse.coated,smoothstep(0,1,f));
+#endif
     }
     rgb=lerp(rgb,value,materialRefinement);
     return true;
@@ -77,7 +84,11 @@ uint bakeGrassRoot(Instance plant,uint rootXZ,uint old,inout uint3 samples,
     }
     bool refined=false;
     [branch] if(materialRefinement>0 && w6Grid.w>0 && !rejected) {
-        refined=refineRoot(pos,rgb);
+        float covered;
+        refined=refineRoot(pos,rgb,covered);
+#ifdef GRASS_AUDIT
+        if(refined && covered>0) InterlockedAdd(stats[44],1);
+#endif
         pending=pending || !refined;
         if(!refined) InterlockedAdd(stats[35],1);
     }

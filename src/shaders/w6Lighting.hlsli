@@ -13,6 +13,9 @@ struct W6Material {
     float4 masks;    // metal, AO, coat, coat roughness
     float4 light;    // linear emission, transmission
     uint slot;
+#ifdef GRASS_AUDIT
+    float coated;
+#endif
 #ifndef W6_RESOLVE_ONLY
     float rawHeight;
     uint palette;
@@ -90,6 +93,9 @@ bool w6Filter(float3 world,uint lod,out W6Material result) {
             uint2 packed=W6_COAT_BUFFER.Load2(W6_COAT_OFFSET+(slot*64+index)*8);
             float4 coat=w6Bytes(packed.x);
             if(coat.a>0) color.rgb=pow(coat.rgb,2.2);
+#ifdef GRASS_AUDIT
+            result.coated+=weight*coat.a;
+#endif
 #ifndef W6_RESOLVE_ONLY
             substance=1.-coat.a;
             uint b=packed.y;

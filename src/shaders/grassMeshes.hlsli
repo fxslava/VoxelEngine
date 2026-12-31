@@ -88,8 +88,9 @@ void MeshVisibility(uint3 group : SV_GroupID,uint lane : SV_GroupIndex) {
         terrain=lerp(terrain,edit.rgb,edit.a);
     }
     // Reuse the blade filter for mesh and billboard tint, before local paint.
+    float covered;
     [branch] if(coatingOffset && materialRefinement>0 && w6Grid.w>0 && asfloat(fieldEdits.Load(meshRule+128))>0)
-        refineRoot(root.pos,terrain);
+        refineRoot(root.pos,terrain,covered);
     float4 paint=distributionPaint(meshRule,root.pos);
     uint record=4*patchCount+8*(group.x*256+lane);
     refs[record]=asuint(root.pos.x);

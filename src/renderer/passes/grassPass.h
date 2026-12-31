@@ -381,7 +381,7 @@ class GrassPass {
         meshArgs=allocate(meshArguments,D3D12_HEAP_TYPE_DEFAULT,L"Distribution counts");
     }
     U meshUploadOffset() const { return (chunkOffset+chunkCount*U(sizeof(grass::Chunk))+255u)&~255u; }
-    static constexpr U statsBytes=44*4;
+    static constexpr U statsBytes=45*4;
     U meshTraceOffset() const { return votes+statsBytes+3*argStride; }
 
     void planMeshes(Frame& f,uint8_t* upload) {
@@ -475,7 +475,7 @@ class GrassPass {
             trace<<",draw0,draw1,draw2";
             for(U i=0;i<3;++i) trace<<",resident"<<i<<",evicted"<<i<<",denied"<<i;
             trace<<",capacity0,capacity1,capacity2,indexed,instanceBytes,offscreenColor,offscreenFallback,blending,refineMiss";
-            trace<<",mesh0,mesh1,mesh2,billboards,meshBytes,meshLayers,densityPages,colorPages,admissionChunks,fieldUpdateUs,discoverUs,surfacePages,composed,tested,retired,cubeEvictions,empty,pressure,meshTriangles,anchorCount,anchorXor,anchorSum,deferred,downwardBlades,islandRoots,islandUp,islandDown,meshRuleSum";
+            trace<<",mesh0,mesh1,mesh2,billboards,meshBytes,meshLayers,densityPages,colorPages,admissionChunks,fieldUpdateUs,discoverUs,surfacePages,composed,tested,retired,cubeEvictions,empty,pressure,meshTriangles,anchorCount,anchorXor,anchorSum,deferred,downwardBlades,islandRoots,islandUp,islandDown,meshRuleSum,coatedRoots";
             trace<<'\n';
         }
     }
@@ -574,7 +574,7 @@ class GrassPass {
                 trace<<','<<triangles;
                 for(U i=36;i<39;++i) trace<<','<<v[votes/4+i];
                 trace<<','<<f.deferred<<','<<v[votes/4+39];
-                for(U i=40;i<44;++i) trace<<','<<v[votes/4+i];
+                for(U i=40;i<45;++i) trace<<','<<v[votes/4+i];
                 trace<<'\n';
             }
             f.readback->Unmap(0,nullptr);

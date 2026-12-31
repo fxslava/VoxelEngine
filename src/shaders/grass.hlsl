@@ -114,7 +114,7 @@ float3 rotateGrass(float4 q,float3 v) {
 void ResetGrass(uint3 tid:SV_DispatchThreadID) {
     uint i=tid.x;
     if(i<3*bitWords) bits[i]=0;
-    if(i<44) stats[i]=0;
+    if(i<45) stats[i]=0;
     if(i<3) {
         uint references=bladeCount[i]*(15u-6u*i);
         uint offset=i*(indexedDraw ? 20u : 16u);

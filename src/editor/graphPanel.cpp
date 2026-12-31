@@ -282,7 +282,7 @@ struct Probe {
             if (request.is_discarded()) return; // writer has not closed it yet
             in.close();
             if (!fs::remove(file, ec)) return;
-            response = {{"ok", true}, {"message", ""}};
+            response = {{"ok", true}, {"message", ""}, {"token", request.value("token", "")}};
             const string op = request.at("op").get<string>();
             response["op"] = op;
             const string id = request.value("id", "");
@@ -334,6 +334,7 @@ struct Probe {
         if (response.is_null()) return;
         response["path"] = doc.path.generic_string();
         response["graph"] = doc.graph.id;
+        response["dirty"] = doc.dirty;
         response["root"] = doc.graph.root;
         response["nodes"] = Json::object();
         response["edges"] = Json::array();

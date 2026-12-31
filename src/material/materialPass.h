@@ -7,6 +7,9 @@
 #ifdef VOXEL_DX12_ONLY
 #include "dxcompute/sectionClip.h"
 #include "material/geologySource.h"
+#ifdef ISOLITH_GRAPH_RUNTIME
+#include "graph/Runtime.h"
+#endif
 #include "material/vegetationUpload.h"
 #include "material/meadowTile.h"
 #include "core/assetInput.h"
@@ -140,6 +143,27 @@ class MaterialPass {
     rhi::bindlessIndex vegetationRead,vegetationWrite;
     rhi::bindlessIndex heightRead,heightWrite;
     ID3D12PipelineState *bake=nullptr,*detail=nullptr,*authoredBake=nullptr,*authoredDetail=nullptr;
+    ID3D12PipelineState* coatingBake=nullptr;
+    ID3D12PipelineState* bakePipeline() const {
+        return coatingBake ? coatingBake : (fieldSource.stack.active()?authoredBake:bake);
+    }
+    Buffer coatings,emptyCoverage;
+    rhi::bindlessIndex coatingRead,coatingWrite;
+    bool resetCoverage=false;
+    // Retain the plane with the material pass. Never rotate an in-flight UAV
+    // or allow untouched slots from an old binding to regain coverage.
+    void beginCoating(List* cmd) {
+        if(!coatingBake) return;
+        if(resetCoverage) {
+            barrier(cmd,coatings.getNative(),psRead,copyDst);
+            cmd->CopyBufferRegion(coatings.getNative(),0,emptyCoverage.getNative(),0,atlas.decoded.capacity()*4);
+            barrier(cmd,coatings.getNative(),copyDst,write);
+            resetCoverage=false;
+        } else barrier(cmd,coatings.getNative(),psRead,write);
+    }
+    void endCoating(List* cmd) {
+        if(coatingBake) barrier(cmd,coatings.getNative(),write,psRead);
+    }
     int activeGenerator=0;
     int quality=-1;
     float radius=0;
@@ -694,7 +718,37 @@ class MaterialPass {
             LOG_INFO("[Geology] allocation pool={} height={} table={}",alloc(pool),alloc(heights),alloc(table));
             LOG_INFO("[Geology] {} slots, {} bytes albedo/detail and {} bytes heights",slots,pool.getSize(),heights.getSize());
         }
+#ifdef ISOLITH_GRAPH_RUNTIME
+        const auto& stack=isolith::materials::current();
+        if(!stack.surfaces.empty() && sg::assigned()!=stack.surfaceGraph) sg::assign(stack.surfaceGraph);
+        fieldSource.sync(settings,stack.surfaces.empty()?0:sg::revision());
+        ID3D12PipelineState* ready=nullptr;
+        if(!fieldSource.surface.words.empty()) {
+            const bool authored=fieldSource.stack.active();
+            sg::variant(authored,traceP7a);
+            ready=sg::bakePSO(authored,traceP7a);
+        }
+        if(ready && !coatingBake) {
+            if(!coatings.getNative()) {
+                const auto slots=atlas.decoded.capacity();
+                allocate("Surface material fragments",coatings,slots*516u,local,psRead,true);
+                coatingRead=raw(coatings);
+                coatingWrite=raw(coatings,true);
+                allocate("Surface occupancy reset",emptyCoverage,slots*4u,upload,D3D12_RESOURCE_STATE_GENERIC_READ);
+                memset(emptyCoverage.map(),0,slots*4u);
+                emptyCoverage.unmap();
+            }
+            resetCoverage=true;
+            for(const auto& r:stack.surfaces) wave6::StackUpload::invalidateLayer(r,[&](auto lo,auto hi) {
+                fieldSource.invalidate(settings,lo,hi);
+            });
+            LOG_INFO("[Surface] {} slots, {} bytes, {} mask words, graph {}",
+                     atlas.decoded.capacity(),coatings.getSize(),fieldSource.surface.words.size(),stack.surfaceGraph);
+        }
+        coatingBake=ready;
+#else
         fieldSource.sync(settings);
+#endif
         vegetation.sync(settings,fieldSource,grass,isolith::vegetation::revision(),isolith::vegetation::resolve);
         if(settings.vegetation && !vegetationPages.getNative()) {
             const U bytes=wave6::VegetationUpload::stride*atlas.decoded.capacity();
@@ -768,13 +822,15 @@ class MaterialPass {
     void uploadFields(Ring& f) {
         if(f.fieldRevision==fieldSource.generation) return;
         const auto& tail=fieldSource.stack.words;
-        const size_t count=fieldSource.words.size()+tail.size();
+        const auto& masks=fieldSource.surface.words;
+        const size_t count=fieldSource.words.size()+tail.size()+masks.size();
         if(count>(UINT32_MAX-65535u)/4) throw std::length_error("Material field buffer exceeds DX12 address range");
         const U bytes=U(count)*4;
         growUpload(f.fields,f.fieldView,bytes,"Geology fields");
         auto dst=static_cast<U*>(f.fields.map());
         memcpy(dst,fieldSource.words.data(),fieldSource.words.size()*4);
         if(!tail.empty()) memcpy(dst+fieldSource.words.size(),tail.data(),tail.size()*4);
+        if(!masks.empty()) memcpy(dst+fieldSource.words.size()+tail.size(),masks.data(),masks.size()*4);
         f.fields.unmap();
         if(!f.fieldRevision && std::getenv("ISOLITH_GEO_AUDIT"))
             LOG_INFO("[LayerUpload] fields={} stack={} buffer={} bytes",fieldSource.words.size()*4,
@@ -837,6 +893,7 @@ class MaterialPass {
         const bool geology=wave6::settings.geology;
         if(geology) {
             uploadFields(f);
+            beginCoating(cmd);
             barrier(cmd,heights.getNative(),psRead,write);
             if(!vegetation.words.empty()) barrier(cmd,vegetationPages.getNative(),psRead,write);
         } else {
@@ -883,7 +940,7 @@ class MaterialPass {
         barrier(cmd,pool.getNative(),psRead,write);
         U constants[]={f.jobView.index,geology?f.fieldView.index:latentView.index,poolWrite.index,geology?heightWrite.index:0u};
         cmd->SetComputeRoot32BitConstants(0,4,constants,0);
-        cmd->SetPipelineState(geology?(fieldSource.stack.active()?authoredBake:bake):decode);
+        cmd->SetPipelineState(geology?bakePipeline():decode);
         cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2*slot);
         {
             rhi::GraphicsDetail decodeQuery(cmd,"Material decode");
@@ -894,6 +951,7 @@ class MaterialPass {
         }
         cmd->EndQuery(queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2*slot+1);
         if(geology) {
+            endCoating(cmd);
             barrier(cmd,heights.getNative(),write,psRead);
             if(!vegetation.words.empty()) barrier(cmd,vegetationPages.getNative(),write,psRead);
         }
@@ -959,6 +1017,10 @@ public:
         if(s.geology && s.enabled) {
             l.w6Enabled=2;
             l.geoHeight=heightRead.index;
+#ifdef ISOLITH_GRAPH_RUNTIME
+            if(coatingBake) l.graphViews={sg::parameters(),coatingRead.index,coatingWrite.index,atlas.decoded.capacity()*4u};
+            else l.graphViews={};
+#endif
             if(s.vegetation && !vegetation.words.empty() && !frames.empty()) {
                 auto& f=*frames[ring%frames.size()];
                 if(f.vegetationRevision==vegetation.generation) {

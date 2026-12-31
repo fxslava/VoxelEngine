@@ -17,6 +17,9 @@ uint geoPack(float4 v) {
     uint4 b=uint4(saturate(v)*255+.5);
     return b.x|(b.y<<8)|(b.z<<16)|(b.w<<24);
 }
+#ifdef ISOLITH_GRAPH
+#include "graphSurface.hlsli"
+#endif
 [numthreads(64,1,1)]
 void Bake(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     // Camera and edit batches share one job buffer. The second indirect
@@ -42,6 +45,9 @@ void Bake(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     GeoSample s=geoGenerate(p*geoBump.w,w,meta.y,count,asfloat(Fields.Load4(16)));
 #ifdef GEO_AUTHORED
     s.albedo=terrainColor(s.albedo,p);
+#endif
+#ifdef ISOLITH_GRAPH
+    graphBake(meta.x,lane,grid.xyz+float3(k.xyz*4)*pitch,p,k.w,pitch,meta.y);
 #endif
     uint address=64*meta.x+lane;
     uint color=geoPack(float4(pow(saturate(s.albedo),1./2.2),0))|(s.paletteID<<24);

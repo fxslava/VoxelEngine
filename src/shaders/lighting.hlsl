@@ -216,6 +216,11 @@ float4 PSMain(VSOutput input) : SV_Target {
                 float3 tangent=gradient-geometric*dot(geometric,gradient);
                 N=normalize(geometric-geoBump.x*influence*tangent);
                 float occlusion=resident?pow(max(m.relief.a,.001),geoAO.x):1;
+                [branch] if(m.coating.a>0) {
+                    float3 bump=m.coating.xyz-geometric*dot(geometric,m.coating.xyz);
+                    N=normalize(geometric+bump-geoBump.x*influence*tangent*(1-m.coating.a));
+                    occlusion=occlusion*(1-m.coating.a)+m.finish.y;
+                }
                 if(w6View==23) {
                     if(!resident) return float4(0,0,0,1);
                     uint width,height;
@@ -238,7 +243,7 @@ float4 PSMain(VSOutput input) : SV_Target {
                 if(w6View==4) return w6Diagnostic(m.rawHeight.xxx);
                 if(w6View==6) return w6Diagnostic(occlusion.xxx);
                 if(w6View!=0 && w6View!=22) return w6Debug(m,N,worldPos.xyz,missing,level);
-                m.color.a=.73;
+                m.color.a=.73*(1-m.coating.a)+m.finish.x;
 #ifndef WITHOUT_COVERAGE
                 // Only shaded real terrain shells. The cross-section cap is a
                 // diagnostic surface and must not carry vegetation.
@@ -265,7 +270,7 @@ float4 PSMain(VSOutput input) : SV_Target {
 #endif
                     return inspectionLight(worldPos.xyz,N,base,occlusion,geoLight.www,22.,0);
                 }
-                m.masks=float4(0,occlusion,0,.4);
+                m.masks=float4(m.finish.z,occlusion,0,.4);
                 m.light=0;
             } else {
                 float3 geo=w6SurfaceNormal(input.uv,worldPos.xyz,geometric,visibility);

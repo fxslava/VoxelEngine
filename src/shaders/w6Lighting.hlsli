@@ -18,6 +18,8 @@ struct W6Material {
     uint palette;
     uint coarseSlot;
     float3 albedoDelta;
+    float4 coating; // premultiplied normal delta and coverage
+    float3 finish;  // premultiplied roughness, AO, metal
 #endif
 };
 
@@ -76,6 +78,21 @@ bool w6Filter(float3 world,uint lod,out W6Material result) {
         float weight=w.x*w.y*w.z;
         float4 color=w6Bytes(bits.x);
         color.rgb=pow(color.rgb,2.2);
+#ifndef W6_RESOLVE_ONLY
+        float substance=1.;
+        [branch] if(w6Enabled==2 && graphViews.w)
+        [branch] if(RawBuffers[graphViews.y].Load(4*slot)) {
+            uint2 packed=RawBuffers[graphViews.y].Load2(graphViews.w+(slot*64+index)*8);
+            float4 coat=w6Bytes(packed.x);
+            color.rgb=lerp(color.rgb,pow(coat.rgb,2.2),coat.a);
+            substance=1.-coat.a;
+            uint b=packed.y;
+            float3 perturbation=(float3(uint3(b,b>>5,b>>10)&31u)-16.)/15.;
+            result.coating+=float4(perturbation,1)*(weight*coat.a);
+            result.finish+=float3((b>>15)&31,(b>>20)&15,(b>>24)&7)/float3(31,15,7)*(weight*coat.a);
+            if(w6View==4) result.rawHeight+=(b>>27)*(weight*coat.a/31.);
+        }
+#endif
         result.color+=color*weight;
         result.relief+=w6Bytes(bits.y)*weight;
         result.masks+=w6Bytes(bits.z)*weight;
@@ -86,7 +103,7 @@ bool w6Filter(float3 world,uint lod,out W6Material result) {
                 result.light=w6Bytes(bits.w);
             if(all(offset==int3(step(.5,t)))) result.palette=bits.x>>24;
             [branch] if(w6View==4)
-                result.rawHeight+=asfloat(RawBuffers[geoHeight].Load((slot*64+index)*4))*weight;
+                result.rawHeight+=asfloat(RawBuffers[geoHeight].Load((slot*64+index)*4))*weight*substance;
         } else
 #endif
         result.light+=w6Bytes(bits.w)*weight;
@@ -118,6 +135,8 @@ W6Material w6ResolveLevel(float3 world,float request,out bool missing,out float 
             a.relief=lerp(a.relief,b.relief,f);
             a.masks=lerp(a.masks,b.masks,f);
 #ifndef W6_RESOLVE_ONLY
+            a.coating=lerp(a.coating,b.coating,f);
+            a.finish=lerp(a.finish,b.finish,f);
             a.rawHeight=lerp(a.rawHeight,b.rawHeight,f);
             if(w6Enabled==2) {
                 if(f>.5) { a.light=b.light; a.palette=b.palette; }

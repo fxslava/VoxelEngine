@@ -131,12 +131,13 @@ void executeStream(rhi::d3d12CommandList& list,Ring& target,U listUav,bool reset
     barrier(cmd,stream.args.getNative(),write,indirect);
     barrier(cmd,stream.jobs.getNative(),write,csRead);
     barrier(cmd,pool.getNative(),psRead,write);
+    beginCoating(cmd);
     barrier(cmd,heights.getNative(),psRead,write);
     if(!vegetation.words.empty()) barrier(cmd,vegetationPages.getNative(),psRead,write);
     {
         rhi::GraphicsDetail time(cmd,"Material decode");
         bindArgs(stream.jobRead.index,target.fieldView.index,poolWrite.index,heightWrite.index);
-        cmd->SetPipelineState(fieldSource.stack.active()?authoredBake:bake);
+        cmd->SetPipelineState(bakePipeline());
         stamp(0);
         list.setMarker(190,130,80,"Camera generation");
         invoke(0);
@@ -150,6 +151,7 @@ void executeStream(rhi::d3d12CommandList& list,Ring& target,U listUav,bool reset
         invoke(192);
         stamp(5);
     }
+    endCoating(cmd);
     barrier(cmd,heights.getNative(),write,psRead);
     if(!vegetation.words.empty()) barrier(cmd,vegetationPages.getNative(),write,psRead);
     barrier(cmd,stream.args.getNative(),indirect,write);

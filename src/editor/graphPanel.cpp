@@ -390,6 +390,7 @@ void drawWire(ImDrawList& list, Point a, Point b, ImU32 rgb, float zoom) {
 struct Layout {
     Point pos, size;
     const Definition* def = nullptr;
+    bool folded = false;
     Point pin(size_t index, bool output) const {
         return plus(pos,{output ? size.x : 0.f, 47.f+float(index)*23.f});
     }
@@ -401,7 +402,8 @@ using Socket = std::pair<string,string>;
 struct Canvas {
     Point pan{40,40}, origin{}, insertion{};
     float zoom = .8f;
-    bool fit = true, moving = false, moved = false;
+    bool fit = true, moving = false, moved = false, overview = true;
+    string centerNode;
     Pin wire;
     char query[128]{};
 
@@ -472,20 +474,61 @@ void Canvas::draw(Document& doc, const string& error, bool add) {
     std::vector<Layout> boxes;
     std::map<Socket,Point> inputs, outputs;
     std::map<Socket,ImU32> palette;
+    // Fit large libraries without shrinking every pin to a few pixels. The
+    // compact layout is view-only, never persisted to the graph.
+    std::set<Socket> connectedInputs, connectedOutputs;
+    for (const auto& e : g.edges) {
+        connectedOutputs.insert({e.from,e.output});
+        connectedInputs.insert({e.to,e.input});
+    }
+    float top = 0, bottom = 0;
+    for (const auto& n : g.nodes) {
+        top = std::min(top,n.y);
+        bottom = std::max(bottom,n.y);
+    }
+    const float compression = overview && bottom-top > 1500 ? std::max(.25f,850.f/(bottom-top)) : 1.f;
     for (const auto& n : g.nodes) {
         const auto* d = lookup(registry(),n.type);
-        const auto rows = d ? std::max(d->inputs.size(),d->outputs.size()) : 1;
-        const Layout b{{n.x,n.y},{260,43.f+float(rows)*23},d};
-        boxes.push_back(b);
+        const bool fold = overview && d && d->inputs.size() > 9;
+        size_t rows = 0;
+        if (d) for (const auto& p : d->inputs)
+            if (!fold || connectedInputs.count({n.id,p.id})) ++rows;
+        rows = d ? std::max(rows,d->outputs.size()) : 1;
+        boxes.push_back({{n.x,n.y*compression},{260,43.f+float(rows)*23},d,fold});
+    }
+    if (compression != 1.f) {
+        std::vector<Layout*> sorted;
+        for (auto& box : boxes) sorted.push_back(&box);
+        std::stable_sort(sorted.begin(),sorted.end(),[](auto* a,auto* b) {return a->pos.y < b->pos.y;});
+        for (auto* b : sorted) {
+            for (const auto* a : sorted) {
+                if (a == b) break;
+                if (std::abs(a->pos.x-b->pos.x)<a->size.x)
+                    b->pos.y = std::max(b->pos.y,a->pos.y+a->size.y+25);
+            }
+        }
+    }
+    for (size_t i=0; i<boxes.size(); ++i) {
+        const auto& n = g.nodes[i];
+        const auto& b = boxes[i];
+        const auto* d = b.def;
         if (!d) continue;
-        for (size_t j=0; j<d->inputs.size(); ++j)
-            inputs[{n.id,d->inputs[j].id}] = b.pin(j,false);
+        if (centerNode == n.id) {
+            zoom = 1;
+            pan = minus(scale(area,.5f),plus(b.pos,scale(b.size,.5f)));
+            fit = false;
+        }
+        size_t row = 0;
+        for (const auto& p : d->inputs)
+            if (!b.folded || connectedInputs.count({n.id,p.id}))
+                inputs[{n.id,p.id}] = b.pin(row++,false);
         for (size_t j=0; j<d->outputs.size(); ++j) {
             const Socket k{n.id,d->outputs[j].id};
             outputs[k] = b.pin(j,true);
             palette[k] = pinColor(d->outputs[j].type);
         }
     }
+    centerNode.clear();
     if (fit) frame(boxes,area);
     auto& list = *ImGui::GetWindowDrawList();
     list.PushClipRect(origin,plus(origin,area),true);
@@ -495,11 +538,8 @@ void Canvas::draw(Document& doc, const string& error, bool add) {
         list.AddLine(plus(origin,{x,0}),plus(origin,{x,area.y}),IM_COL32(33,39,47,255));
     for (float y=std::fmod(pan.y,grid); y<area.y; y+=grid)
         list.AddLine(plus(origin,{0,y}),plus(origin,{area.x,y}),IM_COL32(33,39,47,255));
-    std::set<Socket> connectedInputs, connectedOutputs;
     for (const auto& e : g.edges) {
         const Socket a{e.from,e.output}, b{e.to,e.input};
-        connectedOutputs.insert(a);
-        connectedInputs.insert(b);
         if (outputs.count(a) && inputs.count(b))
             drawWire(list,screen(outputs.at(a)),screen(inputs.at(b)),palette.at(a),zoom);
     }
@@ -541,11 +581,15 @@ void Canvas::draw(Document& doc, const string& error, bool add) {
             label(plus(b.pos,{10,39}),"Missing definition",210,edge);
             continue;
         }
+        if (b.folded && !std::any_of(b.def->inputs.begin(),b.def->inputs.end(),
+              [&](const Port& p){ return connectedInputs.count({n.id,p.id}); }))
+            label(plus(b.pos,{10,39}),n.id,122,IM_COL32(174,194,215,255));
         for (bool out : {false,true}) {
             const auto& pins = out ? b.def->outputs : b.def->inputs;
             for (size_t j=0; j<pins.size(); ++j) {
                 const Port& p = pins[j];
-                const auto point = b.pin(j,out);
+                if (b.folded && !out && !inputs.count({n.id,p.id})) continue;
+                const auto point = out ? b.pin(j,true) : inputs.at({n.id,p.id});
                 const auto center = screen(point);
                 const auto delta = minus(mouse,center);
                 const bool hot = hover && delta.x*delta.x+delta.y*delta.y < 100;
@@ -591,6 +635,10 @@ void Canvas::draw(Document& doc, const string& error, bool add) {
                 else { doc.selected.insert(pick); doc.primary = pick; }
             } else if (!doc.selected.count(pick)) doc.select(pick);
             else doc.primary = pick;
+            if (ImGui::IsMouseDoubleClicked(0)) {
+                overview = false;
+                centerNode = pick;
+            }
             moving = !doc.instance() && doc.selected.count(pick);
             moved = false;
         } else doc.select();
@@ -600,7 +648,7 @@ void Canvas::draw(Document& doc, const string& error, bool add) {
         moved = true;
         for (auto& n : doc.graph.nodes) if (doc.selected.count(n.id)) {
             n.x += io.MouseDelta.x/zoom;
-            n.y += io.MouseDelta.y/zoom;
+            n.y += io.MouseDelta.y/(zoom*compression);
         }
     }
     if (!ImGui::IsMouseDown(0)) {
@@ -615,6 +663,7 @@ void Canvas::draw(Document& doc, const string& error, bool add) {
     }
     if (!doc.instance() && (add || (hover && ImGui::IsMouseClicked(1)))) {
         insertion = add ? local(plus(origin,scale(area,.42f))) : local(mouse);
+        insertion.y /= compression;
         ImGui::OpenPopup("Add node");
     }
     menu(doc);
@@ -645,7 +694,8 @@ bool numericEditor(const Port& p, Value& value) {
         if (count == 4) return ImGui::ColorEdit4("##value",value.data(),ImGuiColorEditFlags_Float);
     }
     const float speed = std::clamp((p.maximum-p.minimum)*.005f,.0001f,.02f);
-    return ImGui::DragFloatN("##value",value.data(),count,speed,p.minimum,p.maximum,"%.4g",clamp);
+    return ImGui::DragScalarN("##value",ImGuiDataType_Float,value.data(),count,speed,
+                              &p.minimum,&p.maximum,"%.4g",clamp);
 }
 
 bool textureEditor(string& text) {
@@ -866,7 +916,16 @@ struct Panel {
         ImGui::EndDisabled();
         ImGui::EndDisabled();
         ImGui::SameLine();
-        if (ImGui::Button("Fit") || (keys && ImGui::IsKeyPressed(ImGuiKey_F,false))) canvas.fit = true;
+        if (ImGui::Button("Fit") || (keys && ImGui::IsKeyPressed(ImGuiKey_F,false))) {
+            canvas.fit = canvas.overview = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("All pins")) {
+            canvas.overview = false;
+            canvas.centerNode = doc.primary;
+            canvas.fit = doc.primary.empty();
+        }
+        ImGui::SetItemTooltip("Double-click a node to reveal all pins. F restores the overview.");
         ImGui::SameLine();
         ImGui::Checkbox("HLSL",&source);
         ImGui::TextColored(ImVec4(.47f,.87f,.79f,1),"%s%s",doc.path.empty() ? "Untitled graph" :
@@ -953,7 +1012,7 @@ struct Panel {
             ImGui::SameLine();
             if (ImGui::BeginChild("properties",{302,h},ImGuiChildFlags_Borders)) sidebar(frame);
             ImGui::EndChild();
-            ImGui::TextDisabled("Right-click to add    Drag pins to wire    Alt-click to detach    Ctrl-click to select    Middle drag to pan    Wheel to zoom");
+            ImGui::TextDisabled("Right-click to add    Double-click for all pins    Drag pins to wire    Alt-click to detach    Ctrl-click to select    Middle drag to pan    Wheel to zoom");
             if (source) {
                 ImGui::SetNextWindowSize({760,540},ImGuiCond_FirstUseEver);
                 if (ImGui::Begin("Generated HLSL",&source,ImGuiWindowFlags_HorizontalScrollbar)) {

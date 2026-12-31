@@ -57,7 +57,13 @@ class MaterialPass {
     wave6::streaming::Controller controller;
     bool traceUma=false, traceP7a=false;
     wave6::streaming::BrushFirst brushFirst;
-    static constexpr U timeQueries=10, timingBytes=timeQueries*8+8;
+    // Classification is independent of the optional heightfield contract.
+    // Bit 1 requires a position-on-sheet graph, bit 2 allows 2D Vista grain.
+    const U surfaceMode=core::graphicsOption("ISOLITH_SURFACE_EXECUTION",1,0,7);
+    const bool auditBake=gpuDriven && std::getenv("ISOLITH_MATERIAL_TRACE") &&
+                         core::graphicsOption("ISOLITH_BAKE_AUDIT",0,0,1);
+    static constexpr U timeQueries=16, timingBytes=timeQueries*8+8;
+    static constexpr U auditOffset=timingBytes+16, auditBytes=32;
     std::ofstream motionBands,policyLog;
     U feedbackBytes=(words+5+bandWords)*4;
     U heatBytes=0;
@@ -106,6 +112,8 @@ class MaterialPass {
         float tiling=0,tpp=0,lodBias=0;
         float priorEstimate=0,nextEstimate=0,editDispatchUs=0;
         float detailUs=0;
+        float vistaReplayUs=0,geologyReplayUs=0,substrateReplayUs=0;
+        U counters[7]{},vistaBytes=0;
     };
     struct Ring {
         Buffer feedback, staging, jobs, table, time, chunkStarts;
@@ -148,7 +156,9 @@ class MaterialPass {
     ID3D12PipelineState* bakePipeline() const {
         return coatingBake ? coatingBake : (fieldSource.stack.active()?authoredBake:bake);
     }
-    Buffer coatings,emptyCoverage;
+    Buffer coatings,emptyCoverage,stageCounters,zeroCounters;
+    rhi::bindlessIndex stageWrite;
+    bool resetGeology=false;
     rhi::bindlessIndex coatingRead,coatingWrite;
     bool resetCoverage=false;
     // Retain the plane with the material pass. Never rotate an in-flight UAV
@@ -296,6 +306,15 @@ class MaterialPass {
         core::throwIfFailed(device->getNativeDevice()->CreateQueryHeap(&q,IID_PPV_ARGS(&queries)),__FILE__,__LINE__);
         device->getMainQueue()->getNativeQueue()->GetTimestampFrequency(&frequency);
 #endif
+#ifdef VOXEL_DX12_ONLY
+        if(auditBake) {
+            allocate("Page classification totals",stageCounters,auditBytes,local,copyDst,true);
+            stageWrite=raw(stageCounters,true);
+            allocate("Page classification clear",zeroCounters,auditBytes,upload,D3D12_RESOURCE_STATE_GENERIC_READ);
+            memset(zeroCounters.map(),0,auditBytes);
+            zeroCounters.unmap();
+        }
+#endif
         scratch=words*8+feedbackBytes+heatBytes;
         if(gpuDriven) scratch+=gpuStateBytes+524288u*20+dispatchPages*112+256;
         for(U i=0;i<count;++i){
@@ -304,7 +323,7 @@ class MaterialPass {
                 allocate("Material f.feedback",f.feedback,feedbackBytes+heatBytes,readback,copyDst);
 
 #ifdef VOXEL_DX12_ONLY
-            if(strategies) allocate("Retired generation cost",f.time,timingBytes+16,readback,copyDst);
+            if(strategies) allocate("Retired generation cost",f.time,auditOffset+(auditBake?auditBytes:0),readback,copyDst);
             if(!gpuDriven) {
             allocate("Material f.jobs",f.jobs,batchSize*sizeof(wave6::Job),upload,D3D12_RESOURCE_STATE_GENERIC_READ);
             f.jobView=raw(f.jobs);
@@ -350,7 +369,9 @@ class MaterialPass {
                    "decode,reset,edit_regions,policy,target_us,available_us,estimate_us,prior_grant,raw_grant,limit_grant,"
                    "deadband_grant,ramped_grant,supply,current_misses,retained_misses,camera_jobs,current_jobs,support_jobs,"
                    "dirty_candidates,renew_limit,support_reserve,dirty_evicted,edit_dispatch_us,camera_charge_us,"
-                   "camera_bake_us_per_page,camera_charge_us_per_page,retire_estimate_before_us,retire_estimate_after_us,graph_active,surface_bytes,surface_mask_bytes\n";
+                   "camera_bake_us_per_page,camera_charge_us_per_page,retire_estimate_before_us,retire_estimate_after_us,graph_active,surface_bytes,surface_mask_bytes,"
+                   "vista_bytes,geological_pages,surface_pages,geology_skipped,sheet_pages,vista_pages,vista_sheet_pages,surface_evaluations,"
+                   "vista_replay_us,geology_replay_us,substrate_replay_us\n";
         }
         if(traceTerrainOwners() && (!trace.is_open() || !inspect))
             throw std::runtime_error("ISOLITH_GEO_OWNERS requires material coverage and trace");
@@ -439,7 +460,7 @@ class MaterialPass {
         if(strategies && r.decision.targetUs) {
             // The editor already retired this graphics frame before ring reuse.
             // These are only historical observations. No wait or query polling.
-            const auto* ticks=static_cast<const uint64_t*>(f.time.mapForRead(demo?timingBytes+12:timingBytes));
+            const auto* ticks=static_cast<const uint64_t*>(f.time.mapForRead(auditBake?auditOffset+auditBytes:(demo?timingBytes+12:timingBytes)));
             if(!ticks) throw std::runtime_error("Retired generation costs unavailable");
             const auto* jobs=static_cast<const U*>(static_cast<const void*>(ticks+timeQueries));
             const U count=jobs[0], cameraJobs=jobs[1];
@@ -452,6 +473,12 @@ class MaterialPass {
             r.editUs=count>cameraJobs?duration(4):0;
             r.invalidateUs=f.editCount?duration(6):0;
             r.gpuPlanUs=duration(8);
+            if(auditBake) {
+                r.vistaReplayUs=duration(10);
+                r.geologyReplayUs=duration(12);
+                r.substrateReplayUs=duration(14);
+                memcpy(r.counters,reinterpret_cast<const char*>(ticks)+auditOffset,sizeof(r.counters));
+            }
             r.micros=r.cameraUs+r.editUs;
             if(demo) {
                 const auto* bins=jobs+2;
@@ -558,7 +585,9 @@ class MaterialPass {
                  <<','<<(gpuDriven?r.dirtyCandidates-r.refreshed-r.editStats[1]:0u)
                  <<','<<r.editDispatchUs<<','<<charge<<','<<(pages?r.cameraUs/pages:0.f)
                  <<','<<(pages?charge/pages:0.f)<<','<<r.priorEstimate<<','<<r.nextEstimate
-                 <<','<<r.graphActive<<','<<r.surfaceBytes<<','<<r.surfaceMaskBytes;
+                 <<','<<r.graphActive<<','<<r.surfaceBytes<<','<<r.surfaceMaskBytes<<','<<r.vistaBytes;
+            for(U count:r.counters) trace<<','<<count;
+            trace<<','<<r.vistaReplayUs<<','<<r.geologyReplayUs<<','<<r.substrateReplayUs;
             trace<<'\n';
         }
         r={};
@@ -725,7 +754,9 @@ class MaterialPass {
         if(!stack.surfaces.empty() && sg::assigned()!=stack.surfaceGraph) sg::assign(stack.surfaceGraph);
         fieldSource.sync(settings,stack.surfaces.empty()?0:sg::revision());
         ID3D12PipelineState* ready=nullptr;
-        if(!fieldSource.surface.words.empty()) {
+        // Disabled or erased layers drain through BrushFirst. Retain the
+        // previous SRV until each replaced owner has a geological payload.
+        if(!fieldSource.surface.words.empty() || (coatingBake && (surfaceMode&1))) {
             const bool authored=fieldSource.stack.active();
             sg::variant(authored,traceP7a);
             ready=sg::bakePSO(authored,traceP7a);
@@ -747,6 +778,7 @@ class MaterialPass {
             LOG_INFO("[Surface] {} slots, {} bytes, {} mask words, graph {}",
                      atlas.decoded.capacity(),coatings.getSize(),fieldSource.surface.words.size(),stack.surfaceGraph);
         }
+        if(!ready && coatingBake && (surfaceMode&1)) resetGeology=true;
         coatingBake=ready;
 #else
         fieldSource.sync(settings);
@@ -831,6 +863,8 @@ class MaterialPass {
         growUpload(f.fields,f.fieldView,bytes,"Geology fields");
         auto dst=static_cast<U*>(f.fields.map());
         memcpy(dst,fieldSource.words.data(),fieldSource.words.size()*4);
+        dst[18]=surfaceMode;
+        dst[19]=auditBake ? stageWrite.index : 0u;
         if(!tail.empty()) memcpy(dst+fieldSource.words.size(),tail.data(),tail.size()*4);
         if(!masks.empty()) memcpy(dst+fieldSource.words.size()+tail.size(),masks.data(),masks.size()*4);
         f.fields.unmap();
@@ -1144,6 +1178,9 @@ public:
         ++frame;
         if(freeze&&frame>=freeze)s.decode=false;
         bool reset=atlas.configure(s);
+#ifdef VOXEL_DX12_ONLY
+        if(resetGeology) {reset=true;resetGeology=false;}
+#endif
         directoryReset|=reset;
         const bool changed=gpuDriven?!s.dirty.empty():atlas.invalidate(s)!=0;
         if(gpuDriven) {
@@ -1242,6 +1279,7 @@ public:
             f.row.generator=traceP7a?2u:1u;
             f.row.graphActive=s.geology && coatingBake;
             f.row.surfaceBytes=U(coatings.getSize());
+            f.row.vistaBytes=U(vegetationPages.getSize());
             f.row.surfaceMaskBytes=U(4*fieldSource.surface.words.size());
             f.row.stackBytes=U(4*(fieldSource.stack.words.size()+vegetation.words.size()));
             f.row.editRegions=f.editCount;

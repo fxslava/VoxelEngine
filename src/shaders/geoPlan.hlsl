@@ -148,13 +148,14 @@ void GPInvalidate(uint i:SV_DispatchThreadID) {
     float pitch=w6Grid.w*float(1u<<key.w);
     float3 lo=w6Grid.xyz+float3(asint(key.xyz))*(4.*pitch);
     float3 hi=lo+3.*pitch;
-    // All uploaded regions share the old/new maxima for this revision.
-    float2 support=asfloat(RawBuffers[vbIdx].Load2(24));
-    float radius=geoSupportRadius(pitch,support.x,support.y);
-    float3 pad=.00001f*(1.f+abs(w6Grid.xyz)+abs(lo)+radius);
     bool halo=false;
     uint distanceBin=63;
     [loop] for(uint j=0;j<extraData;++j) {
+        // Sculpt, geological and coating edits may share one upload but
+        // have different support. A sheet eligibility proof spans five taps.
+        float2 support=asfloat(RawBuffers[vbIdx].Load2(32*j+24));
+        float radius=geoSupportRadius(pitch,support.x,support.y);
+        float3 pad=.00001f*(1.f+abs(w6Grid.xyz)+abs(lo)+radius);
         float3 a=asfloat(RawBuffers[vbIdx].Load3(32*j));
         float3 b=asfloat(RawBuffers[vbIdx].Load3(32*j+12));
         if(all(hi+radius+pad>=a) && all(lo-radius-pad<=b)) {

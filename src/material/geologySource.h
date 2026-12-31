@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <limits>
 #include <set>
 #include <stdexcept>
 
@@ -108,7 +109,8 @@ public:
     // The field dirty box includes its own halo. geoSupportRadius adds the
     // per-LOD lighting interpolation and page support used by both planners.
     void invalidateSurface(Settings& s,const core::fields::Point& lo,const core::fields::Point& hi) {
-        queueRegion(s,lo,hi,0,0);
+        // Four AO taps and one filtering tap on every signed level.
+        queueRegion(s,lo,hi,0,std::numeric_limits<float>::max());
     }
 private:
     void queueRegion(Settings& s,const core::fields::Point& lo,const core::fields::Point& hi,

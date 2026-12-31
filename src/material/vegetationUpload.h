@@ -255,7 +255,9 @@ public:
                     auto lo=e.lo,hi=e.hi;
                     const float pad=reach+db.get(e.id).pitch();
                     for(int j=0;j<3;++j) {lo[j]-=pad;hi[j]+=pad;}
-                    source.invalidate(s,lo,hi);
+                    // The footprint was already expanded by species reach.
+                    // It cannot move the remote geological palette anchors.
+                    source.invalidateSurface(s,lo,hi);
                 }
                 break;
             }

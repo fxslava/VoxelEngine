@@ -14,7 +14,25 @@ In `out/dev/src/editor` run one launcher at a time. Each one acquires the adapte
 | LaunchHybridMountain.cmd | Inspect soil and rock in Terrain Layers, change a mask weight, then paint the mask. Save the scene under a new name to keep the initial Mountain fixture available. |
 | LaunchExcavation.cmd | The script subtracts a sphere after frame 600. Look into the cut and use terrain undo and redo. The mask stays in the original volume. |
 
-The default demo stores both masks as hybrid height tiles at 0.12207 m intervals. This is four times finer in each horizontal direction than the original Mountain coating grid. The initial coating is confined to a small part of Mountain. Approaching an edge can reveal the finite mask support. The measured views disable vegetation only for image inspection. The interactive launchers keep it enabled at reduced density.
+The default demo stores both masks as hybrid height tiles at 0.12207 m intervals. This is four times finer in each horizontal direction than the original Mountain coating grid. The initial coating is confined to a small part of Mountain. Approaching an edge can reveal the finite mask support. The measured views disable vegetation only for image inspection. The three graph launchers above keep it enabled at reduced density.
+
+## Vegetation scenes
+
+The slot root has five additional launchers. Run one at a time. Each opens the native editor under the adapter lock. The vegetation examples use the production spacing of 0.24 m, blade LOD ends of 14, 32 and 60 m, and the billboard settings embedded in the distribution assets.
+
+| Launcher | Scene |
+| --- | --- |
+| LaunchGrass.cmd | The Grass variant from Waves 15 and 15.1, with the built-in blade rule over the Mountain vegetation mask. |
+| LaunchMixedVegetation.cmd | Mountain with the Understory distribution settings and MixedClusters weight and slope edits from 15.2. The 15.3 exterior test protects newly exposed floors. |
+| LaunchHybridVegetation.cmd | Dense grass, mixed outdoor plants, soil and rock graph, authored color, automatic Vista with a 20–51 m transition, and environmental lighting. The two coating fields cover the starting patch. |
+| LaunchMountainCaves.cmd | The original MountainCaves terrain and external masks with the exterior Meadow rules. |
+| LaunchVistaFlight.cmd | The 15.3 flight from the meadow to altitude and back, followed by the two archived lighting changes. |
+
+The resolver creates a small private scene document per launcher under the slot’s **vegetation** directory. Relaunching preserves manual saves. The scene and its asset map use this revision’s shared inputs. The distribution editor works on the nine writable local assets. Running the input resolver restores the launchers without resetting the scene documents. The Vista flight retains the original pigment settings. The hybrid example enables terrain tint and uses full material refinement.
+
+For a vegetation stroke, select **Paint wildflowers** and paint or erase **Meadow / density**. This explicit field is independent of the exterior test. To inspect the ground, toggle the vegetation layers. Excavate near the starting point as described in the [surface guide](w17-surface.md). The exterior mask stays at its authored height.
+
+The page generator keeps the geological fallback intact. On a covered tap it evaluates the coating, mixes it with geology, then applies authored color to that mixture. Both root refinement and deferred lighting filter this same color. The receiver applies Vista pigment, normals and occlusion afterwards. The lighting pass uses the resulting surface. The optional grass audit reports **coatedRoots** for successful blade refinements with nonzero filtered coating coverage. It counts samples and can include repeat visits to a root.
 
 ## Where the interfaces meet
 

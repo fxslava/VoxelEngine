@@ -28,7 +28,17 @@ def install(runtime):
     if runtime != HOME or not SLOT.with_suffix('.lease.json').is_file():
         return
     shell = shutil.which('pwsh') or 'pwsh'
-    for demo in DEMOS:
+    if (ROOT/'out/control/src/editor/EditorDx12.exe').is_file():
+        (SLOT/'LaunchWave17Control.cmd').write_text(
+            f'@echo off\n"{shell}" -NoProfile -File '
+            '"%~dp0integration\\tools\\w17_launch.ps1" -Demo HybridMountain -Control %*\n'
+            'if errorlevel 1 exit /b 1\n', encoding='utf8')
+    choices = list(DEMOS)
+    if (SLOT/'calibration/palette.json').is_file():
+        from w17_spatial import install as spatial
+        spatial(SLOT/'calibration',runtime)
+        choices.append('CalibratedMountain')
+    for demo in choices:
         prepare(demo, SLOT/'vegetation'/demo)
         path = SLOT/f'Launch{demo}.cmd'
         path.write_text(f'@echo off\n"{shell}" -NoProfile -File '
@@ -67,15 +77,15 @@ def document(demo, assets):
         for key in ('proceduralMaterials','volumetricFields','virtualMaterial'):
             caves[key] = doc[key]
         doc = caves
-    if demo != 'HybridVegetation':
+    if demo not in ('HybridVegetation','CalibratedMountain'):
         doc['lighting'] = read(Path(__file__).with_name('w17_meadow_lighting.json'))
     if demo == 'Grass':
         rows[:] = [r for r in rows if r['uri']=='builtin://Grass']
         rows[0]['inheritance'] = 1.
         doc['virtualMaterial']['vegetation'] = False  # Original blades-only launch
-    elif demo in ('MixedVegetation','HybridVegetation'):
+    elif demo in ('MixedVegetation','HybridVegetation','CalibratedMountain'):
         mixed(rows)
-        if demo == 'HybridVegetation':
+        if demo in ('HybridVegetation','CalibratedMountain'):
             # Dense grass under the mixed population, with outdoor rocks.
             for row in rows:
                 if row['name']=='Grass':
@@ -83,7 +93,7 @@ def document(demo, assets):
                 if row['name'] in ('Rock','FloweringGrass'):
                     row.update(weight=.015 if row['name']=='Rock' else .035,
                                slope=[0,60], elevation=[-100000,100000], scale=[.82,1.18])
-            doc['proceduralMaterials']['colors'][0]['enabled'] = True
+            doc['proceduralMaterials']['colors'][0]['enabled'] = demo=='HybridVegetation'
             doc['virtualMaterial']['texelsPerPixel'] = 1.
     return doc
 
@@ -156,7 +166,7 @@ def verify(demo,out):
     result = {k:peak(k) for k in ('draw0','mesh0','billboards','meshLayers','s24','coatedRoots')}
     if not result['draw0'] or (demo!='Grass' and not result['mesh0']):
         raise RuntimeError(f'Missing vegetation draws {result}')
-    if demo=='HybridVegetation':
+    if demo in ('HybridVegetation','CalibratedMountain'):
         for pattern in (r'\[VegetationMaterial\].*11 layers.*mode=2',r'\[Surface\].*mask words',
                         r'\[Graph\] ready',r'\[ModelCapture\] combined'):
             if not re.search(pattern,log):
@@ -183,13 +193,13 @@ def verify(demo,out):
         if not any(int(r['coatedRoots']) for r in grass if int(r['frame'])<WARMUP+235) or not result['invalidated']:
             raise RuntimeError(f'Check tint refinement and invalidation {result}')
         shot, = out.glob('frame-*.png')
-        shutil.copyfile(shot, out.parent/'HybridVegetation.png')
+        shutil.copyfile(shot, out.parent/(demo+'.png'))
     write(out/'smoke.json',result)
     print(demo,result,flush=True)
 
 
 def launch(demo,smoke):
-    hybrid = demo=='HybridVegetation'
+    hybrid = demo in ('HybridVegetation','CalibratedMountain')
     out = SLOT/('reports' if smoke else 'vegetation')/(f'vegetation-{time.time_ns()}' if smoke else demo)
     scene,table,tile = prepare(demo,out)
     prefs = out/'prefs'
@@ -202,6 +212,10 @@ def launch(demo,smoke):
     if hybrid:
         camera = [-105.47,32.9,15,.34,5]
         cfg.update(COATING=1,GRASS_REFINEMENT=1)
+        if demo=='CalibratedMountain':
+            camera=[-99.4,35.9,14,.56,6]
+            cfg.update(SPATIAL_PAIRS=1,SURFACE_EXECUTION=7,
+                       COATING_GRAPH='assets/materials/SpatialMountain.isograph')
         actions = [sky(1,14)]
     elif demo=='VistaFlight':
         cfg.update(REVIEW_FOV=62)
@@ -237,7 +251,7 @@ def launch(demo,smoke):
 
 if __name__=='__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('demo',choices=DEMOS)
+    parser.add_argument('demo',choices=DEMOS+('CalibratedMountain',))
     parser.add_argument('--smoke',action='store_true')
     args = parser.parse_args()
     if read(SLOT.with_suffix('.lease.json'))['state'].lower()!='benchmarking':

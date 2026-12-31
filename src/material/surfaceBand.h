@@ -105,6 +105,9 @@ inline bool seedMountainSurface(Stack& stack,core::fields::Library& fields,const
     const auto h=source.header();
     if(!stack.surfaces.empty() || !h.surface || !h.count || !(h.pitch>0)) return false;
     const char* mode=std::getenv("ISOLITH_FIELD_CASE");
+    // With spatial selection the family map provides the initial preference.
+    // Both editable biases begin neutral, retaining the finite exterior band.
+    const bool spatial=std::getenv("ISOLITH_SPATIAL_PAIRS")!=nullptr;
     const bool coarse=mode && std::string(mode)=="A";
     const bool dense=mode && std::string(mode)=="B";
     const int subdivision=coarse?4:16;
@@ -158,7 +161,7 @@ inline bool seedMountainSurface(Stack& stack,core::fields::Library& fields,const
         float wx=origin[0]+(i+.5f)*step-cx,wz=origin[2]+(j+.5f)*step-cz;
         const float edge=std::clamp((36.f-std::sqrt(wx*wx+wz*wz))*.25f,0.f,1.f);
         float split=.45f+2.5f*(.92f-ny)+.48f*std::sin(.6f*wx+.4f*wz)+.31f*std::sin(1.37f*wz-.16f*wx);
-        split=std::clamp(split,0.f,1.f);
+        split=spatial ? .5f : std::clamp(split,0.f,1.f);
         if(!coarse) {
             if(edge<=0) continue;
             freeze(ground,i,j,y,edge*(1-split),normal);

@@ -22,6 +22,7 @@ inline core::fields::DensityMask densityMode(const Assignment& row) {
 // erase targets remain shared. The painter groups them by grid and lane.
 inline bool needsPrivateMask(const Stack& s,const Assignment& row,bool all,const core::fields::Library& db) {
     if(!row.field) return true;
+    for(auto& r:s.surfaces) if(r.field==row.field) return true;
     for(auto& r:s.layers) if(r.field==row.field) return true;
     for(auto& r:s.colors) if(r.mask==row.field || r.field==row.field) return true;
     for(auto& r:s.distributions) {

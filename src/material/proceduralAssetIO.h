@@ -105,7 +105,7 @@ inline Json encode(const Stack& stack) {
     if(!valid(stack)) throw std::invalid_argument("Invalid terrain material stack");
     Json assets=Json::array();
     for(const auto& a:stack.assets) assets.push_back(encode(a));
-    auto encodeRows=[](const auto& rows,bool distributions,bool colors=false) {
+    auto encodeRows=[](const auto& rows,bool distributions,bool colors=false,bool surface=false) {
         Json array=Json::array();
         for(const auto& row:rows) {
             Json data={{"id",core::uuidToString(row.id)},{"name",row.name},
@@ -114,7 +114,10 @@ inline Json encode(const Stack& stack) {
             data["locked"]=row.locked;
             data["gain"]=row.calibration.gain;
             data["bias"]=row.calibration.bias;
-            if(colors) {
+            if(surface) {
+                data["input"]=row.surfaceInput;
+                data["normals"]=row.surfaceNormals;
+            } else if(colors) {
                 data["mask"]=core::uuidToString(row.mask);
                 data["material"]=core::uuidToString(row.material);
                 data["exclude"]=row.exclude;
@@ -146,6 +149,7 @@ inline Json encode(const Stack& stack) {
             {"distributions",encodeRows(stack.distributions,true)},
             {"colors",encodeRows(stack.colors,false,true)},{"normalize",stack.normalize},
             {"voxelPlacement",stack.voxelPlacement},
+            {"surfaceGraph",stack.surfaceGraph},{"surfaces",encodeRows(stack.surfaces,false,false,true)},
             {"baseGain",stack.baseCalibration.gain},{"baseBias",stack.baseCalibration.bias}};
 }
 inline Stack readStack(const Json& source,const fs::path& scene) {
@@ -173,15 +177,19 @@ inline Stack readStack(const Json& source,const fs::path& scene) {
     result.voxelPlacement=source.value("voxelPlacement",false);
     result.baseCalibration.gain=source.value("baseGain",result.baseCalibration.gain);
     result.baseCalibration.bias=source.value("baseBias",result.baseCalibration.bias);
-    auto decodeRow=[](const Json& row,bool distribution,bool color=false) {
+    auto decodeRow=[](const Json& row,bool distribution,bool color=false,bool surface=false) {
         Assignment item{identity(row.at("id")),row.at("name").get<std::string>(),
-            distribution || color ? 0 : identity(row.at("asset")),identity(row.at("field"),true),
+            distribution || color || surface ? 0 : identity(row.at("asset")),identity(row.at("field"),true),
             index(row.at("channel"),4),row.at("weight").get<float>(),
             row.at("enabled").get<bool>(),row.at("invert").get<bool>(),
             distribution ? row.at("uri").get<std::string>() : std::string{}};
         item.locked=row.value("locked",false);
         item.calibration.gain=row.value("gain",item.calibration.gain);
         item.calibration.bias=row.value("bias",item.calibration.bias);
+        if(surface) {
+            item.surfaceInput=index(row.at("input"),2);
+            item.surfaceNormals=row.value("normals",false);
+        }
         if(distribution) {
             // Previous v2 documents had only URI, mask, weight and inversion.
             item.densityOverride=row.value("densityOverride",false);
@@ -214,6 +222,12 @@ inline Stack readStack(const Json& source,const fs::path& scene) {
         }
         return item;
     };
+    if(source.contains("surfaces")) {
+        const auto& rows=source.at("surfaces");
+        if(!rows.is_array() || rows.size()>maxLayers) throw std::invalid_argument("Invalid surface layers");
+        result.surfaceGraph=source.at("surfaceGraph").get<std::string>();
+        for(const auto& row:rows) result.surfaces.push_back(decodeRow(row,false,false,true));
+    }
     if(source.contains("colors")) {
         if(!source.at("colors").is_array()) throw std::invalid_argument("Invalid color layers");
         for(const auto& row:source.at("colors")) result.colors.push_back(decodeRow(row,false,true));

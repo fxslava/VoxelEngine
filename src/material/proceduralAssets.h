@@ -110,9 +110,11 @@ struct Assignment {
     // Restrict only the procedural base of this distribution. Explicit
     // direct fields and painted override contributions stay volumetric.
     bool exterior=false;
+    unsigned surfaceInput=0; // Index in MaterialContext.mask
+    bool surfaceNormals=false; // GBA stores the signed outward normal remapped to [0,1].
     auto values() const { return std::tie(id,name,asset,field,channel,weight,enabled,invert,uri,
         locked,calibration,mask,material,blend,chroma,luminance,reach,falloff,exclude,
-        vegetationColor,scaleMin,scaleMax,yawMin,yawMax,slopeMin,slopeMax,elevationMin,elevationMax,inheritance,surfaceAlignment,densityOverride,exterior); }
+        vegetationColor,scaleMin,scaleMax,yawMin,yawMax,slopeMin,slopeMax,elevationMin,elevationMax,inheritance,surfaceAlignment,densityOverride,exterior,surfaceInput,surfaceNormals); }
 };
 struct Stack {
     std::vector<Asset> assets;
@@ -123,7 +125,10 @@ struct Stack {
     Calibration baseCalibration;
     bool normalize=true;
     bool voxelPlacement=false; // Existing scenes use Mountain's outdoor sampling.
-    auto values() const { return std::tie(assets,layers,fallback,distributions,colors,baseCalibration,normalize,voxelPlacement); }
+    // One bounded program per stack. Surface rows accumulate its mask lanes.
+    std::vector<Assignment> surfaces;
+    std::string surfaceGraph="assets/materials/Mountain.isograph";
+    auto values() const { return std::tie(assets,layers,fallback,distributions,colors,baseCalibration,normalize,voxelPlacement,surfaces,surfaceGraph); }
 };
 inline bool operator==(const Asset& a,const Asset& b) {return a.values()==b.values();}
 inline bool operator!=(const Asset& a,const Asset& b) {return !(a==b);}
@@ -188,6 +193,15 @@ inline bool valid(const Stack& stack) {
            (row.material && !assets.count(row.material)) || !(row.chroma>=0 && row.chroma<=1 &&
            row.luminance>=0 && row.luminance<=1 && row.reach>=0 && row.reach<=256 &&
            row.falloff>=0 && row.falloff<=1)) return false;
+    const auto& graph=stack.surfaceGraph;
+    if(stack.surfaces.size()>maxLayers || graph.size()>4096 ||
+       graph.compare(0,17,"assets/materials/")!=0 || graph.find("..")!=std::string::npos ||
+       graph.find_first_of("\\:")!=std::string::npos || graph.find('\0')!=std::string::npos ||
+       (std::filesystem::path(graph).extension()!=".isograph" &&
+        std::filesystem::path(graph).extension()!=".isoinstance")) return false;
+    for(const auto& row:stack.surfaces)
+        if(!validRow(row) || row.asset || !row.uri.empty() || row.surfaceInput>1 ||
+           (row.surfaceNormals && row.channel)) return false;
     if(stack.distributions.size()>1024) return false;
     for(const auto& row:stack.distributions)
         if(!validRow(row) || row.asset || !(row.scaleMin>0 && row.scaleMin<=row.scaleMax && row.scaleMax<=100 &&

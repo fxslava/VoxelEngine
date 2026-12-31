@@ -127,6 +127,7 @@ private:
     Lanes bound{};
     bool initialized=false,lastGranite=false;
 
+public:
     template<class Invalidate>
     static void invalidateLayer(const Assignment& layer,Invalidate dirty) {
         if(!layer.enabled || layer.weight<=0 || !layer.field || layer.channel>=4) return;
@@ -168,6 +169,7 @@ private:
             dirty(box.lo,box.hi);
         }
     }
+private:
     template<class Invalidate>
     void invalidateChanged(const Stack& next,Invalidate dirty) const {
         using namespace isolith::materials;

@@ -176,6 +176,7 @@ void FieldPanel::syncSelection(EditorScene& scene,ViewportPanel& viewport) {
                                 w.chooseLayer(row.id,d.id,row.channel,row.locked);
                     };
                     restore(stack.layers);
+                    restore(stack.surfaces);
                     restore(stack.colors);
                     restore(stack.distributions);
                 }

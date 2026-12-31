@@ -33,6 +33,7 @@ struct PrimarySelection {
     template<class Stack>
     void linkField(const Stack& stack) {
         *this={0,0,field};
+        for(const auto& row:stack.surfaces) resolve(row.id,row.field,row.channel,row.locked);
         for(const auto& row:stack.layers) resolve(row.id,row.field,row.channel,row.locked);
         for(const auto& row:stack.distributions) {
             resolve(row.id,row.field,row.channel,row.locked);

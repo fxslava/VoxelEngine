@@ -3,6 +3,7 @@
 #include "material/contract.h"
 #include "material/geologySupport.h"
 #include "material/stackUpload.h"
+#include "material/surfaceUpload.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -93,6 +94,7 @@ class GeologySource {
     }
 public:
     StackUpload stack;
+    SurfaceUpload surface;
     std::vector<U> words;
     uint64_t generation=0;
     // Fresh regions for this sync only. The frame ring owns a copy when
@@ -112,7 +114,7 @@ public:
             s.dirty.back()=regions.back();
         }
     }
-    void sync(Settings& s) {
+    void sync(Settings& s,uint64_t program=0) {
         regions.clear();
         // The editor queues CSG footprints before this sync. Geometry changes
         // have zero palette and AO reach because they do not move field sites.
@@ -128,6 +130,9 @@ public:
         bool full=words.empty() || scene!=s.scene || ids!=bound;
         bool upload=source!=s.source;
         upload|=stack.sync(ids,s.granite,changes,[&](const Point& lo,const Point& hi) {
+            invalidate(s,lo,hi);
+        });
+        upload|=surface.sync(program,changes,[&](const Point& lo,const Point& hi) {
             invalidate(s,lo,hi);
         });
         bool added=false;
@@ -196,6 +201,7 @@ public:
         memcpy(words.data()+12,geology::origin.data(),12);
         memcpy(words.data()+15,&geology::pitch,4);
         words[16]=stack.active()?U(words.size()):0;
+        words[17]=surface.words.empty()?0:U(words.size()+stack.words.size());
         ++generation;
     }
 };

@@ -70,9 +70,9 @@ class FieldStream {
     // with an additional preference for support intersecting the section.
     void plan(const RenderContext& ctx,const field::Desc& desc,const field::Overlay& view) {
         using namespace DirectX;
-        auto entries=field::library().directory(desc.id);
         const auto inverse=XMMatrixInverse(nullptr,ctx.viewMatrix);
         XMStoreFloat3(&lastEye,inverse.r[3]);
+        auto entries=field::library().nearby(desc.id,{lastEye.x,lastEye.y,lastEye.z},24);
         XMStoreFloat3(&lastDirection,inverse.r[2]);
         lastOverlay=view;
         const auto vp=ctx.viewMatrix*ctx.projMatrix;

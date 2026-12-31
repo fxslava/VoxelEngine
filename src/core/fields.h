@@ -52,7 +52,28 @@ struct HeightTile {
     std::vector<uint8_t> values; // interleaved channels(role), X fastest
     explicit HeightTile(unsigned channels=1) : values(256*channels) { heights.fill(hole); }
 };
+// Shared vertex coefficients for a large, fully sampled exterior. A 32x32
+// block encodes Y16 + secondary weight8. The two editable fields share
+// this snapshot but own independent sparse volume overrides.
+struct BandGrid {
+    static constexpr unsigned edge=32;
+    using Tile=std::array<uint32_t,edge*edge>;
+    unsigned cells=0;
+    float y0=0,range=0;
+    std::vector<Tile> blocks;
+    unsigned stride() const { return cells/edge+1; }
+    uint32_t& at(unsigned x,unsigned z) {
+        return blocks[(z/edge)*stride()+x/edge][(z%edge)*edge+x%edge];
+    }
+    uint32_t at(unsigned x,unsigned z) const {
+        return blocks[(z/edge)*stride()+x/edge][(z%edge)*edge+x%edge];
+    }
+};
 struct HeightField {
+    std::shared_ptr<const BandGrid> grid;
+    bool secondary=false;
+    size_t tileCount() const { return grid ? grid->blocks.size() : tiles.size(); }
+    float column(const Desc&,int x,int z,Value* stored=nullptr) const;
     float below=1, above=1, feather=.25f;
     std::map<Key,HeightTile> tiles; // (cellX>>4,0,cellZ>>4)
     // Coverage at a world-space center is saturate(min(y-h+below,h+above-y)/feather).
@@ -92,6 +113,8 @@ public:
     Storage storage(Id,Key) const;
     std::vector<Entry> overrides(Id) const; // explicit rows only, includes constant erase overrides
     std::vector<Entry> directory(Id) const; // includes virtual pages in finite height support
+    // Stream implicit large-grid pages only around the requested inspection point.
+    std::vector<Entry> nearby(Id,Point world,int radius) const;
     Stats stats(Id) const;
     bool read(Id,Key,Page&) const; // missing -> fallback, true
     bool readRevision(Id,const Entry&,Page&) const; // stale or erased -> false

@@ -121,20 +121,47 @@ struct Backing {
 
 } // namespace
 
-Value HeightField::cell(const Desc& d,int x,int y,int z) const {
-    Value out=d.fallback;
+float HeightField::column(const Desc& d,int x,int z,Value* stored) const {
+    if(grid) {
+        // Four fine mask samples per source cell. Replicate one guard
+        // cell at the boundary for trilinear reconstruction of the edge.
+        const int extent=4*int(grid->cells);
+        if(x < -1 || z < -1 || x>extent || z>extent) return HeightTile::hole;
+        const int a=std::clamp(x,0,extent-1),b=std::clamp(z,0,extent-1);
+        const float u=((a&3)+.5f)*.25f,v=((b&3)+.5f)*.25f;
+        const unsigned ix=a>>2,iz=b>>2;
+        const uint32_t p=grid->at(ix,iz),q=grid->at(ix+1,iz),
+                       r=grid->at(ix,iz+1),s=grid->at(ix+1,iz+1);
+        auto y=[&](unsigned n){return float(n&65535)*(grid->range/65535.f);};
+        const float dx=(y(q)-y(p))*(1-v)+(y(s)-y(r))*v;
+        if(stored) {
+            const float dz=(y(r)-y(p))*(1-u)+(y(s)-y(q))*u;
+            const float h=d.pitch()*4,inv=.5f/std::sqrt(dx*dx+dz*dz+h*h);
+            auto pack=[](float t){return float(int(255*std::clamp(t,0.f,1.f)+.5f))/255.f;};
+            const unsigned mass=p>>16;
+            *stored={float(secondary ? mass : 255-mass)/255.f,pack(.5f-dx*inv),
+                     pack(.5f+h*inv),pack(.5f-dz*inv)};
+        }
+        return grid->y0+y(p)*(1-v)+y(r)*v+u*dx;
+    }
     const auto tile=tiles.find({floorDiv(x,16),0,floorDiv(z,16)});
-    if(tile==tiles.end()) return out;
+    if(tile==tiles.end()) return HeightTile::hole;
     const auto& data=tile->second;
     const unsigned index=(unsigned(x)&15)+16*(unsigned(z)&15);
-    const float height=data.heights[index];
     const unsigned count=channels(d.role);
-    if(height==HeightTile::hole || data.values.size()!=count*256 || !(feather>0) || d.lod>16)
-        return out;
+    if(data.values.size()!=count*256) return HeightTile::hole;
+    if(stored) for(unsigned c=0;c<count;c++) (*stored)[c]=data.values[index*count+c]/255.f;
+    return data.heights[index];
+}
+Value HeightField::cell(const Desc& d,int x,int y,int z) const {
+    Value out=d.fallback,stored{};
+    const float height=column(d,x,z,&stored);
+    const unsigned count=channels(d.role);
+    if(height==HeightTile::hole || !(feather>0) || d.lod>16) return out;
     const double delta=(double(d.origin[1])-height)+(double(y)+.5)*d.pitch();
     const auto weight=float(std::clamp(std::min(delta+below,above-delta)/feather,0.,1.));
     for(unsigned c=0;c<count;++c) {
-        const float value=data.values[count*index+c]/255.f;
+        const float value=stored[c];
         out[c]=weight>=1 ? value : out[c]+(value-out[c])*weight;
     }
     return out;
@@ -152,11 +179,22 @@ struct HeightBase {
 };
 
 std::shared_ptr<const HeightBase> makeBase(const Desc& desc,HeightField&& data) {
-    if(data.tiles.empty() || data.tiles.size()>maxHeightTiles ||
+    if((data.tiles.empty() && !data.grid) || data.tiles.size()>maxHeightTiles ||
        !std::isfinite(data.below) || !std::isfinite(data.above) || !std::isfinite(data.feather) ||
        data.below<0 || data.above<0 || !(data.feather>0) || !(data.above>0 || data.below>0))
         return {};
     auto result=std::make_shared<HeightBase>();
+    if(data.grid) {
+        const auto& g=*data.grid;
+        if((std::abs(g.y0-desc.origin[1])+g.range+data.above+data.below)/desc.pitch()>1.e8f ||
+           (data.above+data.below)/desc.pitch()>4096 || !data.tiles.empty() || desc.role!=Role::Weights || g.cells<32 || g.cells>8192 ||
+           g.cells%32 || !std::isfinite(g.y0) || !(g.range>0) || !std::isfinite(g.y0+g.range) ||
+           g.blocks.size()!=size_t(g.stride())*g.stride()) return {};
+        for(const auto& block:g.blocks) for(uint32_t word:block) if(word>>24) return {};
+        result->bytes=sizeof(HeightBase)+sizeof(BandGrid)+g.blocks.capacity()*sizeof(BandGrid::Tile);
+        result->data=std::move(data);
+        return result;
+    }
     auto& pages=result->pages;
     const double pitch=desc.pitch();
     const size_t channelsPerTile=256*channels(desc.role);
@@ -217,7 +255,20 @@ struct Field {
     // implicit pages keep their revision, including across file repacks.
     std::map<Key,uint64_t> restored;
     size_t overlaps=0;
-    bool implicit(Key key) const { return base && base->contains(key); }
+    bool implicit(Key key) const {
+        if(!base) return false;
+        const auto& h=base->data;
+        if(!h.grid) return base->contains(key);
+        const auto n=int(h.grid->cells);
+        if(key.x < -1 || key.z < -1 || key.x>n || key.z>n) return false;
+        const double lo=desc.origin[1]+(4.*key.y+.5)*desc.pitch()-h.above;
+        const double hi=lo+3*desc.pitch()+h.above+h.below;
+        for(int z=0;z<4;z++) for(int x=0;x<4;x++) {
+            const auto y=h.column(desc,4*key.x+x,4*key.z+z);
+            if(y!=HeightTile::hole && y>=lo && y<=hi) return true;
+        }
+        return false;
+    }
     uint64_t stamp(Key key) const {
         const auto it=restored.find(key);
         return it==restored.end() ? baseRevision : it->second;
@@ -232,7 +283,7 @@ struct Field {
         synthesize(key,original);
         return original==data;
     }
-    size_t total() const { return rows.size()+(base ? base->pages.size() : 0)-overlaps; }
+    size_t total() const { return rows.size()+((base && !base->data.grid) ? base->pages.size()-overlaps : 0); }
     Backing file;
     std::list<Cached> cache;
 
@@ -439,6 +490,29 @@ std::vector<Entry> Library::directory(Id id) const {
     while(row!=f->rows.end()) explicitEntry();
     return result;
 }
+std::vector<Entry> Library::nearby(Id id,Point world,int radius) const {
+    auto result=directory(id);
+    std::lock_guard lock(impl->guard);
+    const auto f=impl->find(id);
+    if(!f || !f->base || !f->base->data.grid) return result;
+    const auto& h=f->base->data;
+    const auto& d=f->desc;
+    const float edge=4*d.pitch();
+    const int extent=int(h.grid->cells);
+    auto center=[&](int i){return int(std::clamp((world[i]-d.origin[i])/edge,0.f,float(extent)));};
+    const int cx=center(0),cz=center(2),r=std::clamp(radius,1,64);
+    for(int z=std::max(0,cz-r);z<std::min(extent,cz+r);z++)
+    for(int x=std::max(0,cx-r);x<std::min(extent,cx+r);x++) {
+        const float elevation=h.column(d,x*4+2,z*4+2)-d.origin[1];
+        const int start=int(std::floor((elevation-h.below)/edge))-1;
+        const int stop=int(std::ceil((elevation+h.above)/edge))+1;
+        for(int y=start;y<=stop;y++) {
+            const Key k{x,y,z};
+            if(!f->rows.count(k) && f->implicit(k)) result.push_back({k,f->stamp(k),false,{}});
+        }
+    }
+    return result;
+}
 Id Library::createHeightfield(Desc d,HeightField data) {
     // Index the immutable snapshot before taking the publication lock.
     const auto reason=validate(d);
@@ -464,7 +538,8 @@ Id Library::createHeightfield(Desc d,HeightField data) {
             hi[i]=std::max(hi[i],corner+5.f*d.pitch());
         }
     }
-    if(!f->base->pages.empty()) impl->record(d,f->revision,lo,hi);
+    if(f->base->data.grid) impl->record(d,f->revision);
+    else if(!f->base->pages.empty()) impl->record(d,f->revision,lo,hi);
     impl->fields.emplace(d.id,std::move(f));
     return impl->next++;
 }
@@ -805,10 +880,13 @@ public:
         static_assert(std::is_trivially_copyable_v<T>);
         return bytes(&value,sizeof(value));
     }
+    // VVF3 uses a reserved tile count for an indexed, shared vertex grid.
+    bool grids=false;
     bool header(uint32_t& count,Id& next,bool& hybrid) {
-        uint32_t magic=hybrid ? 0x32465656 : 0x31465656;
-        if(!io(magic) || (magic!=0x31465656 && magic!=0x32465656)) return false;
-        hybrid=magic==0x32465656;
+        uint32_t magic=grids ? 0x33465656 : hybrid ? 0x32465656 : 0x31465656;
+        if(!io(magic) || (magic!=0x31465656 && magic!=0x32465656 && magic!=0x33465656)) return false;
+        grids=magic==0x33465656;
+        hybrid=grids || magic==0x32465656;
         return io(count) && count<=maxFields && io(next) && next;
     }
     bool tile(Key& key,HeightTile& tile) {
@@ -837,6 +915,8 @@ bool writeArchive(const fs::path& path,const Fields& fields,Id next) {
     Archive out(path,true);
     auto count=uint32_t(fields.size());
     bool hybrid=std::any_of(fields.begin(),fields.end(),[](const auto& f){return bool(f.second->base);});
+    std::map<const BandGrid*,uint32_t> grids;
+    for(const auto& [id,f]:fields) if(f->base && f->base->data.grid) out.grids=true;
     if(!out.header(count,next,hybrid)) return false;
     for(const auto& item:fields) {
         const auto& f=*item.second;
@@ -845,11 +925,24 @@ bool writeArchive(const fs::path& path,const Fields& fields,Id next) {
         if(!out.descriptor(d,pages)) return false;
         if(hybrid) {
             auto tiles=f.base ? uint32_t(f.base->data.tiles.size()) : 0u;
+            if(f.base && f.base->data.grid) tiles=UINT32_MAX;
             if(!out.io(tiles)) return false;
             if(tiles) {
                 const auto& data=f.base->data;
                 auto below=data.below,above=data.above,feather=data.feather;
                 if(!out.io(below) || !out.io(above) || !out.io(feather)) return false;
+                if(data.grid) {
+                    const auto& g=*data.grid;
+                    auto [it,added]=grids.emplace(&g,uint32_t(grids.size()));
+                    uint32_t index=it->second,secondary=data.secondary;
+                    if(!out.io(index) || !out.io(secondary)) return false;
+                    if(added) {
+                        auto n=g.cells;
+                        float origin=g.y0,range=g.range;
+                        if(!out.io(n) || !out.io(origin) || !out.io(range)) return false;
+                        for(auto block:g.blocks) if(!out.io(block)) return false;
+                    }
+                }
                 for(const auto& column:data.tiles) {
                     auto key=column.first;
                     auto tile=column.second;
@@ -876,6 +969,7 @@ bool readArchive(const fs::path& path,Fields& fields,Id& next) {
     Archive in(path,false);
     uint32_t count=0;
     bool hybrid=false;
+    std::vector<std::shared_ptr<const BandGrid>> grids;
     if(!in.header(count,next,hybrid)) return false;
     for(uint32_t field=0;field<count;++field) {
         auto f=std::make_unique<Field>();
@@ -885,10 +979,25 @@ bool readArchive(const fs::path& path,Fields& fields,Id& next) {
            (!fields.empty() && fields.rbegin()->first>=d.id) || nameTaken(fields,d)) return false;
         if(hybrid) {
             uint32_t tiles=0;
-            if(!in.io(tiles) || tiles>maxHeightTiles) return false;
+            if(!in.io(tiles) || (tiles>maxHeightTiles && !(in.grids && tiles==UINT32_MAX))) return false;
             if(tiles) {
                 HeightField data;
                 if(!in.io(data.below) || !in.io(data.above) || !in.io(data.feather)) return false;
+                if(tiles==UINT32_MAX) {
+                    uint32_t index=0,secondary=0;
+                    if(!in.io(index) || index>grids.size() || !in.io(secondary) || secondary>1) return false;
+                    if(index==grids.size()) {
+                        auto grid=std::make_shared<BandGrid>();
+                        if(!in.io(grid->cells) || grid->cells<32 || grid->cells>8192 || grid->cells%32 ||
+                           !in.io(grid->y0) || !in.io(grid->range)) return false;
+                        grid->blocks.resize(size_t(grid->stride())*grid->stride());
+                        for(auto& block:grid->blocks) if(!in.io(block)) return false;
+                        grids.push_back(grid);
+                    }
+                    data.grid=grids[index];
+                    data.secondary=secondary!=0;
+                    tiles=0;
+                }
                 for(uint32_t i=0;i<tiles;++i) {
                     Key key;
                     HeightTile tile(channels(d.role));

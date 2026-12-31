@@ -101,7 +101,19 @@ public:
     // recorded. Stale owners persist on the device until rebuilt or evicted.
     std::vector<EditRegion> regions;
     void invalidate(Settings& s,const core::fields::Point& lo,const core::fields::Point& hi) {
-        EditRegion region{lo[0],lo[1],lo[2],hi[0],hi[1],hi[2],anchorReach,aoReach};
+        queueRegion(s,lo,hi,anchorReach,aoReach);
+    }
+    // A coating reads the mask at the actual page site. It cannot change a
+    // remote geological palette anchor or the underlying substance's AO.
+    // The field dirty box includes its own halo. geoSupportRadius adds the
+    // per-LOD lighting interpolation and page support used by both planners.
+    void invalidateSurface(Settings& s,const core::fields::Point& lo,const core::fields::Point& hi) {
+        queueRegion(s,lo,hi,0,0);
+    }
+private:
+    void queueRegion(Settings& s,const core::fields::Point& lo,const core::fields::Point& hi,
+                     float palette,float ao) {
+        EditRegion region{lo[0],lo[1],lo[2],hi[0],hi[1],hi[2],palette,ao};
         if(regions.size()<64) {
             regions.push_back(region);
             s.dirty.push_back(region);
@@ -111,9 +123,12 @@ public:
                 regions.back()[i]=std::min(regions.back()[i],lo[i]);
                 regions.back()[i+3]=std::max(regions.back()[i+3],hi[i]);
             }
+            regions.back()[6]=std::max(regions.back()[6],palette);
+            regions.back()[7]=std::max(regions.back()[7],ao);
             s.dirty.back()=regions.back();
         }
     }
+public:
     void sync(Settings& s,uint64_t program=0) {
         regions.clear();
         // The editor queues CSG footprints before this sync. Geometry changes
@@ -133,7 +148,7 @@ public:
             invalidate(s,lo,hi);
         });
         upload|=surface.sync(program,changes,[&](const Point& lo,const Point& hi) {
-            invalidate(s,lo,hi);
+            invalidateSurface(s,lo,hi);
         });
         bool added=false;
         for(auto& event:changes) {

@@ -150,7 +150,7 @@ def main():
         if args.frames<1050:
             cli.error('Allow at least 1050 frames for the field trace')
         args.visual=args.roundtrip=True
-        args.cases='XYFCDLG'
+        args.cases='G' if args.cases=='G' else 'XYFCDLG'
     if (args.frames<36 or args.width<320 or not args.cases or set(args.cases)-set('ABCDELFGXY')
             or len(set(args.cases))!=len(args.cases)):
         cli.error('Use distinct letters A-G or L, at least 36 frames and 320 pixels.')
@@ -262,6 +262,7 @@ def main():
                 with (out/'materials.csv').open(newline='') as trace:
                     edits=[r for r in csv.DictReader(trace) if args.frames+102<=int(r['frame'])<=args.frames+153]
                 result['paint']['mask_bytes']=max(int(r['surface_mask_bytes']) for r in edits)
+                result['paint']['invalidated_pages']=[int(r['invalidated']) for r in edits if int(r['invalidated'])]
                 result['paint']['max_visible_latency_frames']=max(int(r['visible_latency_frames']) for r in edits)
             if case=='R':
                 dab=summary['cases']['G']['paint']

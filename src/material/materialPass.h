@@ -742,7 +742,7 @@ class MaterialPass {
             }
             resetCoverage=true;
             for(const auto& r:stack.surfaces) wave6::StackUpload::invalidateLayer(r,[&](auto lo,auto hi) {
-                fieldSource.invalidate(settings,lo,hi);
+                fieldSource.invalidateSurface(settings,lo,hi);
             });
             LOG_INFO("[Surface] {} slots, {} bytes, {} mask words, graph {}",
                      atlas.decoded.capacity(),coatings.getSize(),fieldSource.surface.words.size(),stack.surfaceGraph);

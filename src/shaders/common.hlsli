@@ -117,6 +117,7 @@ cbuffer LightingData : register(b3)
     float4 astroAxis; // cos/sin of sidereal rotation and tilt
     float4 astroGain; // star/galaxy radiance, star/galaxy chroma
     float4 astroOptics; // halo and spike fractions, scintillation, extinction
+    uint4 graphViews;
 };
 
 #ifndef CUSTOM_FRAME_DATA

@@ -850,9 +850,9 @@ bool writeArchive(const fs::path& path,const Fields& fields,Id next) {
                 const auto& data=f.base->data;
                 auto below=data.below,above=data.above,feather=data.feather;
                 if(!out.io(below) || !out.io(above) || !out.io(feather)) return false;
-                for(const auto& item:data.tiles) {
-                    auto key=item.first;
-                    auto tile=item.second;
+                for(const auto& column:data.tiles) {
+                    auto key=column.first;
+                    auto tile=column.second;
                     if(!out.tile(key,tile)) return false;
                 }
             }

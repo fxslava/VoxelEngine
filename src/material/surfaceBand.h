@@ -139,7 +139,7 @@ inline bool seedMountainSurface(Stack& stack,core::fields::Library& fields,const
     auto freeze=[](auto& field,int i,int j,float y,float weight,const auto& normal) {
         auto quantize=[](float v){ return uint8_t(255.f*std::clamp(v,0.f,1.f)+.5f); };
         const auto coverage=quantize(weight);
-        if(!coverage) return;
+        // Retain zero-weight columns so Surface paint can add another finish.
         auto& tile=field.tiles.try_emplace(core::fields::Key{i>>4,0,j>>4},4).first->second;
         const int index=(i&15)+16*(j&15);
         tile.heights[index]=y;
@@ -160,6 +160,7 @@ inline bool seedMountainSurface(Stack& stack,core::fields::Library& fields,const
         float split=.45f+2.5f*(.92f-ny)+.48f*std::sin(.6f*wx+.4f*wz)+.31f*std::sin(1.37f*wz-.16f*wx);
         split=std::clamp(split,0.f,1.f);
         if(!coarse) {
+            if(edge<=0) continue;
             freeze(ground,i,j,y,edge*(1-split),normal);
             freeze(stone,i,j,y,edge*split,normal);
             continue;

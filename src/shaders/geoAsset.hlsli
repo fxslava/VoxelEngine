@@ -3,29 +3,10 @@
 // See wave6::StackUpload. Byte addresses here, word offsets in the payload.
 // The standard lanes share an RGBA lookup. Arbitrary fields have independent
 // page directories, sampling grids, fallback values and filters.
+#include "voxelFieldSample.hlsli"
 float geoMask(uint tail,uint offset,uint channel,float3 world) {
-    uint header=tail+4*offset;
-    float4 grid=asfloat(Fields.Load4(header));
-    uint2 info=Fields.Load2(header+16);
-    float fallback=asfloat(Fields.Load(header+32+channel*4));
-    float3 p=(world-grid.xyz)/grid.w-(info.y?.5:0.);
-    int3 base=int3(floor(p));
-    float3 f=frac(p);
-    float value=0.;
-    [loop] for(uint i=0;i<(info.y?8u:1u);++i) {
-        int3 d=int3(i&1,(i>>1)&1,i>>2);
-        int3 q=base+d;
-        uint page=geoFind(q>>2,info.x,header+48);
-        float v=fallback;
-        if(page) {
-            uint3 t=asuint(q)&3;
-            uint packed=Fields.Load(tail+4*(page+t.x+4*t.z+16*t.y));
-            v=float((packed>>(channel*8))&255)/255.;
-        }
-        float3 w=lerp(1.-f,f,float3(d));
-        value+=v*(info.y?w.x*w.y*w.z:1.);
-    }
-    return value;
+    float3 unused;
+    return sampleVoxelField(tail,offset,world,channel,false,false,unused)[channel];
 }
 float geoContribution(uint tail,uint row,float3 world,float4 lanes) {
     uint4 mask=Fields.Load4(row+112);

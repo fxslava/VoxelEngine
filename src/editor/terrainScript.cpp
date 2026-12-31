@@ -506,12 +506,19 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
                 settings.value=action.at("value").get<vf::Value>();
                 auto picks=action.value("path",std::vector<vf::Point>{});
                 if(picks.empty()) picks.push_back(action.at("center").get<vf::Point>());
+                const auto began=std::chrono::steady_clock::now();
                 if(!brush.begin(d.id,settings)) throw std::runtime_error("Field stroke rejected");
                 for(auto& hit:picks) if(!brush.move(hit)) {
                     brush.end(true);
                     throw std::runtime_error("Field movement rejected");
                 }
                 if(!brush.end()) throw std::runtime_error("Empty field stroke");
+                const auto elapsed=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-began);
+                if(std::getenv("ISOLITH_FIELD_CASE")) {
+                    const auto stats=db.stats(d.id);
+                    LOG_INFO("[FieldDab] id={} us={} overrides={} ram={} backing={}",
+                             d.id,elapsed.count(),db.overrides(d.id).size(),stats.ramBytes,stats.diskBytes);
+                }
                 if(action.value("colorLayer",false)) {
                     namespace pm=isolith::materials;
                     if(d.role!=vf::Role::Color && d.role!=vf::Role::Colormap)

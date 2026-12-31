@@ -183,12 +183,12 @@ struct Painter::Impl {
                 float w=brush.falloff>0 ? std::min(1.f,(1-t)/brush.falloff) : 1;
                 w=brush.strength*(brush.op==Op::Fill ? 1 : w*w*(3-2*w));
                 if(sheet) {
-                    const auto it=sheet->tiles.find({owner(owner(x)),0,owner(owner(z))});
+                    const auto it=sheet->tiles.find({x>>4,0,z>>4});
                     if(it==sheet->tiles.end()) continue;
                     const float height=it->second.heights[(x&15)+16*(z&15)];
                     if(height==HeightTile::hole) continue;
-                    const float delta=grid.origin[1]+(y+.5f)*h-height;
-                    const float depth=std::min(delta+sheet->below,sheet->above-delta);
+                    const double delta=(double(grid.origin[1])-height)+(y+.5)*h;
+                    const auto depth=std::min(delta+sheet->below,sheet->above-delta);
                     if(depth<=0) continue;
                 }
                 if(brush.exponent!=1.f && brush.op!=Op::Fill)

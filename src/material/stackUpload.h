@@ -77,6 +77,47 @@ public: // Shared sparse field encoding for geology and the vegetation page comp
         core::fields::Desc desc;
         std::map<Key,Page> pages;
         U location=0;
+        std::shared_ptr<const core::fields::HeightField> base;
+        Point lo{},hi{};
+        U tiles=0,tileMask=0;
+        bool bounds=false;
+
+        void appendTiles(std::vector<U>& dst) {
+            tiles=tileMask=0;
+            if(!base || !bounds) return;
+            tiles=U(dst.size());
+            U capacity=2;
+            while(capacity<2*base->tiles.size()) capacity*=2;
+            tileMask=capacity-1;
+            dst.insert(dst.end(),{bits(base->below),bits(base->above),bits(base->feather),0});
+            const U start=U(dst.size());
+            dst.resize(start+4*capacity);
+            const int channels=core::fields::channels(desc.role);
+            for(const auto& [key,tile]:base->tiles) {
+                U bucket=(U(key.x)*73856093u ^ U(key.z)*83492791u)&tileMask;
+                while(dst[start+4*bucket+3]) bucket=(bucket+1)&tileMask;
+                U* row=dst.data()+start+4*bucket;
+                row[0]=key.x; row[1]=0; row[2]=key.z; row[3]=U(dst.size());
+                for(unsigned i=0;i<256;i++) {
+                    U packed=0;
+                    for(int c=0;c<channels;c++) packed|=U(tile.values[i*channels+c])<<(8*c);
+                    dst.push_back(bits(tile.heights[i]));
+                    dst.push_back(packed);
+                }
+            }
+        }
+
+        void appendHybrid(std::vector<U>& dst) {
+            append(dst);
+            if(pages.empty()) dst[location+4]=0;
+            dst[location+6]=tiles;
+            dst[location+7]=tileMask;
+        }
+        void refreshHybrid() {
+            base=core::fields::library().heightfield(desc.id);
+            bounds=bool(base);
+            refresh(true);
+        }
         // Only changed pages require an authoritative read. Removed pages
         // vanish from the next sparse directory, including after undo.
         void refresh(bool overridesOnly=false) {
@@ -312,7 +353,7 @@ public:
                 if(required.insert(d.id).second) {
                     auto [it,inserted]=masks.try_emplace(d.id);
                     it->second.desc=d;
-                    if(inserted || refresh.count(d.id)) it->second.refresh();
+                    if(inserted || refresh.count(d.id)) it->second.refreshHybrid();
                 }
             }
             row[30]=bits(layer.weight);
@@ -332,7 +373,7 @@ public:
                 if(required.insert(id).second) {
                     auto [it,inserted]=masks.try_emplace(id);
                     it->second.desc=d;
-                    if(inserted || changed || refresh.count(id)) it->second.refresh();
+                    if(inserted || changed || refresh.count(id)) it->second.refreshHybrid();
                 }
                 return true;
             };
@@ -363,7 +404,11 @@ public:
             words.insert(words.end(),{item.color,bits(item.cumulative)});
         for(auto it=masks.begin();it!=masks.end();) {
             if(!required.count(it->first)) it=masks.erase(it);
-            else { it->second.append(words); ++it; }
+            else {
+                it->second.appendTiles(words);
+                it->second.appendHybrid(words);
+                ++it;
+            }
         }
         for(size_t i=0;i<rows.size();i++) {
             const auto it=masks.find(ids[i]);

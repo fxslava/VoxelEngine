@@ -1,4 +1,4 @@
-﻿#include "core/fields.h"
+#include "core/fields.h"
 #include "core/geologyFields.h"
 #include "scene/maskBinding.h"
 #include "core/assetInput.h"
@@ -1171,6 +1171,13 @@ namespace editor {
                         markDirty();
                         LOG_INFO("[Surface] Mountain fixture has {} editable surface masks",stack.surfaces.size());
                     } else LOG_WARN("[Surface] Mountain coating could not be initialized");
+                }
+                if(std::getenv("ISOLITH_FIELD_CASE")) for(const auto& row:stack.surfaces) {
+                    const auto stats=fields.stats(row.field);
+                    const auto sheet=fields.heightfield(row.field);
+                    LOG_INFO("[FieldCase] id={} pitch={} tiles={} overrides={} ram={} backing={}",
+                        row.field,fields.get(row.field).pitch(),sheet?sheet->tiles.size():0,
+                        fields.overrides(row.field).size(),stats.ramBytes,stats.diskBytes);
                 }
 #endif
                 LOG_INFO("[Procedural] {} {} assets, {} assignments, fallback={}",

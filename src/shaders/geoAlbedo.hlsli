@@ -3,28 +3,10 @@
 float4 layerRGBA(uint packed) {
     return float4(uint4(packed,packed>>8,packed>>16,packed>>24)&255u)/255.;
 }
+#include "voxelFieldSample.hlsli"
 float4 layerField(uint tail,uint offset,float3 world) {
-    uint header=tail+4*offset;
-    float4 grid=asfloat(Fields.Load4(header));
-    uint2 info=Fields.Load2(header+16);
-    float4 fallback=asfloat(Fields.Load4(header+32));
-    float3 cell=(world-grid.xyz)/grid.w-(info.y?.5:0.);
-    int3 base=int3(floor(cell));
-    float3 f=frac(cell);
-    float4 value=0.;
-    [loop] for(uint j=0;j<(info.y?8u:1u);++j) {
-        int3 d=int3(j&1,(j>>1)&1,j>>2);
-        int3 q=base+d;
-        uint page=geoFind(q>>2,info.x,header+48);
-        float4 v=fallback;
-        if(page) {
-            uint3 t=asuint(q)&3;
-            v=layerRGBA(Fields.Load(tail+4*(page+t.x+4*t.z+16*t.y)));
-        }
-        float3 w=lerp(1.-f,f,float3(d));
-        value+=float4(v.rgb*v.a,v.a)*(info.y?w.x*w.y*w.z:1.);
-    }
-    return value;
+    float3 unused;
+    return sampleVoxelField(tail,offset,world,0,false,true,unused);
 }
 float4 layerSurface(uint header,float3 p,float reach,float falloff) {
     float3 grid=asfloat(Fields.Load3(header));

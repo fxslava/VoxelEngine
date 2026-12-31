@@ -11,37 +11,7 @@ class SurfaceUpload {
     using Point=core::fields::Point;
     // The immutable XZ base precedes the small mutable brick directories.
     // Never expand the implicit Y interval into 4^3 pages for this consumer.
-    struct Mask : StackUpload::Mask {
-        std::shared_ptr<const core::fields::HeightField> base;
-        Point lo{},hi{};
-        U tiles=0,tileMask=0;
-        bool bounds=false;
-
-        void appendTiles(std::vector<U>& dst) {
-            tiles=tileMask=0;
-            if(!base || !bounds) return;
-            tiles=U(dst.size());
-            U capacity=2;
-            while(capacity<2*base->tiles.size()) capacity*=2;
-            tileMask=capacity-1;
-            dst.insert(dst.end(),{bits(base->below),bits(base->above),bits(base->feather),0});
-            const U start=U(dst.size());
-            dst.resize(start+4*capacity);
-            const int channels=core::fields::channels(desc.role);
-            for(const auto& [key,tile]:base->tiles) {
-                U bucket=(U(key.x)*73856093u ^ U(key.z)*83492791u)&tileMask;
-                while(dst[start+4*bucket+3]) bucket=(bucket+1)&tileMask;
-                U* row=dst.data()+start+4*bucket;
-                row[0]=key.x; row[1]=0; row[2]=key.z; row[3]=U(dst.size());
-                for(unsigned i=0;i<256;i++) {
-                    U packed=0;
-                    for(int c=0;c<channels;c++) packed|=U(tile.values[i*channels+c])<<(8*c);
-                    dst.push_back(bits(tile.heights[i]));
-                    dst.push_back(packed);
-                }
-            }
-        }
-    };
+    using Mask=StackUpload::Mask;
     std::map<Id,Mask> masks;
     size_t prefix=0;
     std::vector<Row> prior;
@@ -156,10 +126,7 @@ public:
         }
         words[3]=U(active.size());
         for(auto& [id,m]:masks) {
-            m.append(words);
-            if(m.pages.empty()) words[m.location+4]=0; // no override probes
-            words[m.location+6]=m.tiles;
-            words[m.location+7]=m.tileMask;
+            m.appendHybrid(words);
         }
         size_t dst=8;
         for(const auto* r:active) {

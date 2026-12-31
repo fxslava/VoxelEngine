@@ -176,8 +176,8 @@ observations and exclude PSO creation, GPU page generation and frame latency.
 
 | Adapter | Miss ms | Hit ms | DXIL bytes |
 |---|---:|---:|---:|
-| Preview | 125.75 | 1.30 | 35,504 |
-| Page | 678.80 | 2.30 | 113,996 |
-| Page with authored geology | 813.22 | 2.68 | 126,376 |
-| P7a page | 764.92 | 2.43 | 112,336 |
-| P7a with authored geology | 882.42 | 2.64 | 124,644 |
+| Preview | 196.14 | 1.38 | 57,524 |
+| Page | 949.04 | 3.87 | 165,432 |
+| Page with authored geology | 1205.33 | 2.77 | 190,840 |
+| P7a page | 978.72 | 2.49 | 163,772 |
+| P7a with authored geology | 1266.05 | 2.89 | 189,204 |

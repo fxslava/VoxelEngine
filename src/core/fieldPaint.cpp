@@ -146,6 +146,9 @@ struct Painter::Impl {
     bool stage(const Desc& grid,Point p,const compute::svo::BrushProjection& projection,
                unsigned mask,unsigned inverted,bool overlay,Batch& writes,Batch& newlyTouched) {
         const float h=grid.pitch(), radius=brush.radius;
+        // Surface strokes follow the frozen reference sheet. A volume or
+        // section stroke can independently author a second layer underground.
+        const auto sheet=brush.mode==Mode::Surface ? db.heightfield(grid.id) : nullptr;
         if(radius>48*h) return false;
         int a[3],b[3];
         for(int i=0;i<3;++i) {
@@ -179,6 +182,15 @@ struct Painter::Impl {
                 if(t>1) continue;
                 float w=brush.falloff>0 ? std::min(1.f,(1-t)/brush.falloff) : 1;
                 w=brush.strength*(brush.op==Op::Fill ? 1 : w*w*(3-2*w));
+                if(sheet) {
+                    const auto it=sheet->tiles.find({owner(owner(x)),0,owner(owner(z))});
+                    if(it==sheet->tiles.end()) continue;
+                    const float height=it->second.heights[(x&15)+16*(z&15)];
+                    if(height==HeightTile::hole) continue;
+                    const float delta=grid.origin[1]+(y+.5f)*h-height;
+                    const float depth=std::min(delta+sheet->below,sheet->above-delta);
+                    if(depth<=0) continue;
+                }
                 if(brush.exponent!=1.f && brush.op!=Op::Fill)
                     w=brush.strength*std::pow(w/std::max(brush.strength,1.e-12f),brush.exponent);
                 if(brush.alpha) w*=float(compute::svo::alphaWeight(projection,d[0],d[1],d[2],

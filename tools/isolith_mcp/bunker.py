@@ -72,7 +72,12 @@ def capture_views(q, output, report):
 
 def build(q, name, output, report):
     kit=library(RUNTIME)
-    props=json.loads((RUNTIME/'assets/terran/inventory.json').read_text())
+    key='assets/terran/inventory.json'
+    inventory=RUNTIME/key
+    if not inventory.is_file():
+        inputs=json.loads((RUNTIME/'inputs.json').read_text(encoding='utf-8'))
+        inventory=Path(inputs['assets'][key]['source'])
+    props=json.loads(inventory.read_text(encoding='utf-8'))
     scene=q('scene')
     if scene['dirty'] or scene['path']!='assets/scenes/Mountain.scene':
         raise ValueError('Start a clean Mountain editor')
@@ -256,10 +261,12 @@ def build(q, name, output, report):
 def main():
     parser=ArgumentParser(description=__doc__)
     parser.add_argument('--instance',required=True)
-    parser.add_argument('--name',default='UndergroundBunker.scene')
+    parser.add_argument('--name')
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--review',action='store_true',help='Inspect an independently opened scene')
     args=parser.parse_args()
+    if args.name is None:
+        args.name='UndergroundBunker.scene' if args.review else 'BunkerReplay.scene'
     args.output.mkdir(parents=True,exist_ok=True)
     journal=args.output/'requests.jsonl'
     if journal.exists():

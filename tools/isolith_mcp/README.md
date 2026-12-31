@@ -88,11 +88,23 @@ with the pipe enabled. Use one editor at a time on this workstation.
 ./tools/isolith_mcp/launch.ps1 -Mode Bunker -EnableMcp
 ```
 
-For a new build, prepare the local collection once. Use Blender 5.3's full
-executable path if it isn't on PATH. The inventory and sources must stay
-together in their original locations during conversion. Keep the generated
-assets/terran directory beside assets/scenes in the private runtime. This
-step writes the twelve processed assets and requires no online service.
+The branch includes the editable UndergroundBunker scene, active snapshot,
+material recipe and twelve processed prop pairs in Git LFS. From a sparse
+integration checkout, fetch the inputs before preparing the private runtime.
+Use the normal workspace build procedure for a new build.
+
+```powershell
+git lfs fetch origin HEAD
+py -3.12 -B tools/isolith_dev.py
+```
+
+Bunker mode reads the verified map. Private runtime files take precedence.
+Save As to a new scene name to keep the shared snapshot intact. A new replay
+defaults to BunkerReplay.scene. Review defaults to UndergroundBunker.scene.
+
+Only to regenerate the processed props from original FBXs, use Blender 5.3's
+full executable path if it isn't on PATH. This optional step writes to the
+private runtime and requires the original local collection.
 
 ```powershell
 py -3.12 -B tools/terran_source_audit.py C:/testTripo/Terran_Bunker ../tmp/sources.json

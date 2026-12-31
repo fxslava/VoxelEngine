@@ -16,8 +16,12 @@ if ($record.branch -cne (git -C $root branch --show-current)) { throw 'Unexpecte
 $map=Get-Content "$runtime/inputs.json" -Raw | ConvertFrom-Json
 if ($map.commit -ne (git -C $root rev-parse HEAD)) {throw 'Refresh the verified inputs with py -3.12 -B tools/isolith_dev.py'}
 $document=if ($Mode -eq 'Bunker') {'UndergroundBunker'} else {'Mountain'}
-if ($Mode -eq 'Bunker' -and !(Test-Path "$runtime/assets/scenes/$document.scene")) {
-    throw 'Build the demo with bunker.py on Mountain first.'
+$sceneKey="assets/scenes/$document.scene"
+if (!(Test-Path -LiteralPath "$runtime/$sceneKey" -PathType Leaf)) {
+    $source=$map.assets.$sceneKey.source
+    if (!$source -or !(Test-Path -LiteralPath $source -PathType Leaf)) {
+        throw "Missing $sceneKey. Fetch the branch LFS inputs and refresh tools/isolith_dev.py."
+    }
 }
 $env:ISOLITH_MCP_INSTANCE=if ($EnableMcp -or $Mode -eq 'MCP') {$Instance} else {$null}
 $env:ISOLITH_ASSET_MAP=Join-Path $runtime 'assets.tsv'

@@ -592,7 +592,10 @@ void FieldPanel::sectionControls(const Desc& d,const EditorCamera& camera) {
         ImGui::SameLine();
         if(ImGui::SmallButton("Through field")) {
             auto entries=library().directory(d.id);
-            if(entries.empty()) view.plane=d.origin[axis];
+            if(auto sheet=library().heightfield(d.id);sheet && sheet->grid) {
+                const auto& g=*sheet->grid;
+                view.plane=axis==1 ? g.y0+.5f*g.range : d.origin[axis]+2*d.pitch()*g.cells;
+            } else if(entries.empty()) view.plane=d.origin[axis];
             else {
                 auto coord=[axis](Key k){return axis==0 ? k.x : axis==1 ? k.y : k.z;};
                 auto bounds=std::minmax_element(entries.begin(),entries.end(),

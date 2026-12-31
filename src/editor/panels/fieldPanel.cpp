@@ -287,6 +287,9 @@ void FieldPanel::syncSelection(EditorScene& scene,ViewportPanel& viewport) {
         if(owner.paint.target!=id || targetLayer!=choice.layer || targetChannel!=channel || activating) {
             if(owner.paint.target!=id && !(tool==PaintTool::Terrain && targetLayer && id))
                 volumePaint=false;
+            if(tool==PaintTool::Terrain && targetLayer && id && !activating &&
+               targetChannel<brush.value.size() && channel<brush.value.size())
+                brush.value[channel]=brush.value[targetChannel];
             owner.paint.target=id;
             if(targetLayer!=choice.layer || activating) inspectMask=false;
             targetLayer=choice.layer;
@@ -500,6 +503,8 @@ void FieldPanel::brushControls(const Desc& d,const EditorCamera& camera) {
         combo("Operation",brush.op,"Replace color\0Erase coverage\0");
     } else if(currentTool==PaintTool::Density) {
         combo("Operation",brush.op,"Paint / Replace\0Erase vegetation\0Add\0Subtract\0Smooth\0Fill\0");
+    } else if(currentTool==PaintTool::Terrain && surfaceLayer(targetLayer,isolith::materials::current())) {
+        combo("Operation",brush.op,"Paint / Replace\0Erase coating\0Add\0Subtract\0Smooth\0Fill\0");
     } else combo("Operation",brush.op,"Paint / Replace\0Erase to default\0Add\0Subtract\0Smooth\0Fill\0");
     ImGui::DragFloat("Radius",&brush.radius,.05f*d.pitch(),d.pitch(),24*d.pitch(),"%.3f m",clampInput);
     ImGui::SliderFloat("Strength",&brush.strength,0,1,"%.2f",clampInput);
@@ -860,8 +865,19 @@ void FieldPanel::gestures(EditorScene& scene,EditorCamera& camera,ViewportPanel&
         std::vector<DensityTarget> targets;
         // Surface channels are independent coverages. Never redistribute
         // them as geological weights, including when the same field is shared.
-        captured.directMask=currentTool==PaintTool::Mask || (currentTool==PaintTool::Terrain &&
-            surfaceLayer(targetLayer,isolith::materials::current()));
+        captured.directMask=currentTool==PaintTool::Mask;
+        if(currentTool==PaintTool::Terrain) {
+            const auto& stack=isolith::materials::current();
+            const auto* row=paintLayer(currentTool,viewport.workspace.selection,stack);
+            if(!row || row->id!=targetLayer || row->field!=d.id || row->channel!=targetChannel ||
+               !editablePaintLayer(currentTool,*row,library(),stack)) { owner.finish(); return; }
+            if(surfaceLayer(row->id,stack)) {
+                // Paint in coverage space, including inverted assignments.
+                // Raw mask editing continues to erase to the field default.
+                captured.directMask=true;
+                captured.density=row->invert ? DensityMask::Inverted : DensityMask::Direct;
+            }
+        }
         if(currentTool==PaintTool::Density) {
             const auto* row=paintLayer(currentTool,viewport.workspace.selection,isolith::materials::current());
             if(!row || row->field!=d.id) { owner.finish(); return; }

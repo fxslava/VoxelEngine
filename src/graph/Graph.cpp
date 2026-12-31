@@ -350,3 +350,367 @@ Registry discover(const std::vector<Path>& roots) {
     for (const auto& item : registry.sources) reflect(registry, item.first, item.second, duplicates);
     return registry;
 }
+
+namespace {
+
+using Pin = std::pair<string, string>; // persistent node and port identifiers
+
+const Port& findPort(const std::vector<Port>& ports, const string& id, const string& node) {
+    for (const auto& p : ports) if (p.id == id) return p;
+    throw std::runtime_error("Unknown port " + node + "." + id);
+}
+
+string location(const Node& node, const Definition& def) {
+    return "Node " + node.id + " (" + def.function + ", " + def.file.generic_string() + ":" +
+           std::to_string(def.line) + ")";
+}
+
+// One call per live node before common subexpression elimination. All input
+// links have already been resolved to a particular producer output and type.
+struct Call {
+    const Node* node;
+    const Definition* definition;
+    std::vector<const Edge*> arguments;
+};
+
+struct Topology {
+    std::map<string, const Node*> nodes;
+    std::map<Pin, const Edge*> wires;
+
+    explicit Topology(const Graph& graph) {
+        check(!graph.id.empty(), "Empty graph id");
+        for (const auto& n : graph.nodes) {
+            check(!n.id.empty() && !n.type.empty(), "Missing node identity");
+            check(nodes.emplace(n.id, &n).second, "Duplicate node " + n.id);
+        }
+        for (const auto& e : graph.edges) {
+            const auto endpoints = e.from + "." + e.output + " -> " + e.to + "." + e.input;
+            check(nodes.count(e.from) && nodes.count(e.to) && !e.output.empty() && !e.input.empty(),
+                  "Missing connection endpoint " + endpoints);
+            check(wires.emplace(Pin{e.to, e.input}, &e).second, "Multiple drivers for " + endpoints);
+        }
+    }
+
+    std::vector<Call> link(const Graph& graph, const Registry& registry, const Domain& domain) const {
+        check(nodes.count(graph.root) != 0, "Missing graph root " + graph.root);
+        const auto definition = [&](const string& id) -> const Definition& {
+            const auto& n = *nodes.at(id);
+            const auto found = registry.nodes.find(n.type);
+            check(found != registry.nodes.end(), "Node " + id + ": unknown type " + n.type +
+                  (registry.diagnostics.empty() ? "" : "\n" + registry.diagnostics));
+            const auto& def = found->second;
+            check(def.domain.empty() || def.domain == "*" || def.domain == domain.name,
+                  location(n, def) + " requires domain " + def.domain + " instead of " + domain.name);
+            return def;
+        };
+
+        const auto& root = findPort(definition(graph.root).outputs, graph.output, graph.root);
+        check(root.type == domain.resultType, "Node " + graph.root + "." + root.id + " returns " +
+              root.type + ", expected " + domain.resultType);
+
+        // Dependency-first traversal in declared argument order. The explicit
+        // stack also handles very long chains in serialized project files.
+        std::vector<std::pair<string, bool>> stack{{graph.root, false}};
+        std::set<string> pending, done;
+        std::vector<Call> calls;
+        while (!stack.empty()) {
+            auto [id, exiting] = stack.back();
+            stack.pop_back();
+            if (done.count(id)) continue;
+            const Node& n = *nodes.at(id);
+            const auto& def = definition(id);
+            if (!exiting) {
+                check(pending.insert(id).second, location(n, def) + ": connection cycle");
+                for (auto it = wires.lower_bound({id, ""}); it != wires.end() && it->first.first == id; ++it)
+                    findPort(def.inputs, it->first.second, id);
+                stack.emplace_back(id, true);
+                for (auto it = def.inputs.rbegin(); it != def.inputs.rend(); ++it) {
+                    auto edge = wires.find({id, it->id});
+                    if (edge != wires.end()) stack.emplace_back(edge->second->from, false);
+                }
+                continue;
+            }
+            Call call{&n, &def, {}};
+            for (const auto& p : def.inputs) {
+                auto edge = wires.find({id, p.id});
+                const Edge* wire = edge == wires.end() ? nullptr : edge->second;
+                if (wire) {
+                    const auto& port = findPort(definition(wire->from).outputs, wire->output, wire->from);
+                    check(!p.isStatic, location(n, def) + ": static input " + p.id + " cannot be connected");
+                    check(port.type == p.type, location(n, def) + ": incompatible connection " +
+                          wire->from + "." + wire->output + " (" + port.type + ") -> " +
+                          id + "." + p.id + " (" + p.type + ")");
+                }
+                call.arguments.push_back(wire);
+            }
+            pending.erase(id);
+            done.insert(id);
+            calls.push_back(std::move(call));
+        }
+        return calls;
+    }
+};
+
+// Library files are immutable snapshots. A declaration and its HLSL body
+// cannot come from different revisions, even during a concurrent save.
+struct Library {
+    const Registry& registry;
+    Product& product;
+    std::set<Path> active, emitted;
+    std::map<string, const Definition*> symbols;
+
+    string label(const Path& file) const {
+        for (size_t i = 0; i < registry.roots.size(); ++i) {
+            auto relative = file.lexically_relative(registry.roots[i]);
+            if (!relative.empty() && *relative.begin() != "..")
+                return "library" + std::to_string(i) + "/" + relative.generic_string();
+        }
+        return file.generic_string();
+    }
+
+    Path resolve(const Path& file, const string& name) const {
+        auto path = (file.parent_path() / name).lexically_normal();
+        if (registry.sources.count(path)) return path;
+        for (const auto& root : registry.roots) {
+            path = (root / name).lexically_normal();
+            if (registry.sources.count(path)) return path;
+        }
+        throw std::runtime_error("Missing library include " + name + " in " + file.generic_string());
+    }
+
+    void include(const Path& file) {
+        if (emitted.count(file)) return;
+        check(active.insert(file).second, "Circular library include in " + file.generic_string());
+        check(active.size() <= 128, "Too many nested library includes at " + file.generic_string());
+        product.dependencies.push_back(file);
+        const auto& source = registry.sources.at(file);
+        std::map<size_t, View> ignored;
+        const auto code = scan(source, ignored);
+        auto lineDirective = [&](size_t line) {
+            product.source += "\n#line " + std::to_string(line) + " \"" + label(file) + "\"\n";
+        };
+        lineDirective(1);
+        size_t start = 0;
+        eachLine(code, [&](size_t line, size_t pos, View text) {
+            if (!take(text, '#') || text.substr(0, 7) != "include") return;
+            text = trim(text.substr(7));
+            check(!text.empty() && text.front() == '"', "Expected quoted #include in " + label(file));
+            const auto name = token(text);
+            check(text.empty(), "Unexpected #include suffix in " + label(file));
+            product.source.append(source, start, pos - start);
+            include(resolve(file, name));
+            lineDirective(line + 1);
+            const auto newline = source.find('\n', pos);
+            start = newline == string::npos ? source.size() : newline + 1;
+        });
+        product.source.append(source, start);
+        product.source += "\n";
+        active.erase(file);
+        emitted.insert(file);
+    }
+
+    void require(const Definition& def) {
+        string signature = def.function;
+        for (const auto& arg : def.arguments)
+            signature += ":" + (arg.first ? def.outputs : def.inputs)[arg.second].type;
+        const auto insertion = symbols.emplace(signature, &def);
+        const auto& prior = *insertion.first->second;
+        check(prior.id == def.id, "HLSL symbol collision " + signature + " with " +
+              prior.id + " in " + prior.file.generic_string());
+        include(def.file);
+    }
+};
+
+string literal(const string& type, Value value) {
+    string result = type + "(";
+    for (unsigned i = 0; i < components(type); ++i) {
+        if (i) result += ",";
+        char buffer[64];
+        const auto end = std::to_chars(buffer, buffer + sizeof(buffer), value[i]);
+        check(end.ec == std::errc{}, "Cannot encode static value");
+        result.append(buffer, end.ptr);
+    }
+    return result + ")";
+}
+
+using Expressions = std::map<Pin, string>;
+
+string bind(const Domain& domain, Product& product, const Node& node, const Port& p) {
+    if (!p.semantic.empty()) {
+        const auto context = domain.semantics.find(p.semantic);
+        check(context != domain.semantics.end(), "Unknown semantic " + p.semantic + " for " + p.id);
+        return context->second;
+    }
+    Slot slot{node.id, p.id, p.type, p.value, p.texture};
+    if (p.type == "Texture2D") {
+        slot.texture = get(node.textures, p.id, p.texture);
+        check(!slot.texture.empty(), "Missing Texture2D resource for " + p.id);
+    } else if (p.type != "SamplerState") {
+        check(components(p.type) > 0, "Input " + p.id + " (" + p.type + ") needs a connection");
+        auto overrideValue = node.values.find(p.id);
+        if (overrideValue != node.values.end()) slot.value = overrideValue->second;
+        for (float v : slot.value) check(std::isfinite(v), "Non-finite input " + p.id);
+        if (p.isStatic) return literal(p.type, slot.value);
+    }
+    check(bool(domain.binding), "Domain does not provide a binding adapter for " + p.id);
+    string expression = domain.binding(slot, product.slots.size());
+    check(!expression.empty(), "Unsupported binding " + p.type + " for " + p.id);
+    product.slots.push_back(std::move(slot));
+    return expression;
+}
+
+string diagnosticName(string id) {
+    for (char& c : id) if (!word(c) && c != '-' && c != '.') c = '_';
+    return id;
+}
+
+} // namespace
+
+Product generate(const Graph& graph, const Registry& registry, const Domain& domain) {
+    const auto calls = Topology(graph).link(graph, registry, domain);
+    Product product;
+    Library library{registry, product, {}, {}, {}};
+    Expressions values;
+    std::map<std::vector<string>, std::vector<string>> common;
+    string body;
+    for (const auto& call : calls) {
+        const auto& def = *call.definition;
+        const auto& node = *call.node;
+        try {
+            library.require(def);
+            std::vector<string> key{def.id};
+            for (size_t i = 0; i < def.inputs.size(); ++i) {
+                const auto* e = call.arguments[i];
+                key.push_back(e ? values.at({e->from, e->output}) :
+                              bind(domain, product, node, def.inputs[i]));
+            }
+
+            // Only identical typed calls share storage. Independently editable
+            // runtime slots remain distinct even when their values coincide.
+            const auto insertion = common.try_emplace(key);
+            auto& outputs = insertion.first->second;
+            if (insertion.second) {
+                body += "\n#line 1 \"node/" + diagnosticName(node.id) + "/" + def.function + "\"\n";
+                for (size_t i = 0; i < def.outputs.size(); ++i) {
+                    outputs.push_back("sg_value_" + std::to_string(common.size()) + "_" + std::to_string(i));
+                    body += "    " + def.outputs[i].type + " " + outputs.back() + ";\n";
+                }
+                body += "    ";
+                if (def.hasReturn) body += outputs.front() + " = ";
+                body += def.function + "(";
+                bool comma = false;
+                for (const auto& arg : def.arguments) {
+                    if (comma) body += ", ";
+                    body += arg.first ? outputs[arg.second] : key[arg.second + 1];
+                    comma = true;
+                }
+                body += ");\n";
+            }
+            for (size_t i = 0; i < outputs.size(); ++i)
+                values[{node.id, def.outputs[i].id}] = outputs[i];
+        } catch (const std::exception& error) {
+            throw std::runtime_error(location(node, def) + ": " + error.what());
+        }
+    }
+
+    product.source += "\n#line 1 \"graph/evaluate\"\n" + domain.signature + " {\n" + body +
+                      "    return " + values.at({graph.root, graph.output}) + ";\n}\n" +
+                      "#line 1 \"graph/adapter\"\n";
+    return product;
+}
+
+
+namespace {
+Value decodeValue(const Json& data) {
+    Value result{};
+    if (data.is_array()) {
+        check(!data.empty() && data.size() <= result.size(), "Expected one to four components");
+        for (size_t i = 0; i < data.size(); ++i) result[i] = data.at(i).get<float>();
+    } else if (data.is_boolean()) {
+        result[0] = data.get<bool>() ? 1.f : 0.f;
+    } else {
+        result[0] = data.get<float>();
+    }
+    for (float v : result) check(std::isfinite(v), "Non-finite node value");
+    return result;
+}
+
+Json encode(const Graph& graph) {
+    const Topology validated(graph);
+    Json nodes = Json::array(), edges = Json::array();
+    for (const auto& n : graph.nodes) {
+        for (const auto& item : n.values)
+            for (float value : item.second)
+                check(std::isfinite(value), "Non-finite node value " + n.id);
+        check(std::isfinite(n.x) && std::isfinite(n.y), "Non-finite node position " + n.id);
+        nodes.push_back({{"id", n.id}, {"type", n.type}, {"x", n.x}, {"y", n.y},
+                         {"values", n.values}, {"textures", n.textures}});
+    }
+    for (const auto& e : graph.edges) {
+        edges.push_back({{"from", e.from}, {"output", e.output}, {"to", e.to}, {"input", e.input}});
+    }
+    return {{"version", 1}, {"id", graph.id}, {"root", graph.root}, {"output", graph.output},
+            {"nodes", std::move(nodes)}, {"edges", std::move(edges)}};
+}
+} // namespace
+
+Graph load(const Path& path) {
+    try {
+        const auto json = Json::parse(readSource(path));
+        // Prototype v0 assets encode implicit return ports and 'connections'.
+        // Migrate in memory so read-only shared assets are never rewritten.
+        const auto version = json.value("version", 0);
+        check(version == 0 || version == 1, "Unsupported graph version");
+        Graph graph;
+        graph.id = json.at("id").get<string>();
+        graph.root = json.at("root").get<string>();
+        graph.output = json.value("output", "result");
+        check(json.at("nodes").is_array(), "Expected nodes array");
+        for (const auto& object : json.at("nodes")) {
+            auto& node = graph.nodes.emplace_back();
+            node.id = object.at("id").get<string>();
+            node.type = object.at("type").get<string>();
+            node.x = object.value("x", 0.f);
+            node.y = object.value("y", 0.f);
+            check(std::isfinite(node.x) && std::isfinite(node.y), "Non-finite node position");
+            if (object.contains("values")) {
+                const auto& values = object.at("values");
+                check(values.is_object(), "Expected values object");
+                for (auto it = values.begin(); it != values.end(); ++it)
+                    node.values[it.key()] = decodeValue(it.value());
+            }
+            if (object.contains("textures")) object.at("textures").get_to(node.textures);
+        }
+        const char* key = version == 0 && json.contains("connections") ? "connections" : "edges";
+        if (json.contains(key)) {
+            check(json.at(key).is_array(), "Expected edges array");
+            for (const auto& object : json.at(key)) {
+                graph.edges.push_back({object.at("from").get<string>(), object.value("output", "result"),
+                                       object.at("to").get<string>(), object.at("input").get<string>()});
+            }
+        }
+        const Topology validated(graph);
+        return graph;
+    } catch (const std::exception& error) {
+        throw std::runtime_error(path.generic_string() + ": " + error.what());
+    }
+}
+
+void save(const Graph& graph, const Path& path) {
+    const auto data = encode(graph).dump(2);
+    auto temporary = path;
+    temporary += ".saving";
+    try {
+        std::ofstream out(temporary, std::ios::binary);
+        out.exceptions(std::ios::badbit | std::ios::failbit);
+        out << data << '\n';
+        out.close();
+        fs::rename(temporary, path);
+    } catch (...) {
+        std::error_code ignored;
+        fs::remove(temporary, ignored);
+        throw;
+    }
+}
+
+} // namespace sg

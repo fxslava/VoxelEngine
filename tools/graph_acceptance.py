@@ -53,6 +53,7 @@ class Driver:
         self.result = dict(run=self.run_id, passed=False, graph=self.graph,
                            node=str(self.asset), frames={}, requests=0)
         self.start = time.monotonic()
+        self.previous_tag_time = 0
         self.log_path = self.evidence / "requests.jsonl"
 
     def log(self, **event):
@@ -100,10 +101,17 @@ class Driver:
         text_path = self.root / "graph-preview.txt"
         rgba_path = self.root / "graph-preview.rgba"
         try:
+            tag_stamp = text_path.stat().st_mtime_ns
+            if tag_stamp <= self.previous_tag_time:
+                return None
             before = text_path.read_text(encoding="utf-8").strip()
             pixels = rgba_path.read_bytes()
             after = text_path.read_text(encoding="utf-8").strip()
-            if before == after and len(pixels) == RGBA_SIZE and before.startswith("ready "):
+            # The captured status ends in geometry and channel. A shader key
+            # alone cannot distinguish an old sphere frame from plane albedo.
+            if (before == after and text_path.stat().st_mtime_ns == tag_stamp and
+                    len(pixels) == RGBA_SIZE and before.startswith("ready ") and
+                    before.split()[-2:] == ["0", "1"]):
                 return describe(before), pixels
         except (OSError, ValueError, RuntimeError):
             pass
@@ -176,6 +184,9 @@ float Probe{self.run_id}(float factor)
         check(not state["dirty"], "Refusing to replace an existing draft")
         check(self.type not in state["registry"] and not self.asset.exists(), "Probe already exists")
         check(not (self.root / self.graph).exists(), "Test asset already exists")
+        tag = self.root / "graph-preview.txt"
+        if tag.exists():
+            self.previous_tag_time = tag.stat().st_mtime_ns
         self.command("view", geometry=0, channel=1)
         baseline = self.frame("baseline")
 
@@ -188,7 +199,9 @@ float Probe{self.run_id}(float factor)
         check(definition["name"] == self.name and definition["inputs"] == {"factor": "float"} and
               definition["outputs"] == {"result": "float"} and definition["defaults"]["factor"][0] == .25,
               "Reflected metadata or ports differ from the HLSL declaration")
-        check(describe(state["status"])[0] == baseline["key"], "Unused file changed the active shader")
+        check(not state["pending"] and not state["error"] and
+              describe(state["status"]) == (baseline["key"], baseline["rev"]),
+              "Unused file changed the active shader")
         self.command("add", type=self.type, id=self.node, x=720, y=1930)
         wire = {"from": self.node, "to": "out", "output": "result", "input": "gain"}
         connected = self.command("connect", **wire)
@@ -230,6 +243,8 @@ float Probe{self.run_id}(float factor)
         self.frame("fixed", after="parameter", changed_key=True, direction=-1)
         check(digest(exe.read_bytes()) == before, "Editor executable changed during qualification")
         check(digest(graph_file.read_bytes()) == self.result["saved_sha256"], "Draft edits mutated disk")
+        self.result["view"] = dict(geometry="plane", channel="albedo", width=384, height=384,
+                                   format="RGBA8_UNORM")
         self.result["passed"] = True
 
     def run(self):

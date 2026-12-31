@@ -243,3 +243,12 @@ target_link_libraries(isolith_graph PRIVATE nlohmann_json::nlohmann_json)
 add_executable(GraphTests tests/graphTests.cpp)
 target_link_libraries(GraphTests PRIVATE isolith_graph nlohmann_json::nlohmann_json)
 add_test(NAME GraphTests COMMAND GraphTests)
+target_compile_definitions(EditorDx12 PRIVATE ISOLITH_GRAPH_RUNTIME)
+target_sources(EditorDx12 PRIVATE src/graph/Images.cpp src/editor/graphPanel.cpp)
+target_link_libraries(EditorDx12 PRIVATE isolith_graph)
+target_sources(EditorDx12 PRIVATE src/graph/Instances.cpp src/graph/Runtime.cpp src/graph/Dxc.cpp)
+add_custom_target(deploy_graph
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/src/graph/nodes" "${_editor_dir}/shaders/nodes"
+    COMMAND ${CMAKE_COMMAND} -DROOT=${_editor_dir} -DSOURCE=${CMAKE_SOURCE_DIR}/src/graph/examples -P "${CMAKE_SOURCE_DIR}/cmake/SeedGraph.cmake"
+    VERBATIM)
+add_dependencies(EditorDx12 deploy_graph)

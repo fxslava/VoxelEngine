@@ -1,4 +1,4 @@
-#include "core/fields.h"
+﻿#include "core/fields.h"
 #include "core/geologyFields.h"
 #include "scene/maskBinding.h"
 #include "core/assetInput.h"
@@ -1167,6 +1167,7 @@ namespace editor {
                 if(demo && std::string(demo)=="1" && result.snapshot=="fdcac5c0c5b5e6dd" &&
                    fs::path(result.path).stem()=="Mountain" && reader && *reader && stack.surfaces.empty()) {
                     if(isolith::materials::seedMountainSurface(stack,fields,**reader)) {
+                        if(const char* graph=std::getenv("ISOLITH_COATING_GRAPH")) stack.surfaceGraph=graph;
                         markDirty();
                         LOG_INFO("[Surface] Mountain fixture has {} editable surface masks",stack.surfaces.size());
                     } else LOG_WARN("[Surface] Mountain coating could not be initialized");

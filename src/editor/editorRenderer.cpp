@@ -1,9 +1,12 @@
-#include "core/vgTrace.h"
+﻿#include "core/vgTrace.h"
 #include "compute/svo/wave41Trace.h"
 #include "editor/editorRenderer.h"
 #include "editor/input/sectionReplay.h"
 #ifdef VOXEL_DX12_ONLY
 #include "editor/materialPreviewPass.h"
+#ifdef ISOLITH_GRAPH_RUNTIME
+#include "graph/Render.h"
+#endif
 #endif
 #include "editor/input/cinematicPresets.h"
 #include "editor/input/shortcutReplay.h"
@@ -446,6 +449,9 @@ namespace editor {
         recorded.graphics = true;
         rhi::gpuResource* sunDepth=nullptr;
         gpuProfiler.beginFrame(core::Profiler::get().currentFrame(), nativeList);
+#ifdef ISOLITH_GRAPH_RUNTIME
+        sg::render(device,pipelineManager,dynamicBuffers,frameList,frameIndex);
+#endif
 
         {
             PROFILE_CPU_LANE(core::ProfileLane::Render, "Thumbnails");
@@ -645,6 +651,9 @@ namespace editor {
         thumbnails.destroy();
 #ifdef VOXEL_DX12_ONLY
         previewPass.destroy();
+#ifdef ISOLITH_GRAPH_RUNTIME
+        sg::shutdown();
+#endif
 #endif
 
         assets.destroy();

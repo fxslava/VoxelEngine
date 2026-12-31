@@ -26,7 +26,7 @@ Select a field and open **Details → Hybrid storage** to compare frozen XZ tile
 
 | Purpose | Assignment and brush |
 | --- | --- |
-| Surface coating | In Terrain Layers select a Surface Material, choose the field under **Mask** and choose its channel. Use **Paint mask**. Keep **GBA stores normal** off for ordinary scalar or multichannel fields. |
+| Surface coating | In Terrain Layers select a Surface Material, choose the field under **Mask** and choose its channel. Use [**Paint layer**](w17-layer-paint.md). Keep **GBA stores normal** off for ordinary scalar or multichannel fields. |
 | Terrain color | Paint a standalone hybrid color field, then choose **Use selected color field** to create a color layer. |
 | Vegetation density | On a distribution row select **Density mask**, choose the channel and use **Paint density**. Erasing with the density tool removes vegetation even for an inverted mask. |
 | Vegetation tint | On a distribution row choose a color field under **Vegetation color** and use **Paint vegetation color**. Alpha controls how strongly the tint affects the roots. |

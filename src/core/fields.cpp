@@ -17,7 +17,8 @@ namespace core::fields {
 namespace {
 namespace fs = std::filesystem;
 constexpr uint32_t maxFields=4096, maxPages=1u<<20, maxRam=1u<<17;
-constexpr uint32_t noSlot=UINT32_MAX;
+constexpr uint32_t noSlot=UINT32_MAX, maxHeightTiles=1u<<16;
+int floorDiv(int n,int size) { return n>=0 ? n/size : -1-((-1-n)/size); }
 constexpr float farLimit=std::numeric_limits<float>::max();
 constexpr Point farLo{-farLimit,-farLimit,-farLimit}, farHi{farLimit,farLimit,farLimit};
 static_assert(sizeof(float)==4 && std::numeric_limits<float>::is_iec559);
@@ -118,6 +119,86 @@ struct Backing {
     }
 };
 
+} // namespace
+
+Value HeightField::cell(const Desc& d,int x,int y,int z) const {
+    Value out=d.fallback;
+    const auto tile=tiles.find({floorDiv(x,16),0,floorDiv(z,16)});
+    if(tile==tiles.end()) return out;
+    const auto& data=tile->second;
+    const unsigned index=(unsigned(x)&15)+16*(unsigned(z)&15);
+    const float height=data.heights[index];
+    const unsigned count=channels(d.role);
+    if(height==HeightTile::hole || data.values.size()!=count*256 || !(feather>0) || d.lod>16)
+        return out;
+    const double delta=(double(d.origin[1])-height)+(double(y)+.5)*d.pitch();
+    const auto weight=float(std::clamp(std::min(delta+below,above-delta)/feather,0.,1.));
+    for(unsigned c=0;c<count;++c) {
+        const float value=data.values[count*index+c]/255.f;
+        out[c]=weight>=1 ? value : out[c]+(value-out[c])*weight;
+    }
+    return out;
+}
+
+namespace {
+// The authored payload is a 2D snapshot. Keep only sorted virtual addresses
+// for the existing residency planner. No implicit brick enters the volume
+// cache, backing file, edit log or archive.
+struct HeightBase {
+    HeightField data;
+    std::vector<Key> pages;
+    uint64_t bytes=0;
+    bool contains(Key key) const { return std::binary_search(pages.begin(),pages.end(),key); }
+};
+
+std::shared_ptr<const HeightBase> makeBase(const Desc& desc,HeightField&& data) {
+    if(data.tiles.empty() || data.tiles.size()>maxHeightTiles ||
+       !std::isfinite(data.below) || !std::isfinite(data.above) || !std::isfinite(data.feather) ||
+       data.below<0 || data.above<0 || !(data.feather>0) || !(data.above>0 || data.below>0))
+        return {};
+    auto result=std::make_shared<HeightBase>();
+    auto& pages=result->pages;
+    const double pitch=desc.pitch();
+    const size_t channelsPerTile=256*channels(desc.role);
+    for(const auto& [k,tile]:data.tiles) {
+        // Validate before scaling tile coordinates or converting world Y to int.
+        if(k.y || k.x < -134217727 || k.x > 134217726 || k.z < -134217727 || k.z > 134217726 ||
+           tile.values.size()!=channelsPerTile) return {};
+        result->bytes+=sizeof(decltype(data.tiles)::value_type)+3*sizeof(void*)+tile.values.capacity();
+        for(int z=0;z<16;z+=4) for(int x=0;x<16;x+=4) {
+            // Union at most sixteen intervals per 4x4 footprint. A cliff with
+            // disjoint supports must not allocate the empty gap in between.
+            std::array<std::pair<int,int>,16> intervals;
+            int count=0;
+            for(int dz=0;dz<4;++dz) for(int dx=0;dx<4;++dx) {
+                const float h=tile.heights[x+dx+16*(z+dz)];
+                if(h==HeightTile::hole) continue;
+                if(!std::isfinite(h)) return {};
+                const double relative=double(h)-desc.origin[1];
+                const double first=std::floor((relative-data.below)/pitch-.5)+1;
+                const double last=std::ceil((relative+data.above)/pitch-.5)-1;
+                if(first < -2147483644. || last > 2147483643.) return {};
+                if(first<=last)
+                    intervals[count++]={floorDiv(int(first),4),floorDiv(int(last),4)};
+            }
+            std::sort(intervals.begin(),intervals.begin()+count);
+            int next=INT32_MIN;
+            for(int i=0;i<count;++i) {
+                const auto [lo,hi]=intervals[i];
+                const int start=std::max(next,lo);
+                if(start>hi) continue;
+                if(size_t(hi-start+1)>maxPages-pages.size()) return {};
+                for(int y=start;y<=hi;++y) pages.push_back({4*k.x+x/4,y,4*k.z+z/4});
+                next=hi+1;
+            }
+        }
+    }
+    std::sort(pages.begin(),pages.end());
+    result->bytes+=sizeof(HeightBase)+pages.capacity()*sizeof(Key);
+    result->data=std::move(data);
+    return result;
+}
+
 struct Cached { Key key; Page data; };
 struct Row {
     uint64_t revision=0;
@@ -130,6 +211,28 @@ struct Field {
     Desc desc;
     uint64_t revision=0,evictions=0;
     std::map<Key,Row> rows;
+    std::shared_ptr<const HeightBase> base;
+    uint64_t baseRevision=0;
+    // Removing a promoted page creates a fresh implicit owner. Other
+    // implicit pages keep their revision, including across file repacks.
+    std::map<Key,uint64_t> restored;
+    size_t overlaps=0;
+    bool implicit(Key key) const { return base && base->contains(key); }
+    uint64_t stamp(Key key) const {
+        const auto it=restored.find(key);
+        return it==restored.end() ? baseRevision : it->second;
+    }
+    void synthesize(Key key,Page& data) const {
+        if(!valid(key) || !implicit(key)) { data.fill(desc.fallback); return; }
+        for(int y=0;y<4;++y) for(int z=0;z<4;++z) for(int x=0;x<4;++x)
+            data[x+4*z+16*y]=base->data.cell(desc,4*key.x+x,4*key.y+y,4*key.z+z);
+    }
+    bool matchesBase(Key key,const Page& data) const {
+        Page original;
+        synthesize(key,original);
+        return original==data;
+    }
+    size_t total() const { return rows.size()+(base ? base->pages.size() : 0)-overlaps; }
     Backing file;
     std::list<Cached> cache;
 
@@ -148,7 +251,7 @@ struct Field {
     }
     bool read(Key key,Page& page) {
         const auto it=rows.find(key);
-        if(it==rows.end()) { page.fill(desc.fallback); return true; }
+        if(it==rows.end()) { synthesize(key,page); return true; }
         auto& row=it->second;
         if(row.slot==noSlot) { page.fill(row.value); return true; }
         if(row.cached) {
@@ -164,14 +267,16 @@ struct Field {
         Stats result;
         result.revision=revision;
         result.evictions=evictions;
-        result.pages=uint32_t(rows.size());
-        result.constants=result.pages-(file.slots-uint32_t(file.free.size()));
+        result.pages=uint32_t(total());
+        result.constants=uint32_t(rows.size())-(file.slots-uint32_t(file.free.size()));
         result.diskBytes=uint64_t(file.slots)*sizeof(Page);
         // Logical bytes including metadata and list links. Excludes allocator
         // headers, C stream buffering and transient transaction scratch.
         result.ramBytes=sizeof(*this)+desc.name.capacity()+desc.description.capacity()+
             rows.size()*(sizeof(decltype(rows)::value_type)+3*sizeof(void*))+
             cache.size()*(sizeof(Cached)+2*sizeof(void*))+file.free.capacity()*sizeof(uint32_t);
+        if(base) result.ramBytes+=base->bytes+
+            restored.size()*(sizeof(decltype(restored)::value_type)+3*sizeof(void*));
         return result;
     }
 };
@@ -194,19 +299,36 @@ std::unique_ptr<Field> copyField(const Field& source,const Desc& target,uint64_t
     auto out=std::make_unique<Field>();
     out->desc=target;
     out->revision=rev;
-    if(target.id==source.desc.id) out->evictions=source.evictions+source.cache.size();
+    out->base=source.base;
+    out->baseRevision=rev;
+    if(target.id==source.desc.id) {
+        out->evictions=source.evictions+source.cache.size();
+        if(target.fallback==source.desc.fallback) {
+            out->baseRevision=source.baseRevision;
+            out->restored=source.restored;
+        }
+    }
     for(const auto& [key,old]:source.rows) {
         if(edits.count(key)) continue;
-        if(old.slot==noSlot && old.value==target.fallback) continue;
+        const bool implicit=out->implicit(key);
+        if(!implicit && old.slot==noSlot && old.value==target.fallback) continue;
+        Page page;
+        if(old.slot!=noSlot && !source.file.read(old.slot,page)) return {};
+        if(implicit && target.fallback!=source.desc.fallback) {
+            if(old.slot==noSlot) page.fill(old.value);
+            if(out->matchesBase(key,page)) continue;
+        }
+        out->overlaps+=implicit;
         auto& row=out->rows[key];
         row.revision=target.id==source.desc.id ? old.revision : rev;
         row.value=old.value;
-        if(old.slot!=noSlot) {
-            Page page;
-            if(!source.file.read(old.slot,page) || !out->file.write(page,row.slot)) return {};
-        }
+        if(old.slot!=noSlot && !out->file.write(page,row.slot)) return {};
     }
     for(const auto& [key,page]:edits) {
+        if(out->implicit(key)) {
+            if(page) { ++out->overlaps; out->restored.erase(key); }
+            else if(source.rows.count(key)) out->restored[key]=rev;
+        }
         if(!page) continue;
         auto& row=out->rows[key];
         row.revision=rev;
@@ -272,7 +394,22 @@ Stats Library::stats(Id id) const {
     const auto field=impl->find(id);
     return field ? field->stats() : Stats{};
 }
-std::vector<Entry> Library::directory(Id id) const {
+std::shared_ptr<const HeightField> Library::heightfield(Id id) const {
+    std::lock_guard lock(impl->guard);
+    const auto f=impl->find(id);
+    if(!f || !f->base) return {};
+    return std::shared_ptr<const HeightField>(f->base,&f->base->data);
+}
+Storage Library::storage(Id id,Key key) const {
+    std::lock_guard lock(impl->guard);
+    const auto f=impl->find(id);
+    if(!f) return Storage::Empty;
+    const auto it=f->rows.find(key);
+    if(it!=f->rows.end())
+        return it->second.slot==noSlot ? Storage::Constant : Storage::SparseVolume3D;
+    return f->implicit(key) ? Storage::Heightfield2D : Storage::Empty;
+}
+std::vector<Entry> Library::overrides(Id id) const {
     std::lock_guard lock(impl->guard);
     std::vector<Entry> result;
     if(const auto field=impl->find(id)) {
@@ -281,6 +418,55 @@ std::vector<Entry> Library::directory(Id id) const {
             result.push_back({key,row.revision,row.slot==noSlot,row.value});
     }
     return result;
+}
+std::vector<Entry> Library::directory(Id id) const {
+    std::lock_guard lock(impl->guard);
+    std::vector<Entry> result;
+    const auto f=impl->find(id);
+    if(!f) return result;
+    result.reserve(f->total());
+    auto row=f->rows.begin();
+    auto explicitEntry=[&] {
+        const auto& r=row->second;
+        result.push_back({row->first,r.revision,r.slot==noSlot,r.value});
+        ++row;
+    };
+    if(f->base) for(const Key key:f->base->pages) {
+        while(row!=f->rows.end() && row->first<key) explicitEntry();
+        if(row!=f->rows.end() && row->first==key) explicitEntry();
+        else result.push_back({key,f->stamp(key),false,{}});
+    }
+    while(row!=f->rows.end()) explicitEntry();
+    return result;
+}
+Id Library::createHeightfield(Desc d,HeightField data) {
+    // Index the immutable snapshot before taking the publication lock.
+    const auto reason=validate(d);
+    auto base=reason ? nullptr : makeBase(d,std::move(data));
+    std::lock_guard lock(impl->guard);
+    impl->message.clear();
+    d.id=impl->next;
+    if(!impl->allowNew(d)) return 0;
+    if(!base) {
+        impl->fail("Invalid height tiles, support range or virtual field page count");
+        return 0;
+    }
+    auto f=std::make_unique<Field>();
+    f->desc=d;
+    f->base=std::move(base);
+    f->revision=f->baseRevision=nextRevision();
+    Point lo=farHi,hi=farLo;
+    for(const auto& k:f->base->pages) {
+        const int xyz[]={k.x,k.y,k.z};
+        for(int i=0;i<3;++i) {
+            const float corner=d.origin[i]+4.f*float(xyz[i])*d.pitch();
+            lo[i]=std::min(lo[i],corner-d.pitch());
+            hi[i]=std::max(hi[i],corner+5.f*d.pitch());
+        }
+    }
+    if(!f->base->pages.empty()) impl->record(d,f->revision,lo,hi);
+    impl->fields.emplace(d.id,std::move(f));
+    return impl->next++;
 }
 Id Library::create(Desc d) {
     std::lock_guard lock(impl->guard);
@@ -325,7 +511,7 @@ bool Library::detachEmpty(Id id,EmptyField& token) {
     std::lock_guard lock(impl->guard);
     impl->message.clear();
     auto field=impl->find(id);
-    if(token || !field || field->desc.locked || !field->rows.empty())
+    if(token || !field || field->desc.locked || field->base || !field->rows.empty())
         return impl->fail("Only an empty unlocked field can be detached");
     token.desc=field->desc;
     token.generation=impl->generation;
@@ -360,8 +546,8 @@ bool Library::update(const Desc& d,bool acceptLoss) {
     const bool grid=d.lod!=old.lod || d.origin!=old.origin || d.resolution!=old.resolution;
     if(old.locked && (conversion || grid || d.fallback!=old.fallback || d.filter!=old.filter))
         return impl->fail("Unlock the field before editing");
-    if(grid && !f->rows.empty()) return impl->fail("Changing a populated grid requires resampling");
-    if(conversion && !acceptLoss && !f->rows.empty())
+    if(grid && (f->base || !f->rows.empty())) return impl->fail("Changing a populated grid requires resampling");
+    if(conversion && !acceptLoss && (f->base || !f->rows.empty()))
         return impl->fail("Confirm runtime quantization or compression first");
     if(d.diskPages<f->rows.size()) return impl->fail("Budget below occupied page count");
     auto rev=nextRevision();
@@ -375,7 +561,11 @@ bool Library::update(const Desc& d,bool acceptLoss) {
         f->revision=rev;
         f->trim();
     }
-    if(conversion) for(auto& item:f->rows) item.second.revision=rev;
+    if(conversion) {
+        for(auto& item:f->rows) item.second.revision=rev;
+        f->baseRevision=rev;
+        f->restored.clear();
+    }
     impl->record(d,rev);
     return true;
 }
@@ -391,7 +581,10 @@ bool Library::readRevision(Id id,const Entry& entry,Page& page) const {
     auto field=impl->find(id);
     if(!field) return false;
     auto it=field->rows.find(entry.key);
-    return it!=field->rows.end() && it->second.revision==entry.revision && field->read(entry.key,page);
+    if(it!=field->rows.end()) return it->second.revision==entry.revision && field->read(entry.key,page);
+    if(!field->implicit(entry.key) || field->stamp(entry.key)!=entry.revision) return false;
+    field->synthesize(entry.key,page);
+    return true;
 }
 Value Library::sample(Id id,Point world) const {
     std::lock_guard lock(impl->guard);
@@ -407,7 +600,6 @@ Value Library::sample(Id id,Point world) const {
         base[i]=int(std::floor(u));
         fraction[i]=linear ? u-float(base[i]) : 0;
     }
-    const auto chunk=[](int cell){return cell>=0 ? cell/4 : -1-((-1-cell)/4);};
     Value result{};
     Page page;
     Key previous{};
@@ -419,7 +611,12 @@ Value Library::sample(Id id,Point world) const {
                            (dz ? fraction[2] : 1-fraction[2]);
         if(weight<=0) continue;
         const int x=base[0]+dx,y=base[1]+dy,z=base[2]+dz;
-        const Key key{chunk(x),chunk(y),chunk(z)};
+        const Key key{floorDiv(x,4),floorDiv(y,4),floorDiv(z,4)};
+        if(field->base && !field->rows.count(key)) {
+            const auto value=field->base->data.cell(d,x,y,z);
+            for(int c=0;c<4;++c) result[c]+=value[c]*weight;
+            continue;
+        }
         if(!havePage || !(previous==key)) {
             if(!field->read(key,page)) { impl->fail("Cannot read working page"); return d.fallback; }
             previous=key;
@@ -453,18 +650,24 @@ bool Library::applyBatch(const Batch& batch) {
         const auto budget=f->desc.diskPages;
         if(writes.size()>2ull*budget) return impl->fail("Too many pages in edit");
         auto& edits=plan.edits;
-        size_t occupied=f->rows.size(), mixed=0;
+        size_t occupied=f->rows.size(), mixed=0, total=f->total();
         auto& lo=plan.lo; auto& hi=plan.hi;
         for(const auto& w:writes) {
             if(!valid(w.key) || !std::all_of(w.data.begin(),w.data.end(),[](const Value& v){return valid(v);}))
                 return impl->fail("Invalid field page");
             const bool constant=homogeneous(w.data);
-            const bool erase=constant && w.data.front()==f->desc.fallback;
+            const bool implicit=f->implicit(w.key);
+            const bool erase=implicit ? f->matchesBase(w.key,w.data) :
+                                        constant && w.data.front()==f->desc.fallback;
+            if(!implicit) {
+                total-=f->rows.count(w.key);
+                total+=!erase;
+            }
             if(!edits.emplace(w.key,erase ? nullptr : &w.data).second)
                 return impl->fail("Duplicate page in edit");
             occupied-=f->rows.count(w.key);
             occupied+=!erase;
-            mixed+=!constant;
+            mixed+=!erase && !constant;
             const int xyz[]={w.key.x,w.key.y,w.key.z};
             for(int i=0;i<3;++i) {
                 // Include the complete filter footprint on both sides of the page.
@@ -473,6 +676,7 @@ bool Library::applyBatch(const Batch& batch) {
                 hi[i]=std::max(hi[i],corner+5.f*f->desc.pitch());
             }
         }
+        if(total>maxPages) return impl->fail("Field exceeds its virtual page limit");
         if(occupied>budget) return impl->fail("Field exceeds its disk page budget");
         const auto rev=plan.revision=nextRevision();
         if(f->file.slots-f->file.free.size()+mixed>budget) {
@@ -510,6 +714,16 @@ bool Library::applyBatch(const Batch& batch) {
             size_t index=0;
             for(const auto& [key,page]:edits) {
                 auto old=f->rows.find(key);
+                if(f->implicit(key)) {
+                    if(old!=f->rows.end()) {
+                        --f->overlaps;
+                        if(!page) f->restored[key]=rev;
+                    }
+                    if(page) {
+                        ++f->overlaps;
+                        f->restored.erase(key);
+                    }
+                }
                 if(old!=f->rows.end()) {
                     auto& row=old->second;
                     if(row.cached) f->cache.erase(row.handle);
@@ -553,6 +767,9 @@ namespace {
 // VVF1, little endian: magic, field count, next ID, ascending field records,
 // then CRC-32 of all preceding bytes. The archive is the authoring source,
 // not an image of a quantized runtime atlas. All counts precede allocation.
+// VVF2 extends each descriptor with an XZ tile count and, when nonzero,
+// below/above/feather and sorted (key, heights[256], UNORM8 channels).
+// Explicit rows follow unchanged. Pure volume documents still write VVF1.
 class Archive {
     std::fstream file;
     bool writing;
@@ -588,9 +805,14 @@ public:
         static_assert(std::is_trivially_copyable_v<T>);
         return bytes(&value,sizeof(value));
     }
-    bool header(uint32_t& count,Id& next) {
-        uint32_t magic=0x31465656;
-        return io(magic) && magic==0x31465656 && io(count) && count<=maxFields && io(next) && next;
+    bool header(uint32_t& count,Id& next,bool& hybrid) {
+        uint32_t magic=hybrid ? 0x32465656 : 0x31465656;
+        if(!io(magic) || (magic!=0x31465656 && magic!=0x32465656)) return false;
+        hybrid=magic==0x32465656;
+        return io(count) && count<=maxFields && io(next) && next;
+    }
+    bool tile(Key& key,HeightTile& tile) {
+        return io(key) && io(tile.heights) && bytes(tile.values.data(),tile.values.size());
     }
     bool descriptor(Desc& d,uint32_t& count) {
         uint32_t flags=uint32_t(d.visible)+2*uint32_t(d.locked)+4*uint32_t(d.srgb);
@@ -614,12 +836,27 @@ public:
 bool writeArchive(const fs::path& path,const Fields& fields,Id next) {
     Archive out(path,true);
     auto count=uint32_t(fields.size());
-    if(!out.header(count,next)) return false;
+    bool hybrid=std::any_of(fields.begin(),fields.end(),[](const auto& f){return bool(f.second->base);});
+    if(!out.header(count,next,hybrid)) return false;
     for(const auto& item:fields) {
         const auto& f=*item.second;
         auto d=f.desc;
         auto pages=uint32_t(f.rows.size());
         if(!out.descriptor(d,pages)) return false;
+        if(hybrid) {
+            auto tiles=f.base ? uint32_t(f.base->data.tiles.size()) : 0u;
+            if(!out.io(tiles)) return false;
+            if(tiles) {
+                const auto& data=f.base->data;
+                auto below=data.below,above=data.above,feather=data.feather;
+                if(!out.io(below) || !out.io(above) || !out.io(feather)) return false;
+                for(const auto& item:data.tiles) {
+                    auto key=item.first;
+                    auto tile=item.second;
+                    if(!out.tile(key,tile)) return false;
+                }
+            }
+        }
         for(const auto& [key,row]:f.rows) {
             auto k=key;
             uint32_t kind=row.slot==noSlot ? 1u : 2u;
@@ -638,26 +875,48 @@ bool writeArchive(const fs::path& path,const Fields& fields,Id next) {
 bool readArchive(const fs::path& path,Fields& fields,Id& next) {
     Archive in(path,false);
     uint32_t count=0;
-    if(!in.header(count,next)) return false;
+    bool hybrid=false;
+    if(!in.header(count,next,hybrid)) return false;
     for(uint32_t field=0;field<count;++field) {
         auto f=std::make_unique<Field>();
         auto& d=f->desc;
         uint32_t pages=0;
         if(!in.descriptor(d,pages) || !d.id || d.id>=next ||
            (!fields.empty() && fields.rbegin()->first>=d.id) || nameTaken(fields,d)) return false;
+        if(hybrid) {
+            uint32_t tiles=0;
+            if(!in.io(tiles) || tiles>maxHeightTiles) return false;
+            if(tiles) {
+                HeightField data;
+                if(!in.io(data.below) || !in.io(data.above) || !in.io(data.feather)) return false;
+                for(uint32_t i=0;i<tiles;++i) {
+                    Key key;
+                    HeightTile tile(channels(d.role));
+                    if(!in.tile(key,tile) || (i && !(data.tiles.rbegin()->first<key))) return false;
+                    data.tiles.emplace_hint(data.tiles.end(),key,std::move(tile));
+                }
+                f->base=makeBase(d,std::move(data));
+                if(!f->base) return false;
+            }
+        }
         for(uint32_t i=0;i<pages;++i) {
             Key k;
             uint32_t kind=0;
             if(!in.io(k) || !valid(k) || (i && !(f->rows.rbegin()->first<k)) || !in.io(kind)) return false;
             auto& row=f->rows[k];
+            const bool implicit=f->implicit(k);
+            f->overlaps+=implicit;
+            if(f->total()>maxPages) return false;
+            Page data;
             if(kind==1) {
-                if(!in.io(row.value) || !valid(row.value) || row.value==d.fallback) return false;
+                if(!in.io(row.value) || !valid(row.value) || (!implicit && row.value==d.fallback)) return false;
+                if(implicit) data.fill(row.value);
             } else if(kind==2) {
-                Page data;
                 if(!in.io(data) || homogeneous(data) ||
                    !std::all_of(data.begin(),data.end(),[](const Value& v){return valid(v);}) ||
                    !f->file.write(data,row.slot)) return false;
             } else return false;
+            if(implicit && f->matchesBase(k,data)) return false;
         }
         if(!f->file.flush()) return false;
         fields.emplace(d.id,std::move(f));
@@ -690,7 +949,7 @@ bool Library::load(const fs::path& path) {
     const auto rev=nextRevision();
     for(auto& item:candidate) {
         auto& f=*item.second;
-        f.revision=rev;
+        f.revision=f.baseRevision=rev;
         for(auto& row:f.rows) row.second.revision=rev;
     }
     impl->generation=rev;

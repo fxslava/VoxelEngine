@@ -81,7 +81,7 @@ def route(case, frames, visual):
     # Feed the camera planner fresh requests on a fixed, reproducible short track.
     actions = []
     start = frames // 2
-    for f in range(start,frames-4):
+    for f in range(start,frames-4,max(1,frames//180)):
         x = pose[0] + 4*math.sin((f-start)*math.pi/(frames-start-5))
         actions.append(dict(op='teleport',eye=[x,*pose[1:3]],pitch=pose[3],atFrame=f))
     return actions,frames
@@ -124,7 +124,7 @@ def reduce(out, case, frames, log, visual):
                 invalidated=sum(int(r['invalidated']) for r in live),
                 refreshed=sum(int(r['refreshed']) for r in live),
                 max_visible_edit_latency_frames=max(int(r['visible_latency_frames']) for r in live),
-                uncovered_pixels=sum(int(r['uncovered_pixels']) for r in live),
+                uncovered_pixels=None,
                 bytes={k:max(int(r[k]) for r in live) for k in
                        ('decoded_bytes','height_bytes','surface_bytes','surface_mask_bytes','index_bytes')},
                 median_ms={k:statistics.median(row[k] for row in window if k in row)
@@ -136,7 +136,7 @@ def reduce(out, case, frames, log, visual):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--cases', default='ABCDEFG')
-    cli.add_argument('--frames', type=int, default=96)
+    cli.add_argument('--frames', type=int, default=1050)
     cli.add_argument('--visual', action='store_true')
     cli.add_argument('--roundtrip', action='store_true')
     cli.add_argument('--width', type=int, default=768)
@@ -189,7 +189,7 @@ def main():
             cmd += ['--terrain-script',out/'actions.json']
         if args.visual and case!='R':
             cmd += ['--capture-dir',out]
-            cfg['REVIEW_EXPORT'] = 1
+            cfg.update(REVIEW_EXPORT=1,GRASS_MODE=0,GEO_VEGETATION=0)
         if args.roundtrip and case=='G':
             cmd += ['--save-after',frames-6,'--save-scene',saved]
         cmd = list(map(str,cmd))

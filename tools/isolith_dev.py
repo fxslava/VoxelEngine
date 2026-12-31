@@ -105,6 +105,11 @@ if not exist private mkdir private
             (runtime/f'{name}{scene}.cmd').write_text(
                 '@echo off\nsetlocal\n'+switches+f'"%~dp0Launch{scene}.cmd" %*\n')
     (runtime/'LaunchBaker.cmd').write_text('@echo off\nsetlocal\nset "ISOLITH_INSPECT_ASSET=dist://FloweringGrass"\ncall "%~dp0LaunchMountain.cmd" %*\n',encoding='ascii')
+    for demo in ("MaterialGraph","HybridMountain","Excavation"):
+        shell = shutil.which("pwsh") or "pwsh"
+        launcher = Path(__file__).resolve().with_name("w17_launch.ps1")
+        (runtime / f"Launch{demo}.cmd").write_text(
+            f'@echo off\n"{shell}" -NoProfile -File "{launcher}" -Demo {demo}\n', encoding="utf8")
     print(len(inputs),'verified inputs',len(set(i['oid'] for i in inputs.values())),'distinct objects',runtime)
 
 

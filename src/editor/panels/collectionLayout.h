@@ -3,6 +3,7 @@
 #include <imgui_internal.h>
 #include <algorithm>
 #include <cstdlib>
+#include <cfloat>
 #include <cstdint>
 #include <fstream>
 
@@ -17,6 +18,22 @@ inline float buttonWidth(const char* label) {
     return ImGui::CalcTextSize(label,nullptr,true).x+2*ImGui::GetStyle().FramePadding.x;
 }
 inline void next(const char* label) { next(buttonWidth(label)); }
+
+// A split is useful only if both panes can keep a few rows in view.
+// Persist the draggable edge through ImGui, constraining it again on resize.
+inline bool canSplit(float rows) {
+    return ImGui::GetContentRegionAvail().y>=rows*ImGui::GetFrameHeightWithSpacing();
+}
+inline bool beginUpper(const char* id,float minimumRows,float lowerRows,float fraction=.55f,
+                       ImGuiWindowFlags flags=0) {
+    const float unit=ImGui::GetFrameHeightWithSpacing();
+    const float low=minimumRows*unit;
+    const float available=ImGui::GetContentRegionAvail().y;
+    const float high=(std::max)(low,available-lowerRows*unit);
+    ImGui::SetNextWindowSizeConstraints({0,low},{FLT_MAX,high});
+    return ImGui::BeginChild(id,{0,std::clamp(fraction*available,low,high)},
+        ImGuiChildFlags_ResizeY|ImGuiChildFlags_Borders,flags);
+}
 
 // The leading toggle is one frame wide. Align the trailing lock across
 // all rows, dropping only its text when the name column becomes narrow.

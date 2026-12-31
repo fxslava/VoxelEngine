@@ -1,3 +1,4 @@
+#include "editor/panels/collectionLayout.h"
 #include "editor/panels/profilerPanel.h"
 
 #include <algorithm>
@@ -124,7 +125,11 @@ namespace editor {
         ImGui::Separator();
         drawFrameStrip();
         ImGui::Separator();
-        drawTimeline();
+        if (m_showSummary && collection::canSplit(8)) {
+            if (collection::beginUpper("Timeline size",3,4,.6f,ImGuiWindowFlags_NoScrollWithMouse))
+                drawTimeline();
+            ImGui::EndChild();
+        } else drawTimeline();
 
         if (m_showSummary) {
             ImGui::Separator();
@@ -313,9 +318,8 @@ namespace editor {
         float laneExtent = 0.0f;
         for (const LaneRow& row : m_laneRows) laneExtent += row.height;
 
-        const float available = ImGui::GetContentRegionAvail().y
-                              - (m_showSummary ? ImGui::GetFrameHeightWithSpacing()*6 : 0.f);
-        const float canvasHeight = std::max(ImGui::GetFrameHeight()*3, std::min(available, laneExtent + kRulerHeight + 8.0f));
+        const float available = m_showSummary ? 0.f : ImGui::GetContentRegionAvail().y;
+        const float canvasHeight = std::max(available, laneExtent + kRulerHeight + ImGui::GetStyle().ItemSpacing.y);
         const float canvasWidth  = std::max(ImGui::GetContentRegionAvail().x, kGutterWidth + 1.0f);
 
         const ImVec2 canvas = ImGui::GetCursorScreenPos();
@@ -534,10 +538,10 @@ namespace editor {
             ? static_cast<int32_t>(m_frame.events[static_cast<size_t>(m_hoveredEvent)].nameId)
             : -1;
 
+        const bool scroll=collection::canSplit(2);
         const ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg
-                                    | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit;
-
-        if (ImGui::BeginTable("##profileBreakdown", 5, flags, ImVec2(0.0f, std::max(ImGui::GetFrameHeight()*2,ImGui::GetContentRegionAvail().y)))) {
+                                    | (scroll?ImGuiTableFlags_ScrollY:0) | ImGuiTableFlags_SizingFixedFit;
+        if (ImGui::BeginTable("##profileBreakdown", 5, flags)) {
             ImGui::TableSetupScrollFreeze(0, 1);
             ImGui::TableSetupColumn("Scope", ImGuiTableColumnFlags_WidthStretch);
             ImGui::TableSetupColumn("Lane");

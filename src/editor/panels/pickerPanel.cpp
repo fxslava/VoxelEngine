@@ -1,3 +1,4 @@
+#include "editor/panels/collectionLayout.h"
 #include "editor/panels/pickerPanel.h"
 
 #include "core/pageIdFeedback.h"
@@ -165,7 +166,10 @@ namespace editor {
         ImGui::SeparatorText("Tiles around the pick (text)");
         ImGui::TextDisabled("'.' = sky, digit = cascade, X = the picked tile");
 
-        if (ImGui::BeginChild("##tileMap", ImVec2(-1.0f, 260.0f),
+        const float height = collection::canSplit(2) ? 0.f :
+            ImGui::GetTextLineHeightWithSpacing()*float(result.tileMap.size())+
+            ImGui::GetStyle().ScrollbarSize+2*ImGui::GetStyle().WindowPadding.y;
+        if (ImGui::BeginChild("##tileMap", ImVec2(0, height),
                               ImGuiChildFlags_Border,
                               ImGuiWindowFlags_HorizontalScrollbar)) {
             for (const std::string& row : result.tileMap) {
@@ -203,10 +207,12 @@ namespace editor {
         const float width  = iso.maxX - iso.minX;
         const float height = iso.maxY - iso.minY;
 
-        const ImVec2 canvasSize(-1.0f, std::min(420.0f, std::max(180.0f, height + 32.0f)));
-
-        if (ImGui::BeginChild("##tileIso", canvasSize, ImGuiChildFlags_Border,
-                              ImGuiWindowFlags_HorizontalScrollbar)) {
+        const float below=showTileMap && !result.tileMap.empty()?8.f:3.f;
+        const float content=height+24.f+2*ImGui::GetStyle().WindowPadding.y+ImGui::GetStyle().ScrollbarSize;
+        const bool visible=collection::canSplit(below+4) ?
+            collection::beginUpper("##tileIso",3,below,.6f,ImGuiWindowFlags_HorizontalScrollbar) :
+            ImGui::BeginChild("##tileIso",{0,content},ImGuiChildFlags_Borders,ImGuiWindowFlags_HorizontalScrollbar);
+        if (visible) {
             const ImVec2 origin = ImGui::GetCursorScreenPos();
             const float  avail  = ImGui::GetContentRegionAvail().x;
 

@@ -1,3 +1,4 @@
+#include "editor/panels/collectionLayout.h"
 #include "editor/vegetationAsset.h"
 #include "editor/fileDialog.h"
 #include "editor/panels/assetBrowser.h"
@@ -435,19 +436,19 @@ void draw(const AssetBrowser& browser) {
     ImGui::TextDisabled("%s",a.uri.c_str());
     if(ImGui::Button("Apply")) { beginBake(true); return; }
     ImGui::SetItemTooltip("Bake changed products and save this distribution asset.");
-    ImGui::SameLine();
+    collection::next("Revert");
     if(ImGui::Button("Revert")) { history(false); return; }
     if(panel.previous) {
-        ImGui::SameLine();
+        collection::next("Undo Apply");
         if(ImGui::Button(panel.redo?"Redo Apply":"Undo Apply")) { history(true); return; }
     }
-    ImGui::SameLine();
+    collection::next("Export...");
     if(ImGui::Button("Export...")) {
         auto path=saveFileDialog(ImGui::GetMainViewport()->PlatformHandleRaw,"Export reusable asset",
             "Distribution Asset\0*.isodist\0","isodist",a.name+".isodist");
         if(!path.empty()) { auto copy=d; updateAtlas(copy); writeAsset(copy,fs::u8path(path)); panel.message="Exported."; }
     }
-    ImGui::SameLine();
+    collection::next("Duplicate");
     if(ImGui::Button("Duplicate")) {
         auto copy=d;
         copy.asset.uri="dist://"+core::uuidToString(core::makeUUID());
@@ -459,12 +460,18 @@ void draw(const AssetBrowser& browser) {
     }
     if(ImGui::BeginTabBar("Distribution tools")) {
         if(ImGui::BeginTabItem("Vista baker")) {
-            try { footprintControls(d); }
+            try {
+                collection::Body region("Vista settings",1);
+                if(region) footprintControls(d);
+            }
             catch(const std::exception& e) { panel.message=e.what(); }
             ImGui::EndTabItem();
         }
         if(ImGui::BeginTabItem("Geometry and billboards")) {
-            try { geometryControls(browser); }
+            try {
+                collection::Body region("Mesh settings",1);
+                if(region) geometryControls(browser);
+            }
             catch(const std::exception& e) { panel.message=e.what(); }
             ImGui::EndTabItem();
         }
@@ -506,11 +513,11 @@ void drawInspector(const AssetBrowser& browser) {
     if(ImGui::Begin("Distribution Asset",&panel.visible)) {
         try {
             if(!panel.visible && panel.cancel) panel.cancel->store(true);
+            if(!panel.message.empty()) ImGui::TextWrapped("%s",panel.message.c_str());
             if(panel.pending.valid()) advanceBake();
             else if(!panel.d.asset.uri.empty()) draw(browser);
         }
         catch(const std::exception& e) {panel.message=e.what();}
-        if(!panel.message.empty()) ImGui::TextWrapped("%s",panel.message.c_str());
     }
     if(!panel.visible && panel.cancel) panel.cancel->store(true);
     ImGui::End();

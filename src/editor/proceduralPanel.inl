@@ -1276,17 +1276,24 @@ void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPane
             ImGui::TextDisabled("%s",dirty?"Draft":"Applied");
             if(!notice.empty()) ImGui::TextWrapped("%s",notice.c_str());
             if(!valid) ImGui::TextWrapped("Give each component a positive occurrence weight.");
+            const bool previewOpen=!standalone && section(0,"Preview") && valid;
+            auto preview=[&] {
+                if(ImGui::SmallButton("Detach preview")) detached=true;
+                const auto& sample=materialPreview::request;
+                const auto camera=sample.camera;
+                const float radius=sample.radius;
+                drawMaterialPreview(selected());
+                if(!(camera==sample.camera) || radius!=sample.radius) ImGui::MarkIniSettingsDirty();
+            };
+            const bool split=previewOpen && collection::canSplit(15);
+            if(split) {
+                if(collection::beginUpper("Preview size",10,4)) preview();
+                ImGui::EndChild();
+            }
             {
                 collection::Body parametersList("Material",draft.stack.assets.size(),collection::key(draft.asset));
                 if(parametersList) {
-                    if(!standalone && section(0,"Preview") && valid) {
-                        if(ImGui::SmallButton("Detach preview")) detached=true;
-                        const auto& sample=materialPreview::request;
-                        const auto camera=sample.camera;
-                        const float radius=sample.radius;
-                        drawMaterialPreview(selected());
-                        if(!(camera==sample.camera) || radius!=sample.radius) ImGui::MarkIniSettingsDirty();
-                    }
+                    if(previewOpen && !split) preview();
                     const char* tabs[]={"Parameters","Palette"};
                     for(int i:{0,2}) {
                         if(i) ImGui::SameLine();

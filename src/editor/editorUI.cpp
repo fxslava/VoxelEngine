@@ -1,4 +1,7 @@
 ﻿#include "editor/editorUI.h"
+#ifdef ISOLITH_GRAPH_RUNTIME
+#include "editor/graphPanel.h"
+#endif
 #include "editor/panels/grassControls.h"
 #include "editor/input/sectionReplay.h"
 #include "editor/terrainPanel.h"
@@ -395,6 +398,10 @@ namespace editor {
         if (showCacheTreemap)     drawCacheTreemapWindow();
         if (showDensityCache)     drawDensityCache();
         if (showMaterials)        drawMaterials();
+#ifdef ISOLITH_GRAPH_RUNTIME
+        sg::drawGraphPanel();
+        if (sg::takeGraphAssetChange()) assetBrowser.rescan();
+#endif
         if (showBitstreamCache)   drawBitstreamCache();
         if (showCameraPanel)      cameraPanel.draw(&showCameraPanel);
         if (showPickerPanel)      pickerPanel.draw(&showPickerPanel, keyboard);
@@ -515,6 +522,10 @@ namespace editor {
             input.canUndo=procedural.canHistory(false);
             input.canRedo=procedural.canHistory(true);
         }
+#endif
+#ifdef ISOLITH_GRAPH_RUNTIME
+        // Local graph history and selection own edit shortcuts while focused.
+        input.captured |= sg::graphPanelFocused();
 #endif
         input.canPlay = !kProceduralEditor;
         input.captured |= viewportPanel.manipulating() || sceneHierarchy.splines.dragging() ||
@@ -806,6 +817,9 @@ namespace editor {
             ImGui::MenuItem("Geometry Cache", nullptr, &showGeometryCache);
             ImGui::MenuItem("Density Cache", nullptr, &showDensityCache);
             ImGui::MenuItem("Virtual Materials", nullptr, &showMaterials);
+#ifdef ISOLITH_GRAPH_RUNTIME
+            if (ImGui::MenuItem("Material Graph")) sg::openGraphPanel();
+#endif
             if (!kProceduralEditor) {
                 ImGui::MenuItem("Picker", nullptr, &showPickerPanel);
                 ImGui::MenuItem("Streaming Metrics", nullptr, &showStreamingMetrics);

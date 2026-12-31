@@ -1,4 +1,7 @@
 #include "editor/panels/assetBrowser.h"
+#ifdef ISOLITH_GRAPH_RUNTIME
+#include "editor/graphPanel.h"
+#endif
 
 #include "assets/assetManager.h"
 #include "assets/materialLibrary.h"
@@ -36,6 +39,10 @@ namespace {
 #ifdef VOXEL_DX12_ONLY
         if (extension == ".isomat") return editor::AssetKind::Geology;
 #endif
+#ifdef ISOLITH_GRAPH_RUNTIME
+        if (extension == ".isograph") return editor::AssetKind::Graph;
+        if (extension == ".isoinstance") return editor::AssetKind::GraphInstance;
+#endif
         if (extension == ".mat")                          return editor::AssetKind::Material;
         if (extension == ".png"  || extension == ".jpg"  ||
             extension == ".jpeg" || extension == ".tga"  ||
@@ -44,8 +51,14 @@ namespace {
         return editor::AssetKind::Other;
     }
 
+    bool graphAsset(editor::AssetKind kind) {
+        return kind == editor::AssetKind::Graph || kind == editor::AssetKind::GraphInstance;
+    }
+
     const char* kindLabel(editor::AssetKind kind) {
         switch (kind) {
+        case editor::AssetKind::Graph: return "GRAPH";
+        case editor::AssetKind::GraphInstance: return "INST";
         case editor::AssetKind::Distribution: return "DIST";
         case editor::AssetKind::Geology:   return "GEO";
         case editor::AssetKind::Technical: return "CSG";
@@ -60,6 +73,8 @@ namespace {
 
     ImU32 kindColor(editor::AssetKind kind) {
         switch (kind) {
+        case editor::AssetKind::Graph: return IM_COL32(27,119,120,255);
+        case editor::AssetKind::GraphInstance: return IM_COL32(72,102,142,255);
         case editor::AssetKind::Distribution: return IM_COL32(45,126,83,255);
         case editor::AssetKind::Geology:   return IM_COL32(122,99,81,255);
         case editor::AssetKind::Technical: return IM_COL32(50,119,124,255);
@@ -253,6 +268,12 @@ namespace editor {
         if (!assets || entry.embedded) return;
 
         switch (entry.kind) {
+        case AssetKind::Graph:
+        case AssetKind::GraphInstance:
+#ifdef ISOLITH_GRAPH_RUNTIME
+            sg::openGraphPanel(entry.relativePath);
+#endif
+            break;
         case AssetKind::Distribution:
 #ifdef VOXEL_DX12_ONLY
             flora::inspect(entry.uri);
@@ -351,7 +372,11 @@ namespace editor {
 
     void AssetBrowser::drawToolbar() {
         static const char* types[] = {"All assets", "Geological materials", "Technical Assets",
-                                      "Meshes", "Materials", "Textures", "Heightmaps", "Distribution Assets"};
+                                      "Meshes", "Materials", "Textures", "Heightmaps", "Distribution Assets"
+#ifdef ISOLITH_GRAPH_RUNTIME
+                                      , "Material graphs", "Material instances"
+#endif
+        };
         ImGui::SetNextItemWidth(168);
         ImGui::Combo("##type",&filter,types,IM_ARRAYSIZE(types));
         ImGui::SameLine();
@@ -364,6 +389,9 @@ namespace editor {
                 "Assets\0*.obj;*.isomesh;"
 #else
                 "Assets\0"
+#endif
+#ifdef ISOLITH_GRAPH_RUNTIME
+                "*.isograph;*.isoinstance;"
 #endif
                 "*.isomat;*.glb;*.gltf;*.mat;*.png;*.jpg;*.jpeg;*.bmp;*.tga;*.r16;*.r32;*.raw\0");
             if (!path.empty()) {
@@ -401,6 +429,9 @@ namespace editor {
             if (ImGui::MenuItem("Distribution Asset from mesh or file...")) flora::open();
             if (ImGui::MenuItem("Geological material")) geologyRequest="new";
 #endif
+#ifdef ISOLITH_GRAPH_RUNTIME
+            if (ImGui::MenuItem("Material graph")) sg::newGraphPanel();
+#endif
             if (ImGui::MenuItem("Surface material")) createMaterial();
             ImGui::EndPopup();
         }
@@ -425,6 +456,8 @@ namespace editor {
             return thumbnails->request(entry.uri, ThumbnailKind::Mesh, mayLoad);
         case AssetKind::Material:
             return thumbnails->request(entry.uri, ThumbnailKind::Material, hovered);
+        case AssetKind::Graph:
+        case AssetKind::GraphInstance:
         case AssetKind::Geology:
         case AssetKind::Distribution:
         case AssetKind::Technical:
@@ -442,6 +475,14 @@ namespace editor {
         const auto c=p(.5f,.44f);
         const float r=size*.26f;
 #ifdef VOXEL_DX12_ONLY
+        if (graphAsset(entry.kind)) {
+            for (float y : { .21f, .55f }) {
+                draw->AddLine(p(.32f,y+.085f),p(.68f,.47f),white,size*.032f);
+                draw->AddRectFilled(p(.12f,y), p(.35f,y+.17f), white, 2.f);
+            }
+            draw->AddRectFilled(p(.62f,.36f), p(.88f,.58f), white, 2.f);
+            return;
+        }
         if(entry.kind==AssetKind::Distribution) {
             draw->AddLine(p(.38f,.76f),p(.62f,.25f),white,size*.04f);
             draw->AddTriangleFilled(p(.47f,.6f),p(.14f,.31f),p(.4f,.35f),white);
@@ -525,18 +566,20 @@ namespace editor {
                 }
             }
 
-            const bool draggable = entry.kind == AssetKind::Distribution || entry.kind == AssetKind::Mesh
+            const bool draggable = graphAsset(entry.kind) || entry.kind == AssetKind::Distribution || entry.kind == AssetKind::Mesh
                                 || entry.kind == AssetKind::Geology
                                 || entry.kind == AssetKind::Technical
                                 || entry.kind == AssetKind::Material
                                 || entry.kind == AssetKind::Texture;
 
             if (draggable && ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
-                ImGui::SetDragDropPayload(entry.kind==AssetKind::Geology ? "ISOLITH_GEO_URI" : kAssetDragDropId,
+                ImGui::SetDragDropPayload(graphAsset(entry.kind) ? "ISOLITH_GRAPH_URI" :
+                                          entry.kind==AssetKind::Geology ? "ISOLITH_GEO_URI" : kAssetDragDropId,
                                           entry.uri.c_str(),
                                           entry.uri.size() + 1);
                 ImGui::Text("%s", entry.displayName.c_str());
-                ImGui::TextDisabled("%s", entry.kind == AssetKind::Geology ? "Drop on an existing terrain layer or its material" :
+                ImGui::TextDisabled("%s", graphAsset(entry.kind) ? "Drop on a surface material layer" :
+                    entry.kind == AssetKind::Geology ? "Drop on an existing terrain layer or its material" :
                     entry.kind == AssetKind::Distribution ? "Drop on a Distribution layer" :
                     entry.kind == AssetKind::Mesh || entry.kind == AssetKind::Technical ?
                     "Drop on the viewport or Placer. Convert static meshes before distribution." : "Drop onto an entity material");
@@ -581,7 +624,8 @@ namespace editor {
                                   IM_COL32(255, 255, 255, 210), kindText);
             }
 
-            const StateBadge badge = entry.embedded || entry.geologyId || entry.kind==AssetKind::Distribution || entry.kind==AssetKind::Technical ?
+            const StateBadge badge = graphAsset(entry.kind) ? StateBadge{"Source asset",{.43f,.82f,.82f,1.f}} :
+                entry.embedded || entry.geologyId || entry.kind==AssetKind::Distribution || entry.kind==AssetKind::Technical ?
                 StateBadge{"Ready",{.42f,.76f,.45f,1.f}} : stateBadge(assets, entry.uri);
             drawList->AddCircleFilled(ImVec2(iconMax.x - 9.0f, iconMin.y + 9.0f), 4.0f,
                                       ImGui::GetColorU32(badge.color));
@@ -611,7 +655,9 @@ namespace editor {
                         mesh.maximum.y-mesh.minimum.y,mesh.maximum.z-mesh.minimum.z);
                 } else ImGui::TextDisabled("%s  |  %s", kindLabel(entry.kind), sizeText);
                 ImGui::TextColored(badge.color, "%s", badge.text);
-                if (entry.kind == AssetKind::Distribution) {
+                if (graphAsset(entry.kind)) {
+                    ImGui::TextDisabled("Double-click to edit, or drag onto a surface material layer.");
+                } else if (entry.kind == AssetKind::Distribution) {
                     ImGui::TextDisabled("Double-click to inspect and bake, or drag onto a Distribution layer.");
                 } else if (entry.kind == AssetKind::Geology) {
                     ImGui::TextDisabled("Double-click to edit, or drag onto a terrain layer.");

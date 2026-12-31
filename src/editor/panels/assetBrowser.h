@@ -21,6 +21,8 @@ namespace editor {
         Texture,
         Heightmap,
         Distribution,
+        Graph,
+        GraphInstance,
         Other
     };
 

@@ -48,7 +48,10 @@ inline bool testing() {
     return enabled;
 }
 inline int replay() {
-    return testing() ? ImGui::GetFrameCount() : 0;
+    if(!testing()) return 0;
+    // Loading draws its own ImGui frames before the first editor render.
+    static const int origin=ImGui::GetFrameCount()-1;
+    return ImGui::GetFrameCount()-origin;
 }
 
 // The body is the last item below fixed controls. In a collapsed dock
@@ -83,7 +86,7 @@ public:
                 trace<<"frame,panel,rows,docked,child,panelWidth,panelHeight,bodyWidth,bodyHeight,contentHeight,scrollY,maxScroll,parentScroll\n";
             const auto* window=ImGui::GetCurrentWindow();
             const auto* parent=child?window->ParentWindow:window;
-            trace<<ImGui::GetFrameCount()<<','<<title<<','<<count<<','<<bool(parent->DockId)<<','<<child
+            trace<<replay()<<','<<title<<','<<count<<','<<bool(parent->DockId)<<','<<child
                  <<','<<parent->Size.x<<','<<parent->Size.y<<','<<window->Size.x<<','<<window->Size.y
                  <<','<<window->ContentSize.y<<','<<window->Scroll.y<<','<<window->ScrollMax.y<<','<<parent->ScrollMax.y<<'\n';
         }

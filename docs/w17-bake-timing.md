@@ -4,7 +4,7 @@
 
 ## Recompute the editor numbers
 
-The [Wave 17 shader workload comparison](w17-integration.md#qualification-on-the-rtx-5070) used P14b on the RTX 5070, preset `integrated`, 960 × 540. The held S10 evidence is `reports/W17-1798723506423930200/A/materials.csv` and `matched.json` at commit `0aabb172a7e8c66f33e307d4833f78852f219317`. Case A has no graph. The earlier [field comparison](w17-integration.md#interpreting-the-field-comparison) labels its original coating **field A**, a different workload.
+The [Wave 17 shader workload comparison](w17-integration.md#qualification-on-the-rtx-5070) used P14b on the RTX 5070, preset `integrated`, 960 × 540. The held S10 evidence is `reports/W17-1798723506423930200/A/materials.csv` and `matched.json` at commit `0aabb172a7e8c66f33e307d4833f78852f219317`. Case A has no graph. The separate [field comparison](w17-integration.md#interpreting-the-field-comparison) labels its original coating **field A**, a different workload.
 
 The [matched-window reducer](../tools/w17_review.py#L11-L47) selects frames 1002–1540 inclusive. Of 539 frames, 269 published pages. The median productive batch held six pages. Their mean batch size was 3,410 / 269 = 12.68 pages. The mean bake interval was 9,095.712 / 269 = 33.81 µs. The following breakdown uses the same trace and sums the GPU intervals before dividing by the number of pages.
 

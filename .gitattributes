@@ -50,3 +50,4 @@ assets/scenes/UndergroundBunker.w6.json filter=lfs diff=lfs merge=lfs -text
 assets/terran/*.jpg filter=lfs diff=lfs merge=lfs -text
 assets/terran/*.obj filter=lfs diff=lfs merge=lfs -text
 assets/terran/inventory.json filter=lfs diff=lfs merge=lfs -text
+assets/materials/tiles/*.jpg filter=lfs diff=lfs merge=lfs -text

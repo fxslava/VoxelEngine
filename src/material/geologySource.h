@@ -151,7 +151,7 @@ public:
         });
         upload|=surface.sync(program,changes,[&](const Point& lo,const Point& hi) {
             invalidateSurface(s,lo,hi);
-        });
+        },s.surfacesOn());
         bool added=false;
         for(auto& event:changes) {
             if(full) break;

@@ -542,6 +542,16 @@ bool TerrainScript::tick(const std::string& path, uint64_t frame, float (&eye)[3
         m.view=std::clamp(action.value("view",m.view),0,36);
         wave6::reviewMaterialLevel=std::clamp(action.value("forceLevel",wave6::reviewMaterialLevel),-1,12);
         m.vistaMode=std::clamp(action.value("vistaMode",m.vistaMode),0,2);
+        auto stage=[&](const char* name,bool& saved,std::optional<bool>& startup) {
+            if(!action.contains(name)) return;
+            const bool value=action.at(name).get<bool>();
+            if(value!=startup.value_or(saved)) ++m.source;
+            startup.reset();
+            saved=value;
+        };
+        stage("surfaceMaterials",m.surfaceMaterials,m.surfaceOverride);
+        stage("geologicalBase",m.geologicalBase,m.baseOverride);
+        m.vegetation=action.value("vegetation",m.vegetation);
         wave6::reviewVegetationView=std::clamp(action.value("coverageProbe",wave6::reviewVegetationView),-1,14);
         m.geoBatch=std::clamp(action.value("batch",m.geoBatch),0,65535);
         m.automaticLod=action.value("automatic",m.automaticLod);

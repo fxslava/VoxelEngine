@@ -150,6 +150,8 @@ inline void load(const std::string& scene, const nlohmann::json& embedded = null
             next.aoStrength=j.value("aoStrength",next.aoStrength);
             next.aoRadius=j.value("aoRadius",next.aoRadius);
             next.aoDirect=j.value("aoDirect",next.aoDirect);
+            next.surfaceMaterials=j.value("surfaceMaterials",true);
+            next.geologicalBase=j.value("geologicalBase",true);
             next.vegetation=j.value("vegetation",false);
             next.vegetationLod=j.value("vegetationLod",next.vegetationLod);
             next.vegetationNear=j.value("vegetationNear",next.vegetationNear);
@@ -221,6 +223,8 @@ inline void load(const std::string& scene, const nlohmann::json& embedded = null
         auto flag=[](const char* key,bool& out) {
             if(auto v=variable(key); !v.empty()) out=std::stoi(v)!=0;
         };
+        if(auto v=variable("ISOLITH_SURFACE_MATERIALS"); !v.empty()) next.surfaceOverride=std::stoi(v)!=0;
+        if(auto v=variable("ISOLITH_GEOLOGICAL_BASE"); !v.empty()) next.baseOverride=std::stoi(v)!=0;
         flag("ISOLITH_GEO_VEGETATION",next.vegetation);
         number("ISOLITH_VISTA_MODE",next.vistaMode);
         number("ISOLITH_GEO_VEG_STYLE",next.vegetationStyle);
@@ -269,9 +273,11 @@ inline void load(const std::string& scene, const nlohmann::json& embedded = null
         LOG_INFO("[Materials] Scene {} seed {} L{} features {} gain {} view {} field '{}'",
                  settings.scene, settings.seed, settings.lod, settings.components,
                  settings.gain, settings.view, settings.field);
-    if (settings.enabled && settings.geology)
+    if (settings.enabled && settings.geology) {
+        LOG_INFO("[Substrate] geologicalBase={} surfaceMaterials={} vista={}",settings.baseOn(),settings.surfacesOn(),settings.vegetation);
         LOG_INFO("[Lighting] requested={} materialView={} isolated={}",
                  settings.simplifiedLighting() ? "Simplified" : "Full", settings.view, settings.isolated());
+    }
 }
 
 // Capture on the scene owner. File workers never read mutable renderer state.
@@ -291,6 +297,7 @@ inline nlohmann::json capture(const std::string& scene) {
         {"aoStrength",s.aoStrength},
         {"aoRadius",s.aoRadius},
         {"aoDirect",s.aoDirect},
+        {"surfaceMaterials",s.surfaceMaterials},{"geologicalBase",s.geologicalBase},
         {"vegetation",s.vegetation},{"vegetationLod",s.vegetationLod},
         {"vegetationNear",s.vegetationNear},{"vegetationFar",s.vegetationFar},
         {"vegetationStrength",s.vegetationStrength},{"vegetationVariation",s.vegetationVariation},

@@ -47,6 +47,11 @@ struct Settings {
     int density=170;
     // Separate representation. View and distance settings never enter a page key.
     bool vegetation=false;
+    bool surfaceMaterials=true,geologicalBase=true;
+    // Launch-time inspection must not change a saved recipe on its own.
+    std::optional<bool> surfaceOverride,baseOverride;
+    bool surfacesOn() const { return surfaceOverride.value_or(surfaceMaterials); }
+    bool baseOn() const { return baseOverride.value_or(geologicalBase); }
     int vegetationView=0,vegetationLod=0;
     float vegetationNear=24,vegetationFar=55,vegetationStrength=1,vegetationVariation=.65f;
     float vegetationNormal=.3f,vegetationRough=.4f;

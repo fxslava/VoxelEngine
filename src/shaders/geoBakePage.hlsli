@@ -33,6 +33,10 @@ void geoBakePage(uint group,uint lane,uint3 local) {
     [branch] if(phase<=1 && vegViews.w && lane<32)
         vegetationBake(meta.x,lane,k,corner,pitch,projectedVista);
     if(phase==1) return;
+    // Stage inspection is independent of the legacy latent-field switch.
+    // Keep all surface and Vista owners valid over a neutral substrate.
+    bool neutral=(Fields.Load(72)&8u)!=0;
+    skip=skip || neutral;
     [branch] if(!lane && phase==0) {
         uint stats=Fields.Load(76);
         [branch] if(stats) {
@@ -51,6 +55,7 @@ void geoBakePage(uint group,uint lane,uint3 local) {
     float4 w=0;
     GeoSample s=(GeoSample)0;
     s.height=.5;
+    if(neutral) s.albedo=.18;
     [branch] if(!skip) {
 #ifdef GEO_AUTHORED
         w=geoBlend(p);
@@ -66,7 +71,7 @@ void geoBakePage(uint group,uint lane,uint3 local) {
         graphBake(meta.x,lane,p,k.w,pitch,meta.y,coord,grid.xyz,s.albedo,site);
 #endif
 #ifdef GEO_AUTHORED
-    [branch] if(!skip) s.albedo=terrainColor(s.albedo,p);
+    [branch] if(!skip || neutral) s.albedo=terrainColor(s.albedo,p);
 #endif
     // The directory still owns a slot. Neutral initialized data prevents
     // stale palette/relief reads after physical reuse. The coating is the

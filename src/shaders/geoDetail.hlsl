@@ -64,6 +64,7 @@ float axialGradient(int lane,int stride,int coord,int face,float h,
 }
 [numthreads(64,1,1)]
 void Detail(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
+    if(RawBuffers[chunkId].Load(72)&8u) return;
     int4 k=asint(RawBuffers[vbIdx].Load4((group.x+extraData)*16));
     uint slot=uint(k.w)>>4, lod=k.w&15;
     // This classification belongs to the resident slot, which can be older

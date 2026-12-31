@@ -1159,8 +1159,6 @@ namespace editor {
         changed |= slider("Preview direct AO",s.aoDirect,1);
 #ifdef VOXEL_DX12_ONLY
         if(ImGui::TreeNode("Distant vegetation")) {
-            changed |= ImGui::Checkbox("Vegetation in terrain materials",&s.vegetation);
-            ImGui::SetItemTooltip("Use baked top-down footprints. Disable for the original geology control.");
             ImGui::BeginDisabled(!s.vegetation);
             changed |= slider("Coverage strength",s.vegetationStrength,8);
             changed |= slider("Footprint variation",s.vegetationVariation,1);
@@ -1272,7 +1270,27 @@ namespace editor {
             s.view=0;
             changed=true;
         }
-        if(s.geology) changed |= drawGeology(s);
+        if(s.geology) {
+#ifdef VOXEL_DX12_ONLY
+            auto stage=[&](const char* label,bool& saved,std::optional<bool>& overrideValue,const char* help) {
+                bool value=overrideValue.value_or(saved);
+                if(ImGui::Checkbox(label,&value)) {
+                    overrideValue.reset();
+                    saved=value;
+                    ++s.source;
+                    changed=true;
+                }
+                ImGui::SetItemTooltip("%s%s",help,overrideValue?" Startup override active.":"");
+            };
+            stage("Geological base",s.geologicalBase,s.baseOverride,
+                  "Show procedural rock. Disable to inspect coatings and vegetation over neutral gray.");
+            stage("Surface Materials",s.surfaceMaterials,s.surfaceOverride,
+                  "Bake enabled surface layers. Disable to inspect the substrate without editing masks.");
+            changed |= ImGui::Checkbox("Vegetation in terrain materials",&s.vegetation);
+            ImGui::SetItemTooltip("Vista material contribution. Near vegetation geometry is independent.");
+#endif
+            changed |= drawGeology(s);
+        }
         else {
         ImGui::SeparatorText("Source");
         ImGui::TextWrapped("%s", s.field.empty() ? "Procedural crystal" : s.field.c_str());

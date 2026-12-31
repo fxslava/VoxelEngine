@@ -753,8 +753,9 @@ class MaterialPass {
         }
 #ifdef ISOLITH_GRAPH_RUNTIME
         const auto& stack=isolith::materials::current();
-        if(!stack.surfaces.empty() && sg::assigned()!=stack.surfaceGraph) sg::assign(stack.surfaceGraph);
-        fieldSource.sync(settings,stack.surfaces.empty()?0:sg::revision());
+        const bool assigned=settings.surfacesOn() && !stack.surfaces.empty();
+        if(assigned && sg::assigned()!=stack.surfaceGraph) sg::assign(stack.surfaceGraph);
+        fieldSource.sync(settings,assigned?sg::revision():0);
         if(fieldSource.surface.stream(eye.x,eye.z,[&](auto lo,auto hi){fieldSource.invalidateSurface(settings,lo,hi);})) {
             ++fieldSource.generation;
             if(std::getenv("ISOLITH_MASK_TRACE")) LOG_INFO("[MaskStream] frame {} snapshot {} bytes {} rings",
@@ -763,7 +764,7 @@ class MaterialPass {
         ID3D12PipelineState* ready=nullptr;
         // Disabled or erased layers drain through BrushFirst. Retain the
         // previous SRV until each replaced owner has a geological payload.
-        if(!fieldSource.surface.words.empty() || (coatingBake && (surfaceMode&1))) {
+        if(settings.surfacesOn() && (!fieldSource.surface.words.empty() || (coatingBake && (surfaceMode&1)))) {
             const bool authored=fieldSource.stack.active();
             sg::variant(authored,traceP7a);
             ready=sg::bakePSO(authored,traceP7a);
@@ -872,7 +873,7 @@ class MaterialPass {
         growUpload(f.fields,f.fieldView,bytes,"Geology fields");
         auto dst=static_cast<U*>(f.fields.map());
         memcpy(dst,fieldSource.words.data(),fieldSource.words.size()*4);
-        dst[18]=surfaceMode;
+        dst[18]=surfaceMode | (wave6::settings.baseOn()?0u:8u);
         dst[19]=audit ? stageWrite.index : 0u;
         if(!tail.empty()) memcpy(dst+fieldSource.words.size(),tail.data(),tail.size()*4);
         if(!masks.empty()) memcpy(dst+fieldSource.words.size()+tail.size(),masks.data(),masks.size()*4);

@@ -53,11 +53,12 @@ public:
         return changed;
     }
     template<class Invalidate>
-    bool sync(uint64_t revision,const std::vector<core::fields::Change>& changes,Invalidate dirty) {
+    bool sync(uint64_t revision,const std::vector<core::fields::Change>& changes,Invalidate dirty,bool enabled=true) {
         namespace pm=isolith::materials;
         auto& db=core::fields::library();
         const auto& stack=pm::current();
-        const auto& rows=stack.surfaces;
+        static const std::vector<Row> none;
+        const auto& rows=enabled ? stack.surfaces : none;
         const bool replaced=document!=pm::document();
         const bool shader=revision!=program || stack.surfaceGraph!=path;
         const bool edited=rows!=prior;

@@ -79,9 +79,9 @@ public: // Shared sparse field encoding for geology and the vegetation page comp
         U location=0;
         // Only changed pages require an authoritative read. Removed pages
         // vanish from the next sparse directory, including after undo.
-        void refresh() {
+        void refresh(bool overridesOnly=false) {
             auto& db=core::fields::library();
-            const auto entries=db.directory(desc.id);
+            const auto entries=overridesOnly ? db.overrides(desc.id) : db.directory(desc.id);
             std::set<Key> seen;
             for(const auto& item:entries) {
                 seen.insert(item.key);
@@ -128,6 +128,29 @@ private:
     bool initialized=false,lastGranite=false;
 
 public:
+    // Conservative support including one sample of filter halo. Visit XZ
+    // tiles directly, without expanding the height band into virtual bricks.
+    template<class Include>
+    static void heightBounds(const core::fields::Desc& d,const core::fields::HeightField& h,Include include) {
+        float lo=1e30f,hi=-1e30f;
+        Point lower{1e30f,0,1e30f},upper{-1e30f,0,-1e30f};
+        const float pitch=d.pitch();
+        for(const auto& [key,tile]:h.tiles) {
+            for(float y:tile.heights) if(y!=core::fields::HeightTile::hole) {
+                lo=std::min(lo,y);
+                hi=std::max(hi,y);
+            }
+            lower[0]=std::min(lower[0],d.origin[0]+(16.f*key.x-1)*pitch);
+            lower[2]=std::min(lower[2],d.origin[2]+(16.f*key.z-1)*pitch);
+            upper[0]=std::max(upper[0],d.origin[0]+(16.f*key.x+17)*pitch);
+            upper[2]=std::max(upper[2],d.origin[2]+(16.f*key.z+17)*pitch);
+        }
+        if(lo<=hi) {
+            lower[1]=lo-h.below-pitch;
+            upper[1]=hi+h.above+pitch;
+            include(lower,upper);
+        }
+    }
     template<class Invalidate>
     static void invalidateLayer(const Assignment& layer,Invalidate dirty) {
         if(!layer.enabled || layer.weight<=0 || !layer.field || layer.channel>=4) return;
@@ -149,7 +172,8 @@ public:
                 }
             }
         };
-        const auto entries=db.directory(d.id);
+        if(auto h=db.heightfield(d.id)) heightBounds(d,*h,dirty);
+        const auto entries=db.overrides(d.id);
         auto present=[&](const auto& page){return !page.constant || page.value[layer.channel]>0;};
         Box all;
         for(const auto& page:entries) if(present(page)) all.include(page.key);

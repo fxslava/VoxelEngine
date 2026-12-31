@@ -1,3 +1,4 @@
+#include "editor/panels/collectionLayout.h"
 #include "editor/panels/assetBrowser.h"
 #ifdef ISOLITH_GRAPH_RUNTIME
 #include "editor/graphPanel.h"
@@ -343,7 +344,8 @@ namespace editor {
         } else if (catalogue.empty()) {
             ImGui::TextDisabled("No files found.");
         } else {
-            drawGrid();
+            collection::Body grid("Assets",catalogue.size());
+            if(grid) drawGrid();
         }
 
         ImGui::End();
@@ -385,12 +387,15 @@ namespace editor {
                                       , "Material graphs", "Material instances", "PBR texture sets"
 #endif
         };
-        ImGui::SetNextItemWidth(168);
+        const float em=ImGui::GetFontSize();
+        const float width=ImGui::GetContentRegionAvail().x;
+        const bool split=width>=15*em;
+        ImGui::SetNextItemWidth(split?std::min(12*em,width*.52f):-1);
         ImGui::Combo("##type",&filter,types,IM_ARRAYSIZE(types));
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(148);
+        if(split) ImGui::SameLine();
+        ImGui::SetNextItemWidth(split?std::min(14*em,ImGui::GetContentRegionAvail().x):-1);
         ImGui::InputTextWithHint("##search","Search assets",searchBuffer,sizeof searchBuffer);
-        if (ImGui::GetContentRegionAvail().x > 615) ImGui::SameLine();
+        collection::next("Open...");
         if (ImGui::Button("Open...")) {
             const auto path = openFileDialog(ImGui::GetMainViewport()->PlatformHandleRaw,"Open asset",
 #ifdef VOXEL_DX12_ONLY
@@ -420,17 +425,17 @@ namespace editor {
                 }
             }
         }
-        ImGui::SameLine();
+        collection::next("Rescan");
         if (ImGui::Button("Rescan")) rescan();
 #ifdef VOXEL_DX12_ONLY
         if(auto* item=find(selectedUri); item && (item->embedded || item->kind==AssetKind::Distribution)) {
-            ImGui::SameLine();
+            collection::next(item->embedded?"Convert to Distribution":"Inspect Distribution");
             if(item->embedded) {
                 if(ImGui::Button("Convert to Distribution")) flora::inspect(*item->embedded);
             } else if(ImGui::Button("Inspect Distribution")) flora::inspect(item->uri);
         }
 #endif
-        ImGui::SameLine();
+        collection::next("New...");
         if (ImGui::Button("New...")) ImGui::OpenPopup("Asset types");
         if (ImGui::BeginPopup("Asset types")) {
 #ifdef VOXEL_DX12_ONLY
@@ -443,9 +448,9 @@ namespace editor {
             if (ImGui::MenuItem("Surface material")) createMaterial();
             ImGui::EndPopup();
         }
-        if (ImGui::GetContentRegionAvail().x > 580) {
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(88);
+        if (width>34*em) {
+            collection::next(6*em);
+            ImGui::SetNextItemWidth(6*em);
             ImGui::SliderFloat("##tilesize", &tileSize, 56.0f, 160.0f, "%.0f px");
         }
     }
@@ -544,11 +549,18 @@ namespace editor {
     }
 
     void AssetBrowser::drawGrid() {
+        const float available=std::max(1.f,ImGui::GetContentRegionAvail().x);
+        const float tile=std::min(available,tileSize*ImGui::GetFontSize()/16.f);
         const float labelHeight = ImGui::GetTextLineHeightWithSpacing() * 2.0f;
-        const float cellWidth   = tileSize + ImGui::GetStyle().ItemSpacing.x;
+        const float cellWidth   = tile + ImGui::GetStyle().ItemSpacing.x;
 
-        const int columns = std::max(1, static_cast<int>(ImGui::GetContentRegionAvail().x / cellWidth));
+        const int columns = std::max(1, static_cast<int>((available+ImGui::GetStyle().ItemSpacing.x) / cellWidth));
 
+        const auto token=ImHashStr(selectedUri.c_str(),0,ImHashStr(searchBuffer,0,ImGuiID(filter)));
+        const auto key=ImGui::GetID("##selectedTile");
+        auto* storage=ImGui::GetStateStorage();
+        const bool reveal=ImGuiID(storage->GetInt(key))!=token;
+        storage->SetInt(key,int(token));
         int column = 0;
         for (const AssetEntry& entry : catalogue) {
             if (!matchesFilter(entry)) continue;
@@ -559,8 +571,9 @@ namespace editor {
             const ImVec2 tileTopLeft = ImGui::GetCursorScreenPos();
             const bool selected = (entry.uri == selectedUri);
 
-            ImGui::InvisibleButton("##tile", ImVec2(tileSize, tileSize + labelHeight));
+            ImGui::InvisibleButton("##tile", ImVec2(tile, tile + labelHeight));
 
+            if(selected && reveal) collection::Body::revealItem();
             const bool hovered = ImGui::IsItemHovered();
 
             if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
@@ -597,7 +610,7 @@ namespace editor {
 
             ImDrawList* drawList = ImGui::GetWindowDrawList();
             const ImVec2 iconMin = tileTopLeft;
-            const ImVec2 iconMax(tileTopLeft.x + tileSize, tileTopLeft.y + tileSize);
+            const ImVec2 iconMax(tileTopLeft.x + tile, tileTopLeft.y + tile);
 
             if (!ImGui::IsItemVisible() && !hovered) {
                 ImGui::EndGroup();
@@ -611,7 +624,7 @@ namespace editor {
                 drawList->AddImage(preview, iconMin, iconMax);
             } else {
                 drawList->AddRectFilled(iconMin, iconMax, kindColor(entry.kind), 3.0f);
-                drawAssetIcon(drawList, entry, iconMin, tileSize);
+                drawAssetIcon(drawList, entry, iconMin, tile);
             }
 
             if (selected || hovered) {
@@ -640,12 +653,12 @@ namespace editor {
                                       ImGui::GetColorU32(badge.color));
 
             const ImVec4 labelClip(iconMin.x, iconMax.y,
-                                   iconMin.x + tileSize, iconMax.y + labelHeight);
+                                   iconMin.x + tile, iconMax.y + labelHeight);
             drawList->AddText(nullptr, 0.0f,
                               ImVec2(iconMin.x, iconMax.y + 2.0f),
                               ImGui::GetColorU32(ImGuiCol_Text),
                               entry.displayName.c_str(), nullptr,
-                              tileSize, &labelClip);
+                              tile, &labelClip);
 
             ImGui::EndGroup();
 

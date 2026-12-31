@@ -1,3 +1,4 @@
+#include "editor/panels/collectionLayout.h"
 #include "core/vgTrace.h"
 #include "editor/headlessRoute.h"
 #include "editor/qualificationFlight.h"
@@ -255,7 +256,7 @@ namespace editor {
         if (runOptions.exerciseSculpt || runOptions.exerciseShortcuts || runOptions.exerciseCamera || runOptions.exerciseSplines) ImGui::GetIO().IniFilename=nullptr;
 
 #ifdef VOXEL_DX12_ONLY
-        if (sectionReplay().enabled() || std::getenv("ISOLITH_GEO_RESIZE_TEST")) {
+        if (sectionReplay().enabled() || collection::testing() || std::getenv("ISOLITH_GEO_RESIZE_TEST")) {
             // The save and cold-open processes share only a private replay layout.
             static const auto layout=[]() -> std::string {
                 const auto* file=std::getenv("ISOLITH_REPLAY_LAYOUT");

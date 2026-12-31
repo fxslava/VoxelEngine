@@ -1,3 +1,4 @@
+#include "editor/panels/collectionLayout.h"
 #include "editor/panels/sceneHierarchy.h"
 
 #include "editor/thumbnailCache.h"
@@ -171,15 +172,15 @@ namespace editor {
         csgTree = &scene->csgTree();
 
         ImGui::BeginDisabled(modelQuery.busy());
-        if (ImGui::Button("+ Add")) ImGui::OpenPopup("##emptySpaceMenu");
+        const bool add = ImGui::Button("+ Add");
         ImGui::EndDisabled();
-        if (modelQuery.busy()) { ImGui::SameLine(); ImGui::TextDisabled("Finding surface..."); }
+        if (modelQuery.busy()) { collection::next("Finding surface..."); ImGui::TextDisabled("Finding surface..."); }
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip(kProceduralEditor ? "Add a procedural layer in front of the camera."
                                                 : "Add an object to the scene.");
         }
 
-        ImGui::SameLine();
+        collection::next("Group");
         ImGui::BeginDisabled(!scene->hasSelection());
         if (ImGui::Button("Group") && undo) {
             if (undo->groupSelection()==entt::null)
@@ -188,45 +189,50 @@ namespace editor {
         }
         ImGui::EndDisabled();
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Ctrl-click several shapes to group them without changing CSG order.");
-        drawCsgSection();
-
         const entt::registry& world = scene->registry();
+        const auto picked=scene->hasSelection()?scene->uuidOf(scene->selection()):0;
+        if(collection::Body list("World",csgTree->nodeCount(),collection::key(picked)); list) {
+            if(add) ImGui::OpenPopup("##emptySpaceMenu");
+            if(list.newSelection()) revealSelection=picked;
+            drawCsgSection();
 
-        size_t count = 0;
-        for (const entt::entity entity : world.view<entt::entity>()) {
-            if (isCsgNode(entity)) {
+            size_t count = 0;
+            for (const entt::entity entity : world.view<entt::entity>()) {
+                if (isCsgNode(entity)) {
+                    ++count;
+                    continue;
+                }
+
+                drawEntityRow(entity);
                 ++count;
-                continue;
             }
 
-            drawEntityRow(entity);
-            ++count;
-        }
-
-        if (count == 0) {
-            ImGui::TextDisabled("Scene is empty.");
-            ImGui::Spacing();
-            ImGui::TextWrapped(kProceduralEditor ? "Use + Add to place your first primitive."
-                                                : "Drag a mesh from the Content Browser or double-click it there.");
-        }
-
-        const ImVec2 remaining = ImGui::GetContentRegionAvail();
-        if (remaining.x > 0.0f && remaining.y > 0.0f) {
-            ImGui::InvisibleButton("##emptySpace", remaining);
-
-            if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
-                clearedOutliner=true;
-                scene->clearSelection();
-            }
-            if (ImGui::BeginDragDropTarget()) {
-                acceptAssetDrop( true);
-                ImGui::EndDragDropTarget();
+            if (count == 0) {
+                ImGui::TextDisabled("Scene is empty.");
+                ImGui::Spacing();
+                ImGui::TextWrapped(kProceduralEditor ? "Use + Add to place your first primitive."
+                                                    : "Drag a mesh from the Content Browser or double-click it there.");
             }
 
-            ImGui::OpenPopupOnItemClick("##emptySpaceMenu", ImGuiPopupFlags_MouseButtonRight);
-        }
+            const ImVec2 remaining = ImGui::GetContentRegionAvail();
+            if (remaining.x > 0.0f && remaining.y > 0.0f) {
+                ImGui::InvisibleButton("##emptySpace", remaining);
 
-        drawEmptySpaceContextMenu();
+                if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
+                    clearedOutliner=true;
+                    scene->clearSelection();
+                }
+                if (ImGui::BeginDragDropTarget()) {
+                    acceptAssetDrop( true);
+                    ImGui::EndDragDropTarget();
+                }
+
+                ImGui::OpenPopupOnItemClick("##emptySpaceMenu", ImGuiPopupFlags_MouseButtonRight);
+            }
+
+            drawEmptySpaceContextMenu();
+            revealSelection=0;
+        }
 
         outlinerFocused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
         ImGui::End();
@@ -682,8 +688,6 @@ namespace editor {
         }
 
         if (layerIndex > 0) drawLayerReorderGap(layerIndex);
-        revealSelection=0;
-
         ImGui::PopStyleVar(3);
 
         if (!csgTree->rejected().empty()) {
@@ -824,7 +828,7 @@ namespace editor {
             }
         }
         const bool open = ImGui::TreeNodeEx("##row", flags, "%s", label.c_str());
-        if (revealSelection==node.uuid && !ImGui::IsItemVisible()) ImGui::SetScrollHereY(.5f);
+        if (revealSelection==node.uuid) collection::Body::revealItem();
 
         if (!node.effectiveEnabled) ImGui::PopStyleVar();
 
@@ -869,8 +873,13 @@ namespace editor {
             ImGui::SameLine();
             if (scene->locked(node.entity)) tag="locked  "+tag;
             const float rightAligned = ImGui::GetContentRegionMax().x - ImGui::CalcTextSize(tag.c_str()).x;
-            if (rightAligned > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(rightAligned);
-            ImGui::TextDisabled("%s", tag.c_str());
+            if (rightAligned > ImGui::GetCursorPosX()) {
+                ImGui::SetCursorPosX(rightAligned);
+                ImGui::TextDisabled("%s", tag.c_str());
+            } else {
+                ImGui::SetItemTooltip("%s / %s",label.c_str(),tag.c_str());
+                ImGui::Dummy({0,0});
+            }
         }
 
         if (node.scaleWasClamped) {
@@ -1142,6 +1151,7 @@ namespace editor {
             scene->select(entity,selected || ImGui::GetIO().KeyCtrl);
         }
 
+        if (selected && revealSelection==scene->uuidOf(entity)) collection::Body::revealItem();
         if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
             focusRequested = true;
         }
@@ -1162,8 +1172,13 @@ namespace editor {
         if (tag) {
             ImGui::SameLine();
             const float rightAligned = ImGui::GetContentRegionMax().x - ImGui::CalcTextSize(tag).x;
-            if (rightAligned > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(rightAligned);
-            ImGui::TextDisabled("%s", tag);
+            if (rightAligned > ImGui::GetCursorPosX()) {
+                ImGui::SetCursorPosX(rightAligned);
+                ImGui::TextDisabled("%s", tag);
+            } else {
+                ImGui::SetItemTooltip("%s / %s",label.c_str(),tag);
+                ImGui::Dummy({0,0});
+            }
         }
 
         ImGui::PopID();

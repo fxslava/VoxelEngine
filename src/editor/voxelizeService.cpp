@@ -1,3 +1,4 @@
+#include "editor/panels/collectionLayout.h"
 #include "editor/voxelizeService.h"
 
 #include "editor/commands/editorUndo.h"
@@ -252,18 +253,18 @@ namespace editor {
         }
         ImGui::SetItemTooltip("Create a new top layer with the first stroke.");
         ImGui::EndDisabled();
-        ImGui::SameLine();
+        collection::next("Duplicate");
         const auto* active=find(selectedLayer);
         const auto editable=[](const TerrainLayerInfo* row) {
             return row && !row->settings.locked && row->settings.visible;
         };
         ImGui::BeginDisabled(!editable(active));
         if(ImGui::Button("Duplicate")) terrain->modifyLayer(*scene,selectedLayer,true);
-        ImGui::SameLine();
+        collection::next("Delete");
         bool remove=ImGui::Button("Delete");
         if(remove) removeLayer=selectedLayer;
         ImGui::EndDisabled();
-        ImGui::SameLine();
+        collection::next("Bake");
         auto selected=scene->selectedLayers();
         ImGui::BeginDisabled(selected.empty());
         if(ImGui::Button("Bake")) {
@@ -278,7 +279,7 @@ namespace editor {
         auto* destination=find(bakeTarget);
         const auto label=!bakeTarget ? std::string("Main sculpt layer") :
             destination ? layerLabel(*destination) : std::string("Pending or removed layer");
-        ImGui::SetNextItemWidth(-100);
+        ImGui::SetNextItemWidth(-collection::buttonWidth("Bake into"));
         if(ImGui::BeginCombo("Bake into",label.c_str())) {
             if(ImGui::Selectable("Main sculpt layer",!bakeTarget)) bakeTarget=0;
             for(const auto& item:rows) if(item.kind==TerrainKind::Voxel && editable(&item)) {
@@ -300,7 +301,7 @@ namespace editor {
         ImGui::EndDisabled();
         if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
             ImGui::SetTooltip("Merge into the adjacent lower editable voxel layer. Undo in Sculpt mode.");
-        ImGui::SameLine();
+        collection::next("Merge selected...");
         if(ImGui::Button("Merge selected...")) {
             mergeSelection.clear();
             if(voxel(active)) mergeSelection.push_back(active->id);
@@ -330,51 +331,56 @@ namespace editor {
             if(ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
             ImGui::EndPopup();
         }
-        auto row=[&](const TerrainLayerInfo& item,bool immutable) {
-            auto props=item.settings;
-            ImGui::PushID(core::uuidToString(item.id).c_str());
-            ImGui::BeginDisabled(props.locked);
-            if(ImGui::Checkbox("##visible",&props.visible)) change(item.id,props);
-            ImGui::SetItemTooltip("Show layer");
-            ImGui::EndDisabled();
-            ImGui::SameLine();
-            const auto title=layerLabel(item);
-            const float width=std::max(18.f,ImGui::GetContentRegionAvail().x-74);
-            if(!immutable && viewport.sculptEnabled() && item.id==terrain->sculptTarget())
-                ImGui::PushStyleColor(ImGuiCol_Text,IM_COL32(255,172,100,255));
-            const bool clicked=ImGui::Selectable(title.c_str(),item.id==selectedLayer,0,{width,0});
-            if(!immutable && viewport.sculptEnabled() && item.id==terrain->sculptTarget()) ImGui::PopStyleColor();
-            if(clicked) {
-                if(item.id==selectedLayer) {
-                    selectedLayer=0;
-                    viewport.clearPrimary();
-                } else if(immutable) {
-                    selectedLayer=item.id;
-                    workspace.chooseSculpt(selectedLayer);
-                    scene->clearSelection();
-                } else select(item);
+        {
+            collection::Body list("Sculpt",rows.size()+frozen.size(),collection::key(selectedLayer));
+            if(list) {
+                auto row=[&](const TerrainLayerInfo& item,bool immutable) {
+                    auto props=item.settings;
+                    ImGui::PushID(core::uuidToString(item.id).c_str());
+                    ImGui::BeginDisabled(props.locked);
+                    if(ImGui::Checkbox("##visible",&props.visible)) change(item.id,props);
+                    ImGui::SetItemTooltip("Show layer");
+                    ImGui::EndDisabled();
+                    ImGui::SameLine();
+                    const auto title=layerLabel(item);
+                    const collection::Columns columns;
+                    if(!immutable && viewport.sculptEnabled() && item.id==terrain->sculptTarget())
+                        ImGui::PushStyleColor(ImGuiCol_Text,IM_COL32(255,172,100,255));
+                    const bool clicked=ImGui::Selectable(title.c_str(),item.id==selectedLayer,0,{columns.name,0});
+                    list.reveal(item.id==selectedLayer);
+                    if(!immutable && viewport.sculptEnabled() && item.id==terrain->sculptTarget()) ImGui::PopStyleColor();
+                    if(clicked) {
+                        if(item.id==selectedLayer) {
+                            selectedLayer=0;
+                            viewport.clearPrimary();
+                        } else if(immutable) {
+                            selectedLayer=item.id;
+                            workspace.chooseSculpt(selectedLayer);
+                            scene->clearSelection();
+                        } else select(item);
+                    }
+                    ImGui::SetItemTooltip("%s\n%s",title.c_str(),immutable?"Frozen geometry. Inspect only.":
+                        item.kind==TerrainKind::Height?"Heightfield":"Masked density");
+                    if(!immutable && ImGui::BeginPopupContextItem("Layer")) {
+                        if(ImGui::MenuItem("Inspect")) select(item);
+                        ImGui::BeginDisabled(!editable(&item));
+                        if(ImGui::MenuItem("Use for sculpting")) { select(item); activate(); }
+                        if(ImGui::MenuItem("Duplicate")) terrain->modifyLayer(*scene,item.id,true);
+                        if(ImGui::MenuItem("Delete...")) { removeLayer=item.id; remove=true; }
+                        ImGui::EndDisabled();
+                        ImGui::EndPopup();
+                    }
+                    if(columns.locked(props.locked)) change(item.id,props);
+                    ImGui::PopID();
+                };
+                ImGui::SeparatorText("Editable density");
+                if(rows.empty()) ImGui::TextDisabled("Draw to create the first layer.");
+                for(const auto& item:rows) row(item,false);
+                if(!frozen.empty()) ImGui::SeparatorText("Frozen sources");
+                for(const auto& item:frozen) row(item,true);
+                if(!busy && Workspace::emptyClick()) viewport.clearPrimary();
             }
-            ImGui::SetItemTooltip("%s\n%s",title.c_str(),immutable?"Frozen geometry. Inspect only.":
-                item.kind==TerrainKind::Height?"Heightfield":"Masked density");
-            if(!immutable && ImGui::BeginPopupContextItem("Layer")) {
-                if(ImGui::MenuItem("Inspect")) select(item);
-                ImGui::BeginDisabled(!editable(&item));
-                if(ImGui::MenuItem("Use for sculpting")) { select(item); activate(); }
-                if(ImGui::MenuItem("Duplicate")) terrain->modifyLayer(*scene,item.id,true);
-                if(ImGui::MenuItem("Delete...")) { removeLayer=item.id; remove=true; }
-                ImGui::EndDisabled();
-                ImGui::EndPopup();
-            }
-            ImGui::SameLine();
-            if(ImGui::Checkbox("Lock",&props.locked)) change(item.id,props);
-            ImGui::PopID();
-        };
-        ImGui::SeparatorText("Editable density");
-        if(rows.empty()) ImGui::TextDisabled("Draw to create the first layer.");
-        for(const auto& item:rows) row(item,false);
-        if(!frozen.empty()) ImGui::SeparatorText("Frozen sources");
-        for(const auto& item:frozen) row(item,true);
-        if(!busy && Workspace::emptyClick()) viewport.clearPrimary();
+        }
         if(remove) ImGui::OpenPopup("Delete sculpt layer?");
         if(ImGui::BeginPopupModal("Delete sculpt layer?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
             const auto* victim=find(removeLayer);

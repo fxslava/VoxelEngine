@@ -426,7 +426,8 @@ struct Canvas {
             query[0] = '\0';
             ImGui::SetKeyboardFocusHere();
         }
-        ImGui::SetNextItemWidth(308);
+        const float libraryWidth=std::min(24.f*ImGui::GetFontSize(),.8f*ImGui::GetMainViewport()->WorkSize.x);
+        ImGui::SetNextItemWidth(libraryWidth);
         ImGui::InputTextWithHint("##search","Search nodes or categories",query,sizeof query);
         const auto pattern = lower(query);
         std::multimap<string,const Definition*> matches;
@@ -435,7 +436,9 @@ struct Canvas {
             if (lower(d.category+" "+d.name+" "+id).find(pattern) != string::npos)
                 matches.emplace(d.category+" / "+d.name,&d);
         }
-        if (ImGui::BeginChild("library",{308,285})) {
+        const float height=std::min(.5f*ImGui::GetMainViewport()->WorkSize.y,
+                                    ImGui::GetTextLineHeightWithSpacing()*float(std::max<size_t>(1,matches.size())));
+        if (ImGui::BeginChild("library",{libraryWidth,height})) {
             if (matches.empty()) ImGui::TextDisabled("No compatible nodes");
             for (const auto& [label,d] : matches) {
                 ImGui::PushID(d->id.c_str());
@@ -1041,15 +1044,18 @@ struct Panel {
             dialogs();
             const auto& frame = preview(doc.graph,geometry,channel);
             if (test) probe.reply(doc,frame);
-            const float h = std::max(130.f,ImGui::GetContentRegionAvail().y-ImGui::GetFrameHeightWithSpacing());
-            const float w = std::max(300.f,ImGui::GetContentRegionAvail().x-310.f);
-            if (ImGui::BeginChild("graph",{w,h},ImGuiChildFlags_Borders,
+            const float em=ImGui::GetFontSize();
+            const float h = std::max(em*8,ImGui::GetContentRegionAvail().y-ImGui::GetFrameHeightWithSpacing());
+            const float room = std::max(em*30,ImGui::GetContentRegionAvail().x-ImGui::GetStyle().ItemSpacing.x);
+            const float w = room-std::clamp(room*.3f,em*13,em*20);
+            ImGui::SetNextWindowSizeConstraints({em*16,h},{room-em*13,h});
+            if (ImGui::BeginChild("graph",{w,h},ImGuiChildFlags_Borders|ImGuiChildFlags_ResizeX,
                                   ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
                 canvas.draw(doc,frame.error,add);
             }
             ImGui::EndChild();
             ImGui::SameLine();
-            if (ImGui::BeginChild("properties",{302,h},ImGuiChildFlags_Borders)) sidebar(frame);
+            if (ImGui::BeginChild("properties",{std::max(em*13,ImGui::GetContentRegionAvail().x),h},ImGuiChildFlags_Borders)) sidebar(frame);
             ImGui::EndChild();
             ImGui::TextDisabled("Right-click to add    Double-click for all pins    Drag pins to wire    Alt-click to detach    Ctrl-click to select    Middle drag to pan    Wheel to zoom");
             if (source) {

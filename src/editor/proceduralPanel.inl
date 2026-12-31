@@ -1,3 +1,4 @@
+#include "editor/panels/collectionLayout.h"
 #include "editor/proceduralPanel.h"
 #ifdef ISOLITH_GRAPH_RUNTIME
 #include "graph/Runtime.h"
@@ -472,11 +473,11 @@ void ProceduralPanel::browser(ViewportPanel& viewport) {
     ImGui::SetNextItemWidth(-1);
     if(chooseAsset("##Assets",draft.asset)) select(draft.asset,viewport);
     if(ImGui::Button("New")) create(viewport);
-    ImGui::SameLine();
+    collection::next("Duplicate");
     if(ImGui::Button("Duplicate")) duplicate(selected(),viewport);
     auto* owner=ImGui::GetMainViewport()->PlatformHandleRaw;
     try {
-        ImGui::SameLine();
+        collection::next("Load...");
         if(ImGui::Button("Load...")) {
             auto path=openFileDialog(owner,"Open material",materialFilter);
             if(!path.empty()) {
@@ -485,7 +486,7 @@ void ProceduralPanel::browser(ViewportPanel& viewport) {
                 insert(std::move(asset),viewport);
             }
         }
-        ImGui::SameLine();
+        collection::next("Save Asset");
         ImGui::BeginDisabled(!mat::valid(selected()));
         const bool save=ImGui::Button("Save Asset");
         ImGui::EndDisabled();
@@ -598,7 +599,7 @@ void ProceduralPanel::colors() {
 void ProceduralPanel::assignments(ViewportPanel& viewport) {
     distributionHit=false;
     auto& stack=draft.stack;
-    ImGui::SetNextItemWidth(-78);
+    ImGui::SetNextItemWidth(-collection::buttonWidth("Default"));
     chooseAsset("Default",stack.fallback);
     dropMaterial(stack.fallback);
     ImGui::SetItemTooltip("Fills uncovered terrain. Drop a geological asset here to replace it.");
@@ -613,8 +614,37 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
         }
         ImGui::MarkIniSettingsDirty();
     };
+    const char* types[]={"+ Geological layer","+ Distribution layer","+ Colorization layer","+ Surface Material"};
+    auto add=[&](int kind) {
+        const bool distribution=kind==1,color=kind==2,surface=kind==3;
+        auto& rows=surface?stack.surfaces:color?stack.colors:distribution ? stack.distributions : stack.layers;
+        auto d=core::fields::library().get(w.selection.field);
+        const bool rgb=d.role==core::fields::Role::Color || d.role==core::fields::Role::Colormap;
+        if(surface) {
+            draft.layer=mat::newId();
+            rows.push_back({draft.layer,"Surface Material",0,rgb?0:d.id});
+            rows.back().surfaceInput=unsigned((rows.size()-1)%2);
+        } else if(color) {
+            draft.layer=mat::newId();
+            rows.push_back({draft.layer,"Colorization",0,rgb?d.id:0});
+        } else assign(rgb || (distribution && w.details!=DetailsKind::Field) ? 0 : d.id,distribution);
+        inspect();
+        w.scrollLayer=true;
+    };
+    if(ImGui::Button("+ Add")) ImGui::OpenPopup("Layer types");
+    if(ImGui::BeginPopup("Layer types")) {
+        const size_t counts[]={stack.layers.size(),stack.distributions.size(),stack.colors.size(),stack.surfaces.size()};
+        for(int kind=0;kind<4;++kind)
+            if(ImGui::MenuItem(types[kind],nullptr,false,counts[kind]<(kind==1?1024u:mat::maxLayers)))
+                add(kind);
+        ImGui::EndPopup();
+    }
+    collection::next(collection::buttonWidth("Normalize geological weights")+ImGui::GetFrameHeight());
     ImGui::Checkbox("Normalize geological weights",&stack.normalize);
     ImGui::SetItemTooltip("Redistribute unlocked weights and default coverage on a common voxel grid. Disable for independent grids.");
+    collection::Body list("Terrain",stack.layers.size()+stack.distributions.size()+stack.colors.size()+stack.surfaces.size(),
+                          collection::key(w.selection.layer));
+    if(!list) return;
     if(ImGui::CollapsingHeader("Palette matching")) {
         struct Candidate { mat::Stack original,matched; int method=0; unsigned count=0; bool preview=false; uint64_t cursor=0; };
         static Candidate candidate;
@@ -691,19 +721,7 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
         ImGui::PushID(kind);
         const auto limit=distribution?1024u:mat::maxLayers;
         ImGui::BeginDisabled(rows.size()>=limit);
-        if(ImGui::Button(surface?"+ Surface Material":color?"+ Colorization layer":distribution?"+ Distribution layer":"+ Geological layer")) {
-            auto d=core::fields::library().get(w.selection.field);
-            const bool rgb=d.role==core::fields::Role::Color || d.role==core::fields::Role::Colormap;
-            if(surface) {
-                draft.layer=mat::newId();
-                rows.push_back({draft.layer,"Surface Material",0,rgb?0:d.id});
-                rows.back().surfaceInput=unsigned((rows.size()-1)%2);
-            } else if(color) {
-                draft.layer=mat::newId();
-                rows.push_back({draft.layer,"Colorization",0,rgb?d.id:0});
-            } else assign(rgb || (distribution && w.details!=DetailsKind::Field) ? 0 : d.id,distribution);
-            inspect();
-        }
+        if(ImGui::Button(types[kind])) add(kind);
         ImGui::EndDisabled();
         ImGui::SameLine();
         if(distribution) {
@@ -719,7 +737,7 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
             ImGui::PushID(core::uuidToString(row.id).c_str());
             ImGui::Checkbox("##enabled",&row.enabled);
             ImGui::SameLine();
-            ImGui::AlignTextToFramePadding();
+            const collection::Columns columns;
             const bool linked=row.id==w.selection.layer;
             // Resolve on press, before an unbound row can look like empty
             // space to another dock. A drag must not retarget an open stroke.
@@ -727,9 +745,10 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
             const bool painting=viewport.isFieldMode() &&
                 ((distribution && distributionTool(w.paintTool)) || materialRow);
             const bool clicked=ImGui::Selectable(row.name.c_str(),linked,
-                painting ? ImGuiSelectableFlags_SelectOnClick : ImGuiSelectableFlags_None);
+                painting ? ImGuiSelectableFlags_SelectOnClick : ImGuiSelectableFlags_None,{columns.name,0});
             if(painting && (ImGui::IsItemHovered() || ImGui::IsItemActive())) distributionHit=true;
-            if(linked && w.scrollLayer) { ImGui::SetScrollHereY(.5f); w.scrollLayer=false; }
+            list.reveal(linked,w.scrollLayer);
+            if(linked) w.scrollLayer=false;
             const bool assigned=surface ? surfaceDrop(stack.surfaceGraph) : !color && (distribution ? dropDistribution(row.uri) : dropMaterial(row.asset));
             if(distribution && &row==&rows.front()) sectionReplay().widget(SectionReplay::DistributionOne);
             if(distribution && rows.size()>1 && &row==&rows[1]) sectionReplay().widget(SectionReplay::DistributionTwo);
@@ -750,10 +769,12 @@ void ProceduralPanel::assignments(ViewportPanel& viewport) {
             const auto field=core::fields::library().get(row.field);
             ImGui::SetItemTooltip("%s  /  %s  [%s]",surface?stack.surfaceGraph.c_str():color ? "Colorization" : distribution ? row.uri.c_str() :
                 mat::find(stack,row.asset)->name.c_str(),field.id?field.name.c_str():"Unbound",channelNames[row.channel]);
+            columns.locked(row.locked);
             ImGui::PopID();
         }
         ImGui::PopID();
     }
+    if(idle && !distributionHit && Workspace::emptyClick()) viewport.clearPrimary();
 }
 
 void ProceduralPanel::layerDetails(TerrainPanel* terrain,ViewportPanel& viewport,renderer::GrassSettings& grass) {
@@ -1209,7 +1230,6 @@ void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPane
             ImGui::BeginDisabled(!idle);
             if(w.selection.layer && w.inspectTab(DetailsKind::TerrainLayer)) w.scrollLayer=true;
             assignments(viewport);
-            if(idle && !distributionHit && Workspace::emptyClick()) viewport.clearPrimary();
             ImGui::EndDisabled();
         }
         ImGui::End();
@@ -1236,37 +1256,42 @@ void ProceduralPanel::draw(EditorScene& scene,TerrainPanel* terrain,ViewportPane
             ImGui::BeginDisabled(!dirty || !valid);
             if(ImGui::Button("Apply to Terrain")) apply(scene);
             ImGui::EndDisabled();
-            ImGui::SameLine();
+            collection::next("Revert");
             ImGui::BeginDisabled(!dirty);
             if(ImGui::Button("Revert")) {
                 edits.erase(draft.asset);
                 notice.clear();
             }
             ImGui::EndDisabled();
-            ImGui::SameLine();
+            collection::next("Applied");
             ImGui::TextDisabled("%s",dirty?"Draft":"Applied");
             if(!notice.empty()) ImGui::TextWrapped("%s",notice.c_str());
             if(!valid) ImGui::TextWrapped("Give each component a positive occurrence weight.");
-            if(!standalone && section(0,"Preview") && valid) {
-                if(ImGui::SmallButton("Detach preview")) detached=true;
-                const auto& sample=materialPreview::request;
-                const auto camera=sample.camera;
-                const float radius=sample.radius;
-                drawMaterialPreview(selected());
-                if(!(camera==sample.camera) || radius!=sample.radius) ImGui::MarkIniSettingsDirty();
-            }
-            const char* tabs[]={"Parameters","Palette"};
-            for(int i:{0,2}) {
-                if(i) ImGui::SameLine();
-                if(tab==i) ImGui::PushStyleColor(ImGuiCol_Button,ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
-                const bool click=ImGui::Button(tabs[i/2]);
-                if(tab==i) ImGui::PopStyleColor();
-                if(click) {
-                    tab=i;
-                    ImGui::MarkIniSettingsDirty();
+            {
+                collection::Body parametersList("Material",draft.stack.assets.size(),collection::key(draft.asset));
+                if(parametersList) {
+                    if(!standalone && section(0,"Preview") && valid) {
+                        if(ImGui::SmallButton("Detach preview")) detached=true;
+                        const auto& sample=materialPreview::request;
+                        const auto camera=sample.camera;
+                        const float radius=sample.radius;
+                        drawMaterialPreview(selected());
+                        if(!(camera==sample.camera) || radius!=sample.radius) ImGui::MarkIniSettingsDirty();
+                    }
+                    const char* tabs[]={"Parameters","Palette"};
+                    for(int i:{0,2}) {
+                        if(i) ImGui::SameLine();
+                        if(tab==i) ImGui::PushStyleColor(ImGuiCol_Button,ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+                        const bool click=ImGui::Button(tabs[i/2]);
+                        if(tab==i) ImGui::PopStyleColor();
+                        if(click) {
+                            tab=i;
+                            ImGui::MarkIniSettingsDirty();
+                        }
+                    }
+                    if(tab==0) parameters(); else colors();
                 }
             }
-            if(tab==0) parameters(); else colors();
             ImGui::EndDisabled();
         }
         ImGui::End();

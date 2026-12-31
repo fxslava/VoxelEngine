@@ -120,7 +120,7 @@ namespace editor {
                                     | ImGuiTableFlags_SizingStretchProp
                                     | ImGuiTableFlags_ScrollY;
 
-        if (ImGui::BeginTable("toroidal_windows", 6, flags, ImVec2(0.0f, 200.0f))) {
+        if (ImGui::BeginTable("toroidal_windows", 6, flags, ImVec2(0.0f, std::max(ImGui::GetFrameHeight()*2,ImGui::GetContentRegionAvail().y-ImGui::GetFrameHeightWithSpacing()*3)))) {
             ImGui::TableSetupScrollFreeze(0, 1);
             ImGui::TableSetupColumn("LOD");
             ImGui::TableSetupColumn("Origin (sectors)");

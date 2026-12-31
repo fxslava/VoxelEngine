@@ -1,4 +1,5 @@
 #ifdef VOXEL_DX12_ONLY
+#include "editor/panels/collectionLayout.h"
 #include "editor/panels/fieldPanel.h"
 #include "editor/alphaMappingControls.h"
 #include "core/geologyFields.h"
@@ -625,7 +626,7 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
     const auto active=data.get(selected);
     auto inspect=[&] { viewport.workspace.inspect(DetailsKind::Field); };
     const bool plain=ImGui::Button("+ New");
-    ImGui::SameLine();
+    collection::next("+ Hybrid");
     const bool hybrid=ImGui::Button("+ Hybrid");
     ImGui::SetItemTooltip("Create a frozen height band with sparse 3D paint overrides.");
     if(plain || hybrid) {
@@ -643,7 +644,7 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
         message.clear();
         inspect();
     }
-    ImGui::SameLine();
+    collection::next("Duplicate");
     ImGui::BeginDisabled(!active.id);
     if(ImGui::Button("Duplicate")) {
         std::string name=active.name+" copy";
@@ -656,7 +657,7 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
         } else failed("Unable to duplicate.");
     }
     ImGui::EndDisabled();
-    ImGui::SameLine();
+    collection::next("Delete");
     ImGui::BeginDisabled(!active.id || active.locked);
     if(ImGui::Button("Delete")) ImGui::OpenPopup("Delete field?");
     ImGui::EndDisabled();
@@ -675,54 +676,6 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
         if(ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
-    if(rows.empty()) {
-        ImGui::SeparatorText("No fields");
-        ImGui::TextWrapped("Create a field to paint through terrain. Field edits leave the terrain shape intact.");
-    } else {
-        const float row=ImGui::GetFrameHeightWithSpacing();
-        if(ImGui::BeginChild("Fields",{0,row*float(std::min<size_t>(4,rows.size()))+14},ImGuiChildFlags_Borders)) {
-            for(auto& d:rows) {
-                ImGui::PushID(std::to_string(d.id).c_str());
-                bool changed=ImGui::Checkbox("##visible",&d.visible);
-                ImGui::SetItemTooltip("Show field");
-                ImGui::SameLine();
-                ImGui::AlignTextToFramePadding();
-                const float width=std::max(20.f,ImGui::GetContentRegionAvail().x-75);
-                if(ImGui::Selectable(d.name.c_str(),d.id==selected,0,{width,0})) {
-                    if(d.id==selected) select(viewport,0);
-                    else { select(viewport,d.id); inspect(); }
-                }
-                if(&d==&rows.front()) sectionReplay().widget(SectionReplay::FirstMask);
-                if(d.id==selected && viewport.workspace.scrollField) {
-                    ImGui::SetScrollHereY(.5f);
-                    viewport.workspace.scrollField=false;
-                }
-                if(d.id==selected || (!selected && &d==&rows.front())) fieldReplay().capture(FieldReplay::Row);
-                if(ImGui::BeginPopupContextItem("options")) {
-                    if(ImGui::MenuItem("Deselect",nullptr,false,d.id==selected)) select(viewport,0);
-                    if(ImGui::MenuItem("Show Details")) { if(selected!=d.id) select(viewport,d.id); inspect(); }
-                    if(ImGui::MenuItem("Paint",nullptr,false,d.visible && !d.locked)) {
-                        if(selected!=d.id) select(viewport,d.id);
-                        const bool distribution=paintLayer(PaintTool::Density,viewport.workspace.selection,isolith::materials::current());
-                        viewport.selectPaintTool(distribution ? (color(d.role) ? PaintTool::VegetationColor : PaintTool::Density)
-                                                              : (color(d.role) ? PaintTool::Colorize : PaintTool::Mask));
-                    }
-                    ImGui::EndPopup();
-                }
-                ImGui::SetItemTooltip("%s\n%s   %s   L%u\n%s",d.name.c_str(),roles[int(d.role)],
-                                      formats[int(d.format)],d.lod,d.description.c_str());
-                ImGui::SameLine();
-                changed|=ImGui::Checkbox("Lock",&d.locked);
-                if(changed) {
-                    if(data.update(d)) scene.markDirty();
-                    else failed("Unable to change field state.");
-                }
-                ImGui::PopID();
-            }
-            if(Workspace::emptyClick()) select(viewport,0);
-        }
-        ImGui::EndChild();
-    }
     const auto d=data.get(view.selected);
     if(viewport.workspace.selection.ambiguous())
         ImGui::TextWrapped("Shared field. Choose a terrain layer to paint its assigned channel.");
@@ -740,6 +693,49 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
     }
     if(Workspace::emptyClick()) select(viewport,0);
     if(!message.empty()) ImGui::TextWrapped("%s",message.c_str());
+    if(rows.empty()) {
+        ImGui::SeparatorText("No fields");
+        ImGui::TextWrapped("Create a field to paint through terrain. Field edits leave the terrain shape intact.");
+    } else {
+        collection::Body list("Fields",rows.size(),collection::key(selected));
+        if(list) {
+            for(auto& d:rows) {
+                ImGui::PushID(std::to_string(d.id).c_str());
+                bool changed=ImGui::Checkbox("##visible",&d.visible);
+                ImGui::SetItemTooltip("Show field");
+                ImGui::SameLine();
+                const collection::Columns columns;
+                if(ImGui::Selectable(d.name.c_str(),d.id==selected,0,{columns.name,0})) {
+                    if(d.id==selected) select(viewport,0);
+                    else { select(viewport,d.id); inspect(); }
+                }
+                if(&d==&rows.front()) sectionReplay().widget(SectionReplay::FirstMask);
+                list.reveal(d.id==selected,viewport.workspace.scrollField);
+                if(d.id==selected) viewport.workspace.scrollField=false;
+                if(d.id==selected || (!selected && &d==&rows.front())) fieldReplay().capture(FieldReplay::Row);
+                if(ImGui::BeginPopupContextItem("options")) {
+                    if(ImGui::MenuItem("Deselect",nullptr,false,d.id==selected)) select(viewport,0);
+                    if(ImGui::MenuItem("Show Details")) { if(selected!=d.id) select(viewport,d.id); inspect(); }
+                    if(ImGui::MenuItem("Paint",nullptr,false,d.visible && !d.locked)) {
+                        if(selected!=d.id) select(viewport,d.id);
+                        const bool distribution=paintLayer(PaintTool::Density,viewport.workspace.selection,isolith::materials::current());
+                        viewport.selectPaintTool(distribution ? (color(d.role) ? PaintTool::VegetationColor : PaintTool::Density)
+                                                              : (color(d.role) ? PaintTool::Colorize : PaintTool::Mask));
+                    }
+                    ImGui::EndPopup();
+                }
+                ImGui::SetItemTooltip("%s\n%s   %s   L%u\n%s",d.name.c_str(),roles[int(d.role)],
+                                      formats[int(d.format)],d.lod,d.description.c_str());
+                changed|=columns.locked(d.locked);
+                if(changed) {
+                    if(data.update(d)) scene.markDirty();
+                    else failed("Unable to change field state.");
+                }
+                ImGui::PopID();
+            }
+            if(Workspace::emptyClick()) select(viewport,0);
+        }
+    }
 }
 
 bool FieldPanel::ready() const {
@@ -1089,7 +1085,7 @@ void FieldPanel::drawDetails(EditorScene& scene,ViewportPanel& viewport,bool blo
                     inspectedRevision=stats.revision;
                 }
                 ImGui::SeparatorText("Hybrid storage");
-                ImGui::Text("Frozen XZ tiles   %zu    3D overrides   %zu",sheet->tiles.size(),overrideCount);
+                ImGui::Text("Frozen XZ tiles   %zu    3D overrides   %zu",size_t(sheet->tileCount()),overrideCount);
                 ImGui::TextDisabled("Below %.4g m   Above %.4g m   Feather %.4g m",sheet->below,sheet->above,sheet->feather);
             }
             ImGui::SeparatorText("Residency");
@@ -1275,6 +1271,15 @@ void FieldPanel::draw(EditorScene& scene,EditorCamera& camera,ViewportPanel& vie
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{5,3});
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{5,5});
     if(w.showFields) {
+        const int sample=collection::replay();
+        if(sample==218 || sample==248) {
+            const auto* screen=ImGui::GetMainViewport();
+            ImGui::SetNextWindowDockID(0);
+            ImGui::SetNextWindowPos(screen->GetWorkCenter(),ImGuiCond_Always,{.5f,.5f});
+            ImGui::SetNextWindowSize(sample==218?ImVec2{13*ImGui::GetFontSize(),10*ImGui::GetFontSize()}:
+                ImVec2{screen->WorkSize.x*.42f,screen->WorkSize.y*.86f});
+            ImGui::SetNextWindowFocus();
+        }
         if(ImGui::Begin("Voxel Fields",&w.showFields,ImGuiWindowFlags_NoFocusOnAppearing)) {
             ImGui::BeginDisabled(captured);
             if(w.selection.field && w.inspectTab(DetailsKind::Field)) w.scrollField=true;

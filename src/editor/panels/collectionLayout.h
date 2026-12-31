@@ -1,0 +1,94 @@
+#pragma once
+
+#include <imgui_internal.h>
+#include <algorithm>
+#include <cstdlib>
+#include <cstdint>
+#include <fstream>
+
+namespace editor::collection {
+// Wrap controls using the actual label and current style, including DPI.
+inline void next(float width) {
+    const float remaining=ImGui::GetCursorScreenPos().x+ImGui::GetContentRegionAvail().x
+                         -ImGui::GetItemRectMax().x-ImGui::GetStyle().ItemSpacing.x;
+    if(remaining>=width) ImGui::SameLine();
+}
+inline float buttonWidth(const char* label) {
+    return ImGui::CalcTextSize(label,nullptr,true).x+2*ImGui::GetStyle().FramePadding.x;
+}
+inline void next(const char* label) { next(buttonWidth(label)); }
+
+// The leading toggle is one frame wide. Align the trailing lock across
+// all rows, dropping only its text when the name column becomes narrow.
+struct Columns {
+    float name;
+    const char* lock;
+    Columns() {
+        const float space=ImGui::GetContentRegionAvail().x-ImGui::GetStyle().ItemSpacing.x-ImGui::GetFrameHeight();
+        const float text=ImGui::GetStyle().ItemInnerSpacing.x+ImGui::CalcTextSize("Lock").x;
+        const bool compact=space<text+6*ImGui::GetFontSize();
+        name=(std::max)(1.f,space-(compact?0.f:text));
+        lock=compact?"##lock":"Lock";
+        ImGui::AlignTextToFramePadding();
+    }
+    bool locked(bool& value) const {
+        ImGui::SameLine();
+        const bool changed=ImGui::Checkbox(lock,&value);
+        ImGui::SetItemTooltip("Lock editing");
+        return changed;
+    }
+};
+
+inline bool testing() {
+    static const bool enabled=[] {
+        const auto* path=std::getenv("ISOLITH_REPLAY_LAYOUT");
+        const auto* trace=std::getenv("ISOLITH_COLLECTION_TRACE");
+        return path && *path && trace && *trace && std::getenv("ISOLITH_COLLECTION_REPLAY");
+    }();
+    return enabled;
+}
+inline int replay() {
+    return testing() ? ImGui::GetFrameCount() : 0;
+}
+
+// The body is the last item below fixed controls. In a collapsed dock
+// too small for one row, use the parent scroll range instead of nesting.
+class Body {
+    bool child, visible=true, changed;
+    const char* title;
+    size_t count;
+public:
+    Body(const char* label,size_t rows,ImGuiID selection=0):title(label),count(rows) {
+        child=ImGui::GetContentRegionAvail().y>=ImGui::GetFrameHeight();
+        if(child) visible=ImGui::BeginChild(label,{0,0});
+        const auto key=ImGui::GetID("##lastChoice");
+        auto* storage=ImGui::GetStateStorage();
+        changed=ImGuiID(storage->GetInt(key))!=selection;
+        if(visible) storage->SetInt(key,int(selection));
+    }
+    explicit operator bool() const { return visible; }
+    bool newSelection() const { return changed; }
+    void reveal(bool selected,bool requested=false) const {
+        if(selected && (changed || requested)) revealItem();
+    }
+    static void revealItem() {
+        const auto clip=ImGui::GetCurrentWindow()->ClipRect;
+        if(ImGui::GetItemRectMin().y<clip.Min.y || ImGui::GetItemRectMax().y>clip.Max.y)
+            ImGui::SetScrollHereY(.5f);
+    }
+    ~Body() {
+        if(replay()) {
+            static std::ofstream trace(std::getenv("ISOLITH_COLLECTION_TRACE"));
+            if(trace.tellp()==std::streampos(0))
+                trace<<"frame,panel,rows,docked,child,panelWidth,panelHeight,bodyWidth,bodyHeight,contentHeight,scrollY,maxScroll,parentScroll\n";
+            const auto* window=ImGui::GetCurrentWindow();
+            const auto* parent=child?window->ParentWindow:window;
+            trace<<ImGui::GetFrameCount()<<','<<title<<','<<count<<','<<bool(parent->DockId)<<','<<child
+                 <<','<<parent->Size.x<<','<<parent->Size.y<<','<<window->Size.x<<','<<window->Size.y
+                 <<','<<window->ContentSize.y<<','<<window->Scroll.y<<','<<window->ScrollMax.y<<','<<parent->ScrollMax.y<<'\n';
+        }
+        if(child) ImGui::EndChild();
+    }
+};
+inline ImGuiID key(uint64_t id) { return ImHashData(&id,sizeof id); }
+} // namespace editor::collection

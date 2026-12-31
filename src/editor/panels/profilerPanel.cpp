@@ -314,8 +314,8 @@ namespace editor {
         for (const LaneRow& row : m_laneRows) laneExtent += row.height;
 
         const float available = ImGui::GetContentRegionAvail().y
-                              - (m_showSummary ? 190.0f : 8.0f);
-        const float canvasHeight = std::max(120.0f, std::min(available, laneExtent + kRulerHeight + 8.0f));
+                              - (m_showSummary ? ImGui::GetFrameHeightWithSpacing()*6 : 0.f);
+        const float canvasHeight = std::max(ImGui::GetFrameHeight()*3, std::min(available, laneExtent + kRulerHeight + 8.0f));
         const float canvasWidth  = std::max(ImGui::GetContentRegionAvail().x, kGutterWidth + 1.0f);
 
         const ImVec2 canvas = ImGui::GetCursorScreenPos();
@@ -537,7 +537,7 @@ namespace editor {
         const ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg
                                     | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit;
 
-        if (ImGui::BeginTable("##profileBreakdown", 5, flags, ImVec2(0.0f, 170.0f))) {
+        if (ImGui::BeginTable("##profileBreakdown", 5, flags, ImVec2(0.0f, std::max(ImGui::GetFrameHeight()*2,ImGui::GetContentRegionAvail().y)))) {
             ImGui::TableSetupScrollFreeze(0, 1);
             ImGui::TableSetupColumn("Scope", ImGuiTableColumnFlags_WidthStretch);
             ImGui::TableSetupColumn("Lane");

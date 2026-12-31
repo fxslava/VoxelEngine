@@ -1,4 +1,5 @@
-﻿#include "editor/editorUI.h"
+﻿#include "editor/panels/collectionLayout.h"
+#include "editor/editorUI.h"
 #ifdef ISOLITH_GRAPH_RUNTIME
 #include "editor/graphPanel.h"
 #endif
@@ -323,7 +324,25 @@ namespace editor {
 #endif
 
         auto& w=viewportPanel.workspace;
+        // A private layout replay exercises the actual dock builder, child
+        // windows and tab switches without writing normal editor preferences.
+        const int sample=collection::replay();
+        if(sample==38 || sample==68 || sample==278) layoutResetRequested=true;
         drawDockHost();
+        if(sample==8 || sample==42 || sample==72 || sample==282) w.revealFields=true;
+        if(sample==98) {
+            bool selectTab=true;
+            Workspace::reveal("Terrain Layers",selectTab);
+        }
+        if(sample==128) w.revealLayers=true;
+        if(sample==158) {
+            bool selectTab=true;
+            Workspace::reveal("World Outliner",selectTab);
+        }
+        if(sample==188) {
+            bool selectTab=true;
+            Workspace::reveal(AssetBrowser::title,selectTab);
+        }
         Workspace::reveal("Sculpt Brushes",w.revealSculpt);
         Workspace::reveal("Paint Brushes",w.revealPaint);
         Workspace::reveal("Placer",viewportPanel.revealPlacer);
@@ -713,7 +732,9 @@ namespace editor {
         ImGuiID centre = dockspaceId;
         ImGuiID rightTop = ImGui::DockBuilderSplitNode(centre, ImGuiDir_Right,
                                                        kProceduralEditor ? std::clamp(370.f/size.x,.22f,.295f) : 0.22f, nullptr, &centre);
-        const ImGuiID rightBottom = ImGui::DockBuilderSplitNode(rightTop, ImGuiDir_Down, 0.55f, nullptr, &rightTop);
+        const int sample=collection::replay();
+        const float fraction=sample==38 ? .80f : sample==68 || sample==278 ? .18f : .55f;
+        const ImGuiID rightBottom = ImGui::DockBuilderSplitNode(rightTop, ImGuiDir_Down, fraction, nullptr, &rightTop);
         const ImGuiID bottom = ImGui::DockBuilderSplitNode(centre, ImGuiDir_Down,
                                                            kProceduralEditor ? 0.24f : 0.28f, nullptr, &centre);
 

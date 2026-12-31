@@ -31,7 +31,7 @@ The coating buffer is allocated when an active graph and masks are ready. It sha
 
 ## Reading the comparison
 
-Run `python -B tools/w17_compare.py` from a resolved integration checkout under its slot benchmark lock, with builds paused. The runner writes private graph variants and per-case evidence. Use `--visual --cases CELFG --roundtrip` separately for paired images and a saved-scene check. Consult `--help` for frame count and profile controls.
+Run `python -B tools/w17_compare.py` from a resolved integration checkout under its slot benchmark lock, with builds paused. The runner writes private graph variants and per-case evidence. Use `--visual --cases CDLFG --frames 1080 --roundtrip` separately for paired images and a saved-scene check. Consult `--help` for frame count and profile controls.
 
 | Case | Workload |
 | --- | --- |

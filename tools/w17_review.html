@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mountain • Material review</title>
+<style>
+*{box-sizing:border-box}body{background:#101716;color:#f4f6f5;font:15px/1.5 system-ui,sans-serif;margin:auto;padding:clamp(16px,4vw,54px);max-width:1490px}
+header,nav,footer{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header,footer{justify-content:space-between}
+small{letter-spacing:.16em;font-weight:700;color:#8ec6b5}h1{font-weight:540;letter-spacing:-.035em;font-size:clamp(26px,3.4vw,48px);margin:6px 0 16px}
+button{cursor:pointer;border:1px solid #49655e;background:none;color:#ccdbd7;border-radius:5px;padding:10px 16px;font:inherit}
+button[aria-pressed=true]{background:#b5ebd7;color:#13221d;border-color:transparent}p{margin:8px 0 17px;color:#cad8d4}
+figure{margin:0;position:relative;aspect-ratio:16/9;overflow:hidden;border-radius:6px;--x:50%;background:#1b2421}
+img,input,.line{position:absolute;inset:0;width:100%;height:100%}img{object-fit:cover}#left{clip-path:inset(0 calc(100% - var(--x)) 0 0)}
+.line{left:var(--x);width:2px;background:white;box-shadow:0 0 4px #0006}
+.line:after{position:absolute;top:50%;left:1px;transform:translate(-50%,-50%);content:'↔';color:#182421;font-size:23px;text-align:center;background:white;border-radius:50%;width:40px;height:40px;box-shadow:0 1px 5px #0004}
+span{position:absolute;top:16px;left:16px;background:#081410da;padding:6px 13px;border-radius:4px;font-weight:550}#b{right:16px;left:auto}
+input{opacity:0;cursor:ew-resize;margin:0}figure:focus-within{outline:2px solid #b5ebd7}footer{margin-top:14px;color:#a6bcb4;font-size:13px}a{color:#b5ebd7}
+</style>
+<header><div><small>ISOLITH &nbsp; / &nbsp; WAVE 17</small><h1>Mountain surface materials</h1></div><nav aria-label="Comparison"></nav></header>
+<p id="note"></p>
+<figure>
+<img id="right" alt=""><img id="left" alt="">
+<div class="line"></div><span id="a"></span><span id="b"></span>
+<input type="range" min="0" max="100" value="50" aria-label="Change the split between the two captures">
+</figure>
+<footer><div>Drag to compare or use the arrow keys. Vegetation is hidden for inspection.</div>
+<nav><a id="first">Left capture</a><a id="second">Right capture</a></nav></footer>
+<script>
+const files=__CAPTURES__;
+const pairs=[
+['01  Tiling','C','D','One scale','Three scales','The soil uses the same scan in both views. Linear blending keeps the comparison focused on scale, offset and rotation.'],
+['02  Blending','L','F','Linear','Height priority','The same soil and rock masks drive both graphs. Height priority changes the weights across projections, scales and finishes.'],
+['03  Excavation','coating','cut','Intact coating','After subtraction','The cut passes through the fixed mask band and exposes the geological volume. Both images use the same camera.']
+];
+const byId=id=>document.getElementById(id);
+const frame=document.querySelector('figure'),slider=document.querySelector('input');
+slider.oninput=()=>frame.style.setProperty('--x',slider.value+'%');
+pairs.forEach(([title,l,r,a,b,note],index)=>{
+ const button=document.createElement('button');button.textContent=title;
+ document.querySelector('header nav').append(button);
+ button.onclick=()=>{
+ for(const item of document.querySelectorAll('button')) item.setAttribute('aria-pressed',String(item===button));
+ byId('note').textContent=note;byId('a').textContent=byId('left').alt=a;byId('b').textContent=byId('right').alt=b;
+ byId('first').href=byId('left').src=files[l];byId('second').href=byId('right').src=files[r];
+ slider.value=50;slider.oninput();
+ };
+});
+document.querySelector('button').click();
+</script>
+</html>

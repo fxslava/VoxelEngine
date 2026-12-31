@@ -1,3 +1,3 @@
 [
-  {"op":"voxel","atFrame":1350,"dabs":[{"tool":"subtract","center":[-105.47,29.8,21],"radius":2.8,"strength":1,"hardness":1}]}
+  {"op":"voxel","atFrame":600,"dabs":[{"tool":"subtract","center":[-105.47,29.8,21],"radius":2.8,"strength":1,"hardness":1}]}
 ]

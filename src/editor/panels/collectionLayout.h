@@ -82,8 +82,8 @@ inline void rememberRow() {
 }
 template<class Renderer>
 inline void replayInput(Renderer& renderer,int frame) {
-    if(frame==47 || frame==103) clickAt={-1,-1};
-    for(int press : {52,108}) if(frame>=press-2 && frame<=press+2) {
+    if(frame==47 || frame==103 || frame==225) clickAt={-1,-1};
+    for(int press : {52,108,230}) if(frame>=press-2 && frame<=press+2) {
         renderer.replayMouse(clickAt,frame==press);
         return;
     }

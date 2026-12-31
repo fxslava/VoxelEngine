@@ -329,19 +329,23 @@ namespace editor {
         const int sample=collection::replay();
         if(sample==38 || sample==68 || sample==94 || sample==126 || sample==278) layoutResetRequested=true;
         drawDockHost();
-        if(sample==8 || sample==42 || sample==72 || sample==282) w.revealFields=true;
-        if(sample==98) {
-            bool selectTab=true;
-            Workspace::reveal("Terrain Layers",selectTab);
-        }
-        if(sample==128) w.revealLayers=true;
-        if(sample==158) {
-            bool selectTab=true;
-            Workspace::reveal("World Outliner",selectTab);
-        }
-        if(sample==188) {
-            bool selectTab=true;
-            Workspace::reveal(AssetBrowser::title,selectTab);
+        // Docking restores the previous keyboard-focused tab on rebuild.
+        // Focus only the scripted tab at each switch, like a real click.
+        if(sample) {
+            auto visit=[&](const char* name,int first,int last) {
+                if(sample<first || sample>last) return;
+                if(sample==first) ImGui::SetWindowFocus(name);
+                bool selectTab=true;
+                Workspace::reveal(name,selectTab);
+            };
+            visit("Voxel Fields",8,37);
+            visit("Voxel Fields",42,67);
+            visit("Voxel Fields",72,93);
+            visit("Terrain Layers",98,125);
+            visit("Sculpt Layers",128,157);
+            visit("World Outliner",158,187);
+            visit(AssetBrowser::title,188,217);
+            visit("Voxel Fields",282,305);
         }
         Workspace::reveal("Sculpt Brushes",w.revealSculpt);
         Workspace::reveal("Paint Brushes",w.revealPaint);

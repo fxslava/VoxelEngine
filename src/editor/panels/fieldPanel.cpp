@@ -700,7 +700,9 @@ void FieldPanel::controls(EditorScene& scene,ViewportPanel& viewport,const Edito
         ImGui::SeparatorText("No fields");
         ImGui::TextWrapped("Create a field to paint through terrain. Field edits leave the terrain shape intact.");
     } else {
-        const int step=collection::replay();
+        const int sample=collection::replay();
+        // Repeat the scrolled pointer test in the narrow floating panel.
+        const int step=sample>=225 && sample<=247 ? sample-178 : sample;
         if(step==47) select(viewport,rows.back().id);
         if(step==61) viewport.workspace.scrollField=true;
         collection::Body list("Fields",rows.size(),collection::key(selected));

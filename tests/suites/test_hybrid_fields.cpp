@@ -105,6 +105,54 @@ TEST(HybridFields, StoredHeightAndVolumeShareSignedFilterAndArchive) {
     EXPECT_EQ(loaded.createHeightfield(d,std::move(invalid)),0u);
 }
 
+TEST(HybridFields, SharedExteriorHasIndependentOverridesAndSurvivesReload) {
+    Library db;
+    auto d=descriptor(Role::Weights);
+    d.origin={-16,0,-16};
+    auto grid=std::make_shared<BandGrid>();
+    grid->cells=64;
+    grid->range=655.35f;
+    grid->blocks.resize(9);
+    for(unsigned z=0;z<=64;++z) for(unsigned x=0;x<=64;++x)
+        grid->at(x,z)=200+2*x+(64u<<16);
+    HeightField a;
+    a.grid=grid;
+    a.feather=.125f;
+    Id first=db.createHeightfield(d,a);
+    d.name="Runner up";
+    a.secondary=true;
+    Id second=db.createHeightfield(d,a);
+    ASSERT_TRUE(first && second)<<db.error();
+    for(float x:{-16.f,-.01f,16.f,16.01f,48.f}) {
+        Point p{x,2+.02f*(x+16),.1f};
+        EXPECT_NEAR(db.sample(first,p)[0]+db.sample(second,p)[0],1,1.e-5f);
+        p[1]-=1.5f;
+        EXPECT_EQ(db.sample(first,p)[0],0);
+    }
+    EXPECT_TRUE(db.directory(first).empty());
+    EXPECT_FALSE(db.nearby(first,{16,2,0},2).empty());
+    const Key k{32,2,16};
+    Page original;
+    ASSERT_TRUE(db.read(first,k,original));
+    ASSERT_NEAR(original[32][0],191.f/255,.001f);
+    Page painted=original;
+    painted[32][0]=0;
+    ASSERT_TRUE(db.apply(first,{{k,painted}}));
+    EXPECT_EQ(db.storage(first,k),Storage::SparseVolume3D);
+    EXPECT_EQ(db.storage(second,k),Storage::Heightfield2D);
+    TempFile file;
+    ASSERT_TRUE(db.save(file.path));
+    Library saved;
+    ASSERT_TRUE(saved.load(file.path))<<saved.error();
+    ASSERT_EQ(saved.heightfield(first)->grid,saved.heightfield(second)->grid);
+    Page test;
+    ASSERT_TRUE(saved.read(first,k,test));
+    EXPECT_EQ(test,painted);
+    ASSERT_TRUE(saved.apply(first,{{k,original}}));
+    EXPECT_TRUE(saved.overrides(first).empty());
+    EXPECT_EQ(saved.storage(first,k),Storage::Heightfield2D);
+}
+
 TEST(HybridFields, FrozenOneSidedProfileAllowsIndependentCavePainting) {
     Library db;
     auto d=descriptor();

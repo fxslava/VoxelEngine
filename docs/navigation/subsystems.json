@@ -1,0 +1,698 @@
+{
+  "schema_version": 1,
+  "baseline": "bf6b9680a7a6a49009f961d436634eb19813f417",
+  "subsystems": [
+    {
+      "id": "application",
+      "name": "Application and build",
+      "responsibility": "Selects editor backend, boot sequence, configuration and executable boundaries.",
+      "aliases": [
+        "startup",
+        "launcher",
+        "config",
+        "build"
+      ],
+      "keywords": [
+        "entry point",
+        "backend selection",
+        "preferences"
+      ],
+      "symptoms": [
+        "startup stalls",
+        "wrong backend"
+      ],
+      "docs": [
+        "docs/systems/application.md"
+      ],
+      "contracts": [
+        "docs/contracts/gpu-execution.md"
+      ],
+      "source_paths": [
+        "src/main.cpp",
+        "src/core",
+        "src/editor/backendLauncher.cpp",
+        "cmake/NativeDX12.cmake",
+        "CMakeLists.txt"
+      ],
+      "entry_points": [
+        {
+          "path": "src/editor/backendLauncher.cpp",
+          "symbol": "cudaAvailable"
+        },
+        {
+          "path": "src/editor/editorApp.cpp",
+          "symbol": "EditorApp::run"
+        },
+        {
+          "path": "src/core/engineConfig.cpp",
+          "symbol": "EngineConfig::load"
+        }
+      ],
+      "dependencies": [
+        "editor-authoring",
+        "terrain-compute",
+        "rendering"
+      ],
+      "consumers": [
+        "validation-release"
+      ],
+      "tests": [
+        {
+          "path": "cmake/NativeDX12.cmake",
+          "ctest": "NativeVoxelContracts"
+        },
+        {
+          "path": "CMakeLists.txt",
+          "ctest": "EngineConfig"
+        }
+      ]
+    },
+    {
+      "id": "terrain-streaming",
+      "name": "Terrain storage and streaming",
+      "responsibility": "Resolves persistent and procedural sources into prioritized voxel page demand and residency.",
+      "aliases": [
+        "Vista",
+        "SVO",
+        "toroidal cache",
+        "voxel pages"
+      ],
+      "keywords": [
+        "eviction",
+        "sector",
+        "packet",
+        "page key"
+      ],
+      "symptoms": [
+        "missing voxel pages",
+        "residency churn",
+        "slow cold load"
+      ],
+      "docs": [
+        "docs/systems/terrain-streaming.md"
+      ],
+      "contracts": [
+        "docs/contracts/spatial-pages.md",
+        "docs/contracts/edits-persistence.md"
+      ],
+      "source_paths": [
+        "src/compute/streaming",
+        "src/compute/svo",
+        "src/compute/memory"
+      ],
+      "entry_points": [
+        {
+          "path": "src/compute/svo/vistaManager.cpp",
+          "symbol": "VistaManager::publish"
+        },
+        {
+          "path": "src/compute/svo/globalPageManager.cpp",
+          "symbol": "GlobalPageManager::planResidency"
+        },
+        {
+          "path": "src/compute/streaming/streamingManager.cpp",
+          "symbol": "StreamingManager::shiftWindows"
+        }
+      ],
+      "dependencies": [],
+      "consumers": [
+        "terrain-geometry",
+        "terrain-compute",
+        "physics"
+      ],
+      "tests": [
+        {
+          "path": "CMakeLists.txt",
+          "ctest": "DensityPager"
+        },
+        {
+          "path": "CMakeLists.txt",
+          "ctest": "Vista"
+        },
+        {
+          "path": "CMakeLists.txt",
+          "ctest": "ToroidalStreaming"
+        }
+      ]
+    },
+    {
+      "id": "terrain-geometry",
+      "name": "Terrain geometry and LOD",
+      "responsibility": "Composes terrain, produces meshes, and manages visible coverage and replacement.",
+      "aliases": [
+        "meshing",
+        "Marching Cubes",
+        "LOD",
+        "CSG"
+      ],
+      "keywords": [
+        "chunk boundary",
+        "mesh budget",
+        "fallback",
+        "heightfield"
+      ],
+      "symptoms": [
+        "LOD popping",
+        "terrain holes",
+        "mesh stalls"
+      ],
+      "docs": [
+        "docs/systems/terrain-geometry.md"
+      ],
+      "contracts": [
+        "docs/contracts/spatial-pages.md",
+        "docs/contracts/gpu-execution.md",
+        "docs/contracts/edits-persistence.md"
+      ],
+      "source_paths": [
+        "src/compute/svo",
+        "src/compute/graph",
+        "src/geometry",
+        "src/dxcompute/virtualGeometry.cpp",
+        "src/shaders"
+      ],
+      "entry_points": [
+        {
+          "path": "src/dxcompute/virtualGeometry.cpp",
+          "symbol": "VirtualGeometryManager::tick"
+        },
+        {
+          "path": "src/compute/svo/virtualGeometryManager.cpp",
+          "symbol": "VirtualGeometryManager::buildVistaRenderList"
+        },
+        {
+          "path": "src/compute/svo/virtualGeometryFrame.h",
+          "symbol": "VirtualGeometryFrame"
+        }
+      ],
+      "dependencies": [
+        "terrain-streaming",
+        "terrain-compute"
+      ],
+      "consumers": [
+        "fields-vegetation",
+        "editor-authoring",
+        "rendering"
+      ],
+      "tests": [
+        {
+          "path": "CMakeLists.txt",
+          "ctest": "MarchingCubesTopology"
+        },
+        {
+          "path": "CMakeLists.txt",
+          "ctest": "CsgCompiler"
+        },
+        {
+          "path": "cmake/NativeDX12.cmake",
+          "ctest": "NativeMeshGPU"
+        }
+      ]
+    },
+    {
+      "id": "terrain-compute",
+      "name": "Terrain compute backends",
+      "responsibility": "Tracks native D3D12 and CUDA execution, memory, queue synchronization and handoff.",
+      "aliases": [
+        "native DX12",
+        "CUDA",
+        "interop",
+        "asynchronous compute"
+      ],
+      "keywords": [
+        "timeline fence",
+        "dispatch",
+        "readback",
+        "queue"
+      ],
+      "symptoms": [
+        "GPU stall",
+        "backend mismatch",
+        "GPU memory pressure"
+      ],
+      "docs": [
+        "docs/backends/terrain-compute.md"
+      ],
+      "contracts": [
+        "docs/contracts/gpu-execution.md",
+        "docs/contracts/spatial-pages.md"
+      ],
+      "source_paths": [
+        "src/dxcompute",
+        "src/compute/cuda",
+        "src/kernels",
+        "src/editor/dx12EditorWorld.cpp",
+        "src/editor/editorVoxelWorld.cpp"
+      ],
+      "entry_points": [
+        {
+          "path": "src/core/frameSync.h",
+          "symbol": "frameSyncFor"
+        },
+        {
+          "path": "src/dxcompute/density.cpp",
+          "symbol": "Density::stage"
+        },
+        {
+          "path": "src/editor/editorVoxelWorld.cpp",
+          "symbol": "EditorVoxelWorld::extractForCamera"
+        }
+      ],
+      "dependencies": [
+        "terrain-streaming"
+      ],
+      "consumers": [
+        "application",
+        "terrain-geometry",
+        "fields-vegetation",
+        "physics",
+        "validation-release"
+      ],
+      "tests": [
+        {
+          "path": "CMakeLists.txt",
+          "ctest": "FrameSync"
+        },
+        {
+          "path": "cmake/NativeDX12.cmake",
+          "ctest": "NativeDensity"
+        },
+        {
+          "path": "cmake/NativeDX12.cmake",
+          "ctest": "NativeMeshGPU"
+        }
+      ]
+    },
+    {
+      "id": "fields-vegetation",
+      "name": "Fields, masks and vegetation",
+      "responsibility": "Stores editable fields and imported masks, and supplies spatial data for tint and vegetation.",
+      "aliases": [
+        "voxel fields",
+        "voxel colormap",
+        "grass",
+        "distribution"
+      ],
+      "keywords": [
+        "VVF",
+        "VVM",
+        "mask format",
+        "grass density"
+      ],
+      "symptoms": [
+        "floating grass",
+        "vanishing tint",
+        "vegetation mismatch"
+      ],
+      "docs": [
+        "docs/systems/fields-vegetation.md"
+      ],
+      "contracts": [
+        "docs/contracts/edits-persistence.md",
+        "docs/contracts/spatial-pages.md"
+      ],
+      "source_paths": [
+        "src/core/fields.h",
+        "src/core/voxelMasks.cpp",
+        "src/material",
+        "src/renderer/passes",
+        "src/shaders/grass.hlsl"
+      ],
+      "entry_points": [
+        {
+          "path": "src/core/fields.h",
+          "symbol": "Library"
+        },
+        {
+          "path": "src/renderer/passes/grassEdits.h",
+          "symbol": "update"
+        },
+        {
+          "path": "src/material/vegetationUpload.h",
+          "symbol": "sync"
+        }
+      ],
+      "dependencies": [
+        "terrain-geometry",
+        "terrain-compute"
+      ],
+      "consumers": [
+        "editor-authoring",
+        "rendering",
+        "material-graphs"
+      ],
+      "tests": [
+        {
+          "path": "CMakeLists.txt",
+          "ctest": "TerrainEditing"
+        },
+        {
+          "path": "cmake/NativeDX12.cmake",
+          "ctest": "NativeVoxelContracts"
+        }
+      ]
+    },
+    {
+      "id": "editor-authoring",
+      "name": "Editor and scene authoring",
+      "responsibility": "Routes user actions, history, sculpting, scene transactions and asset import or export.",
+      "aliases": [
+        "editor",
+        "sculpt",
+        "paint",
+        "undo",
+        "scene"
+      ],
+      "keywords": [
+        "brush",
+        "shortcuts",
+        "save",
+        "load",
+        "import",
+        "MCP"
+      ],
+      "symptoms": [
+        "stale undo",
+        "reopen missing edits",
+        "shortcut conflict"
+      ],
+      "docs": [
+        "docs/systems/editor-authoring.md"
+      ],
+      "contracts": [
+        "docs/contracts/edits-persistence.md",
+        "docs/contracts/spatial-pages.md"
+      ],
+      "source_paths": [
+        "src/editor",
+        "src/scene",
+        "src/geometry",
+        "src/input"
+      ],
+      "entry_points": [
+        {
+          "path": "src/editor/editorScene.cpp",
+          "symbol": "EditorScene::beginSave"
+        },
+        {
+          "path": "src/editor/terrainPanel.cpp",
+          "symbol": "TerrainPanel::submitStroke"
+        },
+        {
+          "path": "src/editor/input/editorShortcuts.cpp",
+          "symbol": "EditorShortcuts::dispatch"
+        }
+      ],
+      "dependencies": [
+        "fields-vegetation",
+        "terrain-geometry",
+        "material-graphs"
+      ],
+      "consumers": [
+        "application"
+      ],
+      "tests": [
+        {
+          "path": "CMakeLists.txt",
+          "ctest": "EditorShortcuts"
+        },
+        {
+          "path": "CMakeLists.txt",
+          "ctest": "EditorUndo"
+        },
+        {
+          "path": "cmake/NativeDX12.cmake",
+          "ctest": "NativeVoxelContracts"
+        }
+      ]
+    },
+    {
+      "id": "physics",
+      "name": "Physics and play mode",
+      "responsibility": "Owns collision demand and publication to Jolt plus current editor contact and Play paths.",
+      "aliases": [
+        "Jolt",
+        "terrain contact",
+        "vehicle",
+        "camera"
+      ],
+      "keywords": [
+        "collider",
+        "capsule",
+        "suspension",
+        "Play"
+      ],
+      "symptoms": [
+        "stale collider",
+        "camera sticks",
+        "missing ground contact"
+      ],
+      "docs": [
+        "docs/systems/physics.md"
+      ],
+      "contracts": [
+        "docs/contracts/spatial-pages.md",
+        "docs/contracts/edits-persistence.md"
+      ],
+      "source_paths": [
+        "src/physics",
+        "src/input",
+        "src/editor/terrainContact.cpp",
+        "src/editor/terrainCollisionSource.cpp",
+        "src/editor/editorPhysics.cpp"
+      ],
+      "entry_points": [
+        {
+          "path": "src/physics/physicsEngine.h",
+          "symbol": "PhysicsEngine"
+        },
+        {
+          "path": "src/editor/terrainCollisionSource.cpp",
+          "symbol": "collisionSamples"
+        },
+        {
+          "path": "src/editor/terrainContact.cpp",
+          "symbol": "TerrainContact::update"
+        }
+      ],
+      "dependencies": [
+        "terrain-streaming",
+        "terrain-compute"
+      ],
+      "consumers": [],
+      "tests": [
+        {
+          "path": "CMakeLists.txt",
+          "ctest": "TerrainPhysics"
+        },
+        {
+          "path": "cmake/NativeDX12.cmake",
+          "ctest": "NativeVoxelContracts"
+        }
+      ]
+    },
+    {
+      "id": "rendering",
+      "name": "Rendering, RHI and assets",
+      "responsibility": "Records graphics frames and draws scene or terrain resources with visibility, lighting and output passes.",
+      "aliases": [
+        "render graph",
+        "indirect draw",
+        "RHI",
+        "asset manager"
+      ],
+      "keywords": [
+        "culling",
+        "render pass",
+        "descriptor",
+        "shader",
+        "lighting",
+        "resize"
+      ],
+      "symptoms": [
+        "empty draw",
+        "missing texture",
+        "device removed",
+        "viewport resize"
+      ],
+      "docs": [
+        "docs/systems/rendering.md"
+      ],
+      "contracts": [
+        "docs/contracts/gpu-execution.md",
+        "docs/contracts/spatial-pages.md"
+      ],
+      "source_paths": [
+        "src/renderer",
+        "src/rhi",
+        "src/assets",
+        "src/shaders",
+        "src/editor/editorRenderer.cpp"
+      ],
+      "entry_points": [
+        {
+          "path": "src/renderer/graph/renderGraph.cpp",
+          "symbol": "renderGraph::execute"
+        },
+        {
+          "path": "src/renderer/passes/pageCull.h",
+          "symbol": "PageCull"
+        },
+        {
+          "path": "src/assets/assetManager.h",
+          "symbol": "AssetManager"
+        }
+      ],
+      "dependencies": [
+        "terrain-geometry",
+        "fields-vegetation",
+        "material-graphs"
+      ],
+      "consumers": [
+        "application",
+        "validation-release"
+      ],
+      "tests": [
+        {
+          "path": "CMakeLists.txt",
+          "ctest": "ViewportResize"
+        },
+        {
+          "path": "cmake/NativeDX12.cmake",
+          "ctest": "NativeMeshGPU"
+        }
+      ]
+    },
+    {
+      "id": "material-graphs",
+      "name": "Shader material graphs",
+      "responsibility": "Compiles authored node graphs and publishes native terrain shading and preview bindings.",
+      "aliases": [
+        "shader graph",
+        "DXC",
+        "material compiler",
+        "graph instance"
+      ],
+      "keywords": [
+        "PSO",
+        "material nodes",
+        "parameter binding",
+        "procedural surface"
+      ],
+      "symptoms": [
+        "stale graph bake",
+        "shader compile error",
+        "preview mismatch"
+      ],
+      "docs": [
+        "docs/systems/material-graphs.md"
+      ],
+      "contracts": [
+        "docs/contracts/gpu-execution.md",
+        "docs/contracts/edits-persistence.md"
+      ],
+      "source_paths": [
+        "src/graph",
+        "src/editor/graphPanel.cpp",
+        "src/material/materialPass.h"
+      ],
+      "entry_points": [
+        {
+          "path": "src/graph/Graph.h",
+          "symbol": "generate"
+        },
+        {
+          "path": "src/graph/Runtime.h",
+          "symbol": "bakePSO"
+        },
+        {
+          "path": "src/graph/Instances.cpp",
+          "symbol": "saveInstance"
+        }
+      ],
+      "dependencies": [
+        "fields-vegetation"
+      ],
+      "consumers": [
+        "editor-authoring",
+        "rendering"
+      ],
+      "tests": [
+        {
+          "path": "cmake/NativeDX12.cmake",
+          "ctest": "GraphTests"
+        },
+        {
+          "path": "tools/graph_acceptance.py",
+          "symbol": "Driver"
+        }
+      ]
+    },
+    {
+      "id": "validation-release",
+      "name": "Validation and delivery",
+      "responsibility": "Routes test registration, profiling, replays, release qualification and packaging.",
+      "aliases": [
+        "CTest",
+        "profile",
+        "diagnostics",
+        "packaging"
+      ],
+      "keywords": [
+        "benchmark",
+        "release",
+        "replay",
+        "qualification"
+      ],
+      "symptoms": [
+        "performance regression",
+        "missing GPU evidence",
+        "package fails to launch"
+      ],
+      "docs": [
+        "docs/workflows/validation-release.md"
+      ],
+      "contracts": [
+        "docs/contracts/gpu-execution.md"
+      ],
+      "source_paths": [
+        "tests",
+        "tools",
+        "scripts",
+        "profiler",
+        "CMakeLists.txt",
+        "cmake/NativeDX12.cmake"
+      ],
+      "entry_points": [
+        {
+          "path": "src/core/profiler.h",
+          "symbol": "Profiler"
+        },
+        {
+          "path": "tools/distribution.py",
+          "symbol": "assemble"
+        },
+        {
+          "path": "tools/qualify_release.py",
+          "symbol": "launch"
+        }
+      ],
+      "dependencies": [
+        "application",
+        "terrain-compute",
+        "rendering"
+      ],
+      "consumers": [],
+      "tests": [
+        {
+          "path": "CMakeLists.txt",
+          "ctest": "Profiler"
+        },
+        {
+          "path": "cmake/NativeDX12.cmake",
+          "ctest": "NativeVoxelContracts"
+        }
+      ]
+    }
+  ]
+}

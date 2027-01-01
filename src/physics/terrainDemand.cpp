@@ -30,10 +30,32 @@ namespace physics {
 
         struct Sweep {
             Double3 low, high, start, halfExtent;
+            Double3 travel;
         };
 
         double gap(double a, double b, double c, double d) {
             return std::max({a - d, c - b, 0.0});
+        }
+
+        // Segment vs a box dilated by the body and detail margin. A swept
+        // AABB alone would spend most of the queue on the corners of a
+        // diagonal braking path. Returns entry fraction or infinity.
+        double corridor(const Sweep& s, Double3 a, Double3 b, double margin) {
+            double enter=0, leave=1;
+            const auto slab=[&](double p,double v,double h,double lo,double hi) {
+                lo-=h+margin;
+                hi+=h+margin;
+                if (v==0) return p>=lo && p<=hi;
+                double from=(lo-p)/v, to=(hi-p)/v;
+                if (from>to) std::swap(from,to);
+                enter=std::max(enter,from);
+                leave=std::min(leave,to);
+                return enter<=leave;
+            };
+            const auto p=s.start,v=s.travel,h=s.halfExtent;
+            if (slab(p.x,v.x,h.x,a.x,b.x) && slab(p.y,v.y,h.y,a.y,b.y) &&
+                slab(p.z,v.z,h.z,a.z,b.z)) return enter;
+            return INFINITY;
         }
 
         struct Candidate {
@@ -76,7 +98,11 @@ namespace physics {
         const double seconds = policy.readySeconds + policy.marginSeconds;
         if (!validGrid(grid) || !std::isfinite(seconds) || policy.readySeconds < 0 ||
             policy.marginSeconds < 0 || !std::isfinite(policy.reach) || policy.reach < 0 ||
-            policy.maxPages > 512 || bodies.size() > 32) return result;
+            policy.maxPages > 1024 || bodies.size() > 32) return result;
+        const bool driving=policy.prediction!=0;
+        if (driving && (!std::isfinite(policy.prediction) || policy.prediction<policy.reach ||
+                        !std::isfinite(policy.detail) || policy.detail<0 || policy.detail>policy.reach))
+            return result;
         if (policy.nested) {
             if (policy.refine.size() > 512) return result;
             double previous = 0;
@@ -89,10 +115,19 @@ namespace physics {
         std::vector<Sweep> sweeps;
         for (const auto& b : bodies) {
             const auto c = b.centre, h = b.halfExtent, v = b.velocity;
-            const Double3 end{c.x + v.x * seconds, c.y + v.y * seconds, c.z + v.z * seconds};
+            double horizon=seconds;
+            if (driving) {
+                const double speed=std::hypot(v.x,v.y,v.z);
+                if (!std::isfinite(speed)) return result;
+                // At a nominal 7.5 m/s², v² / (2a) plus the measured latency.
+                // This only predicts demand, never modifies physical velocity.
+                if (speed>0) horizon=std::min(policy.prediction/speed,seconds+speed/15.);
+            }
+            const Double3 travel{v.x*horizon,v.y*horizon,v.z*horizon};
+            const Double3 end{c.x + travel.x, c.y + travel.y, c.z + travel.z};
             if (!finite3(c) || !finite3(h) || !finite3(end) || h.x < 0 || h.y < 0 || h.z < 0) return result;
             Sweep sweep{{std::min(c.x, end.x) - h.x, std::min(c.y, end.y) - h.y, std::min(c.z, end.z) - h.z},
-                        {std::max(c.x, end.x) + h.x, std::max(c.y, end.y) + h.y, std::max(c.z, end.z) + h.z}, c, h};
+                        {std::max(c.x, end.x) + h.x, std::max(c.y, end.y) + h.y, std::max(c.z, end.z) + h.z}, c, h, travel};
             if (!finite3(sweep.low) || !finite3(sweep.high)) return result;
             sweeps.push_back(sweep);
         }
@@ -113,13 +148,23 @@ namespace physics {
             Candidate candidate{key, INFINITY, INFINITY, true};
             for (const auto& s : sweeps) {
                 const auto a = s.low, b = s.high, p = s.start;
-                const double distance = std::hypot(gap(a.x,b.x,lo.x,hi.x), gap(a.y,b.y,lo.y,hi.y),
+                double distance = std::hypot(gap(a.x,b.x,lo.x,hi.x), gap(a.y,b.y,lo.y,hi.y),
                                                    gap(a.z,b.z,lo.z,hi.z));
-                if (distance > policy.reach || distance > candidate.distance) continue;
+                if (!driving && (distance > policy.reach || distance > candidate.distance)) continue;
                 const auto h = s.halfExtent;
                 const double start = std::hypot(gap(p.x-h.x,p.x+h.x,lo.x,hi.x),
                                                 gap(p.y-h.y,p.y+h.y,lo.y,hi.y),
                                                 gap(p.z-h.z,p.z+h.z,lo.z,hi.z));
+                if (driving) {
+                    if (start>policy.prediction) continue;
+                    distance=start<=policy.reach ? start : INFINITY;
+                    if (std::isfinite(corridor(s,lo,hi,policy.detail))) {
+                        // Only actual contacts score zero. Prioritize near-term
+                        // travel before filling lateral and trailing regions.
+                        distance=std::min(distance,start*.25);
+                    }
+                    if (!std::isfinite(distance) || distance>candidate.distance) continue;
+                }
                 // A centre on a shared face owns one page for ordering only.
                 // All touching neighbours still participate in the closed sweep.
                 auto inside = [](double x, double low, double high, double limit) {
@@ -132,7 +177,7 @@ namespace physics {
                 candidate.distance = distance;
                 if (owns) candidate.outsideCentre = false;
             }
-            if (candidate.distance <= policy.reach) queue.push(candidate);
+            if (candidate.distance <= (driving ? policy.prediction : policy.reach)) queue.push(candidate);
         };
         enqueue({0,0,0,root});
         // Budget traversal as well as output, including split nodes and rejects.
@@ -141,7 +186,7 @@ namespace physics {
             const auto next = queue.top();
             queue.pop();
             const auto k = next.key;
-            const bool split = k.lod > terrainDemandLod(next.distance, policy) ||
+            const bool split = k.lod > (driving ? 0u : terrainDemandLod(next.distance, policy)) ||
                 (policy.nested && k.lod > 0 &&
                  std::find(policy.refine.begin(), policy.refine.end(), k) != policy.refine.end());
             if (result.pages.size() == policy.maxPages ||

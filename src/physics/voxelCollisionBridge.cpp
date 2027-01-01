@@ -146,7 +146,8 @@ namespace physics {
         }
 
         std::shared_ptr<const CookedChunk> cookMesh(const ChunkMeshView& mesh,
-                                                    uint32_t maxTriangles) {
+                                                    uint32_t maxTriangles, bool* noArea = nullptr) {
+            if (noArea) *noArea = false;
 
             if (mesh.positions == nullptr || mesh.indices == nullptr) {
                 LOG_ERROR("voxelCollision: mesh view has a null buffer");
@@ -203,7 +204,12 @@ namespace physics {
             JPH::MeshShapeSettings settings(std::move(vertices), std::move(triangles));
             settings.SetEmbedded();
 
-            settings.Sanitize();
+            // The indexed constructor already sanitizes. An iso-level touch
+            // can collapse every emitted triangle to a point or edge.
+            if (settings.mIndexedTriangles.empty()) {
+                if (noArea) *noArea = true;
+                return {};
+            }
 
             const JPH::ShapeSettings::ShapeResult result = settings.Create();
             if (result.HasError()) {
@@ -289,8 +295,8 @@ namespace physics {
         return impl && install(key, cookMesh(mesh, impl->desc.maxTrianglesPerChunk));
     }
 
-    std::shared_ptr<const CookedChunk> VoxelCollisionBridge::cook(const ChunkMeshView& mesh) {
-        return cookMesh(mesh, VoxelCollisionBridgeDesc{}.maxTrianglesPerChunk);
+    std::shared_ptr<const CookedChunk> VoxelCollisionBridge::cook(const ChunkMeshView& mesh, bool* noArea) {
+        return cookMesh(mesh, VoxelCollisionBridgeDesc{}.maxTrianglesPerChunk, noArea);
     }
 
     size_t VoxelCollisionBridge::cookedBytes(const std::shared_ptr<const CookedChunk>& chunk) {
@@ -370,6 +376,34 @@ namespace physics {
         impl->stats.trianglesResident += triangleCount;
         impl->chunks.emplace(key, entry);
         return true;
+    }
+
+    void VoxelCollisionBridge::wakeBounds(Double3 low, Double3 high) {
+        if (!impl) return;
+        const JPH::AABox bounds(JPH::Vec3(toJolt(low)), JPH::Vec3(toJolt(high)));
+        impl->bodyInterface().ActivateBodiesInAABox(bounds,
+            JPH::SpecifiedBroadPhaseLayerFilter(BroadPhaseLayers::kMoving), {});
+    }
+
+    void VoxelCollisionBridge::debugTriangles(const ChunkKey& key, Double3 centre, float radius,
+                                              std::vector<Float3>& vertices, size_t maxVertices) const {
+        if (!impl || vertices.size()+3>maxVertices) return;
+        const auto it=impl->chunks.find(key);
+        if (it==impl->chunks.end()) return;
+        const auto& bodies=impl->bodyInterface();
+        const auto id=it->second.bodyId;
+        const auto shape=bodies.GetShape(id);
+        const auto p=JPH::Vec3(toJolt(centre)), r=JPH::Vec3::sReplicate(radius);
+        JPH::Shape::GetTrianglesContext context;
+        shape->GetTrianglesStart(context,JPH::AABox(p-r,p+r),JPH::Vec3(bodies.GetPosition(id)),
+                                 JPH::Quat::sIdentity(),JPH::Vec3::sReplicate(1.f));
+        JPH::Float3 batch[3*64];
+        while (vertices.size()+3<=maxVertices) {
+            const int count=shape->GetTrianglesNext(context,64,batch);
+            if (!count) break;
+            for (int i=0;i<3*count && vertices.size()+3<=maxVertices;i+=3)
+                for (int j=i;j<i+3;++j) vertices.emplace_back(batch[j].x,batch[j].y,batch[j].z);
+        }
     }
 
     void VoxelCollisionBridge::releaseChunk(const ChunkKey& key) {

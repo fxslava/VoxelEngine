@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <optional>
+#include <unordered_map>
 
 namespace physics {
     enum class TerrainOccupancy { Missing, Empty, Solid, Mesh };
@@ -64,7 +65,7 @@ namespace physics {
     // Only the owner touches the installed world, between fixed steps and queries.
     class TerrainPublication {
     public:
-        static constexpr size_t maxPages = 512;
+        static constexpr size_t maxPages = 1024;
         static constexpr size_t maxOutstanding = 8;
         static constexpr size_t maxPerStep = 4;
 
@@ -89,6 +90,7 @@ namespace physics {
             const auto index = find(key);
             if (index == count) {
                 if (count == maxPages) return false;
+                lookup.emplace(key,count);
                 pages[count++] = Page{key};
             }
             auto& page = pages[index];
@@ -126,11 +128,17 @@ namespace physics {
         // Old jobs still own resources until the worker reports completion.
         void withdraw(const ChunkKey& key) {
             const auto index = find(key);
-            if (index != count) pages[index] = pages[--count];
+            if (index == count) return;
+            lookup.erase(key);
+            if (index != --count) {
+                pages[index] = pages[count];
+                lookup.at(pages[index].key) = index;
+            }
         }
 
         void replaceScene() {
             ++epoch;
+            lookup.clear();
             count = 0;
         }
 
@@ -188,10 +196,19 @@ namespace physics {
             bool superseded = false;
         };
 
+        // The owner checks each wanted page every display frame. An index
+        // keeps that sweep linear as the preparation radius grows.
+        struct KeyHash {
+            size_t operator()(const ChunkKey& k) const {
+                return uint32_t(k.x)*73856093u ^ uint32_t(k.y)*19349663u ^
+                       uint32_t(k.z)*83492791u ^ k.lod*2654435761u;
+            }
+        };
+        std::unordered_map<ChunkKey,size_t,KeyHash> lookup;
+
         size_t find(const ChunkKey& key) const {
-            for (size_t i = 0; i < count; ++i)
-                if (pages[i].key == key) return i;
-            return count;
+            const auto it=lookup.find(key);
+            return it==lookup.end() ? count : it->second;
         }
 
         Page* owner(const TerrainTicket& ticket) {

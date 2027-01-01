@@ -14,6 +14,7 @@
 #include "editor/startupSplash.h"
 #include "editor/panels/loadingOverlay.h"
 #ifdef VOXEL_DX12_ONLY
+#include "editor/driveRuntime.h"
 #include "editor/dx12EditorWorld.h"
 #include "editor/placer.h"
 #else
@@ -396,6 +397,7 @@ namespace editor {
 #ifdef VOXEL_DX12_ONLY
         Dx12EditorWorld voxelWorld;
         placement::Placer placer;
+        DriveRuntime driving;
 #else
         EditorPhysics physicsRuntime;
 

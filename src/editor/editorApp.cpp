@@ -157,6 +157,7 @@ namespace editor {
         editorUI.hierarchy().modelQuery.shutdown();
 #ifdef VOXEL_DX12_ONLY
         editorUI.materialPanel().band.shutdown();
+        driving.stop(camera);
         placer.shutdown();
 #endif
         contact.shutdown();
@@ -344,6 +345,13 @@ namespace editor {
         contact.capture = [this](const compute::svo::CsgTree& tree) {
             return voxelWorld.captureBakeSampler(scene.registry(),tree);
         };
+#ifdef VOXEL_DX12_ONLY
+        driving.ground.capture=contact.capture;
+        scene.setPostLoadHook([this](entt::registry&, const std::string& path) {
+            driving.stop(camera);
+            driving.loaded(path);
+        });
+#endif
         voxelizeService.setSamplerFactory([this](bool live) { return terrainSampler(live); }, &terrainPanel);
 
         editorUI.viewportControls().bindBrushes(terrainPanel.controller());
@@ -542,6 +550,7 @@ namespace editor {
         playPending = true;
 #endif
 #else
+        driving.loaded(scene.currentPath());
         voxelWorld.attach(context, scene.registry());
         renderer.initializePipelines(renderer.getAssets(), context.voxelRenderer);
         const bool stockMountain = scene.registry().ctx().contains<material::MountainSample>() &&
@@ -804,6 +813,12 @@ namespace editor {
 #ifdef VOXEL_DX12_ONLY
         // A replay owns only this editor's input queue. Leave the OS pointer free.
         if (sectionReplay().enabled()) return;
+        if (driving.frame.possessed) {
+            context.input=nullptr;
+            setCursorConfined(!runOptions.headless && driving.ui.captured() &&
+                              GetForegroundWindow()==mainWindow.getHandle());
+            return;
+        }
 #endif
         setCursorConfined(cameraDrag != CameraDrag::None);
     }
@@ -1741,6 +1756,15 @@ namespace editor {
         // than the headless route, and letting the route win would leave the replay with
         // no way to be exercised unattended at all.
 #ifdef VOXEL_DX12_ONLY
+        if (driving.externalCamera()) {
+            cameraDrag=CameraDrag::None;
+            editorUI.setCameraDrivenElsewhere(true,"Eject with F8 to inspect the vehicle.");
+            renderer.setGrassSettings(editorUI.grassSettings());
+            renderer.setCamera(camera.getViewMatrix(),camera.getProjectionMatrix());
+            renderer.setGridSettings(editorUI.gridSettings());
+            renderer.setViewMode(editorUI.viewportControls().renderMode());
+            return;
+        }
         constexpr bool replayDriven = false;
 #else
         const bool replayDriven   = applyTraceReplay();
@@ -2096,6 +2120,7 @@ namespace editor {
 #ifdef VOXEL_DX12_ONLY
                 if (collection::testing()) collection::replayInput(renderer,int(frameCount+1));
                 else if (sectionReplay().enabled()) sectionReplay().input(frameCount,renderer,editorUI.viewportControls());
+                if (runOptions.headless) driving.enqueueKeys(frameCount);
                 if (exerciseResize) resizeReplay.input(renderer,editorUI.viewportControls(),frameCount);
                 if(ParameterReplay::mode()) {
                     inputUs=clockUs();
@@ -2107,18 +2132,35 @@ namespace editor {
             }
 
             editorUI.setSceneTexture(renderer.getSceneTextureId());
+#ifdef VOXEL_DX12_ONLY
+            DriveAction driveAction=DriveAction::None;
+            if(driving.frame.running && scene.currentPath().empty() && !driving.settings.track)
+                driving.stop(camera);
+            editorUI.setMode(driving.frame.possessed?EditorMode::Play:EditorMode::Edit);
+#endif
 
             {
                 PROFILE_CPU("Editor UI (build)");
                 terrainPanel.prepareInput(scene,runOptions.exerciseSculpt);
                 EditorContext input;
                 input.frame = frameCount;
+#ifdef VOXEL_DX12_ONLY
+                input.captured=driving.frame.possessed;
+#endif
                 input.busy = terrainPanel.busy() || terrainScript.busy();
                 input.brushReady = terrainPanel.brushReady();
                 input.tool = terrainPanel.toolId();
                 if(const auto title=wave6::readout::label())
                     drawFlightPlayer(renderer.getSceneTextureId(),title,mainWindow.getHandle());
                 else editorUI.render(camera.getViewMatrix(), camera.getProjectionMatrix(), input);
+#ifdef VOXEL_DX12_ONLY
+                if((!runOptions.headless || driving.ui.replayKeys) && !wave6::readout::label()) {
+                    auto& panel=editorUI.viewportControls();
+                    driving.ui.viewport(panel.imageOrigin(),editorUI.viewport().isVisible()?panel.imageExtent():ImVec2{},editorUI.viewport().hovered);
+                    driveAction=driving.ui.draw(driving.settings,driving.frame,camera);
+                    if((input.busy || scene.fileBusy()) && !driving.frame.running) driveAction=DriveAction::None;
+                }
+#endif
                 // --exit-after-frame selects headless even for a UI layout replay.
                 if (!runOptions.headless || collection::testing()) voxelizeService.drawLayers();
             }
@@ -2139,7 +2181,12 @@ namespace editor {
                         throw std::runtime_error("Brush reference validation failed");
                     brushDispatch=compute::svo::makeTerrainDispatch(brushDevice,renderer.getDevice()->integratedProfile());
                 }
-                if (runOptions.terrainScript.empty()) processSculptInput(frameCount,inputUs);
+                if (runOptions.terrainScript.empty()) {
+#ifdef VOXEL_DX12_ONLY
+                    if(!driving.frame.possessed)
+#endif
+                        processSculptInput(frameCount,inputUs);
+                }
                 else if (frameCount >= 12 && !scene.fileBusy() && voxelWorld.snapshotReady()) {
                     try {
                         auto& eye=runOptions.headlessEye;
@@ -2190,7 +2237,10 @@ namespace editor {
                     *renderer.getAssets(),editorUI.shortcuts(),editorUI.hierarchy().modelQuery.capture,
                     terrainPanel.busy() || (!geometryReplay && !runOptions.terrainScript.empty()) || editorUI.mode()!=EditorMode::Edit);
 #endif
-                processEditorActions();
+#ifdef VOXEL_DX12_ONLY
+                if(!driving.frame.possessed)
+#endif
+                    processEditorActions();
 #ifdef VOXEL_DX12_ONLY
                 parameters.check(frameCount,scene,undoHistory,editorUI.viewportControls());
                 if(sectionReplay().enabled() && std::getenv("ISOLITH_PLACER_INPUT") &&
@@ -2241,6 +2291,9 @@ namespace editor {
                 PROFILE_CPU("Play mode + camera");
 #ifndef VOXEL_DX12_ONLY
                 updatePlayMode(ImGui::GetIO().DeltaTime);
+#else
+                driving.tick(nativeDevice(),*renderer.getAssets(),scene,camera,driveAction,ImGui::GetIO().DeltaTime,
+                             frameCount,runOptions.headless,runOptions.autoPlay,voxelWorld.geometryStats().resident);
 #endif
 
                 updateCamera(frameCount);
@@ -2475,7 +2528,14 @@ namespace editor {
                     / ("frame-" + std::to_string(frame) + ".png")).string());
             }
 
-            if (!renderer.render(scene.registry())) {
+#ifdef VOXEL_DX12_ONLY
+            driving.submit(scene);
+#endif
+            const bool presented=renderer.render(scene.registry());
+#ifdef VOXEL_DX12_ONLY
+            driving.retire(scene);
+#endif
+            if (!presented) {
                 LOG_ERROR("[Editor] Present failed{} â€” shutting down.",
                           renderer.isDeviceLost() ? " (device lost)" : "");
                 if (!frameCount) bootStage = BootStage::Failed;

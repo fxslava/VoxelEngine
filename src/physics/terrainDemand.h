@@ -24,6 +24,11 @@ namespace physics {
         // Exact candidate keys that need one further split for topology.
         // At most 512 hints. Ignored in baseline mode and outside the plan.
         std::vector<ChunkKey> refine;
+        // A nonzero prediction radius selects fixed L0 driving coverage.
+        // reach bounds omnidirectional preparation. Only the braking corridor
+        // extends beyond it, capped by prediction even for vertical motion.
+        double prediction = 0;
+        double detail = 16;
     };
 
     struct DemandPage {

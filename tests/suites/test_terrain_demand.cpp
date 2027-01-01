@@ -170,6 +170,54 @@ namespace {
         EXPECT_TRUE(contains(plan, {121,9,6,0}));
     }
 
+    TEST(TerrainDemand, DrivingUsesFixedResolutionAndBrakingCorridorNotViewDirection) {
+        // 16 m pages and a body centred in page 10 in each dimension.
+        const DemandGrid grid{{0,0,0},{512,512,512},.5};
+        DemandPolicy p;
+        p.prediction=128;
+        p.reach=64;
+        p.detail=16;
+        p.maxPages=1024;
+        DemandBody car{{168,168,168},{},{2,2,2}};
+        const auto parked=planTerrainDemand(grid,{car},p);
+        ASSERT_EQ(parked.status,Status::Complete);
+        EXPECT_TRUE(contains(parked,{14,10,10,0}));
+        EXPECT_FALSE(contains(parked,{17,10,10,0}));
+
+        car.velocity.x=40;
+        const auto driving=planTerrainDemand(grid,{car},p);
+        ASSERT_EQ(driving.status,Status::Complete);
+        EXPECT_TRUE(contains(driving,{17,10,10,0}));
+        EXPECT_FALSE(contains(driving,{10,10,17,0}));
+        EXPECT_FALSE(contains(driving,{19,10,10,0}));
+        for (const auto& page:driving.pages) EXPECT_EQ(page.key.lod,0u);
+        car.velocity={0,-40,0};
+        const auto falling=planTerrainDemand(grid,{car},p);
+        EXPECT_TRUE(contains(falling,{10,3,10,0}));
+        EXPECT_FALSE(contains(falling,{17,10,10,0}));
+        car.velocity={40,0,40};
+        const auto diagonal=planTerrainDemand(grid,{car},p);
+        EXPECT_TRUE(contains(diagonal,{15,10,15,0}));
+        EXPECT_FALSE(contains(diagonal,{15,10,10,0}));
+    }
+
+    TEST(TerrainDemand, DrivingBudgetKeepsEveryCornerOwnerAheadOfPrediction) {
+        DemandPolicy p;
+        p.prediction=128;
+        p.reach=64;
+        p.maxPages=8;
+        const auto plan=planTerrainDemand(mountain,{{{0,75,0},{40,-8,0},{2,2,2}}},p);
+        ASSERT_EQ(plan.status,Status::Exhausted);
+        ASSERT_EQ(plan.pages.size(),8u);
+        for (int i=0;i<8;++i)
+            EXPECT_TRUE(contains(plan,{63+(i&1),7+((i>>1)&1),63+(i>>2),0}));
+        p.prediction=63;
+        EXPECT_EQ(planTerrainDemand(mountain,{},p).status,Status::Invalid);
+        p.prediction=128;
+        p.maxPages=1025;
+        EXPECT_EQ(planTerrainDemand(mountain,{},p).status,Status::Invalid);
+    }
+
     TEST(TerrainDemand, InvalidInputCannotProveEmptyCoverage) {
         DemandBody invalid{};
         invalid.velocity.x = std::numeric_limits<double>::quiet_NaN();

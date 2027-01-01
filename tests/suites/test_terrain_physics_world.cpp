@@ -54,6 +54,12 @@ TEST(TerrainPhysicsWorld, SphereRestsOnInstalledTrianglesAndFallsAfterRemoval) {
     ASSERT_TRUE(first);
     ASSERT_EQ(pages.publish(*first, TerrainOccupancy::Mesh, install), TerrainPublishResult::Installed);
     ASSERT_EQ(terrain.getStats().trianglesResident, 2u);
+    std::vector<Float3> visible;
+    terrain.debugTriangles(key,falling.centre,8,visible,6);
+    ASSERT_EQ(visible.size(),6u);
+    for (auto v:visible) EXPECT_NEAR(v.y,mesh.origin.y,.001);
+    terrain.debugTriangles(key,falling.centre,8,visible,6);
+    EXPECT_EQ(visible.size(),6u);
 
     BodyDesc sphere;
     sphere.radius = 0.5f;
@@ -80,7 +86,7 @@ TEST(TerrainPhysicsWorld, SphereRestsOnInstalledTrianglesAndFallsAfterRemoval) {
     ASSERT_EQ(pages.publish(*latest, TerrainOccupancy::Empty, install), TerrainPublishResult::Installed);
     EXPECT_FALSE(terrain.hasChunk(key));
     EXPECT_EQ(world.getBodyCount(), 1u);
-    world.activateBody(body);
+    terrain.wakeBounds({-250,-5,-500},{-242,0,-492});
     for (int step = 0; step < 30; ++step) world.step(world.getFixedTimeStep());
     ASSERT_TRUE(world.getBodyState(body, state));
     EXPECT_LT(state.position.y, mesh.origin.y);
@@ -120,6 +126,15 @@ namespace {
                                                 indices, std::size(indices), {0, 0, z}});
         }
     };
+
+    TEST_F(TerrainSweep, IsoCornerTouchIsDistinctFromACookFailure) {
+        const float vertices[][3] = {{1,1,1},{1,1,1},{1,1,1}};
+        const uint32_t indices[] = {0,1,2};
+        bool noArea = false;
+        EXPECT_FALSE(VoxelCollisionBridge::cook({vertices,3,sizeof(vertices[0]), indices,3,{}}, &noArea));
+        EXPECT_TRUE(noArea);
+        ASSERT_TRUE(tunnel(0));
+    }
 
     TEST_F(TerrainSweep, CameraOnlyPublicationReclaimsBroadPhaseNodesWithoutStepping) {
         // Keep a small moving window of tunnel pages. Removing older bodies

@@ -132,9 +132,16 @@ class Workers {
             for (float& x : vertex) x *= float(t.step);
         std::vector<uint32_t> indices(vertices.size());
         std::iota(indices.begin(),indices.end(),0u);
+        bool noArea = false;
         r.shape = VoxelCollisionBridge::cook({vertices.data(),vertices.size(),sizeof(vertices[0]),
-                                             indices.data(),indices.size(),t.origin});
-        if (!r.shape) return;
+                                             indices.data(),indices.size(),t.origin}, &noArea);
+        if (!r.shape) {
+            // A field with no negative distance from the solid side of
+            // iso 127 and no surface area has no traversable interior.
+            // Keep mixed or failed cooks guarded.
+            if (noArea && *range.first == 127) r.kind = Occupancy::Solid;
+            return;
+        }
         r.kind = Occupancy::Mesh;
         r.field = std::move(samples);
     }
@@ -223,6 +230,7 @@ struct Page {
     uint64_t rawRevision=0, token=0;
     size_t bytes = 0;
     uint64_t retryAfter = 0;
+    double priority = 0;
     std::unique_ptr<CollisionSamples> field;
     uint64_t frame = 0;
     bool solid(Double3 local) const {
@@ -367,6 +375,11 @@ struct TerrainContact::Runtime {
     uint64_t terrainVersion=0, editVersion=0;
     double totalMs=0, maxMs=0;
     uint64_t cancelled=0;
+    bool driving=false, validPlan=false;
+    size_t byteLimit=residentLimit;
+    DriveStats drive{};
+    double insertMs=0, queueSum=0;
+    unsigned completed=0;
     double gateMs=0, publishMs=0, peakGateMs=0, peakCpuMs=0, peakFrameMs=0;
     double peakFenceMs=0, peakQueueMs=0;
     auto publicationLock() {
@@ -388,13 +401,22 @@ struct TerrainContact::Runtime {
     double accumulator=0, routeSpeed=15;
     Workers workers; // join and destroy all pending shapes before closing Jolt
 
-    bool init(void* device) {
+    bool init(void* device,int hz=0) {
         PhysicsEngineDesc config;
         config.numThreads=1;
-        config.maxBodies=1024;
+        driving=hz!=0;
+        config.maxBodies=driving?4096:1024;
         config.createDefaultGroundPlane=false;
-        if (!world.initialize(config) || !bridge.initialize(world,{.6f,0.f,0,32768})) return false;
+        if (driving) config.fixedTimeStep=1.f/float(hz);
+        if (!world.initialize(config) || !bridge.initialize(world,{driving?.9f:.6f,0.f,0,32768})) return false;
         world.setUniformGravity({0,-9.81f,0});
+#ifdef VOXEL_DX12_ONLY
+        native=static_cast<ID3D12Device*>(device);
+#endif
+        if (driving) {
+            if (device) workers.start(device);
+            return true;
+        }
         if (auto* mode=std::getenv("ISOLITH_CONTACT")) {
             policy.nested=std::string_view(mode)!="baseline";
             adaptive=std::string_view(mode)=="adaptive";
@@ -418,12 +440,23 @@ struct TerrainContact::Runtime {
             localProbe=std::string_view(mode)=="local";
         }
         LOG_INFO("[Contact] Jolt initialized fixedHz={} defaultPlane=false",1.f/world.getFixedTimeStep());
-#ifdef VOXEL_DX12_ONLY
-        native=static_cast<ID3D12Device*>(device);
-#endif
         workers.start(device);
         return true;
     }
+    bool bind(const SceneEdits& edits, const core::GlobalVoxelSettings& settings,
+              const compute::svo::VoxelEditGrid& g, EditorScene& scene, size_t layerCount) {
+        if (source==edits && grid.pitch==g.pitch && grid.low.x==g.originX &&
+            grid.low.y==g.originY && grid.low.z==g.originZ && grid.high.x==settings.worldMax.x &&
+            grid.high.y==settings.worldMax.y && grid.high.z==settings.worldMax.z) return false;
+        clear();
+        source=edits;
+        const auto hi=settings.worldMax;
+        grid={{g.originX,g.originY,g.originZ},{hi.x,hi.y,hi.z},g.pitch};
+        LOG_INFO("[Contact] binding scene={} voxelLayers={} terrainRevision={} pitch={}",
+                 scene.currentPath(),layerCount,edits->terrain().generation(),g.pitch);
+        return true;
+    }
+
     void clear() {
         resetBall();
         replacements=0;
@@ -440,6 +473,32 @@ struct TerrainContact::Runtime {
         model=compute::svo::CsgTree{};
         source.reset();
         bytes=0;
+        validPlan=false;
+    }
+
+    // Reclaim less urgent payloads before installing a closer surface. Never
+    // remove support from a current sweep for lookahead. Resetting ownership
+    // also invalidates any in-flight ticket for the victim.
+    void makeRoom(size_t extra, double priority) {
+        while (bytes+extra>byteLimit) {
+            auto victim=pages.end();
+            for (auto it=pages.begin();it!=pages.end();++it) {
+                const auto& page=it->second;
+                if (page.bytes && page.priority>priority &&
+                    (victim==pages.end() || page.priority>victim->second.priority))
+                    victim=it;
+            }
+            if (victim==pages.end()) return;
+            auto& page=victim->second;
+            bytes-=page.bytes;
+            page.bytes=0;
+            page.field.reset();
+            page.retryAfter=frame+60;
+            bridge.releaseChunk(victim->first);
+            publication.withdraw(victim->first);
+            publication.demand(victim->first,page.token);
+            ++drive.evictions;
+        }
     }
 
     void publish() {
@@ -451,11 +510,15 @@ struct TerrainContact::Runtime {
             // An obsolete job from an earlier scene cannot mutate a new key.
             auto gate=publicationLock();
             if (p!=pages.end()) observe(key,p->second,false);
+            const size_t cost=VoxelCollisionBridge::cookedBytes(r.shape)+(r.field?sizeof(CollisionSamples):0);
+            if (driving && p!=pages.end() && publication.current(r.ticket) &&
+                cost<=byteLimit && cost>p->second.bytes)
+                makeRoom(cost-p->second.bytes,p->second.priority);
+            const auto insertStart=Clock::now();
             const auto status=publication.publish(r.ticket,r.kind,[&](const auto&,Occupancy kind) {
                 if (p==pages.end()) return false;
                 auto& page=p->second;
-                const size_t cost=VoxelCollisionBridge::cookedBytes(r.shape)+(r.field?sizeof(CollisionSamples):0);
-                if (bytes-page.bytes+cost>residentLimit) return false;
+                if (bytes-page.bytes+cost>byteLimit) return false;
                 if (kind==Occupancy::Mesh) {
                     if (!bridge.install(key,r.shape)) return false;
                 } else bridge.releaseChunk(key);
@@ -465,6 +528,11 @@ struct TerrainContact::Runtime {
                     ++replacements;
                     BodyState body;
                     Double3 a,b;
+                    if (driving && terrainPageBounds(grid,key,a,b)) {
+                        // Suspension contacts can be below the chassis AABB.
+                        constexpr Double3 margin{2.,2.,2.};
+                        bridge.wakeBounds(minus(a,margin),plus(b,margin));
+                    }
                     if (ball.isValid() && world.getBodyState(ball,body) && !body.isActive &&
                         terrainPageBounds(grid,key,a,b)) {
                         const auto point=body.position;
@@ -481,7 +549,11 @@ struct TerrainContact::Runtime {
                 page.changes={};
                 return true;
             });
+            insertMs+=elapsedMs(insertStart);
             gate.unlock();
+            ++completed;
+            queueSum+=r.queuedMs;
+            drive.generateMs+=r.ms;
             peakFenceMs=std::max(peakFenceMs,r.fenceMs);
             peakQueueMs=std::max(peakQueueMs,r.queuedMs);
             if (status==TerrainPublishResult::Failed) {
@@ -534,11 +606,15 @@ struct TerrainContact::Runtime {
             bridge.releaseChunk(it->first);
             publication.withdraw(it->first);
             bytes-=it->second.bytes;
+            if (driving && it->second.token) ++drive.evictions;
             it=pages.erase(it);
         }
         size_t refreshed=0, retained=0;
         for (const auto& d:wanted.pages) {
             auto [entry,added]=pages.try_emplace(d.key);
+            entry->second.priority=d.distance;
+            if (driving && d.distance==0 && !added && entry->second.retryAfter>frame+15)
+                entry->second.retryAfter=0;
             const auto prior=entry->second.token;
             if (added || changed || modelChanged)
                 observe(d.key,entry->second,dirty(d.key));
@@ -550,6 +626,7 @@ struct TerrainContact::Runtime {
         if (modelChanged && useRoute)
             LOG_INFO("[Contact] model frame={} refreshed={} retained={} global={}",
                      frame,refreshed,retained,globalChange);
+        if (driving && bytes>byteLimit) makeRoom(0,0);
         const auto beforePublish=Clock::now();
         cancelled+=workers.cancelObsolete(publication);
         publish();
@@ -558,6 +635,14 @@ struct TerrainContact::Runtime {
         for (const auto& d:wanted.pages) {
             auto state=publication.state(d.key);
             if (state.guarded || state.stale) ++missing;
+            if (driving) {
+                if (state.stale) ++drive.stale;
+                if (state.installed!=Occupancy::Missing) ++drive.resident;
+                if (!state.stale && !state.guarded) {
+                    ++drive.hits;
+                    continue;
+                }
+            }
             if (publication.outstanding()==TerrainPublication::maxOutstanding ||
                 pages.at(d.key).retryAfter>frame) continue;
             const bool live=needsSnapshot(d.key);
@@ -618,7 +703,14 @@ struct TerrainContact::Runtime {
                         return false;
                     }
                     const Double3 origin=plus(grid.low,scale({double(x),double(y),double(z)},32*step));
-                    if (s.installed==Occupancy::Solid || it->second.solid(scale(minus(p,origin),1/step)) ||
+                    // A car's conservative suspension envelope can overlap a
+                    // wholly solid neighbour. It is the centre that must be in air.
+                    auto inside=[&](Double3 point) {
+                        auto v=minus(point,origin);
+                        return v.x>=0 && v.y>=0 && v.z>=0 && v.x<32*step && v.y<32*step && v.z<32*step;
+                    };
+                    if ((s.installed==Occupancy::Solid && (!driving || inside(p) || (checkEnd && inside(q)))) ||
+                        it->second.solid(scale(minus(p,origin),1/step)) ||
                         (checkEnd && it->second.solid(scale(minus(q,origin),1/step)))) {
                         if (reason) *reason=Status::Embedded;
                         return false;
@@ -754,6 +846,112 @@ TerrainContact::TerrainContact()=default;
 TerrainContact::~TerrainContact()=default;
 void TerrainContact::shutdown() { runtime.reset(); }
 
+bool TerrainContact::startDriving(void* device,int hz) {
+    if (runtime || hz<=0) return false;
+    auto r=std::make_unique<Runtime>();
+    if (!r->init(device,hz)) return false;
+    runtime=std::move(r);
+    return true;
+}
+
+PhysicsEngine& TerrainContact::driveWorld() { return runtime->world; }
+
+DriveStats TerrainContact::prepareDrive(EditorScene& scene,const std::vector<DemandBody>& bodies,
+                                        const DriveBudget& budget) {
+    if (!runtime || !runtime->driving) return {};
+    auto& s=*runtime;
+    s.validPlan=false;
+    auto& registry=scene.registry();
+    auto edits=editsOf(registry);
+    const auto settings=core::SceneSerializer::voxelSettingsOf(registry);
+    const auto g=edits ? edits->terrain().grid() : compute::svo::VoxelEditGrid{};
+    const auto layers=registry.view<core::VoxelLayerComponent>();
+#ifdef VOXEL_DX12_ONLY
+    const bool unsupported=!s.native || layers.size()!=dxcompute::Density::sources(registry).size();
+#else
+    const bool unsupported=!layers.empty();
+#endif
+    if (!edits || !(g.pitch>0) || unsupported || !settings.heightmapUri.empty() || bodies.empty()) {
+        if (s.source) s.clear();
+        return {};
+    }
+    s.bind(edits,settings,g,scene,layers.size());
+    s.centre=bodies.front().centre;
+    s.syncModel(registry,settings,capture);
+
+    auto& d=s.drive;
+    d.generateMs=0;
+    d.stale=d.resident=s.completed=0;
+    s.gateMs=s.insertMs=s.queueSum=0;
+    s.byteLimit=size_t(std::clamp(budget.memoryMB,8,1024))<<20;
+    s.policy.maxPages=size_t(std::clamp(budget.pages,32,int(TerrainPublication::maxPages)));
+    s.policy.detail=std::clamp(double(budget.detail),1.,200.);
+    s.policy.reach=std::clamp(double(budget.prepared),s.policy.detail,200.);
+    s.policy.prediction=std::clamp(double(budget.predictive),s.policy.reach,400.);
+    s.validPlan=s.plan(bodies);
+    d.generateMs/=std::max(1u,s.completed);
+    d.queueMs=s.queueSum/std::max(1u,s.completed);
+    d.insertMs=s.insertMs;
+    d.rejected=s.publication.rejected()+s.cancelled;
+    d.pending=unsigned(s.publication.outstanding());
+    d.missing=unsigned(s.missing)-d.stale;
+    d.bytes=s.bytes;
+    d.ready=s.validPlan && std::all_of(bodies.begin(),bodies.end(),[&](const auto& b) {
+        return driveCovered(b,s.world.getFixedTimeStep());
+    });
+    return d;
+}
+
+bool TerrainContact::driveCovered(const DemandBody& body,double seconds) const {
+    if (!runtime || !runtime->validPlan || !std::isfinite(seconds) || seconds<0) return false;
+    auto& s=*runtime;
+    auto gate=s.publicationLock();
+    const auto next=plus(body.centre,scale(body.velocity,seconds));
+    // Include possible fall from rest and collision skin in the swept envelope.
+    const double fall=9.81*seconds*seconds;
+    const auto extent=plus(body.halfExtent,{.05,.05+fall,.05});
+    if (!std::isfinite(length(next)+length(extent)) || extent.x<0 || extent.y<0 || extent.z<0)
+        return false;
+    return s.covered(body.centre,next,extent,false);
+}
+
+Double3 TerrainContact::clipCamera(Double3 from,Double3 to) const {
+    if (!runtime || !runtime->validPlan) return to;
+    const auto delta=minus(to,from);
+    auto hit=runtime->bridge.moveCapsule(from,delta,.16f,0.f);
+    if (!hit.blocked) return hit.position;
+    // moveCapsule slides along the obstacle. Keep the chase camera on its
+    // requested sightline instead, stopping just before the first obstruction.
+    double lo=0, hi=1;
+    for (int i=0;i<8;++i) {
+        const double f=(lo+hi)*.5;
+        if (runtime->bridge.moveCapsule(from,scale(delta,f),.16f,0.f).blocked) hi=f;
+        else lo=f;
+    }
+    return plus(from,scale(delta,lo));
+}
+
+void TerrainContact::driveDebug(std::vector<DrivePage>& pages,std::vector<DriveLine>& lines,
+                                bool triangles) const {
+    pages.clear();
+    lines.clear();
+    if (!runtime || !runtime->validPlan) return;
+    const auto& s=*runtime;
+    std::vector<Float3> vertices;
+    for (const auto& [key,page]:s.pages) {
+        DrivePage p;
+        if (!terrainPageBounds(s.grid,key,p.low,p.high)) continue;
+        const auto state=s.publication.state(key);
+        p.ready=!state.guarded && !state.stale;
+        p.stale=state.stale;
+        pages.push_back(p);
+        if (triangles && page.field && page.priority<=10)
+            s.bridge.debugTriangles(key,s.centre,8.f,vertices,12000);
+    }
+    for (size_t i=0;i<vertices.size();i+=3)
+        for (size_t j=0;j<3;++j) lines.push_back({vertices[i+j],vertices[i+(j+1)%3]});
+}
+
 void TerrainContact::configure(bool headless) {
     // Preserve deterministic scripted camera playback unless explicitly testing contact.
     if (auto* mode=std::getenv("ISOLITH_CONTACT"))
@@ -877,18 +1075,10 @@ void TerrainContact::update(void* device,EditorScene& scene,EditorCamera& camera
     auto& s=*runtime;
     auto eye=camera.getPosition();
     const Double3 target{eye.x,eye.y,eye.z};
-    if (s.source!=edits || s.grid.pitch!=g.pitch || s.grid.low.x!=g.originX ||
-        s.grid.low.y!=g.originY || s.grid.low.z!=g.originZ || s.grid.high.x!=settings.worldMax.x ||
-        s.grid.high.y!=settings.worldMax.y || s.grid.high.z!=settings.worldMax.z) {
-        s.clear();
-        s.source=edits;
-        const auto hi=settings.worldMax;
-        s.grid={{g.originX,g.originY,g.originZ},{hi.x,hi.y,hi.z},g.pitch};
+    if (s.bind(edits,settings,g,scene,layers.size())) {
         s.centre=driven?target:start;
         s.goal=plus(s.centre,s.route);
         status=Status::Pending;
-        LOG_INFO("[Contact] binding scene={} voxelLayers={} terrainRevision={} pitch={}",
-                 scene.currentPath(),layers.size(),edits->terrain().generation(),g.pitch);
     }
     s.gateMs=s.publishMs=0;
     s.syncModel(registry,settings,capture);

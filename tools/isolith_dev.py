@@ -123,6 +123,8 @@ if not exist private mkdir private
         launcher = Path(__file__).resolve().with_name("w17_launch.ps1")
         (runtime / f"Launch{demo}.cmd").write_text(
             f'@echo off\n"{shell}" -NoProfile -File "{launcher}" -Demo {demo}\n', encoding="utf8")
+    from w19_package import launchers
+    launchers(runtime)
     from w17_vegetation import install
     install(runtime)
     print(len(inputs),'verified inputs',len(set(i['oid'] for i in inputs.values())),'distinct objects',runtime)

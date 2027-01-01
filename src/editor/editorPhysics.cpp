@@ -49,7 +49,7 @@ namespace editor {
     bool EditorPhysics::describeBody(const EditorScene& scene,
                                      entt::entity entity,
                                      physics::BodyDesc& out,
-                                     XMFLOAT3& outLocalCentre) const {
+                                     XMFLOAT3& outLocalCentre) {
         const entt::registry& world = scene.registry();
 
         const auto* authored = world.try_get<core::RigidBodyComponent>(entity);

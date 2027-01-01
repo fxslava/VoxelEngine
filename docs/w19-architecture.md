@@ -1,0 +1,9 @@
+# Wave 19 integration boundaries
+
+Audit of develop bf6b9680. Native EditorDx12 runs EditorApp and ImGui viewport input before extracting the camera and rendering. The legacy Play loop is CUDA-only. Do not copy its scene snapshot into a second world. EditorScene retains the flat EnTT registry, Euler transforms, SceneSerializer and journal. Runtime owns transient poses, possession, camera save/restore and a fixed clock. Stop discards transient objects. Authored CSG and journal edits including undo remain live. Camera and presentation run at display rate.
+
+Use the engine_physics private Jolt 5.5.0 dependency (23dadd0e603f1b321142d4c74df07fce85064989, MIT, tools/JoltPhysics-LICENSE.txt). Its double positions, worker pool, broadphase filters, body handles, primitive and mesh shapes and WheeledVehicleController avoid a second backend. Only engine_physics translation units include Jolt. Use SI, positive Y up, positive Z forward and XYZW quaternions. See w19-vehicle.md.
+
+TerrainContact already snapshots changed regions, emits halo-based triangles on private workers, cooks meshes, and validates tickets at publication. Mountain uses native frozen density, MountainCaves a journal. Extend this service for a separate driving instance with a single world and step owner, independent of capsule and visual Vista LOD/residency. Guard uncovered sweeps, including descent. Do not force visual pages or read back the presentation queue. Render rigid parts with separate matrices, outside authored serialization. Reuse cgltf for replacement geometry.
+
+Ownership in S01 only. Physics owns vehicle implementation and backend tests. Terrain owns TerrainContact and its streaming dependencies. Controls own driver UI and camera files. Integration owns shared interfaces, EditorApp, build, render and evidence. All builds and device runs serialized by integration.

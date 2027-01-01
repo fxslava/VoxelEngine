@@ -34,7 +34,7 @@ struct DriveFrame {
     uint64_t tick=0;
     double physicsMs=0, vehicleMs=0, frameCpuMs=0, divergence=0;
     unsigned activeBodies=0;
-    bool running=false, possessed=false, paused=false, recording=false, replaying=false;
+    bool parked=false, running=false, possessed=false, paused=false, recording=false, replaying=false;
     std::string message;
     std::vector<DrivePage> pages;
     std::vector<DriveLine> triangles;

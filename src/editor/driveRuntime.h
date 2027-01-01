@@ -15,6 +15,7 @@ public:
     DriveSettings settings;
     void loaded(const std::string& path);
     void stop(EditorCamera&);
+    void enqueueKeys(uint64_t index);
     void tick(void* device,core::AssetManager&,EditorScene&,EditorCamera&,DriveAction,double elapsed,
               uint64_t index,bool headless,bool autoPlay,unsigned visualPages);
     void submit(EditorScene&);

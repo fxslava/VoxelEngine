@@ -250,7 +250,7 @@ namespace {
             if (flag == L"--exercise-device-removal") { options.exerciseDeviceRemoval = true; continue; }
             if (flag == L"--exercise-authoring") { options.exerciseAuthoring = true; continue; }
             if (flag == L"--exercise-edits") { options.exerciseEdits = true; continue; }
-            if (flag != L"--no-feedback" && flag != L"--switch-scene" && flag != L"--scene" && flag != L"--headless" && flag != L"--headless-size" &&
+            if (flag != L"--play" && flag != L"--no-feedback" && flag != L"--switch-scene" && flag != L"--scene" && flag != L"--headless" && flag != L"--headless-size" &&
                 flag != L"--headless-camera" && flag != L"--headless-pitch" &&
                 flag != L"--headless-pivot" && flag != L"--exit-after-frame" &&
                 flag != L"--voxelize-layer" && flag != L"--voxelize-after" &&

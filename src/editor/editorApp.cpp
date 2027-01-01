@@ -2120,6 +2120,7 @@ namespace editor {
 #ifdef VOXEL_DX12_ONLY
                 if (collection::testing()) collection::replayInput(renderer,int(frameCount+1));
                 else if (sectionReplay().enabled()) sectionReplay().input(frameCount,renderer,editorUI.viewportControls());
+                if (runOptions.headless) driving.enqueueKeys(frameCount);
                 if (exerciseResize) resizeReplay.input(renderer,editorUI.viewportControls(),frameCount);
                 if(ParameterReplay::mode()) {
                     inputUs=clockUs();
@@ -2133,6 +2134,8 @@ namespace editor {
             editorUI.setSceneTexture(renderer.getSceneTextureId());
 #ifdef VOXEL_DX12_ONLY
             DriveAction driveAction=DriveAction::None;
+            if(driving.frame.running && scene.currentPath().empty() && !driving.settings.track)
+                driving.stop(camera);
             editorUI.setMode(driving.frame.possessed?EditorMode::Play:EditorMode::Edit);
 #endif
 
@@ -2151,7 +2154,7 @@ namespace editor {
                     drawFlightPlayer(renderer.getSceneTextureId(),title,mainWindow.getHandle());
                 else editorUI.render(camera.getViewMatrix(), camera.getProjectionMatrix(), input);
 #ifdef VOXEL_DX12_ONLY
-                if(!runOptions.headless && !wave6::readout::label()) {
+                if((!runOptions.headless || driving.ui.replayKeys) && !wave6::readout::label()) {
                     auto& panel=editorUI.viewportControls();
                     driving.ui.viewport(panel.imageOrigin(),editorUI.viewport().isVisible()?panel.imageExtent():ImVec2{},editorUI.viewport().hovered);
                     driveAction=driving.ui.draw(driving.settings,driving.frame,camera);

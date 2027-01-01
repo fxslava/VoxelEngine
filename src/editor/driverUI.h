@@ -12,6 +12,7 @@ class EditorCamera;
 class DriverUI {
 public:
     bool visible = false;
+    bool replayKeys = false;
     void sceneSpawn(const DriveSettings& settings) {
         terrainSpawn=settings.spawn;
         terrainYaw=settings.yaw;

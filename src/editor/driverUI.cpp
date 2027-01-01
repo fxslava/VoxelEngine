@@ -79,7 +79,7 @@ void DriverUI::camera(EditorCamera& view,const DriveFrame& frame,float dt,const 
         }
         // Avoid a hard stop when orbiting past a screen edge. Only warp the
         // interactive viewport, never an unattended route or a background app.
-        if (size.x>100 && size.y>100 && ImGui::IsMousePosValid() &&
+        if (!replayKeys && size.x>100 && size.y>100 && ImGui::IsMousePosValid() &&
             (io.BackendFlags&ImGuiBackendFlags_HasSetMousePos) &&
             (io.MousePos.x<topLeft.x+12 || io.MousePos.x>topLeft.x+size.x-12 ||
              io.MousePos.y<topLeft.y+12 || io.MousePos.y>topLeft.y+size.y-12))
@@ -136,7 +136,7 @@ DriveAction DriverUI::draw(DriveSettings& s,const DriveFrame& f,const EditorCame
         hasMouse=true;
         smooth=false;
     }
-    if (hasMouse) ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+    if (!replayKeys && hasMouse) ImGui::SetMouseCursor(ImGuiMouseCursor_None);
     auto* viewportWindow=ImGui::FindWindowByName("Viewport");
     if (viewportWindow && viewportWindow->Active && !viewportWindow->Hidden && size.x>0 && size.y>0) {
         overlay(s,f,view);
@@ -294,6 +294,7 @@ void DriverUI::diagnostics(DriveSettings& s,const DriveFrame& f,const EditorCame
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(waiting || f.paused?amber:mint),"%s",status);
         ImGui::SameLine();
         ImGui::TextDisabled("%d Hz   /   %s",s.hz,f.possessed?modes[cameraMode]:"Free camera");
+        if (f.parked) ImGui::TextDisabled("Parking brake on    W, S or Space releases it");
         if (!f.message.empty()) ImGui::TextWrapped("%s",f.message.c_str());
         if (ImGui::BeginTabBar("DriveTabs")) {
             if (ImGui::BeginTabItem("Live")) {
@@ -418,12 +419,13 @@ void DriverUI::overlay(const DriveSettings& settings,const DriveFrame& f,const E
         if (debug.contacts) dot(w.point,mint,4);
     }
     char info[160];
-    const char* state=f.paused?"PAUSED":!f.collision.ready?"PREPARING":f.recording?"REC":f.replaying?"REPLAY":f.possessed?"PLAY":"SIM";
+    const char* state=f.paused?"PAUSED":!f.collision.ready?"PREPARING":f.recording?"REC":f.replaying?"REPLAY":f.parked?"PARK":f.possessed?"PLAY":"SIM";
     std::snprintf(info,sizeof(info),"%s    %.0f km/h    G%d    %.0f rpm    %s",state,std::abs(v.speed)*3.6,v.gear,v.rpm,
                   f.possessed?modes[cameraMode]:"Free camera");
     auto badge=[&](const char* text,float y,ImU32 color) {
         const auto extent=ImGui::CalcTextSize(text);
-        const float x=topLeft.x+size.x-extent.x-20;
+        float x=topLeft.x+size.x-extent.x-20;
+        if(visible && size.x>700) x-=145;
         pen->AddRectFilled({x-8,y-5},{x+extent.x+8,y+extent.y+5},IM_COL32(10,15,20,225),4);
         pen->AddText({x,y},color,text);
     };

@@ -1425,7 +1425,8 @@ namespace editor {
             const ViewportState& view = viewportPanel.state();
 
 #ifdef VOXEL_DX12_ONLY
-            if(terrain && viewportPanel.isSculptMode()) {
+            if(currentMode==EditorMode::Play) ImGui::TextColored(rgba(89,225,207),"Driving");
+            else if(terrain && viewportPanel.isSculptMode()) {
                 if(viewportPanel.isFieldMode()) {
                     auto d=core::fields::library().get(viewportPanel.brushOwner().paint.target);
                     ImGui::TextColored(rgba(89,225,207),"Paint    %s",!d.id ? "Create or select a voxel field" :
@@ -1440,6 +1441,11 @@ namespace editor {
                 (viewportPanel.operation()==kGizmoTranslate?"Move":viewportPanel.operation()==kGizmoRotate?"Rotate":"Scale") : "Selection");
             ImGui::SameLine();
             using A=EditorAction;
+#ifdef VOXEL_DX12_ONLY
+            if(currentMode==EditorMode::Play)
+                ImGui::TextDisabled("W/S pedals   A/D steer   Space brake   R recover   C camera   F8 eject   F9 pause   Shift+F5 stop");
+            else
+#endif
             if(ImGui::IsMouseDown(1) && !keyboard.strokeDown() && !keyboard.modalActive())
                 ImGui::TextDisabled("Camera    WASD + QE");
             else if(keyboard.modalActive())

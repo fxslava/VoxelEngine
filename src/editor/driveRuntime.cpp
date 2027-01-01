@@ -68,7 +68,7 @@ void DriveRuntime::loaded(const std::string& path) {
     route=option("ISOLITH_DRIVE_ROUTE");
     auto mode=option("ISOLITH_VEHICLE");
     if(mode=="track") settings.track=true;
-    ui.visible=mode=="diagnostics";
+    ui.visible=mode=="diagnostics" || route=="keys";
     if(settings.track) settings.spawn={0,301.1,0};
     if(route=="rough") settings.spawn.x=-12;
     if(route=="jump") settings.spawn.x=12;
@@ -105,7 +105,10 @@ void DriveRuntime::action(DriveAction request,void* device,core::AssetManager& a
     if(request==A::Pause) { if(frame.running) frame.paused=!frame.paused; return; }
     if(request==A::Step) { step=frame.running && frame.paused; return; }
     if(request==A::Eject) {
-        if(frame.running && (frame.possessed=!frame.possessed)) ui.reset();
+        if(frame.running) {
+            frame.possessed=!frame.possessed;
+            if(frame.possessed) ui.reset();
+        }
         return;
     }
     if(request==A::Record && frame.recording) {
@@ -120,7 +123,12 @@ void DriveRuntime::action(DriveAction request,void* device,core::AssetManager& a
         frame.message="Recording unavailable, invalid or from another scene";
         return;
     }
-    if(settings.track && settings.spawn.y<285) settings.spawn={0,301.1,0};
+    if(settings.track && (settings.spawn.y<300.4 || std::abs(settings.spawn.x)>62 ||
+                           settings.spawn.z < -98 || settings.spawn.z>798)) {
+        frame.message="Use a spawn inside the track, at least 300.4 m high";
+        tape.close();
+        return;
+    }
     if(!ground.startDriving(settings.track?nullptr:device,settings.hz)) {
         frame.message="Could not start physics";
         tape.close();
@@ -139,6 +147,7 @@ void DriveRuntime::action(DriveAction request,void* device,core::AssetManager& a
     visual.build(assets,course);
     saved=camera;
     frame.running=true;
+    frame.parked=true;
     frame.possessed=possess;
     frame.replaying=request==A::Replay;
     if(request==A::Record) {
@@ -157,6 +166,29 @@ void DriveRuntime::demand() {
     auto v=c.linearVelocity;
     interest.push_back({c.position,{v.x,v.y,v.z},{2.4,2.4,2.4}});
     bodies.demand(interest);
+}
+
+// Feed the same keyboard path as interactive play. This replay stays inside
+// the headless editor and never changes OS capture or pointer coordinates.
+void DriveRuntime::enqueueKeys(uint64_t f) {
+    if(route!="keys") return;
+    ui.replayKeys=true;
+    auto& io=ImGui::GetIO();
+    io.ClearEventsQueue();
+    io.AddFocusEvent(true);
+    io.AddKeyEvent(ImGuiMod_Alt,f==226);
+    io.AddKeyEvent(ImGuiMod_Ctrl,f==192);
+    io.AddKeyEvent(ImGuiMod_Shift,f==208 || f==248);
+    io.AddKeyEvent(ImGuiKey_F5,f==8 || f==192 || f==208 || f==248);
+    io.AddKeyEvent(ImGuiKey_F9,f==55 || f==78);
+    io.AddKeyEvent(ImGuiKey_F7,f==66);
+    io.AddKeyEvent(ImGuiKey_F8,f==142 || f==162);
+    io.AddKeyEvent(ImGuiKey_C,f==81 || f==100 || f==117 || f==136);
+    io.AddKeyEvent(ImGuiKey_W,f>=16 && f<135);
+    io.AddKeyEvent(ImGuiKey_D,f>=88 && f<112);
+    io.AddKeyEvent(ImGuiKey_S,f==226);
+    io.AddKeyEvent(ImGuiKey_R,f==166);
+    io.AddKeyEvent(ImGuiKey_Escape,f==181);
 }
 
 void DriveRuntime::tick(void* device,core::AssetManager& assets,EditorScene& scene,EditorCamera& camera,
@@ -185,8 +217,14 @@ void DriveRuntime::tick(void* device,core::AssetManager& assets,EditorScene& sce
         case 106: request=A::Stop; break;
         }
     }
+    if(headless && route=="edit" && (index==70 || index==165)) request=A::Pause;
+    // Undo can intentionally put solid matter through a stationary car.
+    // Do not advance it inside a solid. Recovery here returns to the authored spawn.
+    if(frame.running && !frame.collision.ready && !settings.track &&
+       ((frame.possessed && !headless && ui.input().recover) ||
+        (headless && route=="edit" && index==244))) request=A::Restart;
     action(request,device,assets,scene,camera);
-    if(headless && request!=A::None) ui.reset(false);
+    if(headless && !ui.replayKeys && request!=A::None) ui.reset(false);
     int contacts=0;
     if(frame.running) {
         auto& world=ground.driveWorld();
@@ -198,7 +236,7 @@ void DriveRuntime::tick(void* device,core::AssetManager& assets,EditorScene& sce
             frame.collision=ground.prepareDrive(scene,interest,settings.budget);
             if(ui.wantsDebug()) ground.driveDebug(frame.pages,frame.triangles,ui.wantsTriangles());
         }
-        auto live=frame.possessed && !headless?ui.input():physics::DriveInput{};
+        auto live=frame.possessed && (!headless || ui.replayKeys)?ui.input():physics::DriveInput{};
         recover|=live.recover;
         int count=clock.advance(renderDt,settings.hz,settings.catchUp,frame.paused,step);
         if(!frame.collision.ready) count=0;
@@ -212,8 +250,14 @@ void DriveRuntime::tick(void* device,core::AssetManager& assets,EditorScene& sce
             }
             step=false;
             live.recover=std::exchange(recover,false);
-            auto input=route.empty()?live:routeInput(route,double(frame.tick)/settings.hz);
+            auto input=route.empty() || ui.replayKeys?live:routeInput(route,double(frame.tick)/settings.hz);
+            if(route=="edit") input=index<306?physics::DriveInput{0,0,1}:physics::DriveInput{.72f,0,0};
+            // Engage the actual rear wheel brakes on spawn, including Simulate.
+            // Any pedal or Space releases the latch. A recording stores the applied input.
+            if(input.throttle || input.handbrake || input.recover) frame.parked=false;
+            if(frame.parked) input.handbrake=1;
             if(frame.recording || frame.replaying) input=tape.input(frame.tick,input);
+            if(frame.replaying) frame.parked=false;
             auto begin=Clock::now();
             buggy.drive(input,dt);
             auto solve=Clock::now();
@@ -248,6 +292,9 @@ void DriveRuntime::tick(void* device,core::AssetManager& assets,EditorScene& sce
                 }
             }
         }
+        if(!frame.collision.ready && !settings.track && !frame.collision.pending) {
+            frame.message="No safe collision coverage. R to respawn or check the terrain and page budget.";
+        } else if(frame.message.starts_with("No safe collision")) frame.message.clear();
         blend=frame.paused || !frame.collision.ready?1:clock.alpha();
         frame.vehicle=current;
         interpolate(frame.vehicle.chassis,previous.chassis,blend);

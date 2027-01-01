@@ -132,9 +132,16 @@ class Workers {
             for (float& x : vertex) x *= float(t.step);
         std::vector<uint32_t> indices(vertices.size());
         std::iota(indices.begin(),indices.end(),0u);
+        bool noArea = false;
         r.shape = VoxelCollisionBridge::cook({vertices.data(),vertices.size(),sizeof(vertices[0]),
-                                             indices.data(),indices.size(),t.origin});
-        if (!r.shape) return;
+                                             indices.data(),indices.size(),t.origin}, &noArea);
+        if (!r.shape) {
+            // A field with no negative distance from the solid side of
+            // iso 127 and no surface area has no traversable interior.
+            // Keep mixed or failed cooks guarded.
+            if (noArea && *range.first == 127) r.kind = Occupancy::Solid;
+            return;
+        }
         r.kind = Occupancy::Mesh;
         r.field = std::move(samples);
     }

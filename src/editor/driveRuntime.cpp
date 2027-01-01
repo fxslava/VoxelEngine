@@ -294,7 +294,7 @@ void DriveRuntime::tick(void* device,core::AssetManager& assets,EditorScene& sce
         }
         if(!frame.collision.ready && !settings.track && !frame.collision.pending) {
             frame.message="No safe collision coverage. R to respawn or check the terrain and page budget.";
-        } else if(frame.message.starts_with("No safe collision")) frame.message.clear();
+        } else if(frame.message.find("No safe collision")==0) frame.message.clear();
         blend=frame.paused || !frame.collision.ready?1:clock.alpha();
         frame.vehicle=current;
         interpolate(frame.vehicle.chassis,previous.chassis,blend);

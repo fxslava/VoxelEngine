@@ -76,7 +76,7 @@ namespace physics {
 
         // Cook on workers with Jolt initialized. Drain jobs and release results
         // before shutting down the physics runtime. Only the step owner installs.
-        static std::shared_ptr<const CookedChunk> cook(const ChunkMeshView& mesh);
+        static std::shared_ptr<const CookedChunk> cook(const ChunkMeshView& mesh, bool* noArea = nullptr);
         static size_t cookedBytes(const std::shared_ptr<const CookedChunk>& chunk);
         bool install(const ChunkKey& key, const std::shared_ptr<const CookedChunk>& chunk);
 

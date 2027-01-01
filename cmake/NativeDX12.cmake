@@ -180,7 +180,7 @@ add_executable(NativeVoxelTests
     tests/suites/test_vista_manager.cpp)
 target_sources(NativeVoxelTests PRIVATE tests/suites/test_drive_tape.cpp src/editor/driveTape.cpp)
 target_sources(NativeVoxelTests PRIVATE tests/suites/test_buggy.cpp tests/suites/test_runtime.cpp src/editor/commands/editorUndo.cpp ${_runtime_bodies})
-target_link_libraries(NativeVoxelTests PRIVATE engine_physics)
+target_link_libraries(NativeVoxelTests PRIVATE engine_physics psapi)
 target_include_directories(NativeVoxelTests PRIVATE ${imgui_SOURCE_DIR})
 target_link_libraries(NativeVoxelTests PRIVATE voxel_dx12_scene GTest::gtest)
 add_test(NAME NativeVoxelContracts COMMAND NativeVoxelTests)

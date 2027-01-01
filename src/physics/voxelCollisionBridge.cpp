@@ -146,7 +146,8 @@ namespace physics {
         }
 
         std::shared_ptr<const CookedChunk> cookMesh(const ChunkMeshView& mesh,
-                                                    uint32_t maxTriangles) {
+                                                    uint32_t maxTriangles, bool* noArea = nullptr) {
+            if (noArea) *noArea = false;
 
             if (mesh.positions == nullptr || mesh.indices == nullptr) {
                 LOG_ERROR("voxelCollision: mesh view has a null buffer");
@@ -203,7 +204,12 @@ namespace physics {
             JPH::MeshShapeSettings settings(std::move(vertices), std::move(triangles));
             settings.SetEmbedded();
 
-            settings.Sanitize();
+            // The indexed constructor already sanitizes. An iso-level touch
+            // can collapse every emitted triangle to a point or edge.
+            if (settings.mIndexedTriangles.empty()) {
+                if (noArea) *noArea = true;
+                return {};
+            }
 
             const JPH::ShapeSettings::ShapeResult result = settings.Create();
             if (result.HasError()) {
@@ -289,8 +295,8 @@ namespace physics {
         return impl && install(key, cookMesh(mesh, impl->desc.maxTrianglesPerChunk));
     }
 
-    std::shared_ptr<const CookedChunk> VoxelCollisionBridge::cook(const ChunkMeshView& mesh) {
-        return cookMesh(mesh, VoxelCollisionBridgeDesc{}.maxTrianglesPerChunk);
+    std::shared_ptr<const CookedChunk> VoxelCollisionBridge::cook(const ChunkMeshView& mesh, bool* noArea) {
+        return cookMesh(mesh, VoxelCollisionBridgeDesc{}.maxTrianglesPerChunk, noArea);
     }
 
     size_t VoxelCollisionBridge::cookedBytes(const std::shared_ptr<const CookedChunk>& chunk) {

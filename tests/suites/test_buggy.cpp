@@ -7,6 +7,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#endif
 
 namespace {
 using namespace physics;
@@ -196,6 +200,35 @@ TEST_F(BuggyPhysics, EditWhilePausedThenDriveThroughCoveredChunkSeam) {
     EXPECT_GT(after.chassis.position.z, 18);
     EXPECT_NEAR(after.chassis.position.y, -1.20, .1);
     car.destroy();
+}
+
+TEST_F(BuggyPhysics, SustainedDrivingWithBoundedWorld) {
+    ASSERT_TRUE(car.create(world, {}, {0, 1, 0}, 0));
+    // Steer on the flat course, modulating the pedal to keep a tight circle.
+    auto sampleMemory = []() -> size_t {
+#ifdef _WIN32
+        PROCESS_MEMORY_COUNTERS_EX p{};
+        if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&p), sizeof(p)))
+            return p.PrivateUsage;
+#endif
+        return 0;
+    };
+    auto s = run(240);
+    size_t before = 0;
+    double distance = 0;
+    for (int i = 0; i < 36000; ++i) {
+        s = run(1, {s.speed < 5 ? .25f : 0.f, .62f});
+        distance += s.speed * tick;
+        ASSERT_TRUE(std::isfinite(distance));
+        ASSERT_LT(std::abs(s.chassis.position.y - .75), .1);
+        if (i == 3600) before = sampleMemory();
+    }
+    const auto after = sampleMemory();
+    std::printf("Buggy 300s %.2f m, process private bytes after 30s %zu, after 300s %zu\n",
+                distance, before, after);
+    EXPECT_GT(distance, 1300);
+    EXPECT_EQ(world.getBodyCount(), 2u);
+    EXPECT_LE(after, before + 8 * 1024 * 1024);
 }
 
 TEST_F(BuggyPhysics, FullThrottleLongRun) {

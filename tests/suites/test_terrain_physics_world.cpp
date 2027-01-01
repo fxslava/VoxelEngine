@@ -127,6 +127,15 @@ namespace {
         }
     };
 
+    TEST_F(TerrainSweep, IsoCornerTouchIsDistinctFromACookFailure) {
+        const float vertices[][3] = {{1,1,1},{1,1,1},{1,1,1}};
+        const uint32_t indices[] = {0,1,2};
+        bool noArea = false;
+        EXPECT_FALSE(VoxelCollisionBridge::cook({vertices,3,sizeof(vertices[0]), indices,3,{}}, &noArea));
+        EXPECT_TRUE(noArea);
+        ASSERT_TRUE(tunnel(0));
+    }
+
     TEST_F(TerrainSweep, CameraOnlyPublicationReclaimsBroadPhaseNodesWithoutStepping) {
         // Keep a small moving window of tunnel pages. Removing older bodies
         // leaves empty descendants below Jolt's insertion root until maintenance.

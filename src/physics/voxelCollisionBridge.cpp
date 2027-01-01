@@ -372,6 +372,34 @@ namespace physics {
         return true;
     }
 
+    void VoxelCollisionBridge::wakeBounds(Double3 low, Double3 high) {
+        if (!impl) return;
+        const JPH::AABox bounds(JPH::Vec3(toJolt(low)), JPH::Vec3(toJolt(high)));
+        impl->bodyInterface().ActivateBodiesInAABox(bounds,
+            JPH::SpecifiedBroadPhaseLayerFilter(BroadPhaseLayers::kMoving), {});
+    }
+
+    void VoxelCollisionBridge::debugTriangles(const ChunkKey& key, Double3 centre, float radius,
+                                              std::vector<Float3>& vertices, size_t maxVertices) const {
+        if (!impl || vertices.size()+3>maxVertices) return;
+        const auto it=impl->chunks.find(key);
+        if (it==impl->chunks.end()) return;
+        const auto& bodies=impl->bodyInterface();
+        const auto id=it->second.bodyId;
+        const auto shape=bodies.GetShape(id);
+        const auto p=JPH::Vec3(toJolt(centre)), r=JPH::Vec3::sReplicate(radius);
+        JPH::Shape::GetTrianglesContext context;
+        shape->GetTrianglesStart(context,JPH::AABox(p-r,p+r),JPH::Vec3(bodies.GetPosition(id)),
+                                 JPH::Quat::sIdentity(),JPH::Vec3::sReplicate(1.f));
+        JPH::Float3 batch[3*64];
+        while (vertices.size()+3<=maxVertices) {
+            const int count=shape->GetTrianglesNext(context,64,batch);
+            if (!count) break;
+            for (int i=0;i<3*count && vertices.size()+3<=maxVertices;i+=3)
+                for (int j=i;j<i+3;++j) vertices.emplace_back(batch[j].x,batch[j].y,batch[j].z);
+        }
+    }
+
     void VoxelCollisionBridge::releaseChunk(const ChunkKey& key) {
         if (!impl) {
             return;

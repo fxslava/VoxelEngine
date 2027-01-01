@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "physics/physicsTypes.h"
 
@@ -84,6 +85,10 @@ namespace physics {
         CapsuleMove moveCapsule(Double3 centre, Double3 displacement, float radius, float halfSegment) const;
 
         void releaseChunk(const ChunkKey& key);
+        void wakeBounds(Double3 low, Double3 high);
+        // Bounded wireframe source from installed BVHs, only on request.
+        void debugTriangles(const ChunkKey&, Double3 centre, float radius,
+                            std::vector<Float3>& vertices, size_t maxVertices) const;
 
         bool hasChunk(const ChunkKey& key) const;
         // Diagnostic for a completed fixed step, before changing residency.

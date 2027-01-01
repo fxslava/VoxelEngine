@@ -1,13 +1,24 @@
 # Local ISOLITH work
 
-Use PowerShell 7.3+ from a project checkout. Inspect git worktree list, ancestry and local changes first. Keep other sessions, older waves and the primary checkout intact. Do not push or merge into develop without authorization.
+## Start with the task
 
-Use tools/isolith_slot.ps1 status and acquire -Branch wave6/integration -Session <session-id> -Base <verified-commit> for new work. Choose a new integration branch per session. A slot S01 through S04 under E:\ISOLITH\Slots (C: fallback) contains integration, workers/<name>, temporary outputs and reports. The sibling .lease.json identifies its user, session, branch and base. Never steal an uncertain lease. Use -Root only for isolated tests. Keep builds, captures, caches and temporary files inside the lease.
+- Use the [task map](docs/TASK_MAP.md) to find the minimum reading for a change or symptom, then confirm the linked symbols in the target checkout.
+- Use the [subsystem index](docs/INDEX.md) for a module, the [architecture map](docs/ARCHITECTURE.md) for a cross-system trace, and the [glossary](docs/GLOSSARY.md) for project terms.
+- Read the contract linked by the route before modifying an interface, key, persistent format, resource owner or update handoff.
+- Treat the target checkout's implementation as authoritative. The [baseline notes](docs/decisions/baseline.md) identify branch-local work, design intent, known drift and open questions. Use older architecture packs and wave reports with their revision and test conditions.
 
-Run device measurements serially under benchmark -Slot S01 -Session <session-id> -Run { ... }. All sessions share the adapter lock. Only for explicitly requested portable Evaluation or Release publication, use publish with the same slot and session, -Stage <slot-local-directory> and -Smoke {param($extraction,$zipName) ... }. The script block must actually launch and verify each extracted editor and throw on any failure. Include two root-level ZIPs and relative launchers and reports. The tool verifies staged copies and final hashes under C:\VoxelEngine\artifacts\ISOLITH\Wave6\<full-commit>, then updates latest.json. Keep prior publications.
+## Workspace and delivery
 
-Only retire an idle merged worker belonging to this session. Use retire -Worker <name> -IdleVerified with slot and session after verifying no other users. Retire requires clean worktrees, no ignored files, retained history, matching branch ownership and no links. Keep pending work and the integration tree under hold through user acceptance. Release requires an empty directory and idle verification.
+Read the installed `~/.codex/skills/isolith-workspace/SKILL.md` before working on ISOLITH. Follow its registry-aware sparse workspace and shared input procedure, including when a checkout has older instructions. The [repository skill](.agents/skills/isolith/SKILL.md) contains legacy workflow details. Use PowerShell 7.3+ and the Python version required by the active tools.
 
-Run cleanup -Base <successor> to print a read-only JSON proposal. No automatic legacy cleanup is supported. Preserve unique evidence and assets. Require explicit user acceptance of that successor and explicit cleanup scope. Recheck active users, path ownership, retained refs, clean status and all dependencies before any separate removal. Never follow junctions, force removal or discard branches. Use git worktree remove for registered trees. Test with tools/test_isolith_slot.ps1 -FixtureParent <slot-temp-directory>.
+Inspect Git status, ancestry, existing branches/worktrees, lease and process ownership first. Keep other sessions, older waves and the primary checkout intact. Use the owned session and slot, checkout with LFS smudge disabled per worktree, and route builds, runtime files, temporary files and reports into private lease storage. Resolve shared immutable inputs through the verified map and share only read-only, revision-matched dependency sources. Use private scene copies for editing and verify reopen. Preserve terrain base/delta dependencies.
 
-Development is the default. Git integration requests are Git-only unless builds or validation were explicitly requested. Use the repository skill .agents/skills/isolith/SKILL.md. After acquire, run checkout with the same slot and session, optionally adding -Worker <name>. This omits assets before checkout. Never smudge LFS in workers, copy scene collections or link writable files. Use tools/isolith_dev.py for verified asset maps and private launchers. Keep source dependency caches read-only and build output private. Keep compilation and adapter measurements separate.
+Serialize device runs with the adapter lock and keep builds separate from measurements. Development is the default. Git integration requests are Git-only unless builds or checks were requested. Build or package into Evaluation or Release scope only on request. Smoke-test each requested portable package from a fresh extraction using its relative launchers and required inputs. Record hashes and preserve prior publications.
+
+Finish a validated wave with its exact integration commit and verify the feature ref. Do not push or merge into `develop` without authorization. Follow the active skill for hold and retirement. Retire only owned, idle work, after verifying durable history, paths, active processes and dependencies. Review cleanup plans, preserve unique evidence/assets, and never follow junctions during cleanup.
+
+## Maintaining this map
+
+- Update the relevant source map and contract whenever implementation ownership, compatibility or behavior changes. Name stable symbols and flag uncertainty.
+- Update the [machine index](docs/navigation/subsystems.json) when subsystem routes, ownership, tests or dependencies change. Follow the [schema](docs/navigation/README.md).
+- Run `python -B tools/validate_architecture_docs.py` from the checkout root. Record source and runtime verification with the task when applicable.

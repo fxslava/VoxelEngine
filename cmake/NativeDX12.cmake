@@ -97,7 +97,8 @@ configure_file(src/editor/ISOLITH.rc.in ISOLITH.rc @ONLY)
 set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/ISOLITH.rc" PROPERTY
     OBJECT_DEPENDS "${ISOLITH_ICON}")
 target_sources(EditorApp PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/ISOLITH.rc")
-add_executable(EditorDx12 WIN32 ${_native_compute} ${_native_renderer} ${EDITOR_SOURCES}
+set(_runtime_bodies src/editor/runtimeBodies.cpp src/editor/editorPhysics.cpp)
+add_executable(EditorDx12 WIN32 ${_runtime_bodies} ${_native_compute} ${_native_renderer} ${EDITOR_SOURCES}
     "${CMAKE_CURRENT_BINARY_DIR}/ISOLITH.rc" src/editor/ISOLITH.manifest
     src/renderer/frameCapture.cpp src/editor/dx12EditorWorld.cpp)
 target_link_options(EditorDx12 PRIVATE /ENTRY:wmainCRTStartup)
@@ -175,7 +176,8 @@ add_executable(NativeVoxelTests
     tests/suites/test_coarse_page_space.cpp
     tests/suites/test_virtual_geometry_frame.cpp
     tests/suites/test_vista_manager.cpp)
-target_sources(NativeVoxelTests PRIVATE src/editor/commands/editorUndo.cpp)
+target_sources(NativeVoxelTests PRIVATE tests/suites/test_runtime.cpp src/editor/commands/editorUndo.cpp ${_runtime_bodies})
+target_link_libraries(NativeVoxelTests PRIVATE engine_physics)
 target_include_directories(NativeVoxelTests PRIVATE ${imgui_SOURCE_DIR})
 target_link_libraries(NativeVoxelTests PRIVATE voxel_dx12_scene GTest::gtest)
 add_test(NAME NativeVoxelContracts COMMAND NativeVoxelTests)

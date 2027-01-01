@@ -26,17 +26,17 @@ namespace editor {
         uint32_t liveBodyCount() const { return static_cast<uint32_t>(bodies.size()); }
         std::vector<physics::DemandBody> collisionDemand() const;
 
+        static bool describeBody(const EditorScene& scene,
+                          entt::entity entity,
+                          physics::BodyDesc& outDesc,
+                          DirectX::XMFLOAT3& outLocalCentre);
+
     private:
         struct BodyBinding {
             physics::BodyHandle body;
             DirectX::XMFLOAT3   localCentre{ 0.0f, 0.0f, 0.0f };
             double sweepRadius = 0;
         };
-
-        bool describeBody(const EditorScene& scene,
-                          entt::entity entity,
-                          physics::BodyDesc& outDesc,
-                          DirectX::XMFLOAT3& outLocalCentre) const;
 
         physics::PhysicsEngine engine;
 

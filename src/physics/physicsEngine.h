@@ -51,11 +51,13 @@ namespace physics {
         void optimizeBroadPhase();
 
         uint32_t getBodyCount() const;
+        uint32_t activeBodyCount() const;
 
     private:
         struct Impl;
         std::unique_ptr<Impl> impl;
 
+        friend class Buggy;
         friend class CharacterController;
         friend class VoxelCollisionBridge;
     };

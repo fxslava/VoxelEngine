@@ -464,6 +464,10 @@ namespace physics {
         impl->terrainInsertionsSinceRebuild = 0;
     }
 
+    uint32_t PhysicsEngine::activeBodyCount() const {
+        return impl ? impl->system.GetNumActiveBodies(JPH::EBodyType::RigidBody) : 0;
+    }
+
     uint32_t PhysicsEngine::getBodyCount() const {
         if (!impl) {
             return 0;

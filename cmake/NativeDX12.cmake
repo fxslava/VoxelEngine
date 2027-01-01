@@ -112,6 +112,7 @@ if(MSVC)
     endforeach()
 endif()
 target_compile_definitions(EditorDx12 PRIVATE ENGINE_EDITOR)
+target_sources(EditorDx12 PRIVATE src/editor/driveRuntime.cpp src/editor/driveTape.cpp src/editor/driverUI.cpp)
 target_sources(EditorDx12 PRIVATE src/editor/collisionDx12.cpp src/editor/geometryPanel.cpp
     src/editor/vegetationAsset.cpp src/editor/vegetationBake.cpp src/editor/vegetationInspector.cpp)
 target_sources(EditorDx12 PRIVATE src/editor/mcpTransport.cpp src/editor/mcpDispatcher.cpp
@@ -177,6 +178,7 @@ add_executable(NativeVoxelTests
     tests/suites/test_coarse_page_space.cpp
     tests/suites/test_virtual_geometry_frame.cpp
     tests/suites/test_vista_manager.cpp)
+target_sources(NativeVoxelTests PRIVATE tests/suites/test_drive_tape.cpp src/editor/driveTape.cpp)
 target_sources(NativeVoxelTests PRIVATE tests/suites/test_buggy.cpp tests/suites/test_runtime.cpp src/editor/commands/editorUndo.cpp ${_runtime_bodies})
 target_link_libraries(NativeVoxelTests PRIVATE engine_physics)
 target_include_directories(NativeVoxelTests PRIVATE ${imgui_SOURCE_DIR})

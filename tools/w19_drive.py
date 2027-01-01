@@ -19,6 +19,7 @@ def run(root, runtime, name, scene, mode, route, frames, capture=False, debug=Fa
     cmd=[runtime/'EditorApp.exe','--backend','dx12','--scene','assets/scenes/'+scene+'.scene','--no-splash',
         '--headless-size',*size,'--exit-after-frame',frames,'--profile-dump',out/'profile.json']
     if scene=='Mountain': cmd+=['--headless-camera',-175,18,-64,'--headless-pitch',.28,'--headless-pivot',7]
+    if route=='reload': cmd+=['--switch-scene','assets/scenes/Untitled.scene']
     if capture: cmd+=['--capture-dir',out]
     if debug: cmd+=['--debug-layer']
     if route=='edit':
